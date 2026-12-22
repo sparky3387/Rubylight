@@ -1,0 +1,29 @@
+{
+  "eligible": true,
+  "current_display": "\\\\.\\DISPLAY1",
+  "prepared_display": "\\\\.\\DISPLAY1",
+  "displays": [
+    {
+      "index": 1,
+      "name": "\\\\.\\DISPLAY1",
+      "friendly_name": "AMD Radeon RX 7900 XT",
+      "width": 2560,
+      "height": 1440,
+      "x": 0,
+      "y": 0,
+      "primary": true,
+      "current": true
+    },
+    {
+      "index": 2,
+      "name": "\\\\.\\DISPLAY2",
+      "friendly_name": "AMD Radeon RX 7900 XT",
+      "width": 1920,
+      "height": 1080,
+      "x": 2560,
+      "y": 0,
+      "primary": false,
+      "current": false
+    }
+  ]
+}

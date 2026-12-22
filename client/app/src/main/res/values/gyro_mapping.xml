@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 and Vader 4 Pro (Switch mode)</string>
     <string name="gyro_choice_custom">%1$s (custom)</string>
     <string name="gyro_choice_new">New custom profile…</string>
-    <string name="gyro_mapping_saved">Saved. It applies from the next stream.</string>
     <string name="gyro_profiles_title">Custom profiles</string>
     <string name="gyro_profile_new">New profile…</string>
     <string name="gyro_profile_edit">Edit</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">%1$s copy</string>
     <string name="gyro_profile_delete_title">Delete this profile?</string>
     <string name="gyro_profile_delete_message">Controllers that use %1$s go back to Standard.</string>
-    <string name="gyro_profile_deleted">Profile deleted</string>
     <string name="gyro_profile_create_title">New gyroscope profile</string>
     <string name="gyro_profile_edit_title">Edit gyroscope profile</string>
     <string name="gyro_profile_help">For each direction a game reads, choose the controller axis that drives it, and invert it if it turns the wrong way. Use each axis once. The sensitivities speed aiming up or slow it down.</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">Invert</string>
     <string name="gyro_profile_horizontal">Left and right sensitivity</string>
     <string name="gyro_profile_vertical">Up and down sensitivity</string>
-    <string name="gyro_profile_saved">Profile saved. It applies from the next stream.</string>
 
     <!-- Settings › Debug › Diagnostics › Show motion readings (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">Show motion readings</string>

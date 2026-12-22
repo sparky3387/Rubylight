@@ -260,25 +260,39 @@ test('the Stream page says why, tells the host to stop, and leaves the reason in
 
 test('a guest’s page says why too, and offers to join again', async () => {
   browserGlobals();
-  const endings = [];
-  let socket;
-  const stream = guest.GuestStream.join('0'.repeat(32), 'Sam', new MediaStream(), () => assert.fail('no stream'), 'wss://pc/guest/signal', (url, protocols) => {
-    socket = new FakeSocket(url, protocols);
-    return socket;
-  });
-  stream.onended = (why) => endings.push(why);
-  socket.protocol = guest.GUEST_PROTOCOL;
-  socket.onopen();
-  socket.onmessage({ data: JSON.stringify({ type: 'offer', sdp: SDP('192.168.4.69', 8002), name: 'Sam', permission: 'view' }) });
-  await settle();
-  assert.deepEqual(endings, []);
-  assert.ok(socket.sent.some((message) => message.type === 'answer'));
-  FakePeer.last.pairs = ['in-progress'];
-  await settle(1100);
-  FakePeer.last.become('failed');
-  await settle();
-  assert.equal(endings.length, 1);
-  assert.equal(endings[0].code, 'connection-lost');
-  assert.match(endings[0].message, /UDP port 8002.*forward that port/);
-  assert.equal(endings[0].final, false);
+  const realSetTimeout = globalThis.setTimeout;
+  const pollers = [];
+  globalThis.setTimeout = (cb, ms, ...args) => {
+    if (ms === 1000) {
+      pollers.push(() => cb(...args));
+      return pollers.length;
+    }
+    return realSetTimeout(cb, ms, ...args);
+  };
+  try {
+    const endings = [];
+    let socket;
+    const stream = guest.GuestStream.join('0'.repeat(32), 'Sam', new MediaStream(), () => assert.fail('no stream'), 'wss://pc/guest/signal', (url, protocols) => {
+      socket = new FakeSocket(url, protocols);
+      return socket;
+    });
+    stream.onended = (why) => endings.push(why);
+    socket.protocol = guest.GUEST_PROTOCOL;
+    socket.onopen();
+    socket.onmessage({ data: JSON.stringify({ type: 'offer', sdp: SDP('192.168.4.69', 8002), name: 'Sam', permission: 'view', codec: 'H.264' }) });
+    await settle();
+    assert.deepEqual(endings, []);
+    assert.ok(socket.sent.some((message) => message.type === 'answer'));
+    FakePeer.last.pairs = ['in-progress'];
+    for (const run of pollers.splice(0)) run();
+    await settle();
+    FakePeer.last.become('failed');
+    await settle();
+    assert.equal(endings.length, 1);
+    assert.equal(endings[0].code, 'connection-lost');
+    assert.match(endings[0].message, /UDP port 8002.*forward that port/);
+    assert.equal(endings[0].final, false);
+  } finally {
+    globalThis.setTimeout = realSetTimeout;
+  }
 });

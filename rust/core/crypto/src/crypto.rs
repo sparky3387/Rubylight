@@ -37,19 +37,42 @@ pub fn legacy_hash(input: &[u8]) -> String {
     digest.reverse();
     hex::encode_upper(digest)
 }
+/// Decode a 64-character hex SHA-256 string (case-insensitive) into 32 bytes.
+pub fn decode_hash_hex(hex_str: &str) -> Option<[u8; 32]> {
+    let bytes = hex_str.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (slot, pair) in out.iter_mut().zip(bytes.as_chunks::<2>().0) {
+        *slot = (nibble(pair[0])? << 4) | nibble(pair[1])?;
+    }
+    Some(out)
+}
+/// Constant-time check whether a precomputed `digest` matches `stored` (or its reversed legacy form).
+pub fn digest_matches(digest: &[u8; 32], stored: &str) -> bool {
+    let Some(stored_bytes) = decode_hash_hex(stored) else {
+        return false;
+    };
+    let mut legacy = *digest;
+    legacy.reverse();
+    equal(&stored_bytes, digest) | equal(&stored_bytes, &legacy)
+}
 /// Accept previous C++ state and credentials written by early Rust candidates.
 pub fn matches_hash(input: &[u8], stored: &str) -> bool {
-    let mut digest = hash(input);
-    let forward = hex::encode(digest);
-    digest.reverse();
-    let legacy = hex::encode(digest);
-    let stored = stored.to_ascii_lowercase();
-    equal(stored.as_bytes(), forward.as_bytes()) | equal(stored.as_bytes(), legacy.as_bytes())
+    digest_matches(&hash(input), stored)
 }
 pub fn pin_key(salt: &[u8; 16], pin: &str) -> [u8; 16] {
-    let mut b = salt.to_vec();
-    b.extend_from_slice(pin.as_bytes());
-    hash(&b)[..16].try_into().unwrap()
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update(pin.as_bytes());
+    hasher.finalize()[..16].try_into().unwrap()
 }
 pub fn ecb(key: &[u8; 16], data: &[u8], encrypt: bool) -> Result<Vec<u8>> {
     if data.is_empty() || !data.len().is_multiple_of(16) {
@@ -87,25 +110,6 @@ pub fn gcm_seal_aad(key: &[u8; 16], nonce: &[u8; 12], aad: &[u8], bytes: &mut [u
     .try_into()
     .unwrap()
 }
-pub fn gcm_open_aad(
-    key: &[u8; 16],
-    nonce: &[u8; 12],
-    aad: &[u8],
-    tag: &[u8; 16],
-    bytes: &mut [u8],
-) -> bool {
-    let key = ring::aead::LessSafeKey::new(
-        ring::aead::UnboundKey::new(&ring::aead::AES_128_GCM, key).unwrap(),
-    );
-    key.open_in_place_separate_tag(
-        ring::aead::Nonce::assume_unique_for_key(*nonce),
-        ring::aead::Aad::from(aad),
-        ring::aead::Tag::from(*tag),
-        bytes,
-        0..,
-    )
-    .is_ok()
-}
 /// Video packets share a key but always have independent 96-bit nonces.
 pub struct PacketSealer(ring::aead::LessSafeKey);
 impl PacketSealer {
@@ -117,10 +121,14 @@ impl PacketSealer {
     }
     #[inline]
     pub fn seal(&self, nonce: &[u8; 12], bytes: &mut [u8]) -> Result<[u8; 16]> {
+        self.seal_aad(nonce, &[], bytes)
+    }
+    #[inline]
+    pub fn seal_aad(&self, nonce: &[u8; 12], aad: &[u8], bytes: &mut [u8]) -> Result<[u8; 16]> {
         self.0
             .seal_in_place_separate_tag(
                 ring::aead::Nonce::assume_unique_for_key(*nonce),
-                ring::aead::Aad::empty(),
+                ring::aead::Aad::from(aad),
                 bytes,
             )
             .map(|tag| tag.as_ref().try_into().unwrap())
@@ -404,6 +412,17 @@ impl ConsoleCertificate {
             return false;
         };
         if !rest.is_empty() || leaf.is_ca() || leaf.issuer() != root.subject() {
+            return false;
+        }
+        let now = time::OffsetDateTime::now_utc();
+        let renew_by = now + time::Duration::days(30);
+        let valid_window = |cert: &x509_parser::certificate::X509Certificate<'_>| {
+            let validity = cert.validity();
+            let not_before = validity.not_before.to_datetime();
+            let not_after = validity.not_after.to_datetime();
+            not_before <= now && not_after > renew_by
+        };
+        if !valid_window(&root) || !valid_window(&leaf) {
             return false;
         }
         let Ok(key) = rcgen::KeyPair::from_pem(key_pem) else {
@@ -754,5 +773,133 @@ mod tests {
 
         assert_eq!(ring_tag, wire_tag);
         assert_eq!(ring_buf, wire_buf);
+    }
+
+    #[test]
+    fn matches_hash_and_packet_sealer_aad_work_with_legacy_and_forward_hex() {
+        let input = b"secret-api-token";
+        let digest = hash(input);
+        let forward_lower = hex::encode(digest);
+        let forward_upper = hex::encode_upper(digest);
+        let legacy = legacy_hash(input);
+        assert!(matches_hash(input, &forward_lower));
+        assert!(matches_hash(input, &forward_upper));
+        assert!(matches_hash(input, &legacy));
+        assert!(!matches_hash(b"wrong", &forward_lower));
+        assert!(!matches_hash(input, "short"));
+        assert!(!matches_hash(input, &"z".repeat(64)));
+
+        let key = [0x42u8; 16];
+        let nonce = [0x11u8; 12];
+        let aad = b"roam-hdr";
+        let mut buf = *b"hello-world-roam";
+        let sealer = PacketSealer::new(&key);
+        let tag = sealer.seal_aad(&nonce, aad, &mut buf).unwrap();
+        assert!(sealer.open_aad(&nonce, aad, &tag, &mut buf));
+        assert_eq!(&buf, b"hello-world-roam");
+    }
+
+    #[test]
+    fn console_certificate_load_regenerates_expired_near_expiry_or_future_dated_certs() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, KeyUsagePurpose,
+        };
+
+        let make_pair = |root_not_before: time::OffsetDateTime,
+                         root_not_after: time::OffsetDateTime,
+                         leaf_not_before: time::OffsetDateTime,
+                         leaf_not_after: time::OffsetDateTime| {
+            let mut root = CertificateParams::default();
+            root.distinguished_name
+                .push(DnType::CommonName, CONSOLE_ROOT_NAME);
+            root.distinguished_name
+                .push(DnType::OrganizationalUnitName, hex::encode(random::<8>()));
+            root.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+            root.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
+            root.not_before = root_not_before;
+            root.not_after = root_not_after;
+            let root_key = KeyPair::generate().unwrap();
+            let root_pem = root.self_signed(&root_key).unwrap().pem();
+            let issuer = Issuer::new(root, root_key);
+
+            let mut leaf =
+                CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into(), "::1".into()])
+                    .unwrap();
+            leaf.distinguished_name
+                .push(DnType::CommonName, "localhost");
+            leaf.is_ca = IsCa::ExplicitNoCa;
+            leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+            leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+            leaf.not_before = leaf_not_before;
+            leaf.not_after = leaf_not_after;
+            let key = KeyPair::generate().unwrap();
+            let cert_pem = leaf.signed_by(&key, &issuer).unwrap().pem();
+            (
+                format!("{cert_pem}{root_pem}"),
+                key.serialize_pem(),
+                root_pem,
+            )
+        };
+
+        let now = time::OffsetDateTime::now_utc();
+        let valid_start = now - time::Duration::days(1);
+        let valid_end = now + time::Duration::days(365);
+
+        let cases = [
+            (
+                "expired leaf",
+                (
+                    valid_start,
+                    valid_end,
+                    now - time::Duration::days(10),
+                    now - time::Duration::hours(1),
+                ),
+            ),
+            (
+                "expired root",
+                (
+                    now - time::Duration::days(10),
+                    now - time::Duration::hours(1),
+                    valid_start,
+                    valid_end,
+                ),
+            ),
+            (
+                "leaf inside 30-day renewal margin",
+                (
+                    valid_start,
+                    valid_end,
+                    valid_start,
+                    now + time::Duration::days(10),
+                ),
+            ),
+            (
+                "future not_before clock skew",
+                (
+                    valid_start,
+                    valid_end,
+                    now + time::Duration::days(2),
+                    valid_end,
+                ),
+            ),
+        ];
+
+        for (label, (rb, ra, lb, la)) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (chain, key, root) = make_pair(rb, ra, lb, la);
+            std::fs::write(dir.path().join("console.pem"), &chain).unwrap();
+            std::fs::write(dir.path().join("console.key"), &key).unwrap();
+            std::fs::write(dir.path().join("console-root.pem"), &root).unwrap();
+
+            let loaded = ConsoleCertificate::load(dir.path()).unwrap();
+            assert_ne!(
+                loaded.chain_pem, chain,
+                "{label}: stale console certificate should be regenerated"
+            );
+            // Newly generated certificate passes matches_saved and is kept on reload.
+            let reloaded = ConsoleCertificate::load(dir.path()).unwrap();
+            assert_eq!(reloaded.chain_pem, loaded.chain_pem, "{label}");
+        }
     }
 }

@@ -82,11 +82,34 @@ static void test_idr_probe(void){
     fclose(output);fclose(csv);reset_idr_probe(0);
 }
 
+static void test_letterboxed_contrast(void){
+    AVFrame frame={.width=1920,.height=1080,.format=AV_PIX_FMT_GRAY8};
+    frame.linesize[0]=frame.width;
+    frame.data[0]=calloc(frame.height,frame.linesize[0]);assert(frame.data[0]);
+    assert(!picture_has_contrast(&frame));
+    // A scaled 128-row motion strip on a 32:9 desktop, with no other content.
+    unsigned char *band=frame.data[0]+762*frame.linesize[0];
+    memset(band,16,48*frame.linesize[0]);
+    assert(!picture_has_contrast(&frame));
+    memset(band,17,48*frame.linesize[0]);
+    assert(picture_has_contrast(&frame));
+    free(frame.data[0]);
+    // A readback of four two-row bands from a ten-bit surface uses the
+    // same contrast floor after scaling. Do not sample beyond the strip.
+    uint16_t strip[8][240]={0};
+    frame=(AVFrame){.width=240,.height=8,.format=AV_PIX_FMT_P010LE};
+    frame.data[0]=(unsigned char*)strip;frame.linesize[0]=sizeof(strip[0]);
+    strip[7][220]=64<<6;
+    assert(!picture_has_contrast(&frame));
+    strip[7][220]=65<<6;
+    assert(picture_has_contrast(&frame));
+}
 static void test_picture(int format,int width,int height,int padded_width,int padded_height,int valid){
     requested_format=format;requested_width=width;requested_height=height;
     barcode_bottom=1;
     atomic_store(&failures,0);atomic_store(&decoded_frames,0);atomic_store(&detailed_frames,0);
     measured_frames=0;
+    first_motion_sequence=0;
     // Raw video exercises the receiver's decoded-picture path without a host.
     const AVCodec *codec=avcodec_find_decoder(AV_CODEC_ID_RAWVIDEO);
     decoder=avcodec_alloc_context3(codec);assert(decoder);
@@ -112,8 +135,28 @@ static void test_picture(int format,int width,int height,int padded_width,int pa
     if(valid){
         assert(atomic_load(&detailed_frames)==1);
         assert(measured_frames==1&&picture_frames[0]==123&&picture_age[0]>=0);
+        assert(first_motion_sequence==123&&first_motion_wire==1);
+        assert(first_motion_ms>=arrivals[0]&&first_motion_ms<=clock_ms());
     }
     avcodec_free_context(&decoder);free(data);
+}
+
+static void test_channel_levels(void){
+    float pcm[480];
+    for(int i=0;i<240;i++){pcm[2*i]=.25f;pcm[2*i+1]=-.5f;}
+    double low=-1,high=-1;
+    assert(channel_levels(pcm,240,2,&low,&high));
+    assert(low==.25&&high==.5);
+    // Silence on just the last half of the right channel must remain visible.
+    for(int i=120;i<240;i++)pcm[2*i+1]=0;
+    assert(channel_levels(pcm,240,2,&low,&high));
+    assert(low==0&&high==.5);
+    pcm[478]=NAN;
+    assert(!channel_levels(pcm,240,2,&low,&high));
+    assert(!channel_levels(pcm,239,2,&low,&high));
+    assert(!channel_levels(NULL,240,2,&low,&high));
+    assert(!channel_levels(pcm,120,0,&low,&high));
+    assert(!channel_levels(pcm,120,9,&low,&high));
 }
 
 static void test_audio(void){
@@ -232,6 +275,7 @@ int main(void){
     _putenv_s("BUTTERPOLLO_TEST_IDR_PROBE","");
     _putenv_s("BUTTERPOLLO_TEST_TIMING_CSV","test-video.csv");
     _putenv_s("BUTTERPOLLO_TEST_AUDIO_CSV","test-audio.csv");
+    _putenv_s("BUTTERPOLLO_TEST_CHURN_AUDIO","");
     _putenv_s("BUTTERPOLLO_TEST_AUDIO_TONE","1");
     _putenv_s("BUTTERPOLLO_TEST_HOST","127.0.0.1");
     // Invalid geometry opens the real CSV outputs, then exits before any
@@ -239,6 +283,7 @@ int main(void){
     char *args[]={"moonlight-client","unused","hevc","1"};
     assert(receiver_main(4,args)==2);
     assert(timing_csv&&audio_csv);
+    test_letterboxed_contrast();
     test_picture(VIDEO_FORMAT_AV1_MAIN8,1920,1080,1920,1082,1);
     test_picture(VIDEO_FORMAT_AV1_MAIN8,1968,2184,1984,2186,1);
     test_picture(VIDEO_FORMAT_AV1_MAIN10,1920,1080,1984,1096,1);
@@ -250,7 +295,7 @@ int main(void){
     test_picture(VIDEO_FORMAT_H264,1920,1080,1920,1082,0);
     test_picture(VIDEO_FORMAT_H265,1920,1080,1920,1080,1);
     test_picture(VIDEO_FORMAT_H265,1920,1080,1984,1096,0);
-    test_audio();test_measurements();test_idr_probe();
+    test_channel_levels();test_audio();test_measurements();test_idr_probe();
     reset_idr_probe(1);warmup_seconds=0;atomic_store(&decoded_frames,1);
     poll_idr_probe(LiGetMicroseconds(),0);
     test_picture(VIDEO_FORMAT_H264,1920,1080,1920,1080,1);

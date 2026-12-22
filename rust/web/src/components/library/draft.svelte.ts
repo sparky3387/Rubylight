@@ -135,7 +135,7 @@ export function stable(value: unknown): string {
 }
 
 /** Read a switch the way the host does. */
-function flagValue(value: unknown, fallback: boolean): boolean {
+export function flagValue(value: unknown, fallback: boolean): boolean {
   if (typeof value === 'boolean') return value;
   if (typeof value === 'string') return ['true', '1', 'yes'].includes(value);
   return fallback;
@@ -282,6 +282,7 @@ export class AppDraft {
   menu = $state<MenuRow[]>([]);
   /** Device blocks whose override cascade cards currently hold an out-of-range typed value. */
   cascadeInvalid = $state<Record<string, boolean>>({});
+  gameOverrideInvalid = $state(false);
   /** Incremented on reset so child cascade cards discard unsaved invalid input text. */
   resetCount = $state(0);
   #saved = $state.raw<App>(blankApp());
@@ -303,10 +304,10 @@ export class AppDraft {
       .map((device) => frameLimitError(this.deviceSetting(device, FRAME_LIMIT)) || gameFilesError(this.deviceFiles[device] ?? []))
       .find(Boolean) ?? '',
   );
-  readonly changed = $derived(stable(this.record()) !== this.#baseline || Object.values(this.cascadeInvalid).some(Boolean));
+  readonly changed = $derived(this.gameOverrideInvalid || stable(this.record()) !== this.#baseline || Object.values(this.cascadeInvalid).some(Boolean));
   readonly nameMissing = $derived(this.app.name.trim() === '');
   readonly invalid = $derived(
-    this.nameMissing ||
+    this.nameMissing || this.gameOverrideInvalid ||
       this.radeonError !== '' ||
       this.filesError !== '' ||
       this.settingsFilesError !== '' ||
@@ -316,6 +317,24 @@ export class AppDraft {
       Object.values(this.cascadeInvalid).some(Boolean) ||
       Object.keys(NUMBERS).some((key) => this.numberError(key as NumberKey) !== ''),
   );
+  /** Every reason Save is off, named: the footer counts these and Review opens their panels. */
+  readonly problems = $derived.by<string[]>(() => {
+    const found: string[] = [];
+    if (this.gameOverrideInvalid) found.push('A game override is out of range.');
+    if (this.nameMissing) found.push('Enter a name.');
+    if (this.radeonError) found.push(this.radeonError);
+    if (this.filesError) found.push(this.filesError);
+    if (this.settingsFilesError) found.push(this.settingsFilesError);
+    if (this.settingsRegistryError) found.push(this.settingsRegistryError);
+    if (this.menuError) found.push(this.menuError);
+    if (this.devicesError) found.push(this.devicesError);
+    for (const bad of Object.values(this.cascadeInvalid)) if (bad) found.push('A per-device setting is out of range.');
+    for (const key of Object.keys(NUMBERS) as NumberKey[]) {
+      const error = this.numberError(key);
+      if (error) found.push(error);
+    }
+    return found;
+  });
 
   constructor(source: App = blankApp()) {
     this.reset(source);
@@ -339,6 +358,7 @@ export class AppDraft {
     this.settingsRegistry = storedSettingsRegistry(copy[SETTINGS_REGISTRY_KEY]).map((key) => textRow(key));
     this.menu = menuRows(copy[MENU_KEY]);
     this.cascadeInvalid = {};
+    this.gameOverrideInvalid = false;
     this.resetCount += 1;
     this.#baseline = stable(normalise(copy));
   }

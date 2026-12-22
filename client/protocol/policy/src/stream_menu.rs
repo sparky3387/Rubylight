@@ -71,15 +71,30 @@ pub struct Tile {
 }
 
 const fn grid(id: &'static str, hotkey: Option<Hotkey>, label: Label) -> Tile {
-    Tile { id, place: Place::Grid, hotkey, label: Some(label) }
+    Tile {
+        id,
+        place: Place::Grid,
+        hotkey,
+        label: Some(label),
+    }
 }
 
 const fn more(id: &'static str) -> Tile {
-    Tile { id, place: Place::More, hotkey: None, label: None }
+    Tile {
+        id,
+        place: Place::More,
+        hotkey: None,
+        label: None,
+    }
 }
 
 const fn footer(id: &'static str, label: Option<Label>) -> Tile {
-    Tile { id, place: Place::Footer, hotkey: None, label }
+    Tile {
+        id,
+        place: Place::Footer,
+        hotkey: None,
+        label,
+    }
 }
 
 /// Closes the menu; always first in the footer.
@@ -97,16 +112,32 @@ pub const TILES: &[Tile] = &[
     grid("shortcuts", Some(Hotkey::Lb), l("shortcuts", "Shortcuts")),
     grid("microphone", None, l("microphone", "Microphone")),
     grid("touch_mode", None, l("touch_mode", "Touch mode")),
-    grid("onscreen_controls", None, l("onscreen_controls", "On-screen controls")),
+    grid(
+        "onscreen_controls",
+        None,
+        l("onscreen_controls", "On-screen controls"),
+    ),
     grid("bitrate", None, l("quality", "Quality")),
     grid("rate_change", None, l("quality", "Quality")),
     grid("video_output", None, l("video_output", "Video output")),
     grid("zoom", None, l("zoom", "Zoom")),
-    grid("clipboard_send", None, l("send_clipboard", "Send clipboard")),
-    grid("clipboard_receive", None, l("get_clipboard", "Get clipboard")),
+    grid(
+        "clipboard_send",
+        None,
+        l("send_clipboard", "Send clipboard"),
+    ),
+    grid(
+        "clipboard_receive",
+        None,
+        l("get_clipboard", "Get clipboard"),
+    ),
     grid("server_commands", None, l("pc_commands", "PC commands")),
     grid("overlay_page", None, l("diagnostics", "Diagnostics")),
-    grid("native_page", None, l("session_graphics", "Session and graphics")),
+    grid(
+        "native_page",
+        None,
+        l("session_graphics", "Session and graphics"),
+    ),
     // One of the two, as the host's Quick Suspend state offers it (crate::quick_suspend::tile).
     grid("suspend_game", None, l("suspend_game", "Suspend game")),
     grid("resume_game", None, l("resume_game", "Resume game")),
@@ -117,6 +148,7 @@ pub const TILES: &[Tile] = &[
     more("menu_button"),
     more("game_controls"),
     more("picture"),
+    more("color_lut"),
     more("video_scaling"),
     more("picture_position"),
     more("flip_screen"),
@@ -126,6 +158,8 @@ pub const TILES: &[Tile] = &[
     more("automatic_bitrate"),
     more("stream_size"),
     more("stream_health"),
+    more("monitor_switch"),
+    more("stream_volume"),
     more("night_mode"),
     more("headphone_surround"),
     more("audio_haptics"),
@@ -133,6 +167,7 @@ pub const TILES: &[Tile] = &[
     more("image_clipboard_send"),
     more("image_clipboard_receive"),
     more("host_menu"),
+    more("privacy_curtain"),
     more("usb_devices"),
     more("waveform_haptics"),
     more("controller_settings"),
@@ -192,11 +227,17 @@ pub struct Offer {
 
 impl Offer {
     pub fn action(id: &str) -> Self {
-        Self { id: id.into(), on: None }
+        Self {
+            id: id.into(),
+            on: None,
+        }
     }
 
     pub fn switch(id: &str, on: bool) -> Self {
-        Self { id: id.into(), on: Some(on) }
+        Self {
+            id: id.into(),
+            on: Some(on),
+        }
     }
 }
 
@@ -232,20 +273,30 @@ pub type Buttons = BTreeMap<Hotkey, String>;
 pub fn assignable(tile: &Tile) -> bool {
     tile.label.is_some()
         && tile.place != Place::More
-        && !matches!(tile.id, "rate_change" | "close_game" | "suspend_game" | "resume_game")
+        && !matches!(
+            tile.id,
+            "rate_change" | "close_game" | "suspend_game" | "resume_game"
+        )
 }
 
 /// A saved choice as this version reads it: a settings file from before Quit game was one choice
 /// may name close_game, which is Quit game now.
 pub fn saved_choice(saved: &str) -> &str {
-    if saved == "close_game" { "quit_game" } else { saved }
+    if saved == "close_game" {
+        "quit_game"
+    } else {
+        saved
+    }
 }
 
 fn button_tile(key: Hotkey, buttons: &Buttons) -> Option<&'static str> {
     let default = || TILES.iter().find(|t| t.hotkey == Some(key)).map(|t| t.id);
     match buttons.get(&key).map(|saved| saved_choice(saved)) {
         Some(NO_TILE) => None,
-        Some(id) => tile(id).filter(|t| assignable(t)).map(|t| t.id).or_else(default),
+        Some(id) => tile(id)
+            .filter(|t| assignable(t))
+            .map(|t| t.id)
+            .or_else(default),
         None => default(),
     }
 }
@@ -262,7 +313,10 @@ impl std::fmt::Display for UnknownTile {
 
 /// Validates every offered tile ID against [`TILES`] and resolves each controller [`Hotkey`] to
 /// the tile it runs for this stream (only offered tiles are bound).
-pub(crate) fn resolve_buttons(offers: &[Offer], buttons: &Buttons) -> Result<BTreeMap<Hotkey, &'static str>, UnknownTile> {
+pub(crate) fn resolve_buttons(
+    offers: &[Offer],
+    buttons: &Buttons,
+) -> Result<BTreeMap<Hotkey, &'static str>, UnknownTile> {
     for offer in offers {
         if offer.id == CLOSE || tile(&offer.id).is_none() {
             return Err(UnknownTile(offer.id.clone()));
@@ -351,7 +405,7 @@ pub fn mode_line(width: u32, height: u32, fps: u32, format: u32, hdr: bool) -> O
 /// out, `{"ok": …}` or `{"error": code, "detail": …}`.
 pub mod json {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     #[derive(Deserialize)]
     #[serde(tag = "op", rename_all = "snake_case")]
@@ -376,15 +430,28 @@ pub mod json {
             host_platform: Option<String>,
         },
         /// The header's line for the stream's mode ([`mode_line`]); null while it is not known.
-        ModeLine { width: u32, height: u32, fps: u32, format: u32, hdr: bool },
+        ModeLine {
+            width: u32,
+            height: u32,
+            fps: u32,
+            format: u32,
+            hdr: bool,
+        },
         /// Each tile ID's label key ([`label`]), for the Control Center cards, Add, Return and the ways out.
         Labels,
         /// Android's stream hotkeys with the user's `bindings` ([`shortcuts::bound`]).
         Hotkeys { bindings: shortcuts::HotkeyBindings },
         /// A hotkey's new chord: its saved keys, or why it is refused ([`shortcuts::check_hotkey`]).
-        CheckHotkey { id: String, keys: Vec<String>, bindings: shortcuts::HotkeyBindings },
+        CheckHotkey {
+            id: String,
+            keys: Vec<String>,
+            bindings: shortcuts::HotkeyBindings,
+        },
         /// Whether a hotkey may go back to its default: null, or why not ([`shortcuts::check_reset`]).
-        CheckReset { id: String, bindings: shortcuts::HotkeyBindings },
+        CheckReset {
+            id: String,
+            bindings: shortcuts::HotkeyBindings,
+        },
     }
 
     /// Why a request was refused: a code and what it names.
@@ -417,9 +484,19 @@ pub mod json {
 
     fn answer(request: Request) -> Result<Value, Refusal> {
         Ok(match request {
-            Request::BuiltIns { saved, host_platform } => {
+            Request::BuiltIns {
+                saved,
+                host_platform,
+            } => {
                 let platform = crate::http::HostPlatform::parse(host_platform.as_deref());
-                let saved: Vec<_> = saved.into_iter().map(|keys| shortcuts::Shortcut { id: String::new(), name: String::new(), keys }).collect();
+                let saved: Vec<_> = saved
+                    .into_iter()
+                    .map(|keys| shortcuts::Shortcut {
+                        id: String::new(),
+                        name: String::new(),
+                        keys,
+                    })
+                    .collect();
                 Value::Array(shortcuts::built_ins_for_platform(&saved, platform).iter().map(|b| {
                     let keys = keys(b.keys);
                     json!({"id": b.id, "label": shortcuts::chord_label_for_platform(&keys, platform), "keys": keys})
@@ -436,31 +513,53 @@ pub mod json {
                 scratch.save(None, &name, &keys, "check")?;
                 json!(scratch.data[0].keys)
             }
-            Request::ChordLabel { keys, host_platform } => {
+            Request::ChordLabel {
+                keys,
+                host_platform,
+            } => {
                 let platform = crate::http::HostPlatform::parse(host_platform.as_deref());
                 json!(shortcuts::chord_label_for_platform(&keys, platform))
             }
-            Request::ModeLine { width, height, fps, format, hdr } => json!(mode_line(width, height, fps, format, hdr)),
+            Request::ModeLine {
+                width,
+                height,
+                fps,
+                format,
+                hdr,
+            } => json!(mode_line(width, height, fps, format, hdr)),
             Request::Labels => {
                 let ids = [CLOSE, ADD].into_iter().chain(TILES.iter().map(|t| t.id));
-                Value::Object(ids.filter_map(|id| label(id).map(|l| (id.to_string(), json!(l.key)))).collect())
+                Value::Object(
+                    ids.filter_map(|id| label(id).map(|l| (id.to_string(), json!(l.key))))
+                        .collect(),
+                )
             }
             Request::Hotkeys { bindings } => {
                 let client = shortcuts::Client::Android;
-                Value::Array(shortcuts::bound(client, &bindings).iter().map(|b| {
-                    let default = keys(shortcuts::find_hotkey(b.id).expect("listed").keys);
-                    json!({
-                        "id": b.id,
-                        "chord": b.keys.as_deref().map(chord),
-                        "default": chord(&default),
-                        "changed": b.changed,
-                        "old": b.old.iter().map(|k| chord(k)).collect::<Vec<_>>(),
-                        "taken": b.taken,
-                    })
-                }).collect())
+                Value::Array(
+                    shortcuts::bound(client, &bindings)
+                        .iter()
+                        .map(|b| {
+                            let default = keys(shortcuts::find_hotkey(b.id).expect("listed").keys);
+                            json!({
+                                "id": b.id,
+                                "chord": b.keys.as_deref().map(chord),
+                                "default": chord(&default),
+                                "changed": b.changed,
+                                "old": b.old.iter().map(|k| chord(k)).collect::<Vec<_>>(),
+                                "taken": b.taken,
+                            })
+                        })
+                        .collect(),
+                )
             }
             Request::CheckHotkey { id, keys, bindings } => {
-                json!(shortcuts::check_hotkey(shortcuts::Client::Android, &id, &keys, &bindings)?)
+                json!(shortcuts::check_hotkey(
+                    shortcuts::Client::Android,
+                    &id,
+                    &keys,
+                    &bindings
+                )?)
             }
             Request::CheckReset { id, bindings } => {
                 shortcuts::check_reset(shortcuts::Client::Android, &id, &bindings)?;

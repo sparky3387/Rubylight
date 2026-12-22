@@ -157,8 +157,7 @@ pub fn decide(settings: &mut Settings, record: &mut HostRecord, known: &Known, r
             eprintln!("nightjar: sharper colored text: starting without it ({why:?}): PC packed modes {} ({from}), 4:4:4 decodable {:#x}",
                 input.host_packed.map_or_else(|| "unknown".to_owned(), |modes| format!("{modes:#x}")), input.decodable);
             let note = match notice(why) {
-                Some(text) if record.claim_notice(NOTICE_PACKED_UNAVAILABLE) => {
-                    record_changed = true;
+                Some(text) if !record.notices.contains(NOTICE_PACKED_UNAVAILABLE) => {
                     // The packed check's own reason, such as a packed picture larger than the decoder opens, says more.
                     Some(device_note.unwrap_or_else(|| tr(text).to_owned()))
                 }
@@ -189,12 +188,12 @@ pub fn gpu_check(settings: &Settings, missing: impl Fn(&'static str) -> Option<S
     }
 }
 
-/// A stream started, `packed` with full chroma and the modes its DESCRIBE offered: they are kept
-/// for the next launch, a refusal ends, and the notice is said again should it stop working
-/// there. True when `record` changed.
-pub fn started(record: &mut HostRecord, packed: bool, describe_modes: u8) -> bool {
+/// Remember a fallback only when the stream can actually show it. A canceled or failed
+/// decoder probe must leave the notice available for the next launch. A successful
+/// packed stream remembers its modes and clears any earlier refusal and notice.
+pub fn started(record: &mut HostRecord, packed: bool, describe_modes: u8, fallback_notice: bool) -> bool {
     if !packed {
-        return false;
+        return fallback_notice && record.claim_notice(NOTICE_PACKED_UNAVAILABLE);
     }
     let kept = record.full_chroma.started(describe_modes);
     record.reset_notice(NOTICE_PACKED_UNAVAILABLE) | kept
@@ -429,8 +428,12 @@ mod tests {
     fn a_pc_without_either_way_starts_without_it_once_said() {
         let (mut settings, mut record) = (on(), HostRecord::default());
         let decision = decide(&mut settings, &mut record, &packed_pc(Some(0)), false, || panic!("no decode is spent"));
-        assert_eq!(decision, Decision { pick: Pick::Without(Why::Host), modes: 0, note: Some(HOST_NOTICE.to_owned()), record_changed: true });
+        assert_eq!(decision, Decision { pick: Pick::Without(Why::Host), modes: 0, note: Some(HOST_NOTICE.to_owned()), record_changed: false });
         assert!(decision.modes == 0 && !settings.prefer_yuv444, "the launch asks for neither");
+        // Cancel during the new plain HEVC probe. The next attempt must still explain the fallback.
+        let retry = decide(&mut on(), &mut record, &packed_pc(Some(0)), false, || unreachable!());
+        assert_eq!(retry.note, decision.note);
+        assert!(started(&mut record, false, 0, retry.note.is_some()));
         // The next start there says nothing more.
         let mut settings = on();
         let decision = decide(&mut settings, &mut record, &packed_pc(Some(0)), false, || panic!("no decode is spent"));
@@ -465,11 +468,13 @@ mod tests {
         // The launch then decides as for a decoder without either way: without it, said once per PC.
         let mut record = HostRecord::default();
         let missing = Known { renderer_missing: true, ..known(SCM_444, Some(HEVC8), &DECODES_444) };
-        for said in [true, false] {
+        // A successful stream with hidden warnings must not consume the notice.
+        for (hidden, pending) in [(true, true), (false, true), (false, false)] {
             let mut settings = on();
             let decision = decide(&mut settings, &mut record, &missing, false, || (0, None));
             assert_eq!(decision.pick, Pick::Without(Why::Decoder(NO_GPU_RENDERER.to_owned())));
-            assert_eq!(decision.note.as_deref(), said.then_some(DEVICE_NOTICE));
+            assert_eq!(decision.note.as_deref(), pending.then_some(DEVICE_NOTICE));
+            assert_eq!(started(&mut record, false, 0, decision.note.is_some() && !hidden), pending && !hidden);
             assert!(!settings.prefer_yuv444 && decision.modes == 0);
         }
     }
@@ -506,8 +511,8 @@ mod tests {
         // So does a stream that starts with it; one without it changes nothing.
         refused(&mut record);
         record.claim_notice(NOTICE_PACKED_UNAVAILABLE);
-        assert!(!started(&mut record, false, HEVC8));
-        assert!(started(&mut record, true, HEVC8));
+        assert!(!started(&mut record, false, HEVC8, false));
+        assert!(started(&mut record, true, HEVC8, false));
         assert!(!record.full_chroma.refused && record.full_chroma.modes == Some(HEVC8));
         assert!(record.claim_notice(NOTICE_PACKED_UNAVAILABLE), "said again");
         // The kept modes rule out a device without them before the next launch.

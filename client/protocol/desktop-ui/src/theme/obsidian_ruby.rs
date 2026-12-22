@@ -262,7 +262,7 @@ pub const SURFACE_HUD_FILL: Color32 = rgba(0x11, 0x13, 0x19, 0xD8);
 pub const SURFACE_HUD_RIM: Color32 = rgba(0xFF, 0xFF, 0xFF, 0x24);
 pub const SURFACE_HUD_LABEL: Color32 = NIGHT_ON_SURFACE;
 
-pub const DRAWER_PANEL_FILL: Color32 = rgba(0x11, 0x13, 0x19, 0xF4);
+pub const DRAWER_PANEL_FILL: Color32 = NIGHT_SURFACE;
 pub const DRAWER_PANEL_RIM: Color32 = rgba(0xFF, 0xFF, 0xFF, 0x22);
 pub const DRAWER_PANEL_RIM_TOP: Color32 = rgba(0xFF, 0xFF, 0xFF, 0x30);
 pub const DRAWER_CARD_FILL: Color32 = NIGHT_SURFACE_HIGH;
@@ -273,3 +273,28 @@ pub const DRAWER_TAB_BAR_FILL: Color32 = NIGHT_SURFACE_LOW;
 pub const DRAWER_LABEL: Color32 = NIGHT_ON_SURFACE;
 pub const DRAWER_LABEL_SECONDARY: Color32 = NIGHT_ON_SURFACE_VARIANT;
 pub const DRAWER_SCRIM: Color32 = rgba(0x05, 0x06, 0x08, 0x52);
+
+// ---------------------------------------------------------------------------
+// AI Agent Active / Paused zero-blur HUD tokens (autonomous teal / override amber)
+// Distinct from Ruby Play (#CE1E49) and soft-danger (#66282B).
+// ---------------------------------------------------------------------------
+pub const AGENT_ACTIVE_BORDER: Color32 = rgb(0x14B8A6);
+pub const AGENT_ACTIVE_FILL: Color32 = rgba(0x04, 0x2F, 0x2E, 0xE6);
+pub const AGENT_ACTIVE_RIM: Color32 = rgb(0x2DD4BF);
+pub const AGENT_ACTIVE_INK: Color32 = rgb(0xCCFBF1);
+
+pub const AGENT_PAUSED_BORDER: Color32 = rgb(0xF59E0B);
+pub const AGENT_PAUSED_FILL: Color32 = rgba(0x2D, 0x1E, 0x06, 0xE6);
+pub const AGENT_PAUSED_RIM: Color32 = rgb(0xFBBF24);
+pub const AGENT_PAUSED_INK: Color32 = rgb(0xFEF3C7);
+
+// High-contrast AAA variants (>= 7:1 on solid black)
+pub const HC_AGENT_ACTIVE_BORDER: Color32 = rgb(0x5EEAD4);
+pub const HC_AGENT_ACTIVE_FILL: Color32 = rgb(0x000000);
+pub const HC_AGENT_ACTIVE_RIM: Color32 = rgb(0x99F6E4);
+pub const HC_AGENT_ACTIVE_INK: Color32 = rgb(0xFFFFFF);
+
+pub const HC_AGENT_PAUSED_BORDER: Color32 = rgb(0xFCD34D);
+pub const HC_AGENT_PAUSED_FILL: Color32 = rgb(0x000000);
+pub const HC_AGENT_PAUSED_RIM: Color32 = rgb(0xFEF08A);
+pub const HC_AGENT_PAUSED_INK: Color32 = rgb(0xFFFFFF);

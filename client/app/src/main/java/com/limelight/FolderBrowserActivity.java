@@ -18,6 +18,7 @@ import android.view.Gravity;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.StringRes;
@@ -77,8 +78,9 @@ public final class FolderBrowserActivity extends NightjarActivity {
     private ComputerManagerService.ComputerManagerBinder manager;
     private final ServiceConnection service = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (!(binder instanceof ComputerManagerService.ComputerManagerBinder)) return;
             manager = (ComputerManagerService.ComputerManagerBinder) binder;
-            start();
+            start(manager);
         }
         @Override public void onServiceDisconnected(ComponentName name) { manager = null; }
     };
@@ -112,19 +114,28 @@ public final class FolderBrowserActivity extends NightjarActivity {
                 .putExtra(EXTRA_PC_UUID, computer.uuid).putExtra(EXTRA_PC_NAME, computer.displayName()));
     }
 
-    private void start() {
+    private void start(ComputerManagerService.ComputerManagerBinder boundManager) {
+        if (work.computer != null || work.folders != null || work.folder != null || work.loading) {
+            return;
+        }
         String uuid = getIntent().getStringExtra(EXTRA_PC_UUID);
-        ComputerDetails saved = uuid == null ? null : manager.getComputer(uuid);
-        if (saved == null || saved.serverCert == null) {
+        if (uuid == null || uuid.isEmpty()) {
             work.fail(getString(R.string.folders_pair_first));
             work.dropDeferred();
             return;
         }
-        work.start(new ComputerDetails(saved), manager.getUniqueId());
+        work.startFromService(uuid, boundManager);
     }
 
     private void navigateBack() {
-        if (!work.up()) finish();
+        boolean atRoot = work.folder == null;
+        if (!work.up()) {
+            finish();
+            return;
+        }
+        if (atRoot && work.transfer != null) {
+            Toast.makeText(this, R.string.folders_busy, Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void refresh() {
@@ -300,12 +311,16 @@ public final class FolderBrowserActivity extends NightjarActivity {
         saveSize = -1;
         if (result != RESULT_OK || data == null || data.getData() == null) return;
         if (request == UPLOAD) work.upload(data.getData());
-        else if (request == SAVE && (folderId == null || file == null)) work.dropPicked(data.getData(), getString(R.string.folders_save_lost));
+        else if (request == SAVE && (folderId == null || file == null)) work.dropPicked(data.getData(), getString(R.string.folders_save_lost),
+                !FolderTransferIo.documentHasExistingContent(getContentResolver(), data.getData()));
         else if (request == SAVE) work.download(folderId, file, size, data.getData());
     }
 
     @Override protected void onDestroy() {
-        if (bound) unbindService(service);
+        if (bound) {
+            bound = false;
+            unbindService(service);
+        }
         super.onDestroy();
     }
 
@@ -333,6 +348,11 @@ public final class FolderBrowserActivity extends NightjarActivity {
         String key;
         /** The document picked for a download (before Android 10): deleted when the transfer is dropped unstarted. */
         Uri picked;
+        /**
+         * Whether {@link #picked} was empty when picked, so ours to delete on failure or cancel.
+         * A document that already held content is the user's file and is never deleted.
+         */
+        boolean deletePicked = true;
 
         Transfer(boolean upload, String name, long total) {
             this.upload = upload;
@@ -377,8 +397,47 @@ public final class FolderBrowserActivity extends NightjarActivity {
         private String deferredFolder, deferredFile;
         private long deferredSize = -1;
         private Uri deferredTarget;
+        /** Whether {@link #deferredTarget} was empty when picked; see {@link Transfer#deletePicked}. */
+        private boolean deferredDeleteTarget = true;
 
-        public FolderWork(Application application) { super(application); }
+        public FolderWork(Application application) {
+            super(application);
+            // Orphaned pending Downloads rows from a previous process are swept here,
+            // before this process can own a pending row of its own.
+            transfers.execute(() -> FolderTransferIo.sweepPendingDownloads(
+                    application.getContentResolver()));
+        }
+
+        void startFromService(String uuid, ComputerManagerService.ComputerManagerBinder boundManager) {
+            if (computer != null || folders != null || folder != null || loading || cleared || executor.isShutdown()) {
+                return;
+            }
+            if (uuid == null || uuid.isEmpty() || boundManager == null) {
+                fail(text(R.string.folders_pair_first));
+                dropDeferred();
+                return;
+            }
+            int current = begin();
+            executor.execute(() -> {
+                ComputerDetails saved = boundManager.getComputer(uuid);
+                if (saved == null || saved.serverCert == null) {
+                    main.post(() -> {
+                        if (cleared || current != generation) return;
+                        loading = false;
+                        fail(text(R.string.folders_pair_first));
+                        dropDeferred();
+                    });
+                    return;
+                }
+                ComputerDetails copy = new ComputerDetails(saved);
+                String uid = boundManager.getUniqueId();
+                main.post(() -> {
+                    if (cleared || current != generation) return;
+                    loading = false;
+                    start(copy, uid);
+                });
+            });
+        }
 
         void start(ComputerDetails computer, String uniqueId) {
             this.computer = computer;
@@ -399,14 +458,25 @@ public final class FolderBrowserActivity extends NightjarActivity {
             if (deferredTarget == null) return;
             Uri target = deferredTarget;
             deferredTarget = null;
-            dropPicked(target, error);
+            dropPicked(target, error, deferredDeleteTarget);
+        }
+
+        void dropPicked(Uri document, String why) {
+            dropPicked(document, why, true);
         }
 
         /**
          * Deletes the document the save dialog created for a download that will not run, and shows {@code why},
-         * with where the document stays when it cannot be deleted.
+         * with where the document stays when it cannot be deleted. A document that already held content
+         * ({@code delete} false) is the user's file and stays, undeleted.
          */
-        void dropPicked(Uri document, String why) {
+        void dropPicked(Uri document, String why, boolean delete) {
+            if (!delete) {
+                error = why;
+                canRetry = false;
+                changed();
+                return;
+            }
             ContentResolver resolver = getApplication().getContentResolver();
             transfers.execute(() -> {
                 String left = discard(resolver, document, true);
@@ -505,6 +575,8 @@ public final class FolderBrowserActivity extends NightjarActivity {
                 deferredFile = file;
                 deferredSize = listed;
                 deferredTarget = target;
+                deferredDeleteTarget = !FolderTransferIo.documentHasExistingContent(
+                        getApplication().getContentResolver(), target);
                 return;
             }
             if (computer == null) return;
@@ -515,6 +587,11 @@ public final class FolderBrowserActivity extends NightjarActivity {
             if (target == null) run.key = key(folderId, file);
             run.picked = target;
             ContentResolver resolver = getApplication().getContentResolver();
+            // A picked document that already held content is the user's file: a failed
+            // download must not delete it (as FileTransferActivity guards).
+            if (target != null) {
+                run.deletePicked = !FolderTransferIo.documentHasExistingContent(resolver, target);
+            }
             run.job = () -> {
                 Uri uri = target;
                 try {
@@ -529,7 +606,8 @@ public final class FolderBrowserActivity extends NightjarActivity {
                     end(run, null, text(target == null ? R.string.folders_downloaded : R.string.folders_saved, stored),
                             false, null);
                 } catch (IOException | RuntimeException e) {
-                    end(run, e, null, false, uri == null ? null : discard(resolver, uri, target != null));
+                    end(run, e, null, false, uri == null ? null
+                            : (target == null || run.deletePicked) ? discard(resolver, uri, target != null) : null);
                 }
             };
             enqueue(run);
@@ -593,11 +671,14 @@ public final class FolderBrowserActivity extends NightjarActivity {
             if (transfer != null) transfer.cancel.cancel();
         }
 
-        /** Drops the waiting transfers; a document picked for one of them is deleted, never left empty. */
+        /**
+         * Drops the waiting transfers; a document picked for one of them that was empty when picked
+         * is deleted, never left empty. One that already held content is the user's file and stays.
+         */
         private void dropWaiting() {
             java.util.List<Uri> picked = new java.util.ArrayList<>();
             for (Transfer run : waiting) {
-                if (run.picked != null) picked.add(run.picked);
+                if (run.picked != null && run.deletePicked) picked.add(run.picked);
             }
             waiting.clear();
             if (picked.isEmpty()) return;

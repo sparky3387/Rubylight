@@ -489,7 +489,10 @@ fn locked_tagged_still_frame_stays_armed_for_inter_frame_reprojection() {
     );
     let still = p.warp(5, SETTLED + 1000);
     assert!(!still.active, "zero shift draws as identity");
-    assert!(still.armed, "locked tagged frame keeps inter-frame redraw armed");
+    assert!(
+        still.armed,
+        "locked tagged frame keeps inter-frame redraw armed"
+    );
 }
 
 #[test]
@@ -743,4 +746,117 @@ fn update_weight_stays_monotonic_when_queried_with_earlier_timestamp() {
         (slightly_later.pixels[0] - at_half.pixels[0]).abs() < 1.0,
         "must advance by ~1 ms, not rewind to 20 ms: {slightly_later:?} vs {at_half:?}"
     );
+}
+
+#[test]
+fn extrapolated_tags_advance_stick_held_time_and_do_not_overshoot_stopped_mouse() {
+    // 1) Stick extrapolation advances controller_held_us by ahead * frame_period_us so a dropped
+    //    or late tag does not overshoot by a full frame of stick turn.
+    let mut p = Predictor::new(Some(0));
+    p.set_fps(60.0);
+    p.on_model(model(false, true));
+    p.warp(0, SETTLED - 200_000);
+    p.note_controller(0, (32767, 0), SETTLED);
+    // Tag for frame 10 reflects packet 1 held 10 ms; frame 11 tag is missing.
+    p.on_tags(
+        &tags(&[Tag {
+            frame: 10,
+            controller_seq: 1,
+            controller_held_us: 10_000,
+            ..Tag::default()
+        }]),
+        SETTLED + 20_000,
+    );
+    // Drawn at SETTLED + 50 ms: frame 10 had 40 ms unreflected, frame 11 (1 frame later = 16.667 ms)
+    // has ~23.333 ms unreflected (-23.33 px), NOT 40 ms (-40 px).
+    let warp = p.warp(11, SETTLED + 50_000);
+    assert!(
+        (warp.pixels[0] - (-23.333)).abs() < 0.2,
+        "extrapolated stick must advance held_us by 1 frame: {warp:?}"
+    );
+
+    // 2) Mouse flick-and-stop: extrapolated tag must not overshoot client's sent mouse sum and
+    //    produce a backwards warp snap.
+    let mut pm = Predictor::new(None);
+    pm.on_model(model(true, false));
+    pm.warp(0, SETTLED - 200_000);
+    pm.note_mouse(220, 0, SETTLED);
+    pm.on_tags(
+        &tags(&[
+            Tag {
+                frame: 10,
+                mouse_x: 100,
+                ..Tag::default()
+            },
+            Tag {
+                frame: 11,
+                mouse_x: 200,
+                ..Tag::default()
+            },
+        ]),
+        SETTLED,
+    );
+    // Unclamped extrapolation would predict mouse_x = 300 -> unreflected = -80 -> +40 px backwards!
+    let flick_stop = pm.warp(12, SETTLED + 1);
+    assert_eq!(
+        flick_stop.pixels,
+        [0.0, 0.0],
+        "stopped flick must not snap backwards: {flick_stop:?}"
+    );
+    assert!(!flick_stop.active);
+}
+
+#[test]
+fn late_out_of_order_tags_do_not_clobber_active_ring_slots() {
+    let mut p = Predictor::new(None);
+    p.on_model(model(true, false));
+    p.warp(0, SETTLED - 200_000);
+    p.note_mouse(500, 0, SETTLED);
+    // Current frame 100 lands in slot 100 % 64 = 36.
+    p.on_tags(
+        &tags(&[Tag {
+            frame: 100,
+            mouse_x: 400,
+            ..Tag::default()
+        }]),
+        SETTLED,
+    );
+    // Very late UDP packet for frame 36 (same slot 36 % 64 = 36) arrives out of order.
+    p.on_tags(
+        &tags(&[Tag {
+            frame: 36,
+            mouse_x: 10,
+            ..Tag::default()
+        }]),
+        SETTLED + 1,
+    );
+    // Frame 100's tag must still be intact (unreflected = 100 -> -50 px).
+    let warp = p.warp(100, SETTLED + 2);
+    assert_eq!(warp.pixels, [-50.0, 0.0]);
+    assert_eq!(p.status(SETTLED + 2).extrapolated, 0);
+}
+
+#[test]
+fn sub_threshold_inactive_shift_zeroes_pixels_and_uv() {
+    let mut p = Predictor::new(None);
+    p.on_model(Model {
+        mouse_gain: [-0.005, 0.0],
+        ..model(true, false)
+    });
+    p.warp(0, SETTLED - 200_000);
+    p.note_mouse(1, 0, SETTLED);
+    p.on_tags(
+        &tags(&[Tag {
+            frame: 1,
+            mouse_x: 0,
+            ..Tag::default()
+        }]),
+        SETTLED,
+    );
+    // 1 * -0.005 = -0.005 px (< 0.01 active floor): must report zero pixels and uv so presenters
+    // do not wake every refresh thinking a non-zero shift is on screen.
+    let warp = p.warp(1, SETTLED + 1);
+    assert!(!warp.active && warp.armed);
+    assert_eq!(warp.pixels, [0.0, 0.0]);
+    assert_eq!(warp.uv, [0.0, 0.0]);
 }

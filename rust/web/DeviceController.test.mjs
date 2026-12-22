@@ -36,7 +36,7 @@ test('a stored type is read back, another host\'s name included, and the host se
 
 test('the editor shows the controller type and opens on one it does not know', () => {
   const body = props => render(DeviceEditor, { props: { client: client(props), sleepUnavailable: null } }).body;
-  const section = html => /<details class="override[^>]*><summary[^>]*>Controller</.exec(html)[0];
+  const section = html => /<details class="override[^>]*><summary[^>]*>Controller[\s\S]*?<\/summary>/.exec(html)[0];
   assert.match(body({}), /Virtual controller type/);
   assert.doesNotMatch(section(body({ config_overrides: { gamepad: 'vhf_switch' } })), /\sopen/);
   assert.match(section(body({ config_overrides: { gamepad: 'joycon' } })), /\sopen/);

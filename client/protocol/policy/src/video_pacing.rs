@@ -65,8 +65,14 @@ pub fn drop_queued_frames(mode: i32) -> bool {
         Some(FramePacingMode::MaxSmoothness | FramePacingMode::CapFps)
     )
 }
+/// Open the turn at the nearest refresh. A full refresh of look-ahead puts the
+/// previous tick right on the boundary at 2x, 3x and 4x, so a few microseconds
+/// of jitter can alternate short and long turns without changing the frame count.
+pub fn frame_due_from_ns(due_ns: i64, iv_ns: i64) -> i64 {
+    due_ns.saturating_sub(iv_ns.max(0) / 2)
+}
 pub fn is_frame_due(due_ns: i64, vsync_ns: i64, iv_ns: i64) -> bool {
-    i128::from(vsync_ns) + i128::from(iv_ns / 2) >= i128::from(due_ns)
+    vsync_ns >= frame_due_from_ns(due_ns, iv_ns)
 }
 pub fn frame_interval_ns(fps_mhz: i32) -> Option<i64> {
     (MIN_FPS_MILLI_HZ..=MAX_FPS_MILLI_HZ)
@@ -233,10 +239,11 @@ pub struct RefreshSlots {
 
 impl RefreshSlots {
     /// Longest continuous 1-refresh hold before shedding the latched offset back onto `earliest`.
-    /// Short decode/network bursts (< 3 s, nightjar#194) keep consecutive refreshes untouched, while
-    /// a permanently latched +1-refresh hold (e.g. +50 ppm drift crossing a latch edge in Balanced,
-    /// nightjar#7) releases after 3 s instead of holding +16.7 ms latency for the rest of the stream.
-    pub const SUSTAINED_HOLD_NS: i64 = 3_000_000_000;
+    /// Short decode/network bursts (< 300 ms, nightjar#194) keep consecutive refreshes untouched,
+    /// while a permanently latched +1-refresh hold (e.g. +50 ppm drift crossing a latch edge in
+    /// Balanced, nightjar#7) releases after 300 ms instead of holding +16.7 ms latency for the rest
+    /// of the stream.
+    pub const SUSTAINED_HOLD_NS: i64 = 300_000_000;
 
     pub fn new() -> Self {
         Self::default()
@@ -662,6 +669,47 @@ pub fn fps_follows_display(vrr: bool, fps: i32, panel_max_hz: f32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn balanced_uses_even_turns_when_decode_straddles_the_previous_refresh() {
+        // A frame can be ready just before or just after the refresh *before* its turn.
+        // Counting frames alone misses alternating short and long gaps at the same FPS.
+        for (fps, multiple) in [
+            (60_000, 2),
+            (59_940, 2),
+            (45_000, 2),
+            (40_000, 3),
+            (30_000, 4),
+        ] {
+            let hz = i64::from(fps) * multiple;
+            let period = 1_000_000_000_000_i64;
+            let refresh = (period + hz / 2) / hz;
+            let at = |tick: i64| 1_000_000_000 + (tick * period + hz / 2) / hz;
+            let mut due = 0;
+            let mut frame = 0;
+            let mut missed = false;
+            for tick in 0..1200 {
+                let vsync = at(tick) + [0, 2000, 5000, -6000, 8000, -1000, 3000][tick as usize % 7];
+                if !is_frame_due(due, vsync, refresh) {
+                    continue;
+                }
+                let ready = at(frame * multiple) - refresh
+                    + [350_000, -320_000, -120_000, 210_000, -60_000][frame as usize % 5];
+                if ready > vsync {
+                    missed = true;
+                    continue;
+                }
+                assert_eq!(tick, frame * multiple, "{fps} mHz, frame {frame}");
+                due =
+                    next_frame_time_ns_for_vsync(if missed { 0 } else { due }, vsync, refresh, fps)
+                        .unwrap();
+                missed = false;
+                frame += 1;
+            }
+            assert_eq!(frame, 1200 / multiple);
+        }
+    }
+
     fn pm(id: i32, hz: f32, alts: &[f32]) -> PanelMode<'_> {
         PanelMode {
             id,
@@ -735,7 +783,7 @@ mod tests {
         // 60 fps on 90 Hz normal 3:2 pulldown keeps due_ns + iv (600 frames in 900 ticks).
         let iv_90 = 11_111_111_i64;
         let mut due_90 = 0_i64;
-        let mut rendered_90 = 0;
+        let mut rendered_90 = 0_i32;
         for tick in 0..900_i64 {
             let v = 1_000_000_000 + (tick * 1_000_000_000 + 45) / 90;
             if is_frame_due(due_90, v, iv_90) {
@@ -747,7 +795,7 @@ mod tests {
         // 59.94 fps on 60 Hz with +-5 us jitter keeps exact rate over 10 minutes.
         let iv_60 = 16_666_667_i64;
         let mut due_frac = 0_i64;
-        let mut rendered_frac = 0;
+        let mut rendered_frac = 0_i32;
         for tick in 0..(60 * 600_i64) {
             let jitter = if tick % 2 == 0 { 5_000 } else { -5_000 };
             let v = 1_000_000_000 + (tick * 1_000_000_000 + 30) / 60 + jitter;
@@ -789,8 +837,9 @@ mod tests {
     #[test]
     fn refresh_slots_releases_sustained_one_refresh_hold_while_preserving_short_bursts() {
         // 60 Hz panel (Shield TV Balanced, nightjar#7): one early frame latches a 1-refresh
-        // (+16.67 ms) hold. Short bursts (< 3 s) stay unshared; a continuous hold >= 3 s shares
-        // `earliest` once to clear the offset so all subsequent frames return to `hold_ns == 0`.
+        // (+16.67 ms) hold. Short bursts (< 300 ms) stay unshared; a continuous hold >= 300 ms
+        // shares `earliest` once to clear the offset so all subsequent frames return to
+        // `hold_ns == 0`.
         let (iv, lead) = (16_666_667_i64, 4_000_000_i64);
         let mut vsync = 1_000_000_000_i64;
         let mut slots = RefreshSlots::new();
@@ -800,16 +849,16 @@ mod tests {
         let s1 = slots.plan(vsync + 4_000_000, vsync, iv, lead);
         assert!(!s1.shared && s1.hold_ns == iv);
 
-        // Next 2 seconds (120 frames): stay held without sharing (nightjar#194 burst preservation).
-        for _ in 0..120 {
+        // The next 16 frames (267 ms): stay held without sharing (nightjar#194 burst preservation).
+        for _ in 0..16 {
             vsync += iv;
             let s = slots.plan(vsync + 2_000_000, vsync, iv, lead);
             assert!(!s.shared && s.hold_ns == iv);
         }
 
-        // Cross the 3-second sustained-hold threshold: one frame shares `earliest` (`hold_ns == 0`).
+        // Cross the 300 ms sustained-hold threshold: one frame shares `earliest` (`hold_ns == 0`).
         let mut released = false;
-        for _ in 0..70 {
+        for _ in 0..5 {
             vsync += iv;
             let s = slots.plan(vsync + 2_000_000, vsync, iv, lead);
             if s.shared {
@@ -819,7 +868,10 @@ mod tests {
             }
             assert_eq!(s.hold_ns, iv);
         }
-        assert!(released, "sustained 1-refresh hold must release after 3 s");
+        assert!(
+            released,
+            "sustained 1-refresh hold must release after 300 ms"
+        );
 
         // All subsequent frames stay cleanly at `hold_ns == 0` with zero sharing.
         for _ in 0..180 {

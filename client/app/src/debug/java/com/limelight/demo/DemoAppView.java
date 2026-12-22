@@ -7,6 +7,10 @@ import android.widget.AbsListView;
 import com.limelight.AppView;
 import com.limelight.utils.ServerHelper;
 
+/**
+ * Offline demo subclass of {@link AppView} backed by {@link DemoContext} that launches
+ * {@link DemoGameActivity} from game poster clicks.
+ */
 public final class DemoAppView extends AppView {
     @Override protected void attachBaseContext(Context base) {
         super.attachBaseContext(new DemoContext(base));

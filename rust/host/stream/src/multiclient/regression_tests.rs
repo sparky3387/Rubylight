@@ -29,7 +29,7 @@ fn sweep_unplugs_guest_pads_outside_state_lock() {
     sweep(&f.host);
     assert!(locked(&guests.pads).is_empty());
 
-    // Structural regression guard: `controller_sessions.unplug` must happen after the
+    // Structural regression guard: `controller_sessions.evict` must happen after the
     // `guests.state` lock scope ends in `sweep`.
     let source = include_str!("../multiclient.rs").replace("\r\n", "\n");
     let sweep_fn = &source[source.find("pub(crate) fn sweep(").unwrap()..];
@@ -37,10 +37,10 @@ fn sweep_unplugs_guest_pads_outside_state_lock() {
     let body = &sweep_fn[..sweep_end];
     let state_lock = body.find("locked(&guests.state)").unwrap();
     let reconcile = body.find("guests.reconcile_releases(").unwrap();
-    let unplug = body.find("h.controller_sessions.unplug(").unwrap();
+    let unplug = body.find("h.controller_sessions.evict(").unwrap();
     assert!(
         state_lock < reconcile && reconcile < unplug,
-        "sweep must drop guests.state before calling controller_sessions.unplug"
+        "sweep must drop guests.state before calling controller_sessions.evict"
     );
 }
 

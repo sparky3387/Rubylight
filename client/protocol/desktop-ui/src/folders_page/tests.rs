@@ -181,12 +181,14 @@ fn a_download_says_where_the_file_went_and_an_upload_its_name_then_lists_again()
     settle(&mut folders, 7);
     let dir = std::env::temp_dir();
     folders.download(7, &picked, "a.txt", 3, dir.clone());
-    assert!(folders
-        .state_for(7)
-        .unwrap()
-        .transfer
-        .as_ref()
-        .is_some_and(|t| !t.upload && t.name == "a.txt"));
+    assert!(
+        folders
+            .state_for(7)
+            .unwrap()
+            .transfer
+            .as_ref()
+            .is_some_and(|t| !t.upload && t.name == "a.txt")
+    );
     settle(&mut folders, 7);
     let said = folders.state_for(7).unwrap().done.clone().unwrap();
     assert!(
@@ -229,9 +231,7 @@ fn refusals_and_local_failures_are_shown_by_name() {
     settle(&mut folders, 7);
     let error = folders.state_for(7).unwrap().error.clone().unwrap();
     assert!(
-        error.contains("Nobody is signed in")
-            && error.contains("409")
-            && error.contains("nope"),
+        error.contains("Nobody is signed in") && error.contains("409") && error.contains("nope"),
         "{error}"
     );
 
@@ -352,7 +352,10 @@ fn a_second_transfer_says_one_is_running_and_a_closed_browser_takes_none() {
     folders.open(7, fake.clone(), waker());
     settle(&mut folders, 7);
     assert!(folders.download(7, &saves(), "a.txt", 3, std::env::temp_dir()));
-    assert!(folders.transferring(), "leaving the page now would cancel the download");
+    assert!(
+        folders.transferring(),
+        "leaving the page now would cancel the download"
+    );
     let local = std::env::temp_dir().join("nightjar-second-transfer.txt");
     assert!(folders.upload(7, &saves(), local.clone()));
     let said = folders.state_for(7).unwrap().transfer_error.clone();

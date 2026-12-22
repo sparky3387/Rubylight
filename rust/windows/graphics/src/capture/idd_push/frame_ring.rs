@@ -211,6 +211,9 @@ pub(super) enum Verdict {
     Renew,
     /// Rebuild the ring at the surface's real `(width, height, format)`.
     Reshape(u32, u32, u32),
+    /// The driver lost its GPU device: a typed device loss, not a generic
+    /// reopen, so capture recovery treats it like any other loss.
+    DeviceLost,
     Fail(String),
 }
 
@@ -241,9 +244,7 @@ pub(super) fn verdict(status: (u32, u32), surface: (u32, u32, u32), started: boo
         ring::STATUS_WRONG_ADAPTER => Verdict::Fail(
             "the Rubylight display renders on another GPU than the capture opened on; select that GPU or let Windows choose".into(),
         ),
-        ring::STATUS_DEVICE_LOST => {
-            Verdict::Fail("the Rubylight display driver lost its GPU device".into())
-        }
+        ring::STATUS_DEVICE_LOST => Verdict::DeviceLost,
         other => Verdict::Fail(format!("unknown Rubylight display driver status {other}")),
     }
 }

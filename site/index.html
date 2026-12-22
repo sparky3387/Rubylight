@@ -3,374 +3,330 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Rubylight · Low-Latency Game-Streaming Host for AMD Radeon and NVIDIA</title>
-<meta name="description" content="A free Windows game-streaming host written in Rust for AMD Radeon and NVIDIA: direct virtual-display &amp; UMDF2 gamepad drivers, D3D12 compute queues, native AMF and NVENC, Frame Warp, Real VRR, PyroWave, true HDR and co-op on one PC.">
-<meta name="color-scheme" content="dark light">
+<title>Rubylight 8.0 · Stream games and Windows apps</title>
+<meta name="description" content="Stream games from a Windows PC to Nightjar or Moonlight. With Workstation Mode, open apps on a separate desktop while someone plays at the PC. Free and open source.">
+<meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f3f4f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#090a0d" media="(prefers-color-scheme: dark)">
 <link rel="canonical" href="https://ramazankara.github.io/Rubylight/">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Rubylight">
-<meta property="og:title" content="Rubylight">
-<meta property="og:description" content="Low-latency game streaming in Rust for AMD Radeon and NVIDIA. Built for smooth motion, native drivers, true HDR and Moonlight.">
+<meta property="og:title" content="Rubylight 8.0 · Stream games and Windows apps">
+<meta property="og:description" content="Run Rubylight on your Windows PC. Connect from a TV, handheld, phone or laptop with Nightjar or Moonlight.">
 <meta property="og:url" content="https://ramazankara.github.io/Rubylight/">
 <meta property="og:image" content="https://ramazankara.github.io/Rubylight/og.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Rubylight — Low-latency Windows game-streaming host in Rust for AMD Radeon and NVIDIA.">
+<meta property="og:image:alt" content="Rubylight for Windows. A racing game on a monitor and a handheld.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="tokens.css">
 <link rel="stylesheet" href="style.css">
+<script defer src="gallery.js"></script>
 </head>
 <body class="landing">
 <a class="skip-link" href="#main">Skip to content</a>
-<!--
-  Architecture, capabilities and live diagnostic workflow for Rubylight.
-  site/build.py verifies synced 7.0 tokens, every link, media reference and #fragment on build.
--->
 <header class="topbar">
-  <div class="topbar-inner">
-    <a class="brand" href="index.html"><span class="mark" aria-hidden="true">R</span>Rubylight</a>
-    <nav class="topnav" aria-label="Site">
-      <a href="#features">Features</a>
-      <a href="#performance">Latency &amp; Smoothness</a>
-      <a href="#install">Install</a>
+  <div class="wrap bar">
+    <a class="brand" href="index.html"><img src="favicon.svg" width="30" height="30" alt="">Rubylight</a>
+    <nav class="topnav" aria-label="Main">
+      <a href="#workstation">Workstation Mode</a>
+      <a href="#tour">Console</a>
+      <a href="#nightjar">Nightjar</a>
       <a href="docs/index.html">Docs</a>
-      <a href="https://ramazankara.github.io/nightjar/">Nightjar</a>
-      <a href="https://github.com/RamazanKara/Rubylight">GitHub</a>
     </nav>
-    <a class="button small" href="{{download_url}}">Download {{download_label}}</a>
+    <a class="source" href="https://github.com/RamazanKara/Rubylight">GitHub
+      <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg>
+    </a>
+    <a class="button top-download" href="#install">Get started</a>
   </div>
 </header>
-
 <main id="main" tabindex="-1">
-<section class="hero">
-  <div class="wrap">
-    <p class="eyebrow">Rubylight {{download_label}} · Windows game-streaming host for Moonlight · formerly Butterpollo</p>
-    <h1>Low-latency streaming.<br><span class="accent">Built in Rust.</span><br>Radeon and NVIDIA.</h1>
-    <p class="lede">Stream any game from your Windows PC to a TV, handheld, phone, laptop or browser. Engineered end to end for smooth motion and minimal delay—with first-party display and gamepad drivers, GPU compute queues alongside your game, native AMF and NVENC, true HDR and per-game restoration when you finish.</p>
-    <div class="actions">
-      <a class="button" href="{{download_url}}">Download {{download_label}}</a>
-      <a class="button ghost" href="docs/getting-started.html">Get started</a>
-    </div>
-    <p class="fine">Windows 10 and 11, x64 · AMD Radeon with AMF or NVIDIA with NVENC · Free and open source (GPL-3.0) · Intel stays on <a href="https://github.com/RamazanKara/Rubylight/releases/tag/v2.6.0">Rubylight 2.6.x</a></p>
-
-    <div class="pillars">
-      <article class="pillar">
-        <p class="pillar-tag">Zero-overhead path</p>
-        <h3>Rust &amp; D3D12 compute</h3>
-        <p>Frame copies, scaling, HDR luminance measurement and colour conversion run on compute queues beside your game instead of stalling graphics work.</p>
-      </article>
-      <article class="pillar">
-        <p class="pillar-tag">First-party drivers</p>
-        <h3>Display &amp; gamepad built in</h3>
-        <p>Rubylight builds and signs its own virtual display driver and UMDF2 VHF virtual gamepad driver from source—controllers and displays work out of the box.</p>
-      </article>
-      <article class="pillar">
-        <p class="pillar-tag">Predictive pacing</p>
-        <h3>Frame Warp, Real VRR &amp; PyroWave</h3>
-        <p>With Nightjar, camera turns reflect on the next refresh, VRR screens keep your game’s cadence and PyroWave races the beam across wired links.</p>
-      </article>
-      <article class="pillar">
-        <p class="pillar-tag">Both GPU vendors</p>
-        <h3>First-class Radeon &amp; NVIDIA</h3>
-        <p>Direct AMF and NVENC pipelines with 10-bit HDR10+, Dolby Vision &amp; HLG, 4:4:4 colour, RTX HDR &amp; Video and auto-reverted per-game driver profiles.</p>
-      </article>
-    </div>
-  </div>
-</section>
-
-<section id="film" class="film">
-  <div class="wrap">
-    <video controls preload="none" playsinline width="1920" height="1080" poster="docs/media/readme/console-tour.webp" aria-label="Rubylight console tour">
-      <source src="docs/media/readme/console-tour.mp4" type="video/mp4">
-    </video>
-    <p class="caption">The Rubylight console in action: unified multi-launcher game library, per-game graphics driver profiles, live pipeline timings, stream history and diagnostics (demo library and sample data).</p>
-  </div>
-</section>
-
-<section id="tour" class="section">
-  <div class="wrap">
-    <p class="eyebrow">A closer look</p>
-    <h2>From desk to couch, without the fuss</h2>
-    <div class="spotlights">
-      <article class="spotlight">
-        <div class="spotlight-copy">
-          <h3>Ready to play in minutes</h3>
-          <p>Open <code>https://localhost:47990</code> on your PC and <b>Home</b> guides pairing and your first stream: scan a QR code in Nightjar or enter a PIN in any Moonlight client. Press <b>Ctrl+K</b> anywhere to jump to any game, device or setting.</p>
-          <p>When Windows, capture or the network misbehaves, <b>Help</b> reads your host log automatically and pinpoints what happened—from encoder hangs to firewall or display issues—with concrete steps to fix it.</p>
+  <section class="hero" aria-labelledby="headline">
+    <div class="wrap hero-inner">
+      <div class="hero-copy">
+        <a class="eyebrow" href="rust/RELEASE_NOTES.html">Rubylight 8.0 <span>+</span> Nightjar 8.0</a>
+        <h1 id="headline">One PC.<br>Two worlds<span>.</span></h1>
+        <p>Stream games from Windows to Nightjar or Moonlight. Workstation Mode lets someone use a separate desktop while you play.</p>
+        <div class="actions">
+          <a class="button primary" href="{{download_url}}">
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>
+            Download for Windows
+          </a>
+          <a class="button client" href="https://ramazankara.github.io/nightjar/download.html">Get Nightjar
+            <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></svg>
+          </a>
         </div>
-        <figure class="shot">
-          <picture>
+        <p class="requirements">Windows 10 or 11 x64 <span>·</span> Free and open source</p>
+      </div>
+      <div class="hero-art">
+        <img src="redline.webp" width="1536" height="1024" fetchpriority="high" alt="The same alpine race on a monitor and a handheld.">
+      </div>
+    </div>
+  </section>
+
+  <section id="workstation" class="wrap section" aria-labelledby="work-title">
+    <div class="section-title">
+      <div>
+        <p class="eyebrow">Workstation Mode in 8.0</p>
+        <h2 id="work-title">Share the PC. Keep your own screen.</h2>
+      </div>
+      <a class="next" href="docs/workstation-mode.html">Workstation guide</a>
+    </div>
+    <div class="pair" id="features">
+      <article>
+        <div class="shot"><picture>
             <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-home-dark.webp">
-            <img src="docs/media/readme/console-home-light.webp" width="1440" height="900" loading="lazy" decoding="async" alt="The Rubylight console Home page: Ready to play, host status, paired devices and recent games (demo library).">
-          </picture>
-        </figure>
+            <img src="docs/media/readme/console-home-light.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Home reports the PC is ready for game streaming">
+          </picture></div>
+        <h3>Play on the screen you choose</h3>
+        <p>Leave the game on the monitor or stream it to a TV, handheld or laptop. Nightjar and stock Moonlight clients can both use a virtual display matched to the receiving screen.</p>
+        <a class="next" href="docs/getting-started.html#virtual-displays-and-updates">Choose a display</a>
       </article>
-
-      <article class="spotlight">
-        <div class="spotlight-copy">
-          <h3>Every launcher, tuned per game &amp; device</h3>
-          <p>Steam, Epic Games, Battle.net, EA app, Ubisoft Connect, GOG, Xbox, Playnite and custom folders appear together with cover art and categories—nothing to type manually.</p>
-          <p>Attach Radeon or NVIDIA driver profiles (Competitive, Smoothness, Quality or custom rules), RTSS frame caps, per-device game settings files and optional frame generation cleanly per game and device, with automatic launch-focus recovery and guaranteed restore when you finish.</p>
-        </div>
-        <figure class="shot">
-          <picture>
-            <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-game-dark.webp">
-            <img src="docs/media/readme/console-game-light.webp" width="1440" height="900" loading="lazy" decoding="async" alt="A game page in the Rubylight console showing per-game graphics driver profiles, frame rate limit and display overrides (demo library).">
-          </picture>
-        </figure>
+      <article>
+        <div class="shot"><picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-active-dark.webp">
+            <img src="docs/media/readme/console-active-light.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="An isolated session with a laptop in control, a tablet viewing and an emergency disconnect button">
+          </picture></div>
+        <h3>Work without taking over the game</h3>
+        <p>On Windows Pro or Enterprise, follow the guided setup in <strong>Workstations</strong>. Open approved apps in an isolated background session. Keyboard and pointer input stay pinned to Work.</p>
+        <a class="next" href="docs/everyday-use.html#workstations">Set device permissions</a>
       </article>
+    </div>
+    <p class="note">Use multiple windows in Nightjar Desktop or Android, or grant browser access through <code>/work/</code>. Allow clipboard and file sharing separately. Detach and resume later, or use Emergency disconnect at the PC.</p>
+  </section>
 
-      <article class="spotlight">
-        <div class="spotlight-copy">
-          <h3>Live visibility into every frame</h3>
-          <p>While streaming, Home reveals live frame rate, bitrate changes, capture backend and stage-by-stage timing. If motion ever hitches, Rubylight isolates whether time was lost in capture, GPU conversion, encoding, packetization or network send—and keeps history under <b>Sessions</b>.</p>
-          <p>Need deeper checks? Enable the per-frame timing CSV and inspect your own PC’s exact timestamps side by side with client telemetry.</p>
-        </div>
-        <figure class="shot">
-          <picture>
+  <section class="band" id="tour">
+    <div class="wrap section">
+      <p class="eyebrow">Rubylight Console</p>
+      <div class="section-title">
+        <h2>Your stream, from start to finish.</h2>
+        <a href="docs/media/readme/console-tour.mp4" class="play" data-tour="Console">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path fill="currentColor" stroke="none" d="M10 7.5 17 12l-7 4.5Z"/></svg>
+        Watch the Console tour</a>
+      </div>
+      <div class="gallery" aria-label="Console demo screens" role="group">
+        <figure data-label="Home">
+          <div class="frame"><picture>
             <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-stream-dark.webp">
-            <img src="docs/media/readme/console-stream-light.webp" width="1440" height="900" loading="lazy" decoding="async" alt="The live stage on the Rubylight console's Home while a device streams: the stream's health, frame rate, bitrate, host frame time and where a new picture's time goes on the PC (sample data).">
-          </picture>
+            <img src="docs/media/readme/console-stream-light.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Home shows a game streaming to a handheld and an active Work session">
+          </picture></div>
+          <figcaption><strong>Home</strong> Check the game, device and stream health at a glance.</figcaption>
         </figure>
-      </article>
-
-      <article class="spotlight">
-        <div class="spotlight-copy">
-          <h3>Co-op, browser guests &amp; Nightjar everywhere</h3>
-          <p>Host up to four players in split-screen co-op on one PC, stream privately in the background while someone else uses the PC, share zero-install WebRTC guest links or invite friends with <a href="https://ramazankara.github.io/nightjar/">Nightjar</a> over direct P2P without port forwarding.</p>
-          <p>Pair with Nightjar for QR pairing, store shelves on your TV, mid-game Radeon/NVIDIA toggles, Continue here, Dual screen, Dolby Vision, HDR10+, Frame Warp and Real VRR—or use Moonlight unmodified.</p>
-        </div>
-        <figure class="shot">
-          <img src="client/docs/assets/readme/tv-home.webp" width="1280" height="720" loading="lazy" decoding="async" alt="Nightjar on a TV showing cover-lit Home with Continue playing and game shelves from a paired Rubylight PC (demo library).">
-          <figcaption>Nightjar on a TV connected to Rubylight (demo library).</figcaption>
+        <figure data-label="Games">
+          <div class="frame"><picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-games-dark.webp">
+            <img src="docs/media/readme/console-games-light.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Games grouped in a single library, with two custom settings on Ashen Crown">
+          </picture></div>
+          <figcaption><strong>Games</strong> Import titles from Steam, Epic, GOG and other launchers or add an app by hand.</figcaption>
         </figure>
-      </article>
+        <figure data-label="Game overrides">
+          <div class="frame"><picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-game-dark.webp">
+            <img src="docs/media/readme/console-game-light.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Ashen Crown with its two custom stream overrides">
+          </picture></div>
+          <figcaption><strong>Game overrides</strong> Set a bitrate or frame limit for just one title. Reset it to inherit your defaults.</figcaption>
+        </figure>
+        <figure data-label="Workstations">
+          <div class="frame"><picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-workstations-dark.webp">
+            <img src="docs/media/readme/console-workstations-light.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Workstations shows guided setup and provisioning (port 55421, approved apps and shared folders), passed PC checks, and per-device Work access">
+          </picture></div>
+          <figcaption><strong>Workstations</strong> Review the PC’s isolation checks before you choose who can connect.</figcaption>
+        </figure>
+        <figure data-label="Work access">
+          <div class="frame"><picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-access-dark.webp">
+            <img src="docs/media/readme/console-access-light.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Work access switches for a paired laptop">
+          </picture></div>
+          <figcaption><strong>Work access</strong> Allow a tablet to view an app and a laptop to control it. Pairing alone grants neither.</figcaption>
+        </figure>
+        <figure data-label="Devices">
+          <div class="frame"><picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-devices-dark.webp">
+            <img src="docs/media/readme/console-devices-light.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Nightjar QR pairing and a PIN request in Devices">
+          </picture></div>
+          <figcaption><strong>Devices</strong> Scan the QR code with Nightjar on Android or enter the PIN from your Moonlight client.</figcaption>
+        </figure>
+        <figure data-label="Settings">
+          <div class="frame"><picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-settings-dark.webp">
+            <img src="docs/media/readme/console-settings-light.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Blanket host defaults for displays, stream quality and audio">
+          </picture></div>
+          <figcaption><strong>Settings</strong> Set your Blanket defaults once. Override just what changes for a game or device.</figcaption>
+        </figure>
+        <figure data-label="Stream details">
+          <div class="frame"><picture>
+            <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/console-details-dark.webp">
+            <img src="docs/media/readme/console-details-light.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Stream details for a running game">
+          </picture></div>
+          <figcaption><strong>Stream details</strong> See where the PC spends time on each frame before changing a setting.</figcaption>
+        </figure>
+      </div>
+      <p class="caption">Demo library and simulated readings.<span class="zoom-hint"> Select a screen to enlarge it.</span></p>
     </div>
-  </div>
-</section>
+  </section>
 
-<section id="performance" class="section alt">
-  <div class="wrap">
-    <p class="eyebrow">Engineered for latency &amp; smoothness</p>
-    <h2>Built to keep every frame fresh and even</h2>
-    <p class="section-lede">Rather than chasing static lab charts that vary across drivers and networks, Rubylight attacks delay and stutter at every stage of the live frame pipeline—and exposes real-time per-stage attribution so you can verify your own setup directly.</p>
-
-    <div class="pipeline">
-      <article class="stage">
-        <span class="stage-num">01 · CAPTURE</span>
-        <h3>Direct Driver Push</h3>
-        <p>Rubylight’s virtual display driver passes Windows-composed frames directly to the GPU encoder path; physical monitors use WGC with automatic DDX recovery.</p>
-      </article>
-      <article class="stage">
-        <span class="stage-num">02 · COMPUTE</span>
-        <h3>Async D3D12 Work</h3>
-        <p>Scaling, letterboxing, HDR scene brightness analysis and YUV conversion execute on D3D12 compute queues without stalling your game’s rendering queue.</p>
-      </article>
-      <article class="stage">
-        <span class="stage-num">03 · TIMING</span>
-        <h3>VRR &amp; Phase Lock</h3>
-        <p>Waits briefly for the next game present under VRR instead of sending stale images, while matching arrivals right ahead of Nightjar’s display latch.</p>
-      </article>
-      <article class="stage">
-        <span class="stage-num">04 · ENCODE &amp; WIRE</span>
-        <h3>Slicing &amp; Wavelets</h3>
-        <p>Native AMF &amp; NVENC plus 4K slice delivery, early FEC block dispatch and beam-raced PyroWave get pixels onto the wire before full-frame encode ends.</p>
-      </article>
-      <article class="stage">
-        <span class="stage-num">05 · ADAPT &amp; VERIFY</span>
-        <h3>Clean Recovery</h3>
-        <p>Bounded Wi-Fi burst pacing, congestion feedback, oversize scene-cut protection, no-keyframe LTR recovery and per-frame timing logs eliminate mystery stutters.</p>
-      </article>
+  <section class="wrap section" id="nightjar">
+    <p class="eyebrow">Nightjar · Moonlight client</p>
+    <div class="section-title">
+      <h2>One library, wherever you play.</h2>
+      <a href="client/docs/assets/readme/nightjar-tour.mp4" class="play" data-tour="Nightjar">
+        <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><path fill="currentColor" stroke="none" d="M10 7.5 17 12l-7 4.5Z"/></svg>
+        Watch the Nightjar tour</a>
     </div>
-
-    <h3 class="sub-title">Runs where you play</h3>
-    <ul class="results">
-      <li><b>Every Moonlight-compatible client</b> on Android, Android TV, Fire TV, Windows, macOS, Linux, Steam Deck, iOS, Xbox and browsers via WebRTC.</li>
-      <li><b>AMD Radeon with AMF and NVIDIA with NVENC</b> across desktops and laptops on Windows 10 and Windows 11 x64.</li>
-      <li><b>Locked PCs, headless rigs, VMs &amp; GPU containers</b> with clean display and driver state restoration even after unexpected termination.</li>
-    </ul>
-    <p><a class="more" href="docs/performance.html">Explore timing architecture, live stutter reports &amp; how to measure your own PC</a></p>
-  </div>
-</section>
-
-<section id="features" class="section">
-  <div class="wrap">
-    <p class="eyebrow">What separates Rubylight</p>
-    <h2>End-to-end architecture, complete control</h2>
-    <div class="cards">
-      <article class="card">
-        <h3>Native AMF &amp; NVENC</h3>
-        <p>Drives each vendor’s encoder directly without generic wrappers, with per-codec VMAF-tuned AMF defaults, startup probes, and visible failures instead of silent fallbacks.</p>
-      </article>
-      <article class="card">
-        <h3>First-party virtual display</h3>
-        <p>Per-device displays matched to each screen’s exact resolution, fractional refresh rate and HDR capabilities—restoring your physical monitors reliably afterwards.</p>
-      </article>
-      <article class="card">
-        <h3>First-party UMDF2 gamepads</h3>
-        <p>Virtual DualSense (adaptive triggers &amp; motion), Switch Pro, Xbox Series/One and wired 2026 Steam Controller built from source—no external controller driver hunt.</p>
-      </article>
-      <article class="card">
-        <h3>True HDR &amp; calibration</h3>
-        <p>10-bit HDR10, HDR10+, Dolby Vision and HLG with GPU per-scene metadata, Windows SDR white brightness matching and clean 10-bit SDR fallback when displays stay SDR.</p>
-      </article>
-      <article class="card">
-        <h3>Full-chroma 4:4:4 &amp; PyroWave</h3>
-        <p>Razor-sharp HUDs and text via PyroWave HDR 4:4:4, packed 4:4:4 HEVC/AV1 for Nightjar, or native hardware 4:4:4 H.264/HEVC on capable NVIDIA GPUs.</p>
-      </article>
-      <article class="card">
-        <h3>Frame Warp &amp; Real VRR</h3>
-        <p>Shift camera motion onto Nightjar’s next refresh while anchoring the HUD, or present every decoded picture on the game’s exact PC rhythm on VRR displays.</p>
-      </article>
-      <article class="card">
-        <h3>Radeon &amp; NVIDIA profiles</h3>
-        <p>Per-game Competitive, Smoothness and Quality presets plus mid-stream Anti-Lag, Radeon Chill, NVIDIA Reflex/Low Latency and Smooth Motion—reverted cleanly on exit.</p>
-      </article>
-      <article class="card">
-        <h3>RTX HDR, RTX Video &amp; FG</h3>
-        <p>Optional NVIDIA RTX HDR tone-lifting, RTX Video sharpening and optional per-game frame generation mods across both vendors, with transparent pre-checks and uninstall.</p>
-      </article>
-      <article class="card">
-        <h3>Launch focus &amp; RTSS caps</h3>
-        <p>Brings fullscreen games back if minimised or trapped behind Steam during mode switches, keeps per-device game settings files separate and integrates cleanly with RTSS.</p>
-      </article>
-      <article class="card">
-        <h3>Real-network protection</h3>
-        <p>Packet-arrival congestion control, bounded Wi-Fi burst pacing, oversize scene-cut keyframe re-encoding, no-keyframe LTR recovery and seamless client IP roaming.</p>
-      </article>
-      <article class="card">
-        <h3>WebRTC <code>/play</code> &amp; guests</h3>
-        <p>PIN-paired streaming straight into desktop browsers and Samsung TVs with HDR and surround, plus one-click guest links for up to four remote spectators or players.</p>
-      </article>
-      <article class="card">
-        <h3>4-player co-op &amp; background</h3>
-        <p>Run up to four independent split-screen co-op instances on one PC with persistent player slots, or stream cleanly in the background while someone else uses your desktop.</p>
-      </article>
-      <article class="card">
-        <h3>Quick Suspend &amp; Stream DVR</h3>
-        <p>Pause a running game between sessions so it resumes where you left off, and save instant replay clips or full recordings straight from the console or Nightjar’s Control Center.</p>
-      </article>
-      <article class="card">
-        <h3>Couch menu &amp; party audio</h3>
-        <p>Open the host-drawn couch menu with L3+R3 on any Moonlight client for Radeon toggles and session controls, and route per-player microphones and party voice cleanly.</p>
-      </article>
-      <article class="card">
-        <h3>USB/IP, clipboard &amp; files</h3>
-        <p>Bidirectional text &amp; image clipboard sync, shared folders, paced file transfers, DualSense USB haptics/audio, Steam Deck controls and Switch 2 Pro over USB/IP.</p>
-      </article>
-      <article class="card">
-        <h3>Play anywhere &amp; wake relay</h3>
-        <p>Tailscale integration, UPnP/PCP/NAT-PMP router mapping, IPv6 reachability, Wake-on-LAN across NICs, always-on wake relays and serverless P2P traversal without port forwarding.</p>
-      </article>
-      <article class="card">
-        <h3>Sound up to 7.1.4 &amp; passthrough</h3>
-        <p>Opus surround up to 7.1.4, PCM / Dolby Digital / Dolby Digital Plus receiver passthrough, game-only audio isolation, night mode and couch microphone.</p>
-      </article>
-      <article class="card">
-        <h3>Obsidian Studio console</h3>
-        <p>Pure Rust host, service and installer paired with a dark/light console featuring display topology, per-device override cascades, QR pairing, Ctrl+K search and redacted support bundles.</p>
-      </article>
+      <div class="gallery" aria-label="Nightjar demo screens" role="group">
+        <figure data-label="Desktop">
+          <div class="frame"><img src="client/docs/assets/readme/desktop-home.webp" width="1280" height="800" loading="lazy" decoding="async" alt="The Games and Work switcher above a library of games"></div>
+          <figcaption><strong>Desktop</strong> Pick a game or switch to Work on a PC that offers it. Nightjar remembers your choice.</figcaption>
+        </figure>
+        <figure data-label="Work">
+          <div class="frame"><img src="client/docs/assets/readme/desktop-work.webp" width="1280" height="800" loading="lazy" decoding="async" alt="Work on Studio PC with Overview, Applications, Displays, Devices, Files, and Performance tabs, verified isolation, and App windows / Full Desktop presentation controls"></div>
+          <figcaption><strong>Work</strong> Control apps, display geometry, clipboard, shared files, and viewers in an isolated session.</figcaption>
+        </figure>
+        <figure data-label="PCs">
+          <div class="frame"><img src="client/docs/assets/readme/desktop-pcs.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Four PCs with options to resume, open, wake or pair"></div>
+          <figcaption><strong>PCs</strong> See which PC is running a game, wake a sleeping one or pair another.</figcaption>
+        </figure>
+        <figure data-label="Blanket defaults">
+          <div class="frame"><img src="client/docs/assets/readme/desktop-settings.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Nightjar Settings with resolution, frame rate, bitrate, HDR, controllers and audio channels"></div>
+          <figcaption><strong>Blanket defaults</strong> Choose settings for every PC and game. Make an exception for a single title or host.</figcaption>
+        </figure>
+        <figure data-label="Phone">
+          <div class="frame phones">
+            <img src="client/docs/assets/readme/phone-home.webp" width="824" height="1830" loading="lazy" decoding="async" alt="Games on Android">
+            <img src="client/docs/assets/readme/phone-game.webp" width="824" height="1830" loading="lazy" decoding="async" alt="Game details on a phone">
+            <img src="client/docs/assets/readme/phone-settings.webp" width="824" height="1830" loading="lazy" decoding="async" alt="Blanket defaults on a phone">
+          </div>
+          <figcaption><strong>Phone</strong> Browse games, check the stream settings for a title and set defaults with one hand.</figcaption>
+        </figure>
+        <figure data-label="Tablet">
+          <div class="frame"><img src="client/docs/assets/readme/tablet-home.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Nightjar on an Android tablet"></div>
+          <figcaption><strong>Tablet</strong> Use the wider shelf to browse a collection. In Work, use a keyboard, mouse or stylus.</figcaption>
+        </figure>
+        <figure data-label="Handheld">
+          <div class="frame"><picture><source media="(prefers-color-scheme: light)" srcset="client/docs/assets/readme/handheld-light.webp"><img src="client/docs/assets/readme/handheld-home.webp" width="1800" height="1012" loading="lazy" decoding="async" alt="Nightjar on an Android handheld"></picture></div>
+          <figcaption><strong>Handheld</strong> The ruby bookmark marks a running game. Choose Resume to pick it up again.</figcaption>
+        </figure>
+        <figure data-label="TV">
+          <div class="frame"><img src="client/docs/assets/readme/tv-home.webp" width="1800" height="1012" loading="lazy" decoding="async" alt="A remote highlights Bright Water on Android TV"></div>
+          <figcaption><strong>TV</strong> Move between covers with a remote or gamepad. Hold OK for more options.</figcaption>
+        </figure>
+        <figure data-label="Controller Studio">
+          <div class="frame"><img src="client/docs/assets/readme/desktop-controls.webp" width="1800" height="1125" loading="lazy" decoding="async" alt="Controller Studio with a hardware diagram and response curve"></div>
+          <figcaption><strong>Controller Studio</strong> Check your layout and adjust stick and trigger dead zones.</figcaption>
+        </figure>
+        <figure data-label="Control Center">
+          <div class="frame"><img src="client/docs/assets/readme/control-center.webp" width="1800" height="1012" loading="lazy" decoding="async" alt="Android Control Center over a sample racing scene"></div>
+          <figcaption><strong>Control Center</strong> Open the keyboard or switch touch mode during play. Disconnect leaves the game running by default.</figcaption>
+        </figure>
+      </div>
+    <p class="caption">Demo screens from Nightjar Desktop and Android. Features depend on the device and host.</p>
+    <div class="client-download">
+      <div>
+        <h3>Bring your own screen</h3>
+        <p>The fluid studio layout adapts to touch, controller and remote. On iPhone Duo, the iOS 27.1 build supports the full inner display and half-open layouts.</p>
+      </div>
+      <a class="button primary" href="https://ramazankara.github.io/nightjar/download.html">Download Nightjar</a>
     </div>
-    <p><a class="more" href="docs/features.html">Full feature reference from capture to API</a></p>
-  </div>
-</section>
+  </section>
 
-<section id="install" class="section alt">
-  <div class="wrap">
-    <p class="eyebrow">Install. Pair. Play.</p>
-    <h2>Three steps to your first stream</h2>
+  <section class="band" id="performance">
+    <div class="wrap section">
+      <p class="eyebrow">Inside the stream</p>
+      <div class="section-title">
+        <h2>Follow a frame from PC to screen.</h2>
+        <a class="next" href="docs/performance.html">Methods and measurements</a>
+      </div>
+      <div class="pipeline">
+        <article>
+          <h3>Capture</h3>
+          <p>Direct Driver Push takes frames straight from Rubylight’s virtual display. Physical monitors use Windows Graphics Capture or Desktop Duplication.</p>
+        </article>
+        <article>
+          <h3>Encode</h3>
+          <p>Stream with AMD Radeon AMF or NVIDIA NVENC. Intel Quick Sync detects available codecs. Check the <a href="docs/hardware-matrix.html">hardware matrix</a> for verified combinations.</p>
+        </article>
+        <article>
+          <h3>Present</h3>
+          <p>Display Phase Lock aligns capture with a compatible fixed-refresh screen. <a href="docs/frame-warp.html">Frame Warp</a> lets Nightjar respond to a camera turn between frames.</p>
+        </article>
+      </div>
+      <p class="note"><strong>Sharper text and fine detail.</strong> PyroWave 4:4:4 keeps full colour resolution on a fast local network. Nightjar on Apple Silicon uses CPU decoding by default, with <a href="https://github.com/RamazanKara/nightjar/blob/main/docs/pyrowave-decode.md">optional Metal GPU decoding</a>.</p>
+    </div>
+  </section>
+
+  <section id="install" class="wrap section">
+    <p class="eyebrow">Quick start</p>
+    <div class="section-title">
+      <h2>Start on your home network.</h2>
+      <a class="next" href="docs/getting-started.html">Full setup guide</a>
+    </div>
     <ol class="steps">
-      <li><h3>Install</h3><p>Run the installer from the <a href="{{download_url}}">release</a>. Moving from another host? Setup imports your settings, paired devices, app library and covers automatically, or installs cleanly alongside it.</p></li>
-      <li><h3>Open the console</h3><p>Visit <code>https://localhost:47990</code> on the host PC to create your local console account and review system readiness.</p></li>
-      <li><h3>Pair and play</h3><p>Scan the QR code on <b>Home</b> in Nightjar, or enter your Moonlight PIN under <b>Devices</b>. Start <b>Desktop</b> or any discovered game, then scale resolution, refresh rate and HDR to your link.</p></li>
+      <li>
+        <h3>Install the Windows host</h3>
+        <p>Run the <a href="{{download_url}}">Rubylight installer</a> on your PC. Open <strong>Rubylight</strong> from Start and create your local console account.</p>
+      </li>
+      <li>
+        <h3>Pair the client</h3>
+        <p>On the same network, select the PC in your client. Enter its PIN under <strong>Devices</strong> on the PC, or scan the QR code with <a href="https://ramazankara.github.io/nightjar/">Nightjar</a> on Android.</p>
+      </li>
+      <li>
+        <h3>Start with Desktop</h3>
+        <p>On the client, choose <strong>Desktop</strong> at 1080p and 60 fps with HDR off. Check sound and input, then <a href="docs/picture-and-smoothness.html">tune the picture</a> for your screen.</p>
+      </li>
     </ol>
-    <p><a class="more" href="docs/getting-started.html">First-stream walkthrough, portable setup and moving from another host</a></p>
-    <p class="note">Windows releases after 4.7.1 are signed by Open Source Developer Ramazan Kara (Certum code signing certificate). <a href="docs/code-signing-policy.html">Code signing policy</a> · <a href="docs/privacy.html">Privacy</a></p>
-  </div>
-</section>
+    <div class="shortcuts">
+      <a href="docs/hardware-matrix.html">Check GPU support</a>
+      <a href="docs/getting-started.html#install-or-run-portable">Try the portable build</a>
+      <a href="docs/getting-started.html#coming-from-another-host">Switch from another host</a>
+      <a href="docs/troubleshooting.html#moonlight-cannot-find-or-pair-with-the-pc">Fix pairing issues</a>
+      <a href="docs/troubleshooting.html#low-latency-is-reported-but-motion-still-stutters">Diagnose stutter</a>
+    </div>
+  </section>
 
-<section id="users" class="section">
-  <div class="wrap">
-    <p class="eyebrow">Community feedback</p>
-    <h2>What players say</h2>
-    <div class="quotes">
-      <figure class="quote">
-        <blockquote>The host latency on my RX 6900 XT is outstanding.</blockquote>
-        <figcaption>almosnagy</figcaption>
-      </figure>
-      <figure class="quote">
-        <blockquote>My Xbox Series X streaming at 4K120 HEVC HDR has been extremely stable.</blockquote>
-        <figcaption>j-scrizz on GitHub</figcaption>
-      </figure>
-      <figure class="quote">
-        <blockquote>Fantastic job! Host processing latency has never been this low.</blockquote>
-        <figcaption>u/Short_Dimension7967 on Reddit</figcaption>
-      </figure>
-      <figure class="quote">
-        <blockquote>It's the lowest latency I got after testing a ton of hosts.</blockquote>
-        <figcaption>u/LukasSTM on Reddit</figcaption>
-      </figure>
-    </div>
-  </div>
-</section>
 
-<section class="section alt">
-  <div class="wrap narrow">
-    <p class="eyebrow">Why Rubylight exists</p>
-    <h2>Built around the whole frame path</h2>
-    <p>Radeon owners spent years being told their GPUs were inherently worse at game streaming. Almost always, the encoder wasn’t the culprit—everything around it was. Rubylight started as a clean Rust rewrite of the entire host pipeline around that path: capture, compute conversion, timing, recovery and network pacing.</p>
-    <p>Today that same architecture drives both AMD AMF and NVIDIA NVENC alongside first-party virtual display and controller drivers—giving either GPU predictable latency, smooth frame cadence and clean system restoration.</p>
-  </div>
-</section>
-
-<section class="section">
-  <div class="wrap">
-    <p class="eyebrow">Documentation</p>
-    <h2>Find what you need</h2>
-    <h3 class="links-title">Set up and fix</h3>
-    <div class="links">
-      <a href="docs/getting-started.html"><b>Getting started</b><span>Requirements, install or portable, moving from another host, pairing and first stream</span></a>
-      <a href="docs/troubleshooting.html"><b>Troubleshooting</b><span>Pairing, black pictures, HDR, audio, controllers, smoothness and support bundles</span></a>
-      <a href="docs/configuration.html"><b>Configuration</b><span>Every setting by topic, then every key with its default</span></a>
-      <a href="docs/features.html"><b>Features</b><span>Everything the host does, by area, with where to set it</span></a>
+  <section class="band">
+    <div class="wrap section pipeline">
+      <article>
+        <h3>Play anywhere</h3>
+        <p>Wake a sleeping PC through another device at home. Connect over a private VPN or set up direct internet play.</p>
+        <a class="next" href="docs/play-anywhere.html">Plan for travel</a>
+      </article>
+      <article>
+        <h3>Play together</h3>
+        <p>Invite a friend with a time-limited browser link. Choose whether they can watch or play along.</p>
+        <a class="next" href="docs/browser-guests.html">Invite a guest</a>
+      </article>
+      <article>
+        <h3>Free and open source</h3>
+        <p>Rubylight and Nightjar are licensed under GPL-3.0. Read the source, build your own copy or contribute a change.</p>
+        <a class="next" href="docs/building.html">Build from source</a>
+      </article>
     </div>
-    <h3 class="links-title">Guides</h3>
-    <div class="links">
-      <a href="docs/frame-warp.html"><b>Frame Warp</b><span>Camera turns on the client's next refresh, with the HUD kept in place</span></a>
-      <a href="https://github.com/RamazanKara/Rubylight/blob/main/client/docs/real-vrr.md"><b>Real VRR</b><span>Nightjar shows each frame at the game's own time on a VRR screen</span></a>
-      <a href="docs/nucleus-coop.html"><b>Co-op and background streaming</b><span>Several players on one PC, or play while someone else uses it</span></a>
-      <a href="docs/multiclient.html"><b>Guests from other devices</b><span>A second paired device joins a game, with approval and permissions</span></a>
-      <a href="docs/webrtc.html"><b>Browsers and TVs</b><span>Stream to a browser or a Samsung TV, paired with a PIN</span></a>
-      <a href="docs/browser-guests.html"><b>Guests in the browser</b><span>Guest links for friends, with access controls</span></a>
-      <a href="docs/internet-play.html"><b>Play over the internet</b><span>Reach the PC from outside without port forwarding</span></a>
-      <a href="docs/nvenc.html"><b>NVIDIA NVENC</b><span>The NVIDIA encoder and how it compares with AMF</span></a>
-      <a href="docs/usb-forwarding.html"><b>USB forwarding</b><span>Use a device's USB devices on the PC</span></a>
-      <a href="docs/microphone.html"><b>Microphone</b><span>The device's microphone on the PC, with or without a stream</span></a>
-      <a href="docs/dualsense-haptics.html"><b>DualSense audio and haptics</b><span>DualSense and Steam Deck audio and haptics over USB</span></a>
-      <a href="docs/virtual-mouse.html"><b>Virtual mouse and touchpad</b><span>A mouse games read as real, and a device's touchpad as a precision touchpad</span></a>
-    </div>
-    <h3 class="links-title">Architecture &amp; Reference</h3>
-    <div class="links">
-      <a href="docs/performance.html"><b>Latency &amp; Diagnostics</b><span>How pipeline timing works, live stutter attribution and how to measure your setup</span></a>
-      <a href="docs/hardware-matrix.html"><b>Hardware matrix</b><span>What was tested on each GPU, Windows version, feature and client</span></a>
-      <a href="rust/RELEASE_NOTES.html"><b>Release notes</b><span>Every release, with what changed</span></a>
-      <a href="docs/architecture.html"><b>Architecture</b><span>The frame path, compute queues, HDR and PyroWave</span></a>
-      <a href="docs/api.html"><b>HTTP API</b><span>Authentication, permissions and endpoints</span></a>
-      <a href="docs/native-api.html"><b>Native API</b><span>The paired-client API Nightjar uses: capabilities, library and session actions</span></a>
-    </div>
-    <p><a class="more" href="docs/index.html">All documentation, by task</a> · <a class="more" href="https://ramazankara.github.io/nightjar/docs.html">Nightjar's guides</a></p>
-  </div>
-</section>
+  </section>
 </main>
-
-<footer class="footer">
-  <div class="footer-inner">
-    <p>Rubylight is GPL-3.0 and began as a fork of Vibepollo. Thanks to Nonary for Vibepollo, ClassicOldSong for Apollo, and LizardByte and the Sunshine contributors. The AMD encoder's low-latency defaults draw on qiin2333's work in AlkaidLab's Foundation Sunshine. PyroWave and Granite are by Themaister; the PyroWave Moonlight protocol and clients are joemossjr16's work.</p>
-    <p>The name Butterpollo came from a tester's verdict: “smooth as butter.” · <a href="https://github.com/RamazanKara/Rubylight">GitHub</a> · <a href="https://github.com/RamazanKara/Rubylight/issues">Issues</a> · <a href="https://ramazankara.github.io/nightjar/">Nightjar</a> · <a href="rust/THIRD_PARTY.html">Third-party components</a> · <a href="docs/code-signing-policy.html">Code signing policy</a> · <a href="docs/privacy.html">Privacy</a></p>
+<dialog id="viewer" aria-labelledby="viewer-title">
+  <div class="viewer-bar"><strong id="viewer-title"></strong><form method="dialog"><button>Close</button></form></div>
+  <video controls playsinline preload="none" aria-labelledby="viewer-title" hidden></video>
+  <div class="still"></div>
+  <p><span class="pan-hint">Scroll sideways to see the full screen. </span>Demo library with sample data. Readings are simulated.</p>
+</dialog>
+<footer class="wrap footer" id="users">
+  <div class="footer-row">
+    <strong>Rubylight by <a href="https://github.com/RamazanKara">RamazanKara</a></strong>
+    <a href="https://github.com/RamazanKara/Rubylight/blob/main/LICENSE">GPL-3.0-only</a>
+    <a href="https://github.com/RamazanKara/Rubylight">Source code</a>
+    <a href="https://github.com/RamazanKara/Rubylight/issues">Issues</a>
+    <a href="rust/THIRD_PARTY.html">Third-party components</a>
+    <a href="docs/code-signing-policy.html">Code signing policy</a>
+    <a href="docs/privacy.html">Privacy</a>
+    <a href="https://buymeacoffee.com/RamazanKara">Support development</a>
   </div>
+  <details id="film">
+    <summary>Project history and credits</summary>
+    <p>Rubylight, formerly Butterpollo, began as a fork of Vibepollo. Thanks to Nonary for Vibepollo, ClassicOldSong for Apollo, and LizardByte and the Sunshine contributors. The AMD encoder’s low-latency defaults draw on qiin2333’s work in AlkaidLab’s Foundation Sunshine. PyroWave and Granite are by Themaister. The PyroWave Moonlight protocol and clients are joemossjr16’s work.</p>
+  </details>
 </footer>
 </body>
 </html>

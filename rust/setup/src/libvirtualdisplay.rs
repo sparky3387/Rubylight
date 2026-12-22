@@ -176,6 +176,44 @@ fn file_name(path: &str) -> &str {
 /// for the layer.
 pub struct Native;
 
+/// Reads all readable `oem*.inf` files in `folder`, warning and skipping individual entries
+/// that fail to open/read (e.g., locked third-party driver INFs).
+fn read_oem_infs_in(folder: &std::path::Path) -> Result<Vec<(String, String)>> {
+    let mut infs = Vec::new();
+    for entry in
+        std::fs::read_dir(folder).with_context(|| format!("listing {}", folder.display()))?
+    {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                line(format!(
+                    "warning: skipping unreadable INF entry in {}: {error}",
+                    folder.display()
+                ));
+                continue;
+            }
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        let path = entry.path();
+        if !(lower.starts_with("oem") && lower.ends_with(".inf")) || !path.is_file() {
+            continue;
+        }
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                line(format!(
+                    "warning: skipping unreadable {}: {error}",
+                    path.display()
+                ));
+                continue;
+            }
+        };
+        infs.push((name, inf_text(&bytes)));
+    }
+    Ok(infs)
+}
+
 impl Windows for Native {
     fn devices(&mut self, hardware_id: &str) -> Result<Vec<String>> {
         Ok(all_devices()?
@@ -186,22 +224,7 @@ impl Windows for Native {
     }
     fn oem_infs(&mut self) -> Result<Vec<(String, String)>> {
         let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
-        let folder = std::path::Path::new(&root).join("INF");
-        let mut infs = Vec::new();
-        for entry in
-            std::fs::read_dir(&folder).with_context(|| format!("listing {}", folder.display()))?
-        {
-            let entry = entry.with_context(|| format!("listing {}", folder.display()))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let lower = name.to_ascii_lowercase();
-            if !(lower.starts_with("oem") && lower.ends_with(".inf")) || !entry.path().is_file() {
-                continue;
-            }
-            let bytes = std::fs::read(entry.path())
-                .with_context(|| format!("reading {}", entry.path().display()))?;
-            infs.push((name, inf_text(&bytes)));
-        }
-        Ok(infs)
+        read_oem_infs_in(&std::path::Path::new(&root).join("INF"))
     }
     fn pnputil(&mut self, args: &[&str]) -> Result<i32> {
         Ok(system::run(&system::system32("pnputil.exe"), args, PNPUTIL_TIMEOUT)?.0)
@@ -215,9 +238,9 @@ impl Windows for Native {
             return Ok(None);
         };
         let mut names = Vec::new();
+        // A value name is at most 16383 characters; reuse one buffer across iterations.
+        let mut name = vec![0u16; 16384];
         for index in 0.. {
-            // A value name is at most 16383 characters.
-            let mut name = vec![0u16; 16384];
             let mut length = name.len() as u32;
             // SAFETY: `key` is open and `length` is the capacity of `name` in characters.
             let status = unsafe {

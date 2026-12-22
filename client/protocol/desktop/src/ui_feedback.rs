@@ -22,6 +22,13 @@ const MAX_QUEUED_BYTES: i32 = 4800 * 4;
 /// Wait before retrying audio device init after a transient open failure (e.g. device sleep/switch).
 const AUDIO_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 
+/// True whenever launcher/Work SDL playback must stay muted and its SDL playback device closed
+/// (both while a stream is running and while any connection worker — active or ending after
+/// cancel/timeout — may still open or tear down streaming audio).
+pub(crate) fn launcher_audio_suppressed(streaming: bool, attempt_busy: bool) -> bool {
+    streaming || attempt_busy
+}
+
 /// Pre-synthesized mono `f32` PCM waveforms for each [`Sound`] cue plus lazy SDL3 audio stream.
 pub(crate) struct UiFeedbackPlayer {
     stream: *mut SDL_AudioStream,
@@ -432,5 +439,141 @@ mod tests {
         assert!(player.should_skip_open(t0 + Duration::from_secs(1)));
         player.resume_after_stream();
         assert!(!player.should_skip_open(t0 + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn launcher_audio_suppressed_covers_active_or_ending_attempts_and_streaming() {
+        assert!(!launcher_audio_suppressed(false, false));
+        // Active connecting attempt or cancelled/timed-out ending worker (`attempts.is_busy()`).
+        assert!(launcher_audio_suppressed(false, true));
+        assert!(launcher_audio_suppressed(true, false));
+        assert!(launcher_audio_suppressed(true, true));
+    }
+
+    #[test]
+    fn suspend_before_stream_open_lets_51_and_71_open_native_channels() {
+        use nightjar_desktop_media::workstation::audio::{SdlWorkAudioSink, WorkAudioSink};
+
+        let _guard = crate::sdl::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        struct SdlAudioGuard;
+        impl Drop for SdlAudioGuard {
+            fn drop(&mut self) {
+                // SAFETY: serialized under `sdl::TEST_LOCK`.
+                unsafe {
+                    SDL_QuitSubSystem(SDL_INIT_AUDIO);
+                    SDL_ResetHint(SDL_HINT_AUDIO_DRIVER);
+                }
+            }
+        }
+
+        struct StreamGuard(*mut SDL_AudioStream);
+        impl Drop for StreamGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: owned stream destroyed before SDL audio subsystem quits.
+                    unsafe {
+                        SDL_DestroyAudioStream(self.0);
+                    }
+                }
+            }
+        }
+
+        // SAFETY: serialized under `sdl::TEST_LOCK` with override priority so an ambient
+        // `SDL_AUDIO_DRIVER=dummy` environment variable never causes `SDL_SetHint` to fail.
+        unsafe {
+            SDL_QuitSubSystem(SDL_INIT_AUDIO);
+            assert!(SDL_SetHintWithPriority(
+                SDL_HINT_AUDIO_DRIVER,
+                c"dummy".as_ptr(),
+                SDL_HINT_OVERRIDE,
+            ));
+            assert!(SDL_InitSubSystem(SDL_INIT_AUDIO));
+            let drv = SDL_GetCurrentAudioDriver();
+            assert!(!drv.is_null());
+            assert_eq!(
+                std::ffi::CStr::from_ptr(drv).to_str().unwrap_or(""),
+                "dummy"
+            );
+        }
+        let _sdl_guard = SdlAudioGuard;
+
+        for channels in [6i32, 8i32] {
+            let mut player = UiFeedbackPlayer::new();
+            let mut work_sink = SdlWorkAudioSink::new();
+            let batch = [Feedback {
+                haptic: None,
+                sound: Some(Sound::Select),
+            }];
+            player.play_batch(&batch, false, true, false);
+            assert!(
+                !player.stream.is_null(),
+                "launcher UI sound must open an SDL stream"
+            );
+            work_sink
+                .set_active(true)
+                .expect("work sink must open on dummy audio driver");
+            assert!(work_sink.is_open());
+
+            // Releasing BOTH launcher feedback and active Workstation playback before the
+            // connection worker opens surround audio lets SDL3 close the 2-channel physical
+            // device and reopen natively at 6 or 8 channels (#299).
+            player.suspend_for_stream();
+            work_sink.flush_and_stop();
+            assert!(player.stream.is_null());
+            assert!(!work_sink.is_open());
+
+            let spec = SDL_AudioSpec {
+                format: SDL_AUDIO_F32,
+                channels,
+                freq: SAMPLE_RATE_HZ,
+            };
+            // SAFETY: SDL audio is initialized with the dummy driver and `spec` is valid.
+            let stream = StreamGuard(unsafe {
+                SDL_OpenAudioDeviceStream(
+                    SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                    &spec,
+                    None,
+                    std::ptr::null_mut(),
+                )
+            });
+            assert!(
+                !stream.0.is_null(),
+                "surround {channels}ch stream failed to open"
+            );
+
+            let mut src = unsafe { std::mem::zeroed::<SDL_AudioSpec>() };
+            let mut dst = unsafe { std::mem::zeroed::<SDL_AudioSpec>() };
+            let mut dev = unsafe { std::mem::zeroed::<SDL_AudioSpec>() };
+            let mut dev_frames = 0;
+            // SAFETY: `stream.0` is live.
+            unsafe {
+                assert!(SDL_GetAudioStreamFormat(stream.0, &mut src, &mut dst));
+                let devid = SDL_GetAudioStreamDevice(stream.0);
+                assert!(SDL_GetAudioDeviceFormat(devid, &mut dev, &mut dev_frames));
+            }
+            drop(stream);
+
+            assert_eq!(src.channels, channels, "input stream channels");
+            assert_eq!(
+                dst.channels, channels,
+                "output stream channels must not downmix to stereo"
+            );
+            assert_eq!(
+                dev.channels, channels,
+                "physical device channels must reopen natively at {channels}ch"
+            );
+
+            // Confirm launcher feedback reopens cleanly after stream end / cancel.
+            player.resume_after_stream();
+            player.play_batch(&batch, false, true, false);
+            assert!(
+                !player.stream.is_null(),
+                "launcher feedback should recover after stream teardown"
+            );
+            player.suspend_for_stream();
+        }
     }
 }

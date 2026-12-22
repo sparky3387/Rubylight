@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">Портативний</string>
     <string name="title_control_center_scale">Розмір Центру керування</string>
     <string name="summary_control_center_scale">Змінює розмір Центру керування в потоці без масштабування відео гри. Автоматично слідує за масштабом інтерфейсу.</string>
+    <string name="host_menu_hibernate">Гібернація ПК</string>
+    <string name="host_hibernate_title">Перевести %1$s у режим гібернації?</string>
+    <string name="host_hibernate_message">ПК збереже сеанс на диск і вимкнеться.</string>
+    <string name="host_hibernate_action">Гібернація</string>
+    <string name="host_hibernate_accepted">%1$s переходить у режим гібернації</string>
+    <string name="host_hibernate_refused_title">Не вдалося перевести %1$s у режим гібернації</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s усе ще може перейти в гібернацію</string>
+    <string name="title_home_artwork">Фон на Головній</string>
+    <string name="summary_home_artwork">Показує фонове зображення виділеної гри на Головній. Вимкніть для чистого фону; обкладинки плиток і сторінки ігор залишаються без змін.</string>
+    <string name="host_menu_manage">Керування ПК</string>
 </resources>

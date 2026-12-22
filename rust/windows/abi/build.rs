@@ -1,4 +1,4 @@
-//! Generate C ABI bindings for AMF, NVENC, CUDA, and PyroWave, and precompile HLSL shaders.
+//! Generate C ABI bindings for AMF, NVENC, Intel VPL, CUDA, and PyroWave, and precompile HLSL shaders.
 use std::{env, path::PathBuf};
 
 #[path = "build_shaders.rs"]
@@ -86,6 +86,26 @@ fn generate_abi(out: &std::path::Path) {
         ));
     }
     std::fs::write(out.join("nvenc_guids.rs"), guids).unwrap();
+    // Intel oneVPL 2.17 C ABI, a minimal official header subset vendored in include/vpl.
+    // The runtime is loaded dynamically; these bindings provide layouts and constants only.
+    println!("cargo:rerun-if-changed=include/vpl");
+    let qsv_include = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("include/vpl");
+    let qsv_header = qsv_include
+        .join("mfxvideo.h")
+        .to_string_lossy()
+        .into_owned();
+    let qsv = bindgen::Builder::default()
+        .header(qsv_header)
+        .clang_arg(format!("-I{}", qsv_include.display()))
+        .allowlist_type("mfx.*|MFX_.*")
+        .allowlist_var("MFX_.*")
+        .blocklist_function(".*")
+        .layout_tests(false)
+        .derive_debug(false)
+        .generate_comments(false)
+        .generate()
+        .expect("generate oneVPL C ABI");
+    qsv.write_to_file(out.join("qsv.rs")).unwrap();
     println!("cargo:rerun-if-env-changed=BUTTERPOLLO_PYROWAVE_ROOT");
     println!("cargo:rerun-if-env-changed=BUTTERPOLLO_VULKAN_INCLUDE");
     let pyro = PathBuf::from(

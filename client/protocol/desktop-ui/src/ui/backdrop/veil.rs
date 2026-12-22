@@ -71,11 +71,16 @@ impl Ambient {
         if strength <= 0.0 {
             return Vec::new();
         }
-        let alpha = |p: Pos2| veil_at(screen, brand, p) * strength;
-        let foot = screen.top() + veil_height(screen).max(brand.bottom() + VEIL_BRAND_REACH);
+        // The chrome sits below the screen's top safe area (a TV's overscan, a notch), so the band
+        // and its ease are measured from there; above it the band is whole too.
+        let safe_top = crate::ui::safe_area::safe_area(ctx).top;
+        let under = Rect::from_min_max(pos2(screen.left(), screen.top() + safe_top), screen.max);
+        let alpha = |p: Pos2| veil_at(under, brand, p) * strength;
+        let foot =
+            screen.top() + (safe_top + veil_height(screen)).max(brand.bottom() + VEIL_BRAND_REACH);
         // A few rows through the band, which is level, and rows close enough for the ease below it;
         // columns only where the pool bends.
-        let band = band_foot(screen).min(foot);
+        let band = band_foot(under).min(foot);
         let rows: Vec<f32> = (0..BAND_ROWS)
             .map(|i| egui::lerp(screen.top()..=band, i as f32 / BAND_ROWS as f32))
             .chain((0..=VEIL_ROWS).map(|i| egui::lerp(band..=foot, i as f32 / VEIL_ROWS as f32)))
@@ -121,7 +126,12 @@ impl Ambient {
         let behind = self.fade.layers(ctx);
         let mut out = Vec::new();
         if behind.base.is_none() && behind.top.is_none() {
-            out.push(grid(TextureId::default(), None, 1.0, shade::COLOR_CANVAS.get()));
+            out.push(grid(
+                TextureId::default(),
+                None,
+                1.0,
+                shade::COLOR_CANVAS.get(),
+            ));
         }
         for layer in [behind.base, behind.top].into_iter().flatten() {
             out.push(grid(

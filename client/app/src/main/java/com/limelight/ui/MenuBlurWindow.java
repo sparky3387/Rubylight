@@ -1,13 +1,17 @@
 package com.limelight.ui;
 
-import android.animation.ValueAnimator;
 import android.app.Activity;
+import android.app.Application;
 import android.app.Dialog;
 import android.os.Build;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.Gravity;
 import android.view.Window;
 import android.view.WindowManager;
 import android.view.animation.AnimationUtils;
+import android.view.animation.Interpolator;
 
 import com.limelight.R;
 
@@ -23,16 +27,20 @@ final class MenuBlurWindow {
     /** For a test: forces what the system answers about cross-window blur. */
     static Boolean enabledForTest;
 
+    private static final int RISE_STEPS = 3;
+
     private final Dialog window;
     private final WindowManager manager;
     private final Consumer<Boolean> listener;
     private final int radius;
     /** How long the blur takes to rise to {@link #radius} once it lies under the panel; 0 shows it at once. */
     private final long riseMs;
+    private final Handler riseHandler = new Handler(Looper.getMainLooper());
     private int shownRadius;
     private boolean placed;
-    private ValueAnimator rise;
     private boolean listenerRegistered;
+    private Application observedApp;
+    private Application.ActivityLifecycleCallbacks ownerDestroyCallback;
     private android.view.View autoCloseHost;
     private Runnable autoClose;
     private android.view.View.OnAttachStateChangeListener hostDetach;
@@ -133,7 +141,24 @@ final class MenuBlurWindow {
             setRadius(riseMs > 0 ? 1 : radius);
         }
         // Register the WindowManager listener only after show() succeeds so a BadTokenException never leaks it (T9-12).
+        window.setOnDismissListener(d -> close());
         window.show();
+        observedApp = owner.getApplication();
+        if (observedApp != null) {
+            final java.lang.ref.WeakReference<Activity> ownerRef = new java.lang.ref.WeakReference<>(owner);
+            ownerDestroyCallback = new Application.ActivityLifecycleCallbacks() {
+                @Override public void onActivityCreated(Activity activity, Bundle savedInstanceState) {}
+                @Override public void onActivityStarted(Activity activity) {}
+                @Override public void onActivityResumed(Activity activity) {}
+                @Override public void onActivityPaused(Activity activity) {}
+                @Override public void onActivityStopped(Activity activity) {}
+                @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
+                @Override public void onActivityDestroyed(Activity activity) {
+                    if (activity == ownerRef.get()) close();
+                }
+            };
+            observedApp.registerActivityLifecycleCallbacks(ownerDestroyCallback);
+        }
         if (listener != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             manager.addCrossWindowBlurEnabledListener(listener);
             listenerRegistered = true;
@@ -165,13 +190,21 @@ final class MenuBlurWindow {
     /** From a pixel's blur to the full radius, as the panel fades and slides in (tv_sheet_enter). */
     private void riseUnderThePanel() {
         if (riseMs <= 0) return;
-        rise = ValueAnimator.ofInt(shownRadius, radius);
-        rise.setDuration(riseMs);
-        rise.setInterpolator(AnimationUtils.loadInterpolator(window.getContext(), android.R.interpolator.fast_out_slow_in));
-        rise.addUpdateListener(animation -> {
-            if (!closed) setRadius((int) animation.getAnimatedValue());
-        });
-        rise.start();
+        final int start = shownRadius;
+        final int delta = radius - start;
+        if (delta == 0) return;
+        final Interpolator interpolator =
+                AnimationUtils.loadInterpolator(window.getContext(), android.R.interpolator.fast_out_slow_in);
+        for (int step = 1; step <= RISE_STEPS; step++) {
+            final int index = step;
+            final long delay = (riseMs * step) / RISE_STEPS;
+            riseHandler.postDelayed(() -> {
+                if (closed) return;
+                float t = interpolator.getInterpolation((float) index / RISE_STEPS);
+                int next = index == RISE_STEPS ? radius : start + Math.round(delta * t);
+                setRadius(next);
+            }, delay);
+        }
     }
 
     /** The blur radius the window asks for now: for a test. */
@@ -200,7 +233,12 @@ final class MenuBlurWindow {
             autoClose = null;
             hostDetach = null;
         }
-        if (rise != null) rise.cancel();
+        riseHandler.removeCallbacksAndMessages(null);
+        if (observedApp != null && ownerDestroyCallback != null) {
+            observedApp.unregisterActivityLifecycleCallbacks(ownerDestroyCallback);
+            ownerDestroyCallback = null;
+            observedApp = null;
+        }
         if (listenerRegistered && listener != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             listenerRegistered = false;
             manager.removeCrossWindowBlurEnabledListener(listener);

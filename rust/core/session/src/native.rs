@@ -3,6 +3,8 @@
 //!
 //! Pure functions over plain inputs, so the rules are tested here and the
 //! host's handlers only gather the facts. See `docs/native-api.md`.
+pub mod workstation_agent;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
@@ -164,7 +166,8 @@ impl Scan {
             + apps
                 .iter()
                 .map(|app| {
-                    self.all_collections(app)
+                    let store = store_of(app).map(|(_, game_id)| game_id);
+                    self.all_collections(app, store.as_deref())
                         .len()
                         .saturating_sub(MAX_COLLECTIONS_PER_GAME)
                 })
@@ -172,23 +175,26 @@ impl Scan {
     }
     /// The collections the app's game is in, its store's and its Playnite game's together, by name.
     pub fn collections(&self, app: &App) -> Vec<String> {
+        let store = store_of(app).map(|(_, game_id)| game_id);
+        self.collections_with_store(app, store.as_deref())
+    }
+    fn collections_with_store(&self, app: &App, store: Option<&str>) -> Vec<String> {
         // A game's store and Playnite names are each within the limit, together maybe not.
-        self.all_collections(app)
+        self.all_collections(app, store)
             .into_iter()
             .take(MAX_COLLECTIONS_PER_GAME)
             .cloned()
             .collect()
     }
-    fn all_collections(&self, app: &App) -> BTreeSet<&String> {
-        let store = store_of(app).map(|(_, game_id)| game_id);
+    fn all_collections(&self, app: &App, store: Option<&str>) -> BTreeSet<&String> {
         let playnite = app
             .extra
             .get("playnite-id")
             .and_then(Value::as_str)
             .filter(|id| !id.is_empty())
             .map(playnite_key);
-        [store, playnite]
-            .iter()
+        [store, playnite.as_deref()]
+            .into_iter()
             .flatten()
             .filter_map(|key| self.collections.get(key))
             .flatten()
@@ -209,13 +215,21 @@ impl Scan {
     /// When the app's game was last played (`0` for never), the later of its store's and its
     /// Playnite game's; `None` when no store says.
     pub fn last_played(&self, app: &App) -> Option<u64> {
-        app_max(&self.played, app)
+        app_max(
+            &self.played,
+            app,
+            store_of(app).as_ref().map(|(_, id)| id.as_str()),
+        )
     }
     /// How long the app's game was played, in minutes (`0` for never), the longer of its
     /// store's and its Playnite game's, since Playnite imports the stores' times rather than
     /// adding to them; `None` when no store says.
     pub fn playtime_minutes(&self, app: &App) -> Option<u64> {
-        app_max(&self.playtime, app)
+        app_max(
+            &self.playtime,
+            app,
+            store_of(app).as_ref().map(|(_, id)| id.as_str()),
+        )
     }
     /// The scan did not read these sources, so it says nothing about their games.
     pub fn skipping(mut self, sources: impl IntoIterator<Item = Source>) -> Self {
@@ -312,8 +326,8 @@ fn keep_max(map: &mut BTreeMap<String, u64>, values: impl IntoIterator<Item = (S
 }
 /// The larger of the values `map` holds for the app's store game and its Playnite game,
 /// `None` when it holds neither.
-fn app_max(map: &BTreeMap<String, u64>, app: &App) -> Option<u64> {
-    let store = store_of(app).and_then(|(_, game_id)| map.get(&game_id).copied());
+fn app_max(map: &BTreeMap<String, u64>, app: &App, store_id: Option<&str>) -> Option<u64> {
+    let store = store_id.and_then(|game_id| map.get(game_id).copied());
     let playnite = app
         .extra
         .get("playnite-id")
@@ -336,6 +350,43 @@ pub fn installed(app: &App, scan: &Scan) -> Option<bool> {
     store_of(app)
         .or_else(|| scan.playnite_store(app))
         .and_then(|(_, game_id)| scan.installed(&game_id))
+}
+
+fn steam_app_id(app: &App) -> Option<u32> {
+    match app.extra.get("steam-id") {
+        Some(Value::Number(id)) => {
+            if let Some(id) = id.as_u64().and_then(|id| u32::try_from(id).ok()) {
+                return Some(id);
+            }
+        }
+        Some(Value::String(raw)) => {
+            if let Ok(id) = raw.parse() {
+                return Some(id);
+            }
+            if raw
+                .get(..6)
+                .is_some_and(|p| p.eq_ignore_ascii_case("steam-"))
+            {
+                return raw[6..].parse().ok();
+            }
+        }
+        _ => {}
+    }
+    let uuid = app.extra.get("uuid")?.as_str()?;
+    if uuid
+        .get(..6)
+        .is_some_and(|p| p.eq_ignore_ascii_case("steam-"))
+    {
+        return uuid[6..].parse().ok();
+    }
+    if uuid.len() == 36
+        && uuid
+            .get(..24)
+            .is_some_and(|p| p.eq_ignore_ascii_case("53544541-4d00-5000-8000-"))
+    {
+        return u32::from_str_radix(&uuid[24..], 16).ok();
+    }
+    None
 }
 
 /// The store an app belongs to and its `<source>:<id>` key, from
@@ -361,13 +412,7 @@ fn store_of(app: &App) -> Option<(Store, String)> {
             format!("{source}:{id}"),
         ));
     }
-    let mut keys = serde_json::Map::new();
-    for key in ["steam-id", "uuid"] {
-        if let Some(value) = app.extra.get(key) {
-            keys.insert(key.into(), value.clone());
-        }
-    }
-    let id = crate::steam::app_id_of(&Value::Object(keys))?.to_string();
+    let id = steam_app_id(app)?.to_string();
     Some((
         Store {
             source: Source::Steam.key().into(),
@@ -440,7 +485,9 @@ pub fn library_with_artwork(
         if remote::identify(id, &install_id).is_some() {
             continue;
         }
-        let known = store_of(app).or_else(|| scan.and_then(|scan| scan.playnite_store(app)));
+        let direct_store = store_of(app);
+        let direct_id = direct_store.as_ref().map(|(_, game_id)| game_id.clone());
+        let known = direct_store.or_else(|| scan.and_then(|scan| scan.playnite_store(app)));
         let (store, game_id) = match known {
             Some((store, game_id)) => (Some(store), Some(game_id)),
             None => (None, None),
@@ -472,15 +519,32 @@ pub fn library_with_artwork(
             },
             last_played: None,
             playtime_minutes: None,
-            collections: scan.map(|scan| scan.collections(app)).unwrap_or_default(),
+            collections: scan
+                .map(|scan| scan.collections_with_store(app, direct_id.as_deref()))
+                .unwrap_or_default(),
         });
         played.push(scan.map_or((None, None), |scan| {
-            (scan.last_played(app), scan.playtime_minutes(app))
+            (
+                app_max(&scan.played, app, direct_id.as_deref()),
+                app_max(&scan.playtime, app, direct_id.as_deref()),
+            )
         }));
     }
     // The revision leaves `running`, `last_played` and `playtime_minutes` out, so
     // starting or playing a game doesn't make every client refetch the covers.
-    let revision = hash(&serde_json::to_vec(&games).unwrap_or_default());
+    struct CrcWriter(crc32fast::Hasher);
+    impl std::io::Write for CrcWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.update(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut crc = CrcWriter(crc32fast::Hasher::new());
+    let _ = serde_json::to_writer(&mut crc, &games);
+    let revision = format!("{:08x}", crc.0.finalize());
     for (game, (last_played, playtime_minutes)) in games.iter_mut().zip(played) {
         game.running = current == Some(game.app_id);
         game.last_played = last_played;

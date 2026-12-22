@@ -74,12 +74,14 @@ final class MediaCodecHdrControl {
                     if (enabled && !r.codecSelector.packedHdrAvailable()) r.upscalingPolicy.fail(UpscalingPolicy.Reason.HDR);
                     else r.upscaler.setHdrMode(enabled, r.currentHdrMetadata);
                 }
+                r.colorLut.applyToActivePresenter();
                 return;
             }
             if ((r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) {
                 r.currentHdrMode = enabled;
                 r.currentHdrMetadata = enabled && hdrMetadata != null && hdrMetadata.length >= 24 ? hdrMetadata.clone() : null;
                 r.pyroWaveRenderer.setHdrMode(enabled, r.currentHdrMetadata);
+                r.colorLut.applyToActivePresenter();
                 return;
             }
             byte[] metadata = enabled && hdrMetadata != null && hdrMetadata.length >= 24 ? hdrMetadata : null;
@@ -97,6 +99,7 @@ final class MediaCodecHdrControl {
             // The Vulkan renderer switches its output between SDR and HDR10 itself
             VulkanRendererBridge vulkan = r.vulkanRenderer;
             if (vulkan != null && !vulkanUnchanged) vulkan.setHdrMode(enabled, metadata);
+            if (!vulkanUnchanged) r.colorLut.applyToActivePresenter();
             if (enabled && r.upscaler != null) r.upscalingPolicy.fail(UpscalingPolicy.Reason.HDR);
             MediaCodecDecoderRenderer.HdrChange change = MediaCodecDecoderRenderer.hdrChange(
                     previousMode, enabled, r.currentHdrMetadata, metadata, Build.VERSION.SDK_INT);

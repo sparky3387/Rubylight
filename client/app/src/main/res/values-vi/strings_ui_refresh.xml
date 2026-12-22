@@ -4,4 +4,5 @@
     <string name="add_pc_connecting">Đang kết nối…</string>
     <string name="add_pc_service_unavailable">Không thể bắt đầu tìm PC. Hãy đóng màn hình này và thử lại.</string>
     <string name="sheet_close">Đóng menu</string>
+    <string name="add_pc_port_error">Dùng cổng từ 1 đến 65535 hoặc bỏ phần cổng để dùng cổng mặc định.</string>
 </resources>

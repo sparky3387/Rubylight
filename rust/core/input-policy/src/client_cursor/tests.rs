@@ -3,6 +3,9 @@ use super::*;
 thread_local! {
     /// How often this thread worked out whether a shape draws nothing (`shape_blank`).
     pub(super) static BLANK_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Optional hook invoked right after `take()` finishes out-of-lock shape preparation.
+    pub(super) static ON_PREPARE: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 fn request(enabled: bool, max_edge: u16) -> [u8; 4] {
@@ -1170,7 +1173,14 @@ fn the_pc_holding_its_cursor_against_the_clients_input_sends_the_state_again() {
     let t_rel = tick();
     cursor.note_mouse_input(&[Input::Relative { x: 5, y: 0 }], t_rel);
     assert_eq!(cursor.take_state(1), None, "no frame after the input yet");
-    assert!(!centre_at(Some(tick())));
+    assert!(
+        centre_at(Some(tick())),
+        "post-injection capture marking motion.fresh must wake control loop"
+    );
+    assert!(
+        !centre_at(Some(tick())),
+        "already-fresh motion must not wake repeatedly"
+    );
     assert_eq!(cursor.take_state(2), None, "another peer's pass");
     again(first.seq + 1);
     assert_eq!(cursor.take_state(1), None, "once per input");
@@ -1180,19 +1190,19 @@ fn the_pc_holding_its_cursor_against_the_clients_input_sends_the_state_again() {
     // The client put its cursor elsewhere and a post-injection frame still shows the centre: held.
     let t_abs = tick();
     cursor.note_mouse_input(&[absolute(1500, 540)], t_abs);
-    assert!(!centre_at(Some(tick())));
+    assert!(centre_at(Some(tick())));
     again(first.seq + 2);
 
     // The client's own position at the centre: an echo, never sent again, and the fresh frame
     // ends the wait.
     let t_echo = tick();
     cursor.note_mouse_input(&[absolute(1500, 540), absolute(960, 540)], t_echo);
-    assert!(!centre_at(Some(tick())));
+    assert!(centre_at(Some(tick())));
     assert_eq!(cursor.take_state(1), None, "where the client put it");
     // So does a newer position the frame catches up with only later.
     let t_catchup = tick();
     cursor.note_mouse_input(&[absolute(1000, 540)], t_catchup);
-    assert!(!centre_at(Some(tick())));
+    assert!(centre_at(Some(tick())));
     assert_eq!(
         cursor.take_state(1),
         None,
@@ -1205,7 +1215,7 @@ fn the_pc_holding_its_cursor_against_the_clients_input_sends_the_state_again() {
         .collect();
     let t_moves = tick();
     cursor.note_mouse_input(&moves, t_moves);
-    assert!(!centre_at(Some(tick())));
+    assert!(centre_at(Some(tick())));
     again(first.seq + 3);
 
     // A hidden cursor: its unchanged state does not go again.
@@ -1280,7 +1290,7 @@ fn reused_and_pre_injection_frames_do_not_resend_stale_cursor_position() {
 
     // 3. A newer input arriving after a post-injection capture resets freshness until another
     //    post-injection capture arrives.
-    assert!(!note_centre(Some(injected_at + Duration::from_millis(1))));
+    assert!(note_centre(Some(injected_at + Duration::from_millis(1))));
     let injected_at_2 = injected_at + Duration::from_millis(2);
     cursor.note_mouse_input(&[absolute(1520, 540)], injected_at_2);
     assert!(!note_centre(None));
@@ -1290,8 +1300,8 @@ fn reused_and_pre_injection_frames_do_not_resend_stale_cursor_position() {
         "newer input must wait for a capture after its own injection"
     );
 
-    // 4. Once a genuinely post-injection capture still shows (960, 540), the host resends.
-    assert!(!note_centre(Some(injected_at_2)));
+    // 4. Once a genuinely post-injection capture still shows (960, 540), the host wakes and resends.
+    assert!(note_centre(Some(injected_at_2)));
     let (resent, reliable) = taken_state(&cursor, 1).expect("post-injection held cursor resends");
     assert!(!reliable);
     assert_eq!(
@@ -1540,6 +1550,39 @@ fn cursor_suppressed_does_not_report_composited_cursor() {
 }
 
 #[test]
+fn acquiring_a_cursor_generation_sees_its_mode_before_acknowledging() {
+    let cursor = ClientCursor::default();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    std::thread::scope(|scope| {
+        // Only the generation publishes the change to the reader. Wait for
+        // its acknowledgement before allowing a subsequent mode to race it.
+        scope.spawn(|| {
+            for generation in 1..=1024 {
+                let enabled = generation % 2 == 1;
+                cursor.on_request(&state_request(enabled), true, 1);
+                while cursor.needs_frame() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+            }
+        });
+        for expected in 1..=1024 {
+            let generation = loop {
+                let generation = cursor.toggle_gen();
+                if generation >= expected {
+                    break generation;
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            };
+            assert_eq!(cursor.active(), expected % 2 == 1);
+            assert_eq!(cursor.state_session(), expected % 2 == 1);
+            cursor.observe_frame(generation);
+        }
+    });
+}
+
+#[test]
 fn cursor_session_toggle_requests_immediate_frame_pass() {
     let cursor = ClientCursor::default();
     assert!(!cursor.needs_frame());
@@ -1572,4 +1615,125 @@ fn cursor_session_toggle_requests_immediate_frame_pass() {
     // Ending an active owner's session marks `needs_frame` too.
     cursor.end(7);
     assert!(cursor.needs_frame());
+}
+
+#[test]
+fn take_releases_state_lock_during_shrink_and_drops_superseded_shapes() {
+    let cursor = Arc::new(ClientCursor::default());
+    cursor.on_request(&request(true, 96), true, 1);
+
+    let first = solid(256, 256, [10, 20, 30, 255]);
+    let second = solid(64, 64, [40, 50, 60, 255]);
+    assert!(cursor.note(Some(pointer(&first, 256, 256)), "D1"));
+
+    // Verify `self.state.lock()` is NOT held during out-of-lock image preparation.
+    let lock_free = Arc::new(AtomicBool::new(false));
+    {
+        let cursor = cursor.clone();
+        let lock_free = lock_free.clone();
+        ON_PREPARE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                lock_free.store(cursor.state.try_lock().is_ok(), Ordering::Relaxed);
+            }));
+        });
+    }
+    let payload = cursor.take(1, Instant::now(), scale(100));
+    ON_PREPARE.with(|slot| *slot.borrow_mut() = None);
+    assert!(
+        lock_free.load(Ordering::Relaxed),
+        "state.lock() must not be held while preparing/encoding cursor"
+    );
+    assert!(payload.is_some());
+
+    // A newer shape arriving during out-of-lock preparation supersedes the in-flight shape.
+    let t1 = Instant::now() + INTERVAL;
+    let third = solid(48, 48, [70, 80, 90, 255]);
+    assert!(cursor.note(Some(pointer(&second, 64, 64)), "D1"));
+    {
+        let cursor = cursor.clone();
+        let third = third.clone();
+        ON_PREPARE.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                assert!(cursor.note(Some(pointer(&third, 48, 48)), "D1"));
+            }));
+        });
+    }
+    let superseded = cursor.take(1, t1, scale(100));
+    ON_PREPARE.with(|slot| *slot.borrow_mut() = None);
+    assert_eq!(superseded, None);
+    assert!(cursor.queued());
+    match decoded(cursor.take(1, t1, scale(100))) {
+        CursorShape::Image { image, .. } => assert_eq!((image.width, image.height), (48, 48)),
+        other => panic!("expected latest 48x48 cursor image, got {other:?}"),
+    }
+}
+
+#[test]
+fn is_shape_blank_matches_straight_for_opaque_transparent_logic_and_invalid_inputs() {
+    let mk = |w, h, logic, pixels: Vec<u8>| Noted {
+        width: w,
+        height: h,
+        hotspot: [0, 0],
+        logic,
+        pixels: pixels.into(),
+        output: "D1".into(),
+    };
+    let cases = [
+        mk(1024, 1024, false, vec![0; 1024 * 1024 * 4]),
+        mk(1024, 1024, true, [0, 0, 0, 128].repeat(1024 * 1024)),
+        mk(
+            2,
+            2,
+            false,
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 1],
+        ),
+        mk(
+            2,
+            2,
+            true,
+            vec![0, 0, 0, 128, 0, 0, 0, 0, 255, 255, 255, 128, 0, 0, 0, 0],
+        ),
+        mk(
+            2,
+            2,
+            true,
+            vec![0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        ),
+        mk(0, 4, false, vec![]),
+        mk(1025, 1, false, vec![0; 1025 * 4]),
+        mk(2, 2, false, vec![0; 4]),
+    ];
+    for noted in &cases {
+        assert_eq!(
+            is_shape_blank(noted),
+            matches!(straight(noted), Err(Converted::Hidden)),
+            "{}x{} logic={}",
+            noted.width,
+            noted.height,
+            noted.logic
+        );
+    }
+}
+
+#[test]
+fn end_reports_whether_an_active_session_ended_for_video_wake() {
+    let cursor = ClientCursor::default();
+    assert!(!cursor.end(1));
+
+    assert_eq!(cursor.on_request(&request(true, 96), true, 1), Some(true));
+    assert!(cursor.needs_frame());
+    cursor.observe_frame(cursor.toggle_gen());
+    assert!(!cursor.needs_frame());
+
+    // Another peer leaving does not end peer 1's session or need a video wake.
+    assert!(!cursor.end(2));
+    assert!(cursor.active());
+    assert!(!cursor.needs_frame());
+
+    // Owner leaving ends the session, marks a frame needed, and returns true so the
+    // host wakes a static-desktop video loop immediately (#222).
+    assert!(cursor.end(1));
+    assert!(!cursor.active());
+    assert!(cursor.needs_frame());
+    assert!(!cursor.end(1));
 }

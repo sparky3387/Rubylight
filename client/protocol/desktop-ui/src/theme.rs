@@ -2,15 +2,15 @@
 //! Rubylight Ruby accents (plus Alabaster Mineral day, OLED black, and high contrast; Android's
 //! `AppTheme.Look`), Figtree type, and the brand mark drawn from its vector path.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::Instant;
 
 use egui::{Color32, FontFamily, FontId, Stroke, TextStyle};
 
-use crate::ui::design_tokens as t;
 #[cfg(test)]
 use crate::strings::Lang;
+use crate::ui::design_tokens as t;
 
 pub mod obsidian_ruby;
 use obsidian_ruby as ob;
@@ -47,7 +47,6 @@ macro_rules! roles {
         $(#[allow(dead_code)] pub const $name: Role = Role(Index::$name as u8);)*
     };
 }
-
 
 // Obsidian Ruby role set across Night, High Contrast, and Day; OLED is Night on true black.
 // `MOON` is the Rubylight Ruby action/fill accent (Play CTA, active toggles, sliders, selected
@@ -102,7 +101,10 @@ const OLED: [Color32; COUNT] = {
 pub const SCRIM: Color32 = t::COLOR_SCRIM;
 
 /// The design's 4-based spacing scale, in points.
-#[allow(dead_code, reason = "the whole scale, so a new page picks a step instead of a literal")]
+#[allow(
+    dead_code,
+    reason = "the whole scale, so a new page picks a step instead of a literal"
+)]
 pub mod space {
     use crate::ui::design_tokens as t;
     pub const XS: f32 = t::SPACE_XS;
@@ -128,7 +130,10 @@ pub mod text {
 
 /// The design's corners: small tags and tiles, then buttons, fields and menus, then groups, cards
 /// and dialogs.
-#[allow(dead_code, reason = "the whole scale, so a new page picks a step instead of a literal")]
+#[allow(
+    dead_code,
+    reason = "the whole scale, so a new page picks a step instead of a literal"
+)]
 pub mod radius {
     use crate::ui::design_tokens as t;
     pub const SMALL: u8 = t::RADIUS_TILE as u8;
@@ -236,7 +241,11 @@ fn base_look() -> Look {
 }
 
 fn set_base_look(look: Look) {
-    let look = if look == Look::HighContrast { Look::Night } else { look };
+    let look = if look == Look::HighContrast {
+        Look::Night
+    } else {
+        look
+    };
     #[cfg(any(test, feature = "test-support"))]
     if TEST_BASE.with(|b| b.get().is_some()) {
         TEST_BASE.with(|b| b.set(Some(look)));
@@ -269,7 +278,9 @@ fn over_video() -> bool {
 fn swap_over_video(over_video: bool) -> bool {
     #[cfg(any(test, feature = "test-support"))]
     if TEST_OVER.with(|o| o.get().is_some()) {
-        return TEST_OVER.with(|o| o.replace(Some(over_video))).unwrap_or(false);
+        return TEST_OVER
+            .with(|o| o.replace(Some(over_video)))
+            .unwrap_or(false);
     }
     OVER_VIDEO.swap(over_video, Ordering::Relaxed)
 }
@@ -314,7 +325,11 @@ pub struct Shade {
 impl Shade {
     /// A token whose OLED value is the night one.
     pub const fn new(night: Color32, day: Color32) -> Self {
-        Self { night, day, oled: night }
+        Self {
+            night,
+            day,
+            oled: night,
+        }
     }
 
     /// A token with an OLED value of its own.
@@ -342,42 +357,66 @@ impl From<Shade> for Color32 {
 }
 
 /// The design tokens that change with the look, in Obsidian Ruby across Night, Day, and OLED.
-#[allow(dead_code, reason = "the whole set of tokens that change by day, so a page picks one up")]
+#[allow(
+    dead_code,
+    reason = "the whole set of tokens that change by day, so a page picks one up"
+)]
 pub mod shade {
-    use super::obsidian_ruby as ob;
     use super::Shade;
+    use super::obsidian_ruby as ob;
 
-    pub const COLOR_CANVAS: Shade = Shade::with_oled(ob::NIGHT_CANVAS, ob::DAY_CANVAS, ob::OLED_CANVAS);
+    pub const COLOR_CANVAS: Shade =
+        Shade::with_oled(ob::NIGHT_CANVAS, ob::DAY_CANVAS, ob::OLED_CANVAS);
     pub const COLOR_OK: Shade = Shade::new(ob::NIGHT_OK, ob::DAY_OK);
     pub const COLOR_OFFLINE: Shade = Shade::new(ob::NIGHT_OFFLINE, ob::DAY_OFFLINE);
     pub const COLOR_DANGER_FILL: Shade = Shade::new(ob::NIGHT_DANGER_SOFT, ob::DAY_DANGER_SOFT);
     pub const COLOR_DANGER_LINE: Shade = Shade::new(ob::NIGHT_DANGER_LINE, ob::DAY_DANGER_LINE);
     pub const COLOR_ON_DANGER_FILL: Shade = Shade::new(ob::NIGHT_ERROR, ob::DAY_ERROR);
     /// The rows' ground, Android's `surface_container_low`: black on OLED.
-    pub const COLOR_SURFACE_LOW: Shade = Shade::with_oled(ob::NIGHT_SURFACE_LOW, ob::DAY_SURFACE_LOW, ob::OLED_CANVAS);
-    pub const SKY_TOP: Shade = Shade::with_oled(ob::NIGHT_SKY_TOP, ob::DAY_SKY_TOP, ob::OLED_SKY_TOP);
-    pub const SKY_MID: Shade = Shade::with_oled(ob::NIGHT_SKY_MID, ob::DAY_SKY_MID, ob::OLED_SKY_MID);
-    pub const SKY_BOTTOM: Shade = Shade::with_oled(ob::NIGHT_SKY_BOTTOM, ob::DAY_SKY_BOTTOM, ob::OLED_SKY_BOTTOM);
+    pub const COLOR_SURFACE_LOW: Shade =
+        Shade::with_oled(ob::NIGHT_SURFACE_LOW, ob::DAY_SURFACE_LOW, ob::OLED_CANVAS);
+    pub const SKY_TOP: Shade =
+        Shade::with_oled(ob::NIGHT_SKY_TOP, ob::DAY_SKY_TOP, ob::OLED_SKY_TOP);
+    pub const SKY_MID: Shade =
+        Shade::with_oled(ob::NIGHT_SKY_MID, ob::DAY_SKY_MID, ob::OLED_SKY_MID);
+    pub const SKY_BOTTOM: Shade = Shade::with_oled(
+        ob::NIGHT_SKY_BOTTOM,
+        ob::DAY_SKY_BOTTOM,
+        ob::OLED_SKY_BOTTOM,
+    );
     pub const SKY_GLOW: Shade = Shade::new(ob::NIGHT_SKY_GLOW, ob::DAY_SKY_GLOW);
     pub const SKY_RING: Shade = Shade::new(ob::NIGHT_SKY_RING, ob::DAY_SKY_RING);
     pub const FOCUS_RING_COLOR: Shade = Shade::new(ob::NIGHT_FOCUS_RING, ob::DAY_FOCUS_RING);
-    pub const FOCUS_RING_COLOR_ON_MOON: Shade = Shade::new(ob::NIGHT_FOCUS_RING_ON_PLAY, ob::DAY_FOCUS_RING_ON_PLAY);
+    pub const FOCUS_RING_COLOR_ON_MOON: Shade =
+        Shade::new(ob::NIGHT_FOCUS_RING_ON_PLAY, ob::DAY_FOCUS_RING_ON_PLAY);
     pub const FOCUS_GAP_COLOR: Shade = Shade::new(ob::NIGHT_FOCUS_GAP, ob::DAY_FOCUS_GAP);
     pub const FOCUS_HALO_COLOR: Shade = Shade::new(ob::NIGHT_FOCUS_HALO, ob::DAY_FOCUS_HALO);
     pub const HOVER_FILL_LIFT: Shade = Shade::new(ob::NIGHT_HOVER_LIFT, ob::DAY_HOVER_LIFT);
     pub const PRESS_FILL_LIFT: Shade = Shade::new(ob::NIGHT_PRESS_LIFT, ob::DAY_PRESS_LIFT);
-    pub const TINT_GROUP_FILL: Shade = Shade::with_oled(ob::NIGHT_TINT_GROUP_FILL, ob::DAY_TINT_GROUP_FILL, ob::OLED_TINT_GROUP_FILL);
+    pub const TINT_GROUP_FILL: Shade = Shade::with_oled(
+        ob::NIGHT_TINT_GROUP_FILL,
+        ob::DAY_TINT_GROUP_FILL,
+        ob::OLED_TINT_GROUP_FILL,
+    );
     pub const TINT_GROUP_RIM_TOP: Shade = Shade::new(ob::NIGHT_TINT_RIM_TOP, ob::DAY_TINT_RIM);
     pub const TINT_GROUP_RIM_MID: Shade = Shade::new(ob::NIGHT_TINT_RIM_MID, ob::DAY_TINT_RIM);
-    pub const TINT_GROUP_RIM_BOTTOM: Shade = Shade::new(ob::NIGHT_TINT_RIM_BOTTOM, ob::DAY_TINT_RIM_STRONG);
-    pub const TINT_CONTROL_FILL: Shade = Shade::new(ob::NIGHT_TINT_CONTROL_FILL, ob::DAY_TINT_CONTROL_FILL);
+    pub const TINT_GROUP_RIM_BOTTOM: Shade =
+        Shade::new(ob::NIGHT_TINT_RIM_BOTTOM, ob::DAY_TINT_RIM_STRONG);
+    pub const TINT_CONTROL_FILL: Shade =
+        Shade::new(ob::NIGHT_TINT_CONTROL_FILL, ob::DAY_TINT_CONTROL_FILL);
     pub const TINT_CONTROL_RIM_TOP: Shade = Shade::new(ob::NIGHT_TINT_RIM_TOP, ob::DAY_TINT_RIM);
     pub const TINT_CONTROL_RIM_MID: Shade = Shade::new(ob::NIGHT_TINT_RIM_MID, ob::DAY_TINT_RIM);
-    pub const TINT_CONTROL_RIM_BOTTOM: Shade = Shade::new(ob::NIGHT_TINT_RIM_BOTTOM, ob::DAY_TINT_RIM_STRONG);
+    pub const TINT_CONTROL_RIM_BOTTOM: Shade =
+        Shade::new(ob::NIGHT_TINT_RIM_BOTTOM, ob::DAY_TINT_RIM_STRONG);
     pub const TINT_SELECTED_FILL: Shade = Shade::new(ob::RUBY_SOFT, ob::DAY_RUBY_SOFT);
     pub const TINT_SELECTED_RIM_TOP: Shade = Shade::new(ob::RUBY_HAIRLINE, ob::DAY_RUBY_HAIRLINE);
-    pub const TINT_GROUP_ON_ART_FILL: Shade = Shade::new(ob::NIGHT_TINT_GROUP_ON_ART, ob::DAY_TINT_GROUP_ON_ART);
-    pub const TINT_GROUP_ON_SKY_FILL: Shade = Shade::with_oled(ob::NIGHT_TINT_GROUP_ON_SKY, ob::DAY_TINT_GROUP_ON_SKY, ob::OLED_TINT_GROUP_ON_SKY);
+    pub const TINT_GROUP_ON_ART_FILL: Shade =
+        Shade::new(ob::NIGHT_TINT_GROUP_ON_ART, ob::DAY_TINT_GROUP_ON_ART);
+    pub const TINT_GROUP_ON_SKY_FILL: Shade = Shade::with_oled(
+        ob::NIGHT_TINT_GROUP_ON_SKY,
+        ob::DAY_TINT_GROUP_ON_SKY,
+        ob::OLED_TINT_GROUP_ON_SKY,
+    );
     pub const TINT_SEPARATOR: Shade = Shade::new(ob::NIGHT_SEPARATOR, ob::DAY_SEPARATOR);
     pub const TINT_TRACK_FILL: Shade = Shade::new(ob::NIGHT_TRACK_FILL, ob::DAY_TRACK_FILL);
     pub const TINT_SEG_ON_FILL: Shade = Shade::new(ob::NIGHT_TINT_SEG_ON, ob::DAY_TINT_SEG_ON);
@@ -385,27 +424,47 @@ pub mod shade {
     pub const PLAY_FILL_TOP: Shade = Shade::new(ob::RUBY_FILL, ob::DAY_RUBY_FILL);
     pub const PLAY_FILL_BOTTOM: Shade = Shade::new(ob::RUBY_FILL_STRONG, ob::DAY_RUBY_FILL_STRONG);
     pub const PLAY_GLOW: Shade = Shade::new(ob::RUBY_GLOW, ob::DAY_RUBY_GLOW);
-    pub const PLAY_RIM_BOTTOM: Shade = Shade::new(ob::NIGHT_PLAY_RIM_BOTTOM, ob::DAY_PLAY_RIM_BOTTOM);
+    pub const PLAY_RIM_BOTTOM: Shade =
+        Shade::new(ob::NIGHT_PLAY_RIM_BOTTOM, ob::DAY_PLAY_RIM_BOTTOM);
     pub const COVER_RIM_TOP: Shade = Shade::new(ob::NIGHT_COVER_RIM_TOP, ob::DAY_COVER_RIM_TOP);
-    pub const COVER_RIM_BOTTOM: Shade = Shade::new(ob::NIGHT_COVER_RIM_BOTTOM, ob::DAY_COVER_RIM_BOTTOM);
+    pub const COVER_RIM_BOTTOM: Shade =
+        Shade::new(ob::NIGHT_COVER_RIM_BOTTOM, ob::DAY_COVER_RIM_BOTTOM);
     pub const COVER_SHADOW: Shade = Shade::new(ob::NIGHT_COVER_SHADOW, ob::DAY_COVER_SHADOW);
-    pub const COVER_PLACEHOLDER: Shade = Shade::with_oled(ob::NIGHT_COVER_PLACEHOLDER, ob::DAY_COVER_PLACEHOLDER, ob::OLED_COVER_PLACEHOLDER);
+    pub const COVER_PLACEHOLDER: Shade = Shade::with_oled(
+        ob::NIGHT_COVER_PLACEHOLDER,
+        ob::DAY_COVER_PLACEHOLDER,
+        ob::OLED_COVER_PLACEHOLDER,
+    );
 }
 
 /// The thumb of a switch or slider: paper white, white by day too (where the paper role is the
 /// wordmark's dark ink).
 pub fn knob() -> Color32 {
-    if look() == Look::Day { Color32::WHITE } else { *PAPER }
+    if look() == Look::Day {
+        Color32::WHITE
+    } else {
+        *PAPER
+    }
 }
 
 /// The stroke of the focus ring: thick enough to find from across a room, 4 px in high contrast.
 pub fn focus_ring_width() -> f32 {
-    if high_contrast() { ob::HC_FOCUS_RING_WIDTH } else { ob::FOCUS_RING_WIDTH }
+    if high_contrast() {
+        ob::HC_FOCUS_RING_WIDTH
+    } else {
+        ob::FOCUS_RING_WIDTH
+    }
 }
 
-
 /// The surface ladder, darkest first. Hover lifts a surface one step, pressing two.
-const LADDER: [Role; 6] = [SURFACE_LOWEST, SURFACE_LOW, SURFACE, SURFACE_HIGH, SURFACE_HIGHEST, SURFACE_BRIGHT];
+const LADDER: [Role; 6] = [
+    SURFACE_LOWEST,
+    SURFACE_LOW,
+    SURFACE,
+    SURFACE_HIGH,
+    SURFACE_HIGHEST,
+    SURFACE_BRIGHT,
+];
 
 /// One step lighter on the surface ladder (the brightest stays): what a hovered surface fills with.
 /// A role off the ladder (the night background) steps to the lowest card surface.
@@ -420,7 +479,12 @@ pub fn lighter(role: Role) -> Role {
 /// lightens on hover, as the surfaces step up their ladder.
 pub fn tint(color: Color32, toward: Color32, t: f32) -> Color32 {
     let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
-    Color32::from_rgba_unmultiplied(mix(color.r(), toward.r()), mix(color.g(), toward.g()), mix(color.b(), toward.b()), color.a())
+    Color32::from_rgba_unmultiplied(
+        mix(color.r(), toward.r()),
+        mix(color.g(), toward.g()),
+        mix(color.b(), toward.b()),
+        color.a(),
+    )
 }
 
 /// The fill of a surface `base` in its interaction state: one step lighter while hovered or
@@ -459,7 +523,6 @@ fn os_reduces_motion() -> bool {
     (crate::platform_hooks::hooks().reduces_motion)()
 }
 
-
 pub const FIGTREE: &[u8] = include_bytes!("../../desktop/assets/Figtree-400.ttf");
 pub const FIGTREE_SEMIBOLD: &[u8] = include_bytes!("../../desktop/assets/Figtree-600.ttf");
 pub const FIGTREE_BOLD: &[u8] = include_bytes!("../../desktop/assets/Figtree-700.ttf");
@@ -493,7 +556,10 @@ fn apply_style(ctx: &egui::Context, look: Look, still: bool) {
         (TextStyle::Body, regular(text::BODY)),
         (TextStyle::Button, semibold(text::LABEL)),
         (TextStyle::Small, regular(text::CAPTION)),
-        (TextStyle::Monospace, FontId::new(text::CAPTION, FontFamily::Monospace)),
+        (
+            TextStyle::Monospace,
+            FontId::new(text::CAPTION, FontFamily::Monospace),
+        ),
     ]
     .into();
     // Within a group; pages put `space::L` between groups.
@@ -501,11 +567,23 @@ fn apply_style(ctx: &egui::Context, look: Look, still: bool) {
     style.spacing.button_padding = egui::vec2(space::L, 9.0);
     style.spacing.interact_size.y = 34.0;
     style.spacing.combo_width = 220.0;
-    style.animation_time = if still { 0.0 } else { egui::Style::default().animation_time };
-    style.scroll_animation = if still { egui::style::ScrollAnimation::none() } else { egui::style::ScrollAnimation::default() };
+    style.animation_time = if still {
+        0.0
+    } else {
+        egui::Style::default().animation_time
+    };
+    style.scroll_animation = if still {
+        egui::style::ScrollAnimation::none()
+    } else {
+        egui::style::ScrollAnimation::default()
+    };
     let v = &mut style.visuals;
     // egui's own defaults (text cursor, scroll bars, code) for a light page by day.
-    *v = if day { egui::Visuals::light() } else { egui::Visuals::dark() };
+    *v = if day {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
     v.panel_fill = *NIGHT;
     // By day a window is white over the pale page, Android's dialogs on `surface_container_lowest`;
     // on OLED black it is black with its outline, as Android's `outlineOnBlack`.
@@ -532,7 +610,12 @@ fn apply_style(ctx: &egui::Context, look: Look, still: bool) {
     v.popup_shadow = if high {
         egui::Shadow::NONE
     } else {
-        egui::Shadow { offset: [0, 10], blur: 28, spread: 0, color: Color32::from_black_alpha(if day { 46 } else { 120 }) }
+        egui::Shadow {
+            offset: [0, 10],
+            blur: 28,
+            spread: 0,
+            color: Color32::from_black_alpha(if day { 46 } else { 120 }),
+        }
     };
     let radius = egui::CornerRadius::same(radius::CONTROL);
     for (w, fill) in [
@@ -547,7 +630,11 @@ fn apply_style(ctx: &egui::Context, look: Look, still: bool) {
         w.corner_radius = radius;
         w.fg_stroke = Stroke::new(1.0, *ON_SURFACE);
         // High contrast outlines every control, so a button reads as one without its fill.
-        w.bg_stroke = if high { Stroke::new(1.5, *OUTLINE_VARIANT) } else { Stroke::NONE };
+        w.bg_stroke = if high {
+            Stroke::new(1.5, *OUTLINE_VARIANT)
+        } else {
+            Stroke::NONE
+        };
         w.expansion = 0.0;
     }
     // A check box or radio draws its box in `bg_fill` (buttons use `weak_bg_fill`): on a window,
@@ -559,8 +646,16 @@ fn apply_style(ctx: &egui::Context, look: Look, still: bool) {
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, *ON_SURFACE_VARIANT);
     // Hover lightens the fill one step and draws no outline (high contrast keeps the outline every
     // control has). Focus, which egui draws with the active look, is the luminous white/ink ring.
-    v.widgets.hovered.bg_stroke = if high { Stroke::new(1.5, *OUTLINE_VARIANT) } else { Stroke::NONE };
-    let ring = if high { ob::HC_FOCUS_RING_COLOR } else { shade::FOCUS_RING_COLOR.of(look) };
+    v.widgets.hovered.bg_stroke = if high {
+        Stroke::new(1.5, *OUTLINE_VARIANT)
+    } else {
+        Stroke::NONE
+    };
+    let ring = if high {
+        ob::HC_FOCUS_RING_COLOR
+    } else {
+        shade::FOCUS_RING_COLOR.of(look)
+    };
     v.widgets.active.bg_stroke = Stroke::new(focus_ring_width(), ring);
     ctx.set_global_style(style);
 }
@@ -569,18 +664,18 @@ mod controls;
 mod fonts;
 
 pub use controls::{
-    log_slider, logo_image, logo_rgba, mbps_text, percent, slider, step_value, VALUE_AFTER_KEY,
+    VALUE_AFTER_KEY, log_slider, logo_image, logo_rgba, mbps_text, percent, slider, step_value,
 };
 pub use fonts::{
-    apply, bold, definitions, fallback_ahead, fonts_for, fonts_for_scripts, fonts_key,
-    needs_fallback, regular, scripts_for_text, semibold, FontLoaderFn,
-    FontValidateFn, Loading, ScriptSet, SystemFonts, LOADED, LOADING,
+    FontLoaderFn, FontValidateFn, LOADED, LOADING, Loading, ScriptSet, SystemFonts, apply, bold,
+    definitions, fallback_ahead, fonts_for, fonts_for_scripts, fonts_key, needs_fallback, regular,
+    scripts_for_text, semibold,
 };
 
 #[cfg(test)]
-use std::sync::PoisonError;
-#[cfg(test)]
 use controls::{bird_polygon, inside, rail_position, value_floats, value_rect};
+#[cfg(test)]
+use std::sync::PoisonError;
 
 #[cfg(test)]
 mod tests;

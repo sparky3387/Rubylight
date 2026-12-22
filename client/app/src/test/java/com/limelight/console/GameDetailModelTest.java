@@ -70,12 +70,40 @@ public class GameDetailModelTest {
 
     @Test
     public void anotherDevicesSessionCountsThoughTheHostKeepsItsAppToItself() throws Exception {
-        assertTrue(GameDetailModel.of(tower(session("streaming", "other_device", "null", "[]"), true),
-                "tower", 11, "x", "y", true, true, true).playingElsewhere);
+        GameDetailModel otherStreaming = GameDetailModel.of(tower(session("streaming", "other_device", "null", "[]"), true),
+                "tower", 11, "x", "y", true, true, true);
+        assertTrue(otherStreaming.playingElsewhere);
+        assertEquals(GameDetailModel.State.IDLE, otherStreaming.state);
+        assertFalse(otherStreaming.resumes());
+        assertEquals(GameDetailModel.EndAction.CLOSE_GAME, otherStreaming.endAction);
+        assertNull(otherStreaming.otherRunningTitle);
         assertFalse(GameDetailModel.of(tower(session("idle", "other_device", "null", "[]"), false),
                 "tower", 11, "x", "y", true, true, true).playingElsewhere);
         assertFalse(GameDetailModel.of(tower(running("streaming", 11, "Portal"), true),
                 "tower", 11, "x", "y", true, true, true).playingElsewhere);
+    }
+
+    @Test
+    public void anotherDevicesRunningGameOffersPlayAndQuitInsteadOfResume() throws Exception {
+        ConsoleSnapshot snapshot = tower(NativeApiFixtures.IDLE, true);
+        // serverinfo reports 0 to non-owners while /library still marks the game running.
+        GameDetailModel withControl = GameDetailModel.of(snapshot, "tower", 11, "x", "y", true, true, true, Boolean.FALSE);
+        assertEquals(GameDetailModel.State.IDLE, withControl.state);
+        assertFalse(withControl.resumes());
+        assertTrue(withControl.canStart());
+        assertEquals(GameDetailModel.EndAction.CLOSE_GAME, withControl.endAction);
+        assertNull(withControl.otherRunningTitle);
+
+        GameDetailModel withoutControl = GameDetailModel.of(snapshot, "tower", 11, "x", "y", true, true, false, Boolean.FALSE);
+        assertEquals(GameDetailModel.State.IDLE, withoutControl.state);
+        assertFalse(withoutControl.resumes());
+        assertEquals(GameDetailModel.EndAction.QUIT, withoutControl.endAction);
+
+        // When serverinfo names a running game (this device's owner), Resume stays offered.
+        GameDetailModel owned = GameDetailModel.of(snapshot, "tower", 11, "x", "y", true, true, true, Boolean.TRUE);
+        assertEquals(GameDetailModel.State.RUNNING, owned.state);
+        assertTrue(owned.resumes());
+        assertEquals(GameDetailModel.EndAction.CLOSE_GAME, owned.endAction);
     }
 
     @Test

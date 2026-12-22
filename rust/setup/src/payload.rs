@@ -25,27 +25,29 @@ impl Read for Slice {
         if wanted == 0 {
             return Ok(0);
         }
-        self.file
-            .seek(SeekFrom::Start(self.start + self.position))?;
+        let offset = self.start.checked_add(self.position).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "payload offset overflow")
+        })?;
+        self.file.seek(SeekFrom::Start(offset))?;
         let read = self.file.read(&mut buffer[..wanted])?;
-        self.position += read as u64;
+        self.position = self.position.saturating_add(read as u64);
         Ok(read)
     }
 }
 impl Seek for Slice {
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         let next = match to {
-            SeekFrom::Start(n) => n as i64,
-            SeekFrom::End(n) => self.length as i64 + n,
-            SeekFrom::Current(n) => self.position as i64 + n,
-        };
-        if next < 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "seek before the payload",
-            ));
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(n) => self.length.checked_add_signed(n),
+            SeekFrom::Current(n) => self.position.checked_add_signed(n),
         }
-        self.position = next as u64;
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek outside payload bounds",
+            )
+        })?;
+        self.position = next;
         Ok(self.position)
     }
 }

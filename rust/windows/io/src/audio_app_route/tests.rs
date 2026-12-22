@@ -659,3 +659,45 @@ fn stale_route_dropped_after_put_back_and_new_stream_never_restores_games_speake
     assert_eq!(fake.device(GAME, eConsole), HEADSET);
     Ok(())
 }
+
+#[test]
+fn route_unlocked_releases_state_lock_before_listing_processes_on_error() -> Result<()> {
+    struct LockCheck<'a> {
+        fake: &'a Fake,
+        state: &'a Mutex<State>,
+        lock_free_in_running: RefCell<Vec<bool>>,
+    }
+    impl Apps for LockCheck<'_> {
+        fn get(&self, pid: u32, role: ERole) -> Result<String> {
+            self.fake.get(pid, role)
+        }
+        fn set(&self, pid: u32, role: ERole, device: &str) -> Result<()> {
+            self.fake.set(pid, role, device)
+        }
+        fn running(&self, exes: &[&str]) -> Result<Vec<(u32, String)>> {
+            self.lock_free_in_running
+                .borrow_mut()
+                .push(self.state.try_lock().is_ok());
+            self.fake.running(exes)
+        }
+    }
+    let directory = tempfile::tempdir()?;
+    let fake = Fake::default();
+    fake.ignores.set(true);
+    started(&fake, 7);
+    let state = Mutex::new(State::default());
+    let apps = LockCheck {
+        fake: &fake,
+        state: &state,
+        lock_free_in_running: RefCell::new(Vec::new()),
+    };
+    let error = route_unlocked(&apps, &state, directory.path(), 7, GAME, SINK).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("not the virtual sink"),
+        "{error:#}"
+    );
+    assert_eq!(*apps.lock_free_in_running.borrow(), [true]);
+    assert!(state.lock().unwrap().active.is_empty());
+    assert_eq!(load(directory.path())?, Journal::default());
+    Ok(())
+}

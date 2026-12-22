@@ -7,7 +7,7 @@ import com.limelight.nvstream.av.video.HostTimingReport;
  * and the {@link AudioConfiguration} value type shared through {@link MoonBridge}.
  */
 public interface MoonBridgeConstants {
-    /* See documentation in Limelight.h for information about these functions and constants */
+    /* Wire values match client/protocol/core and client/protocol/client (originally derived from Moonlight's Limelight.h). */
 
     AudioConfiguration AUDIO_CONFIGURATION_STEREO = new AudioConfiguration(2, 0x3);
     AudioConfiguration AUDIO_CONFIGURATION_51_SURROUND = new AudioConfiguration(6, 0x3F);

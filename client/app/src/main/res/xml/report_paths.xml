@@ -3,4 +3,6 @@
     <cache-path name="reports" path="reports/" />
     <!-- The newest image copied from the host's clipboard (ClipboardImages). -->
     <cache-path name="clipboard" path="clipboard/" />
+    <!-- Saved DVR clips on Android 8-9 shared through FileProvider (DvrClipsActivity). -->
+    <external-files-path name="dvr_movies" path="Movies/Nightjar/" />
 </paths>

@@ -1,13 +1,15 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { MediaQuery } from 'svelte/reactivity';
   import Button from '../components/Button.svelte';
   import EmptyState from '../components/EmptyState.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import Skeleton from '../components/Skeleton.svelte';
-  import Panel from '../components/Panel.svelte';
+  import { runningName } from '../components/library/app';
   import AppEditor from '../components/library/AppEditor.svelte';
   import LibraryGrid from '../components/library/LibraryGrid.svelte';
   import LauncherSources from '../components/library/LauncherSources.svelte';
+  import { errorMessage as reason } from '../lib/errors';
   import { api, type App, type SessionStatus } from '../lib/api';
   import { failed } from '../lib/feedback.svelte';
   import { poll } from '../lib/format';
@@ -19,13 +21,19 @@
   let removed = $state<string[]>([]);
   let loadError = $state('');
   let status = $state<SessionStatus | null>(null);
+  const running = $derived(runningName(status));
+  const hoverToPlay = new MediaQuery('(width > 860px) and (hover: hover) and (pointer: fine) and (not (any-pointer: coarse))');
+  const guidance = $derived(running
+    ? `Close ${running} before starting another game. You can still edit any title.`
+    : hoverToPlay.current
+      ? 'Open a title to edit it. Hover over a game or focus it to show Play.'
+      : 'Open a title to edit it or tap Play to start it on this PC.');
   let reordering = $state(false);
   let latestLoad = 0;
 
   /** null on the grid, 'new' for a new app, otherwise the app's uuid. */
   const editing = $derived(match('/library/new') ? 'new' : (match('/library/:uuid')?.uuid ?? null));
 
-  const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
   async function load() {
     // A slow reload must not put an older list back.
@@ -63,7 +71,7 @@
     try {
       await api.apps.reorder(next.flatMap((app) => (app.uuid ? [app.uuid] : [])));
     } catch (error) {
-      failed('Saving the order failed', error);
+      failed('Saving the order failed', error, 'danger');
       await load();
     } finally {
       reordering = false;
@@ -107,7 +115,7 @@
 {/snippet}
 
 {#if editing === null}
-  <PageHeader title="Games" subtitle="Everything your phone or TV can start on this PC." actions={apps?.length === 0 ? undefined : addApp} />
+  <PageHeader title="Games" subtitle={apps?.length ? guidance : undefined} actions={apps?.length === 0 ? undefined : addApp} />
 
   {#if loadError}
     <div class="notice danger load-error" role="alert">
@@ -129,13 +137,15 @@
       </div>
     {/if}
   {:else if apps.length === 0}
-    <Panel>
+    <section class="empty-library" aria-label="Empty library">
       <EmptyState icon="library" title="No games yet">
-        <p>Games from the launchers below appear here by themselves. You can also pick games, or add any program.</p>
-        <Button variant="primary" icon="plus" href="/library/import">Add games</Button>
-        <Button href="/library/new">Add manually</Button>
+        <p>Installed games from the launchers below appear here automatically. You can also choose games to add, or add any program.</p>
+        <div class="empty-actions">
+          <Button variant="primary" icon="plus" href="/library/import">Add games</Button>
+          <Button href="/library/new">Add manually</Button>
+        </div>
       </EmptyState>
-    </Panel>
+    </section>
   {:else}
     <LibraryGrid {apps} {status} {reordering} onreorder={reorder} onstatus={refreshStatus} onremoved={load} />
   {/if}
@@ -173,12 +183,14 @@
         <p class="muted placeholder">Loading the app…</p>
       {/if}
     {:else}
-      <Panel>
+      <section class="empty-library" aria-label="App not found">
         <EmptyState icon="library" title="App not found">
           <p>It may have been deleted.</p>
-          <Button href="/library">Back to Games</Button>
+          <div class="empty-actions">
+            <Button href="/library">Back to Games</Button>
+          </div>
         </EmptyState>
-      </Panel>
+      </section>
     {/if}
   {/key}
 {/if}
@@ -187,32 +199,41 @@
   .placeholder {
     font-size: var(--text-sm);
   }
+  .empty-library {
+    border-top: 1px solid var(--line);
+    padding-block: var(--space-3);
+  }
+  .empty-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--space-2);
+    margin-top: var(--space-1);
+  }
   .loading {
     display: grid;
     gap: var(--space-4);
   }
-  /* The same columns and 2:3 covers as the grid, so nothing jumps when it arrives. */
+  /* Match the list and its 2:3 covers while the library loads. */
   .covers {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(144px, 1fr));
-    gap: var(--space-5) var(--space-4);
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-1) var(--space-3);
     margin: 0;
-    padding: 0;
+    padding: var(--space-3) 0 0;
+    border-top: 1px solid var(--line);
     list-style: none;
   }
   .covers li {
     display: grid;
-    gap: var(--space-2);
-    grid-template-rows: auto auto;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-2);
+    grid-template-columns: 44px minmax(0, 1fr);
   }
   .covers li > :global(:first-child) {
     aspect-ratio: 2 / 3;
-  }
-  @media (max-width: 520px) {
-    .covers {
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: var(--space-4) var(--space-3);
-    }
+    border-radius: var(--radius-sm);
   }
   .load-error {
     align-items: center;

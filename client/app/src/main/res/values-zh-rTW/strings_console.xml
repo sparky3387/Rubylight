@@ -23,7 +23,7 @@
     <string name="console_host_no_library">遊戲尚未載入</string>
     <string name="console_empty_title">還沒有電腦</string>
     <string name="console_empty_body">將 Nightjar 與 PC 配對後，即可在此查看其遊戲。</string>
-    <string name="console_empty_open_hosts">開啟電腦</string>
+    <string name="console_empty_open_hosts">前往電腦</string>
     <string name="console_detail_profile">串流設定</string>
     <string name="console_detail_replaces">%1$s 正在執行。開始此遊戲會將其關閉。</string>
     <string name="console_profile_values">%1$d × %2$d, %3$d FPS, %4$s Mbps</string>
@@ -54,15 +54,17 @@
     </plurals>
     <!-- tv-redesign-5 -->
     <string name="console_detail_installed">已安裝</string>
-    <string name="console_card_asleep">%1$s，電腦已休眠</string>
     <string name="console_wake_and_play">喚醒電腦並開始玩</string>
     <string name="console_wake_waiting">正在等待 %1$s 喚醒…</string>
     <string name="console_wake_timeout">%1$s 未能及時喚醒。請檢查是否已設定 Wake-on-LAN，然後重試。</string>
     <string name="console_choose_pc">要在哪部電腦上玩？</string>
-    <string name="console_badge_asleep">電腦已休眠</string>
     <string name="pc_status_online">線上</string>
     <string name="pc_status_not_paired">未配對</string>
     <string name="pc_action_wake">喚醒</string>
-    <string name="console_filter_only_pc">只顯示此 PC 的遊戲</string>
-    <string name="console_filter_all_pcs">顯示所有 PC 的遊戲</string>
+    <string name="console_filter_only_pc">在首頁上只顯示這台電腦</string>
+    <string name="console_filter_all_pcs">在首頁上顯示所有電腦</string>
+    <string name="console_empty_wake_pc">喚醒</string>
+    <string name="console_pc_off_body">請確認電腦已喚醒且已連上網路，並正在執行串流應用程式。</string>
+    <string name="console_pc_off_title">無法連線至電腦</string>
+    <string name="console_host_cached_games">已儲存的遊戲：%1$d</string>
 </resources>

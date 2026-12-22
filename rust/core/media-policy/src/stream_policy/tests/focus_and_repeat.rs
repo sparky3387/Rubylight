@@ -433,3 +433,130 @@ fn repeat_grace_protects_slow_sources_only_when_their_next_frame_is_due() {
         assert_eq!(pacer.repeat_deadline(late, start, Some(interval)), late);
     }
 }
+#[test]
+fn grid_repeat_grace_catches_near_rate_misses_without_drifting_grid_phase() {
+    let start = Instant::now();
+    let period = Duration::from_nanos(16_666_667); // 60.000 Hz Fixed Grid
+    let source_59_997 = Duration::from_nanos(16_667_500); // 59.997 FPS game
+    let first_due = start + Duration::from_millis(1);
+    let mut cadence = Cadence::new(first_due, period, true);
+    let mut pacer = Pacer::new(start, period);
+
+    // Frame 0 presented at `start`, submitted on `first_due`.
+    cadence.submitted_captured(first_due, start + Duration::from_micros(300));
+    let due1 = cadence.deadline();
+    assert_eq!(due1, first_due + period);
+    pacer.observe_grid_slot(due1, period);
+
+    // At `due1`, frame 1 hasn't landed yet (e.g. arrives 0.6 ms late due to jitter/drift).
+    let grace = cadence.repeat_deadline(start, Some(source_59_997));
+    assert_eq!(
+        pacer.grid_repeat_deadline(start, Some(source_59_997)),
+        Some(grace)
+    );
+    let late_arrival = due1 + Duration::from_micros(600);
+    assert!(
+        due1 < late_arrival && late_arrival < grace,
+        "late arrival {late_arrival:?} must fall inside bounded grace {due1:?}..{grace:?}"
+    );
+    assert!(grace <= due1 + period / 4 + Duration::from_micros(500));
+
+    // Repeated checks against the same slot stay fixed to the original Grid deadline (idempotent).
+    for _ in 0..50 {
+        assert_eq!(cadence.repeat_deadline(start, Some(source_59_997)), grace);
+        assert_eq!(
+            pacer.grid_repeat_deadline(start, Some(source_59_997)),
+            Some(grace)
+        );
+    }
+
+    // If the grace window expires without a fresh capture, submitting the repeat at `grace`
+    // keeps `cadence.deadline()` anchored strictly to `due1 + period` (zero Grid phase drift).
+    cadence.submitted(grace);
+    let due2 = cadence.deadline();
+    assert_eq!(due2, due1 + period);
+    pacer.observe_grid_slot(due2, period);
+
+    // Genuine static content: once the predicted next frame has passed, every subsequent
+    // static repeat runs immediately at the exact Grid deadline with zero grace wait.
+    for _ in 0..30 {
+        let due = cadence.deadline();
+        assert_eq!(cadence.repeat_deadline(start, Some(source_59_997)), due);
+        assert_eq!(
+            pacer.grid_repeat_deadline(start, Some(source_59_997)),
+            Some(due)
+        );
+        cadence.submitted(due);
+        pacer.observe_grid_slot(cadence.deadline(), period);
+        assert_eq!(cadence.deadline(), due + period);
+    }
+}
+#[test]
+fn grid_repeat_grace_ignores_static_slow_fast_reset_and_recovery() {
+    let start = Instant::now();
+    let period = Duration::from_nanos(16_666_667);
+    let due = start + period;
+    let cadence = Cadence::new(due, period, true);
+    let mut pacer = Pacer::new(start, period);
+
+    // Before a Grid slot is observed or right after capture recovery reset, no Grid grace applies.
+    assert_eq!(pacer.grid_repeat_deadline(start, Some(period)), None);
+    pacer.observe_grid_slot(due, period);
+    assert!(pacer.grid_repeat_deadline(start, Some(period)).unwrap() > due);
+    pacer.reset_source_phase();
+    assert_eq!(pacer.grid_repeat_deadline(start, Some(period)), None);
+
+    // Only near-stream-rate sources (`|interval - period| <= period / 8`) receive Grid grace:
+    // unknown/static (`None`), faster-than-stream (120/240 Hz), and slow (30 Hz / 1 Hz caret)
+    // sources all return the original Grid deadline immediately.
+    for excluded in [
+        None,
+        Some(period / 4),             // 240 Hz on 60 Hz
+        Some(period / 2),             // 120 Hz on 60 Hz
+        Some(period.mul_f64(0.80)),   // 75 Hz on 60 Hz
+        Some(period.mul_f64(1.25)),   // 48 Hz on 60 Hz
+        Some(period * 2),             // 30 Hz on 60 Hz
+        Some(Duration::from_secs(1)), // 1 Hz blinking cursor
+    ] {
+        assert_eq!(
+            cadence.repeat_deadline(start, excluded),
+            due,
+            "source_interval={excluded:?} must not trigger Grid repeat grace"
+        );
+    }
+
+    // Near-stream-rate sources within `±period / 8` (including 59.997, 59.94, 60.0, 62.0 Hz)
+    // receive bounded grace capped at `due + period / 4 + 500 us`.
+    for hz in [59.94_f64, 59.997, 60.0, 62.0] {
+        let interval = Duration::from_secs_f64(1.0 / hz);
+        let deadline = cadence.repeat_deadline(start, Some(interval));
+        assert!(deadline > due, "hz={hz}");
+        assert!(
+            deadline <= due + period / 4 + Duration::from_micros(500),
+            "hz={hz}: exceeded cap"
+        );
+    }
+
+    // An explicit recovery request on Grid must not wait behind repeat grace (check_admission
+    // sets `reencode_at = now` for `!arrival_pacing && recovering`), while an explicit
+    // `minimum_fps_target` (`limit_static_rate = true`) keeps its own configured static cadence.
+    let rates_default = crate::reconfigure::Rates::new(
+        &crate::rtsp::Negotiated {
+            fps: 60,
+            rate_millihz: 60_000,
+            ..Default::default()
+        },
+        "",
+    );
+    let rates_limited = crate::reconfigure::Rates::new(
+        &crate::rtsp::Negotiated {
+            fps: 60,
+            rate_millihz: 60_000,
+            ..Default::default()
+        },
+        "20",
+    );
+    assert!(!rates_default.limit_static_rate);
+    assert!(rates_limited.limit_static_rate);
+    assert_eq!(rates_limited.static_period, Duration::from_millis(50));
+}

@@ -1,42 +1,15 @@
 ---
 name: check-nvenc
-description: Audit NVIDIA NVENC, CUDA interop, NVAPI, and NGX/RTX Video code against vendor headers and fake-driver tests without claiming hardware verification.
+description: Review NVIDIA NVENC, CUDA, NVAPI, NGX and RTX code against headers and fake drivers.
 ---
 
-# Checking NVIDIA / NVENC Code
+# NVIDIA review
 
-Use this skill whenever writing or reviewing changes touching NVENC, CUDA interop, NVAPI driver settings/profiles, or NVIDIA NGX / RTX Video / RTX HDR.
+Author and independent reviewer each verify ABI and call order. Give the reviewer exact header paths. Report header/sample and fake-driver evidence separately from hardware assumptions. Never claim NVIDIA hardware testing. Fail visibly on unsupported formats, refused sessions or resource exhaustion. Never silently change encoders or downgrade chroma.
 
-## Hard rules (`AGENTS.md` & `docs/nvenc.md`)
+- Check `nvEncodeAPI.h` (SDK 13.0) and `dynlink_cuda.h` under `rust/windows/abi/include/` plus vendor samples. For RTX Video/TrueHDR inspect `rtx-video-sdk-1.1.0` after `rust\build.ps1 -Nvidia`. NVAPI headers are absent. Flag calls supported only by other hosts' code.
+- Check every FFI signature, calling convention, struct layout, bitfield and version macro. Support API 11–13. AV1/D3D12 need 12.0 (driver 522.25+), block stats 12.1 (531.61+), split-frame 12.2.
+- Inspect policy under `rust/core/media-policy/src/` and implementation under `rust/windows/graphics/src/`. Check registration, map/unmap, D3D12 fences, `nvEncSetIOCudaStreams` after initialization and teardown. Check D3D12 restrictions on weighted prediction, YUV444_10BIT and subframe readback, plus sticky D3D11 demotion after repeated D3D12 failure.
+- Add fake-driver tests for each branch. Update parity and untested assumptions in [NVENC](../../../docs/nvenc.md#checking-nvidia-code).
 
-- **NEVER claim NVIDIA code was run on hardware.** No NVIDIA GPU runs local or CI tests. Every PR, issue reply, and review summary MUST state explicitly what was checked via vendor headers + fake-driver tests and what remains unverified on real NVIDIA hardware.
-- **Fail visibly — never silently switch encoders.** Refused sessions, unsupported 4:4:4/AV1 modes, or exhausted session limits (`NV_ENC_ERR_OUT_OF_MEMORY`, `NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY`) must report the exact reason rather than falling back to another encoder or silently downgrading 4:4:4 to 4:2:0.
-- **Keep third-party credits accurate:** Ported Sunshine/LizardByte/Foundation logic is credited in code comments, `NOTICE`, `rust/THIRD_PARTY.md`, and README credits — never in UI text or release notes.
-
-## Vendor header & code locations
-
-| Surface | Vendor headers / reference | Host source |
-| --- | --- | --- |
-| NVENC / CUDA ABI | `rust/windows/abi/include/nvEncodeAPI.h` (FFmpeg `nv-codec-headers` n13.0.19.1, SDK 13.0) | `rust/core/media-policy/src/nvenc.rs`, `rust/core/media-policy/src/nvenc/`, `rust/windows/graphics/src/nvenc.rs`, `rust/windows/graphics/src/nvenc/` |
-| RTX Video / TrueHDR (NGX) | `rtx-video-sdk-1.1.0` in dependencies folder after `rust\build.ps1 -Nvidia` | `rust/core/media-policy/src/nvidia_{enhance,component}.rs`, `rust/windows/graphics/src/{nvidia_enhance,rtx_video,truehdr}.rs`, `rust/truehdr-runtime/` |
-| NVAPI (driver settings, clocks profile) | **No vendored headers in repo** — report explicitly which calls rest on other hosts' code alone | `rust/windows/graphics/src/{nvidia_settings,nvidia_profile}.rs` |
-
-## Audit checklist (author AND reviewer)
-
-1. **FFI & struct ABI check:** Verify every foreign declaration's parameter types, calling convention, struct field layout, bitfields, and `NV_ENC_*_VER` / API version constants directly against `rust/windows/abi/include/nvEncodeAPI.h` (give the reviewer the exact header path).
-2. **Call-order & API version floors:**
-   - API 11–13 supported; AV1 and D3D12 interface require API 12.0 (driver 522.25+); output block stats require API 12.1 (driver 531.61+); split-frame encode requires API 12.2.
-   - Verify resource registration, mapping, fence synchronization (`inputFencePoint` / `outputFencePoint` on D3D12, `rust/windows/graphics/src/nvenc/submit.rs`), CUDA stream binding (`nvEncSetIOCudaStreams` after `nvEncInitializeEncoder`, `rust/windows/graphics/src/nvenc/config.rs`), and teardown order.
-   - Verify D3D12 fallback restrictions (no weighted prediction, no `YUV444_10BIT`, subframe readback rules) and sticky demotion to D3D11 on repeated D3D12 failure.
-3. **Fake-driver tests & documentation:**
-   - Cover every new branch in `rust/windows/graphics/src/nvenc/tests.rs` or its `rust/windows/graphics/src/nvenc/tests/` submodules (or `rust/windows/graphics/src/nvidia_profile.rs`, `rust/windows/graphics/src/nvidia_settings/tests.rs`, `rust/windows/graphics/src/gpu_priority.rs`).
-   - Update `docs/nvenc.md` (Parity table + "Not run on NVIDIA hardware" list) for any new unverified NVIDIA behaviour.
-
-## Verification commands
-
-```powershell
-$env:TEMP="D:\t"; $env:TMP="D:\t"
-python tools/dev.py cargo --incremental -- nextest run -p butterpollo-media-policy -p butterpollo-win-graphics --locked -E 'test(nvenc) | test(nvidia_)'
-python tools/dev.py cargo --incremental -- clippy -p butterpollo-media-policy -p butterpollo-win-graphics --all-targets -- -D warnings
-python tools/arch_check.py
-```
+Run `python3 tools/dev.py cargo -- nextest run --locked -p butterpollo-media-policy -E 'test(nvenc) | test(nvidia_)'`. On Windows include `-p butterpollo-win-graphics`. Run Clippy on the same packages with `--all-targets -- -D warnings` and `python3 tools/arch_check.py --check-stale`.

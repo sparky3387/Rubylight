@@ -48,7 +48,9 @@ async function latest(r) {
   return { ...parse(rel.tag_name), url: rel.html_url };
 }
 
-if (!issue.labels.some((l) => l.name === "bug") || issue.state !== "open") process.exit(0);
+const has = new Set(issue.labels.map((l) => l.name));
+// Device reports have their own validator and carry versions in the results JSON.
+if (issue.state !== "open" || !has.has("bug") || has.has("device-results")) process.exit(0);
 
 const body = issue.body ?? "";
 const notes = [];
@@ -87,14 +89,20 @@ if (env.HOST_REPO) {
 }
 
 const n = issue.number;
-const comments = await api(`/repos/${repo}/issues/${n}/comments?per_page=100`);
 // The workflow's token comments as github-actions[bot]; anyone can paste the marker.
-const mine = comments.find((c) => c.user?.login === "github-actions[bot]" && c.body.includes(MARKER));
+let mine;
+for (let page = 1; ; page++) {
+  const comments = await api(`/repos/${repo}/issues/${n}/comments?per_page=100&page=${page}`);
+  mine = comments.find((c) => c.user?.login === "github-actions[bot]" && c.body.startsWith(MARKER));
+  if (mine || comments.length < 100) break;
+}
 // Only take back labels this script added, so a maintainer's own "needs info" survives edits.
 const added = new Set(mine ? (mine.body.match(/<!-- labels: (.*?) -->/)?.[1] ?? "").split(",") : []);
+const checks = [[NEEDS_INFO, needsInfo], [OUTDATED, outdated]];
 
 if (notes.length) {
-  const labels = [needsInfo && NEEDS_INFO, outdated && OUTDATED].filter(Boolean).join(",");
+  const labels = checks.filter(([label, want]) => want && (!has.has(label) || added.has(label)))
+    .map(([label]) => label).join(",");
   const text = `${MARKER}<!-- labels: ${labels} -->\n${notes.map((t) => `- ${t}`).join("\n")}\n\nThis comment updates itself when you edit the issue.`;
   if (!mine) await api(`/repos/${repo}/issues/${n}/comments`, { method: "POST", body: JSON.stringify({ body: text }) });
   else if (mine.body !== text) await api(`/repos/${repo}/issues/comments/${mine.id}`, { method: "PATCH", body: JSON.stringify({ body: text }) });
@@ -102,8 +110,7 @@ if (notes.length) {
   await api(`/repos/${repo}/issues/comments/${mine.id}`, { method: "DELETE" });
 }
 
-const has = new Set(issue.labels.map((l) => l.name));
-for (const [label, want] of [[NEEDS_INFO, needsInfo], [OUTDATED, outdated]]) {
+for (const [label, want] of checks) {
   if (want && !has.has(label)) {
     await api(`/repos/${repo}/issues/${n}/labels`, { method: "POST", body: JSON.stringify({ labels: [label] }) });
   } else if (!want && has.has(label) && added.has(label)) {

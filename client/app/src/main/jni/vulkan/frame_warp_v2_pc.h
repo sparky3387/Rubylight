@@ -7,7 +7,8 @@
 //      8% of the picture; 0 takes it back inside without darkening.
 //   y: how many HUD mask cells a pixel whose shifted position lands on the HUD looks back along
 //      the shift for the scene behind it, 0 to 8; 0 keeps such a pixel in place.
-//   z, w: the confidence (already in the shift) and the host's flags, for information only.
+//   z, w: off-diagonal 3x3 rotational homography cross terms [h01, h10] (zero for a flat
+//      picture or a single-axis turn with zero roll).
 // nightjar_core's frame_warp_v2::edge_v2 and hud_probe are the references every shader matches.
 // Free of Vulkan types for the host tests (app/src/test/native).
 #pragma once

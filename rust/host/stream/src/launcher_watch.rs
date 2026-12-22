@@ -3,12 +3,12 @@
 //! Ubisoft window that wants an update or a sign in (`butterpollo_session::launcher_prompt`) is put
 //! in the owner's session as `launcher`, and goes when the window does or the game appears.
 //! Reading only: the host never clicks or types into a launcher.
-use crate::state::Shared;
-use butterpollo_session::launcher_prompt::{Window, launcher_of};
-use std::{
-    collections::HashMap,
-    time::{Duration, SystemTime},
+use crate::{
+    launch_focus::{DesktopReader, DesktopSnapshot},
+    state::Shared,
 };
+use butterpollo_session::launcher_prompt::Window;
+use std::time::{Duration, SystemTime};
 
 /// How often the windows are read.
 pub const EVERY: Duration = Duration::from_secs(2);
@@ -19,33 +19,15 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// The launcher windows now on the desktop. Other programs' windows are not even named: the
-/// program of each window is looked up and only a launcher's is kept.
-fn launcher_windows() -> Vec<Window> {
-    let mut names: HashMap<u32, Option<String>> = HashMap::new();
-    butterpollo_win_io::window_list::visible()
-        .into_iter()
-        .filter_map(|window| {
-            let program = names
-                .entry(window.pid)
-                .or_insert_with(|| {
-                    butterpollo_win_io::process::image_path(window.pid)
-                        .map(|path| path.rsplit(['/', '\\']).next().unwrap_or(&path).to_owned())
-                })
-                .clone()?;
-            launcher_of(&program)?;
-            Some(Window {
-                process: program,
-                title: window.title,
-                foreground: window.foreground,
-            })
-        })
-        .collect()
-}
-
 /// One look, from the housekeeping loop.
 pub fn watch(h: &Shared) {
-    look(h, launcher_windows);
+    let mut desktop: DesktopSnapshot = Default::default();
+    watch_with(h, &mut desktop);
+}
+
+/// One look using a shared per-tick desktop snapshot.
+pub(crate) fn watch_with<R: DesktopReader>(h: &Shared, desktop: &mut DesktopSnapshot<R>) {
+    look(h, || desktop.launcher_windows());
 }
 
 /// One look with `windows` as the way to read the desktop, which it calls only when there is a

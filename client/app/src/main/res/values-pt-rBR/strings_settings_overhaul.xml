@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_main_title">Configurações principais</string>
+    <string name="settings_using_main">Usando as configurações principais</string>
+    <string name="settings_scope_game">As alterações se aplicam apenas a este jogo.</string>
+    <string name="settings_scope_pc">As alterações se aplicam apenas a este PC.</string>
+    <string name="settings_from_main">Das configurações principais</string>
+    <string name="settings_show_details">Mostrar detalhes</string>
+    <string name="settings_hide_details">Ocultar detalhes</string>
+    <string name="settings_essentials">Essenciais</string>
+    <string name="settings_blanket_defaults">Padrões gerais</string>
+    <string name="settings_defaults_scope">Vale para todos os PCs e jogos, salvo ajustes específicos</string>
+    <string name="settings_customize">Personalizar para um PC ou jogo</string>
+    <string name="settings_only_changes">Só os ajustes alterados aqui substituem os padrões.</string>
+    <string name="settings_overrides">Exceções e perfis</string>
+    <string name="settings_reset_overrides">Redefinir exceções</string>
+    <string name="settings_categories">Explorar por categoria</string>
+    <string name="game_uses_defaults">Usa os padrões gerais</string>
+    <string name="game_uses_overrides">Ajustes específicos deste jogo</string>
+    <string name="game_uses_pc">Usa os ajustes deste PC</string>
+</resources>

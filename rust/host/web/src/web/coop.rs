@@ -216,7 +216,7 @@ fn status(h: &Shared) -> Value {
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
     let setting = config.get(KEY, "");
-    let decision = Decision::nucleus();
+    let decision = Decision::for_setting(setting, h.background_games.get().is_some());
     let chosen = butterpollo_stream::nucleus::configured(&config);
     let install = install_json(
         &h.nucleus.install(&chosen),

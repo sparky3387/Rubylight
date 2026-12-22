@@ -4,7 +4,6 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 
 use nightjar_core::roaming::RoamEvent;
@@ -15,8 +14,8 @@ use rubylight_protocol::roaming::Payload;
 use crate::host::{start_host_with, Media, CHALLENGE};
 use crate::media::{audio_stream, h264_idr, Packetizer};
 use crate::recorder::{
-    await_mic_from, input_arrives, loopback_addresses, roam_events, roaming_config, silence_host,
-    start_session, until, Record,
+    await_mic_from, input_arrives, loopback_addresses, roam_events, roaming_config,
+    send_initial_audio, silence_host, start_session, until, Record,
 };
 
 /// A roam onto another local address: PROBE, CONFIRM and MIGRATED move the control stream,
@@ -38,20 +37,21 @@ fn a_session_roams_control_and_media_to_a_new_address() {
         frame: 1,
     };
     let client = host.peer_from(Media::Video, old);
+    let mut sent = 0u64;
     for packet in packetizer.frame(&h264_idr(), 2) {
-        host.video.send_to(&packet, client).unwrap();
+        sent += host.video.send_to(&packet, client).unwrap() as u64;
     }
     until("a frame", || record.lock().unwrap().frames.len() == 1);
     let audio = audio_stream(1300);
     let (before, after) = audio.split_at(300);
     let client = host.peer_from(Media::Audio, old);
-    for packet in before {
-        host.audio.send_to(packet, client).unwrap();
-        thread::sleep(Duration::from_micros(200));
-    }
-    until("audio", || record.lock().unwrap().audio.len() >= 90);
-    session.send_microphone(b"before").unwrap();
-    assert_eq!(await_mic_from(&host.mic, old), b"before");
+    send_initial_audio(&host, client, &session, &record, sent, before);
+    assert_eq!(
+        await_mic_from(&host.mic, old, || {
+            session.send_microphone(b"before").unwrap()
+        }),
+        b"before"
+    );
 
     session.roam_to(Some(new)).unwrap();
     until("the roam", || {
@@ -95,8 +95,12 @@ fn a_session_roams_control_and_media_to_a_new_address() {
         }
         record.lock().unwrap().audio.len() >= played + 50
     });
-    session.send_microphone(b"after").unwrap();
-    assert_eq!(await_mic_from(&host.mic, new), b"after");
+    assert_eq!(
+        await_mic_from(&host.mic, new, || {
+            session.send_microphone(b"after").unwrap()
+        }),
+        b"after"
+    );
     // So does the control stream.
     input_arrives(&session, &host);
 
@@ -226,8 +230,12 @@ fn media_left_behind_follow_the_control_stream_on_roamed() {
         record.lock().unwrap().frames.len() == 2
     });
     let _ = host.peer_from(Media::Audio, new);
-    session.send_microphone(b"after").unwrap();
-    assert_eq!(await_mic_from(&host.mic, new), b"after");
+    assert_eq!(
+        await_mic_from(&host.mic, new, || {
+            session.send_microphone(b"after").unwrap()
+        }),
+        b"after"
+    );
 
     session.stop();
     until("the disconnect", || {

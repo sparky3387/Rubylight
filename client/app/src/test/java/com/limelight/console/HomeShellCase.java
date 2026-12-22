@@ -238,8 +238,8 @@ abstract class HomeShellCase {
         assertTrue("in time", done.getAsBoolean());
     }
 
-    protected static String asleep(HomeShellTest.Home home, String line) {
-        return home.getString(R.string.console_card_asleep, line);
+    protected static String offline(HomeShellTest.Home home, String line) {
+        return line + " · " + home.getString(R.string.console_host_offline);
     }
 
     /** Shelves are the default now; these tests are about the grid, which stays a choice. */

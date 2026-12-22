@@ -10,12 +10,33 @@ import com.limelight.binding.video.PerformanceOverlay;
 import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.binding.video.VideoRendererChoice;
 
+import java.util.Arrays;
+import java.util.HashSet;
+import java.util.Map;
+import java.util.Set;
+import java.util.WeakHashMap;
+
 import static com.limelight.preferences.SettingsCatalogGen.*;
 
 /**
  * One-time preference migrations, retired-key cleanups, and streaming reset helpers for {@link PreferenceConfiguration}.
  */
 final class PreferenceMigrations {
+    private static final Set<String> RETIRED_KEY_SET = new HashSet<>(Arrays.asList(RETIRED_KEYS));
+    private static final WeakHashMap<SharedPreferences, RetiredTracker> RETIRED_TRACKERS = new WeakHashMap<>();
+
+    private static final class RetiredTracker {
+        boolean clean;
+        boolean cleaning;
+        final SharedPreferences.OnSharedPreferenceChangeListener listener = (p, key) -> {
+            synchronized (RETIRED_TRACKERS) {
+                if (!cleaning && (key == null || RETIRED_KEY_SET.contains(key))) {
+                    clean = false;
+                }
+            }
+        };
+    }
+
     private PreferenceMigrations() {}
 
     static void resetStreamingSettings(Context context) {
@@ -45,6 +66,7 @@ final class PreferenceMigrations {
                 .remove(UNLOCK_FPS_STRING)
                 .remove(FULL_RANGE_PREF_STRING)
                 .remove(VULKAN_RENDER_PREF_STRING)
+                .remove(VULKAN_FRONT_BUFFER_PREF_STRING)
                 .remove(UPSCALING_PREF_STRING)
                 .remove(UPSCALING_SHARPNESS_PREF_STRING)
                 .remove(FRAME_WARP_PREF_STRING)
@@ -56,10 +78,13 @@ final class PreferenceMigrations {
                 .remove(CONTENT_RATE_FRAME_RATE_PREF_STRING)
                 .remove(FRAME_PACING_PREF_STRING)
                 .remove(FRACTIONAL_VSYNC_PREF_STRING)
+                .remove(PHASE_LOCK_PREF_STRING)
+                .remove(PreferenceConfiguration.LOW_LATENCY_RELEASE_MODE_PREF_STRING)
                 .remove(REDUCE_REFRESH_RATE_PREF_STRING)
                 .remove(HEVC_LOW_LATENCY_MODE_PREF_STRING)
                 .remove(DISABLE_HEVC_LOW_LATENCY_PREF_STRING)
                 .putBoolean(PHONE_PERFORMANCE_HINTS_PREF_STRING, false)
+                .remove(DECODER_CPU_WARMUP_PREF_STRING)
                 .apply();
         retireUnusedPrefs(prefs);
     }
@@ -110,9 +135,14 @@ final class PreferenceMigrations {
 
     static void migrateToNativeDefaults(Context context) {
         SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
-        migrateToNativeDefaults(prefs, PreferenceResolution.nativeResolution(context),
-                PreferenceResolution.panelMaxRefreshRate(context));
-        if (prefs.getInt(PREFS_VERSION_PREF_STRING, 0) == FOLLOW_SCREEN_VERSION) {
+        int version = prefs.getInt(PREFS_VERSION_PREF_STRING, 0);
+        if (version < FOLLOW_SCREEN_VERSION) {
+            String nativeResolution = PreferenceResolution.nativeResolution(context);
+            float maxHz = version < NATIVE_DEFAULTS_VERSION ? PreferenceResolution.panelMaxRefreshRate(context) : 60f;
+            migrateToNativeDefaults(prefs, nativeResolution, maxHz);
+            version = prefs.getInt(PREFS_VERSION_PREF_STRING, 0);
+        }
+        if (version == FOLLOW_SCREEN_VERSION) {
             int changed = HostStreamProfile.migrateAllToNative(context);
             if (changed > 0) {
                 com.limelight.LimeLog.info("PC stream profiles switched from 1920x1080 to native: " + changed);
@@ -134,6 +164,19 @@ final class PreferenceMigrations {
         return wasOff;
     }
 
+    static boolean migrateDisableWarningsDefault(SharedPreferences prefs) {
+        if (prefs.getBoolean(DISABLE_WARNINGS_DEFAULT_ON_PREF_STRING, false)) {
+            return false;
+        }
+        boolean wasOff = !prefs.getBoolean(DISABLE_TOASTS_PREF_STRING, DEFAULT_DISABLE_TOASTS);
+        SharedPreferences.Editor editor = prefs.edit().putBoolean(DISABLE_WARNINGS_DEFAULT_ON_PREF_STRING, true);
+        if (wasOff) {
+            editor.putBoolean(DISABLE_TOASTS_PREF_STRING, true);
+        }
+        editor.apply();
+        return wasOff;
+    }
+
     /** Migrates legacy packed 4:4:4 toggle into the unified Sharper colored text key before cleanup. */
     static void migratePacked444ToYuv444(SharedPreferences prefs) {
         if (prefs.getBoolean(PACKED_444_PREF_STRING, false) && !prefs.getBoolean(YUV444_PREF_STRING, false)) {
@@ -141,15 +184,59 @@ final class PreferenceMigrations {
         }
     }
 
-    /** Removes every retired preference key listed in {@link SettingsCatalogGen#RETIRED_KEYS}. */
-    static void retireUnusedPrefs(SharedPreferences prefs) {
-        SharedPreferences.Editor editor = null;
-        for (String key : RETIRED_KEYS) {
-            if (prefs.contains(key)) {
-                editor = (editor != null ? editor : prefs.edit()).remove(key);
+    /**
+     * Migrates pre-release {@code checkbox_immediate_release} / {@code checkbox_fast_vsync}
+     * booleans into the unified {@code list_low_latency_release_mode} enum before retired-key
+     * cleanup, preserving Immediate-over-Fast-V-Sync precedence when both were enabled.
+     */
+    static void migrateLowLatencyReleaseMode(SharedPreferences prefs) {
+        boolean hasImmediate = prefs.contains("checkbox_immediate_release");
+        boolean hasFastVsync = prefs.contains("checkbox_fast_vsync");
+        if (!hasImmediate && !hasFastVsync) {
+            return;
+        }
+        if (!prefs.contains(PreferenceConfiguration.LOW_LATENCY_RELEASE_MODE_PREF_STRING)) {
+            boolean immediate = hasImmediate && prefs.getBoolean("checkbox_immediate_release", false);
+            boolean fastVsync = hasFastVsync && prefs.getBoolean("checkbox_fast_vsync", false);
+            if (immediate) {
+                prefs.edit().putString(PreferenceConfiguration.LOW_LATENCY_RELEASE_MODE_PREF_STRING, "immediate").apply();
+            } else if (fastVsync) {
+                prefs.edit().putString(PreferenceConfiguration.LOW_LATENCY_RELEASE_MODE_PREF_STRING, "fast_vsync").apply();
             }
         }
-        if (editor != null) editor.apply();
+    }
+
+    /** Removes every retired preference key listed in {@link SettingsCatalogGen#RETIRED_KEYS}. */
+    static void retireUnusedPrefs(SharedPreferences prefs) {
+        RetiredTracker tracker;
+        synchronized (RETIRED_TRACKERS) {
+            tracker = RETIRED_TRACKERS.get(prefs);
+            if (tracker == null) {
+                tracker = new RetiredTracker();
+                prefs.registerOnSharedPreferenceChangeListener(tracker.listener);
+                RETIRED_TRACKERS.put(prefs, tracker);
+            }
+            if (tracker.clean && prefs.contains(PREFS_VERSION_PREF_STRING)) {
+                return;
+            }
+            tracker.cleaning = true;
+        }
+        try {
+            SharedPreferences.Editor editor = null;
+            for (String key : RETIRED_KEYS) {
+                if (prefs.contains(key)) {
+                    editor = (editor != null ? editor : prefs.edit()).remove(key);
+                }
+            }
+            if (editor != null) editor.apply();
+            synchronized (RETIRED_TRACKERS) {
+                tracker.clean = true;
+            }
+        } finally {
+            synchronized (RETIRED_TRACKERS) {
+                tracker.cleaning = false;
+            }
+        }
     }
 
     static void migrateOverlayMode(SharedPreferences prefs) {
@@ -188,25 +275,53 @@ final class PreferenceMigrations {
     }
 
     static void retireOscStyle(Context context, SharedPreferences prefs) {
-        Object style = prefs.getAll().get(RETIRED_OSC_STYLE_PREF_STRING);
-        com.limelight.binding.input.pad.ClassicLayoutMigration.retireStyle(context, "modern".equals(style),
+        boolean modern = false;
+        boolean present = prefs.contains(RETIRED_OSC_STYLE_PREF_STRING);
+        if (present) {
+            try {
+                modern = "modern".equals(prefs.getString(RETIRED_OSC_STYLE_PREF_STRING, null));
+            } catch (ClassCastException ignored) {
+                // Legacy non-string values (e.g. int) map to classic, matching prior behavior.
+            }
+        }
+        com.limelight.binding.input.pad.ClassicLayoutMigration.retireStyle(context, modern,
                 prefs.getBoolean(FLIP_FACE_BUTTONS_PREF_STRING, DEFAULT_FLIP_FACE_BUTTONS));
-        if (style != null) prefs.edit().remove(RETIRED_OSC_STYLE_PREF_STRING).apply();
+        if (present) prefs.edit().remove(RETIRED_OSC_STYLE_PREF_STRING).apply();
     }
 
     static void migrateKeyNames(SharedPreferences prefs) {
         com.limelight.ui.AppTheme.migrateTheme(prefs);
+        Map<String, ?> all = null;
         SharedPreferences.Editor editor = null;
         for (String[] rename : RENAMED_PREFS) {
             if (!prefs.contains(rename[0])) continue;
-            Object value = prefs.getAll().get(rename[0]);
+            if (all == null) all = prefs.getAll();
+            Object value = all.get(rename[0]);
             editor = editor != null ? editor : prefs.edit();
+            if ("checkbox_auto_bitrate".equals(rename[0])) {
+                // Fold checkbox_auto_bitrate directly into lower_bitrate before retireUnusedPrefs
+                // can remove the intermediate retired adaptive_bitrate key.
+                if (value instanceof Boolean) {
+                    boolean lost = prefs.getBoolean(AutoBitrateChoice.RETIRED_LOST, false);
+                    boolean keep = prefs.getBoolean(AutoBitrateChoice.RETIRED_KEEP, false);
+                    editor.putString(AutoBitrateChoice.SETTINGS_KEY,
+                            AutoBitrateChoice.fromSwitches((Boolean) value, lost, keep));
+                }
+                editor.remove(rename[0])
+                        .remove(AutoBitrateChoice.RETIRED_BUSY)
+                        .remove(AutoBitrateChoice.RETIRED_LOST)
+                        .remove(AutoBitrateChoice.RETIRED_KEEP);
+                continue;
+            }
             if (value instanceof Boolean) editor.putBoolean(rename[1], (Boolean) value);
             else if (value instanceof String) editor.putString(rename[1], (String) value);
             else if (value instanceof Integer) editor.putInt(rename[1], (Integer) value);
             editor.remove(rename[0]);
         }
         if (editor != null) editor.apply();
+        // Ensure any remaining legacy adaptive-bitrate switch keys fold into lower_bitrate
+        // before retireUnusedPrefs runs (no-op without getAll() when absent).
+        AutoBitrateChoice.migrateSettings(prefs);
     }
 
     static void dropAutoBitrateLimits(SharedPreferences prefs) {

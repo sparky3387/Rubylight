@@ -235,4 +235,49 @@ public class WaveformHapticsTest {
                 KishiUsbHapticsSink.shouldDisableMotorsOnShutdown(false, false));
         assertFalse(KishiUsbHapticsSink.shouldDisableMotorsOnShutdown(false, true));
     }
+
+    @Test
+    public void kishiEncodeIntoMatchesAllocatingEncodeWithExactDecimationAndFallbackReuse() {
+        for (int rate : new int[] {48000, 44100}) {
+            KishiPcmEncoder allocEnc = new KishiPcmEncoder(rate);
+            KishiPcmEncoder streamEnc = new KishiPcmEncoder(rate);
+            byte[] pcm = new byte[960];
+            for (int i = 0; i < 240; i++) {
+                short l = (short) (Math.sin(i * 0.25) * 18000);
+                short r = (short) (Math.cos(i * 0.15) * 14000);
+                pcm[i * 4] = (byte) (l & 0xff);
+                pcm[i * 4 + 1] = (byte) ((l >>> 8) & 0xff);
+                pcm[i * 4 + 2] = (byte) (r & 0xff);
+                pcm[i * 4 + 3] = (byte) ((r >>> 8) & 0xff);
+            }
+            java.util.List<byte[]> expected = new java.util.ArrayList<>();
+            java.util.List<byte[]> actual = new java.util.ArrayList<>();
+            for (int seq = 0; seq < 6; seq++) {
+                expected.addAll(allocEnc.encode(pcm, 0, pcm.length));
+                streamEnc.encodeInto(pcm, 0, pcm.length, pkt -> actual.add(pkt.clone()));
+            }
+            assertEquals("packet count must match at rate " + rate, expected.size(), actual.size());
+            assertTrue("expected non-empty output at rate " + rate, !expected.isEmpty());
+            for (int i = 0; i < expected.size(); i++) {
+                assertArrayEquals("packet mismatch at index " + i + " rate " + rate, expected.get(i), actual.get(i));
+            }
+        }
+
+        // Verify WaveformPcmToRumbleFallback slot reuse across fast-array (0..15) and overflow (99) indices.
+        WaveformPcmToRumbleFallback fallback = new WaveformPcmToRumbleFallback();
+        byte[] impulse = new byte[960];
+        for (int i = 0; i < 240; i++) {
+            short v = 24000;
+            impulse[i * 4] = (byte) (v & 0xff);
+            impulse[i * 4 + 1] = (byte) ((v >>> 8) & 0xff);
+            impulse[i * 4 + 2] = (byte) (v & 0xff);
+            impulse[i * 4 + 3] = (byte) ((v >>> 8) & 0xff);
+        }
+        WaveformPcmToRumbleFallback.MotorLevel a = fallback.process((short) 0, 1, impulse);
+        assertSame("Same-slot repeated calls must reuse MotorLevel instance",
+                a, fallback.process((short) 0, 2, impulse));
+        WaveformPcmToRumbleFallback.MotorLevel b = fallback.process((short) 99, 1, impulse);
+        assertSame("Overflow-slot repeated calls must reuse MotorLevel instance",
+                b, fallback.process((short) 99, 2, impulse));
+    }
 }

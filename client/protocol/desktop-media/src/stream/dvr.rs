@@ -45,7 +45,11 @@ impl Dvr {
         if op != Op::QueryState {
             self.pending = Some((self.last_id, op, now));
         }
-        Request { request_id: self.last_id, op, duration_secs: 0 }
+        Request {
+            request_id: self.last_id,
+            op,
+            duration_secs: 0,
+        }
     }
 
     /// Takes a state; the toast for a recording the host would not start.
@@ -64,10 +68,17 @@ impl Dvr {
     pub fn clip(&mut self, clip: &ClipResult) -> String {
         let op = self.answered(clip.request_id);
         match clip.outcome {
-            Outcome::Saved if op == Some(Op::StopRecord) => {
-                trf("Recording saved ({0}, {1})", &[&clock(u32::from(clip.duration_secs)), &size(clip.file_bytes)])
-            }
-            Outcome::Saved => trf("Clip saved ({0} s, {1})", &[&clip.duration_secs, &size(clip.file_bytes)]),
+            Outcome::Saved if op == Some(Op::StopRecord) => trf(
+                "Recording saved ({0}, {1})",
+                &[
+                    &clock(u32::from(clip.duration_secs)),
+                    &size(clip.file_bytes),
+                ],
+            ),
+            Outcome::Saved => trf(
+                "Clip saved ({0} s, {1})",
+                &[&clip.duration_secs, &size(clip.file_bytes)],
+            ),
             Outcome::Refused | Outcome::Failed => reason_text(clip.reason).to_owned(),
         }
     }
@@ -90,17 +101,38 @@ impl Dvr {
     }
 
     fn waiting(&self, op: Op, now: Instant) -> bool {
-        self.pending.is_some_and(|(_, pending, at)| pending == op && now.duration_since(at) < ANSWER)
+        self.pending
+            .is_some_and(|(_, pending, at)| pending == op && now.duration_since(at) < ANSWER)
     }
 
     /// Save clip and Start / Stop recording, as the latest state has them.
     pub fn entries(&self, now: Instant) -> [Entry; 2] {
         let state = self.state.as_ref();
         let recording = state.is_some_and(|s| s.state == State::Recording);
-        let record_op = if recording { Op::StopRecord } else { Op::StartRecord };
-        let record_label = if recording { tr("Stop recording") } else { tr("Start recording") };
-        let mut save = Entry { op: Op::SaveClip, label: tr("Save clip").to_owned(), detail: String::new(), enabled: true, problem: false };
-        let mut record = Entry { op: record_op, label: record_label.to_owned(), detail: String::new(), enabled: true, problem: false };
+        let record_op = if recording {
+            Op::StopRecord
+        } else {
+            Op::StartRecord
+        };
+        let record_label = if recording {
+            tr("Stop recording")
+        } else {
+            tr("Start recording")
+        };
+        let mut save = Entry {
+            op: Op::SaveClip,
+            label: tr("Save clip").to_owned(),
+            detail: String::new(),
+            enabled: true,
+            problem: false,
+        };
+        let mut record = Entry {
+            op: record_op,
+            label: record_label.to_owned(),
+            detail: String::new(),
+            enabled: true,
+            problem: false,
+        };
         match state.map(|s| (s.state, s.reason)) {
             // Not heard yet: the host answers a press with its reason.
             None => {}
@@ -119,7 +151,10 @@ impl Dvr {
             }
         }
         if recording {
-            record.detail = trf("Recording {}", &[&clock(state.map_or(0, |s| s.recording_elapsed_secs))]);
+            record.detail = trf(
+                "Recording {}",
+                &[&clock(state.map_or(0, |s| s.recording_elapsed_secs))],
+            );
         }
         if self.waiting(Op::SaveClip, now) {
             save.detail = tr("Saving clip…").to_owned();
@@ -135,13 +170,21 @@ impl Dvr {
 /// The plain-English reason the host gave for a DVR that is off or a clip it did not save.
 pub fn reason_text(reason: Reason) -> &'static str {
     match reason {
-        Reason::Disabled => tr("Instant Replay is turned off on the host PC. Turn on Stream DVR in the host PC’s settings to save clips."),
-        Reason::Pyrowave => tr("Clips cannot be saved while streaming with PyroWave. Switch to H.264, HEVC, or AV1 to use Stream DVR."),
-        Reason::DiskFull | Reason::QuotaExceeded => {
-            tr("Not enough free disk space on the host PC to save this clip. Free up space or delete older clips.")
+        Reason::Disabled => tr(
+            "Instant Replay is turned off on the host PC. Turn on Stream DVR in the host PC’s settings to save clips.",
+        ),
+        Reason::Pyrowave => tr(
+            "Clips cannot be saved while streaming with PyroWave. Switch to H.264, HEVC, or AV1 to use Stream DVR.",
+        ),
+        Reason::DiskFull | Reason::QuotaExceeded => tr(
+            "Not enough free disk space on the host PC to save this clip. Free up space or delete older clips.",
+        ),
+        Reason::NoKeyframeYet => {
+            tr("Waiting for the stream to capture a full frame. Try saving again in a moment.")
         }
-        Reason::NoKeyframeYet => tr("Waiting for the stream to capture a full frame. Try saving again in a moment."),
-        Reason::AudioCodecUnsupported => tr("Clips require Opus audio. Switch audio codec from passthrough to Opus to record clips."),
+        Reason::AudioCodecUnsupported => tr(
+            "Clips require Opus audio. Switch audio codec from passthrough to Opus to record clips.",
+        ),
         Reason::Busy => tr("The host PC is still saving the last clip. Try again in a moment."),
         Reason::PermissionDenied => tr("Only the device that started this stream can save clips."),
         Reason::IoError => tr("The host PC could not write the clip to its disk."),
@@ -152,13 +195,21 @@ pub fn reason_text(reason: Reason) -> &'static str {
 
 /// "Last 60 s ready", or the frame wait before the buffer holds anything.
 fn buffered(secs: u16) -> String {
-    if secs == 0 { reason_text(Reason::NoKeyframeYet).to_owned() } else { trf("Last {} s ready", &[&secs]) }
+    if secs == 0 {
+        reason_text(Reason::NoKeyframeYet).to_owned()
+    } else {
+        trf("Last {} s ready", &[&secs])
+    }
 }
 
 /// A recording's time: 02:14, or 1:02:14 past an hour.
 pub fn clock(secs: u32) -> String {
     let (h, m, s) = (secs / 3600, secs / 60 % 60, secs % 60);
-    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m:02}:{s:02}") }
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
 }
 
 /// A clip's size in decimal units: 84 MB, 1.2 GB.

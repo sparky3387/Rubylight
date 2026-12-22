@@ -1,5 +1,9 @@
 package com.limelight.binding.video;
 
+/**
+ * Computes AMD FidelityFX Super Resolution 1 EASU geometry constants and linear RCAS sharpening
+ * strength for the GPU upscaler shaders.
+ */
 final class FsrConstants {
     // Float equivalents of AMD FsrEasuCon's four bit-cast uint4 constants. See NOTICE-FSR1.txt.
     static float[] easu(int viewportWidth, int viewportHeight, int textureWidth, int textureHeight,

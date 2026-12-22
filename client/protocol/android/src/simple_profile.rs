@@ -3,16 +3,17 @@
 //! device's capabilities the same way. One JSON request in, one JSON answer out; the shared
 //! contract file holds both sides of the JNI call.
 
+use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
-use jni::JNIEnv;
 
 use crate::native_api;
 
 pub fn call(request: Option<&str>) -> String {
     match request {
         Some(request) => nightjar_policy::simple_profile::json::call(request),
-        None => serde_json::json!({"error": "invalid", "detail": "the request is not a string"}).to_string(),
+        None => serde_json::json!({"error": "invalid", "detail": "the request is not a string"})
+            .to_string(),
     }
 }
 
@@ -38,7 +39,8 @@ mod tests {
     /// file, so a change on either side of the JNI call fails one of the two.
     #[test]
     fn answers_each_request_of_the_shared_contract_exactly() {
-        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("simple_profile_contract.json")).unwrap();
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("simple_profile_contract.json")).unwrap();
         assert!(cases.len() >= 6);
         for case in cases {
             let request = case["request"].to_string();

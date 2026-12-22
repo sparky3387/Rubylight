@@ -23,7 +23,7 @@
     <string name="console_host_no_library">Jogos ainda não carregados</string>
     <string name="console_empty_title">Ainda não há PCs</string>
     <string name="console_empty_body">Pareie o Nightjar com um PC para ver os jogos dele aqui.</string>
-    <string name="console_empty_open_hosts">Abrir PCs</string>
+    <string name="console_empty_open_hosts">Ir para PCs</string>
     <string name="console_detail_profile">Configurações de transmissão</string>
     <string name="console_detail_replaces">%1$s está em execução. Jogar este jogo vai fechá-lo.</string>
     <string name="console_profile_values">%1$d × %2$d, %3$d FPS, %4$s Mbps</string>
@@ -60,15 +60,17 @@
     </plurals>
     <!-- tv-redesign-5 -->
     <string name="console_detail_installed">Instalado</string>
-    <string name="console_card_asleep">%1$s, PC em repouso</string>
     <string name="console_wake_and_play">Despertar o PC e jogar</string>
     <string name="console_wake_waiting">Aguardando %1$s despertar…</string>
     <string name="console_wake_timeout">%1$s não despertou a tempo. Verifique se o Wake-on-LAN está configurado e tente de novo.</string>
     <string name="console_choose_pc">Jogar em qual PC?</string>
-    <string name="console_badge_asleep">PC em repouso</string>
     <string name="pc_status_online">Online</string>
     <string name="pc_status_not_paired">Não pareado</string>
     <string name="pc_action_wake">Despertar</string>
-    <string name="console_filter_only_pc">Mostrar apenas os jogos deste PC</string>
-    <string name="console_filter_all_pcs">Mostrar os jogos de todos os PCs</string>
+    <string name="console_filter_only_pc">Mostrar só este PC no Início</string>
+    <string name="console_filter_all_pcs">Mostrar todos os PCs no Início</string>
+    <string name="console_empty_wake_pc">Despertar</string>
+    <string name="console_pc_off_body">Confira se o PC está ativo, conectado e com o app de streaming em execução.</string>
+    <string name="console_pc_off_title">PC inacessível</string>
+    <string name="console_host_cached_games">Jogos salvos: %1$d</string>
 </resources>

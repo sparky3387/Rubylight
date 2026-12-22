@@ -3,6 +3,10 @@ package com.limelight.binding.video;
 import android.media.MediaCodecInfo;
 import android.media.MediaFormat;
 
+/**
+ * GPU video upscaling mode parsing, eligibility and crop-rect calculation, and frame-time
+ * watchdog tracking for FSR 1 and SGSR 1 output.
+ */
 public final class UpscalingPolicy {
     public enum Mode {
         // Ordinals index R.array.upscaling_names: a new mode goes last.

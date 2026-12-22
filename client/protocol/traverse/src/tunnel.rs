@@ -11,21 +11,24 @@
 //! tells devices apart on the network: by address.
 
 use crate::{
+    Millis,
     node::{self, Node},
     peers,
     punch::{self, Puncher},
     record::{PathKeys, Ports, Role},
     stream::{Event, Reliable, StreamId},
-    wire::{self, Kind, Opener, Sealer, CHANNELS},
-    Millis,
+    wire::{self, CHANNELS, Kind, Opener, Sealer},
 };
 use std::{
     collections::HashMap,
     io::{self, Read, Write},
-    net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket},
+    net::{
+        IpAddr, Ipv4Addr, Shutdown, SocketAddr, SocketAddrV4, TcpListener, TcpStream, UdpSocket,
+    },
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc, Arc, Condvar, Mutex, RwLock,
+        Arc, Condvar, Mutex, RwLock,
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
     thread,
     time::Duration,
@@ -160,10 +163,13 @@ struct Inner {
 }
 
 /// Lock-free `Option<SocketAddr>` for IPv4 endpoints (all internet-play paths), with an
-/// `RwLock` fallback if an IPv6 endpoint is ever stored.
+/// `RwLock` fallback if an IPv6 endpoint is ever stored, plus an atomic outer-IP-family
+/// snapshot (0 unknown, 4 IPv4, 6 IPv6) for cheap hot-path checks.
 struct AtomicAddr {
     /// `0` = None, bit 63 set = IPv4 `(port << 32) | ip_u32`, `1` = IPv6 stored in `v6`.
     packed: AtomicU64,
+    /// `0` = None/unknown, `4` = IPv4, `6` = IPv6.
+    family: AtomicU8,
     v6: RwLock<Option<SocketAddr>>,
 }
 
@@ -174,6 +180,7 @@ impl AtomicAddr {
     fn new() -> Self {
         Self {
             packed: AtomicU64::new(0),
+            family: AtomicU8::new(0),
             v6: RwLock::new(None),
         }
     }
@@ -192,6 +199,12 @@ impl AtomicAddr {
         }
     }
 
+    /// Cheap lock-free outer family: 0 unknown, 4 IPv4, 6 IPv6.
+    #[inline]
+    fn family(&self) -> u8 {
+        self.family.load(Ordering::Acquire)
+    }
+
     fn store(&self, addr: Option<SocketAddr>) {
         // Serialize all transitions under `v6.write()` (writes only happen on endpoint
         // change/roam, never on steady-state packets) so concurrent stores cannot tear
@@ -202,17 +215,19 @@ impl AtomicAddr {
         match addr {
             None => {
                 self.packed.store(0, Ordering::Release);
+                self.family.store(0, Ordering::Release);
                 *v6 = None;
             }
             Some(SocketAddr::V4(v4)) => {
-                let bits = Self::V4_FLAG
-                    | (u64::from(v4.port()) << 32)
-                    | u64::from(u32::from(*v4.ip()));
+                let bits =
+                    Self::V4_FLAG | (u64::from(v4.port()) << 32) | u64::from(u32::from(*v4.ip()));
                 self.packed.store(bits, Ordering::Release);
+                self.family.store(4, Ordering::Release);
             }
             Some(addr_v6 @ SocketAddr::V6(_)) => {
                 *v6 = Some(addr_v6);
                 self.packed.store(Self::V6_SENTINEL, Ordering::Release);
+                self.family.store(6, Ordering::Release);
             }
         }
     }
@@ -230,6 +245,11 @@ struct Shared {
     /// media needs no `inner` lock or `RwLock` on the IPv4 hot path. Written only with `inner`
     /// held ([`Tunnel::publish`]).
     connected: AtomicAddr,
+    /// Monotonic revision shared with the host (or local to this tunnel): bumped whenever the
+    /// outer peer connects, roams or disconnects, and by the host on tunnel replacement/removal.
+    outer_revision: Arc<AtomicU64>,
+    /// Local media-socket sends dropped because the nonblocking bridge socket was congested.
+    local_congestion_drops: AtomicU64,
     /// When an authenticated datagram last came in.
     last_heard: AtomicU64,
     /// When the path last carried media or a stream segment, or a connection opened.
@@ -279,6 +299,20 @@ impl Tunnel {
         candidates: Vec<SocketAddr>,
         bridge: Bridge,
     ) -> io::Result<Self> {
+        Self::start_with_revision(node, role, keys, session, candidates, bridge, None)
+    }
+
+    /// Like [`Tunnel::start`], publishing outer-peer changes into `revision` so the host can
+    /// expose one monotonic route revision across every tunnel plus replacement/removal.
+    pub(crate) fn start_with_revision(
+        node: Node,
+        role: Role,
+        keys: PathKeys,
+        session: [u8; 16],
+        candidates: Vec<SocketAddr>,
+        bridge: Bridge,
+        outer_revision: Option<Arc<AtomicU64>>,
+    ) -> io::Result<Self> {
         let (send_key, receive_key) = match role {
             Role::Host | Role::WakeRelay => (keys.host_to_client, keys.client_to_host),
             Role::Client | Role::WakeRequester => (keys.client_to_host, keys.host_to_client),
@@ -290,34 +324,37 @@ impl Tunnel {
                 Bridge::Device { local, ports } => {
                     match media_port(ports, channel).filter(|port| *port != 0) {
                         Some(port) => Some(Arc::new(MediaEnd {
-                            socket: node::bind_udp(SocketAddr::new(*local, port))?,
+                            socket: node::bind_media_udp(SocketAddr::new(*local, port))?,
                             client: AtomicAddr::new(),
                             _mark: None,
                         })),
                         None => None,
                     }
                 }
-                Bridge::Host { source, device, .. } => {
-                    let socket = node::bind_udp(SocketAddr::new(*source, 0))?;
-                    // Registered before the first datagram reaches the host's media ports.
-                    let mark = peers::register(socket.local_addr()?, device);
-                    Some(Arc::new(MediaEnd {
-                        socket,
-                        client: AtomicAddr::new(),
-                        _mark: Some(mark),
-                    }))
-                }
+                Bridge::Host {
+                    source,
+                    ports,
+                    device,
+                    ..
+                } => match media_port(ports, channel).filter(|port| *port != 0) {
+                    Some(_) => {
+                        let socket = node::bind_media_udp(SocketAddr::new(*source, 0))?;
+                        // Registered before the first datagram reaches the host's media ports.
+                        let mark = peers::register(socket.local_addr()?, device);
+                        Some(Arc::new(MediaEnd {
+                            socket,
+                            client: AtomicAddr::new(),
+                            _mark: Some(mark),
+                        }))
+                    }
+                    None => None,
+                },
             });
         }
         for end in media_ends.iter().flatten() {
-            end.socket
-                .set_read_timeout(Some(Duration::from_millis(500)))?;
+            end.socket.set_nonblocking(true)?;
         }
-        let media = media_ends
-            .iter()
-            .cloned()
-            .map(RwLock::new)
-            .collect();
+        let media = media_ends.iter().cloned().map(RwLock::new).collect();
         let shared = Arc::new(Shared {
             role,
             bridge: bridge.clone(),
@@ -337,6 +374,8 @@ impl Tunnel {
                 closed: None,
             }),
             connected: AtomicAddr::new(),
+            outer_revision: outer_revision.unwrap_or_else(|| Arc::new(AtomicU64::new(0))),
+            local_congestion_drops: AtomicU64::new(0),
             last_heard: AtomicU64::new(now),
             last_used: AtomicU64::new(now),
             node,
@@ -414,6 +453,45 @@ impl Tunnel {
         self.shared.epoch.load(Ordering::Relaxed)
     }
 
+    /// The connected outer peer address this path currently sends to, if connected.
+    pub fn outer_peer(&self) -> Option<SocketAddr> {
+        self.shared.connected.load()
+    }
+
+    /// Whether the connected outer path is IPv6: `Some(false)` for IPv4, `Some(true)` for IPv6,
+    /// `None` while not connected.
+    pub fn outer_is_ipv6(&self) -> Option<bool> {
+        match self.shared.connected.family() {
+            4 => Some(false),
+            6 => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Monotonic revision of outer peer connect/roam/disconnect (and host replacement/removal).
+    pub fn outer_revision(&self) -> u64 {
+        self.shared.outer_revision.load(Ordering::Acquire)
+    }
+
+    /// The host-side inner source address this tunnel connects from, if it is a host tunnel.
+    pub(crate) fn host_source(&self) -> Option<IpAddr> {
+        match &self.shared.bridge {
+            Bridge::Host { source, .. } => Some(source.to_canonical()),
+            Bridge::Device { .. } => None,
+        }
+    }
+
+    /// Congestion drops seen by this tunnel: its own local media-socket send drops plus the
+    /// node socket's congestion drops from [`Node::congestion_drops`]. The node counter is
+    /// shared across every tunnel and rendezvous datagram on that socket, not broken down per
+    /// tunnel.
+    pub fn congestion_drops(&self) -> u64 {
+        self.shared
+            .node
+            .congestion_drops()
+            .saturating_add(self.shared.local_congestion_drops.load(Ordering::Relaxed))
+    }
+
     /// The path is connected and its peer was heard from lately ([`HEALTHY_FOR`]): there is
     /// nothing to look for in the DHT on its behalf.
     pub fn healthy(&self) -> bool {
@@ -473,6 +551,7 @@ impl Tunnel {
         // Written only when it changes: the media threads read it for every datagram.
         if self.shared.connected.load() != peer {
             self.shared.connected.store(peer);
+            self.shared.outer_revision.fetch_add(1, Ordering::AcqRel);
         }
     }
 
@@ -546,9 +625,19 @@ impl Tunnel {
         if inner.closed.is_some() {
             return;
         }
-        // Any authenticated datagram moves the path to where it came from: a NAT that changed
-        // the peer's port keeps working.
-        inner.peer = Some(from);
+        // Authenticated datagrams move the path to where they came from so a NAT that changed
+        // the peer's port keeps working. Skip overwriting `inner.peer` on `Kind::Close`, and on
+        // `Kind::Punch` / `Kind::PunchAck` once already connected when the packet arrives from a
+        // different address than the current published `inner.peer` (which tracks NAT migrations,
+        // unlike `punch::State::Connected(_)`). Still answer `Punch` with `PunchAck` so the
+        // sender can proceed; `Stream`/`Media`/`Keepalive` migrate the peer.
+        let keep_peer = matches!(kind, Kind::Close)
+            || (matches!(kind, Kind::Punch | Kind::PunchAck)
+                && matches!(inner.puncher.state(), punch::State::Connected(_))
+                && inner.peer.is_some_and(|current| from != current));
+        if !keep_peer {
+            inner.peer = Some(from);
+        }
         match kind {
             Kind::Punch => {
                 inner.puncher.on_punch(from);
@@ -613,8 +702,9 @@ impl Tunnel {
             return None;
         }
         let mut sent = false;
+        let mut segment = Vec::new();
         let mut sealed = Vec::new();
-        while let Some(segment) = inner.reliable.poll_transmit(now) {
+        while inner.reliable.poll_transmit_into(now, &mut segment) {
             self.shared
                 .sealer
                 .seal_into(Kind::Stream, 0, &segment, &mut sealed);
@@ -634,6 +724,10 @@ impl Tunnel {
     /// Hands the reliable layer's events to the connections.
     fn dispatch(&self) {
         loop {
+            if self.shared.inner.lock().unwrap().reliable.is_dead() {
+                self.close("the other side stopped answering");
+                return;
+            }
             if self.shared.queued.load(Ordering::Acquire) >= MAX_RECEIVE_QUEUE {
                 break;
             }
@@ -697,7 +791,7 @@ impl Tunnel {
             self.shared.inner.lock().unwrap().reliable.reset(stream);
             return;
         };
-        let Some(port) = tcp_port(ports, target) else {
+        let Some(port) = tcp_port(ports, target).filter(|port| *port != 0) else {
             self.shared.inner.lock().unwrap().reliable.reset(stream);
             return;
         };
@@ -749,3 +843,158 @@ pub use bridge::{bindable_loopback, loopback_for};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod peer_guard_tests {
+    use super::*;
+
+    #[test]
+    fn punch_from_other_addr_and_close_do_not_overwrite_connected_peer() {
+        let node = Node::bind(SocketAddr::from(([127, 0, 0, 1], 0)), Vec::new()).unwrap();
+        let peer_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let alt_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        alt_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let primary = peer_sock.local_addr().unwrap();
+        let alternate = alt_sock.local_addr().unwrap();
+        let keys = crate::record::Keys::new([0x42; 32]).path(&[1; 16], &[2; 16]);
+        let client_sealer = wire::Sealer::new(&keys.client_to_host, keys.tag, [2; 16]);
+        let bridge = Bridge::Host {
+            service: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            source: loopback_for(77, "peer-guard-test"),
+            ports: crate::record::Ports {
+                http: 47989,
+                https: 47984,
+                rtsp: 48010,
+                control: 47999,
+                video: 47998,
+                audio: 48000,
+                mic: 0,
+            },
+            device: "peer-guard-test".into(),
+        };
+        let tunnel = Tunnel::start(
+            node.clone(),
+            Role::Host,
+            keys,
+            [2; 16],
+            vec![primary],
+            bridge,
+        )
+        .unwrap();
+
+        // Establish connection from `primary`.
+        let mut punch1 = client_sealer.seal(Kind::Punch, 0, &[]);
+        tunnel.receive(&mut punch1, primary);
+        assert_eq!(tunnel.shared.inner.lock().unwrap().peer, Some(primary));
+        assert_eq!(tunnel.state(), State::Connected(primary));
+
+        // A Punch from `alternate` must NOT overwrite `inner.peer` (still replies PunchAck).
+        let mut punch2 = client_sealer.seal(Kind::Punch, 0, &[]);
+        tunnel.receive(&mut punch2, alternate);
+        assert_eq!(tunnel.shared.inner.lock().unwrap().peer, Some(primary));
+        let mut ack_buf = [0u8; 256];
+        let (len, _) = alt_sock.recv_from(&mut ack_buf).unwrap();
+        assert!(len > 0);
+
+        // A Close from `alternate` must NOT overwrite `inner.peer` before closing.
+        let mut close_pkt = client_sealer.seal(Kind::Close, 0, &[]);
+        tunnel.receive(&mut close_pkt, alternate);
+        assert_eq!(tunnel.shared.inner.lock().unwrap().peer, Some(primary));
+        assert!(tunnel.is_closed());
+        node.stop();
+    }
+
+    #[test]
+    fn delayed_punch_ack_and_stale_punch_after_nat_migration_do_not_revert_peer() {
+        let node = Node::bind(SocketAddr::from(([127, 0, 0, 1], 0)), Vec::new()).unwrap();
+        let old_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        old_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let migrated_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let third_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let old_addr = old_sock.local_addr().unwrap();
+        let migrated_addr = migrated_sock.local_addr().unwrap();
+        let third_addr = third_sock.local_addr().unwrap();
+        let keys = crate::record::Keys::new([0x55; 32]).path(&[3; 16], &[4; 16]);
+        let client_sealer = wire::Sealer::new(&keys.client_to_host, keys.tag, [4; 16]);
+        let bridge = Bridge::Host {
+            service: IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            source: loopback_for(78, "peer-migration-test"),
+            ports: crate::record::Ports {
+                http: 47989,
+                https: 47984,
+                rtsp: 48010,
+                control: 47999,
+                video: 47998,
+                audio: 48000,
+                mic: 0,
+            },
+            device: "peer-migration-test".into(),
+        };
+        let tunnel = Tunnel::start(
+            node.clone(),
+            Role::Host,
+            keys,
+            [4; 16],
+            vec![old_addr],
+            bridge,
+        )
+        .unwrap();
+
+        // Connect initially from `old_addr`.
+        let mut punch = client_sealer.seal(Kind::Punch, 0, &[]);
+        tunnel.receive(&mut punch, old_addr);
+        assert_eq!(tunnel.state(), State::Connected(old_addr));
+        assert_eq!(tunnel.shared.inner.lock().unwrap().peer, Some(old_addr));
+
+        // Simulate NAT migration via an authenticated Media datagram from `migrated_addr`.
+        let mut media = client_sealer.seal(Kind::Media, 0, &[1, 2, 3, 4]);
+        tunnel.receive(&mut media, migrated_addr);
+        assert_eq!(
+            tunnel.shared.inner.lock().unwrap().peer,
+            Some(migrated_addr)
+        );
+        // Puncher still holds the original Connected(old_addr), so guard must check `inner.peer`.
+        assert_eq!(
+            tunnel.shared.inner.lock().unwrap().puncher.state(),
+            punch::State::Connected(old_addr)
+        );
+        assert_eq!(tunnel.state(), State::Connected(migrated_addr));
+
+        // Delayed PunchAck from the old address must NOT revert `inner.peer`.
+        let mut delayed_ack = client_sealer.seal(Kind::PunchAck, 0, &[]);
+        tunnel.receive(&mut delayed_ack, old_addr);
+        assert_eq!(
+            tunnel.shared.inner.lock().unwrap().peer,
+            Some(migrated_addr)
+        );
+
+        // PunchAck from an unrelated third address must NOT overwrite `inner.peer`.
+        let mut other_ack = client_sealer.seal(Kind::PunchAck, 0, &[]);
+        tunnel.receive(&mut other_ack, third_addr);
+        assert_eq!(
+            tunnel.shared.inner.lock().unwrap().peer,
+            Some(migrated_addr)
+        );
+
+        // Stale Punch from the old address must NOT revert `inner.peer` (still sends PunchAck).
+        let mut stale_punch = client_sealer.seal(Kind::Punch, 0, &[]);
+        tunnel.receive(&mut stale_punch, old_addr);
+        assert_eq!(
+            tunnel.shared.inner.lock().unwrap().peer,
+            Some(migrated_addr)
+        );
+        let mut ack_buf = [0u8; 256];
+        let (len, _) = old_sock.recv_from(&mut ack_buf).unwrap();
+        assert!(len > 0);
+
+        tunnel.close("done");
+        node.stop();
+    }
+}

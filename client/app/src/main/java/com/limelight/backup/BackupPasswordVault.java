@@ -7,6 +7,7 @@ package com.limelight.backup;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.security.keystore.KeyGenParameterSpec;
+import android.security.keystore.KeyPermanentlyInvalidatedException;
 import android.security.keystore.KeyProperties;
 
 import com.limelight.LimeLog;
@@ -18,6 +19,7 @@ import java.security.KeyStore;
 import java.util.Arrays;
 import android.util.Base64;
 
+import javax.crypto.AEADBadTagException;
 import javax.crypto.Cipher;
 import javax.crypto.KeyGenerator;
 import javax.crypto.SecretKey;
@@ -108,13 +110,27 @@ final class BackupPasswordVault {
             return decodeUtf8ToChars(plain);
         } catch (Exception e) {
             LimeLog.warning("BackupPasswordVault: unable to unseal auto-sync passphrase: " + e.getMessage());
-            clearSealedPrefs(context);
+            if (isPermanentVaultFailure(e)) {
+                clearSealedPrefs(context);
+            }
             return null;
         } finally {
             if (plain != null) {
                 Arrays.fill(plain, (byte) 0);
             }
         }
+    }
+
+    /** Only wipe the sealed ciphertext when the key or payload is permanently invalidated or tampered with. */
+    static boolean isPermanentVaultFailure(Throwable error) {
+        for (Throwable cur = error; cur != null; cur = cur.getCause()) {
+            if (cur instanceof KeyPermanentlyInvalidatedException
+                    || cur instanceof AEADBadTagException
+                    || cur instanceof IllegalArgumentException) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /** Removes any sealed passphrase ciphertext and deletes the Keystore key best-effort. */

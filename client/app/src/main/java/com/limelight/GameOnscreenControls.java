@@ -143,6 +143,16 @@ final class GameOnscreenControls {
                                 leftX, leftY, rightX, rightY, leftTrigger, rightTrigger);
                     }
                 }, game.prefConfig, profile);
+        if (game.app != null && !game.app.isMicOnly() && !game.app.isControlAction()) {
+            game.modernController.setGyroInput(game.controllerHandler, () ->
+                    game.foreground && game.connected && game.grabbedInput && game.desktopWindowFocused
+                            && game.hasWindowFocus() && !game.isFinishing() && !game.isDestroyed()
+                            && !game.isHidingOverlays && game.streamMenu == null && !game.radialWheel.isOverlayVisible()
+                            && !game.keyboardInput.isPcKeyboardVisible()
+                            && !movingGameButtons() && game.prefConfig.onscreenController
+                            && game.modernController.isShown() && !game.modernController.isEditing()
+                            && game.conn != null && game.conn.canSendInput());
+        }
         // The layout of a connected controller that has one, before anything listens for layout changes.
         game.modernController.setControllers(game.controllerModels);
         // The Steam Controller trackpads, on touchpad 0 of the on-screen gamepad.

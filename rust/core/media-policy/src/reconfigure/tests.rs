@@ -281,49 +281,88 @@ fn rates_follow_the_stream_rate() {
     let rates = Rates::new(&at(120_000, 1), "20");
     assert_eq!(rates.period, Duration::from_nanos(8_333_333));
     assert_eq!(rates.static_period, Duration::from_millis(50));
-    // A minimum above the stream rate is the stream rate.
+    // A minimum above the stream rate uses the exact stream period without float drift.
     let rates = Rates::new(&at(30_000, 1), "45");
-    assert_eq!(rates.static_period, Duration::from_secs_f64(1. / 30.));
+    assert_eq!(rates.static_period, rates.period);
     assert!(!rates.limit_static_rate);
-    // 0: a fifth of the stream rate, at least 10; PyroWave resends at the full rate.
+    let fractional = Rates::new(&at(59_940, 1), "60");
+    assert_eq!(fractional.static_period, fractional.period);
+    assert!(!fractional.limit_static_rate);
+    // 0, unset, non-finite and unreadable values match the client's stream rate.
+    assert_eq!(
+        Rates::new(&at(60_000, 1), "inf").static_period,
+        Rates::new(&at(60_000, 1), "").period
+    );
     let rates = Rates::new(&at(120_000, 1), "0");
-    assert_eq!(rates.static_period, Duration::from_secs_f64(1. / 24.));
+    assert_eq!(rates.static_period, Duration::from_nanos(8_333_333));
+    assert!(!rates.limit_static_rate);
     assert_eq!(
         Rates::new(&at(30_000, 1), "0").static_period,
-        Duration::from_millis(100)
+        Duration::from_secs_f64(1. / 30.)
     );
     let rates = Rates::new(&at(120_000, 3), "0");
-    assert_eq!(rates.static_period, Duration::from_secs_f64(1. / 120.));
+    assert_eq!(rates.static_period, Duration::from_nanos(8_333_333));
     assert!(!rates.limit_static_rate);
-    // An unreadable value is the default of 20.
     assert_eq!(
         Rates::new(&at(60_000, 1), "fast").static_period,
-        Duration::from_millis(50)
+        Duration::from_nanos(16_666_666)
     );
-    // Unset minimum_fps_target backs off to 2 fps after 2s of static screen on non-PyroWave;
-    // explicit values and PyroWave keep their configured static_period.
     let unset = Rates::new(&at(60_000, 1), "");
-    assert!(unset.idle_backoff);
+    assert_eq!(unset.static_period, Duration::from_nanos(16_666_666));
+    assert!(!unset.limit_static_rate);
     assert_eq!(
-        unset.static_period_for(Duration::from_millis(1999)),
-        Duration::from_millis(50)
-    );
-    assert_eq!(
-        unset.static_period_for(Duration::from_secs(2)),
-        Duration::from_millis(500)
+        unset.static_period_for(Some(Duration::from_secs(10))),
+        Duration::from_nanos(16_666_666)
     );
     let explicit = Rates::new(&at(60_000, 1), "20");
-    assert!(!explicit.idle_backoff);
+    assert_eq!(explicit.static_period, Duration::from_millis(50));
+    assert!(explicit.limit_static_rate);
     assert_eq!(
-        explicit.static_period_for(Duration::from_secs(10)),
+        explicit.static_period_for(Some(Duration::from_secs(10))),
         Duration::from_millis(50)
     );
     let pyrowave = Rates::new(&at(120_000, 3), "");
-    assert!(!pyrowave.idle_backoff);
+    assert_eq!(pyrowave.static_period, Duration::from_nanos(8_333_333));
+    assert!(!pyrowave.limit_static_rate);
+    // Keep the 50 ms grace period for game frames. Only a genuinely still
+    // picture gets more frequent refreshes, capped at the negotiated rate.
+    let vrr_at = |fps_millihz: u32, codec: u8| Negotiated {
+        vrr_low_latency: true,
+        ..at(fps_millihz, codec)
+    };
+    for value in ["", "0", "fast"] {
+        let vrr = Rates::new(&vrr_at(120_000, 1), value);
+        assert_eq!(vrr.static_period, Duration::from_millis(50));
+        assert!(vrr.limit_static_rate);
+        assert_eq!(vrr.static_period_for(None), vrr.static_period);
+        assert_eq!(
+            vrr.static_period_for(Some(Duration::from_millis(249))),
+            vrr.static_period
+        );
+        assert_eq!(
+            vrr.static_period_for(Some(Duration::from_millis(250))),
+            Duration::from_secs(1) / 48
+        );
+    }
+    let idle = Some(Duration::from_secs(10));
+    for fps in [15_000, 30_000, 47_952, 48_000] {
+        let rates = Rates::new(&vrr_at(fps, 1), "");
+        assert_eq!(rates.static_period_for(idle), rates.period);
+    }
+    for value in ["12.5", "20", "30", "120", "200"] {
+        let rates = Rates::new(&vrr_at(120_000, 1), value);
+        assert_eq!(rates.static_period_for(idle), rates.static_period);
+    }
+    let vrr_pyrowave = Rates::new(&vrr_at(120_000, 3), "");
+    assert_eq!(vrr_pyrowave.static_period, Duration::from_millis(50));
     assert_eq!(
-        pyrowave.static_period_for(Duration::from_secs(10)),
-        Duration::from_millis(50)
+        vrr_pyrowave.static_period_for(idle),
+        Duration::from_secs(1) / 48
     );
+    assert!(vrr_pyrowave.limit_static_rate);
+    let vrr_explicit = Rates::new(&vrr_at(120_000, 1), "120");
+    assert_eq!(vrr_explicit.static_period, Duration::from_nanos(8_333_333));
+    assert!(!vrr_explicit.limit_static_rate);
     // A quoted one is read as the console shows it.
     assert_eq!(
         Rates::new(&at(60_000, 1), "\"30\"").static_period,

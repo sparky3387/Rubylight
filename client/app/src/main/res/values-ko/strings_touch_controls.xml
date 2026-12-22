@@ -41,6 +41,5 @@
     <string name="library_import_controls_note">Nightjar 레이아웃 또는 Artemis 키보드 레이아웃과 사용자 지정 키 파일</string>
     <string name="library_import_controls_title">%1$s 컨트롤</string>
     <string name="library_import_controls_replace">이 PC에서 이 게임의 화면 컨트롤을 바꿀까요?</string>
-    <string name="library_import_controls_saved">컨트롤을 저장했습니다. 이 게임의 다음 스트림에 표시됩니다.</string>
     <string name="library_import_controls_error">파일을 읽을 수 없습니다.</string>
 </resources>

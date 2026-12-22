@@ -263,6 +263,11 @@ fn add(owner: u32, request: Request) {
             return;
         }
     };
+    // Reject an undersized reply buffer before creating and arriving a live OS monitor.
+    if request.output_buffer_len() < AddReply::SIZE {
+        request.complete(STATUS_BUFFER_TOO_SMALL);
+        return;
+    }
     // A refused adapter init is never retried by PnP; the host's ADD retries are the second
     // chance.
     if crate::adapter::adapter().is_none() {

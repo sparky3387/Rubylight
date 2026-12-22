@@ -16,6 +16,10 @@ impl Launcher {
         let look = crate::theme::Look::of(s.theme, self.system_light, s.high_contrast);
         if self.look != Some((look, still)) {
             crate::theme::set_theme_look(ctx, look, still);
+            if !still {
+                // egui's modal and menu areas use this duration for their opening fade.
+                ctx.global_style_mut(|style| style.animation_time = spring::GLIDE_SECONDS);
+            }
             self.look = Some((look, still));
         }
         // The stream's overlay runs without the launcher and resolves Auto itself (`Gui::follow_auto_zoom`).
@@ -59,15 +63,30 @@ impl Launcher {
         });
         let Some(step) = step else { return false };
         let stored = self.settings.ui_zoom;
-        let current = if stored == 0 { auto_zoom_now(ctx) } else { stored };
-        let zoom = if step == 0 { 0 } else { step_zoom(current, step) };
+        let current = if stored == 0 {
+            auto_zoom_now(ctx)
+        } else {
+            stored
+        };
+        let zoom = if step == 0 {
+            0
+        } else {
+            step_zoom(current, step)
+        };
         let changed = zoom != stored;
         self.settings.ui_zoom = zoom;
         changed
     }
 
     pub fn go(&mut self, screen: Screen) {
-        if matches!(screen, Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_)) {
+        if self.screen == Screen::Controllers && screen != Screen::Controllers {
+            self.controller_test = false;
+            self.test_exit_hold = None;
+        }
+        if matches!(
+            screen,
+            Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_)
+        ) {
             self.settings_return = self.screen;
         }
         if self.screen == Screen::Settings && screen != Screen::Settings && self.settings_dirty {
@@ -89,11 +108,23 @@ impl Launcher {
     pub fn open_settings(&mut self) {
         match self.screen {
             Screen::Settings => {}
-            Screen::Profiles | Screen::Controllers | Screen::Shortcuts | Screen::StreamHotkeys | Screen::About | Screen::LatencyBenchmark | Screen::HdrCalibration => self.leave_subpage(),
-            Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_) => self.go(Screen::Settings),
+            Screen::Profiles
+            | Screen::Controllers
+            | Screen::Shortcuts
+            | Screen::StreamHotkeys
+            | Screen::About
+            | Screen::LatencyBenchmark
+            | Screen::HdrCalibration => self.leave_subpage(),
+            Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_) => {
+                self.go(Screen::Settings)
+            }
             // A library or game page is not a destination: Settings opens over it, and Back
             // returns to the page with its item focused.
-            Screen::Apps(_) | Screen::Game { .. } | Screen::AllGames | Screen::HostDetails(_) | Screen::Files(_) => self.open(Screen::Settings),
+            Screen::Apps(_)
+            | Screen::Game { .. }
+            | Screen::AllGames
+            | Screen::HostDetails(_)
+            | Screen::Files(_) => self.open(Screen::Settings),
             _ => self.switch(Screen::Settings),
         }
     }
@@ -122,7 +153,10 @@ impl Launcher {
         let remembered = if self.screen == root {
             Some((root, self.focused_key.take()))
         } else {
-            self.trail.iter().find(|(screen, _)| *screen == root).cloned()
+            self.trail
+                .iter()
+                .find(|(screen, _)| *screen == root)
+                .cloned()
         };
         self.trail.clear();
         self.trail.extend(remembered);
@@ -132,7 +166,11 @@ impl Launcher {
     /// Back from a Settings page (Profiles, Controllers, Shortcuts) to the Settings row that
     /// opened it.
     pub(super) fn leave_subpage(&mut self) {
-        if self.trail.last().is_some_and(|(screen, _)| *screen == Screen::Settings) {
+        if self
+            .trail
+            .last()
+            .is_some_and(|(screen, _)| *screen == Screen::Settings)
+        {
             self.pop(Screen::Settings);
         } else {
             self.go(Screen::Settings);
@@ -186,7 +224,10 @@ impl Launcher {
         if response.has_focus() && self.focused_key.as_deref() != Some(key) {
             self.focused_key = Some(key.to_owned());
             self.reveal(response);
-            super::feedback_hook::report(&response.ctx, nightjar_policy::ui_feedback_contract::Event::FocusTick);
+            super::feedback_hook::report(
+                &response.ctx,
+                nightjar_policy::ui_feedback_contract::Event::FocusTick,
+            );
         }
         if response.gained_focus() {
             self.reveal(response);
@@ -208,7 +249,14 @@ impl Launcher {
     /// Scrolls an item into view, clear of the chrome content passes beneath.
     pub(super) fn reveal(&self, response: &Response) {
         let mut clear = response.clone();
-        clear.rect = clear.rect.with_min_y(clear.rect.top() - self.scroll_inset);
+        // Clear of the screen's bottom safe area too (a TV's overscan), as `gui::follow_focus`.
+        let below = super::safe_area::safe_area(&response.ctx).bottom
+            + chrome::home_footer_height(&response.ctx);
+        let below = if below > 0.0 { below + 16.0 } else { 0.0 };
+        clear.rect = clear
+            .rect
+            .with_min_y(clear.rect.top() - self.scroll_inset)
+            .with_max_y(clear.rect.bottom() + below);
         clear.scroll_to_me(None);
     }
 
@@ -225,8 +273,10 @@ impl Launcher {
         if key == Key::Escape {
             self.pad_back = true;
         }
-        let lost = matches!(key, Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Enter)
-            && ctx.memory(|m| m.focused().is_none())
+        let lost = matches!(
+            key,
+            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Enter
+        ) && ctx.memory(|m| m.focused().is_none())
             && !egui::Popup::is_any_open(ctx);
         if !lost {
             return crate::gui::tap(key).to_vec();
@@ -258,10 +308,12 @@ impl Launcher {
 
     /// The "Now playing on ..." that is open or waits, if any.
     pub fn moved_prompt(&self) -> Option<(u64, i32)> {
-        std::iter::once(&self.dialog).chain(&self.queued).find_map(|dialog| match dialog {
-            Dialog::NowPlaying { host, app, .. } => Some((*host, *app)),
-            _ => None,
-        })
+        std::iter::once(&self.dialog)
+            .chain(&self.queued)
+            .find_map(|dialog| match dialog {
+                Dialog::NowPlaying { host, app, .. } => Some((*host, *app)),
+                _ => None,
+            })
     }
 
     /// The PC gave the game back: what said it moved now says that, and offers to resume it.
@@ -297,12 +349,15 @@ impl Launcher {
 
     /// The profile a stream on the current network uses, None for the main settings.
     pub fn active_profile(&self) -> Option<&crate::config::Profile> {
-        self.profiles.profile(self.network.kind(&self.profiles.home_wifi))
+        self.profiles
+            .profile(self.network.kind(&self.profiles.home_wifi))
     }
 
     /// A PC's own settings, over the profile in use and the main settings.
     pub fn open_host_settings(&mut self, id: u64, host: &Host) {
-        self.inherited_settings = self.profiles.settings(&self.settings, self.network.kind(&self.profiles.home_wifi));
+        self.inherited_settings = self
+            .profiles
+            .settings(&self.settings, self.network.kind(&self.profiles.home_wifi));
         self.edit_overrides = host.record.settings.clone().unwrap_or_default();
         self.edit_settings = self.edit_overrides.apply(&self.inherited_settings);
         self.inherited_from = inherited_from(None, self.active_profile());
@@ -312,8 +367,16 @@ impl Launcher {
 
     /// A game's own settings, over its PC's, the profile in use and the main settings.
     pub fn open_app_settings(&mut self, id: u64, host: &Host, app: nightjar_policy::http::App) {
-        self.inherited_settings = host.record.settings(&self.profiles.settings(&self.settings, self.network.kind(&self.profiles.home_wifi)));
-        self.edit_overrides = host.record.app_settings(&app.uuid, app.id).cloned().unwrap_or_default();
+        self.inherited_settings = host.record.settings(
+            &self
+                .profiles
+                .settings(&self.settings, self.network.kind(&self.profiles.home_wifi)),
+        );
+        self.edit_overrides = host
+            .record
+            .app_settings(&app.uuid, app.id)
+            .cloned()
+            .unwrap_or_default();
         self.edit_settings = self.edit_overrides.apply(&self.inherited_settings);
         self.inherited_from = inherited_from(host.record.settings.as_ref(), self.active_profile());
         self.edit_name = trf("{} settings", &[&app.name]);
@@ -334,14 +397,23 @@ impl Launcher {
     /// or answering is closed (a PIN, a typed name, the replace prompt).
     pub fn notify(&mut self, title: impl Into<String>, body: impl Into<String>) {
         match self.dialog {
-            Dialog::None | Dialog::NetworkTest { .. } | Dialog::ConnectFailed { .. } => self.message(title, body),
-            _ => self.queued.push_back(Dialog::Message { title: title.into(), body: body.into() }),
+            Dialog::None | Dialog::NetworkTest { .. } | Dialog::ConnectFailed { .. } => {
+                self.message(title, body)
+            }
+            _ => self.queued.push_back(Dialog::Message {
+                title: title.into(),
+                body: body.into(),
+            }),
         }
     }
 
     /// Whether a link from the system can be shown now, in front of nothing the user is doing.
     pub fn can_open_link(&self) -> bool {
-        matches!(self.dialog, Dialog::None) && !self.pin.as_ref().is_some_and(crate::pin_ui::PinLock::app_locked)
+        matches!(self.dialog, Dialog::None)
+            && !self
+                .pin
+                .as_ref()
+                .is_some_and(crate::pin_ui::PinLock::app_locked)
     }
 
     /// Asks about a link from the system, or refuses it. The link is not shown back: it holds a
@@ -367,32 +439,57 @@ impl Launcher {
 
     pub(super) fn draw_toast(&mut self, ctx: &egui::Context) {
         const SHOWN: std::time::Duration = std::time::Duration::from_secs(4);
-        let Some((notice, at)) = &self.toast else { return };
+        let Some((notice, at)) = &self.toast else {
+            return;
+        };
         let Some(left) = SHOWN.checked_sub(at.elapsed()) else {
             self.toast = None;
             ctx.request_repaint();
             return;
         };
+        Self::paint_toast(ctx, notice);
+        ctx.request_repaint_after(left);
+    }
+
+    pub(super) fn paint_toast(ctx: &egui::Context, notice: &str) {
         egui::Area::new(Id::unique("launcher-toast"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::CENTER_BOTTOM, vec2(0.0, -40.0))
             .interactable(false)
             .show(ctx, |ui| {
+                ui.set_max_width((ctx.content_rect().width() - 24.0).max(64.0));
                 let place = ui.painter().add(egui::Shape::Noop);
-                let shown = Frame::new().inner_margin(Margin::symmetric(18, 10)).show(ui, |ui| {
-                    ui.label(RichText::new(notice).font(regular(text::LABEL)).color(ON_SURFACE));
-                });
+                let shown = Frame::new()
+                    .inner_margin(Margin::symmetric(18, 10))
+                    .show(ui, |ui| {
+                        let line = ui.add(
+                            egui::Label::new(
+                                RichText::new(tr(notice))
+                                    .font(regular(text::LABEL))
+                                    .color(ON_SURFACE),
+                            )
+                            .wrap(),
+                        );
+                        ctx.accesskit_node_builder(line.id, |node| {
+                            node.set_live(egui::accesskit::Live::Polite)
+                        });
+                    });
                 let rect = shown.response.rect;
                 let mut shapes = Vec::new();
                 // The stream menu's recipe, not the thin chip: with no blur, the words of a page under
                 // a chip read through a toast's own.
-                glass::without_backdrop(&mut shapes, ctx, rect, rect.height() / 2.0, glass::Material::Menu);
+                glass::without_backdrop(
+                    &mut shapes,
+                    ctx,
+                    rect,
+                    (rect.height() / 2.0).min(24.0),
+                    glass::Material::Menu,
+                );
                 // The shadow falls past the area's clip.
                 let mut painter = ui.painter().clone();
                 painter.set_clip_rect(ctx.content_rect());
                 painter.set(place, egui::Shape::Vec(shapes));
             });
-        ctx.request_repaint_after(left);
     }
 
     /// A new renderer (Linux's switch to the GPU renderer): every texture the launcher made went with
@@ -403,13 +500,15 @@ impl Launcher {
         {
             self.demo_video = None;
         }
-        self.ambient.renderer_changed(ctx);
+        crate::ambient::clear_covers(ctx);
         glass::forget_soft(ctx);
     }
 
     pub(super) fn logo(&mut self, ctx: &egui::Context) -> egui::TextureId {
         self.logo
-            .get_or_insert_with(|| ctx.load_texture("logo", logo_image(128), egui::TextureOptions::LINEAR))
+            .get_or_insert_with(|| {
+                ctx.load_texture("logo", logo_image(128), egui::TextureOptions::LINEAR)
+            })
             .id()
     }
 
@@ -427,7 +526,12 @@ impl Launcher {
                         self.ask(Dialog::ConfirmExit);
                     }
                 }
-                Screen::Apps(_) | Screen::Game { .. } | Screen::AllGames | Screen::HostDetails(_) | Screen::Files(_) | Screen::Help => {
+                Screen::Apps(_)
+                | Screen::Game { .. }
+                | Screen::AllGames
+                | Screen::HostDetails(_)
+                | Screen::Files(_)
+                | Screen::Help => {
                     let root = self.root();
                     self.pop(root);
                 }
@@ -440,16 +544,30 @@ impl Launcher {
                     commands.extend(self.screen.save_command());
                     self.go(self.settings_return);
                 }
-                Screen::Profiles | Screen::Shortcuts | Screen::StreamHotkeys | Screen::About | Screen::LatencyBenchmark | Screen::HdrCalibration => self.leave_subpage(),
+                // A network or screen rule sends the game's profile row here. Back returns to
+                // that row, even if a pointer opened it while Play still had keyboard focus.
+                Screen::Profiles if matches!(self.trail.last(), Some((Screen::Game { .. }, _))) => {
+                    self.pop(Screen::Settings);
+                    self.restore_key = Some("profile".into());
+                }
+                Screen::Profiles
+                | Screen::Shortcuts
+                | Screen::StreamHotkeys
+                | Screen::About
+                | Screen::LatencyBenchmark
+                | Screen::HdrCalibration => self.leave_subpage(),
                 Screen::Controllers => {
                     commands.push(Command::SaveControllerMapping);
                     self.leave_subpage();
                 }
             },
-            Dialog::NetworkTest { .. } => { commands.push(Command::CancelNetworkTest); self.dialog = Dialog::None; }
+            Dialog::NetworkTest { .. } => {
+                commands.push(Command::CancelNetworkTest);
+                self.dialog = Dialog::None;
+            }
             Dialog::Pairing { .. } => {
                 commands.push(Command::CancelPair);
-                self.dialog = Dialog::None;
+                self.close_dialog();
             }
             _ => self.close_dialog(),
         }
@@ -457,7 +575,10 @@ impl Launcher {
 
     /// Whether the page leads back: anything below the top level.
     pub(super) fn has_back(&self) -> bool {
-        !matches!(self.screen, Screen::Home | Screen::Hosts | Screen::Settings | Screen::Help)
+        !matches!(
+            self.screen,
+            Screen::Home | Screen::Hosts | Screen::Settings | Screen::Help
+        )
     }
 
     /// The top bar's destinations: all of them, always in the same places. Home stays without a
@@ -468,8 +589,33 @@ impl Launcher {
 
     /// L1 and R1: to the destination left or right of the current one, round from the last to the
     /// first. Not over a dialog or while a text field takes the keys.
-    pub fn step_destination(&mut self, ctx: &egui::Context, forward: bool, commands: &mut Vec<Command>) {
+    pub fn step_destination(
+        &mut self,
+        ctx: &egui::Context,
+        forward: bool,
+        commands: &mut Vec<Command>,
+    ) {
         if !matches!(self.dialog, Dialog::None) || ctx.text_edit_focused() {
+            return;
+        }
+        // Include the second visible destination in the shoulder sequence.
+        // The app rechecks the live offer before saving it. The next frame
+        // reads that choice and drops any prior PC's private panel state.
+        if let Some((screen, host)) = self.home_tabs
+            && screen == self.screen
+            && forward != self.work_host.is_some()
+        {
+            self.pending_play = None;
+            self.page_to_top = true;
+            commands.push(Command::RememberHome {
+                host,
+                work: forward,
+            });
+            super::feedback_hook::report(
+                ctx,
+                nightjar_policy::ui_feedback_contract::Event::FocusTick,
+            );
+            ctx.request_repaint();
             return;
         }
         // With no PC at all Home is the PCs' first run, so the shoulders step past it.
@@ -477,10 +623,19 @@ impl Launcher {
         if self.no_pcs {
             offered.retain(|s| *s != Screen::Home);
         }
-        let Some(at) = offered.iter().position(|s| *s == self.screen.destination()) else { return };
-        let to = offered[if forward { (at + 1) % offered.len() } else { (at + offered.len() - 1) % offered.len() }];
+        let Some(at) = offered.iter().position(|s| *s == self.screen.destination()) else {
+            return;
+        };
+        let to = offered[if forward {
+            (at + 1) % offered.len()
+        } else {
+            (at + offered.len() - 1) % offered.len()
+        }];
         if to != self.screen {
-            super::feedback_hook::report(ctx, nightjar_policy::ui_feedback_contract::Event::FocusTick);
+            super::feedback_hook::report(
+                ctx,
+                nightjar_policy::ui_feedback_contract::Event::FocusTick,
+            );
             self.go_destination(to, commands);
             self.focus_screen = true;
         }
@@ -525,7 +680,7 @@ impl Launcher {
     pub(super) fn actions(&mut self, ui: &mut Ui, view: &View<'_>, commands: &mut Vec<Command>) {
         let mut used = 0.0;
         match self.screen {
-            Screen::Apps(id) => {
+            Screen::Apps(id) if self.work_host != Some(id) => {
                 if let Some(host) = view.hosts.get(id) {
                     used = self.apps_head(ui, host, commands);
                 }
@@ -570,7 +725,10 @@ pub(super) fn page_area(screen: Screen) -> Id {
         Screen::About => Id::unique("about"),
         Screen::LatencyBenchmark => Id::unique("latency-benchmark"),
         Screen::HdrCalibration => Id::unique("hdr-calibration"),
-        Screen::Settings | Screen::HostSettings(_) | Screen::AppSettings(_) | Screen::ProfileSettings(_) => Id::unique("settings"),
+        Screen::Settings
+        | Screen::HostSettings(_)
+        | Screen::AppSettings(_)
+        | Screen::ProfileSettings(_) => Id::unique("settings"),
     }
 }
 

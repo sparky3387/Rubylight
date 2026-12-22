@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="color_lut_title">색상 보정 (3D LUT)</string>
+    <string name="color_lut_summary">디스플레이별 SDR 및 HDR10 색상 보정용 Adobe .cube 3D LUT 가져오기</string>
+    <string name="color_lut_off">꺼짐</string>
+    <string name="color_lut_disabled">비활성화됨</string>
+    <string name="color_lut_display_header">디스플레이: %1$s</string>
+    <string name="color_lut_explanation">이 디스플레이에 SDR 및 HDR10용 개별 Adobe .cube 3D LUT 파일(최대 65×65×65)을 가져옵니다. 톤 매핑, 스케일링, Frame Warp 이후에 적용되며 오버레이는 변경되지 않습니다.</string>
+    <string name="color_lut_inherited_note">이 화면 전용 LUT를 가져오기 전까지 기본 내장 디스플레이 보정을 사용합니다.</string>
+    <string name="color_lut_sdr_title">SDR 색상 LUT</string>
+    <string name="color_lut_hdr_title">HDR10 색상 LUT</string>
+    <string name="color_lut_not_assigned">지정되지 않음</string>
+    <string name="color_lut_status_enabled">활성화됨</string>
+    <string name="color_lut_status_disabled">비활성화됨</string>
+    <string name="color_lut_status_missing">파일이 없습니다 — .cube 파일을 다시 가져오세요</string>
+    <string name="color_lut_enable_toggle">이 디스플레이에서 사용</string>
+    <string name="color_lut_import">.cube 가져오기</string>
+    <string name="color_lut_remove">제거</string>
+    <string name="color_lut_working">LUT 확인 중…</string>
+    <string name="color_lut_imported">%1$s (%2$s) 가져옴</string>
+    <string name="color_lut_import_failed">LUT를 가져올 수 없습니다: %1$s</string>
+    <string name="color_lut_removed">색상 LUT 제거됨</string>
+    <string name="color_lut_no_picker">이 기기에서 파일 선택기를 사용할 수 없습니다</string>
+    <string name="color_lut_bypass_dolby_vision">Dolby Vision에서는 3D LUT를 우회합니다</string>
+    <string name="color_lut_bypass_hlg">HLG HDR에서는 3D LUT를 우회합니다</string>
+    <string name="color_lut_unavailable_hdr">HDR10 3D LUT에는 Vulkan 렌더러가 필요합니다</string>
+    <string name="color_lut_missing_file_notice">저장된 3D LUT 파일이 없습니다. 설정에서 다시 가져오세요</string>
+    <string name="color_lut_corrupt_notice">저장된 3D LUT 파일을 불러올 수 없습니다. 설정에서 다시 가져오세요</string>
+    <string name="color_lut_reconnect_required">이 디스플레이의 3D LUT를 적용하려면 스트림에 다시 연결하세요</string>
+    <string name="stream_color_lut">색상 LUT</string>
+    <string name="color_lut_gpu_failed_notice">이 GPU에서 3D LUT 보정을 적용할 수 없습니다</string>
+    <string name="color_lut_direct_fallback_notice">직접 출력으로 전환되어 3D LUT 보정이 일시 중지되었습니다</string>
+    <string name="color_lut_unknown_display">외부 디스플레이를 식별할 수 없어 이 화면에서는 색상 LUT 보정이 비활성화됩니다.</string>
+    <string name="color_lut_save_failed">색상 LUT 설정을 저장하지 못했습니다</string>
+</resources>

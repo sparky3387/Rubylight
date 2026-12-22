@@ -67,22 +67,28 @@ fn discovery_state_dedup_generation_and_answered_replacement() {
     );
     assert!(state.computers().is_empty());
 
-    assert_eq!(state.begin_candidate(pc_a.clone(), gen1), ProbeDecision::Probe);
+    assert_eq!(
+        state.begin_candidate(pc_a.clone(), gen1),
+        ProbeDecision::Probe
+    );
     assert_eq!(
         state.begin_candidate(pc_a.clone(), gen1),
         ProbeDecision::Duplicate
     );
-    state.mark_answered(pc_a.clone());
+    state.mark_answered(pc_a.clone(), gen1);
     assert_eq!(
         state.begin_candidate(other.clone(), gen1),
         ProbeDecision::Probe
     );
-    state.mark_answered(other.clone());
+    state.mark_answered(other.clone(), gen1);
 
     // New session: PC at B is probed and replaces PC at A in `answered`.
     let gen2 = state.reset();
-    assert_eq!(state.begin_candidate(pc_b.clone(), gen2), ProbeDecision::Probe);
-    state.mark_answered(pc_b.clone());
+    assert_eq!(
+        state.begin_candidate(pc_b.clone(), gen2),
+        ProbeDecision::Probe
+    );
+    state.mark_answered(pc_b.clone(), gen2);
     assert_eq!(
         state.begin_candidate(other.clone(), gen2),
         ProbeDecision::Duplicate
@@ -90,8 +96,11 @@ fn discovery_state_dedup_generation_and_answered_replacement() {
 
     // Moving back to A is probed again because answered kept only B for "PC".
     let gen3 = state.reset();
-    assert_eq!(state.begin_candidate(pc_a.clone(), gen3), ProbeDecision::Probe);
-    state.mark_answered(pc_a.clone());
+    assert_eq!(
+        state.begin_candidate(pc_a.clone(), gen3),
+        ProbeDecision::Probe
+    );
+    state.mark_answered(pc_a.clone(), gen3);
 
     // Same address in session 4 is skipped until forget_answered.
     let gen4 = state.reset();
@@ -102,4 +111,68 @@ fn discovery_state_dedup_generation_and_answered_replacement() {
     state.forget_answered();
     let gen5 = state.reset();
     assert_eq!(state.begin_candidate(pc_a, gen5), ProbeDecision::Probe);
+}
+
+#[test]
+fn a_failed_recheck_only_releases_its_own_unanswered_endpoint() {
+    let mut state = DiscoveryState::new();
+    let old = CandidateKey {
+        name: "PC".into(),
+        port: 47989,
+        local: Some("192.0.2.1".into()),
+        v6: None,
+    };
+    let new = CandidateKey {
+        port: 48001,
+        ..old.clone()
+    };
+    let generation = state.reset();
+    for candidate in [&old, &new] {
+        assert_eq!(
+            state.begin_candidate(candidate.clone(), generation),
+            ProbeDecision::Probe
+        );
+    }
+    state.mark_answered(old.clone(), generation);
+    state.mark_unreachable(&new, generation - 1);
+    assert_eq!(state.computers().len(), 2);
+    state.mark_unreachable(&old, generation);
+    state.mark_unreachable(&new, generation);
+    assert_eq!(state.computers(), &[old]);
+    assert_eq!(state.begin_candidate(new, generation), ProbeDecision::Probe);
+}
+
+#[test]
+fn a_goodbye_allows_an_immediate_return_and_ignores_late_probes() {
+    let mut state = DiscoveryState::new();
+    let pc = CandidateKey {
+        name: "PC".into(),
+        port: 47989,
+        local: Some("192.0.2.1".into()),
+        v6: None,
+    };
+    let first = state.reset();
+    assert_eq!(
+        state.begin_candidate(pc.clone(), first),
+        ProbeDecision::Probe
+    );
+    state.service_lost("PC", first);
+    state.mark_answered(pc.clone(), first);
+    assert!(state.computers().is_empty());
+    assert_eq!(
+        state.begin_candidate(pc.clone(), first),
+        ProbeDecision::Probe
+    );
+    state.mark_answered(pc.clone(), first);
+    state.service_lost("PC", first);
+    let next = state.reset();
+    assert_eq!(
+        state.begin_candidate(pc.clone(), next),
+        ProbeDecision::Probe
+    );
+    state.service_lost("PC", first);
+    assert_eq!(state.computers(), std::slice::from_ref(&pc));
+    state.mark_answered(pc.clone(), first);
+    let third = state.reset();
+    assert_eq!(state.begin_candidate(pc, third), ProbeDecision::Probe);
 }

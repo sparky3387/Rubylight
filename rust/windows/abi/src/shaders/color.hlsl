@@ -150,28 +150,35 @@ float3 method_b(float3 rgb) {
     return pow(max(sdr, 0), 1.0 / 2.4);
 }
 float pointer_white_scale() {
-    if (sdrDesktop != 0) return 1.0;
+    if (hdr == 0 && sdrDesktop != 0) return 1.0;
     uint nits = pointerMode >> 16;
     return nits != 0 ? (float(nits) / 80.0) : sdrWhiteScale;
 }
 float3 pointer_srgb(float3 rgb) {
-    float scale = pointer_white_scale();
-    if (pixel == 1) return saturate(gamma(rgb / scale));
+    float scale = max(pointer_white_scale(), 1e-6);
+    if (pixel == 1 || (pixel == 0 && hdr != 0)) return saturate(gamma(rgb / scale));
     if (pixel == 2) {
         float3 r = depq(rgb) * 125.0 / scale;
-        return saturate(gamma(float3(dot(r, float3(1.660491,-0.587641,-0.072850)),
-                                     dot(r, float3(-0.124550,1.132900,-0.008349)),
-                                     dot(r, float3(-0.018151,-0.100579,1.118730)))));
+        return saturate(gamma(gamut709(r)));
     }
     return rgb;
 }
 float3 pointer_source(float3 rgb) {
     float scale = pointer_white_scale();
-    if (pixel == 1) return srgb_linear(rgb) * scale;
+    if (pixel == 1 || (pixel == 0 && hdr != 0)) return srgb_linear(rgb) * scale;
     if (pixel == 2) return pq(gamut2020(srgb_linear(rgb)) * scale / 125.0);
     return rgb;
 }
-float3 load(int2 p) {
+// When resizing an HDR10 PQ capture (`pixel == 2 && hdr != 0`), `sample_source`
+// loads linear BT.2020 light (`depq(rgb)`, 0..1 = 0..10000 nits) so resizing
+// interpolates linear light instead of nonlinear PQ codes. At 1:1 native size
+// (and in `hdr_stats_cs`), PQ codes pass through without a `depq -> pq` trip.
+bool pq_resized() { return pixel == 2 && hdr != 0 && any(sourceSize != targetSize); }
+float3 pq_light(float3 rgb) {
+    if (pq_resized()) return rgb;
+    return depq(rgb);
+}
+float3 load_pixel(int2 p, bool linearize_pq) {
     p = clamp(p, int2(0, 0), int2(sourceSize) - 1);
     float3 rgb = source.Load(int3(p, 0)).rgb;
     // Guard FP16 scRGB against non-finite pixels (NaN/+Inf/-Inf from games) before
@@ -183,6 +190,14 @@ float3 load(int2 p) {
             isfinite(rgb.b) ? clamp(rgb.b, -65504.0, 65504.0) : 0.0
         );
     }
+    // Convert/scale desktop pixels into output linear light before pointer
+    // compositing so cursor luminance uses its own white-nits scale instead of
+    // being double-scaled by `hdrScale`, and so BGRA8->HDR honors per-cursor
+    // `pointerMode >> 16` white-nits overrides.
+    if (hdr != 0 && pixel == 0) {
+        rgb = srgb_linear(rgb) * sdrWhiteScale;
+    }
+    if (hdr != 0 && pixel == 1) rgb *= hdrScale;
     int2 at = p - pointerPosition;
     uint pMode = pointerMode & 0xFFFF;
     if (pMode != 0 && all(at >= 0) && all(at < int2(pointerSize))) {
@@ -190,34 +205,36 @@ float3 load(int2 p) {
         if (pMode == 2 && c.a > 0.25 && c.a < 0.75) {
             uint3 bits = uint3(round(saturate(pointer_srgb(rgb)) * 255)) ^ uint3(round(c.rgb * 255));
             rgb = pointer_source(float3(bits) / 255);
-        } else if (pixel == 2) {
-            rgb = pq(lerp(depq(rgb), gamut2020(srgb_linear(c.rgb)) * pointer_white_scale() / 125.0, c.a));
-        } else {
-            rgb = lerp(rgb, pointer_source(c.rgb), c.a);
+        } else if (c.a > 0.0) {
+            if (pixel == 2) {
+                rgb = pq(lerp(depq(rgb), gamut2020(srgb_linear(c.rgb)) * pointer_white_scale() / 125.0, c.a));
+            } else {
+                rgb = lerp(rgb, pointer_source(c.rgb), c.a);
+            }
         }
     }
-    if (hdr != 0 && pixel == 0) {
-        rgb = srgb_linear(rgb);
-        rgb *= sdrWhiteScale;
+    // Linearize PQ captures once: tone-mapped SDR streams become scRGB
+    // (`gamut709(depq(rgb) * 125)`), while resized HDR streams average linear
+    // BT.2020 light (`depq(rgb)`, 0..1 = 0..10000 nits) instead of PQ codes.
+    if (pixel == 2 && (tone_mapped() || (linearize_pq && hdr != 0))) {
+        rgb = depq(rgb);
+        if (tone_mapped()) rgb = gamut709(rgb * 125.0);
     }
-    if (hdr != 0 && pixel == 1) rgb *= hdrScale;
-    // A tone-mapped PQ capture becomes scRGB here, so resizing averages
-    // light and Method B sees what an FP16 capture of that desktop gives.
-    if (pixel == 2 && tone_mapped()) rgb = gamut709(depq(rgb) * 125.0);
-    // Normalize scRGB to SDR white. A BT.2020 stream keeps linear, extended
-    // Rec.709 values until gamut mapping; clipping to sRGB here would lose
-    // wide-gamut colors that are still inside BT.2020. A tone-mapped stream
-    // keeps scRGB here and converts after resizing (`sample_source`).
+    // Normalize scRGB to SDR white. Both BT.2020 and BT.709/BT.601 SDR keep
+    // linear light through resizing and apply their transfer curve once in
+    // `sdr_signal`. A tone-mapped stream keeps scRGB here and converts after
+    // resizing (`sample_source`).
     // On an SDR desktop (`sdrDesktop != 0`, e.g. Win11 ACM / 10-bit SDR FP16),
     // DWM already places SDR white at 1.0 scRGB regardless of Windows' HDR
     // SDR-content brightness slider or the 100-nit fallback, so dividing by
     // `sdrWhiteScale` would darken the image.
     if (hdr == 0 && pixel == 1 && !tone_mapped()) {
         if (sdrDesktop == 0) rgb /= sdrWhiteScale;
-        if (colorMatrix != 2) rgb = gamma(saturate(rgb));
     }
     return rgb;
 }
+float3 load(int2 p) { return load_pixel(p, false); }
+float3 load_resize(int2 p) { return load_pixel(p, true); }
 // The source keeps its aspect ratio, centred in the stream with black bars
 // (a 32:9 desktop streamed to a 16:10 tablet). Sizes within a pixel of the
 // stream's shape still fill it, so rounding never adds a one-pixel line.
@@ -238,8 +255,8 @@ bool content(float2 target, out float2 p, out float2 footprint) {
 float3 bilinear(float2 p) {
     int2 at = int2(floor(p));
     float2 f = frac(p);
-    return lerp(lerp(load(at), load(at + int2(1, 0)), f.x),
-                lerp(load(at + int2(0, 1)), load(at + int2(1, 1)), f.x), f.y);
+    return lerp(lerp(load_resize(at), load_resize(at + int2(1, 0)), f.x),
+                lerp(load_resize(at + int2(0, 1)), load_resize(at + int2(1, 1)), f.x), f.y);
 }
 // Integrate source-pixel coverage when reducing an image. A fixed bilinear
 // footprint skips thin features at fractional and >2x reductions, so they
@@ -262,7 +279,7 @@ float3 resize(float2 p, float2 footprint) {
         [loop] for (int x = 0; x < 9; ++x) {
             if (x >= count.x) break;
             float wx = max(0, min(right.x, first.x + x + 1) - max(left.x, first.x + x));
-            rgb += load(first + int2(x, y)) * (wx * wy);
+            rgb += load_resize(first + int2(x, y)) * (wx * wy);
         }
     }
     return rgb / (footprint.x * footprint.y);
@@ -283,7 +300,7 @@ float3 sample_source(float2 target) {
         rgb = 0;
         [loop] for (int y = 0; y < 3; ++y) {
             [loop] for (int x = 0; x < 3; ++x) {
-                rgb += load(at + int2(x, y));
+                rgb += load_resize(at + int2(x, y));
             }
         }
         rgb /= 9;
@@ -297,9 +314,13 @@ float3 sample_source(float2 target) {
     return rgb;
 }
 // The SDR signal of `sample_source`'s colour; a tone-mapped one already is.
+// FP16 SDR captures keep linear light through resizing and apply their
+// transfer curve once here (BT.2020 OETF or sRGB gamma).
 float3 sdr_signal(float3 rgb) {
-    if (colorMatrix != 2 || tone_mapped()) return rgb;
-    return bt2020_sdr(gamut2020(pixel == 1 ? rgb : srgb_linear(rgb)));
+    if (tone_mapped()) return rgb;
+    if (colorMatrix == 2) return bt2020_sdr(gamut2020(pixel == 1 ? rgb : srgb_linear(rgb)));
+    if (pixel == 1) return gamma(saturate(rgb));
+    return rgb;
 }
 float3 nonlinear(float2 target) {
     float3 rgb = sample_source(target);
@@ -308,8 +329,15 @@ float3 nonlinear(float2 target) {
         // only the BT.2020 YUV coefficients would relabel those primaries.
         return sdr_signal(rgb);
     }
-    if (hdr == 2) return hlg(pixel == 2 ? depq(rgb) * 125.0 : gamut2020(rgb));
-    if (pixel == 2) return rgb;
+    if (hdr == 2) {
+        float3 light = gamut2020(rgb);
+        if (pixel == 2) light = max(pq_light(rgb), 0) * 125.0;
+        return hlg(light);
+    }
+    if (pixel == 2) {
+        if (pq_resized()) return pq(rgb);
+        return rgb;
+    }
     return pq(gamut2020(rgb) / 125.0);
 }
 // The couch menu's panel (docs/couch-menu-design.md 6.2 and 6.3): opaque
@@ -340,8 +368,9 @@ float3 menu_panel_code(float3 c) {
 float3 menu_rgb(float2 target) {
     float4 m = menu_texel(target);
     [branch] if (m.a >= 1.0) return menu_panel_code(m.rgb);
-    [branch] if (m.a <= 0.0) return nonlinear(target);
-    return lerp(nonlinear(target), menu_panel_code(saturate(m.rgb / m.a)), m.a);
+    float3 base = nonlinear(target);
+    [branch] if (m.a <= 0.0) return base;
+    return lerp(base, menu_panel_code(saturate(m.rgb / m.a)), m.a);
 }
 // A pixel's colour: the capture's, or the panel's in a menu pass. Every body
 // passes a literal `menu`, which fxc folds, so the closed entries keep their
@@ -385,24 +414,22 @@ float3 menu_panel_chroma(float3 c) {
 float3 menu_capture_chroma(float2 target) {
     float3 rgb = sample_source(target);
     [branch] if (hdr == 0) return sdr_signal(rgb);
-    [branch] if (hdr == 2) return pixel == 2 ? depq(rgb) * 125.0 : max(gamut2020(rgb), 0);
-    [branch] if (pixel == 2) return depq(rgb);
+    [branch] if (hdr == 2) {
+        if (pixel == 2) return max(pq_light(rgb), 0) * 125.0;
+        return max(gamut2020(rgb), 0);
+    }
+    [branch] if (pixel == 2) return saturate(pq_light(rgb));
     return saturate(gamut2020(rgb) / 125.0);
 }
 float3 chroma_sample_at(float2 target, bool menu) {
     if (menu) {
         float4 m = menu_texel(target);
         [branch] if (m.a >= 1.0) return menu_panel_chroma(m.rgb);
-        [branch] if (m.a <= 0.0) return menu_capture_chroma(target);
-        return lerp(menu_capture_chroma(target), menu_panel_chroma(saturate(m.rgb / m.a)), m.a);
+        float3 base = menu_capture_chroma(target);
+        [branch] if (m.a <= 0.0) return base;
+        return lerp(base, menu_panel_chroma(saturate(m.rgb / m.a)), m.a);
     }
-    float3 rgb = sample_source(target);
-    [branch] if (hdr == 0) {
-        return sdr_signal(rgb);
-    }
-    [branch] if (hdr == 2) return pixel == 2 ? depq(rgb) * 125.0 : max(gamut2020(rgb), 0);
-    [branch] if (pixel == 2) return depq(rgb);
-    return saturate(gamut2020(rgb) / 125.0);
+    return menu_capture_chroma(target);
 }
 // Compute both the nonlinear code (returned) and the chroma filter's
 // working-space value (`light`), evaluating `sample_source` once per pixel
@@ -427,10 +454,15 @@ float3 menu_capture_pixel_and_light(float2 target, out float3 light) {
         return light;
     }
     [branch] if (hdr == 2) {
-        light = pixel == 2 ? depq(rgb) * 125.0 : max(gamut2020(rgb), 0);
+        if (pixel == 2) light = max(pq_light(rgb), 0) * 125.0;
+        else light = max(gamut2020(rgb), 0);
         return hlg(light);
     }
     [branch] if (pixel == 2) {
+        if (pq_resized()) {
+            light = saturate(rgb);
+            return pq(light);
+        }
         light = depq(rgb);
         return rgb;
     }
@@ -452,21 +484,7 @@ float3 pixel_and_light(float2 target, bool menu, out float3 light) {
         light = lerp(cap_light, pan_light, m.a);
         return lerp(cap_code, pan_code, m.a);
     }
-    float3 rgb = sample_source(target);
-    [branch] if (hdr == 0) {
-        light = sdr_signal(rgb);
-        return light;
-    }
-    [branch] if (hdr == 2) {
-        light = pixel == 2 ? depq(rgb) * 125.0 : max(gamut2020(rgb), 0);
-        return hlg(light);
-    }
-    [branch] if (pixel == 2) {
-        light = depq(rgb);
-        return rgb;
-    }
-    light = saturate(gamut2020(rgb) / 125.0);
-    return pq(light);
+    return menu_capture_pixel_and_light(target, light);
 }
 float3 chromaCodes(float3 light) {
     [branch] if (hdr == 0) return light;
@@ -654,21 +672,25 @@ RWTexture2D<float> pyroU : register(u3);
 RWTexture2D<float> pyroV : register(u4);
 void pyroBlocks(uint2 id, bool menu) {
     uint2 at = id * 2;
-    float3 l00, l10, l01, l11;
-    float3 c00 = pixel_and_light(float2(at), menu, l00);
-    float3 c10 = pixel_and_light(float2(at + uint2(1, 0)), menu, l10);
-    float3 c01 = pixel_and_light(float2(at + uint2(0, 1)), menu, l01);
-    float3 c11 = pixel_and_light(float2(at + uint2(1, 1)), menu, l11);
-    pyroY[at] = pyroLuma(c00);
-    pyroY[at + uint2(1, 0)] = pyroLuma(c10);
-    pyroY[at + uint2(0, 1)] = pyroLuma(c01);
-    pyroY[at + uint2(1, 1)] = pyroLuma(c11);
     [branch] if (padding != 0) {
-        float2 c = pyroChroma(c00); pyroU[at] = c.x; pyroV[at] = c.y;
-        c = pyroChroma(c10); pyroU[at + uint2(1, 0)] = c.x; pyroV[at + uint2(1, 0)] = c.y;
-        c = pyroChroma(c01); pyroU[at + uint2(0, 1)] = c.x; pyroV[at + uint2(0, 1)] = c.y;
-        c = pyroChroma(c11); pyroU[at + uint2(1, 1)] = c.x; pyroV[at + uint2(1, 1)] = c.y;
+        // PyroWave 4:4:4 writes full-resolution chroma from nonlinear RGB
+        // directly, skipping the 4:2:0 linear-light `depq()` work.
+        [loop] for (uint dy = 0; dy < 2; ++dy) {
+            [loop] for (uint dx = 0; dx < 2; ++dx) {
+                uint2 p = at + uint2(dx, dy);
+                float3 c = rgb_at(float2(p), menu);
+                pyroY[p] = pyroLuma(c);
+                float2 uv = pyroChroma(c);
+                pyroU[p] = uv.x;
+                pyroV[p] = uv.y;
+            }
+        }
     } else {
+        float3 l00, l10, l01, l11;
+        pyroY[at] = pyroLuma(pixel_and_light(float2(at), menu, l00));
+        pyroY[at + uint2(1, 0)] = pyroLuma(pixel_and_light(float2(at + uint2(1, 0)), menu, l10));
+        pyroY[at + uint2(0, 1)] = pyroLuma(pixel_and_light(float2(at + uint2(0, 1)), menu, l01));
+        pyroY[at + uint2(1, 1)] = pyroLuma(pixel_and_light(float2(at + uint2(1, 1)), menu, l11));
         float2 c = pyroBlock(l00, l10, l01, l11);
         pyroU[id] = c.x;
         pyroV[id] = c.y;

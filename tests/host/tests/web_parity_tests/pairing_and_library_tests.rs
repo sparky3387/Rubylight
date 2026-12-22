@@ -11,6 +11,7 @@ async fn pending_pairing_requests_expire_and_pin_submission_selects_one_device()
         f.host.pins.lock().unwrap().insert(
             id.into(),
             PendingPin {
+                request_id: uuid::Uuid::new_v4(),
                 name: id.into(),
                 certificate: "secret".into(),
                 address: "192.0.2.7".parse().unwrap(),

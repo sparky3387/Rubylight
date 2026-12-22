@@ -37,6 +37,31 @@ public final class AudioPassthrough {
         int support(int encoding, int channelMask);
     }
 
+    /** Unknown saved values keep the native Automatic ordering. */
+    public static int selectedCodec(String format) {
+        if ("ac3".equals(format)) return CODEC_AC3;
+        if ("eac3".equals(format)) return CODEC_EAC3;
+        return 0;
+    }
+
+    /** Restrict the route's actual capabilities. Dolby is negotiable only in stereo or 5.1. */
+    public static int requestedCodecs(int playable, int selected, int channels) {
+        if (selected == 0) return playable;
+        return channels == 2 || channels == 6 ? playable & selected : 0;
+    }
+
+    /** Require the preferred device to name the encoding. Empty rate/count lists allow any. */
+    static boolean supportsOutput(int codec, int channels, int[] encodings, int[] rates, int[] counts) {
+        return contains(encodings, encoding(codec))
+                && (rates.length == 0 || contains(rates, SAMPLE_RATE))
+                && (counts.length == 0 || contains(counts, channels));
+    }
+
+    private static boolean contains(int[] values, int wanted) {
+        for (int value : values) if (value == wanted) return true;
+        return false;
+    }
+
     /** The codecs the route plays for {@code channels}; 0 before Android 10, which cannot tell. */
     @SuppressLint("NewApi") // select() asks getDirectPlaybackSupport only on Android 13 and later.
     public static int playableCodecs(int channels) {

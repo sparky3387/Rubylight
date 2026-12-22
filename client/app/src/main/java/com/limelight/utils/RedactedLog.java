@@ -10,10 +10,18 @@ import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.Set;
 import java.util.function.LongSupplier;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
+/**
+ * Privacy-filtered diagnostic ring buffer scrubbing host names, IP addresses, user paths, and
+ * sensitive tokens from app logs and native crash tombstones.
+ */
 public final class RedactedLog {
     static final int MAX_ENTRIES = 400;
     static final int MAX_TRACE_BYTES = 64 * 1024;
@@ -34,8 +42,18 @@ public final class RedactedLog {
     private final LongSupplier clockMs;
     // Names and addresses known to belong to the user's PCs; replaced wherever they appear.
     private static final Set<String> SECRETS = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    // Stands for [PC] while they are replaced: a private use character, which PC names do not hold.
-    private static final String PC_PLACEHOLDER = "";
+    private static final Object SECRETS_LOCK = new Object();
+    private static volatile SecretsSnapshot secretsSnapshot = new SecretsSnapshot(Collections.emptySet(), null);
+
+    private static final class SecretsSnapshot {
+        final Set<String> secrets;
+        final Pattern pattern;
+
+        SecretsSnapshot(Set<String> secrets, Pattern pattern) {
+            this.secrets = secrets;
+            this.pattern = pattern;
+        }
+    }
     static final int MAX_MESSAGE_CHARS = 300;
     private static final java.util.regex.Pattern[] SENSITIVE = {
             // URLs, e-mail addresses, IPv4/IPv6 and MAC addresses, UUIDs, keys and paths.
@@ -52,6 +70,8 @@ public final class RedactedLog {
             java.util.regex.Pattern.compile("[A-Za-z0-9+/=_-]{32,}"),
             java.util.regex.Pattern.compile("(?:/storage|/sdcard|/data/user|/data/data|content:)\\S*"),
     };
+    private static final String[] MARKS = {
+            "[url]", "[email]", "[address]", "[address]", "[address]", "[id]", "[hex]", "[data]", "[path]"};
     private static final java.util.regex.Pattern PIN = java.util.regex.Pattern.compile("(?i)\\b(pin|otp|pass|password|passphrase|passcode|secret|token|key)\\b(\\W{0,3})\\S+");
     private static final java.util.regex.Pattern SHORT_NUMBER = java.util.regex.Pattern.compile("\\b\\d{4,8}\\b");
     // A user's home folder in a path, up to the name, which becomes [user]: C:\Users\ (any case,
@@ -81,8 +101,49 @@ public final class RedactedLog {
 
     /** A PC name or address to keep out of problem reports. */
     public static void addSecret(String secret) {
-        if (secret != null && secret.trim().length() >= 2) {
-            SECRETS.add(secret.trim());
+        if (secret != null) {
+            String trimmed = secret.trim();
+            if (trimmed.length() >= 2 && SECRETS.add(trimmed)) {
+                rebuildSecretsPattern();
+            }
+        }
+    }
+
+    private static Pattern secretsPattern() {
+        if (SECRETS.isEmpty()) {
+            if (!secretsSnapshot.secrets.isEmpty()) {
+                rebuildSecretsPattern();
+            }
+            return null;
+        }
+        SecretsSnapshot snap = secretsSnapshot;
+        if (snap.secrets.size() == SECRETS.size() && snap.secrets.equals(SECRETS)) {
+            return snap.pattern;
+        }
+        return rebuildSecretsPattern();
+    }
+
+    private static Pattern rebuildSecretsPattern() {
+        synchronized (SECRETS_LOCK) {
+            SecretsSnapshot snap = secretsSnapshot;
+            if (snap.secrets.size() == SECRETS.size() && snap.secrets.equals(SECRETS)) {
+                return snap.pattern;
+            }
+            if (SECRETS.isEmpty()) {
+                secretsSnapshot = new SecretsSnapshot(Collections.emptySet(), null);
+                return null;
+            }
+            ArrayList<String> sorted = new ArrayList<>(SECRETS);
+            sorted.sort(Comparator.comparingInt(String::length).reversed().thenComparing(Comparator.naturalOrder()));
+            StringBuilder regex = new StringBuilder("(?:");
+            for (int i = 0; i < sorted.size(); i++) {
+                if (i > 0) regex.append('|');
+                regex.append(Pattern.quote(sorted.get(i)));
+            }
+            regex.append(')');
+            Pattern compiled = Pattern.compile(regex.toString(), Pattern.CASE_INSENSITIVE | Pattern.UNICODE_CASE);
+            secretsSnapshot = new SecretsSnapshot(Collections.unmodifiableSet(new HashSet<>(sorted)), compiled);
+            return compiled;
         }
     }
 
@@ -97,7 +158,7 @@ public final class RedactedLog {
         }
     }
 
-    public synchronized void add(String level, String message) {
+    public void add(String level, String message) {
         // Only fixed event text crosses the export boundary. Host replies can contain arbitrary secrets.
         boolean important = "WARNING".equals(level) || "SEVERE".equals(level);
         if (!important && (message == null || (!EVENTS.contains(message) && !keptInfo(message)))) {
@@ -107,13 +168,15 @@ public final class RedactedLog {
         if (safeMessage == null) {
             safeMessage = "Diagnostic details omitted";
         }
-        if (entries.size() == MAX_ENTRIES) {
-            entries.removeFirst();
+        String severity = "SEVERE".equals(level) ? "ERROR" : "WARNING".equals(level) ? "WARNING" : "INFO";
+        synchronized (this) {
+            if (entries.size() == MAX_ENTRIES) {
+                entries.removeFirst();
+            }
+            String time = clockMs == null ? "" :
+                    Instant.ofEpochMilli(clockMs.getAsLong()).truncatedTo(ChronoUnit.SECONDS) + " ";
+            entries.addLast(time + severity + " " + safeMessage);
         }
-        String time = clockMs == null ? "" :
-                Instant.ofEpochMilli(clockMs.getAsLong()).truncatedTo(ChronoUnit.SECONDS) + " ";
-        entries.addLast(time + ("SEVERE".equals(level) ? "ERROR" : "WARNING".equals(level) ? "WARNING" : "INFO")
-                + " " + safeMessage);
     }
 
     static String redact(String message) {
@@ -125,20 +188,13 @@ public final class RedactedLog {
         }
         // Our own log text crosses the boundary with names, addresses, IDs, PINs and keys taken out.
         String text = message.replace('\n', ' ').replace('\r', ' ');
-        ArrayList<String> secrets = new ArrayList<>(SECRETS);
-        secrets.sort(Comparator.comparingInt(String::length).reversed());
-        // A placeholder no PC name holds, so a PC named "PC" does not mark the marks again.
-        for (String secret : secrets) {
-            text = java.util.regex.Pattern.compile(java.util.regex.Pattern.quote(secret),
-                            java.util.regex.Pattern.CASE_INSENSITIVE | java.util.regex.Pattern.UNICODE_CASE)
-                    .matcher(text)
-                    .replaceAll(java.util.regex.Matcher.quoteReplacement(PC_PLACEHOLDER));
+        Pattern secrets = secretsPattern();
+        if (secrets != null) {
+            text = markPcs(text, secrets);
         }
-        text = text.replace(PC_PLACEHOLDER, "[PC]");
         text = userPaths(text);
-        String[] marks = {"[url]", "[email]", "[address]", "[address]", "[address]", "[id]", "[hex]", "[data]", "[path]"};
         for (int i = 0; i < SENSITIVE.length; i++) {
-            text = SENSITIVE[i].matcher(text).replaceAll(java.util.regex.Matcher.quoteReplacement(marks[i]));
+            text = SENSITIVE[i].matcher(text).replaceAll(Matcher.quoteReplacement(MARKS[i]));
         }
         text = PIN.matcher(text).replaceAll("$1$2[omitted]");
         if (text.toLowerCase(java.util.Locale.ROOT).contains("pair")) {
@@ -146,6 +202,56 @@ public final class RedactedLog {
             text = SHORT_NUMBER.matcher(text).replaceAll("[omitted]");
         }
         return text.length() > MAX_MESSAGE_CHARS ? text.substring(0, MAX_MESSAGE_CHARS) + "…" : text;
+    }
+
+    private static final class Span {
+        final int start, end;
+        final boolean pc;
+
+        Span(Matcher match, boolean pc) {
+            start = match.start();
+            end = match.end();
+            this.pc = pc;
+        }
+    }
+
+    // As in report/redact.rs, match the original text so a saved ::1 cannot split fe80::1.
+    // Merge overlapping names and addresses before writing marks, including for a PC named PC.
+    private static String markPcs(String text, Pattern secrets) {
+        Matcher names = secrets.matcher(text);
+        if (!names.find()) return text;
+        ArrayList<Span> spans = new ArrayList<>();
+        do {
+            spans.add(new Span(names, true));
+        } while (names.find(names.start() + 1));
+        for (int i = 0; i < SENSITIVE.length; i++) {
+            if (!MARKS[i].equals("[address]")) continue;
+            Matcher addresses = SENSITIVE[i].matcher(text);
+            while (addresses.find()) spans.add(new Span(addresses, false));
+        }
+        spans.sort(Comparator.comparingInt(span -> span.start));
+        StringBuilder out = new StringBuilder(text.length());
+        int copied = 0;
+        for (int i = 0; i < spans.size();) {
+            int start = spans.get(i).start;
+            int end = spans.get(i).end;
+            boolean known = false;
+            boolean address = false;
+            int knownEnd = 0;
+            while (i < spans.size() && spans.get(i).start < end) {
+                Span span = spans.get(i++);
+                end = Math.max(end, span.end);
+                known |= span.pc;
+                address |= !span.pc;
+                if (span.pc && span.start == start) knownEnd = Math.max(knownEnd, span.end);
+            }
+            // Unrelated addresses still follow the normal URL, e-mail and address rules.
+            if (known) {
+                out.append(text, copied, start).append(address && knownEnd < end ? "[address]" : "[PC]");
+                copied = end;
+            }
+        }
+        return out.append(text, copied, text.length()).toString();
     }
 
     // USER_PATH's name becomes [user]. Built by hand: an unmatched group (no separator after the

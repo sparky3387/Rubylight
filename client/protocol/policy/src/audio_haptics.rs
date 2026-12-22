@@ -272,6 +272,9 @@ pub struct AudioHapticsDsp {
     music_blend: f32,
     active_transient_low: f32,
     active_transient_high: f32,
+    transient_peak_low: f32,
+    transient_peak_high: f32,
+    transient_total_ms: f32,
     transient_remaining_ms: f32,
 }
 
@@ -306,6 +309,9 @@ impl AudioHapticsDsp {
             },
             active_transient_low: 0.0,
             active_transient_high: 0.0,
+            transient_peak_low: 0.0,
+            transient_peak_high: 0.0,
+            transient_total_ms: 0.0,
             transient_remaining_ms: 0.0,
         };
         dsp.configure_sample_rate(sample_rate);
@@ -351,6 +357,9 @@ impl AudioHapticsDsp {
         };
         self.active_transient_low = 0.0;
         self.active_transient_high = 0.0;
+        self.transient_peak_low = 0.0;
+        self.transient_peak_high = 0.0;
+        self.transient_total_ms = 0.0;
         self.transient_remaining_ms = 0.0;
     }
 
@@ -486,17 +495,27 @@ impl AudioHapticsDsp {
         let transient_duration_ms = lerp(35.0, 24.0, self.music_blend).round() as u16;
         let has_transient = onset && (new_trans_low > 0.02 || new_trans_high > 0.02);
         if has_transient {
+            self.transient_peak_low = new_trans_low;
+            self.transient_peak_high = new_trans_high;
+            self.transient_total_ms = f32::from(transient_duration_ms.max(1));
+            self.transient_remaining_ms = self.transient_total_ms;
             self.active_transient_low = new_trans_low;
             self.active_transient_high = new_trans_high;
-            self.transient_remaining_ms = f32::from(transient_duration_ms);
         } else if self.transient_remaining_ms > 0.0 {
             self.transient_remaining_ms = (self.transient_remaining_ms - dt_ms).max(0.0);
-            let decay = self.transient_remaining_ms / f32::from(transient_duration_ms.max(1));
-            self.active_transient_low *= decay;
-            self.active_transient_high *= decay;
+            let decay = if self.transient_total_ms > 0.0 {
+                (self.transient_remaining_ms / self.transient_total_ms).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            self.active_transient_low = self.transient_peak_low * decay;
+            self.active_transient_high = self.transient_peak_high * decay;
             if self.transient_remaining_ms <= 0.0 {
                 self.active_transient_low = 0.0;
                 self.active_transient_high = 0.0;
+                self.transient_peak_low = 0.0;
+                self.transient_peak_high = 0.0;
+                self.transient_total_ms = 0.0;
             }
         }
 
@@ -774,10 +793,13 @@ fn downmix_frame_mono(frame: &[i16]) -> i16 {
         }
         _ => {
             // Standard Moonlight surround order (5.1/7.1/7.1.4): FL(0), FR(1), C(2), LFE(3)...
-            let fl_fr = (i32::from(frame[0]) + i32::from(frame[1])) / 2;
-            let center = i32::from(frame[2]) / 3;
-            let lfe = (i32::from(frame[3]) * 3) / 2;
-            fl_fr + center + lfe
+            // Normalize by total weight (3 + 3 + 2 + 9 = 17) so full-scale LFE and front
+            // channels never hard-clip before entering the DSP filter bank.
+            (i32::from(frame[0]) * 3
+                + i32::from(frame[1]) * 3
+                + i32::from(frame[2]) * 2
+                + i32::from(frame[3]) * 9)
+                / 17
         }
     };
     sum.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
@@ -834,9 +856,10 @@ impl RumblePriorityMixer {
         let Some(s) = self.slots.get_mut(slot) else {
             return;
         };
+        let was_active = s.host_low != 0 || s.host_high != 0;
         s.host_low = low;
         s.host_high = high;
-        if low != 0 || high != 0 {
+        if low != 0 || high != 0 || was_active {
             s.last_host_active_ms = Some(now_ms);
         }
     }
@@ -845,6 +868,8 @@ impl RumblePriorityMixer {
         let Some(s) = self.slots.get_mut(slot) else {
             return;
         };
+        let was_active = (s.authored_fallback_low != 0 || s.authored_fallback_high != 0)
+            && now_ms < s.authored_fallback_expires_ms;
         s.authored_fallback_low = low;
         s.authored_fallback_high = high;
         if low != 0 || high != 0 {
@@ -852,24 +877,23 @@ impl RumblePriorityMixer {
             s.last_host_active_ms = Some(now_ms);
         } else {
             s.authored_fallback_expires_ms = 0;
+            if was_active {
+                s.last_host_active_ms = Some(now_ms);
+            }
         }
     }
 
-    pub fn clear_authored_fallback(&mut self, slot: usize) {
+    pub fn set_hardware_waveform_active(&mut self, slot: usize, active: bool, now_ms: u64) {
         if let Some(s) = self.slots.get_mut(slot) {
-            s.authored_fallback_low = 0;
-            s.authored_fallback_high = 0;
-            s.authored_fallback_expires_ms = 0;
-        }
-    }
-
-    pub fn set_hardware_waveform_active(&mut self, slot: usize, active: bool) {
-        if let Some(s) = self.slots.get_mut(slot) {
+            let was_active = s.hardware_waveform_active;
             s.hardware_waveform_active = active;
             if active {
                 s.authored_fallback_low = 0;
                 s.authored_fallback_high = 0;
                 s.authored_fallback_expires_ms = 0;
+                s.last_host_active_ms = Some(now_ms);
+            } else if was_active {
+                s.last_host_active_ms = Some(now_ms);
             }
         }
     }
@@ -885,12 +909,6 @@ impl RumblePriorityMixer {
         for s in &mut self.slots {
             s.audio_low = low;
             s.audio_high = high;
-        }
-    }
-
-    pub fn clear_slot(&mut self, slot: usize) {
-        if let Some(s) = self.slots.get_mut(slot) {
-            *s = SlotSources::default();
         }
     }
 
@@ -937,8 +955,9 @@ impl RumblePriorityMixer {
     }
 
     pub fn set_device_host_amplitude(&mut self, amp: u8, now_ms: u64) {
+        let was_active = self.device_host_amp != 0;
         self.device_host_amp = amp;
-        if amp != 0 {
+        if amp != 0 || was_active {
             self.last_device_host_active_ms = Some(now_ms);
         }
     }
@@ -1177,7 +1196,7 @@ mod tests {
         assert_eq!(ring.try_push_interleaved(&surround_51, 6, 48_000), 1);
         let mut one = [0i16; 1];
         assert_eq!(ring.pop_into(&mut one), (1, 48_000));
-        assert_eq!(one[0], 15_000);
+        assert_eq!(one[0], ((10_000_i32 * 9) / 17) as i16);
     }
 
     #[test]
@@ -1191,12 +1210,12 @@ mod tests {
         mixer.set_host_rumble(0, 50_000, 5_000, 1010);
         assert_eq!(mixer.effective_motors(0, 1010), (50_000, 5_000));
 
-        // Game rumble stops -> cooldown holds audio haptics quiet for 150 ms.
+        // Game rumble stops at 1050 -> cooldown holds audio haptics quiet for 150 ms until 1200.
         mixer.set_host_rumble(0, 0, 0, 1050);
         assert_eq!(mixer.effective_motors(0, 1100), (0, 0));
-        assert_eq!(mixer.effective_motors(0, 1159), (0, 0));
+        assert_eq!(mixer.effective_motors(0, 1199), (0, 0));
         // After cooldown expires, audio haptics resumes cleanly.
-        assert_eq!(mixer.effective_motors(0, 1160), (20_000, 10_000));
+        assert_eq!(mixer.effective_motors(0, 1200), (20_000, 10_000));
 
         // Authored waveform PCM fallback wins until its 60 ms expiry + cooldown.
         mixer.set_authored_fallback(0, 32_000, 18_000, 2000);
@@ -1204,20 +1223,22 @@ mod tests {
         assert_eq!(mixer.effective_motors(0, 2065), (0, 0));
         assert_eq!(mixer.effective_motors(0, 2150), (20_000, 10_000));
 
-        // Hardware waveform sink silences ordinary motors and audio haptics.
-        mixer.set_hardware_waveform_active(0, true);
+        // Hardware waveform sink silences ordinary motors and audio haptics, and releases into cooldown.
+        mixer.set_hardware_waveform_active(0, true, 2900);
         assert_eq!(mixer.effective_motors(0, 3000), (0, 0));
-        mixer.set_hardware_waveform_active(0, false);
-        assert_eq!(mixer.effective_motors(0, 3000), (20_000, 10_000));
+        mixer.set_hardware_waveform_active(0, false, 3000);
+        assert_eq!(mixer.effective_motors(0, 3050), (0, 0));
+        assert_eq!(mixer.effective_motors(0, 3150), (20_000, 10_000));
 
-        // Device vibrator priority: host rumble overrides audio haptics + cooldown.
+        // Device vibrator priority: host rumble overrides audio haptics + 150 ms release cooldown.
         mixer.set_device_audio_amplitude(180);
         assert_eq!(mixer.effective_device_amplitude(4000), 180);
         mixer.set_device_host_amplitude(240, 4010);
         assert_eq!(mixer.effective_device_amplitude(4010), 240);
         mixer.set_device_host_amplitude(0, 4050);
         assert_eq!(mixer.effective_device_amplitude(4100), 0);
-        assert_eq!(mixer.effective_device_amplitude(4160), 180);
+        assert_eq!(mixer.effective_device_amplitude(4199), 0);
+        assert_eq!(mixer.effective_device_amplitude(4200), 180);
     }
 
     #[test]
@@ -1289,20 +1310,118 @@ mod tests {
         assert_eq!(ring.pop_into(&mut out), (1, 48_000));
         assert_eq!(out[0], 5000);
 
-        // 6 channels (5.1) and 8 channels (7.1)
+        // 6 channels (5.1) and 8 channels (7.1): normalized without clipping
         assert_eq!(
             ring.try_push_interleaved(&[2000, 2000, 3000, 4000, 0, 0], 6, 48_000),
             1
         );
         assert_eq!(ring.pop_into(&mut out), (1, 48_000));
-        assert_eq!(out[0], 2000 + 1000 + 6000);
+        assert_eq!(
+            out[0],
+            ((2_000_i32 * 3 + 2_000 * 3 + 3_000 * 2 + 4_000 * 9) / 17) as i16
+        );
 
         assert_eq!(
             ring.try_push_interleaved(&[2000, 2000, 3000, 4000, 0, 0, 0, 0], 8, 48_000),
             1
         );
         assert_eq!(ring.pop_into(&mut out), (1, 48_000));
-        assert_eq!(out[0], 9000);
+        assert_eq!(
+            out[0],
+            ((2_000_i32 * 3 + 2_000 * 3 + 3_000 * 2 + 4_000 * 9) / 17) as i16
+        );
+
+        // Full-scale surround signals must not hard-clip.
+        assert_eq!(
+            ring.try_push_interleaved(&[32_767, 32_767, 32_767, 32_767, 0, 0], 6, 48_000),
+            1
+        );
+        assert_eq!(ring.pop_into(&mut out), (1, 48_000));
+        assert_eq!(out[0], 32_767);
+        assert_eq!(
+            ring.try_push_interleaved(&[0, 0, 0, 32_767, 0, 0], 6, 48_000),
+            1
+        );
+        assert_eq!(ring.pop_into(&mut out), (1, 48_000));
+        let full_lfe = out[0];
+        assert_eq!(
+            ring.try_push_interleaved(&[0, 0, 0, 16_384, 0, 0], 6, 48_000),
+            1
+        );
+        assert_eq!(ring.pop_into(&mut out), (1, 48_000));
+        assert!((i32::from(full_lfe) - i32::from(out[0]) * 2).abs() <= 1);
+    }
+
+    #[test]
+    fn sustained_rumble_cooldown_starts_on_release_transition() {
+        let mut mixer = RumblePriorityMixer::new();
+        mixer.set_audio_haptics(0, 20_000, 10_000);
+        mixer.set_device_audio_amplitude(180);
+
+        // Host rumble sustained > 150 ms still holds full 150 ms cooldown after dropping to 0.
+        mixer.set_host_rumble(0, 40_000, 20_000, 0);
+        mixer.set_host_rumble(0, 0, 0, 300);
+        assert!(mixer.is_authored_active(0, 300));
+        assert_eq!(mixer.effective_motors(0, 449), (0, 0));
+        assert_eq!(mixer.effective_motors(0, 450), (20_000, 10_000));
+        // Repeated zero updates when already inactive must not re-extend cooldown.
+        mixer.set_host_rumble(0, 0, 0, 460);
+        assert_eq!(mixer.effective_motors(0, 460), (20_000, 10_000));
+
+        // Explicit authored fallback stop triggers cooldown from stop time.
+        mixer.set_authored_fallback(0, 25_000, 15_000, 1000);
+        mixer.set_authored_fallback(0, 0, 0, 1030);
+        assert_eq!(mixer.effective_motors(0, 1179), (0, 0));
+        assert_eq!(mixer.effective_motors(0, 1180), (20_000, 10_000));
+
+        // Device host amplitude sustained > 150 ms also starts cooldown on release.
+        mixer.set_device_host_amplitude(200, 2000);
+        mixer.set_device_host_amplitude(0, 2300);
+        assert!(mixer.is_device_authored_active(2300));
+        assert_eq!(mixer.effective_device_amplitude(2449), 0);
+        assert_eq!(mixer.effective_device_amplitude(2450), 180);
+    }
+
+    #[test]
+    fn transient_decay_is_linear_and_block_size_invariant() {
+        let cfg = AudioHapticsConfig {
+            enabled: true,
+            scene: SceneMode::Game,
+            intensity_pct: 100,
+            noise_gate_pct: 10,
+            ..AudioHapticsConfig::default()
+        };
+        let mut dsp_5ms = AudioHapticsDsp::new(48_000, cfg);
+        let mut dsp_2_5ms = AudioHapticsDsp::new(48_000, cfg);
+        let kick = sine_wave(180.0, 48_000, 480, 0.9);
+        assert!(dsp_5ms.process_mono(&kick, 48_000).has_transient);
+        assert!(dsp_2_5ms.process_mono(&kick, 48_000).has_transient);
+        let peak_5ms = dsp_5ms.active_transient_low;
+        let peak_2_5ms = dsp_2_5ms.active_transient_low;
+        assert!((peak_5ms - peak_2_5ms).abs() < 1e-5);
+
+        let silence_5ms = vec![0i16; 240];
+        let silence_2_5ms = vec![0i16; 120];
+        // Advance 20 ms via four 5 ms blocks vs eight 2.5 ms blocks (~35 ms transient duration).
+        for _ in 0..4 {
+            let _ = dsp_5ms.process_mono(&silence_5ms, 48_000);
+        }
+        for _ in 0..8 {
+            let _ = dsp_2_5ms.process_mono(&silence_2_5ms, 48_000);
+        }
+        assert!(
+            (dsp_5ms.active_transient_low - dsp_2_5ms.active_transient_low).abs() < 1e-4,
+            "5ms={} 2.5ms={}",
+            dsp_5ms.active_transient_low,
+            dsp_2_5ms.active_transient_low
+        );
+        // Linear decay at 20 ms remaining out of 35 ms -> ~15/35 = 42.9% of peak.
+        let expected_ratio = 15.0 / 35.0;
+        let actual_ratio = dsp_5ms.active_transient_low / peak_5ms;
+        assert!(
+            (actual_ratio - expected_ratio).abs() < 0.02,
+            "ratio={actual_ratio} expected={expected_ratio}"
+        );
     }
 
     #[test]

@@ -5,8 +5,15 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::c_void,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+
+static JOURNAL_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn journal_generation() -> u64 {
+    JOURNAL_GENERATION.load(Ordering::Acquire)
+}
 use windows::{
     Win32::{Media::Audio::*, System::WinRT::RoGetActivationFactory},
     core::{GUID, HRESULT, HSTRING, IInspectable, IInspectable_Vtbl, Interface},
@@ -182,6 +189,19 @@ pub(super) struct App {
     /// Its own device for each of [`super::ROLES`] before the stream: "" for none.
     pub(super) before: [String; 2],
     pub(super) applied: String,
+    /// Previous virtual sink applied by this host while switching `applied` to a
+    /// new sink, so rollback or crash recovery still restores roles on the old sink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) previous_applied: Option<String>,
+}
+impl App {
+    pub(super) fn matches_applied(&self, device: &str) -> bool {
+        device.eq_ignore_ascii_case(&self.applied)
+            || self
+                .previous_applied
+                .as_deref()
+                .is_some_and(|prev| device.eq_ignore_ascii_case(prev))
+    }
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(super) struct Journal {
@@ -216,6 +236,7 @@ pub(super) fn load(directory: &Path) -> Result<Journal> {
                         file.display()
                     )
                 })?;
+                JOURNAL_GENERATION.fetch_add(1, Ordering::Release);
                 tracing::warn!(
                     error = %error,
                     kept = %aside.display(),
@@ -229,5 +250,7 @@ pub(super) fn load(directory: &Path) -> Result<Journal> {
     }
 }
 pub(super) fn save(directory: &Path, journal: &Journal) -> Result<()> {
-    butterpollo_session::state::write_json(&path(directory), journal)
+    butterpollo_session::state::write_json(&path(directory), journal)?;
+    JOURNAL_GENERATION.fetch_add(1, Ordering::Release);
+    Ok(())
 }

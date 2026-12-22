@@ -111,14 +111,19 @@ unsafe fn fill_known_pnext(mut next: *mut c_void) {
             break;
         }
         // SAFETY: callers guarantee each `pNext` node begins with `{ sType, pNext }`.
-        let header = unsafe { &*(next as *const VulkanHeader) };
-        if header.kind == IMAGE_COMPRESSION_PROPERTIES_EXT {
+        // Copy `kind` and `next` before creating any `&mut` to the same node so
+        // the shared reference does not stay alive across a mutable alias.
+        let (kind, next_ptr) = unsafe {
+            let header = &*(next as *const VulkanHeader);
+            (header.kind, header.next.cast::<c_void>())
+        };
+        if kind == IMAGE_COMPRESSION_PROPERTIES_EXT {
             // SAFETY: `sType == VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT` identifies `ImageCompressionProperties`.
             let props = unsafe { &mut *(next as *mut ImageCompressionProperties) };
             props.flags = 0;
             props.fixed_rate_flags = 0;
         }
-        next = header.next.cast();
+        next = next_ptr;
     }
 }
 #[repr(C)]
@@ -471,12 +476,15 @@ unsafe extern "system" fn formats(
             Ok(b) => b,
             Err(code) => return code,
         };
-        let mut values = vec![Format::default(); base as usize];
-        let code = next(device, surface, &mut base, values.as_mut_ptr());
-        if !matches!(code, SUCCESS | INCOMPLETE) || base as usize > values.len() {
-            return next(device, surface, count, out);
+        let mut values = Vec::with_capacity(base as usize + 2);
+        if base > 0 {
+            values.resize(base as usize, Format::default());
+            let code = next(device, surface, &mut base, values.as_mut_ptr());
+            if !matches!(code, SUCCESS | INCOMPLETE) || base as usize > values.len() {
+                return next(device, surface, count, out);
+            }
+            values.truncate(base as usize);
         }
-        values.truncate(base as usize);
         extend(&mut values);
         if out.is_null() {
             *count = values.len() as u32;
@@ -510,12 +518,15 @@ unsafe extern "system" fn formats2(
             Err(code) => return code,
         };
         if out.is_null() {
-            let mut values = vec![Format2::default(); base as usize];
-            let code = next(device, info, &mut base, values.as_mut_ptr());
-            if !matches!(code, SUCCESS | INCOMPLETE) || base as usize > values.len() {
-                return next(device, info, count, out);
+            let mut values = Vec::with_capacity(base as usize + 2);
+            if base > 0 {
+                let mut raw = vec![Format2::default(); base as usize];
+                let code = next(device, info, &mut base, raw.as_mut_ptr());
+                if !matches!(code, SUCCESS | INCOMPLETE) || base as usize > raw.len() {
+                    return next(device, info, count, out);
+                }
+                values.extend(raw[..base as usize].iter().map(|v| v.format));
             }
-            let mut values: Vec<_> = values[..base as usize].iter().map(|v| v.format).collect();
             extend(&mut values);
             *count = values.len() as u32;
             return SUCCESS;
@@ -535,11 +546,14 @@ unsafe extern "system" fn formats2(
         // their `pNext` chains, before appending any injected HDR formats.
         let mut base_written = capacity as u32;
         let code = next(device, info, &mut base_written, out);
-        if !matches!(code, SUCCESS | INCOMPLETE) || base_written as usize > capacity {
+        if !matches!(code, SUCCESS | INCOMPLETE)
+            || base_written as usize > capacity
+            || base_written > MAX_FORMATS
+        {
             return next(device, info, count, out);
         }
         let base_written = base_written as usize;
-        if code == INCOMPLETE || base_written < base as usize {
+        if code == INCOMPLETE {
             *count = base_written as u32;
             return INCOMPLETE;
         }
@@ -579,19 +593,48 @@ pub unsafe extern "system" fn vkGetInstanceProcAddr(
         if name.is_null() {
             return None;
         }
-        let f: *const () = match CStr::from_ptr(name).to_bytes() {
-            b"vkGetInstanceProcAddr" => vkGetInstanceProcAddr as *const (),
-            b"vkCreateInstance" => create as *const (),
-            b"vkCreateDevice" => create_device as *const (),
-            b"vkGetDeviceProcAddr" => vkGetDeviceProcAddr as *const (),
-            b"vkDestroyInstance" => destroy as *const (),
-            b"vkCreateWin32SurfaceKHR" => create_surface as *const (),
-            b"vkDestroySurfaceKHR" => destroy_surface as *const (),
-            b"vkGetPhysicalDeviceSurfaceFormatsKHR" => formats as *const (),
-            b"vkGetPhysicalDeviceSurfaceFormats2KHR" => formats2 as *const (),
-            _ => return instance(handle).and_then(|d| (d.next)(handle, name)),
-        };
-        proc_fn(f)
+        let cmd = CStr::from_ptr(name).to_bytes();
+        // The Khronos Vulkan loader itself queries
+        // `next_gipa(*created_instance, "vkCreateInstance")` with a non-null,
+        // not-yet-registered instance pointer (`loader/loader.c`), and outer
+        // implicit layers do the same. Resolve these loader bootstrap commands
+        // before checking `state().instances`, matching
+        // `loader_gpa_instance_terminator` (#292).
+        match cmd {
+            b"vkGetInstanceProcAddr" => return proc_fn(vkGetInstanceProcAddr as *const ()),
+            b"vkCreateInstance" => return proc_fn(create as *const ()),
+            b"vk_layerGetPhysicalDeviceProcAddr" => {
+                return proc_fn(vkGetPhysicalDeviceProcAddr as *const ());
+            }
+            b"vkCreateDevice" if handle.is_null() => {
+                // Match Vulkan-Loader's `loader_gpa_instance_terminator` compatibility
+                // allowance for layers (such as RTSS) that query `vkCreateDevice` with NULL.
+                return proc_fn(create_device as *const ());
+            }
+            _ => {}
+        }
+        if handle.is_null() {
+            return None;
+        }
+        let d = instance(handle)?;
+        match cmd {
+            b"vkCreateDevice" => proc_fn(create_device as *const ()),
+            b"vkGetDeviceProcAddr" => proc_fn(vkGetDeviceProcAddr as *const ()),
+            b"vkDestroyInstance" => proc_fn(destroy as *const ()),
+            b"vkCreateWin32SurfaceKHR" => d
+                .create_surface
+                .and_then(|_| proc_fn(create_surface as *const ())),
+            b"vkDestroySurfaceKHR" => d
+                .destroy_surface
+                .and_then(|_| proc_fn(destroy_surface as *const ())),
+            b"vkGetPhysicalDeviceSurfaceFormatsKHR" => {
+                d.formats.and_then(|_| proc_fn(formats as *const ()))
+            }
+            b"vkGetPhysicalDeviceSurfaceFormats2KHR" => {
+                d.formats2.and_then(|_| proc_fn(formats2 as *const ()))
+            }
+            _ => (d.next)(handle, name),
+        }
     }
 }
 /// The layer's `vkGetDeviceProcAddr`.
@@ -607,18 +650,17 @@ pub unsafe extern "system" fn vkGetDeviceProcAddr(device: Handle, name: *const c
         if name.is_null() {
             return None;
         }
-        match CStr::from_ptr(name).to_bytes() {
-            b"vkGetDeviceProcAddr" => return proc_fn(vkGetDeviceProcAddr as *const ()),
-            b"vkDestroyDevice" => return proc_fn(destroy_device as *const ()),
-            _ => {}
-        }
         let gdpa = key(device).and_then(|key| {
             state()
                 .lock()
                 .ok()
                 .and_then(|s| s.devices.get(&key).copied())
-        });
-        gdpa.and_then(|gdpa| gdpa(device, name))
+        })?;
+        match CStr::from_ptr(name).to_bytes() {
+            b"vkGetDeviceProcAddr" => proc_fn(vkGetDeviceProcAddr as *const ()),
+            b"vkDestroyDevice" => proc_fn(destroy_device as *const ()),
+            _ => gdpa(device, name),
+        }
     }
 }
 /// The layer's `vkGetPhysicalDeviceProcAddr`: physical-device commands it hooks
@@ -638,16 +680,16 @@ pub unsafe extern "system" fn vkGetPhysicalDeviceProcAddr(
         if name.is_null() {
             return None;
         }
-        let f: *const () = match CStr::from_ptr(name).to_bytes() {
-            b"vkGetPhysicalDeviceSurfaceFormatsKHR" => formats as *const (),
-            b"vkGetPhysicalDeviceSurfaceFormats2KHR" => formats2 as *const (),
-            _ => {
-                return instance(handle)
-                    .and_then(|d| d.physical_next)
-                    .and_then(|next| next(handle, name));
+        let d = instance(handle)?;
+        match CStr::from_ptr(name).to_bytes() {
+            b"vkGetPhysicalDeviceSurfaceFormatsKHR" => {
+                d.formats.and_then(|_| proc_fn(formats as *const ()))
             }
-        };
-        proc_fn(f)
+            b"vkGetPhysicalDeviceSurfaceFormats2KHR" => {
+                d.formats2.and_then(|_| proc_fn(formats2 as *const ()))
+            }
+            _ => d.physical_next.and_then(|next| next(handle, name)),
+        }
     }
 }
 /// Loader-layer interface negotiation (version 2).

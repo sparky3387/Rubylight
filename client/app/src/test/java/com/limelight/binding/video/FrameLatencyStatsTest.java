@@ -97,6 +97,77 @@ public class FrameLatencyStatsTest {
         assertArrayEquals(new double[] {1, 9, 9, 9}, stats.summarize()[2], 0);
     }
 
+    @Test public void captureToSubmitEndsAtThePlannedPresentOfAScheduledRelease() {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        decodedAndReleased(stats, 1);
+        stats.onOutputHandedOff(0, 6_000_000, 14_000_000, true);
+        assertEquals(14_000_000, stats.lastCaptureSubmitNs);
+        decodedAndReleased(stats, 2);
+        stats.onScheduledHandedOff(0, 9_000_000, 0, false, 1, 10_000_000, 18_000_000, true);
+        assertEquals(18_000_000, stats.lastCaptureSubmitNs);
+        // A release without a planned present keeps the release time.
+        decodedAndReleased(stats, 3);
+        stats.onOutputReleased(0, 8_000_000, true, true);
+        assertEquals(8_000_000, stats.lastCaptureSubmitNs);
+    }
+
+    @Test public void futureTimestampEchoInvalidatesOnlyDisplayEvidenceUntilDecoderReset() throws Exception {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        stats.setPresentJitterEnabled(true);
+        for (int i = 0; i < 4; i++) {
+            long t = 20_000_000L * i;
+            stats.onFrameReceived(t + 1_000_000);
+            stats.onDecoderInput(i + 1, i + 1, t + 1_000_000, t + 2_000_000, t + 3_000_000, (char) 0);
+            stats.onDecoderOutput(0, i + 1, t + 5_000_000);
+            stats.onOutputHandedOff(0, t + 6_000_000, t + 12_000_000, true);
+            // A late callback alone proves nothing. Frame 2 proves the codec echoes the
+            // requested time. Later callbacks need not arrive early to be unreliable.
+            stats.onFrameRendered(i + 1, t + 12_000_000, t + (i == 1 ? 7_000_000 : 15_000_000));
+            if (i == 0) assertTrue(stats.getFrameRates(16_000_000)[FrameLatencyStats.PRESENTED_STAGE] > 0);
+        }
+        float[] rates = stats.getFrameRates(90_000_000);
+        assertTrue(rates[FrameLatencyStats.RENDERED_STAGE] > 0);
+        assertEquals(-1, rates[FrameLatencyStats.PRESENTED_STAGE], 0);
+        assertEquals(4, stats.summarize()[2][0], 0);
+        assertEquals(0, stats.summarize()[FrameLatencyStats.SCREEN_STAGE][0], 0);
+        assertTrue(stats.presentJitter(10_000_000).releaseTime);
+        assertNull(stats.takeScanoutLatency());
+        assertEquals(0, stats.getPresentDrops());
+        StringWriter csv = new StringWriter();
+        stats.writeCsv(csv);
+        String[] echo = csv.toString().split("\n")[1].split(",", -1);
+        assertEquals("32000000", echo[5]);
+        assertEquals("27000000", echo[30]);
+        assertEquals("render_time_unverified", echo[7]);
+        for (int field : new int[] {10, 11, 14, 15, 22}) assertEquals("", echo[field]);
+
+        stats.discardPending("reset");
+        decodedAndReleased(stats, 5);
+        stats.onOutputHandedOff(0, 6_000_000, 12_000_000, true);
+        stats.onFrameRendered(5, 15_000_000, 20_000_000);
+        assertTrue(stats.getFrameRates(20_000_000)[FrameLatencyStats.PRESENTED_STAGE] > 0);
+        assertNotNull(stats.takeScanoutLatency());
+    }
+
+    @Test public void ourStackCountsOnlyTheQueueAndDisplayWaitsWorthReporting() throws Exception {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        stats.onFrameReceived(1_000_000);
+        stats.onDecoderInput(1, 1, 1_000_000, 1_000_000, 3_000_000, (char) 0);
+        stats.onDecoderQueued(1, 3_000_000);
+        stats.onDecoderOutput(0, 1, 100_000_000);
+        stats.onOutputHandedOff(0, 100_000_000, 105_000_000, true);
+        stats.onFrameRendered(1, 300_000_000);
+        StringWriter csv = new StringWriter();
+        stats.writeCsv(csv);
+        String[] header = FrameLatencyStats.CSV_HEADER.trim().split(",", -1);
+        String[] fields = csv.toString().trim().split(",", -1);
+        assertEquals("our_stack_ms", header[header.length - 1]);
+        assertEquals(header.length, fields.length);
+        // 2 ms of queue wait plus 5 ms of display wait; the 97 ms decode and the 195 ms the
+        // compositor and the panel then take are not ours and stay in their own columns.
+        assertEquals("7.000000", fields[fields.length - 1]);
+    }
+
     @Test public void framesWithoutRenderCallbacksStillHaveADisplayWaitAtTheHandOff() {
         FrameLatencyStats stats = new FrameLatencyStats();
         decodedAndReleased(stats, 1);
@@ -578,4 +649,39 @@ public class FrameLatencyStatsTest {
         assertNull(stats.takeScanoutLatency());
     }
 
+    @Test
+    public void threadLocalRenderScratchHandlesConcurrentNotificationsWithoutStaleState() throws Exception {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        long[] events = {
+                10, 1, 100_000L, 105_000L,
+                11, 2, 200_000L, 205_000L
+        };
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch done = new java.util.concurrent.CountDownLatch(2);
+        java.util.List<Throwable> errors = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        for (int t = 0; t < 2; t++) {
+            final int base = t * 100;
+            new Thread(() -> {
+                try {
+                    start.await();
+                    for (int i = 0; i < 20; i++) {
+                        int frame = base + i;
+                        stats.onDecoderInput(frame, frame, 1_000_000L, 1_100_000L, 1_200_000L, (char) 0);
+                        stats.onDecoderOutput(i & 3, frame, 1_500_000L);
+                        stats.onOutputReleased(i & 3, 1_700_000L, true, true);
+                        stats.onFrameRendered(frame, 2_000_000L, 2_100_000L);
+                        stats.applyPyroWaveEvents(events, 2, 2_100_000L);
+                    }
+                } catch (Throwable err) {
+                    errors.add(err);
+                } finally {
+                    done.countDown();
+                }
+            }).start();
+        }
+        start.countDown();
+        assertTrue(done.await(5, java.util.concurrent.TimeUnit.SECONDS));
+        assertTrue("Concurrent ThreadLocal scratch access failed: " + errors, errors.isEmpty());
+        assertEquals(40.0, stats.summarize()[3][0], 0.0);
+    }
 }

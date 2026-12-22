@@ -100,4 +100,172 @@ public final class StickMath {
         knob(centerX, centerY, originX, originY, x, y, base, out);
         return out[1];
     }
+
+    private static final double MIN_STICK_DEADZONE = 0.01;
+    private static final double MAX_STICK_OUTER_DEADZONE = 0.5;
+    private static final float STICK_SCALE = (float) 0x7FFE;
+
+    private static long packPair(float x, float y) {
+        return (((long) Float.floatToRawIntBits(x)) << 32) | (Float.floatToRawIntBits(y) & 0xFFFFFFFFL);
+    }
+
+    private static float unpackX(long packed) {
+        return Float.intBitsToFloat((int) (packed >>> 32));
+    }
+
+    private static float unpackY(long packed) {
+        return Float.intBitsToFloat((int) packed);
+    }
+
+    private static long applyStickDeadzone(float x, float y, float radius) {
+        double dx = x;
+        double dy = y;
+        double magnitude = Math.sqrt(dx * dx + dy * dy);
+        if (radius > 0.0f) {
+            return magnitude <= (double) radius ? packPair(0.0f, 0.0f) : packPair(x, y);
+        }
+        if (magnitude <= MIN_STICK_DEADZONE) {
+            return packPair(0.0f, 0.0f);
+        }
+        double anti = -(double) radius;
+        double remapped = anti + magnitude * (1.0 - anti);
+        if (remapped >= 1.0 || magnitude >= 1.0) {
+            return packPair(x, y);
+        }
+        double factor = remapped / magnitude;
+        return packPair((float) (dx * factor), (float) (dy * factor));
+    }
+
+    private static long applyStickDeadzoneRange(float x, float y, float innerRadius, float outerDeadzone) {
+        double outer = outerDeadzone;
+        if (outer < 0.0) outer = 0.0;
+        else if (outer > MAX_STICK_OUTER_DEADZONE) outer = MAX_STICK_OUTER_DEADZONE;
+        if (outer <= 0.0) {
+            return applyStickDeadzone(x, y, innerRadius);
+        }
+        double dx = x;
+        double dy = y;
+        double magnitude = Math.sqrt(dx * dx + dy * dy);
+        double outerLimit = 1.0 - outer;
+        if (innerRadius > 0.0f) {
+            double inner = innerRadius;
+            if (magnitude <= inner || magnitude == 0.0) {
+                return packPair(0.0f, 0.0f);
+            }
+            double remapped = outerLimit <= inner
+                    ? 1.0
+                    : Math.max(0.0, Math.min(1.0, (magnitude - inner) / (outerLimit - inner)));
+            double factor = remapped / magnitude;
+            return packPair((float) (dx * factor), (float) (dy * factor));
+        }
+        if (magnitude <= MIN_STICK_DEADZONE) {
+            return packPair(0.0f, 0.0f);
+        }
+        double anti = Math.max(0.0, Math.min(1.0, -(double) innerRadius));
+        double norm = Math.max(0.0, Math.min(1.0, magnitude / outerLimit));
+        double remapped = Math.max(0.0, Math.min(1.0, anti + norm * (1.0 - anti)));
+        double factor = remapped / magnitude;
+        return packPair((float) (dx * factor), (float) (dy * factor));
+    }
+
+    private static int scaleStickAxis(float v) {
+        float clamped = Float.isNaN(v) ? 0.0f : Math.max(-1.0f, Math.min(1.0f, v));
+        int scaled = (int) (clamped * STICK_SCALE);
+        return Math.max(Short.MIN_VALUE, Math.min(Short.MAX_VALUE, scaled));
+    }
+
+    private static int quantizeTrigger(float value, float deadzone) {
+        float v = value <= deadzone ? 0.0f : value;
+        float clamped = Float.isNaN(v) ? 0.0f : Math.max(0.0f, Math.min(1.0f, v));
+        int q = (int) (clamped * 255.0f);
+        return Math.max(0, Math.min(255, q));
+    }
+
+    /** Exact JVM port of {@code nightjar_policy::controller::deadzone::normalize_usb_axes_with_outer}. */
+    static void normalizeUsbAxes(
+            float lsX, float lsY, float rsX, float rsY, float lt, float rt,
+            float leftDeadzone, float rightDeadzone, float outerDeadzone, float triggerDeadzone,
+            int[] out) {
+        long ls = applyStickDeadzoneRange(lsX, lsY, leftDeadzone, outerDeadzone);
+        out[0] = scaleStickAxis(unpackX(ls));
+        out[1] = scaleStickAxis(-unpackY(ls));
+        long rs = applyStickDeadzoneRange(rsX, rsY, rightDeadzone, outerDeadzone);
+        out[2] = scaleStickAxis(unpackX(rs));
+        out[3] = scaleStickAxis(-unpackY(rs));
+        out[4] = quantizeTrigger(lt, triggerDeadzone);
+        out[5] = quantizeTrigger(rt, triggerDeadzone);
+    }
+
+    /** Exact JVM port of {@code nightjar_policy::controller::deadzone::normalize_axis_set_with_outer}. */
+    static void normalizeAxisSet(
+            float lsX, float lsY, float rsX, float rsY,
+            float lt, float rt, float hatX, float hatY,
+            boolean hasLeftStick, boolean hasRightStick, boolean hasTriggers, boolean hasHat,
+            float leftDeadzone, float rightDeadzone, float outerDeadzone, float triggerDeadzone,
+            boolean triggersIdleNegative,
+            boolean leftTriggerUsed, boolean rightTriggerUsed,
+            boolean hatXUsed, boolean hatYUsed,
+            int currentInputMap, int[] out) {
+        int inputMap = currentInputMap;
+        int ltVal = 0;
+        int rtVal = 0;
+        int lx = 0;
+        int ly = 0;
+        int rx = 0;
+        int ry = 0;
+
+        if (hasLeftStick) {
+            long ls = applyStickDeadzoneRange(lsX, lsY, leftDeadzone, outerDeadzone);
+            lx = scaleStickAxis(unpackX(ls));
+            ly = scaleStickAxis(-unpackY(ls));
+        }
+        if (hasRightStick) {
+            long rs = applyStickDeadzoneRange(rsX, rsY, rightDeadzone, outerDeadzone);
+            rx = scaleStickAxis(unpackX(rs));
+            ry = scaleStickAxis(-unpackY(rs));
+        }
+        if (hasTriggers) {
+            if (lt != 0.0f) leftTriggerUsed = true;
+            if (rt != 0.0f) rightTriggerUsed = true;
+            float adjLt = lt;
+            float adjRt = rt;
+            if (triggersIdleNegative) {
+                if (leftTriggerUsed) adjLt = (adjLt + 1.0f) / 2.0f;
+                if (rightTriggerUsed) adjRt = (adjRt + 1.0f) / 2.0f;
+            }
+            ltVal = quantizeTrigger(adjLt, triggerDeadzone);
+            rtVal = quantizeTrigger(adjRt, triggerDeadzone);
+        }
+        if (hasHat) {
+            inputMap &= ~(com.limelight.nvstream.input.ControllerPacket.LEFT_FLAG
+                    | com.limelight.nvstream.input.ControllerPacket.RIGHT_FLAG
+                    | com.limelight.nvstream.input.ControllerPacket.UP_FLAG
+                    | com.limelight.nvstream.input.ControllerPacket.DOWN_FLAG);
+            if ((double) hatX < -0.5) {
+                inputMap |= com.limelight.nvstream.input.ControllerPacket.LEFT_FLAG;
+                hatXUsed = true;
+            } else if ((double) hatX > 0.5) {
+                inputMap |= com.limelight.nvstream.input.ControllerPacket.RIGHT_FLAG;
+                hatXUsed = true;
+            }
+            if ((double) hatY < -0.5) {
+                inputMap |= com.limelight.nvstream.input.ControllerPacket.UP_FLAG;
+                hatYUsed = true;
+            } else if ((double) hatY > 0.5) {
+                inputMap |= com.limelight.nvstream.input.ControllerPacket.DOWN_FLAG;
+                hatYUsed = true;
+            }
+        }
+        out[0] = inputMap;
+        out[1] = ltVal;
+        out[2] = rtVal;
+        out[3] = lx;
+        out[4] = ly;
+        out[5] = rx;
+        out[6] = ry;
+        out[7] = (leftTriggerUsed ? 1 : 0)
+                | (rightTriggerUsed ? 2 : 0)
+                | (hatXUsed ? 4 : 0)
+                | (hatYUsed ? 8 : 0);
+    }
 }

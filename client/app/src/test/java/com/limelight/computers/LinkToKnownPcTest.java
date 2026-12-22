@@ -91,13 +91,10 @@ public class LinkToKnownPcTest {
     }
 
     private static X509Certificate certificate(long serial) throws Exception {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        KeyPair keys = generator.generateKeyPair();
-        X500Name name = new X500Name("CN=Known PC");
-        return new JcaX509CertificateConverter().getCertificate(new JcaX509v3CertificateBuilder(
-                name, BigInteger.valueOf(serial), new Date(0), new Date(4102444800000L), name, keys.getPublic())
-                .build(new JcaContentSignerBuilder("SHA256withRSA").build(keys.getPrivate())));
+        com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+        return serial == 1L
+                ? com.limelight.nvstream.http.TestHttpServer.hostCert()
+                : com.limelight.nvstream.http.TestHttpServer.otherCert();
     }
 
     private static PairingLink linkNaming(X509Certificate certificate, int port) throws Exception {

@@ -1,109 +1,40 @@
-//! Home's cinematic full-bleed hero stage: razor-sharp widescreen key art flowing seamlessly
-//! behind the floating liquid-glass top chrome, with a left-anchored editorial block (status +
-//! storefront pill, bold Figtree-700 title, compact metadata, luminous Ruby primary CTA and at
-//! most one frosted second action). Recent games flow cleanly into the leading cover shelf directly
-//! beneath the hero rather than crowding the artwork in a side box.
+//! The compact Home row for a running, recently played or installed game.
 
-mod art;
+#[cfg(test)]
+use egui::Rangef;
 
-use egui::layers::ShapeIdx;
-use egui::{Rangef, Shape};
-
-use super::chrome::{capsule_width, danger_capsule, icon_capsule, info_chip, play_button, play_width};
+use super::chrome::{capsule_width, play_button, play_width};
 use super::design_tokens as t;
-use super::glass;
-use super::home::Hero;
-use super::pcs::{pc_action, PcAction};
-use super::store_badges::{self, StoreKind};
+use super::home::HomeData;
+use super::pcs::PcAction;
 use super::*;
 
-/// Cinematic hero stage vertical height below `PAGE_TOP`: leaves ~42–46% of viewport for vivid
-/// full-bleed key art while keeping the leading cover shelf visible above the fold at 720p & 800p.
-const STAGE_OF_HEIGHT: f32 = 0.30;
-const STAGE_LEAST_H: f32 = 206.0;
-const STAGE_MOST_H: f32 = 276.0;
-/// Left-anchored editorial copy max width so the right ~55–60% of the hero artwork breathes cleanly.
-const EDITORIAL_MAX_W: f32 = 620.0;
-const HERO_TITLE_SIZE: f32 = 42.0;
-const HERO_TITLE_LINE: f32 = 48.0;
 const HERO_PLAY_H: f32 = 48.0;
-const HERO_PLAY_MIN_W: f32 = 160.0;
-const PILL_H: f32 = 28.0;
-const PILL_GAP: f32 = 8.0;
-const PILLS_TO_TITLE: f32 = 10.0;
-const TITLE_TO_FACTS: f32 = 6.0;
-const FACTS_TO_BUTTONS: f32 = 16.0;
-/// From the line that says what stops Play to the buttons.
-const PROBLEM_GAP: f32 = 8.0;
-/// Between Play and the second action: room for the focus ring of each.
 const BUTTON_GAP: f32 = 14.0;
-/// Under the hero, before the first shelf.
-const FOOT: f32 = 10.0;
-/// A stage without games: of the room around its line and its way to games, the share above them.
-const EMPTY_ABOVE: f32 = 0.45;
+const SPLIT_AT: f32 = 640.0;
+const COPY_GAP: f32 = 26.0;
 
-/// One item in the leading Continue / Recently played cover shelf beneath the hero.
-pub(super) struct RailLine {
-    pub key: String,
-    pub game: Option<String>,
-    pub host: u64,
-    pub app: u32,
-    pub title: String,
-    pub running: bool,
-    /// Its game has a cover to ask the PC for.
-    pub has_cover: bool,
+/// Match the destination's aspect exactly. Place the visible strip below the
+/// centre of a portrait cover to keep its title out of the landscape crop.
+pub(super) fn landscape_uv(art: Vec2, size: Vec2) -> Rect {
+    let uv = cover_uv(art, size);
+    uv.translate(vec2(0.0, (1.0 - uv.height()) * 0.13))
 }
 
-/// What the page keeps for the hero's art: a slot painted before anything else on the page, and
-/// where the page starts, which is where the art starts.
-#[derive(Clone, Copy)]
-pub(super) struct Under {
-    pub slot: ShapeIdx,
-    pub page_top: f32,
-}
-
-/// Where the stage's parts stand.
+#[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::ui) struct Placed {
-    /// The centred stage across and down to the buttons' foot.
     pub stage: Rect,
-    /// The interactive hero header region (`Id::unique("hero-cover")`, opens Game Detail).
     pub header: Rect,
-    /// Horizontal span of the left-anchored editorial copy and buttons.
     pub words: Rangef,
 }
 
-/// The hero stage height below `PAGE_TOP` for a window `window_h` tall.
-pub(in crate::ui) fn stage_height(window_h: f32) -> f32 {
-    (window_h * STAGE_OF_HEIGHT).clamp(STAGE_LEAST_H, STAGE_MOST_H).floor()
-}
-
-/// Places the cinematic hero stage on `page` within `window`.
-pub(in crate::ui) fn place(page: Rect, window: Rect) -> Placed {
-    let stage_w = page.width().min(t::LAYOUT_STAGE_MAX_WIDTH);
-    let left = page.center().x - stage_w / 2.0;
-    let height = stage_height(window.height());
-    let stage = Rect::from_min_size(pos2(left, page.top()), vec2(stage_w, height));
-    let words_w = (stage_w * 0.56).clamp(380.0_f32.min(stage_w), EDITORIAL_MAX_W).min(stage_w);
-    let header_h = PILL_H + PILLS_TO_TITLE + HERO_TITLE_LINE + TITLE_TO_FACTS + t::TYPE_BODY_LINE;
-    let header_bottom = stage.bottom() - HERO_PLAY_H - FACTS_TO_BUTTONS;
-    let header = Rect::from_min_max(
-        pos2(stage.left(), (header_bottom - header_h).max(stage.top())),
-        pos2(stage.left() + words_w, header_bottom.max(stage.top() + 40.0)),
-    );
-    Placed {
-        stage,
-        header,
-        words: Rangef::new(stage.left(), stage.left() + words_w),
-    }
-}
-
-/// The one quiet action beside Play: Try again while something stops Play, else Quit game while the
-/// game runs, else the star. The game's menu (F2, More, a right click) holds the rest.
+/// Keep destructive commands in Options, clear of Resume. A failed list read
+/// gives the same slot to Try again, and an idle game can be starred directly.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::ui) enum Second {
     Retry,
-    End,
+    Options,
     Star,
     None,
 }
@@ -112,7 +43,7 @@ pub(in crate::ui) fn second_action(away: bool, problem: bool, ends: bool, star: 
     if !away && problem {
         Second::Retry
     } else if ends {
-        Second::End
+        Second::Options
     } else if star {
         Second::Star
     } else {
@@ -120,11 +51,12 @@ pub(in crate::ui) fn second_action(away: bool, problem: bool, ends: bool, star: 
     }
 }
 
-/// The ink of the facts line. By night the fainter label colour keeps 4.5:1 over the brightest the
-/// ambient and the art may be; by day the ambient is only washed toward the page, so the line takes
-/// the full label colour.
 pub(in crate::ui) fn facts_ink() -> Color32 {
-    if look() == Look::Day { *ON_SURFACE } else { *ON_SURFACE_VARIANT }
+    if look() == Look::Day {
+        *ON_SURFACE
+    } else {
+        *ON_SURFACE_VARIANT
+    }
 }
 
 /// Formats a positive play time in minutes concisely using existing localized units ("45 min", "2.5 h", "42 h").
@@ -159,7 +91,10 @@ fn played_line(
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
     if let Some(game) = game {
-        let store_ref = game.store.as_ref().map(|s| (s.source.as_str(), s.id.as_str()));
+        let store_ref = game
+            .store
+            .as_ref()
+            .map(|s| (s.source.as_str(), s.id.as_str()));
         let looked_up = crate::hosts::game_of(&game.title, game.game_id.as_deref(), store_ref);
         let facts_key = nightjar_policy::game_info::names::key(&looked_up.name, looked_up.steam);
         if let Some(facts) = hosts.facts(&facts_key) {
@@ -208,141 +143,360 @@ fn played_line(
     parts.join(" · ")
 }
 
-/// Draws the frosted store badge pill above the hero title.
-fn hero_store_pill(ui: &Ui, left: f32, center_y: f32, kind: StoreKind, label: &str) -> f32 {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), semibold(t::TYPE_SUB_SIZE), *ON_SURFACE);
-    let w = 10.0 + 14.0 + 6.0 + galley.size().x + 12.0;
-    let rect = Rect::from_min_size(pos2(left, center_y - PILL_H / 2.0), vec2(w, PILL_H));
-    let mut out = Vec::new();
-    glass::control(&mut out, ui.ctx(), rect, PILL_H / 2.0);
-    ui.painter().extend(out);
-    let icon_rect = Rect::from_center_size(
-        pos2(rect.left() + 10.0 + 7.0, rect.center().y),
-        Vec2::splat(14.0),
-    );
-    store_badges::paint_glyph(ui.painter(), icon_rect, kind, *ON_SURFACE);
-    ui.painter().galley(
-        pos2(icon_rect.right() + 6.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        *ON_SURFACE,
-    );
-    rect.width()
-}
-
-/// The title on one line in Figtree Bold with a subtle drop shadow for razor-sharp contrast over key art.
-fn hero_title(ui: &Ui, left: f32, top: f32, width: f32, title: &str) -> Rect {
-    let format = egui::TextFormat {
-        font_id: bold(HERO_TITLE_SIZE),
-        color: *ON_SURFACE,
-        extra_letter_spacing: t::TYPE_HERO_TRACK,
-        ..Default::default()
+fn live_running(host: Option<&Host>, state: Option<&PlayState>) -> bool {
+    let Some((host, state)) = host.zip(state) else {
+        return false;
     };
-    let mut job = egui::text::LayoutJob::single_section(title.to_owned(), format);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(40.0));
-    let galley = ui.painter().layout_job(job);
-    let size = galley.size();
-    let pos = pos2(left, top + (HERO_TITLE_LINE - size.y) / 2.0);
-    if look() != Look::Day && !high_contrast() {
-        let shadow_fmt = egui::TextFormat {
-            font_id: bold(HERO_TITLE_SIZE),
-            color: Color32::from_black_alpha(132),
-            extra_letter_spacing: t::TYPE_HERO_TRACK,
-            ..Default::default()
-        };
-        let mut shadow_job = egui::text::LayoutJob::single_section(title.to_owned(), shadow_fmt);
-        shadow_job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(40.0));
-        let shadow = ui.painter().layout_job(shadow_job);
-        ui.painter().galley(pos + vec2(0.0, 2.0), shadow, Color32::from_black_alpha(132));
+    if host.reach != Reach::Online || !host.paired() || state.detail.state == GameState::Suspended {
+        return false;
     }
-    ui.painter().galley(pos, galley, *ON_SURFACE);
-    Rect::from_min_size(pos, size)
+    // A cached library may still carry a running flag. Only the live
+    // library/session or a matching current app earns the bookmark.
+    let matched = state
+        .classic
+        .as_ref()
+        .is_some_and(|app| library::is_running_entry(host, app));
+    matched
+        || (state.detail.state == GameState::Running
+            && host.native.error.is_none()
+            && (host.native.library_live
+                || host.native.session.as_ref().is_some_and(|s| s.game_running)))
 }
 
-/// The one compact metadata line under the title: PC name, release year, genres, playtime.
-fn facts_line(ui: &Ui, left: f32, top: f32, width: f32, rest: &[&str]) {
-    let ink = facts_ink();
-    let middle = top + t::TYPE_BODY_LINE / 2.0;
-    let plain = |font: egui::FontId, color: Color32| egui::TextFormat {
-        font_id: font,
-        color,
-        ..Default::default()
-    };
-    let mut job = egui::text::LayoutJob::default();
-    let parts: Vec<&str> = rest.iter().copied().filter(|part| !part.is_empty()).collect();
-    job.append(&parts.join(" · "), 0.0, plain(regular(t::TYPE_BODY_SIZE), ink));
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(24.0));
+/// A non-interactive marker over artwork. The actual state is also in the spoken label.
+fn running_bookmark(shapes: &mut Vec<egui::Shape>, photo: Rect, phone: bool) {
+    use egui::Shape;
+    let w = if phone { 34.0 } else { 38.0 };
+    let flag = Rect::from_min_size(
+        pos2(photo.right() - w - 20.0, photo.top()),
+        vec2(w, w * 1.18),
+    );
+    let end = flag.bottom() + 8.0;
+    let fill = crate::theme::obsidian_ruby::RUBY_FILL;
+    // Crisp dark edge behind the ruby ribbon so it stays sharp against warm sunset artwork.
+    let edge = Color32::from_black_alpha(150);
+    let outline_flag = Rect::from_min_max(
+        pos2(flag.left() - 1.5, flag.top()),
+        pos2(flag.right() + 1.5, flag.bottom() + 1.0),
+    );
+    shapes.push(Shape::rect_filled(outline_flag, 0.0, edge));
+    for (x, dx) in [(flag.left(), -1.5), (flag.right(), 1.5)] {
+        shapes.push(Shape::convex_polygon(
+            vec![
+                pos2(x + dx, flag.bottom()),
+                pos2(x + dx, end + 1.5),
+                flag.center_bottom() + vec2(0.0, 1.5),
+            ],
+            edge,
+            Stroke::NONE,
+        ));
+    }
+    shapes.push(Shape::rect_filled(flag, 0.0, fill));
+    for x in [flag.left(), flag.right()] {
+        shapes.push(Shape::convex_polygon(
+            vec![pos2(x, flag.bottom()), pos2(x, end), flag.center_bottom()],
+            fill,
+            Stroke::NONE,
+        ));
+    }
+    let display = Rect::from_center_size(flag.center() - vec2(3.0, 2.0), vec2(16.0, 12.0));
+    for r in [display, display.translate(vec2(6.0, 4.0))] {
+        shapes.push(Shape::rect_filled(r, 2.0, fill));
+        shapes.push(Shape::rect_stroke(
+            r,
+            2.0,
+            Stroke::new(1.5, Color32::WHITE),
+            StrokeKind::Inside,
+        ));
+    }
+}
+
+fn line(ui: &Ui, at: Pos2, width: f32, text: &str, font: egui::FontId, ink: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, ink);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
     let galley = ui.painter().layout_job(job);
-    ui.painter().galley(pos2(left, middle - galley.size().y / 2.0), galley, ink);
+    ui.painter().galley(at, galley, ink);
 }
 
 impl Launcher {
-    /// The cinematic hero stage for `hero`. `first` goes to Play when it can start,
-    /// else to the second action, else to the first shelf cover.
-    #[allow(clippy::too_many_arguments)]
+    /// The picture opens details, Play starts the game. Both keep their own focus
+    /// target and menu. Without artwork the title remains the details target.
     pub(super) fn hero_stage(
         &mut self,
         ui: &mut Ui,
         view: &View<'_>,
         sources: &[Source<'_>],
-        hero: &Hero,
-        entry: Option<&console::Entry>,
-        under: Under,
+        home: &HomeData,
         first: &mut bool,
         commands: &mut Vec<Command>,
     ) {
-        let window = ui.ctx().content_rect();
+        let Some(hero) = &home.hero else {
+            if home.library.shown().is_empty() && !library_loading(view) {
+                self.empty_stage(ui, view, commands);
+            }
+            return;
+        };
+        let entry = home.library.shown_entry_for(hero.host, hero.app);
         let page = ui.available_rect_before_wrap();
-        let at = place(page, window);
-        let _ = ui.allocate_exact_size(vec2(page.width(), at.stage.height() + FOOT), Sense::hover());
+        let width = page.width().min(t::LAYOUT_STAGE_MAX_WIDTH);
         let source = sources.iter().find(|s| s.id == hero.host);
         let game = source
             .and_then(|s| s.library)
             .and_then(|l| l.games.iter().find(|g| g.app_id == hero.app));
-        let has_cover = game.is_some_and(|g| g.artwork.cover.is_some());
-        // Request wide hero art whenever host advertises hero artwork OR SteamGridDB art is enabled
-        // (works offline too so cached hero textures land immediately).
-        request_hero_art(view, hero.host, hero.app, commands);
-        // Full-bleed hero banner extends behind floating chrome from y = page_top down past the
-        // hero foot so the obsidian dissolve melts seamlessly into the cover shelves below.
-        let art_stage = Rect::from_x_y_ranges(
-            at.stage.x_range(),
-            under.page_top..=at.stage.bottom() + FOOT + 48.0,
-        );
-        let art = self.hero_art(ui.ctx(), view, hero, has_cover, art_stage, window);
-        ui.painter().set(under.slot, Shape::Vec(art));
-
+        let host = view.hosts.get(hero.host);
         let played = played_line(entry, sources, &self.recents, game, source, view.hosts);
-        let detail_rect = match (view.hosts.get(hero.host), source, game) {
-            (Some(host), Some(source), Some(game)) => {
-                self.hero_words(ui, host, source, game, &played, &at, first, commands)
-            }
-            (host, ..) => {
-                let pc = host.map_or("", |h| h.display_name());
-                let width = at.words.max - at.words.min;
-                let facts_y = at.stage.bottom() - t::TYPE_BODY_LINE;
-                facts_line(ui, at.words.min, facts_y, width, &[pc, played.as_str()]);
-                let title_r = hero_title(
-                    ui,
-                    at.words.min,
-                    facts_y - TITLE_TO_FACTS - HERO_TITLE_LINE,
-                    width,
-                    &hero.title,
-                );
-                Rect::from_min_max(
-                    pos2(at.words.min, title_r.top()),
-                    pos2((title_r.right() + 24.0).min(at.words.max), facts_y + t::TYPE_BODY_LINE),
-                )
-            }
+        let state = host
+            .zip(source)
+            .zip(game)
+            .map(|((h, s), g)| self.play_state(h, s, g));
+        let problem = host
+            .zip(state.as_ref())
+            .and_then(|(h, state)| state.list_problem(h));
+        let has_cover = game.is_some_and(|g| g.artwork.cover.is_some());
+        let art = shown_cover_art(view, hero.host, hero.app, has_cover);
+        let wants_art = self.settings.home_artwork && has_cover;
+        let mut illustrated =
+            wants_art && matches!(art, Some(Art::Ready(_) | Art::Loading | Art::Dropped));
+        let origin = pos2(page.center().x - width / 2.0, page.top());
+        let stacked = width < SPLIT_AT;
+        let screen = ui.ctx().content_rect();
+        let full_bleed = stacked && safe_area::duo(ui.ctx()).is_none() && !self.tv;
+        let shot_w = if full_bleed {
+            screen.width()
+        } else if stacked {
+            width
+        } else {
+            (width * 0.51).round().min(720.0)
         };
+        let shot_h = if stacked {
+            (shot_w * 0.475).clamp(128.0, 218.0)
+        } else {
+            (shot_w * 0.36).clamp(176.0, 244.0)
+        };
+        let shot_at = if full_bleed {
+            pos2(screen.left(), origin.y - 12.0)
+        } else {
+            origin
+        };
+        let mut shot = Rect::from_min_size(shot_at, vec2(shot_w, shot_h));
+        let left = if illustrated && !stacked {
+            shot.right() + COPY_GAP
+        } else {
+            origin.x
+        };
+        let room = origin.x + width - left;
+        let title_size = if stacked {
+            (width * 0.1).clamp(28.0, 36.0)
+        } else {
+            (width * 0.035).clamp(30.0, 42.0)
+        };
+        let status_top = title_size * 1.16 + 5.0;
+        let facts_top = status_top + 24.0;
+        let copy_h = if stacked {
+            status_top + 19.0
+        } else {
+            facts_top + 19.0
+        };
+        let warning = problem.as_ref().map(|why| {
+            ui.painter().layout(
+                why.clone(),
+                regular(t::TYPE_SUB_SIZE),
+                *ERROR,
+                room.max(1.0),
+            )
+        });
+        let warning_h = warning.as_ref().map_or(0.0, |w| w.size().y + space::S);
+        let buttons_top = copy_h + warning_h + if stacked { 20.0 } else { space::L };
+        let content_h = buttons_top + HERO_PLAY_H;
+        // Measure the Duo hinge in the scrolling page so the crop stays fixed
+        // while scrolling and accounts for any notices above this game.
+        let fold = safe_area::duo_fold_across(ui.ctx())
+            .map(|fold| fold.translate(vec2(0.0, ui.max_rect().top() - screen.top())));
+        let mut top = origin.y;
+        if stacked && let Some(fold) = fold {
+            // Reserve the title, any warning, and full-size controls first.
+            // A very shallow pane can show the title alone as the details target.
+            let room = fold.top() - space::S - origin.y - content_h;
+            shot.set_height(shot_h.min((room - space::L).max(0.0)));
+            illustrated &= shot.height() >= t::SIZE_TOUCH_MIN + space::S;
+            if room < 0.0 {
+                top = top.max(fold.bottom() + space::S);
+            }
+        }
+        if illustrated {
+            top = if stacked {
+                shot.bottom() + space::L
+            } else {
+                origin.y + ((shot_h - content_h) * 0.5).max(0.0)
+            };
+        }
+        let mut words = Rect::from_min_size(pos2(left, top), vec2(room, copy_h));
+        let mut bottom = words.bottom();
+        if let (Some(host), Some(source), Some(game), Some(state)) =
+            (host, source, game, state.as_ref())
+        {
+            let beside = !illustrated && !stacked && warning.is_none();
+            let inner = if beside {
+                words
+            } else {
+                Rect::from_min_size(pos2(left, top + buttons_top), vec2(room, HERO_PLAY_H))
+            };
+            let actions = self.hero_actions(
+                ui,
+                host,
+                source,
+                game,
+                state,
+                problem.is_some(),
+                inner,
+                beside,
+                first,
+                commands,
+            );
+            if beside && actions.top() < words.bottom() {
+                words.max.x = actions.left() - BUTTON_GAP;
+            }
+            bottom = bottom.max(actions.bottom());
+        }
+        if let Some(warning) = warning {
+            ui.painter()
+                .galley(words.left_bottom() + vec2(0.0, space::S), warning, *ERROR);
+        }
+        if illustrated {
+            bottom = bottom.max(shot.bottom());
+        }
+        let stage = Rect::from_min_max(origin, pos2(origin.x + width, bottom));
+        let _ = ui.allocate_exact_size(stage.size(), Sense::hover());
+        let running = live_running(host, state.as_ref());
+        if illustrated {
+            let mut shapes = Vec::new();
+            let radius = if full_bleed { 0.0 } else { t::RADIUS_PANEL };
+            if let Some(Art::Ready(texture)) = art {
+                crate::hosts::cover_used(ui.ctx(), texture);
+                if crate::ambient::is_app_cover(ui.ctx(), texture) {
+                    pcs::paint_app_cover(
+                        &mut shapes,
+                        ui.ctx(),
+                        shot,
+                        radius,
+                        texture,
+                        Color32::WHITE,
+                    );
+                } else {
+                    glass::image(
+                        &mut shapes,
+                        ui.ctx(),
+                        shot,
+                        radius,
+                        texture.id(),
+                        landscape_uv(texture.size_vec2(), shot.size()),
+                        Color32::WHITE,
+                    );
+                }
+            } else {
+                glass::solid(
+                    &mut shapes,
+                    ui.ctx(),
+                    shot,
+                    radius,
+                    shade::COVER_PLACEHOLDER.get(),
+                );
+                shapes.extend(icons::shapes(
+                    Icon::Gamepad,
+                    Rect::from_center_size(shot.center(), Vec2::splat(28.0)),
+                    *ON_SURFACE_VARIANT,
+                ));
+            }
+            if !full_bleed {
+                glass::cover_finish(&mut shapes, ui.ctx(), shot, radius, 1.0);
+            }
+            if running {
+                running_bookmark(&mut shapes, shot, full_bleed);
+            }
+            ui.painter().extend(shapes);
+        }
+        let status = match state.as_ref().map(|s| s.detail.state) {
+            _ if running => tr("Running").to_owned(),
+            Some(GameState::Suspended)
+                if host.is_some_and(|h| h.reach == Reach::Online && h.paired()) =>
+            {
+                tr("Suspended").to_owned()
+            }
+            _ => host.map_or_else(String::new, |h| host_status(h).0),
+        };
+        let status_line = match host {
+            Some(h) => format!("{} · {status}", h.display_name()),
+            None => status,
+        };
+        let store = game
+            .and_then(|g| g.store.as_ref())
+            .map(|s| console::store_name(&s.source, &s.name))
+            .unwrap_or_default();
+        let facts = if store.is_empty() || played.starts_with(&store) {
+            played
+        } else if played.is_empty() {
+            store
+        } else {
+            format!("{store} · {played}")
+        };
+        line(
+            ui,
+            words.min,
+            words.width(),
+            &hero.title,
+            bold(title_size),
+            *ON_SURFACE,
+        );
+        let status_indent = if running {
+            let dot_y = words.min.y + status_top + 9.5;
+            ui.painter()
+                .circle_filled(pos2(words.min.x + 4.0, dot_y), 3.75, *OK);
+            14.0
+        } else {
+            0.0
+        };
+        line(
+            ui,
+            words.min + vec2(status_indent, status_top),
+            (words.width() - status_indent).max(1.0),
+            &status_line,
+            regular(16.0),
+            *ON_SURFACE_VARIANT,
+        );
+        if !stacked {
+            line(
+                ui,
+                words.min + vec2(0.0, facts_top),
+                words.width(),
+                &facts,
+                regular(t::TYPE_SUB_SIZE),
+                facts_ink(),
+            );
+        }
+        let detail_rect = if illustrated { shot } else { words };
         // Clicking the hero title/header opens Game Detail; right-click opens its context menu.
         // Tab walks Play -> second action -> hero header (`hero-cover`) -> leading shelf.
-        let detail = ui.interact(detail_rect, Id::unique("hero-cover"), Sense::click());
-        detail.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, hero.title.clone()));
+        let mut detail = ui.interact(detail_rect, Id::unique("hero-cover"), Sense::click());
+        if illustrated {
+            // The title shares the picture's action without introducing another tab stop.
+            detail = detail.union(ui.interact(words, Id::unique("hero-title"), Sense::CLICK));
+        }
+        let detail = detail.on_hover_cursor(egui::CursorIcon::PointingHand);
+        detail.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::Role::Button,
+                true,
+                format!("{}, {status_line}", hero.title),
+            )
+        });
         if detail.has_focus() {
             let mut out = Vec::new();
-            glass::focus(&mut out, ui.ctx(), detail_rect.expand2(vec2(8.0, 4.0)), 12.0, false);
+            let ring = if full_bleed {
+                detail_rect.shrink(8.0)
+            } else {
+                detail_rect
+            };
+            glass::focus(&mut out, ui.ctx(), ring, t::RADIUS_PANEL, false);
             ui.painter().extend(out);
         }
         self.focus_item(&detail, "hero-cover", false);
@@ -366,152 +520,63 @@ impl Launcher {
                 "hero-cover".into(),
             );
         }
-        if has_cover {
+        if wants_art {
             request_cover(ui, view, hero.host, hero.app, &detail, commands);
         }
         #[cfg(test)]
         ui.ctx().data_mut(|d| {
-            let mut placed = at;
-            placed.header = detail_rect;
-            d.insert_temp(placed_id(), placed);
-        });
-    }
-
-    /// Crisp full-bleed widescreen key art behind the hero: priority is SteamGridDB / host hero
-    /// art, then a crisp upper-third focal crop of the cover art, then the tile gradient when no
-    /// artwork exists.
-    fn hero_art(
-        &self,
-        ctx: &egui::Context,
-        view: &View<'_>,
-        hero: &Hero,
-        has_cover: bool,
-        stage: Rect,
-        window: Rect,
-    ) -> Vec<Shape> {
-        let look = look();
-        let host = view.hosts.list.iter().find(|h| h.id == hero.host);
-        let app_i32 = hero.app as i32;
-        let host_hero = host.and_then(|h| h.hero_art.get(&app_i32));
-        let source = match host_hero {
-            Some(Art::Ready(texture)) => {
-                crate::hosts::cover_used(ctx, texture);
-                Some(art::Source::Hero(texture.id(), texture.size_vec2()))
-            }
-            _ => match shown_cover_art(view, hero.host, hero.app, has_cover) {
-                Some(Art::Ready(texture)) => {
-                    crate::hosts::cover_used(ctx, texture);
-                    Some(art::Source::Hero(texture.id(), texture.size_vec2()))
-                }
-                Some(Art::Missing) | None => {
-                    let pair = nightjar_policy::tile::tile_pair(
-                        nightjar_policy::tile::title_hash(&hero.title),
-                    );
-                    let (top, bottom) = super::cards::tile_colors(pair);
-                    Some(art::Source::Tile(top, bottom))
-                }
-                Some(Art::Loading | Art::Dropped) => None,
-            },
-        };
-        let seconds = if spring::motion(ctx) {
-            t::MOTION_AMBIENT_MS as f32 / 1000.0
-        } else {
-            0.0
-        };
-        let shown = ctx.animate_bool_with_time(
-            Id::unique(("hero-art", hero.host, hero.app)),
-            source.is_some(),
-            seconds,
-        );
-        #[cfg(test)]
-        ctx.data_mut(|d| {
             d.insert_temp(
-                art_id(),
-                source.as_ref().map(|s| matches!(s, art::Source::Tile(..))),
+                placed_id(),
+                Placed {
+                    stage,
+                    header: detail_rect,
+                    words: words.x_range(),
+                },
             )
         });
-        match source {
-            Some(art::Source::Hero(texture, size)) => {
-                let banner = Rect::from_min_max(
-                    pos2(window.left(), stage.top()),
-                    pos2(window.right(), stage.bottom()),
-                );
-                art::hero_banner_shapes(banner, texture, size, look, shown, false)
-            }
-            Some(source) => art::shapes(&art::place(stage, window), &source, look, shown),
-            None => Vec::new(),
+        if let Some(fold) = fold {
+            ui.add_space((fold.bottom() + space::S - stage.bottom()).max(0.0));
         }
     }
 
-    /// Left-anchored editorial block: frosted status + store pill, bold Figtree title, compact
-    /// metadata line, optional problem note, Ruby primary CTA + at most one frosted second action.
-    /// Returns the interactive title/metadata rect used to open Game Detail.
     #[allow(clippy::too_many_arguments)]
-    fn hero_words(
+    fn hero_actions(
         &mut self,
         ui: &mut Ui,
         host: &Host,
         source: &Source<'_>,
         game: &rubylight_native_api::library::Game,
-        played: &str,
-        at: &Placed,
+        state: &PlayState,
+        problem: bool,
+        inner: Rect,
+        beside: bool,
         first: &mut bool,
         commands: &mut Vec<Command>,
     ) -> Rect {
-        let (left, width) = (at.words.min, at.words.max - at.words.min);
-        let state = self.play_state(host, source, game);
-        let buttons_y = at.stage.bottom() - HERO_PLAY_H;
-        // What stops Play stands above the buttons, as on the game's page; the words above it rise.
-        let problem = state.list_problem(host);
-        let mut above = buttons_y;
-        if let Some(why) = &problem {
-            let line = ui.painter().layout(why.clone(), regular(t::TYPE_SUB_SIZE), *ERROR, width);
-            above -= PROBLEM_GAP + line.size().y;
-            ui.painter().galley(pos2(left, above), line, *ERROR);
-        }
-        let facts_y = above - FACTS_TO_BUTTONS - t::TYPE_BODY_LINE;
-        facts_line(ui, left, facts_y, width, &[host.display_name(), played]);
-
-        let title_y = facts_y - TITLE_TO_FACTS - HERO_TITLE_LINE;
-        let title_rect = hero_title(ui, left, title_y, width, &game.title);
-
-        // Frosted status & storefront pills floating cleanly above the bold hero title.
-        let pills_mid = title_y - PILLS_TO_TITLE - PILL_H / 2.0;
-        let mut px = left;
-        match state.detail.state {
-            GameState::Running => {
-                px += info_chip(ui, px, pills_mid, Some(*OK), tr("Running")) + PILL_GAP;
-            }
-            GameState::Suspended => {
-                px += info_chip(ui, px, pills_mid, Some(*WARN), tr("Suspended")) + PILL_GAP;
-            }
-            GameState::Idle => {}
-        }
-        let store_key = game.store.as_ref().map(|s| s.source.as_str());
-        if let Some(store_name) = game
-            .store
-            .as_ref()
-            .map(|s| console::store_name(&s.source, &s.name))
-            .filter(|n| !n.is_empty())
-        {
-            px += hero_store_pill(ui, px, pills_mid, StoreKind::from_key(store_key), &store_name) + PILL_GAP;
-        }
-        let _ = px;
-
         // Play starts from the PC's app list: read it while the player is here, not on the press.
         if state.detail.can_start && matches!(host.apps, Apps::NotLoaded) {
             commands.push(Command::LoadApps(host.id));
         }
         let away = host.reach == Reach::Offline || (host.reach == Reach::Online && !host.paired());
         let (label, icon, enabled, working, away_action) = if away {
-            let action = pc_action(host);
+            let action = self.pc_action(host);
             let icon = match action {
                 PcAction::Pair => Icon::Lock,
                 other => other.icon().unwrap_or(Icon::Refresh),
             };
-            (action.words(), icon, true, false, Some(action))
+            let checking = action.checking(host);
+            let words = if checking {
+                tr("Checking…")
+            } else {
+                action.words()
+            };
+            (words, icon, !checking, checking, Some(action))
         } else {
-            let label = if state.resumes { tr("Resume") } else { tr("Play") };
+            let label = if state.resumes {
+                tr("Resume")
+            } else {
+                tr("Play")
+            };
             (
                 label,
                 Icon::Play,
@@ -520,18 +585,61 @@ impl Launcher {
                 None,
             )
         };
-        let play_w = play_width(ui, label).max(HERO_PLAY_MIN_W);
+        let star = console::favourite_of(source, game);
+        let second = second_action(
+            away,
+            problem,
+            state.detail.end != EndAction::None,
+            star.is_some(),
+        );
+        let second_w = match second {
+            Second::Retry => capsule_width(ui, tr("Try again")),
+            Second::Options | Second::Star => HERO_PLAY_H,
+            Second::None => 0.0,
+        };
+        let spare = inner.width() - second_w - BUTTON_GAP;
+        let normal = play_width(ui, label);
+        let play_w = if !beside && spare >= normal {
+            spare.min(if inner.width() < 500.0 { 350.0 } else { 246.0 })
+        } else {
+            normal.min(inner.width())
+        };
+        let total = play_w
+            + if second_w > 0.0 {
+                BUTTON_GAP + second_w
+            } else {
+                0.0
+            };
+        let fits_beside = beside && inner.width() >= total + 194.0;
+        let left = if fits_beside {
+            inner.right() - total
+        } else {
+            inner.left()
+        };
+        let buttons_y = if beside && !fits_beside {
+            inner.bottom() + BUTTON_GAP
+        } else {
+            inner.center().y - HERO_PLAY_H / 2.0
+        };
         let play_rect = Rect::from_min_size(pos2(left, buttons_y), vec2(play_w, HERO_PLAY_H));
-        let play = play_button(ui, play_rect, Id::unique("hero-play"), icon, label, enabled, working);
+        let play = play_button(
+            ui,
+            play_rect,
+            Id::unique("hero-play"),
+            icon,
+            label,
+            enabled,
+            working,
+        );
         let play_first = *first && enabled;
         if play_first {
             *first = false;
         }
         self.focus_item(&play, "hero-play", play_first);
-        if play.clicked() {
+        if game_action_clicked(&play, host, game, label, working) {
             match away_action {
                 Some(action) => commands.push(action.command(host.id)),
-                None => self.press_play(host, game, &state, commands),
+                None => self.press_play(host, game, state, commands),
             }
         }
         let target = GameTarget::Library {
@@ -539,7 +647,11 @@ impl Launcher {
             favourite: false,
         };
         if away_action.is_none() {
-            let go = if state.resumes { en("Resume") } else { en("Play") };
+            let go = if state.resumes {
+                en("Resume")
+            } else {
+                en("Play")
+            };
             if let Some(anchor) = menu_request_going(ui, &play, None, go) {
                 self.open_menu(
                     Dialog::GameMenu {
@@ -551,32 +663,50 @@ impl Launcher {
                 );
             }
         }
-        let star = console::favourite_of(source, game);
-        let next = pos2(play_rect.right() + BUTTON_GAP, buttons_y);
-        match second_action(away, problem.is_some(), state.detail.end != EndAction::None, star.is_some()) {
+        let next = if total > inner.width() {
+            pos2(left, play_rect.bottom() + BUTTON_GAP)
+        } else {
+            pos2(play_rect.right() + BUTTON_GAP, buttons_y)
+        };
+        let mut row_end = play_rect.right();
+        match second {
             Second::Retry => {
-                let rect = Rect::from_min_size(next, vec2(capsule_width(ui, tr("Try again")), HERO_PLAY_H));
-                self.list_retry(ui, rect, "hero-retry", std::mem::take(first), host.id, commands);
+                let rect =
+                    Rect::from_min_size(next, vec2(second_w.min(inner.width()), HERO_PLAY_H));
+                row_end = rect.right();
+                self.list_retry(
+                    ui,
+                    rect,
+                    "hero-retry",
+                    std::mem::take(first),
+                    host.id,
+                    commands,
+                );
             }
-            Second::End => {
-                let closing = host.native.acting;
-                let label = tr("Quit game");
-                let rect = Rect::from_min_size(next, vec2(capsule_width(ui, label), HERO_PLAY_H));
-                let end = danger_capsule(ui, rect, Id::unique("hero-end"), Icon::Power, label, label, !closing);
-                let end_first = !closing && std::mem::take(first);
-                self.focus_item(&end, "hero-end", end_first);
-                if let Some(anchor) = menu_request_going(ui, &end, None, en("Quit game")) {
+            Second::Options => {
+                let rect = Rect::from_min_size(next, Vec2::splat(HERO_PLAY_H));
+                row_end = rect.right();
+                let options = quiet_icon(
+                    ui,
+                    rect,
+                    Id::unique("hero-options"),
+                    Icon::Dots,
+                    tr("Options"),
+                    true,
+                );
+                self.focus_item(&options, "hero-options", std::mem::take(first));
+                let requested = menu_request_going(ui, &options, None, en("Options"));
+                if let Some(anchor) =
+                    requested.or_else(|| options.clicked().then_some(Anchor::Below(rect)))
+                {
                     self.open_menu(
                         Dialog::GameMenu {
                             host: host.id,
                             game: target,
                         },
                         anchor,
-                        "hero-end".into(),
+                        "hero-options".into(),
                     );
-                }
-                if end.clicked() {
-                    self.press_end(host, game, &state);
                 }
             }
             Second::Star => {
@@ -588,7 +718,8 @@ impl Launcher {
                 };
                 let glyph = if starred { Icon::StarOn } else { Icon::Star };
                 let rect = Rect::from_min_size(next, Vec2::splat(HERO_PLAY_H));
-                let r = icon_capsule(ui, rect, Id::unique("hero-star"), glyph, said, true);
+                row_end = rect.right();
+                let r = quiet_icon(ui, rect, Id::unique("hero-star"), glyph, said, true);
                 let star_first = std::mem::take(first);
                 self.focus_item(&r, "hero-star", star_first);
                 if let Some(anchor) = menu_request_going(ui, &r, None, going) {
@@ -609,22 +740,38 @@ impl Launcher {
             }
             Second::None => {}
         }
+        // Where the button hints go on a TV while focus is on these buttons: beside them
+        // (`buttons_row`); with focus further down the page they stay with what has it.
+        let on_hero = ui.ctx().memory(|m| m.focused()).is_some_and(|id| {
+            ["hero-play", "hero-star", "hero-options", "hero-retry"]
+                .into_iter()
+                .any(|name| id == Id::unique(name))
+        });
+        if on_hero {
+            let pass = ui.ctx().cumulative_pass_nr();
+            let row = Rect::from_min_max(play_rect.min, pos2(row_end, play_rect.bottom()));
+            ui.ctx()
+                .data_mut(|d| d.insert_temp(buttons_row_id(), (pass, row)));
+        }
 
-        Rect::from_min_max(
-            pos2(left, (title_rect.top() - 4.0).max(at.stage.top())),
-            pos2((title_rect.right() + 20.0).min(at.words.max), facts_y + t::TYPE_BODY_LINE),
-        )
+        let foot = if second == Second::None {
+            play_rect.bottom()
+        } else {
+            next.y + HERO_PLAY_H
+        };
+        Rect::from_min_max(play_rect.min, pos2(row_end.max(play_rect.right()), foot))
     }
 
     /// No games at all: the dark stage and one line, with the way to games under it.
-    pub(super) fn empty_stage(&mut self, ui: &mut Ui, view: &View<'_>, commands: &mut Vec<Command>) {
-        let window = ui.ctx().content_rect();
+    fn empty_stage(&mut self, ui: &mut Ui, view: &View<'_>, commands: &mut Vec<Command>) {
         let page = ui.available_rect_before_wrap();
         let stage_w = page.width().min(t::LAYOUT_STAGE_MAX_WIDTH);
-        let height = stage_height(window.height());
-        let (block, _) = ui.allocate_exact_size(vec2(page.width(), height + FOOT), Sense::hover());
+        let height = 152.0;
+        let (block, _) = ui.allocate_exact_size(vec2(page.width(), height), Sense::hover());
         let ink = *ON_SURFACE_VARIANT;
-        let words = tr("No games to show yet. They appear here once a PC that shares its game library is online.");
+        let words = tr(
+            "No games to show yet. They appear here once a PC that shares its game library is online.",
+        );
         let mut job = egui::text::LayoutJob::simple(
             words.to_owned(),
             regular(t::TYPE_HEADLINE_SIZE),
@@ -634,12 +781,17 @@ impl Launcher {
         job.halign = Align::Center;
         let line = ui.painter().layout_job(job);
         let line_h = line.size().y;
-        let top = block.top()
-            + ((height - line_h - 2.0 * space::S - CONTROL_HEIGHT) * EMPTY_ABOVE).max(0.0);
+        let top =
+            block.top() + ((height - line_h - 2.0 * space::S - CONTROL_HEIGHT) * 0.45).max(0.0);
         ui.painter().galley(pos2(block.center().x, top), line, ink);
-        let way = Rect::from_min_max(pos2(block.left(), top + line_h + space::S), block.right_bottom());
+        let way = Rect::from_min_max(
+            pos2(block.left(), top + line_h + space::S),
+            block.right_bottom(),
+        );
         ui.scope_builder(
-            UiBuilder::new().max_rect(way).layout(Layout::top_down(Align::Center)),
+            UiBuilder::new()
+                .max_rect(way)
+                .layout(Layout::top_down(Align::Center)),
             |ui| self.empty_library_way(ui, view, commands),
         );
         let rest = block.bottom() - ui.cursor().top();
@@ -649,25 +801,17 @@ impl Launcher {
     }
 }
 
-pub(in crate::ui) use art::hero_banner_shapes;
+fn buttons_row_id() -> Id {
+    Id::unique("hero-buttons-row")
+}
 
-/// Requests wide hero art for `app` on `host` whenever the library advertises `artwork.hero` OR
-/// SteamGridDB art lookup is configured — even while the host is offline so cached hero art loads.
-pub(in crate::ui) fn request_hero_art(view: &View<'_>, host: u64, app: u32, commands: &mut Vec<Command>) {
-    let Some(pc) = view.hosts.get(host) else {
-        return;
-    };
-    if !pc.has_hero_artwork(app) && !view.hosts.art_offered() {
-        return;
-    }
-    let version = pc.cover_version(app as i32);
-    if pc.hero_art_wanted(app as i32, version) {
-        commands.push(Command::RequestHeroArt {
-            host,
-            app: app as i32,
-            version: version.to_owned(),
-        });
-    }
+/// The hero's row of buttons, where this pass drew one: the design's TV Home names its buttons
+/// beside them ("Select Play · Hold Select Favourite") and not in a corner over the shelves.
+pub(in crate::ui) fn buttons_row(ctx: &egui::Context) -> Option<Rect> {
+    let pass = ctx.cumulative_pass_nr();
+    ctx.data(|d| d.get_temp::<(u64, Rect)>(buttons_row_id()))
+        .filter(|row| row.0 == pass)
+        .map(|row| row.1)
 }
 
 #[cfg(test)]
@@ -675,26 +819,11 @@ fn placed_id() -> Id {
     Id::unique("hero-stage-placed")
 }
 
-#[cfg(test)]
-fn art_id() -> Id {
-    Id::unique("hero-stage-art")
-}
-
 /// Where the last frame placed the stage, for a test.
 #[cfg(test)]
 pub(in crate::ui) fn placed(ctx: &egui::Context) -> Option<Placed> {
     ctx.data(|d| d.get_temp(placed_id()))
 }
-
-/// What the last frame laid behind the hero, for a test: the tile's gradient (true), the cover
-/// (false), or nothing.
-#[cfg(test)]
-pub(in crate::ui) fn art_drawn(ctx: &egui::Context) -> Option<bool> {
-    ctx.data(|d| d.get_temp::<Option<bool>>(art_id())).flatten()
-}
-
-#[cfg(test)]
-pub(in crate::ui) use art::{day_wash, held, luminance, night_hold};
 
 #[cfg(test)]
 mod playtime_tests {

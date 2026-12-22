@@ -50,6 +50,7 @@ pub(super) fn handle_cursor_packet(
                 state = s.client_cursor.state_session(),
                 "client-drawn cursor"
             );
+            s.wake_recovery();
             let _ = control_wake.send(&[1]);
         }
         None => tracing::debug!(

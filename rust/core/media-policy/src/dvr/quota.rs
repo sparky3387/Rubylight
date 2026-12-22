@@ -83,10 +83,16 @@ pub fn plan(
         freed = freed.saturating_add(clip.bytes);
         evict.push(clip.id.clone());
     }
-    if let Some(free) = free_disk
+    while let Some(free) = free_disk
         && free.saturating_add(freed) < incoming.saturating_add(floor)
     {
-        return Err(Refusal::DiskFull);
+        let Some(clip) = oldest.next() else {
+            return Err(Refusal::DiskFull);
+        };
+        used = used.saturating_sub(clip.bytes);
+        freed = freed.saturating_add(clip.bytes);
+        evict.push(clip.id.clone());
     }
+    let _ = used;
     Ok(evict)
 }

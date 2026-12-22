@@ -213,7 +213,11 @@ public class AutoQuickSuspendTest {
             allowSuspendFinish.countDown();
             game.lifecycle.unregisterScreenStateReceiver();
             if (game.nativeMenuThread != null) game.nativeMenuThread.shutdownNow();
+            com.limelight.ui.ConnectingScreen pending = game.spinner;
             cleanupRecovery(game);
+            if (pending != null) {
+                assertFalse("a pending reconnect must release its artwork view", pending.dialog().isShowing());
+            }
         }
     }
 

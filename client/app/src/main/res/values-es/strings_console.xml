@@ -23,7 +23,7 @@
     <string name="console_host_no_library">Juegos aún sin cargar</string>
     <string name="console_empty_title">Todavía no hay PCs</string>
     <string name="console_empty_body">Vincula Nightjar con un PC para ver aquí sus juegos.</string>
-    <string name="console_empty_open_hosts">Abrir PCs</string>
+    <string name="console_empty_open_hosts">Ir a los PC</string>
     <string name="console_detail_profile">Ajustes de transmisión</string>
     <string name="console_detail_replaces">%1$s está en ejecución. Si juegas a este, se cerrará.</string>
     <string name="console_profile_values">%1$d × %2$d, %3$d FPS, %4$s Mbps</string>
@@ -60,15 +60,17 @@
     </plurals>
     <!-- tv-redesign-5 -->
     <string name="console_detail_installed">Instalado</string>
-    <string name="console_card_asleep">%1$s, PC en reposo</string>
     <string name="console_wake_and_play">Activar el PC y jugar</string>
     <string name="console_wake_waiting">Esperando a que %1$s se active…</string>
     <string name="console_wake_timeout">%1$s no se activó a tiempo. Comprueba que Wake-on-LAN está configurado e inténtalo de nuevo.</string>
     <string name="console_choose_pc">¿En qué PC quieres jugar?</string>
-    <string name="console_badge_asleep">PC en reposo</string>
     <string name="pc_status_online">En línea</string>
     <string name="pc_status_not_paired">Sin vincular</string>
     <string name="pc_action_wake">Activar</string>
-    <string name="console_filter_only_pc">Mostrar solo los juegos de este PC</string>
-    <string name="console_filter_all_pcs">Mostrar los juegos de todos los PCs</string>
+    <string name="console_filter_only_pc">Mostrar solo este PC en Inicio</string>
+    <string name="console_filter_all_pcs">Mostrar todos los PC en Inicio</string>
+    <string name="console_empty_wake_pc">Activar</string>
+    <string name="console_pc_off_body">Comprueba que el PC esté activo, conectado y con la app de streaming en ejecución.</string>
+    <string name="console_pc_off_title">PC inaccesible</string>
+    <string name="console_host_cached_games">Juegos guardados: %1$d</string>
 </resources>

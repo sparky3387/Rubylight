@@ -4,4 +4,5 @@
     <string name="add_pc_connecting">Connexion…</string>
     <string name="add_pc_service_unavailable">Impossible de lancer la détection des PC. Fermez cet écran et réessayez.</string>
     <string name="sheet_close">Fermer le menu</string>
+    <string name="add_pc_port_error">Utilisez un port entre 1 et 65535 ou omettez le port pour utiliser celui par défaut.</string>
 </resources>

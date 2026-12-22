@@ -172,6 +172,19 @@ impl GyroHistory {
     pub fn reading_at(&self, at_us: u64) -> Option<u16> {
         self.held_at(at_us).map(|i| self.samples[i].tag)
     }
+
+    /// A copy holding every sample needed to integrate or check activity from `t_us` onward,
+    /// including the reading held at `t_us` if any.
+    pub(super) fn since(&self, t_us: u64) -> Self {
+        let start = self.held_at(t_us).unwrap_or(0);
+        Self {
+            pad: self.pad,
+            axes: self.axes,
+            seq: self.seq,
+            samples: self.samples.range(start..).copied().collect(),
+            bias: self.bias,
+        }
+    }
 }
 
 /// Which motion packet axis turns the camera left and right: the request's, or for one that

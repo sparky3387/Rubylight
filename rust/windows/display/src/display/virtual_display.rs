@@ -2,15 +2,16 @@
 //! heartbeats.
 
 use super::modes::{
-    ModeOutcome, Timing, current_timing, format_timing, lists_rate, mode_outcome, offered_rates,
-    refresh_retry, supported_modes, timing_matches,
+    ModeOutcome, Timing, current_timing, format_timing, lists_rate, mode_outcome,
+    mode_outcome_exact, offered_rates, refresh_retry, supported_modes, timing_drifted,
+    timing_matches, timing_matches_exact,
 };
 use super::rubylight_vdd::{self, Control};
 use super::topology::{Route, activate_target, is_rubylight_monitor, is_virtual_monitor};
 use super::*;
 use butterpollo_media_policy::virtual_output::{DisplayProvider, Mode};
 #[cfg(test)]
-use driver::problem_text;
+use driver::problem_text_for;
 pub use driver::{
     RenderAdapter, RenderResolver, VirtualOptions, configured_render_adapter_with,
     ensure_virtual_display_available, virtual_display_available, virtual_display_installed,
@@ -19,9 +20,11 @@ pub use driver::{
 use driver::{apply_render_adapter, reresolve_render_adapter};
 pub use lease::joinable_mode;
 use lease::reshape;
-pub(super) use lease::{DisplayLease, SharedDisplay, display_lease, joined_monitor, raise_lease};
+pub(super) use lease::{
+    DisplayLease, SharedDisplay, display_lease, joined_monitor, raise_lease, retime_lease_exclusive,
+};
 #[cfg(test)]
-use lease::{Leases, join, joined_lease, lease, lease_or_join, take_name};
+use lease::{Leases, join, joined_lease, lease, lease_or_join, retime, take_name};
 use presence::{
     Heartbeat, cloned_with_physical, connected, heartbeat, lease_exists, listed, listed_by_path,
     not_active, retry_busy, still_duplicated, wait_for_monitor, wait_listed,
@@ -170,25 +173,7 @@ impl VirtualDisplay {
     }
     /// The display path the driver's create reply names.
     fn identity(&mut self, result: &[u8]) -> Result<(LUID, u32)> {
-        let reply = rubylight_vdisplay_proto::control::AddReply::decode(result)
-            .map_err(|e| anyhow::anyhow!("invalid display driver reply: {e}"))?;
-        let previous = self.registration;
-        self.registration = rubylight_vdd::register(rubylight_vdd::Owned {
-            session_id: self.id,
-            adapter: (reply.adapter_luid_low, reply.adapter_luid_high),
-            target: reply.target_id,
-            wudf_pid: reply.wudf_pid,
-            listed: None,
-            registration: 0, // Assigned by register after this successful ADD.
-        });
-        rubylight_vdd::unregister_registration(previous);
-        Ok((
-            LUID {
-                LowPart: reply.adapter_luid_low,
-                HighPart: reply.adapter_luid_high,
-            },
-            reply.target_id,
-        ))
+        identity_for(self.id, &mut self.registration, result)
     }
     fn resolve(&mut self, result: &[u8]) -> Result<()> {
         let (luid, target) = self.identity(result)?;
@@ -223,7 +208,7 @@ impl VirtualDisplay {
                 routes.extend(duplicated.iter().map(|m| (m.adapter, m.target)));
                 if duplicated.is_some() || connected(&routes) {
                     let since = *connected_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= Duration::from_secs(1) {
+                    if since.elapsed() >= Duration::from_millis(250) {
                         next_check = Instant::now() + Duration::from_secs(1);
                         match activate_target(&routes) {
                             Ok(Some(kept_timings)) => {
@@ -310,9 +295,16 @@ impl VirtualDisplay {
         let owned = self.hotplug_monitor()?.clone();
         let routes = self.routes()?;
         // Windows can list the display under another pair after switching it
-        // off and on: its device path stays, so that finds it.
-        let monitor = wait_for_monitor(
-            || Ok(listed_by_path(monitors()?, &owned.monitor_device_path)),
+        // off and on: its device path stays, so that finds it. Poll with
+        // `basic_monitors` (avoiding per-monitor HDR CCD queries every 10 ms)
+        // and query colour state once on the matched monitor.
+        let mut monitor = wait_for_monitor(
+            || {
+                Ok(listed_by_path(
+                    basic_monitors()?,
+                    &owned.monitor_device_path,
+                ))
+            },
             || {
                 // Windows can switch the owned target off during startup,
                 // before the stream starts feeding its lease.
@@ -334,6 +326,10 @@ impl VirtualDisplay {
             },
             Duration::from_secs(10),
         )?;
+        let color = color_state::query(monitor.adapter, monitor.target).unwrap_or_default();
+        monitor.hdr_supported = color.supported;
+        monitor.hdr_enabled = color.enabled;
+        monitor.hdr_requested = color.requested;
         if (monitor.adapter, monitor.target) != (owned.adapter, owned.target) {
             tracing::info!(
                 from_adapter = owned.adapter.LowPart,
@@ -383,6 +379,16 @@ impl VirtualDisplay {
     /// user is free to change displays without a stream overriding them.
     pub(super) fn finish_hotplug(&mut self, stage: &str) -> Result<()> {
         if self.startup_protection.is_some() {
+            // Refresh the owned display's name first: on a recovery retry it
+            // may be stale, and applying the mode under it could retime
+            // whatever display now bears that name. The stream's mode then
+            // goes on before the settle, so protection applies retain the
+            // owned path already at that mode instead of the timing Windows
+            // chose on arrival; what the settle still retimes is put back
+            // below.
+            self.refresh_name()?;
+            self.apply_mode(stage);
+            let before_settle = current_timing(&self.name).ok();
             let owned = self.hotplug_monitor()?.clone();
             let skip_settle = self.options.skip_hotplug_settle;
             let protection = self.startup_protection.as_mut().unwrap();
@@ -397,8 +403,16 @@ impl VirtualDisplay {
             }
             self.refresh_name()?;
             self.startup_protection = None;
+            // Re-apply only on a positive post-settle read that drifted: a
+            // failed read leaves the pre-settle apply standing instead of
+            // clobbering its outcome with an unknown-mode retry.
+            let after_settle = current_timing(&self.name).ok();
+            if after_settle.is_some() && timing_drifted(before_settle, after_settle) {
+                self.apply_mode(stage);
+            }
+        } else {
+            self.apply_mode(stage);
         }
-        self.apply_mode(stage);
         Ok(())
     }
     /// Set the stream's mode on the display. The driver offers it, but
@@ -409,17 +423,39 @@ impl VirtualDisplay {
     /// continues at the display's mode and its card reports the difference.
     /// Returns whether Windows shows the mode.
     pub(super) fn apply_mode(&self, stage: &str) -> bool {
+        self.apply_mode_with(stage, false)
+    }
+    /// Like [`Self::apply_mode`], but requires exact refresh matching (e.g. for
+    /// switching between fractional and integer rates or rolling back a retime).
+    pub(super) fn apply_mode_exact(&self, stage: &str) -> bool {
+        self.apply_mode_with(stage, true)
+    }
+    fn apply_mode_with(&self, stage: &str, exact: bool) -> bool {
         let (width, height, rate) = self.mode;
-        let result = Topology::set_mode_rate(
-            &self.name,
-            width,
-            height,
-            butterpollo_media_policy::framegen::Rate(rate),
-        );
+        let result = if exact {
+            Topology::set_mode_rate_exact(
+                &self.name,
+                width,
+                height,
+                butterpollo_media_policy::framegen::Rate(rate),
+            )
+        } else {
+            Topology::set_mode_rate(
+                &self.name,
+                width,
+                height,
+                butterpollo_media_policy::framegen::Rate(rate),
+            )
+        };
         let actual = current_timing(&self.name);
         let requested = format_timing(self.mode);
         let mut size_applied = true;
-        let applied = match mode_outcome(self.mode, actual.as_ref().ok().copied()) {
+        let outcome = if exact {
+            mode_outcome_exact(self.mode, actual.as_ref().ok().copied())
+        } else {
+            mode_outcome(self.mode, actual.as_ref().ok().copied())
+        };
+        let applied = match outcome {
             // Applied tolerates rational rates: log what Windows shows.
             ModeOutcome::Applied => {
                 tracing::info!(
@@ -447,7 +483,7 @@ impl VirtualDisplay {
                     !matches!(outcome, ModeOutcome::Kept((w, h, _)) if (w, h) == (width, height));
                 size_applied = !wrong_size;
                 let mut fell_back = false;
-                if let Some(fallback) = refresh_retry(self.mode, &outcome, &offered) {
+                if !exact && let Some(fallback) = refresh_retry(self.mode, &outcome, &offered) {
                     let retried = Topology::set_mode_rate(
                         &self.name,
                         width,
@@ -675,15 +711,15 @@ impl VirtualDisplay {
         let previous_offered = std::mem::replace(&mut self.offered, vec![recreated]);
         let previous_protection = self.startup_protection.replace(protection);
         let previous_route = self.driver_route;
-        let previous_registration = self.registration;
+        let previous_owned = rubylight_vdd::registered(self.registration);
         let previous_switched_on = self.switched_on;
         if let Err(error) = self.resolve(&response) {
             DisplayProvider::remove(&self.driver, self.id);
-            rubylight_vdd::unregister_registration(self.registration);
             self.offered = previous_offered;
             self.startup_protection = previous_protection;
             self.driver_route = previous_route;
-            self.registration = previous_registration;
+            self.registration =
+                rubylight_vdd::rollback_registration(self.registration, previous_owned);
             self.switched_on = previous_switched_on;
             return Err(error);
         }
@@ -715,6 +751,29 @@ impl Drop for VirtualDisplay {
     }
 }
 
+/// Decodes an `AddReply` from `result` and registers `session_id` in `rubylight_vdd`.
+fn identity_for(session_id: u64, registration: &mut u64, result: &[u8]) -> Result<(LUID, u32)> {
+    let reply = rubylight_vdisplay_proto::control::AddReply::decode(result)
+        .map_err(|e| anyhow::anyhow!("invalid display driver reply: {e}"))?;
+    let previous = *registration;
+    *registration = rubylight_vdd::register(rubylight_vdd::Owned {
+        session_id,
+        adapter: (reply.adapter_luid_low, reply.adapter_luid_high),
+        target: reply.target_id,
+        wudf_pid: reply.wudf_pid,
+        listed: None,
+        registration: 0, // Assigned by register after this successful ADD.
+    });
+    rubylight_vdd::unregister_registration(previous);
+    Ok((
+        LUID {
+            LowPart: reply.adapter_luid_low,
+            HighPart: reply.adapter_luid_high,
+        },
+        reply.target_id,
+    ))
+}
+
 /// Ensure a display created at a higher advertised refresh (`created.2`) also
 /// offers its applied mode (`mode`, e.g. a non-standard configured rate like
 /// 90 Hz / 75 Hz / 72 Hz / 144 Hz below `mode_list_mhz`) so Windows lists it
@@ -724,102 +783,22 @@ fn ensure_applied_mode_offered(display: &mut impl lease::SharedDisplay) -> bool 
     if display.offered().contains(&mode) {
         return true;
     }
-    if lists_rate(&display.listed_rates(), mode.2) {
+    // Only skip offering via whole-Hz GDI listing for integer rates: an integer
+    // 60/120 Hz mode must not satisfy 59.94/119.88 Hz, and a GDI floor (59 Hz)
+    // cannot distinguish exact fractional rates.
+    if mode.2.is_multiple_of(1000) && lists_rate(&display.listed_rates(), mode.2) {
         display.offered().push(mode);
         return true;
     }
     if !display.offer_mode() {
         return false;
     }
-    display.offered().push(mode);
+    lease::record_offered(display, mode);
     wait_listed(
         || lists_rate(&display.listed_rates(), mode.2),
         MODE_LIST_WAIT,
     )
     .is_some()
-}
-
-#[cfg(test)]
-mod offered_mode_tests {
-    use super::*;
-    use std::cell::{Cell, RefCell};
-
-    struct MockDisplay {
-        created: Timing,
-        mode: Timing,
-        offered: Vec<Timing>,
-        listed: RefCell<Vec<u32>>,
-        offers: Cell<u32>,
-    }
-
-    impl lease::SharedDisplay for MockDisplay {
-        fn modes(&self) -> (Timing, Timing) {
-            (self.created, self.mode)
-        }
-        fn set_mode(&mut self, mode: Timing) {
-            self.mode = mode;
-        }
-        fn offer_mode(&self) -> bool {
-            self.offers.set(self.offers.get() + 1);
-            self.listed.borrow_mut().push(self.mode.2 / 1000);
-            true
-        }
-        fn offered(&mut self) -> &mut Vec<Timing> {
-            &mut self.offered
-        }
-        fn listed_rates(&self) -> Vec<u32> {
-            self.listed.borrow().clone()
-        }
-        fn apply(&self, _stage: &str) -> bool {
-            true
-        }
-        fn applied_size(&self) -> Option<(u32, u32)> {
-            Some((self.mode.0, self.mode.1))
-        }
-        fn switch_on(&mut self) -> Result<Monitor> {
-            unreachable!()
-        }
-    }
-
-    #[test]
-    fn non_standard_applied_rate_below_advertised_rate_is_offered() {
-        // Configured 90 Hz on a 20:9 client whose stream rate advertised 120 Hz:
-        // Windows initially lists only [60, 120], so 90 Hz must be offered explicitly.
-        let mut display = MockDisplay {
-            created: (2400, 1080, 120_000),
-            mode: (2400, 1080, 90_000),
-            offered: vec![(2400, 1080, 120_000)],
-            listed: RefCell::new(vec![60, 120]),
-            offers: Cell::new(0),
-        };
-        assert!(ensure_applied_mode_offered(&mut display));
-        assert_eq!(display.offers.get(), 1);
-        assert!(display.offered.contains(&(2400, 1080, 90_000)));
-        assert!(display.listed.borrow().contains(&90));
-
-        // Standard rate already listed (60 Hz below 120 Hz): no extra offer IOCTL.
-        let mut standard = MockDisplay {
-            created: (2400, 1080, 120_000),
-            mode: (2400, 1080, 60_000),
-            offered: vec![(2400, 1080, 120_000)],
-            listed: RefCell::new(vec![60, 120]),
-            offers: Cell::new(0),
-        };
-        assert!(ensure_applied_mode_offered(&mut standard));
-        assert_eq!(standard.offers.get(), 0);
-        assert!(standard.offered.contains(&(2400, 1080, 60_000)));
-
-        // Applied rate equals advertised rate: already in `offered`, no-op.
-        let mut matching = MockDisplay {
-            created: (2400, 1080, 120_000),
-            mode: (2400, 1080, 120_000),
-            offered: vec![(2400, 1080, 120_000)],
-            listed: RefCell::new(vec![60, 120]),
-            offers: Cell::new(0),
-        };
-        assert!(ensure_applied_mode_offered(&mut matching));
-        assert_eq!(matching.offers.get(), 0);
-    }
 }
 
 #[cfg(test)]

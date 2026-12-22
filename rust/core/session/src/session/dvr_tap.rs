@@ -119,13 +119,17 @@ impl DvrTap {
     }
 
     /// Sends `item` without waiting; a full channel drops it and counts the drop, a closed one
-    /// (the worker ended) disarms the tap.
+    /// (the worker ended) disarms the tap. Any dropped video payload buffer is returned so
+    /// callers can hand it back to an encoder buffer pool instead of freeing it on the hot path.
     ///
     /// Video items receive a monotonic `seq` before `try_send` so the worker observes channel
     /// overflows in-band at the exact dropped-unit boundary.
-    pub fn send(&self, mut item: TapItem) {
+    pub fn send(&self, mut item: TapItem) -> Option<Vec<u8>> {
         let Some(sender) = self.sender.get() else {
-            return;
+            return match item {
+                TapItem::Video { bytes, .. } => Some(bytes),
+                _ => None,
+            };
         };
         let is_video = if let TapItem::Video { seq, .. } = &mut item {
             *seq = self.next_video_seq.fetch_add(1, Ordering::Relaxed);
@@ -134,37 +138,55 @@ impl DvrTap {
             false
         };
         match sender.try_send(item) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
+            Ok(()) => None,
+            Err(TrySendError::Full(unsent)) => {
                 if is_video {
                     self.video_drops.fetch_add(1, Ordering::Release);
                 }
                 self.drops.fetch_add(1, Ordering::Relaxed);
+                match unsent {
+                    TapItem::Video { bytes, .. } => Some(bytes),
+                    _ => None,
+                }
             }
-            Err(TrySendError::Disconnected(_)) => self.disarm(),
+            Err(TrySendError::Disconnected(unsent)) => {
+                self.disarm();
+                match unsent {
+                    TapItem::Video { bytes, .. } => Some(bytes),
+                    _ => None,
+                }
+            }
         }
     }
 
-    /// Sends one encoded picture (or slice) while armed.
+    /// Sends one encoded picture (or slice) while armed, returning `Some(bytes)` if disarmed or dropped.
     #[inline]
-    pub fn video(&self, bytes: Vec<u8>, unit: TapUnit, idr: bool, at: Instant, hdr: bool) {
-        if self.is_armed() {
-            self.send(TapItem::Video {
-                seq: 0,
-                bytes,
-                unit,
-                idr,
-                at,
-                hdr,
-            });
+    pub fn video(
+        &self,
+        bytes: Vec<u8>,
+        unit: TapUnit,
+        idr: bool,
+        at: Instant,
+        hdr: bool,
+    ) -> Option<Vec<u8>> {
+        if !self.is_armed() {
+            return Some(bytes);
         }
+        self.send(TapItem::Video {
+            seq: 0,
+            bytes,
+            unit,
+            idr,
+            at,
+            hdr,
+        })
     }
 
     /// Copies one Opus packet while armed.
     #[inline]
     pub fn audio(&self, packet: &[u8], at: Instant, position: u64, interleaved: usize) {
         if self.is_armed() {
-            self.send(TapItem::Audio {
+            let _ = self.send(TapItem::Audio {
                 bytes: packet.to_vec(),
                 at,
                 position,
@@ -373,5 +395,41 @@ mod tests {
         assert!(tap.take_keyframe());
         assert!(!tap.keyframe_pending());
         assert!(!tap.take_keyframe());
+    }
+
+    #[test]
+    fn video_returns_unsent_buffer_when_disarmed_full_or_disconnected() {
+        let tap = DvrTap::default();
+        let now = Instant::now();
+
+        let disarmed = vec![1u8; 64];
+        let ptr_disarmed = disarmed.as_ptr();
+        let returned = tap
+            .video(disarmed, TapUnit::Whole, true, now, false)
+            .unwrap();
+        assert_eq!(returned.as_ptr(), ptr_disarmed);
+
+        let receiver = tap.arm().unwrap();
+        for i in 0..CAPACITY {
+            assert!(
+                tap.video(vec![i as u8; 16], TapUnit::Whole, i == 0, now, false)
+                    .is_none()
+            );
+        }
+        let full_buf = vec![0xEE; 128];
+        let ptr_full = full_buf.as_ptr();
+        let returned_full = tap
+            .video(full_buf, TapUnit::Whole, false, now, false)
+            .unwrap();
+        assert_eq!(returned_full.as_ptr(), ptr_full);
+
+        drop(receiver);
+        let closed_buf = vec![0xFF; 128];
+        let ptr_closed = closed_buf.as_ptr();
+        let returned_closed = tap
+            .video(closed_buf, TapUnit::Whole, false, now, false)
+            .unwrap();
+        assert_eq!(returned_closed.as_ptr(), ptr_closed);
+        assert!(!tap.is_armed());
     }
 }

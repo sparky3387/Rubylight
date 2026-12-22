@@ -23,7 +23,7 @@
     <string name="console_host_no_library">Spiele noch nicht geladen</string>
     <string name="console_empty_title">Noch keine PCs</string>
     <string name="console_empty_body">Koppel Nightjar mit einem PC, um hier seine Spiele zu sehen.</string>
-    <string name="console_empty_open_hosts">PCs öffnen</string>
+    <string name="console_empty_open_hosts">Zu den PCs</string>
     <string name="console_detail_profile">Stream-Einstellungen</string>
     <string name="console_detail_replaces">%1$s läuft. Wenn du dieses Spiel startest, wird es beendet.</string>
     <string name="console_profile_values">%1$d × %2$d, %3$d FPS, %4$s Mbps</string>
@@ -57,15 +57,17 @@
     </plurals>
     <!-- tv-redesign-5 -->
     <string name="console_detail_installed">Installiert</string>
-    <string name="console_card_asleep">%1$s, PC im Ruhezustand</string>
     <string name="console_wake_and_play">PC aufwecken und spielen</string>
     <string name="console_wake_waiting">Warte darauf, dass %1$s aufwacht…</string>
     <string name="console_wake_timeout">%1$s ist nicht rechtzeitig aufgewacht. Prüfe, ob Wake-on-LAN eingerichtet ist, und versuche es erneut.</string>
     <string name="console_choose_pc">Auf welchem PC spielen?</string>
-    <string name="console_badge_asleep">PC im Ruhezustand</string>
     <string name="pc_status_online">Online</string>
     <string name="pc_status_not_paired">Nicht gekoppelt</string>
     <string name="pc_action_wake">Aufwecken</string>
-    <string name="console_filter_only_pc">Nur Spiele dieses PCs anzeigen</string>
-    <string name="console_filter_all_pcs">Spiele aller PCs anzeigen</string>
+    <string name="console_filter_only_pc">Unter „Start“ nur diesen PC zeigen</string>
+    <string name="console_filter_all_pcs">Unter „Start“ alle PCs zeigen</string>
+    <string name="console_empty_wake_pc">Aufwecken</string>
+    <string name="console_pc_off_body">Prüfe, ob der PC wach und verbunden ist und die Streaming-App läuft.</string>
+    <string name="console_pc_off_title">PC nicht erreichbar</string>
+    <string name="console_host_cached_games">Gespeicherte Spiele: %1$d</string>
 </resources>

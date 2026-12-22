@@ -4,45 +4,180 @@
 use super::*;
 
 #[test]
-fn cbr_keeps_target_and_max_bitrate_matched_on_bitrate_changes() -> Result<()> {
+fn vbr_sets_its_peak_and_quality_keeps_them_on_bitrate_changes_and_falls_back_loudly() -> Result<()>
+{
     reset();
     let stream = Negotiated {
         codec: 2,
         ..Default::default()
     };
-    let mut encoder = session_with(&stream, ApiVersion(13, 0), "")?;
+    let mut encoder = session_with(
+        &stream,
+        ApiVersion(13, 0),
+        "nvenc_rate_control = vbr\nnvenc_target_quality = 40\nnvenc_peak_bitrate_ratio = 1.25\n",
+    )?;
+    let (_, config) = initialized();
+    assert_eq!(
+        config.rcParams.rateControlMode,
+        _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR
+    );
+    assert_eq!(config.rcParams.averageBitRate, 20_000_000);
+    assert_eq!(config.rcParams.maxBitRate, 25_000_000);
+    assert_eq!(config.rcParams.targetQuality, 40);
+    assert_eq!(config.rcParams.targetQualityLSB, 0);
+    encoder.bitrate(40000)?;
+    state(|d| {
+        let (_, config) = d.reconfigured.as_ref().unwrap();
+        assert_eq!(config.rcParams.averageBitRate, 40_000_000);
+        assert_eq!(config.rcParams.maxBitRate, 50_000_000);
+        assert_eq!(config.rcParams.targetQuality, 40);
+        assert_eq!(config.rcParams.targetQualityLSB, 0);
+        assert_eq!(
+            config.rcParams.rateControlMode,
+            _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR
+        );
+    });
+    drop(encoder);
+    // A GPU without VBR encodes CBR, with a warning in the log.
+    reset();
+    state(|d| d.rate_modes = Some(_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR as i32));
+    let mut encoder = session_with(&stream, ApiVersion(13, 0), "nvenc_rate_control = vbr\n")?;
     assert_eq!(encoder.rate_control, RateControl::Cbr);
     let (_, config) = initialized();
     assert_eq!(
         config.rcParams.rateControlMode,
         _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR
     );
-    assert_eq!(config.rcParams.averageBitRate, 20_000_000);
-    assert_eq!(config.rcParams.maxBitRate, 20_000_000);
+    assert_eq!(config.rcParams.maxBitRate, config.rcParams.averageBitRate);
+    assert_eq!(config.rcParams.targetQuality, 0);
+    assert_eq!(config.rcParams.targetQualityLSB, 0);
     encoder.bitrate(40000)?;
     state(|d| {
-        let (_, config) = d.reconfigured.as_ref().unwrap();
-        assert_eq!(config.rcParams.averageBitRate, 40_000_000);
-        assert_eq!(config.rcParams.maxBitRate, 40_000_000);
+        let rc = d.reconfigured.as_ref().unwrap().1.rcParams;
+        assert_eq!(
+            rc.rateControlMode,
+            _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR
+        );
+        assert_eq!(rc.averageBitRate, 40_000_000);
+        assert_eq!(rc.maxBitRate, rc.averageBitRate);
     });
     drop(encoder);
     assert_clean();
     Ok(())
 }
+
+#[test]
+fn minimum_qp_is_per_codec_and_zero_leaves_the_floor_disabled() -> Result<()> {
+    for (codec, qp) in [(0, 17), (1, 29), (2, 75)] {
+        let stream = Negotiated {
+            codec,
+            ..Default::default()
+        };
+        for enabled in [false, true] {
+            reset();
+            let text = if enabled {
+                "nvenc_min_qp_h264=17\nnvenc_min_qp_hevc=29\nnvenc_min_qp_av1=75"
+            } else {
+                "nvenc_min_qp_h264=0\nnvenc_min_qp_hevc=0\nnvenc_min_qp_av1=0"
+            };
+            let encoder = session_with(&stream, ApiVersion(13, 0), text)?;
+            let rc = initialized().1.rcParams;
+            assert_eq!(rc.enableMinQP(), u32::from(enabled));
+            if enabled {
+                let min = rc.minQP;
+                assert_eq!([min.qpIntra, min.qpInterP, min.qpInterB], [qp; 3]);
+            }
+            drop(encoder);
+            assert_clean();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn h264_uses_cabac_unless_cavlc_is_selected() -> Result<()> {
+    for (cavlc, expected) in [
+        (
+            false,
+            _NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_CABAC,
+        ),
+        (
+            true,
+            _NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC,
+        ),
+    ] {
+        reset();
+        let encoder = session_with(
+            &Negotiated {
+                codec: 0,
+                ..Default::default()
+            },
+            ApiVersion(13, 0),
+            &format!("nvenc_h264_cavlc = {cavlc}"),
+        )?;
+        // SAFETY: The session was initialized with the H.264 codec GUID.
+        let h264 = unsafe { initialized().1.encodeCodecConfig.h264Config };
+        assert_eq!(h264.entropyCodingMode, expected);
+        drop(encoder);
+        assert_clean();
+    }
+    Ok(())
+}
+
+#[test]
+fn filler_only_pads_constant_bitrate_streams() -> Result<()> {
+    for codec in 0..=2 {
+        for (mode, expected) in [("cbr", 1), ("vbr", 0)] {
+            reset();
+            let stream = Negotiated {
+                codec,
+                ..Default::default()
+            };
+            let encoder = session_with(
+                &stream,
+                ApiVersion(13, 0),
+                &format!("nvenc_rate_control = {mode}\nnvenc_insert_filler_data = true\n"),
+            )?;
+            let config = initialized().1.encodeCodecConfig;
+            // SAFETY: Read the union member selected for this codec.
+            let padding = unsafe {
+                match codec {
+                    0 => config.h264Config.enableFillerDataInsertion(),
+                    1 => config.hevcConfig.enableFillerDataInsertion(),
+                    _ => config.av1Config.enableBitstreamPadding(),
+                }
+            };
+            assert_eq!(padding, expected, "codec {codec}, {mode}");
+            drop(encoder);
+            assert_clean();
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn spatial_aq_is_on_by_default_and_the_default_preset_stays_p1() -> Result<()> {
     reset();
     let encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
     let (parameters, config) = initialized();
     assert_eq!(config.rcParams.enableAQ(), 1);
+    assert_eq!(config.rcParams.enableTemporalAQ(), 0);
     assert!(same_preset(parameters.presetGUID, 1));
     assert_eq!(encoder.budget.unwrap().effective, 1);
+    drop(encoder);
+    reset();
+    let encoder = session_with(
+        &Negotiated::default(),
+        ApiVersion(13, 0),
+        "nvenc_spatial_aq = false\n",
+    )?;
+    assert_eq!(initialized().1.rcParams.enableAQ(), 0);
     drop(encoder);
     assert_clean();
     Ok(())
 }
 #[test]
-fn the_frame_budget_guard_lowers_a_slow_preset_on_one_engine_and_splits_on_two() -> Result<()> {
+fn the_frame_budget_guard_lowers_a_slow_preset_unless_split_keeps_up() -> Result<()> {
     let uhd = Negotiated {
         codec: 1,
         width: 3840,
@@ -55,17 +190,27 @@ fn the_frame_budget_guard_lowers_a_slow_preset_on_one_engine_and_splits_on_two()
     assert!(same_preset(initialized().0.presetGUID, 1));
     assert_eq!(encoder.budget.unwrap().configured, 4);
     drop(encoder);
-    // Two engines that split encoding may use leave P4 in budget.
+    // Two engines that split encoding may use leave P4 in budget, unless
+    // split encoding is off.
     reset();
     state(|d| d.engines = 2);
     let encoder = session_with(&uhd, ApiVersion(13, 0), "nvenc_preset = 4\n")?;
     assert!(same_preset(initialized().0.presetGUID, 4));
     drop(encoder);
+    reset();
+    state(|d| d.engines = 2);
+    let encoder = session_with(
+        &uhd,
+        ApiVersion(13, 0),
+        "nvenc_preset = 4\nnvenc_split_encode = disabled\n",
+    )?;
+    assert!(same_preset(initialized().0.presetGUID, 1));
+    drop(encoder);
     assert_clean();
     Ok(())
 }
 #[test]
-fn auto_forces_split_for_a_wide_high_rate_mode() -> Result<()> {
+fn auto_forces_split_for_a_wide_high_rate_mode_but_driver_decides_does_not() -> Result<()> {
     let wide = Negotiated {
         codec: 1,
         width: 3440,
@@ -82,11 +227,24 @@ fn auto_forces_split_for_a_wide_high_rate_mode() -> Result<()> {
     assert!(encoder.budget.unwrap().split);
     assert_eq!(initialized().0.splitEncodeMode(), 1);
     drop(encoder);
+    reset();
+    state(|d| d.engines = 2);
+    let encoder = session_with(
+        &wide,
+        ApiVersion(13, 0),
+        "nvenc_preset = 4\nnvenc_split_encode = driver_decides\n",
+    )?;
+    // The escape hatch keeps NVIDIA's implicit split only, which 1440p does
+    // not reach; the guard falls to P1.
+    assert_eq!(encoder.budget.unwrap().effective, 1);
+    assert!(!encoder.budget.unwrap().split);
+    assert_eq!(initialized().0.splitEncodeMode(), 0);
+    drop(encoder);
     assert_clean();
     Ok(())
 }
 #[test]
-fn split_mode_and_slice_mode_follow_the_preset_and_slices() -> Result<()> {
+fn split_strips_and_the_slice_mode_follow_the_settings() -> Result<()> {
     let hevc = Negotiated {
         codec: 1,
         ..Default::default()
@@ -97,11 +255,21 @@ fn split_mode_and_slice_mode_follow_the_preset_and_slices() -> Result<()> {
         (hevc.sliceMode, hevc.sliceModeData)
     };
     reset();
-    let encoder = session_with(&hevc, ApiVersion(13, 0), "stream_preset = lowest_latency\n")?;
+    let encoder = session_with(
+        &hevc,
+        ApiVersion(13, 0),
+        "nvenc_split_encode = two_strips\n",
+    )?;
     let (parameters, config) = initialized();
-    assert_eq!(parameters.splitEncodeMode(), 1);
+    assert_eq!(parameters.splitEncodeMode(), 2);
     // One slice and split encoding allowed: no fixed slice mode.
     assert_eq!(slice_mode(&config), (0, 0));
+    drop(encoder);
+    reset();
+    let encoder = session_with(&hevc, ApiVersion(13, 0), "nvenc_split_encode = disabled\n")?;
+    let (parameters, config) = initialized();
+    assert_eq!(parameters.splitEncodeMode(), SPLIT_DISABLED);
+    assert_eq!(slice_mode(&config), (3, 1));
     drop(encoder);
     reset();
     let sliced = Negotiated {

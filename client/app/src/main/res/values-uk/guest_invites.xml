@@ -13,13 +13,12 @@
     <string name="invite_connecting_hint">Це може тривати до хвилини.</string>
     <string name="invite_accepted_title">Запрошення прийнято</string>
     <string name="invite_accepted">%1$s тепер у вашому списку. Приєднуйтеся до гри, у яку там хтось грає; вас впустять.</string>
-    <string name="invite_make_failed">Не вдалося створити запрошення: %1$s</string>
     <string name="invite_title">Запросити друга через інтернет</string>
-    <string name="invite_making">Створення запрошення…</string>
     <string name="invite_made">Надішліть запрошення одній людині. Воно один раз під’єднає її Nightjar як гостя й діє добу.</string>
     <string name="invite_copy">Копіювати запрошення</string>
     <string name="invite_copied">Запрошення скопійовано</string>
     <string name="invite_share_text">Приєднуйся до моєї гри в Nightjar: відкрий це посилання в Nightjar або скопіюй його й встав у «Додати ПК».\n%1$s</string>
     <string name="invite_share">Поділитися запрошенням</string>
     <string name="invite_this_pc">ПК</string>
+    <string name="invite_make_failed_generic">Не вдалося створити запрошення. Перевірте, що ПК увімкнено й у мережі, а потім спробуйте ще раз.</string>
 </resources>

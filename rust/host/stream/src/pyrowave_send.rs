@@ -65,6 +65,7 @@ impl SentBlock {
 struct Prepared {
     blocks: Vec<SentBlock>,
     peer: SocketAddr,
+    packet_size: usize,
     claimed: Instant,
     processing: u64,
     latency: u64,
@@ -98,6 +99,8 @@ struct Ready {
     /// A block of the frame in hand failed: the sender sends no more of it
     /// and does not count it as sent.
     abandoned: bool,
+    /// Set by `wake_transport` when keep-awake toggles mid-stream.
+    wake_idle: bool,
 }
 impl Ready {
     /// Nothing is queued or sending: a frame's first block would leave at once.
@@ -138,7 +141,7 @@ impl DroppedFrames {
         match result {
             Ok(packets) => Some(packets),
             Err(error) => {
-                warnings.event("pyrowave_frame", format!("PyroWave frame dropped ({error:#}); the client may hold the previous picture. Lower bitrate or resolution to stay within Moonlight's packet limit, or use HEVC/AV1."), butterpollo_session::session::EVENT_PERIOD);
+                warnings.event("pyrowave_frame", "PyroWave frame dropped; the client may hold the previous picture. Lower bitrate or resolution to stay within Moonlight's packet limit, or use HEVC/AV1.", butterpollo_session::session::EVENT_PERIOD);
                 self.unreported += 1;
                 if self
                     .reported
@@ -154,32 +157,39 @@ impl DroppedFrames {
     }
 }
 /// Wire rate to send a frame of `packets` within one frame period.
+/// `wire_overhead` is the peer's tunnel-aware overhead
+/// ([`crate::video_send::peer_wire_overhead`]), sealing included.
 fn demand_bps(
     packets: usize,
     packet_size: usize,
     encrypted: bool,
-    ipv6: bool,
+    wire_overhead: usize,
     fps_millihz: u32,
 ) -> u64 {
     let packet_bytes = packet_size + 16 + if encrypted { 32 } else { 0 };
-    let wire_bytes =
-        packets * (packet_bytes + butterpollo_media_policy::network_pacing::overhead(ipv6));
+    let wire_bytes = packets * (packet_bytes + wire_overhead);
     (wire_bytes as u64).saturating_mul(u64::from(fps_millihz)) / 1000 * 8
 }
 /// Calibration and live traffic share the same one-millisecond wire batches.
-fn batch_limit(bps: u64, packet: usize, ipv6: bool) -> usize {
-    butterpollo_media_policy::network_pacing::pyrowave_batch_limit(bps, packet, ipv6)
+fn batch_limit(bps: u64, packet: usize, wire_overhead: usize) -> usize {
+    butterpollo_media_policy::network_pacing::pyrowave_batch_limit_with_overhead(
+        bps,
+        packet,
+        wire_overhead,
+    )
 }
 struct Slot {
     pending: Mutex<Option<Frame>>,
     changed: Condvar,
     ready: Mutex<Ready>,
     ready_changed: Condvar,
+    ready_signal: Signal,
     /// Sent slabs, for the packetizer to fill again without per-packet allocation.
     pool: SlabPool,
     error: Mutex<Option<String>>,
     stop: AtomicBool,
     stop_signal: Signal,
+    idle_wait: Duration,
 }
 impl Slot {
     /// Hand an idle sender each block of a frame as it is built; `first`
@@ -224,14 +234,26 @@ impl Slot {
                 },
             }
             drop(ready);
+            let _ = self.ready_signal.set();
             self.ready_changed.notify_one();
             if !complete {
                 return false;
             }
         }
         self.ready.lock().unwrap().open = false;
+        let _ = self.ready_signal.set();
         self.ready_changed.notify_one();
         true
+    }
+
+    fn wake_transport(&self) {
+        let mut ready = self
+            .ready
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ready.wake_idle = true;
+        let _ = self.ready_signal.set();
+        self.ready_changed.notify_one();
     }
 }
 pub struct Sender {
@@ -249,28 +271,60 @@ impl Sender {
         start: Instant,
         stamper: Option<butterpollo_win_graphics::present_timing::Stamper>,
     ) -> Result<Self> {
-        let mut sender = Self::packetizer(
+        Self::new_with_idle_wait(socket, session, config, host, start, stamper, IDLE_WAIT)
+    }
+
+    fn new_with_idle_wait(
+        socket: Arc<ReplySocket>,
+        session: Arc<Session>,
+        config: Config,
+        host: Shared,
+        start: Instant,
+        stamper: Option<butterpollo_win_graphics::present_timing::Stamper>,
+        idle_wait: Duration,
+    ) -> Result<Self> {
+        let mut sender = Self::packetizer_with_idle_wait(
             session.clone(),
             config.clone(),
             host.clone(),
             start,
             stamper,
+            idle_wait,
         )?;
         let shared = sender.slot.clone();
+        let weak_slot = Arc::downgrade(&shared);
+        session.set_keepawake_wake(Some(Arc::new(move || {
+            if let Some(slot) = weak_slot.upgrade() {
+                slot.wake_transport();
+            }
+        })));
+        let clear_session = session.clone();
         sender.transport = Some(thread::Builder::new().name("pyrowave-send".into()).spawn(
             move || {
+                struct ClearWake(Arc<Session>);
+                impl Drop for ClearWake {
+                    fn drop(&mut self) {
+                        self.0.set_keepawake_wake(None);
+                    }
+                }
+                let _clear_wake = ClearWake(clear_session);
                 let result = transport::run(&shared, socket, session, config, host, start);
                 if let Err(error) = result {
                     *shared.error.lock().unwrap() = Some(format!("{error:#}"));
                 }
                 shared.stop.store(true, Ordering::Release);
                 let _ = shared.stop_signal.set();
-                shared.changed.notify_all();
+                let _ = shared.ready_signal.set();
+                {
+                    let _pending = shared.pending.lock().unwrap();
+                    shared.changed.notify_all();
+                }
             },
         )?);
         Ok(sender)
     }
 
+    #[cfg(test)]
     fn packetizer(
         session: Arc<Session>,
         config: Config,
@@ -278,15 +332,28 @@ impl Sender {
         start: Instant,
         stamper: Option<butterpollo_win_graphics::present_timing::Stamper>,
     ) -> Result<Self> {
+        Self::packetizer_with_idle_wait(session, config, host, start, stamper, IDLE_WAIT)
+    }
+
+    fn packetizer_with_idle_wait(
+        session: Arc<Session>,
+        config: Config,
+        host: Shared,
+        start: Instant,
+        stamper: Option<butterpollo_win_graphics::present_timing::Stamper>,
+        idle_wait: Duration,
+    ) -> Result<Self> {
         let slot = Arc::new(Slot {
             pending: Mutex::new(None),
             changed: Condvar::new(),
             ready: Mutex::new(Ready::default()),
             ready_changed: Condvar::new(),
+            ready_signal: Signal::new()?,
             pool: SlabPool::default(),
             error: Mutex::new(None),
             stop: AtomicBool::new(false),
             stop_signal: Signal::new()?,
+            idle_wait,
         });
         let shared = slot.clone();
         let current = session.clone();
@@ -297,7 +364,14 @@ impl Sender {
             let _priority = butterpollo_win_graphics::capture::Priority::input();
             let mut packetizer = VideoPacketizer {
                 sequence: 0, iv_counter: 0, frame: 1,
-                packet_size: current.config.packet_size, fec_percent: 0,
+                // A tunnelled peer rides a punched path with no PMTU
+                // discovery: cap so the outer packet fits (see
+                // `video_send::mtu::tunnel_capped_packet_size`).
+                packet_size: crate::video_send::tunnel_capped_packet_size(
+                    current.config.packet_size,
+                    current.config.encryption & 2 != 0,
+                    current.launch.peer,
+                ), fec_percent: 0,
                 min_fec: current.config.min_fec,
                 key: (current.config.encryption & 2 != 0).then_some(current.launch.key),
             };
@@ -314,8 +388,22 @@ impl Sender {
             'frames: while !shared.stop.load(Ordering::Acquire) && !current.stopping() && !host.stop.load(Ordering::Acquire) {
                 let frame = {
                     let mut pending = shared.pending.lock().unwrap();
-                    if pending.is_none() {
-                        pending = shared.changed.wait_timeout(pending, IDLE_WAIT).unwrap().0;
+                    if pending.is_none()
+                        && !shared.stop.load(Ordering::Acquire)
+                        && !current.stopping()
+                        && !host.stop.load(Ordering::Acquire)
+                    {
+                        pending = shared
+                            .changed
+                            .wait_timeout(pending, shared.idle_wait)
+                            .unwrap()
+                            .0;
+                    }
+                    if shared.stop.load(Ordering::Acquire)
+                        || current.stopping()
+                        || host.stop.load(Ordering::Acquire)
+                    {
+                        break 'frames;
                     }
                     pending.take()
                 };
@@ -370,6 +458,7 @@ impl Sender {
                         percentage: gf16_pct.min(100),
                         minimum: current.config.min_fec,
                     };
+                    let packet_size = packetizer.packet_size;
                     let prepared = match frame.payload() {
                         Ok(payload) => packetizer.gf16_blocks_slab_pooled_with_options(
                             payload,
@@ -385,8 +474,8 @@ impl Sender {
                     };
                     let Some((packets, blocks)) = dropped.prepared(prepared, wire_len, now, &current.launch.warnings) else { continue };
                     let blocks = blocks.map(|item| item.map(|slab| SentBlock { slab }));
-                    let demand = demand_bps(packets, current.config.packet_size, current.config.encryption & 2 != 0, peer.ip().to_canonical().is_ipv6(), current.config.fps_millihz());
-                    let details = |blocks, streamed| Prepared { blocks, peer, claimed, processing, latency: micros(latency),
+                    let demand = demand_bps(packets, packet_size, current.config.encryption & 2 != 0, crate::video_send::peer_wire_overhead(crate::video_send::peer_is_ipv6(peer.ip()), peer), current.config.fps_millihz());
+                    let details = |blocks, streamed| Prepared { blocks, peer, packet_size, claimed, processing, latency: micros(latency),
                         age: micros(claimed.saturating_duration_since(captured)), wire_frame, demand, kbps,
                         claim, polled, packetized, prepared: Instant::now(), timestamp, streamed };
                     if early_blocks && shared.ready.lock().unwrap().idle() {
@@ -405,14 +494,16 @@ impl Sender {
                     if shared.ready.lock().unwrap().replace(details(ready, false), &shared.pool) {
                         current.stats.frames_replaced.fetch_add(1, Ordering::Relaxed);
                     }
+                    let _ = shared.ready_signal.set();
                     shared.ready_changed.notify_one();
                     continue;
                 }
                 // The framed picture is copied from the codec's output straight into contiguous slabs.
+                let packet_size = packetizer.packet_size;
                 let prepared = match frame.payload() {
                     Ok(payload) => packetizer.pyrowave_blocks_slab_pooled_with_options(payload, timestamp, processing, PyrowaveFec {
                         records: current.config.pyrowave_records, critical_percentage, detail_percentage,
-                        wire_budget, ipv6: peer.ip().to_canonical().is_ipv6(),
+                        wire_budget, ipv6: crate::video_send::peer_is_ipv6(peer.ip()),
                     }, Some(&shared.pool), options),
                     Err(error) => Err(error),
                 };
@@ -422,8 +513,8 @@ impl Sender {
                     fec_reported = Some(Instant::now());
                     current.launch.warnings.event("pyrowave_fec_frame", "PyroWave error correction was reduced or omitted because the frame and its parity cannot fit the supported wire blocks. Recovery protection is reduced; lower bitrate/resolution or use HEVC/AV1 on a lossy link.", butterpollo_session::session::EVENT_PERIOD);
                 }
-                let demand = demand_bps(packets, current.config.packet_size, current.config.encryption & 2 != 0, peer.ip().to_canonical().is_ipv6(), current.config.fps_millihz());
-                let details = |blocks, streamed| Prepared { blocks, peer, claimed, processing, latency: micros(latency),
+                let demand = demand_bps(packets, packet_size, current.config.encryption & 2 != 0, crate::video_send::peer_wire_overhead(crate::video_send::peer_is_ipv6(peer.ip()), peer), current.config.fps_millihz());
+                let details = |blocks, streamed| Prepared { blocks, peer, packet_size, claimed, processing, latency: micros(latency),
                     age: micros(claimed.saturating_duration_since(captured)), wire_frame, demand, kbps,
                     claim, polled, packetized, prepared: Instant::now(), timestamp, streamed };
                 // An idle sender takes each block as it is built (6772d4019: the first of a
@@ -445,12 +536,20 @@ impl Sender {
                 if shared.ready.lock().unwrap().replace(details(ready, false), &shared.pool) {
                     current.stats.frames_replaced.fetch_add(1, Ordering::Relaxed);
                 }
+                let _ = shared.ready_signal.set();
                 shared.ready_changed.notify_one();
             }
             shared.stop.store(true, Ordering::Release);
             let _ = shared.stop_signal.set();
-            shared.changed.notify_all();
-            shared.ready_changed.notify_all();
+            let _ = shared.ready_signal.set();
+            {
+                let _pending = shared.pending.lock().unwrap();
+                shared.changed.notify_all();
+            }
+            {
+                let _ready = shared.ready.lock().unwrap();
+                shared.ready_changed.notify_all();
+            }
         })?;
         Ok(Self {
             slot,
@@ -479,7 +578,7 @@ impl Sender {
         for frame in frames {
             let latency = frame.latency.unwrap_or(latency);
             let claimed = polled.checked_sub(latency).unwrap_or(polled);
-            let claim = claims.take(frame.presentation);
+            let claim = claims.take(frame.presentation, frame.ready_at);
             if pending
                 .replace(Frame {
                     encoded: frame,
@@ -508,8 +607,14 @@ impl Drop for Sender {
     fn drop(&mut self) {
         self.slot.stop.store(true, Ordering::Release);
         let _ = self.slot.stop_signal.set();
-        self.slot.changed.notify_all();
-        self.slot.ready_changed.notify_all();
+        {
+            let _pending = self.slot.pending.lock().unwrap();
+            self.slot.changed.notify_all();
+        }
+        {
+            let _ready = self.slot.ready.lock().unwrap();
+            self.slot.ready_changed.notify_all();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }

@@ -12,6 +12,10 @@ import com.limelight.R;
 import com.limelight.utils.UiHelper;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
 
+/**
+ * Settings preference row displaying one-tap {@link StreamPreset} chips and a preset chooser
+ * dialog adapted for handheld and TV layouts.
+ */
 public class PresetPreference extends Preference {
     public PresetPreference(Context context, AttributeSet attrs) {
         super(context, attrs);

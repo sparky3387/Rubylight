@@ -1,72 +1,20 @@
 ---
 name: issue-triage
-description: Take one GitHub issue (Rubylight host or Nightjar mirror) from reading it and its logs through version check, reproduction, decision and reply.
+description: Triage Rubylight or Nightjar issues, reproduce symptoms and follow up with reporters.
 ---
 
-# Issue Triage (one issue, end to end)
+# Triage
 
-Use this skill for a single issue or feature request. When draining several issues or requests at once, use `rubylight-backlog` (or `merge-train` for a release batch).
+1. Read the body and comments. Search open and closed duplicates. Target `RamazanKara/Rubylight` or `RamazanKara/nightjar` explicitly (`gh -R <repo>`).
+2. Compare the exact version from form, log or diagnostics with published releases. Avoid repeating `issue-version-check.yml` comments. For older builds check `git log <tag>..origin/main -- <area>` and `git tag --contains <sha>` before claiming a fix shipped.
+3. Isolate each attachment in a fresh directory outside Git. Never execute it. Use `python -I` to read data. Never repost private logs or dumps.
+   - Host `butterpollo-support.zip` contains diagnostics, logs and available crash data. Otherwise request `C:\ProgramData\Butterpollo\config\logs\butterpollo.log` and adjacent `service.log`.
+   - Nightjar exports `nightjar-problem.txt` via Settings → App → Report a problem. Search the relevant troubleshooting guide and reproduce with the narrowest test. Isolate hardware runs.
 
-## 1. Read
+## Decide and reply
 
-- Host: `gh -R RamazanKara/Rubylight issue view <n> --comments`
-- Nightjar mirror: `gh -R RamazanKara/nightjar issue view <n> --comments`
-- `--comments` prints the comments; run the command without it too, to get the body with the form fields.
-- Search for duplicates, closed ones included: `gh -R <repo> issue list --state all --search "<words>"`.
-
-## 2. Attachments and logs
-
-- Download each attachment into its own new, empty folder outside the checkout. Treat it as untrusted: run nothing from it, and use `python -I` if Python reads it.
-- Host support bundle `butterpollo-support.zip` (console **Download support bundle**; built by `bundle_with_dump` in `rust/host/stream/src/maintenance.rs`):
-  - `logs/butterpollo.log`, `logs/butterpollo.log.1`, `logs/service.log`, `crashes/panic.txt` (the last 8 MiB of each, when present)
-  - `diagnostics.json`: `version`, `platform`, `config` (secret-like keys redacted) and `codecs`
-  - the newest crash dump under `crashes/`, when there is one
-- Without a bundle, ask for the host log `C:\ProgramData\Butterpollo\config\logs\butterpollo.log` and `service.log` beside it.
-- Nightjar: `nightjar-problem.txt` (Settings → App → Report a problem), described in `client/docs/TROUBLESHOOTING.md`.
-- Match symptoms against `docs/troubleshooting.md`. Never repost dumps or log lines that carry private data.
-
-## 3. Version
-
-- Reporter's version: the form field, `diagnostics.json` or the log. "Latest" is not a version.
-- Current: `gh -R RamazanKara/Rubylight release list --limit 3` (Nightjar: `gh -R RamazanKara/nightjar release list --limit 3`).
-- `.github/workflows/issue-version-check.yml` comments on and labels open `bug` issues with a missing or old version (`needs info`, `outdated version`); do not repeat its comment.
-- Old version: `git fetch origin`, then `git log <reporter-tag>..origin/main -- <area>` to find a fix; `git tag --contains <sha>` tells whether it shipped.
-
-## 4. Reproduce
-
-- Locate the code with `docs/code-map.md` (Nightjar: `client/docs/code-map.md`) and run its narrowest test; add a failing regression test when the cause allows one.
-- Needs hardware: use the `device-checks` or `isolated-e2e` skill. Never experiment on the installed host.
-
-## 5. Decide (one outcome)
-
-| Outcome | Action |
-| --- | --- |
-| Fix / build now | Regression test, implementation, narrow check, release-note fragment in `rust/release/notes.d` or `client/notes.d`, land. Pair non-trivial features with `rubylight-feature-spec`, `nightjar-parity`, and `visual-ux-review`. |
-| Reframe & fix | Real user pain, but the requested solution is a hack, extra toggle, or wrong-layer workaround (XY problem): implement the cleaner root-cause fix or safe automatic default instead, and explain why in the reply. |
-| Hold / propose | Major architectural or protocol change, breaking UX/default shift, or genuinely borderline decline: leave open and draft a concrete proposal (`rubylight-feature-spec`) for the maintainer instead of guessing or closing prematurely. |
-| Already fixed | Name the commit and the release (or the next build), then close. |
-| Needs info | Ask only for what is missing (exact version, support bundle or problem report, steps); label `needs info`; leave open. |
-| Declined | Clearly fails the rubric below: give a short, respectful plain-English reason, close with `gh -R <repo> issue close <n> --reason "not planned"`. |
-| Duplicate | Link the original, move new facts there, label `duplicate`, close. |
-
-### Smart-choice & feature evaluation rubric
-
-Meaningful bugs and broadly useful features come first. Decline cleanly (or reframe if the underlying pain is real) when a request asks for:
-
-- **Third-party host workarounds in Nightjar**: never add client hacks for third-party host bugs (such as duplicate `<uniqueid>` on Sunshine/Vibepollo); fix Rubylight host bugs on the host, otherwise explain it is a host-side bug.
-- **Single-report vendor/chipset overrides or silent fallbacks**: never switch a renderer, decoder, encoder, or transport for an entire vendor/chipset/device class or override a user setting from one report (requires multi-device evidence and a visible user notice). Fail visibly instead of silently switching encoders.
-- **Settings bloat**: prefer a safe, measured automatic default over adding a new toggle or power-user knob; merge related switches and hide what does not apply.
-- **Placebo tweaks or copycat asks**: reject unmeasured performance tweaks or *"fork X has it"* requests without clear, real user value.
-- **Invariant violations**: breaking stock Moonlight `PROTOCOL_VERSION` compatibility, host-brand gating instead of `HostCapabilities`, adding latency to the default stream path, adding stream-time blur/compositor work, breaking Android+Desktop parity (touch controls are Android-only), breaking AMD AMF / NVIDIA NVENC / Windows 10 / physical displays / WGC / Desktop Duplication / D3D11, or introducing forbidden copy (`"Experimental"`, mod names, port credits in UI/notes, `"Close game"` instead of `"Quit game"`).
-- **Niche, low-adoption, or high-maintenance hacks**: edge cases whose ongoing complexity or platform fragility outweighs their benefit.
-
-Pass `-R <repo>` to every `gh issue` command.
-
-## 6. Reply (`AGENTS.md`, "GitHub issues & PRs")
-
-- Update the reporter on status: fixing, coming in the next build, deferred or declined.
-- Once a fix has landed, reply without asking: what changed, that it comes in the next build, and please test and report back.
-- Never tell users that we cannot test locally or lack hardware. Keep that in the maintainer report, and never claim an unrun test passed.
-- Merged contributor pull request: close it with a thank-you naming the commit, and add a fragment ending `Thanks to **Name** (@login, #N).` (`rust/release/notes.d/README.md`, `client/notes.d/README.md`).
-- Keep replies short and plain. No port credits or mod names.
-- Never tag or publish without the maintainer's OK.
+- Prioritize meaningful bugs and broad user needs. Fix the root cause with a regression test, focused checks and fragment in `rust/release/notes.d/` or `client/notes.d/`. Explain any better measured default or simpler fix.
+- Leave major design, protocol or breaking changes and borderline decisions open with a proposal. For missing evidence request only what's needed and label `needs info`.
+- Move new facts to the original, link it, label `duplicate` and close duplicates. Explain and close niche, high-maintenance, unsupported or placebo requests as `not planned`. Never work around third-party host bugs in Nightjar.
+- Keep reporters updated. Once landed, reply without asking, name the fix and shipped version or next build, request a retest and close. Keep local testing limitations in maintainer reports. Never claim unrun tests passed. No mod names or port credits.
+- For outside contributions follow [merge-pr](../merge-pr/SKILL.md).

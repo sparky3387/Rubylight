@@ -4,7 +4,9 @@
 //! [`dock`], where it sits ([`placement`]) and what it is drawn on ([`surface`]); a dock request
 //! also answers a step along the rail and a button's place.
 
-use nightjar_policy::control_center::{Dock, DrawerTab, Gates, Live, Module, dock, placement, surface};
+use nightjar_policy::control_center::{
+    Dock, DrawerTab, Gates, Live, Module, dock, placement, surface,
+};
 use nightjar_policy::glass_probe::Tier;
 use nightjar_policy::stream_menu::{Buttons, Hotkey, Offer, UnknownTile};
 use nightjar_policy::viewport_scale::FormFactor;

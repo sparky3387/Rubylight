@@ -3,9 +3,9 @@ use super::super::{
     Media,
     audio::audio_layout,
     audio_sink::{AudioSink, WebRtcAudio},
-    configure_video_fec,
+    configure_video_fec, congestion_mode,
     control::{ControlPeer, ControlSocket},
-    effective_config, require_hdr_source,
+    effective_config, max_bitrate_kbps, require_hdr_source,
 };
 use super::WAIT;
 use crate::state::{Launch, Session, Shared};
@@ -350,6 +350,7 @@ impl Fixture {
                         reencoded: false,
                         frame_cap_target: None,
                         latency: Some(Duration::from_millis(2)),
+                        ready_at: None,
                         presentation: Some(started),
                     }],
                     Duration::from_millis(2),
@@ -385,7 +386,15 @@ impl Fixture {
         *s.encoder.write().unwrap() = "reconnect fixture".into();
         // The video FEC as the video worker starts it; the fixture's own frames
         // keep sending without parity.
-        configure_video_fec(s, &effective_config(h, &s.launch)?)?;
+        let config = effective_config(h, &s.launch)?;
+        configure_video_fec(s, &config)?;
+        // The bitrate controllers as `start_media` starts them: the 0x5538
+        // link-notice gate reads their state, so a fixture stream that never
+        // started them would refuse every subscription once frames flow.
+        let max_kbps = max_bitrate_kbps(s, &config);
+        s.configure_link_rate(config.link_rate_adaptation(), max_kbps);
+        let (enabled, shadow) = congestion_mode(&config);
+        s.configure_congestion(enabled, max_kbps, shadow);
         // As the encoder does once it has the display's metadata: the control
         // worker then sends the HDR mode message (0x010e).
         s.set_display_hdr_metadata(butterpollo_media_policy::hdr::Metadata::default());
@@ -397,6 +406,12 @@ impl Fixture {
             &self.monitor_displays.lock().unwrap(),
             1,
         ) {
+            s.monitor_switch_eligible.store(
+                s.launch.role == Role::Stream
+                    && s.launch.guest().is_none()
+                    && s.launch.nucleus.is_none(),
+                Ordering::Release,
+            );
             let mut out = s.output.write().unwrap();
             if out.is_empty() {
                 *out = initial;
@@ -430,16 +445,30 @@ impl Fixture {
                         Instant::now(),
                     )
                 });
-                for packet in packetizer.encode_with_capture(
+                let wire_frame = packetizer.frame;
+                let packets = packetizer.encode_with_capture(
                     SYNTHETIC_IDR,
                     true,
                     false,
                     0,
                     0,
                     capture_start_us,
-                )? {
-                    media.video.send_to(&packet, peer)?;
+                )?;
+                let mut sent_packets = 0usize;
+                let mut sent_bytes = 0u64;
+                for packet in &packets {
+                    media.video.send_to(packet, peer)?;
                     s.stats.packets.fetch_add(1, Ordering::Relaxed);
+                    sent_packets += 1;
+                    sent_bytes += packet.len() as u64;
+                }
+                // As the production senders do (`video_send::transport`): the
+                // link-rate controller configured above reads what was sent.
+                // Without this it has the client's keyframe requests as loss
+                // evidence but no delivered rate to hold a cut against, so it
+                // steps the bitrate down on a healthy fixture stream.
+                if sent_packets > 0 {
+                    s.record_link_sent(wire_frame, sent_packets, sent_bytes);
                 }
                 s.stats.frames.fetch_add(1, Ordering::Relaxed);
                 // Record progress after the real control worker's loss

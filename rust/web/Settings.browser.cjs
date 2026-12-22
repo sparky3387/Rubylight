@@ -1,20 +1,13 @@
 // Uses the optional Playwright runtime from PathPicker.browser.cjs, without a host process.
 const assert = require('node:assert/strict');
 const { before, after, test } = require('node:test');
-const { warmUp } = require('./browser-warmup.cjs');
+const { startViteServer, warmUp } = require('./browser-warmup.cjs');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const path = require('node:path');
 
 let server, browser, base;
 before(async () => {
-  const { createServer } = await import('vite');
-  const { svelte } = await import('@sveltejs/vite-plugin-svelte');
-  server = await createServer({
-    root: __dirname, configFile: false, plugins: [svelte()],
-    server: { host: '127.0.0.1', port: 0, hmr: false },
-  });
-  await server.listen();
-  base = `http://127.0.0.1:${server.httpServer.address().port}`;
+  ({ server, base } = await startViteServer(__dirname));
   browser = await chromium.launch({ headless: true,
     ...(process.env.CHROMIUM_EXECUTABLE ? { executablePath: process.env.CHROMIUM_EXECUTABLE } : {}),
   });
@@ -30,7 +23,7 @@ async function fixture(t, initial = {}, metadata = {}) {
   page.on('pageerror', error => errors.push(error.message));
   page.on('console', message => { if (['error', 'warning'].includes(message.type())) errors.push(message.text()); });
   t.after(async () => {
-    assert.equal(await page.title(), 'Rubylight');
+    assert.match(await page.title(), /Rubylight$/);
     assert.equal(await page.locator('vite-error-overlay').count(), 0);
     await page.close();
     assert.deepEqual(errors, []);
@@ -42,6 +35,10 @@ async function fixture(t, initial = {}, metadata = {}) {
     const reply = body => route.fulfill({ json: body });
     if (url.pathname === '/api/auth/status') return reply({ credentials_configured: true, authenticated: true });
     if (url.pathname === '/api/csrf-token') return reply({ csrf_token: 'fixture-token' });
+    if (url.pathname === '/api/session/status') return reply({ activeSessions: 0, appRunning: false });
+    if (url.pathname === '/api/internet-play') return reply({ status: true, enabled: false, portMapping: false, externalIp: null, notes: [], rendezvous: null,
+      mapping: { enabled: false, method: null, externalIpv4: null, mapped: [], failed: [], error: null, ipv6Method: null, ipv6Pinholes: 0, ipv6Error: null } });
+    if (url.pathname === '/api/wake-relay') return reply({ enabled: false, relays: [] });
     if (url.pathname === '/api/clients/pending') return reply({ requests: [] });
     if (url.pathname === '/api/metadata') return reply({
       version: 'test', host_name: 'Settings fixture', pc_address: '127.0.0.1',
@@ -87,6 +84,10 @@ const fold = (page, name) => page.locator('details.disclosure', { has: page.loca
 /** The (i) beside a setting's label, which opens its finer points. */
 const about = row => row.getByRole('button', { name: /^About / });
 
+async function openGroup(page, name) {
+  const section = fold(page, name);
+  if (!await section.evaluate(node => node.open)) await section.locator(':scope > summary').click();
+}
 const setting = (page, key) => page.locator(`[data-setting="${key}"]`);
 const search = (page, text) => page.getByRole('searchbox', { name: 'Search settings' }).fill(text);
 async function save(page) {
@@ -97,19 +98,28 @@ async function save(page) {
 
 test('direct driver push can be selected, saved, reloaded and reset to Automatic', async t => {
   const { page, writes } = await fixture(t);
-  await page.goto(base + '/settings/picture');
+  await page.goto(base + '/settings/pc');
+  await page.getByRole('navigation', { name: 'Settings tabs' }).getByRole('link', { name: 'Picture' }).click();
+  await page.waitForURL(base + '/settings/picture');
   await showAdvanced(page);
+  await openGroup(page, 'Capture');
   const row = setting(page, 'capture');
   const control = row.getByRole('combobox');
   assert.equal(await control.inputValue(), 'auto');
   await control.selectOption({ label: 'Direct driver push' });
   await about(row).click();
-  assert.match(await row.innerText(), /Rubylight's own virtual display driver/);
-  assert.match(await row.innerText(), /falls back to Windows Graphics Capture, then Desktop Duplication/);
+  // Let focus update the section list and deliver any scroll it caused.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))));
+  const tip = row.getByRole('note', { name: 'About Capture method' });
+  assert(await tip.isVisible());
+  const explanation = await tip.innerText();
+  assert.match(explanation, /Direct driver push on Rubylight virtual displays/);
+  assert.match(explanation, /Windows Graphics Capture on physical displays, and falls back to Desktop Duplication/);
   await save(page);
   assert.deepEqual(writes, [{ capture: 'idd-push' }]);
   await page.reload();
   await showAdvanced(page);
+  await openGroup(page, 'Capture');
   await row.waitFor();
   assert.equal(await control.inputValue(), 'idd-push');
   assert.doesNotMatch(await row.innerText(), /Saved custom choice/);
@@ -129,6 +139,7 @@ test('direct driver push can be selected, saved, reloaded and reset to Automatic
   assert.deepEqual(writes, [{ capture: 'idd-push' }, { capture: null }]);
   await page.reload();
   await showAdvanced(page);
+  await openGroup(page, 'Capture');
   await row.waitFor();
   assert.equal(await control.inputValue(), 'auto');
 });
@@ -203,8 +214,8 @@ test('search finds menu choices and category context, and explains hidden depend
   await page.goto(base + '/settings/pc');
   await search(page, 'input DualShock 4');
   await setting(page, 'gamepad').waitFor();
-  assert.match(await setting(page, 'gamepad').innerText(), /Turn on Controllers/);
-  assert.equal(await setting(page, 'gamepad').getByRole('combobox').locator('option', { hasText: 'DualShock 4' }).count(), 1);
+  assert.match(await setting(page, 'gamepad').innerText(), /Enable Controller input/);
+  assert.equal(await setting(page, 'gamepad').getByRole('combobox').locator('option', { hasText: /^DualShock 4$/ }).count(), 1);
   await search(page, 'adapter_name');
   assert.match(await setting(page, 'adapter_name').getByRole('combobox').innerText(), /Saved custom choice: Unavailable GPU/);
   await search(page, 'amd quality');
@@ -220,19 +231,21 @@ test('search finds menu choices and category context, and explains hidden depend
 });
 
 test('rows show the default only when it differs, and config keys only on request', async t => {
-  const { page, writes } = await fixture(t, { fec_percentage: 30, adaptive_fec: 'disabled' });
+  const { page, writes } = await fixture(t, { fec_percentage: 30, bitrate_adaptation: 'on' });
   await page.goto(base + '/settings/picture');
   await showAdvanced(page);
   const fec = setting(page, 'fec_percentage');
   assert.match(await fec.innerText(), /Default: 20%/);
-  await fec.getByRole('button', { name: 'Reset to default for Error correction', exact: true }).waitFor();
+  await fec.getByRole('button', { name: 'Reset to default for Error correction (FEC)', exact: true }).waitFor();
   // Stored, but the same as the default: nothing to reset.
-  assert.doesNotMatch(await setting(page, 'adaptive_fec').innerText(), /Default|Reset/);
+  assert.doesNotMatch(await setting(page, 'bitrate_adaptation').innerText(), /Default|Reset/);
   assert.doesNotMatch(await setting(page, 'max_bitrate').innerText(), /Default|Reset/);
   // No developer noise by default; the key is in the label's tooltip.
   assert.equal(await page.locator('[data-setting] code').count(), 0);
   assert.equal(await page.getByText('Leave blank to use the default.').count(), 0);
   assert.equal(await fec.locator('[title="Config key: fec_percentage"]').count(), 1);
+  await openGroup(page, 'Codecs');
+  await openGroup(page, 'Frame pacing');
   assert.match(await setting(page, 'hevc_mode').innerText(), /Applies after a restart/);
   assert.doesNotMatch(await setting(page, 'frame_pacing').innerText(), /Applies after a restart/);
   // An empty number field uses the default, and says so.
@@ -248,6 +261,8 @@ test('rows show the default only when it differs, and config keys only on reques
   await fec.locator('code', { hasText: 'fec_percentage' }).waitFor();
   await page.reload();
   await showAdvanced(page);
+  // The group folds again once the last customized value has been reset.
+  await openGroup(page, 'Bitrate and network');
   await setting(page, 'fec_percentage').locator('code', { hasText: 'fec_percentage' }).waitFor();
   assert.equal(await page.getByRole('switch', { name: 'Show config keys', exact: true }).isChecked(), true);
   await page.getByRole('switch', { name: 'Show config keys', exact: true }).uncheck();
@@ -318,8 +333,10 @@ test('discarding asks first, and the save bar stays in view on a phone', async t
 test('a malformed fixed resolution blocks saving and an empty one warns', async t => {
   const { page, writes } = await fixture(t);
   await page.goto(base + '/settings/picture');
-  await setting(page, 'dd_resolution_option').getByRole('combobox').selectOption('manual');
-  const row = setting(page, 'dd_manual_resolution');
+  await openGroup(page, 'Resolution and refresh rate');
+  const resolution = setting(page, 'dd_resolution_option');
+  await resolution.getByRole('combobox').selectOption('manual');
+  const row = resolution.locator('[data-fixed="dd_manual_resolution"]');
   await row.getByText(/Required: streams fail until this has a value/).waitFor();
   // Common sizes are menu choices; Custom opens a field for any other.
   assert.equal(await row.getByRole('textbox').count(), 0);
@@ -328,7 +345,7 @@ test('a malformed fixed resolution blocks saving and an empty one warns', async 
   assert.equal(await input.evaluate(node => node === document.activeElement), true);
   await input.fill('2560*1440');
   assert.equal(await input.getAttribute('aria-invalid'), 'true');
-  await row.getByText('Enter WIDTHxHEIGHT, for example 2560x1440.', { exact: true }).waitFor();
+  await resolution.getByText('Enter WIDTHxHEIGHT, for example 2560x1440.', { exact: true }).waitFor();
   assert.equal(await page.getByRole('button', { name: 'Save changes' }).isDisabled(), true);
   await input.fill('2560x1440');
   assert.equal(await row.getByText(/Required/).count(), 0);
@@ -348,17 +365,53 @@ test("with Automatic, the encoder settings of this PC's GPU are shown", async t 
   assert.equal(await setting(page, 'amd_quality').count(), 0);
   assert.equal(await setting(page, 'qsv_preset').count(), 0);
   assert.equal(await setting(page, 'sw_preset').count(), 0);
+  await openGroup(page, /^Encoder\b/);
   assert.deepEqual(await setting(page, 'encoder').getByRole('combobox').locator('option').allInnerTexts(),
-    ['Automatic', 'AMD AMF', 'NVIDIA NVENC', 'PyroWave (automatic for other codecs)']);
+    ['Automatic', 'AMD AMF', 'NVIDIA NVENC', 'Intel Quick Sync', 'PyroWave (auto for other codecs)']);
   if (process.env.BUTTERPOLLO_TEST_ARTIFACTS) {
     await page.screenshot({ path: path.join(process.env.BUTTERPOLLO_TEST_ARTIFACTS, 'settings-encoders-nvenc-desktop.png'), fullPage: true });
   }
+  assert.equal(await setting(page, 'nvenc_target_quality').count(), 0);
+  await setting(page, 'nvenc_rate_control').getByRole('combobox').selectOption('vbr');
+  await setting(page, 'nvenc_target_quality').waitFor();
+  await setting(page, 'nvenc_peak_bitrate_ratio').waitFor();
+  assert.equal(await setting(page, 'nvenc_insert_filler_data').count(), 0);
+  await setting(page, 'nvenc_rate_control').getByRole('combobox').selectOption('cbr');
   // Choosing AMF swaps the groups.
   await setting(page, 'encoder').getByRole('combobox').selectOption('amf');
   await fold(page, 'AMD AMF').locator(':scope > summary').click();
   await setting(page, 'amd_quality').waitFor();
+  await setting(page, 'amd_usage').waitFor();
+  assert.equal(await setting(page, 'amd_qvbr_quality_level').count(), 0);
+  await setting(page, 'amd_rc').getByRole('combobox').selectOption('qvbr');
+  await setting(page, 'amd_qvbr_quality_level').waitFor();
   assert.equal(await setting(page, 'nvenc_preset').count(), 0);
 });
+
+for (const [encoder, group, edits] of [
+  ['amf', 'AMD AMF', { amd_rc: 'qvbr', amd_qvbr_quality_level: 27, amd_ltr_frames: 0 }],
+  ['nvenc', 'NVIDIA NVENC', { nvenc_rate_control: 'vbr', nvenc_peak_bitrate_ratio: '1.25', nvenc_target_quality: 37 }],
+]) {
+  test(group + ' controls save and reload with the selected rate control', async t => {
+    const { page, writes } = await fixture(t, { encoder });
+    const input = (key, value) => setting(page, key).getByRole(typeof value === 'string' ? 'combobox' : 'spinbutton');
+    await page.goto(base + '/settings/picture');
+    await showAdvanced(page);
+    await openGroup(page, group);
+    for (const [key, value] of Object.entries(edits)) {
+      if (typeof value === 'string') await input(key, value).selectOption(value);
+      else await input(key, value).fill(String(value));
+    }
+    await save(page);
+    assert.deepEqual(writes, [edits]);
+    await page.reload();
+    await showAdvanced(page);
+    await openGroup(page, group);
+    for (const [key, value] of Object.entries(edits)) {
+      assert.equal(await input(key, value).inputValue(), String(value), key);
+    }
+  });
+}
 
 test('undoing a change in a folded group keeps the group open', async t => {
   const { page } = await fixture(t);
@@ -374,12 +427,11 @@ test('undoing a change in a folded group keeps the group open', async t => {
 });
 
 test('editing a dependency does not hide unsaved child settings and review keeps them reachable', async t => {
-  const { page } = await fixture(t);
+  const { page } = await fixture(t, { hardware_metrics: false });
   await page.goto(base + '/settings/pc');
   await showAdvanced(page);
-  // Hardware metrics is a folded group: closed until opened.
-  await fold(page, 'Hardware metrics').locator(':scope > summary').click();
-  const toggle = page.getByRole('switch', { name: /^Send hardware metrics to client/ });
+  await openGroup(page, 'Hardware metrics');
+  const toggle = setting(page, 'hardware_metrics').getByRole('switch');
   await toggle.press('Space');
   // Named intervals are menu choices; Custom opens the field for any other.
   await setting(page, 'hardware_metrics_interval').getByRole('combobox').selectOption({ label: 'Custom' });
@@ -387,7 +439,7 @@ test('editing a dependency does not hide unsaved child settings and review keeps
   await interval.fill('750');
   await toggle.press('Space');
   assert.equal(await interval.inputValue(), '750');
-  assert.match(await setting(page, 'hardware_metrics_interval').innerText(), /Turn on Send hardware metrics/);
+  assert.match(await setting(page, 'hardware_metrics_interval').innerText(), /Enable Hardware metrics/);
   await page.getByRole('button', { name: 'Review changes', exact: true }).click();
   assert.equal(await interval.inputValue(), '750');
   await setting(page, 'hardware_metrics_interval').getByRole('button', { name: /^Undo/ }).click();
@@ -434,6 +486,7 @@ test('six tabs show every setting, fold the long groups, and keep customized cou
 test('the WebRTC server is a plain toggle that says its signalling is unencrypted and reveals its ports when on', async t => {
   const { page, writes } = await fixture(t);
   await page.goto(base + '/settings/network');
+  await openGroup(page, 'WebRTC');
   const row = setting(page, 'webrtc_server');
   await row.waitFor();
   // No "Experimental" anywhere in the console.
@@ -442,8 +495,8 @@ test('the WebRTC server is a plain toggle that says its signalling is unencrypte
   assert.equal(await setting(page, 'webrtc_port').count(), 0);
   await row.getByRole('switch').click();
   await about(row).click();
-  assert.match(await row.innerText(), /plain ws:\/\/ on the local network/);
-  assert.match(await row.innerText(), /does not hide the traffic/);
+  assert.match(await row.innerText(), /unencrypted ws:\/\/ on the LAN/);
+  assert.match(await row.innerText(), /pairing still requires approval on the Devices page/);
   await page.keyboard.press('Escape');
   await showAdvanced(page);
   assert.equal(await setting(page, 'webrtc_port').getByRole('spinbutton').inputValue(), '8000');
@@ -467,7 +520,7 @@ test('number and text settings offer named presets, with Custom for any other va
   // A stored value that is none of the presets shows as Custom, with its field.
   assert.equal(await menu.locator('option:checked').innerText(), 'Custom');
   assert.equal(await row.getByRole('spinbutton').inputValue(), '7200');
-  assert.deepEqual(await menu.locator('option').allInnerTexts(), ['Every 6 hours', 'Daily', 'Weekly', 'Off', 'Custom']);
+  assert.deepEqual(await menu.locator('option').allInnerTexts(), ['Hourly', 'Every 6 hours', 'Daily', 'Daily at a set time', 'Weekly', 'Custom']);
   await menu.selectOption({ label: 'Weekly' });
   assert.equal(await row.getByRole('spinbutton').count(), 0);
   await save(page);
@@ -486,8 +539,13 @@ test('a link to a setting opens the tab that holds it, under that tab\'s address
   await page.goto(base + '/settings/pc#sleep-and-wake');
   await setting(page, 'sleep_after_idle_minutes').waitFor();
   await page.waitForFunction(() => {
-    const top = document.getElementById('sleep-and-wake').getBoundingClientRect().top;
-    return top >= document.querySelector('nav.contents').getBoundingClientRect().bottom && top < 200;
+    const section = document.getElementById('sleep-and-wake');
+    const top = section.getBoundingClientRect().top;
+    const margin = parseFloat(getComputedStyle(section).scrollMarginTop);
+    // On a tall viewport this section reaches the end of the page before the bar.
+    const atEnd = scrollY + innerHeight >= document.documentElement.scrollHeight - 1;
+    return top >= document.querySelector('nav.contents').getBoundingClientRect().bottom &&
+      (Math.abs(top - margin) <= 1 || (atEnd && top < innerHeight));
   });
 });
 
@@ -511,10 +569,10 @@ test('long tabs list their sections in a bar that stays at the top and follows t
   await page.waitForFunction(() => document.querySelector('nav.contents a[aria-current="location"]')?.textContent.trim() === 'HDR');
   assert.ok(Math.abs((await bar.boundingBox()).y) <= 1, 'the bar sticks to the top');
   // A folded section opens when its link is followed.
-  assert.equal(await fold(page, 'Capture troubleshooting').evaluate(node => node.open), false);
-  await bar.getByRole('link', { name: 'Capture troubleshooting', exact: true }).click();
-  assert.equal(await fold(page, 'Capture troubleshooting').evaluate(node => node.open), true);
-  // On a phone the bar sits under the console's own header and scrolls sideways, not the page.
+  assert.equal(await fold(page, 'Capture').evaluate(node => node.open), false);
+  await bar.getByRole('link', { name: 'Capture', exact: true }).click();
+  assert.equal(await fold(page, 'Capture').evaluate(node => node.open), true);
+  // On a phone the section picker sits under the console’s own header.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.evaluate(() => scrollTo(0, 2000));
   const header = await page.locator('aside').boundingBox();
@@ -538,4 +596,163 @@ test('Advanced holds sign-in and security, each card as tall as its content', as
   await page.getByRole('region', { name: 'Sign-in and security' }).getByRole('link', { name: 'API tokens', exact: true }).waitFor();
   // Never a Windows password field: the console's own password only.
   assert.equal(await page.getByLabel(/Windows/).count(), 0);
+});
+
+async function settingsProof(page, name) {
+  if (process.env.RUBYLIGHT_SHELL_SHOTS) {
+    await page.screenshot({ path: path.join(process.env.RUBYLIGHT_SHELL_SHOTS, name + '.png'), animations: 'disabled' });
+  }
+}
+
+test('topic navigation stays a single row, supports keyboard scrolling and returns to common settings', async t => {
+  const { page, writes } = await fixture(t);
+  await page.emulateMedia({ reducedMotion: 'reduce', colorScheme: 'light' });
+  await page.goto(base + '/settings/picture');
+  const bar = page.getByRole('navigation', { name: 'Picture sections' });
+  const forward = bar.getByRole('button', { name: 'Scroll sections right' });
+  const back = bar.getByRole('button', { name: 'Scroll sections left' });
+  await forward.waitFor();
+  assert((await bar.boundingBox()).height <= 64);
+  await settingsProof(page, 'shell-picture-light-1440');
+  await forward.focus();
+  await page.keyboard.press('Space');
+  await back.waitFor();
+  assert(await bar.locator('.track').evaluate(track => track.scrollLeft > 0));
+  await back.focus();
+  await page.keyboard.press('Space');
+  await page.waitForFunction(() => document.querySelector('.contents .track').scrollLeft === 0);
+  await page.setViewportSize({ width: 820, height: 900 });
+  await page.getByLabel('Settings tab', { exact: true }).waitFor();
+  await settingsProof(page, 'shell-picture-light-820');
+  const capture = bar.getByRole('link', { name: 'Capture', exact: true });
+  await capture.focus();
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => document.querySelector('#capture').open);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await page.getByRole('link', { name: 'Host defaults', exact: true }).click();
+  await page.waitForURL(base + '/settings');
+  await page.getByRole('searchbox', { name: 'Search all settings' }).fill('phase_lock');
+  await page.keyboard.press('Enter');
+  await page.waitForURL(base + '/settings/picture?setting=phase_lock');
+  await page.waitForFunction(() => document.activeElement.matches('[data-setting="phase_lock"] input'));
+  assert.deepEqual(writes, []);
+});
+
+test('narrow All settings reviews saved values across topics without echoing private text', async t => {
+  const { page, writes } = await fixture(t, { sunshine_name: 'Studio', steamgriddb_api_key: 'fixture-private-value' });
+  await page.emulateMedia({ colorScheme: 'dark', reducedMotion: 'reduce' });
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.goto(base + '/settings/pc');
+  const name = page.getByLabel('PC name', { exact: true });
+  await name.waitFor();
+  await settingsProof(page, 'shell-advanced-dark-320');
+  await name.fill('Office');
+  const topic = page.getByLabel('Settings tab', { exact: true });
+  await topic.selectOption('sound');
+  await setting(page, 'stream_audio').getByRole('switch').press('Space');
+  await search(page, 'steamgriddb_api_key');
+  await setting(page, 'steamgriddb_api_key').locator('input').fill('other-fixture-value');
+  await page.getByRole('button', { name: 'Review changes', exact: true }).click();
+  await page.getByRole('heading', { name: 'Review changes' }).waitFor();
+  await setting(page, 'sunshine_name').getByText(/Saved Studio/).waitFor();
+  await setting(page, 'stream_audio').getByText(/Saved On/).waitFor();
+  const apiKey = setting(page, 'steamgriddb_api_key');
+  assert.equal(await apiKey.locator('.previous').count(), 0);
+  assert.doesNotMatch(await apiKey.innerText(), /fixture-private-value|other-fixture-value/);
+  const bar = page.locator('.save-bar');
+  assert(await bar.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().bottom <= innerHeight));
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  await apiKey.getByRole('button', { name: /^Undo/ }).click();
+  await page.getByRole('button', { name: 'Review changes', exact: true }).click();
+  await settingsProof(page, 'shell-advanced-review-dark-320');
+  await save(page);
+  assert.deepEqual(writes, [{ sunshine_name: 'Office', stream_audio: false }]);
+});
+
+test('host defaults keep the game, device and ROM editors separate, including on a phone', async t => {
+  const { page, writes } = await fixture(t, { sunshine_name: 'Wohnzimmer-Streamingrechner', enable_pairing: false });
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.goto(base + '/settings');
+  await setting(page, 'sunshine_name').waitFor();
+  const main = page.locator('main');
+  assert.match(await main.innerText(), /all streams from this PC unless a game or device overrides/);
+  const optional = fold(page, 'Overrides & ROM profiles');
+  assert.equal(await optional.evaluate(node => node.open), false);
+  assert.equal(await fold(page, 'Advanced settings').evaluate(node => node.open), false);
+  await optional.locator('summary').click();
+  assert.equal(await optional.getByRole('link', { name: /^Per-game overrides/ }).getAttribute('href'), '/library');
+  assert.equal(await optional.getByRole('link', { name: /^Device overrides/ }).getAttribute('href'), '/devices');
+  for (const width of [1440, 390, 360]) {
+    await page.setViewportSize({ width, height: 844 });
+    assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    const small = await main.locator('a, button, summary, select, input').evaluateAll(nodes =>
+      nodes.filter(node => {
+        const { width, height } = node.getBoundingClientRect();
+        return width && height && (width < 43.5 || height < 43.5);
+      }).map(node => node.outerHTML.slice(0, 90)));
+    assert.deepEqual(small, [], 'defaults, shortcuts and profile links must be usable by touch');
+  }
+  await optional.getByRole('link', { name: /^ROM folder profiles/ }).click();
+  await page.waitForURL(base + '/settings/games?setting=library_rom_profiles');
+  const rom = setting(page, 'library_rom_profiles');
+  await rom.getByRole('button', { name: 'Add profile' }).waitFor();
+  await page.waitForFunction(() => document.querySelector('nav.contents select')?.value === 'ROM folders');
+  assert.match(await rom.innerText(), /stream defaults/);
+  assert.deepEqual(writes, []);
+});
+
+test('one save sends only selected host defaults, leaving manual encoder tuning untouched', async t => {
+  const { page, writes } = await fixture(t, {
+    enable_pairing: false, stream_preset: 'balanced', amd_quality: 'quality', controller: false,
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(base + '/settings');
+  await setting(page, 'stream_preset').getByRole('combobox').selectOption('lowest_latency');
+  await setting(page, 'enable_pairing').getByRole('switch').check();
+  await page.getByText('2 unsaved changes', { exact: true }).waitFor();
+  await page.evaluate(() => scrollTo(0, document.documentElement.scrollHeight));
+  const last = await fold(page, 'Wake & updates').boundingBox();
+  const bar = await page.locator('.save-bar').boundingBox();
+  assert(last.y + last.height <= bar.y, 'last disclosure scrolls clear of Save');
+  assert(bar.y + bar.height <= 844 && bar.height <= 80, 'one action row fits at 390px');
+  await save(page);
+  assert.deepEqual(writes, [{ stream_preset: 'lowest_latency', enable_pairing: true }]);
+});
+
+test('maintenance is secondary and a reviewed draft reopens its control', async t => {
+  const { page, writes } = await fixture(t);
+  await page.goto(base + '/settings#updates');
+  const update = setting(page, 'updates').getByRole('combobox');
+  await update.waitFor();
+  const first = await update.inputValue();
+  const next = (await update.locator('option').evaluateAll(opts => opts.map(opt => opt.value))).find(value => value !== first);
+  await update.selectOption(next);
+  await fold(page, 'Wake & updates').locator(':scope > summary').click();
+  await update.waitFor({ state: 'hidden' });
+  await page.getByRole('button', { name: 'Review changes' }).click();
+  await page.getByRole('dialog').getByRole('button', { name: /Automatic updates/ }).click();
+  await update.waitFor();
+  assert.equal(await update.inputValue(), next);
+  assert.equal(await update.evaluate(el => el === document.activeElement), true);
+  assert.deepEqual(writes, []);
+});
+
+test('search jumps to the parent of a compound field and a phone can open any section', async t => {
+  const { page, writes } = await fixture(t);
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(base + '/settings');
+  const finder = page.getByRole('searchbox', { name: 'Search all settings' });
+  await finder.fill('host name');
+  await page.locator('#setting-results').getByRole('link', { name: /PC name/ }).waitFor();
+  await finder.fill('dd_manual_resolution');
+  await finder.press('Enter');
+  await page.waitForURL(base + '/settings/picture?setting=dd_manual_resolution');
+  await page.waitForFunction(() => document.activeElement.closest('[data-setting]')?.dataset.setting === 'dd_resolution_option');
+  const jump = page.getByRole('combobox', { name: 'Jump to section' });
+  await jump.selectOption('Capture');
+  await setting(page, 'capture').getByRole('combobox').waitFor();
+  assert.equal(await fold(page, 'Capture').evaluate(node => node.open), true);
+  assert(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  assert.deepEqual(writes, []);
 });

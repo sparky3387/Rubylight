@@ -47,7 +47,7 @@ pub fn find_host<'a>(
                 _ => {
                     return Err(format!(
                         "several saved PCs are named {wanted}; give its UUID instead"
-                    ))
+                    ));
                 }
             }
         }
@@ -81,13 +81,13 @@ pub fn find_app<'a>(apps: &'a [App], wanted: &str) -> Result<&'a App, String> {
                 [] => {
                     return Err(format!(
                         "the PC has no app named {wanted} or with that UUID"
-                    ))
+                    ));
                 }
                 [app] => *app,
                 _ => {
                     return Err(format!(
                         "the PC has several apps named {wanted}; give its UUID instead"
-                    ))
+                    ));
                 }
             }
         }
@@ -267,10 +267,10 @@ impl CliLaunch {
         if !seen.identity {
             return self.in_time(Step::Wait);
         }
-        let Some(wanted) = self.launch.app.clone() else {
+        if self.launch.app.is_none() && self.launch.join.is_none() {
             self.phase = Phase::Idle;
             return Step::OpenApps(self.host);
-        };
+        }
         if let Some(why) = &host.offline {
             return Step::Fail(format!(
                 "the PC {} cannot be reached: {why}",
@@ -286,6 +286,15 @@ impl CliLaunch {
                 self.launch.host
             ));
         }
+        if let Some(id) = self.launch.join {
+            self.phase = Phase::Launched;
+            self.started = Instant::now();
+            return Step::Launch(self.host, id, true);
+        }
+        let Some(wanted) = self.launch.app.clone() else {
+            self.phase = Phase::Idle;
+            return Step::OpenApps(self.host);
+        };
         match &host.apps {
             AppsSeen::NotLoaded if !self.apps_asked => {
                 self.apps_asked = true;
@@ -299,10 +308,8 @@ impl CliLaunch {
             }
             AppsSeen::Failed(e) => Step::Fail(format!("could not load the apps: {e}")),
             AppsSeen::Loaded(apps) => {
-                let found = match self.launch.join {
-                    Some(id) => Ok((id, true)),
-                    None => find_app(apps, &wanted).and_then(|app| Ok((app.id, resume(host, apps, app)?))),
-                };
+                let found =
+                    find_app(apps, &wanted).and_then(|app| Ok((app.id, resume(host, apps, app)?)));
                 match found {
                     Ok((id, resume)) => {
                         self.phase = Phase::Launched;

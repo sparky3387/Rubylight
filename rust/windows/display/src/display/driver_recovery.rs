@@ -63,9 +63,19 @@ pub fn healthy() {
     recovery.budget.healthy(Instant::now());
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecoveryState {
+    /// A recovery worker is running in the background.
+    InFlight,
+    /// The recovery worker confirmed a failed driver restart; PnP arrival may follow.
+    Restarted,
+    /// No driver restart occurred (missing/disabled driver, failed restart, or cooldown).
+    NotRestarted,
+}
+
 /// Never waits for native SetupAPI. One worker may remain in flight if Windows is
 /// stuck; subsequent heartbeats cannot spawn another or block behind it.
-pub fn request() -> bool {
+pub(super) fn request() -> RecoveryState {
     let mut recovery = crate::lock_unpoisoned(&RECOVERY);
     let now = Instant::now();
     if let Some(worker) = &recovery.worker {
@@ -75,6 +85,7 @@ pub fn request() -> bool {
                 if outcome.attempted {
                     recovery.budget.attempted(now);
                 }
+                let restarted = outcome.attempted && outcome.result.is_ok();
                 match outcome.result {
                     Ok(()) if outcome.attempted => {
                         tracing::info!("requested recovery of failed Rubylight display driver")
@@ -85,17 +96,23 @@ pub fn request() -> bool {
                     _ => {}
                 }
                 recovery.probe_after = Some(now + PROBE_INTERVAL);
+                return if restarted {
+                    RecoveryState::Restarted
+                } else {
+                    RecoveryState::NotRestarted
+                };
             }
-            Err(mpsc::TryRecvError::Empty) => return true,
+            Err(mpsc::TryRecvError::Empty) => return RecoveryState::InFlight,
             Err(mpsc::TryRecvError::Disconnected) => {
                 recovery.worker = None;
                 recovery.budget.attempted(now);
                 tracing::warn!("Rubylight display driver recovery worker stopped unexpectedly");
+                return RecoveryState::NotRestarted;
             }
         }
     }
     if !recovery.budget.available(now) || recovery.probe_after.is_some_and(|next| now < next) {
-        return false;
+        return RecoveryState::NotRestarted;
     }
     let (sender, receiver) = mpsc::channel();
     match std::thread::Builder::new()
@@ -107,12 +124,12 @@ pub fn request() -> bool {
         }) {
         Ok(_) => {
             recovery.worker = Some(receiver);
-            true
+            RecoveryState::InFlight
         }
         Err(error) => {
             recovery.probe_after = Some(now + PROBE_INTERVAL);
             tracing::warn!(%error, "could not start display driver recovery worker");
-            false
+            RecoveryState::NotRestarted
         }
     }
 }

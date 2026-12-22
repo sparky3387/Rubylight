@@ -18,5 +18,9 @@ Remove-Item Env:CARGO_TARGET_DIR -ErrorAction SilentlyContinue
 # IddCx 1.11 (the D3D12 swap chain) is newer than the installed kit; its headers and stub come
 # from the pinned WDK NuGet package. At runtime the driver uses IddCx 1.11 D3D12 copy queues on
 # Windows 11 24H2/25H2+ and falls back to IddCx 1.10 D3D11 on Windows 11 23H2 / older builds.
-. "$PSScriptRoot\fetch-iddcx.ps1"
-$env:RLVD_IDDCX_ROOT = $iddcxRoot
+# Keep the fetcher's package variables local. In a cold build its $version
+# would otherwise overwrite build-package.ps1's case-insensitive $Version.
+& {
+    . "$PSScriptRoot\fetch-iddcx.ps1"
+    $env:RLVD_IDDCX_ROOT = $iddcxRoot
+}

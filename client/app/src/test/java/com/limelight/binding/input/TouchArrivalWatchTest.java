@@ -17,7 +17,7 @@ public class TouchArrivalWatchTest {
         long end = now + TouchArrivalWatch.PERIOD_MS;
         while (now <= end) {
             watch.sample(now);
-            String got = watch.delivered(now);
+            String got = watch.delivered(now, 0);
             if (got != null) line = got;
             now += gapMs;
         }
@@ -50,7 +50,7 @@ public class TouchArrivalWatchTest {
         String line = null;
         for (int i = 0; i < 10 && line == null; i++) {
             watch.sample(now);
-            line = watch.delivered(now);
+            line = watch.delivered(now, 0);
             now += TouchArrivalWatch.PAUSE_MS + 400;
         }
         // Pauses alone are normal use: no gaps, so nothing to report.
@@ -65,7 +65,7 @@ public class TouchArrivalWatchTest {
         while (now <= end) {
             // A busy UI thread: samples kept their 8 ms, five at a time arrive 40 ms apart.
             for (int i = 4; i >= 0; i--) watch.sample(now - i * 8);
-            String got = watch.delivered(now);
+            String got = watch.delivered(now, 0);
             if (got != null) line = got;
             now += 40;
         }
@@ -75,14 +75,42 @@ public class TouchArrivalWatchTest {
     }
 
     @Test
+    public void aSingleDelayedBatchDistinguishesDeliveryAgeFromHandlingTime() {
+        drag(8);
+        for (int i = 0; i < 5; i++) watch.sample(now + i * 8);
+        now += 56;
+        assertNull(watch.delivered(now, 3));
+        now += 8;
+        String delayed = drag(8);
+        assertNotNull(delayed);
+        assertTrue(delayed, delayed.contains("1 longer, longest 64 ms"));
+        assertTrue(delayed, delayed.contains("4 historical samples, max age 24 ms, max handling 3 ms"));
+        String recovered = drag(8);
+        assertNotNull(recovered);
+        assertTrue(recovered, recovered.contains("0 historical samples, max age 0 ms, max handling 0 ms"));
+        assertNull(drag(8));
+    }
+
+    @Test
+    public void slowHandlingIsVisibleEvenWithEvenlySpacedSamples() {
+        drag(8);
+        watch.sample(now);
+        assertNull(watch.delivered(now, 29));
+        now += 32;
+        String line = drag(8);
+        assertNotNull(line);
+        assertTrue(line, line.contains("max age 0 ms, max handling 29 ms"));
+    }
+
+    @Test
     public void onlyFewLongGapsAreNotChoppy() {
         drag(8);
         watch.sample(now);
-        assertNull(watch.delivered(now));
+        assertNull(watch.delivered(now, 0));
         for (int i = 0; i < TouchArrivalWatch.CHOPPY_GAPS - 1; i++) {
             now += 40;
             watch.sample(now);
-            watch.delivered(now);
+            watch.delivered(now, 0);
         }
         assertNull(drag(8));
     }

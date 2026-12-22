@@ -58,6 +58,14 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[derive(Default)]
 pub struct GameFiles {
+    inner: Arc<Inner>,
+}
+
+/// The shared state behind [`GameFiles`], in an `Arc` so a restore asked
+/// for while the restore thread is gone can run on a one-off thread of
+/// its own instead of inline where it was decided.
+#[derive(Default)]
+struct Inner {
     /// Devices whose stream may have written keys in this run. Their journal entries are
     /// theirs until they leave the session; every other entry is due to go back.
     written: Mutex<BTreeSet<String>>,
@@ -83,7 +91,7 @@ impl GameFiles {
     /// no device wrote anything.
     pub fn sync(&self, directory: &Path, present: impl FnOnce() -> Option<BTreeSet<String>>) {
         {
-            let mut written = locked(&self.written);
+            let mut written = locked(&self.inner.written);
             if written.is_empty() {
                 return;
             }
@@ -101,14 +109,14 @@ impl GameFiles {
     /// A device was unpaired or turned off: its keys go back even though its session may
     /// linger until the grace period ends.
     pub fn release_device(&self, directory: &Path, device: &str) {
-        if locked(&self.written).remove(device) {
+        if locked(&self.inner.written).remove(device) {
             self.request(directory);
         }
     }
     /// Every key the host changed goes back, whatever the sessions do (unpair all, the start
     /// after a crash).
     pub fn release_all(&self, directory: &Path) {
-        locked(&self.written).clear();
+        locked(&self.inner.written).clear();
         self.request(directory);
     }
     /// A clean shutdown: every key goes back, waiting at most `wait`. What is not back by then
@@ -124,61 +132,56 @@ impl GameFiles {
     }
     /// Wait, at most `wait`, until every restore asked for so far has run. True when they have.
     pub fn flush(&self, wait: Duration) -> bool {
-        let progress = locked(&self.progress);
+        let progress = locked(&self.inner.progress);
         let asked = progress.asked;
         let (progress, _) = self
+            .inner
             .settled
             .wait_timeout_while(progress, wait, |progress| progress.done < asked)
             .unwrap_or_else(PoisonError::into_inner);
         progress.done >= asked
     }
 
-    /// Have every journaled key of a device that left put back: on the restore thread, or
-    /// here without one (it could not start, or in tests).
+    /// Have every journaled key of a device that left put back: on the
+    /// restore thread, or on a one-off thread of its own when that thread
+    /// is gone (it could not start, or it stopped). Never inline here: a
+    /// restore decides under locks its caller may hold (the session
+    /// lock), and a slow file must not hold them.
     fn request(&self, directory: &Path) {
         let asked = {
-            let mut progress = locked(&self.progress);
+            let mut progress = locked(&self.inner.progress);
             progress.asked += 1;
             progress.asked
         };
-        let sent = locked(&self.worker)
+        let sent = locked(&self.inner.worker)
             .as_ref()
             .is_some_and(|worker| worker.send(()).is_ok());
-        if !sent {
-            self.restore_ended(directory);
+        if sent {
+            return;
+        }
+        let inner = self.inner.clone();
+        let directory = directory.to_path_buf();
+        let spawned = std::thread::Builder::new()
+            .name("game-files-restore".into())
+            .spawn(move || {
+                restore_ended_inner(&inner, &directory);
+                finished_inner(&inner, asked);
+            });
+        if let Err(error) = spawned {
+            // Last resort when no thread can start at all: the keys stay
+            // journaled for the next start either way.
+            tracing::error!(%error, "no thread for a managed game file restore; the keys stay changed until the next host start");
             self.finished(asked);
         }
     }
     fn finished(&self, asked: u64) {
-        let mut progress = locked(&self.progress);
-        progress.done = progress.done.max(asked);
-        self.settled.notify_all();
+        finished_inner(&self.inner, asked);
     }
 
     /// Put back every journaled key of a device that is not streaming. True when one could not
     /// be, and stays journaled to be tried again.
     fn restore_ended(&self, directory: &Path) -> bool {
-        let _journal = locked(&self.journal);
-        // Read under the journal lock: a device that started a new stream since its restore was
-        // asked for owns its entries again, and they go back when that stream ends.
-        let running = locked(&self.written).clone();
-        match game_files::restore(
-            &directory.join(JOURNAL_FILE),
-            Scope::Except(&running),
-            ACCESS,
-        ) {
-            Ok(report) => {
-                log_restore(&report);
-                !report.failed.is_empty()
-            }
-            Err(error) => {
-                tracing::error!(
-                    error = format!("{error:#}"),
-                    "the game files journal could not be read or saved; the keys in it stay changed, and it is tried again"
-                );
-                true
-            }
-        }
+        restore_ended_inner(&self.inner, directory)
     }
 
     /// Write `targets` for `device` and note it for the restore.
@@ -188,9 +191,9 @@ impl GameFiles {
         device: &str,
         targets: &[game_files::Target],
     ) -> Option<Report> {
-        let _journal = locked(&self.journal);
+        let _journal = locked(&self.inner.journal);
         // Noted first: a write that half succeeded is still the session's to put back.
-        locked(&self.written).insert(device.to_owned());
+        locked(&self.inner.written).insert(device.to_owned());
         match game_files::apply(&directory.join(JOURNAL_FILE), device, targets, ACCESS) {
             Ok(report) => Some(report),
             Err(error) => {
@@ -201,6 +204,38 @@ impl GameFiles {
                 );
                 None
             }
+        }
+    }
+}
+
+fn finished_inner(inner: &Inner, asked: u64) {
+    let mut progress = locked(&inner.progress);
+    progress.done = progress.done.max(asked);
+    inner.settled.notify_all();
+}
+
+/// [`GameFiles::restore_ended`] on shared state, for the one-off fallback
+/// thread [`GameFiles::request`] spawns when the restore thread is gone.
+fn restore_ended_inner(inner: &Inner, directory: &Path) -> bool {
+    let _journal = locked(&inner.journal);
+    // Read under the journal lock: a device that started a new stream since its restore was
+    // asked for owns its entries again, and they go back when that stream ends.
+    let running = locked(&inner.written).clone();
+    match game_files::restore(
+        &directory.join(JOURNAL_FILE),
+        Scope::Except(&running),
+        ACCESS,
+    ) {
+        Ok(report) => {
+            log_restore(&report);
+            !report.failed.is_empty()
+        }
+        Err(error) => {
+            tracing::error!(
+                error = format!("{error:#}"),
+                "the game files journal could not be read or saved; the keys in it stay changed, and it is tried again"
+            );
+            true
         }
     }
 }
@@ -223,9 +258,9 @@ pub fn start(h: &Shared) {
         .name("game-files".into())
         .spawn(move || restorer(&host, &receiver))
     {
-        Ok(_) => *locked(&h.game_files.worker) = Some(sender),
+        Ok(_) => *locked(&h.game_files.inner.worker) = Some(sender),
         Err(error) => {
-            tracing::error!(%error, "no thread for managed game file restores; they run where they are decided");
+            tracing::error!(%error, "no thread for managed game file restores; a one-off thread runs each restore");
         }
     }
     h.game_files.release_all(&h.directory);
@@ -291,7 +326,7 @@ fn restorer(host: &Weak<Host>, receiver: &Receiver<()>) {
             return;
         };
         let files = &h.game_files;
-        let asked = locked(&files.progress).asked;
+        let asked = locked(&files.inner.progress).asked;
         let failed = files.restore_ended(&h.directory);
         files.finished(asked);
         retry = failed.then(|| {
@@ -380,22 +415,44 @@ fn is_local_disk_path(path: &Path) -> bool {
     }
 }
 
-/// Do two paths name the same file? A user path may not exist yet, and save
-/// files are written plainly, maybe with short or linked folder names.
+/// Do two paths name the same file? Canonicalizes under [`ACCESS`] (as the signed-in user,
+/// never as SYSTEM) and rejects symlinks/junctions that resolve off a local disk.
 fn same_file(a: &Path, b: &Path) -> bool {
     if !is_local_disk_path(a) || !is_local_disk_path(b) {
         return false;
     }
-    let normal = |path: &Path| {
-        let path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        let path = path
+    let canonicalize_as_user = |path: &Path| -> Option<PathBuf> {
+        let mut resolved = None;
+        let _ = ACCESS(&mut || {
+            if let Ok(canon) = std::fs::canonicalize(path) {
+                resolved = Some(canon);
+            }
+        });
+        resolved
+    };
+    let normal = |path: &Path| -> Option<String> {
+        let resolved = match canonicalize_as_user(path) {
+            Some(canon) => {
+                if !is_local_disk_path(&canon) {
+                    return None;
+                }
+                canon
+            }
+            None => path.to_owned(),
+        };
+        let path = resolved
             .to_string_lossy()
             .replace('/', "\\")
             .to_ascii_lowercase();
-        path.strip_prefix(r"\\?\")
-            .map_or(path.clone(), str::to_owned)
+        Some(
+            path.strip_prefix(r"\\?\")
+                .map_or(path.clone(), str::to_owned),
+        )
     };
-    normal(a) == normal(b)
+    match (normal(a), normal(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -525,6 +582,9 @@ mod tests {
             .sync(&h.directory, || Some(BTreeSet::from(["phone".to_owned()])));
         assert!(std::fs::read_to_string(&file).unwrap().contains("=120"));
         h.game_files.sync(&h.directory, || Some(BTreeSet::new()));
+        // No restore thread was started: the fallback ran on its own
+        // thread, which the flush waits for.
+        assert!(h.game_files.flush(Duration::from_secs(10)));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), INI);
     }
 
@@ -574,11 +634,13 @@ mod tests {
         h.game_files.release_device(&h.directory, "tv");
         assert!(std::fs::read_to_string(&file).unwrap().contains("=60"));
         h.game_files.release_device(&h.directory, "phone");
+        assert!(h.game_files.flush(Duration::from_secs(10)));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), INI);
         // A run that stopped without its restore: the next start puts it back.
         launching(h, &app, &args("phone", "1920x1080x90"));
         let restarted = GameFiles::default();
         restarted.release_all(&h.directory);
+        assert!(restarted.flush(Duration::from_secs(10)));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), INI);
     }
 
@@ -591,6 +653,7 @@ mod tests {
         assert!(std::fs::read_to_string(&file).unwrap().contains("=60"));
         // Unpaired or turned off from either screen.
         crate::nvhttp::release_device(h, "phone");
+        assert!(h.game_files.flush(Duration::from_secs(10)));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), INI);
     }
 
@@ -600,7 +663,7 @@ mod tests {
         let h = &f.host;
         let (app, file) = game(&f);
         start(h);
-        assert!(locked(&h.game_files.worker).is_some());
+        assert!(locked(&h.game_files.inner.worker).is_some());
         launching(h, &app, &args("phone", "1920x1080x60"));
         assert!(std::fs::read_to_string(&file).unwrap().contains("=60"));
         h.game_files.sync(&h.directory, || Some(BTreeSet::new()));
@@ -610,7 +673,7 @@ mod tests {
         assert!(std::fs::read_to_string(&file).unwrap().contains("=90"));
         h.game_files.shutdown(&h.directory, Duration::from_secs(10));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), INI);
-        assert!(locked(&h.game_files.written).is_empty());
+        assert!(locked(&h.game_files.inner.written).is_empty());
     }
 
     #[test]

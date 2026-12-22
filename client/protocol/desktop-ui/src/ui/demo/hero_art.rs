@@ -40,7 +40,11 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
 #[inline]
 fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     let t = t.clamp(0.0, 1.0);
-    [lerp(a[0], b[0], t), lerp(a[1], b[1], t), lerp(a[2], b[2], t)]
+    [
+        lerp(a[0], b[0], t),
+        lerp(a[1], b[1], t),
+        lerp(a[2], b[2], t),
+    ]
 }
 
 #[inline]
@@ -89,9 +93,12 @@ fn render_racing_alpine_dusk() -> ColorImage {
         let u = x as f32 / W as f32;
         let valley = 1.0 - (-((u - 0.65) / 0.24).powi(2)).exp() * 0.62;
         far_mtn[x] = horizon_y - (0.11 + ridge(u * 1.35, 1.2).abs() * 0.19) * valley;
-        mid_mtn[x] = horizon_y + 0.01 - (0.06 + ridge(u * 2.1, 4.7).abs() * 0.14) * (0.45 + 0.55 * valley);
+        mid_mtn[x] =
+            horizon_y + 0.01 - (0.06 + ridge(u * 2.1, 4.7).abs() * 0.14) * (0.45 + 0.55 * valley);
         let side_wall = smoothstep(0.42, 0.0, u) * 0.26 + smoothstep(0.76, 1.0, u) * 0.16;
-        near_cliff[x] = horizon_y + 0.04 - side_wall - ridge(u * 3.8, 9.2).abs() * 0.05 * (side_wall * 3.0 + 0.25);
+        near_cliff[x] = horizon_y + 0.04
+            - side_wall
+            - ridge(u * 3.8, 9.2).abs() * 0.05 * (side_wall * 3.0 + 0.25);
     }
 
     for y in 0..H {
@@ -125,7 +132,8 @@ fn render_racing_alpine_dusk() -> ColorImage {
                 // Subtle high-altitude twilight clouds catching coral rim light
                 let cloud_band = smoothstep(0.10, 0.26, v) * smoothstep(0.46, 0.28, v);
                 if cloud_band > 0.01 {
-                    let c = ((u * 8.5 + v * 4.0).sin() * (u * 19.0 - v * 11.0).cos() * 0.5 + 0.5).powf(2.2);
+                    let c = ((u * 8.5 + v * 4.0).sin() * (u * 19.0 - v * 11.0).cos() * 0.5 + 0.5)
+                        .powf(2.2);
                     let lit = (-((u - sun_x).abs() * 2.4)).exp();
                     let cloud_col = lerp_rgb([0.28, 0.18, 0.34], [0.98, 0.62, 0.40], lit);
                     rgb = lerp_rgb(rgb, cloud_col, c * cloud_band * 0.42);
@@ -144,9 +152,12 @@ fn render_racing_alpine_dusk() -> ColorImage {
             // Layered crisp alpine peaks with atmospheric coral-violet rim haze
             if v >= far_mtn[x] && v < horizon_y + 0.06 {
                 let depth = ((v - far_mtn[x]) / 0.14).clamp(0.0, 1.0);
-                let rim = smoothstep(0.014, 0.0, v - far_mtn[x]) * (-((u - sun_x).abs() * 2.5)).exp();
+                let rim =
+                    smoothstep(0.014, 0.0, v - far_mtn[x]) * (-((u - sun_x).abs() * 2.5)).exp();
                 let base = lerp_rgb([0.21, 0.17, 0.30], [0.11, 0.10, 0.20], depth);
-                let snow = smoothstep(0.45, 0.85, (u * 38.0 + v * 28.0).sin().abs()) * (1.0 - depth) * 0.24;
+                let snow = smoothstep(0.45, 0.85, (u * 38.0 + v * 28.0).sin().abs())
+                    * (1.0 - depth)
+                    * 0.24;
                 rgb = [
                     base[0] + rim * 0.55 + snow * 0.65,
                     base[1] + rim * 0.28 + snow * 0.48,
@@ -155,9 +166,14 @@ fn render_racing_alpine_dusk() -> ColorImage {
             }
             if v >= mid_mtn[x] && v < horizon_y + 0.08 {
                 let depth = ((v - mid_mtn[x]) / 0.12).clamp(0.0, 1.0);
-                let rim = smoothstep(0.008, 0.0, v - mid_mtn[x]) * (-((u - sun_x).abs() * 2.0)).exp();
+                let rim =
+                    smoothstep(0.008, 0.0, v - mid_mtn[x]) * (-((u - sun_x).abs() * 2.0)).exp();
                 let base = lerp_rgb([0.13, 0.11, 0.20], [0.06, 0.06, 0.12], depth);
-                rgb = [base[0] + rim * 0.42, base[1] + rim * 0.20, base[2] + rim * 0.18];
+                rgb = [
+                    base[0] + rim * 0.42,
+                    base[1] + rim * 0.20,
+                    base[2] + rim * 0.18,
+                ];
             }
 
             // Lower half: wet-asphalt coastal S-curve motorsport highway + ocean glimmer on right
@@ -181,12 +197,20 @@ fn render_racing_alpine_dusk() -> ColorImage {
                     // Crisp glowing ruby-crimson curb edges & dual speed-trail tail-light ribbons
                     let edge_dist = (1.0 - abs_off / road_half).clamp(0.0, 1.0);
                     let curb = smoothstep(0.055, 0.012, edge_dist);
-                    let dash = if ((p.powf(-0.45) * 4.0) as i32) % 2 == 0 { 1.0 } else { 0.25 };
+                    let dash = if ((p.powf(-0.45) * 4.0) as i32) % 2 == 0 {
+                        1.0
+                    } else {
+                        0.25
+                    };
                     road = lerp_rgb(road, [0.95, 0.26, 0.38], curb * 0.72 * dash);
 
                     // Center dashed amber-white lane markings
                     let center_line = smoothstep(0.030, 0.008, lane_u.abs());
-                    let c_dash = if ((p.powf(-0.42) * 3.2) as i32) % 2 == 0 { 1.0 } else { 0.0 };
+                    let c_dash = if ((p.powf(-0.42) * 3.2) as i32) % 2 == 0 {
+                        1.0
+                    } else {
+                        0.0
+                    };
                     road = lerp_rgb(road, [1.0, 0.86, 0.68], center_line * c_dash * 0.75);
 
                     // Luminous ruby twin taillight streaks sweeping along right lane
@@ -198,7 +222,8 @@ fn render_racing_alpine_dusk() -> ColorImage {
                     road[2] += trail_glow * 0.24;
 
                     // Warm golden headlight wash in oncoming left lane
-                    let head = (-((lane_u + 0.34) / 0.06).powi(2)).exp() * smoothstep(0.08, 0.48, p);
+                    let head =
+                        (-((lane_u + 0.34) / 0.06).powi(2)).exp() * smoothstep(0.08, 0.48, p);
                     road[0] += head * 0.58;
                     road[1] += head * 0.42;
                     road[2] += head * 0.22;
@@ -227,7 +252,11 @@ fn render_racing_alpine_dusk() -> ColorImage {
 
             // Dramatic dark foreground cliff framing edges
             if v >= near_cliff[x] && v < horizon_y + 0.09 && (u < 0.34 || u > 0.83) {
-                let edge_fade = if u < 0.34 { smoothstep(0.34, 0.18, u) } else { smoothstep(0.83, 0.94, u) };
+                let edge_fade = if u < 0.34 {
+                    smoothstep(0.34, 0.18, u)
+                } else {
+                    smoothstep(0.83, 0.94, u)
+                };
                 let cliff = [0.045, 0.045, 0.075];
                 rgb = lerp_rgb(rgb, cliff, edge_fade);
             }
@@ -252,18 +281,21 @@ fn render_open_world_archipelago() -> ColorImage {
     let mut spire_wall = vec![0.0_f32; W];
     for x in 0..W {
         let u = x as f32 / W as f32;
-        far_peaks[x] = water_y - 0.10 - ridge(u * 1.6, 2.3).abs() * 0.26 - smoothstep(0.38, 0.12, u) * 0.14;
+        far_peaks[x] =
+            water_y - 0.10 - ridge(u * 1.6, 2.3).abs() * 0.26 - smoothstep(0.38, 0.12, u) * 0.14;
         // Dramatic mid-ground archipelago island + clifftop citadel silhouette around x = 0.34 & 0.78
         let left_isle = (-((u - 0.30) / 0.18).powi(2)).exp() * 0.24;
         let right_isle = (-((u - 0.82) / 0.15).powi(2)).exp() * 0.28;
         let citadel_spire = (-((u - 0.795) / 0.012).powi(2)).exp() * 0.11
             + (-((u - 0.822) / 0.009).powi(2)).exp() * 0.08
             + (-((u - 0.772) / 0.010).powi(2)).exp() * 0.06;
-        mid_isle[x] = water_y - left_isle - right_isle - citadel_spire - ridge(u * 4.5, 6.1).abs() * 0.045;
+        mid_isle[x] =
+            water_y - left_isle - right_isle - citadel_spire - ridge(u * 4.5, 6.1).abs() * 0.045;
         // Crisp foreground pine/cliff silhouette framing far left & far right edges
         let fg_l = smoothstep(0.24, 0.0, u) * 0.30;
         let fg_r = smoothstep(0.86, 1.0, u) * 0.22;
-        spire_wall[x] = water_y + 0.04 - fg_l - fg_r - (u * 85.0).sin().abs() * 0.018 * (fg_l + fg_r) * 3.0;
+        spire_wall[x] =
+            water_y + 0.04 - fg_l - fg_r - (u * 85.0).sin().abs() * 0.018 * (fg_l + fg_r) * 3.0;
     }
 
     for y in 0..H {
@@ -295,7 +327,8 @@ fn render_open_world_archipelago() -> ColorImage {
                 // Soft painted golden-lit cumulus bands
                 let cloud_v = smoothstep(0.06, 0.24, v) * smoothstep(0.48, 0.28, v);
                 if cloud_v > 0.01 {
-                    let c = ((u * 7.2 + v * 3.5).sin() * (u * 15.5 - v * 9.0).cos() * 0.5 + 0.5).powf(2.0);
+                    let c = ((u * 7.2 + v * 3.5).sin() * (u * 15.5 - v * 9.0).cos() * 0.5 + 0.5)
+                        .powf(2.0);
                     let warm = (-((u - sun_x).abs() * 2.2)).exp();
                     let cloud_col = lerp_rgb([0.52, 0.64, 0.70], [1.0, 0.88, 0.66], warm);
                     rgb = lerp_rgb(rgb, cloud_col, c * cloud_v * 0.46);
@@ -306,7 +339,8 @@ fn render_open_world_archipelago() -> ColorImage {
             if v >= far_peaks[x] && v < water_y {
                 let h_in = ((v - far_peaks[x]) / 0.28).clamp(0.0, 1.0);
                 let mist = smoothstep(0.32, 0.62, v) * 0.42;
-                let ridge_lit = smoothstep(0.018, 0.0, v - far_peaks[x]) * (-((u - sun_x).abs() * 2.0)).exp();
+                let ridge_lit =
+                    smoothstep(0.018, 0.0, v - far_peaks[x]) * (-((u - sun_x).abs() * 2.0)).exp();
                 let mtn = lerp_rgb([0.22, 0.34, 0.41], [0.14, 0.23, 0.30], h_in);
                 let haze_col = [0.76, 0.68, 0.54];
                 rgb = lerp_rgb(mtn, haze_col, mist);
@@ -319,9 +353,12 @@ fn render_open_world_archipelago() -> ColorImage {
             if v >= mid_isle[x] && v < water_y + 0.03 {
                 let h_in = ((v - mid_isle[x]) / 0.24).clamp(0.0, 1.0);
                 let cliff_tex = ((u * 42.0 + v * 18.0).sin() * 0.5 + 0.5) * 0.12;
-                let sun_rim = smoothstep(0.012, 0.0, v - mid_isle[x]) * (-((u - sun_x).abs() * 2.6)).exp();
+                let sun_rim =
+                    smoothstep(0.012, 0.0, v - mid_isle[x]) * (-((u - sun_x).abs() * 2.6)).exp();
                 let rock = lerp_rgb([0.13, 0.19, 0.23], [0.08, 0.12, 0.16], h_in);
-                let foliage = smoothstep(0.0, 0.08, v - mid_isle[x]) * smoothstep(0.16, 0.06, v - mid_isle[x]) * 0.18;
+                let foliage = smoothstep(0.0, 0.08, v - mid_isle[x])
+                    * smoothstep(0.16, 0.06, v - mid_isle[x])
+                    * 0.18;
                 rgb = [
                     rock[0] + cliff_tex * 0.55 + sun_rim * 0.62 + foliage * 0.12,
                     rock[1] + cliff_tex * 0.50 + sun_rim * 0.46 + foliage * 0.34,
@@ -339,7 +376,8 @@ fn render_open_world_archipelago() -> ColorImage {
                     water = lerp_rgb(water, [0.06, 0.11, 0.15], 0.55);
                 }
                 // Shimmering golden solar reflection path across water
-                let path = (-((u - sun_x) / (0.06 + p * 0.18)).powi(2)).exp() * (0.40 + 0.60 * ripple);
+                let path =
+                    (-((u - sun_x) / (0.06 + p * 0.18)).powi(2)).exp() * (0.40 + 0.60 * ripple);
                 water[0] += path * 0.85;
                 water[1] += path * 0.62;
                 water[2] += path * 0.30;
@@ -359,7 +397,11 @@ fn render_open_world_archipelago() -> ColorImage {
 
             // Crisp dark pine/rock foreground silhouettes at far edges
             if v >= spire_wall[x] && (u < 0.24 || u > 0.85) {
-                let edge = if u < 0.24 { smoothstep(0.24, 0.10, u) } else { smoothstep(0.85, 0.96, u) };
+                let edge = if u < 0.24 {
+                    smoothstep(0.24, 0.10, u)
+                } else {
+                    smoothstep(0.85, 0.96, u)
+                };
                 rgb = lerp_rgb(rgb, [0.04, 0.06, 0.09], edge * 0.92);
             }
 
@@ -420,7 +462,11 @@ fn render_space_sim_nebula() -> ColorImage {
                     (0.26 + lit * 0.62) * stripes,
                 ];
                 let limb = smoothstep(0.68, 1.0, d / pr) * lit;
-                rgb = [planet[0] + limb * 0.35, planet[1] + limb * 0.42, planet[2] + limb * 0.55];
+                rgb = [
+                    planet[0] + limb * 0.35,
+                    planet[1] + limb * 0.42,
+                    planet[2] + limb * 0.55,
+                ];
             }
             let grain = (hash2(x as u32 ^ 0x3311, y as u32) - 0.5) * 0.01;
             pixels[y * W + x] = to_color(rgb, grain);
@@ -447,7 +493,11 @@ fn render_ocean_pelagic_canyon() -> ColorImage {
             let canyon_r = smoothstep(0.70 + v * 0.10, 0.94, u);
             let wall = (canyon_l + canyon_r).clamp(0.0, 1.0) * smoothstep(0.18, 0.55, v);
             if wall > 0.01 {
-                let bio = smoothstep(0.72, 0.96, (u * 36.0 + v * 28.0).sin() * (u * 21.0 - v * 19.0).cos());
+                let bio = smoothstep(
+                    0.72,
+                    0.96,
+                    (u * 36.0 + v * 28.0).sin() * (u * 21.0 - v * 19.0).cos(),
+                );
                 let rock = [0.02 + bio * 0.05, 0.05 + bio * 0.45, 0.09 + bio * 0.52];
                 rgb = lerp_rgb(rgb, rock, wall);
             }

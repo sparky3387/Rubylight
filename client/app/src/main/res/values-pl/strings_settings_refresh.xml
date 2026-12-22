@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="settings_global_context">Domyślne dla wszystkich komputerów. Każdy komputer może mieć własne ustawienia strumienia.</string>
-    <string name="settings_changes_saved">Zmiany zapisują się automatycznie</string>
     <string name="settings_search_results">Wyniki wyszukiwania</string>
     <string name="settings_back_to_search">Wróć do wyników wyszukiwania</string>
     <string name="settings_back_to_overview">Wróć do ustawień</string>

@@ -20,21 +20,31 @@ pub const RUBYLIGHT: &str = "<?xml version=\"1.0\" encoding=\"utf-8\"?><root sta
         <FrameLimiterEnabled>1</FrameLimiterEnabled><VirtualDisplayFrameLimiterEnabled>0</VirtualDisplayFrameLimiterEnabled>\
         <FrameLimiterFpsLimitMilliHz>119880</FrameLimiterFpsLimitMilliHz><VirtualDisplayCapable>true</VirtualDisplayCapable>\
         <VirtualDisplayDriverReady>false</VirtualDisplayDriverReady><ControllerPreparation>1</ControllerPreparation>\
-        <VirtualDisplayHDRCapable>true</VirtualDisplayHDRCapable><ServerCommand>Sleep</ServerCommand>\
+        <VirtualDisplayHDRCapable>true</VirtualDisplayHDRCapable>\
+        <PairingGuide>1</PairingGuide><ServerCommand>Sleep</ServerCommand>\
         <ServerCommand></ServerCommand></root>";
 
 #[test]
 fn the_hosts_last_failure_is_read_when_it_says_one() {
-    assert_eq!(ServerInfo::parse(RUBYLIGHT, 47989).unwrap().last_failure, None);
+    assert_eq!(
+        ServerInfo::parse(RUBYLIGHT, 47989).unwrap().last_failure,
+        None
+    );
     let reply = RUBYLIGHT.replace(
         "<RustHostSessionCount>",
         "<RustHostLastFailure> HDR is on, but the display is not in HDR &amp; mode </RustHostLastFailure><RustHostSessionCount>",
     );
     assert_eq!(
-        ServerInfo::parse(&reply, 47989).unwrap().last_failure.as_deref(),
+        ServerInfo::parse(&reply, 47989)
+            .unwrap()
+            .last_failure
+            .as_deref(),
         Some("HDR is on, but the display is not in HDR & mode")
     );
-    let empty = RUBYLIGHT.replace("<RustHostSessionCount>", "<RustHostLastFailure></RustHostLastFailure><RustHostSessionCount>");
+    let empty = RUBYLIGHT.replace(
+        "<RustHostSessionCount>",
+        "<RustHostLastFailure></RustHostLastFailure><RustHostSessionCount>",
+    );
     assert_eq!(ServerInfo::parse(&empty, 47989).unwrap().last_failure, None);
 }
 
@@ -92,7 +102,6 @@ fn rubylight_reply() {
         Feature::AppUuids,
         Feature::LaunchByUuid,
         Feature::FractionalRefresh,
-        Feature::HostVrr,
         Feature::RuntimeBitrate,
         Feature::PyroWave,
         Feature::PyroWaveRecords,
@@ -100,6 +109,7 @@ fn rubylight_reply() {
         Feature::NetworkPath,
         Feature::FrameLimiterStatus,
         Feature::ControllerPreparation,
+        Feature::PairingGuide,
         Feature::RemoteSessionTiles,
         Feature::HostTiming,
         Feature::WebUi,
@@ -126,7 +136,10 @@ fn rubylight_reply() {
 #[test]
 fn a_3_0_beta_host_has_records_and_the_features_of_its_version() {
     for version in ["3.0.0-beta.1", "3.0.0-alpha.3", "3.0.0", "3.1.0-rc.2"] {
-        let reply = RUBYLIGHT.replace("<RustHostVersion>2.2.21", &format!("<RustHostVersion>{version}"));
+        let reply = RUBYLIGHT.replace(
+            "<RustHostVersion>2.2.21",
+            &format!("<RustHostVersion>{version}"),
+        );
         let caps = ServerInfo::parse(&reply, 47989).unwrap().capabilities;
         assert_eq!(caps.host_version(), Some(version));
         for feature in [Feature::PyroWave, Feature::PyroWaveRecords] {
@@ -135,26 +148,56 @@ fn a_3_0_beta_host_has_records_and_the_features_of_its_version() {
     }
     // A host older than records still does not get them.
     let old = RUBYLIGHT.replace("<RustHostVersion>2.2.21", "<RustHostVersion>1.9.0");
-    assert!(!ServerInfo::parse(&old, 47989).unwrap().capabilities.has(Feature::PyroWaveRecords));
+    assert!(
+        !ServerInfo::parse(&old, 47989)
+            .unwrap()
+            .capabilities
+            .has(Feature::PyroWaveRecords)
+    );
 }
 
 #[test]
 fn native_api_version_decides_the_native_api() {
-    let native = |reply: &str| ServerInfo::parse(reply, 47989).unwrap().capabilities.availability(Feature::NativeApi);
-    let with = |version: &str| RUBYLIGHT.replace("<NetworkPathVersion>",
-        &format!("<NativeApiVersion>{version}</NativeApiVersion><NetworkPathVersion>"));
+    let native = |reply: &str| {
+        ServerInfo::parse(reply, 47989)
+            .unwrap()
+            .capabilities
+            .availability(Feature::NativeApi)
+    };
+    let with = |version: &str| {
+        RUBYLIGHT.replace(
+            "<NetworkPathVersion>",
+            &format!("<NativeApiVersion>{version}</NativeApiVersion><NetworkPathVersion>"),
+        )
+    };
     assert_eq!(native(&with("1")), Availability::Supported);
     // A newer host also serves v1.
     assert_eq!(native(&with("2")), Availability::Supported);
     // A Rubylight host before 3.0 has no field: update it. Never a silent classic fallback.
-    assert_eq!(native(RUBYLIGHT), Availability::Unsupported(Some(Reason::UpdateHost)));
+    assert_eq!(
+        native(RUBYLIGHT),
+        Availability::Unsupported(Some(Reason::UpdateHost))
+    );
     // 0: plain HTTP or an unpaired certificate.
-    assert_eq!(native(&with("0")), Availability::Unsupported(Some(Reason::Pair)));
-    assert_eq!(native(&with("1").replace("<PairStatus>1", "<PairStatus>0")),
-        Availability::Unsupported(Some(Reason::Pair)));
+    assert_eq!(
+        native(&with("0")),
+        Availability::Unsupported(Some(Reason::Pair))
+    );
+    assert_eq!(
+        native(&with("1").replace("<PairStatus>1", "<PairStatus>0")),
+        Availability::Unsupported(Some(Reason::Pair))
+    );
     let info = ServerInfo::parse(&with("1"), 47989).unwrap();
     assert_eq!(info.capabilities.evidence().unwrap().native_api_version, 1);
-    assert_eq!(ServerInfo::parse(RUBYLIGHT, 47989).unwrap().capabilities.evidence().unwrap().native_api_version, -1);
+    assert_eq!(
+        ServerInfo::parse(RUBYLIGHT, 47989)
+            .unwrap()
+            .capabilities
+            .evidence()
+            .unwrap()
+            .native_api_version,
+        -1
+    );
 }
 
 /// The cases HostCapabilitiesTest reads too, so the two parsers gate Sleep PC alike.
@@ -162,7 +205,10 @@ fn native_api_version_decides_the_native_api() {
 fn power_action_fields_decide_sleep() {
     let cases = include_str!("../../../../client/tests/fixtures/power/sleep-serverinfo.txt");
     let mut count = 0;
-    for line in cases.lines().filter(|l| !l.is_empty() && !l.starts_with('#')) {
+    for line in cases
+        .lines()
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+    {
         let (expected, reply) = line.split_once('|').unwrap();
         let expected = match expected {
             "supported" => Availability::Supported,
@@ -175,18 +221,39 @@ fn power_action_fields_decide_sleep() {
         };
         let caps = ServerInfo::parse(reply, 47989).unwrap().capabilities;
         assert_eq!(caps.availability(Feature::Sleep), expected, "{reply}");
-        assert_eq!(caps.supported().contains(&Feature::Sleep), expected.is_supported());
+        assert_eq!(
+            caps.supported().contains(&Feature::Sleep),
+            expected.is_supported()
+        );
         count += 1;
     }
     assert_eq!(count, 14);
-    let paired = ServerInfo::parse(&RUBYLIGHT.replace("<NetworkPathVersion>",
-        "<PowerActionVersion>1</PowerActionVersion><SleepSupported>1</SleepSupported>\
-             <SleepAllowed>0</SleepAllowed><NetworkPathVersion>"), 47989).unwrap();
+    let paired = ServerInfo::parse(
+        &RUBYLIGHT.replace(
+            "<NetworkPathVersion>",
+            "<PowerActionVersion>1</PowerActionVersion><SleepSupported>1</SleepSupported>\
+             <SleepAllowed>0</SleepAllowed><NetworkPathVersion>",
+        ),
+        47989,
+    )
+    .unwrap();
     let evidence = paired.capabilities.evidence().unwrap();
-    assert_eq!((evidence.power_action_version, evidence.sleep_supported, evidence.sleep_allowed), (1, true, false));
+    assert_eq!(
+        (
+            evidence.power_action_version,
+            evidence.sleep_supported,
+            evidence.sleep_allowed
+        ),
+        (1, true, false)
+    );
     // The host's Sleep server command is not the power API.
-    assert_eq!(ServerInfo::parse(RUBYLIGHT, 47989).unwrap().capabilities.availability(Feature::Sleep),
-        Availability::Unsupported(Some(Reason::UpdateHost)));
+    assert_eq!(
+        ServerInfo::parse(RUBYLIGHT, 47989)
+            .unwrap()
+            .capabilities
+            .availability(Feature::Sleep),
+        Availability::Unsupported(Some(Reason::UpdateHost))
+    );
     assert!(!HostCapabilities::UNKNOWN.has(Feature::Sleep));
 }
 
@@ -200,17 +267,29 @@ fn hosts_without_the_field_get_the_classic_grid() {
     let gfe = "<root status_code=\"200\"><appversion>7.1.431.0</appversion><GfeVersion>2.1.0</GfeVersion>\
             <uniqueid>gfe</uniqueid><PairStatus>1</PairStatus><currentgame>0</currentgame>\
             <state>MJOLNIR_STATE_SERVER_AVAILABLE</state></root>";
-    let apollo = sunshine.replace("<currentgame>", "<Permission>119480064</Permission><currentgame>");
+    let apollo = sunshine.replace(
+        "<currentgame>",
+        "<Permission>119480064</Permission><currentgame>",
+    );
     for reply in [sunshine.to_owned(), gfe.to_owned(), apollo] {
         let caps = ServerInfo::parse(&reply, 47989).unwrap().capabilities;
         assert_eq!(caps.evidence().unwrap().native_api_version, -1, "{reply}");
-        assert_eq!(caps.availability(Feature::NativeApi), Availability::Unsupported(None), "{reply}");
+        assert_eq!(
+            caps.availability(Feature::NativeApi),
+            Availability::Unsupported(None),
+            "{reply}"
+        );
         assert!(!caps.has(Feature::NativeApi) && !caps.supported().contains(&Feature::NativeApi));
     }
     // A host never reached rules nothing out, but doesn't offer it either.
     assert!(!HostCapabilities::UNKNOWN.has(Feature::NativeApi));
     // The 2.6.x Rubylight reply (what the host's own test fixture carries) is also classic.
-    assert!(!ServerInfo::parse(RUBYLIGHT, 47989).unwrap().capabilities.has(Feature::NativeApi));
+    assert!(
+        !ServerInfo::parse(RUBYLIGHT, 47989)
+            .unwrap()
+            .capabilities
+            .has(Feature::NativeApi)
+    );
 }
 
 #[test]
@@ -264,21 +343,30 @@ fn invalid_replies() {
 fn parses_host_platform_element_for_os_aware_hints() {
     let base = "<root status_code=\"200\"><uniqueid>u</uniqueid><state>S_SERVER_FREE</state><PairStatus>1</PairStatus>";
     assert_eq!(
-        ServerInfo::parse(&format!("{base}<HostPlatform>windows</HostPlatform></root>"), 47989)
-            .unwrap()
-            .host_platform,
+        ServerInfo::parse(
+            &format!("{base}<HostPlatform>windows</HostPlatform></root>"),
+            47989
+        )
+        .unwrap()
+        .host_platform,
         HostPlatform::Windows
     );
     assert_eq!(
-        ServerInfo::parse(&format!("{base}<HostPlatform>Linux</HostPlatform></root>"), 47989)
-            .unwrap()
-            .host_platform,
+        ServerInfo::parse(
+            &format!("{base}<HostPlatform>Linux</HostPlatform></root>"),
+            47989
+        )
+        .unwrap()
+        .host_platform,
         HostPlatform::Linux
     );
     assert_eq!(
-        ServerInfo::parse(&format!("{base}<HostPlatform> macos </HostPlatform></root>"), 47989)
-            .unwrap()
-            .host_platform,
+        ServerInfo::parse(
+            &format!("{base}<HostPlatform> macos </HostPlatform></root>"),
+            47989
+        )
+        .unwrap()
+        .host_platform,
         HostPlatform::MacOs
     );
     assert_eq!(

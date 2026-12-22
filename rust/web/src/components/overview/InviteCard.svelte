@@ -2,7 +2,7 @@
   // Invites to play over the internet (docs/multiclient.md): a link that pairs one friend's
   // Nightjar as a guest, the links waiting and the friends paired from one.
   import Button from '../Button.svelte';
-  import Panel from '../Panel.svelte';
+  import Icon from '../Icon.svelte';
   import Select from '../Select.svelte';
   import { api, type GuestInvites, type GuestPermission, type InviteCreated } from '../../lib/api';
   import { copyText } from '../../lib/clipboard';
@@ -31,6 +31,7 @@
     running = 'create';
     try {
       made = await api.sessionGuests.invite(permission, inviteSeconds(lifetime));
+      open = true;
     } catch (error) {
       failed('Couldn’t make an invite', error);
       return;
@@ -61,9 +62,8 @@
     try {
       onchange?.(await api.sessionGuests.revokeInvite(id));
       if (made?.id === id) made = null;
-      notify('The invite no longer works', 'ok');
     } catch (error) {
-      failed('Couldn’t take the invite back', error);
+      failed('Couldn’t take the invite back', error, 'danger');
     } finally {
       running = null;
     }
@@ -80,7 +80,6 @@
     running = `friend:${uuid}`;
     try {
       onchange?.(await api.sessionGuests.removeInvited(uuid));
-      notify(`${name} was removed`, 'ok');
     } catch (error) {
       failed(`Couldn’t remove ${name}`, error);
     } finally {
@@ -89,16 +88,24 @@
   }
 </script>
 
-<Panel
-  title="Invite a friend"
-  description="A link that lets one person with Nightjar join the games you play, on your network or over the internet. No port forwarding and no PIN."
->
-  <div class="card">
-    {#if !open}
-      <div>
-        <Button size="sm" onclick={() => (open = true)}>Invite a friend</Button>
-      </div>
-    {:else}
+<section class="invite" aria-label="Guest access">
+  <button class="invite-action" aria-expanded={open} onclick={() => (open = !open)}>
+    <Icon name="plus" size={22} />
+    <span>
+      Invite a friend
+      {#if !open && (links.length || friends.length)}
+        <small>
+          {#if links.length}{links.length} unused {links.length === 1 ? 'link' : 'links'}{/if}
+          {#if links.length && friends.length} · {/if}
+          {#if friends.length}{friends.length} invited {friends.length === 1 ? 'device' : 'devices'}{/if}
+        </small>
+      {/if}
+    </span>
+    <Icon name="chevron" />
+  </button>
+  <div class="card" hidden={!open}>
+    <p class="muted">Share a link so one person can join your game in Nightjar, on your network or over the internet.</p>
+    {#if open}
       <div class="form">
         <Select
           aria-label="What your friend may do"
@@ -178,9 +185,37 @@
       </section>
     {/if}
   </div>
-</Panel>
+</section>
 
 <style>
+  .invite-action {
+    display: flex;
+    width: 100%;
+    align-items: center;
+    text-align: start;
+    cursor: pointer;
+    gap: var(--space-4);
+    min-height: var(--bar-height);
+    color: var(--ink);
+    background: none;
+    border: 0;
+    border-radius: var(--radius);
+    padding: var(--space-2);
+    font-size: var(--text-md);
+    font-weight: var(--weight-medium);
+  }
+  .card:not([hidden]) { animation: console-enter var(--duration-base) var(--ease-enter); }
+  .invite-action small {
+    display: block;
+    font-size: var(--text-xs);
+    font-weight: var(--weight-regular);
+    color: var(--muted);
+  }
+  .invite-action:hover { background: var(--sunken); }
+  .invite-action :global(svg:last-child) { margin-inline-start: auto; transform: rotate(90deg); }
+  .invite-action[aria-expanded='true'] :global(svg:last-child) { transform: rotate(-90deg); }
+  .card[hidden] { display: none; }
+
   .card {
     display: grid;
     gap: var(--space-3);
@@ -195,12 +230,13 @@
   .link {
     flex: 1 1 16rem;
     min-width: 0;
-    font-family: var(--font-mono, monospace);
+    font-family: var(--mono);
     font-size: var(--text-sm);
   }
   h3 {
-    margin: 0 0 var(--space-2);
-    font-size: var(--text-md);
+    margin: 0;
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
   }
   .rows {
     list-style: none;
@@ -213,7 +249,7 @@
     align-items: center;
     gap: var(--space-2) var(--space-3);
     min-height: var(--control-height);
-    padding-block: var(--space-2);
+    padding-block: var(--space-1);
   }
   .rows li + li {
     border-top: 1px solid var(--line);
@@ -236,10 +272,5 @@
   }
   .num {
     font-variant-numeric: tabular-nums;
-  }
-  @media (max-width: 40rem) {
-    .rows li {
-      grid-template-columns: minmax(0, 1fr);
-    }
   }
 </style>

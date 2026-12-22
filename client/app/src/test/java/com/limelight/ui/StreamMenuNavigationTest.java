@@ -31,6 +31,27 @@ import static org.junit.Assert.*;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 29, application = Application.class)
 public class StreamMenuNavigationTest {
+    @Test
+    public void quitOnLeaveShowsOneDestructiveExitAndRetainsTheDisconnectPolicy() {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            StreamMenu.Options state = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
+            state.disconnectQuits = true;
+            List<StreamMenu.Item> chosen = new ArrayList<>();
+            StreamMenu menu = new StreamMenu(activity, () -> state, chosen::add);
+            menu.show();
+            assertEquals(activity.getString(R.string.stream_leave_and_quit), menu.row(DISCONNECT).getText().toString());
+            assertNull(menu.row(QUIT_GAME));
+            assertNull(menu.row(CLOSE_GAME));
+            assertTrue(chosen.isEmpty());
+            assertTrue(StreamMenu.nativePage(state).stream()
+                    .anyMatch(entry -> entry.item == DISCONNECT && entry.destructive && entry.label == R.string.stream_leave_and_quit));
+            menu.row(DISCONNECT).performClick();
+            assertEquals(java.util.Collections.singletonList(DISCONNECT), chosen);
+        }
+    }
+
     /** As desktop Nightjar's: the game over the stream's mode from the shared model, the PC while the mode is unknown. */
     @Test
     public void theHeaderNamesTheGameOverTheStreamsMode() {
@@ -178,7 +199,7 @@ public class StreamMenuNavigationTest {
             assertEquals("Keyboard", menu.reveal(KEYBOARD).getText().toString());
             assertNotNull(menu.row(DISCONNECT));
             assertNotNull(menu.reveal(KEYBOARD_KEYS));
-            assertEquals(ControlCenterModel.QUICK, menu.module());
+            assertEquals(ControlCenterModel.CONTROLS_PC, menu.module());
             assertEquals("Open the PC’s menu", menu.reveal(HOST_MENU).getText().toString());
             assertEquals(ControlCenterModel.CONTROLS_PC, menu.module());
             menu.row(HOST_MENU).performClick();
@@ -225,9 +246,12 @@ public class StreamMenuNavigationTest {
             assertFalse("Keyboard is an action, not a switch", menu.row(KEYBOARD).isCheckable());
             assertEquals("the model's short label, as desktop Nightjar's", activity.getString(R.string.stream_tile_keyboard),
                     menu.row(KEYBOARD).getText().toString());
-            assertFalse("The PC keyboard is an action too", menu.row(PC_KEYBOARD).isCheckable());
+            assertNull("Only the on-screen keyboard stays on Quick", menu.row(PC_KEYBOARD));
+            assertFalse("The PC keyboard is an action too", menu.reveal(PC_KEYBOARD).isCheckable());
+            assertEquals(ControlCenterModel.CONTROLS_PC, menu.module());
             assertEquals(activity.getString(R.string.pc_keyboard_title), menu.row(PC_KEYBOARD).getText().toString());
             MaterialButton overlay = menu.reveal(OVERLAY);
+            assertEquals(ControlCenterModel.QUICK, menu.module());
             assertTrue(overlay.isCheckable());
             assertFalse(overlay.isChecked());
             assertTrue("A card says its state in words too",

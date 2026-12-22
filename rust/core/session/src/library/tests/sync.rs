@@ -240,10 +240,23 @@ fn battlenet_play_history_and_epic_box_art_are_read_from_the_launchers_files() {
         {"namespace": "evil", "id": "3", "keyImages": [
             {"type": "DieselGameBoxTall", "url": "https://user@cdn1.epicgames.com/x.jpg"}]},
         {"namespace": "none", "id": "4"},
+        null,
+        123,
+        {"namespace": "null-images", "id": "5", "keyImages": null},
+        {"namespace": "bad-images", "id": "6", "keyImages": "not-an-array"},
+        {"namespace": "mixed", "id": "7", "keyImages": [
+            null,
+            123,
+            "str",
+            [1],
+            {"type": 9, "url": null},
+            {"type": "DieselGameBoxTall", "url": "https://cdn1.epicgames.com/mixed.jpg"}
+        ]},
     ]);
     let encoded = base64_for_test(items.to_string().as_bytes());
     let covers = epic_covers(encoded.as_bytes()).unwrap();
-    assert_eq!(covers.len(), 2, "{covers:?}");
+    assert_eq!(covers.len(), 3, "{covers:?}");
+    assert_eq!(covers["mixed:7"], "https://cdn1.epicgames.com/mixed.jpg");
     let game = epic_game();
     let key = epic_cover_key(&game.id).unwrap();
     assert_eq!(key, "namespace-1:item-2");
@@ -468,6 +481,95 @@ fn an_uninstalled_synced_game_leaves_only_after_a_clean_read_and_manual_apps_sta
 }
 
 #[test]
+fn a_synced_launchers_app_gets_its_launch_fields_refreshed_until_it_is_edited() {
+    let settings = Settings::default();
+    let mut apps = vec![];
+    reconcile(&mut apps, &[mirage()], &settings, &Source::ALL, &[]);
+    assert_eq!(apps[0]["cmd"], "uplay://launch/13504");
+    assert_eq!(apps[0][LAUNCHER_COMMAND], "uplay://launch/13504");
+    assert_eq!(apps[0][LAUNCHER_NAME], "Mirage");
+    apps[0]["custom"] = json!(true);
+    apps[0]["image-path"] = json!("D:/mine.png");
+    // The launcher moved the game, renamed it and launches it another way.
+    let mut moved = mirage();
+    moved.name = "Mirage Reborn".into();
+    moved.install_dir = r"F:\Games\Mirage2".into();
+    moved.working_dir = PathBuf::from(r"F:\Games\Mirage2");
+    moved.launch = Some(Launch::Program {
+        program: r"C:\UbisoftConnect.exe".into(),
+        arguments: "-launch 13504".into(),
+    });
+    let change = reconcile(&mut apps, &[moved.clone()], &settings, &Source::ALL, &[]);
+    assert_eq!(change.updated, 1, "{change:?}");
+    assert_eq!(change.handed_over, 0);
+    assert_eq!(apps[0]["name"], "Mirage Reborn");
+    assert_eq!(apps[0][LAUNCHER_NAME], "Mirage Reborn");
+    assert_eq!(apps[0]["cmd"], r#""C:\UbisoftConnect.exe" -launch 13504"#);
+    assert_eq!(apps[0][LAUNCHER_COMMAND], apps[0]["cmd"]);
+    assert_eq!(apps[0]["launcher-install-dir"], r"F:\Games\Mirage2");
+    assert_eq!(apps[0]["custom"], json!(true), "custom fields stay");
+    assert_eq!(
+        apps[0]["image-path"], "D:/mine.png",
+        "the user's cover stays"
+    );
+    // Nothing left to refresh.
+    assert_eq!(
+        reconcile(&mut apps, &[moved], &settings, &Source::ALL, &[]),
+        SyncChange::default()
+    );
+    let mut renamed = mirage();
+    renamed.name = "Mirage Again".into();
+    // Edited outside the console: handed over instead of rewritten, and kept even
+    // when the game later leaves.
+    apps[0]["cmd"] = json!("my command");
+    let change = reconcile(&mut apps, &[renamed.clone()], &settings, &Source::ALL, &[]);
+    assert_eq!(change.handed_over, 1);
+    assert_eq!(apps[0]["cmd"], "my command");
+    assert_eq!(apps[0]["name"], "Mirage Reborn");
+    assert_eq!(apps[0].get(SYNCED_BY), None);
+    assert_eq!(apps[0][MANAGED], "manual");
+    assert_eq!(
+        reconcile(&mut apps, &[], &settings, &Source::ALL, &[]),
+        SyncChange::default()
+    );
+    assert_eq!(apps.len(), 1);
+    // A name edited outside the console hands over too.
+    let mut apps = vec![];
+    reconcile(&mut apps, &[mirage()], &settings, &Source::ALL, &[]);
+    apps[0]["name"] = json!("My Mirage");
+    let change = reconcile(&mut apps, &[renamed], &settings, &Source::ALL, &[]);
+    assert_eq!(change.handed_over, 1);
+    assert_eq!(apps[0]["name"], "My Mirage");
+}
+
+#[test]
+fn a_synced_app_from_before_the_name_baseline_keeps_its_name_but_gets_its_command() {
+    let settings = Settings::default();
+    let mut apps = vec![json!({
+        "name": "My Mirage", "uuid": mirage().uuid(),
+        "launcher-source": "ubisoft", "launcher-id": "13504",
+        "launcher-managed": "auto", "synced-by": "launcher",
+        "cmd": "uplay://launch/13504", "launcher-command": "uplay://launch/13504",
+        "working-dir": r"F:\Games\Mirage",
+    })];
+    let mut moved = mirage();
+    moved.name = "Mirage Reborn".into();
+    moved.launch = Some(Launch::Program {
+        program: r"C:\UbisoftConnect.exe".into(),
+        arguments: "-launch 13504".into(),
+    });
+    let change = reconcile(&mut apps, &[moved], &settings, &Source::ALL, &[]);
+    assert_eq!(change.updated, 1);
+    assert_eq!(change.handed_over, 0);
+    assert_eq!(
+        apps[0]["name"], "My Mirage",
+        "no baseline: preserved, never guessed"
+    );
+    assert!(apps[0].get(LAUNCHER_NAME).is_none());
+    assert_eq!(apps[0]["cmd"], r#""C:\UbisoftConnect.exe" -launch 13504"#);
+}
+
+#[test]
 fn the_ownership_stamp_runs_once_and_takes_steam_apps_only_after_the_old_opt_in() {
     let document = || {
         json!({"apps": [
@@ -540,4 +642,24 @@ fn a_handed_over_app_loses_its_stamp_and_the_launcher_sync_leaves_it() {
     assert!(!reconcile(&mut theirs, &[], &settings, &Source::ALL, &[]).changed());
     assert_eq!(theirs.len(), 1);
     assert_eq!(dismissal_keys(&theirs[0]), ["ubisoft:13504"]);
+}
+
+#[test]
+fn externally_edited_launcher_app_is_handed_over_even_if_uninstalled_or_aged_out() {
+    let mut settings = Settings::default();
+    settings
+        .sources
+        .get_mut(&Source::Ubisoft)
+        .unwrap()
+        .remove_uninstalled = true;
+    let games = vec![mirage()];
+    let mut apps = vec![];
+    reconcile(&mut apps, &games, &settings, &Source::ALL, &[]);
+    apps[0]["cmd"] = json!("D:/Custom/custom_launcher.exe");
+    let change = reconcile(&mut apps, &[], &settings, &Source::ALL, &[]);
+    assert_eq!(change.handed_over, 1);
+    assert_eq!(change.removed, 0);
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0].get(SYNCED_BY), None);
+    assert_eq!(apps[0][MANAGED], "manual");
 }

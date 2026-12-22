@@ -58,6 +58,9 @@ fn number(app: &Value, key: &str) -> Option<f64> {
         _ => None,
     }
 }
+fn finite_number(app: &Value, key: &str) -> Option<f64> {
+    number(app, key).filter(|v| v.is_finite())
+}
 /// The scaling modes Lossless Scaling knows, by the names apps use.
 fn scaling_type(mode: &str) -> Option<&'static str> {
     Some(match mode {
@@ -76,8 +79,24 @@ fn scaling_type(mode: &str) -> Option<&'static str> {
     })
 }
 /// The app's Lossless Scaling settings, or `None` when it does not use
-/// Lossless Scaling. `client_fps` is the stream's frame rate.
-pub fn options(app: &Value, _config: &Config, client_fps: f64) -> Option<Options> {
+/// Lossless Scaling. `client_fps` is the stream's frame rate. Assumes SDR when
+/// stream HDR state is not provided; use [`options_with_hdr`] when known.
+pub fn options(app: &Value, config: &Config, client_fps: f64) -> Option<Options> {
+    options_with_hdr(app, config, client_fps, false)
+}
+/// Like [`options`], deriving the recommended profile's `hdr` setting from the
+/// actual negotiated stream HDR state instead of hardcoding `true`.
+pub fn options_with_hdr(
+    app: &Value,
+    _config: &Config,
+    client_fps: f64,
+    stream_hdr: bool,
+) -> Option<Options> {
+    let client_fps = if client_fps.is_finite() && client_fps > 0. {
+        client_fps
+    } else {
+        60.
+    };
     let framegen_flag = flag(app, "lossless-scaling-framegen").unwrap_or(false);
     let enabled = flag(app, "lossless-scaling-enabled").unwrap_or(framegen_flag);
     let mode = app
@@ -119,7 +138,7 @@ pub fn options(app: &Value, _config: &Config, client_fps: f64) -> Option<Options
         .cloned()
         .unwrap_or_default();
     let performance_mode = flag(&overrides, "performance-mode").unwrap_or(recommended);
-    let flow_scale = number(&overrides, "flow-scale")
+    let flow_scale = finite_number(&overrides, "flow-scale")
         .map_or(50, |v| v as i64)
         .clamp(0, 100);
     let mode = overrides
@@ -131,26 +150,26 @@ pub fn options(app: &Value, _config: &Config, client_fps: f64) -> Option<Options
     let scale_factor = if mode == "off" {
         1.0
     } else {
-        let percent = number(&overrides, "resolution-scale")
+        let percent = finite_number(&overrides, "resolution-scale")
             .map_or(100, |v| v as i64)
             .clamp(10, 100);
         ((100.0 / percent as f64).clamp(1.0, 10.0) * 100.0).round() / 100.0
     };
     let sharpness = matches!(mode.as_str(), "ls1" | "fsr" | "nis" | "sgsr").then(|| {
-        number(&overrides, "sharpening")
+        finite_number(&overrides, "sharpening")
             .map_or(5, |v| v as i64)
             .clamp(1, 10)
     });
     let anime = mode == "anime4k";
     let target_fps = frame_generation.then(|| {
-        number(app, "lossless-scaling-target-fps")
+        finite_number(app, "lossless-scaling-target-fps")
             .filter(|v| *v > 0.)
             .unwrap_or(client_fps)
             .clamp(1., 480.)
     });
     let frame_limit = target_fps.map(|target| {
-        number(app, "lossless-scaling-rtss-limit")
-            .filter(|v| *v > 0.)
+        finite_number(app, "lossless-scaling-rtss-limit")
+            .filter(|v| *v > 0. && *v <= f64::from(u32::MAX))
             .map_or((target * 0.5).round() as u32, |v| v as u32)
             .max(1)
     });
@@ -159,7 +178,7 @@ pub fn options(app: &Value, _config: &Config, client_fps: f64) -> Option<Options
         profile: Profile {
             capture_api: recommended.then_some("WGC"),
             queue_target: recommended.then_some(0),
-            hdr: recommended.then_some(true),
+            hdr: recommended.then_some(stream_hdr),
             frame_generation: if frame_generation { "LSFG3" } else { "Off" },
             lsfg3_mode: (recommended && frame_generation).then_some("ADAPTIVE"),
             performance_mode,
@@ -302,6 +321,62 @@ mod tests {
         .unwrap();
         assert_eq!(limited.frame_limit, Some(45));
         assert!(limited.profile.auto_scale);
+    }
+    #[test]
+    fn non_finite_numbers_and_hdr_state_are_handled_safely() {
+        let config = Config::default();
+        let sdr = options_with_hdr(
+            &json!({"frame-generation-mode": "lossless-scaling", "lossless-scaling-profile": "recommended"}),
+            &config,
+            120.,
+            false,
+        )
+        .unwrap();
+        assert_eq!(sdr.profile.hdr, Some(false));
+
+        let hdr = options_with_hdr(
+            &json!({"frame-generation-mode": "lossless-scaling", "lossless-scaling-profile": "recommended"}),
+            &config,
+            120.,
+            true,
+        )
+        .unwrap();
+        assert_eq!(hdr.profile.hdr, Some(true));
+
+        for bad in ["NaN", "inf", "-inf", "1e30"] {
+            let app = json!({
+                "lossless-scaling-framegen": true,
+                "lossless-scaling-target-fps": bad,
+                "lossless-scaling-rtss-limit": bad,
+                "lossless-scaling-custom": {
+                    "flow-scale": bad,
+                    "scaling-type": "FSR",
+                    "resolution-scale": bad,
+                    "sharpening": bad
+                }
+            });
+            let opts = options_with_hdr(&app, &config, 120., false).unwrap();
+            if bad != "1e30" {
+                assert_eq!(opts.profile.target_fps, Some(120.), "{bad}");
+                assert_eq!(opts.frame_limit, Some(60), "{bad}");
+                assert_eq!(opts.profile.flow_scale, 50, "{bad}");
+                assert_eq!(opts.profile.scale_factor, 1.0, "{bad}");
+                assert_eq!(opts.profile.sharpness, Some(5), "{bad}");
+            } else {
+                // Overflowing RTSS limit must not coerce to u32::MAX.
+                assert_ne!(opts.frame_limit, Some(u32::MAX), "{bad}");
+            }
+        }
+        // Non-finite client_fps falls back cleanly to 60 fps.
+        let opts = options_with_hdr(
+            &json!({"lossless-scaling-framegen": true}),
+            &config,
+            f64::NAN,
+            false,
+        )
+        .unwrap();
+        assert_eq!(opts.profile.target_fps, Some(60.));
+        assert_eq!(opts.frame_limit, Some(30));
     }
     #[test]
     fn hotkeys_read_like_vibepollo() {

@@ -1,20 +1,22 @@
 <script lang="ts">
-  // The frame for the pages shown before the console: sign in, first-run setup
-  // and "cannot connect". The brand above one centred card, on the page colour
-  // with a soft ruby glow at the top.
+  // A local illustration accompanies sign-in and setup. Connection failures keep
+  // the message and retry action together in one column.
   import type { Snippet } from 'svelte';
   import BrandMark from './BrandMark.svelte';
 
-  let { children, footer }: { children: Snippet; footer?: Snippet } = $props();
+  let { children, illustration, footer }: { children: Snippet; illustration?: Snippet; footer?: Snippet } = $props();
 </script>
 
-<div class="auth">
-  <div class="column">
-    <div class="brand"><BrandMark size={40} /><span>Rubylight</span></div>
-    <div class="card">{@render children()}</div>
-    {#if footer}<div class="footer">{@render footer()}</div>{/if}
+<main class="auth">
+  <div class="layout" class:illustrated={illustration !== undefined}>
+    <div class="brand"><BrandMark /><span>Rubylight</span></div>
+    {#if illustration}<div class="art">{@render illustration()}</div>{/if}
+    <div class="column">
+      {@render children()}
+      {#if footer}<div class="footer">{@render footer()}</div>{/if}
+    </div>
   </div>
-</div>
+</main>
 
 <style>
   .auth {
@@ -22,57 +24,86 @@
     min-height: 100dvh;
     display: grid;
     place-items: center;
-    padding: var(--space-7) var(--space-4);
-    background: radial-gradient(120% 60% at 50% 0%, var(--accent-soft), transparent 70%) no-repeat, var(--bg);
+    padding: var(--space-7) clamp(var(--space-4), 6vw, var(--space-8));
+    background: var(--bg);
+    color: var(--ink);
   }
-  .column {
-    width: min(440px, 100%);
+  .layout {
+    width: min(420px, 100%);
     display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--space-5);
   }
   .brand {
     display: flex;
     align-items: center;
-    justify-content: center;
     gap: var(--space-3);
     font-family: var(--font-display);
     font-weight: var(--weight-bold);
     font-size: var(--text-lg);
     letter-spacing: var(--tracking-display);
   }
-  .card {
+  .art {
+    overflow: hidden;
+    width: min(60%, 210px);
+    justify-self: center;
+  }
+  .column {
     display: grid;
-    gap: var(--space-4);
-    padding: var(--space-6);
-    background: var(--panel);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-xl);
-    box-shadow: var(--edge), var(--shadow-raised);
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-5);
   }
-  .card > :global(form) {
-    display: grid;
-    gap: var(--space-4);
+  .column > :global(form) { display: grid; gap: var(--space-4); }
+  .column :global(.remember) {
+    display: flex;
+    min-height: var(--control-height);
+    gap: var(--space-3);
+    align-items: center;
+    font-size: var(--text-sm);
+    cursor: pointer;
   }
-  .card :global(h1) {
-    font-size: var(--text-xl);
+  .column :global(.remember input) {
+    flex: none;
+    width: 18px;
+    height: 18px;
+    margin: 0;
   }
-  .card :global(h1 + p) {
-    margin-top: calc(var(--space-2) * -1);
-    margin-bottom: var(--space-1);
-    color: var(--muted);
+  .column :global(h1) {
+    font-size: clamp(var(--text-xl), 8vw, var(--text-2xl));
+    letter-spacing: var(--tracking-display);
   }
-  .footer {
-    text-align: center;
-    font-size: var(--text-xs);
-    color: var(--muted);
+  .column :global(h1 + p) {
+    color: var(--ink-2);
+    font-size: var(--text);
+    line-height: var(--leading-snug);
   }
-  @media (max-width: 520px) {
-    .auth {
-      place-items: start center;
-      padding: var(--space-6) var(--space-4);
+  .footer { font-size: var(--text-xs); color: var(--muted); }
+  @media (min-width: 860px) {
+    .illustrated {
+      width: min(1040px, 100%);
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      column-gap: clamp(var(--space-7), 7vw, calc(var(--space-7) + var(--space-8)));
+      row-gap: var(--space-6);
     }
-    .card {
-      padding: var(--space-5);
+    .illustrated .brand, .illustrated .column { grid-column: 2; }
+    .art {
+      grid-column: 1;
+      grid-row: 1 / span 2;
+      align-self: center;
+      width: 100%;
     }
+  }
+  @media (max-width: 859px) {
+    .auth { padding-block: var(--space-5); }
+    .layout { gap: var(--space-4); }
+    .art { width: min(52%, 180px); }
+    .column { gap: var(--space-4); }
+    .column > :global(form) { gap: var(--space-3); }
+  }
+  @media (max-width: 859px) and (max-height: 759px) {
+    .layout:has(:global(ol)) .art { display: none; }
+  }
+  @media (max-width: 859px) and (max-height: 649px) {
+    .art { display: none; }
   }
 </style>

@@ -9,9 +9,6 @@ import com.limelight.nvstream.jni.NightjarJni;
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -21,8 +18,6 @@ import java.nio.file.Files;
  * The simple settings layer's mapping on Android, backed directly by {@link NightjarJni#simpleProfileCall}.
  * The contract test holds {@link SimpleProfileModel} to protocol/android/src/simple_profile_contract.json end-to-end.
  */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29)
 public class SimpleProfileModelTest {
     private static SimpleProfileModel.Capabilities hdrCapabilities() {
         return new SimpleProfileModel.Capabilities(1920, 1080, 120, true, true,

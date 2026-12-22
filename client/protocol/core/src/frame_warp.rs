@@ -224,8 +224,8 @@ impl Tags {
         if count == 0 || count > MAX_TAGS || data.len() < TAGS_HEADER_BYTES + count * TAG_BYTES {
             return None;
         }
-        let (chunks, _) = data[TAGS_HEADER_BYTES..TAGS_HEADER_BYTES + count * TAG_BYTES]
-            .as_chunks::<TAG_BYTES>();
+        let (chunks, _) =
+            data[TAGS_HEADER_BYTES..TAGS_HEADER_BYTES + count * TAG_BYTES].as_chunks::<TAG_BYTES>();
         let tags = chunks.iter().map(|chunk| Tag::read(chunk)).collect();
         Some(Self {
             model_generation: u16::from_le_bytes([data[2], data[3]]),
@@ -303,7 +303,11 @@ impl Model {
         let gain = |g: f32| g.is_finite() && g.abs() <= MAX_GAIN;
         self.picture_width > 0
             && self.picture_height > 0
-            && self.mouse_gain.iter().chain(&self.stick_gain).all(|g| gain(*g))
+            && self
+                .mouse_gain
+                .iter()
+                .chain(&self.stick_gain)
+                .all(|g| gain(*g))
             && (0.0..=MAX_STICK_DEADZONE).contains(&self.stick_deadzone)
             && STICK_EXPONENTS.contains(&self.stick_exponent)
             && self
@@ -351,7 +355,8 @@ impl Model {
         if data.len() < MODEL_FLAT_BYTES || data[0] == 0 || data[1] & !0b11 != 0 {
             return None;
         }
-        let float = |at: usize| f32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        let float =
+            |at: usize| f32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
         let model = Self {
             generation: u16::from_le_bytes([data[2], data[3]]),
             mouse_locked: data[1] & 1 != 0,
@@ -365,7 +370,11 @@ impl Model {
             max_offset: [float(32), float(36)],
             lag_us: u32::from_le_bytes([data[40], data[41], data[42], data[43]]),
             confidence: float(44),
-            focal: if data.len() >= MODEL_BYTES { float(48) } else { 0.0 },
+            focal: if data.len() >= MODEL_BYTES {
+                float(48)
+            } else {
+                0.0
+            },
         };
         model.valid().then_some(model)
     }
@@ -383,11 +392,16 @@ pub fn stick_curve(x: i16, y: i16, deadzone: f32, exponent: f32) -> [f32; 2] {
         return [0.0; 2];
     }
     let r = sqrt(r2);
-    let deadzone = deadzone.clamp(0.0, MAX_STICK_DEADZONE);
+    let deadzone = if deadzone.is_finite() {
+        deadzone.clamp(0.0, MAX_STICK_DEADZONE)
+    } else {
+        0.0
+    };
     if r <= deadzone {
         return [0.0; 2];
     }
     let s = ((r - deadzone) / (1.0 - deadzone)).min(1.0);
+    let exponent = if exponent.is_finite() { exponent } else { 1.0 };
     let scaled = power(s, exponent);
     [vx / r * scaled, vy / r * scaled]
 }
@@ -395,28 +409,68 @@ pub fn stick_curve(x: i16, y: i16, deadzone: f32, exponent: f32) -> [f32; 2] {
 /// `s^exponent` for `s` in 0..=1 and an exponent of [`STICK_EXPONENTS`] (others round down to
 /// the nearest half).
 fn power(s: f32, exponent: f32) -> f32 {
-    let halves = (exponent.clamp(1.0, 3.0) * 2.0) as u32;
-    let mut out = 1.0;
-    for _ in 0..halves / 2 {
-        out *= s;
+    match (exponent.clamp(1.0, 3.0) * 2.0) as u32 {
+        2 => s,
+        3 => s * sqrt(s),
+        4 => s * s,
+        5 => (s * s) * sqrt(s),
+        6 => (s * s) * s,
+        halves => {
+            let mut out = 1.0;
+            for _ in 0..halves / 2 {
+                out *= s;
+            }
+            if halves % 2 == 1 {
+                out *= sqrt(s);
+            }
+            out
+        }
     }
-    if halves % 2 == 1 {
-        out *= sqrt(s);
-    }
-    out
 }
 
-/// Square root without std: a bit-level first guess, then Newton steps to full precision.
+/// Square root without `std`: uses hardware `sqrtss`/`fsqrt` on x86/x86_64/aarch64 and falls
+/// back to a bit-level first guess plus Newton steps on other targets.
 fn sqrt(value: f32) -> f32 {
     // NaN, zero and negative values give 0; infinity stays.
     if value.is_nan() || value <= 0.0 || !value.is_finite() {
         return if value == f32::INFINITY { value } else { 0.0 };
     }
-    let mut guess = f32::from_bits((value.to_bits() >> 1) + 0x1fbd_1df5);
-    for _ in 0..4 {
-        guess = 0.5 * (guess + value / guess);
+    #[cfg(target_arch = "x86_64")]
+    {
+        // SAFETY: SSE2 (including `sqrtss`) is architecturally mandatory on x86_64.
+        unsafe {
+            use core::arch::x86_64::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+            _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(value)))
+        }
     }
-    guess
+    #[cfg(all(target_arch = "x86", target_feature = "sse"))]
+    {
+        // SAFETY: Guarded by `target_feature = "sse"`.
+        unsafe {
+            use core::arch::x86::{_mm_cvtss_f32, _mm_set_ss, _mm_sqrt_ss};
+            _mm_cvtss_f32(_mm_sqrt_ss(_mm_set_ss(value)))
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: Guarded by `target_feature = "neon"`.
+        unsafe {
+            use core::arch::aarch64::{vdup_n_f32, vget_lane_f32, vsqrt_f32};
+            vget_lane_f32::<0>(vsqrt_f32(vdup_n_f32(value)))
+        }
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "x86", target_feature = "sse"),
+        all(target_arch = "aarch64", target_feature = "neon"),
+    )))]
+    {
+        let mut guess = f32::from_bits((value.to_bits() >> 1) + 0x1fbd_1df5);
+        for _ in 0..4 {
+            guess = 0.5 * (guess + value / guess);
+        }
+        guess
+    }
 }
 
 /// Host to client: where the HUD is, as one bit per mask cell over the whole picture, rows
@@ -506,16 +560,36 @@ impl Mask {
             height[0],
             height[1],
         ]);
-        for y in 0..self.height {
-            let mut x = 0u16;
+        let stride = Self::stride(self.width);
+        let width = usize::from(self.width);
+        for y in 0..usize::from(self.height) {
+            let row = &self.words[y * stride..(y + 1) * stride];
+            let mut x = 0usize;
             let mut on = false;
-            while x < self.width {
-                let mut run = 0u16;
-                while x + run < self.width && self.get(x + run, y) == on {
-                    run += 1;
+            while x < width {
+                let mut end = x;
+                while end < width {
+                    let word_idx = end / 32;
+                    let bit = end % 32;
+                    let mut w = row[word_idx] >> bit;
+                    if on {
+                        w = !w;
+                    }
+                    let rem = (32 - bit).min(width - end);
+                    let valid = if rem == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << rem) - 1
+                    };
+                    let step = (w & valid).trailing_zeros() as usize;
+                    let advance = step.min(rem);
+                    end += advance;
+                    if advance < rem {
+                        break;
+                    }
                 }
-                write_leb128(&mut out, run);
-                x += run;
+                write_leb128(&mut out, (end - x) as u16);
+                x = end;
                 on = !on;
             }
             if out.len() > MAX_MASK_PAYLOAD {
@@ -544,14 +618,24 @@ impl Mask {
                 return Some(Self {
                     generation,
                     ..Self::default()
-                })
+                });
             }
             MASK_RUNS if width > 0 => {}
             _ => return None,
         }
+        // Every row of a MASK_RUNS payload encodes at least 1 byte when width < 128,
+        // and at least 2 bytes when width >= 128 (a single LEB128 >= 128 takes 2+ bytes,
+        // while a first run < 128 requires at least one more run). Reject truncated
+        // payloads before allocating the full 512 KiB bitmap.
+        let min_row_bytes = if width >= 128 { 2 } else { 1 };
+        if data.len() < MASK_HEADER_BYTES + usize::from(height) * min_row_bytes {
+            return None;
+        }
         let mut mask = Self::new(generation, width, height);
+        let stride = Self::stride(width);
         let mut at = MASK_HEADER_BYTES;
-        for y in 0..height {
+        for y in 0..usize::from(height) {
+            let row = &mut mask.words[y * stride..(y + 1) * stride];
             let mut x = 0u16;
             let mut on = false;
             let mut first = true;
@@ -562,10 +646,8 @@ impl Mask {
                 }
                 first = false;
                 let end = x.checked_add(run).filter(|end| *end <= width)?;
-                if on {
-                    for cell in x..end {
-                        mask.set(cell, y, true);
-                    }
+                if on && end > x {
+                    set_word_range(row, usize::from(x), usize::from(end));
                 }
                 x = end;
                 on = !on;
@@ -581,15 +663,89 @@ impl Mask {
         let width = self.width.div_ceil(2);
         let height = self.height.div_ceil(2);
         let mut out = Self::new(self.generation, width, height);
-        for y in 0..self.height {
-            for x in 0..self.width {
-                if self.get(x, y) {
-                    out.set(x / 2, y / 2, true);
+        let src_stride = Self::stride(self.width);
+        let dst_stride = Self::stride(width);
+        if src_stride == 0 || self.height == 0 {
+            return out;
+        }
+        let rem = usize::from(self.width) % 32;
+        let last_mask = if rem == 0 {
+            u32::MAX
+        } else {
+            (1u32 << rem) - 1
+        };
+        let src_h = usize::from(self.height);
+        for hy in 0..usize::from(height) {
+            let y0 = hy * 2;
+            let y1 = y0 + 1;
+            let row0 = self
+                .words
+                .get(y0 * src_stride..(y0 + 1) * src_stride)
+                .unwrap_or(&[]);
+            let row1 = if y1 < src_h {
+                self.words
+                    .get(y1 * src_stride..(y1 + 1) * src_stride)
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            let dst = &mut out.words[hy * dst_stride..(hy + 1) * dst_stride];
+            for (dw, dst_word) in dst.iter_mut().enumerate() {
+                let sw0 = dw * 2;
+                let sw1 = sw0 + 1;
+                let mut w0 =
+                    row0.get(sw0).copied().unwrap_or(0) | row1.get(sw0).copied().unwrap_or(0);
+                if sw0 + 1 == src_stride {
+                    w0 &= last_mask;
                 }
+                let lo = u32::from(pack_bit_pairs(w0));
+                let hi = if sw1 < src_stride {
+                    let mut w1 =
+                        row0.get(sw1).copied().unwrap_or(0) | row1.get(sw1).copied().unwrap_or(0);
+                    if sw1 + 1 == src_stride {
+                        w1 &= last_mask;
+                    }
+                    u32::from(pack_bit_pairs(w1)) << 16
+                } else {
+                    0
+                };
+                *dst_word = lo | hi;
             }
         }
         out
     }
+}
+
+/// Sets bits `from..to` in `row` using word-level masks.
+fn set_word_range(row: &mut [u32], from: usize, to: usize) {
+    let first = from / 32;
+    let last = (to - 1) / 32;
+    let lo_mask = u32::MAX << (from % 32);
+    let hi_bits = to % 32;
+    let hi_mask = if hi_bits == 0 {
+        u32::MAX
+    } else {
+        (1u32 << hi_bits) - 1
+    };
+    if first == last {
+        row[first] |= lo_mask & hi_mask;
+    } else {
+        row[first] |= lo_mask;
+        for word in &mut row[first + 1..last] {
+            *word = u32::MAX;
+        }
+        row[last] |= hi_mask;
+    }
+}
+
+/// ORs adjacent bit pairs `(2k, 2k + 1)` of `v` and packs the 16 results into bits `0..16`.
+fn pack_bit_pairs(v: u32) -> u16 {
+    let mut x = (v | (v >> 1)) & 0x5555_5555;
+    x = (x | (x >> 1)) & 0x3333_3333;
+    x = (x | (x >> 2)) & 0x0F0F_0F0F;
+    x = (x | (x >> 4)) & 0x00FF_00FF;
+    x = (x | (x >> 8)) & 0x0000_FFFF;
+    x as u16
 }
 
 fn write_leb128(out: &mut Vec<u8>, mut value: u16) {

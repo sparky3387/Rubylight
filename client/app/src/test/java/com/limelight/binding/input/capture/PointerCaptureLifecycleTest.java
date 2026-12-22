@@ -35,7 +35,7 @@ public class PointerCaptureLifecycleTest {
 
     private static class CaptureView extends View {
         int requests;
-        CaptureView(Activity activity) { super(activity); }
+        CaptureView(android.content.Context context) { super(context); }
         @Override public void requestPointerCapture() { requests++; }
         @Override public boolean hasWindowFocus() { return true; }
     }
@@ -51,5 +51,46 @@ public class PointerCaptureLifecycleTest {
         provider.disableCapture();
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1));
         assertEquals(1, view.requests);
+    }
+
+    @Test
+    public void chromeOsFeatureCheckRunsOnceInConstructorNotPerHotplugOrDeviceLoop() {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        shadowOf(activity.getPackageManager())
+                .setSystemFeature("org.chromium.arc.device_management", false);
+        int[] pmLookups = {0};
+        android.content.ContextWrapper wrapped = new android.content.ContextWrapper(activity) {
+            @Override
+            public android.content.pm.PackageManager getPackageManager() {
+                pmLookups[0]++;
+                return super.getPackageManager();
+            }
+        };
+        CaptureView view = new CaptureView(wrapped);
+        pmLookups[0] = 0;
+
+        AndroidNativePointerCaptureProvider nonChrome =
+                new AndroidNativePointerCaptureProvider(activity, view);
+        assertEquals("isChromeOs lookup must happen once in constructor", 1, pmLookups[0]);
+        assertEquals(false, (boolean) org.robolectric.util.ReflectionHelpers.getField(nonChrome, "isChromeOs"));
+
+        // Flip system feature after construction and exercise hotplug + capture methods.
+        shadowOf(activity.getPackageManager())
+                .setSystemFeature("org.chromium.arc.device_management", true);
+        nonChrome.enableCapture();
+        nonChrome.hideCursor();
+        nonChrome.onInputDeviceAdded(1);
+        nonChrome.onInputDeviceChanged(1);
+        nonChrome.onInputDeviceRemoved(1);
+        nonChrome.showCursor();
+        nonChrome.disableCapture();
+        assertEquals("hotplug and capture lifecycle must not re-query PackageManager", 1, pmLookups[0]);
+        assertEquals(false, (boolean) org.robolectric.util.ReflectionHelpers.getField(nonChrome, "isChromeOs"));
+
+        // A freshly constructed provider observes the updated ChromeOS feature flag.
+        AndroidNativePointerCaptureProvider chrome =
+                new AndroidNativePointerCaptureProvider(activity, view);
+        assertEquals(2, pmLookups[0]);
+        assertEquals(true, (boolean) org.robolectric.util.ReflectionHelpers.getField(chrome, "isChromeOs"));
     }
 }

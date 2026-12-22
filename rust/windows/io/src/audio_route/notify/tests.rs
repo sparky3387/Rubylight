@@ -80,6 +80,33 @@ fn every_endpoint_callback_wakes_the_upkeep() {
 }
 
 #[test]
+fn diagnostic_property_callback_receives_the_borrowed_notification_only() {
+    let (topology, wake) = counter();
+    let (properties, on_property) = counter();
+    let id = w!("diagnostic");
+    let address = id.as_ptr() as usize;
+    let client: IMMNotificationClient = Listener {
+        wake,
+        default_wake: None,
+        property_wake: Some(PropertyWake::observe(move |id, key| {
+            if id.as_ptr() as usize == address && *key == PKEY_AudioEngine_DeviceFormat {
+                on_property();
+            }
+        })),
+        filter: NotifyFilter::All,
+    }
+    .into();
+    // SAFETY: the live listener borrows a static NUL-terminated ID.
+    unsafe {
+        client
+            .OnPropertyValueChanged(id, PKEY_AudioEngine_DeviceFormat)
+            .unwrap();
+    }
+    assert_eq!(properties.load(Ordering::SeqCst), 1);
+    assert_eq!(topology.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn endpoint_changes_filter_ignores_property_value_and_removal_callbacks() {
     let fake = Rc::new(Fake::default());
     let (count, wake) = counter();
@@ -116,6 +143,40 @@ fn endpoint_changes_filter_ignores_property_value_and_removal_callbacks() {
         client.OnDeviceAdded(id).unwrap();
     }
     assert_eq!(count.load(Ordering::SeqCst), 3);
+    drop(client);
+    drop(watch);
+}
+
+#[test]
+fn restore_watch_routes_topology_and_default_changes_separately() {
+    let fake = Rc::new(Fake::default());
+    let (topology_count, on_topology) = counter();
+    let (default_count, on_default) = counter();
+    let watch = EndpointWatch::register_restore_watch(
+        Box::new(Source(fake.clone())),
+        on_topology,
+        on_default,
+    )
+    .unwrap();
+    let client = fake.held.lock().unwrap().clone().unwrap();
+    let id = w!("{0.0.0.00000000}.{fake}");
+    // SAFETY: `id` is a static NUL-terminated string and `client` is the live
+    // listener the fake holds.
+    unsafe {
+        client
+            .OnPropertyValueChanged(id, PROPERTYKEY::default())
+            .unwrap();
+        client.OnDeviceRemoved(id).unwrap();
+        client
+            .OnDefaultDeviceChanged(eRender, eConsole, id)
+            .unwrap();
+        client
+            .OnDeviceStateChanged(id, DEVICE_STATE_ACTIVE)
+            .unwrap();
+        client.OnDeviceAdded(id).unwrap();
+    }
+    assert_eq!(default_count.load(Ordering::SeqCst), 1);
+    assert_eq!(topology_count.load(Ordering::SeqCst), 2);
     drop(client);
     drop(watch);
 }

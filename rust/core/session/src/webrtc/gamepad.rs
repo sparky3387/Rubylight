@@ -100,6 +100,13 @@ impl Gamepads {
             .is_some_and(|c| c.mouse_mode)
     }
 
+    /// Whether a controller in mouse mode currently has its pointer stick deflected past the deadzone.
+    pub fn mouse_moving(&self, controller_id: u32) -> bool {
+        self.controllers
+            .get(&controller_id)
+            .is_some_and(|c| c.mouse_mode && mouse_delta(c.latest.sticks) != (0, 0))
+    }
+
     /// Snapshots dropped as out of order, for the stream summary.
     pub fn stale_states(&self, controller_id: u32) -> u64 {
         self.controllers

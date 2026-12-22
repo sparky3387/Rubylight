@@ -8,6 +8,7 @@ import android.view.View;
 
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
 import com.limelight.nativeapi.ConsoleSnapshot;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -96,12 +97,38 @@ final class HomeHero {
         return card.hostCount > 1 && card.badge == HomeModel.Badge.NONE;
     }
 
+    /** A check targets exactly one PC. A shared game still asks which PC in Details. */
+    static void bindAction(MaterialButton button, ConsoleHomeAdapter.Listener listener,
+                           HomeModel.GameCard card, ComputerDetails pc, boolean away) {
+        boolean open = opensPage(card, pc);
+        boolean saved = away && !card.notAdded();
+        boolean check = saved && card.hostCount == 1 && pc != null && card.hostUuid.equals(pc.uuid);
+        boolean checking = check && listener.checking(pc.uuid);
+        int label = checking ? R.string.pc_checking : check ? R.string.files_refresh : saved ? R.string.title_details
+                : open ? R.string.console_hint_open : playLabel(card);
+        button.setIconResource(check ? R.drawable.ic_refresh : open ? R.drawable.ic_glass_right : R.drawable.ic_glass_play);
+        button.setText(label);
+        button.setEnabled(!checking);
+        button.setContentDescription(button.getText() + ", " + (check ? card.hostName : card.title));
+        // Keep the action that was drawn, even if a poll arrives between binding and the press.
+        button.setOnClickListener(v -> {
+            if (!v.isEnabled()) return;
+            if (check) listener.onCheckAgain(pc);
+            else if (open) listener.onGame(card);
+            else {
+                com.limelight.ui.Haptics.feedback(v, com.limelight.ui.Haptics.Event.LAUNCH_START);
+                listener.onHeroPlay(card);
+            }
+        });
+    }
+
     /** What the game's page would know of this game, from what Home last read of the PC. */
     static GameDetailModel modelOf(HomeModel.GameCard card, ComputerDetails host, ConsoleSnapshot snapshot) {
         String stableId = card.source != null ? card.source.stableId() : "";
         boolean nativeHost = host.caps.has(HostCapabilities.Feature.NATIVE_API);
+        boolean online = host.state == ComputerDetails.State.ONLINE;
         return GameDetailModel.of(snapshot, card.hostUuid, OpenPlay.listedAs(snapshot.host(card.hostUuid), stableId, card.appId),
-                card.title, host.displayName(), host.state == ComputerDetails.State.ONLINE, nativeHost, false);
+                card.title, host.displayName(), online, nativeHost, false, online ? host.hasRunningGame() : null);
     }
 
     /**

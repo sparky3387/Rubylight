@@ -319,4 +319,33 @@ public class AppLibraryReconciliationTest {
         assertFalse(((AppView.AppObject) adapter.getItem(1)).isRunning);
     }
 
+    @Test public void batchReconciliationSortsAndNotifiesOnceWithoutQuadraticComparisons() {
+        java.util.concurrent.atomic.AtomicInteger comparisons = new java.util.concurrent.atomic.AtomicInteger();
+        int[] notifications = {0};
+        adapter.registerDataSetObserver(new android.database.DataSetObserver() {
+            @Override public void onChanged() { notifications[0]++; }
+        });
+
+        List<NvApp> batch = new java.util.ArrayList<>(200);
+        for (int i = 200; i >= 1; i--) {
+            NvApp counted = new NvApp(String.format(java.util.Locale.ROOT, "Game %03d", i), i, false) {
+                @Override
+                public int compareForDisplay(NvApp other) {
+                    comparisons.incrementAndGet();
+                    return super.compareForDisplay(other);
+                }
+            };
+            counted.setAppUuid("uuid-" + i);
+            batch.add(counted);
+        }
+        ReflectionHelpers.callInstanceMethod(screen, "updateUiWithAppList",
+                ReflectionHelpers.ClassParameter.from(List.class, batch));
+
+        assertEquals("entire 200-app batch must trigger exactly one adapter notification", 1, notifications[0]);
+        assertEquals(200, adapter.getCount());
+        assertEquals("Game 001", ((AppView.AppObject) adapter.getItem(0)).app.getAppName());
+        assertEquals("Game 200", ((AppView.AppObject) adapter.getItem(199)).app.getAppName());
+        assertTrue("expected O(N log N) comparisons, saw " + comparisons.get(), comparisons.get() < 5000);
+    }
+
 }

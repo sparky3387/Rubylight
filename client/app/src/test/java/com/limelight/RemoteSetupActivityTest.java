@@ -5,6 +5,8 @@ import android.content.ServiceConnection;
 import android.os.Bundle;
 import android.view.View;
 import android.widget.TextView;
+import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.PairingManager;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -18,6 +20,19 @@ import static org.junit.Assert.*;
         shadows = PcViewLifecycleTest.NoNativeMoonBridge.class,
         instrumentedPackages = "com.limelight.nvstream.jni")
 public class RemoteSetupActivityTest {
+    @Test public void onlyMarkedSiblingsUseAnotherIdForRemoteVerification() {
+        ComputerDetails saved = new ComputerDetails();
+        saved.uuid = "pc#48989";
+        ComputerDetails candidate = new ComputerDetails();
+        candidate.uuid = "pc";
+        candidate.pairState = PairingManager.PairState.PAIRED;
+        assertEquals(R.string.remote_failed, RemoteSetupActivity.verificationProblem(saved, candidate));
+        saved.serverId = "pc";
+        assertEquals(0, RemoteSetupActivity.verificationProblem(new ComputerDetails(saved), candidate));
+        candidate.uuid = saved.uuid;
+        assertEquals(R.string.remote_failed, RemoteSetupActivity.verificationProblem(saved, candidate));
+    }
+
     @Test public void sameCertificateAndUuidDoNotBypassRevokedPairingOrViewingRights() {
         com.limelight.nvstream.http.ComputerDetails expected = new com.limelight.nvstream.http.ComputerDetails();
         expected.uuid = "paired-pc";
@@ -108,6 +123,65 @@ public class RemoteSetupActivityTest {
             assertEquals(2, saved.getInt("step"));
             activity.findViewById(R.id.remote_previous).performClick();
             assertEquals(View.VISIBLE, activity.findViewById(R.id.remote_next).getVisibility());
+        }
+    }
+
+    @Test
+    public void startTestDefersComputerLookupOffUiThreadWhileHostManagerInitializes() throws Exception {
+        java.util.concurrent.CountDownLatch lookupEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseLookup = new java.util.concurrent.CountDownLatch(1);
+        com.limelight.computers.ComputerManagerService serviceInstance = new com.limelight.computers.ComputerManagerService();
+        com.limelight.computers.ComputerManagerService.ComputerManagerBinder blockingBinder =
+                serviceInstance.new ComputerManagerBinder() {
+                    @Override public com.limelight.nvstream.http.ComputerDetails getComputer(String uuid) {
+                        lookupEntered.countDown();
+                        try {
+                            releaseLookup.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return null;
+                    }
+
+                    @Override public String getUniqueId() {
+                        return "uid";
+                    }
+                };
+
+        Intent intent = new Intent(org.robolectric.RuntimeEnvironment.getApplication(), OfflineActivity.class)
+                .putExtra(RemoteSetupActivity.EXTRA_PC_UUID, "test-pc");
+        try (ActivityController<OfflineActivity> controller = Robolectric.buildActivity(OfflineActivity.class, intent)
+                .create().start().resume().visible()) {
+            OfflineActivity activity = controller.get();
+            ServiceConnection conn = org.robolectric.util.ReflectionHelpers.getField(activity, "service");
+            conn.onServiceConnected(null, blockingBinder);
+
+            // Step 0 -> Step 1 -> Step 2 (Test).
+            activity.findViewById(R.id.remote_next).performClick();
+            activity.findViewById(R.id.remote_next).performClick();
+            View testButton = activity.findViewById(R.id.remote_test);
+            assertTrue(testButton.isEnabled());
+
+            long startNs = System.nanoTime();
+            testButton.performClick();
+            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+            assertTrue("startTest must not block UI thread (took " + elapsedMs + "ms)", elapsedMs < 300);
+            assertEquals(activity.getString(R.string.remote_running),
+                    ((TextView) activity.findViewById(R.id.remote_result)).getText().toString());
+            assertTrue("worker entered background getComputer",
+                    lookupEntered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+
+            releaseLookup.countDown();
+            long until = System.currentTimeMillis() + 5000;
+            String expected = activity.getString(R.string.remote_pair_first);
+            while (System.currentTimeMillis() < until) {
+                org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+                if (expected.equals(((TextView) activity.findViewById(R.id.remote_result)).getText().toString())) {
+                    break;
+                }
+                Thread.sleep(10);
+            }
+            assertEquals(expected, ((TextView) activity.findViewById(R.id.remote_result)).getText().toString());
         }
     }
 }

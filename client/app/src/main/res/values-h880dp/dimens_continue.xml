@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="home_continue_art_height">242dp</dimen>
+    <dimen name="home_continue_title_gap">24dp</dimen>
+    <dimen name="home_continue_status_gap">8dp</dimen>
+    <dimen name="home_continue_action_gap">24dp</dimen>
+    <dimen name="home_continue_action_height">56dp</dimen>
+    <dimen name="home_continue_shelf_gap">26dp</dimen>
+    <style name="TextAppearance.Nightjar.ContinueTitle" parent="TextAppearance.Nightjar.Display" />
+</resources>

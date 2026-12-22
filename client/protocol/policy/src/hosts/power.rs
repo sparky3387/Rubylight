@@ -134,10 +134,7 @@ pub struct UpdateTargetError;
 
 /// Extracts the target version from a `HostUpdate` reply, or [`UpdateTargetError`] if none is offered.
 pub fn update_target(update: &HostUpdate) -> Result<String, UpdateTargetError> {
-    update
-        .offered()
-        .map(str::to_owned)
-        .ok_or(UpdateTargetError)
+    update.offered().map(str::to_owned).ok_or(UpdateTargetError)
 }
 
 /// Step result produced by [`UpdateTracker::step`].
@@ -145,11 +142,22 @@ pub fn update_target(update: &HostUpdate) -> Result<String, UpdateTargetError> {
 #[serde(tag = "action", rename_all = "snake_case")]
 pub enum UpdateStepAction {
     Continue,
-    Waiting { reason: String },
-    Back { version: String },
-    UpdateFailed { error: Option<String> },
-    CameBackOn { current_version: String, error: Option<String> },
-    TimedOut { target: String },
+    Waiting {
+        reason: String,
+    },
+    Back {
+        version: String,
+    },
+    UpdateFailed {
+        error: Option<String>,
+    },
+    CameBackOn {
+        current_version: String,
+        error: Option<String>,
+    },
+    TimedOut {
+        target: String,
+    },
 }
 
 /// Pure step-by-step state machine for following a host update install.
@@ -212,9 +220,7 @@ impl UpdateTracker {
         }
         self.total_polls += 1;
 
-        if running_version
-            .is_some_and(|v| crate::http::update_arrived(v, &self.target))
-        {
+        if running_version.is_some_and(|v| crate::http::update_arrived(v, &self.target)) {
             return UpdateStepAction::Back {
                 version: self.target.clone(),
             };

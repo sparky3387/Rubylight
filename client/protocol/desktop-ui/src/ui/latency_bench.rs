@@ -44,7 +44,12 @@ where
 }
 
 impl Launcher {
-    pub(super) fn latency_benchmark_page(&mut self, ui: &mut Ui, _view: &View<'_>, commands: &mut Vec<Command>) {
+    pub(super) fn latency_benchmark_page(
+        &mut self,
+        ui: &mut Ui,
+        _view: &View<'_>,
+        commands: &mut Vec<Command>,
+    ) {
         let focus = std::mem::take(&mut self.focus_screen);
         let bench = &self.latency_bench;
         // Every frame of the test is a sample: the page draws each refresh until it ends.
@@ -55,12 +60,20 @@ impl Launcher {
         column(ui, SETTINGS_W, |ui| {
             ui.horizontal(|ui| {
                 let running = bench.running();
-                let button = if running { primary_button(ui, "Stop test") } else { primary_button(ui, "Start 10-second test") };
+                let button = if running {
+                    primary_button(ui, "Stop test")
+                } else {
+                    primary_button(ui, "Start 10-second test")
+                };
                 if focus {
                     button.request_focus();
                 }
                 if button.clicked() {
-                    commands.push(if running { Command::StopLatencyBenchmark } else { Command::StartLatencyBenchmark });
+                    commands.push(if running {
+                        Command::StopLatencyBenchmark
+                    } else {
+                        Command::StartLatencyBenchmark
+                    });
                 }
                 copy = quiet_button(ui, "Copy results").clicked();
             });
@@ -68,24 +81,51 @@ impl Launcher {
             let device = bench.device.clone().unwrap_or_default();
             let unknown = tr("no data yet");
             let caption = |ui: &mut Ui, line: String| {
-                ui.label(RichText::new(line).font(regular(text::BODY)).color(ON_SURFACE_VARIANT));
+                ui.label(
+                    RichText::new(line)
+                        .font(regular(text::BODY))
+                        .color(ON_SURFACE_VARIANT),
+                );
             };
             if let Some(hz) = device.panel_hz {
-                caption(ui, trf("Reported panel refresh: {} Hz", &[&format!("{hz:.2}")]));
+                caption(
+                    ui,
+                    trf("Reported panel refresh: {} Hz", &[&format!("{hz:.2}")]),
+                );
             }
-            let (rate, frames) = device.audio.map_or_else(|| (unknown.to_owned(), unknown.to_owned()), |(rate, frames)| (rate.to_string(), frames.to_string()));
-            caption(ui, trf("Reported audio: {0} Hz · {1} frames per buffer", &[&rate, &frames]));
+            let (rate, frames) = device.audio.map_or_else(
+                || (unknown.to_owned(), unknown.to_owned()),
+                |(rate, frames)| (rate.to_string(), frames.to_string()),
+            );
+            caption(
+                ui,
+                trf(
+                    "Reported audio: {0} Hz · {1} frames per buffer",
+                    &[&rate, &frames],
+                ),
+            );
             ui.add_space(space::M);
             for metric in Metric::ALL {
-                let value = bench.shown(metric).map_or_else(|| unknown.to_owned(), |summary| summary.text());
-                row(ui, metric.label(), NO_HINT, |ui| ui.label(RichText::new(value).font(regular(text::BODY)).color(ON_SURFACE_VARIANT)));
+                let value = bench
+                    .shown(metric)
+                    .map_or_else(|| unknown.to_owned(), |summary| summary.text());
+                row(ui, metric.label(), NO_HINT, |ui| {
+                    ui.label(
+                        RichText::new(value)
+                            .font(regular(text::BODY))
+                            .color(ON_SURFACE_VARIANT),
+                    )
+                });
             }
             section(ui, "Decoder benchmark");
             for codec in Codec::ALL {
                 let value = match bench.result(codec) {
                     Some(result) => match &result.outcome {
                         Ok(measured) => {
-                            let ms = trf("{} ms", &[&format!("{:.2}", measured.median_us as f64 / 1000.0)]);
+                            let ms = trf(
+                                "{} ms",
+                                &[&format!("{:.2}", measured.median_us as f64 / 1000.0)],
+                            );
                             format!("{ms} · {}", measured.hardware.unwrap_or(tr("Software")))
                         }
                         Err(_) => tr("Not supported").to_owned(),
@@ -93,7 +133,13 @@ impl Launcher {
                     None if bench.running() => tr("Testing…").to_owned(),
                     None => unknown.to_owned(),
                 };
-                row(ui, codec.name(), NO_HINT, |ui| ui.label(RichText::new(value).font(regular(text::BODY)).color(ON_SURFACE_VARIANT)));
+                row(ui, codec.name(), NO_HINT, |ui| {
+                    ui.label(
+                        RichText::new(value)
+                            .font(regular(text::BODY))
+                            .color(ON_SURFACE_VARIANT),
+                    )
+                });
             }
         });
         if copy {
@@ -107,7 +153,10 @@ impl Launcher {
             match copied {
                 Ok(Copied::Clipboard) => self.toast(tr("Results copied")),
                 Ok(Copied::File(path)) => {
-                    eprintln!("nightjar: no clipboard here; device results saved to {}", path.display());
+                    eprintln!(
+                        "nightjar: no clipboard here; device results saved to {}",
+                        path.display()
+                    );
                     self.toast(trf("Results saved to {}", &[&path.display()]));
                 }
                 Err(e) => self.message(tr("Could not save the results"), e),
@@ -122,7 +171,8 @@ mod tests {
 
     /// A folder of this test's own, empty, under the temp directory.
     fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("nightjar-results-{name}-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nightjar-results-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
     }
@@ -137,8 +187,14 @@ mod tests {
             Err("HOME is not set".into())
         });
         assert_eq!(result, Ok(Copied::Clipboard));
-        assert!(!queried_dir, "config_dir must not be queried when clipboard copy succeeded");
-        assert!(!dir.exists(), "nothing is written when the clipboard took the text");
+        assert!(
+            !queried_dir,
+            "config_dir must not be queried when clipboard copy succeeded"
+        );
+        assert!(
+            !dir.exists(),
+            "nothing is written when the clipboard took the text"
+        );
     }
 
     #[test]
@@ -149,7 +205,11 @@ mod tests {
             panic!("a file without a clipboard");
         };
         assert_eq!(path, dir.join(RESULTS_FILE));
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), text, "the file is the results text");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            text,
+            "the file is the results text"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

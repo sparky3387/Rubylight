@@ -133,6 +133,14 @@ fn validate_decoder_config(config: &OpusConfig) -> Result<(), String> {
 impl Decoder {
     pub fn new(config: &OpusConfig, samples_per_frame: usize) -> Result<Self, String> {
         validate_decoder_config(config)?;
+        if samples_per_frame == 0
+            || c_int::try_from(samples_per_frame).is_err()
+            || samples_per_frame
+                .checked_mul(usize::from(config.channel_count))
+                .is_none()
+        {
+            return Err(format!("opus decoder got invalid samples_per_frame ({samples_per_frame})"));
+        }
         let api = api()?;
         let mut error = 0;
         // SAFETY: the mapping array holds `channel_count` entries (MAX_CHANNELS is larger).
@@ -147,6 +155,10 @@ impl Decoder {
             )
         };
         if state.is_null() || error != 0 {
+            if !state.is_null() {
+                // SAFETY: `state` was allocated by `opus_multistream_decoder_create`.
+                unsafe { (api.destroy)(state) };
+            }
             return Err(format!("opus decoder: error {error}"));
         }
         Ok(Self {
@@ -162,7 +174,13 @@ impl Decoder {
     pub fn decode(&mut self, packet: Option<&[u8]>, out: &mut Vec<i16>) -> usize {
         out.resize(self.samples_per_frame * self.channels, 0);
         let (data, len) = match packet {
-            Some(p) => (p.as_ptr(), p.len() as i32),
+            Some(p) => {
+                let Ok(len) = i32::try_from(p.len()) else {
+                    out.fill(0);
+                    return self.samples_per_frame;
+                };
+                (p.as_ptr(), len)
+            }
             None => (std::ptr::null(), 0),
         };
         // SAFETY: `out` holds samples_per_frame * channels samples; `data` is `len` bytes or null.
@@ -177,11 +195,12 @@ impl Decoder {
             )
         };
         if n < 0 {
-            out.iter_mut().for_each(|s| *s = 0);
+            out.fill(0);
             return self.samples_per_frame;
         }
-        out.truncate(n as usize * self.channels);
-        n as usize
+        let frames = (n as usize).min(self.samples_per_frame);
+        out.truncate(frames * self.channels);
+        frames
     }
 }
 
@@ -233,6 +252,12 @@ impl Repacker {
             )
         };
         if encoder.is_null() || error != 0 {
+            if !encoder.is_null()
+                && let Some(destroy) = api.enc_destroy
+            {
+                // SAFETY: `encoder` was allocated by `opus_multistream_encoder_create`.
+                unsafe { destroy(encoder) };
+            }
             return Err(format!("opus 5.1 repacker encoder: error {error}"));
         }
         Ok(Self {
@@ -247,21 +272,20 @@ impl Repacker {
     pub fn repack(&mut self, packet: Option<&[u8]>) -> Option<&[u8]> {
         let samples = self.decoder.decode(packet, &mut self.pcm);
         let encode = self.api.enc_encode?;
+        let frames = c_int::try_from(samples).ok()?;
+        let cap = i32::try_from(self.encoded.len()).ok()?;
         // SAFETY: `self.pcm` holds `samples * 6` samples and `self.encoded` is a live writable buffer.
         let written = unsafe {
             encode(
                 self.encoder,
                 self.pcm.as_ptr(),
-                samples as c_int,
+                frames,
                 self.encoded.as_mut_ptr(),
-                self.encoded.len() as i32,
+                cap,
             )
         };
-        if written > 0 {
-            Some(&self.encoded[..written as usize])
-        } else {
-            None
-        }
+        let written = usize::try_from(written).ok()?;
+        (written > 0 && written <= self.encoded.len()).then(|| &self.encoded[..written])
     }
 }
 

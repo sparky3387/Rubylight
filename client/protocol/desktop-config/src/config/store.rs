@@ -10,8 +10,8 @@ use super::{HostRecord, Identity, Profiles, ScanUntrusted, Settings};
 use crate::notify_internet_enabled;
 pub use crate::{downloads_dir, register_internet_hook};
 pub use nightjar_policy::console::{
-    CLASSIC_APPS_VERSION, ClassicApp, ClassicApps, Favourite, OpenGame, OpenPlayState, RECENT_LIMIT,
-    Recent, parse_favourites, remember, set_hidden, toggle_favourite,
+    CLASSIC_APPS_VERSION, ClassicApp, ClassicApps, Favourite, OpenGame, OpenPlayState,
+    RECENT_LIMIT, Recent, parse_favourites, remember, set_hidden, toggle_favourite,
 };
 
 pub struct Store {
@@ -63,8 +63,14 @@ fn keep_readable_settings(values: &mut serde_json::Value) {
 
 /// profiles.json with each profile's unreadable settings left out.
 fn keep_readable_profiles(profiles: &mut serde_json::Value) {
-    let entries = profiles.get_mut("entries").and_then(serde_json::Value::as_array_mut);
-    for settings in entries.into_iter().flatten().filter_map(|profile| profile.get_mut("settings")) {
+    let entries = profiles
+        .get_mut("entries")
+        .and_then(serde_json::Value::as_array_mut);
+    for settings in entries
+        .into_iter()
+        .flatten()
+        .filter_map(|profile| profile.get_mut("settings"))
+    {
         keep_readable_settings(settings);
     }
 }
@@ -77,11 +83,9 @@ pub fn keep_readable_settings_value(values: &mut serde_json::Value) {
 /// hosts.json with each PC's and game's unreadable settings left out, then the PCs that still
 /// can't be read: the others keep their pairing.
 fn keep_readable_hosts(hosts: &mut serde_json::Value) {
-    nightjar_policy::hosts::keep_readable_hosts(
-        hosts,
-        keep_readable_settings,
-        |host| serde_json::from_value::<HostRecord>(host.clone()).is_ok(),
-    );
+    nightjar_policy::hosts::keep_readable_hosts(hosts, keep_readable_settings, |host| {
+        serde_json::from_value::<HostRecord>(host.clone()).is_ok()
+    });
 }
 
 /// controllers.json with unreadable or invalid controller entries stripped, so one corrupted
@@ -121,9 +125,19 @@ fn read_hotkeys(path: &Path) -> Result<Option<HotkeysFile>, String> {
         Err(e) => return Err(e.to_string()),
     };
     let value: serde_json::Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-    let version = value.get("version").and_then(serde_json::Value::as_u64).ok_or("no version")?;
-    let entries = value.get("bindings").and_then(serde_json::Value::as_object).ok_or("no bindings")?;
-    let mut file = HotkeysFile { version, bindings: Default::default(), kept: serde_json::Map::new() };
+    let version = value
+        .get("version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or("no version")?;
+    let entries = value
+        .get("bindings")
+        .and_then(serde_json::Value::as_object)
+        .ok_or("no bindings")?;
+    let mut file = HotkeysFile {
+        version,
+        bindings: Default::default(),
+        kept: serde_json::Map::new(),
+    };
     for (id, entry) in entries {
         match entry.as_str() {
             Some(text) => {
@@ -141,7 +155,11 @@ fn read_hotkeys(path: &Path) -> Result<Option<HotkeysFile>, String> {
 /// unless a copy already holds the same bytes.
 fn back_up(path: &Path, suffix: &str) -> std::io::Result<()> {
     let bytes = std::fs::read(path)?;
-    let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     for n in 1.. {
         let copy = path.with_file_name(if n == 1 {
             format!("{name}.{suffix}")
@@ -153,18 +171,17 @@ fn back_up(path: &Path, suffix: &str) -> std::io::Result<()> {
             Ok(_) => continue,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 write_private(&copy, &bytes)?;
-                eprintln!("nightjar: copied {} to {} before replacing it", path.display(), copy.display());
+                eprintln!(
+                    "nightjar: copied {} to {} before replacing it",
+                    path.display(),
+                    copy.display()
+                );
                 return Ok(());
             }
             Err(e) => return Err(e),
         }
     }
     unreachable!("a free name")
-}
-
-fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
-    let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
-    write_private(path, text.as_bytes())
 }
 
 /// Writes `bytes` to `path` whole or not at all: a temporary file of its own name, synced to disk,
@@ -204,18 +221,96 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     written
 }
 
+/// Where a platform keeps copies of the config files its config directory can lose: tvOS keeps that
+/// directory in `Library/Caches`, which the system empties when storage runs low. Installed once at
+/// startup ([`set_backup`]); without one (every other platform) nothing is copied.
+#[derive(Clone, Copy)]
+pub struct Backup {
+    /// Keeps the bytes of the named file; false when they could not be kept.
+    pub save: fn(&str, &[u8]) -> bool,
+    /// The bytes last kept for the named file.
+    pub load: fn(&str) -> std::io::Result<Option<Vec<u8>>>,
+}
+
+static BACKUP: std::sync::OnceLock<Backup> = std::sync::OnceLock::new();
+
+/// Installs the platform's [`Backup`]. Call before [`Store::open`], which puts back missing files.
+pub fn set_backup(backup: Backup) {
+    let _ = BACKUP.set(backup);
+}
+
+/// The files worth keeping a copy of: the pairing identity, the PC list and what the player set up.
+/// Recents, window placement and the like are left to be rebuilt.
+pub const BACKED_UP_FILES: &[&str] = &[
+    "identity.json",
+    "hosts.json",
+    "settings.json",
+    "profiles.json",
+    "hdr-calibration.json",
+    "controllers.json",
+    "shortcuts.json",
+    HOTKEYS_FILE,
+];
+
+/// Called after a successful write, both here and by the shared host and identity stores.
+pub fn back_up_copy(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let Some(backup) = BACKUP.get() else {
+        return Ok(());
+    };
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(());
+    };
+    if BACKED_UP_FILES.contains(&name) && !(backup.save)(name, bytes) {
+        return Err(std::io::Error::other(format!(
+            "could not keep a backup of {name}"
+        )));
+    }
+    Ok(())
+}
+
+/// Restore missing files before the shared stores open. An inaccessible Keychain must never
+/// look like first launch, which would generate and save a replacement pairing key.
+fn restore_backups(dir: &Path) -> std::io::Result<()> {
+    let Some(backup) = BACKUP.get() else {
+        return Ok(());
+    };
+    for name in BACKED_UP_FILES {
+        let path = dir.join(name);
+        if path.try_exists()? {
+            // An existing file is authoritative. A failed migration (for instance an
+            // oversized preferences file) must not prevent the app from opening it.
+            if matches!((backup.load)(name), Ok(None))
+                && let Ok(bytes) = std::fs::read(&path)
+                && let Err(error) = back_up_copy(&path, &bytes)
+            {
+                eprintln!("nightjar: {error}");
+            }
+        } else if let Some(bytes) = (backup.load)(name)? {
+            write_private(&path, &bytes)?;
+        }
+    }
+    Ok(())
+}
+
 /// The platform config directory, or `NIGHTJAR_CONFIG_DIR`. Not created here.
 pub fn config_dir() -> std::io::Result<PathBuf> {
     match std::env::var_os("NIGHTJAR_CONFIG_DIR") {
         Some(dir) => Ok(PathBuf::from(dir)),
         None => {
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
             {
                 // iOS app sandbox stores persistent app data under $HOME/Library/Application Support.
+                // tvOS refuses to create it (EPERM): an Apple TV app may only write to Caches, which
+                // the system can empty when storage runs low. Store::at restores missing files.
+                let library = if cfg!(target_os = "tvos") {
+                    "Caches"
+                } else {
+                    "Application Support"
+                };
                 if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
                     return Ok(PathBuf::from(home)
                         .join("Library")
-                        .join("Application Support")
+                        .join(library)
                         .join("Nightjar"));
                 }
             }
@@ -235,6 +330,7 @@ impl Store {
 
     pub fn at(dir: PathBuf) -> std::io::Result<Self> {
         std::fs::create_dir_all(&dir)?;
+        restore_backups(&dir)?;
         Ok(Self {
             dir,
             read_only: false,
@@ -244,7 +340,10 @@ impl Store {
 
     /// The same files, read and never written or removed: every save does nothing.
     pub fn read_only(self) -> Self {
-        Self { read_only: true, ..self }
+        Self {
+            read_only: true,
+            ..self
+        }
     }
 
     pub fn is_read_only(&self) -> bool {
@@ -261,7 +360,9 @@ impl Store {
                 path.display()
             )));
         }
-        write_json(path, value)
+        let text = serde_json::to_string_pretty(value).map_err(std::io::Error::other)?;
+        write_private(path, text.as_bytes())?;
+        back_up_copy(path, text.as_bytes())
     }
 
     /// Records that `path` could not be read and must not be replaced.
@@ -298,7 +399,10 @@ impl Store {
             // Not an empty file: something is there that this run cannot read. Keep it as it is,
             // so a default written in its place does not cost what it holds.
             Err(e) => {
-                eprintln!("nightjar: cannot read {} ({e}); it is left as it is", path.display());
+                eprintln!(
+                    "nightjar: cannot read {} ({e}); it is left as it is",
+                    path.display()
+                );
                 self.leave_as_it_is(&path);
                 return T::default();
             }
@@ -323,6 +427,11 @@ impl Store {
         })
     }
 
+    /// Whether nothing has saved settings here yet.
+    pub fn is_new(&self) -> bool {
+        matches!(self.dir.join("settings.json").try_exists(), Ok(false))
+    }
+
     pub fn settings(&self) -> Settings {
         let path = self.dir.join("settings.json");
         let mut settings = match std::fs::read_to_string(&path) {
@@ -338,7 +447,10 @@ impl Store {
                             if !self.read_only
                                 && let Err(e) = back_up(&path, "bad")
                             {
-                                eprintln!("nightjar: could not keep a copy of {}: {e}", path.display());
+                                eprintln!(
+                                    "nightjar: could not keep a copy of {}: {e}",
+                                    path.display()
+                                );
                             }
                             keep_readable_settings(&mut value);
                             serde_json::from_value(value).unwrap_or_else(|e| {
@@ -360,7 +472,10 @@ impl Store {
             },
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
             Err(e) => {
-                eprintln!("nightjar: cannot read {} ({e}); it is left as it is", path.display());
+                eprintln!(
+                    "nightjar: cannot read {} ({e}); it is left as it is",
+                    path.display()
+                );
                 self.leave_as_it_is(&path);
                 Settings::default()
             }
@@ -373,7 +488,40 @@ impl Store {
     pub fn save_settings(&self, settings: &Settings) -> std::io::Result<()> {
         // Every change of the settings passes here: the tunnels follow Play over the internet.
         notify_internet_enabled(settings.internet_play);
-        self.write(&self.dir.join("settings.json"), settings)
+        let path = self.dir.join("settings.json");
+        let mut value = serde_json::to_value(settings).map_err(std::io::Error::other)?;
+        // Downgrade retention, as the stream hotkeys keep unread entries
+        // (`save_hotkeys`): keys a newer Nightjar wrote that this version's
+        // `Settings` does not know are carried through the save instead of
+        // being dropped, and a newer `settings_version` is kept. Retired
+        // keys are not carried: `migrate_raw_settings` already folds or
+        // drops them at load.
+        if let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(raw) = serde_json::from_str::<serde_json::Value>(&text)
+            && let (Some(map), Some(raw_map)) = (value.as_object_mut(), raw.as_object())
+        {
+            let retired: std::collections::BTreeSet<&str> =
+                nightjar_policy::settings_catalog_gen::DESKTOP_RETIRED_KEYS
+                    .iter()
+                    .map(|entry| entry.key)
+                    .collect();
+            for (key, entry) in raw_map {
+                if !map.contains_key(key) && !retired.contains(key.as_str()) {
+                    map.insert(key.clone(), entry.clone());
+                }
+            }
+            let kept_version = raw_map
+                .get("settings_version")
+                .and_then(serde_json::Value::as_u64);
+            let written_version = map
+                .get("settings_version")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            if let Some(kept) = kept_version.filter(|kept| *kept > written_version) {
+                map.insert("settings_version".into(), kept.into());
+            }
+        }
+        self.write(&path, &value)
     }
 
     pub fn profiles(&self) -> Profiles {
@@ -418,6 +566,173 @@ impl Store {
         calibrations: &nightjar_policy::hdr_calibration::CalibrationStore,
     ) -> std::io::Result<()> {
         self.write(&self.dir.join("hdr-calibration.json"), calibrations)
+    }
+
+    /// Directory holding immutable binary `<file_id>.njlut` 3D LUT assets alongside
+    /// `color-luts.json` in Nightjar's config directory.
+    pub fn color_luts_dir(&self) -> PathBuf {
+        self.dir.join("color-luts")
+    }
+
+    /// Returns the validated asset path `<config_dir>/color-luts/<file_id>.njlut`, or `None` if
+    /// `file_id` is not a canonical 32-character lowercase hex identifier.
+    pub fn color_lut_asset_path(&self, file_id: &str) -> Option<PathBuf> {
+        color_lut_asset_path_in_dir(&self.color_luts_dir(), file_id)
+    }
+
+    /// True when `file_id` is canonical and its immutable `.njlut` asset exists on disk.
+    pub fn color_lut_asset_exists(&self, file_id: &str) -> bool {
+        self.color_lut_asset_path(file_id)
+            .is_some_and(|path| path.is_file())
+    }
+
+    /// Loads `color-luts.json` from the config directory. Unreadable files are left untouched so
+    /// defaults never overwrite user data.
+    pub fn color_luts(&self) -> nightjar_policy::color_lut::ColorLutStore {
+        let path = self.dir.join("color-luts.json");
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return nightjar_policy::color_lut::ColorLutStore::default();
+            }
+            Err(e) => {
+                eprintln!(
+                    "nightjar: cannot read {} ({e}); it is left as it is",
+                    path.display()
+                );
+                self.leave_as_it_is(&path);
+                return nightjar_policy::color_lut::ColorLutStore::default();
+            }
+        };
+        match nightjar_policy::color_lut::ColorLutStore::from_json(&text) {
+            Some(store) => store,
+            None => {
+                eprintln!(
+                    "nightjar: ignoring unreadable {}; it is left as it is",
+                    path.display()
+                );
+                self.leave_as_it_is(&path);
+                nightjar_policy::color_lut::ColorLutStore::default()
+            }
+        }
+    }
+
+    /// Atomically saves `color-luts.json` and garbage-collects unreferenced `.njlut` files in
+    /// `color-luts/` after the index write succeeds.
+    pub fn save_color_luts(
+        &self,
+        luts: &nightjar_policy::color_lut::ColorLutStore,
+    ) -> std::io::Result<()> {
+        if self.read_only {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config store is read-only",
+            ));
+        }
+        self.write(&self.dir.join("color-luts.json"), luts)?;
+        self.gc_color_lut_assets(luts);
+        Ok(())
+    }
+
+    /// Atomically writes `<config_dir>/color-luts/<file_id>.njlut` (`temp + sync_all + rename`).
+    pub fn write_color_lut_asset(
+        &self,
+        file_id: &str,
+        parsed: &nightjar_policy::color_lut::ParsedLut,
+    ) -> std::io::Result<PathBuf> {
+        if self.read_only {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config store is read-only",
+            ));
+        }
+        let Some(path) = self.color_lut_asset_path(file_id) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "invalid 3D LUT asset identifier",
+            ));
+        };
+        std::fs::create_dir_all(self.color_luts_dir())?;
+        let bytes = parsed.to_njlut_bytes();
+        write_private(&path, &bytes)?;
+        Ok(path)
+    }
+
+    /// Loads and validates an immutable `<file_id>.njlut` asset from this store.
+    pub fn load_color_lut_asset(
+        &self,
+        file_id: &str,
+    ) -> Result<nightjar_policy::color_lut::ParsedLut, String> {
+        load_color_lut_asset_from_dir(&self.color_luts_dir(), file_id)
+    }
+
+    /// Removes any `.njlut` files inside `color-luts/` that are no longer referenced by `luts`.
+    pub fn gc_color_lut_assets(&self, luts: &nightjar_policy::color_lut::ColorLutStore) {
+        if self.read_only {
+            return;
+        }
+        let dir = self.color_luts_dir();
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return;
+        };
+        let referenced: std::collections::HashSet<&str> =
+            luts.referenced_file_ids().into_iter().collect();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("njlut") {
+                continue;
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if nightjar_policy::color_lut::is_valid_file_id(stem) && !referenced.contains(stem) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    /// Imports an Adobe `.cube` file (enforcing the 16 MiB cap before full allocation), writes its
+    /// immutable `.njlut` asset atomically before updating `color-luts.json`, preserves any
+    /// previous slot on failure, and garbage-collects obsolete `.njlut` files on success.
+    pub fn import_color_lut(
+        &self,
+        display_id: &str,
+        display_name: &str,
+        kind: nightjar_policy::color_lut::LutKind,
+        cube_path: &Path,
+        store: &mut nightjar_policy::color_lut::ColorLutStore,
+    ) -> Result<nightjar_policy::color_lut::LutSlot, String> {
+        if self.read_only {
+            return Err("Settings are read-only in this window.".to_owned());
+        }
+        let parsed = import_cube_file(cube_path)?;
+        let file_id = new_color_lut_file_id(&parsed);
+        let fallback_name = cube_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let raw_label = parsed
+            .title
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(fallback_name.as_str());
+        let slot =
+            nightjar_policy::color_lut::LutSlot::new(file_id.clone(), raw_label, parsed.size, true)
+                .ok_or_else(|| "Invalid 3D LUT metadata.".to_owned())?;
+
+        let asset_path = self
+            .write_color_lut_asset(&file_id, &parsed)
+            .map_err(|e| format!("Could not save 3D LUT asset: {e}"))?;
+
+        let mut next = store.clone();
+        if !next.set_slot(display_id, display_name, kind, slot.clone()) {
+            let _ = std::fs::remove_file(&asset_path);
+            return Err("Could not match the active display.".to_owned());
+        }
+        if let Err(e) = self.save_color_luts(&next) {
+            let _ = std::fs::remove_file(&asset_path);
+            return Err(format!("Could not save 3D LUT settings: {e}"));
+        }
+        *store = next;
+        Ok(slot)
     }
 
     pub fn controller_mappings(&self) -> BTreeMap<String, crate::gamepad_types::Mapping> {
@@ -546,7 +861,10 @@ impl Store {
         for (id, text) in bindings {
             entries.insert(id.clone(), serde_json::Value::String(text.clone()));
         }
-        self.write(&path, &serde_json::json!({"version": version, "bindings": entries}))
+        self.write(
+            &path,
+            &serde_json::json!({"version": version, "bindings": entries}),
+        )
     }
 
     pub fn save_controller_mappings(
@@ -575,7 +893,10 @@ impl Store {
                 if !self.read_only
                     && let Err(copy) = back_up(&path, "bad")
                 {
-                    eprintln!("nightjar: could not keep a copy of {}: {copy}", path.display());
+                    eprintln!(
+                        "nightjar: could not keep a copy of {}: {copy}",
+                        path.display()
+                    );
                 }
                 self.leave_as_it_is(&path);
                 Err(format!("{} cannot be read: {e}", path.display()))
@@ -642,7 +963,10 @@ impl Store {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
             Err(e) => {
-                eprintln!("nightjar: cannot read {} ({e}); it is left as it is", path.display());
+                eprintln!(
+                    "nightjar: cannot read {} ({e}); it is left as it is",
+                    path.display()
+                );
                 self.leave_as_it_is(&path);
                 return Vec::new();
             }
@@ -680,13 +1004,19 @@ impl Store {
     /// Box art cache: `art/<host>/<app>.img`, or `<app>-<version>.img` for a cover the host
     /// versions (the native API), so a changed cover is fetched again.
     pub fn art_path(&self, host: &str, app_id: i32, version: &str) -> PathBuf {
-        let version: String = version.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        let version: String = version
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
         let name = if version.is_empty() {
             format!("{app_id}.img")
         } else {
             format!("{app_id}-{version}.img")
         };
-        self.dir.join("art").join(host_path_segment(host)).join(name)
+        self.dir
+            .join("art")
+            .join(host_path_segment(host))
+            .join(name)
     }
 
     /// The last native library a PC sent, for Home while the PC is away or not polled yet.
@@ -766,7 +1096,11 @@ impl Store {
         {
             eprintln!("nightjar: saving recent games failed: {e}");
         }
-        let stars: Vec<Favourite> = favourites.iter().filter(|f| f.host != host).cloned().collect();
+        let stars: Vec<Favourite> = favourites
+            .iter()
+            .filter(|f| f.host != host)
+            .cloned()
+            .collect();
         if stars.len() != favourites.len()
             && let Err(e) = self.save_favourites(&stars)
         {
@@ -776,16 +1110,22 @@ impl Store {
     }
 
     pub(super) fn library_path(&self, host: &str) -> PathBuf {
-        self.dir.join("library").join(format!("{}.json", host_path_segment(host)))
+        self.dir
+            .join("library")
+            .join(format!("{}.json", host_path_segment(host)))
     }
 
     pub(super) fn classic_apps_path(&self, host: &str) -> PathBuf {
-        self.dir.join("apps").join(format!("{}.json", host_path_segment(host)))
+        self.dir
+            .join("apps")
+            .join(format!("{}.json", host_path_segment(host)))
     }
 }
 
 fn sanitize(name: &str) -> String {
-    name.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect()
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
 }
 
 /// Non-empty, filesystem-safe cache key for `host`, or `None` when `host` is empty.
@@ -815,6 +1155,95 @@ fn host_path_segment(host: &str) -> String {
     host_key(host).unwrap_or_else(|| "h-empty".to_owned())
 }
 
+/// Validates `file_id` (`[0-9a-f]{32}`) and resolves `<dir>/<file_id>.njlut`.
+pub fn color_lut_asset_path_in_dir(dir: &Path, file_id: &str) -> Option<PathBuf> {
+    if !nightjar_policy::color_lut::is_valid_file_id(file_id) {
+        return None;
+    }
+    Some(dir.join(format!("{file_id}.njlut")))
+}
+
+/// Reads and validates an Adobe `.cube` file from disk, enforcing [`MAX_CUBE_BYTES`] (16 MiB)
+/// before full allocation.
+pub fn import_cube_file(path: &Path) -> Result<nightjar_policy::color_lut::ParsedLut, String> {
+    use std::io::Read as _;
+    let max = nightjar_policy::color_lut::MAX_CUBE_BYTES;
+    let file = std::fs::File::open(path).map_err(|e| format!("Could not open LUT file: {e}"))?;
+    if let Ok(meta) = file.metadata()
+        && meta.len() > max as u64
+    {
+        return Err(nightjar_policy::color_lut::CubeError::FileTooLarge {
+            bytes: usize::try_from(meta.len()).unwrap_or(usize::MAX),
+            max,
+        }
+        .to_string());
+    }
+    let mut bytes = Vec::new();
+    file.take((max + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read LUT file: {e}"))?;
+    if bytes.len() > max {
+        return Err(nightjar_policy::color_lut::CubeError::FileTooLarge {
+            bytes: bytes.len(),
+            max,
+        }
+        .to_string());
+    }
+    nightjar_policy::color_lut::parse_cube_bytes(&bytes).map_err(|e| e.to_string())
+}
+
+/// Loads and validates an immutable `<file_id>.njlut` binary asset from `dir`.
+pub fn load_color_lut_asset_from_dir(
+    dir: &Path,
+    file_id: &str,
+) -> Result<nightjar_policy::color_lut::ParsedLut, String> {
+    use std::io::Read as _;
+    let Some(path) = color_lut_asset_path_in_dir(dir, file_id) else {
+        return Err("Invalid 3D LUT asset identifier.".to_owned());
+    };
+    let max_asset = nightjar_policy::color_lut::NJLUT_HEADER_BYTES
+        + nightjar_policy::color_lut::rgba16f_payload_len(nightjar_policy::color_lut::MAX_LUT_SIZE)
+            .unwrap_or(0);
+    let file = std::fs::File::open(&path)
+        .map_err(|e| format!("Missing or unreadable 3D LUT file: {e}"))?;
+    let mut bytes = Vec::new();
+    file.take((max_asset + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read 3D LUT file: {e}"))?;
+    if bytes.len() > max_asset {
+        return Err("3D LUT asset exceeds maximum valid size.".to_owned());
+    }
+    nightjar_policy::color_lut::ParsedLut::from_njlut_bytes(&bytes).map_err(|e| e.to_string())
+}
+
+fn new_color_lut_file_id(parsed: &nightjar_policy::color_lut::ParsedLut) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let crc = nightjar_policy::color_lut::crc32_ieee(&parsed.size.to_le_bytes(), &parsed.rgba16f);
+
+    let mut hi: u64 = 0xcbf2_9ce4_8422_2325 ^ (nanos as u64) ^ pid.rotate_left(17);
+    let mut lo: u64 = 0xaf63_dc4c_8601_ec8c ^ ((nanos >> 64) as u64) ^ seq.rotate_left(29);
+    for &word in &[u64::from(crc), u64::from(parsed.size), seq, pid] {
+        hi = (hi ^ word).wrapping_mul(0x0000_0100_0000_01b3);
+        lo = (lo ^ word.rotate_left(23)).wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    for chunk in parsed.rgba16f.chunks(64).take(128) {
+        for &b in chunk {
+            hi = (hi ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3);
+            lo = (lo ^ u64::from(b).rotate_left(7)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    format!("{hi:016x}{lo:016x}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -836,18 +1265,148 @@ mod tests {
         std::fs::write(dir.join("controllers.json"), raw).unwrap();
 
         let loaded = store.controller_mappings();
-        assert_eq!(loaded.len(), 2, "valid controller mappings must survive one corrupted entry");
+        assert_eq!(
+            loaded.len(),
+            2,
+            "valid controller mappings must survive one corrupted entry"
+        );
         assert_eq!(loaded["usb:1532:0717"].name, "Razer Kishi");
         assert_eq!(loaded["usb:1532:0717"].deadzone, 7);
         assert_eq!(loaded["usb:1532:0717"].connect_as, 1);
         assert_eq!(loaded["usb:045e:028e"].name, "Xbox 360");
         assert_eq!(loaded["usb:045e:028e"].deadzone, 12);
         assert_eq!(loaded["usb:045e:028e"].connect_as, 2);
-        assert!(dir.join("controllers.json.bad").exists(), "original corrupt file is backed up");
+        assert!(
+            dir.join("controllers.json.bad").exists(),
+            "original corrupt file is backed up"
+        );
 
         // Non-object root becomes empty instead of panicking.
         std::fs::write(dir.join("controllers.json"), "[1, 2, 3]").unwrap();
         assert!(store.controller_mappings().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn identity_cube_2() -> String {
+        let mut s = String::from("TITLE \"Test Identity\"\nLUT_3D_SIZE 2\n");
+        for b in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    s.push_str(&format!("{r}.0 {g}.0 {b}.0\n"));
+                }
+            }
+        }
+        s
+    }
+
+    #[test]
+    fn color_lut_import_atomic_save_reload_gc_and_errors() {
+        use nightjar_policy::color_lut::{LutKind, MAX_CUBE_BYTES};
+
+        let dir =
+            std::env::temp_dir().join(format!("nightjar-color-lut-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = Store::at(dir.clone()).unwrap();
+        let mut luts = store.color_luts();
+        assert!(luts.displays.is_empty());
+
+        // Write a valid .cube file and import into SDR slot.
+        let cube1 = dir.join("cal1.cube");
+        std::fs::write(&cube1, identity_cube_2()).unwrap();
+        let slot1 = store
+            .import_color_lut("monitor-a", "Monitor A", LutKind::Sdr, &cube1, &mut luts)
+            .expect("valid cube import succeeds");
+        assert_eq!(slot1.size, 2);
+        assert_eq!(slot1.label, "Test Identity");
+        assert!(slot1.enabled);
+        assert!(store.color_lut_asset_exists(&slot1.file_id));
+
+        // Reload index and binary asset from disk.
+        let reloaded = store.color_luts();
+        assert_eq!(reloaded, luts);
+        let loaded_lut = store
+            .load_color_lut_asset(&slot1.file_id)
+            .expect("njlut round-trips");
+        assert_eq!(loaded_lut.size, 2);
+
+        // Replace SDR slot: new file_id created and previous unreferenced .njlut is GC'd,
+        // while an unrelated manually placed `backup.njlut` (non-canonical stem) is preserved.
+        let manual_backup = store.color_luts_dir().join("backup.njlut");
+        std::fs::write(&manual_backup, b"manual backup").unwrap();
+        let cube2 = dir.join("cal2.cube");
+        std::fs::write(
+            &cube2,
+            identity_cube_2().replace("Test Identity", "Second Cal"),
+        )
+        .unwrap();
+        let slot2 = store
+            .import_color_lut("monitor-a", "Monitor A", LutKind::Sdr, &cube2, &mut luts)
+            .expect("replacement cube import succeeds");
+        assert_ne!(slot1.file_id, slot2.file_id);
+        assert!(store.color_lut_asset_exists(&slot2.file_id));
+        assert!(
+            !store.color_lut_asset_exists(&slot1.file_id),
+            "replaced unreferenced .njlut must be garbage-collected"
+        );
+        assert!(
+            manual_backup.is_file(),
+            "non-canonical backup.njlut must not be removed by GC"
+        );
+
+        // Read-only store refuses save_color_luts consistently with write_color_lut_asset.
+        let ro_store = Store::at(dir.clone()).unwrap().read_only();
+        assert_eq!(
+            ro_store.save_color_luts(&luts).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+
+        // Failed import (1D LUT) preserves existing slot and leaves no orphan asset.
+        let bad_cube = dir.join("bad1d.cube");
+        std::fs::write(&bad_cube, "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n").unwrap();
+        let err = store
+            .import_color_lut("monitor-a", "Monitor A", LutKind::Sdr, &bad_cube, &mut luts)
+            .unwrap_err();
+        assert!(err.contains("1D"), "unexpected error: {err}");
+        assert_eq!(
+            luts.get_exact("monitor-a")
+                .unwrap()
+                .sdr
+                .as_ref()
+                .unwrap()
+                .file_id,
+            slot2.file_id
+        );
+        assert!(store.color_lut_asset_exists(&slot2.file_id));
+
+        // Oversized (> 16 MiB) .cube is rejected before full allocation.
+        let huge = dir.join("huge.cube");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len((MAX_CUBE_BYTES + 1) as u64).unwrap();
+        let err = import_cube_file(&huge).unwrap_err();
+        assert!(err.contains("16 MiB"), "unexpected error: {err}");
+
+        // Path traversal / non-canonical file_id rejected on both read and write.
+        assert!(store.color_lut_asset_path("../evil").is_none());
+        assert!(store.load_color_lut_asset("../evil").is_err());
+        assert!(store.write_color_lut_asset("../evil", &loaded_lut).is_err());
+
+        // Corrupt .njlut payload fails CRC validation cleanly.
+        let asset_path = store.color_lut_asset_path(&slot2.file_id).unwrap();
+        let mut bytes = std::fs::read(&asset_path).unwrap();
+        bytes[42] ^= 0xFF;
+        std::fs::write(&asset_path, bytes).unwrap();
+        assert!(store.load_color_lut_asset(&slot2.file_id).is_err());
+
+        // Corrupt color-luts.json is left untouched (`leave_as_it_is`) rather than clobbered.
+        let store_corrupt = Store::at(dir.clone()).unwrap();
+        std::fs::write(dir.join("color-luts.json"), "{ not json").unwrap();
+        assert!(store_corrupt.color_luts().displays.is_empty());
+        assert!(store_corrupt.save_color_luts(&luts).is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("color-luts.json")).unwrap(),
+            "{ not json"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

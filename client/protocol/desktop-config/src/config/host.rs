@@ -20,6 +20,9 @@ pub struct HostRecord {
     pub name: String,
     /// A name chosen on this device. The PC's own `name` keeps following what it reports.
     pub alias: Option<String>,
+    /// This device's last explicit Home choice. Never a grant or a launch request.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub last_home_work: bool,
     /// Last address that answered, then the others it was known by.
     pub address: String,
     pub http_port: u16,
@@ -107,7 +110,7 @@ impl HostRecord {
     /// Whether there is a MAC to wake the PC by: serverinfo's, one its `/wake` listed, or one the
     /// user added. Every wake gate asks this.
     pub fn can_wake(&self) -> bool {
-        self.mac.is_some() || !self.wake_macs.is_empty() || !self.own_wake_macs.is_empty()
+        nightjar_policy::wol::can_wake(self.mac.as_deref(), &self.wake_macs, &self.own_wake_macs)
     }
 
     /// Keeps `text` as this device's name for the PC. Empty (or blank) restores the PC's own name.
@@ -116,7 +119,9 @@ impl HostRecord {
     }
 
     pub fn settings(&self, global: &Settings) -> Settings {
-        self.settings.as_ref().map_or_else(|| global.clone(), |own| own.apply(global))
+        self.settings
+            .as_ref()
+            .map_or_else(|| global.clone(), |own| own.apply(global))
     }
 
     /// True the first time `notice` is shown for this PC, and remembered (Android's `HostNotices.claim`).
@@ -138,7 +143,10 @@ impl HostRecord {
                 .filter(|(key, own)| key.starts_with(prefix) && !own.is_empty())
                 .count()
         };
-        (self.settings.as_ref().is_some_and(|own| !own.is_empty()), count("id:").max(count("uuid:")))
+        (
+            self.settings.as_ref().is_some_and(|own| !own.is_empty()),
+            count("id:").max(count("uuid:")),
+        )
     }
 
     /// Drops the PC's and its games' own settings, so they follow the profile or main settings.
@@ -148,12 +156,18 @@ impl HostRecord {
     }
 
     pub fn app_settings(&self, uuid: &str, id: i32) -> Option<&Overrides> {
+        if uuid.is_empty() && id <= 0 {
+            return None;
+        }
         self.app_settings.get(&app_key(uuid, id))
     }
 
     pub fn save_app_settings(&mut self, uuid: &str, id: i32, settings: Overrides) {
-        let mut keys = vec![app_key(uuid, id)];
+        let mut keys = Vec::new();
         if !uuid.is_empty() {
+            keys.push(app_key(uuid, id));
+        }
+        if id > 0 {
             keys.push(app_key("", id));
         }
         for key in keys {
@@ -369,33 +383,74 @@ pub fn source(
 }
 
 fn app_key(uuid: &str, id: i32) -> String {
-    if uuid.is_empty() { format!("id:{id}") } else { format!("uuid:{uuid}") }
+    if uuid.is_empty() {
+        format!("id:{id}")
+    } else {
+        format!("uuid:{uuid}")
+    }
+}
+
+/// The part of a manual address to correct before trying to reach the PC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AddressError {
+    Host,
+    Port,
 }
 
 /// Splits "host", "host:port", "[v6]:port" or a bare IPv6 address.
 pub fn parse_address(text: &str) -> Option<(String, Option<u16>)> {
+    parse_manual_address(text).ok()
+}
+
+pub fn parse_manual_address(text: &str) -> Result<(String, Option<u16>), AddressError> {
+    use AddressError::{Host, Port};
+
     let text = text.trim();
-    if text.is_empty() {
-        return None;
+    if text.contains(['/', '\\', '?', '#', '@']) {
+        return Err(Host);
     }
-    if let Some(rest) = text.strip_prefix('[') {
-        let (host, tail) = rest.split_once(']')?;
-        let port = match tail.strip_prefix(':') {
-            Some(p) => Some(p.parse().ok()?),
-            None if tail.is_empty() => None,
-            None => return None,
+    let (host, port) = if let Some(rest) = text.strip_prefix('[') {
+        let (host, tail) = rest.split_once(']').ok_or(Host)?;
+        (
+            host,
+            if tail.is_empty() {
+                None
+            } else {
+                Some(tail.strip_prefix(':').ok_or(Host)?)
+            },
+        )
+    } else if let Some((host, port)) = text.split_once(':')
+        && !port.contains(':')
+    {
+        (host, Some(port))
+    } else {
+        (text, None)
+    };
+    if host.is_empty()
+        || host.contains(['[', ']'])
+        || host.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(Host);
+    }
+    if host.contains(':') || text.starts_with('[') {
+        // A zone on a link-local literal belongs to the host, including
+        // when there are no brackets and its last field looks like a port.
+        let literal = match host.split_once('%') {
+            Some((_, "")) => return Err(Host),
+            Some((ip, zone)) if !zone.contains(['%', ':']) => ip,
+            _ => host,
         };
-        return Some((host.to_owned(), port));
-    }
-    match text.matches(':').count() {
-        0 => Some((text.to_owned(), None)),
-        1 => {
-            let (host, port) = text.split_once(':')?;
-            if host.is_empty() {
-                return None;
-            }
-            Some((host.to_owned(), Some(port.parse().ok()?)))
+        if literal.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(Host);
         }
-        _ => Some((text.to_owned(), None)),
     }
+    let port = port
+        .map(|s| {
+            if !s.bytes().all(|c| c.is_ascii_digit()) {
+                return Err(Port);
+            }
+            s.parse::<u16>().ok().filter(|n| *n != 0).ok_or(Port)
+        })
+        .transpose()?;
+    Ok((host.to_owned(), port))
 }

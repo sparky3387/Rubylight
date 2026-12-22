@@ -161,6 +161,95 @@ public class ControllerHapticsRoutingTest {
         }
     }
 
+    @Test
+    public void startAfterHeldSelectPassesThroughImmediatelyAndHatCancelsStartHoldPending() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            NvConnection connection = new NvConnection(null,
+                    new ComputerDetails.AddressTuple("127.0.0.1", 47989), 47984, "test",
+                    new StreamConfiguration.Builder().build(), null, null);
+            ControllerHandler handler = new ControllerHandler(activity.get(), connection, null, new PreferenceConfiguration());
+            StartRadialWheelState wheelState = new StartRadialWheelState();
+            int[] startDownCalls = {0};
+            handler.setRadialWheelHost(new ControllerHandler.RadialWheelHost() {
+                @Override public StartRadialWheelState.StartDownAction onStartDown(Object key, boolean repeat) {
+                    startDownCalls[0]++;
+                    return wheelState.onStartDown(true, key, repeat);
+                }
+                @Override public StartRadialWheelState.StartUpAction onStartUp(Object key) {
+                    return wheelState.onStartUp(key);
+                }
+                @Override public boolean onChord(Object key) {
+                    return wheelState.onChord(key);
+                }
+                @Override public boolean isOverlayVisible() { return wheelState.isOverlayVisible(); }
+                @Override public boolean isWheelOpen() { return wheelState.isWheelOpen(); }
+                @Override public void onStickInput(float x, float y) { }
+                @Override public void onHatInput(float x, float y) { }
+                @Override public boolean onButtonWhileOverlayVisible(int keyCode, boolean pressed) { return false; }
+                @Override public void dismiss(boolean keepSwallowingIfHeld) { wheelState.dismiss(keepSwallowingIfHeld); }
+            });
+            try {
+                // Controller has its own Guide button so Select+Start forwards directly without Guide emulation.
+                handler.defaultContext.hasMode = true;
+
+                // 1. Holding Select then pressing Start must pass Start straight through (no HoldPending).
+                android.view.KeyEvent selectDown = new android.view.KeyEvent(
+                        10, 10, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BUTTON_SELECT,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD);
+                android.view.KeyEvent startDown = new android.view.KeyEvent(
+                        10, 10, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BUTTON_START,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD);
+                assertTrue(handler.handleButtonDown(selectDown));
+                assertTrue((handler.defaultContext.inputMap & ControllerPacket.BACK_FLAG) != 0);
+                assertTrue(handler.handleButtonDown(startDown));
+                assertEquals("Start after held Select must bypass radial hold timer", 0, startDownCalls[0]);
+                assertEquals(StartRadialWheelState.Phase.IDLE, wheelState.phase());
+                assertTrue("Start must be immediately active in inputMap",
+                        (handler.defaultContext.inputMap & ControllerPacket.PLAY_FLAG) != 0);
+
+                handler.handleButtonUp(new android.view.KeyEvent(
+                        10, 200, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BUTTON_START,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD));
+                handler.handleButtonUp(new android.view.KeyEvent(
+                        10, 200, android.view.KeyEvent.ACTION_UP, android.view.KeyEvent.KEYCODE_BUTTON_SELECT,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD));
+                assertEquals(0, ControllerHandler.heldButtons(handler.defaultContext));
+
+                // 2. Pressing Start alone enters HOLD_PENDING; pressing hat D-pad must cancel HOLD_PENDING and replay Start.
+                android.view.KeyEvent startAlone = new android.view.KeyEvent(
+                        300, 300, android.view.KeyEvent.ACTION_DOWN, android.view.KeyEvent.KEYCODE_BUTTON_START,
+                        0, 0, 0, 0, 0, android.view.InputDevice.SOURCE_GAMEPAD);
+                assertTrue(handler.handleButtonDown(startAlone));
+                assertEquals(StartRadialWheelState.Phase.HOLD_PENDING, wheelState.phase());
+                assertEquals(0, handler.defaultContext.inputMap & ControllerPacket.PLAY_FLAG);
+
+                handler.defaultContext.hatXAxis = android.view.MotionEvent.AXIS_HAT_X;
+                handler.defaultContext.hatYAxis = android.view.MotionEvent.AXIS_HAT_Y;
+                android.view.MotionEvent.PointerProperties[] props = {new android.view.MotionEvent.PointerProperties()};
+                props[0].id = 0;
+                android.view.MotionEvent.PointerCoords[] coords = {new android.view.MotionEvent.PointerCoords()};
+                coords[0].setAxisValue(android.view.MotionEvent.AXIS_HAT_X, 1f);
+                coords[0].setAxisValue(android.view.MotionEvent.AXIS_HAT_Y, 0f);
+                android.view.MotionEvent hatEvent = android.view.MotionEvent.obtain(
+                        10, 10, android.view.MotionEvent.ACTION_MOVE, 1, props, coords,
+                        0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_JOYSTICK, 0);
+                try {
+                    assertTrue(handler.handleMotionEvent(hatEvent));
+                } finally {
+                    hatEvent.recycle();
+                }
+                assertEquals("Hat press must cancel Start HOLD_PENDING",
+                        StartRadialWheelState.Phase.IDLE, wheelState.phase());
+                assertTrue("Held Start must be replayed on hat chord",
+                        (handler.defaultContext.inputMap & ControllerPacket.PLAY_FLAG) != 0);
+                assertTrue("Hat direction must also be applied",
+                        (handler.defaultContext.inputMap & ControllerPacket.RIGHT_FLAG) != 0);
+            } finally {
+                handler.destroy();
+            }
+        }
+    }
+
     private static ControllerHandler.UsbDeviceContext register(ControllerHandler handler, Pad pad, short slot) {
         ControllerHandler.UsbDeviceContext context = handler.new UsbDeviceContext();
         context.device = pad;

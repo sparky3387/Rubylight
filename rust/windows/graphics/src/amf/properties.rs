@@ -8,8 +8,25 @@ impl Encoder {
         // SAFETY: Self retains the component and its loaded runtime.
         unsafe { Self::read_component(self.component, name) }
     }
+    /// [`Self::read`] for a fixed property name, avoiding per-call UTF-16 allocation.
+    pub(super) fn read_static(&self, name: &'static str) -> Option<i64> {
+        // SAFETY: Self retains the component and its loaded runtime.
+        unsafe { Self::read_static_component(self.component, name) }
+    }
     /// The component and its runtime must stay live through the property read.
     pub(super) unsafe fn read_component(component: *mut AMFComponent, name: &str) -> Option<i64> {
+        // SAFETY: Caller upholds liveness; `to_wide(name)` is NUL-terminated for the call.
+        unsafe { Self::read_component_wide(component, &to_wide(name)) }
+    }
+    /// [`Self::read_component`] for a fixed property name cached via [`static_wide`].
+    pub(super) unsafe fn read_static_component(
+        component: *mut AMFComponent,
+        name: &'static str,
+    ) -> Option<i64> {
+        // SAFETY: Caller upholds liveness; `static_wide(name)` is NUL-terminated and `'static`.
+        unsafe { Self::read_component_wide(component, static_wide(name)) }
+    }
+    unsafe fn read_component_wide(component: *mut AMFComponent, wide_name: &[u16]) -> Option<i64> {
         // SAFETY: The caller retains the component and runtime. The terminated
         // name and initialized output live through GetProperty, and the tag
         // selects the initialized union member.
@@ -17,7 +34,7 @@ impl Encoder {
             let mut value = int(0);
             if ((*(*component).pVtbl).GetProperty.unwrap())(
                 component,
-                to_wide(name).as_ptr(),
+                wide_name.as_ptr(),
                 &mut value,
             ) != AMF_RESULT_AMF_OK
             {
@@ -107,15 +124,22 @@ impl Encoder {
                 &mut caps,
             ))?;
             anyhow::ensure!(!caps.is_null(), "AMF returned no encoder limits");
+            // Checked acquisition: these caps/input slots are called
+            // below, once, at open - a missing one is a driver error.
+            let get_input_caps = slot((*(*caps).pVtbl).GetInputCaps, "caps GetInputCaps")?;
+            let release_caps = slot((*(*caps).pVtbl).Release, "caps Release")?;
             let mut input = ptr::null_mut();
-            let result = ((*(*caps).pVtbl).GetInputCaps.unwrap())(caps, &mut input);
-            ((*(*caps).pVtbl).Release.unwrap())(caps);
+            let result = (get_input_caps)(caps, &mut input);
+            (release_caps)(caps);
             check(result)?;
             anyhow::ensure!(!input.is_null(), "AMF returned no input limits");
+            let get_width_range = slot((*(*input).pVtbl).GetWidthRange, "input GetWidthRange")?;
+            let get_height_range = slot((*(*input).pVtbl).GetHeightRange, "input GetHeightRange")?;
+            let release_input = slot((*(*input).pVtbl).Release, "input Release")?;
             let (mut min_w, mut max_w, mut min_h, mut max_h) = (0, 0, 0, 0);
-            ((*(*input).pVtbl).GetWidthRange.unwrap())(input, &mut min_w, &mut max_w);
-            ((*(*input).pVtbl).GetHeightRange.unwrap())(input, &mut min_h, &mut max_h);
-            ((*(*input).pVtbl).Release.unwrap())(input);
+            (get_width_range)(input, &mut min_w, &mut max_w);
+            (get_height_range)(input, &mut min_h, &mut max_h);
+            (release_input)(input);
             (min_w, max_w, min_h, max_h)
         };
         Ok(limits)
@@ -276,7 +300,7 @@ impl Encoder {
     /// rate control and pre-analysis have set the driver's defaults. The
     /// value after Init is in the settings line; even that does not prove a
     /// frame is split, which the driver decides.
-    pub(super) fn request_split_frame(&mut self) {
+    pub(super) fn request_split_frame(&mut self, options: &butterpollo_config::config::Config) {
         let Some((cap, name)) =
             butterpollo_media_policy::encoder_policy::amf_multi_instance(self.codec)
         else {
@@ -284,16 +308,25 @@ impl Encoder {
         };
         let instances = self.cap(cap).unwrap_or(0);
         let driver = self.read(name).map(|value| value != 0);
+        let setting = options.get("amd_split_frame", "auto");
+        if instances <= 1 && butterpollo_config::config::parse_boolean(setting) == Some(true) {
+            tracing::warn!(
+                instances,
+                "AMF split-frame encoding was requested but multiple encode instances are unavailable. Encoding remains on one engine; select Automatic or check the AMD GPU and driver capabilities"
+            );
+        }
         match butterpollo_media_policy::encoder_policy::amf_split_frame(
-            self.codec, instances, driver,
+            options, self.codec, instances, driver,
         ) {
             None => tracing::info!(
+                setting,
                 instances,
                 driver_value = ?driver,
                 "AMF split-frame encoding left to the driver"
             ),
             Some(property) => match self.apply(&property) {
                 Ok(()) => tracing::info!(
+                    setting,
                     instances,
                     driver_value = ?driver,
                     requested = property.value
@@ -302,8 +335,9 @@ impl Encoder {
                 ),
                 Err(error) => tracing::warn!(
                     error = %format!("{error:#}"),
+                    setting,
                     instances,
-                    "AMF split-frame request not accepted; the driver decides and encoding may take longer"
+                    "AMF split-frame request not accepted; the driver decides and encoding may take longer. Update the AMD driver or leave split-frame encoding on Automatic"
                 ),
             },
         }
@@ -509,7 +543,11 @@ impl Encoder {
         // A packed 4:4:4 bitstream signals full-range BT.709 SDR: the device
         // unpacks it in its own shader and applies the control channel's
         // copy, so mastering SEI here would contradict the stream's VUI.
-        if !self.config.hdr || self.codec == 0 || self.config.chroma_packing != 0 {
+        if !self.config.hdr
+            || self.config.hlg()
+            || self.codec == 0
+            || self.config.chroma_packing != 0
+        {
             return;
         }
         let (context, component, codec) = (self.context, self.component, self.codec);
@@ -705,7 +743,10 @@ impl Encoder {
             }
             Err(error) => {
                 let _ = self.property_raw(maximum, int(0));
-                tracing::warn!(%error,"AMF LTR unavailable; using larger IDR recovery frames. Disable amd_ltr_frames or update the AMD driver; reduce bitrate if recovery stutters");
+                tracing::warn!(
+                    %error,
+                    "AMF LTR unavailable. Using larger IDR recovery frames. Update the AMD driver or reduce the bitrate if recovery stutters"
+                );
             }
         }
     }

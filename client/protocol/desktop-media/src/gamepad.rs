@@ -115,6 +115,11 @@ pub struct Gamepads {
     /// Synthetic SDL gamepad events emitted from physical SC26 button/stick/trigger transitions
     /// (and unplugs) for Launcher, Control Center, and Launch Curtain routing.
     sc26_events: Vec<SDL_Event>,
+    /// Local menu pointer deltas and pad clicks produced by physical SC26 trackpads outside live
+    /// stream input (`nightjar#418`).
+    sc26_pointer_events: Vec<crate::steam_controller_2026::Sc26PointerEvent>,
+    /// Window-space cursor position tracked across physical mouse motion and SC26 trackpads.
+    sc26_menu_cursor: crate::steam_controller_2026::Sc26MenuCursor,
     /// Backoff state for failed Steam Deck `hidraw` IMU probes so repeated `assign_slots()` calls
     /// never rescan `/sys/class/hidraw` or stall in `/dev/hidraw*` `poll()`.
     deck_imu_probe: steam_deck_imu::DeckImuProbeBackoff,
@@ -170,10 +175,7 @@ pub(crate) fn launched_in_steam_for(
     steam_game_id: Option<&str>,
     enable_steam_input: Option<&str>,
 ) -> bool {
-    let active = |v: Option<&str>| {
-        v.map(str::trim)
-            .is_some_and(|s| !s.is_empty() && s != "0")
-    };
+    let active = |v: Option<&str>| v.map(str::trim).is_some_and(|s| !s.is_empty() && s != "0");
     active(steam_app_id) || active(steam_game_id) || active(enable_steam_input)
 }
 
@@ -215,10 +217,79 @@ pub(crate) fn sc26_direct_hid_allowed() -> bool {
     )
 }
 
+/// Pure decision for whether Nightjar should disable SDL's Steam HIDAPI drivers (`SDL_HIDAPI_DriverSteam`
+/// and `SDL_HIDAPI_DriverSteamTriton`) via `SDL_HINT_JOYSTICK_HIDAPI_STEAM=0`.
+///
+/// Unlike legacy Steam Controller 1 (`SDL_hidapi_steam.c`), SDL3's `SDL_hidapi_steam_triton.c` enables
+/// itself whenever `SDL_HINT_JOYSTICK_HIDAPI` is on:
+/// - When [`sc26_direct_hid_allowed`] is true, Nightjar owns SC26 directly via `Sc26Manager`; disabling
+///   SDL's Steam HIDAPI driver stops SDL from opening `/dev/hidraw*` and clearing Lizard Mode itself.
+/// - When Steam Input / Gamescope is active (unless the user explicitly disabled `Steam Virtual Gamepad`
+///   via `SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD=0`), disabling SDL's Steam HIDAPI driver stops
+///   SDL from opening a second `Pad` alongside `Steam Virtual Gamepad` and causing double menu input
+///   (`nightjar#298`).
+pub(crate) fn should_disable_sdl_steam_hidapi_for(
+    direct_allowed: bool,
+    gamescope: bool,
+    in_steam: bool,
+    env_hidapi_steam: Option<&str>,
+    env_allow_virtual: Option<&str>,
+) -> bool {
+    if env_hidapi_steam.is_some_and(|v| !v.trim().is_empty()) {
+        return false;
+    }
+    let allow_virtual = !matches!(env_allow_virtual.map(str::trim), Some("0"));
+    direct_allowed || ((gamescope || in_steam) && allow_virtual)
+}
+
+/// Returns whether Nightjar should set `SDL_HINT_JOYSTICK_HIDAPI_STEAM=0` before `SDL_Init`.
+pub fn should_disable_sdl_steam_hidapi() -> bool {
+    #[cfg(target_os = "linux")]
+    let gamescope = crate::handheld::gamescope();
+    #[cfg(not(target_os = "linux"))]
+    let gamescope = false;
+    let direct_allowed = sc26_direct_hid_allowed();
+    let in_steam = launched_in_steam();
+    let env_hidapi_steam = std::env::var("SDL_JOYSTICK_HIDAPI_STEAM").ok();
+    let env_allow_virtual = std::env::var("SDL_GAMECONTROLLER_ALLOW_STEAM_VIRTUAL_GAMEPAD").ok();
+    should_disable_sdl_steam_hidapi_for(
+        direct_allowed,
+        gamescope,
+        in_steam,
+        env_hidapi_steam.as_deref(),
+        env_allow_virtual.as_deref(),
+    )
+}
+
 /// Returns whether `(vid, pid)` is Steam Input's virtual gamepad (`28de:11ff`).
 pub(crate) fn is_steam_virtual_gamepad(vid: u16, pid: u16) -> bool {
     vid == steam_deck_imu::VALVE_VENDOR_ID
         && pid == steam_deck_imu::STEAM_VIRTUAL_GAMEPAD_PRODUCT_ID
+}
+
+/// Returns whether an SDL joystick GUID's underlying `(vid, pid, version)` identifies Steam
+/// Input's virtual gamepad (`28de:11ff`, or Xbox 360 v0 on macOS). Unlike
+/// `SDL_GetGamepadVendorForID` / `SDL_GetGamepadProductForID`, SDL's GUID retains `28de:11ff`
+/// even when Steam's `virtualgamepadinfo.txt` substitutes the physical controller's VID/PID
+/// (`nightjar#298`).
+pub(crate) fn is_steam_virtual_gamepad_guid_info(
+    vid: u16,
+    pid: u16,
+    version: u16,
+    is_macos: bool,
+) -> bool {
+    is_steam_virtual_gamepad(vid, pid)
+        || (is_macos && vid == 0x045e && pid == 0x028e && version == 0)
+}
+
+fn is_steam_virtual_gamepad_id(id: SDL_JoystickID) -> bool {
+    let (mut vid, mut pid, mut version) = (0u16, 0u16, 0u16);
+    // SAFETY: read-only SDL query by joystick instance id before or during open.
+    unsafe {
+        let guid = SDL_GetGamepadGUIDForID(id);
+        SDL_GetJoystickGUIDInfo(guid, &mut vid, &mut pid, &mut version, std::ptr::null_mut());
+    }
+    is_steam_virtual_gamepad_guid_info(vid, pid, version, cfg!(target_os = "macos"))
 }
 
 /// Windows: checks whether a local Steam client process is currently running on this PC by
@@ -262,7 +333,32 @@ pub fn local_steam_running() -> bool {
     ok && code == STILL_ACTIVE.0 as u32
 }
 
+/// Follow Moonlight iOS/tvOS's extended-gamepad rule (Cameron Gutman, GPL-3.0,
+/// ControllerSupport.isSupportedGamepad, see NOTICE). SDL exposes a shoulder button for
+/// extended gamepads and none for the Siri Remote. The device name, category and vendor
+/// ID cannot reliably distinguish the remote from other controllers on tvOS.
+fn is_micro_gamepad(id: SDL_JoystickID) -> bool {
+    // SAFETY: a read-only SDL query by instance id; the mapping string is SDL's to free.
+    unsafe {
+        let mapping = SDL_GetGamepadMappingForID(id);
+        if mapping.is_null() {
+            return false;
+        }
+        let shoulders = std::ffi::CStr::from_ptr(mapping)
+            .to_string_lossy()
+            .contains("leftshoulder:");
+        SDL_free(mapping.cast());
+        !shoulders
+    }
+}
+
 impl Gamepads {
+    /// Registers an optional wakeup callback fired when the SC26 worker pushes events into an
+    /// empty outbox (and immediately if events are already queued).
+    pub fn set_sc26_waker(&mut self, waker: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) {
+        self.sc26.set_waker(waker);
+    }
+
     /// Snapshot for `nightjar-desktop-ui` without exposing `sdl3-sys`.
     pub fn view(&self) -> PadsView {
         let mut pads: Vec<PadEntry> = self
@@ -301,6 +397,7 @@ impl Gamepads {
         if self.sc26_disabled {
             self.sc26.close_all();
             self.sc26_events.clear();
+            self.sc26_pointer_events.clear();
         }
         self.swap_face_buttons = settings.swap_face_buttons;
         self.motion = settings.controller_motion;
@@ -373,6 +470,30 @@ impl Gamepads {
         std::mem::take(&mut self.sc26_events)
     }
 
+    /// Drains queued local menu pointer deltas and pad-click transitions produced by physical SC26
+    /// trackpads outside live stream input (`nightjar#418`).
+    pub fn take_sc26_pointer_events(
+        &mut self,
+    ) -> Vec<crate::steam_controller_2026::Sc26PointerEvent> {
+        std::mem::take(&mut self.sc26_pointer_events)
+    }
+
+    /// Synchronizes the SC26 launcher cursor to physical mouse motion (ignoring self-triggered warps).
+    pub fn sync_sc26_menu_cursor(&mut self, x: f32, y: f32) {
+        self.sc26_menu_cursor.sync(x, y);
+    }
+
+    /// Translates one [`crate::steam_controller_2026::Sc26PointerEvent`] into a clamped window-space
+    /// mouse motion or button action for Nightjar's launcher menus.
+    pub fn apply_sc26_menu_pointer(
+        &mut self,
+        event: crate::steam_controller_2026::Sc26PointerEvent,
+        window_size: (f32, f32),
+        seed_mouse: Option<(f32, f32)>,
+    ) -> Option<crate::steam_controller_2026::Sc26MenuMouseAction> {
+        self.sc26_menu_cursor.apply(event, window_size, seed_mouse)
+    }
+
     /// Queries held button/axis state for a synthetic SC26 joystick ID (for `nav_repeat`);
     /// returns `None` when `pad_id` is not an open SC26 so the caller falls through to SDL.
     pub fn sc26_nav_held(
@@ -387,7 +508,11 @@ impl Gamepads {
         }
         if let Some((ax, positive)) = axis {
             let value = i32::from(self.sc26.nav_axis_value(id, ax)?);
-            return Some(if positive { value > 12000 } else { value < -12000 });
+            return Some(if positive {
+                value > 12000
+            } else {
+                value < -12000
+            });
         }
         None
     }
@@ -399,9 +524,18 @@ impl Gamepads {
             return Ok(());
         }
         // SAFETY: read-only SDL query by joystick instance id before opening.
-        let (pre_vid, pre_pid) =
-            unsafe { (SDL_GetGamepadVendorForID(id), SDL_GetGamepadProductForID(id)) };
-        if nightjar_policy::sc26_hid::is_sc26(pre_vid, pre_pid) && sc26_direct_hid_allowed() {
+        let (pre_vid, pre_pid) = unsafe {
+            (
+                SDL_GetGamepadVendorForID(id),
+                SDL_GetGamepadProductForID(id),
+            )
+        };
+        let steam_virtual =
+            is_steam_virtual_gamepad(pre_vid, pre_pid) || is_steam_virtual_gamepad_id(id);
+        if !steam_virtual
+            && nightjar_policy::sc26_hid::is_sc26(pre_vid, pre_pid)
+            && sc26_direct_hid_allowed()
+        {
             // Claimed directly by the SC26 HID driver so SDL does not open a duplicate handle.
             // Keep Lizard Mode untouched when controllers are disabled.
             if !self.sc26_disabled {
@@ -417,7 +551,7 @@ impl Gamepads {
             }
             return Ok(());
         }
-        if is_steam_virtual_gamepad(pre_vid, pre_pid) && self.suppresses_steam_virtual_gamepad() {
+        if steam_virtual && self.suppresses_steam_virtual_gamepad() {
             eprintln!(
                 "nightjar: controller {}: ignoring Steam Virtual Gamepad (28de:11ff) while physical Steam Controller HID is active",
                 id.0
@@ -427,6 +561,13 @@ impl Gamepads {
         let mut used: Vec<u8> = self.pads.iter().map(|p| p.index).collect();
         used.extend(self.sc26.used_indices());
         if self.forwarded_here(id) {
+            return Ok(());
+        }
+        if cfg!(target_os = "tvos") && is_micro_gamepad(id) {
+            eprintln!(
+                "nightjar: controller {}: a micro gamepad (the Siri Remote), not a controller for the PC",
+                id.0
+            );
             return Ok(());
         }
         let Some(index) = (0..MAX_PADS as u8).find(|i| !used.contains(i)) else {
@@ -485,6 +626,7 @@ impl Gamepads {
             raw_buttons: 0,
             raw_axes: [0; 6],
             usb_id: (vendor, product),
+            steam_virtual,
             c_down: false,
             mouse: crate::controller_mouse::Mouse::default(),
             touchpad: crate::controller_mouse::Touchpad::default(),
@@ -503,6 +645,7 @@ impl Gamepads {
             guide_bit: 1 << SDL_GAMEPAD_BUTTON_GUIDE.0,
             touchpad_contacts: Vec::new(),
             deck_imu: None,
+            rumble_failed: false,
         });
         self.note_opened(id);
         self.assign_slots();
@@ -720,6 +863,19 @@ impl Gamepads {
         }
     }
 
+    /// Input path only, for the Gamescope launcher focus diagnostic.
+    #[cfg(target_os = "linux")]
+    pub fn launcher_pad_source(&self, id: SDL_JoystickID) -> &'static str {
+        if self.sc26.has_synthetic_id(id) {
+            return "direct HID";
+        }
+        match self.pads.iter().find(|p| p.id == id) {
+            Some(pad) if pad.is_steam_virtual() => "Steam virtual gamepad",
+            Some(_) => "SDL gamepad",
+            None => "unknown",
+        }
+    }
+
     /// The type of this gamepad if it is a real pad, with a stick: SDL also calls some other devices
     /// gamepads.
     pub fn real_pad_type(&self, id: SDL_JoystickID) -> Option<SDL_GamepadType> {
@@ -729,9 +885,11 @@ impl Gamepads {
         let pad = self.pads.iter().find(|p| p.id == id)?;
         // SAFETY: the handle lives as long as its Pad.
         unsafe {
-            let stick = SDL_GamepadHasAxis(pad.handle, SDL_GAMEPAD_AXIS_LEFTX)
+            let left_stick = SDL_GamepadHasAxis(pad.handle, SDL_GAMEPAD_AXIS_LEFTX)
                 && SDL_GamepadHasAxis(pad.handle, SDL_GAMEPAD_AXIS_LEFTY);
-            stick.then(|| SDL_GetGamepadType(pad.handle))
+            let right_stick = SDL_GamepadHasAxis(pad.handle, SDL_GAMEPAD_AXIS_RIGHTX)
+                && SDL_GamepadHasAxis(pad.handle, SDL_GAMEPAD_AXIS_RIGHTY);
+            (left_stick || right_stick).then(|| SDL_GetGamepadType(pad.handle))
         }
     }
 
@@ -742,12 +900,24 @@ impl Gamepads {
     /// Applies an SDL gamepad event to the host's controller state. Returns an action for
     /// the special combos.
     pub fn handle(&mut self, event: &SDL_Event, queue: &mut InputQueue) -> Option<Action> {
+        self.handle_with_local_actions(event, true, queue)
+    }
+
+    /// Applies an SDL gamepad event to the host's controller state, gating local client actions
+    /// (Hold-Guide, Back-as-menu, Quit/Menu chords, and Start-hold controller-mouse toggle) on
+    /// `local_actions` (whether the Nightjar window currently owns input focus).
+    pub fn handle_with_local_actions(
+        &mut self,
+        event: &SDL_Event,
+        local_actions: bool,
+        queue: &mut InputQueue,
+    ) -> Option<Action> {
         let pad_settings = self.pad_settings();
         let forced_ctype = self.forced_ctype;
         let motion = self.motion;
         let mask = self.active_mask();
         let back_opens_menu = self.back_opens_menu;
-        let guide_hold = self.guide_hold;
+        let guide_hold = local_actions.then_some(self.guide_hold).flatten();
         let quit = quit_mask(self.quit_combo);
         let menu_combo = menu_combo_mask(self.menu_combo, self.quit_combo);
         let mouse_emulation = self.mouse_emulation;
@@ -828,6 +998,10 @@ impl Gamepads {
                     // The chosen menu combo, Start+Back by default, is the only menu chord.
                     let menu = menu_combo;
                     if back_opens_menu && i32::from(b.button) == SDL_GAMEPAD_BUTTON_BACK.0 {
+                        if !local_actions {
+                            pad.back_waiting = false;
+                            return None;
+                        }
                         // Back is Nightjar's and never reaches the PC. Pressed while only buttons of
                         // a quit combo with Select are held, it waits for the combo's last button
                         // and opens the controls on release if the combo doesn't complete.
@@ -836,7 +1010,8 @@ impl Gamepads {
                         }
                         let held = pad.raw_buttons | flag;
                         if held != quit && held != menu && held != menu_combo {
-                            pad.back_waiting = pad.raw_buttons != 0 && (held & !quit == 0 || waits_for(held, menu_combo));
+                            pad.back_waiting = pad.raw_buttons != 0
+                                && (held & !quit == 0 || waits_for(held, menu_combo));
                             return (!pad.back_waiting).then_some(Action::Menu);
                         }
                         pad.back_waiting = true;
@@ -851,7 +1026,10 @@ impl Gamepads {
                         } else {
                             0
                         };
-                    if b.down && (held == quit || held == menu || (menu_combo != 0 && held == menu_combo)) {
+                    if local_actions
+                        && b.down
+                        && (held == quit || held == menu || (menu_combo != 0 && held == menu_combo))
+                    {
                         let action = if held == quit {
                             Action::Quit
                         } else {
@@ -869,9 +1047,10 @@ impl Gamepads {
                         return Some(action);
                     }
                     pad.update_with(pad_settings, forced_ctype);
-                    let action = pad.mouse.update(
+                    let action = pad.mouse.update_with_toggle(
                         pad.report(),
                         mouse_emulation,
+                        local_actions,
                         precision,
                         std::time::Instant::now(),
                         queue,

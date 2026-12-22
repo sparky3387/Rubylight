@@ -51,7 +51,9 @@ pub struct Display {
 
 impl Display {
     /// The mode is known: SDL gave one.
-    fn known(&self) -> bool { self.width > 0 && self.height > 0 }
+    fn known(&self) -> bool {
+        self.width > 0 && self.height > 0
+    }
 
     fn shows(&self, output: &Output) -> bool {
         let near = |a: u32, b: u32| a.abs_diff(b) <= SIZE_TOLERANCE_PX;
@@ -59,17 +61,28 @@ impl Display {
         let size = (near(output.width, self.width) && near(output.height, self.height))
             || (near(output.height, self.width) && near(output.width, self.height));
         // SDL gives no refresh for some outputs (Wayland virtual ones, RandR modes without timings).
-        size && (self.refresh_hz <= 0.0 || (output.refresh_hz - self.refresh_hz).abs() <= REFRESH_TOLERANCE_HZ)
+        size && (self.refresh_hz <= 0.0
+            || (output.refresh_hz - self.refresh_hz).abs() <= REFRESH_TOLERANCE_HZ)
     }
 
     /// SDL's name is the connector's (X11 with the modesetting driver, some Wayland compositors)
     /// or a description that ends in it in brackets (`Dell Inc. DELL U2724D (DP-1)`).
     fn named(&self, output: &Output) -> bool {
-        self.name.as_deref().is_some_and(|name| name == output.name || name.contains(&format!("({})", output.name)))
+        self.name
+            .as_deref()
+            .is_some_and(|name| name == output.name || name.contains(&format!("({})", output.name)))
     }
 
     fn describe(&self) -> String {
-        format!("{}{}x{} at {:.2} Hz", self.name.as_deref().map_or(String::new(), |name| format!("\"{name}\" ")), self.width, self.height, self.refresh_hz)
+        format!(
+            "{}{}x{} at {:.2} Hz",
+            self.name
+                .as_deref()
+                .map_or(String::new(), |name| format!("\"{name}\" ")),
+            self.width,
+            self.height,
+            self.refresh_hz
+        )
     }
 }
 
@@ -81,15 +94,38 @@ impl Display {
 /// not turn a VRR monitor to V-Sync. Without a mode only the name decides. Anything still
 /// ambiguous is said, not guessed.
 pub fn select<'a>(outputs: &'a [Output], display: &Display) -> Result<&'a Output, String> {
-    if outputs.is_empty() { return Err("no connector is driven by a CRTC".into()); }
-    let mut candidates: Vec<&Output> = outputs.iter().filter(|output| display.named(output)).collect();
-    if candidates.is_empty() && display.known() { candidates = outputs.iter().collect(); }
-    if display.known() { candidates.retain(|output| display.shows(output)); }
+    if outputs.is_empty() {
+        return Err("no connector is driven by a CRTC".into());
+    }
+    let mut candidates: Vec<&Output> = outputs
+        .iter()
+        .filter(|output| display.named(output))
+        .collect();
+    if candidates.is_empty() && display.known() {
+        candidates = outputs.iter().collect();
+    }
+    if display.known() {
+        candidates.retain(|output| display.shows(output));
+    }
     match candidates.as_slice() {
         [output] => Ok(output),
         found => {
-            let all = outputs.iter().map(|o| format!("{} {} {}x{} at {:.2} Hz", o.card, o.name, o.width, o.height, o.refresh_hz)).collect::<Vec<_>>().join(", ");
-            Err(format!("{} of {} active outputs ({all}) could show display {}", found.len(), outputs.len(), display.describe()))
+            let all = outputs
+                .iter()
+                .map(|o| {
+                    format!(
+                        "{} {} {}x{} at {:.2} Hz",
+                        o.card, o.name, o.width, o.height, o.refresh_hz
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "{} of {} active outputs ({all}) could show display {}",
+                found.len(),
+                outputs.len(),
+                display.describe()
+            ))
         }
     }
 }
@@ -97,7 +133,11 @@ pub fn select<'a>(outputs: &'a [Output], display: &Display) -> Result<&'a Output
 /// Selects the output for `display`, and under gamescope falls back to the sole active CRTC when
 /// its refresh rate matches (covering Steam Deck Game Mode when Steam supersamples a virtual X11
 /// resolution such as 2560x1600 onto the 800x1280 panel).
-pub fn select_for_vblank<'a>(outputs: &'a [Output], display: &Display, gamescope: bool) -> Result<&'a Output, String> {
+pub fn select_for_vblank<'a>(
+    outputs: &'a [Output],
+    display: &Display,
+    gamescope: bool,
+) -> Result<&'a Output, String> {
     select(outputs, display).or_else(|why| {
         if gamescope
             && let [only] = outputs
@@ -115,7 +155,11 @@ pub fn select_for_vblank<'a>(outputs: &'a [Output], display: &Display, gamescope
 #[derive(Clone, Debug, PartialEq)]
 pub enum Reading {
     /// `enabled`: `VRR_ENABLED` is 1 (`runs` says whether the display does).
-    Vrr { enabled: bool, output: String, capable: Option<u64> },
+    Vrr {
+        enabled: bool,
+        output: String,
+        capable: Option<u64>,
+    },
     /// The outputs could not be read, or the window's is not known, or its CRTC says nothing.
     Unknown(String),
 }
@@ -128,7 +172,11 @@ impl Reading {
 
     /// The reading of the window's output, allowing gamescope's single physical panel when its
     /// refresh rate matches a supersampled virtual display mode.
-    pub fn of_for(outputs: Result<Vec<Output>, String>, display: &Display, gamescope: bool) -> Self {
+    pub fn of_for(
+        outputs: Result<Vec<Output>, String>,
+        display: &Display,
+        gamescope: bool,
+    ) -> Self {
         let outputs = match outputs {
             Ok(outputs) => outputs,
             Err(why) => return Self::Unknown(why),
@@ -138,23 +186,39 @@ impl Reading {
             Err(why) => return Self::Unknown(why),
         };
         match output.vrr_enabled {
-            Some(value @ (0 | 1)) => Self::Vrr { enabled: value == 1, output: output.name.clone(), capable: output.vrr_capable },
+            Some(value @ (0 | 1)) => Self::Vrr {
+                enabled: value == 1,
+                output: output.name.clone(),
+                capable: output.vrr_capable,
+            },
             Some(value) => Self::Unknown(format!("VRR_ENABLED reads {value} on {}", output.name)),
-            None => Self::Unknown(format!("the CRTC of {} on {} has no VRR_ENABLED property", output.name, output.card)),
+            None => Self::Unknown(format!(
+                "the CRTC of {} on {} has no VRR_ENABLED property",
+                output.name, output.card
+            )),
         }
     }
 
     /// The display refreshes on present: `VRR_ENABLED` 1 on a connector not said to be incapable,
     /// which amdgpu scans at a fixed rate whatever the CRTC says.
-    pub fn runs(&self) -> bool { matches!(self, Self::Vrr { enabled: true, capable, .. } if *capable != Some(0)) }
+    pub fn runs(&self) -> bool {
+        matches!(self, Self::Vrr { enabled: true, capable, .. } if *capable != Some(0))
+    }
 
     /// The log line after the topic.
     pub fn line(&self) -> String {
         match self {
-            Self::Vrr { enabled, output, capable } => {
+            Self::Vrr {
+                enabled,
+                output,
+                capable,
+            } => {
                 let capable = capable.map_or("unknown".to_string(), |value| value.to_string());
                 let said = if self.runs() { "VRR on" } else { "no VRR" };
-                format!("{said} (DRM: VRR_ENABLED {} on {output}, vrr_capable {capable})", u8::from(*enabled))
+                format!(
+                    "{said} (DRM: VRR_ENABLED {} on {output}, vrr_capable {capable})",
+                    u8::from(*enabled)
+                )
             }
             Self::Unknown(why) => format!("VRR not known, the pacing stays (DRM: {why})"),
         }
@@ -166,8 +230,15 @@ impl Reading {
 /// refreshes on present, which a stream turned to V-Sync returns from; not known is "no scanline",
 /// which leaves the pacing as it is.
 pub fn verdict(tearing: bool, reading: Option<&Reading>) -> Verdict {
-    let mut capability = RaceCapability { tearing, vrr: false, flip_inferred: false, scanline: false };
-    if !tearing { return Verdict::Off(Reason::NoTearing, capability); }
+    let mut capability = RaceCapability {
+        tearing,
+        vrr: false,
+        flip_inferred: false,
+        scanline: false,
+    };
+    if !tearing {
+        return Verdict::Off(Reason::NoTearing, capability);
+    }
     match reading {
         None => Verdict::Checking,
         Some(reading @ Reading::Vrr { .. }) if reading.runs() => {
@@ -203,7 +274,12 @@ impl Settle {
     /// One present. `ready`: the window is fullscreen and has the focus. `display`: SDL's id of
     /// the window's display, 0 when not known.
     pub fn present(&mut self, ready: bool, display: u32, now: Instant) -> Step {
-        if display != 0 && self.display.replace(display).is_some_and(|was| was != display) {
+        if display != 0
+            && self
+                .display
+                .replace(display)
+                .is_some_and(|was| was != display)
+        {
             self.restart();
             return Step::Moved;
         }
@@ -212,13 +288,17 @@ impl Settle {
             return Step::Wait;
         }
         let since = *self.since.get_or_insert(now);
-        if self.asked || now.duration_since(since) < SETTLE { return Step::Wait; }
+        if self.asked || now.duration_since(since) < SETTLE {
+            return Step::Wait;
+        }
         self.asked = true;
         Step::Read
     }
 
     /// Reads again once the window has settled for `SETTLE` from now.
-    pub fn restart(&mut self) { (self.since, self.asked) = (None, false); }
+    pub fn restart(&mut self) {
+        (self.since, self.asked) = (None, false);
+    }
 }
 
 /// Every output a CRTC scans out, on every card (`/dev/dri/card*`). A card that cannot be read is
@@ -228,10 +308,15 @@ pub fn outputs() -> Result<Vec<Output>, String> {
     let mut cards: Vec<String> = std::fs::read_dir("/dev/dri")
         .map_err(|error| format!("/dev/dri cannot be listed: {error}"))?
         .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter(|name| name.strip_prefix("card").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        .filter(|name| {
+            name.strip_prefix("card")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
         .collect();
     cards.sort();
-    if cards.is_empty() { return Err("no /dev/dri/card* node".into()); }
+    if cards.is_empty() {
+        return Err("no /dev/dri/card* node".into());
+    }
     let (mut found, mut failed, mut read) = (Vec::new(), Vec::new(), 0);
     for card in cards {
         match sys::read_card(&card) {
@@ -242,7 +327,9 @@ pub fn outputs() -> Result<Vec<Output>, String> {
             Err(error) => failed.push(format!("{card}: {error}")),
         }
     }
-    if read == 0 { return Err(format!("no card could be read ({})", failed.join(", "))); }
+    if read == 0 {
+        return Err(format!("no card could be read ({})", failed.join(", ")));
+    }
     Ok(found)
 }
 
@@ -251,6 +338,39 @@ pub fn outputs() -> Result<Vec<Output>, String> {
 #[cfg(target_os = "linux")]
 pub(crate) fn open_card_non_master(card: &str) -> std::io::Result<std::fs::File> {
     sys::open_card_non_master(card)
+}
+
+/// Whether `display`'s matched DRM connector and CRTC can actually engage VRR (`Some(true)` =
+/// `vrr_capable == 1` with `VRR_ENABLED` present on the CRTC, `Some(false)` = `vrr_capable == 0`
+/// or CRTC lacks `VRR_ENABLED`, `None` = output unknown, ambiguous, or lacks `vrr_capable` while
+/// `VRR_ENABLED` is present).
+pub fn vrr_capable_in(
+    outputs: Result<&[Output], &str>,
+    display: &Display,
+    gamescope: bool,
+) -> Option<bool> {
+    let outputs = outputs.ok()?;
+    let output = select_for_vblank(outputs, display, gamescope).ok()?;
+    match (output.vrr_capable, output.vrr_enabled) {
+        (Some(1), Some(_)) => Some(true),
+        (Some(0), _) | (_, None) => Some(false),
+        _ => None,
+    }
+}
+
+/// Queries DRM KMS for whether SDL display `display_id` has a VRR-capable connector.
+/// Returns `Some(true)` when `vrr_capable == 1`, `Some(false)` when `vrr_capable == 0`, or
+/// `None` when `/dev/dri` cannot be read, the output is ambiguous, or no `vrr_capable` property
+/// is exposed.
+#[cfg(target_os = "linux")]
+pub fn display_vrr_capable(display_id: u32, gamescope: bool) -> Option<bool> {
+    let display = describe_display(display_id);
+    let found = outputs();
+    vrr_capable_in(
+        found.as_deref().map_err(String::as_str),
+        &display,
+        gamescope,
+    )
 }
 
 /// Reads the `vrr_capable` DRM connector property on `card_path` (e.g. `/dev/dri/card0`) for
@@ -270,7 +390,11 @@ pub(crate) fn describe_display(id: u32) -> Display {
     unsafe {
         let name = SDL_GetDisplayName(id);
         let name = (!name.is_null())
-            .then(|| std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned())
+            .then(|| {
+                std::ffi::CStr::from_ptr(name)
+                    .to_string_lossy()
+                    .into_owned()
+            })
             .filter(|name| !name.is_empty());
         match SDL_GetCurrentDisplayMode(id).as_ref() {
             Some(mode) => Display {
@@ -279,7 +403,12 @@ pub(crate) fn describe_display(id: u32) -> Display {
                 height: (mode.h as f32 * mode.pixel_density).round() as u32,
                 refresh_hz: f64::from(mode.refresh_rate),
             },
-            None => Display { name, width: 0, height: 0, refresh_hz: 0.0 },
+            None => Display {
+                name,
+                width: 0,
+                height: 0,
+                refresh_hz: 0.0,
+            },
         }
     }
 }
@@ -287,28 +416,63 @@ pub(crate) fn describe_display(id: u32) -> Display {
 /// DRM is Linux's.
 #[cfg(not(target_os = "linux"))]
 #[allow(dead_code)] // Only Linux builds this module outside its tests.
-pub fn outputs() -> Result<Vec<Output>, String> { Err("DRM KMS is Linux only".into()) }
+pub fn outputs() -> Result<Vec<Output>, String> {
+    Err("DRM KMS is Linux only".into())
+}
 
 /// The kernel's name of a connector type (`drm_connector_enum_list`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn connector_type_name(kind: u32) -> &'static str {
     match kind {
-        1 => "VGA", 2 => "DVI-I", 3 => "DVI-D", 4 => "DVI-A", 5 => "Composite", 6 => "SVIDEO", 7 => "LVDS", 8 => "Component",
-        9 => "DIN", 10 => "DP", 11 => "HDMI-A", 12 => "HDMI-B", 13 => "TV", 14 => "eDP", 15 => "Virtual", 16 => "DSI",
-        17 => "DPI", 18 => "Writeback", 19 => "SPI", 20 => "USB", _ => "Unknown",
+        1 => "VGA",
+        2 => "DVI-I",
+        3 => "DVI-D",
+        4 => "DVI-A",
+        5 => "Composite",
+        6 => "SVIDEO",
+        7 => "LVDS",
+        8 => "Component",
+        9 => "DIN",
+        10 => "DP",
+        11 => "HDMI-A",
+        12 => "HDMI-B",
+        13 => "TV",
+        14 => "eDP",
+        15 => "Virtual",
+        16 => "DSI",
+        17 => "DPI",
+        18 => "Writeback",
+        19 => "SPI",
+        20 => "USB",
+        _ => "Unknown",
     }
 }
 
 /// A mode's refresh from its timings, as the kernel's `drm_mode_vrefresh` works it out.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn mode_refresh_hz(clock_khz: u32, htotal: u16, vtotal: u16, vscan: u16, flags: u32, vrefresh: u32) -> f64 {
+fn mode_refresh_hz(
+    clock_khz: u32,
+    htotal: u16,
+    vtotal: u16,
+    vscan: u16,
+    flags: u32,
+    vrefresh: u32,
+) -> f64 {
     const INTERLACE: u32 = 1 << 4;
     const DBLSCAN: u32 = 1 << 5;
-    if htotal == 0 || vtotal == 0 { return f64::from(vrefresh); }
+    if htotal == 0 || vtotal == 0 {
+        return f64::from(vrefresh);
+    }
     let mut hz = f64::from(clock_khz) * 1000.0 / (f64::from(htotal) * f64::from(vtotal));
-    if flags & INTERLACE != 0 { hz *= 2.0; }
-    if flags & DBLSCAN != 0 { hz /= 2.0; }
-    if vscan > 1 { hz /= f64::from(vscan); }
+    if flags & INTERLACE != 0 {
+        hz *= 2.0;
+    }
+    if flags & DBLSCAN != 0 {
+        hz /= 2.0;
+    }
+    if vscan > 1 {
+        hz /= f64::from(vscan);
+    }
     hz
 }
 
@@ -319,7 +483,7 @@ mod sys {
     use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::fs::OpenOptionsExt;
 
-    use super::{connector_type_name, mode_refresh_hz, Output};
+    use super::{Output, connector_type_name, mode_refresh_hz};
 
     #[repr(C)]
     #[derive(Default)]
@@ -435,7 +599,9 @@ mod sys {
     const _: () = assert!(size_of::<Property>() == 64);
 
     /// `DRM_IOWR(nr, T)`: read and write, type 'd'.
-    const fn iowr<T>(nr: u32) -> u32 { (3 << 30) | ((size_of::<T>() as u32) << 16) | (0x64 << 8) | nr }
+    const fn iowr<T>(nr: u32) -> u32 {
+        (3 << 30) | ((size_of::<T>() as u32) << 16) | (0x64 << 8) | nr
+    }
 
     const GETRESOURCES: u32 = iowr::<CardRes>(0xA0);
     const GETCRTC: u32 = iowr::<Crtc>(0xA1);
@@ -450,13 +616,21 @@ mod sys {
     const OBJECT_CONNECTOR: u32 = 0xc0c0_c0c0;
     const CONNECTED: u32 = 1;
 
+    fn should_retry_ioctl(error: &std::io::Error) -> bool {
+        error.raw_os_error() == Some(libc::EINTR)
+    }
+
     fn ioctl<T>(fd: RawFd, request: u32, arg: &mut T) -> std::io::Result<()> {
         loop {
             // SAFETY: `arg` is the request's struct, and the pointers in it address buffers that
             // live through the call with the counts it gives.
-            if unsafe { libc::ioctl(fd, request as _, arg as *mut T) } == 0 { return Ok(()); }
+            if unsafe { libc::ioctl(fd, request as _, arg as *mut T) } == 0 {
+                return Ok(());
+            }
             let error = std::io::Error::last_os_error();
-            if !matches!(error.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)) { return Err(error); }
+            if !should_retry_ioctl(&error) {
+                return Err(error);
+            }
         }
     }
 
@@ -466,8 +640,17 @@ mod sys {
     }
 
     /// An object's properties by name. `names` caches the property names of this card.
-    fn properties(fd: RawFd, id: u32, kind: u32, names: &mut HashMap<u32, String>) -> std::io::Result<HashMap<String, u64>> {
-        let mut query = ObjProperties { obj_id: id, obj_type: kind, ..Default::default() };
+    fn properties(
+        fd: RawFd,
+        id: u32,
+        kind: u32,
+        names: &mut HashMap<u32, String>,
+    ) -> std::io::Result<HashMap<String, u64>> {
+        let mut query = ObjProperties {
+            obj_id: id,
+            obj_type: kind,
+            ..Default::default()
+        };
         ioctl(fd, OBJ_GETPROPERTIES, &mut query)?;
         let mut ids = vec![0u32; query.count_props as usize];
         let mut values = vec![0u64; ids.len()];
@@ -481,8 +664,13 @@ mod sys {
             let name = match names.entry(prop) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::hash_map::Entry::Vacant(entry) => {
-                    let mut property = Property { prop_id: prop, ..Default::default() };
-                    if ioctl(fd, GETPROPERTY, &mut property).is_err() { continue; }
+                    let mut property = Property {
+                        prop_id: prop,
+                        ..Default::default()
+                    };
+                    if ioctl(fd, GETPROPERTY, &mut property).is_err() {
+                        continue;
+                    }
                     entry.insert(name_of(&property.name))
                 }
             };
@@ -491,7 +679,9 @@ mod sys {
         Ok(found)
     }
 
-    pub(super) fn open_card_non_master_path(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    pub(super) fn open_card_non_master_path(
+        path: &std::path::Path,
+    ) -> std::io::Result<std::fs::File> {
         let file = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -499,7 +689,10 @@ mod sys {
             .open(path)
             .or_else(|error| {
                 if error.kind() == std::io::ErrorKind::PermissionDenied {
-                    std::fs::OpenOptions::new().read(true).custom_flags(libc::O_CLOEXEC).open(path)
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_CLOEXEC)
+                        .open(path)
                 } else {
                     Err(error)
                 }
@@ -515,10 +708,14 @@ mod sys {
         open_card_non_master_path(std::path::Path::new(&format!("/dev/dri/{card}")))
     }
 
-    pub(super) fn connector_vrr_capable(card_path: &std::path::Path, connector_id: u32) -> Option<u64> {
+    pub(super) fn connector_vrr_capable(
+        card_path: &std::path::Path,
+        connector_id: u32,
+    ) -> Option<u64> {
         let file = open_card_non_master_path(card_path).ok()?;
         let mut names = HashMap::new();
-        let props = properties(file.as_raw_fd(), connector_id, OBJECT_CONNECTOR, &mut names).ok()?;
+        let props =
+            properties(file.as_raw_fd(), connector_id, OBJECT_CONNECTOR, &mut names).ok()?;
         props.get("vrr_capable").copied()
     }
 
@@ -528,7 +725,11 @@ mod sys {
         let mut res = CardRes::default();
         ioctl(fd, GETRESOURCES, &mut res)?;
         let mut connectors = vec![0u32; res.count_connectors as usize];
-        res = CardRes { connector_id_ptr: connectors.as_mut_ptr() as u64, count_connectors: connectors.len() as u32, ..Default::default() };
+        res = CardRes {
+            connector_id_ptr: connectors.as_mut_ptr() as u64,
+            count_connectors: connectors.len() as u32,
+            ..Default::default()
+        };
         ioctl(fd, GETRESOURCES, &mut res)?;
         connectors.truncate(res.count_connectors as usize);
         let mut names = HashMap::new();
@@ -537,22 +738,55 @@ mod sys {
             // One mode's room: with none, a call can make the kernel probe the connector (an EDID
             // read) where it lets the caller, as libdrm's drmModeGetConnectorCurrent avoids.
             let mut stub = ModeInfo::default();
-            let mut connector = Connector { connector_id: id, modes_ptr: &mut stub as *mut ModeInfo as u64, count_modes: 1, ..Default::default() };
-            if ioctl(fd, GETCONNECTOR, &mut connector).is_err() || connector.connection != CONNECTED || connector.encoder_id == 0 { continue; }
-            let mut encoder = Encoder { encoder_id: connector.encoder_id, ..Default::default() };
-            if ioctl(fd, GETENCODER, &mut encoder).is_err() || encoder.crtc_id == 0 { continue; }
-            let mut crtc = Crtc { crtc_id: encoder.crtc_id, ..Default::default() };
-            if ioctl(fd, GETCRTC, &mut crtc).is_err() || crtc.mode_valid == 0 { continue; }
+            let mut connector = Connector {
+                connector_id: id,
+                modes_ptr: &mut stub as *mut ModeInfo as u64,
+                count_modes: 1,
+                ..Default::default()
+            };
+            if ioctl(fd, GETCONNECTOR, &mut connector).is_err()
+                || connector.connection != CONNECTED
+                || connector.encoder_id == 0
+            {
+                continue;
+            }
+            let mut encoder = Encoder {
+                encoder_id: connector.encoder_id,
+                ..Default::default()
+            };
+            if ioctl(fd, GETENCODER, &mut encoder).is_err() || encoder.crtc_id == 0 {
+                continue;
+            }
+            let mut crtc = Crtc {
+                crtc_id: encoder.crtc_id,
+                ..Default::default()
+            };
+            if ioctl(fd, GETCRTC, &mut crtc).is_err() || crtc.mode_valid == 0 {
+                continue;
+            }
             let mode = crtc.mode;
-            let connector_props = properties(fd, id, OBJECT_CONNECTOR, &mut names).unwrap_or_default();
-            let crtc_props = properties(fd, crtc.crtc_id, OBJECT_CRTC, &mut names).unwrap_or_default();
+            let connector_props =
+                properties(fd, id, OBJECT_CONNECTOR, &mut names).unwrap_or_default();
+            let crtc_props =
+                properties(fd, crtc.crtc_id, OBJECT_CRTC, &mut names).unwrap_or_default();
             outputs.push(Output {
                 card: card.to_string(),
                 crtc_id: crtc.crtc_id,
-                name: format!("{}-{}", connector_type_name(connector.connector_type), connector.connector_type_id),
+                name: format!(
+                    "{}-{}",
+                    connector_type_name(connector.connector_type),
+                    connector.connector_type_id
+                ),
                 width: u32::from(mode.hdisplay),
                 height: u32::from(mode.vdisplay),
-                refresh_hz: mode_refresh_hz(mode.clock, mode.htotal, mode.vtotal, mode.vscan, mode.flags, mode.vrefresh),
+                refresh_hz: mode_refresh_hz(
+                    mode.clock,
+                    mode.htotal,
+                    mode.vtotal,
+                    mode.vscan,
+                    mode.flags,
+                    mode.vrefresh,
+                ),
                 vrr_capable: connector_props.get("vrr_capable").copied(),
                 vrr_enabled: crtc_props.get("VRR_ENABLED").copied(),
             });
@@ -566,41 +800,106 @@ mod tests {
     use super::*;
 
     fn output(card: &str, name: &str, size: (u32, u32), hz: f64, enabled: Option<u64>) -> Output {
-        Output { card: card.into(), crtc_id: 42, name: name.into(), width: size.0, height: size.1, refresh_hz: hz, vrr_capable: Some(1), vrr_enabled: enabled }
+        Output {
+            card: card.into(),
+            crtc_id: 42,
+            name: name.into(),
+            width: size.0,
+            height: size.1,
+            refresh_hz: hz,
+            vrr_capable: Some(1),
+            vrr_enabled: enabled,
+        }
     }
 
     fn display(name: Option<&str>, size: (u32, u32), hz: f64) -> Display {
-        Display { name: name.map(Into::into), width: size.0, height: size.1, refresh_hz: hz }
+        Display {
+            name: name.map(Into::into),
+            width: size.0,
+            height: size.1,
+            refresh_hz: hz,
+        }
     }
 
     #[test]
     fn the_only_output_kms_shows_must_still_show_the_windows_mode() {
         let outputs = [output("card1", "DP-1", (3440, 1440), 143.97, Some(0))];
-        assert_eq!(select(&outputs, &display(Some("DisplayPort-0"), (3440, 1440), 144.0)).unwrap().name, "DP-1", "whatever its name");
+        assert_eq!(
+            select(
+                &outputs,
+                &display(Some("DisplayPort-0"), (3440, 1440), 144.0)
+            )
+            .unwrap()
+            .name,
+            "DP-1",
+            "whatever its name"
+        );
         // A G-SYNC monitor on a card KMS does not show (NVIDIA without modesetting) beside the
         // laptop panel with VRR off: not the window's, so the stream keeps its pacing.
         let panel = [output("card1", "eDP-1", (1920, 1200), 60.0, Some(0))];
         let why = select(&panel, &display(Some("DP-0"), (2560, 1440), 165.0)).unwrap_err();
         assert!(why.contains("0 of 1"), "{why}");
-        assert!(matches!(Reading::of(Ok(panel.to_vec()), &display(Some("DP-0"), (2560, 1440), 165.0)), Reading::Unknown(_)));
+        assert!(matches!(
+            Reading::of(
+                Ok(panel.to_vec()),
+                &display(Some("DP-0"), (2560, 1440), 165.0)
+            ),
+            Reading::Unknown(_)
+        ));
         // Without SDL's mode only the name decides.
         assert!(select(&panel, &display(Some("DP-0"), (0, 0), 0.0)).is_err());
-        assert_eq!(select(&panel, &display(Some("eDP-1"), (0, 0), 0.0)).unwrap().name, "eDP-1");
+        assert_eq!(
+            select(&panel, &display(Some("eDP-1"), (0, 0), 0.0))
+                .unwrap()
+                .name,
+            "eDP-1"
+        );
     }
 
     #[test]
     fn a_wayland_description_names_its_connector_and_a_rounded_size_still_matches() {
-        let outputs = [output("card0", "DP-1", (2560, 1440), 144.0, Some(1)), output("card0", "DP-2", (2560, 1440), 144.0, Some(0))];
-        let found = select(&outputs, &display(Some("Dell Inc. DELL U2724D (DP-2)"), (2560, 1440), 144.0)).unwrap();
+        let outputs = [
+            output("card0", "DP-1", (2560, 1440), 144.0, Some(1)),
+            output("card0", "DP-2", (2560, 1440), 144.0, Some(0)),
+        ];
+        let found = select(
+            &outputs,
+            &display(Some("Dell Inc. DELL U2724D (DP-2)"), (2560, 1440), 144.0),
+        )
+        .unwrap();
         assert_eq!(found.name, "DP-2");
         // 1707 x 1.5 at a 150% scale, rounded.
         let scaled = [output("card0", "eDP-1", (2560, 1600), 120.0, Some(1))];
-        assert_eq!(select(&scaled, &display(None, (2561, 1599), 120.0)).unwrap().name, "eDP-1");
-        assert!(select(&scaled, &display(None, (2564, 1600), 120.0)).is_err(), "3 px is another mode");
+        assert_eq!(
+            select(&scaled, &display(None, (2561, 1599), 120.0))
+                .unwrap()
+                .name,
+            "eDP-1"
+        );
+        assert!(
+            select(&scaled, &display(None, (2564, 1600), 120.0)).is_err(),
+            "3 px is another mode"
+        );
         // No refresh from SDL: the size alone, and the name still picks.
-        assert_eq!(select(&scaled, &display(Some("eDP-1"), (2560, 1600), 0.0)).unwrap().name, "eDP-1");
-        assert_eq!(select(&outputs, &display(Some("Dell Inc. DELL U2724D (DP-1)"), (2560, 1440), 0.0)).unwrap().name, "DP-1");
-        assert!(select(&outputs, &display(None, (2560, 1440), 0.0)).is_err(), "two of that size are still ambiguous");
+        assert_eq!(
+            select(&scaled, &display(Some("eDP-1"), (2560, 1600), 0.0))
+                .unwrap()
+                .name,
+            "eDP-1"
+        );
+        assert_eq!(
+            select(
+                &outputs,
+                &display(Some("Dell Inc. DELL U2724D (DP-1)"), (2560, 1440), 0.0)
+            )
+            .unwrap()
+            .name,
+            "DP-1"
+        );
+        assert!(
+            select(&outputs, &display(None, (2560, 1440), 0.0)).is_err(),
+            "two of that size are still ambiguous"
+        );
     }
 
     #[test]
@@ -610,21 +909,53 @@ mod tests {
             output("card1", "DP-1", (3440, 1440), 143.97, Some(0)),
             output("card1", "HDMI-A-1", (1920, 1080), 60.0, Some(0)),
         ];
-        assert_eq!(select(&outputs, &display(Some("HDMI-A-1"), (1920, 1080), 60.0)).unwrap().name, "HDMI-A-1");
+        assert_eq!(
+            select(&outputs, &display(Some("HDMI-A-1"), (1920, 1080), 60.0))
+                .unwrap()
+                .name,
+            "HDMI-A-1"
+        );
         let found = select(&outputs, &display(Some("DP-1"), (3440, 1440), 144.0)).unwrap();
-        assert_eq!((found.card.as_str(), found.name.as_str()), ("card1", "DP-1"), "the mode decides between the two DP-1");
+        assert_eq!(
+            (found.card.as_str(), found.name.as_str()),
+            ("card1", "DP-1"),
+            "the mode decides between the two DP-1"
+        );
         // The amdgpu X driver's names: the mode alone, rotated too.
-        assert_eq!(select(&outputs, &display(Some("DisplayPort-1"), (1440, 2560), 165.2)).unwrap().card, "card0");
+        assert_eq!(
+            select(
+                &outputs,
+                &display(Some("DisplayPort-1"), (1440, 2560), 165.2)
+            )
+            .unwrap()
+            .card,
+            "card0"
+        );
     }
 
     #[test]
     fn an_ambiguous_output_is_not_guessed() {
-        let outputs = [output("card0", "DP-1", (2560, 1440), 144.0, Some(1)), output("card0", "DP-2", (2560, 1440), 144.0, Some(0))];
+        let outputs = [
+            output("card0", "DP-1", (2560, 1440), 144.0, Some(1)),
+            output("card0", "DP-2", (2560, 1440), 144.0, Some(0)),
+        ];
         let why = select(&outputs, &display(Some("Dell U2724D"), (2560, 1440), 144.0)).unwrap_err();
-        assert!(why.contains("2 of 2 active outputs") && why.contains("DP-2"), "{why}");
-        assert!(select(&outputs, &display(None, (1920, 1080), 60.0)).is_err(), "and none that matches");
+        assert!(
+            why.contains("2 of 2 active outputs") && why.contains("DP-2"),
+            "{why}"
+        );
+        assert!(
+            select(&outputs, &display(None, (1920, 1080), 60.0)).is_err(),
+            "and none that matches"
+        );
         assert!(select(&[], &display(None, (1920, 1080), 60.0)).is_err());
-        assert_eq!(Reading::of(Ok(outputs.to_vec()), &display(None, (2560, 1440), 144.0)).line().split(" (").next(), Some("VRR not known, the pacing stays"));
+        assert_eq!(
+            Reading::of(Ok(outputs.to_vec()), &display(None, (2560, 1440), 144.0))
+                .line()
+                .split(" (")
+                .next(),
+            Some("VRR not known, the pacing stays")
+        );
     }
 
     #[test]
@@ -632,18 +963,42 @@ mod tests {
         let only = |enabled| Ok(vec![output("card1", "DP-1", (3440, 1440), 143.97, enabled)]);
         let shown = display(Some("DP-1"), (3440, 1440), 144.0);
         let off = Reading::of(only(Some(0)), &shown);
-        assert_eq!(off.line(), "no VRR (DRM: VRR_ENABLED 0 on DP-1, vrr_capable 1)");
-        assert_eq!(Reading::of(only(Some(1)), &shown).line(), "VRR on (DRM: VRR_ENABLED 1 on DP-1, vrr_capable 1)");
-        assert!(matches!(Reading::of(only(None), &shown), Reading::Unknown(why) if why.contains("no VRR_ENABLED")));
-        assert!(matches!(Reading::of(only(Some(7)), &shown), Reading::Unknown(why) if why.contains("reads 7")));
-        assert_eq!(Reading::of(Err("no card could be read (card0: Permission denied)".into()), &shown).line(),
-            "VRR not known, the pacing stays (DRM: no card could be read (card0: Permission denied))");
+        assert_eq!(
+            off.line(),
+            "no VRR (DRM: VRR_ENABLED 0 on DP-1, vrr_capable 1)"
+        );
+        assert_eq!(
+            Reading::of(only(Some(1)), &shown).line(),
+            "VRR on (DRM: VRR_ENABLED 1 on DP-1, vrr_capable 1)"
+        );
+        assert!(
+            matches!(Reading::of(only(None), &shown), Reading::Unknown(why) if why.contains("no VRR_ENABLED"))
+        );
+        assert!(
+            matches!(Reading::of(only(Some(7)), &shown), Reading::Unknown(why) if why.contains("reads 7"))
+        );
+        assert_eq!(
+            Reading::of(
+                Err("no card could be read (card0: Permission denied)".into()),
+                &shown
+            )
+            .line(),
+            "VRR not known, the pacing stays (DRM: no card could be read (card0: Permission denied))"
+        );
     }
 
     #[test]
     fn vrr_off_is_no_vrr_on_refreshes_on_present_and_unknown_says_nothing() {
-        let off = Reading::Vrr { enabled: false, output: "DP-1".into(), capable: Some(1) };
-        let on = Reading::Vrr { enabled: true, output: "DP-1".into(), capable: Some(1) };
+        let off = Reading::Vrr {
+            enabled: false,
+            output: "DP-1".into(),
+            capable: Some(1),
+        };
+        let on = Reading::Vrr {
+            enabled: true,
+            output: "DP-1".into(),
+            capable: Some(1),
+        };
         assert!(verdict(true, Some(&off)).fixed_refresh());
         assert_eq!(verdict(true, Some(&off)).line(), "off (no VRR)");
         assert!(verdict(true, Some(&on)).refreshes_on_present());
@@ -658,13 +1013,30 @@ mod tests {
     #[test]
     fn vrr_enabled_on_a_connector_that_is_not_vrr_capable_is_no_vrr() {
         // amdgpu scans such a display at a fixed rate whatever the CRTC says.
-        let incapable = Reading::Vrr { enabled: true, output: "HDMI-A-1".into(), capable: Some(0) };
+        let incapable = Reading::Vrr {
+            enabled: true,
+            output: "HDMI-A-1".into(),
+            capable: Some(0),
+        };
         assert!(!incapable.runs());
         assert!(verdict(true, Some(&incapable)).fixed_refresh());
-        assert_eq!(incapable.line(), "no VRR (DRM: VRR_ENABLED 1 on HDMI-A-1, vrr_capable 0)");
-        let unsaid = Reading::Vrr { enabled: true, output: "DP-1".into(), capable: None };
-        assert!(unsaid.runs(), "a connector without the property is taken at the CRTC's word");
-        assert_eq!(unsaid.line(), "VRR on (DRM: VRR_ENABLED 1 on DP-1, vrr_capable unknown)");
+        assert_eq!(
+            incapable.line(),
+            "no VRR (DRM: VRR_ENABLED 1 on HDMI-A-1, vrr_capable 0)"
+        );
+        let unsaid = Reading::Vrr {
+            enabled: true,
+            output: "DP-1".into(),
+            capable: None,
+        };
+        assert!(
+            unsaid.runs(),
+            "a connector without the property is taken at the CRTC's word"
+        );
+        assert_eq!(
+            unsaid.line(),
+            "VRR on (DRM: VRR_ENABLED 1 on DP-1, vrr_capable unknown)"
+        );
     }
 
     #[test]
@@ -688,15 +1060,26 @@ mod tests {
         // Another display.
         assert_eq!(settle.present(true, 2, at(8100)), Step::Moved);
         assert_eq!(settle.present(true, 2, at(8200)), Step::Wait);
-        assert_eq!(settle.present(true, 0, at(9200)), Step::Read, "an unknown display is no move");
+        assert_eq!(
+            settle.present(true, 0, at(9200)),
+            Step::Read,
+            "an unknown display is no move"
+        );
     }
 
     #[test]
     fn a_mode_refresh_from_its_timings() {
         // 3440x1440 at 144 Hz, CVT-RB.
         assert!((mode_refresh_hz(799_750, 3600, 1543, 0, 0, 144) - 143.97).abs() < 0.01);
-        assert_eq!(mode_refresh_hz(0, 0, 0, 0, 0, 60), 60.0, "no timings: the mode's own");
-        assert!((mode_refresh_hz(74_250, 2200, 1125, 0, 1 << 4, 30) - 60.0).abs() < 0.01, "interlaced");
+        assert_eq!(
+            mode_refresh_hz(0, 0, 0, 0, 0, 60),
+            60.0,
+            "no timings: the mode's own"
+        );
+        assert!(
+            (mode_refresh_hz(74_250, 2200, 1125, 0, 1 << 4, 30) - 60.0).abs() < 0.01,
+            "interlaced"
+        );
         assert_eq!(connector_type_name(14), "eDP");
         assert_eq!(connector_type_name(11), "HDMI-A");
     }
@@ -706,15 +1089,82 @@ mod tests {
         let deck = [output("card0", "eDP-1", (800, 1280), 89.89, Some(0))];
         // Native rotated Steam Deck OLED panel matches directly.
         let native = display(Some("XWAYLAND0"), (1280, 800), 89.89);
-        assert_eq!(select_for_vblank(&deck, &native, true).unwrap().name, "eDP-1");
-        assert_eq!(select_for_vblank(&deck, &native, false).unwrap().name, "eDP-1");
+        assert_eq!(
+            select_for_vblank(&deck, &native, true).unwrap().name,
+            "eDP-1"
+        );
+        assert_eq!(
+            select_for_vblank(&deck, &native, false).unwrap().name,
+            "eDP-1"
+        );
         // Supersampled Game Resolution (2560x1600) under gamescope matches the sole active panel at the same refresh.
         let supersampled = display(Some("XWAYLAND0"), (2560, 1600), 89.89);
-        assert_eq!(select_for_vblank(&deck, &supersampled, true).unwrap().name, "eDP-1");
+        assert_eq!(
+            select_for_vblank(&deck, &supersampled, true).unwrap().name,
+            "eDP-1"
+        );
         assert!(select_for_vblank(&deck, &supersampled, false).is_err());
         // Mismatched refresh or multiple outputs are still refused.
-        assert!(select_for_vblank(&deck, &display(Some("XWAYLAND0"), (2560, 1600), 60.0), true).is_err());
-        let two = [deck[0].clone(), output("card0", "DP-1", (1920, 1080), 89.89, Some(0))];
+        assert!(
+            select_for_vblank(&deck, &display(Some("XWAYLAND0"), (2560, 1600), 60.0), true)
+                .is_err()
+        );
+        let two = [
+            deck[0].clone(),
+            output("card0", "DP-1", (1920, 1080), 89.89, Some(0)),
+        ];
         assert!(select_for_vblank(&two, &supersampled, true).is_err());
+    }
+
+    #[test]
+    fn vrr_capable_in_distinguishes_capable_fixed_and_unknown_connectors() {
+        let mut capable = output("card0", "DP-1", (2560, 1440), 144.0, Some(0));
+        capable.vrr_capable = Some(1);
+        let mut fixed = output("card0", "eDP-1", (1920, 1080), 60.0, Some(0));
+        fixed.vrr_capable = Some(0);
+        let mut unknown = output("card0", "HDMI-A-1", (3840, 2160), 60.0, Some(0));
+        unknown.vrr_capable = None;
+        let mut no_crtc_vrr = output("card0", "DP-2", (1920, 1080), 60.0, None);
+        no_crtc_vrr.vrr_capable = Some(1);
+        let mut missing_both = output("card0", "HDMI-A-2", (1920, 1080), 60.0, None);
+        missing_both.vrr_capable = None;
+        let all = [capable, fixed, unknown, no_crtc_vrr, missing_both];
+
+        assert_eq!(
+            vrr_capable_in(Ok(&all), &display(Some("DP-1"), (2560, 1440), 144.0), false),
+            Some(true)
+        );
+        assert_eq!(
+            vrr_capable_in(Ok(&all), &display(Some("eDP-1"), (1920, 1080), 60.0), false),
+            Some(false)
+        );
+        assert_eq!(
+            vrr_capable_in(
+                Ok(&all),
+                &display(Some("HDMI-A-1"), (3840, 2160), 60.0),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            vrr_capable_in(Ok(&all), &display(Some("DP-2"), (1920, 1080), 60.0), false),
+            Some(false)
+        );
+        assert_eq!(
+            vrr_capable_in(
+                Ok(&all),
+                &display(Some("HDMI-A-2"), (1920, 1080), 60.0),
+                false
+            ),
+            Some(false)
+        );
+        assert_eq!(
+            vrr_capable_in(
+                Err("no /dev/dri"),
+                &display(Some("DP-1"), (2560, 1440), 144.0),
+                false
+            ),
+            None
+        );
     }
 }

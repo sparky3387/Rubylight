@@ -2,8 +2,10 @@
 
 use super::*;
 
+mod loop_times;
+pub(crate) use loop_times::LoopTimes;
 mod runtime;
-pub(crate) use runtime::{PendingEnd, TimerResolution};
+pub(crate) use runtime::{PendingEnd, StreamDiskIo, TimerResolution};
 use runtime::{REASON_WAIT, save_stream_settings};
 
 impl App {
@@ -13,9 +15,21 @@ impl App {
         session: nightjar_core::session::Session,
         facts: stream::Facts,
     ) {
+        // Drop the previous stream's handle first: on macOS its observers must be gone
+        // before the new ones install, or the old tokens are overwritten and lost.
+        drop(self.session_lock.take());
+        self.session_lock = Some(stream::session_lock::SessionLock::start());
+        self.session_locked = false;
+        self.lock_mic_was_muted = false;
         self.ui_feedback.suspend_for_stream();
+        self.work.set_stream_audio_suppressed(true);
         ui::feedback_hook::set_stream_active(&self.gui.ctx, true);
         self.overlay = StreamOverlay::default();
+        // Discard any launcher-side SC26 trackpad deltas and cancel any held launcher click state
+        // cleanly before the stream starts (`nightjar#418`).
+        let _ = self.pads.take_sc26_pointer_events();
+        self.cancel_sc26_stream_pointer_buttons();
+        Sc26StreamPointerButtons::default().store(&self.gui);
         // The Control Center's hints start with what started the stream.
         self.overlay.input = self.launcher.input_source;
         if let Some(auto) = self.autostream.as_mut() {
@@ -27,6 +41,7 @@ impl App {
         let settings = connecting.settings.clone();
         self.pads.configure(&settings);
         let display = display_of(self.window);
+        self.overlay.cached_display = Some(display);
         let pacing = connecting.pacing;
         eprintln!(
             "nightjar: streaming {}x{}@{} {} at {} kbps, pacing {:?}",
@@ -39,10 +54,13 @@ impl App {
         );
         // Without V-Sync the GPU renderer tears where it can (`prefers_immediate`); the property
         // holds for the stream, so the VRR pacing's later interval changes follow it too.
-        // A VRR stream without Tear-free VRR accepts tearing (`wl_scanout::vrr_tearing`).
+        // Without V-Sync the GPU renderer tears where it can (`prefers_immediate`); the property
+        // holds for the stream, so the VRR pacing's later interval changes follow it too.
+        // A VRR stream with `vrr_tear_free = false` ("Fastest") presents `IMMEDIATE` on Wayland
+        // unless `NIGHTJAR_WAYLAND_VRR_TEARING=0` overrides it (`wl_scanout::vrr_tearing`).
         #[cfg(target_os = "linux")]
         sdl::set_vrr_tearing(stream::wl_scanout::vrr_tearing(
-            true,
+            settings.vrr_tear_free,
             stream::wl_scanout::env_on(stream::wl_scanout::VRR_TEARING_ENV),
         ));
         // "HDR brightness follows the desktop": an installed description follows it in place.
@@ -80,38 +98,32 @@ impl App {
             };
             match stream_window_mode(wanted, handheld::gamescope(), kms::active()) {
                 WindowMode::Fullscreen => {
-                    let mut mode: SDL_DisplayMode = std::mem::zeroed();
                     let id = SDL_GetDisplayForWindow(self.window);
-                    if SDL_GetClosestFullscreenDisplayMode(
-                        id,
+                    let refresh_hz =
+                        fullscreen_refresh_hz(connecting.vrr(), &mode_refresh_rates(id), facts.fps);
+                    sdl::enter_exclusive_fullscreen(
+                        self.window,
                         facts.width,
                         facts.height,
-                        fullscreen_refresh_hz(connecting.vrr(), &mode_refresh_rates(id), facts.fps),
-                        true,
-                        &mut mode,
-                    ) {
-                        SDL_SetWindowFullscreenMode(self.window, &mode);
-                    } else {
-                        SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    }
-                    SDL_SetWindowFullscreen(self.window, true);
+                        refresh_hz,
+                    );
                 }
                 // Own Space is SDL's fullscreen on the desktop's mode, as Borderless: whether that
                 // goes to a Space was decided at start (`sdl::fullscreen_spaces`).
                 WindowMode::Borderless | WindowMode::Space => {
-                    SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    SDL_SetWindowFullscreen(self.window, true);
+                    sdl::set_window_fullscreen(self.window, true);
                 }
                 // The launcher may be fullscreen from its Window setting: a windowed stream
                 // leaves it (not under gamescope, where there is no desktop to be on).
                 WindowMode::Windowed if !handheld::fills_screen() => {
-                    SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
-                    SDL_SetWindowFullscreen(self.window, false);
+                    sdl::set_window_fullscreen(self.window, false);
                 }
                 WindowMode::Windowed => {}
             }
-            SDL_SyncWindow(self.window);
+            sdl::sync_window(self.window);
         }
+        // Refresh cached display once on the first stream frame after any fullscreen/window mode switch.
+        self.overlay.cached_display = None;
         self.remember_recent(&connecting);
         // A stream with full chroma: what its PC offered is kept for the next launch there.
         let outcome = session.outcome();
@@ -120,13 +132,27 @@ impl App {
             outcome.host_packed444_modes,
         );
         if let Some(host) = self.hosts.get_mut(connecting.host_id)
-            && full_chroma::started(&mut host.record, packed, describe_modes)
+            && full_chroma::started(
+                &mut host.record,
+                packed,
+                describe_modes,
+                self.packed_note.is_some() && !settings.hide_connection_warnings,
+            )
         {
             self.save_hosts();
         }
         // A bitrate the player set before a reconnect keeps automatic bitrate off, as it was.
         let manual_bitrate = connecting.plan().bitrate_before_manual.is_some();
         let mut streaming = Streaming::new(connecting, session, facts, display);
+        streaming.clear_sc26_pending_warps();
+        self.overlay.disconnect_quits = self.disconnect_quits(&streaming);
+        self.overlay.privacy_curtain.reset();
+        self.overlay.monitor_switch.reset();
+        self.overlay.radial_wheel = nightjar_policy::radial_wheel::RadialWheelState::new();
+        self.overlay.screenshot_after_menu = false;
+        self.overlay.pending_radial_action = None;
+        self.overlay.pending_radial_start_tap = None;
+        self.pads.stop_rumble();
         // Load custom mobile virtual pad layouts if saved in the config folder.
         let osc_land_path = self.store.dir().join("osc_layout_landscape.json");
         if let Ok(bytes) = std::fs::read(&osc_land_path)
@@ -140,9 +166,13 @@ impl App {
         {
             streaming.mobile.pad_layout_portrait = layout;
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let ui_win = ios_bridge::uikit_window(self.window);
+            #[cfg(target_os = "ios")]
+            if let Some(size) = startup::ios_phone_panel(self.window) {
+                streaming.set_panel_size(size);
+            }
             let with_mic = settings.microphone
                 && !streaming.microphone_muted
                 && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor
@@ -176,6 +206,10 @@ impl App {
         if !self.is_renderer_lost() {
             streaming.display_changed(self.renderer);
         }
+        // iPhone Duo: learn now, while the stream may start on the inner screen whose fold
+        // marks the phone, that a later close is a move to the other screen.
+        #[cfg(target_os = "ios")]
+        let _ = ios_bridge::is_foldable(ios_bridge::uikit_window(self.window));
         if stream::own_lowering_at_start(
             manual_bitrate,
             settings.lower_bitrate.keeps(),
@@ -194,6 +228,7 @@ impl App {
         }
         // SAFETY: a live window.
         let focused = unsafe { SDL_GetWindowFlags(self.window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+        streaming.set_focused(focused);
         // A stream that opens behind another window starts silent with Mute in background.
         streaming.audio_follows_focus(focused);
         // The launch curtain's buttons keep the pointer; the stream takes it as the curtain lifts.
@@ -226,7 +261,17 @@ impl App {
             ),
             None => (None, false),
         };
-        if notices_changed || frame_warp_changed {
+        // Color lines once per PC per kind, like PyroWave above: a reconnect from this PC
+        // does not repeat what its first stream already said.
+        let (color, color_changed) = match self.hosts.get_mut(streaming.host_id) {
+            Some(host) => stream::claimed_color_notice(
+                &mut host.record,
+                streaming.facts.color_notice.as_deref(),
+                streaming.facts.format,
+            ),
+            None => (streaming.facts.color_notice.clone(), false),
+        };
+        if notices_changed || frame_warp_changed || color_changed {
             self.save_hosts();
         }
         let hdr_note = std::mem::take(&mut self.hdr_note).then(|| tr(HDR_OFF_NOTE));
@@ -237,7 +282,12 @@ impl App {
         let decoder_notes: Vec<String> = Vec::new();
         let packed_note = self.packed_note.take();
         let pyrowave_note = self.pyrowave_note.take();
-        let steamos_vrr_overlay_note = self.steamos_vrr_overlay_note.take();
+        let steamos_vrr_overlay_note = if streaming.plan.vrr {
+            self.steamos_vrr_overlay_note.take()
+        } else {
+            self.steamos_vrr_overlay_note = None;
+            None
+        };
         let dock_vrr_note = self.dock_vrr_note.take();
         let kms_notes = std::mem::take(&mut self.kms_notes);
         let notices: Vec<&str> = hdr_note
@@ -252,7 +302,7 @@ impl App {
             .chain(streaming.facts.pyrowave_link.as_deref())
             .chain(streaming.facts.pyrowave_minimum.as_deref())
             .chain(streaming.facts.codec_fallback.as_deref())
-            .chain(streaming.facts.color_notice.as_deref())
+            .chain(color.as_deref())
             .chain(streaming.facts.jumbo_fallback.as_deref())
             .chain(frame_warp.as_deref())
             .collect();
@@ -280,32 +330,58 @@ impl App {
         } else {
             None
         };
-        let pad = handheld::gamescope()
-            .then(|| {
-                let style =
-                    crate::glyphs::Style::of_brands(self.pads.pads.iter().map(gamepad::Pad::brand));
-                pad_menu_hint(self.pads.menu_combo(), self.pads.quit_combo(), |combo| {
-                    style.quit_combo(combo)
-                })
-            })
-            .flatten();
-        let toast = start_toast(
+        // Under gamescope the controller is the input; on an Apple TV the controller's combo is
+        // named when a controller was the last thing pressed, and the remote's Play/Pause
+        // (`stream::input`) when the remote was.
+        let source = self.launcher.input_source;
+        let pad = (handheld::gamescope()
+            || (cfg!(target_os = "tvos") && matches!(source, input_source::InputSource::Pad(_))))
+        .then(|| {
+            let style =
+                crate::glyphs::Style::of_brands(self.pads.pads.iter().map(gamepad::Pad::brand));
+            // Start+Back as a PlayStation or Switch controller names them (Options+Share).
+            let start_back = (style != crate::glyphs::Style::Xbox)
+                .then(|| style.chord(&[style.start(), style.select()]));
+            pad_menu_hint(
+                self.pads.menu_combo(),
+                self.pads.quit_combo(),
+                start_back,
+                |combo| style.quit_combo(combo),
+            )
+        })
+        .flatten()
+        .or_else(|| {
+            (cfg!(target_os = "tvos") && source == input_source::InputSource::Remote)
+                .then(|| tr("Play/Pause on the remote opens the Control Center").to_owned())
+        });
+        if let Some(toast) = stream_start_toast(
+            settings.hide_connection_warnings,
             warning,
             (!notices.is_empty()).then_some(notices.as_str()),
             pad,
-        );
-        streaming.show_toast(toast);
+            source.names_keys(),
+        ) {
+            streaming.show_toast(toast);
+        }
         // Controllers this PC has no player slot for: said below the start's own notice.
-        if let Some(refused) = self.pads.refused_notice() {
+        if !settings.hide_connection_warnings
+            && let Some(refused) = self.pads.refused_notice()
+        {
             streaming.add_toast(refused);
         }
         // Controllers connected here while a settings layer has Controllers Off: said with the layer,
         // so a PC's or game's own Off is not mistaken for a controller the PC lost.
-        if let Some(off) = streaming.controllers_off_notice(self.pads.connected_count()) {
+        if !settings.hide_connection_warnings
+            && let Some(off) = streaming.controllers_off_notice(self.pads.connected_count())
+        {
             streaming.add_toast(off);
         }
         if let Some(notice) = self.pads.take_sc26_permission_notice() {
-            streaming.add_toast(notice);
+            if !settings.hide_connection_warnings {
+                streaming.add_toast(notice);
+            } else {
+                eprintln!("nightjar: {notice}");
+            }
         }
         #[cfg(target_os = "windows")]
         if settings.controllers
@@ -316,18 +392,20 @@ impl App {
             eprintln!(
                 "nightjar: Steam is running on this PC alongside a Steam Controller; close Steam or disable its Desktop Layout to avoid double inputs"
             );
-            streaming.add_toast(tr(
-                "Steam is running on this PC alongside your Steam Controller, which can cause double inputs. Close Steam on this PC or turn off Steam’s Desktop Layout for this controller.",
-            ));
+            if !settings.hide_connection_warnings {
+                streaming.add_toast(tr(
+                    "Steam is running on this PC alongside your Steam Controller, which can cause double inputs. Close Steam on this PC or turn off Steam’s Desktop Layout for this controller.",
+                ));
+            }
         }
         // Leaving for Settings or triggering a host update would close Nightjar instead where the
         // stream's end closes it.
         let closes_app = self.cli.as_ref().is_some_and(|cli| cli.launch.quit_on_exit)
             || self.autostream.is_some();
         streaming.closes_app = closes_app;
-        // Surface an available in-app host update on stream start and inside the Control Center
-        // only when leaving the stream returns to the launcher (otherwise exiting kills the
-        // background update worker).
+        // Surface an available in-app host update silently inside the Control Center only when
+        // leaving the stream returns to the launcher (otherwise exiting kills the background
+        // update worker); stream-start toast is opt-in only (hidden by default).
         self.overlay.host_update_version = (!closes_app && !second_screen::this_process())
             .then(|| {
                 self.hosts
@@ -335,18 +413,18 @@ impl App {
                     .and_then(|h| h.ui_view().update_offer().map(str::to_owned))
             })
             .flatten();
-        if let Some(version) = self.overlay.host_update_version.as_deref() {
-            streaming.add_toast(trf(
-                "Rubylight {} is available. Open the Control Center or the PC card to update.",
-                &[&version],
-            ));
+        if let Some(toast) = host_update_start_toast(
+            settings.hide_connection_warnings,
+            self.overlay.host_update_version.as_deref(),
+        ) {
+            streaming.add_toast(toast);
         }
         // Straight to the display, the pictures go on a display plane from the first one.
         #[cfg(target_os = "linux")]
         {
             let wishes = stream::kms_scanout::Wishes {
                 tearing: pacing != stream::present::PacingMode::Vsync,
-                tear_free: true,
+                tear_free: settings.vrr_tear_free,
                 vrr: settings.vrr,
                 fps: streaming.facts.fps.max(1) as u32,
             };
@@ -357,6 +435,7 @@ impl App {
                 wishes,
             );
         }
+        self.loop_times = LoopTimes::default();
         self.streaming = Some((streaming, TimerResolution::begin()));
         self.start_second_screen(&settings);
     }
@@ -484,12 +563,54 @@ impl App {
         }
     }
 
+    /// Use the same choice for the Control Center's warning and the actual
+    /// disconnect. An explicit CLI choice wins over this game's saved preference.
+    fn disconnect_quits(&self, streaming: &Streaming) -> bool {
+        let host = streaming.host_id;
+        let app = streaming.app();
+        let given = self
+            .cli
+            .as_ref()
+            .filter(|cli| cli.host == host)
+            .and_then(|cli| cli.launch.options.quit_after);
+        let chosen = streaming.quit_on_leave
+            || given.unwrap_or_else(|| {
+                self.hosts
+                    .get(host)
+                    .is_some_and(|h| h.record.quits_on_leave(&app.uuid, app.id))
+            });
+        nightjar_policy::launch::quits_on_leave(
+            chosen,
+            ui::policy_role(streaming.facts.role),
+            true,
+            second_screen::this_process(),
+        )
+    }
+
     pub(crate) fn end_stream(&mut self, exit: Exit) {
         // Before the overlay plane's renderer goes with the stream.
         self.gui_back_from_overlay();
         let Some((mut streaming, _timer)) = self.streaming.take() else {
             return;
         };
+        self.overlay.disk_io.flush_and_join(
+            &self.launcher.settings,
+            &self.store,
+            Some(&streaming),
+            &self.waker,
+        );
+        if let Some(err) = self.overlay.disk_io.take_settings_error() {
+            eprintln!("nightjar: saving settings failed: {err}");
+            if first_save_failure(&mut self.save_failed_told) {
+                self.launcher.notify(
+                    tr("Changes could not be saved"),
+                    save_failed_text(self.store.dir()),
+                );
+            }
+        }
+        // The lock watch belongs to the stream: stop it with the stream, so no
+        // observer or poller outlives the stream it was started for.
+        drop(self.session_lock.take());
         // Left for the controller editor: Settings opens at its section, and the game keeps running.
         let settings_after = streaming.settings_after.take();
         let install_host_update = std::mem::take(&mut self.overlay.install_host_update);
@@ -538,37 +659,17 @@ impl App {
         if matches!(exit, Exit::User)
             && settings_after.is_none()
             && !install_host_update
-            && !second_screen::this_process()
+            && self.disconnect_quits(&streaming)
         {
             let app = streaming.app();
-            // Quit game confirmed in the stream menu, or the launch's own choice to quit on leaving.
-            // moonlight-qt's --quit-after or --no-quit-after on the command line stands for the game's own choice.
-            let given = self
-                .cli
-                .as_ref()
-                .filter(|cli| cli.host == host)
-                .and_then(|cli| cli.launch.options.quit_after);
-            let chosen = streaming.quit_on_leave
-                || given.unwrap_or_else(|| {
-                    self.hosts
-                        .get(host)
-                        .is_some_and(|h| h.record.quits_on_leave(&app.uuid, app.id))
-                });
-            if nightjar_policy::launch::quits_on_leave(
-                chosen,
-                ui::policy_role(streaming.facts.role),
-                true,
-                second_screen::this_process(),
-            ) {
-                eprintln!(
-                    "nightjar: quitting {} on the PC, as chosen for leaving its stream",
-                    app.name
-                );
-                self.launcher
-                    .toast(trf("Quitting {} on the PC…", &[&app.name]));
-                self.quitting_on_leave = Some((host, app.name.clone()));
-                self.hosts.quit_app(host);
-            }
+            eprintln!(
+                "nightjar: quitting {} on the PC, as chosen for leaving its stream",
+                app.name
+            );
+            self.launcher
+                .toast(trf("Quitting {} on the PC…", &[&app.name]));
+            self.quitting_on_leave = Some((host, app.name.clone()));
+            self.hosts.quit_app(host);
         }
         let streaming_app = streaming.app().id;
         // Settings → Advanced → Export latency CSV saves this file: the measurements of the last
@@ -590,20 +691,35 @@ impl App {
         let closes_app = streaming.closes_app;
         self.overlay.floating_orb_finger = None;
         let mut released_pc_mods = Vec::new();
-        self.overlay.pc_keyboard.release_modifiers(&mut released_pc_mods);
-        if !released_pc_mods.is_empty() {
-            let keys: Vec<(u16, bool, u8, u8)> = released_pc_mods
-                .iter()
-                .map(|ev| (ev.vk, ev.down, ev.modifiers, ev.flags))
-                .collect();
-            streaming.send_pc_keys(&keys);
+        self.overlay.pc_keyboard.close(&mut released_pc_mods);
+        Self::send_pc_keyboard_events(&mut streaming, &released_pc_mods);
+        if let Some(bridge) = self.mcp_bridge.as_mut() {
+            let held = bridge.on_stream_end();
+            streaming.release_agent_held(&held);
         }
-        self.overlay.pc_keyboard.visible = false;
+        self.overlay.agent_hud = None;
+        self.overlay.agent_banner_rect = None;
+        let _ = self.overlay.reset_agent_banner_all();
+        self.overlay.privacy_curtain.reset();
+        self.overlay.monitor_switch.reset();
+        if let Some((which, _)) = self.overlay.pending_radial_start_tap.take() {
+            let up_ev = Self::synthetic_start_event(which, false);
+            streaming.handle(&up_ev, self.window, self.renderer, &mut self.pads);
+        }
+        self.overlay.radial_wheel = nightjar_policy::radial_wheel::RadialWheelState::new();
+        self.overlay.screenshot_after_menu = false;
+        self.overlay.pending_radial_action = None;
+        // Drop any queued in-stream SC26 trackpad pointer events so they never leak into the
+        // launcher, cancel any held SC26 menu click cleanly, and clear pending warps (`nightjar#418`).
+        let _ = self.pads.take_sc26_pointer_events();
+        self.cancel_sc26_stream_pointer_buttons();
+        streaming.clear_sc26_pending_warps();
         let (stop, teardown) = streaming.finish(self.window, &mut self.pads);
         self.ui_feedback.resume_after_stream();
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let ui_win = ios_bridge::uikit_window(self.window);
+            ios_bridge::allow_turning(ui_win, true);
             ios_bridge::request_orientation(
                 ui_win,
                 nightjar_policy::touch_modes::StreamOrientation::Rotate,
@@ -694,44 +810,151 @@ impl App {
     }
 
     pub(crate) fn stream_frame(&mut self) {
+        let turn_start = Instant::now();
         // A second screen that fails during the stream says so on it; the launcher's frames
         // only run again once the stream has ended.
         self.second_screen_step();
         let window = self.window;
         let renderer = self.renderer;
-        #[cfg(target_os = "ios")]
-        let ios_info = ios_bridge::display_info(ios_bridge::uikit_window(window));
-        #[cfg(not(target_os = "ios"))]
-        let ios_info: Option<ios_bridge::DisplayInfo> = None;
-        let display = startup::display_of_with_info(window, ios_info);
-        self.overlay.cached_ios_info = ios_info;
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        let (ios_info, display) = {
+            let info = ios_bridge::display_info(ios_bridge::uikit_window(window));
+            let changed = info != self.overlay.cached_ios_info;
+            self.overlay.cached_ios_info = info;
+            if changed || self.overlay.cached_display.is_none() {
+                self.overlay.cached_display = Some(startup::display_of_with_info(window, info));
+            }
+            (info, self.overlay.cached_display.expect("populated above"))
+        };
+        #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+        let display = {
+            self.overlay.cached_ios_info = None;
+            *self
+                .overlay
+                .cached_display
+                .get_or_insert_with(|| startup::display_of_with_info(window, None))
+        };
         // The stream menu animates at most once per refresh.
         let menu_frame = Duration::from_secs_f32(1.0 / display.refresh_hz.max(30.0));
         let renderer_lost = self.is_renderer_lost()
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed());
+                .is_some_and(|(s, _)| s.render_device_lost());
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         if let Some(info) = ios_info {
+            let safe = nightjar_policy::panel_follow::Insets {
+                top: info.safe_top.max(0.0),
+                bottom: info.safe_bottom.max(0.0),
+                left: info.safe_left.max(0.0),
+                right: info.safe_right.max(0.0),
+            };
+            #[cfg(target_os = "ios")]
+            if streaming.settings.hdr {
+                startup::follow_headroom(window);
+            }
+            // iPhone Duo half open with the fold lying across the window (a stream in portrait):
+            // the picture stands above the fold and the on-screen controls below it. With the
+            // fold standing upright (a stream in landscape) the picture keeps the whole screen: a
+            // half would show it at about a quarter of its size however little the phone is bent.
+            let half_open = ios_bridge::known_foldable()
+                .then(|| ios_bridge::fold_division(ios_bridge::uikit_window(window)))
+                .flatten();
+            if ios_bridge::known_foldable()
+                && let Some(free) = streaming.mobile.turn_lock.for_stream(
+                    streaming.settings.stream_orientation,
+                    half_open.is_some(),
+                    turn_start,
+                )
+            {
+                eprintln!(
+                    "nightjar: the stream {}",
+                    if free {
+                        "may turn upright"
+                    } else {
+                        "stays sideways"
+                    }
+                );
+                ios_bridge::allow_turning(ios_bridge::uikit_window(window), free);
+            }
+            let fold = half_open.filter(|fold| fold.w > fold.h);
+            let (insets, controls) = match fold {
+                Some(fold) => {
+                    let (mut w, mut h) = (0, 0);
+                    // SAFETY: live SDL window on the main thread.
+                    unsafe { SDL_GetWindowSize(window, &mut w, &mut h) };
+                    let size = (w as f32, h as f32);
+                    (
+                        nightjar_policy::panel_follow::pane_above_fold(size, safe, fold)
+                            .unwrap_or(safe),
+                        nightjar_policy::panel_follow::pane_below_fold(size, safe, fold),
+                    )
+                }
+                None => (safe, None),
+            };
+            let controls = controls.map(|pane| stream::mobile_runtime::SafeInsets {
+                top: pane.top,
+                bottom: pane.bottom,
+                left: pane.left,
+                right: pane.right,
+            });
+            if controls != streaming.mobile.controls_pane {
+                // A posture change need not resize the window or deliver finger-up events.
+                // Release the old controls and redraw even on a static desktop.
+                if controls.is_some() != streaming.mobile.controls_pane.is_some() {
+                    streaming.forget_fingers(&self.pads);
+                }
+                streaming.mobile.controls_pane = controls;
+                streaming.mobile.last_video_rect = None;
+                streaming.needs_redraw = true;
+            }
             streaming
                 .mobile
                 .set_cached_safe_insets(stream::mobile_runtime::SafeInsets {
-                    top: info.safe_top.max(0.0),
-                    bottom: info.safe_bottom.max(0.0),
-                    left: info.safe_left.max(0.0),
-                    right: info.safe_right.max(0.0),
+                    top: insets.top,
+                    bottom: insets.bottom,
+                    left: insets.left,
+                    right: insets.right,
                 });
         }
         // SAFETY: the window lives as long as the app.
-        let away =
-            unsafe { SDL_GetWindowFlags(window) & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) != 0 };
-        let sc26_route_local = streaming.menu_visible || streaming.curtain_down();
-        streaming.drain_notices(&mut self.pads, away);
+        let win_flags = if window.is_null() {
+            SDL_WindowFlags(0)
+        } else {
+            unsafe { SDL_GetWindowFlags(window) }
+        };
+        let focused = launcher::window_input_focused(win_flags);
+        let away = win_flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_HIDDEN) != 0;
+        let local_overlay_open =
+            self.overlay.pc_keyboard.visible || self.overlay.radial_wheel.is_overlay_visible();
+        let sc26_route_local = launcher::sc26_stream_local_routing_allowed(
+            focused,
+            away,
+            streaming.menu_visible || streaming.curtain_down() || local_overlay_open,
+        );
+        streaming.drain_notices(&mut self.pads, away, local_overlay_open);
+        // Session locked or unlocked since the last frame: mute and restore once, on
+        // the edge — the microphone through `mute_microphone`, playback through the
+        // background-mute path (`audio_follows_focus`), each restored as it was.
+        let locked_now = stream::session_lock::is_locked();
+        if locked_now != self.session_locked {
+            self.session_locked = locked_now;
+            if locked_now {
+                self.lock_mic_was_muted = streaming.microphone_muted;
+                streaming.mute_microphone(true, &mut self.pads);
+            } else {
+                let was_muted = self.lock_mic_was_muted;
+                streaming.mute_microphone(was_muted, &mut self.pads);
+            }
+            // SAFETY: a live window.
+            let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+            streaming.set_session_locked(locked_now, focused);
+        }
         let sc26_events = self.pads.take_sc26_events();
+        let sc26_pointer = self.pads.take_sc26_pointer_events();
         let sc26_opened_menu =
             !sc26_route_local && streaming.guide_menu_pending() && self.pads.has_sc26();
         if sc26_opened_menu {
@@ -743,12 +966,12 @@ impl App {
                 streaming.toggle_menu(window, &mut self.pads);
             }
             if streaming.menu_visible
-                && self.overlay.menu_page == stream_menu::Page::Grid
+                && self.overlay.menu.page == stream_menu::Page::Grid
                 && self.overlay.session_page.is_none()
                 && streaming.shortcut_sheet.is_none()
             {
                 // Who waits to join is on the Control Center's Guests page.
-                self.overlay.center.select(
+                self.overlay.menu.center.select(
                     &self.gui.ctx,
                     nightjar_policy::control_center::Module::Guests,
                 );
@@ -758,20 +981,79 @@ impl App {
             }
         }
         if !sc26_events.is_empty() {
-            self.dispatch_sc26_stream_events(&sc26_events, sc26_route_local);
+            if self.overlay.pc_keyboard.visible && !streaming.menu_visible {
+                self.dispatch_sc26_pc_keyboard_events(&sc26_events, focused && !away);
+            } else {
+                self.dispatch_sc26_stream_events(&sc26_events, sc26_route_local);
+            }
         }
+        self.handle_sc26_stream_pointer(&sc26_pointer, sc26_route_local, away);
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
         streaming.follow_text_field(window);
+        // SAFETY: SDL screen-keyboard query on the main thread.
+        let has_os_osk = unsafe { SDL_HasScreenKeyboardSupport() };
+        let kb_suppressed = streaming.menu_visible
+            || streaming.curtain_down()
+            || streaming.mic_only()
+            || streaming.facts.role == nightjar_core::http::AppRole::RemoteMonitor;
+        let kb_field_focused = streaming.text_field_focused();
+        let kb_follow_enabled = streaming.settings.keyboard_follows_text_fields;
+        let mut kb_released = Vec::new();
+        let kb_action = self.overlay.pc_keyboard.sync_text_field(
+            kb_field_focused,
+            kb_follow_enabled,
+            has_os_osk,
+            kb_suppressed,
+            &mut kb_released,
+        );
+        match kb_action {
+            ui::pc_keyboard::TextFieldAction::AutoOpen => {
+                self.open_pc_keyboard(true);
+            }
+            ui::pc_keyboard::TextFieldAction::AutoClose => {
+                Self::send_pc_keyboard_events(streaming, &kb_released);
+                self.stick_nav.clear();
+                self.nav_repeat.clear();
+                let mut held = Sc26StreamPointerButtons::load(&self.gui);
+                if cancel_sc26_stream_pointer_buttons_in_gui(
+                    &mut self.gui,
+                    Scale::of(window),
+                    &mut held,
+                ) {
+                    held.store(&self.gui);
+                }
+                streaming.set_virtual_keyboard_open(window, false);
+                streaming.needs_redraw = true;
+            }
+            ui::pc_keyboard::TextFieldAction::None => {}
+        }
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
         streaming.follow_fullscreen(window);
         // Automatic mouse mode: the PC's cursor states the notices brought, with the window.
         streaming.follow_mouse(window);
+        // Keep MCP agent banner cursor release aligned if automatic mouse mode switched between
+        // absolute and relative modes while an agent approval/active banner is shown.
+        streaming.set_agent_banner_capture_release(
+            window,
+            agent_banner_requires_capture_release(
+                self.overlay.agent_hud.as_ref(),
+                streaming.is_absolute(),
+            ),
+            self.overlay.agent_banner_requires_local_pointer(),
+        );
+        if self.overlay.pc_keyboard.visible && !streaming.menu_visible && streaming.is_captured() {
+            streaming.set_capture(window, false);
+        }
+        streaming.keep_focus_on_duo(window);
         streaming.follow_curtain(window, &mut self.pads);
         #[cfg(windows)]
         streaming.follow_tab_chord(window);
         streaming.pump();
-        streaming.follow_display(display);
+        streaming.follow_display(startup::duo_inner(display));
         if streaming.export_statistics {
             streaming.save_statistics(&self.store.dir().join("statistics"));
         }
@@ -786,34 +1068,138 @@ impl App {
                 std::env::consts::ARCH,
                 self.launcher.settings.decoder,
             );
-            match logfile::logs_dir().and_then(|dir| logfile::write_report(&dir, &header)) {
-                Ok(_) => streaming.show_toast(tr("Problem report saved.")),
-                Err(e) => streaming.show_toast(format!("{}: {e}", tr("Could not save the report"))),
-            }
+            self.overlay
+                .disk_io
+                .request_problem_report(header, &self.waker);
         }
         let pad_active = super::controllers_allowed_for(
             streaming,
             self.window,
             self.launcher.settings.background_controllers,
         );
+        self.poll_mcp_bridge_streaming();
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        if let Some(toast) = self.overlay.privacy_curtain.poll() {
+            streaming.show_toast(toast);
+        }
+        if let Some(toast) = self.overlay.monitor_switch.poll() {
+            streaming.show_toast(toast);
+        }
+        self.flush_due_radial_start_tap(Instant::now());
+        let radial_enabled = self.radial_wheel_enabled();
+        let radial_now = self.overlay.radial_now_ms();
+        match self.overlay.radial_wheel.poll(radial_enabled, radial_now) {
+            nightjar_policy::radial_wheel::PollAction::OpenWheel => {
+                self.flush_pending_radial_start_tap();
+                self.sync_radial_overlay_isolation();
+            }
+            nightjar_policy::radial_wheel::PollAction::DisconnectReady => {
+                if let Some((streaming, _)) = self.streaming.as_mut() {
+                    streaming.exit = Some(Exit::User);
+                }
+            }
+            nightjar_policy::radial_wheel::PollAction::None => {
+                self.sync_radial_overlay_isolation();
+            }
+        }
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        streaming.direct_motion.set_withhold_start_for_radial(
+            radial_enabled
+                || self.overlay.radial_wheel.phase() != nightjar_policy::radial_wheel::Phase::Idle,
+        );
         let direct_pad_us = streaming.direct_motion.last_pad_activity_us();
-        // The launch curtain's ring turns as the menu animates.
-        let menu_visible = streaming.menu_visible || streaming.curtain_down();
-        let wait = if renderer_lost || streaming.exit.is_some() {
+        // The launch curtain's ring turns as the menu animates; PC keyboard, radial wheel, and MCP
+        // agent banner also drive interactive local UI.
+        let radial_visible = self.overlay.radial_wheel.is_overlay_visible();
+        let menu_visible = streaming.menu_visible
+            || streaming.curtain_down()
+            || self.overlay.pc_keyboard.visible
+            || radial_visible
+            || self.overlay.agent_banner_visible();
+        let mcp_capture_waiting = should_force_capture_wake(
+            self.mcp_bridge.as_mut().is_some_and(|bridge| {
+                bridge.prune_expired_captures();
+                bridge.has_pending_capture()
+            }),
+            streaming.kms_overlay_engaged(),
+        );
+        let tap_wait = next_radial_tap_release_wait(
+            self.overlay.pending_radial_start_tap.map(|(_, at)| at),
+            Instant::now(),
+        );
+        let wait = if renderer_lost
+            || streaming.exit.is_some()
+            || mcp_capture_waiting
+            || tap_wait == Some(Duration::ZERO)
+        {
             stream::Wait::Now
         } else {
             streaming.wait()
         };
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
         let wait = match wait {
-            stream::Wait::For(d) if self.pads.has_sc26() && (pad_active || menu_visible) => {
-                stream::Wait::For(d.min(Duration::from_millis(16)))
+            stream::Wait::For(d) => {
+                let mut d = d;
+                if let Some(rem) = tap_wait {
+                    d = d.min(rem.max(Duration::from_millis(1)));
+                }
+                match self.overlay.radial_wheel.phase() {
+                    nightjar_policy::radial_wheel::Phase::HoldPending => {
+                        let rem = self.overlay.radial_wheel.hold_remaining_ms(radial_now);
+                        d = d.min(Duration::from_millis(rem.max(1)));
+                    }
+                    nightjar_policy::radial_wheel::Phase::DisconnectCountdown => {
+                        let rem = self
+                            .overlay
+                            .radial_wheel
+                            .disconnect_remaining_ms(radial_now);
+                        d = d.min(Duration::from_millis(rem.clamp(1, 16)));
+                    }
+                    _ => {}
+                }
+                if self.pads.has_sc26() && (pad_active || menu_visible) {
+                    d = d.min(Duration::from_millis(16));
+                }
+                if let Some(flush_in) = self
+                    .overlay
+                    .disk_io
+                    .next_flush_in(Instant::now(), pointer_dragging)
+                {
+                    d = d.min(flush_in);
+                }
+                stream::Wait::For(d)
             }
             other => other,
         };
+        let request = match wait {
+            stream::Wait::Now => Duration::ZERO,
+            stream::Wait::For(d) => d,
+        };
+        let before_events = Instant::now();
         self.wait_stream_events(wait, menu_frame, menu_visible, pad_active, direct_pad_us);
-        // A held D-pad or stick steps the stream menu again, as in the launcher.
+        let after_events = Instant::now();
+        self.flush_due_radial_start_tap(after_events);
+        self.sync_radial_overlay_isolation();
+        // Service due 250 Hz controller-mouse ticks immediately after event waiting, before any
+        // presentation or render pass can delay packet transmission.
+        if !self.overlay.pc_keyboard.visible
+            && let Some((streaming, _)) = self.streaming.as_mut()
+        {
+            streaming.tick_controller_mouse(&mut self.pads);
+        }
+        // A held D-pad or stick steps the stream menu or PC keyboard again, as in the launcher.
         if self.streaming.as_ref().is_some_and(|(s, _)| s.menu_visible) {
             if self.repeat_navigation()
+                && let Some((s, _)) = self.streaming.as_mut()
+            {
+                s.needs_redraw = true;
+            }
+        } else if self.overlay.pc_keyboard.visible {
+            if self.repeat_pc_keyboard_navigation()
                 && let Some((s, _)) = self.streaming.as_mut()
             {
                 s.needs_redraw = true;
@@ -825,7 +1211,7 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed());
+                .is_some_and(|(s, _)| s.render_device_lost());
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
@@ -836,12 +1222,18 @@ impl App {
         if let Some(exit) = streaming.exit.take() {
             return self.finish_stream_exit(exit);
         }
-        // Without a new picture (a still desktop, a paused game) the menu draws when egui asks.
-        if (streaming.menu_visible || streaming.curtain_down())
-            && self
-                .gui
-                .repaint_in(menu_frame)
-                .is_some_and(|wait| wait.is_zero())
+        // Without a new picture (a still desktop, a paused game) the menu, PC keyboard, radial wheel,
+        // or agent banner draws when egui asks (and the disconnect countdown repaints smoothly).
+        if self.overlay.radial_wheel.is_disconnect_countdown_active()
+            || ((streaming.menu_visible
+                || streaming.curtain_down()
+                || self.overlay.pc_keyboard.visible
+                || self.overlay.radial_wheel.is_overlay_visible()
+                || self.overlay.agent_banner_visible())
+                && self
+                    .gui
+                    .repaint_in(menu_frame)
+                    .is_some_and(|wait| wait.is_zero()))
         {
             streaming.needs_redraw = true;
         }
@@ -853,59 +1245,51 @@ impl App {
             match gesture {
                 FingerTapAction::None => {}
                 FingerTapAction::ControlCenter => {
-                    streaming.toggle_menu(window, &mut self.pads);
-                    streaming.needs_redraw = true;
+                    if let Some((streaming, _)) = self.streaming.as_mut() {
+                        streaming.toggle_menu(window, &mut self.pads);
+                        streaming.needs_redraw = true;
+                    }
                 }
                 FingerTapAction::Keyboard => {
-                    streaming.toggle_screen_keyboard(window);
+                    if let Some((streaming, _)) = self.streaming.as_mut() {
+                        streaming.toggle_screen_keyboard(window);
+                    }
                 }
                 FingerTapAction::PcKeyboard => {
-                    if self.overlay.pc_keyboard.visible {
-                        let mut released = Vec::new();
-                        self.overlay.pc_keyboard.release_modifiers(&mut released);
-                        if !released.is_empty() {
-                            let keys: Vec<(u16, bool, u8, u8)> = released
-                                .iter()
-                                .map(|ev| (ev.vk, ev.down, ev.modifiers, ev.flags))
-                                .collect();
-                            streaming.send_pc_keys(&keys);
-                        }
-                    } else {
-                        streaming.release_virtual_pad(&self.pads);
-                        streaming.mobile.osc_was_active = false;
-                    }
-                    self.overlay.pc_keyboard.visible = !self.overlay.pc_keyboard.visible;
-                    streaming.needs_redraw = true;
+                    self.toggle_pc_keyboard();
                 }
                 FingerTapAction::OnScreenControls => {
-                    streaming.settings.show_onscreen_controls =
-                        !streaming.settings.show_onscreen_controls;
-                    if !streaming.settings.show_onscreen_controls {
-                        streaming.release_virtual_pad(&self.pads);
-                        streaming.mobile.osc_was_active = false;
+                    if let Some((streaming, _)) = self.streaming.as_mut() {
+                        streaming.toggle_onscreen_controls(&self.pads);
                     }
-                    streaming.needs_redraw = true;
                 }
                 FingerTapAction::RightClick => {
-                    streaming.session.input(|q| {
-                        let _ = q.send_mouse_button(
-                            nightjar_core::input::packets::mouse_button::RIGHT,
-                            true,
-                        );
-                        let _ = q.send_mouse_button(
-                            nightjar_core::input::packets::mouse_button::RIGHT,
-                            false,
-                        );
-                    });
+                    if let Some((streaming, _)) = self.streaming.as_mut() {
+                        streaming.session.input(|q| {
+                            let _ = q.send_mouse_button(
+                                nightjar_core::input::packets::mouse_button::RIGHT,
+                                true,
+                            );
+                            let _ = q.send_mouse_button(
+                                nightjar_core::input::packets::mouse_button::RIGHT,
+                                false,
+                            );
+                        });
+                    }
                 }
                 FingerTapAction::Escape => {
-                    streaming.session.input(|q| {
-                        let _ = q.send_keyboard(0x8000 | 0x1B, true, 0, 0);
-                        let _ = q.send_keyboard(0x8000 | 0x1B, false, 0, 0);
-                    });
+                    if let Some((streaming, _)) = self.streaming.as_mut() {
+                        streaming.session.input(|q| {
+                            let _ = q.send_keyboard(0x8000 | 0x1B, true, 0, 0);
+                            let _ = q.send_keyboard(0x8000 | 0x1B, false, 0, 0);
+                        });
+                    }
                 }
             }
         }
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
         streaming.pump();
         if let Some(host) = self.hosts.get(streaming.host_id) {
             self.overlay.hints = host.native.session_hints();
@@ -931,19 +1315,54 @@ impl App {
             ));
         }
         self.overlay.sync_to_stream(streaming);
-        if streaming.update_overlay() && streaming.overlay_visible {
-            streaming.note_overlay_updated();
+        if streaming.update_overlay() {
+            self.overlay.overlay_revision = self.overlay.overlay_revision.wrapping_add(1);
+            if streaming.overlay_visible {
+                streaming.note_overlay_updated();
+            }
         }
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
         save_stream_settings(
             &mut self.launcher.settings,
             &self.store,
-            &mut self.save_failed_told,
+            &mut self.overlay.disk_io,
             streaming,
+            pointer_dragging,
+            self.overlay.osc_editor.active,
+            &self.waker,
         );
-        // macOS asks for the password for a USB device, and its prompt may not say why: the
-        // stream does, again and again for as long as the prompt is up.
-        if let Some(why) = streaming.usb.as_mut().and_then(crate::usb::Panel::take_notice) {
+        if let Some(err) = self.overlay.disk_io.take_settings_error() {
+            eprintln!("nightjar: saving settings failed: {err}");
+            if first_save_failure(&mut self.save_failed_told) {
+                streaming.show_toast(save_failed_text(self.store.dir()));
+            }
+        }
+        if let Some(result) = self.overlay.disk_io.take_problem_report_result() {
+            match result {
+                Ok(()) => streaming.show_toast(tr("Problem report saved.")),
+                Err(e) => streaming.show_toast(format!("{}: {e}", tr("Could not save the report"))),
+            }
+        }
+        // macOS asks for the password for a USB device or to remove Nightjar's USB helper, and
+        // its prompt may not say why: the stream does, again and again for as long as the
+        // prompt is up.
+        if let Some(why) = streaming
+            .usb
+            .as_mut()
+            .and_then(crate::usb::Panel::take_notice)
+        {
             streaming.add_toast(why);
+        }
+        // Background screenshot encodes finishing: surface them here instead of blocking the
+        // present thread on the PNG compression.
+        for result in sdl::take_screenshot_results() {
+            match result {
+                Ok(path) => streaming.show_toast(trf("Saved to {}", &[&path.display()])),
+                Err(error) => {
+                    eprintln!("nightjar: screenshot failed: {error}");
+                    streaming.show_toast(trf("Screenshot failed: {}", &[&error]));
+                }
+            }
         }
         if let Some((_, at)) = &streaming.toast {
             // The lost-network notice stays until a network returns.
@@ -952,21 +1371,69 @@ impl App {
                 streaming.needs_redraw = true;
             }
         }
-        streaming.sync_deck_imu(window, &mut self.pads);
+        if self.overlay.pc_keyboard.visible || self.overlay.radial_wheel.is_overlay_visible() {
+            streaming.pause_deck_imu(&mut self.pads);
+        } else {
+            streaming.sync_deck_imu(window, &mut self.pads);
+        }
         let gui = &mut self.gui;
         // The input filter sends controller input while the present waits (direct_motion.rs).
-        let pads = streaming.direct_motion.lend(std::mem::take(&mut self.pads));
+        // While the built-in PC keyboard or Hold-Start radial wheel is active/pending, keep
+        // controllers local so nothing leaks to the game.
+        let radial_idle =
+            self.overlay.radial_wheel.phase() == nightjar_policy::radial_wheel::Phase::Idle;
+        let lent_pads = (!self.overlay.pc_keyboard.visible && radial_idle)
+            .then(|| streaming.direct_motion.lend(std::mem::take(&mut self.pads)));
+        let local_pads = &mut self.pads;
         let shortcuts = &mut self.launcher.shortcuts;
         self.overlay.ui_zoom = self.launcher.settings.ui_zoom;
         self.overlay.control_center_scale = self.launcher.settings.control_center_scale;
         let mut shortcuts_changed = false;
-        let screenshot = std::mem::take(&mut self.screenshot_requested);
-        sdl::read_back_frames(renderer, screenshot);
-        let dir = self.screenshot_dir.clone();
+        let mut screenshot = std::mem::take(&mut self.screenshot_requested);
+        let mut agent_capture = self.mcp_bridge.as_mut().is_some_and(|bridge| {
+            bridge.prune_expired_captures();
+            bridge.has_pending_capture()
+        });
+        if streaming.kms_overlay_engaged() {
+            // Linux KMS direct scanout has no readable composited video back buffer; fail pending
+            // captures explicitly and avoid arming readback or capturing an overlay-only plane.
+            if agent_capture && let Some(bridge) = self.mcp_bridge.as_mut() {
+                bridge.fail_pending_captures(
+                    nightjar_core::http::native_api::mcp_ipc::McpErrorCode::Unsupported,
+                    KMS_CAPTURE_UNSUPPORTED_MSG,
+                );
+                agent_capture = false;
+            }
+            if screenshot {
+                streaming.show_toast(tr(strings::en(
+                    "Screenshots are unavailable during direct KMS video scanout.",
+                )));
+                screenshot = false;
+            }
+            sdl::read_back_frames(renderer, false);
+        } else {
+            if screenshot || agent_capture {
+                streaming.needs_redraw = true;
+            }
+            sdl::read_back_frames(renderer, screenshot || agent_capture);
+        }
+        let screenshot_dir = &self.screenshot_dir;
+        let waker = &self.waker;
         let main_renderer = self.renderer;
         let gui_overlay = &mut self.gui_overlay;
         let mut released_textures = false;
         let overlay = &mut self.overlay;
+        let mcp_bridge_opt = &mut self.mcp_bridge;
+        let mut agent_capture_done = false;
+        let mut screenshot_done = false;
+        // Propagate interactive HUD visibility (virtual keyboard, radial quick wheel, or MCP agent
+        // banner) BEFORE presentation so Linux KMS and video-only paths draw and display the
+        // overlay plane even when performance stats, Control Center, and toasts are all off.
+        streaming.set_interactive_hud_visible(
+            overlay.pc_keyboard.visible || overlay.radial_wheel.is_overlay_visible(),
+            overlay.agent_banner_visible(),
+        );
+        let before_present = Instant::now();
         streaming.present(renderer, |s, renderer| {
             // The overlay draws into a display plane's own renderer while the planes show the
             // stream (`kms_scanout`): the gui's textures move to the renderer it draws with.
@@ -974,47 +1441,140 @@ impl App {
                 switch_overlay_target(gui_overlay, main_renderer, renderer, gui, overlay);
             // In a video-only frame on a PQ output the overlay's meshes write PQ themselves.
             gui.set_window_state(s.ui_state(renderer));
-            shortcuts_changed = draw_overlay(
-                gui,
-                window,
-                renderer,
-                s,
-                overlay,
-                &mut pads.pads(),
-                shortcuts,
-            );
+            if let Some(ref lent) = lent_pads {
+                shortcuts_changed = draw_overlay(
+                    gui,
+                    window,
+                    renderer,
+                    s,
+                    overlay,
+                    &mut lent.pads(),
+                    shortcuts,
+                );
+            } else {
+                shortcuts_changed =
+                    draw_overlay(gui, window, renderer, s, overlay, local_pads, shortcuts);
+            }
             gui.set_window_state(std::ptr::null_mut());
-            if screenshot {
+            // Complete screenshots and MCP frame captures ONLY from a readable composited video
+            // renderer (never from a KMS overlay-only software plane).
+            let readable_video =
+                can_readback_composited_frame(renderer == main_renderer, s.kms_overlay_engaged());
+            if readable_video && agent_capture {
+                let frame = sdl::capture_frame_rgba(renderer);
+                // Immediately disarm readback after a single frame so idle cost stays zero.
+                sdl::read_back_frames(renderer, false);
+                let geom = s.display_geometry(window);
+                if let Some(bridge) = mcp_bridge_opt.as_mut() {
+                    bridge.fulfill_captures(frame, geom);
+                }
+                agent_capture_done = true;
+            }
+            if readable_video && screenshot {
                 let stamp = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_millis());
-                let path = dir.join(format!("nightjar-stream-{stamp}.png"));
-                match sdl::screenshot(renderer, &path) {
-                    Ok(()) => {
-                        eprintln!("nightjar: screenshot {}", path.display());
-                        s.show_toast(trf("Saved to {}", &[&path.display()]));
-                    }
-                    Err(e) => eprintln!("nightjar: screenshot failed: {e}"),
+                let path = screenshot_dir.join(format!("nightjar-stream-{stamp}.png"));
+                // Only the pixels are copied here; the PNG encodes on a background thread and
+                // wakes the main loop via `waker` when the result lands.
+                let wake = waker.clone();
+                if let Err(e) = sdl::screenshot_async_with_waker(renderer, path, move || wake()) {
+                    eprintln!("nightjar: screenshot failed: {e}");
+                    s.show_toast(trf("Screenshot failed: {}", &[&e]));
                 }
+                screenshot_done = true;
             }
         });
+        if screenshot || agent_capture {
+            sdl::read_back_frames(main_renderer, false);
+        }
+        let kms_engaged_now = streaming.kms_overlay_engaged();
+        if agent_capture && !agent_capture_done {
+            if kms_engaged_now {
+                if let Some(bridge) = self.mcp_bridge.as_mut() {
+                    bridge.fail_pending_captures(
+                        nightjar_core::http::native_api::mcp_ipc::McpErrorCode::Unsupported,
+                        KMS_CAPTURE_UNSUPPORTED_MSG,
+                    );
+                }
+            } else if streaming.exit.is_some() || streaming.render_device_lost() {
+                if let Some(bridge) = self.mcp_bridge.as_mut() {
+                    bridge.fail_pending_captures(
+                        nightjar_core::http::native_api::mcp_ipc::McpErrorCode::NoSession,
+                        "streaming session ended",
+                    );
+                }
+            } else {
+                streaming.needs_redraw = true;
+            }
+        }
+        if screenshot && !screenshot_done {
+            if kms_engaged_now {
+                streaming.show_toast(tr(strings::en(
+                    "Screenshots are unavailable during direct KMS video scanout.",
+                )));
+            } else if streaming.exit.is_none() && !streaming.render_device_lost() {
+                self.screenshot_requested = true;
+                streaming.needs_redraw = true;
+            }
+        }
+        if let Some(report) = self.loop_times.observe(
+            [
+                turn_start,
+                before_events,
+                after_events,
+                before_present,
+                Instant::now(),
+            ],
+            request,
+            streaming.replaced_pictures(),
+        ) {
+            eprintln!("{report}");
+        }
         if released_textures {
             reset_launcher_textures(&mut self.hosts, &mut self.launcher, &self.gui.ctx);
         }
-        self.pads = pads.take_back();
+        if let Some(lent) = lent_pads {
+            self.pads = lent.take_back();
+        }
+        if self.overlay.pc_keyboard.take_closed_by_user() {
+            self.close_pc_keyboard(true);
+        }
+        if let Some(action) = self.overlay.pending_radial_action.take() {
+            self.apply_radial_pointer_action(action);
+        }
+        if std::mem::take(&mut self.overlay.screenshot_after_menu) {
+            self.screenshot_requested = true;
+            if let Some((s, _)) = self.streaming.as_mut() {
+                s.needs_redraw = true;
+            }
+        }
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
         // A shortcut saved or deleted in the stream menu lands in the same file as the settings' list.
         if shortcuts_changed && let Err(e) = self.store.save_shortcuts(&self.launcher.shortcuts) {
             streaming.show_toast(trf("Could not save shortcuts: {}", &[&e]));
         }
         if std::mem::take(&mut self.overlay.osc_layout_dirty) {
-            let dir = self.store.dir();
-            if let Ok(json) = serde_json::to_vec_pretty(&streaming.mobile.pad_layout_landscape) {
-                let _ = std::fs::write(dir.join("osc_layout_landscape.json"), json);
-            }
-            if let Ok(json) = serde_json::to_vec_pretty(&streaming.mobile.pad_layout_portrait) {
-                let _ = std::fs::write(dir.join("osc_layout_portrait.json"), json);
-            }
+            let pointer_dragging = self.gui.ctx.dragged_id().is_some();
+            self.overlay.disk_io.schedule_osc(
+                Instant::now(),
+                !self.overlay.osc_editor.active,
+                pointer_dragging,
+            );
         }
+        let pointer_dragging = self.gui.ctx.dragged_id().is_some();
+        self.overlay.disk_io.flush_ready(
+            Instant::now(),
+            pointer_dragging,
+            streaming.menu_visible,
+            self.overlay.osc_editor.active,
+            &self.launcher.settings,
+            &self.store,
+            streaming,
+            &self.waker,
+        );
         // No picture for 12 s after the start means the stream never came up.
         if streaming.facts.role != nightjar_core::http::AppRole::InputOnly
             && !streaming.has_picture()
@@ -1036,11 +1596,253 @@ impl App {
         }
     }
 
+    pub(crate) fn poll_mcp_bridge_idle(&mut self) {
+        let Some(bridge) = self.mcp_bridge.as_mut() else {
+            return;
+        };
+        let _ = bridge.sweep_watchdog();
+        let commands = bridge.drain_commands();
+        for queued in commands {
+            if queued.is_expired_or_cancelled() {
+                continue;
+            }
+            dispatch_idle_mcp_command(bridge, queued.cmd);
+        }
+        self.overlay.agent_hud = None;
+        self.overlay.agent_banner_rect = None;
+        let _ = self.overlay.reset_agent_banner_all();
+    }
+
+    fn poll_mcp_bridge_streaming(&mut self) {
+        let Some(bridge) = self.mcp_bridge.as_mut() else {
+            return;
+        };
+        let poll_start = Instant::now();
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        let window = self.window;
+
+        let panic_kill = streaming.take_panic_kill_triggered();
+        let pending_action = self.overlay.pending_agent_action.take();
+        let human_epoch = streaming.human_input_epoch();
+        let outcome = apply_mcp_bridge_controls(bridge, panic_kill, pending_action, human_epoch);
+        for held in outcome.releases {
+            streaming.release_agent_held(&held);
+        }
+        if outcome.raise_keys {
+            streaming.raise_all_keys();
+        }
+        if outcome.needs_redraw {
+            streaming.needs_redraw = true;
+        }
+        let swept = bridge.sweep_watchdog();
+        if !swept.is_empty() {
+            streaming.release_agent_held(&swept);
+            streaming.raise_all_keys();
+            streaming.needs_redraw = true;
+        }
+
+        let commands = bridge.drain_commands();
+        let idle_poll = commands.is_empty();
+        for queued in commands {
+            if queued.is_expired_or_cancelled() {
+                continue;
+            }
+            use mcp_bridge::{BridgeCommand, OutgoingResponse};
+            use nightjar_core::http::native_api::mcp_ipc::{
+                HeldRelease, McpErrorCode, McpIpcResponse, McpResult, MouseActionKind, MouseButton,
+            };
+            match queued.cmd {
+                BridgeCommand::ReleaseHeld(held) => {
+                    streaming.release_agent_held(&held);
+                    streaming.raise_all_keys();
+                    streaming.needs_redraw = true;
+                }
+                BridgeCommand::SessionStatus { id, reply } => {
+                    let geom = streaming.display_geometry(window);
+                    let status = bridge.build_session_status(
+                        true,
+                        "stream",
+                        Some(streaming.facts.app_name.clone()),
+                        geom,
+                        streaming.mcp_held_counts(),
+                    );
+                    let _ = reply.send(OutgoingResponse::plain(McpIpcResponse::ok(
+                        id,
+                        McpResult::SessionStatus(status),
+                    )));
+                }
+                BridgeCommand::CaptureFrame(cap) => {
+                    if !cap.is_expired_or_cancelled() {
+                        if streaming.kms_overlay_engaged() {
+                            let _ = cap.reply.send(OutgoingResponse::plain(McpIpcResponse::err(
+                                cap.id,
+                                McpErrorCode::Unsupported,
+                                KMS_CAPTURE_UNSUPPORTED_MSG,
+                            )));
+                            drop(cap);
+                        } else {
+                            bridge.queue_capture(cap);
+                            streaming.needs_redraw = true;
+                        }
+                    } else {
+                        drop(cap);
+                    }
+                }
+                BridgeCommand::MouseAction {
+                    id,
+                    expected_epoch,
+                    req,
+                    reply,
+                } => {
+                    let action_kind = req.kind;
+                    let btn = req.button.unwrap_or(MouseButton::Left);
+                    let resp = match bridge.check_action_epoch(expected_epoch) {
+                        Ok(()) => {
+                            let geom = streaming.display_geometry(window);
+                            match streaming.apply_agent_mouse(&req, &geom) {
+                                Ok(()) => McpIpcResponse::ok(id, McpResult::Ack { detail: None }),
+                                Err(e) => McpIpcResponse::err(id, McpErrorCode::Invalid, e),
+                            }
+                        }
+                        Err((code, msg)) => McpIpcResponse::err(id, code, msg),
+                    };
+                    let succeeded = resp.ok;
+                    if reply.send(OutgoingResponse::plain(resp)).is_err()
+                        && succeeded
+                        && action_kind == MouseActionKind::Down
+                    {
+                        // IPC waiter timed out right as Down dispatched: release immediately.
+                        streaming.release_agent_held(&HeldRelease {
+                            keys: Vec::new(),
+                            buttons: vec![btn],
+                        });
+                        streaming.raise_all_keys();
+                    }
+                }
+                BridgeCommand::KeyboardType {
+                    id,
+                    expected_epoch,
+                    text,
+                    reply,
+                } => {
+                    let resp = match bridge.check_action_epoch(expected_epoch) {
+                        Ok(()) => match streaming.apply_agent_text(&text) {
+                            Ok(()) => McpIpcResponse::ok(id, McpResult::Ack { detail: None }),
+                            Err(e) => McpIpcResponse::err(id, McpErrorCode::Internal, e),
+                        },
+                        Err((code, msg)) => McpIpcResponse::err(id, code, msg),
+                    };
+                    let _ = reply.send(OutgoingResponse::plain(resp));
+                }
+                BridgeCommand::KeyboardHotkey {
+                    id,
+                    expected_epoch,
+                    keys,
+                    reply,
+                } => {
+                    let panic_hotkey = bridge.panic_hotkey();
+                    let resp = match bridge.check_action_epoch(expected_epoch) {
+                        Ok(()) => match streaming.apply_agent_hotkey(&keys, Some(&panic_hotkey)) {
+                            Ok(()) => McpIpcResponse::ok(id, McpResult::Ack { detail: None }),
+                            Err(e) => McpIpcResponse::err(id, McpErrorCode::Invalid, e),
+                        },
+                        Err((code, msg)) => McpIpcResponse::err(id, code, msg),
+                    };
+                    let _ = reply.send(OutgoingResponse::plain(resp));
+                }
+                BridgeCommand::ClipboardGet {
+                    id,
+                    expected_epoch,
+                    reply,
+                } => match bridge.check_action_epoch(expected_epoch) {
+                    Ok(()) => {
+                        streaming.spawn_agent_clipboard_get(move |res| {
+                            let resp = match res {
+                                Ok(text) => McpIpcResponse::ok(id, McpResult::Clipboard { text }),
+                                Err((code, msg)) => McpIpcResponse::err(id, code, msg),
+                            };
+                            let _ = reply.send(OutgoingResponse::plain(resp));
+                        });
+                    }
+                    Err((code, msg)) => {
+                        let _ =
+                            reply.send(OutgoingResponse::plain(McpIpcResponse::err(id, code, msg)));
+                    }
+                },
+                BridgeCommand::ClipboardSet {
+                    id,
+                    expected_epoch,
+                    text,
+                    reply,
+                } => match bridge.check_action_epoch(expected_epoch) {
+                    Ok(()) => {
+                        streaming.spawn_agent_clipboard_set(text, move |res| {
+                            let resp = match res {
+                                Ok(()) => McpIpcResponse::ok(id, McpResult::Ack { detail: None }),
+                                Err((code, msg)) => McpIpcResponse::err(id, code, msg),
+                            };
+                            let _ = reply.send(OutgoingResponse::plain(resp));
+                        });
+                    }
+                    Err((code, msg)) => {
+                        let _ =
+                            reply.send(OutgoingResponse::plain(McpIpcResponse::err(id, code, msg)));
+                    }
+                },
+                BridgeCommand::DevTelemetry { id, reply } => {
+                    let snap = streaming.mcp_telemetry(bridge.idle_overhead_us());
+                    let _ = reply.send(OutgoingResponse::plain(
+                        mcp_bridge::McpBridge::ok_telemetry(id, snap),
+                    ));
+                }
+                BridgeCommand::DevWatchdogs { id, reply } => {
+                    let report = bridge.build_watchdog_report(streaming.mcp_held_counts());
+                    let _ = reply.send(OutgoingResponse::plain(McpIpcResponse::ok(
+                        id,
+                        McpResult::DevWatchdogs(report),
+                    )));
+                }
+            }
+        }
+
+        let snap = bridge.hud_snapshot();
+        let prev = self.overlay.agent_hud.as_ref();
+        let hud_changed = prev.is_none_or(|p| {
+            p.active != snap.active
+                || p.paused != snap.paused
+                || p.state != snap.state
+                || (p.cooldown_remaining_ms / 100) != (snap.cooldown_remaining_ms / 100)
+                || p.recent_actions.len() != snap.recent_actions.len()
+                || p.recent_actions.last().map(|a| (a.timestamp_ms, a.outcome))
+                    != snap
+                        .recent_actions
+                        .last()
+                        .map(|a| (a.timestamp_ms, a.outcome))
+        });
+        if hud_changed {
+            streaming.needs_redraw = true;
+        }
+        self.overlay.agent_hud = Some(snap);
+        streaming.set_agent_banner_capture_release(
+            window,
+            agent_banner_requires_capture_release(
+                self.overlay.agent_hud.as_ref(),
+                streaming.is_absolute(),
+            ),
+            self.overlay.agent_banner_requires_local_pointer(),
+        );
+        if idle_poll {
+            bridge.set_idle_overhead_us(poll_start.elapsed().as_micros().min(u64::MAX as u128) as u64);
+        }
+    }
+
     pub(super) fn dispatch_stream_event(&mut self, event: &SDL_Event) {
         // The stream ends on it (`render_device_ended`); the launcher then makes the renderer again.
         // SAFETY: reading the event type.
         self.note_render_device(SDL_EventType(unsafe { event.r#type }));
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.take_pairing_url(event) {
             return;
         }
@@ -1064,6 +1866,18 @@ impl App {
             self.stick_nav.remove_pad(pad_id);
             self.trigger_nav.remove_pad(pad_id);
             self.nav_repeat.remove_pad(pad_id);
+            if self
+                .overlay
+                .pending_radial_start_tap
+                .is_some_and(|(w, _)| w.0 == pad_id)
+            {
+                self.flush_pending_radial_start_tap();
+            }
+            if self.overlay.radial_wheel.is_owner(pad_id)
+                && self.overlay.radial_wheel.dismiss(false)
+            {
+                self.sync_radial_overlay_isolation();
+            }
         }
         if matches!(
             kind,
@@ -1120,7 +1934,7 @@ impl App {
             || self
                 .streaming
                 .as_ref()
-                .is_some_and(|(s, _)| s.device_removed())
+                .is_some_and(|(s, _)| s.render_device_lost())
         {
             if crate::render_device::is_exit_event(kind)
                 && let Some((s, _)) = self.streaming.as_mut()
@@ -1129,24 +1943,142 @@ impl App {
             }
             return;
         }
-        let Some((streaming, _)) = self.streaming.as_mut() else {
+        if self.streaming.is_none() {
             return;
-        };
+        }
+        if matches!(
+            kind,
+            SDL_EVENT_WINDOW_RESIZED
+                | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+                | SDL_EVENT_WINDOW_DISPLAY_CHANGED
+                | SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED
+                | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
+                | SDL_EVENT_DISPLAY_ADDED
+                | SDL_EVENT_DISPLAY_REMOVED
+                | SDL_EVENT_WINDOW_HDR_STATE_CHANGED
+        ) {
+            self.overlay.zoom_dirty = true;
+            self.overlay.cached_display = None;
+        }
+        // iPhone Duo's own headroom updates leave the display as it was (`startup::follow_headroom`).
+        #[cfg(target_os = "ios")]
+        // SAFETY: the window member is read for a window event only.
+        let headroom_only = kind == SDL_EVENT_WINDOW_HDR_STATE_CHANGED
+            && unsafe { event.window.data2 } == startup::HEADROOM_ONLY;
+        #[cfg(not(target_os = "ios"))]
+        let headroom_only = false;
         if matches!(
             kind,
             SDL_EVENT_WINDOW_HDR_STATE_CHANGED
                 | SDL_EVENT_WINDOW_DISPLAY_CHANGED
                 | SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED
-        ) {
+        ) && !headroom_only
+            && let Some((streaming, _)) = self.streaming.as_mut()
+        {
             streaming.display_changed(self.renderer);
+        }
+        // iPhone Duo: opening or closing the phone moves the app between its outer and inner
+        // screens, which UIKit reports as a resize of the window, not a display change. The
+        // stream then follows the new screen as it follows a display change: its size, rate,
+        // HDR headroom and display link (`startup::ios_phone_panel`).
+        #[cfg(target_os = "ios")]
+        if matches!(
+            kind,
+            SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+        ) && let Some(size) = startup::ios_phone_panel(self.window)
+            && self
+                .streaming
+                .as_mut()
+                .is_some_and(|(streaming, _)| streaming.panel_resized(size))
+        {
+            // Settings shows the screen's size once the stream ends.
+            self.launcher.display = stream_display_of(self.window);
+            if let Some((streaming, _)) = self.streaming.as_mut() {
+                streaming.display_changed(self.renderer);
+                // The fingers were on the other screen, and the orb lay in another place: both start over.
+                streaming.forget_fingers(&self.pads);
+            }
+            self.gui.clear_touch_state();
+            self.overlay.floating_orb_finger = None;
+            self.overlay.floating_orb.last_rect = None;
+            if self.overlay.floating_orb.reset_interaction() {
+                self.gui.pointer_gone();
+            }
         }
         if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
             self.gui.clear_touch_state();
+            self.stick_nav.clear();
+            self.trigger_nav.clear();
+            self.nav_repeat.clear();
+            self.cancel_sc26_stream_pointer_buttons();
+            if self.overlay.radial_wheel.dismiss(true) {
+                self.sync_radial_overlay_isolation();
+            }
         }
-        if streaming.menu_visible && self.dispatch_stream_menu(event, kind, key_action, repeat) {
+        if kind == SDL_EVENT_MOUSE_MOTION {
+            // Consume SDL motion echoes generated by our own SC26 `SDL_WarpMouseInWindow` calls
+            // using the same shared guard as `DirectMotion`'s event filter — catching echoes even
+            // when `NIGHTJAR_DIRECT_MOTION=0` disables the filter (`nightjar#418`).
+            if self
+                .streaming
+                .as_ref()
+                .is_some_and(|(streaming, _)| streaming.consume_sc26_warp_echo(event))
+            {
+                return;
+            }
+            if self
+                .streaming
+                .as_ref()
+                .is_some_and(|(streaming, _)| !streaming.is_captured_relative())
+            {
+                // SAFETY: `kind == SDL_EVENT_MOUSE_MOTION` guarantees `event.motion` is active.
+                let m = unsafe { event.motion };
+                if !matches!(m.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID) {
+                    self.pads.sync_sc26_menu_cursor(m.x, m.y);
+                }
+            }
+        }
+        if kind == SDL_EVENT_KEY_DOWN
+            && !repeat
+            // SAFETY: `kind == SDL_EVENT_KEY_DOWN` guarantees `event.key` is active.
+            && unsafe {
+                stream::direct_motion::is_panic_kill_chord(
+                    event.key.scancode,
+                    event.key.r#mod,
+                    true,
+                )
+            }
+        {
+            if let Some((streaming, _)) = self.streaming.as_mut() {
+                streaming.trigger_panic_kill();
+                if let Some(bridge) = self.mcp_bridge.as_ref() {
+                    let held = bridge.trigger_panic_kill_switch();
+                    streaming.release_agent_held(&held);
+                }
+            }
             return;
         }
-        if (self.overlay.osc_editor.active || self.overlay.pc_keyboard.visible)
+        if self
+            .streaming
+            .as_ref()
+            .is_some_and(|(streaming, _)| streaming.menu_visible)
+            && self.dispatch_stream_menu(event, kind, key_action, repeat)
+        {
+            return;
+        }
+        if key_action == Some(Action::PcKeyboard) && !repeat {
+            self.toggle_pc_keyboard();
+            return;
+        }
+        if self.overlay.pc_keyboard.visible
+            && self.dispatch_pc_keyboard_event(event, kind, key_action, repeat)
+        {
+            return;
+        }
+        if self.dispatch_radial_wheel_event(event, kind, repeat) {
+            return;
+        }
+        if self.overlay.osc_editor.active
             && !matches!(
                 kind,
                 SDL_EVENT_QUIT
@@ -1171,6 +2103,35 @@ impl App {
         let Some((streaming, _)) = self.streaming.as_mut() else {
             return;
         };
+        // Interactive MCP AI agent safety/approval/killed banner: hit-test `agent_banner_rect`
+        // across mouse, direct touch, and native stylus/pen events (plus synthetic touch/pen
+        // mouse duplicates) BEFORE the floating orb, privacy/launch curtain, or stream forwarding
+        // so banner interactions (Approve session, Deny, Pause, Take over, Reset, Actions) NEVER
+        // leak to the remote PC or prematurely bump `human_input_epoch`.
+        let direct_touch = matches!(
+            kind,
+            SDL_EVENT_FINGER_DOWN
+                | SDL_EVENT_FINGER_MOTION
+                | SDL_EVENT_FINGER_UP
+                | SDL_EVENT_FINGER_CANCELED
+        ) && unsafe {
+            // SAFETY: union member matches the touch finger event checked above.
+            SDL_GetTouchDeviceType(event.tfinger.touchID) == SDL_TOUCH_DEVICE_DIRECT
+        };
+        let scale = Scale::of(self.window);
+        let banner_consumed = route_stream_event_to_agent_banner(
+            &mut self.overlay,
+            &mut self.gui,
+            event,
+            scale,
+            streaming.is_captured_relative(),
+            direct_touch,
+            &mut streaming.needs_redraw,
+        );
+        streaming.set_agent_banner_pointer_active(self.overlay.agent_banner_any_pointer_active());
+        if banner_consumed {
+            return;
+        }
         // Optional draggable floating ruby Control Center orb: when visible and targeted by the
         // mouse or touch (or mid-drag), route events to egui without leaking stray clicks to the PC.
         let orb_visible = !self.overlay.osc_editor.active
@@ -1207,7 +2168,8 @@ impl App {
             // SAFETY: union member matches the touch finger event checked above.
             let f = unsafe { event.tfinger };
             // SAFETY: querying SDL touch device type on the main thread.
-            let direct_touch = unsafe { SDL_GetTouchDeviceType(f.touchID) == SDL_TOUCH_DEVICE_DIRECT };
+            let direct_touch =
+                unsafe { SDL_GetTouchDeviceType(f.touchID) == SDL_TOUCH_DEVICE_DIRECT };
             let orb_owns_finger = match kind {
                 SDL_EVENT_FINGER_DOWN => direct_touch && self.overlay.floating_orb_finger.is_none(),
                 _ => direct_touch && self.overlay.floating_orb_finger == Some(f.fingerID),
@@ -1225,18 +2187,14 @@ impl App {
                 let p = scale.point(f.x * scale.size.x, f.y * scale.size.y);
                 let pos = egui::Pos2::new(p.x / zoom, p.y / zoom);
                 let orb_event = match kind {
-                    SDL_EVENT_FINGER_DOWN => ui::stream_hud::OrbMouseEvent::ButtonDown {
-                        pos,
-                        primary: true,
-                    },
+                    SDL_EVENT_FINGER_DOWN => {
+                        ui::stream_hud::OrbMouseEvent::ButtonDown { pos, primary: true }
+                    }
                     SDL_EVENT_FINGER_MOTION => ui::stream_hud::OrbMouseEvent::Motion {
                         pos,
                         buttons_down: true,
                     },
-                    _ => ui::stream_hud::OrbMouseEvent::ButtonUp {
-                        pos,
-                        primary: true,
-                    },
+                    _ => ui::stream_hud::OrbMouseEvent::ButtonUp { pos, primary: true },
                 };
                 match self.overlay.floating_orb.route_mouse_event(orb_event) {
                     ui::stream_hud::OrbPointerRouting::ConsumeInOrb => {
@@ -1351,13 +2309,1779 @@ impl App {
             self.gui.handle(event, Scale::of(self.window));
             streaming.needs_redraw = true;
         }
-        streaming.handle(event, self.window, self.renderer, &mut self.pads);
+        let stream_event = self.overlay.mask_forwarded_pen_event(event);
+        streaming.handle(&stream_event, self.window, self.renderer, &mut self.pads);
         // What opened the Control Center (or acts on the Launch Curtain) names its hints from its first frame on.
         if (streaming.menu_visible || streaming.curtain_down())
             && let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id))
             && (pad_allowed || !matches!(source, input_source::InputSource::Pad(_)))
         {
             self.overlay.input = source;
+        }
+    }
+
+    fn send_pc_keyboard_events(streaming: &mut Streaming, events: &[ui::pc_keyboard::PcKeyEvent]) {
+        if events.is_empty() {
+            return;
+        }
+        let keys: Vec<(u16, bool, u8, u8)> = events
+            .iter()
+            .map(|ev| (ev.vk, ev.down, ev.modifiers, ev.flags))
+            .collect();
+        streaming.send_pc_keys(&keys);
+    }
+
+    fn open_pc_keyboard(&mut self, auto: bool) {
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        if streaming.mic_only()
+            || streaming.facts.role == nightjar_core::http::AppRole::RemoteMonitor
+        {
+            return;
+        }
+        streaming.release_virtual_pad(&self.pads);
+        streaming.mobile.osc_was_active = false;
+        streaming.raise_all_keys();
+        streaming.session.input(|q| self.pads.release(q));
+        streaming.pause_deck_imu(&mut self.pads);
+        streaming.set_virtual_keyboard_open(self.window, true);
+        self.overlay.pc_keyboard.open(auto);
+        self.stick_nav.clear();
+        self.nav_repeat.clear();
+        streaming.needs_redraw = true;
+    }
+
+    fn close_pc_keyboard(&mut self, manual: bool) {
+        let mut released = Vec::new();
+        self.overlay.pc_keyboard.close(&mut released);
+        self.stick_nav.clear();
+        self.nav_repeat.clear();
+        self.cancel_sc26_stream_pointer_buttons();
+        if let Some((streaming, _)) = self.streaming.as_mut() {
+            Self::send_pc_keyboard_events(streaming, &released);
+            if manual {
+                streaming.dismiss_text_field();
+            }
+            streaming.set_virtual_keyboard_open(self.window, false);
+            streaming.needs_redraw = true;
+        }
+    }
+
+    fn toggle_pc_keyboard(&mut self) {
+        if self.overlay.pc_keyboard.visible {
+            self.close_pc_keyboard(true);
+        } else {
+            self.open_pc_keyboard(false);
+        }
+    }
+
+    fn radial_wheel_enabled(&self) -> bool {
+        let Some((streaming, _)) = self.streaming.as_ref() else {
+            return false;
+        };
+        self.stream_local_controllers_allowed()
+            && !streaming.menu_visible
+            && !streaming.curtain_down()
+            && !self.overlay.pc_keyboard.visible
+            && !streaming.mic_only()
+            && streaming.facts.role != nightjar_core::http::AppRole::RemoteMonitor
+            && streaming.settings.gamepad_radial_wheel
+    }
+
+    fn flush_pending_radial_start_tap(&mut self) {
+        let Some((which, _)) = self.overlay.pending_radial_start_tap.take() else {
+            return;
+        };
+        let up_ev = Self::synthetic_start_event(which, false);
+        if let Some((streaming, _)) = self.streaming.as_mut() {
+            streaming.handle(&up_ev, self.window, self.renderer, &mut self.pads);
+        }
+    }
+
+    fn flush_due_radial_start_tap(&mut self, now: Instant) {
+        if self
+            .overlay
+            .pending_radial_start_tap
+            .is_some_and(|(_, at)| now >= at)
+        {
+            self.flush_pending_radial_start_tap();
+        }
+    }
+
+    /// Applies full local-overlay capture/isolation whenever the Radial Wheel or its 2-second
+    /// Disconnect countdown enters or leaves visibility: releases held keys/mouse buttons/pads
+    /// and pauses Steam Deck IMU + DirectMotion + SC26 HID forwarding on entry, and restores
+    /// pre-overlay capture cleanly on exit.
+    fn sync_radial_overlay_isolation(&mut self) {
+        let visible = self.overlay.radial_wheel.is_overlay_visible();
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        if streaming.is_radial_wheel_open() == visible {
+            return;
+        }
+        if visible {
+            self.pads.stop_rumble();
+            streaming.raise_all_keys();
+            streaming.session.input(|q| self.pads.release(q));
+            streaming.pause_deck_imu(&mut self.pads);
+            streaming.set_radial_wheel_open(self.window, true);
+        } else {
+            streaming.set_radial_wheel_open(self.window, false);
+        }
+        streaming.needs_redraw = true;
+    }
+
+    fn synthetic_start_event(which: SDL_JoystickID, down: bool) -> SDL_Event {
+        SDL_Event {
+            gbutton: SDL_GamepadButtonEvent {
+                r#type: if down {
+                    SDL_EVENT_GAMEPAD_BUTTON_DOWN
+                } else {
+                    SDL_EVENT_GAMEPAD_BUTTON_UP
+                },
+                which,
+                button: SDL_GAMEPAD_BUTTON_START.0 as u8,
+                down,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn pad_brand_style(&self, pad_id: SDL_JoystickID) -> nightjar_policy::input_glyphs::Style {
+        match self.pads.real_pad_type(pad_id) {
+            Some(SDL_GAMEPAD_TYPE_PS3 | SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5) => {
+                nightjar_policy::input_glyphs::Style::PlayStation
+            }
+            Some(
+                SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO
+                | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT
+                | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT
+                | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR,
+            ) => nightjar_policy::input_glyphs::Style::Nintendo,
+            _ => nightjar_policy::input_glyphs::Style::Xbox,
+        }
+    }
+
+    fn dispatch_radial_wheel_event(
+        &mut self,
+        event: &SDL_Event,
+        kind: SDL_EventType,
+        repeat: bool,
+    ) -> bool {
+        use nightjar_policy::radial_wheel::{Phase, StartDownAction, StartUpAction};
+
+        let enabled = self.radial_wheel_enabled();
+        let overlay_visible = self.overlay.radial_wheel.is_overlay_visible();
+        let phase = self.overlay.radial_wheel.phase();
+
+        // While the wheel or 2-second disconnect countdown is visible, Escape cancels and keyboard /
+        // pointer / touch / pen events stay strictly local so nothing leaks to the remote game.
+        if overlay_visible {
+            if kind == SDL_EVENT_KEY_DOWN && !repeat {
+                // SAFETY: `kind == SDL_EVENT_KEY_DOWN` guarantees `event.key` is active.
+                if unsafe { event.key.scancode } == SDL_SCANCODE_ESCAPE
+                    && self.overlay.radial_wheel.on_cancel_button()
+                {
+                    self.sync_radial_overlay_isolation();
+                    return true;
+                }
+            }
+            if matches!(
+                kind,
+                SDL_EVENT_KEY_DOWN | SDL_EVENT_KEY_UP | SDL_EVENT_TEXT_INPUT
+            ) {
+                return true;
+            }
+            if matches!(
+                kind,
+                SDL_EVENT_MOUSE_MOTION
+                    | SDL_EVENT_MOUSE_BUTTON_DOWN
+                    | SDL_EVENT_MOUSE_BUTTON_UP
+                    | SDL_EVENT_MOUSE_WHEEL
+                    | SDL_EVENT_FINGER_DOWN
+                    | SDL_EVENT_FINGER_MOTION
+                    | SDL_EVENT_FINGER_UP
+                    | SDL_EVENT_FINGER_CANCELED
+                    | SDL_EVENT_PEN_DOWN
+                    | SDL_EVENT_PEN_UP
+                    | SDL_EVENT_PEN_MOTION
+                    | SDL_EVENT_PEN_AXIS
+                    | SDL_EVENT_PEN_BUTTON_DOWN
+                    | SDL_EVENT_PEN_BUTTON_UP
+            ) {
+                self.gui.handle(event, Scale::of(self.window));
+                if let Some((s, _)) = self.streaming.as_mut() {
+                    s.needs_redraw = true;
+                }
+                return true;
+            }
+        }
+
+        match kind {
+            SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP => {
+                // SAFETY: union member matches `SDL_EVENT_GAMEPAD_BUTTON_*`.
+                let gb = unsafe { event.gbutton };
+                let button = SDL_GamepadButton(i32::from(gb.button));
+                let pad_id = gb.which.0;
+                let down = kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN;
+
+                if button == SDL_GAMEPAD_BUTTON_START {
+                    let now_ms = self.overlay.radial_now_ms();
+                    if down {
+                        // Flush any earlier deferred Start tap release before a new Start press.
+                        self.flush_pending_radial_start_tap();
+                        // If another non-Start button is already held on this controller (e.g.
+                        // Select+Start or Select+LB+RB+Start chords), pass Start straight through.
+                        let other_held = phase == Phase::Idle
+                            && self
+                                .pads
+                                .has_other_button_held(gb.which, SDL_GAMEPAD_BUTTON_START);
+                        let allow_hold = radial_allow_start_hold(enabled, phase, other_held);
+                        match self
+                            .overlay
+                            .radial_wheel
+                            .on_start_down(allow_hold, pad_id, false, now_ms)
+                        {
+                            StartDownAction::Pass => return false,
+                            StartDownAction::HoldStart => {
+                                let style = self.pad_brand_style(gb.which);
+                                self.overlay.radial_wheel_pad_style = Some(style);
+                                self.overlay.input = input_source::InputSource::Pad(
+                                    nightjar_desktop_ui::glyphs::Style(style),
+                                );
+                                return true;
+                            }
+                            StartDownAction::CancelCountdown => {
+                                self.sync_radial_overlay_isolation();
+                                return true;
+                            }
+                            StartDownAction::Swallow => return true,
+                        }
+                    } else {
+                        match self.overlay.radial_wheel.on_start_up(pad_id, now_ms) {
+                            StartUpAction::Pass => return false,
+                            StartUpAction::Tap => {
+                                // Send synthetic Start down immediately and defer Start release by
+                                // ~55 ms so games polling at 30-60 Hz reliably observe the tap.
+                                self.flush_pending_radial_start_tap();
+                                let down_ev = Self::synthetic_start_event(gb.which, true);
+                                if let Some((streaming, _)) = self.streaming.as_mut() {
+                                    streaming.handle(
+                                        &down_ev,
+                                        self.window,
+                                        self.renderer,
+                                        &mut self.pads,
+                                    );
+                                }
+                                self.overlay.pending_radial_start_tap =
+                                    Some((gb.which, Instant::now() + RADIAL_START_TAP_HOLD));
+                                return true;
+                            }
+                            StartUpAction::Commit(sector) => {
+                                self.execute_radial_sector(sector);
+                                self.sync_radial_overlay_isolation();
+                                return true;
+                            }
+                            StartUpAction::StartDisconnectCountdown
+                            | StartUpAction::Cancel
+                            | StartUpAction::Swallow => {
+                                self.sync_radial_overlay_isolation();
+                                return true;
+                            }
+                        }
+                    }
+                }
+
+                // Another button pressed while Start is in `HoldPending`: cancel the hold and
+                // replay Start down ahead of this button so Start+Select / Start+Select+LB+RB
+                // chords still trigger immediately.
+                if down && phase == Phase::HoldPending && self.overlay.radial_wheel.on_chord(pad_id)
+                {
+                    let down_ev = Self::synthetic_start_event(gb.which, true);
+                    if let Some((streaming, _)) = self.streaming.as_mut() {
+                        streaming.handle(&down_ev, self.window, self.renderer, &mut self.pads);
+                    }
+                    return false;
+                }
+
+                if phase == Phase::WheelOpen {
+                    // Enforce single-owner gate: only the controller that opened the wheel may
+                    // steer selection or cancel it; non-owner buttons are swallowed while open.
+                    if self.overlay.radial_wheel.is_owner(pad_id) {
+                        if let Some((up, d, l, r)) = radial_dpad_flags(button) {
+                            if self.overlay.radial_wheel.update_dpad_key(up, d, l, r, down)
+                                && let Some((s, _)) = self.streaming.as_mut()
+                            {
+                                s.needs_redraw = true;
+                            }
+                            return true;
+                        }
+                        if down && radial_is_cancel_button(button, self.pads.swap_face_buttons) {
+                            if self.overlay.radial_wheel.on_cancel_button() {
+                                self.sync_radial_overlay_isolation();
+                            }
+                            return true;
+                        }
+                    }
+                    return true;
+                }
+
+                if phase == Phase::DisconnectCountdown {
+                    if down
+                        && radial_is_cancel_button(button, self.pads.swap_face_buttons)
+                        && self.overlay.radial_wheel.on_cancel_button()
+                    {
+                        self.sync_radial_overlay_isolation();
+                    }
+                    return true;
+                }
+                false
+            }
+            SDL_EVENT_GAMEPAD_AXIS_MOTION if overlay_visible => {
+                if phase == Phase::WheelOpen {
+                    // SAFETY: union member matches `SDL_EVENT_GAMEPAD_AXIS_MOTION`.
+                    let axis = unsafe { event.gaxis };
+                    if self.overlay.radial_wheel.is_owner(axis.which.0) {
+                        let (lx, ly, rx, ry) = unsafe {
+                            let pad = SDL_GetGamepadFromID(axis.which);
+                            if pad.is_null() {
+                                (0.0, 0.0, 0.0, 0.0)
+                            } else {
+                                let norm = |a| {
+                                    (f32::from(SDL_GetGamepadAxis(pad, a)) / 32767.0)
+                                        .clamp(-1.0, 1.0)
+                                };
+                                (
+                                    norm(SDL_GAMEPAD_AXIS_LEFTX),
+                                    norm(SDL_GAMEPAD_AXIS_LEFTY),
+                                    norm(SDL_GAMEPAD_AXIS_RIGHTX),
+                                    norm(SDL_GAMEPAD_AXIS_RIGHTY),
+                                )
+                            }
+                        };
+                        let (sx, sy) = if lx.hypot(ly) >= rx.hypot(ry) {
+                            (lx, ly)
+                        } else {
+                            (rx, ry)
+                        };
+                        if self.overlay.radial_wheel.update_stick(sx, sy)
+                            && let Some((s, _)) = self.streaming.as_mut()
+                        {
+                            s.needs_redraw = true;
+                        }
+                    }
+                }
+                true
+            }
+            SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN
+            | SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION
+            | SDL_EVENT_GAMEPAD_TOUCHPAD_UP
+            | SDL_EVENT_GAMEPAD_SENSOR_UPDATE
+                if overlay_visible =>
+            {
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn apply_radial_pointer_action(&mut self, action: ui::radial_wheel::Action) {
+        use nightjar_policy::radial_wheel::StartUpAction;
+        match action {
+            ui::radial_wheel::Action::None => {}
+            ui::radial_wheel::Action::Hover(sector) => {
+                if self.overlay.radial_wheel.set_selected_sector(sector)
+                    && let Some((s, _)) = self.streaming.as_mut()
+                {
+                    s.needs_redraw = true;
+                }
+            }
+            ui::radial_wheel::Action::Select(sector) => {
+                let now_ms = self.overlay.radial_now_ms();
+                match self
+                    .overlay
+                    .radial_wheel
+                    .select_sector_directly(sector, now_ms)
+                {
+                    StartUpAction::Commit(picked) => {
+                        self.execute_radial_sector(picked);
+                        self.sync_radial_overlay_isolation();
+                    }
+                    StartUpAction::StartDisconnectCountdown
+                    | StartUpAction::Cancel
+                    | StartUpAction::Swallow => {
+                        self.sync_radial_overlay_isolation();
+                    }
+                    StartUpAction::Pass | StartUpAction::Tap => {}
+                }
+            }
+            ui::radial_wheel::Action::Cancel => {
+                if self.overlay.radial_wheel.on_cancel_button() {
+                    self.sync_radial_overlay_isolation();
+                }
+            }
+        }
+    }
+
+    fn execute_radial_sector(&mut self, sector: nightjar_policy::radial_wheel::Sector) {
+        use nightjar_policy::radial_wheel::Sector;
+        match sector {
+            Sector::ControlCenter => {
+                if let Some((streaming, _)) = self.streaming.as_mut()
+                    && !streaming.menu_visible
+                {
+                    streaming.toggle_menu(self.window, &mut self.pads);
+                }
+            }
+            Sector::ControllerMouse => {
+                if let Some((streaming, _)) = self.streaming.as_mut() {
+                    streaming.toggle_controller_mouse(&mut self.pads);
+                }
+            }
+            Sector::VirtualKeyboard => {
+                self.toggle_pc_keyboard();
+            }
+            Sector::StatsOverlay => {
+                if let Some((streaming, _)) = self.streaming.as_mut() {
+                    streaming.overlay_visible = !streaming.overlay_visible;
+                    streaming.needs_redraw = true;
+                }
+            }
+            Sector::Screenshot => {
+                // Capture runs on the next clean video frame after the radial wheel closes.
+                self.overlay.screenshot_after_menu = true;
+                if let Some((streaming, _)) = self.streaming.as_mut() {
+                    streaming.needs_redraw = true;
+                }
+            }
+            Sector::SaveClip => {
+                if let Some((streaming, _)) = self.streaming.as_mut() {
+                    if let Some(entries) = streaming.dvr_menu() {
+                        if entries[0].enabled {
+                            streaming.dvr_request(rubylight_protocol::stream_dvr::Op::SaveClip);
+                        } else if !entries[0].detail.is_empty() {
+                            streaming.show_toast(entries[0].detail.clone());
+                        }
+                    } else {
+                        streaming.show_toast(tr(strings::en(
+                            "Instant Replay is not available on this PC.",
+                        )));
+                    }
+                }
+            }
+            Sector::MicMute => {
+                if let Some((streaming, _)) = self.streaming.as_mut() {
+                    if streaming.microphone_available() {
+                        let muted = !streaming.microphone_muted;
+                        streaming.mute_microphone(muted, &mut self.pads);
+                        streaming.show_toast(tr(if muted {
+                            strings::en("Microphone muted")
+                        } else {
+                            strings::en("Microphone unmuted")
+                        }));
+                    } else {
+                        streaming.show_toast(tr(strings::en(
+                            "Microphone is not active in this stream.",
+                        )));
+                    }
+                }
+            }
+            Sector::Disconnect => {
+                let now_ms = self.overlay.radial_now_ms();
+                self.overlay.radial_wheel.start_disconnect_countdown(now_ms);
+                if let Some((streaming, _)) = self.streaming.as_mut() {
+                    streaming.needs_redraw = true;
+                }
+            }
+        }
+    }
+
+    fn dispatch_pc_keyboard_event(
+        &mut self,
+        event: &SDL_Event,
+        kind: SDL_EventType,
+        key_action: Option<Action>,
+        repeat: bool,
+    ) -> bool {
+        if matches!(
+            kind,
+            SDL_EVENT_QUIT
+                | SDL_EVENT_WINDOW_CLOSE_REQUESTED
+                | SDL_EVENT_WINDOW_FOCUS_LOST
+                | SDL_EVENT_WINDOW_FOCUS_GAINED
+                | SDL_EVENT_GAMEPAD_ADDED
+                | SDL_EVENT_GAMEPAD_REMOVED
+                | SDL_EVENT_AUDIO_DEVICE_ADDED
+                | SDL_EVENT_AUDIO_DEVICE_REMOVED
+                | SDL_EVENT_RENDER_DEVICE_RESET
+                | SDL_EVENT_RENDER_DEVICE_LOST
+        ) {
+            return false;
+        }
+        if key_action == Some(Action::StreamControls) && !repeat {
+            let mut released = Vec::new();
+            self.overlay.pc_keyboard.release_modifiers(&mut released);
+            if let Some((streaming, _)) = self.streaming.as_mut() {
+                Self::send_pc_keyboard_events(streaming, &released);
+                streaming.toggle_menu(self.window, &mut self.pads);
+            }
+            return true;
+        }
+        if key_action == Some(Action::Disconnect) && !repeat {
+            let mut released = Vec::new();
+            self.overlay.pc_keyboard.close(&mut released);
+            if let Some((streaming, _)) = self.streaming.as_mut() {
+                Self::send_pc_keyboard_events(streaming, &released);
+                streaming.exit = Some(Exit::User);
+            }
+            return true;
+        }
+        if kind == SDL_EVENT_KEY_DOWN {
+            // SAFETY: `kind == SDL_EVENT_KEY_DOWN` guarantees `event.key` is active.
+            let scancode = unsafe { event.key.scancode };
+            match pc_keyboard_keydown_decision(
+                self.overlay.pc_keyboard.auto_opened,
+                scancode,
+                repeat,
+            ) {
+                PcKeyboardKeyDownDecision::DismissAutoAndForwardToStream => {
+                    self.close_pc_keyboard(true);
+                    return false;
+                }
+                PcKeyboardKeyDownDecision::CloseManuallyAndConsume => {
+                    self.close_pc_keyboard(true);
+                    return true;
+                }
+                PcKeyboardKeyDownDecision::ConsumeInKeyboard => {}
+            }
+        }
+        if matches!(
+            kind,
+            SDL_EVENT_GAMEPAD_BUTTON_DOWN
+                | SDL_EVENT_GAMEPAD_BUTTON_UP
+                | SDL_EVENT_GAMEPAD_AXIS_MOTION
+                | SDL_EVENT_GAMEPAD_TOUCHPAD_DOWN
+                | SDL_EVENT_GAMEPAD_TOUCHPAD_MOTION
+                | SDL_EVENT_GAMEPAD_TOUCHPAD_UP
+                | SDL_EVENT_GAMEPAD_SENSOR_UPDATE
+                | SDL_EVENT_SENSOR_UPDATE
+                | SDL_EVENT_GAMEPAD_UPDATE_COMPLETE
+                | SDL_EVENT_GAMEPAD_REMAPPED
+                | SDL_EVENT_GAMEPAD_STEAM_HANDLE_UPDATED
+                | SDL_EVENT_JOYSTICK_AXIS_MOTION
+                | SDL_EVENT_JOYSTICK_BALL_MOTION
+                | SDL_EVENT_JOYSTICK_HAT_MOTION
+                | SDL_EVENT_JOYSTICK_BUTTON_DOWN
+                | SDL_EVENT_JOYSTICK_BUTTON_UP
+                | SDL_EVENT_JOYSTICK_ADDED
+                | SDL_EVENT_JOYSTICK_REMOVED
+                | SDL_EVENT_JOYSTICK_BATTERY_UPDATED
+                | SDL_EVENT_JOYSTICK_UPDATE_COMPLETE
+        ) {
+            return self.dispatch_pc_keyboard_gamepad(event, kind);
+        }
+        if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id))
+            && !matches!(source, input_source::InputSource::Pad(_))
+            && source != self.overlay.input
+        {
+            self.overlay.input = source;
+        }
+        self.gui.handle(event, Scale::of(self.window));
+        if let Some((s, _)) = self.streaming.as_mut() {
+            s.needs_redraw = true;
+        }
+        true
+    }
+
+    fn dispatch_pc_keyboard_gamepad(&mut self, event: &SDL_Event, kind: SDL_EventType) -> bool {
+        if !self.stream_local_controllers_allowed() {
+            return true;
+        }
+        if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id))
+            && source != self.overlay.input
+        {
+            self.overlay.input = source;
+            if let Some((s, _)) = self.streaming.as_mut() {
+                s.needs_redraw = true;
+            }
+        }
+        match kind {
+            SDL_EVENT_GAMEPAD_BUTTON_DOWN => {
+                // SAFETY: `kind == SDL_EVENT_GAMEPAD_BUTTON_DOWN` guarantees `event.gbutton` is active.
+                let b = unsafe { event.gbutton };
+                let button = SDL_GamepadButton(i32::from(b.button));
+                if let Some(action) =
+                    pc_keyboard_gamepad_button(button, self.pads.swap_face_buttons)
+                {
+                    if let Some(repeat_key) = pc_keyboard_repeat_key(action) {
+                        self.nav_repeat.hold(
+                            b.which.0,
+                            nav_repeat::Input::Button(b.button),
+                            repeat_key,
+                            Instant::now(),
+                        );
+                    }
+                    let mut out = Vec::new();
+                    let closed = self
+                        .overlay
+                        .pc_keyboard
+                        .handle_gamepad_action(action, &mut out);
+                    if let Some((streaming, _)) = self.streaming.as_mut() {
+                        Self::send_pc_keyboard_events(streaming, &out);
+                        streaming.needs_redraw = true;
+                    }
+                    if closed {
+                        self.close_pc_keyboard(true);
+                    }
+                }
+                true
+            }
+            SDL_EVENT_GAMEPAD_BUTTON_UP => {
+                // SAFETY: `kind == SDL_EVENT_GAMEPAD_BUTTON_UP` guarantees `event.gbutton` is active.
+                let b = unsafe { event.gbutton };
+                self.nav_repeat
+                    .release(b.which.0, nav_repeat::Input::Button(b.button));
+                true
+            }
+            SDL_EVENT_GAMEPAD_AXIS_MOTION => {
+                // SAFETY: `kind == SDL_EVENT_GAMEPAD_AXIS_MOTION` guarantees `event.gaxis` is active.
+                let a = unsafe { event.gaxis };
+                let (slot, neg_act, pos_act, neg_key, pos_key) =
+                    match SDL_GamepadAxis(i32::from(a.axis)) {
+                        SDL_GAMEPAD_AXIS_LEFTX => (
+                            0,
+                            ui::pc_keyboard::PcGamepadAction::Left,
+                            ui::pc_keyboard::PcGamepadAction::Right,
+                            egui::Key::ArrowLeft,
+                            egui::Key::ArrowRight,
+                        ),
+                        SDL_GAMEPAD_AXIS_LEFTY => (
+                            1,
+                            ui::pc_keyboard::PcGamepadAction::Up,
+                            ui::pc_keyboard::PcGamepadAction::Down,
+                            egui::Key::ArrowUp,
+                            egui::Key::ArrowDown,
+                        ),
+                        _ => return true,
+                    };
+                let (prev, next) = self.stick_nav.update(a.which.0, slot, a.value);
+                if prev == next {
+                    return true;
+                }
+                if next != 0 {
+                    let (action, key) = if next < 0 {
+                        (neg_act, neg_key)
+                    } else {
+                        (pos_act, pos_key)
+                    };
+                    self.nav_repeat.hold(
+                        a.which.0,
+                        nav_repeat::Input::Axis(a.axis, next > 0),
+                        key,
+                        Instant::now(),
+                    );
+                    let mut out = Vec::new();
+                    let _ = self
+                        .overlay
+                        .pc_keyboard
+                        .handle_gamepad_action(action, &mut out);
+                    if let Some((streaming, _)) = self.streaming.as_mut() {
+                        Self::send_pc_keyboard_events(streaming, &out);
+                        streaming.needs_redraw = true;
+                    }
+                } else {
+                    self.nav_repeat
+                        .release(a.which.0, nav_repeat::Input::Axis(a.axis, prev > 0));
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn dispatch_sc26_pc_keyboard_events(&mut self, events: &[SDL_Event], route_local: bool) {
+        if !route_local {
+            self.stick_nav.clear();
+            self.nav_repeat.clear();
+        }
+        for event in events {
+            // SAFETY: reading event type and matching union fields.
+            let kind = SDL_EventType(unsafe { event.r#type });
+            if kind == SDL_EVENT_GAMEPAD_REMOVED {
+                // SAFETY: `kind == SDL_EVENT_GAMEPAD_REMOVED` guarantees `event.gdevice` is active.
+                let pad_id = unsafe { event.gdevice.which.0 };
+                self.stick_nav.remove_pad(pad_id);
+                self.nav_repeat.remove_pad(pad_id);
+                self.cancel_sc26_stream_pointer_buttons();
+                continue;
+            }
+            if !route_local {
+                continue;
+            }
+            if self.overlay.pc_keyboard.visible {
+                let _ = self.dispatch_pc_keyboard_gamepad(event, kind);
+            }
+        }
+    }
+
+    /// Cancels any SC26 trackpad mouse button currently held in `self.gui` (for example on focus
+    /// loss, overlay exit, controller removal / USB arbitration, or stream exit) without
+    /// activating hovered egui buttons or forwarding anything to the remote stream (`nightjar#418`).
+    fn cancel_sc26_stream_pointer_buttons(&mut self) {
+        let mut held = Sc26StreamPointerButtons::load(&self.gui);
+        if !held.any_held() {
+            return;
+        }
+        let scale = Scale::of(self.window);
+        if cancel_sc26_stream_pointer_buttons_in_gui(&mut self.gui, scale, &mut held) {
+            held.store(&self.gui);
+            if let Some((streaming, _)) = self.streaming.as_mut() {
+                streaming.needs_redraw = true;
+            }
+        }
+    }
+
+    /// Translates drained SC26 trackpad pointer deltas and clicks into local cursor motion and
+    /// clicks while an in-stream menu or local overlay is open (Control Center, Launch Curtain,
+    /// built-in PC keyboard, Radial Quick Wheel), never leaking events to the remote game stream.
+    /// Requires actual SDL window input focus (never `background_controllers`) and a linked SC26
+    /// controller. When local routing is inactive (or transitions `true -> false`), drops all
+    /// drained events and cleanly cancels any trackpad click still held in `self.gui` without
+    /// activating hovered buttons (`nightjar#418`).
+    fn handle_sc26_stream_pointer(
+        &mut self,
+        events: &[nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent],
+        sc26_route_local: bool,
+        away: bool,
+    ) {
+        let Some((streaming, _)) = self.streaming.as_ref() else {
+            return;
+        };
+        // SAFETY: SDL window focus query on the main thread.
+        let focused = !self.window.is_null()
+            && unsafe { SDL_GetWindowFlags(self.window) & SDL_WINDOW_INPUT_FOCUS != 0 };
+        let route_local = Sc26StreamPointerGate {
+            sc26_route_local,
+            away,
+            focused,
+            has_sc26: self.pads.has_sc26(),
+            sends_controllers: streaming.sends_controllers(),
+            mic_only: streaming.mic_only(),
+            menu_visible: streaming.menu_visible,
+            curtain_takes_pointer: streaming.curtain_takes_pointer(),
+            pc_keyboard_visible: self.overlay.pc_keyboard.visible,
+            radial_wheel_visible: self.overlay.radial_wheel.is_overlay_visible(),
+        }
+        .allowed();
+        if events.is_empty() && !Sc26StreamPointerButtons::load(&self.gui).any_held() {
+            return;
+        }
+        let scale = Scale::of(self.window);
+        let connected_pads = self.pads.connected_count();
+        let mut held_before = Sc26StreamPointerButtons::load(&self.gui);
+        let mut pad_drop_cancelled = false;
+        if held_before.any_held() && connected_pads < held_before.held_pad_count {
+            pad_drop_cancelled =
+                cancel_sc26_stream_pointer_buttons_in_gui(&mut self.gui, scale, &mut held_before);
+            if pad_drop_cancelled {
+                held_before.store(&self.gui);
+            }
+        }
+        // SAFETY: SDL mouse state query on the main thread.
+        let seed_mouse = unsafe {
+            if route_local && SDL_HasMouse() {
+                let (mut mx, mut my) = (0.0f32, 0.0f32);
+                SDL_GetMouseState(&mut mx, &mut my);
+                Some((mx, my))
+            } else {
+                None
+            }
+        };
+        let pads = &mut self.pads;
+        let outcome = route_sc26_stream_pointer(
+            events,
+            route_local,
+            scale,
+            &mut self.gui,
+            |ev, window_size| pads.apply_sc26_menu_pointer(ev, window_size, seed_mouse),
+        );
+        let mut held_after = Sc26StreamPointerButtons::load(&self.gui);
+        let target_pad_count = if held_after.any_held() {
+            connected_pads
+        } else {
+            0
+        };
+        if held_after.held_pad_count != target_pad_count {
+            held_after.held_pad_count = target_pad_count;
+            held_after.store(&self.gui);
+        }
+        if outcome.user_pointer_active {
+            self.screen_awake.active(Instant::now());
+            self.overlay.input = input_source::InputSource::None;
+        }
+        let Some((streaming, _)) = self.streaming.as_mut() else {
+            return;
+        };
+        if outcome.user_pointer_active && !streaming.is_captured() {
+            // SAFETY: main-thread SDL cursor visibility call while capture is released.
+            unsafe {
+                if !SDL_CursorVisible() {
+                    SDL_ShowCursor();
+                }
+            }
+            self.pointer.shown();
+        }
+        if let Some((x, y)) = outcome.warp_to
+            && !self.window.is_null()
+            && focused
+            && !streaming.is_captured()
+        {
+            // Record BEFORE `SDL_WarpMouseInWindow` so synchronous `DirectMotion` event-filter
+            // callbacks inside the warp call see and drop the echo immediately (`nightjar#418`).
+            streaming.record_sc26_warp(x, y);
+            // SAFETY: live focused stream window with capture released on the main thread.
+            unsafe { SDL_WarpMouseInWindow(self.window, x, y) };
+        }
+        if outcome.gui_changed || pad_drop_cancelled {
+            streaming.needs_redraw = true;
+        }
+    }
+
+    fn repeat_pc_keyboard_navigation(&mut self) -> bool {
+        let keys = self.nav_repeat.due(Instant::now(), |pad, input| {
+            let sc26_held = match input {
+                nav_repeat::Input::Button(button) => {
+                    self.pads.sc26_nav_held(pad, Some(button), None)
+                }
+                nav_repeat::Input::Axis(axis, positive) => {
+                    self.pads.sc26_nav_held(pad, None, Some((axis, positive)))
+                }
+            };
+            if let Some(held) = sc26_held {
+                return held;
+            }
+            // SAFETY: SDL gamepad queries on the main thread; a null gamepad has left.
+            unsafe {
+                let gamepad = SDL_GetGamepadFromID(SDL_JoystickID(pad));
+                if gamepad.is_null() {
+                    return false;
+                }
+                match input {
+                    nav_repeat::Input::Button(button) => {
+                        SDL_GetGamepadButton(gamepad, SDL_GamepadButton(i32::from(button)))
+                    }
+                    nav_repeat::Input::Axis(axis, positive) => {
+                        let value = i32::from(SDL_GetGamepadAxis(
+                            gamepad,
+                            SDL_GamepadAxis(i32::from(axis)),
+                        ));
+                        if positive {
+                            value > 12000
+                        } else {
+                            value < -12000
+                        }
+                    }
+                }
+            }
+        });
+        let mut stepped = false;
+        let mut out = Vec::new();
+        for key in keys {
+            let action = match key {
+                egui::Key::ArrowUp => Some(ui::pc_keyboard::PcGamepadAction::Up),
+                egui::Key::ArrowDown => Some(ui::pc_keyboard::PcGamepadAction::Down),
+                egui::Key::ArrowLeft => Some(ui::pc_keyboard::PcGamepadAction::Left),
+                egui::Key::ArrowRight => Some(ui::pc_keyboard::PcGamepadAction::Right),
+                _ => None,
+            };
+            if let Some(action) = action {
+                let _ = self
+                    .overlay
+                    .pc_keyboard
+                    .handle_gamepad_action(action, &mut out);
+                stepped = true;
+            }
+        }
+        if !out.is_empty()
+            && let Some((streaming, _)) = self.streaming.as_mut()
+        {
+            Self::send_pc_keyboard_events(streaming, &out);
+        }
+        stepped
+    }
+}
+
+/// Tracks SC26 trackpad clicks currently held inside a launcher or in-stream local overlay so
+/// closing the menu/overlay (or losing focus / unplugging the SC26 / exiting the stream) always
+/// cancels held buttons off-screen instead of clicking or leaving a button stuck down
+/// (`nightjar#418`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Sc26StreamPointerButtons {
+    pub(crate) primary: bool,
+    pub(crate) secondary: bool,
+    pub(crate) last_pos: (f32, f32),
+    /// Connected controller count when a button became held, so USB arbitration pausing one of
+    /// multiple controllers immediately cancels held overlay clicks even without a synthetic event.
+    pub(crate) held_pad_count: usize,
+}
+
+impl Sc26StreamPointerButtons {
+    fn id() -> egui::Id {
+        egui::Id::unique("nightjar_sc26_stream_pointer_buttons")
+    }
+
+    pub(crate) fn load(gui: &Gui) -> Self {
+        gui.ctx
+            .data(|d| d.get_temp::<Self>(Self::id()).unwrap_or_default())
+    }
+
+    pub(crate) fn store(self, gui: &Gui) {
+        gui.ctx.data_mut(|d| d.insert_temp(Self::id(), self));
+    }
+
+    pub(crate) fn any_held(self) -> bool {
+        self.primary || self.secondary
+    }
+}
+
+/// Result of routing drained SC26 trackpad pointer events for one launcher or in-stream frame
+/// (`nightjar#418`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Sc26StreamPointerOutcome {
+    /// True when local egui pointer motion, clicks, or held-button releases were delivered.
+    pub(crate) gui_changed: bool,
+    /// True when user trackpad motion or button press should wake the screen, show the cursor,
+    /// and switch overlay/launcher input hints to `InputSource::None`.
+    pub(crate) user_pointer_active: bool,
+    /// Latest window-space cursor position to warp SDL's cursor to, when motion occurred.
+    pub(crate) warp_to: Option<(f32, f32)>,
+}
+
+/// Whether an in-stream local menu or overlay is currently accepting SC26 trackpad pointer input.
+fn sc26_stream_pointer_local_active(
+    menu_visible: bool,
+    curtain_takes_pointer: bool,
+    pc_keyboard_visible: bool,
+    radial_wheel_visible: bool,
+) -> bool {
+    menu_visible || curtain_takes_pointer || pc_keyboard_visible || radial_wheel_visible
+}
+
+/// Builds a synthetic SDL mouse-motion event for SC26 trackpad cursor movement in in-stream local
+/// menus (`nightjar#418`).
+fn synth_sc26_stream_mouse_motion(x: f32, y: f32, xrel: f32, yrel: f32) -> SDL_Event {
+    // SAFETY: an all-zero SDL_Event is a valid value of the C union.
+    let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
+    ev.motion = SDL_MouseMotionEvent {
+        r#type: SDL_EVENT_MOUSE_MOTION,
+        which: SDL_MouseID(0),
+        x,
+        y,
+        xrel,
+        yrel,
+        ..Default::default()
+    };
+    ev
+}
+
+/// Builds a synthetic SDL mouse-button event for SC26 trackpad clicks in in-stream local menus
+/// (`nightjar#418`).
+fn synth_sc26_stream_mouse_button(x: f32, y: f32, primary: bool, down: bool) -> SDL_Event {
+    // SAFETY: an all-zero SDL_Event is a valid value of the C union.
+    let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
+    ev.button = SDL_MouseButtonEvent {
+        r#type: if down {
+            SDL_EVENT_MOUSE_BUTTON_DOWN
+        } else {
+            SDL_EVENT_MOUSE_BUTTON_UP
+        },
+        which: SDL_MouseID(0),
+        button: if primary {
+            SDL_BUTTON_LEFT as u8
+        } else {
+            SDL_BUTTON_RIGHT as u8
+        },
+        down,
+        clicks: 1,
+        x,
+        y,
+        ..Default::default()
+    };
+    ev
+}
+
+/// Far off-screen egui point used to invalidate click eligibility (`has_moved_too_much_for_a_click`)
+/// before releasing forcibly cancelled SC26 pointer buttons so focus loss, overlay exit, or
+/// controller removal never activates a hovered button (including MCP Approve, `nightjar#418`).
+const SC26_CANCEL_POINTER_POS: egui::Pos2 = egui::Pos2::new(-1.0e5, -1.0e5);
+
+/// Inputs deciding whether drained SC26 trackpad pointer events may drive local in-stream menus
+/// (`nightjar#418`). Requires actual SDL window input focus — never `background_controllers`.
+#[derive(Clone, Copy, Debug)]
+struct Sc26StreamPointerGate {
+    sc26_route_local: bool,
+    away: bool,
+    focused: bool,
+    has_sc26: bool,
+    sends_controllers: bool,
+    mic_only: bool,
+    menu_visible: bool,
+    curtain_takes_pointer: bool,
+    pc_keyboard_visible: bool,
+    radial_wheel_visible: bool,
+}
+
+impl Sc26StreamPointerGate {
+    fn allowed(self) -> bool {
+        self.sc26_route_local
+            && !self.away
+            && self.focused
+            && self.has_sc26
+            && self.sends_controllers
+            && !self.mic_only
+            && sc26_stream_pointer_local_active(
+                self.menu_visible,
+                self.curtain_takes_pointer,
+                self.pc_keyboard_visible,
+                self.radial_wheel_visible,
+            )
+    }
+}
+
+/// Cancels any held SC26 launcher or local overlay pointer buttons inside `gui` without activating
+/// egui's `.clicked()` / `.secondary_clicked()` on whatever widget lies under the pointer
+/// (`nightjar#418`).
+///
+/// Moves the egui pointer far past `max_click_dist` first to clear click eligibility, releases
+/// each held button, and emits `PointerGone` so hover/presence and button state clear cleanly.
+pub(crate) fn cancel_sc26_stream_pointer_buttons_in_gui(
+    gui: &mut Gui,
+    scale: Scale,
+    held: &mut Sc26StreamPointerButtons,
+) -> bool {
+    if !held.any_held() {
+        return false;
+    }
+    // Preserve the real pointer position only when an active drag (e.g. a slider) is already in
+    // progress so `drag_stopped` does not jump its value to the off-screen cancel coordinate;
+    // otherwise release off-screen so hover clears immediately on the same pass too.
+    let release_pos = if gui.ctx.dragged_id().is_some() {
+        gui.ctx
+            .input(|i| i.pointer.latest_pos())
+            .unwrap_or_else(|| {
+                let zoom = gui.ctx.zoom_factor().max(0.01);
+                let p = scale.point(held.last_pos.0, held.last_pos.1);
+                egui::Pos2::new(p.x / zoom, p.y / zoom)
+            })
+    } else {
+        SC26_CANCEL_POINTER_POS
+    };
+    gui.push(egui::Event::PointerMoved(SC26_CANCEL_POINTER_POS));
+    if held.primary {
+        gui.push(egui::Event::PointerButton {
+            pos: release_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        held.primary = false;
+    }
+    if held.secondary {
+        gui.push(egui::Event::PointerButton {
+            pos: release_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        held.secondary = false;
+    }
+    held.held_pad_count = 0;
+    gui.pointer_gone();
+    true
+}
+
+/// Applies drained SC26 trackpad pointer events locally against `gui` when `route_local` is true;
+/// when `route_local` is false (or when [`Sc26PointerEvent::Cancel`] /
+/// [`Sc26MenuMouseAction::Cancel`] arrives), cancels any held SC26 click without activating
+/// hovered buttons (`nightjar#418`). Shared by both the launcher and in-stream overlays.
+pub(crate) fn route_sc26_pointer_with(
+    events: &[nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent],
+    route_local: bool,
+    scale: Scale,
+    gui: &mut Gui,
+    mut apply_event: impl FnMut(
+        nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent,
+        (f32, f32),
+    ) -> Option<
+        nightjar_desktop_media::steam_controller_2026::Sc26MenuMouseAction,
+    >,
+    mut synth_motion: impl FnMut(f32, f32, f32, f32) -> SDL_Event,
+    mut synth_button: impl FnMut(f32, f32, bool, bool) -> SDL_Event,
+) -> Sc26StreamPointerOutcome {
+    use nightjar_desktop_media::steam_controller_2026::Sc26MenuMouseAction;
+
+    let mut held = Sc26StreamPointerButtons::load(gui);
+    if !route_local {
+        let mut outcome = Sc26StreamPointerOutcome::default();
+        if cancel_sc26_stream_pointer_buttons_in_gui(gui, scale, &mut held) {
+            held.store(gui);
+            outcome.gui_changed = true;
+        }
+        return outcome;
+    }
+
+    let mut outcome = Sc26StreamPointerOutcome::default();
+    let window_size = (scale.size.x, scale.size.y);
+    for &event in events {
+        let Some(action) = apply_event(event, window_size) else {
+            continue;
+        };
+        match action {
+            Sc26MenuMouseAction::Cancel => {
+                if cancel_sc26_stream_pointer_buttons_in_gui(gui, scale, &mut held) {
+                    outcome.gui_changed = true;
+                }
+            }
+            Sc26MenuMouseAction::Motion { x, y, xrel, yrel } => {
+                held.last_pos = (x, y);
+                let sdl_event = synth_motion(x, y, xrel, yrel);
+                gui.handle(&sdl_event, scale);
+                outcome.gui_changed = true;
+                outcome.user_pointer_active = true;
+                outcome.warp_to = Some((x, y));
+            }
+            Sc26MenuMouseAction::Button {
+                x,
+                y,
+                primary,
+                down,
+            } => {
+                let was_held = if primary {
+                    held.primary
+                } else {
+                    held.secondary
+                };
+                if !down && !was_held {
+                    continue;
+                }
+                held.last_pos = (x, y);
+                if primary {
+                    held.primary = down;
+                } else {
+                    held.secondary = down;
+                }
+                if down {
+                    outcome.user_pointer_active = true;
+                }
+                let sdl_event = synth_button(x, y, primary, down);
+                gui.handle(&sdl_event, scale);
+                outcome.gui_changed = true;
+            }
+        }
+    }
+    held.store(gui);
+    outcome
+}
+
+/// Applies drained SC26 trackpad pointer events locally against `gui` for in-stream overlays.
+/// Never forwards anything to the remote stream (`nightjar#418`).
+fn route_sc26_stream_pointer(
+    events: &[nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent],
+    route_local: bool,
+    scale: Scale,
+    gui: &mut Gui,
+    apply_event: impl FnMut(
+        nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent,
+        (f32, f32),
+    ) -> Option<
+        nightjar_desktop_media::steam_controller_2026::Sc26MenuMouseAction,
+    >,
+) -> Sc26StreamPointerOutcome {
+    route_sc26_pointer_with(
+        events,
+        route_local,
+        scale,
+        gui,
+        apply_event,
+        synth_sc26_stream_mouse_motion,
+        synth_sc26_stream_mouse_button,
+    )
+}
+
+/// Side effects returned by [`apply_mcp_bridge_controls`] for the stream to execute.
+#[derive(Default)]
+struct McpBridgeControlOutcome {
+    releases: Vec<nightjar_core::http::native_api::mcp_ipc::HeldRelease>,
+    raise_keys: bool,
+    needs_redraw: bool,
+}
+
+/// Applies panic kill-switch, prior physical human-input epoch synchronization, and pending
+/// local MCP agent banner actions in strict safety order:
+///
+/// 1. Panic kill-switch (if triggered).
+/// 2. Drain / synchronize prior `human_input_epoch` **before** applying `pending_action`, so
+///    mouse movement on the way to clicking **Approve session** or **Reset** never immediately
+///    pauses or preempts the newly approved lease.
+/// 3. Apply the local UI banner action (`Approve`, `Deny`, `PauseAgent`, `TakeOver`, `Reset`,
+///    or `ToggleFeed`).
+fn apply_mcp_bridge_controls(
+    bridge: &mcp_bridge::McpBridge,
+    panic_kill: bool,
+    pending_action: Option<ui::stream_hud::AgentBannerAction>,
+    human_input_epoch: u64,
+) -> McpBridgeControlOutcome {
+    let mut out = McpBridgeControlOutcome::default();
+    if panic_kill {
+        out.releases.push(bridge.trigger_panic_kill_switch());
+        out.raise_keys = true;
+        out.needs_redraw = true;
+    }
+    if let Some(held) = bridge.sync_human_input_epoch(human_input_epoch) {
+        out.releases.push(held);
+        out.raise_keys = true;
+        out.needs_redraw = true;
+    }
+    if let Some(action) = pending_action {
+        match action {
+            ui::stream_hud::AgentBannerAction::PauseAgent => {
+                if let Some(held) = bridge.pause_for_human() {
+                    out.releases.push(held);
+                }
+                out.raise_keys = true;
+                out.needs_redraw = true;
+            }
+            ui::stream_hud::AgentBannerAction::TakeOver => {
+                out.releases.push(bridge.trigger_panic_kill_switch());
+                out.raise_keys = true;
+                out.needs_redraw = true;
+            }
+            ui::stream_hud::AgentBannerAction::ToggleFeed => {
+                out.needs_redraw = true;
+            }
+            ui::stream_hud::AgentBannerAction::Approve => {
+                if let Err(e) = bridge.approve_session() {
+                    eprintln!("nightjar: MCP approve_session failed: {e}");
+                }
+                out.needs_redraw = true;
+            }
+            ui::stream_hud::AgentBannerAction::Deny => {
+                out.releases.push(bridge.deny_session());
+                out.raise_keys = true;
+                out.needs_redraw = true;
+            }
+            ui::stream_hud::AgentBannerAction::Reset => {
+                bridge.reset_killed();
+                out.needs_redraw = true;
+            }
+        }
+    }
+    out
+}
+
+/// Whether the current MCP agent HUD state requires releasing stream mouse capture so the
+/// operator has a visible, free local pointer to interact with the banner (`Approve session`,
+/// `Deny`, `Pause`, `Take over`, `Actions`) without leaking clicks or relative motion to the
+/// remote PC.
+///
+/// - `AwaitingApproval` ALWAYS releases capture (in both relative and absolute modes) because
+///   Approve/Deny are pointer-only decisions with no keyboard shortcut.
+/// - `Active` releases **relative** mouse capture (`!absolute_mouse`) so the operator is not
+///   locked behind a hidden cursor while the AI agent controls the remote PC.
+pub(crate) fn agent_banner_requires_capture_release(
+    hud: Option<&nightjar_core::http::native_api::mcp_ipc::AgentHudSnapshot>,
+    absolute_mouse: bool,
+) -> bool {
+    let Some(hud) = hud else {
+        return false;
+    };
+    use nightjar_core::http::native_api::mcp_ipc::AgentState;
+    match hud.state {
+        AgentState::AwaitingApproval => true,
+        AgentState::Active => !absolute_mouse,
+        AgentState::Disabled | AgentState::Idle | AgentState::HumanPaused | AgentState::Killed => {
+            false
+        }
+    }
+}
+
+fn apply_agent_banner_local_pointer(
+    overlay: &mut overlay::StreamOverlay,
+    gui: &mut Gui,
+    local: overlay::AgentBannerLocalPointer,
+    needs_redraw: &mut bool,
+) {
+    if !overlay.floating_orb.dragging && !overlay.floating_orb.pointer_down {
+        overlay.floating_orb.hovered = false;
+    }
+    match local {
+        overlay::AgentBannerLocalPointer::SwallowOnly => {}
+        overlay::AgentBannerLocalPointer::Move(pos) => {
+            gui.push(egui::Event::PointerMoved(pos));
+        }
+        overlay::AgentBannerLocalPointer::Press(pos) => {
+            gui.push(egui::Event::PointerMoved(pos));
+            gui.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        overlay::AgentBannerLocalPointer::Release { pos, pointer_gone } => {
+            gui.push(egui::Event::PointerMoved(pos));
+            gui.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            if pointer_gone {
+                gui.pointer_gone();
+            }
+        }
+        overlay::AgentBannerLocalPointer::PointerGone => {
+            gui.pointer_gone();
+        }
+    }
+    *needs_redraw = true;
+}
+
+/// Routes a single stream-window SDL event against the MCP AI agent safety/approval/killed banner
+/// across mouse, direct touch, native stylus/pen, and synthetic SDL touch/pen-mouse duplicates.
+///
+/// Returns `true` when the event is consumed locally by the banner and MUST NOT reach the
+/// floating orb, launch curtain, `streaming.handle`, or remote PC.
+pub(crate) fn route_stream_event_to_agent_banner(
+    overlay: &mut overlay::StreamOverlay,
+    gui: &mut Gui,
+    event: &SDL_Event,
+    scale: Scale,
+    is_captured_relative: bool,
+    direct_touch: bool,
+    needs_redraw: &mut bool,
+) -> bool {
+    // SAFETY: `event.r#type` is the common leading field of `SDL_Event`.
+    let kind = SDL_EventType(unsafe { event.r#type });
+    if kind == SDL_EVENT_WINDOW_FOCUS_LOST {
+        if overlay.reset_agent_banner_all() {
+            gui.pointer_gone();
+            *needs_redraw = true;
+        }
+        return false;
+    }
+    if kind == SDL_EVENT_WINDOW_MOUSE_LEAVE {
+        if overlay.reset_agent_banner_pointer() {
+            gui.pointer_gone();
+            *needs_redraw = true;
+        }
+        return false;
+    }
+
+    let has_banner_or_active =
+        overlay.agent_banner_rect.is_some() || overlay.agent_banner_any_pointer_active();
+    if !has_banner_or_active {
+        if overlay.reset_agent_banner_all() {
+            gui.pointer_gone();
+            *needs_redraw = true;
+        }
+        return false;
+    }
+
+    // 1. Direct touch events (`SDL_EVENT_FINGER_*`) carry absolute normalized window coordinates
+    //    even while mouse capture is relative; isolate any sequence starting inside the banner.
+    if direct_touch
+        && matches!(
+            kind,
+            SDL_EVENT_FINGER_DOWN
+                | SDL_EVENT_FINGER_MOTION
+                | SDL_EVENT_FINGER_UP
+                | SDL_EVENT_FINGER_CANCELED
+        )
+    {
+        // SAFETY: union member matches the touch finger event checked above.
+        let f = unsafe { event.tfinger };
+        let pos = gui.sdl_point_to_egui(f.x * scale.size.x, f.y * scale.size.y, scale);
+        let touch_ev = match kind {
+            SDL_EVENT_FINGER_DOWN => overlay::AgentBannerTouchEvent::Down {
+                finger_id: f.fingerID.0,
+                pos,
+            },
+            SDL_EVENT_FINGER_MOTION => overlay::AgentBannerTouchEvent::Motion {
+                finger_id: f.fingerID.0,
+                pos,
+            },
+            SDL_EVENT_FINGER_UP => overlay::AgentBannerTouchEvent::Up {
+                finger_id: f.fingerID.0,
+                pos,
+            },
+            _ => overlay::AgentBannerTouchEvent::Canceled {
+                finger_id: f.fingerID.0,
+            },
+        };
+        match overlay.route_agent_banner_touch(touch_ev) {
+            overlay::AgentBannerContactRouting::ConsumeLocally(local) => {
+                apply_agent_banner_local_pointer(overlay, gui, local, needs_redraw);
+                return true;
+            }
+            overlay::AgentBannerContactRouting::PassToStreamAndClearHover => {
+                gui.pointer_gone();
+                *needs_redraw = true;
+            }
+            overlay::AgentBannerContactRouting::PassToStream => {}
+        }
+        return false;
+    }
+
+    // 2. Native SDL3 stylus/pen events (`SDL_EVENT_PEN_*`) carry absolute window coordinates
+    //    even while mouse capture is relative; isolate strokes, barrel buttons, and hover inside
+    //    the banner so stylus input never leaks to a touch/pen-capable remote PC.
+    if matches!(
+        kind,
+        SDL_EVENT_PEN_PROXIMITY_IN
+            | SDL_EVENT_PEN_PROXIMITY_OUT
+            | SDL_EVENT_PEN_MOTION
+            | SDL_EVENT_PEN_DOWN
+            | SDL_EVENT_PEN_UP
+            | SDL_EVENT_PEN_AXIS
+            | SDL_EVENT_PEN_BUTTON_DOWN
+            | SDL_EVENT_PEN_BUTTON_UP
+    ) {
+        // SAFETY: each branch reads only the union member matching `kind`.
+        let pen_ev = unsafe {
+            match kind {
+                SDL_EVENT_PEN_PROXIMITY_IN => overlay::AgentBannerPenEvent::ProximityIn {
+                    pen_id: event.pproximity.which.0,
+                },
+                SDL_EVENT_PEN_PROXIMITY_OUT => overlay::AgentBannerPenEvent::ProximityOut {
+                    pen_id: event.pproximity.which.0,
+                },
+                SDL_EVENT_PEN_MOTION => overlay::AgentBannerPenEvent::Motion {
+                    pen_id: event.pmotion.which.0,
+                    pos: gui.sdl_point_to_egui(event.pmotion.x, event.pmotion.y, scale),
+                    tip_down: (event.pmotion.pen_state & SDL_PEN_INPUT_DOWN)
+                        != SDL_PenInputFlags(0),
+                },
+                SDL_EVENT_PEN_DOWN => overlay::AgentBannerPenEvent::Down {
+                    pen_id: event.ptouch.which.0,
+                    pos: gui.sdl_point_to_egui(event.ptouch.x, event.ptouch.y, scale),
+                },
+                SDL_EVENT_PEN_UP => overlay::AgentBannerPenEvent::Up {
+                    pen_id: event.ptouch.which.0,
+                    pos: gui.sdl_point_to_egui(event.ptouch.x, event.ptouch.y, scale),
+                },
+                SDL_EVENT_PEN_AXIS => overlay::AgentBannerPenEvent::Axis {
+                    pen_id: event.paxis.which.0,
+                    pos: gui.sdl_point_to_egui(event.paxis.x, event.paxis.y, scale),
+                    tip_down: (event.paxis.pen_state & SDL_PEN_INPUT_DOWN) != SDL_PenInputFlags(0),
+                },
+                SDL_EVENT_PEN_BUTTON_DOWN => overlay::AgentBannerPenEvent::ButtonDown {
+                    pen_id: event.pbutton.which.0,
+                    pos: gui.sdl_point_to_egui(event.pbutton.x, event.pbutton.y, scale),
+                    button: event.pbutton.button,
+                },
+                _ => overlay::AgentBannerPenEvent::ButtonUp {
+                    pen_id: event.pbutton.which.0,
+                    pos: gui.sdl_point_to_egui(event.pbutton.x, event.pbutton.y, scale),
+                    button: event.pbutton.button,
+                },
+            }
+        };
+        match overlay.route_agent_banner_pen(pen_ev) {
+            overlay::AgentBannerContactRouting::ConsumeLocally(local) => {
+                apply_agent_banner_local_pointer(overlay, gui, local, needs_redraw);
+                return true;
+            }
+            overlay::AgentBannerContactRouting::PassToStreamAndClearHover => {
+                gui.pointer_gone();
+                *needs_redraw = true;
+            }
+            overlay::AgentBannerContactRouting::PassToStream => {}
+        }
+        return false;
+    }
+
+    // 3. Mouse events (real mouse + synthetic SDL touch-mouse / pen-mouse duplicates).
+    if matches!(
+        kind,
+        SDL_EVENT_MOUSE_MOTION
+            | SDL_EVENT_MOUSE_BUTTON_DOWN
+            | SDL_EVENT_MOUSE_BUTTON_UP
+            | SDL_EVENT_MOUSE_WHEEL
+    ) {
+        // SAFETY: union member matches the mouse event variant checked above.
+        let (which, banner_event) = unsafe {
+            match kind {
+                SDL_EVENT_MOUSE_MOTION => (
+                    event.motion.which,
+                    overlay::AgentBannerMouseEvent::Motion {
+                        pos: gui.sdl_point_to_egui(event.motion.x, event.motion.y, scale),
+                        buttons_down: event.motion.state.0 != 0,
+                    },
+                ),
+                SDL_EVENT_MOUSE_BUTTON_DOWN => (
+                    event.button.which,
+                    overlay::AgentBannerMouseEvent::ButtonDown {
+                        pos: gui.sdl_point_to_egui(event.button.x, event.button.y, scale),
+                        button: event.button.button,
+                    },
+                ),
+                SDL_EVENT_MOUSE_BUTTON_UP => (
+                    event.button.which,
+                    overlay::AgentBannerMouseEvent::ButtonUp {
+                        pos: gui.sdl_point_to_egui(event.button.x, event.button.y, scale),
+                        button: event.button.button,
+                    },
+                ),
+                _ => (
+                    event.wheel.which,
+                    overlay::AgentBannerMouseEvent::Wheel {
+                        pos: gui.sdl_point_to_egui(event.wheel.mouse_x, event.wheel.mouse_y, scale),
+                    },
+                ),
+            }
+        };
+        // Swallow SDL's synthetic touch/pen mouse events targeting the banner or belonging to an
+        // active banner touch/pen sequence so native touch/pen routing drives egui once without
+        // double-clicks or leaking clicks to the remote stream.
+        if matches!(which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID) {
+            if overlay.route_agent_banner_synthetic_mouse(which == SDL_PEN_MOUSEID, banner_event) {
+                *needs_redraw = true;
+                return true;
+            }
+            return false;
+        }
+        let mouse_eligible = (!is_captured_relative
+            || overlay.agent_banner_requires_local_pointer())
+            && !stream::direct_motion::sent(event);
+        if !mouse_eligible {
+            if overlay.reset_agent_banner_pointer() {
+                gui.pointer_gone();
+                *needs_redraw = true;
+            }
+            return false;
+        }
+        match overlay.route_agent_banner_mouse(banner_event) {
+            overlay::AgentBannerPointerRouting::ConsumeLocally => {
+                if !overlay.floating_orb.dragging && !overlay.floating_orb.pointer_down {
+                    overlay.floating_orb.hovered = false;
+                }
+                gui.handle(event, scale);
+                *needs_redraw = true;
+                return true;
+            }
+            overlay::AgentBannerPointerRouting::PassToStreamAndClearHover => {
+                gui.pointer_gone();
+                *needs_redraw = true;
+            }
+            overlay::AgentBannerPointerRouting::PassToStream => {}
+        }
+    }
+    false
+}
+
+/// Hold duration of a synthetic Start tap when the Hold-Start radial wheel releases early.
+pub(crate) const RADIAL_START_TAP_HOLD: Duration = Duration::from_millis(55);
+
+/// Explicit MCP error message when Linux KMS direct video scanout is active without readable
+/// composited frame readback.
+const KMS_CAPTURE_UNSUPPORTED_MSG: &str =
+    "screen capture is unsupported while Linux KMS direct video scanout is active";
+
+/// Whether Start may be withheld for a radial-wheel hold: disabled when the feature is off or
+/// when another non-Start button is already held while `Idle` (so Select+Start / Select+LB+RB+Start
+/// chords pass straight through immediately).
+pub(crate) fn radial_allow_start_hold(
+    enabled: bool,
+    phase: nightjar_policy::radial_wheel::Phase,
+    other_button_held: bool,
+) -> bool {
+    enabled && !(phase == nightjar_policy::radial_wheel::Phase::Idle && other_button_held)
+}
+
+/// Remaining wait duration until a deferred synthetic Start tap release is due.
+pub(crate) fn next_radial_tap_release_wait(
+    release_at: Option<Instant>,
+    now: Instant,
+) -> Option<Duration> {
+    release_at.map(|at| at.saturating_duration_since(now))
+}
+
+/// Whether the current `present()` overlay callback targets a readable composited video renderer
+/// rather than a Linux KMS overlay-only software plane.
+pub(crate) fn can_readback_composited_frame(
+    target_is_main_renderer: bool,
+    kms_engaged: bool,
+) -> bool {
+    target_is_main_renderer && !kms_engaged
+}
+
+/// Whether pending MCP frame captures should force an immediate `Wait::Now` wakeup (disabled on
+/// Linux KMS direct scanout so unsupported captures never spin the main loop).
+pub(crate) fn should_force_capture_wake(has_pending_capture: bool, kms_engaged: bool) -> bool {
+    has_pending_capture && !kms_engaged
+}
+
+/// Maps an SDL D-pad button to the `(up, down, left, right)` flags expected by
+/// [`nightjar_policy::radial_wheel::RadialWheelState::update_dpad_key`].
+pub(crate) fn radial_dpad_flags(button: SDL_GamepadButton) -> Option<(bool, bool, bool, bool)> {
+    match button {
+        SDL_GAMEPAD_BUTTON_DPAD_UP => Some((true, false, false, false)),
+        SDL_GAMEPAD_BUTTON_DPAD_DOWN => Some((false, true, false, false)),
+        SDL_GAMEPAD_BUTTON_DPAD_LEFT => Some((false, false, true, false)),
+        SDL_GAMEPAD_BUTTON_DPAD_RIGHT => Some((false, false, false, true)),
+        _ => None,
+    }
+}
+
+/// Whether `button` cancels the open radial wheel or active 2-second disconnect countdown
+/// (East/B normally, South/B with `swap_face_buttons`, or Back/Select).
+pub(crate) fn radial_is_cancel_button(button: SDL_GamepadButton, swap_face_buttons: bool) -> bool {
+    let back_face = if swap_face_buttons {
+        SDL_GAMEPAD_BUTTON_SOUTH
+    } else {
+        SDL_GAMEPAD_BUTTON_EAST
+    };
+    button == back_face || button == SDL_GAMEPAD_BUTTON_BACK
+}
+
+/// Shared keyboard-aware mouse capture policy for closing the built-in PC virtual keyboard or
+/// closing Control Center while the virtual keyboard stays visible (covering both relative and
+/// absolute mouse modes).
+///
+/// - While `vk_visible`, `menu_visible`, or `curtain_down` is true, capture MUST stay `false`.
+/// - When closing the virtual keyboard, capture is restored ONLY if it was captured beforehand
+///   (`Some(true)`), never force-capturing when the user had already released mouse capture.
+#[cfg(test)]
+pub(crate) fn virtual_keyboard_capture_target(
+    vk_visible: bool,
+    menu_visible: bool,
+    curtain_down: bool,
+    capture_before_vk: Option<bool>,
+) -> bool {
+    if vk_visible || menu_visible || curtain_down {
+        return false;
+    }
+    capture_before_vk.unwrap_or(false)
+}
+
+/// Decision for a physical hardware keyboard key-down while the built-in PC virtual keyboard is
+/// visible (stream chords `PcKeyboard`, `StreamControls`, `Disconnect`, `Screenshot`, and panic
+/// kill are handled before this helper).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PcKeyboardKeyDownDecision {
+    /// Dismiss the auto-opened virtual keyboard and let the first physical keystroke pass straight
+    /// through to the remote stream.
+    DismissAutoAndForwardToStream,
+    /// Close the manually opened virtual keyboard locally (on `Escape`) and consume the key.
+    CloseManuallyAndConsume,
+    /// Keep the manually opened virtual keyboard open and consume the key locally.
+    ConsumeInKeyboard,
+}
+
+pub(crate) fn pc_keyboard_keydown_decision(
+    auto_opened: bool,
+    scancode: SDL_Scancode,
+    repeat: bool,
+) -> PcKeyboardKeyDownDecision {
+    if auto_opened {
+        PcKeyboardKeyDownDecision::DismissAutoAndForwardToStream
+    } else if !repeat && scancode == SDL_SCANCODE_ESCAPE {
+        PcKeyboardKeyDownDecision::CloseManuallyAndConsume
+    } else {
+        PcKeyboardKeyDownDecision::ConsumeInKeyboard
+    }
+}
+
+pub(crate) fn pc_keyboard_gamepad_button(
+    button: SDL_GamepadButton,
+    swap_face_buttons: bool,
+) -> Option<ui::pc_keyboard::PcGamepadAction> {
+    use ui::pc_keyboard::PcGamepadAction;
+    match button {
+        SDL_GAMEPAD_BUTTON_DPAD_UP => Some(PcGamepadAction::Up),
+        SDL_GAMEPAD_BUTTON_DPAD_DOWN => Some(PcGamepadAction::Down),
+        SDL_GAMEPAD_BUTTON_DPAD_LEFT => Some(PcGamepadAction::Left),
+        SDL_GAMEPAD_BUTTON_DPAD_RIGHT => Some(PcGamepadAction::Right),
+        SDL_GAMEPAD_BUTTON_SOUTH => Some(if swap_face_buttons {
+            PcGamepadAction::Close
+        } else {
+            PcGamepadAction::PressFocused
+        }),
+        SDL_GAMEPAD_BUTTON_EAST => Some(if swap_face_buttons {
+            PcGamepadAction::PressFocused
+        } else {
+            PcGamepadAction::Close
+        }),
+        SDL_GAMEPAD_BUTTON_WEST => Some(PcGamepadAction::Backspace),
+        SDL_GAMEPAD_BUTTON_NORTH => Some(PcGamepadAction::Space),
+        SDL_GAMEPAD_BUTTON_LEFT_SHOULDER => Some(PcGamepadAction::ToggleShift),
+        SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER => Some(PcGamepadAction::SwitchLayout),
+        SDL_GAMEPAD_BUTTON_START => Some(PcGamepadAction::Enter),
+        _ => None,
+    }
+}
+
+fn pc_keyboard_repeat_key(action: ui::pc_keyboard::PcGamepadAction) -> Option<egui::Key> {
+    use ui::pc_keyboard::PcGamepadAction;
+    match action {
+        PcGamepadAction::Up => Some(egui::Key::ArrowUp),
+        PcGamepadAction::Down => Some(egui::Key::ArrowDown),
+        PcGamepadAction::Left => Some(egui::Key::ArrowLeft),
+        PcGamepadAction::Right => Some(egui::Key::ArrowRight),
+        _ => None,
+    }
+}
+
+fn dispatch_idle_mcp_command(bridge: &mcp_bridge::McpBridge, cmd: mcp_bridge::BridgeCommand) {
+    use mcp_bridge::{BridgeCommand, OutgoingResponse};
+    use nightjar_core::http::native_api::mcp_ipc::{McpErrorCode, McpIpcResponse, McpResult};
+    match cmd {
+        BridgeCommand::ReleaseHeld(_) => {}
+        BridgeCommand::SessionStatus { id, reply } => {
+            let status = bridge.build_session_status(
+                false,
+                "idle",
+                None,
+                mcp_bridge::McpBridge::idle_geometry(),
+                (0, 0),
+            );
+            let _ = reply.send(OutgoingResponse::plain(McpIpcResponse::ok(
+                id,
+                McpResult::SessionStatus(status),
+            )));
+        }
+        BridgeCommand::CaptureFrame(cap) => {
+            let _ = cap.reply.send(OutgoingResponse::plain(McpIpcResponse::err(
+                cap.id,
+                McpErrorCode::NoSession,
+                "no active streaming session",
+            )));
+        }
+        BridgeCommand::MouseAction { id, reply, .. }
+        | BridgeCommand::KeyboardType { id, reply, .. }
+        | BridgeCommand::KeyboardHotkey { id, reply, .. }
+        | BridgeCommand::ClipboardGet { id, reply, .. }
+        | BridgeCommand::ClipboardSet { id, reply, .. } => {
+            let _ = reply.send(OutgoingResponse::plain(McpIpcResponse::err(
+                id,
+                McpErrorCode::NoSession,
+                "no active streaming session",
+            )));
+        }
+        BridgeCommand::DevTelemetry { id, reply } => {
+            let _ = reply.send(OutgoingResponse::plain(
+                mcp_bridge::McpBridge::no_session_telemetry(id),
+            ));
+        }
+        BridgeCommand::DevWatchdogs { id, reply } => {
+            let report = bridge.build_watchdog_report((0, 0));
+            let _ = reply.send(OutgoingResponse::plain(McpIpcResponse::ok(
+                id,
+                McpResult::DevWatchdogs(report),
+            )));
         }
     }
 }
@@ -1393,34 +4117,74 @@ pub(crate) const KMS_GPU_OFF: &str = strings::en(
 pub(crate) const HDR_OFF_NOTE: &str =
     strings::en("HDR is off: gamescope offers no HDR output here, so this stream is in SDR.");
 
+/// Stream-start toast gated on `!hide_warnings` (`Settings::hide_connection_warnings`, on by
+/// default). Returns `None` when warnings/hints are hidden or nothing would be shown.
+pub(crate) fn stream_start_toast(
+    hide_warnings: bool,
+    warning: Option<&str>,
+    color: Option<&str>,
+    pad: Option<String>,
+    keys: bool,
+) -> Option<String> {
+    if hide_warnings {
+        return None;
+    }
+    let text = start_toast(warning, color, pad, keys);
+    (!text.is_empty()).then_some(text)
+}
+
+/// Optional stream-start host update toast; suppressed by default while the Control Center
+/// quietly keeps `host_update_version` available.
+pub(crate) fn host_update_start_toast(
+    hide_warnings: bool,
+    version: Option<&str>,
+) -> Option<String> {
+    if hide_warnings {
+        return None;
+    }
+    version.map(|version| {
+        trf(
+            "Rubylight {} is available. Open the Control Center or the PC card to update.",
+            &[&version],
+        )
+    })
+}
+
 /// The toast a stream starts with: a network warning, the PyroWave fallback and what became of
 /// 4:4:4 and 10-bit SDR, else the way to the Control Center: `pad`, the controller's
-/// ([`pad_menu_hint`], under gamescope), or the stream hotkeys.
+/// ([`pad_menu_hint`], under gamescope and on an Apple TV), or the stream hotkeys where `keys`
+/// (a keyboard in hand, `InputSource::names_keys`); else nothing.
 pub(crate) fn start_toast(
     warning: Option<&str>,
     color: Option<&str>,
     pad: Option<String>,
+    keys: bool,
 ) -> String {
     let lines: Vec<&str> = warning.into_iter().chain(color).collect();
     if !lines.is_empty() {
         lines.join("\n")
     } else {
-        pad.unwrap_or_else(controls_hint)
+        pad.or_else(|| keys.then(controls_hint)).unwrap_or_default()
     }
 }
 
 /// Under gamescope, where the controller is the input and Steam keeps the Guide button, the
 /// start toast names the chosen "Buttons to show/hide the Control Center" (`name`, as the controller
-/// names its buttons); None when it is Unset (the hotkeys then), or the same as the quit combo.
+/// names its buttons; `start_back`, Start+Back in the names of a controller that is no Xbox's);
+/// None when it is Unset (the hotkeys then), or the same as the quit combo.
 pub(crate) fn pad_menu_hint(
     menu: crate::config::GamepadMenuCombo,
     quit: crate::config::GamepadQuitCombo,
+    start_back: Option<String>,
     name: impl Fn(crate::config::GamepadQuitCombo) -> String,
 ) -> Option<String> {
     use crate::config::GamepadMenuCombo;
     match (menu, menu.quit()) {
         (GamepadMenuCombo::Unset, _) => None,
-        (_, None) => Some(tr("Start+Back opens the Control Center").to_owned()),
+        (_, None) => Some(match start_back {
+            Some(names) => trf("{} opens the Control Center", &[&names]),
+            None => tr("Start+Back opens the Control Center").to_owned(),
+        }),
         (_, Some(combo)) if combo == quit => None,
         (_, Some(combo)) => Some(trf("{} opens the Control Center", &[&name(combo)])),
     }
@@ -1436,4 +4200,2539 @@ fn controls_hint() -> String {
         keys(Action::Capture).map(|k| trf("{} releases input", &[&k])),
     ];
     parts.into_iter().flatten().collect::<Vec<_>>().join(", ")
+}
+
+#[cfg(test)]
+mod pc_keyboard_routing_tests {
+    use super::*;
+    use ui::pc_keyboard::PcGamepadAction;
+
+    #[test]
+    fn gamepad_buttons_map_cleanly_for_xbox_and_swapped_nintendo_layouts() {
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_DPAD_UP, false),
+            Some(PcGamepadAction::Up)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_DPAD_DOWN, false),
+            Some(PcGamepadAction::Down)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_DPAD_LEFT, false),
+            Some(PcGamepadAction::Left)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT, false),
+            Some(PcGamepadAction::Right)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_SOUTH, false),
+            Some(PcGamepadAction::PressFocused)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_EAST, false),
+            Some(PcGamepadAction::Close)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_SOUTH, true),
+            Some(PcGamepadAction::Close)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_EAST, true),
+            Some(PcGamepadAction::PressFocused)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_WEST, false),
+            Some(PcGamepadAction::Backspace)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_NORTH, false),
+            Some(PcGamepadAction::Space)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, false),
+            Some(PcGamepadAction::ToggleShift)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, false),
+            Some(PcGamepadAction::SwitchLayout)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_START, false),
+            Some(PcGamepadAction::Enter)
+        );
+        assert_eq!(
+            pc_keyboard_gamepad_button(SDL_GAMEPAD_BUTTON_BACK, false),
+            None
+        );
+    }
+
+    #[test]
+    fn desktop_pc_keyboard_hotkey_resolves_to_action_pc_keyboard() {
+        shortcuts::isolate_thread_hotkeys_for_test();
+        let ctrl_alt_shift = SDL_Keymod(SDL_KMOD_LCTRL.0 | SDL_KMOD_LALT.0 | SDL_KMOD_LSHIFT.0);
+        assert_eq!(
+            shortcuts_runtime::key_action(Scope::Stream, SDL_SCANCODE_K, ctrl_alt_shift),
+            Some(Action::PcKeyboard)
+        );
+        assert_eq!(
+            shortcuts_runtime::key_action(Scope::Stream, SDL_SCANCODE_K, SDL_KMOD_NONE),
+            None
+        );
+    }
+
+    #[test]
+    fn agent_banner_pointer_routing_captures_full_click_sequence_and_suppresses_remote_stream() {
+        use overlay::{AgentBannerMouseEvent, AgentBannerPointerRouting};
+
+        let mut ov = overlay::StreamOverlay::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(300.0, 12.0), egui::vec2(420.0, 44.0));
+        ov.agent_banner_rect = Some(rect);
+        let inside = rect.center();
+        let outside = egui::pos2(80.0, 400.0);
+
+        // Hover over banner consumes locally so remote cursor/human_input_epoch are untouched.
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::Motion {
+                pos: inside,
+                buttons_down: false,
+            }),
+            AgentBannerPointerRouting::ConsumeLocally
+        );
+        assert!(!ov.agent_banner_pointer_active);
+
+        // Press inside banner starts a captured sequence; dragging outside and releasing outside
+        // STILL consumes the entire press-to-release sequence locally (never reaches remote stream!).
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::ButtonDown {
+                pos: inside,
+                button: SDL_BUTTON_LEFT as u8,
+            }),
+            AgentBannerPointerRouting::ConsumeLocally
+        );
+        assert!(ov.agent_banner_pointer_active);
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::Motion {
+                pos: outside,
+                buttons_down: true,
+            }),
+            AgentBannerPointerRouting::ConsumeLocally
+        );
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::Wheel { pos: outside }),
+            AgentBannerPointerRouting::ConsumeLocally
+        );
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::ButtonUp {
+                pos: outside,
+                button: SDL_BUTTON_LEFT as u8,
+            }),
+            AgentBannerPointerRouting::ConsumeLocally
+        );
+        assert!(!ov.agent_banner_pointer_active);
+
+        // Subsequent click outside the banner passes cleanly to the stream.
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::ButtonDown {
+                pos: outside,
+                button: SDL_BUTTON_LEFT as u8,
+            }),
+            AgentBannerPointerRouting::PassToStream
+        );
+
+        // External drag started on the remote stream crossing over the banner must NOT be stolen.
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::Motion {
+                pos: inside,
+                buttons_down: true,
+            }),
+            AgentBannerPointerRouting::PassToStream
+        );
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::ButtonUp {
+                pos: inside,
+                button: SDL_BUTTON_LEFT as u8,
+            }),
+            AgentBannerPointerRouting::PassToStream
+        );
+
+        // Hovering banner then moving off clears egui hover once and passes through.
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::Motion {
+                pos: inside,
+                buttons_down: false,
+            }),
+            AgentBannerPointerRouting::ConsumeLocally
+        );
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::Motion {
+                pos: outside,
+                buttons_down: false,
+            }),
+            AgentBannerPointerRouting::PassToStreamAndClearHover
+        );
+        assert_eq!(
+            ov.route_agent_banner_mouse(AgentBannerMouseEvent::Motion {
+                pos: outside,
+                buttons_down: false,
+            }),
+            AgentBannerPointerRouting::PassToStream
+        );
+    }
+
+    #[test]
+    fn approving_or_resetting_via_banner_drains_prior_human_epoch_without_immediate_takeover() {
+        use nightjar_core::http::native_api::mcp_ipc::{
+            AgentControlAction, AgentGuardConfig, AgentState, IPC_PROTOCOL_VERSION, McpIpcRequest,
+            McpOp, McpProfile,
+        };
+        use std::sync::Arc;
+
+        let wake: crate::hosts::Waker = Arc::new(|| {});
+        let bridge = mcp_bridge::McpBridge::new_for_test(
+            AgentGuardConfig {
+                enabled: true,
+                require_session_approval: true,
+                human_takeover_cooldown_ms: 5_000,
+                ..AgentGuardConfig::default()
+            },
+            wake,
+        );
+
+        // Agent requests control -> AwaitingApproval.
+        let req = bridge.dispatch_ipc_for_test(McpIpcRequest {
+            id: 1,
+            version: IPC_PROTOCOL_VERSION,
+            profile: McpProfile::ComputerUse,
+            op: McpOp::AgentControl {
+                action: AgentControlAction::RequestControl,
+                reason: Some("test".to_owned()),
+                limit: None,
+            },
+        });
+        assert!(req.ok);
+        assert_eq!(bridge.hud_snapshot().state, AgentState::AwaitingApproval);
+
+        // User moved the mouse across the stream window toward the top-center banner (advancing
+        // `human_input_epoch` from 0 -> 7), then clicked "Approve session" (which is consumed
+        // locally by `route_agent_banner_mouse` and does NOT advance `human_input_epoch`).
+        let outcome = apply_mcp_bridge_controls(
+            &bridge,
+            false,
+            Some(ui::stream_hud::AgentBannerAction::Approve),
+            7,
+        );
+        assert!(outcome.needs_redraw);
+        assert!(!outcome.raise_keys);
+        assert_eq!(
+            bridge.hud_snapshot().state,
+            AgentState::Active,
+            "clicking Approve after moving cursor to banner must activate without immediate takeover"
+        );
+
+        // Next poll with the same epoch (7) MUST keep the newly approved lease Active!
+        let next = apply_mcp_bridge_controls(&bridge, false, None, 7);
+        assert!(!next.raise_keys);
+        assert_eq!(bridge.hud_snapshot().state, AgentState::Active);
+
+        // Genuine new physical human input (epoch 8) after approval immediately preempts.
+        let preempt = apply_mcp_bridge_controls(&bridge, false, None, 8);
+        assert!(preempt.raise_keys);
+        assert_eq!(bridge.hud_snapshot().state, AgentState::HumanPaused);
+
+        // Kill switch followed by mouse movement (epoch 12) and Reset banner click drains epoch 12
+        // before resetting, leaving state Idle cleanly.
+        let _ = apply_mcp_bridge_controls(
+            &bridge,
+            false,
+            Some(ui::stream_hud::AgentBannerAction::TakeOver),
+            8,
+        );
+        assert_eq!(bridge.hud_snapshot().state, AgentState::Killed);
+
+        let reset = apply_mcp_bridge_controls(
+            &bridge,
+            false,
+            Some(ui::stream_hud::AgentBannerAction::Reset),
+            12,
+        );
+        assert!(reset.needs_redraw);
+        assert_eq!(bridge.hud_snapshot().state, AgentState::Idle);
+    }
+
+    #[test]
+    fn auto_opened_virtual_keyboard_dismisses_on_physical_typing_while_manual_stays_open() {
+        let mut kb = ui::pc_keyboard::PcKeyboardState::default();
+
+        // Auto-opened by host text field: physical key-down dismisses VK and forwards first key.
+        kb.open(true);
+        assert!(kb.visible && kb.auto_opened);
+        assert_eq!(
+            pc_keyboard_keydown_decision(kb.auto_opened, SDL_SCANCODE_A, false),
+            PcKeyboardKeyDownDecision::DismissAutoAndForwardToStream
+        );
+        assert_eq!(
+            pc_keyboard_keydown_decision(kb.auto_opened, SDL_SCANCODE_ESCAPE, false),
+            PcKeyboardKeyDownDecision::DismissAutoAndForwardToStream
+        );
+        let mut released = Vec::new();
+        kb.close(&mut released);
+        assert!(!kb.visible && !kb.auto_opened);
+
+        // Manually opened by Control Center or Ctrl+Alt+Shift+K: physical typing stays consumed
+        // in keyboard focus until explicitly dismissed with Esc / B / Close / shortcut.
+        kb.open(false);
+        assert!(kb.visible && !kb.auto_opened);
+        assert_eq!(
+            pc_keyboard_keydown_decision(kb.auto_opened, SDL_SCANCODE_A, false),
+            PcKeyboardKeyDownDecision::ConsumeInKeyboard
+        );
+        assert_eq!(
+            pc_keyboard_keydown_decision(kb.auto_opened, SDL_SCANCODE_ESCAPE, true),
+            PcKeyboardKeyDownDecision::ConsumeInKeyboard,
+            "held Escape repeat must not close manually opened keyboard twice"
+        );
+        assert_eq!(
+            pc_keyboard_keydown_decision(kb.auto_opened, SDL_SCANCODE_ESCAPE, false),
+            PcKeyboardKeyDownDecision::CloseManuallyAndConsume
+        );
+    }
+
+    #[test]
+    fn virtual_keyboard_capture_policy_preserves_prior_capture_and_keeps_vk_uncaptured_after_menu()
+    {
+        // Case 1: Stream was captured before VK opened -> closing VK restores capture.
+        assert!(virtual_keyboard_capture_target(
+            false,
+            false,
+            false,
+            Some(true)
+        ));
+
+        // Case 2: User had already released mouse capture before VK opened -> closing VK
+        // (manually or on text-field auto-close) MUST keep capture released!
+        assert!(!virtual_keyboard_capture_target(
+            false,
+            false,
+            false,
+            Some(false)
+        ));
+        assert!(!virtual_keyboard_capture_target(false, false, false, None));
+
+        // Case 3: Control Center closes while VK stays open -> capture stays off in BOTH
+        // relative and absolute mouse modes (policy is independent of `streaming.absolute`).
+        assert!(!virtual_keyboard_capture_target(
+            true,
+            false,
+            false,
+            Some(true)
+        ));
+        assert!(!virtual_keyboard_capture_target(
+            true,
+            false,
+            false,
+            Some(false)
+        ));
+
+        // Control Center or launch curtain still open -> never captures even on VK close.
+        assert!(!virtual_keyboard_capture_target(
+            false,
+            true,
+            false,
+            Some(true)
+        ));
+        assert!(!virtual_keyboard_capture_target(
+            false,
+            false,
+            true,
+            Some(true)
+        ));
+    }
+
+    fn test_scale_1280x720() -> Scale {
+        Scale {
+            pixels_per_point: 1.0,
+            density: 1.0,
+            size: egui::vec2(1280.0, 720.0),
+        }
+    }
+
+    fn pump_banner_frame(
+        gui: &mut Gui,
+        overlay: &mut overlay::StreamOverlay,
+        time: f64,
+    ) -> Option<ui::stream_hud::AgentBannerAction> {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let events = gui.take_events();
+        let mut emitted = None;
+        let mut out = gui.ctx.run_ui(
+            egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                if let Some(hud) = overlay.agent_hud.as_ref() {
+                    let (action, rect) = ui::stream_hud::agent_banner_with_rect(
+                        ui.ctx(),
+                        hud,
+                        &mut overlay.agent_feed_open,
+                        12.0,
+                    );
+                    overlay.agent_banner_rect = rect;
+                    emitted = action;
+                }
+            },
+        );
+        out.textures_delta.clear();
+        emitted
+    }
+
+    fn make_touch_event(
+        kind: SDL_EventType,
+        finger_id: u64,
+        x_norm: f32,
+        y_norm: f32,
+    ) -> SDL_Event {
+        // SAFETY: `SDL_Event` is a plain C union; zero-initializing and filling `tfinger` is sound.
+        let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
+        ev.tfinger.r#type = kind;
+        ev.tfinger.touchID = SDL_TouchID(1);
+        ev.tfinger.fingerID = SDL_FingerID(finger_id);
+        ev.tfinger.x = x_norm;
+        ev.tfinger.y = y_norm;
+        ev.tfinger.pressure = 1.0;
+        ev
+    }
+
+    fn make_mouse_event(
+        kind: SDL_EventType,
+        which: SDL_MouseID,
+        x: f32,
+        y: f32,
+        button: u8,
+        down: bool,
+        buttons_mask: u32,
+    ) -> SDL_Event {
+        // SAFETY: `SDL_Event` is a plain C union; zero-initializing and filling the matching variant is sound.
+        let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
+        match kind {
+            SDL_EVENT_MOUSE_MOTION => {
+                ev.motion.r#type = kind;
+                ev.motion.which = which;
+                ev.motion.x = x;
+                ev.motion.y = y;
+                ev.motion.state = SDL_MouseButtonFlags(buttons_mask);
+            }
+            SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
+                ev.button.r#type = kind;
+                ev.button.which = which;
+                ev.button.x = x;
+                ev.button.y = y;
+                ev.button.button = button;
+                ev.button.down = down;
+            }
+            SDL_EVENT_MOUSE_WHEEL => {
+                ev.wheel.r#type = kind;
+                ev.wheel.which = which;
+                ev.wheel.mouse_x = x;
+                ev.wheel.mouse_y = y;
+                ev.wheel.y = 1.0;
+            }
+            _ => unreachable!(),
+        }
+        ev
+    }
+
+    fn test_agent_hud(
+        state: nightjar_core::http::native_api::mcp_ipc::AgentState,
+    ) -> nightjar_core::http::native_api::mcp_ipc::AgentHudSnapshot {
+        use nightjar_core::http::native_api::mcp_ipc::{AgentHudSnapshot, AgentState};
+        AgentHudSnapshot {
+            enabled: true,
+            active: state == AgentState::Active,
+            paused: state == AgentState::HumanPaused,
+            state,
+            takeover_hotkey: "Ctrl+Alt+Esc".to_owned(),
+            cooldown_remaining_ms: 0,
+            recent_actions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn agent_banner_touch_sequence_is_consumed_locally_and_never_forwarded_to_stream() {
+        use nightjar_core::http::native_api::mcp_ipc::AgentState;
+
+        let mut gui = Gui::new();
+        let mut ov = overlay::StreamOverlay::default();
+        ov.agent_hud = Some(test_agent_hud(AgentState::AwaitingApproval));
+        let scale = test_scale_1280x720();
+        for t in [1.0, 1.05, 1.1] {
+            let _ = pump_banner_frame(&mut gui, &mut ov, t);
+        }
+        let banner_rect = ov.agent_banner_rect.expect("approval banner rect rendered");
+        let approve_center = gui
+            .ctx
+            .read_response(egui::Id::unique("agent-banner-approve"))
+            .expect("Approve button rendered")
+            .rect
+            .center();
+        assert!(banner_rect.contains(approve_center));
+
+        let mut needs_redraw = false;
+        let norm_x = approve_center.x / scale.size.x;
+        let norm_y = approve_center.y / scale.size.y;
+
+        // Real SDL3 touch-down also emits synthetic `SDL_TOUCH_MOUSEID` mouse events:
+        // verify they are swallowed so egui is not double-clicked and nothing reaches the stream.
+        let synth_down = make_mouse_event(
+            SDL_EVENT_MOUSE_BUTTON_DOWN,
+            SDL_TOUCH_MOUSEID,
+            approve_center.x,
+            approve_center.y,
+            SDL_BUTTON_LEFT as u8,
+            true,
+            1,
+        );
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &synth_down,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+
+        // Finger 1 taps Approve inside `agent_banner_rect` (even when mouse capture is relative!).
+        let f1_down = make_touch_event(SDL_EVENT_FINGER_DOWN, 1, norm_x, norm_y);
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &f1_down,
+            scale,
+            true,
+            true,
+            &mut needs_redraw,
+        ));
+        assert!(ov.agent_banner_any_pointer_active());
+        assert_eq!(pump_banner_frame(&mut gui, &mut ov, 1.15), None);
+
+        // Secondary finger 2 touching inside banner is also swallowed locally without leaking.
+        let f2_down = make_touch_event(SDL_EVENT_FINGER_DOWN, 2, norm_x, norm_y);
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &f2_down,
+            scale,
+            true,
+            true,
+            &mut needs_redraw,
+        ));
+
+        // External finger 3 starting OUTSIDE banner passes straight to the remote stream!
+        let f3_down = make_touch_event(SDL_EVENT_FINGER_DOWN, 3, 0.1, 0.8);
+        assert!(!route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &f3_down,
+            scale,
+            true,
+            true,
+            &mut needs_redraw,
+        ));
+        // External finger 3 dragging over the banner MUST NOT be stolen mid-stroke.
+        let f3_over = make_touch_event(SDL_EVENT_FINGER_MOTION, 3, norm_x, norm_y);
+        assert!(!route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &f3_over,
+            scale,
+            true,
+            true,
+            &mut needs_redraw,
+        ));
+
+        // Finger 1 moves slightly and lifts on Approve -> triggers Approve action locally!
+        let synth_up = make_mouse_event(
+            SDL_EVENT_MOUSE_BUTTON_UP,
+            SDL_TOUCH_MOUSEID,
+            approve_center.x,
+            approve_center.y,
+            SDL_BUTTON_LEFT as u8,
+            false,
+            0,
+        );
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &synth_up,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+        let f1_up = make_touch_event(SDL_EVENT_FINGER_UP, 1, norm_x, norm_y);
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &f1_up,
+            scale,
+            true,
+            true,
+            &mut needs_redraw,
+        ));
+        assert_eq!(
+            pump_banner_frame(&mut gui, &mut ov, 1.2),
+            Some(ui::stream_hud::AgentBannerAction::Approve),
+            "tapping Approve on touchscreen must trigger Approve locally"
+        );
+
+        // Finger 2 drags outside banner and lifts -> STILL consumed locally, never leaks!
+        let f2_move_out = make_touch_event(SDL_EVENT_FINGER_MOTION, 2, 0.1, 0.9);
+        let f2_up_out = make_touch_event(SDL_EVENT_FINGER_UP, 2, 0.1, 0.9);
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &f2_move_out,
+            scale,
+            true,
+            true,
+            &mut needs_redraw,
+        ));
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &f2_up_out,
+            scale,
+            true,
+            true,
+            &mut needs_redraw,
+        ));
+        assert!(!ov.agent_banner_any_pointer_active());
+    }
+
+    #[test]
+    fn agent_banner_pen_sequence_is_consumed_locally_and_never_forwarded_to_stream() {
+        use nightjar_core::http::native_api::mcp_ipc::AgentState;
+
+        let mut gui = Gui::new();
+        let mut ov = overlay::StreamOverlay::default();
+        ov.agent_hud = Some(test_agent_hud(AgentState::Active));
+        let scale = test_scale_1280x720();
+        for t in [1.0, 1.05, 1.1] {
+            let _ = pump_banner_frame(&mut gui, &mut ov, t);
+        }
+        let takeover_center = gui
+            .ctx
+            .read_response(egui::Id::unique("agent-banner-takeover"))
+            .expect("Take over button rendered")
+            .rect
+            .center();
+
+        let mut needs_redraw = false;
+
+        // Pen hover over banner consumes locally (never forwards to remote pen stream).
+        // SAFETY: zero-initializing `SDL_Event` and populating pen fields is sound.
+        let mut hover: SDL_Event = unsafe { std::mem::zeroed() };
+        hover.pmotion.r#type = SDL_EVENT_PEN_MOTION;
+        hover.pmotion.which = SDL_PenID(7);
+        hover.pmotion.x = takeover_center.x;
+        hover.pmotion.y = takeover_center.y;
+        hover.pmotion.pen_state = SDL_PenInputFlags(0);
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &hover,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+
+        // Synthetic SDL pen-mouse down on banner is swallowed cleanly.
+        let synth_pen_down = make_mouse_event(
+            SDL_EVENT_MOUSE_BUTTON_DOWN,
+            SDL_PEN_MOUSEID,
+            takeover_center.x,
+            takeover_center.y,
+            SDL_BUTTON_LEFT as u8,
+            true,
+            1,
+        );
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &synth_pen_down,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+
+        // Pen tip down on Take over button starts banner-owned stroke.
+        let mut down: SDL_Event = unsafe { std::mem::zeroed() };
+        down.ptouch.r#type = SDL_EVENT_PEN_DOWN;
+        down.ptouch.which = SDL_PenID(7);
+        down.ptouch.x = takeover_center.x;
+        down.ptouch.y = takeover_center.y;
+        down.ptouch.pen_state = SDL_PEN_INPUT_DOWN;
+        down.ptouch.down = true;
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &down,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+        assert!(ov.agent_banner_any_pointer_active());
+        assert_eq!(pump_banner_frame(&mut gui, &mut ov, 1.15), None);
+
+        // Pressure axis and barrel button events during banner stroke are swallowed locally.
+        let mut axis: SDL_Event = unsafe { std::mem::zeroed() };
+        axis.paxis.r#type = SDL_EVENT_PEN_AXIS;
+        axis.paxis.which = SDL_PenID(7);
+        axis.paxis.x = 100.0;
+        axis.paxis.y = 500.0;
+        axis.paxis.pen_state = SDL_PEN_INPUT_DOWN;
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &axis,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+
+        let mut btn_down: SDL_Event = unsafe { std::mem::zeroed() };
+        btn_down.pbutton.r#type = SDL_EVENT_PEN_BUTTON_DOWN;
+        btn_down.pbutton.which = SDL_PenID(7);
+        btn_down.pbutton.x = 100.0;
+        btn_down.pbutton.y = 500.0;
+        btn_down.pbutton.button = 1;
+        btn_down.pbutton.down = true;
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &btn_down,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+
+        let mut btn_up = btn_down;
+        btn_up.pbutton.r#type = SDL_EVENT_PEN_BUTTON_UP;
+        btn_up.pbutton.down = false;
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &btn_up,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+
+        // Pen tip up on Take over button fires TakeOver locally and clears stroke ownership.
+        let synth_pen_up = make_mouse_event(
+            SDL_EVENT_MOUSE_BUTTON_UP,
+            SDL_PEN_MOUSEID,
+            takeover_center.x,
+            takeover_center.y,
+            SDL_BUTTON_LEFT as u8,
+            false,
+            0,
+        );
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &synth_pen_up,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+        let mut up: SDL_Event = unsafe { std::mem::zeroed() };
+        up.ptouch.r#type = SDL_EVENT_PEN_UP;
+        up.ptouch.which = SDL_PenID(7);
+        up.ptouch.x = takeover_center.x;
+        up.ptouch.y = takeover_center.y;
+        up.ptouch.pen_state = SDL_PenInputFlags(0);
+        up.ptouch.down = false;
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &up,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+        assert!(!ov.agent_banner_any_pointer_active());
+        assert_eq!(
+            pump_banner_frame(&mut gui, &mut ov, 1.2),
+            Some(ui::stream_hud::AgentBannerAction::TakeOver),
+            "stylus tap on Take over button must trigger TakeOver locally"
+        );
+
+        // External pen stroke starting outside banner passes straight to remote stream!
+        let mut ext_down: SDL_Event = unsafe { std::mem::zeroed() };
+        ext_down.ptouch.r#type = SDL_EVENT_PEN_DOWN;
+        ext_down.ptouch.which = SDL_PenID(9);
+        ext_down.ptouch.x = 120.0;
+        ext_down.ptouch.y = 480.0;
+        ext_down.ptouch.pen_state = SDL_PEN_INPUT_DOWN;
+        ext_down.ptouch.down = true;
+        assert!(!route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &ext_down,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+        // Dragging that external pen stroke across the banner must NOT steal it mid-stroke.
+        let mut ext_drag: SDL_Event = unsafe { std::mem::zeroed() };
+        ext_drag.pmotion.r#type = SDL_EVENT_PEN_MOTION;
+        ext_drag.pmotion.which = SDL_PenID(9);
+        ext_drag.pmotion.x = takeover_center.x;
+        ext_drag.pmotion.y = takeover_center.y;
+        ext_drag.pmotion.pen_state = SDL_PEN_INPUT_DOWN;
+        assert!(!route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &ext_drag,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+
+        // Standalone hover barrel-button press over banner -> move outside while holding ->
+        // axis outside -> tip down/up outside -> button up: ALL must be consumed locally so
+        // held barrel button state never leaks through pen motion/axis into touch.rs!
+        let mut hover_btn_down: SDL_Event = unsafe { std::mem::zeroed() };
+        hover_btn_down.pbutton.r#type = SDL_EVENT_PEN_BUTTON_DOWN;
+        hover_btn_down.pbutton.which = SDL_PenID(11);
+        hover_btn_down.pbutton.x = takeover_center.x;
+        hover_btn_down.pbutton.y = takeover_center.y;
+        hover_btn_down.pbutton.button = 1;
+        hover_btn_down.pbutton.down = true;
+        hover_btn_down.pbutton.pen_state = SDL_PEN_INPUT_BUTTON_1;
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &hover_btn_down,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+        assert!(ov.agent_banner_any_pointer_active());
+
+        let mut hover_move_out: SDL_Event = unsafe { std::mem::zeroed() };
+        hover_move_out.pmotion.r#type = SDL_EVENT_PEN_MOTION;
+        hover_move_out.pmotion.which = SDL_PenID(11);
+        hover_move_out.pmotion.x = 120.0;
+        hover_move_out.pmotion.y = 500.0;
+        hover_move_out.pmotion.pen_state = SDL_PEN_INPUT_BUTTON_1;
+        assert!(
+            route_stream_event_to_agent_banner(
+                &mut ov,
+                &mut gui,
+                &hover_move_out,
+                scale,
+                true,
+                false,
+                &mut needs_redraw,
+            ),
+            "pen motion outside banner while holding a banner-started barrel button must stay consumed locally"
+        );
+
+        let mut hover_axis_out: SDL_Event = unsafe { std::mem::zeroed() };
+        hover_axis_out.paxis.r#type = SDL_EVENT_PEN_AXIS;
+        hover_axis_out.paxis.which = SDL_PenID(11);
+        hover_axis_out.paxis.x = 120.0;
+        hover_axis_out.paxis.y = 500.0;
+        hover_axis_out.paxis.pen_state = SDL_PEN_INPUT_BUTTON_1;
+        assert!(
+            route_stream_event_to_agent_banner(
+                &mut ov,
+                &mut gui,
+                &hover_axis_out,
+                scale,
+                true,
+                false,
+                &mut needs_redraw,
+            ),
+            "pen axis outside banner while holding a banner-started barrel button must stay consumed locally"
+        );
+
+        let mut hover_tip_down_out: SDL_Event = unsafe { std::mem::zeroed() };
+        hover_tip_down_out.ptouch.r#type = SDL_EVENT_PEN_DOWN;
+        hover_tip_down_out.ptouch.which = SDL_PenID(11);
+        hover_tip_down_out.ptouch.x = 120.0;
+        hover_tip_down_out.ptouch.y = 500.0;
+        hover_tip_down_out.ptouch.pen_state =
+            SDL_PenInputFlags(SDL_PEN_INPUT_DOWN.0 | SDL_PEN_INPUT_BUTTON_1.0);
+        hover_tip_down_out.ptouch.down = true;
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &hover_tip_down_out,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+        let mut hover_tip_up_out = hover_tip_down_out;
+        hover_tip_up_out.ptouch.r#type = SDL_EVENT_PEN_UP;
+        hover_tip_up_out.ptouch.down = false;
+        hover_tip_up_out.ptouch.pen_state = SDL_PEN_INPUT_BUTTON_1;
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &hover_tip_up_out,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+
+        let mut hover_btn_up = hover_btn_down;
+        hover_btn_up.pbutton.r#type = SDL_EVENT_PEN_BUTTON_UP;
+        hover_btn_up.pbutton.x = 120.0;
+        hover_btn_up.pbutton.y = 500.0;
+        hover_btn_up.pbutton.down = false;
+        hover_btn_up.pbutton.pen_state = SDL_PenInputFlags(0);
+
+        // Pressing a SECOND barrel button outside the banner while still holding the first
+        // banner-started barrel button (tip raised) must ALSO stay consumed locally through
+        // release of both buttons (in either order) so touch.rs never sees the held mask!
+        let mut second_btn_down: SDL_Event = unsafe { std::mem::zeroed() };
+        second_btn_down.pbutton.r#type = SDL_EVENT_PEN_BUTTON_DOWN;
+        second_btn_down.pbutton.which = SDL_PenID(11);
+        second_btn_down.pbutton.x = 120.0;
+        second_btn_down.pbutton.y = 500.0;
+        second_btn_down.pbutton.button = 2;
+        second_btn_down.pbutton.down = true;
+        second_btn_down.pbutton.pen_state =
+            SDL_PenInputFlags(SDL_PEN_INPUT_BUTTON_1.0 | SDL_PEN_INPUT_BUTTON_2.0);
+        assert!(
+            route_stream_event_to_agent_banner(
+                &mut ov,
+                &mut gui,
+                &second_btn_down,
+                scale,
+                true,
+                false,
+                &mut needs_redraw,
+            ),
+            "second barrel button pressed outside while holding a banner-started barrel button must stay consumed locally"
+        );
+        // Release button 1 first; button 2 is still held so ownership stays active.
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &hover_btn_up,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+        assert!(ov.agent_banner_any_pointer_active());
+        let mut second_btn_motion = hover_move_out;
+        second_btn_motion.pmotion.pen_state = SDL_PEN_INPUT_BUTTON_2;
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &second_btn_motion,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+        // Now release button 2 outside; ownership clears cleanly.
+        let mut second_btn_up = second_btn_down;
+        second_btn_up.pbutton.r#type = SDL_EVENT_PEN_BUTTON_UP;
+        second_btn_up.pbutton.down = false;
+        second_btn_up.pbutton.pen_state = SDL_PenInputFlags(0);
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &second_btn_up,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+        assert!(!ov.agent_banner_any_pointer_active());
+
+        // Once the barrel button is released, outside pen motion passes to stream again.
+        let mut after_release_motion = hover_move_out;
+        after_release_motion.pmotion.pen_state = SDL_PenInputFlags(0);
+        assert!(!route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &after_release_motion,
+            scale,
+            true,
+            false,
+            &mut needs_redraw,
+        ));
+    }
+
+    /// Minimal remote pen encoder mirroring `desktop-media/src/stream/touch.rs` (`Touch::handle`)
+    /// so session tests inspect the exact wire packets queued into `nightjar_core::input::InputQueue`.
+    struct TestRemotePenSink {
+        pen_id: Option<SDL_PenID>,
+        down: bool,
+        sent: bool,
+        queue: nightjar_core::input::InputQueue,
+    }
+
+    impl TestRemotePenSink {
+        fn new() -> Self {
+            let mut queue =
+                nightjar_core::input::InputQueue::new(&nightjar_core::control::HostCapabilities {
+                    feature_flags: 1,
+                    ..Default::default()
+                });
+            // Drain initial `EnableHaptics` packet queued at construction.
+            let mut init = Vec::new();
+            queue.drain(std::time::Instant::now(), false, &mut init);
+            Self {
+                pen_id: None,
+                down: false,
+                sent: false,
+                queue,
+            }
+        }
+
+        fn send(&mut self, event: u8, state: SDL_PenInputFlags, x: f32, y: f32) {
+            let tool = if state & SDL_PEN_INPUT_ERASER_TIP != SDL_PenInputFlags(0) {
+                2
+            } else {
+                1
+            };
+            let buttons = ((state.0 >> 1) & 7) as u8;
+            if self
+                .queue
+                .send_pen(
+                    event,
+                    tool,
+                    buttons,
+                    x / 1280.0,
+                    y / 720.0,
+                    if self.down { 0.5 } else { 0.0 },
+                    0.0,
+                    0.0,
+                    u16::MAX,
+                    u8::MAX,
+                    rubylight_protocol::pen::ROLL_UNKNOWN,
+                )
+                .is_ok()
+            {
+                self.sent = true;
+                if matches!(
+                    event,
+                    nightjar_core::input::packets::touch_event::UP
+                        | nightjar_core::input::packets::touch_event::CANCEL
+                        | nightjar_core::input::packets::touch_event::HOVER_LEAVE
+                ) {
+                    self.down = false;
+                }
+            }
+        }
+
+        fn handle(&mut self, event: &SDL_Event) {
+            use nightjar_core::input::packets::touch_event;
+            // SAFETY: each union member matches the SDL event type checked below.
+            unsafe {
+                let kind = SDL_EventType(event.r#type);
+                if kind == SDL_EVENT_PEN_PROXIMITY_OUT {
+                    if self.pen_id == Some(event.pproximity.which) {
+                        self.pen_id = None;
+                        if self.sent || self.down {
+                            if self.down {
+                                self.send(touch_event::CANCEL, SDL_PenInputFlags(0), 0.0, 0.0);
+                            }
+                            self.send(touch_event::HOVER_LEAVE, SDL_PenInputFlags(0), 0.0, 0.0);
+                        }
+                        self.sent = false;
+                    }
+                    return;
+                }
+                let (id, state, x, y) = match kind {
+                    SDL_EVENT_PEN_MOTION => (
+                        event.pmotion.which,
+                        event.pmotion.pen_state,
+                        event.pmotion.x,
+                        event.pmotion.y,
+                    ),
+                    SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP => (
+                        event.ptouch.which,
+                        event.ptouch.pen_state,
+                        event.ptouch.x,
+                        event.ptouch.y,
+                    ),
+                    SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP => (
+                        event.pbutton.which,
+                        event.pbutton.pen_state,
+                        event.pbutton.x,
+                        event.pbutton.y,
+                    ),
+                    SDL_EVENT_PEN_AXIS => (
+                        event.paxis.which,
+                        event.paxis.pen_state,
+                        event.paxis.x,
+                        event.paxis.y,
+                    ),
+                    _ => return,
+                };
+                if *self.pen_id.get_or_insert(id) != id {
+                    return;
+                }
+                match kind {
+                    SDL_EVENT_PEN_DOWN => {
+                        self.send(touch_event::DOWN, state, x, y);
+                        self.down = true;
+                    }
+                    SDL_EVENT_PEN_UP if self.down => {
+                        self.send(touch_event::UP, state, x, y);
+                    }
+                    SDL_EVENT_PEN_UP => {}
+                    SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP => {
+                        self.send(touch_event::BUTTON_ONLY, state, x, y);
+                    }
+                    _ if self.down => {
+                        self.send(touch_event::MOVE, state, x, y);
+                    }
+                    _ if state & SDL_PEN_INPUT_DOWN != SDL_PenInputFlags(0) => {}
+                    _ => {
+                        self.send(touch_event::HOVER, state, x, y);
+                    }
+                }
+            }
+        }
+
+        fn drain_pen_packets(&mut self) -> Vec<(u8, u8)> {
+            let mut raw = Vec::new();
+            self.queue.drain(std::time::Instant::now(), false, &mut raw);
+            raw.into_iter().map(|p| (p.data[8], p.data[10])).collect()
+        }
+    }
+
+    #[test]
+    fn mixed_pen_barrel_release_masks_local_buttons_in_queued_remote_packets() {
+        use nightjar_core::http::native_api::mcp_ipc::AgentState;
+        use nightjar_core::input::packets::touch_event;
+
+        let mut gui = Gui::new();
+        let mut ov = overlay::StreamOverlay::default();
+        ov.agent_hud = Some(test_agent_hud(AgentState::Active));
+        let scale = test_scale_1280x720();
+        for t in [1.0, 1.05, 1.1] {
+            let _ = pump_banner_frame(&mut gui, &mut ov, t);
+        }
+        let banner_pos = ov.agent_banner_rect.expect("banner rect").center();
+        let mut sink = TestRemotePenSink::new();
+        let mut needs_redraw = false;
+
+        let mut dispatch = |ov: &mut overlay::StreamOverlay,
+                            gui: &mut Gui,
+                            sink: &mut TestRemotePenSink,
+                            ev: &SDL_Event| {
+            let consumed = route_stream_event_to_agent_banner(
+                ov,
+                gui,
+                ev,
+                scale,
+                true,
+                false,
+                &mut needs_redraw,
+            );
+            if !consumed {
+                let forwarded = ov.mask_forwarded_pen_event(ev);
+                sink.handle(&forwarded);
+            }
+            consumed
+        };
+
+        // 1. Remote tip down + remote barrel button 1 outside the banner.
+        // SAFETY: zero-initializing `SDL_Event` and populating matching union fields is sound.
+        let mut remote_down: SDL_Event = unsafe { std::mem::zeroed() };
+        remote_down.ptouch.r#type = SDL_EVENT_PEN_DOWN;
+        remote_down.ptouch.which = SDL_PenID(7);
+        remote_down.ptouch.x = 120.0;
+        remote_down.ptouch.y = 500.0;
+        remote_down.ptouch.pen_state = SDL_PEN_INPUT_DOWN;
+        remote_down.ptouch.down = true;
+        assert!(!dispatch(&mut ov, &mut gui, &mut sink, &remote_down));
+
+        let mut remote_b1_down: SDL_Event = unsafe { std::mem::zeroed() };
+        remote_b1_down.pbutton.r#type = SDL_EVENT_PEN_BUTTON_DOWN;
+        remote_b1_down.pbutton.which = SDL_PenID(7);
+        remote_b1_down.pbutton.x = 120.0;
+        remote_b1_down.pbutton.y = 500.0;
+        remote_b1_down.pbutton.button = 1;
+        remote_b1_down.pbutton.down = true;
+        remote_b1_down.pbutton.pen_state =
+            SDL_PenInputFlags(SDL_PEN_INPUT_DOWN.0 | SDL_PEN_INPUT_BUTTON_1.0);
+        assert!(!dispatch(&mut ov, &mut gui, &mut sink, &remote_b1_down));
+        assert_eq!(
+            sink.drain_pen_packets(),
+            vec![(touch_event::DOWN, 0), (touch_event::BUTTON_ONLY, 0b001)]
+        );
+
+        // 2. Local barrel button 2 pressed over the banner -> consumed locally (zero packets).
+        let mut local_b2_down: SDL_Event = unsafe { std::mem::zeroed() };
+        local_b2_down.pbutton.r#type = SDL_EVENT_PEN_BUTTON_DOWN;
+        local_b2_down.pbutton.which = SDL_PenID(7);
+        local_b2_down.pbutton.x = banner_pos.x;
+        local_b2_down.pbutton.y = banner_pos.y;
+        local_b2_down.pbutton.button = 2;
+        local_b2_down.pbutton.down = true;
+        local_b2_down.pbutton.pen_state = SDL_PenInputFlags(
+            SDL_PEN_INPUT_DOWN.0 | SDL_PEN_INPUT_BUTTON_1.0 | SDL_PEN_INPUT_BUTTON_2.0,
+        );
+        assert!(dispatch(&mut ov, &mut gui, &mut sink, &local_b2_down));
+        assert!(sink.drain_pen_packets().is_empty());
+
+        // 3. Remote drag motion, axis, and tip-up carry raw BUTTON_1 | BUTTON_2 in SDL's state,
+        //    but forwarded remote packets MUST mask out locally owned BUTTON_2 (sending only 0b001).
+        let mut mixed_motion: SDL_Event = unsafe { std::mem::zeroed() };
+        mixed_motion.pmotion.r#type = SDL_EVENT_PEN_MOTION;
+        mixed_motion.pmotion.which = SDL_PenID(7);
+        mixed_motion.pmotion.x = banner_pos.x;
+        mixed_motion.pmotion.y = banner_pos.y;
+        mixed_motion.pmotion.pen_state = SDL_PenInputFlags(
+            SDL_PEN_INPUT_DOWN.0 | SDL_PEN_INPUT_BUTTON_1.0 | SDL_PEN_INPUT_BUTTON_2.0,
+        );
+        assert!(!dispatch(&mut ov, &mut gui, &mut sink, &mixed_motion));
+        assert_eq!(sink.drain_pen_packets(), vec![(touch_event::MOVE, 0b001)]);
+
+        let mut mixed_axis: SDL_Event = unsafe { std::mem::zeroed() };
+        mixed_axis.paxis.r#type = SDL_EVENT_PEN_AXIS;
+        mixed_axis.paxis.which = SDL_PenID(7);
+        mixed_axis.paxis.x = banner_pos.x;
+        mixed_axis.paxis.y = banner_pos.y;
+        mixed_axis.paxis.axis = SDL_PEN_AXIS_PRESSURE;
+        mixed_axis.paxis.value = 0.75;
+        mixed_axis.paxis.pen_state = SDL_PenInputFlags(
+            SDL_PEN_INPUT_DOWN.0 | SDL_PEN_INPUT_BUTTON_1.0 | SDL_PEN_INPUT_BUTTON_2.0,
+        );
+        assert!(!dispatch(&mut ov, &mut gui, &mut sink, &mixed_axis));
+        assert_eq!(sink.drain_pen_packets(), vec![(touch_event::MOVE, 0b001)]);
+
+        let mut remote_up: SDL_Event = unsafe { std::mem::zeroed() };
+        remote_up.ptouch.r#type = SDL_EVENT_PEN_UP;
+        remote_up.ptouch.which = SDL_PenID(7);
+        remote_up.ptouch.x = banner_pos.x;
+        remote_up.ptouch.y = banner_pos.y;
+        remote_up.ptouch.down = false;
+        remote_up.ptouch.pen_state =
+            SDL_PenInputFlags(SDL_PEN_INPUT_BUTTON_1.0 | SDL_PEN_INPUT_BUTTON_2.0);
+        assert!(!dispatch(&mut ov, &mut gui, &mut sink, &remote_up));
+        assert_eq!(sink.drain_pen_packets(), vec![(touch_event::UP, 0b001)]);
+
+        // 4. Local tip press on banner + releasing remote button 1 MUST transmit buttons == 0b000
+        //    (never leaking local BUTTON_2 or local DOWN!).
+        let mut local_down: SDL_Event = unsafe { std::mem::zeroed() };
+        local_down.ptouch.r#type = SDL_EVENT_PEN_DOWN;
+        local_down.ptouch.which = SDL_PenID(7);
+        local_down.ptouch.x = banner_pos.x;
+        local_down.ptouch.y = banner_pos.y;
+        local_down.ptouch.down = true;
+        local_down.ptouch.pen_state = SDL_PenInputFlags(
+            SDL_PEN_INPUT_DOWN.0 | SDL_PEN_INPUT_BUTTON_1.0 | SDL_PEN_INPUT_BUTTON_2.0,
+        );
+        assert!(dispatch(&mut ov, &mut gui, &mut sink, &local_down));
+        assert!(sink.drain_pen_packets().is_empty());
+
+        let mut remote_b1_up: SDL_Event = unsafe { std::mem::zeroed() };
+        remote_b1_up.pbutton.r#type = SDL_EVENT_PEN_BUTTON_UP;
+        remote_b1_up.pbutton.which = SDL_PenID(7);
+        remote_b1_up.pbutton.x = banner_pos.x;
+        remote_b1_up.pbutton.y = banner_pos.y;
+        remote_b1_up.pbutton.button = 1;
+        remote_b1_up.pbutton.down = false;
+        remote_b1_up.pbutton.pen_state =
+            SDL_PenInputFlags(SDL_PEN_INPUT_DOWN.0 | SDL_PEN_INPUT_BUTTON_2.0);
+        assert!(!dispatch(&mut ov, &mut gui, &mut sink, &remote_b1_up));
+        assert_eq!(
+            sink.drain_pen_packets(),
+            vec![(touch_event::BUTTON_ONLY, 0b000)],
+            "releasing remote barrel button 1 must not leak locally owned barrel button 2"
+        );
+    }
+
+    #[test]
+    fn mixed_pen_proximity_out_clears_banner_and_cancels_remote_proximity_without_leaking_banner_only()
+     {
+        use nightjar_core::http::native_api::mcp_ipc::AgentState;
+        use nightjar_core::input::packets::touch_event;
+
+        let mut gui = Gui::new();
+        let mut ov = overlay::StreamOverlay::default();
+        ov.agent_hud = Some(test_agent_hud(AgentState::Active));
+        let scale = test_scale_1280x720();
+        for t in [1.0, 1.05, 1.1] {
+            let _ = pump_banner_frame(&mut gui, &mut ov, t);
+        }
+        let banner_pos = ov.agent_banner_rect.expect("banner rect").center();
+        let mut sink = TestRemotePenSink::new();
+        let mut needs_redraw = false;
+
+        let dispatch = |ov: &mut overlay::StreamOverlay,
+                        gui: &mut Gui,
+                        sink: &mut TestRemotePenSink,
+                        needs_redraw: &mut bool,
+                        ev: &SDL_Event| {
+            let consumed =
+                route_stream_event_to_agent_banner(ov, gui, ev, scale, true, false, needs_redraw);
+            if !consumed {
+                let forwarded = ov.mask_forwarded_pen_event(ev);
+                sink.handle(&forwarded);
+            }
+            consumed
+        };
+
+        // Case A: Remote stroke + remote button 1 outside, PLUS local button 2 on banner ->
+        // ProximityOut must clear local banner ownership AND emit CANCEL + HOVER_LEAVE remotely.
+        // SAFETY: zero-initializing `SDL_Event` and populating matching union fields is sound.
+        let mut remote_down: SDL_Event = unsafe { std::mem::zeroed() };
+        remote_down.ptouch.r#type = SDL_EVENT_PEN_DOWN;
+        remote_down.ptouch.which = SDL_PenID(7);
+        remote_down.ptouch.x = 120.0;
+        remote_down.ptouch.y = 500.0;
+        remote_down.ptouch.down = true;
+        remote_down.ptouch.pen_state = SDL_PEN_INPUT_DOWN;
+        assert!(!dispatch(
+            &mut ov,
+            &mut gui,
+            &mut sink,
+            &mut needs_redraw,
+            &remote_down,
+        ));
+
+        let mut remote_b1: SDL_Event = unsafe { std::mem::zeroed() };
+        remote_b1.pbutton.r#type = SDL_EVENT_PEN_BUTTON_DOWN;
+        remote_b1.pbutton.which = SDL_PenID(7);
+        remote_b1.pbutton.x = 120.0;
+        remote_b1.pbutton.y = 500.0;
+        remote_b1.pbutton.button = 1;
+        remote_b1.pbutton.down = true;
+        remote_b1.pbutton.pen_state =
+            SDL_PenInputFlags(SDL_PEN_INPUT_DOWN.0 | SDL_PEN_INPUT_BUTTON_1.0);
+        assert!(!dispatch(
+            &mut ov,
+            &mut gui,
+            &mut sink,
+            &mut needs_redraw,
+            &remote_b1,
+        ));
+        let _ = sink.drain_pen_packets();
+
+        let mut local_b2: SDL_Event = unsafe { std::mem::zeroed() };
+        local_b2.pbutton.r#type = SDL_EVENT_PEN_BUTTON_DOWN;
+        local_b2.pbutton.which = SDL_PenID(7);
+        local_b2.pbutton.x = banner_pos.x;
+        local_b2.pbutton.y = banner_pos.y;
+        local_b2.pbutton.button = 2;
+        local_b2.pbutton.down = true;
+        local_b2.pbutton.pen_state = SDL_PenInputFlags(
+            SDL_PEN_INPUT_DOWN.0 | SDL_PEN_INPUT_BUTTON_1.0 | SDL_PEN_INPUT_BUTTON_2.0,
+        );
+        assert!(dispatch(
+            &mut ov,
+            &mut gui,
+            &mut sink,
+            &mut needs_redraw,
+            &local_b2,
+        ));
+        assert!(ov.agent_banner_any_pointer_active());
+
+        needs_redraw = false;
+        let mut prox_out: SDL_Event = unsafe { std::mem::zeroed() };
+        prox_out.pproximity.r#type = SDL_EVENT_PEN_PROXIMITY_OUT;
+        prox_out.pproximity.which = SDL_PenID(7);
+        assert!(!dispatch(
+            &mut ov,
+            &mut gui,
+            &mut sink,
+            &mut needs_redraw,
+            &prox_out,
+        ));
+        assert!(!ov.agent_banner_any_pointer_active());
+        assert!(needs_redraw);
+        assert_eq!(
+            sink.drain_pen_packets(),
+            vec![(touch_event::CANCEL, 0), (touch_event::HOVER_LEAVE, 0)],
+            "mixed proximity-out must cancel remote tip stroke and leave remote proximity"
+        );
+
+        // Case B: Pure banner-only pen (hover + down inside banner -> ProximityOut) clears local
+        // banner tracking and emits ZERO remote packets.
+        let mut banner_down: SDL_Event = unsafe { std::mem::zeroed() };
+        banner_down.ptouch.r#type = SDL_EVENT_PEN_DOWN;
+        banner_down.ptouch.which = SDL_PenID(12);
+        banner_down.ptouch.x = banner_pos.x;
+        banner_down.ptouch.y = banner_pos.y;
+        banner_down.ptouch.down = true;
+        banner_down.ptouch.pen_state = SDL_PEN_INPUT_DOWN;
+        assert!(dispatch(
+            &mut ov,
+            &mut gui,
+            &mut sink,
+            &mut needs_redraw,
+            &banner_down,
+        ));
+        let mut banner_prox_out: SDL_Event = unsafe { std::mem::zeroed() };
+        banner_prox_out.pproximity.r#type = SDL_EVENT_PEN_PROXIMITY_OUT;
+        banner_prox_out.pproximity.which = SDL_PenID(12);
+        assert!(!dispatch(
+            &mut ov,
+            &mut gui,
+            &mut sink,
+            &mut needs_redraw,
+            &banner_prox_out,
+        ));
+        assert!(!ov.agent_banner_any_pointer_active());
+        assert!(
+            sink.drain_pen_packets().is_empty(),
+            "purely banner-only proximity-out must not emit any remote pen packets"
+        );
+    }
+
+    #[test]
+    fn captured_relative_mouse_releases_for_approval_and_active_banner_without_leaking_clicks() {
+        use nightjar_core::http::native_api::mcp_ipc::AgentState;
+
+        let mut capture = stream::OverlayCaptureState::default();
+        let mut captured = true;
+        let absolute_mouse = false; // Fullscreen relative-mouse gaming!
+
+        // 1. Agent requests control -> AwaitingApproval requires capture release!
+        let awaiting = test_agent_hud(AgentState::AwaitingApproval);
+        assert!(agent_banner_requires_capture_release(
+            Some(&awaiting),
+            absolute_mouse
+        ));
+        assert!(agent_banner_requires_capture_release(Some(&awaiting), true));
+        assert_eq!(capture.set_agent_banner(true, captured, false), Some(false));
+        captured = false;
+        let is_captured_relative = captured && !absolute_mouse;
+        assert!(
+            !is_captured_relative,
+            "relative capture must be released during AwaitingApproval"
+        );
+
+        // 2. Render approval banner and click Approve session via real SDL mouse events:
+        //    entire click sequence is consumed locally and triggers Approve!
+        let mut gui = Gui::new();
+        let mut ov = overlay::StreamOverlay::default();
+        ov.agent_hud = Some(awaiting);
+        let scale = test_scale_1280x720();
+        for t in [1.0, 1.05, 1.1] {
+            let _ = pump_banner_frame(&mut gui, &mut ov, t);
+        }
+        let approve_center = gui
+            .ctx
+            .read_response(egui::Id::unique("agent-banner-approve"))
+            .expect("Approve button rendered")
+            .rect
+            .center();
+        let mut needs_redraw = false;
+        let hw_mouse = SDL_MouseID(1);
+        let mv = make_mouse_event(
+            SDL_EVENT_MOUSE_MOTION,
+            hw_mouse,
+            approve_center.x,
+            approve_center.y,
+            0,
+            false,
+            0,
+        );
+        let dn = make_mouse_event(
+            SDL_EVENT_MOUSE_BUTTON_DOWN,
+            hw_mouse,
+            approve_center.x,
+            approve_center.y,
+            SDL_BUTTON_LEFT as u8,
+            true,
+            1,
+        );
+        let up = make_mouse_event(
+            SDL_EVENT_MOUSE_BUTTON_UP,
+            hw_mouse,
+            approve_center.x,
+            approve_center.y,
+            SDL_BUTTON_LEFT as u8,
+            false,
+            0,
+        );
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &mv,
+            scale,
+            is_captured_relative,
+            false,
+            &mut needs_redraw,
+        ));
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &dn,
+            scale,
+            is_captured_relative,
+            false,
+            &mut needs_redraw,
+        ));
+        assert!(ov.agent_banner_any_pointer_active());
+        let _ = pump_banner_frame(&mut gui, &mut ov, 1.15);
+        assert!(route_stream_event_to_agent_banner(
+            &mut ov,
+            &mut gui,
+            &up,
+            scale,
+            is_captured_relative,
+            false,
+            &mut needs_redraw,
+        ));
+        assert!(!ov.agent_banner_any_pointer_active());
+        assert_eq!(
+            pump_banner_frame(&mut gui, &mut ov, 1.2),
+            Some(ui::stream_hud::AgentBannerAction::Approve)
+        );
+
+        // 3. After Approve -> Active in relative mode keeps capture released so the user can
+        //    click Take over / Pause immediately without leaking clicks!
+        let active = test_agent_hud(AgentState::Active);
+        assert!(agent_banner_requires_capture_release(
+            Some(&active),
+            absolute_mouse
+        ));
+        assert!(!agent_banner_requires_capture_release(Some(&active), true));
+        assert_eq!(capture.set_agent_banner(true, captured, false), None);
+
+        // 4. User clicks Take over -> Killed releases the banner capture hold and restores prior
+        //    relative-mouse capture (`true`) cleanly!
+        let killed = test_agent_hud(AgentState::Killed);
+        assert!(!agent_banner_requires_capture_release(
+            Some(&killed),
+            absolute_mouse
+        ));
+        assert_eq!(capture.set_agent_banner(false, captured, false), Some(true));
+
+        // 5. If user had ALREADY released input (`captured = false`) before AwaitingApproval,
+        //    denying MUST keep capture released (`false`) instead of recapturing!
+        let mut released_capture = stream::OverlayCaptureState::default();
+        assert_eq!(
+            released_capture.set_agent_banner(true, false, false),
+            Some(false)
+        );
+        assert_eq!(
+            released_capture.set_agent_banner(false, false, false),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn nested_overlay_release_input_auto_vk_menu_host_lowers_field_close_menu_keeps_input_released()
+    {
+        let mut capture = stream::OverlayCaptureState::default();
+        let mut kb = ui::pc_keyboard::PcKeyboardState::default();
+        let mut released_keys = Vec::new();
+
+        // Step 1: User explicitly releases input (`captured = false`).
+        let mut captured = false;
+
+        // Step 2: Host focuses text field -> VK auto-opens, preserving pre-overlay `false`.
+        assert_eq!(
+            kb.sync_text_field(true, true, false, false, &mut released_keys),
+            ui::pc_keyboard::TextFieldAction::AutoOpen
+        );
+        kb.open(true);
+        assert_eq!(
+            capture.set_virtual_keyboard(true, captured, false),
+            Some(false)
+        );
+        captured = false;
+        assert_eq!(capture.pre_overlay_capture(), Some(false));
+
+        // Step 3: User opens Control Center (`menu_visible = true`).
+        assert_eq!(capture.set_menu(true, captured, false), Some(false));
+        captured = false;
+        assert_eq!(capture.pre_overlay_capture(), Some(false));
+
+        // Step 4: Host lowers its text field while Control Center is still open -> VK auto-closes.
+        //         `pre_overlay_capture = Some(false)` MUST be preserved for Control Center close!
+        assert_eq!(
+            kb.sync_text_field(false, true, false, true, &mut released_keys),
+            ui::pc_keyboard::TextFieldAction::AutoClose
+        );
+        assert!(!kb.visible);
+        assert_eq!(
+            capture.set_virtual_keyboard(false, captured, false),
+            Some(false)
+        );
+        captured = false;
+        assert_eq!(capture.pre_overlay_capture(), Some(false));
+
+        // Step 5: User closes Control Center -> input MUST remain released (`false`), NEVER recaptured!
+        let final_capture = capture
+            .set_menu(false, captured, false)
+            .expect("closing last overlay yields explicit capture target");
+        assert!(
+            !final_capture,
+            "closing Control Center after host lowered text field must keep input released"
+        );
+        assert!(!capture.any_open());
+        assert_eq!(capture.pre_overlay_capture(), None);
+    }
+
+    #[test]
+    fn idle_mcp_clipboard_commands_return_no_session() {
+        use nightjar_core::http::native_api::mcp_ipc::{AgentGuardConfig, McpErrorCode};
+        let bridge = mcp_bridge::McpBridge::new_for_test(
+            AgentGuardConfig {
+                enabled: true,
+                require_session_approval: false,
+                ..AgentGuardConfig::default()
+            },
+            Arc::new(|| {}),
+        );
+
+        let (tx_get, rx_get) = std::sync::mpsc::sync_channel(1);
+        dispatch_idle_mcp_command(
+            &bridge,
+            mcp_bridge::BridgeCommand::ClipboardGet {
+                id: 1,
+                expected_epoch: 0,
+                reply: tx_get,
+            },
+        );
+        let get_resp = rx_get.recv().expect("get reply").resp;
+        assert!(!get_resp.ok);
+        assert_eq!(get_resp.error.unwrap().code, McpErrorCode::NoSession);
+
+        let (tx_set, rx_set) = std::sync::mpsc::sync_channel(1);
+        dispatch_idle_mcp_command(
+            &bridge,
+            mcp_bridge::BridgeCommand::ClipboardSet {
+                id: 2,
+                expected_epoch: 0,
+                text: "should-not-write-local".to_owned(),
+                reply: tx_set,
+            },
+        );
+        let set_resp = rx_set.recv().expect("set reply").resp;
+        assert!(!set_resp.ok);
+        assert_eq!(set_resp.error.unwrap().code, McpErrorCode::NoSession);
+    }
+
+    #[test]
+    fn radial_wheel_dpad_and_cancel_button_mappings_respect_face_swap() {
+        assert_eq!(
+            radial_dpad_flags(SDL_GAMEPAD_BUTTON_DPAD_UP),
+            Some((true, false, false, false))
+        );
+        assert_eq!(
+            radial_dpad_flags(SDL_GAMEPAD_BUTTON_DPAD_DOWN),
+            Some((false, true, false, false))
+        );
+        assert_eq!(
+            radial_dpad_flags(SDL_GAMEPAD_BUTTON_DPAD_LEFT),
+            Some((false, false, true, false))
+        );
+        assert_eq!(
+            radial_dpad_flags(SDL_GAMEPAD_BUTTON_DPAD_RIGHT),
+            Some((false, false, false, true))
+        );
+        assert_eq!(radial_dpad_flags(SDL_GAMEPAD_BUTTON_NORTH), None);
+
+        assert!(radial_is_cancel_button(SDL_GAMEPAD_BUTTON_EAST, false));
+        assert!(!radial_is_cancel_button(SDL_GAMEPAD_BUTTON_SOUTH, false));
+        assert!(radial_is_cancel_button(SDL_GAMEPAD_BUTTON_SOUTH, true));
+        assert!(!radial_is_cancel_button(SDL_GAMEPAD_BUTTON_EAST, true));
+        assert!(radial_is_cancel_button(SDL_GAMEPAD_BUTTON_BACK, false));
+        assert!(radial_is_cancel_button(SDL_GAMEPAD_BUTTON_BACK, true));
+    }
+
+    #[test]
+    fn radial_wheel_start_chord_gate_tap_hold_and_kms_capture_guards() {
+        use nightjar_policy::radial_wheel::{Phase, RadialWheelState, StartDownAction};
+
+        // Start-after-Select/LB/RB chord fix: if another non-Start button is held while Idle,
+        // `radial_allow_start_hold` returns false so Start passes through immediately.
+        assert!(radial_allow_start_hold(true, Phase::Idle, false));
+        assert!(!radial_allow_start_hold(true, Phase::Idle, true));
+        assert!(!radial_allow_start_hold(false, Phase::Idle, false));
+        assert!(radial_allow_start_hold(
+            true,
+            Phase::DisconnectCountdown,
+            true
+        ));
+
+        let mut rw = RadialWheelState::new();
+        assert_eq!(
+            rw.on_start_down(radial_allow_start_hold(true, rw.phase(), true), 7, false, 0),
+            StartDownAction::Pass,
+            "Start pressed after Select/LB/RB must pass straight through"
+        );
+
+        // Short-tap Start hold duration (~55 ms) clamps stream_frame wait timeout cleanly.
+        assert_eq!(RADIAL_START_TAP_HOLD, Duration::from_millis(55));
+        let t0 = Instant::now();
+        let release_at = t0 + RADIAL_START_TAP_HOLD;
+        assert_eq!(next_radial_tap_release_wait(None, t0), None);
+        assert_eq!(
+            next_radial_tap_release_wait(Some(release_at), t0 + Duration::from_millis(20)),
+            Some(Duration::from_millis(35))
+        );
+        assert_eq!(
+            next_radial_tap_release_wait(Some(release_at), release_at),
+            Some(Duration::ZERO)
+        );
+
+        // Linux KMS direct-scanout safety: never read back overlay-only KMS target and never
+        // force busy `Wait::Now` wakes when KMS is engaged.
+        assert!(can_readback_composited_frame(true, false));
+        assert!(!can_readback_composited_frame(false, false));
+        assert!(!can_readback_composited_frame(true, true));
+        assert!(!can_readback_composited_frame(false, true));
+        assert!(should_force_capture_wake(true, false));
+        assert!(!should_force_capture_wake(true, true));
+        assert!(!should_force_capture_wake(false, false));
+    }
+
+    #[test]
+    fn sc26_stream_pointer_moves_and_clicks_local_overlays_with_dpi_and_zero_remote_leakage() {
+        use crate::gui::{Gui, Scale};
+        use nightjar_desktop_media::gamepad::Gamepads;
+        use nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent;
+
+        // Local pointer routing is active for Control Center, Launch Curtain (uncaptured),
+        // built-in PC keyboard, and Radial Quick Wheel, and inactive during plain gameplay.
+        assert!(!sc26_stream_pointer_local_active(
+            false, false, false, false
+        ));
+        assert!(sc26_stream_pointer_local_active(true, false, false, false));
+        assert!(sc26_stream_pointer_local_active(false, true, false, false));
+        assert!(sc26_stream_pointer_local_active(false, false, true, false));
+        assert!(sc26_stream_pointer_local_active(false, false, false, true));
+
+        let mut gui = Gui::new();
+        // HiDPI Retina-style scale (`density == pixels_per_point == 2.0`, window 1920x1080 pts).
+        let scale = Scale {
+            pixels_per_point: 2.0,
+            density: 2.0,
+            size: egui::Vec2::new(1920.0, 1080.0),
+        };
+        let mut pads = Gamepads::default();
+        let mut clicked = false;
+        let mut secondary_clicked = false;
+        let mut overlay = StreamOverlay::default();
+        overlay.agent_banner_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::new(20.0, 20.0),
+            egui::Vec2::new(400.0, 60.0),
+        ));
+
+        let run_pass =
+            |gui: &mut Gui, time: f64, clicked: &mut bool, secondary_clicked: &mut bool| {
+                let events = gui.take_events();
+                let mut out = gui.ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::Vec2::new(1920.0, 1080.0),
+                        )),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        // Window center (960, 540) + span (1080 * 1.2 = 1296) * (0.1, -0.05)
+                        // = (1089.6, 475.2).
+                        let rect = egui::Rect::from_center_size(
+                            egui::Pos2::new(1089.6, 475.2),
+                            egui::Vec2::new(180.0, 72.0),
+                        );
+                        let resp = ui.put(rect, egui::Button::new("Resume"));
+                        if resp.clicked() {
+                            *clicked = true;
+                        }
+                        if resp.secondary_clicked() {
+                            *secondary_clicked = true;
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+            };
+
+        run_pass(&mut gui, 0.0, &mut clicked, &mut secondary_clicked);
+
+        // 1. Trackpad motion while `sc26_route_local == true` moves local cursor & reports warp.
+        let move_outcome = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Move { dx: 0.1, dy: -0.05 }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(move_outcome.gui_changed);
+        assert!(move_outcome.user_pointer_active);
+        let (wx, wy) = move_outcome
+            .warp_to
+            .expect("SC26 trackpad motion must warp visible OS cursor");
+        assert!((wx - 1089.6).abs() < 0.5 && (wy - 475.2).abs() < 0.5);
+        assert!(
+            !overlay.agent_banner_any_pointer_active(),
+            "local SC26 overlay pointer routing must not leave stale agent-banner capture state"
+        );
+
+        // Warp echo within slop does not pull cursor away; real physical mouse sync updates it.
+        pads.sync_sc26_menu_cursor(wx + 0.5, wy - 0.5);
+        run_pass(&mut gui, 0.05, &mut clicked, &mut secondary_clicked);
+        let pos = gui
+            .ctx
+            .input(|i| i.pointer.latest_pos())
+            .expect("egui pointer moved by SC26 trackpad");
+        assert!((pos.x - 1089.6).abs() < 0.5 && (pos.y - 475.2).abs() < 0.5);
+
+        // 2. Right-pad primary click presses & releases the hovered local Control Center button.
+        let down_outcome = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: true,
+                down: true,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(down_outcome.gui_changed && down_outcome.user_pointer_active);
+        assert_eq!(down_outcome.warp_to, None);
+        assert!(Sc26StreamPointerButtons::load(&gui).primary);
+        run_pass(&mut gui, 0.10, &mut clicked, &mut secondary_clicked);
+        assert!(gui.ctx.input(|i| i.pointer.primary_down()));
+
+        let up_outcome = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: true,
+                down: false,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(up_outcome.gui_changed);
+        assert!(!up_outcome.user_pointer_active);
+        assert!(!Sc26StreamPointerButtons::load(&gui).any_held());
+        run_pass(&mut gui, 0.15, &mut clicked, &mut secondary_clicked);
+        assert!(
+            clicked,
+            "SC26 right-pad click must activate hovered in-stream menu button"
+        );
+
+        // 3. Left-pad secondary click delivers right-click cleanly without sticking.
+        let _ = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: false,
+                down: true,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        run_pass(&mut gui, 0.20, &mut clicked, &mut secondary_clicked);
+        assert!(gui.ctx.input(|i| i.pointer.secondary_down()));
+        let _ = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: false,
+                down: false,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        run_pass(&mut gui, 0.25, &mut clicked, &mut secondary_clicked);
+        assert!(
+            secondary_clicked,
+            "SC26 left-pad click must deliver secondary click to local overlay"
+        );
+
+        // 4. Motion clamps cleanly to window bounds (`[0, w - 1] x [0, h - 1]`).
+        let clamped = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Move { dx: 5.0, dy: -5.0 }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert_eq!(clamped.warp_to, Some((1919.0, 0.0)));
+        assert!(!overlay.agent_banner_any_pointer_active());
+    }
+
+    #[test]
+    fn sc26_stream_pointer_drained_while_inactive_is_dropped_and_releases_held_clicks() {
+        use crate::gui::{Gui, Scale};
+        use nightjar_desktop_media::gamepad::Gamepads;
+        use nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent;
+
+        let mut gui = Gui::new();
+        let scale = Scale {
+            pixels_per_point: 1.0,
+            density: 1.0,
+            size: egui::Vec2::new(1280.0, 720.0),
+        };
+        let mut pads = Gamepads::default();
+
+        let step_gui = |gui: &mut Gui, time: f64| {
+            let events = gui.take_events();
+            let mut out = gui.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1280.0, 720.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |_ui| {},
+            );
+            out.textures_delta.clear();
+        };
+
+        step_gui(&mut gui, 0.0);
+
+        // 1. Start moving and holding both primary & secondary pad clicks inside a local menu.
+        let open_outcome = route_sc26_stream_pointer(
+            &[
+                Sc26PointerEvent::Move { dx: 0.05, dy: 0.05 },
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: true,
+                },
+                Sc26PointerEvent::Button {
+                    primary: false,
+                    down: true,
+                },
+            ],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(open_outcome.gui_changed && open_outcome.user_pointer_active);
+        let menu_pos = open_outcome.warp_to.expect("moved inside open menu");
+        step_gui(&mut gui, 0.05);
+        assert!(
+            gui.ctx
+                .input(|i| i.pointer.primary_down() && i.pointer.secondary_down())
+        );
+        assert!(Sc26StreamPointerButtons::load(&gui).any_held());
+
+        // 2. Local menu closes (`route_local: true -> false`) while clicks are still held and
+        //    extra drained pointer events arrive on the same frame: drop the drained events AND
+        //    release both held buttons cleanly in egui.
+        let mut applied_when_closed = false;
+        let close_outcome = route_sc26_stream_pointer(
+            &[
+                Sc26PointerEvent::Move { dx: 0.3, dy: -0.2 },
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: true,
+                },
+            ],
+            false,
+            scale,
+            &mut gui,
+            |ev, size| {
+                applied_when_closed = true;
+                pads.apply_sc26_menu_pointer(ev, size, None)
+            },
+        );
+        assert!(
+            !applied_when_closed,
+            "drained SC26 pointer events must not be applied when sc26_route_local is false"
+        );
+        assert!(close_outcome.gui_changed);
+        assert!(!close_outcome.user_pointer_active);
+        assert_eq!(close_outcome.warp_to, None);
+        assert!(!Sc26StreamPointerButtons::load(&gui).any_held());
+        step_gui(&mut gui, 0.10);
+        assert!(
+            gui.ctx.input(|i| !i.pointer.any_down()),
+            "held SC26 menu clicks must be released when local overlay closes"
+        );
+        assert_eq!(
+            gui.ctx.input(|i| i.pointer.latest_pos()),
+            None,
+            "pointer presence clears when releasing held SC26 menu clicks on close"
+        );
+
+        // 3. Subsequent drained events while `route_local == false` (e.g. unfocused gameplay) are
+        //    silently dropped and leave zero queued events for a later menu or launcher.
+        let dropped = route_sc26_stream_pointer(
+            &[
+                Sc26PointerEvent::Move { dx: -0.4, dy: 0.4 },
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: true,
+                },
+            ],
+            false,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert_eq!(dropped, Sc26StreamPointerOutcome::default());
+        assert!(
+            gui.take_events().is_empty(),
+            "dropped SC26 pointer events must not queue any egui events"
+        );
+        assert!(
+            pads.take_sc26_pointer_events().is_empty(),
+            "drained SC26 pointer queue stays empty for later menu or launcher"
+        );
+
+        // 4. Reopening a local menu with no new events replays nothing and keeps the pre-close
+        //    cursor anchor intact (dropped events did not move it).
+        let reopened = route_sc26_stream_pointer(&[], true, scale, &mut gui, |ev, size| {
+            pads.apply_sc26_menu_pointer(ev, size, None)
+        });
+        assert_eq!(reopened, Sc26StreamPointerOutcome::default());
+        assert!(gui.take_events().is_empty());
+        let check_anchor = pads
+            .apply_sc26_menu_pointer(
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: false,
+                },
+                (scale.size.x, scale.size.y),
+                None,
+            )
+            .expect("anchor query");
+        assert_eq!(
+            check_anchor,
+            nightjar_desktop_media::steam_controller_2026::Sc26MenuMouseAction::Button {
+                x: menu_pos.0,
+                y: menu_pos.1,
+                primary: true,
+                down: false,
+            }
+        );
+    }
+
+    #[test]
+    fn sc26_forced_release_on_focus_loss_never_clicks_egui_button_or_mcp_approve() {
+        use crate::gui::{Gui, Scale};
+        use nightjar_desktop_media::gamepad::Gamepads;
+        use nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent;
+
+        let mut gui = Gui::new();
+        let scale = Scale {
+            pixels_per_point: 1.0,
+            density: 1.0,
+            size: egui::Vec2::new(1280.0, 720.0),
+        };
+        let mut pads = Gamepads::default();
+        let mut approve_clicked = false;
+        let mut approve_secondary_clicked = false;
+
+        let run_approve_ui =
+            |gui: &mut Gui, time: f64, clicked: &mut bool, secondary_clicked: &mut bool| {
+                let events = gui.take_events();
+                let mut out = gui.ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::Vec2::new(1280.0, 720.0),
+                        )),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        // Centered over the default SC26 cursor seed (640, 360).
+                        let rect = egui::Rect::from_center_size(
+                            egui::Pos2::new(640.0, 360.0),
+                            egui::Vec2::new(200.0, 64.0),
+                        );
+                        let resp = ui.put(rect, egui::Button::new("Approve"));
+                        if resp.clicked() {
+                            *clicked = true;
+                        }
+                        if resp.secondary_clicked() {
+                            *secondary_clicked = true;
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+            };
+
+        run_approve_ui(
+            &mut gui,
+            0.0,
+            &mut approve_clicked,
+            &mut approve_secondary_clicked,
+        );
+
+        // 1. Move onto MCP Approve button and press primary pad click down.
+        let press = route_sc26_stream_pointer(
+            &[
+                Sc26PointerEvent::Move { dx: 0.0, dy: 0.0 },
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: true,
+                },
+            ],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(press.gui_changed && press.user_pointer_active);
+        assert!(Sc26StreamPointerButtons::load(&gui).primary);
+        run_approve_ui(
+            &mut gui,
+            0.05,
+            &mut approve_clicked,
+            &mut approve_secondary_clicked,
+        );
+        assert!(gui.ctx.input(|i| i.pointer.primary_down()));
+        assert!(!approve_clicked);
+
+        // 2. Window loses focus (forced release via `route_local == false`): MUST NOT activate
+        //    Approve `.clicked()`, and MUST clear both egui button state and held tracking.
+        let forced = route_sc26_stream_pointer(&[], false, scale, &mut gui, |ev, size| {
+            pads.apply_sc26_menu_pointer(ev, size, None)
+        });
+        assert!(forced.gui_changed);
+        assert!(!Sc26StreamPointerButtons::load(&gui).any_held());
+        run_approve_ui(
+            &mut gui,
+            0.10,
+            &mut approve_clicked,
+            &mut approve_secondary_clicked,
+        );
+        assert!(
+            !approve_clicked,
+            "forced release on focus loss must NEVER activate Approve .clicked()"
+        );
+        assert!(!approve_secondary_clicked);
+        assert!(
+            gui.ctx.input(|i| !i.pointer.any_down()),
+            "egui pointer buttons must be cleanly released after forced cancel"
+        );
+        assert!(
+            gui.ctx.input(|i| !i.pointer.any_click()),
+            "egui must record zero pointer click on forced cancel"
+        );
+        assert_eq!(gui.ctx.input(|i| i.pointer.latest_pos()), None);
+
+        // 3. Same-frame press + forced cancel (e.g. press and immediate controller unplug in one
+        //    batch) and secondary-button forced cancel also produce zero button activations.
+        let same_frame = route_sc26_stream_pointer(
+            &[
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: true,
+                },
+                Sc26PointerEvent::Button {
+                    primary: false,
+                    down: true,
+                },
+                Sc26PointerEvent::Cancel,
+            ],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(same_frame.gui_changed);
+        assert!(!Sc26StreamPointerButtons::load(&gui).any_held());
+        run_approve_ui(
+            &mut gui,
+            0.15,
+            &mut approve_clicked,
+            &mut approve_secondary_clicked,
+        );
+        assert!(!approve_clicked);
+        assert!(!approve_secondary_clicked);
+        assert!(gui.ctx.input(|i| !i.pointer.any_down()));
+
+        // 4. After regaining focus, a genuine intentional press + release clicks Approve normally.
+        let _ = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: true,
+                down: true,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        run_approve_ui(
+            &mut gui,
+            0.20,
+            &mut approve_clicked,
+            &mut approve_secondary_clicked,
+        );
+        assert!(gui.ctx.input(|i| i.pointer.primary_down()));
+        let _ = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: true,
+                down: false,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        run_approve_ui(
+            &mut gui,
+            0.25,
+            &mut approve_clicked,
+            &mut approve_secondary_clicked,
+        );
+        assert!(
+            approve_clicked,
+            "normal intentional click after refocus must still activate button"
+        );
+    }
+
+    #[test]
+    fn sc26_local_pointer_requires_actual_sdl_focus_not_background_controllers() {
+        use crate::gui::{Gui, Scale};
+        use nightjar_desktop_media::gamepad::Gamepads;
+        use nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent;
+
+        let background_controllers = true;
+        let focused = false;
+        let sends_controllers = true;
+        let mic_only = false;
+        // Background controller permission would allow gameplay controllers when unfocused...
+        assert!(sends_controllers && !mic_only && (focused || background_controllers));
+
+        // ...but local SC26 pointer routing MUST require actual SDL input focus across every
+        // local overlay surface (Control Center, Launch Curtain, PC keyboard, Radial Wheel).
+        for (menu, curtain, kb, radial) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            let unfocused_gate = Sc26StreamPointerGate {
+                sc26_route_local: true,
+                away: false,
+                focused,
+                has_sc26: true,
+                sends_controllers,
+                mic_only,
+                menu_visible: menu,
+                curtain_takes_pointer: curtain,
+                pc_keyboard_visible: kb,
+                radial_wheel_visible: radial,
+            };
+            assert!(
+                !unfocused_gate.allowed(),
+                "unfocused visible overlay must never accept SC26 local pointer even with background_controllers = true"
+            );
+            let focused_gate = Sc26StreamPointerGate {
+                focused: true,
+                ..unfocused_gate
+            };
+            assert!(focused_gate.allowed());
+        }
+
+        // Verify zero moves and zero clicks reach egui when `focused == false`.
+        let mut gui = Gui::new();
+        let scale = Scale {
+            pixels_per_point: 1.0,
+            density: 1.0,
+            size: egui::Vec2::new(1280.0, 720.0),
+        };
+        let mut pads = Gamepads::default();
+        let mut clicked = false;
+        let route_local = Sc26StreamPointerGate {
+            sc26_route_local: true,
+            away: false,
+            focused: false,
+            has_sc26: true,
+            sends_controllers: true,
+            mic_only: false,
+            menu_visible: true,
+            curtain_takes_pointer: false,
+            pc_keyboard_visible: false,
+            radial_wheel_visible: false,
+        }
+        .allowed();
+        assert!(!route_local);
+
+        let mut applied = false;
+        let outcome = route_sc26_stream_pointer(
+            &[
+                Sc26PointerEvent::Move { dx: 0.0, dy: 0.0 },
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: true,
+                },
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: false,
+                },
+            ],
+            route_local,
+            scale,
+            &mut gui,
+            |ev, size| {
+                applied = true;
+                pads.apply_sc26_menu_pointer(ev, size, None)
+            },
+        );
+        assert!(!applied);
+        assert_eq!(outcome, Sc26StreamPointerOutcome::default());
+        assert!(gui.take_events().is_empty());
+
+        let events = gui.take_events();
+        let mut out = gui.ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(1280.0, 720.0),
+                )),
+                time: Some(0.05),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                let rect = egui::Rect::from_center_size(
+                    egui::Pos2::new(640.0, 360.0),
+                    egui::Vec2::new(200.0, 64.0),
+                );
+                if ui.put(rect, egui::Button::new("Resume")).clicked() {
+                    clicked = true;
+                }
+            },
+        );
+        out.textures_delta.clear();
+        assert!(!clicked);
+    }
+
+    #[test]
+    fn sc26_warp_echo_consumed_across_capture_restoration_and_expires_cleanly() {
+        use nightjar_desktop_media::stream::direct_motion::{SC26_WARP_ECHO_TTL, Sc26PendingWarps};
+
+        let warps = Sc26PendingWarps::new();
+        let t0 = Instant::now();
+
+        // 1. SC26 warps cursor while virtual keyboard is open; keyboard then auto-closes and
+        //    restores capture BEFORE SDL drains its queued `SDL_EVENT_MOUSE_MOTION` echo.
+        warps.record(1089.6, 475.2, t0);
+
+        // Synthetic touch/pen motion at the same position must NEVER consume the SC26 warp entry.
+        let mut touch_motion = synth_sc26_stream_mouse_motion(1090.0, 475.0, 0.0, 0.0);
+        touch_motion.motion.which = SDL_TOUCH_MOUSEID;
+        assert!(!warps.consume_event_echo(&touch_motion, t0 + Duration::from_millis(5)));
+        let mut pen_motion = synth_sc26_stream_mouse_motion(1090.0, 475.0, 0.0, 0.0);
+        pen_motion.motion.which = SDL_PEN_MOUSEID;
+        assert!(!warps.consume_event_echo(&pen_motion, t0 + Duration::from_millis(5)));
+
+        // Queued Windows SDL warp echo arrives after capture restoration with rounded coordinates
+        // and non-zero relative delta: MUST be consumed before stream dispatch!
+        let warp_echo = synth_sc26_stream_mouse_motion(1090.0, 475.0, 129.6, -64.8);
+        assert!(
+            warps.consume_event_echo(&warp_echo, t0 + Duration::from_millis(8)),
+            "queued SC26 warp echo after capture restoration must be consumed and never sent to remote stream"
+        );
+
+        // Subsequent real mouse motion at the exact same coordinate is NOT consumed.
+        assert!(
+            !warps.consume_event_echo(&warp_echo, t0 + Duration::from_millis(12)),
+            "warp echo must only be consumed once"
+        );
+
+        // 2. Coalesced warps: older warp is also dropped when a newer warp's echo matches.
+        warps.record(200.0, 300.0, t0 + Duration::from_millis(20));
+        warps.record(450.0, 500.0, t0 + Duration::from_millis(22));
+        let coalesced_echo = synth_sc26_stream_mouse_motion(450.0, 500.0, 250.0, 200.0);
+        assert!(warps.consume_event_echo(&coalesced_echo, t0 + Duration::from_millis(25)));
+        let older = synth_sc26_stream_mouse_motion(200.0, 300.0, 0.0, 0.0);
+        assert!(!warps.consume_event_echo(&older, t0 + Duration::from_millis(26)));
+
+        // 3. Platforms that emit no motion event for `SDL_WarpMouseInWindow` expire cleanly past TTL.
+        warps.record(600.0, 400.0, t0 + Duration::from_millis(30));
+        let late_real_motion = synth_sc26_stream_mouse_motion(600.0, 400.0, 10.0, 0.0);
+        assert!(
+            !warps.consume_event_echo(
+                &late_real_motion,
+                t0 + Duration::from_millis(30) + SC26_WARP_ECHO_TTL + Duration::from_millis(10)
+            ),
+            "unmatched pending SC26 warp must expire cleanly past TTL"
+        );
+        assert!(warps.is_empty());
+    }
+
+    #[test]
+    fn sc26_controller_removal_cancels_held_overlay_button_with_zero_click() {
+        use crate::gui::{Gui, Scale};
+        use nightjar_desktop_media::gamepad::Gamepads;
+        use nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent;
+
+        let mut gui = Gui::new();
+        let scale = Scale {
+            pixels_per_point: 1.0,
+            density: 1.0,
+            size: egui::Vec2::new(1280.0, 720.0),
+        };
+        let mut pads = Gamepads::default();
+        let mut clicked = false;
+
+        let run_overlay = |gui: &mut Gui, time: f64, clicked: &mut bool| {
+            let events = gui.take_events();
+            let mut out = gui.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(1280.0, 720.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let rect = egui::Rect::from_center_size(
+                        egui::Pos2::new(640.0, 360.0),
+                        egui::Vec2::new(200.0, 64.0),
+                    );
+                    if ui.put(rect, egui::Button::new("Disconnect")).clicked() {
+                        *clicked = true;
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        run_overlay(&mut gui, 0.0, &mut clicked);
+
+        // Case A: Controller removed / paused for USB arbitration emits `Sc26PointerEvent::Cancel`
+        // while the overlay stays open (`route_local == true`).
+        let _ = route_sc26_stream_pointer(
+            &[
+                Sc26PointerEvent::Move { dx: 0.0, dy: 0.0 },
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: true,
+                },
+            ],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        run_overlay(&mut gui, 0.05, &mut clicked);
+        assert!(gui.ctx.input(|i| i.pointer.primary_down()));
+        assert!(Sc26StreamPointerButtons::load(&gui).primary);
+
+        let cancel_outcome = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Cancel],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(cancel_outcome.gui_changed);
+        assert!(!Sc26StreamPointerButtons::load(&gui).any_held());
+        run_overlay(&mut gui, 0.10, &mut clicked);
+        assert!(!clicked, "controller removal cancel must not click button");
+        assert!(gui.ctx.input(|i| !i.pointer.any_down()));
+        assert_eq!(gui.ctx.input(|i| i.pointer.latest_pos()), None);
+
+        // Case B: `SDL_EVENT_GAMEPAD_REMOVED` triggers direct cancellation (both Control Center
+        // and virtual keyboard dispatch), and any stray trailing button-up is ignored.
+        let _ = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: true,
+                down: true,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        run_overlay(&mut gui, 0.15, &mut clicked);
+        assert!(gui.ctx.input(|i| i.pointer.primary_down()));
+
+        let mut held = Sc26StreamPointerButtons::load(&gui);
+        assert!(cancel_sc26_stream_pointer_buttons_in_gui(
+            &mut gui, scale, &mut held
+        ));
+        held.store(&gui);
+        let stray_up = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: true,
+                down: false,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(!stray_up.gui_changed);
+        run_overlay(&mut gui, 0.20, &mut clicked);
+        assert!(!clicked);
+        assert!(gui.ctx.input(|i| !i.pointer.any_down()));
+
+        // Case C: USB arbitration pauses the last SC26 (`has_sc26 == false`) while the overlay
+        // stays open -> gate transitions false and cancels any held click with zero activation.
+        let _ = route_sc26_stream_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: true,
+                down: true,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        run_overlay(&mut gui, 0.25, &mut clicked);
+        assert!(gui.ctx.input(|i| i.pointer.primary_down()));
+
+        let paused_gate = Sc26StreamPointerGate {
+            sc26_route_local: true,
+            away: false,
+            focused: true,
+            has_sc26: false,
+            sends_controllers: true,
+            mic_only: false,
+            menu_visible: true,
+            curtain_takes_pointer: false,
+            pc_keyboard_visible: false,
+            radial_wheel_visible: false,
+        };
+        assert!(!paused_gate.allowed());
+        let paused_outcome =
+            route_sc26_stream_pointer(&[], paused_gate.allowed(), scale, &mut gui, |ev, size| {
+                pads.apply_sc26_menu_pointer(ev, size, None)
+            });
+        assert!(paused_outcome.gui_changed);
+        assert!(!Sc26StreamPointerButtons::load(&gui).any_held());
+        run_overlay(&mut gui, 0.30, &mut clicked);
+        assert!(!clicked);
+        assert!(gui.ctx.input(|i| !i.pointer.any_down()));
+    }
 }

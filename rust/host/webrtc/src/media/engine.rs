@@ -23,6 +23,13 @@ use str0m::media::{Frequency, MediaTime, Pt};
 use str0m::net::{Protocol, Receive};
 use str0m::{Event, Input, Output, Rtc};
 
+/// How long a host ICE restart offer may wait for its answer before it is expired and a
+/// replacement is offered: past the restart cooldown (the next trigger the state machine
+/// would lose to the pending offer), yet well inside the disconnect grace
+/// ([`crate::ice_resilience::DISCONNECT_GRACE`], 12 s), so the replacement still has time
+/// to be answered. A lost answer must not disable ICE restart for the rest of the outage.
+const ICE_RESTART_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// RTP, not RTCP, STUN or DTLS (RFC 7983 demultiplexing, rtcp-mux).
 pub(super) fn is_media_rtp(data: &[u8]) -> bool {
     data.len() > 12 && (128..192).contains(&data[0]) && !(192..224).contains(&data[1])
@@ -43,34 +50,40 @@ fn read_leb128(data: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// Parse one AV1 OBU at `at`, returning `(end, keep)` where `keep` is false for temporal delimiters.
+fn parse_av1_obu(data: &[u8], at: usize) -> Result<(usize, bool)> {
+    const OBU_TEMPORAL_DELIMITER: u8 = 2;
+    let header = data[at];
+    if header & 0x80 != 0 {
+        bail!("AV1 OBU with the forbidden bit set at byte {at}");
+    }
+    let obu_type = (header >> 3) & 0x0f;
+    let header_len = 1 + usize::from(header & 0x04 != 0);
+    let (payload, size_len) = if header & 0x02 != 0 {
+        let size = data.get(at + header_len..).and_then(read_leb128);
+        size.ok_or_else(|| anyhow!("AV1 OBU size is cut off at byte {at}"))?
+    } else {
+        (data.len().saturating_sub(at + header_len), 0)
+    };
+    let end = at + header_len + size_len + payload;
+    if end > data.len() {
+        bail!(
+            "AV1 OBU at byte {at} runs {} bytes past the access unit",
+            end - data.len()
+        );
+    }
+    Ok((end, obu_type != OBU_TEMPORAL_DELIMITER))
+}
+
 /// Drop the temporal-delimiter OBUs: RFC 9628 says not to send them, and the receiver adds its
 /// own. Other OBUs pass byte for byte, moved down in the frame's own buffer.
 pub fn strip_av1_temporal_delimiters(mut data: Vec<u8>) -> Result<Vec<u8>> {
-    const OBU_TEMPORAL_DELIMITER: u8 = 2;
     // Where the next kept OBU goes.
     let mut kept = 0;
     let mut at = 0;
     while at < data.len() {
-        let header = data[at];
-        if header & 0x80 != 0 {
-            bail!("AV1 OBU with the forbidden bit set at byte {at}");
-        }
-        let obu_type = (header >> 3) & 0x0f;
-        let header_len = 1 + usize::from(header & 0x04 != 0);
-        let (payload, size_len) = if header & 0x02 != 0 {
-            let size = data.get(at + header_len..).and_then(read_leb128);
-            size.ok_or_else(|| anyhow!("AV1 OBU size is cut off at byte {at}"))?
-        } else {
-            (data.len().saturating_sub(at + header_len), 0)
-        };
-        let end = at + header_len + size_len + payload;
-        if end > data.len() {
-            bail!(
-                "AV1 OBU at byte {at} runs {} bytes past the access unit",
-                end - data.len()
-            );
-        }
-        if obu_type != OBU_TEMPORAL_DELIMITER {
+        let (end, keep) = parse_av1_obu(&data, at)?;
+        if keep {
             if kept != at {
                 data.copy_within(at..end, kept);
             }
@@ -80,6 +93,31 @@ pub fn strip_av1_temporal_delimiters(mut data: Vec<u8>) -> Result<Vec<u8>> {
     }
     data.truncate(kept);
     Ok(data)
+}
+
+/// Share an AV1 access unit as `Arc<[u8]>` with temporal-delimiter OBUs removed.
+///
+/// When temporal delimiters appear only as a leading prefix (the normal hardware-encoder layout),
+/// slices `&data[start..]` directly into `Arc<[u8]>` in a single copy instead of shifting the
+/// `Vec` in place first and copying again into `Arc`.
+pub(crate) fn share_av1_without_temporal_delimiters(data: Vec<u8>) -> Result<Arc<[u8]>> {
+    let mut at = 0;
+    let mut kept_start: Option<usize> = None;
+    let mut middle_td = false;
+    while at < data.len() {
+        let (end, keep) = parse_av1_obu(&data, at)?;
+        if keep {
+            kept_start.get_or_insert(at);
+        } else if kept_start.is_some() {
+            middle_td = true;
+        }
+        at = end;
+    }
+    if !middle_td {
+        let start = kept_start.unwrap_or(data.len());
+        return Ok(Arc::from(&data[start..]));
+    }
+    Ok(strip_av1_temporal_delimiters(data)?.into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +135,9 @@ pub struct Engine {
     spec: OfferSpec,
     codec: VideoCodec,
     pending_ice_restart: Option<str0m::change::SdpPendingOffer>,
+    /// When the pending restart offer was made, for [`ICE_RESTART_ANSWER_TIMEOUT`]:
+    /// `Some` exactly while `pending_ice_restart` is.
+    pending_ice_restart_since: Option<Instant>,
     /// The advertised host candidate, which incoming datagrams are addressed to.
     pub(super) local: SocketAddr,
     start: Instant,
@@ -113,6 +154,10 @@ pub struct Engine {
     closed: bool,
     /// Since when the ICE path has been down, while it is (mirrored from `ice`).
     pub(super) disconnected_since: Option<Instant>,
+    /// Remote address of the latest primary-video RTP transmission on the active ICE path;
+    /// classifies whether media is on-link or WAN for pacing. Cleared on ICE handover/disconnect
+    /// so the next path is classified from its first video packet, never from control traffic.
+    media_destination: Option<SocketAddr>,
     ice: IceRestartState,
     bwe: WebRtcBwe,
     /// RTP timestamp and accumulated wire bytes of the video frame currently being emitted in `poll`.
@@ -161,6 +206,7 @@ impl Engine {
             spec: spec.clone(),
             codec: spec.video.codec,
             pending_ice_restart: None,
+            pending_ice_restart_since: None,
             local,
             start,
             authenticated,
@@ -174,6 +220,7 @@ impl Engine {
             connected: false,
             closed: false,
             disconnected_since: None,
+            media_destination: None,
             ice: IceRestartState::default(),
             bwe: WebRtcBwe::new(negotiated_video_kbps),
             emitting_rtp_ts: None,
@@ -205,6 +252,16 @@ impl Engine {
         std::mem::take(&mut self.frame_wire_bytes)
     }
 
+    /// Current bounded video bitrate target (kbps) from the TWCC BWE controller.
+    pub fn bwe_target_kbps(&self) -> u32 {
+        self.bwe.target_kbps()
+    }
+
+    /// Remote address of the selected ICE media path, once outbound media has used it.
+    pub fn media_destination(&self) -> Option<SocketAddr> {
+        self.media_destination
+    }
+
     /// Datagrams dropped as not the peer's, and ones str0m refused, since the start.
     pub fn dropped_datagrams(&self) -> (u64, u64) {
         (self.rejected, self.failed)
@@ -220,6 +277,11 @@ impl Engine {
         self.drain_outgoing().collect()
     }
 
+    #[cfg(test)]
+    pub(super) fn inject_transmit(&mut self, destination: SocketAddr, data: Vec<u8>) {
+        self.on_transmit(destination, data);
+    }
+
     pub fn take_events(&mut self) -> Vec<TransportEvent> {
         std::mem::take(&mut self.events)
     }
@@ -232,11 +294,38 @@ impl Engine {
     /// local host candidates. Returns the edited SDP offer text to send over signalling, or
     /// `Ok(None)` if an ICE restart offer is already in flight.
     pub fn begin_ice_restart(&mut self) -> Result<Option<String>> {
-        self.start_ice_restart(false)
+        self.start_ice_restart(Instant::now())
     }
 
-    fn start_ice_restart(&mut self, replace_pending: bool) -> Result<Option<String>> {
-        if !replace_pending && self.pending_ice_restart.is_some() {
+    /// Expire the pending restart offer once it has waited
+    /// [`ICE_RESTART_ANSWER_TIMEOUT`] unanswered, so a lost answer cannot
+    /// disable ICE restart for the rest of the outage. Returns `true` when
+    /// an offer was expired.
+    fn expire_pending_ice_restart(&mut self, now: Instant) -> bool {
+        let Some(since) = self.pending_ice_restart_since else {
+            return false;
+        };
+        if self.pending_ice_restart.is_none()
+            || now.saturating_duration_since(since) < ICE_RESTART_ANSWER_TIMEOUT
+        {
+            return false;
+        }
+        self.pending_ice_restart = None;
+        self.pending_ice_restart_since = None;
+        tracing::warn!(
+            "webrtc: an ICE restart offer went unanswered for {ICE_RESTART_ANSWER_TIMEOUT:?}; expiring it so a replacement can be offered"
+        );
+        true
+    }
+
+    /// Start a restart only while none is in flight: a second trigger while an offer waits for
+    /// its answer is skipped, never overwriting the pending offer the client is answering.
+    /// The pending offer clears when its answer lands, when ICE recovers on its own, when
+    /// the disconnect grace ends the session, or when it expires unanswered after
+    /// [`ICE_RESTART_ANSWER_TIMEOUT`].
+    fn start_ice_restart(&mut self, now: Instant) -> Result<Option<String>> {
+        self.expire_pending_ice_restart(now);
+        if self.pending_ice_restart.is_some() {
             return Ok(None);
         }
         let mut api = self.rtc.sdp_api();
@@ -246,6 +335,7 @@ impl Engine {
         };
         let sdp = crate::sdp::edit_offer(&offer.to_sdp_string(), &self.spec)?;
         self.pending_ice_restart = Some(pending);
+        self.pending_ice_restart_since = Some(now);
         Ok(Some(sdp))
     }
 
@@ -259,6 +349,7 @@ impl Engine {
         let answer = str0m::change::SdpAnswer::from_sdp_string(&text)
             .map_err(|e| anyhow!("unparsable ICE restart answer: {e}"))?;
         let pending = self.pending_ice_restart.take().unwrap();
+        self.pending_ice_restart_since = None;
         self.rtc
             .sdp_api()
             .accept_answer(pending, answer)
@@ -340,9 +431,31 @@ impl Engine {
             .handle_input(Input::Timeout(now))
             .map_err(|e| anyhow!("webrtc transport failed: {e}"))?;
         let wake = self.poll(now)?;
+        // An offer whose answer was lost expires here, and a replacement is
+        // offered at once while the path is still down: the restart state
+        // machine's own triggers may already be spent (a trigger lost to
+        // the pending offer during its cooldown), so waiting for the next
+        // one would leave the rest of the grace with no restart in flight.
+        if self.expire_pending_ice_restart(now) && self.ice.is_disconnected() && !self.closed {
+            match self.start_ice_restart(now) {
+                Ok(Some(offer_sdp)) => {
+                    tracing::warn!(
+                        "webrtc: ICE path stayed down and the restart offer expired unanswered; generated a replacement ICE restart offer"
+                    );
+                    self.events
+                        .push(TransportEvent::IceRestartNeeded { offer_sdp });
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        "webrtc: failed to generate replacement ICE restart offer: {error:#}"
+                    );
+                }
+            }
+        }
         match self.ice.poll(now) {
             IceAction::None => {}
-            IceAction::TriggerRestart => match self.start_ice_restart(true) {
+            IceAction::TriggerRestart => match self.start_ice_restart(now) {
                 Ok(Some(offer_sdp)) => {
                     tracing::warn!(
                         "webrtc: ICE path stayed down past fast-recovery threshold; generated ICE restart offer"
@@ -351,7 +464,9 @@ impl Engine {
                         .push(TransportEvent::IceRestartNeeded { offer_sdp });
                 }
                 Ok(None) => {
-                    tracing::debug!("webrtc: ICE restart requested but produced no SDP changes");
+                    tracing::debug!(
+                        "webrtc: ICE restart requested but one is already in flight (or produced no SDP changes)"
+                    );
                 }
                 Err(error) => {
                     tracing::warn!("webrtc: failed to generate ICE restart offer: {error:#}");
@@ -364,6 +479,8 @@ impl Engine {
                         DISCONNECT_TIMEOUT
                     );
                     self.closed = true;
+                    self.pending_ice_restart = None;
+                    self.pending_ice_restart_since = None;
                 }
             }
         }
@@ -385,36 +502,47 @@ impl Engine {
                 Output::Timeout(at) => return Ok(at.max(now)),
                 Output::Transmit(t) => {
                     let data: Vec<u8> = t.contents.into();
-                    // Only video waits for the pacer. The payload type sits in the clear.
-                    let rtp_pt = is_media_rtp(&data).then(|| data[1] & 0x7f);
-                    let paced = rtp_pt.is_some_and(|pt| pt != AUDIO_PT);
-                    // Track per-frame wire size on primary video RTP only (`VIDEO_PT`), never
-                    // RTX retransmissions whose timestamps belong to older retransmitted frames.
-                    if paced && rtp_pt == Some(VIDEO_PT) {
-                        let ts = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
-                        let wire = data.len()
-                            + network_pacing::overhead(t.destination.ip().to_canonical().is_ipv6());
-                        if self.emitting_rtp_ts == Some(ts) {
-                            self.emitting_frame_bytes += wire;
-                        } else {
-                            self.emitting_rtp_ts = Some(ts);
-                            self.emitting_frame_bytes = wire;
-                        }
-                        self.frame_wire_bytes =
-                            self.frame_wire_bytes.max(self.emitting_frame_bytes);
-                        if data[1] & 0x80 != 0 {
-                            self.emitting_rtp_ts = None;
-                        }
-                    }
-                    self.outgoing.push_back(Outgoing {
-                        destination: t.destination,
-                        data,
-                        paced,
-                    });
+                    self.on_transmit(t.destination, data);
                 }
                 Output::Event(event) => self.on_event(now, event),
             }
         }
+    }
+
+    /// Stage one datagram str0m wants to send, classifying the primary-video RTP that carries
+    /// the active media path and pacing it. STUN, DTLS, RTCP, audio and RTX control traffic never
+    /// reclassify the path because they may be addressed to a different ICE candidate.
+    fn on_transmit(&mut self, destination: SocketAddr, data: Vec<u8>) {
+        // Only primary video (`VIDEO_PT`) waits for the pacer; audio (`AUDIO_PT`) and
+        // RTX retransmissions (`VIDEO_RTX_PT`) go unpaced so NACK recovery leaves
+        // immediately and survives `drop_paced()`. The payload type sits in the clear.
+        let rtp_pt = is_media_rtp(&data).then(|| data[1] & 0x7f);
+        let paced = rtp_pt == Some(VIDEO_PT);
+        if paced {
+            if self.connected && self.disconnected_since.is_none() {
+                self.media_destination = Some(destination);
+            }
+            // Track per-frame wire size on primary video RTP only (`VIDEO_PT`), never
+            // RTX retransmissions whose timestamps belong to older retransmitted frames.
+            let ts = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            let wire =
+                data.len() + network_pacing::overhead(destination.ip().to_canonical().is_ipv6());
+            if self.emitting_rtp_ts == Some(ts) {
+                self.emitting_frame_bytes += wire;
+            } else {
+                self.emitting_rtp_ts = Some(ts);
+                self.emitting_frame_bytes = wire;
+            }
+            self.frame_wire_bytes = self.frame_wire_bytes.max(self.emitting_frame_bytes);
+            if data[1] & 0x80 != 0 {
+                self.emitting_rtp_ts = None;
+            }
+        }
+        self.outgoing.push_back(Outgoing {
+            destination,
+            data,
+            paced,
+        });
     }
 
     pub(super) fn on_event(&mut self, now: Instant, event: Event) {
@@ -432,17 +560,24 @@ impl Engine {
                     // it, Disconnected is an outage and Checking is ICE searching for a new pair
                     // (a handover): the path is down until a pair is back.
                     IceConnectionState::Disconnected | IceConnectionState::Checking => {
-                        if self.connected && self.ice.on_disconnected(now) {
-                            tracing::warn!("webrtc: the ICE path is down");
-                            self.disconnected_since = self.ice.disconnected_since();
-                            self.events.push(TransportEvent::Disconnected);
+                        if self.connected {
+                            // Any handover or outage invalidates the cached pacing destination;
+                            // the first primary video RTP on the new path reclassifies it.
+                            self.media_destination = None;
+                            if self.ice.on_disconnected(now) {
+                                tracing::warn!("webrtc: the ICE path is down");
+                                self.disconnected_since = self.ice.disconnected_since();
+                                self.events.push(TransportEvent::Disconnected);
+                            }
                         }
                     }
                     IceConnectionState::Connected | IceConnectionState::Completed
                         if self.ice.on_reconnected() =>
                     {
                         self.pending_ice_restart = None;
+                        self.pending_ice_restart_since = None;
                         self.disconnected_since = None;
+                        self.media_destination = None;
                         self.bwe.on_ice_reconnected();
                         tracing::info!("webrtc: the ICE path is back");
                         self.events.push(TransportEvent::Reconnected);

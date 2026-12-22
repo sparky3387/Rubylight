@@ -13,7 +13,9 @@ use sdl3_sys::everything::*;
 
 #[cfg(any(windows, test))]
 use super::scanline::Follow;
-use super::scanline::{busy, decide, Beam, CalibrationError, Evidence, RestartCheck, Sample, Verdict};
+use super::scanline::{
+    Beam, CalibrationError, Evidence, RestartCheck, Sample, Verdict, busy, decide,
+};
 
 /// The share of the display's rate a stream that ran the check at a busy one (`busy`, 70%) has to
 /// slow below before the display is measured again: a rate that hovers about 70% does not restart
@@ -31,7 +33,11 @@ pub struct ScanReport {
 
 impl ScanReport {
     pub fn new(sample: Option<Sample>, verdict: &Verdict) -> Self {
-        Self { line: sample.map(|s| s.line), vblank: sample.map(|s| s.vblank), reason: verdict.code() }
+        Self {
+            line: sample.map(|s| s.line),
+            vblank: sample.map(|s| s.vblank),
+            reason: verdict.code(),
+        }
     }
 }
 
@@ -50,10 +56,17 @@ fn take_current<T>(slot: &Slot<T>, generation: u32) -> Option<T> {
 
 /// "median 0.95 ms, longest 5.1 ms" of the delays, or what it was when none began.
 fn delays(delays: &[u64]) -> String {
-    if delays.is_empty() { return "never".into(); }
+    if delays.is_empty() {
+        return "never".into();
+    }
     let mut sorted = delays.to_vec();
     sorted.sort_unstable();
-    format!("median {:.2} ms, longest {:.2} ms ({} presents that began a scan)", sorted[sorted.len() / 2] as f64 / 1e6, sorted[sorted.len() - 1] as f64 / 1e6, sorted.len())
+    format!(
+        "median {:.2} ms, longest {:.2} ms ({} presents that began a scan)",
+        sorted[sorted.len() / 2] as f64 / 1e6,
+        sorted[sorted.len() - 1] as f64 / 1e6,
+        sorted.len()
+    )
 }
 
 /// Presents per second over the last second or so: what the display is asked to show, which can be
@@ -90,8 +103,12 @@ impl PresentRate {
         }
         self.recent_count += 1;
         if self.recent_count >= Self::RECENT {
-            let elapsed = self.recent_since.map_or(0.0, |recent| at.duration_since(recent).as_secs_f64());
-            if elapsed > 0.0 { self.recent = Some(f64::from(self.recent_count) / elapsed); }
+            let elapsed = self
+                .recent_since
+                .map_or(0.0, |recent| at.duration_since(recent).as_secs_f64());
+            if elapsed > 0.0 {
+                self.recent = Some(f64::from(self.recent_count) / elapsed);
+            }
             (self.recent_since, self.recent_count) = (Some(at), 0);
         }
     }
@@ -180,6 +197,8 @@ pub struct RaceProbe {
     /// None without DRM's display check (gamescope).
     #[cfg(target_os = "linux")]
     drm_reader: Option<DrmReader>,
+    #[cfg(target_os = "linux")]
+    wayland: WaylandGrid,
 }
 
 impl RaceProbe {
@@ -217,34 +236,52 @@ impl RaceProbe {
             drm: None,
             #[cfg(target_os = "linux")]
             drm_reader: None,
+            #[cfg(target_os = "linux")]
+            wayland: WaylandGrid::default(),
         }
     }
 
     /// What a verdict looks like for a CSV row.
-    pub fn report(&self, sample: Option<Sample>) -> ScanReport { ScanReport::new(sample, &self.verdict) }
+    pub fn report(&self, sample: Option<Sample>) -> ScanReport {
+        ScanReport::new(sample, &self.verdict)
+    }
 
     /// The overlay's value for the "Beam race" line.
-    pub fn line(&self) -> String { self.verdict.line() }
+    pub fn line(&self) -> String {
+        self.verdict.line()
+    }
 
     /// What the display check says so far.
-    pub fn verdict(&self) -> &Verdict { &self.verdict }
+    pub fn verdict(&self) -> &Verdict {
+        &self.verdict
+    }
 
     /// The restart check so far: the presents it tested and those that started no scan.
-    pub fn restart_check(&self) -> RestartCheck { self.check }
+    pub fn restart_check(&self) -> RestartCheck {
+        self.check
+    }
 
     /// The identity of the monitor whose scan line the probe reads: its device interface path
     /// (`\\?\DISPLAY#...#{...}`), or the GDI output name where Windows names no monitor. What
     /// `scan_untrusted.json` keeps an untrusted display by.
     pub fn display_id(&self) -> Option<&str> {
         #[cfg(windows)]
-        { self.scan.as_ref().map(super::scanline::Scanline::display_id) }
+        {
+            self.scan
+                .as_ref()
+                .map(super::scanline::Scanline::display_id)
+        }
         #[cfg(not(windows))]
-        { None }
+        {
+            None
+        }
     }
 
     /// The display scans at its own rate whatever is presented ("no VRR"), so a tearing present
     /// tears: the stream is better off with V-Sync.
-    pub fn fixed_refresh(&self) -> bool { self.verdict.fixed_refresh() }
+    pub fn fixed_refresh(&self) -> bool {
+        self.verdict.fixed_refresh()
+    }
 
     /// The scan of the window's display, once calibrated.
     pub fn beam(&self) -> Option<Beam> {
@@ -272,11 +309,17 @@ impl RaceProbe {
                 // Another display has another scan: whatever was measured is not about this one.
                 self.forget();
                 if follow == Follow::Lost {
-                    eprintln!("nightjar: {}: the scan line of the monitor the window moved to cannot be read", self.topic);
+                    eprintln!(
+                        "nightjar: {}: the scan line of the monitor the window moved to cannot be read",
+                        self.topic
+                    );
                     self.scanline_ok = false;
                     return false;
                 }
-                eprintln!("nightjar: {}: the window moved to another monitor, measuring it again", self.topic);
+                eprintln!(
+                    "nightjar: {}: the window moved to another monitor, measuring it again",
+                    self.topic
+                );
                 true
             }
         }
@@ -285,12 +328,16 @@ impl RaceProbe {
     /// Measures the display again from the next present: a stream that a "no VRR" verdict turned
     /// to V-Sync looks again now and then (`present::VrrPacing::recheck_due`). The calibration and
     /// the scan line readings run off the render thread as at the start.
-    pub fn recheck(&mut self) { self.recheck_asked = true; }
+    pub fn recheck(&mut self) {
+        self.recheck_asked = true;
+    }
 
     /// What `recheck` asked for: drops what was measured, a "no VRR" verdict too. Returns whether
     /// the display has to be calibrated again.
     fn apply_recheck(&mut self) -> bool {
-        if !std::mem::take(&mut self.recheck_asked) { return false; }
+        if !std::mem::take(&mut self.recheck_asked) {
+            return false;
+        }
         eprintln!("nightjar: {}: measuring the display again", self.topic);
         self.forget();
         true
@@ -312,45 +359,63 @@ impl RaceProbe {
         {
             self.drm = None;
             self.settle.restart();
+            self.wayland = WaylandGrid::default();
         }
     }
 
     /// Whether this present feeds the restart check: it is still running and the present goes
     /// straight to a fullscreen window.
-    fn checking(&self) -> bool { self.check.running() && self.direct == Some(true) }
+    fn checking(&self) -> bool {
+        self.check.running() && self.direct == Some(true)
+    }
 
     /// What the window and the stream's rate mean for what was measured so far, ahead of the
     /// present's check. Returns whether the display has to be measured again. A display found to
     /// scan at its own rate stays so: the window and the rate do not change the display.
     fn apply_surroundings(&mut self, around: Surroundings) -> bool {
-        if around.focused { self.had_focus = true; }
+        if around.focused {
+            self.had_focus = true;
+        }
         self.covered = around.fullscreen && self.had_focus && !around.focused;
         let direct = around.fullscreen && !self.covered;
         let was = self.direct.replace(direct);
-        if self.fixed_refresh() { return false; }
+        if self.fixed_refresh() {
+            return false;
+        }
         if was == Some(false) && direct {
             // A composed window shows its presents at the compositor's refresh: a calibration and
             // presents from then say nothing about how the display follows this one's.
-            eprintln!("nightjar: {}: the window went fullscreen, measuring the display again", self.topic);
+            eprintln!(
+                "nightjar: {}: the window went fullscreen, measuring the display again",
+                self.topic
+            );
             self.forget();
             return true;
         }
         // A check that passed saw the display follow presents: no rate changes that.
         let display_hz = self.beam().map_or(0.0, |beam| beam.refresh_hz);
-        if display_hz <= 0.0 || self.check.passed() { return false; }
+        if display_hz <= 0.0 || self.check.passed() {
+            return false;
+        }
         let content_hz = self.rate.content_hz(around.content_hz);
         if busy(self.check_hz, display_hz) && content_hz < display_hz * SLOWER {
             // Presents at a busy rate never let a display idle, VRR or not, and the ones it tested
             // can miss behind a deep queue: what the check saw then, starved or failed, would read
             // as a fixed refresh at the slower rate.
-            eprintln!("nightjar: {}: the stream slowed to {content_hz:.0} presents a second, measuring the display again", self.topic);
+            eprintln!(
+                "nightjar: {}: the stream slowed to {content_hz:.0} presents a second, measuring the display again",
+                self.topic
+            );
             self.forget();
             return true;
         }
         if self.checking() {
             self.check_hz = self.check_hz.max(content_hz);
             if let Some(hz) = self.rate.hz {
-                self.check_rates = Some(self.check_rates.map_or((hz, hz), |(low, high)| (low.min(hz), high.max(hz))));
+                self.check_rates = Some(
+                    self.check_rates
+                        .map_or((hz, hz), |(low, high)| (low.min(hz), high.max(hz))),
+                );
             }
         }
         false
@@ -366,7 +431,9 @@ impl RaceProbe {
         let again = self.apply_surroundings(around);
         #[cfg(windows)]
         self.collect_outcomes();
-        if self.checking() { test(self); }
+        if self.checking() {
+            test(self);
+        }
         self.decide(around);
         moved || rechecked || again
     }
@@ -380,8 +447,17 @@ impl RaceProbe {
                 eprintln!(
                     "nightjar: {}: scan {:.2} ms, {} rows behind {} lines of blanking, {:.1} lines per ms, {:.1} Hz at the top, \
                      {:.0}% of the readings in the blanking, idling counted from line {}, longest idle {:.1} ms, {} scans, {:.0} presents a second",
-                    self.topic, beam.scan_ns as f64 / 1e6, beam.rows, beam.blank_rows, beam.lines_per_ms, beam.refresh_hz, beam.vblank_fraction * 100.0,
-                    beam.idle_from, beam.longest_idle_ns as f64 / 1e6, beam.scans, self.rate.content_hz(around.content_hz)
+                    self.topic,
+                    beam.scan_ns as f64 / 1e6,
+                    beam.rows,
+                    beam.blank_rows,
+                    beam.lines_per_ms,
+                    beam.refresh_hz,
+                    beam.vblank_fraction * 100.0,
+                    beam.idle_from,
+                    beam.longest_idle_ns as f64 / 1e6,
+                    beam.scans,
+                    self.rate.content_hz(around.content_hz)
                 );
             }
         }
@@ -389,14 +465,24 @@ impl RaceProbe {
             self.check_said = true;
             eprintln!(
                 "nightjar: {}: restart check over {} presents: {} tested, {} did not start a scan within {} ms; scan began after {}",
-                self.topic, self.check.frames, self.check.tested, self.check.missed, super::scanline::RESTART_WINDOW_NS / 1_000_000, delays(&self.delays)
+                self.topic,
+                self.check.frames,
+                self.check.tested,
+                self.check.missed,
+                super::scanline::RESTART_WINDOW_NS / 1_000_000,
+                delays(&self.delays)
             );
         }
         // A display found to scan at its own rate stays so until the window moves to another one or
         // a `recheck`: the V-Sync it gets presents without tearing, which would otherwise become the
         // reason (a recheck is given the tearing the stream had before it).
-        if self.fixed_refresh() { return; }
-        let display_hz = match &self.beam { Some(Ok(beam)) => beam.refresh_hz, _ => 0.0 };
+        if self.fixed_refresh() {
+            return;
+        }
+        let display_hz = match &self.beam {
+            Some(Ok(beam)) => beam.refresh_hz,
+            _ => 0.0,
+        };
         self.verdict = decide(&Evidence {
             tearing: around.tearing,
             scanline: self.scanline_ok,
@@ -415,12 +501,15 @@ impl RaceProbe {
 
 #[cfg(windows)]
 mod win {
-    use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
+    use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError, channel, sync_channel};
     use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::HWND;
 
-    use super::super::scanline::{calibrate_scan, restart, restart_delay_ns, sleep_restart_poll, Beam, CalibrationError, Follow, Restart, Sample, Scanline, RESTART_WINDOW_NS};
+    use super::super::scanline::{
+        Beam, CalibrationError, Follow, RESTART_WINDOW_NS, Restart, Sample, Scanline,
+        calibrate_scan, restart, restart_delay_ns, sleep_restart_poll,
+    };
     use super::{RaceProbe, Surroundings};
 
     /// How long the calibration reads the scan line, and how often.
@@ -465,16 +554,25 @@ mod win {
             let (results, outcomes) = channel::<Outcome>();
             // HWND is a plain handle value; the thread opens its own adapter on it.
             let handle = window.0 as usize;
-            std::thread::Builder::new().name("beam-restart".into()).spawn(move || watch(handle, clock, queue, results)).ok()?;
+            std::thread::Builder::new()
+                .name("beam-restart".into())
+                .spawn(move || watch(handle, clock, queue, results))
+                .ok()?;
             Some(Self { jobs, outcomes })
         }
     }
 
     fn watch(handle: usize, clock: Instant, queue: Receiver<Job>, results: Sender<Outcome>) {
         // The same clock as the render thread's readings, so the times compare.
-        let Some(mut scan) = Scanline::open(HWND(handle as *mut _), clock) else { return };
+        let Some(mut scan) = Scanline::open(HWND(handle as *mut _), clock) else {
+            return;
+        };
         for job in queue {
-            let mut outcome = Outcome { restart: Restart::NotTested, delay_ns: None, generation: job.generation };
+            let mut outcome = Outcome {
+                restart: Restart::NotTested,
+                delay_ns: None,
+                generation: job.generation,
+            };
             let now = clock.elapsed().as_nanos() as u64;
             if scan.follow_window() == Follow::Same && now <= job.returned_ns + LATE_START_NS {
                 let end = job.returned_ns + RESTART_WINDOW_NS;
@@ -482,14 +580,18 @@ mod win {
                 while (clock.elapsed().as_nanos() as u64) < end {
                     if let Some(sample) = scan.sample() {
                         after.push(sample);
-                        if !sample.vblank { break; }
+                        if !sample.vblank {
+                            break;
+                        }
                     }
                     sleep_restart_poll(clock.elapsed().as_nanos() as u64, end);
                 }
                 outcome.delay_ns = restart_delay_ns(&after, &job.beam, job.before.at_ns);
                 outcome.restart = restart(&job.before, &after, &job.beam, job.longest_idle_ns);
             }
-            if results.send(outcome).is_err() { return; }
+            if results.send(outcome).is_err() {
+                return;
+            }
         }
     }
 
@@ -502,7 +604,11 @@ mod win {
             probe.scan = scan;
             match &probe.scan {
                 Some(scan) => {
-                    eprintln!("nightjar: {topic}: reading the scan line of {} ({} rows)", scan.device_name(), scan.rows());
+                    eprintln!(
+                        "nightjar: {topic}: reading the scan line of {} ({} rows)",
+                        scan.device_name(),
+                        scan.rows()
+                    );
                     probe.helper = Helper::spawn(window, scan.clock());
                     if probe.helper.is_none() {
                         eprintln!("nightjar: {topic}: could not start the restart check's thread");
@@ -510,7 +616,9 @@ mod win {
                     }
                     probe.calibrate_in_background(window);
                 }
-                None => eprintln!("nightjar: {topic}: the scan line of the window's monitor cannot be read (D3DKMTGetScanLine)"),
+                None => eprintln!(
+                    "nightjar: {topic}: the scan line of the window's monitor cannot be read (D3DKMTGetScanLine)"
+                ),
             }
             probe.decide(around);
             probe
@@ -521,15 +629,22 @@ mod win {
             let generation = self.generation;
             // HWND is a plain handle value; the thread opens its own adapter on it.
             let handle = window.0 as usize;
-            let spawned = std::thread::Builder::new().name("beam-calibration".into()).spawn(move || {
-                let outcome = match Scanline::open(HWND(handle as *mut _), Instant::now()) {
-                    Some(scan) => calibrate_scan(&scan, CALIBRATION, EVERY),
-                    None => Err(CalibrationError::NoScan),
-                };
-                if let Ok(mut slot) = result.lock() { *slot = Some((generation, outcome)); }
-            });
+            let spawned = std::thread::Builder::new()
+                .name("beam-calibration".into())
+                .spawn(move || {
+                    let outcome = match Scanline::open(HWND(handle as *mut _), Instant::now()) {
+                        Some(scan) => calibrate_scan(&scan, CALIBRATION, EVERY),
+                        None => Err(CalibrationError::NoScan),
+                    };
+                    if let Ok(mut slot) = result.lock() {
+                        *slot = Some((generation, outcome));
+                    }
+                });
             if let Err(error) = spawned {
-                eprintln!("nightjar: {}: could not start the calibration: {error}", self.topic);
+                eprintln!(
+                    "nightjar: {}: could not start the calibration: {error}",
+                    self.topic
+                );
                 self.scanline_ok = false;
             }
         }
@@ -544,7 +659,9 @@ mod win {
             let Some(helper) = &self.helper else { return };
             while let Ok(outcome) = helper.outcomes.try_recv() {
                 // A result for the monitor the window has left says nothing about this one.
-                if outcome.generation != self.generation { continue; }
+                if outcome.generation != self.generation {
+                    continue;
+                }
                 if self.check.running() {
                     if let Some(delay) = outcome.delay_ns {
                         self.delays.push(delay);
@@ -563,16 +680,25 @@ mod win {
             self.presents += 1;
             let mut follow = Follow::Same;
             if self.presents.is_multiple_of(FOLLOW_EVERY) {
-                follow = self.scan.as_mut().map_or(Follow::Same, Scanline::follow_window);
-                if follow == Follow::Lost { self.scan = None; }
+                follow = self
+                    .scan
+                    .as_mut()
+                    .map_or(Follow::Same, Scanline::follow_window);
+                if follow == Follow::Lost {
+                    self.scan = None;
+                }
             }
-            if self.fold(around, follow, |probe| probe.test_present(before)) { self.calibrate_in_background(window); }
+            if self.fold(around, follow, |probe| probe.test_present(before)) {
+                self.calibrate_in_background(window);
+            }
         }
 
         /// Hands a present the check takes to the helper when the display idled, or counts it
         /// untested.
         fn test_present(&mut self, before: Option<Sample>) {
-            let (Some(Ok(beam)), Some(before), Some(scan)) = (self.beam, before, &self.scan) else { return };
+            let (Some(Ok(beam)), Some(before), Some(scan)) = (self.beam, before, &self.scan) else {
+                return;
+            };
             let idle = before.vblank && before.line >= beam.idle_from;
             let (mut sent, mut gone) = (false, false);
             if let (true, Some(helper)) = (idle, &self.helper) {
@@ -591,15 +717,22 @@ mod win {
                 }
             }
             if gone {
-                eprintln!("nightjar: {}: the restart check's thread stopped, its scan line cannot be read", self.topic);
+                eprintln!(
+                    "nightjar: {}: the restart check's thread stopped, its scan line cannot be read",
+                    self.topic
+                );
                 self.helper = None;
                 self.scanline_ok = false;
             }
             if idle {
                 // The longest the display idled bounds its own refresh period; this reading counts for the next presents.
-                self.longest_idle_ns = self.longest_idle_ns.max((f64::from(before.line) * 1e6 / beam.lines_per_ms) as u64);
+                self.longest_idle_ns = self
+                    .longest_idle_ns
+                    .max((f64::from(before.line) * 1e6 / beam.lines_per_ms) as u64);
             }
-            if !sent { self.check.push(Restart::NotTested); }
+            if !sent {
+                self.check.push(Restart::NotTested);
+            }
         }
     }
 }
@@ -609,25 +742,38 @@ mod win {
 /// display runs VRR from DRM instead (`drm_vrr`): once the window has been fullscreen and focused
 /// for a second, again when it becomes so after it was not, on a `recheck` and when it moves to
 /// another display. Until a reading comes for a fullscreen, focused window the verdict is
-/// "checking"; a windowed one keeps "no scanline", and so does a reading that cannot tell.
+/// "checking". A windowed stream falls back to its V-Sync setting. An inconclusive
+/// fullscreen reading leaves the verdict to the scan line check.
 #[cfg(not(windows))]
 impl RaceProbe {
     fn start_unavailable(around: Surroundings, topic: &'static str) -> Self {
         let mut probe = Self::new(false, topic);
         #[cfg(target_os = "linux")]
-        { probe.drm_reader = drm_reader(topic, crate::handheld::gamescope()); }
+        {
+            probe.drm_reader = drm_reader(topic, crate::handheld::gamescope());
+        }
         probe.apply_surroundings(around);
         probe.decide_unavailable(around);
         probe
     }
 
-    pub fn before(&self) -> Option<Sample> { None }
+    pub fn before(&self) -> Option<Sample> {
+        None
+    }
 
     fn after_unavailable(&mut self, window: *mut SDL_Window, around: Surroundings) {
         #[cfg(target_os = "linux")]
-        self.fold_unavailable(around, display_of(window), Instant::now(), super::drm_vrr::describe_display);
+        self.fold_unavailable(
+            around,
+            display_of(window),
+            Instant::now(),
+            super::drm_vrr::describe_display,
+        );
         #[cfg(not(target_os = "linux"))]
-        { let _ = window; self.fold_unavailable(around) }
+        {
+            let _ = window;
+            self.fold_unavailable(around)
+        }
     }
 
     /// One present: a recheck, the window, and on Linux when to read DRM (`display`: SDL's id of
@@ -644,13 +790,21 @@ impl RaceProbe {
         self.apply_surroundings(around);
         #[cfg(target_os = "linux")]
         if let Some(reader) = self.drm_reader {
-            match self.settle.present(around.fullscreen && around.focused, display, now) {
+            match self
+                .settle
+                .present(around.fullscreen && around.focused, display, now)
+            {
                 super::drm_vrr::Step::Wait => {}
                 super::drm_vrr::Step::Moved => {
-                    eprintln!("nightjar: {}: the window moved to another display, reading it again", self.topic);
+                    eprintln!(
+                        "nightjar: {}: the window moved to another display, reading it again",
+                        self.topic
+                    );
                     self.forget();
                 }
-                super::drm_vrr::Step::Read => self.read_drm_in_background(reader, describe(display)),
+                super::drm_vrr::Step::Read => {
+                    self.read_drm_in_background(reader, describe(display))
+                }
             }
         }
         self.decide_unavailable(around);
@@ -658,8 +812,119 @@ impl RaceProbe {
 
     fn decide_unavailable(&mut self, around: Surroundings) {
         #[cfg(target_os = "linux")]
-        if self.decide_drm(around) { return; }
+        if self.decide_drm(around) {
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if around.tearing
+            && self.drm_reader.is_some()
+            && self.wayland.fixed
+            && !self.fixed_refresh()
+        {
+            use super::scanline::{RaceCapability, Reason};
+
+            eprintln!(
+                "nightjar: {}: uneven picture spacing on a fixed Wayland refresh grid",
+                self.topic
+            );
+            self.verdict = Verdict::Off(
+                Reason::NoVrr,
+                RaceCapability {
+                    tearing: true,
+                    vrr: false,
+                    flip_inferred: false,
+                    scanline: false,
+                },
+            );
+            self.log_change();
+            return;
+        }
         self.decide(around);
+    }
+}
+
+/// A Wayland compositor can pace the surface at a fixed refresh even when
+/// the physical output is unavailable to us. We bind wp_presentation v1,
+/// where a varying output must report a zero period. Also require a full
+/// display check's worth of vblank-aligned timestamps and recurring errors.
+/// Evenly spaced pictures alone tell us nothing about VRR.
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct WaylandGrid {
+    last: Option<(u32, u64)>,
+    period_ns: u32,
+    expected: u32,
+    aligned: u32,
+    previous_turns: u32,
+    first_hitch_us: Option<u64>,
+    fixed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl WaylandGrid {
+    fn observe(&mut self, shown: &super::wl_presentation::Shown, hz: f32, fps_millihz: u32) {
+        use super::wl_presentation::{Outcome, VSYNC};
+
+        let period = shown.refresh_ns;
+        let display = f64::from(hz);
+        let fps = f64::from(fps_millihz) / 1000.0;
+        let expected = nightjar_policy::vsync::rate_multiple(display, fps).unwrap_or(1);
+        let synced =
+            matches!(shown.outcome, Outcome::Presented { flags, .. } if flags & VSYNC != 0);
+        let Some(at) = shown.glass_us().filter(|_| {
+            synced
+                && expected > 1
+                && period != 0
+                && (1e9 / f64::from(period) - display).abs() <= 0.5
+        }) else {
+            *self = Self::default();
+            return;
+        };
+        let last = self.last.replace((shown.frame, at));
+        let Some((_, previous_us)) = last.filter(|(frame, _)| {
+            self.period_ns == period
+                && self.expected == expected
+                && frame.wrapping_add(1) == shown.frame
+        }) else {
+            *self = Self {
+                period_ns: period,
+                expected,
+                last: self.last,
+                ..Self::default()
+            };
+            return;
+        };
+        let elapsed_ns = at.saturating_sub(previous_us).saturating_mul(1000);
+        let interval = u64::from(period);
+        let turns = elapsed_ns.saturating_add(interval / 2) / interval;
+        // A 60 fps picture on a 120 Hz grid should last two refreshes.
+        // Three followed by one (or the reverse) is the hitch we can fix.
+        if turns == 0
+            || turns.abs_diff(u64::from(expected)) > 1
+            || elapsed_ns.abs_diff(turns * interval) > interval / 64
+        {
+            self.aligned = 0;
+            self.previous_turns = 0;
+            self.first_hitch_us = None;
+            return;
+        }
+        self.aligned = self.aligned.saturating_add(1);
+        let turns = turns as u32;
+        if self.aligned >= super::scanline::FIXED_FRAMES
+            && turns != expected
+            && self.previous_turns + turns == 2 * expected
+        {
+            // Moving to a lower delay after startup can put several pictures
+            // on adjacent vblanks in one burst. Require another such event
+            // at least half a second later, and forget isolated hitches.
+            let first = self.first_hitch_us.get_or_insert(at);
+            match at.saturating_sub(*first) {
+                0..500_000 => {}
+                500_000..=5_000_000 => self.fixed = true,
+                _ => *first = at,
+            }
+        }
+        self.previous_turns = turns;
     }
 }
 
@@ -672,7 +937,9 @@ type DrmReader = fn(&super::drm_vrr::Display) -> super::drm_vrr::Reading;
 /// phase lock can engage, while docked VRR displays (`VRR_ENABLED == 1`) keep Real VRR.
 #[cfg(target_os = "linux")]
 fn drm_reader(topic: &str, gamescope: bool) -> Option<DrmReader> {
-    eprintln!("nightjar: {topic}: no scan line here, reading VRR from DRM once the window is fullscreen and focused");
+    eprintln!(
+        "nightjar: {topic}: no scan line here, reading VRR from DRM once the window is fullscreen and focused"
+    );
     let reader: DrmReader = if gamescope {
         |display| super::drm_vrr::Reading::of_for(super::drm_vrr::outputs(), display, true)
     } else {
@@ -683,33 +950,64 @@ fn drm_reader(topic: &str, gamescope: bool) -> Option<DrmReader> {
 
 #[cfg(target_os = "linux")]
 impl RaceProbe {
+    /// Direct readings take priority. A recheck starts fresh on the next output.
+    pub(super) fn observe_wayland(
+        &mut self,
+        shown: &super::wl_presentation::Shown,
+        hz: f32,
+        fps_millihz: u32,
+    ) {
+        if self.drm_reader.is_some()
+            && !matches!(self.drm, Some(super::drm_vrr::Reading::Vrr { .. }))
+        {
+            self.wayland.observe(shown, hz, fps_millihz);
+        }
+    }
+
     /// Reads the outputs on a thread: the ioctls are quick, but none of it belongs on the render thread.
     fn read_drm_in_background(&mut self, reader: DrmReader, display: super::drm_vrr::Display) {
         let slot = self.drm_slot.clone();
         let generation = self.generation;
-        let spawned = std::thread::Builder::new().name("drm-vrr".into()).spawn(move || {
-            let reading = reader(&display);
-            if let Ok(mut slot) = slot.lock() { *slot = Some((generation, reading)); }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("drm-vrr".into())
+            .spawn(move || {
+                let reading = reader(&display);
+                if let Ok(mut slot) = slot.lock() {
+                    *slot = Some((generation, reading));
+                }
+            });
         if let Err(error) = spawned
             && let Ok(mut slot) = self.drm_slot.lock()
         {
-            *slot = Some((generation, super::drm_vrr::Reading::Unknown(format!("could not start the read: {error}"))));
+            *slot = Some((
+                generation,
+                super::drm_vrr::Reading::Unknown(format!("could not start the read: {error}")),
+            ));
         }
     }
 
     /// Takes a reading for this display into the verdict. Returns false to leave the verdict to
-    /// the scan line check, which has no scan line here: without DRM (gamescope), for a reading
-    /// that cannot tell, and before the first reading while the window is not fullscreen and
-    /// focused. That says "no scanline", or keeps a "no VRR" read before.
+    /// the scan line check if DRM is unavailable or inconclusive, or the window is not
+    /// fullscreen. Window state can then override a previous affirmative DRM reading.
     fn decide_drm(&mut self, around: Surroundings) -> bool {
-        if self.drm_reader.is_none() { return false; }
+        if self.drm_reader.is_none() {
+            return false;
+        }
         if let Some(reading) = take_current(&self.drm_slot, self.generation) {
             eprintln!("nightjar: {}: {}", self.topic, reading.line());
+            if matches!(reading, super::drm_vrr::Reading::Vrr { .. }) {
+                self.wayland = WaylandGrid::default();
+            }
             self.drm = Some(reading);
         }
+        if !around.fullscreen {
+            if self.drm.as_ref().is_some_and(super::drm_vrr::Reading::runs) {
+                self.drm = None;
+            }
+            return false;
+        }
         match self.drm {
-            None if !(around.fullscreen && around.focused) => return false,
+            None if !around.focused => return false,
             Some(super::drm_vrr::Reading::Unknown(_)) => return false,
             _ => {}
         }
@@ -722,25 +1020,37 @@ impl RaceProbe {
 /// SDL's id of the window's display, 0 when not known.
 #[cfg(target_os = "linux")]
 fn display_of(window: *mut SDL_Window) -> u32 {
-    if window.is_null() { return 0; }
+    if window.is_null() {
+        return 0;
+    }
     // SAFETY: a live window.
     unsafe { SDL_GetDisplayForWindow(window) }.0
 }
 
 /// The window and what it presents on, as the presenter sees them now.
-fn surroundings(renderer: *mut SDL_Renderer, mode_tears: bool, content_hz: f64) -> (Surroundings, *mut SDL_Window) {
+fn surroundings(
+    renderer: *mut SDL_Renderer,
+    mode_tears: bool,
+    content_hz: f64,
+) -> (Surroundings, *mut SDL_Window) {
     // SAFETY: a live renderer and the window it draws to.
     let window = unsafe { SDL_GetRenderWindow(renderer) };
     // SAFETY: as above.
     let flags = (!window.is_null()).then(|| unsafe { SDL_GetWindowFlags(window) });
     let has = |flag| flags.is_some_and(|flags| flags & flag != 0);
     #[cfg(windows)]
-    let chain_tears = super::super::media::swapchain_allows_tearing(crate::render_device::live_renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER));
+    let chain_tears =
+        super::super::media::swapchain_allows_tearing(crate::render_device::live_renderer_pointer(
+            renderer,
+            SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER,
+        ));
     #[cfg(not(windows))]
     let chain_tears = true;
     let surroundings = Surroundings {
         tearing: mode_tears && chain_tears,
-        fullscreen: has(SDL_WINDOW_FULLSCREEN),
+        fullscreen: has(SDL_WINDOW_FULLSCREEN)
+            || crate::kms::active()
+            || crate::handheld::gamescope(),
         focused: has(SDL_WINDOW_INPUT_FOCUS),
         content_hz,
     };
@@ -750,29 +1060,54 @@ fn surroundings(renderer: *mut SDL_Renderer, mode_tears: bool, content_hz: f64) 
 #[cfg(windows)]
 fn hwnd_of(window: *mut SDL_Window) -> windows::Win32::Foundation::HWND {
     // SAFETY: a live window; the property is its HWND.
-    let hwnd = unsafe { SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, std::ptr::null_mut()) };
+    let hwnd = unsafe {
+        SDL_GetPointerProperty(
+            SDL_GetWindowProperties(window),
+            SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+            std::ptr::null_mut(),
+        )
+    };
     windows::Win32::Foundation::HWND(hwnd)
 }
 
 impl RaceProbe {
     /// Starts the probe for the stream's renderer. `mode_tears`: the pacing mode presents with
     /// tearing (everything but V-Sync). `topic` starts its log lines.
-    pub fn begin(renderer: *mut SDL_Renderer, mode_tears: bool, content_hz: f64, topic: &'static str) -> Self {
+    pub fn begin(
+        renderer: *mut SDL_Renderer,
+        mode_tears: bool,
+        content_hz: f64,
+        topic: &'static str,
+    ) -> Self {
         let (around, window) = surroundings(renderer, mode_tears, content_hz);
         #[cfg(windows)]
-        { Self::start(hwnd_of(window), around, topic) }
+        {
+            Self::start(hwnd_of(window), around, topic)
+        }
         #[cfg(not(windows))]
-        { let _ = window; Self::start_unavailable(around, topic) }
+        {
+            let _ = window;
+            Self::start_unavailable(around, topic)
+        }
     }
 
     /// After a present call returned. `before` is `before()`'s reading from just ahead of it.
-    pub fn after_present(&mut self, renderer: *mut SDL_Renderer, before: Option<Sample>, mode_tears: bool, content_hz: f64) {
+    pub fn after_present(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        before: Option<Sample>,
+        mode_tears: bool,
+        content_hz: f64,
+    ) {
         self.rate.note(Instant::now());
         let (around, window) = surroundings(renderer, mode_tears, content_hz);
         #[cfg(windows)]
         self.after(hwnd_of(window), before, around);
         #[cfg(not(windows))]
-        { let _ = before; self.after_unavailable(window, around) }
+        {
+            let _ = before;
+            self.after_unavailable(window, around)
+        }
     }
 }
 

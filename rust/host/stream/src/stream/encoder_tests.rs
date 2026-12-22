@@ -14,6 +14,7 @@ pub(super) struct MockEncoder {
     pub(super) fault_directory: Option<PathBuf>,
     pub(super) removed: Option<DeviceLost>,
     pub(super) poll_failure: bool,
+    pub(super) input_pending: bool,
     /// What the encoder arms for its output, and whether its poll returns at once.
     pub(super) event: Option<butterpollo_win_graphics::timing::Signal>,
     pub(super) immediate: bool,
@@ -31,6 +32,7 @@ pub(super) fn frame(idr: bool) -> Encoded {
         reencoded: false,
         frame_cap_target: None,
         latency: None,
+        ready_at: None,
         presentation: None,
     }
 }
@@ -56,6 +58,9 @@ impl EncoderOutput for MockEncoder {
         self.limit.unwrap_or(encoder_backlog::DEFAULT_LIMIT)
     }
     fn log_stall(&self) {}
+    fn input_pending(&self) -> bool {
+        self.input_pending
+    }
     fn device_removed(&self) -> Option<DeviceLost> {
         self.removed
     }
@@ -107,6 +112,7 @@ impl Stream {
             rtsp_counter: Default::default(),
             rtsp_received: Default::default(),
             preparation: Default::default(),
+            limiter_policy: Default::default(),
             vrr_requested: false,
             host_audio: false,
             requested_rate: 0,
@@ -164,19 +170,19 @@ impl Stream {
             .as_ref()
             .is_some_and(|e| self.recovery.backlog(e) >= e.backlog_limit())
         {
-            let since = self.recovery.backlog_since;
+            let timer = self.recovery.full_backlog;
             let Some(output) = self.recovery.poll_full(
                 &mut self.encoder,
                 &self.session.launch.warnings,
                 || now,
             )?
             else {
-                self.waits.push(now.duration_since(since.unwrap()));
+                self.waits.push(timer.unwrap().elapsed(now));
                 return Ok(());
             };
             output
         } else {
-            self.recovery.backlog_since = None;
+            self.recovery.full_backlog = None;
             if self.encoder.is_none() {
                 self.encoder = Some(MockEncoder::default());
                 self.recovery.recreated(&self.session);
@@ -310,7 +316,7 @@ fn an_amf_repeat_stall_checks_removal_before_recreating_only_the_encoder() -> Re
     let now = Instant::now();
     let loss = DeviceLost(0x887a0006_u32 as i32);
     let mut recovery = EncoderRecovery {
-        backlog_since: Some(now),
+        full_backlog: Some(encoder_backlog::StallTimer::new(now)),
         ..Default::default()
     };
     let mut encoder = Some(MockEncoder {
@@ -329,6 +335,67 @@ fn an_amf_repeat_stall_checks_removal_before_recreating_only_the_encoder() -> Re
         "notify capture before entering vendor teardown"
     );
     assert!(!recovery.pending(encoder.as_ref().unwrap()));
+    Ok(())
+}
+
+#[test]
+fn slow_gpu_conversions_do_not_trigger_encoder_rebuilds_or_compute_demotion() -> Result<()> {
+    let mut recovery = EncoderRecovery::default();
+    let mut encoder = Some(MockEncoder::default());
+    let warnings = butterpollo_session::session::Warnings::default();
+    let start = Instant::now();
+    // Two waits in the demotion window, as in #267. The same encoder
+    // produces each picture as soon as the conversion completes.
+    for offset in [0_u64, 13_000] {
+        let at = |ms: u64| start + Duration::from_millis(offset + ms);
+        encoder.as_mut().unwrap().input_pending = true;
+        for ms in [0, 250, 490] {
+            let result = recovery.poll_full(&mut encoder, &warnings, || at(ms))?;
+            assert!(result.unwrap().is_empty());
+        }
+        encoder.as_mut().unwrap().input_pending = false;
+        assert!(
+            recovery
+                .poll_full(&mut encoder, &warnings, || at(491))?
+                .unwrap()
+                .is_empty()
+        );
+        encoder.as_mut().unwrap().queued.push_back(frame(false));
+        let output = recovery
+            .poll_full(&mut encoder, &warnings, || at(499))?
+            .unwrap();
+        assert_eq!(output.len(), 1);
+        assert!(recovery.full_backlog.is_none());
+    }
+    assert_eq!(recovery.failure_epoch, 0);
+    assert_eq!(recovery.recreations, 0);
+    assert!(warnings.snapshot().is_empty());
+    Ok(())
+}
+
+#[test]
+fn device_loss_interrupts_a_conversion_wait() -> Result<()> {
+    let start = Instant::now();
+    let mut recovery = EncoderRecovery::default();
+    let mut encoder = Some(MockEncoder {
+        input_pending: true,
+        ..Default::default()
+    });
+    let warnings = butterpollo_session::session::Warnings::default();
+    for ms in [0, 250] {
+        recovery.poll_full(&mut encoder, &warnings, || {
+            start + Duration::from_millis(ms)
+        })?;
+    }
+    let loss = DeviceLost(0x887a0005_u32 as i32);
+    encoder.as_mut().unwrap().removed = Some(loss);
+    let result = recovery.poll_full(&mut encoder, &warnings, || {
+        start + Duration::from_millis(255)
+    })?;
+    assert!(result.is_none());
+    assert_eq!(recovery.device_loss, Some(loss));
+    assert!(encoder.is_some());
+    assert_eq!(recovery.recreations, 0);
     Ok(())
 }
 
@@ -377,8 +444,10 @@ fn a_learned_one_frame_limit_still_recovers_a_stall_and_sends_a_keyframe() -> Re
     stream.step(start + Duration::from_millis(20))?;
     assert_eq!(stream.recovery.backlog(stream.encoder.as_ref().unwrap()), 1);
     assert_eq!(
-        stream.recovery.backlog_since,
-        Some(start + Duration::from_millis(20))
+        stream.recovery.full_backlog,
+        Some(encoder_backlog::StallTimer::new(
+            start + Duration::from_millis(20)
+        ))
     );
     for ms in (30..=500).step_by(10) {
         stream.step(start + Duration::from_millis(ms))?;
@@ -431,10 +500,15 @@ fn a_persistent_stall_backs_off_and_fails_the_session_at_the_recovery_budget() -
 #[test]
 fn a_short_stall_resumes_from_polling_without_recreation() -> Result<()> {
     let mut stream = Stream::new()?;
+    stream.encoder.as_mut().unwrap().limit = Some(1);
     let start = Instant::now();
     stream.inject(Some(100))?;
     stream.step(start)?;
     assert!(stream.recovery.pending(stream.encoder.as_ref().unwrap()));
+    // Admission finds the encoder full. A capture or repeat wait then
+    // collects its output before the next full-queue poll.
+    let full_at = start + Duration::from_millis(10);
+    stream.step(full_at)?;
     let before =
         stream
             .recovery
@@ -442,6 +516,10 @@ fn a_short_stall_resumes_from_polling_without_recreation() -> Result<()> {
                 start + Duration::from_millis(99)
             })?;
     assert!(before.is_empty());
+    assert_eq!(
+        stream.recovery.full_backlog,
+        Some(encoder_backlog::StallTimer::new(full_at))
+    );
     let after =
         stream
             .recovery
@@ -449,6 +527,7 @@ fn a_short_stall_resumes_from_polling_without_recreation() -> Result<()> {
                 start + Duration::from_millis(100)
             })?;
     assert_eq!(after.len(), 1);
+    assert!(stream.recovery.full_backlog.is_none());
     assert!(after[0].idr);
     assert_eq!(stream.recovery.backlog(stream.encoder.as_ref().unwrap()), 0);
     assert!(stream.waits.is_empty());
@@ -478,7 +557,7 @@ fn output_resets_the_stall_even_if_the_encoder_backlog_stays_full() -> Result<()
     let mut recovery = EncoderRecovery {
         failing: Some(start),
         failure_epoch: 0,
-        backlog_since: Some(start),
+        full_backlog: Some(encoder_backlog::StallTimer::new(start)),
         recreations: 3,
         device_loss: None,
         compute_fell_back: false,
@@ -502,7 +581,7 @@ fn output_resets_the_stall_even_if_the_encoder_backlog_stays_full() -> Result<()
         encoder_backlog::DEFAULT_LIMIT
     );
     assert!(recovery.failing.is_none());
-    assert!(recovery.backlog_since.is_none());
+    assert!(recovery.full_backlog.is_none());
     recovery.poll_full(&mut encoder, &Default::default(), || {
         start + ENCODER_RECOVERY
     })?;
@@ -534,7 +613,7 @@ fn output_ready_after_a_late_wake_does_not_restart_a_healthy_encoder() -> Result
     for failing in [None, Some(start)] {
         let mut recovery = EncoderRecovery {
             failing,
-            backlog_since: Some(start),
+            full_backlog: Some(encoder_backlog::StallTimer::new(start)),
             stall: crate::soak_fault::EncoderStall::new(None),
             ..Default::default()
         };
@@ -555,7 +634,7 @@ fn output_ready_after_a_late_wake_does_not_restart_a_healthy_encoder() -> Result
             .expect("completed output must be kept");
         assert_eq!(output.len(), 1);
         assert!(encoder.is_some());
-        assert!(recovery.backlog_since.is_none());
+        assert!(recovery.full_backlog.is_none());
         assert!(recovery.failing.is_none());
         assert_eq!(recovery.recreations, 0);
         assert!(warnings.snapshot().is_empty());
@@ -567,7 +646,7 @@ fn output_ready_after_a_late_wake_does_not_restart_a_healthy_encoder() -> Result
 fn a_failed_poll_at_the_stall_deadline_schedules_one_recreation() -> Result<()> {
     let start = Instant::now();
     let mut recovery = EncoderRecovery {
-        backlog_since: Some(start),
+        full_backlog: Some(encoder_backlog::StallTimer::new(start)),
         ..Default::default()
     };
     let mut encoder = Some(MockEncoder {
@@ -583,7 +662,7 @@ fn a_failed_poll_at_the_stall_deadline_schedules_one_recreation() -> Result<()> 
     );
     assert!(encoder.is_none());
     assert_eq!(recovery.failing, Some(now));
-    assert!(recovery.backlog_since.is_none());
+    assert!(recovery.full_backlog.is_none());
     assert_eq!(recovery.recreations, 0);
     assert_eq!(warnings.snapshot().len(), 1);
     Ok(())

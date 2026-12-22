@@ -62,7 +62,10 @@ pub fn choices(native_width: u32, native_height: u32) -> Vec<(u32, (u32, u32))> 
 /// The step a saved size is, for a picker that stores width and height: `Some(percent)` when
 /// the size is one of this screen's steps.
 pub fn step_of(native_width: u32, native_height: u32, width: u32, height: u32) -> Option<u32> {
-    choices(native_width, native_height).into_iter().find(|(_, size)| *size == (width, height)).map(|(percent, _)| percent)
+    choices(native_width, native_height)
+        .into_iter()
+        .find(|(_, size)| *size == (width, height))
+        .map(|(percent, _)| percent)
 }
 
 #[cfg(test)]
@@ -83,12 +86,24 @@ mod tests {
 
     #[test]
     fn sizes_are_even_and_keep_the_shape() {
-        for (w, h) in [(1280, 720), (1920, 1200), (2400, 1080), (3440, 1440), (2208, 1840), (1366, 768), (2340, 1080)] {
+        for (w, h) in [
+            (1280, 720),
+            (1920, 1200),
+            (2400, 1080),
+            (3440, 1440),
+            (2208, 1840),
+            (1366, 768),
+            (2340, 1080),
+        ] {
             for percent in SCALES {
                 let (sw, sh) = scaled(w, h, percent);
                 assert_eq!((sw % 2, sh % 2), (0, 0), "{w}x{h} at {percent}%");
-                let (native, scaled_shape) = (f64::from(w) / f64::from(h), f64::from(sw) / f64::from(sh));
-                assert!((native - scaled_shape).abs() < 0.01, "{w}x{h} at {percent}%: {sw}x{sh}");
+                let (native, scaled_shape) =
+                    (f64::from(w) / f64::from(h), f64::from(sw) / f64::from(sh));
+                assert!(
+                    (native - scaled_shape).abs() < 0.01,
+                    "{w}x{h} at {percent}%: {sw}x{sh}"
+                );
             }
         }
     }
@@ -111,13 +126,21 @@ mod tests {
         assert_eq!(normalize(75), 75);
         assert_eq!(normalize(10), 25);
         assert_eq!(scaled(1920, 1080, 0), (1920, 1080));
-        assert_eq!(scaled(1920, 1080, 60), (1152, 648), "a hand-written scale still works");
+        assert_eq!(
+            scaled(1920, 1080, 60),
+            (1152, 648),
+            "a hand-written scale still works"
+        );
     }
 
     #[test]
     fn nothing_is_smaller_than_the_floor_and_no_step_repeats() {
         assert_eq!(scaled(480, 320, 50), (320, 240));
-        assert_eq!(scaled(1919, 1079, 100), (1920, 1080), "an odd screen goes up to even");
+        assert_eq!(
+            scaled(1919, 1079, 100),
+            (1920, 1080),
+            "an odd screen goes up to even"
+        );
         let tiny = choices(400, 300);
         assert_eq!(tiny.first(), Some(&(100, (400, 300))));
         assert!(tiny.windows(2).all(|pair| pair[0].1 != pair[1].1));

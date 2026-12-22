@@ -712,9 +712,17 @@ fn the_wait_runs_to_the_earliest_deadline_and_never_below_one_millisecond() {
         audio_wait(now, now + ms(50), Some(now + ms(900)), Some(READ_POLL)),
         READ_POLL
     );
-    assert_eq!(audio_wait(now, now + ms(3), None, Some(READ_POLL)), ms(3));
+    assert_eq!(
+        audio_wait(
+            now,
+            now + Duration::from_micros(1500),
+            None,
+            Some(READ_POLL)
+        ),
+        Duration::from_micros(1500)
+    );
     assert_eq!(audio_wait(now, now - ms(4), None, Some(READ_POLL)), ms(1));
-    // Muted streams omit the 5 ms read-poll cap and sleep until the silence deadline.
+    // Muted streams omit the read-poll cap and sleep until the silence deadline.
     assert_eq!(audio_wait(now, now + ms(50), None, None), ms(50));
 }
 
@@ -863,5 +871,33 @@ fn chunked_assembly_refreshes_audio_pace_heard_on_subchunks() {
     assert_eq!(
         emitted_silence, 0,
         "sub-chunk arrival must refresh AudioPace::heard and not falsely emit silence"
+    );
+}
+
+#[test]
+fn hires_audio_pace_scales_gap_silence_and_host_drop_positions_to_stream_rate() {
+    let base = Instant::now();
+    let at = |ms| base + Duration::from_millis(ms);
+    let silence = [0.0f32; 480];
+
+    // 96 kHz stereo, 5 ms = 480 frames/packet (twice the 48 kHz clock rate).
+    let mut pace = AudioPace::with_rate(base, Duration::from_millis(5), 480, 96_000);
+    assert_eq!(pace.stamp(at(0), &mut audio(1), &silence), [0]);
+    // 20 ms of host-discarded 48 kHz-normalized audio (960 @ 48k -> 1920 @ 96k),
+    // plus 40 ms more quiet wait -> total 60 ms gap before first silence (5760 @ 96k).
+    pace.host_dropped(20 * 48);
+    let mut packets = Vec::new();
+    assert_eq!(pace.stamp(at(60), &mut packets, &silence), [480 + 5_760]);
+    assert_eq!(
+        pace.stamp(at(65), &mut Vec::new(), &silence),
+        [480 + 5_760 + 480]
+    );
+
+    // 44.1 kHz, 10 ms = 441 frames/packet; 100 ms gap = 4410 samples @ 44.1 kHz.
+    let mut pace_44 = AudioPace::with_rate(base, Duration::from_millis(10), 441, 44_100);
+    assert_eq!(pace_44.stamp(at(0), &mut audio(1), &silence), [0]);
+    assert_eq!(
+        pace_44.stamp(at(100), &mut Vec::new(), &silence),
+        [441 + 4_410]
     );
 }

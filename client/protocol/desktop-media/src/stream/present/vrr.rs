@@ -1,6 +1,6 @@
 //! VRR display-check pacing, tear-free sync modes, and upstream flip-latch guard.
 
-use super::{PacingMode, after_display_check};
+use super::{PacingMode, after_display_check, pacing_for};
 
 /// What a VRR stream's pacing does with the display check's verdict and `NIGHTJAR_VRR_SYNC`, a
 /// step on each present (`Streaming::sync_vrr`).
@@ -45,6 +45,30 @@ pub struct VrrPacing {
     /// Tear-free VRR's wait turned to sync interval 1 on a display whose scan line does not say
     /// when it shows a picture (`distrust_scan`).
     pub distrusted: bool,
+    /// True when the active fallback came specifically from `Reason::Windowed` (rather than a
+    /// fixed-refresh panel), so platforms without a scanline/DRM confirmation probe (such as
+    /// macOS `NIGHTJAR_MAC_VRR=1` or unreadable DRM) restore VRR upon returning fullscreen.
+    pub windowed_fallback: bool,
+}
+
+/// Display-check verdict synthesized directly from Linux KMS plane VRR engagement
+/// (`kms::plan::vrr_engaged`), so direct scanout drives `VrrPacing` without waiting for a
+/// renderer-level probe that KMS bypasses.
+pub fn kms_vrr_verdict(tearing: bool, kms_vrr: bool) -> crate::stream::scanline::Verdict {
+    let capability = crate::stream::scanline::RaceCapability {
+        tearing,
+        vrr: kms_vrr,
+        flip_inferred: false,
+        scanline: false,
+    };
+    if kms_vrr {
+        crate::stream::scanline::Verdict::Off(
+            crate::stream::scanline::Reason::VrrNoScanline,
+            capability,
+        )
+    } else {
+        crate::stream::scanline::Verdict::Off(crate::stream::scanline::Reason::NoVrr, capability)
+    }
 }
 
 /// The first recheck after a "no VRR" fall back, and the longest between two: each one doubles
@@ -72,6 +96,7 @@ impl VrrPacing {
             refreshes: 1,
             sync_forced: false,
             distrusted: false,
+            windowed_fallback: false,
         }
     }
 
@@ -163,26 +188,44 @@ impl VrrPacing {
         if let (true, Some(verdict)) = (self.check, verdict) {
             let after = after_display_check(*mode, verdict, self.fallback);
             if after != *mode {
-                self.restore = Some(*mode);
-                *mode = after;
-                self.fell_back = true;
-                // Back once and no VRR again: the display stays on the fall back. Windowed
-                // fallbacks follow window state rather than fixed-panel flapping, so keep
-                // rechecks armed for toggling back to fullscreen.
-                if !matches!(
+                let is_windowed = matches!(
                     verdict,
                     crate::stream::scanline::Verdict::Off(
                         crate::stream::scanline::Reason::Windowed,
                         _
                     )
-                ) {
+                );
+                self.restore = Some(*mode);
+                *mode = after;
+                self.fell_back = true;
+                self.windowed_fallback = is_windowed;
+                // Back once and no VRR again: the display stays on the fall back. Windowed
+                // fallbacks follow window state rather than fixed-panel flapping, so keep
+                // rechecks armed for toggling back to fullscreen.
+                if !is_windowed {
                     self.rechecks &= !self.recovered;
                 }
                 self.recheck_us = None;
             } else if let (true, Some(restore)) = (self.fell_back, self.restore) {
-                if verdict.refreshes_on_present() {
+                if verdict.fixed_refresh() {
+                    self.windowed_fallback = false;
+                }
+                let restored_from_windowed = self.windowed_fallback
+                    && matches!(
+                        verdict,
+                        crate::stream::scanline::Verdict::Off(
+                            crate::stream::scanline::Reason::NoScanline,
+                            _
+                        )
+                    );
+                if verdict.refreshes_on_present() || restored_from_windowed {
                     *mode = restore;
-                    (self.fell_back, self.recovered, self.recheck_us) = (false, true, None);
+                    (
+                        self.fell_back,
+                        self.windowed_fallback,
+                        self.recovered,
+                        self.recheck_us,
+                    ) = (false, false, true, None);
                 } else if *verdict == crate::stream::scanline::Verdict::Checking {
                     // A recheck under way: the next is planned from its verdict.
                     self.recheck_us = None;
@@ -196,6 +239,48 @@ impl VrrPacing {
             self.interval = interval;
             interval
         })
+    }
+
+    /// A known fixed output takes the non-VRR mode immediately, even if its CRTC cannot
+    /// provide a probe verdict. A newly eligible output must confirm that VRR is running
+    /// before leaving fallback, unless the display check was explicitly disabled.
+    /// Leave `interval` alone so the next step applies the change to SDL.
+    pub fn update_for_display_vrr(
+        &mut self,
+        settings: &crate::config::Settings,
+        display_supports_vrr: bool,
+        packed_444: bool,
+        mode: &mut PacingMode,
+        check_allowed: bool,
+    ) -> bool {
+        let (target, eligible) = pacing_for(settings, display_supports_vrr, packed_444);
+        self.check = eligible && check_allowed && target != self.fallback;
+        self.present_check &= eligible && check_allowed;
+        self.fixed_display = !eligible;
+        self.recheck_us = None;
+        self.recheck_every_us = RECHECK_FIRST_US;
+        self.rechecks = true;
+        self.recovered = false;
+        self.fell_back = self.check && *mode == self.fallback;
+        self.restore = self.fell_back.then_some(target);
+        if !self.fell_back {
+            self.windowed_fallback = false;
+            *mode = target;
+        }
+        eligible
+    }
+
+    /// SDL picks its present mode again when given a sync interval. It needs the current
+    /// interval even if it did not change when the presentation path changes under it.
+    #[cfg(target_os = "linux")]
+    pub fn renderer_interval(
+        &self,
+        change: Option<i32>,
+        was_vrr: bool,
+        refresh_output: bool,
+    ) -> Option<i32> {
+        change
+            .or_else(|| (refresh_output || self.display_vrr() != was_vrr).then_some(self.interval))
     }
 
     /// Whether the display check takes the presents as tearing ones: the pacing tears, or the
@@ -379,7 +464,15 @@ pub struct FlipGuard {
 pub fn sync_interval(mode: PacingMode, sync: VrrSync) -> i32 {
     match (mode, sync) {
         (PacingMode::Vsync, _) => 1,
-        (PacingMode::HostTimes, _) if cfg!(any(target_os = "macos", target_os = "ios")) => 1,
+        (PacingMode::HostTimes, _)
+            if cfg!(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos"
+            )) =>
+        {
+            1
+        }
         (PacingMode::Immediate | PacingMode::HostTimes, VrrSync::Present1) => 1,
         _ => 0,
     }

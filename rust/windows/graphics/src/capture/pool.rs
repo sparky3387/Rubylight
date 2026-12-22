@@ -61,6 +61,9 @@ pub struct GpuImage {
     /// Capture timestamp used by pacing and encoders. Future, missing or
     /// more than two-second-old stamps fall back to the conversion time.
     pub captured: Instant,
+    /// When the capture backend first observed the frame (its acquire call
+    /// returned). `captured` can precede it; the gap is delivery, not capture.
+    pub detected: Instant,
     /// Unclamped WGC SystemRelativeTime, for diagnostics only. This is not
     /// an application Present time and can be later than host acquisition.
     pub wgc_stamp: Option<Instant>,
@@ -145,6 +148,7 @@ impl GpuImage {
             height,
             pixel,
             captured: now,
+            detected: now,
             wgc_stamp: None,
             acquired: now,
             published: now,
@@ -161,6 +165,7 @@ impl GpuImage {
     /// picture made from it (the NVIDIA image enhancements).
     pub fn inherit(&mut self, source: &GpuImage) {
         self.captured = source.captured;
+        self.detected = source.detected;
         self.wgc_stamp = source.wgc_stamp;
         self.acquired = source.acquired;
         self.published = source.published;
@@ -198,6 +203,7 @@ impl GpuImage {
             height: self.height,
             pixel: self.pixel,
             captured: captured.unwrap_or(self.captured),
+            detected: self.detected,
             wgc_stamp: self.wgc_stamp,
             acquired: self.acquired,
             published: self.published,
@@ -249,10 +255,12 @@ impl GpuImage {
             Pixel::Rgba10Pq => DXGI_FORMAT_R10G10B10A2_UNORM,
         };
         let bytes = if image.pixel == Pixel::RgbaF16 { 8 } else { 4 };
+        let min_stride = (image.width as usize).checked_mul(bytes);
+        let required_len = image.stride.checked_mul(image.height as usize);
         if image.width == 0
             || image.height == 0
-            || image.stride < image.width as usize * bytes
-            || image.bytes.len() < image.stride * image.height as usize
+            || min_stride.is_none_or(|min| image.stride < min)
+            || required_len.is_none_or(|len| image.bytes.len() < len)
         {
             bail!("invalid GPU upload image");
         }
@@ -293,6 +301,7 @@ impl GpuImage {
                 None,
             );
             uploaded.captured = image.captured;
+            uploaded.detected = image.captured;
             Ok(uploaded)
         }
     }
@@ -562,6 +571,18 @@ impl GpuPool {
                     {
                         return Err(error.context(loss));
                     }
+                    if self
+                        .compute
+                        .as_ref()
+                        .is_some_and(crate::compute::Handoff::is_stuck)
+                    {
+                        // A post-submit compute copy failure leaves GPU read/write
+                        // ordering uncertain; reopen capture instead of falling
+                        // back to D3D11 on the same texture.
+                        return Err(error.context(
+                            "compute capture copy failed after submission; reopening capture",
+                        ));
+                    }
                     // Replace the shared textures and copy this same frame on
                     // D3D11. Waiting for another update can strand a stream on
                     // a static desktop. Consumers see an unshared texture unless
@@ -739,16 +760,46 @@ pub fn read_texture(
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         gpu.context
             .Map(stage, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
-        let stride = (desc.Width as usize) * if pixel == Pixel::RgbaF16 { 8 } else { 4 };
-        let mut bytes = vec![0; stride * desc.Height as usize];
-        for y in 0..desc.Height as usize {
-            std::ptr::copy_nonoverlapping(
-                (mapped.pData as *const u8).add(y * mapped.RowPitch as usize),
-                bytes.as_mut_ptr().add(y * stride),
-                stride,
-            );
+        struct UnmapGuard<'a> {
+            context: &'a ID3D11DeviceContext,
+            stage: &'a ID3D11Texture2D,
         }
-        gpu.context.Unmap(stage, 0);
+        impl Drop for UnmapGuard<'_> {
+            fn drop(&mut self) {
+                // SAFETY: `Map` succeeded above and `stage` remains live for this guard.
+                unsafe { self.context.Unmap(self.stage, 0) };
+            }
+        }
+        let _unmap = UnmapGuard {
+            context: &gpu.context,
+            stage,
+        };
+        let bpp = if pixel == Pixel::RgbaF16 {
+            8usize
+        } else {
+            4usize
+        };
+        let stride = (desc.Width as usize)
+            .checked_mul(bpp)
+            .context("capture readback row stride overflow")?;
+        let height = desc.Height as usize;
+        let total = stride
+            .checked_mul(height)
+            .context("capture readback buffer size overflow")?;
+        let row_pitch = mapped.RowPitch as usize;
+        anyhow::ensure!(
+            !mapped.pData.is_null() && row_pitch >= stride,
+            "D3D11 returned an invalid staging mapping (pitch={row_pitch}, stride={stride})"
+        );
+        let mut bytes = Vec::with_capacity(total);
+        for y in 0..height {
+            let offset = y
+                .checked_mul(row_pitch)
+                .context("capture readback row offset overflow")?;
+            let row = std::slice::from_raw_parts((mapped.pData as *const u8).add(offset), stride);
+            bytes.extend_from_slice(row);
+        }
+        drop(_unmap);
         Ok(Image {
             width: desc.Width,
             height: desc.Height,

@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="settings_global_context">Значения по умолчанию для всех ПК. У каждого ПК могут быть свои настройки трансляции.</string>
-    <string name="settings_changes_saved">Изменения сохраняются автоматически</string>
     <string name="settings_search_results">Результаты поиска</string>
     <string name="settings_back_to_search">Назад к результатам поиска</string>
     <string name="settings_back_to_overview">Назад к настройкам</string>

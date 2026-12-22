@@ -53,6 +53,8 @@
 //! never remembered; only loss the client reports makes a latch sustained.
 use std::time::{Duration, Instant};
 
+use crate::performance::FEC_WINDOW;
+
 /// A second keyframe request this soon after the first, with a keyframe sent
 /// in between: that keyframe did not arrive.
 pub const REPEAT: Duration = Duration::from_millis(500);
@@ -150,18 +152,19 @@ pub struct KeyframeLoss {
     loss_reason: bool,
     /// Wire frame, end and length of the window of the latest host change.
     host_change: Option<(u32, Instant, Duration)>,
-    /// Frames the host did not finish sending.
-    abandoned: [Option<u32>; 8],
-    next_abandoned: usize,
+    /// One slot per frame eligible for delayed FEC feedback. Keep the full
+    /// wire ID to distinguish later frames reusing a slot, even across wrap.
+    /// Allocated only on the first partial send.
+    abandoned: Option<Box<[Option<u32>; FEC_WINDOW as usize]>>,
     /// The latest keyframe the host's socket refused, until a newer keyframe
     /// goes out: a request [`DECODE_QUEUE`] frames later still asks for it,
-    /// after more given-up frames than `abandoned` holds.
+    /// even if skipped wire numbers have already reused its slot.
     refused_keyframe: Option<u32>,
     /// Unresolved network-route outage (`route_abandoned`), covering both P-frames
     /// and keyframes until a replacement keyframe starts sending.
     route_outage_active: bool,
     /// Whether each slot in `keyframes` was abandoned due to an unavailable
-    /// network route, so >8 dropped P-frames or later recovery keyframes do not
+    /// network route, so dropped P-frames or later recovery keyframes do not
     /// erase an older route-abandoned keyframe's status.
     keyframe_abandoned: [bool; 8],
     /// Recent contiguous `[start, end]` frame ranges abandoned due to an
@@ -397,8 +400,10 @@ impl KeyframeLoss {
         self.request_pending = false;
     }
     fn push_abandoned(&mut self, frame: u32) {
-        self.abandoned[self.next_abandoned] = Some(frame);
-        self.next_abandoned = (self.next_abandoned + 1) % self.abandoned.len();
+        let slots = self
+            .abandoned
+            .get_or_insert_with(|| Box::new([None; FEC_WINDOW as usize]));
+        slots[(frame % FEC_WINDOW) as usize] = Some(frame);
     }
     fn mark_keyframe_abandoned(&mut self, frame: u32) -> bool {
         if let Some(slot) = self.keyframes.iter().position(|k| *k == Some(frame)) {
@@ -514,7 +519,10 @@ impl KeyframeLoss {
     /// to an unavailable route. The packets the client never got are not
     /// in-transit network loss.
     pub fn is_abandoned(&self, frame: u32) -> bool {
-        self.abandoned.contains(&Some(frame)) || self.is_route_abandoned(frame)
+        self.abandoned
+            .as_ref()
+            .is_some_and(|slots| slots[(frame % FEC_WINDOW) as usize] == Some(frame))
+            || self.is_route_abandoned(frame)
     }
     /// Whether a frame the client reports incomplete is evidence about the
     /// network, by the same rules [`KeyframeLoss::unrecoverable`] applies:

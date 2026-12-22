@@ -173,7 +173,7 @@ impl<B: RadeonBackend> Controller<B> {
             if let Err(e) = self.backend.write(gpu, &change.id, &change.value) {
                 let failure = error(ErrorKind::DriverRejected, Some(&change.id), e.0);
                 return Err(self.undo(
-                    session, &user, gpu, &before, changes, &applied, &saved, failure,
+                    session, &user, gpu, &before, changes, &applied, &saved, &journal, failure,
                 ));
             }
             applied.push(change);
@@ -183,7 +183,7 @@ impl<B: RadeonBackend> Controller<B> {
             Err(e) => {
                 let failure = error(ErrorKind::Unavailable, None, e.0);
                 return Err(self.undo(
-                    session, &user, gpu, &before, changes, &applied, &saved, failure,
+                    session, &user, gpu, &before, changes, &applied, &saved, &journal, failure,
                 ));
             }
         };
@@ -200,7 +200,7 @@ impl<B: RadeonBackend> Controller<B> {
                     ),
                 );
                 return Err(self.undo(
-                    session, &user, gpu, &before, changes, &applied, &saved, failure,
+                    session, &user, gpu, &before, changes, &applied, &saved, &journal, failure,
                 ));
             }
         }
@@ -230,7 +230,7 @@ impl<B: RadeonBackend> Controller<B> {
                     ),
                 );
                 return Err(self.undo(
-                    session, &user, gpu, &before, changes, &applied, &saved, failure,
+                    session, &user, gpu, &before, changes, &applied, &saved, &journal, failure,
                 ));
             }
         }
@@ -260,6 +260,28 @@ impl<B: RadeonBackend> Controller<B> {
                 ));
             }
         }
+        // If a predicted partner stayed `true` and previously belonged to a
+        // host-enabled entry (`original = false, written = true`), restore
+        // `written = true` so a later restore does not drop it as ChangedElsewhere.
+        for partner in &predicted {
+            let stayed_true = find(&before, partner).and_then(|s| s.value.as_ref())
+                == Some(&Value::Bool(true))
+                && find(&after, partner).and_then(|s| s.value.as_ref()) == Some(&Value::Bool(true));
+            if stayed_true
+                && let Some(prev) = saved
+                    .entries
+                    .iter()
+                    .find(|e| e.is(&user, gpu, partner))
+                    .filter(|e| e.original == Value::Bool(false) && e.written == Value::Bool(true))
+                && let Some(current) = journal
+                    .entries
+                    .iter_mut()
+                    .find(|e| e.is(&user, gpu, partner))
+            {
+                current.written = prev.written.clone();
+                effects = true;
+            }
+        }
         // A predicted partner the driver did not switch (as far as this read-back shows) stays
         // journaled too. The driver may apply the switch after the read, and a restore finds the
         // partner at its original, which costs nothing.
@@ -281,7 +303,7 @@ impl<B: RadeonBackend> Controller<B> {
                 ),
             );
             return Err(self.undo(
-                session, &user, gpu, &before, changes, &applied, &saved, failure,
+                session, &user, gpu, &before, changes, &applied, &saved, &journal, failure,
             ));
         }
         Ok(after)
@@ -299,12 +321,68 @@ impl<B: RadeonBackend> Controller<B> {
         changes: &[Change],
         applied: &[&Change],
         saved: &Journal,
+        prepared: &Journal,
         mut failure: WriteError,
     ) -> WriteError {
-        for change in applied.iter().rev() {
-            if let Some(value) = find(before, &change.id).and_then(|s| s.value.as_ref()) {
-                let _ = self.backend.write(gpu, &change.id, value);
+        let mut failed_raw: Vec<String> = vec![];
+        fn revert_one<B: RadeonBackend>(
+            backend: &mut B,
+            prepared: &Journal,
+            failed_raw: &mut Vec<String>,
+            user: &str,
+            gpu: i32,
+            id: &str,
+            fallback: Option<&Value>,
+        ) {
+            if let Some(pe) = prepared.entries.iter().find(|e| e.is(user, gpu, id)) {
+                match backend.restore_raw(pe) {
+                    Ok(true) => return,
+                    Ok(false) => {}
+                    Err(_) => {
+                        if pe.raw.is_some() && !failed_raw.iter().any(|k| k == id) {
+                            failed_raw.push(id.to_string());
+                        }
+                    }
+                }
             }
+            if let Some(value) = fallback {
+                let _ = backend.write(gpu, id, value);
+            }
+        }
+        // Revert dependent non-toggle settings before switching `.enabled` toggles off,
+        // so ADLX does not reject writes to fields that require their feature to be ON.
+        if let Ok(now) = self.backend.read(gpu) {
+            for setting in before
+                .iter()
+                .filter(|s| s.state == State::Configurable && !s.id.ends_with(".enabled"))
+            {
+                let current = find(&now, setting.id).and_then(|s| s.value.as_ref());
+                if let (Some(was), Some(current)) = (&setting.value, current)
+                    && was != current
+                {
+                    revert_one(
+                        &mut self.backend,
+                        prepared,
+                        &mut failed_raw,
+                        user,
+                        gpu,
+                        setting.id,
+                        Some(was),
+                    );
+                }
+            }
+        }
+        for change in applied.iter().rev() {
+            let fallback = find(before, &change.id).and_then(|s| s.value.as_ref());
+            revert_one(
+                &mut self.backend,
+                prepared,
+                &mut failed_raw,
+                user,
+                gpu,
+                &change.id,
+                fallback,
+            );
         }
         // The driver may have switched other settings as a consequence; those go back too.
         if let Ok(now) = self.backend.read(gpu) {
@@ -313,7 +391,15 @@ impl<B: RadeonBackend> Controller<B> {
                 if let (Some(was), Some(current)) = (&setting.value, current)
                     && was != current
                 {
-                    let _ = self.backend.write(gpu, setting.id, was);
+                    revert_one(
+                        &mut self.backend,
+                        prepared,
+                        &mut failed_raw,
+                        user,
+                        gpu,
+                        setting.id,
+                        Some(was),
+                    );
                 }
             }
         }
@@ -322,7 +408,10 @@ impl<B: RadeonBackend> Controller<B> {
                 let stuck: Vec<&Setting> = before
                     .iter()
                     .filter(|s| s.state == State::Configurable)
-                    .filter(|s| s.value.as_ref() != find(&now, s.id).and_then(|n| n.value.as_ref()))
+                    .filter(|s| {
+                        s.value.as_ref() != find(&now, s.id).and_then(|n| n.value.as_ref())
+                            || failed_raw.iter().any(|id| id == s.id)
+                    })
                     .collect();
                 if stuck.is_empty() {
                     if let Err(e) = saved.save(&self.journal) {
@@ -340,7 +429,7 @@ impl<B: RadeonBackend> Controller<B> {
                         .and_then(|n| n.value.clone())
                         .or_else(|| requested.map(|c| c.value.clone()))
                         .unwrap_or_else(|| was.clone());
-                    journal.record(Entry::new(
+                    let mut entry = Entry::new(
                         user.into(),
                         gpu,
                         setting.id.into(),
@@ -348,7 +437,13 @@ impl<B: RadeonBackend> Controller<B> {
                         was.clone(),
                         current,
                         requested.is_none(),
-                    ));
+                    );
+                    entry.raw = prepared
+                        .entries
+                        .iter()
+                        .find(|e| e.is(user, gpu, setting.id))
+                        .and_then(|e| e.raw.clone());
+                    journal.record(entry);
                 }
                 failure.message = format!(
                     "{}; could not put back {}, which stays in the journal for the next restore",
@@ -440,17 +535,20 @@ impl<B: RadeonBackend> Controller<B> {
         let mut results: Vec<(Entry, RestoreResult)> = vec![];
         let mut pending = order;
         let mut read_cache: HashMap<i32, HashMap<String, Value>> = HashMap::new();
+        let mut temp_ids: HashMap<(String, i32, String), Vec<String>> = HashMap::new();
         for pass in 0..2 {
-            let mut failed = vec![];
-            let mut follow_up = vec![];
-            let mut extra_failed = vec![];
-            for entry in pending {
+            let mut failed: Vec<Entry> = Vec::new();
+            let mut follow_up: Vec<Entry> = Vec::new();
+            let mut extra_failed: Vec<(Entry, String)> = Vec::new();
+            let pending_entries = std::mem::take(&mut pending);
+            for (index, entry) in pending_entries.iter().enumerate() {
                 let entry = journal
                     .entries
                     .iter()
                     .find(|e| e.is(&entry.user, entry.gpu, &entry.id))
                     .cloned()
-                    .unwrap_or(entry);
+                    .unwrap_or_else(|| entry.clone());
+                let mut created_temps = vec![];
                 let (result, mut extra, mut sticky_failures) = if self.expired() {
                     (
                         RestoreResult::Failed("the restore time limit passed".into()),
@@ -458,10 +556,56 @@ impl<B: RadeonBackend> Controller<B> {
                         vec![],
                     )
                 } else {
-                    self.restore_one(&mut journal, &entry, startup, &mut read_cache)
+                    self.restore_one(
+                        &mut journal,
+                        &entry,
+                        startup,
+                        &mut read_cache,
+                        &mut created_temps,
+                    )
                 };
+                let key = (entry.user.clone(), entry.gpu, entry.id.clone());
                 if matches!(result, RestoreResult::Failed(_)) {
+                    if !created_temps.is_empty() {
+                        temp_ids.entry(key).or_default().extend(created_temps);
+                    }
                     failed.push(entry.clone());
+                } else if let Some(orphaned) = temp_ids.remove(&key) {
+                    // A pass-1 retry succeeded: drop temporary toggle entries that pass 0 left,
+                    // unless another pass-1 entry or failure still tracks that toggle as stuck.
+                    let remaining = &pending_entries[index + 1..];
+                    let removable: Vec<String> = orphaned
+                        .into_iter()
+                        .filter(|id| {
+                            !remaining.iter().any(|e| e.is(&entry.user, entry.gpu, id))
+                                && !failed.iter().any(|e| e.is(&entry.user, entry.gpu, id))
+                                && !follow_up.iter().any(|e| e.is(&entry.user, entry.gpu, id))
+                                && !extra.iter().any(|e| e.is(&entry.user, entry.gpu, id))
+                                && !extra_failed
+                                    .iter()
+                                    .any(|(e, _)| e.is(&entry.user, entry.gpu, id))
+                                && !sticky_failures
+                                    .iter()
+                                    .any(|(e, _)| e.is(&entry.user, entry.gpu, id))
+                                && !results.iter().any(|(e, r)| {
+                                    e.is(&entry.user, entry.gpu, id)
+                                        && matches!(r, RestoreResult::Failed(_))
+                                })
+                        })
+                        .collect();
+                    if !removable.is_empty() {
+                        journal.entries.retain(|e| {
+                            !(e.user == entry.user
+                                && e.gpu == entry.gpu
+                                && removable.contains(&e.id))
+                        });
+                        if let Err(e) = journal.save(&self.journal) {
+                            tracing::warn!(
+                                error = format!("{e:#}"),
+                                "drop temporary Radeon entries after retry succeeded"
+                            );
+                        }
+                    }
                 }
                 follow_up.append(&mut extra);
                 extra_failed.append(&mut sticky_failures);
@@ -582,6 +726,7 @@ impl<B: RadeonBackend> Controller<B> {
         entry: &Entry,
         startup: bool,
         read_cache: &mut HashMap<i32, HashMap<String, Value>>,
+        created_temps: &mut Vec<String>,
     ) -> (RestoreResult, Vec<Entry>, Vec<(Entry, String)>) {
         let now = match self.cached_read_value(read_cache, entry.gpu, &entry.id) {
             Ok(now) => now,
@@ -601,7 +746,7 @@ impl<B: RadeonBackend> Controller<B> {
                         }
                     }
                     Err(e) => {
-                        tracing::debug!(setting = %entry.id, error = %e, "startup raw write-back of the original");
+                        return (RestoreResult::Failed(e.0), vec![], vec![]);
                     }
                 }
             }
@@ -621,7 +766,7 @@ impl<B: RadeonBackend> Controller<B> {
             match self.cached_read_value(read_cache, entry.gpu, &toggle) {
                 Ok(Value::Bool(false)) => {
                     read_cache.remove(&entry.gpu);
-                    return self.restore_through(journal, entry, &toggle);
+                    return self.restore_through(journal, entry, &toggle, created_temps);
                 }
                 Ok(_) => {}
                 Err(e) => return (RestoreResult::Failed(e.0), vec![], vec![]),

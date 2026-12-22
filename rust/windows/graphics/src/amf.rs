@@ -30,7 +30,7 @@ use butterpollo_media_policy::encoder_backlog::{
 use butterpollo_media_policy::encoder_policy::KeyframeCapScale;
 use butterpollo_win_abi::amf::*;
 #[cfg(test)]
-use create::{OutputRange, matrix_coefficients, transfer_characteristic};
+use create::{OutputRange, PreanalysisGuard, matrix_coefficients, transfer_characteristic};
 #[cfg(test)]
 use output::{Unreturned, output_is_idr, unreturned_notice};
 use std::{
@@ -67,6 +67,232 @@ fn timed_with<T>(call: &'static str, slow_threshold: Duration, run: impl FnOnce(
         );
     }
     result
+}
+/// Validate an AMF component's vtable at open, as NVENC's parameter check
+/// does for its function list: a driver whose runtime lacks a slot this host
+/// calls would otherwise panic on the `unwrap()` at the call site instead of
+/// failing the open with a driver-version error. Only the slots the encoder
+/// and AMD Direct Capture paths call are required; the surface, plane,
+/// buffer and data vtables are validated at their acquisition points
+/// ([`validate_surface`], [`validate_plane`], [`validate_buffer`],
+/// [`validate_data`]) instead of at open, because instances of them appear
+/// only once frames flow.
+///
+/// # Safety
+/// `component` is a live AMF component interface, or null.
+pub(crate) unsafe fn validate_component(component: *mut AMFComponent, what: &str) -> Result<()> {
+    if component.is_null()
+        // SAFETY: Per this function's contract `component` is a live AMF component
+        // or null; `||` short-circuits, so this reads `pVtbl` only when non-null.
+        || unsafe { (*component).pVtbl }.is_null()
+    {
+        bail!("{what}: the AMD driver returned no component; update the Radeon driver");
+    }
+    // SAFETY: The guard above bailed unless `component` and its `pVtbl` are both
+    // non-null, and the contract guarantees a live component interface there.
+    let vtable = unsafe { &*(*component).pVtbl };
+    macro_rules! require { ($($entry:ident),+ $(,)?) => { $(
+        if vtable.$entry.is_none() {
+            bail!(
+                "{what}: the AMD driver lacks {}; update the Radeon driver",
+                stringify!($entry)
+            );
+        }
+    )+ }; }
+    require!(
+        Release,
+        QueryInterface,
+        SetProperty,
+        GetProperty,
+        GetPropertyInfo,
+        Init,
+        Terminate,
+        Drain,
+        SubmitInput,
+        QueryOutput,
+        GetCaps
+    );
+    Ok(())
+}
+
+/// Validate the factory vtable before `CreateContext`/`CreateComponent`.
+///
+/// # Safety
+/// `factory` is a live AMF factory interface, or null.
+pub(crate) unsafe fn validate_factory(factory: *mut AMFFactory) -> Result<()> {
+    if factory.is_null()
+        // SAFETY: Per this function's contract `factory` is a live AMF factory
+        // or null; `||` short-circuits, so this reads `pVtbl` only when non-null.
+        || unsafe { (*factory).pVtbl }.is_null()
+    {
+        bail!("the AMD driver returned no AMF factory; update the Radeon driver");
+    }
+    // SAFETY: The guard above bailed unless `factory` and its `pVtbl` are both
+    // non-null, and the contract guarantees a live factory interface there.
+    let vtable = unsafe { &*(*factory).pVtbl };
+    if vtable.CreateContext.is_none() || vtable.CreateComponent.is_none() {
+        bail!("the AMD driver lacks AMF factory calls this host needs; update the Radeon driver");
+    }
+    Ok(())
+}
+
+/// Validate the context vtable before `InitDX11` and the calls a stream
+/// makes on it.
+///
+/// # Safety
+/// `context` is a live AMF context interface, or null.
+pub(crate) unsafe fn validate_context(context: *mut AMFContext) -> Result<()> {
+    if context.is_null()
+        // SAFETY: Per this function's contract `context` is a live AMF context
+        // or null; `||` short-circuits, so this reads `pVtbl` only when non-null.
+        || unsafe { (*context).pVtbl }.is_null()
+    {
+        bail!("the AMD driver returned no AMF context; update the Radeon driver");
+    }
+    // SAFETY: The guard above bailed unless `context` and its `pVtbl` are both
+    // non-null, and the contract guarantees a live context interface there.
+    let vtable = unsafe { &*(*context).pVtbl };
+    if vtable.InitDX11.is_none()
+        || vtable.Terminate.is_none()
+        || vtable.Release.is_none()
+        || vtable.QueryInterface.is_none()
+    {
+        bail!("the AMD driver lacks AMF context calls this host needs; update the Radeon driver");
+    }
+    Ok(())
+}
+
+/// Take a vtable slot this host is about to call, as an error instead of
+/// the panic an `unwrap()` on a null slot gives: for the call sites that
+/// run per frame, where validating the whole vtable again would be
+/// churn. Acquisition-point validation ([`validate_surface`] and
+/// friends) covers the paths that acquire an interface.
+pub(crate) fn slot<T: Copy>(slot: Option<T>, what: &str) -> Result<T> {
+    slot.ok_or_else(|| anyhow::anyhow!("the AMD driver lacks {what}; update the Radeon driver"))
+}
+
+/// Validate a surface vtable where a surface is acquired (from
+/// `QueryInterface`, `AllocSurface` or a wrapped texture) and before its
+/// plane, properties or conversion are used: only the slots those uses
+/// call are required (`SetPts`/`SetCrop`/`SetDuration` stay checked at
+/// their submit call sites via [`slot`]).
+///
+/// # Safety
+/// `surface` is a live AMF surface interface, or null.
+pub(crate) unsafe fn validate_surface(surface: *mut AMFSurface, what: &str) -> Result<()> {
+    if surface.is_null()
+        // SAFETY: Per this function's contract `surface` is a live AMF surface
+        // or null; `||` short-circuits, so this reads `pVtbl` only when non-null.
+        || unsafe { (*surface).pVtbl }.is_null()
+    {
+        bail!("{what}: the AMD driver returned no surface; update the Radeon driver");
+    }
+    // SAFETY: The guard above bailed unless `surface` and its `pVtbl` are both
+    // non-null, and the contract guarantees a live surface interface there.
+    let vtable = unsafe { &*(*surface).pVtbl };
+    macro_rules! require { ($($entry:ident),+ $(,)?) => { $(
+        if vtable.$entry.is_none() {
+            bail!(
+                "{what}: the AMD driver lacks surface {}; update the Radeon driver",
+                stringify!($entry)
+            );
+        }
+    )+ }; }
+    require!(
+        Release,
+        Acquire,
+        GetProperty,
+        SetProperty,
+        GetPlaneAt,
+        GetMemoryType,
+        Convert
+    );
+    Ok(())
+}
+
+/// Validate a plane vtable where a plane is acquired from its surface,
+/// before its native pointer or pitch are read.
+///
+/// # Safety
+/// `plane` is a live AMF plane interface, or null.
+pub(crate) unsafe fn validate_plane(plane: *mut AMFPlane, what: &str) -> Result<()> {
+    if plane.is_null()
+        // SAFETY: Per this function's contract `plane` is a live AMF plane
+        // or null; `||` short-circuits, so this reads `pVtbl` only when non-null.
+        || unsafe { (*plane).pVtbl }.is_null()
+    {
+        bail!("{what}: the AMD driver returned no plane; update the Radeon driver");
+    }
+    // SAFETY: The guard above bailed unless `plane` and its `pVtbl` are both
+    // non-null, and the contract guarantees a live plane interface there.
+    let vtable = unsafe { &*(*plane).pVtbl };
+    macro_rules! require { ($($entry:ident),+ $(,)?) => { $(
+        if vtable.$entry.is_none() {
+            bail!(
+                "{what}: the AMD driver lacks plane {}; update the Radeon driver",
+                stringify!($entry)
+            );
+        }
+    )+ }; }
+    require!(GetNative, GetHPitch, GetWidth, GetHeight);
+    Ok(())
+}
+
+/// Validate a buffer vtable where a buffer is acquired (an encoder
+/// output), before its size, native pointer or properties are read.
+///
+/// # Safety
+/// `buffer` is a live AMF buffer interface, or null.
+pub(crate) unsafe fn validate_buffer(buffer: *mut AMFBuffer, what: &str) -> Result<()> {
+    if buffer.is_null()
+        // SAFETY: Per this function's contract `buffer` is a live AMF buffer
+        // or null; `||` short-circuits, so this reads `pVtbl` only when non-null.
+        || unsafe { (*buffer).pVtbl }.is_null()
+    {
+        bail!("{what}: the AMD driver returned no buffer; update the Radeon driver");
+    }
+    // SAFETY: The guard above bailed unless `buffer` and its `pVtbl` are both
+    // non-null, and the contract guarantees a live buffer interface there.
+    let vtable = unsafe { &*(*buffer).pVtbl };
+    macro_rules! require { ($($entry:ident),+ $(,)?) => { $(
+        if vtable.$entry.is_none() {
+            bail!(
+                "{what}: the AMD driver lacks buffer {}; update the Radeon driver",
+                stringify!($entry)
+            );
+        }
+    )+ }; }
+    require!(GetProperty, GetSize, GetNative, Release);
+    Ok(())
+}
+
+/// Validate a data vtable where output data is acquired (from
+/// `QueryOutput`), before it is queried for its interface or timestamp.
+///
+/// # Safety
+/// `data` is a live AMF data interface, or null.
+pub(crate) unsafe fn validate_data(data: *mut AMFData, what: &str) -> Result<()> {
+    if data.is_null()
+        // SAFETY: Per this function's contract `data` is a live AMF data
+        // interface or null; `||` short-circuits, so this reads `pVtbl` only
+        // when non-null.
+        || unsafe { (*data).pVtbl }.is_null()
+    {
+        bail!("{what}: the AMD driver returned no output data; update the Radeon driver");
+    }
+    // SAFETY: The guard above bailed unless `data` and its `pVtbl` are both
+    // non-null, and the contract guarantees a live data interface there.
+    let vtable = unsafe { &*(*data).pVtbl };
+    macro_rules! require { ($($entry:ident),+ $(,)?) => { $(
+        if vtable.$entry.is_none() {
+            bail!(
+                "{what}: the AMD driver lacks data {}; update the Radeon driver",
+                stringify!($entry)
+            );
+        }
+    )+ }; }
+    require!(QueryInterface, Release, GetPts);
+    Ok(())
 }
 /// The SDK name of an AMF result, empty for a code this host does not name.
 pub(crate) fn result_name(n: AMF_RESULT) -> &'static str {

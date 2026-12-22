@@ -6,6 +6,33 @@ use super::haptics::FEEDBACK_CHANNEL;
 use super::peer::ControlPeer;
 use super::socket::ControlSocket;
 
+/// Whether `0x5538` link notices were offered to this stream in DESCRIBE:
+/// `crate::rtsp_server::offers_link_notice` there is `link_rate_adaptation()
+/// || congestion_control()` on the host configuration. A session holds no
+/// `Config`, so read the controllers started from that same configuration
+/// instead: the link-rate controller runs unless it is `Off`, and congestion
+/// control counts only when it runs for real, not as the shadow A/B run.
+fn link_notices_offered(s: &Session) -> bool {
+    let link_on =
+        s.link_rate.lock().unwrap().rate.state() != butterpollo_media_policy::link_rate::State::Off;
+    link_on || {
+        let congestion = s.congestion.lock().unwrap();
+        congestion.active() && !congestion.shadow()
+    }
+}
+
+/// Whether a `0x5538` subscription arriving now must be refused: the stream
+/// has sent a frame, so its bitrate controllers were configured at stream
+/// start, and this stream's were never offered in DESCRIBE
+/// ([`link_notices_offered`]). Before the first frame the controllers may
+/// not be configured yet (a client subscribes as its stream starts, while
+/// this host is still setting the stream up), so the subscription is taken
+/// and [`tick_and_send_qos`] suppresses any limited notice while no
+/// controller runs.
+fn subscription_refused(s: &Session) -> bool {
+    s.stats.frames.load(Ordering::Relaxed) > 0 && !link_notices_offered(s)
+}
+
 /// Dispatches QoS, recovery, timing, and feedback control packets. Returns `true` if `kind`
 /// was handled.
 pub(super) fn handle_qos_packet(
@@ -65,6 +92,9 @@ pub(super) fn handle_qos_packet(
             let mut sync = s.phase_sync.lock().unwrap();
             if !sync.enabled() {
                 tracing::trace!("phase lock report ignored while disabled");
+            } else if butterpollo_media_policy::phase_sync::PhaseSync::is_release(payload) {
+                sync.release();
+                tracing::debug!("phase lock released by client");
             } else {
                 match sync.on_payload(Instant::now(), payload) {
                     Some(report) => tracing::debug!(
@@ -102,13 +132,22 @@ pub(super) fn handle_qos_packet(
             }
         }
         butterpollo_media_policy::link_notice::LINK_NOTICE_MESSAGE_TYPE => {
-            match s.link_notices.on_request(payload) {
-                Some(enabled) => tracing::info!(
+            if subscription_refused(s) {
+                tracing::debug!(
                     client = %s.launch.client.name,
-                    enabled,
-                    "link notices"
-                ),
-                None => tracing::debug!(len = payload.len(), "invalid link notice request"),
+                    "link notice request ignored: 0x5538 was not offered in DESCRIBE"
+                );
+            } else {
+                match s.link_notices.on_request(payload) {
+                    Some(enabled) => tracing::info!(
+                        client = %s.launch.client.name,
+                        enabled,
+                        "link notices"
+                    ),
+                    None => {
+                        tracing::debug!(len = payload.len(), "invalid link notice request")
+                    }
+                }
             }
         }
         butterpollo_media_policy::pipeline_rates::PIPELINE_RATES_MESSAGE_TYPE => {
@@ -291,10 +330,18 @@ pub(super) fn tick_and_send_qos(
         }
     }
     // The bitrate notice for a client that asked (0x5538): reliable, so
-    // the overlay is not left stale, and at most one a second.
+    // the overlay is not left stale, and at most one a second. A limited
+    // notice goes only while a bitrate controller runs for this stream,
+    // what DESCRIBE offered (see [`subscription_refused`]); a return to
+    // full always goes, so adaptation turned off mid-stream does not
+    // strand the client on "limited".
     if s.link_notices.queued() {
         let notice = s.link_notices.take(Instant::now());
-        if let Some(notice) = notice {
+        if let Some(notice) = notice
+            && !(!link_notices_offered(s)
+                && butterpollo_media_policy::link_notice::LinkNotice::decode(&notice)
+                    .is_some_and(|notice| notice.limited()))
+        {
             match p.encrypt(
                 s,
                 butterpollo_media_policy::link_notice::LINK_NOTICE_MESSAGE_TYPE,
@@ -344,5 +391,45 @@ fn log_congestion_change(
     match change.kind {
         ChangeKind::Overuse | ChangeKind::Loss => line!(warn),
         ChangeKind::Restored | ChangeKind::Stale => line!(info),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use butterpollo_media_policy::rtsp::Negotiated;
+    use butterpollo_session::session::Role;
+
+    /// A `0x5538` subscription follows what DESCRIBE offered: only while a
+    /// host bitrate controller runs for the stream (link-rate adaptation or
+    /// congestion control for real, not the shadow A/B run).
+    #[test]
+    fn link_notices_follow_the_offered_controllers() {
+        let f = crate::state::test_support::Fixture::new();
+        let s = Session::new(f.launch(f.client(0), Role::Stream), Negotiated::default());
+        assert!(!link_notices_offered(&s), "no controller configured yet");
+
+        s.configure_congestion(false, 0, false);
+        assert!(!link_notices_offered(&s));
+
+        s.configure_congestion(true, 0, false);
+        assert!(link_notices_offered(&s), "congestion control runs");
+
+        s.configure_congestion(true, 0, true);
+        assert!(
+            !link_notices_offered(&s),
+            "the shadow measure-only run is not offered in DESCRIBE"
+        );
+
+        // Before the first frame the controllers may not be configured yet,
+        // so an early subscription is taken (sending is gated instead);
+        // once the stream is sending, nothing offered means refused.
+        assert!(!subscription_refused(&s));
+        s.stats
+            .frames
+            .store(1, std::sync::atomic::Ordering::Relaxed);
+        assert!(subscription_refused(&s));
+        s.configure_congestion(true, 0, false);
+        assert!(!subscription_refused(&s), "congestion control runs");
     }
 }

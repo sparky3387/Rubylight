@@ -5,6 +5,7 @@
 //! below the current wire demand plus headroom. This is not a measurement of
 //! path capacity: control pings establish activity, not successful video
 //! delivery. Silence alone never authorizes faster probing.
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::performance::Block;
@@ -66,6 +67,67 @@ pub struct PacingStep {
     pub reason_changed: bool,
 }
 
+const REPORTED_TABLE_LEN: usize = 1024;
+const REPORTED_TABLE_MASK: usize = REPORTED_TABLE_LEN - 1;
+type ReportedSlots = [Option<(u32, bool)>; REPORTED_TABLE_LEN];
+
+/// O(1) deduplication and amortized O(1) expiry for recently reported frames
+/// (`recent_frames <= 1024`). Direct-mapped by `frame & 1023` because no two
+/// live frames within a window of at most 1024 can collide modulo 1024.
+struct ReportedFrames {
+    order: VecDeque<u32>,
+    slots: Option<Box<ReportedSlots>>,
+}
+
+impl ReportedFrames {
+    fn new() -> Self {
+        Self {
+            order: VecDeque::new(),
+            slots: None,
+        }
+    }
+
+    /// Expires entries outside `recent_frames` of `last_sent` and records
+    /// `frame`. Returns `(newly_lost, newly_failed)`.
+    fn record(
+        &mut self,
+        frame: u32,
+        last_sent: u32,
+        recent_frames: u32,
+        failed: bool,
+    ) -> (bool, bool) {
+        let slots = self
+            .slots
+            .get_or_insert_with(|| Box::new([None; REPORTED_TABLE_LEN]));
+        while let Some(&old) = self.order.front() {
+            if last_sent.wrapping_sub(old) < recent_frames {
+                break;
+            }
+            self.order.pop_front();
+            let old_idx = (old as usize) & REPORTED_TABLE_MASK;
+            if let Some((cur, _)) = slots[old_idx]
+                && cur == old
+            {
+                slots[old_idx] = None;
+            }
+        }
+        let idx = (frame as usize) & REPORTED_TABLE_MASK;
+        if let Some((seen, was_failed)) = &mut slots[idx]
+            && *seen == frame
+            && last_sent.wrapping_sub(*seen) < recent_frames
+        {
+            if failed && !*was_failed {
+                *was_failed = true;
+                return (false, true);
+            }
+            return (false, false);
+        }
+        slots[idx] = Some((frame, failed));
+        self.order.push_back(frame);
+        (true, failed)
+    }
+}
+
 pub struct AdaptivePacing {
     enabled: bool,
     initialized: bool,
@@ -83,7 +145,7 @@ pub struct AdaptivePacing {
     after_frame: Option<u32>,
     /// Recent frames may report their blocks out of order. Retain whether a
     /// failed block was already counted, independently of a recovered block.
-    reported_frames: Vec<(u32, bool)>,
+    reported_frames: ReportedFrames,
     lost_frames: u32,
     failed_frames: u32,
     lost_packets: u64,
@@ -94,10 +156,15 @@ pub struct AdaptivePacing {
     last_logged_reason: Option<PacingReason>,
     /// A rate increase is tentative until its feedback interval has elapsed.
     probe: Option<Probe>,
+    /// Stable wired rate and host send-loss count before a budget change
+    /// retracted the probe. Only the control thread sees the next count.
+    retracted_wired_probe: Option<(u64, u64)>,
     /// A changed wire budget invalidates feedback for the old rate. The
     /// control loop supplies the new sent-frame fence before sampling again.
     awaiting_fence: bool,
     recovery_hold: Duration,
+    /// Previously confirmed wireless pace before an isolated loss cut.
+    recover_to: u64,
     /// Wired post-loss refinement (`None` for Wi-Fi/`Always`/`Off`).
     post_loss: Option<PostLoss>,
 }
@@ -129,7 +196,7 @@ impl AdaptivePacing {
             last_ping: None,
             rtt_floor: RttFloor::new(RTT_FLOOR_WINDOW, RTT_FLOOR_BUCKETS),
             after_frame: None,
-            reported_frames: Vec::new(),
+            reported_frames: ReportedFrames::new(),
             lost_frames: 0,
             failed_frames: 0,
             lost_packets: 0,
@@ -139,8 +206,10 @@ impl AdaptivePacing {
             queue_watch: None,
             last_logged_reason: None,
             probe: None,
+            retracted_wired_probe: None,
             awaiting_fence: false,
             recovery_hold: Duration::from_secs(8),
+            recover_to: 0,
             post_loss: None,
         }
     }
@@ -150,6 +219,34 @@ impl AdaptivePacing {
     /// trigger an immediate cut.
     pub fn new_after_loss(after_frame: Option<u32>, failed_bps: Option<u64>) -> Self {
         Self::new_after_loss_with(after_frame, failed_bps, PostLossConfig::DEFAULT)
+    }
+
+    /// A remembered route starts probing without a failure on this path yet.
+    pub fn remembered(after_frame: Option<u32>) -> Self {
+        let mut pacing = Self::new_after_loss(after_frame, None);
+        pacing.post_loss.as_mut().unwrap().inherited = true;
+        pacing
+    }
+
+    /// The first live failure supersedes inherited evidence. Restart the
+    /// sampling window and fence, keeping any tighter ceiling learned here.
+    pub fn confirm_remembered_loss(
+        &mut self,
+        after_frame: Option<u32>,
+        sent_bps: Option<u64>,
+    ) -> bool {
+        let Some(mut loss) = self.post_loss.filter(|loss| loss.inherited) else {
+            return false;
+        };
+        loss.inherited = false;
+        loss.failed_bps = sent_bps.or_else(|| self.initialized.then(|| self.current()));
+        loss.clear_keyframe_failed();
+        *self = Self {
+            post_loss: Some(loss),
+            after_frame,
+            ..Self::new(true)
+        };
+        true
     }
 
     /// Start post-loss adaptive pacing with an explicit [`PostLossConfig`].
@@ -248,6 +345,7 @@ impl AdaptivePacing {
             || self.floor != previous_floor
         {
             let route_changed = self.route_ceiling != previous_route_ceiling;
+            self.recover_to = 0;
             if route_changed {
                 // Route activity and RTT from before a changed route ceiling do
                 // not validate probing the replacement route.
@@ -268,14 +366,17 @@ impl AdaptivePacing {
             // evidence instead of confirming across a changed wire budget.
             let retracted_probe = if let Some(probe) = self.probe.take() {
                 self.limit = Some(probe.stable);
+                if self.post_loss.is_some() {
+                    self.retracted_wired_probe = self
+                        .last_sample
+                        .map(|(_, before)| (probe.stable, before.send_losses));
+                }
                 if self.any_loss {
                     // The same report may raise FEC before the control loop
                     // samples it. A changed wire floor must not erase this
                     // failed probe or restart fast startup probing.
-                    self.startup = false;
-                    self.recovery_hold = (self.recovery_hold * 2).min(Duration::from_secs(60));
-                    if let Some(post_loss) = &mut self.post_loss {
-                        post_loss.on_probe_loss(probe.stable);
+                    self.reject_probe(probe.stable, self.single_repair());
+                    if self.post_loss.is_some() {
                         self.refresh_bounds(needed, encoder_kbps);
                     }
                 }
@@ -370,6 +471,19 @@ impl AdaptivePacing {
         self.limit.unwrap_or(self.ceiling)
     }
 
+    fn single_repair(&self) -> bool {
+        !self.startup && self.failed_frames == 0 && self.lost_packets == 1
+    }
+
+    fn reject_probe(&mut self, stable: u64, single_repair: bool) {
+        self.startup = false;
+        self.recovery_hold = (self.recovery_hold * 2).min(Duration::from_secs(60));
+        if let Some(post_loss) = &mut self.post_loss {
+            post_loss.on_probe_loss(stable, single_repair);
+            self.ceiling = post_loss.cap_ceiling(self.ceiling, self.floor);
+        }
+    }
+
     pub fn on_ping(&mut self, now: Instant, payload: &[u8]) {
         if self.enabled && crate::network_pacing::is_periodic_ping(payload) {
             self.last_ping = Some(now);
@@ -409,28 +523,18 @@ impl AdaptivePacing {
         if let Block::Recovered { lost, .. } = block {
             self.lost_packets = self.lost_packets.saturating_add(u64::from(lost));
         }
-        self.reported_frames
-            .retain(|(seen, _)| last_sent.wrapping_sub(*seen) < recent_frames);
         let failed = matches!(block, Block::Unrecoverable);
-        let mut newly_failed = false;
-        if let Some((_, was_failed)) = self
-            .reported_frames
-            .iter_mut()
-            .find(|(seen, _)| *seen == frame)
-        {
-            if failed && !*was_failed {
-                *was_failed = true;
-                self.failed_frames = self.failed_frames.saturating_add(1);
-                newly_failed = true;
-            }
-        } else {
-            self.reported_frames.push((frame, failed));
+        let (newly_lost, newly_failed) =
+            self.reported_frames
+                .record(frame, last_sent, recent_frames, failed);
+        if newly_lost {
             self.lost_frames = self.lost_frames.saturating_add(1);
-            self.failed_frames = self.failed_frames.saturating_add(u32::from(failed));
-            newly_failed = failed;
         }
-        if newly_failed && let Some(post_loss) = &mut self.post_loss {
-            post_loss.on_failed_block(keyframe);
+        if newly_failed {
+            self.failed_frames = self.failed_frames.saturating_add(1);
+            if let Some(post_loss) = &mut self.post_loss {
+                post_loss.on_failed_block(keyframe);
+            }
         }
     }
 
@@ -467,6 +571,20 @@ impl AdaptivePacing {
             return None;
         }
         if self.awaiting_fence {
+            // A retraction can precede either the repair report or the
+            // counter sample. Charge a simultaneous refusal to the old
+            // probe before fencing it, without backing off twice.
+            if let Some((stable, before)) = self.retracted_wired_probe.take()
+                && traffic.send_losses > before
+            {
+                if self.any_loss {
+                    if let Some(post_loss) = &mut self.post_loss {
+                        post_loss.on_probe_loss(stable, false);
+                    }
+                } else {
+                    self.reject_probe(stable, false);
+                }
+            }
             self.awaiting_fence = false;
             self.after_frame = last_sent;
             self.lost_frames = 0;
@@ -496,6 +614,7 @@ impl AdaptivePacing {
             .post_loss
             .as_mut()
             .is_some_and(PostLoss::take_keyframe_failed);
+        let single_repair = self.single_repair() && traffic.send_losses == before.send_losses;
         let substantial = keyframe_failed
             || self.failed_frames >= 2
             || (self.lost_frames >= 2 && packets > 0 && self.lost_packets >= packets.div_ceil(50));
@@ -518,15 +637,14 @@ impl AdaptivePacing {
         if (substantial || (self.probe.is_some() && loss)) && recent && (frames > 0 || probe_loss) {
             self.unhealthy_since = None;
             self.queue_watch = None;
+            if self.probe.is_some() {
+                self.recover_to = 0;
+            } else if self.wireless_unknown_link && self.limit.is_none() && !queued {
+                self.recover_to = old;
+            }
             let next = if let Some(probe) = self.probe.take() {
-                // A failed probe restores the last working rate, and increases
-                // the quiet period before another attempt (up to a minute).
-                self.recovery_hold = (self.recovery_hold * 2).min(Duration::from_secs(60));
+                self.reject_probe(probe.stable, single_repair);
                 reason = Some(PacingReason::ProbeLoss);
-                if let Some(post_loss) = &mut self.post_loss {
-                    post_loss.on_probe_loss(probe.stable);
-                    self.ceiling = post_loss.cap_ceiling(self.ceiling, self.floor);
-                }
                 probe.stable
             } else {
                 reason = Some(PacingReason::PacketLoss);
@@ -561,6 +679,7 @@ impl AdaptivePacing {
                 });
             if loss || !ping || !busy || rtt.is_zero() || queued {
                 self.clean_since = None;
+                self.recover_to = 0;
                 if self.wireless_unknown_link {
                     let clear_reason = if loss {
                         Some(PacingReason::MinorLoss)
@@ -650,7 +769,7 @@ impl AdaptivePacing {
                             .clean_since
                             .get_or_insert(if self.startup { previous } else { now });
                     if self.probe.as_ref().is_some_and(|probe| {
-                        let settle = if self.startup {
+                        let settle = if self.startup || probe.settle < Duration::from_secs(2) {
                             probe.settle.max(startup_feedback_wait(rtt))
                         } else {
                             probe.settle
@@ -691,11 +810,28 @@ impl AdaptivePacing {
                                 started: now,
                                 settle: if self.startup {
                                     hold
+                                } else if self.wireless_unknown_link
+                                    && self.post_loss.is_none()
+                                    && old < self.recover_to
+                                    && now.saturating_duration_since(clean)
+                                        >= hold + Duration::from_secs(4)
+                                    && rtt_floor.is_some_and(|floor| {
+                                        rtt <= floor + Duration::from_millis(2)
+                                    })
+                                {
+                                    // After two ordinary confirmations, revisit known
+                                    // headroom in the same 5% steps. Allow at least
+                                    // one second and two round trips for each step.
+                                    Duration::from_secs(1).max(startup_feedback_wait(rtt))
                                 } else {
                                     Duration::from_secs(2)
                                 },
                             });
                             self.after_frame = last_sent;
+                        } else if let Some(post_loss) = &mut self.post_loss
+                            && now.saturating_duration_since(clean) >= Duration::from_secs(60)
+                        {
+                            post_loss.retry_after_clean(old);
                         } else if self.startup {
                             // The initial wire-demand floor can already equal a
                             // low physical ceiling. Confirm it without probing.
@@ -745,3 +881,56 @@ fn startup_feedback_wait(rtt: Duration) -> Duration {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod dedup_tests {
+    use super::*;
+
+    #[test]
+    fn reported_frames_dedup_and_expiry_match_vec_reference() {
+        let mut fast = ReportedFrames::new();
+        let mut ref_vec: Vec<(u32, bool)> = Vec::new();
+        let mut ref_record = |frame: u32, last_sent: u32, recent: u32, failed: bool| {
+            ref_vec.retain(|(seen, _)| last_sent.wrapping_sub(*seen) < recent);
+            if let Some((_, was_failed)) = ref_vec.iter_mut().find(|(seen, _)| *seen == frame) {
+                if failed && !*was_failed {
+                    *was_failed = true;
+                    (false, true)
+                } else {
+                    (false, false)
+                }
+            } else {
+                ref_vec.push((frame, failed));
+                (true, failed)
+            }
+        };
+
+        let recent = 64u32;
+        // Exercise in-order, out-of-order, recovered->failed upgrades, duplicates,
+        // expiry, and u32::MAX wraparound.
+        let base = u32::MAX - 20;
+        let events = [
+            (base, base, false),
+            (base, base + 1, false),
+            (base, base + 2, true),
+            (base, base + 3, true),
+            (base.wrapping_add(10), base.wrapping_add(10), false),
+            (base.wrapping_add(5), base.wrapping_add(10), true),
+            (base.wrapping_add(5), base.wrapping_add(12), false),
+            // Advance past expiry for base (distance >= 64)
+            (base.wrapping_add(64), base.wrapping_add(64), false),
+            (base.wrapping_add(63), base.wrapping_add(64), true),
+            // Same slot mod 1024 with a new frame after expiry
+            (base.wrapping_add(1024), base.wrapping_add(1024), false),
+            (base.wrapping_add(1024), base.wrapping_add(1024), true),
+            (base.wrapping_add(1024), base.wrapping_add(1025), true),
+        ];
+        for (frame, last_sent, failed) in events {
+            assert_eq!(
+                fast.record(frame, last_sent, recent, failed),
+                ref_record(frame, last_sent, recent, failed),
+                "mismatch at frame={frame}, last_sent={last_sent}, failed={failed}"
+            );
+        }
+    }
+}

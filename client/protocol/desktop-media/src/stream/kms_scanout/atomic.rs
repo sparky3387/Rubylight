@@ -5,9 +5,10 @@ use nightjar_core::control::HdrMetadata;
 use crate::kms::drm::{self, Card, Framebuffer, ModeInfo, Props};
 use crate::kms::plan::{self, Layout, Object, Plane, Value};
 
+use super::gpu_overlay::plane_supports_gpu_overlay;
 use super::{
-    Engaged, FB_CACHE_CAPACITY, FbCache, FbKey, OverlayPlane, Scanout, Viewport, Wishes, caps_of,
-    picture_rect,
+    Engaged, FB_CACHE_CAPACITY, FbCache, FbKey, OverlayBacking, OverlayCanvas, OverlayPlane,
+    Scanout, Viewport, Wishes, caps_of, picture_rect,
 };
 
 type AtomicSets = Vec<(u32, u32, u64)>;
@@ -38,7 +39,7 @@ impl Scanout {
             &plain,
             self.output.crtc_index,
             layout.format,
-            layout.modifier,
+            key.plane_modifier(layout.modifier),
         )
         .into_iter()
         .filter(|l| l.overlay.is_some())
@@ -56,19 +57,34 @@ impl Scanout {
             u32::from(snapshot.mode.hdisplay),
             u32::from(snapshot.mode.vdisplay),
         );
-        let mut overlay_buffers = Vec::with_capacity(2);
-        for _ in 0..2 {
-            match card.dumb_buffer(w, h, plan::ARGB8888) {
-                Ok(buffer) => overlay_buffers.push(buffer),
-                Err(e) => {
-                    for buffer in overlay_buffers {
-                        card.destroy_dumb(buffer);
-                    }
-                    card.remove_fb(fb);
-                    return Err(format!("no overlay buffers: {e}"));
+        // Prefer zero-copy GPU DMA-BUF overlay buffers exported from SDL's OpenGL render targets;
+        // fall back to ARGB8888 dumb buffers if EGL export fails or the overlay plane rejects them.
+        let gpu_exported = match &self.overlay_canvas {
+            OverlayCanvas::Gpu(gpu) if gpu.size() == (w, h) => match gpu.export_dmabuf_fbs(card) {
+                Ok(exported) => Some(exported),
+                Err(why) => {
+                    eprintln!(
+                        "nightjar: kms: GPU DMA-BUF overlay unavailable ({why}); using GPU dirty-rect upload"
+                    );
+                    None
                 }
-            }
-        }
+            },
+            _ => None,
+        };
+        let initial_backing = match gpu_exported {
+            Some((fbs, format, modifier)) => OverlayBacking::GpuDmabuf {
+                fbs,
+                format,
+                modifier,
+            },
+            None => match Self::alloc_dumb_overlay(card, w, h) {
+                Ok(backing) => backing,
+                Err(why) => {
+                    card.remove_fb(fb);
+                    return Err(why);
+                }
+            },
+        };
         let rect = picture_rect(&snapshot.mode, &layout, visible, viewport);
         let next_fb = fb.id;
         let vrr_on = plan::vrr_engaged(
@@ -95,11 +111,10 @@ impl Scanout {
             on_screen: None,
             overlay: OverlayPlane {
                 plane: 0,
-                buffers: overlay_buffers,
+                backing: initial_backing,
                 front: 0,
                 shown: false,
                 change: None,
-                buffer_dirty: [None, None],
             },
             background: None,
             hdr,
@@ -145,50 +160,47 @@ impl Scanout {
             },
             None => None,
         };
-        let mut tried = Vec::new();
-        let mut chosen = None;
-        for candidate in &layouts {
-            if candidate.background.is_some() && engaged.background.is_none() {
-                match card.dumb_buffer(w, h, plan::XRGB8888) {
-                    Ok(buffer) => engaged.background = Some(buffer),
-                    Err(e) => {
-                        tried.push(format!(
-                            "picture on plane {} (no black background: {e})",
-                            candidate.video
-                        ));
-                        continue;
-                    }
+        let (mut chosen, mut tried) = Self::test_layouts(
+            card,
+            &mut engaged,
+            &self.output,
+            &self.wishes,
+            &layouts,
+            mode_blob,
+            (w, h),
+        );
+        if chosen.is_none()
+            && let OverlayBacking::GpuDmabuf {
+                format, modifier, ..
+            } = engaged.overlay.backing
+        {
+            eprintln!(
+                "nightjar: kms: overlay plane refused GPU DMA-BUF ({} modifier {modifier:#x}); falling back to GPU dirty-rect upload",
+                plan::fourcc_name(format)
+            );
+            let dumb = match Self::alloc_dumb_overlay(card, w, h) {
+                Ok(backing) => backing,
+                Err(why) => {
+                    Self::release(card, engaged);
+                    return Err(why);
+                }
+            };
+            if let OverlayBacking::GpuDmabuf { fbs: old_fbs, .. } =
+                std::mem::replace(&mut engaged.overlay.backing, dumb)
+            {
+                for old_fb in old_fbs {
+                    card.remove_fb(old_fb);
                 }
             }
-            engaged.layout = candidate.clone();
-            engaged.overlay.plane = candidate.overlay.unwrap_or(0);
-            // Tested with the overlay up, so showing it later fits the card's limits too.
-            let tested = match Self::engage_sets(
+            (chosen, tried) = Self::test_layouts(
                 card,
                 &mut engaged,
                 &self.output,
                 &self.wishes,
+                &layouts,
                 mode_blob,
-                true,
-            ) {
-                Ok((sets, probe_blob)) => {
-                    let result = card
-                        .commit(&sets, drm::ATOMIC_TEST_ONLY | drm::ATOMIC_ALLOW_MODESET)
-                        .map_err(|e| e.to_string());
-                    if let Some(blob) = probe_blob {
-                        card.destroy_blob(blob);
-                    }
-                    result
-                }
-                Err(e) => Err(e),
-            };
-            match tested {
-                Ok(()) => {
-                    chosen = Some(candidate.clone());
-                    break;
-                }
-                Err(e) => tried.push(format!("picture on plane {} ({e})", candidate.video)),
-            }
+                (w, h),
+            );
         }
         let Some(chosen) = chosen else {
             Self::release(card, engaged);
@@ -210,18 +222,29 @@ impl Scanout {
             mode_blob,
             false,
         ) {
-            Ok((sets, hdr_blob)) => match card.commit(&sets, drm::ATOMIC_ALLOW_MODESET) {
-                Ok(()) => {
-                    engaged.hdr_blob = hdr_blob;
-                    Ok(())
-                }
-                Err(e) => {
-                    if let Some(blob) = hdr_blob {
-                        card.destroy_blob(blob);
+            Ok((sets, hdr_blob)) => {
+                // `engage_sets` populates `engaged.restore` with `HDR_OUTPUT_METADATA`'s raw
+                // pre-stream blob ID, so clone it NOW before `card.commit` can free the old blob.
+                let _ = Self::clone_hdr_restore_blob(
+                    card,
+                    self.output.connector_id,
+                    &engaged.snapshot.connector,
+                    &mut engaged.restore,
+                    &mut engaged.blobs,
+                );
+                match card.commit(&sets, drm::ATOMIC_ALLOW_MODESET) {
+                    Ok(()) => {
+                        engaged.hdr_blob = hdr_blob;
+                        Ok(())
                     }
-                    Err(format!("the card refused the stream's first commit: {e}"))
+                    Err(e) => {
+                        if let Some(blob) = hdr_blob {
+                            card.destroy_blob(blob);
+                        }
+                        Err(format!("the card refused the stream's first commit: {e}"))
+                    }
                 }
-            },
+            }
             Err(e) => Err(e),
         };
         if let Err(why) = committed {
@@ -249,20 +272,29 @@ impl Scanout {
                         entry.2 = u64::from(blob);
                     }
                 }
-                (_, Err(e)) => eprintln!(
+                (Some(prop), Err(e)) => {
+                    eprintln!(
+                        "nightjar: kms: the display mode to go back to cannot be made ({e}); omitting stale MODE_ID from restore"
+                    );
+                    engaged
+                        .restore
+                        .retain(|(o, p, _)| !(*o == self.output.crtc_id && *p == prop));
+                }
+                (None, Err(e)) => eprintln!(
                     "nightjar: kms: the display mode to go back to cannot be made ({e}); the old one is asked for"
                 ),
                 (None, Ok(blob)) => card.destroy_blob(blob),
             }
         }
         eprintln!(
-            "nightjar: kms: the stream shows on plane {}{}, the overlay on plane {}, {} {}; HDR {}, VRR {}",
+            "nightjar: kms: the stream shows on plane {}{}, the overlay on plane {} ({}), {} {}; HDR {}, VRR {}",
             engaged.layout.video,
             engaged
                 .layout
                 .background
                 .map_or(String::new(), |b| format!(" over a black plane {b}")),
             engaged.overlay.plane,
+            engaged.overlay.description(self.overlay_canvas.is_gpu()),
             plan::fourcc_name(engaged.format.0),
             if engaged.format.1 == plan::MOD_INVALID {
                 "implicit".to_owned()
@@ -281,6 +313,94 @@ impl Scanout {
         );
         self.engaged = Some(engaged);
         Ok(())
+    }
+
+    fn alloc_dumb_overlay(card: &Card, w: u32, h: u32) -> Result<OverlayBacking, String> {
+        let mut buffers = Vec::with_capacity(2);
+        for _ in 0..2 {
+            match card.dumb_buffer(w, h, plan::ARGB8888) {
+                Ok(buffer) => buffers.push(buffer),
+                Err(e) => {
+                    for buffer in buffers {
+                        card.destroy_dumb(buffer);
+                    }
+                    return Err(format!("no overlay buffers: {e}"));
+                }
+            }
+        }
+        Ok(OverlayBacking::Dumb {
+            buffers,
+            buffer_dirty: [None, None],
+        })
+    }
+
+    fn test_layouts(
+        card: &Card,
+        engaged: &mut Engaged,
+        output: &plan::Output,
+        wishes: &Wishes,
+        layouts: &[Layout],
+        mode_blob: Option<u32>,
+        (w, h): (u32, u32),
+    ) -> (Option<Layout>, Vec<String>) {
+        let mut tried = Vec::new();
+        let card_mods = card.modifiers();
+        for candidate in layouts {
+            let overlay_id = candidate.overlay.unwrap_or(0);
+            if let OverlayBacking::GpuDmabuf {
+                format, modifier, ..
+            } = engaged.overlay.backing
+            {
+                let takes = engaged
+                    .snapshot
+                    .planes
+                    .iter()
+                    .find(|(p, _)| p.id == overlay_id)
+                    .is_some_and(|(p, _)| {
+                        plane_supports_gpu_overlay(p, format, modifier, card_mods)
+                    });
+                if !takes {
+                    tried.push(format!(
+                        "picture on plane {} (overlay plane {overlay_id} does not advertise {} modifier {modifier:#x})",
+                        candidate.video,
+                        plan::fourcc_name(format)
+                    ));
+                    continue;
+                }
+            }
+            if candidate.background.is_some() && engaged.background.is_none() {
+                match card.dumb_buffer(w, h, plan::XRGB8888) {
+                    Ok(buffer) => engaged.background = Some(buffer),
+                    Err(e) => {
+                        tried.push(format!(
+                            "picture on plane {} (no black background: {e})",
+                            candidate.video
+                        ));
+                        continue;
+                    }
+                }
+            }
+            engaged.layout = candidate.clone();
+            engaged.overlay.plane = overlay_id;
+            // Tested with the overlay up, so showing it later fits the card's limits too.
+            let tested = match Self::engage_sets(card, engaged, output, wishes, mode_blob, true) {
+                Ok((sets, probe_blob)) => {
+                    let result = card
+                        .commit(&sets, drm::ATOMIC_TEST_ONLY | drm::ATOMIC_ALLOW_MODESET)
+                        .map_err(|e| e.to_string());
+                    if let Some(blob) = probe_blob {
+                        card.destroy_blob(blob);
+                    }
+                    result
+                }
+                Err(e) => Err(e),
+            };
+            match tested {
+                Ok(()) => return (Some(candidate.clone()), tried),
+                Err(e) => tried.push(format!("picture on plane {} ({e})", candidate.video)),
+            }
+        }
+        (None, tried)
     }
 
     fn props_of(engaged: &Engaged, object: Object) -> Option<&Props> {
@@ -447,6 +567,51 @@ impl Scanout {
         Ok(hdr_blob)
     }
 
+    /// Clones a non-zero pre-commit `HDR_OUTPUT_METADATA` blob into an owned blob before the
+    /// engaging atomic commit frees the original kernel blob ID; if cloning fails, removes the
+    /// stale ID from `restore` so restoring never fails with `ENOENT`.
+    pub(crate) fn clone_hdr_restore_blob(
+        card: &drm::Card,
+        connector_id: u32,
+        connector_props: &drm::Props,
+        restore: &mut Vec<(u32, u32, u64)>,
+        owned_blobs: &mut Vec<u32>,
+    ) -> Option<u32> {
+        let (hdr_prop, before) = connector_props
+            .get("HDR_OUTPUT_METADATA")
+            .map(|(info, v)| (info.id, *v))?;
+        if before == 0
+            || !restore
+                .iter()
+                .any(|(o, p, _)| *o == connector_id && *p == hdr_prop)
+        {
+            return None;
+        }
+        let cloned = u32::try_from(before)
+            .ok()
+            .and_then(|id| card.blob(id).ok())
+            .and_then(|bytes| card.create_blob(&bytes).ok());
+        match cloned {
+            Some(blob) => {
+                owned_blobs.push(blob);
+                for entry in restore
+                    .iter_mut()
+                    .filter(|(o, p, _)| *o == connector_id && *p == hdr_prop)
+                {
+                    entry.2 = u64::from(blob);
+                }
+                Some(blob)
+            }
+            None => {
+                eprintln!(
+                    "nightjar: kms: previous HDR_OUTPUT_METADATA blob {before} could not be cloned; omitting from atomic restore"
+                );
+                restore.retain(|(o, p, _)| !(*o == connector_id && *p == hdr_prop));
+                None
+            }
+        }
+    }
+
     /// The engaging commit: mode, stream properties, zpos, the picture plane with the first
     /// picture, the black background, the overlay (`overlay_up` for the test, else down), and
     /// every other plane on the CRTC down.
@@ -492,7 +657,7 @@ impl Scanout {
             Self::put_plane(engaged, output, &mut sets, plane, fb, Some(full));
         }
         let overlay = engaged.overlay.plane;
-        let overlay_fb = engaged.overlay.buffers[0].fb;
+        let overlay_fb = engaged.overlay.fb_id(0);
         Self::put_plane(
             engaged,
             output,

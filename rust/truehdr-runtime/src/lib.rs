@@ -186,25 +186,25 @@ fn check(code: u32) -> Result<(), u32> {
 }
 /// A device's D3D multithread lock, held while this lives. The adapter takes
 /// it only while holding `DEVICES`, so the two are always taken in order.
-struct Locked(Option<ID3D11Multithread>);
-impl Locked {
+struct Locked<'a>(Option<&'a ID3D11Multithread>);
+impl<'a> Locked<'a> {
     fn from_context(context: &ID3D11DeviceContext) -> Option<ID3D11Multithread> {
         let lock = context.cast::<ID3D11Multithread>().ok()?;
         // SAFETY: `lock` belongs to this live immediate context.
         let _ = unsafe { lock.SetMultithreadProtected(true) };
         Some(lock)
     }
-    fn enter(lock: Option<ID3D11Multithread>) -> Self {
-        if let Some(lock) = &lock {
+    fn enter(lock: Option<&'a ID3D11Multithread>) -> Self {
+        if let Some(lock) = lock {
             // SAFETY: `lock` is live; Enter is balanced by Drop on this thread.
             unsafe { lock.Enter() };
         }
         Self(lock)
     }
 }
-impl Drop for Locked {
+impl Drop for Locked<'_> {
     fn drop(&mut self) {
-        if let Some(lock) = &self.0 {
+        if let Some(lock) = self.0 {
             // SAFETY: entered in `enter`, on this thread.
             unsafe { lock.Leave() };
         }
@@ -349,6 +349,8 @@ fn driver_version(major: u32, minor: u32) -> u32 {
 /// own init result, or plain unavailability. The caller holds the locks and
 /// has acquired NGX on the device.
 unsafe fn feature_available(feature: Feature, min_driver: &mut u32) -> Result<*mut c_void, u32> {
+    // SAFETY: Caller holds `DEVICES` and the D3D11 multithread lock with NGX initialized on the
+    // active device; every parameter name is a static NUL-terminated C string.
     unsafe {
         let mut params = ptr::null_mut();
         check(NVSDK_NGX_D3D11_GetCapabilityParameters(&mut params))?;
@@ -410,6 +412,8 @@ struct Converter {
 }
 impl Converter {
     unsafe fn new(device: ID3D11Device, feature: Feature) -> Result<Box<Self>, u32> {
+        // SAFETY: `device` is a live COM `ID3D11Device`; `DEVICES` and the D3D11 multithread lock
+        // serialize NGX initialization and feature creation, and `Drop` cleans up partial state.
         unsafe {
             require_nvidia(&device)?;
             let context = device
@@ -429,7 +433,8 @@ impl Converter {
             });
             // On failure, Drop releases what was made, after these locks go.
             let mut devices = DEVICES.lock().unwrap();
-            let locked = Locked::enter(state.lock.clone());
+            let lock = state.lock.clone();
+            let locked = Locked::enter(lock.as_ref());
             acquire(&mut devices, &state.device)?;
             state.acquired = true;
             state.params = feature_available(feature, &mut 0)?;
@@ -461,15 +466,18 @@ impl Converter {
         }
     }
     /// The output texture at the input's size in `format`, made again when either changes.
-    unsafe fn output(
-        &mut self,
+    unsafe fn ensure_output(
+        device: &ID3D11Device,
+        output: &mut Option<ID3D11Texture2D>,
+        shape: &mut (u32, u32, DXGI_FORMAT),
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
     ) -> Result<*mut c_void, u32> {
+        // SAFETY: `device` is live and caller holds `DEVICES` and the D3D11 multithread lock.
         unsafe {
-            if self.shape != (width, height, format) || self.output.is_none() {
-                self.output = None;
+            if *shape != (width, height, format) || output.is_none() {
+                *output = None;
                 // NGX writes its destination as an unordered access view: "DX11 and DX12
                 // destination resources must be UAV" (the SDK guide, chapter 3), and NVIDIA's
                 // samples evaluate into a UAV texture of their own when the caller's has none.
@@ -489,18 +497,15 @@ impl Converter {
                         | D3D11_BIND_UNORDERED_ACCESS.0) as u32,
                     ..Default::default()
                 };
-                if let Err(error) = self
-                    .device
-                    .CreateTexture2D(&desc, None, Some(&mut self.output))
-                {
+                if let Err(error) = device.CreateTexture2D(&desc, None, Some(output)) {
                     // A texture without UAV would fail every evaluation, so none is made.
-                    self.output = None;
-                    let support = self.device.CheckFormatSupport(format).ok();
+                    *output = None;
+                    let support = device.CheckFormatSupport(format).ok();
                     return Err(output_failure(support, error.code().0 as u32));
                 }
-                self.shape = (width, height, format);
+                *shape = (width, height, format);
             }
-            Ok(self.output.as_ref().ok_or(ERROR_FEATURE)?.as_raw())
+            Ok(output.as_ref().ok_or(ERROR_FEATURE)?.as_raw())
         }
     }
     /// The input's size after checking it and its format, which `formats` lists.
@@ -523,11 +528,13 @@ impl Converter {
     }
     /// Runs the feature. The caller holds `DEVICES` and the device's lock.
     unsafe fn evaluate(
-        &mut self,
+        &self,
         input: &ID3D11Texture2D,
         output: *mut c_void,
         values: &[(&CStr, u32)],
     ) -> Result<*mut c_void, u32> {
+        // SAFETY: Caller holds `DEVICES` and the D3D11 multithread lock; `self.params`,
+        // `self.handle`, `input`, and `output` are valid NGX/D3D11 objects on `self.device`.
         unsafe {
             NVSDK_NGX_Parameter_SetD3d11Resource(self.params, c"Input1".as_ptr(), input.as_raw());
             NVSDK_NGX_Parameter_SetD3d11Resource(self.params, c"Output".as_ptr(), output);
@@ -551,9 +558,11 @@ impl Converter {
         middle: u32,
         peak: u32,
     ) -> Result<*mut c_void, u32> {
+        // SAFETY: Acquires `DEVICES` and the D3D11 multithread lock before validating `input` and
+        // evaluating NGX TrueHDR into the state-owned output texture.
         unsafe {
             let _devices = DEVICES.lock().unwrap();
-            let _locked = Locked::enter(self.lock.clone());
+            let _locked = Locked::enter(self.lock.as_ref());
             if self.feature != Feature::TrueHdr {
                 return Err(ERROR_FEATURE);
             }
@@ -565,7 +574,14 @@ impl Converter {
                     DXGI_FORMAT_R10G10B10A2_UNORM,
                 ],
             )?;
-            let output = self.output(desc.Width, desc.Height, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+            let output = Self::ensure_output(
+                &self.device,
+                &mut self.output,
+                &mut self.shape,
+                desc.Width,
+                desc.Height,
+                DXGI_FORMAT_R16G16B16A16_FLOAT,
+            )?;
             self.evaluate(
                 input,
                 output,
@@ -594,9 +610,11 @@ impl Converter {
         input: &ID3D11Texture2D,
         quality: u32,
     ) -> Result<*mut c_void, u32> {
+        // SAFETY: Acquires `DEVICES` and the D3D11 multithread lock before validating `input` and
+        // evaluating NGX VSR into the state-owned output texture.
         unsafe {
             let _devices = DEVICES.lock().unwrap();
-            let _locked = Locked::enter(self.lock.clone());
+            let _locked = Locked::enter(self.lock.as_ref());
             if self.feature != Feature::Vsr {
                 return Err(ERROR_FEATURE);
             }
@@ -604,7 +622,14 @@ impl Converter {
                 input,
                 &[DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM],
             )?;
-            let output = self.output(desc.Width, desc.Height, desc.Format)?;
+            let output = Self::ensure_output(
+                &self.device,
+                &mut self.output,
+                &mut self.shape,
+                desc.Width,
+                desc.Height,
+                desc.Format,
+            )?;
             self.evaluate(
                 input,
                 output,
@@ -637,7 +662,7 @@ fn drain_d3d11_context(
     };
     let mut query = None;
     let query = {
-        let _locked = Locked::enter(lock.clone());
+        let _locked = Locked::enter(lock.as_ref());
         // SAFETY: `device` and `context` are live D3D11 objects on the same device.
         unsafe {
             if device.CreateQuery(&desc, Some(&mut query)).is_ok()
@@ -659,7 +684,7 @@ fn drain_d3d11_context(
     let mut done = windows::core::BOOL(0);
     while std::time::Instant::now() < deadline {
         let res = {
-            let _locked = Locked::enter(lock.clone());
+            let _locked = Locked::enter(lock.as_ref());
             // SAFETY: `query` is a live `D3D11_QUERY_EVENT` on `device`, and `done` is a live
             // writable `BOOL` local for the call.
             unsafe {
@@ -685,7 +710,7 @@ impl Drop for Converter {
         self.output = None;
         let releases = {
             let mut devices = DEVICES.lock().unwrap();
-            let _locked = Locked::enter(self.lock.clone());
+            let _locked = Locked::enter(self.lock.as_ref());
             // SAFETY: the handle and parameters came from NGX on this device and are released once.
             unsafe {
                 if !self.handle.is_null() {
@@ -726,8 +751,8 @@ pub unsafe extern "C" fn butterpollo_ngx_configure(path: *const u16) -> u32 {
     if path.is_null() {
         return 0;
     }
-    // SAFETY: the caller passes a NUL-terminated wide string.
     let wide = PCWSTR(path);
+    // SAFETY: the caller passes a NUL-terminated wide string.
     let text = unsafe { wide.as_wide() }.to_vec();
     // A drive (C:\...) or a UNC path (\\...): never the current folder,
     // which is System32 for the service.
@@ -775,11 +800,10 @@ pub unsafe extern "C" fn butterpollo_ngx_available(
     let (result, releases) = {
         let mut devices = DEVICES.lock().unwrap();
         // SAFETY: `device` is a live D3D11 device.
-        let _locked = Locked::enter(
-            unsafe { device.GetImmediateContext() }
-                .ok()
-                .and_then(|context| Locked::from_context(&context)),
-        );
+        let lock = unsafe { device.GetImmediateContext() }
+            .ok()
+            .and_then(|context| Locked::from_context(&context));
+        let _locked = Locked::enter(lock.as_ref());
         match acquire(&mut devices, device) {
             Err(code) => (Err(code), None),
             Ok(()) => {
@@ -806,6 +830,7 @@ unsafe fn create(device: *mut c_void, feature: Feature, error: *mut u32) -> *mut
     report(error, 0);
     // SAFETY: the caller passes null or a live device.
     let Some(device) = (unsafe { ID3D11Device::from_raw_borrowed(&device) }) else {
+        report(error, ERROR_NULL_PARAMETERS);
         return ptr::null_mut();
     };
     // SAFETY: `device` is live; the converter keeps its own reference.
@@ -836,6 +861,7 @@ pub unsafe extern "C" fn butterpollo_truehdr_create(
     device: *mut c_void,
     error: *mut u32,
 ) -> *mut c_void {
+    // SAFETY: Caller guarantees the FFI contract documented on this entry point.
     unsafe { create(device, Feature::TrueHdr, error) }
 }
 /// Convert an SDR texture; the returned texture remains owned by the state.
@@ -855,11 +881,15 @@ pub unsafe extern "C" fn butterpollo_truehdr_convert(
     error: *mut u32,
 ) -> *mut c_void {
     report(error, 0);
+    // SAFETY: Caller guarantees `state` is null or a live `Converter` created by this library and
+    // `input` is null or a valid `ID3D11Texture2D` on the same device, serialized on one thread.
     unsafe {
         let Some(state) = state.cast::<Converter>().as_mut() else {
+            report(error, ERROR_NULL_PARAMETERS);
             return ptr::null_mut();
         };
         let Some(input) = ID3D11Texture2D::from_raw_borrowed(&input) else {
+            report(error, ERROR_NULL_PARAMETERS);
             return ptr::null_mut();
         };
         finish(
@@ -876,6 +906,8 @@ pub unsafe extern "C" fn butterpollo_truehdr_convert(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn butterpollo_truehdr_destroy(state: *mut c_void) {
     if !state.is_null() {
+        // SAFETY: Caller transfers exclusive ownership of a non-null `Box<Converter>` returned by
+        // `butterpollo_truehdr_create` or `butterpollo_vsr_create` exactly once.
         unsafe {
             drop(Box::from_raw(state.cast::<Converter>()));
         }
@@ -889,6 +921,7 @@ pub unsafe extern "C" fn butterpollo_vsr_create(
     device: *mut c_void,
     error: *mut u32,
 ) -> *mut c_void {
+    // SAFETY: Caller guarantees the FFI contract documented on this entry point.
     unsafe { create(device, Feature::Vsr, error) }
 }
 /// Enhance an 8-bit SDR texture at its own size with VSR quality level
@@ -904,11 +937,15 @@ pub unsafe extern "C" fn butterpollo_vsr_convert(
     error: *mut u32,
 ) -> *mut c_void {
     report(error, 0);
+    // SAFETY: Caller guarantees `state` is null or a live `Converter` created by this library and
+    // `input` is null or a valid `ID3D11Texture2D` on the same device, serialized on one thread.
     unsafe {
         let Some(state) = state.cast::<Converter>().as_mut() else {
+            report(error, ERROR_NULL_PARAMETERS);
             return ptr::null_mut();
         };
         let Some(input) = ID3D11Texture2D::from_raw_borrowed(&input) else {
+            report(error, ERROR_NULL_PARAMETERS);
             return ptr::null_mut();
         };
         finish(state.convert_vsr(input, quality), error)
@@ -919,6 +956,7 @@ pub unsafe extern "C" fn butterpollo_vsr_convert(
 /// As [`butterpollo_truehdr_destroy`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn butterpollo_vsr_destroy(state: *mut c_void) {
+    // SAFETY: Caller guarantees the same destroy contract as `butterpollo_truehdr_destroy`.
     unsafe { butterpollo_truehdr_destroy(state) }
 }
 

@@ -167,6 +167,9 @@ function Install-Package {
     $build = Get-WindowsBuild
     if ($null -ne $build -and $build -lt $minBuild) {
         $script:unsupported = "Rubylight's virtual display driver requires Windows 11 23H2 or later (IddCx 1.10, build $minBuild; this PC is on build $build), so streams use a physical display."
+        # Recorded like a policy refusal, so the console explains why there
+        # is no driver instead of setup's note being the only place it is said.
+        Set-Problem $script:unsupported
         return
     }
 

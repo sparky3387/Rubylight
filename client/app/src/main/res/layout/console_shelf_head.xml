@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Reserve space for the count and navigation affordance even with long headings and enlarged type. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/shelf_head" android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:orientation="horizontal" android:gravity="center_vertical" android:minHeight="48dp"
+    android:paddingStart="16dp" android:paddingEnd="12dp">
+    <TextView android:id="@+id/shelf_title" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+        android:maxLines="1" android:ellipsize="end"
+        android:textAppearance="@style/TextAppearance.Nightjar.Glass.Section" android:textColor="?attr/colorOnSurface"
+        android:accessibilityHeading="true" />
+    <TextView android:id="@+id/shelf_count" android:layout_width="wrap_content" android:layout_height="wrap_content"
+        android:layout_marginStart="8dp" android:layout_marginEnd="4dp" android:textAppearance="@style/TextAppearance.Nightjar.Caption"
+        android:minWidth="24dp" android:minHeight="22dp" android:gravity="center"
+        android:paddingStart="6dp" android:paddingEnd="6dp" android:background="@drawable/glass_chip"
+        android:textColor="?attr/colorOnSurface" android:importantForAccessibility="no" />
+    <ImageView android:id="@+id/shelf_more" android:layout_width="24dp" android:layout_height="24dp"
+        android:src="@drawable/ic_glass_right" android:visibility="gone" android:importantForAccessibility="no" />
+</LinearLayout>

@@ -10,8 +10,10 @@ import android.os.SystemClock;
 import com.limelight.LimeLog;
 import com.limelight.nvstream.jni.MoonBridge;
 
-// Switch Pro Controller over USB, following SDL's USB start: handshake, 3 Mbit link, handshake,
-// USB-only mode, calibration from SPI flash, vibration and IMU on, full reports (0x30).
+/**
+ * Userspace USB HID driver for the Nintendo Switch Pro Controller. Performs the USB handshake,
+ * SPI calibration read, full-report input, IMU motion, HD rumble, and player LEDs.
+ */
 public class SwitchProController extends AbstractController {
     private static final int REPLY_WAIT_MS = 100;
     private static final int ATTEMPTS = 5;

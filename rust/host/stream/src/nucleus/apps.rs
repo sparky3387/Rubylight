@@ -215,6 +215,16 @@ fn prepared(pc: &dyn Pc, mut setup: Setup) -> Result<Setup, NoRun> {
     let shipping = probe_as_user(pc, || generic::unreal_shipping(&setup.exe_path))
         .map_err(|error| probe_failed(&setup.exe_path, error))?;
     if let Some(shipping) = shipping {
+        refuse_path(&shipping)?;
+        if generic::launcher(&shipping) {
+            return Err(Missing::Refused {
+                reason: format!(
+                    "{} is a launcher, not the game: set the app's command to the game's .exe",
+                    file_name(&shipping)
+                ),
+            }
+            .into());
+        }
         tracing::debug!(
             stub = setup.exe_path,
             shipping,

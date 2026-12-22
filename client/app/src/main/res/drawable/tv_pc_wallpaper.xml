@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A dark sky behind the TV's white pairing lock. The centre stays clear of the moon and the ridges. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="192dp" android:height="119.2dp" android:viewportWidth="240" android:viewportHeight="149">
+    <clip-path android:pathData="M11,0 H229 Q240,0 240,11 V138 Q240,149 229,149 H11 Q0,149 0,138 V11 Q0,0 11,0 Z" />
+    <path android:pathData="M0,0 H240 V149 H0 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="103" android:startY="0" android:endX="152" android:endY="142">
+                <item android:offset="0" android:color="#191A3C" />
+                <item android:offset=".56" android:color="#57305D" />
+                <item android:offset=".83" android:color="#CC486A" />
+                <item android:offset="1" android:color="#FF9B79" />
+            </gradient>
+        </aapt:attr>
+    </path>
+    <path android:fillColor="#FFEEE0" android:pathData="M191,27 A14,14 0,1 0,207 46 A15,15 0,0 1,191 27 Z" />
+    <path android:fillColor="#E4D9EB" android:fillAlpha=".82"
+        android:pathData="M23,46h2v2h-2Z M65,25h1.6v1.6h-1.6Z M40,61h1v1h-1Z M92,44h2v2h-2Z M148,21h1.5v1.5h-1.5Z M161,62h1v1h-1Z M220,28h1v1h-1Z M207,78h2v2h-2Z M29,17h1v1h-1Z M72,69h1.5v1.5h-1.5Z M48,37l1,-4 1,4 3,1 -3,1 -1,4 -1,-4 -3,-1Z M173,42l1,-3 1,3 2,1 -2,1 -1,3 -1,-3 -2,-1Z" />
+    <path android:fillColor="#773455" android:pathData="M0,95 L52,78 88,105 107,102 144,116 160,111 179,93 203,101 240,73 V149 H0Z" />
+    <path android:fillColor="#342048" android:pathData="M0,67 L27,84 42,86 72,106 90,112 102,122 146,134 170,118 196,113 220,92 240,80 V149 H0Z" />
+    <path android:fillColor="#18162F" android:pathData="M0,89 L34,109 56,111 90,129 118,134 147,142 180,134 194,121 217,119 240,105 V149 H0Z" />
+</vector>

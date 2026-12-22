@@ -13,6 +13,8 @@ pub enum Value {
 
 /// Nesting deeper than this is refused: KRPC never needs more than four levels.
 const MAX_DEPTH: usize = 16;
+/// Total decoded values per datagram, capping AST allocations on hostile UDP packets.
+const MAX_ITEMS: usize = 512;
 
 impl Value {
     pub fn bytes(bytes: impl Into<Vec<u8>>) -> Self {
@@ -83,7 +85,8 @@ pub fn encode_bytes(bytes: &[u8], out: &mut Vec<u8>) {
 /// Decodes one complete value; trailing bytes are an error.
 pub fn decode(input: &[u8]) -> Option<Value> {
     let mut at = 0;
-    let value = decode_at(input, &mut at, 0)?;
+    let mut budget = MAX_ITEMS;
+    let value = decode_at(input, &mut at, 0, &mut budget)?;
     (at == input.len()).then_some(value)
 }
 
@@ -91,7 +94,8 @@ pub fn decode(input: &[u8]) -> Option<Value> {
 /// `v` is signed as its raw encoding.
 pub fn decode_prefix(input: &[u8]) -> Option<(Value, usize)> {
     let mut at = 0;
-    decode_at(input, &mut at, 0).map(|value| (value, at))
+    let mut budget = MAX_ITEMS;
+    decode_at(input, &mut at, 0, &mut budget).map(|value| (value, at))
 }
 
 fn number(input: &[u8], at: &mut usize, end: u8) -> Option<i64> {
@@ -111,10 +115,11 @@ fn number(input: &[u8], at: &mut usize, end: u8) -> Option<i64> {
     text.parse().ok()
 }
 
-fn decode_at(input: &[u8], at: &mut usize, depth: usize) -> Option<Value> {
-    if depth > MAX_DEPTH {
+fn decode_at(input: &[u8], at: &mut usize, depth: usize, budget: &mut usize) -> Option<Value> {
+    if depth > MAX_DEPTH || *budget == 0 {
         return None;
     }
+    *budget -= 1;
     match *input.get(*at)? {
         b'i' => {
             *at += 1;
@@ -124,7 +129,7 @@ fn decode_at(input: &[u8], at: &mut usize, depth: usize) -> Option<Value> {
             *at += 1;
             let mut items = Vec::new();
             while *input.get(*at)? != b'e' {
-                items.push(decode_at(input, at, depth + 1)?);
+                items.push(decode_at(input, at, depth + 1, budget)?);
             }
             *at += 1;
             Some(Value::List(items))
@@ -133,11 +138,11 @@ fn decode_at(input: &[u8], at: &mut usize, depth: usize) -> Option<Value> {
             *at += 1;
             let mut entries = BTreeMap::new();
             while *input.get(*at)? != b'e' {
-                let key = match decode_at(input, at, depth + 1)? {
+                let key = match decode_at(input, at, depth + 1, budget)? {
                     Value::Bytes(key) => key,
                     _ => return None,
                 };
-                let value = decode_at(input, at, depth + 1)?;
+                let value = decode_at(input, at, depth + 1, budget)?;
                 entries.insert(key, value);
             }
             *at += 1;
@@ -205,5 +210,22 @@ mod tests {
             decode_prefix(b"3:abcrest"),
             Some((Value::bytes(*b"abc"), 5))
         );
+    }
+
+    #[test]
+    fn item_budget_rejects_oversized_flat_lists() {
+        let mut at_limit = Vec::from(&b"l"[..]);
+        for _ in 0..(MAX_ITEMS - 1) {
+            at_limit.extend_from_slice(b"0:");
+        }
+        at_limit.push(b'e');
+        assert!(decode(&at_limit).is_some());
+
+        let mut over_limit = Vec::from(&b"l"[..]);
+        for _ in 0..MAX_ITEMS {
+            over_limit.extend_from_slice(b"0:");
+        }
+        over_limit.push(b'e');
+        assert_eq!(decode(&over_limit), None);
     }
 }

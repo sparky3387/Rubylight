@@ -7,6 +7,7 @@ import static com.limelight.nativeapi.NativeApiFixtures.ok;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
 
@@ -32,6 +33,7 @@ import com.limelight.PcViewLifecycleTest;
 import com.limelight.R;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
+import com.limelight.computers.HostMenuFixture;
 import com.limelight.grid.assets.CachedAppAssetLoader;
 import com.limelight.grid.assets.MemoryAssetLoader;
 import com.limelight.grid.assets.ScaledBitmap;
@@ -59,17 +61,20 @@ import org.robolectric.annotation.GraphicsMode;
 import org.robolectric.util.ReflectionHelpers;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.concurrent.Executor;
 
 /**
- * Home's hero art on each form: on a phone the hero's words stand under the art at the foot of the window's top third, on a
- * handheld the art lies behind the whole hero, on a TV it is the focused card's; the art moves with the list and goes with
- * the hero, and is in the stage's light on all three. With {@code NIGHTJAR_PREVIEW_OUTPUT} set, each form is also drawn to
- * a file.
+ * Home uses a full-width phone page, a split handheld row and a TV backdrop that follows focus.
+ * Set NIGHTJAR_PREVIEW_OUTPUT to render these screens. NIGHTJAR_PREVIEW_FEATURE_ART optionally
+ * supplies a local test-only picture for the active session.
  */
 @RunWith(RobolectricTestRunner.class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -84,10 +89,13 @@ public class HomeHeroStageTest {
 
     /** Home without the computer manager service. */
     public static class Home extends ConsoleHomeActivity {
+        final java.util.List<String> polls = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.List<String> launches = new ArrayList<>();
+
         /** The real check would ask GitHub. */
         @Override protected void checkForUpdates() { }
 
-        @Override protected void play(NvApp app, ComputerDetails computer, String source) { }
+        @Override protected void play(NvApp app, ComputerDetails computer, String source) { launches.add(computer.uuid); }
 
         @Override public boolean bindService(Intent intent, ServiceConnection connection, int flags) {
             return false;
@@ -107,7 +115,10 @@ public class HomeHeroStageTest {
 
     @After
     public void tearDown() {
+        com.limelight.nativeapi.KnownCapabilities.clear();
         if (covers != null) covers.release();
+        HeroArtLoader.clearMemoryCache();
+        GameInfo.keyPrefs(RuntimeEnvironment.getApplication()).edit().clear().commit();
         // The covers in memory are every screen's: the next test starts without this one's.
         new MemoryAssetLoader().clearCache();
         rig.close();
@@ -134,34 +145,89 @@ public class HomeHeroStageTest {
 
     /** One PC with these games in its library, nothing running. */
     private RecyclerView show(Home home) throws Exception {
+        return show(home, false);
+    }
+
+    private RecyclerView show(Home home, boolean wideArt) throws Exception {
+        return show(home, wideArt, false);
+    }
+
+    private RecyclerView show(Home home, boolean wideArt, boolean running) throws Exception {
+        return show(home, wideArt, running, false);
+    }
+
+    private RecyclerView show(Home home, boolean wideArt, boolean running, boolean noArt) throws Exception {
         // The art is baked in the test's thread, so what a step asks for is there when the step is over.
-        stage(home).setWorker(Runnable::run);
-        ComputerDetails tower = nativeHost("tower", "Tower", true);
-        tower.caps = HostCapabilities.UNKNOWN;
+        if (stage(home) != null) stage(home).setWorker(Runnable::run);
+        ComputerDetails tower = nativeHost("tower", running ? "Studio PC" : "Tower", true);
+        if (!running) tower.caps = HostCapabilities.UNKNOWN;
         HostFeed feed = ReflectionHelpers.getField(home, "feed");
         ReflectionHelpers.setField(feed, "binder", new ComputerManagerService().new ComputerManagerBinder() {
             @Override public boolean isPersistent() { return false; }
             @Override public void startPolling(ComputerManagerListener listener) { }
             @Override public void stopPolling() { }
             @Override public void invalidateStateForComputer(String uuid) { }
+            @Override public ComputerDetails pollComputerNow(String uuid) {
+                home.polls.add(uuid);
+                return nativeHost(uuid, "Tower", false);
+            }
             @Override public String getUniqueId() { return null; }
             @Override public void waitForPollingStopped() { }
         });
         feed.update(tower);
-        String[] listed = new String[TITLES.length];
-        for (int i = 0; i < listed.length; i++) listed[i] = game("tower-g" + i, i + 1, TITLES[i], null, false);
+        String artPath = System.getenv("NIGHTJAR_PREVIEW_FEATURE_ART");
+        boolean pairedPreview = running && artPath != null && !artPath.isBlank();
+        String[] titles = pairedPreview ? new String[] {"Redline", "Ashfall", "Bright Water", "Cinder Road",
+                "Deep Field", "Ember Keep", "Frost Line", "Glass Harbor", "Hollow Peak", "Iron Tide", "Jade Circuit", "Kite Season"}
+                : TITLES;
+        String[] listed = new String[titles.length];
+        for (int i = 0; i < listed.length; i++) listed[i] = game("tower-g" + i, i + 1, titles[i], null, false);
+        // A neighbour has a banner. The first card (Celeste) still only has its portrait cover.
+        if (wideArt) listed[3] = listed[3].replace("\"artwork\":{", "\"artwork\":{\"hero\":\"/hero/4\",");
+        if (running) listed[0] = game("tower-g0", 1, "Redline", null, true);
+        if (noArt) {
+            for (int i = 0; i < listed.length; i++) {
+                org.json.JSONObject game = new org.json.JSONObject(listed[i]);
+                game.remove("artwork");
+                listed[i] = game.toString();
+            }
+        }
         rig.transport.reply("tower", "library", ok(library("r", listed)));
-        rig.transport.reply("tower", "session", ok(NativeApiFixtures.IDLE));
-        ConsoleSnapshot snapshot = rig.repository.refresh(Collections.singletonList(nativeHost("tower", "Tower", true)));
+        rig.transport.reply("tower", "session", ok(running ? NativeApiFixtures.session("streaming", "you",
+                "{\"install_id\":\"tower-g0\",\"app_id\":1,\"title\":\"Redline\"}", "[]") : NativeApiFixtures.IDLE));
+        ConsoleSnapshot snapshot = rig.repository.refresh(Collections.singletonList(nativeHost("tower", tower.name, true)));
         ReflectionHelpers.setField(home, "shownSnapshot", snapshot);
         HomeModel model = HomeModel.of(snapshot, new HashSet<>(Collections.singletonList("tower")));
         // Every game's cover is in memory, as after a load: the hero's cover, the shelves' covers, the backdrop and the art on
         // the stage are then what the screen itself makes of them, and one game's are one picture.
+        ReflectionHelpers.setField(home, "model", model);
+        HostCapsule capsule = ReflectionHelpers.getField(home, "capsule");
+        capsule.show(model);
+        if (running) {
+            HomeDestinationsTest.capabilities(tower, true, true);
+            HomeDestinations destinations = ReflectionHelpers.getField(home, "destinations");
+            destinations.refresh();
+        }
+        Bitmap feature = null;
+        if (pairedPreview) {
+            feature = android.graphics.BitmapFactory.decodeFile(artPath);
+            assertNotNull("NIGHTJAR_PREVIEW_FEATURE_ART must point to a readable image", feature);
+        }
         MemoryAssetLoader memory = new MemoryAssetLoader();
         for (java.util.List<HomeModel.GameCard> cards : Arrays.asList(model.allGames, model.library, model.continuePlaying, model.favourites)) {
             for (HomeModel.GameCard card : cards) {
+                if (noArt) continue;
+                Bitmap picture;
+                if (feature == null) picture = cover(card.title);
+                else if (card.appId == 1) picture = feature;
+                else {
+                    // Original poster fixtures live exclusively in the debug APK.
+                    try (java.io.InputStream input = home.getAssets().open("demo/art/" + (card.appId + 9) + ".jpg")) {
+                        picture = android.graphics.BitmapFactory.decodeStream(input);
+                    }
+                }
                 memory.populateCache(new CachedAppAssetLoader.LoaderTuple(tower, CoverLoaders.appOf(card.title, card.appId, card.source)),
-                        new ScaledBitmap(COVER_W, COVER_H, cover(card.title)));
+                        new ScaledBitmap(picture.getWidth(), picture.getHeight(), picture));
             }
         }
         covers = new CoverLoaders(home, "unique", 120);
@@ -180,8 +246,7 @@ public class HomeHeroStageTest {
     private static HeroStageView stage(Home home) {
         BackdropView backdrop = home.findViewById(R.id.home_backdrop);
         View last = backdrop.getChildAt(backdrop.getChildCount() - 1);
-        assertTrue("the art lies over the backdrop's own layers", last instanceof HeroStageView);
-        return (HeroStageView) last;
+        return last instanceof HeroStageView ? (HeroStageView) last : null;
     }
 
     /** Where the tab bar starts in the window: nothing of the page may be needed under it. */
@@ -191,16 +256,15 @@ public class HomeHeroStageTest {
         return topOf(list) + list.getHeight() - list.getPaddingBottom();
     }
 
-    /** Portrait Phone hero (unobstructed top hero art + 3-across Recently Played row) and next shelf fit above the dock. */
+    /** The phone's banner, quick-play cards and the start of the next shelf fit above the dock. */
     private static void assertTheHeroAndHalfAShelfFit(Home home, RecyclerView list, boolean halfACover) {
         View item = list.getLayoutManager().findViewByPosition(0);
-        View spacer = item.findViewById(R.id.hero_art_spacer);
         View head = item.findViewById(R.id.shelf_head);
         View cards = item.findViewById(R.id.shelf_cards);
         int dock = dockTop(home, list);
-        assertNotNull("portrait hero shows unobstructed top hero art spacer", spacer);
-        assertTrue("hero art showcase has visible height", spacer.getHeight() > 0);
-        assertTrue("Recently Played heading sits cleanly under the hero art", topOf(head) >= topOf(spacer) + spacer.getHeight() - 2);
+        assertEquals("no wallpaper under the list", null, stage(home));
+        assertFalse("a second heading would separate the artwork from the tabs", head.isShown());
+        assertEquals("the first game starts just below the top controls", topOf(item), topOf(cards));
         assertTrue("Recently Played covers stand above the tab bar: " + (topOf(cards) + cards.getHeight()) + " of " + dock,
                 topOf(cards) + cards.getHeight() <= dock);
         View shelf = list.getLayoutManager().findViewByPosition(1);
@@ -261,33 +325,183 @@ public class HomeHeroStageTest {
     }
 
     /**
-     * The stage has the hero's art by the screen's own path; for the preview it is shown once more without the cross-fade,
-     * so the picture does not depend on how far a fade has come.
+     * The fixture's covers are portraits (300x450), too narrow for the sharp stage: by the
+     * screen's own path the stage stays empty and the backdrop's wash carries the game.
      */
-    private static void assertTheStageHasTheArtOf(Home home, String title) {
-        HeroStageView stage = stage(home);
-        assertTrue("the stage was given the art of " + title, stage.hasArt());
-        stage.show(cover(title), false);
+    private static void assertNoSharpStageForPortraitCover(Home home, String title) {
+        HeroStageView wallpaper = stage(home);
+        assertFalse("a portrait cover takes no sharp stage for " + title, wallpaper != null && wallpaper.hasArt());
     }
 
     private static void capture(Home home, String name) throws Exception {
+        if (System.getenv("NIGHTJAR_PREVIEW_OUTPUT") == null) return;
         File directory = ScreenShots.directory("hero");
         if (directory == null) return;
         ScreenShots.capture(home, home.getResources().getDisplayMetrics().widthPixels,
                 home.getResources().getDisplayMetrics().heightPixels, new File(directory, name + ".png"));
     }
 
-    @Test
-    public void thePhonesRoomEndsTheWordsAtTheWindowsThirdWhileTheHeroStillFits() {
-        // WORDS_FOOT is 0.41f: 41% of 900 is 369; from restTop 100 over words 80 -> 189 (clamped by listRoom - words - rest = 210).
-        assertEquals("41% of 900 is 369: from 100, over words of 80", 189, HomeHeroStage.room(900, 100, 80, 470, 760));
-        assertEquals("no more than leaves the row and peek in the list", 30, HomeHeroStage.room(1000, 100, 80, 340, 450));
-        assertEquals("none in a window that is already full", 0, HomeHeroStage.room(640, 100, 80, 400, 450));
-        assertEquals("none where the words already reach the foot", 0, HomeHeroStage.room(600, 300, 80, 100, 500));
+    @Test public void runningGameOnPhoneKeepsTheActionVisibleAndTheWorkspaceSeparate() throws Exception {
+        try (ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible()) {
+            Home home = controller.get();
+            RecyclerView list = show(home, false, true);
+            View page = list.getLayoutManager().findViewByPosition(0);
+            assertTrue(home.findViewById(R.id.home_games).isSelected());
+            assertTrue(home.findViewById(R.id.home_work).isShown());
+            assertEquals("Studio PC", ((TextView) home.findViewById(R.id.home_pc_name)).getText().toString());
+            assertTrue(page.findViewById(R.id.continue_bookmark).isShown());
+            TextView resume = page.findViewById(R.id.hero_card_play);
+            assertTrue(resume.isShown() && resume.isClickable());
+            assertEquals(home.getString(R.string.applist_menu_resume), resume.getText().toString());
+            assertTrue(topOf(resume) + resume.getHeight() < dockTop(home, list));
+            capture(home, "home-phone-running");
+            home.findViewById(R.id.home_work).performClick();
+            settle(home);
+            assertTrue(home.findViewById(R.id.home_work_status).isShown());
+            assertFalse(resume.isShown());
+            capture(home, "home-phone-work");
+            home.findViewById(R.id.home_games).performClick();
+            settle(home);
+            assertTrue(resume.isShown());
+        }
+    }
+
+    @Test @Config(qualifiers = "w891dp-h411dp-land-night-xxhdpi")
+    public void runningGameOnHandheldKeepsThePrimaryActionBesideTheArt() throws Exception {
+        try (ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible()) {
+            Home home = controller.get();
+            RecyclerView list = show(home, false, true);
+            View row = list.getLayoutManager().findViewByPosition(0);
+            assertTrue(row.findViewById(R.id.continue_bookmark).isShown());
+            TextView resume = row.findViewById(R.id.hero_play);
+            assertEquals(home.getString(R.string.applist_menu_resume), resume.getText().toString());
+            assertTrue(topOf(resume) + resume.getHeight() <= home.getWindow().getDecorView().getHeight());
+            capture(home, "home-handheld-running");
+        }
+    }
+
+    @Test public void theSoleConnectedPcHasItsCompleteMenuInTheFooter() throws Exception {
+        try (ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible()) {
+            Home home = controller.get();
+            RecyclerView list = show(home, false, true);
+            ConsoleHomeAdapter shelves = (ConsoleHomeAdapter) list.getAdapter();
+            assertEquals(null, shelves.positionOfKey("host:tower"));
+            View pc = home.findViewById(R.id.home_pc);
+            assertTrue(pc.isShown() && pc.isFocusable());
+            assertTrue(pc.performClick());
+            com.limelight.ui.ActionSheet menu = HomeShellCase.openSheet();
+            assertNotNull(menu);
+            java.util.List<String> labels = HostMenuFixture.titles(HomeShellCase.labels(menu));
+            assertFalse(labels.contains(home.getString(R.string.console_filter_only_pc)));
+            assertFalse(labels.contains(home.getString(R.string.console_filter_all_pcs)));
+            for (int id : new int[] {R.string.library_open, R.string.files_menu,
+                    R.string.pc_menu_settings, R.string.host_menu_manage}) {
+                assertTrue(home.getString(id) + " in " + labels, labels.contains(home.getString(id)));
+            }
+            HostMenuFixture.open(menu, R.string.files_menu);
+            assertNotNull(HostMenuFixture.button(menu, R.string.folders_title));
+            menu.findViewById(R.id.action_sheet_back).performClick();
+            assertEquals(labels, HostMenuFixture.titles(HomeShellCase.labels(menu)));
+            HostMenuFixture.open(menu, R.string.host_menu_manage);
+            for (int id : new int[] {R.string.host_menu_rename, R.string.host_administration_menu,
+                    R.string.pcview_menu_unpair_pc, R.string.pcview_menu_delete_pc}) {
+                assertNotNull(home.getString(id), HostMenuFixture.button(menu, id));
+            }
+            HomeShellCase.closeSheet(menu);
+        }
+    }
+
+    @Test public void aPcFilterCanBeClearedEvenAfterTheOtherPcDisappears() throws Exception {
+        try (ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible()) {
+            Home home = controller.get();
+            show(home, false, true);
+            ConsoleSnapshot snapshot = ReflectionHelpers.getField(home, "shownSnapshot");
+            HomeModel filtered = HomeModel.of(snapshot, Collections.singleton("tower"),
+                    Collections.emptySet(), "tower");
+            ReflectionHelpers.setField(home, "model", filtered);
+            HomeHostFilter.set(home, "tower");
+            HostCapsule capsule = ReflectionHelpers.getField(home, "capsule");
+            capsule.show(filtered);
+            assertTrue(home.findViewById(R.id.home_pc).performClick());
+            com.limelight.ui.ActionSheet menu = HomeShellCase.openSheet();
+            assertNotNull(menu);
+            assertTrue(HostMenuFixture.button(menu, R.string.console_filter_all_pcs).performClick());
+            assertNull(HomeHostFilter.chosen(home));
+        }
+    }
+
+    @Test public void aMissingPictureKeepsOneTitleAndTheLiveControlsOnThePhone() throws Exception {
+        try (ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible()) {
+            Home home = controller.get();
+            RecyclerView list = show(home, false, false, true);
+            View page = list.getLayoutManager().findViewByPosition(0);
+            assertFalse(page.findViewById(R.id.console_cover_frame).isShown());
+            assertTrue(page.findViewById(R.id.hero_card_title).isShown());
+            assertFalse(page.findViewById(R.id.continue_bookmark).isShown());
+            TextView play = page.findViewById(R.id.hero_card_play);
+            assertTrue(play.isShown() && play.isClickable());
+            assertEquals(home.getString(R.string.library_play), play.getText().toString());
+            capture(home, "home-phone-no-art");
+            // A late cover replaces the fallback and restores the artwork without losing the action.
+            page.findViewById(R.id.console_cover_text).setVisibility(View.GONE);
+            settle(home);
+            assertTrue(page.findViewById(R.id.console_cover_frame).isShown());
+            assertTrue(play.isShown());
+        }
+    }
+
+    @Test @Config(qualifiers = "w891dp-h411dp-land-night-xxhdpi")
+    public void withoutArtTheTitleOccupiesTheLeftColumnOnHandheld() throws Exception {
+        try (ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible()) {
+            Home home = controller.get();
+            RecyclerView list = show(home, false, false, true);
+            View page = list.getLayoutManager().findViewByPosition(0);
+            TextView text = page.findViewById(R.id.hero_cover_text);
+            assertTrue(text.isShown());
+            assertEquals(heroGame(list).title, text.getText().toString());
+            assertFalse(page.findViewById(R.id.hero_title).isShown());
+            assertTrue(page.findViewById(R.id.hero_play).isShown());
+            capture(home, "home-handheld-no-art");
+        }
     }
 
     @Test
-    public void onAPhoneTheHerosNameStandsUnderItsArtAndAboveTheCovers() throws Exception {
+    public void landscapeCropPreservesAspectAndBiasesOnlyTallArtTowardItsLowerHalf() {
+        assertEquals("the art is already wide", 0f, ResumeImageView.cropShift(320, 140, 800, 300), 0f);
+        assertEquals("63 percent of the overflow, relative to center crop", -52f,
+                ResumeImageView.cropShift(360, 140, 300, 450), 0f);
+        assertEquals(0f, ResumeImageView.cropShift(300, 140, 0, 0), 0f);
+        assertEquals("matching aspect", 0f, ResumeImageView.cropShift(320, 180, 640, 360), 0f);
+    }
+
+    @Test
+    public void aBannerOnAnotherCardLeavesTheCurrentCoverAndItsControlsTogether() throws Exception {
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            RecyclerView list = show(home, true);
+            View item = list.getLayoutManager().findViewByPosition(0);
+            View cover = item.findViewById(R.id.console_cover);
+            assertTrue(cover.isShown());
+            assertTrue(cover.getHeight() > 0 && cover.getHeight() < cover.getWidth());
+            int start = topOf(cover);
+            assertTrue(start + cover.getHeight() <= topOf(item.findViewById(R.id.hero_card_play)));
+            // The compact layout may fit on the screen. Give this test a shorter viewport for scrolling.
+            list.measure(View.MeasureSpec.makeMeasureSpec(list.getWidth(), View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(list.getHeight() / 2, View.MeasureSpec.EXACTLY));
+            list.layout(list.getLeft(), list.getTop(), list.getRight(), list.getTop() + list.getMeasuredHeight());
+            start = topOf(cover);
+            int action = topOf(item.findViewById(R.id.hero_card_play));
+            list.scrollBy(0, 120);
+            assertEquals(start - 120, topOf(cover));
+            assertEquals(action - 120, topOf(item.findViewById(R.id.hero_card_play)));
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void aPhoneWithOnlyPortraitCoversStartsWithTheGames() throws Exception {
         ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
         try {
             Home home = controller.get();
@@ -296,46 +510,157 @@ public class HomeHeroStageTest {
             assertNotNull("the hero is the list's first item", item);
             Object game = item.getTag(HomeHeroStage.GAME);
             assertTrue("it says whose art the stage shows", game instanceof HomeModel.GameCard);
-            View spacer = item.findViewById(R.id.hero_art_spacer);
-            assertNotNull("unobstructed sharp hero art showcase sits at top", spacer);
-            int window = home.getWindow().getDecorView().getHeight();
-            int foot = topOf(spacer) + spacer.getHeight();
-            assertTrue("hero art occupies top ~42% cleanly: " + foot + " of " + window, foot <= Math.round(window * 0.50f));
             assertTheHeroAndHalfAShelfFit(home, list, true);
 
-            // Active Recently Played card reveals inline bold title + circular Rubylight Ruby quick-play button inside the card.
             RecyclerView cards = item.findViewById(R.id.shelf_cards);
             View firstCard = cards.getChildAt(0);
-            assertNotNull("3-across Recently Played covers render directly under hero art", firstCard);
-            assertEquals("active card shows inline bottom title scrim", View.VISIBLE,
-                    firstCard.findViewById(R.id.hero_card_scrim).getVisibility());
+            assertTrue(firstCard.findViewById(R.id.console_cover_frame).isActivated());
             assertEquals(((HomeModel.GameCard) game).title,
                     ((TextView) firstCard.findViewById(R.id.hero_card_title)).getText().toString());
-            assertEquals("active card shows circular Ruby quick-play button", View.VISIBLE,
-                    firstCard.findViewById(R.id.hero_card_play).getVisibility());
+            assertTrue(((TextView) firstCard.findViewById(R.id.console_subtitle)).length() > 0);
+            int minimum = Math.round(48 * home.getResources().getDisplayMetrics().density);
+            for (int id : new int[]{R.id.hero_card_play, R.id.hero_card_more}) {
+                View action = firstCard.findViewById(id);
+                assertTrue(action.isShown() && action.isClickable());
+                assertTrue(action.getWidth() >= minimum && action.getHeight() >= minimum);
+            }
 
-            HeroStageView stage = stage(home);
-            assertEquals(View.VISIBLE, stage.getVisibility());
-            assertEquals("the backdrop lies in the window's corner", 0, topOf(home.findViewById(R.id.home_backdrop)));
-            assertFalse("under the night's light words the art is the night's", stage.isDay());
-
-            // The art is part of the hero: it goes up with it, and is gone when the hero is.
-            list.scrollBy(0, 120);
-            assertEquals(-120f, stage.getTranslationY(), 0f);
-            // Search hides the list: the art goes with it, and is back with it.
+            assertEquals("phone binds artwork in the card", null, stage(home));
+            assertEquals(0, topOf(home.findViewById(R.id.home_backdrop)));
+            ImageView image = firstCard.findViewById(R.id.console_cover);
+            assertTrue(image.isShown());
+            assertNotNull(image.getDrawable());
+            assertTrue(image.getWidth() > image.getHeight());
             list.setVisibility(View.INVISIBLE);
             settle(home);
-            assertEquals(View.INVISIBLE, stage.getVisibility());
+            assertFalse(image.isShown());
             list.setVisibility(View.VISIBLE);
             list.scrollToPosition(0);
             settle(home);
-            assertEquals(View.VISIBLE, stage.getVisibility());
-            assertEquals(0f, stage.getTranslationY(), 0f);
+            assertTrue(image.isShown());
 
-            assertTheStageHasTheArtOf(home, ((HomeModel.GameCard) game).title);
+            assertNoSharpStageForPortraitCover(home, ((HomeModel.GameCard) game).title);
             capture(home, "home-phone-night");
         } finally {
             controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void savedHeroChecksOnlyItsPcAndKeepsDetailsInTheMenuAndThePcInTheFooter() throws Exception {
+        try (ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible()) {
+            Home home = controller.get();
+            RecyclerView list = show(home);
+            HostFeed feed = ReflectionHelpers.getField(home, "feed");
+            ComputerDetails pc = nativeHost("tower", "Tower", false);
+            pc.macAddress = "aa:bb:cc:dd:ee:ff";
+            feed.update(pc);
+            ConsoleSnapshot snapshot = ReflectionHelpers.getField(home, "shownSnapshot");
+            HomeModel offline = HomeModel.of(snapshot, Collections.emptySet());
+            ReflectionHelpers.setField(home, "model", offline);
+            ReflectionHelpers.setField(home, "repository", rig.repository);
+            HostCapsule capsule = ReflectionHelpers.getField(home, "capsule");
+            capsule.show(offline);
+            ConsoleHomeAdapter shelves = ReflectionHelpers.getField(home, "shelves");
+            shelves.submit(offline);
+            settle(home);
+            assertNull(shelves.positionOfKey("host:tower"));
+            assertTrue(home.findViewById(R.id.home_pc).isShown());
+            assertTrue(home.findViewById(R.id.home_pc).isClickable());
+            RecyclerView cards = list.getLayoutManager().findViewByPosition(0).findViewById(R.id.shelf_cards);
+            ShelfAdapter.CardHolder card = (ShelfAdapter.CardHolder) cards.findViewHolderForAdapterPosition(0);
+            assertEquals(home.getString(R.string.files_refresh), card.heroPlay.getText().toString());
+            card.heroPlay.performClick();
+            card.heroPlay.performClick();
+            HomeShellCase.await(() -> !feed.rechecking());
+            assertEquals(Collections.singletonList("tower"), home.polls);
+            assertTrue(home.launches.isEmpty());
+            assertNull(shadowOf(home).getNextStartedActivity());
+            card.heroMore.performClick();
+            androidx.appcompat.app.AlertDialog menu =
+                    (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            android.widget.ListView actions = menu.getListView();
+            assertEquals(home.getString(R.string.title_details), actions.getItemAtPosition(0).toString());
+            actions.performItemClick(null, 0, actions.getItemIdAtPosition(0));
+            Intent details = shadowOf(home).getNextStartedActivity();
+            assertEquals("tower", details.getStringExtra(GameDetailActivity.EXTRA_HOST_UUID));
+            assertFalse(details.getBooleanExtra(GameDetailActivity.EXTRA_OPEN_PLAY, false));
+        }
+    }
+
+    @Test
+    public void anOfflinePcReplacesStaleResumeWithACheckAndRebindingRestoresPlay() throws Exception {
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            RecyclerView list = show(home);
+            HomeModel.GameCard game = heroGame(list);
+            RecyclerView cards = list.getLayoutManager().findViewByPosition(0).findViewById(R.id.shelf_cards);
+            ShelfAdapter.CardHolder card = (ShelfAdapter.CardHolder) cards.findViewHolderForAdapterPosition(0);
+            HomeModel.GameCard recent = new HomeModel.GameCard(game.key, game.title, game.hostUuid, game.hostName, game.appId,
+                    HomeModel.Badge.SUSPENDED, game.source, 1, false, false, game.hostUuids, System.currentTimeMillis() / 1000);
+            ShelfAdapter.Item suspended = new ShelfAdapter.Item(recent.key, recent, null);
+            card.bindGame(HomeHero.SHELF, suspended);
+            assertEquals(home.getString(R.string.applist_menu_resume), card.heroPlay.getText().toString());
+            assertTrue(card.subtitle.getText().toString().contains(game.hostName));
+            assertFalse("a suspended game is not running", card.itemView.findViewById(R.id.continue_bookmark).isShown());
+            HostFeed feed = ReflectionHelpers.getField(home, "feed");
+            ComputerDetails host = feed.host(game.hostUuid);
+            host.state = ComputerDetails.State.OFFLINE;
+            card.bindGame(HomeHero.SHELF, suspended);
+            assertEquals(home.getString(R.string.files_refresh), card.heroPlay.getText().toString());
+            assertEquals(1f, card.itemView.getAlpha(), 0f);
+            String where = home.getString(R.string.console_card_on_host, game.hostName);
+            assertEquals(where + " · " + home.getString(R.string.console_host_offline), card.subtitle.getText().toString());
+            assertEquals(View.GONE, card.badge.getVisibility());
+            // A poll can finish while the user is pressing Check again.
+            host.state = ComputerDetails.State.ONLINE;
+            assertTrue(card.heroPlay.performClick());
+            assertNull(shadowOf(home).getNextStartedActivity());
+            assertTrue(home.launches.isEmpty());
+            assertTrue(home.polls.isEmpty());
+            assertTrue(card.itemView.performClick());
+            Intent details = shadowOf(home).getNextStartedActivity();
+            assertNotNull(details);
+            assertEquals(GameDetailActivity.class.getName(), details.getComponent().getClassName());
+            assertEquals(game.appId, details.getIntExtra(GameDetailActivity.EXTRA_APP_ID, -1));
+            assertFalse(details.getBooleanExtra(GameDetailActivity.EXTRA_OPEN_PLAY, false));
+            card.bindGame(HomeHero.SHELF, new ShelfAdapter.Item(game.key, game, null));
+            assertEquals(home.getString(R.string.library_play), card.heroPlay.getText().toString());
+            assertEquals(1f, card.itemView.getAlpha(), 0f);
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "de-w320dp-h640dp-port-night-xhdpi")
+    public void aNarrowPhoneWithLargeTextKeepsBothActionsInsideTheCard() throws Exception {
+        RuntimeEnvironment.setFontScale(1.5f);
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            RecyclerView list = show(home);
+            RecyclerView cards = list.getLayoutManager().findViewByPosition(0).findViewById(R.id.shelf_cards);
+            View first = cards.getChildAt(0);
+            TextView play = first.findViewById(R.id.hero_card_play);
+            View more = first.findViewById(R.id.hero_card_more);
+            assertTrue(first.getRight() <= cards.getWidth());
+            assertTrue(play.getRight() <= more.getLeft());
+            assertTrue(topOf(play) + play.getHeight() <= topOf(first) + first.getHeight());
+            assertTrue(topOf(more) + more.getHeight() <= topOf(first) + first.getHeight());
+            assertTrue(play.getContentDescription().toString().contains(heroGame(list).title));
+            assertEquals(0, play.getLayout().getEllipsisCount(0));
+            ViewGroup tabs = home.findViewById(R.id.shell_bar_items);
+            for (int i = 0; i < tabs.getChildCount(); i++) {
+                View child = tabs.getChildAt(i);
+                if (child instanceof TextView) assertTrue(((TextView) child).getLineCount() <= 1);
+                if (child.isShown()) assertTrue(child.getWidth() > 0 && child.getRight() <= tabs.getWidth());
+            }
+            capture(home, "home-phone-large-text");
+        } finally {
+            controller.pause().stop().destroy();
+            RuntimeEnvironment.setFontScale(1f);
         }
     }
 
@@ -346,10 +671,10 @@ public class HomeHeroStageTest {
         try {
             Home home = controller.get();
             RecyclerView list = show(home);
-            HeroStageView stage = stage(home);
-            assertEquals(View.VISIBLE, stage.getVisibility());
-            assertTrue("under the day's dark words the art is lifted, not held down", stage.isDay());
-            assertTheStageHasTheArtOf(home, heroGame(list).title);
+            assertEquals(com.limelight.ui.AppTheme.Look.DAY, com.limelight.ui.AppTheme.look(home));
+            assertEquals(null, stage(home));
+            assertTrue(list.findViewById(R.id.console_cover).isShown());
+            assertNoSharpStageForPortraitCover(home, heroGame(list).title);
             capture(home, "home-phone-day");
         } finally {
             controller.pause().stop().destroy();
@@ -365,10 +690,19 @@ public class HomeHeroStageTest {
             RecyclerView list = show(home);
             assertTheHeroAndHalfAShelfFit(home, list, true);
             View item = list.getLayoutManager().findViewByPosition(0);
-            ViewGroup cards = item.findViewById(R.id.shelf_cards);
-            assertTrue("3-across cover strip shows at least 3 visible covers", cards.getChildCount() >= 3);
-            assertTheStageHasTheArtOf(home, heroGame(list).title);
+            RecyclerView cards = item.findViewById(R.id.shelf_cards);
+            assertEquals("one primary action at a time", cards.getWidth(), cards.getChildAt(0).getWidth());
+            assertTrue("first game fits", cards.getChildAt(0).getRight() <= cards.getWidth());
+            assertNoSharpStageForPortraitCover(home, heroGame(list).title);
             capture(home, "home-phone-360x800-night");
+            cards.scrollBy(cards.getWidth(), 0);
+            settle(home);
+            View next = cards.getLayoutManager().findViewByPosition(1);
+            assertNotNull(next);
+            next.performClick();
+            settle(home);
+            assertTrue("tapping the next cover reveals its actions", next.getRight() <= cards.getWidth());
+            assertTrue(next.findViewById(R.id.console_cover_frame).isActivated());
         } finally {
             controller.pause().stop().destroy();
         }
@@ -382,11 +716,10 @@ public class HomeHeroStageTest {
             Home home = controller.get();
             RecyclerView list = show(home);
             View item = list.getLayoutManager().findViewByPosition(0);
-            View spacer = item.findViewById(R.id.hero_art_spacer);
             int room = list.getHeight() - list.getPaddingTop() - list.getPaddingBottom();
-            assertTrue("hero fits cleanly within the list", spacer.getHeight() >= 0 && item.getHeight() <= room);
+            assertTrue("hero fits cleanly within the list", item.getHeight() <= room);
             assertTheHeroAndHalfAShelfFit(home, list, false);
-            assertTheStageHasTheArtOf(home, heroGame(list).title);
+            assertNoSharpStageForPortraitCover(home, heroGame(list).title);
             capture(home, "home-small-phone-night");
         } finally {
             controller.pause().stop().destroy();
@@ -395,7 +728,7 @@ public class HomeHeroStageTest {
 
     @Test
     @Config(qualifiers = "w891dp-h411dp-land-night-xxhdpi")
-    public void onAHandheldTheArtLiesBehindTheWholeHero() throws Exception {
+    public void onAHandheldLandscapeArtAndThePrimaryActionShareOneRow() throws Exception {
         ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
         try {
             Home home = controller.get();
@@ -404,22 +737,80 @@ public class HomeHeroStageTest {
             assertNotNull(item);
             assertTrue(item.getTag(HomeHeroStage.GAME) instanceof HomeModel.GameCard);
             assertNotNull("the handheld's hero has the line too", item.findViewById(R.id.hero_line));
-            HeroStageView stage = stage(home);
-            assertEquals(View.VISIBLE, stage.getVisibility());
+            assertEquals(null, stage(home));
             View play = item.findViewById(R.id.hero_play);
-            assertTrue("the art's view lies behind the whole hero, down to its buttons", stage.getHeight() >= topOf(play) + play.getHeight());
-            assertFalse(stage.isDay());
-            // The hero's own cover is the game's art as the shelves' covers are theirs, not an empty frame beside them.
             ImageView art = item.findViewById(R.id.hero_cover_image);
+            assertTrue(art.getWidth() > art.getHeight());
+            int[] artAt = new int[2], playAt = new int[2];
+            art.getLocationInWindow(artAt);
+            play.getLocationInWindow(playAt);
+            assertTrue(artAt[0] + art.getWidth() <= playAt[0]);
+            assertTrue(artAt[1] < playAt[1] + play.getHeight() && playAt[1] < artAt[1] + art.getHeight());
             assertEquals(View.VISIBLE, art.getVisibility());
             assertNotNull("the hero's cover shows the game's art", art.getDrawable());
             assertEquals("and no tile of a game without art", View.GONE, item.findViewById(R.id.hero_cover_text).getVisibility());
             ViewGroup shelf = list.getLayoutManager().findViewByPosition(1).findViewById(R.id.shelf_cards);
             ImageView shelfArt = shelf.getChildAt(0).findViewById(R.id.console_cover);
             assertNotNull("a shelf's cover shows its game's art too", shelfArt.getDrawable());
-            assertTheStageHasTheArtOf(home, heroGame(list).title);
+            assertNoSharpStageForPortraitCover(home, heroGame(list).title);
             capture(home, "home-handheld-night");
         } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-night-xhdpi")
+    public void tvHomeUsesTheGamesSteamGridHeroAndIgnoresLateArtAfterFocusMoves() throws Exception {
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        GameInfo previous = ReflectionHelpers.getStaticField(GameInfo.class, "instance");
+        try {
+            Home home = controller.get();
+            show(home);
+            ConsoleSnapshot snapshot = ReflectionHelpers.getField(home, "shownSnapshot");
+            HomeModel model = HomeModel.of(snapshot, Collections.singleton("tower"));
+            HomeModel.GameCard first = model.library.get(0);
+            HomeModel.GameCard other = model.library.get(1);
+            // Give the first game a separate SteamGridDB hero, as if its game page had just opened.
+            GameInfo.Game game = GameInfo.Game.of(CoverLoaders.appOf(first.title, first.appId, first.source));
+            String key = GameInfoModel.clean(game.name, game.gameId, game.storeSource, game.storeId).key;
+            String url = "https://example.invalid/hero.png";
+            File dir = temporary.newFolder();
+            GameInfo info = new GameInfo(dir, request -> {
+                throw new AssertionError("a cached hero needs no network");
+            }, () -> GameInfo.keys(home), true);
+            ReflectionHelpers.setStaticField(GameInfo.class, "instance", info);
+            File image = new File(new File(dir, "img"), GameInfoModel.files(key + "-hero", url)[1]);
+            Files.createDirectories(image.getParentFile().toPath());
+            try (FileOutputStream stream = new FileOutputStream(image)) {
+                assertTrue(Bitmap.createBitmap(640, 300, Bitmap.Config.ARGB_8888).compress(Bitmap.CompressFormat.PNG, 100, stream));
+            }
+            Files.write(new File(dir, GameInfoModel.files(key, null)[0]).toPath(),
+                    new org.json.JSONObject().put("hero", url).toString().getBytes(StandardCharsets.UTF_8));
+            GameInfo.keyPrefs(home).edit().putString(GameInfo.KEY_STEAMGRIDDB, "test").commit();
+            assertEquals(image, GameInfo.get(home).cachedHero(game));
+            ArrayList<Runnable> queued = new ArrayList<>();
+            covers.heroArt().setTestHooks(queued::add, null);
+            HomeAmbience ambience = ReflectionHelpers.getField(home, "ambience");
+            ShelfAdapter.Item item = new ShelfAdapter.Item(first.key, first, null);
+            ambience.refresh(item);
+            assertTrue("focus must settle before fetching", queued.isEmpty());
+            settle(home);
+            assertEquals("Home requests wide art even with a portrait cover", 1, queued.size());
+            assertEquals(first.key, ambience.current());
+            ambience.refresh(new ShelfAdapter.Item(other.key, other, null));
+            queued.remove(0).run();
+            HostFeed feed = ReflectionHelpers.getField(home, "feed");
+            assertNotNull("wide hero decoded", covers.heroArt().peek(feed.host(first.hostUuid),
+                    CoverLoaders.appOf(first.title, first.appId, first.source), first.source));
+            assertFalse("a late arrival cannot paint the next game", stage(home).hasArt());
+            ambience.refresh(item);
+            settle(home);
+            assertTrue("returning to the same cover picks up the cached wide hero", stage(home).hasArt());
+            ambience.clear();
+            assertFalse("empty shelves clear the hero", stage(home).hasArt());
+        } finally {
+            ReflectionHelpers.setStaticField(GameInfo.class, "instance", previous);
             controller.pause().stop().destroy();
         }
     }
@@ -462,8 +853,72 @@ public class HomeHeroStageTest {
                         ringRight < second.getLeft() + frame1.getLeft());
             }
 
-            assertTheStageHasTheArtOf(home, title.getText().toString());
+            assertNoSharpStageForPortraitCover(home, title.getText().toString());
             capture(home, "home-tv-night");
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void disablingHomeArtworkHidesPhoneHeroBannerAndKeepsTileCoversAndGamePageStage() throws Exception {
+        PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication())
+                .edit().putBoolean(com.limelight.ui.AppTheme.HOME_ARTWORK, false).commit();
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            assertFalse("overall contrast is unchanged", com.limelight.ui.AppTheme.isHighContrast(home));
+            RecyclerView list = show(home, true);
+            View item = list.getLayoutManager().findViewByPosition(0);
+            assertEquals("artwork off uses a compact cover", null, item.findViewById(R.id.continue_wide_art));
+            assertEquals(null, stage(home));
+            ImageView cover = item.findViewById(R.id.console_cover);
+            assertTrue(cover.isShown() && cover.getWidth() < cover.getHeight());
+            assertNotNull(cover.getDrawable());
+
+            ViewGroup shelf = list.getLayoutManager().findViewByPosition(1).findViewById(R.id.shelf_cards);
+            ImageView shelfArt = shelf.getChildAt(0).findViewById(R.id.console_cover);
+            assertNotNull("tile covers on shelves stay visible", shelfArt.getDrawable());
+
+            // A standalone HeroStageView (as on Game Detail) is unaffected by Home artwork being off.
+            HeroStageView gamePageStage = new HeroStageView(home);
+            gamePageStage.setWorker(Runnable::run);
+            Bitmap wide = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888);
+            gamePageStage.show(wide, false);
+            assertTrue("Game Detail stage keeps showing hero art", gamePageStage.hasArt());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-night-xhdpi")
+    public void disablingHomeArtworkHidesTvWallpaperWithoutHidingHeroTextOrCovers() throws Exception {
+        PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication())
+                .edit().putBoolean(com.limelight.ui.AppTheme.HOME_ARTWORK, false).commit();
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).setup().visible();
+        try {
+            Home home = controller.get();
+            assertFalse("overall contrast is unchanged", com.limelight.ui.AppTheme.isHighContrast(home));
+            RecyclerView list = show(home, true);
+            ArrayList<Runnable> queued = new ArrayList<>();
+            covers.heroArt().setTestHooks(queued::add, null);
+
+            Object root = ReflectionHelpers.callInstanceMethod(home.getWindow().getDecorView(), "getViewRootImpl");
+            ReflectionHelpers.callInstanceMethod(root, "ensureTouchMode", ReflectionHelpers.ClassParameter.from(boolean.class, false));
+            ViewGroup row = (ViewGroup) list.getChildAt(0);
+            RecyclerView cards = row.findViewById(R.id.shelf_cards);
+            assertTrue(cards.getChildAt(0).requestFocus());
+            settle(home);
+
+            HeroStageView homeStage = stage(home);
+            assertEquals(View.INVISIBLE, homeStage.getVisibility());
+            assertFalse("TV Home suppresses hero stage art", homeStage.hasArt());
+            assertTrue("TV Home skips hero artwork fetches when disabled", queued.isEmpty());
+            TextView title = home.findViewById(R.id.home_hero_title);
+            assertTrue("TV hero text still names the focused game", title.getText().length() > 0);
+            ImageView tileCover = cards.getChildAt(0).findViewById(R.id.console_cover);
+            assertNotNull("TV tile covers stay visible", tileCover.getDrawable());
         } finally {
             controller.pause().stop().destroy();
         }

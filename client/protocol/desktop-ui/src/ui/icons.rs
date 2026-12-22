@@ -6,7 +6,10 @@ use std::f32::consts::{PI, TAU};
 
 use egui::{Color32, CornerRadius, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2, vec2};
 
-#[allow(dead_code, reason = "full launcher icon set; kept available across sections")]
+#[allow(
+    dead_code,
+    reason = "full launcher icon set; kept available across sections"
+)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Search,
@@ -254,7 +257,13 @@ pub fn shapes(icon: Icon, rect: Rect, color: Color32) -> Vec<Shape> {
         Icon::Folder => {
             // Filled folder tab + rounded body silhouette.
             painter.add(Shape::convex_polygon(
-                vec![p(3.2, 9.6), p(3.2, 6.2), p(9.5, 6.2), p(11.6, 8.8), p(11.6, 9.6)],
+                vec![
+                    p(3.2, 9.6),
+                    p(3.2, 6.2),
+                    p(9.5, 6.2),
+                    p(11.6, 8.8),
+                    p(11.6, 9.6),
+                ],
                 color,
                 Stroke::NONE,
             ));
@@ -371,7 +380,13 @@ pub fn shapes(icon: Icon, rect: Rect, color: Color32) -> Vec<Shape> {
             dot(19.2, 7.0, 1.15);
         }
         Icon::Backspace => {
-            closed(vec![p(9.0, 5.6), p(20.6, 5.6), p(20.6, 18.4), p(9.0, 18.4), p(3.4, 12.0)]);
+            closed(vec![
+                p(9.0, 5.6),
+                p(20.6, 5.6),
+                p(20.6, 18.4),
+                p(9.0, 18.4),
+                p(3.4, 12.0),
+            ]);
             heavy_line(vec![p(12.0, 9.4), p(17.0, 14.6)]);
             heavy_line(vec![p(17.0, 9.4), p(12.0, 14.6)]);
         }
@@ -410,7 +425,12 @@ pub fn shapes(icon: Icon, rect: Rect, color: Color32) -> Vec<Shape> {
         Icon::Download => {
             heavy_line(vec![p(12.0, 4.0), p(12.0, 14.6)]);
             heavy_line(vec![p(7.6, 10.6), p(12.0, 15.0), p(16.4, 10.6)]);
-            heavy_line(vec![p(4.6, 16.0), p(4.6, 19.4), p(19.4, 19.4), p(19.4, 16.0)]);
+            heavy_line(vec![
+                p(4.6, 16.0),
+                p(4.6, 19.4),
+                p(19.4, 19.4),
+                p(19.4, 16.0),
+            ]);
         }
     };
     out.into_inner()
@@ -464,8 +484,18 @@ fn rounded_triangle(a: Pos2, b: Pos2, c: Pos2, r: f32) -> Vec<Pos2> {
 }
 
 /// A rounded bar (a chain link) around (cx, cy): `half` its half length, `r` its end radius.
-fn stadium(p: &impl Fn(f32, f32) -> Pos2, cx: f32, cy: f32, half: f32, r: f32, angle: f32) -> Vec<Pos2> {
-    let (along, across) = (vec2(angle.cos(), angle.sin()), vec2(-angle.sin(), angle.cos()));
+fn stadium(
+    p: &impl Fn(f32, f32) -> Pos2,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    r: f32,
+    angle: f32,
+) -> Vec<Pos2> {
+    let (along, across) = (
+        vec2(angle.cos(), angle.sin()),
+        vec2(-angle.sin(), angle.cos()),
+    );
     let mut points = Vec::new();
     for (end, from) in [(half, -PI / 2.0), (-half, PI / 2.0)] {
         for i in 0..=12 {
@@ -503,7 +533,11 @@ fn crescent_quads(p: &impl Fn(f32, f32) -> Pos2) -> Vec<Vec<Pos2>> {
     if e0 < s0 {
         e0 += TAU;
     }
-    let (s_in, e_in) = if (mid(s0, e0) - c1).length() < r1 { (s0, e0) } else { (s0, e0 - TAU) };
+    let (s_in, e_in) = if (mid(s0, e0) - c1).length() < r1 {
+        (s0, e0)
+    } else {
+        (s0, e0 - TAU)
+    };
     let inner: Vec<Vec2> = (0..=steps)
         .map(|i| {
             let t = s_in + (e_in - s_in) * i as f32 / steps as f32;

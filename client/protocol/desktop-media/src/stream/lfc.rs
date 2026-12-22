@@ -80,7 +80,10 @@ pub struct Panel {
 
 impl Panel {
     pub fn new(scan_us: u64) -> Self {
-        Self { scan_us: scan_us.max(1), floor_us: ASSUMED_FLOOR_US }
+        Self {
+            scan_us: scan_us.max(1),
+            floor_us: ASSUMED_FLOOR_US,
+        }
     }
 
     /// A scan and the room after it: what a repeat takes before the display is idle again.
@@ -175,7 +178,12 @@ impl Keeper {
     pub fn set_scan_us(&mut self, scan_us: u64) {
         let scan_us = scan_us.max(1);
         if scan_us.abs_diff(self.panel.scan_us) * 50 > self.panel.scan_us {
-            *self = Self { repeats: self.repeats, met_scan: self.met_scan, pictures: self.pictures, ..Self::new(scan_us) };
+            *self = Self {
+                repeats: self.repeats,
+                met_scan: self.met_scan,
+                pictures: self.pictures,
+                ..Self::new(scan_us)
+            };
         }
     }
 
@@ -189,16 +197,25 @@ impl Keeper {
     /// host's stamp of when the game presented it: the game's frame time is its distance from the
     /// stamp of the picture before.
     pub fn picture(&mut self, at_us: u64, rtp: u32) {
-        let ticks = self.picture_rtp.replace(rtp).map(|last| i64::from(rtp.wrapping_sub(last) as i32));
+        let ticks = self
+            .picture_rtp
+            .replace(rtp)
+            .map(|last| i64::from(rtp.wrapping_sub(last) as i32));
         let span = self.picture_us.and_then(|before| at_us.checked_sub(before));
         match (ticks, span) {
-            (Some(ticks), Some(span)) if ticks > 0 && ticks * 100 / 9 <= PAUSE_US as i64 && span <= PAUSE_US => {
+            (Some(ticks), Some(span))
+                if ticks > 0 && ticks * 100 / 9 <= PAUSE_US as i64 && span <= PAUSE_US =>
+            {
                 self.intervals[self.next] = (ticks * 100 / 9) as u64;
                 self.next = (self.next + 1) % INTERVALS;
                 self.len = (self.len + 1).min(INTERVALS);
                 self.ticks += ticks;
                 let offset_us = at_us as i64 - self.ticks * 100 / 9;
-                self.shown[self.shown_next] = Shown { span_us: span as u32, late_before_us: self.late_us, offset_us };
+                self.shown[self.shown_next] = Shown {
+                    span_us: span as u32,
+                    late_before_us: self.late_us,
+                    offset_us,
+                };
                 self.shown_next = (self.shown_next + 1) % SHOWN;
                 self.shown_len = (self.shown_len + 1).min(SHOWN);
                 let limit = PAUSE_US as i64;
@@ -261,14 +278,19 @@ impl Keeper {
             *value = shown.offset_us;
         }
         values.sort_unstable();
-        values.get(values.len().saturating_sub(1) / 2).copied().unwrap_or(0)
+        values
+            .get(values.len().saturating_sub(1) / 2)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The scans between a picture and the next, expected `gap_us` after it: how far apart they
     /// start and how many there are, the picture's own included. Every one has room for its scan,
     /// so a picture close to the next gets fewer than `parts`.
     fn plan(&self, gap_us: u64, parts: u64) -> (u64, u64) {
-        let parts = parts.min(gap_us / (self.panel.clear_us() + GUARD_US)).max(1);
+        let parts = parts
+            .min(gap_us / (self.panel.clear_us() + GUARD_US))
+            .max(1);
         (gap_us / parts, parts)
     }
 
@@ -281,7 +303,11 @@ impl Keeper {
         let (step, parts) = self.plan(gap_us(interval_us, shown.late_before_us), parts);
         let (mut repeat, mut scans) = (0, 1);
         loop {
-            repeat = if scans < parts { scans * step } else { repeat + floor - GUARD_US };
+            repeat = if scans < parts {
+                scans * step
+            } else {
+                repeat + floor - GUARD_US
+            };
             // The repeats end for a game that stopped, and a picture ahead of one cancels it.
             if repeat > interval_us + 2 * floor || span + GUARD_US < repeat {
                 return false;
@@ -294,7 +320,10 @@ impl Keeper {
     }
 
     fn would_meet(&self, interval_us: u64, parts: u64) -> usize {
-        self.shown[..self.shown_len].iter().filter(|shown| self.meets(shown, interval_us, parts)).count()
+        self.shown[..self.shown_len]
+            .iter()
+            .filter(|shown| self.meets(shown, interval_us, parts))
+            .count()
     }
 
     /// Sets how many scans the stream starts for one picture. A game below the floor needs its
@@ -312,10 +341,21 @@ impl Keeper {
         let more = (least + 1).min(room);
         let newest = self.shown[(self.shown_next + SHOWN - 1) % SHOWN];
         let needed = self.shown_len > 0 && self.meets(&newest, interval, least);
-        self.calm = if needed { 0 } else { self.calm.saturating_add(1) };
-        let (with_least, with_more) = (self.would_meet(interval, least), self.would_meet(interval, more));
+        self.calm = if needed {
+            0
+        } else {
+            self.calm.saturating_add(1)
+        };
+        let (with_least, with_more) = (
+            self.would_meet(interval, least),
+            self.would_meet(interval, more),
+        );
         self.parts = if self.parts.clamp(least, more) == least {
-            if 2 * with_more + SWITCH_PICTURES <= with_least { more } else { least }
+            if 2 * with_more + SWITCH_PICTURES <= with_least {
+                more
+            } else {
+                least
+            }
         } else if self.calm >= CALM_PICTURES || 2 * with_least + SWITCH_PICTURES <= with_more {
             least
         } else {
@@ -353,16 +393,17 @@ impl Keeper {
             return None;
         }
         if let Some(next) = next_picture_us
-            && next <= due + clear {
-                // The repeat would still be scanned when the picture is due.
-                if next + GUARD_US <= last + floor {
-                    // The picture comes before the panel's own refresh: nothing to do.
-                    return None;
-                }
-                // The panel's refresh would meet it: the repeat goes early enough to be over by
-                // then. A panel with room for a repeat has it after the last scan as well.
-                due = next.saturating_sub(clear);
+            && next <= due + clear
+        {
+            // The repeat would still be scanned when the picture is due.
+            if next + GUARD_US <= last + floor {
+                // The picture comes before the panel's own refresh: nothing to do.
+                return None;
             }
+            // The panel's refresh would meet it: the repeat goes early enough to be over by
+            // then. A panel with room for a repeat has it after the last scan as well.
+            due = next.saturating_sub(clear);
+        }
         Some(due.max(last + clear))
     }
 
@@ -373,10 +414,18 @@ impl Keeper {
     /// A scan that began well after the stream's last one is the panel's own (or the driver's):
     /// the panel waited that long, and its wait starts over from that scan. Three such waits that
     /// agree and differ from the floor in use become the floor.
-    pub fn observe(&mut self, now_us: u64, since_scan_us: u64, scanning: bool, new_picture: bool) -> Observed {
+    pub fn observe(
+        &mut self,
+        now_us: u64,
+        since_scan_us: u64,
+        scanning: bool,
+        new_picture: bool,
+    ) -> Observed {
         self.met_scan += u64::from(new_picture && scanning);
         let mut seen = Observed::default();
-        let Some(ours) = self.last_start_us.and_then(|last| now_us.checked_sub(last)) else { return seen };
+        let Some(ours) = self.last_start_us.and_then(|last| now_us.checked_sub(last)) else {
+            return seen;
+        };
         if since_scan_us + FOREIGN_AFTER_US >= ours {
             // The stream's own scan, as far as the readings tell; the panel's wait counts from
             // where it began, which is after the present call.
@@ -391,7 +440,9 @@ impl Keeper {
         let floor = self.panel.floor_us;
         // Sooner than a repeat has room for is the GPU getting to the stream's own flip late;
         // near twice the floor or more, the panel refreshed more than once in between.
-        let plausible = waited >= 2 * self.panel.clear_us() + GUARD_US && waited + AGREE_US < 2 * floor && waited <= LONGEST_FLOOR_US;
+        let plausible = waited >= 2 * self.panel.clear_us() + GUARD_US
+            && waited + AGREE_US < 2 * floor
+            && waited <= LONGEST_FLOOR_US;
         if !plausible || waited.abs_diff(floor) <= AGREE_US {
             return seen;
         }
@@ -400,7 +451,10 @@ impl Keeper {
         if self.sighted < SIGHTINGS {
             return seen;
         }
-        let (low, high) = self.sightings.iter().fold((u64::MAX, 0), |(low, high), s| (low.min(*s), high.max(*s)));
+        let (low, high) = self
+            .sightings
+            .iter()
+            .fold((u64::MAX, 0), |(low, high), s| (low.min(*s), high.max(*s)));
         if high - low <= AGREE_US {
             self.sighted = 0;
             self.panel.floor_us = low;
@@ -411,7 +465,11 @@ impl Keeper {
 
     /// The overlay's and the log's words for what the keeper did.
     pub fn line(&self) -> String {
-        let met = if self.pictures > 0 { self.met_scan as f64 * 100.0 / self.pictures as f64 } else { 0.0 };
+        let met = if self.pictures > 0 {
+            self.met_scan as f64 * 100.0 / self.pictures as f64
+        } else {
+            0.0
+        };
         format!(
             "{} repeats, {met:.1}% of pictures met a scan, panel waits {:.1} ms",
             self.repeats,

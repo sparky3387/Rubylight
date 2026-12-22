@@ -10,6 +10,11 @@ package com.limelight.backup;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.nio.ByteBuffer;
+import java.nio.CharBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CharsetEncoder;
+import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.SecureRandom;
@@ -231,7 +236,7 @@ public final class BackupCrypto {
      */
     static byte[] deriveKey(char[] password, byte[] salt, int iterations, int dkLen)
             throws GeneralSecurityException {
-        byte[] passwordBytes = new String(password).getBytes(StandardCharsets.UTF_8);
+        byte[] passwordBytes = encodeCharsToUtf8(password);
         try {
             Mac hmac = Mac.getInstance("HmacSHA256");
             hmac.init(new SecretKeySpec(passwordBytes, "HmacSHA256"));
@@ -251,14 +256,13 @@ public final class BackupCrypto {
                 hmac.reset();
                 hmac.update(salt);
                 hmac.update(blockIndex);
-                byte[] initial = hmac.doFinal();
-                System.arraycopy(initial, 0, u, 0, hLen);
-                System.arraycopy(initial, 0, t, 0, hLen);
+                hmac.doFinal(u, 0);
+                System.arraycopy(u, 0, t, 0, hLen);
 
                 for (int iter = 2; iter <= iterations; iter++) {
                     hmac.reset();
-                    byte[] next = hmac.doFinal(u);
-                    System.arraycopy(next, 0, u, 0, hLen);
+                    hmac.update(u);
+                    hmac.doFinal(u, 0);
                     for (int j = 0; j < hLen; j++) {
                         t[j] ^= u[j];
                     }
@@ -276,5 +280,27 @@ public final class BackupCrypto {
         } finally {
             Arrays.fill(passwordBytes, (byte) 0);
         }
+    }
+
+    private static byte[] encodeCharsToUtf8(char[] chars) {
+        if (chars == null || chars.length == 0) {
+            return new byte[0];
+        }
+        CharBuffer charBuf = CharBuffer.wrap(chars);
+        CharsetEncoder encoder = StandardCharsets.UTF_8.newEncoder()
+                .onMalformedInput(CodingErrorAction.REPLACE)
+                .onUnmappableCharacter(CodingErrorAction.REPLACE);
+        ByteBuffer byteBuf;
+        try {
+            byteBuf = encoder.encode(charBuf);
+        } catch (CharacterCodingException e) {
+            throw new IllegalStateException("UTF-8 encoding failed", e);
+        }
+        byte[] out = new byte[byteBuf.remaining()];
+        byteBuf.get(out);
+        if (byteBuf.hasArray()) {
+            Arrays.fill(byteBuf.array(), (byte) 0);
+        }
+        return out;
     }
 }

@@ -11,7 +11,10 @@ import com.limelight.computers.ComputerManagerService;
 
 import java.io.File;
 
-// Keep capture preferences and artwork separate from the user's hosts and settings.
+/**
+ * Isolated demo {@link ContextWrapper} keeping capture preferences, caches, and artwork separate
+ * from user data. Optionally forces TV or night UI modes for screenshot runs.
+ */
 public final class DemoContext extends ContextWrapper {
     /** Set by the launcher's "--ez tv true": a handheld lays its screens out as a TV does, so a real GPU can measure them. */
     static boolean forceTelevision;

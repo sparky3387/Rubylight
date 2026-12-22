@@ -258,7 +258,6 @@ impl HostClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::ClientIdentity;
     use crate::http::native_api::hub::{HubSnapshot, ProfileScope, SyncProfile};
     use rustls::pki_types::pem::PemObject;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer};
@@ -269,8 +268,8 @@ mod tests {
     fn loopback_https(
         replies: Vec<(&'static str, &'static str, Vec<u8>)>,
     ) -> (HostClient, std::thread::JoinHandle<Vec<String>>) {
-        let host_id = ClientIdentity::generate().unwrap();
-        let client_id = Arc::new(ClientIdentity::generate().unwrap());
+        let host_id = crate::http::identity::tests::fixture_host();
+        let client_id = Arc::new(crate::http::identity::tests::fixture());
         let cert = CertificateDer::from_pem_slice(host_id.certificate_pem().as_bytes()).unwrap();
         let key = PrivateKeyDer::from_pem_slice(host_id.private_key_pem().as_bytes()).unwrap();
         let tls_cfg = Arc::new(

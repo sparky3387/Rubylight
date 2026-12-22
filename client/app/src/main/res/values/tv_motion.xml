@@ -1,6 +1,11 @@
 <resources>
     <style name="TvSheetAnimation" parent="">
         <item name="android:windowEnterAnimation">@anim/tv_sheet_enter</item>
+        <item name="android:windowExitAnimation">@anim/launcher_sheet_exit</item>
+    </style>
+
+    <!-- Keep the stream sheet in step with its existing overlay window. -->
+    <style name="NightjarStreamSheetAnimation" parent="@style/TvSheetAnimation">
         <item name="android:windowExitAnimation">@anim/tv_sheet_exit</item>
     </style>
 

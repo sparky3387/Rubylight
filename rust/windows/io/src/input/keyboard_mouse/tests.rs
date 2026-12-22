@@ -444,6 +444,41 @@ fn due_repeat_acquires_send_order_and_drops_held_before_send() {
     );
 }
 #[test]
+fn releasing_the_repeating_key_promotes_the_previously_held_one() {
+    let mut injector = Injector::new(r"\\.\DISPLAY99", "vhf").unwrap();
+    let hold = |injector: &mut Injector, key: u32| {
+        injector.hold(Press {
+            keyboard: true,
+            id: key,
+            source: key,
+            flags: 0,
+            counted: true,
+            repeat: Some(0),
+        });
+    };
+    let (a, b, c) = (
+        keyboard_identity(0x41, 0),
+        keyboard_identity(0x42, 0),
+        keyboard_identity(0x43, 0),
+    );
+    hold(&mut injector, a);
+    assert_eq!(injector.repeat.map(|(key, ..)| key), Some(a));
+    hold(&mut injector, b);
+    assert_eq!(injector.repeat.map(|(key, ..)| key), Some(b));
+    hold(&mut injector, c);
+    assert_eq!(injector.repeat.map(|(key, ..)| key), Some(c));
+    // Releasing a key underneath the active repeater only forgets that key.
+    injector.repeat_released(b);
+    assert_eq!(injector.repeat.map(|(key, ..)| key), Some(c));
+    injector.repeat_released(c);
+    // A is still held and resumes repeating, due one period out.
+    let (key, _, _, due) = injector.repeat.expect("a held key resumes repeating");
+    assert_eq!(key, a);
+    assert!(due > Instant::now(), "promoted repeat is due in the future");
+    injector.repeat_released(a);
+    assert!(injector.repeat.is_none() && injector.repeat_stack.is_empty());
+}
+#[test]
 fn function_keys_f1_through_f24_map_to_expected_scancodes_and_vks() {
     let expected_scans: [(u16, u16); 24] = [
         (0x70, 0x3B),

@@ -21,6 +21,8 @@ param(
     [string]$MsvcSdk = $env:BUTTERPOLLO_MSVC_ROOT,
     [switch]$FetchDependencies,
     [switch]$DebugBuild,
+    # Parallel host codegen for disposable CI packages only.
+    [switch]$ValidationBuild,
     [switch]$SkipTests,
     [switch]$Package,
     # CI runs the stages in parallel jobs: Test (tests), Lint (clippy) and
@@ -52,6 +54,15 @@ $env:FFMPEG_JOBS = [string]$Jobs
 $toolchain = '+1.98.1-x86_64-pc-windows-gnu'
 function Assert-NativeExit([string]$Operation) {
     if ($LASTEXITCODE -ne 0) { throw "$Operation failed with exit code $LASTEXITCODE" }
+}
+function Assert-DriverVersion([string]$Inf, [string]$Expected) {
+    # Check the final INF before setup or signing consumes it. A kit version
+    # here can outrank the release driver on the next upgrade.
+    $versions = @(Select-String -LiteralPath $Inf -Pattern '^\s*DriverVer\s*=')
+    if ($versions.Count -ne 1 -or
+        $versions[0].Line -notmatch ('^\s*DriverVer\s*=\s*[^,]+,\s*' + [regex]::Escape($Expected) + '\s*$')) {
+        throw "Expected DriverVer $Expected in $(Split-Path -Leaf $Inf)"
+    }
 }
 function Get-PinnedArchive([string]$Url, [string]$Destination, [string]$Hash) {
     if (!(Test-Path -LiteralPath $Destination)) { Invoke-WebRequest -Uri $Url -OutFile $Destination -TimeoutSec 180 }
@@ -157,12 +168,18 @@ if ($Nvidia) {
     return
 }
 if ($FetchDependencies) {
+    # CI stores only the installed prefixes. Keep downloads and work trees in runner temp.
+    $sdkWork = $Dependencies
+    if ($env:GITHUB_ACTIONS -eq 'true' -and $env:RUNNER_TEMP) {
+        $sdkWork = Join-Path $env:RUNNER_TEMP 'butterpollo-sdk-work'
+        New-Item -ItemType Directory -Path $sdkWork -Force | Out-Null
+    }
     if (!$PyrowaveRoot) {
         $PyrowaveRoot = Join-Path $Dependencies 'pyrowave-a32b05e0'
         $cygpath = "$MsysRoot\usr\bin\cygpath.exe"
         $prefix = & $cygpath -u $PyrowaveRoot
         $buildScript = & $cygpath -u (Join-Path $repo 'rust\tools\build_pyrowave.sh')
-        $env:PYROWAVE_WORKDIR = & $cygpath -u (Join-Path $Dependencies 'pyrowave-work')
+        $env:PYROWAVE_WORKDIR = & $cygpath -u (Join-Path $sdkWork 'pyrowave-work')
         $env:MSYSTEM = 'UCRT64'
         & "$MsysRoot\usr\bin\bash.exe" $buildScript 'a32b05e03d70826b19d4d11ff74fe166ed74371b' $prefix
         Assert-NativeExit 'PyroWave SDK build'
@@ -170,16 +187,27 @@ if ($FetchDependencies) {
     if (!$FfmpegRoot) {
         # The official source release, built with only the AC3 and E-AC3 codecs (LGPL).
         $FfmpegRoot = Join-Path $Dependencies 'ffmpeg-8.1.3'
-        $tarball = Join-Path $Dependencies 'ffmpeg-8.1.3.tar.xz'
+        $tarball = Join-Path $sdkWork 'ffmpeg-8.1.3.tar.xz'
         $ffmpegSha256 = '7138d28c96d9d3e3af4ee3d8cad72741f8ffb40da90c1112235dea3ecd3178a3'
-        Get-PinnedArchive 'https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz' $tarball $ffmpegSha256
         $cygpath = "$MsysRoot\usr\bin\cygpath.exe"
-        $env:FFMPEG_WORKDIR = & $cygpath -u (Join-Path $Dependencies 'ffmpeg-work')
-        # Checked above; MSYS sha256sum fails in a scheduled task without a console.
+        $ffmpegScript = & $cygpath -u (Join-Path $repo 'rust\tools\build_ffmpeg.sh')
+        $ffmpegPrefix = & $cygpath -u $FfmpegRoot
+        $env:FFMPEG_WORKDIR = & $cygpath -u (Join-Path $sdkWork 'ffmpeg-work')
+        # Check the restored prefix against the pin and configure flags before downloading.
+        # MSYS sha256sum fails in a scheduled task without a console.
         $env:FFMPEG_SOURCE_SHA256 = $ffmpegSha256
         $env:MSYSTEM = 'UCRT64'
-        & "$MsysRoot\usr\bin\bash.exe" (& $cygpath -u (Join-Path $repo 'rust\tools\build_ffmpeg.sh')) (& $cygpath -u $tarball) (& $cygpath -u $FfmpegRoot)
-        Assert-NativeExit 'FFmpeg AC3 build'
+        $ffmpegReady = $false
+        if ($env:GITHUB_ACTIONS -eq 'true' -and (Test-Path -LiteralPath $FfmpegRoot)) {
+            & "$MsysRoot\usr\bin\bash.exe" $ffmpegScript --check $ffmpegPrefix
+            if ($LASTEXITCODE -ne 2) { Assert-NativeExit 'FFmpeg SDK check' }
+            $ffmpegReady = $LASTEXITCODE -eq 0
+        }
+        if (!$ffmpegReady) {
+            Get-PinnedArchive 'https://ffmpeg.org/releases/ffmpeg-8.1.3.tar.xz' $tarball $ffmpegSha256
+            & "$MsysRoot\usr\bin\bash.exe" $ffmpegScript (& $cygpath -u $tarball) $ffmpegPrefix
+            Assert-NativeExit 'FFmpeg AC3 build'
+        }
     }
 }
 $runTests = !$SkipTests -and $Stage -in 'All', 'Test'
@@ -188,7 +216,7 @@ $runBuild = $Stage -in 'All', 'Build'
 if ($Package -and !$runBuild) { throw "-Package needs the Build stage, not $Stage" }
 # Only the package carries the drivers.
 function Expand-VibepolloDrivers([string]$Version, [string]$Hash) {
-    $expanded = Join-Path $Dependencies "vibepollo-$Version-msi"
+    $expanded = Join-Path $sdkWork "vibepollo-$Version-msi"
     $drivers = Join-Path $expanded 'Apollo\drivers'
     $stamp = Join-Path $expanded '.source-sha256'
     if ((Test-Path -LiteralPath $stamp) -and
@@ -196,9 +224,9 @@ function Expand-VibepolloDrivers([string]$Version, [string]$Hash) {
         ((Get-Content -LiteralPath $stamp -Raw).Trim() -eq $Hash)) {
         return $drivers
     }
-    $setup = Join-Path $Dependencies "VibepolloSetup-v$Version.exe"
+    $setup = Join-Path $sdkWork "VibepolloSetup-v$Version.exe"
     Get-PinnedArchive "https://github.com/Nonary/Vibepollo/releases/download/$Version/VibepolloSetup-v$Version.exe" $setup $Hash
-    $msi = Join-Path $Dependencies "vibepollo-$Version-payload.msi"
+    $msi = Join-Path $sdkWork "vibepollo-$Version-payload.msi"
     $resource = [Reflection.Assembly]::LoadFile($setup).GetManifestResourceStream('Payload.msi')
     $file = [IO.File]::Create($msi)
     try { $resource.CopyTo($file) } finally { $file.Dispose(); $resource.Dispose() }
@@ -295,7 +323,7 @@ try {
     # Build all shipped host, installer, Vulkan layer and diagnostic probe targets in one
     # invocation so workspace features unify once (skipping LTO-linking 48 internal dev probes).
     $buildArgs = @('build',
-        '-p', 'butterpollo', '-p', 'butterpollo-setup', '-p', 'butterpollo-vulkan-layer', '-p', 'butterpollo-probes',
+        '-p', 'butterpollo', '-p', 'butterpollo-setup', '-p', 'butterpollo-vulkan-layer', '-p', 'butterpollo-probes', '-p', 'rubylight-mcp',
         '--lib',
         '--bin', 'butterpollo',
         '--bin', 'butterpollo-start',
@@ -303,9 +331,16 @@ try {
         '--bin', 'butterpollo-performance',
         '--bin', 'butterpollo-protocol-performance',
         '--bin', 'butterpollo-video-packet-performance',
+        '--bin', 'rubylight-mcp',
         '--locked')
     $profile = 'debug'
     if (!$DebugBuild) { $buildArgs += '--release'; $profile = 'release' }
+    if ($ValidationBuild) {
+        # Keep main's cached dependencies reusable. Scope overrides to the host Cargo
+        # invocation so the service, drivers and shipping profile stay unchanged.
+        $buildArgs += @('--config', 'profile.release.codegen-units=16',
+                        '--config', 'profile.release.package."*".codegen-units=1')
+    }
     & cargo $toolchain @buildArgs
     Assert-NativeExit 'Rust host build'
     $output = Join-Path $TargetDirectory $profile
@@ -326,8 +361,8 @@ try {
             Remove-Item -LiteralPath $resolvedDistribution -Recurse -Force
         }
         New-Item -ItemType Directory -Path "$distribution\assets\web", "$distribution\licenses" -Force | Out-Null
-        # With the diagnostic probes from rust/probes.
-        foreach ($exe in @('butterpollo.exe', 'butterpollo-service.exe', 'butterpollo-setup.exe', 'butterpollo-performance.exe', 'butterpollo-protocol-performance.exe', 'butterpollo-video-packet-performance.exe')) { Copy-Item -LiteralPath (Join-Path $output $exe) -Destination $distribution }
+        # With the diagnostic probes from rust/probes and the standalone MCP server.
+        foreach ($exe in @('butterpollo.exe', 'butterpollo-service.exe', 'butterpollo-setup.exe', 'butterpollo-performance.exe', 'butterpollo-protocol-performance.exe', 'butterpollo-video-packet-performance.exe', 'rubylight-mcp.exe')) { Copy-Item -LiteralPath (Join-Path $output $exe) -Destination $distribution }
         # The previous release's service, checked against its SHA256SUMS, while
         # the service's version is unchanged: a new windres or CI image cannot
         # change its file. CI fails when it cannot read that release; a local
@@ -414,6 +449,7 @@ try {
         $displayDriver = Join-Path $distribution 'drivers\rubylight-display'
         New-Item -ItemType Directory -Path $displayDriver -Force | Out-Null
         Copy-Item -Path (Join-Path $vdisplay 'target\package\*') -Destination $displayDriver
+        Assert-DriverVersion "$displayDriver\rubylight_vdisplay.inf" $driverVersion
         Copy-Item -LiteralPath (Join-Path $vdisplay 'install-local.ps1') -Destination $displayDriver
         Copy-Item -LiteralPath (Join-Path $DriverRoot 'sunshine\nefconc.exe') -Destination $displayDriver
         Copy-Item -LiteralPath (Join-Path $vdisplay 'LICENSE-MIT') -Destination "$distribution\licenses\rubylight-display-MIT.txt"
@@ -423,6 +459,7 @@ try {
         $gamepadDriver = Join-Path $distribution 'drivers\rubylight-gamepad'
         New-Item -ItemType Directory -Path $gamepadDriver -Force | Out-Null
         Copy-Item -Path (Join-Path $vgamepad 'target\package\*') -Destination $gamepadDriver
+        Assert-DriverVersion "$gamepadDriver\rubylight_vgamepad.inf" $driverVersion
         Copy-Item -LiteralPath (Join-Path $vgamepad 'install-local.ps1') -Destination $gamepadDriver
         Copy-Item -LiteralPath (Join-Path $DriverRoot 'sunshine\nefconc.exe') -Destination $gamepadDriver
         Copy-Item -LiteralPath (Join-Path $vgamepad 'LICENSE-MIT') -Destination "$distribution\licenses\rubylight-gamepad-MIT.txt"

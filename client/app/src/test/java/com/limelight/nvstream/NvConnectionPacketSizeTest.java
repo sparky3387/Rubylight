@@ -21,6 +21,7 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarSessionJni;
+import com.limelight.preferences.HostDisplayChoice;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -123,7 +124,9 @@ public class NvConnectionPacketSizeTest {
         assertEquals(StreamConfiguration.STREAM_CFG_REMOTE, NvConnectionHapticsFlagTest.CapturingBridge.streamingRemotely);
         assertEquals(1024, NvConnectionHapticsFlagTest.CapturingBridge.packetSize);
 
-        // Auto + VPN transport with default 1392 -> 1024.
+        // Auto + VPN transport: detection never claims local over a VPN (it leaves AUTO), and
+        // the preflight resolves that AUTO-over-VPN to REMOTE for the engine as well as for
+        // packet sizing, which uses 1024.
         setActiveNetwork(NetworkCapabilities.TRANSPORT_VPN, false);
         startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_AUTO, 1392);
         assertEquals(StreamConfiguration.STREAM_CFG_REMOTE, NvConnectionHapticsFlagTest.CapturingBridge.streamingRemotely);
@@ -166,22 +169,25 @@ public class NvConnectionPacketSizeTest {
                 .putBoolean("jumbo_frames", true).commit();
         setActiveNetwork(NetworkCapabilities.TRANSPORT_WIFI, true);
 
-        // Auto + LAN + default 1392 + jumboFrames=true probes 8160 and upgrades to 8192.
-        NvConnection autoPass = startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_AUTO, 1392, jumboHostXml);
-        assertEquals(List.of(8160, 1392), FakeHost.probedPacketSizes);
-        assertEquals(8192, NvConnectionHapticsFlagTest.CapturingBridge.packetSize);
-        assertFalse(autoPass.context.jumboFallback);
+        // Auto with no local route found (192.0.2.1 here) is a public fall-through, not a LAN
+        // route: no jumbo probe over WAN, and the engine still sees AUTO.
+        NvConnection autoPublic = startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_AUTO, 1392, jumboHostXml);
+        assertTrue(FakeHost.probedPacketSizes.isEmpty());
+        assertEquals(StreamConfiguration.STREAM_CFG_AUTO, NvConnectionHapticsFlagTest.CapturingBridge.streamingRemotely);
+        assertEquals(1392, NvConnectionHapticsFlagTest.CapturingBridge.packetSize);
+        assertFalse(autoPublic.context.jumboFallback);
 
-        // Explicit STREAM_CFG_LOCAL + default 1392 + jumboFrames=true probes 8160 and upgrades to 8192.
+        // Explicit STREAM_CFG_LOCAL + default 1392 + jumboFrames=true probes 8160 (skipping the
+        // redundant 1392 control probe on a clean <0.5% loss pass) and upgrades to 8192.
         NvConnection localPass = startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_LOCAL, 1392, jumboHostXml);
-        assertEquals(List.of(8160, 1392), FakeHost.probedPacketSizes);
+        assertEquals(List.of(8160), FakeHost.probedPacketSizes);
         assertEquals(8192, NvConnectionHapticsFlagTest.CapturingBridge.packetSize);
         assertFalse(localPass.context.jumboFallback);
 
         // Probe failure on LAN skips the redundant 1392 control probe and falls back with jumboFallback=true.
         FakeHost.probeUdpFailure = new IOException("probe timeout");
         try {
-            NvConnection failConn = startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_AUTO, 1392, jumboHostXml);
+            NvConnection failConn = startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_LOCAL, 1392, jumboHostXml);
             assertEquals(List.of(8160), FakeHost.probedPacketSizes);
             assertEquals(1392, NvConnectionHapticsFlagTest.CapturingBridge.packetSize);
             assertTrue(failConn.context.jumboFallback);
@@ -212,6 +218,19 @@ public class NvConnectionPacketSizeTest {
             + "<PyroWaveUdpProbeBurstVersion>1</PyroWaveUdpProbeBurstVersion>"
             + "<PyroWaveWireBudgetVersion>1</PyroWaveWireBudgetVersion></root>";
 
+    @Test
+    public void preflightUsesTheSelectedSiblingsDisplayChoice() throws Exception {
+        Context context = RuntimeEnvironment.getApplication();
+        String key = "test-host#48989";
+        HostDisplayChoice.save(context, "test-host", HostDisplayChoice.EXCLUSIVE);
+        HostDisplayChoice.save(context, key, HostDisplayChoice.PHYSICAL);
+        NvConnection connection = startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_LOCAL, 1392,
+                RUNNING_JUMBO_HOST_XML, config -> config.setHostIdentity(key, "test-host"));
+        assertEquals(key, connection.getHostDetails().uuid);
+        assertEquals("test-host", connection.getHostDetails().serverId());
+        assertEquals(HostDisplayChoice.PHYSICAL, connection.context.hostDisplay);
+    }
+
     /** Makes a network of {@code type} the default one, on a LAN; the type is its netId here. */
     private static Network useNetwork(int type) {
         ConnectivityManager connMgr = (ConnectivityManager) RuntimeEnvironment.getApplication()
@@ -230,7 +249,9 @@ public class NvConnectionPacketSizeTest {
     private static NvConnection resume(int packetSize, Network negotiatedOn) throws Exception {
         PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication()).edit()
                 .putBoolean("jumbo_frames", true).commit();
-        NvConnection resumed = startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_AUTO, 1392,
+        // A LAN resume: explicit LOCAL, the classification a real on-link route resolves to
+        // (AUTO finds no gatewayless route in this harness and is a public fall-through).
+        NvConnection resumed = startStream("192.0.2.1", StreamConfiguration.STREAM_CFG_LOCAL, 1392,
                 RUNNING_JUMBO_HOST_XML, config -> config.setResumeOnly(true)
                         .setResumePacketSize(packetSize, negotiatedOn.getNetworkHandle()));
         assertEquals(List.of("resume"), FakeHost.requests);
@@ -330,13 +351,13 @@ public class NvConnectionPacketSizeTest {
         int[] autoLanPass = NightjarSessionJni.resolvePacketSizePreflight(
                 0, true, false, 8192, true, 1392, true, false, 0, passingProbe);
         assertArrayEquals(new int[] {8192, 0}, autoLanPass);
-        assertEquals(List.of(8160, 1392), probedSizes);
+        assertEquals(List.of(8160), probedSizes);
 
         probedSizes.clear();
         int[] localLanPass = NightjarSessionJni.resolvePacketSizePreflight(
                 1, true, false, 8192, true, 1392, true, false, 0, passingProbe);
         assertArrayEquals(new int[] {8192, 0}, localLanPass);
-        assertEquals(List.of(8160, 1392), probedSizes);
+        assertEquals(List.of(8160), probedSizes);
 
         probedSizes.clear();
         int[] autoLanFail = NightjarSessionJni.resolvePacketSizePreflight(

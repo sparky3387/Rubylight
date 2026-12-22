@@ -10,22 +10,22 @@ use std::cell::RefCell;
 #[derive(Default)]
 struct FrameScratch {
     /// Bucket heads for the flat intrusive singly-linked list (index into `ordinary`).
-    head: Vec<usize>,
+    head: Vec<u32>,
     /// Bucket tails used while building the linked list.
-    tail: Vec<usize>,
+    tail: Vec<u32>,
     /// Intrusive next pointers, parallel to `ordinary`.
-    next: Vec<usize>,
+    next: Vec<u32>,
     /// Iterative min-segment tree over `head[..size]`.
-    tree: Vec<usize>,
-    /// Placement bitset used only when row-order framing has records over one packet.
-    placed: Vec<bool>,
+    tree: Vec<u32>,
+    /// Compact 1-bit-per-record placement bitset (`2 KiB` for 16k records, L1d-resident).
+    placed: Vec<u64>,
     /// Oversized records deferred behind the ordinary records ranked before them.
     bigs: Vec<(usize, Record)>,
     /// Step histogram / write offsets for counting sort.
     counts: Vec<usize>,
     /// Bucket boundaries `(start, end)` per step when input was not in index order.
     bounds: Vec<(usize, usize)>,
-    /// Temporary buffer for counting-sorted fine records.
+    /// Temporary buffer for counting-sorted fine records when oversized records are present.
     sorted: Vec<Record>,
 }
 
@@ -34,28 +34,68 @@ thread_local! {
 }
 
 impl FrameScratch {
-    /// Populate the flat intrusive linked list and segment tree for `records`.
-    /// Preserves strict FIFO encoder order within every size bucket.
-    fn build_fits(&mut self, records: &[Record]) -> usize {
-        let size = (records.iter().map(|r| r.size / 4).max().unwrap_or(0) + 1).next_power_of_two();
-        self.head.clear();
-        self.head.resize(size, usize::MAX);
-        self.tail.clear();
-        self.tail.resize(size, usize::MAX);
-        self.next.clear();
-        self.next.resize(records.len(), usize::MAX);
-        for (i, r) in records.iter().enumerate() {
-            let bucket = r.size / 4;
-            let prev = self.tail[bucket];
-            if prev == usize::MAX {
-                self.head[bucket] = i;
-            } else {
-                self.next[prev] = i;
+    #[inline]
+    fn reset_placed(&mut self, len: usize) {
+        let words = len.div_ceil(64);
+        self.placed.clear();
+        self.placed.resize(words, 0);
+    }
+
+    #[inline(always)]
+    fn is_placed(&self, idx: usize) -> bool {
+        (self.placed[idx >> 6] >> (idx & 63)) & 1 != 0
+    }
+
+    #[inline(always)]
+    fn mark_placed(&mut self, idx: usize) {
+        self.placed[idx >> 6] |= 1u64 << (idx & 63);
+    }
+
+    #[inline(always)]
+    fn advance_front(&self, mut front: usize, len: usize) -> usize {
+        while front < len {
+            let w = self.placed[front >> 6] >> (front & 63);
+            let ones = w.trailing_ones() as usize;
+            front += ones;
+            if ones == 0 || (front & 63) != 0 {
+                break;
             }
-            self.tail[bucket] = i;
+        }
+        front.min(len)
+    }
+
+    /// Populate the flat intrusive linked list and segment tree for `records[start..]`.
+    /// Preserves strict FIFO encoder order within every size bucket.
+    fn build_fits_from(&mut self, records: &[Record], start: usize) -> usize {
+        debug_assert!(records.len() < u32::MAX as usize);
+        let max_words = records[start..]
+            .iter()
+            .map(|r| r.size >> 2)
+            .max()
+            .unwrap_or(0);
+        let size = (max_words + 1).next_power_of_two();
+        self.head.clear();
+        self.head.resize(size, u32::MAX);
+        self.tail.clear();
+        self.tail.resize(size, u32::MAX);
+        if self.next.len() < records.len() {
+            self.next.resize(records.len(), u32::MAX);
+        }
+        for (offset, r) in records[start..].iter().enumerate() {
+            let i = start + offset;
+            let idx = i as u32;
+            let bucket = r.size >> 2;
+            self.next[i] = u32::MAX;
+            let prev = self.tail[bucket];
+            if prev == u32::MAX {
+                self.head[bucket] = idx;
+            } else {
+                self.next[prev as usize] = idx;
+            }
+            self.tail[bucket] = idx;
         }
         self.tree.clear();
-        self.tree.resize(size * 2, usize::MAX);
+        self.tree.resize(size * 2, u32::MAX);
         self.tree[size..size * 2].copy_from_slice(&self.head[..size]);
         for i in (1..size).rev() {
             self.tree[i] = self.tree[2 * i].min(self.tree[2 * i + 1]);
@@ -64,47 +104,78 @@ impl FrameScratch {
     }
 
     #[inline]
-    fn fitting(&self, size: usize, words: usize) -> usize {
-        let (mut lo, mut hi, mut result) = (size, size + words.min(size - 1) + 1, usize::MAX);
-        while lo < hi {
-            if lo & 1 != 0 {
-                result = result.min(self.tree[lo]);
-                lo += 1;
+    fn fitting(&self, size: usize, words: usize) -> u32 {
+        if words >= size - 1 {
+            return self.tree[1];
+        }
+        // Prefix minimum over `0..=words`: `lo` starts at power-of-two `size`, so only `hi`
+        // ever peels off odd subtrees; stripping trailing zeros jumps straight to each one.
+        let mut hi = size + words + 1;
+        let mut result = u32::MAX;
+        loop {
+            hi >>= hi.trailing_zeros();
+            if hi <= 1 {
+                break;
             }
-            if hi & 1 != 0 {
-                hi -= 1;
-                result = result.min(self.tree[hi]);
-            }
-            lo /= 2;
-            hi /= 2;
+            hi -= 1;
+            result = result.min(self.tree[hi]);
         }
         result
     }
 
     #[inline]
-    fn exact(&self, size: usize, words: usize) -> usize {
-        if words < size {
-            self.tree[size + words]
-        } else {
-            usize::MAX
+    fn update_bucket(&mut self, size: usize, bucket: usize, new_head: u32) {
+        self.head[bucket] = new_head;
+        let mut at = size + bucket;
+        self.tree[at] = new_head;
+        while at > 1 {
+            at >>= 1;
+            let next = self.tree[at << 1].min(self.tree[(at << 1) | 1]);
+            if self.tree[at] == next {
+                break;
+            }
+            self.tree[at] = next;
         }
     }
 
+    /// Returns the lowest unplaced record index in buckets `0..=words`, lazily batch-draining
+    /// any stale bucket heads that were already consumed by the sequential `front` fast path.
     #[inline]
-    fn remove(&mut self, size: usize, words: usize) {
-        let front = self.head[words];
-        let nxt = self.next[front];
-        self.head[words] = nxt;
-        let mut at = size + words;
-        self.tree[at] = nxt;
-        while at > 1 {
-            at /= 2;
-            let first = self.tree[2 * at].min(self.tree[2 * at + 1]);
-            if self.tree[at] == first {
-                break;
+    fn fitting_live(&mut self, ordinary: &[Record], size: usize, words: usize, front: u32) -> u32 {
+        loop {
+            let cand = self.fitting(size, words);
+            if cand == u32::MAX {
+                return u32::MAX;
             }
-            self.tree[at] = first;
+            if cand >= front && !self.is_placed(cand as usize) {
+                return cand;
+            }
+            let b = ordinary[cand as usize].size >> 2;
+            let mut h = self.next[cand as usize];
+            while h != u32::MAX && (h < front || self.is_placed(h as usize)) {
+                h = self.next[h as usize];
+            }
+            self.update_bucket(size, b, h);
         }
+    }
+
+    /// Returns the lowest unplaced record index in exact bucket `words`, lazily draining stale
+    /// heads in that bucket if needed.
+    #[inline]
+    fn exact_live(&mut self, size: usize, words: usize, front: u32) -> u32 {
+        if words >= size {
+            return u32::MAX;
+        }
+        let cand = self.head[words];
+        if cand == u32::MAX || (cand >= front && !self.is_placed(cand as usize)) {
+            return cand;
+        }
+        let mut h = self.next[cand as usize];
+        while h != u32::MAX && (h < front || self.is_placed(h as usize)) {
+            h = self.next[h as usize];
+        }
+        self.update_bucket(size, words, h);
+        h
     }
 
     fn first_fit_inner(
@@ -116,45 +187,93 @@ impl FrameScratch {
         payload: usize,
         header_bytes: usize,
     ) {
-        let size = self.build_fits(ordinary);
-        // Only a frame with records over a packet in row order needs to know what is placed.
         let has_bigs = use_bigs && !self.bigs.is_empty();
-        self.placed.clear();
-        if has_bigs {
-            self.placed.resize(ordinary.len(), false);
-        }
-        let (mut front, mut next_big) = (0, 0);
-        for _ in 0..ordinary.len() {
+        let n = ordinary.len();
+        if n == 0 {
             if has_bigs {
-                while front < self.placed.len() && self.placed[front] {
-                    front += 1;
+                for i in 0..self.bigs.len() {
+                    let r = self.bigs[i].1;
+                    big(out, bitstream, &r, payload, header_bytes);
                 }
+            }
+            return;
+        }
+        self.reset_placed(n);
+        let mut tree_size = 0usize;
+        let mut room = payload - (out.written() + header_bytes) % payload;
+        let (mut front, mut next_big) = (0usize, 0usize);
+        for _ in 0..n {
+            front = self.advance_front(front, n);
+            if has_bigs {
                 while next_big < self.bigs.len() && self.bigs[next_big].0 <= front {
                     let r = self.bigs[next_big].1;
                     big(out, bitstream, &r, payload, header_bytes);
+                    room = payload - (out.written() + header_bytes) % payload;
                     next_big += 1;
                 }
             }
-            loop {
-                let room = payload - (out.written() + header_bytes) % payload;
-                let mut chosen = self.fitting(size, room / 4);
-                if chosen != usize::MAX && room - ordinary[chosen].size == 4 {
-                    chosen = self.exact(size, room / 4).min(if room >= 16 {
-                        self.fitting(size, (room - 8) / 4)
-                    } else {
-                        usize::MAX
-                    });
+            let r_front = ordinary[front];
+            // Fast path (~95% of records): the lowest-index unplaced record fits directly
+            // without leaving a 4-byte dead tail, skipping segment-tree query and update.
+            if r_front.size <= room && room - r_front.size != 4 {
+                self.mark_placed(front);
+                front += 1;
+                out.copy(bitstream, r_front.offset, r_front.size);
+                room -= r_front.size;
+                if room == 0 {
+                    room = payload;
                 }
-                if chosen == usize::MAX {
+                continue;
+            }
+            if tree_size == 0 {
+                tree_size = self.build_fits_from(ordinary, front);
+            }
+            loop {
+                if r_front.size <= room && room - r_front.size != 4 {
+                    self.mark_placed(front);
+                    front += 1;
+                    out.copy(bitstream, r_front.offset, r_front.size);
+                    room -= r_front.size;
+                    if room == 0 {
+                        room = payload;
+                    }
+                    break;
+                }
+                let words = room >> 2;
+                let front_u32 = front as u32;
+                let mut chosen = self.fitting_live(ordinary, tree_size, words, front_u32);
+                if chosen != u32::MAX && room - ordinary[chosen as usize].size == 4 {
+                    let exact = self.exact_live(tree_size, words, front_u32);
+                    let smaller = if room >= 16 {
+                        self.fitting_live(ordinary, tree_size, (room - 8) >> 2, front_u32)
+                    } else {
+                        u32::MAX
+                    };
+                    chosen = exact.min(smaller);
+                }
+                if chosen == u32::MAX {
                     out.pad(room);
+                    room = payload;
                     continue;
                 }
-                let r = ordinary[chosen];
-                self.remove(size, r.size / 4);
-                if has_bigs {
-                    self.placed[chosen] = true;
+                let idx = chosen as usize;
+                let r = ordinary[idx];
+                self.mark_placed(idx);
+                let b = r.size >> 2;
+                debug_assert_eq!(self.head[b], chosen);
+                let mut h = self.next[idx];
+                while h != u32::MAX && (h < front_u32 || self.is_placed(h as usize)) {
+                    h = self.next[h as usize];
+                }
+                self.update_bucket(tree_size, b, h);
+                if idx == front {
+                    front += 1;
                 }
                 out.copy(bitstream, r.offset, r.size);
+                room -= r.size;
+                if room == 0 {
+                    room = payload;
+                }
                 break;
             }
         }
@@ -223,6 +342,8 @@ pub(super) fn pack_row_order(
         let mut fine_count = 0usize;
         let mut prev_index = 0u32;
         let mut by_index = true;
+        let mut any_big = false;
+        let max_ordinary = payload.saturating_sub(8);
         for r in all.iter().filter(|r| r.index >= coarse) {
             let step = *steps
                 .get(r.index as usize)
@@ -233,6 +354,9 @@ pub(super) fn pack_row_order(
             }
             prev_index = r.index;
             fine_count += 1;
+            if r.size > max_ordinary {
+                any_big = true;
+            }
             if step >= counts.len() {
                 counts.resize(step + 1, 0);
             }
@@ -244,46 +368,67 @@ pub(super) fn pack_row_order(
         }
         let bands = max_step + 1;
         bounds.clear();
-        bounds.reserve(bands);
+        if !by_index {
+            bounds.reserve(bands);
+        }
         let mut running = 0usize;
         for count in counts.iter_mut().take(bands) {
             let c = *count;
             *count = running;
-            bounds.push((running, running + c));
+            if !by_index {
+                bounds.push((running, running + c));
+            }
             running += c;
         }
-        sorted.clear();
-        sorted.resize(
-            fine_count,
-            Record {
-                offset: 0,
-                size: 0,
-                index: 0,
-            },
-        );
-        for &r in all.iter().filter(|r| r.index >= coarse) {
-            let step = steps[r.index as usize] as usize;
-            let dst = counts[step];
-            counts[step] = dst + 1;
-            sorted[dst] = r;
-        }
-        if !by_index {
-            for &(start, end) in bounds.iter() {
-                if end - start > 1 && !sorted[start..end].is_sorted_by_key(|r| r.index) {
-                    sorted[start..end].sort_by_key(|r| r.index);
+        let empty = Record {
+            offset: 0,
+            size: 0,
+            index: 0,
+        };
+        bigs.clear();
+        if !any_big {
+            // Common path: scatter directly into `ordinary`, skipping the `sorted` copy pass.
+            ordinary.clear();
+            ordinary.resize(fine_count, empty);
+            for &r in all.iter().filter(|r| r.index >= coarse) {
+                let step = steps[r.index as usize] as usize;
+                let dst = counts[step];
+                counts[step] = dst + 1;
+                ordinary[dst] = r;
+            }
+            if !by_index {
+                for &(start, end) in bounds.iter() {
+                    if end - start > 1 && !ordinary[start..end].is_sorted_by_key(|r| r.index) {
+                        ordinary[start..end].sort_by_key(|r| r.index);
+                    }
+                }
+            }
+        } else {
+            sorted.clear();
+            sorted.resize(fine_count, empty);
+            for &r in all.iter().filter(|r| r.index >= coarse) {
+                let step = steps[r.index as usize] as usize;
+                let dst = counts[step];
+                counts[step] = dst + 1;
+                sorted[dst] = r;
+            }
+            if !by_index {
+                for &(start, end) in bounds.iter() {
+                    if end - start > 1 && !sorted[start..end].is_sorted_by_key(|r| r.index) {
+                        sorted[start..end].sort_by_key(|r| r.index);
+                    }
+                }
+            }
+            ordinary.clear();
+            for &r in sorted.iter() {
+                if r.size > max_ordinary {
+                    bigs.push((ordinary.len(), r));
+                } else {
+                    ordinary.push(r);
                 }
             }
         }
-        ordinary.clear();
-        bigs.clear();
-        for &r in sorted.iter() {
-            if r.size > payload - 8 {
-                bigs.push((ordinary.len(), r));
-            } else {
-                ordinary.push(r);
-            }
-        }
-        scratch.first_fit_inner(out, bitstream, ordinary, true, payload, header_bytes);
+        scratch.first_fit_inner(out, bitstream, ordinary, any_big, payload, header_bytes);
         Ok(())
     })
 }

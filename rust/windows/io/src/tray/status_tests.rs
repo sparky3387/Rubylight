@@ -82,17 +82,15 @@ fn every_status_badges_the_bottom_right_corner_at_every_size() {
         let (diameter, _, _) = badge_geometry(size);
         let ratio = diameter / size as f32;
         assert!((0.4..=0.5).contains(&ratio), "{size}px badge is {ratio:.2}");
+        // Top/left edge of the badge's bounding box: `[box_edge, size)` square.
+        let box_edge = size - diameter as usize;
         for status in [Status::Streaming, Status::Attention, Status::Error] {
             let mut pixels = icon(size);
             assert!(composite(&mut pixels, size, size, status));
             assert_eq!(pixels.len(), size * size * 4);
-            let centre = (size as f32 - diameter / 2.0) as usize;
-            assert_eq!(
-                rgb_at(&pixels, size, centre, centre),
-                status.color(),
-                "{status:?} at {size}px"
-            );
-            // The corner pixel of the badge's bounding box stays outside the circle.
+            let radius = diameter / 2.0;
+            let centre = (size as f32 - radius) as usize;
+            // The corner pixel of the badge's bounding box stays outside the badge.
             assert_eq!(rgb_at(&pixels, size, 1, 1), BRAND);
             // The ring: a dark pixel and a near-white pixel inside the badge.
             let badge: Vec<[u8; 3]> = (size - diameter as usize..size)
@@ -108,8 +106,81 @@ fn every_status_badges_the_bottom_right_corner_at_every_size() {
                 badge.iter().any(|p| p.iter().all(|c| *c >= 0xd0)),
                 "{size}px light hairline"
             );
-            // The badge is (nearly) opaque where it covers the transparent margin.
-            assert!(pixels[(centre * size + size - 1) * 4 + 3] >= 0xf0);
+            // Per-shape probes: every badge fits strictly inside the shared
+            // `[box_edge, size)` corner box (no vertex clips off the canvas),
+            // with Streaming a circle, Attention a triangle and Error a diamond.
+            match status {
+                Status::Streaming | Status::Error => {
+                    assert_eq!(
+                        rgb_at(&pixels, size, centre, centre),
+                        status.color(),
+                        "{status:?} at {size}px"
+                    );
+                    // Both circle and diamond stay cleanly inside the badge box:
+                    // nothing above `box_edge` is overwritten.
+                    let above = rgb_at(&pixels, size, centre, box_edge - 1);
+                    assert_eq!(above, BRAND, "{status:?} at {size}px stays inside box");
+                    // Circle reaches the diagonal of the box; the diamond's
+                    // corners leave the box corner untouched (`BRAND`).
+                    if status == Status::Error {
+                        assert_eq!(
+                            rgb_at(&pixels, size, box_edge, box_edge),
+                            BRAND,
+                            "Error at {size}px diamond top-left corner stays clear"
+                        );
+                    } else {
+                        assert!(
+                            pixels[(centre * size + size - 1) * 4 + 3] >= 0xf0,
+                            "Streaming at {size}px right edge"
+                        );
+                    }
+                }
+                Status::Attention => {
+                    // Triangle: apex at the top-centre of the box, nothing above
+                    // it, empty at left-middle and right-middle of the box, and
+                    // its base near the bottom.
+                    assert_ne!(
+                        rgb_at(&pixels, size, centre, box_edge),
+                        BRAND,
+                        "Attention at {size}px triangle apex"
+                    );
+                    assert_eq!(
+                        rgb_at(&pixels, size, centre, box_edge - 1),
+                        BRAND,
+                        "Attention at {size}px above the apex"
+                    );
+                    assert_eq!(
+                        rgb_at(&pixels, size, box_edge, centre),
+                        BRAND,
+                        "Attention at {size}px left of the triangle"
+                    );
+                    assert_eq!(
+                        pixels[(centre * size + size - 1) * 4 + 3],
+                        0,
+                        "Attention at {size}px right of the triangle"
+                    );
+                    let base = (size as f32 - radius * 0.2) as usize;
+                    assert_ne!(
+                        rgb_at(&pixels, size, centre, base),
+                        BRAND,
+                        "Attention at {size}px triangle base"
+                    );
+                    // Even at 16 px the tightened polygon rings leave a vivid
+                    // amber core at the triangle's centroid; at >= 24 px it is
+                    // exact `MEDIA_WARN`.
+                    let centroid = (size as f32 - radius * 0.8) as usize;
+                    let core = rgb_at(&pixels, size, centre, centroid);
+                    if size >= 24 {
+                        assert_eq!(core, status.color(), "Attention at {size}px centroid");
+                    } else {
+                        assert!(
+                            core[0] >= 0xc0 && core[1] >= 0x80 && core[2] <= 0x60,
+                            "Attention at 16px should show vivid amber, got {core:?}"
+                        );
+                    }
+                }
+                Status::Idle => unreachable!("only the badged statuses are looped"),
+            }
         }
     }
 }
@@ -189,8 +260,8 @@ fn the_menu_leads_with_the_status_and_keeps_every_entry() {
             (Action::Open, true),
             (Action::PairDevice, true),
             (Action::EnterPin, true),
-            (Action::StopSessions, true),
             (Action::QuitApp, true),
+            (Action::StopSessions, true),
             (Action::CheckUpdates, true),
             (Action::BackupSettings, true),
             (Action::RestoreSettings, true),
@@ -198,6 +269,27 @@ fn the_menu_leads_with_the_status_and_keeps_every_entry() {
             (Action::Quit, true),
         ]
     );
+    // A separator keeps Quit app away from Stop streams.
+    let quit_at = items
+        .iter()
+        .position(|item| {
+            matches!(
+                item,
+                Item::Entry {
+                    action: Action::QuitApp,
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert_eq!(items[quit_at + 1], Item::Separator);
+    assert!(matches!(
+        &items[quit_at + 2],
+        Item::Entry {
+            action: Action::StopSessions,
+            ..
+        }
+    ));
     assert!(items.iter().any(|item| matches!(
         item,
         Item::Entry { action: Action::QuitApp, label, .. } if label == "Quit Portal 2"
@@ -212,6 +304,10 @@ fn the_menu_leads_with_the_status_and_keeps_every_entry() {
 
     let idle = menu(Status::Idle, None, false);
     assert!(actions(&idle).contains(&(Action::QuitApp, false)));
+    assert!(
+        actions(&idle).contains(&(Action::StopSessions, false)),
+        "nothing to stop while idle"
+    );
     let limited = menu(Status::Idle, None, true);
     assert_eq!(
         actions(&limited),

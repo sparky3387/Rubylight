@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">cet appareil n’a pas pu l’ouvrir</string>
     <string name="usb_forwarding_code_invalid">son nom ou son adresse ne peut pas être envoyé</string>
     <string name="usb_forwarding_code_host">le PC est injoignable</string>
+    <string name="usb_forwarding_hidden_button">Périphériques masqués</string>
+    <string name="usb_forwarding_hidden_title">Masquer du transfert USB</string>
+    <string name="usb_forwarding_all_hidden">Tous les périphériques USB branchés sont masqués. Ouvrez Périphériques masqués pour les afficher à nouveau.</string>
 </resources>

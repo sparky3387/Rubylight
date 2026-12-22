@@ -91,13 +91,17 @@ static bool nj_new_output(NJSpatial *s, CVPixelBufferRef *buffer, id<MTLTexture>
 }
 
 bool nj_metalfx_supported(void) {
-    @autoreleasepool {
-        if (nj_metalfx_os_supported()) {
-            id<MTLDevice> device=MTLCreateSystemDefaultDevice();
-            return device && [MTLFXSpatialScalerDescriptor supportsDevice:device];
+    static bool cached = false;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        @autoreleasepool {
+            if (nj_metalfx_os_supported()) {
+                id<MTLDevice> device=MTLCreateSystemDefaultDevice();
+                cached = device && [MTLFXSpatialScalerDescriptor supportsDevice:device];
+            }
         }
-        return false;
-    }
+    });
+    return cached;
 }
 
 // The conversion kernel is the same for every size and scaler, so it is compiled once per device:

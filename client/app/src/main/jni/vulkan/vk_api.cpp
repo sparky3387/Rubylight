@@ -127,6 +127,15 @@ bool VkApi::loadDevice(VkDevice device) {
     name = reinterpret_cast<PFN_##name>(vkGetDeviceProcAddr(device, #name));
     VK_OPTIONAL_DEVICE_FUNCTIONS(VK_LOAD_OPTIONAL)
 #undef VK_LOAD_OPTIONAL
+    // Fall back to KHR / core 1.4 entry points if a driver only exposes those aliases.
+    if (!vkGetImageSubresourceLayout2EXT) {
+        vkGetImageSubresourceLayout2EXT = reinterpret_cast<PFN_vkGetImageSubresourceLayout2EXT>(
+                vkGetDeviceProcAddr(device, "vkGetImageSubresourceLayout2KHR"));
+    }
+    if (!vkGetImageSubresourceLayout2EXT) {
+        vkGetImageSubresourceLayout2EXT = reinterpret_cast<PFN_vkGetImageSubresourceLayout2EXT>(
+                vkGetDeviceProcAddr(device, "vkGetImageSubresourceLayout2"));
+    }
     // Before Vulkan 1.2, from VK_KHR_timeline_semaphore
     if (!vkWaitSemaphores) {
         vkWaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(vkGetDeviceProcAddr(device, "vkWaitSemaphoresKHR"));

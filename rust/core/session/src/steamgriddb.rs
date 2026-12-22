@@ -158,16 +158,39 @@ fn data(body: &[u8]) -> Option<Vec<Value>> {
 }
 
 /// Whether `url` is an HTTPS address on SteamGridDB's own servers, where its images are.
-fn steamgriddb_image(url: &str) -> bool {
+/// Rejects backslashes, whitespace/controls, userinfo, ports, and malformed host labels so
+/// WHATWG URL normalization cannot redirect requests to another host.
+pub fn steamgriddb_image(url: &str) -> bool {
+    if url.bytes().any(|b| b <= b' ' || b == 0x7f || b == b'\\') {
+        return false;
+    }
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let host = rest
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    !host.contains(['@', ':']) && (host == "steamgriddb.com" || host.ends_with(".steamgriddb.com"))
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.is_empty()
+        || !authority
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return false;
+    }
+    let valid_labels = authority.split('.').all(|label| {
+        !label.is_empty()
+            && label
+                .bytes()
+                .next()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+            && label
+                .bytes()
+                .last()
+                .is_some_and(|b| b.is_ascii_alphanumeric())
+    });
+    if !valid_labels {
+        return false;
+    }
+    let host = authority.to_ascii_lowercase();
+    host == "steamgriddb.com" || host.ends_with(".steamgriddb.com")
 }
 
 /// The best-scored grid's image address in a grids answer: the first of the highest score, on
@@ -243,18 +266,34 @@ pub fn matching_game(body: &[u8], name: &str) -> Option<u64> {
     if wanted.is_empty() {
         return None;
     }
-    let named: Vec<(u64, String, String)> = games
+    let words = |text: &str| -> Vec<String> {
+        normalized(text)
+            .split(' ')
+            .filter(|word| !word.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    let named: Vec<(u64, String, Vec<String>)> = games
         .iter()
         .filter_map(|game| {
             let raw = game.get("name")?.as_str()?;
-            Some((game.get("id")?.as_u64()?, raw.to_owned(), normalized(raw)))
+            Some((game.get("id")?.as_u64()?, raw.to_owned(), words(raw)))
         })
         .collect();
-    let starts = |long_raw: &str, long: &str, short: &str| {
-        let Some(rest) = long.strip_prefix(short).and_then(|s| s.strip_prefix(' ')) else {
+    let wanted_words = words(name);
+    // A prefix match must end on a whole word: the longer title's first extra word is
+    // the first token after the shorter title, so "The Witch" never starts-match
+    // "The Witcher 3" and a sequel number or bare year as that word is a different
+    // title, not this one's subtitle. A parenthesized release year is the exception.
+    // Tightening this further (requiring a `:`/`-` subtitle separator in the raw long
+    // title) would also refuse space-separated subtitles and suffixes the sync
+    // accepts today ("The Witcher 3: Wild Hunt GOTY" for "The Witcher 3: Wild
+    // Hunt"), so the extra word is only required to be a whole, non-sequel word.
+    let starts = |long_raw: &str, long: &[String], short: &[String]| {
+        if long.len() <= short.len() || !long.starts_with(short) {
             return false;
-        };
-        let first = rest.split_whitespace().next().unwrap_or("");
+        }
+        let first = long[short.len()].as_str();
         let is_parenthesized_year = first.len() == 4
             && first
                 .parse::<u16>()
@@ -270,10 +309,10 @@ pub fn matching_game(body: &[u8], name: &str) -> Option<u64> {
     };
     named
         .iter()
-        .find(|(_, _, found)| *found == wanted)
+        .find(|(_, _, found)| *found == wanted_words)
         .or_else(|| {
             named.iter().find(|(_, raw_found, found)| {
-                starts(raw_found, found, &wanted) || starts(name, &wanted, found)
+                starts(raw_found, found, &wanted_words) || starts(name, &wanted_words, found)
             })
         })
         .map(|(id, _, _)| *id)
@@ -497,6 +536,18 @@ mod tests {
             None
         );
         assert_eq!(matching_game(&payload("Game"), "Game 1969"), None);
+        // A prefix must end on a whole word, in either direction: "war" is not
+        // "wars", and the shorter title does not inherit the longer one's cover
+        // across a partial word.
+        assert_eq!(matching_game(&payload("Star Wars Jedi"), "Star War"), None);
+        assert_eq!(matching_game(&payload("Star War"), "Star Wars Jedi"), None);
+        assert_eq!(
+            matching_game(
+                &payload("The Witcher 3: Wild Hunt"),
+                "The Witcher 3 Wild Hun"
+            ),
+            None
+        );
     }
 
     #[test]
@@ -527,5 +578,42 @@ mod tests {
             {"id":1,"score":99,"width":920,"height":430,"url":"https://cdn2.steamgriddb.com/grid/wide.png"}
         ]}"#;
         assert_eq!(best_portrait_grid(wide_only), None);
+    }
+
+    #[test]
+    fn steamgriddb_image_rejects_whatwg_host_tricks_and_backslashes() {
+        assert!(steamgriddb_image("https://cdn2.steamgriddb.com/grid/a.png"));
+        assert!(steamgriddb_image("https://steamgriddb.com/grid/a.png"));
+        assert!(steamgriddb_image("https://CDN2.STEAMGRIDDB.COM/grid/a.png"));
+        for evil in [
+            "http://cdn2.steamgriddb.com/grid/a.png",
+            r"https://attacker.example\.steamgriddb.com/cover.png",
+            r"https://cdn2.steamgriddb.com\@attacker.example/cover.png",
+            r"https://cdn2.steamgriddb.com\cover.png",
+            "https://cdn2.steamgriddb.com@evil.example/grid.png",
+            "https://user:pass@cdn2.steamgriddb.com/grid.png",
+            "https://cdn2.steamgriddb.com:8443/grid.png",
+            "https://.steamgriddb.com/grid.png",
+            "https://cdn2..steamgriddb.com/grid.png",
+            "https://steamgriddb.com./grid.png",
+            "https://-cdn2.steamgriddb.com/grid.png",
+            "https://cdn2-.steamgriddb.com/grid.png",
+            "https://cdn2.steamgriddb.com%2f/grid.png",
+            "https://\tcdn2.steamgriddb.com/grid.png",
+            "https://cdn2.steamgriddb.com\n/grid.png",
+            "https://evilsteamgriddb.com/grid.png",
+            "https://",
+        ] {
+            assert!(!steamgriddb_image(evil), "must reject {evil}");
+        }
+        let body = br#"{"success":true,"data":[
+            {"id":1,"score":99,"url":"https://attacker.example\\.steamgriddb.com/cover.png"},
+            {"id":2,"score":98,"url":"https://.steamgriddb.com/cover.png"},
+            {"id":3,"score":5,"url":"https://cdn2.steamgriddb.com/grid/safe.png"}
+        ]}"#;
+        assert_eq!(
+            best_grid(body).as_deref(),
+            Some("https://cdn2.steamgriddb.com/grid/safe.png")
+        );
     }
 }

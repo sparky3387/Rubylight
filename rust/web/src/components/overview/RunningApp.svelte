@@ -5,7 +5,7 @@
   import SuspendButton from '../session/SuspendButton.svelte';
   import { api, type QuickSuspendStatus, type SessionStatus } from '../../lib/api';
   import { isSuspended } from '../../lib/quick-suspend';
-  import { confirm, failed, notify } from '../../lib/feedback.svelte';
+  import { confirm, failed } from '../../lib/feedback.svelte';
 
   let {
     status,
@@ -29,7 +29,6 @@
     closing = true;
     try {
       await api.apps.close();
-      notify(`Quit ${app}.`, 'ok');
       onchange();
     } catch (failure) {
       failed('Quitting the game failed', failure);

@@ -54,6 +54,53 @@ public final class StreamScreen {
         intent.putExtra(EXTRA_ID, id).putExtra(EXTRA_NAME, name);
     }
 
+    /** Clears any stored screen from a stream's intent. */
+    public static void clearFrom(Intent intent) {
+        intent.removeExtra(EXTRA_ID);
+        intent.removeExtra(EXTRA_NAME);
+    }
+
+    /**
+     * Updates a stream intent's screen when switching video output or undocking ({@code display == null} or the
+     * default display targets the device's built-in screen; an external display targets its named screen).
+     */
+    public static void putForOutputDisplay(Context context, Display display, Intent intent) {
+        StreamScreen screen = forDisplay(context, display);
+        if (screen != null) {
+            screen.putInto(intent);
+        } else {
+            clearFrom(intent);
+        }
+    }
+
+    /**
+     * Resolves the display identity for the actual {@link Display} currently presenting video
+     * ({@code GameVideoOutput.getVideoDisplay()}): external name when non-default, else the
+     * device's built-in screen (with panel dimensions on foldables). Returns {@code null} for an
+     * unnamed external display so unknown external monitors never inherit built-in settings.
+     */
+    public static StreamScreen forDisplay(Context context, Display display) {
+        if (display == null || display.getDisplayId() == Display.DEFAULT_DISPLAY) {
+            return builtInOf(context);
+        }
+        return external(display.getName());
+    }
+
+    /** The device's built-in screen (panel-specific on hinge-sensor foldables, generic {@link #BUILT_IN} elsewhere). */
+    public static StreamScreen builtInOf(Context context) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
+                    && context != null
+                    && context.getPackageManager() != null
+                    && context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE)) {
+                return builtInPanel(PreferenceResolution.nativeResolution(context));
+            }
+            return builtIn();
+        } catch (RuntimeException e) {
+            return builtIn();
+        }
+    }
+
     /** The screen {@link #putInto} kept in the intent; null for none. */
     public static StreamScreen from(Intent intent) {
         String id = intent.getStringExtra(EXTRA_ID);
@@ -87,26 +134,24 @@ public final class StreamScreen {
                     // Not a visual context (the application's): look at the connected displays below.
                 }
                 if (shown != null && shown.getDisplayId() != Display.DEFAULT_DISPLAY) {
-                    StreamScreen screen = external(shown.getName());
-                    if (screen != null) return screen;
+                    // An external display without a name must stay unknown rather than inheriting built-in.
+                    return external(shown.getName());
                 }
             }
             DisplayManager manager = (DisplayManager) context.getSystemService(Context.DISPLAY_SERVICE);
             if (manager != null) {
+                boolean sawUnnamedExternal = false;
                 for (Display display : manager.getDisplays(DisplayManager.DISPLAY_CATEGORY_PRESENTATION)) {
                     // As DualScreen.secondDisplay: a display the app can't show on is not where a stream goes.
                     if (display.getDisplayId() == Display.DEFAULT_DISPLAY || !display.isValid()
                             || (display.getFlags() & Display.FLAG_PRIVATE) != 0) continue;
                     StreamScreen screen = external(display.getName());
                     if (screen != null) return screen;
+                    sawUnnamedExternal = true;
                 }
+                if (sawUnnamedExternal) return null;
             }
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R
-                    && context.getPackageManager() != null
-                    && context.getPackageManager().hasSystemFeature(PackageManager.FEATURE_SENSOR_HINGE_ANGLE)) {
-                return builtInPanel(PreferenceResolution.nativeResolution(context));
-            }
-            return builtIn();
+            return builtInOf(context);
         } catch (RuntimeException e) {
             return null;
         }

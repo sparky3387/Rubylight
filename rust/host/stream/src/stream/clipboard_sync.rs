@@ -12,8 +12,6 @@
 //!   clipboard permissions, with automatic temp-staging cleanup.
 
 use std::collections::VecDeque;
-use std::fs;
-use std::io::Write;
 use std::net::UdpSocket;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,19 +20,20 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use butterpollo_config::config::Config;
-use butterpollo_session::clipboard_image::{self, ImageError};
 use butterpollo_session::native::{FILE_DOWNLOAD, FILE_UPLOAD};
-use butterpollo_session::session::Warnings;
 use butterpollo_session::state::Client;
 use rubylight_protocol::clipboard_sync::{
-    BlobRef, DEFAULT_FILE_CHUNK_BYTES, FileChunkRequest, FileOffer, Frame, INLINE_THRESHOLD_BYTES,
-    KIND_FILE_CHUNK_REQ, KIND_FILES, KIND_PNG, KIND_REF, KIND_TEXT, MAX_BLOB_BYTES,
-    MAX_PAYLOAD_BYTES, MIME_FILE_OFFER, MIME_PNG, content_hash_bytes, content_hash_file_offer,
-    content_hash_rgba, content_hash_text,
+    BlobRef, FileOffer, Frame, KIND_FILE_CHUNK_REQ, KIND_FILES, KIND_PNG, KIND_REF, KIND_TEXT,
+    MAX_BLOB_BYTES, MIME_FILE_OFFER, MIME_PNG,
 };
 
-use super::clipboard_blobs::{CLIPBOARD_BLOBS, StagingGuard};
+use super::clipboard_blobs::CLIPBOARD_BLOBS;
 use crate::state::Session;
+
+mod watch;
+#[cfg(test)]
+use watch::{Large, PendingFiles, Unread, materialize_client_offer};
+use watch::{Watch, run};
 
 /// "Write to the clipboard": the device's copies.
 const WRITE: u32 = 1 << 16;
@@ -334,6 +333,9 @@ struct Inbox {
     /// The waiting copy, and whether the peer has gone.
     slot: Mutex<(Option<Item>, bool)>,
     ready: Condvar,
+    /// Shared shutdown signal observed by async file materialization threads
+    /// before and right after registering each chunk pull ticket.
+    closed: Arc<AtomicBool>,
 }
 /// The peer has gone, and no copy waits.
 #[derive(Debug, PartialEq)]
@@ -344,6 +346,7 @@ impl Inbox {
         self.ready.notify_one();
     }
     fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         self.slot.lock().unwrap().1 = true;
         self.ready.notify_one();
     }
@@ -401,7 +404,13 @@ impl Outbox {
     fn put(&self, frame: Frame) {
         let mut q = self.frames.lock().unwrap();
         if q.len() >= OUTBOX_LIMIT {
-            q.pop_front();
+            // Never evict pending file chunk requests when text/image bursts overflow the queue;
+            // evict the oldest non-chunk-request entry instead.
+            if let Some(pos) = q.iter().position(|f| f.kind != KIND_FILE_CHUNK_REQ) {
+                q.remove(pos);
+            } else if frame.kind != KIND_FILE_CHUNK_REQ {
+                return;
+            }
         }
         q.push_back(frame);
         self.queued.store(true, Ordering::Release);
@@ -452,12 +461,13 @@ impl PeerSync {
                 device_uuid: s.launch.client.uuid.clone(),
             };
             let worker = inbox;
-            let watch = Watch::for_device(
+            let mut watch = Watch::for_device(
                 system(),
                 allowed,
                 s.launch.client.uuid.clone(),
                 s.launch.id.clone(),
             );
+            watch.closed = worker.closed.clone();
             let outbox = self.outbox.clone();
             let (client, warnings, wake) = (
                 s.launch.client.name.clone(),
@@ -608,520 +618,58 @@ impl PeerSync {
     }
 }
 
-/// Computes canonical pixel hash for PNG bytes (falling back to byte hash if decode fails).
-fn png_content_hash(png: &[u8]) -> u64 {
-    match clipboard_image::decode_png(png) {
-        Ok(img) => content_hash_rgba(img.width, img.height, &img.rgba),
-        Err(_) => content_hash_bytes(KIND_PNG, png),
-    }
-}
+#[cfg(any(test, feature = "test-support"))]
+pub mod tests;
 
-/// Bounded echo-suppression cache keyed by canonical content/pixel hashes.
-#[derive(Default)]
-struct HashEchoCache {
-    entries: VecDeque<(u64, Instant)>,
-}
+#[cfg(test)]
+mod outbox_tests {
+    use super::*;
 
-impl HashEchoCache {
-    fn record(&mut self, hash: u64, now: Instant) {
-        self.prune(now);
-        if self.entries.iter().any(|(h, _)| *h == hash) {
-            return;
-        }
-        if self.entries.len() >= ECHO_TOKENS {
-            self.entries.pop_front();
-        }
-        self.entries.push_back((hash, now));
-    }
-
-    fn contains(&mut self, hash: u64, now: Instant) -> bool {
-        self.prune(now);
-        self.entries.iter().any(|(h, _)| *h == hash)
-    }
-
-    fn prune(&mut self, now: Instant) {
-        self.entries
-            .retain(|(_, at)| now.saturating_duration_since(*at) < ECHO);
-    }
-}
-
-/// The worker's view of the clipboard.
-struct Watch<C> {
-    clipboard: C,
-    allowed: Allowed,
-    device_uuid: String,
-    session_id: String,
-    /// The change count last seen; the clipboard's content then is not sent.
-    seen: u32,
-    /// Per-session random mask XORed into sequence tokens on outgoing frames.
-    token_salt: u32,
-    /// The item last synced either way, which is not synced again.
-    last: Option<Item>,
-    /// Canonical content/pixel hashes written recently (survives DIBV5 re-encoding).
-    recent_hashes: HashEchoCache,
-    /// Active temp-staging directory for client-copied files materialized on this PC.
-    staging: Option<StagingGuard>,
-    /// Whether an item too large to send was warned about.
-    warned_large: bool,
-    /// Whether a copy kept back for want of the read permission was warned about.
-    warned_unread: bool,
-}
-
-impl<C: Clipboard> Watch<C> {
-    #[cfg(test)]
-    fn new(clipboard: C, allowed: Allowed) -> Self {
-        Self::for_device(
-            clipboard,
-            allowed,
-            "test-device".into(),
-            "test-session".into(),
-        )
-    }
-
-    /// From the clipboard as it is now, which stays on this PC.
-    fn for_device(clipboard: C, allowed: Allowed, device_uuid: String, session_id: String) -> Self {
-        let seen = clipboard.sequence();
-        let token_salt = loop {
-            let candidate = rand::random::<u32>();
-            if candidate != 0 {
-                break candidate;
-            }
-        };
-        Self {
-            clipboard,
-            allowed,
-            device_uuid,
-            session_id,
-            seen,
-            token_salt,
-            last: None,
-            recent_hashes: HashEchoCache::default(),
-            staging: None,
-            warned_large: false,
-            warned_unread: false,
-        }
-    }
-
-    fn next_token(&self, sequence: u32) -> u32 {
-        let t = sequence ^ self.token_salt;
-        if t == 0 { 1 } else { t }
-    }
-
-    /// Puts the device's copy on the clipboard, unless it is what was last synced.
-    fn write(
-        &mut self,
-        item: Item,
-        outbox: Option<&Outbox>,
-        wake: Option<&UdpSocket>,
-    ) -> Result<()> {
-        let now = Instant::now();
-        let resolved = match item {
-            Item::BlobRef {
-                reference,
-                compound_text,
-            } => {
-                let Some((mime, data)) = CLIPBOARD_BLOBS.get_blob(&self.device_uuid, &reference.id)
-                else {
-                    bail!("clipboard blob {} not found for device", reference.id);
-                };
-                if mime != reference.mime {
-                    bail!(
-                        "clipboard blob {} mime mismatch: stored {mime:?}, reference {:?}",
-                        reference.id,
-                        reference.mime
-                    );
-                }
-                if mime == MIME_PNG {
-                    if let Some(text) = compound_text {
-                        Item::TextAndPng { text, png: data }
-                    } else {
-                        Item::Png(data)
-                    }
-                } else if mime == MIME_FILE_OFFER {
-                    let Some(offer) = FileOffer::decode_json(&data) else {
-                        bail!(
-                            "clipboard blob {} contained invalid file offer",
-                            reference.id
-                        );
-                    };
-                    Item::Files(offer)
-                } else {
-                    bail!("unsupported clipboard blob mime {mime:?}");
-                }
-            }
-            other => other,
-        };
-
-        if self.last.as_ref() == Some(&resolved) {
-            return Ok(());
-        }
-        match &resolved {
-            Item::Text(text) => {
-                self.recent_hashes.record(content_hash_text(text), now);
-                self.clipboard.write(text)?;
-                self.staging = None;
-            }
-            Item::Png(png) => {
-                self.recent_hashes.record(png_content_hash(png), now);
-                self.clipboard.write_png(png)?;
-                self.staging = None;
-            }
-            Item::TextAndPng { text, png } => {
-                self.recent_hashes.record(content_hash_text(text), now);
-                self.recent_hashes.record(png_content_hash(png), now);
-                self.clipboard.write_text_and_png(text, png)?;
-                self.staging = None;
-            }
-            Item::Files(offer) => {
-                let (Some(outbox), Some(wake)) = (outbox, wake) else {
-                    bail!("cannot materialize file offer without control channel");
-                };
-                let (guard, top_paths) = materialize_client_offer(
-                    &self.device_uuid,
-                    &self.session_id,
-                    offer,
-                    outbox,
-                    wake,
-                )?;
-                self.recent_hashes
-                    .record(content_hash_file_offer(offer), now);
-                self.clipboard.write_files(&top_paths)?;
-                self.staging = Some(guard);
-            }
-            Item::BlobRef { .. } => unreachable!(),
-        }
-        self.seen = self.clipboard.sequence();
-        self.last = Some(resolved);
-        Ok(())
-    }
-
-    /// Polls the PC's clipboard for a new copy and returns 0, 1, or 2 frames (a compound
-    /// text+image copy emits `[KIND_TEXT, KIND_PNG|KIND_REF]` sharing one non-zero token).
-    fn poll_frames(&mut self) -> Result<Vec<Frame>> {
-        let sequence = self.clipboard.sequence();
-        if sequence == self.seen {
-            return Ok(Vec::new());
-        }
-        if !self.allowed.read {
-            self.seen = sequence;
-            self.last = None;
-            bail!(Unread);
-        }
-        let now = Instant::now();
-        let token = self.next_token(sequence);
-
-        // 1. OS clipboard files (`CF_HDROP`), when permitted.
-        if self.allowed.files_read {
-            let files = self.clipboard.read_files()?;
-            if !files.is_empty() {
-                self.seen = sequence;
-                let (offer, offer_paths) = CLIPBOARD_BLOBS.collect_host_offer(&files)?;
-                let hash = content_hash_file_offer(&offer);
-                let same_last = matches!(
-                    self.last.as_ref(),
-                    Some(Item::Files(prev)) if content_hash_file_offer(prev) == hash
-                );
-                if self.recent_hashes.contains(hash, now) || same_last {
-                    return Ok(Vec::new());
-                }
-                CLIPBOARD_BLOBS.store_host_offer(&self.device_uuid, &offer, offer_paths);
-                self.last = Some(Item::Files(offer.clone()));
-                let json = offer.encode_json().unwrap_or_default().into_bytes();
-                let frame = if json.len() <= INLINE_THRESHOLD_BYTES {
-                    Frame {
-                        kind: KIND_FILES,
-                        token,
-                        payload: json,
-                    }
-                } else {
-                    let blob = CLIPBOARD_BLOBS.insert_blob(
-                        &self.device_uuid,
-                        MIME_FILE_OFFER,
-                        json,
-                        1024 * 1024,
-                    )?;
-                    Frame {
-                        kind: KIND_REF,
-                        token,
-                        payload: blob.encode_json().unwrap_or_default().into_bytes(),
-                    }
-                };
-                return Ok(vec![frame]);
-            }
-        }
-
-        // 2. Read text and (if enabled) image.
-        let text = self.clipboard.read()?;
-        let png = if let Some(max) = self.allowed.png {
-            match self.clipboard.read_png(max) {
-                Ok(png) => png,
-                Err(e) if e.downcast_ref().is_some_and(ImageError::too_large) => {
-                    if text.is_empty() {
-                        self.seen = sequence;
-                        self.last = None;
-                        bail!(Large(max));
-                    }
-                    None
-                }
-                Err(e) if e.downcast_ref::<ImageError>().is_some() => {
-                    // Deterministic unsupported/malformed clipboard bitmap: advance `seen`
-                    // so the 250 ms poll loop does not spin re-decoding the same broken image.
-                    if text.is_empty() {
-                        self.seen = sequence;
-                        self.last = None;
-                        return Err(e);
-                    }
-                    None
-                }
-                Err(e) if text.is_empty() => return Err(e),
-                Err(_) => None,
-            }
-        } else {
-            None
-        };
-
-        let mut frames = Vec::new();
-        match (!text.is_empty(), png) {
-            (true, Some(png)) if text.len() <= MAX_PAYLOAD_BYTES => {
-                let th = content_hash_text(&text);
-                let ph = png_content_hash(&png);
-                self.seen = sequence;
-                let item = Item::TextAndPng {
-                    text: text.clone(),
-                    png: png.clone(),
-                };
-                if (self.recent_hashes.contains(th, now) && self.recent_hashes.contains(ph, now))
-                    || self.last.as_ref() == Some(&item)
-                {
-                    return Ok(Vec::new());
-                }
-                self.last = Some(item);
-                // Token-grouped compound burst: inline text first, image second.
-                frames.push(Frame {
-                    kind: KIND_TEXT,
-                    token,
-                    payload: text.into_bytes(),
-                });
-                frames.push(self.encode_png_frame(token, png)?);
-            }
-            (true, _) => {
-                if text.len() > MAX_PAYLOAD_BYTES {
-                    self.seen = sequence;
-                    self.last = None;
-                    bail!(Large(text.len()));
-                }
-                let th = content_hash_text(&text);
-                self.seen = sequence;
-                let item = Item::Text(text.clone());
-                if self.recent_hashes.contains(th, now) || self.last.as_ref() == Some(&item) {
-                    return Ok(Vec::new());
-                }
-                self.last = Some(item);
-                frames.push(Frame {
-                    kind: KIND_TEXT,
-                    token,
-                    payload: text.into_bytes(),
-                });
-            }
-            (false, Some(png)) => {
-                let ph = png_content_hash(&png);
-                self.seen = sequence;
-                let item = Item::Png(png.clone());
-                if self.recent_hashes.contains(ph, now) || self.last.as_ref() == Some(&item) {
-                    return Ok(Vec::new());
-                }
-                self.last = Some(item);
-                frames.push(self.encode_png_frame(token, png)?);
-            }
-            (false, None) => {
-                self.seen = sequence;
-                self.last = None;
-            }
-        }
-        Ok(frames)
-    }
-
-    #[cfg(test)]
-    fn poll(&mut self) -> Result<Option<Frame>> {
-        Ok(self.poll_frames()?.into_iter().next())
-    }
-
-    fn encode_png_frame(&self, token: u32, png: Vec<u8>) -> Result<Frame> {
-        if png.len() <= INLINE_THRESHOLD_BYTES {
-            return Ok(Frame {
-                kind: KIND_PNG,
-                token,
-                payload: png,
+    #[test]
+    fn outbox_never_evicts_file_chunk_requests_under_copy_bursts() {
+        let outbox = Outbox::default();
+        outbox.put(Frame {
+            kind: KIND_FILE_CHUNK_REQ,
+            token: 0,
+            payload: b"chunk-req-1".to_vec(),
+        });
+        for i in 1..=(OUTBOX_LIMIT * 2) {
+            outbox.put(Frame {
+                kind: KIND_TEXT,
+                token: i as u32,
+                payload: format!("copy-{i}").into_bytes(),
             });
         }
-        let max = self.allowed.png.unwrap_or(MAX_BLOB_BYTES);
-        let blob = CLIPBOARD_BLOBS.insert_blob(&self.device_uuid, MIME_PNG, png, max)?;
-        Ok(Frame {
-            kind: KIND_REF,
-            token,
-            payload: blob.encode_json().unwrap_or_default().into_bytes(),
-        })
-    }
-}
+        let mut saw_chunk_req = false;
+        let mut count = 0;
+        while let Some(frame) = outbox.take() {
+            count += 1;
+            if frame.kind == KIND_FILE_CHUNK_REQ {
+                assert_eq!(frame.payload, b"chunk-req-1");
+                saw_chunk_req = true;
+            }
+        }
+        assert!(
+            saw_chunk_req,
+            "file chunk request must survive text/image bursts"
+        );
+        assert_eq!(count, OUTBOX_LIMIT);
 
-/// Pulls all files in an inbound client [`FileOffer`] over `KIND_FILE_CHUNK_REQ` +
-/// `POST /api/v1/file-transfer/chunk/{ticket}` into a private [`StagingGuard`] directory.
-fn materialize_client_offer(
-    device_uuid: &str,
-    session_id: &str,
-    offer: &FileOffer,
-    outbox: &Outbox,
-    wake: &UdpSocket,
-) -> Result<(StagingGuard, Vec<PathBuf>)> {
-    if !offer.validate() {
-        bail!("invalid clipboard file offer");
-    }
-    let guard = StagingGuard::create(session_id, &offer.id)?;
-    for (idx, entry) in offer.files.iter().enumerate() {
-        let dest = guard.safe_join(&entry.path)?;
-        let rel = dest
-            .strip_prefix(guard.root())
-            .map_err(|_| anyhow::anyhow!("clipboard staging path escaped root"))?;
-        if entry.dir {
-            guard.ensure_subdir(rel)?;
-            continue;
-        }
-        if let Some(parent) = rel.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            guard.ensure_subdir(parent)?;
-        }
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&dest)?;
-        let mut offset: u64 = 0;
-        while offset < entry.size {
-            let remaining = entry.size - offset;
-            let req_len = remaining.min(DEFAULT_FILE_CHUNK_BYTES as u64) as usize;
-            let (ticket, rx) = CLIPBOARD_BLOBS.register_chunk_ticket(device_uuid, req_len);
-            let req = FileChunkRequest {
-                ticket,
-                id: offer.id.clone(),
-                index: idx as u32,
-                offset,
-                length: req_len as u32,
-            };
-            let payload = req
-                .encode_json()
-                .ok_or_else(|| anyhow::anyhow!("failed to encode file chunk request"))?
-                .into_bytes();
+        // When saturated strictly with chunk requests, a text burst must not evict any of them.
+        for i in 0..OUTBOX_LIMIT {
             outbox.put(Frame {
                 kind: KIND_FILE_CHUNK_REQ,
                 token: 0,
-                payload,
+                payload: format!("req-{i}").into_bytes(),
             });
-            let _ = wake.send(&[1]);
-            // 30 s base + time at 64 KiB/s for this chunk, matching Foundation Sunshine #1385.
-            let timeout = Duration::from_secs(30 + (req_len as u64).div_ceil(65_536));
-            let chunk = rx
-                .recv_timeout(timeout)
-                .map_err(|_| anyhow::anyhow!("timed out waiting for clipboard file chunk"))?
-                .map_err(|err| anyhow::anyhow!("client file chunk error: {err}"))?;
-            if chunk.len() != req_len {
-                bail!(
-                    "clipboard file chunk length mismatch: expected {req_len}, got {}",
-                    chunk.len()
-                );
-            }
-            file.write_all(&chunk)?;
-            offset += chunk.len() as u64;
         }
-    }
-    let top_paths = guard.top_level_paths(offer)?;
-    Ok((guard, top_paths))
-}
-
-/// A copy too large for one frame: over this many bytes.
-#[derive(Debug)]
-struct Large(usize);
-impl std::fmt::Display for Large {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "the copy is over {} bytes", self.0)
+        outbox.put(Frame {
+            kind: KIND_TEXT,
+            token: 99,
+            payload: b"text".to_vec(),
+        });
+        let q = outbox.frames.lock().unwrap();
+        assert_eq!(q.len(), OUTBOX_LIMIT);
+        assert!(q.iter().all(|f| f.kind == KIND_FILE_CHUNK_REQ));
     }
 }
-impl std::error::Error for Large {}
-
-/// A copy on the PC kept back: the device lacks "Read the clipboard" here.
-#[derive(Debug)]
-struct Unread;
-impl std::fmt::Display for Unread {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the device may not read the clipboard here")
-    }
-}
-impl std::error::Error for Unread {}
-
-/// The worker: until the peer goes, puts the device's copies on the clipboard and notes the
-/// PC's in `outbox`, waking the control loop.
-fn run<C: Clipboard>(
-    mut watch: Watch<C>,
-    items: Arc<Inbox>,
-    outbox: Arc<Outbox>,
-    wake: Arc<UdpSocket>,
-    client: &str,
-    warnings: &Warnings,
-) {
-    // Failures are warned about once until the clipboard works again.
-    let (mut write_failed, mut read_failed) = (false, false);
-    loop {
-        match items.take(POLL) {
-            Ok(Some(item)) => match watch.write(item, Some(&outbox), Some(&wake)) {
-                Ok(()) => write_failed = false,
-                Err(e) if !write_failed => {
-                    write_failed = true;
-                    tracing::warn!(client, error = %format!("{e:#}"), "clipboard sync: the device's copy was not put on the clipboard");
-                }
-                Err(_) => {}
-            },
-            Ok(None) => {}
-            Err(Closed) => return,
-        }
-        match watch.poll_frames() {
-            Ok(frames) if !frames.is_empty() => {
-                read_failed = false;
-                for frame in frames {
-                    outbox.put(frame);
-                }
-                let _ = wake.send(&[1]);
-            }
-            Ok(_) => {}
-            Err(e) if e.downcast_ref::<Large>().is_some() => {
-                if !watch.warned_large {
-                    watch.warned_large = true;
-                    tracing::warn!(client, error = %e, "clipboard sync: the PC's copy is too large to send; use the device's clipboard button");
-                    warnings.set(
-                        WARNING,
-                        format!("A copy on this PC did not reach the device: {e}. Larger ones go by the device's clipboard button."),
-                    );
-                }
-            }
-            Err(e) if e.downcast_ref::<Unread>().is_some() => {
-                if !watch.warned_unread {
-                    watch.warned_unread = true;
-                    tracing::warn!(
-                        client,
-                        "clipboard sync refused: a copy on this PC was not sent: {e}"
-                    );
-                    warnings.set(
-                        WARNING,
-                        "This PC's copies do not reach the device: it lacks the permission to read the clipboard here.",
-                    );
-                }
-            }
-            Err(e) if !read_failed => {
-                read_failed = true;
-                tracing::warn!(client, error = %format!("{e:#}"), "clipboard sync: the PC's clipboard could not be read");
-            }
-            Err(_) => {}
-        }
-    }
-}
-
-#[cfg(any(test, feature = "test-support"))]
-pub mod tests;

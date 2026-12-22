@@ -1,7 +1,7 @@
 //! A PC as a mark: a small display on its stand, drawn in line in one ink, in a tinted well. The
 //! card of a PC found on the first run shows it, and the panel that pairs with it.
 
-use egui::{pos2, vec2, Color32, Context, CornerRadius, Rect, Shape, Stroke, StrokeKind};
+use egui::{Color32, Context, CornerRadius, Rect, Shape, Stroke, StrokeKind, pos2, vec2};
 
 use crate::ui::glass;
 
@@ -14,9 +14,17 @@ fn display(out: &mut Vec<Shape>, well: Rect, ink: Color32) {
     let stroke = Stroke::new(STROKE, ink);
     let middle = well.center();
     let screen = Rect::from_center_size(pos2(middle.x, middle.y - 4.0), vec2(34.0, 23.0));
-    out.push(Shape::rect_stroke(screen, CornerRadius::same(4), stroke, StrokeKind::Middle));
+    out.push(Shape::rect_stroke(
+        screen,
+        CornerRadius::same(4),
+        stroke,
+        StrokeKind::Middle,
+    ));
     let foot = screen.bottom() + 7.0;
-    out.push(Shape::line_segment([pos2(middle.x, screen.bottom()), pos2(middle.x, foot)], stroke));
+    out.push(Shape::line_segment(
+        [pos2(middle.x, screen.bottom()), pos2(middle.x, foot)],
+        stroke,
+    ));
     let ends = [pos2(middle.x - 8.0, foot), pos2(middle.x + 8.0, foot)];
     out.push(Shape::line_segment(ends, stroke));
     // Round ends, as the screen's corners are.
@@ -47,7 +55,10 @@ mod tests {
             display(&mut out, well, ink);
             assert!(out.len() >= 3, "a screen, a neck and a foot");
             for shape in &out {
-                assert!(well.shrink(6.0).contains_rect(shape.visual_bounding_rect()), "{side}: {shape:?}");
+                assert!(
+                    well.shrink(6.0).contains_rect(shape.visual_bounding_rect()),
+                    "{side}: {shape:?}"
+                );
                 let one_ink = match shape {
                     Shape::Rect(r) => r.fill == Color32::TRANSPARENT && r.stroke.color == ink,
                     Shape::LineSegment { stroke, .. } => stroke.color == ink,

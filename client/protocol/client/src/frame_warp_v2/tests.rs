@@ -660,3 +660,194 @@ fn tilted_gyro_yaw_produces_zero_in_plane_roll_in_predictor() {
         diag_tilted.v2
     );
 }
+
+#[test]
+fn the_envelope_advances_smoothly_across_ramping_targets() {
+    let mut e = Envelope::default();
+    e.update(0.0, 0);
+    e.update(0.0, 1_000 * MS);
+    assert_eq!(e.value(), 0.0);
+
+    // Host camera_confidence ramps upward frame-by-frame over 180 ms (as WarmPrior / ColdAcquiring does):
+    // the envelope must advance smoothly rather than resetting t=0 on every target step.
+    let start = 1_000 * MS;
+    let mut prev = 0.0;
+    for step in 0..=18 {
+        let now = start + step * 16 * MS;
+        let target = (step as f32 / 11.0).min(1.0);
+        let next = e.update(target, now);
+        assert!(
+            next >= prev,
+            "envelope regressed at step {step}: {next} < {prev}"
+        );
+        assert!(
+            next <= target + 1e-5,
+            "envelope overshot target {target} at step {step}: {next}"
+        );
+        prev = next;
+    }
+    assert!(
+        prev > 0.6,
+        "envelope stayed pinned near floor during ramp: {prev}"
+    );
+    let settled = e.update(1.0, start + 500 * MS);
+    assert_eq!(settled, 1.0);
+
+    // Mid-rise target jump (0.2 -> 1.0) must not snap instantaneously when almost at 0.2.
+    let mut jump = Envelope::default();
+    jump.update(0.0, 0);
+    jump.update(0.0, 1_000 * MS);
+    jump.update(0.2, 1_000 * MS);
+    let before = jump.update(0.2, 1_170 * MS);
+    assert!(before > 0.19 && before <= 0.2, "{before}");
+    let at_jump = jump.update(1.0, 1_175 * MS);
+    assert!(
+        at_jump >= before && at_jump < 0.35,
+        "target jump must continue smoothly instead of snapping to 1.0: before={before} after={at_jump}"
+    );
+    assert_eq!(jump.update(1.0, 1_500 * MS), 1.0);
+
+    // Target dropping slightly while still above current value must continue rising monotonically.
+    let mut trim = Envelope::default();
+    trim.update(0.0, 0);
+    trim.update(0.0, 1_000 * MS);
+    trim.update(0.8, 1_000 * MS);
+    let mid = trim.update(0.8, 1_090 * MS);
+    let trimmed = trim.update(0.5, 1_106 * MS);
+    assert!(
+        trimmed >= mid && trimmed <= 0.5,
+        "trimmed rise dipped or overshot: mid={mid} trimmed={trimmed}"
+    );
+    assert_eq!(trim.update(0.5, 1_500 * MS), 0.5);
+}
+
+#[test]
+fn find_handles_full_window_reach_boundaries_and_u32_wraparound() {
+    use rubylight_protocol::frame_warp_v2::reading_tag;
+
+    let mut v2 = V2::new(request(true));
+    // Fill a large sample ring (1000 entries within GYRO_HISTORY_US) across a u32 wraparound.
+    v2.gyro_seq = u32::MAX - 499;
+    let mut target_seq = 0u32;
+    let mut target_tag = 0u16;
+    for i in 0..1000u32 {
+        let xyz = noise(i + 10);
+        assert!(v2.note_motion(0, GYRO, xyz, u64::from(i) * 500));
+        if i == 700 {
+            target_seq = v2.gyro_seq;
+            target_tag = reading_tag(xyz);
+        }
+    }
+    assert!(target_seq < 500, "wrapped past u32::MAX: {target_seq}");
+
+    // Within MATCH_REACH (256) of expected finds the wrapped sample.
+    let m = FrameWarpV2Meta {
+        frame: 1,
+        gyro_seq: target_seq.wrapping_sub(200),
+        gyro_tag: target_tag,
+        flags: meta_flags::GYRO_TAGGED,
+        ..meta(1, 1.0)
+    };
+    assert_eq!(v2.find(&m), Some(target_seq));
+
+    // Outside MATCH_REACH (257 away) must not match.
+    let too_far = FrameWarpV2Meta {
+        gyro_seq: target_seq.wrapping_sub(MATCH_REACH + 1),
+        ..m
+    };
+    assert_eq!(v2.find(&too_far), None);
+
+    // Far future expected sequence returns None without scanning or underflowing.
+    let far_future = FrameWarpV2Meta {
+        gyro_seq: target_seq.wrapping_add(10_000),
+        ..m
+    };
+    assert_eq!(v2.find(&far_future), None);
+}
+
+#[test]
+fn dropped_meta_advances_gyro_held_time_and_stale_meta_does_not_spike() {
+    let mut v2 = V2::new(request(true));
+    turning(&mut v2, 90.0, 1_000 * MS);
+    let gain = [800.0, 400.0];
+    // Meta for frame 10 reflects gyro packet 200 (at 796 ms) held 4 ms -> reflection at 800 ms.
+    let m10 = FrameWarpV2Meta {
+        flags: meta_flags::GYRO_LOCKED,
+        frame: 10,
+        gyro_seq: 200,
+        gyro_held_us: 4_000,
+        gyro_gain: gain,
+        ..meta(10, 1.0)
+    };
+    v2.on_meta(m10, 1_000 * MS);
+    // Frame 12's meta was dropped (2 frames ahead at 60 fps = 33.334 ms): reflection advances
+    // from 800 ms to ~833.334 ms, leaving ~166.666 ms of turn instead of 200 ms.
+    let extrapolated = v2.gyro_shift_fading(12, 1_000 * MS, 16_667, false);
+    let expected = gain[0] * 90.0 * RADIANS_PER_DEGREE * (1.0 - 0.833_334);
+    assert!(
+        (extrapolated[0] - expected).abs() < expected * 0.02,
+        "dropped meta must advance gyro_held_us: {extrapolated:?} vs {expected}"
+    );
+    // Frame 30 is way past MAX_META_AGE (4): stale meta 10 must NOT produce a 400 ms gyro slam.
+    assert_eq!(
+        v2.gyro_shift_fading(30, 1_000 * MS, 16_667, false),
+        [0.0; 2]
+    );
+}
+
+#[test]
+fn late_meta_does_not_clobber_active_slot_and_confidence_updates_while_learning() {
+    let mut p = Predictor::new(None);
+    p.set_request(request(false));
+    // While unlocked (learning), host sends 0% confidence metas (e.g. pause menu / cursor).
+    for i in 1..=20u32 {
+        p.on_meta(meta(i, 0.0), u64::from(i) * 16 * MS);
+    }
+    assert!(
+        p.status(320 * MS).v2.confidence < 0.05,
+        "confidence envelope must track host metas while learning: {:?}",
+        p.status(320 * MS).v2
+    );
+    // Model locks while still gated: first warp frame must NOT flash 100% confidence!
+    p.on_model(mouse_model());
+    p.note_mouse(100, 0, 320 * MS);
+    p.on_tags(
+        &Tags {
+            model_generation: 1,
+            tags: vec![Tag {
+                frame: 20,
+                mouse_x: 0,
+                ..Tag::default()
+            }],
+        },
+        320 * MS,
+    );
+    p.warp(20, 320 * MS);
+    let first = p.warp(20, 500 * MS);
+    assert!(
+        first.pixels[0].abs() < 1.0,
+        "locking while gated must not flash full warp: {first:?}"
+    );
+
+    // Late UDP meta from 64 frames earlier (same ring slot) must not clobber current meta.
+    let mut v2 = V2::new(request(false));
+    v2.on_meta(
+        FrameWarpV2Meta {
+            frame: 100,
+            edge_fade_strength: 120,
+            hud_guard: 5,
+            ..meta(100, 1.0)
+        },
+        100 * MS,
+    );
+    v2.on_meta(
+        FrameWarpV2Meta {
+            frame: 36,
+            edge_fade_strength: 10,
+            hud_guard: 1,
+            ..meta(36, 0.0)
+        },
+        101 * MS,
+    );
+    assert_eq!(v2.row(100)[1], 5.0);
+}

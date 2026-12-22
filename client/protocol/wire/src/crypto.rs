@@ -7,10 +7,11 @@ use aes::{
     },
 };
 use aes_gcm::{
-    Aes128Gcm, AesGcm, Nonce,
+    AesGcm, Nonce,
     aead::{AeadInPlace, KeyInit, consts::U16},
 };
 use anyhow::{Result, bail};
+use ring::aead::{AES_128_GCM, Aad, LessSafeKey, Nonce as RingNonce, Tag as RingTag, UnboundKey};
 use subtle::ConstantTimeEq;
 
 pub const KEY_BYTES: usize = 16;
@@ -97,7 +98,7 @@ pub fn gcm_seal_in_place(key: &[u8; 16], nonce: &[u8], data: &mut [u8]) -> Resul
 /// An AES-128-GCM key for one nonce size, expanded once for every message
 /// sealed or opened with it.
 pub enum GcmKey {
-    Nonce12(Aes128Gcm),
+    Nonce12(LessSafeKey),
     Nonce16(AesGcm<Aes128, U16>),
 }
 
@@ -115,22 +116,32 @@ impl GcmKey {
         if long {
             Self::Nonce16(AesGcm::new(key.into()))
         } else {
-            Self::Nonce12(Aes128Gcm::new(key.into()))
+            let unbound = UnboundKey::new(&AES_128_GCM, key).expect("16-byte AES-128 key");
+            Self::Nonce12(LessSafeKey::new(unbound))
         }
     }
 
     pub fn seal_in_place(&self, nonce: &[u8], data: &mut [u8]) -> Result<[u8; 16]> {
-        let tag = match (self, nonce.len()) {
+        match (self, nonce.len()) {
             (Self::Nonce12(gcm), 12) => {
-                gcm.encrypt_in_place_detached(Nonce::from_slice(nonce), &[], data)
+                let iv: [u8; 12] = nonce.try_into().expect("12-byte nonce");
+                let tag = gcm
+                    .seal_in_place_separate_tag(
+                        RingNonce::assume_unique_for_key(iv),
+                        Aad::empty(),
+                        data,
+                    )
+                    .map_err(|_| anyhow::anyhow!("AES-GCM encryption failed"))?;
+                Ok(tag.as_ref().try_into().expect("16-byte GCM tag"))
             }
             (Self::Nonce16(gcm), 16) => {
-                gcm.encrypt_in_place_detached(Nonce::<U16>::from_slice(nonce), &[], data)
+                let tag = gcm
+                    .encrypt_in_place_detached(Nonce::<U16>::from_slice(nonce), &[], data)
+                    .map_err(|_| anyhow::anyhow!("AES-GCM encryption failed"))?;
+                Ok(tag.into())
             }
             _ => bail!("unsupported AES-GCM nonce size"),
         }
-        .map_err(|_| anyhow::anyhow!("AES-GCM encryption failed"))?;
-        Ok(tag.into())
     }
 
     pub fn open(&self, nonce: &[u8], tag: &[u8], data: &[u8]) -> Result<Vec<u8>> {
@@ -153,20 +164,33 @@ impl GcmKey {
         }
         out.clear();
         out.extend_from_slice(data);
-        let tag = aes_gcm::Tag::from_slice(tag);
-        let decrypted = match (self, nonce.len()) {
+        let ok = match (self, nonce.len()) {
             (Self::Nonce12(gcm), 12) => {
-                gcm.decrypt_in_place_detached(Nonce::from_slice(nonce), &[], out, tag)
+                let iv: [u8; 12] = nonce.try_into().expect("12-byte nonce");
+                let tag_arr: [u8; 16] = tag.try_into().expect("16-byte tag");
+                gcm.open_in_place_separate_tag(
+                    RingNonce::assume_unique_for_key(iv),
+                    Aad::empty(),
+                    RingTag::from(tag_arr),
+                    out,
+                    0..,
+                )
+                .is_ok()
             }
-            (Self::Nonce16(gcm), 16) => {
-                gcm.decrypt_in_place_detached(Nonce::<U16>::from_slice(nonce), &[], out, tag)
-            }
+            (Self::Nonce16(gcm), 16) => gcm
+                .decrypt_in_place_detached(
+                    Nonce::<U16>::from_slice(nonce),
+                    &[],
+                    out,
+                    aes_gcm::Tag::from_slice(tag),
+                )
+                .is_ok(),
             _ => {
                 out.clear();
                 bail!("unsupported AES-GCM nonce size");
             }
         };
-        if decrypted.is_err() {
+        if !ok {
             out.clear();
             bail!("authentication failed");
         }

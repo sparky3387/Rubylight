@@ -6,6 +6,7 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
+import android.app.Application;
 import android.content.DialogInterface;
 import android.widget.Button;
 
@@ -18,6 +19,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
 import org.robolectric.shadows.ShadowLooper;
 import org.robolectric.util.ReflectionHelpers;
 
@@ -29,6 +31,7 @@ import java.util.concurrent.atomic.AtomicLong;
 
 /** Focus and accidental-input protection on guest join prompts. */
 @RunWith(RobolectricTestRunner.class)
+@Config(sdk = 29, application = Application.class)
 public class StreamGuestsPromptTest {
     @Test
     public void promptFocusesDenyFirstAndIgnoresClicksDuringInitialSecond() throws Exception {

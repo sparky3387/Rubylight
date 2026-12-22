@@ -29,11 +29,17 @@ const DPAD_LEFT: u32 = 0x0004;
 const DPAD_RIGHT: u32 = 0x0008;
 const BUTTON_A: u32 = 0x1000;
 const BUTTON_B: u32 = 0x2000;
+const BUTTON_L1: u32 = 0x0100;
+const BUTTON_R1: u32 = 0x0200;
 const MOUSE_RIGHT: u8 = 3;
 const VK_BACK: u16 = 0x08;
 const VK_RETURN: u16 = 0x0d;
 const VK_ESCAPE: u16 = 0x1b;
 const VK_SPACE: u16 = 0x20;
+const VK_PRIOR: u16 = 0x21;
+const VK_NEXT: u16 = 0x22;
+const VK_END: u16 = 0x23;
+const VK_HOME: u16 = 0x24;
 const VK_LEFT: u16 = 0x25;
 const VK_UP: u16 = 0x26;
 const VK_RIGHT: u16 = 0x27;
@@ -50,6 +56,8 @@ pub struct Outcome {
     /// A chord asked to open the menu and this session refused, with the
     /// reason: log it. Reported once per filter.
     pub refused: Option<String>,
+    /// This open is the filter's first: the caller can flash its hint.
+    pub first_open: bool,
 }
 
 /// Touch contacts by Moonlight id; at most 16 are followed.
@@ -175,6 +183,8 @@ pub struct Filter {
     /// Accumulated vertical scroll toward one 120-unit menu detent.
     scroll_y: i32,
     repeat: Option<(u16, Nav, Instant)>,
+    /// Enter/Space is held: its auto-repeats are not new Accepts.
+    accept_held: bool,
     refused_reported: bool,
     /// The pads the game knows: the `active` mask of the last controller
     /// event passed on.
@@ -201,6 +211,7 @@ impl Filter {
             nav_pads: [NavPad::default(); 16],
             scroll_y: 0,
             repeat: None,
+            accept_held: false,
             refused_reported: false,
             active: 0,
         }
@@ -245,7 +256,9 @@ impl Filter {
         let mut kept = 0;
         for at in 0..events.len() {
             if self.event(now, &mut events[at], &mut pointer, &mut out) {
-                events.swap(kept, at);
+                if kept != at {
+                    events.swap(kept, at);
+                }
                 kept += 1;
             }
         }
@@ -268,7 +281,9 @@ impl Filter {
     }
     fn opened(&mut self, out: &mut Outcome) {
         self.open = true;
+        out.first_open = self.seen_opens == 0;
         self.seen_opens = self.shared.opens();
+        self.accept_held = false;
         out.release_game = true;
         out.nav.push(Nav::Opened);
         // The game is released: nothing from before needs masking any more,
@@ -297,6 +312,7 @@ impl Filter {
         self.menu_cursor = None;
         self.scroll_y = 0;
         self.repeat = None;
+        self.accept_held = false;
     }
     fn request_open(&mut self, out: &mut Outcome) -> bool {
         match self.shared.open() {
@@ -349,6 +365,27 @@ impl Filter {
             ));
         }
     }
+    fn clear_disconnected_pads(&mut self, removed: u16, now: Instant) {
+        if removed == 0 {
+            return;
+        }
+        for slot in 0..16u16 {
+            if removed & (1 << slot) == 0 {
+                continue;
+            }
+            let idx = usize::from(slot);
+            self.held.pads[idx] = 0;
+            self.pads.update(slot, 0, now);
+            self.nav_pads[idx] = NavPad::default();
+            self.masked.pads[idx] = 0;
+            if self.repeat.is_some_and(|(pad, ..)| pad == slot) {
+                self.repeat = None;
+            }
+        }
+        if self.masking && self.masked.is_empty() {
+            self.masking = false;
+        }
+    }
     /// Whether `event` goes on to the game.
     fn event(
         &mut self,
@@ -359,18 +396,31 @@ impl Filter {
     ) -> bool {
         // A key the client already holds is an auto-repeat: only the first
         // key-down of the keyboard chord opens or closes the menu.
-        let key_chord = self.open_with.key_chord.matches(event)
-            && !matches!(*event, Input::Keyboard { key, .. } if self.held.has_key(key));
-        self.held.observe(event);
-        if let Input::Controller { id, buttons, .. } = *event
-            && (self.open || self.open_with.controller)
-        {
-            self.pads.update(id, buttons, now);
+        let key_chord = matches!(*event, Input::Keyboard { key, down: true, .. }
+            if (self.open || self.open_with.keyboard)
+                && !self.held.has_key(key)
+                && self.open_with.key_chord.matches(event));
+        let pad_disconnected = if let Input::Controller { id, active, .. } = *event {
+            let removed = self.active & !active;
+            self.clear_disconnected_pads(removed, now);
+            id < 16 && (removed & (1 << id)) != 0
+        } else {
+            false
+        };
+        if !pad_disconnected {
+            self.held.observe(event);
+            if let Input::Controller { id, buttons, .. } = *event
+                && (self.open || self.open_with.controller)
+            {
+                self.pads.update(id, buttons, now);
+            }
         }
         self.corner
             .observe(event, now, !self.open && self.open_with.touch, pointer);
         if self.open {
-            self.navigate(now, event, key_chord, pointer, out);
+            if !pad_disconnected {
+                self.navigate(now, event, key_chord, pointer, out);
+            }
             return match event {
                 // A pad joined or left: the game sees the new set at once, at
                 // rest. Consumed, a pad unplugged while the menu is open
@@ -421,6 +471,13 @@ impl Filter {
                 ..
             } => self.pad_nav(id, buttons, sticks, now, out),
             Input::Keyboard {
+                key: VK_RETURN | VK_SPACE,
+                down: false,
+                ..
+            } => {
+                self.accept_held = false;
+            }
+            Input::Keyboard {
                 key, down: true, ..
             } => {
                 // A repeat of the chord's key does nothing, not Back.
@@ -435,7 +492,19 @@ impl Filter {
                     VK_DOWN => Nav::Down,
                     VK_LEFT => Nav::Left,
                     VK_RIGHT => Nav::Right,
-                    VK_RETURN | VK_SPACE => Nav::Accept,
+                    VK_PRIOR => Nav::PageUp,
+                    VK_NEXT => Nav::PageDown,
+                    VK_HOME => Nav::Home,
+                    VK_END => Nav::End,
+                    VK_RETURN | VK_SPACE => {
+                        // Auto-repeat of a held Accept is not a new press,
+                        // like the chord key's repeats.
+                        if self.accept_held {
+                            return;
+                        }
+                        self.accept_held = true;
+                        Nav::Accept
+                    }
                     VK_ESCAPE | VK_BACK => Nav::Back,
                     _ => return,
                 };
@@ -447,10 +516,15 @@ impl Filter {
                 width,
                 height,
             } => {
-                self.menu_cursor = Some((
+                let cursor = (
                     (f32::from(x) / f32::from(width.max(1))).clamp(0.0, 1.0),
                     (f32::from(y) / f32::from(height.max(1))).clamp(0.0, 1.0),
-                ));
+                );
+                self.menu_cursor = Some(cursor);
+                out.nav.push(Nav::Hover {
+                    x: cursor.0,
+                    y: cursor.1,
+                });
             }
             Input::Relative { x, y } => {
                 let (cx, cy) = self
@@ -461,6 +535,7 @@ impl Filter {
                 let nx = (cx + f32::from(x) / self.width as f32).clamp(0.0, 1.0);
                 let ny = (cy + f32::from(y) / self.height as f32).clamp(0.0, 1.0);
                 self.menu_cursor = Some((nx, ny));
+                out.nav.push(Nav::Hover { x: nx, y: ny });
             }
             Input::MouseButton {
                 button: MOUSE_LEFT,
@@ -523,13 +598,22 @@ impl Filter {
         let Some(pad) = self.nav_pads.get_mut(usize::from(id)) else {
             return;
         };
-        let pressed = buttons & !pad.buttons;
+        // Chord buttons are held to close the menu, never menu presses:
+        // paging on L1/R1 must not fire while their holder forms the chord
+        // (the tray wave's Page keys keep working when L1/R1 are not in it).
+        let pressed = buttons & !pad.buttons & !self.open_with.pad_chord.buttons();
         pad.buttons = buttons;
         if pressed & BUTTON_A != 0 {
             out.nav.push(Nav::Accept);
         }
         if pressed & BUTTON_B != 0 {
             out.nav.push(Nav::Back);
+        }
+        if pressed & BUTTON_L1 != 0 {
+            out.nav.push(Nav::PageUp);
+        }
+        if pressed & BUTTON_R1 != 0 {
+            out.nav.push(Nav::PageDown);
         }
         let (x, y) = (i32::from(sticks[0]), i32::from(sticks[1]));
         pad.stick = match pad.stick {

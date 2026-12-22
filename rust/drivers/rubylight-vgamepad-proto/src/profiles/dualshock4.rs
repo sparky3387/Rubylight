@@ -165,23 +165,29 @@ fn fill_pairing(buffer: &mut [u8], address: &[u8; 6]) {
     buffer[9] = 0x00;
 }
 
+pub const fn feature_report_len(id: u8) -> Option<usize> {
+    match id {
+        FEATURE_CALIBRATION_ID => Some(CALIBRATION.len()),
+        FEATURE_PAIRING_ID => Some(16),
+        FEATURE_CONTROL_ID => Some(17),
+        FEATURE_FIRMWARE_ID => Some(FIRMWARE.len()),
+        _ => None,
+    }
+}
+
 pub fn get_feature(id: u8, buffer: &mut [u8], state: &Ds4FeatureState) -> usize {
-    let length = match id {
-        FEATURE_CALIBRATION_ID => CALIBRATION.len(),
-        FEATURE_PAIRING_ID => 16,
-        FEATURE_CONTROL_ID => 17,
-        FEATURE_FIRMWARE_ID => FIRMWARE.len(),
-        _ => return 0,
+    let Some(length) = feature_report_len(id) else {
+        return 0;
     };
     if buffer.len() < length {
         return 0;
     }
-    buffer.fill(0);
+    buffer[..length].fill(0);
     buffer[0] = id;
     match id {
         FEATURE_CALIBRATION_ID => buffer[..length].copy_from_slice(&CALIBRATION),
         FEATURE_FIRMWARE_ID => buffer[..length].copy_from_slice(&FIRMWARE),
-        FEATURE_PAIRING_ID => fill_pairing(buffer, &state.address),
+        FEATURE_PAIRING_ID => fill_pairing(&mut buffer[..length], &state.address),
         FEATURE_CONTROL_ID => {
             buffer[1] = if state.sensors_enabled { 0x02 } else { 0 };
         }
@@ -541,9 +547,15 @@ mod tests {
             assert_eq!(get_feature(report, &mut buf[..length], &features), length);
             assert_eq!(buf[length], 0xCD);
 
+            buf.fill(0xCD);
             assert_eq!(get_feature(report, &mut buf, &features), length);
             assert_eq!(buf[0], report);
-            assert!(buf[length..].iter().all(|&b| b == 0));
+            assert!(buf[length..].iter().all(|&b| b == 0xCD));
+
+            let mut oversized = [0xA5u8; 128];
+            assert_eq!(get_feature(report, &mut oversized, &features), length);
+            assert_eq!(oversized[0], report);
+            assert!(oversized[length..].iter().all(|&b| b == 0xA5));
         }
 
         get_feature(0xA3, &mut buf, &features);

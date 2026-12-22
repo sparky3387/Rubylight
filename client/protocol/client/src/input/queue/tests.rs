@@ -400,6 +400,25 @@ fn a_failed_wheel_send_does_not_scroll_twice_on_the_next_turn() {
     assert_eq!(sent, 240, "two notches were turned, two clicks go out");
 }
 
+#[test]
+fn a_failed_mouse_move_does_not_leak_delta_into_the_next_move() {
+    let mut q = queue(&gfe());
+    for i in 0..MAX_QUEUED {
+        q.send_mouse_button(1, i % 2 == 0).unwrap();
+    }
+    assert_eq!(q.send_mouse_move(15, -9), Err(InputError::QueueFull));
+    let mut out = Vec::new();
+    q.drain(Instant::now(), false, &mut out);
+    out.clear();
+    q.send_mouse_move(3, 4).unwrap();
+    q.drain(Instant::now(), false, &mut out);
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        decode(&out[0].data).unwrap(),
+        Input::Relative { x: 3, y: 4 }
+    );
+}
+
 // The vertical axis goes first: a host that refuses horizontal scroll (GFE) must not cost the
 // turn's scroll.
 #[test]
@@ -478,22 +497,19 @@ fn pending_text_does_not_block_unrelated_channels_while_preserving_keyboard_orde
     let mut q = queue(&sunshine());
     let t0 = Instant::now();
     q.send_text("hi").unwrap();
-    q.send_mouse_button(1, true).unwrap();
     q.send_controller(0, 1, button::A, 0, 0, (0, 0), (0, 0)).unwrap();
+    q.send_mouse_button(1, true).unwrap();
     q.send_keyboard(0x41, true, 0, 0).unwrap();
     q.send_mouse_button(1, false).unwrap();
 
-    // Mouse press and controller before the keyboard event bypass the waiting text;
-    // the keyboard event and the click queued behind it wait for text to settle.
+    // Unrelated controller input bypasses waiting text; mouse clicks and keyboard events
+    // wait behind settling text so a click cannot overtake typed characters and change focus.
     let mut out = Vec::new();
     assert_eq!(q.poll(t0, false, &mut out), Some(t0 + TEXT_SETTLE));
     let first: Vec<Input> = out.iter().map(|p| decode(&p.data).unwrap()).collect();
     assert!(matches!(
         first.as_slice(),
-        [
-            Input::MouseButton { button: 1, down: true },
-            Input::Controller { buttons: button::A, .. },
-        ]
+        [Input::Controller { buttons: button::A, .. }]
     ), "{first:?}");
 
     let rest = take(&mut q, t0 + TEXT_SETTLE);
@@ -502,6 +518,10 @@ fn pending_text_does_not_block_unrelated_channels_while_preserving_keyboard_orde
         [
             Input::Text("h".into()),
             Input::Text("i".into()),
+            Input::MouseButton {
+                button: 1,
+                down: true,
+            },
             Input::Keyboard {
                 key: 0x41,
                 modifiers: 0,
@@ -525,7 +545,7 @@ fn consecutive_text_streams_without_rewaiting_settle() {
     assert_eq!(q.poll(t0, false, &mut out), Some(t0 + TEXT_SETTLE));
     assert_eq!(take(&mut q, t0 + TEXT_SETTLE), [Input::Text("a".into())]);
 
-    // Back-to-back text events within the settle window emit immediately without another 50 ms wait.
+    // Back-to-back text events within the settle window emit immediately without another settle wait.
     q.send_text("b").unwrap();
     assert_eq!(
         take(&mut q, t0 + TEXT_SETTLE + Duration::from_millis(5)),

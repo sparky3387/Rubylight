@@ -194,6 +194,15 @@ pub fn speed_of_megabits(megabits: &str) -> Option<u32> {
     }
 }
 
+/// Parses Linux sysfs `bConfigurationValue`: an empty file means the device is unconfigured (`0`).
+pub fn parse_sysfs_configuration(text: &str) -> Option<u8> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Some(0);
+    }
+    trimmed.parse().ok()
+}
+
 /// True when an endpoint is larger than full speed allows: bulk or interrupt over 64 bytes,
 /// isochronous over 1023, or more than one transaction a microframe.
 fn has_high_speed_endpoint(raw: &[u8]) -> bool {

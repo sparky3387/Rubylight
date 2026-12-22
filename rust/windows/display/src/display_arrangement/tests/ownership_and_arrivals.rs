@@ -52,7 +52,7 @@ fn a_lease_that_ends_beside_others_drops_what_remains_of_it_without_its_lock() {
     let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let lease = Lease {
         arrangement: Arrangement::Exclusive,
-        target: Mutex::new("a".to_owned()),
+        target: Arc::new(Mutex::new("a".to_owned())),
         repair_failure: None,
         remains: Mutex::default(),
         after_cut: false,
@@ -138,6 +138,32 @@ fn saves_with_mutated(state: &mut State, leaving: Option<&str>, mutated: bool) -
     saved.get()
 }
 #[test]
+fn a_device_failure_stops_live_saves_but_keeps_the_restoration_entry() {
+    let mut state = saving_state("a");
+    assert!(saves(&mut state, None));
+    let desired = vec![node("a", true, true), node("physical", false, false)];
+    settle_layout(&mut state, desired, None, &[], true, || {
+        Err(std::io::Error::from_raw_os_error(31).into())
+    });
+    assert!(applied_primary_for(&state.applied, "a"));
+    // The monitor came back. A live reapply must not repeat the failed save.
+    for _ in 0..7 {
+        assert!(!saves(&mut state, None));
+    }
+    assert!(release_owner(&mut state, "a").saved);
+    assert!(saves(&mut saving_state("a"), None));
+}
+
+#[test]
+fn a_refused_save_on_the_secure_desktop_remains_retryable() {
+    let mut state = saving_state("a");
+    settle_layout(&mut state, Vec::new(), None, &[], true, || {
+        Err(std::io::Error::from_raw_os_error(5).into())
+    });
+    assert!(saves(&mut state, None));
+}
+
+#[test]
 fn noop_layout_skips_save_current_and_detects_active_or_position_changes() {
     let mut state = saving_state("a");
     assert!(
@@ -166,6 +192,55 @@ fn noop_layout_skips_save_current_and_detects_active_or_position_changes() {
         &[cur_a.clone(), moved_b]
     ));
     assert!(!layout_matches_current(&[cur_a.clone(), cur_b], &[cur_a]));
+}
+
+#[test]
+fn reconcile_committed_positions_accepts_disjoint_windows_snap_and_rejects_overlap() {
+    let mut phys = node("phys", true, true);
+    phys.desired_position = Position { x: 0, y: 0 };
+    phys.mode.width = 2560;
+    phys.mode.height = 1440;
+
+    let mut iso_desired = node("iso", true, false);
+    iso_desired.desired_position = Position { x: 64000, y: 64000 };
+    iso_desired.mode.width = 1280;
+    iso_desired.mode.height = 720;
+
+    // Windows SetDisplayConfig snaps (64000, 64000) to a disjoint adjacent/corner rect.
+    let mut iso_snapped = iso_desired.clone();
+    iso_snapped.desired_position = Position { x: 2560, y: 0 };
+
+    let mut desired = vec![phys.clone(), iso_desired.clone()];
+    let committed = vec![phys.clone(), iso_snapped.clone()];
+    let targets = vec!["iso".to_owned()];
+    assert!(reconcile_committed_positions(
+        &mut desired,
+        &committed,
+        &targets
+    ));
+    assert!(layout_matches_current(&committed, &desired));
+    assert_eq!(desired[1].desired_position, Position { x: 2560, y: 0 });
+
+    // Overlapping/cloned placement MUST fail closed and leave desired untouched.
+    let mut iso_overlap = iso_desired.clone();
+    iso_overlap.desired_position = Position { x: 0, y: 0 };
+    let mut desired_bad = vec![phys.clone(), iso_desired.clone()];
+    let committed_bad = vec![phys.clone(), iso_overlap];
+    assert!(!reconcile_committed_positions(
+        &mut desired_bad,
+        &committed_bad,
+        &targets
+    ));
+    assert!(!layout_matches_current(&committed_bad, &desired_bad));
+
+    // Stray active display MUST fail closed.
+    let stray = node("stray", true, false);
+    let mut desired_stray = vec![phys.clone(), iso_desired];
+    assert!(!reconcile_committed_positions(
+        &mut desired_stray,
+        &[phys, iso_snapped, stray],
+        &targets
+    ));
 }
 #[test]
 fn a_layout_without_a_display_on_its_way_out_is_not_saved_under_its_entry() {

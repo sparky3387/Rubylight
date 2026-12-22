@@ -8,8 +8,6 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-import android.app.Application;
-
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.jni.Json;
 import com.limelight.nvstream.jni.NightjarConsoleJni;
@@ -18,16 +16,11 @@ import org.junit.After;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.util.Arrays;
 import java.util.Collections;
 
 /** The library and capability fields past the first API version: each optional, unknown ones ignored. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NativeLibraryFieldsTest {
     private static final String BARE = "{\"install_id\":\"i1\",\"app_id\":5,\"title\":\"Portal\"}";
     private static final String FULL = "{\"install_id\":\"i2\",\"app_id\":6,\"title\":\"Hades\",\"game_id\":\"epic:h\","
@@ -49,7 +42,7 @@ public class NativeLibraryFieldsTest {
 
     private NativeApiClient client() {
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
-        return new NativeApiClient(transport, HostEndpoint.of(host, "unique", NativeApiFixtures.crypto()));
+        return new NativeApiClient(transport, NativeApiFixtures.endpoint(host, "unique", NativeApiFixtures.crypto()));
     }
 
     private ConsoleSnapshot.Source parseViaRepo(String gameJson) throws Exception {
@@ -58,7 +51,7 @@ public class NativeLibraryFieldsTest {
         transport.reply("pc", "session", ok(NativeApiFixtures.IDLE));
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
         ConsoleRepository repo = new ConsoleRepository(dir, transport,
-                c -> HostEndpoint.of(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
+                c -> NativeApiFixtures.endpoint(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
         return repo.refresh(Collections.singletonList(host)).host("pc").sources.get(0);
     }
 
@@ -79,7 +72,7 @@ public class NativeLibraryFieldsTest {
         transport.reply("pc", "session", ok(NativeApiFixtures.IDLE));
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
         ConsoleRepository repo = new ConsoleRepository(dir, transport,
-                c -> HostEndpoint.of(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
+                c -> NativeApiFixtures.endpoint(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
         repo.refresh(Collections.singletonList(host));
         ConsoleRepository.evictCacheForTests(dir);
         ConsoleSnapshot cached = repo.cached(Collections.singletonList(host));
@@ -143,7 +136,7 @@ public class NativeLibraryFieldsTest {
         transport.reply("pc", "session", ok(NativeApiFixtures.IDLE));
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
         ConsoleRepository repo = new ConsoleRepository(dir, transport,
-                c -> HostEndpoint.of(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
+                c -> NativeApiFixtures.endpoint(c, "unique", NativeApiFixtures.crypto()), c -> null, () -> 5000L, null);
         repo.refresh(Collections.singletonList(host));
         ConsoleRepository.evictCacheForTests(dir);
         ConsoleSnapshot.Host again = repo.cached(Collections.singletonList(host)).host("pc");

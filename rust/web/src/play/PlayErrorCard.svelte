@@ -22,9 +22,8 @@
     box-sizing: border-box;
     padding: 2em;
     border: 1px solid var(--media-line);
-    border-radius: var(--radius-xl);
+    border-radius: var(--radius-sm);
     background: var(--media-panel);
-    box-shadow: var(--media-edge), var(--media-shadow);
   }
   p {
     margin: 0;

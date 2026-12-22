@@ -4,7 +4,11 @@
 /// restrictions. macOS and iOS withhold Wi-Fi SSIDs unless Location Services permission (and on
 /// iOS, the Access Wi-Fi Information entitlement) is granted, so Wi-Fi networks there match
 /// `Kind::Wifi` ("Other Wi-Fi").
-pub const SSID_SUPPORTED: bool = !cfg!(any(target_os = "macos", target_os = "ios"));
+pub const SSID_SUPPORTED: bool = !cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "tvos"
+));
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {

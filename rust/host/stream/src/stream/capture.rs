@@ -41,6 +41,8 @@ impl<T> PublicationTrace<T> {
 
 struct State<T> {
     image: Option<Arc<T>>,
+    /// Whether `image` came from a cursor-only capture (`desktop_updated == false`).
+    cursor_only: bool,
     error: Option<String>,
     captured: Option<Instant>,
     cadence: butterpollo_media_policy::capture_policy::Freshness,
@@ -136,6 +138,8 @@ pub(super) struct Latest<T> {
     /// (see `Freshness::new_source_picture`), for the pipeline frame rates.
     captures: AtomicU64,
     pictures: AtomicU64,
+    #[cfg(test)]
+    notifications: AtomicU64,
 }
 impl<T> Latest<T> {
     pub(super) fn new() -> Self {
@@ -143,6 +147,7 @@ impl<T> Latest<T> {
         Self {
             state: Mutex::new(State {
                 image: None,
+                cursor_only: false,
                 error: None,
                 captured: None,
                 cadence: Default::default(),
@@ -156,6 +161,8 @@ impl<T> Latest<T> {
             recovering: AtomicBool::new(false),
             captures: AtomicU64::new(0),
             pictures: AtomicU64::new(0),
+            #[cfg(test)]
+            notifications: AtomicU64::new(0),
         }
     }
     /// This slot's identity and its running picture and capture counts, for
@@ -182,6 +189,8 @@ impl<T> Latest<T> {
         Ok(signal)
     }
     fn notify(&self) -> Result<()> {
+        #[cfg(test)]
+        self.notifications.fetch_add(1, Ordering::Relaxed);
         let mut waiters = self.changed.lock().unwrap();
         waiters.retain(|waiter| waiter.strong_count() > 0);
         for waiter in waiters.iter().filter_map(Weak::upgrade) {
@@ -194,6 +203,7 @@ impl<T> Latest<T> {
         state.check()?;
         state.generation = state.generation.wrapping_add(1);
         let image = state.image.take();
+        state.cursor_only = false;
         state.captured = None;
         state.cadence = Default::default();
         let result = self.notify();
@@ -245,6 +255,7 @@ impl<T> Latest<T> {
         }
         self.recovering.store(true, Ordering::Release);
         let image = state.image.take();
+        state.cursor_only = false;
         let result = self.notify();
         drop(state);
         drop(image);
@@ -270,10 +281,22 @@ impl<T> Latest<T> {
             tracing::info!("GPU recovery completed; encoded output resumed");
         }
     }
+    fn needs_release_locked(state: &State<T>, consumer: &Consumer) -> bool {
+        state.image.is_none() && consumer.released.load(Ordering::Acquire) != state.generation
+    }
     /// Call only after releasing every resource belonging to this capture.
+    #[cfg(test)]
     pub(super) fn needs_release(&self, consumer: &Consumer) -> bool {
         let state = self.state.lock().unwrap();
-        state.image.is_none() && consumer.released.load(Ordering::Acquire) != state.generation
+        Self::needs_release_locked(&state, consumer)
+    }
+    /// Checks recovery/error state and whether `consumer` must release this capture's
+    /// generation under one acquisition of the state lock. The error check runs first,
+    /// exactly as separate `check()` and `needs_release()` calls did.
+    pub(super) fn check_and_release_needed(&self, consumer: &Consumer) -> Result<bool> {
+        let state = self.state.lock().unwrap();
+        state.check()?;
+        Ok(Self::needs_release_locked(&state, consumer))
     }
     pub(super) fn release_generation(&self, consumer: &Consumer) {
         let state = self.state.lock().unwrap();
@@ -360,8 +383,28 @@ impl<T> Latest<T> {
             );
         }
         state.captured = Some(captured);
+        let cursor_only = !desktop_updated;
+        // A newer cursor-only update replacing an already-pending, unclaimed
+        // cursor-only slot refreshes that snapshot without another wakeup: the
+        // pending slot's own publication already signalled every waiting
+        // consumer, and a consumer that claimed it holds an `Arc` (strong count
+        // > 1) so its replacement notifies again. The newest snapshot is still
+        // installed and counted here (including position, visibility, shape and
+        // separation transitions); only the redundant wakeup is coalesced, and
+        // recovery/error paths never take this branch.
+        let coalesced = cursor_only
+            && state.cursor_only
+            && state
+                .image
+                .as_ref()
+                .is_some_and(|previous| Arc::strong_count(previous) == 1);
+        state.cursor_only = cursor_only;
         let previous = state.image.replace(image);
         drop(state);
+        if coalesced {
+            drop(previous);
+            return Ok(true);
+        }
         // Releasing an old GPU image can block inside the driver. Wake consumers of the
         // new image first, while both images still have their own resource ownership.
         let notified = self.notify();
@@ -387,28 +430,12 @@ impl<T> Latest<T> {
     pub(super) fn trace_source_id(&self) -> u64 {
         self.trace_source_id
     }
-    /// Whether `image` only extends the focus window's picture
-    /// (`Freshness::extends_picture`), read with the capture it belongs to:
-    /// `None` once a later capture replaced it.
-    pub(super) fn extends_capture(&self, image: &Arc<T>) -> Option<bool> {
-        let state = self.state.lock().unwrap();
-        state
-            .image
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, image))
-            .then(|| state.cadence.extends_picture())
-    }
-    /// The pacing fields the encode thread reads each frame, in one read of
-    /// the state: taking them through separate locks let a publication land
-    /// between two of them, and each lock was work on the encode thread's
-    /// every frame.
-    pub(super) fn pacing_snapshot(&self) -> PacingSnapshot {
-        let state = self.state.lock().unwrap();
+    fn snapshot_locked(state: &State<T>, origin: Instant) -> PacingSnapshot {
         PacingSnapshot {
             picture_start: state
                 .cadence
                 .picture_start()
-                .map(|nanos| self.origin + std::time::Duration::from_nanos(nanos)),
+                .map(|nanos| origin + std::time::Duration::from_nanos(nanos)),
             late_picture_interval: state
                 .cadence
                 .late_picture_interval()
@@ -432,6 +459,52 @@ impl<T> Latest<T> {
                 .map(std::time::Duration::from_nanos),
         }
     }
+    /// Whether `image` only extends the focus window's picture
+    /// (`Freshness::extends_picture`), read with the capture it belongs to:
+    /// `None` once a later capture replaced it.
+    #[cfg(test)]
+    pub(super) fn extends_capture(&self, image: &Arc<T>) -> Option<bool> {
+        let state = self.state.lock().unwrap();
+        state
+            .image
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, image))
+            .then(|| state.cadence.extends_picture())
+    }
+    /// Reads both [`Self::extends_capture`] for `image` and the cadence
+    /// [`PacingSnapshot`] under a single lock acquisition on the video loop.
+    #[cfg(test)]
+    pub(super) fn pacing_snapshot_for(&self, image: &Arc<T>) -> (Option<bool>, PacingSnapshot) {
+        let state = self.state.lock().unwrap();
+        let extends = state
+            .image
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, image))
+            .then(|| state.cadence.extends_picture());
+        let snapshot = Self::snapshot_locked(&state, self.origin);
+        (extends, snapshot)
+    }
+    /// Reads the current capture and its matching cadence [`PacingSnapshot`]
+    /// under a single lock acquisition so a publication between reading the
+    /// image and reading its snapshot can never pair an older image with a
+    /// newer capture's metadata.
+    pub(super) fn current_with_pacing(&self) -> Result<Option<(Arc<T>, PacingSnapshot)>> {
+        let state = self.state.lock().unwrap();
+        state.check()?;
+        Ok(state
+            .image
+            .clone()
+            .map(|image| (image, Self::snapshot_locked(&state, self.origin))))
+    }
+    /// The pacing fields the encode thread reads each frame, in one read of
+    /// the state: taking them through separate locks let a publication land
+    /// between two of them, and each lock was work on the encode thread's
+    /// every frame.
+    #[cfg(test)]
+    pub(super) fn pacing_snapshot(&self) -> PacingSnapshot {
+        let state = self.state.lock().unwrap();
+        Self::snapshot_locked(&state, self.origin)
+    }
     pub(super) fn fail(&self, error: String) -> Result<()> {
         let mut state = self.state.lock().unwrap();
         for consumer in self
@@ -450,6 +523,7 @@ impl<T> Latest<T> {
             }
         }
         let image = state.image.take();
+        state.cursor_only = false;
         state.error = Some(error);
         let result = self.notify();
         drop(state);
@@ -491,7 +565,19 @@ impl<T> Latest<T> {
         wake: &Consumer,
         deadline: Instant,
     ) -> Result<Option<Arc<T>>> {
-        self.wait_if(timer, wake, deadline, false, None, |state| {
+        self.wait_for_frame_or(timer, wake, deadline, None)
+    }
+    /// As [`Self::wait_for_frame`], with an extra signal (such as the encoder's
+    /// output event) also ending the wait: the caller can collect finished
+    /// encoder output and re-wait instead of holding it until the next frame.
+    pub(super) fn wait_for_frame_or(
+        &self,
+        timer: &Timer,
+        wake: &Consumer,
+        deadline: Instant,
+        extra: Option<&Signal>,
+    ) -> Result<Option<Arc<T>>> {
+        self.wait_if(timer, wake, deadline, false, extra, |state| {
             // A reset must release the encoder immediately, not wait another
             // frame period while the capture worker waits for its release.
             state.image.is_none() && wake.released.load(Ordering::Acquire) == state.generation
@@ -515,6 +601,16 @@ impl<T> Latest<T> {
                 .is_some_and(|current| Arc::ptr_eq(current, image))
         })
     }
+    /// Whether `image` is still the newest published capture, without cloning
+    /// its `Arc` (which could briefly extend GPU resource ownership).
+    pub(super) fn is_current(&self, image: &Arc<T>) -> Result<bool> {
+        let state = self.state.lock().unwrap();
+        state.check()?;
+        Ok(state
+            .image
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, image)))
+    }
     /// Wait for a frame claim with a high-resolution timer, remaining
     /// interruptible by capture and recovery for the entire wait.
     pub(super) fn wait_if_current_precise(
@@ -530,6 +626,182 @@ impl<T> Latest<T> {
                 .as_ref()
                 .is_some_and(|current| Arc::ptr_eq(current, image))
         })
+    }
+}
+
+#[cfg(test)]
+mod cursor_state_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn combined_check_and_release_needed_matches_separate_checks_and_keeps_errors_first()
+    -> Result<()> {
+        let latest = Latest::<u8>::new();
+        let consumer = latest.subscribe(Weak::new())?;
+        latest.publish_captured(Arc::new(1), Instant::now())?;
+        assert!(!latest.check_and_release_needed(&consumer)?);
+        assert!(!latest.needs_release(&consumer));
+
+        latest.begin_recovery()?;
+        assert!(latest.check_and_release_needed(&consumer)?);
+        assert!(latest.needs_release(&consumer));
+        latest.release_generation(&consumer);
+        assert!(!latest.check_and_release_needed(&consumer)?);
+        assert!(!latest.needs_release(&consumer));
+        assert!(latest.consumers_released());
+
+        // An error still fails the combined check before a pending release would be reported,
+        // exactly like `check()?` followed by `needs_release()`.
+        latest.begin_recovery()?;
+        assert!(latest.check_and_release_needed(&consumer)?);
+        latest.fail("capture stopped".into())?;
+        let error = latest
+            .check_and_release_needed(&consumer)
+            .expect_err("combined check must surface the capture error");
+        assert!(error.to_string().contains("capture stopped"));
+        Ok(())
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct CursorImage {
+        position: [i32; 2],
+        visible: bool,
+        shape: u32,
+    }
+
+    #[test]
+    fn coalesced_pending_cursor_refresh_preserves_newest_position_visibility_shape_and_wakeup()
+    -> Result<()> {
+        let latest = Latest::new();
+        let consumer = latest.subscribe(Weak::new())?;
+        latest.publish_capture(
+            Arc::new(CursorImage {
+                position: [0, 0],
+                visible: true,
+                shape: 0,
+            }),
+            Instant::now(),
+            None,
+            true,
+        )?;
+        let desktop_notifications = latest.notifications.load(Ordering::Relaxed);
+        assert_eq!(desktop_notifications, 1);
+
+        // The first cursor-only update replaces desktop pixels and notifies.
+        latest.publish_capture(
+            Arc::new(CursorImage {
+                position: [10, 20],
+                visible: true,
+                shape: 1,
+            }),
+            Instant::now(),
+            None,
+            false,
+        )?;
+        let pending_notifications = latest.notifications.load(Ordering::Relaxed);
+        assert_eq!(pending_notifications, desktop_notifications + 1);
+
+        // A burst of cursor-only updates overwrites the unclaimed pending slot. Each newest
+        // snapshot (position, visibility, shape) is installed without another wakeup.
+        latest.publish_capture(
+            Arc::new(CursorImage {
+                position: [30, 40],
+                visible: true,
+                shape: 2,
+            }),
+            Instant::now(),
+            None,
+            false,
+        )?;
+        latest.publish_capture(
+            Arc::new(CursorImage {
+                position: [30, 40],
+                visible: false,
+                shape: 2,
+            }),
+            Instant::now(),
+            None,
+            false,
+        )?;
+        latest.publish_capture(
+            Arc::new(CursorImage {
+                position: [50, 60],
+                visible: true,
+                shape: 3,
+            }),
+            Instant::now(),
+            None,
+            false,
+        )?;
+        assert_eq!(
+            latest.notifications.load(Ordering::Relaxed),
+            pending_notifications,
+            "coalesced pending cursor refreshes must not notify again"
+        );
+        let newest = latest.current()?.expect("newest cursor image");
+        assert_eq!(
+            *newest,
+            CursorImage {
+                position: [50, 60],
+                visible: true,
+                shape: 3,
+            }
+        );
+        let (_, _, captures) = latest.frame_counts();
+        assert_eq!(captures, 5, "every publication still counts as a capture");
+
+        // The wakeup from the first pending update remains set, so the consumer wakes and reads
+        // the newest snapshot rather than being stranded.
+        let timer = Timer::new()?;
+        assert!(timer.until_or_signal(Instant::now() + Duration::from_millis(50), &consumer)?);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_cursor_coalescing_stops_for_claimed_slots_and_desktop_or_recovery_transitions()
+    -> Result<()> {
+        let latest = Latest::new();
+        let _consumer = latest.subscribe(Weak::new())?;
+        let notified = || latest.notifications.load(Ordering::Relaxed);
+        let cursor = |position: [i32; 2], visible: bool, shape: u32| {
+            Arc::new(CursorImage {
+                position,
+                visible,
+                shape,
+            })
+        };
+
+        latest.publish_capture(cursor([0, 0], true, 0), Instant::now(), None, true)?;
+        let baseline = notified();
+        latest.publish_capture(cursor([1, 1], true, 1), Instant::now(), None, false)?;
+        assert_eq!(notified(), baseline + 1);
+
+        // A claimed pending image still has an owner, so replacing it must notify.
+        let claimed = latest.current()?.expect("claimed cursor image");
+        latest.publish_capture(cursor([2, 2], true, 1), Instant::now(), None, false)?;
+        assert_eq!(notified(), baseline + 2);
+        drop(claimed);
+
+        // The newest pending cursor-only image is unclaimed again and coalesces.
+        latest.publish_capture(cursor([3, 3], true, 2), Instant::now(), None, false)?;
+        assert_eq!(notified(), baseline + 2);
+
+        // Real desktop pixels update and clear the cursor-only pending state.
+        latest.publish_capture(cursor([3, 3], true, 2), Instant::now(), None, true)?;
+        assert_eq!(notified(), baseline + 3);
+        latest.publish_capture(cursor([4, 4], true, 3), Instant::now(), None, false)?;
+        assert_eq!(notified(), baseline + 4);
+
+        // Recovery always notifies and clears the pending state; the first cursor-only update
+        // after recovery notifies, then unclaimed cursor-only refreshes coalesce again.
+        latest.begin_recovery()?;
+        assert_eq!(notified(), baseline + 5);
+        latest.publish_capture(cursor([5, 5], true, 4), Instant::now(), None, false)?;
+        assert_eq!(notified(), baseline + 6);
+        latest.publish_capture(cursor([6, 6], true, 5), Instant::now(), None, false)?;
+        assert_eq!(notified(), baseline + 6);
+        Ok(())
     }
 }
 

@@ -16,4 +16,6 @@
     <!-- A dialog's capsule buttons: the ring and its gap lie inside the button. -->
     <dimen name="dialog_button_ring">2dp</dimen>
     <dimen name="dialog_button_gap">4dp</dimen>
+    <!-- Keep the More glyph 20dp from the tile corner inside a full-size target. -->
+    <dimen name="pc_more_inset">8dp</dimen>
 </resources>

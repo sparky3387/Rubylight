@@ -71,13 +71,18 @@ impl Still {
             };
             from..to
         };
+        let whole = motion.dx.hypot(motion.dy);
+        let most = STILL_TOTAL * 0.25;
+        let max_x = (w - 1) as f32;
+        let max_y = (h - 1) as f32;
         let mut changed = false;
         for row in 0..GRID {
+            let y_span = span(&y_edges, row, h);
             for column in 0..GRID {
+                let x_span = span(&x_edges, column, w);
                 // The cell's own shift while it goes with the picture's: a lens moves a corner
                 // up to half again as far as the median cell. A cell that is mostly HUD finds
                 // no shift, or the HUD's, which is none.
-                let whole = motion.dx.hypot(motion.dy);
                 let (dx, dy) = match motion.cells[row * GRID + column] {
                     Some(cell)
                         if (cell.dx - motion.dx).hypot(cell.dy - motion.dy)
@@ -87,52 +92,191 @@ impl Still {
                     }
                     _ => (motion.dx, motion.dy),
                 };
-                let moved = dx.hypot(dy) >= STILL_MIN_MOVE;
-                for y in span(&y_edges, row, h) {
-                    for x in span(&x_edges, column, w) {
-                        let at = y * w + x;
+                let moved = dx.is_finite() && dy.is_finite() && dx.hypot(dy) >= STILL_MIN_MOVE;
+                if !moved {
+                    for y in y_span.clone() {
+                        let base = y * w;
+                        for x in x_span.clone() {
+                            let at = base + x;
+                            let (was, should) = &mut self.pixels[at];
+                            let stood = should.abs() >= STILL_TOTAL;
+                            if was.abs_diff(cur.luma[at]) > STILL_CHANGE {
+                                (*was, *should) = (cur.luma[at], 0.0);
+                                if stood {
+                                    changed = true;
+                                    self.flip_stood(x, y, w, h, false);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // Hoist constant cell shift decomposition and bilinear weights outside the pixel loop.
+                let mut ix = (-dx).floor() as isize;
+                let mut fx = (-dx) - ix as f32;
+                if fx >= 1.0 {
+                    ix += 1;
+                    fx = 0.0;
+                }
+                let mut iy = (-dy).floor() as isize;
+                let mut fy = (-dy) - iy as f32;
+                if fy >= 1.0 {
+                    iy += 1;
+                    fy = 0.0;
+                }
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+
+                // Compute exact [x_lo..x_hi) where `0 <= x - dx <= w - 1` and `x + ix < w - 1`
+                // so `x0 + 1 < w` holds unconditionally in the hot interior loop.
+                let x_lo = (dx.ceil().max(0.0) as usize).clamp(x_span.start, x_span.end);
+                let x_lo = if x_lo < x_span.end && (x_lo as isize + ix) < 0 {
+                    ((-ix) as usize).clamp(x_lo, x_span.end)
+                } else {
+                    x_lo
+                };
+                let x_in_bounds_end = if max_x + dx < 0.0 {
+                    x_lo
+                } else {
+                    (((max_x + dx).floor() as usize).saturating_add(1)).clamp(x_lo, x_span.end)
+                };
+                let x_fast_end = {
+                    let max_x0 = (w - 1) as isize - 1 - ix;
+                    if max_x0 < 0 {
+                        x_lo
+                    } else {
+                        ((max_x0 as usize).saturating_add(1)).clamp(x_lo, x_in_bounds_end)
+                    }
+                };
+
+                let y_lo = (dy.ceil().max(0.0) as usize).clamp(y_span.start, y_span.end);
+                let y_lo = if y_lo < y_span.end && (y_lo as isize + iy) < 0 {
+                    ((-iy) as usize).clamp(y_lo, y_span.end)
+                } else {
+                    y_lo
+                };
+                let y_in_bounds_end = if max_y + dy < 0.0 {
+                    y_lo
+                } else {
+                    (((max_y + dy).floor() as usize).saturating_add(1)).clamp(y_lo, y_span.end)
+                };
+
+                for y in y_span.clone() {
+                    let base = y * w;
+                    let cur_row = &cur.luma[base..base + w];
+                    if y < y_lo || y >= y_in_bounds_end {
+                        for x in x_span.clone() {
+                            let at = base + x;
+                            let (was, should) = &mut self.pixels[at];
+                            let stood = should.abs() >= STILL_TOTAL;
+                            if was.abs_diff(cur_row[x]) > STILL_CHANGE {
+                                (*was, *should) = (cur_row[x], 0.0);
+                                if stood {
+                                    changed = true;
+                                    self.flip_stood(x, y, w, h, false);
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    let y0 = (y as isize + iy) as usize;
+                    let y1 = (y0 + 1).min(h - 1);
+                    let prev_row = &prev.luma[base..base + w];
+                    let src_row0 = &prev.luma[y0 * w..(y0 + 1) * w];
+                    let src_row1 = &prev.luma[y1 * w..(y1 + 1) * w];
+
+                    // Left out-of-bounds strip (no sampling).
+                    for (x, &cur_v) in cur_row.iter().enumerate().take(x_lo).skip(x_span.start) {
+                        let at = base + x;
                         let (was, should) = &mut self.pixels[at];
                         let stood = should.abs() >= STILL_TOTAL;
-                        if was.abs_diff(cur.luma[at]) > STILL_CHANGE {
-                            (*was, *should) = (cur.luma[at], 0.0);
-                        } else if moved
-                            && let Some(brought) = sample(prev, x as f32 - dx, y as f32 - dy)
-                        {
-                            let step = brought - f32::from(prev.luma[at]);
+                        if was.abs_diff(cur_v) > STILL_CHANGE {
+                            (*was, *should) = (cur_v, 0.0);
+                            if stood {
+                                changed = true;
+                                self.flip_stood(x, y, w, h, false);
+                            }
+                        }
+                    }
+
+                    // Hot interior strip: hoisted weights, zero per-pixel bounds clamping.
+                    for x in x_lo..x_fast_end {
+                        let at = base + x;
+                        let cur_v = cur_row[x];
+                        let (was, should) = &mut self.pixels[at];
+                        let stood = should.abs() >= STILL_TOTAL;
+                        if was.abs_diff(cur_v) > STILL_CHANGE {
+                            (*was, *should) = (cur_v, 0.0);
+                        } else {
+                            let x0 = (x as isize + ix) as usize;
+                            let brought = f32::from(src_row0[x0]) * w00
+                                + f32::from(src_row0[x0 + 1]) * w10
+                                + f32::from(src_row1[x0]) * w01
+                                + f32::from(src_row1[x0 + 1]) * w11;
+                            let step = brought - f32::from(prev_row[x]);
                             if step.abs() >= STILL_STEP {
-                                let most = STILL_TOTAL * 0.25;
                                 *should += step.clamp(-most, most);
                             }
                         }
                         let now_stood = should.abs() >= STILL_TOTAL;
                         if stood != now_stood {
                             changed = true;
-                            if now_stood {
-                                self.marked += 1;
-                            } else {
-                                self.marked -= 1;
+                            self.flip_stood(x, y, w, h, now_stood);
+                        }
+                    }
+
+                    // At-most-1 right-edge pixel where `x0 == w - 1` + remaining out-of-bounds strip.
+                    for x in x_fast_end..x_span.end {
+                        let at = base + x;
+                        let cur_v = cur_row[x];
+                        let (was, should) = &mut self.pixels[at];
+                        let stood = should.abs() >= STILL_TOTAL;
+                        if was.abs_diff(cur_v) > STILL_CHANGE {
+                            (*was, *should) = (cur_v, 0.0);
+                        } else if let Some(brought) = sample(prev, x as f32 - dx, y as f32 - dy) {
+                            let step = brought - f32::from(prev_row[x]);
+                            if step.abs() >= STILL_STEP {
+                                *should += step.clamp(-most, most);
                             }
-                            let x_start = x.saturating_sub(1);
-                            let x_end = (x + 1).min(w - 1);
-                            for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-                                let base = ny * w;
-                                for nx in x_start..=x_end {
-                                    let idx = base + nx;
-                                    if now_stood {
-                                        self.counts[idx] += 1;
-                                        self.mask[idx] = true;
-                                    } else {
-                                        self.counts[idx] -= 1;
-                                        self.mask[idx] = self.counts[idx] > 0;
-                                    }
-                                }
-                            }
+                        }
+                        let now_stood = should.abs() >= STILL_TOTAL;
+                        if stood != now_stood {
+                            changed = true;
+                            self.flip_stood(x, y, w, h, now_stood);
                         }
                     }
                 }
             }
         }
         changed
+    }
+
+    #[cold]
+    fn flip_stood(&mut self, x: usize, y: usize, w: usize, h: usize, now_stood: bool) {
+        if now_stood {
+            self.marked += 1;
+        } else {
+            self.marked -= 1;
+        }
+        let x_start = x.saturating_sub(1);
+        let x_end = (x + 1).min(w - 1);
+        for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
+            let base = ny * w;
+            for nx in x_start..=x_end {
+                let idx = base + nx;
+                if now_stood {
+                    self.counts[idx] += 1;
+                    self.mask[idx] = true;
+                } else {
+                    self.counts[idx] -= 1;
+                    self.mask[idx] = self.counts[idx] > 0;
+                }
+            }
+        }
     }
 
     /// Per thumbnail pixel, row by row, whether it stands still; `None` while none does.

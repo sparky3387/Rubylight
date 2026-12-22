@@ -37,16 +37,20 @@ mod unix;
 // Unix (Linux and macOS): re-export platform GpuDecoder, probe, and Vulkan diagnostics.
 #[cfg(unix)]
 pub use unix::*;
+#[cfg(pyrowave_metal)]
+pub mod metal;
 #[cfg(target_os = "macos")]
 pub mod own_vulkan;
 // Unix (Linux and macOS) plus tests on every platform so the deadline logic is tested on every host.
 #[cfg(any(unix, test))]
 mod watchdog;
+
+pub mod priority;
+pub mod queue;
+
 // Unix (Linux and macOS) plus tests and test-support so renderer device sharing is tested on every host.
 #[cfg(any(unix, test, feature = "test-support"))]
 pub mod zero_copy;
-pub mod priority;
-pub mod queue;
 
 #[cfg(test)]
 pub(crate) mod tests;
@@ -55,7 +59,7 @@ pub(crate) mod tests;
 pub const DLL_NAME: &str = "libpyrowave-shared-1.dll";
 #[cfg(target_os = "macos")]
 pub const DLL_NAME: &str = "libpyrowave-shared.dylib";
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub const DLL_NAME: &str = "";
 #[cfg(target_os = "linux")]
 pub const DLL_NAME: &str = "libpyrowave-shared.so";
@@ -280,7 +284,10 @@ fn check(code: PyroResult, what: &str) -> Result<(), String> {
     if code == SUCCESS {
         Ok(())
     } else {
-        Err(format!("{what}: PyroWave error {code} ({})", result_name(code)))
+        Err(format!(
+            "{what}: PyroWave error {code} ({})",
+            result_name(code)
+        ))
     }
 }
 
@@ -289,7 +296,9 @@ pub fn check_abi(major: u32, minor: u32, patch: u32) -> Result<(), String> {
     if major == ABI_MAJOR {
         Ok(())
     } else {
-        Err(format!("PyroWave SDK ABI {major}.{minor}.{patch} is not supported, this client needs {ABI_MAJOR}.x"))
+        Err(format!(
+            "PyroWave SDK ABI {major}.{minor}.{patch} is not supported, this client needs {ABI_MAJOR}.x"
+        ))
     }
 }
 
@@ -325,15 +334,26 @@ impl Api {
     /// The DLL at `path`, after checking that it is a PyroWave SDK of a supported ABI.
     pub fn load_from(path: &Path) -> Result<Arc<Self>, String> {
         if !path.exists() {
-            return Err(format!("{DLL_NAME} not found next to the executable ({})", path.display()));
+            return Err(format!(
+                "{DLL_NAME} not found next to the executable ({})",
+                path.display()
+            ));
         }
         // SAFETY: Loading runs the DLL's initializers; this is the SDK the package ships.
-        let dll = unsafe { libloading::Library::new(path) }.map_err(|e| format!("cannot load {}: {e}", path.display()))?;
+        let dll = unsafe { libloading::Library::new(path) }
+            .map_err(|e| format!("cannot load {}: {e}", path.display()))?;
         // SAFETY: pyrowave_get_api_version is the SDK's one stable entry point (void, three out-pointers).
         let version = unsafe {
-            dll.get::<unsafe extern "C" fn(*mut u32, *mut u32, *mut u32)>(b"pyrowave_get_api_version\0")
-                .map(|f| *f)
-                .map_err(|_| format!("{} is not a PyroWave SDK: pyrowave_get_api_version is missing", path.display()))?
+            dll.get::<unsafe extern "C" fn(*mut u32, *mut u32, *mut u32)>(
+                b"pyrowave_get_api_version\0",
+            )
+            .map(|f| *f)
+            .map_err(|_| {
+                format!(
+                    "{} is not a PyroWave SDK: pyrowave_get_api_version is missing",
+                    path.display()
+                )
+            })?
         };
         let (mut major, mut minor, mut patch) = (0, 0, 0);
         // SAFETY: The three out-pointers are live locals.
@@ -348,7 +368,10 @@ impl Api {
 /// lines besides.
 pub fn pass_ms(line: &str) -> Option<(&str, f64)> {
     let (name, rest) = line.split_once(": ")?;
-    Some((name.trim(), rest.strip_suffix(" ms per frame")?.trim().parse().ok()?))
+    Some((
+        name.trim(),
+        rest.strip_suffix(" ms per frame")?.trim().parse().ok()?,
+    ))
 }
 
 /// The SDK's GPU time per frame, from its timestamps around each pass: the passes' milliseconds
@@ -358,10 +381,18 @@ pub fn pass_ms(line: &str) -> Option<(&str, f64)> {
 /// tell a slow GPU from a busy queue.
 pub fn pass_summary(lines: &[String]) -> Option<String> {
     let passes: Vec<(&str, f64)> = lines.iter().filter_map(|line| pass_ms(line)).collect();
-    if passes.is_empty() { return None; }
+    if passes.is_empty() {
+        return None;
+    }
     let sum: f64 = passes.iter().map(|(_, ms)| ms).sum();
-    let each: Vec<String> = passes.iter().map(|(name, ms)| format!("{name} {ms:.3}")).collect();
-    Some(format!("(SDK GPU timestamps, ms per frame): {sum:.2} in all; {}", each.join(", ")))
+    let each: Vec<String> = passes
+        .iter()
+        .map(|(name, ms)| format!("{name} {ms:.3}"))
+        .collect();
+    Some(format!(
+        "(SDK GPU timestamps, ms per frame): {sum:.2} in all; {}",
+        each.join(", ")
+    ))
 }
 
 /// What the stream needs of the decoder, fixed at setup.
@@ -400,7 +431,12 @@ fn decoder_refused(result: PyroResult, why: &str) -> String {
 struct ProbeCache(Mutex<HashMap<(Luid, bool), ()>>);
 
 impl ProbeCache {
-    fn get_or_probe(&self, luid: Luid, ten_bit: bool, probe: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    fn get_or_probe(
+        &self,
+        luid: Luid,
+        ten_bit: bool,
+        probe: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
         {
             let found = self.0.lock().unwrap_or_else(|e| e.into_inner());
             if found.contains_key(&(luid, ten_bit)) {
@@ -408,7 +444,10 @@ impl ProbeCache {
             }
         }
         probe()?;
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).insert((luid, ten_bit), ());
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert((luid, ten_bit), ());
         Ok(())
     }
 }
@@ -420,7 +459,10 @@ pub fn dll_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     // In Nightjar.app the libraries sit in Contents/Frameworks, beside the executable's folder.
     #[cfg(target_os = "macos")]
-    if let Some(frameworks) = exe.parent().and_then(Path::parent).map(|contents| contents.join("Frameworks").join(DLL_NAME))
+    if let Some(frameworks) = exe
+        .parent()
+        .and_then(Path::parent)
+        .map(|contents| contents.join("Frameworks").join(DLL_NAME))
         && frameworks.is_file()
     {
         return Some(frameworks);

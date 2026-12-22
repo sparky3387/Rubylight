@@ -1,5 +1,31 @@
 use super::*;
 
+#[test]
+fn font_atlas_fits_the_current_renderer_after_a_switch() {
+    let mut gui = Gui::new();
+    for (limit, expected) in [(0, 8192), (4096, 4096), (2048, 2048), (16384, 8192)] {
+        gui.renderer_changed();
+        let side = *gui
+            .max_texture_side
+            .get_or_insert_with(|| font_atlas_side(limit));
+        let input = egui::RawInput {
+            max_texture_side: Some(side),
+            ..Default::default()
+        };
+        let mut delta = gui
+            .ctx
+            .run_ui(input, |ui| {
+                ui.label("Nightjar");
+            })
+            .textures_delta;
+        let atlas = &delta.set[&TextureId::default()][0];
+        assert_eq!(atlas.pos, None);
+        assert_eq!(atlas.image.size()[0], expected);
+        delta.clear();
+    }
+    assert_eq!(font_atlas_side(512), 1024);
+}
+
 /// A renderer made again (Linux's switch to the GPU renderer) gets the font atlas whole: no
 /// copy of it is kept, egui sends it again.
 #[test]
@@ -12,28 +38,52 @@ fn a_new_renderer_gets_the_font_atlas_whole() {
         .textures_delta
     };
     let font = |mut delta: egui::TexturesDelta| {
-        let pos = delta.set.get(&TextureId::default()).and_then(|d| d.first()).map(|d| d.pos);
+        let pos = delta
+            .set
+            .get(&TextureId::default())
+            .and_then(|d| d.first())
+            .map(|d| d.pos);
         delta.clear();
         pos
     };
-    assert_eq!(font(frame(&ctx)), Some(None), "the first frame sends it whole");
+    assert_eq!(
+        font(frame(&ctx)),
+        Some(None),
+        "the first frame sends it whole"
+    );
     assert_eq!(font(frame(&ctx)), None, "then only what changes");
     resend_fonts(&ctx);
-    assert_eq!(font(frame(&ctx)), Some(None), "and whole again after a renderer change");
+    assert_eq!(
+        font(frame(&ctx)),
+        Some(None),
+        "and whole again after a renderer change"
+    );
 }
 
 #[test]
 fn the_keys_the_launcher_listens_for_reach_egui() {
     assert_eq!(key_of(SDLK_F2), Some(Key::F2));
-    assert_eq!(key_of(SDLK_F10), Some(Key::F10), "Shift+F10 opens a PC's options");
+    assert_eq!(
+        key_of(SDLK_F10),
+        Some(Key::F10),
+        "Shift+F10 opens a PC's options"
+    );
     assert_eq!(key_of(SDLK_F11), Some(Key::F11));
     assert_eq!(key_of(SDLK_N), Some(Key::N), "Ctrl+N adds a PC");
     assert_eq!(key_of(SDLK_F1), Some(Key::F1), "F1 opens Help");
-    assert_eq!(key_of(SDLK_QUESTION), Some(Key::Questionmark), "? opens Help outside a text field");
+    assert_eq!(
+        key_of(SDLK_QUESTION),
+        Some(Key::Questionmark),
+        "? opens Help outside a text field"
+    );
 }
 
 fn zoom_after_ctrl(ctx: &egui::Context, key: Key) -> f32 {
-    let ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    let ctrl = Modifiers {
+        ctrl: true,
+        command: true,
+        ..Modifiers::NONE
+    };
     let input = egui::RawInput {
         screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))),
         events: vec![Event::Key {
@@ -47,7 +97,9 @@ fn zoom_after_ctrl(ctx: &egui::Context, key: Key) -> f32 {
     };
     ctx.run_ui(input, |_| {}).textures_delta.clear();
     // A new zoom takes effect at the start of the next pass.
-    ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+    ctx.run_ui(egui::RawInput::default(), |_| {})
+        .textures_delta
+        .clear();
     ctx.zoom_factor()
 }
 
@@ -80,7 +132,11 @@ fn page_offset(gui: &mut Gui) -> f32 {
 /// opened, or a touchpad's two fingers moved no pointer.
 #[test]
 fn a_wheel_turn_scrolls_without_a_motion_first() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
     // SAFETY: an all-zero SDL_Event is a valid value of the C union.
     let mut event: SDL_Event = unsafe { std::mem::zeroed() };
     event.r#type = SDL_EVENT_MOUSE_WHEEL.0;
@@ -99,7 +155,10 @@ fn a_wheel_turn_scrolls_without_a_motion_first() {
     assert_eq!(page_offset(&mut bare), 0.0);
     let mut gui = Gui::new();
     gui.handle(&event, scale);
-    assert!(page_offset(&mut gui) > 0.0, "the turn scrolls the page under the pointer");
+    assert!(
+        page_offset(&mut gui) > 0.0,
+        "the turn scrolls the page under the pointer"
+    );
 }
 
 /// SDL_MOUSEWHEEL_FLIPPED reports natural scrolling, it is no turn to undo: SDL 3.4 already applied
@@ -107,7 +166,11 @@ fn a_wheel_turn_scrolls_without_a_motion_first() {
 /// system setting says there too.
 #[test]
 fn a_natural_scrolling_turn_scrolls_like_the_system_says() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
     // SAFETY: an all-zero SDL_Event is a valid value of the C union.
     let mut event: SDL_Event = unsafe { std::mem::zeroed() };
     event.r#type = SDL_EVENT_MOUSE_WHEEL.0;
@@ -117,7 +180,10 @@ fn a_natural_scrolling_turn_scrolls_like_the_system_says() {
     event.wheel.mouse_y = 150.0;
     let mut gui = Gui::new();
     gui.handle(&event, scale);
-    assert!(page_offset(&mut gui) > 0.0, "a turn toward the user moves down the page, flipped or not");
+    assert!(
+        page_offset(&mut gui) > 0.0,
+        "a turn toward the user moves down the page, flipped or not"
+    );
 }
 
 /// An SDL finger event, as a touch screen sends it (the position is normalized to 0...1).
@@ -171,10 +237,14 @@ fn scroll_page_raw(gui: &mut Gui, time: f64) -> (f32, f32, bool) {
                 ..Default::default()
             },
             |ui| {
-                let page = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    clicked = ui.add_sized(Vec2::new(300.0, 80.0), egui::Button::new("Game")).clicked();
-                    ui.allocate_space(Vec2::new(300.0, 3000.0));
-                });
+                let page = egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        clicked = ui
+                            .add_sized(Vec2::new(300.0, 80.0), egui::Button::new("Game"))
+                            .clicked();
+                        ui.allocate_space(Vec2::new(300.0, 3000.0));
+                    });
                 clamped = page.state.clamped_offset().y;
                 raw = page.state.unclamped_offset().y;
             },
@@ -192,7 +262,11 @@ fn scroll_page(gui: &mut Gui, time: f64) -> (f32, bool) {
 
 #[test]
 fn a_finger_is_a_touch_at_the_point_it_touches_and_no_second_pointer() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
     let mut gui = Gui::new();
     let mut down = finger_event(SDL_EVENT_FINGER_DOWN, 12, 0.25, 0.4);
     down.tfinger.pressure = 0.25;
@@ -212,16 +286,33 @@ fn a_finger_is_a_touch_at_the_point_it_touches_and_no_second_pointer() {
 
 #[test]
 fn a_finger_tap_clicks_once_through_sdls_virtual_mouse() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
     let mut gui = Gui::new();
     scroll_page(&mut gui, 0.0);
     gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 3, 0.25, 0.2), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 100.0, 60.0, false), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 100.0, 60.0, true), scale);
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_MOTION, 100.0, 60.0, false),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 100.0, 60.0, true),
+        scale,
+    );
     let (offset, clicked) = scroll_page(&mut gui, 0.05);
-    assert_eq!((offset, clicked), (0.0, false), "the touch does not click before the finger lifts");
+    assert_eq!(
+        (offset, clicked),
+        (0.0, false),
+        "the touch does not click before the finger lifts"
+    );
     gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 3, 0.25, 0.2), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 100.0, 60.0, false), scale);
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 100.0, 60.0, false),
+        scale,
+    );
     let (offset, clicked) = scroll_page(&mut gui, 0.1);
     assert_eq!(offset, 0.0);
     assert!(clicked, "a tap on a row clicks it once");
@@ -229,7 +320,11 @@ fn a_finger_tap_clicks_once_through_sdls_virtual_mouse() {
 
 #[test]
 fn a_finger_drag_scrolls_the_page_and_does_not_click_at_its_end() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
     let mut gui = Gui::new();
     gui.prime_touch(true);
     // The page lays out once, then registers its drag area, which the next pass's press finds.
@@ -237,19 +332,37 @@ fn a_finger_drag_scrolls_the_page_and_does_not_click_at_its_end() {
     scroll_page(&mut gui, 0.05);
     // The finger presses the button and moves up the pane, over it all the way.
     let at = |y: f32| y / 300.0;
-    gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 7, 0.25, at(70.0)), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 100.0, 70.0, false), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 100.0, 70.0, true), scale);
+    gui.handle(
+        &finger_event(SDL_EVENT_FINGER_DOWN, 7, 0.25, at(70.0)),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_MOTION, 100.0, 70.0, false),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 100.0, 70.0, true),
+        scale,
+    );
     scroll_page(&mut gui, 0.1);
     for (n, y) in [50.0, 30.0, 10.0].into_iter().enumerate() {
-        gui.handle(&finger_event(SDL_EVENT_FINGER_MOTION, 7, 0.25, at(y)), scale);
+        gui.handle(
+            &finger_event(SDL_EVENT_FINGER_MOTION, 7, 0.25, at(y)),
+            scale,
+        );
         gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 100.0, y, false), scale);
         let _ = scroll_page(&mut gui, 0.15 + n as f64 * 0.05);
     }
     gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 7, 0.25, at(10.0)), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 100.0, 10.0, false), scale);
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 100.0, 10.0, false),
+        scale,
+    );
     let (offset, clicked) = scroll_page(&mut gui, 0.35);
-    assert!(offset > 40.0, "the drag moved the page with the finger: {offset}");
+    assert!(
+        offset > 40.0,
+        "the drag moved the page with the finger: {offset}"
+    );
     assert!(!clicked, "and its end over the button is no click");
 }
 
@@ -258,7 +371,11 @@ fn a_finger_drag_scrolls_the_page_and_does_not_click_at_its_end() {
 /// offset backwards or rubber-band past y = 0.
 #[test]
 fn consecutive_touch_swipes_do_not_jump_or_overscroll_on_touch_down() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
     let mut gui = Gui::new();
     gui.prime_touch(true);
     scroll_page_raw(&mut gui, 0.0);
@@ -266,9 +383,18 @@ fn consecutive_touch_swipes_do_not_jump_or_overscroll_on_touch_down() {
 
     let at = |y: f32| y / 300.0;
     // Swipe #1: drag up from y = 240 to y = 60, then lift.
-    gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 1, 0.5, at(240.0)), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 240.0, false), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 200.0, 240.0, true), scale);
+    gui.handle(
+        &finger_event(SDL_EVENT_FINGER_DOWN, 1, 0.5, at(240.0)),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 240.0, false),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 200.0, 240.0, true),
+        scale,
+    );
     scroll_page_raw(&mut gui, 0.10);
     for (i, y) in [180.0, 120.0, 60.0].into_iter().enumerate() {
         gui.handle(&finger_event(SDL_EVENT_FINGER_MOTION, 1, 0.5, at(y)), scale);
@@ -276,9 +402,15 @@ fn consecutive_touch_swipes_do_not_jump_or_overscroll_on_touch_down() {
         scroll_page_raw(&mut gui, 0.15 + i as f64 * 0.05);
     }
     gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 1, 0.5, at(60.0)), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 200.0, 60.0, false), scale);
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 200.0, 60.0, false),
+        scale,
+    );
     let (after_first, _, _) = scroll_page_raw(&mut gui, 0.35);
-    assert!(after_first > 100.0, "first swipe scrolled down: {after_first}");
+    assert!(
+        after_first > 100.0,
+        "first swipe scrolled down: {after_first}"
+    );
     assert_eq!(
         gui.ctx.input(|i| i.pointer.latest_pos()),
         None,
@@ -287,9 +419,18 @@ fn consecutive_touch_swipes_do_not_jump_or_overscroll_on_touch_down() {
 
     // Let kinetic coasting settle for a second, then place finger #2 back at y = 240.
     let (settled, _, _) = scroll_page_raw(&mut gui, 2.0);
-    gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 2, 0.5, at(240.0)), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 240.0, false), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 200.0, 240.0, true), scale);
+    gui.handle(
+        &finger_event(SDL_EVENT_FINGER_DOWN, 2, 0.5, at(240.0)),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 240.0, false),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 200.0, 240.0, true),
+        scale,
+    );
     let (on_second_down, raw_second_down, _) = scroll_page_raw(&mut gui, 2.05);
     assert!(
         (on_second_down - settled).abs() < 1.0 && raw_second_down >= 0.0,
@@ -302,7 +443,11 @@ fn consecutive_touch_swipes_do_not_jump_or_overscroll_on_touch_down() {
 /// a negative rubber-band overscroll gap.
 #[test]
 fn touch_down_after_top_tap_or_mouse_hover_never_rubber_bands_past_top() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
     let mut gui = Gui::new();
     gui.prime_touch(true);
     scroll_page_raw(&mut gui, 0.0);
@@ -317,26 +462,53 @@ fn touch_down_after_top_tap_or_mouse_hover_never_rubber_bands_past_top() {
     mouse_move.motion.y = 20.0;
     gui.handle(&mouse_move, scale);
     scroll_page_raw(&mut gui, 0.10);
-    assert_eq!(gui.ctx.input(|i| i.pointer.latest_pos()), Some(Pos2::new(200.0, 20.0)));
+    assert_eq!(
+        gui.ctx.input(|i| i.pointer.latest_pos()),
+        Some(Pos2::new(200.0, 20.0))
+    );
 
     // User immediately touches near the bottom (y = 260) to swipe.
     let at = |y: f32| y / 300.0;
-    gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 9, 0.5, at(260.0)), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 260.0, false), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 200.0, 260.0, true), scale);
+    gui.handle(
+        &finger_event(SDL_EVENT_FINGER_DOWN, 9, 0.5, at(260.0)),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 260.0, false),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 200.0, 260.0, true),
+        scale,
+    );
     // Pass 1 clears stale mouse pointer; pass 2 delivers the touch press with zero delta.
     let (_, raw1, _) = scroll_page_raw(&mut gui, 0.12);
     let (_, raw2, _) = scroll_page_raw(&mut gui, 0.13);
-    assert!(raw1 >= -0.5, "clear pass must not rubber-band past top: raw1={raw1}");
-    assert!(raw2 >= -0.5, "touch-down pass must not rubber-band past top: raw2={raw2}");
+    assert!(
+        raw1 >= -0.5,
+        "clear pass must not rubber-band past top: raw1={raw1}"
+    );
+    assert!(
+        raw2 >= -0.5,
+        "touch-down pass must not rubber-band past top: raw2={raw2}"
+    );
 
     // Now dragging upward scrolls cleanly down without any stray mouse jitter fighting the finger.
     mouse_move.motion.y = 20.0;
     gui.handle(&mouse_move, scale); // ignored while finger 9 is active
-    gui.handle(&finger_event(SDL_EVENT_FINGER_MOTION, 9, 0.5, at(160.0)), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 160.0, false), scale);
+    gui.handle(
+        &finger_event(SDL_EVENT_FINGER_MOTION, 9, 0.5, at(160.0)),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 160.0, false),
+        scale,
+    );
     let (scrolled, _, _) = scroll_page_raw(&mut gui, 0.18);
-    assert!(scrolled > 80.0, "drag scrolled down cleanly despite stray mouse move: {scrolled}");
+    assert!(
+        scrolled > 80.0,
+        "drag scrolled down cleanly despite stray mouse move: {scrolled}"
+    );
 }
 
 #[test]
@@ -361,7 +533,9 @@ fn a_pass_asking_for_a_repaint_wakes_the_loop_once_per_refresh_and_a_settled_one
         gui.ran = Instant::now();
         let mut output = gui.ctx.run_ui(input, |ui| {
             ui.label("Settings");
-            if repaint { ui.ctx().request_repaint(); }
+            if repaint {
+                ui.ctx().request_repaint();
+            }
         });
         output.textures_delta.clear();
         gui.note_repaint(&output);
@@ -370,11 +544,24 @@ fn a_pass_asking_for_a_repaint_wakes_the_loop_once_per_refresh_and_a_settled_one
     for n in 0..6 {
         pass(&mut gui, n, false);
     }
-    assert_eq!(gui.repaint_in(Duration::ZERO), None, "nothing animates, nothing wakes the loop");
+    assert_eq!(
+        gui.repaint_in(Duration::ZERO),
+        None,
+        "nothing animates, nothing wakes the loop"
+    );
     pass(&mut gui, 6, true);
-    assert_eq!(gui.repaint_in(Duration::ZERO), Some(Duration::ZERO), "an animation's next frame is due now");
-    let wait = gui.repaint_in(Duration::from_millis(500)).expect("still asked for");
-    assert!(wait > Duration::from_millis(400), "but no sooner than a refresh after the last pass: {wait:?}");
+    assert_eq!(
+        gui.repaint_in(Duration::ZERO),
+        Some(Duration::ZERO),
+        "an animation's next frame is due now"
+    );
+    let wait = gui
+        .repaint_in(Duration::from_millis(500))
+        .expect("still asked for");
+    assert!(
+        wait > Duration::from_millis(400),
+        "but no sooner than a refresh after the last pass: {wait:?}"
+    );
 }
 
 /// A settled pass over chrome through the same steps as `run`, without a window.
@@ -388,15 +575,23 @@ fn glass_pass(gui: &mut Gui, n: u32) -> Vec<egui::epaint::ClippedPrimitive> {
     gui.ran = Instant::now();
     let mut output = gui.ctx.run_ui(input, |ui| {
         let bar = Rect::from_min_size(Pos2::new(20.0, 20.0), Vec2::new(300.0, 48.0));
-        ui.painter().rect_filled(ui.max_rect(), 0.0, egui::Color32::RED);
+        ui.painter()
+            .rect_filled(ui.max_rect(), 0.0, egui::Color32::RED);
         crate::ui::glass::boundary(ui.painter(), vec![bar]);
         let mut shapes = Vec::new();
-        crate::ui::glass::surface(&mut shapes, ui.ctx(), bar, 24.0, crate::ui::glass::Material::Chrome);
+        crate::ui::glass::surface(
+            &mut shapes,
+            ui.ctx(),
+            bar,
+            24.0,
+            crate::ui::glass::Material::Chrome,
+        );
         ui.painter().extend(shapes);
     });
     output.textures_delta.clear();
     gui.note_repaint(&output);
-    gui.ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point)
+    gui.ctx
+        .tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point)
 }
 
 fn has_boundary(primitives: &[egui::epaint::ClippedPrimitive]) -> bool {
@@ -405,14 +600,28 @@ fn has_boundary(primitives: &[egui::epaint::ClippedPrimitive]) -> bool {
 
 /// Records whether a frame ran the chain.
 #[derive(Default)]
-struct Counted { chains: u32, meshes: u32 }
+struct Counted {
+    chains: u32,
+    meshes: u32,
+}
 
 impl Stage for Counted {
-    fn size(&self) -> (i32, i32) { (400, 300) }
-    fn mesh(&mut self, _: Rect, _: &egui::epaint::Mesh) { self.meshes += 1; }
-    fn targets_work(&mut self) -> Result<(), String> { Ok(()) }
-    fn begin_scene(&mut self) -> Result<(), String> { self.chains += 1; Ok(()) }
-    fn end_scene(&mut self, _: bool) -> Result<Option<f32>, String> { Ok(None) }
+    fn size(&self) -> (i32, i32) {
+        (400, 300)
+    }
+    fn mesh(&mut self, _: Rect, _: &egui::epaint::Mesh) {
+        self.meshes += 1;
+    }
+    fn targets_work(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn begin_scene(&mut self) -> Result<(), String> {
+        self.chains += 1;
+        Ok(())
+    }
+    fn end_scene(&mut self, _: bool) -> Result<Option<f32>, String> {
+        Ok(None)
+    }
     fn release(&mut self) {}
 }
 
@@ -423,18 +632,28 @@ fn live_glass_leaves_an_idle_launcher_idle() {
     gui.glass = Glass::new(None);
     let mut stage = Counted::default();
     gui.glass.settle(&mut stage);
-    assert!(gui.glass.take_changed(), "the targets work: live from the next pass");
+    assert!(
+        gui.glass.take_changed(),
+        "the targets work: live from the next pass"
+    );
     for n in 0..6 {
         glass_pass(&mut gui, n);
     }
     assert_eq!(live_glass::tier(&gui.ctx), Tier::Live, "the live chain");
-    assert_eq!(gui.repaint_in(Duration::ZERO), None, "the boundary and the glass ask for no frames");
+    assert_eq!(
+        gui.repaint_in(Duration::ZERO),
+        None,
+        "the boundary and the glass ask for no frames"
+    );
     let frame = glass_pass(&mut gui, 6);
     assert!(has_boundary(&frame));
     gui.glass.paint(&mut stage, &frame, false);
     gui.glass.settle(&mut stage);
     assert_eq!(stage.chains, 1);
-    assert!(!gui.glass.take_changed(), "a chain that ran asks for no frame either");
+    assert!(
+        !gui.glass.take_changed(),
+        "a chain that ran asks for no frame either"
+    );
     let frame = glass_pass(&mut gui, 7);
     gui.glass.paint(&mut stage, &frame, false);
     assert_eq!(stage.chains, 1, "nothing changed, no chain");
@@ -459,7 +678,10 @@ fn a_streams_frames_lay_out_no_boundary_and_run_no_chain() {
     assert_eq!(stage.chains, 0);
     assert_eq!(stage.meshes as usize, frame.len());
     gui.set_over_video(false);
-    assert!(has_boundary(&glass_pass(&mut gui, 2)), "back on the launcher");
+    assert!(
+        has_boundary(&glass_pass(&mut gui, 2)),
+        "back on the launcher"
+    );
 }
 
 /// `draw_overlay` returns early while nothing shows, so this has to come before its first return.
@@ -467,11 +689,20 @@ fn a_streams_frames_lay_out_no_boundary_and_run_no_chain() {
 fn a_streams_every_frame_says_it_is_over_video_before_anything_else() {
     let overlay = include_str!("../app/overlay.rs");
     let overlay = &overlay[overlay.find("fn draw_overlay(").expect("draw_overlay")..];
-    let said = overlay.find("gui.set_over_video(true)").expect("the stream's frames say so");
+    let said = overlay
+        .find("gui.set_over_video(true)")
+        .expect("the stream's frames say so");
     assert!(said < overlay.find("return false").expect("the early return"));
     let launcher = include_str!("../app/launcher.rs");
-    let launcher = &launcher[launcher.find("self.gui.set_readable(true)").expect("the launcher's frame")..];
-    assert!(launcher.find("self.gui.set_over_video(false)").expect("the launcher's frames say so") < launcher.find("self.gui.run(").expect("its pass"));
+    let launcher = &launcher[launcher
+        .find("self.gui.set_readable(true)")
+        .expect("the launcher's frame")..];
+    assert!(
+        launcher
+            .find("self.gui.set_over_video(false)")
+            .expect("the launcher's frames say so")
+            < launcher.find("self.gui.run(").expect("its pass")
+    );
 }
 
 #[test]
@@ -486,15 +717,17 @@ fn follow_focus_scrolls_to_the_row_that_arrow_keys_reach() {
             ..Default::default()
         };
         let mut output = ctx.run_ui(input, |ui| {
-            let out = egui::ScrollArea::vertical().max_height(100.0).show(ui, |ui| {
-                follow_focus(ui, &mut last);
-                for i in 0..30 {
-                    let row = ui.button(format!("Row {i}"));
-                    if i == 0 && !ui.ctx().memory(|m| m.focused().is_some()) {
-                        row.request_focus();
+            let out = egui::ScrollArea::vertical()
+                .max_height(100.0)
+                .show(ui, |ui| {
+                    follow_focus(ui, &mut last);
+                    for i in 0..30 {
+                        let row = ui.button(format!("Row {i}"));
+                        if i == 0 && !ui.ctx().memory(|m| m.focused().is_some()) {
+                            row.request_focus();
+                        }
                     }
-                }
-            });
+                });
             offset = out.state.clamped_offset().y;
         });
         // Nothing paints here; epaint asserts (debug builds) that texture uploads are not dropped.
@@ -507,12 +740,21 @@ fn follow_focus_scrolls_to_the_row_that_arrow_keys_reach() {
     let mut offset = offset;
     for _ in 0..25 {
         for pressed in [true, false] {
-            frame(vec![Event::Key { key: Key::ArrowDown, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+            frame(vec![Event::Key {
+                key: Key::ArrowDown,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }]);
         }
         frame(vec![]);
         offset = frame(vec![]);
     }
-    assert!(offset > 100.0, "the scroll area followed focus down to row 25, offset {offset}");
+    assert!(
+        offset > 100.0,
+        "the scroll area followed focus down to row 25, offset {offset}"
+    );
 }
 
 /// A header above a scrolled area (Settings' search field) taking focus leaves the rows where
@@ -523,47 +765,80 @@ fn focus_on_a_header_above_a_scrolled_area_does_not_scroll_it() {
     let mut last: Option<egui::Id> = None;
     let mut frame = |n: usize, focus_header: bool| -> f32 {
         let mut offset = 0.0;
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))), ..Default::default() };
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0))),
+            ..Default::default()
+        };
         let mut output = ctx.run_ui(input, |ui| {
             let header = ui.button("Search");
-            if focus_header { header.request_focus(); }
+            if focus_header {
+                header.request_focus();
+            }
             let mut area = egui::ScrollArea::vertical().max_height(100.0);
-            if n == 0 { area = area.vertical_scroll_offset(300.0); }
+            if n == 0 {
+                area = area.vertical_scroll_offset(300.0);
+            }
             let out = area.show(ui, |ui| {
                 follow_focus(ui, &mut last);
-                for i in 0..30 { let _ = ui.button(format!("Row {i}")); }
+                for i in 0..30 {
+                    let _ = ui.button(format!("Row {i}"));
+                }
             });
             offset = out.state.clamped_offset().y;
         });
         output.textures_delta.clear();
         offset
     };
-    for n in 0..3 { frame(n, false); }
+    for n in 0..3 {
+        frame(n, false);
+    }
     frame(3, true);
     let mut offset = 0.0;
-    for n in 4..8 { offset = frame(n, false); }
+    for n in 4..8 {
+        offset = frame(n, false);
+    }
     assert_eq!(offset, 300.0, "the rows stay scrolled");
 }
 
 #[test]
 fn gui_event_updates_egui_modifiers_and_clipboard_shortcuts() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(800.0, 600.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(800.0, 600.0),
+    };
     let mut gui = Gui::new();
-    let cmd_mod = if cfg!(any(target_os = "macos", target_os = "ios")) { SDL_KMOD_GUI } else { SDL_KMOD_CTRL };
-
-    let key_event = |kind: SDL_EventType, key: SDL_Keycode, mods: SDL_Keymod, down: bool| -> SDL_Event {
-        // SAFETY: an all-zero SDL_Event is a valid value of the C union.
-        let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
-        ev.r#type = kind.0;
-        ev.key.key = key;
-        ev.key.r#mod = mods;
-        ev.key.down = down;
-        ev
+    let cmd_mod = if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
+        SDL_KMOD_GUI
+    } else {
+        SDL_KMOD_CTRL
     };
 
+    let key_event =
+        |kind: SDL_EventType, key: SDL_Keycode, mods: SDL_Keymod, down: bool| -> SDL_Event {
+            // SAFETY: an all-zero SDL_Event is a valid value of the C union.
+            let mut ev: SDL_Event = unsafe { std::mem::zeroed() };
+            ev.r#type = kind.0;
+            ev.key.key = key;
+            ev.key.r#mod = mods;
+            ev.key.down = down;
+            ev
+        };
+
     // Pure modifier press alone notifies egui so Shift+click and chords observe it in i.modifiers.
-    gui.handle(&key_event(SDL_EVENT_KEY_DOWN, SDLK_LSHIFT, SDL_KMOD_SHIFT, true), scale);
-    assert!(gui.events.iter().any(|e| matches!(e, Event::ModifiersChanged(m) if m.shift)));
+    gui.handle(
+        &key_event(SDL_EVENT_KEY_DOWN, SDLK_LSHIFT, SDL_KMOD_SHIFT, true),
+        scale,
+    );
+    assert!(
+        gui.events
+            .iter()
+            .any(|e| matches!(e, Event::ModifiersChanged(m) if m.shift))
+    );
 
     let run = |gui: &mut Gui| {
         let input = egui::RawInput {
@@ -585,7 +860,11 @@ fn gui_event_updates_egui_modifiers_and_clipboard_shortcuts() {
 
     // Ctrl+F / Ctrl+Plus / Ctrl+0 chords see command modifier active in egui input state.
     gui.handle(&key_event(SDL_EVENT_KEY_DOWN, SDLK_F, cmd_mod, true), scale);
-    assert!(gui.events.iter().any(|e| matches!(e, Event::ModifiersChanged(m) if m.command)));
+    assert!(
+        gui.events
+            .iter()
+            .any(|e| matches!(e, Event::ModifiersChanged(m) if m.command))
+    );
     assert_eq!(run(&mut gui), (false, true));
 
     // Clipboard Cut/Copy variants (Cmd+X, Shift+Delete, Ctrl+Insert) reach events directly.
@@ -593,11 +872,17 @@ fn gui_event_updates_egui_modifiers_and_clipboard_shortcuts() {
     assert!(gui.events.iter().any(|e| matches!(e, Event::Cut)));
     gui.events.clear();
 
-    gui.handle(&key_event(SDL_EVENT_KEY_DOWN, SDLK_DELETE, SDL_KMOD_SHIFT, true), scale);
+    gui.handle(
+        &key_event(SDL_EVENT_KEY_DOWN, SDLK_DELETE, SDL_KMOD_SHIFT, true),
+        scale,
+    );
     assert!(gui.events.iter().any(|e| matches!(e, Event::Cut)));
     gui.events.clear();
 
-    gui.handle(&key_event(SDL_EVENT_KEY_DOWN, SDLK_INSERT, SDL_KMOD_CTRL, true), scale);
+    gui.handle(
+        &key_event(SDL_EVENT_KEY_DOWN, SDLK_INSERT, SDL_KMOD_CTRL, true),
+        scale,
+    );
     assert!(gui.events.iter().any(|e| matches!(e, Event::Copy)));
     gui.events.clear();
 
@@ -606,13 +891,21 @@ fn gui_event_updates_egui_modifiers_and_clipboard_shortcuts() {
     let mut lost: SDL_Event = unsafe { std::mem::zeroed() };
     lost.r#type = SDL_EVENT_WINDOW_FOCUS_LOST.0;
     gui.handle(&lost, scale);
-    assert!(gui.events.iter().any(|e| matches!(e, Event::ModifiersChanged(m) if *m == Modifiers::NONE)));
+    assert!(
+        gui.events
+            .iter()
+            .any(|e| matches!(e, Event::ModifiersChanged(m) if *m == Modifiers::NONE))
+    );
     assert_eq!(run(&mut gui), (false, false));
 }
 
 #[test]
 fn ime_preedit_and_commit_flow_through_gui_events() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
     let mut gui = Gui::new();
     let preedit = CString::new("nihao").unwrap();
     // SAFETY: zeroed union populated with valid SDL_EVENT_TEXT_EDITING fields.
@@ -637,7 +930,10 @@ fn ime_preedit_and_commit_flow_through_gui_events() {
     text_ev.r#type = SDL_EVENT_TEXT_INPUT.0;
     text_ev.text.text = committed.as_ptr();
     assert!(gui.handle(&text_ev, scale));
-    assert_eq!(gui.events, vec![Event::Ime(egui::ImeEvent::Commit("你好".into()))]);
+    assert_eq!(
+        gui.events,
+        vec![Event::Ime(egui::ImeEvent::Commit("你好".into()))]
+    );
     gui.events.clear();
 
     let plain = CString::new("a").unwrap();
@@ -667,7 +963,11 @@ fn numpad_digits_map_to_egui_digit_keys() {
 
 #[test]
 fn real_sdl3_touch_event_order_scrolls_smoothly_without_jumping_or_duplicate_pointer_gone() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
     let mut gui = Gui::new();
     gui.prime_touch(true);
     scroll_page(&mut gui, 0.0);
@@ -683,33 +983,73 @@ fn real_sdl3_touch_event_order_scrolls_smoothly_without_jumping_or_duplicate_poi
     scroll_page(&mut gui, 0.05);
 
     // Real SDL3 touch-down order (`SDL_touch.c`): MOUSE_MOTION(TOUCH) -> MOUSE_BUTTON_DOWN(TOUCH) -> FINGER_DOWN.
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 260.0, false), scale);
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 200.0, 260.0, true), scale);
-    gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 1, 0.5, 260.0 / 300.0), scale);
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 260.0, false),
+        scale,
+    );
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 200.0, 260.0, true),
+        scale,
+    );
+    gui.handle(
+        &finger_event(SDL_EVENT_FINGER_DOWN, 1, 0.5, 260.0 / 300.0),
+        scale,
+    );
     let (clamped_clear, raw_clear, _) = scroll_page_raw(&mut gui, 0.10);
     assert_eq!(clamped_clear, 0.0);
-    assert!(raw_clear >= -1.0, "clear pass must not rubber-band past top (raw={raw_clear})");
+    assert!(
+        raw_clear >= -1.0,
+        "clear pass must not rubber-band past top (raw={raw_clear})"
+    );
     let (clamped_press, raw_press, _) = scroll_page_raw(&mut gui, 0.11);
     assert_eq!(clamped_press, 0.0);
-    assert!(raw_press >= -1.0, "touch-down pass must not rubber-band past top (raw={raw_press})");
+    assert!(
+        raw_press >= -1.0,
+        "touch-down pass must not rubber-band past top (raw={raw_press})"
+    );
 
     // Drag upward by 140px in real SDL3 order: MOUSE_MOTION(TOUCH) -> FINGER_MOTION.
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 120.0, false), scale);
-    gui.handle(&finger_event(SDL_EVENT_FINGER_MOTION, 1, 0.5, 120.0 / 300.0), scale);
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 120.0, false),
+        scale,
+    );
+    gui.handle(
+        &finger_event(SDL_EVENT_FINGER_MOTION, 1, 0.5, 120.0 / 300.0),
+        scale,
+    );
     let (after_drag, _) = scroll_page(&mut gui, 0.16);
-    assert!(after_drag > 100.0, "real SDL3 drag should scroll down cleanly (offset={after_drag})");
+    assert!(
+        after_drag > 100.0,
+        "real SDL3 drag should scroll down cleanly (offset={after_drag})"
+    );
 
     // Real SDL3 touch-up order: MOUSE_BUTTON_UP(TOUCH) -> FINGER_UP.
-    gui.handle(&touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 200.0, 120.0, false), scale);
-    gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 1, 0.5, 120.0 / 300.0), scale);
+    gui.handle(
+        &touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 200.0, 120.0, false),
+        scale,
+    );
+    gui.handle(
+        &finger_event(SDL_EVENT_FINGER_UP, 1, 0.5, 120.0 / 300.0),
+        scale,
+    );
     let release_events = gui.take_events();
-    let gone_count = release_events.iter().filter(|e| matches!(e, Event::PointerGone)).count();
-    assert_eq!(gone_count, 1, "must emit exactly one PointerGone in real SDL3 release order: {release_events:?}");
+    let gone_count = release_events
+        .iter()
+        .filter(|e| matches!(e, Event::PointerGone))
+        .count();
+    assert_eq!(
+        gone_count, 1,
+        "must emit exactly one PointerGone in real SDL3 release order: {release_events:?}"
+    );
 }
 
 #[test]
 fn real_mouse_still_works_after_stranded_finger_down() {
-    let scale = Scale { pixels_per_point: 1.0, density: 1.0, size: Vec2::new(400.0, 300.0) };
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
     let mut gui = Gui::new();
     // Simulate a finger press whose release was routed away by a mode switch.
     gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 9, 0.5, 0.5), scale);
@@ -725,7 +1065,150 @@ fn real_mouse_still_works_after_stranded_finger_down() {
     assert!(gui.handle(&mouse, scale));
     let events = gui.take_events();
     assert!(
-        events.iter().any(|e| matches!(e, Event::PointerMoved(p) if *p == Pos2::new(123.0, 45.0))),
+        events
+            .iter()
+            .any(|e| matches!(e, Event::PointerMoved(p) if *p == Pos2::new(123.0, 45.0))),
         "real mouse motion must recover after stranded finger: {events:?}"
     );
+}
+
+/// iPhone Duo: a fold can lose a finger's release, and SDL then makes no mouse of any later finger.
+#[test]
+fn a_finger_taps_after_a_fold_lost_the_release_of_another_on_a_duo() {
+    use nightjar_desktop_ui::ui::safe_area::{Duo, MobileContext, set_mobile_context};
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
+    for duo in [true, false] {
+        let mut gui = Gui::new();
+        set_mobile_context(
+            &gui.ctx,
+            MobileContext {
+                touch_device: true,
+                duo: duo.then(Duo::default),
+                ..MobileContext::default()
+            },
+        );
+        gui.prime_touch(true);
+        scroll_page(&mut gui, 0.0);
+        scroll_page(&mut gui, 0.05);
+        for tap in 0..2 {
+            let start = 1.0 + tap as f64;
+            let mut clicks = 0;
+            gui.handle(
+                &finger_event(SDL_EVENT_FINGER_DOWN, 2 + tap as u64, 0.25, 0.15),
+                scale,
+            );
+            for n in 0..3 {
+                clicks += u32::from(scroll_page(&mut gui, start + 0.02 * n as f64).1);
+            }
+            gui.handle(
+                &finger_event(SDL_EVENT_FINGER_UP, 2 + tap as u64, 0.25, 0.15),
+                scale,
+            );
+            for n in 3..6 {
+                clicks += u32::from(scroll_page(&mut gui, start + 0.02 * n as f64).1);
+            }
+            assert_eq!(clicks, u32::from(duo), "tap {tap}, on a Duo: {duo}");
+        }
+    }
+}
+
+/// iPhone Duo: a finger that only holds the phone, as while folding it, does not stop another's taps.
+#[test]
+fn a_finger_taps_beside_one_that_rests_on_a_duo() {
+    use nightjar_desktop_ui::ui::safe_area::{Duo, MobileContext, set_mobile_context};
+    let scale = Scale {
+        pixels_per_point: 1.0,
+        density: 1.0,
+        size: Vec2::new(400.0, 300.0),
+    };
+    for (duo, rested, taps) in [
+        (true, true, true),
+        (true, false, false),
+        (false, true, false),
+    ] {
+        let mut gui = Gui::new();
+        set_mobile_context(
+            &gui.ctx,
+            MobileContext {
+                touch_device: true,
+                duo: duo.then(Duo::default),
+                ..MobileContext::default()
+            },
+        );
+        gui.prime_touch(true);
+        scroll_page(&mut gui, 0.0);
+        scroll_page(&mut gui, 0.05);
+        // The first finger, low on the page, and the mouse SDL makes of it.
+        gui.handle(
+            &touch_mouse(SDL_EVENT_MOUSE_MOTION, 200.0, 250.0, false),
+            scale,
+        );
+        gui.handle(
+            &touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 200.0, 250.0, true),
+            scale,
+        );
+        gui.handle(
+            &finger_event(SDL_EVENT_FINGER_DOWN, 1, 0.5, 250.0 / 300.0),
+            scale,
+        );
+        scroll_page(&mut gui, 0.1);
+        scroll_page(&mut gui, 0.15);
+        if rested {
+            let (at, since) = gui.resting.expect("the first finger");
+            gui.resting = Some((at, since - Duration::from_secs(1)));
+        }
+        // Two taps of another finger on the button: SDL makes no mouse of them.
+        for tap in 0..2 {
+            let start = 2.0 + f64::from(tap);
+            gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 2, 0.25, 0.15), scale);
+            let mut clicks = 0;
+            for n in 0..3 {
+                clicks += u32::from(scroll_page(&mut gui, start + 0.02 * f64::from(n)).1);
+            }
+            assert_eq!(clicks, 0, "no click before the finger lifts");
+            gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 2, 0.25, 0.15), scale);
+            for n in 3..6 {
+                let (offset, clicked) = scroll_page(&mut gui, start + 0.02 * f64::from(n));
+                assert_eq!(offset, 0.0, "the page stays");
+                clicks += u32::from(clicked);
+            }
+            assert_eq!(
+                clicks,
+                u32::from(taps),
+                "tap {tap}, on a Duo: {duo}, rested: {rested}"
+            );
+        }
+        // The first finger lifts: nothing clicks, and the next single finger taps as ever.
+        gui.handle(
+            &touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 200.0, 250.0, false),
+            scale,
+        );
+        gui.handle(
+            &finger_event(SDL_EVENT_FINGER_UP, 1, 0.5, 250.0 / 300.0),
+            scale,
+        );
+        assert!(!scroll_page(&mut gui, 5.0).1);
+        scroll_page(&mut gui, 5.05);
+        gui.handle(
+            &touch_mouse(SDL_EVENT_MOUSE_MOTION, 100.0, 45.0, false),
+            scale,
+        );
+        gui.handle(
+            &touch_mouse(SDL_EVENT_MOUSE_BUTTON_DOWN, 100.0, 45.0, true),
+            scale,
+        );
+        gui.handle(&finger_event(SDL_EVENT_FINGER_DOWN, 3, 0.25, 0.15), scale);
+        scroll_page(&mut gui, 5.1);
+        scroll_page(&mut gui, 5.15);
+        gui.handle(
+            &touch_mouse(SDL_EVENT_MOUSE_BUTTON_UP, 100.0, 45.0, false),
+            scale,
+        );
+        gui.handle(&finger_event(SDL_EVENT_FINGER_UP, 3, 0.25, 0.15), scale);
+        assert!(scroll_page(&mut gui, 5.2).1, "one finger alone");
+    }
 }

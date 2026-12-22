@@ -163,20 +163,33 @@ pub fn hotkey(settings: &str) -> Option<(Vec<u16>, u16)> {
 /// The game's program names: the programs in `folder` (up to 256), or the
 /// programs that are running.
 fn filter(folder: Option<&Path>, running: &[String]) -> String {
+    const MAX_FILTER_ENTRIES: usize = 50_000;
     let mut names: BTreeSet<String> = running.iter().map(|n| n.to_ascii_lowercase()).collect();
     if let Some(folder) = folder {
         let mut pending = vec![(folder.to_owned(), 0)];
+        let mut visited = 0usize;
         'walk: while let Some((dir, depth)) = pending.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 continue;
             };
             for entry in entries.flatten() {
+                visited += 1;
+                if visited > MAX_FILTER_ENTRIES {
+                    break 'walk;
+                }
+                let Ok(kind) = entry.file_type() else {
+                    continue;
+                };
+                if kind.is_symlink() {
+                    continue;
+                }
                 let path = entry.path();
-                if path.is_dir() && depth < 6 {
+                if kind.is_dir() && depth < 6 {
                     pending.push((path, depth + 1));
-                } else if path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+                } else if kind.is_file()
+                    && path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
                     && let Some(name) = path.file_name()
                 {
                     names.insert(name.to_string_lossy().to_ascii_lowercase());
@@ -192,6 +205,14 @@ fn filter(folder: Option<&Path>, running: &[String]) -> String {
 
 const OBSERVATION: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(250);
+const MAX_JOURNAL_BYTES: usize = 64 * 1024;
+const MAX_SETTINGS_BYTES: usize = 16 * 1024 * 1024;
+
+/// Serializes startup crash recovery, session profile writes, and teardown cleanup across
+/// `Settings.xml` and `.rubylight-lossless.journal.json`. Tracks the count of live applied
+/// sessions so startup recovery never tears down an active session.
+/// Always acquired before `Session::applied` when both are locked.
+static JOURNAL_LOCK: Mutex<usize> = Mutex::new(0);
 
 #[derive(Clone, Debug)]
 struct Sample {
@@ -252,6 +273,7 @@ fn prefilter_process(
     }
 }
 
+#[cfg(test)]
 fn cached_image_path<F: FnOnce(u32) -> Option<String>>(
     cache: &mut HashMap<(u32, u64), String>,
     identity: (u32, u64),
@@ -263,6 +285,20 @@ fn cached_image_path<F: FnOnce(u32) -> Option<String>>(
     let path = fetch(identity.0)?;
     cache.insert(identity, path.clone());
     Some(path)
+}
+
+fn cached_image_path_entry<F: FnOnce(u32) -> Option<String>>(
+    cache: &mut HashMap<(u32, u64), Option<String>>,
+    identity: (u32, u64),
+    fetch: F,
+) -> Option<String> {
+    if let Some(cached) = cache.get(&identity) {
+        return cached.clone();
+    }
+    // Negative-cache `None` so protected/anti-cheat PIDs are not re-probed on every tick.
+    let path = fetch(identity.0);
+    cache.insert(identity, path.clone());
+    path
 }
 
 fn eligible(
@@ -377,8 +413,14 @@ fn retarget<'a>(current: Option<&Sample>, selected: Option<&'a Sample>) -> Optio
     selected.filter(|next| current.is_none_or(|game| game.identity() != next.identity()))
 }
 /// Lossless Scaling for one running app.
+#[derive(Clone)]
 struct Applied {
     settings: PathBuf,
+    program: PathBuf,
+    session: u32,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SettingsJournal {
     program: PathBuf,
     session: u32,
 }
@@ -417,27 +459,33 @@ impl Session {
     }
     /// Close Lossless Scaling and remove the profile.
     pub fn stop(mut self) {
+        self.finish();
+    }
+
+    fn finish(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        let Some(applied) = self.applied.lock().unwrap().take() else {
+        let Some(applied) = self
+            .applied
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
             return;
         };
-        close_lossless(&applied.program, applied.session);
-        let settings = applied.settings;
-        let restored = read_settings(&settings)
-            .and_then(|text| without_profile(&text))
-            .and_then(|text| match text {
-                Some(text) => write_settings(&settings, text.as_bytes()),
-                None => Ok(()),
-            });
-        match restored {
-            Ok(()) => tracing::info!("closed Lossless Scaling and removed the stream's profile"),
+        match cleanup_applied(&applied) {
+            Ok(_) => tracing::info!("closed Lossless Scaling and removed the stream's profile"),
             Err(error) => {
                 tracing::warn!(error = %format!("{error:#}"), "the Lossless Scaling profile could not be removed")
             }
         }
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.finish();
     }
 }
 fn lossless_processes(program: &Path, session: u32) -> std::collections::BTreeMap<u32, u64> {
@@ -481,6 +529,57 @@ fn wait(stop: &AtomicBool, duration: Duration) -> bool {
     }
     !stop.load(Ordering::Acquire)
 }
+trait MonitorOps {
+    fn processes(&self) -> Result<Vec<butterpollo_session::steam::Process>>;
+    fn image_path(&self, pid: u32) -> Option<String>;
+    fn has_window(&self, pid: u32) -> bool;
+    fn usage(&self, pid: u32) -> Option<(u64, u64, u64)>;
+    fn is_alive(&self, pid: u32, started: u64) -> bool;
+    fn wait(&self, stop: &AtomicBool, duration: Duration) -> bool;
+    fn apply(&mut self, game: &Sample, folder: Option<&str>) -> Result<()>;
+}
+
+struct WinMonitor<'a> {
+    options: &'a Options,
+    program: &'a Path,
+    settings: &'a Path,
+    stop: &'a AtomicBool,
+    applied: &'a Mutex<Option<Applied>>,
+}
+
+impl MonitorOps for WinMonitor<'_> {
+    fn processes(&self) -> Result<Vec<butterpollo_session::steam::Process>> {
+        butterpollo_win_io::process::processes()
+    }
+    fn image_path(&self, pid: u32) -> Option<String> {
+        butterpollo_win_io::process::image_path(pid)
+    }
+    fn has_window(&self, pid: u32) -> bool {
+        !butterpollo_win_io::lossless::windows_of(pid).is_empty()
+    }
+    fn usage(&self, pid: u32) -> Option<(u64, u64, u64)> {
+        butterpollo_win_io::process::usage(pid)
+            .map(|usage| (usage.started, usage.cpu_time, usage.working_set))
+    }
+    fn is_alive(&self, pid: u32, started: u64) -> bool {
+        butterpollo_win_io::process::creation_time(pid) == started
+    }
+    fn wait(&self, stop: &AtomicBool, duration: Duration) -> bool {
+        wait(stop, duration)
+    }
+    fn apply(&mut self, game: &Sample, folder: Option<&str>) -> Result<()> {
+        apply_game(
+            self.options,
+            self.program,
+            self.settings,
+            game,
+            folder,
+            self.stop,
+            self.applied,
+        )
+    }
+}
+
 fn run(
     options: &Options,
     configured_program: &str,
@@ -493,10 +592,47 @@ fn run(
     let program = butterpollo_win_io::lossless::program(configured_program)
         .context("Lossless Scaling was not found; set its path in Settings")?;
     let settings = butterpollo_win_io::lossless::settings_path().context("no signed-in user")?;
+    if let Err(error) = recover_from_journal(&settings) {
+        tracing::warn!(error = %format!("{error:#}"), "failed to recover previous Lossless Scaling profile");
+    }
     let known: HashSet<(u32, u64)> = baseline.iter().map(|p| (p.pid, p.started)).collect();
     let (cpu_count, windows) = butterpollo_win_io::lossless::scoring_environment();
+    let mut ops = WinMonitor {
+        options,
+        program: &program,
+        settings: &settings,
+        stop,
+        applied,
+    };
+    monitor_with(
+        &known,
+        root_pid,
+        folder,
+        stop,
+        windows.as_deref(),
+        cpu_count,
+        OBSERVATION,
+        POLL,
+        Duration::from_secs(options.launch_delay),
+        &mut ops,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn monitor_with(
+    known: &HashSet<(u32, u64)>,
+    root_pid: u32,
+    folder: &(dyn Fn() -> Option<String> + Send),
+    stop: &AtomicBool,
+    windows: Option<&str>,
+    cpu_count: u32,
+    observation: Duration,
+    poll: Duration,
+    launch_delay: Duration,
+    ops: &mut impl MonitorOps,
+) -> Result<()> {
     let mut current: Option<Sample> = None;
-    let mut paths: HashMap<(u32, u64), String> = HashMap::new();
+    let mut paths: HashMap<(u32, u64), Option<String>> = HashMap::new();
     loop {
         let folder = folder().filter(|f| !f.trim().is_empty()).or_else(|| {
             current
@@ -506,23 +642,20 @@ fn run(
         });
         let started = Instant::now();
         let mut candidates = BTreeMap::new();
-        while started.elapsed() < OBSERVATION {
+        while started.elapsed() < observation {
             if stop.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let processes = butterpollo_win_io::process::processes()?;
+            let processes = ops.processes()?;
             let live: HashSet<(u32, u64)> = processes.iter().map(|p| (p.pid, p.started)).collect();
             paths.retain(|identity, _| live.contains(identity));
             let samples = processes
                 .into_iter()
-                .filter(|p| prefilter_process(p, &known, current.as_ref()))
+                .filter(|p| prefilter_process(p, known, current.as_ref()))
                 .filter_map(|process| {
                     let identity = (process.pid, process.started);
-                    let path = cached_image_path(
-                        &mut paths,
-                        identity,
-                        butterpollo_win_io::process::image_path,
-                    )?;
+                    let path =
+                        cached_image_path_entry(&mut paths, identity, |pid| ops.image_path(pid))?;
                     let mut sample = Sample {
                         windowed: true,
                         process,
@@ -530,28 +663,26 @@ fn run(
                         cpu_time: 0,
                         working_set: 0,
                     };
-                    if !eligible(&sample, &known, current.as_ref(), folder.as_deref()) {
+                    if !eligible(&sample, known, current.as_ref(), folder.as_deref()) {
                         return None;
                     }
                     if current.is_some() {
-                        sample.windowed =
-                            !butterpollo_win_io::lossless::windows_of(sample.process.pid)
-                                .is_empty();
+                        sample.windowed = ops.has_window(sample.process.pid);
                         if !sample.windowed {
                             return None;
                         }
                     }
-                    let usage = butterpollo_win_io::process::usage(sample.process.pid)?;
-                    if usage.started != sample.process.started {
+                    let (usage_started, cpu_time, working_set) = ops.usage(sample.process.pid)?;
+                    if usage_started != sample.process.started {
                         return None;
                     }
-                    sample.cpu_time = usage.cpu_time;
-                    sample.working_set = usage.working_set;
+                    sample.cpu_time = cpu_time;
+                    sample.working_set = working_set;
                     Some(sample)
                 })
                 .collect();
             observe(&mut candidates, samples, started.elapsed());
-            if !wait(stop, POLL) {
+            if !ops.wait(stop, poll) {
                 return Ok(());
             }
         }
@@ -560,7 +691,7 @@ fn run(
             current.as_ref().map_or(root_pid, |game| game.process.pid),
             folder.as_deref(),
             current.as_ref().map(|game| game.path.as_str()),
-            windows.as_deref(),
+            windows,
             cpu_count,
         )
         .or_else(|| {
@@ -572,22 +703,14 @@ fn run(
         let Some(game) = retarget(current.as_ref(), selected).cloned() else {
             continue;
         };
-        if current.is_none() && !wait(stop, Duration::from_secs(options.launch_delay)) {
+        if current.is_none() && !ops.wait(stop, launch_delay) {
             return Ok(());
         }
-        if butterpollo_win_io::process::creation_time(game.process.pid) != game.process.started {
+        if !ops.is_alive(game.process.pid, game.process.started) {
             continue;
         }
         tracing::info!(game = %game.process.name, pid = game.process.pid, "targeting Lossless Scaling at the game");
-        apply_game(
-            options,
-            &program,
-            &settings,
-            &game,
-            folder.as_deref(),
-            stop,
-            applied,
-        )?;
+        ops.apply(&game, folder.as_deref())?;
         current = Some(game);
     }
 }
@@ -626,14 +749,325 @@ fn refuse_reparse_points(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Runs a Lossless Scaling file operation as the signed-in Windows user so
+/// user-controlled AppData folders are never read, replaced, or deleted with
+/// SYSTEM privileges; unit tests run against temp directories as themselves.
+fn as_user<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    if cfg!(test) {
+        return work();
+    }
+    butterpollo_win_io::user_folder::as_user(work).map_err(|error| anyhow::anyhow!("{error}"))?
+}
+
+/// Pins the parent folder of `path` open without sharing deletion so it cannot
+/// be renamed or swapped to a junction between `refuse_reparse_points` and the
+/// file operation.
+fn hold_parent(path: &Path) -> Result<Option<butterpollo_win_io::process::Hold>> {
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    match butterpollo_win_io::process::Hold::new([parent]) {
+        Ok(hold) => Ok(Some(hold)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("opening {}", parent.display())),
+    }
+}
+
+fn read_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+
+    let file = {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        match options.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+        }
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("checking {}", path.display()))?;
+        anyhow::ensure!(
+            meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0,
+            "refusing reparse point in {}",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    anyhow::ensure!(
+        bytes.len() <= max_bytes,
+        "{} exceeds {} byte limit",
+        path.display(),
+        max_bytes
+    );
+    Ok(Some(bytes))
+}
+
 fn read_settings(path: &Path) -> Result<String> {
-    refuse_reparse_points(path)?;
-    std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))
+    as_user(|| {
+        let _hold = hold_parent(path)?;
+        refuse_reparse_points(path)?;
+        let bytes = read_bounded(path, MAX_SETTINGS_BYTES)?
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::NotFound, "settings file missing")
+            })
+            .with_context(|| format!("reading {}", path.display()))?;
+        String::from_utf8(bytes).with_context(|| format!("reading {}", path.display()))
+    })
 }
 
 fn write_settings(path: &Path, contents: &[u8]) -> Result<()> {
-    refuse_reparse_points(path)?;
-    butterpollo_session::state::atomic_write(path, contents)
+    as_user(|| {
+        let _hold = hold_parent(path)?;
+        refuse_reparse_points(path)?;
+        butterpollo_session::state::atomic_write(path, contents)
+    })
+}
+
+fn journal_path(settings: &Path) -> PathBuf {
+    settings.with_file_name(".rubylight-lossless.journal.json")
+}
+
+fn is_lossless_program(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| {
+            butterpollo_win_io::lossless::PROCESSES
+                .iter()
+                .any(|known| name.eq_ignore_ascii_case(known))
+        })
+}
+
+fn read_journal(settings: &Path) -> Result<Option<Vec<u8>>> {
+    let journal = journal_path(settings);
+    as_user(|| {
+        let _hold = hold_parent(&journal)?;
+        refuse_reparse_points(&journal)?;
+        read_bounded(&journal, MAX_JOURNAL_BYTES)
+    })
+}
+
+fn write_journal(settings: &Path, entry: &SettingsJournal) -> Result<()> {
+    let journal = journal_path(settings);
+    let bytes = serde_json::to_vec(entry)?;
+    as_user(|| {
+        let _hold = hold_parent(&journal)?;
+        refuse_reparse_points(&journal)?;
+        butterpollo_session::state::atomic_write(&journal, &bytes)
+    })
+}
+
+fn remove_journal(settings: &Path) -> Result<()> {
+    let journal = journal_path(settings);
+    as_user(|| {
+        let _hold = hold_parent(&journal)?;
+        refuse_reparse_points(&journal)?;
+        match std::fs::remove_file(&journal) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error).with_context(|| format!("removing {}", journal.display())),
+        }
+    })
+}
+
+fn restore_settings_file(settings: &Path) -> Result<()> {
+    let text = read_settings(settings)?;
+    if let Some(restored) = without_profile(&text)? {
+        write_settings(settings, restored.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn cleanup_applied(applied: &Applied) -> Result<()> {
+    cleanup_applied_with(applied, &JOURNAL_LOCK, close_lossless)
+}
+
+fn cleanup_applied_with(
+    applied: &Applied,
+    journal_lock: &Mutex<usize>,
+    close: impl FnOnce(&Path, u32),
+) -> Result<()> {
+    let mut active = journal_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *active = active.saturating_sub(1);
+    close(&applied.program, applied.session);
+    restore_settings_file(&applied.settings)?;
+    remove_journal(&applied.settings)
+}
+
+fn recover_from_journal(settings: &Path) -> Result<()> {
+    let current_session = butterpollo_win_io::process::current_session().ok();
+    recover_from_journal_with(settings, current_session, close_lossless)
+}
+
+fn recover_from_journal_with(
+    settings: &Path,
+    current_session: Option<u32>,
+    close: impl FnOnce(&Path, u32),
+) -> Result<()> {
+    recover_from_journal_with_lock(settings, current_session, close, &JOURNAL_LOCK)
+}
+
+fn recover_from_journal_with_lock(
+    settings: &Path,
+    current_session: Option<u32>,
+    close: impl FnOnce(&Path, u32),
+    journal_lock: &Mutex<usize>,
+) -> Result<()> {
+    let active = journal_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if *active > 0 {
+        return Ok(());
+    }
+    let Some(bytes) = read_journal(settings)? else {
+        return Ok(());
+    };
+    if let Ok(entry) = serde_json::from_slice::<SettingsJournal>(&bytes)
+        && is_lossless_program(&entry.program)
+        && current_session.is_some_and(|session| entry.session == session)
+    {
+        close(&entry.program, entry.session);
+    }
+    restore_settings_file(settings)?;
+    remove_journal(settings)
+}
+
+fn recover_on_startup_once() -> bool {
+    let Some(settings) = butterpollo_win_io::lossless::settings_path() else {
+        return false;
+    };
+    if let Err(error) = recover_from_journal(&settings) {
+        tracing::warn!(
+            error = %format!("{error:#}"),
+            "could not recover orphaned Lossless Scaling profile on startup"
+        );
+    }
+    true
+}
+
+/// Removes an orphaned `Settings.xml` profile recorded by a crashed Lossless Scaling session.
+pub fn recover_on_startup() {
+    let _ = recover_on_startup_once();
+}
+
+/// Runs startup orphaned-profile recovery, waiting for an interactive user
+/// sign-in when the host boots as SYSTEM at the login screen.
+pub async fn recover_on_startup_task(h: crate::state::Shared) {
+    loop {
+        if h.stop.load(Ordering::Acquire) {
+            return;
+        }
+        let done = tokio::task::spawn_blocking(recover_on_startup_once)
+            .await
+            .unwrap_or(true);
+        if done || !butterpollo_win_io::process::is_system() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+fn apply_settings_and_journal(
+    options: &Options,
+    program: &Path,
+    settings: &Path,
+    session: u32,
+    filter_text: &str,
+    applied: &Mutex<Option<Applied>>,
+) -> Result<String> {
+    apply_settings_and_journal_with(
+        options,
+        program,
+        settings,
+        session,
+        filter_text,
+        applied,
+        write_settings,
+    )
+}
+
+fn apply_settings_and_journal_with(
+    options: &Options,
+    program: &Path,
+    settings: &Path,
+    session: u32,
+    filter_text: &str,
+    applied: &Mutex<Option<Applied>>,
+    write_fn: impl FnOnce(&Path, &[u8]) -> Result<()>,
+) -> Result<String> {
+    apply_settings_and_journal_with_lock(
+        options,
+        program,
+        settings,
+        session,
+        filter_text,
+        applied,
+        write_fn,
+        &JOURNAL_LOCK,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_settings_and_journal_with_lock(
+    options: &Options,
+    program: &Path,
+    settings: &Path,
+    session: u32,
+    filter_text: &str,
+    applied: &Mutex<Option<Applied>>,
+    write_fn: impl FnOnce(&Path, &[u8]) -> Result<()>,
+    journal_lock: &Mutex<usize>,
+) -> Result<String> {
+    let mut active = journal_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let text = read_settings(settings)?;
+    let updated = with_profile(&text, &options.profile, filter_text)?;
+    let had_applied = applied
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_some();
+    write_journal(
+        settings,
+        &SettingsJournal {
+            program: program.to_owned(),
+            session,
+        },
+    )
+    .context("could not persist Lossless Scaling crash journal")?;
+    if let Err(error) = write_fn(settings, updated.as_bytes()) {
+        if !had_applied {
+            let _ = remove_journal(settings);
+        }
+        return Err(error);
+    }
+    *applied
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Applied {
+        settings: settings.to_owned(),
+        program: program.to_owned(),
+        session,
+    });
+    if !had_applied {
+        *active += 1;
+    }
+    Ok(updated)
 }
 
 fn apply_game(
@@ -650,23 +1084,14 @@ fn apply_game(
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }
-    let text = read_settings(settings)?;
-    let updated = with_profile(
-        &text,
-        &options.profile,
-        &filter(
-            folder
-                .map(Path::new)
-                .or_else(|| Path::new(&game.path).parent()),
-            std::slice::from_ref(&game.process.name),
-        ),
-    )?;
-    write_settings(settings, updated.as_bytes())?;
-    *applied.lock().unwrap() = Some(Applied {
-        settings: settings.to_owned(),
-        program: program.to_owned(),
-        session,
-    });
+    let filter_text = filter(
+        folder
+            .map(Path::new)
+            .or_else(|| Path::new(&game.path).parent()),
+        std::slice::from_ref(&game.process.name),
+    );
+    let updated =
+        apply_settings_and_journal(options, program, settings, session, &filter_text, applied)?;
     if stop.load(Ordering::Acquire) {
         return Ok(());
     }

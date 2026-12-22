@@ -159,14 +159,96 @@ public class GameRecoveryHandoffTest {
             }
             org.robolectric.shadows.ShadowLooper.idleMainLooper();
             assertNull("no attempt without a route", org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
+            android.app.Dialog waiting = game.spinner.dialog();
+            assertEquals(game.getString(R.string.open_play_waiting_network),
+                    waiting.<android.widget.TextView>findViewById(R.id.conn_word).getText().toString());
+            String attempt = game.getString(R.string.stream_recovery_attempt, 1, NightjarPolicyJni.RECOVERY_MAX_ATTEMPTS);
+            assertEquals(attempt, waiting.<android.widget.TextView>findViewById(R.id.conn_line).getText().toString());
             routed.set(true);
             Intent retry = awaitStartedActivity(game);
+            assertEquals("pc.test", retry.getStringExtra(Game.EXTRA_HOST));
             assertEquals(73, retry.getIntExtra(Game.EXTRA_APP_ID, 0));
             assertEquals("captured-game", retry.getStringExtra(Game.EXTRA_APP_UUID));
             assertEquals(1, retry.getIntExtra("RecoveryAttempts", 0));
             assertTrue(checks.get() >= 3);
         } finally {
             routed.set(true);
+            cleanupRecovery(game);
+        }
+    }
+
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void cancellationStopsAQueuedRetryBeforeTheNextActivityCanStart() throws Exception {
+        Game game = establishedGame();
+        try {
+            assertTrue(game.streamRecovery.tryAutomaticRecovery());
+            assertNotNull(game.pendingRecovery);
+            assertEquals(game.getString(R.string.lost_connection),
+                    game.spinner.dialog().<android.widget.TextView>findViewById(R.id.conn_word).getText().toString());
+            game.spinner.dialog().findViewById(R.id.conn_cancel).performClick();
+            assertTrue("cancel is synchronous", game.isFinishing());
+            assertNull(game.pendingRecovery);
+            assertFalse(game.recoveryHandoffInProgress);
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(5, java.util.concurrent.TimeUnit.SECONDS);
+            settleHandoff(game);
+            assertNull(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
+        } finally {
+            cleanupRecovery(game);
+        }
+    }
+
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void retryKeepsTheOriginalPcAndCannotTurnAResumeOrJoinIntoALaunch() throws Exception {
+        for (String kind : new String[] {"launch", "resume", "output", "join"}) {
+            Game game = recoveryGame();
+            try {
+                Intent intent = new Intent(game, Game.class).putExtra(Game.EXTRA_HOST, "pc.test")
+                        .putExtra(Game.EXTRA_PC_UUID, "pc-id").putExtra(Game.EXTRA_APP_ID, 73)
+                        .putExtra(Game.EXTRA_APP_UUID, "running-game");
+                game.app.setAppUuid("running-game");
+                if (kind.equals("resume")) intent.putExtra("RecoveryAttempts", 1);
+                if (kind.equals("output")) intent.putExtra("rubylight.outputResumeOnly", true);
+                if (kind.equals("join")) intent.putExtra(GameRecovery.EXTRA_JOIN_RUNNING, true);
+                game.setIntent(intent);
+                game.streamRecovery.isJoinRunningStream();
+                game.connected = false;
+                game.streamRecovery.showStartupFailure(game.getString(R.string.startup_connection_failed), false, false);
+                game.streamMenu.findViewById(R.id.conn_retry).performClick();
+                Intent retry = awaitStartedActivity(game);
+                assertEquals("pc-id", retry.getStringExtra(Game.EXTRA_PC_UUID));
+                assertEquals("pc.test", retry.getStringExtra(Game.EXTRA_HOST));
+                assertEquals(73, retry.getIntExtra(Game.EXTRA_APP_ID, 0));
+                assertEquals("running-game", retry.getStringExtra(Game.EXTRA_APP_UUID));
+                if (kind.equals("launch")) assertFalse(retry.getBooleanExtra("rubylight.outputResumeOnly", false));
+                else assertResumesOnly(retry);
+            } finally {
+                cleanupRecovery(game);
+            }
+        }
+    }
+
+    @Test
+    @Config(shadows = RecoveryBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void replacementActivityKeepsTheAttemptVisibleThroughEachStreamStage() {
+        Game game = recoveryGame();
+        try {
+            startStream(game, new Intent().putExtra("RecoveryAttempts", 2)
+                    .putExtra("RecoveryStarted", SystemClock.elapsedRealtime()));
+            game.connected = false;
+            game.connecting = true;
+            game.spinner = game.streamConnection.showConnecting(game.getString(R.string.conn_stage_finding),
+                    game.streamRecovery.attemptText(false));
+            android.app.Dialog dialog = game.spinner.dialog();
+            for (String stage : new String[] {"Name resolution", "RTSP handshake", "Video stream initialization"}) {
+                game.stageStarting(stage);
+                assertEquals(game.getString(GameConnection.stageText(stage)),
+                        dialog.<android.widget.TextView>findViewById(R.id.conn_word).getText().toString());
+                assertEquals(game.getString(R.string.stream_recovery_attempt, 2, NightjarPolicyJni.RECOVERY_MAX_ATTEMPTS),
+                        dialog.<android.widget.TextView>findViewById(R.id.conn_line).getText().toString());
+            }
+        } finally {
             cleanupRecovery(game);
         }
     }
@@ -345,6 +427,7 @@ public class GameRecoveryHandoffTest {
 
     private void assertPauseDuringHandoffShowsManualRecovery(boolean automatic) throws Exception {
         Game game = recoveryGame();
+        game.setIntent(new Intent(game, Game.class).putExtra(Game.EXTRA_PC_UUID, "pc-id"));
         java.util.concurrent.CountDownLatch stopEntered = new java.util.concurrent.CountDownLatch(1);
         java.util.concurrent.CountDownLatch stopReleased = new java.util.concurrent.CountDownLatch(1);
         ReflectionHelpers.setField(game, "conn", new NvConnection(null,
@@ -374,12 +457,13 @@ public class GameRecoveryHandoffTest {
             stopReleased.countDown();
             settleHandoff(game);
             assertNull(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
+            if (automatic) {
+                dialog.findViewById(R.id.conn_retry).performClick();
+                assertResumesOnly(awaitStartedActivity(game));
+            }
         } finally {
             stopReleased.countDown();
-            ReflectionHelpers.callInstanceMethod(game.streamRecovery, "cancelAutomaticRecovery");
-            android.app.Dialog dialog = ReflectionHelpers.getField(game, "streamMenu");
-            if (dialog != null) dialog.dismiss();
-            com.limelight.utils.SpinnerDialog.closeDialogs(game);
+            cleanupRecovery(game);
         }
     }
 }

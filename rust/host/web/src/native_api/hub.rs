@@ -136,7 +136,6 @@ pub(super) async fn put_profile(
 ) -> Reply {
     let client = caller(&h, &c)?;
     require(&client, LAUNCH, "Save synced profiles")?;
-    let host_control = native::host_control(&client);
     let if_match_header = request
         .headers()
         .get(header::IF_MATCH)
@@ -162,12 +161,16 @@ pub(super) async fn put_profile(
     })?;
 
     let outcome = tokio::task::spawn_blocking(move || {
+        // Recheck live pairing, Launch permission, and Host control right before saving.
+        let client = caller(&h, &c)?;
+        require(&client, LAUNCH, "Save synced profiles")?;
+        let host_control = native::host_control(&client);
         h.hub
             .put_profile(&id, &client, host_control, expected_rev, write)
+            .map_err(|error| Failure::internal("write hub-sync.json", error))
     })
     .await
-    .map_err(|error| Failure::internal("save synced profile", error))?
-    .map_err(|error| Failure::internal("write hub-sync.json", error))?;
+    .map_err(|error| Failure::internal("save synced profile", error))??;
 
     match outcome {
         Ok(outcome) => {
@@ -195,7 +198,6 @@ pub(super) async fn delete_profile(
 ) -> Reply {
     let client = caller(&h, &c)?;
     require(&client, LAUNCH, "Delete synced profiles")?;
-    let host_control = native::host_control(&client);
     let expected_rev = match headers.get(header::IF_MATCH).and_then(|v| v.to_str().ok()) {
         Some(raw) => parse_if_match_revision(raw).map_err(hub_failure_response)?,
         None => {
@@ -208,12 +210,16 @@ pub(super) async fn delete_profile(
     };
 
     let result = tokio::task::spawn_blocking(move || {
+        // Recheck live pairing, Launch permission, and Host control right before deleting.
+        let client = caller(&h, &c)?;
+        require(&client, LAUNCH, "Delete synced profiles")?;
+        let host_control = native::host_control(&client);
         h.hub
             .delete_profile(&id, &client, host_control, expected_rev)
+            .map_err(|error| Failure::internal("write hub-sync.json", error))
     })
     .await
-    .map_err(|error| Failure::internal("delete synced profile", error))?
-    .map_err(|error| Failure::internal("write hub-sync.json", error))?;
+    .map_err(|error| Failure::internal("delete synced profile", error))??;
 
     match result {
         Ok(deleted) => Ok(json(StatusCode::OK, &deleted)),
@@ -284,10 +290,23 @@ pub(super) async fn cover(
     }
 }
 
+struct HashWriter<'a>(&'a mut Sha256);
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.update(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn snapshot_etag(snapshot: &HubSnapshot, all_devices: bool) -> String {
     let mut hasher = Sha256::new();
     hasher.update([u8::from(all_devices)]);
-    hasher.update(serde_json::to_vec(snapshot).unwrap_or_default());
+    let _ = serde_json::to_writer(HashWriter(&mut hasher), snapshot);
     let digest = hex::encode(hasher.finalize());
     format!("\"rev:{}:{}\"", snapshot.snapshot_revision, &digest[..16])
 }
@@ -330,4 +349,54 @@ fn hub_error_http(err: HubError) -> Response {
         response.headers_mut().insert(header_name, val);
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rubylight_native_api::hub::CoverEntry;
+
+    #[test]
+    fn streaming_snapshot_etag_matches_full_json_sha256() {
+        let snapshot = HubSnapshot {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
+            snapshot_revision: 42,
+            host_unique_id: "host-1".into(),
+            generated_unix_ms: 0,
+            caller_device_uuid: "dev-1".into(),
+            capabilities_snapshot: HubCapabilitiesSnapshot {
+                api_version: 1,
+                features: vec!["hub_sync".into()],
+                permissions: rubylight_native_api::capabilities::Permissions {
+                    list: true,
+                    ..Default::default()
+                },
+                codecs: vec!["h264".into(), "hevc".into()],
+                virtual_display: true,
+                hdr: true,
+            },
+            covers: vec![CoverEntry {
+                app_id: 7,
+                app_uuid: "app-7".into(),
+                etag: "abc".into(),
+                bytes: 1234,
+                width: 600,
+                height: 900,
+                mime: "image/png".into(),
+                updated_unix_ms: 99,
+            }],
+            ..HubSnapshot::default()
+        };
+        for all_devices in [false, true] {
+            let mut hasher = Sha256::new();
+            hasher.update([u8::from(all_devices)]);
+            hasher.update(serde_json::to_vec(&snapshot).unwrap());
+            let expected = format!(
+                "\"rev:{}:{}\"",
+                snapshot.snapshot_revision,
+                &hex::encode(hasher.finalize())[..16]
+            );
+            assert_eq!(snapshot_etag(&snapshot, all_devices), expected);
+        }
+    }
 }

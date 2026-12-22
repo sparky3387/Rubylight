@@ -390,6 +390,55 @@ public class GameEscapeAndStylusTest {
         assertTrue("Mouse middle-button release must not trigger stylus tertiary mapping", conn.keys.isEmpty());
     }
 
+    @Test
+    public void cancelNativePenSendsCancelAllOnFocusLossAndUngrabWithoutDuplicates() {
+        RecordingConn conn = new RecordingConn();
+        conn.penSupported = true;
+        Game game = createGame(conn);
+        game.inputCaptureProvider.enableCapture();
+        com.limelight.ui.StreamView streamView = new com.limelight.ui.StreamView(game);
+        streamView.layout(0, 0, 1000, 500);
+        ReflectionHelpers.setField(game, "streamView", streamView);
+
+        GameMouseInput mouse = ReflectionHelpers.getField(game.touchInput, "mouseInput");
+        String expectedCancel = com.limelight.nvstream.jni.MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL
+                + ":" + com.limelight.nvstream.jni.MoonBridge.LI_TOOL_TYPE_UNKNOWN + ":0";
+
+        // 1. Active native pen contact followed by window focus loss sends LI_TOUCH_EVENT_CANCEL_ALL once.
+        MotionEvent down = stylusMotion(MotionEvent.ACTION_DOWN, MotionEvent.TOOL_TYPE_STYLUS, 0);
+        try {
+            mouse.handleMouseOrStylusEvent(streamView, down, InputDevice.SOURCE_STYLUS, null);
+        } finally {
+            down.recycle();
+        }
+        assertEquals(1, conn.penEvents.size());
+        conn.penEvents.clear();
+
+        GameLifecycle lifecycle = ReflectionHelpers.getField(game, "lifecycle");
+        lifecycle.onWindowFocusChanged(false);
+        assertEquals("Focus loss must send LI_TOUCH_EVENT_CANCEL_ALL once for active native pen",
+                Arrays.asList(expectedCancel), conn.penEvents);
+
+        // Calling cancelNativePen again while inactive must not emit duplicate cancel packets.
+        conn.penEvents.clear();
+        mouse.cancelNativePen();
+        assertTrue("Inactive pen must not emit duplicate LI_TOUCH_EVENT_CANCEL_ALL", conn.penEvents.isEmpty());
+
+        // 2. Active native pen hover followed by ungrabbing input sends LI_TOUCH_EVENT_CANCEL_ALL once.
+        MotionEvent hover = stylusMotion(MotionEvent.ACTION_HOVER_MOVE, MotionEvent.TOOL_TYPE_STYLUS, 0);
+        try {
+            mouse.handleMouseOrStylusEvent(streamView, hover, InputDevice.SOURCE_STYLUS, null);
+        } finally {
+            hover.recycle();
+        }
+        assertEquals(1, conn.penEvents.size());
+        conn.penEvents.clear();
+
+        game.touchInput.setInputGrabState(false);
+        assertEquals("Input ungrab must send LI_TOUCH_EVENT_CANCEL_ALL for active native pen hover",
+                Arrays.asList(expectedCancel), conn.penEvents);
+    }
+
     private static MotionEvent mouseMotion(int action, int buttonState) {
         MotionEvent.PointerProperties[] props = {new MotionEvent.PointerProperties()};
         props[0].id = 0;

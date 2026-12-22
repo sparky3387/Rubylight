@@ -251,6 +251,9 @@ impl Hosts {
         let kept = self.wake_relay_keys.get(&host.record.unique_id);
         match super::wake_relay::choose_wake_path(offline, on_network, kept.as_ref()) {
             super::wake_relay::WakePath::Lan => WakeStart::Lan,
+            // A routed LAN or a missing subnet hint can look like an away network.
+            // As on Android, try the magic packets and show the relay hint on timeout.
+            super::wake_relay::WakePath::NoRelay if host.record.can_wake() => WakeStart::Lan,
             super::wake_relay::WakePath::NoRelay => WakeStart::NoRelay {
                 name: host.display_name().to_owned(),
             },

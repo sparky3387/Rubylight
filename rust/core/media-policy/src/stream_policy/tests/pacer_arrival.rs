@@ -65,40 +65,81 @@ fn a_vrr_stream_claims_on_arrival_but_never_faster_than_the_stream_rate() {
             .all(|(claim, presented)| (claim - presented - 0.2).abs() < 1e-6)
     );
 }
-/// The host's VRR loop: a new frame is claimed through the pacer; an
-/// unchanged picture is sent again `repeat` ms after the last encode. Every
+/// The host's VRR loop with the configured static refresh rate. Every
 /// encode counts toward the stream rate. Returns the encodes, the game frames
 /// claimed and the longest wait of a claimed game frame, in milliseconds.
-fn vrr_with_repeats(period: f64, frames: &[f64], repeat: f64) -> (usize, usize, f64) {
+fn vrr_with_repeats(fps: u32, frames: &[f64], minimum: &str) -> (usize, usize, f64) {
+    let stream = Negotiated {
+        fps,
+        vrr_low_latency: true,
+        ..Default::default()
+    };
+    let rates = crate::reconfigure::Rates::new(&stream, minimum);
+    let period = 1000. / f64::from(fps);
     let start = Instant::now();
     let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.);
-    let mut pacer = Pacer::new(start, Duration::from_secs_f64(period / 1000.))
+    let mut pacer = Pacer::new(start, rates.period)
         .with_prediction(false)
         .with_source_phase(false)
         .with_spacing(0.5);
     let (mut encodes, mut claimed, mut longest) = (0, 0, 0f64);
-    let (mut next, mut newest, mut encoded_at) = (0, None, 0.);
+    let (mut next, mut newest, mut encoded_at, mut picture) = (0, None, start, start);
     for step in 0..=((frames.last().unwrap() + period) * 20.) as usize {
         let now = step as f64 / 20.;
         while next < frames.len() && frames[next] <= now {
             newest = Some(frames[next]);
             next += 1;
         }
+        let repeat = rates.static_period_for(Some(at(now) - picture));
         let encode = match newest {
             Some(presented) => pacer.decide(at(now), at(presented), None) == Pace::Claim,
-            None => now >= encoded_at + repeat,
+            None => at(now) >= pacer.resend_at(encoded_at + repeat, at(now)),
         };
         if encode {
+            encoded_at = resend_anchor(encoded_at, at(now), repeat, newest.is_some(), false);
             if let Some(presented) = newest.take() {
+                picture = at(presented);
                 claimed += 1;
                 longest = longest.max(now - presented);
             }
             pacer.claimed(at(now));
             encodes += 1;
-            encoded_at = now;
         }
     }
     (encodes, claimed, longest)
+}
+#[test]
+fn vrr_idle_refresh_leaves_room_for_real_frames() {
+    for fps in [24., 30., 60., 120.] {
+        let frames: Vec<_> = (0..120).map(|i| f64::from(i) * 1000. / fps).collect();
+        let (encodes, claimed, longest) = vrr_with_repeats(120, &frames, "");
+        assert_eq!((encodes, claimed), (frames.len(), frames.len()));
+        assert!(longest < 0.1, "{fps} fps: {longest} ms");
+    }
+    // Five repeats through 250 ms, then 48 over the next second. A moving
+    // window resumes 10 ms after the last repeat, before the next one is due.
+    let frames = [0., 1260., 1293., 1326.];
+    let (encodes, claimed, longest) = vrr_with_repeats(120, &frames, "");
+    assert_eq!((encodes - claimed, claimed), (53, frames.len()));
+    assert!(longest < 0.1, "{longest} ms");
+    let (encodes, claimed, _) = vrr_with_repeats(120, &frames, "20");
+    assert_eq!(encodes - claimed, 25);
+
+    // Resume at different offsets across a 48 Hz repeat. A just-sent repeat
+    // can consume the usual half-frame spacing, never a full repeat interval.
+    for fps in [60, 120] {
+        let frame = 1000. / f64::from(fps);
+        for offset in 0..=21 {
+            let resume = 271. + f64::from(offset);
+            let frames = [0., resume, resume + frame, resume + 2. * frame];
+            let (_, claimed, wait) = vrr_with_repeats(fps, &frames, "");
+            assert_eq!(claimed, frames.len());
+            assert!(
+                wait <= frame / 2. + 0.1,
+                "{fps} fps at {resume} ms: {wait} ms"
+            );
+        }
+    }
 }
 #[test]
 fn repeats_count_toward_the_stream_rate() {
@@ -112,9 +153,9 @@ fn repeats_count_toward_the_stream_rate() {
         })
         .collect();
     let seconds = frames.last().unwrap() / 1000.;
-    // The default minimum of 20 fps: no repeat while the game runs, every
+    // Automatic refresh: no repeat while the game runs, every
     // frame claimed the moment it arrives.
-    let (encodes, claimed, longest) = vrr_with_repeats(10., &frames, 50.);
+    let (encodes, claimed, longest) = vrr_with_repeats(100, &frames, "");
     assert_eq!((encodes, claimed), (frames.len(), frames.len()));
     assert!(longest < 0.1, "{longest} ms");
     // A minimum at the stream rate, PyroWave's old default, resends after
@@ -122,7 +163,7 @@ fn repeats_count_toward_the_stream_rate() {
     // 158 fps. Counted, it stays at the stream rate; the game frames that
     // follow a repeat wait for room instead, up to a period, and a few are
     // replaced by the next before they go out.
-    let (encodes, claimed, longest) = vrr_with_repeats(10., &frames, 10.);
+    let (encodes, claimed, longest) = vrr_with_repeats(100, &frames, "100");
     let fps = encodes as f64 / seconds;
     assert!(fps <= 102., "{fps} fps");
     assert!(claimed * 100 >= frames.len() * 95, "{claimed} claimed");
@@ -279,6 +320,178 @@ fn slower_sources_are_claimed_on_arrival() {
                 .all(|(claim, presented)| claim - presented <= 0.5 + 1e-6)
         );
     }
+}
+#[test]
+fn hybrid_pacing_puts_a_surplus_source_on_fixed_stream_slots() {
+    // A 240 Hz driver/desktop source on a 120 fps stream with capture and
+    // presentation jitter: fresh frames keep a fixed stream slot instead of
+    // inheriting the source's arrival jitter, while each claim still uses the
+    // newest capture available at its slot.
+    let frames = source(1000. / 240., 2., |i| if i % 7 == 0 { 0.6 } else { 0. });
+    let claims = simulate_with(
+        PERIOD,
+        &frames,
+        |i| if i % 5 == 0 { 0.8 } else { 0.2 },
+        |pacer| pacer.with_hybrid(true),
+    );
+    let steady = &claims[10..];
+    assert!(steady.len() >= 220, "only {} claims", steady.len());
+    for pair in steady.windows(2) {
+        let interval = pair[1].0 - pair[0].0;
+        assert!(
+            (interval - PERIOD).abs() < 0.02,
+            "slot interval {interval} ms"
+        );
+    }
+    for (claim, presented) in steady {
+        // The newest detected capture at the slot: at most one source interval
+        // plus the injected source jitter and detection delay old.
+        assert!(
+            *claim - *presented <= 1000. / 240. + 0.6 + 0.8 + 0.1,
+            "claimed for {} ms",
+            claim - presented
+        );
+    }
+    // Slower and stream-rate sources keep arrival pacing with hybrid on.
+    let slower = source(1000. / 60., 1., |_| 0.);
+    let claims = simulate_with(PERIOD, &slower, |_| 0.2, |pacer| pacer.with_hybrid(true));
+    assert_eq!(claims.len(), slower.len());
+}
+#[test]
+fn hybrid_pacing_restarts_its_slot_after_a_missed_slot() {
+    let start = Instant::now();
+    let period = Duration::from_secs_f64(PERIOD / 1000.);
+    let source_interval = Duration::from_millis(4);
+    let mut pacer = Pacer::new(start, period).with_hybrid(true);
+    assert_eq!(
+        pacer.decide(start, start, Some(source_interval)),
+        Pace::Claim
+    );
+    pacer.claimed(start);
+    // A capture five milliseconds past the next slot claims late and must
+    // give the following picture a full period rather than a 3.3 ms gap.
+    let late = start + period + Duration::from_millis(5);
+    assert_eq!(pacer.decide(late, late, Some(source_interval)), Pace::Claim);
+    pacer.claimed(late);
+    let near = late + period - Duration::from_millis(1);
+    assert_eq!(
+        pacer.decide(near, near, Some(source_interval)),
+        Pace::WaitUntil(late + period)
+    );
+    assert_eq!(
+        pacer.decide(late + period, late + period, Some(source_interval)),
+        Pace::Claim
+    );
+}
+#[test]
+fn hybrid_slot_advances_only_on_claim_and_resets_on_rate_or_phase_lock_change() {
+    let start = Instant::now();
+    let period_120 = Duration::from_nanos(8_333_333);
+    let period_60 = Duration::from_nanos(16_666_666);
+    let source_240 = Some(Duration::from_nanos(4_166_667));
+    let mut pacer = Pacer::new(start, period_120).with_hybrid(true);
+
+    // First claim initializes the slot only once confirmed.
+    assert_eq!(pacer.decide(start, start, source_240), Pace::Claim);
+    // Simulated backpressure/shed: retry 500 us later must still claim immediately,
+    // not skip an entire period.
+    let retry = start + Duration::from_micros(500);
+    assert_eq!(pacer.decide(retry, retry, source_240), Pace::Claim);
+    pacer.claimed_at(retry, retry);
+
+    // Next slot stays anchored to `start + period_120` within timer noise (`< period / 8`).
+    assert_eq!(
+        pacer.decide(retry + Duration::from_millis(1), retry, source_240),
+        Pace::WaitUntil(start + period_120)
+    );
+
+    // Period switch clears the old slot instead of waiting for the stale 120 Hz deadline.
+    let at_switch = start + Duration::from_millis(2);
+    pacer.set_period(at_switch, period_60);
+    assert_eq!(
+        pacer.decide(at_switch, at_switch, source_240),
+        Pace::WaitUntil(retry + period_60)
+    );
+    let at_60_slot = retry + period_60;
+    assert_eq!(
+        pacer.decide(at_60_slot, at_60_slot, source_240),
+        Pace::Claim
+    );
+    pacer.claimed_at(at_60_slot, at_60_slot);
+    assert_eq!(
+        pacer.decide(
+            at_60_slot + Duration::from_millis(1),
+            at_60_slot,
+            source_240
+        ),
+        Pace::WaitUntil(at_60_slot + period_60)
+    );
+
+    // Phase-lock toggle clears the hybrid slot so it re-derives from last_claim + period.
+    let at_lock = at_60_slot + period_60;
+    pacer.set_phase_locked(at_lock, true);
+    pacer.set_phase_locked(at_lock, false);
+    assert_eq!(pacer.decide(at_lock, at_lock, source_240), Pace::Claim);
+    // Bypass claim (IDR/rebuild without decide_capture) clears hybrid_slot instead
+    // of keeping a stale slot phase.
+    let at_reset = at_lock + Duration::from_millis(1);
+    pacer.reset_source_phase();
+    pacer.claimed_at(at_reset, at_reset);
+    assert_eq!(
+        pacer.decide(at_reset + Duration::from_millis(1), at_reset, source_240),
+        Pace::WaitUntil(at_reset + period_60)
+    );
+}
+#[test]
+fn hybrid_does_not_drain_grace_budget() {
+    let start = Instant::now();
+    let period = Duration::from_nanos(8_333_333);
+    let source_240 = Some(Duration::from_nanos(4_166_667));
+    let mut pacer = Pacer::new(start, period).with_hybrid(true);
+    // Drain credit below CLAIM_CREDIT so credit-based arrival would call lend_grace.
+    // Hybrid repays the unpaced burst via allowed_at without draining grace.
+    pacer.claimed_at(start, start);
+    pacer.claimed_at(start, start);
+    let grace_before = pacer.grace();
+    let at_slot = start + period;
+    let Pace::WaitUntil(repaid_at) = pacer.decide(at_slot, at_slot, source_240) else {
+        panic!("expected hybrid to repay negative credit from unpaced burst");
+    };
+    assert!(repaid_at > at_slot);
+    assert!(
+        (pacer.grace() - grace_before).abs() < 1e-12,
+        "hybrid pacing drained grace from {grace_before} to {}",
+        pacer.grace()
+    );
+    assert_eq!(pacer.decide(repaid_at, repaid_at, source_240), Pace::Claim);
+    pacer.claimed_at(repaid_at, repaid_at);
+    // After repayment, hybrid returns cleanly to fixed 1-period slots.
+    assert_eq!(
+        pacer.decide(repaid_at + Duration::from_millis(1), repaid_at, source_240),
+        Pace::WaitUntil(repaid_at + period)
+    );
+    assert_eq!(
+        pacer.decide(repaid_at + period, repaid_at + period, source_240),
+        Pace::Claim
+    );
+}
+#[test]
+fn hybrid_cancel_clears_stale_slot_on_bypass_claim() {
+    let start = Instant::now();
+    let period = Duration::from_nanos(8_333_333);
+    let source_240 = Some(Duration::from_nanos(4_166_667));
+    let mut pacer = Pacer::new(start, period).with_hybrid(true);
+    assert_eq!(pacer.decide(start, start, source_240), Pace::Claim);
+    // An earlier decide handed out `start`, then backpressure deferred the claim
+    // and an IDR bypassed `decide_capture` at `start + 500 us`.
+    pacer.cancel_hybrid_claim();
+    let bypass = start + Duration::from_micros(500);
+    pacer.claimed_at(bypass, bypass);
+    // The next slot must anchor to `bypass + period`, not stale `start + period`.
+    assert_eq!(
+        pacer.decide(bypass + Duration::from_millis(1), bypass, source_240),
+        Pace::WaitUntil(bypass + period)
+    );
 }
 #[test]
 fn an_unaligned_faster_source_stays_fresh_and_within_the_stream_rate() {
@@ -670,6 +883,332 @@ fn dropped_240hz_refreshes_bound_prediction_before_late_send_gap() {
             .iter()
             .all(|(claim, p)| (claim - p - 0.05).abs() < 1e-6)
     );
+}
+
+#[test]
+fn leading_push_composition_does_not_drop_the_real_game_frame() {
+    // Without WGC phase learning (idd-push), Freshness cannot distinguish a
+    // stray desktop update 0.7 ms before a real game frame from a trailing
+    // duplicate. Never defer the second capture past the next game frame.
+    for fps in [60., 120., 144., 240.] {
+        let period = 1000. / fps;
+        let mut frames = source(period, 1.5, |_| 0.);
+        frames[40] += 0.4;
+        frames[44] += 0.4;
+        let mut captures = Vec::with_capacity(frames.len() + 1);
+        for (i, &at) in frames.iter().enumerate() {
+            if i == 45 {
+                captures.push(at - 0.7);
+            }
+            captures.push(at);
+        }
+        let claims = simulate_captures(period, &captures, |_| 0.1, |p| p);
+        assert!(
+            claims.iter().any(|&(_, at)| (at - frames[45]).abs() < 1e-6),
+            "{fps} fps dropped real game frame 45"
+        );
+    }
+}
+
+fn cursor_cadence(start: Instant) -> impl FnMut(&mut Pacer, Instant, bool) -> Option<Duration> {
+    let mut cadence = crate::capture_policy::Freshness::default();
+    move |pacer, at, updated| {
+        cadence.observe_capture((at - start).as_nanos() as u64, 100_000, None, updated);
+        pacer.observe_source_rate(cadence.mean_interval().map(Duration::from_nanos));
+        pacer.observe_picture(
+            cadence
+                .picture_start()
+                .map(|ns| start + Duration::from_nanos(ns)),
+            cadence.late_picture_interval().map(Duration::from_nanos),
+        );
+        cadence.picture_interval().map(Duration::from_nanos)
+    }
+}
+
+#[test]
+fn in_video_cursor_cannot_take_a_capped_games_slot_or_defer_forever() {
+    let start = Instant::now();
+    let period = Duration::from_nanos(16_666_666);
+    let mut pacer = Pacer::new(start, period);
+    let delay = Duration::from_micros(100);
+    let mut observe = cursor_cadence(start);
+    for i in 0..=120 {
+        let at = start + period * i;
+        let interval = observe(&mut pacer, at, true);
+        assert_eq!(pacer.decide(at + delay, at, interval), Pace::Claim);
+        pacer.claimed(at + delay);
+        if i < 16 {
+            continue;
+        }
+        // The pushed desktop's cached texture is published again for each
+        // pointer move, including one after credit has already refilled.
+        let mut deadline = None;
+        for offset in [1, 8, 15, 16] {
+            let cursor = at + Duration::from_millis(offset);
+            let interval = observe(&mut pacer, cursor, false);
+            let Pace::WaitUntil(due) =
+                pacer.decide_composited_cursor(cursor + delay, cursor, interval, None)
+            else {
+                panic!("cursor claimed before game frame {}", i + 1);
+            };
+            assert!(due > at + period + delay && due <= at + period + period / 4);
+            assert_eq!(due, *deadline.get_or_insert(due));
+            if i == 120 && offset == 16 {
+                // The game stops. The last cursor still goes out.
+                assert_eq!(
+                    pacer.decide_composited_cursor(due, cursor, interval, None),
+                    Pace::Claim
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_cursor_during_a_late_refresh_does_not_leave_a_capped_game_short_of_credit() {
+    // #291: a 60 fps game on a 120 Hz desktop misses one refresh, then
+    // catches up. The next desktop carries the latest pointer with it.
+    let start = Instant::now();
+    let period = Duration::from_nanos(16_666_666);
+    let delay = Duration::from_micros(100);
+    let mut pacer = Pacer::new(start, period);
+    let mut observe = cursor_cadence(start);
+    for i in 0..300 {
+        let mut at = start + period * i;
+        // First an isolated miss, then eight in one timing window.
+        if i == 32 || (100..260).contains(&i) && i % 20 == 0 {
+            for cursor in [at - period / 2, at + Duration::from_millis(2)] {
+                let interval = observe(&mut pacer, cursor, false);
+                assert!(matches!(
+                    pacer.decide_composited_cursor(cursor, cursor, interval, Some(120)),
+                    Pace::WaitUntil(due) if due > at + period / 2 + delay
+                ));
+            }
+            at += period / 2;
+        }
+        let interval = observe(&mut pacer, at, true);
+        let ready = at + delay;
+        let claim = match pacer.decide(ready, at, interval) {
+            Pace::Claim => ready,
+            Pace::WaitUntil(due) => due,
+        };
+        // Only the short catch-up interval can hit the spacing floor.
+        // There must be no credit wait on subsequent game frames.
+        let spaced = pacer
+            .last_claim
+            .map_or(ready, |last| last + period.mul_f64(0.75));
+        assert_eq!(claim, ready.max(spaced), "frame {i}");
+        pacer.claimed_at(claim, at);
+    }
+}
+
+#[test]
+fn cursor_wait_covers_at_most_one_extra_refresh_and_does_not_slide() {
+    let start = Instant::now();
+    let period = Duration::from_nanos(16_666_666);
+    let interval = Some(period);
+    for (hz, extra) in [
+        (None, Duration::ZERO),
+        (Some(0), Duration::ZERO),
+        (Some(60), Duration::ZERO),
+        (Some(120), period / 2),
+        (Some(240), period / 4),
+    ] {
+        let mut pacer = Pacer::new(start, period);
+        pacer.observe_picture(Some(start), interval);
+        pacer.observe_source_rate(interval);
+        pacer.claimed_at(start, start);
+        let due = start + period + extra + Duration::from_millis(1);
+        for cursor in [start + period / 2, due - Duration::from_micros(1)] {
+            assert_eq!(
+                pacer.decide_composited_cursor(cursor, cursor, interval, hz),
+                Pace::WaitUntil(due)
+            );
+        }
+        assert_eq!(
+            pacer.decide_composited_cursor(due, due, interval, hz),
+            Pace::Claim
+        );
+    }
+}
+
+#[test]
+fn cursor_prediction_leaves_unpaced_or_slow_motion_alone() {
+    let start = Instant::now();
+    let period = Duration::from_nanos(16_666_666);
+    for (enabled, interval) in [
+        (false, Some(period)),
+        (true, None),
+        (true, Some(period * 2)),
+    ] {
+        let mut pacer = Pacer::new(start, period).with_prediction(enabled);
+        pacer.observe_picture(Some(start), interval);
+        pacer.observe_source_rate(interval);
+        pacer.claimed_at(start, start);
+        let cursor = start + Duration::from_millis(15);
+        assert_eq!(
+            pacer.decide_composited_cursor(cursor, cursor, interval, Some(120)),
+            Pace::Claim
+        );
+    }
+}
+
+#[test]
+fn cursor_updates_below_stream_rate_do_not_delay_incoming_game_frames() {
+    // 60 fps and 90 fps games on a 120 fps stream / 240 Hz virtual display
+    // with continuous 240 Hz pointer motion: cursor-only claims must never
+    // steal spacing from an incoming game frame, while early-interval cursor
+    // moves at 60 fps still render and a stopped game still flushes promptly.
+    let start = Instant::now();
+    let stream_period = Duration::from_nanos(8_333_333);
+    let delay = Duration::from_micros(100);
+    for (game_interval, expect_early_cursor) in [
+        (Duration::from_nanos(16_666_666), true), // 60 fps on 120 fps
+        (Duration::from_nanos(11_111_111), false), // 90 fps on 120 fps
+    ] {
+        let mut pacer = Pacer::new(start, stream_period);
+        let mut observe = cursor_cadence(start);
+        let mut early_cursor_claims = 0usize;
+        for i in 0..180u32 {
+            let at = start + game_interval * i;
+            let interval = observe(&mut pacer, at, true);
+            let ready = at + delay;
+            let claim = match pacer.decide(ready, at, interval) {
+                Pace::Claim => ready,
+                Pace::WaitUntil(due) => due,
+            };
+            assert_eq!(
+                claim, ready,
+                "game frame {i} ({game_interval:?}) delayed by cursor-only claim"
+            );
+            pacer.claimed_at(claim, at);
+
+            // Simulate pointer updates every ~4.17 ms (240 Hz) between game frames.
+            if i >= 12 {
+                let mut cursor = at + Duration::from_micros(4_167);
+                let next_game = at + game_interval;
+                while cursor < next_game {
+                    let c_interval = observe(&mut pacer, cursor, false);
+                    if pacer.decide_composited_cursor(cursor, cursor, c_interval, Some(240))
+                        == Pace::Claim
+                    {
+                        pacer.claimed_at(cursor, cursor);
+                        early_cursor_claims += 1;
+                    }
+                    cursor += Duration::from_micros(4_167);
+                }
+            }
+        }
+        if expect_early_cursor {
+            assert!(
+                early_cursor_claims > 0,
+                "60 fps game should still allow early-interval cursor updates"
+            );
+        } else {
+            assert_eq!(
+                early_cursor_claims, 0,
+                "90 fps game must defer colliding cursor updates"
+            );
+        }
+
+        // Once the game stops producing pictures, the cursor flushes cleanly at due.
+        let last_game = start + game_interval * 179;
+        let stopped_cursor = last_game + game_interval + Duration::from_millis(2);
+        assert_eq!(
+            pacer.decide_composited_cursor(
+                stopped_cursor,
+                stopped_cursor,
+                Some(game_interval),
+                Some(240),
+            ),
+            Pace::Claim
+        );
+    }
+}
+
+#[test]
+fn occasional_second_wgc_compositions_do_not_take_a_120_hz_games_next_slot() {
+    // At 120 fps an occasional second composition is too sparse to make the
+    // source look faster. It still belongs to the picture just encoded.
+    for every in [20, 30, 60] {
+        let frames: Vec<_> = (0..2400)
+            .map(|i| i as f64 * PERIOD + 0.65 * noise(i, 101))
+            .collect();
+        let mut captures = Vec::new();
+        for (i, &at) in frames.iter().enumerate() {
+            captures.push(at);
+            if i >= 120 && i % every == 0 {
+                captures.push(at + 0.95);
+            }
+        }
+        let claims = simulate_captures(PERIOD, &captures, |_| 0.48, |p| p.with_source_phase(true));
+        assert_eq!(
+            game_frames_shown(&claims, &frames),
+            (0, 0, 0),
+            "every {every}"
+        );
+        assert_eq!(claims.len(), frames.len(), "every {every}");
+        assert!(claims.iter().all(|(claim, at)| claim - at < 0.481));
+    }
+}
+
+#[test]
+fn only_a_second_composition_of_a_claimed_picture_gets_the_extra_wait() {
+    let start = Instant::now();
+    let period = Duration::from_nanos(8_333_333);
+    let delay = Duration::from_micros(480);
+    let second = Duration::from_micros(950);
+    for (offset, desktop_updated, expect_wait) in [
+        (second, true, true),
+        // A cursor-only acquisition also shares the previous picture's start.
+        (second, false, false),
+        // The game switches to 240 Hz. Its first new picture arrives while
+        // the recent median still says 120 Hz.
+        (period / 2, true, false),
+    ] {
+        let mut cadence = crate::capture_policy::Freshness::default();
+        let mut pacer = Pacer::new(start, period).with_source_phase(true);
+        let at = |ns| start + Duration::from_nanos(ns);
+        let mut observe = |pacer: &mut Pacer, time: Duration, updated| {
+            cadence.observe_capture(
+                time.as_nanos() as u64,
+                delay.as_nanos() as u64,
+                None,
+                updated,
+            );
+            pacer.observe_source(start + time);
+            pacer.observe_source_rate(cadence.mean_interval().map(Duration::from_nanos));
+            pacer.observe_picture(
+                cadence.picture_start().map(at),
+                cadence.late_picture_interval().map(Duration::from_nanos),
+            );
+            cadence.picture_interval().map(Duration::from_nanos)
+        };
+        for i in 0..=16 {
+            observe(&mut pacer, period * i, true);
+        }
+        let last = start + period * 16;
+        pacer.claimed(last + delay);
+        let interval = observe(&mut pacer, period * 16 + offset, desktop_updated);
+        assert_eq!(interval, Some(period));
+        let presented = last + offset;
+        let now = presented + delay;
+        let allowed = pacer.allowed_at(now);
+        let Pace::WaitUntil(due) = pacer.decide_capture(now, presented, interval, desktop_updated)
+        else {
+            panic!("must respect the stream rate");
+        };
+        if expect_wait {
+            assert!(due > last + period && due <= last + period + period / 4);
+        } else {
+            assert_eq!(due, allowed);
+        }
+        // If the game stops here, the final update still goes out.
+        assert_eq!(
+            pacer.decide_capture(due, presented, interval, desktop_updated),
+            Pace::Claim
+        );
+    }
 }
 
 #[test]

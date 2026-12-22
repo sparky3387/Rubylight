@@ -1,3 +1,5 @@
+//! Host release update checks and startup support-bundle housekeeping.
+
 use crate::state::Shared;
 
 mod support_bundle;
@@ -106,59 +108,59 @@ pub fn trigger_update(h: &Shared, tell: bool) {
             )
         }
         .await;
-        let mut state = h.updates.lock().unwrap();
-        record_check(&mut state, &result);
-        match result {
-            Ok(releases) => {
-                let current = env!("CARGO_PKG_VERSION");
-                let latest = releases
-                    .iter()
-                    .filter_map(|r| r["tag_name"].as_str())
-                    .filter(|tag| newer(tag, current))
-                    .max_by(|a, b| {
-                        if newer(a, b) {
-                            std::cmp::Ordering::Greater
-                        } else if newer(b, a) {
-                            std::cmp::Ordering::Less
-                        } else {
-                            std::cmp::Ordering::Equal
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut state = h.updates.lock().unwrap();
+            record_check(&mut state, &result);
+            match result {
+                Ok(releases) => {
+                    let current = env!("CARGO_PKG_VERSION");
+                    let latest = releases
+                        .iter()
+                        .filter_map(|r| r["tag_name"].as_str())
+                        .filter(|tag| newer(tag, current))
+                        .max_by(|a, b| {
+                            if newer(a, b) {
+                                std::cmp::Ordering::Greater
+                            } else if newer(b, a) {
+                                std::cmp::Ordering::Less
+                            } else {
+                                std::cmp::Ordering::Equal
+                            }
+                        })
+                        .map(str::to_owned);
+                    state["current_version"] = json!(current);
+                    state["update_available"] = json!(latest.is_some());
+                    state["latest_version"] = json!(latest);
+                    state["releases"] = json!(releases);
+                    drop(state);
+                    crate::updater::remember_check(&h);
+                    tracing::info!(current, latest = ?latest, "release check succeeded");
+                    if let Some(latest) = latest {
+                        announce(&h, &latest);
+                        if should_notify_tray_update(tell) {
+                            notify_update(&latest);
                         }
-                    })
-                    .map(str::to_owned);
-                state["current_version"] = json!(current);
-                state["update_available"] = json!(latest.is_some());
-                state["latest_version"] = json!(latest);
-                state["releases"] = json!(releases);
-                drop(state);
-                crate::updater::remember_check(&h);
-                tracing::info!(current, latest = ?latest, "release check succeeded");
-                if tell && latest.is_none() {
-                    butterpollo_win_io::tray::notify(
-                        "Rubylight is up to date",
-                        &format!("Version {current} is the latest."),
-                    );
-                }
-                if let Some(latest) = latest {
-                    if !announce(&h, &latest) && tell {
-                        notify_update(&latest);
+                        let automatic = h.config.read().unwrap().updates()
+                            == butterpollo_config::config::UpdatesMode::Install;
+                        if automatic
+                            && let Err(error) = crate::updater::queue(&h, true, false, None)
+                        {
+                            tracing::warn!(error = %format!("{error:#}"), "automatic update could not be queued");
+                        }
                     }
-                    let automatic = h.config.read().unwrap().updates()
-                        == butterpollo_config::config::UpdatesMode::Install;
-                    if automatic && let Err(error) = crate::updater::queue(&h, true, false, None) {
-                        tracing::warn!(error = %format!("{error:#}"), "automatic update could not be queued");
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "release check failed");
+                    if tell {
+                        butterpollo_win_io::tray::notify(
+                            "Update check failed",
+                            "GitHub could not be reached. See Maintenance in the console.",
+                        );
                     }
                 }
             }
-            Err(error) => {
-                tracing::warn!(error = %format!("{error:#}"), "release check failed");
-                if tell {
-                    butterpollo_win_io::tray::notify(
-                        "Update check failed",
-                        "GitHub could not be reached. See Maintenance in the console.",
-                    );
-                }
-            }
-        }
+        })
+        .await;
     });
 }
 /// Note the outcome of a release check in the update state.
@@ -183,8 +185,8 @@ fn record_check(state: &mut Value, result: &Result<Vec<Value>>) {
         Err(error) => json!(format!("{error:#}")),
     };
 }
-/// Tell the user about a new version once, as Vibepollo does; false when
-/// it was told before.
+/// Record a newly seen version once and log it; never shows an unsolicited Windows tray balloon
+/// on background checks (the Web Console Maintenance page still shows `update_available` silently).
 fn announce(h: &Shared, version: &str) -> bool {
     let mut aliases = h.aliases.lock().unwrap();
     if aliases["root"]["last_notified_version"].as_str() == Some(version) {
@@ -200,8 +202,11 @@ fn announce(h: &Shared, version: &str) -> bool {
     }
     drop(aliases);
     tracing::info!(version, "a newer Rubylight is available");
-    notify_update(version);
     true
+}
+/// Only show a Windows tray update balloon on explicit user clicks ("Check for updates").
+fn should_notify_tray_update(tell: bool) -> bool {
+    tell
 }
 fn notify_update(version: &str) {
     butterpollo_win_io::tray::notify(
@@ -310,11 +315,32 @@ pub fn golden_status(h: &Shared, compare: bool) -> Result<Value> {
 /// baseline read then can miss the monitor for good, and one restored then is undone.
 const DISPLAYS_SETTLING: &str =
     "the last stream's display layout is still going back; try again in a few seconds";
-pub fn capture_golden(h: &Shared) -> Result<Value> {
-    if h.sessions.lock().unwrap().owns_capture() || !h.monitors.lock().unwrap().is_empty() {
-        bail!("disconnect all streams and remote monitors before capturing a baseline");
+
+fn ensure_display_idle<'a>(h: &'a Shared, verb: &str) -> Result<std::sync::MutexGuard<'a, ()>> {
+    use butterpollo_session::power_action::Busy;
+    match crate::power_action::idle_or_busy(h) {
+        Ok(transition) => Ok(transition),
+        Err(Busy::Transition) => {
+            bail!("a stream is starting or stopping; wait before {verb} a baseline")
+        }
+        Err(Busy::Ending) if crate::display_session::displays_settling() => {
+            bail!(DISPLAYS_SETTLING)
+        }
+        Err(Busy::Work) => {
+            bail!("disconnect Work sessions before {verb} a baseline")
+        }
+        Err(Busy::App(name)) => {
+            bail!("close {name} before {verb} a baseline")
+        }
+        Err(_) => {
+            bail!("disconnect all streams and remote monitors before {verb} a baseline")
+        }
     }
-    if crate::display_session::displays_settling() {
+}
+
+pub fn capture_golden(h: &Shared) -> Result<Value> {
+    let _transition = ensure_display_idle(h, "capturing")?;
+    if butterpollo_win_display::display_recovery::has_pending() {
         bail!(DISPLAYS_SETTLING);
     }
     butterpollo_session::state::write_json(
@@ -328,12 +354,7 @@ pub fn capture_golden(h: &Shared) -> Result<Value> {
     Ok(json!({"status":true}))
 }
 pub fn restore_golden(h: &Shared) -> Result<Value> {
-    if h.sessions.lock().unwrap().owns_capture() || !h.monitors.lock().unwrap().is_empty() {
-        bail!("disconnect all streams and remote monitors before restoring a baseline");
-    }
-    if crate::display_session::displays_settling() {
-        bail!(DISPLAYS_SETTLING);
-    }
+    let _transition = ensure_display_idle(h, "restoring")?;
     let snapshot = baseline(h)?.context("saved display baseline is unavailable")?;
     snapshot.restore_excluding(&display_exclusions(&h.config.read().unwrap())?)?;
     Ok(json!({"status":true}))
@@ -434,6 +455,14 @@ mod tests {
         assert!(format!("{:#}", captured.unwrap_err()).contains("still going back"));
         assert!(!f.host.directory.join("display-baseline-rust.json").exists());
         assert!(format!("{:#}", restored.unwrap_err()).contains("still going back"));
+
+        let _transition = f.host.launch_transition.lock().unwrap();
+        assert!(
+            format!("{:#}", capture_golden(&f.host).unwrap_err()).contains("starting or stopping")
+        );
+        assert!(
+            format!("{:#}", restore_golden(&f.host).unwrap_err()).contains("starting or stopping")
+        );
     }
 
     #[test]
@@ -521,6 +550,19 @@ mod tests {
         assert_eq!(
             Config::default().updates(),
             butterpollo_config::config::UpdatesMode::TellMe
+        );
+    }
+
+    #[test]
+    fn background_update_checks_record_without_tray_balloon_unless_user_requested() {
+        let f = crate::state::test_support::Fixture::new();
+        assert!(!should_notify_tray_update(false));
+        assert!(should_notify_tray_update(true));
+        assert!(announce(&f.host, "v8.0.1"));
+        assert!(!announce(&f.host, "v8.0.1"));
+        assert_eq!(
+            f.host.aliases.lock().unwrap()["root"]["last_notified_version"],
+            "v8.0.1"
         );
     }
 }

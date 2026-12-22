@@ -392,3 +392,27 @@ fn authenticating_twice_leaves_the_connection_as_it_was() {
     }
     assert!(table.authenticate(99, "x").unwrap().is_empty());
 }
+
+mod prune_tests {
+    use super::super::*;
+    use rand::rngs::OsRng;
+
+    #[test]
+    fn prune_returns_expired_entries() {
+        let mut pins = PendingPins::new();
+        let old = PendingPin::new(&mut OsRng, "1111", "Old TV", Duration::from_secs(0));
+        let old_id = old.request_id().to_owned();
+        let fresh = PendingPin::new(&mut OsRng, "2222", "New TV", Duration::from_secs(200));
+        let fresh_id = fresh.request_id().to_owned();
+        pins.add(old);
+        pins.add(fresh);
+        let pruned = pins.prune(Duration::from_secs(301));
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].request_id(), old_id);
+        let remaining: Vec<_> = pins
+            .waiting(Duration::from_secs(301))
+            .map(PendingPin::request_id)
+            .collect();
+        assert_eq!(remaining, vec![fresh_id.as_str()]);
+    }
+}

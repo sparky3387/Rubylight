@@ -11,6 +11,7 @@ fn owner() -> Owner {
         input: InputHandle::probe().0,
         session: Weak::new(),
         bind: IpAddr::from([0, 0, 0, 0]),
+        networked_owner: true,
     }
 }
 
@@ -27,7 +28,7 @@ fn streaming(permission: Permission) -> (Guests, String, String) {
 }
 
 fn join(guests: &Guests, peer: IpAddr, token: &str, now: Instant) -> Result<Admission, JoinError> {
-    guests.join_at(peer, token, "Sam", now, unix_now())
+    guests.join_at(peer, token, "Sam", now, unix_now(), 0)
 }
 
 #[test]
@@ -60,7 +61,7 @@ fn an_expired_link_opens_nothing() {
     let later = unix_now() + MIN_LIFETIME.as_secs() + 1;
     assert_eq!(
         guests
-            .join_at(v4(9), &token, "Sam", Instant::now(), later)
+            .join_at(v4(9), &token, "Sam", Instant::now(), later, 0)
             .err(),
         Some(JoinError::InvalidLink)
     );
@@ -207,6 +208,79 @@ fn a_kicked_guest_is_told_to_leave_and_its_seat_frees_when_it_has() {
     assert_eq!(guests.status().guests.len(), 1);
     // Its link still works.
     assert_eq!(join(&guests, v4(9), &token, now).unwrap().slot, kicked.slot);
+}
+
+#[test]
+fn the_same_device_rejoining_with_the_same_link_replaces_its_ghost_seat() {
+    let (guests, _, token) = streaming(Permission::View);
+    let now = Instant::now();
+    let mut first = join(&guests, v4(9), &token, now).unwrap();
+    let same_slot = first.slot;
+    // A second seat for the same device and link replaces the first instead of adding one:
+    // the ghost connection is told to leave, and the slot comes back at once.
+    let mut rejoined = join(&guests, v4(9), &token, now).unwrap();
+    assert_eq!(rejoined.slot, same_slot);
+    assert_eq!(first.leave.try_recv().ok(), Some(Leave::Replaced));
+    assert!(rejoined.leave.try_recv().is_err());
+    assert_eq!(guests.status().guests.len(), 1);
+    // Another device using the same link is a different guest and keeps its own seat.
+    let other = join(&guests, v4(10), &token, now).unwrap();
+    assert_ne!(other.slot, same_slot);
+    assert_eq!(guests.status().guests.len(), 2);
+    assert!(rejoined.leave.try_recv().is_err());
+}
+
+#[test]
+fn admission_refuses_a_guest_the_estimated_uplink_cannot_carry() {
+    let (guests, _, token) = streaming(Permission::View);
+    let now = Instant::now();
+    // The test owner encodes at 20 Mbps: an owner copy plus one guest is 40 Mbps.
+    let join_uplink =
+        |peer: IpAddr, uplink: u64| guests.join_at(peer, &token, "Sam", now, unix_now(), uplink);
+    assert!(
+        join_uplink(v4(9), 100_000).is_ok(),
+        "100 Mbps carries two copies"
+    );
+    // Owner + existing guest + this one would be 60 Mbps over a 50 Mbps estimate.
+    assert_eq!(
+        join_uplink(v4(10), 50_000).err(),
+        Some(JoinError::OverBudget)
+    );
+    assert_eq!(
+        guests.status().guests.len(),
+        1,
+        "the refused guest took no seat"
+    );
+    // An unknown estimate never refuses.
+    assert!(join_uplink(v4(10), 0).is_ok());
+    assert_eq!(guests.min_guest_uplink(), Some(100_000));
+}
+
+#[test]
+fn guest_bwe_notes_feed_a_shared_minimum_that_forgets_departed_guests() {
+    let (guests, _, token) = streaming(Permission::Controller);
+    let now = Instant::now();
+    let fast = join(&guests, v4(9), &token, now).unwrap();
+    let slow = join(&guests, v4(10), &token, now).unwrap();
+    assert_eq!(guests.min_guest_bwe(), None);
+    assert_eq!(guests.note_guest_bwe(fast.id, 18_000), Some(18_000));
+    assert_eq!(guests.note_guest_bwe(slow.id, 4_000), Some(4_000));
+    assert_eq!(guests.min_guest_bwe(), Some(4_000));
+    guests.left(slow.id);
+    assert_eq!(guests.min_guest_bwe(), Some(18_000));
+    // A note for a guest that has gone changes nothing.
+    assert_eq!(guests.note_guest_bwe(slow.id, 500), Some(18_000));
+}
+
+#[test]
+fn the_status_names_the_stream_codec_while_it_streams() {
+    let (guests, _, _token) = streaming(Permission::View);
+    assert_eq!(guests.status().codec.as_deref(), Some("h264"));
+    // Taken on its own line: passing the locked generation straight to `owner_ended` would
+    // keep the guard alive across the call, and `owner_ended` locks `inner` itself.
+    let generation = guests.inner.lock().unwrap().generation;
+    guests.owner_ended(generation);
+    assert_eq!(guests.status().codec, None);
 }
 
 #[test]
@@ -521,4 +595,131 @@ fn a_lossy_guest_backs_off_and_the_owner_gets_fewer_keyframes() {
     let back = start + Duration::from_millis(35_000);
     assert!(!lossy.ready(back));
     assert!(lossy.request(back, true, || guests.keyframe(&weak, back)));
+}
+
+#[test]
+fn guest_departure_and_replacement_restore_shared_bitrate_and_followers_uplink() {
+    use butterpollo_session::session::Role;
+    use butterpollo_stream::state::test_support::Fixture;
+
+    let f = Fixture::new();
+    let session = f.session(f.client(u32::MAX), Role::Stream);
+    let ceiling = session.bitrate.load(Ordering::Acquire);
+    let followers = Arc::new(Followers::default());
+
+    let guests = Guests::default();
+    guests.owner_started(Owner {
+        spec: spec(VideoCodec::H264, false),
+        audio_layout: None,
+        followers: followers.clone(),
+        input: InputHandle::probe().0,
+        session: Arc::downgrade(&session),
+        bind: IpAddr::from([127, 0, 0, 1]),
+        networked_owner: true,
+    });
+    let (_, token) = guests
+        .create(Permission::Controller, MIN_LIFETIME, None)
+        .unwrap();
+    let now = Instant::now();
+
+    let fast = guests
+        .join_at(v4(9), &token, "Fast", now, unix_now(), 120_000)
+        .unwrap();
+    let slow = guests
+        .join_at(v4(10), &token, "Slow", now, unix_now(), 70_000)
+        .unwrap();
+    followers.set_uplink_kbps(guests.min_guest_uplink().unwrap_or(0));
+    assert_eq!(followers.uplink_kbps(), 70_000);
+
+    // Slow guest pulls shared bitrate down; fast guest improves, but stays capped by slow guest.
+    guests.apply_guest_bwe(fast.id, 16_000, &session);
+    guests.apply_guest_bwe(slow.id, 4_000, &session);
+    assert_eq!(session.bitrate.load(Ordering::Acquire), 4_000);
+
+    // When the slow guest leaves, both `session.bitrate` and `followers.uplink_kbps` restore
+    // to the remaining guest's levels immediately without waiting for another BWE tick.
+    guests.left(slow.id);
+    assert_eq!(session.bitrate.load(Ordering::Acquire), 16_000);
+    assert_eq!(followers.uplink_kbps(), 120_000);
+
+    // When the last guest leaves, bitrate restores to the ceiling (or owner BWE) and uplink to 0.
+    guests.left(fast.id);
+    assert_eq!(session.bitrate.load(Ordering::Acquire), ceiling);
+    assert_eq!(followers.uplink_kbps(), 0);
+
+    // Ghost replacement of a slow guest restores bitrate/uplink too.
+    let mut ghost = guests
+        .join_at(v4(11), &token, "Rejoin", now, unix_now(), 50_000)
+        .unwrap();
+    followers.set_uplink_kbps(guests.min_guest_uplink().unwrap_or(0));
+    guests.apply_guest_bwe(ghost.id, 5_000, &session);
+    assert_eq!(session.bitrate.load(Ordering::Acquire), 5_000);
+
+    let rejoined = guests
+        .join_at(v4(11), &token, "Rejoin", now, unix_now(), 0)
+        .unwrap();
+    assert_eq!(ghost.leave.try_recv().ok(), Some(Leave::Replaced));
+    assert_eq!(session.bitrate.load(Ordering::Acquire), ceiling);
+    assert_eq!(followers.uplink_kbps(), 0);
+    guests.left(rejoined.id);
+}
+
+#[test]
+fn guest_bwe_respects_bitrate_adaptation_off_even_on_departure() {
+    use butterpollo_session::session::Role;
+    use butterpollo_stream::state::test_support::Fixture;
+
+    let f = Fixture::new();
+    let session = f.session(f.client(u32::MAX), Role::Stream);
+    let initial = session.bitrate.load(Ordering::Acquire);
+    let guests = Guests::default();
+    guests.owner_started(Owner {
+        spec: spec(VideoCodec::H264, false),
+        audio_layout: None,
+        followers: Arc::default(),
+        input: InputHandle::probe().0,
+        session: Arc::downgrade(&session),
+        bind: IpAddr::from([127, 0, 0, 1]),
+        networked_owner: true,
+    });
+    guests.set_bitrate_adaptation(false);
+    let seat = guests.seat_for_test();
+    assert_eq!(guests.apply_guest_bwe(seat, 3_000, &session), None);
+    assert_eq!(session.bitrate.load(Ordering::Acquire), initial);
+    guests.left(seat);
+    assert_eq!(session.bitrate.load(Ordering::Acquire), initial);
+}
+
+#[test]
+fn pc_owned_guest_room_does_not_overcount_owner_stream_on_uplink_budget() {
+    let guests = Guests::default();
+    guests.owner_started(Owner {
+        networked_owner: false,
+        ..owner()
+    });
+    let (_, token) = guests.create(Permission::View, MIN_LIFETIME, None).unwrap();
+    let now = Instant::now();
+    // Test owner encodes at 20 Mbps. Without a networked owner stream, the first guest needs
+    // 20 Mbps (not 40 Mbps), so a 25 Mbps uplink admits it.
+    let first = guests
+        .join_at(v4(9), &token, "Sam", now, unix_now(), 25_000)
+        .expect("first guest fits on 25 Mbps without a networked owner stream");
+    assert_eq!(guests.status().guests.len(), 1);
+    // A second guest needs 40 Mbps total (2 guests), so 35 Mbps is over budget while 45 Mbps fits.
+    assert_eq!(
+        guests
+            .join_at(v4(10), &token, "Sam", now, unix_now(), 35_000)
+            .err(),
+        Some(JoinError::OverBudget)
+    );
+    assert!(
+        guests
+            .join_at(v4(10), &token, "Sam", now, unix_now(), 45_000)
+            .is_ok()
+    );
+    // Rejoining replaces the existing seat (still 2 streams = 40 Mbps).
+    let rejoined = guests
+        .join_at(v4(9), &token, "Sam", now, unix_now(), 45_000)
+        .expect("rejoin is net-zero streams");
+    assert_eq!(rejoined.slot, first.slot);
 }

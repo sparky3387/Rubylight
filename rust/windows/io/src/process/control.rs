@@ -15,6 +15,38 @@ use windows::{
     core::{BOOL, PCWSTR},
 };
 
+pub(super) fn job_process_ids(job: &OwnedHandle) -> Result<Vec<u32>> {
+    let mut words = vec![0usize; 4098];
+    let list = words.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
+    // SAFETY: `words` is usize-aligned, outlives the call and its byte size is passed, and
+    // `count` is checked against the 4096 ids it can hold before the slice is made.
+    unsafe {
+        QueryInformationJobObject(
+            Some(raw(job)),
+            JobObjectBasicProcessIdList,
+            list.cast(),
+            (words.len() * size_of::<usize>()) as u32,
+            None,
+        )?;
+        let count = (&raw const (*list).NumberOfProcessIdsInList).read() as usize;
+        if count > 4096 {
+            bail!("application process group exceeds its limit");
+        }
+        let ids_ptr = words
+            .as_ptr()
+            .cast::<u8>()
+            .add(std::mem::offset_of!(
+                JOBOBJECT_BASIC_PROCESS_ID_LIST,
+                ProcessIdList
+            ))
+            .cast::<usize>();
+        Ok(std::slice::from_raw_parts(ids_ptr, count)
+            .iter()
+            .filter_map(|id| u32::try_from(*id).ok())
+            .collect())
+    }
+}
+
 impl Process {
     /// Whether Windows gave this process administrator rights: its token,
     /// which is not always what its [`super::Target`] asked for (an administrator
@@ -98,29 +130,7 @@ impl Process {
         }
     }
     pub fn process_ids(&self) -> Result<Vec<u32>> {
-        let mut words = vec![0usize; 4098];
-        let list = words.as_mut_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>();
-        // SAFETY: `words` is usize-aligned, outlives the call and its byte size is passed, and
-        // `count` is checked against the 4096 ids it can hold before the slice is made.
-        unsafe {
-            QueryInformationJobObject(
-                Some(raw(&self.job)),
-                JobObjectBasicProcessIdList,
-                list.cast(),
-                (words.len() * size_of::<usize>()) as u32,
-                None,
-            )?;
-            let count = (*list).NumberOfProcessIdsInList as usize;
-            if count > 4096 {
-                bail!("application process group exceeds its limit");
-            }
-            Ok(
-                std::slice::from_raw_parts((*list).ProcessIdList.as_ptr(), count)
-                    .iter()
-                    .filter_map(|id| u32::try_from(*id).ok())
-                    .collect(),
-            )
-        }
+        job_process_ids(&self.job)
     }
     pub fn wait(&self, timeout: Duration) -> Result<u32> {
         // SAFETY: `self.handle` is an owned process handle that stays open while `self` lives.

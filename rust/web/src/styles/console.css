@@ -1,0 +1,106 @@
+/* The console and its dialogs share the Home palette in every theme.
+   The guest and player entry points use the original media palette. */
+:root,
+:root[data-theme] {
+  --bg: var(--home-bg);
+  --ink: var(--home-ink);
+  --line: var(--home-line);
+  --panel: var(--console-panel);
+  --panel-raised: var(--console-panel-raised);
+  --sunken: var(--console-sunken);
+  --field: var(--console-field);
+  --ink-2: var(--console-ink-2);
+  --muted: var(--console-muted);
+  --line-strong: var(--console-line-strong);
+  --skeleton: var(--console-skeleton);
+  --wash: linear-gradient(180deg, var(--panel-raised), var(--panel));
+  --wash-accent: radial-gradient(120% 140% at 0% 0%, var(--accent-soft), var(--panel) 58%);
+}
+
+.input::placeholder,
+.textarea::placeholder {
+  opacity: 1;
+  color: var(--muted);
+}
+
+/* Compact desktop controls in the admin console and its component gallery.
+   The player bundles keep their TV scale. Inputs stay at 16px on touch screens. */
+body {
+  --tracking-display: -0.04em;
+  --tracking-tight: -0.02em;
+  --nav-width: 232px;
+  --bar-height: 64px;
+  font-size: var(--text-sm);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .input,
+  .select,
+  .textarea {
+    font-size: var(--text-sm);
+  }
+}
+@media (pointer: coarse) {
+  .select, .input, .textarea { font-size: var(--text); }
+}
+
+/* Keep controls responsive and one-shot reveals brief. This stylesheet belongs
+   to the console only. The video players keep their own motion and layers. */
+button.copy:has(+ [role='status']:not(:empty)) {
+  background-color: var(--ok-soft);
+  color: var(--ok);
+}
+@keyframes console-enter {
+  from { opacity: 0; transform: translateY(4px); }
+}
+@keyframes console-fade {
+  from { opacity: 0; }
+}
+@media (prefers-reduced-motion: no-preference) {
+  :root {
+    --duration-fast: calc(var(--duration-base) * 0.8);
+    --duration-slow: var(--duration-base);
+  }
+
+  /* Show the full-contrast ring immediately, then ease it into position. */
+  @keyframes console-focus {
+    from { outline-offset: 0; }
+  }
+  :where(.shell nav a, .shell .button, .shell summary, .shell .fab):focus-visible {
+    animation: console-focus var(--duration-fast) var(--ease-enter);
+  }
+  :where(.shell) :where(a, button, summary) {
+    transition: color var(--duration-fast), background-color var(--duration-fast),
+      border-color var(--duration-fast), translate var(--duration-fast) var(--ease-standard);
+  }
+  .shell :is(nav a, summary, button:not(.button, :disabled)):active {
+    translate: 0 1px;
+  }
+  .toast {
+    animation: console-enter var(--duration-base) var(--ease-enter);
+  }
+  /* Sticky bars are measured to keep focused fields above them. Moving the
+     bar while that check runs can trigger a second scroll and close a tip. */
+  .save-bar, .editor > footer, .editor > .sections > footer, .selectbar {
+    animation: console-fade var(--duration-fast) var(--ease-enter);
+  }
+  dialog[open]::backdrop {
+    animation: console-fade var(--duration-fast) var(--ease-enter);
+  }
+
+  /* Let the native disclosure hide its controls immediately on close.
+     Its summary arrow eases both ways without delaying keyboard navigation. */
+  details[open]:not(.more)::details-content {
+    animation: console-fade var(--duration-fast) var(--ease-enter);
+  }
+  @supports not (view-transition-name: shell) {
+    main > :not(.loading-page) { animation: console-fade var(--duration-base) var(--ease-enter); }
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .shell .button:active:not(:disabled) { transform: none; }
+  *, *::before, *::after, dialog::backdrop {
+    animation: none !important;
+    transition: none !important;
+  }
+}

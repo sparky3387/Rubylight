@@ -1,5 +1,5 @@
 //! Generic ROM-folder emulator profiles, safe `{rom}` command formatting, and ROM title cleanup.
-use super::{Game, Launch, Source, folder_key, within};
+use super::{Game, Launch, Source, file_name_of, folder_key, within};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -147,7 +147,7 @@ pub fn matches_extension(path: &Path, extensions: &[String]) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    let lower = name.to_ascii_lowercase();
+    let lower = file_name_of(name).to_ascii_lowercase();
     extensions
         .iter()
         .any(|ext| lower.len() > ext.len() && lower.ends_with(ext.as_str()))
@@ -812,6 +812,7 @@ fn is_console_serial_tag(tag: &str) -> bool {
 /// (case-insensitive), falling back to [`Path::file_stem`].
 fn rom_stem(rom_path: &Path, extensions: &[String]) -> Option<String> {
     let file_name = rom_path.file_name()?.to_string_lossy();
+    let file_name = file_name_of(&file_name);
     let lower = file_name.to_ascii_lowercase();
     if let Some(ext) = extensions
         .iter()
@@ -821,7 +822,24 @@ fn rom_stem(rom_path: &Path, extensions: &[String]) -> Option<String> {
         let cut = file_name.len() - ext.len();
         return Some(file_name[..cut].to_owned());
     }
-    Some(rom_path.file_stem()?.to_string_lossy().into_owned())
+    Path::new(file_name)
+        .file_stem()?
+        .to_str()
+        .map(str::to_owned)
+}
+
+/// Windows profiles can use either slash even when read by a non-Windows build.
+fn emulator_folder(path: &Path) -> Option<&Path> {
+    if cfg!(not(windows))
+        && let Some(raw) = path.to_str()
+        && let Some((folder, _)) = raw.rsplit_once(['\\', '/'])
+        && !folder.is_empty()
+    {
+        // A program in the root of C:\ must keep the slash after the drive letter.
+        let end = folder.len() + usize::from(folder.ends_with(':'));
+        return Some(Path::new(&raw[..end]));
+    }
+    path.parent().filter(|dir| !dir.as_os_str().is_empty())
 }
 
 /// Builds a [`Game`] record for a discovered ROM file under `profile`.
@@ -832,11 +850,7 @@ pub fn rom_game(profile: &RomProfile, rom_path: &Path, emulator_available: bool)
         return None;
     }
     let id = rom_game_id(&profile.id, rom_path);
-    let emu_dir = profile
-        .emulator
-        .parent()
-        .filter(|dir| !dir.as_os_str().is_empty())
-        .unwrap_or(&profile.rom_dir);
+    let emu_dir = emulator_folder(&profile.emulator).unwrap_or(&profile.rom_dir);
     let (launch, unavailable_reason) = if emulator_available {
         match format_args(&profile.args, rom_path) {
             Ok(arguments) => (
@@ -859,6 +873,5 @@ pub fn rom_game(profile: &RomProfile, rom_path: &Path, emulator_available: bool)
     };
     let mut game = Game::new(Source::Rom, id, name, emu_dir, launch);
     game.unavailable_reason = unavailable_reason;
-    game.working_dir = emu_dir.to_path_buf();
     Some(game)
 }

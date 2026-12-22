@@ -799,3 +799,26 @@ fn settling_displays_keep_power_actions_busy() {
     assert_eq!(busy_beside_gate(&f.host), None);
     assert!(idle_or_busy(&f.host).is_ok());
 }
+
+mod hsc16_tests {
+    use super::super::*;
+    use crate::state::test_support::Fixture;
+    use serde_json::json;
+
+    #[test]
+    fn busy_guards_report_installing_updates_and_monitors_creating_and_settling() {
+        let f = Fixture::new();
+        assert!(idle(&f.host).is_some());
+
+        *f.host.updates.lock().unwrap() = json!({ "phase": "installing" });
+        assert_eq!(busy_beside_gate(&f.host), Some(Busy::Transition));
+        assert!(matches!(idle_or_busy(&f.host), Err(Busy::Transition)));
+        assert!(
+            busy_excluding_install(&f.host).is_none(),
+            "updater's own install check excludes installing phase"
+        );
+
+        *f.host.updates.lock().unwrap() = json!({ "phase": "idle" });
+        assert!(idle(&f.host).is_some());
+    }
+}

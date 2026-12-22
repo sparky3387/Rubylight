@@ -62,4 +62,23 @@ public class VendorKeyHangsTest {
     public void theRecordsHoldForThisAppVersionOnThisSystemBuild() {
         assertEquals(BuildConfig.VERSION_CODE + "|" + Build.FINGERPRINT, VendorKeyHangs.stamp());
     }
+
+    @Test
+    public void hasRecordsRecordedDecodersAndClearKeepStamp() {
+        assertFalse(VendorKeyHangs.hasRecords(context));
+        assertTrue(VendorKeyHangs.recordedDecoders(context).isEmpty());
+
+        String hevc = VendorKeyHangs.key("c2.mtk.hevc.decoder", "video/hevc");
+        String avc = VendorKeyHangs.key("c2.mtk.avc.decoder", "video/avc");
+        VendorKeyHangs.record(context, hevc, KEYS);
+        VendorKeyHangs.record(context, avc, KEYS);
+
+        assertTrue(VendorKeyHangs.hasRecords(context));
+        assertEquals(Arrays.asList(avc, hevc), VendorKeyHangs.recordedDecoders(context));
+
+        VendorKeyHangs.clear(context);
+        assertFalse(VendorKeyHangs.hasRecords(context));
+        assertTrue(VendorKeyHangs.recordedDecoders(context).isEmpty());
+        assertEquals(VendorKeyHangs.stamp(), records().getString(VendorKeyHangs.STAMP, null));
+    }
 }

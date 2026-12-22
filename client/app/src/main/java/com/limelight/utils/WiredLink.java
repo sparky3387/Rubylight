@@ -92,10 +92,17 @@ public final class WiredLink {
          * is wired, unknown, a VPN whose underlying transport is not visible, or undeterminable.
          */
         public final boolean wireless;
+        /** The route is Wi-Fi (not Ethernet and not cellular-only), for Wi-Fi keep-awake. */
+        public final boolean wifi;
 
         public Hints(int mbps, boolean wireless) {
+            this(mbps, wireless, wireless);
+        }
+
+        public Hints(int mbps, boolean wireless, boolean wifi) {
             this.mbps = mbps;
             this.wireless = wireless;
+            this.wifi = wifi;
         }
     }
 
@@ -106,12 +113,12 @@ public final class WiredLink {
 
     /**
      * Whether to send the wireless-route hint: the setting is on, the route is Wi-Fi or cellular
-     * and the host says it is Rubylight, the only host that reads it.
+     * and the host supports the wireless-route RTSP hint.
      */
     public static boolean tellsHostWireless(boolean setting,
-                                            com.limelight.nvstream.http.HostCapabilities.Family family,
+                                            boolean hostSupportsWirelessHint,
                                             boolean wireless) {
-        return setting && wireless && family == com.limelight.nvstream.http.HostCapabilities.Family.RUBYLIGHT;
+        return setting && wireless && hostSupportsWirelessHint;
     }
 
     /** Both hints toward {@code host} from one name lookup and one route list. */
@@ -119,10 +126,10 @@ public final class WiredLink {
         try {
             InetAddress address = InetAddress.getByName(host);
             List<Route> routes = routesTo(context, address);
-            return new Hints(mbpsToward(routes, WiredLink::sysfsMbps), wirelessToward(routes));
+            return new Hints(mbpsToward(routes, WiredLink::sysfsMbps), wirelessToward(routes), wifiToward(routes));
         } catch (IOException | RuntimeException e) {
             // Unresolvable name, no permission or a connectivity service that is gone: no hints.
-            return new Hints(0, false);
+            return new Hints(0, false, false);
         }
     }
 
@@ -131,6 +138,11 @@ public final class WiredLink {
         // A VPN counts by the transport underneath it when Android shows one; a network with
         // Ethernet among its transports is never wireless, whatever else it carries.
         return best != null && !best.ethernet && (best.wifi || best.cellular);
+    }
+
+    static boolean wifiToward(List<Route> routes) {
+        Route best = bestRoute(routes);
+        return best != null && !best.ethernet && best.wifi;
     }
 
     private static Route bestRoute(List<Route> routes) {

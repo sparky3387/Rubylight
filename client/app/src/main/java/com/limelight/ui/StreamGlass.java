@@ -1,12 +1,16 @@
 package com.limelight.ui;
 
 import android.app.Activity;
+import android.app.Application;
 import android.app.Dialog;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.Rect;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.InsetDrawable;
+import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.view.View;
 import android.view.Window;
 
@@ -96,10 +100,13 @@ public final class StreamGlass {
             // Shown first, so it stands under the dialog: it blurs the stream, not the panel.
             blur = MenuBlurWindow.openIfAllowed(owner, radius, glass::setOverBlur);
             glass.setOverBlur(blur != null);
-            if (blur != null) follow(window.getDecorView(), window.getDecorView().getBackground(), blur);
+            if (blur != null) follow(dialog, owner, window.getDecorView(), window.getDecorView().getBackground(), blur);
         }
         if (opened != null) opened.accept(blur);
-        if (owner != null && (owner.isFinishing() || owner.isDestroyed())) return;
+        if (owner != null && (owner.isFinishing() || owner.isDestroyed())) {
+            if (blur != null) blur.close();
+            return;
+        }
         try {
             dialog.show();
         } catch (RuntimeException e) {
@@ -109,7 +116,7 @@ public final class StreamGlass {
         }
     }
 
-    private static void follow(View decor, Drawable background, MenuBlurWindow blur) {
+    private static void follow(Dialog dialog, Activity owner, View decor, Drawable background, MenuBlurWindow blur) {
         int[] at = new int[2];
         Rect insets = new Rect();
         Runnable sync = () -> {
@@ -125,20 +132,55 @@ public final class StreamGlass {
             sync.run();
             return true;
         };
-        decor.addOnLayoutChangeListener(place);
-        decor.getViewTreeObserver().addOnPreDrawListener(preDraw);
-        decor.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+        final boolean[] attached = new boolean[1];
+        final boolean[] cleaned = new boolean[1];
+        final Handler mainHandler = new Handler(Looper.getMainLooper());
+        final Application app = owner.getApplication();
+        final Runnable[] cleanupRef = new Runnable[1];
+        final Application.ActivityLifecycleCallbacks ownerDestroy = new Application.ActivityLifecycleCallbacks() {
+            @Override public void onActivityCreated(Activity activity, Bundle savedInstanceState) {}
+            @Override public void onActivityStarted(Activity activity) {}
+            @Override public void onActivityResumed(Activity activity) {}
+            @Override public void onActivityPaused(Activity activity) {}
+            @Override public void onActivityStopped(Activity activity) {}
+            @Override public void onActivitySaveInstanceState(Activity activity, Bundle outState) {}
+            @Override public void onActivityDestroyed(Activity activity) {
+                if (activity == owner && cleanupRef[0] != null) cleanupRef[0].run();
+            }
+        };
+        View.OnAttachStateChangeListener attach = new View.OnAttachStateChangeListener() {
             @Override public void onViewAttachedToWindow(View view) {
+                attached[0] = true;
+                if (!dialog.isShowing() || owner.isFinishing() || owner.isDestroyed()) {
+                    if (cleanupRef[0] != null) cleanupRef[0].run();
+                }
             }
 
             @Override public void onViewDetachedFromWindow(View view) {
-                blur.close();
-                decor.removeOnLayoutChangeListener(place);
-                android.view.ViewTreeObserver observer = decor.getViewTreeObserver();
-                if (observer.isAlive()) observer.removeOnPreDrawListener(preDraw);
-                decor.removeOnAttachStateChangeListener(this);
+                if (cleanupRef[0] != null) cleanupRef[0].run();
             }
-        });
+        };
+        Runnable verifyShown = () -> {
+            if (!attached[0] && (!dialog.isShowing() || owner.isFinishing() || owner.isDestroyed())) {
+                if (cleanupRef[0] != null) cleanupRef[0].run();
+            }
+        };
+        cleanupRef[0] = () -> {
+            if (cleaned[0]) return;
+            cleaned[0] = true;
+            mainHandler.removeCallbacks(verifyShown);
+            if (app != null) app.unregisterActivityLifecycleCallbacks(ownerDestroy);
+            blur.close();
+            decor.removeOnLayoutChangeListener(place);
+            android.view.ViewTreeObserver observer = decor.getViewTreeObserver();
+            if (observer.isAlive()) observer.removeOnPreDrawListener(preDraw);
+            decor.removeOnAttachStateChangeListener(attach);
+        };
+        decor.addOnLayoutChangeListener(place);
+        decor.getViewTreeObserver().addOnPreDrawListener(preDraw);
+        decor.addOnAttachStateChangeListener(attach);
+        if (app != null) app.registerActivityLifecycleCallbacks(ownerDestroy);
+        mainHandler.post(verifyShown);
     }
 
     static GlassPanelDrawable glassOf(Drawable background) {

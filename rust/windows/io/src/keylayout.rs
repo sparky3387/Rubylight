@@ -1,3 +1,5 @@
+//! US scancode table and Windows keyboard-layout DLL scancode loader.
+
 // Fixed US scan codes from the retained Moonlight Windows input backend.
 pub const SCANCODES: [u8; 256] = [
     0, 0, 0, 70, 0, 0, 0, 0, 14, 15, 0, 0, 76, 28, 0, 0, 42, 29, 56, 0, 58, 0, 0, 0, 0, 0, 0, 1, 0,

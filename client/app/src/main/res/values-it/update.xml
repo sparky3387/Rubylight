@@ -7,7 +7,6 @@
     <string name="summary_check_updates">Controlla automaticamente gli aggiornamenti all’avvio senza installare nulla da solo.</string>
     <string name="title_check_updates_now">Controlla gli aggiornamenti ora</string>
     <string name="summary_check_updates_now">Controlla subito se è disponibile una versione più recente di Nightjar.</string>
-    <string name="update_checking">Controllo degli aggiornamenti…</string>
     <string name="update_up_to_date">Hai già la versione più recente</string>
     <string name="update_check_failed">Impossibile controllare gli aggiornamenti</string>
     <string name="update_available_title">Aggiornamento disponibile</string>

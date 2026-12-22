@@ -10,11 +10,10 @@ pub use clients::handle as update_clients;
 pub use clients::pairing_qr;
 mod config;
 mod displays;
-mod dvr;
+pub(crate) mod dvr;
 mod guests;
 mod logs;
 mod maintenance;
-mod neural;
 mod nvidia_component;
 mod power;
 mod radeon;
@@ -23,6 +22,9 @@ mod session_guests;
 mod tokens;
 mod webhooks;
 mod webrtc_routes;
+#[path = "work_browser.rs"]
+mod work_browser;
+mod workstations;
 
 #[cfg(test)]
 use auth::{BASIC_CACHE, BasicCache, SignIns};
@@ -118,6 +120,8 @@ pub fn guest_router_with(h: Shared, webrtc: Option<Arc<dyn WebRtcWebService>>) -
         .route("/guest/{*path}", get(guest_page))
         .fallback(|| async { StatusCode::NOT_FOUND })
         .layer(middleware::from_fn_with_state(h.clone(), guest_gate))
+        // Work has independent admission. A gaming invite cannot open it.
+        .merge(work_browser::routes())
         .layer(middleware::from_fn(guest_headers))
         .layer(Extension(webrtc))
         .with_state(h)
@@ -157,6 +161,9 @@ async fn guard(State(h): State<Shared>, request: Request, next: Next) -> Respons
     let method = request.method().clone();
     let path = request.uri().path().to_owned();
     let path = path.as_str();
+    if path == "/work" || path.starts_with("/work/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let public = matches!(
         path,
         "/api/auth/login"
@@ -171,6 +178,48 @@ async fn guard(State(h): State<Shared>, request: Request, next: Next) -> Respons
     }
     let fresh_password = path == "/api/password" && h.credentials.read().unwrap().is_none();
     let api_token = token_authenticated(&h, request.headers(), path, method.as_str());
+    // Work grants are private console state. Automation scopes must never
+    // confer workstation administration, even through a future wildcard.
+    if api_token && path == "/api/workstations" {
+        return error(
+            StatusCode::FORBIDDEN,
+            "Workstations requires a signed-in console.",
+        );
+    }
+    // A scoped token may download the redacted support bundle, but never the crash memory
+    // dump (which holds whatever the host had in memory): token scopes match path+method
+    // only, so the query must be judged here.
+    if api_token
+        && matches!(
+            path,
+            "/api/logs/export_crash" | "/api/logs/export_crash/manifest"
+        )
+        && logs::include_dump(request.uri())
+    {
+        return error(
+            StatusCode::FORBIDDEN,
+            "the crash memory dump needs a signed-in console session",
+        );
+    }
+    // A scoped token may poll the configured Lossless Scaling path, but probing an
+    // arbitrary path would turn the status endpoint into a file-existence oracle.
+    if api_token
+        && path == "/api/lossless_scaling/status"
+        && url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
+            .any(|(key, _)| key == "path")
+    {
+        return error(
+            StatusCode::FORBIDDEN,
+            "checking an arbitrary path needs a signed-in console session",
+        );
+    }
+    // Both enrollment and declining an incoming request belong to the signed-in operator.
+    if api_token && method == Method::POST && tokens::SESSION_ONLY.contains(&path) {
+        return error(
+            StatusCode::FORBIDDEN,
+            "pairing decisions need a signed-in console session",
+        );
+    }
     // The first password is set from a browser on this PC. A reverse proxy or tunnel on this PC
     // connects from here too, for a browser anywhere, so its headers count
     // (`browser_on_this_pc`); its users set the first password with `--creds`.
@@ -201,13 +250,18 @@ async fn guard(State(h): State<Shared>, request: Request, next: Next) -> Respons
         return error(StatusCode::UNAUTHORIZED, "authentication required");
     }
     if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
-        if let Some(origin) = request
-            .headers()
-            .get(header::ORIGIN)
-            .and_then(|v| v.to_str().ok())
-            && !origin_allowed(&h, request.headers(), origin)
-        {
-            return error(StatusCode::FORBIDDEN, "request origin is not allowed");
+        if request.headers().contains_key(header::ORIGIN) {
+            let mut origins = request.headers().get_all(header::ORIGIN).iter();
+            let allowed = match (origins.next(), origins.next()) {
+                (Some(origin), None) => origin
+                    .to_str()
+                    .ok()
+                    .is_some_and(|origin| origin_allowed(&h, request.headers(), origin)),
+                _ => false,
+            };
+            if !allowed {
+                return error(StatusCode::FORBIDDEN, "request origin is not allowed");
+            }
         }
         if !request.headers().contains_key(header::ORIGIN)
             && !public
@@ -227,8 +281,12 @@ async fn guard(State(h): State<Shared>, request: Request, next: Next) -> Respons
                 .get("X-CSRF-Token")
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("");
-            if expected.is_some_and(|expected| !crypto::equal(expected.as_bytes(), got.as_bytes()))
-            {
+            // Fail closed: without the anonymous cookie `/api/csrf-token` set there
+            // is nothing to compare against, and a cross-site form arrives with
+            // neither cookie nor header, so it must not pass by omission.
+            if expected.as_deref().is_none_or(|expected| {
+                expected.is_empty() || !crypto::equal(expected.as_bytes(), got.as_bytes())
+            }) {
                 return error(StatusCode::BAD_REQUEST, "CSRF token required");
             }
         }
@@ -281,6 +339,9 @@ pub(crate) async fn api(
     body: Bytes,
 ) -> Response {
     let path = uri.path();
+    if path == "/api/workstations" {
+        return workstations::handle(h, method, body).await;
+    }
     // Settings backup: `inspect` takes the archive itself as the body.
     if path.starts_with("/api/backup/") {
         return backup::handle(&h, &method, path, &body).await;
@@ -333,9 +394,6 @@ pub(crate) async fn api(
         })
         .await
         .unwrap_or_else(|_| error(StatusCode::INTERNAL_SERVER_ERROR, "the guest action failed"));
-    }
-    if path == "/api/neural" || path.starts_with("/api/neural/") {
-        return neural::handle(&h, &method, path, &uri, &data).await;
     }
     if path == "/api/nvidia-component" || path.starts_with("/api/nvidia-component/") {
         return nvidia_component::handle(&h, &method, path).await;
@@ -471,6 +529,9 @@ pub(crate) async fn api(
     if path == "/api/csrf-token" {
         return auth::csrf_token(&h, &method, &headers, &connection).await;
     }
+    if method == Method::POST && path == "/api/password" {
+        return auth::change_password_http(&h, &connection, &data).await;
+    }
     let result = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
         let path = uri.path();
         Ok(match (method.as_str(), path) {
@@ -515,7 +576,9 @@ pub(crate) async fn api(
             ("DELETE", p) if p.starts_with("/api/auth/sessions/") => {
                 auth::delete_session(&h, &p[19..])?
             }
-            ("GET", "/api/token/routes") => json!({"status":true,"routes":token_catalog()}),
+            ("GET", "/api/token/routes") => {
+                json!({"status":true,"routes":token_catalog(),"session_only":tokens::SESSION_ONLY})
+            }
             ("GET", "/api/tokens") => tokens::list(&h)?,
             ("POST", "/api/token") => tokens::issue(&h, &data)?,
             ("DELETE", p) if p.starts_with("/api/token/") => tokens::revoke(&h, &p[11..])?,
@@ -541,6 +604,7 @@ pub(crate) async fn api(
             | ("POST", "/api/clients/disconnect")
             | ("POST", "/api/clients/reset-network-history")
             | ("POST", "/api/clients/update")
+            | ("POST", "/api/clients/pending/deny")
             | ("GET", "/api/clients/pending") => clients::handle(&h, method.as_str(), path, &data)?,
             ("GET", "/api/rtsp/sessions") | ("GET", "/api/session/status") => {
                 session::handle(&h, method.as_str(), path)?
@@ -573,7 +637,6 @@ pub(crate) async fn api(
             ("GET" | "POST", "/api/webhooks")
             | ("POST", "/api/webhooks/delete")
             | ("POST", "/api/webhooks/test") => webhooks::handle(&h, method.as_str(), path, &data)?,
-            ("POST", "/api/password") => auth::change_password(&h, &data)?,
             ("POST", "/api/restart") | ("POST", "/api/quit") => {
                 maintenance::handle(&h, method.as_str(), path)?
             }
@@ -589,13 +652,6 @@ pub(crate) async fn api(
     .unwrap_or_else(|e| Err(e.into()));
     match result {
         Ok(v) => Json(v).into_response(),
-        // A delete refused while the game is busy or a stream runs, as every streaming refusal.
-        Err(e)
-            if e.is::<butterpollo_stream::neural::Busy>()
-                || e.is::<butterpollo_stream::neural::StreamRunning>() =>
-        {
-            error(StatusCode::CONFLICT, &e.to_string())
-        }
         Err(e) => match e.downcast_ref::<butterpollo_stream::nucleus::Refusal>() {
             // A settings save's Nucleus Co-op folder, refused as the panels refuse it.
             Some(refusal) => error(

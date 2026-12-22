@@ -96,8 +96,7 @@ public class SettingsPanesTest {
         ActivityController<StreamSettings> controller = open();
         try {
             assertNull(controller.get().findViewById(R.id.settings_sections));
-            assertTrue(controller.get().getFragmentManager().findFragmentById(R.id.stream_settings)
-                    instanceof StreamSettings.RootFragment);
+            assertEquals("essentials", shownSection(controller.get()));
         } finally { controller.pause().stop().destroy(); }
     }
 
@@ -115,25 +114,25 @@ public class SettingsPanesTest {
             StreamSettings screen = controller.get();
             assertTrue(screen.getFragmentManager().findFragmentById(R.id.settings_sections)
                     instanceof StreamSettings.RootFragment);
-            assertEquals("simple", shownSection(screen));
-            assertEquals(screen.getString(R.string.settings), screen.getTitle().toString());
+            assertEquals("essentials", shownSection(screen));
+            assertEquals(screen.getString(R.string.settings_blanket_defaults), screen.getTitle().toString());
             assertNull("the selected tab names the page", ((com.google.android.material.appbar.MaterialToolbar)
                     screen.findViewById(R.id.settings_toolbar)).getTitle());
             assertEquals(View.VISIBLE, screen.findViewById(R.id.shell_bar).getVisibility());
             ListView list = sections(screen);
-            assertTrue("the section on the right is marked on the left", list.isItemChecked(row(list, "simple")));
+            assertTrue("the section on the right is marked on the left", list.isItemChecked(row(list, "essentials")));
         } finally { controller.pause().stop().destroy(); }
     }
 
     @Test @Config(qualifiers = TV)
-    public void aTelevisionShowsRecommendedFirstAndFocusesTheSections() {
+    public void aTelevisionShowsEssentialsFirstAndFocusesTheSections() {
         ActivityController<StreamSettings> controller = open();
         try {
             StreamSettings screen = controller.get();
-            assertEquals("simple", shownSection(screen));
+            assertEquals("essentials", shownSection(screen));
             ListView list = sections(screen);
             assertTrue("first focus is on content, not the toolbar", list.hasFocus());
-            assertTrue("Recommended is marked on the left", list.isItemChecked(row(list, "simple")));
+            assertTrue("Essentials is marked on the left", list.isItemChecked(row(list, "essentials")));
             assertFalse(content(screen).hasFocus());
         } finally { controller.pause().stop().destroy(); }
     }
@@ -404,22 +403,22 @@ public class SettingsPanesTest {
     }
 
     @Test @Config(qualifiers = WIDE)
-    public void theRailOpensAtItsTopWithRecommendedFirstAlsoWhenRecreatedWide() {
+    public void theRailOpensAtItsTopWithEssentialsFirstAlsoWhenRecreatedWide() {
         ActivityController<StreamSettings> first = open();
         ListView rail = sections(first.get());
-        assertEquals("simple", ((Preference) rail.getItemAtPosition(0)).getKey());
+        assertEquals("essentials", ((Preference) rail.getItemAtPosition(0)).getKey());
         assertEquals(0, rail.getFirstVisiblePosition());
         assertEquals("the first row stands whole", rail.getListPaddingTop(), rail.getChildAt(0).getTop());
         ActivityController<StreamSettings> second = restore(WIDE, save(first));
         try {
             ListView list = sections(second.get());
-            assertEquals("simple", ((Preference) list.getItemAtPosition(0)).getKey());
-            assertEquals("simple", shownSection(second.get()));
+            assertEquals("essentials", ((Preference) list.getItemAtPosition(0)).getKey());
+            assertEquals("essentials", shownSection(second.get()));
         } finally { second.pause().stop().destroy(); }
     }
 
     /** The first selection put Video at the rail's top, so a rail that fits its screen opened with Presets cut in half. */
-    @Test @Config(qualifiers = WIDE)
+    @Test @Config(qualifiers = "w1280dp-h840dp-land-mdpi")
     public void theFirstSelectionLeavesTheRailWhereItIs() {
         ActivityController<StreamSettings> controller = open();
         try {
@@ -448,17 +447,16 @@ public class SettingsPanesTest {
     }
 
     @Test @Config(qualifiers = WIDE)
-    public void narrowingTheScreenOpensTheListWhenNoSectionWasPicked() {
+    public void narrowingTheScreenKeepsEssentialsWhenNoSectionWasPicked() {
         ActivityController<StreamSettings> wide = open();
-        assertEquals("simple", shownSection(wide.get()));
+        assertEquals("essentials", shownSection(wide.get()));
         ActivityController<StreamSettings> phone = restore(PHONE, save(wide));
         try {
             StreamSettings screen = phone.get();
             assertNull("one pane", screen.findViewById(R.id.settings_sections));
             assertNull("the pane of the wide layout is gone", screen.getFragmentManager().findFragmentById(R.id.settings_sections));
-            assertTrue("the list, not the default section", screen.getFragmentManager().findFragmentById(R.id.stream_settings)
-                    instanceof StreamSettings.RootFragment);
-            assertEquals(screen.getString(R.string.settings), screen.getTitle().toString());
+            assertEquals("essentials", shownSection(screen));
+            assertEquals(screen.getString(R.string.settings_blanket_defaults), screen.getTitle().toString());
         } finally { phone.pause().stop().destroy(); }
     }
 
@@ -477,11 +475,13 @@ public class SettingsPanesTest {
     @Test
     public void aPhoneOverviewGainsASectionNotASecondListWhenTheScreenTurnsWide() {
         ActivityController<StreamSettings> phone = open();
+        phone.get().showSection(null);
+        settle(phone.get());
         assertTrue(phone.get().getFragmentManager().findFragmentById(R.id.stream_settings) instanceof StreamSettings.RootFragment);
         ActivityController<StreamSettings> wide = restore(WIDE, save(phone));
         try {
             StreamSettings screen = wide.get();
-            assertEquals("simple", shownSection(screen));
+            assertEquals("essentials", shownSection(screen));
             assertTrue(screen.getFragmentManager().findFragmentById(R.id.settings_sections) instanceof StreamSettings.RootFragment);
         } finally { wide.pause().stop().destroy(); }
     }

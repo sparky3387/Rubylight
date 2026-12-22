@@ -1,11 +1,13 @@
 package com.limelight.binding.input;
 
+import android.app.Activity;
 import android.content.Context;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
 import android.hardware.display.DisplayManager;
+import android.os.Build;
 import android.os.Looper;
 import android.view.Display;
 
@@ -27,6 +29,27 @@ public final class ControllerMotionBridge {
     private short onscreenGyroReportRateHz;
     private MotionListener onscreenAccelListener;
     private MotionListener onscreenGyroListener;
+
+    // Count successful device gyro registrations across on-screen, fallback and USB routes.
+    // Motion requests and context teardown can arrive on different threads.
+    volatile TouchGyroSensor localAim;
+    private volatile int deviceGyros;
+
+    boolean forwardingDeviceGyro() {
+        return deviceGyros != 0;
+    }
+
+    private synchronized void setForwarding(MotionListener listener, boolean active) {
+        if (listener.forwardsDeviceGyro == active) return;
+        listener.forwardsDeviceGyro = active;
+        deviceGyros += active ? 1 : -1;
+        if (deviceGyros == (active ? 1 : 0)) refreshLocalAim();
+    }
+
+    private void refreshLocalAim() {
+        TouchGyroSensor aim = localAim;
+        if (aim != null) handler.mainThreadHandler.post(aim::refresh);
+    }
 
     ControllerMotionBridge(ControllerHandler handler) {
         this.handler = handler;
@@ -102,6 +125,9 @@ public final class ControllerMotionBridge {
     /** Stops a pad's rotation on the host, ordered after any sensor sample being sent. */
     void sendGyroAtRest(short controllerNumber) {
         synchronized (handler.motionSendLock) {
+            if (handler.gamepad.hasPendingControllerArrival(controllerNumber)) {
+                return;
+            }
             handler.conn.sendControllerMotionEvent((byte) controllerNumber, MoonBridge.LI_MOTION_TYPE_GYRO, 0, 0, 0);
         }
     }
@@ -113,6 +139,7 @@ public final class ControllerMotionBridge {
         listener.close();
         sensors.unregisterListener(listener);
         displayRotation.release(listener);
+        if (sensors == handler.deviceSensorManager) setForwarding(listener, false);
     }
 
     /** Registers a motion listener; one that maps device orientation keeps the rotation current while it is registered. */
@@ -121,7 +148,9 @@ public final class ControllerMotionBridge {
         // Acquired before registering, so the first sample already finds the rotation read.
         if (listener.needsDeviceOrientationCorrection) displayRotation.acquire(listener);
         boolean registered = handler.motionSensorThread.register(sensors, sensor, listener, samplingPeriodUs);
-        if (!registered) {
+        if (registered && sensors == handler.deviceSensorManager && listener.motionType == MoonBridge.LI_MOTION_TYPE_GYRO) {
+            setForwarding(listener, true);
+        } else if (!registered) {
             listener.close();
             displayRotation.release(listener);
         }
@@ -131,29 +160,55 @@ public final class ControllerMotionBridge {
     /** atRest: also tell the PC each gyro is still, unless the caller's release has just done so. */
     void stopSensors(boolean atRest) {
         handler.sensorsEnabled = false;
+        // A quick resume must not let a queued refresh see only the enabled state.
+        TouchGyroSensor aim = localAim;
+        if (aim != null) handler.activityContext.runOnUiThread(aim::cancel);
         for (ControllerHandler.InputDeviceContext deviceContext : handler.inputDeviceContexts.values()) {
             deviceContext.disableSensors(atRest);
         }
         for (ControllerHandler.UsbDeviceContext context : handler.usbDeviceContexts.values()) {
             unregisterUsbDeviceMotion(context);
-            if (atRest && context.assignedControllerNumber && (context.capabilities() & MoonBridge.LI_CCAP_GYRO) != 0) {
+            if (atRest && handler.prefConfig.sendControllers && handler.prefConfig.gamepadMotionSensors
+                    && context.assignedControllerNumber && !context.arrivalPending
+                    && (context.capabilities() & MoonBridge.LI_CCAP_GYRO) != 0) {
                 sendGyroAtRest(context.controllerNumber);
             }
         }
-        stopOnscreenSensors(atRest);
+        boolean gyroStopped;
+        synchronized (handler) {
+            gyroStopped = stopOnscreenSensors();
+        }
+        if (atRest && gyroStopped) sendGyroAtRest((short) 0);
     }
 
-    void stopOnscreenSensors(boolean atRest) {
+    // Slot assignment (including USB hotplug), registration and teardown share the handler lock.
+    void retireOnscreenMotion() {
+        // Unlike a pause, a change of owner invalidates the previous pad's saved rates.
+        onscreenAccelReportRateHz = onscreenGyroReportRateHz = 0;
+        stopOnscreenSensors();
+    }
+
+    // A pad in another slot can borrow the phone sensors without replacing player one.
+    void handOffOnscreenMotion(short slot) {
+        if (slot == 0) {
+            retireOnscreenMotion();
+        } else if (stopOnscreenSensors()) {
+            sendGyroAtRest((short) 0);
+        }
+    }
+
+    private boolean stopOnscreenSensors() {
+        boolean gyroStopped = onscreenGyroListener != null;
         SensorManager sm = handler.deviceSensorManager;
         if (onscreenGyroListener != null) {
             if (sm != null) closeMotionListener(sm, onscreenGyroListener);
             onscreenGyroListener = null;
-            if (atRest) sendGyroAtRest((short) 0);
         }
         if (onscreenAccelListener != null) {
             if (sm != null) closeMotionListener(sm, onscreenAccelListener);
             onscreenAccelListener = null;
         }
+        return gyroStopped;
     }
 
     void enableSensors() {
@@ -162,6 +217,7 @@ public final class ControllerMotionBridge {
         }
 
         handler.sensorsEnabled = true;
+        refreshLocalAim();
 
         for (ControllerHandler.InputDeviceContext deviceContext : handler.inputDeviceContexts.values()) {
             deviceContext.enableSensors();
@@ -170,17 +226,32 @@ public final class ControllerMotionBridge {
             registerUsbDeviceMotion(context, MoonBridge.LI_MOTION_TYPE_ACCEL);
             registerUsbDeviceMotion(context, MoonBridge.LI_MOTION_TYPE_GYRO);
         }
-        if (onscreenAccelReportRateHz != 0) {
-            updateOnscreenMotion(MoonBridge.LI_MOTION_TYPE_ACCEL, onscreenAccelReportRateHz);
-        }
-        if (onscreenGyroReportRateHz != 0) {
-            updateOnscreenMotion(MoonBridge.LI_MOTION_TYPE_GYRO, onscreenGyroReportRateHz);
+        resumeOnscreenMotion();
+    }
+
+    void resumeOnscreenMotion() {
+        synchronized (handler) {
+            if (handler.stopped || !handler.sensorsEnabled ||
+                    (onscreenAccelReportRateHz == 0 && onscreenGyroReportRateHz == 0) ||
+                    deviceSensorsInUse()) return;
+            if (onscreenAccelReportRateHz != 0 && onscreenAccelListener == null) {
+                updateOnscreenMotion(MoonBridge.LI_MOTION_TYPE_ACCEL, onscreenAccelReportRateHz);
+            }
+            if (onscreenGyroReportRateHz != 0 && onscreenGyroListener == null) {
+                updateOnscreenMotion(MoonBridge.LI_MOTION_TYPE_GYRO, onscreenGyroReportRateHz);
+            }
         }
     }
 
     private void updateOnscreenMotion(byte motionType, short reportRateHz) {
-        if (!handler.slots.announcesOnscreenPad() || handler.slots.onscreenDeviceMotionCapabilities() == 0) {
-            stopOnscreenSensors(false);
+        if (!handler.stopped && handler.onscreenOwnPlayerSession && deviceSensorsInUse()) {
+            // Host demand can change, including dropping to zero, during the loan.
+            if (motionType == MoonBridge.LI_MOTION_TYPE_ACCEL) onscreenAccelReportRateHz = reportRateHz;
+            if (motionType == MoonBridge.LI_MOTION_TYPE_GYRO) onscreenGyroReportRateHz = reportRateHz;
+            return;
+        }
+        if (handler.stopped || !handler.slots.announcesOnscreenPad() || handler.slots.onscreenDeviceMotionCapabilities() == 0) {
+            retireOnscreenMotion();
             return;
         }
         SensorManager sm = handler.deviceSensorManager;
@@ -242,13 +313,15 @@ public final class ControllerMotionBridge {
     // A controller gyroscope that reports only zeros hands both motion sensors to the device's own.
     // The new context keeps the device sensors through a reconfiguration, like the plain fallback.
     void fallBackToDeviceSensors(ControllerHandler.InputDeviceContext context) {
-        if (handler.stopped || context.destroyed || gyroSensorManagerFor(context) == handler.deviceSensorManager) {
-            return;
+        synchronized (handler) {
+            if (handler.stopped || context.destroyed || handler.deviceSensorManager == null
+                    || deviceSensorsInUse()) return;
+            LimeLog.warning("Gyroscope of " + context.name + " reports only zeros; using the device's motion sensors");
+            context.disableSensors();
+            handOffOnscreenMotion(context.controllerNumber);
+            context.sensorManager = handler.deviceSensorManager;
+            context.gyroSensorManager = null;
         }
-        LimeLog.warning("Gyroscope of " + context.name + " reports only zeros; using the device's motion sensors");
-        context.disableSensors();
-        context.sensorManager = handler.deviceSensorManager;
-        context.gyroSensorManager = null;
         recordMotionDiagnostics(context);
         context.enableSensorRunnable.run();
     }
@@ -382,8 +455,10 @@ public final class ControllerMotionBridge {
                 }
             }
         }
-        if (controllerNumber == 0 && handler.slots.announcesOnscreenPad()) {
-            updateOnscreenMotion(motionType, reportRateHz);
+        if (controllerNumber == 0) {
+            synchronized (handler) {
+                updateOnscreenMotion(motionType, reportRateHz);
+            }
         }
     }
 
@@ -433,7 +508,9 @@ public final class ControllerMotionBridge {
         short rate = gyro ? context.gyroReportRateHz : context.accelReportRateHz;
         Sensor sensor = gyro ? findGyroscopeSensor(context.deviceSensors)
                 : context.deviceSensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
-        if (!handler.stopped && handler.sensorsEnabled && rate != 0 && sensor != null) {
+        if (!handler.stopped && handler.sensorsEnabled
+                && context.assignedControllerNumber && !context.arrivalPending
+                && rate != 0 && sensor != null) {
             listener = createSensorListener(context.controllerNumber, motionType, true, null);
             if (!registerMotionListener(context.deviceSensors, sensor, listener, NightjarInputJni.motionSamplingPeriodUs(rate))) {
                 listener = null;
@@ -461,11 +538,25 @@ public final class ControllerMotionBridge {
         private volatile int displayId;
         private int holders; // guarded by this
 
+        /** The activity's own display (API 30+ Activity.getDisplay), falling back to the default. */
+        private Display activityDisplay() {
+            Activity activity = handler.activityContext;
+            if (activity != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                try {
+                    Display display = activity.getDisplay();
+                    if (display != null && display.isValid()) return display;
+                } catch (UnsupportedOperationException ignored) {
+                    // Activity context may not yet be associated with a display.
+                }
+            }
+            return activity.getWindowManager().getDefaultDisplay();
+        }
+
         synchronized void acquire(MotionListener listener) {
             if (listener.holdsRotation) return;
             listener.holdsRotation = true;
             if (holders++ == 0) {
-                Display display = handler.activityContext.getWindowManager().getDefaultDisplay();
+                Display display = activityDisplay();
                 displayId = display.getDisplayId();
                 rotation = display.getRotation();
                 displayManager().registerDisplayListener(this, handler.mainThreadHandler);
@@ -498,7 +589,7 @@ public final class ControllerMotionBridge {
         public void onDisplayChanged(int changedDisplayId) {
             // Read the activity's display again, not only the one cached: the window may have
             // moved to another display (Dual screen, a foldable's cover screen).
-            Display display = handler.activityContext.getWindowManager().getDefaultDisplay();
+            Display display = activityDisplay();
             if (changedDisplayId == displayId || display.getDisplayId() != displayId) {
                 displayId = display.getDisplayId();
                 rotation = display.getRotation();
@@ -523,6 +614,7 @@ public final class ControllerMotionBridge {
         volatile boolean closed;
         // Whether this listener holds the display rotation; guarded by the DeviceRotation monitor.
         boolean holdsRotation;
+        boolean forwardsDeviceGyro;
 
         MotionListener(short controllerNumber, byte motionType, boolean needsDeviceOrientationCorrection,
                        ControllerHandler.InputDeviceContext livenessContext, GyroAxisTransformer gyroMapping) {
@@ -547,7 +639,9 @@ public final class ControllerMotionBridge {
 
         @Override
         public void onSensorChanged(SensorEvent sensorEvent) {
-            if (closed || handler.stopped || !handler.sensorsEnabled || !handler.inputEnabled || !handler.prefConfig.sendControllers) {
+            if (closed || handler.stopped || !handler.sensorsEnabled || !handler.inputEnabled
+                    || !handler.prefConfig.sendControllers
+                    || handler.gamepad.hasPendingControllerArrival(controllerNumber)) {
                 return;
             }
             int rotation = needsDeviceOrientationCorrection ? displayRotation.rotation() : 0;
@@ -564,7 +658,9 @@ public final class ControllerMotionBridge {
             synchronized (handler.motionSendLock) {
                 // Asked again under the lock: the main thread may have ended this pad's motion and
                 // sent its stationary report since the check above, and this sample must not follow it.
-                if (closed || handler.stopped || !handler.sensorsEnabled || !handler.inputEnabled || !handler.prefConfig.sendControllers) {
+                if (closed || handler.stopped || !handler.sensorsEnabled || !handler.inputEnabled
+                        || !handler.prefConfig.sendControllers
+                        || handler.gamepad.hasPendingControllerArrival(controllerNumber)) {
                     return;
                 }
                 float mx = motionOut[0];

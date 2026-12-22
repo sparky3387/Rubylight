@@ -288,6 +288,8 @@ pub(crate) struct State {
     sdr_white_nits: Option<f32>,
     shapes: ShapeCache<Cursor>,
     shape_device: usize,
+    /// Reusable pointer-shape readback buffer to avoid per-shape heap churn on animated cursors.
+    scratch: Vec<u8>,
 }
 /// The pointer as last reported, carried into a capture made after a
 /// restart. Desktop Duplication reports a shape only when it changes, so a
@@ -377,6 +379,7 @@ impl State {
         Ok(())
     }
     /// Update pointer state from a non-DXGI backend (`rubylight-vdisplay` hardware cursor).
+    /// Return whether the pointer changed, independent of the driver's publication sequence.
     pub(crate) fn update_raw(
         &mut self,
         gpu: &Device,
@@ -384,17 +387,26 @@ impl State {
         position: Option<[i32; 2]>,
         shape: Option<RawShape<'_>>,
         sdr_white_nits: Option<f32>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let mut changed = self.visible != visible
+            || position.is_some_and(|pos| pos != self.position)
+            || self.sdr_white_nits != sdr_white_nits;
         if let Some((kind, width, raw_height, pitch, hotspot, bytes)) = shape {
             let decoded = decode_raw(kind, width, raw_height, pitch, bytes)?;
-            self.cursor = Some(self.upload_shape(gpu, decoded, hotspot)?);
+            let cursor = self.upload_shape(gpu, decoded, hotspot)?;
+            // ShapeCache reuses pixels only for matching contents, dimensions and logic.
+            // A new hotspot on the same bitmap still changes where the pointer clicks.
+            changed |= self.cursor.as_ref().is_none_or(|old| {
+                old.hotspot != hotspot || !std::sync::Arc::ptr_eq(&old.pixels, &cursor.pixels)
+            });
+            self.cursor = Some(cursor);
         }
         if let Some(pos) = position {
             self.position = pos;
         }
         self.visible = visible;
         self.sdr_white_nits = sdr_white_nits;
-        Ok(())
+        Ok(changed)
     }
     /// Hide the pointer without losing cached GPU textures (used when hardware cursor
     /// separation deactivates so stale cursors cannot be drawn over software-composited frames).
@@ -421,23 +433,34 @@ impl State {
             if info.PointerShapeBufferSize > 8 * 1024 * 1024 {
                 bail!("desktop pointer buffer is too large");
             }
-            let mut bytes = vec![0; info.PointerShapeBufferSize as usize];
+            let needed = info.PointerShapeBufferSize as usize;
+            let mut scratch = std::mem::take(&mut self.scratch);
+            if scratch.len() < needed {
+                scratch.resize(needed, 0);
+            }
+            let bytes = &mut scratch[..needed];
             let mut shape = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
             let mut required = 0;
             // SAFETY: `bytes` is writable for the length passed, and `required` and `shape` are
             // live locals.
-            unsafe {
+            let got = unsafe {
                 duplicate.GetFramePointerShape(
                     bytes.len() as u32,
                     bytes.as_mut_ptr().cast(),
                     &mut required,
                     &mut shape,
-                )?;
-            }
-            if required as usize > bytes.len() {
-                bail!("desktop pointer buffer changed size");
-            }
-            self.cursor = Some(self.shape(gpu, &shape, &bytes)?);
+                )
+            };
+            let cursor = (|| -> Result<Cursor> {
+                got?;
+                let required = required as usize;
+                if required > bytes.len() {
+                    bail!("desktop pointer buffer changed size");
+                }
+                self.shape(gpu, &shape, &bytes[..required])
+            })();
+            self.scratch = scratch;
+            self.cursor = Some(cursor?);
         }
         if info.LastMouseUpdateTime != 0 {
             self.position = [
@@ -565,6 +588,22 @@ mod tests {
         let other_gpu = Device::new("")?;
         let moved = state.shape(&other_gpu, &info, &[0; 16])?;
         assert_ne!(first_view.as_raw(), moved.d3d11_view(&other_gpu)?.as_raw());
+        Ok(())
+    }
+    #[test]
+    fn a_new_hotspot_on_the_same_shape_preserves_the_last_valid_position() -> Result<()> {
+        let gpu = Device::warp_for_test()?;
+        let mut state = State::default();
+        let pixels = [255; 8];
+        let shape = |x| (RawShapeKind::Alpha, 2, 1, 8, [x, 0], pixels.as_slice());
+        assert!(state.update_raw(&gpu, true, Some([5, 6]), Some(shape(0)), None)?);
+        assert!(!state.update_raw(&gpu, true, None, Some(shape(0)), None)?);
+        assert!(state.update_raw(&gpu, true, None, Some(shape(1)), None)?);
+        let cursor = state
+            .snapshot()
+            .context("the visible pointer disappeared")?;
+        assert_eq!(cursor.position, [5, 6]);
+        assert_eq!(cursor.hotspot, [1, 0]);
         Ok(())
     }
     #[test]

@@ -30,7 +30,7 @@ final class PadPainterControls {
 
     /**
      * The D-pad as one matte cross whose arms reach the box's edges, so a wide or tall box spreads it as
-     * {@link PadInput#dpad} reads it; the arms keep the thickness of the box's shorter side. A held arm lights amber,
+     * {@link PadInput#dpad} reads it; the arms keep the thickness of the box's shorter side. A held arm lights ruby,
      * body and rim, and eases back once let go; a ring marks the pivot.
      */
     void drawDpad(Canvas canvas, float left, float top, float width, float height, PadPainter.State state) {
@@ -45,10 +45,8 @@ final class PadPainterControls {
         armFill(canvas, state.press[1], cx - arm / 2, t + h - reachY - r, cx + arm / 2, t + h, r);
         armFill(canvas, state.press[2], l, cy - arm / 2, l + reachX + r, cy + arm / 2, r);
         armFill(canvas, state.press[3], l + w - reachX - r, cy - arm / 2, l + w, cy + arm / 2, r);
-        // Sculpted recessed D-pad pivot dish with subtle rim and tactile center dot.
-        canvas.drawCircle(cx, cy, arm * .27f, skin.fill(PadSkin70.SOCKET_WELL));
-        canvas.drawCircle(cx, cy, arm * .27f, skin.line(PadSkin70.alpha(skin.rim, .45f), 1.2f * p.density));
-        canvas.drawCircle(cx, cy, Math.max(1.5f * p.density, arm * .07f), skin.fill(PadSkin70.alpha(skin.rim, .32f)));
+        canvas.drawCircle(cx, cy, arm * .18f, skin.fill(PadSkin70.SOCKET_WELL));
+        canvas.drawCircle(cx, cy, arm * .18f, skin.line(PadSkin70.alpha(skin.rim, .65f), p.density));
         skin.shapeRim(canvas, path, 0);
         // A held arm's own stretch of the rim lights with it.
         float out = skin.rimWidth;
@@ -56,7 +54,7 @@ final class PadPainterControls {
         armRim(canvas, state.press[1], l - out, cy + arm / 2, l + w + out, t + h + out);
         armRim(canvas, state.press[2], l - out, t - out, cx - arm / 2, t + h + out);
         armRim(canvas, state.press[3], cx + arm / 2, t - out, l + w + out, t + h + out);
-        float chevron = arm * .22f, insetX = reachX * .5f, insetY = reachY * .5f;
+        float chevron = arm * .24f, insetX = reachX * .5f, insetY = reachY * .5f;
         chevron(canvas, cx, t + insetY, 0, -1, chevron);
         chevron(canvas, cx, t + h - insetY, 0, 1, chevron);
         chevron(canvas, l + insetX, cy, -1, 0, chevron);
@@ -114,7 +112,7 @@ final class PadPainterControls {
         mark.moveTo(backX - dy * s, backY + dx * s);
         mark.lineTo(tipX, tipY);
         mark.lineTo(backX + dy * s, backY - dx * s);
-        for (int pass = 0; pass < 2; pass++) canvas.drawPath(mark, skin.ink(pass, PadSkin70.INK_DP * p.density));
+        for (int pass = 0; pass < 2; pass++) canvas.drawPath(mark, skin.ink(pass, Math.max(PadSkin70.INK_DP * p.density, s * .27f)));
     }
 
     /**
@@ -127,10 +125,7 @@ final class PadPainterControls {
             float cx = left + PadInput.FACE_CENTERS[i][0] * width, cy = top + PadInput.FACE_CENTERS[i][1] * height;
             float level = state.press[i];
             skin.disc(canvas, cx, cy, r, r, level);
-            float innerR = r - skin.sink(level);
-            canvas.drawCircle(cx, cy, innerR * .78f, skin.line(
-                    PadSkin70.blend(PadSkin70.alpha(skin.rim, .22f), PadSkin70.alpha(skin.pressedRim, .55f), level), p.density));
-            faceGlyph(canvas, p.faceButtonAt(i), cx, cy, innerR);
+            faceGlyph(canvas, p.faceButtonAt(i), cx, cy, r - skin.sink(level));
         }
     }
 
@@ -141,10 +136,7 @@ final class PadPainterControls {
         float cx = left + width / 2, cy = top + height / 2;
         float rx = width / 2 - edge, ry = height / 2 - edge;
         skin.disc(canvas, cx, cy, rx, ry, level);
-        float innerR = Math.min(rx, ry) - skin.sink(level);
-        canvas.drawCircle(cx, cy, innerR * .78f, skin.line(
-                PadSkin70.blend(PadSkin70.alpha(skin.rim, .22f), PadSkin70.alpha(skin.pressedRim, .55f), level), p.density));
-        faceGlyph(canvas, control.memberIndex(), cx, cy, innerR);
+        faceGlyph(canvas, control.memberIndex(), cx, cy, Math.min(rx, ry) - skin.sink(level));
     }
 
     /**
@@ -155,10 +147,10 @@ final class PadPainterControls {
     private void faceGlyph(Canvas canvas, int index, float cx, float cy, float r) {
         PadLayout.Glyph glyph = p.glyph();
         if (glyph != PadLayout.Glyph.PLAYSTATION) {
-            skin.text(canvas, PadGlyphs.face(glyph, index), cx, cy, r * .95f);
+            skin.text(canvas, PadGlyphs.face(glyph, index), cx, cy, r * 1.09f);
             return;
         }
-        float s = r * .42f, weight = Math.max(1.5f * p.density, s * .24f);
+        float s = r * .48f, weight = Math.max(1.5f * p.density, s * .24f);
         for (int pass = 0; pass < 2; pass++) {
             Paint ink = skin.ink(pass, weight);
             switch (index) {
@@ -193,7 +185,7 @@ final class PadPainterControls {
 
     /**
      * One direction of a split D-pad: its arm filling the box, rounded as the D-pad's arms are, with its chevron
-     * pointing out; amber while held.
+     * pointing out; ruby while held.
      */
     void drawDpadArm(Canvas canvas, PadLayout.Control control, float left, float top, float width, float height,
                      PadPainter.State state) {
@@ -209,14 +201,18 @@ final class PadPainterControls {
         chevron(canvas, shape.centerX(), shape.centerY(), dx, dy, size * .22f);
     }
 
+    /** A squarer trigger separates the two shoulder rows at a glance, including on a custom layout. */
+    static float pillRadius(PadLayout.Control control, RectF shape) {
+        float thickness = Math.min(shape.width(), shape.height());
+        return thickness * (control == PadLayout.Control.LT || control == PadLayout.Control.RT ? .30f : .50f);
+    }
+
     void drawPill(Canvas canvas, PadLayout.Control control, float left, float top, float width, float height,
                   PadPainter.State state) {
         float level = state.press[0], edge = PadPainter.EDGE_DP * p.density;
         RectF shape = p.chip;
         shape.set(left + edge, top + edge, left + width - edge, top + height - edge);
-        // A stadium filling the box, lying or standing: the shorter side is the round end.
-        float thickness = Math.min(shape.width(), shape.height());
-        skin.slab(canvas, shape, thickness / 2, level);
+        skin.slab(canvas, shape, pillRadius(control, shape), level);
         RectF inner = skin.inner;
         float sunk = Math.min(inner.width(), inner.height());
         if (control == PadLayout.Control.TOUCHPAD) {
@@ -234,15 +230,27 @@ final class PadPainterControls {
         String name = PadGlyphs.shoulder(control, p.glyph());
         if (name == null) name = PadPainter.pillLabel(control);
         // A long label (the grips') shrinks to stay inside the pill.
-        float fit = Math.min(1, inner.width() * .8f / Math.max(1, skin.textWidth(name, sunk * .42f)));
-        skin.text(canvas, name, inner.centerX(), inner.centerY(), sunk * .42f * fit);
+        float size = sunk * .46f;
+        float textWidth = skin.textWidth(name, size);
+        float fit = Math.min(1, inner.width() * .8f / Math.max(1, textWidth));
+        skin.text(canvas, name, inner.centerX(), inner.centerY(), size * fit);
+        if ((control == PadLayout.Control.LT || control == PadLayout.Control.RT)
+                && inner.width() - textWidth > sunk * .9f) {
+            // Pair of raised ridges on the outside edge, clear of the family-specific label.
+            float dx = control == PadLayout.Control.LT ? 1 : -1;
+            float x = (dx > 0 ? inner.left : inner.right) + dx * sunk * .24f;
+            Paint ridge = skin.line(PadSkin70.blend(PadSkin70.alpha(skin.rim, .65f), skin.label, level), p.density * 1.5f);
+            for (int i = 0; i < 2; i++, x += dx * sunk * .10f) {
+                canvas.drawLine(x, inner.centerY() - sunk * .13f, x, inner.centerY() + sunk * .13f, ridge);
+            }
+        }
     }
 
     /**
-     * A touchpad: a rounded matte pad with a faint dot grid, its rim lit amber while touched. A Steam Controller
+     * A touchpad: a rounded matte pad with a faint dot grid, its rim lit ruby while touched. A Steam Controller
      * trackpad shows its side's {@code letter} in the middle; the pointer touchpad shows its mode's word as a small chip
-     * in a corner ({@code word}), so a glance says whether it moves the pointer or the camera. The finger shows as an
-     * amber dot with a short trail that fades behind it.
+     * in a corner ({@code word}), so a glance says whether it moves the pointer or the camera. The finger shows as a
+     * ruby dot with a short trail that fades behind it.
      */
     void drawPad(Canvas canvas, float left, float top, float width, float height, PadPainter.State state, float corner,
                  String letter, String word) {
@@ -297,7 +305,7 @@ final class PadPainterControls {
         skin.text(canvas, word, p.rect.centerX(), p.rect.centerY(), textSize);
     }
 
-    /** The finger's last places as amber strokes, thinner and fainter the older they are, gone after {@link PadPainter#TRAIL_MS}. */
+    /** The finger's last places as ruby strokes, thinner and fainter the older they are, gone after {@link PadPainter#TRAIL_MS}. */
     private void drawTrail(Canvas canvas, float left, float top, float width, float height, PadPainter.State state) {
         if (state.trailCount < 2) return;
         for (int i = 1; i < state.trailCount; i++) {

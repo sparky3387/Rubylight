@@ -35,6 +35,8 @@ impl SessionThread<'_> {
         // longer reaches.
         h.record_failure(&s);
         s.stop();
+        s.monitor_switch_eligible.store(false, Ordering::Release);
+        s.monitor_switch_generation.store(0, Ordering::Release);
         // A recording is finished and a clip being written completes (at most a few seconds).
         crate::stream::dvr::end(&h, &s);
         // Congestion control over the whole stream, for the A/B (`congestion_ab.py`).

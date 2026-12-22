@@ -355,7 +355,7 @@ public class ShellIntentCompatibilityTest {
     public void settingsWithNoExtrasOpensTheListOfSections() {
         ActivityController<StreamSettings> controller = settings(null);
         try {
-            assertEquals(context.getString(R.string.settings), titleOf(controller.get()));
+            assertEquals(context.getString(R.string.settings_blanket_defaults), titleOf(controller.get()));
             assertEquals(View.VISIBLE, controller.get().findViewById(R.id.shell_bar).getVisibility());
         } finally {
             controller.pause().stop().destroy();
@@ -385,7 +385,7 @@ public class ShellIntentCompatibilityTest {
     public void settingsFallsBackToTheListForAnUnknownSection() {
         ActivityController<StreamSettings> controller = settings("no-such-section");
         try {
-            assertEquals(context.getString(R.string.settings), titleOf(controller.get()));
+            assertEquals(context.getString(R.string.settings_blanket_defaults), titleOf(controller.get()));
         } finally {
             controller.pause().stop().destroy();
         }

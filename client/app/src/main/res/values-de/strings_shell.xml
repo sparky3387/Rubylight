@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">Handheld</string>
     <string name="title_control_center_scale">Größe des Kontrollzentrums</string>
     <string name="summary_control_center_scale">Passt die Größe des Kontrollzentrums im Stream an, ohne das Spielvideo zu skalieren. Automatisch folgt der Oberflächengröße.</string>
+    <string name="host_menu_hibernate">PC in Ruhezustand versetzen</string>
+    <string name="host_hibernate_title">%1$s in den Ruhezustand versetzen?</string>
+    <string name="host_hibernate_message">Der PC speichert seine Sitzung auf der Festplatte und schaltet sich aus.</string>
+    <string name="host_hibernate_action">Ruhezustand</string>
+    <string name="host_hibernate_accepted">%1$s wechselt in den Ruhezustand</string>
+    <string name="host_hibernate_refused_title">%1$s konnte nicht in den Ruhezustand versetzt werden</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s wechselt möglicherweise noch in den Ruhezustand</string>
+    <string name="title_home_artwork">Start-Hintergrundbild</string>
+    <string name="summary_home_artwork">Zeigt Artwork des hervorgehobenen Spiels hinter Start. Ausschalten für einen schlichten Hintergrund; Kachelcover und Spielseiten bleiben unverändert.</string>
+    <string name="host_menu_manage">PC verwalten</string>
 </resources>

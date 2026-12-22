@@ -260,7 +260,10 @@ fn display_queue_watch_applies_detects_sustained_over_and_probes() {
     assert!(drop_msg.contains("over its lowest level"), "{drop_msg}");
     assert!(!step_for(&mut watch, 5, 30 * MS, &mut render_ns));
     let check_msg = watch.take_event().unwrap();
-    assert!(check_msg.contains("held a buffer too many"), "{check_msg}");
+    assert!(
+        check_msg.contains("down by at least half a refresh"),
+        "{check_msg}"
+    );
 
     // Refresh change emits restart line
     watch.configure(true, 8_333_333);
@@ -311,7 +314,12 @@ fn display_queue_watch_keeps_known_floor_after_mid_stream_recovery() {
     assert!(step_until_drop(&mut watch, 20, 43 * MS, &mut render_ns));
     assert!(watch.take_event().unwrap().contains("not known yet"));
     assert_eq!(step_count_drops(&mut watch, 5, 43 * MS, &mut render_ns), 0);
-    assert!(watch.take_event().unwrap().contains("no buffer too many"));
+    assert!(
+        watch
+            .take_event()
+            .unwrap()
+            .contains("did not fall by half a refresh")
+    );
 
     // Mid-stream +1 refresh spike (61 ms >= 43 + 3/4 * 16.683) triggers an over-floor drop (not a probe).
     assert!(step_until_drop(&mut watch, 12, 61 * MS, &mut render_ns));
@@ -329,7 +337,7 @@ fn display_queue_watch_keeps_known_floor_after_mid_stream_recovery() {
         watch
             .take_event()
             .unwrap()
-            .contains("held a buffer too many")
+            .contains("down by at least half a refresh")
     );
     assert_eq!(step_count_drops(&mut watch, 90, 44 * MS, &mut render_ns), 0);
     assert!(watch.take_event().is_none());
@@ -395,14 +403,28 @@ fn display_queue_watch_recovers_shield_session_b_sub_refresh_extra_buffer() {
     // Startup probe at 42.2 ms (> 2.5 refreshes) establishes known floor at 42.2 ms.
     assert!(step_until_drop(&mut watch, 20, 42_200_000, &mut render_ns));
     assert!(watch.take_event().unwrap().contains("not known yet"));
-    assert_eq!(step_count_drops(&mut watch, 5, 42_200_000, &mut render_ns), 0);
-    assert!(watch.take_event().unwrap().contains("no buffer too many"));
+    assert_eq!(
+        step_count_drops(&mut watch, 5, 42_200_000, &mut render_ns),
+        0
+    );
+    assert!(
+        watch
+            .take_event()
+            .unwrap()
+            .contains("did not fall by half a refresh")
+    );
 
     // Wait settles to 39.9 ms -> lowers learned floor to 39.9 ms and clears MIN_GAP_NS.
-    assert_eq!(step_count_drops(&mut watch, 12, 39_900_000, &mut render_ns), 0);
+    assert_eq!(
+        step_count_drops(&mut watch, 12, 39_900_000, &mut render_ns),
+        0
+    );
 
     // Sub-threshold rise (+12.0 ms < 12.5 ms = 3/4 refresh) does not drop.
-    assert_eq!(step_count_drops(&mut watch, 10, 51_900_000, &mut render_ns), 0);
+    assert_eq!(
+        step_count_drops(&mut watch, 10, 51_900_000, &mut render_ns),
+        0
+    );
     assert!(watch.take_event().is_none());
 
     // Sustained 56.3 ms (+16.4 ms over 39.9 ms floor, < 16.67 ms refresh) triggers recovery drop.
@@ -415,14 +437,20 @@ fn display_queue_watch_recovers_shield_session_b_sub_refresh_extra_buffer() {
     );
 
     // Wait returns to 39.9 ms -> confirmed buffer freed, no further drops.
-    assert_eq!(step_count_drops(&mut watch, 5, 39_900_000, &mut render_ns), 0);
+    assert_eq!(
+        step_count_drops(&mut watch, 5, 39_900_000, &mut render_ns),
+        0
+    );
     assert!(
         watch
             .take_event()
             .unwrap()
-            .contains("held a buffer too many")
+            .contains("down by at least half a refresh")
     );
-    assert_eq!(step_count_drops(&mut watch, 60, 39_900_000, &mut render_ns), 0);
+    assert_eq!(
+        step_count_drops(&mut watch, 60, 39_900_000, &mut render_ns),
+        0
+    );
 }
 
 #[test]

@@ -35,7 +35,7 @@ use std::{
     sync::PoisonError,
     time::{Duration, Instant},
 };
-pub(super) use upload::{accept, closing, drain, upload};
+pub(super) use upload::{accept, closing, spawn_drain, upload};
 
 /// Bytes read from disk per download chunk.
 const CHUNK: usize = 64 * 1024;
@@ -210,12 +210,16 @@ impl Recheck {
             at: Instant::now(),
         }
     }
-    fn check(&mut self) -> Result<(), Failure> {
+    pub(super) fn check(&mut self) -> Result<(), Failure> {
         let now = Instant::now();
         if now.duration_since(self.at) < PACE_CHECK {
             return Ok(());
         }
-        self.at = now;
+        self.force_check()
+    }
+    /// Runs the live permission check immediately and resets the [`PACE_CHECK`] timer.
+    pub(super) fn force_check(&mut self) -> Result<(), Failure> {
+        self.at = Instant::now();
         (self.allowed)()
     }
 }
@@ -229,18 +233,6 @@ async fn paced(wait: Duration, recheck: &mut Recheck) -> Result<(), Failure> {
             return Ok(());
         }
         tokio::time::sleep((until - now).min(PACE_CHECK)).await;
-    }
-}
-/// [`paced`] on a blocking thread.
-fn paced_blocking(wait: Duration, recheck: &mut Recheck) -> Result<(), Failure> {
-    let until = Instant::now() + wait;
-    loop {
-        recheck.check()?;
-        let now = Instant::now();
-        if now >= until {
-            return Ok(());
-        }
-        std::thread::sleep((until - now).min(PACE_CHECK));
     }
 }
 fn transfer_dir(h: &Shared) -> Option<PathBuf> {
@@ -416,7 +408,9 @@ pub(super) async fn content(
         }
         Err(error) => return Err(failure("open the file", error).into()),
     };
-    let recheck = Recheck::new(&h, &c, FILE_DOWNLOAD, "Download files");
+    let mut recheck = Recheck::new(&h, &c, FILE_DOWNLOAD, "Download files");
+    // Recheck after opening on the blocking pool in case permission was revoked meanwhile.
+    recheck.force_check()?;
     Ok(send_file(h, slot, file, length, recheck))
 }
 fn not_found() -> Failure {

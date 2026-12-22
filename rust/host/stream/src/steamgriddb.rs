@@ -14,7 +14,7 @@
 //! `Authorization` header, never to the image servers and never into a log line.
 
 use crate::state::Shared;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use butterpollo_session::steamgriddb as sgdb;
 use serde_json::{Value, json};
 use std::{
@@ -50,7 +50,9 @@ static CLIENT: LazyLock<Result<reqwest::Client, String>> = LazyLock::new(|| {
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(15))
-        .user_agent(concat!("Rubylight/", env!("CARGO_PKG_VERSION")))
+        // Versionless, as the updater's requests are: the exact host version is
+        // nobody's business on a cover lookup.
+        .user_agent("Rubylight")
         .build()
         .map_err(|error| error.to_string())
 });
@@ -203,13 +205,19 @@ pub fn store_key(h: &Shared, key: Option<&str>) -> Result<()> {
         Some(key) => {
             sgdb::check_key(key).map_err(|message| anyhow::anyhow!(message))?;
             let folder = file.parent().unwrap_or(&h.directory);
-            let created = !folder.is_dir();
-            std::fs::create_dir_all(folder)?;
-            if created
-                && butterpollo_win_io::process::is_system()
-                && let Err(error) = butterpollo_win_io::process::restrict_to_administrators(folder)
-            {
-                tracing::warn!(%error, "the credentials folder could not be kept to administrators");
+            if butterpollo_win_io::process::is_system() {
+                std::fs::create_dir_all(&h.directory)?;
+                match std::fs::symlink_metadata(folder) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                        butterpollo_win_io::process::create_folder_administrators_only(folder)?;
+                    }
+                    Err(error) => return Err(error.into()),
+                    Ok(_) => {}
+                }
+                butterpollo_win_io::process::restrict_to_administrators(folder)
+                    .with_context(|| format!("securing {}", folder.display()))?;
+            } else {
+                std::fs::create_dir_all(folder)?;
             }
             butterpollo_session::state::atomic_write(&file, key.as_bytes())?;
         }
@@ -348,6 +356,17 @@ struct Wanted {
     name: String,
     steam: Option<u32>,
 }
+impl Wanted {
+    /// What the cover lookup is for, as the last failure left it: the app's name and
+    /// Steam game. A renamed app (or one now pointing at another Steam game) is a
+    /// different lookup, so its failure wait no longer applies (see [`waiting`]).
+    fn fingerprint(&self) -> u64 {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.name.hash(&mut hasher);
+        self.steam.hash(&mut hasher);
+        hasher.finish()
+    }
+}
 /// No `image-path`, or Steam's placeholder, and never a SteamGridDB cover before: a marked app
 /// has one, or the user cleared or replaced it.
 fn wants_cover(app: &Value) -> bool {
@@ -364,6 +383,28 @@ fn wants_cover(app: &Value) -> bool {
                 image.is_empty() || image == butterpollo_session::steam::FALLBACK_IMAGE
             })
 }
+/// Whether `app` is recognisably a game a cover lookup makes sense for: a Steam game
+/// by any of its marks, a launcher game, a Playnite game, or an app a sync or import
+/// marked managed. A plain app the user made for something else (a desktop shortcut,
+/// a tool) is never sent to SteamGridDB on its name alone; it may still get a cover
+/// the user picks.
+fn recognizably_game(app: &Value) -> bool {
+    butterpollo_session::steam::game_of(app).is_some()
+        || [
+            "launcher-source",
+            "launcher-id",
+            "playnite-id",
+            "steam-managed",
+            "launcher-managed",
+            "playnite-managed",
+        ]
+        .iter()
+        .any(|key| {
+            app.get(*key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.trim().is_empty())
+        })
+}
 fn wanted(h: &Shared) -> Vec<Wanted> {
     h.apps
         .read()
@@ -371,6 +412,18 @@ fn wanted(h: &Shared) -> Vec<Wanted> {
         .iter()
         .filter_map(|app| {
             let value = serde_json::to_value(app).ok()?;
+            // Per-app opt-out, no schema change: `"steamgriddb-opt-out": "true"` in the
+            // app's flattened extra map (kept through console saves, which round-trip
+            // `App.extra`).
+            let opted_out = match value.get("steamgriddb-opt-out") {
+                Some(Value::Bool(b)) => *b,
+                Some(Value::String(s)) => s.trim().eq_ignore_ascii_case("true"),
+                _ => false,
+            };
+            if opted_out {
+                tracing::debug!(app = %app.name, "SteamGridDB cover skipped: the app opted out (steamgriddb-opt-out)");
+                return None;
+            }
             if !wants_cover(&value) {
                 return None;
             }
@@ -379,7 +432,16 @@ fn wanted(h: &Shared) -> Vec<Wanted> {
                 && uuid
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-');
-            safe.then(|| Wanted {
+            if !safe {
+                // The uuid itself is never logged: it could carry path characters.
+                tracing::debug!(app = %app.name, "SteamGridDB cover skipped: the app uuid cannot name a cover file safely");
+                return None;
+            }
+            if !recognizably_game(&value) {
+                tracing::debug!(app = %app.name, "SteamGridDB cover skipped: the app carries no Steam, launcher or Playnite mark of a game");
+                return None;
+            }
+            Some(Wanted {
                 uuid,
                 name: app.name.clone(),
                 steam: (!butterpollo_session::steam::is_shortcut_app(&value))
@@ -485,7 +547,7 @@ pub(crate) fn watch_with(h: &Shared, http: &dyn Http) {
             own_changes += u64::from(assign(h, &app.uuid, &png));
             continue;
         }
-        if waiting(&folder, &app.uuid) {
+        if waiting(&folder, &app.uuid, app.fingerprint()) {
             continue;
         }
         if asked >= PER_PASS {
@@ -505,16 +567,16 @@ pub(crate) fn watch_with(h: &Shared, http: &dyn Http) {
                 }
                 Err(error) => {
                     tracing::info!(error = %format!("{error:#}"), app = %app.name, "SteamGridDB cover unavailable");
-                    failed(&folder, &app.uuid);
+                    failed(&folder, &app.uuid, app.fingerprint());
                 }
             },
             Lookup::Missing => {
                 tracing::debug!(app = %app.name, "SteamGridDB has no cover for this app");
-                failed(&folder, &app.uuid);
+                failed(&folder, &app.uuid, app.fingerprint());
             }
             Lookup::Stop { app_failed } => {
                 if app_failed {
-                    failed(&folder, &app.uuid);
+                    failed(&folder, &app.uuid, app.fingerprint());
                 }
                 break;
             }
@@ -687,6 +749,9 @@ fn ask(h: &Shared, http: &dyn Http, key: &str, name: &str, url: &str) -> Answer 
 /// The grid at `url` (never sent the key) as `sgdb_<uuid>.png` in `folder`, when it is a PNG or
 /// JPEG image by both its type and its bytes.
 fn save(http: &dyn Http, folder: &Path, uuid: &str, url: &str) -> Result<()> {
+    if !sgdb::steamgriddb_image(url) {
+        bail!("the image URL is not on SteamGridDB");
+    }
     let reply = http.get(url, None)?;
     if !(200..300).contains(&reply.status) {
         bail!("the image server answered {}", reply.status);
@@ -704,29 +769,45 @@ fn save(http: &dyn Http, folder: &Path, uuid: &str, url: &str) -> Result<()> {
     let _ = std::fs::remove_file(&download);
     converted?;
     let _ = std::fs::remove_file(folder.join(format!("sgdb_{uuid}.failed")));
+    let _ = std::fs::remove_file(folder.join(format!("sgdb_{uuid}.failed.fp")));
     Ok(())
 }
 
 /// Whether the app's last lookups failed recently enough to leave it alone, with the waits of
-/// Steam's store portraits: ten minutes, an hour, then a day.
-fn waiting(folder: &Path, uuid: &str) -> bool {
+/// Steam's store portraits: ten minutes, an hour, then a day. A failure recorded for
+/// a different name or Steam game ([`Wanted::fingerprint`], kept in the sibling
+/// `.failed.fp` file so the marker's format is unchanged) does not hold this lookup:
+/// renaming an app makes it ask again at once instead of waiting out the old name's
+/// backoff. A marker from before the sibling existed waits as it always did.
+fn waiting(folder: &Path, uuid: &str, fingerprint: u64) -> bool {
     let marker = folder.join(format!("sgdb_{uuid}.failed"));
     let failures =
         std::fs::read(&marker).map_or(0, |bytes| crate::steam::portrait_failures(&bytes));
-    failures > 0
-        && std::fs::metadata(&marker)
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|at| {
-                at.elapsed()
-                    .is_ok_and(|age| age < crate::steam::portrait_retry_after(failures))
-            })
+    if failures == 0 {
+        return false;
+    }
+    if let Ok(saved) = std::fs::read_to_string(folder.join(format!("sgdb_{uuid}.failed.fp")))
+        && saved.trim() != fingerprint.to_string()
+    {
+        return false;
+    }
+    std::fs::metadata(&marker)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|at| {
+            at.elapsed()
+                .is_ok_and(|age| age < crate::steam::portrait_retry_after(failures))
+        })
 }
-fn failed(folder: &Path, uuid: &str) {
+fn failed(folder: &Path, uuid: &str, fingerprint: u64) {
     let marker = folder.join(format!("sgdb_{uuid}.failed"));
     let failures =
         std::fs::read(&marker).map_or(0, |bytes| crate::steam::portrait_failures(&bytes));
     let _ = std::fs::create_dir_all(folder);
     let _ = std::fs::write(&marker, failures.saturating_add(1).to_string());
+    let _ = std::fs::write(
+        folder.join(format!("sgdb_{uuid}.failed.fp")),
+        fingerprint.to_string(),
+    );
 }
 
 /// `png` becomes the app's cover, marked as SteamGridDB's, unless the app got one meanwhile or is

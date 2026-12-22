@@ -5,7 +5,7 @@
   import LoadState from '../LoadState.svelte';
   import Panel from '../Panel.svelte';
   import { api, type ApiToken } from '../../lib/api';
-  import { confirm, failed, notify } from '../../lib/feedback.svelte';
+  import { confirm, failed } from '../../lib/feedback.svelte';
   import { when } from '../../lib/format';
   import { permissions } from './scopes';
 
@@ -32,10 +32,9 @@
     revoking = token.hash;
     try {
       await api.tokens.revoke(token.hash);
-      notify('Token revoked.', 'ok');
       await onchange();
     } catch (failure) {
-      failed('Revoking the token failed', failure);
+      failed('Revoking the token failed', failure, 'danger');
     } finally {
       revoking = null;
     }

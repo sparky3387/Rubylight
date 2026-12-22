@@ -91,27 +91,65 @@ impl Credentials {
             salt,
         })
     }
+    /// Run the PBKDF2 work a wrong password for the right username costs, and
+    /// discard it: a wrong username must not be answered sooner than a wrong
+    /// password, or sign-in becomes a username oracle.
+    fn dummy_kdf(&self, password: &str) {
+        let iterations = self
+            .password
+            .strip_prefix(&format!("{PBKDF2_PREFIX}$"))
+            .and_then(|rest| rest.split_once('$'))
+            .and_then(|(iters, _)| iters.parse::<u32>().ok())
+            .filter(|n| *n > 0 && *n <= MAX_PBKDF2_ITERATIONS)
+            .unwrap_or(PBKDF2_ITERATIONS);
+        let Some(iterations) = std::num::NonZeroU32::new(iterations) else {
+            return;
+        };
+        let salt = hex::decode(&self.salt)
+            .ok()
+            .filter(|salt| !salt.is_empty())
+            .unwrap_or_else(|| vec![0u8; 16]);
+        let mut derived = [0u8; 32];
+        ring::pbkdf2::derive(
+            ring::pbkdf2::PBKDF2_HMAC_SHA256,
+            iterations,
+            &salt,
+            password.as_bytes(),
+            &mut derived,
+        );
+        std::hint::black_box(derived);
+    }
+
     pub fn verifies(&self, username: &str, password: &str) -> bool {
         if !self.username.trim().eq_ignore_ascii_case(username.trim()) {
+            self.dummy_kdf(password);
             return false;
         }
         if let Some(rest) = self.password.strip_prefix(&format!("{PBKDF2_PREFIX}$")) {
+            // Every malformed-record return below pays the same dummy KDF a
+            // wrong password costs: a correct-username answer must not arrive
+            // sooner just because the stored record is broken.
             let Some((iters, digest_hex)) = rest.split_once('$') else {
+                self.dummy_kdf(password);
                 return false;
             };
             let Ok(iters) = iters.parse::<u32>() else {
+                self.dummy_kdf(password);
                 return false;
             };
             let Some(iterations) =
                 std::num::NonZeroU32::new(iters).filter(|n| n.get() <= MAX_PBKDF2_ITERATIONS)
             else {
+                self.dummy_kdf(password);
                 return false;
             };
             let (Ok(salt), Ok(expected)) = (hex::decode(&self.salt), hex::decode(digest_hex))
             else {
+                self.dummy_kdf(password);
                 return false;
             };
             if expected.len() != 32 {
+                self.dummy_kdf(password);
                 return false;
             }
             return ring::pbkdf2::verify(
@@ -123,6 +161,10 @@ impl Credentials {
             )
             .is_ok();
         }
+        // Legacy record: the plain hash check below is one SHA-256, far cheaper
+        // than a PBKDF2 verify, so pay the dummy KDF first — a legacy record
+        // must not answer sooner than a current one (or than a wrong username).
+        self.dummy_kdf(password);
         crypto::matches_hash(
             format!("{password}{}", self.salt).as_bytes(),
             &self.password,

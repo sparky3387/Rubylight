@@ -22,7 +22,11 @@ fn without_vrr_honors_explicit_vsync_override_across_frame_pacing_modes() {
         FramePacing::Smoothness,
     ] {
         settings.frame_pacing = mode;
-        assert_eq!(pacing(&settings, true).0, PacingMode::Immediate, "{mode:?} with vsync=false");
+        assert_eq!(
+            pacing(&settings, true).0,
+            PacingMode::Immediate,
+            "{mode:?} with vsync=false"
+        );
     }
     // Turning V-Sync on uses V-Sync pacing for every mode when VRR is off.
     settings.vsync = true;
@@ -33,7 +37,11 @@ fn without_vrr_honors_explicit_vsync_override_across_frame_pacing_modes() {
         FramePacing::Smoothness,
     ] {
         settings.frame_pacing = mode;
-        assert_eq!(pacing(&settings, true).0, PacingMode::Vsync, "{mode:?} with vsync=true");
+        assert_eq!(
+            pacing(&settings, true).0,
+            PacingMode::Vsync,
+            "{mode:?} with vsync=true"
+        );
     }
     let vrr = crate::config::Settings {
         frame_pacing: FramePacing::Smoothness,

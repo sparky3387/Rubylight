@@ -257,3 +257,170 @@ fn missing_executable_returns_the_actual_start_failure() {
     let error = launch(&exe, &[], &Default::default()).unwrap_err();
     assert!(format!("{error:#}").contains("Çağrı Playnite.exe"));
 }
+
+#[test]
+fn feed_pipe_bytes_handles_large_payloads_without_double_counting() {
+    // Previously, a 3.5 MiB line fed in 1 MiB chunks triggered `pending.len() + n > 4 MiB`
+    // because `pending` already included `n`.
+    let payload = "x".repeat(3 * 1024 * 1024 + 512 * 1024);
+    let mut frame = payload.as_bytes().to_vec();
+    frame.push(b'\n');
+    let mut pending = Vec::new();
+    let mut received = Vec::new();
+    for chunk in frame.chunks(1 << 20) {
+        assert_eq!(
+            feed_pipe_bytes(&mut pending, chunk, MAX_PENDING_BYTES, |line| {
+                received.push(line);
+                true
+            }),
+            FeedOutcome::Continue
+        );
+    }
+    assert!(pending.is_empty());
+    assert_eq!(received.len(), 1);
+    assert_eq!(received[0].len(), payload.len());
+
+    // Exact 4 MiB line (including newline) succeeds.
+    let exact = format!("{}\n", "a".repeat(MAX_PENDING_BYTES - 1));
+    for chunk in exact.as_bytes().chunks(64 * 1024) {
+        assert_eq!(
+            feed_pipe_bytes(&mut pending, chunk, MAX_PENDING_BYTES, |line| {
+                received.push(line);
+                true
+            }),
+            FeedOutcome::Continue
+        );
+    }
+    assert!(pending.is_empty());
+    assert_eq!(received.len(), 2);
+    assert_eq!(received[1].len(), MAX_PENDING_BYTES - 1);
+
+    // Line finishing right inside a large chunk followed by another line does not overflow.
+    let first_part = "b".repeat(MAX_PENDING_BYTES - 128 * 1024);
+    assert_eq!(
+        feed_pipe_bytes(
+            &mut pending,
+            first_part.as_bytes(),
+            MAX_PENDING_BYTES,
+            |_| true
+        ),
+        FeedOutcome::Continue
+    );
+    let second_chunk = format!("{}\n{}\n", "c".repeat(64 * 1024), "d".repeat(256 * 1024));
+    assert_eq!(
+        feed_pipe_bytes(
+            &mut pending,
+            second_chunk.as_bytes(),
+            MAX_PENDING_BYTES,
+            |line| {
+                received.push(line);
+                true
+            }
+        ),
+        FeedOutcome::Continue
+    );
+    assert!(pending.is_empty());
+    assert_eq!(received.len(), 4);
+
+    // A single line exceeding MAX_PENDING_BYTES overflows cleanly.
+    let too_large = vec![b'z'; MAX_PENDING_BYTES + 1];
+    assert_eq!(
+        feed_pipe_bytes(&mut pending, &too_large, MAX_PENDING_BYTES, |_| true),
+        FeedOutcome::Overflow
+    );
+    pending.clear();
+    let too_large_line = format!("{}\n", "z".repeat(MAX_PENDING_BYTES));
+    assert_eq!(
+        feed_pipe_bytes(
+            &mut pending,
+            too_large_line.as_bytes(),
+            MAX_PENDING_BYTES,
+            |_| true
+        ),
+        FeedOutcome::Overflow
+    );
+
+    // Receiver closed aborts forwarding.
+    pending.clear();
+    assert_eq!(
+        feed_pipe_bytes(&mut pending, b"line\n", MAX_PENDING_BYTES, |_| false),
+        FeedOutcome::ReceiverClosed
+    );
+}
+
+fn write_all_nowait(file: &mut File, mut data: &[u8]) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !data.is_empty() {
+        match file.write(data) {
+            Ok(0) => {
+                assert!(Instant::now() < deadline, "fake pipe stalled writing");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(n) => data = &data[n..],
+            Err(err)
+                if err.kind() == std::io::ErrorKind::WouldBlock
+                    || err.raw_os_error() == Some(232) =>
+            {
+                assert!(Instant::now() < deadline, "fake pipe stalled writing");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(err) => panic!("fake pipe write failed: {err}"),
+        }
+    }
+}
+
+#[test]
+fn pipe_streams_multi_megabyte_payload_and_stops_promptly_on_drop() {
+    let temp = tempfile::tempdir().unwrap();
+    let name = format!(
+        "BP-LARGE-{}-{}",
+        std::process::id(),
+        temp.path().file_name().unwrap().to_string_lossy()
+    );
+    let control_name = format!(r"\\.\pipe\{name}-control");
+    let mut control = server(&control_name);
+    let mut data = server(&format!(r"\\.\pipe\{name}"));
+    let (server_done_tx, server_done_rx) = mpsc::channel();
+    let payload = "L".repeat(3 * 1024 * 1024 + 256 * 1024);
+    let payload_len = payload.len();
+    let thread = std::thread::spawn(move || {
+        accept(&control);
+        let mut handshake = [0u8; 80];
+        for (i, unit) in name.encode_utf16().enumerate() {
+            handshake[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        control.write_all(&handshake).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while available(&control).unwrap() == 0 {
+            assert!(Instant::now() < deadline, "fake pipe received no ACK");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let mut ack = [0];
+        control.read_exact(&mut ack).unwrap();
+        assert_eq!(ack, [2]);
+        accept(&data);
+        let _hello = read_line(&mut data);
+        let line = format!("{payload}\n{{\"ok\":true}}\n");
+        write_all_nowait(&mut data, line.as_bytes());
+        // Keep the server pipe open until the test drops `Pipe` to exercise stop_event wakeup.
+        let _ = server_done_rx.recv_timeout(Duration::from_secs(5));
+    });
+    let pipe = Pipe::connect_to(
+        &control_name,
+        &serde_json::json!({"type":"hello","role":"launcher","pid":std::process::id()}),
+    )
+    .unwrap();
+    let large = pipe.lines.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(large.len(), payload_len);
+    let tail = pipe.lines.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(tail, "{\"ok\":true}");
+    let drop_started = Instant::now();
+    drop(pipe);
+    assert!(
+        drop_started.elapsed() < Duration::from_secs(2),
+        "Pipe::drop waited too long: {:?}",
+        drop_started.elapsed()
+    );
+    let _ = server_done_tx.send(());
+    thread.join().unwrap();
+}

@@ -26,9 +26,9 @@ use nightjar_core::update::net::OpenError;
 use nightjar_core::update::{UpdateError, download_verified_file};
 use nightjar_policy::update::DesktopAssetError;
 
+use crate::update_net::{Response, Transport, Url};
 pub use nightjar_core::update::net::{api_host, download_host};
 pub use nightjar_policy::update::DesktopAsset as Asset;
-use crate::update_net::{Response, Transport, Url};
 
 mod mac_app;
 
@@ -76,7 +76,10 @@ pub enum Failure {
 impl Failure {
     /// Trying the same release again can't help.
     pub fn is_final(&self) -> bool {
-        matches!(self, Self::NoInstaller | Self::NoDigest | Self::Address(_) | Self::Restart(_))
+        matches!(
+            self,
+            Self::NoInstaller | Self::NoDigest | Self::Address(_) | Self::Restart(_)
+        )
     }
 }
 
@@ -121,7 +124,11 @@ impl CopyKind {
 }
 
 /// This build's architecture in the Windows package names.
-const BUILD_ARCH: &str = if cfg!(target_arch = "aarch64") { "arm64" } else { "x86_64" };
+const BUILD_ARCH: &str = if cfg!(target_arch = "aarch64") {
+    "arm64"
+} else {
+    "x86_64"
+};
 
 /// The setups an install on a `machine` PC running a `build` build takes, best first.
 fn windows_setup_assets(version: &str, machine: &str, build: &str) -> Vec<String> {
@@ -147,7 +154,9 @@ fn windows_setup_asset(version: &str, arch: &str) -> String {
 /// folder (same AppId; the setup removes the DLLs it does not ship) and runs natively from then on.
 fn windows_machine() -> &'static str {
     #[cfg(windows)]
-    if native_machine() == Some(windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64.0) {
+    if native_machine()
+        == Some(windows::Win32::System::SystemInformation::IMAGE_FILE_MACHINE_ARM64.0)
+    {
         return "arm64";
     }
     BUILD_ARCH
@@ -159,19 +168,23 @@ fn windows_machine() -> &'static str {
 /// GetNativeSystemInfo says AMD64 to it.
 #[cfg(windows)]
 fn native_machine() -> Option<u16> {
-    use windows::core::{s, w, BOOL};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
     use windows::Win32::System::Threading::GetCurrentProcess;
+    use windows::core::{BOOL, s, w};
 
     type IsWow64Process2 = unsafe extern "system" fn(HANDLE, *mut u16, *mut u16) -> BOOL;
     // SAFETY: kernel32 is loaded in every process; the pointer is IsWow64Process2, whose signature
     // the type above spells out (USHORT for IMAGE_FILE_MACHINE), and both out-pointers are valid.
     unsafe {
         let kernel = GetModuleHandleW(w!("kernel32.dll")).ok()?;
-        let function = std::mem::transmute::<unsafe extern "system" fn() -> isize, IsWow64Process2>(GetProcAddress(kernel, s!("IsWow64Process2"))?);
+        let function = std::mem::transmute::<unsafe extern "system" fn() -> isize, IsWow64Process2>(
+            GetProcAddress(kernel, s!("IsWow64Process2"))?,
+        );
         let (mut process, mut native) = (0u16, 0u16);
-        function(GetCurrentProcess(), &mut process, &mut native).as_bool().then_some(native)
+        function(GetCurrentProcess(), &mut process, &mut native)
+            .as_bool()
+            .then_some(native)
     }
 }
 
@@ -199,7 +212,11 @@ pub fn current() -> &'static CopyKind {
 /// keeps the check and the release page's link (`Portable`), as a portable Windows copy does. A
 /// Flatpak (`flatpak`: `FLATPAK_ID` or `/.flatpak-info`) stays out of it: Flathub updates it.
 pub fn unknown_copy(flatpak: bool) -> CopyKind {
-    if flatpak { CopyKind::Managed } else { CopyKind::Portable }
+    if flatpak {
+        CopyKind::Managed
+    } else {
+        CopyKind::Portable
+    }
 }
 
 fn detect(exe: &Path) -> CopyKind {
@@ -227,7 +244,7 @@ pub fn detect_for_os(
     match os {
         "windows" => windows_copy(exe, install_location),
         "macos" => mac_app::copy(exe, mac_app::replaceable),
-        "ios" => CopyKind::Managed,
+        "ios" | "tvos" => CopyKind::Managed,
         _ => appimage_copy(appimage, appdir, exe),
     }
 }
@@ -236,7 +253,11 @@ pub fn detect_for_os(
 /// the test the setup makes itself for an upgrade (IsUpgradeOfThisFolder). A zip unpacked or a
 /// build run on a PC that also has Nightjar installed stays portable.
 pub fn windows_copy(exe: &Path, install_location: Option<&Path>) -> CopyKind {
-    let folder = |path: &Path| path.canonicalize().ok().map(|p| p.to_string_lossy().to_lowercase());
+    let folder = |path: &Path| {
+        path.canonicalize()
+            .ok()
+            .map(|p| p.to_string_lossy().to_lowercase())
+    };
     let here = exe.parent().and_then(folder);
     match (here, install_location.and_then(folder)) {
         (Some(here), Some(installed)) if here == installed => CopyKind::Installed,
@@ -247,8 +268,14 @@ pub fn windows_copy(exe: &Path, install_location: Option<&Path>) -> CopyKind {
 /// An AppImage only when its runtime's $APPIMAGE names a file and this program runs from inside
 /// its $APPDIR: the variable alone can leak into a child process that is something else.
 pub fn appimage_copy(appimage: Option<&Path>, appdir: Option<&Path>, exe: &Path) -> CopyKind {
-    let (Some(appimage), Some(appdir)) = (appimage, appdir) else { return CopyKind::Managed };
-    let inside = appdir.canonicalize().ok().zip(exe.canonicalize().ok()).is_some_and(|(dir, exe)| exe.starts_with(dir));
+    let (Some(appimage), Some(appdir)) = (appimage, appdir) else {
+        return CopyKind::Managed;
+    };
+    let inside = appdir
+        .canonicalize()
+        .ok()
+        .zip(exe.canonicalize().ok())
+        .is_some_and(|(dir, exe)| exe.starts_with(dir));
     match appimage.canonicalize() {
         Ok(path) if inside && path.is_file() => CopyKind::AppImage(path),
         _ => CopyKind::Managed,
@@ -257,16 +284,26 @@ pub fn appimage_copy(appimage: Option<&Path>, appdir: Option<&Path>, exe: &Path)
 
 #[cfg(windows)]
 fn install_location() -> Option<PathBuf> {
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
     use windows::core::HSTRING;
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 
     let mut text = vec![0u16; 4 * 1024];
     let mut size = (text.len() * 2) as u32;
     // SAFETY: the buffer holds `size` bytes and the strings outlive the call.
     let status = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, &HSTRING::from(UNINSTALL_KEY), &HSTRING::from("InstallLocation"), RRF_RT_REG_SZ, None, Some(text.as_mut_ptr().cast()), Some(&mut size))
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            &HSTRING::from(UNINSTALL_KEY),
+            &HSTRING::from("InstallLocation"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(text.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
     };
-    if status.is_err() { return None; }
+    if status.is_err() {
+        return None;
+    }
     let end = (size as usize / 2).saturating_sub(1);
     Some(PathBuf::from(String::from_utf16_lossy(&text[..end])))
 }
@@ -286,7 +323,12 @@ pub(crate) fn map_asset_error(err: DesktopAssetError) -> Failure {
 }
 
 /// A GET that follows redirects itself, judging each address before connecting to it.
-pub fn open(net: &dyn Transport, address: &str, allow: fn(&Url) -> bool, api: bool) -> Result<Response, Failure> {
+pub fn open(
+    net: &dyn Transport,
+    address: &str,
+    allow: fn(&Url) -> bool,
+    api: bool,
+) -> Result<Response, Failure> {
     nightjar_core::update::net::open(net, address, allow, api).map_err(|e| match e {
         OpenError::Address(host) => Failure::Address(host),
         OpenError::Network(msg) => Failure::Network(msg),
@@ -301,7 +343,13 @@ pub struct Progress {
 }
 
 /// Downloads to `part` and checks it. Afterwards `part` is the complete, verified file, or gone.
-pub fn download(net: &dyn Transport, allow: fn(&Url) -> bool, asset: &Asset, part: &Path, progress: &Progress) -> Result<(), Failure> {
+pub fn download(
+    net: &dyn Transport,
+    allow: fn(&Url) -> bool,
+    asset: &Asset,
+    part: &Path,
+    progress: &Progress,
+) -> Result<(), Failure> {
     let mut woke = Instant::now();
     download_verified_file(
         net,
@@ -328,7 +376,9 @@ pub fn download(net: &dyn Transport, allow: fn(&Url) -> bool, asset: &Asset, par
         UpdateError::Io(msg) => Failure::Apply(msg),
         UpdateError::Network(msg) | UpdateError::Malformed(msg) => Failure::Network(msg),
         UpdateError::RateLimited => Failure::Network("HTTP 429".into()),
-        UpdateError::NoApk | UpdateError::NoChecksums | UpdateError::ChecksumEntryMissing => Failure::NoDigest,
+        UpdateError::NoApk | UpdateError::NoChecksums | UpdateError::ChecksumEntryMissing => {
+            Failure::NoDigest
+        }
     })
 }
 
@@ -368,15 +418,41 @@ impl Steps {
         let stream_elsewhere = || mutex_exists(STREAM_MUTEX);
         let setup_running = || mutex_exists(SETUP_MUTEX);
         match copy {
-            CopyKind::Installed => {
-                Some(Self { net, allow: download_host, dir: own_update_dir()?, own_dir: true, beside: None, marker, stream_elsewhere, setup_running, prepare: None, apply: Box::new(run_setup) })
-            }
+            CopyKind::Installed => Some(Self {
+                net,
+                allow: download_host,
+                dir: own_update_dir()?,
+                own_dir: true,
+                beside: None,
+                marker,
+                stream_elsewhere,
+                setup_running,
+                prepare: None,
+                apply: Box::new(run_setup),
+            }),
             #[cfg(target_os = "macos")]
             CopyKind::MacApp(bundle) => {
-                let (copied, swapped, beside) = (bundle.clone(), bundle.clone(), bundle.parent()?.to_path_buf());
-                let prepare: Prepare = Arc::new(move |part, asset, cancel| mac_app::prepare(part, asset, &copied, cancel));
+                let (copied, swapped, beside) = (
+                    bundle.clone(),
+                    bundle.clone(),
+                    bundle.parent()?.to_path_buf(),
+                );
+                let prepare: Prepare = Arc::new(move |part, asset, cancel| {
+                    mac_app::prepare(part, asset, &copied, cancel)
+                });
                 let apply = move |part: &Path, _: &Asset| mac_app::install(part, &swapped);
-                Some(Self { net, allow: download_host, dir: own_update_dir()?, own_dir: true, beside: Some(beside), marker, stream_elsewhere, setup_running, prepare: Some(prepare), apply: Box::new(apply) })
+                Some(Self {
+                    net,
+                    allow: download_host,
+                    dir: own_update_dir()?,
+                    own_dir: true,
+                    beside: Some(beside),
+                    marker,
+                    stream_elsewhere,
+                    setup_running,
+                    prepare: Some(prepare),
+                    apply: Box::new(apply),
+                })
             }
             // Only a Mac finds one, and only a Mac can mount the disk image.
             #[cfg(not(target_os = "macos"))]
@@ -385,10 +461,22 @@ impl Steps {
                 let target = path.clone();
                 let apply = move |part: &Path, _: &Asset| {
                     replace_file(part, &target).map_err(Failure::Apply)?;
-                    start_watched(&target, &restart_arguments(), START_WATCH, || false).map_err(Failure::Restart)
+                    start_watched(&target, &restart_arguments(), START_WATCH, || false)
+                        .map_err(Failure::Restart)
                 };
                 // The same folder as the AppImage: a rename across file systems isn't atomic.
-                Some(Self { net, allow: download_host, dir: path.parent()?.to_path_buf(), own_dir: false, beside: None, marker, stream_elsewhere, setup_running, prepare: None, apply: Box::new(apply) })
+                Some(Self {
+                    net,
+                    allow: download_host,
+                    dir: path.parent()?.to_path_buf(),
+                    own_dir: false,
+                    beside: None,
+                    marker,
+                    stream_elsewhere,
+                    setup_running,
+                    prepare: None,
+                    apply: Box::new(apply),
+                })
             }
             CopyKind::Portable | CopyKind::Managed => None,
         }
@@ -397,15 +485,24 @@ impl Steps {
     /// A name for this download's unfinished file.
     pub fn part(&self) -> PathBuf {
         static NEXT: AtomicU32 = AtomicU32::new(0);
-        self.dir.join(format!("{PART_PREFIX}{}-{}.part", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)))
+        self.dir.join(format!(
+            "{PART_PREFIX}{}-{}.part",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
     }
 }
 
 /// The folder for this user's downloads, or none, which is said in the log.
 fn own_update_dir() -> Option<PathBuf> {
     let local = directories::BaseDirs::new().map(|dirs| dirs.data_local_dir().to_path_buf());
-    let dir = update_dir(std::env::var_os("NIGHTJAR_CONFIG_DIR").map(PathBuf::from), local);
-    if dir.is_none() { eprintln!("nightjar: update: no folder for the download"); }
+    let dir = update_dir(
+        std::env::var_os("NIGHTJAR_CONFIG_DIR").map(PathBuf::from),
+        local,
+    );
+    if dir.is_none() {
+        eprintln!("nightjar: update: no folder for the download");
+    }
     dir
 }
 
@@ -430,9 +527,15 @@ impl Mark {
     #[cfg(windows)]
     pub fn new(name: &str) -> Result<Self, String> {
         // SAFETY: the name outlives the call; the handle is closed once, in Drop.
-        unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, &windows::core::HSTRING::from(name)) }
-            .map(|handle| Self { handle })
-            .map_err(|e| format!("{name}: {e}"))
+        unsafe {
+            windows::Win32::System::Threading::CreateMutexW(
+                None,
+                false,
+                &windows::core::HSTRING::from(name),
+            )
+        }
+        .map(|handle| Self { handle })
+        .map_err(|e| format!("{name}: {e}"))
     }
 
     /// Only Windows setups close running programs.
@@ -446,7 +549,9 @@ impl Mark {
 impl Drop for Mark {
     fn drop(&mut self) {
         // SAFETY: the handle CreateMutexW returned, closed once.
-        unsafe { let _ = windows::Win32::Foundation::CloseHandle(self.handle); }
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.handle);
+        }
     }
 }
 
@@ -456,9 +561,17 @@ pub fn mutex_exists(name: &str) -> bool {
     use windows::Win32::Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND};
     use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
     // SAFETY: the name outlives the call; the handle is closed at once.
-    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, &windows::core::HSTRING::from(name)) } {
+    match unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            &windows::core::HSTRING::from(name),
+        )
+    } {
         Ok(handle) => {
-            unsafe { let _ = CloseHandle(handle); }
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
             true
         }
         // Any other answer (denied, for an elevated Nightjar) still means it exists.
@@ -476,7 +589,16 @@ pub fn mutex_exists(_: &str) -> bool {
 /// again when it ends. No /DIR: an upgrade stays in the folder of the install it upgrades, and keeps
 /// its tasks.
 pub fn setup_arguments(log: &Path) -> Vec<String> {
-    let mut arguments: Vec<String> = ["/SILENT", "/SUPPRESSMSGBOXES", "/NOCANCEL", "/NORESTART", "/SP-", "/RELAUNCH"].map(str::to_owned).to_vec();
+    let mut arguments: Vec<String> = [
+        "/SILENT",
+        "/SUPPRESSMSGBOXES",
+        "/NOCANCEL",
+        "/NORESTART",
+        "/SP-",
+        "/RELAUNCH",
+    ]
+    .map(str::to_owned)
+    .to_vec();
     arguments.push(format!("/LOG={}", log.display()));
     arguments
 }
@@ -492,7 +614,13 @@ fn run_setup(part: &Path, asset: &Asset) -> Result<(), Failure> {
         let _ = std::fs::remove_file(part);
         Failure::Apply(format!("{}: {e}", setup.display()))
     })?;
-    start_watched(&setup, &setup_arguments(&setup.with_extension("log")), SETUP_STARTING, || mutex_exists(SETUP_MUTEX)).map_err(|e| {
+    start_watched(
+        &setup,
+        &setup_arguments(&setup.with_extension("log")),
+        SETUP_STARTING,
+        || mutex_exists(SETUP_MUTEX),
+    )
+    .map_err(|e| {
         let _ = std::fs::remove_file(&setup);
         Failure::Apply(e)
     })
@@ -500,7 +628,12 @@ fn run_setup(part: &Path, asset: &Asset) -> Result<(), Failure> {
 
 /// Starts a program that outlives Nightjar, and stays for `watch`, or until it has `settled`, to see
 /// it isn't gone at once with a failure: Nightjar must not exit for something that already ended.
-fn start_watched(program: &Path, arguments: &[String], watch: Duration, settled: impl Fn() -> bool) -> Result<(), String> {
+fn start_watched(
+    program: &Path,
+    arguments: &[String],
+    watch: Duration,
+    settled: impl Fn() -> bool,
+) -> Result<(), String> {
     let mut child = crate::amd_decode::for_child(&mut Command::new(program))
         .args(arguments)
         .stdin(Stdio::null())
@@ -542,7 +675,11 @@ pub fn split_after_setup(mut args: Vec<std::ffi::OsString>) -> (Vec<std::ffi::Os
 /// which is the setup's result, or holds on to the files the setup is replacing. The setup's own
 /// start at its end isn't one.
 pub fn install_running(after_setup: bool) -> bool {
-    !after_setup && installing(marker_path().as_deref().and_then(marker_age), mutex_exists(SETUP_MUTEX))
+    !after_setup
+        && installing(
+            marker_path().as_deref().and_then(marker_age),
+            mutex_exists(SETUP_MUTEX),
+        )
 }
 
 /// Windows' setup takes its mutex a moment after it starts: until then a young marker says the same.
@@ -553,11 +690,17 @@ fn installing(marker_age: Option<Duration>, setup_mutex: bool) -> bool {
 /// A marker with a clock that can't tell counts as an old one.
 fn marker_age(marker: &Path) -> Option<Duration> {
     let written = std::fs::metadata(marker).ok()?.modified().ok();
-    Some(written.and_then(|at| at.elapsed().ok()).unwrap_or(Duration::MAX))
+    Some(
+        written
+            .and_then(|at| at.elapsed().ok())
+            .unwrap_or(Duration::MAX),
+    )
 }
 
 fn marker_path() -> Option<PathBuf> {
-    crate::config::config_dir().ok().map(|dir| dir.join("update-pending.json"))
+    crate::config::config_dir()
+        .ok()
+        .map(|dir| dir.join("update-pending.json"))
 }
 
 /// Puts the verified `part` in `target`'s place in one step, runnable as `target` was. A failure
@@ -568,14 +711,18 @@ pub fn replace_file(part: &Path, target: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(part);
         return Err(format!("{}: {e}", target.display()));
     }
+    // POSIX (Linux and macOS): fsync parent directory so the atomic rename is durable on disk.
     #[cfg(unix)]
     if let Some(dir) = target.parent() {
         // The rename reaches the disk; the new file itself already has (download).
-        if let Err(e) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) { eprintln!("nightjar: update: {}: {e}", dir.display()); }
+        if let Err(e) = std::fs::File::open(dir).and_then(|dir| dir.sync_all()) {
+            eprintln!("nightjar: update: {}: {e}", dir.display());
+        }
     }
     Ok(())
 }
 
+// POSIX (Linux and macOS): preserve target executable mode bits on the replacement binary.
 #[cfg(unix)]
 fn make_runnable_like(part: &Path, target: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
@@ -583,6 +730,7 @@ fn make_runnable_like(part: &Path, target: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(part, std::fs::Permissions::from_mode(mode))
 }
 
+// Non-Unix platforms (Windows) have no POSIX mode bits; just verify the target exists.
 #[cfg(not(unix))]
 fn make_runnable_like(_: &Path, target: &Path) -> std::io::Result<()> {
     std::fs::metadata(target).map(drop)
@@ -595,21 +743,41 @@ fn make_runnable_like(_: &Path, target: &Path) -> std::io::Result<()> {
 /// On a Mac the disk image of a Nightjar that ended while it was mounted is unmounted first,
 /// however young: nothing else would before the Mac restarts.
 pub fn remove_stale(dir: &Path, own_dir: bool) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for entry in entries.flatten() {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        let ours = name.starts_with(PART_PREFIX) || (own_dir && name.starts_with("nightjar-desktop-") && (name.ends_with("-setup.exe") || name.ends_with("-setup.log")));
-        if !ours { continue; }
+        let ours = name.starts_with(PART_PREFIX)
+            || (own_dir
+                && name.starts_with("nightjar-desktop-")
+                && (name.ends_with("-setup.exe") || name.ends_with("-setup.log")));
+        if !ours {
+            continue;
+        }
         let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
         // Before its age is read: a mounted image answers with its own. Only our own update
         // folder ever holds `.mount` directories.
         #[cfg(target_os = "macos")]
-        if own_dir && folder && !mac_app::unmounted(&entry.path()) { continue; }
-        let old = entry.metadata().and_then(|m| m.modified()).is_ok_and(|at| at.elapsed().is_ok_and(|age| age > STALE_AFTER));
-        if !old { continue; }
-        let removed = if folder { std::fs::remove_dir_all(entry.path()) } else { std::fs::remove_file(entry.path()) };
-        if let Err(e) = removed { eprintln!("nightjar: update: leftover {name}: {e}"); }
+        if own_dir && folder && !mac_app::unmounted(&entry.path()) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > STALE_AFTER));
+        if !old {
+            continue;
+        }
+        let removed = if folder {
+            std::fs::remove_dir_all(entry.path())
+        } else {
+            std::fs::remove_file(entry.path())
+        };
+        if let Err(e) = removed {
+            eprintln!("nightjar: update: leftover {name}: {e}");
+        }
     }
 }
 
@@ -621,15 +789,24 @@ pub struct Attempt {
 
 /// Written before Nightjar exits for an update: the setup has no way to say that it failed.
 pub fn write_attempt(path: &Path, attempt: &Attempt) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
-    std::fs::write(path, serde_json::to_vec(attempt).map_err(std::io::Error::other)?)
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(
+        path,
+        serde_json::to_vec(attempt).map_err(std::io::Error::other)?,
+    )
 }
 
 /// The attempt the last run left, once. A release page only from GitHub, as for the notice.
 pub fn take_attempt(path: &Path) -> Option<Attempt> {
     let bytes = std::fs::read(path).ok()?;
-    if let Err(e) = std::fs::remove_file(path) { eprintln!("nightjar: update: {}: {e}", path.display()); }
-    serde_json::from_slice::<Attempt>(&bytes).ok().filter(|a| a.url.starts_with("https://github.com/"))
+    if let Err(e) = std::fs::remove_file(path) {
+        eprintln!("nightjar: update: {}: {e}", path.display());
+    }
+    serde_json::from_slice::<Attempt>(&bytes)
+        .ok()
+        .filter(|a| a.url.starts_with("https://github.com/"))
 }
 
 #[cfg(test)]

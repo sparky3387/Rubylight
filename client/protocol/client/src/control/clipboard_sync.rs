@@ -176,7 +176,7 @@ pub struct ClipboardSync {
     /// Whether host -> client OS clipboard file sync (`Feature::FileDownload`) is enabled.
     files_download: bool,
     /// Tokens of the device's copies sent, with when.
-    sent: VecDeque<(u32, Instant)>,
+    sent: VecDeque<(u32, u8, Instant)>,
     /// Canonical content/pixel hashes recorded to suppress platform re-encode echoes.
     recent_hashes: VecDeque<(u64, Instant)>,
     /// Most recent inbound text frame sharing a non-zero token for compound text+image bursts.
@@ -194,11 +194,7 @@ impl ClipboardSync {
         Self::with_file_directions(images, files, files)
     }
 
-    pub fn with_file_directions(
-        images: bool,
-        files_upload: bool,
-        files_download: bool,
-    ) -> Self {
+    pub fn with_file_directions(images: bool, files_upload: bool, files_download: bool) -> Self {
         Self {
             images,
             files_upload,
@@ -250,7 +246,7 @@ impl ClipboardSync {
         loop {
             // Never 0 (0 stays standalone in compound bursts) and never collide with recent sent tokens.
             let token = OsRng.next_u32();
-            if token != 0 && !self.sent.iter().any(|(sent, _)| *sent == token) {
+            if token != 0 && !self.sent.iter().any(|(sent, _, _)| *sent == token) {
                 break token;
             }
         }
@@ -382,11 +378,14 @@ impl ClipboardSync {
     /// Commits a frame prepared by [`Self::prepare_local`] after transport delivery succeeds.
     pub fn confirm_local(&mut self, pending: &PendingLocal) {
         self.prune(pending.now);
-        if !self.sent.iter().any(|(t, _)| *t == pending.token) {
+        if let Some((_, count, at)) = self.sent.iter_mut().find(|(t, _, _)| *t == pending.token) {
+            *count = count.saturating_add(1).min(8);
+            *at = pending.now;
+        } else {
             if self.sent.len() == ECHO_TOKENS {
                 self.sent.pop_front();
             }
-            self.sent.push_back((pending.token, pending.now));
+            self.sent.push_back((pending.token, 1, pending.now));
         }
         self.last = Some(pending.item.clone());
     }
@@ -418,9 +417,13 @@ impl ClipboardSync {
         if let Some(index) = self
             .sent
             .iter()
-            .position(|(token, _)| *token == frame.token)
+            .position(|(token, _, _)| *token == frame.token)
         {
-            self.sent.remove(index);
+            if self.sent[index].1 <= 1 {
+                self.sent.remove(index);
+            } else {
+                self.sent[index].1 -= 1;
+            }
             return Received::Nothing;
         }
         if frame.is_hello() {
@@ -524,7 +527,7 @@ impl ClipboardSync {
 
     fn prune(&mut self, now: Instant) {
         self.sent
-            .retain(|(_, at)| now.saturating_duration_since(*at) < ECHO);
+            .retain(|(_, _, at)| now.saturating_duration_since(*at) < ECHO);
         self.recent_hashes
             .retain(|(_, at)| now.saturating_duration_since(*at) < ECHO);
     }
@@ -818,6 +821,27 @@ mod tests {
         assert_eq!(
             sync.received(from_host(KIND_FILE_CHUNK_REQ, 0, &chunk_bytes), now),
             Received::Apply(ClipboardItem::FileChunkRequest(chunk))
+        );
+    }
+
+    #[test]
+    fn compound_burst_echo_token_suppresses_both_echoed_frames() {
+        let now = Instant::now();
+        let mut sync = ClipboardSync::with_file_directions(true, true, true);
+        let (t_pend, p_pend) = sync
+            .prepare_local_compound("caption".into(), ClipboardItem::Png(b"orig".to_vec()), now)
+            .unwrap();
+        sync.confirm_local(&t_pend);
+        sync.confirm_local(&p_pend);
+        // Simulate a newer local copy or re-encoded PNG arriving before both echoes return.
+        sync.last = Some(ClipboardItem::Text("newer".into()));
+        assert_eq!(
+            sync.received(from_host(KIND_TEXT, t_pend.token, b"caption"), now),
+            Received::Nothing
+        );
+        assert_eq!(
+            sync.received(from_host(KIND_PNG, p_pend.token, b"reencoded"), now),
+            Received::Nothing
         );
     }
 }

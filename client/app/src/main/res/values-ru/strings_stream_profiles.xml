@@ -31,7 +31,6 @@
     <string name="profiles_copy_name">%1$s (копия)</string>
     <string name="profiles_delete_title">Удалить %1$s?</string>
     <string name="profiles_delete_message">Трансляции, которые использовали этот профиль, будут использовать основные настройки. Это действие нельзя отменить.</string>
-    <string name="profiles_deleted">Профиль удалён</string>
     <string name="profiles_in_use">Текущий профиль</string>
     <string name="profiles_none">Нет (основные настройки)</string>
     <string name="profiles_main_settings">основные настройки</string>
@@ -89,12 +88,10 @@
     <string name="layers_saved_context">После сохранения изменения применятся к следующей трансляции.</string>
     <string name="layers_unsaved_context">Несохранённые изменения</string>
     <string name="layers_unsaved_message">Изменения этих настроек трансляции не сохранены.</string>
-    <string name="layers_reset">Очистить все значения</string>
     <string name="layers_reset_message">Все значения вернутся к состоянию «Не задано». Сохраните, чтобы применить.</string>
     <string name="layers_status_empty">Здесь ничего не задано: все значения берутся с уровней ниже.</string>
     <string name="layers_status_custom">Возвращает все значения к состоянию «Не задано».</string>
     <string name="layers_footer">Сохраните перед выходом. Изменения применяются к следующей трансляции, а не к уже идущей.</string>
-    <string name="layers_not_set_value">Не задано (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">из основных настроек</string>
     <string name="layers_from_profile">из профиля %1$s</string>

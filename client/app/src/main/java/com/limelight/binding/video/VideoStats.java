@@ -2,6 +2,10 @@ package com.limelight.binding.video;
 
 import android.os.SystemClock;
 
+/**
+ * Per-window video frame counters, network/decoder drop totals, decode durations, and host
+ * processing latency accumulators.
+ */
 class VideoStats {
 
     int totalFrames;

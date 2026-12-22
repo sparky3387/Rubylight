@@ -1,13 +1,12 @@
 //! Whole frames sent block by block (`video_send_early_blocks`).
 //!
-//! A frame the encoder returned whole goes to an idle paced sender one FEC
+//! A frame the encoder returned whole goes to the paced sender one FEC
 //! block at a time, each as soon as it is built, so its first packets leave
 //! while the rest still need parity and encryption. 6772d4019 measured it
 //! for PyroWave (first block after 0.2 ms instead of 1.8 at 4K); the sender's
 //! own thread (031dc57e5) had lost it. Each block is a [`Prepared`] part, as
 //! for a streamed frame, and the first carries the whole frame's wire bytes.
 use super::*;
-use butterpollo_media_policy::network_pacing;
 
 /// Packetize `frame` and enqueue its blocks as they are built. `part` makes
 /// a block's [`Prepared`] from its buffers, packet count, layout, place in
@@ -26,7 +25,7 @@ pub(super) fn send(
     options: butterpollo_media_policy::packet::FrameOptions,
     peer: SocketAddr,
     part: impl Fn(
-        InlineBlocks<PacketBlock>,
+        InlineBlocks<PacketSlab>,
         InlineBlocks<usize>,
         (usize, usize),
         Part,
@@ -35,8 +34,8 @@ pub(super) fn send(
 ) -> Result<Option<anyhow::Error>> {
     let packets: usize = layout.iter().map(|(data, parity)| data + parity).sum();
     let frame_wire = packets
-        * (datagram(packetizer) + network_pacing::overhead(peer.ip().to_canonical().is_ipv6()));
-    let mut next = match packetizer.conventional_blocks_planned_with_options(
+        * (datagram(packetizer) + super::peer_wire_overhead(super::peer_is_ipv6(peer.ip()), peer));
+    let mut next = match packetizer.conventional_blocks_slab_planned_with_options(
         &frame.bytes,
         frame.idr,
         frame.after_invalidation,
@@ -49,12 +48,11 @@ pub(super) fn send(
         Err(error) => return Ok(Some(error)),
     };
     for (index, &block) in layout.iter().enumerate() {
-        let mut parts = InlineBlocks::one(shared.state.lock().unwrap().take_block());
+        let mut parts = InlineBlocks::one(shared.take_slab());
         let count = match next(&mut parts[0]) {
             Ok(count) if count == block.0 + block.1 => count,
             built => {
-                let mut spill = Vec::new();
-                shared.state.lock().unwrap().recycle(parts, &mut spill);
+                shared.recycle_slabs(parts);
                 return Ok(Some(built.err().unwrap_or_else(|| {
                     anyhow::anyhow!("FEC block {index} does not match the frame's block layout")
                 })));
@@ -88,7 +86,7 @@ pub(super) fn send_gf16(
     options: butterpollo_media_policy::packet::FrameOptions,
     peer: SocketAddr,
     part: impl Fn(
-        InlineBlocks<PacketBlock>,
+        InlineBlocks<PacketSlab>,
         InlineBlocks<usize>,
         (usize, usize),
         Part,
@@ -96,8 +94,8 @@ pub(super) fn send_gf16(
     ) -> Prepared,
 ) -> Result<Option<anyhow::Error>> {
     let wire_per_packet =
-        datagram(packetizer) + network_pacing::overhead(peer.ip().to_canonical().is_ipv6());
-    let (packets, gf_blocks, mut next) = match packetizer.gf16_blocks_with_options(
+        datagram(packetizer) + super::peer_wire_overhead(super::peer_is_ipv6(peer.ip()), peer);
+    let (packets, gf_blocks, mut next) = match packetizer.gf16_blocks_slab_with_options(
         &frame.bytes,
         frame.idr,
         frame.after_invalidation,
@@ -110,14 +108,13 @@ pub(super) fn send_gf16(
         Err(error) => return Ok(Some(error)),
     };
     let frame_wire = packets * wire_per_packet;
-    for (index, block) in gf_blocks.iter().enumerate() {
-        let mut parts = InlineBlocks::one(shared.state.lock().unwrap().take_block());
-        let expected = block.data + block.parity;
+    for (index, &block) in gf_blocks.iter().enumerate() {
+        let mut parts = InlineBlocks::one(shared.take_slab());
+        let expected = block.0 + block.1;
         let count = match next(&mut parts[0]) {
             Ok(count) if count == expected => count,
             built => {
-                let mut spill = Vec::new();
-                shared.state.lock().unwrap().recycle(parts, &mut spill);
+                shared.recycle_slabs(parts);
                 return Ok(Some(built.err().unwrap_or_else(|| {
                     anyhow::anyhow!("GF(2^16) block {index} packet count mismatch")
                 })));
@@ -130,7 +127,7 @@ pub(super) fn send_gf16(
         shared.enqueue(part(
             parts,
             InlineBlocks::one(count),
-            (block.data, block.parity),
+            block,
             place,
             place.first.then_some((packets, frame_wire)),
         ))?;

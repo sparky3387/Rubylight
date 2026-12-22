@@ -1,0 +1,2 @@
+# Windows 11 capability SID trust checks
+- **Fixes installing and updating Rubylight on Windows 11 PCs with a capability SID on `C:\` (#331).** Windows 11 adds an AppContainer capability entry (`S-1-15-3-…`) to the system drive root that grants no permissions on its own; setup's parent-folder check (and RTSS frame limiter validation) now ignore AppContainer package and capability SIDs when checking folder write/move permissions while still rejecting untrusted users, groups, and owners.

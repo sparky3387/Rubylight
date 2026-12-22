@@ -14,7 +14,7 @@ pub mod font;
 pub mod layout;
 
 use std::ptr;
-use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub use filter::{Filter, Outcome};
@@ -30,6 +30,20 @@ pub enum Nav {
     Right,
     Accept,
     Back,
+    /// Jump a page of rows up (PageUp, L1).
+    PageUp,
+    /// Jump a page of rows down (PageDown, R1).
+    PageDown,
+    /// Jump to the first row (Home).
+    Home,
+    /// Jump to the last row (End).
+    End,
+    /// The pointer moved over the open menu: draw the cursor there,
+    /// without focusing or activating anything.
+    Hover {
+        x: f32,
+        y: f32,
+    },
     /// A click or tap at a stream position, `0..=1` on each axis.
     Point {
         x: f32,
@@ -83,6 +97,10 @@ pub struct Shared {
     /// Wakes the control loop, so its filter sees an open or close from
     /// elsewhere.
     control_wake: Wake,
+    /// A focus move or accept asked for a haptic tick: the control loop
+    /// requests it after the filter pass, and the pad-feedback pass sends
+    /// one short low rumble and clears it.
+    tick: AtomicBool,
 }
 
 impl Shared {
@@ -112,6 +130,14 @@ impl Shared {
     }
     pub fn set_control_wake(&self, wake: impl Fn() + Send + Sync + 'static) {
         *self.control_wake.lock().unwrap() = Some(Box::new(wake));
+    }
+    /// Ask for one haptic tick (a short low rumble) on the next pad-feedback pass.
+    pub fn request_tick(&self) {
+        self.tick.store(true, Ordering::Release);
+    }
+    /// Whether a tick was asked for, clearing the ask.
+    pub fn take_tick(&self) -> bool {
+        self.tick.swap(false, Ordering::AcqRel)
     }
     /// From now on [`Shared::open`] fails with `reason`; `None` allows it again.
     /// Does not close a menu that is open.
@@ -312,6 +338,16 @@ mod tests {
         shared.close();
         shared.open().unwrap();
         assert_eq!(*seen.lock().unwrap(), [(true, 1), (false, 1), (true, 2)]);
+    }
+
+    #[test]
+    fn couch_menu_shared_tick_is_asked_once_and_taken_once() {
+        let shared = Shared::new();
+        assert!(!shared.take_tick());
+        shared.request_tick();
+        shared.request_tick();
+        assert!(shared.take_tick());
+        assert!(!shared.take_tick(), "one ask, one tick");
     }
 
     #[test]

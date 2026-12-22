@@ -55,7 +55,6 @@
     <string name="connection_test_failed">Velocidade não medida: o teste falhou</string>
     <string name="pair_connection_fix">Use a mesma rede e inicie o app de transmissão do PC.\nVerifique o firewall e tente novamente.</string>
     <string name="pair_try_again">Tentar novamente</string>
-    <string name="discovery_add">Adicionar um PC manualmente</string>
     <string name="discovery_help">Ajuda com pareamento</string>
     <string name="wol_help_title">Configurar Wake-on-LAN</string>
     <string name="wol_help_text">Desperta um PC em suspensão a partir deste dispositivo. O PC precisa do Wake-on-LAN ativado e de uma conexão de rede cabeada, e este dispositivo precisa ter se conectado a ele uma vez enquanto estava ligado.</string>

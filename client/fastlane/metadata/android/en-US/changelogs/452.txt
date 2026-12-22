@@ -1,0 +1,4 @@
+• Fixed Direct Driver Push cursor visibility for composite mice, touchscreens, and hosts without full cursor state.
+• Added a Display phase lock setting next to V-Sync, and disabled VRR on displays without adaptive refresh.
+• Fixed Phase Lock accuracy and Vulkan pacing across fractional refresh rates and display switches, and added PC frame-time stats to problem reports.
+• Fixed Steam Controller (2026) trackpad cursor flings on finger release.

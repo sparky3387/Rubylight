@@ -55,7 +55,6 @@
     <string name="connection_test_failed">Скорость не измерена: ошибка теста</string>
     <string name="pair_connection_fix">Используйте ту же сеть и запустите на ПК приложение для трансляции.\nПроверьте брандмауэр ПК и повторите попытку.</string>
     <string name="pair_try_again">Повторить</string>
-    <string name="discovery_add">Добавить ПК вручную</string>
     <string name="discovery_help">Помощь с сопряжением</string>
     <string name="wol_help_title">Настройка Wake-on-LAN</string>
     <string name="wol_help_text">Пробуждает спящий ПК с этого устройства. ПК нужны включённый Wake-on-LAN и проводное подключение к сети, а это устройство должно хотя бы раз подключиться к нему, пока он не спал.</string>

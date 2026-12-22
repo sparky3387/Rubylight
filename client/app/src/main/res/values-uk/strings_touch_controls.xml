@@ -47,6 +47,5 @@
     <string name="library_import_controls_note">Розкладка Nightjar або розкладка клавіатури й файл власних клавіш Artemis</string>
     <string name="library_import_controls_title">Керування для %1$s</string>
     <string name="library_import_controls_replace">Замінити екранне керування цієї гри на цьому ПК?</string>
-    <string name="library_import_controls_saved">Керування збережено. Воно з’явиться в наступній трансляції цієї гри.</string>
     <string name="library_import_controls_error">Не вдалося прочитати файл.</string>
 </resources>

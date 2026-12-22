@@ -50,17 +50,12 @@ public class AndroidCryptoProviderTest {
     @Test
     public void interruptedIdentityWriteDoesNotLoadMismatchedKeys() throws Exception {
         File directory = temporary.newFolder();
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        KeyPair first = generator.generateKeyPair();
-        KeyPair second = generator.generateKeyPair();
-        X500Name name = new X500Name("CN=Interrupted write");
-        X509Certificate certificate = new JcaX509CertificateConverter().getCertificate(
-                new JcaX509v3CertificateBuilder(name, BigInteger.ONE, new Date(0),
-                        new Date(4102444800000L), name, first.getPublic())
-                        .build(new JcaContentSignerBuilder("SHA256withRSA").build(first.getPrivate())));
+        com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+        X509Certificate certificate = com.limelight.nvstream.http.TestHttpServer.hostCert();
+        // Use a key from the second cached identity so cert and key deliberately mismatch.
         Files.write(new File(directory, "client.crt").toPath(), pem(certificate));
-        Files.write(new File(directory, "client.key").toPath(), second.getPrivate().getEncoded());
+        Files.write(new File(directory, "client.key").toPath(),
+                com.limelight.nativeapi.NativeApiFixtures.crypto().getClientPrivateKey().getEncoded());
 
         AndroidCryptoProvider provider = new AndroidCryptoProvider(directory);
         provider.getClientCertificate();
@@ -91,16 +86,11 @@ public class AndroidCryptoProviderTest {
     @Test
     public void legacyCredentialsImportIntoIdentityJsonAndCorruptIdentityIsBackedUp() throws Exception {
         File directory = temporary.newFolder();
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        KeyPair pair = generator.generateKeyPair();
-        X500Name name = new X500Name("CN=NVIDIA GameStream Client");
-        X509Certificate certificate = new JcaX509CertificateConverter().getCertificate(
-                new JcaX509v3CertificateBuilder(name, BigInteger.ONE, new Date(0),
-                        new Date(4102444800000L), name, pair.getPublic())
-                        .build(new JcaContentSignerBuilder("SHA256withRSA").build(pair.getPrivate())));
+        com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+        X509Certificate certificate = com.limelight.nvstream.http.TestHttpServer.hostCert();
         Files.write(new File(directory, "client.crt").toPath(), pem(certificate));
-        Files.write(new File(directory, "client.key").toPath(), pair.getPrivate().getEncoded());
+        Files.write(new File(directory, "client.key").toPath(),
+                com.limelight.nvstream.http.TestHttpServer.hostKey().getEncoded());
 
         AndroidCryptoProvider imported = new AndroidCryptoProvider(directory);
         assertEquals(certificate, imported.getClientCertificate());

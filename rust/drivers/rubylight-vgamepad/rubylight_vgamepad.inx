@@ -46,6 +46,9 @@ UmdfService                = rubylight_vgamepad,rubylight_vgamepad_Install
 UmdfServiceOrder           = rubylight_vgamepad
 UmdfImpersonationLevel     = Impersonation
 UmdfKernelModeClientPolicy = AllowKernelModeClients
+; Dedicated WUDFHost so other UMDF drivers cannot corrupt or wedge the virtual gamepad host,
+; and PnP restarts always launch a clean process (#310).
+UmdfHostProcessSharing     = ProcessSharingDisabled
 UmdfFileObjectPolicy       = AllowNullAndUnknownFileObjects
 UmdfFsContextUsePolicy     = CannotUseFsContexts
 
@@ -84,6 +87,9 @@ UmdfService                = rubylight_vgamepad,rubylight_vgamepad_Install
 UmdfServiceOrder           = rubylight_vgamepad
 UmdfImpersonationLevel     = Impersonation
 UmdfKernelModeClientPolicy = AllowKernelModeClients
+; Dedicated WUDFHost so other UMDF drivers cannot corrupt or wedge the virtual gamepad host,
+; and PnP restarts always launch a clean process (#310).
+UmdfHostProcessSharing     = ProcessSharingDisabled
 UmdfFileObjectPolicy       = AllowNullAndUnknownFileObjects
 UmdfFsContextUsePolicy     = CannotUseFsContexts
 

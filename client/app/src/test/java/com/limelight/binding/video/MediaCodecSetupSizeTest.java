@@ -5,6 +5,7 @@ import android.app.Application;
 
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.utils.LateFrames;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -45,6 +46,24 @@ public class MediaCodecSetupSizeTest {
             assertEquals(1, sizes.size());
             assertArrayEquals(new int[] {1920, 1080}, sizes.get(0));
             assertArrayEquals(new int[] {1920, 1080}, renderer.getStreamSize());
+        }
+    }
+
+    /** Game skips the sample in the background, during a host action or while the last one runs. */
+    @Test
+    public void aSkippedHealthSampleEndsItsLateFramesTick() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.videoFormat = PreferenceConfiguration.FormatOption.AUTO;
+            MediaCodecDecoderRenderer renderer = new MediaCodecDecoderRenderer(activity.get(), prefs, null, 0,
+                    false, false, "", null);
+            LateFrames late = ReflectionHelpers.getField(renderer, "lateFrames");
+            // 60 fps, the second frame held back 43 ms.
+            late.push(0, 0, 0, 60);
+            late.push(16_667, 0, 60_000, 60);
+            renderer.skipHealthSample();
+            assertEquals("the next sample starts a new tick", 0, late.tick());
         }
     }
 }

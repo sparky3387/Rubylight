@@ -16,7 +16,9 @@ public final class StreamDoctorVerdict {
     public static final String GATHERING = "gathering", HEALTHY = "healthy", RECEIVE_BUFFER_SHORT = "receive_buffer_short",
             HOST_OVERLOAD = "host_overload", DECODE_PRESSURE = "decode_pressure", NETWORK_JITTER = "network_jitter",
             DISPLAY_PACING = "display_pacing";
-    public static final String BITRATE_STEPDOWN = "bitrate_stepdown", RESOLUTION_STEPDOWN = "resolution_stepdown";
+    public static final String BITRATE_STEPDOWN = "bitrate_stepdown",
+            WIFI_KEEP_AWAKE = "wifi_keep_awake",
+            RESOLUTION_STEPDOWN = "resolution_stepdown";
 
     public final String cause, stage;
     public final Key key;
@@ -52,7 +54,7 @@ public final class StreamDoctorVerdict {
 
     /** A one-tap remedy for this stream. */
     public static final class Remedy {
-        /** {@link #BITRATE_STEPDOWN} or {@link #RESOLUTION_STEPDOWN}. */
+        /** {@link #BITRATE_STEPDOWN}, {@link #WIFI_KEEP_AWAKE} or {@link #RESOLUTION_STEPDOWN}. */
         public final String kind;
         public final int targetKbps, width, height;
         /** The bitrate step-down goes through the host's doctor; otherwise the classic trial. */

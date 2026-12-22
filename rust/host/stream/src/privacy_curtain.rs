@@ -126,11 +126,18 @@ struct Inner {
     state: CurtainState,
     active_key: Option<Key>,
     handle: Option<ActiveCurtain>,
+    /// Monotonic generation bumped on every handle replacement or emergency dismiss so a
+    /// stale curtain thread callback can never clear a newer curtain's active state.
+    generation: u64,
 }
 
 /// Host-owned coordinator for physical monitor privacy curtains across concurrent streams.
 pub struct PrivacyCurtain {
     inner: Arc<Mutex<Inner>>,
+    /// Serializes `apply_desired` so at most one Win32 curtain thread (and its global
+    /// `Ctrl+Alt+Esc` emergency hotkey) ever exists at a time. Never acquired by
+    /// `emergency_dismiss`, `on_emergency`, or `snapshot`.
+    apply_lock: Arc<Mutex<()>>,
     backend: Arc<dyn Backend>,
 }
 
@@ -147,7 +154,9 @@ impl PrivacyCurtain {
                 state: CurtainState::default(),
                 active_key: None,
                 handle: None,
+                generation: 0,
             })),
+            apply_lock: Arc::new(Mutex::new(())),
             backend,
         }
     }
@@ -209,6 +218,7 @@ impl PrivacyCurtain {
         let (was_active, old_handle) = {
             let mut inner = self.lock();
             let (was_active, _) = inner.state.emergency_dismiss();
+            inner.generation = inner.generation.wrapping_add(1);
             inner.active_key = None;
             (was_active, inner.handle.take())
         };
@@ -253,108 +263,120 @@ impl PrivacyCurtain {
     fn clone_handle(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            apply_lock: Arc::clone(&self.apply_lock),
             backend: Arc::clone(&self.backend),
         }
     }
 
-    fn apply_desired(&self, desired: &DesiredCurtain, profile_dir: &Path) {
-        if !desired.active {
-            let old = {
+    fn apply_desired(&self, _hint: &DesiredCurtain, profile_dir: &Path) {
+        let _applying = self
+            .apply_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        loop {
+            let (desired, key, raise_gen, old) = {
                 let mut inner = self.lock();
-                if inner.state.desired().active {
+                let latest = inner.state.desired();
+                if !latest.active {
+                    inner.generation = inner.generation.wrapping_add(1);
+                    inner.active_key = None;
+                    let old = inner.handle.take();
+                    drop(inner);
+                    drop(old);
+                    let _ = Journal::clear(profile_dir);
                     return;
                 }
-                inner.active_key = None;
-                inner.handle.take()
-            };
-            drop(old);
-            let _ = Journal::clear(profile_dir);
-            return;
-        }
-
-        let key: Key = (
-            desired.mode,
-            desired.image_path.clone(),
-            desired.captured_output.clone(),
-        );
-        let old = {
-            let mut inner = self.lock();
-            let latest = inner.state.desired();
-            let latest_key: Key = (
-                latest.mode,
-                latest.image_path.clone(),
-                latest.captured_output.clone(),
-            );
-            if !latest.active || latest_key != key {
-                return;
-            }
-            if inner.active_key.as_ref() == Some(&key) && inner.handle.is_some() {
-                return;
-            }
-            inner.active_key = None;
-            inner.handle.take()
-        };
-        // Drop previous window handle outside the lock before spawning the replacement.
-        drop(old);
-
-        let inner_weak = Arc::downgrade(&self.inner);
-        let dismiss_dir = profile_dir.to_path_buf();
-        let on_emergency: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            if let Some(inner_arc) = inner_weak.upgrade() {
-                let mut inner = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
-                let _ = inner.state.emergency_dismiss();
-                inner.active_key = None;
-                // Do not take/drop handle here — we are executing on the curtain thread itself.
-            }
-            let _ = Journal::clear(&dismiss_dir);
-        });
-
-        match self.backend.raise(desired, on_emergency) {
-            Ok(handle) => {
-                let covered = handle.monitors_covered();
-                let mut installed = false;
-                let (replaced, discard) = {
-                    let mut inner = self.lock();
-                    // Re-check full desired key in case stream ended, settings changed, or
-                    // emergency-dismissed while raising; drop any replaced handle outside lock.
-                    let latest = inner.state.desired();
-                    let latest_key: Key = (
-                        latest.mode,
-                        latest.image_path.clone(),
-                        latest.captured_output.clone(),
-                    );
-                    if latest.active && latest_key == key && covered > 0 {
-                        let count = inner.state.active_session_count();
-                        inner.active_key = Some(key);
-                        let replaced = inner.handle.replace(handle);
-                        installed = true;
-                        let now_ms = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .map_or(0, |d| d.as_millis() as u64);
-                        let _ = Journal {
-                            mode: latest.mode,
-                            active_sessions: count,
-                            updated_at_ms: now_ms,
-                        }
-                        .write(profile_dir);
-                        (replaced, None)
-                    } else {
-                        (None, Some(handle))
-                    }
-                };
-                drop(replaced);
-                drop(discard);
-                if installed {
-                    tracing::info!(
-                        mode = ?desired.mode,
-                        monitors_covered = covered,
-                        "physical monitor privacy curtain active"
-                    );
+                let latest_key: Key = (
+                    latest.mode,
+                    latest.image_path.clone(),
+                    latest.captured_output.clone(),
+                );
+                if inner.active_key.as_ref() == Some(&latest_key) && inner.handle.is_some() {
+                    return;
                 }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "could not raise physical monitor privacy curtain");
-                let _ = Journal::clear(profile_dir);
+                inner.generation = inner.generation.wrapping_add(1);
+                let raise_gen = inner.generation;
+                inner.active_key = None;
+                let old = inner.handle.take();
+                (latest, latest_key, raise_gen, old)
+            };
+            // Drop previous window handle outside `self.inner` before spawning the replacement
+            // so the previous Win32 thread unregisters `Ctrl+Alt+Esc` before the new one registers it.
+            drop(old);
+
+            let inner_weak = Arc::downgrade(&self.inner);
+            let dismiss_dir = profile_dir.to_path_buf();
+            let on_emergency: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                if let Some(inner_arc) = inner_weak.upgrade() {
+                    let mut inner = inner_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                    if inner.generation != raise_gen {
+                        return;
+                    }
+                    let _ = inner.state.emergency_dismiss();
+                    inner.generation = inner.generation.wrapping_add(1);
+                    inner.active_key = None;
+                    // Do not take/drop handle here — we are executing on the curtain thread itself.
+                }
+                let _ = Journal::clear(&dismiss_dir);
+            });
+
+            match self.backend.raise(&desired, on_emergency) {
+                Ok(handle) => {
+                    let covered = handle.monitors_covered();
+                    let mut installed = false;
+                    let mut retry = false;
+                    let (replaced, discard) = {
+                        let mut inner = self.lock();
+                        let latest = inner.state.desired();
+                        let latest_key: Key = (
+                            latest.mode,
+                            latest.image_path.clone(),
+                            latest.captured_output.clone(),
+                        );
+                        if inner.generation == raise_gen
+                            && latest.active
+                            && latest_key == key
+                            && covered > 0
+                        {
+                            let count = inner.state.active_session_count();
+                            inner.active_key = Some(key);
+                            let replaced = inner.handle.replace(handle);
+                            installed = true;
+                            let now_ms = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map_or(0, |d| d.as_millis() as u64);
+                            let _ = Journal {
+                                mode: latest.mode,
+                                active_sessions: count,
+                                updated_at_ms: now_ms,
+                            }
+                            .write(profile_dir);
+                            (replaced, None)
+                        } else {
+                            // Desired state changed while raising: discard this handle and
+                            // reconcile to the latest state if another active key is wanted.
+                            retry = latest.active && latest_key != key;
+                            (None, Some(handle))
+                        }
+                    };
+                    drop(replaced);
+                    drop(discard);
+                    if installed {
+                        tracing::info!(
+                            mode = ?desired.mode,
+                            monitors_covered = covered,
+                            "physical monitor privacy curtain active"
+                        );
+                    }
+                    if !retry {
+                        return;
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not raise physical monitor privacy curtain");
+                    let _ = Journal::clear(profile_dir);
+                    return;
+                }
             }
         }
     }
@@ -491,39 +513,47 @@ mod tests {
         let dir = TempDir::new("overlap");
         let entered = Arc::new(std::sync::Barrier::new(2));
         let proceed = Arc::new(std::sync::Barrier::new(2));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
         let dropped_outside_lock = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        type CallbackLog = Arc<Mutex<Vec<Arc<dyn Fn() + Send + Sync>>>>;
         let inner_slot: Arc<Mutex<Option<Arc<Mutex<Inner>>>>> = Arc::new(Mutex::new(None));
+        let callbacks: CallbackLog = Arc::new(Mutex::new(vec![]));
 
-        struct BlockingBackend {
+        struct SerializingBackend {
             calls: AtomicUsize,
             entered: Arc<std::sync::Barrier>,
             proceed: Arc<std::sync::Barrier>,
+            in_flight: Arc<AtomicUsize>,
+            max_in_flight: Arc<AtomicUsize>,
             inner_slot: Arc<Mutex<Option<Arc<Mutex<Inner>>>>>,
             dropped_outside_lock: Arc<std::sync::atomic::AtomicBool>,
+            callbacks: CallbackLog,
         }
 
-        impl Backend for BlockingBackend {
+        impl Backend for SerializingBackend {
             fn raise(
                 &self,
                 _desired: &DesiredCurtain,
-                _on_emergency: Arc<dyn Fn() + Send + Sync>,
+                on_emergency: Arc<dyn Fn() + Send + Sync>,
             ) -> anyhow::Result<ActiveCurtain> {
+                let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(active, Ordering::SeqCst);
+                self.callbacks.lock().unwrap().push(on_emergency);
                 let n = self.calls.fetch_add(1, Ordering::SeqCst);
                 if n == 0 {
-                    // Pause the first raise so the second raise installs a live handle first.
+                    // Pause the first raise while a second thread changes mode; `apply_lock`
+                    // guarantees the second raise waits until this one finishes and drops first.
                     self.entered.wait();
                     self.proceed.wait();
-                    return Ok(ActiveCurtain::Fake(FakeCurtain {
-                        monitors: 1,
-                        on_drop: None,
-                    }));
                 }
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
                 let inner_arc = self.inner_slot.lock().unwrap().clone().unwrap();
                 let flag = Arc::clone(&self.dropped_outside_lock);
                 Ok(ActiveCurtain::Fake(FakeCurtain {
-                    monitors: 2,
+                    monitors: (n + 1) as u32,
                     on_drop: Some(Box::new(move || {
-                        // Must not deadlock / fail try_lock when replaced by Thread A.
+                        // Must not deadlock / fail try_lock when replaced.
                         let _guard = inner_arc
                             .try_lock()
                             .expect("replaced curtain handle must drop outside self.inner");
@@ -533,12 +563,15 @@ mod tests {
             }
         }
 
-        let backend = Arc::new(BlockingBackend {
+        let backend = Arc::new(SerializingBackend {
             calls: AtomicUsize::new(0),
             entered: Arc::clone(&entered),
             proceed: Arc::clone(&proceed),
+            in_flight: Arc::clone(&in_flight),
+            max_in_flight: Arc::clone(&max_in_flight),
             inner_slot: Arc::clone(&inner_slot),
             dropped_outside_lock: Arc::clone(&dropped_outside_lock),
+            callbacks: Arc::clone(&callbacks),
         });
         let curtain = PrivacyCurtain::with_backend(backend);
         *inner_slot.lock().unwrap() = Some(Arc::clone(&curtain.inner));
@@ -550,17 +583,40 @@ mod tests {
         let t1 = std::thread::spawn(move || c1.begin_stream("s1".into(), &cfg1, None, &d1));
 
         entered.wait();
-        // Second call raises and installs handle B while Thread A is paused in backend.raise.
-        let _g2 = curtain.begin_stream("s2".into(), &config, None, dir.path());
-        assert_eq!(curtain.snapshot(true).monitors_covered, 2);
+        // Concurrent live mode toggle while t1 is raising: updates state immediately, then
+        // serializes behind apply_lock until t1 completes.
+        let c2 = curtain.clone_handle();
+        let d2 = dir.path().to_path_buf();
+        let t2 = std::thread::spawn(move || c2.set_mode(PrivacyCurtainMode::Poster, &d2));
+        // Let t2 enter state update before releasing t1.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while curtain.lock().state.desired().mode != PrivacyCurtainMode::Poster
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         proceed.wait();
         let _g1 = t1.join().unwrap();
+        let snap = t2.join().unwrap();
 
+        assert_eq!(
+            max_in_flight.load(Ordering::SeqCst),
+            1,
+            "at most one curtain raise may execute concurrently"
+        );
         assert!(dropped_outside_lock.load(Ordering::SeqCst));
-        assert_eq!(curtain.snapshot(true).monitors_covered, 1);
+        assert!(snap.active);
+        assert_eq!(snap.mode, PrivacyCurtainMode::Poster);
+
+        // A stale emergency callback from the superseded curtain must not clobber the live one.
+        let stale_cb = callbacks.lock().unwrap()[0].clone();
+        stale_cb();
+        assert!(curtain.snapshot(true).active);
+        assert!(!curtain.snapshot(true).emergency_dismissed);
 
         // Stale desired key with a different captured_output must be ignored, not clobber
         // the live curtain.
+        let before = curtain.snapshot(true).monitors_covered;
         let stale = DesiredCurtain {
             active: true,
             mode: PrivacyCurtainMode::Blank,
@@ -569,6 +625,6 @@ mod tests {
             emergency_dismissed: false,
         };
         curtain.apply_desired(&stale, dir.path());
-        assert_eq!(curtain.snapshot(true).monitors_covered, 1);
+        assert_eq!(curtain.snapshot(true).monitors_covered, before);
     }
 }

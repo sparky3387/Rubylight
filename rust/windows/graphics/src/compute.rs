@@ -86,8 +86,8 @@ pub struct Converter {
     pointers: crate::cursor::ShapeCache<ID3D12Resource>,
     /// Bumped whenever a new pointer shape is inserted (which may evict an older one).
     pointer_epoch: u64,
-    /// Reusable upload buffer for inline pointer copies on the active slot.
-    pointer_upload: Option<PointerUploadBuffer>,
+    /// Bounded ring of upload buffers for inline pointer copies across slots.
+    pointer_uploads: UploadRing,
     /// Newly created pointer textures waiting to be copied on the next conversion.
     pending_pointers: Vec<PendingPointerUpload>,
     /// Encoder focus, once [`Converter::enable_focus`] made it.
@@ -267,7 +267,7 @@ impl Converter {
                 max_targets: MAX_TARGETS,
                 pointers: Default::default(),
                 pointer_epoch: 0,
-                pointer_upload: None,
+                pointer_uploads: UploadRing::default(),
                 pending_pointers: Vec::new(),
                 focus: None,
                 packs_chroma: false,
@@ -382,9 +382,7 @@ impl Drop for Converter {
                 work.captures.push(capture);
             }
         }
-        if let Some(upload) = &self.pointer_upload {
-            work.keep(&upload.buffer);
-        }
+        self.pointer_uploads.retain(&mut work);
         for pending in &self.pending_pointers {
             work.keep(&pending.texture);
         }

@@ -3,10 +3,12 @@
 
 use std::sync::Arc;
 
-use egui::{vec2, Id, Pos2, Rect, Vec2};
+use egui::{Id, Pos2, Rect, Vec2, vec2};
 use nightjar_core::http::{AppRole, ClientIdentity, Feature, LaunchRequest, ServerInfo};
 use nightjar_desktop_config::config::{HostDisplay, HostRecord, Profiles, Settings};
-use nightjar_desktop_config::shortcuts::{hotkey_bindings, isolate_thread_hotkeys_for_test, set_hotkeys, Action};
+use nightjar_desktop_config::shortcuts::{
+    Action, hotkey_bindings, isolate_thread_hotkeys_for_test, set_hotkeys,
+};
 use nightjar_desktop_config::strings::tr;
 use nightjar_desktop_media::gamepad::Gamepads;
 use nightjar_desktop_media::shortcuts_runtime::use_layout;
@@ -15,11 +17,14 @@ use nightjar_desktop_ui::hosts_model;
 use nightjar_desktop_ui::pads_view::{PadBrand, PadsView};
 use nightjar_desktop_ui::theme;
 use nightjar_desktop_ui::ui::{
-    pick_display_choice, Command, Dialog, Launcher, Screen, View, DISPLAY_CHOICES,
+    Command, DISPLAY_CHOICES, Dialog, Launcher, Screen, View, pick_display_choice,
 };
 
 use crate::hosts::Hosts;
-use crate::{animations_seen, hdr_wait_goes_on, hotkey_sdl, launch_target, read_list_for_launch, unreadable_list, window_shown, LaunchApp};
+use crate::{
+    LaunchApp, animations_seen, hdr_wait_goes_on, hotkey_sdl, launch_target, read_list_for_launch,
+    unreadable_list, window_shown,
+};
 
 struct Page {
     ctx: egui::Context,
@@ -93,8 +98,11 @@ impl Page {
             focused: true,
             ..Default::default()
         };
-        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point =
-            Some(self.ppp);
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(self.ppp);
         let mut commands = Vec::new();
         let pads_view: PadsView = self.pads.view();
         let output = self.ctx.run_ui(input, |ui| {
@@ -188,10 +196,17 @@ fn the_controller_labels_follow_a_pad_connected_later() {
         )
     };
     assert_ne!(row(Style::Xbox), row(Style::PlayStation));
-    assert!(page.names().contains(&row(Style::Xbox)), "no pad: Xbox labels");
+    assert!(
+        page.names().contains(&row(Style::Xbox)),
+        "no pad: Xbox labels"
+    );
     // SAFETY: SDL calls on this test's thread; the descriptor outlives the attach.
     unsafe {
-        assert!(SDL_Init(SDL_INIT_GAMEPAD), "{}", nightjar_desktop_media::sdl::error());
+        assert!(
+            SDL_Init(SDL_INIT_GAMEPAD),
+            "{}",
+            nightjar_desktop_media::sdl::error()
+        );
         let mut desc: SDL_VirtualJoystickDesc = std::mem::zeroed();
         desc.version = std::mem::size_of::<SDL_VirtualJoystickDesc>() as u32;
         desc.r#type = SDL_JOYSTICK_TYPE_GAMEPAD.0 as u16;
@@ -206,7 +221,11 @@ fn the_controller_labels_follow_a_pad_connected_later() {
         assert!(id.0 != 0, "{}", nightjar_desktop_media::sdl::error());
         page.pads.added(id).unwrap();
         let brands: Vec<PadBrand> = page.pads.pads.iter().map(|p| p.brand()).collect();
-        assert_eq!(Style::of_brands(brands), Style::PlayStation, "SDL reads the pad as a PlayStation one");
+        assert_eq!(
+            Style::of_brands(brands),
+            Style::PlayStation,
+            "SDL reads the pad as a PlayStation one"
+        );
         page.settle();
         assert!(
             page.names().contains(&row(Style::PlayStation)),
@@ -239,7 +258,10 @@ fn the_page_names_the_keys_of_a_qwertz_keyboard() {
         "{:?}",
         page.names()
     );
-    use_layout(&[(sdl3_sys::everything::SDL_SCANCODE_Z, sdl3_sys::everything::SDLK_Y)]);
+    use_layout(&[(
+        sdl3_sys::everything::SDL_SCANCODE_Z,
+        sdl3_sys::everything::SDLK_Y,
+    )]);
     page.settle();
     assert!(
         page.names()
@@ -272,25 +294,46 @@ fn the_hotkey_dialog_records_the_keys_sdl_reports() {
     let bound = |id: &str| hotkey_bindings().get(id).cloned();
     let mut l = launcher();
     l.go(Screen::StreamHotkeys);
-    l.dialog = Dialog::StreamHotkey { id: "quit", error: None };
+    l.dialog = Dialog::StreamHotkey {
+        id: "quit",
+        error: None,
+    };
     assert!(l.recording_hotkey());
     assert!(
-        l.hotkey_input(hotkey_sdl::hotkey_input(SDL_SCANCODE_LCTRL, SDL_KMOD_LCTRL, false))
-            .is_none()
+        l.hotkey_input(hotkey_sdl::hotkey_input(
+            SDL_SCANCODE_LCTRL,
+            SDL_KMOD_LCTRL,
+            false
+        ))
+        .is_none()
             && l.recording_hotkey(),
         "Ctrl alone waits"
     );
     assert!(matches!(
-        l.hotkey_input(hotkey_sdl::hotkey_input(SDL_SCANCODE_F9, SDL_KMOD_LCTRL, false)),
+        l.hotkey_input(hotkey_sdl::hotkey_input(
+            SDL_SCANCODE_F9,
+            SDL_KMOD_LCTRL,
+            false
+        )),
         Some(Command::SaveHotkeys)
     ));
     assert!(!l.recording_hotkey());
     assert_eq!(bound("quit").as_deref(), Some("CTRL+F9"));
-    l.dialog = Dialog::StreamHotkey { id: "capture", error: None };
-    assert!(l
-        .hotkey_input(hotkey_sdl::hotkey_input(SDL_SCANCODE_1, SDL_KMOD_LSHIFT, false))
-        .is_none());
-    assert!(matches!(&l.dialog, Dialog::StreamHotkey { error: Some(e), .. } if e == tr("This combination is for typing.")));
+    l.dialog = Dialog::StreamHotkey {
+        id: "capture",
+        error: None,
+    };
+    assert!(
+        l.hotkey_input(hotkey_sdl::hotkey_input(
+            SDL_SCANCODE_1,
+            SDL_KMOD_LSHIFT,
+            false
+        ))
+        .is_none()
+    );
+    assert!(
+        matches!(&l.dialog, Dialog::StreamHotkey { error: Some(e), .. } if e == tr("This combination is for typing."))
+    );
     assert!(
         l.hotkey_input(hotkey_sdl::hotkey_input(
             SDL_SCANCODE_1,
@@ -300,29 +343,50 @@ fn the_hotkey_dialog_records_the_keys_sdl_reports() {
         .is_none(),
         "a repeat is no new press"
     );
-    assert!(l
-        .hotkey_input(hotkey_sdl::hotkey_input(
+    assert!(
+        l.hotkey_input(hotkey_sdl::hotkey_input(
             SDL_SCANCODE_1,
             SDL_Keymod(SDL_KMOD_LCTRL.0 | SDL_KMOD_LSHIFT.0),
             false
         ))
-        .is_some());
+        .is_some()
+    );
     assert_eq!(bound("capture").as_deref(), Some("CTRL+SHIFT+1"));
-    l.dialog = Dialog::StreamHotkey { id: "overlay", error: None };
-    assert!(l
-        .hotkey_input(hotkey_sdl::hotkey_input(SDL_SCANCODE_F11, SDL_KMOD_NONE, false))
-        .is_some());
+    l.dialog = Dialog::StreamHotkey {
+        id: "overlay",
+        error: None,
+    };
+    assert!(
+        l.hotkey_input(hotkey_sdl::hotkey_input(
+            SDL_SCANCODE_F11,
+            SDL_KMOD_NONE,
+            false
+        ))
+        .is_some()
+    );
     assert_eq!(bound("overlay").as_deref(), Some("CTRL+ALT+SHIFT+F11"));
-    let source = include_str!("app/launcher.rs");
+    let source: String = include_str!("app/launcher.rs")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     let at = |s: &str| source.find(s).unwrap_or_else(|| panic!("{s}"));
     assert!(
-        at("SDL_EVENT_KEY_DOWN if self.launcher.recording_hotkey()") < at("== Some(Action::Fullscreen)"),
+        at("SDL_EVENT_KEY_DOWNifself.launcher.recording_hotkey()")
+            < at("==Some(Action::Fullscreen)"),
         "recorded before F11 and F12"
     );
-    l.dialog = Dialog::StreamHotkey { id: "minimize", error: None };
-    assert!(l
-        .hotkey_input(hotkey_sdl::hotkey_input(SDL_SCANCODE_ESCAPE, SDL_KMOD_NONE, false))
-        .is_none());
+    l.dialog = Dialog::StreamHotkey {
+        id: "minimize",
+        error: None,
+    };
+    assert!(
+        l.hotkey_input(hotkey_sdl::hotkey_input(
+            SDL_SCANCODE_ESCAPE,
+            SDL_KMOD_NONE,
+            false
+        ))
+        .is_none()
+    );
     assert!(!l.recording_hotkey() && bound("minimize").is_none());
     set_hotkeys(Default::default());
 }
@@ -335,7 +399,10 @@ fn arrows_and_enter_alone_move_in_the_hotkey_dialog() {
     let bound = |id: &str| hotkey_bindings().get(id).cloned();
     let mut l = launcher();
     l.go(Screen::StreamHotkeys);
-    l.dialog = Dialog::StreamHotkey { id: "capture", error: None };
+    l.dialog = Dialog::StreamHotkey {
+        id: "capture",
+        error: None,
+    };
     for key in [
         SDL_SCANCODE_UP,
         SDL_SCANCODE_DOWN,
@@ -344,39 +411,63 @@ fn arrows_and_enter_alone_move_in_the_hotkey_dialog() {
         SDL_SCANCODE_RETURN,
         SDL_SCANCODE_KP_ENTER,
     ] {
-        assert!(hotkey_sdl::moves_in_hotkey_dialog(key, SDL_KMOD_NONE), "{}", key.0);
+        assert!(
+            hotkey_sdl::moves_in_hotkey_dialog(key, SDL_KMOD_NONE),
+            "{}",
+            key.0
+        );
         assert!(
             l.hotkey_input(hotkey_sdl::hotkey_input(key, SDL_KMOD_NONE, false))
                 .is_none(),
             "{}",
             key.0
         );
-        assert!(matches!(&l.dialog, Dialog::StreamHotkey { error: None, .. }), "{}", key.0);
+        assert!(
+            matches!(&l.dialog, Dialog::StreamHotkey { error: None, .. }),
+            "{}",
+            key.0
+        );
         assert!(bound("capture").is_none(), "{}", key.0);
     }
-    let source = include_str!("app/launcher.rs");
+    let source: String = include_str!("app/launcher.rs")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
     assert!(
-        source.contains("SDL_EVENT_KEY_DOWN if self.launcher.recording_hotkey() && !hotkey_sdl::moves_in_hotkey_dialog("),
+        source.contains(
+            "SDL_EVENT_KEY_DOWNifself.launcher.recording_hotkey()&&!hotkey_sdl::moves_in_hotkey_dialog("
+        ),
         "egui gets them"
     );
-    assert!(!hotkey_sdl::moves_in_hotkey_dialog(SDL_SCANCODE_TAB, SDL_KMOD_NONE));
-    assert!(!hotkey_sdl::moves_in_hotkey_dialog(SDL_SCANCODE_RETURN, SDL_KMOD_LCTRL));
-    assert!(l
-        .hotkey_input(hotkey_sdl::hotkey_input(
+    assert!(!hotkey_sdl::moves_in_hotkey_dialog(
+        SDL_SCANCODE_TAB,
+        SDL_KMOD_NONE
+    ));
+    assert!(!hotkey_sdl::moves_in_hotkey_dialog(
+        SDL_SCANCODE_RETURN,
+        SDL_KMOD_LCTRL
+    ));
+    assert!(
+        l.hotkey_input(hotkey_sdl::hotkey_input(
             SDL_SCANCODE_RETURN,
             SDL_Keymod(SDL_KMOD_LCTRL.0 | SDL_KMOD_LALT.0),
             false
         ))
-        .is_some());
+        .is_some()
+    );
     assert_eq!(bound("capture").as_deref(), Some("CTRL+ALT+ENTER"));
-    l.dialog = Dialog::StreamHotkey { id: "overlay", error: None };
-    assert!(l
-        .hotkey_input(hotkey_sdl::hotkey_input(
+    l.dialog = Dialog::StreamHotkey {
+        id: "overlay",
+        error: None,
+    };
+    assert!(
+        l.hotkey_input(hotkey_sdl::hotkey_input(
             SDL_SCANCODE_LEFT,
             SDL_Keymod(SDL_KMOD_LCTRL.0 | SDL_KMOD_LALT.0),
             false
         ))
-        .is_some());
+        .is_some()
+    );
     assert_eq!(bound("overlay").as_deref(), Some("CTRL+ALT+DPAD_LEFT"));
     set_hotkeys(Default::default());
 }
@@ -405,22 +496,36 @@ fn a_start_waits_for_the_hdr_report_up_to_its_deadline() {
 fn a_launch_with_no_list_read_loads_it_or_fails_out_loud() {
     let mut hosts = Hosts::without_discovery(vec![record("Den", true, true)], Arc::new(|| {}));
     let id = hosts.list[0].id;
-    assert!(matches!(launch_target(&hosts.list[0], 5, false), LaunchApp::Gone));
+    assert!(matches!(
+        launch_target(&hosts.list[0], 5, false),
+        LaunchApp::Gone
+    ));
     assert!(!read_list_for_launch(&mut hosts, id), "no key, no read");
     assert_eq!(
         unreadable_list(&hosts, id),
         "This device’s pairing key is not ready yet. Try again in a moment."
     );
-    assert_eq!(unreadable_list(&hosts, id + 1), "This PC is no longer in your list.");
+    assert_eq!(
+        unreadable_list(&hosts, id + 1),
+        "This PC is no longer in your list."
+    );
     hosts.set_identity(Arc::new(ClientIdentity::generate().expect("a key")));
-    assert!(read_list_for_launch(&mut hosts, id), "the launch holds for this read");
-    assert!(matches!(launch_target(&hosts.list[0], 5, false), LaunchApp::Wait));
+    assert!(
+        read_list_for_launch(&mut hosts, id),
+        "the launch holds for this read"
+    );
+    assert!(matches!(
+        launch_target(&hosts.list[0], 5, false),
+        LaunchApp::Wait
+    ));
 }
 
 #[test]
 fn an_arrangement_pick_leaves_what_remote_monitor_asks_for() {
     let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state><Permission>1</Permission><RustHostVersion>3.0.0</RustHostVersion><VirtualDisplayCapable>true</VirtualDisplayCapable><VirtualDisplayDriverReady>true</VirtualDisplayDriverReady></root>";
-    let caps = ServerInfo::parse(xml, 47989).expect("the answer parses").capabilities;
+    let caps = ServerInfo::parse(xml, 47989)
+        .expect("the answer parses")
+        .capabilities;
     assert!(caps.has(Feature::HostDisplayModes));
     let asks = |s: &Settings, role: AppRole| {
         LaunchRequest {
@@ -441,14 +546,20 @@ fn an_arrangement_pick_leaves_what_remote_monitor_asks_for() {
         HostDisplay::Physical,
     ] {
         for virtual_display in [false, true] {
-            for choice in DISPLAY_CHOICES.into_iter().filter(|c| c.0 != HostDisplay::HostDefault) {
+            for choice in DISPLAY_CHOICES
+                .into_iter()
+                .filter(|c| c.0 != HostDisplay::HostDefault)
+            {
                 let mut s = Settings {
                     host_display: mode,
                     virtual_display,
                     ..Settings::default()
                 };
                 let before = asks(&s, AppRole::RemoteMonitor);
-                assert_eq!(before, virtual_display, "Remote Monitor follows the switch alone");
+                assert_eq!(
+                    before, virtual_display,
+                    "Remote Monitor follows the switch alone"
+                );
                 pick_display_choice(&mut s, choice);
                 assert_eq!(
                     asks(&s, AppRole::RemoteMonitor),

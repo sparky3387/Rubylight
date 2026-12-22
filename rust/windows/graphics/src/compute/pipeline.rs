@@ -193,14 +193,181 @@ impl Slot {
         }
     }
 }
-/// Reusable upload buffer for cursor texture copies recorded directly into the
-/// active conversion slot's command list (matching `compute_menu::Upload`).
-pub(super) struct PointerUploadBuffer {
+/// Choice returned by [`pick_upload`] for the next upload slot in an [`UploadRing`].
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum UploadPick {
+    /// Reuse an already-completed buffer whose capacity already fits `needed_bytes`.
+    Reuse(usize),
+    /// Replace an already-completed buffer that is smaller than `needed_bytes`.
+    Replace(usize),
+    /// Append a new buffer while below ring capacity.
+    Push,
+    /// Every slot up to capacity is still in flight; CPU-wait on `index` first.
+    Wait(usize),
+}
+
+/// Select an upload slot from `(bytes, fence)` pairs without waiting on the GPU
+/// while an already-completed slot exists or the ring can grow up to `capacity`.
+pub(super) fn pick_upload(
+    ring: &[(u64, u64)],
+    needed_bytes: u64,
+    capacity: usize,
+    completed: impl Fn(u64) -> bool,
+) -> UploadPick {
+    let capacity = capacity.max(1);
+    if let Some((index, _)) = ring
+        .iter()
+        .enumerate()
+        .filter(|&(_, &(bytes, fence))| bytes >= needed_bytes && completed(fence))
+        .min_by_key(|&(_, &(bytes, _))| bytes)
+    {
+        return UploadPick::Reuse(index);
+    }
+    if let Some((index, _)) = ring
+        .iter()
+        .enumerate()
+        .find(|&(_, &(_, fence))| completed(fence))
+    {
+        return UploadPick::Replace(index);
+    }
+    if ring.len() < capacity {
+        return UploadPick::Push;
+    }
+    let oldest = ring
+        .iter()
+        .enumerate()
+        .min_by_key(|&(_, &(_, fence))| fence)
+        .map_or(0, |(index, _)| index);
+    UploadPick::Wait(oldest)
+}
+
+fn create_upload_buffer(
+    device: &ID3D12Device,
+    bytes: u64,
+    context: &'static str,
+) -> Result<ID3D12Resource> {
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: `device` is a live D3D12 device and the heap and buffer descriptions outlive the call.
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            },
+            D3D12_HEAP_FLAG_NONE,
+            &buffer_desc(bytes),
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            None,
+            &mut buffer,
+        )?;
+    }
+    buffer.context(context)
+}
+
+/// Reusable upload buffer for inline pointer or Couch Menu texture copies.
+pub(super) struct UploadBuffer {
     pub(super) buffer: ID3D12Resource,
     pub(super) bytes: u64,
     /// Fence of the conversion slot that last copied from `buffer`, or
     /// `u64::MAX` while submitted/unknown.
     pub(super) fence: u64,
+}
+
+/// Bounded ring of upload buffers sized to [`SLOTS`] so back-to-back pointer
+/// misses or Couch Menu updates pipeline across in-flight conversion slots
+/// without synchronous `compute.wait` stalls.
+pub(super) struct UploadRing {
+    buffers: Vec<UploadBuffer>,
+    capacity: usize,
+}
+
+impl Default for UploadRing {
+    fn default() -> Self {
+        Self {
+            buffers: Vec::new(),
+            capacity: SLOTS,
+        }
+    }
+}
+
+impl UploadRing {
+    pub(super) fn retain(&self, work: &mut RetainedWork) {
+        for upload in &self.buffers {
+            work.keep(&upload.buffer);
+        }
+    }
+
+    pub(super) fn submitting(&mut self, index: usize) {
+        if let Some(upload) = self.buffers.get_mut(index) {
+            upload.fence = u64::MAX;
+        }
+    }
+
+    pub(super) fn mark_submitted(&mut self, index: usize, fence: u64) {
+        if let Some(upload) = self.buffers.get_mut(index) {
+            upload.fence = fence;
+        }
+    }
+
+    /// Return the ring index and an idle upload buffer of at least `bytes`,
+    /// avoiding a GPU wait unless all `capacity` buffers are still in flight.
+    pub(super) fn acquire(
+        &mut self,
+        compute: &Compute,
+        bytes: u64,
+        context: &'static str,
+    ) -> Result<(usize, ID3D12Resource)> {
+        compute.ensure_active()?;
+        let mut meta = [(0u64, 0u64); SLOTS];
+        let count = self.buffers.len().min(SLOTS);
+        for (dst, src) in meta.iter_mut().zip(&self.buffers[..count]) {
+            *dst = (src.bytes, src.fence);
+        }
+        let pick = pick_upload(&meta[..count], bytes, self.capacity, |fence| {
+            compute.completed(fence)
+        });
+        // `completed` retires `compute` on device removal before returning `false`.
+        compute.ensure_active()?;
+        let index = match pick {
+            UploadPick::Reuse(index) => {
+                self.buffers[index].fence = 0;
+                index
+            }
+            UploadPick::Replace(index) => {
+                let fresh = create_upload_buffer(&compute.device, bytes, context)?;
+                self.buffers[index] = UploadBuffer {
+                    buffer: fresh,
+                    bytes,
+                    fence: 0,
+                };
+                index
+            }
+            UploadPick::Push => {
+                let fresh = create_upload_buffer(&compute.device, bytes, context)?;
+                self.buffers.push(UploadBuffer {
+                    buffer: fresh,
+                    bytes,
+                    fence: 0,
+                });
+                self.buffers.len() - 1
+            }
+            UploadPick::Wait(index) => {
+                compute.wait(self.buffers[index].fence)?;
+                if self.buffers[index].bytes < bytes {
+                    let fresh = create_upload_buffer(&compute.device, bytes, context)?;
+                    self.buffers[index] = UploadBuffer {
+                        buffer: fresh,
+                        bytes,
+                        fence: 0,
+                    };
+                } else {
+                    self.buffers[index].fence = 0;
+                }
+                index
+            }
+        };
+        Ok((index, self.buffers[index].buffer.clone()))
+    }
 }
 
 /// Newly created pointer texture still in `D3D12_RESOURCE_STATE_COPY_DEST`

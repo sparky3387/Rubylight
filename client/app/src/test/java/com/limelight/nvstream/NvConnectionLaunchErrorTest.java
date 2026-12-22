@@ -61,6 +61,7 @@ public class NvConnectionLaunchErrorTest {
     @Test public void permissionErrorsKeepTheirGuidanceAndTheHostsReason() throws Exception {
         NvConnectionRecoveryTest.FakeHost.resumeFailure = new HostHttpResponseException(403, "Device disabled");
         Result result = launch(Confirmation.UNEXPECTED);
+        assertEquals(R.string.startup_permission_denied, result.messageId);
         assertEquals(List.of(context.getString(R.string.startup_permission_denied) + "\n\nDevice disabled"),
                 result.messages);
     }
@@ -68,6 +69,7 @@ public class NvConnectionLaunchErrorTest {
     @Test public void cancellingTheConfirmationIsNotAHostFailure() throws Exception {
         NvConnectionRecoveryTest.FakeHost.resumeFailure = new HostHttpResponseException(410, REPLACE);
         Result result = launch(Confirmation.CANCEL);
+        assertEquals(R.string.startup_launch_cancelled, result.messageId);
         assertEquals(List.of("launch"), NvConnectionRecoveryTest.FakeHost.requests);
         assertEquals(List.of(context.getString(R.string.startup_launch_cancelled)), result.messages);
         assertFalse(result.messages.get(0).contains("499"));
@@ -142,6 +144,7 @@ public class NvConnectionLaunchErrorTest {
         }, listener);
         Thread worker = ConnectionStartup.await(connection);
         assertFalse("Connection startup did not finish", worker.isAlive());
+        result.messageId = connection.getStartupFailureMessage();
         return result;
     }
 
@@ -155,6 +158,7 @@ public class NvConnectionLaunchErrorTest {
     }
 
     private static final class Result {
+        int messageId;
         final List<String> messages = new ArrayList<>();
         final List<Integer> failures = new ArrayList<>();
         final List<Integer> portFlags = new ArrayList<>();

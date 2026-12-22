@@ -262,6 +262,10 @@ impl Trendline {
                 self.time_over = 0.;
                 self.overuse_count = 0;
                 self.usage = Usage::Overusing;
+            } else {
+                // Edge-triggered: while delay is draining (`trend < previous_trend`) or waiting
+                // for the next confirmation window, do not keep `Overusing` sticky.
+                self.usage = Usage::Normal;
             }
         } else if self.modified < -self.threshold {
             self.time_over = -1.;
@@ -312,10 +316,20 @@ impl Default for DelayHistogram {
 }
 
 impl DelayHistogram {
-    pub(super) fn add(&mut self, delay_us: u64) {
-        let bucket = ((delay_us / DELAY_BUCKET_US) as usize).min(DELAY_BUCKETS - 1);
+    #[inline]
+    pub(super) fn bucket(delay_us: u64) -> usize {
+        ((delay_us / DELAY_BUCKET_US) as usize).min(DELAY_BUCKETS - 1)
+    }
+
+    #[inline]
+    pub(super) fn add_bucket(&mut self, bucket: usize) {
         self.buckets[bucket] = self.buckets[bucket].saturating_add(1);
         self.count += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn add(&mut self, delay_us: u64) {
+        self.add_bucket(Self::bucket(delay_us));
     }
 
     pub fn count(&self) -> u64 {
@@ -345,13 +359,55 @@ impl DelayHistogram {
 }
 
 /// The lowest one-way delay over [`BASE_DELAY_WINDOW_US`], in one-second segments.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct BaseDelay {
     segments: VecDeque<(u64, i64)>,
+    /// Cached bounds and minimum for the active back segment so repeated packets in the same
+    /// 1-second window skip 64-bit division, eviction checks, and scanning all 11 segments.
+    has_cur: bool,
+    seg_start_us: u64,
+    seg_end_us: u64,
+    cur_min: i64,
+    /// Minimum of all retained segments strictly preceding the active back segment.
+    min_other: i64,
+}
+
+impl Default for BaseDelay {
+    fn default() -> Self {
+        Self {
+            segments: VecDeque::new(),
+            has_cur: false,
+            seg_start_us: 0,
+            seg_end_us: 0,
+            cur_min: i64::MAX,
+            min_other: i64::MAX,
+        }
+    }
 }
 
 impl BaseDelay {
-    pub(super) fn add(&mut self, now_us: u64, delay: i64) -> i64 {
+    #[inline]
+    pub(super) fn in_current_segment(&self, now_us: u64) -> bool {
+        self.has_cur && now_us >= self.seg_start_us && now_us < self.seg_end_us
+    }
+
+    #[inline]
+    pub(super) fn cached_mins(&self) -> (i64, i64) {
+        (self.cur_min, self.min_other)
+    }
+
+    #[inline]
+    pub(super) fn commit_cur_min(&mut self, cur_min: i64) {
+        if cur_min < self.cur_min {
+            self.cur_min = cur_min;
+            if let Some((_, min)) = self.segments.back_mut() {
+                *min = cur_min;
+            }
+        }
+    }
+
+    #[cold]
+    pub(super) fn add_slow(&mut self, now_us: u64, delay: i64) -> i64 {
         let segment = now_us / 1_000_000;
         match self.segments.back_mut() {
             Some((at, min)) if *at == segment => *min = (*min).min(delay),
@@ -365,10 +421,23 @@ impl BaseDelay {
         {
             self.segments.pop_front();
         }
-        self.segments
-            .iter()
-            .map(|(_, min)| *min)
-            .min()
-            .unwrap_or(delay)
+        if let Some(&(back_seg, back_min)) = self.segments.back() {
+            self.has_cur = true;
+            self.seg_start_us = back_seg.saturating_mul(1_000_000);
+            self.seg_end_us = back_seg.saturating_add(1).saturating_mul(1_000_000);
+            self.cur_min = back_min;
+            let n = self.segments.len();
+            self.min_other = self
+                .segments
+                .iter()
+                .take(n - 1)
+                .map(|(_, min)| *min)
+                .min()
+                .unwrap_or(i64::MAX);
+            back_min.min(self.min_other)
+        } else {
+            self.has_cur = false;
+            delay
+        }
     }
 }

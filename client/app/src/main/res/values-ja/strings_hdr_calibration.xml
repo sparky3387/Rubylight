@@ -21,8 +21,6 @@
     <string name="hdr_calibration_reset_step">このステップをリセット</string>
     <string name="hdr_calibration_clear_saved">保存済みを削除</string>
     <string name="hdr_calibration_controls_hint">左右: 微調整 · 長押し / L1・R1 / −−・++: 大きく調整 · OK/A: 次へ · 戻る/B: 前へ</string>
-    <string name="hdr_calibration_saved_toast">HDR キャリブレーションを保存しました: %1$s</string>
-    <string name="hdr_calibration_cleared_toast">保存済みの HDR キャリブレーションを削除しました</string>
     <string name="hdr_calibration_coarse_down_cd">大きく下げる</string>
     <string name="hdr_calibration_fine_down_cd">下げる</string>
     <string name="hdr_calibration_fine_up_cd">上げる</string>

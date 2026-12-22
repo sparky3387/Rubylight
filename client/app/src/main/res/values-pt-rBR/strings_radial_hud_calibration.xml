@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="title_gamepad_radial_wheel">Roda radial ao segurar Start</string>
-    <string name="summary_gamepad_radial_wheel">Segure Start para abrir uma roda rápida de 8 setores para Centro de Controle, modo mouse, teclado, ciclo de HUD, atalhos, microfone/clipe e desconexão cancelável. Um toque curto continua indo ao jogo, sem atraso extra quando desativada.</string>
+    <string name="summary_gamepad_radial_wheel">Segure Start para abrir uma roda rápida de 8 setores para Centro de Controle, modo mouse, teclado, estatísticas de desempenho, captura de tela, salvar clipe, silenciar microfone e desconexão cancelável. Um toque curto continua indo ao jogo, sem atraso extra quando desativada.</string>
     <string name="radial_wheel_control_center">Centro de\nControle</string>
     <string name="radial_wheel_mouse">Mouse</string>
     <string name="radial_wheel_keyboard">Teclado</string>
@@ -48,4 +48,6 @@
     <string name="stick_calibration_reset_done">Calibração dos analógicos redefinida</string>
     <string name="stick_calibration_left_stick">Analógico esquerdo</string>
     <string name="stick_calibration_right_stick">Analógico direito</string>
+    <string name="radial_wheel_screenshot">Captura</string>
+    <string name="radial_wheel_unavailable">Indisponível</string>
 </resources>

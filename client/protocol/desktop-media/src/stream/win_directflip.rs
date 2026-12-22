@@ -66,7 +66,7 @@ pub struct WaitableLatencyState {
     waited_for_next_present: bool,
     /// Count of actual `Present`s executed without a preceding wait (e.g. while in `Immediate`,
     /// `HostTimes`, or `NoWait` modes), drained non-blockingly when blocking V-Sync resumes.
-    unwaited_presents: u32,
+    unwaited_presents: u64,
 }
 
 impl Default for WaitableLatencyState {
@@ -113,7 +113,7 @@ impl WaitableLatencyState {
 
     /// Number of prior unwaited `Present`s whose semaphore signals should be drained with a 0 ms
     /// non-blocking wait before the next blocking wait.
-    pub const fn drain_count(&self) -> u32 {
+    pub const fn drain_count(&self) -> u64 {
         self.unwaited_presents
     }
 
@@ -165,7 +165,7 @@ impl WaitableLatencyState {
         if self.waited_for_next_present {
             self.waited_for_next_present = false;
         } else if self.enabled {
-            self.unwaited_presents = self.unwaited_presents.saturating_add(1).min(1024);
+            self.unwaited_presents = self.unwaited_presents.saturating_add(1);
         }
     }
 
@@ -183,14 +183,14 @@ impl WaitableLatencyState {
     }
 }
 
-/// Windows DXGI waitable-swapchain handle & MPO capability probe.
+/// Windows DXGI waitable-swapchain handle.
 #[cfg(windows)]
 pub mod native {
     use sdl3_sys::everything::*;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
     use windows::Win32::Graphics::Dxgi::{
-        DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, IDXGIOutput2,
-        IDXGISwapChain, IDXGISwapChain2,
+        DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT, IDXGISwapChain,
+        IDXGISwapChain2,
     };
     use windows::Win32::System::Threading::WaitForSingleObject;
     use windows::core::Interface;
@@ -326,33 +326,6 @@ pub mod native {
             }
         }
     }
-
-    /// Probes whether the swapchain's current DXGI output supports hardware Multi-Plane Overlays.
-    ///
-    /// # Safety
-    /// `renderer` must be the live D3D11 `SDL_Renderer` on the presenting thread.
-    pub unsafe fn probe_mpo_support(renderer: *mut SDL_Renderer) -> bool {
-        let raw = crate::render_device::live_renderer_pointer(
-            renderer,
-            SDL_PROP_RENDERER_D3D11_SWAPCHAIN_POINTER,
-        );
-        if raw.is_null() {
-            return false;
-        }
-        // SAFETY: borrowed live DXGI swapchain from SDL's D3D11 renderer on this thread.
-        unsafe {
-            let Some(sc) = IDXGISwapChain::from_raw_borrowed(&raw) else {
-                return false;
-            };
-            let Ok(output) = sc.GetContainingOutput() else {
-                return false;
-            };
-            let Ok(output2) = output.cast::<IDXGIOutput2>() else {
-                return false;
-            };
-            output2.SupportsOverlays().as_bool()
-        }
-    }
 }
 
 #[cfg(test)]
@@ -363,9 +336,18 @@ mod credit_tests {
     fn waitable_latency_enforces_strict_1_to_1_vsync_credit_gating() {
         // Gated strictly to blocking V-Sync presents.
         assert!(waitable_wait_allowed(true, false, false));
-        assert!(!waitable_wait_allowed(false, false, false), "Immediate/HostTimes must not wait");
-        assert!(!waitable_wait_allowed(true, true, false), "NoWait mode must not wait");
-        assert!(!waitable_wait_allowed(true, false, true), "blank_present must not wait");
+        assert!(
+            !waitable_wait_allowed(false, false, false),
+            "Immediate/HostTimes must not wait"
+        );
+        assert!(
+            !waitable_wait_allowed(true, true, false),
+            "NoWait mode must not wait"
+        );
+        assert!(
+            !waitable_wait_allowed(true, false, true),
+            "blank_present must not wait"
+        );
 
         let mut state = WaitableLatencyState::new(true);
         assert!(state.should_wait(true));
@@ -374,7 +356,10 @@ mod credit_tests {
         // 1. Wait succeeds -> credit held; a second wait before Present is suppressed.
         assert!(state.record(WaitOutcome::Signaled));
         assert!(state.has_wait_credit());
-        assert!(!state.should_wait(true), "refused/aborted frame must not double-wait");
+        assert!(
+            !state.should_wait(true),
+            "refused/aborted frame must not double-wait"
+        );
 
         // 2. Actual Present completes -> credit consumed, next frame (or redraw) waits 1:1.
         state.note_presented();
@@ -390,6 +375,14 @@ mod credit_tests {
         state.note_presented();
         state.note_presented();
         assert_eq!(state.drain_count(), 2);
+        state.clear_drain();
+        assert_eq!(state.drain_count(), 0);
+
+        // 5. Long unwaited stretches (e.g. >1024 frames in VRR/Immediate) must not clamp drain_count.
+        for _ in 0..2500 {
+            state.note_presented();
+        }
+        assert_eq!(state.drain_count(), 2500);
         state.clear_drain();
         assert_eq!(state.drain_count(), 0);
     }

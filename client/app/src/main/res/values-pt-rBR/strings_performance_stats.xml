@@ -14,6 +14,7 @@
     <string name="hardware_title">Hardware do PC (todas as GPUs)</string>
     <string name="hardware_cpu">CPU do PC: %1$s%%</string>
     <string name="hardware_gpu_summary">GPU %1$d do PC: %2$s%% · %3$s °C · %4$s W</string>
+    <string name="hardware_gpu_summary_named">%1$s: %2$s%% · %3$s °C · %4$s W</string>
     <string name="hardware_sample">Amostra do PC: %1$d ms desde a época Unix · Intervalo: %2$d ms</string>
     <string name="hardware_gpu_name">GPU %1$d · %2$s</string>
     <string name="hardware_gpu_unnamed">GPU sem nome</string>
@@ -26,4 +27,6 @@
     <string name="hardware_gpu_encoder">Codificador de vídeo: %1$s%%</string>
     <string name="stats_capture_to_display">Latência: %1$s ms (±%2$s ms) captura até exibição</string>
     <string name="stats_capture_to_submit">Latência: %1$s ms (±%2$s ms) captura até envio</string>
+    <string name="stats_capture_to_display_short">%1$.1f ms até exibição</string>
+    <string name="stats_capture_to_submit_short">%1$.1f ms até envio</string>
 </resources>

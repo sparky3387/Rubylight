@@ -205,50 +205,54 @@ impl Reconfiguration {
 pub struct Rates {
     /// Time between two frames at the stream rate.
     pub period: Duration,
-    /// Time after which an unchanged picture is encoded again.
+    /// Delay before repeating a recent picture, including between game frames.
     pub static_period: Duration,
+    /// Resend interval once a picture has stayed still for a quarter second.
+    idle_period: Duration,
     /// An unchanged picture is resent below the stream rate.
     pub limit_static_rate: bool,
-    /// `minimum_fps_target` was left unset on a non-PyroWave stream, so a completely
-    /// still desktop can back off to 2 fps keepalives after 2 seconds to save idle GPU power.
-    pub idle_backoff: bool,
 }
 impl Rates {
-    /// After this long with zero new capture frames, an unconfigured host backs off
-    /// static keepalive resends to 2 fps (`500 ms`).
-    pub const IDLE_BACKOFF_AFTER: Duration = Duration::from_secs(2);
-    /// Deep-idle static keepalive period (2 fps).
-    pub const IDLE_BACKOFF_PERIOD: Duration = Duration::from_millis(500);
-
-    /// `minimum_fps_target` as configured; as in Vibepollo, an unset minimum is 20 for
-    /// every codec, PyroWave too: its old default of the full stream rate repeated a
-    /// still picture every period, and under VRR a game frame a little late followed a
-    /// repeat.
+    /// `minimum_fps_target` as configured. On fixed-refresh streams, an unset,
+    /// zero or unreadable value matches the client's stream rate so a still
+    /// screen stays in step with the display. Automatic VRR waits 50 ms between
+    /// game frames to avoid inserting repeats into 24 or 30 fps content. Once
+    /// still, a Desktop session refreshes at up to 48 fps. Explicit rates apply throughout.
     pub fn new(stream: &Negotiated, minimum_fps_target: &str) -> Self {
         let fps = f64::from(stream.fps_millihz()) / 1000.;
-        let explicit = !minimum_fps_target.trim().is_empty();
-        let minimum = butterpollo_config::config::number_text(minimum_fps_target)
+        let period = crate::framegen::Rate(stream.fps_millihz()).period();
+        let explicit = butterpollo_config::config::number_text(minimum_fps_target)
             .parse::<f64>()
-            .unwrap_or(20.);
-        let minimum = if minimum > 0. {
-            minimum.clamp(1., fps.max(1.))
-        } else if stream.codec == 3 {
-            fps
+            .ok()
+            .filter(|value| value.is_finite() && *value > 0.)
+            .map(|value| value.clamp(1., fps.max(1.)));
+        let minimum = explicit.or_else(|| {
+            stream
+                .vrr_low_latency
+                .then(|| 20_f64.clamp(1., fps.max(1.)))
+        });
+        let (static_period, limit_static_rate) = match minimum {
+            Some(minimum) if minimum < fps => (Duration::from_secs_f64(1. / minimum), true),
+            Some(_) if fps < 1. => (Duration::from_secs(1), false),
+            _ => (period, false),
+        };
+        let idle_period = if stream.vrr_low_latency && explicit.is_none() {
+            period.max(Duration::from_secs(1) / 48)
         } else {
-            (f64::from(stream.fps_millihz()) / 5000.).max(10.)
+            static_period
         };
         Self {
-            period: crate::framegen::Rate(stream.fps_millihz()).period(),
-            static_period: Duration::from_secs_f64(1. / minimum),
-            limit_static_rate: minimum < fps,
-            idle_backoff: !explicit && stream.codec != 3,
+            period,
+            static_period,
+            idle_period,
+            limit_static_rate,
         }
     }
 
-    /// Static resend period given how long the current picture has gone unchanged.
-    pub fn static_period_for(&self, idle: Duration) -> Duration {
-        if self.idle_backoff && idle >= Self::IDLE_BACKOFF_AFTER {
-            self.static_period.max(Self::IDLE_BACKOFF_PERIOD)
+    /// Time since Desktop's last picture change. A game has no Desktop idle timer.
+    pub fn static_period_for(&self, desktop_idle: Option<Duration>) -> Duration {
+        if desktop_idle.is_some_and(|idle| idle >= Duration::from_millis(250)) {
+            self.idle_period
         } else {
             self.static_period
         }

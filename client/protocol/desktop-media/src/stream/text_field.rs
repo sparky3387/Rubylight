@@ -4,11 +4,18 @@
 //! keyboard (a Steam Deck, a tablet), so it opens over the stream; a lower, or opening the
 //! menu, stops it. A physical keyboard is untouched: without on-screen keyboard support no text
 //! input starts, and with it keys still go as keys, so only text that came without a key (a
-//! touch keyboard's characters) goes as UTF-8. The notice has no caret position, so the IME
-//! window keeps SDL's default place.
+//! touch keyboard's characters) goes as UTF-8. On iOS, the field rectangle lets a tap
+//! confirm focus and keeps the field visible above the keyboard.
+
+#[cfg(any(target_os = "ios", test))]
+mod ios;
+#[cfg(any(target_os = "ios", test))]
+pub(crate) use ios::KeyboardPan;
 
 use std::ffi::CStr;
+use std::time::{Duration, Instant};
 
+use nightjar_policy::http::HostCapabilities;
 use rubylight_protocol::keyboard_layout::{KeyboardLayout, LayoutSource, MAX_TAG_BYTES};
 use rubylight_protocol::text_input::{InputType, NoticeKind, TextInputNotice, TextInputRequest};
 use sdl3_sys::everything::*;
@@ -39,7 +46,9 @@ pub fn props(notice: &TextInputNotice) -> Props {
         InputType::Number | InputType::Decimal | InputType::Phone => SDL_TEXTINPUT_TYPE_NUMBER,
         InputType::Email => SDL_TEXTINPUT_TYPE_TEXT_EMAIL,
         InputType::Password => SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN,
-        InputType::Text | InputType::Url | InputType::Search | InputType::Multiline => SDL_TEXTINPUT_TYPE_TEXT,
+        InputType::Text | InputType::Url | InputType::Search | InputType::Multiline => {
+            SDL_TEXTINPUT_TYPE_TEXT
+        }
     };
     let text = kind == SDL_TEXTINPUT_TYPE_TEXT;
     Props {
@@ -56,8 +65,17 @@ pub fn props(notice: &TextInputNotice) -> Props {
 
 /// What a stream asks of a host that offers notices: raises and lowers, never the text around
 /// the cursor, which nothing here shows.
-pub fn request() -> TextInputRequest {
-    TextInputRequest { notices: true, surrounding_text: false, element_ids: false, max_text: 0 }
+pub fn request(ios: bool, capabilities: &HostCapabilities) -> TextInputRequest {
+    TextInputRequest {
+        notices: true,
+        surrounding_text: false,
+        element_ids: false,
+        field_rect: ios
+            && capabilities
+                .evidence()
+                .is_some_and(|e| e.text_input_version >= 3),
+        max_text: 0,
+    }
 }
 
 #[derive(Default)]
@@ -68,10 +86,70 @@ pub struct TextField {
     started: Option<Props>,
     /// A key that types went to the host since the last text event, so that text is its echo.
     key_typed: bool,
+    /// [`Self::put_away`] closed the keyboard: the field the host still has does not bring it back.
+    away: bool,
+    /// iPhone Duo: when the host lowered the field the keyboard is still up for.
+    lowered: Option<(Props, Instant)>,
+    #[cfg(any(target_os = "ios", test))]
+    ios: ios::IosFocus,
+    /// iPhone Duo: the keyboard is closing to open again for a password, or after one.
+    closing: Option<Closing>,
+    /// iPhone Duo: when the keyboard was asked to open, until [`Self::look`] has seen it, and how
+    /// often it was asked again.
+    opened: Option<(Instant, u8)>,
 }
 
+/// iPhone Duo's keyboard on its way out. iOS shows its own keyboard for a password in place of one
+/// the player installed (WeChat's, for one), and asked to close and open at once it can stay closed.
+#[derive(Clone, Copy)]
+struct Closing {
+    since: Instant,
+    /// When iOS last said it covers a part of the window.
+    covered: Instant,
+}
+
+impl Closing {
+    /// How long after iOS says the keyboard goes it has slid out.
+    const SLIDES: Duration = Duration::from_millis(350);
+    /// Opens the next one at the latest then, whatever iOS says.
+    const LATEST: Duration = Duration::from_millis(1500);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            covered: now,
+        }
+    }
+
+    /// Whether the keyboard is gone, with the height iOS gives it `now`.
+    fn over(&mut self, height: f32, now: Instant) -> bool {
+        if height > 0.0 {
+            self.covered = now;
+        }
+        now.duration_since(self.covered) >= Self::SLIDES
+            || now.duration_since(self.since) >= Self::LATEST
+    }
+}
+
+/// How long after it was asked to open iPhone Duo's keyboard should be up, and how often to ask again.
+const UP: (Duration, u8) = (Duration::from_millis(900), 2);
+
+/// Whether the keyboard for `props` is the one iOS keeps for passwords.
+fn secure(props: Props) -> bool {
+    props.kind == SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN
+}
+
+/// How long iPhone Duo's keyboard outlives its field. Windows takes the focus from Start's search
+/// at each touch and gives it back 0.5 to 0.8 s later, and the keyboard dropped and rose with it.
+const REFOCUS: Duration = Duration::from_millis(1200);
+
 impl TextField {
+    #[cfg(any(not(target_os = "ios"), test))]
     pub fn notice(&mut self, notice: &TextInputNotice) {
+        if self.away && notice.kind == NoticeKind::Update {
+            return;
+        }
+        self.away = false;
         match notice.kind {
             NoticeKind::Lower => {
                 eprintln!("nightjar: text field: lower");
@@ -85,6 +163,7 @@ impl TextField {
                     if notice.sensitive { " (sensitive)" } else { "" }
                 );
                 self.focused = Some(props(notice));
+                self.lowered = None;
             }
         }
     }
@@ -95,39 +174,122 @@ impl TextField {
         self.focused.filter(|_| !menu_visible && screen_keyboard)
     }
 
+    /// The keyboard that is up for a field the host only just lowered, while [`REFOCUS`] lasts.
+    fn held(&self, menu_visible: bool) -> Option<Props> {
+        let (props, at) = self.lowered.filter(|_| !menu_visible)?;
+        (at.elapsed() < REFOCUS && self.started == Some(props)).then_some(props)
+    }
+
+    /// iPhone Duo: once the keyboard should be up, closes it to open again when iOS left it closed.
+    /// iOS is asked, as SDL counts a keyboard as shown from the moment it was asked for.
+    fn look(&mut self, window: *mut SDL_Window) {
+        let Some((_, tries)) = self.opened.take_if(|opened| opened.0.elapsed() >= UP.0) else {
+            return;
+        };
+        if self.started.is_none() {
+            return;
+        }
+        let up = crate::ios_bridge::keyboard_height() > 0.0;
+        eprintln!(
+            "nightjar: text field: the keyboard is {}",
+            if up { "up" } else { "not up" }
+        );
+        if !up && tries < UP.1 {
+            self.started = None;
+            // SAFETY: an SDL keyboard call on the main thread with a live window.
+            unsafe { SDL_StopTextInput(window) };
+            self.closing = Some(Closing::new(Instant::now()));
+            self.opened = Some((Instant::now(), tries + 1));
+        }
+    }
+
     /// Starts, restarts or stops SDL text input to match; on the main thread.
     pub fn apply(&mut self, window: *mut SDL_Window, menu_visible: bool) {
+        #[cfg(target_os = "ios")]
+        {
+            // SAFETY: the live stream window belongs to the calling thread.
+            unsafe {
+                self.sync_ios(
+                    SDL_TextInputActive(window),
+                    SDL_ScreenKeyboardShown(window),
+                    SDL_HasKeyboard(),
+                )
+            };
+        }
+        self.look(window);
         if self.focused.is_none() && self.started.is_none() {
             return;
         }
         // SAFETY: SDL keyboard calls on the main thread with a live window.
         unsafe {
-            let wanted = self.wanted(menu_visible, SDL_HasScreenKeyboardSupport());
+            let wanted = self
+                .wanted(menu_visible, SDL_HasScreenKeyboardSupport())
+                .or_else(|| self.held(menu_visible));
             if wanted == self.started {
                 return;
             }
+            if self.closing.as_mut().is_some_and(|closing| {
+                !closing.over(crate::ios_bridge::keyboard_height(), Instant::now())
+            }) {
+                return;
+            }
+            self.closing = None;
+            if crate::ios_bridge::known_foldable()
+                && let (Some(before), Some(after)) = (self.started, wanted)
+                && secure(before) != secure(after)
+            {
+                self.started = None;
+                SDL_StopTextInput(window);
+                self.closing = Some(Closing::new(Instant::now()));
+                return;
+            }
             if self.started.take().is_some() && !SDL_StopTextInput(window) {
-                eprintln!("nightjar: text field: could not stop text input: {}", sdl_error());
+                eprintln!(
+                    "nightjar: text field: could not stop text input: {}",
+                    sdl_error()
+                );
             }
             let Some(props) = wanted else {
                 return;
             };
             let id = SDL_CreateProperties();
             if id == 0 {
-                eprintln!("nightjar: text field: could not start text input: {}", sdl_error());
+                eprintln!(
+                    "nightjar: text field: could not start text input: {}",
+                    sdl_error()
+                );
                 return;
             }
             SDL_SetNumberProperty(id, SDL_PROP_TEXTINPUT_TYPE_NUMBER, i64::from(props.kind.0));
-            SDL_SetNumberProperty(id, SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER, i64::from(props.capitalization.0));
-            SDL_SetBooleanProperty(id, SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN, props.autocorrect);
+            SDL_SetNumberProperty(
+                id,
+                SDL_PROP_TEXTINPUT_CAPITALIZATION_NUMBER,
+                i64::from(props.capitalization.0),
+            );
+            SDL_SetBooleanProperty(
+                id,
+                SDL_PROP_TEXTINPUT_AUTOCORRECT_BOOLEAN,
+                props.autocorrect,
+            );
             SDL_SetBooleanProperty(id, SDL_PROP_TEXTINPUT_MULTILINE_BOOLEAN, props.multiline);
+            if cfg!(target_os = "ios") {
+                // A stale egui caret would make UIKit shift the entire view a second time.
+                SDL_SetTextInputArea(window, std::ptr::null(), 0);
+            }
             let started = SDL_StartTextInputWithProperties(window, id);
             SDL_DestroyProperties(id);
             if started {
                 self.started = Some(props);
                 self.key_typed = false;
+                if crate::ios_bridge::known_foldable() {
+                    let tries = self.opened.map_or(0, |(_, tries)| tries);
+                    self.opened = Some((Instant::now(), tries));
+                }
             } else {
-                eprintln!("nightjar: text field: could not start text input: {}", sdl_error());
+                eprintln!(
+                    "nightjar: text field: could not start text input: {}",
+                    sdl_error()
+                );
             }
         }
     }
@@ -137,15 +299,32 @@ impl TextField {
         self.started.is_some()
     }
 
+    /// Whether the host currently reports a focused text field that has not been put away.
+    pub fn is_focused(&self) -> bool {
+        self.focused.is_some()
+    }
+
     /// Manually opens the system on-screen keyboard (e.g. from mobile Control Center or gesture).
     pub fn open_manual(&mut self, window: *mut SDL_Window) {
+        self.focus_manual();
+        self.apply(window, false);
+    }
+
+    fn focus_manual(&mut self) {
+        #[cfg(any(target_os = "ios", test))]
+        {
+            self.dismiss_ios();
+            if let Some(password) = self.ios.host.filter(|p| secure(*p)) {
+                self.focused = Some(password);
+                return;
+            }
+        }
         self.focused = Some(Props {
             kind: SDL_TEXTINPUT_TYPE_TEXT,
             capitalization: SDL_CAPITALIZE_NONE,
             autocorrect: false,
             multiline: false,
         });
-        self.apply(window, false);
     }
 
     /// Toggles the manual system on-screen keyboard open or closed.
@@ -157,9 +336,21 @@ impl TextField {
         }
     }
 
+    /// The player is done with the keyboard: the next [`Self::apply`] closes it, and it stays
+    /// closed until the host raises a field again, though the host's field keeps its focus.
+    pub fn put_away(&mut self) {
+        self.focused = None;
+        self.lowered = None;
+        #[cfg(any(target_os = "ios", test))]
+        self.dismiss_ios();
+        self.closing = None;
+        self.opened = None;
+        self.away = true;
+    }
+
     /// Stops the text input this started, at the end of the stream.
     pub fn stop(&mut self, window: *mut SDL_Window) {
-        self.focused = None;
+        self.put_away();
         self.apply(window, true);
     }
 
@@ -173,13 +364,18 @@ impl TextField {
     /// and only text no key typed already.
     pub fn text<'a>(&mut self, text: &'a str) -> Option<&'a str> {
         let echo = std::mem::take(&mut self.key_typed);
-        (self.started.is_some() && !echo && !text.is_empty() && !text.chars().any(char::is_control)).then_some(text)
+        (self.started.is_some() && !echo && !text.is_empty() && !text.chars().any(char::is_control))
+            .then_some(text)
     }
 }
 
 fn sdl_error() -> String {
     // SAFETY: SDL returns a NUL-terminated string.
-    unsafe { CStr::from_ptr(SDL_GetError()).to_string_lossy().into_owned() }
+    unsafe {
+        CStr::from_ptr(SDL_GetError())
+            .to_string_lossy()
+            .into_owned()
+    }
 }
 
 /// Whether a key can type a character with these modifiers: a printable keycode (not a
@@ -194,6 +390,70 @@ pub fn types(key: SDL_Keycode, held: SDL_Keymod) -> bool {
         && (!has(SDL_KMOD_CTRL) || has(SDL_KMOD_ALT))
 }
 
+/// Tracks reported keyboard layouts and coalesces concurrent off-thread layout probes so
+/// rapid keymap updates never launch overlapping `gsettings` processes.
+#[derive(Default)]
+pub struct KeyboardLayoutState {
+    last: Option<KeyboardLayout>,
+    #[cfg(any(target_os = "linux", test))]
+    probing: bool,
+    #[cfg(any(target_os = "linux", test))]
+    reprobe: bool,
+    unknown_logged: bool,
+}
+
+impl KeyboardLayoutState {
+    /// Starts an asynchronous layout probe; returns `false` if one is already running (marking
+    /// a pending re-probe to run when the current one completes).
+    #[cfg(any(target_os = "linux", test))]
+    pub fn begin_probe(&mut self) -> bool {
+        if self.probing {
+            self.reprobe = true;
+            return false;
+        }
+        self.probing = true;
+        self.reprobe = false;
+        true
+    }
+
+    /// Completes an asynchronous layout probe, returning a layout to send if it changed from the
+    /// last reported layout and whether another probe was queued while this one ran.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn finish_probe(
+        &mut self,
+        layout: Option<KeyboardLayout>,
+    ) -> (Option<KeyboardLayout>, bool) {
+        self.probing = false;
+        let reprobe = std::mem::take(&mut self.reprobe);
+        let candidate = self.candidate(layout);
+        (candidate, reprobe)
+    }
+
+    /// Filters a synchronously read layout to only `Some` when it differs from the last sent one.
+    pub fn candidate(&mut self, layout: Option<KeyboardLayout>) -> Option<KeyboardLayout> {
+        let layout = layout?;
+        if self.last.as_ref() == Some(&layout) {
+            return None;
+        }
+        Some(layout)
+    }
+
+    /// Records a successfully sent layout so duplicate reports are suppressed.
+    pub fn mark_sent(&mut self, layout: KeyboardLayout) {
+        self.last = Some(layout);
+        self.unknown_logged = false;
+    }
+
+    /// Returns `true` the first time an unknown layout is observed without a reported layout.
+    pub fn note_unknown_once(&mut self) -> bool {
+        if self.last.is_some() || self.unknown_logged {
+            return false;
+        }
+        self.unknown_logged = true;
+        true
+    }
+}
+
 /// The keyboard layout this client types with, for hosts that take a report.
 pub fn current_layout() -> Option<KeyboardLayout> {
     #[cfg(windows)]
@@ -205,7 +465,11 @@ pub fn current_layout() -> Option<KeyboardLayout> {
         linux_session_layout().or_else(|| {
             ["/etc/default/keyboard", "/etc/vconsole.conf"]
                 .iter()
-                .find_map(|path| std::fs::read_to_string(path).ok().and_then(|text| xkb_layout(&text)))
+                .find_map(|path| {
+                    std::fs::read_to_string(path)
+                        .ok()
+                        .and_then(|text| xkb_layout(&text))
+                })
         })
     }
     #[cfg(not(any(windows, target_os = "linux")))]
@@ -229,7 +493,8 @@ fn linux_session_layout() -> Option<KeyboardLayout> {
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
-    if let Some(kxkbrc) = config_dir.and_then(|dir| std::fs::read_to_string(dir.join("kxkbrc")).ok())
+    if let Some(kxkbrc) =
+        config_dir.and_then(|dir| std::fs::read_to_string(dir.join("kxkbrc")).ok())
         && let Some(found) = parse_kxkbrc_layout(&kxkbrc)
     {
         return Some(found);
@@ -258,7 +523,10 @@ fn windows_layout() -> Option<KeyboardLayout> {
     let mut name = [0u16; 9];
     // SAFETY: KL_NAMELENGTH (9) wide characters, as the call requires.
     if unsafe { GetKeyboardLayoutNameW(name.as_mut_ptr()) } == 0 {
-        eprintln!("nightjar: could not read the keyboard layout: {}", std::io::Error::last_os_error());
+        eprintln!(
+            "nightjar: could not read the keyboard layout: {}",
+            std::io::Error::last_os_error()
+        );
         return None;
     }
     let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
@@ -272,7 +540,11 @@ pub fn klid_layout(name: &str) -> Option<KeyboardLayout> {
         return None;
     }
     let klid = u32::from_str_radix(name, 16).ok()?;
-    Some(KeyboardLayout { source: LayoutSource::Klid, klid, tag: name.to_ascii_uppercase() })
+    Some(KeyboardLayout {
+        source: LayoutSource::Klid,
+        klid,
+        tag: name.to_ascii_uppercase(),
+    })
 }
 
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
@@ -285,8 +557,13 @@ fn xkb_from_parts(layout: &str, variant: Option<&str>) -> Option<KeyboardLayout>
         Some(variant) => format!("{layout}({variant})"),
         None => layout.to_owned(),
     };
-    (tag.len() <= MAX_TAG_BYTES && tag.bytes().all(|b| b.is_ascii_graphic()))
-        .then_some(KeyboardLayout { source: LayoutSource::Xkb, klid: 0, tag })
+    (tag.len() <= MAX_TAG_BYTES && tag.bytes().all(|b| b.is_ascii_graphic())).then_some(
+        KeyboardLayout {
+            source: LayoutSource::Xkb,
+            klid: 0,
+            tag,
+        },
+    )
 }
 
 /// First KDE Plasma XKB layout from `~/.config/kxkbrc` (`LayoutList=de,us`, `VariantList=nodeadkeys,`).
@@ -294,7 +571,12 @@ fn xkb_from_parts(layout: &str, variant: Option<&str>) -> Option<KeyboardLayout>
 pub fn parse_kxkbrc_layout(text: &str) -> Option<KeyboardLayout> {
     let value = |key: &str| {
         text.lines()
-            .filter_map(|line| line.trim().strip_prefix(key)?.trim_start().strip_prefix('='))
+            .filter_map(|line| {
+                line.trim()
+                    .strip_prefix(key)?
+                    .trim_start()
+                    .strip_prefix('=')
+            })
             .next_back()
             .map(|value| value.split(',').next().unwrap_or("").trim().to_owned())
     };
@@ -309,9 +591,13 @@ pub fn parse_gsettings_sources(text: &str) -> Option<KeyboardLayout> {
     let mut rest = text;
     while let Some(pos) = rest.find("('xkb'") {
         let after = &rest[pos + "('xkb'".len()..];
-        let Some(first_quote) = after.find('\'') else { break };
+        let Some(first_quote) = after.find('\'') else {
+            break;
+        };
         let after_open = &after[first_quote + 1..];
-        let Some(end_quote) = after_open.find('\'') else { break };
+        let Some(end_quote) = after_open.find('\'') else {
+            break;
+        };
         let spec = &after_open[..end_quote];
         let (layout, variant) = match spec.split_once('+') {
             Some((layout, variant)) => (layout, Some(variant)),
@@ -330,10 +616,13 @@ pub fn parse_gsettings_sources(text: &str) -> Option<KeyboardLayout> {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub fn xkb_layout(text: &str) -> Option<KeyboardLayout> {
     let value = |key: &str| {
-        text.lines().filter_map(|line| line.trim().strip_prefix(key)?.strip_prefix('=')).next_back().map(|value| {
-            let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
-            value.split(',').next().unwrap_or("").trim().to_owned()
-        })
+        text.lines()
+            .filter_map(|line| line.trim().strip_prefix(key)?.strip_prefix('='))
+            .next_back()
+            .map(|value| {
+                let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
+                value.split(',').next().unwrap_or("").trim().to_owned()
+            })
     };
     let layout = value("XKBLAYOUT")?;
     let variant = value("XKBVARIANT");
@@ -344,7 +633,7 @@ pub fn xkb_layout(text: &str) -> Option<KeyboardLayout> {
 mod tests {
     use super::*;
 
-    fn notice(kind: NoticeKind, input_type: InputType) -> TextInputNotice {
+    pub(super) fn notice(kind: NoticeKind, input_type: InputType) -> TextInputNotice {
         TextInputNotice {
             kind,
             input_type,
@@ -357,26 +646,123 @@ mod tests {
             selection_end: rubylight_protocol::text_input::SELECTION_UNKNOWN,
             text: String::new(),
             element: 0,
+            rect: None,
         }
+    }
+
+    #[test]
+    fn a_keyboard_put_away_stays_away_until_the_host_raises_a_field() {
+        let mut field = TextField::default();
+        field.notice(&notice(NoticeKind::Raise, InputType::Search));
+        assert!(field.wanted(false, true).is_some());
+        field.put_away();
+        assert!(field.wanted(false, true).is_none());
+        field.notice(&notice(NoticeKind::Update, InputType::Search));
+        assert!(
+            field.wanted(false, true).is_none(),
+            "the same field does not bring it back"
+        );
+        field.notice(&notice(NoticeKind::Raise, InputType::Search));
+        assert!(
+            field.wanted(false, true).is_some(),
+            "another tap into a field does"
+        );
+        field.notice(&notice(NoticeKind::Update, InputType::Number));
+        assert_eq!(
+            field.focused.map(|p| p.kind.0),
+            Some(SDL_TEXTINPUT_TYPE_NUMBER.0)
+        );
+    }
+
+    #[test]
+    fn the_next_keyboard_waits_for_the_last_to_leave() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut closing = Closing::new(start);
+        assert!(!closing.over(300.0, at(200)));
+        assert!(!closing.over(0.0, at(500)), "still sliding out");
+        assert!(closing.over(0.0, at(551)));
+        let mut stuck = Closing::new(start);
+        assert!(!stuck.over(300.0, at(1400)));
+        assert!(stuck.over(300.0, at(1500)), "never waits for good");
+    }
+
+    #[test]
+    fn only_a_password_takes_another_keyboard() {
+        let of = |kind| secure(props(&notice(NoticeKind::Raise, kind)));
+        assert!(of(InputType::Password));
+        assert!(!of(InputType::Text) && !of(InputType::Url) && !of(InputType::Number));
+    }
+
+    #[test]
+    fn a_keyboard_outlives_its_field_only_for_a_moment() {
+        let search = props(&notice(NoticeKind::Raise, InputType::Search));
+        let mut field = TextField {
+            lowered: Some((search, Instant::now())),
+            started: Some(search),
+            ..Default::default()
+        };
+        assert_eq!(
+            field.held(false),
+            Some(search),
+            "the field may come straight back"
+        );
+        assert!(field.held(true).is_none(), "the menu still closes it");
+        field.lowered = Instant::now().checked_sub(REFOCUS).map(|at| (search, at));
+        assert!(field.held(false).is_none());
+        field.lowered = Some((search, Instant::now()));
+        field.started = None;
+        assert!(
+            field.held(false).is_none(),
+            "a closed keyboard is not opened for it"
+        );
+        field.started = Some(search);
+        field.put_away();
+        assert!(field.held(false).is_none(), "the player's close is at once");
     }
 
     #[test]
     fn fields_set_up_the_keyboard() {
         let text = props(&notice(NoticeKind::Raise, InputType::Text));
-        assert_eq!(text, Props { kind: SDL_TEXTINPUT_TYPE_TEXT, capitalization: SDL_CAPITALIZE_SENTENCES, autocorrect: true, multiline: false });
+        assert_eq!(
+            text,
+            Props {
+                kind: SDL_TEXTINPUT_TYPE_TEXT,
+                capitalization: SDL_CAPITALIZE_SENTENCES,
+                autocorrect: true,
+                multiline: false
+            }
+        );
         let password = props(&notice(NoticeKind::Raise, InputType::Password));
         assert_eq!(password.kind.0, SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN.0);
-        assert!(!password.autocorrect, "nothing typed into a password is suggested");
+        assert!(
+            !password.autocorrect,
+            "nothing typed into a password is suggested"
+        );
         assert_eq!(password.capitalization.0, SDL_CAPITALIZE_NONE.0);
         for input_type in [InputType::Number, InputType::Decimal, InputType::Phone] {
-            assert_eq!(props(&notice(NoticeKind::Raise, input_type)).kind.0, SDL_TEXTINPUT_TYPE_NUMBER.0);
+            assert_eq!(
+                props(&notice(NoticeKind::Raise, input_type)).kind.0,
+                SDL_TEXTINPUT_TYPE_NUMBER.0
+            );
         }
-        assert_eq!(props(&notice(NoticeKind::Raise, InputType::Email)).kind.0, SDL_TEXTINPUT_TYPE_TEXT_EMAIL.0);
+        assert_eq!(
+            props(&notice(NoticeKind::Raise, InputType::Email)).kind.0,
+            SDL_TEXTINPUT_TYPE_TEXT_EMAIL.0
+        );
         assert!(props(&notice(NoticeKind::Raise, InputType::Multiline)).multiline);
         let mut quiet = notice(NoticeKind::Raise, InputType::Text);
         quiet.no_autocorrect = true;
         quiet.no_autocapitalize = true;
-        assert_eq!(props(&quiet), Props { kind: SDL_TEXTINPUT_TYPE_TEXT, capitalization: SDL_CAPITALIZE_NONE, autocorrect: false, multiline: false });
+        assert_eq!(
+            props(&quiet),
+            Props {
+                kind: SDL_TEXTINPUT_TYPE_TEXT,
+                capitalization: SDL_CAPITALIZE_NONE,
+                autocorrect: false,
+                multiline: false
+            }
+        );
         let mut sensitive = notice(NoticeKind::Raise, InputType::Text);
         sensitive.sensitive = true;
         assert!(!props(&sensitive).autocorrect);
@@ -384,8 +770,17 @@ mod tests {
 
     #[test]
     fn the_request_asks_for_notices_only() {
-        let wire = request().encode();
-        assert_eq!(TextInputRequest::decode(&wire), Some(TextInputRequest { notices: true, surrounding_text: false, element_ids: false, max_text: 0 }));
+        let wire = request(false, &HostCapabilities::UNKNOWN).encode();
+        assert_eq!(
+            TextInputRequest::decode(&wire),
+            Some(TextInputRequest {
+                notices: true,
+                surrounding_text: false,
+                element_ids: false,
+                field_rect: false,
+                max_text: 0
+            })
+        );
     }
 
     #[test]
@@ -393,11 +788,25 @@ mod tests {
         let mut field = TextField::default();
         assert_eq!(field.wanted(false, true), None);
         field.notice(&notice(NoticeKind::Raise, InputType::Number));
-        assert_eq!(field.wanted(false, true).map(|p| p.kind.0), Some(SDL_TEXTINPUT_TYPE_NUMBER.0));
-        assert_eq!(field.wanted(true, true), None, "egui owns text input over the menu");
-        assert_eq!(field.wanted(false, false), None, "no on-screen keyboard: a physical one types");
+        assert_eq!(
+            field.wanted(false, true).map(|p| p.kind.0),
+            Some(SDL_TEXTINPUT_TYPE_NUMBER.0)
+        );
+        assert_eq!(
+            field.wanted(true, true),
+            None,
+            "egui owns text input over the menu"
+        );
+        assert_eq!(
+            field.wanted(false, false),
+            None,
+            "no on-screen keyboard: a physical one types"
+        );
         field.notice(&notice(NoticeKind::Update, InputType::Password));
-        assert_eq!(field.wanted(false, true).map(|p| p.kind.0), Some(SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN.0));
+        assert_eq!(
+            field.wanted(false, true).map(|p| p.kind.0),
+            Some(SDL_TEXTINPUT_TYPE_TEXT_PASSWORD_HIDDEN.0)
+        );
         field.notice(&notice(NoticeKind::Lower, InputType::Text));
         assert_eq!(field.wanted(false, true), None);
     }
@@ -409,7 +818,11 @@ mod tests {
         field.started = Some(props(&notice(NoticeKind::Raise, InputType::Text)));
         assert_eq!(field.text("ä"), Some("ä"), "a touch keyboard's character");
         field.key_down(false);
-        assert_eq!(field.text("Ä"), Some("Ä"), "after Shift, still no key typed it");
+        assert_eq!(
+            field.text("Ä"),
+            Some("Ä"),
+            "after Shift, still no key typed it"
+        );
         field.key_down(true);
         assert_eq!(field.text("a"), None, "the key already typed it");
         assert_eq!(field.text("b"), Some("b"), "one echo per key");
@@ -424,19 +837,35 @@ mod tests {
     fn session_xkb_layouts_parse_gnome_and_kde_configs() {
         assert_eq!(
             parse_gsettings_sources("[('xkb', 'de+nodeadkeys'), ('xkb', 'us')]"),
-            Some(KeyboardLayout { source: LayoutSource::Xkb, klid: 0, tag: "de(nodeadkeys)".into() })
+            Some(KeyboardLayout {
+                source: LayoutSource::Xkb,
+                klid: 0,
+                tag: "de(nodeadkeys)".into()
+            })
         );
         assert_eq!(
             parse_gsettings_sources("[('ibus', 'mozc-jp'), ('xkb', 'jp')]"),
-            Some(KeyboardLayout { source: LayoutSource::Xkb, klid: 0, tag: "jp".into() })
+            Some(KeyboardLayout {
+                source: LayoutSource::Xkb,
+                klid: 0,
+                tag: "jp".into()
+            })
         );
         assert_eq!(
             parse_kxkbrc_layout("[Layout]\nLayoutList=fr,us\nVariantList=oss,\n"),
-            Some(KeyboardLayout { source: LayoutSource::Xkb, klid: 0, tag: "fr(oss)".into() })
+            Some(KeyboardLayout {
+                source: LayoutSource::Xkb,
+                klid: 0,
+                tag: "fr(oss)".into()
+            })
         );
         assert_eq!(
             parse_kxkbrc_layout("[Layout]\nLayoutList=us\n"),
-            Some(KeyboardLayout { source: LayoutSource::Xkb, klid: 0, tag: "us".into() })
+            Some(KeyboardLayout {
+                source: LayoutSource::Xkb,
+                klid: 0,
+                tag: "us".into()
+            })
         );
     }
 
@@ -445,8 +874,23 @@ mod tests {
         assert!(types(SDLK_A, SDL_KMOD_NONE));
         assert!(types(SDLK_A, SDL_KMOD_LSHIFT));
         assert!(types(SDLK_SPACE, SDL_KMOD_NONE));
-        assert!(types(SDLK_Q, SDL_Keymod(SDL_KMOD_LCTRL.0 | SDL_KMOD_RALT.0)), "AltGr+Q types @ on a German layout");
-        for key in [SDLK_LSHIFT, SDLK_RALT, SDLK_LGUI, SDLK_CAPSLOCK, SDLK_RIGHT, SDLK_F5, SDLK_RETURN, SDLK_BACKSPACE, SDLK_TAB, SDLK_ESCAPE, SDLK_DELETE] {
+        assert!(
+            types(SDLK_Q, SDL_Keymod(SDL_KMOD_LCTRL.0 | SDL_KMOD_RALT.0)),
+            "AltGr+Q types @ on a German layout"
+        );
+        for key in [
+            SDLK_LSHIFT,
+            SDLK_RALT,
+            SDLK_LGUI,
+            SDLK_CAPSLOCK,
+            SDLK_RIGHT,
+            SDLK_F5,
+            SDLK_RETURN,
+            SDLK_BACKSPACE,
+            SDLK_TAB,
+            SDLK_ESCAPE,
+            SDLK_DELETE,
+        ] {
             assert!(!types(key, SDL_KMOD_NONE), "keycode {:#x}", key.0);
         }
         assert!(!types(SDLK_A, SDL_KMOD_LCTRL), "Ctrl+A is a shortcut");
@@ -455,16 +899,81 @@ mod tests {
 
     #[test]
     fn layouts_are_read_for_the_report() {
-        assert_eq!(klid_layout("00000407"), Some(KeyboardLayout { source: LayoutSource::Klid, klid: 0x0407, tag: "00000407".into() }));
+        assert_eq!(
+            klid_layout("00000407"),
+            Some(KeyboardLayout {
+                source: LayoutSource::Klid,
+                klid: 0x0407,
+                tag: "00000407".into()
+            })
+        );
         assert_eq!(klid_layout("0001040c").unwrap().klid, 0x0001_040C);
         assert_eq!(klid_layout("407"), None);
         assert_eq!(klid_layout("0000040G"), None);
         let debian = "# KEYBOARD CONFIGURATION FILE\nXKBMODEL=\"pc105\"\nXKBLAYOUT=\"de,us\"\nXKBVARIANT=\"nodeadkeys,\"\nXKBOPTIONS=\"\"\n";
-        assert_eq!(xkb_layout(debian), Some(KeyboardLayout { source: LayoutSource::Xkb, klid: 0, tag: "de(nodeadkeys)".into() }));
-        assert_eq!(xkb_layout("KEYMAP=de-latin1\nXKBLAYOUT=ch\n").unwrap().tag, "ch");
-        assert_eq!(xkb_layout("XKBLAYOUT=\"fr\"\nXKBVARIANT=\"\"\n").unwrap().tag, "fr");
+        assert_eq!(
+            xkb_layout(debian),
+            Some(KeyboardLayout {
+                source: LayoutSource::Xkb,
+                klid: 0,
+                tag: "de(nodeadkeys)".into()
+            })
+        );
+        assert_eq!(
+            xkb_layout("KEYMAP=de-latin1\nXKBLAYOUT=ch\n").unwrap().tag,
+            "ch"
+        );
+        assert_eq!(
+            xkb_layout("XKBLAYOUT=\"fr\"\nXKBVARIANT=\"\"\n")
+                .unwrap()
+                .tag,
+            "fr"
+        );
         assert_eq!(xkb_layout("KEYMAP=us\n"), None);
         assert_eq!(xkb_layout("XKBLAYOUT=\"\"\n"), None);
-        assert_eq!(xkb_layout("XKBLAYOUT=\"de fr\"\n"), None, "not a tag the wire carries");
+        assert_eq!(
+            xkb_layout("XKBLAYOUT=\"de fr\"\n"),
+            None,
+            "not a tag the wire carries"
+        );
+    }
+
+    #[test]
+    fn keyboard_layout_state_coalesces_probes_and_dedups_sent_layouts() {
+        let de = KeyboardLayout {
+            source: LayoutSource::Xkb,
+            klid: 0,
+            tag: "de".into(),
+        };
+        let us = KeyboardLayout {
+            source: LayoutSource::Xkb,
+            klid: 0,
+            tag: "us".into(),
+        };
+        let mut state = KeyboardLayoutState::default();
+        assert!(state.note_unknown_once());
+        assert!(
+            !state.note_unknown_once(),
+            "unknown layout log emits only once"
+        );
+
+        assert!(state.begin_probe());
+        assert!(
+            !state.begin_probe(),
+            "overlapping probe coalesces into reprobe"
+        );
+        let (candidate, reprobe) = state.finish_probe(Some(de.clone()));
+        assert_eq!(candidate.as_ref(), Some(&de));
+        assert!(reprobe);
+        state.mark_sent(de.clone());
+
+        assert!(state.begin_probe());
+        let (dup, reprobe) = state.finish_probe(Some(de));
+        assert_eq!(dup, None, "unchanged layout is suppressed");
+        assert!(!reprobe);
+
+        assert!(state.begin_probe());
+        let (changed, _) = state.finish_probe(Some(us.clone()));
+        assert_eq!(changed, Some(us));
     }
 }

@@ -40,6 +40,10 @@ import java.net.UnknownHostException;
 import java.security.cert.CertificateEncodingException;
 import java.util.List;
 
+/**
+ * Static helpers for resolving host addresses and web UI URLs, building game launch or shortcut
+ * intents, and quitting running host applications.
+ */
 public class ServerHelper {
     public static final String CONNECTION_TEST_SERVER = "android.conntest.moonlight-stream.org";
 
@@ -172,9 +176,14 @@ public class ServerHelper {
         intent.putExtra(Game.EXTRA_APP_ID, app.getAppId());
         intent.putExtra(Game.EXTRA_APP_HDR, app.isHdrSupported());
         intent.putExtra(Game.EXTRA_APP_UUID, app.getAppUuid());
+        String stableId = app.getStableId();
+        if (stableId != null && !stableId.isEmpty()) {
+            intent.putExtra(Game.EXTRA_APP_STABLE_ID, stableId);
+        }
         intent.putExtra(Game.EXTRA_MONITOR_RESUME, app.getRole() == NvApp.Role.REMOTE_MONITOR);
         intent.putExtra(Game.EXTRA_UNIQUEID, managerBinder.getUniqueId());
         intent.putExtra(Game.EXTRA_PC_UUID, computer.uuid);
+        intent.putExtra(Game.EXTRA_SERVER_ID, computer.serverId());
         intent.putExtra(Game.EXTRA_PC_NAME, computer.displayName());
         String replaced = replacedAppName(computer, app, appList(parent, computer));
         if (replaced != null) {

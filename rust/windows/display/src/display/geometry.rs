@@ -4,14 +4,15 @@
 use super::*;
 
 /// A display's place and mode on the desktop, in Windows' desktop pixels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct Geometry {
     pub x: i32,
     pub y: i32,
     pub width: u32,
     pub height: u32,
-    /// The current refresh rate in Hz, rounded as Windows reports it.
-    pub refresh: u32,
+    /// The current refresh rate in Hz, fractional as Windows reports it
+    /// (59.94, not the DEVMODE's rounded 60).
+    pub refresh: f64,
     /// Windows' scale for the display in percent; left out when Windows does not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scale: Option<u32>,
@@ -31,7 +32,7 @@ pub struct Placed<'a> {
 }
 
 impl Geometry {
-    fn of(mode: &DEVMODEW, scale: Option<u32>) -> Option<Self> {
+    fn of(mode: &DEVMODEW, scale: Option<u32>, refresh_hz: f64) -> Option<Self> {
         // SAFETY: A display DEVMODEW's union holds its desktop position.
         let position = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
         (mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0).then_some(Self {
@@ -39,25 +40,43 @@ impl Geometry {
             y: position.y,
             width: mode.dmPelsWidth,
             height: mode.dmPelsHeight,
-            refresh: mode.dmDisplayFrequency,
+            refresh: refresh_hz,
             scale,
         })
     }
 }
 
+/// The display's place and mode from one topology query shared by the whole
+/// list, so its fractional refresh comes from the rational rate Windows
+/// reports (59.94 Hz) instead of the DEVMODE's whole-hertz rounding. The
+/// DEVMODE value stays the fallback when the rational rate cannot be read.
+fn geometry_with(
+    monitor: &Monitor,
+    topology: Option<&Topology>,
+    listed: &[Monitor],
+) -> Option<Geometry> {
+    let mode = modes::mode(&monitor.display_name).ok()?;
+    let refresh_hz = topology
+        .and_then(|topology| topology.refresh_in(listed, &monitor.device_id).ok())
+        .map(|rate| f64::from(rate.0) / 1000.0)
+        .unwrap_or_else(|| f64::from(mode.dmDisplayFrequency));
+    Geometry::of(&mode, modes::dpi_scale(monitor).ok(), refresh_hz)
+}
+
 /// The display's current place and mode, or `None` when Windows cannot report it.
 pub fn geometry(monitor: &Monitor) -> Option<Geometry> {
-    let mode = modes::mode(&monitor.display_name).ok()?;
-    Geometry::of(&mode, modes::dpi_scale(monitor).ok())
+    let topology = Topology::query().ok();
+    geometry_with(monitor, topology.as_ref(), std::slice::from_ref(monitor))
 }
 
 /// Every display with its place on the desktop.
 pub fn placed(monitors: &[Monitor]) -> Vec<Placed<'_>> {
+    let topology = Topology::query().ok();
     monitors
         .iter()
         .map(|monitor| Placed {
             monitor,
-            geometry: geometry(monitor),
+            geometry: geometry_with(monitor, topology.as_ref(), monitors),
             is_virtual: monitor.is_rubylight(),
         })
         .collect()
@@ -96,7 +115,7 @@ mod tests {
 
     #[test]
     fn a_mode_gives_the_place_size_refresh_and_scale() {
-        let geometry = Geometry::of(&mode(-2560, 120, 2560, 1440, 144), Some(125)).unwrap();
+        let geometry = Geometry::of(&mode(-2560, 120, 2560, 1440, 144), Some(125), 144.0).unwrap();
         assert_eq!(
             geometry,
             Geometry {
@@ -104,12 +123,16 @@ mod tests {
                 y: 120,
                 width: 2560,
                 height: 1440,
-                refresh: 144,
+                refresh: 144.0,
                 scale: Some(125)
             }
         );
+        // A fractional rate Windows reports rationally (59.94 Hz) is kept
+        // fractional instead of the DEVMODE's rounded whole hertz.
+        let fractional = Geometry::of(&mode(0, 0, 1920, 1080, 60), None, 59.94).unwrap();
+        assert_eq!(fractional.refresh, 59.94);
         // A mode without a size is a display that is going away: no place is claimed for it.
-        assert_eq!(Geometry::of(&mode(0, 0, 0, 1080, 60), None), None);
+        assert_eq!(Geometry::of(&mode(0, 0, 0, 1080, 60), None, 60.0), None);
     }
 
     #[test]
@@ -117,7 +140,7 @@ mod tests {
         let monitor = monitor();
         let placed = Placed {
             monitor: &monitor,
-            geometry: Geometry::of(&mode(0, 0, 3840, 2160, 120), None),
+            geometry: Geometry::of(&mode(0, 0, 3840, 2160, 120), None, 119.88),
             is_virtual: false,
         };
         let value = serde_json::to_value(&placed).unwrap();
@@ -126,7 +149,7 @@ mod tests {
             assert_eq!(&value[key], field, "{key}");
         }
         assert_eq!(value["width"], 3840);
-        assert_eq!(value["refresh"], 120);
+        assert_eq!(value["refresh"], 119.88);
         assert_eq!(value["virtual"], false);
         assert!(value.get("scale").is_none());
         // Without a mode the display is still listed, with no place.

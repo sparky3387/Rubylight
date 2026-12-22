@@ -68,6 +68,7 @@ public class GameExternalPresentationOverlayTest {
         game.renderView = game.externalPresentation.videoView();
         game.overlayCorner = OverlayPlacement.Corner.TOP_RIGHT;
         game.overlays.bindPerformanceOverlay();
+        game.performanceOverlayScroll.setVisibility(android.view.View.VISIBLE);
         return game;
     }
 

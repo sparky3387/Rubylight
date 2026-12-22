@@ -74,23 +74,41 @@ unsafe impl Send for ProbeWork {}
 impl ProbeWork {
     fn run(self) -> ProbeResult {
         match self {
-            Self::ColorAndBase { color, base, device } => {
+            Self::ColorAndBase {
+                color,
+                base,
+                device,
+            } => {
                 // One budget for both checks: a V4L2 M2M decoder that never answers costs a start
                 // at most this much, however many fixtures the two checks decode (issue 77).
                 let mut budget = stream::color_probe::ProbeBudget::default();
                 let color = color.map(|(key, wanted)| {
-                    let found = stream::color_probe::probe(key.0, wanted, |ten_bit| {
-                        stream::color_probe::planes_drawable_device(device, ten_bit)
-                    }, &mut budget);
+                    let found = stream::color_probe::probe(
+                        key.0,
+                        wanted,
+                        |ten_bit| stream::color_probe::planes_drawable_device(device, ten_bit),
+                        &mut budget,
+                    );
                     (key, found)
                 });
-                let base = base.map(|(key, wanted)| (key, stream::color_probe::probe_base(key.0, wanted, &mut budget)));
+                let base = base.map(|(key, wanted)| {
+                    (
+                        key,
+                        stream::color_probe::probe_base(key.0, wanted, key.2, &mut budget),
+                    )
+                });
                 ProbeResult::ColorAndBase { color, base }
             }
-            Self::Packed { hardware } => ProbeResult::Packed(stream::packed444::decode_all(hardware)),
-            Self::DockVrrRecovery { enabled, vrr_active, cancel } => ProbeResult::DockVrrRecovery(
-                stream::steamos_vrr::gr10_recovery::run_live(enabled, vrr_active, &cancel),
-            ),
+            Self::Packed { hardware } => {
+                ProbeResult::Packed(stream::packed444::decode_all(hardware))
+            }
+            Self::DockVrrRecovery {
+                enabled,
+                vrr_active,
+                cancel,
+            } => ProbeResult::DockVrrRecovery(stream::steamos_vrr::gr10_recovery::run_live(
+                enabled, vrr_active, &cancel,
+            )),
         }
     }
 
@@ -147,7 +165,13 @@ pub(crate) struct LaunchProbe {
 impl LaunchProbe {
     /// Starts `work` on a worker with a reference on `device`, which must be the renderer's device
     /// just read on the main thread.
-    pub(crate) fn start(work: ProbeWork, device: media::DeviceRef, launch: (u64, i32, bool, LaunchKind), app_name: String, hardware: Hardware) -> Self {
+    pub(crate) fn start(
+        work: ProbeWork,
+        device: media::DeviceRef,
+        launch: (u64, i32, bool, LaunchKind),
+        app_name: String,
+        hardware: Hardware,
+    ) -> Self {
         let stage = work.stage();
         let timeout = work.timeout();
         let cancel = work.cancel_handle();
@@ -161,7 +185,18 @@ impl LaunchProbe {
             })
             .inspect_err(|e| eprintln!("nightjar: the decoder check thread cannot start: {e}"))
             .ok();
-        Self { launch, app_name, hardware, result, worker, device, started: Instant::now(), stage, timeout, cancel }
+        Self {
+            launch,
+            app_name,
+            hardware,
+            result,
+            worker,
+            device,
+            started: Instant::now(),
+            stage,
+            timeout,
+            cancel,
+        }
     }
 
     pub(crate) fn is_dock_vrr(&self) -> bool {
@@ -201,7 +236,11 @@ impl LaunchProbe {
         match self.result.try_recv() {
             Ok(result) => ProbeStep::Done(result),
             Err(std::sync::mpsc::TryRecvError::Empty) => {
-                if probe_overdue_after(self.started, Instant::now(), self.timeout) { ProbeStep::Overdue } else { ProbeStep::Waiting }
+                if probe_overdue_after(self.started, Instant::now(), self.timeout) {
+                    ProbeStep::Overdue
+                } else {
+                    ProbeStep::Waiting
+                }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => ProbeStep::Failed,
         }
@@ -209,16 +248,22 @@ impl LaunchProbe {
 
     /// Whether the worker has ended (its result may still be waiting to be read).
     pub(crate) fn ended(&mut self) -> bool {
-        self.worker.as_ref().is_none_or(|worker| worker.is_finished())
+        self.worker
+            .as_ref()
+            .is_none_or(|worker| worker.is_finished())
     }
 
     /// Waits for the worker until `deadline`: true once it ended. The result is not wanted: a
     /// check the launcher let go of does not draw anything.
     pub(crate) fn finish_until(mut self, deadline: Instant) -> bool {
         drop(self.result);
-        let Some(worker) = self.worker.take() else { return true };
+        let Some(worker) = self.worker.take() else {
+            return true;
+        };
         while !worker.is_finished() {
-            if Instant::now() >= deadline { return false; }
+            if Instant::now() >= deadline {
+                return false;
+            }
             std::thread::sleep(Duration::from_millis(2));
         }
         if worker.join().is_err() {
@@ -235,14 +280,19 @@ mod tests {
     #[test]
     fn a_check_stops_being_waited_for_at_its_deadline() {
         let started = Instant::now();
-        assert!(!probe_overdue(started, started + PROBE_TIMEOUT - Duration::from_millis(1)));
+        assert!(!probe_overdue(
+            started,
+            started + PROBE_TIMEOUT - Duration::from_millis(1)
+        ));
         assert!(probe_overdue(started, started + PROBE_TIMEOUT));
     }
 
     #[test]
     fn a_check_that_answered_before_the_deadline_is_read() {
         let (sender, result) = channel();
-        let worker = std::thread::spawn(move || { let _ = sender.send(ProbeResult::Packed(Ok(Vec::new()))); });
+        let worker = std::thread::spawn(move || {
+            let _ = sender.send(ProbeResult::Packed(Ok(Vec::new())));
+        });
         let mut probe = LaunchProbe {
             launch: (1, 9, false, LaunchKind::Stream),
             app_name: "Zelda".into(),
@@ -255,15 +305,21 @@ mod tests {
             timeout: PROBE_TIMEOUT,
             cancel: None,
         };
-        while !probe.ended() { std::thread::sleep(Duration::from_millis(1)); }
-        assert!(matches!(probe.poll(), ProbeStep::Done(ProbeResult::Packed(Ok(decoded))) if decoded.is_empty()),
-            "the answer is read although the deadline has passed");
+        while !probe.ended() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            matches!(probe.poll(), ProbeStep::Done(ProbeResult::Packed(Ok(decoded))) if decoded.is_empty()),
+            "the answer is read although the deadline has passed"
+        );
     }
 
     #[test]
     fn a_stuck_check_is_abandoned_at_the_deadline() {
         let (_release, held) = channel::<()>();
-        let worker = std::thread::spawn(move || { let _ = held.recv(); });
+        let worker = std::thread::spawn(move || {
+            let _ = held.recv();
+        });
         let probe = LaunchProbe {
             launch: (1, 9, false, LaunchKind::Stream),
             app_name: "Zelda".into(),
@@ -277,7 +333,10 @@ mod tests {
             cancel: None,
         };
         let started = Instant::now();
-        assert!(!probe.finish_until(started + Duration::from_millis(50)), "the wait is bounded");
+        assert!(
+            !probe.finish_until(started + Duration::from_millis(50)),
+            "the wait is bounded"
+        );
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 

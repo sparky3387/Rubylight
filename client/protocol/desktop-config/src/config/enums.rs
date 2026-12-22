@@ -180,22 +180,25 @@ pub enum DecoderPreference {
     Software,
 }
 
-/// Where PyroWave frames are reconstructed: on the CPU with the Rust decoder, or on the GPU
-/// by the PyroWave library's Vulkan decoder (docs/pyrowave-decode.md). `Gpu` never falls back
-/// to the CPU: when the library or the adapter cannot do it, PyroWave is not offered and the
-/// reason is shown. The default is `Gpu` on Windows and Linux (the ABBAs in docs/pyrowave-decode.md:
-/// lower `receive_to_present_ms` at p50 and p95 and no lower fps on every leg) and `Cpu` on macOS.
-/// There `Gpu` decodes through the bundled KosmicKrisp Vulkan driver on Apple silicon with macOS 26
-/// or later and falls back to `Cpu` with a notice elsewhere (`pyrowave_mode::mac_choice`); it stays
-/// a choice until a Mac measures it. A Linux client
+/// PyroWave defaults to `Cpu` on macOS. On Apple silicon, choosing `Gpu` uses the SDK's
+/// native Metal decoder in release builds. If the GPU is unavailable, the stream falls
+/// back to `Cpu` with a notice (`pyrowave_mode::mac_choice`).
+/// On Windows and Linux, `Gpu` uses Vulkan and is the default (the ABBAs in docs/pyrowave-decode.md:
+/// lower `receive_to_present_ms` at p50 and p95 and no lower fps on every leg). A Linux client
 /// without `libpyrowave-shared.so` (a source build; `package-linux.sh -s` ships it) fails the probe
 /// like a Windows one without the DLL: PyroWave is not offered, with the reason and the way out
 /// (switch to `Cpu`); every other codec works.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PyroWaveDecoder {
-    #[cfg_attr(any(target_os = "macos", target_os = "ios"), default)]
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "ios", target_os = "tvos"),
+        default
+    )]
     Cpu,
-    #[cfg_attr(not(any(target_os = "macos", target_os = "ios")), default)]
+    #[cfg_attr(
+        not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+        default
+    )]
     Gpu,
 }
 
@@ -311,7 +314,12 @@ pub enum FramePacing {
 }
 
 impl FramePacing {
-    pub const ALL: [Self; 4] = [Self::Latency, Self::Balanced, Self::CapFps, Self::Smoothness];
+    pub const ALL: [Self; 4] = [
+        Self::Latency,
+        Self::Balanced,
+        Self::CapFps,
+        Self::Smoothness,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -513,7 +521,12 @@ pub enum OverlayCorner {
 }
 
 impl OverlayCorner {
-    pub const ALL: [Self; 4] = [Self::TopLeft, Self::TopRight, Self::BottomLeft, Self::BottomRight];
+    pub const ALL: [Self; 4] = [
+        Self::TopLeft,
+        Self::TopRight,
+        Self::BottomLeft,
+        Self::BottomRight,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -738,7 +751,8 @@ pub enum ErrorCorrection {
 
 impl ErrorCorrection {
     /// The fixed shares the settings offer; a hand-edited file may hold any 0-255.
-    pub const PERCENTAGES: [u8; 4] = nightjar_policy::settings_catalog_gen::ERROR_CORRECTION_PERCENTAGES;
+    pub const PERCENTAGES: [u8; 4] =
+        nightjar_policy::settings_catalog_gen::ERROR_CORRECTION_PERCENTAGES;
 }
 
 impl From<ErrorCorrection> for rubylight_protocol::fec_report::FecChoice {
@@ -751,6 +765,28 @@ impl From<ErrorCorrection> for rubylight_protocol::fec_report::FecChoice {
     }
 }
 
+/// How workstation keyboard shortcuts are routed between this device and the remote PC.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkShortcutMode {
+    Local,
+    Remote,
+    #[default]
+    Smart,
+}
+
+impl WorkShortcutMode {
+    pub const ALL: [Self; 3] = [Self::Smart, Self::Local, Self::Remote];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => labels::WORK_SHORTCUT_LOCAL,
+            Self::Remote => labels::WORK_SHORTCUT_REMOTE,
+            Self::Smart => labels::WORK_SHORTCUT_SMART,
+        }
+    }
+}
+
 #[cfg(test)]
 mod mouse_mode_tests {
     use super::MouseMode;
@@ -759,10 +795,17 @@ mod mouse_mode_tests {
     /// so it does not cost the setting.
     #[test]
     fn mouse_modes_keep_their_names_and_a_newer_value_reads_as_automatic() {
-        for (mode, name) in [(MouseMode::Capture, "\"Capture\""), (MouseMode::Absolute, "\"Absolute\""), (MouseMode::Automatic, "\"Automatic\"")] {
+        for (mode, name) in [
+            (MouseMode::Capture, "\"Capture\""),
+            (MouseMode::Absolute, "\"Absolute\""),
+            (MouseMode::Automatic, "\"Automatic\""),
+        ] {
             assert_eq!(serde_json::to_string(&mode).unwrap(), name);
             assert_eq!(serde_json::from_str::<MouseMode>(name).unwrap(), mode);
         }
-        assert_eq!(serde_json::from_str::<MouseMode>("\"Touchpad\"").unwrap(), MouseMode::Automatic);
+        assert_eq!(
+            serde_json::from_str::<MouseMode>("\"Touchpad\"").unwrap(),
+            MouseMode::Automatic
+        );
     }
 }

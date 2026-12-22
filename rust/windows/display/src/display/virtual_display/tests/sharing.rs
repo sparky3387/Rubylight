@@ -332,6 +332,90 @@ fn a_stream_that_asks_for_more_than_its_launch_raises_a_shared_display_too() {
 }
 
 #[test]
+fn exclusive_retime_applies_downward_fractional_refinement_and_waits_for_ntsc_mode() {
+    for (initial, refined) in [
+        ((3840, 2160, 60_000), 59_940),
+        ((3840, 2160, 120_000), 119_880),
+        ((3840, 2160, 240_000), 239_760),
+        ((1920, 1080, 48_000), 47_952),
+        ((1920, 1080, 30_000), 29_970),
+    ] {
+        let mut fake = Fake::new(initial);
+        fake.lists_after = Some(3);
+        fake.log.borrow_mut().clear();
+        assert_eq!(
+            crate::display::virtual_display::retime(&mut fake, refined),
+            Some(refined),
+            "initial {initial:?} -> refined {refined}"
+        );
+        // Must wait until Windows lists the truncated NTSC whole-Hz label (59/119/239/47/29),
+        // NOT short-circuit on the already-listed integer 60/120/240/48/30.
+        assert_eq!(fake.looks.get(), 3);
+        assert_eq!(fake.mode, (initial.0, initial.1, refined));
+        assert_eq!(fake.shown.get(), (initial.0, initial.1, refined));
+        // Higher integer rate was pruned from `offered` to mirror driver `union_history`.
+        assert!(!fake.offered.contains(&initial));
+        assert!(fake.offered.contains(&(initial.0, initial.1, refined)));
+        // Returning from fractional back to integer re-offers and switches cleanly.
+        fake.lists_after = Some(2);
+        assert_eq!(
+            crate::display::virtual_display::retime(&mut fake, initial.2),
+            Some(initial.2)
+        );
+        assert_eq!(fake.mode, initial);
+        assert_eq!(fake.shown.get(), initial);
+    }
+}
+
+#[test]
+fn refused_fractional_retime_reoffers_and_restores_previous_integer_mode() {
+    let initial = (3840, 2160, 120_000);
+    let mut fake = Fake::new(initial);
+    fake.refuses.push(119_880);
+    fake.log.borrow_mut().clear();
+    assert_eq!(
+        crate::display::virtual_display::retime(&mut fake, 119_880),
+        None
+    );
+    assert_eq!(fake.mode, initial);
+    assert_eq!(fake.shown.get(), initial);
+    assert!(fake.offered.contains(&initial));
+    assert_eq!(
+        *fake.log.borrow(),
+        [
+            "offer 119880",
+            "stream request",
+            "offer 120000",
+            "stream retime refused"
+        ]
+    );
+
+    // Driver refusal rolls back immediately without stalling on wait_listed.
+    let mut refused = Fake::new(initial);
+    refused.driver_refuses = true;
+    refused.log.borrow_mut().clear();
+    let started = Instant::now();
+    assert_eq!(
+        crate::display::virtual_display::retime(&mut refused, 119_880),
+        None
+    );
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert_eq!(refused.mode, initial);
+    assert_eq!(refused.shown.get(), initial);
+    assert!(refused.offered.contains(&initial));
+
+    // Monotonic raise_lease still refuses to lower a shared display for fractional rates.
+    let mut displays = crate::display::virtual_display::Leases::new();
+    let first = stream(&mut displays, initial, Some(Fake::new(initial))).unwrap();
+    let _second = stream(&mut displays, initial, None).unwrap();
+    assert_eq!(
+        crate::display::virtual_display::raise_lease(&first, 119_880),
+        Some(120_000)
+    );
+    assert_eq!(first.lock().unwrap().shown.get(), initial);
+}
+
+#[test]
 fn a_display_switched_on_under_a_new_name_is_a_new_generation() {
     let (mut name, mut generation) = (String::from(r"\\.\DISPLAY3"), 4);
     // The same name: the paused stream's guard keeps its target.
@@ -570,14 +654,27 @@ fn the_console_names_why_setup_did_not_install_the_driver() {
     use windows::Win32::Foundation::ERROR_NO_MORE_ITEMS;
     let missing = anyhow::Error::new(windows::core::Error::from(ERROR_NO_MORE_ITEMS.to_hresult()));
     let refused = "Smart App Control is on, and it refuses a display driver signed on this PC, so streams use a physical display.";
+    // On a supported build the recorded refusal is what the console shows.
     assert_eq!(
-        crate::display::virtual_display::problem_text(&missing, Some(refused.into())),
+        crate::display::virtual_display::problem_text_for(
+            &missing,
+            Some(refused.into()),
+            Some(22631)
+        ),
         refused
     );
+    // Below build 22631 the OS gate outranks the recorded refusal, on the CI
+    // runner's Windows version as much as anywhere.
+    let old = crate::display::virtual_display::problem_text_for(
+        &missing,
+        Some(refused.into()),
+        Some(20348),
+    );
+    assert!(old.contains("22631") && old.contains("20348"), "{old}");
     // Nothing recorded, or an empty value: the error explains it.
     for recorded in [None, Some(" ".into())] {
         assert!(
-            crate::display::virtual_display::problem_text(&missing, recorded)
+            crate::display::virtual_display::problem_text_for(&missing, recorded, Some(22631))
                 .starts_with("Rubylight's display driver is not installed")
         );
     }

@@ -312,11 +312,6 @@ final class SubmitHandoff<U> {
         return drops.get();
     }
 
-    /** Units handed to the worker so far. */
-    long handedUnits() {
-        return handed.get();
-    }
-
     /**
      * Whether frames were dropped here since the last call and not yet answered by a key frame
      * unit's own gap: the gap before that key frame is the decoder's, not the network's.

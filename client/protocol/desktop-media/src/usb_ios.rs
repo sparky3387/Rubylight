@@ -97,7 +97,7 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn new(forwarder: Forwarder, _auto: Vec<String>) -> Self {
+    pub fn new(forwarder: Forwarder, _auto: Vec<String>, _ignored: Vec<String>) -> Self {
         Self {
             forwarder: Arc::new(forwarder),
             error: None,
@@ -136,6 +136,7 @@ impl Panel {
 
     pub fn attach_busid(&mut self, _busid: &str) {}
     pub fn set_auto_busid(&mut self, _busid: &str, _on: bool) {}
+    pub fn set_ignored_busid(&mut self, _busid: &str, _on: bool) {}
     pub fn attach_usbipd_busid(&mut self, _busid: &str) {}
     pub fn attach(&mut self, _local: &Local) {}
 
@@ -143,9 +144,18 @@ impl Panel {
         false
     }
 
+    pub fn is_ignored(&self, _local: &Local) -> bool {
+        false
+    }
+
     pub fn set_auto(&mut self, _local: &Local, _on: bool) {}
+    pub fn set_ignored(&mut self, _local: &Local, _on: bool) {}
 
     pub fn take_auto_change(&mut self) -> Option<Vec<String>> {
+        None
+    }
+
+    pub fn take_ignored_change(&mut self) -> Option<Vec<String>> {
         None
     }
 
@@ -154,6 +164,12 @@ impl Panel {
     }
 
     pub fn give_back_usbipd(&mut self) {}
+
+    pub fn helper_installed(&self) -> (bool, bool) {
+        (false, false)
+    }
+
+    pub fn remove_helper(&mut self) {}
 
     pub fn detach(&mut self, _request_id: u32) {}
 

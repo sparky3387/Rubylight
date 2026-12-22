@@ -518,6 +518,30 @@ fn wgc_startup_failure_uses_the_same_fallback_as_recovery() {
     let detail = format!("{error:#}");
     assert!(detail.contains("0x80070424"));
     assert!(detail.contains("DuplicateOutput: access denied"));
+
+    // When AMD Direct falls back through WGC to Desktop Duplication, the warning
+    // must keep naming Desktop Duplication rather than overwriting it with WGC.
+    let warnings = RecordedWarnings::default();
+    let mut tried = Vec::new();
+    open_stream_capture("amd", &warnings, |kind| {
+        tried.push(kind.to_owned());
+        match kind {
+            "amd" => bail!("AMF capture missing"),
+            "wgc" => bail!("WGC unavailable"),
+            "ddx" => Ok(()),
+            other => bail!("unexpected {other}"),
+        }
+    })
+    .unwrap();
+    assert_eq!(tried, ["amd", "wgc", "ddx"]);
+    let warning = &warnings.snapshot()[0];
+    assert_eq!(warning.code, "capture_backend");
+    assert!(warning.message.contains("Desktop Duplication"));
+    assert!(
+        !warning
+            .message
+            .contains("Capturing with Windows Graphics Capture")
+    );
 }
 
 #[test]

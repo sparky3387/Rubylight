@@ -10,6 +10,8 @@ use std::{
 };
 
 pub(super) const PLUGIN_FILES: [&str; 2] = ["extension.yaml", "SunshinePlaynite.psm1"];
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+const MAX_PLUGIN_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// The plugin shipped with this installation.
 pub fn packaged_plugin(h: &Shared) -> PathBuf {
@@ -21,8 +23,24 @@ pub fn packaged_plugin(h: &Shared) -> PathBuf {
         .join("playnite")
         .join("SunshinePlaynite")
 }
+/// Reads `extension.yaml` from a user-controlled Playnite extensions directory using the
+/// signed-in user's token (never SYSTEM), rejecting UNC paths, reparse points, and
+/// oversized files.
 pub(super) fn version(folder: &Path) -> Option<String> {
-    playnite::plugin_version(&std::fs::read_to_string(folder.join("extension.yaml")).ok()?)
+    let bytes = butterpollo_win_io::steam::read_user_artwork(
+        &folder.join("extension.yaml"),
+        MAX_MANIFEST_BYTES,
+    )?;
+    playnite::plugin_version(std::str::from_utf8(&bytes).ok()?)
+}
+/// Reads `extension.yaml` from the host's own packaged installation folder (Program Files).
+pub(super) fn packaged_version(folder: &Path) -> Option<String> {
+    let file = folder.join("extension.yaml");
+    let meta = std::fs::metadata(&file).ok()?;
+    if !meta.is_file() || meta.len() > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    playnite::plugin_version(&std::fs::read_to_string(&file).ok()?)
 }
 pub(super) fn installed_plugin() -> Option<PathBuf> {
     butterpollo_win_io::playnite::extensions_dir().map(|dir| dir.join("SunshinePlaynite"))
@@ -34,8 +52,17 @@ pub(super) fn needs_update(packaged: &str, target: &Path) -> bool {
         None => true,
     }
 }
+/// Checks that every required plugin file exists as a regular local file under the user's
+/// token (no reparse points, no UNC paths, bounded size) and carries a readable version.
 pub(super) fn plugin_present(folder: &Path) -> bool {
-    PLUGIN_FILES.iter().all(|file| folder.join(file).is_file()) && version(folder).is_some()
+    PLUGIN_FILES.iter().all(|file| {
+        butterpollo_win_io::steam::stat_user_artwork(&folder.join(file), MAX_PLUGIN_FILE_BYTES)
+            .is_some()
+    }) && version(folder).is_some()
+}
+fn packaged_plugin_present(folder: &Path) -> bool {
+    PLUGIN_FILES.iter().all(|file| folder.join(file).is_file())
+        && packaged_version(folder).is_some()
 }
 /// Copy the packaged plugin into Playnite's extensions. Playnite loads it
 /// when it next starts.
@@ -47,7 +74,7 @@ pub fn install_plugin(h: &Shared) -> Result<PathBuf> {
 }
 fn copy_plugin_as_user(source: &Path, target: &Path) -> Result<()> {
     // Reading the packaged copy is safe here and keeps this error readable.
-    if !plugin_present(source) {
+    if !packaged_plugin_present(source) {
         bail!(
             "the packaged Playnite plugin is missing or incomplete at {}",
             source.display()
@@ -101,7 +128,7 @@ pub fn install_worker(source: &Path, target: &Path) -> Result<()> {
         !butterpollo_win_io::process::is_system(),
         "the Playnite plugin installer must run as the signed-in user"
     );
-    if !plugin_present(source) {
+    if !packaged_plugin_present(source) {
         bail!(
             "the packaged Playnite plugin is missing or incomplete at {}",
             source.display()
@@ -139,7 +166,7 @@ pub(super) fn update_plugin(h: &Shared) -> bool {
     let source = packaged_plugin(h);
     let present = plugin_present(&target);
     let installed = version(&target);
-    let packaged = version(&source);
+    let packaged = packaged_version(&source);
     let running = butterpollo_win_io::playnite::running().is_some();
     tracing::debug!(folder = %target.display(), ?installed, ?packaged, present, running, "Playnite plugin check");
     let Some(packaged) = packaged else {
@@ -165,9 +192,9 @@ pub(super) fn update_plugin(h: &Shared) -> bool {
 }
 
 pub fn uninstall_plugin() -> Result<()> {
-    if let Some(target) = installed_plugin()
-        && target.is_dir()
-    {
+    // Always delegate folder check & deletion to the user-token helper (`uninstall_worker`
+    // ignores `NotFound`), avoiding unimpersonated SYSTEM filesystem probes on user paths.
+    if let Some(target) = installed_plugin() {
         run_as_user("--playnite-uninstall", &[std::path::absolute(&target)?])
             .with_context(|| format!("removing the Playnite plugin from {}", target.display()))?;
     }

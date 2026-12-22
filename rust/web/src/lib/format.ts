@@ -63,8 +63,13 @@ export function marked<T>(task: () => T): T {
   }
 }
 
-/** Poll `task` every `interval` ms while the page is visible; returns a stop function. */
-export function poll(task: () => Promise<unknown> | void, interval: number): () => void {
+/**
+ * Poll `task` every `interval` ms while the page is visible; returns a stop function.
+ * A task that throws is reported to `onError` when given, so the page can show a
+ * "couldn't refresh" state instead of silently keeping stale data; without it the
+ * error is swallowed as before (most tasks carry their own error state).
+ */
+export function poll(task: () => Promise<unknown> | void, interval: number, onError?: (error: unknown) => void): () => void {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let stopped = false;
   const run = async () => {
@@ -72,8 +77,13 @@ export function poll(task: () => Promise<unknown> | void, interval: number): () 
     if (document.visibilityState === 'visible') {
       try {
         await marked(task);
-      } catch {
-        // The page shows its own error state.
+      } catch (error) {
+        // The page shows its own error state; onError lets it say so out loud.
+        try {
+          onError?.(error);
+        } catch {
+          // A broken error handler must not stop the poll.
+        }
       }
     }
     if (!stopped) timer = setTimeout(run, interval);

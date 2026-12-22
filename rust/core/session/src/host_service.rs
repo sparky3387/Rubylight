@@ -7,6 +7,8 @@
 //! The service executable itself names nobody: for an own-process service
 //! Windows ignores the name given to its dispatcher and control handler, and
 //! rust/service stays byte for byte the same (rust/release/service_inputs.py).
+//!
+//! `rust/setup/src/main.rs` compiles this file standalone via `#[path]`: keep it `std`-only.
 
 use std::path::{Path, PathBuf};
 

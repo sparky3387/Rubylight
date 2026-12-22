@@ -37,15 +37,15 @@ pub fn baseline_nodes() -> Result<Vec<butterpollo_media_policy::topology::Node>>
 pub fn apply_layout(nodes: &[butterpollo_media_policy::topology::Node]) -> Result<()> {
     use butterpollo_media_policy::topology::Kind;
     let mut topology = Topology::query()?;
-    let current = topology.nodes()?;
-    let monitors = topology.monitors();
+    let monitors = topology.basic_monitors();
+    let current = topology.nodes_of_monitors(&monitors)?;
     let mut moved = Vec::new();
+    let mut prior_entries = Vec::new();
     let mut changes = crate::lock_unpoisoned(&POSITIONS);
     for node in nodes.iter().filter(|n| n.kind == Kind::Physical) {
         if let Some(old) = current.iter().find(|old| old.device_id == node.device_id) {
-            let before = changes
-                .get(&node.device_id)
-                .map_or(old.desired_position, |(before, _)| *before);
+            let prior = changes.get(&node.device_id).copied();
+            let before = prior.map_or(old.desired_position, |(before, _)| before);
             if before != node.desired_position {
                 let output = monitors
                     .iter()
@@ -60,6 +60,7 @@ pub fn apply_layout(nodes: &[butterpollo_media_policy::topology::Node]) -> Resul
                     node.desired_position,
                 )?;
                 changes.insert(node.device_id.clone(), (before, node.desired_position));
+                prior_entries.push((node.device_id.clone(), output.clone(), prior));
                 moved.push((
                     node.device_id.clone(),
                     output,
@@ -69,12 +70,26 @@ pub fn apply_layout(nodes: &[butterpollo_media_policy::topology::Node]) -> Resul
             }
         }
     }
-    topology.set_positions(
+    if let Err(error) = topology.set_positions(
         &nodes
             .iter()
             .map(|n| (n.device_id.clone(), n.desired_position))
             .collect(),
-    )?;
+    ) {
+        for (id, output, prior) in prior_entries {
+            match prior {
+                Some((orig, prev_applied)) => {
+                    changes.insert(id.clone(), (orig, prev_applied));
+                    let _ = crate::display_recovery::position(&id, &output, orig, prev_applied);
+                }
+                None => {
+                    changes.remove(&id);
+                    let _ = crate::display_recovery::release_position(&id);
+                }
+            }
+        }
+        return Err(error);
+    }
     // Re-read Windows' actual landed positions so snapped coordinates still match on restore.
     if !moved.is_empty()
         && let Ok(after) = Topology::query().and_then(|t| t.nodes())
@@ -83,12 +98,10 @@ pub fn apply_layout(nodes: &[butterpollo_media_policy::topology::Node]) -> Resul
             if let Some(actual) = after.iter().find(|n| n.device_id == id)
                 && actual.desired_position != requested
             {
-                let _ = crate::display_recovery::position(
-                    &id,
-                    &output,
-                    before,
-                    actual.desired_position,
-                );
+                // Like the first write above: a journal that could not record
+                // the snapped position is an error the caller sees (and can
+                // retry), not a correction silently kept only in memory.
+                crate::display_recovery::position(&id, &output, before, actual.desired_position)?;
                 changes.insert(id, (before, actual.desired_position));
             }
         }
@@ -114,10 +127,15 @@ pub fn restore_positions() -> Result<()> {
     if !positions.is_empty() {
         topology.set_positions(&positions)?;
     }
-    for id in changes.keys() {
+    let present_ids: Vec<String> = changes
+        .keys()
+        .filter(|id| nodes.iter().any(|n| &n.device_id == *id))
+        .cloned()
+        .collect();
+    for id in &present_ids {
         crate::display_recovery::release_position(id)?;
+        changes.remove(id);
     }
-    changes.clear();
     Ok(())
 }
 // Every stream holds a settings lease, including streams that inherit an existing
@@ -128,6 +146,8 @@ struct Settings {
     users: usize,
     /// (previous, applied).
     mode: Option<(Timing, Timing)>,
+    /// Whether `mode`'s applied value was recorded before `set_mode_rate` finished.
+    mode_requested: bool,
     color: Option<(Monitor, bool, bool)>,
     /// A physical display's `DISPLAYCONFIG_ROTATION`, (previous, applied).
     rotation: Option<(u32, u32)>,
@@ -350,12 +370,14 @@ fn restore_settings(
     }
     restored
 }
-/// Set the previous mode back if the display still has the one applied.
+/// Set the previous mode back if the display still has the one applied (or
+/// partially landed from an interrupted `mode_rate_requested` transition).
 fn restore_mode_rate_with(
     current_monitors: &[Monitor],
     identity: &str,
     previous: Timing,
     applied: Timing,
+    requested: bool,
 ) -> Result<()> {
     let monitor = current_monitors
         .iter()
@@ -363,10 +385,9 @@ fn restore_mode_rate_with(
         .context("display is unavailable for its mode")?;
     let current = mode(&monitor.display_name)?;
     let refresh = Topology::query()?.refresh(identity)?;
-    if (current.dmPelsWidth, current.dmPelsHeight) == (applied.0, applied.1)
-        && refresh.0 == applied.2
-    {
-        Topology::set_mode_rate(
+    let now = (current.dmPelsWidth, current.dmPelsHeight, refresh.0);
+    if crate::display_recovery::restore_mode_needed(requested, now, applied, previous) {
+        Topology::set_mode_rate_exact(
             identity,
             previous.0,
             previous.1,

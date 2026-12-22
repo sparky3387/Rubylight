@@ -30,8 +30,14 @@ static const float3x3 directTo709 = { 1.660496, -0.587656, -0.072840, -0.124547,
 float3 directSrgb(float3 v) {
     return lerp(pow(abs(v), 1.0 / 2.4) * 1.055 - 0.055, v * 12.92, float3(v <= 0.0031308));
 }
+// A 4x4 ordered dither in (0, 1), matching pyrowave.hlsl's `orderedDither`.
+static const float directBayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+float directOrderedDither(float2 position) {
+    uint2 p = uint2(position) & 3;
+    return (directBayer[p.y * 4 + p.x] + 0.5) / 16.0;
+}
 // `fade` is Frame Warp's edge fill (`directAt`), 1 inside the picture.
-float4 directFinish(float3 rgb, float fade) {
+float4 directFinish(float3 rgb, float fade, float2 position) {
     if (tonemap2 > 0) {
         float3 v = mul(directTo2020, rgb);
         float vmax = max(v.r, max(v.g, v.b));
@@ -40,7 +46,11 @@ float4 directFinish(float3 rgb, float fade) {
     }
     rgb *= outputScale;
     if ((directFlags & 1) != 0) rgb = saturate(directSrgb(rgb));
-    return float4(rgb * fade, 1);
+    rgb *= fade;
+    if ((directFlags & 1) != 0 && (flags & (16 | 64)) != 0) {
+        rgb = saturate(rgb + (directOrderedDither(position) - 0.5) / 255.0);
+    }
+    return float4(rgb, 1);
 }
 // Where the target pixel is in the picture under Frame Warp (`frameWarp`, in the picture's
 // pixels): its centre, kept inside the picture's texels, and in `fade` how bright it is drawn.
@@ -67,7 +77,7 @@ float4 planesDirect(float4 position : SV_Position) : SV_Target {
     samples.y = planeCb.SampleLevel(sampleLinear, uv, 0);
     samples.z = planeCr.SampleLevel(sampleLinear, uv, 0);
     if ((flags & 64) != 0) samples *= 65535.0 / 1023.0;
-    return directFinish(linearRgb(samples - 0.5), fade);
+    return directFinish(linearRgb(samples - 0.5), fade, position.xy);
 }
 // The copy of a 4:4:4 decoder picture (surface444.hlsl's `surface`, t4).
 float4 surfaceDirect(float4 position : SV_Position) : SV_Target {
@@ -75,14 +85,14 @@ float4 surfaceDirect(float4 position : SV_Position) : SV_Target {
     surface.GetDimensions(size.x, size.y);
     float fade;
     float4 texel = surface.SampleLevel(sampleLinear, directAt(position.xy, fade) / float2(size), 0);
-    return directFinish(linearRgb(directSurfaceSamples(texel) - 0.5), fade);
+    return directFinish(linearRgb(directSurfaceSamples(texel) - 0.5), fade, position.xy);
 }
 float4 surfaceArrayDirect(float4 position : SV_Position) : SV_Target {
     uint3 size;
     surfaceArray.GetDimensions(size.x, size.y, size.z);
     float fade;
     float4 texel = surfaceArray.SampleLevel(sampleLinear, float3(directAt(position.xy, fade) / float2(size.xy), 0), 0);
-    return directFinish(linearRgb(directSurfaceSamples(texel) - 0.5), fade);
+    return directFinish(linearRgb(directSurfaceSamples(texel) - 0.5), fade, position.xy);
 }
 // The in-place surface converted into the RGBA64F texture, for what reads the texture.
 float4 surfaceArray444(float4 position : SV_Position) : SV_Target {

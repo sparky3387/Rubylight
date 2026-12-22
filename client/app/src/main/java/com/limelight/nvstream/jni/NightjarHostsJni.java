@@ -93,13 +93,14 @@ public final class NightjarHostsJni {
     public static native boolean hostManagerInviteClaimsKnownPc(
             long handle, String uuid, byte[] linkFpSha256);
     public static native void hostManagerRemoveComputer(long handle, String uuid);
-    public static native void hostManagerPinAddress(
+    public static native boolean hostManagerPinAddress(
             long handle, String uuid, String address, int port);
     public static native void hostManagerForgetCertificate(long handle, String uuid);
-    public static native void hostManagerSetServerCertificate(
-            long handle, String uuid, byte[] certDer);
+    public static native boolean hostManagerSavePairing(
+            long handle, String selectionJson, byte[] certDer);
     public static native void hostManagerRenameComputer(long handle, String uuid, String alias);
     public static native void hostManagerResetNetworkState(long handle, boolean available, long atMs);
+    public static native void hostManagerPollNow(long handle, String uuid);
     public static native void hostManagerInvalidateState(long handle, String uuid);
     public static native void hostManagerSetVpnActive(long handle, boolean active);
     public static native void hostManagerSetRemoteEndpoint(
@@ -119,6 +120,7 @@ public final class NightjarHostsJni {
     public static native String hostFlowPair(
             long httpHandle,
             long managerHandle,
+            String selectionJson,
             int pairingType,
             String pin,
             String passphrase,
@@ -149,10 +151,10 @@ public final class NightjarHostsJni {
             long wallStartMs,
             long monoNowMs,
             long wallNowMs);
-    public static native String hostFlowPcPowerOffer(FlowTransport transport, boolean isRestart);
+    public static native String hostFlowPcPowerOffer(FlowTransport transport, int actionCode);
     public static native void hostFlowPcPowerSpend(
             FlowTransport transport,
-            boolean isRestart,
+            int actionCode,
             String token,
             long monoStartMs,
             long wallStartMs,

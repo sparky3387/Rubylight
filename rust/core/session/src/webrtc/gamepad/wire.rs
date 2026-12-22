@@ -1,10 +1,13 @@
 //! WebRTC gamepad wire protocol types, message parsing, and Moonlight button/axis mapping.
-use std::time::Duration;
+use std::{fmt, time::Duration};
 
-use serde::Deserialize;
-use serde_json::{Value, json};
+use serde::{
+    Deserialize, Deserializer,
+    de::{self, IgnoredAny, MapAccess, Visitor},
+};
+use serde_json::json;
 
-use super::super::input::{MessageError, check_envelope};
+use super::super::input::{MessageError, RawKind, VersionField, deserialize_kind};
 use butterpollo_input_policy::input::Input;
 
 /// `v` values accepted on gamepad messages. The TV sends 2 and also accepts 1.
@@ -148,44 +151,331 @@ pub enum GamepadMessage {
     State(State),
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Disconnect {
-    controller_id: u32,
+#[derive(Clone, Copy)]
+enum GamepadKind {
+    Connected,
+    Disconnected,
+    State,
 }
 
-const TYPES: [&str; 3] = ["gamepad-connected", "gamepad-disconnected", "gamepad-state"];
+impl GamepadKind {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "gamepad-connected" => Some(Self::Connected),
+            "gamepad-disconnected" => Some(Self::Disconnected),
+            "gamepad-state" => Some(Self::State),
+            _ => None,
+        }
+    }
+}
+
+enum GamepadField {
+    Version,
+    Type,
+    ControllerId,
+    Id,
+    Mapping,
+    Buttons,
+    Axes,
+    DualRumble,
+    TriggerRumble,
+    Seq,
+    LeftTrigger,
+    RightTrigger,
+    LeftStickX,
+    LeftStickY,
+    RightStickX,
+    RightStickY,
+    Other,
+}
+
+impl<'de> Deserialize<'de> for GamepadField {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct FieldVisitor;
+        impl<'de> Visitor<'de> for FieldVisitor {
+            type Value = GamepadField;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a field name")
+            }
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(match v {
+                    "v" => GamepadField::Version,
+                    "type" => GamepadField::Type,
+                    "controllerId" => GamepadField::ControllerId,
+                    "id" => GamepadField::Id,
+                    "mapping" => GamepadField::Mapping,
+                    "buttons" => GamepadField::Buttons,
+                    "axes" => GamepadField::Axes,
+                    "dualRumble" => GamepadField::DualRumble,
+                    "triggerRumble" => GamepadField::TriggerRumble,
+                    "seq" => GamepadField::Seq,
+                    "leftTrigger" => GamepadField::LeftTrigger,
+                    "rightTrigger" => GamepadField::RightTrigger,
+                    "leftStickX" => GamepadField::LeftStickX,
+                    "leftStickY" => GamepadField::LeftStickY,
+                    "rightStickX" => GamepadField::RightStickX,
+                    "rightStickY" => GamepadField::RightStickY,
+                    _ => GamepadField::Other,
+                })
+            }
+        }
+        deserializer.deserialize_identifier(FieldVisitor)
+    }
+}
+
+struct GamepadObjectVisitor {
+    version: Option<Option<i64>>,
+    kind: Option<RawKind<GamepadKind>>,
+    controller_id: Option<u32>,
+    id: Option<String>,
+    mapping: Option<String>,
+    buttons: Option<u64>,
+    axes: Option<u64>,
+    dual_rumble: Option<bool>,
+    trigger_rumble: Option<bool>,
+    seq: Option<u64>,
+    left_trigger: Option<f64>,
+    right_trigger: Option<f64>,
+    left_stick_x: Option<f64>,
+    left_stick_y: Option<f64>,
+    right_stick_x: Option<f64>,
+    right_stick_y: Option<f64>,
+}
+
+impl GamepadObjectVisitor {
+    fn deserialize_object<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapVisitor;
+        impl<'de> Visitor<'de> for MapVisitor {
+            type Value = GamepadObjectVisitor;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("not a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = GamepadObjectVisitor {
+                    version: None,
+                    kind: None,
+                    controller_id: None,
+                    id: None,
+                    mapping: None,
+                    buttons: None,
+                    axes: None,
+                    dual_rumble: None,
+                    trigger_rumble: None,
+                    seq: None,
+                    left_trigger: None,
+                    right_trigger: None,
+                    left_stick_x: None,
+                    left_stick_y: None,
+                    right_stick_x: None,
+                    right_stick_y: None,
+                };
+                while let Some(field) = map.next_key::<GamepadField>()? {
+                    let bad_version = matches!(out.version, Some(v) if !v.is_some_and(|v| ACCEPTED_VERSIONS.contains(&v)));
+                    if bad_version {
+                        if matches!(field, GamepadField::Version) {
+                            out.version = Some(map.next_value::<VersionField>()?.0);
+                        } else {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                        continue;
+                    }
+                    match field {
+                        GamepadField::Version => {
+                            out.version = Some(map.next_value::<VersionField>()?.0);
+                        }
+                        GamepadField::Type => {
+                            struct Seed;
+                            impl<'de> de::DeserializeSeed<'de> for Seed {
+                                type Value = RawKind<GamepadKind>;
+                                fn deserialize<D: Deserializer<'de>>(
+                                    self,
+                                    deserializer: D,
+                                ) -> Result<Self::Value, D::Error> {
+                                    deserialize_kind(deserializer, GamepadKind::from_name)
+                                }
+                            }
+                            out.kind = Some(map.next_value_seed(Seed)?);
+                        }
+                        GamepadField::Other => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                        _ if matches!(out.kind, Some(RawKind::Unknown(_) | RawKind::NonString)) => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                        GamepadField::ControllerId => out.controller_id = Some(map.next_value()?),
+                        GamepadField::Buttons
+                            if out.kind.is_none()
+                                || matches!(
+                                    out.kind,
+                                    Some(RawKind::Known(
+                                        GamepadKind::Connected | GamepadKind::State
+                                    ))
+                                ) =>
+                        {
+                            out.buttons = Some(map.next_value()?);
+                        }
+                        GamepadField::Id
+                            if out.kind.is_none()
+                                || matches!(
+                                    out.kind,
+                                    Some(RawKind::Known(GamepadKind::Connected))
+                                ) =>
+                        {
+                            out.id = Some(map.next_value()?);
+                        }
+                        GamepadField::Mapping
+                            if out.kind.is_none()
+                                || matches!(
+                                    out.kind,
+                                    Some(RawKind::Known(GamepadKind::Connected))
+                                ) =>
+                        {
+                            out.mapping = Some(map.next_value()?);
+                        }
+                        GamepadField::Axes
+                            if out.kind.is_none()
+                                || matches!(
+                                    out.kind,
+                                    Some(RawKind::Known(GamepadKind::Connected))
+                                ) =>
+                        {
+                            out.axes = Some(map.next_value()?);
+                        }
+                        GamepadField::DualRumble
+                            if out.kind.is_none()
+                                || matches!(
+                                    out.kind,
+                                    Some(RawKind::Known(GamepadKind::Connected))
+                                ) =>
+                        {
+                            out.dual_rumble = Some(map.next_value()?);
+                        }
+                        GamepadField::TriggerRumble
+                            if out.kind.is_none()
+                                || matches!(
+                                    out.kind,
+                                    Some(RawKind::Known(GamepadKind::Connected))
+                                ) =>
+                        {
+                            out.trigger_rumble = Some(map.next_value()?);
+                        }
+                        GamepadField::Seq
+                            if out.kind.is_none()
+                                || matches!(out.kind, Some(RawKind::Known(GamepadKind::State))) =>
+                        {
+                            out.seq = Some(map.next_value()?);
+                        }
+                        GamepadField::LeftTrigger
+                            if out.kind.is_none()
+                                || matches!(out.kind, Some(RawKind::Known(GamepadKind::State))) =>
+                        {
+                            out.left_trigger = Some(map.next_value()?);
+                        }
+                        GamepadField::RightTrigger
+                            if out.kind.is_none()
+                                || matches!(out.kind, Some(RawKind::Known(GamepadKind::State))) =>
+                        {
+                            out.right_trigger = Some(map.next_value()?);
+                        }
+                        GamepadField::LeftStickX
+                            if out.kind.is_none()
+                                || matches!(out.kind, Some(RawKind::Known(GamepadKind::State))) =>
+                        {
+                            out.left_stick_x = Some(map.next_value()?);
+                        }
+                        GamepadField::LeftStickY
+                            if out.kind.is_none()
+                                || matches!(out.kind, Some(RawKind::Known(GamepadKind::State))) =>
+                        {
+                            out.left_stick_y = Some(map.next_value()?);
+                        }
+                        GamepadField::RightStickX
+                            if out.kind.is_none()
+                                || matches!(out.kind, Some(RawKind::Known(GamepadKind::State))) =>
+                        {
+                            out.right_stick_x = Some(map.next_value()?);
+                        }
+                        GamepadField::RightStickY
+                            if out.kind.is_none()
+                                || matches!(out.kind, Some(RawKind::Known(GamepadKind::State))) =>
+                        {
+                            out.right_stick_y = Some(map.next_value()?);
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        deserializer.deserialize_map(MapVisitor)
+    }
+
+    fn into_message(self) -> Result<GamepadMessage, MessageError> {
+        let version = self.version.flatten();
+        if !version.is_some_and(|v| ACCEPTED_VERSIONS.contains(&v)) {
+            return Err(MessageError::Version(version));
+        }
+        let kind = match self.kind {
+            Some(RawKind::Known(kind)) => kind,
+            Some(RawKind::Unknown(kind)) => return Err(MessageError::UnknownType(kind)),
+            Some(RawKind::NonString) | None => {
+                return Err(MessageError::Malformed("message has no type".into()));
+            }
+        };
+        let missing = |name: &str| MessageError::Malformed(format!("missing field `{name}`"));
+        match kind {
+            GamepadKind::Connected => {
+                let connected = Connected {
+                    controller_id: self.controller_id.ok_or_else(|| missing("controllerId"))?,
+                    id: self.id.ok_or_else(|| missing("id"))?,
+                    mapping: self.mapping.ok_or_else(|| missing("mapping"))?,
+                    buttons: self.buttons.ok_or_else(|| missing("buttons"))?,
+                    axes: self.axes.unwrap_or(0),
+                    dual_rumble: self.dual_rumble.unwrap_or(false),
+                    trigger_rumble: self.trigger_rumble.unwrap_or(false),
+                };
+                if connected.id.len() > 512 || connected.mapping.len() > 128 {
+                    return Err(MessageError::Invalid("controller id or mapping too long"));
+                }
+                if connected.buttons > 64 || connected.axes > 16 {
+                    return Err(MessageError::Invalid("too many buttons or axes"));
+                }
+                Ok(GamepadMessage::Connected(connected))
+            }
+            GamepadKind::Disconnected => Ok(GamepadMessage::Disconnected {
+                controller_id: self.controller_id.ok_or_else(|| missing("controllerId"))?,
+            }),
+            GamepadKind::State => {
+                let state = State {
+                    controller_id: self.controller_id.ok_or_else(|| missing("controllerId"))?,
+                    seq: self.seq.ok_or_else(|| missing("seq"))?,
+                    buttons: self.buttons.ok_or_else(|| missing("buttons"))?,
+                    left_trigger: self.left_trigger.ok_or_else(|| missing("leftTrigger"))?,
+                    right_trigger: self.right_trigger.ok_or_else(|| missing("rightTrigger"))?,
+                    left_stick_x: self.left_stick_x.ok_or_else(|| missing("leftStickX"))?,
+                    left_stick_y: self.left_stick_y.ok_or_else(|| missing("leftStickY"))?,
+                    right_stick_x: self.right_stick_x.ok_or_else(|| missing("rightStickX"))?,
+                    right_stick_y: self.right_stick_y.ok_or_else(|| missing("rightStickY"))?,
+                };
+                if state.buttons > u64::from(button::ALL) {
+                    return Err(MessageError::Invalid("unknown button bits"));
+                }
+                Ok(GamepadMessage::State(state))
+            }
+        }
+    }
+}
 
 /// Parse a message from the `gamepad` or control DataChannel.
 pub fn parse(text: &str) -> Result<GamepadMessage, MessageError> {
-    let value: Value =
-        serde_json::from_str(text).map_err(|e| MessageError::Malformed(e.to_string()))?;
-    check_envelope(&value, &TYPES, &ACCEPTED_VERSIONS)?;
-    let malformed = |e: serde_json::Error| MessageError::Malformed(e.to_string());
-    let kind = value["type"].as_str().unwrap_or_default().to_owned();
-    match kind.as_str() {
-        "gamepad-connected" => {
-            let connected: Connected = serde_json::from_value(value).map_err(malformed)?;
-            if connected.id.len() > 512 || connected.mapping.len() > 128 {
-                return Err(MessageError::Invalid("controller id or mapping too long"));
-            }
-            if connected.buttons > 64 || connected.axes > 16 {
-                return Err(MessageError::Invalid("too many buttons or axes"));
-            }
-            Ok(GamepadMessage::Connected(connected))
-        }
-        "gamepad-disconnected" => {
-            let Disconnect { controller_id } = serde_json::from_value(value).map_err(malformed)?;
-            Ok(GamepadMessage::Disconnected { controller_id })
-        }
-        _ => {
-            let state: State = serde_json::from_value(value).map_err(malformed)?;
-            if state.buttons > u64::from(button::ALL) {
-                return Err(MessageError::Invalid("unknown button bits"));
-            }
-            Ok(GamepadMessage::State(state))
-        }
-    }
+    let mut de = serde_json::Deserializer::from_str(text);
+    let parsed = GamepadObjectVisitor::deserialize_object(&mut de)
+        .map_err(|e| MessageError::Malformed(e.to_string()))?;
+    de.end()
+        .map_err(|e| MessageError::Malformed(e.to_string()))?;
+    parsed.into_message()
 }
 
 /// Moonlight button flags for a protocol button mask.

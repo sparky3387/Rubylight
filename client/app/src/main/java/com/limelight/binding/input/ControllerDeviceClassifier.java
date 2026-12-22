@@ -211,7 +211,7 @@ final class ControllerDeviceClassifier {
         short playStation = 0;
 
         // Count all input devices that are gamepads (combining paired Joy-Con L+R into one slot).
-        java.util.HashSet<Long> countedJoystickVidPids = new java.util.HashSet<>();
+        java.util.HashMap<Long, Integer> countedJoystickVidPidCounts = new java.util.HashMap<>();
         java.util.Map<Integer, JoyConPairing.Side> joyCons = new java.util.HashMap<>();
         java.util.List<InputDevice> joystickDevices = new java.util.ArrayList<>();
         InputManager im = (InputManager) context.getSystemService(Context.INPUT_SERVICE);
@@ -239,7 +239,8 @@ final class ControllerDeviceClassifier {
                 continue;
             }
             LimeLog.info("Counting InputDevice: " + dev.getName());
-            countedJoystickVidPids.add((((long) dev.getVendorId()) << 16) | (dev.getProductId() & 0xFFFFL));
+            long vidPidKey = (((long) dev.getVendorId()) << 16) | (dev.getProductId() & 0xFFFFL);
+            countedJoystickVidPidCounts.merge(vidPidKey, 1, Integer::sum);
             if (isPlayStation(dev.getVendorId(), dev.getProductId())) {
                 playStation |= 1 << count;
             }
@@ -257,14 +258,28 @@ final class ControllerDeviceClassifier {
                         dev.getVendorId(), dev.getProductId())) {
                     continue;
                 }
-                // Skip devices already counted as joystick InputDevices, while letting SC26 count
-                // even when its kernel boot mouse/keyboard InputDevice is present.
-                boolean isSc26 = com.limelight.binding.input.driver.SteamController2026Driver.canClaimDevice(dev);
+                if (!UsbDriverService.shouldClaimDevice(context, dev, config)) {
+                    continue;
+                }
+                // Skip devices already counted as joystick InputDevices, while letting SC26 and
+                // GameSir G7 Pro 8K yellow HID mode count even when a secondary kernel
+                // keyboard/mouse InputDevice is present, consuming one joystick match per dongle.
+                boolean directHid = com.limelight.binding.input.driver.SteamController2026Driver.canClaimDevice(dev)
+                        || com.limelight.binding.input.driver.GameSirHidController.canClaimDevice(dev);
                 long vidPidKey = (((long) dev.getVendorId()) << 16) | (dev.getProductId() & 0xFFFFL);
-                boolean alreadyCounted = isSc26
-                        ? countedJoystickVidPids.contains(vidPidKey)
-                        : UsbDriverService.isRecognizedInputDevice(dev);
-                if (UsbDriverService.shouldClaimDevice(dev, config) && !alreadyCounted) {
+                boolean alreadyCounted;
+                if (directHid) {
+                    Integer remaining = countedJoystickVidPidCounts.get(vidPidKey);
+                    if (remaining != null && remaining > 0) {
+                        countedJoystickVidPidCounts.put(vidPidKey, remaining - 1);
+                        alreadyCounted = true;
+                    } else {
+                        alreadyCounted = false;
+                    }
+                } else {
+                    alreadyCounted = UsbDriverService.isRecognizedInputDevice(dev);
+                }
+                if (!alreadyCounted) {
                     LimeLog.info("Counting UsbDevice: " + dev.getDeviceName());
                     if (isPlayStation(dev.getVendorId(), dev.getProductId())) {
                         playStation |= 1 << count;
@@ -394,13 +409,57 @@ final class ControllerDeviceClassifier {
         return vibratorIds != null && vibratorIds.length >= 4;
     }
 
+    // A TV remote can advertise even a face button (#436). In separate-player mode wait
+    // for a gamepad press if a button-only device also has a remote's OK and TV controls.
+    // Once assigned, the same device's D-pad and presence belong to its controller.
+    boolean awaitingGamepadButton(InputDevice device) {
+        return handler.prefConfig.multiController && device != null && isRemoteCandidate(device)
+                && hasGamepadFaceButtons(device) && hasRemoteLayout(probeRemoteKeys(device));
+    }
+
+    private boolean isRemoteCandidate(InputDevice device) {
+        return hasGamepadButtons(device) && device.supportsSource(InputDevice.SOURCE_DPAD)
+                && !hasJoystickAxes(device) && device.getKeyboardType() != InputDevice.KEYBOARD_TYPE_ALPHABETIC
+                && !handler.inputDeviceContexts.containsKeyInt(device.getId()) && isExternal(device);
+    }
+
+    private static boolean[] probeRemoteKeys(InputDevice device) {
+        return device.hasKeys(KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_TV_INPUT,
+                KeyEvent.KEYCODE_TV_POWER, KeyEvent.KEYCODE_VOICE_ASSIST,
+                KeyEvent.KEYCODE_ASSIST, KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN);
+    }
+
+    private static boolean hasRemoteLayout(boolean[] keys) {
+        return keys[0] && (keys[1] || keys[2] || keys[3] || keys[4] || (keys[5] && keys[6]));
+    }
+
+    // Only capability flags go into the exported stream summary. A host screenshot shows
+    // emulated controllers, so it cannot tell which Android capabilities led to a slot.
+    void logControllerCandidate(InputDevice device) {
+        if (!handler.prefConfig.multiController || device == null || (!hasGamepadButtons(device)
+                && !device.supportsSource(InputDevice.SOURCE_JOYSTICK))) return;
+        boolean face = hasGamepadFaceButtons(device);
+        boolean[] keys = probeRemoteKeys(device);
+        LimeLog.info("Stream summary: Android input external=" + isExternal(device)
+                + " dpad=" + device.supportsSource(InputDevice.SOURCE_DPAD)
+                + " gamepad=" + hasGamepadButtons(device) + " sticks=" + hasJoystickAxes(device)
+                + " face=" + face + " center=" + keys[0] + " tv=" + (keys[1] || keys[2])
+                + " assist=" + (keys[3] || keys[4]) + " volume=" + (keys[5] && keys[6])
+                + " deferred=" + (isRemoteCandidate(device) && face && hasRemoteLayout(keys)));
+    }
+
+    private boolean countsAsExternalController(InputDevice device, boolean external) {
+        return !awaitingGamepadButton(device) && ControllerHandler.countsAsExternalController(external,
+                isGamepadDevice(device), isRemoteControlDevice(device), isAlphabeticKeyboard(device),
+                isHandheldControls(device));
+    }
+
     boolean hasExternalControllers() {
         for (ControllerHandler.InputDeviceContext context : handler.inputDeviceContexts.values()) {
             // A handheld's own pad is always there; counting it would keep the touch controls off for good. A remote
             // or an ordinary keyboard is not a controller either.
             InputDevice device = context.inputDevice;
-            if (device != null && ControllerHandler.countsAsExternalController(context.external, isGamepadDevice(device),
-                    isRemoteControlDevice(device), isAlphabeticKeyboard(device), isHandheldControls(device))) {
+            if (device != null && countsAsExternalController(device, context.external)) {
                 return true;
             }
         }
@@ -409,8 +468,7 @@ final class ControllerDeviceClassifier {
         if (handler.inputManager == null) return false;
         for (int id : handler.inputManager.getInputDeviceIds()) {
             InputDevice device = handler.inputManager.getInputDevice(id);
-            if (device != null && ControllerHandler.countsAsExternalController(isExternal(device), isGamepadDevice(device),
-                    isRemoteControlDevice(device), isAlphabeticKeyboard(device), isHandheldControls(device))) {
+            if (device != null && countsAsExternalController(device, isExternal(device))) {
                 return true;
             }
         }
@@ -432,8 +490,7 @@ final class ControllerDeviceClassifier {
                 if (device == null) continue;
                 ControllerHandler.InputDeviceContext context = handler.inputDeviceContexts.get(id);
                 boolean external = context != null ? context.external : isExternal(device);
-                if (!ControllerHandler.countsAsExternalController(external, isGamepadDevice(device),
-                        isRemoteControlDevice(device), isAlphabeticKeyboard(device), isHandheldControls(device))) continue;
+                if (!countsAsExternalController(device, external)) continue;
                 addModel(out, ControllerButtonMap.deviceKey(device.getVendorId(), device.getProductId(), device.getName()),
                         device.getName());
             }

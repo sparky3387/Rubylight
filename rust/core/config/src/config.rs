@@ -55,6 +55,38 @@ pub use values::{
     refused, unquote,
 };
 
+/// Default global panic kill-switch hotkey for MCP computer use.
+pub const DEFAULT_MCP_PANIC_HOTKEY: &str = "Ctrl+Alt+Esc";
+
+/// Fail-closed MCP computer-use guardrail settings read from [`Config`].
+///
+/// Mirrors `rubylight_native_api::mcp_ipc::AgentGuardConfig` without adding a
+/// dependency on `rubylight-native-api` to `butterpollo-config`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpGuardSettings {
+    pub enabled: bool,
+    pub require_session_approval: bool,
+    pub panic_hotkey: String,
+    pub human_takeover_cooldown_ms: u64,
+    pub max_actions_per_sec: u32,
+    pub stuck_key_timeout_ms: u64,
+    pub prefer_spectator_virtual_display: bool,
+}
+
+impl Default for McpGuardSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            require_session_approval: true,
+            panic_hotkey: DEFAULT_MCP_PANIC_HOTKEY.to_owned(),
+            human_takeover_cooldown_ms: 5_000,
+            max_actions_per_sec: 10,
+            stuck_key_timeout_ms: 5_000,
+            prefer_spectator_virtual_display: true,
+        }
+    }
+}
+
 /// Retain all keys, including extension keys a newer UI or client may write.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Config {
@@ -75,21 +107,38 @@ impl Config {
     /// `RETIRED_SETTINGS`).
     pub fn parse_retiring(text: &str) -> Result<(Self, Vec<Retired>)> {
         let (mut config, retired) = Self::parse_names_as_written(text)?;
-        config.rename_keys();
+        config.rename_keys(&retired);
         Ok((config, retired))
     }
     fn parse_names_as_written(text: &str) -> Result<(Self, Vec<Retired>)> {
         let mut values = BTreeMap::new();
         let mut retired = Vec::new();
-        let mut lines = text.lines().enumerate();
-        while let Some((number, raw)) = lines.next() {
-            let number = number + 1;
+        let mut lines = text.lines();
+        // Lazily materialize `raw_lines` and `BracketIndex` only if linear lookahead
+        // exhausts its small budget (e.g. adversarial files with many unclosed `[`/`{`).
+        let mut raw_lines: Vec<&str> = Vec::new();
+        let mut bracket_index: Option<BracketIndex> = None;
+        let mut linear_budget = 128usize;
+        let mut line_index = 0usize;
+        loop {
+            let raw = if bracket_index.is_some() {
+                if line_index >= raw_lines.len() {
+                    break;
+                }
+                raw_lines[line_index]
+            } else {
+                let Some(next_raw) = lines.next() else {
+                    break;
+                };
+                next_raw
+            };
+            let number = line_index + 1;
+            line_index += 1;
             if raw.contains('\0') {
                 tracing::warn!(line = number, "configuration line contains NUL; skipped");
                 continue;
             }
-            let line = strip_comment(raw);
-            let line = line.trim();
+            let line = strip_comment(raw).trim();
             if line.is_empty() {
                 continue;
             }
@@ -100,21 +149,11 @@ impl Config {
             let key = key
                 .trim()
                 .trim_start_matches(|c: char| !(c.is_ascii_alphanumeric() || c == '_'));
-            let mut value = value.trim().to_owned();
-            if value.starts_with(['[', '{']) {
-                let continuation = lines.clone();
-                let mut depth = bracket_depth(&value);
-                while depth > 0 {
-                    let Some((_, next)) = lines.next() else {
-                        break;
-                    };
-                    let next = strip_comment(next);
-                    depth += bracket_depth(&next);
-                    value.push('\n');
-                    value.push_str(next.trim());
-                }
-                if depth != 0 {
-                    lines = continuation;
+            let trimmed_value = value.trim();
+            let mut value: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed(trimmed_value);
+            if trimmed_value.starts_with(['[', '{']) {
+                let d0 = i64::from(bracket_depth(trimmed_value));
+                if d0 < 0 {
                     tracing::warn!(
                         line = number,
                         key,
@@ -122,12 +161,116 @@ impl Config {
                     );
                     continue;
                 }
+                if d0 > 0 {
+                    let mut closed = false;
+                    if bracket_index.is_none() && linear_budget > 0 {
+                        let mut probe = lines.clone();
+                        let mut depth = d0;
+                        let mut scanned = 0usize;
+                        let mut hit_nul = false;
+                        let mut hit_eof = false;
+                        while scanned < linear_budget {
+                            let Some(next) = probe.next() else {
+                                hit_eof = true;
+                                break;
+                            };
+                            scanned += 1;
+                            if next.contains('\0') {
+                                hit_nul = true;
+                                break;
+                            }
+                            depth += i64::from(bracket_depth(strip_comment(next)));
+                            if depth <= 0 {
+                                break;
+                            }
+                        }
+                        linear_budget = linear_budget.saturating_sub(scanned);
+                        if hit_nul {
+                            tracing::warn!(
+                                line = number,
+                                key,
+                                "configuration list continuation contains NUL; skipped"
+                            );
+                            continue;
+                        }
+                        if hit_eof || depth < 0 {
+                            tracing::warn!(
+                                line = number,
+                                key,
+                                "configuration list is not closed; skipped"
+                            );
+                            continue;
+                        }
+                        if depth == 0 {
+                            let mut combined = String::from(trimmed_value);
+                            for _ in 0..scanned {
+                                let next = lines.next().expect("probed line exists");
+                                combined.push('\n');
+                                combined.push_str(strip_comment(next).trim());
+                            }
+                            line_index += scanned;
+                            value = std::borrow::Cow::Owned(combined);
+                            closed = true;
+                        }
+                    }
+                    if !closed {
+                        let index = bracket_index.get_or_insert_with(|| {
+                            raw_lines = text.lines().collect();
+                            BracketIndex::new(&raw_lines)
+                        });
+                        let Some((end_line, final_depth)) = index.find_close(line_index, d0) else {
+                            if index.hits_nul_before_eof(line_index) {
+                                tracing::warn!(
+                                    line = number,
+                                    key,
+                                    "configuration list continuation contains NUL; skipped"
+                                );
+                            } else {
+                                tracing::warn!(
+                                    line = number,
+                                    key,
+                                    "configuration list is not closed; skipped"
+                                );
+                            }
+                            continue;
+                        };
+                        if final_depth != 0 {
+                            tracing::warn!(
+                                line = number,
+                                key,
+                                "configuration list is not closed; skipped"
+                            );
+                            continue;
+                        }
+                        let mut combined = String::from(trimmed_value);
+                        for &next in &raw_lines[line_index..=end_line] {
+                            combined.push('\n');
+                            combined.push_str(strip_comment(next).trim());
+                        }
+                        line_index = end_line + 1;
+                        value = std::borrow::Cow::Owned(combined);
+                    }
+                }
             }
-            if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            if key.is_empty() || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
                 tracing::warn!(line = number, key, "invalid configuration key; skipped");
                 continue;
             }
-            if value.is_empty() || removed(key) {
+            if value.is_empty() {
+                continue;
+            }
+            // A removed setting that still carries a value is reported like a
+            // retired value (and scrubbed when the host writes the file back),
+            // so a hand-edited or imported profile does not lose it silently.
+            if removed(key) {
+                let value = value.into_owned();
+                tracing::warn!(key, value, "removed configuration key ignored");
+                retired.push(Retired {
+                    key: key.to_owned(),
+                    value,
+                    current: "",
+                    reason: "the setting was removed in an earlier release and is no longer read",
+                });
                 continue;
             }
             if values.contains_key(key) {
@@ -140,21 +283,25 @@ impl Config {
             }
             // The console then shows, and the next save writes, the
             // replacement.
-            if let Some((current, reason)) = retirement(key, &value) {
+            let final_value = if let Some((current, reason)) = retirement(key, &value) {
+                let old_value = value.into_owned();
                 tracing::info!(
                     key,
-                    retired = value,
+                    retired = old_value,
                     current,
                     "retired setting value replaced"
                 );
                 retired.push(Retired {
                     key: key.to_owned(),
-                    value: std::mem::replace(&mut value, current.to_owned()),
+                    value: old_value,
                     current,
                     reason,
                 });
-            }
-            values.insert(key.to_owned(), value);
+                current.to_owned()
+            } else {
+                value.into_owned()
+            };
+            values.insert(key.to_owned(), final_value);
         }
         Ok((Self { values }, retired))
     }
@@ -163,11 +310,18 @@ impl Config {
     /// stays and the earlier one is dropped. The file keeps the earlier name
     /// until the console next saves, which writes every setting under the
     /// name it is held under here.
-    fn rename_keys(&mut self) {
+    fn rename_keys(&mut self, retired: &[Retired]) {
+        if self.values.is_empty() {
+            return;
+        }
         // Whether a pre-7.0 release wrote this file, before its old names go.
-        // Only keys retired before v7.0.0 trigger pre-7.0 migrations (`fold_library_sync`),
-        // so v7.0.x files holding 7.1+-retired keys keep their settings.
-        let pre_7_0_file = predates_7_0_migrations(&self.values);
+        // Only keys retired before v7.0.0 trigger pre-7.0 library sync and minimum QP migrations,
+        // so v7.0.x files holding 7.1+-retired keys keep their settings. Include removed keys
+        // already moved to `retired` during parsing (e.g. `experimental_packed_444`).
+        let pre_7_0_file = predates_7_0_migrations(&self.values)
+            || retired
+                .iter()
+                .any(|entry| retired::is_pre_7_0_retired_key(&entry.key));
         for &(old, new) in RENAMED_KEYS {
             if let Some(value) = self.values.remove(old)
                 && !self.values.contains_key(new)
@@ -178,6 +332,7 @@ impl Config {
         // Each launcher's sync options fold into the shared Library sync
         // settings; a launcher that differs keeps its key as an override.
         fold_library_sync(&mut self.values, pre_7_0_file);
+        retired::fold_min_qp_values(&mut self.values, pre_7_0_file);
         if let Some(request) = self.values.remove(HDR_REQUEST)
             && let Some(folded) = folded_in_layer(
                 self.values.get(HDR_OPTION).map_or("auto", String::as_str),
@@ -239,14 +394,17 @@ impl Config {
         // Install updates automatically and an interval of 0 fold into
         // Updates; a value already saved under it wins.
         let auto_update = self.values.remove(AUTO_UPDATE);
-        let interval = self.values.get(UPDATE_CHECK_INTERVAL).cloned();
-        if let Some(folded) = folded_updates(interval.as_deref(), auto_update.as_deref()) {
+        let folded = folded_updates(
+            self.values.get(UPDATE_CHECK_INTERVAL).map(String::as_str),
+            auto_update.as_deref(),
+        );
+        if let Some(folded) = folded {
             if folded == "off" {
                 self.values.remove(UPDATE_CHECK_INTERVAL);
             }
-            self.values
-                .entry(UPDATES.to_owned())
-                .or_insert_with(|| folded.to_owned());
+            if !self.values.contains_key(UPDATES) {
+                self.values.insert(UPDATES.to_owned(), folded.to_owned());
+            }
         }
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -267,14 +425,17 @@ impl Config {
         self.values
             .get(key)
             .map(String::as_str)
-            .filter(|v| !v.trim().is_empty())
+            .filter(|v| !unquote(v.trim()).trim().is_empty())
             .unwrap_or(default)
     }
     pub fn boolean(&self, key: &str, default: bool) -> bool {
-        self.values
-            .get(key)
-            .and_then(|s| parse_boolean(s))
-            .unwrap_or(default)
+        let Some(value) = self.values.get(key).filter(|v| !v.trim().is_empty()) else {
+            return default;
+        };
+        parse_boolean(value).unwrap_or_else(|| {
+            invalid(key, value);
+            default
+        })
     }
     /// Whether a disconnected device's display is kept while its app runs
     /// (`dd_disconnect_behavior=keep_while_paused`) instead of restored after
@@ -282,19 +443,25 @@ impl Config {
     /// `restore`.
     pub fn keeps_display_while_paused(&self) -> bool {
         let value = self.get(DD_DISCONNECT_BEHAVIOR, "restore");
-        match unquote(value.trim()).to_ascii_lowercase().as_str() {
-            "keep_while_paused" => true,
-            "restore" => false,
-            _ => {
-                invalid(DD_DISCONNECT_BEHAVIOR, value);
-                false
-            }
+        let s = unquote(value.trim());
+        if s.eq_ignore_ascii_case("keep_while_paused") {
+            true
+        } else if s.eq_ignore_ascii_case("restore") {
+            false
+        } else {
+            invalid(DD_DISCONNECT_BEHAVIOR, value);
+            false
         }
     }
     /// How long a disconnected stream's display or idle audio route stays
-    /// retained before reverting (`dd_config_revert_delay`, default 3 s).
+    /// retained before reverting (`dd_config_revert_delay`, default 3 s,
+    /// at most 30 days).
     pub fn dd_config_revert_delay(&self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.integer("dd_config_revert_delay", 3000).max(0) as u64)
+        const MAX_DELAY_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+        std::time::Duration::from_millis(
+            self.integer("dd_config_revert_delay", 3000)
+                .clamp(0, MAX_DELAY_MS) as u64,
+        )
     }
     /// How long a disconnected stream may keep its display. Exclusive layouts
     /// must release even when an older profile disables restoration: otherwise
@@ -320,11 +487,15 @@ impl Config {
     /// of 0 or below is no rate, as the earlier pacing limit read it.
     pub fn packet_pacing(&self) -> PacketPacing {
         let value = self.get(PACKET_PACING, "auto");
-        match unquote(value.trim()).to_ascii_lowercase().as_str() {
-            "auto" => PacketPacing::Auto,
-            "always" => PacketPacing::Always,
-            "off" => PacketPacing::Off,
-            _ => match parse_integer(value) {
+        let s = unquote(value.trim());
+        if s.eq_ignore_ascii_case("auto") {
+            PacketPacing::Auto
+        } else if s.eq_ignore_ascii_case("always") {
+            PacketPacing::Always
+        } else if s.eq_ignore_ascii_case("off") {
+            PacketPacing::Off
+        } else {
+            match parse_integer(value) {
                 Some(rate) if rate > 0 => PacketPacing::Fixed(rate),
                 // A rate of 0 or below is no rate, as the earlier pacing
                 // limit read it.
@@ -333,7 +504,7 @@ impl Config {
                     invalid(PACKET_PACING, value);
                     PacketPacing::Auto
                 }
-            },
+            }
         }
     }
     /// Whether a remote monitor is removed when its stream ends: for
@@ -367,18 +538,17 @@ impl Config {
     /// manual pacing rate keeps its own policy, an explicit `packet_pacing = off`
     /// disables software pacing, and a stream owned by adaptive pacing uses that.
     pub fn keyframe_loss_pacing(&self, codec: u8, client_wireless: bool) -> bool {
-        self.packet_pacing() != PacketPacing::Off
-            && self.manual_pacing_kbps().is_none()
-            && !self.adaptive_packet_pacing(codec, client_wireless)
+        match self.packet_pacing() {
+            PacketPacing::Off | PacketPacing::Fixed(_) => false,
+            PacketPacing::Always => codec > 3,
+            PacketPacing::Auto => !(client_wireless && codec <= 2),
+        }
     }
     /// Whether a wired H.264, HEVC, or AV1 stream under `PacketPacing::Auto`
     /// hands packet pacing over to adaptive packet pacing after sustained
     /// client-reported loss (or a remembered lossy route).
     pub fn adaptive_pacing_after_loss(&self, codec: u8, client_wireless: bool) -> bool {
-        self.packet_pacing() == PacketPacing::Auto
-            && codec <= 2
-            && !client_wireless
-            && self.keyframe_loss_pacing(codec, client_wireless)
+        codec <= 2 && !client_wireless && self.packet_pacing() == PacketPacing::Auto
     }
     /// Lower the encoder bitrate when the link cannot carry the stream:
     /// Adaptive bitrate on, or on with network delay.
@@ -445,10 +615,14 @@ impl Config {
     /// IddCx the driver needs (`os_gate::virtual_display`, Windows 11 23H2 and
     /// later) and disabled before that, as Vibepollo does on Windows 10.
     pub fn virtual_display_mode(&self, windows_11: bool) -> &str {
-        self.get(
-            "virtual_display_mode",
-            if windows_11 { "per_client" } else { "disabled" },
+        unquote(
+            self.get(
+                "virtual_display_mode",
+                if windows_11 { "per_client" } else { "disabled" },
+            )
+            .trim(),
         )
+        .trim()
     }
     /// `max_stream_resolution`: the host-wide cap on the picture every stream
     /// is encoded at, `None` for `native` (the default), which codes what each
@@ -462,19 +636,25 @@ impl Config {
             .flatten()
     }
     pub fn log_level(&self) -> &'static str {
-        match self
-            .get("min_log_level", "info")
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
+        let s = unquote(self.get("min_log_level", "info").trim()).trim();
+        if s == "0" || s.eq_ignore_ascii_case("verbose") || s.eq_ignore_ascii_case("trace") {
+            "trace"
+        } else if s == "1" || s.eq_ignore_ascii_case("debug") {
+            "debug"
+        } else if s == "2" || s.eq_ignore_ascii_case("info") {
+            "info"
+        } else if s == "3" || s.eq_ignore_ascii_case("warning") || s.eq_ignore_ascii_case("warn") {
+            "warn"
+        } else if s == "4"
+            || s == "5"
+            || s.eq_ignore_ascii_case("error")
+            || s.eq_ignore_ascii_case("fatal")
         {
-            "0" | "verbose" | "trace" => "trace",
-            "1" | "debug" => "debug",
-            "2" | "info" => "info",
-            "3" | "warning" | "warn" => "warn",
-            "4" | "5" | "error" | "fatal" => "error",
-            "6" | "none" | "off" => "off",
-            _ => "info",
+            "error"
+        } else if s == "6" || s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off") {
+            "off"
+        } else {
+            "info"
         }
     }
     /// The base port. An out-of-range port is ignored, as in Vibepollo.
@@ -499,13 +679,13 @@ impl Config {
             self.integer("fec_percentage", 20)
         }
     }
-    /// Seconds between automatic update checks (`update_check_interval`, a day
-    /// unless set); 0 or less is no check, as is Updates `off`.
+    /// Seconds between automatic update checks (`update_check_interval`, an
+    /// hour unless set); 0 or less is no check, as is Updates `off`.
     pub fn update_check_interval(&self) -> i64 {
         if self.updates() == UpdatesMode::Off {
             0
         } else {
-            self.integer(UPDATE_CHECK_INTERVAL, 86400)
+            self.integer(UPDATE_CHECK_INTERVAL, 3600)
         }
     }
     /// `update_check_time`: the time of day (`HH:MM` on this PC's clock) of
@@ -574,13 +754,140 @@ impl Config {
         }
         n as u16
     }
+    /// Host-wide MCP computer-use safety guardrail settings.
+    ///
+    /// Defaults are fail-closed: disabled, explicit per-session approval,
+    /// `Ctrl+Alt+Esc` panic hotkey, 5000 ms human-takeover cooldown (clamped to
+    /// 500..=60000), 10 actions/s rate limit (clamped to 1..=60), and spectator
+    /// virtual display preferred.
+    pub fn mcp_guard_settings(&self) -> McpGuardSettings {
+        let defaults = McpGuardSettings::default();
+        let raw_hotkey = unquote(self.get("mcp_panic_hotkey", DEFAULT_MCP_PANIC_HOTKEY)).trim();
+        let panic_hotkey = if raw_hotkey.is_empty() {
+            defaults.panic_hotkey
+        } else {
+            raw_hotkey.to_owned()
+        };
+        let cooldown = self
+            .integer(
+                "mcp_human_takeover_cooldown_ms",
+                defaults.human_takeover_cooldown_ms as i64,
+            )
+            .clamp(500, 60_000) as u64;
+        let max_actions = self
+            .integer(
+                "mcp_max_actions_per_sec",
+                i64::from(defaults.max_actions_per_sec),
+            )
+            .clamp(1, 60) as u32;
+        McpGuardSettings {
+            enabled: self.boolean("mcp_computer_use_enabled", defaults.enabled),
+            require_session_approval: self.boolean(
+                "mcp_require_session_approval",
+                defaults.require_session_approval,
+            ),
+            panic_hotkey,
+            human_takeover_cooldown_ms: cooldown,
+            max_actions_per_sec: max_actions,
+            stuck_key_timeout_ms: defaults.stuck_key_timeout_ms,
+            prefer_spectator_virtual_display: self.boolean(
+                "mcp_spectator_virtual_display",
+                defaults.prefer_spectator_virtual_display,
+            ),
+        }
+    }
     pub fn path(&self, key: &str, directory: &Path, default: &str) -> PathBuf {
-        let p = PathBuf::from(self.get(key, default));
+        let p = PathBuf::from(unquote(self.get(key, default).trim()).trim());
         if p.is_absolute() {
             p
         } else {
             directory.join(p)
         }
+    }
+}
+
+/// Lazily-built O(N) prefix-sum min-segment-tree for multiline bracket values.
+/// Lets unclosed or NUL-interrupted `[`/`{` values fail in O(log N) without O(N^2)
+/// backtracking or string allocation.
+struct BracketIndex {
+    prefix: Vec<i64>,
+    next_nul: Vec<usize>,
+    size: usize,
+    tree: Vec<i64>,
+}
+
+impl BracketIndex {
+    fn new(raw_lines: &[&str]) -> Self {
+        let n = raw_lines.len();
+        let mut prefix = Vec::with_capacity(n + 1);
+        prefix.push(0i64);
+        let mut acc = 0i64;
+        for &raw in raw_lines {
+            let stripped = strip_comment(raw);
+            acc += i64::from(bracket_depth(stripped));
+            prefix.push(acc);
+        }
+        let mut next_nul = vec![n; n + 1];
+        let mut nearest = n;
+        for i in (0..n).rev() {
+            if raw_lines[i].contains('\0') {
+                nearest = i;
+            }
+            next_nul[i] = nearest;
+        }
+        let len = prefix.len();
+        let size = len.next_power_of_two();
+        let mut tree = vec![i64::MAX; size * 2];
+        tree[size..size + len].copy_from_slice(&prefix);
+        for i in (1..size).rev() {
+            tree[i] = tree[i * 2].min(tree[i * 2 + 1]);
+        }
+        Self {
+            prefix,
+            next_nul,
+            size,
+            tree,
+        }
+    }
+
+    fn hits_nul_before_eof(&self, start_line: usize) -> bool {
+        let n = self.prefix.len() - 1;
+        self.next_nul[start_line] < n
+    }
+
+    /// Finds the first line `j` in `start_line..next_nul[start_line]` where
+    /// `d0 + prefix[j + 1] - prefix[start_line] <= 0`, returning `(j, final_depth)`.
+    fn find_close(&self, start_line: usize, d0: i64) -> Option<(usize, i64)> {
+        let end_exclusive = self.next_nul[start_line];
+        if start_line >= end_exclusive {
+            return None;
+        }
+        let base = self.prefix[start_line];
+        let target = base.saturating_sub(d0);
+        // Search prefix indices in [start_line + 1, end_exclusive] (inclusive).
+        let idx = self.first_le(1, 0, self.size - 1, start_line + 1, end_exclusive, target)?;
+        let final_depth = d0 + (self.prefix[idx] - base);
+        Some((idx - 1, final_depth))
+    }
+
+    fn first_le(
+        &self,
+        node: usize,
+        lo: usize,
+        hi: usize,
+        ql: usize,
+        qr: usize,
+        target: i64,
+    ) -> Option<usize> {
+        if qr < lo || hi < ql || self.tree[node] > target {
+            return None;
+        }
+        if lo == hi {
+            return Some(lo);
+        }
+        let mid = lo + (hi - lo) / 2;
+        self.first_le(node * 2, lo, mid, ql, qr, target)
+            .or_else(|| self.first_le(node * 2 + 1, mid + 1, hi, ql, qr, target))
     }
 }
 /// Base ports whose derived ports (base - 5 to base + 21) are all valid.

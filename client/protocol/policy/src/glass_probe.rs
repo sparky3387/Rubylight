@@ -35,7 +35,9 @@ impl Tier {
         if key.eq_ignore_ascii_case("lens") {
             return Some(Tier::Live);
         }
-        Tier::ALL.into_iter().find(|tier| tier.key().eq_ignore_ascii_case(key))
+        Tier::ALL
+            .into_iter()
+            .find(|tier| tier.key().eq_ignore_ascii_case(key))
     }
 
     /// One tier down, as a failed probe steps. Baked and solid cost nothing and stay.
@@ -72,7 +74,12 @@ pub fn land(device: &Device, stored: Option<Tier>) -> Tier {
     if device.high_contrast {
         return Tier::Solid;
     }
-    if !device.live || device.low_ram || device.power_save || device.thermal_severe || device.crash_guard_tripped {
+    if !device.live
+        || device.low_ram
+        || device.power_save
+        || device.thermal_severe
+        || device.crash_guard_tripped
+    {
         return Tier::Baked;
     }
     let top = Tier::Live;
@@ -100,7 +107,11 @@ pub const MIN_BUDGET_HZ: f32 = 120.0;
 
 /// The frame budget at `refresh_hz`, in nanoseconds, floored at [`MIN_BUDGET_HZ`].
 pub fn budget_ns(refresh_hz: f32) -> u64 {
-    let hz = if refresh_hz.is_finite() && refresh_hz >= 1.0 { refresh_hz.min(MIN_BUDGET_HZ) } else { 60.0 };
+    let hz = if refresh_hz.is_finite() && refresh_hz >= 1.0 {
+        refresh_hz.min(MIN_BUDGET_HZ)
+    } else {
+        60.0
+    };
     (1e9_f64 / f64::from(hz)).round() as u64
 }
 
@@ -145,7 +156,14 @@ pub struct Probe {
 impl Probe {
     /// A probe of `tier` on a screen refreshing at `refresh_hz`; `None` for a tier with nothing to watch.
     pub fn new(tier: Tier, refresh_hz: f32) -> Option<Probe> {
-        tier.probed().then(|| Probe { tier, budget_ns: budget_ns(refresh_hz), frames: PROBE_FRAMES, count: 0, slow: 0, verdict: None })
+        tier.probed().then(|| Probe {
+            tier,
+            budget_ns: budget_ns(refresh_hz),
+            frames: PROBE_FRAMES,
+            count: 0,
+            slow: 0,
+            verdict: None,
+        })
     }
 
     pub fn tier(&self) -> Tier {
@@ -168,7 +186,12 @@ impl Probe {
     /// One real frame, drawn `elapsed_ms` after the screen opened. Returns the verdict once it is
     /// decided: as soon as enough slow frames have settled the 90th percentile, or after
     /// [`PROBE_FRAMES`] frames. Frames before the screen settled, and after the verdict, count nothing.
-    pub fn frame(&mut self, elapsed_ms: u64, work_ns: u64, total_ns: Option<u64>) -> Option<Verdict> {
+    pub fn frame(
+        &mut self,
+        elapsed_ms: u64,
+        work_ns: u64,
+        total_ns: Option<u64>,
+    ) -> Option<Verdict> {
         if self.verdict.is_some() || !Self::settled(elapsed_ms) {
             return None;
         }
@@ -180,7 +203,11 @@ impl Probe {
         if !fail && self.count < self.frames {
             return None;
         }
-        self.verdict = Some(if fail { Verdict::StepDown(self.tier.step_down()) } else { Verdict::Keep(self.tier) });
+        self.verdict = Some(if fail {
+            Verdict::StepDown(self.tier.step_down())
+        } else {
+            Verdict::Keep(self.tier)
+        });
         self.verdict
     }
 
@@ -212,12 +239,18 @@ pub struct Guard {
 impl Guard {
     /// The state to commit before the first lens or live target is allocated.
     pub fn arm(fingerprint: &str) -> Guard {
-        Guard { in_flight: true, fingerprint: fingerprint.to_owned() }
+        Guard {
+            in_flight: true,
+            fingerprint: fingerprint.to_owned(),
+        }
     }
 
     /// The state to commit once the first lens or live frame has presented.
     pub fn clear(fingerprint: &str) -> Guard {
-        Guard { in_flight: false, fingerprint: fingerprint.to_owned() }
+        Guard {
+            in_flight: false,
+            fingerprint: fingerprint.to_owned(),
+        }
     }
 
     /// Whether the last probe on this very build and driver never finished. An update of either
@@ -232,36 +265,86 @@ mod tests {
     use super::*;
 
     const fn able() -> Device {
-        Device { live: true, low_ram: false, power_save: false, thermal_severe: false, high_contrast: false, crash_guard_tripped: false }
+        Device {
+            live: true,
+            low_ram: false,
+            power_save: false,
+            thermal_severe: false,
+            high_contrast: false,
+            crash_guard_tripped: false,
+        }
     }
 
     #[test]
     fn a_device_lands_by_what_it_can_do() {
         assert_eq!(land(&able(), None), Tier::Live);
-        assert_eq!(land(&Device { live: false, ..able() }, None), Tier::Baked);
+        assert_eq!(
+            land(
+                &Device {
+                    live: false,
+                    ..able()
+                },
+                None
+            ),
+            Tier::Baked
+        );
         for device in [
-            Device { low_ram: true, ..able() },
-            Device { power_save: true, ..able() },
-            Device { thermal_severe: true, ..able() },
-            Device { crash_guard_tripped: true, ..able() },
+            Device {
+                low_ram: true,
+                ..able()
+            },
+            Device {
+                power_save: true,
+                ..able()
+            },
+            Device {
+                thermal_severe: true,
+                ..able()
+            },
+            Device {
+                crash_guard_tripped: true,
+                ..able()
+            },
         ] {
             assert_eq!(land(&device, None), Tier::Baked, "{device:?}");
-            assert_eq!(land(&device, Some(Tier::Live)), Tier::Baked, "a stored tier never outranks the moment");
+            assert_eq!(
+                land(&device, Some(Tier::Live)),
+                Tier::Baked,
+                "a stored tier never outranks the moment"
+            );
         }
     }
 
     #[test]
     fn high_contrast_is_solid_whatever_else_holds() {
-        let device = Device { high_contrast: true, power_save: true, ..able() };
+        let device = Device {
+            high_contrast: true,
+            power_save: true,
+            ..able()
+        };
         assert_eq!(land(&device, Some(Tier::Live)), Tier::Solid);
-        assert_eq!(land(&Device { high_contrast: true, live: false, ..able() }, None), Tier::Solid);
+        assert_eq!(
+            land(
+                &Device {
+                    high_contrast: true,
+                    live: false,
+                    ..able()
+                },
+                None
+            ),
+            Tier::Solid
+        );
     }
 
     #[test]
     fn a_stored_verdict_only_ever_lowers_the_tier() {
         assert_eq!(land(&able(), Some(Tier::Live)), Tier::Live);
         assert_eq!(land(&able(), Some(Tier::Baked)), Tier::Baked);
-        assert_eq!(land(&able(), Some(Tier::Solid)), Tier::Live, "leaving high contrast restores the device's tier");
+        assert_eq!(
+            land(&able(), Some(Tier::Solid)),
+            Tier::Live,
+            "leaving high contrast restores the device's tier"
+        );
     }
 
     #[test]
@@ -271,7 +354,11 @@ mod tests {
         assert_eq!(Tier::Solid.step_down(), Tier::Solid);
         for tier in Tier::ALL {
             assert_eq!(Tier::parse(tier.key()), Some(tier));
-            assert_eq!(Tier::parse(&tier.key().to_uppercase()), Some(tier), "Android stored the enum's name");
+            assert_eq!(
+                Tier::parse(&tier.key().to_uppercase()),
+                Some(tier),
+                "Android stored the enum's name"
+            );
         }
         assert_eq!(Tier::parse("lens"), Some(Tier::Live));
         assert_eq!(Tier::parse("LENS"), Some(Tier::Live));
@@ -300,7 +387,10 @@ mod tests {
     fn frames_before_the_screen_settled_count_nothing() {
         let mut probe = Probe::new(Tier::Live, 60.0).unwrap();
         for _ in 0..200 {
-            assert_eq!(probe.frame(SETTLE_MS - 1, 50_000_000, Some(50_000_000)), None);
+            assert_eq!(
+                probe.frame(SETTLE_MS - 1, 50_000_000, Some(50_000_000)),
+                None
+            );
         }
         assert_eq!(probe.counts(), (0, 0));
         assert!(Probe::settled(SETTLE_MS));
@@ -312,8 +402,14 @@ mod tests {
         // 6.5 ms of work is over 70 % of 8.33 ms, but the frame landed on time.
         assert!(!probe.slow(6_500_000, Some(8_400_000)));
         assert!(probe.slow(6_500_000, Some(11_000_000)));
-        assert!(!probe.slow(5_000_000, Some(20_000_000)), "late for another reason than this work");
-        assert!(probe.slow(6_500_000, None), "no landing time: the work decides");
+        assert!(
+            !probe.slow(5_000_000, Some(20_000_000)),
+            "late for another reason than this work"
+        );
+        assert!(
+            probe.slow(6_500_000, None),
+            "no landing time: the work decides"
+        );
     }
 
     #[test]
@@ -327,7 +423,11 @@ mod tests {
         }
         assert_eq!(verdict, Some(Verdict::StepDown(Tier::Baked)));
         assert_eq!(frames, 7);
-        assert_eq!(probe.frame(SETTLE_MS, 1, Some(1)), None, "a decided probe counts no more");
+        assert_eq!(
+            probe.frame(SETTLE_MS, 1, Some(1)),
+            None,
+            "a decided probe counts no more"
+        );
     }
 
     #[test]
@@ -336,7 +436,11 @@ mod tests {
         for frame in 0..PROBE_FRAMES {
             // Six slow frames are still inside the 90th percentile.
             let slow = frame < 6;
-            let verdict = probe.frame(SETTLE_MS + u64::from(frame), if slow { 14_000_000 } else { 4_000_000 }, Some(if slow { 33_000_000 } else { 16_000_000 }));
+            let verdict = probe.frame(
+                SETTLE_MS + u64::from(frame),
+                if slow { 14_000_000 } else { 4_000_000 },
+                Some(if slow { 33_000_000 } else { 16_000_000 }),
+            );
             if frame + 1 < PROBE_FRAMES {
                 assert_eq!(verdict, None);
             } else {

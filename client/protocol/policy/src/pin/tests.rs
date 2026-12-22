@@ -98,7 +98,10 @@ fn throttle_and_grace_saturate_on_extreme_clock_values() {
         lock_until: i64::MAX,
         lock_boot: 1,
     };
-    assert_eq!(throttle::remaining_ms(extreme_lock, i64::MIN), throttle::MAX_MS);
+    assert_eq!(
+        throttle::remaining_ms(extreme_lock, i64::MIN),
+        throttle::MAX_MS
+    );
     assert_eq!(
         throttle::remaining_ms(
             throttle::State {

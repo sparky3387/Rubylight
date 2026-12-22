@@ -2,16 +2,13 @@
 //! perceptual slider <-> Q15 gain mapping, stereo pan label formatting, ducking conversion, and
 //! owner vs. guest control enablement.
 
-use rubylight_native_api::party_audio::{DuckingLevel, HostOutputMode, PartyAudioState, SlotMix};
+use rubylight_native_api::party_audio::{DuckingLevel, PartyAudioState, SlotMix};
 use rubylight_protocol::party_audio::{
-    DUCK_CLEAR_Q15, DUCK_OFF_Q15, DUCK_SUBTLE_Q15, MAX_GAME_GAIN_Q15, MAX_PAN_Q15, MIN_PAN_Q15,
-    UNITY_GAIN_Q15, gain_q15_to_pct, pan_pct_to_q15, pan_q15_to_pct, pct_to_gain_q15,
+    DUCK_CLEAR_Q15, DUCK_OFF_Q15, DUCK_SUBTLE_Q15, MAX_GAME_GAIN_Q15, UNITY_GAIN_Q15,
 };
 
 /// Slider step increment for gamepad D-pad left/right adjustments (5%).
 pub const SLIDER_STEP_PCT: i16 = 5;
-/// Coalescing interval for slider drag sends over `0x554C` (50 ms => <= 20 Hz).
-pub const SLIDER_COALESCE_MS: u64 = 50;
 
 /// Converts a slider percentage (`0..=100` for game, `0..=200` for voice) into a perceptual
 /// Q15 gain where `0 -> 0`, `100 -> 32768` (0 dB), and `200 -> 65535` (+6 dB), with a gentle
@@ -134,36 +131,10 @@ pub fn slot_controls_editable(state_active: bool, slot: &SlotMix) -> bool {
     state_active && !slot.is_self
 }
 
-/// Re-exports exact wire percentage/pan helpers for clients converting Native API <-> `0x554C`.
-pub fn wire_game_q15(pct: u16) -> u16 {
-    pct_to_gain_q15(pct, 100)
-}
-
-pub fn wire_voice_q15(pct: u16) -> u16 {
-    pct_to_gain_q15(pct, 200)
-}
-
-pub fn wire_pct(q15: u16) -> u16 {
-    gain_q15_to_pct(q15)
-}
-
-pub fn wire_pan_q15(pan_pct: i16) -> i16 {
-    pan_pct_to_q15(pan_pct).clamp(MIN_PAN_Q15, MAX_PAN_Q15)
-}
-
-pub fn wire_pan_pct(pan_q15: i16) -> i16 {
-    pan_q15_to_pct(pan_q15)
-}
-
-/// True when the host output mode is currently mirroring to PC speakers.
-pub fn is_couch_mirror(mode: HostOutputMode) -> bool {
-    mode == HostOutputMode::CouchMirror
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rubylight_native_api::party_audio::{HostOutputState, OwnMix};
+    use rubylight_native_api::party_audio::{HostOutputMode, HostOutputState, OwnMix};
 
     #[test]
     fn perceptual_slider_curve_round_trips_every_integer_percent() {

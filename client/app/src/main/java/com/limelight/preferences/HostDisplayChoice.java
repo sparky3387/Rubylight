@@ -1,7 +1,6 @@
 package com.limelight.preferences;
 
 import android.content.Context;
-import android.content.SharedPreferences;
 
 import com.limelight.R;
 import com.limelight.nvstream.http.NvApp;
@@ -86,16 +85,6 @@ public enum HostDisplayChoice {
 
     public static HostDisplayChoice loadMain(Context context) {
         return fromStored(android.preference.PreferenceManager.getDefaultSharedPreferences(context).getString(MAIN_PREF, null));
-    }
-
-    public static void saveMain(Context context, HostDisplayChoice choice) {
-        SharedPreferences.Editor editor = android.preference.PreferenceManager.getDefaultSharedPreferences(context).edit();
-        if (choice == HOST_DEFAULT) {
-            editor.remove(MAIN_PREF);
-        } else {
-            editor.putString(MAIN_PREF, choice.name());
-        }
-        editor.apply();
     }
 
     /** This PC's own choice, the PC's own setting included; {@link #forget} follows the main settings again. */

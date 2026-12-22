@@ -4,9 +4,36 @@
 
 #include "vulkan_renderer_internal.h"
 
+#include <array>
+
 namespace vkr {
 
 using namespace renderer_detail;
+
+namespace {
+
+// Frames dropped or replaced by one enqueue/vsync (at most FramePacer::kMaxQueuedFrames - 1).
+// Kept inline on the stack so the hot path never allocates; the vector is an overflow-only
+// fallback. Destruction happens after the queue lock is released so ~VideoFrame() never runs
+// while holding mutex_.
+class DeferredFrames {
+public:
+    void push(FramePtr frame) {
+        if (count_ < inline_.size()) {
+            inline_[count_++] = std::move(frame);
+        }
+        else {
+            overflow_.push_back(std::move(frame));
+        }
+    }
+
+private:
+    std::array<FramePtr, 8> inline_;
+    size_t count_ = 0;
+    std::vector<FramePtr> overflow_;
+};
+
+}  // namespace
 
 // ---------------------------------------------------------------------------------------------
 // Decoder side
@@ -92,14 +119,19 @@ void VulkanRenderer::onImageAvailable() {
     if (presentDirect) {
         // Direct on-arrival present after draining back-to-back images (avoids 1-3+ ms eventfd wakeup).
         std::lock_guard<std::mutex> renderLock(renderMutex_);
-        if (!renderStopped_) presentNewest();
+        if (!renderStopped_) {
+            presentNewest();
+            // The draw may have invalidated the surface or fallen back to a
+            // queued mode. Resume callbacks for rebuilds and timing reports.
+            if (vsyncParked_.load() && !drawsWithoutVsync()) wake(kWakeVsync);
+        }
     }
 }
 
 bool VulkanRenderer::enqueueFrame(FramePtr frame) {
     noteDecoded(*frame);
 
-    std::deque<FramePtr> dropped;
+    DeferredFrames dropped;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (closing_.load(std::memory_order_acquire)) return false;
@@ -107,7 +139,7 @@ bool VulkanRenderer::enqueueFrame(FramePtr frame) {
         trace_.frame(frame->timing, pending_.size() + 1, queueOverflowDrops_);
         pending_.push_back(std::move(frame));
         while (pending_.size() > pacer_.maxQueued()) {
-            dropped.push_back(std::move(pending_.front()));
+            dropped.push(std::move(pending_.front()));
             pending_.pop_front();
             queueOverflowDrops_++;
         }
@@ -118,10 +150,10 @@ bool VulkanRenderer::enqueueFrame(FramePtr frame) {
         std::lock_guard<std::mutex> renderLock(renderMutex_);
         if (!renderStopped_) presentAhead();
     } else if (presentOnArrival_) {
-        if (!frontBufferAligned_) presentDirect = true;
+        if (!frontBufferAligned_ || !frontBuffer_) presentDirect = true;
         else wake(kWakeFrame);
     }
-    if (vsyncParked_.load(std::memory_order_relaxed)) wake(kWakeVsync);
+    if (!presentDirect && vsyncParked_.load(std::memory_order_relaxed)) wake(kWakeVsync);
     return presentDirect;
 }
 
@@ -148,6 +180,14 @@ void VulkanRenderer::renderThreadMain() {
         ndk_->AChoreographer_registerRefreshRateCallback(choreographer_, &VulkanRenderer::onRefreshRateThunk, this);
         refreshRateCallbackRegistered_ = true;
     }
+    // In Lowest latency, learn the surface's on-arrival mode while MediaCodec
+    // starts. Otherwise even the first mailbox or shared frame waits for vsync
+    // and pays for swapchain creation. Leave HDR format choice to the stream.
+    if (!config_.tenBit && pacer_.mode() == PacingMode::MinLatency && !frontBufferAligned_) {
+        std::lock_guard<std::mutex> renderLock(renderMutex_);
+        if (!quit_ && !renderStopped_) ensureSwapchain();  // A not-yet-sized window retries on draw.
+    }
+
     ndk_->AChoreographer_postFrameCallback64(choreographer_, &VulkanRenderer::onVsyncThunk, this);
 
     if (frontBufferAligned_) {
@@ -189,9 +229,36 @@ void VulkanRenderer::onVsyncThunk(int64_t frameTimeNanos, void* data) {
 
 void VulkanRenderer::onRefreshRateThunk(int64_t vsyncPeriodNanos, void* data) {
     auto* self = static_cast<VulkanRenderer*>(data);
+    std::lock_guard<std::mutex> renderLock(self->renderMutex_);
     std::lock_guard<std::mutex> lock(self->mutex_);
+    if (vsyncPeriodNanos <= 0) {
+        return;
+    }
     self->trace_.period(vsyncPeriodNanos);
-    self->pacer_.setVsyncPeriod(vsyncPeriodNanos);
+    if (self->pacer_.setVsyncPeriod(vsyncPeriodNanos, true)) {
+        self->refreshRateChanged();
+    }
+    self->offsetPeriodNs_ = self->pacer_.vsyncPeriodNs();
+}
+
+// Under renderMutex_ and mutex_, for both OS changes and inferred transitions.
+void VulkanRenderer::refreshRateChanged() {
+    currentPeriodNs_ = pacer_.vsyncPeriodNs();
+    displayGen_++;
+    presentScheduler_.onRefreshRateChanged(currentPeriodNs_);
+    presentScheduler_.setAheadWindowNs(pacer_.presentAheadVsyncs() * currentPeriodNs_);
+    if (!frontBufferPaced_) {
+        pacer_.setPresentGuardNs(presentScheduler_.guardNs());
+    }
+}
+
+uint64_t VulkanRenderer::nextPresentId() {
+    uint64_t id = nextPresentId_++;
+    if (static_cast<uint32_t>(id) == 0) {
+        // Reserve 32-bit 0 for untagged presents in VK_GOOGLE_display_timing and traces.
+        id = nextPresentId_++;
+    }
+    return id;
 }
 
 int VulkanRenderer::onWakeThunk(int fd, int, void* data) {
@@ -220,6 +287,10 @@ void VulkanRenderer::onWake() {
             swapchainDirty_ = true;
         }
     }
+    bool lutChanged = false;
+    if (flags & kWakeLut) {
+        lutChanged = applyPendingLut();
+    }
 
     if ((flags & kWakeFrame) && presentAhead_ && !presentOnArrival_) {
         presentAhead();
@@ -232,8 +303,8 @@ void VulkanRenderer::onWake() {
         // the display take whichever was presented last before each vsync
         presentNewest();
     }
-    else if ((flags & kWakeHdr) && current_ && renderFrame(current_)) {
-        // Redrawn in the new output format
+    else if (((flags & kWakeHdr) || lutChanged) && current_ && renderFrame(current_)) {
+        // Redrawn in the new output format or LUT calibration state
     }
 }
 
@@ -330,49 +401,13 @@ void VulkanRenderer::presentNewest(int64_t targetVsyncNs) {
         // statistic. A front buffer is never presented as a new image, so it gets no reports;
         // its capture to present is counted up to the present.
         if (hasDisplayTimingExt_ && !frontBuffer_) {
-            presentId = nextPresentId_++;
+            presentId = nextPresentId();
         }
         trace_.immediate(now, frame->timing.hostPtsNs, presentId, targetVsyncNs);
     }
     if (renderFrame(frame, presentId, 0, false, 0, true)) {
         presentedFrames_++;
     }
-}
-
-void VulkanRenderer::trackVsyncPeriod(int64_t frameTimeNanos) {
-    // Refined even with the refresh rate callback, which only reports changes
-    if (lastVsyncNs_ != 0) {
-        const int64_t delta = frameTimeNanos - lastVsyncNs_;
-        vsyncDeltas_.push_back(delta);
-        if (vsyncDeltas_.size() > 60) {
-            vsyncDeltas_.pop_front();
-        }
-
-        std::lock_guard<std::mutex> lock(mutex_);
-        const int64_t period = pacer_.vsyncPeriodNs();
-        if (delta > period * 3 / 4 && delta < period * 5 / 4) {
-            const int64_t refined = period + (delta - period) / 16;
-            trace_.period(refined);
-            pacer_.setVsyncPeriod(refined);
-        }
-        else if (!refreshRateCallbackRegistered_ && vsyncDeltas_.size() == 60) {
-            // Without the refresh rate callback, the refresh rate changed if most recent
-            // intervals are far off. A single short one isn't enough: callbacks bunch up after
-            // a late one, and taking that for a new refresh rate threw the pacer off.
-            std::vector<int64_t>& sorted = sortScratch_;
-            sorted.assign(vsyncDeltas_.begin(), vsyncDeltas_.end());
-            std::nth_element(sorted.begin(), sorted.begin() + sorted.size() / 2, sorted.end());
-            const int64_t median = sorted[sorted.size() / 2];
-            if (median < period * 3 / 4 || median > period * 5 / 4) {
-                ALOGI("Vsync period changed to %" PRId64 " ns", median);
-                trace_.period(median);
-                pacer_.setVsyncPeriod(median);
-                vsyncDeltas_.clear();
-            }
-        }
-        offsetPeriodNs_ = pacer_.vsyncPeriodNs();
-    }
-    lastVsyncNs_ = frameTimeNanos;
 }
 
 void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
@@ -382,7 +417,18 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
 
     const int64_t callbackLateNs = nowNs() - frameTimeNanos;
     std::unique_lock<std::mutex> renderLock(renderMutex_);
-    trackVsyncPeriod(frameTimeNanos);
+    lastVsyncNs_ = frameTimeNanos;
+    {
+        // Use the very same deltas for mode detection and confirmation, including the
+        // triggering callback. On-arrival and paced rendering share this clock.
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (pacer_.trackVsync(frameTimeNanos)) {
+            ALOGI("Vsync period changed to %" PRId64 " ns", pacer_.vsyncPeriodNs());
+            trace_.period(pacer_.vsyncPeriodNs());
+            refreshRateChanged();
+        }
+        offsetPeriodNs_ = pacer_.vsyncPeriodNs();
+    }
     if (frontBufferPaced_) {
         // A frame is committed to a scan only if it can be drawn in time for it
         const int64_t leadNs = alignedLeadNs();
@@ -392,7 +438,7 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
 
     FramePtr frame;
     uint64_t presentId = 0;
-    std::deque<FramePtr> skipped;
+    DeferredFrames skipped;
     if (!presentOnArrival_) {
         std::lock_guard<std::mutex> lock(mutex_);
         FrameTiming timings[FramePacer::kMaxQueuedFrames];
@@ -401,9 +447,9 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
             timings[i] = pending_[i]->timing;
         }
 
-        const int choice = pacer_.onVsync(frameTimeNanos, timings, count);
+        const int choice = pacer_.chooseFrame(timings, count);
         if (choice >= 0 && hasDisplayTimingExt_) {
-            presentId = nextPresentId_++;
+            presentId = nextPresentId();
         }
         currentVsyncNs_ = frameTimeNanos;
         currentPeriodNs_ = pacer_.vsyncPeriodNs();
@@ -411,7 +457,7 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
                      callbackLateNs, presentId, hasDisplayTimingExt_ ? presentScheduler_.delayVsyncs() : 0);
         if (choice >= 0) {
             for (int i = 0; i < choice; i++) {
-                skipped.push_back(std::move(pending_.front()));
+                skipped.push(std::move(pending_.front()));
                 pending_.pop_front();
             }
             frame = std::move(pending_.front());
@@ -455,11 +501,21 @@ void VulkanRenderer::onVsync(int64_t frameTimeNanos) {
     ndk_->AChoreographer_postFrameCallback64(choreographer_, &VulkanRenderer::onVsyncThunk, this);
 }
 
+// Under renderMutex_. Continuous refresh scans the image without app work.
+// A direct draw on the reader thread checks the surface even while parked.
+bool VulkanRenderer::drawsWithoutVsync() const {
+    // Keep sampling intervals on older devices without refresh rate notifications.
+    return sharedImagePresented_ && !frontBufferAligned_ && !warpApi_ && !swapchainDirty_ &&
+           ndk_->AChoreographer_registerRefreshRateCallback && !traceRecording_.load(std::memory_order_relaxed) &&
+           pendingPresents_.empty();
+}
+
 // Whether the vsync callbacks can stop until the next frame arrives: no frame waiting, no present
 // still to be reported, and none of the work that runs at every vsync (keep-alive, frame warp,
 // aligned draws, a swapchain to rebuild), and no new frame shown for
 // kKeepAliveAfterNs (the stream has paused).
 bool VulkanRenderer::canParkVsync() {
+    if (drawsWithoutVsync()) return true;
     if (keepAliveNs_ > 0 || warpApi_ || swapchainDirty_ || !alignedDraws_.empty() || quit_) {
         return false;
     }
@@ -506,7 +562,7 @@ void VulkanRenderer::keepAlive() {
             return;
         }
         if (hasDisplayTimingExt_) {
-            presentId = nextPresentId_++;
+            presentId = nextPresentId();
         }
         trace_.keepAlive(now, presentId);
     }
@@ -521,8 +577,10 @@ void VulkanRenderer::keepAlive() {
 // only while the view turns.
 bool VulkanRenderer::warpRefresh(int64_t vsyncNs) {
     // Without a time to present it at, a FIFO swapchain would show it ahead of the next new frame
-    // presented for the same vsync, a vsync late; a front buffer is not presented again
-    if (!warpApi_ || !current_ || swapchainDirty_ || frontBuffer_ || !(hasDisplayTimingExt_ || presentOnArrival_) ||
+    // presented for the same vsync, a vsync late. An on-arrival front buffer can
+    // redraw in place, while an aligned one must wait for its scheduled draw.
+    if (!warpApi_ || !current_ || swapchainDirty_ || (frontBuffer_ && frontBufferAligned_) ||
+            !(hasDisplayTimingExt_ || presentOnArrival_) ||
             lastPresentNs_ >= vsyncNs || warpDueNs_ > vsyncNs + currentPeriodNs_ / 4) {
         return false;
     }
@@ -537,6 +595,15 @@ bool VulkanRenderer::warpRefresh(int64_t vsyncNs) {
     if (!frameWarpMoved(warpDrawn_.px[0], warpDrawn_.px[1], warpDrawn_.cross[0], warpDrawn_.cross[1],
                         active ? out[2] : 0.0f, active ? out[3] : 0.0f,
                         active ? out[10] : 0.0f, active ? out[11] : 0.0f)) {
+        if (!active && warpDrawn_.px[0] == 0.0f && warpDrawn_.px[1] == 0.0f &&
+                warpDrawn_.cross[0] == 0.0f && warpDrawn_.cross[1] == 0.0f) {
+            warpDrawn_.active = false;
+            if (presentAhead_ && warpHoldsAhead_) {
+                warpHoldsAhead_ = false;
+                std::lock_guard<std::mutex> lock(mutex_);
+                pacer_.setPresentAhead(presentsAhead());
+            }
+        }
         return false;
     }
 
@@ -548,7 +615,7 @@ bool VulkanRenderer::warpRefresh(int64_t vsyncNs) {
             return false;
         }
         if (hasDisplayTimingExt_) {
-            presentId = nextPresentId_++;
+            presentId = nextPresentId();
         }
         trace_.keepAlive(nowNs(), presentId);
     }
@@ -591,7 +658,7 @@ void VulkanRenderer::presentAhead() {
             pacer_.onPresentedAhead(showVsyncNs);
             frame = std::move(pending_.front());
             pending_.pop_front();
-            presentId = nextPresentId_++;
+            presentId = nextPresentId();
 
             // Replacing the last frame presented ahead at the same vsync: the compositor won't
             // show that one, by design

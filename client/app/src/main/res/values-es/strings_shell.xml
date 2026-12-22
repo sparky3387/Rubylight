@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">Portátil</string>
     <string name="title_control_center_scale">Tamaño del Centro de control</string>
     <string name="summary_control_center_scale">Ajusta el tamaño del Centro de control en transmisión sin escalar el vídeo del juego. Automático sigue la Escala de interfaz.</string>
+    <string name="host_menu_hibernate">Hibernar PC</string>
+    <string name="host_hibernate_title">¿Hibernar %1$s?</string>
+    <string name="host_hibernate_message">El PC guarda su sesión en el disco y se apaga.</string>
+    <string name="host_hibernate_action">Hibernar</string>
+    <string name="host_hibernate_accepted">%1$s está hibernando</string>
+    <string name="host_hibernate_refused_title">No se pudo hibernar %1$s</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s podría seguir hibernando</string>
+    <string name="title_home_artwork">Fondo de Inicio</string>
+    <string name="summary_home_artwork">Muestra el arte del juego destacado detrás de Inicio. Desactívalo para un fondo liso; las carátulas y páginas de juegos no cambian.</string>
+    <string name="host_menu_manage">Gestionar PC</string>
 </resources>

@@ -6,6 +6,10 @@ use rubylight_protocol::pyrowave::push_container;
 
 use super::*;
 
+#[cfg(any(windows, target_os = "linux"))]
+#[path = "gpu_tests_common.rs"]
+pub(super) mod gpu_common;
+
 #[test]
 fn the_block_set_holds_what_a_frame_pushed_and_forgets_it_with_the_next() {
     let mut set = BlockSet::default();
@@ -14,17 +18,28 @@ fn the_block_set_holds_what_a_frame_pushed_and_forgets_it_with_the_next() {
     assert!(!set.insert(64), "a record already pushed");
     assert!(!set.is_empty());
     assert!([0, 5, 64, 130].iter().all(|&i| set.contains(i)));
-    assert!([1, 63, 65, 129, 131, 1 << 20].iter().all(|&i| !set.contains(i)));
+    assert!(
+        [1, 63, 65, 129, 131, 1 << 20]
+            .iter()
+            .all(|&i| !set.contains(i))
+    );
     // The highest index a record can name (24 bits) fits.
     let top = (1u32 << 24) - 1;
     assert!(set.insert(top) && set.contains(top));
     set.clear();
     assert!(set.is_empty());
-    assert!([0, 5, 64, 130, top].iter().all(|&i| !set.contains(i)), "the next frame starts empty");
+    assert!(
+        [0, 5, 64, 130, top].iter().all(|&i| !set.contains(i)),
+        "the next frame starts empty"
+    );
     assert!(set.insert(64), "and takes the same records again");
     let words = set.words.len();
     set.clear();
-    assert_eq!(set.words.len(), words, "the map keeps its size across frames");
+    assert_eq!(
+        set.words.len(),
+        words,
+        "the map keeps its size across frames"
+    );
 }
 
 /// `cargo test -p nightjar-desktop --release -- --ignored --nocapture block_set_against_a_hash_set`:
@@ -34,49 +49,88 @@ fn the_block_set_holds_what_a_frame_pushed_and_forgets_it_with_the_next() {
 #[ignore = "manual CPU timing"]
 fn block_set_against_a_hash_set() {
     const RECORDS: u32 = 24_300;
-    let median = |mut v: Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
     let mut set = BlockSet::default();
-    let bitmap: Vec<f64> = (0..500).map(|_| {
-        let start = Instant::now();
-        set.clear();
-        for i in 0..RECORDS { set.insert(i); }
-        let found = (0..RECORDS).filter(|&i| set.contains(i)).count();
-        assert_eq!(found, RECORDS as usize);
-        start.elapsed().as_secs_f64() * 1e3
-    }).collect();
+    let bitmap: Vec<f64> = (0..500)
+        .map(|_| {
+            let start = Instant::now();
+            set.clear();
+            for i in 0..RECORDS {
+                set.insert(i);
+            }
+            let found = (0..RECORDS).filter(|&i| set.contains(i)).count();
+            assert_eq!(found, RECORDS as usize);
+            start.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
     let mut hashed = std::collections::HashSet::new();
-    let hash: Vec<f64> = (0..500).map(|_| {
-        let start = Instant::now();
-        hashed.clear();
-        for i in 0..RECORDS { hashed.insert(i); }
-        let found = (0..RECORDS).filter(|i| hashed.contains(i)).count();
-        assert_eq!(found, RECORDS as usize);
-        start.elapsed().as_secs_f64() * 1e3
-    }).collect();
-    println!("{RECORDS} records, insert and look up, ms per frame (median of 500): bitmap {:.4}, HashSet {:.4}", median(bitmap), median(hash));
+    let hash: Vec<f64> = (0..500)
+        .map(|_| {
+            let start = Instant::now();
+            hashed.clear();
+            for i in 0..RECORDS {
+                hashed.insert(i);
+            }
+            let found = (0..RECORDS).filter(|i| hashed.contains(i)).count();
+            assert_eq!(found, RECORDS as usize);
+            start.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    println!(
+        "{RECORDS} records, insert and look up, ms per frame (median of 500): bitmap {:.4}, HashSet {:.4}",
+        median(bitmap),
+        median(hash)
+    );
 }
 
 #[test]
 fn a_linux_decode_splits_at_the_submit_when_it_is_known() {
     let start = Instant::now();
     let later = start + std::time::Duration::from_millis(3);
-    assert_eq!(submit_split(start, Some(later)), later, "submit up to there, the GPU after");
-    assert_eq!(submit_split(start, None), start, "unknown: the whole call is the GPU wait");
-    assert_eq!(submit_split(later, Some(start)), later, "a mark from an earlier decode is not this one's");
+    assert_eq!(
+        submit_split(start, Some(later)),
+        later,
+        "submit up to there, the GPU after"
+    );
+    assert_eq!(
+        submit_split(start, None),
+        start,
+        "unknown: the whole call is the GPU wait"
+    );
+    assert_eq!(
+        submit_split(later, Some(start)),
+        later,
+        "a mark from an earlier decode is not this one's"
+    );
 }
 
 #[test]
 fn half_storage_rounds_ties_to_even() {
-    for (value, bits) in [(0.0, 0), (-0.0, 0x8000), (1.0, 0x3c00), (-2.0, 0xc000), (65504.0, 0x7bff),
-        (2.0f32.powi(-24), 1), (2.0f32.powi(-14), 0x0400), (1.0 + 2.0f32.powi(-11), 0x3c00)] {
+    for (value, bits) in [
+        (0.0, 0),
+        (-0.0, 0x8000),
+        (1.0, 0x3c00),
+        (-2.0, 0xc000),
+        (65504.0, 0x7bff),
+        (2.0f32.powi(-24), 1),
+        (2.0f32.powi(-14), 0x0400),
+        (1.0 + 2.0f32.powi(-11), 0x3c00),
+    ] {
         assert_eq!(half(value), bits);
     }
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("f16c") {
         let values: Vec<_> = (-32768..32768).map(|i| i as f32 / 32768.0).collect();
         let mut row = vec![[0; 4]; values.len()];
-        unsafe { pack_half_row(&mut row, [&values; 3]); }
-        for (pixel, value) in row.iter().zip(values) { assert_eq!(*pixel, [half(value), half(value), half(value), 0x3c00]); }
+        unsafe {
+            pack_half_row(&mut row, [&values; 3]);
+        }
+        for (pixel, value) in row.iter().zip(values) {
+            assert_eq!(*pixel, [half(value), half(value), half(value), 0x3c00]);
+        }
     }
 }
 
@@ -85,10 +139,30 @@ fn reference_codec_matches_all_chroma_and_bit_depths() {
     // Generated by a0d2e71's encoder and Vulkan decoder (FP32 storage) from
     // ramps with sharp edges; odd 4:4:4 dimensions also exercise band padding.
     let fixtures: [(&[u8], &[u8], bool, bool); 4] = [
-        (include_bytes!("../../../tests/fixtures/pyrowave-420-8.bin"), include_bytes!("../../../tests/fixtures/pyrowave-420-8.yuv"), false, false),
-        (include_bytes!("../../../tests/fixtures/pyrowave-444-8.bin"), include_bytes!("../../../tests/fixtures/pyrowave-444-8.yuv"), true, false),
-        (include_bytes!("../../../tests/fixtures/pyrowave-420-10.bin"), include_bytes!("../../../tests/fixtures/pyrowave-420-10.yuv"), false, true),
-        (include_bytes!("../../../tests/fixtures/pyrowave-444-10.bin"), include_bytes!("../../../tests/fixtures/pyrowave-444-10.yuv"), true, true),
+        (
+            include_bytes!("../../../tests/fixtures/pyrowave-420-8.bin"),
+            include_bytes!("../../../tests/fixtures/pyrowave-420-8.yuv"),
+            false,
+            false,
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/pyrowave-444-8.bin"),
+            include_bytes!("../../../tests/fixtures/pyrowave-444-8.yuv"),
+            true,
+            false,
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/pyrowave-420-10.bin"),
+            include_bytes!("../../../tests/fixtures/pyrowave-420-10.yuv"),
+            false,
+            true,
+        ),
+        (
+            include_bytes!("../../../tests/fixtures/pyrowave-444-10.bin"),
+            include_bytes!("../../../tests/fixtures/pyrowave-444-10.yuv"),
+            true,
+            true,
+        ),
     ];
     for (data, golden, full, ten) in fixtures {
         let (width, height) = if full { (131, 97) } else { (132, 98) };
@@ -99,15 +173,26 @@ fn reference_codec_matches_all_chroma_and_bit_depths() {
         let mut error = 0.0f32;
         for p in 0..3 {
             let shift = usize::from(p != 0 && !full);
-            for y in 0..height >> shift { for x in 0..width >> shift {
-                let expected = if ten {
-                    let v = u16::from_le_bytes([golden[offset], golden[offset + 1]]); offset += 2; v
-                } else { let v = u16::from(golden[offset]); offset += 1; v };
-                let actual = decoder.sample(p, x << shift, y << shift) * max;
-                error = error.max((actual - f32::from(expected)).abs());
-            } }
+            for y in 0..height >> shift {
+                for x in 0..width >> shift {
+                    let expected = if ten {
+                        let v = u16::from_le_bytes([golden[offset], golden[offset + 1]]);
+                        offset += 2;
+                        v
+                    } else {
+                        let v = u16::from(golden[offset]);
+                        offset += 1;
+                        v
+                    };
+                    let actual = decoder.sample(p, x << shift, y << shift) * max;
+                    error = error.max((actual - f32::from(expected)).abs());
+                }
+            }
         }
-        assert!(error < 1.1, "444={full}, 10-bit={ten}, maximum error={error} code values");
+        assert!(
+            error < 1.1,
+            "444={full}, 10-bit={ten}, maximum error={error} code values"
+        );
         assert_eq!(offset, golden.len());
     }
 }
@@ -119,7 +204,9 @@ fn empty_frame_is_neutral_and_changed_geometry_is_rejected() {
     frame.extend_from_slice(&(0x8000_0000u32 | 127 | (127 << 14)).to_le_bytes());
     frame.extend_from_slice(&(1u32 << 26).to_le_bytes());
     decoder.decode(&frame).unwrap();
-    for plane in 0..3 { assert_eq!(decoder.sample(plane, 127, 127), 0.5); }
+    for plane in 0..3 {
+        assert_eq!(decoder.sample(plane, 127, 127), 0.5);
+    }
     frame[8] = 126;
     assert!(decoder.decode(&frame).is_err());
     assert!(Decoder::new(16384, 16384, false).is_err());
@@ -132,16 +219,43 @@ fn coefficient_signs_swizzle_and_truncation() {
     block.push(0b10101010);
     block.resize(24, 0);
     let mut out = [0.0; 1024];
-    decode_block(&block, &mut out).unwrap();
+    let mut magnitudes = [0u32; 1024];
+    decode_block(&block, &mut out, 32, (32, 32), &mut magnitudes).unwrap();
     assert!(out[0] > 0.0 && out[64] < 0.0 && out[128] > 0.0 && out[192] < 0.0);
     assert_eq!(out.iter().filter(|v| **v != 0.0).count(), 8);
-    assert!(decode_block(&block[..19], &mut out).is_err());
+    assert!(decode_block(&block[..19], &mut out, 32, (32, 32), &mut magnitudes).is_err());
+}
+
+#[test]
+fn reused_magnitude_scratch_does_not_leak_into_an_empty_block_marker() {
+    // First record fills block 0's magnitudes; the second record has an active ballot
+    // entry with an all-zero control word (empty 8x8 block marker), which must decode
+    // to zero coefficients even with the same dirty scratch.
+    let mut filled = vec![1, 0, 6, 0, 128, 0, 0, 0, 0x55, 0x55, 0x60];
+    filled.extend_from_slice(&[1; 8]);
+    filled.push(0b10101010);
+    filled.resize(24, 0);
+    let mut empty = vec![1, 0, 6, 0, 128, 0, 0, 0, 0, 0, 0x60];
+    empty.resize(12, 0);
+    let mut scratch = [0u32; 1024];
+    let mut first = [0.0; 1024];
+    decode_block(&filled, &mut first, 32, (32, 32), &mut scratch).unwrap();
+    assert!(first.iter().any(|v| *v != 0.0));
+    let mut second = [0.0; 1024];
+    decode_block(&empty, &mut second, 32, (32, 32), &mut scratch).unwrap();
+    assert!(
+        second.iter().all(|v| *v == 0.0),
+        "empty block marker left stale values"
+    );
 }
 
 /// The legacy container of a fixture as one bitstream: the sequence header, then blocks.
 pub(super) fn bitstream(container: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    assert!(push_container(container, |packet| { out.extend_from_slice(packet); true }));
+    assert!(push_container(container, |packet| {
+        out.extend_from_slice(packet);
+        true
+    }));
     out
 }
 
@@ -153,9 +267,17 @@ pub(super) fn host_packets(bitstream: &[u8]) -> Vec<(u32, Vec<u8>)> {
     while at < bitstream.len() {
         let length = ((word(bitstream, at) >> 16) & 0xfff) as usize * 4;
         let limit = if payloads.len() == 1 { 1400 - 16 } else { 1400 };
-        assert!(length <= limit, "the fixture has a record larger than a packet");
-        if payloads.last().unwrap().len() + length > limit { payloads.push(Vec::new()); }
-        payloads.last_mut().unwrap().extend_from_slice(&bitstream[at..at + length]);
+        assert!(
+            length <= limit,
+            "the fixture has a record larger than a packet"
+        );
+        if payloads.last().unwrap().len() + length > limit {
+            payloads.push(Vec::new());
+        }
+        payloads
+            .last_mut()
+            .unwrap()
+            .extend_from_slice(&bitstream[at..at + length]);
         at += length;
     }
     let last = payloads.last().unwrap().len() + if payloads.len() == 1 { 16 } else { 0 };
@@ -164,12 +286,20 @@ pub(super) fn host_packets(bitstream: &[u8]) -> Vec<(u32, Vec<u8>)> {
     first.extend_from_slice(&payloads[0]);
     payloads[0] = first;
     let count = payloads.len();
-    payloads.into_iter().enumerate().map(|(i, payload)| {
-        let mut flags = PACKET_RECORD_START;
-        if i == 0 { flags |= PACKET_FRAME_START; }
-        if i == count - 1 { flags |= PACKET_FRAME_END; }
-        (flags, payload)
-    }).collect()
+    payloads
+        .into_iter()
+        .enumerate()
+        .map(|(i, payload)| {
+            let mut flags = PACKET_RECORD_START;
+            if i == 0 {
+                flags |= PACKET_FRAME_START;
+            }
+            if i == count - 1 {
+                flags |= PACKET_FRAME_END;
+            }
+            (flags, payload)
+        })
+        .collect()
 }
 
 /// The packets that arrived, in order, the one after a gap not contiguous.
@@ -177,8 +307,14 @@ pub(super) fn arrived(packets: &[(u32, Vec<u8>)], lost: &[usize]) -> Vec<(u32, V
     let mut out = Vec::new();
     let mut previous = None;
     for (i, (flags, payload)) in packets.iter().enumerate() {
-        if lost.contains(&i) { continue; }
-        let contiguous = if previous == Some(i.wrapping_sub(1)) { rubylight_protocol::pyrowave::PACKET_CONTIGUOUS } else { 0 };
+        if lost.contains(&i) {
+            continue;
+        }
+        let contiguous = if previous == Some(i.wrapping_sub(1)) {
+            rubylight_protocol::pyrowave::PACKET_CONTIGUOUS
+        } else {
+            0
+        };
         out.push((flags | contiguous, payload.clone()));
         previous = Some(i);
     }
@@ -197,17 +333,27 @@ pub(super) fn envelope(packets: &[(u32, Vec<u8>)]) -> Vec<u8> {
 }
 
 /// Decodes each frame whole and chunk by chunk: the same planes and loss, frame after frame.
-fn decode_both(width: usize, height: usize, full: bool, frames: &[Vec<(u32, Vec<u8>)>]) -> (Decoder, Decoder) {
+fn decode_both(
+    width: usize,
+    height: usize,
+    full: bool,
+    frames: &[Vec<(u32, Vec<u8>)>],
+) -> (Decoder, Decoder) {
     let mut whole = Decoder::new(width, height, full).unwrap();
     let mut early = Decoder::new(width, height, full).unwrap();
     for packets in frames {
         let data = envelope(packets);
         whole.coefficients(&data).unwrap();
-        for (i, (flags, payload)) in packets.iter().enumerate() { early.chunk(i == 0, *flags, payload); }
+        for (i, (flags, payload)) in packets.iter().enumerate() {
+            early.chunk(i == 0, *flags, payload);
+        }
         early.coefficients(&data).unwrap();
         assert_eq!(early.source, Source::Early);
         assert_eq!(whole.source, Source::Frame);
-        assert!(early.first_block_us > 0 && whole.first_block_us == 0, "only an early frame has a first-block time");
+        assert!(
+            early.first_block_us > 0 && whole.first_block_us == 0,
+            "only an early frame has a first-block time"
+        );
         assert!(early.planes == whole.planes, "the planes differ");
         assert_eq!(early.loss_percent, whole.loss_percent);
     }
@@ -216,10 +362,30 @@ fn decode_both(width: usize, height: usize, full: bool, frames: &[Vec<(u32, Vec<
 
 pub(super) fn fixture(which: usize) -> (&'static [u8], usize, usize, bool) {
     match which {
-        0 => (include_bytes!("../../../tests/fixtures/pyrowave-420-8.bin"), 132, 98, false),
-        1 => (include_bytes!("../../../tests/fixtures/pyrowave-420-10.bin"), 132, 98, false),
-        2 => (include_bytes!("../../../tests/fixtures/pyrowave-444-8.bin"), 131, 97, true),
-        _ => (include_bytes!("../../../tests/fixtures/pyrowave-444-10.bin"), 131, 97, true),
+        0 => (
+            include_bytes!("../../../tests/fixtures/pyrowave-420-8.bin"),
+            132,
+            98,
+            false,
+        ),
+        1 => (
+            include_bytes!("../../../tests/fixtures/pyrowave-420-10.bin"),
+            132,
+            98,
+            false,
+        ),
+        2 => (
+            include_bytes!("../../../tests/fixtures/pyrowave-444-8.bin"),
+            131,
+            97,
+            true,
+        ),
+        _ => (
+            include_bytes!("../../../tests/fixtures/pyrowave-444-10.bin"),
+            131,
+            97,
+            true,
+        ),
     }
 }
 
@@ -232,11 +398,17 @@ fn early_chunks_decode_exactly_like_the_whole_frame() {
         assert!(packets.len() >= 2, "the fixture spans packets");
         let records = (word(&bits, 4) & 0xff_ffff) as usize;
         let (whole, early) = decode_both(width, height, full, &[arrived(&packets, &[])]);
-        assert_eq!(early.early_blocks, records, "every block was decoded before the frame completed");
+        assert_eq!(
+            early.early_blocks, records,
+            "every block was decoded before the frame completed"
+        );
         // The envelope path agrees with the legacy container of the same blocks.
         let mut legacy = Decoder::new(width, height, full).unwrap();
         legacy.coefficients(container).unwrap();
-        assert!(legacy.planes == whole.planes, "the envelope and the legacy container differ");
+        assert!(
+            legacy.planes == whole.planes,
+            "the envelope and the legacy container differ"
+        );
         early.coefficient_frame().unwrap();
     }
 }
@@ -244,19 +416,31 @@ fn early_chunks_decode_exactly_like_the_whole_frame() {
 /// The fixture's records cut into packets of `piece` bytes wherever the cut falls, so a
 /// record runs over several packets: only the first has RECORD_START, the others continue it.
 pub(super) fn spanning_packets(bitstream: &[u8], piece: usize) -> Vec<(u32, Vec<u8>)> {
-    use rubylight_protocol::pyrowave::{PACKET_CONTIGUOUS, PACKET_FRAME_END, PACKET_FRAME_START, PACKET_RECORD_START};
+    use rubylight_protocol::pyrowave::{
+        PACKET_CONTIGUOUS, PACKET_FRAME_END, PACKET_FRAME_START, PACKET_RECORD_START,
+    };
     let pieces: Vec<&[u8]> = bitstream[8..].chunks(piece).collect();
     let count = pieces.len();
     let last = pieces[count - 1].len() + if count == 1 { 16 } else { 0 };
     let mut prefix = vec![1, 0, 0, 0, last as u8, (last >> 8) as u8, 0, 0];
     prefix.extend_from_slice(&bitstream[..8]);
-    pieces.iter().enumerate().map(|(i, piece)| {
-        let mut flags = if i == 0 { PACKET_FRAME_START | PACKET_RECORD_START } else { PACKET_CONTIGUOUS };
-        if i == count - 1 { flags |= PACKET_FRAME_END; }
-        let mut payload = if i == 0 { prefix.clone() } else { Vec::new() };
-        payload.extend_from_slice(piece);
-        (flags, payload)
-    }).collect()
+    pieces
+        .iter()
+        .enumerate()
+        .map(|(i, piece)| {
+            let mut flags = if i == 0 {
+                PACKET_FRAME_START | PACKET_RECORD_START
+            } else {
+                PACKET_CONTIGUOUS
+            };
+            if i == count - 1 {
+                flags |= PACKET_FRAME_END;
+            }
+            let mut payload = if i == 0 { prefix.clone() } else { Vec::new() };
+            payload.extend_from_slice(piece);
+            (flags, payload)
+        })
+        .collect()
 }
 
 #[test]
@@ -267,10 +451,16 @@ fn records_spanning_packets_decode_early_like_the_whole_frame() {
         let records = (word(&bits, 4) & 0xff_ffff) as usize;
         for piece in [97, 300, 1000] {
             let packets = spanning_packets(&bits, piece);
-            assert!(packets.len() > 3, "the fixture spans packets at {piece} bytes");
+            assert!(
+                packets.len() > 3,
+                "the fixture spans packets at {piece} bytes"
+            );
             // Two frames, so the second can reuse the first's decoder state.
             let (whole, early) = decode_both(width, height, full, &[packets.clone(), packets]);
-            assert_eq!(early.early_blocks, records, "fixture {which}, {piece}-byte packets");
+            assert_eq!(
+                early.early_blocks, records,
+                "fixture {which}, {piece}-byte packets"
+            );
             assert_eq!(early.loss_percent, 0.0);
             early.coefficient_frame().unwrap();
             drop(whole);
@@ -285,7 +475,12 @@ fn early_chunks_with_lost_packets_give_the_whole_frames_picture() {
     let first = host_packets(&bitstream(older));
     let second = host_packets(&bitstream(newer));
     let count = second.len();
-    for lost in [vec![1], vec![1, count - 2], vec![count - 1], (1..count - 1).step_by(2).collect()] {
+    for lost in [
+        vec![1],
+        vec![1, count - 2],
+        vec![count - 1],
+        (1..count - 1).step_by(2).collect(),
+    ] {
         // The second frame lacks packets; its missing records come from the first.
         let frames = [arrived(&first, &[]), arrived(&second, &lost)];
         let (whole, early) = decode_both(width, height, full, &frames);
@@ -305,7 +500,9 @@ fn chunks_that_do_not_match_the_frame_decode_it_whole() {
     // A chunk the queue dropped.
     let mut early = Decoder::new(width, height, full).unwrap();
     for (i, (flags, payload)) in packets.iter().enumerate() {
-        if i != 1 { early.chunk(i == 0, *flags, payload); }
+        if i != 1 {
+            early.chunk(i == 0, *flags, payload);
+        }
     }
     early.coefficients(&data).unwrap();
     assert_eq!((early.source, early.early_blocks), (Source::Fallback, 0));
@@ -314,7 +511,9 @@ fn chunks_that_do_not_match_the_frame_decode_it_whole() {
     // Chunks of a frame whose start the decoder never saw (the queue dropped its first
     // chunk) count as a fallback, once: the next frame is not marked.
     let mut early = Decoder::new(width, height, full).unwrap();
-    for (flags, payload) in &packets[1..] { early.chunk(false, *flags, payload); }
+    for (flags, payload) in &packets[1..] {
+        early.chunk(false, *flags, payload);
+    }
     early.coefficients(&data).unwrap();
     assert_eq!((early.source, early.first_block_us), (Source::Fallback, 0));
     assert!(early.planes == whole.planes);
@@ -323,12 +522,18 @@ fn chunks_that_do_not_match_the_frame_decode_it_whole() {
 
     // A frame over the packet budget is refused and leaves no early state behind.
     let mut early = Decoder::new(width, height, full).unwrap();
-    for (i, (flags, payload)) in packets.iter().enumerate() { early.chunk(i == 0, *flags, payload); }
+    for (i, (flags, payload)) in packets.iter().enumerate() {
+        early.chunk(i == 0, *flags, payload);
+    }
     let oversized = vec![0u8; rubylight_protocol::pyrowave::MAX_FRAME_BYTES + 1];
     assert!(early.coefficients(&oversized).is_err());
     assert_eq!((early.source, early.early_blocks), (Source::Frame, 0));
     early.coefficients(&data).unwrap();
-    assert_eq!(early.source, Source::Frame, "the refused frame took the early state with it");
+    assert_eq!(
+        early.source,
+        Source::Frame,
+        "the refused frame took the early state with it"
+    );
 
     // A chunk the decoder cannot parse.
     let mut early = Decoder::new(width, height, full).unwrap();
@@ -341,8 +546,12 @@ fn chunks_that_do_not_match_the_frame_decode_it_whole() {
 
     // Chunks of an abandoned frame do not leak into the next one.
     let mut early = Decoder::new(width, height, full).unwrap();
-    for (i, (flags, payload)) in packets.iter().enumerate().take(3) { early.chunk(i == 0, *flags, payload); }
-    for (i, (flags, payload)) in packets.iter().enumerate() { early.chunk(i == 0, *flags, payload); }
+    for (i, (flags, payload)) in packets.iter().enumerate().take(3) {
+        early.chunk(i == 0, *flags, payload);
+    }
+    for (i, (flags, payload)) in packets.iter().enumerate() {
+        early.chunk(i == 0, *flags, payload);
+    }
     early.coefficients(&data).unwrap();
     assert_eq!(early.source, Source::Early);
     assert!(early.planes == whole.planes);
@@ -370,26 +579,48 @@ fn a_skipped_frame_leaves_the_records_cache_where_decoding_it_would_have() {
     // A cache that never took the skipped frame fills the loss from the frame before it.
     let mut stale = started();
     stale.coefficients(&after_data).unwrap();
-    assert!(stale.planes != decoded.planes, "the fixtures tell the two caches apart");
+    assert!(
+        stale.planes != decoded.planes,
+        "the fixtures tell the two caches apart"
+    );
 
     // What the decoder had of the skipped frame's chunks: none, all, all but one the queue
     // dropped, all but the first, and only the first two.
     let count = skipped.len();
-    let had: [Vec<usize>; 5] = [Vec::new(), (0..count).collect(), (0..count).filter(|i| *i != 1).collect(),
-        (1..count).collect(), (0..2).collect()];
+    let had: [Vec<usize>; 5] = [
+        Vec::new(),
+        (0..count).collect(),
+        (0..count).filter(|i| *i != 1).collect(),
+        (1..count).collect(),
+        (0..2).collect(),
+    ];
     for chunks in &had {
         for early_after in [false, true] {
             let mut decoder = started();
-            for &i in chunks { decoder.chunk(i == 0, skipped[i].0, &skipped[i].1); }
+            for &i in chunks {
+                decoder.chunk(i == 0, skipped[i].0, &skipped[i].1);
+            }
             decoder.skip(&skipped_data);
-            assert_eq!((decoder.source, decoder.early_blocks, decoder.first_block_us), (Source::Frame, 0, 0));
+            assert_eq!(
+                (decoder.source, decoder.early_blocks, decoder.first_block_us),
+                (Source::Frame, 0, 0)
+            );
             if early_after {
-                for (i, (flags, payload)) in after.iter().enumerate() { decoder.chunk(i == 0, *flags, payload); }
+                for (i, (flags, payload)) in after.iter().enumerate() {
+                    decoder.chunk(i == 0, *flags, payload);
+                }
             }
             decoder.coefficients(&after_data).unwrap();
-            let source = if early_after { Source::Early } else { Source::Frame };
+            let source = if early_after {
+                Source::Early
+            } else {
+                Source::Frame
+            };
             assert_eq!(decoder.source, source, "chunks {chunks:?}");
-            assert!(decoder.planes == decoded.planes, "chunks {chunks:?}, early {early_after}");
+            assert!(
+                decoder.planes == decoded.planes,
+                "chunks {chunks:?}, early {early_after}"
+            );
             assert_eq!(decoder.loss_percent, decoded.loss_percent);
         }
     }
@@ -397,8 +628,13 @@ fn a_skipped_frame_leaves_the_records_cache_where_decoding_it_would_have() {
     // A frame that is no records envelope leaves the cache alone, and its chunks behind.
     let mut decoder = started();
     decoder.coefficients(&skipped_data).unwrap();
-    for (i, (flags, payload)) in skipped.iter().enumerate() { decoder.chunk(i == 0, *flags, payload); }
-    decoder.skip(&vec![0u8; rubylight_protocol::pyrowave::MAX_FRAME_BYTES + 1]);
+    for (i, (flags, payload)) in skipped.iter().enumerate() {
+        decoder.chunk(i == 0, *flags, payload);
+    }
+    decoder.skip(&vec![
+        0u8;
+        rubylight_protocol::pyrowave::MAX_FRAME_BYTES + 1
+    ]);
     decoder.coefficients(&after_data).unwrap();
     assert_eq!(decoder.source, Source::Frame);
     assert!(decoder.planes == decoded.planes);
@@ -409,19 +645,28 @@ fn a_skipped_frame_leaves_the_records_cache_where_decoding_it_would_have() {
 /// wavelets, in the pieces early decode moves around (docs/early-decode.md).
 /// The envelopes `NIGHTJAR_PYROWAVE_DUMP` wrote, in frame order, with their geometry.
 pub(super) fn dumped_frames(dir: &std::path::Path) -> Vec<(usize, usize, bool, Vec<u8>)> {
-    let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().filter_map(|entry| {
-        let name = entry.ok()?.file_name().into_string().ok()?;
-        parse_dump_name(&name).map(|geometry| (name, geometry))
-    }).collect();
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.ok()?.file_name().into_string().ok()?;
+            parse_dump_name(&name).map(|geometry| (name, geometry))
+        })
+        .collect();
     names.sort();
-    names.into_iter().map(|(name, (w, h, full))| (w, h, full, std::fs::read(dir.join(name)).unwrap())).collect()
+    names
+        .into_iter()
+        .map(|(name, (w, h, full))| (w, h, full, std::fs::read(dir.join(name)).unwrap()))
+        .collect()
 }
 
 #[test]
 #[ignore = "manual CPU timing"]
 fn cpu_costs_of_a_pyrowave_frame() {
     use std::time::Instant;
-    let median = |mut v: Vec<f64>| { v.sort_by(f64::total_cmp); v[v.len() / 2] };
+    let median = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
     // Entropy decoding, per megabyte of blocks, from the fixtures' own records.
     let mut bytes = 0usize;
     let mut blocks = Vec::new();
@@ -436,29 +681,50 @@ fn cpu_costs_of_a_pyrowave_frame() {
         }
     }
     let mut out = [0.0; 1024];
-    let rounds: Vec<f64> = (0..200).map(|_| {
-        let start = Instant::now();
-        for block in &blocks { decode_block(block, &mut out).unwrap(); }
-        start.elapsed().as_secs_f64() * 1e3
-    }).collect();
-    println!("entropy decode: {:.2} ms per MB of blocks ({} blocks, {} bytes)", median(rounds) * 1e6 / bytes as f64, blocks.len(), bytes);
+    let mut magnitudes = [0u32; 1024];
+    let rounds: Vec<f64> = (0..200)
+        .map(|_| {
+            let start = Instant::now();
+            for block in &blocks {
+                decode_block(block, &mut out, 32, (32, 32), &mut magnitudes).unwrap();
+            }
+            start.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    println!(
+        "entropy decode: {:.2} ms per MB of blocks ({} blocks, {} bytes)",
+        median(rounds) * 1e6 / bytes as f64,
+        blocks.len(),
+        bytes
+    );
     // The plane clear and the half conversion of a whole 1080p 4:2:0 frame.
     let mut decoder = Decoder::new(1920, 1080, false).unwrap();
-    let clear: Vec<f64> = (0..50).map(|_| {
-        let start = Instant::now();
-        for plane in &mut decoder.planes { plane.fill(0.0); }
-        decoder.seen.fill(false);
-        start.elapsed().as_secs_f64() * 1e3
-    }).collect();
+    let clear: Vec<f64> = (0..50)
+        .map(|_| {
+            let start = Instant::now();
+            for plane in &mut decoder.planes {
+                plane.fill(0.0);
+            }
+            decoder.seen.fill(false);
+            start.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
     println!("plane clear: {:.2} ms", median(clear));
-    let convert: Vec<f64> = (0..50).map(|_| {
-        let start = Instant::now();
-        decoder.coefficient_frame().unwrap();
-        start.elapsed().as_secs_f64() * 1e3
-    }).collect();
-    println!("half conversion plus frame allocation: {:.2} ms", median(convert));
+    let convert: Vec<f64> = (0..50)
+        .map(|_| {
+            let start = Instant::now();
+            decoder.coefficient_frame().unwrap();
+            start.elapsed().as_secs_f64() * 1e3
+        })
+        .collect();
+    println!(
+        "half conversion plus frame allocation: {:.2} ms",
+        median(convert)
+    );
     // Real frames from `NIGHTJAR_PYROWAVE_DUMP`: the whole CPU side with the stage split.
-    let Some(dir) = std::env::var_os("NIGHTJAR_PYROWAVE_FRAMES") else { return };
+    let Some(dir) = std::env::var_os("NIGHTJAR_PYROWAVE_FRAMES") else {
+        return;
+    };
     let frames = dumped_frames(std::path::Path::new(&dir));
     assert!(!frames.is_empty(), "no frame-*.bin envelopes in {dir:?}");
     let (width, height, full, _) = frames[0];
@@ -470,29 +736,52 @@ fn cpu_costs_of_a_pyrowave_frame() {
             let start = Instant::now();
             decoder.coefficients(data).unwrap();
             decoder.coefficient_frame().unwrap();
-            if round > 0 { total.push(start.elapsed().as_secs_f64() * 1e3); }
+            if round > 0 {
+                total.push(start.elapsed().as_secs_f64() * 1e3);
+            }
         }
     }
     let bytes = frames.iter().map(|f| f.3.len()).sum::<usize>() / frames.len();
-    println!("{} real frames of {bytes} bytes, {width}x{height} full={full}: decoder total {:.2} ms median, {:.2} ms p95",
-        frames.len(), median(total.clone()), { total.sort_by(f64::total_cmp); total[total.len() * 95 / 100] });
+    println!(
+        "{} real frames of {bytes} bytes, {width}x{height} full={full}: decoder total {:.2} ms median, {:.2} ms p95",
+        frames.len(),
+        median(total.clone()),
+        {
+            total.sort_by(f64::total_cmp);
+            total[total.len() * 95 / 100]
+        }
+    );
     println!("stages {}", decoder.stage_summary().unwrap());
 }
 
 #[test]
 fn dumped_envelopes_are_named_for_their_geometry_and_read_back_in_order() {
-    assert_eq!(dump_name(1920, 1080, false, 7), "frame-1920x1080-420-007.bin");
-    assert_eq!(parse_dump_name("frame-1920x1080-420-007.bin"), Some((1920, 1080, false)));
-    assert_eq!(parse_dump_name("frame-64x32-444-120.bin"), Some((64, 32, true)));
+    assert_eq!(
+        dump_name(1920, 1080, false, 7),
+        "frame-1920x1080-420-007.bin"
+    );
+    assert_eq!(
+        parse_dump_name("frame-1920x1080-420-007.bin"),
+        Some((1920, 1080, false))
+    );
+    assert_eq!(
+        parse_dump_name("frame-64x32-444-120.bin"),
+        Some((64, 32, true))
+    );
     assert_eq!(parse_dump_name("frame-64x32-422-001.bin"), None);
     assert_eq!(parse_dump_name("notes.txt"), None);
     let dir = std::env::temp_dir().join(format!("nightjar-dump-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    for n in [10u32, 2, 1] { std::fs::write(dir.join(dump_name(132, 98, false, n)), [n as u8]).unwrap(); }
+    for n in [10u32, 2, 1] {
+        std::fs::write(dir.join(dump_name(132, 98, false, n)), [n as u8]).unwrap();
+    }
     std::fs::write(dir.join("other.bin"), [9]).unwrap();
     let frames = dumped_frames(&dir);
     std::fs::remove_dir_all(&dir).ok();
-    assert_eq!(frames.iter().map(|f| f.3[0]).collect::<Vec<_>>(), [1, 2, 10]);
+    assert_eq!(
+        frames.iter().map(|f| f.3[0]).collect::<Vec<_>>(),
+        [1, 2, 10]
+    );
     assert!(frames.iter().all(|f| (f.0, f.1, f.2) == (132, 98, false)));
 }
 
@@ -507,6 +796,8 @@ fn a_frame_that_fails_to_decode_fails_the_same_way_early() {
     let expected = whole.coefficients(&data);
     assert!(expected.is_err());
     let mut early = Decoder::new(width, height, full).unwrap();
-    for (i, (flags, payload)) in packets.iter().enumerate() { early.chunk(i == 0, *flags, payload); }
+    for (i, (flags, payload)) in packets.iter().enumerate() {
+        early.chunk(i == 0, *flags, payload);
+    }
     assert_eq!(early.coefficients(&data), expected);
 }

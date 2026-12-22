@@ -790,6 +790,163 @@ fn the_default_folder_is_downloads_rubylight() {
 }
 
 #[test]
+fn system_session_zero_falls_back_to_active_console_session() {
+    assert_eq!(system_user_session(0, 1), Some(1));
+    assert_eq!(system_user_session(0, 2), Some(2));
+    assert_eq!(system_user_session(2, 1), Some(2));
+    assert_eq!(system_user_session(0, 0), None);
+    assert_eq!(system_user_session(0, u32::MAX), None);
+    assert_eq!(system_user_session(u32::MAX, 1), None);
+}
+
+#[test]
+fn single_token_continuity_runs_under_one_token_and_fails_closed_on_identity_change() {
+    let user_a = UserIdentity {
+        session_id: 1,
+        account_sid: "S-1-5-21-1000".into(),
+    };
+    let user_b = UserIdentity {
+        session_id: 2,
+        account_sid: "S-1-5-21-2000".into(),
+    };
+    let expected_a = ExpectedUser {
+        session_id: Some(1),
+        account_sid: Some("S-1-5-21-1000".into()),
+    };
+
+    // 1. Happy path: acquires ONE token, rechecks before & after, returns result.
+    let mut acquires = 0usize;
+    let mut rechecks = 0usize;
+    let value = run_with_continuity(
+        &expected_a,
+        || {
+            acquires += 1;
+            Ok((user_a.clone(), "tok-a"))
+        },
+        || {
+            rechecks += 1;
+            Ok(user_a.clone())
+        },
+        |tok| {
+            assert_eq!(*tok, "tok-a");
+            42
+        },
+    )
+    .unwrap();
+    assert_eq!(value, 42);
+    assert_eq!(acquires, 1);
+    assert_eq!(rechecks, 2);
+
+    // 2. Expected session or SID mismatch fails closed BEFORE running work.
+    let mut ran = false;
+    let wrong_session = run_with_continuity(
+        &ExpectedUser {
+            session_id: Some(9),
+            account_sid: Some("S-1-5-21-1000".into()),
+        },
+        || Ok((user_a.clone(), "tok-a")),
+        || Ok(user_a.clone()),
+        |_| {
+            ran = true;
+        },
+    );
+    assert!(matches!(
+        wrong_session,
+        Err(UserFolderError::IdentityChanged)
+    ));
+    assert!(!ran);
+
+    let wrong_sid = run_with_continuity(
+        &ExpectedUser {
+            session_id: Some(1),
+            account_sid: Some("S-1-5-21-9999".into()),
+        },
+        || Ok((user_a.clone(), "tok-a")),
+        || Ok(user_a.clone()),
+        |_| {
+            ran = true;
+        },
+    );
+    assert!(matches!(wrong_sid, Err(UserFolderError::IdentityChanged)));
+    assert!(!ran);
+
+    // 3. Session switched between token acquisition and work -> refused before work runs.
+    let switched_before = run_with_continuity(
+        &expected_a,
+        || Ok((user_a.clone(), "tok-a")),
+        || Ok(user_b.clone()),
+        |_| {
+            ran = true;
+        },
+    );
+    assert!(matches!(
+        switched_before,
+        Err(UserFolderError::IdentityChanged)
+    ));
+    assert!(!ran);
+
+    // 4. Session or user SID switched DURING work -> after-check fails closed!
+    let mut calls = 0usize;
+    let switched_during = run_with_continuity(
+        &expected_a,
+        || Ok((user_a.clone(), "tok-a")),
+        || {
+            calls += 1;
+            if calls == 1 {
+                Ok(user_a.clone())
+            } else {
+                Ok(user_b.clone())
+            }
+        },
+        |_| "stale-listing",
+    );
+    assert!(matches!(
+        switched_during,
+        Err(UserFolderError::IdentityChanged)
+    ));
+    assert_eq!(calls, 2);
+
+    // 5. Console signed out during work -> after-check fails closed with NoConsoleUser.
+    let mut calls = 0usize;
+    let signed_out = run_with_continuity(
+        &expected_a,
+        || Ok((user_a.clone(), "tok-a")),
+        || {
+            calls += 1;
+            if calls == 1 {
+                Ok(user_a.clone())
+            } else {
+                Err(UserFolderError::NoConsoleUser)
+            }
+        },
+        |_| "stale-listing",
+    );
+    assert!(matches!(signed_out, Err(UserFolderError::NoConsoleUser)));
+
+    // 6. Live UserContext::open refuses mismatched session ID or SID immediately.
+    if !crate::process::is_system() {
+        let session = crate::process::current_session().unwrap();
+        let sid = crate::process::own_sid().unwrap();
+        let mismatched_session = UserContext::open(&ExpectedUser {
+            session_id: Some(session.wrapping_add(1)),
+            account_sid: Some(sid.clone()),
+        });
+        assert!(matches!(
+            mismatched_session,
+            Err(UserFolderError::IdentityChanged)
+        ));
+        let mismatched_sid = UserContext::open(&ExpectedUser {
+            session_id: Some(session),
+            account_sid: Some("S-1-5-21-0-0-0-9999".into()),
+        });
+        assert!(matches!(
+            mismatched_sid,
+            Err(UserFolderError::IdentityChanged)
+        ));
+    }
+}
+
+#[test]
 #[ignore = "needs SYSTEM in a session nobody is signed in to (session 0 via rust/release/elevated.ps1)"]
 fn without_a_signed_in_user_there_is_no_folder() {
     assert!(crate::process::is_system());

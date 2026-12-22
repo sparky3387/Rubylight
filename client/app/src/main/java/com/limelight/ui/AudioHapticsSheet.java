@@ -83,6 +83,7 @@ public final class AudioHapticsSheet {
     private void build() {
         enabledToggle = sheet.addAction(root, R.drawable.ic_pulse,
                 context.getString(R.string.audio_haptics_sheet_toggle));
+        sheet.setFirstAction(enabledToggle);
         enabledToggle.setOnClickListener(v -> apply(new AudioHapticsEngine.Config(
                 !config.enabled, config.scene, config.target, config.intensityPct, config.noiseGatePct)));
 

@@ -35,4 +35,51 @@ public final class NativeApiBridge {
         return NightjarJni.nativeApiRequest(op, address, httpPort, httpsPort,
                 serverCertificatePem, uniqueId, clientCertificateDer, clientPrivateKeyPkcs8, argument);
     }
+
+    /** Reads host AI agent HUD status ({@code GET /api/native/v1/workstation/agent}). */
+    public static String workstationAgentStatus(String address, int httpPort, int httpsPort,
+                                                String serverCertificatePem, String uniqueId,
+                                                byte[] clientCertificateDer, byte[] clientPrivateKeyPkcs8) {
+        NightjarJni.ensureLoaded();
+        return NightjarJni.nativeApiWorkstationAgentStatus(address, httpPort, httpsPort,
+                serverCertificatePem, uniqueId, clientCertificateDer, clientPrivateKeyPkcs8);
+    }
+
+    /** Executes one host AI agent control action ({@code POST /api/native/v1/workstation/agent}). */
+    public static String workstationAgentAction(String address, int httpPort, int httpsPort,
+                                                String serverCertificatePem, String uniqueId,
+                                                byte[] clientCertificateDer, byte[] clientPrivateKeyPkcs8,
+                                                String action) {
+        NightjarJni.ensureLoaded();
+        return NightjarJni.nativeApiWorkstationAgentAction(address, httpPort, httpsPort,
+                serverCertificatePem, uniqueId, clientCertificateDer, clientPrivateKeyPkcs8, action);
+    }
+
+    /** Receives throttled byte progress callbacks during {@link #dvrDownloadRun}. */
+    public interface DvrProgressListener {
+        void onProgress(long doneBytes, long totalBytes);
+    }
+
+    /** Allocates a per-transfer cancellation slot for one DVR clip download. */
+    public static long dvrDownloadCreate() {
+        NightjarJni.ensureLoaded();
+        return NightjarJni.dvrDownloadCreate();
+    }
+
+    /** Cancels one pending or in-flight DVR clip download by transfer id. */
+    public static boolean dvrDownloadCancel(long transferId) {
+        NightjarJni.ensureLoaded();
+        return NightjarJni.dvrDownloadCancel(transferId);
+    }
+
+    /** Streams a DVR clip to {@code destPath} with throttled progress and per-transfer cancel. */
+    public static String dvrDownloadRun(long transferId, String address, int httpPort, int httpsPort,
+                                        String serverCertificatePem, String uniqueId,
+                                        byte[] clientCertificateDer, byte[] clientPrivateKeyPkcs8,
+                                        String clipId, String destPath, DvrProgressListener listener) {
+        NightjarJni.ensureLoaded();
+        return NightjarJni.dvrDownloadRun(transferId, address, httpPort, httpsPort,
+                serverCertificatePem, uniqueId, clientCertificateDer, clientPrivateKeyPkcs8,
+                clipId, destPath, listener);
+    }
 }

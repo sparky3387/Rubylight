@@ -1,6 +1,7 @@
 //! Control-stream encryption, replay protection, and legacy input framing shared by host and client.
 use crate::crypto;
 use anyhow::{Result, bail};
+use zeroize::Zeroizing;
 
 pub const REPLAY_WINDOW: u32 = 16384;
 /// Authenticate a message before recording its sequence. Moonlight numbers
@@ -24,11 +25,15 @@ impl Default for ReplayWindow {
 }
 
 impl ReplayWindow {
+    const WINDOW_MASK: usize = REPLAY_WINDOW as usize - 1;
+
+    #[inline]
     fn slot(sequence: u32) -> (usize, u64) {
-        let index = (sequence % REPLAY_WINDOW) as usize;
-        (index / 64, 1 << (index % 64))
+        let index = (sequence as usize) & Self::WINDOW_MASK;
+        (index >> 6, 1u64 << (index & 63))
     }
 
+    #[inline]
     fn mark(&mut self, sequence: u32) {
         let (word, bit) = Self::slot(sequence);
         self.seen[word] |= bit;
@@ -45,10 +50,21 @@ impl ReplayWindow {
             if distance >= REPLAY_WINDOW {
                 self.seen.fill(0);
             } else {
-                // These slots held sequences one window older.
-                for skipped in 1..=distance {
-                    let (word, bit) = Self::slot(newest + skipped);
-                    self.seen[word] &= !bit;
+                // Clear skipped slots word-by-word so multi-channel sequence jumps stay O(words).
+                let mut pos = (newest.wrapping_add(1) as usize) & Self::WINDOW_MASK;
+                let mut rem = distance as usize;
+                while rem > 0 {
+                    let word = pos >> 6;
+                    let bit = pos & 63;
+                    let take = rem.min(64 - bit);
+                    let mask = if take == 64 {
+                        u64::MAX
+                    } else {
+                        ((1u64 << take) - 1) << bit
+                    };
+                    self.seen[word] &= !mask;
+                    pos = (pos + take) & Self::WINDOW_MASK;
+                    rem -= take;
                 }
             }
             self.newest = Some(sequence);
@@ -113,8 +129,8 @@ pub fn decrypt_control(key: &[u8; 16], packet: &[u8], v2: bool) -> Result<(u32, 
 
 /// Underlying AEAD of a [`ControlCipher`].
 enum ControlAead {
-    Aes128Gcm([u8; 16], Box<crypto::GcmKey>),
-    ChaCha20Poly1305([u8; 32], crate::aead_media::ChaChaKey),
+    Aes128Gcm(Zeroizing<[u8; 16]>, Box<crypto::GcmKey>),
+    ChaCha20Poly1305(Zeroizing<[u8; 32]>, crate::aead_media::ChaChaKey),
 }
 
 /// A control stream's AEAD key, expanded once rather than for every message
@@ -129,7 +145,10 @@ impl ControlCipher {
         Self {
             v2,
             // Version 1's IV is 16 bytes, version 2's 12 ([`control_iv`]).
-            aead: ControlAead::Aes128Gcm(*key, Box::new(crypto::GcmKey::sized(key, !v2))),
+            aead: ControlAead::Aes128Gcm(
+                Zeroizing::new(*key),
+                Box::new(crypto::GcmKey::sized(key, !v2)),
+            ),
         }
     }
 
@@ -138,19 +157,23 @@ impl ControlCipher {
     pub fn new_chacha20(key: &[u8; 32]) -> Self {
         Self {
             v2: true,
-            aead: ControlAead::ChaCha20Poly1305(*key, crate::aead_media::ChaChaKey::new(key)),
+            aead: ControlAead::ChaCha20Poly1305(
+                Zeroizing::new(*key),
+                crate::aead_media::ChaChaKey::new(key),
+            ),
         }
     }
 
     /// Whether this is the AES-128-GCM cipher for `key` and protocol version `v2`.
     pub fn is_for(&self, key: &[u8; 16], v2: bool) -> bool {
-        self.v2 == v2 && matches!(&self.aead, ControlAead::Aes128Gcm(k, _) if crypto::equal(k, key))
+        self.v2 == v2
+            && matches!(&self.aead, ControlAead::Aes128Gcm(k, _) if crypto::equal(&**k, key))
     }
 
     /// Whether this is the ChaCha20-Poly1305 cipher for `key`.
     pub fn is_for_chacha20(&self, key: &[u8; 32]) -> bool {
         self.v2
-            && matches!(&self.aead, ControlAead::ChaCha20Poly1305(k, _) if crypto::equal(k, key))
+            && matches!(&self.aead, ControlAead::ChaCha20Poly1305(k, _) if crypto::equal(&**k, key))
     }
 
     /// Message `seq` from the host, of `kind`, as the client receives it.
@@ -271,7 +294,7 @@ impl ControlCiphers {
 /// of each authenticated message. Never advance it on a forged packet.
 pub struct LegacyInput {
     pub iv: [u8; 16],
-    cached: Option<([u8; 16], crypto::GcmKey)>,
+    cached: Option<(Zeroizing<[u8; 16]>, crypto::GcmKey)>,
 }
 
 impl LegacyInput {
@@ -285,13 +308,13 @@ impl LegacyInput {
         if self
             .cached
             .as_ref()
-            .is_some_and(|(cached_key, _)| !crypto::equal(cached_key, key))
+            .is_some_and(|(cached_key, _)| !crypto::equal(&**cached_key, key))
         {
             self.cached = None;
         }
         &self
             .cached
-            .get_or_insert_with(|| (*key, crypto::GcmKey::sized(key, true)))
+            .get_or_insert_with(|| (Zeroizing::new(*key), crypto::GcmKey::sized(key, true)))
             .1
     }
 
@@ -312,7 +335,7 @@ impl LegacyInput {
             bail!("short legacy input message");
         }
         let len = u32::from_be_bytes(payload[..4].try_into().unwrap()) as usize;
-        if len < 16 || len + 4 != payload.len() {
+        if len < 16 || len != payload.len() - 4 {
             bail!("legacy input length mismatch");
         }
         let tagged = &payload[4..];
@@ -375,5 +398,9 @@ mod open_into_tests {
             assert_eq!(legacy.open_into(&key, &msg, &mut scratch).unwrap(), body);
             assert_eq!(legacy.iv, ct[ct.len() - 16..]);
         }
+        // Extreme length header (>= u32::MAX - 3) must reject without 32-bit overflow.
+        let mut huge_len = vec![0xFFu8; 20];
+        huge_len[..4].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(legacy.open_into(&key_a, &huge_len, &mut scratch).is_err());
     }
 }

@@ -365,6 +365,7 @@ void PresentScheduler::undoLowering() {
     if (guardBeforeLower_ > 0 && !guardFixed_) {
         guardNs_ = guardBeforeLower_;
     }
+    guardBeforeLower_ = 0;
     loweredGuardCapNs_ = 0;
     loweredLast_ = false;
     resetWindows();
@@ -431,9 +432,19 @@ void PresentScheduler::onPresented(int64_t vsyncNs, int delayUsed, int64_t perio
         raiseCount_ = raiseMisses_ = 0;
     }
 
-    // Frames presented ahead lower the delay along with the guard (considerLowering())
+    // Frames presented ahead lower the delay along with the guard (considerLowering()).
+    // When ordinary presents (`slackNs < 0`) resume after ahead presentation stops (e.g. Frame Warp
+    // locks and disables presenting ahead), clear `aheadSeen_` so ordinary presents can lower the
+    // delay again once any in-flight ahead reports drain.
     if (aheadSeen_) {
-        return;
+        if (slackNs < 0) {
+            aheadSeen_ = false;
+            lowerCount_ = lowerNotSooner_ = lowerMisses_ = 0;
+            resetGuardHistory();
+        }
+        else {
+            return;
+        }
     }
 
     lowerCount_++;
@@ -444,8 +455,11 @@ void PresentScheduler::onPresented(int64_t vsyncNs, int delayUsed, int64_t perio
         // spare), and hardly any missed
         if (delay_ > kMinDelay && lowerNotSooner_ * 200 <= lowerCount_ && lowerMisses_ <= kLowerMaxMisses) {
             delay_--;
+            guardBeforeLower_ = 0;
+            loweredGuardCapNs_ = 0;
             loweredLast_ = true;
             resetWindows();
+            resetGuardHistory();
             return;
         }
         lowerCount_ = lowerNotSooner_ = lowerMisses_ = 0;
@@ -496,7 +510,9 @@ void PresentScheduler::onDropped(int64_t vsyncNs, int delayUsed, int64_t periodN
     }
 
     if (aheadSeen_) {
-        return;
+        aheadSeen_ = false;
+        lowerCount_ = lowerNotSooner_ = lowerMisses_ = 0;
+        resetGuardHistory();
     }
 
     lowerCount_++;

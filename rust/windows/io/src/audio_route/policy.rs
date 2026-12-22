@@ -1,6 +1,6 @@
 //! MMDevice endpoint enumeration and undocumented `IPolicyConfig` COM bindings.
 use anyhow::{Result, bail};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use windows::{
     Win32::{
@@ -26,6 +26,50 @@ const ADAPTER: PROPERTYKEY = PROPERTYKEY {
     fmtid: GUID::from_u128(0x026e516e_b814_414b_83cd_856d6fef4822),
     pid: 2,
 };
+/// PKEY_AudioEndpoint_PhysicalSpeakers: the speaker layout Windows' "Configure speakers"
+/// sets. The speaker test and apps that ask Windows for the speaker setup render to it, not
+/// to the mix format's channel mask.
+const PHYSICAL_SPEAKERS: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+    pid: 3,
+};
+/// PKEY_AudioEndpoint_FullRangeSpeakers: which speakers in the layout are full-range, as
+/// Windows' "Configure speakers" writes alongside `PHYSICAL_SPEAKERS`.
+const FULL_RANGE_SPEAKERS: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x1da5d803_d492_4edd_8c23_e0c0ffee7f0e),
+    pid: 6,
+};
+/// `SPEAKER_LOW_FREQUENCY` (LFE / subwoofer), excluded from `FULL_RANGE_SPEAKERS`.
+const SPEAKER_LOW_FREQUENCY: u32 = 0x8;
+
+/// Full-range speaker mask matching `mask`: every speaker except LFE.
+pub(super) fn full_range_mask(mask: u32) -> u32 {
+    mask & !SPEAKER_LOW_FREQUENCY
+}
+
+/// The endpoint's configured speaker layout (`PKEY_AudioEndpoint_PhysicalSpeakers`) and
+/// full-range speaker mask (`PKEY_AudioEndpoint_FullRangeSpeakers`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct SpeakerLayout {
+    #[serde(default)]
+    pub(super) physical: Option<u32>,
+    #[serde(default)]
+    pub(super) full_range: Option<u32>,
+}
+
+impl SpeakerLayout {
+    /// Whether both `PhysicalSpeakers` and `FullRangeSpeakers` match `mask`.
+    pub(super) fn matches(self, mask: u32) -> bool {
+        self.physical == Some(mask) && self.full_range == Some(full_range_mask(mask))
+    }
+}
+
+/// The render or capture endpoint `id`. COM must be initialised on this thread.
+fn endpoint(id: &str) -> Result<IMMDevice> {
+    let wide = crate::text::to_wide(id);
+    // SAFETY: `wide` is NUL-terminated and outlives the call.
+    Ok(unsafe { enumerator()?.GetDevice(PCWSTR(wide.as_ptr()))? })
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Endpoint {
@@ -61,6 +105,16 @@ pub fn endpoints() -> Result<Vec<Endpoint>> {
 
 /// Active endpoints of one direction; `default` is the console default.
 pub(super) fn endpoints_for(flow: EDataFlow) -> Result<Vec<Endpoint>> {
+    endpoints_for_state(flow, DEVICE_STATE_ACTIVE)
+}
+
+/// Playback endpoints currently disabled in Windows Sound settings (`DEVICE_STATE_DISABLED`).
+pub(super) fn disabled_endpoints() -> Result<Vec<Endpoint>> {
+    endpoints_for_state(eRender, DEVICE_STATE_DISABLED)
+}
+
+/// Endpoints of one direction matching `state_mask`; `default` is the console default.
+fn endpoints_for_state(flow: EDataFlow, state_mask: DEVICE_STATE) -> Result<Vec<Endpoint>> {
     let _com = crate::os_helpers::ComGuard::new()?;
     let enumerator = enumerator()?;
     // SAFETY: COM is initialised on this thread by `_com`, every interface used is live, and each
@@ -70,7 +124,7 @@ pub(super) fn endpoints_for(flow: EDataFlow) -> Result<Vec<Endpoint>> {
             .GetDefaultAudioEndpoint(flow, eConsole)
             .ok()
             .and_then(|d| device_id(&d).ok());
-        let list = enumerator.EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)?;
+        let list = enumerator.EnumAudioEndpoints(flow, state_mask)?;
         let mut endpoints = Vec::new();
         for index in 0..list.GetCount()? {
             let device = list.Item(index)?;
@@ -127,7 +181,7 @@ pub(super) struct PolicyVtbl {
     ) -> HRESULT,
     unused: [usize; 6],
     pub(super) default: unsafe extern "system" fn(*mut c_void, PCWSTR, ERole) -> HRESULT,
-    visibility: usize,
+    pub(super) visibility: unsafe extern "system" fn(*mut c_void, PCWSTR, i32) -> HRESULT,
 }
 // SAFETY: PolicyVtbl mirrors IPolicyConfig's slot layout (the offset test checks it) and Policy is
 // a transparent IUnknown, so the IID names an interface with exactly this vtable.
@@ -156,6 +210,18 @@ impl Policy {
         }
         Ok(())
     }
+    /// Enables (`visible = true`) or disables (`visible = false`) an audio endpoint, matching
+    /// Enable / Disable in Windows' Sound Control Panel (`IPolicyConfig::SetEndpointVisibility`).
+    pub(super) fn set_visibility(&self, id: &str, visible: bool) -> Result<()> {
+        let id = crate::text::to_wide(id);
+        // SAFETY: `self` is a live IPolicyConfig whose slot matches PolicyVtbl (verified by the
+        // offset test), and `id` is NUL-terminated and outlives the call.
+        unsafe {
+            (self.vtable().visibility)(self.as_raw(), PCWSTR(id.as_ptr()), i32::from(visible))
+                .ok()?;
+        }
+        Ok(())
+    }
     pub(super) fn format(&self, id: &str) -> Result<Vec<u8>> {
         let id = crate::text::to_wide(id);
         let mut format = std::ptr::null_mut();
@@ -178,16 +244,11 @@ impl Policy {
         }
     }
     pub(super) fn set_format(&self, id: &str, bytes: &[u8]) -> Result<()> {
-        if bytes.len() < size_of::<WAVEFORMATEX>() || bytes.len() > 4096 {
-            bail!("invalid saved audio format");
-        }
+        let storage = validate_format_bytes(bytes)?;
         let id = crate::text::to_wide(id);
-        // Stored format bytes need native alignment when passed back to COM.
-        let mut storage = vec![0u64; bytes.len().div_ceil(8)];
-        // SAFETY: `storage` is u64-aligned and at least `bytes.len()` long, and `id` and `empty`
-        // outlive the call, whose slot matches PolicyVtbl.
+        // SAFETY: `storage` is u64-aligned and holds a validated WAVEFORMATEX plus `cbSize`
+        // bytes (`<= 4096`), and `id` and `empty` outlive the call, whose slot matches PolicyVtbl.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), storage.as_mut_ptr().cast(), bytes.len());
             let empty = WAVEFORMATEXTENSIBLE::default();
             (self.vtable().set_format)(
                 self.as_raw(),
@@ -199,6 +260,128 @@ impl Policy {
         }
         Ok(())
     }
+    /// Reads the endpoint's configured speaker layout (`PKEY_AudioEndpoint_PhysicalSpeakers`)
+    /// and full-range speaker mask (`PKEY_AudioEndpoint_FullRangeSpeakers`), returning `None`
+    /// for either key when Windows has none stored (`VT_EMPTY`).
+    pub(super) fn speaker_layout(&self, id: &str) -> Result<SpeakerLayout> {
+        let device = endpoint(id)?;
+        // SAFETY: COM is initialised by the caller, `device` is a live IMMDevice, and each
+        // returned `PROPVARIANT` clears itself via `Drop` (`PropVariantClear`).
+        let (physical_value, full_range_value) = unsafe {
+            let store = device.OpenPropertyStore(STGM_READ)?;
+            (
+                store.GetValue(&PHYSICAL_SPEAKERS)?,
+                store.GetValue(&FULL_RANGE_SPEAKERS)?,
+            )
+        };
+        let physical = propvariant_u32(&physical_value)?;
+        let full_range = propvariant_u32(&full_range_value)?;
+        Ok(SpeakerLayout {
+            physical,
+            full_range,
+        })
+    }
+    /// Restores both `PKEY_AudioEndpoint_PhysicalSpeakers` and
+    /// `PKEY_AudioEndpoint_FullRangeSpeakers` to their exact prior states: `Some(v)` writes
+    /// `VT_UI4(v)`, and `None` writes `VT_EMPTY` to delete the property key.
+    pub(super) fn restore_speaker_layout(&self, id: &str, layout: SpeakerLayout) -> Result<()> {
+        let physical = speaker_propvariant(layout.physical);
+        let full_range = speaker_propvariant(layout.full_range);
+        let device = endpoint(id)?;
+        // SAFETY: COM is initialised by the caller; VT_UI4 and VT_EMPTY PROPVARIANTs own no
+        // heap memory and outlive SetValue, which copies them.
+        unsafe {
+            let store = device.OpenPropertyStore(STGM_READWRITE)?;
+            store.SetValue(&PHYSICAL_SPEAKERS, &physical)?;
+            store.SetValue(&FULL_RANGE_SPEAKERS, &full_range)?;
+            store.Commit()?;
+        }
+        Ok(())
+    }
+    /// Sets the endpoint's speaker layout (`PKEY_AudioEndpoint_PhysicalSpeakers`) and full-range
+    /// mask (`PKEY_AudioEndpoint_FullRangeSpeakers`) to match `mask`, as "Configure speakers" does.
+    pub(super) fn set_speakers(&self, id: &str, mask: u32) -> Result<()> {
+        self.restore_speaker_layout(
+            id,
+            SpeakerLayout {
+                physical: Some(mask),
+                full_range: Some(full_range_mask(mask)),
+            },
+        )
+    }
+}
+
+/// Builds a `VT_UI4(v)` or `VT_EMPTY` `PROPVARIANT` for audio endpoint speaker keys.
+fn speaker_propvariant(value: Option<u32>) -> PROPVARIANT {
+    use windows::Win32::System::Variant::{VT_EMPTY, VT_UI4};
+    match value {
+        Some(v) => PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_UI4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 { ulVal: v },
+                }),
+            },
+        },
+        None => PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_EMPTY,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 { ulVal: 0 },
+                }),
+            },
+        },
+    }
+}
+
+/// Extracts an optional `u32` speaker mask from a `PROPVARIANT` without calling
+/// `PropVariantToUInt32` (which coerces `VT_EMPTY` to `Ok(0)`, corrupting unset speaker
+/// keys into `Some(0)`). Returns `Ok(None)` for `VT_EMPTY`, `Ok(Some(v))` for `VT_UI4(v)`,
+/// and an error for any unexpected variant type.
+fn propvariant_u32(prop: &PROPVARIANT) -> Result<Option<u32>> {
+    use windows::Win32::System::Variant::{VT_EMPTY, VT_UI4};
+    // SAFETY: `PROPVARIANT` always carries a valid `vt` discriminant, and `ulVal` is read
+    // only after confirming `vt == VT_UI4`.
+    unsafe {
+        let inner = &*prop.Anonymous.Anonymous;
+        match inner.vt {
+            VT_EMPTY => Ok(None),
+            VT_UI4 => Ok(Some(inner.Anonymous.ulVal)),
+            other => bail!("unexpected audio speaker property variant type {}", other.0),
+        }
+    }
+}
+
+/// Validates a persisted `WAVEFORMATEX` blob (`header + cbSize <= bytes.len() <= 4096`,
+/// and full `WAVEFORMATEXTENSIBLE` room when `wFormatTag == 65534`) and copies it into
+/// natively `u64`-aligned storage for COM `SetDeviceFormat`.
+pub(super) fn validate_format_bytes(bytes: &[u8]) -> Result<Vec<u64>> {
+    if bytes.len() < size_of::<WAVEFORMATEX>() || bytes.len() > 4096 {
+        bail!("invalid saved audio format");
+    }
+    // SAFETY: `bytes.len() >= size_of::<WAVEFORMATEX>()` was just checked, and the read is unaligned.
+    let header = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<WAVEFORMATEX>()) };
+    let Some(total) = size_of::<WAVEFORMATEX>().checked_add(usize::from(header.cbSize)) else {
+        bail!("invalid saved audio format");
+    };
+    if total > bytes.len()
+        || (header.wFormatTag == 65534 && total < size_of::<WAVEFORMATEXTENSIBLE>())
+    {
+        bail!("invalid saved audio format");
+    }
+    // Stored format bytes need native alignment when passed back to COM.
+    let mut storage = vec![0u64; total.div_ceil(8)];
+    // SAFETY: `storage` is u64-aligned for `total` bytes, and `total <= bytes.len()`.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), storage.as_mut_ptr().cast(), total);
+    }
+    Ok(storage)
 }
 
 /// The default playback endpoints for console, multimedia and
@@ -266,4 +449,34 @@ pub(crate) fn find<'a>(endpoints: &'a [Endpoint], requested: &str) -> Option<&'a
             .iter()
             .find(|endpoint| field(endpoint).eq_ignore_ascii_case(requested))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Variant::VT_I4;
+
+    #[test]
+    fn propvariant_u32_distinguishes_vt_empty_from_vt_ui4_zero_and_masks() -> Result<()> {
+        assert_eq!(propvariant_u32(&speaker_propvariant(None))?, None);
+        assert_eq!(propvariant_u32(&PROPVARIANT::default())?, None);
+        assert_eq!(propvariant_u32(&speaker_propvariant(Some(0)))?, Some(0));
+        assert_eq!(
+            propvariant_u32(&speaker_propvariant(Some(0x63f)))?,
+            Some(0x63f)
+        );
+        let unexpected = PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_I4,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 { lVal: 3 },
+                }),
+            },
+        };
+        assert!(propvariant_u32(&unexpected).is_err());
+        Ok(())
+    }
 }

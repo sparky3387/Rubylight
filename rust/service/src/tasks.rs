@@ -45,6 +45,36 @@ enum Ended {
 
 /// Run `butterpollo.exe` (`host`) with `args`, ended after `timeout` or as
 /// `stop` is set (the service stops).
+/// The most of a task's output kept in memory, per stream. A task that
+/// spews without ending must not grow the service's memory with it; the
+/// tail is what matters (a task's last lines say how it ended).
+const OUTPUT_KEEP: usize = 64 * 1024;
+
+/// Read `pipe` to its end, keeping the last [`OUTPUT_KEEP`] bytes and
+/// returning how many bytes there were in all.
+fn read_tail(mut pipe: Box<dyn Read + Send>) -> (String, u64) {
+    use std::collections::VecDeque;
+    let mut kept: VecDeque<u8> = VecDeque::new();
+    let mut total: u64 = 0;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(read) => {
+                total += read as u64;
+                kept.extend(&chunk[..read]);
+                let excess = kept.len().saturating_sub(OUTPUT_KEEP);
+                if excess > 0 {
+                    kept.drain(..excess);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let bytes: Vec<u8> = kept.into();
+    (String::from_utf8_lossy(&bytes).into_owned(), total)
+}
+
 fn run(host: &Path, args: &[OsString], timeout: Duration, stop: &Signal) -> Result<Outcome> {
     use std::os::windows::process::CommandExt;
     use windows::Win32::{Foundation::*, System::Threading::*};
@@ -52,6 +82,9 @@ fn run(host: &Path, args: &[OsString], timeout: Duration, stop: &Signal) -> Resu
         .first()
         .map(|arg| arg.to_string_lossy().trim_start_matches('-').to_owned())
         .unwrap_or_default();
+    if stop.wait(Duration::ZERO)? {
+        bail!("--{task} was ended as the service stops");
+    }
     let job = Job::new()?;
     // Suspended until it is in its job, so that nothing it starts escapes.
     let mut child = Command::new(host)
@@ -72,11 +105,11 @@ fn run(host: &Path, args: &[OsString], timeout: Duration, stop: &Signal) -> Resu
     let reader = |stream: usize, pipe: Option<Box<dyn Read + Send>>| {
         let sender = sender.clone();
         std::thread::spawn(move || {
-            let mut text = Vec::new();
-            if let Some(mut pipe) = pipe {
-                let _ = pipe.read_to_end(&mut text);
-            }
-            let _ = sender.send((stream, String::from_utf8_lossy(&text).into_owned()));
+            let (text, total) = match pipe {
+                Some(pipe) => read_tail(pipe),
+                None => (String::new(), 0),
+            };
+            let _ = sender.send((stream, text, total));
         });
     };
     reader(0, child.stdout.take().map(|p| Box::new(p) as _));
@@ -100,10 +133,14 @@ fn run(host: &Path, args: &[OsString], timeout: Duration, stop: &Signal) -> Resu
     }
     let status = child.wait()?;
     let mut texts = [String::new(), String::new()];
+    let mut totals = [0u64, 0u64];
     let until = Instant::now() + Duration::from_secs(5);
     for _ in 0..texts.len() {
         match received.recv_timeout(until.saturating_duration_since(Instant::now())) {
-            Ok((stream, text)) => texts[stream] = text,
+            Ok((stream, text, total)) => {
+                texts[stream] = text;
+                totals[stream] = total;
+            }
             // Only a program outside the job could still hold a pipe.
             Err(_) => {
                 tracing::warn!(
@@ -112,6 +149,18 @@ fn run(host: &Path, args: &[OsString], timeout: Duration, stop: &Signal) -> Resu
                 );
                 break;
             }
+        }
+    }
+    for (stream, total) in totals.iter().enumerate() {
+        let kept = texts[stream].len() as u64;
+        if *total > kept {
+            tracing::warn!(
+                task,
+                stream,
+                total_bytes = total,
+                kept_bytes = kept,
+                "the task's output exceeded what is kept; its first bytes were not read"
+            );
         }
     }
     let [output, errors] = texts;
@@ -206,6 +255,21 @@ fn driver(outcome: Outcome) -> Result<Driver> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_tasks_output_is_capped_to_its_tail_with_the_total_counted() {
+        let data: Vec<u8> = (0..OUTPUT_KEEP + 100)
+            .map(|i| b'a' + (i % 26) as u8)
+            .collect();
+        let (text, total) = read_tail(Box::new(std::io::Cursor::new(data)));
+        assert_eq!(total, (OUTPUT_KEEP + 100) as u64);
+        assert_eq!(text.len(), OUTPUT_KEEP);
+        // The kept bytes are the tail: the last byte read.
+        let expected_last = b'a' + ((OUTPUT_KEEP + 99) % 26) as u8;
+        assert_eq!(text.as_bytes()[text.len() - 1], expected_last);
+        let (text, total) = read_tail(Box::new(std::io::Cursor::new(b"short")));
+        assert_eq!(text, "short");
+        assert_eq!(total, 5);
+    }
     #[test]
     fn task_lines_keep_their_level() {
         assert_eq!(

@@ -233,28 +233,22 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_fuseCont
     let needed = n.saturating_mul(6);
     let mut stack_buf = [0i32; 96];
     let mut heap_buf = Vec::new();
-    let available = if needed == 0 || packed_contexts.is_null() {
+    let available = if needed == 0 {
         0
     } else {
-        env.get_array_length(&packed_contexts).unwrap_or(0).max(0) as usize
+        crate::bridge::array_len(&env, &packed_contexts).unwrap_or(0)
     };
     let slice: &[i32] = if needed == 0 || available < needed {
         &[]
     } else if needed <= stack_buf.len() {
-        if env
-            .get_int_array_region(&packed_contexts, 0, &mut stack_buf[..needed])
-            .is_ok()
-        {
+        if crate::bridge::read_ints_unchecked(&env, &packed_contexts, &mut stack_buf[..needed]) {
             &stack_buf[..needed]
         } else {
             &[]
         }
     } else {
         heap_buf.resize(needed, 0);
-        if env
-            .get_int_array_region(&packed_contexts, 0, &mut heap_buf)
-            .is_ok()
-        {
+        if crate::bridge::read_ints_unchecked(&env, &packed_contexts, &mut heap_buf) {
             &heap_buf
         } else {
             &[]

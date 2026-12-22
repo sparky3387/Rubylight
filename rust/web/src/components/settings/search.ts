@@ -29,6 +29,15 @@ export function searchSettings(
   return settings.filter((setting) => categoriesOf(setting).some((category) => matchesSetting(setting, category, words)));
 }
 
+// The defaults page names outcomes that may differ from the detailed catalog.
+const aliases: Record<string, string> = {
+  sunshine_name: 'host name',
+  dd_resolution_option: 'stream resolution match device keep current',
+  virtual_display_layout: 'monitors while streaming turn off stay on',
+  stream_preset: 'video encoder quality',
+  enable_pairing: 'network access',
+};
+
 /** Search what users see, including choices inside menus and category context. */
 export function matchesSetting(setting: Setting, category: Topic, words: readonly string[]): boolean {
   const options = setting.control.kind === 'select'
@@ -38,6 +47,6 @@ export function matchesSetting(setting: Setting, category: Topic, words: readonl
     setting.label, setting.key, setting.key.replaceAll('_', ' '), setting.description, setting.details,
     // Broad category descriptions mention unrelated choices (for example all
     // GPU vendors under Encoders), so use the category name and group instead.
-    setting.group, setting.inactiveHint, category.label, category.id, ...options,
+    setting.group, setting.inactiveHint, category.label, category.id, aliases[setting.key], ...options,
   ].join('\n'), words);
 }

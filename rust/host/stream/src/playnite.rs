@@ -10,10 +10,10 @@ use butterpollo_session::version;
 use butterpollo_win_io::playnite::Pipe;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -31,13 +31,18 @@ use launch_state::{
     EXIT_GRACE, ExitGrace, GameWatch, LaunchState, Phase, START_TIMEOUT, WATCH_LATER, WATCH_SOON,
     WATCH_START,
 };
-use plugin::{PLUGIN_FILES, installed_plugin, version};
+#[cfg(test)]
+use plugin::needs_update;
 pub use plugin::{
     helper_exit_code, install_plugin, install_worker, packaged_plugin, uninstall_plugin,
     uninstall_worker,
 };
-#[cfg(test)]
-use plugin::{needs_update, plugin_present};
+use plugin::{installed_plugin, packaged_version, plugin_present, version};
+
+/// Upper bounds on Playnite named-pipe snapshot entries from the user session so a
+/// malfunctioning or malicious user-session pipe server cannot OOM-crash the host.
+const MAX_PLAYNITE_GAMES: usize = 50_000;
+const MAX_PLAYNITE_META: usize = 10_000;
 
 fn now() -> i64 {
     SystemTime::now()
@@ -62,9 +67,12 @@ static CATALOG: Mutex<Catalog> = Mutex::new(Catalog {
 /// One library connection to the plugin at a time: a new one replaces the
 /// plugin's previous connection.
 static CONNECTION: Mutex<()> = Mutex::new(());
+/// Serializes full Playnite sync passes (auto-sync, manual sync, cover updates) so concurrent
+/// syncs never race on cover files or overwrite newer `update_library` state.
+static SYNC: Mutex<()> = Mutex::new(());
 /// Ask the plugin for its library.
 fn snapshot() -> Result<()> {
-    let _connection = CONNECTION.lock().unwrap();
+    let _connection = CONNECTION.lock().unwrap_or_else(PoisonError::into_inner);
     let pipe = Pipe::connect(&json!({"type":"hello","role":"sunshine","pid":std::process::id()}))
         .context("connecting to the Playnite plugin for library sync")?;
     let mut games = vec![];
@@ -82,9 +90,20 @@ fn snapshot() -> Result<()> {
                         games.clear();
                     }
                     Message::SnapshotComplete => complete = true,
-                    Message::Games(batch) => games.extend(batch),
-                    Message::Categories(list) => categories = list,
-                    Message::Plugins(list) => plugins = list,
+                    Message::Games(batch) => {
+                        let room = MAX_PLAYNITE_GAMES.saturating_sub(games.len());
+                        if room > 0 {
+                            games.extend(batch.into_iter().take(room));
+                        }
+                    }
+                    Message::Categories(mut list) => {
+                        list.truncate(MAX_PLAYNITE_META);
+                        categories = list;
+                    }
+                    Message::Plugins(mut list) => {
+                        list.truncate(MAX_PLAYNITE_META);
+                        plugins = list;
+                    }
                     _ => {}
                 }
             }
@@ -111,7 +130,7 @@ fn snapshot() -> Result<()> {
         elapsed_ms = opened.elapsed().as_millis(),
         "Playnite library snapshot received"
     );
-    *CATALOG.lock().unwrap() = Catalog {
+    *CATALOG.lock().unwrap_or_else(PoisonError::into_inner) = Catalog {
         games,
         categories,
         plugins,
@@ -208,23 +227,48 @@ pub fn restart() -> Result<()> {
     Ok(())
 }
 /// A PNG of `source` in the covers folder, converted again only when the
-/// source changes.
-fn png(h: &Shared, source: &str, name: &str) -> Option<PathBuf> {
+/// source changes, and only while this pass's conversion `budget` lasts (as the
+/// launcher covers' download budget): a first sync of a large library must not
+/// convert every game's artwork before the sync can finish; what the budget
+/// deferred is converted on the next pass. User-supplied Playnite artwork paths
+/// are inspected and read while impersonating the active session user when
+/// running as `SYSTEM`, rejecting reparse points and oversized files.
+fn png(
+    h: &Shared,
+    source: &str,
+    name: &str,
+    budget: &crate::steam::CoverBudget,
+) -> Option<PathBuf> {
     let source = Path::new(source);
-    let metadata = std::fs::metadata(source).ok()?;
     let folder = h.directory.join("covers");
     let png = folder.join(format!("{name}.png"));
+    if budget.expired() {
+        return png.is_file().then_some(png);
+    }
+    let Some((size, modified)) = butterpollo_win_io::steam::stat_user_artwork(
+        source,
+        butterpollo_win_graphics::image::MAX_SOURCE_BYTES,
+    ) else {
+        return png.is_file().then_some(png);
+    };
     let stamp = format!(
-        "{}|{}|{:?}",
+        "version=1\npath={}\nsize={size}\nmtime={modified}\n",
         source.display(),
-        metadata.len(),
-        metadata.modified().ok()
     );
     let record = folder.join(format!("{name}.png.src"));
     if png.is_file() && std::fs::read_to_string(&record).is_ok_and(|saved| saved == stamp) {
         return Some(png);
     }
-    match butterpollo_win_graphics::image::to_png(source, &png) {
+    if !budget.allow_download() {
+        return png.is_file().then_some(png);
+    }
+    let Some(bytes) = butterpollo_win_io::steam::read_user_artwork(
+        source,
+        butterpollo_win_graphics::image::MAX_SOURCE_BYTES,
+    ) else {
+        return png.is_file().then_some(png);
+    };
+    match butterpollo_win_graphics::image::to_png_bytes(&bytes, &png) {
         Ok(_) => {
             let _ = butterpollo_session::state::atomic_write(&record, stamp.as_bytes());
             Some(png)
@@ -235,12 +279,22 @@ fn png(h: &Shared, source: &str, name: &str) -> Option<PathBuf> {
         }
     }
 }
+
+/// Canonical hyphenated UUID for cover filenames so alternate UUID forms (such as
+/// `urn:uuid:...` containing `:`) can never create invalid Windows paths or NTFS ADS.
+fn safe_cover_id(raw: &str) -> Option<String> {
+    uuid::Uuid::parse_str(raw.trim())
+        .ok()
+        .map(|u| u.hyphenated().to_string())
+}
+
 pub struct Outcome {
     pub changed: bool,
     pub games: usize,
 }
 /// Fetch Playnite's library and bring the apps in line with it.
 pub fn sync(h: &Shared) -> Result<Outcome> {
+    let _sync = SYNC.lock().unwrap_or_else(PoisonError::into_inner);
     let settings = Settings::from_config(&h.config.read().unwrap());
     if !settings.enabled {
         bail!("Playnite integration is disabled");
@@ -249,18 +303,86 @@ pub fn sync(h: &Shared) -> Result<Outcome> {
         bail!("Playnite is not running");
     }
     snapshot()?;
-    let games = CATALOG.lock().unwrap().games.clone();
+    let games = CATALOG
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .games
+        .clone();
+    // Pre-filter artwork conversions to installed non-excluded/non-dismissed games plus any
+    // games already present in `h.apps`: converting covers for hundreds of uninstalled games
+    // starves installed games' CoverBudget and causes infinite convert-and-sweep thrashing.
+    let existing_ids: HashSet<String> = h
+        .apps
+        .read()
+        .unwrap()
+        .iter()
+        .filter_map(|app| app.extra.get("playnite-id").and_then(Value::as_str))
+        .map(|id| id.trim().to_ascii_lowercase())
+        .collect();
+    let mut excluded_ids: HashSet<String> = settings
+        .exclude_games
+        .iter()
+        .map(|v| v.to_lowercase())
+        .collect();
+    {
+        let doc = h.app_document.read().unwrap();
+        for entry in crate::library::dismissed(&doc) {
+            if let Some(id) = entry.strip_prefix("playnite:") {
+                excluded_ids.insert(id.to_owned());
+            }
+        }
+    }
+    let excluded_categories: HashSet<String> = settings
+        .exclude_categories
+        .iter()
+        .map(|v| v.to_lowercase())
+        .collect();
+    let excluded_plugins: HashSet<String> = settings
+        .exclude_plugins
+        .iter()
+        .map(|v| v.to_lowercase())
+        .collect();
+    // Conversions per pass, cover and icon alike: 32 spends, i.e. 16 games' artwork,
+    // within the launcher covers' pass budget; the rest wait for the next pass.
+    let budget = crate::steam::CoverBudget::new(32, crate::steam::COVER_PASS_BUDGET);
     let artwork: Artwork = games
         .iter()
-        .map(|game| {
-            let id = game.id.to_ascii_lowercase();
+        .filter_map(|game| {
+            let id = game.id.trim().to_ascii_lowercase();
+            let already_synced = existing_ids.contains(&id);
+            let eligible = already_synced
+                || (game.installed
+                    && !excluded_ids.contains(&id)
+                    && !excluded_plugins.contains(&game.plugin_id.to_lowercase())
+                    && !game
+                        .categories
+                        .iter()
+                        .any(|c| excluded_categories.contains(&c.to_lowercase())));
+            if !eligible {
+                return None;
+            }
+            let file_id = safe_cover_id(&game.id)?;
             let cover = (!game.box_art_path.is_empty())
-                .then(|| png(h, &game.box_art_path, &format!("playnite_{id}")))
+                .then(|| {
+                    png(
+                        h,
+                        &game.box_art_path,
+                        &format!("playnite_{file_id}"),
+                        &budget,
+                    )
+                })
                 .flatten();
             let icon = (!game.icon_path.is_empty())
-                .then(|| png(h, &game.icon_path, &format!("playnite_icon_{id}")))
+                .then(|| {
+                    png(
+                        h,
+                        &game.icon_path,
+                        &format!("playnite_icon_{file_id}"),
+                        &budget,
+                    )
+                })
                 .flatten();
-            (id, (cover, icon))
+            Some((id, (cover, icon)))
         })
         .collect();
     let changed = crate::steam::update_library(h, |apps, document| {
@@ -311,6 +433,7 @@ impl Drop for RunningGuard {
     }
 }
 
+#[cfg(test)]
 fn sync_if_due(
     watch: &mut Watch,
     pid: u32,
@@ -360,15 +483,32 @@ pub fn watch(h: &Shared) {
     if settings.enabled
         && settings.auto_sync
         && let Some((pid, _)) = butterpollo_win_io::playnite::running()
-        && let Err(error) = sync_if_due(
-            &mut WATCH.lock().unwrap(),
-            pid,
-            format!("{settings:?}"),
-            Instant::now(),
-            || sync(h),
-        )
     {
-        tracing::warn!(error = %format!("{error:#}"), "Playnite library sync failed; retrying on the next check");
+        let settings_key = format!("{settings:?}");
+        let at = Instant::now();
+        let due = {
+            let watch = WATCH.lock().unwrap_or_else(PoisonError::into_inner);
+            !(watch.playnite == Some(pid)
+                && watch.settings == settings_key
+                && watch
+                    .synced
+                    .is_some_and(|last| at.duration_since(last) < Duration::from_secs(600)))
+        };
+        if due {
+            // Release WATCH before sync so slow pipe/cover work never holds the watch lock.
+            match sync(h) {
+                Ok(_) => {
+                    *WATCH.lock().unwrap_or_else(PoisonError::into_inner) = Watch {
+                        playnite: Some(pid),
+                        settings: settings_key,
+                        synced: Some(at),
+                    };
+                }
+                Err(error) => {
+                    tracing::warn!(error = %format!("{error:#}"), "Playnite library sync failed; retrying on the next check");
+                }
+            }
+        }
     }
 }
 
@@ -377,19 +517,15 @@ pub fn watch(h: &Shared) {
 /// plugin installed. The launcher sync then leaves the other launchers' games to it.
 pub fn syncs_launchers(h: &Shared) -> bool {
     let settings = Settings::from_config(&h.config.read().unwrap());
-    settings.enabled
-        && settings.auto_sync
-        && installed_plugin().is_some_and(|t| PLUGIN_FILES.iter().all(|f| t.join(f).is_file()))
+    settings.enabled && settings.auto_sync && installed_plugin().is_some_and(|t| plugin_present(&t))
 }
 pub fn status(h: &Shared) -> Value {
     let settings = Settings::from_config(&h.config.read().unwrap());
     let target = installed_plugin();
     let installed_version = target.as_deref().and_then(version);
-    let packaged_version = version(&packaged_plugin(h));
-    let installed = target
-        .as_ref()
-        .is_some_and(|t| PLUGIN_FILES.iter().all(|f| t.join(f).is_file()));
-    let catalog = CATALOG.lock().unwrap();
+    let packaged_version = packaged_version(&packaged_plugin(h));
+    let installed = target.as_deref().is_some_and(plugin_present);
+    let catalog = CATALOG.lock().unwrap_or_else(PoisonError::into_inner);
     json!({
         "status": true,
         "enabled": settings.enabled,

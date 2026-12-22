@@ -5,11 +5,40 @@ import android.util.Base64;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 
+import java.lang.ref.WeakReference;
+import java.security.PrivateKey;
 import java.security.cert.CertificateEncodingException;
 import java.security.cert.X509Certificate;
 
 /** What the Rust client needs to reach one paired host: where it is, who it is, and who we are. */
 public final class HostEndpoint {
+    private static final int SERVER_PEM_CACHE_SIZE = 16;
+
+    private static final class CachedBytes {
+        final WeakReference<Object> owner;
+        final byte[] bytes;
+
+        CachedBytes(Object owner, byte[] bytes) {
+            this.owner = new WeakReference<>(owner);
+            this.bytes = bytes;
+        }
+    }
+
+    private static final class CachedPem {
+        final WeakReference<X509Certificate> cert;
+        final String pem;
+
+        CachedPem(X509Certificate cert, String pem) {
+            this.cert = new WeakReference<>(cert);
+            this.pem = pem;
+        }
+    }
+
+    private static volatile CachedBytes cachedClientCert;
+    private static volatile CachedBytes cachedClientKey;
+    private static final Object SERVER_PEM_LOCK = new Object();
+    private static final CachedPem[] SERVER_PEM_CACHE = new CachedPem[SERVER_PEM_CACHE_SIZE];
+    private static int serverPemCursor;
     public final String hostUuid;
     public final String address;
     public final int httpPort;
@@ -41,15 +70,67 @@ public final class HostEndpoint {
     /** The endpoint of a host at the address, or null when the address or the pinned certificate is missing. */
     public static HostEndpoint of(String hostUuid, ComputerDetails.AddressTuple address, int httpsPort,
                                   X509Certificate serverCert, String uniqueId, LimelightCryptoProvider crypto) {
-        if (address == null || serverCert == null) {
+        if (address == null || serverCert == null || crypto == null) {
+            return null;
+        }
+        X509Certificate clientCert = crypto.getClientCertificate();
+        PrivateKey clientKey = crypto.getClientPrivateKey();
+        if (clientCert == null || clientKey == null) {
             return null;
         }
         try {
             return new HostEndpoint(hostUuid, address.address, address.port, Math.max(httpsPort, 0),
-                    pem(serverCert), uniqueId, crypto.getClientCertificate().getEncoded(),
-                    crypto.getClientPrivateKey().getEncoded());
+                    cachedPem(serverCert), uniqueId, cachedClientCertDer(clientCert),
+                    cachedClientKeyDer(clientKey));
         } catch (CertificateEncodingException e) {
             return null;
+        }
+    }
+
+    private static byte[] cachedClientCertDer(X509Certificate clientCert) throws CertificateEncodingException {
+        CachedBytes cached = cachedClientCert;
+        if (cached != null && cached.owner.get() == clientCert) {
+            return cached.bytes;
+        }
+        byte[] encoded = clientCert.getEncoded();
+        cachedClientCert = new CachedBytes(clientCert, encoded);
+        return encoded;
+    }
+
+    private static byte[] cachedClientKeyDer(PrivateKey clientKey) {
+        CachedBytes cached = cachedClientKey;
+        if (cached != null && cached.owner.get() == clientKey) {
+            return cached.bytes;
+        }
+        byte[] encoded = clientKey.getEncoded();
+        cachedClientKey = new CachedBytes(clientKey, encoded);
+        return encoded;
+    }
+
+    private static String cachedPem(X509Certificate certificate) throws CertificateEncodingException {
+        synchronized (SERVER_PEM_LOCK) {
+            int free = -1;
+            for (int i = 0; i < SERVER_PEM_CACHE.length; i++) {
+                CachedPem entry = SERVER_PEM_CACHE[i];
+                if (entry == null) {
+                    if (free < 0) free = i;
+                    continue;
+                }
+                X509Certificate cached = entry.cert.get();
+                if (cached == certificate) {
+                    return entry.pem;
+                }
+                if (cached == null && free < 0) {
+                    free = i;
+                }
+            }
+            String encoded = pem(certificate);
+            int slot = free >= 0 ? free : serverPemCursor;
+            if (free < 0) {
+                serverPemCursor = (serverPemCursor + 1) % SERVER_PEM_CACHE.length;
+            }
+            SERVER_PEM_CACHE[slot] = new CachedPem(certificate, encoded);
+            return encoded;
         }
     }
 

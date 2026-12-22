@@ -71,12 +71,13 @@ export const CASCADE_GROUPS: readonly CascadeGroup[] = [
       'hevc_mode',
       'av1_mode',
       'phase_lock',
+      'minimum_fps_target',
       'frame_limiter_enable',
       'frame_limiter_fps_limit',
     ],
   },
   { id: 'sound', title: 'Sound', keys: ['play_audio_on_pc', 'audio_capture_mode', 'virtual_sink', 'stream_mic'] },
-  { id: 'input', title: 'Input', keys: ['mouse_mode', 'controller'] },
+  { id: 'input', title: 'Input', keys: ['mouse_mode', 'controller', 'sdl_gamepad_compatibility'] },
 ];
 
 export const CASCADE_KEYS: readonly string[] = CASCADE_GROUPS.flatMap((group) => group.keys);
@@ -129,6 +130,11 @@ export function resolve(setting: Setting, layers: readonly Layer[]): Resolved {
 /** A stored value in words: an option's label, On or Off, a number with its unit. */
 export function shown(setting: Setting, value: unknown): string {
   const { control } = setting;
+  // An empty host default and an explicit zero both request automatic refresh.
+  // Clearing an override still inherits the next layer in resolve().
+  if (setting.key === 'minimum_fps_target' && setting.defaultText && (value === '' || toNumber(value) === 0)) {
+    return setting.defaultText;
+  }
   if (!isSet(value)) return 'Not set';
   if (control.kind === 'toggle') {
     const on = toBoolean(value);

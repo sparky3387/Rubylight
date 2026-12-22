@@ -56,7 +56,7 @@ public class StreamProfilesActivity extends NightjarActivity {
         super.onCreate(state);
         UiHelper.setLocale(this);
         FrameLayout content = TopAppBar.setUpPage(this, R.string.profiles_title, this::finish);
-        com.limelight.ui.NightSkyView.behind(this);
+        StreamSettingsChrome.installPlainBackground(this);
         TopAppBar.configure(this, R.id.page_toolbar, getString(R.string.profiles_title), R.menu.host_profile)
                 .setOnMenuItemClickListener(item -> {
                     UiHelper.showDialog(this, new NavigationDialogBuilder(this).setTitle(R.string.profiles_title)
@@ -125,7 +125,6 @@ public class StreamProfilesActivity extends NightjarActivity {
             footer.setKey("order");
             footer.setSelectable(false);
             screen.addPreference(footer);
-            refresh();
             if (state != null && state.getString(STATE_TEXT_KIND) != null) {
                 reopenText(state.getString(STATE_TEXT_KIND), state.getString(STATE_TEXT_PROFILE),
                         state.getString(STATE_TEXT, ""));
@@ -358,7 +357,6 @@ public class StreamProfilesActivity extends NightjarActivity {
                     .setMessage(R.string.profiles_delete_message)
                     .setPositiveButton(R.string.profiles_delete, (dialog, which) -> {
                         StreamProfiles.delete(activity, id);
-                        Toast.makeText(activity, R.string.profiles_deleted, Toast.LENGTH_SHORT).show();
                         refresh();
                     }).setNegativeButton(android.R.string.cancel, null).create());
         }

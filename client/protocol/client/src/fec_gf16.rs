@@ -12,15 +12,17 @@
 //! into the caller's slots), Copyright (c) 2026 unom - Enrico Bühler, used under MIT
 //! (<https://github.com/punktfunk/punktfunk>).
 
-use reed_solomon_simd::ReedSolomonDecoder;
 use rubylight_protocol::fec_gf16::{self, BlockHeader};
 
 use crate::fec::FecError;
 
+mod engine;
+use engine::FastGf16DecoderState;
+
 /// Rebuilds lost data shards, keeping one decoder across blocks and reshaping it for each.
 #[derive(Default)]
 pub struct Gf16Decoder {
-    decoder: Option<ReedSolomonDecoder>,
+    state: FastGf16DecoderState,
 }
 
 impl Gf16Decoder {
@@ -52,39 +54,8 @@ impl Gf16Decoder {
         if missing > recovery.len() {
             return Err(FecError::TooFewShards);
         }
-        let failed = |_| FecError::BadShards;
-        let decoder = match self.decoder.as_mut() {
-            Some(decoder) => {
-                decoder
-                    .reset(data.len(), parity_count, len)
-                    .map_err(failed)?;
-                decoder
-            }
-            None => self
-                .decoder
-                .insert(ReedSolomonDecoder::new(data.len(), parity_count, len).map_err(failed)?),
-        };
-        for (index, shard) in data.iter().enumerate().filter(|&(index, _)| have[index]) {
-            decoder
-                .add_original_shard(index, &**shard)
-                .map_err(failed)?;
-        }
-        for &(index, bytes) in recovery {
-            decoder.add_recovery_shard(index, bytes).map_err(failed)?;
-        }
-        let restored = decoder.decode().map_err(|_| FecError::TooFewShards)?;
-        for (index, shard) in data
-            .iter_mut()
-            .enumerate()
-            .filter(|(index, _)| !have[*index])
-        {
-            shard.copy_from_slice(
-                restored
-                    .restored_original(index)
-                    .ok_or(FecError::TooFewShards)?,
-            );
-        }
-        Ok(())
+        self.state
+            .reconstruct_slices(parity_count, data, have, recovery)
     }
 
     /// Flat-buffer variant of [`Self::reconstruct`] used by [`Block::finish`]: operates directly on
@@ -114,39 +85,8 @@ impl Gf16Decoder {
         if missing > parity_present {
             return Err(FecError::TooFewShards);
         }
-        let failed = |_| FecError::BadShards;
-        let decoder = match self.decoder.as_mut() {
-            Some(decoder) => {
-                decoder
-                    .reset(data_shards, parity_shards, shard_bytes)
-                    .map_err(failed)?;
-                decoder
-            }
-            None => self.decoder.insert(
-                ReedSolomonDecoder::new(data_shards, parity_shards, shard_bytes).map_err(failed)?,
-            ),
-        };
-        for (index, shard) in data.chunks_exact(shard_bytes).enumerate() {
-            if have[index] {
-                decoder.add_original_shard(index, shard).map_err(failed)?;
-            }
-        }
-        for (index, shard) in parity.chunks_exact(shard_bytes).enumerate() {
-            if parity_have[index] {
-                decoder.add_recovery_shard(index, shard).map_err(failed)?;
-            }
-        }
-        let restored = decoder.decode().map_err(|_| FecError::TooFewShards)?;
-        for (index, shard) in data.chunks_exact_mut(shard_bytes).enumerate() {
-            if !have[index] {
-                shard.copy_from_slice(
-                    restored
-                        .restored_original(index)
-                        .ok_or(FecError::TooFewShards)?,
-                );
-            }
-        }
-        Ok(())
+        self.state
+            .reconstruct_flat(shard_bytes, data, have, parity, parity_have)
     }
 }
 
@@ -184,8 +124,34 @@ impl Block {
         block
     }
 
+    /// Heap bytes this block holds, filled or not.
+    fn retained_bytes(&self) -> usize {
+        self.data.capacity()
+            + self.parity_data.capacity()
+            + self.have.capacity()
+            + self.parity_have.capacity()
+    }
+
+    /// Gives back the buffers this block holds past `data_need` and `parity_need` bytes by more
+    /// than [`RETAIN_FACTOR`]: a block of a jumbo frame does not keep 8 KiB shards for a stream
+    /// that went back to normal ones, while frames of one shard size keep their buffers for the
+    /// next.
+    fn trim_to(&mut self, data_need: usize, parity_need: usize) {
+        if self.data.capacity() > data_need.saturating_mul(RETAIN_FACTOR) {
+            self.data.truncate(data_need);
+            self.data.shrink_to(data_need);
+            self.data_len = self.data.len();
+        }
+        if self.parity_data.capacity() > parity_need.saturating_mul(RETAIN_FACTOR) {
+            self.parity_data.truncate(parity_need);
+            self.parity_data.shrink_to(parity_need);
+            self.parity_len = self.parity_data.len();
+        }
+    }
+
     /// Reshapes the block in place, reusing its existing backing allocations across frames
-    /// without shrinking or re-zeroing when frame sizes vary.
+    /// without shrinking or re-zeroing when frame sizes vary. Parity storage is deferred
+    /// until a parity shard actually arrives for a block that still needs recovery.
     fn reset(&mut self, header: &BlockHeader, shard_bytes: usize) {
         let data_shards = usize::from(header.data_shards);
         let parity_shards = usize::from(header.parity_shards);
@@ -200,13 +166,8 @@ impl Block {
         self.have.clear();
         self.have.resize(data_shards, false);
         self.data_received = 0;
-        let parity_len = parity_shards * shard_bytes;
-        self.parity_len = parity_len;
-        if self.parity_data.len() < parity_len {
-            self.parity_data.resize(parity_len, 0);
-        }
+        self.parity_len = parity_shards * shard_bytes;
         self.parity_have.clear();
-        self.parity_have.resize(parity_shards, false);
         self.parity_received = 0;
     }
 
@@ -224,9 +185,17 @@ impl Block {
         }
         let index = usize::from(header.shard_index);
         if let Some(j) = index.checked_sub(self.data_shards) {
+            if self.parity_have.len() < self.parity_shards {
+                self.parity_have.resize(self.parity_shards, false);
+            }
             if !self.parity_have[j] {
-                self.parity_data[j * self.shard_bytes..(j + 1) * self.shard_bytes]
-                    .copy_from_slice(payload);
+                if self.data_received < self.data_shards {
+                    if self.parity_data.len() < self.parity_len {
+                        self.parity_data.resize(self.parity_len, 0);
+                    }
+                    self.parity_data[j * self.shard_bytes..(j + 1) * self.shard_bytes]
+                        .copy_from_slice(payload);
+                }
                 self.parity_have[j] = true;
                 self.parity_received += 1;
             }
@@ -249,6 +218,12 @@ impl Block {
         let missing = self.data_shards - self.data_received;
         if missing == 0 {
             return Ok(0);
+        }
+        if self.parity_received < missing
+            || self.parity_data.len() < self.parity_len
+            || self.parity_have.len() != self.parity_shards
+        {
+            return Err(FecError::TooFewShards);
         }
         decoder.reconstruct_flat(
             self.shard_bytes,
@@ -280,18 +255,152 @@ pub struct Gf16Frame {
     pub recovered: usize,
 }
 
+/// Byte length of the PyroWave `[0, 0, 0, 0]` records envelope wrapping a `payload_len`-byte
+/// GF(2^16) picture into `chunk_cap`-byte packets.
+pub(crate) fn pyrowave_envelope_len(payload_len: usize, chunk_cap: usize) -> usize {
+    let chunk_cap = chunk_cap.max(16);
+    let first_take = payload_len.min(chunk_cap - 8);
+    let rem = payload_len - first_take;
+    let extra_chunks = rem.div_ceil(chunk_cap);
+    4 + 8 + 8 + first_take + extra_chunks * 8 + rem
+}
+
+/// Writes the PyroWave `[0, 0, 0, 0]` records envelope directly from `slices` (skipping `skip`
+/// leading bytes) into `out` in a single copy pass.
+pub(crate) fn write_pyrowave_envelope<'a>(
+    slices: impl IntoIterator<Item = &'a [u8]>,
+    mut skip: usize,
+    payload_len: usize,
+    host_latency: u16,
+    chunk_cap: usize,
+    out: &mut Vec<u8>,
+) {
+    use rubylight_protocol::pyrowave::{
+        PACKET_CONTIGUOUS, PACKET_FRAME_END, PACKET_FRAME_START, PACKET_RECORD_START,
+    };
+
+    let chunk_cap = chunk_cap.max(16);
+    let total_len = 8 + payload_len;
+    let last_rem = total_len % chunk_cap;
+    let last_len = if last_rem == 0 { chunk_cap } else { last_rem };
+    let latency_bytes = host_latency.to_le_bytes();
+    let last_len_bytes = (last_len as u16).to_le_bytes();
+    let nv_header = [
+        1,
+        latency_bytes[0],
+        latency_bytes[1],
+        2,
+        last_len_bytes[0],
+        last_len_bytes[1],
+        0,
+        0,
+    ];
+    let envelope_len = pyrowave_envelope_len(payload_len, chunk_cap);
+    out.clear();
+    out.reserve(envelope_len);
+    out.extend_from_slice(&0u32.to_le_bytes());
+
+    let first_take = payload_len.min(chunk_cap - 8);
+    let mut first_flags = PACKET_FRAME_START | PACKET_RECORD_START;
+    if first_take == payload_len {
+        first_flags |= PACKET_FRAME_END;
+    }
+    out.extend_from_slice(&((8 + first_take) as u32).to_le_bytes());
+    out.extend_from_slice(&first_flags.to_le_bytes());
+    out.extend_from_slice(&nv_header);
+
+    let mut chunk_remaining = first_take;
+    let mut payload_left = payload_len;
+    for mut bytes in slices {
+        if payload_left == 0 {
+            break;
+        }
+        if skip >= bytes.len() {
+            skip -= bytes.len();
+            continue;
+        }
+        bytes = &bytes[skip..];
+        skip = 0;
+        while !bytes.is_empty() && payload_left > 0 {
+            if chunk_remaining == 0 {
+                let next_len = payload_left.min(chunk_cap);
+                let mut flags = PACKET_CONTIGUOUS;
+                if next_len == payload_left {
+                    flags |= PACKET_FRAME_END;
+                }
+                out.extend_from_slice(&(next_len as u32).to_le_bytes());
+                out.extend_from_slice(&flags.to_le_bytes());
+                chunk_remaining = next_len;
+            }
+            let take = bytes.len().min(chunk_remaining).min(payload_left);
+            out.extend_from_slice(&bytes[..take]);
+            bytes = &bytes[take..];
+            chunk_remaining -= take;
+            payload_left -= take;
+        }
+    }
+}
+
+/// A recycled block keeps its buffers up to this multiple of what the next frame's shards need
+/// before they are given back, and only trims when the shard size itself dropped by more than
+/// this factor: frames of one shard size reuse their buffers across varying block shapes, a
+/// jumbo-to-normal shard-size drop does not.
+const RETAIN_FACTOR: usize = 2;
+
+/// Aggregate bytes the assembler keeps in recycled blocks. A real frame's blocks stay well
+/// under it (a 4K stream's frame is a few hundred KiB of shards, and its blocks' buffers are
+/// exactly the next frame's), so a steady stream never reallocates; a frame that leaves more
+/// than this behind drops its spare blocks rather than holding the memory. The per-block trim
+/// above is what takes a jumbo frame's 8 KiB-shard blocks back down to a normal stream's.
+const MAX_RECYCLED_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default maximum cumulative encoded frame bytes accepted across all blocks of one GF(2^16)
+/// frame, aligned with `rubylight_protocol::pyrowave::MAX_FRAME_BYTES` (~32 MiB) so legitimate
+/// 4K/8K keyframes and PyroWave frames pass while preventing multi-block OOM DoS allocations.
+pub const MAX_FRAME_BYTES: usize = rubylight_protocol::pyrowave::MAX_FRAME_BYTES;
+
 /// Puts GF(2^16) frames back together, one at a time: the packets of a newer frame drop the
 /// one in progress, and packets of an older or finished frame are ignored.
-#[derive(Default)]
 pub struct Gf16FrameAssembler {
     frame: Option<u32>,
     blocks: Vec<Option<Block>>,
     recycled: Vec<Block>,
+    /// Shard byte length for the frame currently being assembled (0 when idle).
+    shard_bytes: usize,
+    /// Cumulative allocated data bytes across all instantiated blocks of the active frame.
+    active_data_bytes: usize,
+    /// Number of blocks in the active frame that are not yet ready to decode.
+    remaining_blocks: usize,
     finished: bool,
+    failed: bool,
     decoder: Gf16Decoder,
     capture_timing: bool,
+    pyrowave_chunk_cap: usize,
+    last_frame_enveloped: bool,
+    max_frame_bytes: usize,
     /// Frames dropped incomplete because a newer one began.
     pub frames_dropped: u64,
+}
+
+impl Default for Gf16FrameAssembler {
+    fn default() -> Self {
+        Self {
+            frame: None,
+            blocks: Vec::new(),
+            recycled: Vec::new(),
+            shard_bytes: 0,
+            active_data_bytes: 0,
+            remaining_blocks: 0,
+            finished: false,
+            failed: false,
+            decoder: Gf16Decoder::default(),
+            capture_timing: false,
+            pyrowave_chunk_cap: 0,
+            last_frame_enveloped: false,
+            max_frame_bytes: MAX_FRAME_BYTES,
+            frames_dropped: 0,
+        }
+    }
 }
 
 /// Whether frame index `a` comes before `b`, across the wrap.
@@ -306,12 +415,79 @@ impl Gf16FrameAssembler {
         self.capture_timing = enabled;
     }
 
-    fn recycle_blocks(&mut self) {
+    /// Configures the cumulative active-frame byte ceiling across all blocks of one frame.
+    pub fn set_max_frame_bytes(&mut self, max_frame_bytes: usize) {
+        self.max_frame_bytes = max_frame_bytes.max(1);
+    }
+
+    /// Formats assembled frames directly into a PyroWave `[0, 0, 0, 0]` records envelope of at
+    /// most `chunk_cap`-byte packets during the single gather copy from FEC blocks.
+    pub(crate) fn set_pyrowave_records(&mut self, chunk_cap: usize) {
+        self.pyrowave_chunk_cap = chunk_cap;
+    }
+
+    /// Whether the most recently returned [`Gf16Frame`] was already formatted as a PyroWave
+    /// records envelope.
+    pub(crate) fn last_frame_enveloped(&self) -> bool {
+        self.last_frame_enveloped
+    }
+
+    /// Keeps the finished frame's blocks for the next one. A block from a substantially larger
+    /// shard size is trimmed toward the arriving frame's need (a jumbo frame's 8 KiB shards do
+    /// not stay for a normal stream's), while blocks of the same or a larger shard size keep
+    /// their buffers even when the first-arriving block is a multiblock frame's small final
+    /// block. The spares stay under [`MAX_RECYCLED_BYTES`] in all.
+    fn recycle_blocks(&mut self, header: &BlockHeader, shard_bytes: usize) {
+        let data_need = usize::from(header.data_shards) * shard_bytes;
+        let parity_need = usize::from(header.parity_shards) * shard_bytes;
         for block in self.blocks.drain(..).flatten() {
             if self.recycled.len() < fec_gf16::MAX_BLOCKS {
+                let mut block = block;
+                if block.shard_bytes > shard_bytes.saturating_mul(RETAIN_FACTOR) {
+                    block.trim_to(data_need, parity_need);
+                }
                 self.recycled.push(block);
             }
         }
+        let mut retained: usize = self.recycled.iter().map(Block::retained_bytes).sum();
+        while retained > MAX_RECYCLED_BYTES {
+            let Some(block) = self.recycled.pop() else {
+                break;
+            };
+            retained -= block.retained_bytes();
+        }
+    }
+
+    /// Heap bytes the assembler keeps for the next frame's blocks.
+    pub fn retained_bytes(&self) -> usize {
+        self.recycled.iter().map(Block::retained_bytes).sum()
+    }
+
+    /// Returns the frame index currently held by the assembler, if any.
+    pub(crate) fn current_frame(&self) -> Option<u32> {
+        self.frame
+    }
+
+    /// Blocks can arrive in any order. Only a frame transition needs the
+    /// socket reader's reorder grace before `push_into` retires this frame.
+    pub(crate) fn would_retire_frame(&self, index: u32) -> bool {
+        !self.finished && self.frame.is_some_and(|current| is_before(current, index))
+    }
+
+    /// Returns `(data_shards, parity_shards, data_received, parity_received)` summed over the
+    /// blocks currently allocated for [`Self::current_frame`].
+    pub(crate) fn shard_counts(&self) -> (u32, u32, u32, u32) {
+        self.blocks.iter().flatten().fold(
+            (0u32, 0u32, 0u32, 0u32),
+            |(data, parity, recv_d, recv_p), block| {
+                (
+                    data.saturating_add(u32::try_from(block.data_shards).unwrap_or(u32::MAX)),
+                    parity.saturating_add(u32::try_from(block.parity_shards).unwrap_or(u32::MAX)),
+                    recv_d.saturating_add(u32::try_from(block.data_received).unwrap_or(u32::MAX)),
+                    recv_p.saturating_add(u32::try_from(block.parity_received).unwrap_or(u32::MAX)),
+                )
+            },
+        )
     }
 
     /// Returns whether `frame_index` is already finished or older than the frame currently being
@@ -342,65 +518,94 @@ impl Gf16FrameAssembler {
         out: &mut Vec<u8>,
     ) -> Result<Option<Gf16Frame>, FecError> {
         let (header, payload) = fec_gf16::parse_packet(packet).ok_or(FecError::BadShards)?;
-        let index = u32::from_le_bytes(packet[20..24].try_into().map_err(|_| FecError::BadShards)?);
-        match self.frame {
-            Some(current) if index == current => {
-                if self.finished {
-                    return Ok(None);
-                }
-            }
-            Some(current) if is_before(index, current) => return Ok(None),
-            _ => {
-                if self.frame.is_some() && !self.finished {
-                    self.frames_dropped += 1;
-                }
-                self.frame = Some(index);
-                self.finished = false;
-                self.recycle_blocks();
-                self.blocks
-                    .resize_with(usize::from(header.block_count), || None);
-            }
-        }
-        if self.blocks.len() != usize::from(header.block_count)
-            || self
-                .blocks
-                .iter()
-                .flatten()
-                .any(|block| block.shard_bytes != payload.len())
-        {
+        if header.parity_shards > header.data_shards {
             return Err(FecError::BadShards);
         }
-        let recycled = &mut self.recycled;
-        let slot = &mut self.blocks[usize::from(header.block_index)];
-        slot.get_or_insert_with(|| match recycled.pop() {
-            Some(mut block) => {
-                block.reset(&header, payload.len());
-                block
-            }
-            None => Block::new(&header, payload.len()),
-        })
-        .add(&header, payload)?;
-        if !self
-            .blocks
-            .iter()
-            .all(|block| block.as_ref().is_some_and(Block::ready))
-        {
-            return Ok(None);
+        let new_block_bytes = usize::from(header.data_shards)
+            .checked_mul(payload.len())
+            .ok_or(FecError::BadShards)?;
+        if new_block_bytes > self.max_frame_bytes {
+            return Err(FecError::BadShards);
         }
-        self.finished = true;
-        let mut recovered = 0;
-        let mut total_raw = 0usize;
-        for block in self.blocks.iter_mut().flatten() {
-            recovered += block.finish(&mut self.decoder)?;
-            total_raw += block.data_len;
-        }
-        let slice = payload.len();
+        let index = u32::from_le_bytes(packet[20..24].try_into().map_err(|_| FecError::BadShards)?);
         let header_len = if self.capture_timing {
             8 + rubylight_protocol::capture_latency::CAPTURE_TIMING_BYTES
         } else {
             8
         };
+        if header.block_count == 1 && header.data_shards == 1 && payload.len() < header_len {
+            return Err(FecError::BadShards);
+        }
+        match self.frame {
+            Some(current) if index == current => {
+                if self.finished {
+                    return Ok(None);
+                }
+                if self.blocks.len() != usize::from(header.block_count)
+                    || self.shard_bytes != payload.len()
+                {
+                    return Err(FecError::BadShards);
+                }
+            }
+            Some(current) if is_before(index, current) => return Ok(None),
+            _ => {
+                if self.frame.is_some() && (!self.finished || self.failed) {
+                    self.frames_dropped += 1;
+                }
+                self.frame = Some(index);
+                self.finished = false;
+                self.failed = false;
+                self.shard_bytes = payload.len();
+                self.active_data_bytes = 0;
+                self.remaining_blocks = usize::from(header.block_count);
+                self.recycle_blocks(&header, payload.len());
+                self.blocks
+                    .resize_with(usize::from(header.block_count), || None);
+            }
+        }
+        let block_index = usize::from(header.block_index);
+        let is_new_block = self.blocks[block_index].is_none();
+        if is_new_block
+            && self.active_data_bytes.saturating_add(new_block_bytes) > self.max_frame_bytes
+        {
+            return Err(FecError::BadShards);
+        }
+        let recycled = &mut self.recycled;
+        let block = self.blocks[block_index].get_or_insert_with(|| match recycled.pop() {
+            Some(mut block) => {
+                block.reset(&header, payload.len());
+                block
+            }
+            None => Block::new(&header, payload.len()),
+        });
+        if is_new_block {
+            self.active_data_bytes = self.active_data_bytes.saturating_add(block.data_len);
+        }
+        let was_ready = block.ready();
+        block.add(&header, payload)?;
+        if !was_ready && block.ready() {
+            self.remaining_blocks -= 1;
+        }
+        if self.remaining_blocks > 0 {
+            return Ok(None);
+        }
+        let mut recovered = 0;
+        let mut total_raw = 0usize;
+        for block in self.blocks.iter_mut().flatten() {
+            match block.finish(&mut self.decoder) {
+                Ok(n) => recovered += n,
+                Err(err) => {
+                    self.finished = true;
+                    self.failed = true;
+                    return Err(err);
+                }
+            }
+            total_raw += block.data_len;
+        }
+        let slice = payload.len();
         if total_raw < header_len {
+            self.finished = true;
+            self.failed = true;
             return Err(FecError::BadShards);
         }
         let mut header_buf = [0u8; 16];
@@ -416,10 +621,14 @@ impl Gf16FrameAssembler {
         }
         let last = usize::from(u16::from_le_bytes([header_buf[4], header_buf[5]]));
         if header_buf[0] != 1 || last == 0 || last > slice {
+            self.finished = true;
+            self.failed = true;
             return Err(FecError::BadShards);
         }
         let total = total_raw - slice + last;
         if total < header_len {
+            self.finished = true;
+            self.failed = true;
             return Err(FecError::BadShards);
         }
         let (frame_type, host_latency) = (
@@ -427,35 +636,52 @@ impl Gf16FrameAssembler {
             u16::from_le_bytes([header_buf[1], header_buf[2]]),
         );
         let capture_start_host_us = if self.capture_timing {
-            u64::from_le_bytes(
-                header_buf[8..16]
-                    .try_into()
-                    .map_err(|_| FecError::BadShards)?,
-            )
+            match header_buf[8..16].try_into() {
+                Ok(bytes) => u64::from_le_bytes(bytes),
+                Err(_) => {
+                    self.finished = true;
+                    self.failed = true;
+                    return Err(FecError::BadShards);
+                }
+            }
         } else {
             0
         };
         let payload_len = total - header_len;
         let mut data = std::mem::take(out);
-        data.clear();
-        data.reserve(payload_len);
-        let mut skip = header_len;
-        let mut remaining = payload_len;
-        for block in self.blocks.iter().flatten() {
-            if remaining == 0 {
-                break;
+        if self.pyrowave_chunk_cap > 0 {
+            write_pyrowave_envelope(
+                self.blocks.iter().flatten().map(Block::active_data),
+                header_len,
+                payload_len,
+                host_latency,
+                self.pyrowave_chunk_cap,
+                &mut data,
+            );
+            self.last_frame_enveloped = true;
+        } else {
+            data.clear();
+            data.reserve(payload_len);
+            let mut skip = header_len;
+            let mut remaining = payload_len;
+            for block in self.blocks.iter().flatten() {
+                if remaining == 0 {
+                    break;
+                }
+                let bytes = block.active_data();
+                if skip >= bytes.len() {
+                    skip -= bytes.len();
+                    continue;
+                }
+                let avail = &bytes[skip..];
+                skip = 0;
+                let take = avail.len().min(remaining);
+                data.extend_from_slice(&avail[..take]);
+                remaining -= take;
             }
-            let bytes = block.active_data();
-            if skip >= bytes.len() {
-                skip -= bytes.len();
-                continue;
-            }
-            let avail = &bytes[skip..];
-            skip = 0;
-            let take = avail.len().min(remaining);
-            data.extend_from_slice(&avail[..take]);
-            remaining -= take;
+            self.last_frame_enveloped = false;
         }
+        self.finished = true;
         Ok(Some(Gf16Frame {
             frame_index: index,
             frame_type,
@@ -468,4 +694,96 @@ impl Gf16FrameAssembler {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
+
+#[cfg(test)]
+mod bad_shards_tests {
+    use super::*;
+
+    #[test]
+    fn bad_header_marks_frame_finished_so_trailing_shards_are_ignored() {
+        let mut packets = tests::frame_packets(42, &[1u8; 32], 16, 4, 50);
+        // Corrupt the frame header version byte (must be 1) in shard 0.
+        packets[0][rubylight_protocol::fec_gf16::PAYLOAD_OFFSET] = 0;
+        let mut assembler = Gf16FrameAssembler::default();
+        let mut out = Vec::new();
+        let mut errs = 0;
+        let mut trailing_ok_none = 0;
+        let mut hit_err = false;
+        for pkt in &packets {
+            match assembler.push_into(pkt, &mut out) {
+                Err(FecError::BadShards) => {
+                    assert!(
+                        !hit_err,
+                        "must not retry RS decode on trailing shards after BadShards"
+                    );
+                    hit_err = true;
+                    errs += 1;
+                }
+                Ok(None) => {
+                    if hit_err {
+                        trailing_ok_none += 1;
+                    }
+                }
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+        assert_eq!(errs, 1);
+        assert!(
+            trailing_ok_none > 0,
+            "expected trailing parity shards after BadShards"
+        );
+        assert!(assembler.finished);
+    }
+
+    #[test]
+    fn o1_tracking_preserves_duplicates_allocation_ceiling_and_frame_replacement() {
+        // Multi-block frame (3 blocks: 88 payload bytes + 8-byte frame header = 96 bytes =
+        // 3 blocks of 2 shards * 16 bytes): test duplicate shards on already-ready blocks,
+        // cumulative allocation ceiling enforcement, and clean state reset on replacement.
+        let payload = vec![0xABu8; 16 * 3 * 2 - 8];
+        let packets_a = tests::frame_packets(10, &payload, 16, 2, 50);
+        let packets_b = tests::frame_packets(11, &payload, 16, 2, 50);
+        assert_eq!(
+            fec_gf16::parse_packet(&packets_a[0]).unwrap().0.block_count,
+            3
+        );
+
+        let mut assembler = Gf16FrameAssembler::default();
+        // Allow only 2 of the 3 blocks' data bytes (2 * 2 * 16 = 64 bytes) on frame 10.
+        assembler.set_max_frame_bytes(64);
+        let mut saw_ceiling_err = false;
+        for pkt in &packets_a {
+            let (hdr, _) = fec_gf16::parse_packet(pkt).unwrap();
+            if hdr.block_index == 0 {
+                assert!(assembler.push(pkt).unwrap().is_none());
+                // Duplicate shard on ready block 0 must not underflow remaining_blocks.
+                assert!(assembler.push(pkt).unwrap().is_none());
+            } else if hdr.block_index == 1 {
+                assert!(assembler.push(pkt).unwrap().is_none());
+            } else if matches!(assembler.push(pkt), Err(FecError::BadShards)) {
+                saw_ceiling_err = true;
+            }
+        }
+        assert!(
+            saw_ceiling_err,
+            "third block must trip max_frame_bytes ceiling"
+        );
+        assert_eq!(assembler.active_data_bytes, 64);
+        assert_eq!(assembler.remaining_blocks, 1);
+
+        // Replacing with frame 11 under a sufficient ceiling resets shard_bytes,
+        // active_data_bytes, and remaining_blocks cleanly.
+        assembler.set_max_frame_bytes(MAX_FRAME_BYTES);
+        let mut assembled = None;
+        for pkt in &packets_b {
+            if let Some(frame) = assembler.push(pkt).unwrap() {
+                assembled = Some(frame);
+            }
+        }
+        let frame = assembled.expect("frame 11 must assemble cleanly after replacement");
+        assert_eq!(frame.frame_index, 11);
+        assert_eq!(frame.data, payload);
+        assert_eq!(assembler.remaining_blocks, 0);
+    }
+}

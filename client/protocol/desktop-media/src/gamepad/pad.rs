@@ -1,7 +1,7 @@
 //! Individual SDL3 gamepad state, physical input reads, and Guide-hold tracking.
 
 use crate::gamepad_types::{
-    clickpad, drops_motion_and_touchpad_for, CTYPE_UNKNOWN, Mapping, PadSettings, Report,
+    CTYPE_UNKNOWN, Mapping, PadSettings, Report, clickpad, drops_motion_and_touchpad_for,
 };
 use crate::pads_view::PadBrand;
 use nightjar_core::input::packets::button;
@@ -25,8 +25,12 @@ pub struct Pad {
     pub(super) raw_buttons: u32,
     pub(super) raw_axes: [i16; 6],
     /// USB vendor and product SDL reports (0 when it has none), sent as the controller's
-    /// identity before its arrival.
+    /// identity before its arrival. On SteamOS with `virtualgamepadinfo.txt`, Steam Virtual
+    /// Gamepad reports the physical device's VID/PID here rather than `28de:11ff`.
     pub(super) usb_id: (u16, u16),
+    /// True when SDL's underlying joystick GUID identifies this pad as Steam Input's virtual
+    /// gamepad (`28de:11ff`), even when `virtualgamepadinfo.txt` rewrites `usb_id`.
+    pub(super) steam_virtual: bool,
     /// The Switch 2 controllers' C button (SDL's Misc 2) is down. It sits outside the button
     /// mapping and goes as `button::C`, which only a host that takes controller identities
     /// gets (its flag is a Steam Controller's left grip touch, nightjar#125).
@@ -60,6 +64,9 @@ pub struct Pad {
     pub(super) touchpad_contacts: Vec<(u8, u32)>,
     /// Direct read-only Steam Deck hidraw IMU reader when SDL exposes no sensors on Game Mode pads.
     pub(super) deck_imu: Option<super::steam_deck_imu::DeckImu>,
+    /// Latched when `SDL_RumbleGamepad` returns `false` despite SDL's static cap property so
+    /// `rumble_support_map()` persistently reports unsupported until reconnect.
+    pub(super) rumble_failed: bool,
 }
 
 /// A Guide press while holding it opens the stream menu. The press is kept from the PC until it is
@@ -90,7 +97,8 @@ impl Pad {
             let buttons = (0..21)
                 .filter(|i| SDL_GetGamepadButton(self.handle, SDL_GamepadButton(*i)))
                 .fold(0, |bits, i| bits | (1 << i));
-            let axes = std::array::from_fn(|i| SDL_GetGamepadAxis(self.handle, SDL_GamepadAxis(i as i32)));
+            let axes =
+                std::array::from_fn(|i| SDL_GetGamepadAxis(self.handle, SDL_GamepadAxis(i as i32)));
             (buttons, axes)
         }
     }
@@ -98,12 +106,27 @@ impl Pad {
     pub fn brand(&self) -> PadBrand {
         // SAFETY: an open gamepad handle on the UI thread.
         match unsafe { SDL_GetGamepadType(self.handle) } {
-            SDL_GAMEPAD_TYPE_PS3 | SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5 => PadBrand::PlayStation,
+            SDL_GAMEPAD_TYPE_PS3 | SDL_GAMEPAD_TYPE_PS4 | SDL_GAMEPAD_TYPE_PS5 => {
+                PadBrand::PlayStation
+            }
             SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO
             | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT
             | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT
             | SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR => PadBrand::Nintendo,
             _ => PadBrand::Xbox,
+        }
+    }
+
+    /// Whether SDL reports standard gamepad rumble motor support for this controller and no
+    /// prior hardware rumble command has failed on it.
+    pub fn rumble_supported(&self) -> bool {
+        if self.handle.is_null() || self.rumble_failed {
+            return false;
+        }
+        // SAFETY: an open gamepad handle on the UI thread.
+        unsafe {
+            let props = SDL_GetGamepadProperties(self.handle);
+            props != 0 && SDL_GetBooleanProperty(props, SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false)
         }
     }
 
@@ -121,9 +144,14 @@ impl Pad {
     }
 
     pub(super) fn update_with(&mut self, settings: PadSettings, forced_ctype: u8) {
-        let state = self.mapping.apply(self.raw_buttons, self.raw_axes, settings);
+        let state = self
+            .mapping
+            .apply(self.raw_buttons, self.raw_axes, settings);
         let effective = self.mapping.effective_connect_as(forced_ctype);
-        self.buttons = if self.mapping.emulates_clickpad_for(self.has_touchpad_click, effective) {
+        self.buttons = if self
+            .mapping
+            .emulates_clickpad_for(self.has_touchpad_click, effective)
+        {
             clickpad(state.buttons, &mut self.clickpad_swallowed)
         } else {
             state.buttons
@@ -166,10 +194,7 @@ impl Pad {
     }
 
     pub(super) fn report(&self) -> Report {
-        let deck_extra = self
-            .deck_imu
-            .as_ref()
-            .map_or(0, |imu| imu.extra_buttons());
+        let deck_extra = self.deck_imu.as_ref().map_or(0, |imu| imu.extra_buttons());
         self.report_with_extra(deck_extra)
     }
 
@@ -181,6 +206,12 @@ impl Pad {
             ls: self.ls,
             rs: self.rs,
         }
+    }
+
+    /// Whether this controller is Steam Input's virtual gamepad (`28de:11ff`), including when
+    /// `virtualgamepadinfo.txt` rewrites [`Self::usb_id`] to the physical controller's VID/PID.
+    pub(super) fn is_steam_virtual(&self) -> bool {
+        self.steam_virtual || super::is_steam_virtual_gamepad(self.usb_id.0, self.usb_id.1)
     }
 
     pub(super) fn has_deck_imu(&self) -> bool {
@@ -223,18 +254,8 @@ impl Pad {
     /// [`Self::exposes_motion`] (arrival advertisement), an explicit host motion request under
     /// `Automatic` activates the Game Mode Steam Deck hidraw reader once the host attaches a
     /// virtual Steam Deck (`usbip-win2`).
-    #[allow(dead_code)]
-    pub(super) fn accepts_motion_request(&self) -> bool {
-        self.accepts_motion_request_for(CTYPE_UNKNOWN)
-    }
-
     pub(super) fn accepts_motion_request_for(&self, forced_ctype: u8) -> bool {
         !drops_motion_and_touchpad_for(self.mapping.effective_connect_as(forced_ctype))
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn cancel_touchpad_contacts(&mut self, queue: &mut nightjar_core::input::InputQueue) {
-        self.cancel_touchpad_contacts_for(CTYPE_UNKNOWN, queue);
     }
 
     pub(super) fn cancel_touchpad_contacts_for(
@@ -245,7 +266,8 @@ impl Pad {
         if let Some(deck_imu) = &self.deck_imu {
             deck_imu.cancel_touches(queue);
         }
-        let drop_touch = drops_motion_and_touchpad_for(self.mapping.effective_connect_as(forced_ctype));
+        let drop_touch =
+            drops_motion_and_touchpad_for(self.mapping.effective_connect_as(forced_ctype));
         for (touchpad, finger) in self.touchpad_contacts.drain(..) {
             if !self.refused && !drop_touch {
                 let _ = queue.send_controller_touch(

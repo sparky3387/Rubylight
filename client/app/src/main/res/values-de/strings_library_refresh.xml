@@ -12,7 +12,7 @@
     <string name="library_no_matches">Keine Spiele entsprechen deiner Suche.</string>
     <string name="library_clear_search">Suche löschen</string>
     <string name="library_all_hidden">Alle Spiele sind ausgeblendet</string>
-    <string name="library_no_apps">Keine Apps auf diesem PC</string>
+    <string name="library_no_apps">Noch keine Apps freigegeben</string>
     <string name="library_offline">Dieser PC ist offline. Deine gespeicherte Bibliothek ist noch da. Stelle die Verbindung zum Spielen wieder her.</string>
     <string name="library_hidden_notice">Spiel aus der Bibliothek ausgeblendet</string>
     <string name="library_undo">Rückgängig</string>
@@ -24,4 +24,5 @@
         <item quantity="one">%1$d Spiel · einschließlich ausgeblendeter</item>
         <item quantity="other">%1$d Spiele · einschließlich ausgeblendeter</item>
     </plurals>
+    <string name="library_empty_hint">Füge in der Streaming-App auf dem PC ein Spiel oder eine App hinzu und aktualisiere dann hier die Liste.</string>
 </resources>

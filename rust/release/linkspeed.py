@@ -146,9 +146,10 @@ class Host:
 
     def firewall(self, add):
         # A scoped inbound rule for this package's exe from the NUC only; removed again at the end.
-        exe = self.package / 'butterpollo.exe'
-        script = (f"Remove-NetFirewallRule -DisplayName '{self.FIREWALL}' -ErrorAction SilentlyContinue; " +
-                  (f"try {{ New-NetFirewallRule -DisplayName '{self.FIREWALL}' -Direction Inbound -Action Allow -Program '{exe}' "
+        exe = str(self.package / 'butterpollo.exe').replace("'", "''")
+        firewall = self.FIREWALL.replace("'", "''")
+        script = (f"Remove-NetFirewallRule -DisplayName '{firewall}' -ErrorAction SilentlyContinue; " +
+                  (f"try {{ New-NetFirewallRule -DisplayName '{firewall}' -Direction Inbound -Action Allow -Program '{exe}' "
                    f"-RemoteAddress {NUC_IP} -Profile Any -ErrorAction Stop | Out-Null }} "
                    "catch { [Console]::Error.WriteLine($_); exit 1 }" if add else ''))
         result = subprocess.run(['powershell', '-NoProfile', '-Command', script], check=False, capture_output=True, text=True,
@@ -162,11 +163,11 @@ class Host:
         self.firewall(True)
         env = dict(os.environ, BUTTERPOLLO_TIMING_RECORD=str(PROFILE / 'record'), RUST_LOG='info', NO_PROXY='*',
                    PATH=str(self.package) + ';' + os.environ['PATH'])
-        out = (PROFILE / 'host.stdout.log').open('w')
-        self.process = subprocess.Popen([str(self.package / 'butterpollo.exe'), '--config-dir', str(PROFILE), '--assets',
-                                         str(self.package / 'assets' / 'web'), '--port', str(PORT), '--bind', LAN_IP, '--no-tray'],
-                                        stdout=out, stderr=subprocess.STDOUT, cwd=str(PROFILE), env=env,
-                                        creationflags=subprocess.CREATE_NO_WINDOW)
+        with (PROFILE / 'host.stdout.log').open('w') as out:
+            self.process = subprocess.Popen([str(self.package / 'butterpollo.exe'), '--config-dir', str(PROFILE), '--assets',
+                                             str(self.package / 'assets' / 'web'), '--port', str(PORT), '--bind', LAN_IP, '--no-tray'],
+                                            stdout=out, stderr=subprocess.STDOUT, cwd=str(PROFILE), env=env,
+                                            creationflags=subprocess.CREATE_NO_WINDOW)
         plain = requests.Session(); plain.trust_env = False
         deadline = time.monotonic() + 90
         while time.monotonic() < deadline:
@@ -191,6 +192,8 @@ class Host:
 
     def admin(self):
         s = requests.Session(); s.verify = False; s.trust_env = False
+        anon = s.get(self.web + '/api/csrf-token', timeout=10); anon.raise_for_status()
+        s.headers['X-CSRF-Token'] = anon.json()['csrf_token']
         r = s.post(self.web + '/api/auth/login', json={'username': 'test', 'password': 'rust-smoke-only'}, timeout=10)
         r.raise_for_status(); s.headers['X-CSRF-Token'] = r.json()['csrf_token']
         return s
@@ -306,7 +309,7 @@ def take_lock(wait_minutes):
 
 
 def release_lock():
-    if LOCK.exists() and LOCK_NAME in LOCK.read_text(errors='replace'):
+    if LOCK.exists() and LOCK.read_text(errors='replace').startswith(LOCK_NAME):
         LOCK.unlink()
 
 
@@ -355,46 +358,86 @@ def run_arm(spec, host, work, sampler_admin, keep_memory=False):
     sampler = Sampler(sampler_admin, host.web, out / 'host-samples.jsonl')
     sampler.start()
     started = time.perf_counter()
-    client = start_client(spec)
-    steps = []
-    # Step arms keep one shell open in the container: a new ssh connection from a Wi-Fi host stalls for
-    # about a minute while the stream runs, which would put the step after the end of the arm.
+    client = None
     channel = None
-    if spec['steps']:
-        channel = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', 'nuc', 'docker exec -i ljs sh'], text=True, stdin=subprocess.PIPE,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-
-    def shape_now(rate, queue):
-        if channel is None or rate >= 1000:
-            shape(rate, queue)
-        else:
-            channel.stdin.write(f'{NUC_WORK}/linkshape.sh set {rate} {queue}\n'); channel.stdin.flush()
-
-    def stepper():
-        deadline = time.monotonic() + 40
-        while sampler.first_live is None and time.monotonic() < deadline and client.poll() is None:
-            time.sleep(.1)
-        if sampler.first_live is None:
-            return
-        for offset, rate in spec['steps']:
-            wait = sampler.first_live / 1000 + offset - time.perf_counter()
-            if wait > 0:
-                time.sleep(wait)
-            t0 = time.perf_counter()
-            shape_now(rate, spec['queue'])
-            steps.append(dict(offset=offset, rate=rate, issued_qpc_ms=t0 * 1000, done_qpc_ms=time.perf_counter() * 1000))
-
-    thread = threading.Thread(target=stepper, daemon=True); thread.start()
+    steps = []
+    step_errors = []
+    thread = None
     try:
-        text = client.communicate(timeout=spec['seconds'] + 120)[0]
-    except subprocess.TimeoutExpired:
-        client.kill(); text = client.communicate()[0] + '\nTIMEOUT'
-    (out / 'runner.log').write_text(text)
-    thread.join(timeout=30)
-    if channel is not None:
-        channel.stdin.close(); channel.wait(timeout=10)
-    time.sleep(2.5)  # the host writes the record's footer at stream teardown
-    sampler.stop_flag.set(); sampler.join(timeout=5)
+        client = start_client(spec)
+        # Step arms keep one shell open in the container: a new ssh connection from a Wi-Fi host stalls for
+        # about a minute while the stream runs, which would put the step after the end of the arm.
+        if spec['steps']:
+            channel = subprocess.Popen(['ssh', '-o', 'BatchMode=yes', 'nuc', 'docker exec -i ljs sh'], text=True,
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=1)
+
+        def shape_now(rate, queue):
+            if channel is None or rate >= 1000:
+                shape(rate, queue)
+                return
+            channel.stdin.write(f'{NUC_WORK}/linkshape.sh set {rate} {queue}; printf "SHAPE_DONE:%d\\n" $?\n')
+            channel.stdin.flush()
+            output = []
+            for line in channel.stdout:
+                if line.startswith('SHAPE_DONE:'):
+                    rc = int(line.split(':', 1)[1].strip())
+                    if rc != 0:
+                        raise RuntimeError(f'linkshape.sh set {rate} {queue} exited {rc}: {"".join(output)}')
+                    return
+                output.append(line)
+            raise RuntimeError(f'linkshape channel closed before shaping {rate} Mbit/s: {"".join(output)}')
+
+        def stepper():
+            try:
+                deadline = time.monotonic() + 40
+                while sampler.first_live is None and time.monotonic() < deadline and client.poll() is None:
+                    time.sleep(.1)
+                if sampler.first_live is None:
+                    return
+                for offset, rate in spec['steps']:
+                    wait = sampler.first_live / 1000 + offset - time.perf_counter()
+                    if wait > 0:
+                        time.sleep(wait)
+                    t0 = time.perf_counter()
+                    shape_now(rate, spec['queue'])
+                    steps.append(dict(offset=offset, rate=rate, issued_qpc_ms=t0 * 1000, done_qpc_ms=time.perf_counter() * 1000))
+            except Exception as exc:
+                step_errors.append(exc)
+
+        thread = threading.Thread(target=stepper, daemon=True)
+        thread.start()
+        try:
+            text = client.communicate(timeout=spec['seconds'] + 120)[0]
+        except subprocess.TimeoutExpired:
+            client.kill()
+            text = client.communicate()[0] + '\nTIMEOUT'
+        (out / 'runner.log').write_text(text)
+        thread.join(timeout=30)
+        if step_errors:
+            raise step_errors[0]
+        time.sleep(2.5)  # the host writes the record's footer at stream teardown
+    finally:
+        if client is not None and client.poll() is None:
+            client.kill()
+            client.wait(timeout=10)
+        if channel is not None:
+            try:
+                if channel.stdin and not channel.stdin.closed:
+                    try:
+                        channel.stdin.close()
+                    except OSError:
+                        pass
+                channel.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                channel.kill()
+                channel.wait(timeout=5)
+        if thread is not None:
+            thread.join(timeout=5)
+        if channel is not None and channel.stdout and not channel.stdout.closed:
+            if thread is None or not thread.is_alive():
+                channel.stdout.close()
+        sampler.stop_flag.set()
+        sampler.join(timeout=5)
     subprocess.run(['scp', '-q', '-r', f'nuc:{NUC_WORK_HOST}/{spec["name"]}/.', str(out)], check=False)
     waited = time.monotonic() + 20
     new = []
@@ -636,9 +679,10 @@ def run(args):
         admin = host.admin()
         total = sum(table[n]['seconds'] + 45 for n in names) + 60
         strip = [str(args.content_height), 'noise'] if args.content_height > 128 else ['128']
-        motion = subprocess.Popen([str(MOTION_PROBE), display, str(total), str(work / 'motion.json'), '120', *strip],
-                                  stdout=(work / 'motion.log').open('w'), stderr=subprocess.STDOUT,
-                                  creationflags=subprocess.CREATE_NO_WINDOW, env=dict(os.environ, PATH=r'C:\msys64\ucrt64\bin;' + os.environ['PATH']))
+        with (work / 'motion.log').open('w') as motion_log:
+            motion = subprocess.Popen([str(MOTION_PROBE), display, str(total), str(work / 'motion.json'), '120', *strip],
+                                      stdout=motion_log, stderr=subprocess.STDOUT,
+                                      creationflags=subprocess.CREATE_NO_WINDOW, env=dict(os.environ, PATH=r'C:\msys64\ucrt64\bin;' + os.environ['PATH']))
         time.sleep(1.5)
         assert motion.poll() is None, 'motion probe exited'
         for name in names:
@@ -651,8 +695,14 @@ def run(args):
             with (work / 'results.jsonl').open('a') as f:
                 f.write(json.dumps({k: v for k, v in result.items() if k != 'series'}, default=str) + '\n')
     finally:
-        if motion and motion.poll() is None:
-            motion.terminate()
+        if motion is not None:
+            if motion.poll() is None:
+                motion.terminate()
+            try:
+                motion.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                motion.kill()
+                motion.wait(timeout=5)
         try:
             shape(1000)
         except Exception as error:  # noqa: BLE001

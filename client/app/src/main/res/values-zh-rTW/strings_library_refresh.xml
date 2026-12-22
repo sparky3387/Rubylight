@@ -13,7 +13,7 @@
     <string name="library_no_matches">沒有符合搜尋條件的遊戲。</string>
     <string name="library_clear_search">清除搜尋</string>
     <string name="library_all_hidden">所有遊戲都已隱藏</string>
-    <string name="library_no_apps">這台電腦上沒有應用程式</string>
+    <string name="library_no_apps">尚未分享應用程式</string>
     <string name="library_offline">這部電腦已離線。你儲存的遊戲庫仍在這裡。重新連線即可開始玩。</string>
     <string name="library_hidden_notice">已從遊戲庫隱藏遊戲</string>
     <string name="library_undo">復原</string>
@@ -23,4 +23,5 @@
     <plurals name="library_showing_hidden">
         <item quantity="other">%1$d 款遊戲 · 包含隱藏的遊戲</item>
     </plurals>
+    <string name="library_empty_hint">在電腦的串流應用程式中新增遊戲或應用程式，然後在這裡重新整理。</string>
 </resources>

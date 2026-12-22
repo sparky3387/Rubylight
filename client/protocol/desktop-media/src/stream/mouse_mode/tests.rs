@@ -171,6 +171,7 @@ fn automatic_mode_asks_for_its_state_in_both_modes_while_it_can_run() {
 /// of bars each side.
 fn pillarboxed() -> PointerMap {
     PointerMap {
+        flipped: false,
         rect: (320.0, 0.0, 1920.0, 1080.0),
         density: 1.0,
         window: (2560.0, 1080.0),
@@ -181,6 +182,7 @@ fn pillarboxed() -> PointerMap {
 /// The same picture letterboxed on a 2x display: 1920x1200 window units, 3840x2400 render pixels.
 fn letterboxed_hidpi() -> PointerMap {
     PointerMap {
+        flipped: false,
         rect: (0.0, 120.0, 3840.0, 2160.0),
         density: 2.0,
         window: (1920.0, 1200.0),
@@ -230,6 +232,7 @@ fn the_local_pointer_counts_only_over_the_picture() {
     assert_eq!(hidpi.local(960.0, 1250.0), None, "past the window");
     // Fill crops the picture: the part past the window is not under the pointer.
     let filled = PointerMap {
+        flipped: false,
         rect: (-240.0, 0.0, 2400.0, 1350.0),
         density: 1.0,
         window: (1920.0, 1080.0),
@@ -545,7 +548,11 @@ fn a_released_desktop_pointer_comes_back_where_the_pointer_is() {
         Some(Mode::Relative),
         "a game's capture comes back as capture"
     );
-    assert_eq!(resume_mode(true, Mode::Fallback), None, "nothing chosen yet: Captured");
+    assert_eq!(
+        resume_mode(true, Mode::Fallback),
+        None,
+        "nothing chosen yet: Captured"
+    );
     assert_eq!(
         resume_mode(false, Mode::Absolute),
         None,
@@ -561,7 +568,8 @@ fn a_released_desktop_pointer_comes_back_where_the_pointer_is() {
     };
     let tolerance = (200, 200);
     let mut auto = AutoMouse::new((1920, 1080), None);
-    auto.policy.on_state(0, state(32768, 32768), None, tolerance);
+    auto.policy
+        .on_state(0, state(32768, 32768), None, tolerance);
     assert_eq!(auto.policy.decision().mode, Mode::Absolute);
     // Focus goes to another window: the request goes off.
     let last = auto.policy.decision().mode;
@@ -581,7 +589,8 @@ fn a_released_desktop_pointer_comes_back_where_the_pointer_is() {
     auto.policy.note_sent(10000, 50000);
     let pointer = Some((10000, 50000));
     assert_eq!(
-        auto.policy.on_state(20, state(65535, 32768), pointer, tolerance),
+        auto.policy
+            .on_state(20, state(65535, 32768), pointer, tolerance),
         None,
         "where the PC's cursor was left is not followed"
     );
@@ -591,7 +600,8 @@ fn a_released_desktop_pointer_comes_back_where_the_pointer_is() {
         "still desktop pointer: no switch, so no warp"
     );
     assert_eq!(
-        auto.policy.on_state(30, state(10000, 50000), pointer, tolerance),
+        auto.policy
+            .on_state(30, state(10000, 50000), pointer, tolerance),
         None,
         "the PC's cursor came to the pointer"
     );
@@ -621,11 +631,18 @@ fn queued_motion_never_overtakes_a_queued_click() {
         },
         "a click with no motion behind it holds nothing"
     );
-    assert_eq!(split_queued_motion(std::iter::empty()), QueuedMotion::default());
+    assert_eq!(
+        split_queued_motion(std::iter::empty()),
+        QueuedMotion::default()
+    );
 
     let mut auto = AutoMouse::new((1920, 1080), None);
     auto.after_clicks = split.after_clicks.into();
-    assert_eq!(auto.motion_after_click(90), None, "a click from before the switch");
+    assert_eq!(
+        auto.motion_after_click(90),
+        None,
+        "a click from before the switch"
+    );
     assert_eq!(auto.motion_after_click(100), Some((5.0, 0.0)));
     assert_eq!(auto.motion_after_click(110), None);
     // A click the stream never handled still lets its motion go with the next one.
@@ -676,7 +693,8 @@ fn queued_motion_recovery_stops_at_focus_loss_barriers() {
         ];
         let mut motions_counted = 0usize;
         let split = split_queued_motion(events.iter().map(|event| {
-            let (kind, is_motion) = super::super::automatic_mouse::classify_queued_event(event, false);
+            let (kind, is_motion) =
+                super::super::automatic_mouse::classify_queued_event(event, false);
             if is_motion {
                 motions_counted += 1;
             }
@@ -743,10 +761,18 @@ fn filter_held_button_prevents_mid_drag_return_to_absolute_on_queued_release() {
 
     // 2. Main loop dispatches queued Left-Up (SENT), emptying `mouse_down`, while Right is still
     //    filter-held: `mouse_buttons_changed` must still see `buttons_held == true`.
-    super::super::input::reconcile_sent_press(&mut mouse_down, 1, false, filter_buttons.contains(&1));
+    super::super::input::reconcile_sent_press(
+        &mut mouse_down,
+        1,
+        false,
+        filter_buttons.contains(&1),
+    );
     assert!(mouse_down.is_empty());
     let held_after_left_up = buttons_held(!mouse_down.is_empty(), !filter_buttons.is_empty());
-    assert!(held_after_left_up, "filter-held right button keeps drag active");
+    assert!(
+        held_after_left_up,
+        "filter-held right button keeps drag active"
+    );
     assert_eq!(
         auto.policy.set_buttons_held(35, held_after_left_up).mode,
         Mode::Relative,
@@ -754,9 +780,19 @@ fn filter_held_button_prevents_mid_drag_return_to_absolute_on_queued_release() {
     );
 
     // 3. Main loop dispatches queued Right-Down, then filter + main loop process Right-Up.
-    super::super::input::reconcile_sent_press(&mut mouse_down, 3, true, filter_buttons.contains(&3));
+    super::super::input::reconcile_sent_press(
+        &mut mouse_down,
+        3,
+        true,
+        filter_buttons.contains(&3),
+    );
     filter_buttons.remove(&3);
-    super::super::input::reconcile_sent_press(&mut mouse_down, 3, false, filter_buttons.contains(&3));
+    super::super::input::reconcile_sent_press(
+        &mut mouse_down,
+        3,
+        false,
+        filter_buttons.contains(&3),
+    );
     assert!(mouse_down.is_empty() && filter_buttons.is_empty());
     let held_after_right_up = buttons_held(!mouse_down.is_empty(), !filter_buttons.is_empty());
     assert!(!held_after_right_up);
@@ -820,4 +856,15 @@ fn pointer_region_lock_confines_to_video_rect_and_releases_when_inactive() {
         Some((800, 270, 960, 540))
     );
     assert_eq!(map.effective_confinement(false, Some(sub_clip), true), None);
+}
+
+#[test]
+fn flipped_pointer_inverts_both_warps_and_clips_inside_the_picture() {
+    let map = PointerMap {
+        flipped: true,
+        ..pillarboxed()
+    };
+    assert_eq!(map.local(320.0, 0.0), Some((65535, 65535)));
+    assert_eq!(map.window_point((65535, 65535)), (320.0, 0.0));
+    assert_eq!(map.confinement([0, 0, 65535, 65535]), (320, 0, 1920, 1080));
 }

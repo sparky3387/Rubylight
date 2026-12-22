@@ -1,7 +1,8 @@
 #pragma once
 
 // The one mirror of struct ANativeWindow, for the calls the NDK has no function for: the window
-// dataspace through perform (window_dataspace.h) and HDR10+ metadata (vulkan/hdr10plus_window.h).
+// dataspace through perform (window_dataspace.h), HDR10+ metadata (vulkan/hdr10plus_window.h)
+// and restoring a window after shared presentation.
 //
 // The struct below mirrors struct ANativeWindow from the platform's system/window.h
 // (android14-release libs/nativewindow/include/system/window.h 343-470, unchanged in main), which
@@ -54,6 +55,18 @@ constexpr int kNativeWindowMagic = ('_' << 24) | ('w' << 16) | ('n' << 8) | 'd';
 inline bool isMirrored(const NativeWindowMirror* window) {
     return window && window->common.magic == kNativeWindowMagic &&
            window->common.version == static_cast<int>(sizeof(NativeWindowMirror)) && window->perform;
+}
+
+// Android's Vulkan loader resets these flags when creating an ordinary swapchain.
+// A direct MediaCodec reconnect skips that step and needs the same reset.
+inline bool restoreBufferQueue(void* surface) {
+    auto* window = static_cast<NativeWindowMirror*>(surface);
+    if (!isMirrored(window)) return false;
+    constexpr int kSetSharedBufferMode = 21;  // system/window.h
+    constexpr int kSetAutoRefresh = 22;
+    const int shared = window->perform(window, kSetSharedBufferMode, 0);
+    const int refresh = window->perform(window, kSetAutoRefresh, 0);
+    return shared == 0 && refresh == 0;
 }
 
 }  // namespace nwds

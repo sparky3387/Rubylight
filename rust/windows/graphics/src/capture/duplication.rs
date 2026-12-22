@@ -309,6 +309,7 @@ impl Duplication {
         else {
             return Ok(None);
         };
+        let detected = Instant::now();
         let shown = self.cursor.shown();
         let desktop_updated = info.LastPresentTime != 0;
         // The picture is a fresh copy, and so the new cache, unless a
@@ -327,16 +328,22 @@ impl Duplication {
             ) {
                 return Ok(None);
             }
-            let texture: ID3D11Texture2D = resource.context("empty captured texture")?.cast()?;
-            let mut image = self.owned.desktop_snapshot(
-                &self.gpu,
-                &texture,
-                &mut self.last_desktop,
-                desktop_updated,
-            )?;
+            let mut image = if !desktop_updated && let Some(cached) = self.last_desktop.as_ref() {
+                Some((**cached).clone())
+            } else {
+                let texture: ID3D11Texture2D =
+                    resource.context("empty captured texture")?.cast()?;
+                self.owned.desktop_snapshot(
+                    &self.gpu,
+                    &texture,
+                    &mut self.last_desktop,
+                    desktop_updated,
+                )?
+            };
             if let Some(image) = image.as_mut() {
                 image.captured =
                     qpc_timestamps(info.LastPresentTime.max(info.LastMouseUpdateTime)).0;
+                image.detected = detected;
                 image.acquired = Instant::now();
                 image.cursor = self.cursor.snapshot();
                 image.separated_cursor = true;

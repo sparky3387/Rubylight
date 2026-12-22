@@ -1,3 +1,5 @@
+//! Virtual gamepad driver backend dispatch and VHF/ViGEmBus availability diagnostics.
+
 use super::gamepads::{GamepadTouchRequest, request};
 use super::{open_interface, vigem};
 use anyhow::{Context, Result, bail};
@@ -92,22 +94,27 @@ impl std::fmt::Display for DriverLost {
 pub(super) fn driver_lost(error: &anyhow::Error) -> bool {
     error.downcast_ref::<DriverLost>().is_some()
 }
-/// A VHF driver's answer, marked [`DriverLost`] when it refused the handle.
-/// Only a real handle reaches the driver: the USB/IP profiles' placeholder
-/// fails with its own error before any request.
+/// A VHF driver's answer, marked [`DriverLost`] when it refused the handle or
+/// its UMDF host process terminated (`ERROR_DRIVER_PROCESS_TERMINATED`,
+/// `0x8007050B`, #310). Only a real handle reaches the driver: the USB/IP
+/// profiles' placeholder fails with its own error before any request.
 pub(super) fn driver_error(error: windows::core::Error) -> anyhow::Error {
-    if error.code() == E_HANDLE {
+    if error.code() == E_HANDLE || error.code() == ERROR_DRIVER_PROCESS_TERMINATED.to_hresult() {
         anyhow::Error::new(error).context(DriverLost)
     } else {
         error.into()
     }
 }
 
-/// A VHF create-controller (`0x801`) answer: both `E_HANDLE` (`0x80070006`) and
+/// A VHF create-controller (`0x801`) answer: `E_HANDLE` (`0x80070006`),
+/// `ERROR_DRIVER_PROCESS_TERMINATED` (`0x8007050B`, #310), and
 /// `ERROR_NO_MORE_ITEMS` (`0x80070103`, stale child/slot after AFK disconnect)
 /// mark the handle lost so the thread closes it and reopens cleanly (#138).
 pub(super) fn plug_error(error: windows::core::Error) -> anyhow::Error {
-    if error.code() == E_HANDLE || error.code() == ERROR_NO_MORE_ITEMS.to_hresult() {
+    if error.code() == E_HANDLE
+        || error.code() == ERROR_DRIVER_PROCESS_TERMINATED.to_hresult()
+        || error.code() == ERROR_NO_MORE_ITEMS.to_hresult()
+    {
         anyhow::Error::new(error).context(DriverLost)
     } else {
         error.into()
@@ -207,9 +214,9 @@ impl Backend {
         matches!(self, Self::Vhf(_))
     }
     /// Whether the driver removes a client's pads as its handle closes, as
-    /// ViGEmBus does.
+    /// ViGEmBus and the first-party VHF driver (`EvtFileCleanup`) do.
     pub(super) fn frees_pads_on_close(&self) -> bool {
-        matches!(self, Self::Vigem(_))
+        matches!(self, Self::Vigem(_) | Self::Vhf(Some(_)))
     }
     /// Returns the profiles the installed driver offers, as a bit per profile.
     pub(super) fn open(profile: u16) -> Result<(Self, u32)> {
@@ -343,6 +350,7 @@ impl Backend {
     ) -> Result<()> {
         #[cfg(test)]
         if let Self::Fake(driver) = self {
+            driver.last_buttons = Some(buttons);
             return driver.submit(slot);
         }
         if let Self::Vigem(client) = self {
@@ -353,7 +361,8 @@ impl Backend {
     }
     pub(super) fn motion(&mut self, slot: u32, kind: u8, xyz: &[f32; 3]) -> Result<()> {
         #[cfg(test)]
-        if let Self::Fake(_) = self {
+        if let Self::Fake(driver) = self {
+            driver.motion_calls.push((slot, kind));
             return Ok(());
         }
         if let Self::Vigem(client) = self {
@@ -374,7 +383,8 @@ impl Backend {
     }
     pub(super) fn battery(&mut self, slot: u32, state: u8, percent: u8) -> Result<()> {
         #[cfg(test)]
-        if let Self::Fake(_) = self {
+        if let Self::Fake(driver) = self {
+            driver.battery_calls.push((slot, state, percent));
             return Ok(());
         }
         if let Self::Vigem(client) = self {
@@ -430,6 +440,14 @@ impl Backend {
             Self::Vhf(_) => false,
             #[cfg(test)]
             Self::Fake(_) => false,
+        }
+    }
+    /// Resets per-slot feedback deduplication state (such as ViGEm DS4 lightbar cache)
+    /// when controllers are released/parked so identical re-sent feedback after reconnect
+    /// is not suppressed.
+    pub(super) fn reset_feedback_state(&mut self) {
+        if let Self::Vigem(client) = self {
+            client.reset_feedback_state();
         }
     }
     /// Keeps a ViGEmBus DualShock 4's report flowing; VHF pads need nothing.
@@ -509,6 +527,12 @@ pub(crate) mod fake {
         /// Every `steam_attributes` payload forwarded to the virtual driver.
         pub(crate) steam_attributes:
             Vec<(u32, butterpollo_input_policy::steam_pad::SteamAttributes)>,
+        /// Last button word passed to `submit`, for verifying host-side remapping and chords.
+        pub(crate) last_buttons: Option<u32>,
+        /// `(slot, kind)` pairs passed to `motion`.
+        pub(crate) motion_calls: Vec<(u32, u8)>,
+        /// `(slot, state, percent)` triples passed to `battery`.
+        pub(crate) battery_calls: Vec<(u32, u8, u8)>,
     }
     pub(crate) type FeedbackQueue = VecDeque<Result<Option<(u16, Vec<u8>)>>>;
     impl Driver {

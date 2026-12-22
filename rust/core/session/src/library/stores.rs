@@ -40,6 +40,10 @@ pub(super) fn relative_file(folder: &Path, value: &str) -> Result<PathBuf> {
                 .all(|part| matches!(part, Component::Normal(_) | Component::CurDir)),
         "The game record has an invalid relative file path."
     );
+    // A manifest can use either Windows separator even on a native POSIX filesystem.
+    if cfg!(not(windows)) && folder.is_absolute() && value.contains('\\') {
+        return Ok(folder.join(value.replace('\\', "/")));
+    }
     Ok(folder.join(path))
 }
 
@@ -296,27 +300,217 @@ fn epic_image(url: &str) -> bool {
         })
         && !url.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\\' | '<' | '>'))
 }
+fn opt_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Option<String>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional string")
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+            Ok(Some(v.to_owned()))
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+    d.deserialize_any(V)
+}
+
+struct MaybeObject<T>(Option<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for MaybeObject<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = MaybeObject<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("optional object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(map))
+                    .map(Some)
+                    .map(MaybeObject)
+            }
+            fn visit_bool<E: serde::de::Error>(
+                self,
+                _: bool,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeObject(None))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeObject(None))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeObject(None))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeObject(None))
+            }
+            fn visit_str<E: serde::de::Error>(
+                self,
+                _: &str,
+            ) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeObject(None))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeObject(None))
+            }
+            fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+                Ok(MaybeObject(None))
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> std::result::Result<Self::Value, D2::Error> {
+                Deserialize::deserialize(d)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> std::result::Result<Self::Value, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(MaybeObject(None))
+            }
+        }
+        d.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+fn opt_images<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Vec<CatalogImage>, D::Error> {
+    use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct V;
+    impl<'de> Visitor<'de> for V {
+        type Value = Vec<CatalogImage>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("optional list of catalog images")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(
+            self,
+            mut seq: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut images = Vec::new();
+            while let Some(MaybeObject(image)) = seq.next_element::<MaybeObject<CatalogImage>>()? {
+                if let Some(image) = image {
+                    images.push(image);
+                }
+            }
+            Ok(images)
+        }
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_str<E: serde::de::Error>(self, _: &str) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_none<E: serde::de::Error>(self) -> std::result::Result<Self::Value, E> {
+            Ok(Vec::new())
+        }
+        fn visit_some<D2: serde::Deserializer<'de>>(
+            self,
+            d: D2,
+        ) -> std::result::Result<Self::Value, D2::Error> {
+            d.deserialize_any(self)
+        }
+        fn visit_map<A: MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Vec::new())
+        }
+    }
+    d.deserialize_any(V)
+}
+
+#[derive(Deserialize)]
+struct CatalogImage {
+    #[serde(rename = "type", default, deserialize_with = "opt_string")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "opt_string")]
+    url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct CatalogItem {
+    #[serde(default, deserialize_with = "opt_string")]
+    namespace: Option<String>,
+    #[serde(default, deserialize_with = "opt_string")]
+    id: Option<String>,
+    #[serde(rename = "keyImages", default, deserialize_with = "opt_images")]
+    key_images: Vec<CatalogImage>,
+}
+
 /// Epic's portrait box art for the items in the launcher's catalog cache
 /// (`Data\Catalog\catcache.bin`, base64 of a JSON list of catalog items), by
 /// `namespace:item`, how an [`epic`] game's id begins. The tall box art the launcher shows
 /// (`DieselGameBoxTall`) is taken, else the store's tall offer image.
 pub fn epic_covers(bytes: &[u8]) -> Result<HashMap<String, String>> {
     let json = base64(bytes).context("The Epic catalog cache is not base64.")?;
-    let items: Vec<Value> = serde_json::from_slice(&json)
+    let items: Vec<MaybeObject<CatalogItem>> = serde_json::from_slice(&json)
         .context("The Epic catalog cache is not a list of catalog items.")?;
     let mut covers = HashMap::new();
-    for item in &items {
-        let (Some(namespace), Some(id)) = (item["namespace"].as_str(), item["id"].as_str()) else {
+    for item in items.iter().filter_map(|entry| entry.0.as_ref()) {
+        let (Some(namespace), Some(id)) = (item.namespace.as_deref(), item.id.as_deref()) else {
             continue;
         };
-        let images = item["keyImages"].as_array().map_or(&[][..], Vec::as_slice);
         let url = ["DieselGameBoxTall", "OfferImageTall"]
             .iter()
             .find_map(|kind| {
-                images
+                item.key_images
                     .iter()
-                    .filter(|image| image["type"] == *kind)
-                    .find_map(|image| image["url"].as_str().filter(|url| epic_image(url)))
+                    .filter(|image| image.kind.as_deref() == Some(*kind))
+                    .find_map(|image| image.url.as_deref().filter(|url| epic_image(url)))
             });
         if let Some(url) = url {
             covers.insert(format!("{namespace}:{id}"), url.to_owned());

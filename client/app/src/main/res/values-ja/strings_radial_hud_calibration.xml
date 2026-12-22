@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="title_gamepad_radial_wheel">Start長押しラジアルホイール</string>
-    <string name="summary_gamepad_radial_wheel">Start長押しでコントロールセンター、マウスモード、キーボード、HUD切替、ショートカット、マイク/クリップ、キャンセル可能な切断の8方向ホイールを開きます。短押しはそのままゲームに届き、オフ時は遅延ゼロです。</string>
+    <string name="summary_gamepad_radial_wheel">Start長押しでコントロールセンター、マウスモード、キーボード、HUD切替、スクリーンショット、クリップ保存、マイクのミュート、キャンセル可能な切断の8方向ホイールを開きます。短押しはそのままゲームに届き、オフ時は遅延ゼロです。</string>
     <string name="radial_wheel_control_center">コントロール\nセンター</string>
     <string name="radial_wheel_mouse">マウス</string>
     <string name="radial_wheel_keyboard">キーボード</string>
@@ -48,4 +48,6 @@
     <string name="stick_calibration_reset_done">スティック校正をリセットしました</string>
     <string name="stick_calibration_left_stick">左スティック</string>
     <string name="stick_calibration_right_stick">右スティック</string>
+    <string name="radial_wheel_screenshot">スクリーン\nショット</string>
+    <string name="radial_wheel_unavailable">利用不可</string>
 </resources>

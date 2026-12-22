@@ -15,7 +15,9 @@ import android.os.Build;
 import android.os.Looper;
 import android.preference.PreferenceManager;
 import android.view.View;
+import android.widget.TextView;
 
+import com.limelight.AppView;
 import com.limelight.PcViewLifecycleTest;
 import com.limelight.R;
 import com.limelight.computers.ComputerManagerListener;
@@ -55,6 +57,10 @@ public class HomeEmptyStateTest {
 
     /** Home without the computer manager service, over the test's repository. */
     public static class Home extends ConsoleHomeActivity {
+        final java.util.List<String> invalidated = new java.util.ArrayList<>();
+        final java.util.List<String> polls = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final java.util.List<String> woken = new java.util.concurrent.CopyOnWriteArrayList<>();
+        @Override protected void sendWake(ComputerDetails pc) { woken.add(pc.uuid); }
         /** The real check would ask GitHub. */
         @Override protected void checkForUpdates() { }
 
@@ -104,7 +110,12 @@ public class HomeEmptyStateTest {
 
     /** Opens Home with a manager that reports {@code saved} when polling starts, as the real one does. */
     private Home open(ComputerDetails... saved) {
-        controller = Robolectric.buildActivity(Home.class).create();
+        controller = createHome(saved);
+        return controller.get();
+    }
+
+    static ActivityController<Home> createHome(ComputerDetails... saved) {
+        ActivityController<Home> controller = Robolectric.buildActivity(Home.class).create();
         Home home = controller.get();
         HostFeed feed = ReflectionHelpers.getField(home, "feed");
         ReflectionHelpers.setField(feed, "binder", new ComputerManagerService().new ComputerManagerBinder() {
@@ -113,7 +124,11 @@ public class HomeEmptyStateTest {
                 for (ComputerDetails details : saved) listener.notifyComputerUpdated(details);
             }
             @Override public void stopPolling() { }
-            @Override public void invalidateStateForComputer(String uuid) { }
+            @Override public void invalidateStateForComputer(String uuid) { home.invalidated.add(uuid); }
+            @Override public ComputerDetails pollComputerNow(String uuid) {
+                home.polls.add(uuid);
+                return getComputer(uuid);
+            }
             @Override public String getUniqueId() { return "unique"; }
             @Override public ComputerDetails getComputer(String uuid) {
                 for (ComputerDetails details : saved) if (details.uuid.equals(uuid)) return details;
@@ -122,11 +137,11 @@ public class HomeEmptyStateTest {
             @Override public void waitForPollingStopped() { }
         });
         controller.start().resume().visible();
-        return home;
+        return controller;
     }
 
     /** Past the settle delay, then every load Home started and what it posts back. */
-    private static void settle(Home home) throws Exception {
+    static void settle(Home home) throws Exception {
         ExecutorService worker = ReflectionHelpers.getField(home, "worker");
         for (int i = 0; i < 3; i++) {
             shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(2000));
@@ -212,6 +227,9 @@ public class HomeEmptyStateTest {
 
     @Test
     public void aSavedPcThatHasNotAnsweredKeepsHomeLoadingNotEmpty() throws Exception {
+        rig.transport.reply("tower", "library", com.limelight.nativeapi.NativeApiFixtures.ok(
+                com.limelight.nativeapi.NativeApiFixtures.library("r1",
+                        com.limelight.nativeapi.NativeApiFixtures.game("steam:11", 11, "Portal", "steam:11", false))));
         Home home = open(savedTower());
         settle(home);
         assertFalse("the saved PC may still answer", shows(home, R.id.console_empty));
@@ -221,7 +239,16 @@ public class HomeEmptyStateTest {
         feed.update(nativeHost("tower", "Tower", true));
         settle(home);
         assertFalse(shows(home, R.id.console_empty));
+        assertTrue(hasHostCard(home, "tower"));
         assertFalse(feed.waiting());
+    }
+
+    @Test
+    public void savedGamesDoNotClaimAPcIsOfflineWhenJustTheLibraryFailed() {
+        HomeModel.HostCard online = new HomeModel.HostCard("tower", "Tower", HomeModel.HostLine.SAVED_GAMES, 3, true);
+        HomeModel.HostCard offline = new HomeModel.HostCard("tower", "Tower", HomeModel.HostLine.SAVED_GAMES, 3, false);
+        assertEquals(context.getString(R.string.console_host_cached_games, 3), ShelfAdapter.CardHolder.hostLine(context, online));
+        assertEquals(context.getString(R.string.console_host_saved_games, 3), ShelfAdapter.CardHolder.hostLine(context, offline));
     }
 
     @Test
@@ -265,6 +292,16 @@ public class HomeEmptyStateTest {
     /** nightjar#7: saved paired PCs render cached greyed apps immediately on startup while reachability checks run. */
     @Test
     public void aSavedPcWithCachedGamesRendersGreyedAppsImmediatelyBeforeFirstAnswer() throws Exception {
+        cachedGamesBeforeFirstAnswer(true);
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h891dp-port-xxhdpi")
+    public void aPhoneWithCachedGamesShowsTheSinglePcInItsFooterDuringTheFirstCheck() throws Exception {
+        cachedGamesBeforeFirstAnswer(false);
+    }
+
+    private void cachedGamesBeforeFirstAnswer(boolean expectPcCard) throws Exception {
         rig.transport.reply("tower", "library", com.limelight.nativeapi.NativeApiFixtures.ok(
                 com.limelight.nativeapi.NativeApiFixtures.library("r1",
                         com.limelight.nativeapi.NativeApiFixtures.game("steam:11", 11, "Portal", "steam:11", false))));
@@ -281,7 +318,9 @@ public class HomeEmptyStateTest {
         HostFeed feed = ReflectionHelpers.getField(home, "feed");
         assertTrue("background reachability check is still running", feed.waiting());
         assertFalse("not hidden behind an empty screen", shows(home, R.id.console_empty));
-        assertTrue("cached host card is shown immediately", hasHostCard(home, "tower"));
+        assertEquals("the TV keeps its PC card and the phone has a permanent footer", expectPcCard,
+                hasHostCard(home, "tower"));
+        if (!expectPcCard) assertTrue("the saved PC is available in the footer", shows(home, R.id.home_pc));
         HomeModel model = ReflectionHelpers.getField(home, "model");
         assertFalse("cached games are populated immediately", model.library.isEmpty());
         assertEquals("Portal", model.library.get(0).title);
@@ -339,10 +378,15 @@ public class HomeEmptyStateTest {
         offline.state = ComputerDetails.State.OFFLINE;
         feed.update(offline);
         settle(home);
-        assertFalse("a paired PC is known", shows(home, R.id.console_empty));
+        assertTrue("the paired PC has recovery choices", shows(home, R.id.console_empty));
+        assertEquals(home.getString(R.string.console_empty_wake_pc), label(home, R.id.library_retry));
+        assertEquals("Tower", label(home, R.id.console_empty_title));
+        assertFalse(shows(home, R.id.console_empty_add));
         assertFalse(shows(home, R.id.console_loading));
         assertTrue("its card", hasHostCard(home, "tower"));
         assertTrue("and Wake", HostWaker.canWake(home, feed.host("tower")));
+        assertTrue(shows(home, R.id.library_check_again));
+        assertEquals(home.getString(R.string.files_refresh), label(home, R.id.library_check_again));
     }
 
     @Test
@@ -373,13 +417,15 @@ public class HomeEmptyStateTest {
         HostFeed feed = ReflectionHelpers.getField(home, "feed");
         assertFalse(feed.waiting());
         assertFalse("the bar stops", shows(home, R.id.console_loading));
-        assertFalse(shows(home, R.id.console_empty));
+        assertTrue(shows(home, R.id.console_empty));
+        assertEquals(home.getString(R.string.console_pc_off_title), label(home, R.id.app_list_status));
+        assertEquals(home.getString(R.string.console_pc_off_body), label(home, R.id.console_empty_body));
         assertTrue("the PC shows offline", hasHostCard(home, "tower"));
         assertEquals(ComputerDetails.State.OFFLINE, feed.host("tower").state);
     }
 
     @Test
-    public void aManagerThatNeverBecomesReadyEndsInNoPcsNotAnEndlessBar() throws Exception {
+    public void aManagerThatNeverBecomesReadyOffersRetryWithoutClaimingNoPcs() throws Exception {
         managerHangs = true;
         controller = Robolectric.buildActivity(Home.class).setup().visible();
         Home home = controller.get();
@@ -390,6 +436,110 @@ public class HomeEmptyStateTest {
         settle(home);
         assertFalse("the bar stops", shows(home, R.id.console_loading));
         assertTrue("Home says what it knows, with its way to the PCs", shows(home, R.id.console_empty));
+        assertEquals(home.getString(R.string.error_manager_not_running), label(home, R.id.app_list_status));
+        assertTrue(home.findViewById(R.id.library_retry).performClick());
+        assertTrue(shows(home, R.id.console_loading));
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(11));
+        settle(home);
+        assertFalse(shows(home, R.id.console_loading));
+    }
+
+    static String label(Home home, int id) {
+        return ((TextView) home.findViewById(id)).getText().toString();
+    }
+
+    @Test
+    public void emptyNativePcRefreshesOnTheSameScreenEvenAfterAListPermissionChange() throws Exception {
+        ComputerDetails pc = nativeHost("studio", "Studio PC", true);
+        rig.transport.reply("studio", "library", com.limelight.nativeapi.NativeApiFixtures.ok(
+                com.limelight.nativeapi.NativeApiFixtures.library("empty")));
+        Home home = open(pc);
+        settle(home);
+        assertTrue(home.findViewById(R.id.console_empty_body).isShown());
+        assertEquals(home.getString(R.string.library_empty_hint), label(home, R.id.console_empty_body));
+        assertEquals(home.getString(R.string.library_refresh), label(home, R.id.library_retry));
+        rig.transport.calls.clear();
+        home.findViewById(R.id.library_retry).performClick();
+        settle(home);
+        assertTrue(rig.transport.calls.contains("studio|library"));
+        assertEquals(java.util.List.of("studio"), home.invalidated);
+
+        HostFeed feed = ReflectionHelpers.getField(home, "feed");
+        ComputerDetails denied = new ComputerDetails(pc);
+        denied.permission = 0;
+        feed.update(denied);
+        settle(home);
+        assertEquals(home.getString(R.string.applist_permission_required), label(home, R.id.app_list_status));
+        assertFalse(home.findViewById(R.id.console_empty_body).isShown());
+        home.findViewById(R.id.library_retry).performClick();
+        settle(home);
+        assertEquals(2, home.invalidated.size());
+        rig.transport.calls.clear();
+        feed.update(pc);
+        settle(home);
+        assertTrue("a restored grant causes a live read", rig.transport.calls.contains("studio|library"));
+        assertEquals(home.getString(R.string.library_no_apps), label(home, R.id.app_list_status));
+        assertNull(shadowOf(home).getNextStartedActivity());
+    }
+
+    @Test
+    public void missingClassicCacheOpensThePcLibraryWithoutResumingTheRunningGame() throws Exception {
+        ComputerDetails pc = com.limelight.nativeapi.NativeApiFixtures.classicHost("studio", "Studio PC");
+        pc.runningGameId = 7;
+        Home home = open(pc);
+        settle(home);
+        assertEquals(home.getString(R.string.library_open), label(home, R.id.library_retry));
+        home.findViewById(R.id.library_retry).performClick();
+        Intent library = shadowOf(home).getNextStartedActivity();
+        assertEquals(AppView.class.getName(), library.getComponent().getClassName());
+        assertEquals("studio", library.getStringExtra(AppView.UUID_EXTRA));
+        assertNull(shadowOf(home).getNextStartedActivity());
+    }
+
+    @Test @Config(qualifiers = "w393dp-h851dp-port-xhdpi")
+    public void aFailedLibraryOffersRetryAndDoesNotCoverAnActiveSearch() throws Exception {
+        rig.transport.unreachable("studio");
+        Home home = open(nativeHost("studio", "Studio PC", true));
+        settle(home);
+        assertEquals(home.getString(R.string.applist_load_failed), label(home, R.id.app_list_status));
+        home.findViewById(R.id.home_search).performClick();
+        assertFalse(home.findViewById(R.id.library_retry).isShown());
+        settle(home);
+        assertTrue(home.findViewById(R.id.home_search_bar).isShown());
+        home.getOnBackPressedDispatcher().onBackPressed();
+        assertTrue(home.findViewById(R.id.library_retry).isShown());
+        rig.transport.reply("studio", "library", com.limelight.nativeapi.NativeApiFixtures.ok(
+                com.limelight.nativeapi.NativeApiFixtures.library("empty")));
+        home.findViewById(R.id.library_retry).performClick();
+        settle(home);
+        assertEquals(home.getString(R.string.library_no_apps), label(home, R.id.app_list_status));
+    }
+
+    @Test
+    public void anOutdatedWakePressCannotWakeAnUnpairedPcOrOverrideTheSetting() throws Exception {
+        ComputerDetails pc = nativeHost("studio", "Studio PC", false);
+        pc.macAddress = "02:00:00:00:00:01";
+        Home home = open(pc);
+        settle(home);
+        assertEquals(home.getString(R.string.console_empty_wake_pc), label(home, R.id.library_retry));
+        PreferenceManager.getDefaultSharedPreferences(home).edit()
+                .putBoolean(com.limelight.preferences.PreferenceConfiguration.WAKE_ON_LAN_PREF_STRING, false).commit();
+        home.findViewById(R.id.library_retry).performClick();
+        settle(home);
+        assertTrue(home.woken.isEmpty());
+        assertEquals(home.getString(R.string.files_refresh), label(home, R.id.library_retry));
+        assertEquals(java.util.List.of("studio"), home.invalidated);
+        HostFeed feed = ReflectionHelpers.getField(home, "feed");
+        home.findViewById(R.id.library_retry).performClick();
+        HomeShellCase.await(() -> !feed.rechecking());
+        assertEquals(java.util.List.of("studio"), home.polls);
+        feed.forget("studio");
+        home.findViewById(R.id.library_retry).performClick();
+        settle(home);
+        assertTrue(home.woken.isEmpty());
+        assertEquals(java.util.List.of("studio"), home.polls);
+        assertEquals(java.util.List.of("studio"), home.invalidated);
+        assertEquals(home.getString(R.string.console_empty_title), label(home, R.id.console_empty_title));
     }
 
     @Test

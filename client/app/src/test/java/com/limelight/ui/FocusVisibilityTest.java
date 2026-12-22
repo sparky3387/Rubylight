@@ -365,17 +365,17 @@ public class FocusVisibilityTest {
 
     /** The + on the PCs page is one round glass button on every form, and it shows focus. */
     @Test
-    public void thePlusIsARoundGlassButtonThatShowsFocus() {
-        plusIsRound();
+    public void addPcIsALabelledGlassButtonThatShowsFocus() {
+        addPcShowsFocus();
     }
 
     // The TV canvas: a bare television qualifier is a 320x470 dp screen, which ViewportScaler draws at half size.
     @Test @Config(qualifiers = "w960dp-h540dp-land-television")
-    public void thePlusIsARoundGlassButtonThatShowsFocusOnTelevision() {
-        plusIsRound();
+    public void addPcIsALabelledGlassButtonThatShowsFocusOnTelevision() {
+        addPcShowsFocus();
     }
 
-    private void plusIsRound() {
+    private void addPcShowsFocus() {
         try (var screen = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
             ViewGroup content = screen.get().findViewById(android.R.id.content);
             View pcs = LayoutInflater.from(screen.get()).inflate(R.layout.activity_pc_view, content, false);
@@ -385,7 +385,10 @@ public class FocusVisibilityTest {
             size(add);
             int capsule = context.getResources().getDimensionPixelSize(R.dimen.glass_capsule);
             assertEquals(capsule, add.getLayoutParams().height);
-            assertEquals(capsule, add.getLayoutParams().width);
+            assertEquals(capsule, add.getMinimumWidth());
+            assertEquals(ViewGroup.LayoutParams.WRAP_CONTENT, add.getLayoutParams().width);
+            assertEquals(context.getString(R.string.title_add_pc),
+                    ((android.widget.TextView) add.findViewById(R.id.pc_add_label)).getText().toString());
             assertNull(focusProblem(add));
         }
     }

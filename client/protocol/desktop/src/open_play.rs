@@ -4,8 +4,8 @@
 
 use std::fs::File;
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use nightjar_core::http::native_api::session::{Owner, Session};
@@ -17,7 +17,7 @@ use crate::console;
 use crate::hosts::{Apps, Hosts, Reach};
 use crate::self_update;
 use crate::strings::{tr, trf};
-use crate::ui::{Command, Dialog, Launcher};
+use crate::ui::{Command, Dialog, Launcher, WakeAvailability};
 
 /// How long the PC gets to answer and its app list to load, outside a wake's own wait.
 const START_LIMIT: Duration = Duration::from_secs(45);
@@ -40,13 +40,22 @@ pub struct Target {
 enum Phase {
     /// The PIN screen or a dialog from before comes first.
     Hold,
-    Counting { until: Instant },
+    Counting {
+        until: Instant,
+    },
     /// `shown`: the dialog with its Cancel stands in front, except during a wake, which has its own.
-    Starting { wake_asked: bool, apps_asked: bool, since: Instant, shown: bool },
+    Starting {
+        wake_asked: bool,
+        apps_asked: bool,
+        since: Instant,
+        shown: bool,
+    },
     /// The launch was asked for: the stream comes, or a prompt or the PIN stands in front of it.
     Launched,
     /// `since`: when the stream came up, without a break since; None while it reconnects.
-    Streaming { since: Option<Instant> },
+    Streaming {
+        since: Option<Instant>,
+    },
 }
 
 /// The app list as far as a start cares.
@@ -95,7 +104,7 @@ pub struct SessionReads {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSeen {
     pub reach: Reach,
-    pub can_wake: bool,
+    pub wake: WakeAvailability,
     pub paired: bool,
     pub apps: AppsSeen,
     pub session: SessionSeen,
@@ -140,7 +149,9 @@ pub enum Step {
     /// The start failed; a message says why unless one is up already. The guard stays armed.
     Failed(Option<String>),
     /// It is over; `disarm` says it ended well or was the player's doing.
-    Over { disarm: bool },
+    Over {
+        disarm: bool,
+    },
 }
 
 /// One automatic start, one step per frame.
@@ -157,7 +168,14 @@ pub struct Run {
 
 impl Run {
     pub fn new(target: Target) -> Self {
-        Self { target, phase: Phase::Hold, at_sign_in: false, network_down_since: None, settled_at: None, session_reads_before: 0 }
+        Self {
+            target,
+            phase: Phase::Hold,
+            at_sign_in: false,
+            network_down_since: None,
+            settled_at: None,
+            session_reads_before: 0,
+        }
     }
 
     /// Whether the guard is armed for this run: past the countdown.
@@ -169,7 +187,12 @@ impl Run {
     /// answer: the player pressed nothing, so there is nothing to confirm. `None` for any other
     /// launch, which asks as usual.
     pub fn game_running(&self) -> Option<String> {
-        matches!(self.phase, Phase::Launched).then(|| trf("A game is already running on {}, so Nightjar opened as usual.", &[&self.target.pc]))
+        matches!(self.phase, Phase::Launched).then(|| {
+            trf(
+                "A game is already running on {}, so Nightjar opened as usual.",
+                &[&self.target.pc],
+            )
+        })
     }
 
     /// Before the countdown, while the network still counts.
@@ -189,10 +212,13 @@ impl Run {
                 }
                 if !seen.network {
                     let down_since = *self.network_down_since.get_or_insert(now);
-                    if self.at_sign_in && now.saturating_duration_since(down_since) < NETWORK_LIMIT {
+                    if self.at_sign_in && now.saturating_duration_since(down_since) < NETWORK_LIMIT
+                    {
                         return Step::Wait;
                     }
-                    return Step::Stopped(tr("No network, so Nightjar opened as usual.").to_owned());
+                    return Step::Stopped(
+                        tr("No network, so Nightjar opened as usual.").to_owned(),
+                    );
                 }
                 if self.network_down_since.take().is_some() {
                     self.settled_at = Some(now + NETWORK_SETTLE);
@@ -201,7 +227,9 @@ impl Run {
                 if self.settled_at.is_some_and(|at| now < at) {
                     return Step::Wait;
                 }
-                self.phase = Phase::Counting { until: now + Duration::from_millis(policy::COUNTDOWN_MS) };
+                self.phase = Phase::Counting {
+                    until: now + Duration::from_millis(policy::COUNTDOWN_MS),
+                };
                 Step::Count(policy::COUNTDOWN_MS.div_ceil(1000))
             }
             Phase::Counting { until } => {
@@ -210,8 +238,17 @@ impl Run {
                     return Step::Over { disarm: false };
                 }
                 if now >= until {
-                    self.session_reads_before = seen.host.as_ref().and_then(|h| h.reads).map_or(0, |r| r.asked);
-                    self.phase = Phase::Starting { wake_asked: false, apps_asked: false, since: now, shown: true };
+                    self.session_reads_before = seen
+                        .host
+                        .as_ref()
+                        .and_then(|h| h.reads)
+                        .map_or(0, |r| r.asked);
+                    self.phase = Phase::Starting {
+                        wake_asked: false,
+                        apps_asked: false,
+                        since: now,
+                        shown: true,
+                    };
                     return Step::Begin;
                 }
                 Step::Count((until - now).as_millis().div_ceil(1000) as u64)
@@ -231,7 +268,9 @@ impl Run {
                 }
             }
             Phase::Streaming { since } => {
-                let lasted = since.map_or(0, |since| now.saturating_duration_since(since).as_millis() as u64);
+                let lasted = since.map_or(0, |since| {
+                    now.saturating_duration_since(since).as_millis() as u64
+                });
                 if seen.streaming {
                     // Only a stream that is up now can have lasted: the clock starts over after a reconnect.
                     if since.is_none() {
@@ -246,14 +285,24 @@ impl Run {
                     self.phase = Phase::Streaming { since: None };
                     Step::Wait
                 } else {
-                    Step::Over { disarm: policy::stream_end_disarms(lasted, seen.left_by_player) }
+                    Step::Over {
+                        disarm: policy::stream_end_disarms(lasted, seen.left_by_player),
+                    }
                 }
             }
         }
     }
 
     fn starting(&mut self, seen: &Seen, now: Instant) -> Step {
-        let Phase::Starting { wake_asked, apps_asked, since, shown } = self.phase else { return Step::Wait };
+        let Phase::Starting {
+            wake_asked,
+            apps_asked,
+            since,
+            shown,
+        } = self.phase
+        else {
+            return Step::Wait;
+        };
         let pc = self.target.pc.clone();
         // The player got there first: this run must not start a game on top of it.
         if seen.busy || seen.streaming {
@@ -267,7 +316,12 @@ impl Run {
         };
         if seen.waking {
             // The wake has its own limit and its own message.
-            self.phase = Phase::Starting { wake_asked, apps_asked, since: now, shown };
+            self.phase = Phase::Starting {
+                wake_asked,
+                apps_asked,
+                since: now,
+                shown,
+            };
             return Step::Wait;
         }
         // Cancel, B, Back or Escape while the PC answers and its list loads.
@@ -275,7 +329,13 @@ impl Run {
             return Step::Over { disarm: true };
         }
         let late = now.saturating_duration_since(since) > START_LIMIT;
-        let in_time = |step: Step| if late { Step::Failed(Some(trf("{} did not answer in time.", &[&pc]))) } else { step };
+        let in_time = |step: Step| {
+            if late {
+                Step::Failed(Some(trf("{} did not answer in time.", &[&pc])))
+            } else {
+                step
+            }
+        };
         if !seen.identity {
             return in_time(Step::Wait);
         }
@@ -285,41 +345,78 @@ impl Run {
                 // The wait is over without the PC or a message: the player stopped it.
                 Step::Over { disarm: true }
             }
-            Reach::Offline if host.can_wake => {
-                self.phase = Phase::Starting { wake_asked: true, apps_asked, since: now, shown: false };
+            Reach::Offline if host.wake == WakeAvailability::Ready => {
+                self.phase = Phase::Starting {
+                    wake_asked: true,
+                    apps_asked,
+                    since: now,
+                    shown: false,
+                };
                 Step::Wake
             }
             // Right after sign-in the PC may simply not have been reached yet.
             Reach::Offline if self.at_sign_in => in_time(Step::Wait),
-            Reach::Offline => Step::Failed(Some(trf("{} is offline and has no address to wake it at.", &[&pc]))),
+            Reach::Offline if host.wake == WakeAvailability::Disabled => Step::Failed(Some(
+                tr("Wake-on-LAN is turned off in Settings.").to_owned(),
+            )),
+            Reach::Offline => Step::Failed(Some(trf(
+                "{} is offline and has no address to wake it at.",
+                &[&pc],
+            ))),
             Reach::Online if !host.paired => Step::Failed(Some(trf("{} is not paired.", &[&pc]))),
             // Before what the session says: the other device may have stopped during the countdown too.
-            Reach::Online if host.reads.is_some_and(|r| r.answered <= self.session_reads_before) => {
-                let asked = host.reads.is_some_and(|r| r.asked > self.session_reads_before);
+            Reach::Online
+                if host
+                    .reads
+                    .is_some_and(|r| r.answered <= self.session_reads_before) =>
+            {
+                let asked = host
+                    .reads
+                    .is_some_and(|r| r.asked > self.session_reads_before);
                 in_time(if asked { Step::Wait } else { Step::ReadSession })
             }
-            Reach::Online if host.session == SessionSeen::Elsewhere => {
-                Step::Stopped(trf("A game on {} is playing on another device, so Nightjar opened as usual.", &[&pc]))
-            }
+            Reach::Online if host.session == SessionSeen::Elsewhere => Step::Stopped(trf(
+                "A game on {} is playing on another device, so Nightjar opened as usual.",
+                &[&pc],
+            )),
             Reach::Online if !shown => {
                 // Back from the wake: Cancel again for the rest of the way.
-                self.phase = Phase::Starting { wake_asked, apps_asked, since, shown: true };
+                self.phase = Phase::Starting {
+                    wake_asked,
+                    apps_asked,
+                    since,
+                    shown: true,
+                };
                 Step::Count(0)
             }
             Reach::Online if host.session == SessionSeen::Waiting => in_time(Step::Wait),
             Reach::Online => match &host.apps {
                 AppsSeen::NotLoaded if !apps_asked => {
-                    self.phase = Phase::Starting { wake_asked, apps_asked: true, since, shown };
+                    self.phase = Phase::Starting {
+                        wake_asked,
+                        apps_asked: true,
+                        since,
+                        shown,
+                    };
                     Step::LoadApps
                 }
                 AppsSeen::NotLoaded => in_time(Step::Wait),
                 AppsSeen::Loading => {
                     // A list that drops back to unloaded later is asked for again.
-                    self.phase = Phase::Starting { wake_asked, apps_asked: false, since, shown };
+                    self.phase = Phase::Starting {
+                        wake_asked,
+                        apps_asked: false,
+                        since,
+                        shown,
+                    };
                     in_time(Step::Wait)
                 }
-                AppsSeen::Failed(why) => Step::Failed(Some(trf("The app list could not be loaded. {}", &[why]))),
-                AppsSeen::Loaded(None) => Step::Failed(Some(tr("The PC’s app list has no entry for this game.").to_owned())),
+                AppsSeen::Failed(why) => {
+                    Step::Failed(Some(trf("The app list could not be loaded. {}", &[why])))
+                }
+                AppsSeen::Loaded(None) => Step::Failed(Some(
+                    tr("The PC’s app list has no entry for this game.").to_owned(),
+                )),
                 AppsSeen::Loaded(Some(app)) => {
                     self.phase = Phase::Launched;
                     Step::Start(*app)
@@ -330,13 +427,39 @@ impl Run {
 }
 
 /// What a start of Nightjar does: the run to make, and the one line to say when it skips one.
-pub fn at_start(store: &Store, settings: &Settings, recents: &[Recent], launcher_start: bool, host_of: impl Fn(&str) -> Option<(u64, String)>) -> (Option<Run>, Option<(String, String)>) {
+pub fn at_start(
+    store: &Store,
+    settings: &Settings,
+    recents: &[Recent],
+    launcher_start: bool,
+    host_of: impl Fn(&str) -> Option<(u64, String)>,
+) -> (Option<Run>, Option<(String, String)>) {
     let mut state = store.open_play();
-    let target_of = |game: &OpenGame| host_of(&game.host).map(|(host, pc)| Target { host, pc, game: game.clone() });
-    let last = recents.first().map(|r| OpenGame { host: r.host.clone(), install_id: r.install_id.clone(), app_id: r.app_id, title: r.title.clone() }).as_ref().and_then(target_of);
+    let target_of = |game: &OpenGame| {
+        host_of(&game.host).map(|(host, pc)| Target {
+            host,
+            pc,
+            game: game.clone(),
+        })
+    };
+    let last = recents
+        .first()
+        .map(|r| OpenGame {
+            host: r.host.clone(),
+            install_id: r.install_id.clone(),
+            app_id: r.app_id,
+            title: r.title.clone(),
+        })
+        .as_ref()
+        .and_then(target_of);
     let chosen = state.game.as_ref().and_then(target_of);
     let decision = policy::decide(Facts {
-        entry: Entry { first_screen: true, launcher: launcher_start, restored: false, from_recents: false },
+        entry: Entry {
+            first_screen: true,
+            launcher: launcher_start,
+            restored: false,
+            from_recents: false,
+        },
         opens: settings.open_on_start.opens(),
         has_last: last.is_some(),
         has_chosen: chosen.is_some(),
@@ -357,7 +480,16 @@ pub fn at_start(store: &Store, settings: &Settings, recents: &[Recent], launcher
         Action::Countdown(game) => (target(game).map(Run::new), None),
         Action::Skip(game) => {
             let title = target(game).map_or(String::new(), |t| t.game.title);
-            (None, Some((tr("Automatic start skipped").to_owned(), trf("{} didn’t start last time, so Nightjar opened as usual.", &[&title]))))
+            (
+                None,
+                Some((
+                    tr("Automatic start skipped").to_owned(),
+                    trf(
+                        "{} didn’t start last time, so Nightjar opened as usual.",
+                        &[&title],
+                    ),
+                )),
+            )
         }
     }
 }
@@ -377,7 +509,12 @@ pub fn opened_by_player(frontend: bool, autostream: bool, link: bool) -> bool {
 
 /// Whether this start of Nightjar may start a game by itself. An update's restart and a second copy
 /// are not the player opening Nightjar, and a second copy must not touch what the first one runs.
-fn may_start_a_game(launcher_start: bool, after_setup: bool, stream_elsewhere: bool, window_elsewhere: bool) -> bool {
+fn may_start_a_game(
+    launcher_start: bool,
+    after_setup: bool,
+    stream_elsewhere: bool,
+    window_elsewhere: bool,
+) -> bool {
     launcher_start && !after_setup && !stream_elsewhere && !window_elsewhere
 }
 
@@ -390,7 +527,13 @@ const CLAIM_RETRY: Duration = Duration::from_secs(1);
 fn claim_window(dir: &Path) -> std::io::Result<Option<File>> {
     use std::os::windows::fs::OpenOptionsExt;
     const ERROR_SHARING_VIOLATION: i32 = 32;
-    match File::options().create(true).truncate(false).write(true).share_mode(0).open(dir.join("window.lock")) {
+    match File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(dir.join("window.lock"))
+    {
         Ok(file) => Ok(Some(file)),
         Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) => Ok(None),
         Err(e) => Err(e),
@@ -400,7 +543,11 @@ fn claim_window(dir: &Path) -> std::io::Result<Option<File>> {
 #[cfg(not(windows))]
 fn claim_window(dir: &Path) -> std::io::Result<Option<File>> {
     use std::os::fd::AsRawFd;
-    let file = File::options().create(true).truncate(false).write(true).open(dir.join("window.lock"))?;
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("window.lock"))?;
     // SAFETY: the descriptor is open for the whole call.
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
         return Ok(Some(file));
@@ -414,25 +561,52 @@ fn claim_window(dir: &Path) -> std::io::Result<Option<File>> {
 }
 
 /// Sets up a start of Nightjar: decides the run and gives the settings page and game menu their state.
-pub fn at_launch(store: &Store, launcher: &mut Launcher, hosts: &Hosts, launcher_start: bool, started: Started) -> OpenPlay {
+pub fn at_launch(
+    store: &Store,
+    launcher: &mut Launcher,
+    hosts: &Hosts,
+    launcher_start: bool,
+    started: Started,
+) -> OpenPlay {
     let window = claim_window(store.dir());
     let window_elsewhere = !matches!(window, Ok(Some(_)));
     // No way to know it is alone, and starting a game unasked is the worse mistake: the player hears why.
     let claim_notice = window.as_ref().err().and_then(|e| {
         eprintln!("nightjar: checking for another window failed: {e}");
-        claim_failed(may_start_a_game(launcher_start, started.after_setup, false, false) && launcher.settings.open_on_start != OpenOnStart::Pcs, e)
+        claim_failed(
+            may_start_a_game(launcher_start, started.after_setup, false, false)
+                && launcher.settings.open_on_start != OpenOnStart::Pcs,
+            e,
+        )
     });
-    let launcher_start = may_start_a_game(launcher_start, started.after_setup, self_update::mutex_exists(self_update::STREAM_MUTEX), window_elsewhere);
+    let launcher_start = may_start_a_game(
+        launcher_start,
+        started.after_setup,
+        self_update::mutex_exists(self_update::STREAM_MUTEX),
+        window_elsewhere,
+    );
     let at_sign_in = started.at_sign_in;
     let host_of = |unique: &str| {
-        (!unique.is_empty()).then(|| hosts.list.iter().find(|h| h.record.unique_id == unique)).flatten().map(|h| (h.id, h.display_name().to_owned()))
+        (!unique.is_empty())
+            .then(|| hosts.list.iter().find(|h| h.record.unique_id == unique))
+            .flatten()
+            .map(|h| (h.id, h.display_name().to_owned()))
     };
-    let (run, notice) = at_start(store, &launcher.settings, &launcher.recents, launcher_start, host_of);
+    let (run, notice) = at_start(
+        store,
+        &launcher.settings,
+        &launcher.recents,
+        launcher_start,
+        host_of,
+    );
     let run = run.map(|run| Run { at_sign_in, ..run });
     let sign_in = autostart::system(store.dir());
     let mut open_play = OpenPlay::new(run, notice.or(claim_notice), sign_in);
     open_play._window = window.ok().flatten();
-    open_play.claim_at = open_play._window.is_none().then(|| Instant::now() + CLAIM_RETRY);
+    open_play.claim_at = open_play
+        ._window
+        .is_none()
+        .then(|| Instant::now() + CLAIM_RETRY);
     launcher.open_game = store.open_play().game;
     launcher.sign_in = open_play.sign_in_now();
     open_play
@@ -440,7 +614,15 @@ pub fn at_launch(store: &Store, launcher: &mut Launcher, hosts: &Hosts, launcher
 
 /// The one line for a claim that failed, which stops a start this copy would otherwise have made.
 fn claim_failed(would_start: bool, why: &std::io::Error) -> Option<(String, String)> {
-    would_start.then(|| (tr("Automatic start skipped").to_owned(), trf("Nightjar could not check for another open window, so it opened as usual. {}", &[why])))
+    would_start.then(|| {
+        (
+            tr("Automatic start skipped").to_owned(),
+            trf(
+                "Nightjar could not check for another open window, so it opened as usual. {}",
+                &[why],
+            ),
+        )
+    })
 }
 
 /// `App`'s part in all this.
@@ -461,8 +643,17 @@ pub struct OpenPlay {
 }
 
 impl OpenPlay {
-    pub fn new(run: Option<Run>, notice: Option<(String, String)>, sign_in: Option<Arc<dyn autostart::Writer>>) -> Self {
-        Self { run, notice, sign_in, ..Self::default() }
+    pub fn new(
+        run: Option<Run>,
+        notice: Option<(String, String)>,
+        sign_in: Option<Arc<dyn autostart::Writer>>,
+    ) -> Self {
+        Self {
+            run,
+            notice,
+            sign_in,
+            ..Self::default()
+        }
     }
 
     /// Asks for the claim again when it is time. It starts no game by itself: this copy's start was decided.
@@ -510,15 +701,19 @@ impl crate::App {
         let mut state = self.store.open_play();
         state.game = game.clone();
         if let Err(e) = self.store.save_open_play(&state) {
-            self.launcher.message(tr("Could not save this choice"), e.to_string());
+            self.launcher
+                .message(tr("Could not save this choice"), e.to_string());
             return;
         }
         match &game {
             Some(game) => {
                 self.launcher.settings.open_on_start = OpenOnStart::Chosen;
-                self.launcher.toast(trf("{} opens when Nightjar starts", &[&game.title]));
+                self.launcher
+                    .toast(trf("{} opens when Nightjar starts", &[&game.title]));
             }
-            None if self.launcher.settings.open_on_start == OpenOnStart::Chosen => self.launcher.settings.open_on_start = OpenOnStart::Pcs,
+            None if self.launcher.settings.open_on_start == OpenOnStart::Chosen => {
+                self.launcher.settings.open_on_start = OpenOnStart::Pcs
+            }
             None => {}
         }
         self.launcher.open_game = game;
@@ -530,7 +725,14 @@ impl crate::App {
 
     /// Writes the sign-in setting off the UI thread: a portal may ask the user first.
     pub(crate) fn sign_in_set(&mut self, on: bool) {
-        let Some(writer) = self.open_play.sign_in.clone().filter(|_| self.open_play.sign_in_answer.is_none()) else { return };
+        let Some(writer) = self
+            .open_play
+            .sign_in
+            .clone()
+            .filter(|_| self.open_play.sign_in_answer.is_none())
+        else {
+            return;
+        };
         let (sender, answer) = channel();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
@@ -541,13 +743,19 @@ impl crate::App {
     }
 
     fn sign_in_step(&mut self) {
-        let Some((on, answer)) = &self.open_play.sign_in_answer else { return };
-        let Ok(result) = answer.try_recv() else { return };
+        let Some((on, answer)) = &self.open_play.sign_in_answer else {
+            return;
+        };
+        let Ok(result) = answer.try_recv() else {
+            return;
+        };
         let on = *on;
         self.open_play.sign_in_answer = None;
         match result {
             Ok(()) => self.launcher.sign_in = Some(on),
-            Err(why) => self.launcher.message(tr("Could not change the start at sign-in"), why),
+            Err(why) => self
+                .launcher
+                .message(tr("Could not change the start at sign-in"), why),
         }
     }
 
@@ -556,16 +764,27 @@ impl crate::App {
         let dialog = &self.launcher.dialog;
         let holding = self.open_play.run.as_ref().is_some_and(Run::holding);
         Seen {
-            pin_screen: self.launcher.pin.as_ref().is_some_and(crate::pin_ui::PinLock::app_locked),
+            pin_screen: self
+                .launcher
+                .pin
+                .as_ref()
+                .is_some_and(crate::pin_ui::PinLock::app_locked),
             no_dialog: matches!(dialog, Dialog::None),
             countdown: matches!(dialog, Dialog::OpenPlay { .. }),
-            message: matches!(dialog, Dialog::Message { .. } | Dialog::WakeFailed { .. } | Dialog::ConnectFailed { .. }),
+            message: matches!(
+                dialog,
+                Dialog::Message { .. } | Dialog::WakeFailed { .. } | Dialog::ConnectFailed { .. }
+            ),
             identity: self.hosts.identity().is_some(),
             host: host.map(|h| HostSeen {
                 reach: h.reach,
-                can_wake: h.record.can_wake(),
+                wake: self.launcher.wake_availability(&h.record),
                 paired: h.paired(),
-                session: SessionSeen::of(h.native_api(), h.native.session.as_ref(), h.native.error.is_some()),
+                session: SessionSeen::of(
+                    h.native_api(),
+                    h.native.session.as_ref(),
+                    h.native.error.is_some(),
+                ),
                 reads: h.native_api().then(|| h.session_reads()),
                 apps: match &h.apps {
                     Apps::NotLoaded => AppsSeen::NotLoaded,
@@ -573,14 +792,20 @@ impl crate::App {
                     Apps::Failed(why) => AppsSeen::Failed(why.clone()),
                     Apps::Loaded(apps) => {
                         let game = self.open_play.run.as_ref().map(|r| &r.target.game);
-                        let pairs: Vec<(i32, &str)> = apps.iter().map(|a| (a.id, a.uuid.as_str())).collect();
-                        AppsSeen::Loaded(game.and_then(|g| console::saved_classic_app(&pairs, &g.install_id, g.app_id)))
+                        let pairs: Vec<(i32, &str)> =
+                            apps.iter().map(|a| (a.id, a.uuid.as_str())).collect();
+                        AppsSeen::Loaded(game.and_then(|g| {
+                            console::saved_classic_app(&pairs, &g.install_id, g.app_id)
+                        }))
                     }
                 },
             }),
             network: !holding || host.is_none_or(|h| crate::network::has_route(&h.record.address)),
             waking: self.waking.host().is_some(),
-            busy: self.attempts.is_connecting() || self.network_launch.is_some() || self.probe.is_some() || self.pin_pending.is_some() || self.pending_replace.is_some() || self.pending_launch.is_some(),
+            busy: self.launch_pending()
+                || self.pin_pending.is_some()
+                || self.pending_replace.is_some()
+                || self.pending_launch.is_some(),
             streaming: self.streaming.is_some(),
             left_by_player: self.open_play.left_by_player,
         }
@@ -596,7 +821,9 @@ impl crate::App {
     /// The launch of an automatic start met another game: it stops with one message. False when no
     /// automatic start is launching, and the launcher asks.
     pub(crate) fn open_play_game_running(&mut self) -> bool {
-        let Some(why) = self.open_play.run.as_ref().and_then(Run::game_running) else { return false };
+        let Some(why) = self.open_play.run.as_ref().and_then(Run::game_running) else {
+            return false;
+        };
         self.open_play_stop(why);
         true
     }
@@ -604,12 +831,22 @@ impl crate::App {
     /// Drives the sign-in setting and the automatic start, whichever screen is up.
     pub(crate) fn open_play_step(&mut self) {
         self.sign_in_step();
-        self.open_play.keep_claiming(self.store.dir(), Instant::now());
-        if self.open_play.notice.is_some() && matches!(self.launcher.dialog, Dialog::None) && !self.launcher.pin.as_ref().is_some_and(crate::pin_ui::PinLock::app_locked)
-            && let Some((title, body)) = self.open_play.notice.take() {
-                self.launcher.message(title, body);
-            }
-        let Some(run) = self.open_play.run.as_ref() else { return };
+        self.open_play
+            .keep_claiming(self.store.dir(), Instant::now());
+        if self.open_play.notice.is_some()
+            && matches!(self.launcher.dialog, Dialog::None)
+            && !self
+                .launcher
+                .pin
+                .as_ref()
+                .is_some_and(crate::pin_ui::PinLock::app_locked)
+            && let Some((title, body)) = self.open_play.notice.take()
+        {
+            self.launcher.message(title, body);
+        }
+        let Some(run) = self.open_play.run.as_ref() else {
+            return;
+        };
         let host = run.target.host;
         if !self.running {
             // Closing Nightjar is the player's way out, whatever was under way.
@@ -620,7 +857,9 @@ impl crate::App {
             return;
         }
         let seen = self.open_play_seen(host);
-        let Some(run) = self.open_play.run.as_mut() else { return };
+        let Some(run) = self.open_play.run.as_mut() else {
+            return;
+        };
         match run.next(&seen, Instant::now()) {
             Step::Wait => {}
             Step::Repoll => self.hosts.poll_one(host),
@@ -651,7 +890,10 @@ impl crate::App {
                 let mut commands = Vec::new();
                 let dialog = match self.hosts.get(host) {
                     Some(h) => match &h.apps {
-                        Apps::Loaded(apps) => apps.iter().find(|a| a.id == app).and_then(|a| self.launcher.start_app(&h.ui_view(), a, &mut commands)),
+                        Apps::Loaded(apps) => apps
+                            .iter()
+                            .find(|a| a.id == app)
+                            .and_then(|a| self.launcher.start_app(&h.ui_view(), a, &mut commands)),
                         _ => None,
                     },
                     None => None,

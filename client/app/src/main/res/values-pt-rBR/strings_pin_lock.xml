@@ -21,13 +21,14 @@
     <string name="pin_pcs_empty">Nenhum PC foi adicionado ainda.</string>
     <string name="pin_grace_title">Pedir de novo após</string>
     <string name="pin_grace_always">Sempre que sair do Nightjar</string>
-    <string name="pin_grace_minutes">%d minutos</string>
+    <plurals name="pin_grace_minutes">
+        <item quantity="one">%d minuto</item>
+        <item quantity="other">%d minutos</item>
+    </plurals>
     <string name="pin_grace_hour">1 hora</string>
     <string name="pin_remove_title">Remover o PIN?</string>
     <string name="pin_remove_message">O Nightjar vai parar de pedir o PIN.</string>
     <string name="pin_footer">Se você esquecer o PIN, a única forma de redefini-lo é limpar os dados do Nightjar nas configurações do Android. Isso também remove seus PCs pareados, e você terá que pareá-los de novo.</string>
-    <string name="pin_saved">PIN salvo</string>
-    <string name="pin_removed">PIN removido</string>
     <string name="pin_title_app">O Nightjar está bloqueado</string>
     <string name="pin_title_enter">Digite seu PIN</string>
     <string name="pin_title_choose">Escolha um PIN</string>
@@ -51,4 +52,9 @@
     <string name="pin_dots_description">%1$d de %2$d dígitos digitados</string>
     <string name="pin_pcs_none_off">Nenhum PC selecionado; bloqueio desativado.</string>
     <string name="pin_save_failed">Não foi possível salvar o PIN. Tente novamente.</string>
+    <string name="pin_hint">Para cima e para baixo escolhem uma linha. Esquerda, OK e direita pressionam as teclas dela.</string>
+    <string name="pin_row_1">Linha 1: 1, 2, 3</string>
+    <string name="pin_row_2">Linha 2: 4, 5, 6</string>
+    <string name="pin_row_3">Linha 3: 7, 8, 9</string>
+    <string name="pin_row_4">Linha 4: Apagar, 0, Confirmar</string>
 </resources>

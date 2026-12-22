@@ -122,33 +122,32 @@ fn desktop_duplication_moves_to_the_amd_gpu_that_renders_the_display() {
     assert!(warnings.snapshot().is_empty());
 }
 #[test]
-fn desktop_duplication_on_a_display_driven_by_another_vendor_suggests_wgc() {
-    // The monitor sits on the Intel iGPU and AMD is selected: moving there
-    // would encode on Intel, which 3.0 refuses, so it fails with WGC advice.
+fn desktop_duplication_on_a_display_driven_by_an_unsupported_vendor_suggests_wgc() {
+    // The monitor sits on an unsupported vendor's GPU and AMD is selected:
+    // moving there cannot encode, so it fails with WGC advice.
     let warnings = butterpollo_media_policy::RecordedWarnings::default();
     let error = duplication_device::<&str>(
         "device on AMD Radeon R7 M370",
         |_| {
             Some(gpu_renders_the_display(
-                "Intel(R) HD Graphics 530",
-                0x8086,
+                "VMware SVGA 3D",
+                0x15ad,
                 "AMD Radeon R7 M370",
             ))
         },
-        || unreachable!("the Intel GPU is not opened for capture"),
+        || unreachable!("the unsupported GPU is not opened for capture"),
         &warnings,
     )
     .unwrap_err();
     let detail = format!("{error:#}");
-    assert!(detail.contains("only on the GPU it is connected to (Intel(R) HD Graphics 530)"));
+    assert!(detail.contains("only on the GPU it is connected to (VMware SVGA 3D)"));
     assert!(detail.contains("use WGC capture"));
     assert!(warnings.snapshot().is_empty());
 
-    // No GPU chosen, so the device is already the Intel one: the refusal.
     let all = [
         Gpu {
-            name: "Intel(R) HD Graphics 530".into(),
-            vendor: 0x8086,
+            name: "VMware SVGA 3D".into(),
+            vendor: 0x15ad,
             dedicated_memory: 0,
             device: 0,
             luid: (1, 0),
@@ -160,17 +159,62 @@ fn desktop_duplication_on_a_display_driven_by_another_vendor_suggests_wgc() {
             amd
         },
     ];
-    let error = require_encoding_duplication("Intel(R) HD Graphics 530", 0x8086, &all).unwrap_err();
+    let error = require_encoding_duplication("VMware SVGA 3D", 0x15ad, &all).unwrap_err();
     let detail = format!("{error:#}");
     assert!(
-        detail
-            .starts_with("Intel(R) HD Graphics 530 is neither an AMD nor an NVIDIA graphics card")
+        detail.starts_with("VMware SVGA 3D is not an AMD, NVIDIA or Intel graphics card"),
+        "{detail}"
     );
     assert!(detail.contains("AMD Radeon(TM) 680M"));
     assert!(detail.contains("use WGC capture"));
     assert!(require_encoding_duplication("AMD Radeon(TM) 680M", 0x1002, &all).is_ok());
     // An NVIDIA GPU encodes with NVENC where it captures.
     assert!(require_encoding_duplication("NVIDIA RTX 3050", 0x10de, &all).is_ok());
+}
+
+#[test]
+fn duplication_on_an_intel_display_and_an_explicit_intel_adapter_encode_with_quick_sync() {
+    // Intel hardware Quick Sync can encode where Desktop Duplication captures.
+    let warnings = butterpollo_media_policy::RecordedWarnings::default();
+    let capture = duplication_device(
+        "device on AMD Radeon R7 M370",
+        |_| {
+            Some(gpu_renders_the_display(
+                "Intel(R) UHD Graphics",
+                0x8086,
+                "AMD Radeon R7 M370",
+            ))
+        },
+        || Ok("device on Intel(R) UHD Graphics"),
+        &warnings,
+    )
+    .unwrap();
+    assert_eq!(capture, "device on Intel(R) UHD Graphics");
+    let snapshot = warnings.snapshot();
+    assert!(snapshot.iter().any(|w| {
+        w.code == "capture_adapter"
+            && w.message
+                .contains("Capturing and encoding on Intel(R) UHD Graphics")
+    }));
+
+    // An explicit Intel adapter beside AMD or NVIDIA is accepted for encoding.
+    let all = [
+        Gpu {
+            name: "Intel(R) Arc(TM) A770".into(),
+            vendor: 0x8086,
+            dedicated_memory: 16 << 30,
+            device: 0,
+            luid: (1, 0),
+            pnp_id: None,
+            preference: None,
+        },
+        {
+            let [amd, _] = hybrid_gpus();
+            amd
+        },
+    ];
+    assert!(require_encoding_duplication("Intel(R) Arc(TM) A770", 0x8086, &all).is_ok());
+    assert!(require_encoding_duplication("AMD Radeon(TM) 680M", 0x1002, &all).is_ok());
 }
 #[test]
 fn a_stream_pins_to_the_amd_gpu_when_the_pc_has_another_vendors_too() {
@@ -216,6 +260,43 @@ fn a_stream_pins_to_the_amd_gpu_when_the_pc_has_another_vendors_too() {
             nvidia[1].pnp_id.clone().unwrap()
         )
     );
+    // Intel-only: Automatic picks the discrete Intel adapter over an Intel
+    // iGPU, and a single Intel GPU is left to Windows.
+    let intel_only = [
+        Gpu {
+            name: "Intel(R) UHD Graphics".into(),
+            vendor: 0x8086,
+            dedicated_memory: 0,
+            device: 0,
+            luid: (1, 0),
+            pnp_id: None,
+            preference: Some((1, 0)),
+        },
+        Gpu {
+            name: "Intel(R) Arc(TM) A770".into(),
+            vendor: 0x8086,
+            dedicated_memory: 16 << 30,
+            device: 0,
+            luid: (2, 0),
+            pnp_id: Some(r"PCI\VEN_8086&DEV_56A0".into()),
+            preference: Some((0, 1)),
+        },
+    ];
+    assert_eq!(
+        pinned_choice(&intel_only, None, "", ""),
+        (
+            "Intel(R) Arc(TM) A770".to_string(),
+            intel_only[1].pnp_id.clone().unwrap()
+        )
+    );
+    assert_eq!(
+        pinned_choice(&intel_only, Some(0x8086), "", ""),
+        (
+            "Intel(R) Arc(TM) A770".to_string(),
+            intel_only[1].pnp_id.clone().unwrap()
+        )
+    );
+    assert_eq!(pinned_choice(&intel_only[..1], None, "", ""), none());
     // An all-NVIDIA PC pins its bigger GPU too, unless the display is on one.
     nvidia[0].vendor = 0x10de;
     assert_eq!(
@@ -347,33 +428,44 @@ fn with_no_display_the_stream_gpu_is_the_pinned_or_only_encoding_gpu_or_refused(
         headless_gpu(&[intel(), nvidia()]).unwrap().name,
         "NVIDIA GeForce RTX 3050"
     );
+    // Intel-only: the only Intel GPU encodes, and several Intel GPUs pin the
+    // biggest one automatically.
+    assert_eq!(
+        headless_gpu(&[intel()]).unwrap().name,
+        "Intel(R) UHD Graphics"
+    );
+    let intel_big = Gpu {
+        name: "Intel(R) Arc(TM) A770".into(),
+        vendor: 0x8086,
+        dedicated_memory: 16 << 30,
+        device: 0,
+        luid: (1, 0),
+        pnp_id: None,
+        preference: None,
+    };
+    assert_eq!(
+        headless_gpu(&[intel(), intel_big]).unwrap().name,
+        "Intel(R) Arc(TM) A770"
+    );
     // Several Radeons and none chosen: the card, not the iGPU listed first.
     assert_eq!(
         headless_gpu(&hybrid_gpus()).unwrap().name,
         "AMD Radeon RX 6850M XT"
     );
     // None at all: refused, not guessed.
-    for gpus in [vec![intel()], vec![]] {
-        let error = format!(
-            "{:#}",
-            headless_gpu(&gpus).map(|gpu| &gpu.name).unwrap_err()
-        );
-        assert!(error.contains("no AMD or NVIDIA GPU"), "{error}");
-    }
+    let error = format!("{:#}", headless_gpu(&[]).map(|gpu| &gpu.name).unwrap_err());
+    assert!(error.contains("no AMD, NVIDIA or Intel GPU"), "{error}");
 }
 #[test]
-fn the_probe_skips_an_intel_display_only_when_no_gpu_is_chosen_and_an_encoding_one_exists() {
-    let (nvidia, amd, intel) = (0x10de, 0x1002, 0x8086);
-    // The monitor on Intel, an AMD or NVIDIA GPU beside it, Graphics card Automatic.
-    assert!(probe_skips_display(intel, false, &[amd, intel]));
-    assert!(probe_skips_display(intel, false, &[intel, nvidia]));
-    // A chosen GPU is probed as chosen; an AMD or NVIDIA monitor stays as it is.
-    assert!(!probe_skips_display(intel, true, &[intel, amd]));
-    assert!(!probe_skips_display(amd, false, &[nvidia, amd]));
-    assert!(!probe_skips_display(nvidia, false, &[nvidia, amd]));
-    // Nothing to move to: the encoder says why on the display's GPU.
-    assert!(!probe_skips_display(intel, false, &[intel]));
-    assert!(!probe_skips_display(intel, false, &[]));
+fn automatic_probes_and_wgc_follow_the_same_ranked_choice_on_dual_intel() {
+    let mut gpus = hybrid_gpus();
+    for gpu in &mut gpus {
+        gpu.vendor = 0x8086;
+    }
+    let ranks: Vec<_> = gpus.iter().map(Gpu::ranked).collect();
+    let choice = butterpollo_media_policy::encoder_gpu::pinned(&ranks, Some(0x8086)).unwrap();
+    let (name, _) = pinned_choice(&gpus, Some(0x8086), "", "");
+    assert_eq!(name, gpus[choice].name);
 }
 
 #[test]

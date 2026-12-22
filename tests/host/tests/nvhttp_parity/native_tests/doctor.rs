@@ -82,6 +82,50 @@ async fn the_owner_steps_the_bitrate_down_and_undoes_it() {
 }
 
 #[tokio::test]
+async fn the_owner_toggles_wifi_keepawake_live_and_undoes_it() {
+    let s = Setup::new();
+    let session = s.streaming();
+    assert_eq!(session.wifi_keepawake_ms(), 0);
+    let read = snapshot(&s.get("/stream/doctor").await);
+    let offer = read
+        .eligible_remedies
+        .iter()
+        .find(|r| r.id == RemedyId::WifiKeepAwake)
+        .expect("wifi_keep_awake remedy listed");
+    assert!(offer.configurable && offer.reason.is_none());
+
+    let apply_ka = r#"{"action":"apply","remedy":"wifi_keep_awake"}"#;
+    let applied = snapshot(&apply(&s, &s.connection, apply_ka).await);
+    assert_eq!(
+        session.wifi_keepawake_ms(),
+        rubylight_protocol::wifi_keepawake::DEFAULT_INTERVAL_MS
+    );
+    let trial = applied
+        .active_trials
+        .iter()
+        .find(|t| t.remedy == RemedyId::WifiKeepAwake)
+        .expect("wifi_keep_awake trial active");
+    assert!(trial.can_undo);
+    assert_eq!(
+        trial.applied_value,
+        u32::from(rubylight_protocol::wifi_keepawake::DEFAULT_INTERVAL_MS)
+    );
+    assert_eq!(trial.previous_value, 0);
+
+    apply(&s, &s.connection, apply_ka)
+        .await
+        .assert_error(422, "not_writable");
+
+    let undo = format!(
+        r#"{{"action":"undo","remedy":"wifi_keep_awake","trial_id":"{}"}}"#,
+        trial.trial_id
+    );
+    let undone = snapshot(&apply(&s, &s.connection, &undo).await);
+    assert_eq!(session.wifi_keepawake_ms(), 0);
+    assert!(undone.active_trials.is_empty());
+}
+
+#[tokio::test]
 async fn pyrowave_steps_down_above_the_other_codecs_cap_and_undoes_exactly() {
     let s = Setup::new();
     let launch = s.f.launch(s.client.clone(), Role::Stream);

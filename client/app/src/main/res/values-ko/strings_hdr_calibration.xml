@@ -21,8 +21,6 @@
     <string name="hdr_calibration_reset_step">단계 초기화</string>
     <string name="hdr_calibration_clear_saved">저장된 값 지우기</string>
     <string name="hdr_calibration_controls_hint">좌/우: 미세 · 길게 누르기, L1/R1 또는 −−/++: 크게 · OK/A: 다음 · 뒤로/B: 이전</string>
-    <string name="hdr_calibration_saved_toast">HDR 보정 저장됨: %1$s</string>
-    <string name="hdr_calibration_cleared_toast">저장된 HDR 보정이 지워졌습니다</string>
     <string name="hdr_calibration_coarse_down_cd">크게 감소</string>
     <string name="hdr_calibration_fine_down_cd">감소</string>
     <string name="hdr_calibration_fine_up_cd">증가</string>

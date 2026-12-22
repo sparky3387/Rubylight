@@ -38,13 +38,7 @@ async fn the_stream_moves_and_the_game_and_its_display_stay() {
 
     // The TV's own stream settles it, and the phone's display goes without the grace period.
     let tv_stream = s.stream_as(tv.clone());
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     s.host().reap_paused_display();
     assert_eq!(s.displays(), 0);
     assert!(s.game_running());
@@ -66,13 +60,7 @@ async fn a_game_closed_before_the_next_tick_settles_the_move_its_stream_complete
     let (tv, tv_connection) = device(&s, "tv", "Living room TV", ALL);
     press(&s, &tv_connection).await.session();
     let tv_stream = s.stream_as(tv.clone());
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     assert!(s.host().claim_live(), "no tick has settled the move yet");
     // The TV's stream worker leaves `active` once it sees the stop.
     let worker = std::thread::spawn({
@@ -305,13 +293,7 @@ async fn a_stream_that_ended_in_the_meantime_is_no_failure() {
     let s = Setup::new();
     let phone = s.streaming();
     phone.stop();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     assert_eq!(s.state(), SessionState::Suspended);
     let (tv, tv_connection) = device(&s, "tv", "TV", ALL);
     assert!(session_of(&s, &tv_connection).await.playing_on.is_some());
@@ -355,12 +337,7 @@ async fn of_two_devices_pressing_at_once_the_first_wins() {
         .assert_error(409, "session_busy");
     assert_eq!(game_owner(&s), winner.uuid);
     // Once the winner streams, a later press is a new move, and it ends the winner's stream.
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
+    detach_stream(&s, &phone);
     let stream = s.stream_as(winner.clone());
     s.host().reap_paused_display();
     press(&s, &loser_connection).await.session();
@@ -415,13 +392,7 @@ async fn a_failed_launch_ends_the_press_at_once() {
     let (tv, tv_connection) = device(&s, "tv", "TV", ALL);
     press(&s, &tv_connection).await.session();
     assert!(phone.stopping());
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     // An app the host does not have: the launch is refused like any other that fails.
     let refused = launch_webrtc(
         s.host(),
@@ -485,13 +456,7 @@ async fn an_exclusive_layouts_short_grace_does_not_take_the_display_during_a_pre
     let phone = s.stream_as(s.client.clone());
     let (tv, tv_connection) = device(&s, "tv", "TV", ALL);
     press(&s, &tv_connection).await.session();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     s.host().reap_paused_display();
     assert_eq!(s.displays(), 1, "it stays until the TV's stream runs");
     assert_eq!(s.state(), SessionState::Suspended);
@@ -514,13 +479,7 @@ async fn after_a_failed_press_the_grace_of_the_kept_display_applies_again() {
         .insert("dd_config_revert_delay".into(), "0".into());
     let (_, tv_connection) = device(&s, "tv", "TV", ALL);
     press(&s, &tv_connection).await.session();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     s.host().reap_paused_display();
     assert_eq!(s.displays(), 1);
     s.host().moves.expire_claim();
@@ -531,24 +490,7 @@ async fn after_a_failed_press_the_grace_of_the_kept_display_applies_again() {
 
 #[tokio::test]
 async fn a_stream_that_arrives_after_the_press_expired_still_releases_the_display() {
-    let s = Setup::new();
-    let phone = s.streaming();
-    // A kept display that would otherwise stay for hours.
-    s.host()
-        .config
-        .write()
-        .unwrap()
-        .values
-        .insert("dd_disconnect_behavior".into(), "keep_while_paused".into());
-    let (tv, tv_connection) = device(&s, "tv", "TV", ALL);
-    press(&s, &tv_connection).await.session();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    let (s, tv) = pressed_with_kept_display().await;
     s.host().moves.expire_claim();
     s.host().reap_paused_display();
     assert_eq!(s.displays(), 1);
@@ -559,23 +501,7 @@ async fn a_stream_that_arrives_after_the_press_expired_still_releases_the_displa
     drop(stream);
 
     // The device the press displaced came back in the meantime: its display stays its own.
-    let s = Setup::new();
-    let phone = s.streaming();
-    s.host()
-        .config
-        .write()
-        .unwrap()
-        .values
-        .insert("dd_disconnect_behavior".into(), "keep_while_paused".into());
-    let (tv, tv_connection) = device(&s, "tv", "TV", ALL);
-    press(&s, &tv_connection).await.session();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    let (s, tv) = pressed_with_kept_display().await;
     s.host().moves.expire_claim();
     s.host().settle_move();
     s.host().moves.forget(&s.client.uuid);

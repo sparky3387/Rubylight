@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">An Bereich anpassen</string>
     <string name="pad_zone_indicator_match_value">Gleich (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">Stick-Deckkraft</string>
+    <string name="pad_preset_overwrite">Überschreiben</string>
+    <string name="pad_preset_overwrite_title">Vorlage überschreiben</string>
+    <string name="pad_preset_overwrite_confirm">„%1$s“ durch das aktuelle Layout ersetzen? Die vorherige Version bleibt im Verlauf.</string>
+    <string name="pad_preset_overwrite_exists">Eine Vorlage namens „%1$s“ existiert bereits. Durch das aktuelle Layout ersetzen? Die vorherige Version bleibt im Verlauf.</string>
+    <string name="pad_preset_save_as_new">Als neu speichern</string>
+    <string name="pad_preset_history">Verlauf (%1$d)</string>
+    <string name="pad_preset_history_title">Vorherige Version wiederherstellen</string>
+    <string name="pad_preset_history_item">Version %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">Querformat</string>
+    <string name="pad_preset_history_portrait">Hochformat</string>
+    <string name="pad_preset_undo_delete">Löschen von „%1$s“ rückgängig machen</string>
 </resources>

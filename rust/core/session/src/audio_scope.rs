@@ -1,4 +1,4 @@
-//! Process selection for game-only audio. Never select a desktop/launcher by
+//! Process selection for isolated audio. In game-only mode, never select a desktop/launcher by
 //! name or foreground window; identities must come from the owned launch job
 //! or the launcher's existing game tracker, including creation times.
 use std::collections::BTreeMap;
@@ -87,6 +87,46 @@ pub fn tree(root: Identity, processes: &[crate::steam::Process]) -> Vec<Identity
     found
 }
 
+/// One top-level application window in front-to-back order. An empty output means
+/// Windows could not locate it. Minimized windows still count toward ambiguity.
+pub struct DisplayWindow {
+    pub pid: u32,
+    pub output: String,
+    pub selectable: bool,
+}
+
+/// Display app is explicitly selected independently of game-only capture.
+/// A process loopback cannot distinguish tabs, windows or descendants on other
+/// screens. Never fall through to a lower window or to a system mix.
+pub fn display_app(
+    output: &str,
+    windows: &[DisplayWindow],
+    processes: &[crate::steam::Process],
+) -> Result<Identity> {
+    ensure!(!output.is_empty(), "waiting for a stream display");
+    let window = windows
+        .iter()
+        .find(|w| w.selectable && w.output.eq_ignore_ascii_case(output))
+        .ok_or_else(|| anyhow::anyhow!("no visible application on this display"))?;
+    let process = processes
+        .iter()
+        .find(|p| p.pid == window.pid && p.pid != 0 && p.started != 0)
+        .ok_or_else(|| anyhow::anyhow!("the window process could not be verified"))?;
+    let id = Identity {
+        pid: process.pid,
+        started: process.started,
+    };
+    let captured = tree(id, processes);
+    ensure!(
+        !windows
+            .iter()
+            .any(|w| !w.output.eq_ignore_ascii_case(output)
+                && captured.iter().any(|p| p.pid == w.pid)),
+        "the app has windows on multiple displays or an unknown display"
+    );
+    Ok(id)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,6 +156,44 @@ mod tests {
             )
             .is_empty()
         );
+    }
+    #[test]
+    fn each_display_follows_its_own_top_app_and_fails_closed() {
+        let processes = [
+            process(1, 0, 10),
+            process(2, 0, 20),
+            process(3, 1, 30),
+            process(4, 0, 40),
+        ];
+        let window = |pid, output: &str, selectable| DisplayWindow {
+            pid,
+            output: output.into(),
+            selectable,
+        };
+        let mut windows = vec![
+            window(4, "A", false),
+            window(1, "A", true),
+            window(2, "B", true),
+            window(4, "A", true),
+        ];
+        let pick = |screen: &str, windows: &[DisplayWindow]| {
+            display_app(screen, windows, &processes).map(|p| p.pid)
+        };
+        assert_eq!(pick("a", &windows).unwrap(), 1);
+        assert_eq!(pick("B", &windows).unwrap(), 2);
+        assert!(pick("", &windows).is_err());
+        assert!(pick("missing", &windows).is_err());
+        windows.push(window(3, "B", true));
+        assert!(pick("A", &windows).is_err());
+        windows.pop();
+        windows.push(window(1, "B", false));
+        assert!(pick("A", &windows).is_err());
+        windows.pop();
+        windows[1].output = "B".into();
+        assert_eq!(pick("A", &windows).unwrap(), 4);
+        assert_eq!(pick("B", &windows).unwrap(), 1);
+        windows[1].pid = 99;
+        assert!(pick("B", &windows).is_err());
     }
     fn process(pid: u32, parent: u32, started: u64) -> crate::steam::Process {
         crate::steam::Process {

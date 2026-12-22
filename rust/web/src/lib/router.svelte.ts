@@ -27,6 +27,53 @@ export const route = $state({
   search: typeof location === 'undefined' ? '' : location.search,
 });
 
+/** The tab title for a path: the page's name, so history and bookmarks read as pages, not one title. */
+export function titleFor(path: string): string {
+  const clean = canonical(path).split(/[?#]/)[0] ?? path;
+  const label =
+    clean === '/'
+      ? 'Home'
+      : clean === '/library/import'
+        ? 'Add games'
+        : clean === '/library' || clean.startsWith('/library/')
+          ? 'Games'
+          : clean === '/workstations'
+            ? 'Workstations'
+            : clean === '/devices'
+              ? 'Devices'
+              : clean === '/settings'
+                ? 'Settings'
+                : clean.startsWith('/settings/')
+                  ? 'All settings'
+                  : clean === '/logs'
+                    ? 'Logs'
+                    : clean === '/help'
+                      ? 'Help'
+                      : clean === '/troubleshoot'
+                        ? 'Troubleshoot'
+                        : clean === '/sessions'
+                          ? 'Sessions'
+                          : clean === '/clips'
+                            ? 'Clips'
+                            : clean === '/stream'
+                              ? 'Stream in the browser'
+                              : clean === '/tokens'
+                                ? 'API tokens'
+                                : clean === '/webhooks'
+                                  ? 'Webhooks'
+                                  : clean === '/login'
+                                    ? 'Sign in'
+                                    : clean === '/setup'
+                                      ? 'Set up Rubylight'
+                                      : 'Rubylight';
+  return label === 'Rubylight' ? label : `${label} · Rubylight`;
+}
+
+function applyTitle(path: string) {
+  if (typeof document !== 'undefined') document.title = titleFor(path);
+}
+applyTitle(route.path);
+
 /** Asked before leaving the page in the app (e.g. unsaved changes). */
 type Guard = (to: string) => boolean | Promise<boolean>;
 let guard: Guard | null = null;
@@ -49,6 +96,7 @@ function sync() {
   if (moved !== location.pathname) history.replaceState(history.state, '', moved + location.search + location.hash);
   route.path = location.pathname;
   route.search = location.search;
+  applyTitle(route.path);
 }
 /** The guard's answer; `moved` is a leave whose page a Back or Forward has already chosen. */
 type Answer = 'leave' | 'stay' | 'moved';

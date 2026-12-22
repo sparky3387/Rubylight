@@ -9,13 +9,24 @@ pub const MASK: &str = "[redacted]";
 /// the caller did not know.
 pub fn redact(text: &str, secrets: &[&str]) -> String {
     let mut out = text.to_owned();
-    let mut sorted: Vec<&str> = secrets.iter().copied().filter(|s| s.trim().len() >= 4).collect();
+    let mut sorted: Vec<&str> = secrets
+        .iter()
+        .copied()
+        .filter(|s| s.trim().len() >= 4)
+        .collect();
     // The longer first, so one holding another is masked whole.
     sorted.sort_by_key(|s| std::cmp::Reverse(s.len()));
     for secret in sorted {
         out = out.replace(secret, MASK);
     }
-    for marker in ["client_secret=", "client_id=", "access_token=", "Bearer ", "\"access_token\":\"", "\"access_token\": \""] {
+    for marker in [
+        "client_secret=",
+        "client_id=",
+        "access_token=",
+        "Bearer ",
+        "\"access_token\":\"",
+        "\"access_token\": \"",
+    ] {
         out = mask_after(&out, marker);
     }
     out
@@ -28,7 +39,9 @@ fn mask_after(text: &str, marker: &str) -> String {
     while let Some(at) = rest.find(marker) {
         let start = at + marker.len();
         out.push_str(&rest[..start]);
-        let value_len = rest[start..].find(['&', '"', '\'', ' ', ',', '\n', '}']).unwrap_or(rest.len() - start);
+        let value_len = rest[start..]
+            .find(['&', '"', '\'', ' ', ',', '\n', '}'])
+            .unwrap_or(rest.len() - start);
         if value_len > 0 && !rest[start..start + value_len].starts_with(MASK) {
             out.push_str(MASK);
         } else {

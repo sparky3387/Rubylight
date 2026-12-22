@@ -133,10 +133,29 @@ pub fn sweep(directory: &Path) {
     }
 }
 
+/// Creates `<profile>/support` and restricts it to Administrators and SYSTEM when running
+/// as the Windows service so unredacted crash dumps are never readable by unprivileged users.
+fn ensure_support_dir(directory: &Path) -> Result<PathBuf> {
+    let folder = directory.join("support");
+    if butterpollo_win_io::process::is_system() {
+        match std::fs::symlink_metadata(&folder) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                butterpollo_win_io::process::create_folder_administrators_only(&folder)?;
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+        butterpollo_win_io::process::restrict_to_administrators(&folder)
+            .with_context(|| format!("securing {}", folder.display()))?;
+    } else {
+        std::fs::create_dir_all(&folder)?;
+    }
+    Ok(folder)
+}
+
 pub(super) fn bundle_with_dump(h: &Shared, dump: impl FnOnce() -> Option<Dump>) -> Result<PathBuf> {
     use zip::{ZipWriter, write::SimpleFileOptions};
-    let directory = h.directory.join("support");
-    std::fs::create_dir_all(&directory)?;
+    let directory = ensure_support_dir(&h.directory)?;
     let path = directory.join(format!("{}.zip", uuid::Uuid::new_v4()));
     // Declared before `writer` so Rust drops `writer` (closing the handle) before removing `path`.
     let mut cleanup = RemoveOnDrop::new(path.clone());

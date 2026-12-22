@@ -173,8 +173,7 @@ public class MediaCodecBalancedQueueTest {
             ReflectionHelpers.setField(fixture.renderer, "hostPhaseLock", true);
             ReflectionHelpers.setField(fixture.renderer, "refreshSlotsEnabled", true);
             ReflectionHelpers.setField(fixture.renderer, "vsyncPresentationDeadlineNs", 11_330_000L);
-            // An ARR screen with VRR off still plans refresh slots; it sends no phase reports,
-            // which would need the native bridge here.
+            // An ARR screen with VRR off pins a fixed refresh and plans refresh slots (nightjar#382).
             ReflectionHelpers.setField(fixture.renderer, "outputHasArrSupport", true);
             fixture.state.outputs = new int[] {20, 21};
             fixture.state.anchorVsyncOnFirstOutput = true;
@@ -205,8 +204,7 @@ public class MediaCodecBalancedQueueTest {
             ReflectionHelpers.setField(fixture.renderer, "hostPhaseLock", true);
             ReflectionHelpers.setField(fixture.renderer, "refreshSlotsEnabled", true);
             ReflectionHelpers.setField(fixture.renderer, "vsyncPresentationDeadlineNs", 11_330_000L);
-            // An ARR screen with VRR off still plans refresh slots; it sends no phase reports,
-            // which would need the native bridge here.
+            // An ARR screen with VRR off pins a fixed refresh and plans refresh slots (nightjar#382).
             ReflectionHelpers.setField(fixture.renderer, "outputHasArrSupport", true);
             fixture.state.outputs = new int[] {20, 21, 22};
             fixture.state.anchorVsyncOnFirstOutput = true;
@@ -231,7 +229,10 @@ public class MediaCodecBalancedQueueTest {
             ReflectionHelpers.setField(fixture.renderer, "refreshSlotsEnabled", true);
             long base = System.nanoTime();
             long lead = 10_000_000L;
+            // Hold the queue wait at 250 us so JVM scheduling cannot become display wait.
+            fixture.renderer.testClockNs = base - 250_000L;
             fixture.seed(100);
+            fixture.renderer.testClockNs = base;
             long expectedPresentNs = base + 2 * FRAME_NS;
             long anchor = VsyncTimeline.anchorNs(expectedPresentNs, base, FRAME_NS);
             fixture.renderer.onFrameTimeline(base, expectedPresentNs, expectedPresentNs - lead);
@@ -241,7 +242,7 @@ public class MediaCodecBalancedQueueTest {
             assertEquals(anchor + 2 * FRAME_NS - FRAME_NS / 2, (long) fixture.state.releaseTimestamps.get(0));
             double[][] summary = fixture.state.stats.summarize();
             assertEquals(1.0, summary[2][0], 0.0);
-            assertTrue("Display wait should exclude latch lead (< 1 ms), got " + summary[2][1], summary[2][1] < 1.0);
+            assertEquals("Display wait should exclude latch lead", 0.25, summary[2][1], 0.0001);
         }
     }
 
@@ -253,8 +254,7 @@ public class MediaCodecBalancedQueueTest {
             ReflectionHelpers.setField(fixture.renderer, "hostPhaseLock", true);
             ReflectionHelpers.setField(fixture.renderer, "refreshSlotsEnabled", true);
             ReflectionHelpers.setField(fixture.renderer, "vsyncPresentationDeadlineNs", 11_330_000L);
-            // An ARR screen with VRR off still plans refresh slots; it sends no phase reports,
-            // which would need the native bridge here.
+            // An ARR screen with VRR off pins a fixed refresh and plans refresh slots (nightjar#382).
             ReflectionHelpers.setField(fixture.renderer, "outputHasArrSupport", true);
             fixture.state.outputs = new int[] {20, 21};
             fixture.state.anchorVsyncOnFirstOutput = true;
@@ -291,16 +291,24 @@ public class MediaCodecBalancedQueueTest {
             fixture.renderer.doFrame(fixture.firstVsync + 3 * iv120);
             assertEquals(Arrays.asList(10, 11), fixture.state.rendered);
 
-            // Tick 4 (33.33 ms, 8.33 ms after tick 3): frame 12 is already queued, but must wait
-            // a full 16.67 ms stream period instead of firing 8.33 ms after tick 3 (double-judder).
+            // A 25 ms gap followed by an 8.33 ms gap is a second visible judder.
+            // Frame 12 is already queued at tick 4 but its new turn is tick 5.
             fixture.seed(12);
             fixture.renderer.doFrame(fixture.firstVsync + 4 * iv120);
-            assertEquals("tick 4 must not fire 8.33 ms after late tick 3",
-                    Arrays.asList(10, 11), fixture.state.rendered);
+            assertEquals(Arrays.asList(10, 11), fixture.state.rendered);
+            assertEquals(Collections.singletonList(12), fixture.queue.toList());
 
-            // Tick 5 (41.67 ms, 16.67 ms after tick 3): frame 12 renders cleanly.
             fixture.renderer.doFrame(fixture.firstVsync + 5 * iv120);
             assertEquals(Arrays.asList(10, 11, 12), fixture.state.rendered);
+            assertTrue(fixture.queue.isEmpty());
+
+            // A few microseconds of jitter on the next callbacks must keep the new grid.
+            fixture.seed(13);
+            fixture.renderer.doFrame(fixture.firstVsync + 6 * iv120 + 5_000);
+            assertEquals(Collections.singletonList(13), fixture.queue.toList());
+            fixture.renderer.doFrame(fixture.firstVsync + 7 * iv120 - 5_000);
+            assertEquals(Arrays.asList(10, 11, 12, 13), fixture.state.rendered);
+            assertTrue(fixture.state.dropped.isEmpty());
         }
     }
 
@@ -366,7 +374,7 @@ public class MediaCodecBalancedQueueTest {
         }
 
         void seed(int index) {
-            long now = System.nanoTime();
+            long now = renderer.nowNs();
             state.stats.onDecoderInput(index, index, now, now, now, (char) 0);
             state.stats.onDecoderOutput(index, index, now);
             queue.add(index);

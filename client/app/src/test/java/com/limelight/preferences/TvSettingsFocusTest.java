@@ -113,9 +113,9 @@ public class TvSettingsFocusTest {
         StreamSettings screen = open();
         ListView list = sections(screen);
         assertTrue("the rail has the first focus", list.hasFocus());
-        // The rail opens on Recommended (simple) at the top of the list across all form factors; Down goes through the rows in order.
+        // The rail opens on Essentials at the top of the list across all form factors; Down goes through the rows in order.
         int start = list.getSelectedItemPosition();
-        assertEquals("simple", keyAt(list, start));
+        assertEquals("essentials", keyAt(list, start));
         assertEquals(0, list.getFirstVisiblePosition());
         assertEquals(list.getListPaddingTop(), list.getChildAt(0).getTop());
         List<String> visited = new ArrayList<>();
@@ -128,7 +128,7 @@ public class TvSettingsFocusTest {
             visited.add(keyAt(list, list.getSelectedItemPosition()));
         }
         // Debug only on request (Show debug settings).
-        assertEquals(Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "stream_profiles", "video", "display",
+        assertEquals(Arrays.asList("essentials", "simple", "controller", "input", "audio", "app", "more_sections", "stream_presets", "stream_profiles", "video", "display",
                 "streaming", "advanced"), visited);
         for (int i = list.getCount() - 2; i >= 0; i--) {
             press(screen, KeyEvent.KEYCODE_DPAD_UP);
@@ -149,8 +149,8 @@ public class TvSettingsFocusTest {
         StreamSettings.rememberRail(RuntimeEnvironment.getApplication(), false);
         StreamSettings screen = open();
         ListView list = sections(screen);
-        assertEquals(6, list.getCount());
-        assertEquals("simple", keyAt(list, list.getSelectedItemPosition()));
+        assertEquals(7, list.getCount());
+        assertEquals("essentials", keyAt(list, list.getSelectedItemPosition()));
         goToRow(screen, "app");
         press(screen, KeyEvent.KEYCODE_DPAD_DOWN);
         assertEquals(StreamSettings.RAIL_MORE_KEY, keyAt(list, list.getSelectedItemPosition()));
@@ -161,7 +161,7 @@ public class TvSettingsFocusTest {
 
         press(screen, KeyEvent.KEYCODE_DPAD_CENTER);
         // The presets, Profiles and four sections; Debug only on request.
-        assertEquals(12, list.getCount());
+        assertEquals(13, list.getCount());
         assertTrue("focus stays in the rail", list.hasFocus());
         assertEquals("and on the row that was pressed", StreamSettings.RAIL_MORE_KEY, keyAt(list, list.getSelectedItemPosition()));
         press(screen, KeyEvent.KEYCODE_DPAD_DOWN);
@@ -169,7 +169,7 @@ public class TvSettingsFocusTest {
         assertTrue(list.hasFocus());
     }
 
-    /** Folding while a section behind the fold is shown: the pane goes back to Recommended, and focus stays on More settings. */
+    /** Folding while a section behind the fold is shown: the pane goes back to Essentials, and focus stays on More settings. */
     @Test
     public void foldingWhileVideoShowsReturnsToControlsWithFocusOnMoreSettings() {
         StreamSettings.rememberRail(RuntimeEnvironment.getApplication(), false);
@@ -190,11 +190,11 @@ public class TvSettingsFocusTest {
         press(screen, KeyEvent.KEYCODE_DPAD_CENTER);
         ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
         settle(screen);
-        assertEquals(6, list.getCount());
-        assertEquals("simple", shownSection(screen));
+        assertEquals(7, list.getCount());
+        assertEquals("essentials", shownSection(screen));
         assertTrue("focus stays in the rail", list.hasFocus());
         assertEquals(StreamSettings.RAIL_MORE_KEY, keyAt(list, list.getSelectedItemPosition()));
-        assertEquals("the pill is on the section shown", "simple", keyAt(list, list.getCheckedItemPosition()));
+        assertEquals("the pill is on the section shown", "essentials", keyAt(list, list.getCheckedItemPosition()));
     }
 
     /** TV run on a TCL C6K: after a few presses a row sat half under the subtitle. No rail row is ever cut at the top. */
@@ -245,7 +245,7 @@ public class TvSettingsFocusTest {
     public void searchResultsMarkNoRailRowAndLeftReturnsToTheRail() {
         StreamSettings screen = open();
         ListView list = sections(screen);
-        assertEquals("simple", keyAt(list, list.getCheckedItemPosition()));
+        assertEquals("essentials", keyAt(list, list.getCheckedItemPosition()));
         openSearchFromTheCapsule(screen);
         androidx.appcompat.widget.SearchView field = screen.findViewById(R.id.settings_search);
         assertEquals(View.VISIBLE, field.getVisibility());
@@ -267,7 +267,7 @@ public class TvSettingsFocusTest {
     private static void openSearchFromTheCapsule(StreamSettings screen) {
         View search = screen.findViewById(R.id.settings_search_button);
         StringBuilder walk = new StringBuilder();
-        for (int i = 0; i < 12 && !search.hasFocus(); i++) {
+        for (int i = 0; i < sections(screen).getCount() + 5 && !search.hasFocus(); i++) {
             ViewGroup tabs = screen.findViewById(R.id.shell_bar);
             press(screen, tabs.hasFocus() ? KeyEvent.KEYCODE_DPAD_RIGHT : KeyEvent.KEYCODE_DPAD_UP);
             View focus = screen.getWindow().getDecorView().findFocus();
@@ -282,7 +282,7 @@ public class TvSettingsFocusTest {
     public void onASectionTheRingAndTheShownSectionAreTheSameRow() {
         StreamSettings screen = open();
         ListView list = sections(screen);
-        // Display: past Presets, and not the section a TV opens on (Recommended).
+        // Display: past Presets, and not the section a TV opens on (Essentials).
         goToRow(screen, "display");
         String selected = keyAt(list, list.getSelectedItemPosition());
         assertEquals("display", selected);
@@ -306,7 +306,7 @@ public class TvSettingsFocusTest {
         StreamSettings screen = open();
         ListView list = sections(screen);
         View bar = screen.findViewById(R.id.settings_rail_bar);
-        int opened = StreamSettings.RootFragment.positionOf(list, "simple");
+        int opened = StreamSettings.RootFragment.positionOf(list, "essentials");
         assertEquals("the section it opens on is marked", opened, list.getCheckedItemPosition());
         // Video, the section beside Profiles: the way up to Presets passes no other section, whose preview would load.
         goToRow(screen, "video");
@@ -342,17 +342,24 @@ public class TvSettingsFocusTest {
     @Test
     public void reachingARowWithoutAPageDropsThePreviewOnItsWay() {
         StreamSettings screen = open();
-        android.app.Fragment pane = screen.getFragmentManager().findFragmentById(R.id.stream_settings);
+        StreamSettings.SettingsFragment pane =
+                (StreamSettings.SettingsFragment) screen.getFragmentManager().findFragmentById(R.id.stream_settings);
+        android.preference.PreferenceScreen initialScreen = pane.getPreferenceScreen();
+        assertEquals("essentials", shownSection(screen));
         screen.sectionRowSelected("video");
         screen.sectionRowSelected("stream_profiles");
         ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
         settle(screen);
         assertSame(pane, screen.getFragmentManager().findFragmentById(R.id.stream_settings));
+        assertEquals("essentials", shownSection(screen));
+        assertSame(initialScreen, pane.getPreferenceScreen());
         // Without the row in between, the same preview does load: the pause above is long enough to tell.
         screen.sectionRowSelected("video");
         ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);
         settle(screen);
-        assertNotSame(pane, screen.getFragmentManager().findFragmentById(R.id.stream_settings));
+        assertSame(pane, screen.getFragmentManager().findFragmentById(R.id.stream_settings));
+        assertEquals("video", shownSection(screen));
+        assertNotSame(initialScreen, pane.getPreferenceScreen());
     }
 
     /** The window gave first focus to the tab row's scroller, which shows no ring: a real TV opened with no row marked. */
@@ -371,6 +378,7 @@ public class TvSettingsFocusTest {
         ListView list = sections(screen);
         int presets = StreamSettings.RootFragment.positionOf(list, "stream_presets");
         int video = StreamSettings.RootFragment.positionOf(list, "video");
+        goToRow(screen, "video");
         View presetRow = list.getChildAt(presets - list.getFirstVisiblePosition());
         View videoRow = list.getChildAt(video - list.getFirstVisiblePosition());
         assertNotNull(presetRow);
@@ -389,8 +397,10 @@ public class TvSettingsFocusTest {
         AlertDialog chooser = (AlertDialog) ShadowDialog.getLatestDialog();
         assertNotNull("Select on Presets opens the preset list", chooser);
         assertTrue(chooser.isShowing());
-        assertEquals(screen.getResources().getStringArray(R.array.stream_preset_names).length,
-                chooser.getListView().getCount());
+        int allPresets = screen.getResources().getStringArray(R.array.stream_preset_names).length;
+        int expectedPresets = com.limelight.binding.video.DisplayFrameRatePolicy.vrrOffered(screen)
+                ? allPresets : allPresets - 1;
+        assertEquals(expectedPresets, chooser.getListView().getCount());
         chooser.dismiss();
     }
 
@@ -477,7 +487,7 @@ public class TvSettingsFocusTest {
     @Test
     public void focusIsFillAndRingInBothPanesAndTheShownSectionIsNotFilled() {
         StreamSettings screen = open();
-        // Presets is no section: the pane keeps showing Input, the section a TV opens on.
+        // Presets opens a dialog and leaves the current pane in place.
         goToRow(screen, "stream_presets");
         ListView list = sections(screen);
         float density = screen.getResources().getDisplayMetrics().density;
@@ -499,7 +509,7 @@ public class TvSettingsFocusTest {
         int input = StreamSettings.RootFragment.positionOf(list, "input");
         assertEquals(input, list.getCheckedItemPosition());
         View shown = list.getChildAt(input - list.getFirstVisiblePosition());
-        View other = list.getChildAt(StreamSettings.RootFragment.positionOf(list, "video") - list.getFirstVisiblePosition());
+        View other = list.getChildAt(StreamSettings.RootFragment.positionOf(list, "audio") - list.getFirstVisiblePosition());
         assertTrue(shown.isActivated());
         android.graphics.Bitmap pill = render(shown.getBackground(), screen, shown.getDrawableState(), null);
         assertEquals("no fill on the shown section", 0, android.graphics.Color.alpha(pill.getPixel(pill.getWidth() / 2, pill.getHeight() / 2)));
@@ -539,7 +549,9 @@ public class TvSettingsFocusTest {
         // Every section, Debug included: it is listed on request.
         PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication()).edit().putBoolean(SettingRules.SHOW_DEBUG, true).commit();
         StreamSettings screen = open();
-        for (String section : StreamSettings.SECTIONS.keySet()) {
+        List<String> sections = new ArrayList<>(StreamSettings.SECTIONS.keySet());
+        sections.add(0, "essentials");
+        for (String section : sections) {
             goToRow(screen, section);
             // The pane follows the selected row after its pause.
             ShadowLooper.idleMainLooper(1, TimeUnit.SECONDS);

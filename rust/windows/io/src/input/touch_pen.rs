@@ -99,6 +99,8 @@ fn touch_start(
         ..Default::default()
     }))
 }
+const MAX_TOUCH_CONTACTS: usize = 32;
+
 /// Keep only frames Windows accepted. In particular a failed move must not
 /// change the position used by the next up, and a refused hover owns no slot.
 fn submit_touch(
@@ -108,13 +110,17 @@ fn submit_touch(
     event: u8,
     send: impl FnOnce(&[POINTER_TYPE_INFO]) -> Result<()>,
 ) -> Result<()> {
-    let mut contacts: Vec<_> = touches
-        .iter()
-        .filter(|(other, _)| **other != id)
-        .map(|(_, touch)| touch_info(*touch))
-        .collect();
-    contacts.push(touch_info(frame));
-    send(&contacts)?;
+    let mut contacts = [POINTER_TYPE_INFO::default(); MAX_TOUCH_CONTACTS];
+    let mut count = 0usize;
+    for (_, touch) in touches.iter().filter(|(other, _)| **other != id) {
+        if count < MAX_TOUCH_CONTACTS - 1 {
+            contacts[count] = touch_info(*touch);
+            count += 1;
+        }
+    }
+    contacts[count] = touch_info(frame);
+    count += 1;
+    send(&contacts[..count])?;
     if matches!(event, 2 | 4 | 6) {
         touches.remove(&id);
     } else {
@@ -134,14 +140,18 @@ fn submit_touch_moves(
     moves: BTreeMap<u32, POINTER_TOUCH_INFO>,
     send: impl FnOnce(&[POINTER_TYPE_INFO]) -> Result<()>,
 ) -> Result<()> {
-    let contacts: Vec<_> = touches
-        .iter()
-        .map(|(id, touch)| touch_info(*moves.get(id).unwrap_or(touch)))
-        .collect();
-    if contacts.is_empty() {
+    let mut contacts = [POINTER_TYPE_INFO::default(); MAX_TOUCH_CONTACTS];
+    let mut count = 0usize;
+    for (id, touch) in touches.iter() {
+        if count < MAX_TOUCH_CONTACTS {
+            contacts[count] = touch_info(*moves.get(id).unwrap_or(touch));
+            count += 1;
+        }
+    }
+    if count == 0 {
         return Ok(());
     }
-    send(&contacts)?;
+    send(&contacts[..count])?;
     for (id, mut frame) in moves {
         if let Some(touch) = touches.get_mut(&id) {
             frame.pointerInfo.pointerFlags &=
@@ -184,12 +194,13 @@ impl Injector {
         let rect = self.display()?;
         // Synthetic pointers and their contact areas are relative to the
         // virtual screen's top-left, while display rectangles use the primary.
-        // SAFETY: These metrics take no pointers and return the virtual screen origin.
-        let origin = unsafe {
-            POINT {
-                x: GetSystemMetrics(SM_XVIRTUALSCREEN),
-                y: GetSystemMetrics(SM_YVIRTUALSCREEN),
-            }
+        // Reuse the cached virtual screen (invalidated on `refresh()` / `found()`).
+        let screen = *self
+            .virtual_screen
+            .get_or_insert_with(display_rect::virtual_screen);
+        let origin = POINT {
+            x: screen.left,
+            y: screen.top,
         };
         Some(pointer_rect(rect, origin))
     }
@@ -202,18 +213,18 @@ impl Injector {
     }
     pub(super) fn inject_touches(&self) -> Result<()> {
         if let Some(device) = self.touch_device {
-            let contacts: Vec<_> = self
-                .touches
-                .values()
-                .map(|touch| POINTER_TYPE_INFO {
-                    r#type: PT_TOUCH,
-                    Anonymous: POINTER_TYPE_INFO_0 { touchInfo: *touch },
-                })
-                .collect();
-            if !contacts.is_empty() {
+            let mut contacts = [POINTER_TYPE_INFO::default(); MAX_TOUCH_CONTACTS];
+            let mut count = 0usize;
+            for touch in self.touches.values() {
+                if count < MAX_TOUCH_CONTACTS {
+                    contacts[count] = touch_info(*touch);
+                    count += 1;
+                }
+            }
+            if count > 0 {
                 // SAFETY: The live touch device owns these contacts, whose union fields and pointer types are initialized as touch input.
                 unsafe {
-                    (self.inject_touch)(device, &contacts)?;
+                    (self.inject_touch)(device, &contacts[..count])?;
                 }
             }
         }
@@ -415,7 +426,25 @@ impl Injector {
                 }],
             )
         };
-        self.pen = pen_after_with_prior(was_active, frame, event, result.is_err());
+        match &result {
+            Ok(()) => {
+                self.pen = pen_after_with_prior(was_active, frame, event, false);
+            }
+            Err(_) => {
+                if matches!(event, 2 | 4 | 6 | 7) {
+                    // A failed lift/cancel can leave `pointerId = 1` stuck down on
+                    // Windows: retire the synthetic pen device just like `cancel_pen`.
+                    self.pen.pointerInfo.pointerFlags = POINTER_FLAG_NONE;
+                    self.pen_device = None;
+                    // SAFETY: The injector owns the detached device exactly once.
+                    unsafe { DestroySyntheticPointerDevice(device) };
+                } else if !was_active {
+                    self.pen.pointerInfo.pointerFlags = POINTER_FLAG_NONE;
+                }
+                // For a refused move/hover/button while already active, preserve the
+                // prior accepted `self.pen` state rather than adopting the refused frame.
+            }
+        }
         self.pen_refreshed = std::time::Instant::now();
         result
     }
@@ -477,7 +506,10 @@ fn pen_frame(
     tilt: u8,
     roll: u16,
 ) -> Option<POINTER_PEN_INFO> {
-    if event == 5 && pen.pointerInfo.pointerFlags == POINTER_FLAG_NONE {
+    if pen.pointerInfo.pointerFlags == POINTER_FLAG_NONE && !matches!(event, 0 | 1) {
+        return None;
+    }
+    if event == 3 && pen.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT == POINTER_FLAG_NONE {
         return None;
     }
     pen.pointerInfo.pointerType = PT_PEN;
@@ -520,9 +552,15 @@ fn pen_frame(
         if tilt != u8::MAX && rotation != u16::MAX {
             let angle = f32::from(rotation).to_radians();
             let tilt = f32::from(tilt.min(90)).to_radians();
+            // `90.0_f32.to_radians().cos()` rounds slightly negative (`-4.37e-8`),
+            // which would send `atan2` into quadrants II/III (`±135..±180`, rejected
+            // by Windows `InjectSyntheticPointerInput` outside `[-90, 90]`).
+            let cos_tilt = tilt.cos().max(0.0);
             pen.penMask |= PEN_MASK_TILT_X | PEN_MASK_TILT_Y;
-            pen.tiltX = ((-angle).sin() * tilt.sin()).atan2(tilt.cos()).to_degrees() as i32;
-            pen.tiltY = ((-angle).cos() * tilt.sin()).atan2(tilt.cos()).to_degrees() as i32;
+            pen.tiltX =
+                (((-angle).sin() * tilt.sin()).atan2(cos_tilt).to_degrees() as i32).clamp(-90, 90);
+            pen.tiltY =
+                (((-angle).cos() * tilt.sin()).atan2(cos_tilt).to_degrees() as i32).clamp(-90, 90);
         }
     }
     Some(pen)

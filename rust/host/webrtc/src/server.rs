@@ -7,7 +7,10 @@
 //!
 //! The WebSocket is plain `ws://`. Authentication keeps other devices on the
 //! network from using or interrupting a stream; it hides nothing. Peers
-//! outside the local network are closed before the first message.
+//! outside the local network are closed before the first message. Pairing on
+//! a plain connection is refused unless the client sent an ephemeral public
+//! key to seal the new device's secret to; without one it still works over
+//! HTTPS, or from this PC over loopback.
 
 #[cfg(test)]
 use super::clients::Registered;
@@ -57,7 +60,7 @@ use connection::send_within;
 #[cfg(test)]
 use connection::{Authenticated, Connection, client_line_is_loud};
 #[cfg(test)]
-use pairing::{Pairing, name_problem};
+use pairing::{Outcome, Pairing, name_problem};
 
 /// The console warning code for a server that could not start.
 pub const WARNING: &str = "webrtc_server";

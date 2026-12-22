@@ -1,5 +1,6 @@
 """Merges of files that conflict for no reason: string tables (union) and generated docs (driver)."""
 import contextlib, io, json, os, pathlib, re, shutil, subprocess, sys, tempfile, unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import generated_docs  # noqa: E402
@@ -17,7 +18,9 @@ class Repo:
         self.git('config', 'core.autocrlf', 'false')
 
     def git(self, *args, check=True):
-        out = subprocess.run(['git', '-C', str(self.path), *args], capture_output=True, text=True, encoding='utf-8')
+        # Git for Windows can mix UTF-8 output with localized system errors.
+        out = subprocess.run(['git', '-C', str(self.path), *args], capture_output=True,
+                             text=True, encoding='utf-8', errors='backslashreplace')
         if check and out.returncode:
             raise AssertionError(f'git {" ".join(args)}: {out.stdout}{out.stderr}')
         return out
@@ -155,6 +158,18 @@ class GeneratedDocs(unittest.TestCase):
         out = self.two(dict(intro='ours', a='2', b='1', outro='base'), dict(intro='theirs', a='3', b='1', outro='base'))
         self.assertNotEqual(out.returncode, 0)
         self.assertIn('<<<<<<<', self.repo.read(self.doc))
+
+    def test_failed_resolution_never_replaces_our_file_with_partial_output(self):
+        ours = self.repo.path / self.doc
+        before = ours.read_bytes()
+        conflict = GENERATED.format(intro='base', a='2', b='1', outro='base').replace(
+            '| A | 2 |', '<<<<<<< ours\n| A | 2 |\n=======\n| A | 3 |\n>>>>>>> theirs')
+        results = [subprocess.CompletedProcess([], 1, conflict.encode()),
+                   subprocess.CompletedProcess([], 255, b'partial')]
+        with mock.patch.object(subprocess, 'run', side_effect=results) as run:
+            self.assertEqual(generated_docs.merge('base', ours, 'theirs', self.doc), 1)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(ours.read_bytes(), before)
 
     def test_a_worktree_without_the_tool_gets_gits_own_conflict(self):
         (self.repo.path / 'tools/generated_docs.py').unlink()

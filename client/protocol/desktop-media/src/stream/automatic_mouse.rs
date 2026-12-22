@@ -63,6 +63,18 @@ impl Streaming {
             (SDL_GetWindowPixelDensity(window), area, size)
         };
         let picture = self.picture_size(area);
+        #[cfg(target_os = "ios")]
+        let rect = self
+            .mobile
+            .last_video_rect
+            .map(|(rect, _)| rect)
+            .unwrap_or_else(|| {
+                // SAFETY: the live stream window, on the main thread.
+                let safe = unsafe { self.mobile.safe_insets_for(window) };
+                self.mobile
+                    .video_rect(picture, area, density.clamp(1.0, 4.0), safe, &self.settings)
+            });
+        #[cfg(not(target_os = "ios"))]
         let rect = viewport(
             picture,
             area,
@@ -71,6 +83,8 @@ impl Streaming {
         );
         PointerMap {
             rect: (rect.x, rect.y, rect.w, rect.h),
+            #[cfg(any(target_os = "ios", test))]
+            flipped: cfg!(target_os = "ios") && self.settings.flip_screen,
             density: density.max(0.01),
             window: (size.0 as f32, size.1 as f32),
             picture: (
@@ -141,13 +155,25 @@ impl Streaming {
             auto.policy.set_picture(map.picture);
         }
         let tolerance = echo_tolerance(map.picture, map.stream_pixels_per_unit());
+        let follow_tolerance =
+            nightjar_policy::cursor_mode::controller_follow_tolerance(map.picture);
+        let controller_mouse = self.controller_mouse_active;
         let mut follow = None;
         let mut redraw = false;
         for state in std::mem::take(&mut auto.pending) {
-            if let Some(target) =
+            let target = if controller_mouse {
+                auto.policy.on_controller_mouse_state(
+                    now,
+                    mouse_mode::host_state(&state),
+                    local,
+                    tolerance,
+                    follow_tolerance,
+                )
+            } else {
                 auto.policy
                     .on_state(now, mouse_mode::host_state(&state), local, tolerance)
-            {
+            };
+            if let Some(target) = target {
                 // The pointer goes there: a later state of this pass is read against it.
                 follow = Some(target);
                 local = Some(target);
@@ -348,14 +374,15 @@ impl Streaming {
         {
             // SAFETY: a live window.
             let renderer = unsafe { SDL_GetRenderer(window) };
-            (!renderer.is_null()).then(|| {
-                self.pointer_map(window, renderer).effective_confinement(
-                    active_absolute,
-                    auto_clip,
-                    self.settings.pointer_region_lock,
-                )
-            })
-            .flatten()
+            (!renderer.is_null())
+                .then(|| {
+                    self.pointer_map(window, renderer).effective_confinement(
+                        active_absolute,
+                        auto_clip,
+                        self.settings.pointer_region_lock,
+                    )
+                })
+                .flatten()
         } else {
             None
         };

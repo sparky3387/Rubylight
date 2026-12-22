@@ -221,6 +221,102 @@ fn room_is_made_by_deleting_the_oldest_replays_never_recordings() {
 }
 
 #[test]
+fn room_making_counts_in_flight_bytes_that_have_no_file_yet() {
+    let scratch = Scratch::new("room-inflight");
+    let dir = &scratch.0;
+    save(
+        dir,
+        &clip("20260101-100000-replay-0001", 1, ClipKind::Replay),
+        400,
+    );
+    save(
+        dir,
+        &clip("20260101-100000-manual-0002", 2, ClipKind::Manual),
+        400,
+    );
+    let store = DvrStore::default();
+    // Listed clips alone (800) + incoming (100) would fit the 1000 limit and evict nothing;
+    // a recording being written beside it holds another 400 that no listing can see.
+    let in_flight = [StoredClip {
+        id: "20260101-100000-manual-0009".into(),
+        bytes: 400,
+        created_unix_ms: 0,
+        kind: quota::ClipKind::Manual,
+        open: true,
+    }];
+    let evicted = store
+        .make_room_with_in_flight(dir, 100, 100, 1_000, &[], &in_flight)
+        .unwrap();
+    assert_eq!(evicted, ["20260101-100000-replay-0001"]);
+    assert!(video_path(dir, "20260101-100000-manual-0002").exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn room_making_rechecks_after_eviction_instead_of_trusting_the_plan() {
+    let scratch = Scratch::new("room-recheck");
+    let dir = &scratch.0;
+    save(
+        dir,
+        &clip("20260101-100000-replay-0001", 1, ClipKind::Replay),
+        400,
+    );
+    save(
+        dir,
+        &clip("20260101-100000-replay-0002", 2, ClipKind::Replay),
+        400,
+    );
+    save(
+        dir,
+        &clip("20260101-100000-manual-0003", 3, ClipKind::Manual),
+        400,
+    );
+    // The oldest replay cannot be deleted (held open with no sharing, so its delete fails):
+    // a read-only attribute does not reliably block deletion, so it cannot stand in for an
+    // undeletable clip. The plan counts its bytes freed, the re-list after evicting must
+    // not — 400 manual + 400 stuck + 300 incoming exceeds 1000.
+    use std::os::windows::fs::OpenOptionsExt;
+    let stuck = video_path(dir, "20260101-100000-replay-0001");
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&stuck)
+        .unwrap();
+    let store = DvrStore::default();
+    let result = store.make_room(dir, 300, 300, 1_000, &[]);
+    drop(held);
+    assert_eq!(result, Err(quota::Refusal::QuotaExceeded));
+    assert!(stuck.exists());
+}
+
+#[test]
+fn recovery_sweeps_orphan_videos_and_sidecars_and_counts_the_bytes() {
+    let scratch = Scratch::new("recover-sweep");
+    let dir = &scratch.0;
+    // A video no sidecar names, and a sidecar whose video is gone.
+    let orphan_video = "20260101-100000-replay-0007";
+    std::fs::write(video_path(dir, orphan_video), vec![7u8; 12]).unwrap();
+    let orphan_sidecar = "20260101-100000-replay-0008";
+    write_sidecar(dir, &clip(orphan_sidecar, 8, ClipKind::Replay)).unwrap();
+    let sidecar_bytes = std::fs::metadata(super::sidecar_path(dir, orphan_sidecar))
+        .unwrap()
+        .len();
+    // A paired clip stays.
+    save(
+        dir,
+        &clip("20260101-100000-manual-0009", 9, ClipKind::Manual),
+        5,
+    );
+    let cutoff = SystemTime::now() + Duration::from_secs(5);
+    let done = recover_before(dir, cutoff);
+    assert_eq!(done.swept, 2, "{done:?}");
+    assert_eq!(done.swept_bytes, 12 + sidecar_bytes);
+    assert!(!video_path(dir, orphan_video).exists());
+    assert!(!super::sidecar_path(dir, orphan_sidecar).exists());
+    assert!(video_path(dir, "20260101-100000-manual-0009").exists());
+}
+
+#[test]
 fn recovery_completes_renamed_sidecars_and_deletes_torn_files() {
     let scratch = Scratch::new("recover");
     let dir = &scratch.0;
@@ -265,8 +361,13 @@ fn recovery_leaves_files_a_running_stream_writes() {
     let id = "20260101-100000-manual-0001";
     std::fs::write(temp_path(dir, id), b"in progress").unwrap();
     write_draft(dir, &clip(id, 1, ClipKind::Manual)).unwrap();
+    // An active `.write-check-*` probe newer than `cutoff` must also be left alone so a
+    // concurrent `writable()` check is never disturbed by `recover_before`.
+    let fresh_probe = dir.join(".write-check-9999-0");
+    std::fs::write(&fresh_probe, b"").unwrap();
     let before = SystemTime::now() - Duration::from_secs(60);
     assert_eq!(recover_before(dir, before), Recovered::default());
+    assert!(fresh_probe.exists());
     assert!(temp_path(dir, id).exists());
     assert!(draft_path(dir, id).exists());
 }

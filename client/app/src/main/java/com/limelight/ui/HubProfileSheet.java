@@ -303,7 +303,13 @@ public final class HubProfileSheet {
         }
         if (bitrateKbps >= 500) {
             if (sb.length() > 0) sb.append(" · ");
-            sb.append(bitrateKbps / 1000).append(" Mbps");
+            if (bitrateKbps < 1000) {
+                sb.append(bitrateKbps).append(" kbps");
+            } else if (bitrateKbps % 1000 == 0) {
+                sb.append(bitrateKbps / 1000).append(" Mbps");
+            } else {
+                sb.append(String.format(Locale.getDefault(), "%.1f Mbps", bitrateKbps / 1000.0));
+            }
         }
         if (codec != null && !codec.isEmpty()) {
             if (sb.length() > 0) sb.append(" · ");

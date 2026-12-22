@@ -16,9 +16,9 @@ pub use datagram::{
     wait_readable_many, wait_readable_or_wake,
 };
 pub use interfaces::{
-    LanInterface, Link, default_gateways, host_name, hyper_v_adapter, lan_addresses,
-    lan_interfaces, local_mac, routed_link, routed_link_bps, routed_mtu, routed_same_link,
-    tcp_owner, unicast_addresses,
+    LanInterface, Link, advertise_addresses, default_gateways, host_name, hyper_v_adapter,
+    lan_addresses, lan_interfaces, local_mac, routed_link, routed_link_bps, routed_mtu,
+    routed_same_link, tcp_owner, unicast_addresses,
 };
 pub use qos::{QosFlow, warm_up_qos};
 pub use reply::ReplySocket;

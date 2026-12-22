@@ -4,6 +4,37 @@ Rubylight is GPL-3.0-only. Its administration console is a Svelte application se
 
 Clipboard images are decoded and encoded with the `png` crate 0.18 (MIT OR Apache-2.0, image-rs contributors, https://github.com/image-rs/image-png) and the DEFLATE crates it brings: `fdeflate` (MIT OR Apache-2.0), `miniz_oxide` (MIT OR Zlib OR Apache-2.0), `adler2` (0BSD OR MIT OR Apache-2.0) and `simd-adler32` (MIT). It was chosen over the `image` crate, which would add decoders the host never uses; it is pure Rust and fuzzed upstream, and `butterpollo-core`'s `clipboard_image` bounds every image's dimensions and pixel count before it allocates them.
 
+Nightjar desktop's native bitstream layer (`client/protocol/desktop-media/src/native_decode/`, Phases 1–2 of `docs/designs/30-native-desktop-decoders.md`) parses H.264, HEVC and AV1 parameter sets and headers through cros-codecs 0.0.6 (BSD-3-Clause, Copyright 2022 The ChromiumOS Authors, https://github.com/google/crosvm/tree/main/media/libcros_codecs), used with default features only so no VA-API/V4L2 backend code is linked. Its LICENSE ships with the crate; the recorded notice follows.
+
+```
+Copyright 2022 The ChromiumOS Authors
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software without
+   specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
 The negotiated HEVC intra-refresh policy follows Eftimin70's Xbox workaround and the verified finite-GOP/CTB-row configuration in [Nonary/vibeshine commit 5671498](https://github.com/Nonary/vibeshine/commit/5671498664f5a8f14e959d4ba05904f11c92525c). Rubylight's Rust implementation adds paired-setting verification and restores its previous policy when the driver rejects the workaround. Startup and recovery keyframe requests remain enabled. This adaptation remains under GPL-3.0-only.
 
 Per-app stream-menu commands (`rust/core/input-policy/src/menu_commands.rs`, the app key `menu-cmd`) follow [AlkaidLab/foundation-sunshine](https://github.com/AlkaidLab/foundation-sunshine)'s menu commands (`src/process.cpp`, `src/nvhttp/apps.cpp`, GPL-3.0, the Foundation Sunshine authors); the undo that runs when the app closes is Rubylight's. Settings backup and restore (`rust/core/session/src/settings_backup.rs`, `rust/host/stream/src/settings_backup.rs`, the tray's **Back up settings** and **Restore settings...**) follow its tray export, import and restore (v2025.1011.143611, pull request 248, GPL-3.0); the archive format, its checks and the staged restore are Rubylight's.
@@ -17,6 +48,8 @@ The `dscp_tagging` switch (`rust/core/media-policy/src/stream_policy.rs`, defaul
 HDR desktops streamed as SDR use ITU-R BT.2446-1 Method B: `method_b` and `limit_sdr_gamut` in `rust/windows/abi/src/shaders/color.hlsl`, with the CPU reference and test points in `rust/windows/graphics/src/color.rs`, are ported from `MethodBScRgbToSdr`, `LimitSdrGamut` and `test_hdr_encoding.cpp` of [AlkaidLab/foundation-sunshine PR #1387](https://github.com/AlkaidLab/foundation-sunshine/pull/1387), commit 9d761ba. GPL-3.0, Copyright (c) Foundation Sunshine authors.
 
 AMD Direct Capture (`capture = amd`, `rust/windows/graphics/src/capture/amd_direct.rs`) follows Foundation Sunshine's `src/platform/windows/display_amd.cpp` with the AFMF capture fixes of commits 02d41dc (#151) and 804ad30 (#175). GPL-3.0, Copyright (c) Foundation Sunshine authors. The vendored AMF header `DisplayCapture.h` is AMD's (MIT), from the same AMF release as the others in `rust/windows/abi/include/AMF`.
+
+NVENC variable bitrate and its bounds, fixed split counts and the frame budget guard in Rubylight follow the [Foundation Sunshine authors’ NVENC code](https://github.com/AlkaidLab/foundation-sunshine/tree/9a4542b42084c325a37f0565f40cf4bdc80f88e0/src/nvenc) (GPL-3.0). NVENC high refresh mode (`rust/core/media-policy/src/nvenc.rs`) adapts the HEVC and AV1 single-pass rule in [Foundation Sunshine’s `resolve_two_pass`](https://github.com/AlkaidLab/foundation-sunshine/blob/9a4542b42084c325a37f0565f40cf4bdc80f88e0/src/nvenc/frame_budget.cpp#L61-L69) (Foundation Sunshine authors, GPL-3.0). Rubylight gates the rule with `nvenc_high_refresh` and compares the negotiated rate in millihertz.
 
 The NVIDIA encoder's native YUV 4:4:4 path is ported from [LizardByte/Sunshine](https://github.com/LizardByte/Sunshine) commit `ec2676b60bb8220a1807fc761bc2157e5e6dba63` (GPL-3.0, LizardByte and the Sunshine contributors): the input formats, 8-bit AYUV through an `R8G8B8A8_UINT` view and 10-bit as three `R16_UINT` planes stacked in one texture and copied through CUDA (`src/nvenc/nvenc_utils.cpp`, `nvenc_d3d11_native.cpp`, `nvenc_d3d11_on_cuda.cpp`, `src/platform/windows/display_vram.cpp`; here `rust/core/media-policy/src/nvenc.rs` and `rust/windows/graphics/src/gpu_color.rs`), the conversion shaders' output layout (`include/convert_yuv444_ps_base.hlsl`, `convert_yuv444_planar_vs.hlsl`; here the `yuv444_*` entries of `rust/windows/abi/src/shaders/color.hlsl`) and the YUV 4:4:4 capability check (`validate_encoder_capabilities` in `src/nvenc/nvenc_base.cpp`; here `rust/windows/graphics/src/nvenc/config.rs`). It remains GPL-3.0 here.
 
@@ -93,6 +126,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## Intel Video Processing Library
+
+The Quick Sync bindings use [Intel's VPL headers](https://github.com/intel/libvpl) in `rust/windows/abi/include/vpl`, Copyright (c) 2020 Intel Corporation. See the [MIT license](../third-party/licenses/libvpl-LICENSE.txt). The Intel graphics runtime is supplied separately.
+
+## Annex
+
+The Windows child desktop in `rust/windows/io/src/workstation/desktop.rs`, shared with `rust/probes/src/workstation/connect.rs`, adapts Rubylight's earlier ActiveX viewer from [Annex](https://github.com/mattxslv/annex), Copyright (c) 2026 mattxslv, with [ocr1n's launcher rework](https://github.com/mattxslv/annex/pull/2). See the [MIT license](../third-party/licenses/annex-LICENSE.txt).
+
 ## mac-precision-touchpad
 
 The virtual precision touchpad (`PrecisionTouchpad` in `rust/core/input-policy/src/virtual_hid/touchpad.rs` and `PTP_CERTIFICATION_BLOB` in `rust/core/input-policy/src/virtual_hid/descriptors.rs`) follows the report layout and the certification feature report of imbushuo's [mac-precision-touchpad](https://github.com/imbushuo/mac-precision-touchpad) SPI driver (`AmtPtpDeviceSpiKm/Hid.h`), whose SPI part is under the MIT License (the project's USB drivers are GPL-2.0 and nothing is taken from them). The full text is in `third-party/licenses/mac-precision-touchpad-LICENSE.txt`.
@@ -126,11 +167,15 @@ The speaker PCM message `0x5602` and the 20-byte speaker binding (input packet `
 
 The desktop Settings screen predicts the display mode Windows' Fullscreen takes by SDL 3's `SDL_GetClosestFullscreenDisplayMode` (`src/video/SDL_video.c`, SDL 3.4.20, [libsdl-org/SDL](https://github.com/libsdl-org/SDL), zlib license, Copyright (C) 1997-2026 Sam Lantinga): `closest_fullscreen_mode` in `client/protocol/desktop-ui/src/ui/settings/choices.rs` follows its loop over the display's modes. The zlib notice is quoted with the port in that file and kept in `third-party/licenses/SDL-LICENSE.txt`.
 
+Nightjar Android's `DualSenseReport.java` (`client/app/src/main/java/com/limelight/binding/input/driver/DualSenseReport.java`, from SDL's `SDL_hidapi_ps5.c`) and `SwitchProReport.java` (`client/app/src/main/java/com/limelight/binding/input/driver/SwitchProReport.java`, from SDL's `SDL_hidapi_switch.c`) are likewise adapted from [SDL](https://github.com/libsdl-org/SDL) (zlib license, Copyright (C) 1997-2026 Sam Lantinga); their in-file notices keep the SDL terms, also kept in `third-party/licenses/SDL-LICENSE.txt`.
+
 ## Nightjar's connectivity test and stage names from moonlight-common-c
 
 Nightjar's client connectivity test (`client/protocol/client/src/connectivity.rs`) and its connection stage names and port flags (`client/app/src/main/java/com/limelight/nvstream/jni/PortFlags.java`) are ported from [moonlight-common-c](https://github.com/moonlight-stream/moonlight-common-c) (`LiTestClientConnectivity`, `LiGetStageName`, `LiGetPortFlagsFromStage`, `LiGetPortFlagsFromTerminationErrorCode`, `LiStringifyPortFlags`) and shown as in [Moonlight Android](https://github.com/moonlight-stream/moonlight-android), both GPL-3.0 by Cameron Gutman and contributors. The Android app no longer carries the C library; the licence is GPL-3.0, as Rubylight's own (`LICENSE`).
 
 ## Nightjar gyroscope mapping from jvanderv42's fork
+
+Nightjar's Apple TV controller filter (`client/protocol/desktop-media/src/gamepad.rs`) follows the extended-gamepad rule in [Moonlight iOS/tvOS](https://github.com/moonlight-stream/moonlight-ios/blob/master/Limelight/Input/ControllerSupport.m) by Cameron Gutman and contributors (GPL-3.0). Nightjar checks the SDL controller mapping for a shoulder button.
 
 Nightjar's per-controller gyroscope mapping (axis choice, inversion and sensitivity, the Flydigi Apex 4 and Vader 4 Pro preset) and its in-stream motion readings are ported from [jvanderv42's Nightjar fork](https://github.com/jvanderv42/nightjar) at commit d0e14cf25 (GPL-3.0): `client/app/src/main/java/com/limelight/binding/input/GyroAxisTransformer.java`, `GyroMappingPreferences.java`, `GyroDiagnosticOverlay.java` and `client/app/src/main/java/com/limelight/preferences/GyroProfileEditor.java`. The desktop client's gyroscope axes and sensitivity (`client/protocol/desktop-media/src/gamepad.rs`) follow the same design. It remains under GPL-3.0.
 
@@ -146,19 +191,25 @@ Nightjar's button hints follow the connected controller: Xbox letters, PlayStati
 
 Nightjar's decoder low-latency setup and vendor key tables (`client/app/src/main/java/com/limelight/binding/video/MediaCodecHelper.java` and `VendorLowLatencyKeys.java`) follow [Artemis](https://github.com/ClassicOldSong/moonlight-android) (GPL-3.0, ClassicOldSong and contributors; the MediaTek flags are alonsojr1980's commits `b84a9ec1` and `f836c8d6`) and [derflacco's fork of it](https://github.com/derflacco/moonlight-android) (GPL-3.0), whose "Artemide" releases are built from its branch `Artemide_Experimental_Async`: the MediaTek preset set by decoder name, the operating rate without the real-time priority, and the Tegra keys. The MediaTek key list of Nightjar's preset is that of the branch's first configure try at its commit `32e38f0e` (its `359f83c3` removed the four skip and drop keys; its `8dc03f3f` had put one preset at boost and clock level 1 in place of a stronger and a milder one; the `pq` key never existed on that branch), with boost and clock level 1, without the `ultra-low-latency` key (the fork keeps it behind a setting) and the real-time priority, and with Nightjar's own `low-latency.mode.value`. The license text is the repository's `LICENSE`. It remains under GPL-3.0. Nightjar's TV display compatibility dot (`client/app/src/main/java/com/limelight/ui/CompositorHeartbeat.java` and its test `CompositorHeartbeatTest.java`) is ported from the fork's `app/src/main/java/com/limelight/ui/CompositorHeartbeat.java` and its test, branch `Artemide_Experimental_Async`, commit `784b4eca`, under the same license.
 
-## Neural Rendering: ANR frame generation and the earlier AMDNR
+The base work and rest intervals for Balanced, Strong and Sustained and the battery temperature limits in `client/app/src/main/java/com/limelight/binding/video/DecoderCpuWarmup.java` follow [derflacco's CpuWarmUp.java](https://github.com/derflacco/moonlight-android/blob/bfdadbb88009c0369bc3bc66bd22ecbc63c9bbd0/app/src/main/java/com/limelight/perf/CpuWarmUp.java) (GPL-3.0). Nightjar keeps its own worker limits and foreground, thermal and Battery Saver checks.
 
-Neural Rendering's per-app frame generation switch (`rust/core/session/src/neural.rs`, `rust/host/stream/src/neural.rs`) installs [ANR](https://github.com/apex-compute/ANR) frame generation by apex-compute, release FG-V.B16, whose authors publish no license. Rubylight does not host, bundle, mirror or modify any of its files: at the user's request the host downloads the release's two archives from GitHub, checks them against the pinned SHA-256, GitHub's digests and the release's `SHA256SUMS.txt`, and copies the files unmodified into the game's folder. The full package carries OptiScaler (GPL-3.0) with its license texts, which are copied with it.
-
-Rubylight 3.0's Neural Rendering installed [AMDNR](https://github.com/3zwr1/AMD-NR---OptiScaler) by 3zwr1 (GPL-3.0, an OptiScaler fork) and its lmxxf runtime by Kien (MIT) the same way. ANR frame generation replaced it on 2026-11-14; only the removal of existing installs remains.
+The opt-in Fast V-Sync cooperative pacing loop (`client/app/src/main/java/com/limelight/binding/video/NanoPacer.java`), opt-in Immediate frame release (`releaseOutputBuffer(index, 0L)`), and opt-in MediaTek Boost keys (`media.low-latency.enable`, `vendor.low-latency.enable`, `ultra-low-latency`, `KEY_PRIORITY = 0`, and try 1 `vdec-lowlatency` in `MediaCodecLowLatencyOptions.java`) are adapted from `derflacco/moonlight-android` branch `Artemide_Experimental_Async` (`NanoPacer.java` commit `6796bc6c`, `MediaCodecHelper.java`/`MediaCodecDecoderRenderer.java` commit `bfdadbb8`, GPL-3.0).
 
 ## PyroWave patches from Punktfunk
 
 The PyroWave SDK patches `0002-payload-data-444-sizing` and `0003-decoder-reject-short-block` in `rust/codec-patches/pyrowave` are adapted from patches 0001 and 0008 of [Punktfunk](https://git.unom.io/unom/punktfunk) (MIT OR Apache-2.0), used here under the MIT License. They are compiled into the shipped `libpyrowave-shared-1.dll`.
 
+## Nightjar's Android PyroWave renderer from artemis-android-pyrowave
+
+Nightjar's Android PyroWave renderer is adapted from [joemossjr16/artemis-android-pyrowave](https://github.com/joemossjr16/artemis-android-pyrowave) at commit `387d3a5c` (GPL-3.0): `client/app/src/main/jni/pyrowave-renderer/pyrowave_device.cpp`, `pyrowave_hdr_timing.cpp`, `pyrowave_pipeline.cpp`, `pyrowave_present.cpp`, `pyrowave_probe.cpp`, `pyrowave_renderer.cpp` and `pyrowave_warp.cpp`, `pyrowave_renderer_internal.h` and `pyrowave_vulkan.h` in the same folder, and `PyroWaveDecoderRenderer.java` (`client/app/src/main/java/com/limelight/binding/video/PyroWaveDecoderRenderer.java`). The shipped notice is in `client/app/src/main/assets/pyrowave_notices.txt`.
+
+## Nightjar's Vulkan renderer from Moonlight-X
+
+Nightjar's Vulkan renderer for MediaCodec streams is adapted from [MoreOrLessSoftware/moonlight-android](https://github.com/MoreOrLessSoftware/moonlight-android) at commit `3e6665e7d192ac5e7f639f8f8172cda04701924e` (GPL-3.0): the renderer files in `client/app/src/main/jni/vulkan` (including `frame_pacer` and `present_scheduler`) and `VulkanRendererBridge.java` (`client/app/src/main/java/com/limelight/binding/video/VulkanRendererBridge.java`), as `client/app/src/main/jni/vulkan/SOURCE` records. The shipped notice is in `client/app/src/main/assets/pyrowave_notices.txt`.
+
 ## Rubylight virtual display driver
 
-`rust/drivers/rubylight-vdisplay` (the UMDF IddCx driver), `rust/drivers/rubylight-vdisplay-proto` (its host-driver protocol, used by the host), and the host's `idd-push` capture are based on punktfunk's `pf-vdisplay`, `wdk-iddcx`, `pf-umdf-util`, and `pf-driver-proto` by Enrico Bühler (unom), [punktfunk](https://git.unom.io/unom/punktfunk) (originally forked from 0.44.0 commit `c5ed113` on 2026-10-15) under MIT OR Apache-2.0 and kept under those licenses; the full texts are in `rust/drivers/rubylight-vdisplay/LICENSE-MIT` and `LICENSE-APACHE`. Rubylight keeps its own driver identity, control protocol, host-shared texture/fence ring, and opt-in hardware cursor separation. punktfunk's INF was itself adapted from [MolotovCherry/virtual-display-rs](https://github.com/MolotovCherry/virtual-display-rs) (MIT) and SudoVDA's control-device DACL. The driver workspace vendors [microsoft/windows-drivers-rs](https://github.com/microsoft/windows-drivers-rs) 0.5.1 (`wdk-build`, `wdk-sys`; Copyright (c) Microsoft Corporation, MIT OR Apache-2.0) with punktfunk's added IddCx bindings.
+`rust/drivers/rubylight-vdisplay` (the UMDF IddCx driver), `rust/drivers/rubylight-vdisplay-proto` (its host-driver protocol, used by the host), and the host's `idd-push` capture are based on punktfunk's `pf-vdisplay`, `wdk-iddcx`, `pf-umdf-util`, and `pf-driver-proto` by Enrico Bühler (unom), [punktfunk](https://git.unom.io/unom/punktfunk) (originally forked from 0.44.0 commit `c5ed113` on 2026-10-15) under MIT OR Apache-2.0 and kept under those licenses; the full texts are in `rust/drivers/rubylight-vdisplay/LICENSE-MIT` and `LICENSE-APACHE`. Rubylight keeps its own driver identity, control protocol, host-shared texture/fence ring, and opt-in hardware cursor separation. punktfunk's INF was itself adapted from [MolotovCherry/virtual-display-rs](https://github.com/MolotovCherry/virtual-display-rs) (MIT) and SudoVDA's control-device DACL. The driver workspace vendors [microsoft/windows-drivers-rs](https://github.com/microsoft/windows-drivers-rs) 0.5.1 (`wdk-build`, `wdk-sys`; Copyright (c) Microsoft Corporation, MIT OR Apache-2.0) with punktfunk's added IddCx bindings. Their license texts are kept per crate in `rust/drivers/rubylight-vdisplay/vendor/wdk-sys/LICENSE-MIT` and `LICENSE-APACHE` and in `rust/drivers/rubylight-vdisplay/vendor/wdk-build/LICENSE-MIT` and `LICENSE-APACHE`.
 
 MIT License
 
@@ -428,6 +479,10 @@ Citation: C. Armstrong, L. Thresh, D. Murphy and G. Kearney, "A Perceptual Evalu
    See the License for the specific language governing permissions and
    limitations under the License.
 ```
+
+## Bundled components
+
+These components ship with their license texts beside them: libadrenotools (BSD-2-Clause, Copyright (c) 2021 Billy Laws, https://github.com/bylaws/libadrenotools at `8fae8ce254dfc1344527e05301e43f37dea2df80`; text in `client/app/src/main/assets/pyrowave_notices.txt`), AMD FSR 1 (MIT, Copyright (c) 2021 Advanced Micro Devices, Inc.; text in `client/app/src/main/assets/NOTICE-FSR1.txt`), the Figtree font (SIL Open Font License 1.1, Copyright 2022 The Figtree Project Authors; text in `client/app/src/main/assets/Figtree-OFL.txt`), and dav1d (BSD-2-Clause), whose COPYING is copied into desktop packages as `licenses-dav1d/COPYING` by `client/protocol/desktop-media/ffmpeg-decode-only.sh` and `macos-deps.sh`.
 
 ## ViGEmClient
 

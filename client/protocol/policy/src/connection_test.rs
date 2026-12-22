@@ -51,7 +51,10 @@ pub fn speed_step(measures_speed: bool, paired: bool, latency_ms: Option<f64>) -
 pub enum Speed {
     /// Megabits a second received; `link_mbps` is the PC's own link where it reports one (0 for
     /// none), shown beside it.
-    Measured { mbps: f64, link_mbps: u32 },
+    Measured {
+        mbps: f64,
+        link_mbps: u32,
+    },
     NeedsPairing,
     NoAnswer,
     /// The PC answered that it has no speed test after all.
@@ -101,7 +104,10 @@ mod tests {
 
     #[test]
     fn the_plan_is_androids() {
-        assert_eq!((PROBES, PROBE_INTERVAL_MS, PROBE_TIMEOUT_MS), (10, 100, 2_000));
+        assert_eq!(
+            (PROBES, PROBE_INTERVAL_MS, PROBE_TIMEOUT_MS),
+            (10, 100, 2_000)
+        );
         assert_eq!(UNAVAILABLE, "–");
     }
 
@@ -136,13 +142,24 @@ mod tests {
 
     #[test]
     fn the_speed_line_follows_androids_order() {
-        assert_eq!(speed_step(false, false, None), SpeedStep::Skip, "no speed test, no second line");
+        assert_eq!(
+            speed_step(false, false, None),
+            SpeedStep::Skip,
+            "no speed test, no second line"
+        );
         assert_eq!(speed_step(false, true, Some(5.0)), SpeedStep::Skip);
-        assert_eq!(speed_step(true, false, Some(5.0)), SpeedStep::NeedsPairing, "pairing comes first");
+        assert_eq!(
+            speed_step(true, false, Some(5.0)),
+            SpeedStep::NeedsPairing,
+            "pairing comes first"
+        );
         assert_eq!(speed_step(true, false, None), SpeedStep::NeedsPairing);
         assert_eq!(speed_step(true, true, None), SpeedStep::NoAnswer);
         assert_eq!(speed_step(true, true, Some(5.0)), SpeedStep::Measure);
-        assert_eq!(Speed::of_step(SpeedStep::NeedsPairing), Some(Speed::NeedsPairing));
+        assert_eq!(
+            Speed::of_step(SpeedStep::NeedsPairing),
+            Some(Speed::NeedsPairing)
+        );
         assert_eq!(Speed::of_step(SpeedStep::NoAnswer), Some(Speed::NoAnswer));
         assert_eq!(Speed::of_step(SpeedStep::Skip), None);
         assert_eq!(Speed::of_step(SpeedStep::Measure), None);

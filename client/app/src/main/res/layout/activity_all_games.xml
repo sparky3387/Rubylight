@@ -88,7 +88,7 @@
                     android:clipChildren="false" android:clipToPadding="false">
                     <com.google.android.material.button.MaterialButton android:id="@+id/all_games_platform_trigger"
                         style="@style/Widget.Material3.Button.TextButton"
-                        android:layout_width="wrap_content" android:layout_height="40dp" android:minHeight="40dp"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content" android:minHeight="@dimen/touch_target"
                         android:insetTop="0dp" android:insetBottom="0dp" android:paddingStart="16dp" android:paddingEnd="12dp"
                         android:textAllCaps="false" android:maxLines="1" android:ellipsize="end"
                         android:textAppearance="@style/TextAppearance.Nightjar.Label"
@@ -96,7 +96,7 @@
                         android:text="@string/console_filter_all_platforms" />
                     <com.google.android.material.button.MaterialButton android:id="@+id/all_games_sort_trigger"
                         style="@style/Widget.Material3.Button.TextButton"
-                        android:layout_width="wrap_content" android:layout_height="40dp" android:minHeight="40dp"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content" android:minHeight="@dimen/touch_target"
                         android:layout_marginStart="8dp" android:insetTop="0dp" android:insetBottom="0dp"
                         android:paddingStart="15dp" android:paddingEnd="11dp" android:textAllCaps="false"
                         android:maxLines="1" android:ellipsize="end"
@@ -105,7 +105,7 @@
                         android:text="@string/home_view_sort" />
                     <com.google.android.material.button.MaterialButton android:id="@+id/all_games_genre_trigger"
                         style="@style/Widget.Material3.Button.TextButton"
-                        android:layout_width="wrap_content" android:layout_height="40dp" android:minHeight="40dp"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content" android:minHeight="@dimen/touch_target"
                         android:layout_marginStart="8dp" android:insetTop="0dp" android:insetBottom="0dp"
                         android:paddingStart="15dp" android:paddingEnd="11dp" android:textAllCaps="false"
                         android:maxLines="1" android:ellipsize="end" android:visibility="gone"
@@ -114,7 +114,7 @@
                         android:text="@string/game_info_genre" />
                     <com.google.android.material.button.MaterialButton android:id="@+id/all_games_length_trigger"
                         style="@style/Widget.Material3.Button.TextButton"
-                        android:layout_width="wrap_content" android:layout_height="40dp" android:minHeight="40dp"
+                        android:layout_width="wrap_content" android:layout_height="wrap_content" android:minHeight="@dimen/touch_target"
                         android:layout_marginStart="8dp" android:insetTop="0dp" android:insetBottom="0dp"
                         android:paddingStart="15dp" android:paddingEnd="11dp" android:textAllCaps="false"
                         android:maxLines="1" android:ellipsize="end" android:visibility="gone"
@@ -160,6 +160,7 @@
                 android:descendantFocusability="afterDescendants" />
             <TextView android:id="@+id/all_games_empty" android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:layout_gravity="center" android:gravity="center" android:padding="@dimen/space_xl"
+                android:accessibilityLiveRegion="polite"
                 android:text="@string/console_all_games_empty" android:visibility="gone"
                 android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurfaceVariant" />
         </com.limelight.console.GridFrame>

@@ -1,15 +1,16 @@
-//! The writer of the opt-in host-side timing record (`BUTTERPOLLO_TIMING_RECORD=<dir>`). Rows
-//! and the file text come from `butterpollo_media_policy::timing_record`; this is the file IO on a
-//! thread of its own, so the send path only does a non-blocking queue push. Unset, no thread
-//! and no file exist.
+//! The writer of the opt-in host-side timing record (`--timing-record <dir>` or
+//! `BUTTERPOLLO_TIMING_RECORD=<dir>`). Rows and the file text come from
+//! `butterpollo_media_policy::timing_record`; this is the file IO on a thread of its own, so the
+//! send path only does a non-blocking queue push. Unset, no thread and no file exist.
 use crate::state::Session;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail, ensure};
 use butterpollo_media_policy::timing_record::{self as record, Meta, Row, Sink};
 use std::{
+    fs::OpenOptions,
     io::{BufWriter, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
         mpsc::{Receiver, RecvTimeoutError},
     },
@@ -20,11 +21,127 @@ use std::{
 /// How long rows may wait in the file buffer when none follow.
 const FLUSH_AFTER: Duration = Duration::from_millis(250);
 
-/// The record directory the environment asks for, if any.
+/// Host CLI override (`--timing-record`) taking precedence over the process environment.
+static OVERRIDE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Sets the host-wide timing record directory override (`--timing-record`), taking precedence
+/// over `BUTTERPOLLO_TIMING_RECORD`. Non-empty paths only.
+pub fn set_directory(dir: PathBuf) {
+    if !dir.as_os_str().is_empty() {
+        let _ = OVERRIDE_DIR.set(dir);
+    }
+}
+
+/// The record directory asked for by the CLI override or environment, if any.
 pub fn directory() -> Option<PathBuf> {
-    std::env::var_os(record::ENV)
-        .filter(|dir| !dir.is_empty())
-        .map(PathBuf::from)
+    resolve_directory(OVERRIDE_DIR.get().cloned(), std::env::var_os(record::ENV))
+}
+
+fn resolve_directory(
+    override_dir: Option<PathBuf>,
+    env_dir: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    override_dir
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .or_else(|| env_dir.filter(|dir| !dir.is_empty()).map(PathBuf::from))
+}
+
+#[cfg(windows)]
+fn is_reparse(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+// Windows host code relies on reparse-point checks; this fallback lets cross-platform
+// unit tests exercise symlink rejection on Linux development hosts.
+#[cfg(not(windows))]
+fn is_reparse(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+/// Walks `dir` component-by-component, rejecting parent traversal and symlinks/reparse points so an
+/// elevated host process does not create files outside the intended directory.
+fn ensure_safe_dir(dir: &Path) -> Result<()> {
+    ensure!(
+        !dir.as_os_str().is_empty(),
+        "timing record directory is empty"
+    );
+    let mut cur = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(prefix) => cur.push(prefix.as_os_str()),
+            Component::RootDir => cur.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!(
+                    "refusing parent directory traversal in timing record path {}",
+                    dir.display()
+                );
+            }
+            Component::Normal(part) => {
+                cur.push(part);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        ensure!(
+                            !is_reparse(&meta),
+                            "refusing symlink or reparse point in timing record path {}",
+                            cur.display()
+                        );
+                        ensure!(
+                            meta.is_dir(),
+                            "timing record path component is not a directory: {}",
+                            cur.display()
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(create_err)
+                                if create_err.kind() == std::io::ErrorKind::AlreadyExists =>
+                            {
+                                let meta = std::fs::symlink_metadata(&cur).with_context(|| {
+                                    format!("inspecting timing record directory {}", cur.display())
+                                })?;
+                                ensure!(
+                                    !is_reparse(&meta) && meta.is_dir(),
+                                    "unsafe timing record directory {}",
+                                    cur.display()
+                                );
+                            }
+                            Err(create_err) => {
+                                return Err(create_err).with_context(|| {
+                                    format!(
+                                        "creating the timing record directory {}",
+                                        cur.display()
+                                    )
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("inspecting timing record directory {}", cur.display())
+                        });
+                    }
+                }
+            }
+        }
+    }
+    ensure!(
+        !cur.as_os_str().is_empty(),
+        "timing record directory has no traversable components: {}",
+        dir.display()
+    );
+    Ok(())
+}
+
+fn open_new_record_file(file_path: &Path) -> Result<std::fs::File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(file_path)
+        .with_context(|| format!("creating the timing record {}", file_path.display()))
 }
 
 /// `<dir>/host-<stream_id>.csv`, with anything but letters, digits, `-` and `_` in the id
@@ -46,11 +163,9 @@ pub fn path(dir: &Path, stream_id: &str) -> PathBuf {
 /// Creates the stream's file and starts its writer. The writer ends, writing the footer,
 /// once the returned sink and its clones are dropped.
 pub fn start(dir: &Path, stream_id: &str, meta: Meta) -> Result<Arc<Sink>> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("creating the timing record directory {}", dir.display()))?;
+    ensure_safe_dir(dir)?;
     let file_path = path(dir, stream_id);
-    let file = std::fs::File::create(&file_path)
-        .with_context(|| format!("creating the timing record {}", file_path.display()))?;
+    let file = open_new_record_file(&file_path)?;
     spawn(file, meta, record::QUEUE_ROWS, &file_path)
 }
 
@@ -146,10 +261,12 @@ mod tests {
         let us = |n: u64| epoch + Duration::from_micros(base + n);
         Stamps {
             presented: us(0),
+            detected: us(0),
             acquired: us(150),
             published: us(200),
             claimed: us(260),
             submitted: us(500),
+            ready: us(500),
             encoded: us(2_900),
             packetized: us(3_000),
             prepared: us(3_100),
@@ -328,5 +445,62 @@ mod tests {
             thread::sleep(Duration::from_millis(25));
         }
         panic!("the early exit left the writer without a footer");
+    }
+
+    #[test]
+    fn resolve_directory_prefers_cli_override_over_env() {
+        assert_eq!(
+            resolve_directory(
+                Some(PathBuf::from("from-cli")),
+                Some(std::ffi::OsString::from("from-env")),
+            ),
+            Some(PathBuf::from("from-cli"))
+        );
+        assert_eq!(
+            resolve_directory(
+                Some(PathBuf::new()),
+                Some(std::ffi::OsString::from("from-env"))
+            ),
+            Some(PathBuf::from("from-env"))
+        );
+        assert_eq!(
+            resolve_directory(None, Some(std::ffi::OsString::new())),
+            None
+        );
+    }
+
+    #[test]
+    fn start_rejects_parent_traversal_and_existing_files() {
+        assert!(start(Path::new("../escape"), "7", meta()).is_err());
+
+        let dir = std::env::temp_dir().join(format!("timing-record-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = path(&dir, "dup");
+        std::fs::write(&existing, "keep").unwrap();
+        assert!(start(&dir, "dup", meta()).is_err());
+        assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Unix-only test helper creating POSIX symlinks; Windows builds guard with reparse checks.
+    #[cfg(unix)]
+    #[test]
+    fn start_rejects_symlink_directories_and_targets() {
+        let base = std::env::temp_dir().join(format!("timing-record-{}", uuid::Uuid::new_v4()));
+        let real_dir = base.join("real");
+        let link_dir = base.join("link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+        assert!(start(&link_dir, "7", meta()).is_err());
+        assert!(!real_dir.join("host-7.csv").exists());
+
+        let safe_dir = base.join("safe");
+        let victim = base.join("victim.csv");
+        std::fs::create_dir_all(&safe_dir).unwrap();
+        std::os::unix::fs::symlink(&victim, path(&safe_dir, "8")).unwrap();
+        assert!(start(&safe_dir, "8", meta()).is_err());
+        assert!(!victim.exists());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

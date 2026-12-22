@@ -98,22 +98,50 @@ impl PictureOrder {
         Ok(self.rewrite_into(bytes, &mut output)?.then_some(output))
     }
 
+    /// Parses `bytes` and records the edits needed to widen its POC, without
+    /// assembling an output buffer. Returns `false` when nothing in the frame
+    /// changes (so no output buffer needs to be acquired); when `true`,
+    /// [`apply_planned_into`](Self::apply_planned_into) writes the rewritten
+    /// frame. Parameter sets and IRAP picture order state are always parsed
+    /// and remembered.
+    pub fn plan_rewrite(&mut self, bytes: &[u8]) -> Result<bool> {
+        self.rbsp.begin(bytes);
+        for index in 0..self.rbsp.nals.len() {
+            let (start, end) = self.rbsp.nals[index];
+            match self.unit_into(&bytes[start..end]) {
+                Ok(Some((head, rest))) => self.rbsp.push_edit(start, end, head, rest),
+                Ok(None) => {}
+                Err(error) => {
+                    self.rbsp.edits.clear();
+                    return Err(error);
+                }
+            }
+        }
+        Ok(!self.rbsp.edits.is_empty())
+    }
+
+    /// Assembles the edits planned by [`plan_rewrite`](Self::plan_rewrite)
+    /// into `output`, which is cleared first and keeps its capacity, so a
+    /// pooled buffer takes a frame without a new allocation. `bytes` must be
+    /// the same frame passed to `plan_rewrite`; when nothing was planned,
+    /// `output` is left empty.
+    pub fn apply_planned_into(&mut self, bytes: &[u8], output: &mut Vec<u8>) -> Result<()> {
+        output.clear();
+        if !self.rbsp.edits.is_empty() {
+            self.rbsp.assemble(bytes, output);
+        }
+        Ok(())
+    }
+
     /// [`rewrite`](Self::rewrite) into `output`, which is cleared first and
     /// keeps its capacity, so a pooled buffer takes a frame without a new
     /// allocation. `false` when nothing changes, with `output` left empty.
     pub fn rewrite_into(&mut self, bytes: &[u8], output: &mut Vec<u8>) -> Result<bool> {
         output.clear();
-        self.rbsp.begin(bytes);
-        for index in 0..self.rbsp.nals.len() {
-            let (start, end) = self.rbsp.nals[index];
-            if let Some((head, rest)) = self.unit_into(&bytes[start..end])? {
-                self.rbsp.push_edit(start, end, head, rest);
-            }
-        }
-        if self.rbsp.edits.is_empty() {
+        if !self.plan_rewrite(bytes)? {
             return Ok(false);
         }
-        self.rbsp.assemble(bytes, output);
+        self.apply_planned_into(bytes, output)?;
         Ok(true)
     }
 
@@ -769,6 +797,173 @@ fn rest_of_header(
         }
     }
     Ok(end)
+}
+
+#[cfg(test)]
+mod plan_rewrite_tests {
+    use super::*;
+
+    const STREAM: &[u8] = include_bytes!("fixtures/amf-hevc-ltr.bin");
+
+    fn annex_b_nal(stream: &[u8], (start, end): (usize, usize)) -> Vec<u8> {
+        let mut nal = Vec::with_capacity(4 + (end - start));
+        nal.extend_from_slice(&[0, 0, 0, 1]);
+        nal.extend_from_slice(&stream[start..end]);
+        nal
+    }
+
+    #[test]
+    fn plan_rewrite_skips_output_on_unchanged_nals_while_tracking_state() {
+        let nals = units(STREAM);
+        assert!(nals.len() >= 10, "expected VPS/SPS/PPS/IDR + P-slices");
+
+        // 1. Standalone unchanged NALs (VPS, PPS, IDR) on a 4-bit AMF stream must
+        //    plan no edits while still recording PPS and IRAP POC state so later
+        //    P-slices rewrite cleanly.
+        let mut planned = PictureOrder::default();
+        let mut reference = PictureOrder::default();
+
+        // VPS: unchanged
+        let vps = annex_b_nal(STREAM, nals[0]);
+        assert_eq!(planned.plan_rewrite(&vps), Ok(false));
+        let mut out = vec![0xEE; 7];
+        planned.apply_planned_into(&vps, &mut out).unwrap();
+        assert!(out.is_empty());
+        let mut ref_out = vec![0xDD; 5];
+        assert_eq!(reference.rewrite_into(&vps, &mut ref_out), Ok(false));
+        assert!(ref_out.is_empty());
+
+        // SPS (4-bit -> 8-bit): edit needed
+        let sps = annex_b_nal(STREAM, nals[1]);
+        assert_eq!(planned.plan_rewrite(&sps), Ok(true));
+        planned.apply_planned_into(&sps, &mut out).unwrap();
+        assert_eq!(reference.rewrite_into(&sps, &mut ref_out), Ok(true));
+        assert_eq!(out, ref_out);
+
+        // PPS: unchanged, must still be recorded in `self.pps`
+        let pps = annex_b_nal(STREAM, nals[2]);
+        assert_eq!(planned.plan_rewrite(&pps), Ok(false));
+        assert!(
+            planned.pps.iter().any(Option::is_some),
+            "PPS must be tracked when plan_rewrite returns false"
+        );
+        out.extend_from_slice(&[0xAA; 4]);
+        planned.apply_planned_into(&pps, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(reference.rewrite_into(&pps, &mut ref_out), Ok(false));
+
+        // IDR: unchanged, must still initialize IRAP POC state (`previous == Some(0)`)
+        let idr = annex_b_nal(STREAM, nals[3]);
+        assert_eq!(planned.plan_rewrite(&idr), Ok(false));
+        assert_eq!(planned.previous, Some(0));
+        out.extend_from_slice(&[0xBB; 4]);
+        planned.apply_planned_into(&idr, &mut out).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(reference.rewrite_into(&idr, &mut ref_out), Ok(false));
+
+        // Subsequent P-slices: edits needed and match `rewrite_into` byte-for-byte.
+        for &(start, end) in &nals[4..12] {
+            let slice = annex_b_nal(STREAM, (start, end));
+            assert_eq!(planned.plan_rewrite(&slice), Ok(true));
+            planned.apply_planned_into(&slice, &mut out).unwrap();
+            assert_eq!(reference.rewrite_into(&slice, &mut ref_out), Ok(true));
+            assert_eq!(out, ref_out);
+        }
+
+        // 2. Already-widened stream (`lsb_bits >= POC_LSB_BITS`): zero edits across
+        //    the entire stream and every individual NAL, while still recording SPS/PPS.
+        let widened = PictureOrder::default().rewrite(STREAM).unwrap().unwrap();
+        let mut wide_whole = PictureOrder::default();
+        assert_eq!(wide_whole.plan_rewrite(&widened), Ok(false));
+        assert!(
+            wide_whole
+                .sps
+                .iter()
+                .flatten()
+                .any(|s| s.lsb_bits >= POC_LSB_BITS)
+        );
+        assert!(wide_whole.pps.iter().any(Option::is_some));
+        let mut wide_out = vec![0xCC; 9];
+        wide_whole
+            .apply_planned_into(&widened, &mut wide_out)
+            .unwrap();
+        assert!(wide_out.is_empty());
+
+        let mut wide_nal = PictureOrder::default();
+        for unit in units(&widened) {
+            let nal = annex_b_nal(&widened, unit);
+            assert_eq!(wide_nal.plan_rewrite(&nal), Ok(false));
+            wide_out.extend_from_slice(&[0x55; 3]);
+            wide_nal.apply_planned_into(&nal, &mut wide_out).unwrap();
+            assert!(wide_out.is_empty());
+        }
+    }
+
+    #[test]
+    fn plan_rewrite_apply_matches_rewrite_and_rewrite_into_byte_for_byte() {
+        // 1. Whole-stream comparison against `rewrite` and `rewrite_into`.
+        let expected = PictureOrder::default().rewrite(STREAM).unwrap().unwrap();
+        let mut whole_planned = PictureOrder::default();
+        assert_eq!(whole_planned.plan_rewrite(STREAM), Ok(true));
+        let mut whole_out = vec![0xEE; 11];
+        whole_planned
+            .apply_planned_into(STREAM, &mut whole_out)
+            .unwrap();
+        assert_eq!(whole_out, expected);
+
+        // 2. Frame-by-frame / NAL-by-NAL comparison against `rewrite_into`, reusing
+        //    a single output buffer across edited units.
+        let nals = units(STREAM);
+        let mut rewrite_order = PictureOrder::default();
+        let mut plan_order = PictureOrder::default();
+        let mut planned_buf = Vec::with_capacity(64 * 1024);
+        let initial_cap = planned_buf.capacity();
+        let mut by_plan = Vec::new();
+        let mut cursor = 0usize;
+        for &(_start, end) in &nals {
+            let unit_slice = &STREAM[cursor..end];
+            cursor = end;
+            let mut rewritten = vec![0xAB; 5];
+            let changed = rewrite_order
+                .rewrite_into(unit_slice, &mut rewritten)
+                .unwrap();
+            let planned_changed = plan_order.plan_rewrite(unit_slice).unwrap();
+            assert_eq!(planned_changed, changed);
+            if planned_changed {
+                plan_order
+                    .apply_planned_into(unit_slice, &mut planned_buf)
+                    .unwrap();
+                assert_eq!(planned_buf, rewritten);
+                by_plan.extend_from_slice(&planned_buf);
+            } else {
+                assert!(rewritten.is_empty());
+                by_plan.extend_from_slice(unit_slice);
+            }
+        }
+        assert_eq!(by_plan, expected);
+        assert_eq!(
+            planned_buf.capacity(),
+            initial_cap,
+            "pooled output buffer must keep its capacity without reallocating"
+        );
+    }
+
+    #[test]
+    fn plan_rewrite_clears_partial_edits_on_error() {
+        let nals = units(STREAM);
+        let mut malformed = annex_b_nal(STREAM, nals[1]); // valid 4-bit SPS (queues an edit)
+        // Reserved HEVC slice NAL type 22 (`(22 << 1) = 44`), layer 0, tid 1.
+        malformed.extend_from_slice(&[0, 0, 0, 1, 22 << 1, 0x01, 0x80]);
+
+        let mut order = PictureOrder::default();
+        assert!(order.plan_rewrite(&malformed).is_err());
+        let mut out = vec![0xFF; 8];
+        order.apply_planned_into(&malformed, &mut out).unwrap();
+        assert!(
+            out.is_empty(),
+            "a failed plan_rewrite must clear earlier edits in the same buffer"
+        );
+    }
 }
 
 #[cfg(test)]

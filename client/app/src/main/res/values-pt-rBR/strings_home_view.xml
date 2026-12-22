@@ -33,4 +33,7 @@
     <string name="home_view_order_ascending">Crescente</string>
     <string name="home_view_order_descending">Decrescente</string>
     <string name="home_view_sort_host_order">Ordem do host</string>
+    <string name="home_games">Jogos</string>
+    <string name="home_work">Trabalho</string>
+    <string name="home_workspaces">Espaços de trabalho</string>
 </resources>

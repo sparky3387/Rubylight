@@ -116,11 +116,14 @@ public final class HubSyncController {
     }
 
     private static final long SYNC_COOLDOWN_MS = 30_000L;
+    private static final long BLOCKED_SYNC_COOLDOWN_MS = 300_000L;
     private static final ConcurrentHashMap<String, HostState> STATES = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Object> HOST_LOCKS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, AtomicLong> FORGET_EPOCHS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Object> SYNC_INFLIGHT = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Long> LAST_SYNC_MS = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, Long> LAST_PERMISSION_MASK = new ConcurrentHashMap<>();
+    private static final ConcurrentHashMap<String, String> UNIQUE_IDS_BY_FILES_DIR = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, PendingTrigger> AWAITING_CAPS = new ConcurrentHashMap<>();
     private static final ConcurrentHashMap<String, Integer> LAST_CERT_HASH = new ConcurrentHashMap<>();
     private static final Set<String> CLEANED_UNPAIRED = ConcurrentHashMap.newKeySet();
@@ -194,13 +197,32 @@ public final class HubSyncController {
         return HubSyncStore.normalizeEtag(etag);
     }
 
+    private static String uniqueIdFor(Context appCtx) {
+        File filesDir = appCtx.getFilesDir();
+        String dirKey = filesDir == null ? null : filesDir.getAbsolutePath();
+        if (dirKey != null) {
+            String cached = UNIQUE_IDS_BY_FILES_DIR.get(dirKey);
+            if (cached != null) return cached;
+        }
+        String id = new IdentityManager(appCtx).getUniqueId();
+        if (dirKey != null && id != null && !id.isEmpty()) {
+            UNIQUE_IDS_BY_FILES_DIR.putIfAbsent(dirKey, id);
+        }
+        return id;
+    }
+
     /** Builds a {@link NativeApiClient} using the application context (never capturing an Activity or Service). */
     public static NativeApiClient nativeClientFor(Context context, ComputerDetails details) {
+        return nativeClientFor(context, details, null);
+    }
+
+    /** Builds a {@link NativeApiClient} with an optional already-resolved client {@code uniqueId}. */
+    public static NativeApiClient nativeClientFor(Context context, ComputerDetails details, String uniqueId) {
         if (context == null || details == null) return null;
         Context appCtx = context.getApplicationContext();
         if (appCtx == null) appCtx = context;
-        HostEndpoint endpoint = HostEndpoint.of(details, new IdentityManager(appCtx).getUniqueId(),
-                PlatformBinding.getCryptoProvider(appCtx));
+        String resolvedId = (uniqueId != null && !uniqueId.isEmpty()) ? uniqueId : uniqueIdFor(appCtx);
+        HostEndpoint endpoint = HostEndpoint.of(details, resolvedId, PlatformBinding.getCryptoProvider(appCtx));
         return endpoint == null ? null : new NativeApiClient(new JniNativeApiTransport(), endpoint);
     }
 
@@ -264,7 +286,16 @@ public final class HubSyncController {
         }
         if (certHash != 0) LAST_CERT_HASH.put(uuid, certHash);
         if (details.pairState == PairingManager.PairState.PAIRED) CLEANED_UNPAIRED.remove(uuid);
-        if (details.state == ComputerDetails.State.ONLINE && details.caps != null) {
+        if (details.state != ComputerDetails.State.ONLINE) {
+            HostState cached = STATES.get(uuid);
+            if (cached != null && cached.status == SyncStatus.OFFLINE_DEGRADED
+                    && cached.pendingConflict == null && !cached.outbox.isEmpty()) {
+                // Reconnect after host goes offline should replay buffered outbox ops immediately.
+                LAST_SYNC_MS.remove(uuid);
+            }
+            return;
+        }
+        if (details.caps != null) {
             onHostOnline(context, details, clients);
         }
     }
@@ -293,10 +324,18 @@ public final class HubSyncController {
         }
         AWAITING_CAPS.remove(uuid);
         HostState cached = STATES.get(uuid);
-        boolean pendingWork = cached != null && !cached.outbox.isEmpty();
+        Long prevPerm = LAST_PERMISSION_MASK.put(uuid, details.permission);
+        if (cached != null && cached.status == SyncStatus.PERMISSION_DENIED
+                && prevPerm != null && prevPerm.longValue() != details.permission) {
+            LAST_SYNC_MS.remove(uuid);
+        }
+        boolean blocked = cached != null && (cached.status == SyncStatus.CONFLICT_PENDING
+                || cached.status == SyncStatus.PERMISSION_DENIED
+                || cached.pendingConflict != null);
+        long cooldownMs = blocked ? BLOCKED_SYNC_COOLDOWN_MS : SYNC_COOLDOWN_MS;
         long now = System.currentTimeMillis();
         Long last = LAST_SYNC_MS.get(uuid);
-        if (!pendingWork && last != null && (now - last) < SYNC_COOLDOWN_MS) return;
+        if (last != null && (now - last) < cooldownMs) return;
         final Object token = new Object();
         if (SYNC_INFLIGHT.putIfAbsent(uuid, token) != null) return;
         LAST_SYNC_MS.put(uuid, now);
@@ -320,6 +359,16 @@ public final class HubSyncController {
         }
     }
 
+    /** Removes any pending capability-deferred triggers registered by {@code clients} on Service destroy. */
+    public static void clearPendingClients(ClientFactory clients) {
+        if (clients == null) return;
+        for (Map.Entry<String, PendingTrigger> entry : AWAITING_CAPS.entrySet()) {
+            if (entry.getValue().clients == clients) {
+                AWAITING_CAPS.remove(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
     /** Removes persisted Hub Sync state and cached capabilities when a PC is deleted or unpaired. */
     public static void forget(Context context, String hostUuid) {
         if (hostUuid == null) return;
@@ -330,6 +379,7 @@ public final class HubSyncController {
             AWAITING_CAPS.remove(hostUuid);
             SYNC_INFLIGHT.remove(hostUuid);
             LAST_SYNC_MS.remove(hostUuid);
+            LAST_PERMISSION_MASK.remove(hostUuid);
             LAST_CERT_HASH.remove(hostUuid);
             if (context != null) HubSyncStore.deleteHostDir(context.getFilesDir(), hostUuid);
         }
@@ -360,6 +410,7 @@ public final class HubSyncController {
             }
             HubSyncStore.saveToDisk(context.getFilesDir(), hostUuid, state);
             STATES.put(hostUuid, state);
+            LAST_SYNC_MS.remove(hostUuid);
         }
         if (backend != null) {
             return syncOnce(context, hostUuid, backend, loadKnownApps(context, hostUuid));
@@ -401,6 +452,7 @@ public final class HubSyncController {
             state.status = state.outbox.isEmpty() ? SyncStatus.SYNCED : SyncStatus.OFFLINE_DEGRADED;
             HubSyncStore.saveToDisk(context.getFilesDir(), hostUuid, state);
             STATES.put(hostUuid, state);
+            LAST_SYNC_MS.remove(hostUuid);
         }
         if (backend != null) {
             return syncOnce(context, hostUuid, backend, loadKnownApps(context, hostUuid));
@@ -431,6 +483,7 @@ public final class HubSyncController {
                 st.lastError = e.getMessage();
                 HubSyncStore.saveToDisk(filesDir, hostUuid, st);
                 STATES.put(hostUuid, st);
+                LAST_SYNC_MS.put(hostUuid, System.currentTimeMillis());
                 return st;
             }
         }
@@ -511,6 +564,7 @@ public final class HubSyncController {
                 }
                 HubSyncStore.saveToDisk(filesDir, hostUuid, st);
                 STATES.put(hostUuid, st);
+                LAST_SYNC_MS.put(hostUuid, System.currentTimeMillis());
                 return st;
             }
         }
@@ -527,6 +581,11 @@ public final class HubSyncController {
                     : (!st.outbox.isEmpty() ? SyncStatus.OFFLINE_DEGRADED : SyncStatus.SYNCED);
             HubSyncStore.saveToDisk(filesDir, hostUuid, st);
             STATES.put(hostUuid, st);
+            if (!st.outbox.isEmpty() && st.pendingConflict == null && st.lastError == null) {
+                LAST_SYNC_MS.remove(hostUuid);
+            } else {
+                LAST_SYNC_MS.put(hostUuid, System.currentTimeMillis());
+            }
             return st;
         }
     }

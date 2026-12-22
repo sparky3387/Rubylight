@@ -38,6 +38,7 @@ pub mod record;
 pub mod stream;
 pub mod stun;
 pub mod tunnel;
+pub(crate) mod udp;
 pub mod wake_relay;
 pub mod wake_relay_node;
 pub mod wire;

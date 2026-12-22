@@ -53,15 +53,17 @@ final class PadLayoutCodec {
                     .append(String.format(Locale.ROOT, "%.3f", spec.scale())).append(',')
                     .append(spec.opacity).append(',')
                     .append(spec.hidden ? '1' : '0');
-            // The touch area is the ninth field, and per-control haptics the tenth; emit preceding fields when needed.
+            // The touch area is the ninth field, per-control haptics the tenth, and drag-aim the eleventh.
             boolean reach = spec.reach != PadLayout.MIN_REACH;
             boolean hasHaptic = spec.haptic != null && !spec.haptic.isDefault();
-            if (spec.widthScale != spec.heightScale || reach || hasHaptic) {
+            boolean hasDragAim = control.supportsDragAim() && spec.dragAim;
+            if (spec.widthScale != spec.heightScale || reach || hasHaptic || hasDragAim) {
                 out.append(',').append(String.format(Locale.ROOT, "%.3f", spec.widthScale))
                         .append(',').append(String.format(Locale.ROOT, "%.3f", spec.heightScale));
             }
-            if (reach || hasHaptic) out.append(',').append(String.format(Locale.ROOT, "%.2f", spec.reach));
-            if (hasHaptic) out.append(',').append(spec.haptic.format());
+            if (reach || hasHaptic || hasDragAim) out.append(',').append(String.format(Locale.ROOT, "%.2f", spec.reach));
+            if (hasHaptic || hasDragAim) out.append(',').append(spec.haptic == null ? "" : spec.haptic.format());
+            if (hasDragAim) out.append(",1");
         }
         PadCustomButtonCodec.appendTokens(layout, out);
         return out.toString();
@@ -80,6 +82,7 @@ final class PadLayoutCodec {
         if (text == null) return layout;
         String[] parts = text.split("\\|");
         if (parts.length == 0 || (!VERSION.equals(parts[0]) && !VERSION_V2.equals(parts[0]))) return layout;
+        boolean validCustom = true;
         boolean padBelow = false;
         for (int i = 1; i < parts.length; i++) {
             String part = parts[i];
@@ -104,7 +107,8 @@ final class PadLayoutCodec {
                         PadLayout.PointerMode.CAMERA : PadLayout.PointerMode.MOUSE);
                 continue;
             }
-            if (PadCustomButtonCodec.parseToken(part, layout)) {
+            if (PadCustomButtonCodec.isCustom(part)) {
+                validCustom &= PadCustomButtonCodec.parseToken(part, layout);
                 continue;
             }
             String[] fields = part.split(",", -1);
@@ -136,12 +140,15 @@ final class PadLayoutCodec {
                 if (fields.length >= 9) spec.reach = parseReach(fields[8]);
                 // Per-control haptic style (#294), tenth field; older builds ignore it and inherit global haptics.
                 if (fields.length >= 10) spec.haptic = PadHapticStyle.parse(fields[9]);
+                // Per-control aim-while-holding (#294), eleventh field; older builds ignore it.
+                if (fields.length >= 11) spec.dragAim = control.supportsDragAim() && "1".equals(fields[10]);
                 layout.spec(control).copyFrom(spec);
             } catch (NumberFormatException ignored) {
                 // Skip this entry and keep the rest.
             }
         }
         PadLayout.Spec pad = layout.spec(PadLayout.Control.POINTER_PAD);
+        if (!validCustom || PadGyroConfig.owner(layout) == null) PadGyroConfig.select(layout, null, null);
         if (!padBelow && !pad.hidden && !pad.placed()) {
             // Added before its default place moved and never dragged: it stays in the middle, where it was.
             pad.cx = .5f;
@@ -157,6 +164,91 @@ final class PadLayoutCodec {
         } catch (NumberFormatException e) {
             return PadLayout.MIN_REACH;
         }
+    }
+
+    enum WireMatch { SAME, DIFFERENT, MAYBE }
+
+    static WireMatch compareFloat(float a, float b, float eps, WireMatch current) {
+        if (Float.floatToIntBits(a) == Float.floatToIntBits(b) || (Float.isNaN(a) && Float.isNaN(b))) {
+            return current;
+        }
+        if (Float.isNaN(a) || Float.isNaN(b) || Math.abs(a - b) > eps) {
+            return WireMatch.DIFFERENT;
+        }
+        return WireMatch.MAYBE;
+    }
+
+    /**
+     * Zero-allocation equivalence check against {@link #serialize(PadLayout)} used by
+     * {@link PadEditor#canUndo()} so slider/pinch/drag ticks do not allocate strings on every poll.
+     */
+    static WireMatch compareWire(PadLayout a, PadLayout b) {
+        if (a == b) return WireMatch.SAME;
+        if (a == null || b == null) return WireMatch.DIFFERENT;
+        if (a.glyph() != b.glyph()
+                || a.pointerMode() != b.pointerMode()
+                || a.facesSwapped() != b.facesSwapped()) {
+            return WireMatch.DIFFERENT;
+        }
+        PadLayout.Spec aPad = a.spec(PadLayout.Control.POINTER_PAD);
+        PadLayout.Spec bPad = b.spec(PadLayout.Control.POINTER_PAD);
+        if ((!aPad.hidden && !aPad.placed()) != (!bPad.hidden && !bPad.placed())) {
+            return WireMatch.DIFFERENT;
+        }
+        WireMatch match = WireMatch.SAME;
+        for (PadLayout.Control control : PadLayout.Control.values()) {
+            PadLayout.Spec as = a.spec(control);
+            PadLayout.Spec bs = b.spec(control);
+            boolean aDef = as.isDefault();
+            if (aDef != bs.isDefault()) {
+                return WireMatch.DIFFERENT;
+            }
+            if (aDef) continue;
+            boolean aPlaced = as.placed();
+            boolean bPlaced = bs.placed();
+            if (aPlaced != bPlaced || as.opacity != bs.opacity || as.hidden != bs.hidden) {
+                return WireMatch.DIFFERENT;
+            }
+            boolean aReach = as.reach != PadLayout.MIN_REACH;
+            boolean bReach = bs.reach != PadLayout.MIN_REACH;
+            if (aReach != bReach) {
+                return WireMatch.DIFFERENT;
+            }
+            boolean aHaptic = as.haptic != null && !as.haptic.isDefault();
+            boolean bHaptic = bs.haptic != null && !bs.haptic.isDefault();
+            if (aHaptic != bHaptic || (aHaptic && !as.haptic.equals(bs.haptic))) {
+                return WireMatch.DIFFERENT;
+            }
+            boolean aDragAim = control.supportsDragAim() && as.dragAim;
+            boolean bDragAim = control.supportsDragAim() && bs.dragAim;
+            if (aDragAim != bDragAim) {
+                return WireMatch.DIFFERENT;
+            }
+            boolean aSplit = as.widthScale != as.heightScale || aReach || aHaptic || aDragAim;
+            boolean bSplit = bs.widthScale != bs.heightScale || bReach || bHaptic || bDragAim;
+            if (aSplit != bSplit) {
+                return WireMatch.DIFFERENT;
+            }
+            if (aPlaced) {
+                match = compareFloat(as.cx, bs.cx, 0.0002f, match);
+                if (match == WireMatch.DIFFERENT) return match;
+                match = compareFloat(as.cy, bs.cy, 0.0002f, match);
+                if (match == WireMatch.DIFFERENT) return match;
+            }
+            match = compareFloat(as.scale(), bs.scale(), 0.002f, match);
+            if (match == WireMatch.DIFFERENT) return match;
+            if (aSplit) {
+                match = compareFloat(as.widthScale, bs.widthScale, 0.002f, match);
+                if (match == WireMatch.DIFFERENT) return match;
+                match = compareFloat(as.heightScale, bs.heightScale, 0.002f, match);
+                if (match == WireMatch.DIFFERENT) return match;
+            }
+            if (aReach) {
+                match = compareFloat(as.reach, bs.reach, 0.02f, match);
+                if (match == WireMatch.DIFFERENT) return match;
+            }
+        }
+        return PadCustomButtonCodec.compareTokens(a, b, match);
     }
 
     private static float parseScale(String field) {

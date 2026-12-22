@@ -52,23 +52,15 @@
     background: var(--panel);
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
-    box-shadow: var(--edge), var(--shadow);
     color: inherit;
     text-decoration: none;
   }
   .interactive {
-    transition:
-      border-color var(--duration-fast) var(--ease-standard),
-      box-shadow var(--duration-fast) var(--ease-standard),
-      transform var(--duration-fast) var(--ease-standard);
+    transition: border-color var(--duration-fast), background var(--duration-fast);
   }
   .interactive:hover {
     border-color: var(--line-strong);
-    box-shadow: var(--edge), var(--shadow-raised);
-    transform: translateY(-1px);
-  }
-  .interactive:active {
-    transform: none;
+    background: var(--sunken);
   }
   .selected {
     border-color: var(--accent);
@@ -96,7 +88,7 @@
     border-top: 1px solid var(--line);
   }
   .md {
-    padding: var(--space-4) var(--space-5);
+    padding: var(--space-4);
   }
   .sm {
     padding: var(--space-3) var(--space-4);

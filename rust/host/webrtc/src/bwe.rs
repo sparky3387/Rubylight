@@ -27,8 +27,12 @@ pub const MILD_SIGNAL_MIN_SPACING: Duration = Duration::from_millis(125);
 pub const STEP_DOWN_COOLDOWN: Duration = Duration::from_millis(500);
 /// Clean hold time above current target before ramping video bitrate back up.
 pub const STEP_UP_HOLD: Duration = Duration::from_secs(2);
-/// Maximum relative increase per recovery step (%).
+/// Relative increase per first recovery step after [`STEP_UP_HOLD`] (%).
 pub const STEP_UP_PERCENT: u64 = 12;
+/// Relative increase per accelerated sustained-clean recovery step (%).
+pub const ACCELERATED_STEP_UP_PERCENT: u64 = 20;
+/// Spacing between accelerated recovery steps while feedback remains clean.
+pub const ACCELERATED_STEP_UP_INTERVAL: Duration = Duration::from_millis(750);
 /// Ignore target changes smaller than this percentage to avoid encoder rate churn.
 pub const CHANGE_HYSTERESIS_PERCENT: u32 = 5;
 /// TWCC / RTCP loss fraction that triggers a mild congestion signal.
@@ -63,8 +67,13 @@ pub struct WebRtcBwe {
     target_kbps: u32,
     last_estimate_kbps: Option<u32>,
     can_probe: bool,
+    /// When the latest `on_bwe` estimate arrived, so estimate expiry never depends on a
+    /// different feedback stream's timestamp (`last_twcc_at`).
+    last_estimate_at: Option<Instant>,
     last_step_down: Option<Instant>,
     recovery_since: Option<Instant>,
+    /// Last successful recovery step, for the accelerated sustained-clean cadence.
+    last_step_up: Option<Instant>,
     mild_signals_window_start: Option<Instant>,
     mild_signals: u32,
     last_mild_signal: Option<Instant>,
@@ -91,8 +100,10 @@ impl WebRtcBwe {
             target_kbps: max_kbps,
             last_estimate_kbps: None,
             can_probe: false,
+            last_estimate_at: None,
             last_step_down: None,
             recovery_since: None,
+            last_step_up: None,
             mild_signals_window_start: None,
             mild_signals: 0,
             last_mild_signal: None,
@@ -113,13 +124,49 @@ impl WebRtcBwe {
         self.last_mild_signal = None;
         self.severe_nack_streak = 0;
         self.last_severe_nack = None;
-        self.recovery_since = None;
+        self.reset_recovery();
         self.last_twcc_at = None;
+        self.clear_estimate();
+    }
+
+    /// Clear any clean-recovery run so the next recovery starts with the full
+    /// [`STEP_UP_HOLD`] instead of the accelerated cadence.
+    fn reset_recovery(&mut self) {
+        self.recovery_since = None;
+        self.last_step_up = None;
+    }
+
+    /// Forget a path-scoped estimate and its probe restriction.
+    fn clear_estimate(&mut self) {
+        self.last_estimate_kbps = None;
+        self.last_estimate_at = None;
+        self.can_probe = true;
+    }
+
+    /// Expire a stale estimate based on when the estimate itself last arrived, independent of
+    /// TWCC loss-sample timestamps.
+    fn expire_stale_estimate(&mut self, now: Instant) {
+        if self
+            .last_estimate_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(10))
+        {
+            self.clear_estimate();
+        }
+    }
+
+    fn desired_for_estimate(&self, estimate_kbps: u32) -> u32 {
+        ((u64::from(estimate_kbps) * HEADROOM_PERCENT) / 100)
+            .clamp(u64::from(self.min_kbps), u64::from(self.max_kbps)) as u32
     }
 
     #[cfg(test)]
     pub fn min_rtt(&self) -> Option<Duration> {
         self.rtt_window.front().map(|(_, rtt)| *rtt)
+    }
+
+    #[cfg(test)]
+    pub fn max_rtt(&self) -> Option<Duration> {
+        self.rtt_window.iter().map(|(_, rtt)| *rtt).max()
     }
 
     pub fn min_kbps(&self) -> u32 {
@@ -159,16 +206,16 @@ impl WebRtcBwe {
         let estimate_kbps =
             ((estimate_bps / 1000.0).round() as u64).min(u64::from(u32::MAX)) as u32;
         self.last_estimate_kbps = Some(estimate_kbps);
+        self.last_estimate_at = Some(now);
         self.can_probe = can_probe;
         if !can_probe {
-            self.recovery_since = None;
+            self.reset_recovery();
             return None;
         }
-        let desired = ((u64::from(estimate_kbps) * HEADROOM_PERCENT) / 100)
-            .clamp(u64::from(self.min_kbps), u64::from(self.max_kbps)) as u32;
+        let desired = self.desired_for_estimate(estimate_kbps);
 
         if desired < self.target_kbps {
-            self.recovery_since = None;
+            self.reset_recovery();
             if !significant_change(self.target_kbps, desired) && desired > self.min_kbps {
                 return None;
             }
@@ -194,24 +241,9 @@ impl WebRtcBwe {
             if !significant_change(self.target_kbps, desired) && desired < self.max_kbps {
                 return None;
             }
-            let since = *self.recovery_since.get_or_insert(now);
-            if now.saturating_duration_since(since) < STEP_UP_HOLD {
-                return None;
-            }
-            let step = ((u64::from(self.target_kbps) * STEP_UP_PERCENT) / 100).max(250) as u32;
-            let next = self
-                .target_kbps
-                .saturating_add(step)
-                .min(desired)
-                .clamp(self.min_kbps, self.max_kbps);
-            if next > self.target_kbps {
-                self.target_kbps = next;
-                self.recovery_since = Some(now);
-                return Some(next);
-            }
-        } else {
-            self.recovery_since = None;
+            return self.step_up(now, Some(desired));
         }
+        self.reset_recovery();
         None
     }
 
@@ -219,7 +251,7 @@ impl WebRtcBwe {
     /// so fixed-bitrate 50 ms backlog drop -> IDR freeze loops dampen smoothly even before TWCC
     /// reports arrive.
     pub fn on_congestion_signal(&mut self, now: Instant, severe: bool) -> Option<u32> {
-        self.recovery_since = None;
+        self.reset_recovery();
         if !severe {
             if self
                 .last_mild_signal
@@ -260,25 +292,67 @@ impl WebRtcBwe {
         None
     }
 
-    fn maybe_recover(&mut self, now: Instant) -> Option<u32> {
-        if self.target_kbps >= self.max_kbps {
+    /// Step the video target up toward `cap` (or the ceiling) after clean feedback.
+    ///
+    /// The first increase waits [`STEP_UP_HOLD`]. Once that hold elapses, sustained-clean
+    /// feedback steps faster: [`ACCELERATED_STEP_UP_PERCENT`] every
+    /// [`ACCELERATED_STEP_UP_INTERVAL`], never above `cap` (the latest TWCC estimate headroom)
+    /// or the ceiling. Any cut, loss, or route change resets the run to the full initial hold.
+    fn step_up(&mut self, now: Instant, cap: Option<u32>) -> Option<u32> {
+        let limit = cap
+            .unwrap_or(self.max_kbps)
+            .clamp(self.min_kbps, self.max_kbps);
+        if limit <= self.target_kbps {
+            self.reset_recovery();
             return None;
         }
         let since = *self.recovery_since.get_or_insert(now);
         if now.saturating_duration_since(since) < STEP_UP_HOLD {
             return None;
         }
-        let step = ((u64::from(self.target_kbps) * STEP_UP_PERCENT) / 100).max(250) as u32;
+        if let Some(last) = self.last_step_up
+            && now.saturating_duration_since(last) < ACCELERATED_STEP_UP_INTERVAL
+        {
+            return None;
+        }
+        let percent = if self.last_step_up.is_some() {
+            ACCELERATED_STEP_UP_PERCENT
+        } else {
+            STEP_UP_PERCENT
+        };
+        let step = ((u64::from(self.target_kbps) * percent) / 100).max(250) as u32;
         let next = self
             .target_kbps
             .saturating_add(step)
+            .min(limit)
             .clamp(self.min_kbps, self.max_kbps);
         if next > self.target_kbps {
             self.target_kbps = next;
-            self.recovery_since = Some(now);
+            self.last_step_up = Some(now);
             return Some(next);
         }
         None
+    }
+
+    /// One clean-recovery step, bounded by the latest TWCC estimate when one has arrived and
+    /// held while probing is unavailable.
+    fn recover_clean(&mut self, now: Instant) -> Option<u32> {
+        self.expire_stale_estimate(now);
+        if let Some(estimate_kbps) = self.last_estimate_kbps {
+            if !self.can_probe {
+                self.reset_recovery();
+                return None;
+            }
+            let desired = self.desired_for_estimate(estimate_kbps);
+            if desired > self.target_kbps
+                && !significant_change(self.target_kbps, desired)
+                && desired < self.max_kbps
+            {
+                return None;
+            }
+            return self.step_up(now, Some(desired));
+        }
+        self.step_up(now, None)
     }
 
     /// Process periodic `str0m` TWCC `PeerStats` (`egress_loss_fraction`, `rtt`) without needing
@@ -297,6 +371,9 @@ impl WebRtcBwe {
             }
             if loss >= MILD_LOSS_FRACTION {
                 return self.on_congestion_signal(now, false);
+            }
+            if loss >= CLEAN_LOSS_FRACTION {
+                self.reset_recovery();
             }
         }
 
@@ -323,15 +400,16 @@ impl WebRtcBwe {
             return self.on_congestion_signal(now, false);
         }
 
-        // Clean TWCC feedback: if below ceiling, hold for STEP_UP_HOLD then ramp smoothly back up.
+        // Clean TWCC feedback: hold for STEP_UP_HOLD then ramp back up, never above the latest
+        // TWCC estimate's headroom and never while probing is unavailable.
         if loss.is_some_and(|l| l < CLEAN_LOSS_FRACTION) {
-            return self.maybe_recover(now);
+            return self.recover_clean(now);
         }
         None
     }
 
     fn apply_proportional_cut(&mut self, now: Instant, cut_fraction: f64) -> Option<u32> {
-        self.recovery_since = None;
+        self.reset_recovery();
         if self
             .last_step_down
             .is_some_and(|at| now.saturating_duration_since(at) < STEP_DOWN_COOLDOWN)
@@ -383,6 +461,7 @@ impl WebRtcBwe {
                 .last_severe_nack
                 .is_some_and(|at| now.saturating_duration_since(at) < MILD_SIGNAL_MIN_SPACING);
             if duplicate_tick {
+                self.reset_recovery();
                 return None;
             }
             let consecutive = self
@@ -419,14 +498,47 @@ impl WebRtcBwe {
         let nacks_clean = delta_nacks == 0
             || (delta_packets > 0
                 && (delta_nacks as f32 / delta_packets as f32) < CLEAN_LOSS_FRACTION);
+        let rr_clean = rr_loss.is_none_or(|l| l < CLEAN_LOSS_FRACTION);
+        if !nacks_clean || !rr_clean {
+            self.reset_recovery();
+            return None;
+        }
+        // Expire any stale estimate and probe restriction by the estimate's own arrival time,
+        // independent of TWCC loss feedback timestamps, so loss-only RR recovery is not frozen
+        // forever by an old path.
+        self.expire_stale_estimate(now);
         let twcc_active = self
             .last_twcc_at
             .is_some_and(|at| now.saturating_duration_since(at) < Duration::from_secs(10));
-        if !twcc_active && nacks_clean && rr_loss.is_none_or(|l| l < CLEAN_LOSS_FRACTION) {
-            return self.maybe_recover(now);
+        if twcc_active {
+            return None;
         }
-        None
+        self.recover_clean(now)
     }
+}
+
+/// Aggregate egress when `streams` transports each carry the same encoded stream at
+/// `encode_kbps`: the owner plus every guest follower (or, for a PC-owned guest room, the
+/// followers alone). Audio and protocol overhead ride in the pacers' own rates; this is the
+/// video budget they share.
+pub fn aggregate_egress_kbps(encode_kbps: u32, streams: u32) -> u64 {
+    u64::from(encode_kbps) * u64::from(streams)
+}
+
+/// The per-stream bitrate when an aggregate uplink estimate caps the encode: the uplink split
+/// evenly over `streams`, never above the encode and never below the BWE floor (an encode
+/// already under the floor keeps its own rate). An unknown uplink (`0`) or no streams leaves
+/// the encode untouched, so the LAN owner path keeps its current semantics.
+pub fn egress_capped_kbps(encode_kbps: u32, uplink_kbps: u64, streams: u32) -> u32 {
+    if uplink_kbps == 0 || streams == 0 {
+        return encode_kbps;
+    }
+    let per_stream = uplink_kbps / u64::from(streams);
+    let capped = u64::from(encode_kbps).min(per_stream);
+    let floored = capped
+        .max(u64::from(MIN_BITRATE_KBPS))
+        .min(u64::from(encode_kbps));
+    floored.min(u64::from(u32::MAX)) as u32
 }
 
 fn floor_for(max_kbps: u32) -> u32 {
@@ -763,6 +875,23 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_egress_is_the_encode_times_every_transport_and_caps_share_the_uplink() {
+        assert_eq!(aggregate_egress_kbps(20_000, 3), 60_000);
+        assert_eq!(aggregate_egress_kbps(20_000, 0), 0);
+        // Unknown uplink: the encode stands (the LAN owner path).
+        assert_eq!(egress_capped_kbps(20_000, 0, 4), 20_000);
+        assert_eq!(egress_capped_kbps(20_000, 80_000, 0), 20_000);
+        // 40 Mbps shared by an owner and three guests: 8 Mbps each.
+        assert_eq!(egress_capped_kbps(20_000, 40_000, 5), 8_000);
+        // A roomy uplink never raises the encode.
+        assert_eq!(egress_capped_kbps(20_000, 1_000_000, 2), 20_000);
+        // A starved uplink stops at the BWE floor, not at zero.
+        assert_eq!(egress_capped_kbps(20_000, 3_000, 5), MIN_BITRATE_KBPS);
+        // An encode already below the floor keeps its own rate.
+        assert_eq!(egress_capped_kbps(500, 3_000, 5), 500);
+    }
+
+    #[test]
     fn guest_idr_shield_backs_off_exponentially_and_counts_suppressed_requests() {
         let start = Instant::now();
         let mut shield = GuestIdrShield::default();
@@ -776,5 +905,293 @@ mod tests {
         assert!(shield.request(start + Duration::from_secs(6), false, || true));
         assert_eq!(shield.interval(), Duration::from_secs(8));
         const { assert!(GUEST_VIDEO_QUEUE < crate::media::DEFAULT_VIDEO_QUEUE) };
+    }
+
+    #[test]
+    fn clean_recovery_from_floor_to_ceiling_finishes_within_ten_seconds() {
+        let start = Instant::now();
+        let mut bwe = WebRtcBwe::new(20_000);
+        assert_eq!(bwe.min_kbps(), 4_000);
+        let mut now = start;
+        for _ in 0..12 {
+            bwe.on_congestion_signal(now, true);
+            now += STEP_DOWN_COOLDOWN;
+        }
+        assert_eq!(bwe.target_kbps(), 4_000);
+
+        let clean_start = now;
+        let mut reached = None;
+        for tick in 0..=40u32 {
+            let at = clean_start + STATS_INTERVAL * tick;
+            bwe.on_twcc_stats(at, Some(0.0), Some(Duration::from_millis(2)));
+            if bwe.target_kbps() >= 20_000 {
+                reached = Some(at.saturating_duration_since(clean_start));
+                break;
+            }
+        }
+        let took = reached.expect("clean 0% loss must recover from the 4 Mbps floor to 20 Mbps");
+        assert!(
+            took <= Duration::from_secs(10),
+            "clean recovery from floor to ceiling took {took:?}"
+        );
+    }
+
+    #[test]
+    fn clean_recovery_respects_twcc_estimate_and_can_probe() {
+        let start = Instant::now();
+        let mut bwe = WebRtcBwe::new(20_000);
+        let mut now = start;
+        for _ in 0..12 {
+            bwe.on_congestion_signal(now, true);
+            now += STEP_DOWN_COOLDOWN;
+        }
+        assert_eq!(bwe.target_kbps(), 4_000);
+
+        // Probing unavailable: even clean TWCC stats must not ramp the target.
+        let t0 = now;
+        assert_eq!(bwe.on_bwe(t0, twcc(25_000, false)), None);
+        for tick in 1..=12u32 {
+            let at = t0 + STATS_INTERVAL * tick;
+            assert_eq!(
+                bwe.on_twcc_stats(at, Some(0.0), Some(Duration::from_millis(2))),
+                None
+            );
+        }
+        assert_eq!(bwe.target_kbps(), 4_000);
+
+        // Probing allowed but estimate is 12 Mbps: clean recovery stops at 90% headroom (10.8 Mbps).
+        let t1 = t0 + Duration::from_secs(3);
+        assert_eq!(bwe.on_bwe(t1, twcc(12_000, true)), None);
+        for tick in 1..=60u32 {
+            let at = t1 + STATS_INTERVAL * tick;
+            if tick % 4 == 0 {
+                bwe.on_bwe(at, twcc(12_000, true));
+            }
+            bwe.on_twcc_stats(at, Some(0.0), Some(Duration::from_millis(2)));
+        }
+        assert_eq!(bwe.target_kbps(), 10_800);
+    }
+
+    #[test]
+    fn stale_twcc_estimate_expires_on_clean_twcc_only_feedback() {
+        let start = Instant::now();
+        let mut bwe = WebRtcBwe::new(20_000);
+        assert_eq!(
+            bwe.on_congestion_signal(start, true),
+            Some(15_000),
+            "start below ceiling"
+        );
+        // A one-shot non-probing estimate holds recovery while fresh, then expires
+        // after 10 s even if only TWCC stats arrive (no on_egress_stats).
+        let t0 = start + STEP_DOWN_COOLDOWN;
+        assert_eq!(bwe.on_bwe(t0, twcc(15_000, false)), None);
+        for tick in 1..=80u32 {
+            let at = t0 + STATS_INTERVAL * tick;
+            bwe.on_twcc_stats(at, Some(0.0), Some(Duration::from_millis(2)));
+        }
+        assert!(
+            bwe.target_kbps() > 15_000,
+            "stale estimate must expire and allow recovery past 15 Mbps, got {}",
+            bwe.target_kbps()
+        );
+    }
+
+    #[test]
+    fn loss_and_ice_reconnect_reset_accelerated_recovery_to_initial_hold() {
+        let start = Instant::now();
+        let mut bwe = WebRtcBwe::new(20_000);
+        let mut now = start;
+        for _ in 0..12 {
+            bwe.on_congestion_signal(now, true);
+            now += STEP_DOWN_COOLDOWN;
+        }
+        assert_eq!(bwe.target_kbps(), 4_000);
+        let clean_start = now;
+        for tick in 0..=8u32 {
+            bwe.on_twcc_stats(
+                clean_start + STATS_INTERVAL * tick,
+                Some(0.0),
+                Some(Duration::from_millis(2)),
+            );
+        }
+        let first_step = bwe.target_kbps();
+        assert!(
+            first_step > 4_000,
+            "expected initial clean step: {first_step}"
+        );
+
+        // A single mild loss sample (no cut yet) resets recovery to the full STEP_UP_HOLD.
+        let lossy = clean_start + STATS_INTERVAL * 9;
+        assert_eq!(
+            bwe.on_twcc_stats(
+                lossy,
+                Some(MILD_LOSS_FRACTION),
+                Some(Duration::from_millis(2))
+            ),
+            None
+        );
+        let clean = lossy + STATS_INTERVAL;
+        assert_eq!(
+            bwe.on_twcc_stats(clean, Some(0.0), Some(Duration::from_millis(2))),
+            None
+        );
+        assert_eq!(
+            bwe.on_twcc_stats(
+                (clean + STEP_UP_HOLD) - Duration::from_millis(1),
+                Some(0.0),
+                Some(Duration::from_millis(2)),
+            ),
+            None
+        );
+        let recovered = bwe
+            .on_twcc_stats(
+                clean + STEP_UP_HOLD,
+                Some(0.0),
+                Some(Duration::from_millis(2)),
+            )
+            .expect("first step after loss reset hold");
+        assert!(recovered > first_step, "{recovered} <= {first_step}");
+
+        // An ICE path change resets the accelerated cadence back to the full hold as well.
+        bwe.on_ice_reconnected();
+        let clean2 = clean + STEP_UP_HOLD + STATS_INTERVAL;
+        assert_eq!(
+            bwe.on_twcc_stats(clean2, Some(0.0), Some(Duration::from_millis(2))),
+            None
+        );
+        assert_eq!(
+            bwe.on_twcc_stats(
+                clean2 + Duration::from_secs(1),
+                Some(0.0),
+                Some(Duration::from_millis(2)),
+            ),
+            None
+        );
+        let recovered2 = bwe
+            .on_twcc_stats(
+                clean2 + STEP_UP_HOLD,
+                Some(0.0),
+                Some(Duration::from_millis(2)),
+            )
+            .expect("first step after ICE reconnect hold");
+        assert!(recovered2 > recovered, "{recovered2} <= {recovered}");
+    }
+
+    #[test]
+    fn mild_twcc_loss_between_clean_and_mild_threshold_still_detects_rtt_inflation() {
+        let start = Instant::now();
+        let mut bwe = WebRtcBwe::new(20_000);
+        // Establish a 2 ms RTT baseline.
+        assert_eq!(
+            bwe.on_twcc_stats(start, Some(0.0), Some(Duration::from_millis(2))),
+            None
+        );
+        // 1.5% loss only resets recovery; it must not skip RTT congestion detection or RTT
+        // baseline tracking. Two 45 ms samples 250 ms apart trigger a mild step-down.
+        let t1 = start + STATS_INTERVAL;
+        assert_eq!(
+            bwe.on_twcc_stats(t1, Some(0.015), Some(Duration::from_millis(45))),
+            None
+        );
+        let cut = bwe.on_twcc_stats(
+            t1 + STATS_INTERVAL,
+            Some(0.015),
+            Some(Duration::from_millis(45)),
+        );
+        assert_eq!(cut, Some(17_000));
+        assert_eq!(bwe.min_rtt(), Some(Duration::from_millis(2)));
+        assert_eq!(bwe.max_rtt(), Some(Duration::from_millis(45)));
+    }
+
+    #[test]
+    fn ice_reconnect_clears_stale_estimate_for_clean_rr_only_recovery() {
+        let start = Instant::now();
+        let mut bwe = WebRtcBwe::new(20_000);
+        let mut now = start;
+        for _ in 0..12 {
+            bwe.on_congestion_signal(now, true);
+            now += STEP_DOWN_COOLDOWN;
+        }
+        assert_eq!(bwe.target_kbps(), 4_000);
+
+        // Old path had a non-probing low estimate and TWCC loss feedback.
+        assert_eq!(
+            bwe.on_twcc_stats(now, Some(0.0), Some(Duration::from_millis(2))),
+            None
+        );
+        assert_eq!(bwe.on_bwe(now, twcc(1_000, false)), None);
+        assert_eq!(bwe.last_estimate_kbps(), Some(1_000));
+        assert!(!bwe.can_probe());
+
+        bwe.on_ice_reconnected();
+        assert_eq!(bwe.last_estimate_kbps(), None);
+        assert!(bwe.can_probe());
+
+        // Clean RR-only feedback (no TWCC) recovers after reconnect instead of staying blocked.
+        let t0 = now + STATS_INTERVAL;
+        assert_eq!(bwe.on_egress_stats(t0, 0, 1_000, Some(0.0)), None);
+        let recovered = bwe
+            .on_egress_stats(t0 + STEP_UP_HOLD, 0, 2_000, Some(0.0))
+            .expect("ICE reconnect must clear old path restrictions");
+        assert!(recovered > 4_000, "{recovered}");
+    }
+
+    #[test]
+    fn stale_estimate_expires_for_rr_only_recovery_without_twcc_loss_feedback() {
+        let start = Instant::now();
+        let mut bwe = WebRtcBwe::new(20_000);
+        let mut now = start;
+        for _ in 0..12 {
+            bwe.on_congestion_signal(now, true);
+            now += STEP_DOWN_COOLDOWN;
+        }
+        assert_eq!(bwe.target_kbps(), 4_000);
+
+        // The estimate arrived without any TWCC loss sample ever timestamping `last_twcc_at`.
+        assert_eq!(bwe.on_bwe(now, twcc(1_000, false)), None);
+        assert_eq!(bwe.last_estimate_kbps(), Some(1_000));
+
+        let t0 = now + Duration::from_secs(10);
+        assert_eq!(bwe.on_egress_stats(t0, 0, 1_000, Some(0.0)), None);
+        assert_eq!(bwe.last_estimate_kbps(), None);
+        let recovered = bwe
+            .on_egress_stats(t0 + STEP_UP_HOLD, 0, 2_000, Some(0.0))
+            .expect("stale non-probe estimate must expire independently of TWCC loss clocks");
+        assert!(recovered > 4_000, "{recovered}");
+    }
+
+    #[test]
+    fn clean_feedback_at_estimate_cap_does_not_pre_satisfy_recovery_hold() {
+        let start = Instant::now();
+        let mut bwe = WebRtcBwe::new(20_000);
+        // This estimate caps the target at 10.8 Mbps (already reached).
+        assert_eq!(bwe.on_bwe(start, twcc(12_000, true)), Some(10_800));
+
+        // Clean feedback for longer than STEP_UP_HOLD at the cap has no upward headroom and
+        // must not accumulate recovery time.
+        for tick in 0..=12u32 {
+            let at = start + STATS_INTERVAL * tick;
+            assert_eq!(
+                bwe.on_twcc_stats(at, Some(0.0), Some(Duration::from_millis(2))),
+                None
+            );
+            assert_eq!(bwe.target_kbps(), 10_800);
+        }
+
+        // A higher estimate starts the full hold instead of stepping up immediately.
+        let raised = start + STATS_INTERVAL * 12 + Duration::from_millis(1);
+        assert_eq!(bwe.on_bwe(raised, twcc(20_000, true)), None);
+        assert_eq!(bwe.target_kbps(), 10_800);
+        assert_eq!(
+            bwe.on_bwe(
+                raised + STEP_UP_HOLD - Duration::from_millis(1),
+                twcc(20_000, true)
+            ),
+            None
+        );
+        let up = bwe
+            .on_bwe(raised + STEP_UP_HOLD, twcc(20_000, true))
+            .expect("first step after fresh hold");
+        assert!(up > 10_800 && up <= 20_000, "{up}");
     }
 }

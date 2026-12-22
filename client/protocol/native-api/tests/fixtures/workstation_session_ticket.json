@@ -1,0 +1,12 @@
+{
+  "result": "ticket",
+  "request_id": 3,
+  "ticket": {
+    "attachment_token": "opaque-attachment",
+    "generation": 2,
+    "role": "control",
+    "scope": "e3f9c2a1b6d548e0",
+    "work_alpn": "rubylight-work/1",
+    "work_port": 47991
+  }
+}

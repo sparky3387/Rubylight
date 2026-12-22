@@ -158,12 +158,17 @@ pub fn appinfo(data: &[u8], wanted: &BTreeSet<u32>) -> BTreeMap<u32, (String, St
 /// The app cache's `appinfo` object of each app in `wanted`.
 pub(super) fn appinfo_entries(data: &[u8], wanted: &BTreeSet<u32>) -> BTreeMap<u32, Vdf> {
     let mut found = BTreeMap::new();
+    if wanted.is_empty() {
+        return found;
+    }
     let u32_at = |at: usize| -> Option<u32> {
-        Some(u32::from_le_bytes(data.get(at..at + 4)?.try_into().ok()?))
+        let end_at = at.checked_add(4)?;
+        Some(u32::from_le_bytes(data.get(at..end_at)?.try_into().ok()?))
     };
     let (keys, end) = match u32_at(0) {
         Some(0x0756_4429) => {
-            // Keys are indices into a string table at the end of the file.
+            // Keys are indices into a string table at the end of the file; borrow raw
+            // slices so we never allocate ~300k Strings for entries we do not decode.
             let Some(table) = data
                 .get(8..16)
                 .and_then(|b| usize::try_from(u64::from_le_bytes(b.try_into().ok()?)).ok())
@@ -173,8 +178,11 @@ pub(super) fn appinfo_entries(data: &[u8], wanted: &BTreeSet<u32>) -> BTreeMap<u
             let Some(count) = u32_at(table) else {
                 return found;
             };
-            let mut keys = Vec::with_capacity(count.min(1 << 20) as usize);
-            let mut at = table + 4;
+            let Some(mut at) = table.checked_add(4) else {
+                return found;
+            };
+            let remaining = data.len().saturating_sub(at);
+            let mut keys = Vec::with_capacity((count as usize).min(remaining).min(1 << 18));
             for _ in 0..count {
                 let Some(length) = data
                     .get(at..)
@@ -182,8 +190,11 @@ pub(super) fn appinfo_entries(data: &[u8], wanted: &BTreeSet<u32>) -> BTreeMap<u
                 else {
                     return found;
                 };
-                keys.push(String::from_utf8_lossy(&data[at..at + length]).into_owned());
-                at += length + 1;
+                let Some(next) = at.checked_add(length).and_then(|p| p.checked_add(1)) else {
+                    return found;
+                };
+                keys.push(&data[at..at + length]);
+                at = next;
             }
             (Some(keys), table)
         }
@@ -191,24 +202,34 @@ pub(super) fn appinfo_entries(data: &[u8], wanted: &BTreeSet<u32>) -> BTreeMap<u
         _ => return found,
     };
     let mut at = if keys.is_some() { 16 } else { 8 };
-    while let (Some(app), Some(size)) = (u32_at(at), u32_at(at + 4)) {
+    while let (Some(app), Some(size)) = (u32_at(at), at.checked_add(4).and_then(u32_at)) {
         if app == 0 {
             break;
         }
-        let entry_end = at + 8 + size as usize;
+        let Some(entry_end) = at
+            .checked_add(8)
+            .and_then(|header_end| header_end.checked_add(size as usize))
+        else {
+            break;
+        };
         if size < 60 || entry_end > end {
             break;
         }
         if wanted.contains(&app) {
-            let mut cursor = at + 68;
+            let Some(mut cursor) = at.checked_add(68) else {
+                break;
+            };
             if let Some(mut root) = binary_object(data, &mut cursor, entry_end, keys.as_deref(), 0)
             {
                 if let Vdf::Object(entries) = &mut root
-                    && let Some(at) = entries.iter().position(|(key, _)| key == "appinfo")
+                    && let Some(pos) = entries.iter().position(|(key, _)| key == "appinfo")
                 {
-                    root = entries.swap_remove(at).1;
+                    root = entries.swap_remove(pos).1;
                 }
                 found.insert(app, root);
+                if found.len() == wanted.len() {
+                    break;
+                }
             }
         }
         at = entry_end;
@@ -233,7 +254,7 @@ fn binary_object(
     data: &[u8],
     at: &mut usize,
     end: usize,
-    keys: Option<&[String]>,
+    keys: Option<&[&[u8]]>,
     depth: usize,
 ) -> Option<Vdf> {
     binary_object_with(data, at, end, keys, depth, false)
@@ -243,7 +264,7 @@ fn binary_object_with(
     data: &[u8],
     at: &mut usize,
     end: usize,
-    keys: Option<&[String]>,
+    keys: Option<&[&[u8]]>,
     depth: usize,
     allow_eof_root: bool,
 ) -> Option<Vdf> {
@@ -253,16 +274,18 @@ fn binary_object_with(
     let mut entries = vec![];
     let cstring = |at: &mut usize| -> Option<String> {
         let length = data.get(*at..end)?.iter().position(|b| *b == 0)?;
+        let next = (*at).checked_add(length)?.checked_add(1)?;
         let text = String::from_utf8_lossy(&data[*at..*at + length]).into_owned();
-        *at += length + 1;
+        *at = next;
         Some(text)
     };
     let fixed = |at: &mut usize, size: usize| -> Option<u64> {
-        let bytes = data.get(*at..(*at + size).min(end))?;
-        if bytes.len() != size {
+        let slice_end = (*at).checked_add(size)?;
+        if slice_end > end {
             return None;
         }
-        *at += size;
+        let bytes = data.get(*at..slice_end)?;
+        *at = slice_end;
         Some(
             bytes
                 .iter()
@@ -277,7 +300,7 @@ fn binary_object_with(
             return Some(Vdf::Object(entries));
         }
         let key = match keys {
-            Some(keys) => keys.get(fixed(at, 4)? as usize)?.clone(),
+            Some(keys) => String::from_utf8_lossy(keys.get(fixed(at, 4)? as usize)?).into_owned(),
             None => cstring(at)?,
         };
         let value = match kind {

@@ -8,7 +8,7 @@
   import Icon from '../Icon.svelte';
   import { pairingLead, pairingStage, pairingSteps, type PairingFacts } from './pairing-steps';
 
-  let { facts, children }: { facts: PairingFacts; children: Snippet } = $props();
+  let { facts, children, showLead = true }: { facts: PairingFacts; children: Snippet; showLead?: boolean } = $props();
 
   const stage = $derived(pairingStage(facts));
   const steps = $derived(pairingSteps(stage, facts.off));
@@ -16,24 +16,28 @@
 </script>
 
 <div class="cinema {stage}">
-  <ol class="rail" aria-label="Pairing steps">
-    {#each steps as step, index (step.id)}
-      <li class={step.state} aria-current={step.state === 'now' ? 'step' : undefined}>
-        <span class="disc" aria-hidden="true">
-          {#if step.state === 'done'}<Icon name="check" size={14} />{:else}{index + 1}{/if}
-        </span>
-        <span class="title">{step.title}{#if step.state === 'done'}<span class="visually-hidden">: done</span>{/if}</span>
-      </li>
-    {/each}
-  </ol>
-  <p class="lead">{lead}</p>
+  {#if !facts.off || stage === 'ready'}
+    <ol class="rail" aria-label="Pairing steps">
+      {#each steps as step, index (step.id)}
+        <li class={step.state} aria-current={step.state === 'now' ? 'step' : undefined}>
+          <span class="disc" aria-hidden="true">
+            {#if step.state === 'done'}<Icon name="check" size={14} />{:else}{index + 1}{/if}
+          </span>
+          <span class="title">{step.title}{#if step.state === 'done'}<span class="visually-hidden">: done</span>{/if}</span>
+        </li>
+      {/each}
+    </ol>
+  {/if}
+  {#if showLead}
+    <p class="lead" role="status">{#key stage}<span>{lead}</span>{/key}</p>
+  {/if}
   {@render children()}
 </div>
 
 <style>
   .cinema {
     display: grid;
-    gap: var(--space-4);
+    gap: var(--space-3);
     min-width: 0;
   }
   .rail {
@@ -61,9 +65,9 @@
     content: '';
     flex: 1 1 var(--space-5);
     min-width: var(--space-4);
-    height: 2px;
+    height: 1px;
     border-radius: var(--radius-pill);
-    background: var(--line-strong);
+    background: var(--line);
     transition: background-color var(--duration-base) var(--ease-standard);
   }
   li.done:not(:last-child)::after {
@@ -107,12 +111,11 @@
     background: var(--ok);
     color: var(--panel);
   }
+  .lead span { animation: console-fade var(--duration-base) var(--ease-enter); }
   .lead {
-    max-width: 68ch;
+    max-width: 85ch;
+    overflow-wrap: anywhere;
     color: var(--ink-2);
-  }
-  .ready .lead {
-    color: var(--ink);
   }
   /* A phone has room for one title: the current step's. The discs keep the count. */
   @media (max-width: 600px) {

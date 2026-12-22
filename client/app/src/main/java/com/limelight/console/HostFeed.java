@@ -6,17 +6,22 @@ import android.content.ComponentName;
 import android.content.Intent;
 import android.content.ServiceConnection;
 import android.os.IBinder;
+import android.widget.Toast;
 
+import com.limelight.R;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.PairingManager;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * The paired hosts the app knows, for Home and the game detail. It binds the computer manager service as
@@ -24,9 +29,14 @@ import java.util.Map;
  * every change. Use it from the UI thread.
  */
 public final class HostFeed {
+    static final long WAIT_LIMIT_MS = 10_000;
+
     interface Listener {
         /** A host was added or its state changed. */
         void onHostsChanged();
+
+        /** A manual reachability check began or ended, possibly with no change to the PC. */
+        default void onCheckChanged() { }
     }
 
     private final Activity activity;
@@ -34,6 +44,7 @@ public final class HostFeed {
     private final Map<String, ComputerDetails> hosts = new LinkedHashMap<>();
     /** Saved PCs paired before that have not answered yet; on a start each one is like that until its first poll. */
     private final Map<String, ComputerDetails> unanswered = new LinkedHashMap<>();
+    private final Set<String> checks = new HashSet<>();
     private volatile ComputerManagerService.ComputerManagerBinder binder;
     private boolean bound;
     private boolean polling;
@@ -43,6 +54,8 @@ public final class HostFeed {
     private boolean doneWaiting;
     private boolean foreground;
     private Thread waiter;
+    private int connectionGeneration;
+    private int pollGeneration;
 
     private final ServiceConnection connection = new ServiceConnection() {
         @Override
@@ -50,6 +63,7 @@ public final class HostFeed {
             // No binder (as under Robolectric) leaves nothing to wait for.
             if (!(service instanceof ComputerManagerService.ComputerManagerBinder)) return;
             ComputerManagerService.ComputerManagerBinder candidate = (ComputerManagerService.ComputerManagerBinder) service;
+            int generation = ++connectionGeneration;
             // Waiting for the service to be ready can take a while; keep it off the UI thread.
             waiter = new Thread(() -> {
                 if (!candidate.waitForReady() || activity.isFinishing() || activity.isDestroyed()) {
@@ -57,7 +71,7 @@ public final class HostFeed {
                 }
                 List<ComputerDetails> saved = candidate.getSavedComputers();
                 activity.runOnUiThread(() -> {
-                    if (!bound || activity.isFinishing() || activity.isDestroyed()) {
+                    if (generation != connectionGeneration || !bound || activity.isFinishing() || activity.isDestroyed()) {
                         return;
                     }
                     binder = candidate;
@@ -75,8 +89,13 @@ public final class HostFeed {
 
         @Override
         public void onServiceDisconnected(ComponentName name) {
+            connectionGeneration++;
+            pollGeneration++;
+            checks.clear();
+            if (waiter != null) waiter.interrupt();
             binder = null;
             polling = false;
+            listener.onHostsChanged();
         }
     };
 
@@ -96,6 +115,8 @@ public final class HostFeed {
     }
 
     void unbind() {
+        connectionGeneration++;
+        pollGeneration++;
         if (waiter != null) {
             waiter.interrupt();
         }
@@ -105,6 +126,16 @@ public final class HostFeed {
         }
         binder = null;
         polling = false;
+    }
+
+    /** A manual retry after the computer manager never reported its saved PCs. */
+    void retryBinding() {
+        if (binder != null || !foreground) return;
+        unbind();
+        reported = false;
+        doneWaiting = false;
+        bind();
+        listener.onHostsChanged();
     }
 
     private static final long STREAM_RETURN_WINDOW_MS = 10_000L;
@@ -142,6 +173,8 @@ public final class HostFeed {
     }
 
     void pause() {
+        pollGeneration++;
+        checks.clear();
         foreground = false;
         ComputerManagerService.ComputerManagerBinder current = binder;
         if (current != null && polling) {
@@ -156,12 +189,13 @@ public final class HostFeed {
             return;
         }
         polling = true;
+        final int generation = ++pollGeneration;
         current.startPolling(new ComputerManagerListener() {
             @Override
             public void notifyComputerUpdated(ComputerDetails details) {
                 ComputerDetails copy = new ComputerDetails(details);
                 activity.runOnUiThread(() -> {
-                    if (activity.isFinishing() || activity.isDestroyed()) {
+                    if (generation != pollGeneration || !foreground || activity.isFinishing() || activity.isDestroyed()) {
                         return;
                     }
                     update(copy);
@@ -235,9 +269,68 @@ public final class HostFeed {
         return !doneWaiting && (!reported || !unanswered.isEmpty());
     }
 
+    boolean checking(String uuid) {
+        return !doneWaiting && unanswered.containsKey(uuid);
+    }
+
+    boolean rechecking() {
+        return !checks.isEmpty();
+    }
+
+    boolean rechecking(String uuid) {
+        return checks.contains(uuid);
+    }
+
+    static boolean samePc(ComputerDetails shown, ComputerDetails current) {
+        return shown != null && current != null && shown.uuid != null && shown.uuid.equals(current.uuid)
+                && current.pairState == PairingManager.PairState.PAIRED
+                && Objects.equals(shown.serverCert, current.serverCert);
+    }
+
+    /** A Check again press is only a poll of the selected PC, even if it came online since the button was drawn. */
+    void checkAgain(ComputerDetails expected) {
+        if (!foreground || expected == null || activity.isFinishing() || activity.isDestroyed()) return;
+        ComputerManagerService.ComputerManagerBinder manager = binder;
+        String uuid = expected.uuid;
+        ComputerDetails pc = host(uuid);
+        if (manager == null) {
+            Toast.makeText(activity, R.string.error_manager_not_running, Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!OfflineLook.isAway(pc) || !samePc(expected, pc) || checking(uuid) || !checks.add(uuid)) return;
+        final int generation = pollGeneration;
+        listener.onCheckChanged();
+        new Thread(() -> {
+            ComputerDetails result = poll(manager, uuid);
+            activity.runOnUiThread(() -> {
+                if (generation != pollGeneration || manager != binder || !foreground
+                        || activity.isFinishing() || activity.isDestroyed()) return;
+                checks.remove(uuid);
+                // The manager also delivers events through startPolling. Never overwrite a newer report.
+                if (result != null && uuid.equals(result.uuid) && host(uuid) == pc) update(result);
+                listener.onCheckChanged();
+                ComputerDetails current = host(uuid);
+                if (!samePc(pc, current)) return;
+                int status = result == null ? R.string.error_manager_not_running
+                        : current.state == ComputerDetails.State.ONLINE ? R.string.pc_status_online : R.string.pc_offline;
+                Toast.makeText(activity, activity.getString(R.string.settings_joined,
+                        current.displayName(), activity.getString(status)), Toast.LENGTH_SHORT).show();
+            });
+        }, "console-check-pc").start();
+    }
+
+    private static ComputerDetails poll(ComputerManagerService.ComputerManagerBinder manager, String uuid) {
+        try {
+            return manager.pollComputerNow(uuid);
+        } catch (RuntimeException e) {
+            com.limelight.LimeLog.warning("Could not check the saved PC: " + e);
+            return null;
+        }
+    }
+
     /**
-     * Ends the wait after a while: the saved PCs that have not answered show as offline, and a manager that
-     * never became ready leaves Home to say there are no PCs, instead of loading on forever.
+     * Saved PCs that never answer appear offline when this wait ends. A manager that never became
+     * ready leaves Home to offer a retry without guessing how many PCs are saved.
      */
     void stopWaiting() {
         if (doneWaiting) {

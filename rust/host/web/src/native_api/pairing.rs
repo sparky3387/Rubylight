@@ -79,12 +79,16 @@ pub async fn requests(State(h): State<Shared>, Extension(c): Extension<Connectio
 }
 
 /// Sends the PIN to the waiting request, as the console does, and registers
-/// the approval first so the handshake finds it.
+/// the approval first so the handshake finds it. Re-reads live pairing and
+/// permissions right before touching `h.pins` so revocations while the body
+/// streamed in take effect immediately.
 fn send_pin(
-    h: &Host,
-    client: &Client,
+    h: &Shared,
+    connection: &Connection,
     body: &PairingApprove,
-) -> Result<(String, IpAddr, oneshot::Receiver<Outcome>), Failure> {
+) -> Result<(String, String, IpAddr, oneshot::Receiver<Outcome>), Failure> {
+    let client = caller(h, connection)?;
+    require_approver(&client)?;
     let mut pins = h.pins.lock().unwrap_or_else(PoisonError::into_inner);
     let request = pins
         .get(&body.id)
@@ -150,7 +154,7 @@ fn send_pin(
         approvals(h).running.remove(&body.id);
         return Err(no_request());
     }
-    Ok((device, address, receiver))
+    Ok((client.name, device, address, receiver))
 }
 
 /// `POST /pairing/approve`: answers once the new device has finished, or
@@ -160,15 +164,14 @@ pub async fn approve(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let client = caller(&h, &c)?;
-    require_approver(&client)?;
+    require_approver(&caller(&h, &c)?)?;
     let body: PairingApprove =
         serde_json::from_slice(&read_body(request).await?).map_err(invalid)?;
     if body.pin.len() != 4 || !body.pin.bytes().all(|c| c.is_ascii_digit()) {
         return Err(Failure::new(ErrorCode::InvalidValue, "The PIN has four digits.").into());
     }
-    let (device, address, receiver) = send_pin(&h, &client, &body)?;
-    tracing::info!(approver = %client.name, client = %device, %address, "PIN sent for a pairing approved from another device");
+    let (approver, device, address, receiver) = send_pin(&h, &c, &body)?;
+    tracing::info!(approver = %approver, client = %device, %address, "PIN sent for a pairing approved from another device");
     match tokio::time::timeout(HANDSHAKE_WAIT, receiver).await {
         Ok(Ok(Outcome::Paired)) => Ok(json(StatusCode::OK, &PairingApproved { name: device })),
         Ok(Ok(Outcome::WrongPin)) => Err(Failure::new(
@@ -190,7 +193,7 @@ pub async fn approve(
                 .get_mut(&body.id)
                 .is_some_and(|approval| approval.outcome.take().is_some());
             if quiet {
-                tracing::warn!(approver = %client.name, client = %device, %address, "Pairing approval: the device did not finish");
+                tracing::warn!(approver = %approver, client = %device, %address, "Pairing approval: the device did not finish");
                 loud_strike(&h, address, &device);
             }
             Err(Failure::new(
@@ -208,9 +211,10 @@ pub async fn deny(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
+    require_approver(&caller(&h, &c)?)?;
+    let body: PairingDeny = serde_json::from_slice(&read_body(request).await?).map_err(invalid)?;
     let client = caller(&h, &c)?;
     require_approver(&client)?;
-    let body: PairingDeny = serde_json::from_slice(&read_body(request).await?).map_err(invalid)?;
     let removed = h
         .pins
         .lock()

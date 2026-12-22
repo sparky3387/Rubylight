@@ -31,8 +31,12 @@ import androidx.activity.ComponentActivity;
 import androidx.activity.OnBackPressedCallback;
 import androidx.annotation.DrawableRes;
 import androidx.core.content.res.ResourcesCompat;
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import com.google.android.material.button.MaterialButton;
+import com.google.android.material.color.MaterialColors;
 import com.limelight.R;
 
 import java.util.ArrayList;
@@ -116,19 +120,29 @@ public final class GlassFilterPopover {
 
         button.setBackgroundTintList(null);
         button.setIconResource(openActive ? R.drawable.ic_glass_up : R.drawable.ic_glass_down);
+        int focusStroke = Math.max(Math.round(density * (hc ? 4f : 2.5f)),
+                res.getDimensionPixelSize(hc ? R.dimen.nj_hc_focus_ring_width : R.dimen.dialog_button_ring));
 
         if (openActive) {
             int fill = hc ? ResourcesCompat.getColor(res, R.color.nj_hc_popover_fill, null)
                     : day ? 0xFF141720 : 0xFFFFFFFF;
             int ink = hc ? ResourcesCompat.getColor(res, R.color.nj_hc_popover_ink, null)
                     : day ? 0xFFF5F7FA : 0xFF0B0D12;
-            GradientDrawable shape = new GradientDrawable();
-            shape.setCornerRadius(radius);
-            shape.setColor(fill);
+            int focusRing = hc ? ink : day ? 0xFFFFFFFF : ResourcesCompat.getColor(res, R.color.nj_color_moon, null);
+            GradientDrawable restShape = new GradientDrawable();
+            restShape.setCornerRadius(radius);
+            restShape.setColor(fill);
             if (hc) {
-                shape.setStroke(Math.max(1, Math.round(density * 2f)), ink);
+                restShape.setStroke(Math.max(1, Math.round(density * 2f)), ink);
             }
-            button.setBackground(shape);
+            GradientDrawable focusedShape = new GradientDrawable();
+            focusedShape.setCornerRadius(radius);
+            focusedShape.setColor(fill);
+            focusedShape.setStroke(focusStroke, focusRing);
+            StateListDrawable triggerStates = new StateListDrawable();
+            triggerStates.addState(new int[] {android.R.attr.state_focused}, focusedShape);
+            triggerStates.addState(new int[] {}, restShape);
+            button.setBackground(triggerStates);
             button.setTextColor(ink);
             button.setIconTint(ColorStateList.valueOf(ink));
             button.setElevation(8f * density);
@@ -137,32 +151,52 @@ public final class GlassFilterPopover {
 
         int ink = ResourcesCompat.getColor(res, hc ? R.color.nj_hc_color_label
                 : day ? R.color.nj_day_color_label : R.color.nj_color_label, null);
+        int restRing = MaterialColors.getColor(context, R.attr.glassRing, day ? 0xFF0B0D12 : 0xFFFFFFFF);
         if (hc) {
+            int solidFill = ResourcesCompat.getColor(res, R.color.nj_glass_chrome_solid_fill, null);
             GradientDrawable solid = new GradientDrawable();
             solid.setCornerRadius(radius);
-            solid.setColor(ResourcesCompat.getColor(res, R.color.nj_glass_chrome_solid_fill, null));
+            solid.setColor(solidFill);
             solid.setStroke(Math.max(1, Math.round(density * 2f)),
                     ResourcesCompat.getColor(res, R.color.nj_hc_color_rim, null));
-            button.setBackground(solid);
+            GradientDrawable focusedSolid = new GradientDrawable();
+            focusedSolid.setCornerRadius(radius);
+            focusedSolid.setColor(solidFill);
+            focusedSolid.setStroke(focusStroke, restRing);
+            StateListDrawable triggerStates = new StateListDrawable();
+            triggerStates.addState(new int[] {android.R.attr.state_focused}, focusedSolid);
+            triggerStates.addState(new int[] {}, solid);
+            button.setBackground(triggerStates);
         } else {
-            // Sculpted translucent liquid-glass resting trigger with curved top catchlight.
-            GradientDrawable base = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                    day ? new int[] {0xD8FFFFFF, 0xCCEEF2F8} : new int[] {0xC8282E40, 0xB8171B26});
-            base.setCornerRadius(radius);
-            base.setStroke(Math.max(1, Math.round(density)), day ? 0x260F172A : 0x45FFFFFF);
-
-            GradientDrawable sheen = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
-                    new int[] {day ? 0x40FFFFFF : 0x2EFFFFFF, 0x00FFFFFF});
-            sheen.setCornerRadius(radius);
-
-            LayerDrawable layered = new LayerDrawable(new Drawable[] {base, sheen});
-            int inset = Math.max(1, Math.round(density));
-            layered.setLayerInset(1, inset, inset, inset, inset);
-            button.setBackground(layered);
+            // Sculpted translucent liquid-glass resting trigger with curved top catchlight and crisp focus ring.
+            Drawable rest = liquidTriggerLayer(density, radius, day, false, focusStroke, restRing);
+            Drawable focused = liquidTriggerLayer(density, radius, day, true, focusStroke, restRing);
+            StateListDrawable triggerStates = new StateListDrawable();
+            triggerStates.addState(new int[] {android.R.attr.state_focused}, focused);
+            triggerStates.addState(new int[] {}, rest);
+            button.setBackground(triggerStates);
         }
         button.setTextColor(ink);
         button.setIconTint(ColorStateList.valueOf(ink));
         button.setElevation(4f * density);
+    }
+
+    private static Drawable liquidTriggerLayer(float density, float radius, boolean day, boolean focused,
+                                               int focusStroke, int focusRing) {
+        GradientDrawable base = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                day ? new int[] {0xD8FFFFFF, 0xCCEEF2F8} : new int[] {0xC8282E40, 0xB8171B26});
+        base.setCornerRadius(radius);
+        base.setStroke(focused ? focusStroke : Math.max(1, Math.round(density)),
+                focused ? focusRing : (day ? 0x260F172A : 0x45FFFFFF));
+
+        GradientDrawable sheen = new GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM,
+                new int[] {day ? 0x40FFFFFF : 0x2EFFFFFF, 0x00FFFFFF});
+        sheen.setCornerRadius(radius);
+
+        LayerDrawable layered = new LayerDrawable(new Drawable[] {base, sheen});
+        int inset = focused ? focusStroke : Math.max(1, Math.round(density));
+        layered.setLayerInset(1, inset, inset, inset, inset);
+        return layered;
     }
 
     /** Shows the inverted popover anchored below {@code anchor}. */
@@ -317,6 +351,19 @@ public final class GlassFilterPopover {
         int rowMarginH = Math.round(8f * density);
         List<View> rows = new ArrayList<>(options.size());
 
+        int rowFocusStroke = Math.max(Math.round(density * (hc ? 4f : 2.5f)),
+                res.getDimensionPixelSize(hc ? R.dimen.nj_hc_focus_ring_width : R.dimen.dialog_button_ring));
+        // >= 5.3:1 focus rings on both selected and unselected inverted rows across Night, Day, OLED, and HC.
+        int selectedFocusRing = hc ? 0xFFFFFFFF
+                : day ? 0xFF0B0D12 : ResourcesCompat.getColor(res, R.color.nj_color_moon_ink, null);
+        int unselectedFocusRing = hc ? 0xFF000000
+                : day ? 0xFFFFFFFF : ResourcesCompat.getColor(res, R.color.nj_color_moon, null);
+        CharSequence paneTitle = anchor instanceof TextView && ((TextView) anchor).getText().length() > 0
+                ? ((TextView) anchor).getText()
+                : (anchor != null && anchor.getContentDescription() != null
+                        ? anchor.getContentDescription() : activity.getString(R.string.console_all_games_title));
+        ViewCompat.setAccessibilityPaneTitle(card, paneTitle);
+
         for (int i = 0; i < options.size(); i++) {
             Option option = options.get(i);
             LinearLayout row = new LinearLayout(activity);
@@ -330,7 +377,8 @@ public final class GlassFilterPopover {
             row.setTag(option.key);
             row.setSelected(option.selected);
             row.setBackground(rowBackground(density, option.selected ? selectedFill : Color.TRANSPARENT,
-                    option.selected ? selectedFill : hoverFill));
+                    option.selected ? selectedFill : hoverFill,
+                    option.selected ? selectedFocusRing : unselectedFocusRing, rowFocusStroke));
 
             int rowInk = option.selected ? selectedInk : ink;
             int rowCountInk = option.selected ? selectedCountInk : inkSecondary;
@@ -397,21 +445,30 @@ public final class GlassFilterPopover {
 
         int screenW = res.getDisplayMetrics().widthPixels;
         int screenH = res.getDisplayMetrics().heightPixels;
-        int cardW = Math.min(Math.round(284f * density), Math.max(Math.round(220f * density), screenW - Math.round(32f * density)));
-        int maxH = Math.round(screenH * 0.58f);
+        WindowInsetsCompat rootInsets = ViewCompat.getRootWindowInsets(root);
+        Insets safe = rootInsets == null ? Insets.NONE
+                : rootInsets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+        int margin = Math.round(16f * density);
+        int usableW = Math.max(Math.round(220f * density), screenW - safe.left - safe.right - margin * 2);
+        int cardW = Math.min(Math.round(284f * density), usableW);
 
         int[] rootLoc = new int[2];
         int[] anchorLoc = new int[2];
         root.getLocationInWindow(rootLoc);
         if (anchor != null) anchor.getLocationInWindow(anchorLoc);
-        int margin = Math.round(16f * density);
-        int left = anchor == null ? margin : Math.max(margin, Math.min(anchorLoc[0] - rootLoc[0], screenW - cardW - margin));
-        int top = anchor == null ? Math.round(96f * density)
-                : Math.min(anchorLoc[1] - rootLoc[1] + anchor.getHeight() + Math.round(10f * density), screenH - Math.round(180f * density));
+        int minLeft = safe.left + margin;
+        int maxLeft = Math.max(minLeft, screenW - safe.right - cardW - margin);
+        int left = anchor == null ? minLeft : Math.max(minLeft, Math.min(anchorLoc[0] - rootLoc[0], maxLeft));
+        int minTop = safe.top + margin;
+        int maxTop = Math.max(minTop, screenH - safe.bottom - Math.round(180f * density));
+        int top = anchor == null ? Math.max(minTop, Math.round(96f * density))
+                : Math.max(minTop, Math.min(anchorLoc[1] - rootLoc[1] + anchor.getHeight() + Math.round(10f * density), maxTop));
+        int maxH = Math.min(Math.round(screenH * 0.58f),
+                Math.max(Math.round(180f * density), screenH - safe.bottom - top - margin));
 
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(cardW, ViewGroup.LayoutParams.WRAP_CONTENT);
         cardLp.leftMargin = left;
-        cardLp.topMargin = Math.max(margin, top);
+        cardLp.topMargin = top;
         overlay.addView(card, cardLp);
 
         // Clamp tall lists cleanly within screen bounds.
@@ -427,7 +484,7 @@ public final class GlassFilterPopover {
 
         root.addView(overlay, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        if (!Motion.reduced(activity)) {
+        if (Motion.canAnimate(activity)) {
             card.setTranslationY(-10f * density);
             card.setAlpha(0f);
             card.animate().alpha(1f).setDuration(120).start();
@@ -448,19 +505,25 @@ public final class GlassFilterPopover {
         return popover;
     }
 
-    private static Drawable rowBackground(float density, int restFill, int activeFill) {
+    private static Drawable rowBackground(float density, int restFill, int activeFill,
+                                          int focusRingColor, int focusStrokePx) {
         float r = 12f * density;
         GradientDrawable normal = new GradientDrawable();
         normal.setCornerRadius(r);
         normal.setColor(restFill);
 
+        GradientDrawable hovered = new GradientDrawable();
+        hovered.setCornerRadius(r);
+        hovered.setColor(activeFill);
+
         GradientDrawable focused = new GradientDrawable();
         focused.setCornerRadius(r);
         focused.setColor(activeFill);
+        focused.setStroke(focusStrokePx, focusRingColor);
 
         StateListDrawable states = new StateListDrawable();
         states.addState(new int[] {android.R.attr.state_focused}, focused);
-        states.addState(new int[] {android.R.attr.state_hovered}, focused);
+        states.addState(new int[] {android.R.attr.state_hovered}, hovered);
         states.addState(new int[] {}, normal);
 
         GradientDrawable mask = new GradientDrawable();

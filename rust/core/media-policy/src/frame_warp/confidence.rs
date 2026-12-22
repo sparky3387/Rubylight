@@ -50,6 +50,7 @@ const CORRELATION_CUT: f32 = 0.25;
 const MOTION_SURE: f32 = 0.3;
 /// The coarse block picture: columns and rows.
 const BLOCKS: (usize, usize) = (16, 9);
+const BLOCK_COUNT: usize = BLOCKS.0 * BLOCKS.1;
 /// The HUD's steadiness moves this far toward each new mask's overlap with the last.
 const HUD_RATE: f32 = 0.5;
 
@@ -73,29 +74,122 @@ impl Scene {
     }
 }
 
-/// How alike `prev` and `cur` are; `None` when their sizes differ.
-pub fn scene_change(prev: &Thumbnail, cur: &Thumbnail) -> Option<Scene> {
-    if (prev.width, prev.height) != (cur.width, cur.height)
-        || prev.luma.len() != cur.luma.len()
-        || cur.luma.is_empty()
-    {
+/// Precomputed per-thumbnail histogram and coarse block luma means for [`scene_change_stats`].
+#[derive(Clone, Debug)]
+pub(crate) struct ThumbnailStats {
+    width: usize,
+    height: usize,
+    len: usize,
+    at_us: u64,
+    sample: [u8; 3],
+    histogram: [u32; BINS],
+    blocks: [f32; BLOCK_COUNT],
+    block_mean: f32,
+}
+
+impl ThumbnailStats {
+    pub(crate) fn matches(&self, t: &Thumbnail) -> bool {
+        let len = t.luma.len();
+        self.width == t.width
+            && self.height == t.height
+            && self.len == len
+            && self.at_us == t.at_us
+            && len > 0
+            && self.sample == [t.luma[0], t.luma[len / 2], t.luma[len - 1]]
+    }
+}
+
+/// Computes the luma histogram and coarse [`BLOCKS`] means of `t` without heap allocations.
+pub(crate) fn thumbnail_stats(t: &Thumbnail) -> Option<ThumbnailStats> {
+    if t.width == 0 || t.height == 0 || t.luma.is_empty() || t.luma.len() != t.width * t.height {
         return None;
     }
-    let histogram = |t: &Thumbnail| {
-        let mut bins = [0u32; BINS];
-        for value in &t.luma {
-            bins[usize::from(*value) * BINS / 256] += 1;
+    const { assert!(BINS == 32) };
+    let (columns, rows) = BLOCKS;
+
+    // 4-way unrolled histogram breaks store-to-load forwarding stalls on flat regions.
+    let mut h0 = [0u32; BINS];
+    let mut h1 = [0u32; BINS];
+    let mut h2 = [0u32; BINS];
+    let mut h3 = [0u32; BINS];
+    let (chunks, rem) = t.luma.as_chunks::<4>();
+    for &[a, b, c, d] in chunks {
+        h0[(a >> 3) as usize] += 1;
+        h1[(b >> 3) as usize] += 1;
+        h2[(c >> 3) as usize] += 1;
+        h3[(d >> 3) as usize] += 1;
+    }
+    for &v in rem {
+        h0[(v >> 3) as usize] += 1;
+    }
+    let mut histogram = [0u32; BINS];
+    for i in 0..BINS {
+        histogram[i] = h0[i] + h1[i] + h2[i] + h3[i];
+    }
+
+    // Exact block boundaries matching `idx = (coord * blocks) / dim` without per-pixel division.
+    let x_edges: [usize; BLOCKS.0 + 1] = core::array::from_fn(|c| (c * t.width).div_ceil(columns));
+    let y_edges: [usize; BLOCKS.1 + 1] = core::array::from_fn(|r| (r * t.height).div_ceil(rows));
+
+    let mut sums = [0u32; BLOCK_COUNT];
+    for r in 0..rows {
+        let y0 = y_edges[r];
+        let y1 = y_edges[r + 1];
+        let block_row = r * columns;
+        for y in y0..y1 {
+            let row_slice = &t.luma[y * t.width..(y + 1) * t.width];
+            for c in 0..columns {
+                let mut span_sum = 0u32;
+                for &value in &row_slice[x_edges[c]..x_edges[c + 1]] {
+                    span_sum += u32::from(value);
+                }
+                sums[block_row + c] += span_sum;
+            }
         }
-        bins
-    };
-    let (a, b) = (histogram(prev), histogram(cur));
-    let overlap: u32 = a.iter().zip(&b).map(|(x, y)| (*x).min(*y)).sum();
-    let histogram = overlap as f32 / cur.luma.len() as f32;
-    let (pa, pb) = (blocks(prev), blocks(cur));
-    let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
-    let (ma, mb) = (mean(&pa), mean(&pb));
+    }
+
+    let mut blocks = [0.0f32; BLOCK_COUNT];
+    let mut sum_means = 0.0f32;
+    for r in 0..rows {
+        let bh = y_edges[r + 1] - y_edges[r];
+        let block_row = r * columns;
+        for c in 0..columns {
+            let bw = x_edges[c + 1] - x_edges[c];
+            let count = (bw * bh).max(1) as f32;
+            let idx = block_row + c;
+            let mean = sums[idx] as f32 / count;
+            blocks[idx] = mean;
+            sum_means += mean;
+        }
+    }
+    let len = t.luma.len();
+    Some(ThumbnailStats {
+        width: t.width,
+        height: t.height,
+        len,
+        at_us: t.at_us,
+        sample: [t.luma[0], t.luma[len / 2], t.luma[len - 1]],
+        histogram,
+        blocks,
+        block_mean: sum_means / BLOCK_COUNT as f32,
+    })
+}
+
+/// How alike two thumbnails are from their precomputed [`ThumbnailStats`].
+pub(crate) fn scene_change_stats(prev: &ThumbnailStats, cur: &ThumbnailStats) -> Option<Scene> {
+    if (prev.width, prev.height) != (cur.width, cur.height) || prev.len != cur.len || cur.len == 0 {
+        return None;
+    }
+    let overlap: u32 = prev
+        .histogram
+        .iter()
+        .zip(&cur.histogram)
+        .map(|(x, y)| (*x).min(*y))
+        .sum();
+    let histogram = overlap as f32 / cur.len as f32;
+    let (ma, mb) = (prev.block_mean, cur.block_mean);
     let (mut ab, mut aa, mut bb) = (0.0f32, 0.0f32, 0.0f32);
-    for (x, y) in pa.iter().zip(&pb) {
+    for (x, y) in prev.blocks.iter().zip(&cur.blocks) {
         ab += (x - ma) * (y - mb);
         aa += (x - ma) * (x - ma);
         bb += (y - mb) * (y - mb);
@@ -116,23 +210,17 @@ pub fn scene_change(prev: &Thumbnail, cur: &Thumbnail) -> Option<Scene> {
     })
 }
 
-/// The mean luma of each block of the [`BLOCKS`] grid.
-fn blocks(t: &Thumbnail) -> Vec<f32> {
-    let (columns, rows) = BLOCKS;
-    let mut sums = vec![0.0f32; columns * rows];
-    let mut counts = vec![0u32; columns * rows];
-    for y in 0..t.height {
-        let row = (y * rows / t.height.max(1)).min(rows - 1);
-        for x in 0..t.width {
-            let column = (x * columns / t.width.max(1)).min(columns - 1);
-            sums[row * columns + column] += f32::from(t.luma[y * t.width + x]);
-            counts[row * columns + column] += 1;
-        }
+/// How alike `prev` and `cur` are; `None` when their sizes differ.
+pub fn scene_change(prev: &Thumbnail, cur: &Thumbnail) -> Option<Scene> {
+    if (prev.width, prev.height) != (cur.width, cur.height)
+        || prev.luma.len() != cur.luma.len()
+        || cur.luma.is_empty()
+    {
+        return None;
     }
-    sums.iter()
-        .zip(&counts)
-        .map(|(sum, count)| sum / (*count).max(1) as f32)
-        .collect()
+    let prev = thumbnail_stats(prev)?;
+    let cur = thumbnail_stats(cur)?;
+    scene_change_stats(&prev, &cur)
 }
 
 /// The calibration and confidence states of design 04.
@@ -161,7 +249,6 @@ pub struct Confidence {
     cursor_recent: [[i32; 2]; 4],
     cursor_recent_len: usize,
     cursor_anchor: Option<[i32; 2]>,
-    cursor_anchor_since_us: Option<u64>,
     cursor_recenter_hits: u32,
     cursor_still_since_us: Option<u64>,
     cursor_pinned: bool,
@@ -190,7 +277,6 @@ impl Confidence {
             cursor_recent: [[0; 2]; 4],
             cursor_recent_len: 0,
             cursor_anchor: None,
-            cursor_anchor_since_us: None,
             cursor_recenter_hits: 0,
             cursor_still_since_us: None,
             cursor_pinned: false,
@@ -221,7 +307,6 @@ impl Confidence {
         self.cursor_pos = None;
         self.cursor_recent_len = 0;
         self.cursor_anchor = None;
-        self.cursor_anchor_since_us = None;
         self.cursor_recenter_hits = 0;
         self.cursor_still_since_us = None;
         self.cursor_pinned = false;
@@ -241,7 +326,6 @@ impl Confidence {
                 self.cursor_pos = None;
                 self.cursor_recent_len = 0;
                 self.cursor_anchor = None;
-                self.cursor_anchor_since_us = None;
                 self.cursor_recenter_hits = 0;
                 self.cursor_still_since_us = None;
                 self.cursor_pinned = false;
@@ -274,7 +358,6 @@ impl Confidence {
                     // an in-box pixel identifies the true recenter anchor without hijacking an
                     // already-confirmed anchor (`cursor_recenter_hits >= 2` returns above).
                     self.cursor_anchor = Some(p);
-                    self.cursor_anchor_since_us = self.cursor_anchor_since_us.or(Some(at_us));
                     self.cursor_recenter_hits = 1;
                     self.cursor_recent_len = 0;
                     self.cursor_pos = Some(p);
@@ -282,7 +365,6 @@ impl Confidence {
                 }
                 if !within_anchor || self.cursor_anchor.is_none() {
                     self.cursor_anchor = Some(p);
-                    self.cursor_anchor_since_us = Some(at_us);
                     self.cursor_recenter_hits = 0;
                     self.cursor_recent_len = 0;
                 } else {
@@ -336,11 +418,11 @@ impl Confidence {
             if self.pitch_misses >= SPIKES {
                 self.pitch_clamped_until_us = Some(at_us + SPIKE_HOLD_US);
             }
-        } else if predicted[1].abs() >= CHECK_MIN
-            && axis_share(measured[1], predicted[1]) >= CONFIRMED
-        {
+        } else if predicted[1].abs() >= CHECK_MIN {
             self.pitch_misses = 0;
-            self.pitch_clamped_until_us = None;
+            if axis_share(measured[1], predicted[1]) >= CONFIRMED {
+                self.pitch_clamped_until_us = None;
+            }
         }
 
         let yaw_ok =
@@ -351,6 +433,17 @@ impl Confidence {
             self.confirms += 1;
             if self.confirms >= CONFIRM {
                 self.spike_until_us = None;
+            }
+            if self.cursor
+                && !self.cursor_pinned
+                && self
+                    .cursor_still_since_us
+                    .is_some_and(|since| at_us.saturating_sub(since) >= CURSOR_PINNED_AFTER_US)
+            {
+                self.cursor_confirms += 1;
+                if self.cursor_confirms >= CONFIRM {
+                    self.cursor_pinned = true;
+                }
             }
             return;
         }

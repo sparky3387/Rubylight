@@ -55,7 +55,6 @@
     <string name="connection_test_failed">Velocidad no medida: la prueba ha fallado</string>
     <string name="pair_connection_fix">Usa la misma red e inicia la aplicación de transmisión del PC.\nComprueba su cortafuegos y vuelve a intentarlo.</string>
     <string name="pair_try_again">Reintentar</string>
-    <string name="discovery_add">Añadir un PC manualmente</string>
     <string name="discovery_help">Ayuda con la vinculación</string>
     <string name="wol_help_title">Configurar Wake-on-LAN</string>
     <string name="wol_help_text">Activa un PC suspendido desde este dispositivo. El PC necesita Wake-on-LAN activado y una conexión de red por cable, y este dispositivo debe haberse conectado a él una vez mientras estaba encendido.</string>

@@ -25,7 +25,7 @@ fn a_started_session_tells_the_launchs_routes_its_instances() {
             client: &client("A", false),
             game: Game::Background(&apps[1]),
             size: (1280, 720),
-            config: &Config::default(),
+            config: &Config::parse("background_mode = coop_helper").unwrap(),
             warnings: Default::default(),
             release_parked: &|| Ok(()),
             instances: Some(routes.clone()),
@@ -148,11 +148,18 @@ fn a_background_stream_nucleus_cannot_run_is_refused_with_the_reason() {
         "{}",
         refused.message
     );
-    // Values earlier builds wrote run in Nucleus Co-op.
-    for old in ["auto", "child_session", "virtual_display"] {
+    // A previous mode is never permission to start the helper.
+    for old in [
+        "workstation",
+        "auto",
+        "child_session",
+        "virtual_display",
+        "nucleus",
+    ] {
         let config = Config::parse(&format!("background_mode = {old}\n")).unwrap();
-        let seat = background(&registry, &apps[1], old, &owner, &config).unwrap();
-        assert!(registry.end(seat.session), "{old}");
+        let err = background(&registry, &apps[1], old, &owner, &config).unwrap_err();
+        assert_eq!(err.status, 503);
+        assert!(err.message.contains("isolated Windows session"));
     }
     // Where Nucleus Co-op can't run, the reason.
     registry.use_pc(Arc::new(fake::Pc::unavailable()));
@@ -162,7 +169,7 @@ fn a_background_stream_nucleus_cannot_run_is_refused_with_the_reason() {
         unavailable.message,
         "Portal 2 can't stream in the background: not on this test PC"
     );
-    assert_eq!(pc.started.lock().unwrap().len(), 3);
+    assert!(pc.started.lock().unwrap().is_empty());
 }
 
 #[test]

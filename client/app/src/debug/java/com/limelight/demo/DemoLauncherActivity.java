@@ -17,6 +17,10 @@ import com.limelight.ui.AppTheme;
 
 import java.io.IOException;
 
+/**
+ * Entry activity for offline demo mode that applies intent flags for layout, theme, glass tier,
+ * and fixtures before launching the requested demo screen.
+ */
 public final class DemoLauncherActivity extends Activity {
     @Override protected void attachBaseContext(Context base) {
         super.attachBaseContext(new DemoContext(base));

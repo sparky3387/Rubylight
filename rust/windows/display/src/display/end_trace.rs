@@ -464,7 +464,7 @@ fn displays() -> Vec<DisplayState> {
             LPARAM((&mut handles as *mut Vec<HMONITOR>) as isize),
         );
     }
-    let known = super::monitors().unwrap_or_default();
+    let known = super::basic_monitors().unwrap_or_default();
     handles
         .into_iter()
         .filter_map(|handle| {

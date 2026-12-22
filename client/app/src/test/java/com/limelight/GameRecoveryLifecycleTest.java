@@ -533,4 +533,56 @@ public class GameRecoveryLifecycleTest {
             cleanupRecovery(game);
         }
     }
+
+    /** AAU-17: readCoverInto posts cover updates to the UI thread and skips connectingCover / leaks on teardown. */
+    @Test public void asyncCoverReadIgnoresConnectingCoverOnceConnectedAndDropsCoversOnDestroy() throws Exception {
+        Game game = establishedGame();
+        String uuid = "pc-cover-test";
+        String art = "app-art-test";
+        game.getIntent().putExtra(Game.EXTRA_PC_UUID, uuid).putExtra(Game.EXTRA_APP_ART_KEY, art);
+        java.io.File coverFile = new com.limelight.grid.assets.DiskAssetLoader(game).getFile(uuid, art);
+        coverFile.getParentFile().mkdirs();
+        android.graphics.Bitmap src = android.graphics.Bitmap.createBitmap(16, 16, android.graphics.Bitmap.Config.ARGB_8888);
+        try (java.io.FileOutputStream out = new java.io.FileOutputStream(coverFile)) {
+            assertTrue(src.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, out));
+        } finally {
+            src.recycle();
+        }
+        try {
+            com.limelight.ui.ConnectingScreen spinner = ReflectionHelpers.getField(game, "spinner");
+            if (spinner == null) {
+                spinner = com.limelight.ui.ConnectingScreen.show(game, "Game", "PC", "Connecting", null, () -> {});
+                ReflectionHelpers.setField(game, "spinner", spinner);
+            }
+            // Simulate already connected before the UI callback lands.
+            ReflectionHelpers.setField(game, "connected", true);
+            ReflectionHelpers.setField(game.streamConnection, "connectingCover", null);
+            ReflectionHelpers.setField(game.streamConnection, "menuCover", null);
+
+            game.streamConnection.readCoverInto(spinner);
+            long deadline = System.currentTimeMillis() + 3000;
+            while (System.currentTimeMillis() < deadline) {
+                boolean alive = false;
+                for (Thread t : Thread.getAllStackTraces().keySet()) {
+                    if ("Connecting cover".equals(t.getName()) && t.isAlive()) { alive = true; break; }
+                }
+                if (!alive) break;
+                Thread.sleep(10);
+            }
+            assertNull("worker thread must not mutate connectingCover before UI post",
+                    ReflectionHelpers.getField(game.streamConnection, "connectingCover"));
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertNull("connected stream does not repopulate connectingCover",
+                    ReflectionHelpers.getField(game.streamConnection, "connectingCover"));
+            assertNotNull("menuCover is updated on UI thread",
+                    ReflectionHelpers.getField(game.streamConnection, "menuCover"));
+
+            cleanupRecovery(game);
+            game.onDestroy();
+            assertNull(ReflectionHelpers.getField(game.streamConnection, "menuCover"));
+            assertNull(ReflectionHelpers.getField(game.streamConnection, "connectingCover"));
+        } finally {
+            coverFile.delete();
+        }
+    }
 }

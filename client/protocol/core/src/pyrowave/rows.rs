@@ -33,10 +33,17 @@ pub fn row_steps(width: u32, height: u32, chroma444: bool) -> Vec<u16> {
             if level == 0 && component != 0 && !chroma444 {
                 continue;
             }
-            let (across, down) = ((stride >> (level + 1)).div_ceil(32), (rows >> (level + 1)).div_ceil(32));
+            let (across, down) = (
+                (stride >> (level + 1)).div_ceil(32),
+                (rows >> (level + 1)).div_ceil(32),
+            );
             for _band in 0..if level == 4 { 4 } else { 3 } {
                 for row in 0..down {
-                    let step = if level == 4 { 0 } else { (row << level).saturating_sub(1).min(bands - 1) };
+                    let step = if level == 4 {
+                        0
+                    } else {
+                        (row << level).saturating_sub(1).min(bands - 1)
+                    };
                     steps.extend((0..across).map(|_| step as u16));
                 }
             }
@@ -131,7 +138,9 @@ impl RowTracker {
 
     /// The packet that was fed last is over: its lowest step moves the cursor.
     fn close_packet(&mut self) {
-        let Some(step) = self.lowest_here.take() else { return };
+        let Some(step) = self.lowest_here.take() else {
+            return;
+        };
         if self.highest.is_none_or(|highest| step > highest) {
             let from = self.highest.map_or(0, usize::from);
             for s in from..usize::from(step) {
@@ -179,9 +188,15 @@ impl RowTracker {
         if self.finished {
             return self.bands;
         }
+        if self.report.gaps > 0 {
+            return self.complete;
+        }
         // Step s is complete when the cursor crossed it in a packet before the current one.
         while self.complete < self.bands
-            && self.crossed_in.get(self.complete as usize).is_some_and(|&p| p < self.packet)
+            && self
+                .crossed_in
+                .get(self.complete as usize)
+                .is_some_and(|&p| p < self.packet)
         {
             self.complete += 1;
         }
@@ -207,7 +222,10 @@ pub fn slice_ends(bands: u32, slices: u32) -> Vec<u32> {
 
 /// Picture rows of bands `first..end`, clipped to the picture.
 pub fn band_rows(height: u32, first: u32, end: u32) -> (u32, u32) {
-    ((first * BAND_ROWS).min(height), (end * BAND_ROWS).min(height))
+    (
+        (first * BAND_ROWS).min(height),
+        (end * BAND_ROWS).min(height),
+    )
 }
 
 #[cfg(test)]

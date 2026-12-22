@@ -1,31 +1,55 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- The pairing panel's body, filled in by PairingCinemaSheet: the PC, its PIN in cells, where to type it, and the wait. -->
+<!-- The code is read here and entered on the named PC. QR and one-time PIN requests only show the header. -->
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/pairing_cinema_body"
     android:layout_width="match_parent" android:layout_height="wrap_content"
-    android:fillViewport="true" android:scrollbars="none" android:focusable="false">
+    android:fillViewport="true" android:focusable="false">
     <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
         android:orientation="vertical" android:gravity="center_horizontal"
         android:paddingStart="@dimen/space_xl" android:paddingEnd="@dimen/space_xl"
-        android:paddingTop="@dimen/space_s" android:paddingBottom="@dimen/space_s">
-        <TextView android:id="@+id/pairing_cinema_pc" android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:gravity="center" android:maxLines="1" android:ellipsize="end"
-            android:textAppearance="@style/TextAppearance.Nightjar.Title" android:textColor="?attr/colorOnSurface" />
-        <com.limelight.ui.PinSlots android:id="@+id/pairing_cinema_pin" android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/space_l" />
-        <TextView android:id="@+id/pairing_cinema_where" android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_marginTop="@dimen/space_l" android:gravity="center"
-            android:text="@string/pair_pairing_help"
-            android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurfaceVariant" />
-        <LinearLayout android:id="@+id/pairing_cinema_wait" android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:minHeight="24dp" android:orientation="horizontal" android:gravity="center_vertical"
-            android:layout_marginTop="@dimen/space_l">
-            <ProgressBar android:id="@+id/pairing_cinema_spinner" style="?android:attr/progressBarStyleSmall"
-                android:layout_width="20dp" android:layout_height="20dp" android:layout_marginEnd="@dimen/space_s"
-                android:indeterminate="true" android:indeterminateTint="?attr/colorPrimary"
-                android:importantForAccessibility="no" />
-            <TextView android:id="@+id/pairing_cinema_state" android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:text="@string/pairing"
-                android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurfaceVariant" />
+        android:paddingTop="@dimen/space_xl" android:paddingBottom="@dimen/space_s">
+        <!-- On a short landscape screen the PC and the PIN share the top row. -->
+        <LinearLayout android:id="@+id/pairing_cinema_header" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:gravity="center" android:baselineAligned="false">
+            <LinearLayout android:id="@+id/pairing_cinema_host" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="vertical" android:gravity="center_horizontal">
+                <LinearLayout android:id="@+id/pairing_cinema_wait" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:minHeight="@dimen/space_xl" android:orientation="horizontal" android:gravity="center_vertical">
+                    <ProgressBar android:id="@+id/pairing_cinema_spinner" style="?android:attr/progressBarStyleSmall"
+                        android:layout_width="18dp" android:layout_height="18dp" android:layout_marginEnd="@dimen/space_s"
+                        android:indeterminate="true" android:indeterminateTint="?attr/colorPrimary"
+                        android:importantForAccessibility="no" />
+                    <TextView android:id="@+id/pairing_cinema_state" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:text="@string/pairing" android:accessibilityLiveRegion="polite"
+                        android:textAppearance="@style/TextAppearance.Nightjar.Label" android:textColor="?attr/colorPrimary" />
+                </LinearLayout>
+                <TextView android:id="@+id/pairing_cinema_pc" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/space_xs" android:gravity="center" android:maxLines="2" android:ellipsize="end"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Glass.LargeTitle" android:textColor="?attr/colorOnSurface" />
+            </LinearLayout>
+            <com.limelight.ui.PinSlots android:id="@+id/pairing_cinema_pin" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="@dimen/space_l" />
+        </LinearLayout>
+        <LinearLayout android:id="@+id/pairing_cinema_steps" android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:orientation="vertical" android:layout_marginTop="@dimen/space_xl">
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:baselineAligned="false">
+                <TextView android:id="@+id/pairing_cinema_first" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:minHeight="28dp" android:minWidth="28dp" android:layout_marginEnd="@dimen/space_m"
+                    android:gravity="center" android:importantForAccessibility="no" android:background="@drawable/glass_chip"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Label" android:textColor="?attr/colorPrimary" />
+                <TextView android:id="@+id/pairing_cinema_where" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurface" />
+            </LinearLayout>
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:baselineAligned="false" android:layout_marginTop="@dimen/space_m">
+                <TextView android:id="@+id/pairing_cinema_second" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:minHeight="28dp" android:minWidth="28dp" android:layout_marginEnd="@dimen/space_m"
+                    android:gravity="center" android:importantForAccessibility="no" android:background="@drawable/glass_chip"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Label" android:textColor="?attr/colorPrimary" />
+                <TextView android:id="@+id/pairing_cinema_enter" android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurface" />
+            </LinearLayout>
         </LinearLayout>
     </LinearLayout>
 </ScrollView>

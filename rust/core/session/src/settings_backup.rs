@@ -4,6 +4,8 @@
 //! device. Pairing identity and credentials (this PC's certificate and key,
 //! the paired devices' certificates, the console sign-in, API tokens and the
 //! webhook secrets under `credentials/webhook_secrets.json`) go in only when the user chooses so: they are secrets.
+//! Work grants and pairing bindings stay local. Restoring a pairing requires
+//! a new Work grant, even when its certificate and UUID are unchanged.
 //!
 //! The idea and the tray's export, import and restore follow Foundation
 //! Sunshine v2025.1011.143611 (AlkaidLab/foundation-sunshine#248, GPL-3.0);
@@ -15,6 +17,7 @@
 //! ([`apply_staged`]) before anything is loaded, so no running part of the
 //! host writes its old state over the restored files.
 use crate::state::ProfileFiles;
+use crate::workstation::access::{self, BINDING_KEY};
 use anyhow::{Context, Result, bail};
 use butterpollo_config::config::Config;
 use serde::{Deserialize, Serialize};
@@ -150,6 +153,7 @@ fn device_identity_key(key: &str) -> bool {
         "name"
             | "cert"
             | "uuid"
+            | BINDING_KEY
             | "perm"
             | "enabled"
             | "webrtc"
@@ -173,6 +177,71 @@ fn named_devices(document: &Value) -> Vec<&serde_json::Map<String, Value>> {
         .and_then(Value::as_array)
         .map(|list| list.iter().filter_map(Value::as_object).collect())
         .unwrap_or_default()
+}
+
+enum WorkBindings {
+    Strip,
+    Renew,
+}
+
+/// Keep the original pairing schema, including unknown device fields. Simply
+/// removing a binding on import could match a legacy UUID + certificate grant.
+fn paired_bytes(bytes: &[u8], bindings: WorkBindings) -> Result<Vec<u8>> {
+    let bytes =
+        crate::state::json_bytes(bytes).context("the pairing or credentials file is empty")?;
+    let mut document = json_object(bytes, "the pairing or credentials file")?;
+    let mut changed = false;
+    if let Some(devices) = document
+        .pointer_mut("/root/named_devices")
+        .and_then(Value::as_array_mut)
+    {
+        for device in devices.iter_mut().filter_map(Value::as_object_mut) {
+            changed |= device.remove(BINDING_KEY).is_some();
+            if matches!(bindings, WorkBindings::Renew)
+                && device
+                    .get("cert")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+            {
+                device.insert(BINDING_KEY.into(), json!(uuid::Uuid::new_v4().to_string()));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        Ok(serde_json::to_vec_pretty(&document)?)
+    } else {
+        Ok(bytes.to_vec())
+    }
+}
+
+/// Windows file names can use different case and either path separator.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || (cfg!(windows)
+            && a.components().count() == b.components().count()
+            && a.components()
+                .zip(b.components())
+                .all(|(a, b)| a.as_os_str().eq_ignore_ascii_case(b.as_os_str())))
+}
+
+/// A custom file_state or credentials_file can sit inside a backed-up
+/// folder. Only the dedicated entries may carry these documents.
+fn profile_document(path: &Path, files: &ProfileFiles) -> bool {
+    same_path(path, &files.paired) || same_path(path, &files.credentials)
+}
+
+fn backup_paths(config: &Config, directory: &Path) -> Result<ProfileFiles> {
+    let files = ProfileFiles::new(config, directory);
+    let journal = access::path(directory);
+    if profile_document(&journal, &files)
+        || [&files.apps, &files.certificate, &files.key]
+            .iter()
+            .any(|path| same_path(path, &journal))
+    {
+        bail!("A configured file overlaps the local Work access journal.");
+    }
+    Ok(files)
 }
 
 /// Each paired device's own settings, without its certificate, permissions or
@@ -315,7 +384,7 @@ pub fn export<W: Write + Seek>(
     out: W,
 ) -> Result<Manifest> {
     let config = Config::load(&directory.join(CONFIG))?;
-    let files = ProfileFiles::new(&config, directory);
+    let files = backup_paths(&config, directory)?;
     let mut contents: Vec<(String, Vec<u8>)> =
         vec![(CONFIG.into(), config_text(&config, secrets).into_bytes())];
     if let Some(bytes) = read_optional(&files.apps)? {
@@ -334,12 +403,17 @@ pub fn export<W: Write + Seek>(
     let paired = read_optional(&files.paired)?;
     if secrets {
         if let Some(bytes) = paired {
-            contents.push((PAIRED.into(), bytes));
+            contents.push((PAIRED.into(), paired_bytes(&bytes, WorkBindings::Strip)?));
         }
-        if files.credentials != files.paired
+        if !same_path(&files.credentials, &files.paired)
             && let Some(bytes) = read_optional(&files.credentials)?
         {
-            contents.push((CREDENTIALS_FILE.into(), bytes));
+            // A profile with a custom file_state can still keep sign-in
+            // credentials in a former paired-state file.
+            contents.push((
+                CREDENTIALS_FILE.into(),
+                paired_bytes(&bytes, WorkBindings::Strip)?,
+            ));
         }
         folder_files(
             &directory.join(CREDENTIALS_DIR),
@@ -387,6 +461,9 @@ pub fn export<W: Write + Seek>(
         ));
     }
     for (name, path) in folders {
+        if profile_document(&path, &files) {
+            continue;
+        }
         let bytes = std::fs::read(&path)
             .with_context(|| format!("{} could not be read", path.display()))?;
         contents.push((name, bytes));
@@ -541,11 +618,13 @@ pub fn verify<R: Read + Seek>(reader: R) -> Result<Manifest> {
 }
 
 impl Archive {
+    #[cfg(test)]
     fn config(&self) -> Config {
         // Checked by `read`.
         Config::parse(std::str::from_utf8(&self.files[CONFIG]).unwrap_or_default())
             .unwrap_or_default()
     }
+    #[cfg(test)]
     fn json(&self, name: &str) -> Option<Value> {
         serde_json::from_slice(self.files.get(name)?).ok()
     }

@@ -10,7 +10,6 @@
     <string name="host_display_extended_isolated">Mở rộng và tách biệt — PC vẫn là màn hình chính</string>
     <string name="host_display_extended_primary_isolated">Mở rộng và tách biệt — màn hình ảo là màn hình chính</string>
     <string name="host_display_physical">Màn hình vật lý (không có màn hình ảo)</string>
-    <string name="host_display_saved">Đã lưu lựa chọn hiển thị. Lựa chọn áp dụng từ stream tiếp theo.</string>
     <string name="host_display_save">Lưu chế độ hiển thị</string>
     <string name="host_display_explanation">Chọn chế độ rồi nhấn Lưu chế độ hiển thị; thay đổi áp dụng từ luồng tiếp theo.\n\nDùng cài đặt của PC theo cấu hình máy chủ. Độc quyền tắt màn hình vật lý khi phát. Mở rộng giữ màn hình vật lý bật; chọn màn hình ảo hay màn hình PC làm màn hình chính (nơi game mở). Các chế độ tách biệt đặt màn hình ảo ngoài tầm con trỏ. Màn hình vật lý phát trực tiếp màn hình của bạn.\n\nCần máy chủ hỗ trợ; trên PC khác, Màn hình ảo kiểm soát hành vi này.</string>
     <string name="host_administration_menu">Mở giao diện web của PC</string>

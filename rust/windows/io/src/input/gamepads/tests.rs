@@ -458,6 +458,114 @@ fn refresh_recreates_a_pad_whose_driver_device_was_removed() {
     pads.active.clear();
 }
 
+/// A multi-button `guide_button_chord` (`lb+rb+start+select`) triggers Guide
+/// through `Gamepads` and suppresses all four chord buttons until release.
+#[test]
+fn custom_guide_button_chord_emulates_guide_on_gamepads() {
+    let mut pads = scripted_pads();
+    pads.policy.back_button_timeout = Some(Duration::ZERO);
+    pads.policy.guide_button_chord =
+        butterpollo_input_policy::input_policy::GuideButtonChord::parse("lb+rb+start+select")
+            .unwrap();
+    pads.active.insert(0, 2);
+    pads.profiles.insert(0, 4);
+
+    // Partial chord passes through without pressing Guide.
+    pads.apply(&Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: 0x0100 | 0x0200 | 0x0010,
+        left_trigger: 0,
+        right_trigger: 0,
+        sticks: [0; 4],
+    })
+    .unwrap();
+    assert_eq!(script(&mut pads).last_buttons, Some(0x0310));
+
+    // Full chord fires Guide (0x0400) immediately and suppresses LB+RB+Start+Select.
+    pads.apply(&Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: 0x0100 | 0x0200 | 0x0010 | 0x0020,
+        left_trigger: 0,
+        right_trigger: 0,
+        sticks: [0; 4],
+    })
+    .unwrap();
+    assert_eq!(script(&mut pads).last_buttons, Some(0x0400));
+
+    // Staggered release keeps remaining chord buttons suppressed until all four lift.
+    pads.apply(&Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: 0x0010 | 0x0020,
+        left_trigger: 0,
+        right_trigger: 0,
+        sticks: [0; 4],
+    })
+    .unwrap();
+    assert_eq!(script(&mut pads).last_buttons, Some(0x0400));
+
+    // A physical paddle trigger (`r4`) still fires Guide even when `back_grip_r4` is mapped to A:
+    // short press emits A, while firing suppresses R4 so A is not pressed alongside Guide.
+    // Clear prior controller state so the 100 ms Guide pulse from the earlier scenario does not
+    // carry over into these independent assertions.
+    pads.states.clear();
+    pads.policy.back_grips[0] = Some(butterpollo_input_policy::input_policy::GripTarget::Buttons(
+        0x1000,
+    ));
+    pads.policy.guide_button_chord =
+        butterpollo_input_policy::input_policy::GuideButtonChord::parse("r4").unwrap();
+    pads.policy.back_button_timeout = Some(Duration::from_millis(500));
+    pads.apply(&Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: butterpollo_input_policy::input_policy::PADDLES[0],
+        left_trigger: 0,
+        right_trigger: 0,
+        sticks: [0; 4],
+    })
+    .unwrap();
+    assert_eq!(script(&mut pads).last_buttons, Some(0x1000));
+
+    pads.states.clear();
+    pads.policy.back_button_timeout = Some(Duration::ZERO);
+    pads.apply(&Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: butterpollo_input_policy::input_policy::PADDLES[0],
+        left_trigger: 0,
+        right_trigger: 0,
+        sticks: [0; 4],
+    })
+    .unwrap();
+    assert_eq!(script(&mut pads).last_buttons, Some(0x0400));
+
+    // Direct USB pads (`initial_usb_state`) apply Guide chord emulation while keeping native grips.
+    pads.states.clear();
+    pads.policy.back_button_timeout = Some(Duration::from_millis(500));
+    pads.apply(&Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: butterpollo_input_policy::input_policy::PADDLES[0],
+        left_trigger: 0,
+        right_trigger: 0,
+        sticks: [0; 4],
+    })
+    .unwrap();
+    assert!(matches!(
+        pads.initial_usb_state(0),
+        Some(Event::Controller { buttons, .. })
+            if buttons == butterpollo_input_policy::input_policy::PADDLES[0]
+    ));
+    pads.policy.back_button_timeout = Some(Duration::ZERO);
+    assert!(matches!(
+        pads.initial_usb_state(0),
+        Some(Event::Controller { buttons, .. }) if buttons == 0x0400
+    ));
+    pads.active.clear();
+}
+
 /// A driver whose answers a test scripts, for the paths that only a real
 /// sleep can otherwise reach.
 fn scripted_pads() -> Gamepads {
@@ -484,6 +592,242 @@ fn state(id: u16, active: u16) -> Event {
         right_trigger: 0,
         sticks: [0; 4],
     }
+}
+
+#[test]
+fn prepared_vhf_xbox_counts_the_actual_profiles_for_this_launch() {
+    use butterpollo_input_policy::input_policy::VHF_DUALSENSE;
+    let _stranded = stranded_slots();
+    let pads = GamepadThread::spawn_reported(
+        || {
+            let mut pads = scripted_pads();
+            pads.profile = 0;
+            pads.policy.motion_as_ds4 = true;
+            pads.available |= 1 << (VHF_DUALSENSE - 1);
+            Ok(pads)
+        },
+        Default::default(),
+    )
+    .unwrap();
+    let arrival = |id, capabilities| Event::Arrival {
+        id,
+        kind: 1,
+        capabilities,
+        buttons: 0,
+    };
+    // Same client type, but Automatic gives the controller with motion a DualSense.
+    pads.send(arrival(0, 0));
+    pads.send(arrival(4, 0x10));
+    pads.send(arrival(15, 0));
+    assert!(pads.wait_ready(0x8011, Duration::from_secs(2)));
+    assert_eq!(pads.prepared_vhf_xbox(0x8011), 2);
+    assert_eq!(pads.prepared_vhf_xbox(0x8010), 1);
+    assert_eq!(pads.prepared_vhf_xbox(0x0010), 0);
+
+    // On reuse a new arrival can replace an Xbox pad at the same slot.
+    pads.park();
+    pads.activate();
+    pads.send(arrival(15, 0x10));
+    assert!(pads.wait_ready(0x8000, Duration::from_secs(2)));
+    assert_eq!(pads.prepared_vhf_xbox(0x8000), 0);
+    assert_eq!(pads.prepared_vhf_xbox(0x8011), 1);
+
+    pads.send(state(0, 0));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while pads.plugged_pads() != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(pads.prepared_vhf_xbox(0x8011), 0);
+}
+
+#[test]
+fn prepared_vhf_xbox_includes_xbox_one_and_excludes_vigem() {
+    use butterpollo_input_policy::input_policy::{VHF_XBOX_ONE, VIGEM_X360};
+    let mut pads = broken_pads();
+    pads.profiles.insert(0, VHF_XBOX_ONE);
+    pads.profiles.insert(1, VIGEM_X360);
+    assert_eq!(pads.vhf_xbox_pads(), 1);
+}
+
+#[test]
+fn forced_dualsense_remembers_only_the_latest_state_while_attaching() {
+    let mut pads = scripted_pads();
+    pads.profile = butterpollo_input_policy::input_policy::USBIP_DUALSENSE;
+    pads.attaching.insert((attach::AttachKind::DualSense, 0), 1);
+    pads.apply(&state(0, 1)).unwrap();
+    let held = Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: 0x1000,
+        left_trigger: 55,
+        right_trigger: 32,
+        sticks: [12, -34, 56, -78],
+    };
+    pads.apply(&held).unwrap();
+    assert!(pads.active.is_empty());
+    assert_eq!(pads.initial_dualsense_state(0), Some(held));
+    pads.apply(&state(0, 1)).unwrap();
+    assert_eq!(pads.initial_dualsense_state(0), Some(state(0, 1)));
+    pads.release_all().unwrap();
+    assert!(pads.initial_dualsense_state(0).is_none());
+    pads.apply(&state(0, 1)).unwrap();
+    pads.apply(&state(0, 0)).unwrap();
+    assert!(pads.initial_dualsense_state(0).is_none());
+    assert!(pads.attaching.is_empty());
+}
+
+#[test]
+fn forced_dualsense_still_reports_a_failed_attach() {
+    let mut pads = scripted_pads();
+    pads.profile = butterpollo_input_policy::input_policy::USBIP_DUALSENSE;
+    pads.test_attach_hook = Some(std::sync::Arc::new(|_, _| anyhow::bail!("attach failed")));
+    pads.apply(&state(0, 1)).unwrap();
+    let deadline = Instant::now() + std::time::Duration::from_secs(5);
+    while !pads.attach_ready() && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(pads.finish_attaches().is_err());
+    assert!(pads.apply(&state(0, 1)).is_err());
+    assert!(pads.initial_dualsense_state(0).is_none());
+}
+
+#[test]
+fn retire_vhf_for_usbip_preserves_held_controls_and_guide_for_usb_pad_seeding() {
+    let _stranded = stranded_slots();
+    let mut pads = scripted_pads();
+    pads.profile = 0;
+    // Temporary VHF pad receives held controls while USB/IP DualSense / Switch 2 attaches.
+    let held = Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: 0x3010,
+        left_trigger: 120,
+        right_trigger: 200,
+        sticks: [1200, -3400, 5600, -7800],
+    };
+    pads.apply(&held).unwrap();
+    assert!(pads.active.contains_key(&0));
+
+    // Retiring the temporary VHF pad for USB/IP handoff must NOT wipe `self.states`
+    // before `initial_dualsense_state` / `initial_usb_state` seeds the USB/IP pad.
+    pads.retire_vhf_for_usbip(0);
+    assert!(!pads.active.contains_key(&0));
+    assert_eq!(pads.initial_dualsense_state(0), Some(held.clone()));
+    assert_eq!(pads.initial_usb_state(0), Some(held));
+
+    // Active `guide_override` merges onto the preserved held controls (never zeroed).
+    pads.guide_override = Some(0);
+    let expected_guide = Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: 0x3010 | butterpollo_input_policy::guide_hotkey::GUIDE_BUTTON_BIT,
+        left_trigger: 120,
+        right_trigger: 200,
+        sticks: [1200, -3400, 5600, -7800],
+    };
+    assert_eq!(
+        pads.initial_dualsense_state(0),
+        Some(expected_guide.clone())
+    );
+    assert_eq!(pads.initial_usb_state(0), Some(expected_guide));
+}
+
+#[test]
+fn finish_attaches_deck_handoff_retires_vhf_and_preserves_held_state() {
+    let _stranded = stranded_slots();
+    let mut pads = scripted_pads();
+    pads.profile = 0;
+    let held = Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: 0x5000,
+        left_trigger: 77,
+        right_trigger: 144,
+        sticks: [42, -84, 168, -336],
+    };
+    pads.apply(&held).unwrap();
+    assert!(pads.active.contains_key(&0));
+
+    let slot = Slot::reserve().unwrap();
+    let deck = steam_deck_pad::DeckPad::stub(slot);
+    pads.attaching.insert((attach::AttachKind::Deck, 0), 1);
+    pads.attaches
+        .lock()
+        .unwrap()
+        .push_back(attach::CompletedAttach {
+            kind: attach::AttachKind::Deck,
+            id: 0,
+            generation: 1,
+            outcome: attach::AttachOutcome::Deck(Ok(deck)),
+        });
+    pads.attach_pending
+        .store(true, std::sync::atomic::Ordering::Release);
+    pads.finish_attaches().unwrap();
+
+    assert!(!pads.active.contains_key(&0));
+    assert!(pads.decks.contains_key(&0));
+    assert_eq!(pads.initial_usb_state(0), Some(held));
+
+    // Disconnecting the controller clears its preserved state and detaches cleanly.
+    pads.apply(&state(0, 0)).unwrap();
+    assert!(pads.initial_usb_state(0).is_none());
+    pads.wait_detach(None);
+}
+
+#[test]
+fn profile_switch_unplug_failure_keeps_profiles_synced_with_active() {
+    let mut driver = gamepad_backend::fake::Driver::default();
+    driver
+        .unplugs
+        .push_back(Err(anyhow::anyhow!("transient unplug failure")));
+    let mut pads = scripted_pads();
+    pads.profile = 0;
+    pads.available |= 1 << (butterpollo_input_policy::input_policy::VHF_DUALSENSE - 1);
+    pads.backend = gamepad_backend::Backend::Fake(driver);
+    pads.active.insert(0, 2);
+    pads.profiles
+        .insert(0, butterpollo_input_policy::input_policy::VHF_XBOX_SERIES);
+    // Arrival announces Steam Deck/PlayStation capabilities that want a different profile.
+    pads.arrivals.insert(0, (2, 0));
+    let err = pads.ensure(0).unwrap_err();
+    assert!(format!("{err:#}").contains("transient unplug failure"));
+    assert_eq!(pads.active.get(&0), Some(&2));
+    assert_eq!(
+        pads.profiles.get(&0),
+        Some(&butterpollo_input_policy::input_policy::VHF_XBOX_SERIES),
+        "failed unplug during profile switch must not drop profiles entry while active remains"
+    );
+    pads.active.clear();
+}
+
+#[test]
+fn usbip_disconnect_clears_guide_override() {
+    let _stranded = stranded_slots();
+    let mut pads = scripted_pads();
+    pads.profile = 0;
+    let slot = Slot::reserve().unwrap();
+    let deck = steam_deck_pad::DeckPad::stub(slot);
+    pads.decks.insert(0, deck);
+    pads.guide_override = Some(0);
+
+    // Disconnecting controller 0 (e.g. last USB/IP pad leaving) clears `guide_override`.
+    pads.apply(&state(0, 0)).unwrap();
+    assert!(pads.decks.is_empty());
+    assert_eq!(pads.guide_override, None);
+    pads.wait_detach(None);
+
+    // Disconnecting USB/IP pad 0 while pad 1 remains active also clears `guide_override`.
+    let slot = Slot::reserve().unwrap();
+    pads.decks.insert(0, steam_deck_pad::DeckPad::stub(slot));
+    pads.active.insert(1, 3);
+    pads.profiles
+        .insert(1, butterpollo_input_policy::input_policy::VHF_XBOX_SERIES);
+    pads.guide_override = Some(0);
+    pads.apply(&state(1, 0b10)).unwrap();
+    assert!(pads.decks.is_empty());
+    assert_eq!(pads.guide_override, None);
+    pads.active.clear();
+    pads.wait_detach(None);
 }
 
 fn device_removed_error() -> anyhow::Error {

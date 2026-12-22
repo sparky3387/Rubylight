@@ -218,8 +218,7 @@ fn unknown_answers_are_errors_not_successes() {
     );
     malformed(
         200,
-        &document(200, "", [1, 1, 1], "")
-            .replace("<PowerActionVersion>1", "<PowerActionVersion>0"),
+        &document(200, "", [1, 1, 1], "").replace("<PowerActionVersion>1", "<PowerActionVersion>0"),
         200,
     );
     malformed(

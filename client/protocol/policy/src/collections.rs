@@ -20,11 +20,16 @@ pub fn groups<S: AsRef<str>>(games: &[Vec<S>]) -> Vec<Group> {
     let mut none = Vec::new();
     for (place, names) in games.iter().enumerate() {
         let mut any = false;
-        for name in names.iter().map(|name| name.as_ref().trim()).filter(|name| !name.is_empty()) {
+        for name in names
+            .iter()
+            .map(|name| name.as_ref().trim())
+            .filter(|name| !name.is_empty())
+        {
             any = true;
-            let group = named
-                .entry(name.to_lowercase())
-                .or_insert_with(|| Group { name: Some(name.to_owned()), games: Vec::new() });
+            let group = named.entry(name.to_lowercase()).or_insert_with(|| Group {
+                name: Some(name.to_owned()),
+                games: Vec::new(),
+            });
             // The same collection twice on one game, in other capitals, shows it once.
             if group.games.last() != Some(&place) {
                 group.games.push(place);
@@ -36,7 +41,10 @@ pub fn groups<S: AsRef<str>>(games: &[Vec<S>]) -> Vec<Group> {
     }
     let mut groups: Vec<Group> = named.into_values().collect();
     if !groups.is_empty() && !none.is_empty() {
-        groups.push(Group { name: None, games: none });
+        groups.push(Group {
+            name: None,
+            games: none,
+        });
     }
     groups
 }
@@ -44,7 +52,7 @@ pub fn groups<S: AsRef<str>>(games: &[Vec<S>]) -> Vec<Group> {
 /// The one JSON call Android's app reaches this through.
 pub mod json {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     #[derive(Deserialize)]
     struct Request {
@@ -68,11 +76,17 @@ mod tests {
     use super::*;
 
     fn names(games: &[&[&str]]) -> Vec<Vec<String>> {
-        games.iter().map(|names| names.iter().map(|name| (*name).to_owned()).collect()).collect()
+        games
+            .iter()
+            .map(|names| names.iter().map(|name| (*name).to_owned()).collect())
+            .collect()
     }
 
     fn group(name: Option<&str>, games: &[usize]) -> Group {
-        Group { name: name.map(str::to_owned), games: games.to_vec() }
+        Group {
+            name: name.map(str::to_owned),
+            games: games.to_vec(),
+        }
     }
 
     #[test]
@@ -80,28 +94,42 @@ mod tests {
         let games = names(&[&["VR", "Couch"], &[], &["couch"], &["Arcade"], &[]]);
         assert_eq!(
             groups(&games),
-            [group(Some("Arcade"), &[3]), group(Some("Couch"), &[0, 2]), group(Some("VR"), &[0]), group(None, &[1, 4])]
+            [
+                group(Some("Arcade"), &[3]),
+                group(Some("Couch"), &[0, 2]),
+                group(Some("VR"), &[0]),
+                group(None, &[1, 4])
+            ]
         );
     }
 
     #[test]
     fn no_collections_means_no_groups_and_no_empty_last_group() {
         assert!(groups(&names(&[&[], &[]])).is_empty());
-        assert!(groups(&names(&[&["  "]])).is_empty(), "a blank name is none");
+        assert!(
+            groups(&names(&[&["  "]])).is_empty(),
+            "a blank name is none"
+        );
         assert!(groups::<String>(&[]).is_empty());
         assert_eq!(groups(&names(&[&["A"]])), [group(Some("A"), &[0])]);
     }
 
     #[test]
     fn capitals_and_spaces_are_one_collection_and_a_game_shows_once_in_it() {
-        assert_eq!(groups(&names(&[&["  VR ", "vr"], &["Vr"]])), [group(Some("VR"), &[0, 1])]);
+        assert_eq!(
+            groups(&names(&[&["  VR ", "vr"], &["Vr"]])),
+            [group(Some("VR"), &[0, 1])]
+        );
     }
 
     #[test]
     fn the_json_call_answers_and_refuses() {
         let answer: serde_json::Value =
             serde_json::from_str(&json::call(r#"{"games":[["A"],[]]}"#)).unwrap();
-        assert_eq!(answer, serde_json::json!({"ok":{"groups":[{"name":"A","games":[0]},{"name":null,"games":[1]}]}}));
+        assert_eq!(
+            answer,
+            serde_json::json!({"ok":{"groups":[{"name":"A","games":[0]},{"name":null,"games":[1]}]}})
+        );
         let refused: serde_json::Value = serde_json::from_str(&json::call("[")).unwrap();
         assert_eq!(refused["error"], "invalid");
     }

@@ -2,6 +2,10 @@ package com.limelight.nvstream.av.audio;
 
 import com.limelight.nvstream.jni.MoonBridge;
 
+/**
+ * Audio playback sink interface invoked by {@link MoonBridge} for decoded PCM samples and
+ * optional AC3/E-AC3 passthrough frames.
+ */
 public interface AudioRenderer {
     int setup(MoonBridge.AudioConfiguration audioConfiguration, int sampleRate, int samplesPerFrame);
 

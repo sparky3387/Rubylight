@@ -103,12 +103,12 @@ pub fn apply<D: Drs>(drs: &mut D, latency_over_power: bool) -> Result<Change> {
     Ok(Change::Set)
 }
 
-/// Applies maximum-performance power management to the host's NVIDIA driver
-/// profile. Runs at startup, before this process opens a device on the NVIDIA
-/// GPU, since the driver reads a process's profile when it first loads there.
-/// A PC without an NVIDIA driver is skipped; a failure is logged as a warning.
-pub fn apply_configured(_config: &butterpollo_config::config::Config) {
-    let wanted = true;
+/// Applies `nvenc_latency_over_power` (on by default) to the driver profile.
+/// Runs at startup, before this process opens a device on the NVIDIA GPU,
+/// since the driver reads a process's profile when it first loads there. A
+/// PC without an NVIDIA driver is skipped; a failure is logged as a warning.
+pub fn apply_configured(config: &butterpollo_config::config::Config) {
+    let wanted = config.boolean("nvenc_latency_over_power", true);
     let mut api = match NvApi::open() {
         Ok(Some(api)) => api,
         Ok(None) => {
@@ -127,11 +127,11 @@ pub fn apply_configured(_config: &butterpollo_config::config::Config) {
         Ok(Change::Set) => tracing::info!(
             profile = PROFILE_NAME,
             application = APPLICATION,
-            "NVIDIA power management for the host set to prefer maximum performance"
+            "NVIDIA power management for the host set to prefer maximum performance (nvenc_latency_over_power)"
         ),
         Ok(Change::Removed) => tracing::info!(
             profile = PROFILE_NAME,
-            "the host's NVIDIA power management setting was removed"
+            "nvenc_latency_over_power is off; the host's NVIDIA power management setting was removed"
         ),
         Ok(Change::Unchanged) => tracing::debug!(
             latency_over_power = wanted,
@@ -139,7 +139,7 @@ pub fn apply_configured(_config: &butterpollo_config::config::Config) {
         ),
         Err(error) => tracing::warn!(
             error = format!("{error:#}"),
-            "the NVIDIA power profile could not be written; NVENC may run at reduced clocks when the GPU is lightly loaded"
+            "the NVIDIA power profile could not be written; NVENC may run at reduced clocks when the GPU is lightly loaded. Set nvenc_latency_over_power = false to stop trying"
         ),
     }
 }

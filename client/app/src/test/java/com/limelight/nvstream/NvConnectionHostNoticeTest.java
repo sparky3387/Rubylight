@@ -1,8 +1,11 @@
 package com.limelight.nvstream;
 
 import android.app.Application;
+import android.media.AudioAttributes;
+import android.media.AudioFormat;
 
 import com.limelight.R;
+import com.limelight.nvstream.NvConnectionHapticsFlagTest.CapturingBridge;
 import com.limelight.nvstream.av.video.VideoDecoderRenderer;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
@@ -14,6 +17,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowAudioTrack;
 import org.robolectric.util.ReflectionHelpers;
 
 import java.lang.reflect.Proxy;
@@ -81,7 +85,8 @@ public class NvConnectionHostNoticeTest {
         NvConnectionListener listener = (NvConnectionListener) Proxy.newProxyInstance(
                 NvConnectionListener.class.getClassLoader(), new Class<?>[] {NvConnectionListener.class},
                 (proxy, method, args) -> {
-                    if (method.getName().equals("displayTransientMessage")) messages.add((String) args[0]);
+                    if (method.getName().equals("displayTransientMessage")
+                            || method.getName().equals("audioPassthroughFallback")) messages.add((String) args[0]);
                     if (method.getName().equals("stageFailed")) failedStages.add(args[0] + ":" + args[2]);
                     return null;
                 });
@@ -515,6 +520,35 @@ public class NvConnectionHostNoticeTest {
             NvConnectionHapticsFlagTest.CapturingBridge.hostPacked444Modes = -1;
             com.limelight.computers.HostPackedModes.store(app, uuid, 0);
             com.limelight.computers.HostPackedModes.clearRefusals(app);
+        }
+    }
+
+    @Test public void opusStatsOnlyExplainDolbyFallbackAfterSuccessfulStart() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        android.content.SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(app);
+        ShadowAudioTrack.addDirectPlaybackSupport(new AudioFormat.Builder()
+                        .setSampleRate(48000).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .setEncoding(AudioFormat.ENCODING_AC3).build(),
+                new AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE).build());
+        try {
+            assertTrue(prefs.edit().putBoolean("checkbox_audio_passthrough", true)
+                    .putString("list_audio_passthrough_format", "ac3").commit());
+            // Native stats already describe Opus when AudioTrack setup fails.
+            CapturingBridge.audioCodec = MoonBridge.AUDIO_CODEC_OPUS;
+            CapturingBridge.startResult = -1;
+            assertTrue(stream(SUNSHINE, false).isEmpty());
+            assertEquals(Collections.singletonList("Game:-1"), failedStages);
+            CapturingBridge.startResult = 0;
+            List<String> messages = stream(SUNSHINE, false);
+            lastConnection.stop();
+            assertEquals(Collections.singletonList(app.getString(R.string.audio_passthrough_host_fallback, "AC3")),
+                    messages);
+        } finally {
+            CapturingBridge.startResult = -1;
+            CapturingBridge.audioCodec = 0;
+            ShadowAudioTrack.clearDirectPlaybackSupportedFormats();
+            prefs.edit().remove("checkbox_audio_passthrough").remove("list_audio_passthrough_format").commit();
         }
     }
 

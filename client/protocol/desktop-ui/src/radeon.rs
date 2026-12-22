@@ -13,9 +13,11 @@
 //! No egui and no network here, so it is all tested.
 
 use nightjar_desktop_config::host_error;
-use rubylight_native_api::error::{ApiError, ErrorCode};
-use rubylight_native_api::radeon::{Choice, ControlState, Kind, Radeon, Range, Restore, Setting, Value};
 use nightjar_policy::http::Error;
+use rubylight_native_api::error::{ApiError, ErrorCode};
+use rubylight_native_api::radeon::{
+    Choice, ControlState, Kind, Radeon, Range, Restore, Setting, Value,
+};
 
 use crate::strings::{en, tr, trf};
 
@@ -40,9 +42,15 @@ impl Notice {
             Notice::Unsupported => en("These settings are not supported on this GPU or driver."),
             Notice::Unavailable => en("The settings are not available right now. Trying again."),
             Notice::AdlxUnavailable => en("The PC could not load the graphics driver interface."),
-            Notice::NeedsExternalSetup => en("Some settings need a one-time setup in the graphics driver’s control panel on the PC."),
-            Notice::NeedsHostControl => en("Turn on Host control for this device in the PC’s web UI to change these settings."),
-            Notice::NeedsSession => en("You can change these settings while this device owns the session."),
+            Notice::NeedsExternalSetup => en(
+                "Some settings need a one-time setup in the graphics driver’s control panel on the PC.",
+            ),
+            Notice::NeedsHostControl => en(
+                "Turn on Host control for this device in the PC’s web UI to change these settings.",
+            ),
+            Notice::NeedsSession => {
+                en("You can change these settings while this device owns the session.")
+            }
         })
     }
 }
@@ -94,7 +102,11 @@ impl Row {
             return format!("{group}: {}", tr(field));
         }
         let field = words(&self.field);
-        if plain_field(&field) { group.to_owned() } else { format!("{group}: {}", tr(&field)) }
+        if plain_field(&field) {
+            group.to_owned()
+        } else {
+            format!("{group}: {}", tr(&field))
+        }
     }
 
     /// The value as shown: On/Off, an option's label, or the number with its unit.
@@ -120,7 +132,10 @@ impl Row {
     /// "Goes back to 120 fps when you end the session", while a change is pending.
     pub fn restore_hint(&self) -> Option<String> {
         let restore = self.restore.as_ref()?;
-        Some(trf("Goes back to {} when you end the session", &[&self.show(&restore.original)]))
+        Some(trf(
+            "Goes back to {} when you end the session",
+            &[&self.show(&restore.original)],
+        ))
     }
 
     /// The note under the row: what the state means for the user, when the row cannot be edited.
@@ -131,7 +146,12 @@ impl Row {
             Mode::ExternalSetup => tr("Needs a one-time setup in the driver’s control panel"),
             Mode::Edit | Mode::Value => return None,
         };
-        Some(self.message.clone().filter(|m| !m.is_empty()).unwrap_or_else(|| fallback.to_owned()))
+        Some(
+            self.message
+                .clone()
+                .filter(|m| !m.is_empty())
+                .unwrap_or_else(|| fallback.to_owned()),
+        )
     }
 
     /// The value after one step up (`+1`) or down (`-1`) for an integer, the next option for a
@@ -148,7 +168,11 @@ impl Row {
                 if self.options.is_empty() {
                     return None;
                 }
-                let at = self.options.iter().position(|o| &o.value == c).unwrap_or(self.options.len() - 1);
+                let at = self
+                    .options
+                    .iter()
+                    .position(|o| &o.value == c)
+                    .unwrap_or(self.options.len() - 1);
                 let len = self.options.len() as i64;
                 let next = (at as i64 + direction.signum()).rem_euclid(len) as usize;
                 Some(Value::Choice(self.options[next].value.clone()))
@@ -160,7 +184,9 @@ impl Row {
     /// How far one press of + or - moves an integer: the host's step, but never more than
     /// 20 presses across the whole range. None when the range does not fit the arithmetic.
     pub fn unit_step(&self) -> Option<i64> {
-        let Some(range) = &self.range else { return Some(1) };
+        let Some(range) = &self.range else {
+            return Some(1);
+        };
         let step = range.step.max(1);
         let span = range.max.checked_sub(range.min)?.max(0);
         let coarse = (span / 20 / step) * step;
@@ -254,7 +280,11 @@ fn snap(range: &Range, value: i64) -> Option<i64> {
     let step = range.step.max(1);
     let offset = value.checked_sub(range.min)?;
     let (whole, rest) = (offset.div_euclid(step), offset.rem_euclid(step));
-    let cells = if rest >= step - rest { whole.checked_add(1)? } else { whole };
+    let cells = if rest >= step - rest {
+        whole.checked_add(1)?
+    } else {
+        whole
+    };
     let snapped = range.min.checked_add(cells.checked_mul(step)?)?;
     Some(snapped.clamp(range.min, range.max.max(range.min)))
 }
@@ -286,7 +316,9 @@ impl Panel {
             ControlState::Configurable => Notice::NeedsHostControl,
             ControlState::ReadOnly => Notice::ReadOnly,
             ControlState::NeedsExternalSetup => Notice::NeedsExternalSetup,
-            ControlState::TemporarilyUnavailable if radeon.reason.as_deref() == Some("adlx_unavailable") => {
+            ControlState::TemporarilyUnavailable
+                if radeon.reason.as_deref() == Some("adlx_unavailable") =>
+            {
                 Notice::AdlxUnavailable
             }
             ControlState::TemporarilyUnavailable => Notice::Unavailable,
@@ -301,7 +333,11 @@ impl Panel {
                 id: gpu.id,
                 name: gpu.name.clone(),
                 driver: gpu.driver.clone(),
-                rows: gpu.settings.iter().map(|s| row(gpu.id, s, editable)).collect(),
+                rows: gpu
+                    .settings
+                    .iter()
+                    .map(|s| row(gpu.id, s, editable))
+                    .collect(),
             })
             .collect();
         Panel {
@@ -347,7 +383,11 @@ fn row(gpu: i32, setting: &Setting, editable: bool) -> Row {
     Row {
         gpu,
         id: setting.id.clone(),
-        group: if setting.group.is_empty() { group } else { setting.group.clone() },
+        group: if setting.group.is_empty() {
+            group
+        } else {
+            setting.group.clone()
+        },
         field,
         kind: setting.kind,
         mode,
@@ -366,7 +406,9 @@ fn controllable(setting: &Setting) -> bool {
         (_, None) | (Kind::Unknown, _) => false,
         (Kind::Integer, Some(Value::Integer(_))) => {
             // The span must fit i64, or the stepper's arithmetic could overflow.
-            setting.range.is_some_and(|r| r.max > r.min && r.max.checked_sub(r.min).is_some())
+            setting
+                .range
+                .is_some_and(|r| r.max > r.min && r.max.checked_sub(r.min).is_some())
         }
         (Kind::Choice, Some(Value::Choice(_))) => !setting.options.is_empty(),
         (Kind::Toggle, Some(Value::Bool(_))) => true,
@@ -428,7 +470,13 @@ impl Failure {
             }
             other => (FailureKind::Generic, None, Some(other.to_string())),
         };
-        Failure { kind, gpu, setting: setting.or_else(|| requested.map(str::to_owned)), host_message, host_error }
+        Failure {
+            kind,
+            gpu,
+            setting: setting.or_else(|| requested.map(str::to_owned)),
+            host_message,
+            host_error,
+        }
     }
 
     /// `words` (what the page says for this failure) with the host's plain-English parts: all
@@ -437,7 +485,12 @@ impl Failure {
     pub fn with_host_parts(&self, words: String) -> String {
         match &self.host_error {
             None => words,
-            Some(error) if !error.message.is_empty() && self.host_message.as_deref() == Some(words.as_str()) => host_error::host_text(error),
+            Some(error)
+                if !error.message.is_empty()
+                    && self.host_message.as_deref() == Some(words.as_str()) =>
+            {
+                host_error::host_text(error)
+            }
             Some(error) => host_error::with_host_help(words, error),
         }
     }
@@ -451,7 +504,9 @@ impl Failure {
             FailureKind::InvalidValue => tr("The PC does not accept that value.").into(),
             FailureKind::NotWritable => tr("This setting cannot be changed.").into(),
             FailureKind::DriverRejected => tr("The graphics driver rejected this change.").into(),
-            FailureKind::HostControl => tr("Turn on Host control for this device in the PC’s web UI.").into(),
+            FailureKind::HostControl => {
+                tr("Turn on Host control for this device in the PC’s web UI.").into()
+            }
             FailureKind::NoSession => tr("Start or resume a session to change settings.").into(),
             FailureKind::Busy => tr("The PC is busy. Try again in a moment.").into(),
             FailureKind::Unreachable => tr("Cannot reach the PC.").into(),

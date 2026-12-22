@@ -56,6 +56,27 @@ public class JoyConSupportTest {
     }
 
     @Test
+    public void effectiveIdentityProductIdReportsPairWhenCombinedAndHalfWhenSolo() {
+        assertEquals(JoyConPairing.JOYCON_PAIR_PRODUCT_ID,
+                JoyConPairing.effectiveIdentityProductId(
+                        JoyConPairing.NINTENDO_VENDOR_ID, JoyConPairing.JOYCON_LEFT_PRODUCT_ID, true));
+        assertEquals(JoyConPairing.JOYCON_PAIR_PRODUCT_ID,
+                JoyConPairing.effectiveIdentityProductId(
+                        JoyConPairing.NINTENDO_VENDOR_ID, JoyConPairing.JOYCON_RIGHT_PRODUCT_ID, true));
+        assertEquals(JoyConPairing.JOYCON_LEFT_PRODUCT_ID,
+                JoyConPairing.effectiveIdentityProductId(
+                        JoyConPairing.NINTENDO_VENDOR_ID, JoyConPairing.JOYCON_LEFT_PRODUCT_ID, false));
+        assertEquals(JoyConPairing.JOYCON_RIGHT_PRODUCT_ID,
+                JoyConPairing.effectiveIdentityProductId(
+                        JoyConPairing.NINTENDO_VENDOR_ID, JoyConPairing.JOYCON_RIGHT_PRODUCT_ID, false));
+        // Non-Joy-Con Nintendo and third-party controllers always keep their raw PID.
+        assertEquals(0x2009,
+                JoyConPairing.effectiveIdentityProductId(JoyConPairing.NINTENDO_VENDOR_ID, 0x2009, true));
+        assertEquals(JoyConPairing.JOYCON_LEFT_PRODUCT_ID,
+                JoyConPairing.effectiveIdentityProductId(0x054c, JoyConPairing.JOYCON_LEFT_PRODUCT_ID, true));
+    }
+
+    @Test
     public void pairingCombinesUnambiguousPairAndTearsDownCleanly() {
         JoyConPairing pairing = new JoyConPairing();
         Map<Integer, JoyConPairing.Side> devices = new HashMap<>();
@@ -178,16 +199,20 @@ public class JoyConSupportTest {
         shadowRight.addSensor(ShadowSensor.newInstance(Sensor.TYPE_GYROSCOPE));
         shadowRight.addSensor(ShadowSensor.newInstance(Sensor.TYPE_ACCELEROMETER));
 
+        final java.util.List<String> wireOrder = new java.util.ArrayList<>();
         NvConnection connection = new NvConnection(
                 null, new ComputerDetails.AddressTuple("127.0.0.1", 47989), 47984, "test",
                 new StreamConfiguration.Builder().build(), null, null) {
             @Override
             public void sendControllerInput(short number, short mask, int buttons, byte leftTrigger,
-                                            byte rightTrigger, short leftX, short leftY, short rightX, short rightY) {}
+                                            byte rightTrigger, short leftX, short leftY, short rightX, short rightY) {
+                wireOrder.add("input:" + buttons);
+            }
 
             @Override
             public int sendControllerArrivalEvent(byte controllerNumber, short activeAddressFlags, byte type,
                                                   int supportedButtonFlags, short capabilities) {
+                wireOrder.add("arrival:" + controllerNumber);
                 return 0;
             }
         };
@@ -200,9 +225,15 @@ public class JoyConSupportTest {
                     ReflectionHelpers.getField(handler, "inputDeviceContexts");
 
             // 1. Left Joy-Con connects alone on slot 0 and starts streaming gyro + accel.
-            ControllerHandler.InputDeviceContext left = handler.new InputDeviceContext();
+            ControllerHandler.InputDeviceContext left = handler.new InputDeviceContext() {
+                @Override
+                public void sendControllerArrival() {
+                    wireOrder.add("arrival:" + controllerNumber);
+                }
+            };
             left.id = 101;
             left.name = "Joy-Con (L)";
+            left.inputDevice = org.robolectric.shadows.ShadowInputDevice.makeInputDeviceNamed("Joy-Con (L)");
             left.external = true;
             left.controllerNumber = 0;
             left.assignedControllerNumber = true;
@@ -247,11 +278,18 @@ public class JoyConSupportTest {
             assertTrue(shadowRight.hasListener(right.gyroListener));
             assertTrue(shadowRight.hasListener(right.accelListener));
 
-            // 3. Right Joy-Con disconnects -> Right's listeners are closed/unregistered and Left
+            // 3. Right Joy-Con disconnects -> Right's listeners are closed/unregistered, arrival is
+            // refreshed BEFORE the surviving Left half's live input state is sent, and Left
             // seamlessly resumes motion without a new host request.
             ControllerMotionBridge.MotionListener rightGyro = right.gyroListener;
             ControllerMotionBridge.MotionListener rightAccel = right.accelListener;
+            left.inputMap = com.limelight.nvstream.input.ControllerPacket.UP_FLAG;
+            wireOrder.clear();
             handler.slots.onInputDeviceRemoved(right.id);
+            int arrivalIdx = wireOrder.indexOf("arrival:0");
+            int inputIdx = wireOrder.indexOf("input:" + com.limelight.nvstream.input.ControllerPacket.UP_FLAG);
+            assertTrue("Expected surviving half arrival before held input: " + wireOrder,
+                    arrivalIdx >= 0 && inputIdx > arrivalIdx);
             assertTrue("Removed Right gyro listener must be closed", rightGyro.closed);
             assertTrue("Removed Right accel listener must be closed", rightAccel.closed);
             assertFalse(shadowRight.hasListener(rightGyro));

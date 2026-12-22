@@ -1,8 +1,8 @@
 //! Background watcher restoring per-app audio routes when games restart.
 use super::{
     STATE, State, idle, no_sound_yet,
-    policy::{Apps, Starts, Windows, WindowsStarts, load, same_program},
-    restore_now, restore_running, restore_unlocked,
+    policy::{Apps, Starts, Windows, WindowsStarts, journal_generation, load, same_program},
+    restore_now, restore_running, restore_unlocked_cached,
 };
 use anyhow::{Context, Result};
 use std::{
@@ -58,6 +58,22 @@ pub(super) fn watch(directory: &Path) {
     }
 }
 
+fn cached_exes<'c>(
+    directory: &Path,
+    cached: &'c mut Option<(u64, Vec<String>)>,
+) -> Result<&'c [String]> {
+    let current_gen = journal_generation();
+    if cached
+        .as_ref()
+        .is_none_or(|(cached_gen, _)| *cached_gen != current_gen)
+    {
+        let journal = load(directory)?;
+        let exes = journal.apps.into_iter().map(|app| app.exe).collect();
+        *cached = Some((current_gen, exes));
+    }
+    Ok(&cached.as_ref().expect("populated above").1)
+}
+
 /// Watches `starts` until nothing waits: a waiting program is put back as
 /// it starts, and every program every [`SWEEP`]. Returns the error that
 /// ended the watch of starts, with the watcher still on; a failed restore is
@@ -75,32 +91,62 @@ pub(super) fn watch_starts(
     // A program that started but hasn't opened its sound is looked at
     // again [`WATCH`] after, whatever else starts meanwhile.
     let mut soon: Option<Instant> = None;
+    // Keep one periodic sweep deadline across unrelated starts so continuous
+    // process launches never starve [`SWEEP`].
+    let mut next_sweep: Option<Instant> = None;
+    let mut cached: Option<(u64, Vec<String>)> = None;
     loop {
-        let (mut guard, result) = if std::mem::take(&mut sweep) {
-            restore_unlocked(apps, state, directory)
-        } else {
-            let timeout = soon.map_or(SWEEP, |at| at.saturating_duration_since(Instant::now()));
-            match starts.next(timeout)? {
-                None => restore_unlocked(apps, state, directory),
-                Some((pid, exe)) => match load(directory) {
-                    Err(error) => (state.lock().unwrap(), Err(error)),
-                    Ok(journal) => {
-                        let guard = state.lock().unwrap();
-                        // Any other program starting costs no device call.
-                        if !journal
-                            .apps
-                            .iter()
-                            .any(|app| idle(&guard, app) && same_program(&app.exe, &exe))
-                        {
-                            continue;
-                        }
-                        let result = restore_running(apps, &guard, directory, &[(pid, exe)]);
-                        (guard, result)
+        let (mut guard, result, did_sweep) =
+            if std::mem::take(&mut sweep) {
+                next_sweep = None;
+                let (guard, result) = restore_unlocked_cached(apps, state, directory, &mut cached);
+                (guard, result, true)
+            } else {
+                let now = Instant::now();
+                let sweep_at = *next_sweep.get_or_insert(now + SWEEP);
+                let deadline = soon.map_or(sweep_at, |at| at.min(sweep_at));
+                let timeout = deadline.saturating_duration_since(now);
+                match starts.next(timeout)? {
+                    None => {
+                        next_sweep = None;
+                        let (guard, result) =
+                            restore_unlocked_cached(apps, state, directory, &mut cached);
+                        (guard, result, true)
                     }
-                },
-            }
-        };
-        soon = matches!(&result, Err(error) if no_sound_yet(error)).then(|| Instant::now() + WATCH);
+                    Some((pid, exe)) => match cached_exes(directory, &mut cached) {
+                        Err(error) => (state.lock().unwrap(), Err(error), false),
+                        Ok(exes) => {
+                            // Unrelated programs cost neither a journal read nor a routes lock.
+                            if !exes
+                                .iter()
+                                .any(|waiting_exe| same_program(waiting_exe, &exe))
+                            {
+                                continue;
+                            }
+                            match load(directory) {
+                                Err(error) => (state.lock().unwrap(), Err(error), false),
+                                Ok(journal) => {
+                                    let guard = state.lock().unwrap();
+                                    // Any still-active program costs no device call.
+                                    if !journal.apps.iter().any(|app| {
+                                        idle(&guard, app) && same_program(&app.exe, &exe)
+                                    }) {
+                                        continue;
+                                    }
+                                    let result =
+                                        restore_running(apps, &guard, directory, &[(pid, exe)]);
+                                    (guard, result, false)
+                                }
+                            }
+                        }
+                    },
+                }
+            };
+        if matches!(&result, Err(error) if no_sound_yet(error)) {
+            soon = Some(Instant::now() + WATCH);
+        } else if did_sweep || matches!(&result, Ok(false)) {
+            soon = None;
+        }
         // One lock from the restore's device changes to the decision to
         // stop: a stream ending meanwhile finds the watcher either running
         // or gone.

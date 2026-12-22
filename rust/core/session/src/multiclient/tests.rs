@@ -143,6 +143,31 @@ fn a_guest_with_a_place_comes_back_without_asking() {
 }
 
 #[test]
+fn deny_at_rejects_expired_requests_and_denies_live_ones() {
+    let start = Instant::now();
+    let mut guests = Guests::default();
+    let _ = guests.follow_game(Some(("game-1", "owner")));
+
+    let live = ask(&mut guests, "phone", start);
+    let after_wait = start + APPROVAL_WAIT;
+    assert!(
+        !guests.deny_at(live, after_wait),
+        "expired request must be pruned and rejected by deny_at"
+    );
+    assert_eq!(
+        guests.outcome(live, after_wait),
+        Admission::Refused(Refusal::GameEnded)
+    );
+
+    let live2 = ask(&mut guests, "tablet", after_wait);
+    assert!(guests.deny_at(live2, after_wait + Duration::from_secs(1)));
+    assert_eq!(
+        guests.outcome(live2, after_wait + Duration::from_secs(1)),
+        Admission::Refused(Refusal::Denied)
+    );
+}
+
+#[test]
 fn kick_ends_the_place_and_revoke_refuses_the_device_for_the_game() {
     let start = Instant::now();
     let mut guests = playing();
@@ -176,7 +201,7 @@ fn kick_ends_the_place_and_revoke_refuses_the_device_for_the_game() {
     assert_eq!(guests.revoke(waiting), Ok(None));
     assert_eq!(
         guests.outcome(waiting, start),
-        Admission::Refused(Refusal::Denied)
+        Admission::Refused(Refusal::Revoked)
     );
     assert_eq!(
         guests.admit(
@@ -513,4 +538,214 @@ fn joined_requires_an_active_game_and_existing_guest() {
     assert!(guests.follow_game(None).is_empty());
     assert!(!guests.joined(id, "launch-after-end"));
     assert!(!guests.streaming());
+}
+
+#[test]
+fn quoted_padded_and_empty_guest_settings_do_not_escalate_privileges() {
+    for raw in ["\"off\"", " \"OFF\" ", "\"\"", "   "] {
+        let cfg = Config::parse(&format!("{JOIN_SETTING} = {raw}\n")).unwrap();
+        assert_eq!(JoinPolicy::from_config(&cfg), JoinPolicy::Off, "{raw}");
+    }
+    for raw in ["\"allow\"", " \"Allow\" "] {
+        let cfg = Config::parse(&format!("{JOIN_SETTING} = {raw}\n")).unwrap();
+        assert_eq!(JoinPolicy::from_config(&cfg), JoinPolicy::Allow, "{raw}");
+    }
+    for raw in ["\"view\"", " \"VIEW\" "] {
+        let cfg = Config::parse(&format!("{PERMISSION_SETTING} = {raw}\n")).unwrap();
+        assert_eq!(default_permission(&cfg), Permission::View, "{raw}");
+    }
+    let empty_perm = Config::parse(&format!("{PERMISSION_SETTING} = \"\"\n")).unwrap();
+    assert_eq!(default_permission(&empty_perm), Permission::Controller);
+}
+
+#[test]
+fn approve_at_enforces_approval_wait_and_deduplicates_devices() {
+    let start = Instant::now();
+    let mut guests = playing();
+    let expired_id = ask(&mut guests, "phone", start);
+    assert!(!guests.approve_at(
+        expired_id,
+        Permission::View,
+        None,
+        NOW,
+        start + APPROVAL_WAIT
+    ));
+    assert!(guests.guests().is_empty());
+    assert_eq!(guests.waiting().count(), 0);
+
+    // Fill MAX_GUESTS - 1 other slots, plus an existing place for "phone" via Allow
+    // while a waiting request for "phone" exists; approving the waiting request must
+    // replace "phone"'s guest entry without exceeding MAX_GUESTS or duplicating "phone".
+    let mut guests = playing();
+    let req_id = ask(&mut guests, "phone", start);
+    assert!(matches!(
+        guests.admit(
+            "phone",
+            "phone",
+            JoinPolicy::Allow,
+            Permission::View,
+            NOW,
+            start
+        ),
+        Admission::Granted { .. }
+    ));
+    for i in 0..(MAX_GUESTS - 1) {
+        assert!(matches!(
+            guests.admit(
+                &format!("other-{i}"),
+                "d",
+                JoinPolicy::Allow,
+                Permission::View,
+                NOW,
+                start
+            ),
+            Admission::Granted { .. }
+        ));
+    }
+    assert_eq!(guests.guests().len(), MAX_GUESTS);
+    assert!(guests.approve_at(
+        req_id,
+        Permission::Controller,
+        None,
+        NOW,
+        start + Duration::from_secs(1)
+    ));
+    assert_eq!(guests.guests().len(), MAX_GUESTS);
+    assert_eq!(
+        guests
+            .guests()
+            .iter()
+            .filter(|g| g.device == "phone")
+            .count(),
+        1
+    );
+    assert_eq!(
+        guests.get(req_id).map(|g| g.permission),
+        Some(Permission::Controller)
+    );
+}
+
+#[test]
+fn answered_requests_survive_past_approval_wait_during_grace_window() {
+    let start = Instant::now();
+    let mut guests = playing();
+    let id = ask(&mut guests, "phone", start);
+    let answered_at = start + APPROVAL_WAIT - Duration::from_millis(200);
+    assert!(guests.approve_at(id, Permission::View, None, NOW, answered_at));
+
+    // Another Ask at APPROVAL_WAIT runs `forget_unanswered`: must NOT evict the freshly approved request.
+    let _other = ask(&mut guests, "tablet", start + APPROVAL_WAIT);
+    assert_eq!(
+        guests.outcome(id, start + APPROVAL_WAIT + Duration::from_millis(200)),
+        Admission::Granted {
+            id,
+            permission: Permission::View,
+        }
+    );
+
+    // An uncollected answered request IS cleaned up once ANSWERED_GRACE elapses.
+    let id2 = ask(&mut guests, "tv", start + APPROVAL_WAIT);
+    let answered2 = start + APPROVAL_WAIT + Duration::from_secs(1);
+    assert!(guests.approve_at(id2, Permission::View, None, NOW, answered2));
+    let _other2 = ask(&mut guests, "pc", answered2 + ANSWERED_GRACE);
+    assert_eq!(
+        guests.outcome(id2, answered2 + ANSWERED_GRACE),
+        Admission::Refused(Refusal::GameEnded)
+    );
+}
+
+mod owner_promotion_tests {
+    use super::super::*;
+
+    #[test]
+    fn follow_game_returns_promoted_guest_launch_id_on_owner_change() {
+        let mut guests = Guests::default();
+        let now = 1_700_000_000;
+        let instant = Instant::now();
+        assert!(guests.follow_game(Some(("gen-1", "owner-a"))).is_empty());
+        let Admission::Granted { id: guest_b, .. } = guests.admit(
+            "guest-b",
+            "Guest B",
+            JoinPolicy::Allow,
+            Permission::Controller,
+            now,
+            instant,
+        ) else {
+            panic!("expected immediate grant");
+        };
+        assert!(guests.joined(guest_b, "launch-guest-b"));
+        let Admission::Granted { id: guest_c, .. } = guests.admit(
+            "guest-c",
+            "Guest C",
+            JoinPolicy::Allow,
+            Permission::View,
+            now,
+            instant,
+        ) else {
+            panic!("expected immediate grant");
+        };
+        assert!(guests.joined(guest_c, "launch-guest-c"));
+
+        let ended = guests.follow_game(Some(("gen-1", "guest-b")));
+        assert_eq!(ended, vec!["launch-guest-b".to_owned()]);
+        assert_eq!(guests.owner(), Some("guest-b"));
+        assert_eq!(guests.guests().len(), 1);
+        assert_eq!(guests.guests()[0].device, "guest-c");
+    }
+
+    #[test]
+    fn remove_device_and_remove_all_clear_guests_and_deny_waiting_requests() {
+        let mut guests = Guests::default();
+        let now = 1_700_000_000;
+        let instant = Instant::now();
+        assert!(guests.follow_game(Some(("gen-1", "owner-a"))).is_empty());
+        let Admission::Granted { id: guest_b, .. } = guests.admit(
+            "guest-b",
+            "Guest B",
+            JoinPolicy::Allow,
+            Permission::Controller,
+            now,
+            instant,
+        ) else {
+            panic!("expected immediate grant");
+        };
+        assert!(guests.joined(guest_b, "launch-b"));
+        let Admission::Waiting { id: req_c } = guests.admit(
+            "guest-c",
+            "Guest C",
+            JoinPolicy::Ask,
+            Permission::View,
+            now,
+            instant,
+        ) else {
+            panic!("expected waiting request");
+        };
+        let Admission::Granted { id: guest_d, .. } = guests.admit(
+            "guest-d",
+            "Guest D",
+            JoinPolicy::Allow,
+            Permission::View,
+            now,
+            instant,
+        ) else {
+            panic!("expected immediate grant");
+        };
+        assert!(guests.joined(guest_d, "launch-d"));
+
+        let removed_b = guests.remove_device("guest-b");
+        assert_eq!(removed_b, vec![(guest_b, Some("launch-b".to_owned()))]);
+        assert!(guests.get(guest_b).is_none());
+
+        let removed_c = guests.remove_device("guest-c");
+        assert!(removed_c.is_empty());
+        assert_eq!(
+            guests.outcome(req_c, instant),
+            Admission::Refused(Refusal::Denied)
+        );
+
+        let removed_rest = guests.remove_all();
+        assert_eq!(removed_rest, vec![(guest_d, Some("launch-d".to_owned()))]);
+        assert!(guests.guests().is_empty());
+        assert_eq!(guests.waiting().count(), 0);
+    }
 }

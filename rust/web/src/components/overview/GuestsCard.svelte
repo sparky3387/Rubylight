@@ -6,7 +6,7 @@
   import Panel from '../Panel.svelte';
   import Select from '../Select.svelte';
   import { api, type GuestPermission, type SessionGuestsStatus } from '../../lib/api';
-  import { confirm, failed, notify } from '../../lib/feedback.svelte';
+  import { confirm, failed } from '../../lib/feedback.svelte';
   import { PERMISSIONS, STAYS, endsIn, guestLine, staySeconds, usesKeyboardMouse } from '../../lib/session-guests';
 
   let {
@@ -30,11 +30,10 @@
     `Playing on ${owner} · ${status.guests.length} of ${status.max_guests} guests`,
   );
 
-  async function run(action: string, task: () => Promise<SessionGuestsStatus>, done: string, failure: string) {
+  async function run(action: string, task: () => Promise<SessionGuestsStatus>, failure: string) {
     running = action;
     try {
       const next = await task();
-      notify(done, 'ok');
       onchange?.(next);
     } catch (error) {
       failed(failure, error);
@@ -47,13 +46,12 @@
     run(
       `approve:${id}`,
       () => api.sessionGuests.approve(id, chosen[id] ?? status.default_permission, staySeconds(stays[id] ?? 'game')),
-      `${name} joined`,
       `Couldn’t let ${name} in`,
     );
   const deny = (id: number, name: string) =>
-    run(`deny:${id}`, () => api.sessionGuests.deny(id), `${name} was not let in`, `Couldn’t turn ${name} down`);
+    run(`deny:${id}`, () => api.sessionGuests.deny(id), `Couldn’t turn ${name} down`);
   const kick = (id: number, name: string) =>
-    run(`kick:${id}`, () => api.sessionGuests.kick(id), `${name} left the game`, `Couldn’t remove ${name}`);
+    run(`kick:${id}`, () => api.sessionGuests.kick(id), `Couldn’t remove ${name}`);
   async function revoke(id: number, name: string) {
     const sure = await confirm({
       title: `Block ${name} from this game?`,
@@ -61,20 +59,18 @@
       confirm: 'Block',
       danger: true,
     });
-    if (sure) await run(`revoke:${id}`, () => api.sessionGuests.revoke(id), `${name} can’t join this game`, `Couldn’t block ${name}`);
+    if (sure) await run(`revoke:${id}`, () => api.sessionGuests.revoke(id), `Couldn’t block ${name}`);
   }
   const permission = (id: number, name: string, value: string) =>
     run(
       `permission:${id}`,
       () => api.sessionGuests.permission(id, value as GuestPermission),
-      `${name} can now: ${PERMISSIONS.find((p) => p.value === value)?.label ?? value}`,
       `Couldn’t change what ${name} may do`,
     );
   const keyboardMouse = (id: number | null) =>
     run(
       `kbm:${id ?? 'owner'}`,
       () => api.sessionGuests.keyboardMouse(id),
-      id == null ? `The keyboard and mouse went back to ${owner}` : 'Keyboard and mouse handed over',
       'Couldn’t hand over the keyboard and mouse',
     );
 </script>

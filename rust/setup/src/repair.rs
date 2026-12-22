@@ -1,11 +1,13 @@
 //! `rubylight-setup.exe --repair`: a one-shot repair of the installed
 //! Rubylight, made only of what setup already does elsewhere. It starts the
-//! service again when it is stopped or its host does not answer, sets the
+//! service again when it is stopped or its host does not answer (or puts
+//! the service back when only the Apps entry and package remain), sets the
 //! virtual display and gamepad drivers up again from the installation
 //! (without the service's daily limit, but never a driver left out at
-//! install), and puts back the Windows Firewall rule and the Start menu
-//! shortcut. A step that fails does not stop the next; the result lists what
-//! was done and what failed.
+//! install), puts back the Windows Firewall rule and the Start menu
+//! shortcut, trusts the console's certificate root and lists Rubylight in
+//! Apps again. A step that fails does not stop the next; the result lists
+//! what was done and what failed.
 use crate::{
     detect,
     install::{self, Driver, RepairRun},
@@ -40,6 +42,12 @@ pub enum Step {
     /// The firewall rule and the Start menu shortcut
     /// ([`install::refresh_entries`]).
     Entries,
+    /// Trust the console certificate root the host made
+    /// ([`install::trust_console`]).
+    TrustConsole,
+    /// List Rubylight in Apps again from its package manifest
+    /// ([`install::register`]).
+    Register,
 }
 /// Drivers eligible for `--repair` on `build` (omitting the IddCx 1.10
 /// virtual display driver below Windows 11 23H2 build 22631).
@@ -58,7 +66,12 @@ pub fn plan(service: Service) -> Vec<Step> {
         Service::Silent => vec![Step::RestartService],
         Service::Stopped => vec![Step::StartService],
     };
-    steps.extend([Step::Drivers, Step::Entries]);
+    steps.extend([
+        Step::Drivers,
+        Step::Entries,
+        Step::TrustConsole,
+        Step::Register,
+    ]);
     steps
 }
 
@@ -133,9 +146,36 @@ pub fn run_repair(quiet: bool) -> i32 {
 /// Find the installation from its service and run the [`plan`].
 fn repair(progress: &Progress) -> Result<Outcome> {
     let service = detect::service();
-    let program = system::service_program(service)
-        .context("Rubylight is not installed here; run the Rubylight installer")?;
-    let install = system::win32_path(program.parent().context("the service has no folder")?)?;
+    // The service's name alone proves nothing (`detect::service` falls
+    // back to ApolloService): only a service running Rubylight's own
+    // program is Rubylight's to repair, and another host's service of
+    // that name is neither stopped nor pointed elsewhere.
+    let program = system::service_program(service);
+    let (install, reinstall_service) = match program.as_deref() {
+        Some(program) if detect::our_service(program) => (
+            system::win32_path(program.parent().context("the service has no folder")?)?,
+            false,
+        ),
+        Some(program) => anyhow::bail!(
+            "the {service} service runs {}, which is not Rubylight, so setup cannot repair Rubylight as that service; run the Rubylight installer",
+            program.display()
+        ),
+        None => {
+            // No service, but the Apps entry and package may remain (a
+            // deleted service, a failed install): repair reinstalls the
+            // service from that folder instead of giving up. The folder
+            // must hold a readable package manifest and the service.
+            let folder = detect::scan()
+                .butterpollo
+                .and_then(|product| product.location)
+                .filter(|folder| {
+                    crate::payload::manifest(folder).is_ok()
+                        && folder.join("butterpollo-service.exe").is_file()
+                })
+                .context("Rubylight is not installed here; run the Rubylight installer")?;
+            (system::win32_path(&folder)?, true)
+        }
+    };
     let profile = install::profile();
     // Read and run scripts as an administrator/SYSTEM below: verified and
     // locked down first, rejecting any reparse points under install\drivers.
@@ -145,6 +185,16 @@ fn repair(progress: &Progress) -> Result<Outcome> {
         .context("checking the Rubylight installation folder before repairing")?;
     install::verify_drivers_tree(&install)
         .context("checking the Rubylight driver scripts before repairing")?;
+    if reinstall_service {
+        system::install_service(
+            service,
+            "Rubylight",
+            "Streams games and the desktop to Moonlight and Artemis clients.",
+            &install.join("butterpollo-service.exe"),
+        )
+        .context("putting back the Rubylight service")?;
+        line(format!("repair: put back the {service} service"));
+    }
     progress.set("Checking the Rubylight service…");
     let found = if !system::service_running(service) {
         Service::Stopped
@@ -183,6 +233,19 @@ fn repair(progress: &Progress) -> Result<Outcome> {
                     "The Windows Firewall rule and the Start menu shortcut are in place.".to_owned()
                 }))
             }
+            Step::TrustConsole => {
+                progress.set("Trusting the console certificate…");
+                install::trust_console(&profile)
+                    .map(|()| Some("The console's certificate root is trusted.".to_owned()))
+            }
+            Step::Register => {
+                progress.set("Listing Rubylight in Apps…");
+                (|| -> Result<()> {
+                    let entries = crate::payload::manifest(&install)?;
+                    install::register(&install, &entries)
+                })()
+                .map(|()| Some("Rubylight is listed in Apps.".to_owned()))
+            }
         };
         match done {
             Ok(done) => outcome.done.extend(done),
@@ -209,16 +272,33 @@ mod tests {
     fn a_repair_starts_a_stuck_service_before_it_repairs_the_drivers() {
         assert_eq!(
             plan(Service::Answers),
-            [Step::Drivers, Step::Entries],
+            [
+                Step::Drivers,
+                Step::Entries,
+                Step::TrustConsole,
+                Step::Register
+            ],
             "a service whose host answers is left running"
         );
         assert_eq!(
             plan(Service::Stopped),
-            [Step::StartService, Step::Drivers, Step::Entries]
+            [
+                Step::StartService,
+                Step::Drivers,
+                Step::Entries,
+                Step::TrustConsole,
+                Step::Register
+            ]
         );
         assert_eq!(
             plan(Service::Silent),
-            [Step::RestartService, Step::Drivers, Step::Entries]
+            [
+                Step::RestartService,
+                Step::Drivers,
+                Step::Entries,
+                Step::TrustConsole,
+                Step::Register
+            ]
         );
     }
     #[test]

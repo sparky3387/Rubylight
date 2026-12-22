@@ -791,7 +791,12 @@ public class FileTransferActivity extends NightjarActivity implements FileTransf
     public static final class Keeper extends ViewModel {
         TransferWork work;
 
+        public Keeper() {
+            RunningTransfers.attach(this);
+        }
+
         @Override protected void onCleared() {
+            RunningTransfers.detach(this);
             if (work != null) work.screenGone();
         }
     }

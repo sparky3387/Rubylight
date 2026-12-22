@@ -31,6 +31,11 @@ final class ShelfLayoutManager extends LinearLayoutManager {
         /** The card of the shelf {@code row} to focus when focus comes from {@code from}, or null to leave it to the search. */
         View cardIn(RecyclerView rows, View row, View from);
 
+        /** A vertical move inside this row, or null to leave it for the next row. */
+        default View withinRow(RecyclerView rows, View row, View from, int direction) {
+            return null;
+        }
+
         /** What Up from the first row {@code row} goes to, or null to leave it to the search. */
         default View aboveFirst(RecyclerView rows, View row, View from) {
             return null;
@@ -155,6 +160,8 @@ final class ShelfLayoutManager extends LinearLayoutManager {
         }
         View row = rowOf(focused);
         if (row == null) return super.onInterceptFocusSearch(focused, direction);
+        View inside = rowFocus.withinRow(attached, row, focused, direction);
+        if (inside != null) return inside;
         int next = getPosition(row) + (direction == View.FOCUS_DOWN ? 1 : -1);
         if (next < 0) {
             View above = rowFocus.aboveFirst(attached, row, focused);

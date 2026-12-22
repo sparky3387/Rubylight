@@ -10,8 +10,8 @@
 //! Every call blocks and impersonates on the calling thread: run them on a
 //! blocking thread, not an async worker.
 use crate::user_folder::{
-    Impersonation, PartFile, UserFolder, UserFolderError, final_path, plain, reopen_for_data,
-    same_name, user_token,
+    Impersonation, PartFile, UserContext, UserFolder, UserFolderError, final_path, plain,
+    reopen_for_data, same_name, user_token,
 };
 use butterpollo_session::file_transfer;
 use std::{
@@ -49,6 +49,15 @@ impl SharedFolder {
     /// change.
     pub fn open(root: &Path) -> Result<Self, UserFolderError> {
         Self::at(root, user_token()?.map(Arc::new))
+    }
+
+    /// Open `root` using one already-captured [`UserContext`] token, verifying
+    /// user session and SID continuity before and after opening.
+    pub fn open_in_context(root: &Path, user: &UserContext) -> Result<Self, UserFolderError> {
+        user.verify()?;
+        let folder = Self::at(root, user.token_arc())?;
+        user.verify()?;
+        Ok(folder)
     }
 
     /// The folder at `root`, opened as this process rather than as the
@@ -178,6 +187,20 @@ impl SharedFolder {
     /// Opens the plain file `names` below the root for reading, with its
     /// length.
     pub fn open_file(&self, names: &[&str]) -> Result<(File, u64), UserFolderError> {
+        let file = self.open_pinned(names)?;
+        reopen_for_data(self.token.as_deref(), &file)
+    }
+
+    /// Work refuses all reparse tags and hard links on the original handle.
+    /// Never reopen a cloud placeholder for data, even temporarily.
+    pub fn open_work_file(&self, names: &[&str]) -> Result<File, UserFolderError> {
+        let file = self.open_pinned(names)?;
+        crate::workstation::supervisor::share::regular(&file)
+            .map_err(|_| UserFolderError::NotPlainFile)?;
+        Ok(file)
+    }
+
+    fn open_pinned(&self, names: &[&str]) -> Result<File, UserFolderError> {
         if names.is_empty() {
             return Err(UserFolderError::NotPlainFile);
         }
@@ -195,7 +218,7 @@ impl SharedFolder {
             return Err(UserFolderError::NotPlainFile);
         }
         self.confined(&file, &path)?;
-        reopen_for_data(self.token.as_deref(), &file)
+        Ok(file)
     }
 
     /// The folder `names` below the root as the folder an upload goes to.

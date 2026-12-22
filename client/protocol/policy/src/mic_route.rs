@@ -145,12 +145,6 @@ pub const fn microphone_wanted(enable_mic: bool, mic_only: bool, remote_monitor:
     (enable_mic || mic_only) && !remote_monitor
 }
 
-/// Whether echo cancellation should be disabled for microphone processing (Mic-only plays no
-/// host audio on the device, so there is no echo to cancel).
-pub const fn mic_disables_echo_cancellation(mic_only: bool) -> bool {
-    mic_only
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

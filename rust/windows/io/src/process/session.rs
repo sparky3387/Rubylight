@@ -224,7 +224,7 @@ pub(crate) fn is_console_session_for_virtual_hid() -> bool {
 }
 
 /// Quiet variant of [`is_console_session_for_virtual_hid`] for capability queries.
-pub(crate) fn is_console_session_for_virtual_hid_quiet() -> bool {
+pub fn is_console_session_for_virtual_hid_quiet() -> bool {
     is_console_session_for_virtual_hid_with(
         current_session,
         console_session,
@@ -425,10 +425,56 @@ pub fn reattach_console(expected_session: u32, expected_console: u32) -> Result<
     }
     Ok(())
 }
+/// `WTSQueryUserToken` reported that no Windows user is signed in to the host session yet
+/// (`ERROR_NO_TOKEN` or `ERROR_FILE_NOT_FOUND`).
+#[derive(Debug)]
+pub struct NoSignedInUser(windows::core::Error);
+impl std::fmt::Display for NoSignedInUser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no signed-in user in the host session: {}", self.0)
+    }
+}
+impl std::error::Error for NoSignedInUser {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+fn wts_no_signed_in_user(code: windows::core::HRESULT) -> bool {
+    code == windows::core::HRESULT::from_win32(ERROR_NO_TOKEN.0)
+        || code == windows::core::HRESULT::from_win32(ERROR_FILE_NOT_FOUND.0)
+}
+
+pub(super) fn classify_user_token_error(error: windows::core::Error) -> anyhow::Error {
+    if wts_no_signed_in_user(error.code()) {
+        anyhow::Error::new(NoSignedInUser(error))
+    } else {
+        anyhow::Error::new(error).context("no signed-in user in the host session")
+    }
+}
+
+/// Whether `error` carries [`NoSignedInUser`] from `WTSQueryUserToken`.
+/// Unrelated `ERROR_FILE_NOT_FOUND` failures (such as a missing executable) return `false`.
+pub fn is_no_signed_in_user(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<NoSignedInUser>())
+}
+
+/// Whether a user is signed in to this process's session (`Ok(true)`), no user is signed in
+/// yet (`Ok(false)` on `WTSQueryUserToken`'s `ERROR_NO_TOKEN` or `ERROR_FILE_NOT_FOUND`),
+/// or querying the session failed for another reason (`Err`, e.g. `ERROR_ACCESS_DENIED`).
+pub fn signed_in_user_state() -> Result<bool> {
+    let session = current_session()?;
+    match own_session_user_token(session) {
+        Ok(_) => Ok(true),
+        Err(error) if is_no_signed_in_user(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// Whether a user is signed in to this process's session. Only a host
 /// running as SYSTEM can tell; a portable host runs as the user.
 pub fn user_signed_in() -> bool {
-    current_session().is_ok_and(|session| own_session_user_token(session).is_ok())
+    signed_in_user_state().unwrap_or(false)
 }
 /// The signed-in user's token for `session`, the host's own. A SYSTEM host logs why there is none,
 /// once per change, since the tray icon, the Microsoft Store scan and the helper-run probes all
@@ -444,8 +490,10 @@ pub(super) fn own_session_user_token(session: u32) -> Result<OwnedHandle> {
     if is_system() {
         report_user_lookup(session, outcome);
     }
-    queried.context("no signed-in user in the host session")?;
-    Ok(owned(token))
+    match queried {
+        Ok(()) => Ok(owned(token)),
+        Err(error) => Err(classify_user_token_error(error)),
+    }
 }
 /// The last reason the host's session had no signed-in user.
 static USER_LOOKUP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);

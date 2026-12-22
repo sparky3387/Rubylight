@@ -2,17 +2,14 @@
 <resources>
     <string name="host_profile_status_global">Все значения соответствуют настройкам для всех ПК.</string>
     <string name="host_profile_status_custom">Возвращает все значения к настройкам для всех ПК.</string>
-    <string name="host_profile_explanation">Заданные здесь значения действуют только для этого ПК. Всё, что отмечено «Как для всех ПК», следует основным настройкам трансляции, включая их последующие изменения.</string>
     <string name="host_profile_width">Ширина</string>
     <string name="host_profile_height">Высота</string>
-    <string name="host_profile_match_screen">Как у этого экрана</string>
     <string name="host_profile_native">Размер экрана (как у этого экрана)</string>
     <string name="host_profile_refresh">Частота кадров (FPS)</string>
     <string name="host_profile_bitrate">Битрейт (Мбит/с)</string>
     <string name="host_profile_scale">Разрешение рендеринга на ПК (%)</string>
     <string name="host_profile_hdr">HDR</string>
     <string name="host_profile_save">Сохранить</string>
-    <string name="host_profile_reset">Всё как для всех ПК</string>
     <string name="host_profile_saved">Настройки трансляции ПК сохранены</string>
     <string name="host_profile_reset_done">Теперь этот ПК использует настройки для всех ПК</string>
     <string name="host_profile_invalid_number">Введите целое число от %1$d до %2$d</string>
@@ -25,8 +22,6 @@
         <item>@string/videoformat_h264always</item>
         <item>@string/videoformat_pyrowave</item>
     </string-array>
-    <string name="host_profile_follows">Как для всех ПК · %1$s</string>
-    <string name="host_profile_same_as_all_value">Как для всех ПК (%1$s)</string>
     <string name="host_profile_on">Вкл.</string>
     <string name="host_profile_off">Выкл.</string>
 </resources>

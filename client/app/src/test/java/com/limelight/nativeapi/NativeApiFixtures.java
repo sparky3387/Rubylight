@@ -6,19 +6,19 @@ import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.http.TestHosts;
 
-import org.bouncycastle.asn1.x500.X500Name;
-import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
-import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
-import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
-
-import java.math.BigInteger;
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyFactory;
 import java.security.KeyPair;
-import java.security.KeyPairGenerator;
 import java.security.PrivateKey;
+import java.security.cert.CertificateEncodingException;
+import java.security.cert.CertificateFactory;
 import java.security.cert.X509Certificate;
+import java.security.spec.PKCS8EncodedKeySpec;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
-import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -34,37 +34,116 @@ public final class NativeApiFixtures {
             TestHosts.caps("<root status_code=\"200\">" + RUBYLIGHT_PAIRED
                     + "<NativeApiVersion>1</NativeApiVersion></root>");
 
-    private static KeyPair keys;
-    private static X509Certificate certificate;
+    /** A static RSA-2048 identity loaded from {@code client/protocol/client/tests/fixtures/tls}. */
+    public static final class TlsIdentity {
+        public final KeyPair keys;
+        public final X509Certificate certificate;
 
-    /** One RSA identity for the whole test run; generating keys is slow. */
-    public static synchronized X509Certificate certificate() {
-        if (certificate == null) {
-            try {
-                KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-                generator.initialize(2048);
-                keys = generator.generateKeyPair();
-                X500Name name = new X500Name("CN=Native API test");
-                certificate = new JcaX509CertificateConverter().getCertificate(
-                        new JcaX509v3CertificateBuilder(name, BigInteger.ONE, new Date(0),
-                                new Date(4102444800000L), name, keys.getPublic())
-                                .build(new JcaContentSignerBuilder("SHA256withRSA").build(keys.getPrivate())));
-            } catch (Exception e) {
-                throw new IllegalStateException(e);
-            }
+        TlsIdentity(KeyPair keys, X509Certificate certificate) {
+            this.keys = keys;
+            this.certificate = certificate;
         }
-        return certificate;
+    }
+
+    private static TlsIdentity hostIdentity;
+    private static TlsIdentity clientIdentity;
+    private static TlsIdentity otherIdentity;
+
+    /** Shared static host TLS identity ({@code host.pem}/{@code host.key}). */
+    public static synchronized TlsIdentity hostIdentity() {
+        if (hostIdentity == null) {
+            hostIdentity = loadTlsIdentity("host");
+        }
+        return hostIdentity;
+    }
+
+    /** Shared static client TLS identity ({@code client.pem}/{@code client.key}). */
+    public static synchronized TlsIdentity clientIdentity() {
+        if (clientIdentity == null) {
+            clientIdentity = loadTlsIdentity("client");
+        }
+        return clientIdentity;
+    }
+
+    /** Shared static secondary TLS identity ({@code other.pem}/{@code other.key}). */
+    public static synchronized TlsIdentity otherIdentity() {
+        if (otherIdentity == null) {
+            otherIdentity = loadTlsIdentity("other");
+        }
+        return otherIdentity;
+    }
+
+    private static TlsIdentity loadTlsIdentity(String name) {
+        String certResource = "/" + name + ".pem";
+        String keyResource = "/" + name + ".key";
+        try (InputStream certIn = NativeApiFixtures.class.getResourceAsStream(certResource);
+             InputStream keyIn = NativeApiFixtures.class.getResourceAsStream(keyResource)) {
+            if (certIn == null) {
+                throw new IllegalStateException("Missing static TLS test fixture resource " + certResource);
+            }
+            if (keyIn == null) {
+                throw new IllegalStateException("Missing static TLS test fixture resource " + keyResource);
+            }
+            X509Certificate cert = (X509Certificate) CertificateFactory.getInstance("X.509")
+                    .generateCertificate(certIn);
+            String keyPem = new String(keyIn.readAllBytes(), StandardCharsets.US_ASCII)
+                    .replace("-----BEGIN PRIVATE KEY-----", "")
+                    .replace("-----END PRIVATE KEY-----", "")
+                    .replaceAll("\\s+", "");
+            byte[] pkcs8 = Base64.getDecoder().decode(keyPem);
+            PrivateKey privateKey = KeyFactory.getInstance("RSA")
+                    .generatePrivate(new PKCS8EncodedKeySpec(pkcs8));
+            return new TlsIdentity(new KeyPair(cert.getPublicKey(), privateKey), cert);
+        } catch (IOException e) {
+            throw new IllegalStateException("Failed to read static TLS test fixture " + name, e);
+        } catch (Exception e) {
+            throw new IllegalStateException("Failed to parse static TLS test fixture " + name, e);
+        }
+    }
+
+    /** One static client RSA identity for the whole test run; distinct from {@link #hostIdentity()}. */
+    public static X509Certificate certificate() {
+        return clientIdentity().certificate;
     }
 
     public static LimelightCryptoProvider crypto() {
-        X509Certificate cert = certificate();
-        PrivateKey key = keys.getPrivate();
+        TlsIdentity identity = clientIdentity();
+        X509Certificate cert = identity.certificate;
+        PrivateKey key = identity.keys.getPrivate();
         return new LimelightCryptoProvider() {
             @Override public X509Certificate getClientCertificate() { return cert; }
             @Override public PrivateKey getClientPrivateKey() { return key; }
             @Override public byte[] getPemEncodedClientCertificate() { return new byte[0]; }
             @Override public String encodeBase64String(byte[] data) { return ""; }
         };
+    }
+
+    /**
+     * Pure-JVM {@link HostEndpoint} fixture matching {@link HostEndpoint#of} without calling
+     * {@code android.util.Base64}, so native API unit tests run without Robolectric.
+     */
+    public static HostEndpoint endpoint(ComputerDetails host, String uniqueId, LimelightCryptoProvider crypto) {
+        if (host == null || host.activeAddress == null || host.serverCert == null || crypto == null) {
+            return null;
+        }
+        X509Certificate clientCert = crypto.getClientCertificate();
+        PrivateKey clientKey = crypto.getClientPrivateKey();
+        if (clientCert == null || clientKey == null) {
+            return null;
+        }
+        try {
+            String base64 = Base64.getEncoder().encodeToString(host.serverCert.getEncoded());
+            StringBuilder pem = new StringBuilder("-----BEGIN CERTIFICATE-----\n");
+            for (int i = 0; i < base64.length(); i += 64) {
+                pem.append(base64, i, Math.min(i + 64, base64.length())).append('\n');
+            }
+            pem.append("-----END CERTIFICATE-----\n");
+            return new HostEndpoint(host.uuid, host.activeAddress.address, host.activeAddress.port,
+                    Math.max(host.httpsPort, 0), pem.toString(), uniqueId,
+                    clientCert.getEncoded(), clientKey.getEncoded());
+        } catch (CertificateEncodingException e) {
+            return null;
+        }
     }
 
     public static ComputerDetails host(String uuid, String name, HostCapabilities caps, boolean online) {

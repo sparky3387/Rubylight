@@ -8,7 +8,7 @@
   import Panel from '../Panel.svelte';
   import LoadState from '../LoadState.svelte';
   import { api, type NvidiaComponent } from '../../lib/api';
-  import { confirm, failed, notify } from '../../lib/feedback.svelte';
+  import { confirm, failed } from '../../lib/feedback.svelte';
   import { marked } from '../../lib/format';
   import { refreshMetadata, session } from '../../lib/session.svelte';
   import { reason } from './util';
@@ -21,6 +21,7 @@
   let busy = $state(false);
   let timer: ReturnType<typeof setTimeout> | undefined;
   let alive = true;
+  let requestId = 0;
 
   const busyStates = ['download', 'check', 'remove'];
   const working = $derived(!!component && busyStates.includes(component.state));
@@ -36,29 +37,35 @@
 
   async function load(asPoll = false) {
     clearTimeout(timer);
+    if (asPoll && typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+    const id = ++requestId;
     const was = component?.state;
     try {
       const next = await api.nvidiaComponent.status();
-      if (!alive) return;
+      if (!alive || id !== requestId) return;
       component = next;
       loadError = '';
     } catch (error) {
-      if (!alive) return;
+      if (!alive || id !== requestId) return;
       loadError = reason(error);
       // A poll, not someone at the console (sleep after idle).
-      if (was && busyStates.includes(was)) timer = setTimeout(() => void marked(() => load(true)), 2000);
+      if (was && busyStates.includes(was)) {
+        clearTimeout(timer);
+        timer = setTimeout(() => void marked(() => load(true)), 2000);
+      }
       return;
     }
     if (busyStates.includes(component.state)) {
+      clearTimeout(timer);
       timer = setTimeout(() => void marked(() => load(true)), 1000);
     } else if (was && busyStates.includes(was)) {
-      if (component.state === 'ready' && was !== 'remove') notify('NVIDIA components installed.', 'ok');
       // The settings and the app editor show what the GPU and driver offer now.
       (asPoll ? marked(refreshMetadata) : refreshMetadata()).catch(() => {});
     }
   }
 
   async function install() {
+    if (busy) return;
     busy = true;
     try {
       await api.nvidiaComponent.install();
@@ -71,17 +78,17 @@
   }
 
   async function remove() {
+    if (busy) return;
     const ok = await confirm({
       title: 'Remove the NVIDIA components?',
       message: 'RTX HDR and RTX Video enhancement stop until you download them again.',
       confirm: 'Remove',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !alive || busy) return;
     busy = true;
     try {
       await api.nvidiaComponent.remove();
-      notify('NVIDIA components removed.', 'ok');
       await load();
       await refreshMetadata().catch(() => {});
     } catch (error) {
@@ -93,6 +100,13 @@
 
   onMount(() => {
     void load();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible' && working) {
+        void marked(() => load(true));
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => document.removeEventListener('visibilitychange', onVisibility);
   });
   onDestroy(() => {
     alive = false;

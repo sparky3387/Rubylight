@@ -16,7 +16,10 @@
     event.preventDefault();
     dialog.current?.resolve(false);
   }}
-  onclose={() => dialog.current?.resolve(false)}
+  onclose={(event) => {
+    // close() queues its event. A second Back can reopen this dialog first.
+    if (!event.currentTarget.open) dialog.current?.resolve(false);
+  }}
   aria-labelledby="confirm-title"
 >
   {#if dialog.current}

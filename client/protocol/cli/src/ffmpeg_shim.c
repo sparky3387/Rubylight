@@ -1,6 +1,7 @@
 /* A narrow libavcodec wrapper for nightjar-cli, so Rust never touches FFmpeg structs.
  * The decoder setup follows Rubylight's rust/tests/moonlight_client.c: slice threads, low
  * delay, libdav1d with one frame of delay, optional hardware decoding with readback. */
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -37,10 +38,14 @@ void nj_decoder_close(nj_decoder *decoder) {
 nj_decoder *nj_decoder_open(int codec, int threads, const char *hardware, const char *device,
                             char *name, int name_length, char *hardware_name, int hardware_length,
                             int *active_thread_type, int *delay, int *error) {
+    if (!error || !active_thread_type || !delay) return NULL;
+    *error = -1;
+    if ((name_length > 0 && !name) || (hardware_length > 0 && !hardware_name)) return NULL;
+    if (hardware_length > 0) hardware_name[0] = 0;
+    if (name_length > 0) name[0] = 0;
     enum AVCodecID id = codec == 0 ? AV_CODEC_ID_H264 : codec == 1 ? AV_CODEC_ID_HEVC : AV_CODEC_ID_AV1;
     const AVCodec *found = (hardware && id == AV_CODEC_ID_AV1) ? avcodec_find_decoder_by_name("av1") : NULL;
     if (!found) found = avcodec_find_decoder(id);
-    *error = -1;
     if (!found) return NULL;
     nj_decoder *decoder = av_mallocz(sizeof(*decoder));
     if (!decoder) return NULL;
@@ -51,7 +56,6 @@ nj_decoder *nj_decoder_open(int codec, int threads, const char *hardware, const 
     decoder->frame = av_frame_alloc();
     if (!decoder->context || !decoder->packet || !decoder->decoded || !decoder->frame) goto fail;
     decoder->context->opaque = decoder;
-    hardware_name[0] = 0;
     if (hardware) {
         enum AVHWDeviceType type = av_hwdevice_find_type_by_name(hardware);
         if (type == AV_HWDEVICE_TYPE_NONE) goto fail;
@@ -66,7 +70,8 @@ nj_decoder *nj_decoder_open(int codec, int threads, const char *hardware, const 
         if (av_hwdevice_ctx_create(&decoder->context->hw_device_ctx, type, device, NULL, 0) < 0) goto fail;
         decoder->context->get_format = select_hardware_format;
         decoder->context->extra_hw_frames = 8;
-        snprintf(hardware_name, hardware_length, "%s", av_get_pix_fmt_name(decoder->hardware_format));
+        const char *hw_fmt_name = av_get_pix_fmt_name(decoder->hardware_format);
+        if (hardware_length > 0) snprintf(hardware_name, hardware_length, "%s", hw_fmt_name ? hw_fmt_name : "unknown");
     }
     decoder->context->thread_count = threads;
     decoder->context->thread_type = FF_THREAD_SLICE;
@@ -75,7 +80,7 @@ nj_decoder *nj_decoder_open(int codec, int threads, const char *hardware, const 
     if (strcmp(found->name, "libdav1d") == 0) av_dict_set(&options, "max_frame_delay", "1", 0);
     *error = avcodec_open2(decoder->context, found, &options);
     av_dict_free(&options);
-    snprintf(name, name_length, "%s", found->name);
+    if (name_length > 0) snprintf(name, name_length, "%s", found->name);
     *active_thread_type = decoder->context->active_thread_type;
     *delay = decoder->context->delay;
     if (*error < 0) goto fail;
@@ -87,9 +92,10 @@ fail:
 
 /* Returns avcodec_send_packet's result. */
 int nj_decoder_send(nj_decoder *decoder, const uint8_t *data, int length, int64_t pts) {
+    if (!decoder || length < 0 || (length > 0 && !data)) return -1;
     av_packet_unref(decoder->packet);
     if (av_new_packet(decoder->packet, length) < 0) return -1;
-    memcpy(decoder->packet->data, data, length);
+    if (length > 0) memcpy(decoder->packet->data, data, (size_t)length);
     decoder->packet->pts = pts;
     return avcodec_send_packet(decoder->context, decoder->packet);
 }
@@ -137,11 +143,17 @@ const char *nj_frame_format_name(const nj_decoder *d) {
 }
 
 unsigned nj_frame_luma(const nj_decoder *d, int x, int y) {
+    if (!d || !d->frame || !d->frame->data[0]) return 0;
     const AVFrame *frame = d->frame;
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
     if (!desc || desc->comp[0].plane != 0 || x < 0 || y < 0 || x >= frame->width || y >= frame->height) return 0;
     const AVComponentDescriptor *component = &desc->comp[0];
-    const unsigned char *pixel = frame->data[0] + y * frame->linesize[0] + x * component->step + component->offset;
+    if (component->depth < 1 || component->depth > 16) return 0;
+    if (component->depth > 8 && component->step < 2) return 0;
+    const ptrdiff_t offset = (ptrdiff_t)y * (ptrdiff_t)frame->linesize[0] +
+                             (ptrdiff_t)x * (ptrdiff_t)component->step +
+                             (ptrdiff_t)component->offset;
+    const unsigned char *pixel = frame->data[0] + offset;
     unsigned value = pixel[0];
     if (component->depth > 8) value |= (unsigned)pixel[1] << 8;
     return (value >> component->shift) & ((1u << component->depth) - 1u);
@@ -149,6 +161,7 @@ unsigned nj_frame_luma(const nj_decoder *d, int x, int y) {
 
 /* The decoded picture for colour comparisons: a text header, then each plane's rows. */
 int nj_frame_dump(const nj_decoder *d, const char *path) {
+    if (!d || !d->frame || !path) return -1;
     const AVFrame *frame = d->frame;
     const AVPixFmtDescriptor *desc = av_pix_fmt_desc_get(frame->format);
     FILE *file = fopen(path, "wb");
@@ -162,9 +175,13 @@ int nj_frame_dump(const nj_decoder *d, const char *path) {
     for (int plane = 0; plane < 3 && frame->data[plane]; plane++) {
         int w = plane ? AV_CEIL_RSHIFT(frame->width, desc->log2_chroma_w) : frame->width;
         int h = plane ? AV_CEIL_RSHIFT(frame->height, desc->log2_chroma_h) : frame->height;
-        int step = (desc->flags & AV_PIX_FMT_FLAG_PLANAR) || plane == 0 ? 1 : 2;
-        for (int y = 0; y < h; y++) fwrite(frame->data[plane] + (size_t)y * frame->linesize[plane], 1, (size_t)w * bytes * step, file);
+        int step = (plane != 0 && desc->nb_components >= 3 && desc->comp[1].plane == desc->comp[2].plane) ? 2 : 1;
+        for (int y = 0; y < h; y++) {
+            const unsigned char *row = frame->data[plane] + (ptrdiff_t)y * (ptrdiff_t)frame->linesize[plane];
+            fwrite(row, 1, (size_t)w * (size_t)bytes * (size_t)step, file);
+        }
     }
-    fclose(file);
-    return 0;
+    int failed = ferror(file);
+    if (fclose(file) != 0) failed = 1;
+    return failed ? -1 : 0;
 }

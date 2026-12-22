@@ -1,6 +1,6 @@
 //! Pure connection-test outcome and launcher callback bridge, decoupled from TCP/UDP socket probing.
 
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{Receiver, channel};
 
 use crate::hosts::Waker;
 

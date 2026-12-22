@@ -217,23 +217,59 @@ pub fn settle(limit: Duration) {
     }
 }
 
+/// Precomputed slice-by-4 IEEE 802.3 CRC-32 lookup tables (reflected polynomial `0xEDB8_8320`).
+const CRC32_TABLES: [[u32; 256]; 4] = {
+    let mut tables = [[0u32; 256]; 4];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut c = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            c = (c >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(c & 1));
+            bit += 1;
+        }
+        tables[0][i] = c;
+        i += 1;
+    }
+    let mut t = 1usize;
+    while t < 4 {
+        let mut j = 0usize;
+        while j < 256 {
+            let prev = tables[t - 1][j];
+            tables[t][j] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            j += 1;
+        }
+        t += 1;
+    }
+    tables
+};
+
 /// The standard CRC-32 (IEEE 802.3, reflected) of `bytes`, continuing from `crc`.
 fn crc32(mut crc: u32, bytes: &[u8]) -> u32 {
     crc = !crc;
-    for byte in bytes {
-        crc ^= u32::from(*byte);
-        for _ in 0..8 {
-            crc = (crc >> 1) ^ (0xEDB8_8320 & 0u32.wrapping_sub(crc & 1));
-        }
+    let (chunks, tail) = bytes.as_chunks::<4>();
+    let [t0, t1, t2, t3] = &CRC32_TABLES;
+    for &chunk in chunks {
+        crc ^= u32::from_le_bytes(chunk);
+        crc = t3[(crc & 0xFF) as usize]
+            ^ t2[((crc >> 8) & 0xFF) as usize]
+            ^ t1[((crc >> 16) & 0xFF) as usize]
+            ^ t0[(crc >> 24) as usize];
+    }
+    for &byte in tail {
+        crc = (crc >> 8) ^ t0[((crc ^ u32::from(byte)) & 0xFF) as usize];
     }
     !crc
 }
+
+/// Precomputed CRC-32 of the single-byte Bluetooth output report seed `[0xA2]`.
+const BT_OUTPUT_SEED_CRC: u32 = !(0xFFFF_FFFFu32 >> 8 ^ CRC32_TABLES[0][(0xFF ^ 0xA2) as usize]);
 
 /// Writes the report's checksum into its last four bytes: CRC-32 of the Bluetooth output seed
 /// 0xA2 and everything before them, little-endian.
 pub fn seal(report: &mut [u8]) {
     let body = report.len() - 4;
-    let crc = crc32(crc32(0, &[0xA2]), &report[..body]);
+    let crc = crc32(BT_OUTPUT_SEED_CRC, &report[..body]);
     report[body..].copy_from_slice(&crc.to_le_bytes());
 }
 
@@ -274,24 +310,41 @@ pub fn report(
 /// blocks advance by exact `16/15` input frames across block boundaries without
 /// an endpoint-pinned phase reset.
 pub fn resample(frames: &[[i16; 2]; REPORT_FRAMES]) -> [i16; OPUS_FRAMES * 2] {
-    let mut out = [0i16; OPUS_FRAMES * 2];
-    const NUM: usize = 16;
-    const DEN: usize = 15;
-    for i in 0..OPUS_FRAMES {
-        let numerator = i * NUM;
-        let (index, fraction) = (numerator / DEN, (numerator % DEN) as i32);
-        let next = index + 1;
-        for channel in 0..2 {
-            let (a, b) = (
-                i32::from(frames[index][channel]),
-                i32::from(frames[next][channel]),
-            );
-            let sum = a * (DEN as i32 - fraction) + b * fraction;
-            let rounded = (sum + if sum >= 0 { 7 } else { -7 }) / DEN as i32;
-            out[i * 2 + channel] = rounded as i16;
+    #[inline(always)]
+    fn interp(a: i16, b: i16, num: i32) -> i16 {
+        let sum = i32::from(a) * (15 - num) + i32::from(b) * num;
+        // Exact for every `sum` in `-491_520..=491_505` (15 * i16::MIN..=15 * i16::MAX):
+        // shifting by `32768 * 15 + 7` turns signed round-half-away-from-zero division by 15 into
+        // branchless unsigned 32-bit exact reciprocal division (`4369 * 15 == 65535`).
+        let x = ((sum + 491_527) as u32).wrapping_mul(4369);
+        let q = x.wrapping_add(x >> 16).wrapping_add(1) >> 16;
+        (q as i32 - 32768) as i16
+    }
+
+    let mut out = [std::mem::MaybeUninit::<i16>::uninit(); OPUS_FRAMES * 2];
+    // 512 = 32 * 16 input frames -> 480 = 32 * 15 output frames. Within each 16->15 block,
+    // `k * 16 = k * 15 + k` for `k in 0..15`, so index is `k` and fractional weight is `k / 15`
+    // with zero runtime division/remainder.
+    for (src, dst) in frames
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<30>().0.iter_mut())
+    {
+        dst[0].write(src[0][0]);
+        dst[1].write(src[0][1]);
+        for k in 1..15 {
+            let weight = k as i32;
+            dst[k * 2].write(interp(src[k][0], src[k + 1][0], weight));
+            dst[k * 2 + 1].write(interp(src[k][1], src[k + 1][1], weight));
         }
     }
-    out
+    // SAFETY: all 32 * 30 = 960 elements of `out` were written above.
+    unsafe {
+        std::mem::transmute::<[std::mem::MaybeUninit<i16>; OPUS_FRAMES * 2], [i16; OPUS_FRAMES * 2]>(
+            out,
+        )
+    }
 }
 
 /// 512 actuator frames at 48 kHz as the 32 signed 8-bit stereo frames at 3 kHz a report

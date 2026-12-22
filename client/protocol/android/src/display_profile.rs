@@ -2,16 +2,17 @@
 //! rule desktop Nightjar uses (`nightjar_policy::display_profile`). One JSON request in, one JSON
 //! answer out (`display_profile::json::call`).
 
+use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
-use jni::JNIEnv;
 
 use crate::native_api;
 
 pub fn call(request: Option<&str>) -> String {
     match request {
         Some(request) => nightjar_policy::display_profile::json::call(request),
-        None => serde_json::json!({"error": "invalid", "detail": "the request is not a string"}).to_string(),
+        None => serde_json::json!({"error": "invalid", "detail": "the request is not a string"})
+            .to_string(),
     }
 }
 

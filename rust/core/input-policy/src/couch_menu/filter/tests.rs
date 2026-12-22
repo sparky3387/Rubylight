@@ -603,3 +603,52 @@ fn couch_menu_filter_chord_keys_are_masked_after_a_keyboard_close() {
     assert!(passed.is_empty(), "no orphan ups: {passed:?}");
     assert!(!filter.masking);
 }
+
+#[test]
+fn disconnecting_pad_clears_repeat_chord_and_unmask_state() {
+    let t0 = Instant::now();
+    let pad_active = |id, active, buttons| Input::Controller {
+        id,
+        active,
+        buttons,
+        left_trigger: 0,
+        right_trigger: 0,
+        sticks: [0; 4],
+    };
+
+    // 1. Disconnecting a pad while it holds D-pad Down stops menu auto-repeat.
+    let (_, mut filter) = setup();
+    let opened = open_by_pad(&mut filter, t0);
+    let (_, out) = run(&mut filter, opened, &[pad_active(1, 0b11, DPAD_DOWN)]);
+    assert_eq!(out.nav, [Nav::Down]);
+    // Pad 1 disconnects (active drops from 0b11 to 0b01).
+    let (passed, _) = run(&mut filter, opened + 50 * MS, &[pad_active(0, 0b01, 0)]);
+    assert_eq!(passed.len(), 1);
+    let (_, out) = run(&mut filter, opened + 1000 * MS, &[]);
+    assert!(
+        out.nav.is_empty(),
+        "disconnected pad must not keep repeating navigation: {:?}",
+        out.nav
+    );
+
+    // 2. Disconnecting a pad that armed the open chord cancels the chord.
+    let (_, mut filter) = setup();
+    run(&mut filter, t0, &[pad_active(1, 0b11, PAD_CHORD)]);
+    run(&mut filter, t0 + 200 * MS, &[pad_active(0, 0b01, 0)]);
+    let (_, out) = run(&mut filter, t0 + 1500 * MS, &[]);
+    assert!(!filter.is_open());
+    assert!(out.nav.is_empty());
+
+    // 3. Disconnecting a pad whose buttons were masked after menu close clears masking.
+    let (shared, mut filter) = setup();
+    let opened = open_by_pad(&mut filter, t0);
+    run(&mut filter, opened, &[pad_active(1, 0b11, BUTTON_A)]);
+    shared.close();
+    run(&mut filter, opened + 10 * MS, &[]);
+    assert!(filter.masking);
+    run(&mut filter, opened + 20 * MS, &[pad_active(0, 0b01, 0)]);
+    assert!(
+        !filter.masking,
+        "masking must clear when the only masked pad disconnects"
+    );
+}

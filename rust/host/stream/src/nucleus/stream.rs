@@ -205,13 +205,29 @@ impl Watch {
         }))
     }
 }
+/// How long a dropped watch waits for its thread before abandoning it.
+const WATCH_JOIN_BUDGET: Duration = Duration::from_secs(2);
+
 impl Drop for Watch {
     fn drop(&mut self) {
         self.stop.store(true, std::sync::atomic::Ordering::Release);
         if let Some(thread) = self.thread.take() {
             thread.thread().unpark();
-            if thread.join().is_err() {
-                tracing::error!("the co-op stream watch panicked");
+            // Bounded join, as the supervisor's workers: a watch stuck past the
+            // budget is abandoned (and detached) rather than hanging its dropper.
+            let started = Instant::now();
+            while !thread.is_finished() && started.elapsed() < WATCH_JOIN_BUDGET {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            if thread.is_finished() {
+                if thread.join().is_err() {
+                    tracing::error!("the co-op stream watch panicked");
+                }
+            } else {
+                tracing::warn!(
+                    "the co-op stream watch did not end within {:?}; it is left running",
+                    WATCH_JOIN_BUDGET
+                );
             }
         }
     }
@@ -238,9 +254,37 @@ pub fn prepare(
     // The display only picks the GPU the window is captured on.
     let display = butterpollo_win_graphics::capture::primary_display()
         .context("no display is on the desktop to capture the game window on")?;
-    let first = match first_window(instance.as_ref(), seat.slot, &display, wait) {
+    let first = match first_window_while(instance.as_ref(), seat.slot, &display, wait, || {
+        if h.stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Some("The host is stopping".to_owned());
+        }
+        let live = {
+            let sessions = h.sessions.lock().unwrap();
+            sessions.pending.contains_key(&launch.id)
+                || sessions
+                    .active
+                    .get(&launch.id)
+                    .is_some_and(|s| !s.stopping())
+        };
+        if !live {
+            return Some("The launch was canceled".to_owned());
+        }
+        let seated = instance.session(|s| {
+            s.slots
+                .get(seat.slot)
+                .and_then(|slot| slot.seat.as_ref())
+                .is_some_and(|seated| seated.device == launch.client.uuid)
+        });
+        if !seated {
+            return Some("This device no longer holds its co-op slot".to_owned());
+        }
+        None
+    }) {
         Ok(first) => first,
-        Err(error) => {
+        Err(WindowWaitError::Canceled(reason)) => {
+            return Err(Refusal::unavailable(reason).into());
+        }
+        Err(WindowWaitError::Failed(error)) => {
             return Err(
                 match end_without_window(&h.nucleus, seat, instance.as_ref(), wait) {
                     Some(ended) => Refusal::unavailable(format!("{error:#}. {ended}")).into(),
@@ -330,28 +374,53 @@ pub fn end_without_window(
     Some(text)
 }
 
+enum WindowWaitError {
+    Canceled(String),
+    Failed(anyhow::Error),
+}
+
 /// Slot `slot`'s first capture target, waiting up to `wait` for its window.
+#[cfg(any(test, feature = "test-support"))]
 pub fn first_window(
     instance: &dyn Instance,
     slot: usize,
     display: &str,
     wait: Duration,
 ) -> Result<String> {
+    match first_window_while(instance, slot, display, wait, || None) {
+        Ok(target) => Ok(target),
+        Err(WindowWaitError::Canceled(reason)) => Err(Refusal::unavailable(reason).into()),
+        Err(WindowWaitError::Failed(error)) => Err(error),
+    }
+}
+
+fn first_window_while(
+    instance: &dyn Instance,
+    slot: usize,
+    display: &str,
+    wait: Duration,
+    mut cancel_reason: impl FnMut() -> Option<String>,
+) -> std::result::Result<String, WindowWaitError> {
     let deadline = Instant::now() + wait;
     loop {
         if let Some(end) = instance.end() {
             let text = instance.session(|s| ended_text(s, &end));
-            return Err(Refusal::unavailable(text).into());
+            return Err(WindowWaitError::Failed(Refusal::unavailable(text).into()));
+        }
+        if let Some(reason) = cancel_reason() {
+            return Err(WindowWaitError::Canceled(reason));
         }
         match instance.capture_target(slot, display) {
             Ok(target) => return Ok(target),
             Err(error) if Instant::now() >= deadline => {
-                return Err(Refusal::unavailable(format!(
-                    "{error:#}: the co-op helper showed no window for Player {} within {} s",
-                    slot + 1,
-                    wait.as_secs()
-                ))
-                .into());
+                return Err(WindowWaitError::Failed(
+                    Refusal::unavailable(format!(
+                        "{error:#}: the co-op helper showed no window for Player {} within {} s",
+                        slot + 1,
+                        wait.as_secs()
+                    ))
+                    .into(),
+                ));
             }
             Err(_) => std::thread::sleep(WATCH),
         }
@@ -432,5 +501,61 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn first_window_while_aborts_promptly_when_canceled_without_waiting_full_timeout() {
+        let pc = Arc::new(fake::Pc::installed());
+        let registry = Registry::new(pc.clone());
+        let apps = vec![App {
+            name: "Portal 2".into(),
+            cmd: format!("\"{}\" -novid", fake::EXE),
+            working_dir: String::new(),
+            prep: Vec::new(),
+            computed_id: None,
+            aliases: Vec::new(),
+            extra: BTreeMap::new(),
+        }];
+        let coop = registry.entries(&apps, "").remove(0);
+        let client: Client = serde_json::from_value(serde_json::json!({
+            "name": "Device A",
+            "cert": "",
+            "uuid": "A",
+            "perm": butterpollo_session::state::PLAY_DEVICE_PERMISSION,
+        }))
+        .unwrap();
+        let seat = registry
+            .admit(Admission {
+                launch: "a",
+                client: &client,
+                game: Game::Coop(&coop),
+                size: (1920, 1080),
+                config: &Config::default(),
+                warnings: Default::default(),
+                release_parked: &|| Ok(()),
+                instances: None,
+            })
+            .unwrap();
+        let instance = registry.instance(seat.session).unwrap();
+        let started = Instant::now();
+        let mut ticks = 0u32;
+        let result = first_window_while(
+            instance.as_ref(),
+            seat.slot,
+            "DISPLAY1",
+            Duration::from_secs(30),
+            || {
+                ticks += 1;
+                (ticks >= 2).then(|| "The launch was canceled".to_owned())
+            },
+        );
+        assert!(matches!(
+            result,
+            Err(WindowWaitError::Canceled(ref reason)) if reason == "The launch was canceled"
+        ));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "must exit promptly on cancellation instead of waiting full timeout"
+        );
     }
 }

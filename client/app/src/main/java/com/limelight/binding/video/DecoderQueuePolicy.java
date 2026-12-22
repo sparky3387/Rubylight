@@ -162,7 +162,7 @@ final class DecoderQueuePolicy {
         static final int MIN_OUTPUTS = 20;
         static final int SETTLE = 3;
         static final int MAX_DROPS = 8;
-        static final long WAIT_US = 2_000;
+        static final long WAIT_US = 0;
         static final int MAX_WAITS = 60;
         static final int MAX_LEARNED_FRAMES = 3;
         static final long GATE_EXCESS_NS = 1_000_000;
@@ -172,6 +172,9 @@ final class DecoderQueuePolicy {
 
         private final long handle = NightjarPolicyJni.queueSlabCreate(NightjarPolicyJni.QUEUE_SLAB_DEBT);
         private volatile boolean watchingDisplay;
+        private boolean pendingEvent;
+        private boolean lastShouldDrop;
+        private boolean lastShouldDropValid;
         private final HandleReaper.Token reaper = HandleReaper.register(
                 this,
                 handle,
@@ -184,6 +187,7 @@ final class DecoderQueuePolicy {
 
         void watchDisplay(boolean watch) {
             watchingDisplay = watch;
+            lastShouldDropValid = false;
             NightjarPolicyJni.debtOp(0, handle, 0, 0, 0, 0, 0, watch);
         }
 
@@ -196,27 +200,51 @@ final class DecoderQueuePolicy {
         }
 
         long onOutput(long inputToOutputNs, long submitToOutputNs, long nowNs, long contentIntervalNs, int framesBehind) {
-            return NightjarPolicyJni.debtOp(2, handle, inputToOutputNs, submitToOutputNs, nowNs, contentIntervalNs,
-                    framesBehind, false);
+            long packed = NightjarPolicyJni.debtOp(7, handle, inputToOutputNs, submitToOutputNs, nowNs,
+                    contentIntervalNs, framesBehind, false);
+            lastShouldDrop = (packed & 1L) != 0;
+            lastShouldDropValid = true;
+            if ((packed & 2L) != 0) {
+                pendingEvent = true;
+            }
+            return packed >>> 2;
         }
 
         boolean shouldDrop() {
-            return NightjarPolicyJni.debtOp(3, handle, 0, 0, 0, 0, 0, false) != 0;
+            if (lastShouldDropValid) {
+                return lastShouldDrop;
+            }
+            boolean drop = NightjarPolicyJni.debtOp(3, handle, 0, 0, 0, 0, 0, false) != 0;
+            lastShouldDrop = drop;
+            lastShouldDropValid = true;
+            return drop;
         }
 
         void onDropped() {
-            NightjarPolicyJni.debtOp(4, handle, 0, 0, 0, 0, 0, false);
+            lastShouldDropValid = false;
+            if (NightjarPolicyJni.debtOp(4, handle, 0, 0, 0, 0, 0, false) != 0) {
+                pendingEvent = true;
+            }
         }
 
         void onNoNewer() {
-            NightjarPolicyJni.debtOp(5, handle, 0, 0, 0, 0, 0, false);
+            lastShouldDropValid = false;
+            if (NightjarPolicyJni.debtOp(5, handle, 0, 0, 0, 0, 0, false) != 0) {
+                pendingEvent = true;
+            }
         }
 
         String takeEvent() {
+            if (!pendingEvent) {
+                return null;
+            }
+            pendingEvent = false;
             return NightjarPolicyJni.debtTakeEvent(handle);
         }
 
         void reset() {
+            lastShouldDropValid = false;
+            pendingEvent = false;
             NightjarPolicyJni.debtOp(6, handle, 0, 0, 0, 0, 0, false);
         }
     }
@@ -248,6 +276,10 @@ final class DecoderQueuePolicy {
 
         synchronized int count(long nowNs) {
             return (int) NightjarPolicyJni.inFlightOp(2, handle, nowNs, 0);
+        }
+
+        synchronized int countAndRelease(long nowNs, long codecPtsUs, long dueAtNs) {
+            return NightjarPolicyJni.inFlightCountAndRelease(handle, nowNs, codecPtsUs, dueAtNs);
         }
 
         synchronized boolean full(long nowNs) {

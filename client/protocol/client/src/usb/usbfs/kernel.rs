@@ -12,6 +12,7 @@ pub const EAGAIN: Errno = Errno(11);
 pub const EBUSY: Errno = Errno(16);
 pub const ENODEV: Errno = Errno(19);
 pub const EINVAL: Errno = Errno(22);
+pub const EPIPE: Errno = Errno(32);
 
 impl Errno {
     /// The negated errno a reply carries.

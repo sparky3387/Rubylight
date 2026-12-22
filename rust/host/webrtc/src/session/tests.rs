@@ -63,18 +63,50 @@ fn session(f: &Fixture) -> Arc<Session> {
     session
 }
 
+/// A `Media` on free loopback ports for this test process.
+///
+/// `Media::new` binds the video/audio ports synchronously, tries the microphone
+/// port (a failure there only costs the microphone) and spawns a control worker
+/// on the control port: a running installed host or a parallel test process
+/// holding any of them, or a Windows excluded-port range (Hyper-V/WinNAT)
+/// covering them, fails or cripples the bind before the behavior under test
+/// runs. Probe a pid-staggered port slot instead — every UDP port `Media::new`
+/// binds (video, control, audio, mic), plus the spare claim port held until
+/// `Media::new` returns, as `stream::hdr::media_fixture` does — then point the
+/// host config at it. The shared counter also keeps fixtures created by
+/// parallel tests in this process on distinct slots.
 fn test_media(f: &Fixture) -> Arc<butterpollo_stream::stream::Media> {
-    (25000u16..55000)
-        .step_by(20)
-        .find_map(|base| {
-            *f.host.config.write().unwrap() = butterpollo_config::config::Config::parse(&format!(
-                "port = {base}\nstream_mic = false\n"
-            ))
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    const SLOTS: u16 = (40000 - 22000) / 32;
+    let bind: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let start = (std::process::id() % u32::from(SLOTS)) as u16;
+    let mut chosen = None;
+    for _ in 0..SLOTS {
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = 22000 + (start.wrapping_add(index) % SLOTS) * 32;
+        let ports = butterpollo_config::config::Ports::from_base(base);
+        let Ok(claim) = std::net::UdpSocket::bind((bind, base + 22)) else {
+            continue;
+        };
+        let free = [ports.video, ports.control, ports.audio, ports.mic]
+            .into_iter()
+            .all(|port| std::net::UdpSocket::bind((bind, port)).is_ok());
+        if !free {
+            continue;
+        }
+        chosen = Some((base, ports, claim));
+        break;
+    }
+    let (base, ports, _claim) =
+        chosen.expect("test media: no free loopback UDP port slot in 22000..40000");
+    *f.host.config.write().unwrap() =
+        butterpollo_config::config::Config::parse(&format!("port = {base}\nstream_mic = false\n"))
             .unwrap();
-            butterpollo_stream::stream::Media::new(f.host.clone(), "127.0.0.1".parse().unwrap())
-                .ok()
-        })
-        .expect("available ephemeral base port for Media::new")
+    let attempted = format!(
+        "test media bind {bind}:{} (video), {bind}:{} (audio) from port setting {base}",
+        ports.video, ports.audio
+    );
+    butterpollo_stream::stream::Media::new(f.host.clone(), bind).expect(&attempted)
 }
 
 fn requested(session: &Session) -> (bool, u64) {
@@ -271,6 +303,69 @@ fn bwe_respects_bitrate_adaptation_off_and_client_bitrate_ownership() {
     session.set_client_bitrate(15_000);
     bridge.event(TransportEvent::BitrateEstimate { target_kbps: 6_000 });
     assert_eq!(session.bitrate.load(Ordering::Acquire), 15_000);
+}
+
+#[test]
+fn bwe_never_raises_the_encode_above_the_smallest_guest_estimate() {
+    let f = Fixture::new();
+    let session = session(&f);
+    let guests = Arc::new(crate::guests::Guests::default());
+    let guest = guests.seat_for_test();
+    let (bridge, _events) = bridge();
+    bridge.bind(&session);
+    bridge.attach_guests(guests.clone());
+
+    // The owner's link estimates 12 Mbps, but the guest's is 6 Mbps: the shared encode is 6.
+    guests.note_guest_bwe(guest, 6_000);
+    bridge.event(TransportEvent::BitrateEstimate {
+        target_kbps: 12_000,
+    });
+    assert_eq!(session.bitrate.load(Ordering::Acquire), 6_000);
+
+    // Once the guest's link recovers, the owner's own estimate governs again.
+    guests.note_guest_bwe(guest, 20_000);
+    bridge.event(TransportEvent::BitrateEstimate { target_kbps: 9_000 });
+    assert_eq!(session.bitrate.load(Ordering::Acquire), 9_000);
+}
+
+#[test]
+fn guest_bwe_recovery_and_departure_restore_owner_target_without_new_owner_bwe_event() {
+    let f = Fixture::new();
+    let session = session(&f);
+    let ceiling = session.bitrate.load(Ordering::Acquire);
+    let guests = Arc::new(crate::guests::Guests::default());
+    let followers = Arc::new(crate::media::Followers::default());
+    guests.owner_started(crate::guests::Owner {
+        spec: crate::sdp::testing::spec(crate::sdp::VideoCodec::H264, false),
+        audio_layout: None,
+        followers,
+        input: crate::input::InputHandle::probe().0,
+        session: Arc::downgrade(&session),
+        bind: "127.0.0.1".parse().unwrap(),
+        networked_owner: true,
+    });
+    let guest = guests.seat_for_test();
+    let (bridge, _events) = bridge();
+    bridge.bind(&session);
+    bridge.attach_guests(guests.clone());
+
+    // Owner BWE stabilizes at 14 Mbps and stops emitting updates.
+    bridge.event(TransportEvent::BitrateEstimate {
+        target_kbps: 14_000,
+    });
+    assert_eq!(session.bitrate.load(Ordering::Acquire), 14_000);
+
+    // Guest drops to 4 Mbps, then recovers to `ceiling` without another owner BWE event.
+    guests.apply_guest_bwe(guest, 4_000, &session);
+    assert_eq!(session.bitrate.load(Ordering::Acquire), 4_000);
+    guests.apply_guest_bwe(guest, ceiling, &session);
+    assert_eq!(session.bitrate.load(Ordering::Acquire), 14_000);
+
+    // Guest dips to 3 Mbps and disconnects: owner's 14 Mbps target is restored immediately.
+    guests.apply_guest_bwe(guest, 3_000, &session);
+    assert_eq!(session.bitrate.load(Ordering::Acquire), 3_000);
+    guests.left(guest);
+    assert_eq!(session.bitrate.load(Ordering::Acquire), 14_000);
 }
 
 #[test]

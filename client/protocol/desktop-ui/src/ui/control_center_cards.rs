@@ -6,7 +6,10 @@
 
 use std::sync::Arc;
 
-use egui::{pos2, vec2, Color32, FontId, Galley, Id, Margin, Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, WidgetInfo};
+use egui::{
+    Color32, FontId, Galley, Id, Margin, Rect, Response, RichText, Sense, Shape, Stroke,
+    StrokeKind, Ui, WidgetInfo, pos2, vec2,
+};
 
 use crate::glyphs::{self, Icon};
 use crate::theme::{obsidian_ruby as ob, regular, semibold, text};
@@ -71,7 +74,14 @@ pub fn line(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32) -> Ar
 }
 
 /// `text` in at most `rows` lines no wider than `width`, the last cut with an ellipsis.
-pub fn lines(ui: &Ui, text: &str, font: FontId, color: Color32, width: f32, rows: usize) -> Arc<Galley> {
+pub fn lines(
+    ui: &Ui,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    width: f32,
+    rows: usize,
+) -> Arc<Galley> {
     let mut job = egui::text::LayoutJob::simple(text.to_owned(), font, color, width.max(1.0));
     job.wrap.max_rows = rows;
     ui.painter().layout_job(job)
@@ -83,10 +93,18 @@ pub fn surface(ui: &Ui, rect: Rect, on: bool, response: &Response) {
     let (fill, rim, width) = card_colors(on);
     ui.painter().rect_filled(rect, RADIUS, fill);
     let mut lift = Vec::new();
-    super::lift_shapes(&mut lift, ui.ctx(), rect, f32::from(RADIUS), response.hovered(), response.is_pointer_button_down_on());
+    super::lift_shapes(
+        &mut lift,
+        ui.ctx(),
+        rect,
+        f32::from(RADIUS),
+        response.hovered(),
+        response.is_pointer_button_down_on(),
+    );
     ui.painter().extend(lift);
     if crate::theme::high_contrast() {
-        ui.painter().rect_stroke(rect, RADIUS, Stroke::new(width, rim), StrokeKind::Inside);
+        ui.painter()
+            .rect_stroke(rect, RADIUS, Stroke::new(width, rim), StrokeKind::Inside);
     } else {
         let top_y = rect.top();
         let h = rect.height().max(1.0);
@@ -96,10 +114,17 @@ pub fn surface(ui: &Ui, rect: Rect, on: bool, response: &Response) {
             ob::DRAWER_PANEL_RIM_TOP
         };
         let mut rim_shapes = Vec::new();
-        super::glass::rim(&mut rim_shapes, ui.ctx(), rect, f32::from(RADIUS), width, &|p| {
-            let t = ((p.y - top_y) / h).clamp(0.0, 1.0);
-            top_rim.lerp_to_gamma(rim, t)
-        });
+        super::glass::rim(
+            &mut rim_shapes,
+            ui.ctx(),
+            rect,
+            f32::from(RADIUS),
+            width,
+            &|p| {
+                let t = ((p.y - top_y) / h).clamp(0.0, 1.0);
+                top_rim.lerp_to_gamma(rim, t)
+            },
+        );
         ui.painter().extend(rim_shapes);
     }
     super::focus_ring(ui, rect, response, RADIUS);
@@ -128,21 +153,40 @@ pub fn card(ui: &mut Ui, id: Id, width: f32, card: &Card<'_>) -> Response {
     let (ink, quiet) = inks();
     let accent = ruby_ink();
     let icon_color = if on { accent } else { quiet };
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + PAD_X + ICON / 2.0, rect.center().y), vec2(ICON, ICON));
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + PAD_X + ICON / 2.0, rect.center().y),
+        vec2(ICON, ICON),
+    );
     glyphs::icon(ui.painter(), icon_rect, card.icon, icon_color);
 
     // Trailing hotkey cap or quiet action chevron (matches ref-menu.png proportions).
     let trail_w = if let Some(cap) = card.cap {
         let cap_g = line(ui, cap, semibold(text::CAPTION), quiet, 42.0);
         let pill_w = cap_g.size().x + 10.0;
-        let pill = Rect::from_center_size(pos2(rect.right() - PAD_X - pill_w / 2.0, rect.center().y), vec2(pill_w, 20.0));
-        ui.painter().rect_stroke(pill, 6, Stroke::new(1.0, ob::NIGHT_OUTLINE_VARIANT), StrokeKind::Inside);
-        ui.painter().galley(pill.center() - cap_g.size() / 2.0, cap_g, quiet);
+        let pill = Rect::from_center_size(
+            pos2(rect.right() - PAD_X - pill_w / 2.0, rect.center().y),
+            vec2(pill_w, 20.0),
+        );
+        ui.painter().rect_stroke(
+            pill,
+            6,
+            Stroke::new(1.0, ob::NIGHT_OUTLINE_VARIANT),
+            StrokeKind::Inside,
+        );
+        ui.painter().galley(
+            crate::glyphs::centred_on_ink(&cap_g, pill.center()),
+            cap_g,
+            quiet,
+        );
         pill_w + 8.0
     } else if card.on.is_none() {
         let c = pos2(rect.right() - PAD_X - 3.0, rect.center().y);
         ui.painter().add(Shape::line(
-            vec![c + vec2(-2.5, -4.5), c + vec2(2.0, 0.0), c + vec2(-2.5, 4.5)],
+            vec![
+                c + vec2(-2.5, -4.5),
+                c + vec2(2.0, 0.0),
+                c + vec2(-2.5, 4.5),
+            ],
             Stroke::new(1.5, quiet.gamma_multiply(0.75)),
         ));
         12.0
@@ -160,24 +204,53 @@ pub fn card(ui: &mut Ui, id: Id, width: f32, card: &Card<'_>) -> Response {
             let state_g = line(ui, state, regular(text::CAPTION), state_ink, text_w);
             let label = if label.elided {
                 let wrapped = lines(ui, card.label, semibold(text::LABEL), ink, text_w, 2);
-                if wrapped.size().y + 1.0 + state_g.size().y <= CARD_H - 8.0 { wrapped } else { label }
+                if wrapped.size().y + 1.0 + state_g.size().y <= CARD_H - 8.0 {
+                    wrapped
+                } else {
+                    label
+                }
             } else {
                 label
             };
             elided = label.elided || state_g.elided;
+            // Text and controller shortcuts take priority. Add the same visual switch as
+            // Android only where it fits without wrapping or truncating either line.
+            if switch_fits(card, elided, text_w - label.size().x.max(state_g.size().x)) {
+                let center = pos2(rect.right() - PAD_X - 13.0, rect.center().y);
+                let track = Rect::from_center_size(center, vec2(26.0, 14.0));
+                ui.painter()
+                    .rect_stroke(track, 7, Stroke::new(1.5, state_ink), StrokeKind::Inside);
+                ui.painter().circle_filled(
+                    center + vec2(if on { 6.0 } else { -6.0 }, 0.0),
+                    4.0,
+                    state_ink,
+                );
+            }
             let gap = if label.rows.len() > 1 { 1.0 } else { 2.0 };
             let total_h = label.size().y + gap + state_g.size().y;
             let top = rect.center().y - total_h / 2.0;
             ui.painter().galley(pos2(text_left, top), label, ink);
-            ui.painter().galley(pos2(text_left, top + total_h - state_g.size().y), state_g, state_ink);
+            ui.painter().galley(
+                pos2(text_left, top + total_h - state_g.size().y),
+                state_g,
+                state_ink,
+            );
         }
         None => {
             if label.elided {
                 let wrapped = lines(ui, card.label, semibold(text::LABEL), ink, text_w, 2);
                 elided = wrapped.elided;
-                ui.painter().galley(pos2(text_left, rect.center().y - wrapped.size().y / 2.0), wrapped, ink);
+                ui.painter().galley(
+                    pos2(text_left, rect.center().y - wrapped.size().y / 2.0),
+                    wrapped,
+                    ink,
+                );
             } else {
-                ui.painter().galley(pos2(text_left, rect.center().y - label.size().y / 2.0), label, ink);
+                ui.painter().galley(
+                    pos2(text_left, rect.center().y - label.size().y / 2.0),
+                    label,
+                    ink,
+                );
             }
         }
     }
@@ -196,14 +269,20 @@ pub fn card(ui: &mut Ui, id: Id, width: f32, card: &Card<'_>) -> Response {
     response
 }
 
+fn switch_fits(card: &Card<'_>, elided: bool, space: f32) -> bool {
+    card.on.is_some() && card.cap.is_none() && !elided && space >= 32.0
+}
+
 /// How wide a card is in `ui`, [`COLUMNS`] to a row.
 pub fn card_width(ui: &Ui) -> f32 {
     let columns = COLUMNS as f32;
     ((ui.available_width() - GAP * (columns - 1.0)) / columns).floor()
 }
 
-/// Lays `count` cards out [`COLUMNS`] to a row; `draw` draws the one at an index, as wide as it is told.
+/// The last card spans a row on its own. This keeps navigation actions legible
+/// beside a controller hint, even when the drawer only offers three controls.
 pub fn grid(ui: &mut Ui, count: usize, mut draw: impl FnMut(&mut Ui, usize, f32)) {
+    let full = ui.available_width();
     let width = card_width(ui);
     for row in 0..count.div_ceil(COLUMNS) {
         if row > 0 {
@@ -211,8 +290,10 @@ pub fn grid(ui: &mut Ui, count: usize, mut draw: impl FnMut(&mut Ui, usize, f32)
         }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = GAP;
-            for index in row * COLUMNS..count.min((row + 1) * COLUMNS) {
-                draw(ui, index, width);
+            let first = row * COLUMNS;
+            let row_width = if count - first == 1 { full } else { width };
+            for index in first..count.min(first + COLUMNS) {
+                draw(ui, index, row_width);
             }
         });
     }
@@ -239,27 +320,70 @@ fn framed<R>(ui: &mut Ui, margin: Margin, radius: u8, add: impl FnOnce(&mut Ui) 
 
 /// A wide card across the page: its icon, label and live value readout on one line, and under it
 /// what `add` draws (the live bitrate slider track).
-pub fn wide<R>(ui: &mut Ui, icon: Icon, label: &str, value: Option<&str>, add: impl FnOnce(&mut Ui) -> R) -> R {
-    let (inner, _) = framed(ui, Margin::symmetric(PAD_X as i8, PAD_Y as i8), RADIUS, |ui| {
-        ui.set_min_height(CARD_H - 2.0 * PAD_Y);
-        let (ink, quiet) = inks();
-        let width = ui.available_width();
-        let room = (width - ICON - ICON_GAP).max(40.0);
-        let value_g = value.map(|value| line(ui, value, semibold(text::CAPTION), ruby_ink(), (room * 0.45).max(32.0)));
-        let value_w = value_g.as_ref().map_or(0.0, |g| g.size().x + GAP);
-        let label_g = line(ui, label, semibold(text::LABEL), ink, (room - value_w).max(40.0));
-        let row_h = ICON.max(label_g.size().y).max(value_g.as_ref().map_or(0.0, |g| g.size().y));
-        let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
-        let middle = rect.center().y;
-        glyphs::icon(ui.painter(), Rect::from_center_size(pos2(rect.left() + ICON / 2.0, middle), vec2(ICON, ICON)), icon, quiet);
-        ui.painter().galley(pos2(rect.left() + ICON + ICON_GAP, middle - label_g.size().y / 2.0), label_g, ink);
-        if let Some(g) = value_g {
-            ui.painter().galley(pos2(rect.right() - g.size().x, middle - g.size().y / 2.0), g, ruby_ink());
-        }
-        ui.add_space(4.0);
-        // A slider's track takes what its label and value leave of the card (theme::slider).
-        add(ui)
-    });
+pub fn wide<R>(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    value: Option<&str>,
+    add: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let (inner, _) = framed(
+        ui,
+        Margin::symmetric(PAD_X as i8, PAD_Y as i8),
+        RADIUS,
+        |ui| {
+            ui.set_min_height(CARD_H - 2.0 * PAD_Y);
+            let (ink, quiet) = inks();
+            let width = ui.available_width();
+            let room = (width - ICON - ICON_GAP).max(40.0);
+            let value_g = value.map(|value| {
+                line(
+                    ui,
+                    value,
+                    semibold(text::CAPTION),
+                    ruby_ink(),
+                    (room * 0.45).max(32.0),
+                )
+            });
+            let value_w = value_g.as_ref().map_or(0.0, |g| g.size().x + GAP);
+            let label_g = line(
+                ui,
+                label,
+                semibold(text::LABEL),
+                ink,
+                (room - value_w).max(40.0),
+            );
+            let row_h = ICON
+                .max(label_g.size().y)
+                .max(value_g.as_ref().map_or(0.0, |g| g.size().y));
+            let (rect, _) = ui.allocate_exact_size(vec2(width, row_h), Sense::hover());
+            let middle = rect.center().y;
+            glyphs::icon(
+                ui.painter(),
+                Rect::from_center_size(pos2(rect.left() + ICON / 2.0, middle), vec2(ICON, ICON)),
+                icon,
+                quiet,
+            );
+            ui.painter().galley(
+                pos2(
+                    rect.left() + ICON + ICON_GAP,
+                    middle - label_g.size().y / 2.0,
+                ),
+                label_g,
+                ink,
+            );
+            if let Some(g) = value_g {
+                ui.painter().galley(
+                    pos2(rect.right() - g.size().x, middle - g.size().y / 2.0),
+                    g,
+                    ruby_ink(),
+                );
+            }
+            ui.add_space(4.0);
+            // A slider's track takes what its label and value leave of the card (theme::slider).
+            add(ui)
+        },
+    );
     inner
 }
 
@@ -281,24 +405,75 @@ pub fn status_row(ui: &mut Ui, icon: Icon, label: &str, value: &str) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
     let (ink, quiet) = inks();
     let middle = rect.center().y;
-    glyphs::icon(ui.painter(), Rect::from_center_size(pos2(rect.left() + PAD_X + ICON / 2.0, middle), vec2(ICON, ICON)), icon, quiet);
+    glyphs::icon(
+        ui.painter(),
+        Rect::from_center_size(
+            pos2(rect.left() + PAD_X + ICON / 2.0, middle),
+            vec2(ICON, ICON),
+        ),
+        icon,
+        quiet,
+    );
     let room = rect.width() - 3.0 * PAD_X - ICON - GAP;
     let value = line(ui, value, semibold(text::LABEL), ink, room * 0.45);
-    let label = line(ui, label, regular(text::LABEL), quiet, room - value.size().x);
-    ui.painter().galley(pos2(rect.left() + 2.0 * PAD_X + ICON, middle - label.size().y / 2.0), label, quiet);
-    ui.painter().galley(pos2(rect.right() - PAD_X - value.size().x, middle - value.size().y / 2.0), value, ink);
+    let label = line(
+        ui,
+        label,
+        regular(text::LABEL),
+        quiet,
+        room - value.size().x,
+    );
+    ui.painter().galley(
+        pos2(
+            rect.left() + 2.0 * PAD_X + ICON,
+            middle - label.size().y / 2.0,
+        ),
+        label,
+        quiet,
+    );
+    ui.painter().galley(
+        pos2(
+            rect.right() - PAD_X - value.size().x,
+            middle - value.size().y / 2.0,
+        ),
+        value,
+        ink,
+    );
     rect
 }
 
 /// A quiet notice at the top of a page: something the stream said that still holds. A Rubylight Ruby
 /// bar marks it; the text wraps. Answers where it was drawn.
 pub fn notice_row(ui: &mut Ui, text_: &str) -> Rect {
-    let margin = Margin { left: 20, right: 12, top: 10, bottom: 10 };
+    let margin = Margin {
+        left: 20,
+        right: 12,
+        top: 10,
+        bottom: 10,
+    };
     let (_, rect) = framed(ui, margin, 12, |ui| {
-        ui.add(egui::Label::new(RichText::new(text_).font(regular(text::CAPTION)).color(inks().1)).wrap());
+        ui.add(
+            egui::Label::new(
+                RichText::new(text_)
+                    .font(regular(text::CAPTION))
+                    .color(inks().1),
+            )
+            .wrap(),
+        );
     });
-    let bar = Rect::from_min_max(pos2(rect.left() + 9.0, rect.top() + 10.0), pos2(rect.left() + 12.0, rect.bottom() - 10.0));
-    ui.painter().rect_filled(bar, 2, if crate::theme::high_contrast() { ruby_ink() } else { ruby_fill() });
+    let bar = Rect::from_min_max(
+        pos2(rect.left() + 9.0, rect.top() + 10.0),
+        pos2(rect.left() + 12.0, rect.bottom() - 10.0),
+    );
+    ui.painter().rect_filled(
+        bar,
+        2,
+        if crate::theme::high_contrast() {
+            ruby_ink()
+        } else {
+            ruby_fill()
+        },
+    );
     rect
 }
 
@@ -312,12 +487,19 @@ pub fn update_banner(ui: &mut Ui, id: Id, label: &str, detail: &str) -> Response
     surface(ui, rect, true, &response);
     let (ink, quiet) = inks();
     let accent = ruby_ink();
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + PAD_X + ICON / 2.0, rect.center().y), vec2(ICON, ICON));
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + PAD_X + ICON / 2.0, rect.center().y),
+        vec2(ICON, ICON),
+    );
     glyphs::icon(ui.painter(), icon_rect, Icon::Download, accent);
 
     let c = pos2(rect.right() - PAD_X - 3.0, rect.center().y);
     ui.painter().add(Shape::line(
-        vec![c + vec2(-2.5, -4.5), c + vec2(2.0, 0.0), c + vec2(-2.5, 4.5)],
+        vec![
+            c + vec2(-2.5, -4.5),
+            c + vec2(2.0, 0.0),
+            c + vec2(-2.5, 4.5),
+        ],
         Stroke::new(1.5, accent.gamma_multiply(0.9)),
     ));
 
@@ -329,7 +511,11 @@ pub fn update_banner(ui: &mut Ui, id: Id, label: &str, detail: &str) -> Response
     let total_h = title_g.size().y + 2.0 + detail_g.size().y;
     let top = rect.center().y - total_h / 2.0;
     ui.painter().galley(pos2(text_left, top), title_g, ink);
-    ui.painter().galley(pos2(text_left, top + total_h - detail_g.size().y), detail_g, quiet);
+    ui.painter().galley(
+        pos2(text_left, top + total_h - detail_g.size().y),
+        detail_g,
+        quiet,
+    );
     if elided {
         response = response.on_hover_text(format!("{label} — {detail}"));
     }

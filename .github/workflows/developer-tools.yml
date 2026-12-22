@@ -2,9 +2,9 @@ name: Developer workflow checks
 on:
   push:
     branches: [main, 'wip/**']
-    paths: ['rust/**', '!rust/**/*.md', 'client/**', '!client/**/*.md', '!client/docs/**', '!client/fastlane/**', '!client/store-assets/**', '!client/LICENSE.txt', 'tests/**', '!tests/**/*.md', 'tools/**', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', 'clippy.toml', '.config/nextest.toml', '.github/workflows/developer-tools.yml']
+    paths: ['rust/**', '!rust/**/*.md', 'client/**', '!client/**/*.md', 'client/AGENTS.md', '!client/docs/**', '!client/fastlane/**', '!client/store-assets/**', '!client/LICENSE.txt', 'tests/**', '!tests/**/*.md', 'tools/**', 'AGENTS.md', '.agents/skills/**', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', 'clippy.toml', '.config/nextest.toml', '.github/workflows/*.yml']
   pull_request:
-    paths: ['rust/**', '!rust/**/*.md', 'client/**', '!client/**/*.md', '!client/docs/**', '!client/fastlane/**', '!client/store-assets/**', '!client/LICENSE.txt', 'tests/**', '!tests/**/*.md', 'tools/**', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', 'clippy.toml', '.config/nextest.toml', '.github/workflows/developer-tools.yml']
+    paths: ['rust/**', '!rust/**/*.md', 'client/**', '!client/**/*.md', 'client/AGENTS.md', '!client/docs/**', '!client/fastlane/**', '!client/store-assets/**', '!client/LICENSE.txt', 'tests/**', '!tests/**/*.md', 'tools/**', 'AGENTS.md', '.agents/skills/**', 'Cargo.*', 'rust-toolchain.toml', '.cargo/**', 'clippy.toml', '.config/nextest.toml', '.github/workflows/*.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -22,6 +22,8 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: '3.13'
+          cache: pip
+          cache-dependency-path: tools/requirements-test.txt
       - run: python -m pip install -r tools/requirements-test.txt
       - name: Run architecture checks
         run: |
@@ -30,6 +32,8 @@ jobs:
           python tools/code_map.py check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python tools/generated_docs.py --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/i18n.py check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Check workflow coordination without hardware
         run: |

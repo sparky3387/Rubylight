@@ -139,18 +139,28 @@ pub(super) fn forget_lost<P: Pads>(
     }
     let present = pads.as_ref().is_some_and(P::driver_present);
     losses.memory = pads.as_ref().map(P::memory);
-    // Drop first so Windows can tear down/restart the devnode without a held handle.
+    // Drop every handle to `Rubylight Virtual Gamepad` (gamepad plus sibling VHF
+    // keyboard/mouse/touchpad endpoints) before PnP recovery so no stale handle
+    // wedges the devnode teardown/restart (#138, #310).
     *pads = None;
+    super::super::vhf_input::drop_dead_handles();
+    shared.prepared_vhf_xbox.store(0, Ordering::Release);
     shared.audio_ready.store(0, Ordering::Release);
     if !present {
         losses.recovering = P::recover_driver();
     }
     let wait = count_refusal(shared, losses, retry, present, poll);
+    let reopen_in = if losses.recovering && wait > poll.reopen {
+        *retry = Some(Instant::now() + poll.reopen);
+        poll.reopen
+    } else {
+        wait
+    };
     tracing::warn!(
         device = if present { "present" } else { "gone" },
         refusals = losses.count,
-        reopen_in = ?wait,
-        "the virtual gamepad driver refused the host's handle (0x80070006/0x80070103): its controllers are closed and the driver will be opened again{}",
+        reopen_in = ?reopen_in,
+        "the virtual gamepad driver refused the host's handle (0x80070006/0x80070103/0x8007050B): its controllers are closed and the driver will be opened again{}",
         if losses.stopped() {
             " at input only, until a controller reconnects or the next stream or game launch starts"
         } else {

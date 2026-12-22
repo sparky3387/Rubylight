@@ -240,7 +240,7 @@ fn webrtc_bench_guest_fan_out() {
                 let started = Instant::now();
                 owner.submit_video(frame_of(data, i == 0));
                 submit += started.elapsed();
-                let Ok(Command::Video(frame)) = owner_rx.try_recv() else {
+                let Ok(Command::Video(frame, _)) = owner_rx.try_recv() else {
                     panic!("the owner's frame was not queued");
                 };
                 owner.shared.pending_video.fetch_sub(1, Ordering::AcqRel);

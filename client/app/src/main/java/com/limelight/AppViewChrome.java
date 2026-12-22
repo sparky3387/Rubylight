@@ -11,31 +11,40 @@ import android.widget.TextView;
 
 import androidx.appcompat.widget.SearchView;
 
+import com.limelight.computers.GameAction;
+import com.limelight.console.HomeDestinations;
 import com.limelight.console.HomeHints;
+import com.limelight.console.HomeSettings;
 import com.limelight.console.HomeView;
 import com.limelight.console.HomeViewSheet;
+import com.limelight.console.LibraryRecovery;
 import com.limelight.console.PageChrome;
 import com.limelight.grid.AppGridAdapter;
+import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvApp;
 import com.limelight.ui.ActionSheet;
 import com.limelight.ui.AdaptiveGridView;
 import com.limelight.ui.AppTheme;
-import com.limelight.ui.BackdropView;
+import com.limelight.ui.GlassButton;
 import com.limelight.ui.GlassForm;
 import com.limelight.ui.GlassHost;
 import com.limelight.ui.InputSource;
 import com.limelight.ui.LibraryAmbience;
 import com.limelight.ui.ShellBar;
+import com.limelight.ui.ShellFocus;
 
 /**
- * Glass chrome, backdrop ambience, inset layout, running-game foot capsule, search bar, library
- * options sheet, input-source hint updates, and library status panels extracted from {@link AppView}.
+ * The header, search, options, game selection and recovery actions for one PC’s library.
  */
 final class AppViewChrome {
     private final AppView view;
 
     private LibraryAmbience ambience;
     private SearchView librarySearch;
+    private boolean searchOpen;
     private ActionSheet libraryMenu;
+    private LibraryRecovery recovery;
+    private HomeDestinations destinations;
     private PageChrome chrome;
     private InputSource hintSource;
     private int hintVendor;
@@ -68,35 +77,109 @@ final class AppViewChrome {
 
     void restoreSearchState(Bundle savedInstanceState) {
         librarySearch.setQuery(view.searchQuery, false);
-        librarySearch.setVisibility(savedInstanceState.getBoolean("librarySearchVisible") ? View.VISIBLE : View.GONE);
+        showSearch(savedInstanceState.getBoolean("librarySearchVisible"));
         librarySearch.clearFocus();
     }
 
     void saveSearchState(Bundle state) {
-        state.putBoolean("librarySearchVisible", librarySearch != null && librarySearch.getVisibility() == View.VISIBLE);
+        state.putBoolean("librarySearchVisible", searchOpen);
+    }
+
+    void onResume() {
+        destinations.resume(view.getIntent().getBooleanExtra(AppView.SHOW_HIDDEN_APPS_EXTRA, false)
+                || librarySearch.getVisibility() == View.VISIBLE);
+    }
+
+    void updateDestinations() {
+        destinations.refresh();
+    }
+
+    private void destinationChanged() {
+        boolean work = destinations.showingWork();
+        if (work && librarySearch != null) librarySearch.clearFocus();
+        placeSearch();
+        view.findViewById(R.id.library_content).setVisibility(work ? View.INVISIBLE : View.VISIBLE);
+        view.findViewById(R.id.library_games_header).setVisibility(work ? View.GONE : View.VISIBLE);
+        View grid = view.findViewById(R.id.fragmentView);
+        if (grid != null && GlassForm.of(view) == GlassForm.PHONE) {
+            grid.setNextFocusUpId(destinations.available() ? R.id.home_games : R.id.library_back);
+        }
+        updateLibraryState();
+    }
+
+    void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (destinations != null) {
+            destinations.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        }
     }
 
     void onPause() {
+        destinations.pause();
         if (libraryMenu != null) libraryMenu.dismiss();
     }
 
     void onDestroy() {
+        if (libraryMenu != null) {
+            if (libraryMenu.isShowing()) libraryMenu.dismiss();
+            libraryMenu = null;
+        }
         if (chrome != null) chrome.stop();
     }
 
-    /** The glass and where everything goes on this form factor: the grid stands under the chrome and over the tabs. */
+    /** The grid stands under the chrome and above the shell. */
     void setUpChrome() {
+        recovery = view.findViewById(R.id.library_recovery);
+        destinations = new HomeDestinations(view, () -> view.managerBinder == null ? null : view.computer,
+                this::destinationChanged, new HomeDestinations.Actions() {
+            @Override public boolean canOpenDetails(ComputerDetails pc) {
+                return pc != null;
+            }
+            @Override public void openDetails(ComputerDetails pc) {
+                showLibraryOptions();
+            }
+            @Override public void recheck(ComputerDetails pc) {
+                if (view.managerBinder != null && pc != null) {
+                    view.managerBinder.invalidateStateForComputer(pc.uuid);
+                }
+                view.pollLibraryNow();
+            }
+            @Override public boolean canOpenPcs() {
+                return true;
+            }
+            @Override public void openPcs(ComputerDetails pc) {
+                openPcList();
+            }
+        });
         GlassHost host = view.findViewById(R.id.glass_host);
         GlassForm form = GlassForm.of(view);
         View back = view.findViewById(R.id.library_back);
         View search = view.findViewById(R.id.library_search_button);
         View options = view.findViewById(R.id.library_options);
-        back.setOnClickListener(v -> view.finish());
+        back.setOnClickListener(v -> navigateBack());
+        View refresh = view.findViewById(R.id.library_refresh);
+        refresh.setOnClickListener(v -> view.refreshLibrary());
+        for (View control : new View[] {back, search, options, refresh}) {
+            androidx.appcompat.widget.TooltipCompat.setTooltipText(control, control.getContentDescription());
+        }
+        // The header already names this PC. Lead the recovery panel with the actual problem.
+        recovery.findViewById(R.id.console_empty_title).setVisibility(View.GONE);
+        TextView status = recovery.findViewById(R.id.app_list_status);
+        status.setTextAppearance(R.style.TextAppearance_Nightjar_Glass_Section);
+        androidx.core.view.ViewCompat.setAccessibilityHeading(status, true);
         search.setOnClickListener(v -> openLibrarySearch());
         options.setOnClickListener(v -> showLibraryOptions());
         ((TextView) view.findViewById(R.id.library_pc_name)).setText(view.getIntent().getStringExtra(AppView.NAME_EXTRA));
         showDot(view.findViewById(R.id.library_resume_dot), true);
-        showPcState(true);
+        showPcState(false);
+        if (form == GlassForm.TELEVISION) {
+            int height = Math.round(72 * view.getResources().getDisplayMetrics().density);
+            for (View button : new View[] {back, search, options, refresh}) {
+                button.getLayoutParams().width = button.getLayoutParams().height = height;
+            }
+            TextView retry = view.findViewById(R.id.library_retry_banner);
+            retry.setMinHeight(height);
+            retry.setMinimumHeight(height);
+        }
         view.findViewById(R.id.library_resume_button).setOnClickListener(v -> {
             AppView.AppObject running = view.runningApp();
             if (running != null) view.play(running, v);
@@ -110,14 +193,6 @@ final class AppViewChrome {
                         + Math.round(4 * view.getResources().getDisplayMetrics().density));
         line.setMinimumHeight(hintMinHeight);
         if (form == GlassForm.PHONE) {
-            // The capsule follows the back button, and one search sits beside the tabs, as on Home.
-            view.findViewById(R.id.library_space_before).setVisibility(View.GONE);
-            view.findViewById(R.id.library_space_after).setVisibility(View.VISIBLE);
-            ((android.view.ViewGroup) search.getParent()).removeView(search);
-            int size = view.getResources().getDimensionPixelSize(R.dimen.nj_size_tab_bar_height);
-            android.widget.LinearLayout.LayoutParams place = new android.widget.LinearLayout.LayoutParams(size, size);
-            place.setMarginStart(Math.round(10 * view.getResources().getDisplayMetrics().density));
-            ((android.view.ViewGroup) view.findViewById(R.id.library_bottom_row)).addView(search, place);
             // The keys' line floats over the foot, for a phone with a pad in hand.
             ((android.view.ViewGroup) line.getParent()).removeView(line);
             host.addView(line, new android.widget.FrameLayout.LayoutParams(android.view.ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -125,7 +200,8 @@ final class AppViewChrome {
         } else {
             // The tabs lead the row and name the page; there is no way back that they do not offer.
             back.setVisibility(View.GONE);
-            title.setVisibility(View.VISIBLE);
+            ((android.widget.LinearLayout) view.findViewById(R.id.library_identity))
+                    .setGravity(android.view.Gravity.CENTER_VERTICAL | android.view.Gravity.END);
             line.setVisibility(View.VISIBLE);
             ((android.widget.LinearLayout.LayoutParams) title.getLayoutParams()).topMargin =
                     Math.round(view.getResources().getDisplayMetrics().density * (form == GlassForm.TELEVISION ? 16 : 10));
@@ -141,9 +217,23 @@ final class AppViewChrome {
         ShellBar.install(view, ShellBar.Destination.PCS);
         // Last: the chrome reports the safe area at once, and that needs everything in its place.
         chrome = new PageChrome(view, host, R.id.library_tabs, R.id.library_top_row, R.id.library_bottom_row, R.id.library_foot_fade, this::layOutUnderChrome);
-        if (form != GlassForm.PHONE) ShellBar.linkTopRow(view, R.id.library_options, R.id.library_search_button);
+        if (form != GlassForm.PHONE) {
+            ShellBar.linkTopRow(view, R.id.library_options, R.id.library_search_button);
+            if (form == GlassForm.TELEVISION) {
+                // Match Home's tab position. A 72 dp hit area extends below the 40 dp toolbar.
+                ((android.widget.LinearLayout.LayoutParams) view.findViewById(R.id.library_tabs).getLayoutParams())
+                        .gravity = android.view.Gravity.TOP;
+                int extra = search.getLayoutParams().height - view.getResources().getDimensionPixelSize(R.dimen.glass_capsule);
+                view.findViewById(R.id.library_identity).setPaddingRelative(
+                        view.getResources().getDimensionPixelSize(R.dimen.space_s), 0,
+                        view.getResources().getDimensionPixelSize(R.dimen.space_s), extra);
+                for (View action : new View[] {back, search, options}) {
+                    action.setPadding(0, 0, 0, extra);
+                }
+            }
+        }
         // This page is inside PCs: its tab goes back to the list.
-        view.findViewById(R.id.shell_pcs).setOnClickListener(v -> view.finish());
+        view.findViewById(R.id.shell_pcs).setOnClickListener(v -> openPcList());
         view.findViewById(R.id.library_chrome).addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> placeGrid(b));
         hintSource = InputSource.last() != null ? InputSource.last() : form == GlassForm.TELEVISION
                 ? (com.limelight.ui.StreamMenuHint.hasGamepad() ? InputSource.PAD : InputSource.REMOTE) : InputSource.NONE;
@@ -154,6 +244,12 @@ final class AppViewChrome {
         });
     }
 
+    private void openPcList() {
+        view.startActivity(HomeSettings.pcList(view).addFlags(android.content.Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | android.content.Intent.FLAG_ACTIVITY_SINGLE_TOP));
+        view.finish();
+    }
+
     private void showDot(View target, boolean ok) {
         android.graphics.drawable.GradientDrawable dot = new android.graphics.drawable.GradientDrawable();
         dot.setShape(android.graphics.drawable.GradientDrawable.OVAL);
@@ -162,9 +258,16 @@ final class AppViewChrome {
         target.setBackground(dot);
     }
 
-    /** Whether the capsule's dot says the PC is there. */
+    /** Keep the name and spoken connection state together. */
     void showPcState(boolean online) {
         showDot(view.findViewById(R.id.library_pc_dot), online);
+        String name = view.computer == null ? null : view.computer.displayName();
+        TextView pc = view.findViewById(R.id.library_pc_name);
+        if (name != null && !name.contentEquals(pc.getText())) pc.setText(name);
+        int state = online ? R.string.pc_status_online
+                : view.computer != null && view.computer.state == ComputerDetails.State.OFFLINE
+                ? R.string.pc_offline : R.string.pc_checking;
+        androidx.core.view.ViewCompat.setStateDescription(pc, view.getString(state));
     }
 
     /** Lays the content out edge to edge, inside what the chrome and the window leave. */
@@ -178,10 +281,12 @@ final class AppViewChrome {
         View row = view.findViewById(R.id.library_top_row);
         if (form == GlassForm.PHONE) {
             int edge = res.getDimensionPixelSize(R.dimen.glass_edge);
-            row.setPaddingRelative(left + edge, top + Math.round(8 * density), right + edge, 0);
-            ((android.view.ViewGroup.MarginLayoutParams) librarySearch.getLayoutParams()).setMarginStart(left + edge);
-            ((android.view.ViewGroup.MarginLayoutParams) librarySearch.getLayoutParams()).setMarginEnd(right + edge);
+            int inset = Math.round(4 * density);
+            row.setPaddingRelative(left + inset, top + Math.round(8 * density), right + inset, 0);
             placeSummary(left + edge, right + edge);
+            ViewGroup.MarginLayoutParams banner = (ViewGroup.MarginLayoutParams) view.findViewById(R.id.library_status_banner).getLayoutParams();
+            banner.setMarginStart(left + edge);
+            banner.setMarginEnd(right + edge);
             gridStart = left + edge;
             gridEnd = right + edge;
             view.findViewById(R.id.library_bottom_row).setPadding(left + res.getDimensionPixelSize(R.dimen.space_m), 0,
@@ -200,8 +305,6 @@ final class AppViewChrome {
             android.view.ViewGroup.MarginLayoutParams line = (android.view.ViewGroup.MarginLayoutParams) view.findViewById(R.id.library_focus_status).getLayoutParams();
             line.setMarginStart(left + side);
             line.setMarginEnd(right + side);
-            ((android.view.ViewGroup.MarginLayoutParams) librarySearch.getLayoutParams()).setMarginStart(left + side);
-            ((android.view.ViewGroup.MarginLayoutParams) librarySearch.getLayoutParams()).setMarginEnd(right + side);
             placeSummary(left + side, right + side);
             android.view.ViewGroup.MarginLayoutParams statusBanner = (android.view.ViewGroup.MarginLayoutParams) view.findViewById(R.id.library_status_banner).getLayoutParams();
             statusBanner.setMarginStart(left + side);
@@ -211,6 +314,11 @@ final class AppViewChrome {
         }
         android.widget.FrameLayout.LayoutParams loading = (android.widget.FrameLayout.LayoutParams) view.findViewById(R.id.library_loading).getLayoutParams();
         loading.topMargin = top;
+        int header = row.getPaddingTop() + view.findViewById(R.id.library_search_button).getLayoutParams().height
+                + res.getDimensionPixelSize(R.dimen.shell_overscan_vertical);
+        destinations.place(gridStart, header, gridEnd, bottom + (form == GlassForm.PHONE
+                ? res.getDimensionPixelSize(R.dimen.nj_size_tab_bar_height) + res.getDimensionPixelSize(R.dimen.space_m)
+                : res.getDimensionPixelSize(R.dimen.shell_overscan_vertical)));
         placeFoot();
     }
 
@@ -218,6 +326,9 @@ final class AppViewChrome {
         android.view.ViewGroup.MarginLayoutParams at = (android.view.ViewGroup.MarginLayoutParams) view.findViewById(R.id.library_summary).getLayoutParams();
         at.setMarginStart(start);
         at.setMarginEnd(end);
+        View heading = view.findViewById(R.id.library_heading);
+        int inset = GlassForm.of(view) == GlassForm.PHONE ? Math.round(12 * view.getResources().getDisplayMetrics().density) : 0;
+        heading.setPaddingRelative(start, 0, end - inset, 0);
     }
 
     /** The capsule of the running game and the keys' line above the tabs, and what the grid keeps free under its last row. */
@@ -225,7 +336,9 @@ final class AppViewChrome {
         GlassForm form = chrome != null ? chrome.form() : GlassForm.of(view);
         android.content.res.Resources res = view.getResources();
         View resume = view.findViewById(R.id.library_resume);
-        AppView.AppObject running = form == GlassForm.TELEVISION ? null : view.runningApp();
+        AppView.AppObject running = form == GlassForm.TELEVISION || destinations.showingWork()
+                || view.computer == null || view.computer.state != ComputerDetails.State.ONLINE
+                || view.managerBinder == null ? null : view.runningApp();
         int shown = running == null ? View.GONE : View.VISIBLE;
         if (resume.getVisibility() != shown) resume.setVisibility(shown);
         if (running != null) {
@@ -242,8 +355,12 @@ final class AppViewChrome {
             place.leftMargin = safeLeft + side;
             place.rightMargin = safeRight + side;
             place.bottomMargin = bar + gap;
-            foot = bar + capsule + (running == null ? 3 * side : 2 * side);
             View line = view.findViewById(R.id.library_focus_status);
+            // With nothing running the hint line floats over the foot on its own: the grid must
+            // keep the line's whole height free, or it sits over the last row. A running game's
+            // capsule already lifts the line, and the foot accounts for the capsule.
+            int lineH = running == null ? Math.max(line.getHeight(), line.getMinimumHeight()) : 0;
+            foot = bar + capsule + (running == null ? 3 * side + lineH : 2 * side);
             android.widget.FrameLayout.LayoutParams at = (android.widget.FrameLayout.LayoutParams) line.getLayoutParams();
             at.bottomMargin = bar + capsule + gap;
             line.setLayoutParams(at);
@@ -260,7 +377,18 @@ final class AppViewChrome {
         }
         resume.setLayoutParams(place);
         gridFoot = foot;
+        placeRecovery(view.findViewById(R.id.library_chrome).getBottom());
         applyGridPadding();
+    }
+
+    private void placeRecovery(int chromeBottom) {
+        int bottom = gridFoot;
+        if (GlassForm.of(view) == GlassForm.PHONE && view.findViewById(R.id.library_resume).getVisibility() != View.VISIBLE) {
+            // No grid hint is drawn over an empty list. Let large-text instructions use this space.
+            bottom = safeBottom + view.getResources().getDimensionPixelSize(R.dimen.nj_size_tab_bar_height)
+                    + view.getResources().getDimensionPixelSize(R.dimen.space_s);
+        }
+        recovery.place(safeLeft, chromeBottom, safeRight, bottom);
     }
 
     void applyGridPadding() {
@@ -274,6 +402,7 @@ final class AppViewChrome {
 
     /** The grid starts where the chrome ends, which a search field opening moves. */
     private void placeGrid(int chromeBottom) {
+        placeRecovery(chromeBottom);
         View frame = view.findViewById(R.id.appFragmentContainer);
         android.widget.FrameLayout.LayoutParams params = (android.widget.FrameLayout.LayoutParams) frame.getLayoutParams();
         if (params.topMargin == chromeBottom) return;
@@ -289,7 +418,10 @@ final class AppViewChrome {
         if (source == hintSource && vendor == hintVendor) return;
         hintSource = source;
         hintVendor = vendor;
-        if (ambience != null) ambience.refresh();
+        if (ambience != null) {
+            ambience.refresh();
+            if (GlassForm.of(view) != GlassForm.PHONE) updateWideHints();
+        }
     }
 
     void onTouchEvent(MotionEvent event) {
@@ -300,25 +432,64 @@ final class AppViewChrome {
         onInput(InputSource.of(event), event.getDevice() == null ? 0 : event.getDevice().getVendorId());
     }
 
+    private void updateWideHints() {
+        boolean hints = hintSource != InputSource.NONE && view.libraryStatus == 0 && !destinations.showingWork()
+                && view.appGridAdapter != null && view.appGridAdapter.getCount() > 0;
+        view.findViewById(R.id.library_focus_status).setVisibility(hints ? View.VISIBLE : View.GONE);
+    }
+
     boolean onKeyEvent(KeyEvent event) {
         if (event.getAction() == KeyEvent.ACTION_DOWN) onInput(InputSource.of(event), InputSource.vendorOf(event));
+        if (destinations.downFromHeader(event, view.findViewById(R.id.library_top_row))) return true;
+        View banner = view.findViewById(R.id.library_retry_banner);
+        AbsListView grid = view.findViewById(R.id.fragmentView);
+        View refresh = view.findViewById(R.id.library_refresh);
+        if (refresh.isShown() && (ShellFocus.downFromTopRow(event, view.findViewById(R.id.library_search_button), refresh)
+                || ShellFocus.downFromTopRow(event, view.findViewById(R.id.library_options), refresh)
+                || ShellFocus.downFromTopRow(event, refresh, grid))) return true;
+        if (ShellFocus.downFromTopRow(event, librarySearch, banner, grid, recovery.firstAction())) return true;
+        if (banner.isShown() && grid != null) {
+            if (ShellFocus.downFromTopRow(event, banner, grid)) return true;
+            if (grid.hasFocus() && event.getAction() == KeyEvent.ACTION_DOWN && event.hasNoModifiers()
+                    && event.getKeyCode() == KeyEvent.KEYCODE_DPAD_UP) {
+                int columns = grid instanceof android.widget.GridView ? ((android.widget.GridView) grid).getNumColumns() : 1;
+                if (grid.getSelectedItemPosition() < Math.max(1, columns) && banner.requestFocus()) return true;
+            }
+        }
+        if (destinations.available() && !destinations.showingWork()
+                && ShellFocus.downFromTopRow(event, destinations.tabs(), banner, grid, recovery.firstAction())) return true;
         // Up from the grid's first row goes to the current tab of the shell bar, as on Home; on a phone the tabs are at the foot.
         if (GlassForm.of(view) == GlassForm.PHONE) return false;
-        if (com.limelight.ui.ShellFocus.upToCurrentTab(view, event,
-                view.findViewById(R.id.fragmentView), view.findViewById(R.id.library_options),
+        if (ShellFocus.upToCurrentTab(view, event, recovery,
+                view.findViewById(R.id.library_top_row))) return true;
+        if (ShellFocus.upToCurrentTab(view, event, banner, view.findViewById(R.id.library_top_row))) return true;
+        if (ShellFocus.upToCurrentTab(view, event, grid, view.findViewById(R.id.library_options),
                 view.findViewById(R.id.library_search_button))) {
             return true;
         }
-        return com.limelight.ui.ShellFocus.downFromTopRow(event, view.findViewById(R.id.library_top_row),
-                librarySearch, view.findViewById(R.id.library_retry_banner),
-                view.findViewById(R.id.fragmentView), view.findViewById(R.id.library_retry));
+        return ShellFocus.downFromTopRow(event, view.findViewById(R.id.library_top_row),
+                librarySearch, banner, grid, recovery.firstAction());
     }
 
     /** What the game in focus is, then what the keys do on it. What OK does is what a tap does: the word promises nothing else. */
     private CharSequence focusLine(AppView.AppObject app) {
+        if (destinations.showingWork() || view.computer == null || view.computer.state != ComputerDetails.State.ONLINE) return "";
+        AdaptiveGridView grid = view.findViewById(R.id.fragmentView);
+        String options = view.getString(R.string.console_hint_options);
+        if (grid != null && grid.isActionMarked()) {
+            CharSequence hint = HomeHints.line(view, hintSource, hintVendor, options, null);
+            return hint == null ? "" : hint;
+        }
+        NvApp.Control control = app.app.getControl();
+        boolean launch = control == NvApp.Control.NONE && !app.isRunning || control == NvApp.Control.TERMINATE;
+        boolean allowed = GameAction.accessProblem(view.computer, launch) == 0
+                && view.computer.hasPermission(ComputerDetails.PERMISSION_LIST);
+        int action = control == NvApp.Control.TERMINATE ? R.string.applist_menu_quit
+                : control == NvApp.Control.RESUME || app.isRunning ? R.string.applist_menu_resume
+                : control == NvApp.Control.NONE ? R.string.library_play : R.string.console_hint_open;
         int state = AppGridAdapter.stateWord(app);
         CharSequence keys = HomeHints.line(view, hintSource, hintVendor,
-                view.getString(app.isRunning ? R.string.applist_menu_resume : R.string.library_play), view.getString(R.string.console_hint_options));
+                allowed ? view.getString(action) : null, options);
         android.text.SpannableStringBuilder line = new android.text.SpannableStringBuilder();
         if (state != 0 && GlassForm.of(view) != GlassForm.PHONE) {
             line.append(view.getString(state));
@@ -332,21 +503,15 @@ final class AppViewChrome {
         return line;
     }
 
-    /** The ambient of the game in focus behind everything; on a handheld and a TV its title and keys over the grid. */
+    /** Follow the selection for D-pad hints only. The PC page keeps one opaque canvas,
+     * even after a cover arrives or a search empties the grid. */
     void setUpAmbience() {
-        BackdropView backdrop = view.findViewById(R.id.library_backdrop);
         GlassForm form = GlassForm.of(view);
         int canvas = form == GlassForm.TELEVISION ? AppTheme.tvCanvas(view)
-                : com.google.android.material.color.MaterialColors.getColor(backdrop, R.attr.glassCanvas);
-        chrome.setUpBackdrop(backdrop, canvas);
-        // The window shows the canvas until the first backdrop covers it, then stops painting under it.
+                : com.google.android.material.color.MaterialColors.getColor(view.findViewById(R.id.glass_host), R.attr.glassCanvas);
         view.getWindow().setBackgroundDrawable(new ColorDrawable(canvas));
-        // The TV's safe-area padding sits on the content view, which would otherwise clip the backdrop that reaches past it.
-        ((android.view.ViewGroup) view.findViewById(android.R.id.content)).setClipChildren(false);
-        backdrop.setCanvasColor(canvas);
-        backdrop.setDim(AppTheme.isHighContrast(view) ? 0.85f : 1f);
-        backdrop.setOnCovered(() -> view.getWindow().setBackgroundDrawable(null));
-        ambience = new LibraryAmbience(backdrop, form == GlassForm.PHONE ? null : view.findViewById(R.id.library_focus_title), view.findViewById(R.id.library_focus_status));
+        ambience = new LibraryAmbience(null, form == GlassForm.PHONE ? null : view.findViewById(R.id.library_focus_title),
+                view.findViewById(R.id.library_focus_status));
         ambience.setLine(this::focusLine);
     }
 
@@ -359,7 +524,28 @@ final class AppViewChrome {
 
     void updateLibraryState() {
         if (librarySearch == null) return;
+        if (destinations.showingWork()) {
+            view.findViewById(R.id.library_resume).setVisibility(View.GONE);
+            view.findViewById(R.id.library_loading).setVisibility(View.GONE);
+            view.findViewById(R.id.library_focus_status).setVisibility(View.GONE);
+            return;
+        }
         int visible = view.appGridAdapter == null ? 0 : view.appGridAdapter.getCount();
+        GlassForm form = GlassForm.of(view);
+        boolean rows = visible > 0 && view.appGridAdapter.showsRows();
+        boolean heading = visible > 0 && (rows || form == GlassForm.PHONE)
+                && librarySearch.getVisibility() != View.VISIBLE && !view.showHiddenApps
+                && view.libraryStatus == 0 && !destinations.available();
+        view.findViewById(R.id.library_heading).setVisibility(heading ? View.VISIBLE : View.GONE);
+        if (heading) {
+            TextView count = view.findViewById(R.id.library_count);
+            count.setText(java.text.NumberFormat.getIntegerInstance().format(visible));
+            count.setContentDescription(view.getString(R.string.console_host_games, visible));
+        }
+        if (form != GlassForm.PHONE) {
+            view.findViewById(R.id.library_focus_title).setVisibility(visible > 0 && !rows ? View.VISIBLE : View.GONE);
+            updateWideHints();
+        }
         if (ambience != null) {
             if (visible == 0) {
                 ambience.clear();
@@ -383,78 +569,127 @@ final class AppViewChrome {
         int message = view.libraryStatus;
         int action = R.string.library_retry;
         View.OnClickListener retry = v -> view.refreshLibrary();
-        if (view.loadingApps && visible == 0) {
-            message = R.string.library_loading;
-        } else if (message == 0 && visible == 0 && view.appGridAdapter != null) {
+        boolean localFilter = visible == 0 && view.appGridAdapter != null && !view.appGridAdapter.getAllApps().isEmpty();
+        if (localFilter) {
             if (!view.searchQuery.trim().isEmpty()) {
                 message = R.string.library_no_matches;
                 action = R.string.library_clear_search;
                 retry = v -> librarySearch.setQuery("", false);
-            } else if (!view.appGridAdapter.getAllApps().isEmpty()) {
+            } else {
                 message = R.string.library_all_hidden;
                 action = R.string.library_show_hidden;
                 retry = v -> view.setShowHiddenApps(true);
             }
+        } else if (view.loadingApps && visible == 0) {
+            message = R.string.library_loading;
+        } else if (message == R.string.library_offline) {
+            if (visible == 0) {
+                message = R.string.console_pc_off_body;
+                action = R.string.files_refresh;
+            }
+            if (view.canWake()) {
+                action = R.string.console_empty_wake_pc;
+                retry = v -> view.wakePc();
+            }
+        } else if (message == R.string.library_no_apps || message == R.string.applist_permission_required) {
+            action = R.string.library_refresh;
         }
-        if (message == R.string.library_no_apps) action = R.string.library_refresh;
-        TextView status = view.findViewById(R.id.app_list_status);
-        status.setVisibility(message == 0 ? View.GONE : View.VISIBLE);
-        if (message != 0) status.setText(message);
-        // A TV that still shows its saved games gets the line above the grid; the panel is for a grid with nothing in it,
-        // where nothing would be covered (nightjar#7).
-        boolean inline = message != 0 && visible > 0 && GlassForm.of(view) == GlassForm.TELEVISION;
+        // Keep saved tiles readable and selectable on every form, including phones.
+        boolean inline = message != 0 && visible > 0;
+        boolean offered = message != 0 && (!view.loadingApps || localFilter);
+        GlassButton bannerRetry = view.findViewById(R.id.library_retry_banner);
+        boolean returnToGrid = recovery.hasFocus() || bannerRetry.hasFocus() && !(inline && offered);
         view.findViewById(R.id.library_status_banner).setVisibility(inline ? View.VISIBLE : View.GONE);
         TextView bannerText = view.findViewById(R.id.app_list_status_banner);
-        if (inline) bannerText.setText(message);
-        view.findViewById(R.id.library_status_panel).setVisibility(message == 0 || inline ? View.GONE : View.VISIBLE);
-        TextView retryButton = view.findViewById(R.id.library_retry);
-        retryButton.setText(action);
-        retryButton.setOnClickListener(retry);
-        boolean offered = message != 0 && !view.loadingApps;
-        retryButton.setVisibility(offered ? View.VISIBLE : View.GONE);
-        TextView bannerRetry = view.findViewById(R.id.library_retry_banner);
-        bannerRetry.setText(action);
+        if (inline) bannerText.setText(message == R.string.library_offline && form != GlassForm.TELEVISION
+                ? R.string.console_host_offline : message);
+        View panel = view.findViewById(R.id.library_status_panel);
+        int visibility = message == 0 || inline ? View.GONE : View.VISIBLE;
+        if (panel.getVisibility() != visibility) {
+            panel.setVisibility(visibility);
+            if (visibility == View.VISIBLE) com.limelight.ui.Motion.arrive(panel);
+        }
+        String pc = ((TextView) view.findViewById(R.id.library_pc_name)).getText().toString();
+        recovery.bind(pc, inline ? 0 : message, !inline && offered ? action : 0, retry,
+                localFilter ? null : v -> openPcList(), null);
+        if (!inline && offered && action == R.string.console_empty_wake_pc) {
+            recovery.offerCheck(v -> view.refreshLibrary());
+        }
+        if (message == R.string.library_no_matches) {
+            ((android.widget.ImageView) view.findViewById(R.id.library_state_icon)).setImageResource(R.drawable.ic_glass_search);
+        }
+        // A wide translated button can otherwise squeeze the instructions down to a single character.
+        boolean compact = form == GlassForm.PHONE && (message != R.string.library_offline
+                || view.getResources().getConfiguration().fontScale > 1.3f);
+        bannerRetry.setText(compact ? "" : view.getString(action));
+        bannerRetry.setContentDescription(compact ? view.getString(action) : null);
+        bannerRetry.setIconResource(!compact ? 0 : action == R.string.console_empty_wake_pc
+                ? R.drawable.ic_glass_power : R.drawable.ic_refresh);
         bannerRetry.setOnClickListener(retry);
         bannerRetry.setVisibility(inline && offered ? View.VISIBLE : View.GONE);
         // The line stands between the top row and the grid: Down reaches its Retry before the games.
-        if (GlassForm.of(view) == GlassForm.TELEVISION) {
-            int down = inline && offered ? R.id.library_retry_banner : R.id.fragmentView;
+        if (form == GlassForm.TELEVISION) {
+            int down = inline && offered ? R.id.library_retry_banner
+                    : visible == 0 && message != 0 ? recovery.firstAction().getId() : R.id.fragmentView;
             if (down != lastTvFocusDownId) {
                 lastTvFocusDownId = down;
                 for (int id : new int[] {R.id.library_back, R.id.library_options, R.id.library_search_button}) {
                     View top = view.findViewById(id);
                     if (top != null) top.setNextFocusDownId(down);
                 }
-                ViewGroup items = view.findViewById(R.id.shell_bar_items);
-                if (items != null) {
-                    for (int i = 0; i < items.getChildCount(); i++) {
-                        items.getChildAt(i).setNextFocusDownId(down);
-                    }
-                }
+                ShellFocus.setTabsNextFocusDown(view, down);
                 bannerRetry.setNextFocusDownId(R.id.fragmentView);
             }
         }
         // An empty grid has nothing for a remote to land on: what can be done about it takes the focus.
         View focused = view.getCurrentFocus();
-        if (offered && visible == 0 && !retryButton.isInTouchMode() && (focused == null || focused.getId() == R.id.fragmentView)) {
-            retryButton.requestFocus();
+        if (!recovery.isInTouchMode() && !librarySearch.hasFocus()) {
+            if (returnToGrid && visible > 0) {
+                View grid = view.findViewById(R.id.fragmentView);
+                if (grid != null) grid.requestFocus();
+            } else if (offered && visible == 0 && (focused == null || focused.getId() == R.id.fragmentView)) {
+                recovery.firstAction().requestFocus();
+            }
         }
     }
 
     void openLibrarySearch() {
-        librarySearch.setVisibility(View.VISIBLE);
+        destinations.searchGames();
+        showSearch(true);
         librarySearch.setIconified(false);
         librarySearch.requestFocus();
+    }
+
+    private void showSearch(boolean open) {
+        searchOpen = open;
+        placeSearch();
+        updateLibraryState();
+    }
+
+    private void placeSearch() {
+        if (librarySearch == null) return;
+        boolean open = searchOpen && !destinations.showingWork();
+        librarySearch.setVisibility(open ? View.VISIBLE : View.GONE);
+        view.findViewById(R.id.library_identity).setVisibility(open ? View.GONE : View.VISIBLE);
+        view.findViewById(R.id.library_search_button).setVisibility(open ? View.GONE : View.VISIBLE);
+        if (GlassForm.of(view) != GlassForm.PHONE) {
+            // An empty search field has no clear button. A touch user still needs a way out.
+            view.findViewById(R.id.library_back).setVisibility(open ? View.VISIBLE : View.GONE);
+            if (open) ShellBar.linkTopRow(view, R.id.library_back, androidx.appcompat.R.id.search_src_text, R.id.library_options);
+            else ShellBar.linkTopRow(view, R.id.library_options, R.id.library_search_button);
+        }
     }
 
     private void showLibraryOptions() {
         if (libraryMenu != null) return;
         ActionSheet sheet = new ActionSheet(view, view.getString(R.string.library_options));
         libraryMenu = sheet;
-        sheet.addAction(R.drawable.ic_refresh, view.getString(R.string.library_refresh)).setOnClickListener(v -> {
-            sheet.dismiss();
-            view.refreshLibrary();
-        });
+        if (!view.findViewById(R.id.library_refresh).isShown()) {
+            sheet.addAction(R.drawable.ic_refresh, view.getString(R.string.library_refresh)).setOnClickListener(v -> {
+                sheet.dismiss();
+                view.refreshLibrary();
+            });
+        }
         sheet.addAction(view.showHiddenApps ? R.drawable.ic_visibility_off : R.drawable.ic_visibility,
                 view.getString(view.showHiddenApps ? R.string.library_hide_hidden : R.string.library_show_hidden)).setOnClickListener(v -> {
             sheet.dismiss();
@@ -476,10 +711,10 @@ final class AppViewChrome {
         if (grid instanceof com.limelight.ui.AdaptiveGridView && ((com.limelight.ui.AdaptiveGridView) grid).clearMarkedAction()) {
             return;
         }
-        if (librarySearch != null && librarySearch.getVisibility() == View.VISIBLE) {
+        if (!destinations.showingWork() && librarySearch != null && librarySearch.getVisibility() == View.VISIBLE) {
             librarySearch.setQuery("", false);
             librarySearch.clearFocus();
-            librarySearch.setVisibility(View.GONE);
+            showSearch(false);
             view.findViewById(R.id.library_search_button).requestFocus();
         } else {
             view.finish();
@@ -487,6 +722,8 @@ final class AppViewChrome {
     }
 
     void bindAmbience(AbsListView listView) {
-        if (ambience != null) ambience.bind(listView, view.appGridAdapter);
+        if (ambience == null) return;
+        ambience.bind(listView, view.appGridAdapter);
+        if (listView instanceof AdaptiveGridView) ((AdaptiveGridView) listView).setOnMarkChanged(ambience::refresh);
     }
 }

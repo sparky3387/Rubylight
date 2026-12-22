@@ -1,0 +1,1 @@
+- **Fewer black flashes with an exclusive virtual display.** If Windows repeatedly turns a physical monitor back on while recovering the stream display, Rubylight now counts those returns toward the same retry limit as during normal streaming. A monitor that keeps returning stays on for the rest of the session.

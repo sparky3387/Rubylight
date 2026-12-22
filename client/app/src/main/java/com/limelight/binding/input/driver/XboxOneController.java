@@ -11,6 +11,10 @@ import com.limelight.nvstream.jni.MoonBridge;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 
+/**
+ * Userspace USB driver for Xbox One and Series controllers handling model-specific init
+ * sequences, input parsing, and main/trigger rumble motors.
+ */
 public class XboxOneController extends AbstractXboxController {
 
     private static final int XB1_IFACE_SUBCLASS = 71;
@@ -237,13 +241,15 @@ public class XboxOneController extends AbstractXboxController {
         }
     }
 
+    private final byte[] rumblePacketBuf = new byte[13];
+
     private void sendRumblePacket(byte seq, short low, short high, short leftTrigger, short rightTrigger) {
-        byte[] data = createRumblePacket(seq, low, high, leftTrigger, rightTrigger);
         int res;
         synchronized (usbOutLock) {
-            res = connection.bulkTransfer(outEndpt, data, data.length, 100);
+            fillRumblePacket(rumblePacketBuf, seq, low, high, leftTrigger, rightTrigger);
+            res = connection.bulkTransfer(outEndpt, rumblePacketBuf, rumblePacketBuf.length, 100);
         }
-        if (res != data.length) {
+        if (res != rumblePacketBuf.length) {
             LimeLog.warning("Rumble transfer failed: "+res);
         }
     }
@@ -280,17 +286,28 @@ public class XboxOneController extends AbstractXboxController {
         }
     }
 
+    static void fillRumblePacket(byte[] out, byte sequence, short lowFreqMotor, short highFreqMotor,
+                                 short leftTriggerMotor, short rightTriggerMotor) {
+        out[0] = 0x09;
+        out[1] = 0x00;
+        out[2] = sequence;
+        out[3] = 0x09;
+        out[4] = 0x00;
+        out[5] = 0x0F;
+        out[6] = (byte) ((leftTriggerMotor & 0xFFFF) >> 9);
+        out[7] = (byte) ((rightTriggerMotor & 0xFFFF) >> 9);
+        out[8] = (byte) ((lowFreqMotor & 0xFFFF) >> 9);
+        out[9] = (byte) ((highFreqMotor & 0xFFFF) >> 9);
+        out[10] = (byte) 0xFF;
+        out[11] = 0x00;
+        out[12] = (byte) 0xFF;
+    }
+
     static byte[] createRumblePacket(byte sequence, short lowFreqMotor, short highFreqMotor,
                                      short leftTriggerMotor, short rightTriggerMotor) {
-        return new byte[] {
-                0x09, 0x00, sequence, 0x09, 0x00,
-                0x0F,
-                (byte)((leftTriggerMotor & 0xFFFF) >> 9),
-                (byte)((rightTriggerMotor & 0xFFFF) >> 9),
-                (byte)((lowFreqMotor & 0xFFFF) >> 9),
-                (byte)((highFreqMotor & 0xFFFF) >> 9),
-                (byte)0xFF, 0x00, (byte)0xFF
-        };
+        byte[] data = new byte[13];
+        fillRumblePacket(data, sequence, lowFreqMotor, highFreqMotor, leftTriggerMotor, rightTriggerMotor);
+        return data;
     }
 
     @Override

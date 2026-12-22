@@ -13,7 +13,7 @@
     <string name="library_no_matches">검색어와 일치하는 게임이 없습니다.</string>
     <string name="library_clear_search">검색어 지우기</string>
     <string name="library_all_hidden">모든 게임이 숨겨져 있습니다</string>
-    <string name="library_no_apps">이 PC에 앱이 없습니다</string>
+    <string name="library_no_apps">아직 공유된 앱이 없습니다</string>
     <string name="library_offline">이 PC는 오프라인입니다. 저장된 라이브러리는 그대로 있습니다. 플레이하려면 다시 연결하세요.</string>
     <string name="library_hidden_notice">라이브러리에서 게임을 숨겼습니다</string>
     <string name="library_undo">실행취소</string>
@@ -23,4 +23,5 @@
     <plurals name="library_showing_hidden">
         <item quantity="other">게임 %1$d개 · 숨긴 게임 포함</item>
     </plurals>
+    <string name="library_empty_hint">PC의 스트리밍 앱에서 게임이나 앱을 추가한 다음 여기에서 새로고침하세요.</string>
 </resources>

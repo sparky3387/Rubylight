@@ -129,6 +129,54 @@ public class StreamProfilesTest {
     }
 
     @Test
+    public void homeLaunchOnNativeHostResolvesPerGameHdrByStableIdWithIdFallback() {
+        // Global HDR off; per-game HDR on saved from PC tab under uuid + old id.
+        PreferenceManager.getDefaultSharedPreferences(app).edit()
+                .putBoolean(SettingsCatalogGen.ENABLE_HDR_PREF_STRING, false).commit();
+        AppStreamSettings.save(app, "pc1", "game-uuid", 7, values("v2;hdr=true"));
+
+        // Home launch on a native host has empty appUuid and install_id in stableId, even if numeric ID changed.
+        PreferenceConfiguration byStableId = PreferenceConfiguration.readPreferences(app, "pc1",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "", "game-uuid", 99,
+                StreamLayers.Network.OTHER, null);
+        assertTrue("stableId matches uuid entry when numeric id changed", byStableId.enableHdr);
+        assertEquals(StreamLayers.Source.GAME, byStableId.layers.source(HostStreamProfile.Field.HDR));
+
+        // If the numeric id entry was overwritten by another game, the uuid entry still wins via stableId.
+        app.getSharedPreferences("AppStreamSettings", Context.MODE_PRIVATE).edit()
+                .putString("pc1/id:7", "v2;hdr=false").commit();
+        assertEquals(Boolean.TRUE, HostStreamProfile.deserialize(
+                AppStreamSettings.raw(app, "pc1", "", "game-uuid", 7)).hdr);
+
+        // If the numeric id entry is missing altogether, the uuid entry still wins via stableId.
+        app.getSharedPreferences("AppStreamSettings", Context.MODE_PRIVATE).edit()
+                .remove("pc1/id:7").commit();
+        assertEquals(Boolean.TRUE, HostStreamProfile.deserialize(
+                AppStreamSettings.raw(app, "pc1", "", "game-uuid", 7)).hdr);
+
+        // A host app without an explicit uuid in apps.json has only pc/id:<id> saved; a synthesized v5 stableId
+        // must fall back to pc/id:<id> when no pc/uuid:<v5> entry exists.
+        AppStreamSettings.save(app, "pc1", "", 12, values("v2;hdr=true"));
+        PreferenceConfiguration fallbackById = PreferenceConfiguration.readPreferences(app, "pc1",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "", "synthesized-v5-uuid", 12,
+                StreamLayers.Network.OTHER, null);
+        assertTrue("synthesized stableId falls back to numeric id entry", fallbackById.enableHdr);
+
+        // Explicit non-empty appUuid still decides alone and never consults stableId or id.
+        PreferenceConfiguration explicitMismatch = PreferenceConfiguration.readPreferences(app, "pc1",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "other-uuid", "game-uuid", 7,
+                StreamLayers.Network.OTHER, null);
+        assertFalse(explicitMismatch.enableHdr);
+
+        // Remote Monitor never carries a stableId into AppStreamSettings.
+        com.limelight.nvstream.http.NvApp monitor = new com.limelight.nvstream.http.NvApp("Monitor", 2147483501, false);
+        monitor.setStableId("game-uuid");
+        monitor.setMonitorResume(true);
+        assertEquals(com.limelight.nvstream.http.NvApp.Role.REMOTE_MONITOR, monitor.getRole());
+        assertEquals("", AppStreamSettings.profileStableId(monitor));
+    }
+
+    @Test
     public void anUpgradeWithPcValuesStreamsExactlyAsBeforeAndWritesNothingNew() {
         SharedPreferences main = PreferenceManager.getDefaultSharedPreferences(app);
         main.edit().putString("list_resolution", "1920x1080").putString("list_fps", "60")
@@ -161,6 +209,21 @@ public class StreamProfilesTest {
         assertEquals(before, main.getAll());
         assertTrue(app.getSharedPreferences(StreamProfiles.PREFERENCES, Context.MODE_PRIVATE).getAll().isEmpty());
         assertTrue(app.getSharedPreferences("AppStreamSettings", Context.MODE_PRIVATE).getAll().isEmpty());
+    }
+
+    @Test
+    public void wifiBitrateOnlyAppliesToStreamsStartedOnWifi() {
+        String wired = StreamProfiles.create(app, "Wired", values("v2;bitrate=100000"));
+        String wifi = StreamProfiles.create(app, "Wi-Fi", values("v2;bitrate=25000"));
+        StreamProfiles.setActive(app, wired);
+        StreamProfiles.setRule(app, StreamLayers.Network.WIFI, wifi);
+        StreamProfiles.setAuto(app, true);
+
+        assertEquals(25000, PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 3, StreamLayers.Network.WIFI).bitrate);
+        assertEquals(100000, PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 3, StreamLayers.Network.OTHER).bitrate);
+        assertEquals(wired, StreamProfiles.load(app).activeId);
     }
 
     @Test
@@ -262,5 +325,60 @@ public class StreamProfilesTest {
         assertEquals(0, PreferenceConfiguration.mobileBitrateLimit("100"));
         assertEquals(5000, PreferenceConfiguration.mobileBitrateLimit("5000"));
         assertEquals(HostStreamProfile.MAX_BITRATE_KBPS, PreferenceConfiguration.mobileBitrateLimit("99999999"));
+    }
+
+    @Test
+    public void switchingProfilesAndScreensAppliesVulkanRenderWithoutChangingGlobalDefault() {
+        PreferenceConfiguration.readPreferences(app);
+        SharedPreferences main = PreferenceManager.getDefaultSharedPreferences(app);
+        main.edit()
+                .putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false)
+                .putString(PreferenceConfiguration.UPSCALING_PREF_STRING, "fsr1")
+                .commit();
+        String tv = StreamProfiles.create(app, "TV", values("v2;vulkan_render=true;res=2560x1440;refresh=6000"));
+        String tablet = StreamProfiles.create(app, "Tablet", values("v2;bitrate=80000"));
+        StreamScreen tvScreen = StreamScreen.external("Xiaomi TV");
+        StreamProfiles.keepForScreen(app, tvScreen, tv);
+        StreamProfiles.keepForScreen(app, StreamScreen.builtIn(), tablet);
+
+        // Docked to TV: screen profile enables Vulkan without mutating global checkbox_vulkan_render.
+        PreferenceConfiguration docked = PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 1,
+                StreamLayers.Network.HOME_WIFI, tvScreen);
+        assertTrue(docked.vulkanRender);
+        assertEquals("TV", docked.layers.profileName);
+        assertFalse(main.getBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false));
+
+        // Undocked to built-in tablet screen: Tablet profile leaves vulkan_render unset -> inherits global false.
+        PreferenceConfiguration undocked = PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 1,
+                StreamLayers.Network.HOME_WIFI, StreamScreen.builtIn());
+        assertFalse(undocked.vulkanRender);
+        assertEquals("Tablet", undocked.layers.profileName);
+        assertEquals(com.limelight.binding.video.UpscalingPolicy.Mode.FSR1, undocked.upscalingMode);
+
+        // Switching active profile manually on an unknown screen switches vulkanRender cleanly too.
+        StreamProfiles.setActive(app, tv);
+        assertTrue(PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 1,
+                StreamLayers.Network.HOME_WIFI, null).vulkanRender);
+        StreamProfiles.setActive(app, null);
+        assertFalse(PreferenceConfiguration.readPreferences(app, "pc",
+                com.limelight.nvstream.http.HostCapabilities.UNKNOWN, "game", 1,
+                StreamLayers.Network.HOME_WIFI, null).vulkanRender);
+
+        // Crash safety reset clears vulkan_render across named profiles, crashed PC profile, and game overrides.
+        values("v2;vulkan_render=true;host_audio=true").save(app, "pc");
+        AppStreamSettings.save(app, "pc", "game", 1, values("v2;vulkan_render=true;host_audio=true"));
+        app.getSharedPreferences("DecoderTombstone", Context.MODE_PRIVATE).edit()
+                .putString("CrashHostUuid", "pc").commit();
+        PreferenceConfiguration.resetStreamingSettings(app);
+        assertNull("Named profile vulkan_render cleared on crash reset",
+                StreamProfiles.load(app).valuesOrEmpty(tv).vulkanRender);
+        assertNull("Crashed PC profile cleared on crash reset", HostStreamProfile.load(app, "pc"));
+        HostStreamProfile gameAfter = AppStreamSettings.load(app, "pc", "game", 1);
+        assertNull("Game vulkan_render cleared on crash reset", gameAfter.vulkanRender);
+        assertEquals("Non-video game override preserved", Boolean.TRUE, gameAfter.playHostAudio);
+        app.getSharedPreferences("DecoderTombstone", Context.MODE_PRIVATE).edit().clear().commit();
     }
 }

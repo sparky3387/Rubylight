@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">Przenośny</string>
     <string name="title_control_center_scale">Rozmiar Centrum sterowania</string>
     <string name="summary_control_center_scale">Zmienia rozmiar Centrum sterowania w strumieniu bez skalowania obrazu gry. Automatycznie podąża za skalą interfejsu.</string>
+    <string name="host_menu_hibernate">Hibernuj PC</string>
+    <string name="host_hibernate_title">Zahibernować %1$s?</string>
+    <string name="host_hibernate_message">Komputer zapisze sesję na dysku i wyłączy zasilanie.</string>
+    <string name="host_hibernate_action">Hibernuj</string>
+    <string name="host_hibernate_accepted">%1$s przechodzi w stan hibernacji</string>
+    <string name="host_hibernate_refused_title">Nie udało się zahibernować %1$s</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s może nadal przejść w stan hibernacji</string>
+    <string name="title_home_artwork">Grafika ekranu Start</string>
+    <string name="summary_home_artwork">Wyświetla grafikę wyróżnionej gry w tle ekranu Start. Wyłącz, aby uzyskać gładkie tło; okładki kafelków i strony gier pozostają bez zmian.</string>
+    <string name="host_menu_manage">Zarządzaj komputerem</string>
 </resources>

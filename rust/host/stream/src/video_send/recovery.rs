@@ -1,6 +1,7 @@
 //! Shared pacing decisions for encoder admission and both conventional send paths.
+use super::link_watch::RouteScope;
 use crate::state::Session;
-use butterpollo_config::config::Config;
+use butterpollo_config::config::{Config, PacketPacing};
 use butterpollo_media_policy::{
     network_pacing, packet::VideoPacketizer, stream_policy::SendLossRecovery,
 };
@@ -126,6 +127,7 @@ pub(crate) fn recovery_remaining(
         + Duration::from_secs_f64(wire_bytes as f64 * 8. / bps.max(1) as f64)
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Pace {
     pub bps: u64,
     pub needed: u64,
@@ -139,6 +141,10 @@ pub(crate) struct Pace {
 pub(crate) struct PacingConfig {
     pub manual_pacing_kbps: i64,
     pub follow_client_link: bool,
+    /// `packet_pacing = auto` or `always`: software pacing owns the stream, so a
+    /// tunnelled conventional one keeps its conservative WAN rate. `off` keeps its
+    /// disabled software pacing, and a fixed rate keeps its own manual cap.
+    pub wan_pacing: bool,
 }
 
 impl PacingConfig {
@@ -148,6 +154,10 @@ impl PacingConfig {
             follow_client_link: config.boolean(
                 "pacing_follow_client_link",
                 network_pacing::follow_client_link_default(pyrowave),
+            ),
+            wan_pacing: matches!(
+                config.packet_pacing(),
+                PacketPacing::Auto | PacketPacing::Always
             ),
         }
     }
@@ -226,14 +236,19 @@ pub(crate) fn configure(session: &Session, config: &Config) -> bool {
         gfni = butterpollo_media_policy::packet::gfni_active(),
         "FEC parity path"
     );
-    let (codec, client_wireless) = (session.config.codec, session.config.client_wireless);
+    let (codec, client_wireless) = (session.config.codec, session.client_wireless());
     // A stock Moonlight client on a WAN/remote path sends no `clientWireless` or link
     // speed hint; treat unmeasured WAN links as unknown-link adaptive paths under `auto`
     // pacing so they do not burst unpaced at 800 Mbps inline until frames drop.
-    let remote_unknown =
-        !crate::network::local_network(session.launch.peer) && session.client_link_mbps() == 0;
+    //
+    // An internet play tunnel reaches the host's services from a loopback address (or, in
+    // shared-address mode, one that looks local), so the address alone cannot say where the
+    // stream goes: ask the tunnel first. A tunnelled stream rides the WAN whatever its inner
+    // address and whatever local NIC the client advertises.
+    let scope = RouteScope::of(session.launch.peer);
+    let remote_unknown = scope.is_wan() && session.client_link_mbps() == 0;
     session.set_remote_unknown_link(remote_unknown);
-    let wireless = client_wireless || remote_unknown;
+    let wireless = client_wireless || remote_unknown || scope.tunnelled();
     session.configure_automatic_pacing(config.adaptive_packet_pacing(codec, wireless));
     session.configure_adaptive_pacing_on_loss(config.adaptive_pacing_after_loss(codec, wireless));
     config.keyframe_loss_pacing(codec, wireless)
@@ -340,28 +355,79 @@ fn select(
     route: Link,
     adapt: impl FnOnce(u64, u64) -> u64,
 ) -> Pace {
+    // An internet play tunnel's outer path can be IPv6 while the host's services see its
+    // IPv4 loopback: the wire budget must carry the headers that leave this PC. Never the
+    // inner address's family.
+    let outer_ipv6 = super::peer_is_ipv6(peer.ip());
+    select_with_outer(
+        session, pacing, packetizer, period, peer, route, outer_ipv6, adapt,
+    )
+}
+
+/// [`select`] with the outer path's IP family answered by the caller: an IPv4 tunnel
+/// loopback can ride an IPv6 punched path.
+#[allow(clippy::too_many_arguments)]
+fn select_with_outer(
+    session: &Session,
+    pacing: PacingConfig,
+    packetizer: &VideoPacketizer,
+    period: Duration,
+    peer: SocketAddr,
+    route: Link,
+    outer_ipv6: bool,
+    adapt: impl FnOnce(u64, u64) -> u64,
+) -> Pace {
     let bitrate = session.bitrate.load(std::sync::atomic::Ordering::Acquire);
-    let needed = network_pacing::video_wire_rate_bps_for(
+    let scope = RouteScope::of(peer.ip());
+    let extra_overhead = if scope.tunnelled() {
+        super::TUNNEL_OVERHEAD
+    } else {
+        0
+    };
+    let needed = network_pacing::video_wire_rate_bps_for_header(
         packetizer,
         bitrate,
         period,
-        peer.ip().to_canonical().is_ipv6(),
+        outer_ipv6,
         session.config.fec_gf16,
+        extra_overhead,
+        butterpollo_media_policy::pyrowave::frame_header_bytes(session.config.capture_timing),
     );
+    // A tunnelled conventional stream under software pacing keeps a conservative WAN
+    // rate: the route is this PC's internet uplink, not the inner loopback (which would
+    // read as unknown wired and allow 800 Mbps) and not the client's own LAN NIC (whose
+    // 1 GbE or 2.5 GbE hint would lift `follow_client_link` to the wired ceiling).
+    let wan_pacing = scope.tunnelled() && pacing.wan_pacing && session.config.codec <= 2;
     // The client's own port, when it says so (Nightjar, for wired links).
     let client_link = u64::from(session.client_link_mbps()) * 1_000_000;
-    let base = network_pacing::rate_bps_following_client(
-        pacing.manual_pacing_kbps,
-        bitrate,
-        route.bps,
-        network_pacing::route_is_wireless(
-            route.wireless,
-            session.client_wireless_sets_route_pacing(),
-        ),
-        needed,
-        client_link,
-        pacing.follow_client_link,
-    );
+    let base = if wan_pacing && pacing.manual_pacing_kbps <= 0 {
+        // Pace like an unmeasured Wi-Fi route, seeded from the encoder bitrate: the WAN
+        // formula (3x bitrate, capped at 800 Mbps) is the ceiling, lowered by the host
+        // interface that carries the punched path or by a slower client link when either is
+        // narrower. A fast client link (1 GbE / 2.5 GbE) can only cap, never lift it.
+        network_pacing::rate_bps_following_client(
+            0,
+            bitrate,
+            route.bps,
+            true,
+            needed,
+            client_link,
+            pacing.follow_client_link,
+        )
+    } else {
+        network_pacing::rate_bps_following_client(
+            pacing.manual_pacing_kbps,
+            bitrate,
+            route.bps,
+            network_pacing::route_is_wireless(
+                route.wireless,
+                session.client_wireless_sets_route_pacing(),
+            ),
+            needed,
+            client_link,
+            pacing.follow_client_link,
+        )
+    };
     let base = network_pacing::apply_recv_buf_pace_cap(
         base,
         pacing.manual_pacing_kbps,
@@ -389,12 +455,22 @@ pub(crate) fn report_selected_pacing(
 ) {
     network_pacing::report_rate(&session.launch.warnings, bps, needed, configured_kbps);
     if *reported_pacing != Some(bps) {
+        let recv_buf_cap_bps = if configured_kbps > 0 {
+            None
+        } else {
+            network_pacing::recv_buf_pace_cap_bps(
+                session.config.client_recv_buf_kib,
+                session.bitrate.load(std::sync::atomic::Ordering::Acquire),
+                needed,
+            )
+        };
         tracing::info!(
             pacing_bps = bps,
+            recv_buf_cap_bps,
             wire_budget_bps = needed,
             link_bps = route.bps,
             client_link_mbps = session.client_link_mbps(),
-            client_wireless = session.config.client_wireless,
+            client_wireless = session.client_wireless(),
             client_recv_buf_kib = session.config.client_recv_buf_kib,
             configured_kbps,
             "network pacing selected"
@@ -403,26 +479,27 @@ pub(crate) fn report_selected_pacing(
     }
 }
 
-/// Apply conservative wireless recovery pacing when sending an IDR or invalidation repair frame.
-pub(crate) fn apply_recovery_pace(
+/// Size and send recovery pictures with the same route classification and
+/// packetized demand. Previewing the recovery packetizer leaves the sender's
+/// steady-state adaptation window intact.
+pub(crate) fn recovery_pace_with(
     session: &Session,
+    pacing: PacingConfig,
+    packetizer: &VideoPacketizer,
+    period: Duration,
+    peer: SocketAddr,
     route: Link,
-    bps: u64,
-    safe: u64,
-    configured_kbps: i64,
-    recovery_frame: bool,
-) -> u64 {
-    if recovery_frame {
-        network_pacing::recovery_pace_bps(
-            bps,
-            safe,
-            configured_kbps,
-            network_pacing::route_is_wireless(route.wireless, session.config.client_wireless)
-                || session.remote_unknown_link(),
-        )
-    } else {
-        bps
-    }
+) -> Pace {
+    let mut pace = preview_pace_with(session, pacing, packetizer, period, peer, route);
+    pace.bps = network_pacing::recovery_pace_bps(
+        pace.bps,
+        pace.safe,
+        pacing.manual_pacing_kbps,
+        route.wireless,
+        session.client_wireless(),
+        session.remote_unknown_link(),
+    );
+    pace
 }
 
 /// Whether the route cached for `routed` must be routed again to send to `peer`: none
@@ -449,7 +526,7 @@ pub(crate) fn warn_if_client_link_below_stream(session: &Session, route: Link) {
             stream_id = %session.launch.id,
             client_link_mbps,
             encoder_bitrate_kbps = bitrate,
-            "the client reports a link slower than the encoder bitrate; pacing at 1.1 times the bitrate, not at the link"
+            "the client link margin is below the stream pacing floor"
         );
     }
 }
@@ -483,7 +560,7 @@ pub(crate) fn pacing_reason(session: &Session, config: &Config) -> &'static str 
                 "configured pacing limit"
             } else if config.adaptive_packet_pacing(
                 session.config.codec,
-                session.config.client_wireless || session.remote_unknown_link(),
+                session.client_wireless() || session.remote_unknown_link(),
             ) {
                 "adaptive packet pacing"
             } else {

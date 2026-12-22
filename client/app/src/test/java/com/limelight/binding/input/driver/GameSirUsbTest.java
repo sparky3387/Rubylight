@@ -3,10 +3,14 @@ package com.limelight.binding.input.driver;
 import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
+import android.content.res.XmlResourceParser;
 import android.hardware.usb.UsbDevice;
 import android.hardware.usb.UsbManager;
 
+import com.limelight.R;
 import com.limelight.preferences.PreferenceConfiguration;
+
+import org.xmlpull.v1.XmlPullParser;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -26,7 +30,8 @@ import static org.robolectric.Shadows.shadowOf;
 
 @RunWith(org.robolectric.RobolectricTestRunner.class)
 @Config(sdk = 33, application = Application.class,
-        shadows = {UsbPads.Connection.class, com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class},
+        shadows = {UsbPads.Connection.class, UsbPads.DeviceIdShadow.class,
+                com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class},
         instrumentedPackages = "com.limelight.nvstream.jni")
 public class GameSirUsbTest {
     @Test
@@ -45,9 +50,58 @@ public class GameSirUsbTest {
             }
         }
         UsbDevice android = UsbPads.gameSirAndroid("gamesir-android");
+        assertEquals(0x3537, android.getVendorId());
+        assertEquals(0x0112, android.getProductId());
+        assertFalse(GameSirHidController.canClaimDevice(android));
         assertFalse(Xbox360Controller.canClaimDevice(android));
         assertFalse(XboxOneController.canClaimDevice(android));
         assertFalse(UsbDriverService.shouldClaimDevice(android, config));
+    }
+
+    @Test
+    public void yellowHidModeIsOptInOnlyAndMfiAndroidPidIsNeverClaimed() {
+        PreferenceConfiguration config = new PreferenceConfiguration();
+        UsbDevice yellow = UsbPads.gameSirYellow("/dev/bus/usb/001/009");
+        assertTrue(GameSirHidController.canClaimDevice(yellow));
+
+        config.usbDriver = true;
+        config.bindAllUsb = false;
+        assertFalse(UsbDriverService.shouldClaimDevice(yellow, config));
+        config.bindAllUsb = true;
+        assertTrue(UsbDriverService.shouldClaimDevice(yellow, config));
+        config.usbDriver = false;
+        assertFalse(UsbDriverService.shouldClaimDevice(yellow, config));
+
+        config.usbDriver = true;
+        config.bindAllUsb = true;
+        UsbDevice g8PlusMfiAndroid = UsbPads.gameSirAndroid("/dev/bus/usb/001/010");
+        assertFalse(GameSirHidController.canClaimDevice(g8PlusMfiAndroid));
+        assertFalse(UsbDriverService.shouldClaimDevice(g8PlusMfiAndroid, config));
+    }
+
+    @Test
+    public void usbDeviceFilterDeclaresGameSirYellowHidProductWithoutVendorWideMatch() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        boolean foundYellowHid = false;
+        try (XmlResourceParser parser = app.getResources().getXml(R.xml.usb_device_filter)) {
+            int event = parser.getEventType();
+            while (event != XmlPullParser.END_DOCUMENT) {
+                if (event == XmlPullParser.START_TAG && "usb-device".equals(parser.getName())) {
+                    int vid = parser.getAttributeIntValue(null, "vendor-id", -1);
+                    int pid = parser.getAttributeIntValue(null, "product-id", -1);
+                    if (vid == GameSirHidController.VENDOR_ID) {
+                        assertTrue("GameSir filter entry must specify product-id to avoid matching MFi/other devices",
+                                pid >= 0);
+                        if (pid == GameSirHidController.PRODUCT_ID) {
+                            foundYellowHid = true;
+                        }
+                    }
+                }
+                event = parser.next();
+            }
+        }
+        assertTrue("usb_device_filter.xml must include GameSir G7 Pro 8K yellow HID mode (13623:4280)",
+                foundYellowHid);
     }
 
     @Test

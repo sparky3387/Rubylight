@@ -10,7 +10,7 @@
     actions,
     flush = false,
     collapsible = false,
-    open = false,
+    open = $bindable(false),
     level = 2,
     id,
     children,
@@ -36,7 +36,7 @@
 </script>
 
 {#if collapsible}
-  <Disclosure title={title ?? ''} {description} {meta} {facts} {open} {level} {flush} {id}>{@render children()}</Disclosure>
+  <Disclosure title={title ?? ''} {description} {meta} {facts} bind:open {level} {flush} {id}>{@render children()}</Disclosure>
 {:else}
   <section class="panel" {id}>
     {#if title || actions}
@@ -59,7 +59,6 @@
     background: var(--panel);
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
-    box-shadow: var(--edge), var(--shadow);
     min-width: 0;
     scroll-margin-top: var(--sticky-offset, var(--space-4));
   }
@@ -69,7 +68,7 @@
     align-items: center;
     flex-wrap: wrap;
     gap: var(--space-4);
-    padding: var(--space-4) var(--space-5);
+    padding: var(--space-3) var(--space-4);
     border-bottom: 1px solid var(--line);
   }
   header > div {
@@ -77,7 +76,7 @@
   }
   /* A card title: one step below the page's section headings (Section.svelte). */
   .title {
-    font-size: var(--text-md);
+    font-size: var(--text);
     letter-spacing: var(--tracking-tight);
   }
   header p {
@@ -91,13 +90,9 @@
     justify-content: flex-end;
   }
   .body {
-    padding: var(--space-5);
+    padding: var(--space-4);
   }
   @media (max-width: 520px) {
-    header,
-    .body {
-      padding: var(--space-4);
-    }
     /* Actions that wrap under the title stay close to it. */
     header {
       gap: var(--space-2) var(--space-4);

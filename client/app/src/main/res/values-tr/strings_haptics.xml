@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">Kumanda</string>
     <string name="audio_haptics_target_both">Her ikisi</string>
     <string name="title_seekbar_audio_haptics_intensity">Sesten titreşim şiddeti</string>
-    <string name="summary_seekbar_audio_haptics_intensity">Titreşim şiddetini %10 ile %200 arasında ölçekler.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">Titreşim şiddetini %10 ile %200 arasında ölçekler.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">Sesten titreşim gürültü eşiği</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">Diyalog ve ortam seslerinin titreşim yapmaması için bu eşiğin altındaki düşük sesleri yok sayar.</string>
     <string name="stream_audio_haptics_menu">Sesten titreşim</string>

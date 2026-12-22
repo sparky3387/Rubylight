@@ -15,14 +15,14 @@ import static org.junit.Assert.assertTrue;
 public class StartRadialWheelStateTest {
 
     @Test
-    public void eightSectorsMapClockwiseFromNorth() {
+    public void eightSectorsMapClockwiseFromNorthMatchingDesktop() {
         assertEquals(StartRadialWheelState.Sector.CONTROL_CENTER.index, StartRadialWheelState.sectorFromVector(0f, -1f));
         assertEquals(StartRadialWheelState.Sector.MOUSE_EMULATION.index, StartRadialWheelState.sectorFromVector(1f, -1f));
         assertEquals(StartRadialWheelState.Sector.KEYBOARD.index, StartRadialWheelState.sectorFromVector(1f, 0f));
         assertEquals(StartRadialWheelState.Sector.HUD_CYCLE.index, StartRadialWheelState.sectorFromVector(1f, 1f));
-        assertEquals(StartRadialWheelState.Sector.WINDOWS_KEY.index, StartRadialWheelState.sectorFromVector(0f, 1f));
-        assertEquals(StartRadialWheelState.Sector.GAME_BAR.index, StartRadialWheelState.sectorFromVector(-1f, 1f));
-        assertEquals(StartRadialWheelState.Sector.MIC_OR_CLIP.index, StartRadialWheelState.sectorFromVector(-1f, 0f));
+        assertEquals(StartRadialWheelState.Sector.SCREENSHOT.index, StartRadialWheelState.sectorFromVector(0f, 1f));
+        assertEquals(StartRadialWheelState.Sector.SAVE_CLIP.index, StartRadialWheelState.sectorFromVector(-1f, 1f));
+        assertEquals(StartRadialWheelState.Sector.MIC_MUTE.index, StartRadialWheelState.sectorFromVector(-1f, 0f));
         assertEquals(StartRadialWheelState.Sector.DISCONNECT.index, StartRadialWheelState.sectorFromVector(-1f, -1f));
     }
 
@@ -111,8 +111,8 @@ public class StartRadialWheelStateTest {
 
         state.onStartDown(true, pad, false);
         assertTrue(state.onHoldExpired(pad));
-        assertTrue(state.updateFromStick(0f, 0.9f)); // South -> Windows key
-        assertEquals(StartRadialWheelState.Sector.WINDOWS_KEY.index, state.selectedSector());
+        assertTrue(state.updateFromStick(0f, 0.9f)); // South -> Screenshot
+        assertEquals(StartRadialWheelState.Sector.SCREENSHOT.index, state.selectedSector());
         assertTrue(state.updateFromStick(0.05f, 0.05f)); // Recenter -> neutral
         assertEquals(StartRadialWheelState.SECTOR_NONE, state.selectedSector());
         assertEquals(StartRadialWheelState.StartUpAction.CANCEL, state.onStartUp(pad));
@@ -131,10 +131,14 @@ public class StartRadialWheelStateTest {
         assertEquals(StartRadialWheelState.Sector.CONTROL_CENTER.index, state.selectedSector());
         assertTrue(state.updateFromDpadKey(false, false, true, false, true));
         assertEquals(StartRadialWheelState.Sector.DISCONNECT.index, state.selectedSector());
-        // Release Up -> W (Mic/Clip, sector 6)
+        // Release Up -> W (Mic Mute, sector 6)
         assertTrue(state.updateFromDpadKey(true, false, false, false, false));
-        assertEquals(StartRadialWheelState.Sector.MIC_OR_CLIP.index, state.selectedSector());
-        // Release Left -> neutral
+        assertEquals(StartRadialWheelState.Sector.MIC_MUTE.index, state.selectedSector());
+        // Add Down -> SW (Save Clip, sector 5)
+        assertTrue(state.updateFromDpadKey(false, true, false, false, true));
+        assertEquals(StartRadialWheelState.Sector.SAVE_CLIP.index, state.selectedSector());
+        // Release Down & Left -> neutral
+        assertTrue(state.updateFromDpadKey(false, true, false, false, false));
         assertTrue(state.updateFromDpadKey(false, false, true, false, false));
         assertEquals(StartRadialWheelState.SECTOR_NONE, state.selectedSector());
     }

@@ -51,7 +51,9 @@ use crate::media::Codec;
 #[cfg(test)]
 use crate::media::Pictures;
 #[cfg(target_os = "linux")]
-use crate::stream::pyrowave_sdk::zero_copy::{self, SdlVulkan, TEXTURE_IMAGE_PROPERTY};
+use crate::stream::pyrowave_sdk::zero_copy::{
+    self, SdlVulkan, TEXTURE_IMAGE_ASPECT_PROPERTY, TEXTURE_IMAGE_PROPERTY,
+};
 #[cfg(test)]
 use crate::stream::pyrowave_sdk::zero_copy::Chain;
 
@@ -73,13 +75,16 @@ pub use device::{
 };
 pub use planes::Planes;
 pub use sample_state::{
-    describe_route, mapped_held, route, sample_switched_on, Eligibility, Route, SampleGpu, Sampled,
-    MAPPED_HELD, SAMPLED_HELD, SAMPLE_ENVIRONMENT,
+    describe_route, mapped_held, route, sample_switched_on, sampled_pass_actions, Eligibility,
+    Route, SampleGpu, Sampled, MAPPED_HELD, SAMPLED_HELD, SAMPLE_ENVIRONMENT,
 };
-pub use vaapi_cuda::{cuda_plan, same_gpu, CudaMap, VaapiMap};
+pub use vaapi_cuda::{cuda_plan, same_gpu, CudaMap, VaapiMap, VaapiMapError};
 // Linux: `stream::vulkan_tests_unix` reads this test counter.
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use vaapi_cuda::mapped_pictures;
+// Linux: `stream::vulkan_tests_unix` copies a mapped import's plane 0 straight to host memory.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) use imports::{diagnostic_find_subsequence, diagnostic_plane0, diagnostic_plane0_straight, diagnostic_tight_at, import_of};
 
 // Re-exports for existing `imports`, `sample`, `tests`, and `sample_tests` submodules (`use super::*`).
 #[cfg(target_os = "linux")]
@@ -103,17 +108,17 @@ use sample_state::{HeldFrame, COPY_WAIT, SLOTS};
 #[cfg(any(target_os = "linux", test))]
 use sample_state::{acquire, can_reuse_cached_import, should_evict_pool, swap_same_frame};
 #[cfg(test)]
-use sample_state::{after_copy, release, Held};
-#[cfg(target_os = "linux")]
-use vaapi_cuda::DRM_FORMAT_MOD_INVALID;
+use sample_state::{
+    after_copy, plane_view_aspects, release, vk_video_family_sampleable, vk_video_sources, Held,
+};
 #[cfg(any(target_os = "linux", test))]
 use vaapi_cuda::{
-    import_interleaved_layer, import_layers, import_memory_type, layer_extent, layer_layout,
-    mapped_frames, ready_for_reuse,
+    import_interleaved_layer, import_layers, import_memory_type, layer_extent, mapped_frames,
+    ready_for_reuse,
 };
 #[cfg(test)]
 use vaapi_cuda::{
-    cuda_uuid, drm_alias, fourcc, interop_frames, layer_format, DISABLE_MULTIPLANE,
+    cuda_uuid, drm_alias, fourcc, interop_frames, layer_format, layer_layout, DISABLE_MULTIPLANE,
     DRM_FORMAT_GR1616, DRM_FORMAT_R16, MAPPED,
 };
 
@@ -177,7 +182,7 @@ pub fn map_switched_on(value: Option<&std::ffi::OsStr>) -> bool {
 /// codec, then one per codec; then the three FFmpeg imports VAAPI's DMA-BUFs with (`VaapiMap`,
 /// hwcontext_vulkan's DRM mapping); then the semaphore export that, with the first of those,
 /// FFmpeg hands its images and semaphores to CUDA with (`CudaMap`).
-const EXTENSIONS: [&CStr; 9] = [
+const EXTENSIONS: [&CStr; 10] = [
     c"VK_KHR_video_queue",
     c"VK_KHR_video_decode_queue",
     c"VK_KHR_video_decode_h264",
@@ -187,12 +192,15 @@ const EXTENSIONS: [&CStr; 9] = [
     c"VK_EXT_external_memory_dma_buf",
     c"VK_EXT_image_drm_format_modifier",
     c"VK_KHR_external_semaphore_fd",
+    c"VK_EXT_queue_family_foreign",
 ];
 const QUEUE_EXTENSIONS: u32 = 0b11;
 const VIDEO_EXTENSIONS: u32 = 0b1_1111;
 const MAP_EXTENSIONS: u32 = 0b111 << 5;
 /// VK_KHR_external_memory_fd and VK_KHR_external_semaphore_fd: hwcontext_vulkan's CUDA transfer.
 const INTEROP_EXTENSIONS: u32 = 1 << 5 | 1 << 8;
+/// Optional VK_EXT_queue_family_foreign for unproven foreign DMA-BUF producers (VA-API -> Vulkan).
+const FOREIGN_QUEUE_EXTENSION: u32 = 1 << 9;
 
 /// A set of `EXTENSIONS`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -241,11 +249,26 @@ impl Extensions {
         }
     }
 
-    /// The video extensions when `video`, the import ones when `map`, and always the CUDA interop
-    /// ones: what the renderer asks for with `NIGHTJAR_VULKAN_VIDEO` and `MAP_ENVIRONMENT` as they
-    /// are.
+    /// The optional foreign-queue extension when supported by the device (`VK_EXT_queue_family_foreign`).
+    pub fn foreign_queue(self) -> Self {
+        Self(self.0 & FOREIGN_QUEUE_EXTENSION)
+    }
+
+    /// Whether the device enabled `VK_EXT_queue_family_foreign` so DMA-BUF imports can use
+    /// `VK_QUEUE_FAMILY_FOREIGN_EXT` for unproven foreign producers.
+    pub fn has_foreign_queue(self) -> bool {
+        self.0 & FOREIGN_QUEUE_EXTENSION != 0
+    }
+
+    /// The video extensions when `video`, the import ones (plus optional foreign-queue) when `map`,
+    /// and always the CUDA interop ones: what the renderer asks for with `NIGHTJAR_VULKAN_VIDEO`
+    /// and `MAP_ENVIRONMENT` as they are.
     pub fn wanted(video: bool, map: bool) -> Self {
-        Self(if video { VIDEO_EXTENSIONS } else { 0 } | if map { MAP_EXTENSIONS } else { 0 } | INTEROP_EXTENSIONS)
+        Self(
+            if video { VIDEO_EXTENSIONS } else { 0 }
+                | if map { MAP_EXTENSIONS | FOREIGN_QUEUE_EXTENSION } else { 0 }
+                | INTEROP_EXTENSIONS,
+        )
     }
 
     pub fn is_empty(self) -> bool {

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
     The simple settings layer (SimpleProfile): what the stream should favour, how much picture quality it may
-    spend, the screen it uses, HDR, console mode and Back to recommended. The choices are mapped onto the
+    spend, the screen it uses, HDR, console mode and Reset stream settings. The choices are mapped onto the
     existing settings by nightjar-policy's simple_profile, so they change the same values the sections below do;
     a value changed there shows here as Custom (settings_custom). "Screen" is a read-only line: the profile
     always streams at this device's own size and refresh rate.
@@ -27,8 +27,10 @@
     <string name="summary_simple_hdr">Enables brighter highlights and richer color on HDR displays. Auto turns HDR on only when your screen, decoder, and PC all support it.</string>
     <string name="title_simple_console">Console mode</string>
     <string name="summary_simple_console">Opens directly into a full-screen game launcher designed for controllers and remotes. Turn off to start on the PC list instead.</string>
-    <string name="simple_back_to_recommended">Back to recommended</string>
-    <string name="summary_simple_back_to_recommended">Resets the three choices above (and the settings they control) back to recommended defaults.</string>
+    <string name="simple_back_to_recommended">Reset stream settings</string>
+    <string name="summary_simple_back_to_recommended">Restore recommended video settings. Console mode stays the same.</string>
+    <string name="simple_reset_title">Reset stream settings?</string>
+    <string name="simple_reset_message">This replaces custom resolution, frame rate, bitrate, codec, HDR, smoothness and picture quality settings. It also clears automatic bitrate choices for individual PCs. Console mode stays the same.</string>
     <string name="simple_profile_failed">The recommended settings could not be read on this device</string>
 
     <string-array name="simple_smoothness_names">

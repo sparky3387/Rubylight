@@ -43,6 +43,5 @@
     <string name="library_import_controls_note">Nightjar düzeni ya da Artemis klavye düzeni ve Özel Tuşlar dosyası</string>
     <string name="library_import_controls_title">%1$s kontrolleri</string>
     <string name="library_import_controls_replace">Bu bilgisayarda bu oyunun ekran kontrolleri değiştirilsin mi?</string>
-    <string name="library_import_controls_saved">Kontroller kaydedildi. Bu oyunun bir sonraki yayınında görünür.</string>
     <string name="library_import_controls_error">Dosya okunamadı.</string>
 </resources>

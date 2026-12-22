@@ -33,6 +33,42 @@ pub(super) struct OutputRange {
     full: bool,
     accepted: bool,
 }
+/// Post-Init pre-analysis state: an Adrenalin preset can turn pre-analysis
+/// back on after the pre-Init property asked for off, adding lookahead
+/// buffering between capture and VCN. Clear the depth while the component
+/// is active, then disable it and check what the driver kept.
+pub(super) struct PreanalysisGuard {
+    was_on: bool,
+}
+impl PreanalysisGuard {
+    pub(super) fn disable_if_unrequested(
+        requested: bool,
+        name: &str,
+        actual: Option<i64>,
+        mut write: impl FnMut(&str, AMFVariantStruct) -> Result<()>,
+    ) -> Self {
+        let was_on = !requested && actual.is_some_and(|value| value != 0);
+        if was_on {
+            for (property, value) in [
+                ("PALookAheadBufferDepth", int(0)),
+                (name, gpu::boolean(false)),
+            ] {
+                if let Err(error) = write(property, value) {
+                    tracing::warn!(
+                        error = %format!("{error:#}"),
+                        property,
+                        "AMF refused a pre-analysis setting after Init"
+                    );
+                }
+            }
+        }
+        Self { was_on }
+    }
+    /// `true` when the driver still reports pre-analysis on after the re-write.
+    pub(super) fn still_on(&self, actual: Option<i64>) -> bool {
+        self.was_on && actual != Some(0)
+    }
+}
 impl OutputRange {
     pub(super) fn configure(
         codec: u8,
@@ -303,6 +339,7 @@ impl Encoder {
             if factory.is_null() {
                 bail!("AMF returned no factory");
             }
+            validate_factory(factory)?;
             let mut context = ptr::null_mut();
             check(((*(*factory).pVtbl).CreateContext.unwrap())(
                 factory,
@@ -311,6 +348,7 @@ impl Encoder {
             let mut component = ptr::null_mut();
             let mut d3d12 = None;
             let result = (|| -> Result<()> {
+                validate_context(context)?;
                 if let Some(compute) = &compute {
                     let interface = gpu::D3d12Context::new(context)?;
                     interface.init(&compute.compute().device)?;
@@ -336,15 +374,28 @@ impl Encoder {
                     &mut component,
                 ))
                 .with_context(|| format!("AMF CreateComponent {name}"))?;
+                validate_component(component, name)?;
                 Ok(())
             })();
             if let Err(e) = result {
                 drop(d3d12);
-                if !component.is_null() {
-                    ((*(*component).pVtbl).Release.unwrap())(component);
+                // Release only when the slot exists: a component that just
+                // failed validation for a missing Release must not panic here.
+                if !component.is_null()
+                    && !(*component).pVtbl.is_null()
+                    && let Some(release) = (*(*component).pVtbl).Release
+                {
+                    release(component);
                 }
-                ((*(*context).pVtbl).Terminate.unwrap())(context);
-                ((*(*context).pVtbl).Release.unwrap())(context);
+                if !context.is_null() && !(*context).pVtbl.is_null() {
+                    let vtable = &*(*context).pVtbl;
+                    if let Some(terminate) = vtable.Terminate {
+                        terminate(context);
+                    }
+                    if let Some(release) = vtable.Release {
+                        release(context);
+                    }
+                }
                 return Err(e);
             }
             let compute = match (d3d12, compute) {
@@ -417,6 +468,7 @@ impl Encoder {
             e.validate_size()?;
             let mut properties = butterpollo_media_policy::encoder_policy::amf(options, config)?;
             properties.extend(intra_refresh::av1_forced_properties(config));
+            let mut refused: Vec<String> = Vec::new();
             for property in properties {
                 if let Err(error) = e.apply(&property) {
                     if property.required {
@@ -424,7 +476,14 @@ impl Encoder {
                             .with_context(|| format!("AMF setting {}", property.name));
                     }
                     tracing::warn!(%error, setting=%property.name, "AMF setting unavailable; retaining driver default. Check the named setting and update the AMD driver if quality or cadence differs");
+                    refused.push(format!("{} ({error:#})", property.name));
                 }
+            }
+            if !refused.is_empty() {
+                e.warnings.set("encoder_settings", &format!(
+                    "AMF could not apply the requested encoder settings ({}); those settings stay at the AMD driver's default, so quality or cadence may differ. Update the AMD driver if this persists.",
+                    refused.join("; ")
+                ));
             }
             e.property(
                 "FrameSize",
@@ -599,19 +658,26 @@ impl Encoder {
             let range = OutputRange::configure(config.codec, config.full_range(), |name, full| {
                 e.property_raw(name, gpu::boolean(full))
             });
-            let requested_ltr = butterpollo_media_policy::encoder_policy::amf_ltr_requested(config);
-            let ltr_count = butterpollo_media_policy::encoder_policy::amf_ltr_frames(config);
+            let requested_ltr =
+                butterpollo_media_policy::encoder_policy::amf_ltr_requested(options, config);
+            let av1_forced_ir = intra_refresh::av1_forced(config);
+            let ltr_count = butterpollo_media_policy::encoder_policy::amf_ltr_frames_for(
+                options,
+                config,
+                av1_forced_ir,
+            );
             if ltr_count < requested_ltr {
                 tracing::info!(
                     requested_ltr,
                     client_max_reference_frames = config.references,
                     effective_ltr_frames = ltr_count,
                     intra_refresh = config.intra_refresh,
+                    av1_forced_intra_refresh = av1_forced_ir,
                     "AMF LTR anchors limited by decoder reference budget or intra refresh"
                 );
             }
             e.configure_ltr(ltr_count);
-            e.request_split_frame();
+            e.request_split_frame(options);
             e.apply_probe_properties(options)?;
             let hevc_request = if allow_hevc_intra_refresh {
                 butterpollo_media_policy::encoder_policy::amf_hevc_intra_refresh(config)
@@ -666,13 +732,38 @@ impl Encoder {
                 )?;
             }
             // Learn only when the initialized driver reports its buffering
-            // requirements. A preset can change these during Init.
+            // requirements. A preset can change these during Init: turn the
+            // pre-analysis lookahead back off when it did, then read what the
+            // driver kept.
             let preanalysis = match config.codec {
                 0 => "EnablePreAnalysis",
                 1 => "HevcEnablePreAnalysis",
                 _ => "Av1EnablePreAnalysis",
             };
-            let lookahead = match e.read(preanalysis) {
+            let requested = butterpollo_media_policy::encoder_policy::amf_preanalysis(
+                options,
+                config.ten_bit(),
+            );
+            let guard = PreanalysisGuard::disable_if_unrequested(
+                requested,
+                preanalysis,
+                e.read(preanalysis),
+                |property, value| e.property_raw(property, value),
+            );
+            let actual = e.read(preanalysis);
+            if requested && actual == Some(0) {
+                tracing::warn!(
+                    setting = preanalysis,
+                    "AMF disabled the requested pre-analysis during Init"
+                );
+            }
+            if guard.still_on(actual) {
+                tracing::warn!(
+                    setting = preanalysis,
+                    "AMF pre-analysis is still on after Init; its lookahead can delay every frame. Update the AMD driver."
+                );
+            }
+            let lookahead = match actual {
                 Some(0) => Some(0),
                 Some(_) => e
                     .read("PALookAheadBufferDepth")

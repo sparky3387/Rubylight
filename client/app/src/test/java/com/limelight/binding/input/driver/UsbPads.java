@@ -47,8 +47,27 @@ public final class UsbPads {
     }
 
     static UsbDevice gameSirAndroid(String name) {
-        return device(name, 0x3537, 1, usbInterface(0, UsbConstants.USB_CLASS_HID, 0, 0,
+        return device(name, 0x3537, 0x0112, usbInterface(0, UsbConstants.USB_CLASS_HID, 0, 0,
                 endpoint(0x81, 64)));
+    }
+
+    static UsbDevice gameSirYellow(String name) {
+        return device(name, 0x3537, 0x10B8,
+                usbInterface(0, UsbConstants.USB_CLASS_HID, 0, 0,
+                        endpoint(0x82, 64), endpoint(0x02, 64)),
+                usbInterface(1, UsbConstants.USB_CLASS_HID, 0, 0,
+                        endpoint(0x84, 64), endpoint(0x04, 64)));
+    }
+
+    @Implements(UsbDevice.class)
+    public static class DeviceIdShadow {
+        @org.robolectric.annotation.RealObject private UsbDevice realDevice;
+
+        @Implementation
+        protected int getDeviceId() {
+            String name = realDevice.getDeviceName();
+            return name != null ? name.hashCode() : 0;
+        }
     }
 
     // An input report from a DualSense at rest.
@@ -59,12 +78,16 @@ public final class UsbPads {
         return report;
     }
 
-    private static UsbEndpoint endpoint(int address, int maxPacketSize) {
-        return ReflectionHelpers.callConstructor(UsbEndpoint.class, from(int.class, address),
-                from(int.class, UsbConstants.USB_ENDPOINT_XFER_INT), from(int.class, maxPacketSize), from(int.class, 1));
+    static UsbEndpoint endpoint(int address, int maxPacketSize) {
+        return endpoint(address, UsbConstants.USB_ENDPOINT_XFER_INT, maxPacketSize);
     }
 
-    private static UsbInterface usbInterface(int id, int usbClass, int subclass, int protocol, UsbEndpoint... endpoints) {
+    static UsbEndpoint endpoint(int address, int type, int maxPacketSize) {
+        return ReflectionHelpers.callConstructor(UsbEndpoint.class, from(int.class, address),
+                from(int.class, type), from(int.class, maxPacketSize), from(int.class, 1));
+    }
+
+    static UsbInterface usbInterface(int id, int usbClass, int subclass, int protocol, UsbEndpoint... endpoints) {
         UsbInterface usbInterface = ReflectionHelpers.callConstructor(UsbInterface.class, from(int.class, id),
                 from(int.class, 0), from(String.class, "pad"), from(int.class, usbClass),
                 from(int.class, subclass), from(int.class, protocol));
@@ -72,7 +95,7 @@ public final class UsbPads {
         return usbInterface;
     }
 
-    private static UsbDevice device(String name, int vendorId, int productId, UsbInterface... interfaces) {
+    static UsbDevice device(String name, int vendorId, int productId, UsbInterface... interfaces) {
         UsbDevice device = Shadow.newInstanceOf(UsbDevice.class);
         ReflectionHelpers.setField(device, "mName", name);
         ReflectionHelpers.setField(device, "mVendorId", vendorId);
@@ -160,6 +183,21 @@ public final class UsbPads {
         if (gate != null) gate.countDown();
     }
 
+    static void holdClaims() {
+        Connection.claimGate = new CountDownLatch(1);
+        Connection.claimHeld.set(false);
+    }
+
+    static void awaitClaimHeld() throws InterruptedException {
+        await(Connection.claimHeld::get);
+    }
+
+    static void releaseClaims() {
+        CountDownLatch gate = Connection.claimGate;
+        Connection.claimGate = null;
+        if (gate != null) gate.countDown();
+    }
+
     // Holds output writes until releaseOutputs(): the next write starts and stays in USB. A call
     // that returns while one is held proves it did not wait for USB, however slowly the test
     // machine runs; one that waits for it hangs for HELD_READ_MS and finds it no longer held.
@@ -194,6 +232,9 @@ public final class UsbPads {
         static final AtomicInteger controlsEnded = new AtomicInteger();
         static final AtomicBoolean controlHeld = new AtomicBoolean();
         static volatile boolean claimSucceeds;
+        // Optional gate to hold claimInterface() while testing detach during start.
+        static volatile CountDownLatch claimGate;
+        static final AtomicBoolean claimHeld = new AtomicBoolean();
         static volatile long inputReadMs;
         // Input reads wait for this gate too, ignoring interrupts, up to HELD_READ_MS.
         static volatile CountDownLatch readGate;
@@ -201,12 +242,18 @@ public final class UsbPads {
         static final AtomicBoolean readHeld = new AtomicBoolean();
         // Output transfers take this long; each is recorded with the thread that sent it.
         static volatile long outputWriteMs;
+        static final int OUTPUT_NORMAL = Integer.MIN_VALUE;
+        static volatile int outputResult = OUTPUT_NORMAL;
         // Output transfers then wait for this gate, ignoring interrupts, up to HELD_READ_MS.
         static volatile CountDownLatch outputGate;
         static final AtomicBoolean outputHeld = new AtomicBoolean();
         static final java.util.List<byte[]> outputs = new java.util.concurrent.CopyOnWriteArrayList<>();
         static final java.util.List<String> outputThreads = new java.util.concurrent.CopyOnWriteArrayList<>();
         static final java.util.List<byte[]> controlOuts = new java.util.concurrent.CopyOnWriteArrayList<>();
+        static final java.util.List<Integer> claimedInterfaceIds = new java.util.concurrent.CopyOnWriteArrayList<>();
+        static final java.util.List<Integer> releasedInterfaceIds = new java.util.concurrent.CopyOnWriteArrayList<>();
+        static volatile int outputsAtRelease = -1;
+        static volatile int outputsAtClose = -1;
         static volatile byte[] inputReport;
         public static final AtomicInteger claims = new AtomicInteger(), releases = new AtomicInteger(), closes = new AtomicInteger();
         static final AtomicBoolean readInProgress = new AtomicBoolean();
@@ -226,13 +273,22 @@ public final class UsbPads {
             CountDownLatch heldOutput = outputGate;
             outputGate = null;
             if (heldOutput != null) heldOutput.countDown();
+            CountDownLatch heldClaim = claimGate;
+            claimGate = null;
+            if (heldClaim != null) heldClaim.countDown();
+            claimHeld.set(false);
             outputHeld.set(false);
             claimSucceeds = true;
             inputReadMs = 4;
             outputWriteMs = 0;
+            outputResult = OUTPUT_NORMAL;
             outputs.clear();
             outputThreads.clear();
             controlOuts.clear();
+            claimedInterfaceIds.clear();
+            releasedInterfaceIds.clear();
+            outputsAtRelease = -1;
+            outputsAtClose = -1;
             inputReport = null;
             claims.set(0);
             releases.set(0);
@@ -256,6 +312,23 @@ public final class UsbPads {
         protected boolean claimInterface(UsbInterface usbInterface, boolean force) {
             if (stale()) return false;
             controlThreads.add(Thread.currentThread().getName());
+            if (usbInterface != null) {
+                claimedInterfaceIds.add(usbInterface.getId());
+            }
+            CountDownLatch gate = claimGate;
+            if (gate != null) {
+                claimHeld.set(true);
+                try {
+                    if (!gate.await(HELD_READ_MS, TimeUnit.MILLISECONDS)) {
+                        return false;
+                    }
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    return false;
+                } finally {
+                    if (!stale()) claimHeld.set(false);
+                }
+            }
             claims.incrementAndGet();
             return claimSucceeds;
         }
@@ -263,6 +336,10 @@ public final class UsbPads {
         @Implementation
         protected boolean releaseInterface(UsbInterface usbInterface) {
             if (stale()) return true;
+            if (usbInterface != null) {
+                releasedInterfaceIds.add(usbInterface.getId());
+            }
+            outputsAtRelease = outputs.size();
             releases.incrementAndGet();
             return true;
         }
@@ -301,6 +378,7 @@ public final class UsbPads {
             if (out) {
                 outputs.add(java.util.Arrays.copyOfRange(buffer, offset, offset + length));
                 outputThreads.add(Thread.currentThread().getName());
+                if (outputResult != OUTPUT_NORMAL) return outputResult;
                 if (outputWriteMs == 0 && outputGate == null) return length;
             } else {
                 readsStarted.incrementAndGet();
@@ -352,6 +430,7 @@ public final class UsbPads {
         protected void close() {
             closed = true;
             if (stale()) return;
+            outputsAtClose = outputs.size();
             if (readInProgress.get()) closedDuringRead = true;
             closes.incrementAndGet();
         }

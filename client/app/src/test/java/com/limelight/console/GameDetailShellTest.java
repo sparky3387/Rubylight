@@ -97,6 +97,13 @@ public class GameDetailShellTest {
             assertSame(studioCard, page.findViewById(R.id.detail_profile).getParent());
             assertSame(studioCard, page.findViewById(R.id.detail_quit_on_leave).getParent());
             assertSame(studioCard, page.findViewById(R.id.detail_controller).getParent());
+            for (int id : new int[]{R.id.detail_profile, R.id.detail_stream_options}) {
+                View loading = page.findViewById(id);
+                assertFalse(loading.isShown());
+                assertFalse(loading.isEnabled());
+                assertFalse(loading.performClick());
+            }
+            assertNull(shadowOf(page).getNextStartedActivity());
         } finally {
             controller.pause().stop().destroy();
         }
@@ -406,15 +413,52 @@ public class GameDetailShellTest {
             android.view.accessibility.AccessibilityNodeInfo info = row.createAccessibilityNodeInfo();
             assertEquals(android.widget.Switch.class.getName(), String.valueOf(info.getClassName()));
             assertTrue(info.isCheckable());
+            assertEquals(page.getString(R.string.settings_joined, page.getString(R.string.library_quit_on_leave),
+                    note.getText()), info.getContentDescription().toString());
 
             row.performClick();
             assertTrue(toggle.isChecked());
             assertTrue(com.limelight.preferences.AppQuitOnLeave.isEnabled(page, "tower", model.source.appUuid, 11));
             assertEquals(page.getString(R.string.library_quit_on_leave_on), note.getText().toString());
             assertTrue(row.createAccessibilityNodeInfo().isChecked());
+            assertEquals(page.getString(R.string.settings_joined, page.getString(R.string.library_quit_on_leave),
+                    note.getText()), row.createAccessibilityNodeInfo().getContentDescription().toString());
+            assertFalse(info.getContentDescription().toString().contains(note.getText()));
 
             row.performClick();
             assertFalse(com.limelight.preferences.AppQuitOnLeave.isEnabled(page, "tower", model.source.appUuid, 11));
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void settingsOpensThisGamesOverridesEvenWithoutASharedProfile() throws Exception {
+        GameDetailModel model = portal(",\"installed\":true");
+        ActivityController<Detail> controller = detail();
+        try {
+            Detail page = loaded(controller);
+            page.render(model, tower());
+            assertEquals(View.GONE, page.findViewById(R.id.detail_profile_choose).getVisibility());
+            assertEquals(page.getString(R.string.game_uses_defaults),
+                    ((android.widget.TextView) page.findViewById(R.id.detail_profile_layers)).getText().toString());
+            for (int id : new int[]{R.id.detail_profile, R.id.detail_stream_options}) {
+                View row = page.findViewById(id);
+                assertTrue(row.isShown() && row.isFocusable());
+                assertTrue(row.getContentDescription().toString().contains(page.getString(R.string.game_settings_action)));
+                assertTrue(row.performClick());
+                Intent next = shadowOf(page).getNextStartedActivity();
+                assertEquals(com.limelight.preferences.HostStreamSettings.class.getName(), next.getComponent().getClassName());
+                assertEquals("GAME", next.getStringExtra("mode"));
+                assertEquals("tower", next.getStringExtra("host_uuid"));
+                assertEquals(model.appId, next.getIntExtra("app_id", -1));
+                assertEquals(model.source.appUuid, next.getStringExtra("app_uuid"));
+                assertEquals(model.title, next.getStringExtra("app_name"));
+                assertNull(shadowOf(page).getNextStartedActivity());
+            }
+            View controls = page.findViewById(R.id.detail_controller);
+            assertEquals(android.widget.Button.class.getName(), controls.createAccessibilityNodeInfo().getClassName());
+            assertTrue(controls.getContentDescription().toString().contains(page.getString(R.string.controller_editor_summary)));
         } finally {
             controller.pause().stop().destroy();
         }
@@ -443,16 +487,18 @@ public class GameDetailShellTest {
                     View.MeasureSpec.makeMeasureSpec(4000, View.MeasureSpec.EXACTLY));
             page.getWindow().getDecorView().layout(0, 0, 1080, 4000);
             assertEquals(View.NO_ID, favourite.getNextFocusRightId());
-            // With no profile to choose the stream settings are not a stop: the next one down is the quit-on-leave row.
-            assertSame(row, favourite.focusSearch(View.FOCUS_DOWN));
+            View settings = page.findViewById(R.id.detail_profile);
+            assertSame(settings, favourite.focusSearch(View.FOCUS_DOWN));
+            assertSame(row, settings.focusSearch(View.FOCUS_DOWN));
 
             end.setVisibility(View.VISIBLE);
             page.getWindow().getDecorView().measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
                     View.MeasureSpec.makeMeasureSpec(4000, View.MeasureSpec.EXACTLY));
             page.getWindow().getDecorView().layout(0, 0, 1080, 4000);
             assertSame(end, favourite.focusSearch(View.FOCUS_RIGHT));
-            assertSame(row, favourite.focusSearch(View.FOCUS_DOWN));
-            assertSame(row, end.focusSearch(View.FOCUS_DOWN));
+            assertSame(settings, favourite.focusSearch(View.FOCUS_DOWN));
+            assertSame(settings, end.focusSearch(View.FOCUS_DOWN));
+            assertSame(row, settings.focusSearch(View.FOCUS_DOWN));
         } finally {
             controller.pause().stop().destroy();
         }

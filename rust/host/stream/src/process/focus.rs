@@ -102,6 +102,11 @@ impl RunningApp {
             }
             ForegroundVerdict::Retry => return,
         };
+        if self.foreign.len() >= 8 {
+            // Reclaim slots held by exited splash/launcher PIDs before enforcing the cap.
+            self.foreign
+                .retain(|&p, s| butterpollo_win_io::process::creation_time(p) == *s);
+        }
         if self.foreign.len() >= 8 || self.foreign.contains_key(&pid) {
             return;
         }

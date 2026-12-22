@@ -72,7 +72,7 @@ pub enum RepairRun {
 impl RepairRun {
     /// A person waits for the result: a refusal is an error, and a host that
     /// hides its counts (a LAN bind_address) does not stop the repair.
-    fn by_hand(self) -> bool {
+    pub(super) fn by_hand(self) -> bool {
         self != Self::Service
     }
 }
@@ -195,17 +195,30 @@ pub(super) fn write_record(path: &Path, record: &Value) -> std::io::Result<()> {
 pub struct DriverRepair {
     /// Windows must restart to finish.
     pub restart: bool,
-    /// The drivers set up again.
+    /// The drivers set up again: only steps that actually executed count.
     pub repaired: Vec<Driver>,
+    /// Drivers skipped without executing, because Windows cannot install
+    /// them (the virtual display driver below IddCx 1.10). Reported as a
+    /// skip, never counted as repaired.
+    pub skipped: Vec<Driver>,
 }
 impl DriverRepair {
     /// What a person who asked is told.
     pub fn text(&self) -> String {
-        let mut text = match self.repaired.as_slice() {
-            [] => "No driver was set up again: a driver left out at install stays out.".to_owned(),
-            [driver] => format!("The {} driver was set up again.", driver.name()),
+        let mut text = match (self.repaired.as_slice(), self.skipped.is_empty()) {
+            ([], false) => "No driver was set up again.".to_owned(),
+            ([], true) => {
+                "No driver was set up again: a driver left out at install stays out.".to_owned()
+            }
+            ([driver], _) => format!("The {} driver was set up again.", driver.name()),
             _ => "The virtual display and gamepad drivers were set up again.".to_owned(),
         };
+        for driver in &self.skipped {
+            text.push_str(&format!(
+                " The {} driver was skipped: Windows does not support it, so streams use a physical display.",
+                driver.name()
+            ));
+        }
         if self.restart {
             text.push_str(" Windows must restart to finish.");
         }
@@ -357,6 +370,8 @@ pub(super) fn run_repair_steps(
     let mut failed = Vec::new();
     let mut restart = false;
     let mut recorded_any = false;
+    let mut repaired = Vec::new();
+    let mut skipped = Vec::new();
     // A repair never installs an optional USB/IP driver.
     for driver in due {
         let before = notes.len();
@@ -364,9 +379,17 @@ pub(super) fn run_repair_steps(
         if outcome.executed {
             record = record_attempt(record, *driver, version, now);
             recorded_any = true;
+            repaired.push(*driver);
+        }
+        if outcome.unsupported {
+            // Skipped without executing (Windows below IddCx 1.10 for the
+            // display driver): the step's note already says why, and a
+            // skip is not a failure to retry within the day either.
+            skipped.push(*driver);
+        } else {
+            failed.extend_from_slice(step_notes(&notes, before, outcome.own_notes));
         }
         restart |= outcome.restart;
-        failed.extend_from_slice(step_notes(&notes, before, outcome.own_notes));
     }
     if recorded_any {
         write_record(path, &record)?;
@@ -379,7 +402,8 @@ pub(super) fn run_repair_steps(
     }
     Ok(DriverRepair {
         restart,
-        repaired: due.to_vec(),
+        repaired,
+        skipped,
     })
 }
 /// Another setup holds the driver lock. It restarts the service when done and

@@ -36,19 +36,17 @@ public class AppViewLifecycleTest {
         }
     }
 
-    /** The TV's safe-area padding is on the content view; it must not clip the backdrop that reaches past it. */
+    /** A selected game cannot tint the PC page or leave an old image behind a search. */
     @Test
     @Config(qualifiers = "television")
-    public void theTvBackdropIsNotClippedToTheSafeAreaPadding() {
+    public void theTvLibraryKeepsItsOpaqueCanvas() {
         Intent intent = new Intent(RuntimeEnvironment.getApplication(), Library.class)
                 .putExtra(AppView.UUID_EXTRA, "test-host").putExtra(AppView.NAME_EXTRA, "PC");
-        ActivityController<Library> controller = Robolectric.buildActivity(Library.class, intent).setup();
-        try {
+        try (ActivityController<Library> controller = Robolectric.buildActivity(Library.class, intent).setup()) {
             Library screen = controller.get();
-            assertNotNull(screen.findViewById(R.id.library_backdrop));
-            assertFalse(((android.view.ViewGroup) screen.findViewById(android.R.id.content)).getClipChildren());
-        } finally {
-            controller.pause().stop().destroy();
+            assertEquals(com.limelight.ui.AppTheme.tvCanvas(screen),
+                    ((android.graphics.drawable.ColorDrawable) screen.getWindow().getDecorView().getBackground()).getColor());
+            assertNull(ReflectionHelpers.getField(ReflectionHelpers.getField(screen.viewChrome, "ambience"), "backdrop"));
         }
     }
 
@@ -206,7 +204,7 @@ public class AppViewLifecycleTest {
         }
     }
 
-    @Test public void offlineHostKeepsCachedLibraryOpenAndOffersRetry() {
+    @Test public void offlineHostWithoutSavedAppsDoesNotPromiseASavedLibrary() {
         Intent intent = new Intent(RuntimeEnvironment.getApplication(), Library.class)
                 .putExtra(AppView.UUID_EXTRA, "offline-host").putExtra(AppView.NAME_EXTRA, "PC");
         ActivityController<Library> controller = Robolectric.buildActivity(Library.class, intent).setup();
@@ -233,7 +231,7 @@ public class AppViewLifecycleTest {
             assertFalse(screen.isFinishing());
             assertEquals(View.GONE, screen.findViewById(R.id.library_loading).getVisibility());
             assertEquals(View.VISIBLE, screen.findViewById(R.id.library_retry).getVisibility());
-            assertEquals(screen.getString(R.string.library_offline),
+            assertEquals(screen.getString(R.string.console_pc_off_title),
                     ((TextView) screen.findViewById(R.id.app_list_status)).getText().toString());
         } finally {
             controller.pause().stop().destroy();
@@ -273,8 +271,9 @@ public class AppViewLifecycleTest {
             assertEquals(screen.getString(R.string.library_offline),
                     ((TextView) screen.findViewById(R.id.app_list_status_banner)).getText().toString());
             // It stands in the chrome, which the grid is placed under, not over the games.
-            assertSame(screen.findViewById(R.id.library_chrome),
-                    screen.findViewById(R.id.library_status_banner).getParent());
+            View header = screen.findViewById(R.id.library_games_header);
+            assertSame(screen.findViewById(R.id.library_chrome), header.getParent());
+            assertSame(header, screen.findViewById(R.id.library_status_banner).getParent());
             // Laid out, the line ends above where the grid's container starts.
             android.view.ViewGroup container = screen.findViewById(R.id.appFragmentContainer);
             View grid = new View(screen);
@@ -289,25 +288,28 @@ public class AppViewLifecycleTest {
                 Shadows.shadowOf(Looper.getMainLooper()).idle();
             }
             View banner = screen.findViewById(R.id.library_status_banner);
-            assertTrue("the line ends above the grid: " + banner.getBottom() + " against " + container.getTop(),
-                    banner.getBottom() <= container.getTop());
+            int[] bannerAt = new int[2];
+            int[] gridAt = new int[2];
+            banner.getLocationInWindow(bannerAt);
+            container.getLocationInWindow(gridAt);
+            assertTrue("the line ends above the grid", bannerAt[1] + banner.getHeight() <= gridAt[1]);
         } finally {
             controller.pause().stop().destroy();
         }
     }
 
-    /** A phone keeps the centred panel it had, over its grid: only a TV takes the line. */
+    /** A phone keeps saved games selectable too. The full panel must not sit over the grid. */
     @Test
-    public void aPhoneStillShowsTheOfflinePanelOverItsGrid() {
+    public void aPhoneKeepsTheOfflineNoticeAboveItsGrid() {
         Intent intent = new Intent(RuntimeEnvironment.getApplication(), Library.class)
                 .putExtra(AppView.UUID_EXTRA, "offline-host").putExtra(AppView.NAME_EXTRA, "PC");
         ActivityController<Library> controller = Robolectric.buildActivity(Library.class, intent).setup();
         try {
             Library screen = controller.get();
             savedLibraryOffline(screen, 4);
-            assertEquals(View.GONE, screen.findViewById(R.id.library_status_banner).getVisibility());
-            assertEquals(View.VISIBLE, screen.findViewById(R.id.library_status_panel).getVisibility());
-            assertEquals(View.VISIBLE, screen.findViewById(R.id.library_retry).getVisibility());
+            assertEquals(View.VISIBLE, screen.findViewById(R.id.library_status_banner).getVisibility());
+            assertEquals(View.GONE, screen.findViewById(R.id.library_status_panel).getVisibility());
+            assertEquals(View.VISIBLE, screen.findViewById(R.id.library_retry_banner).getVisibility());
         } finally {
             controller.pause().stop().destroy();
         }
@@ -358,7 +360,7 @@ public class AppViewLifecycleTest {
             ReflectionHelpers.callInstanceMethod(screen, "startComputerUpdates");
             listener[0].notifyComputerUpdated(computer);
             TextView status = screen.findViewById(R.id.app_list_status);
-            assertEquals(screen.getString(R.string.library_offline), status.getText().toString());
+            assertEquals(screen.getString(R.string.console_pc_off_title), status.getText().toString());
 
             // The serverinfo poll succeeds; the cached app list is unchanged, so no app list update follows.
             computer.state = ComputerDetails.State.ONLINE;
@@ -400,6 +402,11 @@ public class AppViewLifecycleTest {
 
     /** A library whose host runs Racing Game, fed through the same polling path as a real host. */
     static android.widget.GridView libraryWithRunningGame(Library screen, String hostFixture) {
+        return libraryWithRunningGame(screen, hostFixture, 2);
+    }
+
+    /** A library whose host runs the game with id {@code runningGameId} (0 for none), as above. */
+    static android.widget.GridView libraryWithRunningGame(Library screen, String hostFixture, int runningGameId) {
         ComputerDetails computer = new ComputerDetails();
         computer.uuid = "running-host";
         computer.name = "PC";
@@ -408,7 +415,7 @@ public class AppViewLifecycleTest {
         // A closed local port: artwork requests fail at once instead of reaching a network.
         computer.activeAddress = new ComputerDetails.AddressTuple("127.0.0.1", 1);
         computer.caps = com.limelight.nvstream.http.TestHosts.fixture(hostFixture);
-        computer.runningGameId = 2;
+        computer.runningGameId = runningGameId;
         computer.rawAppList = LIBRARY;
         ReflectionHelpers.setField(screen, "computer", computer);
         ReflectionHelpers.setField(screen, "appGridAdapter",
@@ -430,11 +437,9 @@ public class AppViewLifecycleTest {
         ReflectionHelpers.callInstanceMethod(screen, "startComputerUpdates");
         listener[0].notifyComputerUpdated(computer);
         org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
-        android.widget.FrameLayout container = screen.findViewById(R.id.appFragmentContainer);
-        screen.getLayoutInflater().inflate(R.layout.app_grid_view, container);
-        android.widget.GridView grid = screen.findViewById(R.id.fragmentView);
-        screen.receiveAbsListView(grid);
-        return grid;
+        screen.getFragmentManager().beginTransaction()
+                .replace(R.id.appFragmentContainer, new com.limelight.ui.AdapterFragment()).commitNow();
+        return screen.findViewById(R.id.fragmentView);
     }
 
     static int position(android.widget.GridView grid, String name) {
@@ -605,17 +610,18 @@ public class AppViewLifecycleTest {
                 @Override public void stopPolling() { }
                 @Override public ComputerManagerService.ApplistPoller createAppListPoller(ComputerDetails details) {
                     return manager.new ApplistPoller(details) {
-                        @Override public void start() { }
+                        @Override public void start() { polls[0]++; }
                         @Override public void stop() { }
                         @Override public void pollNow() { polls[0]++; }
                     };
                 }
             });
             ReflectionHelpers.callInstanceMethod(screen, "startComputerUpdates");
+            assertEquals("initial request", 1, polls[0]);
 
             // Unchanged app list response clears loadingApps.
             ReflectionHelpers.callInstanceMethod(screen, "refreshLibrary");
-            assertEquals(1, polls[0]);
+            assertEquals(2, polls[0]);
             assertTrue(screen.loadingApps);
             listener[0].notifyComputerUpdated(computer);
             idle();
@@ -623,7 +629,7 @@ public class AppViewLifecycleTest {
 
             // Failed app list update clears loadingApps and shows error.
             ReflectionHelpers.callInstanceMethod(screen, "refreshLibrary");
-            assertEquals(2, polls[0]);
+            assertEquals(3, polls[0]);
             assertTrue(screen.loadingApps);
             listener[0].notifyAppListUpdated(computer, false);
             idle();

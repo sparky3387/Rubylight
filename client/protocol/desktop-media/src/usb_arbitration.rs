@@ -412,17 +412,90 @@ pub fn busid_of_path(path: &str) -> Option<String> {
     };
 
     use rusb::UsbContext;
-    let context = rusb::Context::new().ok()?;
-    let devices = context.devices().ok()?;
-    let mut matches = devices.iter().filter(|d| {
-        d.device_descriptor().is_ok_and(|desc| (desc.vendor_id(), desc.product_id()) == (vid, pid))
-            && d.port_numbers().is_ok_and(|p| p == ports)
+    const BUS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+    const BUS_MISS_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
+    struct CachedBusDevice {
+        vid: u16,
+        pid: u16,
+        ports: Vec<u8>,
+        bus: u8,
+    }
+    struct WindowsBusCache {
+        context: Option<rusb::Context>,
+        snapshot: Option<(std::time::Instant, Vec<CachedBusDevice>)>,
+        last_error: Option<std::time::Instant>,
+    }
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<WindowsBusCache>> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new(WindowsBusCache {
+            context: None,
+            snapshot: None,
+            last_error: None,
+        })
     });
-    let first = matches.next()?;
-    if matches.next().is_some() {
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    let now = std::time::Instant::now();
+    let match_in = |list: &[CachedBusDevice]| -> Option<u8> {
+        let mut matches = list
+            .iter()
+            .filter(|d| (d.vid, d.pid) == (vid, pid) && d.ports == ports);
+        let first = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some(first.bus)
+    };
+    if let Some((captured, list)) = guard.snapshot.as_ref()
+        && now.saturating_duration_since(*captured) < BUS_CACHE_TTL
+        && let Some(bus) = match_in(list)
+    {
+        return Some(crate::usb::busid(bus, &ports));
+    }
+    if guard
+        .snapshot
+        .as_ref()
+        .is_some_and(|(captured, _)| now.saturating_duration_since(*captured) < BUS_MISS_RETRY)
+        || guard
+            .last_error
+            .is_some_and(|t| now.saturating_duration_since(t) < BUS_CACHE_TTL)
+    {
         return None;
     }
-    Some(crate::usb::busid(first.bus_number(), &ports))
+    if guard.context.is_none() {
+        match rusb::Context::new() {
+            Ok(ctx) => guard.context = Some(ctx),
+            Err(_) => {
+                guard.last_error = Some(now);
+                return None;
+            }
+        }
+    }
+    let devices = match guard.context.as_ref().and_then(|ctx| ctx.devices().ok()) {
+        Some(devices) => devices,
+        None => {
+            guard.context = None;
+            guard.last_error = Some(now);
+            return None;
+        }
+    };
+    guard.last_error = None;
+    let list: Vec<CachedBusDevice> = devices
+        .iter()
+        .filter_map(|d| {
+            let desc = d.device_descriptor().ok()?;
+            let dev_ports = d.port_numbers().ok()?;
+            Some(CachedBusDevice {
+                vid: desc.vendor_id(),
+                pid: desc.product_id(),
+                ports: dev_ports,
+                bus: d.bus_number(),
+            })
+        })
+        .collect();
+    let bus = match_in(&list);
+    guard.snapshot = Some((now, list));
+    bus.map(|b| crate::usb::busid(b, &ports))
 }
 
 /// Other desktops don't tell which port a gamepad is on: [`paused`] goes by vendor and product.

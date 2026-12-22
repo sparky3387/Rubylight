@@ -114,12 +114,20 @@ impl Pipe {
         }
     }
     pub fn connected(&self, expected_pid: u32) -> Result<bool> {
+        Ok(self
+            .accept_checked(|pid| Ok(pid == expected_pid))?
+            .is_some())
+    }
+
+    /// Accept a local peer launched by an external supervisor. The caller must
+    /// verify the OS-supplied PID before reading any peer-provided data.
+    pub fn accept_checked(&self, verify: impl FnOnce(u32) -> Result<bool>) -> Result<Option<u32>> {
         // SAFETY: `self.0` is the owned pipe handle, open while `self` lives, and `actual` is a
         // live local.
         unsafe {
             if let Err(error) = ConnectNamedPipe(raw(&self.0), None) {
                 if error.code() == HRESULT::from_win32(ERROR_PIPE_LISTENING.0) {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 if error.code() != HRESULT::from_win32(ERROR_PIPE_CONNECTED.0) {
                     return Err(error.into());
@@ -128,10 +136,10 @@ impl Pipe {
             let mut actual = 0;
             GetNamedPipeClientProcessId(raw(&self.0), &mut actual)?;
             ensure!(
-                actual == expected_pid && expected_pid != 0,
+                actual != 0 && verify(actual)?,
                 "helper pipe client identity mismatch"
             );
-            Ok(true)
+            Ok(Some(actual))
         }
     }
     pub fn send(&self, message: &impl Serialize) -> Result<()> {
@@ -178,6 +186,9 @@ impl Pipe {
         }
     }
 }
+
+mod workstation;
+pub use workstation::WorkstationMedia;
 
 #[cfg(test)]
 mod tests;

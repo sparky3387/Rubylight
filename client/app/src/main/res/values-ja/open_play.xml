@@ -6,7 +6,6 @@
     <string name="open_play_menu_stop">Nightjarの起動時に開かない</string>
     <string name="open_play_countdown">%1$sで%2$d秒後に開始</string>
     <string name="open_play_skipped">%1$sは前回開始できなかったため、Nightjarを通常どおり開きました。</string>
-    <string name="open_play_chosen">Nightjarの起動時に%1$sを開きます</string>
     <string name="open_play_continue">%1$sを続ける</string>
     <string name="open_play_not_listed">%1$s にこのゲームはもうありません</string>
     <string name="open_play_no_list">%1$s からゲーム一覧を受け取れませんでした</string>

@@ -155,35 +155,15 @@ impl DisplayTiming {
     pub fn range_hz(&self) -> (f64, f64) {
         (1.0 / self.maximum_refresh_interval, 1.0 / self.minimum_refresh_interval)
     }
-
-    /// Quantizes `desired_secs` onto the ProMotion update grid anchored at `anchor_secs` when the
-    /// display reports a discrete `display_update_granularity` (e.g. 1/240 s on Apple Silicon
-    /// ProMotion panels). Continuous Adaptive-Sync (`granularity == 0`) keeps `desired_secs` as-is.
-    pub fn snap_present_time(&self, desired_secs: f64, anchor_secs: Option<f64>) -> f64 {
-        if !self.valid() || !desired_secs.is_finite() {
-            return desired_secs;
-        }
-        let step = if self.display_update_granularity > 0.0 {
-            self.display_update_granularity
-        } else if !self.variable_refresh() {
-            self.minimum_refresh_interval
-        } else {
-            return desired_secs;
-        };
-        let Some(anchor) = anchor_secs.filter(|a| a.is_finite()) else {
-            return desired_secs;
-        };
-        let steps = ((desired_secs - anchor) / step).ceil();
-        anchor + steps * step
-    }
 }
 
 /// One `CADisplayLink` vblank latch sample in `CACurrentMediaTime()` seconds, bridged to
-/// `stream::phase::Phase` so macOS feeds vblank phase lock reports (#116).
+/// `stream::phase::Phase` for macOS and iOS phase lock reports (#116).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct DisplayLatch {
     pub timestamp_secs: f64,
     pub target_timestamp_secs: f64,
+    /// Interval at the display's maximum rate. ProMotion may currently run slower.
     pub duration_secs: f64,
 }
 
@@ -214,7 +194,24 @@ impl DisplayLatch {
             return None;
         }
         let latch_us = now_session_us as i64 - (age_secs * 1_000_000.0).round() as i64;
-        let period_ns = (self.duration_secs * 1_000_000_000.0).round() as i64;
+        // CADisplayLink's target and last display time give the current interval.
+        // SlackWindow starts over on a one-nanosecond change, so keep the precise
+        // nominal multiple when only timestamp rounding separates the two.
+        let actual = if self.target_timestamp_secs == self.timestamp_secs {
+            self.duration_secs
+        } else {
+            self.target_timestamp_secs - self.timestamp_secs
+        };
+        if actual <= 0.001 || actual > 0.1 {
+            return None;
+        }
+        let multiple = (actual / self.duration_secs).round() * self.duration_secs;
+        let period_ns = if (actual - multiple).abs() <= 1e-6 {
+            (multiple * 1e9).round() as i64
+        } else {
+            // Fractional rates (e.g. 80 Hz on a 120 Hz panel).
+            (actual * 1e6).round() as i64 * 1000
+        };
         Some((latch_us, period_ns))
     }
 }

@@ -42,6 +42,11 @@ public final class EchoCanceller {
         return ok;
     }
 
+    /** Fast lock-free check for whether speaker echo cancellation currently needs audio reference frames. */
+    public static boolean isActive() {
+        return active.get() != null;
+    }
+
     /** Opens a canceller and makes it the one the renderer feeds; null when the library is missing. */
     public static EchoCanceller open() {
         if (!isAvailable()) return null;

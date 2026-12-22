@@ -6,6 +6,7 @@ use std::{
     io::{BufWriter, Write},
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::*,
@@ -174,18 +175,40 @@ impl Input {
     }
 }
 
+/// Remaining milliseconds before `deadline`, returning `None` once `now >= deadline`.
+fn remaining_wait_ms(now: Instant, deadline: Instant) -> Option<u32> {
+    let remaining = deadline.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    let ms = remaining
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u128::from(u32::MAX - 1)) as u32;
+    Some(ms)
+}
+
 /// Waits for `handle` while handling messages as they arrive, so raw input is timestamped
 /// when it comes rather than once a frame. False on a timeout.
 pub(crate) fn wait_pumping(handle: HANDLE, timeout_ms: u32, input: &mut Input) -> Result<bool> {
+    use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+
+    let deadline = (timeout_ms != INFINITE)
+        .then(|| Instant::now() + Duration::from_millis(u64::from(timeout_ms)));
     loop {
+        let wait_ms = match deadline {
+            Some(deadline) => match remaining_wait_ms(Instant::now(), deadline) {
+                Some(ms) => ms,
+                None => {
+                    // SAFETY: `handle` is a live waitable object owned by the caller; zero-timeout check.
+                    return Ok(unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0);
+                }
+            },
+            None => INFINITE,
+        };
         // SAFETY: the handle is a live waitable object the caller owns.
         let result = unsafe {
-            MsgWaitForMultipleObjectsEx(
-                Some(&[handle]),
-                timeout_ms,
-                QS_ALLINPUT,
-                MWMO_INPUTAVAILABLE,
-            )
+            MsgWaitForMultipleObjectsEx(Some(&[handle]), wait_ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE)
         };
         if result == WAIT_OBJECT_0 {
             return Ok(true);
@@ -226,4 +249,70 @@ pub(crate) fn write_csv(
     rows(&mut out)?;
     out.flush()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remaining_wait_ms_bounds_deadline_without_resetting_on_messages() {
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(50);
+        assert_eq!(remaining_wait_ms(start, deadline), Some(50));
+        assert_eq!(
+            remaining_wait_ms(
+                start + Duration::from_millis(49) + Duration::from_micros(200),
+                deadline
+            ),
+            Some(1)
+        );
+        assert_eq!(remaining_wait_ms(deadline, deadline), None);
+        assert_eq!(
+            remaining_wait_ms(deadline + Duration::from_millis(10), deadline),
+            None
+        );
+    }
+
+    #[test]
+    fn wait_pumping_returns_false_at_deadline_despite_continuous_messages() {
+        use std::sync::Arc;
+        use windows::Win32::System::Threading::{CreateEventW, GetCurrentThreadId};
+
+        // SAFETY: test owns the auto-reset event wrapped in `Handle` and posts only to itself.
+        let event = Handle(unsafe { CreateEventW(None, false, false, None) }.unwrap());
+        let mut message = MSG::default();
+        // SAFETY: initialize this thread's message queue before posting WM_APP wakes.
+        unsafe {
+            let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
+        }
+        // SAFETY: plain query returning the calling OS thread id.
+        let tid = unsafe { GetCurrentThreadId() };
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_sender = Arc::clone(&stop);
+        let spammer = std::thread::spawn(move || {
+            while !stop_sender.load(Ordering::Relaxed) {
+                // SAFETY: `tid` is alive until `spammer` is joined below.
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_APP, WPARAM(0), LPARAM(0));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let mut input = Input {
+            frequency: 1_000_000,
+            mouse: MouseHistory::default(),
+            injected: 0,
+            device: 0,
+            absolute_ignored: 0,
+            errors: 0,
+            escape: false,
+        };
+        let started = Instant::now();
+        let signaled = wait_pumping(event.0, 40, &mut input).unwrap();
+        stop.store(true, Ordering::Relaxed);
+        spammer.join().unwrap();
+        assert!(!signaled);
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
 }

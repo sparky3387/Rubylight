@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">本设备无法打开它</string>
     <string name="usb_forwarding_code_invalid">无法发送它的名称或地址</string>
     <string name="usb_forwarding_code_host">无法连接到电脑</string>
+    <string name="usb_forwarding_hidden_button">已隐藏的设备</string>
+    <string name="usb_forwarding_hidden_title">从 USB 转发中隐藏</string>
+    <string name="usb_forwarding_all_hidden">所有已插入的 USB 设备均已隐藏。打开“已隐藏的设备”可重新显示。</string>
 </resources>

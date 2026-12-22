@@ -7,6 +7,10 @@ import android.system.ErrnoException;
 import android.system.Os;
 import android.system.OsConstants;
 
+/**
+ * Debug-only activity that triggers a synthetic Java exception or native {@code SIGABRT} crash
+ * on launch to verify crash capture and log redaction.
+ */
 public class CrashTestActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {

@@ -11,6 +11,10 @@ import android.view.ViewGroup;
 import com.limelight.R;
 import com.limelight.preferences.PreferenceConfiguration;
 
+/**
+ * Reusable {@link Fragment} inflating an {@link AdaptiveGridView}, configuring its column
+ * policy, and handing it to {@link AdapterFragmentCallbacks}.
+ */
 public class AdapterFragment extends Fragment {
     private AdapterFragmentCallbacks callbacks;
 

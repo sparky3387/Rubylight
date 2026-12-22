@@ -410,3 +410,83 @@ fn detach_waits_for_serving_device_close_before_returning() {
         "detach must wait for the serving thread to finish closing the device"
     );
 }
+
+#[test]
+fn on_message_detach_runs_blocking_cleanup_off_caller_and_end_waits_for_it() {
+    struct SlowTunnel {
+        inner: Arc<dyn Tunnel>,
+        close_delay: Duration,
+        closed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Tunnel for SlowTunnel {
+        fn read(&self, bytes: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(bytes)
+        }
+        fn write_all(&self, bytes: &[u8]) -> std::io::Result<()> {
+            self.inner.write_all(bytes)
+        }
+        fn close(&self) {
+            std::thread::sleep(self.close_delay);
+            self.closed.store(true, std::sync::atomic::Ordering::Release);
+            self.inner.close();
+        }
+    }
+
+    let (to_test, drivers): (Sender<Driver>, _) = mpsc::channel();
+    let to_test = Mutex::new(to_test);
+    let tunnel_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let tunnel_closed_open = Arc::clone(&tunnel_closed);
+    let delay = Duration::from_millis(250);
+    let forwarder = Forwarder::new(
+        |_| Ok(()),
+        move |_| {
+            let (tunnel, driver) = pipe();
+            to_test.lock().unwrap().send(driver).unwrap();
+            Ok(Arc::new(SlowTunnel {
+                inner: tunnel,
+                close_delay: delay,
+                closed: Arc::clone(&tunnel_closed_open),
+            }) as Arc<dyn Tunnel>)
+        },
+        || {},
+    );
+    let device = FakeDevice::new("2-3");
+    let id = forwarder
+        .attach(Arc::new(Blocking::new(device.clone())), "Slow")
+        .unwrap();
+    forwarder.on_message(UsbMessage::TunnelReady {
+        request_id: id,
+        token: TOKEN,
+    });
+    let mut driver = drivers.recv_timeout(Duration::from_secs(10)).unwrap();
+    driver.import(&device.describe_busid()).unwrap();
+    forwarder.on_message(UsbMessage::Status {
+        request_id: id,
+        state: UsbState::Attached,
+        reason: UsbReason::None,
+    });
+
+    // Host-initiated detach must return promptly without stalling the control thread for `delay`.
+    let start = Instant::now();
+    forwarder.on_message(UsbMessage::Detach { request_id: id });
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(100),
+        "on_message stalled caller for {elapsed:?}"
+    );
+    assert!(matches!(
+        forwarder.list()[0].phase,
+        Phase::Ended {
+            state: UsbState::Detached,
+            ..
+        }
+    ));
+
+    // Teardown (`end`) must wait until the background cleanup completes safely.
+    forwarder.end();
+    assert!(
+        tunnel_closed.load(std::sync::atomic::Ordering::Acquire),
+        "end() returned before background cleanup closed the tunnel"
+    );
+    wait_closed(&device);
+}

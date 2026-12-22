@@ -29,7 +29,7 @@ use rubylight_protocol::frame_warp_v2::{
 use super::calibrate::{CHUNK_US, MAX_OFFSET};
 use super::confidence::{Confidence, HudStability, Scene};
 use super::gyro::{GyroHistory, YawChoice};
-use super::history::InputHistory;
+use super::history::{InputHistory, StickIntegralScratch};
 use super::lens::Turn;
 use super::lens_fast::LensFast;
 use super::rls::{Kind, Rls, RlsFit};
@@ -65,24 +65,162 @@ struct Chunk {
     dy: f64,
 }
 
-/// Frame Warp 2's state (see the module documentation).
-#[derive(Debug)]
-pub struct V2State {
-    request: RequestV2,
-    gyro: GyroHistory,
-    yaw: YawChoice,
+/// Completed chunk staged for off-lock learning inside [`super::FitJob`].
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PendingChunk {
+    chunk: Chunk,
+    focal: f64,
+    cursor_paused: bool,
+}
+
+/// Fast learners whose heavy per-chunk work runs either inline or off-lock in [`super::FitJob`].
+#[derive(Clone, Debug)]
+pub(super) struct V2Learners {
+    pub(super) yaw: YawChoice,
     mouse: Rls,
     stick: Rls,
     /// The gyro's fits with the yaw from the packets' y and z axes.
     gyro_fit: [Rls; 2],
     /// Joint stick + gyro fits (yaw from y and z) for simultaneous right-stick + gyro play.
     joint_sg: [JointStickGyro; 2],
-    lens: LensFast,
+    pub(super) lens: LensFast,
+    /// The camera's yaw and pitch rate, radians per second, smoothed.
+    omega: [f64; 2],
+    /// Picture pixels per thumbnail pixel, x and y.
+    pub(super) scale: [f64; 2],
+    /// Thumbnail dimensions in thumbnail pixels, x and y.
+    pub(super) thumb: [f64; 2],
+    gyro_pad: bool,
+}
+
+const LAG_COUNT: usize = (super::calibrate::MAX_LAG_US / super::rls::LAG_STEP_US) as usize + 1;
+
+fn stick_curve_index(deadzone: f32, exponent: f32) -> Option<usize> {
+    super::rls::STICK_CURVES
+        .iter()
+        .position(|&(d, e)| d.to_bits() == deadzone.to_bits() && e.to_bits() == exponent.to_bits())
+}
+
+/// Snapshot of staged Frame Warp 2 work executed outside `FrameWarpHost` lock.
+#[derive(Debug)]
+pub(super) struct V2FitInput {
+    pub(super) learners: V2Learners,
+    pub(super) gyro: GyroHistory,
+    pub(super) sent: Option<(Model, u64, u64)>,
+    pub(super) chunks: Vec<PendingChunk>,
+    pub(super) max_at_us: Option<u64>,
+    stick_scratch: StickIntegralScratch,
+    checks: Vec<([f64; 2], [f64; 2], u64)>,
+}
+
+/// Finished Frame Warp 2 work merged back into [`V2State`] under lock.
+#[derive(Debug)]
+pub(super) struct V2FitOutput {
+    learners: V2Learners,
+    chunks: Vec<PendingChunk>,
+    checks: Vec<([f64; 2], [f64; 2], u64)>,
+    max_at_us: Option<u64>,
+    stick_scratch: StickIntegralScratch,
+}
+
+impl V2FitInput {
+    pub(super) fn earliest_input_us(&self) -> Option<u64> {
+        let earliest_chunk = self
+            .chunks
+            .iter()
+            .map(|pending| pending.chunk.t0_us)
+            .min()?;
+        let max_lag = super::calibrate::MAX_LAG_US
+            .max(self.sent.map_or(0, |(_, ml, sl)| ml.max(sl)))
+            .max(self.learners.gyro_locked_fit().map_or(0, |f| f.lag_us));
+        Some(earliest_chunk.saturating_sub(max_lag))
+    }
+
+    pub(super) fn run(mut self, history: &InputHistory) -> V2FitOutput {
+        self.checks.clear();
+        self.checks.reserve(self.chunks.len());
+        for &pending in &self.chunks {
+            if let Some(check) = self.learners.feed(
+                pending.chunk,
+                history,
+                &self.gyro,
+                self.sent,
+                pending.focal,
+                pending.cursor_paused,
+                &mut self.stick_scratch,
+            ) {
+                self.checks.push(check);
+            }
+        }
+        self.chunks.clear();
+        V2FitOutput {
+            learners: self.learners,
+            chunks: self.chunks,
+            checks: self.checks,
+            max_at_us: self.max_at_us,
+            stick_scratch: self.stick_scratch,
+        }
+    }
+}
+
+/// Lightweight `Copy` view of [`V2Learners`] kept on [`V2State`] while the full learners are
+/// checked out in an off-lock [`super::FitJob`], avoiding a ~200 KiB clone every chunk.
+#[derive(Clone, Copy, Debug)]
+struct LearnersSnapshot {
+    scale: [f64; 2],
+    thumb: [f64; 2],
+    omega: [f64; 2],
+    yaw_z: bool,
+    yaw_decided: bool,
+    mouse_locked: Option<RlsFit>,
+    stick_locked: Option<RlsFit>,
+    gyro_locked: Option<RlsFit>,
+    gyro_fit: Option<RlsFit>,
+    any_warm: bool,
+    warm_locked: bool,
+    best_fit: f64,
+}
+
+impl LearnersSnapshot {
+    fn from_learners(l: &V2Learners) -> Self {
+        Self {
+            scale: l.scale,
+            thumb: l.thumb,
+            omega: l.omega,
+            yaw_z: l.yaw.yaw_z(),
+            yaw_decided: l.yaw.decided(),
+            mouse_locked: l.mouse.locked_fit(),
+            stick_locked: l.stick_locked_fit(),
+            gyro_locked: l.gyro_locked_fit(),
+            gyro_fit: l.gyro_rls().fit(),
+            any_warm: l.any_warm(),
+            warm_locked: l.warm_locked(),
+            best_fit: l.best_fit(),
+        }
+    }
+
+    fn any_locked(&self) -> bool {
+        self.mouse_locked.is_some() || self.stick_locked.is_some() || self.gyro_locked.is_some()
+    }
+}
+
+/// Frame Warp 2's state (see the module documentation).
+#[derive(Debug)]
+pub struct V2State {
+    request: RequestV2,
+    gyro: GyroHistory,
+    /// `None` only while checked out in an active [`super::FitJob`]; rebuilt cleanly from
+    /// [`Self::snapshot`] if a job is dropped or discarded on epoch mismatch.
+    learners: Option<V2Learners>,
+    snapshot: LearnersSnapshot,
+    pending_omega_zero: bool,
+    stick_scratch: StickIntegralScratch,
+    reusable_checks: Vec<([f64; 2], [f64; 2], u64)>,
     confidence: Confidence,
     hud: HudStability,
     chunk: Option<Chunk>,
-    /// The camera's yaw and pitch rate, radians per second, smoothed.
-    omega: [f64; 2],
+    pending_chunks: Vec<PendingChunk>,
+    pending_at_us: Option<u64>,
     /// The generation of the last model sent to this client.
     generation: u16,
     /// That model and the lags of mouse and pad its tags count by.
@@ -90,48 +228,49 @@ pub struct V2State {
     /// Send the model whatever it is (a request).
     force: bool,
     metas: VecDeque<[u8; META_BYTES]>,
-    /// Picture pixels per thumbnail pixel, x and y.
-    scale: [f64; 2],
 }
 
-impl V2State {
-    fn new(request: RequestV2, generation: u16, scale: [f64; 2]) -> Self {
+impl V2Learners {
+    fn new(request: &RequestV2, scale: [f64; 2], thumb: [f64; 2]) -> Self {
         Self {
-            request,
-            gyro: GyroHistory::new(request.gyro_pad(), request.axes),
             yaw: YawChoice::new(request.axes.yaw),
             mouse: Rls::new(Kind::Mouse),
             stick: Rls::new(Kind::Stick),
             gyro_fit: [Rls::new(Kind::Gyro), Rls::new(Kind::Gyro)],
             joint_sg: [JointStickGyro::new(), JointStickGyro::new()],
             lens: LensFast::default(),
-            confidence: Confidence::new(false),
-            hud: HudStability::default(),
-            chunk: None,
             omega: [0.0; 2],
-            generation,
-            sent: None,
-            force: true,
-            metas: VecDeque::new(),
             scale,
+            thumb,
+            gyro_pad: request.gyro_pad().is_some(),
         }
     }
 
-    pub fn request(&self) -> &RequestV2 {
-        &self.request
-    }
-
-    pub fn confidence(&self) -> &Confidence {
-        &self.confidence
-    }
-
-    /// The fast fit of mouse, stick and the gyro (with the yaw axis in force), while locked.
-    pub fn locked_fits(&self) -> [Option<RlsFit>; 3] {
-        [
-            self.mouse.locked_fit(),
-            self.stick_locked_fit(),
-            self.gyro_locked_fit(),
-        ]
+    fn from_snapshot(request: &RequestV2, snap: &LearnersSnapshot) -> Self {
+        let mut learners = Self::new(request, snap.scale, snap.thumb);
+        if let Some(fit) = snap.mouse_locked {
+            learners.mouse = Rls::warm(Kind::Mouse, fit.gain, fit.lag_us, None);
+        }
+        if let Some(fit) = snap.stick_locked {
+            learners.stick = Rls::warm(
+                Kind::Stick,
+                fit.gain,
+                fit.lag_us,
+                Some((fit.deadzone, fit.exponent)),
+            );
+        }
+        if let Some(fit) = snap.gyro_locked
+            && learners.gyro_pad
+        {
+            for gyro in &mut learners.gyro_fit {
+                *gyro = Rls::warm(Kind::Gyro, fit.gain, fit.lag_us, None);
+            }
+        }
+        if snap.yaw_decided {
+            learners.yaw.prefer(snap.yaw_z);
+        }
+        learners.omega = snap.omega;
+        learners
     }
 
     fn gyro_rls(&self) -> &Rls {
@@ -144,22 +283,21 @@ impl V2State {
 
     fn stick_locked_fit(&self) -> Option<RlsFit> {
         self.stick.locked_fit().or_else(|| {
-            self.gyro
-                .pad()
-                .and_then(|_| self.joint_rls().stick_locked_fit())
+            self.gyro_pad
+                .then(|| self.joint_rls().stick_locked_fit())
+                .flatten()
         })
     }
 
     fn gyro_locked_fit(&self) -> Option<RlsFit> {
-        self.gyro.pad().and_then(|_| {
+        self.gyro_pad.then(|| {
             self.gyro_rls()
                 .locked_fit()
                 .or_else(|| self.joint_rls().gyro_locked_fit())
-        })
+        })?
     }
 
-    /// Starts the fits that have not locked from a saved prior (thumbnail pixels per unit).
-    fn warm(&mut self, warm: &Warm) {
+    fn warm(&mut self, warm: &Warm) -> bool {
         let mut any = false;
         if let Some((gain, lag)) = warm.mouse
             && !self.mouse.locked()
@@ -174,7 +312,7 @@ impl V2State {
             any = true;
         }
         if let Some((gain, lag)) = warm.gyro
-            && self.gyro.pad().is_some()
+            && self.gyro_pad
         {
             for fit in self.gyro_fit.iter_mut().filter(|f| !f.locked()) {
                 *fit = Rls::warm(Kind::Gyro, gain, lag, None);
@@ -184,19 +322,11 @@ impl V2State {
         if let Some(yaw_z) = warm.yaw_z {
             self.yaw.prefer(yaw_z);
         }
-        if any && !self.any_locked() {
-            self.confidence = Confidence::new(true);
-        }
-    }
-
-    fn any_locked(&self) -> bool {
-        self.mouse.locked() || self.stick_locked_fit().is_some() || self.gyro_locked_fit().is_some()
+        any
     }
 
     fn any_warm(&self) -> bool {
-        self.mouse.is_warm()
-            || self.stick.is_warm()
-            || self.gyro.pad().is_some() && self.gyro_rls().is_warm()
+        self.mouse.is_warm() || self.stick.is_warm() || self.gyro_pad && self.gyro_rls().is_warm()
     }
 
     fn warm_locked(&self) -> bool {
@@ -205,28 +335,26 @@ impl V2State {
             || self.gyro_locked_fit().is_some() && self.gyro_rls().warm_locked()
     }
 
-    /// The best explained share of any fast fit, for the confidence while none is locked.
     fn best_fit(&self) -> f64 {
         [
             self.mouse.fit().map(|f| f.fit),
             self.stick.fit().map(|f| f.fit),
-            self.gyro
-                .pad()
-                .and_then(|_| self.gyro_rls().fit())
+            self.gyro_pad
+                .then(|| self.gyro_rls().fit())
+                .flatten()
                 .map(|f| f.fit),
-            self.gyro.pad().map(|_| self.joint_rls().best_fit()),
+            self.gyro_pad.then(|| self.joint_rls().best_fit()),
         ]
         .into_iter()
         .flatten()
         .fold(0.0, f64::max)
     }
 
-    /// A new thumbnail scale: what was learned carries over in picture pixels, warm.
-    fn rescale(&mut self, scale: [f64; 2]) {
-        if scale == self.scale {
+    fn rescale(&mut self, scale: [f64; 2], thumb: [f64; 2]) {
+        if scale == self.scale && thumb == self.thumb {
             return;
         }
-        let ratio = [self.scale[0] / scale[0], self.scale[1] / scale[1]];
+        let ratio = [thumb[0] / self.thumb[0], thumb[1] / self.thumb[1]];
         let carry = |rls: &Rls| match rls.fit() {
             Some(fit) => Rls::warm(
                 rls.kind(),
@@ -241,85 +369,160 @@ impl V2State {
         self.gyro_fit = [carry(&self.gyro_fit[0]), carry(&self.gyro_fit[1])];
         self.joint_sg = [JointStickGyro::new(), JointStickGyro::new()];
         self.lens.clear();
-        self.chunk = None;
+        self.omega = [0.0; 2];
         self.scale = scale;
+        self.thumb = thumb;
     }
 
-    /// A measured move under the lens in force: summed into chunks, each of which teaches the
-    /// fits, checks the model the client has and moves the confidence.
-    fn on_turn(&mut self, span: (u64, u64), turn: Turn, history: &InputHistory, focal: f64) {
-        let (t0_us, t1_us) = span;
-        if turn.confidence < MIN_CONFIDENCE {
-            self.chunk = None;
-            return;
-        }
-        let (dx, dy) = (f64::from(turn.dx), f64::from(turn.dy));
-        let chunk = match self.chunk {
-            Some(mut open) if open.t1_us == t0_us => {
-                open.t1_us = t1_us;
-                open.dx += dx;
-                open.dy += dy;
-                open
-            }
-            _ => Chunk {
-                t0_us,
-                t1_us,
-                dx,
-                dy,
-            },
-        };
-        if chunk.t1_us - chunk.t0_us < CHUNK_US {
-            self.chunk = Some(chunk);
-            return;
-        }
-        self.chunk = None;
-        self.feed(chunk, history, focal);
-    }
-
-    fn feed(&mut self, c: Chunk, history: &InputHistory, focal: f64) {
+    #[allow(clippy::too_many_arguments)]
+    fn feed(
+        &mut self,
+        c: Chunk,
+        history: &InputHistory,
+        gyro: &GyroHistory,
+        sent: Option<(Model, u64, u64)>,
+        focal: f64,
+        cursor_paused: bool,
+        stick_scratch: &mut StickIntegralScratch,
+    ) -> Option<([f64; 2], [f64; 2], u64)> {
         let m = [c.dx, c.dy];
-        let span = |lag: u64| (c.t0_us.saturating_sub(lag), c.t1_us.saturating_sub(lag));
-        let gyro = &self.gyro;
-        let gyro_on = gyro.pad().is_some();
-        // Each kind learns only from chunks the others did not turn.
-        self.mouse.update(m, |_, lag| {
-            let (a, b) = span(lag);
-            if history.stick_active(a, b) || gyro_on && gyro.active(a, b) {
-                return None;
+        let max_lag = super::calibrate::MAX_LAG_US
+            .max(sent.map_or(0, |(_, ml, sl)| ml.max(sl)))
+            .max(self.gyro_locked_fit().map_or(0, |f| f.lag_us));
+        let earliest = c.t0_us.saturating_sub(max_lag);
+        let gyro_on = self.gyro_pad && gyro.pad().is_some();
+
+        // Precompute each lag's input queries once for the chunk so all curves/fits reuse them.
+        // `InputHistory` and `GyroHistory` queries are O(log N) binary searches, so avoid cloning
+        // either ring unless stick integrals actually need to be built.
+        let mut mouse_deltas = [(0i64, 0i64); LAG_COUNT];
+        let mut stick_active = [false; LAG_COUNT];
+        let mut gyro_active = [false; LAG_COUNT];
+        let mut gyro_angles = [[[0.0f64; 2]; LAG_COUNT]; 2];
+        let mut any_stick_slot = false;
+        let mut any_joint_slot = false;
+        for (i, mouse_slot) in mouse_deltas.iter_mut().enumerate() {
+            let lag = i as u64 * super::rls::LAG_STEP_US;
+            let a = c.t0_us.saturating_sub(lag);
+            let b = c.t1_us.saturating_sub(lag);
+            *mouse_slot = history.mouse_between(a, b);
+            stick_active[i] = history.stick_active(a, b);
+            if gyro_on {
+                let active = gyro.active(a, b);
+                gyro_active[i] = active;
+                if active {
+                    gyro_angles[0][i] = gyro.angle(a, b, false);
+                    gyro_angles[1][i] = gyro.angle(a, b, true);
+                }
             }
-            let (x, y) = history.mouse_between(a, b);
-            Some([x as f64, y as f64])
-        });
-        self.stick.update(m, |(deadzone, exponent), lag| {
-            let (a, b) = span(lag);
-            if history.mouse_between(a, b) != (0, 0) || gyro_on && gyro.active(a, b) {
-                return None;
+            let mouse_still = *mouse_slot == (0, 0);
+            if mouse_still && !(gyro_on && gyro_active[i]) {
+                any_stick_slot = true;
             }
-            Some(history.stick_integral(a, b, deadzone, exponent))
-        });
+            if gyro_on && i % 2 == 0 && mouse_still {
+                any_joint_slot = true;
+            }
+        }
+
+        let mut stick_vals = [[[0.0f64; 2]; LAG_COUNT]; super::rls::STICK_CURVES.len()];
+        let any_stick_deflected =
+            (any_stick_slot || any_joint_slot) && history.has_stick_above(earliest, c.t1_us, 0.049);
+        if any_stick_deflected {
+            let mut lag_needed = [false; LAG_COUNT];
+            for (i, slot) in lag_needed.iter_mut().enumerate() {
+                *slot = mouse_deltas[i] == (0, 0)
+                    && (!(gyro_on && gyro_active[i]) || (any_joint_slot && i % 2 == 0));
+            }
+            history.fill_stick_integrals_grid(
+                earliest,
+                c.t0_us,
+                c.t1_us,
+                super::rls::LAG_STEP_US,
+                &super::rls::STICK_CURVES,
+                &lag_needed,
+                stick_scratch,
+                &mut stick_vals,
+            );
+        }
+
+        let lag_index = |lag: u64| (lag / super::rls::LAG_STEP_US) as usize;
+        // Each kind learns only from chunks the others did not turn. While an unpinned OS cursor
+        // is pausing an already-locked channel (e.g. pause/inventory menu), freeze its RLS updates
+        // so cursor moves over menus do not destroy the learned gain; unlocked channels still
+        // learn so games with a permanently visible cursor can lock and pin.
+        if !(cursor_paused && self.mouse.locked()) {
+            self.mouse.update(m, |_, lag| {
+                let i = lag_index(lag);
+                if stick_active[i] || gyro_on && gyro_active[i] {
+                    return None;
+                }
+                let (x, y) = mouse_deltas[i];
+                Some([x as f64, y as f64])
+            });
+        }
+        if !(cursor_paused && self.stick.locked()) {
+            self.stick.update(m, |(deadzone, exponent), lag| {
+                let i = lag_index(lag);
+                if mouse_deltas[i] != (0, 0) || gyro_on && gyro_active[i] {
+                    return None;
+                }
+                Some(if let Some(c_idx) = stick_curve_index(deadzone, exponent) {
+                    stick_vals[c_idx][i]
+                } else if any_stick_deflected {
+                    let a = c.t0_us.saturating_sub(lag);
+                    let b = c.t1_us.saturating_sub(lag);
+                    history.stick_integral(a, b, deadzone, exponent)
+                } else {
+                    [0.0; 2]
+                })
+            });
+        }
         if gyro_on {
-            for (yaw_z, (fit, joint)) in [false, true]
-                .into_iter()
-                .zip(self.gyro_fit.iter_mut().zip(self.joint_sg.iter_mut()))
+            for (yaw_z_idx, (fit, joint)) in self
+                .gyro_fit
+                .iter_mut()
+                .zip(self.joint_sg.iter_mut())
+                .enumerate()
             {
-                fit.update(m, |_, lag| {
-                    let (a, b) = span(lag);
-                    if history.mouse_between(a, b) != (0, 0) || history.stick_active(a, b) {
-                        return None;
-                    }
-                    Some(gyro.angle(a, b, yaw_z))
-                });
-                joint.update(m, |(deadzone, exponent), lag| {
-                    let (a, b) = span(lag);
-                    if history.mouse_between(a, b) != (0, 0) {
-                        return None;
-                    }
-                    let u_s = history.stick_integral(a, b, deadzone, exponent);
-                    let u_g = gyro.angle(a, b, yaw_z);
-                    let any_s = u_s[0] != 0.0 || u_s[1] != 0.0;
-                    let any_g = gyro.active(a, b);
-                    (any_s || any_g).then_some((u_s, u_g))
-                });
+                if !(cursor_paused && fit.locked()) {
+                    fit.update(m, |_, lag| {
+                        let i = lag_index(lag);
+                        if mouse_deltas[i] != (0, 0) || stick_active[i] {
+                            return None;
+                        }
+                        Some(if gyro_active[i] {
+                            gyro_angles[yaw_z_idx][i]
+                        } else {
+                            [0.0; 2]
+                        })
+                    });
+                }
+                let joint_locked =
+                    joint.stick_locked_fit().is_some() || joint.gyro_locked_fit().is_some();
+                if !(cursor_paused && joint_locked) {
+                    joint.update(m, |(deadzone, exponent), lag| {
+                        let i = lag_index(lag);
+                        if mouse_deltas[i] != (0, 0) {
+                            return None;
+                        }
+                        let u_s = if let Some(c_idx) = stick_curve_index(deadzone, exponent) {
+                            stick_vals[c_idx][i]
+                        } else if any_stick_deflected {
+                            let a = c.t0_us.saturating_sub(lag);
+                            let b = c.t1_us.saturating_sub(lag);
+                            history.stick_integral(a, b, deadzone, exponent)
+                        } else {
+                            [0.0; 2]
+                        };
+                        let any_g = gyro_active[i];
+                        let u_g = if any_g {
+                            gyro_angles[yaw_z_idx][i]
+                        } else {
+                            [0.0; 2]
+                        };
+                        Some((u_s, u_g))
+                    });
+                }
             }
             let fits = [0usize, 1].map(|i| {
                 let solo = self.gyro_fit[i].fit().map(|f| f.fit);
@@ -340,14 +543,17 @@ impl V2State {
                 *value += (rate - *value) * OMEGA_RATE;
             }
         }
-        if let Some(predicted) = self.predict(c, history) {
-            self.confidence.on_check(m, predicted, c.t1_us);
-        }
+        self.predict(c, history, gyro, sent)
+            .map(|predicted| (m, predicted, c.t1_us))
     }
 
-    /// What the model the client has (and the gyro's fit) predicted for a chunk, thumbnail
-    /// pixels; `None` while nothing of it is locked.
-    fn predict(&self, c: Chunk, history: &InputHistory) -> Option<[f64; 2]> {
+    fn predict(
+        &self,
+        c: Chunk,
+        history: &InputHistory,
+        gyro: &GyroHistory,
+        sent: Option<(Model, u64, u64)>,
+    ) -> Option<[f64; 2]> {
         let span = |lag: u64| (c.t0_us.saturating_sub(lag), c.t1_us.saturating_sub(lag));
         let thumb = |g: [f32; 2]| {
             [
@@ -357,7 +563,7 @@ impl V2State {
         };
         let mut predicted = [0.0f64; 2];
         let mut any = false;
-        if let Some((model, mouse_lag, stick_lag)) = self.sent {
+        if let Some((model, mouse_lag, stick_lag)) = sent {
             if model.mouse_locked {
                 let (a, b) = span(mouse_lag);
                 let (x, y) = history.mouse_between(a, b);
@@ -377,12 +583,262 @@ impl V2State {
         }
         if let Some(fit) = self.gyro_locked_fit() {
             let (a, b) = span(fit.lag_us);
-            let u = self.gyro.angle(a, b, self.yaw.yaw_z());
+            let u = gyro.angle(a, b, self.yaw.yaw_z());
             predicted[0] += fit.gain[0] * u[0];
             predicted[1] += fit.gain[1] * u[1];
             any = true;
         }
         any.then_some(predicted)
+    }
+}
+
+impl V2State {
+    fn new(request: RequestV2, generation: u16, scale: [f64; 2], thumb: [f64; 2]) -> Self {
+        let learners = V2Learners::new(&request, scale, thumb);
+        let snapshot = LearnersSnapshot::from_learners(&learners);
+        Self {
+            request,
+            gyro: GyroHistory::new(request.gyro_pad(), request.axes),
+            learners: Some(learners),
+            snapshot,
+            pending_omega_zero: false,
+            stick_scratch: StickIntegralScratch::default(),
+            reusable_checks: Vec::new(),
+            confidence: Confidence::new(false),
+            hud: HudStability::default(),
+            chunk: None,
+            pending_chunks: Vec::new(),
+            pending_at_us: None,
+            generation,
+            sent: None,
+            force: true,
+            metas: VecDeque::new(),
+        }
+    }
+
+    fn ensure_learners(&mut self) -> &mut V2Learners {
+        let request = &self.request;
+        let snapshot = &self.snapshot;
+        self.learners
+            .get_or_insert_with(|| V2Learners::from_snapshot(request, snapshot))
+    }
+
+    pub fn request(&self) -> &RequestV2 {
+        &self.request
+    }
+
+    pub fn confidence(&self) -> &Confidence {
+        &self.confidence
+    }
+
+    pub(super) fn scale(&self) -> [f64; 2] {
+        self.snapshot.scale
+    }
+
+    pub(super) fn yaw_z_decided(&self) -> Option<bool> {
+        self.snapshot.yaw_decided.then_some(self.snapshot.yaw_z)
+    }
+
+    /// The fast fit of mouse, stick and the gyro (with the yaw axis in force), while locked.
+    pub fn locked_fits(&self) -> [Option<RlsFit>; 3] {
+        [
+            self.snapshot.mouse_locked,
+            self.stick_locked_fit(),
+            self.gyro_locked_fit(),
+        ]
+    }
+
+    fn stick_locked_fit(&self) -> Option<RlsFit> {
+        self.snapshot.stick_locked
+    }
+
+    fn gyro_locked_fit(&self) -> Option<RlsFit> {
+        self.gyro.pad().and(self.snapshot.gyro_locked)
+    }
+
+    /// Starts the fits that have not locked from a saved prior (thumbnail pixels per unit).
+    fn warm(&mut self, warm: &Warm) {
+        let any = {
+            let learners = self.ensure_learners();
+            let any = learners.warm(warm);
+            self.snapshot = LearnersSnapshot::from_learners(learners);
+            any
+        };
+        if any && !self.any_locked() {
+            self.confidence = Confidence::new(true);
+        }
+    }
+
+    pub(super) fn any_locked(&self) -> bool {
+        self.snapshot.any_locked()
+    }
+
+    fn any_warm(&self) -> bool {
+        self.snapshot.any_warm
+    }
+
+    fn warm_locked(&self) -> bool {
+        self.snapshot.warm_locked
+    }
+
+    /// The best explained share of any fast fit, for the confidence while none is locked.
+    fn best_fit(&self) -> f64 {
+        self.snapshot.best_fit
+    }
+
+    /// A new thumbnail scale: what was learned carries over at constant angular/fractional-screen
+    /// sensitivity (scaled by `new_thumb / old_thumb`), warm.
+    fn rescale(&mut self, scale: [f64; 2], thumb: [f64; 2]) {
+        let learners = self.ensure_learners();
+        learners.rescale(scale, thumb);
+        self.snapshot = LearnersSnapshot::from_learners(learners);
+        self.pending_omega_zero = false;
+        self.chunk = None;
+        self.pending_chunks.clear();
+        self.pending_at_us = None;
+    }
+
+    fn accumulate_chunk(&mut self, span: (u64, u64), turn: Turn) -> Option<Chunk> {
+        let (t0_us, t1_us) = span;
+        if turn.confidence < MIN_CONFIDENCE {
+            self.chunk = None;
+            return None;
+        }
+        let (dx, dy) = (f64::from(turn.dx), f64::from(turn.dy));
+        let chunk = match self.chunk {
+            Some(mut open) if open.t1_us == t0_us => {
+                open.t1_us = t1_us;
+                open.dx += dx;
+                open.dy += dy;
+                open
+            }
+            _ => Chunk {
+                t0_us,
+                t1_us,
+                dx,
+                dy,
+            },
+        };
+        if chunk.t1_us - chunk.t0_us < CHUNK_US {
+            self.chunk = Some(chunk);
+            return None;
+        }
+        self.chunk = None;
+        Some(chunk)
+    }
+
+    /// A measured move under the lens in force: summed into chunks, each of which teaches the
+    /// fits, checks the model the client has and moves the confidence.
+    fn on_turn(
+        &mut self,
+        span: (u64, u64),
+        turn: Turn,
+        history: &InputHistory,
+        focal: f64,
+        cursor_paused: bool,
+    ) {
+        if let Some(chunk) = self.accumulate_chunk(span, turn) {
+            let request = &self.request;
+            let snapshot = &self.snapshot;
+            let learners = self
+                .learners
+                .get_or_insert_with(|| V2Learners::from_snapshot(request, snapshot));
+            let check = learners.feed(
+                chunk,
+                history,
+                &self.gyro,
+                self.sent,
+                focal,
+                cursor_paused,
+                &mut self.stick_scratch,
+            );
+            self.snapshot = LearnersSnapshot::from_learners(learners);
+            if let Some((m, predicted, at_us)) = check {
+                self.confidence.on_check(m, predicted, at_us);
+            }
+        }
+    }
+
+    fn stage_turn(
+        &mut self,
+        span: (u64, u64),
+        turn: Turn,
+        focal: f64,
+        at_us: u64,
+        cursor_paused: bool,
+    ) {
+        self.pending_at_us = Some(self.pending_at_us.map_or(at_us, |prev| prev.max(at_us)));
+        if let Some(chunk) = self.accumulate_chunk(span, turn) {
+            self.pending_chunks.push(PendingChunk {
+                chunk,
+                focal,
+                cursor_paused,
+            });
+        }
+    }
+
+    pub(super) fn has_pending(&self) -> bool {
+        !self.pending_chunks.is_empty()
+    }
+
+    pub(super) fn take_fit_input(&mut self, need_learners: bool) -> Option<V2FitInput> {
+        if !need_learners && self.pending_chunks.is_empty() {
+            return None;
+        }
+        let chunks = std::mem::take(&mut self.pending_chunks);
+        let max_at_us = self.pending_at_us.take();
+        let gyro = self
+            .earliest_input_us_for(&chunks)
+            .map_or_else(|| self.gyro.since(u64::MAX), |t| self.gyro.since(t));
+        // Move `V2Learners` out instead of cloning ~200 KiB every chunk; `self.snapshot` serves
+        // all read queries while the job runs off-lock, and `publish` returns ownership.
+        let learners = self
+            .learners
+            .take()
+            .unwrap_or_else(|| V2Learners::from_snapshot(&self.request, &self.snapshot));
+        Some(V2FitInput {
+            learners,
+            gyro,
+            sent: self.sent,
+            chunks,
+            max_at_us,
+            stick_scratch: std::mem::take(&mut self.stick_scratch),
+            checks: std::mem::take(&mut self.reusable_checks),
+        })
+    }
+
+    fn earliest_input_us_for(&self, chunks: &[PendingChunk]) -> Option<u64> {
+        let earliest_chunk = chunks.iter().map(|pending| pending.chunk.t0_us).min()?;
+        let max_lag = super::calibrate::MAX_LAG_US
+            .max(self.sent.map_or(0, |(_, ml, sl)| ml.max(sl)))
+            .max(self.gyro_locked_fit().map_or(0, |f| f.lag_us));
+        Some(earliest_chunk.saturating_sub(max_lag))
+    }
+
+    pub(super) fn publish(&mut self, mut out: V2FitOutput, calibrator_locked: bool) {
+        if self.pending_omega_zero {
+            out.learners.omega = [0.0; 2];
+            self.pending_omega_zero = false;
+        }
+        self.snapshot = LearnersSnapshot::from_learners(&out.learners);
+        self.learners = Some(out.learners);
+        self.stick_scratch = out.stick_scratch;
+        if self.pending_chunks.is_empty() {
+            self.pending_chunks = out.chunks;
+        }
+        for &(m, predicted, at_us) in &out.checks {
+            self.confidence.on_check(m, predicted, at_us);
+        }
+        out.checks.clear();
+        self.reusable_checks = out.checks;
+        if let Some(at_us) = out.max_at_us {
+            let (locked, warm, fit) = (
+                calibrator_locked || self.any_locked(),
+                self.any_warm(),
+                self.best_fit(),
+            );
+            self.confidence.update(locked, warm, fit, at_us);
+        }
     }
 
     /// The model the client is sent: the calibrator's `base`, with each kind the calibrator
@@ -400,11 +856,14 @@ impl V2State {
                     0.0
                 }
             };
-            [clamp(g[0] * self.scale[0]), clamp(g[1] * self.scale[1])]
+            [
+                clamp(g[0] * self.snapshot.scale[0]),
+                clamp(g[1] * self.snapshot.scale[1]),
+            ]
         };
         let mut fits = Vec::new();
         if !model.mouse_locked
-            && let Some(fit) = self.mouse.locked_fit()
+            && let Some(fit) = self.snapshot.mouse_locked
         {
             model.mouse_locked = true;
             model.mouse_gain = picture(fit.gain);
@@ -463,7 +922,7 @@ impl V2State {
         let gyro_fit = self.gyro_locked_fit();
         let gyro_lag = gyro_fit
             .map(|f| f.lag_us)
-            .or_else(|| self.gyro_rls().fit().map(|f| f.lag_us))
+            .or_else(|| self.snapshot.gyro_fit.map(|f| f.lag_us))
             .or_else(|| self.lags().map(|(mouse, _)| mouse))
             .unwrap_or(super::calibrate::DEFAULT_LAG_US);
         let reflected = capture_us.saturating_sub(gyro_lag);
@@ -472,7 +931,7 @@ impl V2State {
         let gain = self
             .gyro
             .pad()
-            .and_then(|_| self.gyro_locked_fit().or_else(|| self.gyro_rls().fit()))
+            .and_then(|_| self.gyro_locked_fit().or(self.snapshot.gyro_fit))
             .map_or([0.0; 2], |f| {
                 let picture = |g: f64, scale: f64| {
                     let v = g * scale;
@@ -483,15 +942,15 @@ impl V2State {
                     }
                 };
                 [
-                    picture(f.gain[0], self.scale[0]),
-                    picture(f.gain[1], self.scale[1]),
+                    picture(f.gain[0], self.snapshot.scale[0]),
+                    picture(f.gain[1], self.snapshot.scale[1]),
                 ]
             });
         let mut flags = self.confidence.flags(capture_us);
         if gyro_fit.is_some() {
             flags |= meta_flags::GYRO_LOCKED;
         }
-        if self.gyro.pad().is_some() && self.yaw.yaw_z() {
+        if self.gyro.pad().is_some() && self.snapshot.yaw_z {
             flags |= meta_flags::GYRO_YAW_Z;
         }
         if self.warm_locked() {
@@ -513,7 +972,7 @@ impl V2State {
             gyro_seq,
             gyro_held_us,
             gyro_gain: gain,
-            omega_mrad_s: [milli(self.omega[0]), milli(self.omega[1])],
+            omega_mrad_s: [milli(self.snapshot.omega[0]), milli(self.snapshot.omega[1])],
             edge_fade_strength: DEFAULT_EDGE_FADE,
             hud_guard: DEFAULT_HUD_GUARD,
             gyro_tag: gyro_tag.unwrap_or(0),
@@ -531,6 +990,14 @@ impl FrameWarpHost {
         ]
     }
 
+    /// Thumbnail size in thumbnail pixels.
+    fn v2_thumb(&self) -> [f64; 2] {
+        [
+            self.thumbnail.0.max(1) as f64,
+            self.thumbnail.1.max(1) as f64,
+        ]
+    }
+
     /// After a request: one that turns Frame Warp on keeps (the same request again, not
     /// starting) or makes the [`V2State`], and the model goes out again; a stop drops it.
     pub(super) fn v2_request(&mut self, request: RequestV2, starting: bool) {
@@ -541,7 +1008,12 @@ impl FrameWarpHost {
         if starting || self.v2.as_ref().is_none_or(|v2| v2.request != request) {
             // The generations go on counting, so a new state's first model is a new one.
             let generation = self.v2.as_ref().map_or(0, |v2| v2.generation);
-            let mut v2 = Box::new(V2State::new(request, generation, self.v2_scale()));
+            let mut v2 = Box::new(V2State::new(
+                request,
+                generation,
+                self.v2_scale(),
+                self.v2_thumb(),
+            ));
             v2.warm(&self.v2_warm());
             self.v2 = Some(v2);
         }
@@ -585,18 +1057,40 @@ impl FrameWarpHost {
     /// The thumbnail or picture size changed.
     pub(super) fn v2_resized(&mut self) {
         let scale = self.v2_scale();
+        let thumb = self.v2_thumb();
         if let Some(v2) = self.v2.as_mut() {
-            v2.rescale(scale);
+            v2.rescale(scale, thumb);
         }
     }
 
-    /// A measured thumbnail's scene: a cut drops the confidence.
-    pub(super) fn v2_scene(&mut self, scene: Option<Scene>, motion: Option<&Motion>, at_us: u64) {
-        let Some(v2) = self.v2.as_mut() else { return };
+    /// A measured thumbnail's scene: a cut drops the confidence, clears stale chunks and angular
+    /// velocity, and returns `true` so callers skip teaching from the cross-scene transition.
+    pub(super) fn v2_scene(
+        &mut self,
+        scene: Option<Scene>,
+        motion: Option<&Motion>,
+        at_us: u64,
+    ) -> bool {
+        let locked = self.calibrator.locked();
+        let Some(v2) = self.v2.as_mut() else {
+            return false;
+        };
         if scene.is_some_and(|s| s.cut(motion.map(|m| m.confidence))) {
             v2.confidence.on_cut(at_us);
             v2.chunk = None;
+            v2.pending_chunks.clear();
+            v2.pending_at_us = None;
+            v2.snapshot.omega = [0.0; 2];
+            if let Some(learners) = v2.learners.as_mut() {
+                learners.omega = [0.0; 2];
+            } else {
+                v2.pending_omega_zero = true;
+            }
+            let (locked, warm, fit) = (locked || v2.any_locked(), v2.any_warm(), v2.best_fit());
+            v2.confidence.update(locked, warm, fit, at_us);
+            return true;
         }
+        false
     }
 
     /// Whether the gyro turned the camera in the input that captures from `t0_us` to `t1_us`
@@ -615,16 +1109,24 @@ impl FrameWarpHost {
     /// A move the player's turning made: the fast lens learns from it, and until the field of
     /// view the calibrator's own lens learns is decided, the fast one is in force.
     pub(super) fn v2_lens(&mut self, motion: &Motion) {
+        let layout = *self.calibrator.layout();
         let Some(v2) = self.v2.as_mut() else { return };
-        if v2.lens.observe(self.calibrator.layout(), motion) {
-            self.lens.set_prior(v2.lens.tangent());
+        let learners = v2.ensure_learners();
+        if learners.lens.observe(&layout, motion) {
+            self.lens.set_prior(learners.lens.tangent());
             self.apply_lens();
             self.fit_epoch += 1;
         }
     }
 
     /// A confident measured move from `t0_us` to `t1_us`, as the turn at the picture's centre.
-    pub(super) fn v2_turn(&mut self, span: (u64, u64), turn: Turn, now_us: u64) {
+    pub(super) fn v2_turn(
+        &mut self,
+        span: (u64, u64),
+        turn: Turn,
+        now_us: u64,
+        cursor_paused: bool,
+    ) {
         let focal = self
             .calibrator
             .lens()
@@ -633,9 +1135,34 @@ impl FrameWarpHost {
             .unwrap_or(f64::from(self.content.2.max(1)) * 0.5);
         let locked = self.calibrator.locked();
         let Some(v2) = self.v2.as_mut() else { return };
-        v2.on_turn(span, turn, &self.history, focal);
+        v2.on_turn(span, turn, &self.history, focal, cursor_paused);
         let (locked, warm, fit) = (locked || v2.any_locked(), v2.any_warm(), v2.best_fit());
         v2.confidence.update(locked, warm, fit, now_us.max(span.1));
+    }
+
+    /// Stages a measured turn for off-lock learning in [`super::FitJob`].
+    pub(super) fn v2_stage_turn(
+        &mut self,
+        span: (u64, u64),
+        turn: Turn,
+        now_us: u64,
+        cursor_paused: bool,
+    ) {
+        let focal = self
+            .calibrator
+            .lens()
+            .map(|lens| self.calibrator.layout().focal(lens))
+            // No lens learned: a 90 degree field of view, for the rate only.
+            .unwrap_or(f64::from(self.content.2.max(1)) * 0.5);
+        let locked = self.calibrator.locked();
+        let Some(v2) = self.v2.as_mut() else { return };
+        let at_us = now_us.max(span.1);
+        v2.stage_turn(span, turn, focal, at_us, cursor_paused);
+        if !v2.has_pending() {
+            let (locked, warm, fit) = (locked || v2.any_locked(), v2.any_warm(), v2.best_fit());
+            v2.confidence.update(locked, warm, fit, at_us);
+            v2.pending_at_us = None;
+        }
     }
 
     /// A HUD mask the client is sent, as laid over the picture.

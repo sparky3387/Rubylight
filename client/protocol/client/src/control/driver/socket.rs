@@ -37,6 +37,7 @@ fn set_control_buffers(socket: &UdpSocket) {
 pub(super) fn datagram_lost(error: &io::Error) -> bool {
     #[cfg(windows)]
     const LOST: &[i32] = &[10040, 10050, 10051, 10052, 10055, 10064, 10065];
+    // POSIX/Unix (Linux, Android, macOS, iOS): errno codes indicating a dropped UDP datagram.
     #[cfg(unix)]
     const LOST: &[i32] = &[
         libc::EPERM,
@@ -48,6 +49,7 @@ pub(super) fn datagram_lost(error: &io::Error) -> bool {
         libc::EHOSTDOWN,
         libc::EHOSTUNREACH,
     ];
+    // Non-Windows, non-Unix platforms rely solely on std::io::ErrorKind matching below.
     #[cfg(not(any(windows, unix)))]
     const LOST: &[i32] = &[];
     matches!(
@@ -563,6 +565,7 @@ mod waiter {
             {
                 super::poll_readable_unix(socket, timeout)
             }
+            // Non-Unix platforms without an explicit waiter implementation return Unsupported.
             #[cfg(not(unix))]
             {
                 let _ = (socket, timeout);
@@ -604,6 +607,7 @@ fn poll_readable_unix(socket: &UdpSocket, timeout: Duration) -> io::Result<()> {
 /// Receives a UDP datagram on Unix, turning kernel-truncated datagrams (`MSG_TRUNC`) into
 /// `EMSGSIZE` so [`ControlSocket::receive`] drops oversized packets cleanly like Winsock's
 /// `WSAEMSGSIZE` instead of handing truncated payloads to ENet.
+// POSIX/Unix (Linux, Android, macOS, iOS): recvmsg exposes MSG_TRUNC for oversized datagrams.
 #[cfg(unix)]
 fn recv_datagram(
     socket: &UdpSocket,
@@ -787,8 +791,10 @@ impl rusty_enet::Socket for ControlSocket {
         }
         let mut skipped = 0usize;
         loop {
+            // POSIX/Unix (Linux, Android, macOS, iOS): use recvmsg so MSG_TRUNC maps to EMSGSIZE.
             #[cfg(unix)]
             let received = recv_datagram(&self.socket, buffer);
+            // Non-Unix platforms (Windows): Winsock surfaces oversized datagrams via WSAEMSGSIZE directly.
             #[cfg(not(unix))]
             let received = rusty_enet::Socket::receive(&mut self.socket, buffer);
             let (address, length) = match received {

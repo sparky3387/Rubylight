@@ -26,6 +26,10 @@ import com.limelight.nvstream.jni.MoonBridge;
 
 import java.util.Arrays;
 
+/**
+ * PlayStation DualSense USB HID input/output report parsers, IMU calibration math, and adaptive
+ * trigger encoders.
+ */
 final class DualSenseReport {
     static final int INPUT_SIZE = 64;
     static final int EFFECT_SIZE = 10;
@@ -216,8 +220,9 @@ final class DualSenseReport {
     }
 
     static final class Output {
+        static final int REPORT_SIZE = 48;
         private static final int[] PLAYER_LIGHTS = {0x04, 0x0A, 0x15, 0x1B, 0x1F, 0x11, 0x0E};
-        private final byte[] state = new byte[48];
+        private final byte[] state = new byte[REPORT_SIZE];
         private final boolean enhancedRumble;
         private boolean waveform, audio, microphoneMuted;
 
@@ -226,8 +231,9 @@ final class DualSenseReport {
             state[0] = 0x02;
         }
 
-        private byte[] build(int triggerFlags, int ledFlags) {
-            byte[] report = state.clone();
+        private byte[] buildInto(int triggerFlags, int ledFlags, byte[] out) {
+            byte[] report = out != null ? out : new byte[REPORT_SIZE];
+            System.arraycopy(state, 0, report, 0, REPORT_SIZE);
             report[1] = (byte)(triggerFlags | (waveform ? 0 : enhancedRumble ? 0x02 : 0x03));
             report[2] = (byte)ledFlags;
             report[39] = (byte)(!waveform && enhancedRumble ? 0x04 : 0);
@@ -239,48 +245,57 @@ final class DualSenseReport {
             return report;
         }
 
-        byte[] audio(boolean headphones, boolean muted) {
+        byte[] audio(boolean headphones, boolean muted) { return audioInto(headphones, muted, null); }
+        byte[] audioInto(boolean headphones, boolean muted, byte[] out) {
             if (!audio) { state[5] = 80; state[6] = 61; state[7] = 64; state[10] = 0; }
             audio = true; microphoneMuted = muted;
             // L/R to the headset, or the right speaker channel to the built-in speaker.
             state[8] = (byte)((state[8] & 0xcf) | (headphones ? 0 : 0x30));
-            return build(0, 0);
+            return buildInto(0, 0, out);
         }
-        byte[] audioControl(byte[] packet) {
+        byte[] audioControl(byte[] packet) { return audioControlInto(packet, null); }
+        byte[] audioControlInto(byte[] packet, byte[] out) {
             if (!DualSenseAudioPacket.validControl(packet) || packet[1] != 2) return null;
             for (int i = 0; i < 4; i++) if ((packet[4] & (0x10 << i)) != 0) state[5 + i] = packet[6 + i];
             if ((packet[5] & 1) != 0) state[9] = packet[10];
             if ((packet[5] & 2) != 0) state[10] = packet[11];
-            return build(0, 0);
+            return buildInto(0, 0, out);
         }
-        byte[] waveform(boolean enabled) {
+        byte[] waveform(boolean enabled) { return waveformInto(enabled, null); }
+        byte[] waveformInto(boolean enabled, byte[] out) {
             waveform = enabled;
             // Do not replay an emulated effect remembered before waveform playback.
             state[3] = state[4] = 0;
-            return build(0, 0);
+            return buildInto(0, 0, out);
         }
 
-        byte[] rumble(short lowFrequency, short highFrequency) {
+        byte[] rumble(short lowFrequency, short highFrequency) { return rumbleInto(lowFrequency, highFrequency, null); }
+        byte[] rumbleInto(short lowFrequency, short highFrequency, byte[] out) {
             if (waveform) return null;
             int shift = enhancedRumble ? 8 : 9;
             state[3] = (byte)((highFrequency & 0xFFFF) >> shift);
             state[4] = (byte)((lowFrequency & 0xFFFF) >> shift);
-            return build(0, 0);
+            return buildInto(0, 0, out);
         }
 
-        byte[] led(byte r, byte g, byte b) {
+        byte[] led(byte r, byte g, byte b) { return ledInto(r, g, b, null); }
+        byte[] ledInto(byte r, byte g, byte b, byte[] out) {
             state[45] = r;
             state[46] = g;
             state[47] = b;
-            return build(0, 0x04);
+            return buildInto(0, 0x04, out);
         }
 
-        byte[] player(int playerNumber) {
+        byte[] player(int playerNumber) { return playerInto(playerNumber, null); }
+        byte[] playerInto(int playerNumber, byte[] out) {
             state[44] = playerNumber < 0 ? 0 : (byte)(0x20 | PLAYER_LIGHTS[playerNumber % PLAYER_LIGHTS.length]);
-            return build(0, 0x10);
+            return buildInto(0, 0x10, out);
         }
 
         byte[] adaptiveTriggers(byte flags, byte typeLeft, byte typeRight, byte[] left, byte[] right) {
+            return adaptiveTriggersInto(flags, typeLeft, typeRight, left, right, null);
+        }
+        byte[] adaptiveTriggersInto(byte flags, byte typeLeft, byte typeRight, byte[] left, byte[] right, byte[] out) {
             int triggerFlags = flags & (LEFT_TRIGGER | RIGHT_TRIGGER);
             if (triggerFlags == 0 ||
                     ((triggerFlags & LEFT_TRIGGER) != 0 && (left == null || left.length != EFFECT_SIZE)) ||
@@ -296,7 +311,7 @@ final class DualSenseReport {
                 state[22] = typeLeft;
                 System.arraycopy(left, 0, state, 23, EFFECT_SIZE);
             }
-            return build(triggerFlags, 0);
+            return buildInto(triggerFlags, 0, out);
         }
 
         byte[] reset() {
@@ -304,7 +319,7 @@ final class DualSenseReport {
             Arrays.fill(state, (byte)0);
             state[0] = 0x02;
             state[11] = state[22] = 0x05;
-            return build(LEFT_TRIGGER | RIGHT_TRIGGER, 0x14);
+            return buildInto(LEFT_TRIGGER | RIGHT_TRIGGER, 0x14, null);
         }
     }
 }

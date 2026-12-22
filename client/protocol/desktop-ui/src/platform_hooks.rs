@@ -67,6 +67,8 @@ pub struct PlatformHooks {
     pub offers_714: fn() -> bool,
     pub self_update_checks: fn() -> bool,
     pub kms_active: fn() -> bool,
+    /// Gamescope and direct KMS fill the output even with a saved Windowed preference.
+    pub fills_screen: fn() -> bool,
     /// macOS: whether this run's fullscreen windows go to a Space (started with Window's Own Space).
     pub fullscreen_spaces: fn() -> bool,
     /// `(power_saving_name, high_performance_name)` on Windows multi-GPU systems.
@@ -96,12 +98,17 @@ const DEFAULT_HOOKS: PlatformHooks = PlatformHooks {
         None
     },
     #[cfg(not(test))]
-    pyrowave_probe: |_, _, _| Some(Err("PyroWave GPU probing is not available on this platform".to_owned())),
+    pyrowave_probe: |_, _, _| {
+        Some(Err(
+            "PyroWave GPU probing is not available on this platform".to_owned(),
+        ))
+    },
     enhance_probe: |_| Some(false),
     metalfx_supported: || false,
     offers_714: || cfg!(windows),
     self_update_checks: || cfg!(windows),
     kms_active: || false,
+    fills_screen: || false,
     fullscreen_spaces: || false,
     gpu_pair: || None,
     video_driver: String::new,
@@ -121,6 +128,12 @@ const DEFAULT_HOOKS: PlatformHooks = PlatformHooks {
 impl Default for PlatformHooks {
     fn default() -> Self {
         DEFAULT_HOOKS
+    }
+}
+
+impl PlatformHooks {
+    pub(crate) fn windowed_stream(&self, mode: crate::config::WindowMode) -> bool {
+        mode == crate::config::WindowMode::Windowed && !(self.fills_screen)()
     }
 }
 

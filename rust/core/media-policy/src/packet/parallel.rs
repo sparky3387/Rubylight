@@ -30,6 +30,7 @@ unsafe impl Sync for Job {}
 struct PoolState {
     generation: u64,
     job: *const Job,
+    to_claim: usize,
     #[cfg(test)]
     shutdown: bool,
 }
@@ -47,10 +48,13 @@ struct Pool {
     submit: Mutex<()>,
     lock: Mutex<PoolState>,
     wake: Condvar,
-    /// Background workers still executing the active job. Stored on `&'static Pool`
+    /// Outstanding worker slots, including unclaimed slots until the caller
+    /// closes the job to new claims. Stored on `&'static Pool`
     /// (never on the caller's stack `Job`) so the last worker can safely acquire
     /// `done_lock` and notify `done_cvar` after decrementing `remaining` to 0.
     remaining: AtomicUsize,
+    #[cfg(test)]
+    worker_claims: AtomicUsize,
     done_lock: Mutex<()>,
     done_cvar: Condvar,
 }
@@ -72,11 +76,14 @@ impl Pool {
             lock: Mutex::new(PoolState {
                 generation: 0,
                 job: std::ptr::null(),
+                to_claim: 0,
                 #[cfg(test)]
                 shutdown: false,
             }),
             wake: Condvar::new(),
             remaining: AtomicUsize::new(0),
+            #[cfg(test)]
+            worker_claims: AtomicUsize::new(0),
             done_lock: Mutex::new(()),
             done_cvar: Condvar::new(),
         }
@@ -99,6 +106,7 @@ impl Pool {
     }
 
     fn worker_loop(&'static self) {
+        raise_above_normal();
         let mut seen = 0u64;
         loop {
             let job_ptr = {
@@ -108,7 +116,7 @@ impl Pool {
                     if state.shutdown {
                         return;
                     }
-                    if state.generation != seen && !state.job.is_null() {
+                    if state.generation != seen && !state.job.is_null() && state.to_claim > 0 {
                         break;
                     }
                     state = self
@@ -117,8 +125,11 @@ impl Pool {
                         .unwrap_or_else(PoisonError::into_inner);
                 }
                 seen = state.generation;
+                state.to_claim -= 1;
                 state.job
             };
+            #[cfg(test)]
+            self.worker_claims.fetch_add(1, Ordering::Relaxed);
             {
                 // SAFETY: The submitting thread keeps `Job` alive on its stack until
                 // `self.remaining` reaches 0. Every access to `job` finishes before we
@@ -176,18 +187,38 @@ impl Pool {
             panicked: AtomicBool::new(false),
         };
 
-        self.remaining.store(workers, Ordering::Relaxed);
+        let needed = (count - 1).min(workers);
+        self.remaining.store(needed, Ordering::Relaxed);
         {
             let mut state = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
             state.job = &job as *const Job;
             state.generation = state.generation.wrapping_add(1);
-            self.wake.notify_all();
+            state.to_claim = needed;
+            if needed >= workers {
+                self.wake.notify_all();
+            } else {
+                for _ in 0..needed {
+                    self.wake.notify_one();
+                }
+            }
         }
 
         // Calling thread executes chunks alongside workers.
         run_job(&job);
 
-        // Wait for all workers to finish before clearing `state.job` and dropping `job`.
+        // All chunks have been taken. Close the job under the same lock used
+        // by workers to claim it. Sleeping workers no longer have to wake just
+        // to discover there is nothing left to do. Anyone who already copied
+        // the stack pointer still owns a slot and must finish before we return.
+        let unclaimed = {
+            let mut state = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
+            state.job = std::ptr::null();
+            std::mem::take(&mut state.to_claim)
+        };
+        if unclaimed != 0 {
+            self.remaining.fetch_sub(unclaimed, Ordering::AcqRel);
+        }
+
         // Brief spin avoids a kernel park when workers finish within a few microseconds.
         let mut spins = 0u32;
         while self.remaining.load(Ordering::Acquire) != 0 {
@@ -209,11 +240,6 @@ impl Pool {
             }
         }
 
-        {
-            let mut state = self.lock.lock().unwrap_or_else(PoisonError::into_inner);
-            state.job = std::ptr::null();
-        }
-
         let panicked = job.panicked.load(Ordering::Acquire);
         // Release `_submit` before potentially panicking so `self.submit` is never poisoned.
         drop(_submit);
@@ -223,6 +249,32 @@ impl Pool {
         );
     }
 }
+
+/// Raise this worker above normal priority: the submitting thread is the
+/// MMCSS-raised packetizer, which spins briefly then parks on `done_cvar`
+/// waiting for these workers, so workers left at normal priority invert the
+/// schedule — an MMCSS thread waits on background threads a busy system may
+/// not run. Above-normal keeps the half of each FEC/AEAD burst the workers
+/// own moving while the submitter waits, without the workers ever outranking
+/// the submitter's own class. A plain Win32 call (no `windows` crate dep in
+/// this portable crate); best-effort, and a no-op off Windows.
+#[cfg(windows)]
+fn raise_above_normal() {
+    // THREAD_PRIORITY_ABOVE_NORMAL.
+    const ABOVE_NORMAL: i32 = 1;
+    unsafe extern "system" {
+        fn GetCurrentThread() -> *mut std::ffi::c_void;
+        fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
+    }
+    // SAFETY: both calls take only the current-thread pseudo-handle (valid
+    // for the call) and a priority value; failure just leaves the default.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), ABOVE_NORMAL);
+    }
+}
+
+#[cfg(not(windows))]
+fn raise_above_normal() {}
 
 #[inline]
 fn run_job(job: &Job) {
@@ -346,6 +398,29 @@ mod tests {
     }
 
     #[test]
+    fn finished_chunks_do_not_wait_for_workers_that_have_not_started() {
+        let pool: &'static Pool = Box::leak(Box::new(Pool::with_target(1)));
+        let (done, completion) = std::sync::mpsc::channel();
+        let caller = thread::spawn(move || {
+            let hits = [AtomicUsize::new(0), AtomicUsize::new(0)];
+            pool.for_each_with(1, 2, |i| {
+                hits[i].fetch_add(1, Ordering::Relaxed);
+            });
+            done.send(hits.map(AtomicUsize::into_inner)).unwrap();
+        });
+        // Delay the worker until the caller should be done. Start it even on
+        // timeout so a regression fails the test without stranding the caller.
+        let result = completion.recv_timeout(Duration::from_secs(2));
+        let worker = thread::spawn(move || pool.worker_loop());
+        caller.join().unwrap();
+        let claims = pool.worker_claims.load(Ordering::Relaxed);
+        pool.shutdown_for_test();
+        worker.join().unwrap();
+        assert_eq!(result.unwrap(), [1, 1]);
+        assert_eq!(claims, 0);
+    }
+
+    #[test]
     fn pool_with_partial_spawned_workers_completes_without_deadlock() {
         let test_pool: &'static Pool = Box::leak(Box::new(Pool::with_target(3)));
         // Simulate 2 of 3 worker spawns failing: only 1 worker actually starts.
@@ -410,5 +485,40 @@ mod tests {
         for handle in handles {
             handle.join().unwrap();
         }
+    }
+
+    #[test]
+    fn small_job_claims_only_needed_workers_and_leaves_excess_asleep() {
+        let pool: &'static Pool = Box::leak(Box::new(Pool::with_target(3)));
+        let workers = pool.ensure_workers();
+        assert_eq!(workers, 3);
+
+        let single_before = pool.worker_claims.load(std::sync::atomic::Ordering::SeqCst);
+        let single_hits = std::sync::atomic::AtomicUsize::new(0);
+        pool.for_each_with(workers, 1, |_| {
+            single_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(single_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(
+            pool.worker_claims.load(std::sync::atomic::Ordering::SeqCst) - single_before,
+            0,
+            "single-item work must run inline without waking any worker"
+        );
+
+        let pair_before = pool.worker_claims.load(std::sync::atomic::Ordering::SeqCst);
+        let barrier = std::sync::Barrier::new(2);
+        let pair_hits = std::sync::atomic::AtomicUsize::new(0);
+        pool.for_each_with(workers, 2, |idx| {
+            assert!(idx < 2);
+            barrier.wait();
+            pair_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert_eq!(pair_hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(
+            pool.worker_claims.load(std::sync::atomic::Ordering::SeqCst) - pair_before,
+            1,
+            "two-item job with 3 workers must claim only one worker"
+        );
+        pool.shutdown_for_test();
     }
 }

@@ -20,15 +20,14 @@ static CONTENT_RATE_VOTE_SLAB: MutexSlab<ContentRateVote> = MutexSlab::new();
 
 macro_rules! read_arr {
     ($env:expr, $arr:expr, $ty:ty, $zero:expr, $method:ident) => {{
-        let n = if $arr.is_null() {
-            0
-        } else {
-            $env.get_array_length($arr).unwrap_or(0)
-        }
-        .max(0) as usize;
+        let env = &*$env;
+        let n = crate::bridge::array_len(env, $arr).unwrap_or(0);
         let mut v = vec![$zero; n];
-        if n > 0 && $env.$method($arr, 0, &mut v).is_err() {
-            v.clear();
+        if n > 0 {
+            let res = env.$method($arr, 0, &mut v);
+            if crate::bridge::clear_err(env, res).is_none() {
+                v.clear();
+            }
         }
         v
     }};
@@ -42,11 +41,7 @@ fn throw_invalid_rate(env: &mut JNIEnv) {
 }
 
 fn write_longs(env: &mut JNIEnv, out: &JLongArray, values: &[i64]) -> jboolean {
-    let ok = !out.is_null()
-        && env
-            .get_array_length(out)
-            .is_ok_and(|n| n >= values.len() as i32);
-    jbool(ok && env.set_long_array_region(out, 0, values).is_ok())
+    jbool(crate::bridge::write_longs(env, out, values))
 }
 
 // --- Slab Lifecycle (0=HoldStamp, 1=RefreshSlots, 2=ArrHalfRate, 3=ContentRateVote) ---
@@ -213,15 +208,17 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_framePa
     next: jboolean,
     due_ns: jlong,
     vsync_ns: jlong,
+    vsync_interval_ns: jlong,
     fps_milli_hz: jint,
 ) -> jlong {
     if next == JNI_FALSE {
         return video_pacing::frame_interval_ns(fps_milli_hz).unwrap_or(-1);
     }
-    video_pacing::next_frame_time_ns_milli_hz(due_ns, vsync_ns, fps_milli_hz).unwrap_or_else(|| {
-        throw_invalid_rate(&mut env);
-        0
-    })
+    video_pacing::next_frame_time_ns_for_vsync(due_ns, vsync_ns, vsync_interval_ns, fps_milli_hz)
+        .unwrap_or_else(|| {
+            throw_invalid_rate(&mut env);
+            0
+        })
 }
 
 #[unsafe(no_mangle)]
@@ -298,10 +295,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_refresh
     lead_ns: jlong,
     out: JLongArray,
 ) -> jboolean {
-    if out.is_null() {
-        return JNI_FALSE;
-    }
-    let Ok(len) = env.get_array_length(&out) else {
+    let Some(len) = crate::bridge::array_len(&env, &out) else {
         return JNI_FALSE;
     };
     if len < 3 {

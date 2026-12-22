@@ -24,8 +24,9 @@
   let fastStartupOff = $state(false);
   /** `fix.last.at` before this console asked for a fix; a new one is its result. */
   let awaiting = $state<{ previous: number | null } | null>(null);
-  let timer: ReturnType<typeof setTimeout>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let alive = true;
+  let requestId = 0;
   onDestroy(() => { alive = false; clearTimeout(timer); });
 
   const CHECK_ICONS: Record<Tone, IconName> = { ok: 'check', warn: 'alert', danger: 'x', neutral: 'info' };
@@ -40,9 +41,12 @@
 
   async function load(refresh = false) {
     clearTimeout(timer);
+    const id = ++requestId;
     if (!alive) return;
     try {
-      power = checkPowerStatus(await api.power.status(refresh));
+      const next = checkPowerStatus(await api.power.status(refresh));
+      if (!alive || id !== requestId) return;
+      power = next;
       loadError = '';
       // The host marks the fix running before it answers 202, so a status that
       // is not running has its result, or lost it when the host restarted.
@@ -52,12 +56,13 @@
         awaiting = null;
         if (lost) notify('Rubylight restarted before it reported the Wake-on-LAN changes. Check again to see the settings now.', 'danger');
         else if (done.errors.length) notify('Some Wake-on-LAN changes failed. The wake status lists them.', 'danger');
-        else notify('Wake-on-LAN changes applied.', 'ok');
       }
     } catch (error) {
+      if (!alive || id !== requestId) return;
       loadError = reason(error);
     } finally {
-      if (alive && !document.hidden) {
+      if (alive && id === requestId && !document.hidden) {
+        clearTimeout(timer);
         // A poll, not someone at the console (sleep after idle). The countdown moves every minute.
         timer = setTimeout(() => marked(load), pending ? 2000 : 30000);
       }
@@ -82,7 +87,6 @@
     try {
       const result = await api.power.fixWake(changes, turnOff);
       if (result.changes.length) awaiting = { previous };
-      else notify('Nothing to change: the wake settings are already on.', 'ok');
     } catch (error) {
       failed('Wake-on-LAN changes not applied', error);
       // The adapters changed since the check: show what a fix would do now.
@@ -95,7 +99,8 @@
   onMount(() => {
     const visibility = () => {
       clearTimeout(timer);
-      if (!document.hidden) void load();
+      if (document.hidden) requestId++;
+      else void load();
     };
     document.addEventListener('visibilitychange', visibility);
     void load();
@@ -203,13 +208,8 @@
 <style>
   /* Setting rows reach the panel's edges, above the status. */
   .settings {
-    margin: calc(-1 * var(--space-5)) calc(-1 * var(--space-5)) var(--space-4);
+    margin: calc(-1 * var(--space-4)) calc(-1 * var(--space-4)) var(--space-4);
     border-bottom: 1px solid var(--line);
-  }
-  @media (max-width: 520px) {
-    .settings {
-      margin: calc(-1 * var(--space-4)) calc(-1 * var(--space-4)) var(--space-4);
-    }
   }
   .fix {
     display: grid;

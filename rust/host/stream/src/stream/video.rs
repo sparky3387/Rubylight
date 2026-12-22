@@ -72,18 +72,6 @@ pub(super) fn output_wait<E: EncoderOutput>(
     }
 }
 
-/// Return a finished streamed frame's unit buffers to the frame pool and keep
-/// the emptied outer vector for the next frame (`VideoPacketizer::streamed_in`).
-pub(super) fn recycle_streamed_pieces(
-    streamed: butterpollo_media_policy::packet::StreamedFrame,
-) -> Vec<Vec<u8>> {
-    let mut pieces = streamed.take_pieces();
-    for buf in pieces.drain(..) {
-        butterpollo_win_graphics::frame_pool::give(buf);
-    }
-    pieces
-}
-
 /// Whether an output poll before `deadline` cannot overshoot it: only a poll
 /// that can block (AMF's QueryOutput, for its 1 ms timeout) must leave room.
 pub(super) fn poll_fits(
@@ -308,12 +296,19 @@ pub(super) trait EncoderOutput {
     fn backlog(&self) -> usize;
     fn backlog_limit(&self) -> usize;
     fn log_stall(&self);
+    fn input_pending(&self) -> bool {
+        false
+    }
     fn device_removed(&self) -> Option<DeviceLost> {
         None
     }
     /// An event that ends a wait for output, armed by this call.
     fn output_event(&self) -> Option<&butterpollo_win_graphics::timing::Signal> {
         None
+    }
+    /// An empty poll made progress and needs another output wake.
+    fn output_held(&self) -> bool {
+        false
     }
     /// A poll can wait in the driver.
     fn poll_blocks(&self) -> bool {
@@ -341,11 +336,17 @@ impl EncoderOutput for Encoder {
     fn log_stall(&self) {
         self.log_stall();
     }
+    fn input_pending(&self) -> bool {
+        self.input_pending()
+    }
     fn device_removed(&self) -> Option<DeviceLost> {
         self.device_removed()
     }
     fn output_event(&self) -> Option<&butterpollo_win_graphics::timing::Signal> {
         self.output_event()
+    }
+    fn output_held(&self) -> bool {
+        self.output_held()
     }
     fn poll_blocks(&self) -> bool {
         self.poll_blocks()
@@ -361,7 +362,7 @@ pub(super) struct EncoderRecovery {
     /// Counts failure events, not rebuilds: a sequence that fails, rebuilds
     /// and fails again has two epochs even though `failing` never cleared.
     pub(super) failure_epoch: u64,
-    pub(super) backlog_since: Option<Instant>,
+    pub(super) full_backlog: Option<encoder_backlog::StallTimer>,
     pub(super) recreations: u32,
     pub(super) device_loss: Option<DeviceLost>,
     /// Latch set when a failed or device-lost encoder had already fallen back
@@ -444,6 +445,11 @@ impl EncoderRecovery {
     ) -> Result<Vec<butterpollo_win_graphics::encoder::Encoded>> {
         #[cfg(any(debug_assertions, test))]
         let output = self.stall.output(output, now())?;
+        // A capture or repeat wait can collect the next frame before
+        // poll_full runs again. Any output ends the previous stall.
+        if !output.is_empty() {
+            self.full_backlog = None;
+        }
         encoder_progress(&mut self.failing, !output.is_empty(), now())?;
         Ok(output)
     }
@@ -506,38 +512,44 @@ impl EncoderRecovery {
         if self.failing.is_none() {
             self.recreations = 0;
         }
-        let limit = butterpollo_media_policy::stream_policy::encoder_stall_limit(self.recreations);
-        let backlog_since = *self.backlog_since.get_or_insert_with(&now);
+        let mut timer = self
+            .full_backlog
+            .take()
+            .unwrap_or_else(|| encoder_backlog::StallTimer::new(now()));
         // The host can be descheduled while the GPU finishes its work. Poll
         // before declaring a stall, or a late wake destroys healthy output
         // and unnecessarily restarts the encoder.
         let output = self.collect(encoder, warnings, &now)?;
         if !output.is_empty() {
-            self.backlog_since = None;
             return Ok(Some(output));
         }
         // collect can have dropped a failed encoder or requested device
         // recovery. Let the session handle that before looking for a stall.
-        if encoder.is_none() || self.device_loss.is_some() {
-            self.backlog_since = None;
+        let Some(active) = encoder.as_ref().filter(|_| self.device_loss.is_none()) else {
+            return Ok(None);
+        };
+        let at = now();
+        // A removed device can never complete its conversion. Keep its
+        // recovery ahead of any allowance for waiting on that fence.
+        if timer.elapsed(at)
+            >= butterpollo_media_policy::stream_policy::encoder_stall_limit(self.recreations)
+            && let Some(loss) = active.device_removed()
+        {
+            self.compute_fell_back |= active.compute_fell_back();
+            self.device_loss = Some(loss);
+            self.record_failure(at);
             return Ok(None);
         }
-        if now().duration_since(backlog_since) >= limit {
-            self.backlog_since = None;
-            let active = encoder.as_ref().unwrap();
+        if timer.expired(at, self.recreations, || active.input_pending()) {
             self.compute_fell_back |= active.compute_fell_back();
-            if let Some(loss) = active.device_removed() {
-                self.device_loss = Some(loss);
-                self.record_failure(now());
-                return Ok(None);
-            }
             let since = self.record_failure(now());
             if now().duration_since(since) >= ENCODER_RECOVERY {
                 return Err(EncoderFailure("the encoder stopped returning frames").into());
             }
-            warnings.set("encoder_recovery", format!("The encoder returned no frame for {} ms; recreating the same encoder while the picture freezes. Lower game GPU load or update the graphics driver if this repeats.", limit.as_millis()));
+            let wait_ms = timer.elapsed(at).as_millis();
+            warnings.set("encoder_recovery", format!("The encoder returned no frame for {wait_ms} ms; recreating the same encoder while the picture freezes. Lower game GPU load or update the graphics driver if this repeats."));
             tracing::warn!(
-                wait_ms = limit.as_millis(),
+                wait_ms,
                 recreation = self.recreations + 1,
                 recovery_ms = now().duration_since(since).as_millis(),
                 "encoder stall recovery"
@@ -547,6 +559,7 @@ impl EncoderRecovery {
             *encoder = None;
             return Ok(None);
         }
+        self.full_backlog = Some(timer);
         Ok(Some(output))
     }
 }
@@ -599,7 +612,7 @@ fn phase_interval(
     picture: Option<Duration>,
     mean: Option<Duration>,
     display_hz: Option<u32>,
-) -> Option<Duration> {
+) -> Option<(Duration, Option<Duration>)> {
     let (source_picture, source_mean) = effective_phase_source(period, picture, mean, display_hz);
     let mut sync = s.phase_sync.lock().unwrap();
     sync.set_source(source_picture, source_mean, period);
@@ -626,7 +639,7 @@ fn phase_interval(
             "phase lock applied"
         );
     }
-    Some(interval)
+    Some((interval, sync.step_interval()))
 }
 
 /// A switch the session loop refused or could not make: the stream keeps `from`, codes
@@ -757,7 +770,7 @@ impl Media {
                 let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
                     workers.coop_watch = crate::nucleus::Watch::start(&h, &s)?;
                     #[cfg(any(test, feature = "test-support"))]
-                    if let Some(fixture) = &h.reconnect_fixture {
+                    if let Some(fixture) = h.reconnect_fixture() {
                         workers.fixture_preparation = s.launch.preparation.lock().unwrap().take();
                         return fixture.stream(&m, &h, &s);
                     }
@@ -768,7 +781,11 @@ impl Media {
                         return Ok(());
                     }
                     leases.com = Some(ComGuard::new()?);
-                    leases.priority = Some(Priority::new());
+                    // This session thread drives the encode loop for the
+                    // stream's life, so it keeps the MMCSS boost `input`
+                    // preserves (18) instead of the cancelled one `new`
+                    // leaves (14); without MMCSS both raise the same way.
+                    leases.priority = Some(Priority::input());
                     leases.display_power = stream_display_power();
                     leases.streaming = Some(crate::win_bridge::enter_streaming_scope());
                     let Some(config) = session.configure(&mut workers)? else {
@@ -819,6 +836,12 @@ impl Media {
 /// The display-required power request a video stream holds; a refusal is
 /// logged and the stream goes on.
 fn stream_display_power() -> Option<butterpollo_win_io::wake::PowerRequest> {
+    // In a Remote Desktop (non-console) session the physical monitor belongs to the console
+    // user: a display-required request from this process would hold it on for the whole
+    // stream (#265). The console session's own streams keep the request as before.
+    if !butterpollo_win_io::process::is_console_session_for_virtual_hid_quiet() {
+        return None;
+    }
     butterpollo_win_io::wake::PowerRequest::display_required("Rubylight is streaming this PC")
         .inspect_err(|error| {
             tracing::warn!(error = %format!("{error:#}"), "the console display may switch off during the stream");

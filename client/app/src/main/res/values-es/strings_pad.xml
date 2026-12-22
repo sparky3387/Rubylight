@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">Igualar opacidad de zona</string>
     <string name="pad_zone_indicator_match_value">Igual (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">Opacidad del joystick</string>
+    <string name="pad_preset_overwrite">Sobrescribir</string>
+    <string name="pad_preset_overwrite_title">Sobrescribir preajuste</string>
+    <string name="pad_preset_overwrite_confirm">¿Reemplazar \"%1$s\" con el diseño actual? La versión anterior permanece en el historial.</string>
+    <string name="pad_preset_overwrite_exists">Ya existe un preajuste llamado \"%1$s\". ¿Reemplazarlo con el diseño actual? La versión anterior permanece en el historial.</string>
+    <string name="pad_preset_save_as_new">Guardar como nuevo</string>
+    <string name="pad_preset_history">Historial (%1$d)</string>
+    <string name="pad_preset_history_title">Restaurar versión anterior</string>
+    <string name="pad_preset_history_item">Versión %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">Horizontal</string>
+    <string name="pad_preset_history_portrait">Vertical</string>
+    <string name="pad_preset_undo_delete">Deshacer eliminación de \"%1$s\"</string>
 </resources>

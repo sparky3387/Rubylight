@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 i Vader 4 Pro (tryb Switch)</string>
     <string name="gyro_choice_custom">%1$s (własne)</string>
     <string name="gyro_choice_new">Nowy własny profil…</string>
-    <string name="gyro_mapping_saved">Zapisano. Działa od następnego strumienia.</string>
     <string name="gyro_profiles_title">Własne profile</string>
     <string name="gyro_profile_new">Nowy profil…</string>
     <string name="gyro_profile_edit">Edytuj</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">Kopia: %1$s</string>
     <string name="gyro_profile_delete_title">Usunąć ten profil?</string>
     <string name="gyro_profile_delete_message">Kontrolery używające %1$s wracają do Standard.</string>
-    <string name="gyro_profile_deleted">Usunięto profil</string>
     <string name="gyro_profile_create_title">Nowy profil żyroskopu</string>
     <string name="gyro_profile_edit_title">Edytuj profil żyroskopu</string>
     <string name="gyro_profile_help">Dla każdego kierunku odczytywanego przez grę wybierz oś kontrolera, która nim steruje, i odwróć ją, jeśli działa w złą stronę. Użyj każdej osi raz. Czułości przyspieszają lub spowalniają celowanie ruchem.</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">Odwróć</string>
     <string name="gyro_profile_horizontal">Czułość w poziomie</string>
     <string name="gyro_profile_vertical">Czułość w pionie</string>
-    <string name="gyro_profile_saved">Zapisano profil. Działa od następnego strumienia.</string>
 
     <!-- Ustawienia › Zaawansowane › Diagnostyka › Pokaż odczyty ruchu (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">Pokaż odczyty ruchu</string>

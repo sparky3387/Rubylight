@@ -10,12 +10,9 @@
 # Needs Inno Setup 6 (ISCC.exe): -Iscc, $env:ISCC, or a usual install folder. The release workflow
 # installs a pinned, hash-checked Inno Setup first.
 #
-# CODE SIGNING HOOK: there is no certificate yet, so nothing is signed. -SignCommand takes a sign
-# command with $f standing for the file (for example
-#   signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 /f cert.pfx /p ... $f
-# ), and ISCC signs the installer and its uninstaller with it (nightjar.iss, SignTool=nightjarsign).
-# nightjar.exe and the DLLs would be signed in package-windows.ps1 before the zip is packed, so the
-# zip and the installer keep carrying the same files.
+# With -SignCommand, ISCC signs the installer and uninstaller (nightjar.iss, SignTool=nightjarsign).
+# The command uses $f for the file.
+# scripts/sign-windows-release.ps1 verifies the signed exe and DLLs in the zip before calling us.
 #
 # -Smoke installs the result silently into a temporary folder, checks it against the zip, starts
 # `nightjar.exe --version` from it, upgrades it in place with a second run (a stale DLL goes, the

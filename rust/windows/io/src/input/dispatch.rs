@@ -44,6 +44,10 @@ impl Injector {
             return std::mem::take(&mut self.pending.errors);
         }
         self.pending.pad_batch.clear();
+        // Initialize the gamepad thread outside `SEND_ORDER` when a configured
+        // `guide_button_hotkey` triggers so lazy thread/device setup never stalls
+        // global keyboard/mouse dispatch.
+        self.ensure_gamepads_for_guide(events);
         let order = SEND_ORDER.lock().unwrap();
         for e in events {
             if is_gamepad_event(e) && !matches!(e, Event::Haptics(_)) {
@@ -64,6 +68,33 @@ impl Injector {
         self.flush_pad_batch();
         std::mem::take(&mut self.pending.errors)
     }
+    /// Pre-initializes `self.gamepads` outside `SEND_ORDER` when `events` will press
+    /// `guide_button_hotkey`.
+    fn ensure_gamepads_for_guide(&mut self, events: &[Event]) {
+        if self.gamepads.is_some() || !self.policy.controller || !self.client_controller_allowed {
+            return;
+        }
+        let Some(binding) = self.policy.guide_button_hotkey else {
+            return;
+        };
+        let mut preview = self.guide_hotkey;
+        let will_press = events.iter().any(|e| {
+            self.policy.allows(e)
+                && matches!(
+                    e,
+                    Event::Keyboard {
+                        key,
+                        down,
+                        modifiers,
+                        ..
+                    } if preview.on_key(Some(binding), *key, *modifiers, *down)
+                        == butterpollo_input_policy::guide_hotkey::GuideAction::PressGuide
+                )
+        });
+        if will_press {
+            let _ = self.gamepads();
+        }
+    }
     /// Drains the pass's scratch gamepad batch into the gamepad worker, preserving its
     /// backing allocation for subsequent passes.
     fn flush_pad_batch(&mut self) {
@@ -82,7 +113,7 @@ impl Injector {
         }
     }
     /// Add an event's keyboard and mouse input to the pass, or apply it.
-    fn stage(&mut self, e: &Event, order: &std::sync::MutexGuard<'_, ()>) -> Result<()> {
+    pub(super) fn stage(&mut self, e: &Event, order: &std::sync::MutexGuard<'_, ()>) -> Result<()> {
         if !self.policy.allows(e) {
             return Ok(());
         }
@@ -139,10 +170,17 @@ impl Injector {
                 }
                 if *down && !self.deferred_key_releases.is_empty() {
                     let target = mapped_keyboard_identity(&self.policy, *key, *modifiers);
-                    self.flush_deferred_keys_through_locked(order, target);
+                    self.flush_deferred_keys_for_down_locked(order, target);
                 }
             }
-            MouseButton { .. } if self.press_pending(false) => self.flush_and_sync_locked(order),
+            MouseButton { down, .. } => {
+                if self.press_pending(false) {
+                    self.flush_and_sync_locked(order);
+                }
+                if *down && !self.deferred_key_releases.is_empty() {
+                    self.flush_deferred_modifiers_locked(order);
+                }
+            }
             // Finish the absolute-mode click before relative input can press again.
             Relative { .. } if self.left_release.is_some() => {
                 self.flush_and_sync_locked(order);
@@ -150,8 +188,16 @@ impl Injector {
                     self.pending.errors.push(error);
                 }
             }
+            Text(_) if !self.deferred_key_releases.is_empty() => {
+                self.flush_deferred_modifiers_locked(order);
+            }
             // Touch and pen go through another call: keep them in order.
-            Touch { .. } | Pen { .. } => self.flush_and_sync_locked(order),
+            Touch { .. } | Pen { .. } => {
+                self.flush_and_sync_locked(order);
+                if !self.deferred_key_releases.is_empty() {
+                    self.flush_deferred_modifiers_locked(order);
+                }
+            }
             _ => {}
         }
         let start = self.pending.inputs.len();
@@ -227,9 +273,11 @@ impl Injector {
                 };
                 let denom_x = i64::from((w - 1).max(1));
                 let denom_y = i64::from((h - 1).max(1));
+                let rx = i64::from(px - left).clamp(0, denom_x);
+                let ry = i64::from(py - top).clamp(0, denom_y);
                 self.pending.push_auto(Self::mouse(
-                    ((i64::from(px - left) * 65535 + denom_x / 2) / denom_x) as i32,
-                    ((i64::from(py - top) * 65535 + denom_y / 2) / denom_y) as i32,
+                    ((rx * 65535 + denom_x / 2) / denom_x) as i32,
+                    ((ry * 65535 + denom_y / 2) / denom_y) as i32,
                     0,
                     MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
                 ));
@@ -345,7 +393,7 @@ impl Injector {
                         .on_key(guide_binding, *key, *modifiers, *down)
                     {
                         GuideAction::PressGuide => {
-                            if let Ok(pads) = self.gamepads() {
+                            if let Some(pads) = &self.gamepads {
                                 pads.set_guide_override(true);
                             }
                             return Ok(None);
@@ -409,9 +457,7 @@ impl Injector {
                     && !self.synthetic_tap_hold.is_zero()
                     && let Some(due) = self.deferred_key_release_due(key, Instant::now())
                 {
-                    if self.repeat.is_some_and(|(repeating, ..)| repeating == key) {
-                        self.repeat = None;
-                    }
+                    self.repeat_released(key);
                     self.deferred_key_releases
                         .push_back(DeferredKeyRelease { key, flags, due });
                     return Ok(None);
@@ -438,10 +484,20 @@ impl Injector {
                 } else {
                     // The client reported a modifier it never pressed as a
                     // key: press it around this key only, as Vibepollo does.
+                    // Keep the entire synthetic [ModDown, Target, ModUp] group
+                    // on SendInput whenever the wrapped target cannot use VHF HID.
                     let count = held.get(&(true, key)).copied().unwrap_or(0);
                     if count == 0 {
+                        // SAFETY: `input` was built by `self.key_scan` as `INPUT_KEYBOARD`.
+                        let route =
+                            if virtual_route::is_vhf_keyboard_input(unsafe { &input.Anonymous.ki })
+                            {
+                                MouseRoute::Auto
+                            } else {
+                                MouseRoute::Injection
+                            };
                         for item in Self::with_modifiers(input, modifiers, always_send_scancodes) {
-                            pending.push_auto(item);
+                            pending.push_routed(item, route);
                         }
                     }
                     held.insert((true, key), count + 1);
@@ -466,9 +522,7 @@ impl Injector {
                 self.keys.remove(&key);
                 self.key_flags.remove(&key);
                 self.key_pressed_at.remove(&key);
-                if self.repeat.is_some_and(|(repeating, ..)| repeating == key) {
-                    self.repeat = None;
-                }
+                self.repeat_released(key);
             }
             Text(s) => {
                 let mut units = [0u16; 2];
@@ -549,4 +603,42 @@ fn is_gamepad_event(e: &Event) -> bool {
             | Event::Battery { .. }
             | Event::Haptics(_)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use butterpollo_input_policy::guide_hotkey::GuideHotkey;
+
+    #[test]
+    fn guide_hotkey_preinitializes_gamepads_before_send_order() {
+        let mut injector = Injector::new(r"\\.\DISPLAY99", "vhf").unwrap();
+        injector.policy.controller = true;
+        injector.client_controller_allowed = true;
+        injector.policy.guide_button_hotkey = Some(GuideHotkey {
+            key: 0x7C, // F13
+            modifiers: 0,
+        });
+        injector.inject = |_| 0;
+
+        // Unrelated key does not spawn GamepadThread.
+        injector.ensure_gamepads_for_guide(&[Event::Keyboard {
+            key: 0x41,
+            down: true,
+            flags: 0,
+            modifiers: 0,
+        }]);
+        assert!(injector.gamepads.is_none());
+
+        // Matching guide hotkey initializes GamepadThread outside SEND_ORDER.
+        let errors = injector.apply_all(&[Event::Keyboard {
+            key: 0x7C,
+            down: true,
+            flags: 0,
+            modifiers: 0,
+        }]);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(injector.gamepads.is_some());
+        assert!(injector.guide_hotkey.is_pressed());
+    }
 }

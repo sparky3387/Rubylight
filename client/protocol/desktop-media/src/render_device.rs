@@ -1,13 +1,18 @@
 //! Render-device loss detection, recovery guard and reconnect state across the launcher and stream.
 
 use sdl3_sys::everything::*;
-#[cfg(any(windows, test, feature = "test-support"))]
+#[cfg(any(windows, target_os = "linux"))]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
+#[cfg(any(windows, target_os = "linux", test, feature = "test-support"))]
 use std::collections::VecDeque;
-#[cfg(any(windows, test, feature = "test-support"))]
+#[cfg(any(windows, target_os = "linux", test, feature = "test-support"))]
 use std::time::{Duration, Instant};
 
 use crate::media;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 use crate::stream::LaunchPlan;
 
 /// SDL's events after which the renderer's device is gone: made again by SDL with every texture
@@ -108,13 +113,13 @@ pub(crate) fn after_present_lost(present_failed: bool, device: &media::DeviceRef
     }
 }
 
-/// How often Windows' renderer may be made again (`App::recover_renderer`): a driver that loses
+/// How often the renderer may be made again (`App::recover_renderer`): a driver that loses
 /// every new device would otherwise have Nightjar make it again forever, showing nothing.
-#[cfg(any(windows, test, feature = "test-support"))]
+#[cfg(any(windows, target_os = "linux", test, feature = "test-support"))]
 #[derive(Default)]
 pub struct RemakeGuard(VecDeque<Instant>);
 
-#[cfg(any(windows, test, feature = "test-support"))]
+#[cfg(any(windows, target_os = "linux", test, feature = "test-support"))]
 impl RemakeGuard {
     pub const MOST: usize = 5;
     pub const WITHIN: Duration = Duration::from_secs(60);
@@ -137,28 +142,73 @@ impl RemakeGuard {
     }
 }
 
-/// Windows-only renderer recovery state stored on `App`.
-#[cfg(windows)]
+/// Renderer device-loss recovery state stored on `App` (Windows D3D11 and Linux Vulkan/OpenGL).
+#[cfg(any(windows, target_os = "linux"))]
 #[derive(Default)]
 pub struct Recovery {
-    /// SDL's Direct3D 11 device was lost or made again (`renderer_gone`), or `SDL_RenderPresent`
-    /// observed a removed device; the launcher's next frame runs `recover_renderer`.
+    /// SDL's render device was lost or reset (`renderer_gone`), or `SDL_RenderPresent` observed
+    /// a removed device; the launcher's next frame runs `recover_renderer`.
     pub lost: bool,
     /// Rate limit for renderer remakes (`RemakeGuard`).
     pub remakes: RemakeGuard,
-    /// References to lost D3D11 devices from ended streams or failed launcher presents, kept until
-    /// `recover_renderer` logs their removal reason and flushes deferred releases on them.
+    /// Windows: references to lost D3D11 devices from ended streams or failed launcher presents,
+    /// kept until `recover_renderer` logs their removal reason and flushes deferred releases on them.
+    #[cfg(windows)]
     pub lost_devices: Vec<media::DeviceRef>,
-    /// Mid-stream reconnect waiting for `recover_renderer` to replace the lost D3D11 renderer.
+    /// Mid-stream reconnect waiting for `recover_renderer` to replace the lost renderer.
     pub pending_reconnect: Option<LaunchPlan>,
+    /// Shared per-stream device-loss flags kept through asynchronous teardown so a decoder
+    /// reporting `VK_ERROR_DEVICE_LOST` after `Streaming` drops still triggers renderer recovery.
+    watched_losses: Vec<Arc<AtomicBool>>,
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 impl Recovery {
     pub fn is_lost(&self) -> bool {
-        self.lost || event_pending()
+        self.lost
+            || event_pending()
+            || self
+                .watched_losses
+                .iter()
+                .any(|flag| flag.load(Ordering::Acquire))
     }
 
+    /// Registers a stream/connect attempt's shared device-loss flag so late loss during async
+    /// teardown is still observed by the launcher loop. Deduplicates by `Arc::ptr_eq`.
+    pub fn watch_loss(&mut self, flag: Arc<AtomicBool>) {
+        if flag.load(Ordering::Acquire) {
+            self.lost = true;
+            return;
+        }
+        if !self.watched_losses.iter().any(|existing| Arc::ptr_eq(existing, &flag)) {
+            self.watched_losses.push(flag);
+        }
+    }
+
+    /// Promotes any fired watched flag into `self.lost` and retires flags whose producers have
+    /// all dropped (synchronized via `Arc::get_mut`).
+    pub fn poll_watched_losses(&mut self) {
+        self.watched_losses.retain_mut(|flag| {
+            if flag.load(Ordering::Acquire) {
+                self.lost = true;
+                return false;
+            }
+            if let Some(exclusive) = Arc::get_mut(flag) {
+                if *exclusive.get_mut() {
+                    self.lost = true;
+                }
+                return false;
+            }
+            true
+        });
+    }
+
+    /// Drops watched flags belonging to the replaced renderer after recovery.
+    pub fn clear_watched_losses(&mut self) {
+        self.watched_losses.clear();
+    }
+
+    #[cfg(windows)]
     pub fn remember_device(&mut self, device: media::DeviceRef) {
         if device.is_some() {
             self.lost_devices.push(device);
@@ -170,6 +220,7 @@ impl Recovery {
         self.pending_reconnect = Some(plan);
     }
 
+    #[cfg(windows)]
     pub fn check_launcher_present_failure(&mut self, present_failed: bool, device_raw: *mut std::ffi::c_void) -> bool {
         if event_pending() {
             return true;
@@ -207,8 +258,8 @@ mod tests {
         let exit = Exit::RenderDeviceLost(lost_reason().into());
         assert_eq!(
             exit.retryable(true),
-            cfg!(windows),
-            "Windows reconnects after renderer recovery"
+            cfg!(any(windows, target_os = "linux")),
+            "Windows and Linux reconnect after renderer recovery"
         );
         assert!(
             !exit.retryable(false),
@@ -248,6 +299,10 @@ mod tests {
             },
             display_luminance: None,
             hdr_calibration: None,
+            color_lut_store: Default::default(),
+            lut_assets_dir: std::path::PathBuf::new(),
+            display_id: String::new(),
+            display_name: String::new(),
             pacing: PacingMode::Immediate,
             vrr: false,
             hardware: crate::media::Hardware::None,
@@ -256,6 +311,7 @@ mod tests {
             dmabuf: false,
             kms_planes: false,
             metal_renderer: false,
+            gpu_renderer: false,
             color_decodable: (0, String::new()),
             base_decodable: color_probe::Base::software(),
             packed_modes: 0,
@@ -340,5 +396,32 @@ mod tests {
         assert!(after_present_lost_for(true, true, false), "SDL queued RENDER_DEVICE_LOST and returned false");
         assert!(after_present_lost_for(true, false, true), "DXGI_ERROR_DEVICE_RESET without SDL event");
         assert!(after_present_lost_for(false, false, true), "device already removed");
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn recovery_watched_loss_catches_late_teardown_loss_and_retires_clean_flags() {
+        let mut recovery = Recovery::default();
+        let late = Arc::new(AtomicBool::new(false));
+        let clean = Arc::new(AtomicBool::new(false));
+        recovery.watch_loss(late.clone());
+        recovery.watch_loss(late.clone()); // duplicate ignored so Arc::get_mut can still retire it
+        recovery.watch_loss(clean.clone());
+        assert_eq!(recovery.watched_losses.len(), 2);
+        assert!(!recovery.lost);
+
+        // Producer drops without signalling loss -> retired on poll without latching `lost`.
+        drop(clean);
+        recovery.poll_watched_losses();
+        assert_eq!(recovery.watched_losses.len(), 1);
+        assert!(!recovery.lost);
+
+        // Producer signals late loss during async teardown, then drops -> latches `lost` even if
+        // `Streaming` is already gone.
+        late.store(true, Ordering::Release);
+        drop(late);
+        recovery.poll_watched_losses();
+        assert!(recovery.lost, "late post-exit device loss must latch recovery.lost");
+        assert!(recovery.watched_losses.is_empty());
     }
 }

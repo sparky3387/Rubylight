@@ -1,12 +1,13 @@
 //! Console projections built atop merged libraries: Continue playing, Recents, Starred,
 //! game detail state, host lines, stream summaries, and classic-app reconciliation.
 
-use super::hidden::is_hidden;
+use super::hidden::{HiddenGames, MatchBy, install_key, is_hidden, not_hidden, saved_games};
 use super::merge::{Entry, Source};
-use super::{Favourite, Recent};
+use super::{Favourite, Recent, same_install};
 use crate::http::native_api::library::Game;
 use crate::http::native_api::session::{ActionId, Owner, Session, State};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// Whether a [`Continue`] item is actively streaming or suspended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +52,8 @@ pub fn continue_playing(sources: &[Source<'_>]) -> Vec<Continue> {
                 Playing::Running
             };
             if let Some(app) = &session.app {
-                let (cover_path, cover_version) = cover_for_app(source, &app.install_id, app.app_id);
+                let (cover_path, cover_version) =
+                    cover_for_app(source, &app.install_id, app.app_id);
                 let other_device = match session.owner {
                     Owner::OtherDevice => session
                         .playing_on
@@ -77,7 +79,8 @@ pub fn continue_playing(sources: &[Source<'_>]) -> Vec<Continue> {
             }
             if let Some(playing_on) = &session.playing_on {
                 let app = &playing_on.app;
-                let (cover_path, cover_version) = cover_for_app(source, &app.install_id, app.app_id);
+                let (cover_path, cover_version) =
+                    cover_for_app(source, &app.install_id, app.app_id);
                 out.push(Continue {
                     host: source.id,
                     host_uid: source.unique_id.to_owned(),
@@ -162,14 +165,9 @@ pub fn recently_shown(
             continue;
         };
         let Some(g) = source.library.and_then(|l| {
-            l.games.iter().find(|g| {
-                (!recent.install_id.is_empty()
-                    && !g.install_id.is_empty()
-                    && g.install_id.eq_ignore_ascii_case(&recent.install_id))
-                    || ((recent.install_id.is_empty() || g.install_id.is_empty())
-                        && recent.app_id != 0
-                        && g.app_id == recent.app_id)
-            })
+            l.games
+                .iter()
+                .find(|g| recent.matches_install(&g.install_id, g.app_id))
         }) else {
             continue;
         };
@@ -238,104 +236,145 @@ pub fn favourite_of(source: &Source<'_>, game: &Game) -> Option<Favourite> {
 /// Key to bookmark `(host, app_id)` from `sources`.
 pub fn favourite_for(sources: &[Source<'_>], host: u64, app_id: u32) -> Option<Favourite> {
     let source = sources.iter().find(|s| s.id == host)?;
-    let game = source
-        .library?
-        .games
-        .iter()
-        .find(|g| g.app_id == app_id)?;
+    let game = source.library?.games.iter().find(|g| g.app_id == app_id)?;
     favourite_of(source, game)
 }
 
 /// Whether `(source, game)` is in `favourites`.
 pub fn is_starred(source: &Source<'_>, game: &Game, favourites: &[Favourite]) -> bool {
-    let Some(target) = favourite_of(source, game) else {
-        return false;
-    };
-    favourites.iter().any(|f| f.same_game(&target))
+    !source.unique_id.is_empty()
+        && favourites.iter().any(|f| {
+            f.host == source.unique_id
+                && same_install(&f.install_id, &game.install_id, f.app_id == game.app_id)
+        })
 }
 
 /// Resolves stored `favourites` against `sources`, updating app_id/title from live libraries.
 pub fn favourite_games(sources: &[Source<'_>], favourites: &[Favourite]) -> Vec<Starred> {
-    let mut out = Vec::new();
-    let mut seen: Vec<Favourite> = Vec::new();
-    for fav in favourites {
+    let games = saved_games(favourites, sources, MatchBy::Starred);
+    let mut out = Vec::with_capacity(favourites.len());
+    // Compare each saved key with the resolved keys already shown, as in
+    // Favourite::same_game. Two different install IDs can share an app number.
+    let mut seen_ids = HashSet::new();
+    let mut seen_apps = HashMap::new();
+    for (fav, game) in favourites.iter().zip(games) {
+        let host = fav.host.as_str();
         let Some(source) = sources
             .iter()
-            .find(|s| s.paired && !s.unique_id.is_empty() && s.unique_id == fav.host)
+            .find(|s| MatchBy::Starred.accepts(s) && s.unique_id == host)
         else {
             continue;
         };
-        if seen.iter().any(|prev| prev.same_game(fav)) {
+        if seen_apps
+            .get(&(host, fav.app_id))
+            .is_some_and(|&bare| bare || fav.install_id.is_empty())
+            || (!fav.install_id.is_empty()
+                && seen_ids.contains(&(host, install_key(&fav.install_id))))
+        {
             continue;
         }
-        let (app_id, title, install_id) = if let Some(lib) = source.library {
-            let Some(g) = lib.games.iter().find(|g| {
-                (!fav.install_id.is_empty()
-                    && !g.install_id.is_empty()
-                    && g.install_id.eq_ignore_ascii_case(&fav.install_id))
-                    || ((fav.install_id.is_empty() || g.install_id.is_empty())
-                        && fav.app_id != 0
-                        && g.app_id == fav.app_id)
-            }) else {
-                continue;
-            };
-            if !g.installed.unwrap_or(true) {
-                continue;
-            }
-            (g.app_id, g.title.clone(), g.install_id.clone())
-        } else {
-            (fav.app_id, fav.title.clone(), fav.install_id.clone())
+        let (app_id, title, install_id) = match game {
+            Some(g) if g.installed != Some(false) => (g.app_id, &g.title, &g.install_id),
+            None if source.library.is_none() => (fav.app_id, &fav.title, &fav.install_id),
+            _ => continue,
         };
+        *seen_apps.entry((host, app_id)).or_default() |= install_id.is_empty();
+        if !install_id.is_empty() {
+            seen_ids.insert((host, install_key(install_id)));
+        }
         let resolved = Favourite {
             host: fav.host.clone(),
-            install_id,
+            install_id: install_id.clone(),
             app_id,
             title: title.clone(),
         };
-        seen.push(resolved.clone());
         out.push(Starred {
             host: source.id,
             host_name: source.name.to_owned(),
             online: source.online,
             app_id,
-            title,
+            title: title.clone(),
             favourite: resolved,
         });
     }
     out
 }
 
+/// Starred row on Home. Match hidden games against the first live app with that
+/// number, just like `not_hidden`, even when multiple installs share a number.
+pub fn favourites_shown(
+    sources: &[Source<'_>],
+    favourites: &[Favourite],
+    hidden: &[Favourite],
+) -> Vec<Starred> {
+    let mut shown = favourite_games(sources, favourites);
+    if hidden.is_empty() {
+        return shown;
+    }
+    // Building both library indexes costs more than a few dozen direct app lookups.
+    if shown.len() <= 64 {
+        shown.retain(|s| not_hidden(sources, s.host, s.app_id, hidden));
+        return shown;
+    }
+    let mut lookups = HashMap::new();
+    shown.retain(|star| {
+        let Some(source) = sources.iter().find(|s| s.id == star.host) else {
+            return true;
+        };
+        let (keys, first_ids) = lookups.entry(star.host).or_insert_with(|| {
+            let keys = HiddenGames::new(source, hidden);
+            let mut first_ids = HashMap::new();
+            if let Some(lib) = source.library
+                && hidden.iter().any(|h| h.host == source.unique_id)
+            {
+                first_ids.reserve(lib.games.len());
+                for game in &lib.games {
+                    first_ids
+                        .entry(game.app_id)
+                        .or_insert(game.install_id.as_str());
+                }
+            }
+            (keys, first_ids)
+        });
+        !keys.contains(
+            first_ids.get(&star.app_id).copied().unwrap_or(""),
+            star.app_id,
+        )
+    });
+    shown
+}
+
 /// Looks up the merged entry key owning `(host, app_id)`.
 pub fn entry_key_of(entries: &[Entry], host: u64, app_id: u32) -> Option<&String> {
     entries
         .iter()
-        .find(|e| e.copies.iter().any(|c| c.host == host && c.app_id == app_id))
+        .find(|e| {
+            e.copies
+                .iter()
+                .any(|c| c.host == host && c.app_id == app_id)
+        })
         .map(|e| &e.key)
 }
 
 /// Best known unix timestamp (seconds) when `entry` was last played across stores and local recents.
 pub fn last_played(entry: &Entry, sources: &[Source<'_>], recents: &[Recent]) -> Option<u64> {
-    let recent_ts = recents
-        .iter()
-        .filter(|r| {
-            entry.copies.iter().any(|c| {
-                let host_matches = sources
-                    .iter()
-                    .find(|s| s.id == c.host)
-                    .is_some_and(|s| s.unique_id == r.host)
-                    || c.host_uid == r.host;
-                host_matches
-                    && ((!c.install_id.is_empty()
-                        && !r.install_id.is_empty()
-                        && c.install_id.eq_ignore_ascii_case(&r.install_id))
-                        || ((c.install_id.is_empty() || r.install_id.is_empty())
-                            && r.app_id != 0
-                            && c.app_id == r.app_id))
-            })
-        })
-        .map(|r| r.at)
-        .max();
-    entry.last_played().into_iter().chain(recent_ts).max()
+    let mut latest = entry.last_played();
+    for recent in recents {
+        if latest.is_some_and(|at| at >= recent.at) {
+            continue;
+        }
+        if entry.copies.iter().any(|copy| {
+            recent.matches_install(&copy.install_id, copy.app_id)
+                && (copy.host_uid == recent.host
+                    || sources
+                        .iter()
+                        .find(|s| s.id == copy.host)
+                        .is_some_and(|s| s.unique_id == recent.host))
+        }) {
+            latest = Some(recent.at);
+        }
+    }
+    latest
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -432,9 +471,7 @@ pub fn detail(source: &Source<'_>, app_id: u32, native: bool) -> Detail {
     } else if active_session {
         let other_title = session
             .and_then(|s| s.app.as_ref().map(|a| a.title.clone()))
-            .or_else(|| {
-                session.and_then(|s| s.playing_on.as_ref().map(|p| p.app.title.clone()))
-            });
+            .or_else(|| session.and_then(|s| s.playing_on.as_ref().map(|p| p.app.title.clone())));
         (GameState::Idle, EndAction::None, other_title, false)
     } else if game_running {
         (GameState::Running, end_for_owner, None, false)
@@ -521,6 +558,41 @@ pub fn recheck_running(named: Option<i32>, now: Option<i32>) -> Running {
         (None, Some(_)) => Running::Same,
         _ => Running::Gone,
     }
+}
+
+/// [`recheck_running`] for a confirmed Quit game. A prompt opened for a game only the library
+/// marks running names nothing (`named` None, serverinfo shows it to its owner alone), and the
+/// PC still runs it while the library says so: the quit goes ahead rather than doing nothing.
+pub fn recheck_quit(named: Option<i32>, now: Option<i32>, library_running: bool) -> Running {
+    match recheck_running(named, now) {
+        Running::Gone if named.is_none() && library_running => Running::Same,
+        running => running,
+    }
+}
+
+/// Whether `app_id` runs on the PC for another device only: the library marks the PC's current
+/// game running whoever owns it, while serverinfo names it only to its owner. With serverinfo read
+/// (`serverinfo_running` Some) and nothing in it for this device, and no session of the game here,
+/// there is nothing of this device's to resume: a `/resume` is refused as no longer running.
+pub fn runs_for_another_device(
+    source: &Source<'_>,
+    app_id: u32,
+    serverinfo_running: Option<Option<i32>>,
+) -> bool {
+    let Some(None) = serverinfo_running else {
+        return false;
+    };
+    let library_running = source
+        .library
+        .and_then(|l| l.games.iter().find(|g| g.app_id == app_id))
+        .is_some_and(|g| g.running);
+    let session_active = source.session.is_some_and(|s| {
+        matches!(
+            s.state,
+            State::Preparing | State::Launching | State::Streaming | State::Suspended
+        )
+    });
+    source.online && source.paired && library_running && !session_active
 }
 
 /// Adjacent index when removing an item at `index` from a list of length `len`.

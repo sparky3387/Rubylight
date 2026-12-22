@@ -4,8 +4,6 @@ import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import android.app.Application;
-
 import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nvstream.jni.FileTransferBridge;
 
@@ -13,9 +11,6 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
@@ -31,8 +26,6 @@ import java.util.concurrent.atomic.AtomicInteger;
  * The controller on a fake transfer list that keeps the Rust list's rules (one upload and two downloads at a
  * time, retry only after a failure or cancel) and answers each run as the test says.
  */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class FileTransferControllerTest {
     private static final HostEndpoint HOST = new HostEndpoint("pc", "10.0.0.2", 47989, 47984, "pem", "client",
             new byte[0], new byte[0]);

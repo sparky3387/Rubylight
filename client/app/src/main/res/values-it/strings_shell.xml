@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">Portatile</string>
     <string name="title_control_center_scale">Dimensione del Centro di controllo</string>
     <string name="summary_control_center_scale">Regola la dimensione del Centro di controllo durante lo stream senza scalare il video del gioco. Automatico segue la Scala interfaccia.</string>
+    <string name="host_menu_hibernate">Iberna PC</string>
+    <string name="host_hibernate_title">Ibernare %1$s?</string>
+    <string name="host_hibernate_message">Il PC salva la sessione su disco e si spegne.</string>
+    <string name="host_hibernate_action">Iberna</string>
+    <string name="host_hibernate_accepted">%1$s è in ibernazione</string>
+    <string name="host_hibernate_refused_title">Impossibile ibernare %1$s</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s potrebbe comunque ibernarsi</string>
+    <string name="title_home_artwork">Sfondo Home</string>
+    <string name="summary_home_artwork">Mostra lo sfondo del gioco in evidenza dietro Home. Disattivalo per uno sfondo semplice; le copertine e le pagine dei giochi restano invariate.</string>
+    <string name="host_menu_manage">Gestisci PC</string>
 </resources>

@@ -1,10 +1,10 @@
 //! Steam Streaming Microphone routing, driver installation, format matching, and gain capping.
 use super::{
-    ACTIVE,
+    ACTIVE, ReleaseOutcome, clear_pending_capture_before,
     format::{describe_format, sample_layout},
-    hooks, pending,
+    hooks, notify_watch_with,
     policy::{Endpoint, Policy, ROLES, defaults_for, endpoints_for, enumerator},
-    save,
+    watch,
 };
 use anyhow::{Context, Result, bail};
 use butterpollo_config::config::Config;
@@ -26,9 +26,11 @@ pub fn steam_microphone(endpoints: &[Endpoint]) -> Option<&Endpoint> {
 }
 
 // Serialize microphone changes with playback routing and driver installation.
-// The flag is only read/written while ACTIVE is locked. The separate journal
+// Updated with `Release` while `ACTIVE` is locked; read with `Acquire` (including by
+// unlocked `save()` / `seed_capture_before()` under `JOURNAL_FILE`). The separate journal
 // outlives the playback route and is restored even if playback ends first.
-static MICROPHONE_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(super) static MICROPHONE_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 pub(super) fn microphone_path(directory: &Path) -> PathBuf {
     directory.join("microphone-recovery.json")
@@ -45,20 +47,60 @@ pub(super) fn microphone_pending(
 }
 
 pub(super) fn microphone_owns_recording(directory: &Path) -> bool {
-    MICROPHONE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed)
-        || microphone_pending(directory)
-            .map(|pending| pending.is_some())
-            .unwrap_or(true)
+    microphone_owns_recording_with(&MICROPHONE_ACTIVE, directory)
+}
+
+pub(super) fn microphone_owns_recording_with(
+    mic_active: &std::sync::atomic::AtomicBool,
+    directory: &Path,
+) -> bool {
+    if mic_active.load(std::sync::atomic::Ordering::Acquire) {
+        return true;
+    }
+    match microphone_pending(directory) {
+        Ok(pending) => pending.is_some(),
+        Err(error) if error.is::<serde_json::Error>() => {
+            let path = microphone_path(directory);
+            let corrupt = path.with_extension("json.corrupt");
+            tracing::warn!(
+                path = %path.display(),
+                quarantine = %corrupt.display(),
+                error = %error,
+                "corrupt microphone recovery journal; quarantining and releasing capture recovery"
+            );
+            if let Err(rename_error) = std::fs::rename(&path, &corrupt) {
+                tracing::warn!(
+                    path = %path.display(),
+                    quarantine = %corrupt.display(),
+                    error = %rename_error,
+                    "failed to quarantine corrupt microphone recovery journal"
+                );
+            }
+            false
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "failed to read microphone recovery journal; assuming microphone still owns recording"
+            );
+            true
+        }
+    }
 }
 
 fn restore_microphone(directory: &Path) -> Result<()> {
-    restore_microphone_inner(directory, false)
+    restore_microphone_inner_report(directory, false).0
 }
 
-fn restore_microphone_inner(directory: &Path, quiet_retry: bool) -> Result<()> {
-    let policy = Policy::new()?;
+fn restore_microphone_inner_report(directory: &Path, quiet_retry: bool) -> (Result<()>, bool) {
+    let policy = match Policy::new() {
+        Ok(policy) => policy,
+        Err(error) => return (Err(error), false),
+    };
+    let active = endpoints_for(eCapture).unwrap_or_default();
     restore_microphone_with_logging(
         directory,
+        &active,
         || defaults_for(eCapture),
         |id, role| policy.set_default(id, role),
         quiet_retry,
@@ -71,23 +113,59 @@ pub(super) fn restore_microphone_with(
     read_defaults: impl Fn() -> Result<[Option<String>; 3]>,
     set_default: impl Fn(&str, ERole) -> Result<()>,
 ) -> Result<()> {
-    restore_microphone_with_logging(directory, read_defaults, set_default, false)
+    restore_microphone_with_logging(directory, &[], read_defaults, set_default, false).0
+}
+
+#[cfg(test)]
+pub(super) fn restore_microphone_with_endpoints(
+    directory: &Path,
+    active: &[Endpoint],
+    read_defaults: impl Fn() -> Result<[Option<String>; 3]>,
+    set_default: impl Fn(&str, ERole) -> Result<()>,
+) -> (Result<()>, bool) {
+    restore_microphone_with_logging(directory, active, read_defaults, set_default, false)
 }
 
 fn restore_microphone_with_logging(
     directory: &Path,
+    active: &[Endpoint],
     read_defaults: impl Fn() -> Result<[Option<String>; 3]>,
     set_default: impl Fn(&str, ERole) -> Result<()>,
     quiet_retry: bool,
-) -> Result<()> {
+) -> (Result<()>, bool) {
     use butterpollo_media_policy::audio_defaults::MicrophoneDefaults;
-    let Some(journal) = microphone_pending(directory)? else {
-        return Ok(());
+    let journal = match microphone_pending(directory) {
+        Ok(Some(journal)) => journal,
+        Ok(None) => return (Ok(()), false),
+        Err(error) => return (Err(error), false),
     };
-    let current = read_defaults()?;
+    let current = match read_defaults() {
+        Ok(current) => current,
+        Err(error) => return (Err(error), false),
+    };
     let mut failed = None;
     let mut attempted = Vec::new();
+    let mut called_set_default = false;
     for (index, target) in journal.restore(&current) {
+        let role = butterpollo_media_policy::audio_defaults::ROLE_NAMES[index];
+        // An empty enumeration is a failed one, not proof every device is
+        // absent: only skip when active capture endpoints were listed.
+        if !active.is_empty()
+            && !active
+                .iter()
+                .any(|endpoint| endpoint.id.eq_ignore_ascii_case(&target))
+        {
+            // The saved microphone is not present (unplugged or disabled):
+            // don't call SetDefaultEndpoint for it, or Windows fires
+            // default-change notifications even though nothing changes (#259).
+            failed.get_or_insert_with(|| {
+                anyhow::anyhow!(
+                    "microphone default ({role}) still waiting for its device to return"
+                )
+            });
+            continue;
+        }
+        called_set_default = true;
         match set_default(&target, ROLES[index]) {
             Ok(()) => attempted.push((index, target)),
             Err(error) => {
@@ -137,11 +215,17 @@ fn restore_microphone_with_logging(
     // Keep the original journal on any failure. Successful roles no longer
     // point to our endpoint and are therefore left alone on the next retry.
     if let Some(error) = failed {
-        return Err(error.context("restoring the previous microphone"));
+        return (
+            Err(error.context("restoring the previous microphone")),
+            called_set_default,
+        );
     }
-    butterpollo_session::state::write_json(
-        &microphone_path(directory),
-        &Option::<MicrophoneDefaults>::None,
+    (
+        butterpollo_session::state::write_json(
+            &microphone_path(directory),
+            &Option::<MicrophoneDefaults>::None,
+        ),
+        called_set_default,
     )
 }
 
@@ -155,7 +239,7 @@ impl MicrophoneRoute {
         use butterpollo_media_policy::audio_defaults::MicrophoneDefaults;
         let _com = crate::os_helpers::ComGuard::new()?;
         let active = ACTIVE.lock().unwrap();
-        if MICROPHONE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        if MICROPHONE_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
             bail!("a client microphone already owns the recording defaults");
         }
         if active
@@ -178,25 +262,23 @@ impl MicrophoneRoute {
         let result = (|| -> Result<()> {
             // Once forwarding owns recording restoration, the older playback
             // snapshot must not undo the choices saved at microphone start.
-            if let Some(mut playback) = pending(directory) {
-                playback.capture_before = Default::default();
-                save(directory, &playback)?;
-            }
+            clear_pending_capture_before(directory)?;
             for index in journal.apply(&current) {
                 policy.set_default(&selected.id, ROLES[index])?;
             }
             Ok(())
         })();
         if let Err(error) = result {
-            if restore_microphone(directory).is_ok() {
-                let _ = hooks::mark_microphone(false);
-                super::watch::notify_restore_resolved();
-            } else {
-                super::watch::arm_pending_restore();
-            }
-            return Err(error);
+            return cleanup_failed_microphone_acquire_with(
+                active,
+                || restore_microphone(directory),
+                || hooks::mark_microphone(false),
+                watch::arm_pending_restore,
+                watch::notify_restore_resolved,
+                error,
+            );
         }
-        MICROPHONE_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+        MICROPHONE_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
         tracing::info!(device = %selected.name, "client microphone selected as the Windows recording default");
         Ok(Self {
             directory: directory.into(),
@@ -205,37 +287,90 @@ impl MicrophoneRoute {
 }
 impl Drop for MicrophoneRoute {
     fn drop(&mut self) {
-        let _active = ACTIVE.lock().unwrap();
-        MICROPHONE_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
-        let result =
-            crate::os_helpers::ComGuard::new().and_then(|_| restore_microphone(&self.directory));
-        if let Err(error) = result {
-            tracing::warn!(%error, "microphone defaults could not be restored yet; watching for the previous device to return");
-            super::watch::arm_pending_restore();
-        } else {
-            let _ = hooks::mark_microphone(false);
-            super::watch::notify_restore_resolved();
-        }
+        finish_microphone_drop_with(
+            &ACTIVE,
+            &MICROPHONE_ACTIVE,
+            || crate::os_helpers::ComGuard::new().and_then(|_| restore_microphone(&self.directory)),
+            || hooks::mark_microphone(false),
+            watch::arm_pending_restore,
+            watch::notify_restore_resolved,
+        );
     }
+}
+
+pub(super) fn cleanup_failed_microphone_acquire_with<T>(
+    active_guard: std::sync::MutexGuard<'_, Option<super::Active>>,
+    restore_fn: impl FnOnce() -> Result<()>,
+    mark_mic_off: impl FnOnce() -> Result<()>,
+    arm_watch: impl FnOnce(),
+    notify_resolved: impl FnOnce(),
+    error: anyhow::Error,
+) -> Result<T> {
+    let restored = restore_fn().is_ok();
+    if restored {
+        let _ = mark_mic_off();
+    }
+    // Drop `ACTIVE` before waking the watcher so its immediate pass never bounces off `try_lock()`.
+    drop(active_guard);
+    notify_watch_with(
+        if restored {
+            ReleaseOutcome::Resolved
+        } else {
+            ReleaseOutcome::ArmWatch
+        },
+        arm_watch,
+        notify_resolved,
+    );
+    Err(error)
+}
+
+pub(super) fn finish_microphone_drop_with(
+    active: &std::sync::Mutex<Option<super::Active>>,
+    mic_active: &std::sync::atomic::AtomicBool,
+    restore_fn: impl FnOnce() -> Result<()>,
+    mark_mic_off: impl FnOnce() -> Result<()>,
+    arm_watch: impl FnOnce(),
+    notify_resolved: impl FnOnce(),
+) {
+    let outcome = {
+        let _active = active.lock().unwrap();
+        mic_active.store(false, std::sync::atomic::Ordering::Release);
+        match restore_fn() {
+            Ok(()) => {
+                let _ = mark_mic_off();
+                ReleaseOutcome::Resolved
+            }
+            Err(error) => {
+                tracing::warn!(%error, "microphone defaults could not be restored yet; watching for the previous device to return");
+                ReleaseOutcome::ArmWatch
+            }
+        }
+    };
+    // Notify the watcher after `ACTIVE` is unlocked so an immediate recovery pass never
+    // bounces off `ACTIVE.try_lock()`.
+    notify_watch_with(outcome, arm_watch, notify_resolved);
 }
 
 pub fn recover_microphone(directory: &Path) -> Result<()> {
-    recover_microphone_inner(directory, false)
+    recover_microphone_inner_report(directory, false).0
 }
 
-pub(super) fn recover_microphone_quiet(directory: &Path) -> Result<()> {
-    recover_microphone_inner(directory, true)
+pub(super) fn recover_microphone_quiet_report(directory: &Path) -> (Result<()>, bool) {
+    recover_microphone_inner_report(directory, true)
 }
 
-fn recover_microphone_inner(directory: &Path, quiet_retry: bool) -> Result<()> {
-    let _active = ACTIVE
-        .try_lock()
-        .map_err(|_| anyhow::anyhow!("audio routing is busy"))?;
-    if MICROPHONE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-        bail!("microphone routing is in use");
+fn recover_microphone_inner_report(directory: &Path, quiet_retry: bool) -> (Result<()>, bool) {
+    let Ok(_active) = ACTIVE.try_lock() else {
+        return (Err(anyhow::anyhow!("audio routing is busy")), false);
+    };
+    if MICROPHONE_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return (Err(anyhow::anyhow!("microphone routing is in use")), false);
     }
-    let _com = crate::os_helpers::ComGuard::new()?;
-    restore_microphone_inner(directory, quiet_retry)
+    let _com = match crate::os_helpers::ComGuard::new() {
+        Ok(com) => com,
+        Err(error) => return (Err(error), false),
+    };
+    restore_microphone_inner_report(directory, quiet_retry)
 }
 
 // Serializes Steam Streaming Microphone driver installations without holding
@@ -272,7 +407,7 @@ impl SavedDefaults {
                 }
             }
         }
-        if MICROPHONE_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+        if MICROPHONE_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
             targets[1] = Default::default();
         } else {
             for slot in &mut targets[1] {

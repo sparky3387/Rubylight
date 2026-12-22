@@ -11,15 +11,10 @@ import com.limelight.nvstream.http.ComputerDetails;
 
 import org.junit.Before;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.util.Arrays;
 
 /** GET /coop and POST /coop/join as native_api.rs envelopes them from coop.rs, and their problems. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = android.app.Application.class)
 public class NativeCoopTest {
     private final NativeApiFixtures.FakeTransport transport = new NativeApiFixtures.FakeTransport();
 
@@ -33,7 +28,7 @@ public class NativeCoopTest {
 
     private NativeApiClient client() {
         ComputerDetails host = NativeApiFixtures.nativeHost("pc", "PC", true);
-        return new NativeApiClient(transport, HostEndpoint.of(host, "unique", NativeApiFixtures.crypto()));
+        return new NativeApiClient(transport, NativeApiFixtures.endpoint(host, "unique", NativeApiFixtures.crypto()));
     }
 
     private static NativeApiException error(String code, int status, String message) {

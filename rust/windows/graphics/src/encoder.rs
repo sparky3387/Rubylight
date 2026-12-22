@@ -1,9 +1,9 @@
 //! The video encoder of a stream.
 //!
-//! [`Encoder`] is AMF on an AMD GPU and NVENC on an NVIDIA GPU for H.264,
-//! HEVC and AV1, and PyroWave's own encoder for PyroWave streams. There is no
-//! other encoder to fall back to: when the GPU's encoder cannot start, that
-//! is the error the stream reports.
+//! [`Encoder`] is AMF on an AMD GPU, NVENC on an NVIDIA GPU and Intel Quick
+//! Sync (QSV) on an Intel GPU for H.264, HEVC and AV1, and PyroWave's own
+//! encoder for PyroWave streams. There is no other encoder to fall back to:
+//! when the GPU's encoder cannot start, that is the error the stream reports.
 
 use crate::capture::{GpuImage, Image};
 use anyhow::{Context, Result};
@@ -14,12 +14,14 @@ mod types;
 use types::require_encoding_among;
 pub use types::{Encoded, SizeTooLarge, Unit, focus_cursor, scale_cursor_hotspot};
 use types::{
-    amf_failed, attach_warnings, backend, nvenc_failed, require_encoding_gpu, retries_on_graphics,
+    amf_failed, attach_warnings, backend, nvenc_failed, qsv_failed, require_encoding_gpu,
+    retries_on_graphics,
 };
 
 pub enum Encoder {
     Amf(Box<crate::amf::Encoder>),
     Nvenc(Box<crate::nvenc::Encoder>),
+    Qsv(Box<crate::qsv::Encoder>),
     Pyrowave(Box<crate::pyrowave::Encoder>),
 }
 impl Encoder {
@@ -31,14 +33,14 @@ impl Encoder {
         match self {
             Self::Amf(encoder) => encoder.set_frame_cap(bytes, floor),
             Self::Nvenc(encoder) => encoder.set_frame_cap(bytes, floor),
-            Self::Pyrowave(_) => None,
+            Self::Qsv(_) | Self::Pyrowave(_) => None,
         }
     }
     pub fn frame_cap(&self) -> Option<u64> {
         match self {
             Self::Amf(encoder) => encoder.frame_cap(),
             Self::Nvenc(encoder) => encoder.frame_cap(),
-            Self::Pyrowave(_) => None,
+            Self::Qsv(_) | Self::Pyrowave(_) => None,
         }
     }
     /// The largest inter frame sent as encoded; AMF and NVENC encode a larger
@@ -47,7 +49,7 @@ impl Encoder {
         match self {
             Self::Amf(encoder) => encoder.set_cut_limit(bytes),
             Self::Nvenc(encoder) => encoder.set_cut_limit(bytes),
-            Self::Pyrowave(_) => {}
+            Self::Qsv(_) | Self::Pyrowave(_) => {}
         }
     }
     /// Inter frames encoded again as keyframes since the encoder opened.
@@ -55,14 +57,14 @@ impl Encoder {
         match self {
             Self::Amf(encoder) => encoder.reencoded_cuts(),
             Self::Nvenc(encoder) => encoder.reencoded_cuts(),
-            Self::Pyrowave(_) => 0,
+            Self::Qsv(_) | Self::Pyrowave(_) => 0,
         }
     }
     pub fn keyframes_over_cap(&self) -> u64 {
         match self {
             Self::Amf(encoder) => encoder.keyframes_over_cap(),
             Self::Nvenc(encoder) => encoder.keyframes_over_cap(),
-            Self::Pyrowave(_) => 0,
+            Self::Qsv(_) | Self::Pyrowave(_) => 0,
         }
     }
     /// How far under the pace-based target AMF's frame cap or NVENC's VBV is
@@ -71,23 +73,24 @@ impl Encoder {
         match self {
             Self::Amf(encoder) => encoder.keyframe_cap_scale(),
             Self::Nvenc(encoder) => encoder.keyframe_cap_scale(),
-            Self::Pyrowave(_) => 1.,
+            Self::Qsv(_) | Self::Pyrowave(_) => 1.,
         }
     }
     pub fn set_hdr_metadata(&mut self, metadata: butterpollo_media_policy::hdr::Metadata) {
         match self {
             Self::Amf(encoder) => encoder.set_hdr_metadata(metadata),
             Self::Nvenc(encoder) => encoder.set_hdr_metadata(metadata),
+            Self::Qsv(encoder) => encoder.set_hdr_metadata(metadata),
             Self::Pyrowave(_) => {}
         }
     }
     /// The receiver's display peak, for dynamic metadata that names a target
-    /// display. PyroWave carries none.
+    /// display. QSV and PyroWave carry none.
     pub fn set_hdr_target(&mut self, nits: u16) {
         match self {
             Self::Amf(encoder) => encoder.set_hdr_target(nits),
             Self::Nvenc(encoder) => encoder.set_hdr_target(nits),
-            Self::Pyrowave(_) => {}
+            Self::Qsv(_) | Self::Pyrowave(_) => {}
         }
     }
     /// Clamp encoder `[white_nits, linear_scale]` allowing Windows' desktop HDR
@@ -111,17 +114,19 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.luminance = luminance,
             Self::Nvenc(e) => e.set_luminance(luminance),
+            Self::Qsv(e) => e.set_luminance(luminance),
             Self::Pyrowave(e) => e.luminance = luminance,
         }
     }
     /// The next picture repeats the one last encoded. PyroWave sizes a new
     /// picture from the previous new one and caches static repeat bitstreams;
-    /// AMF and NVENC reuse the last converted GPU surface when the source and
+    /// AMF, NVENC, and QSV reuse the last converted frame when the source and
     /// conversion inputs match.
     pub fn set_repeat(&mut self, repeat: bool) {
         match self {
             Self::Amf(e) => e.set_repeat(repeat),
             Self::Nvenc(e) => e.set_repeat(repeat),
+            Self::Qsv(e) => e.set_repeat(repeat),
             Self::Pyrowave(e) => e.repeat = repeat,
         }
     }
@@ -185,98 +190,118 @@ impl Encoder {
                 warnings.clone(),
                 allow_compute,
             )?))
-        } else if backend(&image.gpu, tuning)? == "nvenc" {
-            // As on AMF: convert on the compute queue and encode on its D3D12
-            // device, or on the graphics queue when that is unavailable.
-            let compute = if crate::nvenc::supports_compute(config)
-                && allow_compute
-                && crate::compute::shareable(&image.texture)
-            {
-                match crate::compute::Compute::for_device_for_config(&image.gpu.device, tuning) {
-                    Ok(compute) => Some(compute),
-                    Err(error) => {
-                        warnings.set("encoder_conversion", &format!("NVENC compute conversion unavailable ({error:#}); converting on the graphics queue. A busy game can delay frames; lower its GPU load or update the NVIDIA driver."));
+        } else {
+            match backend(&image.gpu, tuning, config)? {
+                "nvenc" => {
+                    // As on AMF: convert on the compute queue and encode on its D3D12
+                    // device, or on the graphics queue when that is unavailable.
+                    let compute = if crate::nvenc::supports_compute(config)
+                        && allow_compute
+                        && crate::compute::shareable(&image.texture)
+                    {
+                        match crate::compute::Compute::for_device_for_config(
+                            &image.gpu.device,
+                            tuning,
+                        ) {
+                            Ok(compute) => Some(compute),
+                            Err(error) => {
+                                warnings.set("encoder_conversion", &format!("NVENC compute conversion unavailable ({error:#}); converting on the graphics queue. A busy game can delay frames; lower its GPU load or update the NVIDIA driver."));
+                                None
+                            }
+                        }
+                    } else {
+                        if crate::nvenc::supports_compute(config) && allow_compute {
+                            warnings.set("encoder_conversion", "NVENC compute conversion unavailable: the capture texture cannot be shared. Converting on the graphics queue; lower game GPU load or update the NVIDIA driver if frames are delayed.");
+                        }
                         None
-                    }
-                }
-            } else {
-                if crate::nvenc::supports_compute(config) && allow_compute {
-                    warnings.set("encoder_conversion", "NVENC compute conversion unavailable: the capture texture cannot be shared. Converting on the graphics queue; lower game GPU load or update the NVIDIA driver if frames are delayed.");
-                }
-                None
-            };
-            let created = match crate::nvenc::Encoder::new_gpu(
-                config,
-                image.gpu.clone(),
-                tuning,
-                warnings,
-                compute.clone(),
-            ) {
-                // Past the session limit the graphics queue's device fails
-                // the same way, so it is not tried.
-                Err(error) if crate::nvenc::falls_back_to_d3d11(compute.is_some(), &error) => {
-                    warnings.set("encoder_conversion", &format!("NVENC on the compute queue's D3D12 device failed ({error:#}); converting on the graphics queue. Lower game GPU load or update the NVIDIA driver (522.25 or newer) if frames are delayed."));
-                    crate::nvenc::Encoder::new_gpu(
+                    };
+                    let created = match crate::nvenc::Encoder::new_gpu(
                         config,
                         image.gpu.clone(),
                         tuning,
                         warnings,
-                        None,
-                    )
-                }
-                created => created,
-            };
-            match created {
-                Ok(mut encoder) => {
-                    if compute.is_some() && !encoder.converts_on_compute() {
-                        encoder.mark_compute_fallback();
+                        compute.clone(),
+                    ) {
+                        // Past the session limit the graphics queue's device fails
+                        // the same way, so it is not tried.
+                        Err(error)
+                            if crate::nvenc::falls_back_to_d3d11(compute.is_some(), &error) =>
+                        {
+                            warnings.set("encoder_conversion", &format!("NVENC on the compute queue's D3D12 device failed ({error:#}); converting on the graphics queue. Lower game GPU load or update the NVIDIA driver (522.25 or newer) if frames are delayed."));
+                            crate::nvenc::Encoder::new_gpu(
+                                config,
+                                image.gpu.clone(),
+                                tuning,
+                                warnings,
+                                None,
+                            )
+                        }
+                        created => created,
+                    };
+                    match created {
+                        Ok(mut encoder) => {
+                            if compute.is_some() && !encoder.converts_on_compute() {
+                                encoder.mark_compute_fallback();
+                            }
+                            Self::Nvenc(Box::new(encoder))
+                        }
+                        Err(error) => return Err(nvenc_failed(error, &image.gpu.display.adapter)),
                     }
-                    Self::Nvenc(Box::new(encoder))
                 }
-                Err(error) => return Err(nvenc_failed(error, &image.gpu.display.adapter)),
-            }
-        } else {
-            // Colour conversion on a compute queue keeps running beside a
-            // game that fills the GPU's graphics queue.
-            // AMF rejects 4:4:4 regardless of which queue converts the input.
-            let compute = if !config.yuv444
-                && allow_compute
-                && crate::compute::shareable(&image.texture)
-            {
-                match crate::compute::Compute::for_device_for_config(&image.gpu.device, tuning) {
-                    Ok(compute) => Some(compute),
-                    Err(error) => {
-                        warnings.set("encoder_conversion", &format!("AMF compute conversion unavailable ({error:#}); converting on the graphics queue. A busy game can delay frames; lower its GPU load or update the AMD driver."));
+                "qsv" => {
+                    let encoder =
+                        crate::qsv::Encoder::new_device_options(config, image.gpu.clone(), tuning)
+                            .map_err(|error| qsv_failed(error, &image.gpu.display.adapter))?;
+                    Self::Qsv(Box::new(encoder))
+                }
+                "amf" => {
+                    // Colour conversion on a compute queue keeps running beside a
+                    // game that fills the GPU's graphics queue.
+                    // AMF rejects 4:4:4 regardless of which queue converts the input.
+                    let compute = if !config.yuv444
+                        && allow_compute
+                        && crate::compute::shareable(&image.texture)
+                    {
+                        match crate::compute::Compute::for_device_for_config(
+                            &image.gpu.device,
+                            tuning,
+                        ) {
+                            Ok(compute) => Some(compute),
+                            Err(error) => {
+                                warnings.set("encoder_conversion", &format!("AMF compute conversion unavailable ({error:#}); converting on the graphics queue. A busy game can delay frames; lower its GPU load or update the AMD driver."));
+                                None
+                            }
+                        }
+                    } else {
+                        if !config.yuv444 && allow_compute {
+                            warnings.set("encoder_conversion", "AMF compute conversion unavailable: the capture texture cannot be shared. Converting on the graphics queue; lower game GPU load or update the AMD driver if frames are delayed.");
+                        }
                         None
+                    };
+                    let created = match crate::amf::Encoder::new_gpu(
+                        config,
+                        image.gpu.clone(),
+                        tuning,
+                        compute.clone(),
+                    ) {
+                        Err(error) if compute.is_some() && retries_on_graphics(&error) => {
+                            warnings.set("encoder_conversion", &format!("AMF compute queue initialization failed ({error:#}); retrying conversion on the graphics queue. Lower game GPU load or update the AMD driver if frames are delayed."));
+                            crate::amf::Encoder::new_gpu(config, image.gpu.clone(), tuning, None)
+                        }
+                        created => created,
+                    };
+                    match created {
+                        Ok(mut encoder) => {
+                            attach_warnings(&mut encoder.warnings, warnings);
+                            Self::Amf(Box::new(encoder))
+                        }
+                        Err(error) => {
+                            warnings.clear("encoder_conversion");
+                            return Err(amf_failed(error, &image.gpu.display.adapter));
+                        }
                     }
                 }
-            } else {
-                if !config.yuv444 && allow_compute {
-                    warnings.set("encoder_conversion", "AMF compute conversion unavailable: the capture texture cannot be shared. Converting on the graphics queue; lower game GPU load or update the AMD driver if frames are delayed.");
-                }
-                None
-            };
-            let created = match crate::amf::Encoder::new_gpu(
-                config,
-                image.gpu.clone(),
-                tuning,
-                compute.clone(),
-            ) {
-                Err(error) if compute.is_some() && retries_on_graphics(&error) => {
-                    warnings.set("encoder_conversion", &format!("AMF compute queue initialization failed ({error:#}); retrying conversion on the graphics queue. Lower game GPU load or update the AMD driver if frames are delayed."));
-                    crate::amf::Encoder::new_gpu(config, image.gpu.clone(), tuning, None)
-                }
-                created => created,
-            };
-            match created {
-                Ok(mut encoder) => {
-                    attach_warnings(&mut encoder.warnings, warnings);
-                    Self::Amf(Box::new(encoder))
-                }
-                Err(error) => {
-                    warnings.clear("encoder_conversion");
-                    return Err(amf_failed(error, &image.gpu.display.adapter));
-                }
+                other => anyhow::bail!("unsupported encoder backend {other}"),
             }
         };
         // An HDR desktop (FP16, or PQ that an SDR stream tone-maps) too.
@@ -294,6 +319,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.encode_gpu(image, idr, bitrate),
             Self::Nvenc(e) => e.encode_gpu(image, idr, bitrate),
+            Self::Qsv(e) => e.encode_gpu(image, idr, bitrate),
             Self::Pyrowave(e) => e.encode_gpu(image, idr, bitrate),
         }
     }
@@ -302,6 +328,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.converts_on_compute(),
             Self::Nvenc(e) => e.converts_on_compute(),
+            Self::Qsv(_) => false,
             Self::Pyrowave(e) => e.converts_on_compute(),
         }
     }
@@ -314,6 +341,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.accepts_gpu_device(image),
             Self::Nvenc(e) => e.accepts_gpu_device(image),
+            Self::Qsv(e) => e.matches_capture_device(image),
             Self::Pyrowave(e) => e.accepts_gpu_device(image),
         }
     }
@@ -323,6 +351,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.matches_capture_device(image),
             Self::Nvenc(e) => e.matches_capture_device(image),
+            Self::Qsv(e) => e.matches_capture_device(image),
             Self::Pyrowave(e) => e.matches_capture_device(image),
         }
     }
@@ -330,6 +359,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.pending(),
             Self::Nvenc(e) => e.pending(),
+            Self::Qsv(_) => false,
             Self::Pyrowave(e) => e.pending(),
         }
     }
@@ -340,7 +370,16 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.output_event(),
             Self::Nvenc(e) => e.output_event(),
+            Self::Qsv(_) => None,
             Self::Pyrowave(e) => e.output_event(),
+        }
+    }
+    /// An empty poll consumed output and needs another wake or a lock retry.
+    pub fn output_held(&self) -> bool {
+        match self {
+            Self::Amf(e) => e.output_held(),
+            Self::Nvenc(e) => e.output_held(),
+            _ => false,
         }
     }
     /// A poll can wait in the driver: AMF's output thread owns QueryOutput,
@@ -348,16 +387,32 @@ impl Encoder {
     pub fn poll_blocks(&self) -> bool {
         match self {
             Self::Amf(e) => e.poll_blocks(),
-            Self::Nvenc(_) | Self::Pyrowave(_) => false,
+            Self::Nvenc(_) | Self::Qsv(_) | Self::Pyrowave(_) => false,
         }
     }
-    /// When the encoder accepted the input of the last encode call, after
-    /// its colour conversion.
+    /// When the encoder consumed the input of the last encode call, after
+    /// its colour conversion: it encoded the picture, served it from its
+    /// repeat cache, or deliberately dropped it on a guard (PyroWave's
+    /// frame budget, see [`Self::take_dropped`]). A refusal -- AMF shedding
+    /// a picture its full queue would not take -- leaves the stamp
+    /// unchanged, so the caller offers the same picture again.
     pub fn last_submitted(&self) -> Option<std::time::Instant> {
         match self {
             Self::Amf(e) => e.last_submitted(),
             Self::Nvenc(e) => e.last_submitted(),
+            Self::Qsv(e) => e.last_submitted(),
             Self::Pyrowave(e) => e.last_submitted(),
+        }
+    }
+    /// Whether the last `encode_gpu` deliberately dropped its picture
+    /// instead of encoding or refusing it; consumed (the submission stamp
+    /// advanced, see [`Self::last_submitted`]) and never to be offered
+    /// again. Only PyroWave drops this way (its frame-budget guard); AMF,
+    /// NVENC and QSV encode or refuse. Taken: reports once per drop.
+    pub fn take_dropped(&mut self) -> bool {
+        match self {
+            Self::Amf(_) | Self::Nvenc(_) | Self::Qsv(_) => false,
+            Self::Pyrowave(encoder) => encoder.take_budget_dropped(),
         }
     }
     /// Frames the GPU encoder has accepted and not yet finished.
@@ -365,6 +420,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.backlog(),
             Self::Nvenc(e) => e.backlog(),
+            Self::Qsv(_) => 0,
             Self::Pyrowave(e) => e.backlog(),
         }
     }
@@ -372,6 +428,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.backlog_limit(),
             Self::Nvenc(e) => e.backlog_limit(),
+            Self::Qsv(_) => 1,
             Self::Pyrowave(e) => e.backlog_limit(),
         }
     }
@@ -387,10 +444,15 @@ impl Encoder {
             _ => None,
         }
     }
+    /// Whether a GPU fence still prevents the encoder reading its oldest input.
+    pub fn input_pending(&self) -> bool {
+        matches!(self, Self::Nvenc(e) if e.input_pending())
+    }
     pub fn log_stall(&self) {
         match self {
             Self::Amf(encoder) => encoder.log_stall(),
             Self::Nvenc(encoder) => encoder.log_stall(),
+            Self::Qsv(encoder) => encoder.log_stall(),
             Self::Pyrowave(_) => {}
         }
     }
@@ -398,23 +460,26 @@ impl Encoder {
         match self {
             Self::Amf(encoder) => encoder.device_removed(),
             Self::Nvenc(encoder) => encoder.device_removed(),
+            Self::Qsv(encoder) => encoder.device_removed(),
             Self::Pyrowave(encoder) => encoder.device_removed(),
         }
     }
-    /// The GPU an AMF encoder opened on, for wording what it cannot do.
+    /// The GPU an encoder opened on, for wording what it cannot do.
     pub fn adapter(&self) -> Option<&str> {
         match self {
             Self::Amf(encoder) => Some(encoder.adapter()),
             Self::Nvenc(encoder) => Some(encoder.adapter()),
+            Self::Qsv(encoder) => Some(encoder.adapter()),
             Self::Pyrowave(_) => None,
         }
     }
-    /// An integer capability of the AMF encoder, such as its throughput limit.
+    /// An integer capability of the encoder, such as its throughput limit.
+    /// QSV and PyroWave report none.
     pub fn capability(&self, name: &str) -> Option<i64> {
         match self {
             Self::Amf(encoder) => encoder.capability(name),
             Self::Nvenc(encoder) => encoder.capability(name),
-            Self::Pyrowave(_) => None,
+            Self::Qsv(_) | Self::Pyrowave(_) => None,
         }
     }
     /// The encoder family, as the encoder setting names it.
@@ -422,6 +487,7 @@ impl Encoder {
         match self {
             Self::Amf(_) => "amf",
             Self::Nvenc(_) => "nvenc",
+            Self::Qsv(_) => "qsv",
             Self::Pyrowave(_) => "pyrowave",
         }
     }
@@ -429,18 +495,18 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.supports_invalidation(),
             Self::Nvenc(e) => e.supports_invalidation(),
-            Self::Pyrowave(_) => false,
+            Self::Qsv(_) | Self::Pyrowave(_) => false,
         }
     }
     pub fn invalidate_ref_frames(&mut self, first: u64, last: u64) -> bool {
         match self {
             Self::Amf(encoder) => encoder.invalidate_ref_frames(first, last),
             Self::Nvenc(encoder) => encoder.invalidate_ref_frames(first, last),
-            Self::Pyrowave(_) => false,
+            Self::Qsv(_) | Self::Pyrowave(_) => false,
         }
     }
     /// Hands the client's long-term reference confirmations to an encoder that plans its own
-    /// repairs (AMF). NVENC's driver picks the reference itself and PyroWave has none.
+    /// repairs (AMF). NVENC's driver picks the reference itself, and QSV and PyroWave have none.
     pub fn acknowledge_references(&mut self, repair: &butterpollo_media_policy::ltr::Repair) {
         if let Self::Amf(encoder) = self {
             encoder.acknowledge_references(repair);
@@ -453,27 +519,29 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.poll(),
             Self::Nvenc(e) => e.poll(),
+            Self::Qsv(_) => Ok(vec![]),
             Self::Pyrowave(e) => e.poll(),
         }
     }
     /// Waits for every frame still in flight and returns them, for a caller
     /// that wants each picture before it goes on, such as a fixture or a
-    /// benchmark. PyroWave only: AMF and NVENC keep their output for
-    /// [`Self::poll`].
+    /// benchmark. PyroWave returns frames; AMF and NVENC keep their output
+    /// for [`Self::poll`], and QSV returns every picture from
+    /// [`Self::encode_gpu`] at once.
     pub fn finish(&mut self) -> Result<Vec<Encoded>> {
         match self {
-            Self::Amf(_) | Self::Nvenc(_) => Ok(vec![]),
+            Self::Amf(_) | Self::Nvenc(_) | Self::Qsv(_) => Ok(vec![]),
             Self::Pyrowave(e) => e.finish(),
         }
     }
     /// Blocks a P-frame is sent in as its slices leave the encoder; 0 when
-    /// `video_slice_delivery` is off, for AV1 and PyroWave, on an NVENC
+    /// `video_slice_delivery` is off, for AV1, QSV and PyroWave, on an NVENC
     /// driver without subframe readback, and after [`Self::join_slices`].
     pub fn slice_delivery(&self) -> u8 {
         match self {
             Self::Amf(e) => e.slice_delivery(),
             Self::Nvenc(e) => e.slice_delivery(),
-            Self::Pyrowave(_) => 0,
+            Self::Qsv(_) | Self::Pyrowave(_) => 0,
         }
     }
     /// Slice delivery is off for the rest of the session: later frames come
@@ -482,7 +550,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.join_slices(),
             Self::Nvenc(e) => e.join_slices(),
-            Self::Pyrowave(_) => {}
+            Self::Qsv(_) | Self::Pyrowave(_) => {}
         }
     }
     /// A recreated encoder must keep the wire frame numbers used by RFI.
@@ -490,7 +558,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.set_next_frame(frame),
             Self::Nvenc(e) => e.set_next_frame(frame),
-            Self::Pyrowave(_) => {}
+            Self::Qsv(_) | Self::Pyrowave(_) => {}
         }
     }
     pub fn new(config: &Negotiated, display: &str) -> Result<Self> {
@@ -509,10 +577,11 @@ impl Encoder {
         // The GPU the encoding adapter setting names, as capture opens it;
         // the display's own GPU only when nothing is set. A Radeon beside
         // another card that drives the monitor must probe on the Radeon.
-        let device = crate::capture::Device::new_adapter(
+        let device = crate::capture::Device::for_probe(
             display,
             tuning.get("adapter_name", ""),
             tuning.get("adapter_pnp_id", ""),
+            tuning.get("capture", "auto"),
         )
         .context("the encoder could not open the configured GPU. If Windows is at the sign-in screen or an RDP session was disconnected, sign in to and unlock the console session, then retry. Otherwise check the adapter setting")?;
         require_encoding_gpu(&device)?;
@@ -522,22 +591,27 @@ impl Encoder {
             )));
         }
         let adapter = device.display.adapter.clone();
-        if backend(&device, tuning)? == "nvenc" {
-            return crate::nvenc::Encoder::new_device_options(config, device, tuning)
+        match backend(&device, tuning, config)? {
+            "nvenc" => crate::nvenc::Encoder::new_device_options(config, device, tuning)
                 .map(|encoder| Self::Nvenc(Box::new(encoder)))
-                .map_err(|error| nvenc_failed(error, &adapter));
+                .map_err(|error| nvenc_failed(error, &adapter)),
+            "qsv" => crate::qsv::Encoder::new_device_options(config, device, tuning)
+                .map(|encoder| Self::Qsv(Box::new(encoder)))
+                .map_err(|error| qsv_failed(error, &adapter)),
+            "amf" => crate::amf::Encoder::new_device_options(config, device, tuning)
+                .map(|mut encoder| {
+                    encoder.probe = true;
+                    Self::Amf(Box::new(encoder))
+                })
+                .map_err(|error| amf_failed(error, &adapter)),
+            other => anyhow::bail!("unsupported encoder backend {other}"),
         }
-        crate::amf::Encoder::new_device_options(config, device, tuning)
-            .map(|mut encoder| {
-                encoder.probe = true;
-                Self::Amf(Box::new(encoder))
-            })
-            .map_err(|error| amf_failed(error, &adapter))
     }
     pub fn encode(&mut self, image: &Image, idr: bool, bitrate: u32) -> Result<Vec<Encoded>> {
         match self {
             Self::Amf(e) => e.encode(image, idr, bitrate),
             Self::Nvenc(e) => e.encode(image, idr, bitrate),
+            Self::Qsv(e) => e.encode(image, idr, bitrate),
             Self::Pyrowave(e) => e.encode(image, idr, bitrate),
         }
     }
@@ -552,6 +626,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.overlay = overlay,
             Self::Nvenc(e) => e.overlay = overlay,
+            Self::Qsv(e) => e.overlay = overlay,
             Self::Pyrowave(e) => e.overlay = overlay,
         }
     }
@@ -560,17 +635,20 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.overlay.is_some(),
             Self::Nvenc(e) => e.overlay.is_some(),
+            Self::Qsv(e) => e.overlay.is_some(),
             Self::Pyrowave(e) => e.overlay.is_some(),
         }
     }
 }
 // Encoder focus (docs/encoder-focus-design.md): AMF's ROI map and NVENC's
-// QP delta map. PyroWave has none: it refuses a map and reports
-// `Reason::Pyrowave`.
+// QP delta map. QSV and PyroWave have none: they refuse a map.
 impl Encoder {
-    /// Why PyroWave has no map.
+    /// Why this encoder has no map.
     fn no_focus(&self) -> encoder_focus::Reason {
-        encoder_focus::Reason::Pyrowave
+        match self {
+            Self::Pyrowave(_) => encoder_focus::Reason::Pyrowave,
+            _ => encoder_focus::Reason::CodecUnsupported,
+        }
     }
     /// The map's settings for the next frames, or `None` for no map.
     pub fn set_focus(&mut self, settings: Option<crate::compute::FocusSettings>) -> Result<()> {
@@ -588,7 +666,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.set_focus_verify(every),
             Self::Nvenc(e) => e.set_focus_verify(every),
-            Self::Pyrowave(_) => {}
+            Self::Qsv(_) | Self::Pyrowave(_) => {}
         }
     }
     pub fn focus_stats(&self) -> std::result::Result<encoder_focus::Stats, encoder_focus::Reason> {
@@ -604,7 +682,7 @@ impl Encoder {
         match self {
             Self::Amf(e) => e.take_focus_failure(),
             Self::Nvenc(e) => e.take_focus_failure(),
-            Self::Pyrowave(_) => None,
+            Self::Qsv(_) | Self::Pyrowave(_) => None,
         }
     }
     /// The startup check (design section 7). An error is the encoder's.

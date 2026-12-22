@@ -20,9 +20,9 @@
 //! - `{"op": "redact", "text": t, "secrets": [s]}`: `{"text": t}`
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
-use super::cache::{image_file, record_file, Facts, Record};
+use super::cache::{Facts, Record, image_file, record_file};
 use super::job::{Game, Job, Keys, Reply, Session, Wants};
 use super::library::{self, Length};
 use super::names;
@@ -96,24 +96,55 @@ struct StoreEntry {
 
 fn answer(call: Call) -> Value {
     match call {
-        Call::Clean { name, game_id, store } => {
-            let steam = names::steam_of(game_id.as_deref(), store.as_ref().map(|s| (s.source.as_str(), s.id.as_str())));
+        Call::Clean {
+            name,
+            game_id,
+            store,
+        } => {
+            let steam = names::steam_of(
+                game_id.as_deref(),
+                store.as_ref().map(|s| (s.source.as_str(), s.id.as_str())),
+            );
             json!({"clean": names::clean(&name), "key": names::key(&name, steam), "steam": steam})
         }
-        Call::Start { game, keys, wants, session, wall_secs, now_ms } => {
+        Call::Start {
+            game,
+            keys,
+            wants,
+            session,
+            wall_secs,
+            now_ms,
+        } => {
             let mut job = Job::new(game, keys, wants, session, wall_secs);
             let step = job.next(None, now_ms);
             json!({"job": job, "step": step})
         }
-        Call::Next { mut job, reply, now_ms } => {
+        Call::Next {
+            mut job,
+            reply,
+            now_ms,
+        } => {
             let step = job.next(reply, now_ms);
             json!({"job": job, "step": step})
         }
         Call::Merge { record, older } => json!({"record": record.merged(older.as_ref())}),
-        Call::Fresh { record, now_secs, keys } => json!({"fresh": record.fresh_with(now_secs, keys.available(), &keys)}),
-        Call::Library { games, genre, length } => {
+        Call::Fresh {
+            record,
+            now_secs,
+            keys,
+        } => json!({"fresh": record.fresh_with(now_secs, keys.available(), &keys)}),
+        Call::Library {
+            games,
+            genre,
+            length,
+        } => {
             let facts: Vec<Option<&Facts>> = games.iter().map(Option::as_ref).collect();
-            let shown: Vec<usize> = facts.iter().enumerate().filter(|(_, f)| library::shows(**f, genre.as_deref(), length)).map(|(at, _)| at).collect();
+            let shown: Vec<usize> = facts
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| library::shows(**f, genre.as_deref(), length))
+                .map(|(at, _)| at)
+                .collect();
             json!({"genres": library::genres(&facts), "lengths": library::lengths(&facts), "shown": shown})
         }
         Call::Facts { facts } => {
@@ -135,7 +166,10 @@ fn answer(call: Call) -> Value {
                 obj.insert("aggregated_rating".into(), json!(aggregated_rating));
             }
             if let Some(aggregated_rating_count) = facts.aggregated_rating_count {
-                obj.insert("aggregated_rating_count".into(), json!(aggregated_rating_count));
+                obj.insert(
+                    "aggregated_rating_count".into(),
+                    json!(aggregated_rating_count),
+                );
             }
             if let Some(release_year) = facts.release_year {
                 obj.insert("release_year".into(), json!(release_year));
@@ -145,7 +179,9 @@ fn answer(call: Call) -> Value {
             }
             Value::Object(obj)
         }
-        Call::Files { key, url } => json!({"record": record_file(&key), "image": url.as_deref().map(image_file)}),
+        Call::Files { key, url } => {
+            json!({"record": record_file(&key), "image": url.as_deref().map(image_file)})
+        }
         Call::Redact { text, secrets } => {
             let secrets: Vec<&str> = secrets.iter().map(String::as_str).collect();
             json!({"text": redact(&text, &secrets)})

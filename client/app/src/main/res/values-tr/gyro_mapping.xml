@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 ve Vader 4 Pro (Switch modu)</string>
     <string name="gyro_choice_custom">%1$s (özel)</string>
     <string name="gyro_choice_new">Yeni özel profil…</string>
-    <string name="gyro_mapping_saved">Kaydedildi. Sonraki yayından itibaren geçerli olur.</string>
     <string name="gyro_profiles_title">Özel profiller</string>
     <string name="gyro_profile_new">Yeni profil…</string>
     <string name="gyro_profile_edit">Düzenle</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">%1$s kopyası</string>
     <string name="gyro_profile_delete_title">Bu profil silinsin mi?</string>
     <string name="gyro_profile_delete_message">%1$s kullanan kumandalar Standarda döner.</string>
-    <string name="gyro_profile_deleted">Profil silindi</string>
     <string name="gyro_profile_create_title">Yeni jiroskop profili</string>
     <string name="gyro_profile_edit_title">Jiroskop profilini düzenle</string>
     <string name="gyro_profile_help">Oyunun okuduğu her yön için onu süren kumanda eksenini seçin, yanlış yöne dönüyorsa ters çevirin. Her ekseni bir kez kullanın. Hassasiyetler hareketle nişan almayı hızlandırır veya yavaşlatır.</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">Ters çevir</string>
     <string name="gyro_profile_horizontal">Sol ve sağ hassasiyeti</string>
     <string name="gyro_profile_vertical">Yukarı ve aşağı hassasiyeti</string>
-    <string name="gyro_profile_saved">Profil kaydedildi. Sonraki yayından itibaren geçerli olur.</string>
 
     <!-- Ayarlar › Gelişmiş › Tanılama › Hareket değerlerini göster (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">Hareket değerlerini göster</string>

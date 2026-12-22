@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">Пошаговая мышь с контроллера</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">В режиме мыши контроллера удерживайте X, чтобы сдвигать курсор точными шагами по пикселям. Нажимайте Y для смены шага (1-128 px).</string>
-    <string name="stream_mouse_step">Шаг мыши: %1$d пкс</string>
     <string name="title_checkbox_capture_system_keys">Отправлять системные клавиши</string>
     <string name="title_checkbox_back_as_meta">«Назад» на клавиатуре как клавиша Windows</string>
     <string name="summary_checkbox_back_as_meta">Назначить клавишу «Назад» физической клавиатуры как клавишу Windows вместо Esc. Жест «Назад» Android и горячая клавиша Центра управления продолжат работать.</string>

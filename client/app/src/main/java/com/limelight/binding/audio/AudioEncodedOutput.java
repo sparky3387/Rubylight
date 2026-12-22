@@ -21,7 +21,15 @@ final class AudioEncodedOutput {
     static final int LATE_BOUND_MS = Math.max(100, ENCODED_FRAME_DURATION_MS * 3);
 
     private final AndroidAudioRenderer renderer;
+    private final Object muteLock = new Object();
     private volatile AudioTrack track;
+    private volatile boolean active;
+    private boolean mutedPaused;
+    // Monotonic generation incremented on mute/flush/track transitions so a blocking write that
+    // started outside muteLock and admitted a frame after pause+flush flushes it before resume.
+    private long muteGeneration;
+    private int writesInFlight;
+    private boolean flushBeforeResume;
     private int codec, bufferBytes;
     // A passthrough output that cannot be rebuilt says so once per stream, not once a second.
     private boolean failureShown;
@@ -31,8 +39,18 @@ final class AudioEncodedOutput {
         this.renderer = renderer;
     }
 
+    boolean isActive() {
+        return active;
+    }
+
     int setup(MoonBridge.AudioConfiguration audioConfiguration, int codec) {
         failureShown = false;
+        active = false;
+        synchronized (muteLock) {
+            mutedPaused = false;
+            flushBeforeResume = false;
+            muteGeneration++;
+        }
         renderer.channels = audioConfiguration.channelCount;
         renderer.sampleRate = AudioPassthrough.SAMPLE_RATE;
         this.codec = codec;
@@ -40,7 +58,11 @@ final class AudioEncodedOutput {
         if (AudioPassthrough.encoding(codec) == 0 || AudioPassthrough.channelMask(renderer.channels) == 0) {
             return failed(AudioPassthrough.names(codec) + " with " + renderer.channels + " channels is not a passthrough format");
         }
-        return buildTrack();
+        int result = buildTrack();
+        if (result == 0) {
+            active = true;
+        }
+        return result;
     }
 
     private int buildTrack() {
@@ -48,13 +70,30 @@ final class AudioEncodedOutput {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return failed("needs Android 10 or later");
         int encoding = AudioPassthrough.encoding(codec);
         int mask = AudioPassthrough.channelMask(renderer.channels);
+        AudioTrack created;
         try {
             bufferBytes = Math.max(AudioTrack.getMinBufferSize(renderer.sampleRate, mask, encoding),
                     2 * AudioPassthrough.MAX_FRAME_BYTES);
-            track = renderer.createEncodedTrack(encoding, mask, bufferBytes);
+            created = renderer.createEncodedTrack(encoding, mask, bufferBytes);
         } catch (RuntimeException e) {
-            track = null;
+            synchronized (muteLock) {
+                track = null;
+                mutedPaused = false;
+                flushBeforeResume = false;
+                muteGeneration++;
+            }
             return failed("the audio output refused " + AudioPassthrough.names(codec) + ": " + e.getMessage());
+        }
+        synchronized (muteLock) {
+            track = created;
+            flushBeforeResume = false;
+            muteGeneration++;
+            if (renderer.isEffectivelyMuted()) {
+                mutedPaused = true;
+                renderer.pauseAndFlushEncodedTrack(created);
+            } else {
+                mutedPaused = false;
+            }
         }
         LimeLog.info("Audio output: " + AudioPassthrough.names(codec) + " passthrough, " + renderer.channels + " channels");
         report();
@@ -117,22 +156,91 @@ final class AudioEncodedOutput {
         return created;
     }
 
+    /** Immediately silences queued compressed frames when local mute activates off the audio thread. */
+    void onLocalMuteChanged() {
+        synchronized (muteLock) {
+            AudioTrack current = track;
+            if (!active && current == null) return;
+            if (renderer.isEffectivelyMuted() && !mutedPaused) {
+                mutedPaused = true;
+                muteGeneration++;
+                if (writesInFlight > 0) {
+                    flushBeforeResume = true;
+                }
+                renderer.pauseAndFlushEncodedTrack(current);
+            }
+        }
+    }
+
     // A lost frame never reaches here: the sink hears a gap, never a broken frame.
     void play(byte[] frame, int length) {
-        // AC3/E-AC3 frames are 32 ms each; allow multiple queued frames before dropping late audio.
-        if (renderer.pendingAudioMs() >= LATE_BOUND_MS) {
-            renderer.lateDropped++;
+        final long gen;
+        final AudioTrack targetTrack;
+        synchronized (muteLock) {
+            if (renderer.isEffectivelyMuted()) {
+                if (!mutedPaused) {
+                    mutedPaused = true;
+                    muteGeneration++;
+                    renderer.pauseAndFlushEncodedTrack(track);
+                }
+                return;
+            }
+            if (mutedPaused) {
+                if (flushBeforeResume) {
+                    flushBeforeResume = false;
+                    renderer.pauseAndFlushEncodedTrack(track);
+                }
+                mutedPaused = false;
+                renderer.resumeEncodedTrack(track);
+            }
+            // Check late-drop before incrementing writesInFlight so dropped frames skip tracking.
+            if (renderer.pendingAudioMs() >= LATE_BOUND_MS) {
+                renderer.lateDropped++;
+                return;
+            }
+            gen = muteGeneration;
+            targetTrack = track;
+            writesInFlight++;
+        }
+        int written = 0;
+        boolean mutedDuringWrite = false;
+        try {
+            written = renderer.writeEncoded(frame, length);
+        } finally {
+            synchronized (muteLock) {
+                writesInFlight--;
+                if (muteGeneration != gen || renderer.isEffectivelyMuted()) {
+                    mutedDuringWrite = true;
+                    AudioTrack current = track;
+                    if (current == targetTrack && (current != null || active)) {
+                        if (written > 0 || !mutedPaused) {
+                            mutedPaused = true;
+                            muteGeneration++;
+                            renderer.pauseAndFlushEncodedTrack(current);
+                            if (writesInFlight == 0) {
+                                flushBeforeResume = false;
+                            }
+                        } else if (writesInFlight == 0) {
+                            flushBeforeResume = false;
+                        }
+                    } else if (writesInFlight == 0) {
+                        flushBeforeResume = false;
+                    }
+                }
+            }
+        }
+        if (written == length) return;
+        if (mutedDuringWrite) {
+            // Write unblocked because local mute paused and flushed the track concurrently.
             return;
         }
-        int written = renderer.writeEncoded(frame, length);
-        if (written == length) return;
         renderer.droppedWrites++;
         long now = renderer.uptimeMillis();
         if (written == AudioTrack.ERROR_DEAD_OBJECT && now >= nextRecreateAt) {
             // A route change ends a compressed track; the new route may not take the format.
             nextRecreateAt = now + AudioTrackBackend.TRACK_RECREATE_INTERVAL_MS;
             LimeLog.warning("Passthrough AudioTrack disconnected; recreating it");
-            release();
+            releaseTrackOnly();
             buildTrack();
         } else if (now >= nextWriteWarningAt) {
             nextWriteWarningAt = now + AudioTrackBackend.TRACK_RECREATE_INTERVAL_MS;
@@ -142,11 +250,11 @@ final class AudioEncodedOutput {
     }
 
     void abortWrite() {
-        AudioTrack active = track;
-        if (active != null) {
+        AudioTrack activeTrack = track;
+        if (activeTrack != null) {
             try {
-                active.pause();
-                active.flush();
+                activeTrack.pause();
+                activeTrack.flush();
             } catch (IllegalStateException ignored) {
             }
         }
@@ -159,9 +267,20 @@ final class AudioEncodedOutput {
         return current.write(frame, 0, length, AudioTrack.WRITE_BLOCKING);
     }
 
-    void release() {
-        AudioTrack oldTrack = track;
-        track = null;
+    private void releaseTrackOnly() {
+        AudioTrack oldTrack;
+        synchronized (muteLock) {
+            oldTrack = track;
+            track = null;
+            mutedPaused = false;
+            flushBeforeResume = false;
+            muteGeneration++;
+        }
         AudioOutputSupport.releaseTrack(oldTrack, "Passthrough AudioTrack was already stopped during release");
+    }
+
+    void release() {
+        active = false;
+        releaseTrackOnly();
     }
 }

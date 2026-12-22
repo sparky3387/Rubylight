@@ -1,8 +1,14 @@
 // Top-level build file where you can add configuration options common to all sub-projects/modules.
 buildscript {
     repositories {
-        mavenCentral()
+        // Android's plugin is hosted by Google. A Central 429 stops Gradle
+        // before it can try later repositories, even for a missing artifact.
         google()
+        if (System.getenv('NIGHTJAR_CENTRAL_MIRROR') == '1') {
+            maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+        } else {
+            mavenCentral()
+        }
     }
     dependencies {
         classpath 'com.android.tools.build:gradle:9.4.0'
@@ -11,8 +17,12 @@ buildscript {
 
 allprojects {
     repositories {
-        mavenCentral()
         google()
+        if (System.getenv('NIGHTJAR_CENTRAL_MIRROR') == '1') {
+            maven { url 'https://maven-central.storage-download.googleapis.com/maven2/' }
+        } else {
+            mavenCentral()
+        }
         maven { url 'https://jitpack.io' }
     }
 }

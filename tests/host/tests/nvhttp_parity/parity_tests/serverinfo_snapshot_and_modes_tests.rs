@@ -90,6 +90,7 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <VirtualDisplayDriverReady>true</VirtualDisplayDriverReady>\
              <ControllerPreparation>1</ControllerPreparation>\
              <VirtualDisplayHDRCapable>true</VirtualDisplayHDRCapable>\
+             <PairingGuide>1</PairingGuide>\
              <PowerActionVersion>1</PowerActionVersion>\
              <SleepSupported>{sleep}</SleepSupported>\
              <SleepAllowed>0</SleepAllowed>\
@@ -100,7 +101,7 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <BandwidthProbeVersion>1</BandwidthProbeVersion>\
              <AudioCodecs>3</AudioCodecs>\
              <AudioLayouts>15</AudioLayouts>\
-             <TextInputVersion>2</TextInputVersion>\
+             <TextInputVersion>3</TextInputVersion>\
              <KeyboardLayoutVersion>1</KeyboardLayoutVersion>\
              <PenBarrelRollVersion>1</PenBarrelRollVersion>\
              <PipelineRatesVersion>1</PipelineRatesVersion>\
@@ -118,6 +119,7 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <LtrAckVersion>1</LtrAckVersion>\
              <HdrCalibrationVersion>1</HdrCalibrationVersion>\
              <GamepadOverrideVersion>1</GamepadOverrideVersion>\
+             <WifiKeepAwakeVersion>1</WifiKeepAwakeVersion>\
              </root>"
         ),
         "{paired}"
@@ -169,13 +171,14 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <VirtualDisplayDriverReady>false</VirtualDisplayDriverReady>\
              <ControllerPreparation>1</ControllerPreparation>\
              <VirtualDisplayHDRCapable>true</VirtualDisplayHDRCapable>\
+             <PairingGuide>1</PairingGuide>\
              <Packed444Modes>0</Packed444Modes>\
              <HdrFormats>79</HdrFormats><MaxVideoPacket>8192</MaxVideoPacket>\
              <FecControlVersion>1</FecControlVersion>\
              <BandwidthProbeVersion>1</BandwidthProbeVersion>\
              <AudioCodecs>3</AudioCodecs>\
              <AudioLayouts>15</AudioLayouts>\
-             <TextInputVersion>2</TextInputVersion>\
+             <TextInputVersion>3</TextInputVersion>\
              <KeyboardLayoutVersion>1</KeyboardLayoutVersion>\
              <PenBarrelRollVersion>1</PenBarrelRollVersion>\
              <PipelineRatesVersion>1</PipelineRatesVersion>\
@@ -193,10 +196,46 @@ async fn serverinfo_for_a_default_config_is_byte_identical() {
              <LtrAckVersion>1</LtrAckVersion>\
              <HdrCalibrationVersion>1</HdrCalibrationVersion>\
              <GamepadOverrideVersion>1</GamepadOverrideVersion>\
+             <WifiKeepAwakeVersion>1</WifiKeepAwakeVersion>\
              </root>"
         ),
         "{unpaired}"
     );
+}
+
+#[tokio::test]
+async fn serverinfo_keeps_pq_and_hlg_without_promising_dolby_vision_on_quick_sync() {
+    use rubylight_protocol::hdr;
+    let f = Fixture::new();
+    let client = f.client(u32::MAX);
+    for backend in ["qsv", "", "nvenc", "amf"] {
+        *f.host.probed_encoder.lock().unwrap() = backend;
+        let root = document(serverinfo_response(
+            &f.host,
+            &f.connection(true),
+            &axum::http::HeaderMap::new(),
+            &butterpollo_config::config::Config::default(),
+            None,
+            Some(&client),
+            true,
+            String::new(),
+            0,
+            false,
+        ))
+        .await;
+        let formats: u8 = root
+            .get_child("HdrFormats")
+            .unwrap()
+            .get_text()
+            .unwrap()
+            .parse()
+            .unwrap();
+        if matches!(backend, "amf" | "nvenc") {
+            assert_ne!(formats & hdr::DOLBY_VISION, 0);
+        } else {
+            assert_eq!(formats, hdr::PQ | hdr::HLG);
+        }
+    }
 }
 
 #[tokio::test]
@@ -248,11 +287,14 @@ async fn serverinfo_carries_the_probed_packed_444_modes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn saving_codec_modes_updates_packed_444_modes_without_a_restart() {
     use rubylight_protocol::packed444::mode_bit;
+    static PROBE_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    PROBE_CALLS.store(0, Ordering::Release);
     fn probe(
         _: &butterpollo_config::config::Config,
         stream: &butterpollo_media_policy::rtsp::Negotiated,
         _: &dyn Fn() -> bool,
     ) -> anyhow::Result<()> {
+        PROBE_CALLS.fetch_add(1, Ordering::AcqRel);
         anyhow::ensure!(stream.codec == 1 || !stream.ten_bit(), "no 10-bit AV1 here");
         Ok(())
     }
@@ -308,13 +350,25 @@ async fn saving_codec_modes_updates_packed_444_modes_without_a_restart() {
         .teardown
         .insert("stream".into(), Instant::now());
     save(&[("hevc_mode", "0"), ("av1_mode", "0")]);
-    tokio::time::sleep(Duration::from_millis(600)).await;
+    // Poll while teardown holds the session busy: background reprobing must stay paused without
+    // invoking `probe` or publishing modes until the teardown entry is cleared.
+    let settle_until = Instant::now() + Duration::from_millis(150);
+    while Instant::now() < settle_until {
+        assert_eq!(f.host.packed_modes.load(Ordering::Acquire), 0);
+        assert_eq!(PROBE_CALLS.load(Ordering::Acquire), 0);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(offered().await.as_deref(), Some("0"));
     f.host.sessions.lock().unwrap().teardown.clear();
     let deadline = Instant::now() + Duration::from_secs(5);
-    while f.host.packed_modes.load(Ordering::Acquire) != probed && Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(25)).await;
+    while (f.host.packed_modes.load(Ordering::Acquire) != probed
+        || PROBE_CALLS.load(Ordering::Acquire) == 0)
+        && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+    assert_eq!(f.host.packed_modes.load(Ordering::Acquire), probed);
+    assert!(PROBE_CALLS.load(Ordering::Acquire) > 0);
     assert_eq!(offered().await, Some(probed.to_string()));
     // Turning HEVC off withdraws its modes without waiting for a probe.
     save(&[("hevc_mode", "1")]);

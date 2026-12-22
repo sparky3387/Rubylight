@@ -50,6 +50,7 @@ final class MediaCodecDiscovery {
 
     static void forgetCodecList() {
         codecInfos = null;
+        MediaCodecCapabilities.forgetHasMediaTekDecoderCache();
     }
 
     @SuppressWarnings("RedundantThrows")
@@ -333,7 +334,7 @@ final class MediaCodecDiscovery {
                 return true;
             }
         } catch (Exception e) {
-            e.printStackTrace();
+            LimeLog.severe("Exynos 4 probe failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
         }
 
         try {
@@ -348,7 +349,7 @@ final class MediaCodecDiscovery {
                 }
             }
         } catch (Exception e) {
-            e.printStackTrace();
+            LimeLog.severe("Exynos 4 probe failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
         }
 
         return false;

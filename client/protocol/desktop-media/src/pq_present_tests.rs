@@ -117,7 +117,7 @@ fn the_two_gamma22_encodes_are_one() {
 }
 
 /// ST 2084's encode of `nits`, written apart from the shader's.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn pq(nits: f64) -> f64 {
     let (m1, m2) = (0.1593017578125, 78.84375);
     let (c1, c2, c3) = (0.8359375, 18.8515625, 18.6875);
@@ -127,18 +127,18 @@ fn pq(nits: f64) -> f64 {
 
 /// Four scRGB pixels: 2.5 (200 nits) white, BT.709 red at 80 nits, black, and 125 (10000 nits).
 /// RGBA16F: 2.5 = 0x4100, 1.0 = 0x3C00, 125.0 = 0x57D0.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const SOURCE: [[u16; 4]; 4] = [[0x4100, 0x4100, 0x4100, 0x3C00], [0x3C00, 0, 0, 0x3C00], [0, 0, 0, 0x3C00], [0x57D0, 0x57D0, 0x57D0, 0x3C00]];
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const SCRGB: [[f64; 3]; 4] = [[2.5, 2.5, 2.5], [1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [125.0, 125.0, 125.0]];
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 const TO_2020: [[f64; 3]; 3] = [[0.6274040, 0.3292820, 0.0433136], [0.0690970, 0.9195400, 0.0113612], [0.0163916, 0.0880132, 0.8955950]];
 
 /// The pass on a Vulkan device (so ignored: `cargo test -p nightjar-desktop -- --ignored
 /// pq_present`): [`SOURCE`] in RGBA16F, drawn into an RGB10A2 target as the patched SDL does
 /// onto an HDR10 swapchain, read back. The PQ pass's shaders come out as BT.2020 PQ to the
 /// 10-bit code.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "needs a Vulkan device"]
 fn the_pq_pass_writes_scrgb_as_bt2020_pq() {
@@ -170,7 +170,7 @@ fn the_scanout_pass_writes_pq_or_the_blending_space() {
 }
 
 /// The PQ codes of [`SCRGB`], to the 10-bit code.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn expect_pq(packed: &[u32]) {
     for (pixel, (packed, linear)) in packed.iter().zip(SCRGB).enumerate() {
         // A2B10G10R10: red in the low bits.
@@ -186,7 +186,7 @@ fn expect_pq(packed: &[u32]) {
 
 /// [`SOURCE`] through the present vertex shader and `fragment` (with `constants` pushed as its
 /// one constant buffer, as the patched SDL pushes them) into RGB10A2, read back.
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 fn draw_pass(fragment_spirv: &[u8], constants: Option<[f32; 4]>) -> Vec<u32> {
     let source = SOURCE;
     let width = source.len() as u32;

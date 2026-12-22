@@ -83,32 +83,40 @@ impl PairingUri {
     /// Finds a Rubylight pairing link inside pasted text (such as a chat message containing the
     /// link), scanning past malformed prefix occurrences until a valid link is found.
     pub fn extract(text: &str) -> Option<&str> {
+        const STEM: &str = "rubylight://pair";
         let mut offset = 0;
+        let mut ws_end = 0;
         let mut fallback: Option<&str> = None;
         while offset < text.len() {
-            let slice = &text[offset..];
-            let rel = match (slice.find(PREFIX), slice.find(SHELL_PREFIX)) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => break,
+            let Some(rel) = text[offset..].find(STEM) else {
+                break;
             };
             let start = offset + rel;
             let rest = &text[start..];
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let token = rest[..end].trim_end_matches(|c| {
-                matches!(
-                    c,
-                    '>' | '"' | '\'' | ')' | ']' | '}' | '.' | ',' | ';' | '`' | '*' | '!'
-                )
-            });
-            if Self::parse(token).is_some() {
-                return Some(token);
+            if rest.starts_with(PREFIX) || rest.starts_with(SHELL_PREFIX) {
+                if ws_end <= start {
+                    ws_end = rest
+                        .find(char::is_whitespace)
+                        .map_or(text.len(), |w| start + w);
+                }
+                let token = text[start..ws_end].trim_end_matches(|c| {
+                    matches!(
+                        c,
+                        '>' | '"' | '\'' | ')' | ']' | '}' | '.' | ',' | ';' | '`' | '*' | '!'
+                    )
+                });
+                if Self::parse(token).is_some() {
+                    return Some(token);
+                }
+                if fallback.is_none() && Self::is_link(token) {
+                    fallback = Some(token);
+                }
+                offset = start + STEM.len();
+            } else {
+                // `STEM` ends with `'r'`, which also starts `STEM`, so step by `STEM.len() - 1`
+                // to avoid skipping an overlapping `"rubylight://pairubylight://pair?..."`.
+                offset = start + STEM.len() - 1;
             }
-            if fallback.is_none() && Self::is_link(token) {
-                fallback = Some(token);
-            }
-            offset = start + 1;
         }
         fallback
     }
@@ -590,7 +598,13 @@ mod tests {
                 "must reject malformed host {bad:?}"
             );
         }
-        for good in ["192.168.4.2", "pc.local", "::1", "fe80::1%eth0", "[fe80::1%eth0]"] {
+        for good in [
+            "192.168.4.2",
+            "pc.local",
+            "::1",
+            "fe80::1%eth0",
+            "[fe80::1%eth0]",
+        ] {
             let uri = PairingUri {
                 host: good.into(),
                 ..invitation()
@@ -614,5 +628,14 @@ mod tests {
         assert_eq!(PairingUri::extract(&braced), Some(uri.as_str()));
         let after_bad = format!("Broken rubylight://pair?v=99 then valid {uri}!");
         assert_eq!(PairingUri::extract(&after_bad), Some(uri.as_str()));
+
+        // Overlapping stem `"rubylight://pairubylight://pair?..."` and many repeated prefixes.
+        let overlap = format!("rubylight://pai{uri}");
+        assert_eq!(PairingUri::extract(&overlap), Some(uri.as_str()));
+        let mut hostile = "rubylight://pair?bad ".repeat(5_000);
+        hostile.push_str(&uri);
+        assert_eq!(PairingUri::extract(&hostile), Some(uri.as_str()));
+        let no_ws = "rubylight://pair?".repeat(5_000);
+        assert!(PairingUri::extract(&no_ws).is_some());
     }
 }

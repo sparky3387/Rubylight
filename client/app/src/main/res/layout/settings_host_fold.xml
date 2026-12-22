@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Scope and More stay in the content list, even on displays where main Settings uses a side rail. -->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:minHeight="@dimen/settings_row_min_height" android:orientation="vertical"
+    android:gravity="center_vertical" android:background="@drawable/settings_row_press"
+    android:paddingStart="@dimen/settings_row_inset" android:paddingEnd="@dimen/settings_row_inset"
+    android:paddingTop="@dimen/settings_row_padding" android:paddingBottom="@dimen/settings_row_padding"
+    android:descendantFocusability="blocksDescendants">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:gravity="center_vertical">
+        <TextView android:id="@android:id/title" android:layout_width="0dp" android:layout_weight="1"
+            android:layout_height="wrap_content" android:textAppearance="@style/TextAppearance.Nightjar.Body"
+            android:textColor="?attr/colorOnSurface" />
+        <ImageView android:id="@android:id/icon" android:layout_width="22dp" android:layout_height="22dp"
+            android:layout_marginStart="@dimen/space_s" app:tint="?attr/colorOnSurfaceVariant"
+            android:importantForAccessibility="no" />
+    </LinearLayout>
+    <TextView android:id="@android:id/summary" android:layout_width="match_parent"
+        android:layout_height="wrap_content" android:layout_marginTop="@dimen/space_s"
+        android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant" />
+</LinearLayout>

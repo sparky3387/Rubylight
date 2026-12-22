@@ -495,6 +495,39 @@ public class GameSirHidRumbleSinkTest {
         assertFalse(FakeUsbConnectionShadow.claimedInterfaces.contains(0));
     }
 
+    @Test
+    public void openNeverClaimsPrimaryHidInterfaceAfterUsbAudioInterfacesInPass2() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        UsbManager usbManager = (UsbManager) app.getSystemService(Context.USB_SERVICE);
+        ShadowUsbManager shadowUsb = shadowOf(usbManager);
+
+        // Mirrors GameSir G8+ MFi Android mode (#326): interfaces 0-2 are USB audio (class 1),
+        // interface 3 is the primary gamepad HID interface with EP OUT (0x01), and interface 4
+        // is the vendor 0xFF7A HID rumble interface with EP OUT (0x03).
+        UsbInterface audio0 = usbInterface(0, UsbConstants.USB_CLASS_AUDIO);
+        UsbInterface audio1 = usbInterface(1, UsbConstants.USB_CLASS_AUDIO);
+        UsbInterface audio2 = usbInterface(2, UsbConstants.USB_CLASS_AUDIO);
+        UsbInterface gamepadIface = usbInterface(3, UsbConstants.USB_CLASS_HID, endpoint(0x81, 64), endpoint(0x01, 64));
+        UsbInterface vendorIface = usbInterface(4, UsbConstants.USB_CLASS_HID, endpoint(0x83, 64), endpoint(0x03, 64));
+        UsbDevice dev = usbDevice("/dev/bus/usb/001/017", 0x3537, 0x0112,
+                audio0, audio1, audio2, gamepadIface, vendorIface);
+        shadowUsb.addOrUpdateUsbDevice(dev, true);
+        FakeUsbConnectionShadow.requireClaimForDescriptor.set(true);
+        FakeUsbConnectionShadow.descriptorsByInterface.put(3, GAMEPAD_DESCRIPTOR);
+        FakeUsbConnectionShadow.descriptorsByInterface.put(4, VENDOR_FF7A_DESCRIPTOR);
+
+        GameSirHidRumbleSink sink = GameSirHidRumbleSink.open(usbManager, dev);
+        assertNotNull(sink);
+        try {
+            assertEquals("Only vendor interface 4 may be claimed; primary HID interface 3 must stay untouched",
+                    Arrays.asList(4), FakeUsbConnectionShadow.claimedInterfaces);
+            assertTrue(FakeUsbConnectionShadow.releasedInterfaces.isEmpty());
+        } finally {
+            sink.stop();
+        }
+        assertEquals(Arrays.asList(4), FakeUsbConnectionShadow.releasedInterfaces);
+    }
+
     private static void assertReport(byte[] actual, int b0, int b1, int b2, int b3, int b4) {
         assertEquals(GameSirHidRumbleSink.REPORT_SIZE, actual.length);
         assertEquals((byte) b0, actual[0]);

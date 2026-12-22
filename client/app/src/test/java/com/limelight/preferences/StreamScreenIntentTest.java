@@ -29,5 +29,13 @@ public class StreamScreenIntentTest {
         StreamScreen.builtIn().putInto(own);
         assertEquals(StreamScreen.BUILT_IN, StreamScreen.from(own).id);
         assertEquals("", StreamScreen.from(own).name);
+
+        // Returning video output to built-in replaces an external screen in the intent; clearFrom drops it.
+        StreamScreen.putForOutputDisplay(org.robolectric.RuntimeEnvironment.getApplication(), null, started);
+        assertEquals(StreamScreen.BUILT_IN, StreamScreen.from(started).id);
+        assertEquals("", StreamScreen.from(started).name);
+
+        StreamScreen.clearFrom(started);
+        assertNull(StreamScreen.from(started));
     }
 }

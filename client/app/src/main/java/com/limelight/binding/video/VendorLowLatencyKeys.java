@@ -22,6 +22,8 @@ final class VendorLowLatencyKeys {
     static final Map<String, Integer> MEDIATEK;
     // The MediaTek preset for the first configure try: the same keys with shorter queues and waits, no preload.
     static final Map<String, Integer> MEDIATEK_SHORT;
+    // The MediaTek preset with vendor.mtk.vdec.ultra-low-latency=1 for opt-in A/B runs only (debug.nightjar.mtk_preset=ull).
+    static final Map<String, Integer> MEDIATEK_ULL;
     // The MediaTek preset for AV1: the low-latency, boost and clock switches only, no queue,
     // wait or preload keys.
     static final Map<String, Integer> MEDIATEK_AV1;
@@ -43,10 +45,9 @@ final class VendorLowLatencyKeys {
     static final Collection<String> QUALCOMM_DECLARED_ONLY = Collections.unmodifiableList(Arrays.asList(
             "vendor.qti-ext-dec-info-misr.disable", "vendor.qti-ext-dec-instant-decode.enable",
             "vendor.qti-ext-dec-error-correction.conceal"));
-    // Qualcomm's extension keys apply only to its own decoders, matched by codec-name prefix. A
-    // decoder of another vendor can list them (the Dolby Vision decoder on the Lenovo Legion Tab
-    // Y700 declares picture-order and the output-fence pair) but does not implement them: those
-    // keys there broke the picture into white line segments (issue 129).
+    // Even unrelated decoders can list these keys. On the Lenovo Legion Tab Y700,
+    // c2.dolby.decoder.hevc declares picture-order and the output-fence pair, but they
+    // broke the picture into white line segments (issue 129).
     private static final String QUALCOMM_EXT_PREFIX = "vendor.qti-ext";
     // The prefixes of MediaCodecHelper.qualcommDecoderPrefixes, repeated here so the filter is
     // independent of that class's initialization.
@@ -141,6 +142,10 @@ final class VendorLowLatencyKeys {
         mtkShort.put("vendor.mtk.vdec.output.max.queue.depth", 2);
         MEDIATEK_SHORT = Collections.unmodifiableMap(mtkShort);
 
+        Map<String, Integer> mtkUll = new LinkedHashMap<>(mtkShort);
+        mtkUll.put("vendor.mtk.vdec.ultra-low-latency", 1);
+        MEDIATEK_ULL = Collections.unmodifiableMap(mtkUll);
+
         // Moonlight X (MoreOrLessSoftware's mlsoft-x branch, GPL-3.0) sends all three to every
         // Exynos decoder, H.264, HEVC and AV1: the low-latency switch, the shortest output queue
         // and no output delay. The switch is declared by H.264 decoders only (issue 26), so the
@@ -161,7 +166,11 @@ final class VendorLowLatencyKeys {
      * declares them (issue 129).
      */
     static Map<String, Integer> forSupported(String decoderName, Collection<String> integerParams) {
-        boolean qualcomm = isQualcommDecoder(decoderName);
+        return forSupported(isQualcommDecoder(decoderName), integerParams);
+    }
+
+    // Only configuration can additionally confirm a Qualcomm-backed Dolby Vision decoder.
+    static Map<String, Integer> forSupported(boolean qualcomm, Collection<String> integerParams) {
         Map<String, Integer> keys = new LinkedHashMap<>();
         for (Map.Entry<String, Integer> known : KNOWN.entrySet()) {
             if ((qualcomm || !isQualcommExt(known.getKey())) &&
@@ -266,6 +275,73 @@ final class VendorLowLatencyKeys {
         return false;
     }
 
+    /**
+     * Whether a MediaTek Codec2 decoder exposes the TV {@code vendor.mtk-codec2.*} parameter family
+     * without any mobile {@code vendor.mtk.vdec.low-latency*} parameter. MediaTek Android TVs
+     * (measured on MT9689 / Android 14) ignore the mobile {@code vendor.mtk.vdec.*} preset and
+     * OMX {@code vdec-lowlatency}, while {@code KEY_OPERATING_RATE=32767} leaves {@code priority=-1}
+     * instead of real-time {@code priority=0}.
+     */
+    static boolean isMediaTekTvCodec2(Collection<String> integerParams) {
+        if (integerParams == null || integerParams.isEmpty()) {
+            return false;
+        }
+        boolean hasMtkCodec2 = false;
+        for (String param : integerParams) {
+            String lower = param.toLowerCase(Locale.ROOT);
+            if (lower.startsWith("vendor.mtk.vdec.low-latency")) {
+                return false;
+            }
+            if (lower.startsWith("vendor.mtk-codec2.")) {
+                hasMtkCodec2 = true;
+            }
+        }
+        return hasMtkCodec2;
+    }
+
+    /**
+     * Detects whether a decoder exposes a vendor low-latency capability parameter (for AV1
+     * whitelisting and HEVC RFI when Android's {@code FEATURE_LowLatency} is absent), separate
+     * from writable keys in {@link #forSupported}. Returns the matched parameter name or null.
+     */
+    static String detectLowLatencyParameter(String decoderName, Collection<String> integerParams) {
+        if (integerParams == null || integerParams.isEmpty()) {
+            return null;
+        }
+        for (String key : forSupported(decoderName, integerParams).keySet()) {
+            if (isCoreSwitch(key)) {
+                return key;
+            }
+        }
+        return mediaTekTvLowLatencyIndicator(integerParams);
+    }
+
+    private static String mediaTekTvLowLatencyIndicator(Collection<String> integerParams) {
+        if (!isMediaTekTvCodec2(integerParams)) {
+            return null;
+        }
+        for (String param : integerParams) {
+            if ("vendor.mtk-codec2.low-latency-mode".equalsIgnoreCase(param)) {
+                return param;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Declared low-latency vendor parameters for diagnostics and benchmark metadata: writable
+     * switches from {@link #forSupported} plus any detection-only capability indicator,
+     * excluding filtered hooks such as {@code vendor.START.*}.
+     */
+    static List<String> reportedCapabilities(String decoderName, Collection<String> integerParams) {
+        List<String> caps = new ArrayList<>(forSupported(decoderName, integerParams).keySet());
+        String tvIndicator = mediaTekTvLowLatencyIndicator(integerParams);
+        if (tvIndicator != null && !containsIgnoreCase(caps, tvIndicator)) {
+            caps.add(tvIndicator);
+        }
+        return caps;
+    }
+
     static boolean isKnown(String key) {
         return containsIgnoreCase(KNOWN.keySet(), key);
     }
@@ -282,7 +358,14 @@ final class VendorLowLatencyKeys {
             return false;
         }
         // Skip inverted, status and ultra modes; ultra-low-latency trades stability for little gain.
-        if (lower.contains("disable") || lower.contains("rdy") || lower.contains("ultra")
+        // Also skip Tencent START Cloud Gaming's app-specific vendor.START.* hook exposed on
+        // MediaTek TVs: in exploratory debug-APK sweeps on TCL Smart TV Pro (MT9689, Android 14),
+        // vendor.START.low-latency.enable=1 raised Codec2 output.delay from 24-25 to 40 and slowed
+        // 1080p60 HEVC/AV1 decode (p50 and p95) and 4K60 HEVC median decode (client/docs/measurements.md).
+        // (MediaTek TV's vendor.mtk-codec2.game-mode=1 is also intentionally not added: the driver
+        // disables vendor.mtk-codec2.low-latency-mode ~1 s into the stream, pushing decode to 47-66 ms.)
+        if (lower.startsWith("vendor.start.")
+                || lower.contains("disable") || lower.contains("rdy") || lower.contains("ultra")
                 || lower.contains("status") || lower.contains("support")) {
             return false;
         }

@@ -135,6 +135,8 @@ def main(argv, root=None):
             else:
                 env = dev.host_env(target, lock_directory=args.lock_directory, fast=args.fast,
                                    set_target_dir_env=set_target_dir_env, incremental=incr)
+            if cargo_args and cargo_args[0].startswith('+'):
+                env.pop('RUSTUP_TOOLCHAIN', None)
             say(f'dev cargo: target {effective_target}', flush=True)
             # Windows looks the program up on this process's PATH, not env's.
             program = shutil.which('cargo', path=env.get('PATH'))

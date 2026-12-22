@@ -35,16 +35,15 @@ public final class ControllerTestModel {
      * falling back to the default key mapping.
      */
     public static int buttonFlag(int keyCode, int scanCode, ControllerButtonMap map) {
-        if (map != null) {
-            int mapped = map.mapEvent(keyCode, scanCode);
-            if (mapped == ControllerButtonMap.DISABLED) {
-                return 0;
-            }
-            if (mapped != ControllerButtonMap.UNMAPPED) {
-                return ControllerButtonMap.buttonFlag(mapped);
-            }
-        }
-        return buttonFlag(keyCode);
+        return mappedButtonFlag(ControllerButtonMap.sourceForKey(keyCode, scanCode), keyCode, map);
+    }
+
+    /** User mappings apply to the physical source once, before a controller's default layout. */
+    public static int mappedButtonFlag(int source, int defaultKey, ControllerButtonMap map) {
+        int mapped = map == null ? ControllerButtonMap.UNMAPPED : map.map(source);
+        if (mapped == ControllerButtonMap.DISABLED) return 0;
+        if (mapped != ControllerButtonMap.UNMAPPED) return ControllerButtonMap.buttonFlag(mapped);
+        return buttonFlag(defaultKey);
     }
 
     /** The button an Android controller key lights up, or 0 for keys the page does not show. */
@@ -128,6 +127,23 @@ public final class ControllerTestModel {
     public static final class Layout {
         public int rightStickX = -1, rightStickY = -1, leftTrigger = -1, rightTrigger = -1;
         public boolean triggersIdleNegative;
+        private boolean leftUsed, rightUsed;
+
+        // Android reports zero for an untouched axis. Just as in the stream, a signed
+        // trigger's zero means half travel only after this trigger has sent a value.
+        public float leftTriggerValue(MotionEvent event) {
+            if (leftTrigger < 0) return 0;
+            float raw = event.getAxisValue(leftTrigger);
+            leftUsed |= raw != 0;
+            return leftUsed ? trigger(raw) : 0;
+        }
+
+        public float rightTriggerValue(MotionEvent event) {
+            if (rightTrigger < 0) return 0;
+            float raw = event.getAxisValue(rightTrigger);
+            rightUsed |= raw != 0;
+            return rightUsed ? trigger(raw) : 0;
+        }
 
         public float trigger(float raw) {
             float value = triggersIdleNegative ? (raw + 1) / 2 : raw;

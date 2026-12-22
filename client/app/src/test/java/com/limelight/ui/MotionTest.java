@@ -397,4 +397,23 @@ public class MotionTest {
             assertEquals(R.animator.tv_poster_focus_static, resolved(controller.get(), R.attr.nightjarPosterFocusAnimator));
         }
     }
+
+    /** AAU-22: system animator duration scale is cached across calls and invalidated synchronously on change. */
+    @Test
+    public void animatorScaleIsCachedAndInvalidatedByContentObserver() {
+        Context context = RuntimeEnvironment.getApplication();
+        set(Motion.FOLLOW_SYSTEM);
+        animatorScale(1f);
+        assertFalse(Motion.reduced(context));
+        assertTrue("scale should be cached after first read", Motion.hasCachedAnimatorScaleForTest());
+
+        animatorScale(0.5f);
+        assertFalse("Settings.Global update synchronously invalidates cache", Motion.hasCachedAnimatorScaleForTest());
+        assertFalse(Motion.reduced(context));
+        assertTrue(Motion.hasCachedAnimatorScaleForTest());
+
+        animatorScale(0f);
+        assertFalse("Zero scale also invalidates cache synchronously", Motion.hasCachedAnimatorScaleForTest());
+        assertTrue(Motion.reduced(context));
+    }
 }

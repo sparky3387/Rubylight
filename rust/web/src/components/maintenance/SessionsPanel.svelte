@@ -4,7 +4,7 @@
   import Panel from '../Panel.svelte';
   import LoadState from '../LoadState.svelte';
   import { api, type WebSession } from '../../lib/api';
-  import { confirm, failed, notify } from '../../lib/feedback.svelte';
+  import { confirm, failed } from '../../lib/feedback.svelte';
   import { ago } from '../../lib/format';
   import { signedOut } from '../../lib/session.svelte';
 
@@ -49,7 +49,6 @@
         signedOut();
         return;
       }
-      notify(`${label(session)} signed out.`, 'ok');
       await onchange();
     } catch (failure) {
       failed('Signing out the browser failed', failure);

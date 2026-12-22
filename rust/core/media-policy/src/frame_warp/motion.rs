@@ -110,9 +110,9 @@ const MIN_TEXTURE: usize = 16;
 mod profile;
 mod still;
 
-use profile::{Lines, Shift, best_shift, median, profile_columns, profile_rows};
+use profile::{Lines, Shift, best_shift, median, profile_columns_hud, profile_rows_hud};
 #[cfg(test)]
-use profile::{detrend, place};
+use profile::{detrend, place, profile_rows};
 pub use still::Still;
 
 /// The content's shift from `prev` to `cur`, or `None` when the thumbnails differ in size or
@@ -158,12 +158,8 @@ pub fn estimate_with(
     if !prev.valid() || !cur.valid() || prev.width != cur.width || prev.height != cur.height {
         return None;
     }
-    let w = cur.width;
-    // One branch here, so the loops below inline the test (or drop it without a HUD).
-    match hud.filter(|hud| hud.len() == cur.width * cur.height) {
-        None => measure(prev, cur, |_, _| true, scratch),
-        Some(hud) => measure(prev, cur, |x, y| !hud[y * w + x], scratch),
-    }
+    let hud = hud.filter(|hud| hud.len() == cur.width * cur.height);
+    measure(prev, cur, hud, scratch)
 }
 
 /// Where the cells are and how far each searches.
@@ -174,11 +170,11 @@ struct Grid {
     search_y: usize,
 }
 
-/// [`estimate_around`] where `scene` is the picture (not the HUD).
-fn measure<S: Fn(usize, usize) -> bool + Copy>(
+/// [`estimate_around`] excluding optional `hud` pixels (`true` = HUD).
+fn measure(
     prev: &Thumbnail,
     cur: &Thumbnail,
-    scene: S,
+    hud: Option<&[bool]>,
     scratch: &mut Scratch,
 ) -> Option<Motion> {
     let (w, h) = (cur.width, cur.height);
@@ -192,7 +188,10 @@ fn measure<S: Fn(usize, usize) -> bool + Copy>(
 
     // A picture whose texture (the HUD left out) is mostly unchanged stands still, whatever
     // moves in one corner of it.
-    let still = still_cells(prev, cur, scene, x_edges, y_edges);
+    let still = match hud {
+        None => still_cells(prev, cur, |_, _| true, x_edges, y_edges),
+        Some(hud) => still_cells(prev, cur, |x, y| !hud[y * w + x], x_edges, y_edges),
+    };
     if still * 2 > GRID * GRID {
         return Some(Motion {
             dx: 0.0,
@@ -213,21 +212,26 @@ fn measure<S: Fn(usize, usize) -> bool + Copy>(
     } = scratch;
     for (band, (before, across)) in before_rows.iter_mut().zip(&mut *before_across).enumerate() {
         let (x0, x1) = (x_edges[band], x_edges[band + 1]);
-        profile_rows(prev, x0, x1, 0, scene, &mut buffers.lines, before);
+        profile_rows_hud(prev, x0, x1, 0, hud, &mut buffers.lines, before);
         buffers.lines.across(across);
     }
     let before_rows: [(&[f32], &[f32]); GRID] =
         core::array::from_fn(|band| (&before_rows[band][..], &before_across[band][..]));
     let first: [[Option<Shift>; GRID]; GRID] = core::array::from_fn(|band| {
-        vertical_band(cur, scene, &grid, band, before_rows[band], 0, buffers)
+        vertical_band(cur, hud, &grid, band, before_rows[band], 0, buffers)
     });
     let mut horizontal = [[None; GRID]; GRID];
     for cell in 0..GRID {
         let (y0, y1) = (y_edges[cell], y_edges[cell + 1]);
-        let shifts: Vec<f32> = (0..GRID)
-            .filter_map(|band| first[band][cell].map(|s| s.at))
-            .collect();
-        let shift_y = median(&shifts).unwrap_or(0.0).round() as isize;
+        let mut shifts = [0.0f32; GRID];
+        let mut shift_count = 0usize;
+        for band in &first {
+            if let Some(s) = band[cell] {
+                shifts[shift_count] = s.at;
+                shift_count += 1;
+            }
+        }
+        let shift_y = median(&shifts[..shift_count]).unwrap_or(0.0).round() as isize;
         let Buffers {
             before,
             across,
@@ -235,9 +239,9 @@ fn measure<S: Fn(usize, usize) -> bool + Copy>(
             scores,
             lines,
         } = &mut *buffers;
-        profile_columns(prev, y0, y1, 0, scene, lines, before);
+        profile_columns_hud(prev, y0, y1, 0, hud, lines, before);
         lines.across(across);
-        profile_columns(cur, y0, y1, shift_y, scene, lines, after);
+        profile_columns_hud(cur, y0, y1, shift_y, hud, lines, after);
         for (band, column) in horizontal.iter_mut().enumerate() {
             column[cell] = best_shift(
                 (before, across),
@@ -250,8 +254,13 @@ fn measure<S: Fn(usize, usize) -> bool + Copy>(
         }
     }
     let column_shift: [isize; GRID] = core::array::from_fn(|band| {
-        let shifts: Vec<f32> = horizontal[band].iter().flatten().map(|s| s.at).collect();
-        median(&shifts).unwrap_or(0.0).round() as isize
+        let mut shifts = [0.0f32; GRID];
+        let mut shift_count = 0usize;
+        for s in horizontal[band].iter().flatten() {
+            shifts[shift_count] = s.at;
+            shift_count += 1;
+        }
+        median(&shifts[..shift_count]).unwrap_or(0.0).round() as isize
     });
     // A band that did not move across measures as it did the first time.
     let mut vertical = first;
@@ -259,7 +268,7 @@ fn measure<S: Fn(usize, usize) -> bool + Copy>(
         if column_shift[band] != 0 {
             *cells = vertical_band(
                 cur,
-                scene,
+                hud,
                 &grid,
                 band,
                 before_rows[band],
@@ -268,13 +277,19 @@ fn measure<S: Fn(usize, usize) -> bool + Copy>(
             );
         }
     }
-    let mut cells = Vec::with_capacity(GRID * GRID);
+    let mut xs = [0.0f32; CELLS];
+    let mut ys = [0.0f32; CELLS];
+    let mut corrs = [0.0f32; CELLS];
+    let mut cell_count = 0usize;
     let mut each = [None; CELLS];
     for band in 0..GRID {
         for cell in 0..GRID {
             if let (Some(x), Some(y)) = (horizontal[band][cell], vertical[band][cell]) {
                 let correlation = x.correlation.min(y.correlation);
-                cells.push((x.at, y.at, correlation));
+                xs[cell_count] = x.at;
+                ys[cell_count] = y.at;
+                corrs[cell_count] = correlation;
+                cell_count += 1;
                 each[cell * GRID + band] = Some(CellShift {
                     dx: x.at,
                     dy: y.at,
@@ -284,21 +299,24 @@ fn measure<S: Fn(usize, usize) -> bool + Copy>(
             }
         }
     }
-    if cells.len() < 3 {
+    if cell_count < 3 {
         return None;
     }
-    let dx = median(&cells.iter().map(|c| c.0).collect::<Vec<_>>())?;
-    let dy = median(&cells.iter().map(|c| c.1).collect::<Vec<_>>())?;
-    let agreeing: Vec<f32> = cells
-        .iter()
-        .filter(|c| (c.0 - dx).abs() <= AGREE && (c.1 - dy).abs() <= AGREE)
-        .map(|c| c.2)
-        .collect();
-    if agreeing.len() < 3 {
+    let dx = median(&xs[..cell_count])?;
+    let dy = median(&ys[..cell_count])?;
+    let mut agreeing_count = 0usize;
+    let mut correlation_sum = 0.0f32;
+    for i in 0..cell_count {
+        if (xs[i] - dx).abs() <= AGREE && (ys[i] - dy).abs() <= AGREE {
+            agreeing_count += 1;
+            correlation_sum += corrs[i];
+        }
+    }
+    if agreeing_count < 3 {
         return None;
     }
-    let mean_correlation = agreeing.iter().sum::<f32>() / agreeing.len() as f32;
-    let confidence = (agreeing.len() as f32 / (GRID * GRID) as f32) * mean_correlation;
+    let mean_correlation = correlation_sum / agreeing_count as f32;
+    let confidence = (agreeing_count as f32 / CELLS as f32) * mean_correlation;
     Some(Motion {
         dx,
         dy,
@@ -317,9 +335,9 @@ pub fn cell_spans(len: usize) -> [(usize, usize); GRID] {
 /// The vertical shift of each cell in column band `band`: `before` (the previous thumbnail's
 /// detrended row profile over the band) found in the current one's, its columns taken
 /// `column_shift` across.
-fn vertical_band<S: Fn(usize, usize) -> bool + Copy>(
+fn vertical_band(
     cur: &Thumbnail,
-    scene: S,
+    hud: Option<&[bool]>,
     grid: &Grid,
     band: usize,
     before: (&[f32], &[f32]),
@@ -333,7 +351,7 @@ fn vertical_band<S: Fn(usize, usize) -> bool + Copy>(
         ..
     } = buffers;
     let (x0, x1) = (grid.x_edges[band], grid.x_edges[band + 1]);
-    profile_rows(cur, x0, x1, column_shift, scene, lines, after);
+    profile_rows_hud(cur, x0, x1, column_shift, hud, lines, after);
     core::array::from_fn(|cell| {
         best_shift(
             before,

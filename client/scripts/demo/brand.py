@@ -3,9 +3,9 @@
 
     python scripts/demo/brand.py [--out DIR]
 
-writes the README banner (docs/assets/banner.png, 1280x400), the site's social card (site/assets/og.png,
-1200x630) and the Play feature graphic and TV banner (fastlane .../images/featureGraphic.png, 1024x500, and
-tvBanner.png, 1280x720). --out writes all four into one folder instead, for review.
+writes the README banner (docs/assets/banner.png, 1280x400) and the Play feature graphic and TV banner
+(fastlane .../images/featureGraphic.png, 1024x500, and tvBanner.png, 1280x720). --out writes all three
+into one folder for review. Run social-card.mjs separately for the website's link preview.
 
 The sky, the moon mark, the wordmark and the device frames come from trailer.py; the screens in them are the
 published demo-mode captures under docs/assets/shots (real captures, nothing generated). The TV banner is the mark
@@ -17,15 +17,13 @@ import os
 from PIL import Image
 
 from trailer import (
-    CREAM, MOON, MUTED, REPO, Background, Device, blit, fit_cover, glow, mark, readme_or_shot, text_img,
+    CREAM, MOON, REPO, Background, Device, blit, fit_cover, glow, mark, readme_or_shot, text_img,
 )
 
 TAGLINE = "Your PC games. Every screen."
-SUBLINE = "Low-latency game streaming from your PC"
 
 TARGETS = {
     "banner": os.path.join(REPO, "docs", "assets", "banner.png"),
-    "og": os.path.join(REPO, "site", "assets", "og.png"),
     "feature": os.path.join(REPO, "fastlane", "metadata", "android", "en-US", "images", "featureGraphic.png"),
     "tv": os.path.join(REPO, "fastlane", "metadata", "android", "en-US", "images", "tvBanner.png"),
 }
@@ -68,22 +66,6 @@ def banner():
     return cv
 
 
-def og():
-    W, H = 1200, 630
-    cv = sky(W, H, (0.80, 0.55))
-    devices(cv, 648, 150, 480, 252, 262, 186)
-    lockup(cv, 72, 70, 76, 58, 22)
-    l1 = text_img("Your PC games.", 70, CREAM)
-    l2 = text_img("Every screen.", 70, MOON)
-    blit(cv, l1, 68, 222)
-    blit(cv, l2, 68, 222 + 84)
-    sub = text_img(SUBLINE, 24, MUTED, bold=False)
-    blit(cv, sub, 72, 222 + 84 + 112)
-    small = text_img("Android · Android TV · Fire TV · Windows · Linux · macOS", 20, MUTED, bold=False)
-    blit(cv, small, 72, 540)
-    return cv
-
-
 def feature():
     # Play crops nothing but may lay a play button over the centre when a video is set; the copy and the TV
     # keep to the sides.
@@ -112,9 +94,9 @@ def tv_banner():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--out", help="write all four here instead of their places in the repository")
+    ap.add_argument("--out", help="write all three here instead of their places in the repository")
     a = ap.parse_args()
-    for key, fn in (("banner", banner), ("og", og), ("feature", feature), ("tv", tv_banner)):
+    for key, fn in (("banner", banner), ("feature", feature), ("tv", tv_banner)):
         path = os.path.join(a.out, os.path.basename(TARGETS[key])) if a.out else TARGETS[key]
         img = fn().convert("RGB")
         img.save(path, optimize=True)

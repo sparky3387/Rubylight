@@ -71,6 +71,7 @@ fn text_input_and_layout_messages_reach_the_wire() {
             notices: true,
             surrounding_text: false,
             element_ids: true,
+            field_rect: true,
             max_text: 0,
         })
     );
@@ -379,6 +380,50 @@ fn phase_lock_asks_for_more_room_at_one_frame_per_refresh() {
     let half = lead(16, 8_333_333);
     assert_eq!(half, 2_000, "the 10th percentile");
     assert!(sixty < half, "{sixty} us at 60 Hz, {half} us at 120 Hz");
+}
+
+#[test]
+fn phase_lock_reports_reset_after_gap_period_change_and_tolerate_jitter_and_15fps() {
+    // 1) A >250 ms gap resets accumulated samples, pending report, and lead_us so a single
+    // post-stall frame never resurrects an expired lock with pre-stall samples.
+    let mut reports = PhaseLockReports::default();
+    for frame in 0..25u64 {
+        let _ = reports.push(2_000_000, 16_666_667, 1000 + frame * 16);
+    }
+    // 400 ms stall (> 250 ms): must reset and NOT emit a report on the first post-stall frame.
+    assert!(!reports.push(2_000_000, 16_666_667, 1000 + 25 * 16 + 400));
+    assert_eq!(reports.lead_us(), i32::MIN);
+    assert!(reports.take(2000).is_none());
+
+    // 2) Sub-microsecond jitter (<= 500 ns) keeps the window alive, while a real refresh change
+    // clears any unsent pending report from the old mode.
+    let mut jitter = PhaseLockReports::default();
+    let mut emitted = false;
+    for frame in 0..40u64 {
+        let period = if frame % 2 == 0 { 8_333_333 } else { 8_333_500 };
+        emitted |= jitter.push(2_000_000, period, 1000 + frame * 16);
+    }
+    assert!(
+        emitted,
+        "sub-microsecond period jitter must not prevent reporting"
+    );
+    // Real refresh switch to 60 Hz clears pending 120 Hz report.
+    assert!(!jitter.push(2_000_000, 16_666_667, 1000 + 40 * 16));
+    assert!(jitter.take(1000 + 40 * 16).is_none());
+
+    // 3) 15 fps sparse stream (~67 ms/frame) accumulates 10 frames (~670 ms <= 1500 ms) and emits.
+    let mut sparse = PhaseLockReports::default();
+    let mut got = false;
+    for frame in 0..12u64 {
+        got |= sparse.push(2_000_000, 16_666_667, 1000 + frame * 67);
+    }
+    assert!(
+        got,
+        "15 fps stream must emit once 10 frames arrive within 1.5 s"
+    );
+    assert!(sparse.take(2000).is_some());
+    sparse.reset();
+    assert_eq!(sparse.lead_us(), i32::MIN);
 }
 
 #[test]

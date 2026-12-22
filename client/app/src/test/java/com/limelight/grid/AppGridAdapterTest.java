@@ -395,4 +395,38 @@ public class AppGridAdapterTest {
             assertEquals(0, adapter.getCount());
         }
     }
+
+    @Test
+    public void addAppsBatchesAdditionsSortingAndNotifyingOnce() {
+        try (var controller = Robolectric.buildActivity(com.limelight.ui.UiNavigationTest.Screen.class).setup()) {
+            com.limelight.nvstream.http.ComputerDetails computer = new com.limelight.nvstream.http.ComputerDetails();
+            computer.uuid = "batch-host";
+            computer.name = "PC";
+            AppGridAdapter adapter = new AppGridAdapter(controller.get(),
+                    new com.limelight.preferences.PreferenceConfiguration(), computer, "test", false);
+            org.robolectric.util.ReflectionHelpers.setField(adapter, "loader",
+                    new com.limelight.grid.assets.CachedAppAssetLoader(computer, 1, null,
+                            new com.limelight.grid.assets.MemoryAssetLoader(), null, null) {
+                        @Override public void queueCacheLoad(NvApp app) { }
+                    });
+            adapter.updateHiddenApps(java.util.Collections.singleton(5), true);
+
+            int[] notifications = {0};
+            adapter.registerDataSetObserver(new android.database.DataSetObserver() {
+                @Override public void onChanged() { notifications[0]++; }
+            });
+
+            java.util.List<com.limelight.AppView.AppObject> batch = new java.util.ArrayList<>();
+            for (int i = 200; i >= 1; i--) {
+                NvApp app = new NvApp(String.format(java.util.Locale.ROOT, "Game %03d", i), i, false);
+                batch.add(new com.limelight.AppView.AppObject(app));
+            }
+            adapter.addApps(batch);
+
+            assertEquals("addApps must notify observers once for the entire batch", 1, notifications[0]);
+            assertEquals(199, adapter.getCount());
+            assertEquals("Game 001", ((com.limelight.AppView.AppObject) adapter.getItem(0)).app.getAppName());
+            assertEquals("Game 200", ((com.limelight.AppView.AppObject) adapter.getItem(198)).app.getAppName());
+        }
+    }
 }

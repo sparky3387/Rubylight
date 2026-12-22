@@ -20,13 +20,13 @@
     <string name="pin_pcs_empty">Chưa thêm PC nào.</string>
     <string name="pin_grace_title">Hỏi lại sau</string>
     <string name="pin_grace_always">Mỗi khi rời Nightjar</string>
-    <string name="pin_grace_minutes">%d phút</string>
+    <plurals name="pin_grace_minutes">
+        <item quantity="other">%d phút</item>
+    </plurals>
     <string name="pin_grace_hour">1 giờ</string>
     <string name="pin_remove_title">Xóa mã PIN?</string>
     <string name="pin_remove_message">Nightjar sẽ không hỏi mã PIN nữa.</string>
     <string name="pin_footer">Nếu quên mã PIN, cách duy nhất để đặt lại là xóa dữ liệu ứng dụng Nightjar trong phần cài đặt Android. Thao tác này cũng xóa các PC đã ghép nối nên bạn phải ghép nối lại.</string>
-    <string name="pin_saved">Đã lưu mã PIN</string>
-    <string name="pin_removed">Đã xóa mã PIN</string>
     <string name="pin_title_app">Nightjar đã bị khóa</string>
     <string name="pin_title_enter">Nhập mã PIN</string>
     <string name="pin_title_choose">Chọn mã PIN</string>
@@ -50,4 +50,9 @@
     <string name="pin_dots_description">Đã nhập %1$d trên %2$d chữ số</string>
     <string name="pin_pcs_none_off">Chưa chọn PC nào; đã tắt khóa.</string>
     <string name="pin_save_failed">Không thể lưu mã PIN. Hãy thử lại.</string>
+    <string name="pin_hint">Lên và Xuống chọn một hàng. Trái, OK và Phải bấm các phím của hàng đó.</string>
+    <string name="pin_row_1">Hàng 1: 1, 2, 3</string>
+    <string name="pin_row_2">Hàng 2: 4, 5, 6</string>
+    <string name="pin_row_3">Hàng 3: 7, 8, 9</string>
+    <string name="pin_row_4">Hàng 4: Xóa, 0, Xác nhận</string>
 </resources>

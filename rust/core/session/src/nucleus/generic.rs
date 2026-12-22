@@ -1,8 +1,8 @@
 //! Rubylight's own one-player Nucleus Co-op handler, for background streams
 //! of games no hub handler covers.
 //!
-//! Nucleus Co-op is the only way a game streams in the background, and it
-//! starts a game only through a handler. For a one-player game without one
+//! When selected for background games, Nucleus Co-op starts each game
+//! through a handler. For a one-player game without one
 //! the host writes this handler into Nucleus' `handlers` folder and adds the
 //! game to Nucleus' game list `content\userprofile.json`, the way Nucleus'
 //! own "add game" does (2.4.2 reads no other list). Co-op still needs a hub handler, and a hub handler for the same
@@ -40,21 +40,26 @@ pub fn owns(text: &str) -> bool {
 }
 
 fn normalized(path: &str) -> String {
-    path.trim().replace('/', "\\")
+    let path = path.trim();
+    if crate::network_path::posix_absolute(path) {
+        path.to_owned()
+    } else {
+        path.replace('/', "\\")
+    }
 }
 fn parent(path: &str) -> &str {
-    path.rfind('\\').map_or("", |at| &path[..at])
+    path.rfind(['\\', '/']).map_or("", |at| &path[..at])
 }
 fn file_name(path: &str) -> &str {
-    path.rsplit('\\').next().unwrap_or(path)
+    path.rsplit(['\\', '/']).next().unwrap_or(path)
 }
 /// `path` below `folder`, as a relative path; None when it is not below.
 fn below<'a>(path: &'a str, folder: &str) -> Option<&'a str> {
-    let folder = folder.trim_end_matches('\\');
+    let folder = folder.trim_end_matches(['\\', '/']);
     let rest = path.get(folder.len()..)?;
     (!folder.is_empty() && path[..folder.len()].eq_ignore_ascii_case(folder))
         .then_some(rest)
-        .and_then(|rest| rest.strip_prefix('\\'))
+        .and_then(|rest| rest.strip_prefix(['\\', '/']))
 }
 
 /// The game a handler is written for.
@@ -152,7 +157,7 @@ impl Setup {
         let root = steam
             .map(|(_, install)| normalized(install))
             .filter(|folder| below(&exe_path, folder).is_some())
-            .map(|folder| folder.trim_end_matches('\\').to_string())
+            .map(|folder| folder.trim_end_matches(['\\', '/']).to_string())
             .or_else(|| unreal_root(&exe_folder))
             .unwrap_or(exe_folder);
         Self {
@@ -392,7 +397,7 @@ fn drive_root(folder: &str) -> bool {
         .strip_prefix(r"\\?\")
         .or_else(|| folder.strip_prefix(r"\\.\"))
         .unwrap_or(folder);
-    folder.len() <= 2 || !folder.contains('\\')
+    folder.len() <= 2 || !folder.contains(['\\', '/'])
 }
 
 /// A JavaScript string literal, in the escapes `handler::parse` reads.

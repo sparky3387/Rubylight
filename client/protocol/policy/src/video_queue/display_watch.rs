@@ -164,7 +164,7 @@ impl DisplayQueueWatch {
             {
                 self.replaced_logged_ns = render_ns;
                 self.event = Some(format!(
-                    "Display queue: a frame reported {:.1} ms before the previous one (wait {:.1} ms) was replaced in the display's queue ({} this stream)",
+                    "Display queue: ignored non-increasing render timestamp ({:.1} ms behind last accepted timestamp, wait {:.1} ms) ({} this stream)",
                     (i128::from(self.last_render_ns) - i128::from(render_ns)) as f64 / 1e6,
                     wait_ns as f64 / 1e6,
                     self.replaced
@@ -277,7 +277,7 @@ impl DisplayQueueWatch {
                 self.backoff_step = 0;
                 self.rearm_at_ns = 0;
                 self.event = Some(format!(
-                    "Display queue: wait {:.1} -> {:.1} ms after one dropped frame: the display held a buffer too many",
+                    "Display queue: three-window median wait {:.1} -> {:.1} ms after one dropped frame, down by at least half a refresh",
                     self.check_from_ns as f64 / 1e6,
                     level as f64 / 1e6
                 ));
@@ -308,15 +308,14 @@ impl DisplayQueueWatch {
                     }
                 }
                 let suffix = if self.off {
-                    "; this display's wait does not follow its queue, no more drops this stream"
-                        .to_string()
+                    "; no more drops this stream".to_string()
                 } else if let Some(secs) = backoff_secs {
                     format!("; backing off for {secs} s")
                 } else {
                     String::new()
                 };
                 self.event = Some(format!(
-                    "Display queue: wait {:.1} -> {:.1} ms after one dropped frame: no buffer too many{}",
+                    "Display queue: three-window median wait {:.1} -> {:.1} ms after one dropped frame, did not fall by half a refresh{}",
                     self.check_from_ns as f64 / 1e6,
                     level as f64 / 1e6,
                     suffix
@@ -386,7 +385,7 @@ impl DisplayQueueWatch {
         self.probe = as_probe;
         self.drop_level_ns = level;
         self.event = Some(format!(
-            "Display queue: wait {:.1} ms ({}; refresh {:.2} ms): dropping one frame so the display gives back a buffer",
+            "Display queue: wait {:.1} ms ({}; refresh {:.2} ms): dropping one frame to test whether wait decreases",
             level as f64 / 1e6,
             why,
             self.refresh_ns as f64 / 1e6
@@ -479,7 +478,8 @@ impl PresentSchedulerState {
             let remove_at = self.sorted[..self.count]
                 .binary_search(&evicted)
                 .unwrap_or_else(|i| i.min(self.count - 1));
-            self.sorted.copy_within(remove_at + 1..self.count, remove_at);
+            self.sorted
+                .copy_within(remove_at + 1..self.count, remove_at);
             let live = self.count - 1;
             let insert_at = self.sorted[..live]
                 .binary_search(&behind_us)
@@ -490,7 +490,8 @@ impl PresentSchedulerState {
             let insert_at = self.sorted[..self.count]
                 .binary_search(&behind_us)
                 .unwrap_or_else(|i| i);
-            self.sorted.copy_within(insert_at..self.count, insert_at + 1);
+            self.sorted
+                .copy_within(insert_at..self.count, insert_at + 1);
             self.sorted[insert_at] = behind_us;
         }
         self.lateness[self.next] = behind_us;
@@ -632,6 +633,32 @@ mod tests {
     }
 
     #[test]
+    fn wait_reduction_after_drop_uses_the_median_of_three_windows() {
+        for (samples, expected, verdict) in [
+            ([37, 53, 53], 53, "did not fall by half a refresh"),
+            ([37, 53, 37], 37, "down by at least half a refresh"),
+        ] {
+            let mut watch = DisplayQueueWatch::new();
+            watch.configure(true, REFRESH_NS);
+            let mut t = 100_000 * MS;
+            assert!(step_until_drop(&mut watch, 20, 54 * MS, &mut t));
+            let _ = watch.take_event();
+
+            // A brief improvement on Shield (#7), and an improvement interrupted by a rebound.
+            for wait_ms in samples {
+                t += DisplayQueueWatch::SECOND_NS;
+                watch.on_second(wait_ms * MS, t);
+            }
+            let event = watch.take_event().unwrap();
+            assert!(
+                event.contains(&format!("54.0 -> {expected}.0 ms")),
+                "{event}"
+            );
+            assert!(event.contains(verdict), "{event}");
+        }
+    }
+
+    #[test]
     fn proven_display_resets_consecutive_misses_and_backs_off_instead_of_disabling() {
         let mut watch = DisplayQueueWatch::new();
         watch.configure(true, REFRESH_NS);
@@ -642,28 +669,41 @@ mod tests {
         assert!(step_until_drop(&mut watch, 10, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 5, 30 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("down by at least half a refresh")
+        );
 
         // Miss 1 followed by an effective recovery resets consecutive_misses to 0.
         assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 4, 48 * MS, &mut t), 0);
         let miss1 = watch.take_event().unwrap();
-        assert!(miss1.contains("no buffer too many"), "{miss1}");
+        assert!(miss1.contains("did not fall by half a refresh"), "{miss1}");
         assert!(!miss1.contains("backing off"), "{miss1}");
         assert!(!miss1.contains("no more drops"), "{miss1}");
 
         assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 5, 30 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("down by at least half a refresh")
+        );
 
         // Two consecutive misses enter 60 s backoff instead of disabling permanently.
         assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 4, 48 * MS, &mut t), 0);
         let after_reset_miss1 = watch.take_event().unwrap();
-        assert!(!after_reset_miss1.contains("backing off"), "{after_reset_miss1}");
+        assert!(
+            !after_reset_miss1.contains("backing off"),
+            "{after_reset_miss1}"
+        );
 
         assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
         let _ = watch.take_event();
@@ -677,7 +717,12 @@ mod tests {
         assert!(step_until_drop(&mut watch, 20, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 5, 30 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("down by at least half a refresh")
+        );
     }
 
     #[test]
@@ -691,7 +736,12 @@ mod tests {
         assert!(step_until_drop(&mut watch, 10, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 5, 30 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("down by at least half a refresh")
+        );
 
         // Miss 1 (drop 2) and Miss 2 (drop 3) -> 60 s backoff.
         assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
@@ -709,7 +759,12 @@ mod tests {
         assert!(step_until_drop(&mut watch, 20, 48 * MS, &mut t));
         let _ = watch.take_event();
         assert_eq!(step_count_drops(&mut watch, 4, 48 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("backing off for 120 s"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("backing off for 120 s")
+        );
         assert_eq!(step_count_drops(&mut watch, 50, 48 * MS, &mut t), 0);
 
         // Wait naturally returns below floor + refresh/4 -> resets backoff immediately.
@@ -728,7 +783,12 @@ mod tests {
             assert!(step_until_drop(&mut watch, 15, 48 * MS, &mut t));
             let _ = watch.take_event();
             assert_eq!(step_count_drops(&mut watch, 12, 30 * MS, &mut t), 0);
-            assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+            assert!(
+                watch
+                    .take_event()
+                    .unwrap()
+                    .contains("down by at least half a refresh")
+            );
         }
 
         // 7th drop inside the 10-minute window is suppressed.
@@ -757,9 +817,19 @@ mod tests {
 
         // Sustained +1 FIFO buffer buildup (+15 ms >= 0.75 * 16.683 ms) sheds 1 frame.
         assert!(step_until_drop(&mut watch, 12, 75 * MS, &mut t));
-        assert!(watch.take_event().unwrap().contains("over its lowest level"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("over its lowest level")
+        );
         assert_eq!(step_count_drops(&mut watch, 5, 60 * MS, &mut t), 0);
-        assert!(watch.take_event().unwrap().contains("held a buffer too many"));
+        assert!(
+            watch
+                .take_event()
+                .unwrap()
+                .contains("down by at least half a refresh")
+        );
 
         // Healthy again -> zero drops.
         assert_eq!(step_count_drops(&mut watch, 120, 60 * MS, &mut t), 0);

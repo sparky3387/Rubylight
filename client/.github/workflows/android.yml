@@ -1,9 +1,10 @@
 name: Android debug
 
 on:
-  push:
-    branches: [main]
-    # Docs, store listing and artwork sources don't change the APK.
+  # Main pushes are mirrored only after Rubylight's nightjar-android.yml passes,
+  # so this mirrored workflow only gates pull requests and manual/prerelease dispatches.
+  # Docs, store listing and artwork sources don't change the APK.
+  pull_request:
     paths-ignore: ['**/*.md', 'docs/**', 'fastlane/**', 'store-assets/**', 'LICENSE.txt', '.github/ISSUE_TEMPLATE/**', '.github/scripts/**', '.github/workflows/issue-version-check.yml', '.github/*.yml']
   workflow_dispatch:
     inputs:
@@ -20,6 +21,9 @@ permissions:
   contents: read
 
 env:
+  # Pinned to the host's compiler (rust-toolchain.toml in the Rubylight repo) so
+  # a release builds with the toolchain it was tested with.
+  RUSTUP_TOOLCHAIN: '1.98.1'
   CARGO_PROFILE_DEV_DEBUG: '0'
   CARGO_PROFILE_TEST_DEBUG: '0'
 
@@ -31,9 +35,13 @@ jobs:
       - name: Check generated settings and documentation links
         run: |
           python3 scripts/generate-settings.py --check
+          python3 scripts/gen_design_tokens.py --check
           python3 scripts/test_generate_settings.py
           python3 scripts/test_gen_design_tokens.py
           python3 scripts/test_play_upload.py
+          python3 scripts/test_ci_gradle.py
+          python3 scripts/test_gradle_shards.py
+          python3 scripts/test_prune_gradle_buildcache.py
           node --test scripts/check-doc-links.test.mjs scripts/build-release.test.mjs scripts/add-device-results.test.mjs scripts/device-docs.test.mjs scripts/device-results-issue.test.mjs
           node scripts/check-doc-links.mjs
           node scripts/device-docs.mjs --check
@@ -66,7 +74,7 @@ jobs:
           mkdir -p ~/apt-archives/partial
           apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o DPkg::Lock::Timeout=300 -o Dir::Cache::Archives=$HOME/apt-archives -o APT::Keep-Downloaded-Packages=true"
           sudo apt-get $apt update -q
-          sudo apt-get $apt install -y -q --no-install-recommends ninja-build pkg-config libclang-dev \
+          sudo apt-get $apt install -y -q --no-install-recommends ninja-build pkg-config libclang-dev nasm \
             libavcodec-dev libavutil-dev libopus-dev libva-dev libx11-dev libxext-dev libxrandr-dev \
             libxcursor-dev libxi-dev libxss-dev libxfixes-dev libxtst-dev libxkbcommon-dev libwayland-dev \
             wayland-protocols libegl-dev libgl-dev libgles-dev libdrm-dev libgbm-dev libpulse-dev \
@@ -75,19 +83,25 @@ jobs:
           sudo chown -R "$USER" ~/apt-archives
           cmake --version | head -n 1
       - uses: taiki-e/install-action@2b545d4fd42fdd72ed2a44eab8fedd1850e8f731 # nextest
+      - name: Clippy for the pinned toolchain
+        run: rustup component add clippy
       - name: Test and lint the desktop client
+        env:
+          NIGHTJAR_REQUIRE_GLSLANG: '1'
         run: |
           cd protocol
           cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo nextest run -p nightjar-desktop -p nightjar-desktop-config -p nightjar-desktop-ui -p nightjar-desktop-media --locked
-      # The PQ pass: its SPIR-V against glslang 15 (a missing or other glslang fails here), and the
-      # ignored GPU test on Mesa's software Vulkan (lavapipe, the runner has no GPU).
+          # Linux skips the CPU screenshot suite. Level 1 speeds up the large UI test build.
+          cargo nextest run --config profile.dev.package.nightjar-desktop-ui.opt-level=1 -p nightjar-desktop -p nightjar-desktop-config -p nightjar-desktop-ui -p nightjar-desktop-media -p nightjar-desktop-usb -p nightjar-webos --locked
+      # The non-ignored glslang 15 check runs in the step above with NIGHTJAR_REQUIRE_GLSLANG=1.
+      # Keep the exact same -p package set so Cargo reuses the feature-unified test binary without
+      # recompiling nightjar-desktop-media for the ignored GPU tests on Mesa's lavapipe.
       - name: Test the PQ present pass
         env:
           NIGHTJAR_REQUIRE_GLSLANG: '1'
         run: |
           cd protocol
-          cargo nextest run -p nightjar-desktop-media --locked --run-ignored all -E 'test(pq_present)'
+          cargo nextest run --config profile.dev.package.nightjar-desktop-ui.opt-level=1 -p nightjar-desktop -p nightjar-desktop-config -p nightjar-desktop-ui -p nightjar-desktop-media -p nightjar-desktop-usb -p nightjar-webos --locked --run-ignored ignored-only -E 'package(nightjar-desktop-media) & test(pq_present)'
       - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         if: github.ref == 'refs/heads/main' && steps.apt-cache.outputs.cache-hit != 'true'
         with:
@@ -100,16 +114,69 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: write # only the pre-release step uses the token
+    outputs:
+      build-cache-key: ${{ steps.gradle-buildcache.outputs.cache-primary-key }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          submodules: recursive
           persist-credentials: false
+      # Rebuild both SPIR-V headers with glslc and diff: a shader edit that forgot
+      # to regenerate fails here instead of shipping stale code. The committed
+      # headers were generated with the NDK shader-tools glslc (the shaderc
+      # version that generated the committed headers; no version is stamped in
+      # them), so a different glslc may legitimately produce different SPIR-V.
+      # A missing glslc fails closed on push/workflow_dispatch/schedule runs and
+      # only warns and skips on pull requests, where runner variance is allowed.
+      - name: Check SPIR-V headers are regenerated
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          glslc_bin=$(command -v glslc || true)
+          if [ -z "$glslc_bin" ]; then
+            for candidate in "${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}"/shader-tools/*/glslc; do
+              [ -x "$candidate" ] && glslc_bin="$candidate" && break
+            done
+          fi
+          if [ -z "$glslc_bin" ]; then
+            case "$EVENT_NAME" in
+              pull_request)
+                echo "::warning::glslc not found (PATH or NDK shader-tools); skipping SPIR-V header regeneration check"
+                exit 0
+                ;;
+              *)
+                echo "::error::glslc not found (PATH or NDK shader-tools); SPIR-V header regeneration check is required on $EVENT_NAME runs"
+                exit 1
+                ;;
+            esac
+          fi
+          export GLSLC="$glslc_bin"
+          bash app/src/main/jni/vulkan/shaders/compile_shaders.sh
+          bash app/src/main/jni/pyrowave-renderer/shaders/compile_shaders.sh
+          git -C "$GITHUB_WORKSPACE" diff --exit-code -- app/src/main/jni/vulkan/shaders_spv.h app/src/main/jni/pyrowave-renderer/shaders_spv.h
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
+      # Split stable Gradle dependencies from the rolling build cache so source edits refresh
+      # build-cache-1 on main without re-uploading immutable modules-2 and wrapper archives.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: gradle-cache
+        with:
+          path: &gradle-dependency-paths |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper
+          key: gradle-build-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-${{ hashFiles('**/*.gradle', 'gradle.properties') }}
+          restore-keys: |
+            gradle-build-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-
+      - &restore-gradle-buildcache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: gradle-buildcache
+        with:
+          path: &gradle-buildcache-path ~/.gradle/caches/build-cache-1
+          key: gradle-buildcache-v2-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-${{ github.sha }}
+          restore-keys: |
+            gradle-buildcache-v2-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-
+            gradle-buildcache-v2-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: 'protocol -> target'
@@ -117,8 +184,15 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: taiki-e/install-action@2b545d4fd42fdd72ed2a44eab8fedd1850e8f731 # nextest
       - name: Test and rebuild the shipped Rust protocol
+        env:
+          FULL_ANDROID_BUILD: ${{ github.event_name == 'workflow_dispatch' }}
         run: |
-          rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+          if [ "$FULL_ANDROID_BUILD" = "true" ]; then
+            rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+          else
+            rustup target add aarch64-linux-android
+            export ANDROID_ABIS=arm64-v8a
+          fi
           # The NDK's llvm-ar and llvm-strip, so the step needs no apt mirror.
           ndk_llvm="${ANDROID_NDK_LATEST_HOME:-$ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
           if [ -x "$ndk_llvm/llvm-ar" ]; then
@@ -129,6 +203,7 @@ jobs:
           fi
           bash protocol/build-android.sh
       - name: Configure a disposable signing key for minified build validation
+        if: github.event_name == 'workflow_dispatch'
         run: |
           keytool -genkeypair -keystore "$RUNNER_TEMP/validation.p12" -storetype PKCS12 \
             -alias validation -keyalg RSA -keysize 3072 -validity 2 \
@@ -138,9 +213,17 @@ jobs:
           echo 'BP_KEY_ALIAS=validation' >> "$GITHUB_ENV"
           echo 'BP_KEY_PASSWORD=validation' >> "$GITHUB_ENV"
       - name: Build debug and release APKs
+        if: github.event_name == 'workflow_dispatch'
         run: >-
-          bash gradlew --no-daemon --max-workers=4
+          bash scripts/ci-gradle.sh --no-daemon --build-cache --max-workers=4
+          ${{ !inputs.prerelease_tag && '-PrustProfile=android-ci -x lintVitalRelease -x lintVitalAnalyzeRelease' || '' }}
           :app:assembleDebug :app:assembleRelease
+      - name: Build single-ABI debug APK
+        if: github.event_name != 'workflow_dispatch'
+        run: >-
+          bash scripts/ci-gradle.sh --no-daemon --build-cache --max-workers=4
+          -PabiFilters=arm64-v8a -PrustProfile=android-dev
+          :app:assembleDebug
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: nightjar-debug
@@ -172,7 +255,7 @@ jobs:
       - name: Build arm64 test APK
         if: inputs.prerelease_tag
         run: |
-          bash gradlew --no-daemon --max-workers=2 -PabiFilters=arm64-v8a :app:assembleDebug
+          bash scripts/ci-gradle.sh --no-daemon --max-workers=2 -PabiFilters=arm64-v8a :app:assembleDebug
           cp app/build/outputs/apk/debug/app-debug.apk nightjar-arm64-debug.apk
       - name: Publish pre-release
         if: inputs.prerelease_tag
@@ -194,20 +277,69 @@ jobs:
             docs/screenshots/
             app/build/emulator-smoke/
           if-no-files-found: warn
+      - name: Limit the Gradle cache before upload
+        if: github.ref == 'refs/heads/main' && steps.gradle-buildcache.outputs.cache-hit != 'true'
+        run: python3 scripts/prune_gradle_buildcache.py
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        with: &save-gradle-dependencies
+          path: *gradle-dependency-paths
+          key: ${{ steps.gradle-cache.outputs.cache-primary-key }}
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-buildcache.outputs.cache-hit != 'true'
+        with:
+          path: *gradle-buildcache-path
+          key: ${{ steps.gradle-buildcache.outputs.cache-primary-key }}
+  # Only this job may delete caches. It runs no checkout or build code and waits
+  # for a visible replacement before deleting older main snapshots by numeric ID.
+  trim-cache:
+    needs: build
+    if: github.ref == 'refs/heads/main' && needs.build.outputs.build-cache-key != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Drop superseded Gradle snapshots
+        continue-on-error: true
+        working-directory: .
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SAVED_KEY: ${{ needs.build.outputs.build-cache-key }}
+        run: |
+          gh cache list --repo "$GITHUB_REPOSITORY" --ref "$GITHUB_REF" --key gradle-buildcache- \
+            --sort created_at --order desc --limit 100 --json id,key,ref,createdAt |
+            jq -r 'map(select(.ref == env.GITHUB_REF and (.key | startswith("gradle-buildcache-"))))
+              | .[0] as $newest | select($newest.key == env.SAVED_KEY)
+              | .[] | select(.createdAt and .createdAt < $newest.createdAt and .key != env.SAVED_KEY) | .id | numbers' |
+            while read -r id; do gh cache delete "$id" --repo "$GITHUB_REPOSITORY"; done
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          submodules: recursive
           persist-credentials: false
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
+      # Lint and JVM tests resolve different artifacts. Keep their dependency downloads under each
+      # job's own key (falling back to build's dependencies on a cold job) and restore build-cache-1
+      # read-only so shared compilation tasks hit the build job's rolling cache without duplicating it.
+      - &restore-gradle-dependencies
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: gradle-cache
+        with:
+          path: *gradle-dependency-paths
+          key: gradle-${{ github.job }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-${{ hashFiles('**/*.gradle', 'gradle.properties') }}
+          restore-keys: |
+            gradle-${{ github.job }}-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-
+            gradle-build-${{ hashFiles('gradle/wrapper/gradle-wrapper.properties') }}-
+      - *restore-gradle-buildcache
       - name: Configure a disposable signing key for the release variants
+        if: github.event_name == 'workflow_dispatch'
         run: |
           keytool -genkeypair -keystore "$RUNNER_TEMP/validation.p12" -storetype PKCS12 \
             -alias validation -keyalg RSA -keysize 3072 -validity 2 \
@@ -218,27 +350,48 @@ jobs:
           echo 'BP_KEY_PASSWORD=validation' >> "$GITHUB_ENV"
       # The release variant lints as the release scripts build it; debug is the dev build.
       - name: Lint debug and release
+        if: github.event_name == 'workflow_dispatch'
         run: >-
-          bash gradlew --no-daemon --max-workers=4
+          bash scripts/ci-gradle.sh --no-daemon --build-cache --max-workers=4
           :app:lintDebug :app:lintRelease
+      - name: Lint debug
+        if: github.event_name != 'workflow_dispatch'
+        run: >-
+          bash scripts/ci-gradle.sh --no-daemon --build-cache --max-workers=4
+          :app:lintDebug
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: success() && github.ref == 'refs/heads/main' && steps.gradle-cache.outputs.cache-hit != 'true'
+        with: *save-gradle-dependencies
   unit-tests:
-    name: unit-tests (${{ matrix.shard }}/2)
+    name: unit-tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          submodules: recursive
           persist-credentials: false
       - uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6
         with:
           distribution: temurin
           java-version: '21'
-          cache: gradle
+      - *restore-gradle-dependencies
+      - *restore-gradle-buildcache
+      # Robolectric downloads its instrumented SDKs outside Gradle. These large jars survive
+      # app version bumps, so cache them separately by the Robolectric dependency declaration.
+      - name: Identify the Robolectric dependency
+        id: robolectric
+        run: |
+          digest=$(grep -F 'org.robolectric:robolectric:' app/build.gradle | sha256sum)
+          echo "hash=${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: robolectric-cache
+        with:
+          path: &robolectric-path ~/.m2/repository/org/robolectric/android-all-instrumented
+          key: robolectric-android-${{ steps.robolectric.outputs.hash }}
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:
           workspaces: 'protocol -> target'
@@ -247,15 +400,22 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' && matrix.shard == 1 }}
       - name: Run the unit tests
         run: >-
-          bash gradlew --no-daemon --max-workers=4
-          -PtestShard=${{ matrix.shard }}/2 :app:testDebugUnitTest
+          bash scripts/ci-gradle.sh --no-daemon --build-cache --max-workers=4
+          -PtestShard=${{ matrix.shard }}/4 :app:testDebugUnitTest
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: success() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.gradle-cache.outputs.cache-hit != 'true'
+        with: *save-gradle-dependencies
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: success() && github.ref == 'refs/heads/main' && matrix.shard == 1 && steps.robolectric-cache.outputs.cache-hit != 'true'
+        with:
+          path: *robolectric-path
+          key: ${{ steps.robolectric-cache.outputs.cache-primary-key }}
   native:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          submodules: recursive
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
         with:

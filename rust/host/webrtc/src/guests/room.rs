@@ -124,7 +124,10 @@ impl WebRtcVideoSink for FanoutVideoSink {
         }
         let feeds = self.followers.snapshot();
         if let Some(feeds) = &feeds {
-            let kbps = session.bitrate.load(Ordering::Acquire);
+            // A guest room has no owner transport: the followers alone share the uplink.
+            let kbps = self
+                .followers
+                .capped_bitrate(session.bitrate.load(Ordering::Acquire), false);
             for (_, feed) in feeds.iter() {
                 feed.set_bitrate_kbps(kbps);
             }
@@ -137,7 +140,7 @@ impl WebRtcVideoSink for FanoutVideoSink {
             );
             let latency = frame.latency.unwrap_or(call_latency);
             let claimed = polled.checked_sub(latency).unwrap_or(polled);
-            let claim = claims.take(frame.presentation);
+            let claim = claims.take(frame.presentation, frame.ready_at);
             let capture = monotonic(&self.last, frame.presentation.unwrap_or(claimed));
             let bytes = frame.bytes.len() as u64;
             if let Some(feeds) = &feeds {
@@ -661,7 +664,9 @@ pub(crate) fn start(
         settings.bitrate_kbps,
         2,
     );
-    cap_stream_resolution(&mut negotiated, &h.config.read().unwrap(), &launch.warnings);
+    let cap_config = butterpollo_stream::stream::effective_config(h, &launch)
+        .unwrap_or_else(|_| h.config.read().unwrap().clone());
+    cap_stream_resolution(&mut negotiated, &cap_config, &launch.warnings);
     if start_guard.is_cancelled() || !server_still_on() {
         cancel(h, &launch);
         return Err(cancelled_err());
@@ -691,6 +696,10 @@ pub(crate) fn start(
     input.bind(session.clone());
     media.start(h.clone(), session.clone());
 
+    // Set before `owner_started` so a guest joining as the room opens cannot
+    // inherit the previous stream's adaptation flag.
+    rt.guests
+        .set_bitrate_adaptation(super::bitrate_adaptation_for(h, Some(&session)));
     let owner = OwnerGuard::new(
         h,
         Owner {
@@ -700,6 +709,7 @@ pub(crate) fn start(
             input,
             session: Arc::downgrade(&session),
             bind: media.bind(),
+            networked_owner: false,
         },
     );
 
@@ -796,6 +806,7 @@ mod tests {
             rtsp_counter: Default::default(),
             rtsp_received: Default::default(),
             preparation: Default::default(),
+            limiter_policy: Default::default(),
             vrr_requested: false,
             host_audio: guest_room,
             requested_rate: 60_000,
@@ -869,6 +880,7 @@ mod tests {
                 input: input::InputHandle::probe().0,
                 session: Arc::downgrade(&session),
                 bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                networked_owner: false,
             },
         );
         let room = GuestRoom {
@@ -1076,5 +1088,36 @@ mod tests {
         }
         assert!(session.stopping());
         assert!(slot.info().is_none());
+    }
+
+    #[test]
+    fn guest_room_bitrate_recovers_when_guest_improves_or_leaves_and_honors_adaptation_off() {
+        let f = butterpollo_stream::state::test_support::Fixture::new();
+        let (_room, session) = test_room(&f, "bwe-room", None);
+        let ceiling = session.bitrate.load(Ordering::Acquire);
+        let guests = &crate::WebRtcRuntime::for_host(&f.host).guests;
+        let guest = guests.seat_for_test();
+
+        // With no owner WebRTC BWE, guest recovery and departure both restore up to `ceiling`.
+        guests.apply_guest_bwe(guest, 4_000, &session);
+        assert_eq!(session.bitrate.load(Ordering::Acquire), 4_000);
+        guests.apply_guest_bwe(guest, 15_000, &session);
+        assert_eq!(session.bitrate.load(Ordering::Acquire), 15_000);
+        guests.left(guest);
+        assert_eq!(session.bitrate.load(Ordering::Acquire), ceiling);
+
+        // When `bitrate_adaptation = off`, `bitrate_adaptation_for` disables adaptation.
+        *f.host.config.write().unwrap() =
+            butterpollo_config::config::Config::parse("bitrate_adaptation = off\n").unwrap();
+        assert!(!crate::guests::bitrate_adaptation_for(
+            &f.host,
+            Some(&session)
+        ));
+        guests.set_bitrate_adaptation(false);
+        let guest2 = guests.seat_for_test();
+        guests.apply_guest_bwe(guest2, 3_000, &session);
+        assert_eq!(session.bitrate.load(Ordering::Acquire), ceiling);
+        guests.left(guest2);
+        assert_eq!(session.bitrate.load(Ordering::Acquire), ceiling);
     }
 }

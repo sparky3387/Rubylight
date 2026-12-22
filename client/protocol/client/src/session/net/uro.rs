@@ -31,7 +31,7 @@ thread_local! {
     pub static REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-fn last_error() -> io::Error {
+pub(super) fn last_error() -> io::Error {
     // SAFETY: no preconditions.
     io::Error::from_raw_os_error(unsafe { WSAGetLastError() })
 }

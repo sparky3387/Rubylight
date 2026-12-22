@@ -9,6 +9,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::PathBuf,
+    sync::Arc,
 };
 use windows::{
     Win32::{
@@ -58,25 +59,231 @@ impl Drop for Impersonation {
     }
 }
 
-/// The token files are opened with: the user signed in to the host's
-/// session when the host runs as SYSTEM, the same user without
-/// administrator rights when it runs elevated, and none when the host
-/// already is that user.
-pub(crate) fn user_token() -> Result<Option<OwnedHandle>, UserFolderError> {
-    if !crate::process::is_system() {
-        return standard_user(crate::process::standard_user_token());
+/// Which Windows session holds the signed-in user when this process runs as
+/// SYSTEM. A Session 0 service has no interactive user of its own, so it
+/// falls back to the active physical console session. Session 0 and `u32::MAX`
+/// (`0xFFFF_FFFF`, no active console) have no signed-in user.
+pub(super) fn system_user_session(current: u32, console: u32) -> Option<u32> {
+    let session = if current == 0 { console } else { current };
+    (!matches!(session, 0 | u32::MAX)).then_some(session)
+}
+
+/// Optional Windows session ID and account SID pinning a file operation to one
+/// verified signed-in user identity.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExpectedUser {
+    pub session_id: Option<u32>,
+    pub account_sid: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct UserIdentity {
+    pub(super) session_id: u32,
+    pub(super) account_sid: String,
+}
+
+impl UserIdentity {
+    fn matches(&self, other: &Self) -> bool {
+        self.session_id == other.session_id
+            && self.account_sid.eq_ignore_ascii_case(&other.account_sid)
     }
-    let session = crate::process::current_session()
-        .map_err(|error| io::Error::other(format!("{error:#}")))?;
+}
+
+pub(super) fn verify_expected_identity(
+    observed: &UserIdentity,
+    expected: &ExpectedUser,
+) -> Result<(), UserFolderError> {
+    if let Some(session_id) = expected.session_id
+        && observed.session_id != session_id
+    {
+        return Err(UserFolderError::IdentityChanged);
+    }
+    if let Some(expected_sid) = expected.account_sid.as_deref()
+        && !observed.account_sid.eq_ignore_ascii_case(expected_sid)
+    {
+        return Err(UserFolderError::IdentityChanged);
+    }
+    Ok(())
+}
+
+/// Capture one user token/identity once, verify it against `expected` and a
+/// live `recheck` before running `run`, and re-verify continuity afterwards.
+pub(super) fn run_with_continuity<Tok, T>(
+    expected: &ExpectedUser,
+    acquire: impl FnOnce() -> Result<(UserIdentity, Tok), UserFolderError>,
+    mut recheck: impl FnMut() -> Result<UserIdentity, UserFolderError>,
+    run: impl FnOnce(&Tok) -> T,
+) -> Result<T, UserFolderError> {
+    let (captured, token) = acquire()?;
+    verify_expected_identity(&captured, expected)?;
+    let before = recheck()?;
+    if !before.matches(&captured) {
+        return Err(UserFolderError::IdentityChanged);
+    }
+    let output = run(&token);
+    let after = recheck()?;
+    if !after.matches(&captured) {
+        return Err(UserFolderError::IdentityChanged);
+    }
+    Ok(output)
+}
+
+fn query_session_token(session: u32) -> Result<OwnedHandle, UserFolderError> {
     let mut token = HANDLE::default();
     // SAFETY: token is a writable handle slot.
     let queried = unsafe { WTSQueryUserToken(session, &mut token) };
     match queried {
         // SAFETY: WTS returned an open token that only this OwnedHandle closes.
-        Ok(()) => Ok(Some(unsafe { OwnedHandle::from_raw_handle(token.0) })),
+        Ok(()) => Ok(unsafe { OwnedHandle::from_raw_handle(token.0) }),
         Err(error) if no_signed_in_user(error.code()) => Err(UserFolderError::NoConsoleUser),
         Err(error) => Err(os_error(error).into()),
     }
+}
+
+fn resolve_system_session() -> Result<u32, UserFolderError> {
+    let current = crate::process::current_session()
+        .map_err(|error| io::Error::other(format!("{error:#}")))?;
+    let console = if current == 0 {
+        crate::process::console_session()
+    } else {
+        0
+    };
+    system_user_session(current, console).ok_or(UserFolderError::NoConsoleUser)
+}
+
+fn observe_live_identity(is_system: bool) -> Result<UserIdentity, UserFolderError> {
+    if is_system {
+        let session_id = resolve_system_session()?;
+        let token = query_session_token(session_id)?;
+        let account_sid = crate::process::token_user_sid(&token)
+            .map_err(|error| io::Error::other(format!("{error:#}")))?;
+        Ok(UserIdentity {
+            session_id,
+            account_sid,
+        })
+    } else {
+        let session_id = crate::process::current_session()
+            .map_err(|error| io::Error::other(format!("{error:#}")))?;
+        let account_sid =
+            crate::process::own_sid().map_err(|error| io::Error::other(format!("{error:#}")))?;
+        Ok(UserIdentity {
+            session_id,
+            account_sid,
+        })
+    }
+}
+
+/// One captured Windows user token and verified `(session_id, account_sid)`
+/// identity snapshot for a single file operation. All directory pinning,
+/// directory reads, file opens, and upload staging share this single token and
+/// fail closed if the active Windows session or user SID changes.
+#[derive(Clone, Debug)]
+pub struct UserContext {
+    token: Option<Arc<OwnedHandle>>,
+    identity: UserIdentity,
+    is_system: bool,
+}
+
+impl UserContext {
+    /// Capture one verified user token for the current session (or active
+    /// console session when running as SYSTEM in Session 0) and bind it to
+    /// `expected`.
+    pub fn open(expected: &ExpectedUser) -> Result<Self, UserFolderError> {
+        let is_system = crate::process::is_system();
+        let (identity, token) = if is_system {
+            let session_id = resolve_system_session()?;
+            if let Some(expected_session) = expected.session_id
+                && session_id != expected_session
+            {
+                return Err(UserFolderError::IdentityChanged);
+            }
+            let token = query_session_token(session_id)?;
+            let account_sid = crate::process::token_user_sid(&token)
+                .map_err(|error| io::Error::other(format!("{error:#}")))?;
+            (
+                UserIdentity {
+                    session_id,
+                    account_sid,
+                },
+                Some(Arc::new(token)),
+            )
+        } else {
+            let session_id = crate::process::current_session()
+                .map_err(|error| io::Error::other(format!("{error:#}")))?;
+            if let Some(expected_session) = expected.session_id
+                && session_id != expected_session
+            {
+                return Err(UserFolderError::IdentityChanged);
+            }
+            let token = standard_user(crate::process::standard_user_token())?.map(Arc::new);
+            let account_sid = match token.as_deref() {
+                Some(tok) => crate::process::token_user_sid(tok),
+                None => crate::process::own_sid(),
+            }
+            .map_err(|error| io::Error::other(format!("{error:#}")))?;
+            (
+                UserIdentity {
+                    session_id,
+                    account_sid,
+                },
+                token,
+            )
+        };
+        verify_expected_identity(&identity, expected)?;
+        let ctx = Self {
+            token,
+            identity,
+            is_system,
+        };
+        ctx.verify()?;
+        Ok(ctx)
+    }
+
+    /// Capture one verified user token for the currently signed-in session.
+    pub fn current() -> Result<Self, UserFolderError> {
+        Self::open(&ExpectedUser::default())
+    }
+
+    /// Confirm that the live Windows session and user SID still match the
+    /// identity captured when this context was opened.
+    pub fn verify(&self) -> Result<(), UserFolderError> {
+        let live = observe_live_identity(self.is_system)?;
+        if !live.matches(&self.identity) {
+            return Err(UserFolderError::IdentityChanged);
+        }
+        Ok(())
+    }
+
+    /// Execute `work` inside one impersonation scope using this context's
+    /// single captured token, verifying identity continuity before and after.
+    pub fn run<T>(&self, work: impl FnOnce() -> T) -> Result<T, UserFolderError> {
+        let expected = ExpectedUser {
+            session_id: Some(self.identity.session_id),
+            account_sid: Some(self.identity.account_sid.clone()),
+        };
+        run_with_continuity(
+            &expected,
+            || Ok((self.identity.clone(), self.token.as_deref())),
+            || observe_live_identity(self.is_system),
+            |token| as_token(*token, work),
+        )?
+    }
+
+    pub(crate) fn token_arc(&self) -> Option<Arc<OwnedHandle>> {
+        self.token.clone()
+    }
+}
+
+/// The token files are opened with: the user signed in to the host's
+/// session when the host runs as SYSTEM (falling back to the active console
+/// session when running in Session 0), the same user without administrator
+/// rights when it runs elevated, and none when the host already is that user.
+pub(crate) fn user_token() -> Result<Option<OwnedHandle>, UserFolderError> {
+    if !crate::process::is_system() {
+        return standard_user(crate::process::standard_user_token());
+    }
+    let session = resolve_system_session()?;
+    query_session_token(session).map(Some)
 }
 
 /// The elevated host's token of its user without administrator rights, with
@@ -95,12 +302,13 @@ pub(super) fn standard_user(
     })
 }
 
-/// Runs `work` on this thread as the user (see [`user_token`]), so Windows
+/// Runs `work` on this thread as the user (see [`UserContext`]), so Windows
 /// checks what it opens, follows and replaces against the user's rights, not
 /// the host's: a link the user put in a folder of theirs leads nowhere the
-/// user could not reach anyway. With nobody to act as, `work` does not run.
+/// user could not reach anyway. With nobody to act as, or if the signed-in
+/// user identity changes before or during `work`, it fails closed.
 pub fn as_user<T>(work: impl FnOnce() -> T) -> Result<T, UserFolderError> {
-    as_token(user_token()?.as_ref(), work)
+    UserContext::current()?.run(work)
 }
 
 /// [`as_user`] with `token`, or as the host without one. The impersonation

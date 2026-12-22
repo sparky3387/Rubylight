@@ -2,7 +2,7 @@
 //! (NvHTTP.getLaunchQuery), and the reply.
 
 use super::apps::AppRole;
-use super::capabilities::{Family, Feature, HostCapabilities};
+use super::capabilities::{Feature, HostCapabilities};
 use super::launch_warning::LaunchWarning;
 use super::luminance::DisplayLuminance;
 use super::transport::encode_query;
@@ -386,8 +386,8 @@ impl LaunchRequest {
         let virtual_display = caps.has(Feature::VirtualDisplay) && self.wants_virtual_display(caps);
         let vrr = if input_only || !self.vrr || !caps.has(Feature::HostVrr) {
             ""
-        } else if caps.family() == Family::Rubylight {
-            // Older Rubylight versions read only vrr; Vibepollo reads clientVrrRequested.
+        } else if caps.uses_legacy_vrr_query() {
+            // Older hosts read only vrr; newer hosts read clientVrrRequested.
             "&clientVrrRequested=1&vrr=1"
         } else {
             "&clientVrrRequested=1"
@@ -459,15 +459,15 @@ impl LaunchRequest {
         q.push_str(&format!("&psmap={playstation}"));
         let persist = self.role != AppRole::RemoteMonitor && self.persist_gamepads;
         q.push_str(&format!("&gcpersist={}", u8::from(persist)));
-        // The display's luminance as Moonlight V+ sends it to Sunshine-family hosts; a Rubylight
-        // host gets it in the DisplayCaps control message once the stream runs.
+        // The display's luminance as Moonlight V+ sends it to Sunshine-family hosts; hosts that
+        // accept DisplayCaps in-stream receive it over the control stream once streaming starts.
         if let Some(luminance) = self
             .display_luminance
-            .filter(|_| !input_only && caps.family() != Family::Rubylight)
+            .filter(|_| !input_only && !caps.receives_display_caps_in_stream())
         {
             q.push_str(&luminance.query_parameters());
         }
-        if caps.family() == Family::Rubylight {
+        if caps.supports_confirm_replace_query() {
             q.push_str(&format!(
                 "&{CONFIRM_REPLACE}={}",
                 u8::from(self.confirm_replace)
@@ -478,7 +478,7 @@ impl LaunchRequest {
         }
         if self.clipboard_sync
             && self.role != AppRole::RemoteMonitor
-            && caps.family() == Family::Rubylight
+            && caps.supports_clipboard_sync_query()
         {
             q.push_str(&format!("&{}=1", clipboard_sync::LAUNCH_PARAMETER));
         }
@@ -528,9 +528,8 @@ impl LaunchRequest {
         }
         if self.role != AppRole::RemoteMonitor
             && caps.has(Feature::GamepadOverride)
-            && let Some(profile) = rubylight_protocol::gamepad_override::parse_gamepad_choice(
-                self.gamepad.as_deref(),
-            )
+            && let Some(profile) =
+                rubylight_protocol::gamepad_override::parse_gamepad_choice(self.gamepad.as_deref())
         {
             q.push_str(&format!(
                 "&{}={profile}",

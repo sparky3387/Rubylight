@@ -126,3 +126,24 @@ fn failed_disarm_ddi_keeps_cursor_ddi_armed_and_clears_active() {
     assert!(monitor.note_cursor_ddi_disarm_result(crate::STATUS_SUCCESS));
     assert!(!monitor.is_cursor_ddi_armed());
 }
+
+#[test]
+fn clear_hardware_cursor_propagates_disarm_ddi_result_on_removed_cursor() {
+    let monitor = Monitor::pending(1, 1, 105, Vec::new(), false);
+    assert!(monitor.cursor_event_get_or_create().is_some());
+    monitor.note_cursor_ddi_armed(11);
+    monitor
+        .stats
+        .hardware_cursor_active
+        .store(true, Ordering::Release);
+
+    assert!(!monitor.finish_removed_cursor_clear(true, |m, _| {
+        m.note_cursor_ddi_disarm_result(crate::STATUS_INVALID_PARAMETER)
+    }));
+    assert!(monitor.is_cursor_ddi_armed());
+
+    assert!(monitor.finish_removed_cursor_clear(true, |m, _| {
+        m.note_cursor_ddi_disarm_result(crate::STATUS_SUCCESS)
+    }));
+    assert!(!monitor.is_cursor_ddi_armed());
+}

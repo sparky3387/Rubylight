@@ -17,6 +17,7 @@ LOCAL_MODULE := pyrowave-renderer
 LOCAL_SRC_FILES := \
     pyrowave_device.cpp \
     pyrowave_hdr_timing.cpp \
+    pyrowave_lut.cpp \
     pyrowave_pipeline.cpp \
     pyrowave_present.cpp \
     pyrowave_probe.cpp \

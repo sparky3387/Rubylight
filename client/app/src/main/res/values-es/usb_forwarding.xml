@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">este dispositivo no pudo abrirlo</string>
     <string name="usb_forwarding_code_invalid">su nombre o dirección no se pueden enviar</string>
     <string name="usb_forwarding_code_host">no se pudo contactar con el PC</string>
+    <string name="usb_forwarding_hidden_button">Dispositivos ocultos</string>
+    <string name="usb_forwarding_hidden_title">Ocultar del reenvío USB</string>
+    <string name="usb_forwarding_all_hidden">Todos los dispositivos USB conectados están ocultos. Abre Dispositivos ocultos para volver a mostrarlos.</string>
 </resources>

@@ -15,6 +15,10 @@ import com.limelight.nvstream.http.PairingManager.PairState;
 import com.limelight.preferences.HostStreamSettings;
 import com.limelight.preferences.StreamSettings;
 
+/**
+ * Offline demo subclass of {@link PcView} backed by {@link DemoFixtures} hosts and routed to
+ * demo settings and library screens.
+ */
 public final class DemoPcView extends PcView {
     @Override protected void attachBaseContext(Context base) {
         super.attachBaseContext(new DemoContext(base));

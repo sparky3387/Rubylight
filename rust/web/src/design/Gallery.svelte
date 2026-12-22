@@ -265,9 +265,8 @@
     gap: var(--space-2);
     padding: var(--space-5);
     border: 1px solid var(--media-line);
-    border-radius: var(--radius-xl);
-    background: var(--media-glow), var(--media-bg);
-    box-shadow: var(--media-edge);
+    border-radius: var(--radius-sm);
+    background: var(--media-bg);
     color: var(--media-ink);
   }
   .stage .eyebrow,

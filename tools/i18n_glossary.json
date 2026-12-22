@@ -233,31 +233,7 @@
     "PIN"
   ],
   "host_legacy_missing": {
-    "note": "Frozen pre-Wave-5.2 host JSON fallback keys so `tools/i18n.py check` strictly blocks any new missing host translation or regression while passing on the existing tree. `couch_menu.*` is intentionally en+de only per rust/host/stream/src/locale.rs. Use `--strict-host` to report legacy debt.",
-    "couch_menu_en_de_only": [
-      "couch_menu.back",
-      "couch_menu.back_to_game",
-      "couch_menu.close_game",
-      "couch_menu.confirm",
-      "couch_menu.disconnect",
-      "couch_menu.end_session",
-      "couch_menu.failed",
-      "couch_menu.hint",
-      "couch_menu.items.audio_headphone_surround",
-      "couch_menu.items.audio_night_mode",
-      "couch_menu.items.encoder_focus",
-      "couch_menu.items.sleep_after_idle_minutes",
-      "couch_menu.needs_host_control",
-      "couch_menu.next_stream",
-      "couch_menu.off",
-      "couch_menu.on",
-      "couch_menu.profile",
-      "couch_menu.radeon",
-      "couch_menu.restore_radeon",
-      "couch_menu.run",
-      "couch_menu.title",
-      "couch_menu.working"
-    ],
+    "note": "Frozen pre-Wave-5.2 host JSON fallback keys so `tools/i18n.py check` strictly blocks any new missing host translation or regression while passing on the existing tree. Use `--strict-host` to report legacy debt.",
     "common": [
       "apps.framegen.kind_hint",
       "config.adapter_name_default",

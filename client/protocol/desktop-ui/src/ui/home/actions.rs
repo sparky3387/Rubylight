@@ -51,18 +51,30 @@ impl Launcher {
     /// then gives what a stream to this PC starts with, a value of the PC's own included.
     pub(in crate::ui) fn setup_card_words(&self, view: &View<'_>) -> Option<(String, String)> {
         let host = view.hosts.get(self.settings.setup_card_host?)?;
-        if !host.paired() || view.hosts.list.iter().any(|h| !h.waiting_to_pair().is_empty()) {
+        if !host.paired()
+            || view
+                .hosts
+                .list
+                .iter()
+                .any(|h| !h.waiting_to_pair().is_empty())
+        {
             return None;
         }
         let kind = self.network.kind(&self.profiles.home_wifi);
-        let settings = host.record.settings(&self.profiles.settings(&self.settings, kind));
-        let vrr_offered = self.vrr_offered();
-        let caps = settings::simple_caps(&self.display, self.hdr_display, vrr_offered);
-        let (choices, custom) = settings::simple_state(&self.settings, &self.display, &caps, vrr_offered);
+        let settings = host
+            .record
+            .settings(&self.profiles.settings(&self.settings, kind));
+        let vrr_capable = self.vrr_capable();
+        let caps = settings::simple_caps(&self.display, self.hdr_display, vrr_capable);
+        let (choices, custom) =
+            settings::simple_state(&self.settings, &self.display, &caps, vrr_capable);
         if custom || choices != nightjar_policy::simple_profile::recommended(&caps) {
             return None;
         }
-        Some((trf("Set up for this device and {}", &[&host.display_name()]), setup_line(&settings, self.display)))
+        Some((
+            trf("Set up for this device and {}", &[&host.display_name()]),
+            setup_line(&settings, self.display),
+        ))
     }
 
     /// Home's card after the first pairing: the page's first content, where the pairing banner
@@ -75,37 +87,65 @@ impl Launcher {
         }
         // HDR Auto depends on the screen: read it as the Recommended section does, once.
         if !std::mem::replace(&mut self.setup_card_probed, true)
-            && let Some(probe) = self.hdr_display_probe {
-                self.hdr_display = probe();
-            }
+            && let Some(probe) = self.hdr_display_probe
+        {
+            self.hdr_display = probe();
+        }
         let Some((title, line)) = self.setup_card_words(view) else {
             return false;
         };
         let width = SETUP_CARD_W.min(ui.available_width()).max(200.0);
         let place = ui.painter().add(egui::Shape::Noop);
         // The close button ends the card, as on Android: above the hero's buttons, where Up from them lands.
-        let margin = Margin { left: 18, right: (SETUP_CARD_CLOSE + 18.0) as i8, top: 14, bottom: 14 };
+        let margin = Margin {
+            left: 18,
+            right: (SETUP_CARD_CLOSE + 18.0) as i8,
+            top: 14,
+            bottom: 14,
+        };
         let shown = Frame::new().inner_margin(margin).show(ui, |ui| {
             ui.set_width(width - f32::from(margin.left) - f32::from(margin.right));
             ui.spacing_mut().item_spacing.y = space::XS;
-            ui.label(RichText::new(&title).font(semibold(text::BODY)).color(ON_SURFACE));
-            ui.label(RichText::new(&line).font(regular(text::LABEL)).color(ON_SURFACE_VARIANT));
+            ui.label(
+                RichText::new(&title)
+                    .font(semibold(text::BODY))
+                    .color(ON_SURFACE),
+            );
+            ui.label(
+                RichText::new(&line)
+                    .font(regular(text::LABEL))
+                    .color(ON_SURFACE_VARIANT),
+            );
         });
         let rect = shown.response.rect;
         let mut shapes = Vec::new();
-        glass::without_backdrop(&mut shapes, ui.ctx(), rect, t::RADIUS_GROUP, glass::Material::Menu);
+        glass::without_backdrop(
+            &mut shapes,
+            ui.ctx(),
+            rect,
+            t::RADIUS_GROUP,
+            glass::Material::Menu,
+        );
         ui.painter().set(place, egui::Shape::Vec(shapes));
-        let close = Rect::from_min_size(pos2(rect.right() - 8.0 - SETUP_CARD_CLOSE, rect.top() + 8.0), Vec2::splat(SETUP_CARD_CLOSE));
+        let close = Rect::from_min_size(
+            pos2(rect.right() - 8.0 - SETUP_CARD_CLOSE, rect.top() + 8.0),
+            Vec2::splat(SETUP_CARD_CLOSE),
+        );
         let close = round_button(ui, close, Icon::Close, tr("Dismiss"));
         self.focus_item(&close, "setup-card-dismiss", false);
         // The button is small and stands between the top bar and the hero: egui's arrow keys pick
         // what lies straight above or below and would pass it. A move by Up or Down from one side
         // of the card to the other stops on it instead.
-        let focused = ui.ctx().memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id)).map(|r| r.rect);
+        let focused = ui
+            .ctx()
+            .memory(|m| m.focused())
+            .and_then(|id| ui.ctx().read_response(id))
+            .map(|r| r.rect);
         if let (Some(from), Some(now)) = (self.setup_card_from.take(), focused) {
             let crossed = (from.top() >= rect.bottom() && now.bottom() <= rect.top())
                 || (from.bottom() <= rect.top() && now.top() >= rect.bottom());
-            if crossed && matches!(self.dialog, Dialog::None) && !egui::Popup::is_any_open(ui.ctx()) {
+            if crossed && matches!(self.dialog, Dialog::None) && !egui::Popup::is_any_open(ui.ctx())
+            {
                 close.request_focus();
             }
         }

@@ -127,39 +127,73 @@ fn an_nvenc_session_limit_names_the_apps_not_the_driver() {
     assert!(!message.contains("sign in"), "{message}");
 }
 #[test]
-fn a_stream_on_an_intel_gpu_is_refused_in_words() {
-    let all = [gpu("Intel(R) Arc(TM) A770", 0x8086)];
-    let error = require_encoding_among(&all[0].name, all[0].vendor, &all).unwrap_err();
-    let message = format!("{error:#}");
+fn qsv_failure_names_the_adapter_and_the_intel_driver() {
+    let message = format!(
+        "{:#}",
+        qsv_failed(
+            anyhow::anyhow!("Quick Sync session failed"),
+            "Intel(R) Arc(TM) A770",
+        )
+    );
     assert!(
-        message.contains("this PC has only Intel(R) Arc(TM) A770"),
+        message.starts_with("Intel Quick Sync could not start on Intel(R) Arc(TM) A770"),
         "{message}"
     );
-    assert!(message.contains("stay on Rubylight 2.6.x"), "{message}");
-    assert!(message.contains("/releases/tag/v2.6.0"), "{message}");
-    // It never reaches an encoder, whose failure text would blame the driver.
-    assert!(!message.contains("could not start"), "{message}");
+    assert!(message.contains("unlock the console session"));
+    assert!(message.contains("update the Intel graphics driver"));
+    assert!(!message.contains("AMD"), "{message}");
+    assert!(!message.contains("NVIDIA"), "{message}");
+    assert!(message.ends_with("Quick Sync session failed"), "{message}");
 }
 #[test]
-fn amd_and_nvidia_gpus_encode_and_an_intel_display_names_the_one_that_can() {
+fn a_size_qsv_cannot_take_says_so_and_not_to_update_the_driver() {
+    let message = format!(
+        "{:#}",
+        qsv_failed(
+            anyhow::Error::new(SizeTooLarge {
+                encoder: "Intel Quick Sync",
+                width: 8192,
+                height: 8192,
+                max: None,
+            })
+            .context("Quick Sync encoder Init"),
+            "Intel(R) Arc(TM) A770",
+        )
+    );
+    assert_eq!(
+        message,
+        "Intel Quick Sync could not start on Intel(R) Arc(TM) A770: 8192x8192 is larger than Intel Quick Sync on this GPU can encode; choose a lower resolution on the device"
+    );
+    for advice in ["driver", "sign-in", "unlock", "AMD", "NVIDIA"] {
+        assert!(!message.contains(advice), "{message}");
+    }
+}
+#[test]
+fn intel_gpus_encode_and_an_unsupported_display_names_the_one_that_can() {
     let all = [
         gpu("Intel(R) UHD Graphics 770", 0x8086),
         gpu("NVIDIA GeForce RTX 4070", 0x10de),
         gpu("AMD Radeon(TM) Graphics", 0x1002),
     ];
+    assert!(require_encoding_among(&all[0].name, 0x8086, &all).is_ok());
     assert!(require_encoding_among(&all[1].name, 0x10de, &all).is_ok());
     assert!(require_encoding_among(&all[2].name, 0x1002, &all).is_ok());
+    let listed = [
+        gpu("Microsoft Basic Render Driver", 0x1414),
+        gpu("Intel(R) UHD Graphics 770", 0x8086),
+    ];
     let message = format!(
         "{:#}",
-        require_encoding_among(&all[0].name, 0x8086, &all).unwrap_err()
+        require_encoding_among(&listed[0].name, listed[0].vendor, &listed).unwrap_err()
     );
     assert!(
-        message
-            .starts_with("Intel(R) UHD Graphics 770 is neither an AMD nor an NVIDIA graphics card"),
+        message.starts_with(
+            "Microsoft Basic Render Driver is not an AMD, NVIDIA or Intel graphics card"
+        ),
         "{message}"
     );
     assert!(
-        message.contains("also has NVIDIA GeForce RTX 4070"),
+        message.contains("also has Intel(R) UHD Graphics 770"),
         "{message}"
     );
 }

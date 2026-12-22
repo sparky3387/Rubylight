@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify a built iOS/iPadOS Nightjar.app or sideloadable .ipa bundle."""
+"""Verify a built iOS/iPadOS or Apple TV Nightjar.app or sideloadable .ipa bundle."""
 import argparse
 from pathlib import Path
 import plistlib
@@ -8,23 +8,28 @@ import subprocess
 import tempfile
 import zipfile
 
-REQUIRED_INFO_KEYS = (
+COMMON_KEYS = (
     "CFBundleExecutable",
     "CFBundleIdentifier",
     "CFBundleShortVersionString",
     "CFBundleVersion",
     "LSRequiresIPhoneOS",
     "MinimumOSVersion",
-    "UILaunchStoryboardName",
-    "CADisableMinimumFrameDurationOnPhone",
-    "UIApplicationSupportsIndirectInputEvents",
     "GCSupportedGameControllers",
     "NSLocalNetworkUsageDescription",
     "NSBonjourServices",
-    "NSMicrophoneUsageDescription",
-    "NSCameraUsageDescription",
     "CFBundleURLTypes",
 )
+
+
+REQUIRED_INFO_KEYS = COMMON_KEYS + (
+    "UILaunchStoryboardName",
+    "CADisableMinimumFrameDurationOnPhone",
+    "UIApplicationSupportsIndirectInputEvents",
+    "NSMicrophoneUsageDescription",
+    "NSCameraUsageDescription",
+)
+TVOS_KEYS = COMMON_KEYS + ("DTPlatformName", "DTPlatformVersion", "DTSDKName", "DTSDKBuild")
 
 
 def parse_version_tuple(version):
@@ -43,15 +48,26 @@ def parse_version_tuple(version):
 
 
 def check_info_plist(info, *, platform):
-    """Validates required iOS Info.plist keys, entitlements metadata, and platform alignment."""
-    missing = [key for key in REQUIRED_INFO_KEYS if key not in info]
+    """Validates required Info.plist keys, entitlements metadata, and platform alignment."""
+    tvos = platform == "tvos"
+    required = TVOS_KEYS if tvos else REQUIRED_INFO_KEYS
+    missing = [key for key in required if key not in info]
     if missing:
-        raise ValueError(f"Info.plist is missing required iOS keys: {', '.join(missing)}")
-    if info["CFBundleIdentifier"] != "io.github.ramazankara.nightjar.ios":
+        raise ValueError(f"Info.plist is missing required keys: {', '.join(missing)}")
+    suffix = "tvos" if tvos else "ios"
+    if info["CFBundleIdentifier"] != f"io.github.ramazankara.nightjar.{suffix}":
         raise ValueError(f"Unexpected CFBundleIdentifier: {info['CFBundleIdentifier']}")
     if not info["LSRequiresIPhoneOS"]:
         raise ValueError("LSRequiresIPhoneOS must be true")
-    if not info["CADisableMinimumFrameDurationOnPhone"]:
+    if tvos:
+        if info.get("UIDeviceFamily") != [3] or info["DTPlatformName"] != "appletvos":
+            raise ValueError("Expected the Apple TV device family and platform")
+        if not info["DTSDKBuild"] or info["DTSDKName"] != "appletvos" + info["DTPlatformVersion"]:
+            raise ValueError("Expected Apple TV SDK metadata for re-signing")
+        profiles = {controller.get("ProfileName") for controller in info["GCSupportedGameControllers"]}
+        if not {"MicroGamepad", "ExtendedGamepad"} <= profiles:
+            raise ValueError("Both the Siri Remote and extended gamepads must be supported")
+    elif not info["CADisableMinimumFrameDurationOnPhone"]:
         raise ValueError("CADisableMinimumFrameDurationOnPhone must be true for 120 Hz ProMotion")
     if "_nvstream._tcp" not in info["NSBonjourServices"]:
         raise ValueError("NSBonjourServices must advertise _nvstream._tcp")
@@ -63,7 +79,7 @@ def check_info_plist(info, *, platform):
     if "rubylight" not in schemes:
         raise ValueError("CFBundleURLTypes must register the rubylight URL scheme")
     supported = info.get("CFBundleSupportedPlatforms") or []
-    want_supported = "iPhoneSimulator" if platform == "simulator" else "iPhoneOS"
+    want_supported = {"device": "iPhoneOS", "simulator": "iPhoneSimulator", "tvos": "AppleTVOS"}[platform]
     if supported != [want_supported]:
         raise ValueError(
             f"CFBundleSupportedPlatforms is {supported}, expected [{want_supported!r}]"
@@ -71,7 +87,7 @@ def check_info_plist(info, *, platform):
 
 
 def check_links(binary):
-    """Ensures an iOS binary links exclusively against Apple system frameworks and /usr/lib."""
+    """Ensures an Apple binary links exclusively against Apple system frameworks and /usr/lib."""
     lines = subprocess.check_output(["otool", "-L", str(binary)], text=True).splitlines()[1:]
     for line in lines:
         name = line.strip().rsplit(" (compatibility version ", 1)[0]
@@ -80,14 +96,14 @@ def check_links(binary):
 
 
 def check_vtool(binary, *, platform, max_minos):
-    """Verifies Mach-O platform (IOS vs IOSSIMULATOR) and deployment target ceiling."""
+    """Verifies Mach-O platform and deployment target ceiling."""
     text = subprocess.check_output(["vtool", "-show-build", str(binary)], text=True)
     plat_match = re.search(r"^\s*platform\s+(\S+)", text, re.MULTILINE)
     minos_match = re.search(r"^\s*minos\s+([0-9.]+)", text, re.MULTILINE)
     if not plat_match or not minos_match:
         raise ValueError(f"Could not parse vtool -show-build output:\n{text}")
     got_plat = plat_match.group(1).upper()
-    want_plat = "IOSSIMULATOR" if platform == "simulator" else "IOS"
+    want_plat = {"device": "IOS", "simulator": "IOSSIMULATOR", "tvos": "TVOS"}[platform]
     if got_plat != want_plat:
         raise ValueError(f"{binary.name} has Mach-O platform {got_plat}, expected {want_plat}")
     got_minos = parse_version_tuple(minos_match.group(1))
@@ -121,10 +137,11 @@ def verify_app(app_path, *, platform, arch, max_minos=(16, 0, 0)):
     check_vtool(binary, platform=platform, max_minos=max_minos)
     check_links(binary)
 
-    storyboardc = app / f"{info['UILaunchStoryboardName']}.storyboardc"
-    if not storyboardc.is_dir():
-        raise ValueError(f"{app} is missing compiled launch storyboard {storyboardc.name}")
-    if not (app / "Assets.car").is_file() and not (app / "AppIcon-1024.png").is_file():
+    if platform != "tvos":
+        storyboardc = app / f"{info['UILaunchStoryboardName']}.storyboardc"
+        if not storyboardc.is_dir():
+            raise ValueError(f"{app} is missing compiled launch storyboard {storyboardc.name}")
+    if not (app / "Assets.car").is_file() and (platform == "tvos" or not (app / "AppIcon-1024.png").is_file()):
         raise ValueError(f"{app} is missing Assets.car and fallback AppIcon PNGs")
 
     patches = Path(__file__).resolve().parents[2] / "desktop-media/ffmpeg-patches/macos"
@@ -138,6 +155,8 @@ def verify_app(app_path, *, platform, arch, max_minos=(16, 0, 0)):
         "Nightjar-GPL-3.0.txt",
         "Figtree-OFL.txt",
         "NOTICE-SONORA.txt",
+        "NOTICE-DECODERS.txt",
+        "libde265/COPYING",
         "pyrowave_notices.txt",
         "NOTICE-FSR1.txt",
         "NOTICE-SGSR1.txt",
@@ -147,8 +166,8 @@ def verify_app(app_path, *, platform, arch, max_minos=(16, 0, 0)):
             raise ValueError(f"{app} is missing Licenses/{notice}")
 
     print(
-        f"Verified {platform} {arch} iOS bundle: Nightjar {info['CFBundleShortVersionString']} "
-        f"(min iOS {info['MinimumOSVersion']})"
+        f"Verified {platform} {arch} bundle: Nightjar {info['CFBundleShortVersionString']} "
+        f"(minimum OS {info['MinimumOSVersion']})"
     )
 
 
@@ -176,9 +195,9 @@ def main():
     parser.add_argument("target", type=Path, help="path to Nightjar.app or Nightjar-*.ipa")
     parser.add_argument(
         "--platform",
-        choices=("device", "simulator"),
+        choices=("device", "simulator", "tvos"),
         default="device",
-        help="expected Mach-O platform (device=IOS, simulator=IOSSIMULATOR)",
+        help="expected Mach-O platform (device=IOS, simulator=IOSSIMULATOR, tvos=TVOS)",
     )
     parser.add_argument("--arch", choices=("arm64", "x86_64"), default="arm64")
     parser.add_argument("--max-minos", default="16.0")

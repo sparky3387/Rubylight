@@ -19,6 +19,7 @@ pub struct CoverJob {
 /// What a cover worker needs to fill a gap the PC left with SteamGridDB's cover.
 pub(super) struct CoverFallback {
     info: crate::game_info::Shared,
+    offline: bool,
     worker: Sender<CoverJob>,
     events: Sender<Event>,
     waker: Waker,
@@ -29,24 +30,69 @@ impl CoverFallback {
     /// Fills the gap for `app` at `version`: SteamGridDB's cover from disk when it is there, as the
     /// cover itself; else the PC's answer (`pc`, no cover) now and the cover from the SteamGridDB
     /// worker after it, in that order, so the PC's empty answer never lands over it.
-    pub(super) fn fill(self, id: u64, app: i32, version: String, scale: f32, pc: Option<Vec<u8>>) -> Option<Event> {
+    pub(super) fn fill(
+        self,
+        id: u64,
+        app: i32,
+        version: String,
+        scale: f32,
+        pc: Option<Vec<u8>>,
+    ) -> Option<Event> {
         if let Some(kept) = self.info.kept_cover(&self.game) {
-            let (image, ambient, prepared, sized) = super::covers::art_and_ambient(Some(kept), scale);
+            let (image, ambient, prepared, sized) =
+                super::covers::art_and_ambient(Some(kept), scale);
             if image.is_some() {
-                return Some(Event::Art { id, app, version, image, ambient, prepared, sized });
+                return Some(Event::Art {
+                    id,
+                    app,
+                    version,
+                    image,
+                    ambient,
+                    prepared,
+                    sized,
+                });
             }
         }
+        if self.offline {
+            return Some(Event::ArtAway { id, app, version });
+        }
         let (image, ambient, prepared, sized) = super::covers::art_and_ambient(pc, scale);
-        if self.events.send(Event::Art { id, app, version: version.clone(), image, ambient, prepared, sized }).is_ok() {
+        if self
+            .events
+            .send(Event::Art {
+                id,
+                app,
+                version: version.clone(),
+                image,
+                ambient,
+                prepared,
+                sized,
+            })
+            .is_ok()
+        {
             (self.waker)();
         }
-        let _ = self.worker.send(CoverJob { id, app, version, game: self.game, scale });
+        let _ = self.worker.send(CoverJob {
+            id,
+            app,
+            version,
+            game: self.game,
+            scale,
+        });
         None
     }
 
     /// Asks the SteamGridDB worker for the cover again, sized for `scale`.
     pub(super) fn sharpen(self, id: u64, app: i32, version: String, scale: f32) {
-        let _ = self.worker.send(CoverJob { id, app, version, game: self.game, scale });
+        if !self.offline {
+            let _ = self.worker.send(CoverJob {
+                id,
+                app,
+                version,
+                game: self.game,
+                scale,
+            });
+        }
     }
 }
 
@@ -58,20 +104,44 @@ impl Hosts {
         let events = self.sender.clone();
         let waker = self.waker.clone();
         let worker = info.clone();
-        let started = std::thread::Builder::new().name("nightjar-game-art".into()).spawn(move || {
-            for CoverJob { id, app, version, game, scale } in jobs {
-                let Some(decoded) = worker.cover(&game) else { continue };
-                let (image, ambient, prepared, sized) =
-                    super::covers::bake_art_and_ambient(super::covers::color_image(decoded), scale);
-                if image.is_none() {
-                    continue;
+        let started = std::thread::Builder::new()
+            .name("nightjar-game-art".into())
+            .spawn(move || {
+                for CoverJob {
+                    id,
+                    app,
+                    version,
+                    game,
+                    scale,
+                } in jobs
+                {
+                    let Some(decoded) = worker.cover(&game) else {
+                        continue;
+                    };
+                    let (image, ambient, prepared, sized) = super::covers::bake_art_and_ambient(
+                        super::covers::color_image(decoded),
+                        scale,
+                    );
+                    if image.is_none() {
+                        continue;
+                    }
+                    if events
+                        .send(Event::Art {
+                            id,
+                            app,
+                            version,
+                            image,
+                            ambient,
+                            prepared,
+                            sized,
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                    waker();
                 }
-                if events.send(Event::Art { id, app, version, image, ambient, prepared, sized }).is_err() {
-                    return;
-                }
-                waker();
-            }
-        });
+            });
         if started.is_ok() {
             self.cover_worker = Some(covers);
         }
@@ -79,16 +149,18 @@ impl Hosts {
         let events = self.sender.clone();
         let waker = self.waker.clone();
         let worker = info.clone();
-        let started = std::thread::Builder::new().name("nightjar-game-info".into()).spawn(move || {
-            for game in games {
-                if let Some(record) = worker.record(&game, false) {
-                    if events.send(Event::GameInfo(Box::new(record))).is_err() {
-                        return;
+        let started = std::thread::Builder::new()
+            .name("nightjar-game-info".into())
+            .spawn(move || {
+                for game in games {
+                    if let Some(record) = worker.record(&game, false) {
+                        if events.send(Event::GameInfo(Box::new(record))).is_err() {
+                            return;
+                        }
+                        waker();
                     }
-                    waker();
                 }
-            }
-        });
+            });
         if started.is_ok() {
             self.facts_worker = Some(sender);
         }
@@ -97,7 +169,10 @@ impl Hosts {
 
     /// The keys in use, empty without any.
     pub fn game_info_keys(&self) -> Keys {
-        self.game_info.as_ref().map(|i| i.keys()).unwrap_or_default()
+        self.game_info
+            .as_ref()
+            .map(|i| i.keys())
+            .unwrap_or_default()
     }
 
     /// Takes new keys: covers that found none are asked for again, and so are facts.
@@ -134,10 +209,14 @@ impl Hosts {
         if !self.facts_offered() {
             return;
         }
-        let Some(worker) = &self.facts_worker else { return };
+        let Some(worker) = &self.facts_worker else {
+            return;
+        };
         for game in games {
             let key = nightjar_policy::game_info::names::key(&game.name, game.steam);
-            if Arc::make_mut(&mut self.facts_asked).insert(key.clone()) && worker.send(game).is_err() {
+            if Arc::make_mut(&mut self.facts_asked).insert(key.clone())
+                && worker.send(game).is_err()
+            {
                 Arc::make_mut(&mut self.facts_asked).remove(&key);
                 return;
             }
@@ -166,8 +245,22 @@ impl Hosts {
     pub(super) fn cover_fallback(&self, host: &Host, app: i32) -> Option<CoverFallback> {
         let info = self.game_info.clone().filter(|i| i.keys().art())?;
         let worker = self.cover_worker.clone()?;
-        let game = host.library()?.games.iter().find(|g| g.app_id as i32 == app)?;
-        let store = game.store.as_ref().map(|s| (s.source.as_str(), s.id.as_str()));
-        Some(CoverFallback { info, worker, events: self.sender.clone(), waker: self.waker.clone(), game: crate::game_info::game_of(&game.title, game.game_id.as_deref(), store) })
+        let game = host
+            .library()?
+            .games
+            .iter()
+            .find(|g| g.app_id as i32 == app)?;
+        let store = game
+            .store
+            .as_ref()
+            .map(|s| (s.source.as_str(), s.id.as_str()));
+        Some(CoverFallback {
+            info,
+            offline: host.reach != Reach::Online,
+            worker,
+            events: self.sender.clone(),
+            waker: self.waker.clone(),
+            game: crate::game_info::game_of(&game.title, game.game_id.as_deref(), store),
+        })
     }
 }

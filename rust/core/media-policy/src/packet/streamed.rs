@@ -103,29 +103,6 @@ impl VideoPacketizer {
             FrameOptions::default(),
         )
     }
-    /// Like [`Self::streamed_in`], appending a 64-bit LE capture-start timestamp to the frame
-    /// header when `capture_start_us` is `Some`.
-    #[allow(clippy::too_many_arguments)]
-    pub fn streamed_in_with_capture(
-        &self,
-        buffer: Vec<Vec<u8>>,
-        timestamp: u32,
-        latency_us: u64,
-        capture_start_us: Option<u64>,
-        blocks: usize,
-        slices: usize,
-        cap: usize,
-    ) -> Result<StreamedFrame> {
-        self.streamed_in_with_options(
-            buffer,
-            timestamp,
-            latency_us,
-            blocks,
-            slices,
-            cap,
-            FrameOptions::default().with_capture_start(capture_start_us),
-        )
-    }
     /// [`Self::streamed_in`] with [`FrameOptions`] (LTR `extra_flags`, optional ChaCha20 key,
     /// and optional capture-start timestamp).
     #[allow(clippy::too_many_arguments)]

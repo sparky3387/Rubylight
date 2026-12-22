@@ -21,7 +21,7 @@ const source = name => readFileSync(new URL(`./src/${name}`, import.meta.url), '
 const timing = mean_ms => ({ mean_ms, p95_ms: mean_ms * 1.5, p99_ms: mean_ms * 2 });
 const stages = (changes = {}) => ({
   frames: 600, window_seconds: 5, capture: timing(0.4), hold: timing(0.1), claim: timing(0.1), convert: timing(0.3),
-  encode: timing(2.2), queue: timing(0.2), packetize: timing(0.1), send_queue: timing(0.2), send: timing(0.3),
+  encode_hw: timing(0.2), collect: timing(2.0), queue: timing(0.2), packetize: timing(0.1), send_queue: timing(0.2), send: timing(0.3),
   present_to_sent: timing(3.9), moonlight_host: timing(3.2), ...changes,
 });
 const stream = (changes = {}) => ({
@@ -43,8 +43,30 @@ test('the pills name the picture, the range, the codec, the encoder and the capt
   assert.deepEqual(telemetry.specPills(stream()), ['2400×1080', '120 fps', 'HDR', 'HEVC', 'AMD AMF']);
   assert.deepEqual(telemetry.specPills(stream({ hdr: false, vrr: true, video_format: 2, encoder: 'nvenc', capture_backend: 'idd-push' })),
     ['2400×1080', '120 fps', 'VRR', 'AV1', 'NVIDIA NVENC', 'Direct driver push']);
+  assert.deepEqual(telemetry.specPills(stream({ hdr: false, encoder: 'qsv' })), ['2400×1080', '120 fps', 'HEVC', 'Intel Quick Sync']);
   // An encoder or capture backend the console does not know is left out, never guessed.
   assert.deepEqual(telemetry.specPills(stream({ hdr: false, encoder: 'future', capture_backend: 'future' })), ['2400×1080', '120 fps', 'HEVC']);
+});
+
+test('the pills name the colour format after the codec when the host reports it', () => {
+  assert.deepEqual(telemetry.specPills(stream({ chroma: 'packed_444', bit_depth: 10 })),
+    ['2400×1080', '120 fps', 'HDR', 'HEVC', 'Packed 4:4:4 10-bit', 'AMD AMF']);
+  assert.equal(telemetry.colorFormat(stream({ chroma: '444', bit_depth: 8 })), '4:4:4 8-bit');
+  assert.equal(telemetry.colorFormat(stream({ chroma: '420', bit_depth: 10 })), '4:2:0 10-bit');
+  assert.equal(telemetry.colorFormat(stream({ chroma: '420', bit_depth: undefined })), '4:2:0');
+  // An older host that sends neither, or a chroma format the console does not know, shows nothing.
+  assert.equal(telemetry.colorFormat(stream()), null);
+  assert.equal(telemetry.colorFormat(stream({ chroma: 'future', bit_depth: 8 })), null);
+  assert.equal(telemetry.colorFormat(stream({ chroma: 'constructor', bit_depth: 8 })), null);
+  assert.match(telemetry.diagnosticsText(stream({ chroma: 'packed_444', bit_depth: 10 }), null),
+    /Picture: 2400×1080, 120 fps, HDR, HEVC, Packed 4:4:4 10-bit, AMD AMF/);
+});
+
+test('older timing reports include encoding once, even across a host upgrade', () => {
+  const legacy = stages({ encode_hw: undefined, collect: undefined, encode: timing(1.8) });
+  const encode = report => telemetry.pipelinePhases(report, true).find(phase => phase.id === 'encode');
+  assert.equal(encode(legacy).ms, 2);
+  assert.equal(encode(stages({ encode: timing(1.8) })).ms, encode(stages()).ms);
 });
 
 test('the pipeline groups the host’s stages into four phases, proportional, and never invents one', () => {
@@ -145,38 +167,71 @@ test('the stage draws the health banner, the title, the deck and a row per strea
     status: { activeSessions: 2, appRunning: true, appName: 'Portal 2', paused: false, running: true }, ondisconnect() {} };
   const html = render(Stage, { props }).body;
   assert.match(html, /<section class="stage[^"]*" aria-label="Live stream">/);
-  assert.match(html, /role="status"[^>]*>.*?<strong[^>]*>Healthy<\/strong>/s);
-  assert.match(html, /<h2[^>]*>Portal 2 on Pixel 9 and 1 more<\/h2>/);
-  for (const action of ['Stream details', 'Copy diagnostics', 'Quit game']) assert.match(html, new RegExp(`>${action}<`), action);
+  assert.match(html, /aria-label="Stream details"[^]*<strong[^>]*>Healthy<\/strong>/);
+  assert.match(html, /<h2[^>]*>Portal 2<\/h2>/);
+  assert.match(html, /Playing on[^]*Pixel 9[^]*and 1 more/);
+  assert.match(html, /aria-label="Session actions"/);
+  for (const action of ['Copy diagnostics', 'Quit game']) assert.match(html, new RegExp(`>${action}<`), action);
   assert.equal((html.match(/<article class="stream/g) ?? []).length, 2, 'every stream has its row, with its own Disconnect');
   // Without a running app there is nothing to quit; a missed poll marks the figures as old.
   const quiet = render(Stage, { props: { ...props, status: null, stale: true, label: 'Live now' } }).body;
   assert.doesNotMatch(quiet, />Quit game</);
   assert.match(quiet, /aria-label="Live now"/);
-  assert.match(quiet, /these figures are a few seconds old/);
-  // Single stream: Disconnect lives in the deck, no duplicate StreamCard is rendered, and warning health links Troubleshoot.
-  const solo = render(Stage, {
+  assert.match(quiet, /These figures are a few seconds old/);
+  // Single stream: Disconnect lives in the deck, no duplicate StreamCard is rendered,
+  // and minor 'attention' health (mode warning / 2% stutter) does NOT auto-pop a top-level .notice alert banner.
+  const soloAttention = render(Stage, {
     props: {
-      streams: [stream({ warnings: [{ code: 'mode', message: 'The display changed its mode.' }] })],
+      streams: [stream({
+        warnings: [{ code: 'mode', message: 'The display changed its mode.' }],
+        stutter_recent: { windows: 6, pictures: 3600, late_pictures: 94, lost_ms: 690, dominant: 'encode', stages: [{ id: 'encode', lost_ms: 642.5, percent: 93 }], not_measured: [] },
+      })],
       game: { name: 'Skybound', app: null },
       status: { activeSessions: 1, appRunning: true, appName: 'Skybound', paused: false, running: true },
       ondisconnect() {},
     },
   }).body;
-  assert.equal((solo.match(/<article class="stream/g) ?? []).length, 0);
-  assert.match(solo, /Disconnect[\s\S]*Pixel 9/);
-  assert.match(solo, /href="\/troubleshoot"[^>]*>Troubleshoot<\/a>/);
+  assert.equal((soloAttention.match(/<article class="stream/g) ?? []).length, 0);
+  assert.match(soloAttention, /Disconnect[\s\S]*Pixel 9/);
+  assert.doesNotMatch(soloAttention, /class="notice/);
+  assert.doesNotMatch(soloAttention, /href="\/troubleshoot"[^>]*>Troubleshoot<\/a>/);
+
+  // Blocking/severe 'action' health DOES render the prominent top-level .notice danger banner + Troubleshoot link.
+  const soloAction = render(Stage, {
+    props: {
+      streams: [stream({ pyrowave_minimum_kbps: 80_000, pyrowave_recommended_kbps: 120_000 })],
+      game: { name: 'Skybound', app: null },
+      status: { activeSessions: 1, appRunning: true, appName: 'Skybound', paused: false, running: true },
+      ondisconnect() {},
+    },
+  }).body;
+  assert.match(soloAction, /class="notice danger/);
+  assert.match(soloAction, /href="\/troubleshoot"[^>]*>Troubleshoot<\/a>/);
 });
 
-test('the stage is a media plane: its own palette in both themes, and nothing new asked of the host', () => {
+test('the stage follows the theme and leaves charts unmounted until requested, without another host poll', () => {
   const stage = source('components/overview/LiveCommandStage.svelte');
-  assert.match(stage, /--panel: var\(--media-panel-raised\);/);
-  assert.match(stage, /--ink: var\(--media-ink\);/);
-  assert.match(stage, /background: var\(--media-wash\);/);
+  assert.doesNotMatch(stage, /--media-|blur\(|backdrop/);
+  const props = { streams: [stream()], ondisconnect() {} };
+  for (const streams of [props.streams, [...props.streams, stream({ uuid: 'tv' })]]) {
+    const html = render(Stage, { props: { ...props, streams } }).body;
+    assert.match(html, /Host frame time[^]*fps/);
+    assert.doesNotMatch(html, /aria-label="(?:Bitrate over the last|Time per new picture on this PC)/);
+  }
   // Quit and disconnect use the calls the console already makes; the figures come from the page's poll.
-  assert.deepEqual([...stage.matchAll(/api\.[a-zA-Z.]+\(/g)].map(match => match[0]), ['api.apps.coverUrl(', 'api.apps.close(']);
+  assert.deepEqual([...stage.matchAll(/api\.[a-zA-Z.]+\(/g)].map(match => match[0]), ['api.apps.close(']);
   assert.doesNotMatch(stage, /poll\(|setInterval|fetch\(/);
   for (const page of ['pages/Overview.svelte', 'pages/Sessions.svelte']) assert.match(source(page), /<LiveCommandStage label="/, page);
   // 2 columns of traces on a phone.
   assert.match(source('components/overview/TelemetrySparklines.svelte'), /@media \(max-width: 700px\) \{\s*\.traces \{\s*grid-template-columns: repeat\(2, minmax\(0, 1fr\)\);/);
+});
+
+test('both illustrated screens share just the library cover, with no live video or desktop capture', () => {
+  const app = { name: 'Portal 2', uuid: 'portal', 'image-path': 'covers/portal.jpg' };
+  const out = render(Stage, { props: { streams: [stream()], game: { name: app.name, app }, ondisconnect() {} } }).body;
+  assert.equal((out.match(/data-cover="portal"/g) ?? []).length, 2);
+  assert.equal((out.match(/src="[^"]*\/apps\/portal\/cover/g) ?? []).length, 2);
+  assert.doesNotMatch(out, /<video|<canvas|<iframe/);
+  const desktop = render(Stage, { props: { streams: [stream()], ondisconnect() {} } }).body;
+  assert.doesNotMatch(desktop, /data-cover=|<video|<canvas|<iframe/);
 });

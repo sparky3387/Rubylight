@@ -1,0 +1,6 @@
+{
+  "result": "refused",
+  "request_id": 3,
+  "reason": "confirm_required",
+  "message": "Confirm that you want to end the workstation. Unsaved work may be lost."
+}

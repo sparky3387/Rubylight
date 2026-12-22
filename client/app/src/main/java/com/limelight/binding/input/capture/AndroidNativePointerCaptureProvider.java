@@ -2,6 +2,7 @@ package com.limelight.binding.input.capture;
 
 import android.annotation.TargetApi;
 import android.app.Activity;
+import android.content.pm.PackageManager;
 import android.hardware.input.InputManager;
 import android.os.Build;
 import android.os.Handler;
@@ -11,13 +12,16 @@ import android.view.MotionEvent;
 import android.view.View;
 
 
-// We extend AndroidPointerIconCaptureProvider because we want to also get the
-// pointer icon hiding behavior over our stream view just in case pointer capture
-// is unavailable on this system (ex: DeX, ChromeOS)
+/**
+ * Android O+ native pointer capture provider delivering relative mouse axes on the stream view.
+ * Extends {@link AndroidPointerIconCaptureProvider} to retain pointer-icon hiding when native
+ * pointer capture is unavailable (such as DeX or ChromeOS).
+ */
 @TargetApi(Build.VERSION_CODES.O)
 public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptureProvider implements InputManager.InputDeviceListener {
     private final InputManager inputManager;
     private final View targetView;
+    private final boolean isChromeOs;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable recapture = () -> onInputDeviceAdded(0);
 
@@ -25,6 +29,8 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
         super(activity, targetView);
         this.inputManager = activity.getSystemService(InputManager.class);
         this.targetView = targetView;
+        PackageManager pm = targetView.getContext().getPackageManager();
+        this.isChromeOs = pm != null && pm.hasSystemFeature("org.chromium.arc.device_management");
     }
 
     public static boolean isCaptureProviderSupported() {
@@ -50,7 +56,7 @@ public class AndroidNativePointerCaptureProvider extends AndroidPointerIconCaptu
             // Only skip on non ChromeOS devices cause the ChromeOS pointer else
             // gets disabled removing relative mouse capabilities
             // on Chromebooks with touchscreens
-            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !targetView.getContext().getPackageManager().hasSystemFeature("org.chromium.arc.device_management")) {
+            if (device.supportsSource(InputDevice.SOURCE_TOUCHSCREEN) && !isChromeOs) {
                 continue;
             }
 

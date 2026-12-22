@@ -17,13 +17,13 @@
     <string name="startup_app_minimized">アプリが最小化されています。PC でアプリを元に戻すか、セッションを終了して再起動してください。</string>
     <string name="startup_quit_failed">前のセッションを終了できませんでした。PC でセッションを終了してから、もう一度お試しください。</string>
     <string name="startup_launch_failed">アプリを起動できませんでした。PC でアプリが開くことを確認してから、もう一度お試しください。</string>
-    <string name="applist_permission_required">このデバイスはアプリの一覧を取得できません。PC のウェブ UI で、このデバイスにアプリの一覧表示を許可してください。ライブラリは自動的に更新されます。</string>
-    <string name="applist_load_failed">PC のアプリを読み込めませんでした。PC の設定またはウェブ UI で、ストリーミングアプリとこのデバイスのアプリ一覧の権限を確認してください。自動的に再試行しています。</string>
+    <string name="applist_permission_required">PC の配信アプリでこのデバイスにアプリ一覧の表示を許可し、ここで更新してください。</string>
+    <string name="applist_load_failed">ライブラリを読み込めません。PC の配信アプリと接続を確認して、もう一度お試しください。</string>
     <string name="host_profile_unsaved_title">ストリーミング設定を保存しますか？</string>
     <string name="host_profile_unsaved_message">この PC のストリーミング設定の変更は保存されていません。専用ダイアログで確定した表示モードは別途保存されます。</string>
     <string name="host_profile_discard">変更を破棄</string>
     <string name="preset_replace_settings">解像度、フレームレート、ビットレート、フレームペーシング、アップスケーリング、VRR、パフォーマンスの設定がこのプリセットの値に置き換わります。コーデックと HDR の選択はそのままです。</string>
-    <string name="pair_otp_incorrect_pin">PIN が拒否されました。PC のウェブ UI で新しいワンタイム PIN を生成し、パスフレーズを確認してください。</string>
+    <string name="pair_otp_incorrect_pin">PIN が拒否されました。この PC で新しいワンタイム PIN を取得し、対応するパスフレーズと一緒に入力してください。</string>
     <string name="pc_accessibility_actions">PC の操作</string>
     <string name="app_details">名前: %1$s\nHDR 対応: %2$s\nアプリ ID: %3$d</string>
     <string name="app_hdr_unknown">不明</string>

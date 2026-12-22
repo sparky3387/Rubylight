@@ -74,13 +74,14 @@ pub fn enabled(config: &Config) -> bool {
 pub fn window_owners(owned: &BTreeMap<u32, u64>, processes: &[Process]) -> BTreeSet<u32> {
     let mut found: BTreeMap<u32, u64> = processes
         .iter()
-        .filter(|p| p.pid != 0 && owned.get(&p.pid) == Some(&p.started))
+        .filter(|p| p.pid != 0 && p.started != 0 && owned.get(&p.pid) == Some(&p.started))
         .map(|p| (p.pid, p.started))
         .collect();
     loop {
         let before = found.len();
         for p in processes {
             if p.pid != 0
+                && p.started != 0
                 && !found.contains_key(&p.pid)
                 && found
                     .get(&p.parent)
@@ -225,6 +226,9 @@ mod tests {
         );
         // A reused ID with another creation time is not the game.
         assert!(window_owners(&BTreeMap::from([(10, 99)]), &processes).is_empty());
+        // Unreadable zero start time never matches (pid, 0) or adopts children.
+        let unreadable = [process(10, 1, 0), process(11, 10, 0), process(12, 10, 50)];
+        assert!(window_owners(&BTreeMap::from([(10, 0)]), &unreadable).is_empty());
     }
 
     const PC: Rect = Rect {

@@ -32,17 +32,31 @@ pub(crate) fn env_is(name: &str, value: &str) -> bool {
 }
 
 /// C's atoi: leading whitespace, a sign and digits; anything else ends the number.
+/// Saturates on `i64` overflow instead of wrapping or silently returning 0.
 pub(crate) fn atoi(text: &str) -> i64 {
     let text = text.trim_start();
-    let (sign, digits) = match text.as_bytes().first() {
-        Some(b'-') => (-1, &text[1..]),
-        Some(b'+') => (1, &text[1..]),
-        _ => (1, text),
+    let (negative, digits) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
     };
     let end = digits
         .find(|c: char| !c.is_ascii_digit())
         .unwrap_or(digits.len());
-    sign * digits[..end].parse::<i64>().unwrap_or(0)
+    if end == 0 {
+        return 0;
+    }
+    match digits[..end].parse::<i64>() {
+        Ok(value) if negative => value.saturating_neg(),
+        Ok(value) => value,
+        Err(_) if negative => i64::MIN,
+        Err(_) => i64::MAX,
+    }
+}
+
+/// [`atoi`] saturated to `i32` so out-of-range CLI arguments never wrap modulo 2^32.
+pub(crate) fn atoi_i32(text: &str) -> i32 {
+    atoi(text).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
 }
 
 /// C's atof for the plain decimal numbers the harness passes.

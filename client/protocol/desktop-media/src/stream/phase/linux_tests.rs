@@ -13,8 +13,14 @@ fn monotonic_ust_accepts_microseconds_and_nanoseconds_and_rejects_bad_epochs() {
     // Slight future projection (<= 5 ms) accepted.
     assert_eq!(monotonic_ust_age_us(now_ns, now_us + 2_000), Some(-2_000));
     // ANGLE/nanosecond implementations return nanoseconds.
-    assert_eq!(monotonic_ust_age_us(now_ns, (now_ns - 6_500_000) as u64), Some(6_500));
-    assert_eq!(monotonic_ust_age_us(now_ns, (now_ns + 1_000_000) as u64), Some(-1_000));
+    assert_eq!(
+        monotonic_ust_age_us(now_ns, (now_ns - 6_500_000) as u64),
+        Some(6_500)
+    );
+    assert_eq!(
+        monotonic_ust_age_us(now_ns, (now_ns + 1_000_000) as u64),
+        Some(-1_000)
+    );
     // Zero, stale (> 100 ms), far future (> 5 ms), and CLOCK_REALTIME epochs are rejected.
     assert_eq!(monotonic_ust_age_us(now_ns, 0), None);
     assert_eq!(monotonic_ust_age_us(now_ns, now_us - 100_001), None);
@@ -34,11 +40,20 @@ fn monotonic_ust_accepts_microseconds_and_nanoseconds_and_rejects_bad_epochs() {
 #[test]
 fn monotonic_ns_validates_drm_vblank_timestamps() {
     let now_ns: i128 = 50_000_000_000;
-    assert_eq!(monotonic_ns_age_us(now_ns, (now_ns - 3_400_000) as i64), Some(3_400));
-    assert_eq!(monotonic_ns_age_us(now_ns, (now_ns + 1_000_000) as i64), Some(-1_000));
+    assert_eq!(
+        monotonic_ns_age_us(now_ns, (now_ns - 3_400_000) as i64),
+        Some(3_400)
+    );
+    assert_eq!(
+        monotonic_ns_age_us(now_ns, (now_ns + 1_000_000) as i64),
+        Some(-1_000)
+    );
     assert_eq!(monotonic_ns_age_us(now_ns, 0), None);
     assert_eq!(monotonic_ns_age_us(now_ns, -1), None);
-    assert_eq!(monotonic_ns_age_us(now_ns, (now_ns - 150_000_000) as i64), None);
+    assert_eq!(
+        monotonic_ns_age_us(now_ns, (now_ns - 150_000_000) as i64),
+        None
+    );
 }
 
 #[test]
@@ -48,11 +63,17 @@ fn period_selection_keeps_matching_measured_rate_and_rejects_mismatched_60hz_fal
     assert_eq!(deck_ns, 11_124_708);
     assert_eq!(choose_period_ns(Some(11_125_000), 89.89), Some(11_125_000));
     // A synthetic 60 Hz Xwayland rate (16.67 ms) on an 89.89 Hz panel is rejected (>5% off).
-    assert_eq!(choose_period_ns(rate_period_ns(60, 1), 89.89), Some(deck_ns));
+    assert_eq!(
+        choose_period_ns(rate_period_ns(60, 1), 89.89),
+        Some(deck_ns)
+    );
     // Missing measured rate falls back to SDL refresh_hz.
     assert_eq!(choose_period_ns(None, 89.89), Some(deck_ns));
     // Without refresh_hz, a sane measured rate still works.
-    assert_eq!(choose_period_ns(rate_period_ns(90_000, 1_001), 0.0), Some(11_122_222));
+    assert_eq!(
+        choose_period_ns(rate_period_ns(90_000, 1_001), 0.0),
+        Some(11_122_222)
+    );
     // Out-of-range rates are rejected.
     assert_eq!(rate_period_ns(0, 1), None);
     assert_eq!(rate_period_ns(10, 1), None);
@@ -77,17 +98,35 @@ fn source_hysteresis_prevents_drm_egl_flapping_after_dropout() {
     let egl = ((1_000, 11_124_708), TimingSource::EglSync);
     let drm = ((1_000, 11_124_708), TimingSource::DrmVblank);
     // Starts on preferred EGL.
-    assert_eq!(h.pick(Some(egl), None).map(|(_, s)| s), Some(TimingSource::EglSync));
+    assert_eq!(
+        h.pick(Some(egl), None).map(|(_, s)| s),
+        Some(TimingSource::EglSync)
+    );
     // Dropout >500 ms -> EGL unavailable -> switches immediately to DRM vblank.
-    assert_eq!(h.pick(None, Some(drm)).map(|(_, s)| s), Some(TimingSource::DrmVblank));
+    assert_eq!(
+        h.pick(None, Some(drm)).map(|(_, s)| s),
+        Some(TimingSource::DrmVblank)
+    );
     // Single intermittent EGL sample does NOT flap back from DRM.
-    assert_eq!(h.pick(Some(egl), Some(drm)).map(|(_, s)| s), Some(TimingSource::DrmVblank));
-    assert_eq!(h.pick(None, Some(drm)).map(|(_, s)| s), Some(TimingSource::DrmVblank));
+    assert_eq!(
+        h.pick(Some(egl), Some(drm)).map(|(_, s)| s),
+        Some(TimingSource::DrmVblank)
+    );
+    assert_eq!(
+        h.pick(None, Some(drm)).map(|(_, s)| s),
+        Some(TimingSource::DrmVblank)
+    );
     // Sustained healthy EGL samples switch cleanly back after SOURCE_SWITCH_CONFIRM.
     for _ in 1..SOURCE_SWITCH_CONFIRM {
-        assert_eq!(h.pick(Some(egl), Some(drm)).map(|(_, s)| s), Some(TimingSource::DrmVblank));
+        assert_eq!(
+            h.pick(Some(egl), Some(drm)).map(|(_, s)| s),
+            Some(TimingSource::DrmVblank)
+        );
     }
-    assert_eq!(h.pick(Some(egl), Some(drm)).map(|(_, s)| s), Some(TimingSource::EglSync));
+    assert_eq!(
+        h.pick(Some(egl), Some(drm)).map(|(_, s)| s),
+        Some(TimingSource::EglSync)
+    );
 }
 
 #[test]
@@ -96,7 +135,10 @@ fn extension_check_matches_whole_tokens_only() {
     assert!(has_extension(exts, "EGL_CHROMIUM_sync_control"));
     assert!(has_extension(exts, "EGL_ANGLE_sync_control_rate"));
     assert!(!has_extension(exts, "EGL_CHROMIUM_sync"));
-    assert!(!has_extension("EGL_CHROMIUM_sync_control_extra", "EGL_CHROMIUM_sync_control"));
+    assert!(!has_extension(
+        "EGL_CHROMIUM_sync_control_extra",
+        "EGL_CHROMIUM_sync_control"
+    ));
 }
 
 #[test]
@@ -111,7 +153,10 @@ fn glass_phase_timing_supports_one_to_one_wayland_and_kms_streams() {
         Some((500_000, 11_124_708))
     );
     // Stale glass timestamp (>100 ms old) returns None.
-    assert_eq!(glass_phase_timing(Some(500_000), None, 600_001, 89.89), None);
+    assert_eq!(
+        glass_phase_timing(Some(500_000), None, 600_001, 89.89),
+        None
+    );
     assert_eq!(glass_phase_timing(None, None, 504_000, 89.89), None);
 }
 

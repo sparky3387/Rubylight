@@ -1,17 +1,23 @@
 //! Reading one HTTP/1.1 response: the status line, the header fields and the body, framed by
 //! Content-Length, chunked encoding or the end of the stream.
 
-use super::transport::{io_tls_error, Response};
 use super::Error;
+use super::transport::{Response, io_tls_error};
 use std::io::{ErrorKind, Read};
 
 /// Reads one response; a peer closing TLS without close_notify still ends the body.
-pub(super) fn read_response<R: Read + ?Sized>(stream: &mut R, body_limit: usize) -> Result<Response, Error> {
+pub(super) fn read_response<R: Read + ?Sized>(
+    stream: &mut R,
+    body_limit: usize,
+) -> Result<Response, Error> {
     read_response_with_headers(stream, body_limit, &mut |_, _| Ok(()))
 }
 
-pub(super) fn read_response_with_headers<R: Read + ?Sized>(stream: &mut R, body_limit: usize,
-    on_headers: &mut impl FnMut(u16, &[(String, String)]) -> Result<(), Error>) -> Result<Response, Error> {
+pub(super) fn read_response_with_headers<R: Read + ?Sized>(
+    stream: &mut R,
+    body_limit: usize,
+    on_headers: &mut impl FnMut(u16, &[(String, String)]) -> Result<(), Error>,
+) -> Result<Response, Error> {
     let mut reader = Reader {
         stream,
         buffer: Vec::new(),
@@ -53,7 +59,10 @@ impl Head {
     /// could frame the body differently for this client than for a proxy in between.
     pub(crate) fn content_length(&self) -> Result<Option<u64>, Error> {
         let invalid = || Error::Malformed("invalid Content-Length".into());
-        let mut fields = self.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("Content-Length"));
+        let mut fields = self
+            .headers
+            .iter()
+            .filter(|(n, _)| n.eq_ignore_ascii_case("Content-Length"));
         let Some((_, value)) = fields.next() else {
             return Ok(None);
         };
@@ -107,10 +116,18 @@ pub(crate) fn read_head<R: Read + ?Sized>(reader: &mut Reader<'_, R>) -> Result<
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_owned(), v.trim().to_owned()))
         .collect();
-    Ok(Head { status, reason, headers })
+    Ok(Head {
+        status,
+        reason,
+        headers,
+    })
 }
 
-pub(super) fn read_body<R: Read + ?Sized>(reader: &mut Reader<'_, R>, head: &Head, body_limit: usize) -> Result<Vec<u8>, Error> {
+pub(super) fn read_body<R: Read + ?Sized>(
+    reader: &mut Reader<'_, R>,
+    head: &Head,
+    body_limit: usize,
+) -> Result<Vec<u8>, Error> {
     if head.status == 304 || head.status == 204 {
         return Ok(Vec::new());
     }
@@ -143,7 +160,10 @@ pub(super) fn read_body<R: Read + ?Sized>(reader: &mut Reader<'_, R>, head: &Hea
         }
         body
     } else if let Some(length) = head.content_length()? {
-        let length = usize::try_from(length).ok().filter(|length| *length <= body_limit).ok_or_else(too_large)?;
+        let length = usize::try_from(length)
+            .ok()
+            .filter(|length| *length <= body_limit)
+            .ok_or_else(too_large)?;
         reader.take(length)?
     } else {
         while reader.fill()? {

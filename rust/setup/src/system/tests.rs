@@ -11,6 +11,21 @@ fn sid_of(text: &str) -> Result<PSID> {
     Ok(sid)
 }
 fn set_owner(path: &Path, sid: &str) -> Result<()> {
+    // A folder under a TEMP its creator doesn't own outright (C:\t: Users
+    // read, Authenticated Users modify, neither writes the owner) refuses
+    // /setowner even from its owner. First grant the new owner full control
+    // (the owner's implicit WRITE_DAC allows it), then set it.
+    let (code, output) = run(
+        &system32("icacls.exe"),
+        &[
+            &path.display().to_string(),
+            "/grant:r",
+            &format!("*{sid}:(F)"),
+            "/Q",
+        ],
+        Duration::from_secs(10),
+    )?;
+    assert_eq!(code, 0, "{output}");
     let (code, output) = run(
         &system32("icacls.exe"),
         &[
@@ -221,6 +236,9 @@ fn setup_loads_no_dll_planted_beside_it() -> Result<()> {
         "iphlpapi.dll",
         "msi.dll",
         "dbghelp.dll",
+        "dwmapi.dll",
+        "dxgi.dll",
+        "cfgmgr32.dll",
     ] {
         std::fs::write(folder.path().join(dll), b"not a DLL")?;
     }
@@ -463,6 +481,26 @@ fn system_tasks_run_from_folders_with_spaces_and_unicode() -> Result<()> {
     assert_eq!(code, 0, "{output}");
     assert_eq!(output.trim(), "Normal");
     Ok(())
+}
+
+#[test]
+fn leftover_setup_tasks_are_named_and_the_setup_lock_knows_contention() {
+    let output = "\"\\ButterpolloSetup-0123abcd\",\r\n\"\\Microsoft\\Windows\\Defrag\",\r\n\"\\ButterpolloSetup-4567ef01\",\r\n\"TaskName\"\r\n";
+    assert_eq!(
+        setup_task_names(output),
+        ["ButterpolloSetup-0123abcd", "ButterpolloSetup-4567ef01"]
+    );
+    assert!(setup_task_names("").is_empty());
+    for contended in [32, 33] {
+        assert!(setup_lock_contended(&std::io::Error::from_raw_os_error(
+            contended
+        )));
+    }
+    for other in [2, 3, 5] {
+        assert!(!setup_lock_contended(&std::io::Error::from_raw_os_error(
+            other
+        )));
+    }
 }
 
 #[test]
@@ -825,4 +863,56 @@ fn a_session_is_gone_when_unlisted_or_down() {
     assert!(!sessions_lack(&sessions, 1, 9));
     assert!(sessions_lack(&sessions, 2, 9));
     assert!(sessions_lack(&sessions, 3, 9));
+}
+
+#[test]
+fn app_package_and_capability_sids_are_not_treated_as_writers_or_parent_mutators() -> Result<()> {
+    // Issue #331: Windows 11 places a capability SID (`S-1-15-3-65536-...`) on
+    // `C:\`. AppContainer package (`S-1-15-2-*`) and capability (`S-1-15-3-*`)
+    // ACEs never grant access by themselves and must not block setup/updates.
+    if !elevated() {
+        return Ok(());
+    }
+    const C_CAPABILITY: &str = "S-1-15-3-65536-1888954469-739942743-1668119174-2468466756-4239452838-1296943325-355587736-700089176";
+    struct CleanupDir(PathBuf);
+    impl Drop for CleanupDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let folder = program_data().join(random_task_id()?);
+    create_restricted(&folder, false)?;
+    let _cleanup = CleanupDir(folder.clone());
+    for grant in [format!("*{C_CAPABILITY}:(F)"), "*S-1-15-2-1:(F)".to_owned()] {
+        let (code, output) = run(
+            &system32("icacls.exe"),
+            &[&folder.display().to_string(), "/grant", &grant, "/Q"],
+            Duration::from_secs(10),
+        )?;
+        assert_eq!(code, 0, "{grant}: {output}");
+    }
+    assert_eq!(parent_mutator(&folder, true, false)?, None);
+    assert_eq!(parent_mutator(&folder, false, false)?, None);
+    assert_eq!(other_writer(&folder)?, None);
+    trusted_folder(&folder)?;
+    trusted_parents(&folder.join("Rubylight"))?;
+
+    // A real non-admin grant alongside those capability/package ACEs is still rejected.
+    let (code, output) = run(
+        &system32("icacls.exe"),
+        &[
+            &folder.display().to_string(),
+            "/grant",
+            "*S-1-5-11:(D,DC)",
+            "/Q",
+        ],
+        Duration::from_secs(10),
+    )?;
+    assert_eq!(code, 0, "{output}");
+    assert!(parent_mutator(&folder, true, false)?.is_some());
+    assert!(parent_mutator(&folder, false, false)?.is_some());
+    assert!(other_writer(&folder)?.is_some());
+    assert!(trusted_folder(&folder).is_err());
+    assert!(trusted_parents(&folder.join("Rubylight")).is_err());
+    Ok(())
 }

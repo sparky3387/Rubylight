@@ -160,6 +160,15 @@ public class ShortcutPublishTest {
     }
 
     @Test
+    public void removingAPcKeepsItsSiblingsShortcuts() {
+        ComputerDetails tower = pc("tower", "Tower");
+        helper.createAppViewShortcutForOnlineHost(tower);
+        helper.createAppViewShortcutForOnlineHost(pc("tower#48989", "Other"));
+        helper.disableComputerShortcut(tower, "gone");
+        assertEquals("Other", label("tower#48989"));
+    }
+
+    @Test
     public void aDisabledPcIsPublishedAgainByItsNextPoll() {
         ComputerDetails tower = pc("tower", "Tower");
         helper.createAppViewShortcutForOnlineHost(tower);

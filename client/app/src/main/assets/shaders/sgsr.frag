@@ -9,8 +9,23 @@ uniform highp samplerExternalOES source;
 uniform mat4 textureTransform;
 uniform vec4 viewportInfo;
 uniform float edgeSharpness;
+#ifdef LUT3D
+uniform highp sampler3D colorLut;
+uniform int lutEnabled;
+uniform vec3 lutDomainMin;
+uniform vec3 lutDomainInvSpan;
+uniform float lutSize;
+#endif
 in vec2 uv;
 out vec4 color;
+
+#ifdef LUT3D
+vec3 applyLut3D(vec3 c) {
+    vec3 norm = clamp((c - lutDomainMin) * lutDomainInvSpan, 0.0, 1.0);
+    vec3 uvw = norm * ((lutSize - 1.0) / lutSize) + (0.5 / lutSize);
+    return clamp(texture(colorLut, uvw).rgb, 0.0, 1.0);
+}
+#endif
 
 vec3 loadColor(vec2 p) {
     p = clamp(p, 0.5 * viewportInfo.xy, vec2(1.0) - 0.5 * viewportInfo.xy);
@@ -77,5 +92,8 @@ void main() {
         float deltaY = clamp(finalY - center, -23.0 / 255.0, 23.0 / 255.0);
         rgb = clamp(rgb + deltaY, 0.0, 1.0);
     }
+#ifdef LUT3D
+    if (lutEnabled != 0) rgb = applyLut3D(rgb);
+#endif
     color = vec4(rgb, 1.0);
 }

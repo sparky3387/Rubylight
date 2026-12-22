@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 和 Vader 4 Pro（Switch 模式）</string>
     <string name="gyro_choice_custom">%1$s（自定义）</string>
     <string name="gyro_choice_new">新建自定义配置…</string>
-    <string name="gyro_mapping_saved">已保存。下次串流时生效。</string>
     <string name="gyro_profiles_title">自定义配置</string>
     <string name="gyro_profile_new">新建配置…</string>
     <string name="gyro_profile_edit">编辑</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">%1$s 的副本</string>
     <string name="gyro_profile_delete_title">删除此配置？</string>
     <string name="gyro_profile_delete_message">使用 %1$s 的手柄将回到“标准”。</string>
-    <string name="gyro_profile_deleted">配置已删除</string>
     <string name="gyro_profile_create_title">新建陀螺仪配置</string>
     <string name="gyro_profile_edit_title">编辑陀螺仪配置</string>
     <string name="gyro_profile_help">对于游戏读取的每个方向，选择驱动它的手柄轴，如果方向相反就将其反转。每个轴只能使用一次。灵敏度可加快或减慢体感瞄准。</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">反转</string>
     <string name="gyro_profile_horizontal">左右灵敏度</string>
     <string name="gyro_profile_vertical">上下灵敏度</string>
-    <string name="gyro_profile_saved">配置已保存。下次串流时生效。</string>
 
     <!-- 设置 › 高级 › 诊断 › 显示体感读数 (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">显示体感读数</string>

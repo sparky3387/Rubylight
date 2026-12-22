@@ -31,6 +31,7 @@ static_assert(PYRO_VULKAN_1_1 == VK_API_VERSION_1_1 && PYRO_VULKAN_1_2 == VK_API
 static_assert(PYRO_PRESENT_MODE_IMMEDIATE == VK_PRESENT_MODE_IMMEDIATE_KHR &&
               PYRO_PRESENT_MODE_MAILBOX == VK_PRESENT_MODE_MAILBOX_KHR &&
               PYRO_PRESENT_MODE_FIFO == VK_PRESENT_MODE_FIFO_KHR &&
+              PYRO_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH == VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR &&
               PYRO_PRESENT_MODE_FIFO_LATEST_READY == VK_PRESENT_MODE_FIFO_LATEST_READY_EXT,
               "present mode constants in presentation.h must match Vulkan");
 
@@ -76,7 +77,7 @@ Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeCreate(JNIEnv *en
                                                                       jint width, jint height, jint frameRate, jfloat displayRefreshRate,
                                                                       jfloat topRefreshRate, jint pacingMode,
                                                                       jboolean chroma444, jboolean tenBit, jboolean fullRange, jboolean stretch,
-                                                                      jint upscale, jfloat edgeSharpness, jboolean preacquire,
+                                                                      jint upscale, jfloat edgeSharpness, jboolean preacquire, jboolean frontBuffer,
                                                                       jstring hooks, jstring directory, jstring name) {
     if (surface == nullptr || width < 64 || height < 64 || width > 16384 || height > 16384 || (!chroma444 && ((width & 1) || (height & 1)))) {
         LOGE("PyroWave needs a surface and positive dimensions, even for 4:2:0 (%dx%d)", width, height);
@@ -85,15 +86,18 @@ Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeCreate(JNIEnv *en
     CustomDriverLibrary *custom = directory == nullptr ? nullptr :
         customDriverLibrary(jniString(env, hooks), jniString(env, directory), jniString(env, name));
     if (directory != nullptr && custom == nullptr) return 0;
-    ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
-    if (window == nullptr) {
-        return 0;
-    }
+    // A driver can advertise shared images but reject this format or render pass.
+    // Retry queued presentation on the same driver before Java considers changing drivers.
     auto renderer = std::make_unique<Renderer>(custom);
-    if (!renderer->create(window, width, height, frameRate, displayRefreshRate, topRefreshRate, pacingMode,
-                          chroma444, tenBit, fullRange, stretch,
-                          upscale, edgeSharpness, preacquire)) {
-        return 0;  // The renderer releases the window.
+    for (;;) {
+        ANativeWindow *window = ANativeWindow_fromSurface(env, surface);
+        if (window == nullptr) return 0;
+        if (renderer->create(window, width, height, frameRate, displayRefreshRate, topRefreshRate, pacingMode,
+                             chroma444, tenBit, fullRange, stretch, upscale, edgeSharpness, preacquire, frontBuffer)) break;
+        if (!renderer->frontBuffer) return 0;
+        LOGW("Shared presentation failed, retrying queued PyroWave presentation");
+        renderer = std::make_unique<Renderer>(custom);  // Releases the old window reference.
+        frontBuffer = false;
     }
     LOGI("PyroWave renderer ready for %dx%d %s", width, height, chroma444 ? "4:4:4" : "4:2:0");
     return reinterpret_cast<jlong>(renderer.release());
@@ -296,6 +300,12 @@ Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeGetWaits(JNIEnv *
     return result;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeIsFrontBufferActive(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer != nullptr && renderer->frontBuffer ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT jstring JNICALL
 Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeGetPresentMode(JNIEnv *env, jclass, jlong handle) {
     auto *renderer = reinterpret_cast<Renderer *>(handle);
@@ -353,6 +363,75 @@ Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeSetFrameWarp(JNIE
     auto *renderer = reinterpret_cast<Renderer *>(handle);
     const FrameWarpApi *table = frameWarpApiFrom(api);
     return renderer != nullptr && table != nullptr && renderer->enableFrameWarp(table) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeSetColorLut(
+        JNIEnv *env, jclass, jlong handle, jint size, jfloatArray domainMin, jfloatArray domainMax,
+        jbyteArray rgba16f, jboolean forHdr, jboolean enabled, jlong revision) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    if (renderer == nullptr) return;
+    if (domainMin == nullptr || domainMax == nullptr || rgba16f == nullptr ||
+        env->GetArrayLength(domainMin) < 3 || env->GetArrayLength(domainMax) < 3) {
+        renderer->setColorLut(0, nullptr, nullptr, nullptr, 0, forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+        return;
+    }
+    float dMin[3] = {};
+    float dMax[3] = {};
+    env->GetFloatArrayRegion(domainMin, 0, 3, dMin);
+    env->GetFloatArrayRegion(domainMax, 0, 3, dMax);
+    if (env->ExceptionCheck()) {
+        renderer->setColorLut(0, nullptr, nullptr, nullptr, 0, forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+        return;
+    }
+    const jsize byteLen = env->GetArrayLength(rgba16f);
+    jbyte *bytes = env->GetByteArrayElements(rgba16f, nullptr);
+    if (bytes != nullptr) {
+        renderer->setColorLut(static_cast<uint32_t>(size), dMin, dMax,
+                              reinterpret_cast<const uint8_t *>(bytes), static_cast<size_t>(byteLen),
+                              forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+        env->ReleaseByteArrayElements(rgba16f, bytes, JNI_ABORT);
+    } else {
+        renderer->setColorLut(0, nullptr, nullptr, nullptr, 0, forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeSetColorLutEnabled(
+        JNIEnv *, jclass, jlong handle, jboolean enabled) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    if (renderer != nullptr) renderer->setColorLutEnabled(enabled == JNI_TRUE);
+}
+
+JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeClearColorLut(
+        JNIEnv *, jclass, jlong handle, jlong revision) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    if (renderer != nullptr) renderer->clearColorLut(revision);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeColorLutStatusPacked(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer != nullptr ? static_cast<jlong>(renderer->colorLutStatusPacked()) : 0;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeColorLutStatusRevision(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer != nullptr ? renderer->colorLutStatusRevision() : 0;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeColorLutStatusState(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer != nullptr ? renderer->colorLutStatusState() : Renderer::kLutStatusNone;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_PyroWaveDecoderRenderer_nativeIsColorLutActive(JNIEnv *, jclass, jlong handle) {
+    auto *renderer = reinterpret_cast<Renderer *>(handle);
+    return renderer != nullptr && renderer->colorLutActive() ? JNI_TRUE : JNI_FALSE;
 }
 
 JNIEXPORT void JNICALL

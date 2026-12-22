@@ -24,15 +24,19 @@ pub struct Ws {
 
 impl Ws {
     pub async fn connect(address: SocketAddr) -> Self {
-        Self::connect_with(address, "/", "").await
+        Self::connect_with_host(address, "test", "/", "").await
     }
 
     /// Upgrade `path`, adding `headers` (each line ending in `\r\n`) to the request.
     pub async fn connect_with(address: SocketAddr, path: &str, headers: &str) -> Self {
+        Self::connect_with_host(address, "localhost", path, headers).await
+    }
+
+    async fn connect_with_host(address: SocketAddr, host: &str, path: &str, headers: &str) -> Self {
         let mut stream = TcpStream::connect(address).await.unwrap();
         stream
             .write_all(
-                format!("GET {path} HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{headers}\r\n")
+                format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{headers}\r\n")
                     .as_bytes(),
             )
             .await

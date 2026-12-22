@@ -18,39 +18,45 @@
         <FrameLayout android:layout_width="match_parent" android:layout_height="match_parent" android:duplicateParentState="true">
             <LinearLayout android:id="@+id/grid_row" android:layout_width="match_parent" android:layout_height="match_parent"
                 android:orientation="vertical" android:gravity="center_horizontal" android:clipChildren="false" android:clipToPadding="false"
-                android:paddingStart="@dimen/space_l" android:paddingEnd="@dimen/space_l" android:paddingTop="@dimen/tile_pad_top">
-                <com.limelight.ui.PcScreen android:id="@+id/grid_screen" android:layout_width="@dimen/tile_screen" android:layout_height="wrap_content"
+                android:paddingStart="@dimen/space_l" android:paddingEnd="@dimen/space_l" android:paddingTop="@dimen/tile_pad_top"
+                android:paddingBottom="@dimen/tile_pad_bottom">
+                <com.limelight.ui.PcScreen android:id="@+id/grid_screen" style="@style/PcTileScreen"
                     android:importantForAccessibility="noHideDescendants">
                     <ImageView android:id="@+id/grid_backdrop" android:layout_width="match_parent" android:layout_height="match_parent"
-                        android:scaleType="centerCrop" android:importantForAccessibility="no" />
+                        style="@style/PcTileCover" android:importantForAccessibility="no" />
                     <ImageView android:id="@+id/grid_image" android:layout_width="@dimen/tile_glyph" android:layout_height="@dimen/tile_glyph" android:layout_gravity="center"
                         android:importantForAccessibility="no" />
                     <ProgressBar android:id="@+id/grid_spinner" android:layout_width="@dimen/tile_glyph" android:layout_height="@dimen/tile_glyph" android:layout_gravity="center"
                         android:visibility="gone" />
                 </com.limelight.ui.PcScreen>
-                <TextView android:id="@+id/grid_text" android:layout_width="match_parent" android:layout_height="wrap_content"
-                    android:layout_marginTop="@dimen/tile_name_top" android:gravity="center"
-                    android:textAppearance="@style/TextAppearance.Nightjar.TileName" android:textColor="?attr/colorOnSurface"
-                    android:maxLines="1" android:ellipsize="end" android:importantForAccessibility="no" />
-                <TextView android:id="@+id/grid_status" android:layout_width="wrap_content" android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp" android:drawablePadding="@dimen/space_s" android:gravity="center"
-                    android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant"
-                    android:maxLines="1" android:ellipsize="end" android:importantForAccessibility="no" />
-                <TextView android:id="@+id/grid_update" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center"
-                    android:layout_marginStart="-14dp" android:layout_marginEnd="-14dp"
-                    android:textAppearance="@style/TextAppearance.Nightjar.Supporting.TileUpdate" android:textColor="?attr/colorPrimary"
-                    android:maxLines="2" android:ellipsize="end" android:visibility="gone" android:importantForAccessibility="no" />
+                <LinearLayout android:id="@+id/grid_labels" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:orientation="vertical" android:gravity="center_horizontal" android:clipChildren="false">
+                    <TextView android:id="@+id/grid_text" android:layout_width="match_parent" android:layout_height="wrap_content"
+                        android:layout_marginTop="@dimen/tile_name_top" android:gravity="center"
+                        android:textAppearance="@style/TextAppearance.Nightjar.TileName" android:textColor="?attr/colorOnSurface"
+                        android:maxLines="@integer/tile_name_lines" android:breakStrategy="balanced"
+                        android:ellipsize="end" android:importantForAccessibility="no" />
+                    <TextView android:id="@+id/grid_status" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp" android:drawablePadding="@dimen/space_s" android:gravity="center"
+                        android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant"
+                        android:maxLines="1" android:ellipsize="end" android:importantForAccessibility="no" />
+                    <TextView android:id="@+id/grid_update" android:layout_width="match_parent" android:layout_height="wrap_content" android:gravity="center"
+                        android:layout_marginStart="-14dp" android:layout_marginEnd="-14dp"
+                        android:textAppearance="@style/TextAppearance.Nightjar.Supporting.TileUpdate" android:textColor="?attr/colorPrimary"
+                        android:maxLines="2" android:ellipsize="end" android:visibility="gone" android:importantForAccessibility="no" />
+                </LinearLayout>
                 <com.limelight.ui.GlassButton android:id="@+id/grid_resume" style="@style/Widget.Nightjar.Glass.Play"
-                    android:layout_width="wrap_content" android:layout_height="40dp" android:minHeight="40dp" android:layout_marginTop="10dp"
+                    android:layout_width="wrap_content" android:layout_height="@dimen/home_destination_height" android:minHeight="@dimen/home_destination_height" android:layout_marginTop="10dp"
                     android:paddingStart="20dp" android:paddingEnd="20dp" android:textAppearance="@style/TextAppearance.Nightjar.Glass.Size15" android:maxLines="1" android:focusable="false"
                     android:text="@string/applist_menu_resume" app:iconSize="17dp" app:iconPadding="6dp" android:visibility="gone" />
                 <com.limelight.ui.GlassButton android:id="@+id/grid_action" style="@style/Widget.Nightjar.Glass.Control"
-                    android:layout_width="wrap_content" android:layout_height="40dp" android:minHeight="40dp" android:layout_marginTop="10dp"
+                    android:layout_width="wrap_content" android:layout_height="@dimen/home_destination_height" android:minHeight="@dimen/home_destination_height" android:layout_marginTop="10dp"
                     android:paddingStart="18dp" android:paddingEnd="18dp" android:textAppearance="@style/TextAppearance.Nightjar.Glass.Size15" android:maxLines="1" android:focusable="false"
                     app:iconSize="17dp" app:iconPadding="6dp" android:visibility="gone" />
             </LinearLayout>
-            <ImageButton android:id="@+id/grid_more" android:layout_width="44dp" android:layout_height="44dp" android:layout_gravity="top|end"
-                android:background="@drawable/pc_more_quiet" android:focusable="false" android:scaleType="center"
+            <ImageButton android:id="@+id/grid_more" android:layout_width="@dimen/home_destination_height" android:layout_height="@dimen/home_destination_height" android:layout_gravity="top|end"
+                android:paddingStart="@dimen/pc_more_inset" android:paddingBottom="@dimen/pc_more_inset"
+                android:background="@drawable/pc_tile_more" android:focusable="false" android:scaleType="center"
                 android:importantForAccessibility="yes" android:src="@drawable/ic_glass_more"
                 android:contentDescription="@string/library_options" app:tint="?attr/colorOnSurfaceVariant" />
         </FrameLayout>

@@ -2,7 +2,7 @@ package com.limelight.binding.input.touch;
 
 import android.os.Handler;
 import android.os.Looper;
-
+import android.view.Choreographer;
 import android.view.View;
 
 import com.limelight.nvstream.NvConnection;
@@ -76,7 +76,7 @@ public class TrackpadContext implements TouchContext {
     private static final int TAP_MOVEMENT_THRESHOLD = 30;
     private static final int TAP_MOVEMENT_THRESHOLD_DP = 12;
     private static final int TAP_TIME_THRESHOLD = 230;
-    private static final int CLICK_RELEASE_DELAY = TAP_TIME_THRESHOLD;
+    private static final int CLICK_RELEASE_DELAY = 160;
     private static final int MULTI_TAP_RELEASE_DELAY = 100;
     // Unit: millimetres/ms.
     private static final double SCROLL_FLICK_THRESHOLD = 0.1;
@@ -93,8 +93,14 @@ public class TrackpadContext implements TouchContext {
     // Unit: pixels/ms.
     private static final double FLICK_THRESHOLD = 0.8;
     private static final int MOMENTUM_FRAME_INTERVAL_MS = 10;
+    private static final double MOMENTUM_TAU_MS = -MOMENTUM_FRAME_INTERVAL_MS / Math.log(FLICK_FRICTION);
+    private static final long MOMENTUM_MAX_STEP_MS = 50L;
     private static final int FLICK_VELOCITY_DECAY_TIMEOUT_MS = 50;
     private static final int SCROLL_TRANSITION_TIMEOUT_MS = 200;
+
+    private boolean momentumFrameScheduled;
+    private boolean scrollMomentumActive;
+    private long lastMomentumFrameMs = -1L;
 
     public TrackpadContext(NvConnection conn, int actionIndex) {
         this.conn = conn;
@@ -268,75 +274,102 @@ public class TrackpadContext implements TouchContext {
     }
 
     private void clearGestureRunnables() {
-        handler.removeCallbacks(momentumRunnable);
-        handler.removeCallbacks(scrollMomentumRunnable);
+        stopMomentumCallback();
         handler.removeCallbacks(clickReleaseRunnable);
         handler.removeCallbacks(scrollTransitionRunnable);
     }
 
-    private final Runnable momentumRunnable = new Runnable() {
+    private void startMomentum(boolean scroll) {
+        scrollMomentumActive = scroll;
+        isFlicking = true;
+        lastMomentumFrameMs = -1L;
+        scheduleMomentumFrame();
+    }
+
+    private void scheduleMomentumFrame() {
+        if (momentumFrameScheduled) {
+            return;
+        }
+        momentumFrameScheduled = true;
+        Choreographer.getInstance().postFrameCallback(momentumFrameCallback);
+    }
+
+    private void stopMomentumCallback() {
+        if (momentumFrameScheduled) {
+            momentumFrameScheduled = false;
+            Choreographer.getInstance().removeFrameCallback(momentumFrameCallback);
+        }
+    }
+
+    private final Choreographer.FrameCallback momentumFrameCallback = new Choreographer.FrameCallback() {
         @Override
-        public void run() {
+        public void doFrame(long frameTimeNanos) {
+            momentumFrameScheduled = false;
             if (!isFlicking) {
                 return;
             }
-
-            pendingDeltaX += velocityX * MOMENTUM_FRAME_INTERVAL_MS;
-            pendingDeltaY += velocityY * MOMENTUM_FRAME_INTERVAL_MS;
-
-            short intDeltaX = (short) pendingDeltaX;
-            short intDeltaY = (short) pendingDeltaY;
-
-            if (intDeltaX != 0 || intDeltaY != 0) {
-                sendMove(intDeltaX, intDeltaY);
-                pendingDeltaX -= intDeltaX;
-                pendingDeltaY -= intDeltaY;
+            long frameMs = frameTimeNanos / 1_000_000L;
+            if (lastMomentumFrameMs < 0L) {
+                lastMomentumFrameMs = frameMs;
+                scheduleMomentumFrame();
+                return;
             }
+            long elapsedMs = Math.max(0L, Math.min(MOMENTUM_MAX_STEP_MS, frameMs - lastMomentumFrameMs));
+            lastMomentumFrameMs = frameMs;
+            if (elapsedMs == 0L) {
+                scheduleMomentumFrame();
+                return;
+            }
+            double decay = Math.exp(-elapsedMs / MOMENTUM_TAU_MS);
+            double travel = MOMENTUM_TAU_MS * (1.0 - decay);
 
-            velocityX *= FLICK_FRICTION;
-            velocityY *= FLICK_FRICTION;
+            if (scrollMomentumActive) {
+                double frameX = scrollVelocityX * travel;
+                double frameY = scrollVelocityY * travel;
+                double unitsX = -frameX * scrollGainX();
+                double unitsY = frameY * scrollGainY();
 
-            if (Math.sqrt(velocityX * velocityX + velocityY * velocityY) * MOMENTUM_FRAME_INTERVAL_MS < 0.5) {
-                isFlicking = false;
-                if (confirmedDrag) {
-                    conn.sendMouseButtonUp(activeDragButton);
-                    confirmedDrag = false;
+                if (Math.abs(frameX) > Math.abs(frameY)) {
+                    sendScroll(unitsX, unitsY, true, Math.abs(frameY) * 1.05 > Math.abs(frameX));
+                } else {
+                    sendScroll(unitsX, unitsY, Math.abs(frameX) * 1.05 >= Math.abs(frameY), true);
+                }
+
+                scrollVelocityX *= decay;
+                scrollVelocityY *= decay;
+
+                double stepXPer10Ms = scrollVelocityX * MOMENTUM_FRAME_INTERVAL_MS * scrollGainX();
+                double stepYPer10Ms = scrollVelocityY * MOMENTUM_FRAME_INTERVAL_MS * scrollGainY();
+                if (Math.hypot(stepXPer10Ms, stepYPer10Ms) < 0.5) {
+                    isFlicking = false;
+                }
+            } else {
+                pendingDeltaX += velocityX * travel;
+                pendingDeltaY += velocityY * travel;
+
+                short intDeltaX = (short) pendingDeltaX;
+                short intDeltaY = (short) pendingDeltaY;
+
+                if (intDeltaX != 0 || intDeltaY != 0) {
+                    sendMove(intDeltaX, intDeltaY);
+                    pendingDeltaX -= intDeltaX;
+                    pendingDeltaY -= intDeltaY;
+                }
+
+                velocityX *= decay;
+                velocityY *= decay;
+
+                if (Math.sqrt(velocityX * velocityX + velocityY * velocityY) * MOMENTUM_FRAME_INTERVAL_MS < 0.5) {
+                    isFlicking = false;
+                    if (confirmedDrag) {
+                        conn.sendMouseButtonUp(activeDragButton);
+                        confirmedDrag = false;
+                    }
                 }
             }
 
             if (isFlicking) {
-                handler.postDelayed(this, MOMENTUM_FRAME_INTERVAL_MS);
-            }
-        }
-    };
-
-    private final Runnable scrollMomentumRunnable = new Runnable() {
-        @Override
-        public void run() {
-            if (!isFlicking) {
-                return;
-            }
-
-            double frameX = scrollVelocityX * MOMENTUM_FRAME_INTERVAL_MS;
-            double frameY = scrollVelocityY * MOMENTUM_FRAME_INTERVAL_MS;
-            double unitsX = -frameX * scrollGainX();
-            double unitsY = frameY * scrollGainY();
-
-            if (Math.abs(frameX) > Math.abs(frameY)) {
-                sendScroll(unitsX, unitsY, true, Math.abs(frameY) * 1.05 > Math.abs(frameX));
-            } else {
-                sendScroll(unitsX, unitsY, Math.abs(frameX) * 1.05 >= Math.abs(frameY), true);
-            }
-
-            scrollVelocityX *= FLICK_FRICTION;
-            scrollVelocityY *= FLICK_FRICTION;
-
-            if (Math.hypot(unitsX, unitsY) < 0.5) {
-                isFlicking = false;
-            }
-
-            if (isFlicking) {
-                handler.postDelayed(this, MOMENTUM_FRAME_INTERVAL_MS);
+                scheduleMomentumFrame();
             }
         }
     };
@@ -494,8 +527,7 @@ public class TrackpadContext implements TouchContext {
 
             double speed = Math.sqrt(velocityX * velocityX + velocityY * velocityY);
             if (speed > FLICK_THRESHOLD) {
-                isFlicking = true;
-                handler.post(momentumRunnable);
+                startMomentum(false);
             } else {
                 conn.sendMouseButtonUp(activeDragButton);
                 confirmedDrag = false;
@@ -518,14 +550,12 @@ public class TrackpadContext implements TouchContext {
             double speed = Math.sqrt(velocityX * velocityX + velocityY * velocityY);
             if (confirmedScroll) {
                 if (Math.hypot(scrollVelocityX, scrollVelocityY) / unitsPerMm > SCROLL_FLICK_THRESHOLD) {
-                    isFlicking = true;
-                    handler.post(scrollMomentumRunnable);
+                    startMomentum(true);
                 }
             } else if (speed > FLICK_THRESHOLD) {
                 // A 1-finger move can flick. A >1 finger move or post-scroll lift shouldn't cause a mouse move flick.
                 if (maxPointerCountInGesture == 1 && !gestureState.scrolled) {
-                    isFlicking = true;
-                    handler.post(momentumRunnable);
+                    startMomentum(false);
                 }
             }
         }
@@ -731,7 +761,9 @@ public class TrackpadContext implements TouchContext {
         }
 
         // Check if we've exceeded the maximum distance moved
-        distanceMoved += Math.sqrt(Math.pow(eventX - lastTouchX, 2) + Math.pow(eventY - lastTouchY, 2));
+        double dx = eventX - lastTouchX;
+        double dy = eventY - lastTouchY;
+        distanceMoved += Math.sqrt(dx * dx + dy * dy);
         if (distanceMoved >= tapSlop) {
             confirmedMove = true;
         }

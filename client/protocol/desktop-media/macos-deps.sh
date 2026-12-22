@@ -12,11 +12,22 @@ case "$arch" in
 esac
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # Nightjar's changes to FFmpeg on macOS (VideoToolbox into Metal-compatible buffers, Nightjar issue
-# 141) and SDL3's Metal renderer (exposing its shared MTLCommandQueue for MetalFX); any changed
-# patch selects a new prefix, as a changed script does.
+# 141) and SDL3 (Metal shared MTLCommandQueue for MetalFX, cross-thread event-wakeup race fix for
+# Cocoa_WaitEventTimeout, and live display HDR property updates); any changed patch selects a new
+# prefix, as a changed script does.
 ffmpeg_patches=("$here"/ffmpeg-patches/macos/*.patch)
-sdl_patches=("$here"/../vendor/sdl3-src/patches/metal-command-queue.patch)
-stamp=$(cat "$0" "${ffmpeg_patches[@]}" "${sdl_patches[@]}" | shasum -a 256 | cut -c1-12)
+sdl_patches=(
+  "$here"/../vendor/sdl3-src/patches/metal-command-queue.patch
+  "$here"/../vendor/sdl3-src/patches/event-wakeup-race.patch
+  "$here"/../vendor/sdl3-src/patches/display-hdr-state.patch
+)
+inputs=("$0" "${ffmpeg_patches[@]}")
+if [[ ${NIGHTJAR_PYROWAVE_METAL:-0} == 1 ]]; then
+  [[ "$arch" == arm64 ]] || { echo "The native PyroWave Metal decoder requires arm64" >&2; exit 1; }
+  inputs+=("$here/pyrowave-sdk.pin")
+  sdl_patches+=("$here/../vendor/sdl3-src/patches/metal-gpu-textures.patch")
+fi
+stamp=$(cat "${inputs[@]}" "${sdl_patches[@]}" | shasum -a 256 | cut -c1-12)
 dav1d_asm=()
 ffmpeg_asm=()
 if [[ "$arch" == x86_64 ]] && ! command -v nasm >/dev/null; then
@@ -60,6 +71,21 @@ for change in "${ffmpeg_patches[@]}"; do
 done
 fetch opus https://ftp.osuosl.org/pub/xiph/releases/opus/opus-1.6.1.tar.gz 6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
 fetch dav1d https://code.videolan.org/videolan/dav1d/-/archive/1.5.4/dav1d-1.5.4.tar.bz2 2abfb0c89212e6e4733a54e0ae509ec00a5b845a6360946f918806e14aedb011
+# libde265: the HEVC software floor (media/sw_hevc.rs), built static into the prefix as dav1d is.
+fetch de265 https://github.com/strukturag/libde265/releases/download/v1.1.3/libde265-1.1.3.tar.gz 554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905
+
+if [[ ${NIGHTJAR_PYROWAVE_METAL:-0} == 1 ]]; then
+  revision=$(sed -n 's/^pyrowave_commit=//p' "$here/pyrowave-sdk.pin")
+  fetch pyrowave "https://codeload.github.com/Themaister/pyrowave/tar.gz/$revision" 38245f2e76c6656907d39cd50b13dcb3d73ea8cc174eb28b6b38d7106db3e2f8
+  # The decoder needs neither Granite nor the encoder. Upstream ships the generated MSL.
+  mkdir -p "$prefix/include" "$prefix/lib" "$prefix/licenses"
+  for src in pyrowave_common.mm pyrowave_decoder.mm pyrowave_bitstream.cpp; do
+    clang++ -arch "$arch" -std=c++17 -O3 -fobjc-arc -fvisibility=hidden -c "$work/pyrowave/metal/$src" -o "$work/$src.o"
+  done
+  ar crs "$prefix/lib/libpyrowave-metal.a" "$work"/pyrowave_*.o
+  cp "$work/pyrowave/metal/pyrowave_metal.h" "$prefix/include/"
+  cp "$work/pyrowave/LICENSE" "$prefix/licenses/PyroWave-SDK-MIT"
+fi
 
 cmake_cross=()
 meson_cross=()
@@ -99,6 +125,7 @@ cmake_library() {
 cmake_library SDL -DSDL_SHARED=ON -DSDL_STATIC=OFF -DSDL_FRAMEWORK=OFF -DSDL_TEST_LIBRARY=OFF \
   -DSDL_TESTS=OFF -DSDL_EXAMPLES=OFF
 cmake_library opus -DBUILD_SHARED_LIBS=ON -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF
+cmake_library de265 -DBUILD_SHARED_LIBS=OFF -DENABLE_SDL=OFF -DENABLE_ENCODER=OFF -DENABLE_SHERLOCK265=OFF
 
 export CFLAGS="-arch $arch -mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET"
 export LDFLAGS="$CFLAGS"
@@ -124,12 +151,13 @@ mkdir -p "$work/ffmpeg-build"
   make -j"$jobs"
   make install
 )
-mkdir -p "$prefix/licenses"/{SDL,FFmpeg,Opus,dav1d}
+mkdir -p "$prefix/licenses"/{SDL,FFmpeg,Opus,dav1d,libde265}
 cp "$work/SDL/LICENSE.txt" "$prefix/licenses/SDL/"
 cp "$work/ffmpeg/COPYING.LGPLv2.1" "$work/ffmpeg/LICENSE.md" "$prefix/licenses/FFmpeg/"
 # The LGPL asks for the changes with the libraries: the patches ship next to FFmpeg's licence.
 cp "${ffmpeg_patches[@]}" "$prefix/licenses/FFmpeg/"
 cp "$work/opus/COPYING" "$prefix/licenses/Opus/"
 cp "$work/dav1d/COPYING" "$prefix/licenses/dav1d/"
+cp "$work/de265/COPYING" "$prefix/licenses/libde265/"
 touch "$prefix/.complete"
 echo "$prefix"

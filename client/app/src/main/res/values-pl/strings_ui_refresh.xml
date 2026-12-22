@@ -4,4 +4,5 @@
     <string name="add_pc_connecting">Łączenie…</string>
     <string name="add_pc_service_unavailable">Nie udało się uruchomić wyszukiwania komputerów. Zamknij ten ekran i spróbuj ponownie.</string>
     <string name="sheet_close">Zamknij menu</string>
+    <string name="add_pc_port_error">Wpisz numer portu od 1 do 65535 lub pomiń go, aby użyć portu domyślnego.</string>
 </resources>

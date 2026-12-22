@@ -4,4 +4,5 @@
     <string name="add_pc_connecting">Conectando…</string>
     <string name="add_pc_service_unavailable">Não foi possível iniciar a busca de PCs. Feche esta tela e tente novamente.</string>
     <string name="sheet_close">Fechar menu</string>
+    <string name="add_pc_port_error">Use uma porta de 1 a 65535 ou omita a porta para usar a padrão.</string>
 </resources>

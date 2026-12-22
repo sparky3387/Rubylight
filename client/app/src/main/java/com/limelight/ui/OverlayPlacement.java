@@ -146,10 +146,13 @@ public final class OverlayPlacement {
             if (skipPlacement != null && skipPlacement.getAsBoolean()) {
                 return;
             }
+            if (overlay.getVisibility() != View.VISIBLE || parent.getWidth() == 0 || overlay.getWidth() == 0) {
+                return;
+            }
             probe.clear();
             if (obstacles != null) obstacles.collect(probe);
             int margin = probe.isEmpty() ? wideMargin : tightMargin;
-            Spot spot = place(overlay, parent, obstacles, margin, corner.get());
+            Spot spot = placeCollected(overlay, parent, probe, margin, corner.get());
             if (spot != null && onPlaced != null) onPlaced.placed(spot);
         };
         ViewTreeObserver observer = parent.getViewTreeObserver();
@@ -178,11 +181,15 @@ public final class OverlayPlacement {
         if (overlay.getVisibility() != View.VISIBLE || parent.getWidth() == 0 || overlay.getWidth() == 0) {
             return null;
         }
+        List<Rect> covered = new ArrayList<>();
+        if (obstacles != null) obstacles.collect(covered);
+        return placeCollected(overlay, parent, covered, margin, corner);
+    }
+
+    private static Spot placeCollected(View overlay, ViewGroup parent, List<Rect> covered, int margin, Corner corner) {
         WindowInsetsCompat insets = ViewCompat.getRootWindowInsets(parent);
         Insets cutout = insets == null ? Insets.NONE : insets.getInsets(WindowInsetsCompat.Type.displayCutout());
         Rect area = safeArea(parent, cutout, margin);
-        List<Rect> covered = new ArrayList<>();
-        if (obstacles != null) obstacles.collect(covered);
         boolean rtl = ViewCompat.getLayoutDirection(parent) == ViewCompat.LAYOUT_DIRECTION_RTL;
         Spot spot = choose(area, overlay.getWidth(), overlay.getHeight(), covered, corner.spot(rtl), rtl);
         int width = overlay.getWidth(), height = overlay.getHeight();

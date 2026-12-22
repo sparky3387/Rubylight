@@ -26,8 +26,9 @@ mod native_curtain;
 mod native_doctor;
 mod native_party_audio;
 mod native_suspend;
+mod native_workstation;
+mod native_workstation_workspaces;
 mod network_path;
-mod neural;
 pub mod pace;
 mod pairing;
 mod pc_power;
@@ -81,10 +82,6 @@ pub use native::{
     StreamMove,
 };
 pub use network_path::{MAX_NETWORK_PATH_BYTES, NetworkPath};
-pub use neural::{
-    FRAME_GENERATION, Neural, NeuralAction, NeuralJob, NeuralMode, NeuralPhase, NeuralSwitch,
-    NeuralWhy, NeuralWrite,
-};
 pub use pairing::{PairFailure, PairResult, PairStep};
 pub use pc_power::{
     FEATURE_RESTART, FEATURE_SHUTDOWN, FEATURE_UPDATE, HostUpdate, LateRefusal,
@@ -120,10 +117,10 @@ pub use rubylight_native_api as native_api;
 
 pub(crate) mod capabilities {
     #[cfg(test)]
-    pub use nightjar_policy::http::{Availability, Evidence, Reason, parse_rubylight_version};
     pub use nightjar_policy::http::{
-        Family, Feature, HostCapabilities, PYROWAVE_BANDWIDTH_PROBE_BYTES,
+        Availability, Evidence, Family, Reason, parse_rubylight_version,
     };
+    pub use nightjar_policy::http::{Feature, HostCapabilities, PYROWAVE_BANDWIDTH_PROBE_BYTES};
 }
 pub(crate) mod apps {
     pub use nightjar_policy::http::AppRole;

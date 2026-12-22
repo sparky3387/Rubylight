@@ -37,6 +37,9 @@ pub async fn dismiss(
             )
         })?;
     }
+    // Recheck live pairing and Launch permission right before dismissing.
+    let client = caller(&h, &c)?;
+    require(&client, LAUNCH, "Launch applications")?;
     match h.curtain.dismiss(&client.uuid) {
         Ok(snapshot) => Ok(json(StatusCode::OK, &snapshot)),
         Err(DismissRefused::NoCurtain) => {

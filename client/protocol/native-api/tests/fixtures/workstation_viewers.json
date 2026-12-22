@@ -1,0 +1,19 @@
+{
+  "revision": 3,
+  "generation": 2,
+  "request_id": 3,
+  "viewers": [
+    {
+      "visit": 9,
+      "role": "viewer",
+      "device": "Tablet",
+      "since_unix_ms": 1792303212000
+    },
+    {
+      "visit": 12,
+      "role": "viewer",
+      "device": "Phone",
+      "since_unix_ms": 1792303224000
+    }
+  ]
+}

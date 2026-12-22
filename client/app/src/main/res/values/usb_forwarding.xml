@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">this device could not open it</string>
     <string name="usb_forwarding_code_invalid">its name or address cannot be sent</string>
     <string name="usb_forwarding_code_host">the PC could not be reached</string>
+    <string name="usb_forwarding_hidden_button">Hidden devices</string>
+    <string name="usb_forwarding_hidden_title">Hide from USB forwarding</string>
+    <string name="usb_forwarding_all_hidden">All plugged-in USB devices are hidden. Open Hidden devices to show them again.</string>
 </resources>

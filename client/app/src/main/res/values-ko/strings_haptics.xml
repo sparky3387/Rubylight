@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">컨트롤러</string>
     <string name="audio_haptics_target_both">모두</string>
     <string name="title_seekbar_audio_haptics_intensity">오디오 햅틱 강도</string>
-    <string name="summary_seekbar_audio_haptics_intensity">진동 세기를 10%에서 200% 사이로 조절합니다.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">진동 세기를 10%에서 200% 사이로 조절합니다.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">오디오 햅틱 노이즈 게이트</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">이 임계값보다 작은 배경 소리를 무시하여 대화나 환경음에서 불필요한 진동을 줄입니다.</string>
     <string name="stream_audio_haptics_menu">오디오 연동 햅틱</string>

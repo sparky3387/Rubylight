@@ -31,7 +31,9 @@ pub struct Sample {
 /// The clock of the current level (the line marked `*`) of a `pp_dpm_*` file, whose lines read
 /// `1: 2700Mhz *`.
 pub fn current_mhz(text: &str) -> Option<u32> {
-    text.lines().find(|line| line.trim_end().ends_with('*')).and_then(level_mhz)
+    text.lines()
+        .find(|line| line.trim_end().ends_with('*'))
+        .and_then(level_mhz)
 }
 
 /// The fastest level of a `pp_dpm_*` file.
@@ -42,7 +44,9 @@ pub fn max_mhz(text: &str) -> Option<u32> {
 fn level_mhz(line: &str) -> Option<u32> {
     let (_, rest) = line.split_once(':')?;
     let rest = rest.trim();
-    let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
     rest[..digits].parse().ok()
 }
 
@@ -56,18 +60,30 @@ pub fn amd_cards(drm: &Path) -> Vec<(String, PathBuf)> {
 }
 
 fn amd_cards_with_pci(drm: &Path) -> Vec<(String, PathBuf, Option<u32>)> {
-    let Ok(entries) = std::fs::read_dir(drm) else { return Vec::new() };
+    let Ok(entries) = std::fs::read_dir(drm) else {
+        return Vec::new();
+    };
     let mut cards: Vec<(String, PathBuf, Option<u32>)> = entries
         .filter_map(Result::ok)
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let numbered = name.strip_prefix("card").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+            let numbered = name
+                .strip_prefix("card")
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
             let device = entry.path().join("device");
-            let amd = std::fs::read_to_string(device.join("vendor")).is_ok_and(|v| v.trim().eq_ignore_ascii_case(AMD_VENDOR));
+            let amd = std::fs::read_to_string(device.join("vendor"))
+                .is_ok_and(|v| v.trim().eq_ignore_ascii_case(AMD_VENDOR));
             let dev_id = std::fs::read_to_string(device.join("device"))
                 .ok()
-                .and_then(|s| u32::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok());
-            (numbered && amd && device.join("pp_dpm_sclk").exists()).then_some((name, device, dev_id))
+                .and_then(|s| {
+                    u32::from_str_radix(
+                        s.trim().trim_start_matches("0x").trim_start_matches("0X"),
+                        16,
+                    )
+                    .ok()
+                });
+            (numbered && amd && device.join("pp_dpm_sclk").exists())
+                .then_some((name, device, dev_id))
         })
         .collect();
     cards.sort_by(|a, b| a.0.cmp(&b.0));
@@ -88,7 +104,10 @@ fn select_amd_card(drm: &Path, pci: Option<(u32, u32)>) -> Option<(String, PathB
     {
         return Some((name.clone(), device.clone()));
     }
-    cards.into_iter().next().map(|(name, device, _)| (name, device))
+    cards
+        .into_iter()
+        .next()
+        .map(|(name, device, _)| (name, device))
 }
 
 /// One reading of `device` (a card's `device` folder).
@@ -108,8 +127,17 @@ fn percentile(values: &mut [u32], p: usize) -> Option<u32> {
 
 /// What the card did: shader and memory clock p50 and lowest against the fastest level, busy p50,
 /// the performance level (`power_dpm_force_performance_level`) and the platform profile.
-pub fn summary(card: &str, samples: &[Sample], shader_max: Option<u32>, memory_max: Option<u32>, level: Option<&str>, profile: Option<&str>) -> String {
-    let column = |pick: fn(&Sample) -> Option<u32>| -> Vec<u32> { samples.iter().filter_map(pick).collect() };
+pub fn summary(
+    card: &str,
+    samples: &[Sample],
+    shader_max: Option<u32>,
+    memory_max: Option<u32>,
+    level: Option<&str>,
+    profile: Option<&str>,
+) -> String {
+    let column = |pick: fn(&Sample) -> Option<u32>| -> Vec<u32> {
+        samples.iter().filter_map(pick).collect()
+    };
     let clock = |name: &str, mut values: Vec<u32>, max: Option<u32>| -> Option<String> {
         let p50 = percentile(&mut values, 50)?;
         let max = max.map(|max| format!(" of {max}")).unwrap_or_default();
@@ -121,9 +149,19 @@ pub fn summary(card: &str, samples: &[Sample], shader_max: Option<u32>, memory_m
     if let Some(busy) = percentile(&mut column(|s| s.busy_percent), 50) {
         parts.push(format!("busy p50 {busy} %"));
     }
-    parts.push(format!("performance level {}", level.unwrap_or("unreadable")));
-    parts.push(format!("platform profile {}", profile.unwrap_or("unreadable")));
-    format!("amdgpu {card} over {} samples a second apart: {}", samples.len(), parts.join(", "))
+    parts.push(format!(
+        "performance level {}",
+        level.unwrap_or("unreadable")
+    ));
+    parts.push(format!(
+        "platform profile {}",
+        profile.unwrap_or("unreadable")
+    ));
+    format!(
+        "amdgpu {card} over {} samples a second apart: {}",
+        samples.len(),
+        parts.join(", ")
+    )
 }
 
 struct Shared {
@@ -150,31 +188,70 @@ impl Sampler {
     /// `pci` identifies a non-AMD GPU so hybrid setups do not wake an idle AMD card.
     pub fn start_for_device(pci: Option<(u32, u32)>) -> Option<Self> {
         let (card, device) = select_amd_card(Path::new(DRM), pci)?;
-        let shared = Arc::new(Shared { samples: Mutex::new(Vec::new()), stop: AtomicBool::new(false) });
+        let shared = Arc::new(Shared {
+            samples: Mutex::new(Vec::new()),
+            stop: AtomicBool::new(false),
+        });
         let (thread_shared, thread_device) = (shared.clone(), device.clone());
         let thread = std::thread::Builder::new()
             .name("gpu-clocks".into())
-            .spawn(move || loop {
-                std::thread::park_timeout(PERIOD);
-                if thread_shared.stop.load(Ordering::Acquire) { break; }
-                let reading = sample(&thread_device);
-                let mut samples = thread_shared.samples.lock().unwrap_or_else(|e| e.into_inner());
-                if samples.len() < MAX_SAMPLES { samples.push(reading); }
+            .spawn(move || {
+                loop {
+                    std::thread::park_timeout(PERIOD);
+                    if thread_shared.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let reading = sample(&thread_device);
+                    let mut samples = thread_shared
+                        .samples
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if samples.len() < MAX_SAMPLES {
+                        samples.push(reading);
+                    }
+                }
             })
             .ok()?;
-        Some(Self { card, device, shared, thread: Some(thread) })
+        Some(Self {
+            card,
+            device,
+            shared,
+            thread: Some(thread),
+        })
     }
 
     /// The line for the log, None before the first sample.
     pub fn summary(&self) -> Option<String> {
-        let samples = self.shared.samples.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if samples.is_empty() { return None; }
-        let read = |path: PathBuf| std::fs::read_to_string(path).ok().map(|text| text.trim().to_owned());
-        let shader_max = read(self.device.join("pp_dpm_sclk")).as_deref().and_then(max_mhz);
-        let memory_max = read(self.device.join("pp_dpm_mclk")).as_deref().and_then(max_mhz);
+        let samples = self
+            .shared
+            .samples
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if samples.is_empty() {
+            return None;
+        }
+        let read = |path: PathBuf| {
+            std::fs::read_to_string(path)
+                .ok()
+                .map(|text| text.trim().to_owned())
+        };
+        let shader_max = read(self.device.join("pp_dpm_sclk"))
+            .as_deref()
+            .and_then(max_mhz);
+        let memory_max = read(self.device.join("pp_dpm_mclk"))
+            .as_deref()
+            .and_then(max_mhz);
         let level = read(self.device.join("power_dpm_force_performance_level"));
         let profile = read(PathBuf::from(PLATFORM_PROFILE));
-        Some(summary(&self.card, &samples, shader_max, memory_max, level.as_deref(), profile.as_deref()))
+        Some(summary(
+            &self.card,
+            &samples,
+            shader_max,
+            memory_max,
+            level.as_deref(),
+            profile.as_deref(),
+        ))
     }
 }
 
@@ -201,7 +278,11 @@ mod tests {
         let with_sleep = "S: 19Mhz *\n0: 800MHz\n1: 2800MHz\n";
         assert_eq!(current_mhz(with_sleep), Some(19));
         assert_eq!(max_mhz(with_sleep), Some(2800));
-        assert_eq!(current_mhz("0: 400Mhz\n1: 2700Mhz\n"), None, "no level marked");
+        assert_eq!(
+            current_mhz("0: 400Mhz\n1: 2700Mhz\n"),
+            None,
+            "no level marked"
+        );
         assert_eq!(current_mhz(""), None);
         assert_eq!(max_mhz("garbage"), None);
     }
@@ -209,18 +290,39 @@ mod tests {
     #[test]
     fn the_summary_gives_the_median_and_lowest_clock_against_the_fastest_level() {
         let samples = [
-            Sample { shader_mhz: Some(800), memory_mhz: Some(2800), busy_percent: Some(99) },
-            Sample { shader_mhz: Some(1000), memory_mhz: Some(2800), busy_percent: Some(98) },
-            Sample { shader_mhz: Some(900), memory_mhz: None, busy_percent: Some(100) },
+            Sample {
+                shader_mhz: Some(800),
+                memory_mhz: Some(2800),
+                busy_percent: Some(99),
+            },
+            Sample {
+                shader_mhz: Some(1000),
+                memory_mhz: Some(2800),
+                busy_percent: Some(98),
+            },
+            Sample {
+                shader_mhz: Some(900),
+                memory_mhz: None,
+                busy_percent: Some(100),
+            },
         ];
         assert_eq!(
-            summary("card1", &samples, Some(2700), Some(2800), Some("auto"), Some("low-power")),
+            summary(
+                "card1",
+                &samples,
+                Some(2700),
+                Some(2800),
+                Some("auto"),
+                Some("low-power")
+            ),
             "amdgpu card1 over 3 samples a second apart: shader clock p50 900 MHz (lowest 800) of 2700, \
              memory clock p50 2800 MHz (lowest 2800) of 2800, busy p50 99 %, performance level auto, platform profile low-power"
         );
         let unread = [Sample::default()];
-        assert_eq!(summary("card0", &unread, None, None, None, None),
-            "amdgpu card0 over 1 samples a second apart: performance level unreadable, platform profile unreadable");
+        assert_eq!(
+            summary("card0", &unread, None, None, None, None),
+            "amdgpu card0 over 1 samples a second apart: performance level unreadable, platform profile unreadable"
+        );
     }
 
     #[test]
@@ -236,9 +338,19 @@ mod tests {
         };
         mk("card0", "0x1002", "0x744c");
         mk("card1", "0x1002", "0x15bf");
-        assert_eq!(select_amd_card(&root, Some((0x10de, 0x2684))), None, "NVIDIA renderer must not wake AMD card");
-        assert_eq!(select_amd_card(&root, Some((0x1002, 0x15bf))).map(|(c, _)| c), Some("card1".into()));
-        assert_eq!(select_amd_card(&root, None).map(|(c, _)| c), Some("card0".into()));
+        assert_eq!(
+            select_amd_card(&root, Some((0x10de, 0x2684))),
+            None,
+            "NVIDIA renderer must not wake AMD card"
+        );
+        assert_eq!(
+            select_amd_card(&root, Some((0x1002, 0x15bf))).map(|(c, _)| c),
+            Some("card1".into())
+        );
+        assert_eq!(
+            select_amd_card(&root, None).map(|(c, _)| c),
+            Some("card0".into())
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -261,8 +373,21 @@ mod tests {
         card("card2", AMD_VENDOR, false);
         card("renderD128", AMD_VENDOR, true);
         let cards = amd_cards(&root);
-        assert_eq!(cards.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["card1"]);
-        assert_eq!(sample(&cards[0].1), Sample { shader_mhz: Some(2700), memory_mhz: None, busy_percent: Some(42) });
+        assert_eq!(
+            cards
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>(),
+            ["card1"]
+        );
+        assert_eq!(
+            sample(&cards[0].1),
+            Sample {
+                shader_mhz: Some(2700),
+                memory_mhz: None,
+                busy_percent: Some(42)
+            }
+        );
         assert!(amd_cards(&root.join("missing")).is_empty());
         std::fs::remove_dir_all(&root).unwrap();
     }

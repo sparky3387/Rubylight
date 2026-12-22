@@ -33,11 +33,13 @@ pub(crate) mod slices;
 mod video;
 use audio_sink::{AudioPace, AudioSink, GameStreamAudio, WebRtcAudio};
 use butterpollo_media_policy::audio_passthrough::Codec;
+pub(crate) use config::console_sdl_gamepad;
 #[cfg(test)]
 use config::{apply_overrides, sets_peak};
 pub use config::{
-    cap_stream_resolution, device_config, effective_config, effective_hdr_calibration, launch_app,
-    launch_hdr_calibration, launched_through_steam, plays_host_audio, report_stream_resolution_cap,
+    cap_stream_resolution, device_config, effective_config, effective_hdr_calibration,
+    fec_percentage, launch_app, launch_hdr_calibration, launched_through_steam, plays_host_audio,
+    report_stream_resolution_cap,
 };
 #[cfg(test)]
 use control::{
@@ -135,18 +137,46 @@ fn reopen_on(
 /// a frozen picture there. A backend that fell back for a while, as an
 /// unavailable Rubylight display push does to Windows Graphics Capture, is
 /// therefore tried again on the next reopen.
-fn reopen_backend(kind: &str, switched_to_duplication: bool) -> &str {
-    if switched_to_duplication { "ddx" } else { kind }
+/// Keeps `"wgc"` when AMD Direct Capture already rejected the surface format on
+/// `candidate_output` (matched against the actual active output where rejection occurred,
+/// even when that differs from the requested display during primary-display fallback).
+fn apply_amd_rejection<'a>(
+    backend: &'a str,
+    kind: &str,
+    amd_rejected_output: Option<&str>,
+    candidate_output: &str,
+) -> &'a str {
+    if kind == "amd"
+        && backend == "amd"
+        && amd_rejected_output.is_some_and(|r| candidate_output.eq_ignore_ascii_case(r))
+    {
+        "wgc"
+    } else {
+        backend
+    }
+}
+
+fn reopen_backend(kind: &str, switched_to_duplication: bool, amd_fallback_to_wgc: bool) -> &str {
+    if switched_to_duplication {
+        "ddx"
+    } else if amd_fallback_to_wgc && kind == "amd" {
+        "wgc"
+    } else {
+        kind
+    }
 }
 fn reopen_backend_for_output<'a>(
     kind: &'a str,
     switched_to_duplication: bool,
+    amd_fallback_to_wgc: bool,
     target_output: &str,
     previous_output: &str,
 ) -> &'a str {
+    let same_output = target_output == previous_output;
     reopen_backend(
         kind,
-        switched_to_duplication && target_output == previous_output,
+        switched_to_duplication && same_output,
+        amd_fallback_to_wgc && same_output,
     )
 }
 /// Whether a capture on Desktop Duplication reopens on Windows Graphics
@@ -448,7 +478,7 @@ fn take_media_ping(
         early = active_session.is_none(),
         "stream peer"
     );
-    active_session.and_then(|s| (!is_audio && s.take_new_path()).then_some(s))
+    active_session.and_then(|s| (!is_audio && s.take_new_path(peer)).then_some(s))
 }
 pub struct Media {
     video: Arc<ReplySocket>,
@@ -472,8 +502,9 @@ pub struct Media {
     /// Roaming seqs of the launches, kept across control worker restarts so no launch key
     /// repeats a nonce.
     roam_seqs: butterpollo_session::roaming::SeqMemory,
-    /// Control-stream AES-GCM send sequence & receive replay window per launch id and key,
-    /// kept across control worker restarts so no launch repeats a nonce or resets replay state.
+    /// Control-stream AES-GCM send sequence, receive replay window, and direct-UDP input
+    /// replay window per launch id and key, kept across ENet disconnects and control worker
+    /// restarts so no launch repeats a nonce or resets replay state.
     pub(crate) control_seqs: ControlSeqMemory,
 }
 
@@ -510,16 +541,20 @@ pub(crate) struct ControlSeqState {
 
 type ControlSeqMap = HashMap<(String, [u8; 16]), Arc<Mutex<ControlSeqState>>>;
 
-/// Control encryption sequences and replay windows per `(launch.id, launch.key)`, kept across
-/// control worker restarts so a live launch never repeats an AES-GCM nonce or clears its replay
-/// window while distinct launches starting with an identical key begin cleanly.
+/// Control encryption sequences, ENet control replay windows, and direct-UDP input replay
+/// windows per `(launch.id, launch.key)`, kept across ENet disconnects and control worker
+/// restarts so a live launch never repeats an AES-GCM nonce or clears its replay windows
+/// while distinct launches starting with an identical key begin cleanly.
 #[derive(Clone, Default)]
-pub(crate) struct ControlSeqMemory(Arc<Mutex<ControlSeqMap>>);
+pub(crate) struct ControlSeqMemory {
+    control: Arc<Mutex<ControlSeqMap>>,
+    direct_input: butterpollo_session::direct_input::DirectInputReplayMemory,
+}
 
 impl ControlSeqMemory {
     pub(crate) fn for_launch(&self, id: &str, key: [u8; 16]) -> Arc<Mutex<ControlSeqState>> {
         Arc::clone(
-            self.0
+            self.control
                 .lock()
                 .unwrap()
                 .entry((id.to_owned(), key))
@@ -527,31 +562,54 @@ impl ControlSeqMemory {
         )
     }
 
+    pub(crate) fn direct_input(
+        &self,
+    ) -> &butterpollo_session::direct_input::DirectInputReplayMemory {
+        &self.direct_input
+    }
+
     pub(crate) fn retain_launches<'a>(
         &self,
         live: impl IntoIterator<Item = (&'a str, &'a [u8; 16])>,
     ) {
         let keys: Vec<(&str, [u8; 16])> = live.into_iter().map(|(id, key)| (id, *key)).collect();
-        self.0
+        self.control
             .lock()
             .unwrap()
             .retain(|(id, key), _| keys.iter().any(|(k_id, k_key)| k_id == id && k_key == key));
+        self.direct_input
+            .retain_launches(keys.iter().map(|(id, key)| (*id, key)));
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.0.lock().unwrap().is_empty()
+        self.control.lock().unwrap().is_empty() && self.direct_input.is_empty()
     }
 }
 /// The first video ping from the path a client roamed to: the client needs a keyframe,
 /// and what the link-rate controller learned about the old path no longer holds.
+/// The FEC share is re-evaluated too (before the link-rate rebuild reads it):
+/// the wired-LAN default was taken from a link hint that described the path
+/// just left, so it lapses back to the configured share on the new path.
 fn restart_on_new_path(s: &Session, c: &Config) {
     s.new_network_path();
-    let remote_unknown = !crate::network::local_network(s.client_ip()) && s.client_link_mbps() == 0;
+    let scope = crate::video_send::link_watch::RouteScope::of(s.client_ip());
+    let remote_unknown = scope.is_wan() && s.client_link_mbps() == 0;
     s.set_remote_unknown_link(remote_unknown);
-    let wireless = s.config.client_wireless || remote_unknown;
+    let wireless = s.client_wireless() || remote_unknown || scope.tunnelled();
     s.configure_automatic_pacing(c.adaptive_packet_pacing(s.config.codec, wireless));
     s.configure_adaptive_pacing_on_loss(c.adaptive_pacing_after_loss(s.config.codec, wireless));
     s.configure_keyframe_loss(c.keyframe_loss_pacing(s.config.codec, wireless));
+    // Re-running the start-of-stream FEC configuration on the new path: the
+    // link hint is gone after a roam (`client_link_mbps` is 0), so the
+    // wired-LAN default no longer applies and ordinary frames return to the
+    // configured share, while an explicit `fec_percentage` or a client's own
+    // `rlFecPercentage` comes out unchanged. Host-adaptive FEC is re-based on
+    // the restored share, exactly as at stream start.
+    if let Err(error) = configure_video_fec(s, c) {
+        tracing::warn!(client = %s.launch.client.name, error = %format!("{error:#}"), "video fec re-evaluation after roam failed; keeping the previous share");
+    } else {
+        s.configure_host_adaptive_fec(c.link_rate_adaptation());
+    }
     s.request_host_keyframe();
     let mut stream = s.config.clone();
     s.requested_mode()
@@ -573,23 +631,93 @@ pub(in crate::stream) fn restart_roamed_session(h: &Shared, s: &Session) {
     });
     restart_on_new_path(s, &config);
 }
+/// Whether the link-aware FEC default applies to a stream: a measured wired
+/// hint from the client and a direct, physical Ethernet route on the host,
+/// on a conventional codec, with no explicit `fec_percentage` at any layer;
+/// an unmeasured client is unknown, not wired.
+pub(crate) fn wired_lan_fec_default(
+    codec: u8,
+    client_link_mbps: u32,
+    client_wireless: bool,
+    fec_explicit: bool,
+    peer: std::net::IpAddr,
+    direct_ethernet: impl FnOnce(std::net::SocketAddr) -> bool,
+) -> bool {
+    // A client link hint describes its own adapter, even across a WAN. Rule
+    // out tunnel peers and public addresses before asking Windows about the
+    // route. Unknown or routed paths keep full protection.
+    let peer = peer.to_canonical();
+    let local = match peer {
+        std::net::IpAddr::V4(ip) => ip.is_private() || ip.is_link_local(),
+        std::net::IpAddr::V6(ip) => ip.is_unique_local() || ip.is_unicast_link_local(),
+    };
+    codec != 3
+        && client_link_mbps > 0
+        && !client_wireless
+        && !fec_explicit
+        && local
+        && direct_ethernet(std::net::SocketAddr::new(peer, 0))
+}
 /// The stream's video FEC at its start: the configured percentage, for every
 /// frame (`fec_percentage`, PyroWave included unless it keeps a share of its
 /// own), unless the client chose its own with `rlFecPercentage`.
+///
+/// Link-aware default: with no explicit `fec_percentage` at any layer, a
+/// direct Ethernet stream whose client reported a measured wired link (`client_link_mbps()
+/// > 0`, not its wireless route) sends half the default share on ordinary
+/// frames (10 % at the default 20 %), while recovery frames keep flooring
+/// at the configured percentage. An unmeasured client — stock Moonlight
+/// sends neither a wireless flag nor a link hint, and a tunnel address can
+/// look local — is unknown, not wired, and keeps the configured share, as
+/// do wireless, PyroWave and explicitly configured streams; a client's own
+/// `rlFecPercentage` is untouched either way.
 fn configure_video_fec(s: &Session, c: &Config) -> Result<()> {
-    let requested_fec = c.integer("fec_percentage", 20);
-    if requested_fec != requested_fec.clamp(0, 100) {
-        s.launch.warnings.set("network_fec_config", format!("FEC percentage {requested_fec} is outside 0-100; using {}%. Correct fec_percentage in Video settings.", requested_fec.clamp(0, 100)));
+    configure_video_fec_on_route(s, c, |addr| {
+        butterpollo_win_io::net::routed_same_link(addr)
+            && butterpollo_win_io::net::routed_link_bps(addr) > 0
+    })
+}
+fn configure_video_fec_on_route(
+    s: &Session,
+    c: &Config,
+    direct_ethernet: impl FnOnce(std::net::SocketAddr) -> bool,
+) -> Result<()> {
+    let requested_fec = config::fec_percentage(c);
+    // A conventional codec's FEC stops at 80, the share the bitrate budget
+    // reserves (`stream_policy`): a hand-edited `fec_percentage` above it
+    // streams at 80, said here as there. PyroWave keeps its own share (255).
+    if s.config.codec != 3 && requested_fec != requested_fec.clamp(0, 80) {
+        s.launch.warnings.set("network_fec_config", format!("FEC percentage {requested_fec} is outside 0-80; using {}%. Correct fec_percentage in Video settings.", requested_fec.clamp(0, 80)));
     }
     let fec_ceiling = if s.config.codec == 3 {
         c.pyrowave_fec_percentage().clamp(0, 255) as usize
     } else {
-        requested_fec.clamp(0, 100) as usize
+        requested_fec.clamp(0, 80) as usize
     };
     // A client's `rlFecPercentage` was checked at /launch.
     let choice = butterpollo_media_policy::extensions::fec_choice(&s.launch.options)?;
     let maximum = butterpollo_config::config::FEC_MAX_PERCENTAGE;
-    let start = s.configure_fec_choice(choice, fec_ceiling, maximum);
+    let wired_lan_default = wired_lan_fec_default(
+        s.config.codec,
+        s.client_link_mbps(),
+        s.client_wireless(),
+        config::setting_explicit(c, "fec_percentage")
+            || matches!(
+                choice,
+                butterpollo_media_policy::extensions::FecChoice::Fixed(_)
+            ),
+        s.client_ip(),
+        direct_ethernet,
+    );
+    let start = s.configure_fec_choice_link_aware(choice, fec_ceiling, maximum, wired_lan_default);
+    if wired_lan_default {
+        tracing::info!(
+            client = %s.launch.client.name,
+            percent = start,
+            recovery_percent = fec_ceiling,
+            "wired lan fec default: measured wired client link, no explicit fec_percentage, ordinary frames below the configured share, recovery frames keep it"
+        );
+    }
     if choice != butterpollo_media_policy::extensions::FecChoice::Host {
         tracing::info!(
             client = %s.launch.client.name,
@@ -603,8 +731,21 @@ fn configure_video_fec(s: &Session, c: &Config) -> Result<()> {
     Ok(())
 }
 /// Packet-level congestion control from the client's arrival feedback: `(enabled, shadow)`.
-/// `congestion_control` turns it on; `BUTTERPOLLO_CONGESTION_SHADOW=1` runs it measure-only
-/// for the A/B (`rust/release/congestion_ab.py`): it logs what it would do, applies nothing.
+/// `enabled` offers 0x5547 and arms the controller, which applies nothing until
+/// a valid report actually arrives (the send ledger stays off until then, and
+/// stock Moonlight, which never sends 0x5547, is unaffected):
+///
+/// - Adaptive bitrate `delay` (explicit): on.
+/// - Adaptive bitrate unset at every layer (the default `on`): NOT armed.
+///   Congestion control stays off by default until the A/B recorded in
+///   `docs/status.md` runs on the Retroid and the 780M laptop over Wi-Fi; an
+///   earlier default-arming was reverted on that decision rule.
+/// - Adaptive bitrate explicitly `on`: left exactly as chosen (link-rate
+///   adaptation only, no 0x5547 offer).
+/// - Adaptive bitrate `off`: never offered, never armed.
+///
+/// `BUTTERPOLLO_CONGESTION_SHADOW=1` runs it measure-only for the A/B
+/// (`rust/release/congestion_ab.py`): it logs what it would do, applies nothing.
 pub(crate) fn congestion_mode(c: &Config) -> (bool, bool) {
     let shadow = std::env::var("BUTTERPOLLO_CONGESTION_SHADOW").is_ok_and(|v| v == "1");
     (c.congestion_control() || shadow, shadow)
@@ -623,12 +764,7 @@ fn rebuild_congestion(
 /// (`rtsp::max_bitrate_kbps_for`: 2 Gbps for hardware codecs, 8 Gbps for PyroWave);
 /// AMF and NVENC clamp further to the GPU driver's own ceiling.
 fn max_bitrate_kbps(s: &Session, c: &Config) -> u32 {
-    c.integer("max_bitrate", 0).clamp(
-        0,
-        i64::from(butterpollo_media_policy::rtsp::max_bitrate_kbps_for(
-            s.config.codec,
-        )),
-    ) as u32
+    config::max_bitrate_kbps(s.config.codec, c)
 }
 /// The local address a client's datagrams arrived on, for logs.
 fn describe_local(local: Option<IpAddr>) -> String {
@@ -643,6 +779,30 @@ fn describe_local(local: Option<IpAddr>) -> String {
 /// packet size before a stream starts.
 pub(crate) fn video_refuses_fragmentation() -> bool {
     false
+}
+
+/// Whether a control-worker error is its socket bind failing (address in use
+/// or not available): the port is taken by something that is going nowhere,
+/// so restarting at once only writes the same error line again and again.
+fn control_bind_failed(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::raw_os_error)
+            .is_some_and(|code| matches!(code, 48 | 49 | 98 | 99 | 10048 | 10049))
+    })
+}
+
+/// How long the control worker waits before restarting after `consecutive`
+/// bind failures: exponential from one second, capped at a minute, so a
+/// taken port costs one log line and then patience instead of ~86k lines a
+/// day. A transient drop keeps the fast one-second restart it always had.
+fn control_restart_delay(bind_failed: bool, consecutive: u32) -> Duration {
+    if !bind_failed {
+        return Duration::from_secs(1);
+    }
+    let shift = consecutive.saturating_sub(1).min(6);
+    Duration::from_secs(1u64 << shift).min(Duration::from_secs(60))
 }
 
 impl Media {
@@ -749,6 +909,7 @@ impl Media {
                         audio.as_raw_socket(),
                         ping_wake_receiver.as_raw_socket(),
                     ];
+                    let mut ping_throttle = crate::network::Throttle::new();
                     while !ping_host.stop.load(Ordering::Acquire)
                         && !ping_stop.load(Ordering::Acquire)
                         && ping_media.strong_count() > 0
@@ -781,6 +942,10 @@ impl Media {
                             loop {
                                 match socket.receive(&mut b) {
                                     Ok((n, peer, local)) => {
+                                        if rubylight_protocol::wifi_keepawake::is_datagram(&b[..n])
+                                        {
+                                            continue;
+                                        }
                                         let roamed = take_media_ping(
                                             &ping_host,
                                             &m,
@@ -794,9 +959,15 @@ impl Media {
                                             restart_roamed_session(&ping_host, &s);
                                         }
                                     }
-                                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                                    // Datagrams the network stack itself drops
+                                    // (oversized, reset by the peer, no route)
+                                    // lose only that ping: keep serving the
+                                    // shared thread silently.
+                                    Err(e) if butterpollo_win_io::net::datagram_lost(&e) => break,
                                     Err(e) => {
-                                        tracing::warn!(error = %e, "media ping receive failed");
+                                        if let Some(skipped) = ping_throttle.allow() {
+                                            tracing::warn!(error = %e, skipped, "media ping receive failed");
+                                        }
                                         thread::sleep(Duration::from_millis(10));
                                         break;
                                     }
@@ -813,7 +984,12 @@ impl Media {
             .spawn(move || {
                 // Input and control for every session pass through this
                 // worker: restart it rather than leave later sessions without.
+                // A bind that keeps failing backs off exponentially and logs
+                // once; a transient drop restarts at once as before.
+                let mut bind_failures = 0u32;
+                let mut bind_logged = false;
                 while !h.stop.load(Ordering::Acquire) && control_media.strong_count() > 0 {
+                    let started = Instant::now();
                     match Media::run_control(
                         &control_media,
                         h.clone(),
@@ -824,8 +1000,35 @@ impl Media {
                     ) {
                         Ok(()) => break,
                         Err(e) => {
-                            tracing::error!(error = %format!("{e:#}"), "control worker stopped; restarting");
-                            thread::sleep(Duration::from_secs(1));
+                            // A worker that ran a while before failing was
+                            // healthy: its next failure starts the count fresh.
+                            if started.elapsed() >= Duration::from_secs(10) {
+                                bind_failures = 0;
+                                bind_logged = false;
+                            }
+                            let bind = control_bind_failed(&e);
+                            if bind {
+                                bind_failures = bind_failures.saturating_add(1);
+                            }
+                            let delay = control_restart_delay(bind, bind_failures);
+                            if bind && bind_logged {
+                                tracing::debug!(failures = bind_failures, delay_secs = delay.as_secs(), "control worker bind still failing; backing off");
+                            } else {
+                                tracing::error!(error = %format!("{e:#}"), restart_secs = delay.as_secs(), "control worker stopped; restarting");
+                                bind_logged = bind;
+                            }
+                            // Sleep in slices so shutdown and a dropped
+                            // `Media` are not held up by a long backoff.
+                            let deadline = Instant::now() + delay;
+                            while Instant::now() < deadline
+                                && !h.stop.load(Ordering::Acquire)
+                                && control_media.strong_count() > 0
+                            {
+                                thread::sleep(
+                                    Duration::from_millis(100)
+                                        .min(deadline.saturating_duration_since(Instant::now())),
+                                );
+                            }
                         }
                     }
                 }
@@ -862,7 +1065,13 @@ impl Media {
             && !prepared.is_game_window()
             && !butterpollo_session::background::enabled(c))
         .then(|| {
-            if s.launch.guest().is_some() {
+            // Virtual displays are keyed by their lease identity so streams sharing one
+            // virtual display (shared mode, Stream here too on a running game, or guests)
+            // share one capture worker and direct driver frame push instead of colliding on
+            // the exclusive frame ring, while independent per-client displays stay isolated.
+            if let Some(identity) = prepared.display_identity() {
+                identity.to_owned()
+            } else if s.launch.guest().is_some() {
                 h.current_app
                     .lock()
                     .unwrap()
@@ -874,6 +1083,27 @@ impl Media {
             } else {
                 s.launch.client.uuid.clone()
             }
+        })
+    }
+    /// Whether session `s` owns monitor-switching authority for its bound switch scope.
+    /// Non-joined streams (standalone, per-client Desktop, shared virtual displays) and a
+    /// returning owner reattaching to the live display of its own running app keep authority;
+    /// guests and non-owner joined streams follow the scope's override without steering it.
+    pub(super) fn is_monitor_switch_owner(
+        h: &Shared,
+        s: &Session,
+        prepared: &crate::display_session::Ready,
+    ) -> bool {
+        if s.launch.guest().is_some() {
+            return false;
+        }
+        if !prepared.is_joined() {
+            return true;
+        }
+        h.current_app.lock().unwrap().as_ref().is_some_and(|app| {
+            !app.background
+                && !app.owner.is_empty()
+                && butterpollo_session::state::device_uuid(&app.owner) == s.launch.client.uuid
         })
     }
     fn open_session_capture<'a>(
@@ -921,7 +1151,36 @@ impl Media {
                 .ok()
                 .map(|mode| mode.dmDisplayFrequency);
         let requested_capture = prepared.capture();
-        tracing::info!(width=stream.width,height=stream.height,display_width=stream.display_size().0,display_height=stream.display_size().1,capped=stream.capped(),fps=f64::from(stream.fps_millihz())/1000.,requested_fps=stream.fps,bitrate_kbps=s.bitrate.load(Ordering::Relaxed),configured_bitrate_kbps=stream.configured_bitrate_kbps,codec=stream.codec,hdr=stream.hdr,ten_bit=stream.ten_bit(),full_range=stream.full_range(),color_matrix=stream.color_matrix(),vrr=stream.vrr_low_latency,packet_size=stream.packet_size,pyrowave_records=stream.pyrowave_records,pyrowave_row_order=stream.pyrowave_row_order,requested_capture=%requested_capture,requested_encoder=c.get("encoder","auto"),encoder=encoder.as_ref().unwrap().backend(),adapter=%first.gpu.display.adapter,source_width=first.width,source_height=first.height,source_refresh_hz,source_pixel=?first.pixel,"stream configured");
+        let requested_encoder = config::encoder_setting(c);
+        tracing::info!(
+            width = stream.width,
+            height = stream.height,
+            display_width = stream.display_size().0,
+            display_height = stream.display_size().1,
+            capped = stream.capped(),
+            fps = f64::from(stream.fps_millihz()) / 1000.,
+            requested_fps = stream.fps,
+            bitrate_kbps = s.bitrate.load(Ordering::Relaxed),
+            configured_bitrate_kbps = stream.configured_bitrate_kbps,
+            codec = stream.codec,
+            hdr = stream.hdr,
+            ten_bit = stream.ten_bit(),
+            full_range = stream.full_range(),
+            color_matrix = stream.color_matrix(),
+            vrr = stream.vrr_low_latency,
+            packet_size = stream.packet_size,
+            pyrowave_records = stream.pyrowave_records,
+            pyrowave_row_order = stream.pyrowave_row_order,
+            requested_capture = %requested_capture,
+            requested_encoder,
+            encoder = encoder.as_ref().unwrap().backend(),
+            adapter = %first.gpu.display.adapter,
+            source_width = first.width,
+            source_height = first.height,
+            source_refresh_hz,
+            source_pixel = ?first.pixel,
+            "stream configured"
+        );
         if stream.chroma_packing != 0 {
             let (coded_width, coded_height) = stream.coded_size();
             tracing::info!(
@@ -971,35 +1230,3 @@ impl Media {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod roam_pacing_tests {
-    use super::*;
-    use crate::state::test_support::Fixture;
-
-    #[test]
-    fn restart_on_new_path_reconfigures_pacing_for_lan_and_wan_roaming() {
-        let f = Fixture::new();
-        let config = Config::default();
-        let client = f.client(u32::MAX);
-        let s = f.session(client, Role::Stream);
-
-        // Start on LAN (wired stock client): automatic pacing off, keyframe-loss pacing on.
-        s.roamed("192.168.1.50".parse().unwrap(), Instant::now());
-        restart_on_new_path(&s, &config);
-        assert!(!s.automatic_pacing_enabled());
-        assert!(s.keyframe_loss.lock().unwrap().enabled());
-
-        // Roam to WAN (unknown link): automatic pacing on, keyframe-loss pacing off.
-        s.roamed("203.0.113.10".parse().unwrap(), Instant::now());
-        restart_on_new_path(&s, &config);
-        assert!(s.automatic_pacing_enabled());
-        assert!(!s.keyframe_loss.lock().unwrap().enabled());
-
-        // Roam back to LAN: automatic pacing turns back off and keyframe-loss pacing restores.
-        s.roamed("192.168.1.50".parse().unwrap(), Instant::now());
-        restart_on_new_path(&s, &config);
-        assert!(!s.automatic_pacing_enabled());
-        assert!(s.keyframe_loss.lock().unwrap().enabled());
-    }
-}

@@ -10,7 +10,7 @@
 use super::Adapter;
 use crate::state::Client;
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// How often a relay enrolls again to fetch the devices of now.
 pub const REFRESH_SECONDS: u32 = 300;
@@ -162,6 +162,54 @@ pub fn lan_address(peer: IpAddr, adapters: &[Adapter]) -> Option<Ipv4Addr> {
         .map(|(own, _)| *own)
 }
 
+/// Whether `own` is a LAN IPv6 address on the site or link `peer` reached this PC from:
+/// for a link-local peer any link-local address of the adapter is on its link, for a
+/// unique-local peer the first 48 bits (the site prefix) must match.
+fn v6_on_same_site(peer: Ipv6Addr, own: Ipv6Addr) -> bool {
+    if peer.is_unicast_link_local() {
+        own.is_unicast_link_local()
+    } else {
+        own.is_unique_local() && peer.segments()[..3] == own.segments()[..3]
+    }
+}
+
+/// The PC's own address to hand an enrolling relay, as an [`IpAddr`] of the peer's family
+/// (or of a physical adapter carrying the peer): an IPv4 peer gets the IPv4 result of
+/// [`lan_address`]; a unique-local or link-local IPv6 peer on one of this PC's physical,
+/// connected adapters gets that adapter's private IPv4 address when it has one (so the
+/// relay keeps its broadcast path), else the adapter's LAN IPv6 address on the peer's
+/// site. A relay must be there: its magic packets reach the PC only on its own network.
+pub fn lan_assignment_address(peer: IpAddr, adapters: &[Adapter]) -> Option<IpAddr> {
+    if let Some(ip) = lan_address(peer, adapters) {
+        return Some(IpAddr::V4(ip));
+    }
+    let peer = match peer.to_canonical() {
+        IpAddr::V6(ip) if ip.is_unique_local() || ip.is_unicast_link_local() => ip,
+        _ => return None,
+    };
+    let adapter = adapters
+        .iter()
+        .filter(|adapter| adapter.physical() && adapter.connected)
+        .find(|adapter| {
+            adapter
+                .addresses
+                .iter()
+                .any(|own| matches!(own.to_canonical(), IpAddr::V6(v) if v6_on_same_site(peer, v)))
+        })?;
+    if let Some((own, _prefix)) = adapter.ipv4.iter().find(|(own, prefix)| {
+        (8..=30).contains(prefix) && (own.is_private() || own.is_link_local())
+    }) {
+        return Some(IpAddr::V4(*own));
+    }
+    adapter
+        .addresses
+        .iter()
+        .find_map(|own| match own.to_canonical() {
+            IpAddr::V6(v) if v6_on_same_site(peer, v) => Some(IpAddr::V6(v)),
+            _ => None,
+        })
+}
+
 /// The PC's wake MACs (`AA:BB:CC:DD:EE:FF`) and subnet broadcasts, from its physical adapters,
 /// connected ones first, each list bounded.
 pub fn wake_targets(adapters: &[Adapter]) -> (Vec<String>, Vec<String>) {
@@ -243,6 +291,41 @@ mod tests {
         let adapters = [virtual_adapter, unplugged];
         assert_eq!(lan_address("10.0.0.9".parse().unwrap(), &adapters), None);
         assert_eq!(lan_address("172.16.4.4".parse().unwrap(), &adapters), None);
+    }
+
+    #[test]
+    fn a_v6_peer_on_a_physical_adapters_site_may_enroll() {
+        // A physical adapter with only a unique-local address: a peer on the same /48
+        // site gets that address; another site, a public address and loopback do not.
+        let mut v6_only = adapter([192, 168, 1, 30], 24, true);
+        v6_only.ipv4 = Vec::new();
+        v6_only.addresses = vec!["fd00:1234:5678::30".parse().unwrap()];
+        let here =
+            |ip: &str| lan_assignment_address(ip.parse().unwrap(), std::slice::from_ref(&v6_only));
+        assert_eq!(
+            here("fd00:1234:5678::99"),
+            Some("fd00:1234:5678::30".parse().unwrap())
+        );
+        assert_eq!(here("fd00:9999::9"), None);
+        assert_eq!(here("2606:4700:4700::1111"), None);
+        assert_eq!(here("::1"), None);
+        // The IPv4 path is unchanged and still preferred for an IPv4-mapped peer.
+        let v4_adapter = adapter([192, 168, 1, 30], 24, true);
+        assert_eq!(
+            lan_assignment_address(
+                "::ffff:192.168.1.10".parse().unwrap(),
+                std::slice::from_ref(&v4_adapter)
+            ),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 30)))
+        );
+        // A link-local peer on an adapter that also has IPv4 gets the IPv4 address, so
+        // the relay keeps sending directed broadcasts.
+        let mut link_local = v4_adapter;
+        link_local.addresses.push("fe80::30".parse().unwrap());
+        assert_eq!(
+            lan_assignment_address("fe80::99".parse().unwrap(), &[link_local]),
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 30)))
+        );
     }
 
     #[test]

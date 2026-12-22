@@ -227,3 +227,67 @@ fn set_cursor_pos_recentering_oscillation_pins_after_confirmed_turns_and_re_gate
     assert!(c.cursor());
     assert_eq!(c.update(true, false, 0.9, after_pin + 80_000), 0.0);
 }
+
+#[test]
+fn scene_change_stats_matches_scene_change_across_inputs() {
+    let thumb = |width: usize, height: usize, f: fn(usize, usize) -> u8| Thumbnail {
+        width,
+        height,
+        luma: (0..height)
+            .flat_map(|y| (0..width).map(move |x| f(x, y)))
+            .collect(),
+        at_us: 0,
+    };
+    let dark_grad = thumb(64, 40, |x, y| ((x * 3 + y * 5) % 90 + 10) as u8);
+    let bright_grad = thumb(64, 40, |x, y| {
+        (((x * 3 + y * 5) % 90 + 10) as u16 + 110).min(255) as u8
+    });
+    let flipped = thumb(64, 40, |x, y| {
+        if ((x / 4) ^ (y / 4)) & 1 == 0 {
+            220
+        } else {
+            20
+        }
+    });
+
+    let stats_dark = thumbnail_stats(&dark_grad).expect("dark_grad stats");
+    let stats_bright = thumbnail_stats(&bright_grad).expect("bright_grad stats");
+    let stats_flipped = thumbnail_stats(&flipped).expect("flipped stats");
+
+    assert_eq!(
+        scene_change(&dark_grad, &dark_grad),
+        scene_change_stats(&stats_dark, &stats_dark)
+    );
+    assert_eq!(
+        scene_change(&dark_grad, &bright_grad),
+        scene_change_stats(&stats_dark, &stats_bright)
+    );
+    assert_eq!(
+        scene_change(&dark_grad, &flipped),
+        scene_change_stats(&stats_dark, &stats_flipped)
+    );
+    assert!(scene_change_stats(&stats_dark, &stats_bright).is_some());
+    assert!(scene_change_stats(&stats_dark, &stats_flipped).is_some());
+}
+
+#[test]
+fn isolated_non_consecutive_pitch_noise_does_not_trigger_pitch_clamped() {
+    let mut c = Confidence::new(false);
+    assert_eq!(c.update(true, false, 0.9, 100_000), 1.0);
+
+    // One noisy pitch stall -> pitch_misses = 1 (not clamped yet).
+    c.on_check([10.0, 0.0], [10.0, 8.0], 200_000);
+    assert!(!c.pitch_clamped(200_000));
+
+    // Next chunk moves pitch in the right direction (axis_share ~ 0.36 < CONFIRMED, but NOT stalled):
+    // must reset pitch_misses to 0 so a later isolated noise spike cannot false-trigger PITCH_CLAMPED.
+    c.on_check([10.0, 3.0], [10.0, 8.0], 250_000);
+    assert!(!c.pitch_clamped(250_000));
+
+    // A second isolated pitch stall much later must still only be 1 miss, not 2.
+    c.on_check([10.0, 0.0], [10.0, 8.0], 500_000);
+    assert!(
+        !c.pitch_clamped(500_000),
+        "non-consecutive pitch noise must not accumulate into PITCH_CLAMPED"
+    );
+}

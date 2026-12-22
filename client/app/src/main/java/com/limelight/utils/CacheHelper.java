@@ -12,6 +12,10 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.io.Reader;
 
+/**
+ * File-path and bounded stream I/O helpers for reading, writing, and deleting cached app data
+ * and artwork files.
+ */
 public class CacheHelper {
     public static File openPath(boolean createPath, File root, String... path) {
         File f = root;

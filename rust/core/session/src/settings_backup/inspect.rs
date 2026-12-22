@@ -3,9 +3,9 @@
 //! never holds the full `MAX_ARCHIVE` payload in memory.
 
 use super::{
-    ALIASES, APPS, CONFIG, COVERS, CREDENTIALS_FILE, DEVICES, Entry, FORMAT, GAME_SETTINGS,
-    LEGACY_WAKE_RELAY_FILE, MANIFEST, MAX_ARCHIVE, MAX_ENTRY, MAX_FILES, Manifest, PAIRED, Summary,
-    VERSION, WAKE_RELAY_FILE, allowed, json_object, restore,
+    ALIASES, APPS, CONFIG, COVERS, CREDENTIALS_DIR, CREDENTIALS_FILE, DEVICES, Entry, FORMAT,
+    GAME_SETTINGS, LEGACY_WAKE_RELAY_FILE, MANIFEST, MAX_ARCHIVE, MAX_ENTRY, MAX_FILES, Manifest,
+    PAIRED, Summary, VERSION, WAKE_RELAY_FILE, allowed, json_object, restore,
 };
 use anyhow::{Context, Result, bail};
 use butterpollo_config::config::Config;
@@ -32,7 +32,9 @@ fn is_metadata_file(name: &str) -> bool {
             | crate::webhook::SECRETS_FILE
             | WAKE_RELAY_FILE
             | LEGACY_WAKE_RELAY_FILE
-    )
+    ) || name
+        .strip_prefix(CREDENTIALS_DIR)
+        .is_some_and(|r| r.starts_with('/'))
 }
 
 pub(super) fn validate_manifest_header(manifest: &Manifest) -> Result<()> {

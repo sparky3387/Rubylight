@@ -1,0 +1,12 @@
+// Native dialog in font-relative units. No SDK header dependency.
+// WS_POPUP | WS_CAPTION | WS_SYSMENU | DS_CENTER | DS_MODALFRAME | DS_SETFONT
+WORK_APPROVAL DIALOGEX 0, 0, 304, 194
+STYLE 0x80C808C0
+CAPTION "Rubylight Workstation"
+FONT 10, "Segoe UI"
+BEGIN
+    // SS_NOPREFIX | SS_EDITCONTROL. The name is plain text, never an accelerator.
+    LTEXT "", 101, 12, 12, 280, 142, 0x00002080
+    DEFPUSHBUTTON "Deny", 2, 142, 164, 68, 18
+    PUSHBUTTON "Allow once", 1001, 216, 164, 76, 18
+END

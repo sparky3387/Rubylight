@@ -190,7 +190,10 @@ fn side_by_side_promises_no_change_and_no_replacement() {
     assert!(keeping.contains("Sunshine and its drivers are not changed"));
     assert!(keeping.contains("RubylightService"), "{keeping}");
     assert!(keeping.contains("nothing is imported"), "{keeping}");
-    assert!(keeping.ends_with(SYSTEM_CHANGES));
+    // The tail is the system-changes text for this Windows build (the driver
+    // sentence differs below build 22631, e.g. on CI runners).
+    let tail = system_changes(system::windows_build());
+    assert!(keeping.ends_with(&tail), "{keeping}");
     // An update of an installed Rubylight removes no host, and says so.
     let updating = summary(&found, &folder, false, true);
     assert!(!updating.contains("replaced"), "{updating}");
@@ -206,7 +209,8 @@ fn a_conversion_is_refused_with_the_way_to_do_it() {
 #[test]
 fn the_summary_names_system_changes_and_the_privacy_statement() {
     let text = summary(&Found::default(), &default_folder(), false, false);
-    assert!(text.ends_with(SYSTEM_CHANGES), "{text}");
+    let tail = system_changes(system::windows_build());
+    assert!(text.ends_with(&tail), "{text}");
     assert!(text.contains("service") && text.contains("firewall rule"));
     assert!(text.contains("certificates") && text.contains("removes them"));
     assert!(text.contains("updates") && text.contains("privacy.html"));
@@ -375,6 +379,43 @@ fn the_summary_promises_settings_only_when_there_are_some() {
     assert!(
         summary(&found, install, false, false)
             .contains("Its settings, paired devices, apps and drivers are kept.")
+    );
+}
+
+#[test]
+fn another_users_host_is_noted_but_never_claimed_for_this_user() {
+    assert!(is_user_hive("S-1-5-21-1001-1002-1003-1001"));
+    assert!(!is_user_hive(".DEFAULT"));
+    assert!(!is_user_hive("S-1-5-21-1001_Classes"));
+    let mut found = Found::default();
+    let apollo = Product {
+        name: "Apollo".into(),
+        ..product("Apollo", "Apollo")
+    };
+    assert_eq!(other_user_host(&found, &apollo).as_deref(), Some("Apollo"));
+    // The same host already found through this user's HKCU is not also
+    // another user's.
+    found.legacy.push(apollo.clone());
+    assert_eq!(other_user_host(&found, &apollo), None);
+    // Not a host setup cares about.
+    let other = Product {
+        name: "Some Editor".into(),
+        ..product("Some Editor", "SomeEditor")
+    };
+    assert_eq!(other_user_host(&Found::default(), &other), None);
+    // The summary notes it, read-only, in the words shown before installing.
+    let found = Found {
+        other_user_hosts: vec!["Apollo".to_owned()],
+        ..Default::default()
+    };
+    let text = summary(&found, &default_folder(), false, false);
+    assert!(
+        text.contains("installed for another Windows user"),
+        "{text}"
+    );
+    assert!(
+        text.contains("cannot remove it while running as administrator"),
+        "{text}"
     );
 }
 

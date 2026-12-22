@@ -26,7 +26,15 @@ pub enum Event {
 }
 
 impl Event {
-    pub const ALL: [Event; 7] = [Event::FocusTick, Event::Confirm, Event::Back, Event::Toggle, Event::SnapGrid, Event::Reject, Event::LaunchStart];
+    pub const ALL: [Event; 7] = [
+        Event::FocusTick,
+        Event::Confirm,
+        Event::Back,
+        Event::Toggle,
+        Event::SnapGrid,
+        Event::Reject,
+        Event::LaunchStart,
+    ];
 
     /// A stable name for the JNI and logs.
     pub fn key(self) -> &'static str {
@@ -104,7 +112,10 @@ pub struct Feedback {
 }
 
 impl Feedback {
-    pub const NONE: Feedback = Feedback { haptic: None, sound: None };
+    pub const NONE: Feedback = Feedback {
+        haptic: None,
+        sound: None,
+    };
 
     pub fn is_none(self) -> bool {
         self == Feedback::NONE
@@ -139,7 +150,10 @@ pub fn feedback(event: Event, gate: Gate) -> Feedback {
     if gate.stream_active {
         return Feedback::NONE;
     }
-    Feedback { haptic: gate.haptics.then(|| haptic(event)), sound: gate.sounds.then(|| sound(event)) }
+    Feedback {
+        haptic: gate.haptics.then(|| haptic(event)),
+        sound: gate.sounds.then(|| sound(event)),
+    }
 }
 
 /// Rate-limits events of one kind: the caller keeps one of these per platform and asks before it
@@ -158,7 +172,8 @@ impl Limiter {
             return answer;
         }
         let slot = &mut self.last[Event::ALL.iter().position(|e| *e == event).unwrap_or(0)];
-        if slot.is_some_and(|last| now_ms.saturating_sub(last) < u64::from(event.min_interval_ms())) {
+        if slot.is_some_and(|last| now_ms.saturating_sub(last) < u64::from(event.min_interval_ms()))
+        {
             return Feedback::NONE;
         }
         *slot = Some(now_ms);
@@ -170,14 +185,22 @@ impl Limiter {
 mod tests {
     use super::*;
 
-    const OPEN: Gate = Gate { stream_active: false, haptics: true, sounds: true };
+    const OPEN: Gate = Gate {
+        stream_active: false,
+        haptics: true,
+        sounds: true,
+    };
 
     #[test]
     fn a_stream_silences_every_event() {
         for event in Event::ALL {
             for haptics in [false, true] {
                 for sounds in [false, true] {
-                    let gate = Gate { stream_active: true, haptics, sounds };
+                    let gate = Gate {
+                        stream_active: true,
+                        haptics,
+                        sounds,
+                    };
                     assert_eq!(feedback(event, gate), Feedback::NONE, "{event:?}");
                     assert!(Limiter::default().feedback(event, gate, 0).is_none());
                 }
@@ -189,7 +212,10 @@ mod tests {
     fn every_event_is_felt_and_heard_outside_a_stream() {
         for event in Event::ALL {
             let answer = feedback(event, OPEN);
-            assert!(answer.haptic.is_some() && answer.sound.is_some(), "{event:?}");
+            assert!(
+                answer.haptic.is_some() && answer.sound.is_some(),
+                "{event:?}"
+            );
             assert_eq!(Event::parse(event.key()), Some(event));
         }
         assert_eq!(Event::parse("volume"), None);
@@ -197,11 +223,26 @@ mod tests {
 
     #[test]
     fn each_half_follows_its_own_switch() {
-        let felt = feedback(Event::Confirm, Gate { sounds: false, ..OPEN });
+        let felt = feedback(
+            Event::Confirm,
+            Gate {
+                sounds: false,
+                ..OPEN
+            },
+        );
         assert_eq!((felt.haptic, felt.sound), (Some(Haptic::Press), None));
-        let heard = feedback(Event::Confirm, Gate { haptics: false, ..OPEN });
+        let heard = feedback(
+            Event::Confirm,
+            Gate {
+                haptics: false,
+                ..OPEN
+            },
+        );
         assert_eq!((heard.haptic, heard.sound), (None, Some(Sound::Select)));
-        assert!(feedback(Event::Confirm, Gate::default()).is_none(), "nothing is on by default");
+        assert!(
+            feedback(Event::Confirm, Gate::default()).is_none(),
+            "nothing is on by default"
+        );
     }
 
     #[test]
@@ -209,7 +250,10 @@ mod tests {
         assert_eq!(feedback(Event::FocusTick, OPEN).haptic, Some(Haptic::Tick));
         assert_eq!(feedback(Event::SnapGrid, OPEN).haptic, Some(Haptic::Tick));
         assert_eq!(feedback(Event::Reject, OPEN).haptic, Some(Haptic::Double));
-        assert_eq!(feedback(Event::LaunchStart, OPEN).haptic, Some(Haptic::Rise));
+        assert_eq!(
+            feedback(Event::LaunchStart, OPEN).haptic,
+            Some(Haptic::Rise)
+        );
         assert!(Haptic::Tick < Haptic::Click && Haptic::Click < Haptic::Press);
     }
 
@@ -218,17 +262,29 @@ mod tests {
         let mut limiter = Limiter::default();
         assert!(!limiter.feedback(Event::FocusTick, OPEN, 1000).is_none());
         assert!(limiter.feedback(Event::FocusTick, OPEN, 1020).is_none());
-        assert!(!limiter.feedback(Event::Confirm, OPEN, 1021).is_none(), "another event has its own clock");
-        assert!(!limiter.feedback(Event::Confirm, OPEN, 1022).is_none(), "a press is never dropped");
+        assert!(
+            !limiter.feedback(Event::Confirm, OPEN, 1021).is_none(),
+            "another event has its own clock"
+        );
+        assert!(
+            !limiter.feedback(Event::Confirm, OPEN, 1022).is_none(),
+            "a press is never dropped"
+        );
         assert!(!limiter.feedback(Event::FocusTick, OPEN, 1045).is_none());
     }
 
     #[test]
     fn a_silenced_event_does_not_start_the_clock() {
         let mut limiter = Limiter::default();
-        let stream = Gate { stream_active: true, ..OPEN };
+        let stream = Gate {
+            stream_active: true,
+            ..OPEN
+        };
         assert!(limiter.feedback(Event::Reject, stream, 0).is_none());
-        assert!(!limiter.feedback(Event::Reject, OPEN, 10).is_none(), "the stream ended: the next reject is felt");
+        assert!(
+            !limiter.feedback(Event::Reject, OPEN, 10).is_none(),
+            "the stream ended: the next reject is felt"
+        );
         assert!(limiter.feedback(Event::Reject, OPEN, 100).is_none());
     }
 }

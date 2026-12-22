@@ -66,7 +66,6 @@
   import Button from '../Button.svelte';
   import Dialog from '../Dialog.svelte';
   import Icon from '../Icon.svelte';
-  import Panel from '../Panel.svelte';
   import Switch from '../settings/Switch.svelte';
   import RomProfilesControl from '../settings/RomProfilesControl.svelte';
   import LauncherMark from './LauncherMark.svelte';
@@ -87,6 +86,7 @@
 
   let catalog = $state<LibraryDiscovery | null>(null);
   let config = $state<Config>({});
+  let configLoaded = $state(false);
   let playnite = $state<PlayniteStatus | null>(null);
   let error = $state('');
   let loading = $state(true);
@@ -101,6 +101,9 @@
     if (value === undefined || value === null || value === '') return fallback;
     return !['false', 'no', '0', 'off', 'disabled'].includes(String(value).trim().toLowerCase());
   };
+  const hasCoverApiKey = $derived(
+    configLoaded ? typeof config.steamgriddb_api_key === 'string' && config.steamgriddb_api_key.trim().length > 0 : undefined,
+  );
   /** Every launcher that is on keeps itself in step; one that does not syncs with Sync now. */
   const automatic = $derived(
     rows.every((source) => source.state === 'disabled' || flag(AUTO_SYNC_KEYS[source.source], flag('library_auto_sync', true))),
@@ -117,6 +120,7 @@
       // A host that has not read its launchers yet answers without lists.
       catalog = { ...found, sources: found.sources ?? [], games: found.games ?? [] };
       config = stored;
+      configLoaded = true;
       playnite = plugin;
       error = '';
     } catch (reason) {
@@ -134,10 +138,10 @@
     try {
       await api.config.patch({ [key]: on });
       config = { ...config, [key]: on };
-      if (on) await syncAll(false);
       await load();
+      if (on) await syncAll(false);
     } catch (reason) {
-      failed('Saving the launcher setting failed', reason);
+      failed('Saving the launcher setting failed', reason, 'danger');
     } finally {
       saving = null;
     }
@@ -171,7 +175,7 @@
       romOpen = false;
       await syncAll(true);
     } catch (reason) {
-      failed('Saving ROM folder profiles failed', reason);
+      failed('Saving ROM folder profiles failed', reason, 'danger');
     } finally {
       romSaving = false;
     }
@@ -201,7 +205,7 @@
       const message = restoreMessage(restored, synced);
       notify(message.text, message.tone);
     } catch (reason) {
-      failed('Restoring the games failed', reason);
+      failed('Restoring the games failed', reason, 'danger');
     } finally {
       restoring = false;
     }
@@ -249,7 +253,8 @@
     };
     let steamError: unknown = null;
     const steamSource = catalog?.sources.find((source) => source.source === 'steam');
-    const syncSteam = Boolean(steamSource && steamSource.state !== 'disabled' && !notInstalled(steamSource, catalog?.games ?? []));
+    const steamEnabled = flag('steam_enabled', steamSource ? steamSource.state !== 'disabled' : false);
+    const syncSteam = Boolean(steamEnabled && (!steamSource || !notInstalled(steamSource, catalog?.games ?? [])));
     try {
       const [steam, launchers] = await Promise.all([
         syncSteam
@@ -284,10 +289,16 @@
   }
 </script>
 
-<Panel title="Where your games come from" description="Games installed with these launchers join your library by themselves.">
-  {#snippet actions()}
-    <Button size="sm" icon="refresh" busy={syncing} disabled={loading && !catalog} onclick={() => syncAll()}>Sync now</Button>
-  {/snippet}
+<section class="sources-section" aria-labelledby="sources-heading">
+  <header class="section-head">
+    <div class="section-title">
+      <h2 id="sources-heading">Where your games come from</h2>
+      <p class="muted">Games installed with these launchers join your library automatically.</p>
+    </div>
+    <div class="section-actions">
+      <Button size="sm" icon="refresh" busy={syncing} disabled={loading && !catalog} onclick={() => syncAll()}>Sync now</Button>
+    </div>
+  </header>
   {#if error}
     <p class="notice danger" role="alert">Could not read the launchers: {error} <Button size="sm" onclick={load}>Retry</Button></p>
   {/if}
@@ -328,7 +339,7 @@
           {:else if source.source === 'rom'}
             <Button size="sm" onclick={openRomProfiles}>Manage profiles</Button>
           {:else}
-            <a class="choose" href={optionsHref(source.source)} use:link>Choose folders</a>
+            <a class="choose action-link" href={optionsHref(source.source)} use:link>Choose folders</a>
           {/if}
           {#if saving === key && key}<span class="visually-hidden" role="status">Saving…</span>{/if}
         </li>
@@ -365,13 +376,13 @@
       <span class="links"><a href="/library/import" use:link>Add games</a> · <a href={GAMES_SETTINGS} use:link>All settings › Games</a></span>
     </p>
     {#if removed.length > 0}
-      <p class="foot muted removed">
+      <div class="foot muted removed">
         <span>{counted(removed.length, 'game')} you removed {removed.length === 1 ? 'stays' : 'stay'} out of your library.</span>
         <Button size="sm" icon="refresh" disabled={syncing} onclick={openRestore}>Restore removed games</Button>
-      </p>
+      </div>
     {/if}
   {/if}
-</Panel>
+</section>
 
 <Dialog
   bind:open={restoreOpen}
@@ -411,6 +422,7 @@
     <RomProfilesControl
       id="library-rom-profiles"
       value={romDraft}
+      {hasCoverApiKey}
       onchange={(next) => (romDraft = next)}
     />
   </div>
@@ -423,10 +435,42 @@
 </Dialog>
 
 <style>
+  .sources-section {
+    display: grid;
+    gap: var(--space-3);
+    margin-top: var(--space-4);
+    padding-top: var(--space-5);
+    border-top: 1px solid var(--line);
+    min-width: 0;
+  }
+  .section-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-3) var(--space-4);
+  }
+  .section-title {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+  }
+  .section-title h2 {
+    font-size: var(--text-lg);
+    letter-spacing: var(--tracking-tight);
+  }
+  .section-title p {
+    font-size: var(--text-sm);
+  }
+  .section-actions {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
   .sources {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
-    gap: var(--space-2) var(--space-5);
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 19rem), 1fr));
+    gap: var(--space-1) var(--space-5);
     margin: 0;
     padding: 0;
     list-style: none;
@@ -438,20 +482,25 @@
     min-height: 60px;
     padding: var(--space-2) 0;
     border-bottom: 1px solid var(--line);
+    min-width: 0;
   }
   .tile {
     flex: none;
     display: grid;
     place-items: center;
-    width: 40px;
-    height: 40px;
+    width: 38px;
+    height: 38px;
+    border: 1px solid var(--line);
     border-radius: var(--radius-sm);
-    background: var(--accent-soft);
-    color: var(--accent-text);
+    background: var(--panel);
+    color: var(--ink-2);
   }
   .off .tile {
     background: var(--sunken);
     color: var(--muted);
+  }
+  .off .text strong {
+    color: var(--ink-2);
   }
   .text {
     flex: 1;
@@ -460,19 +509,19 @@
     gap: 2px;
   }
   .text strong {
-    font-weight: var(--weight-medium);
+    font-weight: var(--weight-semibold);
   }
   .name {
     display: flex;
     align-items: baseline;
     flex-wrap: wrap;
-    gap: 0 var(--space-3);
+    gap: 0 var(--space-2);
   }
   .state {
     display: inline-flex;
     align-items: center;
     gap: var(--space-1);
-    font-size: var(--text-sm);
+    font-size: var(--text-xs);
     color: var(--muted);
   }
   .state.ok {
@@ -498,11 +547,33 @@
     white-space: nowrap;
   }
   .choose {
-    font-size: var(--text-sm);
+    font-size: var(--text-xs);
+    color: var(--muted);
+    text-decoration: none;
     white-space: nowrap;
+    border-radius: var(--radius-xs);
+  }
+  .choose:hover,
+  .choose:focus-visible {
+    color: var(--accent-text);
+    text-decoration: underline;
+  }
+  .action-link,
+  .links a {
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
+    color: var(--accent-text);
+    text-decoration: none;
+  }
+  .action-link:hover,
+  .action-link:focus-visible,
+  .links a:hover,
+  .links a:focus-visible {
+    text-decoration: underline;
   }
   .placeholder .tile {
     background: var(--skeleton);
+    border-color: transparent;
   }
   .placeholder .line {
     flex: 1;
@@ -512,7 +583,7 @@
     background: var(--skeleton);
   }
   .foot {
-    margin-top: var(--space-4);
+    margin-top: var(--space-1);
     font-size: var(--text-sm);
   }
   .notice {
@@ -524,9 +595,12 @@
   .removed {
     display: flex;
     align-items: center;
+    justify-content: space-between;
     gap: var(--space-3);
     flex-wrap: wrap;
-    margin-top: var(--space-2);
+    margin-top: var(--space-1);
+    padding-top: var(--space-3);
+    border-top: 1px solid var(--line);
   }
   .pick-all {
     display: flex;
@@ -534,7 +608,7 @@
   }
   .removed-list {
     display: grid;
-    gap: var(--space-2);
+    gap: var(--space-1);
     max-height: 50vh;
     overflow-y: auto;
     margin: 0;
@@ -544,13 +618,22 @@
   .check {
     display: flex;
     align-items: center;
-    gap: var(--space-2);
+    gap: var(--space-3);
+    min-height: var(--control-height);
+    padding: var(--space-1) var(--space-2);
+    border-radius: var(--radius-sm);
     font-size: var(--text-sm);
     cursor: pointer;
   }
+  .check:hover {
+    background: var(--sunken);
+  }
   .check input {
+    flex: none;
+    width: 18px;
+    height: 18px;
     margin: 0;
-    accent-color: var(--ink-2);
+    accent-color: var(--accent);
   }
   .rom-dialog-body {
     max-height: 60vh;

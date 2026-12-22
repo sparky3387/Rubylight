@@ -1,3 +1,5 @@
+//! Bounded GPU device-loss recovery tracking and timeout enforcement for active streams.
+
 use anyhow::Result;
 use butterpollo_win_graphics::device_loss::DeviceLost;
 use std::time::{Duration, Instant};

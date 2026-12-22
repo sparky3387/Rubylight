@@ -53,14 +53,14 @@ pub use adapters::{
     enable_dpi_awareness, gpu_adapters, gpus, panel_driver, primary_display, select_gpu,
     stream_adapter, stream_gpu, stream_gpu_vendor,
 };
+pub(crate) use adapters::{adapter_pnp_id, display_rect, window_client, window_cursor};
 use adapters::{
-    adapter_pnp_id, hardware_adapter, headless_candidate, preference_orders, probe_skips_display,
-    require_encoding_duplication, select_display,
+    hardware_adapter, headless_candidate, preference_orders, require_encoding_duplication,
+    select_display,
 };
-pub(crate) use adapters::{display_rect, window_client, window_cursor};
 #[cfg(test)]
 use adapters::{headless_gpu, next_switch, orders_by_luid, pinned_choice};
-pub use amd_direct::Presented;
+pub use amd_direct::{Presented, UnsupportedSurfaceFormat};
 pub(crate) use app_window::Crop;
 #[cfg(test)]
 pub(crate) use app_window::client_box;
@@ -140,25 +140,47 @@ fn open_stream_capture<T>(
     warnings: &dyn butterpollo_media_policy::WarningSink,
     mut open: impl FnMut(&str) -> Result<T>,
 ) -> Result<T> {
+    open_stream_capture_inner(kind, warnings, &mut open).map(|(capture, _)| capture)
+}
+
+fn open_stream_capture_inner<T>(
+    kind: &str,
+    warnings: &dyn butterpollo_media_policy::WarningSink,
+    open: &mut impl FnMut(&str) -> Result<T>,
+) -> Result<(T, &'static str)> {
     match open(kind) {
         Ok(capture) => {
-            if matches!(kind, "wgc" | "ddx" | "dxgi" | "dda" | "amd") {
+            let selected = match kind {
+                "wgc" => "wgc",
+                "ddx" => "ddx",
+                "dxgi" => "dxgi",
+                "dda" => "dda",
+                "amd" => "amd",
+                _ => "",
+            };
+            if !selected.is_empty() {
                 warnings.clear("capture_backend");
             }
-            Ok(capture)
+            Ok((capture, selected))
         }
         Err(error) if crate::device_loss::DeviceLost::from_error(&error).is_some() => Err(error),
         Err(error) if kind == "amd" => {
             // A display on another GPU, an old driver or a driver without
-            // the capture component: keep the stream on WGC and say so.
-            let capture = open_stream_capture("wgc", warnings, open).with_context(|| {
-                format!("AMD Direct Capture failed ({error:#}); the WGC fallback also failed")
-            })?;
-            tracing::warn!(error = %format!("{error:#}"), "AMD Direct Capture unavailable; capturing with WGC");
-            let error = format!("{error:#}");
-            let advice = amd_direct::fallback_advice(&error);
-            warnings.set("capture_backend", &format!("Capturing with Windows Graphics Capture: AMD Direct Capture could not start ({error}). {advice}"));
-            Ok(capture)
+            // the capture component: keep the stream on WGC (or Desktop
+            // Duplication if WGC also fails) and name whichever opened.
+            let (capture, actual) =
+                open_stream_capture_inner("wgc", warnings, open).with_context(|| {
+                    format!("AMD Direct Capture failed ({error:#}); the WGC fallback also failed")
+                })?;
+            if actual == "ddx" {
+                tracing::warn!(error = %format!("{error:#}"), "AMD Direct Capture unavailable and WGC fell back; capturing with Desktop Duplication");
+            } else {
+                tracing::warn!(error = %format!("{error:#}"), "AMD Direct Capture unavailable; capturing with WGC");
+                let error = format!("{error:#}");
+                let advice = amd_direct::fallback_advice(&error);
+                warnings.set("capture_backend", &format!("Capturing with Windows Graphics Capture: AMD Direct Capture could not start ({error}). {advice}"));
+            }
+            Ok((capture, actual))
         }
         Err(error) if kind == "wgc" => {
             // WGC can be unavailable under SYSTEM or on a secure desktop.
@@ -167,7 +189,7 @@ fn open_stream_capture<T>(
                 format!("WGC failed ({error:#}); Desktop Duplication fallback also failed")
             })?;
             warnings.set("capture_backend", &format!("Capturing with Desktop Duplication: WGC unavailable ({error:#}). Capture timing and HDR may differ. Unlock the desktop or dismiss the UAC prompt; if this persists, check the WGC helper and graphics driver."));
-            Ok(capture)
+            Ok((capture, "ddx"))
         }
         Err(error) => Err(error),
     }
@@ -238,7 +260,7 @@ impl Capture {
         match self {
             Self::Wgc(wgc) => snapshot_publication_deadline(
                 wgc.owned.has_capacity(),
-                wgc.held.as_ref().map(|(_, deadline, _, _)| *deadline),
+                wgc.held.as_ref().map(|(_, deadline, _, _, _)| *deadline),
             ),
             Self::WgcWorker(worker) => worker.publication_deadline(),
             _ => None,
@@ -448,8 +470,8 @@ impl Capture {
         }
         // WGC captures a display on any GPU, so it opens on the encoding one;
         // Desktop Duplication needs the GPU that drives the display and is
-        // refused when that is neither AMD nor NVIDIA.
-        let (adapter_name, pnp_id) = if matches!(kind, "ddx" | "dxgi" | "dda") {
+        // refused when its vendor has no supported hardware encoder.
+        let (adapter_name, pnp_id) = if butterpollo_media_policy::encoder_gpu::display_bound(kind) {
             (
                 config.get("adapter_name", "").to_string(),
                 config.get("adapter_pnp_id", "").to_string(),

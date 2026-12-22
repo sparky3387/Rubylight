@@ -23,8 +23,10 @@ probe that stops early or draws too slowly pulls the session average below
 
 Run it after check.ps1 installed the release on the host. Writes -Out
 (JSON), uploads it to the release as REAL-CLIENT.json when -Version is given
-and the GitHub CLI is signed in here, and exits 1 when a run fails. If the
-laptop is offline, the release simply has no REAL-CLIENT.json.
+and -NoUpload is not set, confirms REAL-CLIENT.json is listed on the remote
+release via gh release view --json assets, and exits 1 if a run or upload
+verification fails. If the laptop is offline, the release simply has no
+REAL-CLIENT.json.
 
 .EXAMPLE
 pwsh rust/release/smoke.ps1 -Version v2.2.2
@@ -41,7 +43,8 @@ param(
     [int] $Seconds = 60,
     [double] $MinFps = 115,
     [double] $MaxHostMs = 5,
-    [string] $Out = (Join-Path $PWD "smoke-$(if ($Version) { $Version } else { 'host' }).json")
+    [string] $Out = (Join-Path $PWD "smoke-$(if ($Version) { $Version } else { 'host' }).json"),
+    [switch] $NoUpload
 )
 $ErrorActionPreference = 'Stop'
 
@@ -64,7 +67,11 @@ if ((Get-Process -Id $PID).SessionId -eq 0) {
     $bound['Out'] = [IO.Path]::GetFullPath($Out)
     $forward = foreach ($key in $bound.Keys) {
         $value = $bound[$key]
-        "-$key " + $(if ($value -is [array]) { ($value | ForEach-Object { & $quote $_ }) -join ',' } else { & $quote $value })
+        if ($value -is [switch]) {
+            if ($value.IsPresent) { "-$key" }
+        } else {
+            "-$key " + $(if ($value -is [array]) { ($value | ForEach-Object { & $quote $_ }) -join ',' } else { & $quote $value })
+        }
     }
     $qOut, $qExit = (& $quote $output), (& $quote $exitFile)
     $command = "`$code = 1; try { & $(& $quote $PSCommandPath) $($forward -join ' ') *> $qOut; `$code = [int]`$LASTEXITCODE } catch { `$_ | Out-String | Add-Content -LiteralPath $qOut }; Set-Content -LiteralPath $qExit `$code"
@@ -174,16 +181,30 @@ $runs = foreach ($codec in $Codecs) {
         '--video-codec', $codec, '--hdr', '--display-mode', 'windowed', '--no-vsync', '--no-frame-pacing',
         '--audio-on-host', '--quit-after'
     $process = Start-Process $Moonlight -ArgumentList $arguments -PassThru
-    Start-Sleep -Seconds $Seconds
-    # A window close ends the session the way a user does, so Moonlight logs its stats.
-    $null = $process.CloseMainWindow()
-    if (-not $process.WaitForExit(30000)) { $process.Kill(); $process.WaitForExit() }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $early = $process.WaitForExit($Seconds * 1000)
+    $clock.Stop()
+    $failures = @()
+    if ($early) {
+        $failures += "Moonlight exited before $Seconds seconds (exit $($process.ExitCode))"
+    } else {
+        # Only a normal window close produces trustworthy session averages.
+        try { $closed = $process.CloseMainWindow() }
+        catch [System.InvalidOperationException] { $closed = $false }
+        if (-not $closed) { $failures += 'Moonlight did not accept the window close' }
+        if (-not $process.WaitForExit(30000)) {
+            $process.Kill()
+            $process.WaitForExit()
+            $failures += 'Moonlight required forced termination'
+        } elseif ($process.ExitCode -ne 0) {
+            $failures += "Moonlight exited with code $($process.ExitCode)"
+        }
+    }
     $log = Get-ChildItem $env:TEMP -Filter 'Moonlight-*.log' | Where-Object LastWriteTime -GE $started |
         Sort-Object LastWriteTime | Select-Object -Last 1
-    $stats = if ($log) { Read-Stats (Get-Content $log.FullName -Raw) }
-    $failures = @()
-    if (-not $stats) { $failures += 'no Moonlight video stats' }
-    else {
+    $stats = if (-not $failures.Count -and $log) { Read-Stats (Get-Content $log.FullName -Raw) }
+    if (-not $failures.Count -and -not $stats) { $failures += 'no Moonlight video stats' }
+    if ($stats) {
         if ($stats.incoming_fps -lt $MinFps) {
             $failures += "incoming $($stats.incoming_fps) fps < $MinFps"
             # The host only sends frames when the picture changes.
@@ -191,7 +212,8 @@ $runs = foreach ($codec in $Codecs) {
         }
         if ($stats.host_avg_ms -ge $MaxHostMs -or $stats.host_avg_ms -le 0) { $failures += "host processing average $($stats.host_avg_ms) ms, limit $MaxHostMs" }
     }
-    $run = [ordered]@{ codec = $codec; mode = "${Resolution}x$Fps"; hdr = $true; bitrate_kbps = $Bitrate; seconds = $Seconds
+    $run = [ordered]@{ codec = $codec; mode = "${Resolution}x$Fps"; hdr = $true; bitrate_kbps = $Bitrate
+        seconds = $clock.Elapsed.TotalSeconds; requested_seconds = $Seconds
         host_version = $hostVersion; stats = $stats; log = $log.FullName; passed = $failures.Count -eq 0; failures = $failures }
     Write-Host ("[$codec] " + $(if ($run.passed) { "passed: $($stats.incoming_fps) fps, host $($stats.host_avg_ms) ms avg ($($stats.host_max_ms) max)" } else { 'FAILED: ' + ($failures -join '; ') }))
     $run
@@ -205,10 +227,38 @@ $result = [ordered]@{
     passed = -not ($runs | Where-Object { -not $_.passed })
 }
 $result | ConvertTo-Json -Depth 5 | Set-Content $Out -Encoding utf8
-if ($Version -and (Get-Command gh -ErrorAction SilentlyContinue)) {
-    $upload = Join-Path ([IO.Path]::GetTempPath()) 'REAL-CLIENT.json'
-    Copy-Item $Out $upload -Force
-    try { gh release upload $tag -R RamazanKara/Rubylight --clobber $upload } catch { Write-Warning "not uploaded: $_" }
+$uploadFailed = $false
+if ($Version -and -not $NoUpload) {
+    if (-not (Get-Command gh -ErrorAction SilentlyContinue)) {
+        Write-Error "gh CLI is required to upload REAL-CLIENT.json for $tag (pass -NoUpload to skip)" -ErrorAction Continue
+        $uploadFailed = $true
+    } else {
+        $upload = Join-Path ([IO.Path]::GetTempPath()) 'REAL-CLIENT.json'
+        Copy-Item $Out $upload -Force
+        & gh release upload $tag -R RamazanKara/Rubylight --clobber $upload
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "gh release upload failed for $tag (exit $LASTEXITCODE)" -ErrorAction Continue
+            $uploadFailed = $true
+        } else {
+            $assetsRaw = & gh release view $tag -R RamazanKara/Rubylight --json assets
+            if ($LASTEXITCODE -ne 0) {
+                Write-Error "gh release view failed while verifying REAL-CLIENT.json for $tag (exit $LASTEXITCODE)" -ErrorAction Continue
+                $uploadFailed = $true
+            } else {
+                try {
+                    $assetsJson = $assetsRaw | ConvertFrom-Json
+                    $listed = @($assetsJson.assets | Where-Object { $_.name -eq 'REAL-CLIENT.json' })
+                    if ($listed.Count -eq 0) {
+                        Write-Error "REAL-CLIENT.json is missing from remote release assets for $tag" -ErrorAction Continue
+                        $uploadFailed = $true
+                    }
+                } catch {
+                    Write-Error "failed to parse gh release view assets JSON for ${tag}: $_" -ErrorAction Continue
+                    $uploadFailed = $true
+                }
+            }
+        }
+    }
 }
 Write-Host "smoke test $(if ($result.passed) { 'passed' } else { 'FAILED' }): $Out"
-if (-not $result.passed) { exit 1 }
+if (-not $result.passed -or $uploadFailed) { exit 1 }

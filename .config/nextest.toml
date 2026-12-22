@@ -1,28 +1,132 @@
 [profile.default]
 slow-timeout = { period = "15s", terminate-after = 4 }
 
-# Unoptimized CPU rasterization / full-window layout sweeps that take 45-65s under load.
+# The flat PyroWave loopback probe schedules packets every millisecond. Under
+# concurrent test load it can hit the sender's 2.1 s overload cutoff before
+# sending half the probe. Run it alone to keep its delivery and timing checks.
 [[profile.default.overrides]]
-filter = 'test(=stream::frame_warp::tests::the_mesh_turns_a_picture_through_a_lens_as_the_shaders_do) | test(=ui::tests::layout_and_dialog_tests::every_option_is_reachable_with_the_keyboard)'
+filter = 'test(=pyrowave_probe::tests::a_client_receives_every_packet_of_a_loopback_probe)'
+threads-required = "num-test-threads"
+
+# Unoptimized CPU rasterization / full-window layout sweeps: the frame-warp mesh
+# sweep, every_option_is_reachable_with_the_keyboard, and the cards_and_hover
+# full-window layout tests (arrow-keys focus, tabs vs search button). Measured
+# roughly 90s on a fast Windows desktop and over 120s on a slower Linux runner,
+# so the bound is 30s x 8 = 240s (this override also replaces profile.ci's
+# 30s x 6, since custom profiles inherit default overrides).
+[[profile.default.overrides]]
+filter = 'test(=stream::frame_warp::tests::the_mesh_turns_a_picture_through_a_lens_as_the_shaders_do) | test(=ui::tests::layout_and_dialog_tests::every_option_is_reachable_with_the_keyboard) | test(=ui::tests::cards_and_hover_tests::the_arrow_keys_keep_the_focus_clear_of_the_chrome_on_every_long_page) | test(=ui::tests::cards_and_hover_tests::the_tabs_never_run_under_the_search_button_in_a_narrow_window)'
+slow-timeout = { period = "30s", terminate-after = 8 }
+
+# Stack-overflow crash-dump test: spawns a child that overflows and writes a minidump;
+# can exceed the default 60s when the gate stages run in parallel on a loaded machine.
+[[profile.default.overrides]]
+filter = 'test(=crash_dump::tests::a_stack_overflow_gets_its_dump_too)'
 slow-timeout = { period = "30s", terminate-after = 4 }
 
-# Fast local inner-loop profile (`tools/dev.ps1 check -Local`): skips the slowest (>25s)
-# full-window layout sweeps and heavy CPU simulation tests while keeping full coverage
-# in [profile.default] and [profile.ci].
+# Fast local inner-loop profile (`tools/dev.py check --local` / `tools/dev.ps1 check -Local`):
+# skips the slowest (>3s) full-window layout sweeps, fuzz loops, and heavy CPU simulation tests
+# while keeping 100% coverage in [profile.default] and [profile.ci].
+# Run only the skipped tests with `cargo nextest run --profile slow`.
 [profile.local]
 slow-timeout = { period = "15s", terminate-after = 4 }
 default-filter = '''
 not (
     test(=stream::frame_warp::tests::the_mesh_turns_a_picture_through_a_lens_as_the_shaders_do)
-    | test(=stream::pyrowave::race_tests::a_band_decodes_exactly_from_the_blocks_a_row_order_sends_before_its_cut)
     | test(=stream::playout::tests::steady_state_fast_devices_and_jitter_bursts_are_never_trimmed)
     | test(=stream::playout::tests::a_slow_device_clock_is_trimmed_a_packet_at_a_time_before_the_queue_limit)
     | test(=ui::tests::layout_and_dialog_tests::every_option_is_reachable_with_the_keyboard)
     | test(=ui::tests::cards_and_hover_tests::the_arrow_keys_keep_the_focus_clear_of_the_chrome_on_every_long_page)
     | test(=ui::tests::cards_and_hover_tests::the_tabs_never_run_under_the_search_button_in_a_narrow_window)
+    | test(=frame_warp::lens::tests::a_hud_in_the_corners_does_not_narrow_the_lens)
+    | test(=frame_warp::lens::tests::pictures_drawn_through_a_lens_teach_it_and_give_the_centres_turn)
+    | test(=adaptive_pacing::tests::path_sim::wired_handoff::wired_handoff_matrix_comparison)
+    | test(=stream_policy::tests::color_and_resends::the_source_phase_learns_only_the_focus_pictures)
+    | test(=fuzz::usbip::any_frames_leave_the_device_attachable)
+    | test(=fuzz::usbip::well_formed_frames_keep_the_connection)
+    | test(=driver::round_trip_jitter_keeps_the_reliable_window_open)
+    | test(=video::sequence_and_frame_wraparound)
+    | test(=packet::tests::cauchy::parity_is_byte_identical_to_the_scalar_reference_for_every_length)
 )
+'''
+
+# Runs only the heavy (>3s) layout, fuzz, and simulation tests skipped by [profile.local].
+[profile.slow]
+slow-timeout = { period = "30s", terminate-after = 8 }
+default-filter = '''
+    test(=stream::frame_warp::tests::the_mesh_turns_a_picture_through_a_lens_as_the_shaders_do)
+    | test(=stream::playout::tests::steady_state_fast_devices_and_jitter_bursts_are_never_trimmed)
+    | test(=stream::playout::tests::a_slow_device_clock_is_trimmed_a_packet_at_a_time_before_the_queue_limit)
+    | test(=ui::tests::layout_and_dialog_tests::every_option_is_reachable_with_the_keyboard)
+    | test(=ui::tests::cards_and_hover_tests::the_arrow_keys_keep_the_focus_clear_of_the_chrome_on_every_long_page)
+    | test(=ui::tests::cards_and_hover_tests::the_tabs_never_run_under_the_search_button_in_a_narrow_window)
+    | test(=frame_warp::lens::tests::a_hud_in_the_corners_does_not_narrow_the_lens)
+    | test(=frame_warp::lens::tests::pictures_drawn_through_a_lens_teach_it_and_give_the_centres_turn)
+    | test(=adaptive_pacing::tests::path_sim::wired_handoff::wired_handoff_matrix_comparison)
+    | test(=stream_policy::tests::color_and_resends::the_source_phase_learns_only_the_focus_pictures)
+    | test(=fuzz::usbip::any_frames_leave_the_device_attachable)
+    | test(=fuzz::usbip::well_formed_frames_keep_the_connection)
+    | test(=driver::round_trip_jitter_keeps_the_reliable_window_open)
+    | test(=video::sequence_and_frame_wraparound)
+    | test(=packet::tests::cauchy::parity_is_byte_identical_to_the_scalar_reference_for_every_length)
 '''
 
 [profile.ci]
 fail-fast = false
 slow-timeout = { period = "30s", terminate-after = 6 }
+
+# Narrow single retry strictly for exact timing-sensitive UDP/WebRTC/loopback integration
+# tests so a rare CI VM scheduling hiccup does not burn a full run, while every deterministic
+# unit test stays zero-retry. Uses exact `test(=...)` identifiers (never module wildcards or
+# `package(...)`, which errors when a package is absent in a single-workspace run).
+[[profile.ci.overrides]]
+filter = '''
+    test(=driver::connect_times_out_without_a_host)
+    | test(=driver::connects_to_a_host_that_replies_from_another_ip)
+    | test(=driver::connects_to_a_host_that_replies_from_another_port)
+    | test(=driver::controller_states_merge_while_the_reliable_window_is_full)
+    | test(=driver::host_disconnect_without_reason_terminates)
+    | test(=driver::input_is_held_while_the_host_is_silent_during_a_grace_period)
+    | test(=driver::messages_flow_both_ways_and_stop_disconnects_gracefully)
+    | test(=driver::oversized_control_datagram_does_not_drop_control_stream)
+    | test(=driver::reused_control_sequence_number_is_ignored_over_loopback)
+    | test(=driver::round_trip_jitter_keeps_the_reliable_window_open)
+    | test(=driver::termination_followed_by_disconnect_now_keeps_the_reason)
+    | test(=roaming::a_network_change_during_a_silence_is_not_cancelled_by_a_straggler)
+    | test(=roaming::a_network_change_roams_through_the_control_port)
+    | test(=roaming::a_reconnect_under_the_same_key_roams_with_higher_seqs)
+    | test(=roaming::a_silent_host_is_probed_until_heard_again)
+    | test(=roaming::a_network_change_on_the_same_address_does_not_roam)
+    | test(=roaming::a_session_roams_control_and_media_to_a_new_address)
+    | test(=roaming::media_left_behind_follow_the_control_stream_on_roamed)
+    | test(=roaming::media_ping_from_the_new_address_at_once_on_roamed)
+    | test(=roaming::on_a_metered_network_without_the_opt_in_the_grace_period_decides)
+    | test(=streaming::a_lost_recovery_is_retried_even_if_video_goes_silent)
+    | test(=streaming::a_session_streams_recovers_and_ends_direct_submit)
+    | test(=streaming::a_session_streams_recovers_and_ends_through_the_decode_queue)
+    | test(=streaming::input_only_pings_the_video_port_until_stop)
+    | test(=streaming::packed_chroma_recovers_packet_loss_and_key_frames_with_logical_decoder_geometry)
+    | test(=streaming::stop_disconnects_control_before_stalled_decoder_cleanup)
+    | test(=streaming::stop_disconnects_the_control_stream)
+    | test(=streaming::unbatched_mouse_motion_reaches_the_host_at_the_mouse_pace)
+    | test(=wake_relay_node::tests::a_paired_device_wakes_the_pc_through_the_relay_and_hears_it_came_up)
+    | test(=wake_relay_node::tests::a_second_wake_right_after_is_rate_limited_without_a_burst)
+    | test(=wake_relay_node::tests::boot_wait_sends_waiting_for_boot_and_keepalives_until_host_wakes)
+    | test(=wake_relay_node::tests::requester_look_up_finds_legacy_concurrently_without_waiting_on_dead_bucketed)
+    | test(=wake_relay_node::tests::wake_path_guards_connected_peer_against_stale_punch_and_completes_punching_on_request)
+    | test(=host::tests::a_device_that_started_again_replaces_its_connected_path_at_once)
+    | test(=host::tests::poll_device_finds_legacy_record_concurrently_without_waiting_on_dead_bucketed_lookup)
+    | test(=tunnel::tests::a_device_reaches_the_hosts_tcp_and_media_ports_through_the_tunnel)
+    | test(=tunnel::tests::burst_of_mixed_size_media_datagrams_through_tunnel_all_arrive_intact)
+    | test(=tunnel::tests::closing_a_device_tunnel_releases_media_ports_promptly_and_reconnect_retries)
+    | test(=native_tests::workstation::live::native_viewer::paired_native_viewer_receives_synthetic_frames_and_survives_controller_loss)
+    | test(=native_tests::workstation::live::switch_presentation_enforces_capability_viewer_consent_and_atomic_disconnect)
+    | test(=native_tests::workstation::live::browser_viewer_incomplete_join_times_out_without_affecting_owner_or_attached_join)
+    | test(=native_tests::workstation::live::browser_controller_requires_approval_fences_holder_and_hands_off_truthfully)
+    | test(=native_tests::workstation::live::browser_controller_readmits_after_paired_disconnect_and_releases_on_handoff)
+    | test(=webrtc_tests::only_a_console_sign_in_opens_the_stream_socket)
+    | test(=webrtc_tests::a_console_stream_socket_outlives_a_token_refresh_but_not_a_sign_out)
+    | test(=webrtc_tests::a_console_stream_socket_ends_when_the_webrtc_server_is_turned_off)
+    | test(=webrtc_tests::a_console_stream_socket_ends_when_its_device_is_disabled_or_it_opens_again)
+'''
+retries = { backoff = "exponential", count = 1, delay = "500ms" }

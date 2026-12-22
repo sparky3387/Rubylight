@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="simple_reset_title">Yayın ayarları sıfırlansın mı?</string>
+    <string name="simple_reset_message">Özel çözünürlük, kare hızı, bit hızı, kodek, HDR, akıcılık ve görüntü kalitesi ayarlarınız değiştirilir. Her bilgisayara özel otomatik bit hızı tercihleri de silinir. Konsol modu değişmez.</string>
+</resources>

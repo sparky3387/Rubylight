@@ -231,6 +231,59 @@ fn no_map_while_the_rate_control_settles() {
 }
 
 #[test]
+fn undoing_a_shed_frame_restores_its_focus_effects_and_drops_its_ask() {
+    // Accepted frames settle the state and use fresh maps, so `last`,
+    // `stats` and the settle count all stand somewhere real.
+    let mut state = State::default();
+    for frame in 0..40u64 {
+        state.frame(false, false, false, Some(Some((frame + 1, false))));
+    }
+    assert_eq!(state.settled, 40);
+    assert_eq!(state.last, 40);
+    // An earlier frame's ask is still queued for its feedback.
+    state.since_verify = 2;
+    state.asked.push_back(Ask {
+        pts: 39,
+        importance: None,
+        keep: false,
+    });
+    let stats_before = state.stats;
+    let undo = state.undo_snapshot();
+
+    // The shed frame: attached a fresh map, queued its own ask, and set
+    // the verify cadence running -- then SubmitInput shed it.
+    assert_eq!(
+        state.frame(false, false, false, Some(Some((41, false)))),
+        Some(Pick::Attach)
+    );
+    state.since_verify = 0;
+    state.asked.push_back(Ask {
+        pts: 40,
+        importance: None,
+        keep: false,
+    });
+
+    // Undoing it restores the predecessor state and drops only its ask:
+    // the next frame at the same index re-derives its pick and ask, and
+    // the earlier frame's queued ask still gets its feedback.
+    state.undo_frame(undo, 40);
+    assert_eq!(state.settled, 40);
+    assert_eq!(state.last, 40);
+    assert_eq!(state.stats, stats_before);
+    assert_eq!(state.since_verify, 2);
+    assert_eq!(state.asked.len(), 1);
+    assert_eq!(state.asked.front().unwrap().pts, 39);
+
+    // A settle reset to zero is not rewound: an unasked keyframe during
+    // the wait resets it the same way, and that reset must stand.
+    let undo = state.undo_snapshot();
+    state.frame(false, true, false, Some(Some((9, false))));
+    assert_eq!(state.settled, 0);
+    state.undo_frame(undo, 41);
+    assert_eq!(state.settled, 0);
+}
+
+#[test]
 fn a_failed_map_turns_focus_off_once() {
     let mut state = State {
         settings: Some(crate::compute::FocusSettings {

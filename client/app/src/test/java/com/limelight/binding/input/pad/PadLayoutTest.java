@@ -580,4 +580,39 @@ public class PadLayoutTest {
         assertFalse(hidden.spec(PadLayout.Control.POINTER_PAD).placed());
         assertEquals("v1", new PadLayout().serialize());
     }
+
+    @Test public void controllerButtonDragAimPersistsAndIgnoresNonButtons() {
+        PadLayout layout = new PadLayout();
+        assertTrue(PadLayout.Control.RT.supportsDragAim());
+        assertTrue(PadLayout.Control.A.supportsDragAim());
+        assertTrue(PadLayout.Control.DPAD_UP.supportsDragAim());
+        assertTrue(PadLayout.Control.L3.supportsDragAim());
+        assertFalse(PadLayout.Control.LEFT_STICK.supportsDragAim());
+        assertFalse(PadLayout.Control.FACE.supportsDragAim());
+        assertFalse(PadLayout.Control.DPAD.supportsDragAim());
+        assertFalse(PadLayout.Control.POINTER_PAD.supportsDragAim());
+        assertFalse(PadLayout.Control.LEFT_PAD.supportsDragAim());
+
+        layout.setDragAim(PadLayout.Control.RT, true);
+        layout.setDragAim(PadLayout.Control.A, true);
+        layout.setHaptic(PadLayout.Control.A, PadHapticStyle.HEAVY);
+        layout.setDragAim(PadLayout.Control.LEFT_STICK, true);
+        assertTrue(layout.spec(PadLayout.Control.RT).dragAim);
+        assertTrue(layout.spec(PadLayout.Control.A).dragAim);
+        assertFalse(layout.spec(PadLayout.Control.LEFT_STICK).dragAim);
+        assertFalse(layout.isDefault());
+
+        String serialized = layout.serialize();
+        PadLayout parsed = PadLayout.parse(serialized);
+        assertTrue(parsed.spec(PadLayout.Control.RT).dragAim);
+        assertTrue(parsed.spec(PadLayout.Control.A).dragAim);
+        assertEquals(PadHapticStyle.HEAVY, parsed.spec(PadLayout.Control.A).haptic);
+        assertEquals(PadHapticStyle.INHERIT, parsed.spec(PadLayout.Control.RT).haptic);
+        assertFalse(parsed.spec(PadLayout.Control.LEFT_STICK).dragAim);
+        assertEquals(PadLayoutCodec.WireMatch.SAME, PadLayoutCodec.compareWire(layout, parsed));
+
+        // Corrupt/non-button eleventh field must be ignored when parsing.
+        PadLayout ignored = PadLayout.parse("v1|LEFT_STICK,-,-,1.000,100,0,1.000,1.000,1.00,,1");
+        assertFalse(ignored.spec(PadLayout.Control.LEFT_STICK).dragAim);
+    }
 }

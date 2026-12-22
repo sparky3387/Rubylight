@@ -34,7 +34,7 @@ test('with nothing typed: recent entries, top games and devices, everyday pages,
   assert.deepEqual(groups.map(group => group.title), ['Games', 'Devices', 'Pages', 'Host actions', 'Diagnostics']);
   assert.deepEqual(labels(groups, 'games'), ['Portal 2', 'The Witcher 3']);
   assert.deepEqual(labels(groups, 'devices'), ['Pixel 9', 'Living room TV', 'Old tablet']);
-  assert.deepEqual(labels(groups, 'pages'), ['Home', 'Games', 'Devices', 'Settings', 'Help']);
+  assert.deepEqual(labels(groups, 'pages'), ['Home', 'Games', 'Workstations', 'Devices', 'Settings', 'Help']);
   assert.deepEqual(labels(groups, 'actions'),
     ['Pair a device', 'Sync games now', 'Restore displays', 'Use the light theme', 'Use the dark theme', 'Restart Rubylight']);
   assert.deepEqual(labels(groups, 'diagnostics'), ['Troubleshoot', 'Sessions', 'Logs', 'Download support bundle']);
@@ -98,7 +98,7 @@ test('games carry their cover, devices their state, and Enter says what it does'
 test('the palette draws its groups, the legend and nothing a mod is named by', () => {
   const out = render(QuickSwitcher, { props: { open: true, theme: 'dark' } }).body;
   for (const title of ['Pages', 'Host actions', 'Diagnostics']) assert.match(out, new RegExp(`class="group-title[^"]*"[^>]*>${title}<`));
-  assert.equal((out.match(/role="option"/g) ?? []).length, 15);
+  assert.equal((out.match(/role="option"/g) ?? []).length, 16);
   assert.match(out, /Use the light theme/);
   assert.match(out, /Follow the system theme/);
   assert.doesNotMatch(out, /Use the dark theme/);

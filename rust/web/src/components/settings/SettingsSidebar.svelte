@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import Icon from '../Icon.svelte';
   import type { SettingsTab, TabId } from '../../lib/settings-schema';
 
@@ -8,6 +9,7 @@
     activeId,
     browsingResults,
     changedIn,
+    filters,
     onopen,
     onsearchinput,
   }: {
@@ -16,6 +18,7 @@
     activeId: TabId;
     browsingResults: boolean;
     changedIn: Partial<Record<TabId, number>>;
+    filters: Snippet;
     onopen: (id: string, event?: MouseEvent) => void;
     onsearchinput: () => void;
   } = $props();
@@ -37,7 +40,7 @@
   </div>
 
   <label class="picker">
-    <span>Settings tab</span>
+    <span class="visually-hidden">Settings tab</span>
     <select aria-label="Settings tab" class="select" onchange={(event) => onopen(event.currentTarget.value)}>
       {#if browsingResults}<option value="" disabled selected>All tabs</option>{/if}
       {#each tabs as tab (tab.id)}
@@ -71,6 +74,7 @@
       {/each}
     </ul>
   </nav>
+  <div class="filters">{@render filters()}</div>
 </div>
 
 <style>
@@ -80,8 +84,11 @@
     display: grid;
     gap: var(--space-3);
     min-width: 0;
+    max-height: calc(100dvh - var(--sticky-top, 0px) - 2 * var(--space-4));
+    overflow-y: auto;
+    padding: var(--space-1);
+    margin: calc(-1 * var(--space-1));
   }
-  /* As wide as the search on the Settings home, so the two pages line up. */
   .search {
     max-width: 640px;
     position: relative;
@@ -89,13 +96,13 @@
   }
   .search :global(svg) {
     position: absolute;
-    inset-inline-start: calc(var(--space-2) + 2px);
+    inset-inline-start: var(--space-3);
     top: 50%;
     transform: translateY(-50%);
     pointer-events: none;
   }
   .search .input {
-    padding-inline-start: var(--space-6);
+    padding-inline-start: calc(var(--space-6) + var(--space-1));
   }
   .picker {
     display: none;
@@ -125,8 +132,13 @@
   }
   .tabs a[aria-current='page'] {
     background: var(--panel);
-    color: var(--ink);
-    box-shadow: var(--mark-tab);
+    color: var(--accent-text);
+    box-shadow: var(--mark-accent);
+  }
+  .filters {
+    display: grid;
+    border-block-start: 1px solid var(--line);
+    padding: var(--space-2) var(--space-3) 0;
   }
   .name {
     display: flex;
@@ -145,6 +157,8 @@
   @container (max-width: 820px) {
     .side {
       position: static;
+      max-height: none;
+      overflow: visible;
       grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
       align-items: end;
     }
@@ -154,10 +168,19 @@
     .tabs {
       display: none;
     }
+    .filters {
+      grid-column: 1 / -1;
+      padding: 0;
+      border: 0;
+      display: flex;
+      gap: var(--space-5);
+      flex-wrap: wrap;
+    }
   }
-  @media (max-width: 520px) {
+  @container (max-width: 500px) {
     .side {
       grid-template-columns: minmax(0, 1fr);
     }
+    .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(150px, 100%), 1fr)); gap: 0 var(--space-4); }
   }
 </style>

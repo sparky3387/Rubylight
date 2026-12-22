@@ -18,18 +18,22 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::Win32::{
-    Foundation::{ERROR_IO_PENDING, HANDLE, WAIT_OBJECT_0},
+    Foundation::{ERROR_IO_PENDING, HANDLE, WAIT_EVENT, WAIT_OBJECT_0},
     Storage::FileSystem::{FILE_FLAG_OVERLAPPED, ReadFile, SECURITY_IDENTIFICATION, WriteFile},
     System::{
         IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
         Pipes::{GetNamedPipeServerSessionId, PeekNamedPipe, WaitNamedPipeW},
         Registry::{HKEY_LOCAL_MACHINE, HKEY_USERS},
         RemoteDesktop::ProcessIdToSessionId,
-        Threading::{CreateEventW, GetCurrentProcessId, WaitForSingleObject},
+        Threading::{
+            CreateEventW, GetCurrentProcessId, INFINITE, ResetEvent, SetEvent,
+            WaitForMultipleObjects, WaitForSingleObject,
+        },
     },
 };
 
 const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
+const PIPE_READ_CHUNK_BYTES: usize = 64 * 1024;
 const PIPE_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 use crate::steam::registry_string;
@@ -284,23 +288,95 @@ fn pipe_event() -> Result<OwnedHandle> {
         ))
     }
 }
-fn overlapped_read(file: &File, buf: &mut [u8]) -> Result<usize> {
-    let event = pipe_event()?;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeedOutcome {
+    Continue,
+    Overflow,
+    ReceiverClosed,
+}
+
+fn feed_pipe_bytes(
+    pending: &mut Vec<u8>,
+    mut incoming: &[u8],
+    max_pending_bytes: usize,
+    mut on_line: impl FnMut(String) -> bool,
+) -> FeedOutcome {
+    while let Some(end) = incoming.iter().position(|b| *b == b'\n') {
+        let rest = &incoming[..=end];
+        if pending.len().saturating_add(rest.len()) > max_pending_bytes {
+            return FeedOutcome::Overflow;
+        }
+        pending.extend_from_slice(rest);
+        let line = String::from_utf8_lossy(pending)
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
+        pending.clear();
+        if !line.is_empty() && !on_line(line) {
+            return FeedOutcome::ReceiverClosed;
+        }
+        incoming = &incoming[end + 1..];
+    }
+    if pending.len().saturating_add(incoming.len()) > max_pending_bytes {
+        return FeedOutcome::Overflow;
+    }
+    pending.extend_from_slice(incoming);
+    FeedOutcome::Continue
+}
+
+fn overlapped_read_or_stop(
+    file: &File,
+    buf: &mut [u8],
+    io_event: &OwnedHandle,
+    stop_event: &OwnedHandle,
+    stop: &AtomicBool,
+) -> Result<Option<usize>> {
+    if stop.load(Ordering::Acquire) {
+        return Ok(None);
+    }
+    // SAFETY: `io_event` is an owned manual-reset event valid through this function.
+    unsafe { ResetEvent(HANDLE(io_event.as_raw_handle()))? };
     let mut ov = OVERLAPPED {
-        hEvent: HANDLE(event.as_raw_handle()),
+        hEvent: HANDLE(io_event.as_raw_handle()),
         ..Default::default()
     };
-    let mut read = 0;
-    // SAFETY: `buf`, `ov`, and `event` remain valid until `GetOverlappedResult(..., true)` returns.
+    let mut read = 0u32;
+    // SAFETY: `buf`, `ov`, and `io_event` remain valid until `GetOverlappedResult(..., true)` returns.
     unsafe {
-        if let Err(error) = ReadFile(handle(file), Some(buf), None, Some(&mut ov))
-            && error.code() != ERROR_IO_PENDING.to_hresult()
-        {
-            return Err(error.into());
+        match ReadFile(handle(file), Some(buf), None, Some(&mut ov)) {
+            Ok(()) => {
+                GetOverlappedResult(handle(file), &ov, &mut read, true)?;
+                return Ok(Some(read as usize));
+            }
+            Err(error) if error.code() == ERROR_IO_PENDING.to_hresult() => {}
+            Err(error) => {
+                if stop.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                return Err(error.into());
+            }
         }
-        GetOverlappedResult(handle(file), &ov, &mut read, true)?;
+        let handles = [
+            HANDLE(io_event.as_raw_handle()),
+            HANDLE(stop_event.as_raw_handle()),
+        ];
+        let waited = WaitForMultipleObjects(&handles, false, INFINITE);
+        if waited == WAIT_OBJECT_0 {
+            match GetOverlappedResult(handle(file), &ov, &mut read, true) {
+                Ok(()) => Ok(Some(read as usize)),
+                Err(_) if stop.load(Ordering::Acquire) => Ok(None),
+                Err(error) => Err(error.into()),
+            }
+        } else if waited == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
+            let _ = CancelIoEx(handle(file), Some(&ov));
+            let _ = GetOverlappedResult(handle(file), &ov, &mut read, true);
+            Ok(None)
+        } else {
+            let error = windows::core::Error::from_thread();
+            let _ = CancelIoEx(handle(file), Some(&ov));
+            let _ = GetOverlappedResult(handle(file), &ov, &mut read, true);
+            Err(error.into())
+        }
     }
-    Ok(read as usize)
 }
 fn overlapped_write(file: &File, data: &[u8], timeout: Duration) -> Result<()> {
     let event = pipe_event()?;
@@ -335,6 +411,7 @@ pub struct Pipe {
     file: Arc<File>,
     pub lines: mpsc::Receiver<String>,
     stop: Arc<AtomicBool>,
+    stop_event: Arc<OwnedHandle>,
     reader: Option<std::thread::JoinHandle<()>>,
 }
 impl Pipe {
@@ -388,43 +465,41 @@ impl Pipe {
         let file = Arc::new(file);
         let (sender, lines) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(pipe_event()?);
+        let io_event = pipe_event()?;
         let reader = {
-            let (file, stop) = (file.clone(), stop.clone());
+            let (file, stop, stop_event) = (file.clone(), stop.clone(), stop_event.clone());
             std::thread::Builder::new()
                 .name("playnite-pipe".into())
                 .spawn(move || {
                     let mut pending = Vec::new();
+                    let mut chunk = vec![0u8; PIPE_READ_CHUNK_BYTES];
                     while !stop.load(Ordering::Acquire) {
-                        let read = match available(&file) {
-                            Ok(0) => Ok(0),
-                            Ok(count) => {
-                                let mut chunk = vec![0; count.min(1 << 20) as usize];
-                                overlapped_read(&file, &mut chunk).inspect(|&n| {
-                                    if pending.len() + n <= MAX_PENDING_BYTES {
-                                        pending.extend_from_slice(&chunk[..n]);
-                                    }
-                                })
-                            }
-                            Err(error) => Err(error),
-                        };
-                        match read {
-                            Ok(0) => std::thread::sleep(Duration::from_millis(30)),
-                            Ok(n) if pending.len() + n > MAX_PENDING_BYTES => {
-                                tracing::warn!(
-                                    limit = MAX_PENDING_BYTES,
-                                    "Playnite data pipe line exceeded maximum size; closing"
-                                );
-                                return;
-                            }
-                            Ok(_) => {
-                                while let Some(end) = pending.iter().position(|b| *b == b'\n') {
-                                    let line: Vec<u8> = pending.drain(..=end).collect();
-                                    let line = String::from_utf8_lossy(&line)
-                                        .trim_end_matches(['\r', '\n'])
-                                        .to_owned();
-                                    if !line.is_empty() && sender.send(line).is_err() {
+                        match overlapped_read_or_stop(
+                            &file,
+                            &mut chunk,
+                            &io_event,
+                            &stop_event,
+                            &stop,
+                        ) {
+                            Ok(None) => return,
+                            Ok(Some(0)) => {}
+                            Ok(Some(n)) => {
+                                match feed_pipe_bytes(
+                                    &mut pending,
+                                    &chunk[..n],
+                                    MAX_PENDING_BYTES,
+                                    |line| sender.send(line).is_ok(),
+                                ) {
+                                    FeedOutcome::Continue => {}
+                                    FeedOutcome::Overflow => {
+                                        tracing::warn!(
+                                            limit = MAX_PENDING_BYTES,
+                                            "Playnite data pipe line exceeded maximum size; closing"
+                                        );
                                         return;
                                     }
+                                    FeedOutcome::ReceiverClosed => return,
                                 }
                             }
                             // Closed: the receiver sees the channel end.
@@ -440,6 +515,7 @@ impl Pipe {
             file,
             lines,
             stop,
+            stop_event,
             reader: Some(reader),
         };
         pipe.send(hello)
@@ -455,6 +531,8 @@ impl Pipe {
 impl Drop for Pipe {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
+        // SAFETY: `self.stop_event` stays live until the reader thread finishes.
+        let _ = unsafe { SetEvent(HANDLE(self.stop_event.as_raw_handle())) };
         // SAFETY: `self.file` stays live across CancelIoEx, unblocking any pending overlapped I/O.
         let _ = unsafe { CancelIoEx(handle(&self.file), None) };
         if let Some(reader) = self.reader.take() {

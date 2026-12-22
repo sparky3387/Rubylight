@@ -203,9 +203,10 @@ public class GameRecoveryMoveTest {
             assertFalse(ReflectionHelpers.<Boolean>getField(game, "recoveryHandoffInProgress"));
             assertTrue(ReflectionHelpers.<Boolean>getField(game, "recoveryCancelledOnPause"));
             game.onResume();
-            assertEquals(game.getString(R.string.stream_recovery_paused), promptMessage(game));
+            assertEquals(game.getString(R.string.stream_recovery_paused),
+                    game.streamMenu.<android.widget.TextView>findViewById(R.id.conn_error_message).getText().toString());
             // Its Reconnect stands in for the press it replaced, which could not start a closed game.
-            promptButton(game, android.content.DialogInterface.BUTTON_POSITIVE).performClick();
+            game.streamMenu.findViewById(R.id.conn_retry).performClick();
             awaitOnUi(() -> game.isFinishing());
             assertResumesOnly(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
         } finally {
@@ -240,8 +241,9 @@ public class GameRecoveryMoveTest {
             assertFalse(ReflectionHelpers.<Boolean>getField(game, "recoveryHandoffInProgress"));
             assertTrue(ReflectionHelpers.<Boolean>getField(game, "recoveryCancelledOnPause"));
             game.onResume();
-            assertEquals(game.getString(R.string.stream_recovery_paused), promptMessage(game));
-            promptButton(game, android.content.DialogInterface.BUTTON_POSITIVE).performClick();
+            assertEquals(game.getString(R.string.stream_recovery_paused),
+                    game.streamMenu.<android.widget.TextView>findViewById(R.id.conn_error_message).getText().toString());
+            game.streamMenu.findViewById(R.id.conn_retry).performClick();
             awaitOnUi(() -> game.isFinishing());
             assertResumesOnly(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
         } finally {

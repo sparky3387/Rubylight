@@ -88,7 +88,7 @@ def build(work):
     for variant in ('default', 'query0'):
         patch.write_text(original if variant == 'default' else original.replace(before, after))
         command(['pwsh', '-NoProfile', '-File', r'C:\src\cargo-one.ps1', 'build', '--release', '--locked',
-                 '--manifest-path', source / 'Cargo.toml', '-p', 'butterpollo-probes', '--bin', 'amf_quality',
+                 '--manifest-path', source / 'Cargo.toml', '-p', 'butterpollo-probes', '--features', 'dev-probes', '--bin', 'amf_quality',
                  '-p', 'butterpollo', '--bin', 'butterpollo', '-j', '2'], work, 'build-' + variant, timeout=1200)
         destination = cache / variant
         destination.mkdir(parents=True, exist_ok=True)

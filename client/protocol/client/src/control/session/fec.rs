@@ -1,5 +1,6 @@
 //! Control-stream FEC reporting, frame-loss accounting, and Frame Warp dispatch helpers for [`ControlSession`].
 
+use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use rubylight_protocol::fec_report::{FecSummaryTally, FecTally, MIN_INTERVAL_MS};
@@ -11,7 +12,45 @@ use crate::control::wire::ptype;
 use crate::video::FecBlock;
 
 pub(super) const REFERENCE_FRAME_QUEUE_BOUND: usize = 64;
-pub(super) const FEC_STATUS_QUEUE_BOUND: usize = 8;
+// A full ping interval at 240 Hz, even with four blocks per frame. Normally
+// the control driver polls between frames and sends much smaller batches.
+pub(super) const FEC_STATUS_QUEUE_BOUND: usize = 24 * 4;
+const FEC_STATUS_BATCH: usize = 8;
+
+#[derive(Default)]
+pub(super) struct FecStatuses {
+    failed: VecDeque<FrameFecStatus>,
+    repaired: VecDeque<FrameFecStatus>,
+    dropped_failed: u64,
+    dropped_repaired: u64,
+}
+
+impl FecStatuses {
+    fn push(&mut self, status: FrameFecStatus) {
+        let failed = status
+            .received_data_packets
+            .saturating_add(status.received_parity_packets)
+            < status.total_data_packets;
+        if self.failed.len() + self.repaired.len() == FEC_STATUS_QUEUE_BOUND {
+            // Evict repairs first. Within a class, keep the freshest evidence.
+            if self.repaired.pop_front().is_some() {
+                self.dropped_repaired = self.dropped_repaired.saturating_add(1);
+            } else if failed {
+                self.failed.pop_front();
+                self.dropped_failed = self.dropped_failed.saturating_add(1);
+            } else {
+                self.dropped_repaired = self.dropped_repaired.saturating_add(1);
+                return;
+            }
+        }
+        if failed {
+            self.failed.push_back(status);
+        } else {
+            self.repaired.push_back(status);
+        }
+    }
+}
+
 const CONN_IMMEDIATE_POOR_LOSS_RATE: u32 = 30;
 const CONN_CONSECUTIVE_POOR_LOSS_RATE: u32 = 15;
 const CONN_OKAY_LOSS_RATE: u32 = 5;
@@ -69,7 +108,12 @@ impl ControlSession {
     /// The video stream completed a frame; long-term reference frames are acknowledged to
     /// Sunshine hosts when RFI is on.
     pub fn frame_complete(&mut self, frame: u32, long_term_reference: bool) {
-        self.last_good_frame = frame;
+        if self
+            .last_good_frame
+            .is_none_or(|last| (frame.wrapping_sub(last) as i32) > 0)
+        {
+            self.last_good_frame = Some(frame);
+        }
         self.interval_good_frames = self.interval_good_frames.wrapping_add(1);
         if long_term_reference
             && self.caps.is_sunshine()
@@ -144,7 +188,8 @@ impl ControlSession {
         self.last_seen_frame = frame;
     }
 
-    /// Queues a per-frame FEC report for the next ping (Sunshine only, best effort).
+    /// Queues a per-block FEC status (Sunshine only, best effort). The independent
+    /// 0x5510 and 0x5539 tallies still count blocks when this queue overflows.
     pub fn frame_fec_status(&mut self, status: FrameFecStatus) {
         // V+ counts the block toward its 0x5510 summary from the same final status.
         if self.options.fec_summaries {
@@ -155,8 +200,35 @@ impl ControlSession {
                 status.received_data_packets,
             );
         }
-        if self.caps.is_sunshine() && self.fec_statuses.len() < FEC_STATUS_QUEUE_BOUND {
-            self.fec_statuses.push_back(status);
+        if self.caps.is_sunshine() {
+            self.fec_statuses.push(status);
+        }
+    }
+
+    /// Counts of repaired and unrecoverable statuses dropped since stream start.
+    pub fn fec_status_overflow(&self) -> (u64, u64) {
+        (
+            self.fec_statuses.dropped_repaired,
+            self.fec_statuses.dropped_failed,
+        )
+    }
+
+    /// The driver drains transmit after each poll. Send failures on this poll
+    /// and batch repairs only until the next ping or a full batch.
+    pub(super) fn flush_fec_statuses(&mut self, ping: bool) {
+        if !ping
+            && self.fec_statuses.failed.is_empty()
+            && self.fec_statuses.repaired.len() < FEC_STATUS_BATCH
+        {
+            return;
+        }
+        while let Some(status) = self
+            .fec_statuses
+            .failed
+            .pop_front()
+            .or_else(|| self.fec_statuses.repaired.pop_front())
+        {
+            self.queue(&ClientMessage::FrameFecStatus(status));
         }
     }
 

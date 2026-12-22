@@ -2,11 +2,15 @@
 //! ones `callbacks.c` calls, so the renderers and the connection listener serve both engines
 //! unchanged. Session threads attach to the VM on first use and detach when they end.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JStaticMethodID, JValue};
+use jni::objects::{
+    AsJArrayRaw, GlobalRef, JBooleanArray, JByteArray, JClass, JFloatArray, JIntArray, JLongArray,
+    JObject, JShortArray, JStaticMethodID, JValue,
+};
 use jni::signature::{Primitive, ReturnType};
-use jni::sys::{jboolean, jvalue};
+use jni::sys::{jboolean, jbyteArray, jfloatArray, jintArray, jlongArray, jvalue};
 use jni::{JNIEnv, JavaVM};
 
 use crate::platform;
@@ -139,7 +143,7 @@ pub fn init(env: &mut JNIEnv, class: &JClass) -> jni::errors::Result<()> {
         cursor_state: id("bridgeClCursorState", "(IIIIIIII)V")?,
         steam_haptic: id("bridgeClSteamHaptic", "(S[B)V")?,
         steam_settings: id("bridgeClSteamSettings", "(SB[B)V")?,
-        text_input: id("bridgeClTextInput", "(IIII)V")?,
+        text_input: id("bridgeClTextInput", "(IIIIIIII)V")?,
         usb_changed: id("bridgeClUsbChanged", "()V")?,
         clipboard_sync: id("bridgeClClipboardSync", "(Ljava/lang/String;)V")?,
         clipboard_sync_image: id("bridgeClClipboardSyncImage", "([BLjava/lang/String;)V")?,
@@ -198,8 +202,25 @@ pub fn jbytes(bytes: &[u8]) -> &[i8] {
     unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast(), bytes.len()) }
 }
 
+/// Java exceptions described so far: only the first few print, so a callback that
+/// throws per frame cannot flood the log (the callers still clear and count it).
+static EXCEPTION_DESCRIBES: AtomicU64 = AtomicU64::new(0);
+
+fn describe_exception(env: &mut JNIEnv) {
+    if EXCEPTION_DESCRIBES.fetch_add(1, Ordering::Relaxed) < 10 {
+        let _ = env.exception_describe();
+    }
+}
+
 impl Bridge {
     /// This thread's JNIEnv, attaching it until it exits if needed.
+    ///
+    /// The attach is permanent by design today: [`Bridge::env`] hands the `JNIEnv` to
+    /// callers across the renderers and listener, and switching to the scoped
+    /// `attach_current_thread` guard (as the console transport does) means changing
+    /// that return type everywhere. Whether permanently attached session threads
+    /// accumulate in the VM across stream cycles still needs on-device verification
+    /// (thread count over repeated start/stop cycles); until then, not restructured.
     pub fn env(&self) -> Option<JNIEnv<'_>> {
         match self.vm.attach_current_thread_permanently() {
             Ok(env) => Some(env),
@@ -223,7 +244,7 @@ impl Bridge {
     ) -> Option<i32> {
         let result = unsafe { env.call_static_method_unchecked(self.class(), method, ret, args) };
         if env.exception_check().unwrap_or(false) {
-            let _ = env.exception_describe();
+            describe_exception(env);
             let _ = env.exception_clear();
             return None;
         }
@@ -253,6 +274,16 @@ impl Bridge {
         }
     }
 
+    /// Runs `f` on this thread's JNIEnv without pushing/popping a local reference frame.
+    /// Callers MUST only invoke primitive-argument / primitive-return callbacks that allocate
+    /// zero local JNI references on the hot path.
+    pub fn with_attached<R: Default>(&self, f: impl FnOnce(&mut JNIEnv) -> R) -> R {
+        let Some(mut env) = self.env() else {
+            return R::default();
+        };
+        f(&mut env)
+    }
+
     /// Runs `f` in a local reference frame on this thread's JNIEnv, so long-lived session
     /// threads do not accumulate local references.
     pub fn with_env<R: Default>(&self, f: impl FnOnce(&mut JNIEnv) -> jni::errors::Result<R>) -> R {
@@ -263,7 +294,7 @@ impl Bridge {
             Ok(value) => value,
             Err(e) => {
                 if env.exception_check().unwrap_or(false) {
-                    let _ = env.exception_describe();
+                    describe_exception(&mut env);
                     let _ = env.exception_clear();
                 }
                 platform::error(&format!("JNI call failed: {e}"));
@@ -277,11 +308,161 @@ fn exact_key16(bytes: Vec<u8>) -> Option<[u8; 16]> {
     bytes.try_into().ok()
 }
 
-pub(crate) fn key16(env: &mut JNIEnv, array: &JByteArray) -> Option<[u8; 16]> {
+/// Clears any pending JNI exception when `res` is `Err` so failed array/string calls never
+/// leak an active exception across subsequent JNI calls or return to Java.
+pub(crate) fn clear_err<T>(env: &JNIEnv, res: jni::errors::Result<T>) -> Option<T> {
+    match res {
+        Ok(value) => Some(value),
+        Err(_) => {
+            let _ = env.exception_clear();
+            None
+        }
+    }
+}
+
+pub(crate) fn array_len<'local, A>(env: &JNIEnv, array: &A) -> Option<usize>
+where
+    A: AsRef<JObject<'local>> + AsJArrayRaw<'local>,
+{
+    if array.as_ref().is_null() {
+        return None;
+    }
+    let len = clear_err(env, env.get_array_length(array))?;
+    usize::try_from(len).ok()
+}
+
+pub(crate) fn byte_array_vec(env: &JNIEnv, array: &JByteArray) -> Option<Vec<u8>> {
     if array.is_null() {
         return None;
     }
-    let bytes = env.convert_byte_array(array).ok()?;
+    clear_err(env, env.convert_byte_array(array))
+}
+
+pub(crate) fn read_ints(env: &JNIEnv, array: &JIntArray, dst: &mut [i32]) -> bool {
+    array_len(env, array).is_some_and(|len| len >= dst.len())
+        && read_ints_unchecked(env, array, dst)
+}
+
+pub(crate) fn read_ints_unchecked(env: &JNIEnv, array: &JIntArray, dst: &mut [i32]) -> bool {
+    clear_err(env, env.get_int_array_region(array, 0, dst)).is_some()
+}
+
+pub(crate) fn read_longs(env: &JNIEnv, array: &JLongArray, dst: &mut [i64]) -> bool {
+    array_len(env, array).is_some_and(|len| len >= dst.len())
+        && clear_err(env, env.get_long_array_region(array, 0, dst)).is_some()
+}
+
+pub(crate) fn read_floats(env: &JNIEnv, array: &JFloatArray, dst: &mut [f32]) -> bool {
+    array_len(env, array).is_some_and(|len| len >= dst.len())
+        && clear_err(env, env.get_float_array_region(array, 0, dst)).is_some()
+}
+
+pub(crate) fn read_shorts(env: &JNIEnv, array: &JShortArray, dst: &mut [i16]) -> bool {
+    array_len(env, array).is_some_and(|len| len >= dst.len())
+        && read_shorts_unchecked(env, array, dst)
+}
+
+pub(crate) fn read_shorts_unchecked(env: &JNIEnv, array: &JShortArray, dst: &mut [i16]) -> bool {
+    clear_err(env, env.get_short_array_region(array, 0, dst)).is_some()
+}
+
+pub(crate) fn read_bytes_unchecked(env: &JNIEnv, array: &JByteArray, dst: &mut [u8]) -> bool {
+    // SAFETY: `dst` is valid for `dst.len()` writable bytes and `i8` has identical layout to `u8`.
+    let signed = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast(), dst.len()) };
+    clear_err(env, env.get_byte_array_region(array, 0, signed)).is_some()
+}
+
+pub(crate) fn read_booleans(env: &JNIEnv, array: &JBooleanArray, dst: &mut [u8]) -> bool {
+    array_len(env, array).is_some_and(|len| len >= dst.len())
+        && clear_err(env, env.get_boolean_array_region(array, 0, dst)).is_some()
+}
+
+pub(crate) fn write_ints(env: &JNIEnv, out: &JIntArray, values: &[i32]) -> bool {
+    array_len(env, out).is_some_and(|len| len >= values.len())
+        && write_ints_unchecked(env, out, values)
+}
+
+pub(crate) fn write_ints_unchecked(env: &JNIEnv, out: &JIntArray, values: &[i32]) -> bool {
+    clear_err(env, env.set_int_array_region(out, 0, values)).is_some()
+}
+
+pub(crate) fn write_longs(env: &JNIEnv, out: &JLongArray, values: &[i64]) -> bool {
+    array_len(env, out).is_some_and(|len| len >= values.len())
+        && write_longs_unchecked(env, out, values)
+}
+
+pub(crate) fn write_longs_unchecked(env: &JNIEnv, out: &JLongArray, values: &[i64]) -> bool {
+    clear_err(env, env.set_long_array_region(out, 0, values)).is_some()
+}
+
+pub(crate) fn write_floats(env: &JNIEnv, out: &JFloatArray, values: &[f32]) -> bool {
+    array_len(env, out).is_some_and(|len| len >= values.len())
+        && clear_err(env, env.set_float_array_region(out, 0, values)).is_some()
+}
+
+pub(crate) fn write_shorts(env: &JNIEnv, out: &JShortArray, values: &[i16]) -> bool {
+    array_len(env, out).is_some_and(|len| len >= values.len())
+        && write_shorts_unchecked(env, out, values)
+}
+
+pub(crate) fn write_shorts_unchecked(env: &JNIEnv, out: &JShortArray, values: &[i16]) -> bool {
+    clear_err(env, env.set_short_array_region(out, 0, values)).is_some()
+}
+
+pub(crate) fn write_bytes(env: &JNIEnv, out: &JByteArray, values: &[u8]) -> bool {
+    array_len(env, out).is_some_and(|len| len >= values.len())
+        && write_bytes_unchecked(env, out, values)
+}
+
+pub(crate) fn write_bytes_unchecked(env: &JNIEnv, out: &JByteArray, values: &[u8]) -> bool {
+    clear_err(env, env.set_byte_array_region(out, 0, jbytes(values))).is_some()
+}
+
+pub(crate) fn new_int_array(env: &JNIEnv, values: &[i32]) -> jintArray {
+    let Ok(len) = i32::try_from(values.len()) else {
+        return std::ptr::null_mut();
+    };
+    let Some(arr) = clear_err(env, env.new_int_array(len)) else {
+        return std::ptr::null_mut();
+    };
+    if clear_err(env, env.set_int_array_region(&arr, 0, values)).is_none() {
+        return std::ptr::null_mut();
+    }
+    arr.into_raw()
+}
+
+pub(crate) fn new_long_array(env: &JNIEnv, values: &[i64]) -> jlongArray {
+    let Ok(len) = i32::try_from(values.len()) else {
+        return std::ptr::null_mut();
+    };
+    let Some(arr) = clear_err(env, env.new_long_array(len)) else {
+        return std::ptr::null_mut();
+    };
+    if clear_err(env, env.set_long_array_region(&arr, 0, values)).is_none() {
+        return std::ptr::null_mut();
+    }
+    arr.into_raw()
+}
+
+pub(crate) fn new_float_array(env: &JNIEnv, values: &[f32]) -> jfloatArray {
+    let Ok(len) = i32::try_from(values.len()) else {
+        return std::ptr::null_mut();
+    };
+    let Some(arr) = clear_err(env, env.new_float_array(len)) else {
+        return std::ptr::null_mut();
+    };
+    if clear_err(env, env.set_float_array_region(&arr, 0, values)).is_none() {
+        return std::ptr::null_mut();
+    }
+    arr.into_raw()
+}
+
+pub(crate) fn new_byte_array(env: &JNIEnv, bytes: &[u8]) -> jbyteArray {
+    clear_err(env, env.byte_array_from_slice(bytes)).map_or(std::ptr::null_mut(), |a| a.into_raw())
+}
+
+pub(crate) fn key16(env: &mut JNIEnv, array: &JByteArray) -> Option<[u8; 16]> {
+    let bytes = byte_array_vec(env, array)?;
     exact_key16(bytes)
 }
 
@@ -293,7 +474,8 @@ pub(crate) fn string(env: &mut JNIEnv, value: &jni::objects::JString) -> Option<
     if value.is_null() {
         return None;
     }
-    env.get_string(value).ok().map(Into::into)
+    let res = env.get_string(value);
+    clear_err(env, res).map(Into::into)
 }
 
 #[cfg(test)]

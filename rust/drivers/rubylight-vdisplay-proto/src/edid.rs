@@ -65,8 +65,8 @@ const DTD_V_SYNC_OFFSET: u32 = 3;
 const DTD_V_SYNC_WIDTH: u32 = 5;
 
 /// The 18-byte detailed timing descriptor for `width`x`height` at `refresh_mhz`. `None` when
-/// the mode does not fit the encoding: a pixel clock above 655.35 MHz (4K120 class) or a
-/// dimension above 12 bits.
+/// the mode does not fit the encoding: a pixel clock outside `10 kHz..=655.35 MHz` (`0` would
+/// encode `[0x00, 0x00]`, an EDID monitor descriptor) or a dimension above 12 bits.
 #[must_use]
 pub fn dtd(width: u32, height: u32, refresh_mhz: u32) -> Option<[u8; 18]> {
     if width == 0 || height == 0 || refresh_mhz == 0 || width > 4095 || height > 4095 {
@@ -75,7 +75,7 @@ pub fn dtd(width: u32, height: u32, refresh_mhz: u32) -> Option<[u8; 18]> {
     let h_total = u64::from(width + DTD_H_BLANK);
     let v_total = u64::from(height + DTD_V_BLANK);
     let clock_10khz = h_total * v_total * u64::from(refresh_mhz) / 10_000_000;
-    let clock_10khz = u16::try_from(clock_10khz).ok()?;
+    let clock_10khz = u16::try_from(clock_10khz).ok().filter(|&c| c > 0)?;
     let mut d = [0u8; 18];
     d[0..2].copy_from_slice(&clock_10khz.to_le_bytes());
     d[2] = (width & 0xFF) as u8;
@@ -169,10 +169,23 @@ pub fn generate(
     edid[SERIAL_OFFSET..SERIAL_OFFSET + 4].copy_from_slice(&serial.to_le_bytes());
     // A rate too fast for the descriptor keeps the resolution at 60 Hz, which the mode
     // list always offers, so Windows' default is not the 1080p placeholder.
-    if let Some(d) = preferred.and_then(|(w, h, r)| dtd(w, h, r).or_else(|| dtd(w, h, 60_000))) {
-        edid[54..72].copy_from_slice(&d);
-    }
-    if let Some((w, h, _)) = preferred {
+    // The panel size stamps the timing actually written: a mode that does not
+    // fit keeps the 1920x1080 placeholder timing, so its size stays the
+    // placeholder's instead of advertising the requested size for it.
+    let written = preferred.and_then(|(w, h, r)| {
+        dtd(w, h, r)
+            .or_else(|| dtd(w, h, 60_000))
+            .map(|d| (d, (w, h)))
+    });
+    let stamp_size = match (preferred, written) {
+        (_, Some((d, size))) => {
+            edid[54..72].copy_from_slice(&d);
+            Some(size)
+        }
+        (Some(_), None) => Some((1920, 1080)),
+        (None, None) => None,
+    };
+    if let Some((w, h)) = stamp_size {
         edid[H_SIZE_CM_OFFSET] = size_cm(w);
         edid[V_SIZE_CM_OFFSET] = size_cm(h);
     }
@@ -300,6 +313,8 @@ mod tests {
         assert!(dtd(3840, 2160, 60_000).is_some());
         assert_eq!(dtd(0, 1080, 60_000), None);
         assert_eq!(dtd(5000, 1080, 10_000), None);
+        assert_eq!(dtd(1, 1, 1_000), None);
+        assert_eq!(dtd(1920, 1080, 1), None);
     }
 
     #[test]
@@ -341,6 +356,13 @@ mod tests {
         }
         let too_large = generate(1, lum, Some((7680, 4320, 60_000)));
         assert_eq!(too_large[54..72], placeholder[54..72]);
+        // The placeholder timing keeps the placeholder's panel size, not the
+        // requested 7680x4320 size stamped over a 1080p timing.
+        assert_eq!(
+            (too_large[0x15], too_large[0x16]),
+            (size_cm(1920), size_cm(1080))
+        );
+        assert_ne!(too_large[0x15], size_cm(7680));
     }
 
     #[test]

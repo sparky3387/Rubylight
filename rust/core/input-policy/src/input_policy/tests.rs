@@ -1,4 +1,23 @@
 use super::*;
+
+#[test]
+fn sdl_gamepad_compatibility_follows_attached_xbox_pads_and_explicit_choices() {
+    let config = Config::default();
+    for (count, automatic) in [(0, false), (1, true), (4, true), (5, false), (16, false)] {
+        assert_eq!(sdl_gamepad_compatibility(&config, count), automatic);
+        for (mode, expected) in [("auto", automatic), ("on", true), ("off", false)] {
+            let mut config = Config::parse(&format!("sdl_gamepad_compatibility={mode}\n")).unwrap();
+            assert_eq!(
+                sdl_gamepad_compatibility(&config, count),
+                expected,
+                "{mode} {count}"
+            );
+            config.values.insert("controller".into(), "false".into());
+            assert!(!sdl_gamepad_compatibility(&config, count));
+        }
+    }
+}
+
 /// #74: the chosen ViGEmBus pad is the only one its driver is asked for,
 /// whatever the client is, and the retired names stay VHF pads.
 #[test]
@@ -232,6 +251,72 @@ fn on_screen_steam_controls_never_pick_a_dualsense_by_their_touchpad() {
         );
     }
 }
+
+#[test]
+fn individual_joycon_identities_select_joycon_profiles_and_fall_back_to_switch_pro() {
+    use rubylight_protocol::controller_identity::{
+        NINTENDO, SWITCH_JOYCON_LEFT, SWITCH_JOYCON_PAIR, SWITCH_JOYCON_RIGHT, SWITCH2_JOYCON_LEFT,
+        SWITCH2_JOYCON_RIGHT,
+    };
+    let policy = Policy::resolve(&Config::default()).unwrap();
+    let base_vhf = (1 << (VHF_XBOX_SERIES - 1))
+        | (1 << (VHF_DS4 - 1))
+        | (1 << (VHF_DUALSENSE - 1))
+        | (1 << (VHF_SWITCH - 1));
+    let full_vhf =
+        base_vhf | (1 << (VHF_SWITCH_JOYCON_LEFT - 1)) | (1 << (VHF_SWITCH_JOYCON_RIGHT - 1));
+
+    // Individual Joy-Con (L) / (R) get dedicated VHF Joy-Con profiles when the driver offers them.
+    for pid in [SWITCH_JOYCON_LEFT, SWITCH2_JOYCON_LEFT] {
+        assert_eq!(
+            policy.controller_profile_for(0, 3, 0x30, Some((NINTENDO, pid)), full_vhf, false),
+            Some(VHF_SWITCH_JOYCON_LEFT)
+        );
+        assert_eq!(
+            policy.controller_profile_for(0, 3, 0x30, Some((NINTENDO, pid)), base_vhf, false),
+            Some(VHF_SWITCH),
+            "older drivers without Joy-Con profiles fall back to Switch Pro before DualSense"
+        );
+        assert_eq!(
+            pad_back_grips(0, Some((NINTENDO, pid))),
+            PADDLES[1] | PADDLES[3]
+        );
+    }
+    for pid in [SWITCH_JOYCON_RIGHT, SWITCH2_JOYCON_RIGHT] {
+        assert_eq!(
+            policy.controller_profile_for(0, 3, 0x30, Some((NINTENDO, pid)), full_vhf, false),
+            Some(VHF_SWITCH_JOYCON_RIGHT)
+        );
+        assert_eq!(
+            policy.controller_profile_for(0, 3, 0x30, Some((NINTENDO, pid)), base_vhf, false),
+            Some(VHF_SWITCH),
+            "older drivers without Joy-Con profiles fall back to Switch Pro before DualSense"
+        );
+        assert_eq!(
+            pad_back_grips(0, Some((NINTENDO, pid))),
+            PADDLES[0] | PADDLES[2]
+        );
+    }
+    // Combined Joy-Con pair (0x2008) and Switch Pro (0x2009) stay on Switch Pro.
+    for pid in [SWITCH_JOYCON_PAIR, 0x2009] {
+        assert_eq!(
+            policy.controller_profile_for(0, 3, 0x30, Some((NINTENDO, pid)), full_vhf, false),
+            Some(VHF_SWITCH)
+        );
+    }
+    // Explicit host gamepad setting overrides Automatic Joy-Con selection.
+    assert_eq!(
+        policy.controller_profile_for(
+            VHF_SWITCH,
+            3,
+            0x30,
+            Some((NINTENDO, SWITCH_JOYCON_RIGHT)),
+            full_vhf,
+            false
+        ),
+        Some(VHF_SWITCH)
+    );
+}
 /// Under Automatic, on-screen Steam Controller controls get a Steam Controller when the
 /// stream's app starts through Steam, Steam was running as the controller connected and the
 /// driver has one. Otherwise, the Desktop and a program started directly included, they get
@@ -303,13 +388,17 @@ fn on_screen_steam_controls_get_a_steam_controller_in_a_steam_app_while_steam_ru
         policy.controller_profile(0, 3, 0x608, with_steam, true),
         Some(VHF_SWITCH)
     );
-    // A Steam Deck, and a real Steam Controller with its haptics, settings and clicks.
-    for caps in [0x608, 0x7e08] {
-        assert_eq!(
-            policy.controller_profile(0, CTYPE_STEAM, caps, with_steam, true),
-            Some(VHF_DUALSENSE)
-        );
-    }
+    // A Steam Deck (without SC26-only settings/attributes capabilities) keeps its DualSense
+    // fallback; a physical Steam Controller (2026) with its SC26 capabilities selects
+    // VHF_STEAM_CONTROLLER when Steam is running and the driver offers it (nightjar#395).
+    assert_eq!(
+        policy.controller_profile(0, CTYPE_STEAM, 0x608, with_steam, true),
+        Some(VHF_DUALSENSE)
+    );
+    assert_eq!(
+        policy.controller_profile(0, CTYPE_STEAM, 0x7e08, with_steam, true),
+        Some(VHF_STEAM_CONTROLLER)
+    );
     assert_eq!(
         policy.controller_profile(0, CTYPE_STEAM, 0, with_steam, true),
         Some(VHF_XBOX_SERIES)
@@ -322,6 +411,154 @@ fn on_screen_steam_controls_get_a_steam_controller_in_a_steam_app_while_steam_ru
         policy.controller_profile(0, 1, 0, with_steam, true),
         Some(VHF_XBOX_SERIES)
     );
+}
+
+#[test]
+fn physical_steam_controller_2026_selects_vhf_steam_and_avoids_steam_deck_under_automatic() {
+    use rubylight_protocol::controller_identity::{
+        STEAM_CONTROLLER_2026_BLE, STEAM_CONTROLLER_2026_PUCK, STEAM_CONTROLLER_2026_USB,
+        STEAM_DECK, VALVE,
+    };
+    use rubylight_protocol::steam_controller::{
+        LI_CCAP_STEAM_ATTRIBUTES, LI_CCAP_STEAM_HAPTIC, LI_CCAP_STEAM_SETTINGS,
+    };
+    let desktop = Policy::resolve(&Config::default()).unwrap();
+    let mut steam_app = desktop.clone();
+    steam_app.steam_app = true;
+    let vhf = (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6);
+    let with_steam = vhf | (1 << (VHF_STEAM_CONTROLLER - 1));
+    let sc26_full = 0x7f7b;
+    let sc26_ble_no_motion = 0x7f4b;
+
+    // Physical SC26 over USB, BLE, wireless puck (28de:1304, nightjar#395), or pre-attach
+    // without identity: never attaches as Steam Deck under Auto, and selects VHF_STEAM_CONTROLLER
+    // on both Desktop and Steam apps whenever Steam is running and the driver supports it.
+    for (caps, identity) in [
+        (sc26_full, Some((VALVE, STEAM_CONTROLLER_2026_USB))),
+        (sc26_full, Some((VALVE, STEAM_CONTROLLER_2026_PUCK))),
+        (sc26_ble_no_motion, Some((VALVE, STEAM_CONTROLLER_2026_BLE))),
+        (0x0138, Some((VALVE, STEAM_CONTROLLER_2026_PUCK))),
+        (sc26_full, None),
+        (sc26_ble_no_motion, None),
+        (LI_CCAP_STEAM_SETTINGS, None),
+        (LI_CCAP_STEAM_ATTRIBUTES, None),
+    ] {
+        assert!(
+            is_physical_steam_controller(CTYPE_STEAM, caps, identity),
+            "caps={caps:#x}, identity={identity:?}"
+        );
+        assert!(
+            !wants_steam_deck(0, DeckPad::Auto, Some((CTYPE_STEAM, caps)), identity),
+            "Auto must not attach Steam Deck for physical SC26: caps={caps:#x}, id={identity:?}"
+        );
+        assert!(
+            wants_steam_deck(0, DeckPad::SteamDeck, Some((CTYPE_STEAM, caps)), identity),
+            "explicit steam_deck_controller=steam_deck still overrides"
+        );
+        for policy in [&desktop, &steam_app] {
+            assert_eq!(
+                policy.controller_profile_for(0, CTYPE_STEAM, caps, identity, with_steam, true),
+                Some(VHF_STEAM_CONTROLLER),
+                "caps={caps:#x}, id={identity:?}"
+            );
+            // Without Steam running or without driver support, falls back to DualSense/Xbox.
+            let expected_fallback = if caps & 0x38 != 0 {
+                VHF_DUALSENSE
+            } else {
+                VHF_XBOX_SERIES
+            };
+            assert_eq!(
+                policy.controller_profile_for(0, CTYPE_STEAM, caps, identity, with_steam, false),
+                Some(expected_fallback),
+                "Steam not running fallback: caps={caps:#x}"
+            );
+            assert_eq!(
+                policy.controller_profile_for(0, CTYPE_STEAM, caps, identity, vhf, true),
+                Some(expected_fallback),
+                "old driver fallback: caps={caps:#x}"
+            );
+            // Explicit profile choice is always respected.
+            assert_eq!(
+                policy.controller_profile_for(
+                    VHF_XBOX_SERIES,
+                    CTYPE_STEAM,
+                    caps,
+                    identity,
+                    with_steam,
+                    true
+                ),
+                Some(VHF_XBOX_SERIES)
+            );
+            assert_eq!(
+                policy.controller_profile_for(
+                    VHF_STEAM_CONTROLLER,
+                    CTYPE_STEAM,
+                    caps,
+                    identity,
+                    with_steam,
+                    false
+                ),
+                Some(VHF_STEAM_CONTROLLER)
+            );
+        }
+    }
+
+    // Client-side connect_as overrides (Xbox, PlayStation, Nintendo) must be respected even when
+    // ControllerIdentity reported the physical SC26 VID/PID, and PS 0x4000 speaker must never
+    // collide with LI_CCAP_STEAM_ATTRIBUTES.
+    let puck = Some((VALVE, STEAM_CONTROLLER_2026_PUCK));
+    assert!(!is_physical_steam_controller(1, 0x0007, puck));
+    assert!(!is_physical_steam_controller(
+        2,
+        LI_CCAP_STEAM_ATTRIBUTES,
+        puck
+    ));
+    assert!(!is_physical_steam_controller(3, 0x0030, puck));
+    assert_eq!(
+        desktop.controller_profile_for(0, 1, 0x0007, puck, with_steam, true),
+        Some(VHF_XBOX_SERIES)
+    );
+    assert_eq!(
+        desktop.controller_profile_for(0, 2, LI_CCAP_STEAM_ATTRIBUTES, puck, with_steam, true),
+        Some(VHF_DUALSENSE)
+    );
+
+    // Genuine Steam Deck (with or without identity), legacy 2015 Steam Controller, and a non-SC26
+    // controller pinned to LI_CTYPE_STEAM (which only adds LI_CCAP_STEAM_HAPTIC) are not SC26 and
+    // preserve their existing Deck/fallback paths.
+    for (caps, identity) in [
+        (0x0138, Some((VALVE, STEAM_DECK))),
+        (0x7f7b, Some((VALVE, STEAM_DECK))),
+        (0x0138, None),
+        (0x0007, None),
+        (0x0608, None),
+        (0x0008, Some((VALVE, 0x1102))),
+        (0x0008, Some((VALVE, 0x1142))),
+        (LI_CCAP_STEAM_HAPTIC, Some((0x045E, 0x0B12))),
+        (0x1e00, None),
+    ] {
+        assert!(
+            !is_physical_steam_controller(CTYPE_STEAM, caps, identity),
+            "must not classify as SC26: caps={caps:#x}, id={identity:?}"
+        );
+        assert!(
+            wants_steam_deck(0, DeckPad::Auto, Some((CTYPE_STEAM, caps)), identity),
+            "Deck Auto must still apply: caps={caps:#x}, id={identity:?}"
+        );
+        assert!(
+            !wants_steam_deck(0, DeckPad::VirtualPad, Some((CTYPE_STEAM, caps)), identity),
+            "VirtualPad disables Deck"
+        );
+        assert!(
+            !wants_steam_deck(
+                VHF_STEAM_CONTROLLER,
+                DeckPad::SteamDeck,
+                Some((CTYPE_STEAM, caps)),
+                identity
+            ),
+            "named vhf_steam disables Deck"
+        );
+    }
 }
 #[test]
 fn the_steam_controller_and_a_switch2_pro_carry_their_back_grips() {
@@ -452,13 +689,11 @@ fn the_steam_deck_controller_setting_falls_back_to_auto() {
     assert_eq!(policy.steam_deck, DeckPad::Auto);
 }
 #[test]
-fn the_dualsense_gain_stays_at_the_games_own_strength() {
-    assert_eq!(
-        Policy::resolve(&Config::default())
-            .unwrap()
-            .dualsense_haptics_gain,
-        100
-    );
+fn retired_dualsense_gain_does_not_change_pad_hardware() {
+    let saved = Config::parse("dualsense_haptics_gain = 2.5\n").unwrap();
+    assert!(!saved.values.contains_key("dualsense_haptics_gain"));
+    let default = Policy::resolve(&Config::default()).unwrap();
+    assert!(default.same_pad_hardware(&Policy::resolve(&saved).unwrap()));
 }
 #[test]
 fn key_repeat_delay_follows_vibepollo() {
@@ -467,21 +702,21 @@ fn key_repeat_delay_follows_vibepollo() {
         Policy::resolve(&config).unwrap().repeat_delay
     };
     assert_eq!(delay("0"), None);
-    assert_eq!(delay("-5"), Some(Duration::from_millis(500)));
+    assert_eq!(delay("-5"), Some(Duration::from_millis(250)));
     assert_eq!(delay("250"), Some(Duration::from_millis(250)));
     assert_eq!(delay("999999"), Some(Duration::from_millis(60000)));
     assert_eq!(
         Policy::resolve(&Config::default()).unwrap().repeat_delay,
-        Some(Duration::from_millis(500))
+        Some(Duration::from_millis(250))
     );
 }
 #[test]
-fn the_absolute_left_release_delay_is_fixed_at_ten_milliseconds() {
+fn the_absolute_left_release_delay_is_fixed_at_two_milliseconds() {
     assert_eq!(
         Policy::resolve(&Config::default())
             .unwrap()
             .left_release_delay,
-        Duration::from_millis(10)
+        Duration::from_millis(2)
     );
 }
 #[test]
@@ -490,7 +725,7 @@ fn key_repeat_frequency_cannot_overflow_the_repeat_timer() {
         let config = Config::parse(&format!("key_repeat_frequency={value}\n")).unwrap();
         Policy::resolve(&config).unwrap().repeat_period
     };
-    let default = Duration::from_secs_f64(1.0 / 24.9);
+    let default = Duration::from_secs_f64(1.0 / 30.0);
     for value in ["0", "1e-30", "5e-324", "NaN", "inf", "-1", "1001"] {
         assert_eq!(period(value), default, "{value}");
     }
@@ -601,4 +836,193 @@ fn touchpad_packets_need_the_mouse_and_native_touchpad() {
         let policy = Policy::resolve(&Config::parse(text).unwrap()).unwrap();
         assert!(!policy.allows(&touchpad), "{text}");
     }
+}
+
+#[test]
+fn back_button_timeout_is_off_by_default_and_clamps_to_sixty_seconds() {
+    let resolved = |text: &str| {
+        Policy::resolve(&Config::parse(text).unwrap())
+            .unwrap()
+            .back_button_timeout
+    };
+    assert_eq!(resolved(""), None);
+    assert_eq!(resolved("back_button_timeout = -1\n"), None);
+    assert_eq!(resolved("back_button_timeout = -50\n"), None);
+    assert_eq!(resolved("back_button_timeout = bogus\n"), None);
+    assert_eq!(resolved("back_button_timeout = 0\n"), Some(Duration::ZERO));
+    assert_eq!(
+        resolved("back_button_timeout = 500\n"),
+        Some(Duration::from_millis(500))
+    );
+    assert_eq!(
+        resolved("back_button_timeout = 999999\n"),
+        Some(Duration::from_millis(60000))
+    );
+}
+
+#[test]
+fn guide_button_chord_parses_single_buttons_aliases_and_chords_and_rejects_invalid() {
+    assert_eq!(GuideButtonChord::default().buttons(), BACK_BUTTON_MASK);
+    assert_eq!(GuideButtonChord::default().to_string(), "back");
+    assert_eq!(
+        GuideButtonChord::parse("").unwrap(),
+        GuideButtonChord::default()
+    );
+    assert_eq!(
+        GuideButtonChord::parse("   ").unwrap(),
+        GuideButtonChord::default()
+    );
+    assert_eq!(
+        GuideButtonChord::parse("Select").unwrap(),
+        GuideButtonChord::default()
+    );
+
+    let quad = GuideButtonChord::parse(" LB + rb + Start + select ").unwrap();
+    assert_eq!(quad.buttons(), 0x0100 | 0x0200 | 0x0010 | 0x0020);
+    assert_eq!(quad.to_string(), "lb+rb+start+back");
+    assert_eq!(GuideButtonChord::parse("l1+r1+menu+view").unwrap(), quad);
+    assert_eq!(
+        GuideButtonChord::parse("r4+l4").unwrap().buttons(),
+        PADDLES[0] | PADDLES[1]
+    );
+    assert_eq!(
+        GuideButtonChord::parse("dpad_up+a+touchpad+misc")
+            .unwrap()
+            .buttons(),
+        0x0001 | 0x1000 | 0x10_0000 | 0x20_0000
+    );
+
+    // Invalid inputs fail with clear messages.
+    for bad in [
+        "guide", "lb+guide", "home", "steam", "lb+", "+rb", "lb++rb", "lt+rt", "bogus",
+    ] {
+        assert!(GuideButtonChord::parse(bad).is_err(), "{bad}");
+    }
+
+    // Invalid config value falls back to default Back/Select.
+    let cfg = Config::parse("guide_button_chord = bogus\n").unwrap();
+    assert_eq!(guide_button_chord(&cfg), GuideButtonChord::default());
+
+    // A paddle bound to guide_button_chord with back_button_timeout enabled suppresses the
+    // unmapped-back-grip hint, while keeping the hint when timeout is off.
+    let active = Policy::resolve(
+        &Config::parse("back_button_timeout = 500\nguide_button_chord = r4\n").unwrap(),
+    )
+    .unwrap();
+    assert_eq!(active.unmapped_back_grips() & PADDLES[0], 0);
+    assert_ne!(active.unmapped_back_grips() & PADDLES[1], 0);
+    let inactive = Policy::resolve(
+        &Config::parse("back_button_timeout = -1\nguide_button_chord = r4\n").unwrap(),
+    )
+    .unwrap();
+    assert_ne!(inactive.unmapped_back_grips() & PADDLES[0], 0);
+}
+
+#[test]
+fn multi_button_guide_chord_fires_on_hold_and_suppresses_staggered_release() {
+    let chord = GuideButtonChord::parse("lb+rb+start+select")
+        .unwrap()
+        .buttons();
+    let mut state = BackButton::default();
+    let delay = Some(Duration::from_millis(500));
+    let at = Duration::from_millis;
+
+    // Staggered press of LB -> LB+RB -> LB+RB+Start passes through until the full chord is held.
+    assert_eq!(state.update_with_chord(0x0100, at(0), delay, chord), 0x0100);
+    assert_eq!(
+        state.update_with_chord(0x0300, at(10), delay, chord),
+        0x0300
+    );
+    assert_eq!(
+        state.update_with_chord(0x0310, at(20), delay, chord),
+        0x0310
+    );
+
+    // Full chord + unrelated button A arms at t=30.
+    assert_eq!(
+        state.update_with_chord(chord | 0x1000, at(30), delay, chord),
+        chord | 0x1000
+    );
+    assert_eq!(state.poll_with_chord(at(529), delay, chord), None);
+
+    // At t=530, Guide pulses on and all four chord buttons are suppressed while A stays held.
+    assert_eq!(
+        state.poll_with_chord(at(530), delay, chord),
+        Some(0x1000 | 0x0400)
+    );
+
+    // Staggered finger release (LB lifted first, then RB+Start still down) must NOT leak RB/Start/Select.
+    assert_eq!(
+        state.update_with_chord(0x0230 | 0x1000, at(560), delay, chord),
+        0x1000 | 0x0400
+    );
+    assert_eq!(state.poll_with_chord(at(630), delay, chord), Some(0x1000));
+    assert_eq!(
+        state.update_with_chord(0x0010, at(650), delay, chord),
+        0x0000,
+        "remaining Start stays suppressed until every button in the chord is released"
+    );
+
+    // Once all four chord buttons are released, pressing Start alone works normally again and the
+    // chord re-arms cleanly.
+    assert_eq!(state.update_with_chord(0, at(680), delay, chord), 0);
+    assert_eq!(
+        state.update_with_chord(0x0010, at(700), delay, chord),
+        0x0010
+    );
+
+    // 0 ms timeout fires immediately when the full chord is pressed.
+    assert_eq!(
+        state.update_with_chord(chord, at(800), Some(Duration::ZERO), chord),
+        0x0400
+    );
+    assert_eq!(
+        state.poll_with_chord(at(900), Some(Duration::ZERO), chord),
+        Some(0)
+    );
+
+    // Changing trigger_mask live while suppressed clears suppression so buttons never stick.
+    assert_eq!(
+        state.update_with_chord(0x0010, at(950), delay, 0x0040),
+        0x0010
+    );
+
+    // Enabling back_button_timeout live while the chord is already held arms immediately on poll:
+    // both 0 ms (immediate) and positive hold durations fire without waiting for a new report.
+    let mut live_zero = BackButton::default();
+    assert_eq!(
+        live_zero.update_with_chord(chord, at(0), None, chord),
+        chord
+    );
+    assert_eq!(
+        live_zero.poll_with_chord(at(50), Some(Duration::ZERO), chord),
+        Some(0x0400)
+    );
+    assert_eq!(
+        live_zero.poll_with_chord(at(150), Some(Duration::ZERO), chord),
+        Some(0)
+    );
+
+    let mut live_delayed = BackButton::default();
+    assert_eq!(
+        live_delayed.update_with_chord(chord, at(0), None, chord),
+        chord
+    );
+    assert_eq!(
+        live_delayed.poll_with_chord(at(100), Some(Duration::from_millis(500)), chord),
+        None
+    );
+    assert_eq!(
+        live_delayed.poll_with_chord(at(599), Some(Duration::from_millis(500)), chord),
+        None
+    );
+    assert_eq!(
+        live_delayed.poll_with_chord(at(600), Some(Duration::from_millis(500)), chord),
+        Some(0x0400)
+    );
+    // Disabling live restores held physical buttons once the 100 ms Guide pulse completes.
+    assert_eq!(
+        live_delayed.poll_with_chord(at(700), None, chord),
+        Some(chord)
+    );
 }

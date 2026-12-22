@@ -605,4 +605,33 @@ public class GameTouchGesturesTest {
         assertEquals(1.0f, desktop.viewport().scale(), 0f);
         assertFalse(desktop.viewport().isTransformed());
     }
+
+    /** AAU-25: zoomed direct touch through overlay passthrough computes transformed coordinates without cloning MotionEvent. */
+    @Test
+    public void zoomedOverlayPassthroughMapsDirectTouchWithoutCloningEvents() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        touchConfig(game, TouchMode.DIRECT);
+        FrameLayout container = gestureContainer(game);
+        com.limelight.ui.DesktopGestures desktop = enableZoom(game);
+        desktop.viewport().resize(800, 400);
+        desktop.viewport().zoom(2f, 400f, 200f);
+        ReflectionHelpers.callInstanceMethod(game.touchInput, "initializeTouchContexts");
+
+        com.limelight.ui.StreamView stream = ReflectionHelpers.getField(game, "streamView");
+        View overlay = new View(game);
+        overlay.layout(0, 0, container.getWidth(), container.getHeight());
+        MotionEvent down = MotionEvent.obtain(0, 10, MotionEvent.ACTION_DOWN, 500f, 250f, 0);
+        MotionEvent up = MotionEvent.obtain(0, 20, MotionEvent.ACTION_UP, 500f, 250f, 0);
+        down.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+        up.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+        try {
+            assertTrue(game.touchInput.onOverlayTouch(overlay, down));
+            assertTrue(game.touchInput.onOverlayTouch(overlay, up));
+            assertFalse(connection.positions.isEmpty());
+        } finally {
+            down.recycle();
+            up.recycle();
+        }
+    }
 }

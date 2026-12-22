@@ -48,9 +48,12 @@ public class RemoteSetupActivity extends NightjarActivity {
         }
     }
     private TextView heading, description, result;
+    /** The last check's words, kept across a rotation (the run itself is cancelled by onPause). */
+    private String resultText = "";
     private Button previous, next, test, link, address;
     private final ServiceConnection service = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (!(binder instanceof ComputerManagerService.ComputerManagerBinder)) return;
             manager = (ComputerManagerService.ComputerManagerBinder) binder;
             showStep();
         }
@@ -79,6 +82,9 @@ public class RemoteSetupActivity extends NightjarActivity {
         test.setOnClickListener(v -> { if (running) { cancelTest(); showResult(R.string.remote_cancelled); } else startTest(); });
         // The result starts empty: until a check writes to it, a remote must not land on it.
         showResult("");
+        if (state != null && state.containsKey("result")) {
+            showResult(state.getString("result", ""));
+        }
         bound = bindService(new Intent(this, ComputerManagerService.class), service, BIND_AUTO_CREATE);
         showStep();
         UiHelper.notifyNewRootView(this);
@@ -102,6 +108,7 @@ public class RemoteSetupActivity extends NightjarActivity {
      * it has something to read.
      */
     private void showResult(CharSequence text) {
+        resultText = text.toString();
         result.setText(text);
         boolean readable = text.length() > 0;
         result.setFocusable(readable);
@@ -150,14 +157,13 @@ public class RemoteSetupActivity extends NightjarActivity {
     }
 
     private void startTest() {
-        if (manager == null || !foreground || running) return;
-        String uuid = getIntent().getStringExtra(EXTRA_PC_UUID);
-        ComputerDetails saved = uuid == null ? null : manager.getComputer(uuid);
-        if (saved == null || saved.serverCert == null || saved.httpsPort <= 0) {
-            showResult(R.string.remote_pair_first); return;
+        final ComputerManagerService.ComputerManagerBinder boundManager = manager;
+        if (boundManager == null || !foreground || running) return;
+        final String uuid = getIntent().getStringExtra(EXTRA_PC_UUID);
+        if (uuid == null || uuid.isEmpty()) {
+            showResult(R.string.remote_pair_first);
+            return;
         }
-        ComputerDetails computer = new ComputerDetails(saved);
-        String uniqueId = manager.getUniqueId();
         running = true;
         final int current = ++generation;
         final CheckRun run = new CheckRun();
@@ -169,6 +175,21 @@ public class RemoteSetupActivity extends NightjarActivity {
             ConnectionTestStats stats = new ConnectionTestStats();
             NetworkPathInfo.Kind route = NetworkPathInfo.Kind.UNKNOWN;
             try {
+                ComputerDetails saved = boundManager.getComputer(uuid);
+                if (run.cancelled || Thread.currentThread().isInterrupted()) return;
+                if (saved == null || saved.serverCert == null || saved.httpsPort <= 0) {
+                    runOnUiThread(() -> {
+                        if (run.cancelled || !foreground || current != generation || isFinishing() || isDestroyed()) return;
+                        activeRun = null;
+                        running = false;
+                        showResult(R.string.remote_pair_first);
+                        showStep();
+                    });
+                    return;
+                }
+                ComputerDetails computer = new ComputerDetails(saved);
+                String uniqueId = boundManager.getUniqueId();
+                if (run.cancelled || Thread.currentThread().isInterrupted()) return;
                 // Prefer the saved manual VPN/public address over an old LAN discovery address.
                 ComputerDetails.AddressTuple endpoint = computer.manualAddress != null ? computer.manualAddress :
                         ServerHelper.getCurrentAddressFromComputer(computer);
@@ -222,7 +243,8 @@ public class RemoteSetupActivity extends NightjarActivity {
     }
 
     static int verificationProblem(ComputerDetails expected, ComputerDetails candidate) {
-        if (expected.uuid == null || !expected.uuid.equals(candidate.uuid)) return R.string.remote_failed;
+        String serverId = expected.serverId();
+        if (serverId == null || serverId.isEmpty() || !serverId.equals(candidate.uuid)) return R.string.remote_failed;
         if (candidate.pairState != PairingManager.PairState.PAIRED) return R.string.remote_pair_revoked;
         if (!candidate.hasPermission(ComputerDetails.PERMISSION_VIEW | ComputerDetails.PERMISSION_LAUNCH)) {
             return R.string.remote_permission_denied;
@@ -240,6 +262,10 @@ public class RemoteSetupActivity extends NightjarActivity {
     }
     @Override protected void onResume() { super.onResume(); foreground = true; }
     @Override protected void onPause() { foreground = false; cancelTest(); super.onPause(); }
-    @Override protected void onSaveInstanceState(Bundle state) { state.putInt("step", step); super.onSaveInstanceState(state); }
-    @Override protected void onDestroy() { cancelTest(); if (bound) unbindService(service); super.onDestroy(); }
+    @Override protected void onSaveInstanceState(Bundle state) {
+        state.putInt("step", step);
+        state.putString("result", resultText);
+        super.onSaveInstanceState(state);
+    }
+    @Override protected void onDestroy() { cancelTest(); if (bound) { bound = false; unbindService(service); } super.onDestroy(); }
 }

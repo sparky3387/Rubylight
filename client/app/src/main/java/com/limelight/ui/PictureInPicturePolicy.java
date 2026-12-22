@@ -2,6 +2,10 @@ package com.limelight.ui;
 
 import com.limelight.nvstream.http.NvApp;
 
+/**
+ * Pure policy rules governing Picture-in-Picture auto-entry, Android aspect-ratio clamping, and
+ * disconnect availability during a stream.
+ */
 public final class PictureInPicturePolicy {
     public static boolean shouldAutoEnter(boolean connected, NvApp.Role role, int suppressCount, boolean multiWindow) {
         return connected && role != NvApp.Role.INPUT_ONLY && suppressCount == 0 && !multiWindow;

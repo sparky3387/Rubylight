@@ -279,11 +279,13 @@
     padding-top: var(--space-1);
   }
   .foot-right {
+    min-width: 0;
     display: flex;
     align-items: center;
     gap: var(--space-2);
   }
   .check {
+    min-height: var(--control-height);
     display: inline-flex;
     align-items: center;
     gap: var(--space-2);
@@ -298,8 +300,8 @@
   .remove {
     display: grid;
     place-items: center;
-    width: 30px;
-    height: 30px;
+    width: var(--control-height);
+    height: var(--control-height);
     border: 1px solid transparent;
     border-radius: var(--radius);
     background: none;

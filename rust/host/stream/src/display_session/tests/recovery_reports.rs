@@ -383,16 +383,17 @@ fn a_recovery_sets_the_mode_once_while_its_layout_is_retried() {
     recovery.start(now);
     assert!(recovery.due(now));
     assert!(recovery.take_mode());
-    // The layout or HDR profile failed: retried a second later, but a
-    // refused mode is not requested from Windows again.
+    // The HDR profile failed. Retry it without disturbing the displays.
     assert!(!recovery.due(now + Duration::from_millis(100)));
     assert!(recovery.due(now + Duration::from_secs(1)));
+    assert!(!recovery.layout_pending());
     assert!(!recovery.take_mode());
     recovery.finish();
     assert!(!recovery.due(now + Duration::from_secs(5)));
     // The next recovery sets it again.
     recovery.start(now + Duration::from_secs(6));
     assert!(recovery.due(now + Duration::from_secs(6)));
+    assert!(recovery.layout_pending());
     assert!(recovery.take_mode());
 }
 
@@ -599,6 +600,75 @@ fn guest_stream_preparation_drop_preserves_shared_monitor_override_while_owner_d
     // Dropping the owner's last StreamPreparation clears the shared override.
     drop(owner_stream);
     assert!(!shared.is_set());
+}
+
+#[test]
+fn shared_monitor_override_survives_secondary_owner_disconnect_and_resume_until_last_owner_leaves()
+{
+    use crate::state::test_support::Fixture;
+    let f = Fixture::new();
+    let config = Config::default();
+    let shared = Arc::new(crate::display_session::MonitorOverride::default());
+
+    let make_owner = || {
+        let mut prepared = test_prepared(&f.host);
+        prepared.output = r"\\.\DISPLAY1".into();
+        let limiter = butterpollo_win_io::limiter::Lease::acquire(
+            &f.host.directory,
+            &config,
+            &prepared.framegen,
+        )
+        .unwrap();
+        let stream = Ready::prepare((prepared, limiter)).unwrap();
+        stream.display.bind_monitor_override(shared.clone(), true);
+        stream
+    };
+
+    let owner_a = make_owner();
+    let owner_b = make_owner();
+    assert!(
+        owner_a
+            .display
+            .set_monitor_override(Some(r"\\.\DISPLAY2".into()))
+    );
+    assert_eq!(owner_b.display.output(), r"\\.\DISPLAY2");
+
+    // Secondary owner disconnecting in a shared scope preserves Owner A's live selection.
+    let display_b = owner_b.display.clone();
+    drop(owner_b);
+    assert!(shared.is_set());
+    assert_eq!(owner_a.display.output(), r"\\.\DISPLAY2");
+
+    // Secondary owner resuming and re-binding while Owner A stays active also preserves it.
+    let resumed_b = display_b
+        .clone()
+        .resume(&f.host.directory, &config, Default::default())
+        .unwrap();
+    resumed_b
+        .display
+        .bind_monitor_override(shared.clone(), true);
+    assert!(shared.is_set());
+    assert_eq!(owner_a.display.output(), r"\\.\DISPLAY2");
+    assert_eq!(resumed_b.display.output(), r"\\.\DISPLAY2");
+
+    // Owner A leaving while Owner B remains active preserves the selection too.
+    drop(owner_a);
+    assert!(shared.is_set());
+    assert_eq!(resumed_b.display.output(), r"\\.\DISPLAY2");
+
+    // Only once the last active owner disconnects is the shared override cleared.
+    drop(resumed_b);
+    assert!(!shared.is_set());
+    assert_eq!(shared.set_if_owned(Some(r"\\.\DISPLAY4".into())), None);
+    assert!(!shared.is_set());
+
+    // Resuming an owner from idle clears any stale override on the scope.
+    assert!(shared.set(Some(r"\\.\DISPLAY3".into())));
+    let fresh_b = display_b
+        .resume(&f.host.directory, &config, Default::default())
+        .unwrap();
+    assert!(!shared.is_set());
+    drop(fresh_b);
 }
 #[test]
 fn a_capped_streams_display_keeps_its_size_for_the_mode_matches_and_resumes() {

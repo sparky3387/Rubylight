@@ -10,6 +10,10 @@ import android.widget.Button;
 
 import com.limelight.R;
 
+/**
+ * Activity-scoped alert dialog helper tracking open error dialogs so they can be dismissed
+ * cleanly on activity teardown.
+ */
 public class Dialog implements Runnable {
     private final String title;
     private final String message;

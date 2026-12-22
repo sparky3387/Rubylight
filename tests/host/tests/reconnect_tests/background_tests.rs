@@ -1,13 +1,160 @@
 //! Background stream, parked controller, and Nucleus launch integration tests.
 use super::*;
+use butterpollo_session::workstation::game::Game;
+use butterpollo_stream::{
+    state::{Host, Shared},
+    workstation::games::BackgroundGames,
+};
 
-/// A device's `background_stream` launch of an app runs in Nucleus Co-op, a
+async fn helper_harness() -> Result<(Harness, Arc<butterpollo_stream::nucleus::fake::Pc>, u32)> {
+    let (h, pc, entry) = coop_harness().await?;
+    h.h.config
+        .write()
+        .unwrap()
+        .values
+        .insert("background_mode".into(), "coop_helper".into());
+    Ok((h, pc, entry))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_background_refusal_preserves_the_host_and_never_uses_an_installed_helper()
+-> Result<()> {
+    for device_setting in [true, false] {
+        let (h, pc, _) = coop_harness().await?;
+        let game = h.h.apps.read().unwrap().last().unwrap().id();
+        if device_setting {
+            h.h.paired.write().unwrap().clients[0]
+                .extra
+                .insert("background_stream".into(), true.into());
+        } else {
+            h.h.apps
+                .write()
+                .unwrap()
+                .last_mut()
+                .unwrap()
+                .extra
+                .insert("background-stream".into(), true.into());
+        }
+        let current =
+            h.h.current_app
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .generation
+                .clone();
+        let refused = launch_app(&h, 0, game).await?;
+        assert!(refused.contains("status_code=\"503\""), "{refused}");
+        assert!(
+            refused.contains("isolated Windows session")
+                && refused.contains("select Co-op helper")
+                && refused.contains("Background game mode and save")
+                && !refused.contains("<sessionUrl0>"),
+            "{refused}"
+        );
+        assert!(pending_of(&h, 0).is_none());
+        assert!(pc.started.lock().unwrap().is_empty());
+        assert_eq!(
+            h.h.current_app.lock().unwrap().as_ref().unwrap().generation,
+            current
+        );
+        assert_eq!(h.fixture.displays.load(Ordering::Acquire), 0);
+        assert_eq!(h.fixture.apps_prepared.load(Ordering::Acquire), 0);
+        h.h.paired.write().unwrap().clients[0]
+            .extra
+            .remove("background_stream");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// Refuse at the isolated game adapter so this test never opens display,
+/// controller or sound devices. Losing the pairing during preflight must
+/// prevent even this adapter from starting the game.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn default_background_checks_the_paired_device_again_before_start() -> Result<()> {
+    struct Games {
+        host: std::sync::Weak<Host>,
+        game: u32,
+        disable: bool,
+        checked: Arc<AtomicBool>,
+        started: Arc<AtomicBool>,
+    }
+
+    impl BackgroundGames for Games {
+        fn check(&self, client: &PairedClient, game: &Game) -> Result<(), &'static str> {
+            assert_eq!(client.uuid, "0");
+            assert_eq!(game.id(), self.game);
+            self.checked.store(true, Ordering::SeqCst);
+            if self.disable {
+                self.host.upgrade().unwrap().paired.write().unwrap().clients[0].enabled = false;
+            }
+            Ok(())
+        }
+
+        fn start(
+            &self,
+            _: &Shared,
+            launch: Launch,
+            game: Game,
+            _: (u32, u32),
+            resume: bool,
+        ) -> Result<Launch> {
+            assert_eq!(game.id(), self.game);
+            assert_eq!(launch.app_id, self.game);
+            assert!(!resume && !launch.host_audio && launch.nucleus.is_none());
+            self.started.store(true, Ordering::SeqCst);
+            anyhow::bail!("isolated game audio unavailable")
+        }
+    }
+
+    for disable in [false, true] {
+        let (h, pc, _) = coop_harness().await?;
+        let game = h.h.apps.read().unwrap().last().unwrap().id();
+        h.h.paired.write().unwrap().clients[0]
+            .extra
+            .insert("background_stream".into(), true.into());
+        let checked = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(AtomicBool::new(false));
+        assert!(
+            h.h.background_games
+                .set(Arc::new(Games {
+                    host: Arc::downgrade(&h.h),
+                    game,
+                    disable,
+                    checked: checked.clone(),
+                    started: started.clone(),
+                }) as Arc<dyn BackgroundGames>)
+                .is_ok()
+        );
+        let response = launch_app(&h, 0, game).await?;
+        let reason = if disable {
+            "device is disabled"
+        } else {
+            "isolated game audio unavailable"
+        };
+        assert!(response.contains(reason), "{response}");
+        assert!(checked.load(Ordering::SeqCst));
+        assert_eq!(started.load(Ordering::SeqCst), !disable);
+        assert!(pc.started.lock().unwrap().is_empty());
+        assert!(pending_of(&h, 0).is_none());
+        {
+            let mut paired = h.h.paired.write().unwrap();
+            paired.clients[0].enabled = true;
+            paired.clients[0].extra.remove("background_stream");
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// With the helper explicitly selected, the app runs in Nucleus Co-op, a
 /// private session of one player: the host's own app is neither replaced,
 /// started nor kept, the stream is a Nucleus player's, its owner returns to
 /// it and another device is refused, by the app and by its co-op entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn background_launches_run_in_nucleus_and_only_their_owner_returns() -> Result<()> {
-    let (h, pc, entry) = coop_harness().await?;
+    let (h, pc, entry) = helper_harness().await?;
     let portal = h.h.apps.read().unwrap().last().unwrap().id();
     for client in &mut h.h.paired.write().unwrap().clients {
         client.extra.insert("background_stream".into(), true.into());
@@ -133,7 +280,7 @@ async fn a_streams_controllers_know_whether_its_app_starts_through_steam() -> Re
 async fn a_new_background_stream_releases_parked_controllers_first() -> Result<()> {
     use butterpollo_stream::controller_sessions::key;
     use std::collections::BTreeSet;
-    let (h, _pc, _) = coop_harness().await?;
+    let (h, _pc, _) = helper_harness().await?;
     let portal = h.h.apps.read().unwrap().last().unwrap().id();
     let none = BTreeSet::new();
     let config = butterpollo_config::config::Config::default();
@@ -230,7 +377,7 @@ async fn a_new_co_op_session_releases_parked_controllers_first() -> Result<()> {
 /// (#56). The host's own app stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_quit_after_the_stream_ended_ends_the_background_stream() -> Result<()> {
-    let (h, pc, _) = coop_harness().await?;
+    let (h, pc, _) = helper_harness().await?;
     let portal = h.h.apps.read().unwrap().last().unwrap().id();
     for client in &mut h.h.paired.write().unwrap().clients {
         client.extra.insert("background_stream".into(), true.into());
@@ -350,7 +497,7 @@ async fn a_quit_after_the_stream_ended_ends_the_background_stream() -> Result<()
 /// Nucleus player's like any other, with nothing added on its way.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_background_launch_without_a_hub_handler_runs_with_ours() -> Result<()> {
-    let (h, pc, _) = coop_harness().await?;
+    let (h, pc, _) = helper_harness().await?;
     let mut ice = h.h.apps.read().unwrap().last().unwrap().clone();
     ice.name = "Ice".into();
     ice.cmd = r"C:\NoSuchGames\Ice\Ice.exe".into();
@@ -381,7 +528,7 @@ async fn a_background_launch_without_a_hub_handler_runs_with_ours() -> Result<()
 /// `background-stream` asks for one as the device's setting does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_background_launch_nucleus_cannot_run_streams_nothing() -> Result<()> {
-    let (h, pc, _) = coop_harness().await?;
+    let (h, pc, _) = helper_harness().await?;
     // A launcher's link names no game for Nucleus Co-op to start.
     let mut store = h.h.apps.read().unwrap().last().unwrap().clone();
     store.name = "Store Game".into();
@@ -415,7 +562,7 @@ async fn a_background_launch_nucleus_cannot_run_streams_nothing() -> Result<()> 
 /// to play on the PC, whatever the device does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_background_launch_never_plays_its_game_on_the_pc() -> Result<()> {
-    let (h, _pc, _entry) = coop_harness().await?;
+    let (h, _pc, _entry) = helper_harness().await?;
     let portal = h.h.apps.read().unwrap().last().unwrap().id();
     let launch = || {
         h.clients[0]

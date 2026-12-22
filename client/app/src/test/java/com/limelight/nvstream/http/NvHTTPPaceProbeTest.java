@@ -1,22 +1,15 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicReference;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NvHTTPPaceProbeTest {
     private static final String VIBESHINE = "<root status_code=\"200\"><PairStatus>1</PairStatus>" +
             "<ServerCodecModeSupport>8388608</ServerCodecModeSupport>" +

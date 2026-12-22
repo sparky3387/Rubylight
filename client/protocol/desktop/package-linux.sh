@@ -49,6 +49,9 @@ ffmpeg=$(cd "$ffmpeg" && pwd)
 for lib in libavcodec libavutil libdav1d; do
 	compgen -G "$ffmpeg/lib/$lib.so.*" >/dev/null || { echo "error: $ffmpeg/lib has no $lib.so.*; build it with ffmpeg-decode-only.sh" >&2; exit 1; }
 done
+# Pin the static HEVC decoder to the same prefix as its shipped source notice.
+[[ -f "$ffmpeg/lib/libde265.a" ]] || { echo "error: $ffmpeg/lib/libde265.a is missing; rebuild with ffmpeg-decode-only.sh" >&2; exit 1; }
+export NIGHTJAR_LIBDE265_DIR=$ffmpeg
 # build.rs links this FFmpeg and sets the run path $ORIGIN/lib.
 export NIGHTJAR_FFMPEG_DIR=$ffmpeg
 
@@ -97,6 +100,7 @@ client_root=$(cd "$here/../.." && pwd)
 install -Dm644 "$client_root/LICENSE.txt" "$stage/licenses-nightjar/Nightjar-GPL-3.0.txt"
 install -Dm644 "$client_root/CONTRIBUTORS.md" "$stage/licenses-nightjar/CONTRIBUTORS.md"
 install -Dm644 "$here/assets/Figtree-OFL.txt" "$stage/licenses-nightjar/Figtree-OFL.txt"
+install -Dm644 "$here/assets/NOTICE-DECODERS.txt" "$stage/licenses-nightjar/NOTICE-DECODERS.txt"
 for notice in pyrowave_notices.txt NOTICE-FSR1.txt NOTICE-SGSR1.txt; do
 	install -Dm644 "$client_root/app/src/main/assets/$notice" "$stage/licenses-nightjar/$notice"
 done
@@ -116,6 +120,8 @@ for file in nightjar-usb-helper $app_id.usb.policy 90-nightjar-usb.rules; do
 	install -Dm644 "$here/packaging/linux/usb/$file" "$stage/usb/$file"
 done
 chmod 755 "$stage/usb/nightjar-usb-helper"
+# Steam Controller (2026) hidraw access rule; installed by .deb/.rpm/AUR and shipped in tarballs.
+install -Dm644 "$here/packaging/linux/udev/70-nightjar-steam-controller.rules" "$stage/udev/70-nightjar-steam-controller.rules"
 # Flatpak Gamescope WSI launcher and load probe, consumed by the standalone Flatpak recipe
 # (`io.github.ramazankara.nightjar.yml.in`) and stripped from .deb/.rpm/AppImage by build-packages.sh.
 for file in VkLayer_FROG_gamescope_wsi.x86_64.json probe-gamescope-wsi.c nightjar-gamescope-launcher.sh; do
@@ -132,12 +138,13 @@ for lib in "$stage"/lib/libav*.so.*; do
 	[[ -L $lib ]] || readelf -d "$lib" | grep -Eq '(RPATH|RUNPATH).*\[\$ORIGIN\]' ||
 		{ echo "error: ${lib##*/} has no run path \$ORIGIN, so it would not find its neighbours in lib/" >&2; exit 1; }
 done
-# The licences ffmpeg-decode-only.sh put in the prefix are part of the package: FFmpeg is LGPL
-# and dav1d BSD, and both ship with the libraries.
-for licence in licenses-ffmpeg/COPYING.LGPLv2.1 licenses-ffmpeg/LICENSE.md licenses-ffmpeg/SOURCE.txt licenses-dav1d/COPYING; do
+# The licences ffmpeg-decode-only.sh put in the prefix are part of the package: FFmpeg is LGPL,
+# dav1d BSD and libde265 LGPLv3 (statically linked, with its source note), and the first two
+# ship with the libraries.
+for licence in licenses-ffmpeg/COPYING.LGPLv2.1 licenses-ffmpeg/LICENSE.md licenses-ffmpeg/SOURCE.txt licenses-dav1d/COPYING licenses-libde265/COPYING licenses-libde265/SOURCE.txt; do
 	[[ -s $ffmpeg/$licence ]] || { echo "error: $ffmpeg/$licence is missing; build the prefix with ffmpeg-decode-only.sh" >&2; exit 1; }
 done
-cp -r "$ffmpeg/licenses-ffmpeg" "$ffmpeg/licenses-dav1d" "$stage/"
+cp -r "$ffmpeg/licenses-ffmpeg" "$ffmpeg/licenses-dav1d" "$ffmpeg/licenses-libde265" "$stage/"
 # What the machine running it needs besides the C library and what the archive carries.
 ldd "$stage/nightjar" | grep -v " => $stage/" | sed -n 's/^[[:space:]]*\(lib[^ ]*\) => .*/\1/p' | sort >"$stage/system-libraries.txt"
 {
@@ -178,6 +185,7 @@ tar -C "$out" -czf "$out/$name.tar.gz" "$name"
 # nothing may be missing. ldd follows the run paths, as the loader does.
 unpacked=$(mktemp -d)
 tar -C "$unpacked" -xzf "$out/$name.tar.gz"
+cmp "$here/assets/NOTICE-DECODERS.txt" "$unpacked/$name/licenses-nightjar/NOTICE-DECODERS.txt"
 resolved=$(ldd "$unpacked/$name/nightjar")
 if grep -q 'not found' <<<"$resolved"; then
 	echo "error: nightjar from the archive has libraries that are not found:" >&2

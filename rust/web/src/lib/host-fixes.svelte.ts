@@ -32,7 +32,6 @@ async function wake(changes: string[], previous: number | null): Promise<PowerSt
     return checkPowerStatus(await api.power.status(refresh));
   }
   if (!result.changes.length) {
-    notify('Nothing to change: the wake settings are already on.', 'ok');
     return checkPowerStatus(await api.power.status());
   }
   let power: PowerStatus | null = null;
@@ -50,7 +49,6 @@ async function wake(changes: string[], previous: number | null): Promise<PowerSt
   if (!power || power.fix.running) notify('The wake settings are still changing. Check again in a minute.', 'info');
   else if (!done || done.at === previous) notify('Rubylight restarted before it reported the wake settings. Open Wake settings to see them now.', 'danger');
   else if (done.errors.length) notify(`Some wake settings could not be changed: ${done.errors.join(' ')}`, 'danger');
-  else notify('Devices can wake this PC now.', 'ok');
   return power;
 }
 
@@ -70,10 +68,9 @@ export async function applyFix(check: Check, after?: (power: PowerStatus | null)
     }
     await api.config.patch(fix.values);
     await refreshMetadata().catch(() => {});
-    notify(fix.done, 'ok');
     after?.(null);
   } catch (error) {
-    failed('Changing the setting failed', error);
+    failed('Changing the setting failed', error, 'danger');
   } finally {
     fixes.running = '';
   }

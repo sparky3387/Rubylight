@@ -18,6 +18,7 @@ fn a_d3d11_444_surface_has_a_full_chroma_layout_of_its_depth() {
     #[cfg(unix)]
     assert_eq!(PlanarLayout::of(&info(FRAME_YUV444P16, 1)),
         Some(PlanarLayout { width: 64, height: 32, chroma444: true, ten_bit: true }));
+    // Non-Unix platforms (Windows) do not accept FRAME_YUV444P16 in PlanarLayout::of.
     #[cfg(not(unix))]
     assert_eq!(PlanarLayout::of(&info(FRAME_YUV444P16, 1)), None);
 }
@@ -205,6 +206,7 @@ fn a_padded_hevc_frame_keeps_its_dolby_vision_rpu() {
 #[test]
 fn a_vaapi_pool_that_maps_keeps_surfaces_for_the_presenters_copies() {
     let mapped = Pictures { vaapi_node: VaapiNode::Mapped(129), ..Pictures::default() };
+    // Linux and macOS (unix): mapped VAAPI pictures hold surfaces for the presenter copies.
     assert_eq!(mapped_extra(Hardware::Vaapi, mapped), if cfg!(unix) { crate::vulkan_video::mapped_held() } else { 0 });
     assert_eq!(mapped_extra(Hardware::Vaapi, Pictures::default()), 0);
     assert_eq!(mapped_extra(Hardware::Cuda, mapped), 0);
@@ -447,6 +449,42 @@ fn a_dolby_vision_rpu_reaches_the_frame_as_its_peak() {
     }
 }
 
+#[test]
+fn has_dolby_vision_detects_hevc_and_av1_rpus_on_all_platforms() {
+    let hevc = include_bytes!("../../../../app/src/main/assets/packed444/hevc-10.bin").as_slice();
+    let av1 = include_bytes!("../../../../app/src/main/assets/packed444/av1-10.bin").as_slice();
+    let mut hevc_dv = hevc.to_vec();
+    hevc_dv.extend_from_slice(include_bytes!("../../tests/fixtures/dovi-81-rpu.bin"));
+    let av1_dv = [
+        &av1[..2],
+        include_bytes!("../../tests/fixtures/dovi-101-rpu.bin"),
+        &av1[2..],
+    ]
+    .concat();
+    for (codec, plain, with_rpu) in [
+        (Codec::Hevc, hevc, hevc_dv.as_slice()),
+        (Codec::Av1, av1, av1_dv.as_slice()),
+    ] {
+        let decode = |bytes: &[u8]| {
+            let mut decoder = VideoDecoder::open(codec, Hardware::None, 1, false).unwrap();
+            assert_eq!(decoder.send(bytes, 1), 0, "{codec:?}");
+            let Received::Frame(frame) = decoder.receive() else {
+                panic!("{codec:?}: no decoded frame")
+            };
+            frame.has_dolby_vision()
+        };
+        assert!(!decode(plain), "{codec:?} without an RPU");
+        // FFmpeg's libdav1d wrapper attaches AV_FRAME_DATA_DOVI_METADATA for AV1 starting in
+        // FFmpeg 7.0 (libavcodec 61); Ubuntu 24.04 ships FFmpeg 6.1 (libavcodec 60). HEVC RPU
+        // attachment has been present since FFmpeg 5.1, and native AV1 parsing is tested
+        // directly in `native_decode::av1::tests`.
+        let av1_ffmpeg_dovi_supported = (unsafe { avcodec_version() } >> 16) >= 61;
+        if codec != Codec::Av1 || av1_ffmpeg_dovi_supported {
+            assert!(decode(with_rpu), "{codec:?} with Dolby Vision RPU");
+        }
+    }
+}
+
 #[cfg(windows)]
 #[test]
 fn a_dolby_vision_peak_comes_from_l1_else_the_source_display_and_profile_5_is_ipt() {
@@ -539,16 +577,16 @@ fn decode_stages_bill_no_poll_to_a_picture_and_drop_a_failed_one() {
     let mut stages = Stages::new(DECODE_STAGES);
     let long_ago = std::time::Instant::now().checked_sub(std::time::Duration::from_millis(50)).unwrap();
     // Polls that find no picture (EAGAIN) and a failed hand-off add nothing to the next picture.
-    time_receive(&mut stages, &Received::None, long_ago, None);
+    time_receive(&mut stages, &Received::None, long_ago, None, None);
     stages.add(0, long_ago);
-    time_receive(&mut stages, &Received::Error, long_ago, Some(long_ago));
+    time_receive(&mut stages, &Received::Error, long_ago, Some(long_ago), None);
     assert_eq!(stages.frames(), 0, "a failed picture is not kept");
     let now = std::time::Instant::now();
     let frame = Frame::new(NonNull::new(unsafe { av_frame_alloc() }).unwrap());
-    time_receive(&mut stages, &Received::Frame(frame), now, Some(now));
+    time_receive(&mut stages, &Received::Frame(frame), now, Some(now), Some(now));
     assert_eq!(stages.frames(), 1);
     let summary = stages.summary().unwrap();
-    assert!(summary.contains("send 0.00/0.00, receive 0.00/0.00"), "{summary}");
+    assert!(summary.contains("send 0.00/0.00, receive 0.00/0.00, sync 0.00/0.00"), "{summary}");
 }
 
 #[cfg(target_os = "linux")]
@@ -561,7 +599,7 @@ fn decode_stages_are_summed_up_for_a_stream_not_a_probe() {
         stages.commit();
     }
     let summary = stage_summary(&stages).unwrap();
-    assert!(summary.ends_with("send 0.00/0.00, receive 0.00/0.00, hand-off 0.00/0.00"), "{summary}");
+    assert!(summary.ends_with("send 0.00/0.00, receive 0.00/0.00, sync 0.00/0.00, hand-off 0.00/0.00"), "{summary}");
     let software = VideoDecoder::open(Codec::H264, Hardware::None, 1, false).unwrap();
     assert!(software.stages.is_none(), "software decoding is not timed");
 }
@@ -692,7 +730,7 @@ fn each_picture_format_has_the_kind_the_presenter_draws() {
     assert_eq!(frame_kind(AV_PIX_FMT_D3D11, Some(AV_PIX_FMT_YUV444P), false), (4, 0));
     assert_eq!(frame_kind(AV_PIX_FMT_D3D11, Some(AV_PIX_FMT_Y210LE), false), (4, 0), "4:2:2 is not streamed");
     assert_eq!(frame_kind(AV_PIX_FMT_RGBA, None, false), (4, 0));
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     {
         assert_eq!(frame_kind(AV_PIX_FMT_VULKAN, Some(AV_PIX_FMT_NV12), false), (FRAME_VULKAN, 0));
         assert_eq!(frame_kind(AV_PIX_FMT_VULKAN, Some(AV_PIX_FMT_P010LE), false), (FRAME_VULKAN, 1));
@@ -793,5 +831,55 @@ fn chroma_is_on_the_left_column_unless_the_stream_says_centred() {
     }
     for location in [AVCHROMA_LOC_CENTER, AVCHROMA_LOC_TOP, AVCHROMA_LOC_BOTTOM] {
         assert!(centred_chroma(location), "{location}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn prime_scanout_only_accepts_v4l2_hevc_main_on_kms_planes() {
+    use super::decoder::prime_candidate;
+    let base = Pictures::default();
+    let v4l2 = Hardware::V4l2m2m;
+    assert!(prime_candidate(Codec::Hevc, base, v4l2, true));
+    assert!(!prime_candidate(Codec::Hevc, base, v4l2, false));
+    for backend in [Hardware::Vaapi, Hardware::Cuda, Hardware::None] {
+        assert!(!prime_candidate(Codec::Hevc, base, backend, true));
+    }
+    for codec in [Codec::H264, Codec::Av1] {
+        assert!(!prime_candidate(codec, base, v4l2, true));
+    }
+    for pictures in [
+        Pictures { ten_bit: true, ..base },
+        Pictures { chroma444: true, ..base },
+        Pictures { packed: true, ..base },
+    ] {
+        assert!(!prime_candidate(Codec::Hevc, pictures, v4l2, true));
+    }
+    assert_eq!(frame_kind(AV_PIX_FMT_DRM_PRIME, None, true), (FRAME_DMABUF, 0));
+    assert_eq!(frame_kind(AV_PIX_FMT_DRM_PRIME, None, false), (4, 0));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn corrupt_prime_requests_fail_before_probe_transfer_or_stream_export() {
+    let mut decoder = VideoDecoder::open(Codec::Hevc, Hardware::None, 1, false).unwrap();
+    decoder.hardware = Hardware::V4l2m2m;
+    assert!(decoder.asynchronous());
+    decoder._format.hardware = AV_PIX_FMT_DRM_PRIME;
+    assert!(!decoder.asynchronous());
+    for export in [false, true] {
+        if export {
+            assert!(decoder.export_dmabuf());
+        }
+        let frame = Frame::pooled(&decoder.frames).unwrap();
+        // SAFETY: this test owns a fresh AVFrame with no descriptor. Attempting
+        // to use its layout would mark the decoder refused, unlike a lost frame.
+        unsafe {
+            let raw = &mut *frame.raw.unwrap().as_ptr();
+            raw.format = AV_PIX_FMT_DRM_PRIME;
+            raw.flags |= AV_FRAME_FLAG_CORRUPT as c_int;
+        }
+        assert!(matches!(decoder.receive_prime(frame, &mut None), Received::Error));
+        assert!(!decoder.refused());
     }
 }

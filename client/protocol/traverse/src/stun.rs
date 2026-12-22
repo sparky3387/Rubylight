@@ -75,6 +75,9 @@ fn address(value: &[u8], xor: bool, transaction: &[u8; 12]) -> Option<SocketAddr
     if xor {
         port ^= (COOKIE >> 16) as u16;
     }
+    if port == 0 {
+        return None;
+    }
     let ip = match (value[1], value.len()) {
         (1, 8) => {
             let mut octets: [u8; 4] = value[4..8].try_into().unwrap();
@@ -98,7 +101,11 @@ fn address(value: &[u8], xor: bool, transaction: &[u8; 12]) -> Option<SocketAddr
         }
         _ => return None,
     };
-    Some(SocketAddr::new(ip, port))
+    let mapped = crate::node::unmap_ipv4(SocketAddr::new(ip, port));
+    if mapped.ip().is_unspecified() || mapped.ip().is_multicast() {
+        return None;
+    }
+    Some(mapped)
 }
 
 /// How a NAT maps one socket's datagrams to different destinations (RFC 4787).
@@ -115,8 +122,30 @@ pub enum Mapping {
 }
 
 /// The mapping two or more STUN servers' answers for one socket show; `local` is the socket's
-/// own address.
+/// own address. The answers of one family judge it, so an IPv4 and an IPv6 answer never read
+/// as a destination-dependent (symmetric) NAT: `local`'s own family, except on a dual-stack
+/// socket (bound at `::`), whose IPv4 answers judge whenever there are any, since IPv4 is
+/// where a NAT sits and punching happens. On an IPv4-only network those are all it gets.
+/// `local` and the answers are canonicalized first, so an IPv4-mapped IPv6 address is judged
+/// and compared as IPv4.
 pub fn mapping(local: SocketAddr, answers: &[SocketAddr]) -> Mapping {
+    let local = crate::node::unmap_ipv4(local);
+    let answers: Vec<SocketAddr> = answers
+        .iter()
+        .copied()
+        .map(crate::node::unmap_ipv4)
+        .collect();
+    let judged_v6 = if local.is_ipv6() && local.ip().is_unspecified() {
+        !answers.iter().any(SocketAddr::is_ipv4)
+    } else {
+        local.is_ipv6()
+    };
+    let same_family: Vec<SocketAddr> = answers
+        .iter()
+        .filter(|answer| answer.is_ipv6() == judged_v6)
+        .copied()
+        .collect();
+    let answers = &same_family[..];
     let Some(first) = answers.first() else {
         return Mapping::Unknown;
     };
@@ -215,5 +244,79 @@ mod tests {
         assert_eq!(mapping(local, &[a]), Mapping::Unknown);
         assert_eq!(mapping(a, &[a, a]), Mapping::None);
         assert_eq!(mapping(local, &[]), Mapping::Unknown);
+    }
+
+    /// A dual-stack socket (`[::]`) on an IPv4-only network gets only IPv4 answers: they
+    /// judge its mapping. With both families, IPv4 judges and the two are never mixed, so
+    /// one IPv4 answer with IPv6 answers beside it is still unknown.
+    #[test]
+    fn a_dual_stack_socket_is_judged_by_its_ipv4_answers() {
+        let local: SocketAddr = "[::]:50000".parse().unwrap();
+        let a: SocketAddr = "203.0.113.5:40000".parse().unwrap();
+        let b: SocketAddr = "203.0.113.5:40001".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.5]:40000".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::5]:50000".parse().unwrap();
+        let v6_other: SocketAddr = "[2001:db8::5]:50001".parse().unwrap();
+        assert_eq!(mapping(local, &[a, a]), Mapping::Independent);
+        assert_eq!(mapping(local, &[a, b]), Mapping::Dependent);
+        assert_eq!(mapping(local, &[a, v6, a, v6]), Mapping::Independent);
+        assert_eq!(mapping(local, &[a, v6, a, v6_other]), Mapping::Independent);
+        assert_eq!(mapping(local, &[a, v6, v6]), Mapping::Unknown);
+        assert_eq!(mapping(local, &[v6, v6]), Mapping::Independent);
+        assert_eq!(mapping(local, &[v6, v6_other]), Mapping::Dependent);
+        assert_eq!(mapping(local, &[a]), Mapping::Unknown);
+        assert_eq!(mapping(local, &[mapped, mapped]), Mapping::Independent);
+        assert_eq!(
+            mapping(local, &[mapped, v6, v6]),
+            Mapping::Unknown,
+            "a mapped answer counts as IPv4"
+        );
+
+        // A mapped local address is judged and compared as its IPv4 form, with IPv4 or
+        // mapped answers.
+        let mapped_local: SocketAddr = "[::ffff:203.0.113.5]:40000".parse().unwrap();
+        let other: SocketAddr = "198.51.100.7:40000".parse().unwrap();
+        assert_eq!(mapping(mapped_local, &[a, a]), Mapping::None);
+        assert_eq!(mapping(mapped_local, &[mapped, mapped]), Mapping::None);
+        assert_eq!(mapping(mapped_local, &[a, mapped]), Mapping::None);
+        assert_eq!(mapping(mapped_local, &[a]), Mapping::None);
+        assert_eq!(mapping(mapped_local, &[a, b]), Mapping::Dependent);
+        assert_eq!(mapping(mapped_local, &[other]), Mapping::Unknown);
+        assert_eq!(mapping(mapped_local, &[other, other]), Mapping::Independent);
+        assert_eq!(mapping(mapped_local, &[v6, v6]), Mapping::Unknown);
+    }
+
+    #[test]
+    fn mapped_address_rejects_invalid_and_unmaps_ipv4_mapped_v6() {
+        let tx = [7; 12];
+        // Port 0 rejected.
+        let zero_port = response(MAPPED_ADDRESS, &[0, 1, 0, 0, 203, 0, 113, 5], &tx);
+        assert_eq!(mapped_address(&zero_port, &tx), None);
+        // Unspecified IPv4 rejected.
+        let unspec_v4 = response(MAPPED_ADDRESS, &[0, 1, 0x1f, 0x90, 0, 0, 0, 0], &tx);
+        assert_eq!(mapped_address(&unspec_v4, &tx), None);
+        // Multicast IPv4 rejected.
+        let mcast_v4 = response(MAPPED_ADDRESS, &[0, 1, 0x1f, 0x90, 224, 0, 0, 1], &tx);
+        assert_eq!(mapped_address(&mcast_v4, &tx), None);
+        // Unspecified and multicast IPv6 rejected.
+        let mut unspec_v6 = vec![0, 2, 0x1f, 0x90];
+        unspec_v6.extend_from_slice(&Ipv6Addr::UNSPECIFIED.octets());
+        assert_eq!(
+            mapped_address(&response(MAPPED_ADDRESS, &unspec_v6, &tx), &tx),
+            None
+        );
+        let mut mcast_v6 = vec![0, 2, 0x1f, 0x90];
+        mcast_v6.extend_from_slice(&"ff02::1".parse::<Ipv6Addr>().unwrap().octets());
+        assert_eq!(
+            mapped_address(&response(MAPPED_ADDRESS, &mcast_v6, &tx), &tx),
+            None
+        );
+        // IPv4-mapped IPv6 canonicalizes to IPv4.
+        let mut mapped_v6 = vec![0, 2, 0x1f, 0x90];
+        mapped_v6.extend_from_slice(&Ipv4Addr::new(203, 0, 113, 5).to_ipv6_mapped().octets());
+        assert_eq!(
+            mapped_address(&response(MAPPED_ADDRESS, &mapped_v6, &tx), &tx),
+            Some("203.0.113.5:8080".parse().unwrap())
+        );
     }
 }

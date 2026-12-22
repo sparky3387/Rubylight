@@ -24,8 +24,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.IntSupplier;
 
 /**
- * A game's cover: art clipped to a round rectangle with a soft shadow under it and a lit rim and sheen on it, all drawn
- * by this one view. Focus lifts it with a spring and rings it; a press pushes it in. While one cover of a {@link Group}
+ * A cover with a fine edge and a separate focus ring. A press pushes it in. While one cover of a {@link Group}
  * has focus the others step back. The art's slot keeps its size whatever is loading, so nothing jumps.
  */
 public class CoverCard extends LinearLayout {
@@ -38,6 +37,14 @@ public class CoverCard extends LinearLayout {
     public static final class Group {
         private final Set<CoverCard> cards = Collections.newSetFromMap(new WeakHashMap<>());
         private CoverCard focused;
+        private boolean titleAboveShelf;
+
+        /** TV Home already names the focused cover above the shelves. Keep the art and store badge clear. */
+        public void setTitleAboveShelf(boolean above) {
+            if (titleAboveShelf == above) return;
+            titleAboveShelf = above;
+            for (CoverCard card : cards) card.invalidate();
+        }
 
         private void set(CoverCard card) {
             CoverCard before = focused;
@@ -62,12 +69,11 @@ public class CoverCard extends LinearLayout {
     }
 
     private View frame;
+    private final Motion.Feedback feedback = new Motion.Feedback();
     private float restScale = 1f;
     private float stepBack;
-    private final float radius;
+    private float radius;
     private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint sheen = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint shadowPaint = new Paint(Paint.FILTER_BITMAP_FLAG);
     private final Paint focusScrim = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final android.text.TextPaint focusTitlePaint = new android.text.TextPaint(Paint.ANTI_ALIAS_FLAG);
     private final Paint focusCuePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -76,15 +82,12 @@ public class CoverCard extends LinearLayout {
     private CharSequence focusTitle;
     private float focusScrimTop = Float.NaN;
     private float focusScrimBottom = Float.NaN;
-    private float shadowBlur;
-    private float shadowY;
     private final float dimAlpha;
     private final float focusScaleUsual;
     private float focusScale;
     private final float pressScale;
     private final FocusRing focusRing;
     private final RectF rect = new RectF();
-    private final Runnable invalidator = this::invalidate;
     private Group group;
     private final Runnable releaser = () -> {
         if (group != null) group.release(this);
@@ -94,8 +97,6 @@ public class CoverCard extends LinearLayout {
     private int lift = LIFT_MIDDLE;
     private final Path softClip = new Path();
     private final RectF softRect = new RectF();
-    private int shaderW;
-    private int shaderH;
     private final boolean highContrast;
 
     public CoverCard(Context context) {
@@ -113,10 +114,8 @@ public class CoverCard extends LinearLayout {
         boolean television = GlassForm.of(context) == GlassForm.TELEVISION;
         radius = res.getDimension(R.dimen.glass_cover_radius);
         rim.setStyle(Paint.Style.STROKE);
+        rim.setColor(ResourcesCompat.getColor(res, highContrast ? R.color.nj_hc_color_rim : R.color.nj_cover_rim_top, null));
         rim.setStrokeWidth(highContrast ? res.getDimension(R.dimen.nj_glass_chrome_solid_rim_width) : Math.max(1f, res.getDisplayMetrics().density * 0.75f));
-        shadowPaint.setColor(ResourcesCompat.getColor(res, R.color.nj_cover_shadow, null));
-        shadowBlur = highContrast ? 0f : res.getDimension(R.dimen.nj_cover_shadow_blur);
-        shadowY = res.getDimension(R.dimen.nj_cover_shadow_y);
         float baseDim = AppTheme.look(context) == AppTheme.Look.DAY
                 ? ResourcesCompat.getFloat(res, R.dimen.nj_day_focus_neighbour_alpha)
                 : ResourcesCompat.getFloat(res, R.dimen.nj_focus_neighbour_dim);
@@ -210,6 +209,10 @@ public class CoverCard extends LinearLayout {
     @Override
     protected void onDetachedFromWindow() {
         super.onDetachedFromWindow();
+        feedback.cancel();
+        setScaleX(restScale);
+        setScaleY(restScale);
+        setTranslationZ(0f);
         removeCallbacks(releaser);
         releaser.run();
     }
@@ -220,7 +223,7 @@ public class CoverCard extends LinearLayout {
 
     /**
      * A carousel's place for this cover: its scale at rest and how far it stepped back, 0 to 1. A press and focus go on top
-     * of the scale; while pressed the spring keeps its own target and the next change takes this one up.
+     * of the scale. While pressed the animation keeps its own target and the next change takes this one up.
      */
     public void setRest(float scale, float back) {
         if (scale == restScale && back == stepBack) return;
@@ -228,18 +231,17 @@ public class CoverCard extends LinearLayout {
         stepBack = back;
         applyDim();
         if (isPressed()) return;
-        Springs.finish(this);
+        feedback.cancel();
         float at = scale * (showsFocus() ? focusScale : 1f);
         setScaleX(at);
         setScaleY(at);
     }
 
-    /** The hero's deeper shadow; the look's own is kept where the look has none (high contrast). */
-    public void setShadow(float blur, float y) {
-        if (highContrast) return;
-        shadowBlur = blur;
-        shadowY = y;
-        invalidate();
+    /** A full-width feature keeps its outline inside the viewport. */
+    public void setEdgeToEdge() {
+        radius = 0;
+        setFocusScale(1f);
+        if (frame != null) frame.invalidateOutline();
     }
 
     @Override
@@ -291,19 +293,16 @@ public class CoverCard extends LinearLayout {
 
     private void retarget() {
         float target = restScale * (isPressed() ? pressScale : showsFocus() ? focusScale : 1f);
-        if (instant.getAsBoolean()) {
-            Springs.scale(this, target, Springs.Kind.FOCUS);
-            Springs.finish(this);
-            return;
-        }
-        Springs.scale(this, target, isPressed() ? Springs.Kind.PRESS : Springs.Kind.FOCUS);
+        feedback.move(this, target, restScale, showsFocus(), instant.getAsBoolean());
+    }
+
+    void finishFeedback() {
+        feedback.finish();
     }
 
     /** A card coming back from the recycled pool starts at rest. */
     public void reset() {
-        Springs.finish(this);
-        setScaleX(restScale * (showsFocus() ? focusScale : 1f));
-        setScaleY(restScale * (showsFocus() ? focusScale : 1f));
+        feedback.move(this, restScale * (showsFocus() ? focusScale : 1f), restScale, showsFocus(), true);
         applyDim();
     }
 
@@ -330,22 +329,28 @@ public class CoverCard extends LinearLayout {
             super.dispatchDraw(canvas);
             return;
         }
-        float l = frame.getLeft();
-        float t = frame.getTop();
-        float r = frame.getRight();
-        float b = frame.getBottom();
+        // An artwork-free feature still has a focused title and action.
+        View target = frame.getVisibility() == GONE ? this : frame;
+        float l = target == this ? 0 : frame.getLeft();
+        float t = target == this ? 0 : frame.getTop();
+        float r = l + target.getWidth();
+        float b = t + target.getHeight();
         boolean focused = showsFocus();
         if (focused) focusRing.drawHalo(canvas, l, t, r, b, radius);
-        if (shadowBlur > 0f) {
-            GlassShadow shadow = GlassShadow.get(radius, shadowBlur, invalidator);
-            if (shadow != null) shadow.draw(canvas, l, t + shadowY, r, b + shadowY, shadowPaint);
-        }
         super.dispatchDraw(canvas);
-        if ((focused || isHovered()) && focusTitle != null && focusTitle.length() > 0) {
+        if ((focused || isHovered()) && focusTitle != null && focusTitle.length() > 0
+                && (group == null || !group.titleAboveShelf)) {
             drawFocusOverlay(canvas, l, t, r, b);
         }
-        drawFinish(canvas, l, t, r, b);
-        if (focused) focusRing.drawRing(canvas, l, t, r, b, radius);
+        if (radius > 0 || highContrast) {
+            float inset = rim.getStrokeWidth() / 2f;
+            rect.set(l + inset, t + inset, r - inset, b - inset);
+            canvas.drawRoundRect(rect, radius, radius, rim);
+        }
+        if (focused) {
+            float inset = radius == 0 ? focusRing.outset() : 0;
+            focusRing.drawRing(canvas, l + inset, t + inset, r - inset, b - inset, radius);
+        }
     }
 
     /** Bottom focus scrim revealing bold game title + subtle Ruby play cue without cluttering unfocused covers. */
@@ -397,37 +402,6 @@ public class CoverCard extends LinearLayout {
             canvas.drawText(ellipsized, 0, ellipsized.length(), textEdge, baseline, focusTitlePaint);
             focusTitlePaint.setTextAlign(Paint.Align.LEFT);
         }
-        canvas.restoreToCount(save);
-    }
-
-    /** The sheen across the top and the rim, lit from above. */
-    private void drawFinish(Canvas canvas, float l, float t, float r, float b) {
-        int w = (int) (r - l);
-        int h = (int) (b - t);
-        if (w != shaderW || h != shaderH) {
-            shaderW = w;
-            shaderH = h;
-            android.content.res.Resources res = getResources();
-            int top = highContrast ? ResourcesCompat.getColor(res, R.color.nj_hc_color_rim, null)
-                    : ResourcesCompat.getColor(res, R.color.nj_cover_rim_top, null);
-            int bottom = highContrast ? top : ResourcesCompat.getColor(res, R.color.nj_cover_rim_bottom, null);
-            rim.setShader(new LinearGradient(0, 0, w * 0.2f, h, new int[] {top, bottom, bottom}, new float[] {0f, 0.3f, 1f}, Shader.TileMode.CLAMP));
-            int sheenTop = ResourcesCompat.getColor(res, R.color.nj_cover_sheen_top, null);
-            sheen.setShader(new LinearGradient(0, 0, w * 0.26f, h * 0.26f, sheenTop, sheenTop & 0xFFFFFF, Shader.TileMode.CLAMP));
-        }
-        int save = canvas.save();
-        canvas.translate(l, t);
-        float dim = frame.getAlpha();
-        int alpha = Math.round(255 * dim);
-        rim.setAlpha(isHovered() || showsFocus() ? 255 : Math.max(210, alpha));
-        rect.set(0, 0, w, h);
-        if (!highContrast) {
-            sheen.setAlpha(alpha);
-            canvas.drawRoundRect(rect, radius, radius, sheen);
-        }
-        float inset = rim.getStrokeWidth() / 2f;
-        rect.inset(inset, inset);
-        canvas.drawRoundRect(rect, radius - inset, radius - inset, rim);
         canvas.restoreToCount(save);
     }
 }

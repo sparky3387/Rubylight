@@ -1,0 +1,5 @@
+• Aim by dragging a held touch controller button.
+• Choose Vulkan rendering and local audio mute by profile, PC or game. Remote Monitor has its own stream settings.
+• Hide Home artwork while keeping game covers.
+• Large libraries load and filter faster.
+• Fixed high-refresh frame pacing, the local mouse cursor, GPU labels and GameSir G8+ USB disconnects.

@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 const PENDING_PREFIX: &str = "pending-";
 /// Before-restore archives kept; older ones are removed.
 const KEEP_BEFORE_RESTORE: usize = 5;
+/// Minimum age before an abandoned `.inspect-*.tmp` upload is swept by another request.
+const INSPECT_TEMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(15 * 60);
 
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
@@ -63,6 +65,44 @@ pub fn file_name(secrets: bool) -> String {
     } else {
         format!("rubylight-settings-{stamp}.zip")
     }
+}
+
+/// Removes a temporary export file if writing or promoting it fails.
+struct TempCleanup(Option<PathBuf>);
+
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Streams the current settings directly to `destination` via a sibling temp file, avoiding
+/// buffering a second full copy of the archive in RAM.
+fn export_to_file(directory: &Path, secrets: bool, destination: &Path) -> Result<()> {
+    let parent = destination
+        .parent()
+        .context("backup destination has no parent folder")?;
+    let temp = parent.join(format!(".export-{}.tmp", uuid::Uuid::new_v4()));
+    let mut cleanup = TempCleanup(Some(temp.clone()));
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp)?;
+        core::export(
+            directory,
+            secrets,
+            env!("CARGO_PKG_VERSION"),
+            now_unix(),
+            &mut file,
+        )?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&temp, destination)?;
+    cleanup.0 = None;
+    Ok(())
 }
 
 /// The current settings as an archive in memory.
@@ -116,14 +156,25 @@ fn remove_pending(directory: &Path, except: Option<&Path>) {
     let Ok(entries) = std::fs::read_dir(backups(directory)) else {
         return;
     };
+    let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
+        if Some(path.as_path()) == except {
+            continue;
+        }
         let name = entry.file_name().to_string_lossy().into_owned();
-        if (name.starts_with(PENDING_PREFIX)
-            || (name.starts_with(".inspect-") && name.ends_with(".tmp")))
-            && Some(path.as_path()) != except
-        {
+        if name.starts_with(PENDING_PREFIX) {
             let _ = std::fs::remove_file(path);
+        } else if name.starts_with(".inspect-") && name.ends_with(".tmp") {
+            let stale = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| now.duration_since(modified).ok())
+                .is_some_and(|age| age >= INSPECT_TEMP_MAX_AGE);
+            if stale {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 }
@@ -160,11 +211,9 @@ pub fn inspect(directory: &Path, bytes: &[u8]) -> Result<Value> {
 }
 
 /// Saves the current state, stages the pending archive and asks for a
-/// restart. Refused while a device streams or connects.
+/// restart. Refused while the host is not idle (stream, launch/stop, app, display, or update).
 pub fn restore(h: &Shared, token: &str) -> Result<Value> {
-    if crate::auto_lock::devices_connected(h) {
-        bail!(Busy);
-    }
+    let _idle = crate::power_action::idle(h).ok_or(Busy)?;
     let directory = &h.directory;
     let path = pending(directory, token)?;
     // The pending file is checked again: it sat on disk since `inspect`.
@@ -172,7 +221,7 @@ pub fn restore(h: &Shared, token: &str) -> Result<Value> {
         .context("the uploaded backup can no longer be read")?;
     let folder = ensure_backups_dir(directory)?;
     let before = folder.join(format!("before-restore-{}.zip", now_unix()));
-    butterpollo_session::state::atomic_write(&before, &export(directory, true)?)
+    export_to_file(directory, true, &before)
         .context("the current settings could not be saved first, so nothing was restored")?;
     prune_before_restore(directory);
     std::fs::rename(&path, folder.join(core::STAGED)).context("the backup could not be staged")?;
@@ -221,15 +270,53 @@ pub fn export_from_tray(h: &Shared) -> Result<PathBuf> {
     let profile = environment
         .get("USERPROFILE")
         .context("the signed-in user's profile folder is unknown")?;
-    let path = Path::new(profile)
-        .join("Documents")
-        .join("Rubylight")
-        .join(file_name(false));
-    let bytes = export(&h.directory, false)?;
-    butterpollo_win_io::user_folder::as_user(|| {
-        butterpollo_session::state::atomic_write(&path, &bytes)
-    })
-    .map_err(anyhow::Error::from)??;
+    let target_dir = Path::new(profile).join("Documents").join("Rubylight");
+    let path = target_dir.join(file_name(false));
+    let staged_folder = ensure_backups_dir(&h.directory)?;
+    let staged = staged_folder.join(format!(".tray-export-{}.tmp", uuid::Uuid::new_v4()));
+    let _staged_cleanup = TempCleanup(Some(staged.clone()));
+    {
+        let mut file = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&staged)?;
+        core::export(
+            &h.directory,
+            false,
+            env!("CARGO_PKG_VERSION"),
+            now_unix(),
+            &mut file,
+        )?;
+        file.sync_all()?;
+    }
+    let mut source = std::fs::File::open(&staged)?;
+    let user_temp = target_dir.join(format!(".rubylight-export-{}.tmp", uuid::Uuid::new_v4()));
+    let mut dest =
+        butterpollo_win_io::user_folder::as_user(|| -> std::io::Result<std::fs::File> {
+            std::fs::create_dir_all(&target_dir)?;
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&user_temp)
+        })
+        .map_err(anyhow::Error::from)??;
+    let copy_result = (|| -> std::io::Result<()> {
+        std::io::copy(&mut source, &mut dest)?;
+        dest.sync_all()?;
+        Ok(())
+    })();
+    drop(dest);
+    if let Err(error) = copy_result {
+        let _ = butterpollo_win_io::user_folder::as_user(|| std::fs::remove_file(&user_temp));
+        return Err(error.into());
+    }
+    let rename_result =
+        butterpollo_win_io::user_folder::as_user(|| std::fs::rename(&user_temp, &path))
+            .map_err(anyhow::Error::from)?;
+    if let Err(error) = rename_result {
+        let _ = butterpollo_win_io::user_folder::as_user(|| std::fs::remove_file(&user_temp));
+        return Err(error.into());
+    }
     Ok(path)
 }
 
@@ -304,5 +391,34 @@ mod tests {
         );
         assert!(file_name(true).ends_with("-with-secrets.zip"));
         assert!(file_name(false).starts_with("rubylight-settings-"));
+    }
+
+    #[test]
+    fn restore_refuses_when_host_is_busy_with_transition_app_or_update() {
+        let f = crate::state::test_support::Fixture::new();
+
+        {
+            let _transition = f.host.launch_transition.lock().unwrap();
+            let err = restore(&f.host, "missing-token").unwrap_err();
+            assert!(
+                err.is::<Busy>(),
+                "held launch_transition must refuse: {err}"
+            );
+        }
+
+        *f.host.current_app.lock().unwrap() = Some(
+            crate::process::RunningApp::with_environment(
+                &butterpollo_session::state::App::desktop(),
+                Default::default(),
+            )
+            .unwrap(),
+        );
+        let err = restore(&f.host, "missing-token").unwrap_err();
+        assert!(err.is::<Busy>(), "running app must refuse: {err}");
+        *f.host.current_app.lock().unwrap() = None;
+
+        *f.host.updates.lock().unwrap() = json!({ "phase": "installing" });
+        let err = restore(&f.host, "missing-token").unwrap_err();
+        assert!(err.is::<Busy>(), "installing update must refuse: {err}");
     }
 }

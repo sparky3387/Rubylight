@@ -462,3 +462,144 @@ fn pyrowave_host_ten_bit_capabilities_frame_gap_and_thermal_rules() {
         ThermalOverlayState::Normal
     );
 }
+
+#[test]
+fn video_renderer_choice_with_color_lut_routes_cleanly() {
+    use super::renderer::{
+        ColorLutReason, choose_with_lut, needs_vulkan_probe_with_lut, vulkan_presents_with_lut,
+    };
+
+    // LUT off preserves legacy Direct choice without probing Vulkan.
+    let mut probed = false;
+    let off = choose_with_lut(
+        false,
+        false,
+        34,
+        || {
+            probed = true;
+            true
+        },
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    assert!(!probed);
+    assert_eq!(off.renderer, Renderer::Direct);
+    assert!(!off.color_lut);
+    assert_eq!(off.color_lut_reason, ColorLutReason::None);
+
+    // Native SDR + LUT on API >= 29 with Vulkan -> auto-routes to Vulkan!
+    let sdr_vk = choose_with_lut(false, false, 34, || true, false, false, false, false, true);
+    assert_eq!(sdr_vk.renderer, Renderer::Vulkan);
+    assert!(sdr_vk.color_lut);
+    assert_eq!(sdr_vk.color_lut_reason, ColorLutReason::None);
+    assert!(!sdr_vk.upscaling_overridden);
+
+    // SDR + upscaling (FSR1/SGSR1) + LUT keeps GLES without probing Vulkan or overriding upscaling!
+    let mut upscale_probed = false;
+    let sdr_up = choose_with_lut(
+        false,
+        false,
+        34,
+        || {
+            upscale_probed = true;
+            true
+        },
+        false,
+        true,
+        false,
+        false,
+        true,
+    );
+    assert!(!upscale_probed);
+    assert_eq!(sdr_up.renderer, Renderer::Gles);
+    assert!(sdr_up.color_lut);
+    assert!(!sdr_up.upscaling_overridden);
+
+    // HDR/10-bit + upscaling + LUT overrides unusable GLES upscaling with Vulkan!
+    let hdr_up = choose_with_lut(false, false, 34, || true, false, true, false, true, true);
+    assert_eq!(hdr_up.renderer, Renderer::Vulkan);
+    assert!(hdr_up.color_lut);
+    assert!(hdr_up.upscaling_overridden);
+
+    // SDR + LUT without Vulkan (API 28 or unsupported) falls back to GLES LUT-only bilinear!
+    let sdr_gles = choose_with_lut(false, false, 28, || false, false, false, false, false, true);
+    assert_eq!(sdr_gles.renderer, Renderer::Gles);
+    assert!(sdr_gles.color_lut);
+    assert_eq!(sdr_gles.color_lut_reason, ColorLutReason::None);
+
+    // HDR/10-bit + LUT without Vulkan stays Direct and reports UnsupportedHdr!
+    let hdr_no_vk = choose_with_lut(false, false, 34, || false, false, false, false, true, true);
+    assert_eq!(hdr_no_vk.renderer, Renderer::Direct);
+    assert!(!hdr_no_vk.color_lut);
+    assert_eq!(hdr_no_vk.color_lut_reason, ColorLutReason::UnsupportedHdr);
+
+    // Packed 4:4:4 and PyroWave draw the LUT themselves without probing MediaCodec Vulkan.
+    let packed = choose_with_lut(
+        false,
+        false,
+        34,
+        || panic!("packed444 must not probe Vulkan"),
+        true,
+        false,
+        false,
+        true,
+        true,
+    );
+    assert_eq!(packed.renderer, Renderer::Gles);
+    assert!(packed.color_lut);
+
+    let pyro = choose_with_lut(
+        false,
+        true,
+        34,
+        || panic!("PyroWave must not probe MediaCodec Vulkan"),
+        false,
+        false,
+        false,
+        true,
+        true,
+    );
+    assert_eq!(pyro.renderer, Renderer::Direct);
+    assert!(pyro.color_lut);
+
+    // Pack round-trip preserves legacy bits when off and sets bit 9 / 10..11 when active/refused.
+    assert_eq!(off.pack() >> 9, 0);
+    assert_eq!((sdr_vk.pack() >> 9) & 1, 1);
+    assert_eq!((sdr_vk.pack() >> 10) & 3, 0);
+    assert_eq!((hdr_no_vk.pack() >> 9) & 1, 0);
+    assert_eq!(
+        (hdr_no_vk.pack() >> 10) & 3,
+        ColorLutReason::UnsupportedHdr as i32
+    );
+
+    assert!(needs_vulkan_probe_with_lut(
+        false, false, 29, false, false, false, false, true
+    ));
+    assert!(!needs_vulkan_probe_with_lut(
+        false, false, 29, false, false, true, false, true
+    ));
+    assert!(needs_vulkan_probe_with_lut(
+        false, false, 29, false, false, true, true, true
+    ));
+    assert!(vulkan_presents_with_lut(
+        false,
+        34,
+        || true,
+        false,
+        false,
+        false,
+        true
+    ));
+    assert!(!vulkan_presents_with_lut(
+        false,
+        34,
+        || true,
+        false,
+        false,
+        false,
+        false
+    ));
+}

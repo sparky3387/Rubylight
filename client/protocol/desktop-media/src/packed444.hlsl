@@ -48,6 +48,15 @@ float4 vertex(uint id : SV_VertexID) : SV_Position {
 }
 #endif
 
+// BT.2020 10-bit SDR OETF inverse (transfer_characteristics = 14) and primaries to linear BT.709.
+float3 bt2020SdrToLinear709(float3 v) {
+    v = saturate(v);
+    float3 lin = lerp(pow(abs((v + 0.0992968268) / 1.0992968268), 1.0 / 0.45), v / 4.5, step(v, 0.081242858));
+    return float3(dot(lin, float3(1.660491, -0.587641, -0.072850)),
+                  dot(lin, float3(-0.124550, 1.132900, -0.008349)),
+                  dot(lin, float3(-0.018151, -0.100579, 1.118730)));
+}
+
 float3 linearRgb(float3 yuv) {
     float maximum = tenBit != 0 ? 1023 : 255;
     float factor = tenBit != 0 ? 4 : 1;
@@ -60,6 +69,7 @@ float3 linearRgb(float3 yuv) {
     float3 rgb = float3(r, (y - k.r * r - k.b * b) / k.g, b);
     if (hdr == 0) {
         rgb = saturate(rgb);
+        if (colorMatrix == 2) return bt2020SdrToLinear709(rgb);
         return lerp(pow((rgb + 0.055) / 1.055, 2.4), rgb / 12.92, step(rgb, 0.04045));
     }
     float3 p = pow(saturate(rgb), 32.0 / 2523.0);
@@ -106,6 +116,13 @@ cbuffer Presentation : register(b1) {
 Texture2D<float> hudMask : register(t2);
 #include "frame_warp.hlsl"
 
+// A 4x4 ordered dither in (0, 1), matching pyrowave.hlsl's `orderedDither`.
+static const float bayer[16] = { 0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5 };
+float orderedDither(float2 position) {
+    uint2 p = uint2(position) & 3;
+    return (bayer[p.y * 4 + p.x] + 0.5) / 16.0;
+}
+
 float3 reconstructRow(uint2 p, float weight) {
     if (packing == 2) return lerp(reconstruct(p), reconstruct(uint2(min(p.x + 1, width - 1), p.y)), weight);
     // Decode the even and odd samples together to avoid divergent packed-region reads.
@@ -140,6 +157,10 @@ float4 present(float4 position : SV_Position) : SV_Target {
         rgb = saturate(lerp(1.055 * pow(abs(rgb), 1.0 / 2.4) - 0.055,
                             rgb * 12.92, step(rgb, 0.0031308)));
     }
-    return float4(rgb * fade, 1);
+    rgb *= fade;
+    if (linearOutput == 0 && tenBit != 0) {
+        rgb = saturate(rgb + (orderedDither(position.xy) - 0.5) / 255.0);
+    }
+    return float4(rgb, 1);
 }
 #endif

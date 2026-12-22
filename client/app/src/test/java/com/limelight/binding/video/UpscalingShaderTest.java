@@ -153,6 +153,53 @@ public class UpscalingShaderTest {
         assertTrue(notice.contains("a21ffb8f6c13233ba336352bdff293894c706575"));
     }
 
+    @Test
+    public void glesOutputShadersApplyColorLutAtDisplayOutput() throws Exception {
+        for (String name : new String[] {"bilinear.frag", "rcas.frag", "sgsr.frag", "warp.frag", "packed444.frag"}) {
+            String text = source(name);
+            assertTrue(name + " guards LUT variant with #ifdef LUT3D", text.contains("#ifdef LUT3D"));
+            assertTrue(name + " declares colorLut", text.contains("uniform highp sampler3D colorLut;"));
+            assertTrue(name + " declares lutEnabled", text.contains("uniform int lutEnabled;"));
+            assertTrue(name + " defines applyLut3D", text.contains("vec3 applyLut3D(vec3 c)"));
+            assertTrue(name + " calls applyLut3D", text.contains("applyLut3D("));
+            String defined = GlesUpscaler.withShaderDefine(text, "LUT3D");
+            int verIdx = defined.indexOf("#version 300 es\n");
+            int defIdx = defined.indexOf("#define LUT3D 1\n");
+            assertTrue(name + " #define LUT3D follows #version", verIdx == 0 && defIdx > verIdx);
+            int extIdx = defined.indexOf("#extension ");
+            if (extIdx >= 0) {
+                assertTrue(name + " #define LUT3D follows #extension", defIdx > extIdx);
+            }
+        }
+        String packed = source("packed444.frag");
+        assertTrue("packed444 reconstructRgb must clamp superwhites to [0, 1] before toLinear/PQ",
+                packed.contains("return clamp(vec3(r, g, b), 0.0, 1.0);"));
+        int helper = packed.indexOf("vec3 calibrateLinear2020SdrLut(vec3 linear2020)");
+        int helperBody = packed.indexOf("return srgb709ToLinear2020(applyLut3D(linearToSrgb(sdrLin)));", helper);
+        assertTrue("packed444 must define shared BT.2020 SDR 3D LUT calibration helper",
+                helper > 0 && helperBody > helper);
+        int nativeBranch = packed.indexOf("if (nativeResolution != 0)");
+        int nativeBt2020Lut = packed.indexOf("rgb = toPq(calibrateLinear2020SdrLut(toLinear(rgb)));", nativeBranch);
+        int nativeSrgbLut = packed.indexOf("rgb = toPq(toLinear(applyLut3D(rgb)));", nativeBt2020Lut);
+        int sdrToPq = packed.indexOf("rgb = toPq(toLinear(rgb));", nativeSrgbLut);
+        assertTrue("packed444 native SDR LUT must share BT.2020 helper and run before PQ conversion",
+                nativeBranch > 0 && nativeBt2020Lut > nativeBranch && nativeSrgbLut > nativeBt2020Lut
+                        && sdrToPq > nativeSrgbLut);
+        int pqConv = packed.indexOf("rgb = toPq(rgb);");
+        int pqLut = packed.indexOf("if (lutEnabled != 0 && lutForHdr != 0) rgb = applyLut3D(rgb);", pqConv);
+        assertTrue("packed444 PQ branch must run LUT after reconstruction", pqConv > sdrToPq && pqLut > pqConv);
+        // Scaled 10-bit SDR must interpolate in linear light in BOTH LUT-enabled and LUT-disabled paths
+        // and share calibrateLinear2020SdrLut with the native BT.2020 path.
+        int scaledSdr = packed.indexOf("} else if (colorimetry.x != 0) {");
+        int linearMix = packed.indexOf("mix(toLinear(c00), toLinear(c10), weight.x)", scaledSdr);
+        int scaledLut = packed.indexOf("rgb = calibrateLinear2020SdrLut(rgb);", linearMix);
+        int scaledToPq = packed.indexOf("rgb = toPq(rgb);", scaledLut);
+        assertTrue("packed444 scaled 10-bit SDR must interpolate in linear light before shared SDR LUT and PQ",
+                scaledSdr > 0 && linearMix > scaledSdr && scaledLut > linearMix && scaledToPq > scaledLut);
+        String warp = source("warp.frag");
+        assertTrue("warp LUT must run after edge fade", warp.contains("applyLut3D(rgb * fade)"));
+    }
+
     private int occurrences(String text, String token) {
         return (int) Pattern.compile(Pattern.quote(token)).matcher(text).results().count();
     }

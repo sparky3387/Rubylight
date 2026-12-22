@@ -6,8 +6,23 @@ precision highp float;
 precision highp int;
 uniform highp sampler2D source;
 uniform float sharpness;
+#ifdef LUT3D
+uniform highp sampler3D colorLut;
+uniform int lutEnabled;
+uniform vec3 lutDomainMin;
+uniform vec3 lutDomainInvSpan;
+uniform float lutSize;
+#endif
 in vec2 uv;
 out vec4 color;
+
+#ifdef LUT3D
+vec3 applyLut3D(vec3 c) {
+    vec3 norm = clamp((c - lutDomainMin) * lutDomainInvSpan, 0.0, 1.0);
+    vec3 uvw = norm * ((lutSize - 1.0) / lutSize) + (0.5 / lutSize);
+    return clamp(texture(colorLut, uvw).rgb, 0.0, 1.0);
+}
+#endif
 
 vec3 FsrRcasLoadF(ivec2 p) {
     return texelFetch(source, clamp(p, ivec2(0), textureSize(source, 0) - 1), 0).rgb;
@@ -30,5 +45,9 @@ vec3 FsrRcasF(ivec2 p) {
 }
 
 void main() {
-    color = vec4(FsrRcasF(ivec2(uv * vec2(textureSize(source, 0)))), 1.0);
+    vec3 rgb = FsrRcasF(ivec2(uv * vec2(textureSize(source, 0))));
+#ifdef LUT3D
+    if (lutEnabled != 0) rgb = applyLut3D(rgb);
+#endif
+    color = vec4(rgb, 1.0);
 }

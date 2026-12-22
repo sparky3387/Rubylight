@@ -376,13 +376,15 @@ pub fn diagnose(probe: &UsbipProbe) -> Diagnosis {
 
     let repair_blocked_reason = if !plan.has_actions() {
         None
+    } else if restart_required {
+        Some("Restart Windows to finish activating the USB/IP virtual controller.".into())
     } else if probe.active_streams > 0 || probe.active_usb_attachments > 0 {
         Some("End active streams and detach forwarded USB devices before repairing USB/IP.".into())
     } else {
         None
     };
 
-    let can_repair = plan.has_actions() && repair_blocked_reason.is_none();
+    let can_repair = !restart_required && plan.has_actions() && repair_blocked_reason.is_none();
 
     let summary = match status {
         HealthStatus::Healthy => "USB/IP driver and virtual hub are healthy.".into(),
@@ -511,6 +513,16 @@ mod tests {
         let diag = diagnose(&probe);
         assert_eq!(diag.status, HealthStatus::RestartRequired);
         assert!(!diag.can_repair);
+
+        // Even when usbip2_ude is not running yet (adding enable_ude_service to the plan),
+        // RestartRequired must keep can_repair = false and explain why repair is blocked.
+        probe.ude_service.running = false;
+        probe.ude_service.state = "stopped".into();
+        let diag_stopped = diagnose(&probe);
+        assert_eq!(diag_stopped.status, HealthStatus::RestartRequired);
+        assert!(diag_stopped.plan.has_actions());
+        assert!(!diag_stopped.can_repair);
+        assert!(diag_stopped.repair_blocked_reason.is_some());
     }
 
     #[test]

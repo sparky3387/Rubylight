@@ -43,9 +43,9 @@ const FADE_MS: usize = 5;
 const BURSTS_MS: usize = 5000;
 /// Clean delivery, in ms of packets, across which a burst-grown cushion target (`lead > base_lead`)
 /// is held before stepping down by one packet.
-const CUSHION_HOLD_MS: usize = 15_000;
+const CUSHION_HOLD_MS: usize = 5000;
 /// Clean delivery between subsequent one-packet step-downs of a burst-grown cushion target, in ms.
-const CUSHION_STEP_MS: usize = 5000;
+const CUSHION_STEP_MS: usize = 2000;
 
 /// What one packet did.
 #[derive(Debug, PartialEq, Eq)]
@@ -110,6 +110,10 @@ pub struct Playout {
     /// "Mute in background" while the window is not focused: what is put out is silence, while
     /// decoding, timing and concealment go on, so the sound comes back in step.
     muted: bool,
+    /// Audio is currently routed to an external sink (such as DualSense USB headphones) instead of
+    /// the main SDL/WASAPI output: suppress `starve()` and empty-queue silence lead while
+    /// preserving `self.run` so consecutive lost packets still fade smoothly to silence via PLC.
+    external_routed: bool,
 }
 
 fn ms_to_frames(sample_rate: usize, ms: usize) -> usize {
@@ -189,6 +193,7 @@ impl Playout {
             bursts_started: false,
             trim_head: Vec::new(),
             muted: false,
+            external_routed: false,
         }
     }
 
@@ -227,6 +232,34 @@ impl Playout {
         self.muted = muted;
     }
 
+    /// Marks audio as routed to an external sink (e.g. DualSense USB headphones) instead of the
+    /// main SDL/WASAPI output. Clears main-sink buffering/trim state on entry while preserving
+    /// `self.run` so sustained packet loss still fades Opus PLC smoothly to silence.
+    pub fn set_external_routed(&mut self, routed: bool) {
+        if self.external_routed == routed {
+            return;
+        }
+        self.external_routed = routed;
+        if routed {
+            self.dry = false;
+            self.owed = 0;
+            self.above = 0;
+            self.since_starved = usize::MAX;
+            self.bursts = false;
+            self.trim_head.clear();
+        }
+    }
+
+    /// Whether audio is currently routed to an external sink.
+    pub fn is_external_routed(&self) -> bool {
+        self.external_routed
+    }
+
+    /// Active target cushion lead in samples per channel.
+    pub fn target_lead(&self) -> usize {
+        self.lead
+    }
+
     /// What the last call put out, interleaved.
     pub fn pcm(&self) -> &[f32] {
         &self.pcm[..self.len * self.decoder.channels()]
@@ -236,7 +269,7 @@ impl Playout {
     /// waiting in the device.
     pub fn packet(&mut self, packet: Option<&[u8]>, queued: usize) -> Fed {
         self.len = 0;
-        if queued > self.max_queued {
+        if !self.external_routed && queued > self.max_queued {
             if let Some(bytes) = packet {
                 self.decode_discard(bytes);
             }
@@ -265,13 +298,13 @@ impl Playout {
         {
             self.bursts = false;
         }
-        let underrun_now = !self.asks && self.primed && queued == 0;
+        let underrun_now = !self.external_routed && !self.asks && self.primed && queued == 0;
         self.dry |= underrun_now;
         if packet.is_none() || underrun_now || self.bursts {
             self.clean_samples = 0;
             self.lead = self.lead.max(self.base_lead);
         }
-        let lead = if queued == 0 && (!self.primed || self.dry) {
+        let lead = if !self.external_routed && queued == 0 && (!self.primed || self.dry) {
             self.lead
         } else {
             0
@@ -320,7 +353,7 @@ impl Playout {
             }
         }
         // Decoded all the same: the decoder goes on from it without a gap.
-        if packet.is_some() && self.drift(queued) {
+        if !self.external_routed && packet.is_some() && self.drift(queued) {
             self.run = 0;
             let head = samples.min(ms_to_frames(self.sample_rate, FADE_MS)) * channels;
             self.trim_head.clear();
@@ -328,7 +361,11 @@ impl Playout {
             return Fed::Trimmed;
         }
         if lead == 0 && !self.trim_head.is_empty() {
-            crossfade(&self.trim_head, &mut self.pcm[..samples * channels], channels);
+            crossfade(
+                &self.trim_head,
+                &mut self.pcm[..samples * channels],
+                channels,
+            );
         }
         self.trim_head.clear();
         self.pcm[..lead * channels].fill(0.0);
@@ -366,6 +403,9 @@ impl Playout {
     /// concealment for them, in whole packets, or nothing before the first packet and past the
     /// longest outage concealed.
     pub fn starve(&mut self, needed: usize) -> &[f32] {
+        if self.external_routed {
+            return &[];
+        }
         self.len = 0;
         if needed == 0 || !self.primed {
             return &[];
@@ -433,6 +473,7 @@ impl Playout {
         self.lead = self.base_lead;
         self.clean_samples = 0;
         self.trim_head.clear();
+        self.external_routed = false;
     }
 
     /// The device never calls `starve`: only lost packets are concealed.
@@ -478,11 +519,180 @@ fn fade_plc(pcm: &mut [f32], channels: usize, run_before: usize, sample_rate: us
 /// Fades `pcm` in from `head` over the frames both have, as Android's trim and stall fade-in do.
 fn crossfade(head: &[f32], pcm: &mut [f32], channels: usize) {
     let frames = head.len().min(pcm.len()) / channels;
-    for (i, (sample, from)) in pcm.iter_mut().zip(head).take(frames * channels).enumerate() {
-        let step = (i / channels) as f32 / frames as f32;
-        *sample = *sample * step + from * (1.0 - step);
+    if frames == 0 {
+        return;
+    }
+    let inv_frames = 1.0 / frames as f32;
+    let total = frames * channels;
+    for (frame_idx, (dst_frame, src_frame)) in pcm[..total]
+        .chunks_exact_mut(channels)
+        .zip(head[..total].chunks_exact(channels))
+        .enumerate()
+    {
+        let step = frame_idx as f32 * inv_frames;
+        let inv_step = 1.0 - step;
+        for (sample, &from) in dst_frame.iter_mut().zip(src_frame) {
+            *sample = *sample * step + from * inv_step;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod external_route_tests {
+    use super::*;
+    use std::ffi::c_void;
+
+    unsafe extern "C" {
+        fn opus_encoder_create(
+            rate: i32,
+            channels: i32,
+            application: i32,
+            error: *mut i32,
+        ) -> *mut c_void;
+        fn opus_encoder_destroy(encoder: *mut c_void);
+        fn opus_encode_float(
+            encoder: *mut c_void,
+            pcm: *const f32,
+            samples: i32,
+            data: *mut u8,
+            length: i32,
+        ) -> i32;
+    }
+
+    fn opus_tone_packets(count: usize) -> Vec<Vec<u8>> {
+        let mut error = 0;
+        let encoder = unsafe { opus_encoder_create(48_000, 2, 2051, &mut error) };
+        assert!(!encoder.is_null(), "Opus encoder failed ({error})");
+        let packets = (0..count)
+            .map(|n| {
+                let pcm: Vec<f32> = (0..240)
+                    .flat_map(|i| {
+                        let t = (n * 240 + i) as f32 / 48_000.0;
+                        let v = (t * 440.0 * std::f32::consts::TAU).sin() * 0.5;
+                        [v, v]
+                    })
+                    .collect();
+                let mut packet = vec![0u8; 1275];
+                let length = unsafe {
+                    opus_encode_float(encoder, pcm.as_ptr(), 240, packet.as_mut_ptr(), 1275)
+                };
+                assert!(length > 0);
+                packet.truncate(length as usize);
+                packet
+            })
+            .collect();
+        unsafe { opus_encoder_destroy(encoder) };
+        packets
+    }
+
+    #[test]
+    fn external_routed_suppresses_starve_and_fades_sustained_opus_plc_to_silence() {
+        let source = opus_tone_packets(24);
+        let mut playout = Playout::new(
+            AudioDecoder::Opus(
+                crate::media::OpusDecoder::new(2, 1, 1, &[0, 1]).expect("Opus decoder"),
+            ),
+            5,
+            480,
+        );
+        // Also cover the `without_requests()` path so `queued == 0` never triggers false underruns.
+        playout.without_requests();
+
+        // Transition into external routing after priming.
+        assert!(matches!(
+            playout.packet(Some(&source[0]), 0),
+            Fed::Play { lead: 480, .. }
+        ));
+        playout.set_external_routed(true);
+        assert!(playout.is_external_routed());
+
+        for pkt in &source[1..6] {
+            assert_eq!(
+                playout.packet(Some(pkt), 0),
+                Fed::Play {
+                    lead: 0,
+                    underrun: false,
+                },
+                "externally routed packets must omit speaker lead and never report underrun"
+            );
+            assert_eq!(playout.pcm().len(), 240 * 2);
+            assert!(
+                playout.starve(480).is_empty(),
+                "SDL/WASAPI starve callbacks must be suppressed while externally routed"
+            );
+        }
+        assert_eq!(playout.take_concealed(), 0);
+
+        let rms = |s: &[f32]| -> f32 {
+            (s.iter().map(|v| v * v).sum::<f32>() / s.len().max(1) as f32).sqrt()
+        };
+
+        // Sustained packet loss (10 x 5 ms = 50 ms > CONCEAL_MS = 40 ms): `self.run` must
+        // accumulate across lost packets so `fade_plc` fades smoothly to exact silence.
+        let mut lost_rms = Vec::new();
+        for _ in 0..10 {
+            assert_eq!(
+                playout.packet(None, 0),
+                Fed::Play {
+                    lead: 0,
+                    underrun: false,
+                }
+            );
+            assert_eq!(playout.pcm().len(), 240 * 2);
+            lost_rms.push(rms(playout.pcm()));
+            assert!(playout.starve(480).is_empty());
+        }
+        assert!(
+            lost_rms[0] > 0.1,
+            "first lost packet keeps full-gain Opus PLC ({})",
+            lost_rms[0]
+        );
+        assert!(
+            lost_rms[7] < lost_rms[0] * 0.25,
+            "PLC must fade down across CONCEAL_MS (first={}, block7={})",
+            lost_rms[0],
+            lost_rms[7]
+        );
+        assert_eq!(
+            lost_rms[8], 0.0,
+            "PLC past CONCEAL_MS must be exact silence"
+        );
+        assert_eq!(lost_rms[9], 0.0, "sustained PLC must stay silent");
+        assert_eq!(playout.take_concealed(), 10);
+
+        // Next real packets reset `run` immediately and converge CELT energy prediction back to
+        // full tone without prepending speaker lead.
+        for pkt in &source[6..23] {
+            assert_eq!(
+                playout.packet(Some(pkt), 0),
+                Fed::Play {
+                    lead: 0,
+                    underrun: false,
+                }
+            );
+            assert_eq!(playout.run, 0);
+        }
+        let recovered_rms = rms(playout.pcm());
+        assert!(
+            recovered_rms > 0.1,
+            "recovered tone must return to full amplitude ({recovered_rms})"
+        );
+
+        // Transition back to the main sink (`true -> false`): `stop()` resets speaker lead and
+        // re-enables `starve()`.
+        playout.set_external_routed(false);
+        playout.stop();
+        assert!(!playout.is_external_routed());
+        assert_eq!(
+            playout.packet(Some(&source[23]), 0),
+            Fed::Play {
+                lead: 480,
+                underrun: false,
+            }
+        );
+        assert!(!playout.starve(240).is_empty());
+    }
+}

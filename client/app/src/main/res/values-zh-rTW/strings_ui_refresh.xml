@@ -4,4 +4,5 @@
     <string name="add_pc_connecting">正在連線…</string>
     <string name="add_pc_service_unavailable">無法啟動電腦搜尋功能。請關閉這個畫面後再試一次。</string>
     <string name="sheet_close">關閉選單</string>
+    <string name="add_pc_port_error">請輸入 1 到 65535 之間的連接埠號碼，或省略連接埠以使用預設值。</string>
 </resources>

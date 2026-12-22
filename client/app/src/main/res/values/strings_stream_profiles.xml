@@ -29,7 +29,6 @@
     <string name="profiles_copy_name">%1$s copy</string>
     <string name="profiles_delete_title">Delete %1$s?</string>
     <string name="profiles_delete_message">Streams that used this profile use the main settings instead. This can’t be undone.</string>
-    <string name="profiles_deleted">Profile deleted</string>
     <string name="profiles_in_use">Profile in use</string>
     <string name="profiles_none">None (main settings)</string>
     <string name="profiles_main_settings">main settings</string>
@@ -85,12 +84,10 @@
     <string name="layers_saved_context">Changes apply to the next stream after you save.</string>
     <string name="layers_unsaved_context">Unsaved changes</string>
     <string name="layers_unsaved_message">Your changes to these stream settings have not been saved.</string>
-    <string name="layers_reset">Clear every value</string>
     <string name="layers_reset_message">Every value goes back to Not set. Save to apply.</string>
     <string name="layers_status_empty">Nothing is set here: every value comes from below.</string>
     <string name="layers_status_custom">Sets every value back to Not set.</string>
     <string name="layers_footer">Save before leaving. Changes apply to the next stream, never to one already running.</string>
-    <string name="layers_not_set_value">Not set (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">from the main settings</string>
     <string name="layers_from_profile">from profile %1$s</string>

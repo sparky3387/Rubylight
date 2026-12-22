@@ -133,6 +133,10 @@ rpm_recommends+=("mesa-va-drivers")
 # Forwarding webcams and audio devices runs the system's usbip tools through pkexec.
 deb_recommends+=("usbip | linux-tools-generic" "pkexec | policykit-1")
 rpm_recommends+=("usbip" "polkit")
+# CJK and other scripts' letters come from system fonts at run time (font_loader): without
+# one, that language's text shows as boxes.
+deb_recommends+=("fonts-noto-core" "fonts-noto-cjk")
+rpm_recommends+=("google-noto-sans-fonts" "google-noto-sans-cjk-fonts")
 
 # The archive's share/ (desktop entry, icons, AppStream data) goes to /usr/share, not /opt.
 share=$work/share
@@ -142,11 +146,17 @@ mv "$stage/share" "$share"
 usb=$work/usb
 [[ -x $stage/usb/nightjar-usb-helper ]] || { echo "error: $archive has no usb/nightjar-usb-helper; build it with this checkout's package-linux.sh" >&2; exit 1; }
 mv "$stage/usb" "$usb"
+# Steam Controller (2026) hidraw udev rule goes to /usr/lib/udev/rules.d, not /opt.
+udev=$work/udev
+[[ -s $stage/udev/70-nightjar-steam-controller.rules ]] || { echo "error: $archive has no udev/70-nightjar-steam-controller.rules; build it with this checkout's package-linux.sh" >&2; exit 1; }
+mv "$stage/udev" "$udev"
 # Flatpak-only Gamescope WSI launcher/probe helpers are consumed by the Flatpak manifest, not .deb/.rpm/AppImage.
 rm -rf "$stage/flatpak"
 printf '#!/bin/sh
-# Loads the USB forwarding rule; a system without udev running has nothing to load.
+# Loads Nightjar udev rules and reapplies hidraw rules for already-plugged controllers;
+# a system without udev running has nothing to load.
 udevadm control --reload 2>/dev/null || true
+udevadm trigger --subsystem-match=hidraw --action=change 2>/dev/null || true
 ' >"$work/udev-reload.sh"
 
 # One entry per file: the folders under /usr/share belong to the system's packages.
@@ -193,6 +203,10 @@ $(share_files)
       mode: 0644
   - src: $usb/90-nightjar-usb.rules
     dst: /usr/lib/udev/rules.d/90-nightjar-usb.rules
+    file_info:
+      mode: 0644
+  - src: $udev/70-nightjar-steam-controller.rules
+    dst: /usr/lib/udev/rules.d/70-nightjar-steam-controller.rules
     file_info:
       mode: 0644
 scripts:

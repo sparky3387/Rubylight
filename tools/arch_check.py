@@ -3,14 +3,30 @@
 Checks tracked non-foreign, non-generated source files for:
 1. Rust `//!` and Java/Kotlin `/**` module headers on new modules.
 2. Rule lints (baselined via tools/arch_baselines.json):
-   - raw-config-read: raw Config reads in rust/host/src/stream(.rs|/**) outside stream/config.rs.
-   - rubylight-family-gating: Family::Rubylight / Family.RUBYLIGHT feature gating in client/.
-   - unannotated-cfg-unix: cfg(...unix...) in client/protocol/desktop{,-*}/ without OS-intent // comment.
+   - raw-config-read: raw Config reads in rust/host/stream/src/stream(.rs|/**) outside stream/config.rs.
+   - rubylight-family-gating: Family::Rubylight / Family.RUBYLIGHT / isRubylight() feature gating in client/.
+   - unannotated-cfg-unix: cfg(...unix...) in client/protocol/{client,desktop,desktop-*}/ without OS-intent // comment.
+
+The three rule-lint baselines are pinned, not counted: each entry is the
+sorted list of SHA-256 prefixes (16 hex) of the whitespace-normalized
+violating line plus the next non-empty line. A pin excuses only that exact
+hit, as a multiset, so deleting one violation and adding a different one at
+the same count still fails (no rotation). Pins are shrink-only: fixing a
+violation leaves its pin harmless until `--write-baselines` drops it (use
+`--check-stale` to verify zero leftover pins). Legacy bare integer entries
+are rejected with ValueError. Regenerate only after reviewing the diff:
+never to admit a violation that is not already in the tree.
+
+`missing_headers` stays a plain path allowlist. It has no expiry date in
+the file: an entry is debt to remove when the file gains its header, and
+the list must only shrink toward zero; never add an entry for a new file.
 
 Usage:
-    python tools/arch_check.py [--root PATH] [--write-baselines]
+    python tools/arch_check.py [--root PATH] [--write-baselines] [--check-stale]
 """
 import argparse
+import collections
+import hashlib
 import json
 import os
 import pathlib
@@ -23,6 +39,14 @@ EXTENSIONS = ('.rs', '.java', '.kt', '.c', '.cpp', '.h', '.hpp', '.ts', '.svelte
 FOREIGN = re.compile(r'(^|/)(vendor|third-party|node_modules|include|openssl|moonlight-common-c|adrenotools)/')
 GENERATED = re.compile(r'(^|/)shaders_spv\.h$')
 SKIP_WALK_DIRS = frozenset({'.git', 'target', 'node_modules', '.gradle', 'build', 'dist', '__pycache__', '.venv', 'venv'})
+CFG_UNIX_SCOPE = (
+    'client/protocol/client/',
+    'client/protocol/desktop/',
+    'client/protocol/desktop-config/',
+    'client/protocol/desktop-ui/',
+    'client/protocol/desktop-media/',
+    'client/protocol/desktop-usb/',
+)
 
 TYPE_RE = re.compile(
     r'^[ \t]*(?:@\w+(?:\([^)]*\))?[ \t]+)*'
@@ -37,7 +61,7 @@ KT_TOP_LEVEL_RE = re.compile(
     re.M,
 )
 
-RAW_METHOD_RE = re.compile(r'\.\s*(?:boolean|integer|path)\s*\(')
+RAW_METHOD_RE = re.compile(r'\.\s*(?:boolean|integer|path)\s*\(\s*[^)\s]')
 RAW_LIST_RE = re.compile(r'\.\s*list\s*\(')
 RAW_GET_RE = re.compile(r'\.\s*get\s*\(')
 RAW_VALUES_RE = re.compile(
@@ -46,7 +70,7 @@ RAW_VALUES_RE = re.compile(
 NON_CONFIG_GET_RECEIVERS = frozenset({'peers', 'ciphers'})
 
 RUST_FAMILY_RE = re.compile(r'\bFamily\s*::\s*Rubylight\b')
-JAVA_FAMILY_RE = re.compile(r'\bFamily\s*\.\s*RUBYLIGHT\b|\bcase\s+RUBYLIGHT\s*:')
+JAVA_FAMILY_RE = re.compile(r'\bFamily\s*\.\s*RUBYLIGHT\b|\bcase\s+RUBYLIGHT\s*:|\.\s*isRubylight\s*\(\s*\)')
 
 CFG_UNIX_RE = re.compile(r'#\[\s*cfg(?:_attr)?\s*\(|cfg!\s*\(')
 UNIX_WORD_RE = re.compile(r'\bunix\b')
@@ -126,9 +150,16 @@ def is_client_test_file(rel_path):
 
 
 def is_module_header_exempt(rel_path):
-    """Tests and Cargo build.rs scripts do not require library //! or /** module headers."""
+    """Tests, Cargo build.rs scripts, and include!()d build fragments do not require //! or /** headers."""
     if rel_path.endswith('.rs'):
-        return is_rust_test_file(rel_path) or rel_path == 'build.rs' or rel_path.endswith('/build.rs')
+        # rust/assets/version_info.rs is pulled via include!() inside 8 build.rs scripts (where
+        # Rust rejects inner //! doc comments) and hash-pinned by rust/release/service_inputs.py.
+        return (
+            is_rust_test_file(rel_path)
+            or rel_path == 'build.rs'
+            or rel_path.endswith('/build.rs')
+            or rel_path == 'rust/assets/version_info.rs'
+        )
     if rel_path.endswith(('.java', '.kt')):
         return is_client_test_file(rel_path)
     return False
@@ -170,6 +201,9 @@ _BYTE_CHAR_LIT_RE = re.compile(
     r"b'(?:[^'\\\n\r]|\\(?:[^xu\n\r]|x[0-9a-fA-F]{2}))'"
 )
 _RAW_STR_RE = re.compile(r'([bc]?r)(#*)"')
+# Ordinary code needs no transformation. Find the next possible comment, quoted
+# literal or literal prefix in one search instead of visiting every character.
+_RUST_TOKEN_START = re.compile(r"""//|/\*|["']|(?<!\w)(?:[bc]?r#*"|b')""")
 
 
 def _attr_bracket_delta(line):
@@ -447,6 +481,12 @@ def strip_rust_comments_and_strings(text):
     i = 0
     n = len(text)
     while i < n:
+        token = _RUST_TOKEN_START.search(text, i)
+        if token is None:
+            out.append(text[i:])
+            break
+        out.append(text[i:token.start()])
+        i = token.start()
         ch = text[i]
         # Line comment //
         if ch == '/' and i + 1 < n and text[i + 1] == '/':
@@ -484,21 +524,14 @@ def strip_rust_comments_and_strings(text):
                 out.append(rm.group(0))
                 i = rm.end()
                 end_tok = '"' + hashes
-                while i < n:
-                    if text.startswith(end_tok, i):
-                        out.append(end_tok)
-                        i += len(end_tok)
-                        break
-                    out.append('\n' if text[i] == '\n' else ' ')
-                    i += 1
+                end = text.find(end_tok, i)
+                out.append(_blank_keep_newlines(text[i:n if end == -1 else end]))
+                if end == -1:
+                    break
+                out.append(end_tok)
+                i = end + len(end_tok)
                 continue
-        # Byte/C string prefix b"..." or c"..."
-        if ch in ('b', 'c') and i + 1 < n and text[i + 1] == '"' and (i == 0 or not (text[i - 1].isalnum() or text[i - 1] == '_')):
-            out.append(ch + '"')
-            i += 2
-            i = _consume_rust_quoted(text, i, out)
-            continue
-        # Normal string "..."
+        # Normal string "...", including a byte/C prefix already copied above.
         if ch == '"':
             out.append('"')
             i += 1
@@ -584,6 +617,8 @@ def _find_matching_delim(code, open_idx, open_ch, close_ch):
 
 def strip_cfg_test_blocks(code):
     """Blank out #[cfg(test)] items/statements/blocks in stripped Rust code while preserving newlines."""
+    if 'test' not in code or 'cfg' not in code:
+        return code
     chars = list(code)
     n = len(chars)
     b_depth = 0
@@ -789,12 +824,14 @@ def find_raw_config_reads(text):
 
 def find_rubylight_family_gating(rel_path, text):
     """Return sorted 1-based line numbers of Family::Rubylight / Family.RUBYLIGHT in non-test code."""
-    if 'Rubylight' not in text and 'RUBYLIGHT' not in text:
-        return []
     if rel_path.endswith('.rs'):
+        if 'Rubylight' not in text or 'Family' not in text:
+            return []
         stripped = strip_cfg_test_blocks(strip_rust_comments_and_strings(text))
         pattern = RUST_FAMILY_RE
     else:
+        if 'RUBYLIGHT' not in text and 'isRubylight' not in text:
+            return []
         suffix = pathlib.PurePosixPath(rel_path).suffix
         stripped = strip_java_kt(text, suffix=suffix, strip_comments=True, strip_strings=True)
         pattern = JAVA_FAMILY_RE
@@ -826,7 +863,7 @@ def _skip_preceding_rust_attrs(code, pos):
 
 def find_unannotated_cfg_unix(text):
     """Return sorted 1-based line numbers of cfg(...unix...) lacking an OS-intent // comment."""
-    if 'unix' not in text:
+    if 'unix' not in text or 'cfg' not in text or not UNIX_WORD_RE.search(text):
         return []
     code = strip_rust_comments_and_strings(text)
     raw_lines = text.splitlines()
@@ -883,6 +920,52 @@ def find_unannotated_cfg_unix(text):
     return unannotated
 
 
+def _hit_hashes(text, hits):
+    """SHA-256 prefix per hit: normalized hit line plus following line.
+
+    The pin hashes the hit line and the next non-empty line after it
+    (normalized; omitted when there is none), so for a cfg attribute the
+    item signature below it is part of the pin. Byte-identical hit lines
+    on different items therefore pin distinctly, and moving an annotation
+    between identical lines no longer passes.
+    """
+    if not hits:
+        return []
+    lines = text.splitlines()
+    hashes = []
+    for line_no in hits:
+        raw = lines[line_no - 1] if 1 <= line_no <= len(lines) else ''
+        parts = [' '.join(raw.split())]
+        for following in lines[line_no:]:
+            if following.strip():
+                parts.append(' '.join(following.split()))
+                break
+        hashes.append(hashlib.sha256('\n'.join(parts).encode('utf-8', errors='replace')).hexdigest()[:16])
+    return hashes
+
+
+def _unpinned_lines(hits, hashes, allowed):
+    """Hit line numbers not covered by a baseline entry (shrink-only).
+
+    `allowed` is a list of `_hit_hashes` pins matched as a multiset. A
+    legacy integer count limit is an error: baselines must be re-pinned
+    with hash lists, never downgraded to a bare count.
+    """
+    if isinstance(allowed, int):
+        raise ValueError(
+            'legacy integer baseline entry: re-pin with _hit_hashes '
+            '(tools/arch_baselines.json entries must be hash lists)'
+        )
+    remaining = collections.Counter(allowed or [])
+    excess = []
+    for line_no, digest in zip(hits, hashes):
+        if remaining[digest] > 0:
+            remaining[digest] -= 1
+        else:
+            excess.append(line_no)
+    return excess
+
+
 def compute_baselines(root):
     """Compute exact arch_baselines payload from the current tree."""
     files = discover_files(root)
@@ -896,6 +979,7 @@ def compute_baselines(root):
     allowed_family_files = {
         'client/protocol/policy/src/http/capabilities.rs',
         'client/app/src/main/java/com/limelight/nvstream/http/HostCapabilities.java',
+        'client/app/src/main/java/com/limelight/update/HostUpdateChecker.java',
         'client/protocol/desktop-ui/src/host_page.rs',
     }
 
@@ -915,20 +999,20 @@ def compute_baselines(root):
                 and not is_rust_test_file(rel):
             hits = find_raw_config_reads(text)
             if hits:
-                raw_config[rel] = len(hits)
+                raw_config[rel] = sorted(_hit_hashes(text, hits))
 
         if rel.startswith('client/') and rel.endswith(('.rs', '.java', '.kt')) and not is_client_test_file(rel):
             hits = find_rubylight_family_gating(rel, text)
             if hits:
                 if rel in allowed_family_files:
-                    family_allowed[rel] = len(hits)
+                    family_allowed[rel] = sorted(_hit_hashes(text, hits))
                 else:
-                    family_legacy[rel] = len(hits)
+                    family_legacy[rel] = sorted(_hit_hashes(text, hits))
 
-        if rel.startswith(('client/protocol/desktop/', 'client/protocol/desktop-config/', 'client/protocol/desktop-ui/', 'client/protocol/desktop-media/')) and rel.endswith('.rs'):
+        if rel.startswith(CFG_UNIX_SCOPE) and rel.endswith('.rs'):
             hits = find_unannotated_cfg_unix(text)
             if hits:
-                cfg_unix[rel] = len(hits)
+                cfg_unix[rel] = sorted(_hit_hashes(text, hits))
 
     arch_baselines = {
         'missing_headers': {
@@ -985,43 +1069,70 @@ def check_repo(root):
                 and rel != 'rust/host/stream/src/stream/config.rs' and rel.endswith('.rs') \
                 and not is_rust_test_file(rel):
             hits = find_raw_config_reads(text)
-            limit = int(raw_config_allow.get(rel, 0))
-            if len(hits) > limit:
-                for line_no in hits[limit:]:
-                    violations.append((
-                        rel,
-                        line_no,
-                        'raw-config-read',
-                        f'raw Config read outside stream/config.rs ({len(hits)} > baseline {limit})',
-                    ))
+            excess = _unpinned_lines(hits, _hit_hashes(text, hits), raw_config_allow.get(rel))
+            for line_no in excess:
+                violations.append((
+                    rel,
+                    line_no,
+                    'raw-config-read',
+                    f'raw Config read outside stream/config.rs ({len(hits)} hit(s), {len(excess)} not in pinned baseline)',
+                ))
 
         # 3. Rule 2: rubylight-family-gating
         if rel.startswith('client/') and rel.endswith(('.rs', '.java', '.kt')) and not is_client_test_file(rel):
             hits = find_rubylight_family_gating(rel, text)
-            limit = int(family_allow.get(rel, 0))
-            if len(hits) > limit:
-                for line_no in hits[limit:]:
-                    violations.append((
-                        rel,
-                        line_no,
-                        'rubylight-family-gating',
-                        f'gate on HostCapabilities instead of Family::Rubylight ({len(hits)} > baseline {limit})',
-                    ))
+            excess = _unpinned_lines(hits, _hit_hashes(text, hits), family_allow.get(rel))
+            for line_no in excess:
+                violations.append((
+                    rel,
+                    line_no,
+                    'rubylight-family-gating',
+                    f'gate on HostCapabilities instead of Family::Rubylight ({len(hits)} hit(s), {len(excess)} not in pinned baseline)',
+                ))
 
         # 4. Rule 3: unannotated-cfg-unix
-        if rel.startswith(('client/protocol/desktop/', 'client/protocol/desktop-config/', 'client/protocol/desktop-ui/', 'client/protocol/desktop-media/')) and rel.endswith('.rs'):
+        if rel.startswith(CFG_UNIX_SCOPE) and rel.endswith('.rs'):
             hits = find_unannotated_cfg_unix(text)
-            limit = int(cfg_unix_allow.get(rel, 0))
-            if len(hits) > limit:
-                for line_no in hits[limit:]:
-                    violations.append((
-                        rel,
-                        line_no,
-                        'unannotated-cfg-unix',
-                        f'cfg(unix) requires a preceding // comment with OS intent ({len(hits)} > baseline {limit})',
-                    ))
+            excess = _unpinned_lines(hits, _hit_hashes(text, hits), cfg_unix_allow.get(rel))
+            for line_no in excess:
+                violations.append((
+                    rel,
+                    line_no,
+                    'unannotated-cfg-unix',
+                    f'cfg(unix) requires a preceding // comment with OS intent ({len(hits)} hit(s), {len(excess)} not in pinned baseline)',
+                ))
 
     return sorted(violations, key=lambda item: (item[0], item[1], item[2], item[3]))
+
+
+def find_stale_baselines(root):
+    """Return human-readable descriptions of dead/stale baseline entries in tools/arch_baselines.json."""
+    root = pathlib.Path(root)
+    saved = load_json(root / 'tools/arch_baselines.json', {})
+    live = compute_baselines(root)
+    stale = []
+    for lang in ('rust', 'java_kt'):
+        live_set = set(live['missing_headers'][lang])
+        for rel in saved.get('missing_headers', {}).get(lang, []):
+            if rel not in live_set:
+                stale.append(f'missing_headers.{lang}: {rel}')
+    for section in ('raw_config_read', 'unannotated_cfg_unix'):
+        live_map = live[section]
+        for rel, pins in saved.get(section, {}).items():
+            if not isinstance(pins, list):
+                continue
+            extra = collections.Counter(pins) - collections.Counter(live_map.get(rel, []))
+            if extra:
+                stale.append(f'{section}: {rel} ({sum(extra.values())} stale pin(s))')
+    for bucket in ('allowed', 'legacy'):
+        live_map = live['rubylight_family_gating'][bucket]
+        for rel, pins in saved.get('rubylight_family_gating', {}).get(bucket, {}).items():
+            if not isinstance(pins, list):
+                continue
+            extra = collections.Counter(pins) - collections.Counter(live_map.get(rel, []))
+            if extra:
+                stale.append(f'rubylight_family_gating.{bucket}: {rel} ({sum(extra.values())} stale pin(s))')
+    return sorted(stale)
 
 
 def main(argv=None):
@@ -1029,6 +1140,8 @@ def main(argv=None):
     parser.add_argument('--root', type=pathlib.Path, default=ROOT, help='Repository root to check')
     parser.add_argument('--write-baselines', action='store_true',
                         help='Regenerate tools/arch_baselines.json from --root')
+    parser.add_argument('--check-stale', action='store_true',
+                        help='Fail if tools/arch_baselines.json contains leftover stale pins or header allowlists')
     args = parser.parse_args(argv)
 
     root = args.root.resolve()
@@ -1049,6 +1162,13 @@ def main(argv=None):
     if violations:
         print(f'ERROR: arch_check failed ({len(violations)} violation(s))')
         return 1
+    if args.check_stale:
+        stale = find_stale_baselines(root)
+        for item in stale:
+            print(f'tools/arch_baselines.json:1: stale-baseline: {item}')
+        if stale:
+            print(f'ERROR: arch_check found {len(stale)} stale baseline entry/entries')
+            return 1
     print('arch_check passed (0 violations)')
     return 0
 

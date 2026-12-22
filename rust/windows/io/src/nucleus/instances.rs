@@ -5,7 +5,7 @@ use anyhow::Result;
 use butterpollo_session::audio_scope::Identity;
 use butterpollo_session::nucleus::window::{self, Rect, Window};
 use butterpollo_session::steam::Process;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What a session reads and changes on the desktop: Win32 on the PC, fakes
 /// in tests.
@@ -139,20 +139,30 @@ pub fn tree(processes: &[Process], root: Identity) -> BTreeSet<Identity> {
 /// this pass). Rejects PID reuse: a child older than its parent, or spawned
 /// after another live process reused the parent's PID, is never included.
 fn live_descendants(processes: &[Process], seeds: &BTreeSet<Identity>) -> BTreeSet<Identity> {
+    let mut by_parent: HashMap<u32, Vec<&Process>> = HashMap::with_capacity(processes.len());
+    let mut by_pid: HashMap<u32, Vec<u64>> = HashMap::with_capacity(processes.len());
+    for process in processes {
+        by_parent.entry(process.parent).or_default().push(process);
+        by_pid.entry(process.pid).or_default().push(process.started);
+    }
     let mut known = seeds.clone();
     let mut pending: Vec<Identity> = seeds.iter().copied().collect();
     while let Some(parent) = pending.pop() {
-        for child in processes {
+        let Some(children) = by_parent.get(&parent.pid) else {
+            continue;
+        };
+        let reused_at = by_pid.get(&parent.pid).and_then(|starts| {
+            starts
+                .iter()
+                .copied()
+                .filter(|&started| started != parent.started)
+                .min()
+        });
+        for &child in children {
             let child_id = identity(child);
-            let pid_reused = processes.iter().any(|other| {
-                other.pid == parent.pid
-                    && other.started != parent.started
-                    && child.started >= other.started
-            });
-            if child.parent == parent.pid
-                && child.started >= parent.started
+            if child.started >= parent.started
                 && child.pid != parent.pid
-                && !pid_reused
+                && reused_at.is_none_or(|reused| child.started < reused)
                 && known.insert(child_id)
             {
                 pending.push(child_id);

@@ -154,6 +154,8 @@ struct Slot {
     deltas: Vec<i8>,
     event: Option<crate::timing::Signal>,
     event_registered: bool,
+    /// Completion was observed for this submission. A busy bitstream lock
+    /// needs a timed retry, since this event or fence cannot signal again.
     signaled: bool,
 }
 impl Slot {
@@ -240,6 +242,23 @@ struct Again {
     vbv_bytes: Option<u64>,
     scales_keyframe_cap: bool,
 }
+/// What a [`Session::apply_bitrate`] call did, so the encoder reports a
+/// frame-cap failure as one even when the bitrate was only deferred or
+/// latched, and never as a bitrate refusal.
+enum BitrateOutcome {
+    /// The requested bitrate is in force and the frame cap held (or none).
+    Applied,
+    /// A latched refusal or a coalesced rise: the previous call already
+    /// reported the bitrate, and the frame cap held (or none was asked).
+    Deferred,
+    /// The bitrate applied or was deferred, but the driver refused the
+    /// frame cap.
+    CapFailed(anyhow::Error),
+    /// The driver refused the bitrate change itself; the previous rate
+    /// stays in force (and this value is latched).
+    Refused(anyhow::Error),
+}
+
 struct Session {
     raw: *mut c_void,
     functions: NV_ENCODE_API_FUNCTION_LIST,
@@ -268,6 +287,9 @@ struct Session {
     config: Box<NV_ENC_CONFIG>,
     initialize: Box<NV_ENC_INITIALIZE_PARAMS>,
     stream: Negotiated,
+    /// Only AV1 hardware upconversion has a different input bit depth.
+    /// Recomputed on session open, including API fallback and focus probes.
+    av1_nv12: Option<Box<Negotiated>>,
     /// Original stream's chroma-packing mode before [`coded`] cleared it, so
     /// AV1 8->10-bit hardware upconversion stays disabled for packed 4:4:4
     /// (#253).
@@ -298,6 +320,14 @@ struct Session {
     /// The driver refused the VBV of `cap_requested`, which is not asked for again: frames
     /// are not held to it.
     cap_refused: bool,
+    /// The last bitrate the driver refused, asked for once: asking again every
+    /// frame would reconfigure (and, without dynamic bitrate, drain and reset)
+    /// every tick. Another requested bitrate gets its own attempt.
+    bitrate_requested: Option<u32>,
+    /// When the last bitrate change was attempted at the driver; increases
+    /// inside [`butterpollo_media_policy::encoder_backlog::BITRATE_INCREASE_MIN_INTERVAL`]
+    /// of it are coalesced under 5% over the applied rate.
+    bitrate_changed_at: Option<Instant>,
     /// The host's last pace-based frame cap ([`Session::set_frame_cap_toward`]),
     /// its two-frame floor and the scaled byte cap after [`KeyframeCapScale`].
     frame_cap_target: Option<u64>,
@@ -308,6 +338,8 @@ struct Session {
     /// The largest inter frame sent as encoded ([`Session::reencodes`]).
     cut_limit: Option<u64>,
     reencoded_cuts: u64,
+    /// The last empty poll replaced a scene cut or consumed a completion.
+    output_held: bool,
     keyframes_over_cap: u64,
     rfi_fallbacks: u64,
     /// When a frame over twice its cap was last reported.
@@ -404,6 +436,10 @@ pub struct Encoder {
     last_converted: Option<CachedConversion>,
     /// Pre-encode RTX HDR / RTX Video pool texture transition tracker.
     rtx_pool: format_444_rtx::RtxPoolTransition,
+    /// Whether the current D3D12 output-event arming failure was already
+    /// warned about, so a failing arm warns once per episode, not per frame
+    /// (reset when arming succeeds again).
+    output_event_warned: std::cell::Cell<bool>,
     /// `nvenc_output_event`: D3D12 output fence event or D3D11/CUDA async slot
     /// completion event. Declared last: it outlives the fence that may set it.
     output_event: OutputEvent,

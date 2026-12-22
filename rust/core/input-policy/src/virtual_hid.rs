@@ -90,17 +90,23 @@ impl MouseReport {
                 wheel,
                 pan,
             } => {
-                let mut r = vec![RELATIVE_ID, buttons];
-                r.extend_from_slice(&x.to_le_bytes());
-                r.extend_from_slice(&y.to_le_bytes());
-                r.extend_from_slice(&[wheel as u8, pan as u8]);
-                r
+                let x = x.to_le_bytes();
+                let y = y.to_le_bytes();
+                vec![
+                    RELATIVE_ID,
+                    buttons,
+                    x[0],
+                    x[1],
+                    y[0],
+                    y[1],
+                    wheel as u8,
+                    pan as u8,
+                ]
             }
             Self::Absolute { x, y } => {
-                let mut r = vec![ABSOLUTE_ID, 0];
-                r.extend_from_slice(&x.to_le_bytes());
-                r.extend_from_slice(&y.to_le_bytes());
-                r
+                let x = x.to_le_bytes();
+                let y = y.to_le_bytes();
+                vec![ABSOLUTE_ID, 0, x[0], x[1], y[0], y[1]]
             }
         }
     }

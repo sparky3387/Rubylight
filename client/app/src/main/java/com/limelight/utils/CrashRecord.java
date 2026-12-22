@@ -19,6 +19,10 @@ import java.util.Locale;
 import java.util.Set;
 import java.util.TimeZone;
 
+/**
+ * Formats, redacts, persists, and reads bounded crash summary records for uncaught Java
+ * exceptions and Android {@link ApplicationExitInfo} native crashes.
+ */
 final class CrashRecord {
     static final int MAX_BYTES = 16 * 1024;
     private static final int MAX_THROWABLES = 16;

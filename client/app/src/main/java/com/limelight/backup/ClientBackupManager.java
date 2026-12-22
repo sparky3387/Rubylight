@@ -2,6 +2,7 @@
  * Password-encrypted full-client configuration backup, pre-apply diff preview, restore, and
  * Storage Access Framework (SAF) folder sync manager for Nightjar Android.
  *
+ * 2026-12-21: Share the SAF writer, bound full exports and reject incomplete or mixed restores.
  * Adapted in design from Moonlight V+ (https://github.com/qiin2333/moonlight-vplus,
  * BACKUP_AND_MIGRATION_EN.md, GPL-3.0).
  */
@@ -21,6 +22,7 @@ import android.provider.DocumentsContract;
 
 import com.limelight.BuildConfig;
 import com.limelight.LimeLog;
+import com.limelight.R;
 import com.limelight.binding.input.GamepadStickCalibration;
 
 import org.json.JSONArray;
@@ -273,11 +275,6 @@ public final class ClientBackupManager {
             this.pairingIdentityChanges = pairingIdentityChanges;
         }
 
-        public int totalIncomingItems() {
-            return preferences.incomingCount + profiles.incomingCount + touchLayouts.incomingCount
-                    + (includesPairingIdentity ? 1 : 0);
-        }
-
         public int totalChanges() {
             return preferences.totalChanges() + profiles.totalChanges() + touchLayouts.totalChanges()
                     + (pairingIdentityChanges ? 1 : 0);
@@ -346,9 +343,52 @@ public final class ClientBackupManager {
         JSONObject payload = buildPayload(includePairingIdentity);
         byte[] plaintext = payload.toString().getBytes(StandardCharsets.UTF_8);
         try {
-            return BackupCrypto.encrypt(plaintext, password, iterations);
+            // The envelope is ASCII. Check it before either writer can replace a restorable backup.
+            String encrypted = BackupCrypto.encrypt(plaintext, password, iterations);
+            if (encrypted.length() > MAX_BACKUP_FILE_BYTES) {
+                throw new JSONException(context.getString(R.string.backup_file_too_large));
+            }
+            return encrypted;
         } finally {
             Arrays.fill(plaintext, (byte) 0);
+        }
+    }
+
+    /** Verified decrypted backup retained in memory between pre-apply preview and final restore. */
+    public static final class PreparedRestore {
+        public final BackupPreview preview;
+        private JSONObject payload;
+
+        private PreparedRestore(BackupPreview preview, JSONObject payload) {
+            this.preview = preview;
+            this.payload = payload;
+        }
+
+        public void clear() {
+            payload = null;
+        }
+    }
+
+    /**
+     * Decrypts an encrypted backup once and retains its verified payload alongside the diff preview
+     * so applying the restore does not run a second 210,000-round KDF.
+     */
+    public PreparedRestore prepareRestore(String envelopeJson, char[] password)
+            throws BackupCrypto.InvalidBackupFormatException, BackupCrypto.BackupDecryptionException {
+        JSONObject payload = decryptPayload(envelopeJson, password);
+        return new PreparedRestore(diffPayloadAgainstLocal(payload), payload);
+    }
+
+    /** Applies a previously verified {@link PreparedRestore} and clears its in-memory payload. */
+    public RestoreResult applyPreparedRestore(PreparedRestore prepared, boolean applyPairingIdentity)
+            throws BackupCrypto.InvalidBackupFormatException, BackupCrypto.BackupDecryptionException, IOException {
+        if (prepared == null || prepared.payload == null) {
+            throw new BackupCrypto.BackupDecryptionException("Prepared backup payload has already been cleared", null);
+        }
+        try {
+            return applyPayload(prepared.payload, applyPairingIdentity);
+        } finally {
+            prepared.clear();
         }
     }
 
@@ -481,7 +521,7 @@ public final class ClientBackupManager {
         } catch (SecurityException e) {
             recordSyncError("Folder permission revoked");
             throw new FolderPermissionRevokedException("Backup folder access denied: " + e.getMessage());
-        } catch (IOException e) {
+        } catch (IOException | JSONException e) {
             recordSyncError(e.getMessage());
             throw e;
         }
@@ -498,7 +538,7 @@ public final class ClientBackupManager {
         try {
             Uri docUri = findBackupDocument(treeUri);
             if (docUri == null) {
-                throw new IOException("No backup file found in selected folder");
+                throw new IOException(context.getString(R.string.backup_folder_file_missing));
             }
             return readUtf8FromUri(docUri);
         } catch (SecurityException e) {
@@ -559,15 +599,17 @@ public final class ClientBackupManager {
         Uri created = DocumentsContract.createDocument(
                 context.getContentResolver(), parentDocUri, BACKUP_MIME_TYPE, BACKUP_FILENAME);
         if (created == null) {
-            throw new IOException("Could not create backup file in selected folder");
+            LimeLog.warning("Backup folder: no document created in the selected folder");
+            throw new IOException(context.getString(R.string.backup_folder_create_failed));
         }
         return created;
     }
 
-    private void writeUtf8ToUri(Uri uri, String content) throws IOException {
+    void writeUtf8ToUri(Uri uri, String content) throws IOException {
         try (OutputStream out = context.getContentResolver().openOutputStream(uri, "wt")) {
             if (out == null) {
-                throw new IOException("Could not open output stream for backup URI");
+                LimeLog.warning("Backup: no output stream for the backup destination");
+                throw new IOException(context.getString(R.string.backup_file_open_failed));
             }
             out.write(content.getBytes(StandardCharsets.UTF_8));
             out.flush();
@@ -577,9 +619,18 @@ public final class ClientBackupManager {
     private String readUtf8FromUri(Uri uri) throws IOException {
         try (InputStream in = context.getContentResolver().openInputStream(uri)) {
             if (in == null) {
-                throw new IOException("Could not open input stream for backup URI");
+                LimeLog.warning("Backup: no input stream for the backup source");
+                throw new IOException(context.getString(R.string.backup_file_open_failed));
             }
-            return readUtf8Bounded(in, MAX_BACKUP_FILE_BYTES);
+            try {
+                return readUtf8Bounded(in, MAX_BACKUP_FILE_BYTES);
+            } catch (IOException e) {
+                if (e.getMessage() != null && e.getMessage().contains("exceeds maximum supported size")) {
+                    LimeLog.warning("Backup: " + e.getMessage());
+                    throw new IOException(context.getString(R.string.backup_file_too_large));
+                }
+                throw e;
+            }
         }
     }
 
@@ -644,10 +695,15 @@ public final class ClientBackupManager {
         try {
             String raw = new String(plaintext, StandardCharsets.UTF_8);
             JSONObject root = new JSONObject(raw);
-            int schema = root.optInt("schemaVersion", -1);
-            if (schema != PAYLOAD_SCHEMA_VERSION || !root.has("sections")) {
-                throw new BackupCrypto.InvalidBackupFormatException("Unsupported backup payload schema: " + schema);
+            if (!Integer.valueOf(PAYLOAD_SCHEMA_VERSION).equals(root.opt("schemaVersion"))
+                    || root.has(TouchPresetTransfer.SCHEMA)) {
+                throw new BackupCrypto.InvalidBackupFormatException("Unsupported backup payload schema");
             }
+            // Every v1 export includes these objects, even when empty. Absence would clear a store.
+            JSONObject sections = root.getJSONObject("sections");
+            sections.getJSONObject("defaultPreferences");
+            sections.getJSONObject("profileStores");
+            sections.getJSONObject("touchLayoutStores");
             return root;
         } catch (JSONException e) {
             throw new BackupCrypto.InvalidBackupFormatException("Decrypted backup payload is malformed", e);

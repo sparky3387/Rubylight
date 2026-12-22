@@ -8,7 +8,6 @@ import org.junit.Test;
 
 import java.math.BigInteger;
 import java.security.KeyPair;
-import java.security.KeyPairGenerator;
 import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.Date;
@@ -123,16 +122,15 @@ public class PairingLinkTest {
 
     @Test
     public void onlyTheCertificateTheLinkNamesMatches() throws Exception {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        KeyPair keys = generator.generateKeyPair();
+        KeyPair keys = TestHttpServer.hostKeyPair();
         X509Certificate host = certificate(keys, 1);
-        X509Certificate forged = certificate(keys, 2);
+        X509Certificate sameKeyOtherSerial = certificate(keys, 2);
+        assertEquals(host.getPublicKey(), sameKeyOtherSerial.getPublicKey());
         String fp = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(host.getEncoded()));
         PairingLink link = PairingLink.parse("rubylight://pair?v=1&host=pc&port=47989&otp=1234&fp=" + fp);
         assertNotNull(link);
         assertTrue(link.matches(host));
-        assertFalse(link.matches(forged));
+        assertFalse(link.matches(sameKeyOtherSerial));
         assertFalse(link.matches(null));
         // The fingerprint handed out is a copy.
         link.certSha256()[0] ^= 1;

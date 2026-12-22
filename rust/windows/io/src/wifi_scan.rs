@@ -1,5 +1,89 @@
 //! Wi-Fi adapter media streaming mode to reduce periodic background scans during a stream.
-use windows::Win32::{Foundation::HANDLE, NetworkManagement::WiFi::*, System::LibraryLoader::*};
+use std::sync::OnceLock;
+use windows::Win32::{
+    Foundation::{FreeLibrary, HANDLE},
+    NetworkManagement::WiFi::*,
+    System::LibraryLoader::*,
+};
+
+type WlanOpen =
+    unsafe extern "system" fn(u32, *const core::ffi::c_void, *mut u32, *mut HANDLE) -> u32;
+type WlanEnumerate = unsafe extern "system" fn(
+    HANDLE,
+    *const core::ffi::c_void,
+    *mut *mut WLAN_INTERFACE_INFO_LIST,
+) -> u32;
+type WlanSet = unsafe extern "system" fn(
+    HANDLE,
+    *const windows::core::GUID,
+    WLAN_INTF_OPCODE,
+    u32,
+    *const core::ffi::c_void,
+    *const core::ffi::c_void,
+) -> u32;
+type WlanFree = unsafe extern "system" fn(*const core::ffi::c_void);
+type WlanClose = unsafe extern "system" fn(HANDLE, *const core::ffi::c_void) -> u32;
+
+struct WlanApi {
+    open: WlanOpen,
+    enumerate: WlanEnumerate,
+    set: WlanSet,
+    free: WlanFree,
+    close: WlanClose,
+}
+
+static WLAN_API: OnceLock<Option<WlanApi>> = OnceLock::new();
+
+fn wlan_api() -> Option<&'static WlanApi> {
+    WLAN_API
+        .get_or_init(|| {
+            // SAFETY: `wlanapi.dll` is loaded at most once from System32 and kept loaded for the
+            // process lifetime when all five documented entry points resolve; on partial lookup
+            // failure the single module reference is released via `FreeLibrary`.
+            unsafe {
+                let module = LoadLibraryExW(
+                    windows::core::w!("wlanapi.dll"),
+                    None,
+                    LOAD_LIBRARY_SEARCH_SYSTEM32,
+                )
+                .ok()?;
+                let resolved = (|| {
+                    let open: WlanOpen = std::mem::transmute(GetProcAddress(
+                        module,
+                        windows::core::s!("WlanOpenHandle"),
+                    )?);
+                    let enumerate: WlanEnumerate = std::mem::transmute(GetProcAddress(
+                        module,
+                        windows::core::s!("WlanEnumInterfaces"),
+                    )?);
+                    let set: WlanSet = std::mem::transmute(GetProcAddress(
+                        module,
+                        windows::core::s!("WlanSetInterface"),
+                    )?);
+                    let free: WlanFree = std::mem::transmute(GetProcAddress(
+                        module,
+                        windows::core::s!("WlanFreeMemory"),
+                    )?);
+                    let close: WlanClose = std::mem::transmute(GetProcAddress(
+                        module,
+                        windows::core::s!("WlanCloseHandle"),
+                    )?);
+                    Some(WlanApi {
+                        open,
+                        enumerate,
+                        set,
+                        free,
+                        close,
+                    })
+                })();
+                if resolved.is_none() {
+                    let _ = FreeLibrary(module);
+                }
+                resolved
+            }
+        })
+        .as_ref()
+}
 
 /// Guard holding a WLAN client handle that keeps connected Wi-Fi adapters in media streaming mode.
 pub struct WifiStreamingGuard(usize);
@@ -16,55 +100,17 @@ pub fn enter_streaming_mode() -> Option<WifiStreamingGuard> {
 }
 
 fn wifi_streaming_mode() -> Option<usize> {
-    type Open =
-        unsafe extern "system" fn(u32, *const core::ffi::c_void, *mut u32, *mut HANDLE) -> u32;
-    type Enumerate = unsafe extern "system" fn(
-        HANDLE,
-        *const core::ffi::c_void,
-        *mut *mut WLAN_INTERFACE_INFO_LIST,
-    ) -> u32;
-    type Set = unsafe extern "system" fn(
-        HANDLE,
-        *const windows::core::GUID,
-        WLAN_INTF_OPCODE,
-        u32,
-        *const core::ffi::c_void,
-        *const core::ffi::c_void,
-    ) -> u32;
-    type Free = unsafe extern "system" fn(*const core::ffi::c_void);
-    type Close = unsafe extern "system" fn(HANDLE, *const core::ffi::c_void) -> u32;
-    // SAFETY: Each pointer is resolved from wlanapi.dll, never freed, with its documented
-    // signature; `list` is non-null and freed only after its dwNumberOfItems entries are read.
+    let api = wlan_api()?;
+    // SAFETY: Each function pointer came from `wlanapi.dll` (pinned in `WLAN_API`) with its
+    // documented signature; `list` is non-null and freed only after its dwNumberOfItems entries are read.
     unsafe {
-        let module = LoadLibraryExW(
-            windows::core::w!("wlanapi.dll"),
-            None,
-            LOAD_LIBRARY_SEARCH_SYSTEM32,
-        )
-        .ok()?;
-        let open: Open =
-            std::mem::transmute(GetProcAddress(module, windows::core::s!("WlanOpenHandle"))?);
-        let enumerate: Enumerate = std::mem::transmute(GetProcAddress(
-            module,
-            windows::core::s!("WlanEnumInterfaces"),
-        )?);
-        let set: Set = std::mem::transmute(GetProcAddress(
-            module,
-            windows::core::s!("WlanSetInterface"),
-        )?);
-        let free: Free =
-            std::mem::transmute(GetProcAddress(module, windows::core::s!("WlanFreeMemory"))?);
-        let close: Close = std::mem::transmute(GetProcAddress(
-            module,
-            windows::core::s!("WlanCloseHandle"),
-        )?);
         let (mut version, mut handle) = (0, HANDLE::default());
-        if open(2, std::ptr::null(), &mut version, &mut handle) != 0 {
+        if (api.open)(2, std::ptr::null(), &mut version, &mut handle) != 0 {
             return None;
         }
         let mut list = std::ptr::null_mut();
-        if enumerate(handle, std::ptr::null(), &mut list) != 0 || list.is_null() {
-            close(handle, std::ptr::null());
+        if (api.enumerate)(handle, std::ptr::null(), &mut list) != 0 || list.is_null() {
+            (api.close)(handle, std::ptr::null());
             return None;
         }
         let interfaces = std::slice::from_raw_parts(
@@ -77,7 +123,7 @@ fn wifi_streaming_mode() -> Option<usize> {
             .iter()
             .filter(|i| i.isState == wlan_interface_state_connected)
         {
-            if set(
+            if (api.set)(
                 handle,
                 &interface.InterfaceGuid,
                 wlan_intf_opcode_media_streaming_mode,
@@ -89,9 +135,9 @@ fn wifi_streaming_mode() -> Option<usize> {
                 any = true;
             }
         }
-        free(list.cast());
+        (api.free)(list.cast());
         if !any {
-            close(handle, std::ptr::null());
+            (api.close)(handle, std::ptr::null());
             return None;
         }
         tracing::info!("Wi-Fi adapter in media streaming mode while streaming");
@@ -100,15 +146,11 @@ fn wifi_streaming_mode() -> Option<usize> {
 }
 
 fn close_wlan(handle: usize) {
-    type Close = unsafe extern "system" fn(HANDLE, *const core::ffi::c_void) -> u32;
-    // SAFETY: wlanapi.dll was loaded and never freed, WlanCloseHandle has this signature, and
-    // `handle` came from WlanOpenHandle; WifiStreamingGuard hands it here only once.
-    unsafe {
-        if let Ok(module) = GetModuleHandleW(windows::core::w!("wlanapi.dll"))
-            && let Some(close) = GetProcAddress(module, windows::core::s!("WlanCloseHandle"))
-        {
-            let close: Close = std::mem::transmute(close);
-            close(HANDLE(handle as *mut _), std::ptr::null());
+    if let Some(api) = WLAN_API.get().and_then(|api| api.as_ref()) {
+        // SAFETY: `WLAN_API` pins `wlanapi.dll` for the process lifetime and `handle` came from
+        // `WlanOpenHandle`; `WifiStreamingGuard` hands it here only once.
+        unsafe {
+            (api.close)(HANDLE(handle as *mut _), std::ptr::null());
         }
     }
 }

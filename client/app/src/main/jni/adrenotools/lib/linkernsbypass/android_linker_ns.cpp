@@ -79,7 +79,10 @@ void *linkernsbypass_namespace_dlopen(const char *filename, int flags, android_n
 #endif
 
 void *linkernsbypass_namespace_dlopen_unique(const char *libPath, const char *libTargetDir, int flags, android_namespace_t *ns) {
-    static std::array<char, PATH_MAX> PathBuf{};
+    if (!libPath || !ns)
+        return nullptr;
+
+    std::array<char, PATH_MAX> PathBuf{};
 
     // Used as a unique ID for overwriting soname and creating target lib files
     static uint16_t TargetId{};
@@ -87,19 +90,27 @@ void *linkernsbypass_namespace_dlopen_unique(const char *libPath, const char *li
     int libTargetFd{[&] () {
         if (libTargetDir) {
             snprintf(PathBuf.data(), PathBuf.size(), "%s/%d_patched.so", libTargetDir, TargetId);
-            return open(PathBuf.data(), O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+            return open(PathBuf.data(), O_CREAT | O_RDWR | O_TRUNC | O_CLOEXEC, S_IRUSR | S_IWUSR);
         } else {
             // If memfd isn't supported errno will contain ENOSYS after calling
             errno = 0;
-            int fd{static_cast<int>(syscall(__NR_memfd_create, libPath, 0))};
+            int fd{static_cast<int>(syscall(__NR_memfd_create, libPath, MFD_CLOEXEC))};
             if (errno == ENOSYS || fd < 0)
                 return -1;
             else
                 return fd;
         }
     }()};
-    if (libTargetFd == -1)
+    if (libTargetFd < 0)
         return nullptr;
+
+    struct FdCloser {
+        int fd;
+        ~FdCloser() {
+            if (fd >= 0)
+                close(fd);
+        }
+    } fdCloser{libTargetFd};
 
     // Leave room for every uint16_t ID and its terminator so distinct loads keep distinct SONAMEs.
     std::array<char, 6> sonameOverwrite{};

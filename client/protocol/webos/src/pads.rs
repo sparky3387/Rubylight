@@ -615,7 +615,21 @@ impl Pads {
     }
 
     pub fn send_removed(&self, queue: &mut InputQueue, number: u8) {
-        if !self.sends() || (self.controllers == Controllers::OnePlayer && !self.pads.is_empty()) {
+        if !self.sends() {
+            return;
+        }
+        if self.controllers == Controllers::OnePlayer && !self.pads.is_empty() {
+            // Other controllers share player 1 (`self.mask() == 1`); resend the active (or first
+            // remaining) pad's report so stuck buttons/axes from the disconnected controller clear
+            // immediately without detaching Slot 0.
+            if let Some(pad) = self
+                .pads
+                .values()
+                .find(|p| !p.mouse.active && p.report != Report::default())
+                .or_else(|| self.pads.values().next())
+            {
+                Self::send(queue, pad, self.mask(), true);
+            }
             return;
         }
         let _ = queue.send_controller(u16::from(number), self.mask(), 0, 0, 0, (0, 0), (0, 0));
@@ -975,5 +989,91 @@ impl Pads {
         {
             pad.controller.rumble(sdl, low, high);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nightjar_core::control::HostCapabilities;
+
+    fn test_pad(instance_id: i32, index: u8, buttons: u32) -> Pad {
+        Pad {
+            controller: Controller {
+                handle: std::ptr::NonNull::dangling(),
+                instance_id,
+                name: format!("Test Pad {instance_id}"),
+                vendor: 0,
+                product: 0,
+                kind: 0,
+                rumble: false,
+                buttons: 0,
+                triggers: false,
+                accel: false,
+                gyro: false,
+                touchpads: 0,
+            },
+            index,
+            sent_as: 0,
+            key: format!("test:{instance_id}"),
+            mapping: Mapping::default(),
+            raw: Raw::default(),
+            raw_buttons: 0,
+            raw_axes: [0; 6],
+            report: Report {
+                buttons,
+                ..Report::default()
+            },
+            clickpad_swallowed: 0,
+            back_waiting: false,
+            guide: Guide::Up,
+            guide_bit: 1 << pad::GUIDE,
+            mouse: Mouse::default(),
+            touchpad: Touchpad::default(),
+            contacts: Vec::new(),
+            stick_nav: [0, 0],
+        }
+    }
+
+    fn drain_controller_reports(queue: &mut InputQueue) -> Vec<(u16, u16, u16)> {
+        let mut out = Vec::new();
+        queue.drain(Instant::now(), false, &mut out);
+        out.into_iter()
+            .filter(|pkt| pkt.data.len() >= 18)
+            .map(|pkt| {
+                let number = u16::from_le_bytes([pkt.data[10], pkt.data[11]]);
+                let mask = u16::from_le_bytes([pkt.data[12], pkt.data[13]]);
+                let buttons = u16::from_le_bytes([pkt.data[16], pkt.data[17]]);
+                (number, mask, buttons)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_player_send_removed_clears_stuck_input_and_preserves_remaining_active_pad() {
+        let mut pads = Pads {
+            controllers: Controllers::OnePlayer,
+            ..Default::default()
+        };
+        let mut queue = InputQueue::new(&HostCapabilities {
+            app_version: [7, 1, 431, -1],
+            feature_flags: 0x03,
+            ..Default::default()
+        });
+
+        // Disconnecting an active pad while another neutral pad remains sends a neutral report on Slot 0.
+        pads.pads.insert(2, test_pad(2, 1, 0));
+        pads.send_removed(&mut queue, 0);
+        assert_eq!(drain_controller_reports(&mut queue), vec![(0, 1, 0)]);
+
+        // If a remaining pad has live buttons held, its report is sent instead of zeroing active input.
+        pads.pads.insert(3, test_pad(3, 2, button::B));
+        pads.send_removed(&mut queue, 0);
+        assert_eq!(drain_controller_reports(&mut queue), vec![(0, 1, button::B as u16)]);
+
+        // Once the last pad is removed, Slot 0 clears with active mask 0.
+        pads.pads.clear();
+        pads.send_removed(&mut queue, 0);
+        assert_eq!(drain_controller_reports(&mut queue), vec![(0, 0, 0)]);
     }
 }

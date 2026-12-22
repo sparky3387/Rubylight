@@ -12,7 +12,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
-        LazyLock, Mutex,
+        LazyLock, RwLock,
     },
 };
 
@@ -21,8 +21,33 @@ struct Entry {
     device: String,
 }
 
-static PEERS: LazyLock<Mutex<HashMap<SocketAddr, Entry>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+struct PeerTable {
+    entries: HashMap<SocketAddr, Entry>,
+    /// Sorted unique canonical IPs of `entries`' peers, kept for allocation-free
+    /// `is_tunnelled_ip` lookups without scanning the whole map on every call.
+    ips: Vec<IpAddr>,
+}
+
+impl PeerTable {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            ips: Vec::new(),
+        }
+    }
+
+    /// Rebuilds the compact sorted IP snapshot after a rare register/drop mutation.
+    fn rebuild_ips(&mut self) {
+        self.ips.clear();
+        self.ips.reserve(self.entries.len());
+        self.ips
+            .extend(self.entries.keys().map(|peer| peer.ip().to_canonical()));
+        self.ips.sort_unstable();
+        self.ips.dedup();
+    }
+}
+
+static PEERS: LazyLock<RwLock<PeerTable>> = LazyLock::new(|| RwLock::new(PeerTable::new()));
 static NEXT: AtomicU64 = AtomicU64::new(1);
 
 fn canonical(address: SocketAddr) -> SocketAddr {
@@ -44,13 +69,15 @@ impl Mark {
 
 impl Drop for Mark {
     fn drop(&mut self) {
-        let mut peers = PEERS.lock().unwrap();
+        let mut peers = PEERS.write().unwrap();
         // Only this mark's own entry: the port may have been registered again since.
         if peers
+            .entries
             .get(&self.address)
             .is_some_and(|entry| entry.id == self.id)
         {
-            peers.remove(&self.address);
+            peers.entries.remove(&self.address);
+            peers.rebuild_ips();
         }
     }
 }
@@ -59,13 +86,17 @@ impl Drop for Mark {
 pub fn register(address: SocketAddr, device: &str) -> Mark {
     let address = canonical(address);
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    PEERS.lock().unwrap().insert(
-        address,
-        Entry {
-            id,
-            device: device.to_owned(),
-        },
-    );
+    {
+        let mut peers = PEERS.write().unwrap();
+        peers.entries.insert(
+            address,
+            Entry {
+                id,
+                device: device.to_owned(),
+            },
+        );
+        peers.rebuild_ips();
+    }
     Mark { address, id }
 }
 
@@ -83,14 +114,26 @@ pub fn tunnel_range(ip: IpAddr) -> bool {
 /// Whether a connection or datagram from `peer` came through an internet play tunnel.
 pub fn is_tunnelled(peer: SocketAddr) -> bool {
     let peer = canonical(peer);
-    tunnel_range(peer.ip()) || PEERS.lock().unwrap().contains_key(&peer)
+    tunnel_range(peer.ip()) || PEERS.read().unwrap().entries.contains_key(&peer)
+}
+
+/// Whether any registered peer uses `ip`, whatever its port: in bind-address
+/// (shared-address) mode the tunnel source registers the service address with
+/// an ephemeral port, so an exact `ip:port` lookup misses it.
+pub fn is_tunnelled_ip(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    if tunnel_range(ip) {
+        return true;
+    }
+    PEERS.read().unwrap().ips.binary_search(&ip).is_ok()
 }
 
 /// The device a registered peer belongs to.
 pub fn device(peer: SocketAddr) -> Option<String> {
     PEERS
-        .lock()
+        .read()
         .unwrap()
+        .entries
         .get(&canonical(peer))
         .map(|entry| entry.device.clone())
 }
@@ -118,11 +161,81 @@ mod tests {
     }
 
     #[test]
+    fn a_registered_ip_is_tunnelled_whatever_its_port() {
+        let ip: IpAddr = "198.51.100.20".parse().unwrap();
+        assert!(!is_tunnelled_ip(ip));
+        let mark = register(SocketAddr::new(ip, 50011), "phone");
+        assert!(is_tunnelled_ip(ip));
+        assert!(is_tunnelled_ip("127.77.1.2".parse().unwrap()));
+        assert!(!is_tunnelled("198.51.100.20:0".parse().unwrap()));
+        drop(mark);
+        assert!(!is_tunnelled_ip(ip));
+    }
+
+    #[test]
     fn the_tunnel_ranges_count_without_a_registration() {
         assert!(is_tunnelled("127.77.1.2:1".parse().unwrap()));
         assert!(is_tunnelled("127.78.200.9:1".parse().unwrap()));
         assert!(!is_tunnelled("127.0.0.1:1".parse().unwrap()));
         assert!(!is_tunnelled("127.79.0.1:1".parse().unwrap()));
         assert!(!is_tunnelled("[::1]:1".parse().unwrap()));
+    }
+
+    /// The sorted IP snapshot preserves multi-port registrations, shared-address mode and
+    /// IPv4-mapped canonicalization exactly across register/drop ordering.
+    #[test]
+    fn ip_snapshot_matches_registration_lifetime_and_shared_address_mode() {
+        let service: IpAddr = "198.51.100.30".parse().unwrap();
+        let mapped_service: IpAddr = "::ffff:198.51.100.30".parse().unwrap();
+        let mapped_v6: SocketAddr = "[::ffff:198.51.100.30]:60001".parse().unwrap();
+        assert!(!is_tunnelled_ip(service));
+        assert!(!is_tunnelled_ip(mapped_service));
+
+        let first = register(SocketAddr::new(service, 50001), "phone");
+        let second = register(SocketAddr::new(service, 50002), "tablet");
+        let mapped = register(mapped_v6, "fold");
+        assert!(is_tunnelled_ip(service));
+        assert!(is_tunnelled_ip(mapped_service));
+        assert!(is_tunnelled(SocketAddr::new(service, 60001)));
+        assert!(is_tunnelled(mapped_v6));
+
+        // Dropping one of several registrations of the IP keeps it tunnelled; the last clears it.
+        drop(first);
+        assert!(is_tunnelled_ip(service));
+        assert!(is_tunnelled(SocketAddr::new(service, 60001)));
+        drop(second);
+        assert!(
+            is_tunnelled_ip(service),
+            "mapped registration still covers the IP"
+        );
+        drop(mapped);
+        assert!(!is_tunnelled_ip(service));
+        assert!(!is_tunnelled_ip(mapped_service));
+        assert!(!is_tunnelled(mapped_v6));
+
+        // Shared-address (bind-address) mode registers the service IP with an ephemeral port.
+        let shared = register(SocketAddr::new(service, 0), "shared");
+        assert!(is_tunnelled_ip(service));
+        assert_eq!(
+            device(SocketAddr::new(service, 0)).as_deref(),
+            Some("shared")
+        );
+        drop(shared);
+        assert!(!is_tunnelled_ip(service));
+    }
+
+    #[test]
+    fn newer_registration_for_same_mapped_peer_outlives_old_mark() {
+        let old_addr: SocketAddr = "192.0.2.44:40000".parse().unwrap();
+        let mapped_addr: SocketAddr = "[::ffff:192.0.2.44]:40000".parse().unwrap();
+        let old = register(old_addr, "phone");
+        let newer = register(mapped_addr, "tablet");
+        assert_eq!(device(old_addr).as_deref(), Some("tablet"));
+        drop(old);
+        assert_eq!(device(old_addr).as_deref(), Some("tablet"));
+        assert!(is_tunnelled_ip("::ffff:192.0.2.44".parse().unwrap()));
+        drop(newer);
+        assert!(!is_tunnelled(old_addr));
+        assert!(!is_tunnelled_ip("192.0.2.44".parse().unwrap()));
     }
 }

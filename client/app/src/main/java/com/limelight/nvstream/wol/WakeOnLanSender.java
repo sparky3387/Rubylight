@@ -58,6 +58,14 @@ public class WakeOnLanSender {
         return destinations;
     }
 
+    private static Set<ComputerDetails.AddressTuple> wakeEndpoints(ComputerDetails computer) {
+        Set<ComputerDetails.AddressTuple> endpoints = new LinkedHashSet<>();
+        Collections.addAll(endpoints, computer.localAddress, computer.pinnedAddress, computer.activeAddress,
+                computer.manualAddress, computer.ipv6Address, computer.remoteAddress);
+        endpoints.remove(null);
+        return endpoints;
+    }
+
     static Plan plan(ComputerDetails computer, WakeTargets.Targets extra, Set<InetAddress> localBroadcasts,
                      Set<InetAddress> allNodes) throws IOException {
         Json.Arr macs = Json.arr();
@@ -66,10 +74,7 @@ public class WakeOnLanSender {
 
         Json.Arr endpoints = Json.arr();
         Json.Arr resolvedEndpoints = Json.arr();
-        for (ComputerDetails.AddressTuple address : new ComputerDetails.AddressTuple[] {
-                computer.localAddress, computer.remoteAddress, computer.manualAddress, computer.ipv6Address,
-        }) {
-            if (address == null) continue;
+        for (ComputerDetails.AddressTuple address : wakeEndpoints(computer)) {
             endpoints.add(Json.obj().put("addr", address.address).put("port", address.port));
             try {
                 for (InetAddress resolved : InetAddress.getAllByName(address.address)) {
@@ -198,12 +203,8 @@ public class WakeOnLanSender {
         for (String mac : extra.macs) macs.add(mac);
 
         Json.Arr endpoints = Json.arr();
-        for (ComputerDetails.AddressTuple address : new ComputerDetails.AddressTuple[] {
-                computer.localAddress, computer.remoteAddress, computer.manualAddress, computer.ipv6Address,
-        }) {
-            if (address != null) {
-                endpoints.add(Json.obj().put("addr", address.address).put("port", address.port));
-            }
+        for (ComputerDetails.AddressTuple address : wakeEndpoints(computer)) {
+            endpoints.add(Json.obj().put("addr", address.address).put("port", address.port));
         }
 
         Json.Arr wakeBroadcasts = Json.arr();

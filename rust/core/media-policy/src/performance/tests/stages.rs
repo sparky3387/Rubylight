@@ -117,15 +117,19 @@ fn stutters_count_only_gaps_above_two_periods_and_survive_window_eviction() {
         1
     );
 }
-/// A picture `offsets` microseconds after `start` at each point.
+/// A picture `offsets` microseconds after `start` at each point. Delivery is
+/// zero here, and the hardware is ready when the encoder returns the frame:
+/// the synthetic picture can tell neither.
 fn stamps(start: Instant, offsets: [u64; 9]) -> Stamps {
     let at = |index: usize| start + Duration::from_micros(offsets[index]);
     Stamps {
         presented: at(0),
+        detected: at(0),
         acquired: at(1),
         published: at(2),
         claimed: at(3),
         submitted: at(4),
+        ready: at(4),
         encoded: at(5),
         packetized: at(6),
         prepared: at(7),
@@ -140,7 +144,7 @@ fn stages_split_present_to_last_packet_into_consecutive_parts() {
     let picture = stamps(start, [0, 4200, 4250, 5100, 5900, 8400, 8460, 8700, 9900]);
     assert_eq!(
         picture.stages(),
-        [4200, 50, 850, 800, 2500, 60, 240, 0, 1200]
+        [0, 4200, 50, 850, 800, 0, 2500, 60, 240, 0, 1200]
     );
     assert_eq!(picture.total(), 9900);
     assert_eq!(
@@ -149,13 +153,37 @@ fn stages_split_present_to_last_packet_into_consecutive_parts() {
     );
 }
 #[test]
+fn delivery_is_the_present_to_detection_gap_outside_the_hosts_capture() {
+    let start = Instant::now();
+    // The poll that returned the picture ran 4 ms after the present; the
+    // host's own copy then took 200 us. Before the split, all of this was
+    // reported as capture.
+    let mut picture = stamps(start, [0, 4200, 4250, 5100, 5900, 8400, 8460, 8700, 9900]);
+    picture.detected = start + Duration::from_micros(4000);
+    let stages = picture.stages();
+    assert_eq!(&stages[..2], [4000, 200]);
+    assert_eq!(stages[1], 200, "capture is only our own copy");
+    assert_eq!(picture.total(), 9900);
+}
+#[test]
+fn encode_hw_is_the_hardware_wait_outside_the_hosts_collect() {
+    let start = Instant::now();
+    // The hardware took 2 ms; the host's own collection of the result another
+    // 300 us. Before the split, both counted as encode.
+    let mut picture = stamps(start, [0, 4200, 4250, 5100, 5900, 8400, 8460, 8700, 9900]);
+    picture.ready = start + Duration::from_micros(7900);
+    let stages = picture.stages();
+    assert_eq!(&stages[5..7], [2000, 500]);
+    assert_eq!(picture.total(), 9900);
+}
+#[test]
 fn prepared_packets_waiting_for_the_sender_have_their_own_stage() {
     let start = Instant::now();
     let mut picture = stamps(start, [0, 100, 200, 300, 500, 1500, 1600, 22000, 23000]);
     picture.prepared = start + Duration::from_micros(2000);
     assert_eq!(
         picture.stages(),
-        [100, 100, 100, 200, 1000, 100, 400, 20000, 1000]
+        [0, 100, 100, 100, 200, 0, 1000, 100, 400, 20000, 1000]
     );
     assert_eq!(picture.total(), 23000);
 }
@@ -167,10 +195,13 @@ fn a_point_earlier_than_the_one_before_it_adds_no_time_and_keeps_the_total() {
     // stage starts from the later point, and the stages still add up
     // to present through the last packet.
     let picture = stamps(start, [1000, 900, 1200, 2000, 3500, 3000, 3600, 3700, 4000]);
-    assert_eq!(picture.stages(), [0, 200, 800, 1500, 0, 100, 100, 0, 300]);
+    assert_eq!(
+        picture.stages(),
+        [0, 0, 200, 800, 1500, 0, 0, 100, 100, 0, 300]
+    );
     assert_eq!(picture.total(), 3000);
     let late = stamps(start, [5000, 0, 0, 0, 0, 0, 0, 0, 0]);
-    assert_eq!(late.stages(), [0; 9]);
+    assert_eq!(late.stages(), [0; 11]);
     assert_eq!(late.total(), 0);
 }
 #[test]
@@ -206,12 +237,14 @@ fn stage_snapshot_reports_mean_p95_and_p99_for_new_pictures_in_the_last_five_sec
     let stages = &p.snapshot(now)["stages"];
     assert_eq!(stages["frames"], 100);
     assert_eq!(stages["window_seconds"], 5);
+    assert_eq!(stages["delivery"]["mean_ms"], 0.);
     assert_eq!(stages["capture"]["mean_ms"], 1.18);
     assert_eq!(stages["capture"]["p95_ms"], 2.);
     assert_eq!(stages["capture"]["p99_ms"], 2.);
     assert_eq!(stages["hold"]["p99_ms"], 0.);
     assert_eq!(stages["claim"]["mean_ms"], 0.5);
-    assert_eq!(stages["encode"]["p95_ms"], 1.);
+    assert_eq!(stages["encode_hw"]["p95_ms"], 0.);
+    assert_eq!(stages["collect"]["p95_ms"], 1.);
     assert_eq!(stages["send"]["mean_ms"], 0.5);
     assert_eq!(stages["present_to_sent"]["mean_ms"], 4.18);
     assert_eq!(stages["present_to_sent"]["p95_ms"], 5.);
@@ -237,10 +270,12 @@ fn claims_match_encoded_frames_by_presentation_and_drop_frames_never_returned() 
         Claim {
             key: at,
             presented: at,
+            detected: at,
             acquired: at,
             published: at,
             claimed: at,
             submitted: at,
+            ready: at,
         }
     };
     let mut claims = Claims::default();
@@ -249,19 +284,22 @@ fn claims_match_encoded_frames_by_presentation_and_drop_frames_never_returned() 
     }
     // A repeat's frame, or a frame without a presentation, has no claim
     // and leaves the others waiting.
-    assert_eq!(claims.take(Some(start)), None);
-    assert_eq!(claims.take(None), None);
-    assert_eq!(claims.take(Some(claim(2).key)), Some(claim(2)));
+    assert_eq!(claims.take(Some(start), None), None);
+    assert_eq!(claims.take(None, None), None);
+    assert_eq!(claims.take(Some(claim(2).key), None), Some(claim(2)));
     // The encoder never returned picture 1.
-    assert_eq!(claims.take(Some(claim(1).key)), None);
-    assert_eq!(claims.take(Some(claim(4).key)), Some(claim(4)));
-    assert_eq!(claims.take(Some(claim(3).key)), None);
+    assert_eq!(claims.take(Some(claim(1).key), None), None);
+    assert_eq!(claims.take(Some(claim(4).key), None), Some(claim(4)));
+    assert_eq!(claims.take(Some(claim(3).key), None), None);
     for ms in 0..40 {
         claims.push(claim(ms));
     }
     assert_eq!(claims.0.len(), Claims::LIMIT);
-    assert_eq!(claims.take(Some(claim(23).key)), None);
-    assert_eq!(claims.take(Some(claim(24).key)), Some(claim(24)));
+    assert_eq!(claims.take(Some(claim(23).key), None), None);
+    // The hardware's ready point replaces the submission fallback.
+    let ready = start + Duration::from_millis(25);
+    let taken = claims.take(Some(claim(24).key), Some(ready)).unwrap();
+    assert_eq!(taken.ready, ready);
     let sent = claim(24).sent(
         start + Duration::from_millis(30),
         start + Duration::from_millis(31),
@@ -285,7 +323,7 @@ fn stage_samples_are_bounded_and_saturate_instead_of_wrapping() {
     stuck[0] = 0;
     p.record_stages(&stamps(start, stuck), 0);
     let sample = p.stages.back().unwrap();
-    assert_eq!(sample.micros[0], u32::MAX);
+    assert_eq!(sample.micros[1], u32::MAX);
     assert_eq!(sample.micros[STAGES.len()], u32::MAX);
     // Its last packet is long after every other sample's.
     assert_eq!(p.stages.len(), 1);

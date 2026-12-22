@@ -32,9 +32,15 @@ public final class HardwareMetrics {
     public static final class Gpu {
         public final int id;
         public final String name;
+        public final String label;
         public final Map<String, Double> metrics;
 
         public Gpu(int id, String name, Map<String, Double> metrics) {
+            this(id, name, name, metrics);
+        }
+
+        private Gpu(int id, String name, String label, Map<String, Double> metrics) {
+            this.label = label;
             this.id = id;
             this.name = name;
             this.metrics = Collections.unmodifiableMap(new LinkedHashMap<>(metrics));
@@ -71,7 +77,8 @@ public final class HardwareMetrics {
         List<Gpu> gpus = new ArrayList<>(entries.length());
         for (int i = 0; i < entries.length(); i++) {
             Json.Obj entry = entries.getObject(i);
-            gpus.add(new Gpu(entry.getInt("id"), entry.getString("name"), toMap(entry.getObject("metrics"))));
+            gpus.add(new Gpu(entry.getInt("id"), entry.getString("name"),
+                    entry.optString("label", ""), toMap(entry.getObject("metrics"))));
         }
         return new HardwareMetrics(sampledAt, interval, cpu, gpus);
     }

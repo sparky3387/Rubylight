@@ -72,9 +72,19 @@ public final class MenuRow extends MaterialButton {
         this.hotkey = hotkey;
         capShown = shown;
         // The name ends before the cap, as before the chevron.
-        int end = gap * 2 + chevronSize + (capShown() ? Math.round(capWidth()) + gap : 0);
+        int end = baseEndPadding();
         setPaddingRelative(getPaddingStart(), getPaddingTop(), end, getPaddingBottom());
         setValue(value);
+        requestLayout();
+    }
+
+    void setCapShown(boolean shown) {
+        if (capShown == shown) return;
+        setHotkey(hotkey, shown);
+    }
+
+    private int baseEndPadding() {
+        return gap * 2 + chevronSize + (capShown() ? Math.round(capWidth()) + gap : 0);
     }
 
     String hotkey() {
@@ -112,7 +122,25 @@ public final class MenuRow extends MaterialButton {
         CharSequence name = getText();
         CharSequence said = text == null || text.length() == 0 ? name : name + ", " + text;
         setContentDescription(capShown() ? said + ", " + hotkey : said);
+        requestLayout();
         invalidate();
+    }
+
+    @Override
+    protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+        int baseEnd = baseEndPadding();
+        int targetEnd = baseEnd;
+        if (value != null && value.length() > 0 && MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED) {
+            int avail = MeasureSpec.getSize(widthMeasureSpec);
+            float desired = valuePaint.measureText(value, 0, value.length());
+            // Keep at least 58% of interior width for the label while reserving room so long German/2.0x labels never erase the value.
+            float maxValue = Math.max(0f, (avail - getPaddingStart() - baseEnd - gap) * 0.42f);
+            targetEnd = baseEnd + Math.round(Math.min(desired, maxValue)) + gap;
+        }
+        if (getPaddingEnd() != targetEnd) {
+            setPaddingRelative(getPaddingStart(), getPaddingTop(), targetEnd, getPaddingBottom());
+        }
+        super.onMeasure(widthMeasureSpec, heightMeasureSpec);
     }
 
     public CharSequence value() {
@@ -156,7 +184,9 @@ public final class MenuRow extends MaterialButton {
         } else {
             label = getPaint().measureText(getText().toString());
         }
-        float room = getWidth() - 2f * inset - chevronSize - gap - cap - gap * 2 - label - gap * 2;
+        float valueEdge = getWidth() - inset - chevronSize - gap - cap;
+        float labelEdge = getPaddingStart() + label;
+        float room = valueEdge - labelEdge - gap;
         if (room <= 0) return;
         CharSequence fitted = TextUtils.ellipsize(value, valuePaint, room, TextUtils.TruncateAt.END);
         float width = valuePaint.measureText(fitted, 0, fitted.length());

@@ -15,4 +15,11 @@
     <dimen name="home_foot_fade">148dp</dimen>
     <!-- How far TV All games' rows fade out under the heading and at the foot. -->
     <dimen name="all_games_fade">56dp</dimen>
+    <dimen name="home_continue_art_height">154dp</dimen>
+    <dimen name="home_continue_title_gap">12dp</dimen>
+    <dimen name="home_continue_status_gap">4dp</dimen>
+    <dimen name="home_continue_action_gap">14dp</dimen>
+    <dimen name="home_continue_action_height">@dimen/touch_target</dimen>
+    <dimen name="home_continue_shelf_gap">8dp</dimen>
+    <dimen name="home_destination_height">48dp</dimen>
 </resources>

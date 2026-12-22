@@ -54,6 +54,10 @@ if (-not $cross) {
 $search = @($msys)
 if ($FfmpegDir) {
     $FfmpegDir = (Resolve-Path $FfmpegDir).Path
+    # Pin the static HEVC decoder to the same prefix as its shipped source notice.
+    $archive = Join-Path $FfmpegDir 'lib\libde265.a'
+    if (-not (Test-Path -LiteralPath $archive -PathType Leaf)) { throw "$archive is missing, rebuild with ffmpeg-decode-only.sh" }
+    $env:NIGHTJAR_LIBDE265_DIR = $FfmpegDir
     $env:NIGHTJAR_FFMPEG_DIR = $FfmpegDir
     $search = @("$FfmpegDir\bin") + $search
 }
@@ -186,12 +190,15 @@ New-Item -ItemType Directory -Force $nightjarLicences | Out-Null
 Copy-Item (Join-Path $clientRoot 'LICENSE.txt') (Join-Path $nightjarLicences 'Nightjar-GPL-3.0.txt')
 Copy-Item (Join-Path $clientRoot 'CONTRIBUTORS.md') $nightjarLicences
 Copy-Item (Join-Path $PSScriptRoot 'assets\Figtree-OFL.txt') $nightjarLicences
+$decoderNotice = Join-Path $PSScriptRoot 'assets\NOTICE-DECODERS.txt'
+Copy-Item $decoderNotice $nightjarLicences
 foreach ($notice in 'pyrowave_notices.txt', 'NOTICE-FSR1.txt', 'NOTICE-SGSR1.txt') {
     Copy-Item (Join-Path $clientRoot "app\src\main\assets\$notice") $nightjarLicences
 }
-# The decode-only FFmpeg's (LGPL, with the source offer) and dav1d's (BSD) licences, from the prefix.
+# The decode-only FFmpeg's (LGPL, with the source offer), dav1d's (BSD) and libde265's
+# (LGPLv3, statically linked, with its source note) licences, from the prefix.
 if ($FfmpegDir) {
-    foreach ($licences in 'licenses-ffmpeg', 'licenses-dav1d') {
+    foreach ($licences in 'licenses-ffmpeg', 'licenses-dav1d', 'licenses-libde265') {
         $from = Join-Path $FfmpegDir $licences
         if (-not (Test-Path $from)) { throw "$from is missing; build the prefix with ffmpeg-decode-only.sh" }
         Copy-Item $from (Join-Path $stage $licences) -Recurse
@@ -229,6 +236,9 @@ if (-not $runs) {
 $unpacked = Join-Path ([IO.Path]::GetTempPath()) 'nightjar-smoke'
 if (Test-Path $unpacked) { Remove-Item -Recurse -Force $unpacked }
 Expand-Archive -Path $zip -DestinationPath $unpacked
+if ((Get-FileHash "$unpacked\licenses-nightjar\NOTICE-DECODERS.txt").Hash -ne (Get-FileHash $decoderNotice).Hash) {
+    throw 'The packaged decoder notices differ from the source.'
+}
 $savedPath = $env:PATH
 $env:PATH = "$env:WINDIR\System32;$env:WINDIR"
 $env:NIGHTJAR_CONFIG_DIR = Join-Path $unpacked 'config'

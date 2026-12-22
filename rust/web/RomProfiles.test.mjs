@@ -10,6 +10,7 @@ const rom = await server.ssrLoadModule('/src/lib/rom-profiles.ts');
 const { schema } = await server.ssrLoadModule('/src/lib/settings-schema.ts');
 const values = await server.ssrLoadModule('/src/components/settings/values.ts');
 const { default: SettingControl } = await server.ssrLoadModule('/src/components/settings/SettingControl.svelte');
+const { default: SettingRow } = await server.ssrLoadModule('/src/components/settings/SettingRow.svelte');
 const { render } = await server.ssrLoadModule('svelte/server');
 
 const setting = schema.settings.find((entry) => entry.key === 'library_rom_profiles');
@@ -133,6 +134,37 @@ test('SettingControl renders RomProfilesControl and LauncherSources exposes Mana
   assert.match(launcherSources, /Manage profiles/);
   assert.match(launcherSources, /Save &amp; rescan/);
   assert.match(launcherSources, /library_rom_profiles/);
+  assert.match(launcherSources, /\{hasCoverApiKey\}/);
+});
+
+test('SettingRow renders rom-profiles full-width as a labelled group and propagates hasCoverApiKey', () => {
+  const baseProps = {
+    setting,
+    value: [sample],
+    stored: true,
+    changed: false,
+    resetting: false,
+    differs: true,
+    onchange: () => {},
+    onreset: () => {},
+    onundo: () => {},
+    oninvalid: () => {},
+  };
+  const withKey = render(SettingRow, { props: { ...baseProps, hasCoverApiKey: true } }).body;
+  assert.match(withKey, /class="setting[^"]*\bfull\b/);
+  assert.match(withKey, /<span class="label[^"]*" id="([^"]+-label)">ROM folder profiles<\/span>/);
+  assert.doesNotMatch(withKey, /<label class="label[^"]*" for=/);
+  const labelId = withKey.match(/id="([^"]+-label)"/)[1];
+  assert.match(withKey, new RegExp(`data-kind="rom-profiles"\\s+role="group"\\s+aria-labelledby="${labelId}"`));
+  assert.doesNotMatch(withKey, /SteamGridDB API key/);
+
+  const withoutKey = render(SettingRow, { props: { ...baseProps, hasCoverApiKey: false } }).body;
+  assert.match(withoutKey, /SteamGridDB API key/);
+
+  for (const page of ['./src/pages/Settings.svelte', './src/pages/SettingsHome.svelte']) {
+    const src = readFileSync(new URL(page, import.meta.url), 'utf8');
+    assert.match(src, /\{hasCoverApiKey\}/, page);
+  }
 });
 
 await server.close();

@@ -37,7 +37,7 @@ mod policy;
 mod sessions;
 mod watcher;
 
-use policy::{App, Apps, Journal, Windows, load, same_program, save};
+use policy::{App, Apps, Journal, Windows, journal_generation, load, same_program, save};
 #[cfg(test)]
 use policy::{FactoryVtbl, Starts, path, refusal};
 pub use sessions::OnThePc;
@@ -81,7 +81,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     watching: false,
 });
 
-/// How [`route_with`] left the process.
+/// How [`route_unlocked`] left the process.
 #[derive(Debug, PartialEq)]
 enum Routed {
     /// On the sink with route token `u64`, read back from Windows.
@@ -92,21 +92,30 @@ enum Routed {
     Closing,
 }
 
-/// Play process `pid` (program `exe`, lower case) on `sink`.
-fn route_with(
+enum Attempt {
+    Done(Routed),
+    FailedRollback {
+        error: anyhow::Error,
+        need_restore: bool,
+    },
+}
+
+/// Play process `pid` (program `exe`, lower case) on `sink`, keeping `state` locked
+/// only around route-map updates and direct per-PID COM calls.
+fn route_attempt(
     apps: &dyn Apps,
     state: &mut State,
     directory: &Path,
     pid: u32,
     exe: &str,
     sink: &str,
-) -> Result<Routed> {
+) -> Result<Attempt> {
     if state
         .closing
         .keys()
         .any(|closing| same_program(closing, exe))
     {
-        return Ok(Routed::Closing);
+        return Ok(Attempt::Done(Routed::Closing));
     }
     let mut journal = load(directory)?;
     let mut current: [String; 2] = Default::default();
@@ -130,12 +139,12 @@ fn route_with(
                 .find(|(now, before)| {
                     !now.is_empty()
                         && !is_sink(now)
-                        && !now.eq_ignore_ascii_case(&app.applied)
+                        && !app.matches_applied(now)
                         && !now.eq_ignore_ascii_case(before)
                 })
                 .map(|(now, _)| now.clone())
             {
-                return Ok(Routed::Users(chosen));
+                return Ok(Attempt::Done(Routed::Users(chosen)));
             }
             // If the user reset a role to Windows Default ("") in Volume Mixer
             // while a prior non-empty device was saved, record that reset so
@@ -144,6 +153,9 @@ fn route_with(
                 if now.is_empty() && !before.is_empty() {
                     before.clear();
                 }
+            }
+            if !app.applied.is_empty() && !app.applied.eq_ignore_ascii_case(sink) {
+                app.previous_applied = Some(app.applied.clone());
             }
             app.applied = sink.into();
         }
@@ -159,6 +171,7 @@ fn route_with(
                 }
             }),
             applied: sink.into(),
+            previous_applied: None,
         }),
     }
     let id = NEXT_ROUTE_ID.fetch_add(1, Ordering::Relaxed);
@@ -179,23 +192,89 @@ fn route_with(
         Ok(())
     });
     if let Err(error) = applied {
-        // Whatever this set goes back now, or when the program next runs.
-        if let Err(restore) = release_with(apps, state, directory, exe, id) {
-            tracing::warn!(exe, error = %format!("{restore:#}"), "game audio device could not be restored after a failed route");
-        }
+        // Release this route token under `state`; any needed restore enumerates
+        // running processes after dropping the lock.
+        let need_restore = release(state, exe, id);
         // Not tried again as if nothing changed: it was journalled.
-        if no_sound_yet(&error) {
-            return Err(anyhow::anyhow!(
-                "Windows lost the game's sound while moving it"
-            ));
-        }
-        return Err(error);
+        let error = if no_sound_yet(&error) {
+            anyhow::anyhow!("Windows lost the game's sound while moving it")
+        } else {
+            error
+        };
+        return Ok(Attempt::FailedRollback {
+            error,
+            need_restore,
+        });
     }
-    Ok(Routed::Sink(id))
+    if let Some(app) = journal
+        .apps
+        .iter_mut()
+        .find(|app| same_program(&app.exe, exe))
+        && app.previous_applied.take().is_some()
+    {
+        let _ = save(directory, &journal);
+    }
+    Ok(Attempt::Done(Routed::Sink(id)))
+}
+
+/// Play process `pid` (program `exe`, lower case) on `sink`, releasing `state`
+/// around process enumeration if failure rollback needs a restore.
+fn route_unlocked(
+    apps: &dyn Apps,
+    state: &Mutex<State>,
+    directory: &Path,
+    pid: u32,
+    exe: &str,
+    sink: &str,
+) -> Result<Routed> {
+    let attempt = {
+        let mut guard = state.lock().unwrap();
+        route_attempt(apps, &mut guard, directory, pid, exe, sink)?
+    };
+    match attempt {
+        Attempt::Done(routed) => Ok(routed),
+        Attempt::FailedRollback {
+            error,
+            need_restore,
+        } => {
+            if need_restore {
+                // Whatever this set goes back now, or when the program next runs.
+                let (_guard, restore) = restore_unlocked(apps, state, directory);
+                if let Err(restore) = restore {
+                    tracing::warn!(exe, error = %format!("{restore:#}"), "game audio device could not be restored after a failed route");
+                }
+            }
+            Err(error)
+        }
+    }
+}
+
+#[cfg(test)]
+fn route_with(
+    apps: &dyn Apps,
+    state: &mut State,
+    directory: &Path,
+    pid: u32,
+    exe: &str,
+    sink: &str,
+) -> Result<Routed> {
+    match route_attempt(apps, state, directory, pid, exe, sink)? {
+        Attempt::Done(routed) => Ok(routed),
+        Attempt::FailedRollback {
+            error,
+            need_restore,
+        } => {
+            if need_restore && let Err(restore) = restore_with(apps, state, directory) {
+                tracing::warn!(exe, error = %format!("{restore:#}"), "game audio device could not be restored after a failed route");
+            }
+            Err(error)
+        }
+    }
 }
 
 /// One stream stopped playing `exe` (`route_id`) on the sink; the last puts it back.
 /// Returns whether a restore still waits for the program to run.
+#[cfg(test)]
 fn release_with(
     apps: &dyn Apps,
     state: &mut State,
@@ -246,6 +325,7 @@ fn forget(state: &mut State, exes: &[String]) {
 /// Put back every journalled program no stream plays that runs now.
 /// Returns whether one still waits to run (a stream's own program is put
 /// back when it ends).
+#[cfg(test)]
 fn restore_with(apps: &dyn Apps, state: &State, directory: &Path) -> Result<bool> {
     let waiting = waiting(state, &load(directory)?);
     if waiting.is_empty() {
@@ -268,7 +348,7 @@ fn idle(state: &State, app: &App) -> bool {
     !state.active.keys().any(|exe| same_program(&app.exe, exe))
 }
 
-/// [`restore_with`] holding `state` only to change devices: the process
+/// Restores while holding `state` only to change devices: the process
 /// listing, its slow part, runs without it, so a stream's route never waits
 /// behind it. A program a stream routed meanwhile is left to that stream.
 /// The lock comes back for a decision that must follow the restore.
@@ -277,10 +357,37 @@ fn restore_unlocked<'a>(
     state: &'a Mutex<State>,
     directory: &Path,
 ) -> (MutexGuard<'a, State>, Result<bool>) {
+    restore_unlocked_with_cache(apps, state, directory, None)
+}
+
+fn restore_unlocked_cached<'a>(
+    apps: &dyn Apps,
+    state: &'a Mutex<State>,
+    directory: &Path,
+    cached_exes: &mut Option<(u64, Vec<String>)>,
+) -> (MutexGuard<'a, State>, Result<bool>) {
+    restore_unlocked_with_cache(apps, state, directory, Some(cached_exes))
+}
+
+fn restore_unlocked_with_cache<'a>(
+    apps: &dyn Apps,
+    state: &'a Mutex<State>,
+    directory: &Path,
+    cached_exes: Option<&mut Option<(u64, Vec<String>)>>,
+) -> (MutexGuard<'a, State>, Result<bool>) {
+    let gen_before = journal_generation();
     let waiting = {
         let state = state.lock().unwrap();
         match load(directory) {
-            Ok(journal) => waiting(&state, &journal),
+            Ok(journal) => {
+                if let Some(slot) = cached_exes {
+                    *slot = Some((
+                        gen_before,
+                        journal.apps.iter().map(|app| app.exe.clone()).collect(),
+                    ));
+                }
+                waiting(&state, &journal)
+            }
             Err(error) => return (state, Err(error)),
         }
     };
@@ -319,7 +426,7 @@ fn restore_running(
                 .zip(&app.before)
                 .try_for_each(|(role, before)| -> Result<()> {
                     // A device the user chose for the game meanwhile stays.
-                    if !apps.get(pid, role)?.eq_ignore_ascii_case(&app.applied) {
+                    if !app.matches_applied(&apps.get(pid, role)?) {
                         return Ok(());
                     }
                     if let Err(error) = apps.set(pid, role, before) {
@@ -386,7 +493,7 @@ pub struct AppRoute {
     /// The sink's endpoint ID, and its name for messages.
     sink_id: String,
     pub sink: String,
-    /// How [`route_with`] left the process: routed to the virtual sink, kept on
+    /// How [`route_unlocked`] left the process: routed to the virtual sink, kept on
     /// a user-chosen device, or left alone while the host stops the game.
     routed: Routed,
 }
@@ -411,9 +518,9 @@ impl AppRoute {
             .context("the game's program can't be read")?
             .to_lowercase();
         let apps = Windows::new()?;
-        let routed = route_with(
+        let routed = route_unlocked(
             &apps,
-            &mut STATE.lock().unwrap(),
+            &STATE,
             directory,
             pid,
             &exe,

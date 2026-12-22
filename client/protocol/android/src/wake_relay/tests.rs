@@ -258,3 +258,28 @@ fn a_cancelled_request_asks_no_relay_and_its_id_ends_with_it() {
     let invalid: Value = serde_json::from_str(&request(create(), None, &mut |_| {})).unwrap();
     assert_eq!(invalid["outcome"], "invalid");
 }
+
+#[test]
+fn cancel_before_request_removes_entry_immediately_and_cancels_in_flight_flag() {
+    let early_id = create();
+    assert!(cancels().contains_key(&early_id));
+    cancel(early_id);
+    assert!(
+        !cancels().contains_key(&early_id),
+        "early cancel without request() must not leak CANCELS entry"
+    );
+
+    let inflight_id = create();
+    let cloned_flag = cancels().get(&inflight_id).cloned().unwrap();
+    cancel(inflight_id);
+    assert!(!cancels().contains_key(&inflight_id));
+    assert!(cloned_flag.load(Ordering::Acquire));
+
+    let outcome = wake(
+        relays_of(&["NUC"]),
+        &cloned_flag,
+        &mut |_| {},
+        &mut |_, _, _| unreachable!("cancelled in-flight flag must abort wake"),
+    );
+    assert_eq!(outcome["outcome"], "cancelled");
+}

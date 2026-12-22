@@ -10,7 +10,6 @@
     <string name="host_display_extended_isolated">확장 및 분리 — PC가 주 디스플레이 유지</string>
     <string name="host_display_extended_primary_isolated">확장 및 분리 — 가상 디스플레이가 주 디스플레이</string>
     <string name="host_display_physical">물리 디스플레이(가상 디스플레이 없음)</string>
-    <string name="host_display_saved">디스플레이 선택을 저장했습니다. 다음 스트림부터 적용됩니다.</string>
     <string name="host_display_save">디스플레이 모드 저장</string>
     <string name="host_display_explanation">모드를 선택하고 ‘디스플레이 모드 저장’을 탭하면 다음 스트림부터 적용됩니다.\n\n‘PC 설정 사용’은 호스트 구성을 따릅니다. ‘전용’은 스트리밍 중 물리 모니터를 끕니다. ‘확장’은 물리 모니터를 켠 상태로 유지하며, 가상 디스플레이와 PC 모니터 중 게임이 열릴 주 디스플레이를 선택합니다. 분리 모드는 가상 디스플레이를 커서가 닿지 않는 위치에 둡니다. ‘물리 디스플레이’는 모니터를 직접 스트리밍합니다.\n\n호스트 지원이 필요하며, 미지원 PC에서는 ‘가상 디스플레이’가 이 동작을 제어합니다.</string>
     <string name="host_administration_menu">PC 웹 UI 열기</string>

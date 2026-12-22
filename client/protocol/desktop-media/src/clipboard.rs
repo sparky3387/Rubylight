@@ -10,6 +10,7 @@
 use std::ffi::CStr;
 
 use image::RgbaImage;
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use sdl3_sys::everything::*;
 
 /// What the clipboard here holds, as it came.
@@ -34,11 +35,11 @@ const WRITE_TYPE: &CStr = c"image/png";
 
 /// The image on the clipboard, or `None` while it holds none. Main thread.
 pub fn read() -> Result<Option<Local>, String> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         return Ok(crate::ios_bridge::pasteboard_read_png().map(Local::Png));
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     for (mime, png) in [(c"image/png", true), (c"image/bmp", false)] {
         // SAFETY: NUL-terminated MIME types; SDL returns a buffer of `size` bytes we free.
         unsafe {
@@ -71,7 +72,7 @@ pub fn read() -> Result<Option<Local>, String> {
             }));
         }
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     Ok(None)
 }
 
@@ -132,7 +133,7 @@ pub fn png_pixel_hash(png: &[u8]) -> Option<u64> {
 /// compound copies (e.g. spreadsheet cells, web images with alt text) preserve both formats.
 /// Main thread.
 pub fn write_text_and_image(text: &str, image: Prepared) -> Result<(), String> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         return if crate::ios_bridge::pasteboard_write_text_and_png(text, &image.data) {
             Ok(())
@@ -140,7 +141,7 @@ pub fn write_text_and_image(text: &str, image: Prepared) -> Result<(), String> {
             Err("the clipboard text and image could not be written".into())
         };
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
     const TEXT_MIME: &CStr = c"text/plain;charset=utf-8";
     struct Compound {
@@ -211,7 +212,7 @@ pub fn write_text_and_image(text: &str, image: Prepared) -> Result<(), String> {
 
 /// Puts `image` on the clipboard. Main thread.
 pub fn write(image: Prepared) -> Result<(), String> {
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         return if crate::ios_bridge::pasteboard_write_png(&image.data) {
             Ok(())
@@ -219,7 +220,7 @@ pub fn write(image: Prepared) -> Result<(), String> {
             Err("the clipboard image could not be written".into())
         };
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
     unsafe extern "C" fn provide(
         userdata: *mut std::ffi::c_void,

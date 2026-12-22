@@ -24,7 +24,7 @@ Nightjar ships in 15 languages on Android, Windows, Linux and macOS. English (`v
 | Ukrainian (Українська) | `values-uk` | 23 strings reused unchanged from the Moonlight/Artemis community translation, 56 more adapted from it; the rest machine-assisted | Community review wanted |
 | Vietnamese (Tiếng Việt) | `values-vi` | 61 strings reused unchanged from the Moonlight/Artemis community translation, 18 more adapted from it; the rest machine-assisted | Community review wanted |
 
-The app has 2,288 translatable strings, counting each plural and string array as one. Every language translates all of them. `python scripts/translation-status.py` prints the current counts and the missing keys. "Machine-assisted" means the text was drafted by translation tooling, checked against the rules below and reviewed for terminology, but not yet read by a native speaker. Corrections from native speakers are the most useful contribution for these languages.
+The app has over 3,200 translatable strings across topic XML files in `values/`, counting each plural and string array as one. Every language translates all of them. `python scripts/translation-status.py` (or `python tools/i18n.py check` from the Rubylight root) prints the current counts and any missing keys. "Machine-assisted" means the text was drafted by translation tooling, checked against the rules below and reviewed for terminology, but not yet read by a native speaker. Corrections from native speakers are the most useful contribution for these languages.
 
 The reused sentences come from the community translations of [Moonlight Android](https://github.com/moonlight-stream/moonlight-android) and [Artemis Android](https://github.com/ClassicOldSong/moonlight-android) (both GPL-3.0, like Nightjar). A sentence was reused only where its English source was identical to Nightjar's, with the app name replaced; those projects' translations also set the terminology for each language.
 
@@ -52,7 +52,7 @@ Run `python scripts/translation-status.py` to list missing or stale keys per lan
 
 ## Desktop
 
-The desktop client (Windows, Linux and macOS) has the same 15 languages. Its text lives in `protocol/desktop/src/strings/<language>.rs`, one table per language keyed by the English literal, worded like the Android strings of the same sentence. It follows the system language, or the Language setting under Settings → App. A test in `strings.rs` requires an entry for every English text in every table, with the same placeholders, and another checks that zh-CN and zh-Hans pick Simplified Chinese, zh-TW, zh-Hant and zh-HK Traditional, and pt-BR Portuguese (Brazil).
+The desktop client (Windows, Linux and macOS) has the same 15 languages. Its text lives in `protocol/desktop-config/src/strings/<language>.jsonl`, one JSONL table per language keyed by the English literal, worded like the Android strings of the same sentence. It follows the system language, or the Language setting under Settings → App. A test in `protocol/desktop-config/src/strings/tests.rs` requires an entry for every English text in every table, with the same placeholders, and another checks that zh-CN and zh-Hans pick Simplified Chinese, zh-TW, zh-Hant and zh-HK Traditional, and pt-BR Portuguese (Brazil).
 
 The desktop's own font, Figtree, has Latin-1 letters only. For the other languages Nightjar loads a system font when the language is chosen, and logs a line naming the font to install when there is none:
 

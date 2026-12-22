@@ -194,7 +194,8 @@ impl Host {
         use std::sync::atomic::Ordering;
         let _probe = self.optional_probe.lock().unwrap();
         let pending = self.packed_probe_pending.swap(0, Ordering::AcqRel);
-        let config = self.config.read().unwrap().clone();
+        let mut config = self.config.read().unwrap().clone();
+        config.values.remove("amd_ltr_frames");
         let busy = || !self.sessions.lock().unwrap().idle();
         let live = || packed_modes_allowed(&self.config.read().unwrap());
         let codecs = self.codecs.load(Ordering::Acquire);

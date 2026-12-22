@@ -736,6 +736,11 @@ fn start_host_impl(
     if let Some(worker) = HOST.get() {
         return Ok(worker);
     }
+    static INIT: Mutex<()> = Mutex::new(());
+    let _init = INIT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(worker) = HOST.get() {
+        return Ok(worker);
+    }
     let other = match driver {
         super::Driver::Radeon => super::Driver::Nvidia,
         super::Driver::Nvidia => super::Driver::Radeon,

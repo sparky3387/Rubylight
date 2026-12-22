@@ -475,4 +475,40 @@ public class GameTouchControlsTest {
         MotionEvent event = MotionEvent.obtain(0, 10, action, 10, 10, 0);
         try { view.dispatchTouchEvent(event); } finally { event.recycle(); }
     }
+
+    /** AAU-20: detaching GameTouchControls cancels scheduled 25/50/75ms gamepad resends without reposting them. */
+    @Test public void detachStopsScheduledGamepadResends() {
+        try (ActivityController<Screen> controller = Robolectric.buildActivity(Screen.class).setup()) {
+            Screen screen = controller.get();
+            new TouchLayout(Collections.singletonList(TouchLayout.Button.stick(
+                    "ls", "LS", TouchLayout.LEFT, false, 0, .1f, .1f, .3f, .6f))).save(screen, "detach");
+            TouchLayout.setEnabled(screen, "detach", true);
+            List<String> transitions = new ArrayList<>();
+            GameTouchControls controls = new GameTouchControls(screen, "detach", new HeldInputState.Sink() {
+                @Override public void key(int key, boolean down) { transitions.add(key + ":" + down); }
+                @Override public void mouse(int button, boolean down) { transitions.add("m" + button + ":" + down); }
+                @Override public void gamepad(int buttons, short lx, short ly, short rx, short ry, byte lt, byte rt) {
+                    transitions.add("pad:" + lx + "," + ly);
+                }
+            }, () -> true, dialog -> { });
+            android.widget.FrameLayout parent = new android.widget.FrameLayout(screen);
+            parent.addView(controls, new android.widget.FrameLayout.LayoutParams(800, 400));
+            screen.setContentView(parent);
+            parent.measure(View.MeasureSpec.makeMeasureSpec(800, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY));
+            parent.layout(0, 0, 800, 400);
+            layOut(controls);
+
+            MotionEvent down = MotionEvent.obtain(0, 10, MotionEvent.ACTION_DOWN, 120f, 120f, 0);
+            try { button(controls).dispatchTouchEvent(down); } finally { down.recycle(); }
+            MotionEvent move = MotionEvent.obtain(0, 20, MotionEvent.ACTION_MOVE, 240f, 120f, 0);
+            try { button(controls).dispatchTouchEvent(move); } finally { move.recycle(); }
+            assertFalse(transitions.isEmpty());
+
+            parent.removeView(controls);
+            int countAtDetach = transitions.size();
+            ShadowLooper.idleMainLooper(200, java.util.concurrent.TimeUnit.MILLISECONDS);
+            assertEquals("no post-detach gamepad resends after view removal", countAtDetach, transitions.size());
+        }
+    }
 }

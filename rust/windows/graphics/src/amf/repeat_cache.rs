@@ -5,6 +5,7 @@
 //! weak-keyed entry lets AMF re-wrap the already-converted YUV texture
 //! without re-running colour conversion or HDR luminance statistics.
 use super::*;
+use crate::capture::Pixel;
 use std::sync::{Arc, Weak};
 use windows::Win32::Graphics::{Direct3D11::ID3D11Texture2D, Direct3D12::ID3D12Resource};
 
@@ -16,6 +17,7 @@ struct CachedCursor {
     height: u32,
     logic: bool,
     position: [i32; 2],
+    sdr_white_nits: u16,
 }
 impl CachedCursor {
     fn from_cursor(cursor: &crate::cursor::Cursor) -> Self {
@@ -25,6 +27,7 @@ impl CachedCursor {
             height: cursor.height,
             logic: cursor.logic,
             position: cursor.position,
+            sdr_white_nits: crate::cursor::quantize_sdr_white_nits(cursor.sdr_white_nits),
         }
     }
     fn matches(&self, cursor: &crate::cursor::Cursor) -> bool {
@@ -32,6 +35,7 @@ impl CachedCursor {
             && self.height == cursor.height
             && self.logic == cursor.logic
             && self.position == cursor.position
+            && self.sdr_white_nits == crate::cursor::quantize_sdr_white_nits(cursor.sdr_white_nits)
             && self
                 .pixels
                 .upgrade()
@@ -44,13 +48,23 @@ pub(super) enum CachedTexture {
     D3d11(Arc<ID3D11Texture2D>),
 }
 
+/// Lightweight conversion-input key compared on static repeats without
+/// rebuilding the 80-byte shader constant buffer or computing `log2`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RepeatKey {
+    pub(super) source: (u32, u32, Pixel),
+    pub(super) luminance: [u32; 2],
+    pub(super) display_in_hdr: Option<bool>,
+    pub(super) hdr_max_nits: u16,
+}
+
 /// Last converted YUV texture for unchanged repeat frames. Holds only a weak
 /// reference to the capture texture so ring and pool slots are never pinned.
 pub(super) struct CachedConverted {
     source: Weak<ID3D11Texture2D>,
     acquired: Instant,
     origin: u64,
-    constants: [u32; 20],
+    key: RepeatKey,
     cursor: Option<CachedCursor>,
     pub(super) texture: CachedTexture,
 }
@@ -76,17 +90,17 @@ pub(super) fn repeat_source_matches(
 }
 
 impl CachedConverted {
-    pub(super) fn new(image: &GpuImage, constants: [u32; 20], texture: CachedTexture) -> Self {
+    pub(super) fn new(image: &GpuImage, key: RepeatKey, texture: CachedTexture) -> Self {
         Self {
             source: Arc::downgrade(&image.texture),
             acquired: image.acquired,
             origin: image.origin,
-            constants,
+            key,
             cursor: image.cursor.as_ref().map(CachedCursor::from_cursor),
             texture,
         }
     }
-    pub(super) fn matches(&self, image: &GpuImage, constants: &[u32; 20], repeat: bool) -> bool {
+    pub(super) fn matches(&self, image: &GpuImage, key: RepeatKey, repeat: bool) -> bool {
         let same_texture = self
             .source
             .upgrade()
@@ -104,7 +118,7 @@ impl CachedConverted {
             self.origin,
             image.origin,
             image.desktop_updated,
-            self.constants == *constants,
+            self.key == key,
             same_cursor,
         )
     }
@@ -152,6 +166,76 @@ mod tests {
         assert!(!repeat_source_matches(
             true, true, t0, t0, 0, 0, true, true, false
         ));
+    }
+
+    #[test]
+    fn cached_cursor_invalidates_when_sdr_white_nits_changes() -> Result<()> {
+        let gpu = Device::warp_for_test()?;
+        let base = crate::cursor::Cursor::test_rgba(&gpu, [10, 20], Some(200.0))?;
+        let cached = CachedCursor::from_cursor(&base);
+        assert!(cached.matches(&base));
+
+        // Values that quantize to the same integer nit level still hit the cache.
+        let mut same_quantized = base.clone();
+        same_quantized.sdr_white_nits = Some(200.2);
+        assert!(cached.matches(&same_quantized));
+
+        // Same pixel Arc and geometry with a different SDR white level must miss.
+        let mut changed_nits = base.clone();
+        changed_nits.sdr_white_nits = Some(300.0);
+        assert!(Arc::ptr_eq(&base.pixels, &changed_nits.pixels));
+        assert!(!cached.matches(&changed_nits));
+
+        // Switching between an explicit level and `None` (whole-frame fallback) must miss.
+        let mut fallback = base;
+        fallback.sdr_white_nits = None;
+        assert!(!cached.matches(&fallback));
+
+        // Absent and non-finite levels both quantize to 0.
+        let cached_fallback = CachedCursor::from_cursor(&fallback);
+        let mut nan_nits = fallback.clone();
+        nan_nits.sdr_white_nits = Some(f32::NAN);
+        assert!(cached_fallback.matches(&nan_nits));
+        Ok(())
+    }
+
+    #[test]
+    fn repeat_key_detects_every_conversion_input_change() {
+        let base = RepeatKey {
+            source: (1920, 1080, Pixel::RgbaF16),
+            luminance: [100.0_f32.to_bits(), 1.0_f32.to_bits()],
+            display_in_hdr: Some(true),
+            hdr_max_nits: 1000,
+        };
+        assert_eq!(base, base);
+        assert_ne!(
+            base,
+            RepeatKey {
+                source: (2560, 1080, Pixel::RgbaF16),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            RepeatKey {
+                luminance: [200.0_f32.to_bits(), 1.0_f32.to_bits()],
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            RepeatKey {
+                display_in_hdr: Some(false),
+                ..base
+            }
+        );
+        assert_ne!(
+            base,
+            RepeatKey {
+                hdr_max_nits: 600,
+                ..base
+            }
+        );
     }
 
     #[test]

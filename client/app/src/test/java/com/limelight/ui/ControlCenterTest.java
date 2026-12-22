@@ -165,7 +165,7 @@ public class ControlCenterTest {
                 List<StreamMenu.Entry> offered = StreamMenuCatalog.pageEntries(activity, StreamMenu.Page.MAIN, state);
                 if (state.canSendInput) {
                     offered.add(StreamMenuCatalog.action(StreamMenu.Section.QUICK, SHORTCUTS, R.string.stream_menu_shortcuts,
-                            R.drawable.ic_keyboard));
+                            R.drawable.ic_shortcut));
                 }
                 assertTrue(role + " offers enough to sort", offered.size() > 5);
                 ControlCenterModel.Dock dock = menu.dock();
@@ -356,6 +356,14 @@ public class ControlCenterTest {
             assertEquals(margin, panel.getTop());
             assertEquals(frame.getHeight() - margin, panel.getBottom());
             assertTrue("most of the picture stays in sight", panel.getLeft() > frame.getWidth() / 2);
+            int touch = res.getDimensionPixelSize(R.dimen.nj_size_touch_min);
+            MaterialButton play = dock.primary();
+            assertNotNull(play.getIcon());
+            assertTrue(play.getWidth() >= touch && play.getHeight() >= touch);
+            assertTrue(play.getContentDescription().toString().contains(activity.getString(R.string.stream_tile_return)));
+            assertEquals(activity.getString(R.string.stream_tile_return), play.getTooltipText());
+            assertEquals("actions share a row", inWindow(play)[1], inWindow(dock.exits())[1]);
+            assertTrue(inWindow(play)[0] + play.getWidth() < inWindow(dock.exits())[0]);
             assertTrue("vertical fade softens bottom edge", dock.page().scroll().isVerticalFadingEdgeEnabled());
             assertTrue(dock.page().scroll().getVerticalFadingEdgeLength() >= Math.round(16 * res.getDisplayMetrics().density));
             assertFalse(dock.page().content().getClipToPadding());

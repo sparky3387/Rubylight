@@ -3,11 +3,49 @@
 [Nightjar docs](index.md) › [Engineering notes](index.md#engineering-notes)
 
 Status: shipped. The `pyrowave_decoder` setting picks `Cpu` (the Rust
-decoder in `stream/pyrowave.rs`) or `Gpu` (the SDK, this document). Neither falls back to the other:
-with `Gpu` and a failing probe, PyroWave is not offered and the settings screen says why (the probe's
+decoder in `stream/pyrowave.rs`) or `Gpu` (the SDK, this document). On Windows and Linux neither falls back to the other.
+With `Gpu` and a failing probe, PyroWave is not offered and the settings screen says why (the probe's
 error text, "Switch the PyroWave decoder to CPU ..."); with `Cpu` the DLL is never loaded.
 The default is `Gpu` on Windows (every leg of the ABBA below keeps, on this PC and on the 780M
 laptop, and on the NUC under Linux, [below](#linux-brief-g3)). A settings file that says `Cpu` keeps it.
+
+On macOS the default is **CPU**. On Apple silicon, choosing **GPU** uses the SDK's
+[native Metal decoder](../protocol/desktop/README.md#connect-to-a-pc) in the release app.
+This also applies to a saved **GPU** selection. If the GPU probe or decoder startup fails,
+Nightjar uses the CPU and shows the reason.
+
+## Apple silicon with native Metal
+
+The decoder writes Y, Cb and Cr into the textures SDL samples. Decode and draw use the
+same Metal queue. A lease keeps the displayed picture available for redraw. When a set
+returns to the decoder, SDL cycles any texture a pending draw still references. This
+removes the decoded picture's readback and upload. The compressed packets still go to
+the GPU. The submit timer ends at commit, so compare receive to present across decoders.
+
+[Karan Misra reported these measurements in PR #301](https://github.com/RamazanKara/Rubylight/pull/301).
+On December 16, 2026 an Apple M6 running macOS 27.3 received 3840 × 2160 PyroWave
+4:4:4 HDR10 at a fixed 1,500 Mbps request, immediate pacing and early decode off.
+An RTX 5090 ran a five-second loop of moving fine detail in scRGB on a 240 Hz virtual
+display. Five blocks rotated decoder order and alternated which frame rate ran first.
+Each 17-second stream contributed ten seconds, starting four seconds after the first
+picture. Each entry is the median of five runs. Times run from receive until present returns.
+They exclude any remaining delay to scanout. CPU is the Nightjar process as a percentage of one core.
+
+| Requested fps | Decoder | Presents/s | Median ms | p95 ms | CPU |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 120 | CPU | 82.5 | 28.91 | 37.99 | 117.5% |
+| 120 | KosmicKrisp | 119.9 | 12.31 | 15.38 | 37.3% |
+| 120 | Metal | 119.9 | 8.27 | 11.12 | 13.2% |
+| 60 | CPU | 43.6 | 54.47 | 71.84 | 109.8% |
+| 60 | KosmicKrisp | 60.0 | 22.07 | 27.49 | 22.6% |
+| 60 | Metal | 60.1 | 15.97 | 21.57 | 13.3% |
+
+CPU and Metal used the same local release build based on `b138e533a`, before the
+SDL pipeline cache and Settings fixes. KosmicKrisp used the installed Nightjar 7.9.4.
+The host was an installed Rubylight 7.9.4 outside the isolated test setup.
+Its send stage limited one 60 fps KosmicKrisp run to 52 fps.
+The host also warned that the bitrate was below the recommendation. These runs measure
+presentation and CPU use on one Mac. They do not establish picture quality at that rate.
 
 ## Route A: the SDK decodes, D3D11 presents
 

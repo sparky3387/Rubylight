@@ -15,12 +15,79 @@ pub use rubylight_vdisplay_proto::control::{
 };
 use rubylight_vdisplay_proto::modes;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::System::IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Threading::{
     CreateEventW, GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE, WaitForSingleObject,
 };
 
 const IOCTL_TIMEOUT_MS: u32 = 10_000;
+
+/// An IOCTL given up on after its timeout, moved whole to the rundown thread that waits
+/// for the driver to finish with it and then frees it (see [`Control::ioctl`]).
+struct RundownIoctl {
+    handle: HANDLE,
+    overlapped: Box<OVERLAPPED>,
+    input: Vec<u8>,
+    output: Vec<u8>,
+    event: EventHandle,
+}
+// SAFETY: moved once into the rundown thread, which is then the only toucher of every
+// field until it drops them after the waited-for completion.
+unsafe impl Send for RundownIoctl {}
+
+/// Rundown threads currently waiting on abandoned IOCTLs. Capped so a permanently wedged
+/// driver cannot accumulate threads (and their buffers) without bound in the host process.
+static RUNDOWN_RUNNING: AtomicUsize = AtomicUsize::new(0);
+const RUNDOWN_MAX: usize = 8;
+
+fn try_claim_rundown_slot(running: &AtomicUsize) -> Option<usize> {
+    running
+        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            (current < RUNDOWN_MAX).then_some(current + 1)
+        })
+        .ok()
+        .map(|prev| prev + 1)
+}
+
+/// A [`RundownIoctl`] handed to its rundown thread by raw pointer. The allocation is
+/// reclaimed with `Box::from_raw` by the thread that runs; if spawning that thread fails,
+/// the closure (and the pointer copy in it) is dropped unrun and the allocation simply
+/// stays leaked, buffers valid for the still-pending IOCTL. Freeing it on either path
+/// would pull the overlapped struct and buffers out from under the driver.
+struct RundownPtr(*mut RundownIoctl);
+// SAFETY: ownership of the pointed-to state moves exactly once, to the rundown thread on
+// spawn success; on spawn failure the pointer is dropped without ever being dereferenced.
+unsafe impl Send for RundownPtr {}
+
+/// The rundown thread's whole job: cancel the abandoned IOCTL, wait for the driver to
+/// finish with its buffers, then free them by dropping the state.
+fn rundown_ioctl(rundown: RundownIoctl) {
+    let RundownIoctl {
+        handle,
+        overlapped,
+        input: _input,
+        output: _output,
+        event: _event,
+    } = rundown;
+    // SAFETY: the overlapped, buffers and event stay live in this thread until the
+    // waited-for completion above; the handle is the duplicate owned since the move.
+    unsafe {
+        let _ = CancelIoEx(handle, Some(&*overlapped));
+        let mut rundown_bytes = 0u32;
+        let _ = GetOverlappedResult(handle, &*overlapped, &mut rundown_bytes, true);
+        let _ = CloseHandle(handle);
+    }
+    RUNDOWN_RUNNING.fetch_sub(1, Ordering::AcqRel);
+}
+
+/// The spawned rundown thread's entry: reclaim the handed-over state and run it.
+fn rundown_thread(ptr: RundownPtr) {
+    // SAFETY: the allocation came from Box::into_raw exactly once and (spawn having
+    // succeeded) this thread is its only owner now.
+    let state = unsafe { Box::from_raw(ptr.0) };
+    rundown_ioctl(*state);
+}
 
 struct EventHandle(HANDLE);
 impl Drop for EventHandle {
@@ -54,15 +121,33 @@ impl Control {
             }
             Err(error) => error,
         };
-        if !super::driver_recovery::request() {
-            return Err(error);
-        }
+        let mut restarted = match super::driver_recovery::request() {
+            super::driver_recovery::RecoveryState::NotRestarted => return Err(error),
+            super::driver_recovery::RecoveryState::InFlight => false,
+            super::driver_recovery::RecoveryState::Restarted => true,
+        };
         // SetupAPI runs independently: its native call cannot hold a stream's
-        // recovery loop forever. Future heartbeats observe any late completion.
+        // recovery loop forever. Stop polling immediately if recovery confirmed
+        // no restart occurred (e.g. driver absent or user-disabled).
         let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
-            let _ = super::driver_recovery::request();
+            if !restarted {
+                match super::driver_recovery::request() {
+                    super::driver_recovery::RecoveryState::InFlight => {}
+                    super::driver_recovery::RecoveryState::Restarted => restarted = true,
+                    super::driver_recovery::RecoveryState::NotRestarted => {
+                        match Self::open() {
+                            Ok(control) => {
+                                super::driver_recovery::healthy();
+                                return Ok(control);
+                            }
+                            Err(failed) => error = failed,
+                        }
+                        break;
+                    }
+                }
+            }
             match Self::open() {
                 Ok(control) => {
                     super::driver_recovery::healthy();
@@ -106,26 +191,29 @@ impl Control {
 
     fn ioctl(&self, code: u32, input: &[u8], size: usize) -> Result<Vec<u8>> {
         let mut output = vec![0; size];
+        // Owned copy: on a timeout the buffers are handed to a rundown thread (below) that
+        // outlives this call, and the driver may still read the input until the I/O ends.
+        let input_owned: Vec<u8> = input.to_vec();
         let mut bytes = 0;
         // SAFETY: manual-reset unnamed event owned by `event` for this overlapped I/O.
         let event = unsafe { CreateEventW(None, true, false, None)? };
-        let _event_guard = EventHandle(event);
-        let mut overlapped = OVERLAPPED {
+        let event_guard = EventHandle(event);
+        let mut overlapped = Box::new(OVERLAPPED {
             hEvent: event,
             ..Default::default()
-        };
-        // SAFETY: `self.handle` was opened with `FILE_FLAG_OVERLAPPED`; `input`, `output`,
+        });
+        // SAFETY: `self.handle` was opened with `FILE_FLAG_OVERLAPPED`; `input_owned`, `output`,
         // and `overlapped` remain live until either synchronous completion or `GetOverlappedResult`.
         let status = unsafe {
             DeviceIoControl(
                 self.handle,
                 code,
-                (!input.is_empty()).then(|| input.as_ptr().cast()),
-                input.len() as u32,
+                (!input_owned.is_empty()).then(|| input_owned.as_ptr().cast()),
+                input_owned.len() as u32,
                 (size != 0).then(|| output.as_mut_ptr().cast()),
                 size as u32,
                 Some(&mut bytes),
-                Some(&mut overlapped),
+                Some(&mut *overlapped),
             )
         };
         if let Err(error) = status {
@@ -135,10 +223,62 @@ impl Control {
             // SAFETY: `event` is a valid event handle and `overlapped` stays live until awaited.
             let wait = unsafe { WaitForSingleObject(event, IOCTL_TIMEOUT_MS) };
             if wait != WAIT_OBJECT_0 {
-                // SAFETY: Cancel pending I/O and block for driver rundown before dropping buffers.
-                unsafe {
-                    let _ = CancelIoEx(self.handle, Some(&overlapped));
-                    let _ = GetOverlappedResult(self.handle, &overlapped, &mut bytes, true);
+                // Claim a rundown slot before duplicating `self.handle` so exceeding
+                // `RUNDOWN_MAX` never leaks an unused duplicated device handle.
+                let claimed = try_claim_rundown_slot(&RUNDOWN_RUNNING);
+                let mut duplicate = HANDLE::default();
+                let duplicated = claimed.is_some()
+                    // SAFETY: `self.handle` is live; the duplicate gives the rundown thread its
+                    // own reference, closed there when the I/O ends.
+                    && unsafe {
+                        DuplicateHandle(
+                            GetCurrentProcess(),
+                            self.handle,
+                            GetCurrentProcess(),
+                            &mut duplicate,
+                            0,
+                            false,
+                            DUPLICATE_SAME_ACCESS,
+                        )
+                    }
+                    .is_ok();
+                if duplicated {
+                    let ptr = RundownPtr(Box::into_raw(Box::new(RundownIoctl {
+                        handle: duplicate,
+                        overlapped,
+                        input: input_owned,
+                        output,
+                        event: event_guard,
+                    })));
+                    // SAFETY: on spawn success the thread reclaims the allocation exactly
+                    // once (Box::from_raw) after the waited-for completion; on failure std
+                    // drops the closure unrun and the allocation stays leaked as below.
+                    let spawned = std::thread::Builder::new()
+                        .name("vdisplay-ioctl-rundown".into())
+                        .spawn(move || rundown_thread(ptr));
+                    if let Err(error) = spawned {
+                        RUNDOWN_RUNNING.fetch_sub(1, Ordering::AcqRel);
+                        tracing::warn!(
+                            target: "rubylight_vdisplay",
+                            %error,
+                            "rundown thread spawn failed; abandoned IOCTL buffers stay allocated for the pending I/O"
+                        );
+                    }
+                } else {
+                    if claimed.is_some() {
+                        RUNDOWN_RUNNING.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    // No rundown thread will wait for this I/O (cap reached or handle
+                    // duplication failed): leak only the overlapped state, buffers, and
+                    // event referenced by the pending I/O rather than pulling them out
+                    // from under the driver.
+                    std::mem::forget((overlapped, input_owned, output, event_guard));
+                    tracing::warn!(
+                        target: "rubylight_vdisplay",
+                        claimed = claimed.is_some(),
+                        running = RUNDOWN_RUNNING.load(Ordering::Acquire),
+                        "virtual display IOCTL abandoned without a rundown thread; its buffers stay allocated for the pending I/O"
+                    );
                 }
                 if wait == WAIT_TIMEOUT {
                     return Err(windows::core::Error::from(ERROR_SEM_TIMEOUT).into());
@@ -146,7 +286,7 @@ impl Control {
                 return Err(windows::core::Error::from_thread().into());
             }
             // SAFETY: Event signaled completion; retrieve the finalized transfer length.
-            unsafe { GetOverlappedResult(self.handle, &overlapped, &mut bytes, false)? };
+            unsafe { GetOverlappedResult(self.handle, &*overlapped, &mut bytes, false)? };
         }
         if bytes as usize > size {
             bail!("invalid Rubylight display driver response length");
@@ -504,6 +644,35 @@ pub(super) fn unregister_registration(registration: u64) {
     }
 }
 
+/// Snapshot the live [`Owned`] entry for `registration`, if still registered.
+pub(super) fn registered(registration: u64) -> Option<Owned> {
+    if registration == 0 {
+        return None;
+    }
+    crate::lock_unpoisoned(&OWNED)
+        .iter()
+        .find(|o| o.registration == registration)
+        .copied()
+}
+
+/// Roll back a failed recreation attempt: drop `failed_registration` (if distinct from
+/// `previous`) and re-insert `previous` into `OWNED` unless another registration has
+/// already claimed its session.
+pub(super) fn rollback_registration(failed_registration: u64, previous: Option<Owned>) -> u64 {
+    let mut all = crate::lock_unpoisoned(&OWNED);
+    let previous_reg = previous.map_or(0, |o| o.registration);
+    if failed_registration != 0 && failed_registration != previous_reg {
+        all.retain(|o| o.registration != failed_registration);
+    }
+    if let Some(prev) = previous {
+        if !all.iter().any(|o| o.session_id == prev.session_id) {
+            all.push(prev);
+        }
+        return prev.registration;
+    }
+    0
+}
+
 fn find(all: &[Owned], adapter: (u32, i32), target: u32) -> Option<Owned> {
     all.iter()
         .find(|o| {
@@ -523,11 +692,9 @@ fn owned_among(all: &[Owned], monitors: &[Monitor], name: &str) -> Option<Owned>
 
 /// The Rubylight monitor behind the GDI display `name`, if this process created it.
 pub fn owned_display(name: &str) -> Result<Option<Owned>> {
-    Ok(owned_among(
-        &crate::lock_unpoisoned(&OWNED),
-        &monitors()?,
-        name,
-    ))
+    let listed = basic_monitors()?;
+    let all = crate::lock_unpoisoned(&OWNED);
+    Ok(owned_among(&all, &listed, name))
 }
 
 #[cfg(test)]
@@ -763,5 +930,60 @@ mod tests {
         assert_eq!(owned_among(&[ours], &monitors, r"\\.\display1"), Some(ours));
         assert_eq!(owned_among(&[ours], &monitors[..1], r"\\.\DISPLAY1"), None);
         assert_eq!(owned_among(&[ours], &monitors, r"\\.\DISPLAY2"), None);
+    }
+
+    #[test]
+    fn rollback_registration_restores_displaced_owner_and_preserves_newer_sessions() {
+        let original = Owned {
+            session_id: u64::MAX - 23,
+            adapter: (0x3822_0001, 0),
+            target: 258,
+            wudf_pid: 99,
+            listed: Some(((0x10687, 0), 117_440_770)),
+            registration: 0,
+        };
+        let first_reg = register(original);
+        let snapshot = registered(first_reg).expect("original registration present");
+        assert_eq!(snapshot.registration, first_reg);
+
+        // Pre-register failure (failed_registration == first_reg): original stays in OWNED.
+        assert_eq!(rollback_registration(first_reg, Some(snapshot)), first_reg);
+        assert_eq!(registered(first_reg), Some(snapshot));
+
+        // Failed recreation after register() displaced first_reg with second_reg:
+        // second_reg must be removed and original (including `listed`) must return to OWNED.
+        let second_reg = register(Owned {
+            target: 259,
+            wudf_pid: 100,
+            listed: None,
+            ..original
+        });
+        assert_eq!(registered(first_reg), None);
+        assert_eq!(rollback_registration(second_reg, Some(snapshot)), first_reg);
+        assert_eq!(registered(second_reg), None);
+        assert_eq!(registered(first_reg), Some(snapshot));
+
+        // If a concurrent reconnect already replaced `second_reg` with `third_reg`,
+        // rolling back `second_reg` must leave `third_reg` untouched.
+        let third_reg = register(Owned {
+            target: 260,
+            wudf_pid: 101,
+            listed: None,
+            ..original
+        });
+        assert_eq!(rollback_registration(second_reg, Some(snapshot)), first_reg);
+        assert_eq!(registered(third_reg).map(|o| o.target), Some(260));
+        unregister_registration(third_reg);
+        assert_eq!(registered(third_reg), None);
+    }
+
+    #[test]
+    fn rundown_slot_claim_stops_at_max_without_overshoot() {
+        let running = AtomicUsize::new(0);
+        for expected in 1..=RUNDOWN_MAX {
+            assert_eq!(try_claim_rundown_slot(&running), Some(expected));
+        }
+        assert_eq!(try_claim_rundown_slot(&running), None);
+        assert_eq!(running.load(Ordering::Acquire), RUNDOWN_MAX);
     }
 }

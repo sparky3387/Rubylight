@@ -204,3 +204,46 @@ fn zero_started_roots_never_match_recycled_pids_and_report_protected_processes()
     assert_eq!(refused.reason, Reason::AntiCheatDetected);
     assert_eq!(refused.program.as_deref(), Some("Riot Vanguard"));
 }
+
+#[test]
+fn recycled_smaller_child_pids_still_suspend_before_their_parents() {
+    // Windows PID reuse can give child/grandchild processes smaller PIDs than their parents:
+    // grandparent 200 -> intermediate parent 300 -> grandchild 100, with all three in `owned`.
+    let all = vec![
+        process(200, 1, 10 * MINUTE, "grandparent.exe"),
+        process(300, 200, 11 * MINUTE, "parent.exe"),
+        process(100, 300, 12 * MINUTE, "grandchild.exe"),
+        process(400, 200, 13 * MINUTE, "sibling.exe"),
+    ];
+    let plan = plan(
+        &owned(&[(100, 12 * MINUTE), (200, 10 * MINUTE), (300, 11 * MINUTE)]),
+        &all,
+        HOST,
+    )
+    .unwrap();
+    let order = pids(&plan);
+    let pos = |pid: u32| order.iter().position(|&p| p == pid).unwrap();
+    assert!(
+        pos(100) < pos(300) && pos(300) < pos(200),
+        "expected grandchild 100 before parent 300 before grandparent 200, got {order:?}"
+    );
+    assert!(
+        pos(400) < pos(200),
+        "expected sibling child 400 before grandparent 200, got {order:?}"
+    );
+}
+
+#[test]
+fn cyclic_equal_timestamp_parent_links_terminate_cleanly() {
+    let all = vec![
+        process(100, 200, 10 * MINUTE, "a.exe"),
+        process(200, 100, 10 * MINUTE, "b.exe"),
+    ];
+    let plan = plan(
+        &owned(&[(100, 10 * MINUTE), (200, 10 * MINUTE)]),
+        &all,
+        HOST,
+    )
+    .unwrap();
+    assert_eq!(plan.targets.len(), 2);
+}

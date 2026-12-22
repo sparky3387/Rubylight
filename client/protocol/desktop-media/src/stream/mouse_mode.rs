@@ -132,6 +132,8 @@ pub(super) fn is_warp_echo(target: (f32, f32), at: (f32, f32)) -> bool {
 pub(super) struct PointerMap {
     /// The picture's rectangle in render pixels, `(x, y, w, h)` (`present::viewport`).
     pub rect: (f32, f32, f32, f32),
+    #[cfg(any(target_os = "ios", test))]
+    pub flipped: bool,
     /// Render pixels per window unit (`SDL_GetWindowPixelDensity`).
     pub density: f32,
     /// The window's size in window units, which mouse positions are in.
@@ -162,6 +164,12 @@ impl PointerMap {
         let (rw, rh) = self.size();
         let cx = px.clamp(0.0, rw - 1.0);
         let cy = py.clamp(0.0, rh - 1.0);
+        #[cfg(any(target_os = "ios", test))]
+        let (cx, cy) = if self.flipped {
+            (rw - 1.0 - cx, rh - 1.0 - cy)
+        } else {
+            (cx, cy)
+        };
         let (sw, sh) = (rw.min(32767.0), rh.min(32767.0));
         (
             (cx * sw / rw) as i16,
@@ -200,6 +208,12 @@ impl PointerMap {
     fn unrounded(&self, norm: (u16, u16)) -> (f32, f32) {
         let density = self.density();
         let (rw, rh) = self.size();
+        #[cfg(any(target_os = "ios", test))]
+        let norm = if self.flipped {
+            (!norm.0, !norm.1)
+        } else {
+            norm
+        };
         let fraction = |n: u16| f32::from(n) / f32::from(u16::MAX);
         (
             (self.rect.0 + fraction(norm.0) * (rw - 1.0)) / density,
@@ -218,6 +232,12 @@ impl PointerMap {
     /// The PC's clip (normalized, inclusive) as a window rectangle `(x, y, w, h)` in whole window
     /// units, kept inside the visible picture.
     pub fn confinement(&self, clip: [u16; 4]) -> (i32, i32, i32, i32) {
+        #[cfg(any(target_os = "ios", test))]
+        let clip = if self.flipped {
+            [clip[2], clip[3], clip[0], clip[1]]
+        } else {
+            clip
+        };
         let [left, top, right, bottom] = clip;
         let (min_x, min_y, max_x, max_y) = self.visible();
         let (x0, y0) = self.unrounded((left, top));
@@ -317,7 +337,11 @@ impl AutoMouse {
     /// behind it, and behind any click before it, when relative input started.
     pub fn motion_after_click(&mut self, at: u64) -> Option<(f32, f32)> {
         let mut sum = None;
-        while self.after_clicks.front().is_some_and(|&(click, _)| click <= at) {
+        while self
+            .after_clicks
+            .front()
+            .is_some_and(|&(click, _)| click <= at)
+        {
             let (_, (dx, dy)) = self.after_clicks.pop_front().expect("checked above");
             let total = sum.get_or_insert((0.0, 0.0));
             total.0 += dx;

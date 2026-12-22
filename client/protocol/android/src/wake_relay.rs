@@ -225,10 +225,19 @@ pub fn create() -> i64 {
     id
 }
 
-/// Cancels the request `id`; one that ended, or never was, is left alone.
+/// Cancels the request `id` and removes its map entry; a running `request()` keeps its cloned
+/// flag, while one that never starts leaks nothing.
 pub fn cancel(id: i64) {
-    if let Some(flag) = cancels().get(&id) {
+    if let Some(flag) = cancels().remove(&id) {
         flag.store(true, Ordering::Release);
+    }
+}
+
+struct CancelGuard(i64);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        cancels().remove(&self.0);
     }
 }
 
@@ -236,6 +245,7 @@ pub fn cancel(id: i64) {
 /// address, with the default STUN servers and DHT routers. An id that is not known counts as
 /// cancelled.
 pub fn request(id: i64, bundle: Option<&str>, progress: &mut dyn FnMut(Value)) -> String {
+    let _guard = CancelGuard(id);
     let flag = cancels()
         .get(&id)
         .cloned()
@@ -247,7 +257,6 @@ pub fn request(id: i64, bundle: Option<&str>, progress: &mut dyn FnMut(Value)) -
         Ok(relays) => wake(relays, &flag, progress, &mut requester::request_wake),
         Err(outcome) => outcome.json(&[]),
     };
-    cancels().remove(&id);
     answer.to_string()
 }
 

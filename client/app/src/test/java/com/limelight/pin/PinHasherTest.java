@@ -6,12 +6,7 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotEquals;
 import static org.junit.Assert.assertTrue;
 
-import android.app.Application;
-
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.nio.charset.StandardCharsets;
 import java.security.spec.KeySpec;
@@ -19,8 +14,6 @@ import java.security.spec.KeySpec;
 import javax.crypto.SecretKeyFactory;
 import javax.crypto.spec.PBEKeySpec;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 28, application = Application.class)
 public class PinHasherTest {
     private static byte[] hex(String text) {
         String compact = text.replaceAll("\\s", "");

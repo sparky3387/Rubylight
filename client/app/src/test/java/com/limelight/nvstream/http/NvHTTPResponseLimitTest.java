@@ -1,19 +1,12 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.IOException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.*;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NvHTTPResponseLimitTest {
     private static String paddedXml(int targetBytes) {
         String prefix = "<root status_code=\"200\"><uniqueid>host-1</uniqueid>"

@@ -23,8 +23,8 @@ import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
 
 /**
- * The stage behind a page without art: light from above the top edge that fades with no edge and no band, the page's own colour
- * at the foot, and each look's own version of it. Nothing on it is a disc, a ring or a point.
+ * Page backgrounds stay uniform from edge to edge, including the cached backdrop and TV variants.
+ * The optional lighting geometry is checked independently of the active theme.
  */
 @RunWith(RobolectricTestRunner.class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
@@ -93,21 +93,21 @@ public class StageViewTest {
 
     @Test
     @Config(qualifiers = "w412dp-h915dp-port-night-mdpi")
-    public void atNightTheLightComesFromTheTopCentreAndThePageTakesOverBelow() {
+    public void theNightCanvasStaysUniformAtTheTopCentreEdgesAndFoot() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup()) {
             StageView stage = new StageView(controller.get());
             Bitmap page = drawn(stage, 412, 915);
             int top = luma(page.getPixel(206, 0));
-            assertTrue("lit at the top centre", top > luma(page.getPixel(206, 300)) + 8);
-            assertTrue("less at the corner", top > luma(page.getPixel(2, 0)));
+            assertEquals(top, luma(page.getPixel(206, 300)));
+            assertEquals(top, luma(page.getPixel(2, 0)));
+            assertEquals(page.getPixel(206, 0), controller.get().getColor(R.color.nj_sky_bottom));
             assertNear("the foot is the page's colour", controller.get().getColor(R.color.nj_sky_bottom), page.getPixel(206, 914));
             assertNear("from edge to edge", controller.get().getColor(R.color.nj_sky_bottom), page.getPixel(2, 914));
-            // Down the middle it only gets darker: the brightest point is the top edge, so there is no disc.
+            // No lighting or banding along the vertical axis.
             int before = top;
             for (int y = 1; y < 915; y++) {
                 int at = luma(page.getPixel(206, y));
-                assertTrue("brighter again at " + y, at <= before + 1);
-                before = Math.min(before, at);
+                assertEquals("canvas at " + y, before, at);
             }
             assertTrue("no edge and no band anywhere: " + largestStep(page), largestStep(page) <= 2);
             assertEquals("opaque: one draw covers the window", 0xFF, page.getPixel(100, 500) >>> 24);
@@ -116,11 +116,11 @@ public class StageViewTest {
 
     @Test
     @Config(qualifiers = "w960dp-h540dp-land-night-mdpi")
-    public void heldSidewaysTheLightStaysInTheMiddleOfTheWidth() {
+    public void landscapeKeepsTheSameColourAtBothEdgesAndInTheMiddle() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup()) {
             Bitmap page = drawn(new StageView(controller.get()), 960, 540);
             int middle = luma(page.getPixel(480, 40));
-            assertTrue(middle > luma(page.getPixel(40, 40)) + 6);
+            assertEquals(middle, luma(page.getPixel(40, 40)));
             assertEquals("the same on both sides", luma(page.getPixel(40, 40)), luma(page.getPixel(919, 40)), 1);
             assertTrue("no edge and no band: " + largestStep(page), largestStep(page) <= 2);
         }
@@ -128,7 +128,7 @@ public class StageViewTest {
 
     @Test
     @Config(qualifiers = "w412dp-h915dp-port-notnight-mdpi")
-    public void byDayThePageIsLightUnderAFaintCoolLight() {
+    public void byDayTheCanvasIsLightFromEdgeToEdge() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup()) {
             assertEquals(AppTheme.Look.DAY, AppTheme.look(controller.get()));
             Bitmap page = drawn(new StageView(controller.get()), 412, 915);
@@ -140,7 +140,7 @@ public class StageViewTest {
 
     @Test
     @Config(qualifiers = "w412dp-h915dp-port-night-mdpi")
-    public void onOledThePageIsBlackUnderAFainterLight() {
+    public void oledRemainsBlackIncludingAtTheTop() {
         PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication())
                 .edit().putString(AppTheme.THEME, AppTheme.THEME_OLED_BLACK).commit();
         int night;
@@ -150,13 +150,13 @@ public class StageViewTest {
             assertEquals("pixels that are off", 0xFF000000, page.getPixel(206, 914));
             assertEquals(0xFF000000, page.getPixel(206, 500));
             night = luma(page.getPixel(206, 0));
-            assertTrue("still a stage: the top is lit", night > 6);
+            assertEquals("the top is off too", 0, night);
             assertTrue(largestStep(page) <= 2);
         }
         PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication()).edit().remove(AppTheme.THEME).commit();
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup()) {
             Bitmap page = drawn(new StageView(controller.get()), 412, 915);
-            assertTrue("fainter than the night page's", night < luma(page.getPixel(206, 0)));
+            assertTrue("darker than the night canvas", night < luma(page.getPixel(206, 0)));
         }
     }
 
@@ -175,17 +175,17 @@ public class StageViewTest {
 
     @Test
     @Config(qualifiers = "w960dp-h540dp-land-television-night-mdpi")
-    public void aTelevisionHasItsDarkerCanvasUnderAFainterLight() {
+    public void aTelevisionHasItsOwnUniformDarkerCanvas() {
         int tv;
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup()) {
             assertEquals(GlassForm.TELEVISION, GlassForm.of(controller.get()));
             Bitmap page = drawn(new StageView(controller.get()), 960, 540);
             assertNear("the TV canvas at the foot", controller.get().getColor(R.color.nj_color_canvas_tv), page.getPixel(480, 539));
             tv = luma(page.getPixel(480, 0));
-            assertTrue("lit from the top", tv > luma(page.getPixel(480, 539)) + 6);
+            assertEquals(tv, luma(page.getPixel(480, 539)));
             assertTrue(largestStep(page) <= 2);
         }
-        assertTrue("under the night page's light", tv < 40);
+        assertTrue("TV canvas is dark", tv < 40);
     }
 
     @Test
@@ -196,8 +196,8 @@ public class StageViewTest {
             Bitmap baked = stage.bake(412, 915);
             assertNotNull(baked);
             assertNotEquals(412, baked.getWidth());
-            assertTrue("lit at the top as the page is", luma(baked.getPixel(baked.getWidth() / 2, 0))
-                    > luma(baked.getPixel(baked.getWidth() / 2, baked.getHeight() - 1)) + 8);
+            assertEquals(controller.get().getColor(R.color.nj_sky_bottom), baked.getPixel(baked.getWidth() / 2, 0));
+            assertEquals("the whole sample is one colour", 0, largestStep(baked));
             assertEquals(null, stage.bake(0, 915));
         }
     }

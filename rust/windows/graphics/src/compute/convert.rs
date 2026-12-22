@@ -2,7 +2,14 @@
 
 use super::*;
 
-/// One staged cursor copy from the converter's reusable upload buffer into a
+/// Prepared pointer upload buffer and copy descriptors for one conversion slot.
+pub(super) struct PreparedPointerUploads {
+    pub(super) upload_index: usize,
+    pub(super) buffer: ID3D12Resource,
+    pub(super) copies: Vec<PointerCopy>,
+}
+
+/// One staged cursor copy from the converter's upload buffer ring into a
 /// newly created pointer texture, recorded on the active conversion slot.
 pub(super) struct PointerCopy {
     pub(super) texture: ID3D12Resource,
@@ -77,13 +84,11 @@ impl Converter {
         }
     }
 
-    /// Stage any pending pointer textures into the converter's reusable upload
-    /// buffer (matching `compute_menu::menu_upload`). `self.pending_pointers`
-    /// stays populated until `submit_slot` commits to executing the list so a
-    /// pre-submission error never drops an unexecuted upload.
-    pub(super) fn prepare_pointer_uploads(
-        &mut self,
-    ) -> Result<Option<(ID3D12Resource, Vec<PointerCopy>)>> {
+    /// Stage any pending pointer textures into an idle buffer from the
+    /// converter's upload ring (matching `compute_menu::menu_upload`).
+    /// `self.pending_pointers` stays populated until `submit_slot` commits to
+    /// executing the list so a pre-submission error never drops an unexecuted upload.
+    pub(super) fn prepare_pointer_uploads(&mut self) -> Result<Option<PreparedPointerUploads>> {
         if self.pending_pointers.is_empty() {
             return Ok(None);
         }
@@ -102,41 +107,14 @@ impl Converter {
                 pitch: pending.pitch,
             });
         }
-        if let Some(upload) = &self.pointer_upload {
-            self.compute.wait(upload.fence)?;
-        }
-        if self
-            .pointer_upload
-            .as_ref()
-            .is_none_or(|upload| upload.bytes < total_bytes)
-        {
-            let mut buffer: Option<ID3D12Resource> = None;
-            // SAFETY: The device is live and the descriptions outlive the call.
-            unsafe {
-                self.compute.device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_UPLOAD,
-                        ..Default::default()
-                    },
-                    D3D12_HEAP_FLAG_NONE,
-                    &buffer_desc(total_bytes),
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )?;
-            }
-            self.pointer_upload = Some(PointerUploadBuffer {
-                buffer: buffer.context("no pointer upload buffer")?,
-                bytes: total_bytes,
-                fence: 0,
-            });
-        }
-        let upload = self.pointer_upload.as_mut().expect("made above");
-        // SAFETY: The buffer's last copy has finished (waited above), it holds
+        let (upload_index, buffer) =
+            self.pointer_uploads
+                .acquire(&self.compute, total_bytes, "no pointer upload buffer")?;
+        // SAFETY: The acquired upload buffer's last copy has finished, it holds
         // `total_bytes`, and each staged copy's `offset + pitch * height` fits.
         unsafe {
             let mut mapped = std::ptr::null_mut();
-            upload.buffer.Map(0, None, Some(&mut mapped))?;
+            buffer.Map(0, None, Some(&mut mapped))?;
             for (pending, copy) in self.pending_pointers.iter().zip(&copies) {
                 let row = (pending.width * 4) as usize;
                 let base = mapped.cast::<u8>().add(copy.offset as usize);
@@ -148,9 +126,13 @@ impl Converter {
                     );
                 }
             }
-            upload.buffer.Unmap(0, None);
+            buffer.Unmap(0, None);
         }
-        Ok(Some((upload.buffer.clone(), copies)))
+        Ok(Some(PreparedPointerUploads {
+            upload_index,
+            buffer,
+            copies,
+        }))
     }
 
     /// Record staged pointer texture copies and `COPY_DEST -> NON_PIXEL_SHADER_RESOURCE`
@@ -422,8 +404,8 @@ impl Converter {
             };
             allocator.Reset()?;
             list.Reset(allocator, convert)?;
-            if let Some((upload, copies)) = &pointer_uploads {
-                Self::record_pointer_uploads(list, upload, copies);
+            if let Some(uploads) = &pointer_uploads {
+                Self::record_pointer_uploads(list, &uploads.buffer, &uploads.copies);
             }
             if let Some(menu) = &menu {
                 menu.copy(list);
@@ -494,8 +476,8 @@ impl Converter {
             self.slots[slot].waits.push(ready.fence.clone());
         }
         self.slots[slot].pointer_uploads.clear();
-        if let Some((_, copies)) = &pointer_uploads {
-            for copy in copies {
+        if let Some(uploads) = &pointer_uploads {
+            for copy in &uploads.copies {
                 self.slots[slot].pointer_uploads.push(copy.texture.clone());
             }
         }
@@ -505,29 +487,27 @@ impl Converter {
             .ensure_active()
             .and_then(|()| self.wait_capture(ready));
         let Slot { fence, list, .. } = &mut self.slots[slot];
-        let (compute, overlay, pointer_upload, pending_pointers) = (
+        let (compute, overlay, pointer_uploads_ring, pending_pointers) = (
             &self.compute,
             &mut self.menu,
-            &mut self.pointer_upload,
+            &mut self.pointer_uploads,
             &mut self.pending_pointers,
         );
-        let has_pointer_uploads = pointer_uploads.is_some();
+        let pointer_upload_index = pointer_uploads.as_ref().map(|uploads| uploads.upload_index);
         let fence = submit_slot(
             fence,
             ordered,
             || {
                 overlay.submitting(menu.as_ref());
-                if has_pointer_uploads {
-                    if let Some(upload) = pointer_upload.as_mut() {
-                        upload.fence = u64::MAX;
-                    }
+                if let Some(upload_index) = pointer_upload_index {
+                    pointer_uploads_ring.submitting(upload_index);
                     pending_pointers.clear();
                 }
             },
             || compute.execute(list).inspect_err(|_| compute.retire()),
         )?;
-        if has_pointer_uploads && let Some(upload) = self.pointer_upload.as_mut() {
-            upload.fence = fence;
+        if let Some(upload_index) = pointer_upload_index {
+            self.pointer_uploads.mark_submitted(upload_index, fence);
         }
         if let Some(menu) = &menu {
             self.menu_submitted(menu, fence);
@@ -559,5 +539,42 @@ impl Converter {
         };
         self.queue_hdr_stats(slot, fence);
         Ok(converted)
+    }
+}
+
+#[cfg(test)]
+mod upload_ring_tests {
+    use super::{SLOTS, UploadPick, pick_upload};
+
+    #[test]
+    fn upload_ring_avoids_blocking_while_slots_remain_available() {
+        let completed = |fence: u64| fence <= 10;
+        // Empty ring pushes without waiting.
+        assert_eq!(pick_upload(&[], 4096, SLOTS, completed), UploadPick::Push);
+        // Active slot 0 (`fence == 11`) forces a push into slot 1 rather than waiting.
+        assert_eq!(
+            pick_upload(&[(4096, 11)], 4096, SLOTS, completed),
+            UploadPick::Push
+        );
+        // Slot 0 completed (`fence == 10`), slot 1 active -> reuses smallest fitting completed slot.
+        assert_eq!(
+            pick_upload(&[(8192, 9), (4096, 10), (4096, 12)], 4096, SLOTS, completed),
+            UploadPick::Reuse(1)
+        );
+        // Completed undersized buffer is replaced in place without waiting on active slots.
+        assert_eq!(
+            pick_upload(&[(2048, 8), (4096, 11)], 4096, SLOTS, completed),
+            UploadPick::Replace(0)
+        );
+        // Only when all SLOTS buffers are still in flight does the ring wait on the oldest fence.
+        assert_eq!(
+            pick_upload(
+                &[(4096, 14), (4096, 12), (4096, u64::MAX), (4096, 13)],
+                4096,
+                SLOTS,
+                completed
+            ),
+            UploadPick::Wait(1)
+        );
     }
 }

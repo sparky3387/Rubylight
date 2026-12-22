@@ -2,21 +2,23 @@
 
 use std::ffi::c_void;
 
-use windows::core::{s, Interface, PCSTR};
-use windows::Win32::Graphics::Direct3D::{Fxc::*, ID3DBlob, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST};
+use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, Fxc::*, ID3DBlob};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::{Interface, PCSTR, s};
 
-use crate::media;
 use super::gpu_planes::{Lease, Planes};
-use super::pyrowave_sdk::fence_ready_within;
+use super::pyrowave_sdk::FenceWatchdog;
+use crate::media;
 
 mod filter;
+mod lut;
 mod packed;
 mod resources;
 mod surface_cache;
 
 pub use filter::Filter;
+pub use lut::LutPass;
 pub use packed::Packed;
 pub use resources::BackBuffer;
 pub(crate) use resources::{hand_back, surface_parameters, surface_view};
@@ -26,31 +28,57 @@ pub type FilterStep = (usize, [u32; 8], Option<(u32, u32)>);
 
 #[cfg(test)]
 use packed::PRESENTATION_BYTES;
-use resources::{direct_source, surface_source, BoundSurface, DirectShaders, FramePlanes, SurfaceCopy};
+use resources::{
+    BoundSurface, DirectShaders, FramePlanes, SurfaceCopy, direct_source, surface_source,
+};
 use surface_cache::SurfaceCache;
 
-unsafe fn create_dynamic_cb(device: &ID3D11Device, byte_width: u32) -> windows::core::Result<ID3D11Buffer> {
+unsafe fn create_dynamic_cb(
+    device: &ID3D11Device,
+    byte_width: u32,
+) -> windows::core::Result<ID3D11Buffer> {
     let mut buffer = None;
     // SAFETY: Caller guarantees `device` is a live D3D11 device.
     unsafe {
-        device.CreateBuffer(&D3D11_BUFFER_DESC {
-            ByteWidth: byte_width, Usage: D3D11_USAGE_DYNAMIC,
-            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32, CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
-            ..Default::default()
-        }, None, Some(&mut buffer))?;
+        device.CreateBuffer(
+            &D3D11_BUFFER_DESC {
+                ByteWidth: byte_width,
+                Usage: D3D11_USAGE_DYNAMIC,
+                BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+                CPUAccessFlags: D3D11_CPU_ACCESS_WRITE.0 as u32,
+                ..Default::default()
+            },
+            None,
+            Some(&mut buffer),
+        )?;
     }
     Ok(buffer.unwrap())
 }
 
-unsafe fn write_cb<T>(context: &ID3D11DeviceContext, buffer: &ID3D11Buffer, value: &T) -> windows::core::Result<()> {
+pub(super) unsafe fn write_cb<T>(
+    context: &ID3D11DeviceContext,
+    buffer: &ID3D11Buffer,
+    value: &T,
+) -> windows::core::Result<()> {
     let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
     // SAFETY: Caller guarantees `buffer` is a dynamic CB of at least `size_of::<T>()` bytes on `context`'s device.
     unsafe {
         context.Map(buffer, 0, D3D11_MAP_WRITE_DISCARD, 0, Some(&mut mapped))?;
-        std::ptr::copy_nonoverlapping(std::ptr::from_ref(value).cast::<u8>(), mapped.pData.cast::<u8>(), std::mem::size_of::<T>());
+        std::ptr::copy_nonoverlapping(
+            std::ptr::from_ref(value).cast::<u8>(),
+            mapped.pData.cast::<u8>(),
+            std::mem::size_of::<T>(),
+        );
         context.Unmap(buffer, 0);
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceSource {
+    None,
+    Bridge(u64),
+    D3d12Session(u64),
 }
 
 /// Converts the GPU PyroWave decoder's planes to linear RGB in the renderer's target texture.
@@ -83,9 +111,11 @@ pub struct PlanesPass {
     bound: Option<BoundSurface>,
     /// Ring caches for decoder texture descriptions and slice SRVs.
     surface_cache: SurfaceCache,
-    /// Last decoder generation and `DecodeBridge` id seen by `surface_cache`.
+    /// Last decoder generation and source id seen by `surface_cache`.
     surface_generation: u64,
-    surface_bridge_id: Option<u64>,
+    surface_source: SurfaceSource,
+    /// Non-blocking liveness watchdog for the PyroWave decode fence.
+    decode_watchdog: FenceWatchdog,
     /// How often `check_surface` asked a texture (a test counts it).
     #[cfg(test)]
     surface_queries: u32,
@@ -97,7 +127,11 @@ pub struct PlanesPass {
 /// What `PlanesPass::draw_direct` reads.
 pub enum DirectSource<'a> {
     /// A GPU-decoded picture's plane set, once `fence_value` is signalled on the decode fence.
-    Lease { lease: &'a Lease, fence_value: u64, deadline: std::time::Duration },
+    Lease {
+        lease: &'a Lease,
+        fence_value: u64,
+        deadline: std::time::Duration,
+    },
     /// The software-decoded planes `upload_frame` put into the pass's textures.
     Frame,
     /// The 4:4:4 surface `bind_surface` bound.
@@ -112,7 +146,8 @@ impl PlanesPass {
     pub unsafe fn new(target: *mut c_void) -> windows::core::Result<Self> {
         // SAFETY: caller guarantees `target` is a live `ID3D11Texture2D` on the renderer's device.
         unsafe {
-            let target = ID3D11Texture2D::from_raw_borrowed(&target).ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?;
+            let target = ID3D11Texture2D::from_raw_borrowed(&target)
+                .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             target.GetDesc(&mut desc);
             let device = target.GetDevice()?;
@@ -126,22 +161,60 @@ impl PlanesPass {
             let source = include_bytes!("../pyrowave.hlsl");
             let code = compile(source, s!("vertex"), s!("vs_5_0"))?;
             let mut vertex = None;
-            device.CreateVertexShader(std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize()), None, Some(&mut vertex))?;
+            device.CreateVertexShader(
+                std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize()),
+                None,
+                Some(&mut vertex),
+            )?;
             let code = compile(source, s!("planes"), s!("ps_5_0"))?;
             let mut fragment = None;
-            device.CreatePixelShader(std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize()), None, Some(&mut fragment))?;
+            device.CreatePixelShader(
+                std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize()),
+                None,
+                Some(&mut fragment),
+            )?;
             let constants = Some(create_dynamic_cb(&device, 32)?);
             let mut sampler = None;
-            device.CreateSamplerState(&D3D11_SAMPLER_DESC { Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-                AddressU: D3D11_TEXTURE_ADDRESS_CLAMP, AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-                AddressW: D3D11_TEXTURE_ADDRESS_CLAMP, MaxLOD: f32::MAX, ..Default::default() }, Some(&mut sampler))?;
-            Ok(Self { context, context1, queue, deferred: deferred.unwrap(), device, target: [target_view],
-                vertex: vertex.unwrap(), fragment: fragment.unwrap(), constants: [constants], sampler: [sampler],
-                size: (desc.Width, desc.Height), views: Default::default(), owner: None, frame: None,
-                surface: None, surface_fragment: None, direct: None, back_buffer: BackBuffer::default(), bound: None,
-                surface_cache: SurfaceCache::default(), surface_generation: super::pipeline::decoder_generation(),
-                surface_bridge_id: None, #[cfg(test)] surface_queries: 0,
-                mask: Default::default(), mask_view: None })
+            device.CreateSamplerState(
+                &D3D11_SAMPLER_DESC {
+                    Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+                    AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+                    MaxLOD: f32::MAX,
+                    ..Default::default()
+                },
+                Some(&mut sampler),
+            )?;
+            Ok(Self {
+                context,
+                context1,
+                queue,
+                deferred: deferred.unwrap(),
+                device,
+                target: [target_view],
+                vertex: vertex.unwrap(),
+                fragment: fragment.unwrap(),
+                constants: [constants],
+                sampler: [sampler],
+                size: (desc.Width, desc.Height),
+                views: Default::default(),
+                owner: None,
+                frame: None,
+                surface: None,
+                surface_fragment: None,
+                direct: None,
+                back_buffer: BackBuffer::default(),
+                bound: None,
+                surface_cache: SurfaceCache::default(),
+                surface_generation: super::pipeline::decoder_generation(),
+                surface_source: SurfaceSource::None,
+                decode_watchdog: FenceWatchdog::default(),
+                #[cfg(test)]
+                surface_queries: 0,
+                mask: Default::default(),
+                mask_view: None,
+            })
         }
     }
 
@@ -158,11 +231,20 @@ impl PlanesPass {
         let source = include_bytes!("../pyrowave.hlsl");
         // SAFETY: Plain compiler calls on static source.
         unsafe {
-            compile(source, s!("vertex"), s!("vs_5_0")).map_err(|e| format!("the PyroWave plane shader does not compile: {e}"))?;
-            compile(source, s!("planes"), s!("ps_5_0")).map_err(|e| format!("the PyroWave plane shader does not compile: {e}"))?;
-            compile(&surface_source(), s!("surface444"), s!("ps_5_0")).map_err(|e| format!("the 4:4:4 picture shader does not compile: {e}"))?;
-            for entry in [s!("planesDirect"), s!("surfaceDirect"), s!("surfaceArrayDirect"), s!("surfaceArray444")] {
-                compile(&direct_source(), entry, s!("ps_5_0")).map_err(|e| format!("the direct plane shader does not compile: {e}"))?;
+            compile(source, s!("vertex"), s!("vs_5_0"))
+                .map_err(|e| format!("the PyroWave plane shader does not compile: {e}"))?;
+            compile(source, s!("planes"), s!("ps_5_0"))
+                .map_err(|e| format!("the PyroWave plane shader does not compile: {e}"))?;
+            compile(&surface_source(), s!("surface444"), s!("ps_5_0"))
+                .map_err(|e| format!("the 4:4:4 picture shader does not compile: {e}"))?;
+            for entry in [
+                s!("planesDirect"),
+                s!("surfaceDirect"),
+                s!("surfaceArrayDirect"),
+                s!("surfaceArray444"),
+            ] {
+                compile(&direct_source(), entry, s!("ps_5_0"))
+                    .map_err(|e| format!("the direct plane shader does not compile: {e}"))?;
             }
         }
         Ok(())
@@ -175,19 +257,43 @@ impl PlanesPass {
             let pixel = |entry: PCSTR| -> Result<ID3D11PixelShader, String> {
                 // SAFETY: A compiler call on static source and a shader made on the pass's device.
                 unsafe {
-                    let code = compile(&source, entry, s!("ps_5_0")).map_err(|e| format!("the direct plane shader does not compile: {e}"))?;
+                    let code = compile(&source, entry, s!("ps_5_0"))
+                        .map_err(|e| format!("the direct plane shader does not compile: {e}"))?;
                     let mut shader = None;
-                    self.device.CreatePixelShader(std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize()), None, Some(&mut shader))
+                    self.device
+                        .CreatePixelShader(
+                            std::slice::from_raw_parts(
+                                code.GetBufferPointer().cast(),
+                                code.GetBufferSize(),
+                            ),
+                            None,
+                            Some(&mut shader),
+                        )
                         .map_err(|e| format!("the direct plane shader cannot be made: {e}"))?;
                     shader.ok_or_else(|| "no direct plane shader".to_string())
                 }
             };
-            let (planes, surface, surface_array, surface_array_target) =
-                (pixel(s!("planesDirect"))?, pixel(s!("surfaceDirect"))?, pixel(s!("surfaceArrayDirect"))?, pixel(s!("surfaceArray444"))?);
+            let (planes, surface, surface_array, surface_array_target) = (
+                pixel(s!("planesDirect"))?,
+                pixel(s!("surfaceDirect"))?,
+                pixel(s!("surfaceArrayDirect"))?,
+                pixel(s!("surfaceArray444"))?,
+            );
             // SAFETY: A dynamic constant buffer on the pass's device.
-            let constants = unsafe { create_dynamic_cb(&self.device, std::mem::size_of::<super::direct_planes::Constants>() as u32) }
-                .map_err(|e| format!("the direct plane constants cannot be made: {e}"))?;
-            self.direct = Some(DirectShaders { planes, surface, surface_array, surface_array_target, constants });
+            let constants = unsafe {
+                create_dynamic_cb(
+                    &self.device,
+                    std::mem::size_of::<super::direct_planes::Constants>() as u32,
+                )
+            }
+            .map_err(|e| format!("the direct plane constants cannot be made: {e}"))?;
+            self.direct = Some(DirectShaders {
+                planes,
+                surface,
+                surface_array,
+                surface_array_target,
+                constants,
+            });
         }
         Ok(self.direct.as_ref().expect("made above"))
     }
@@ -199,14 +305,14 @@ impl PlanesPass {
         self.bound = None;
         self.surface_cache.clear();
         self.surface_generation = super::pipeline::decoder_generation();
-        self.surface_bridge_id = None;
+        self.surface_source = SurfaceSource::None;
     }
 
-    fn sync_surface_generation(&mut self, bridge_id: Option<u64>) {
+    fn sync_surface_source(&mut self, source: SurfaceSource) {
         let gen_now = super::pipeline::decoder_generation();
-        if self.surface_generation != gen_now || self.surface_bridge_id != bridge_id {
+        if self.surface_generation != gen_now || self.surface_source != source {
             self.surface_generation = gen_now;
-            self.surface_bridge_id = bridge_id;
+            self.surface_source = source;
             self.surface_cache.clear();
         }
     }
@@ -221,7 +327,11 @@ impl PlanesPass {
     ///
     /// # Safety
     /// `swap_chain` is the live swap chain of the renderer this pass's device belongs to.
-    pub unsafe fn back_buffer(&mut self, swap_chain: *mut c_void, size: (i32, i32)) -> Result<ID3D11RenderTargetView, String> {
+    pub unsafe fn back_buffer(
+        &mut self,
+        swap_chain: *mut c_void,
+        size: (i32, i32),
+    ) -> Result<ID3D11RenderTargetView, String> {
         // SAFETY: caller guarantees `swap_chain` is the live swap chain of the renderer.
         unsafe { self.back_buffer.view(swap_chain, size) }
     }
@@ -229,21 +339,61 @@ impl PlanesPass {
     /// Draws a 4:4:4 D3D11VA picture (`media::FRAME_D3D11_444`: AYUV, Y410 or Y416) into the
     /// target, converted as a planar picture is: its slice is copied under FFmpeg's device lock
     /// into a texture of the pass, which the surface entry reads.
-    pub fn draw_surface(&mut self, frame: &media::Frame, info: &media::FrameInfo, parameters: &[u32; 8]) -> Result<(), String> {
-        self.sync_surface_generation(frame.d3d11_bridge_id());
+    pub fn draw_surface(
+        &mut self,
+        frame: &media::Frame,
+        info: &media::FrameInfo,
+        parameters: &[u32; 8],
+    ) -> Result<(), String> {
+        let source_id = frame
+            .d3d11_bridge_id()
+            .map_or(SurfaceSource::None, SurfaceSource::Bridge);
+        self.sync_surface_source(source_id);
         frame.wait_d3d11_ready()?;
-        let surface = frame.d3d11_surface().ok_or("the picture is not a Direct3D 11 decoder surface")?;
+        let surface = frame
+            .d3d11_surface()
+            .ok_or("the picture is not a Direct3D 11 decoder surface")?;
         let raw = surface.texture;
         // SAFETY: The live frame's texture array, borrowed while the frame is.
-        let source = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }.ok_or("the picture has no texture")?;
+        let source = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }
+            .ok_or("the picture has no texture")?;
         let (width, height) = (info.width.max(0) as u32, info.height.max(0) as u32);
-        self.draw_texture(source, surface.slice, (width, height), parameters, &mut |copy: &mut dyn FnMut()| frame.with_decoder_lock(copy))
+        self.draw_texture(
+            source,
+            surface.slice,
+            (width, height),
+            parameters,
+            &mut |copy: &mut dyn FnMut()| frame.with_decoder_lock(copy),
+        )
+    }
+
+    /// `draw_surface` for an already-opened texture (the native D3D12VA rung's leased
+    /// AYUV/Y410 resource, opened on this pass's device by the presenter): the same
+    /// copy-and-surface-entry draw, with the caller's lock (a no-op submit for a lease
+    /// ordered by its own fence handshake). Clears `surface_cache` on session change.
+    pub(crate) fn draw_opened_surface(
+        &mut self,
+        session_id: u64,
+        source: &ID3D11Texture2D,
+        slice: u32,
+        size: (u32, u32),
+        parameters: &[u32; 8],
+        lock: &mut dyn FnMut(&mut dyn FnMut()),
+    ) -> Result<(), String> {
+        self.sync_surface_source(SurfaceSource::D3d12Session(session_id));
+        self.draw_texture(source, slice, size, parameters, lock)
     }
 
     /// `draw_surface` for slice `slice` of `source`, whose `size` top-left pixels are the picture.
     /// `lock` runs the copy under the lock of the device's other user (FFmpeg's decoder).
-    fn draw_texture(&mut self, source: &ID3D11Texture2D, slice: u32, size: (u32, u32), parameters: &[u32; 8],
-        lock: &mut dyn FnMut(&mut dyn FnMut())) -> Result<(), String> {
+    fn draw_texture(
+        &mut self,
+        source: &ID3D11Texture2D,
+        slice: u32,
+        size: (u32, u32),
+        parameters: &[u32; 8],
+        lock: &mut dyn FnMut(&mut dyn FnMut()),
+    ) -> Result<(), String> {
         let parameters = self.copy_texture(source, slice, size, parameters, lock)?;
         self.draw_copied_surface(&parameters)
     }
@@ -251,33 +401,83 @@ impl PlanesPass {
     /// Draws the surface `copy_texture` copied last into the target.
     fn draw_copied_surface(&mut self, parameters: &[u32; 8]) -> Result<(), String> {
         let fragment = self.surface_fragment()?;
-        let view = self.surface.as_ref().ok_or("no 4:4:4 picture was copied")?.view.clone();
-        self.record_pass(&fragment, 4, &view, parameters).map_err(|e| format!("cannot record the 4:4:4 picture pass: {e}"))
+        let view = self
+            .surface
+            .as_ref()
+            .ok_or("no 4:4:4 picture was copied")?
+            .view
+            .clone();
+        self.record_pass(&fragment, 4, &view, parameters)
+            .map_err(|e| format!("cannot record the 4:4:4 picture pass: {e}"))
     }
 
     /// Checks slice `slice` of `source` (its `size` top-left pixels are the picture) against what
     /// the pass reads and copies it into the pass's texture; the constants for its entries.
-    fn copy_texture(&mut self, source: &ID3D11Texture2D, slice: u32, size: (u32, u32), parameters: &[u32; 8],
-        lock: &mut dyn FnMut(&mut dyn FnMut())) -> Result<[u32; 8], String> {
+    fn copy_texture(
+        &mut self,
+        source: &ID3D11Texture2D,
+        slice: u32,
+        size: (u32, u32),
+        parameters: &[u32; 8],
+        lock: &mut dyn FnMut(&mut dyn FnMut()),
+    ) -> Result<[u32; 8], String> {
         let (desc, parameters) = self.check_surface(source, slice, size, parameters)?;
         let (view_format, _) = surface_view(desc.Format).expect("a format check_surface accepted");
-        if self.surface.as_ref().is_none_or(|copy| copy.format != desc.Format || copy.size != size) {
+        if self
+            .surface
+            .as_ref()
+            .is_none_or(|copy| copy.format != desc.Format || copy.size != size)
+        {
             self.surface = None;
             // SAFETY: A texture and view on the pass's own device.
-            self.surface = Some(unsafe { SurfaceCopy::new(&self.device, desc.Format, view_format, size) }
-                .map_err(|e| format!("cannot make the {}x{} copy of the decoder's 4:4:4 pictures: {e}", size.0, size.1))?);
+            self.surface = Some(
+                unsafe { SurfaceCopy::new(&self.device, desc.Format, view_format, size) }.map_err(
+                    |e| {
+                        format!(
+                            "cannot make the {}x{} copy of the decoder's 4:4:4 pictures: {e}",
+                            size.0, size.1
+                        )
+                    },
+                )?,
+            );
         }
         let copy = self.surface.as_ref().unwrap();
-        let region = D3D11_BOX { left: 0, top: 0, front: 0, right: size.0, bottom: size.1, back: 1 };
+        let region = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: size.0,
+            bottom: size.1,
+            back: 1,
+        };
         // Subresource `slice` is the picture: the decoder's textures have one mip level.
         let subresource = slice * desc.MipLevels.max(1);
         // SAFETY: Both textures are live on this device, the region covers `copy.texture`, and the
         // immediate context is used under the lock FFmpeg holds while it decodes.
         lock(&mut || unsafe {
             if let Some(c1) = &self.context1 {
-                c1.CopySubresourceRegion1(&copy.texture, 0, 0, 0, 0, source, subresource, Some(&region), D3D11_COPY_DISCARD.0 as u32);
+                c1.CopySubresourceRegion1(
+                    &copy.texture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    source,
+                    subresource,
+                    Some(&region),
+                    D3D11_COPY_DISCARD.0 as u32,
+                );
             } else {
-                self.context.CopySubresourceRegion(&copy.texture, 0, 0, 0, 0, source, subresource, Some(&region));
+                self.context.CopySubresourceRegion(
+                    &copy.texture,
+                    0,
+                    0,
+                    0,
+                    0,
+                    source,
+                    subresource,
+                    Some(&region),
+                );
             }
         });
         Ok(parameters)
@@ -286,7 +486,13 @@ impl PlanesPass {
     /// What `draw_texture` checks before it reads slice `slice` of `source`: a format this pass
     /// reads, a picture that fits, the pass's own device. The texture's description and the
     /// constants of the surface entries.
-    fn check_surface(&mut self, source: &ID3D11Texture2D, slice: u32, size: (u32, u32), parameters: &[u32; 8]) -> Result<(D3D11_TEXTURE2D_DESC, [u32; 8]), String> {
+    fn check_surface(
+        &mut self,
+        source: &ID3D11Texture2D,
+        slice: u32,
+        size: (u32, u32),
+        parameters: &[u32; 8],
+    ) -> Result<(D3D11_TEXTURE2D_DESC, [u32; 8]), String> {
         let desc = self.surface_cache.desc(
             &self.device,
             source,
@@ -294,10 +500,21 @@ impl PlanesPass {
             &mut self.surface_queries,
         )?;
         let Some(parameters) = surface_parameters(*parameters, desc.Format) else {
-            return Err(format!("the decoder's pictures are DXGI format {}, not a 4:4:4 format this pass reads", desc.Format.0));
+            return Err(format!(
+                "the decoder's pictures are DXGI format {}, not a 4:4:4 format this pass reads",
+                desc.Format.0
+            ));
         };
-        if size.0 == 0 || size.1 == 0 || size.0 > desc.Width || size.1 > desc.Height || slice >= desc.ArraySize {
-            return Err(format!("a {}x{} picture in slice {slice} does not fit the decoder's {}x{}x{} textures", size.0, size.1, desc.Width, desc.Height, desc.ArraySize));
+        if size.0 == 0
+            || size.1 == 0
+            || size.0 > desc.Width
+            || size.1 > desc.Height
+            || slice >= desc.ArraySize
+        {
+            return Err(format!(
+                "a {}x{} picture in slice {slice} does not fit the decoder's {}x{}x{} textures",
+                size.0, size.1, desc.Width, desc.Height, desc.ArraySize
+            ));
         }
         Ok((desc, parameters))
     }
@@ -306,45 +523,88 @@ impl PlanesPass {
     /// `draw_bound_surface`. A readable decoder texture is read in place (the caller holds the
     /// frame and draws under its lock): true. Otherwise, or when no view of it can be made, its
     /// slice is copied now into the pass's texture (under the decoder's lock): false.
-    pub fn bind_surface(&mut self, frame: &media::Frame, info: &media::FrameInfo, parameters: &[u32; 8], in_place: bool) -> Result<bool, String> {
-        self.sync_surface_generation(frame.d3d11_bridge_id());
+    pub fn bind_surface(
+        &mut self,
+        frame: &media::Frame,
+        info: &media::FrameInfo,
+        parameters: &[u32; 8],
+        in_place: bool,
+    ) -> Result<bool, String> {
+        let source_id = frame
+            .d3d11_bridge_id()
+            .map_or(SurfaceSource::None, SurfaceSource::Bridge);
+        self.sync_surface_source(source_id);
         frame.wait_d3d11_ready()?;
-        let surface = frame.d3d11_surface().ok_or("the picture is not a Direct3D 11 decoder surface")?;
+        let surface = frame
+            .d3d11_surface()
+            .ok_or("the picture is not a Direct3D 11 decoder surface")?;
         let raw = surface.texture;
         // SAFETY: The live frame's texture array, borrowed while the frame is.
-        let source = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }.ok_or("the picture has no texture")?;
+        let source = unsafe { ID3D11Texture2D::from_raw_borrowed(&raw) }
+            .ok_or("the picture has no texture")?;
         let size = (info.width.max(0) as u32, info.height.max(0) as u32);
         if in_place && surface.readable {
             let (desc, parameters) = self.check_surface(source, surface.slice, size, parameters)?;
-            match self.slice_view(source, raw as usize, surface.slice, desc.Format, &mut |op: &mut dyn FnMut()| frame.with_shared_device_lock(op)) {
+            match self.slice_view(
+                source,
+                raw as usize,
+                surface.slice,
+                desc.Format,
+                &mut |op: &mut dyn FnMut()| frame.with_shared_device_lock(op),
+            ) {
                 Ok(view) => {
-                    self.bound = Some(BoundSurface { view: Some(view), parameters });
+                    self.bound = Some(BoundSurface {
+                        view: Some(view),
+                        parameters,
+                    });
                     return Ok(true);
                 }
-                Err(error) => eprintln!("nightjar: the decoder's 4:4:4 pictures cannot be read in place ({error}); they are copied"),
+                Err(error) => eprintln!(
+                    "nightjar: the decoder's 4:4:4 pictures cannot be read in place ({error}); they are copied"
+                ),
             }
         }
-        let parameters = self.copy_texture(source, surface.slice, size, parameters, &mut |copy: &mut dyn FnMut()| frame.with_decoder_lock(copy))?;
-        self.bound = Some(BoundSurface { view: None, parameters });
+        let parameters = self.copy_texture(
+            source,
+            surface.slice,
+            size,
+            parameters,
+            &mut |copy: &mut dyn FnMut()| frame.with_decoder_lock(copy),
+        )?;
+        self.bound = Some(BoundSurface {
+            view: None,
+            parameters,
+        });
         Ok(false)
     }
 
     /// A view of slice `slice` of `source`, creating it under `lock` (FFmpeg's decoder lock).
-    fn slice_view(&mut self, source: &ID3D11Texture2D, key: usize, slice: u32, format: DXGI_FORMAT,
-        lock: &mut dyn FnMut(&mut dyn FnMut())) -> Result<ID3D11ShaderResourceView, String> {
-        self.surface_cache.slice_view(&self.device, source, key, slice, format, lock)
+    fn slice_view(
+        &mut self,
+        source: &ID3D11Texture2D,
+        key: usize,
+        slice: u32,
+        format: DXGI_FORMAT,
+        lock: &mut dyn FnMut(&mut dyn FnMut()),
+    ) -> Result<ID3D11ShaderResourceView, String> {
+        self.surface_cache
+            .slice_view(&self.device, source, key, slice, format, lock)
     }
 
     /// Draws the bound surface into the target (the RGBA64F texture), for what reads the texture.
     /// `lock` runs the submission under the decoder's lock for a surface read in place.
-    pub fn draw_bound_surface(&mut self, lock: &mut dyn FnMut(&mut dyn FnMut())) -> Result<(), String> {
+    pub fn draw_bound_surface(
+        &mut self,
+        lock: &mut dyn FnMut(&mut dyn FnMut()),
+    ) -> Result<(), String> {
         let bound = self.bound.as_ref().ok_or("no 4:4:4 picture is bound")?;
         let (view, parameters) = (bound.view.clone(), bound.parameters);
         match view {
             None => self.draw_copied_surface(&parameters),
             Some(view) => {
                 let fragment = self.direct_shaders()?.surface_array_target.clone();
-                self.record_pass_locked(&fragment, 5, &[Some(view)], &parameters, lock).map_err(|e| format!("cannot record the 4:4:4 picture pass: {e}"))
+                self.record_pass_locked(&fragment, 5, &[Some(view)], &parameters, lock)
+                    .map_err(|e| format!("cannot record the 4:4:4 picture pass: {e}"))
             }
         }
     }
@@ -356,9 +616,18 @@ impl PlanesPass {
         }
         // SAFETY: A compiler call on static source and a shader made on the pass's device.
         let fragment = unsafe {
-            let code = compile(&surface_source(), s!("surface444"), s!("ps_5_0")).map_err(|e| format!("the 4:4:4 picture shader does not compile: {e}"))?;
+            let code = compile(&surface_source(), s!("surface444"), s!("ps_5_0"))
+                .map_err(|e| format!("the 4:4:4 picture shader does not compile: {e}"))?;
             let mut fragment = None;
-            self.device.CreatePixelShader(std::slice::from_raw_parts(code.GetBufferPointer().cast(), code.GetBufferSize()), None, Some(&mut fragment))
+            self.device
+                .CreatePixelShader(
+                    std::slice::from_raw_parts(
+                        code.GetBufferPointer().cast(),
+                        code.GetBufferSize(),
+                    ),
+                    None,
+                    Some(&mut fragment),
+                )
                 .map_err(|e| format!("the 4:4:4 picture shader cannot be made: {e}"))?;
             fragment.unwrap()
         };
@@ -369,19 +638,33 @@ impl PlanesPass {
     /// Points the pass at the plane sets of `planes`, letting go of the views and the references
     /// to the previous decoder's sets (a new setup makes a new decoder with new textures).
     pub fn retarget(&mut self, planes: &std::sync::Arc<Planes>) {
-        if !self.owner.as_ref().is_some_and(|owner| std::sync::Arc::ptr_eq(owner, planes)) {
+        if !self
+            .owner
+            .as_ref()
+            .is_some_and(|owner| std::sync::Arc::ptr_eq(owner, planes))
+        {
             self.views.clear();
+            self.decode_watchdog.clear();
             self.owner = Some(planes.clone());
         }
     }
 
-    fn views(&mut self, planes: &std::sync::Arc<Planes>, set: usize) -> windows::core::Result<[Option<ID3D11ShaderResourceView>; 3]> {
+    fn views(
+        &mut self,
+        planes: &std::sync::Arc<Planes>,
+        set: usize,
+    ) -> windows::core::Result<[Option<ID3D11ShaderResourceView>; 3]> {
         self.retarget(planes);
-        if let Some(views) = self.views.get(&set) { return Ok(views.clone()); }
+        if let Some(views) = self.views.get(&set) {
+            return Ok(views.clone());
+        }
         let mut views = [None, None, None];
         for (view, texture) in views.iter_mut().zip(planes.textures(set)) {
             // SAFETY: A default view of a live texture that has the shader resource bind flag.
-            unsafe { self.device.CreateShaderResourceView(texture, None, Some(view))? };
+            unsafe {
+                self.device
+                    .CreateShaderResourceView(texture, None, Some(view))?
+            };
         }
         self.views.insert(set, views.clone());
         Ok(views)
@@ -391,7 +674,13 @@ impl PlanesPass {
     /// the reuse fence behind the draw and hands the plane set back. `deadline` bounds the wait
     /// for the decode fence before the (unbounded) GPU `Wait` is queued; an error is the loud
     /// failure, and the stream ends with it.
-    pub fn draw(&mut self, lease: &Lease, fence_value: u64, parameters: &[u32; 8], deadline: std::time::Duration) -> Result<(), String> {
+    pub fn draw(
+        &mut self,
+        lease: &Lease,
+        fence_value: u64,
+        parameters: &[u32; 8],
+        deadline: std::time::Duration,
+    ) -> Result<(), String> {
         let value = lease.planes().next_reuse_value();
         let planes = lease.planes().clone();
         self.record(&planes, lease.set(), fence_value, parameters, deadline)?;
@@ -403,55 +692,104 @@ impl PlanesPass {
     fn signal(&self, planes: &Planes, value: u64) -> Result<(), String> {
         // SAFETY: The immediate context belongs to this (the presenting) thread.
         unsafe {
-            self.queue.Signal(planes.reuse_fence(), value).map_err(|e| format!("cannot release the PyroWave planes: {e}"))?;
+            self.queue
+                .Signal(planes.reuse_fence(), value)
+                .map_err(|e| format!("cannot release the PyroWave planes: {e}"))?;
             self.context.Flush();
         }
         Ok(())
     }
 
-    fn record(&mut self, planes: &std::sync::Arc<Planes>, set: usize, fence_value: u64, parameters: &[u32; 8], deadline: std::time::Duration) -> Result<(), String> {
+    fn record(
+        &mut self,
+        planes: &std::sync::Arc<Planes>,
+        set: usize,
+        fence_value: u64,
+        parameters: &[u32; 8],
+        deadline: std::time::Duration,
+    ) -> Result<(), String> {
         self.retarget(planes);
-        fence_ready_within(planes.decode_fence(), fence_value, deadline)?;
-        let views = self.views(planes, set).map_err(|e| format!("cannot read the PyroWave planes: {e}"))?;
-        // SAFETY: The immediate context belongs to this (the presenting) thread; `fence_ready_within`
-        // bounded the wait above so an un-signalled fence fails loudly instead of causing a D3D11 TDR.
+        self.decode_watchdog.check_fence(
+            planes.decode_fence(),
+            fence_value,
+            deadline,
+            "the PyroWave decode",
+        )?;
+        let views = self
+            .views(planes, set)
+            .map_err(|e| format!("cannot read the PyroWave planes: {e}"))?;
+        // SAFETY: The immediate context belongs to this (the presenting) thread; `decode_watchdog`
+        // checked liveness without CPU-stalling, and the GPU queue waits on `decode_fence`.
         unsafe {
-            self.queue.Wait(planes.decode_fence(), fence_value).map_err(|e| format!("cannot order the picture after the PyroWave decode: {e}"))?;
+            self.queue
+                .Wait(planes.decode_fence(), fence_value)
+                .map_err(|e| format!("cannot order the picture after the PyroWave decode: {e}"))?;
         }
-        self.record_views(&views, parameters).map_err(|e| format!("cannot record the PyroWave plane pass: {e}"))
+        self.record_views(&views, parameters)
+            .map_err(|e| format!("cannot record the PyroWave plane pass: {e}"))
     }
 
     /// Draws a software-decoded planar picture (FFmpeg's yuv444p, yuv420p10 or yuv444p10) into
     /// the target: its planes go into textures of the pass and are converted like the decoder's.
-    pub fn draw_frame(&mut self, info: &media::FrameInfo, parameters: &[u32; 8]) -> Result<(), String> {
+    pub fn draw_frame(
+        &mut self,
+        info: &media::FrameInfo,
+        parameters: &[u32; 8],
+    ) -> Result<(), String> {
         self.make_frame(info)?;
         let frame = self.frame.as_ref().unwrap();
         for (plane, texture) in frame.textures.iter().enumerate() {
             // SAFETY: The plane pointer and pitch come from the live AVFrame, whose plane holds
             // the texture's rows; immediate-context `UpdateSubresource` avoids deferred command-list
             // double-copying and touches no pipeline state.
-            unsafe { self.context.UpdateSubresource(texture, 0, None, info.data[plane].cast_const().cast(), info.linesize[plane] as u32, 0) };
+            unsafe {
+                self.context.UpdateSubresource(
+                    texture,
+                    0,
+                    None,
+                    info.data[plane].cast_const().cast(),
+                    info.linesize[plane] as u32,
+                    0,
+                )
+            };
         }
         let views = frame.views.clone();
-        self.record_views(&views, parameters).map_err(|e| format!("cannot record the picture's plane pass: {e}"))
+        self.record_views(&views, parameters)
+            .map_err(|e| format!("cannot record the picture's plane pass: {e}"))
     }
 
     /// Records and runs the plane pass over `views` (bound at t1 to t3), after anything already
     /// recorded in the deferred context.
-    fn record_views(&self, views: &[Option<ID3D11ShaderResourceView>; 3], parameters: &[u32; 8]) -> windows::core::Result<()> {
+    fn record_views(
+        &self,
+        views: &[Option<ID3D11ShaderResourceView>; 3],
+        parameters: &[u32; 8],
+    ) -> windows::core::Result<()> {
         self.record_pass(&self.fragment, 1, views, parameters)
     }
 
     /// Records and runs `fragment` over `views` (bound from t`slot` on): the plane entry, or the
     /// surface entry over one 4:4:4 picture (t4).
-    fn record_pass(&self, fragment: &ID3D11PixelShader, slot: u32, views: &[Option<ID3D11ShaderResourceView>], parameters: &[u32; 8]) -> windows::core::Result<()> {
+    fn record_pass(
+        &self,
+        fragment: &ID3D11PixelShader,
+        slot: u32,
+        views: &[Option<ID3D11ShaderResourceView>],
+        parameters: &[u32; 8],
+    ) -> windows::core::Result<()> {
         self.record_pass_locked(fragment, slot, views, parameters, &mut |submit| submit())
     }
 
     /// `record_pass`, the submission run by `lock` (under the decoder's lock for a decoder
     /// texture read in place).
-    fn record_pass_locked(&self, fragment: &ID3D11PixelShader, slot: u32, views: &[Option<ID3D11ShaderResourceView>], parameters: &[u32; 8],
-        lock: &mut dyn FnMut(&mut dyn FnMut())) -> windows::core::Result<()> {
+    fn record_pass_locked(
+        &self,
+        fragment: &ID3D11PixelShader,
+        slot: u32,
+        views: &[Option<ID3D11ShaderResourceView>],
+        parameters: &[u32; 8],
+        lock: &mut dyn FnMut(&mut dyn FnMut()),
+    ) -> windows::core::Result<()> {
         // SAFETY: The immediate context belongs to this (the presenting) thread; the deferred
         // context records the draw so SDL's cached immediate-context state is restored.
         if self.size.0 == 0 || self.size.1 == 0 {
@@ -463,8 +801,13 @@ impl PlanesPass {
                 c.ClearState();
                 write_cb(c, self.constants[0].as_ref().unwrap(), parameters)?;
                 c.OMSetRenderTargets(Some(&self.target), None);
-                c.RSSetViewports(Some(&[D3D11_VIEWPORT { Width: self.size.0 as f32, Height: self.size.1 as f32,
-                    MinDepth: 0.0, MaxDepth: 1.0, ..Default::default() }]));
+                c.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                    Width: self.size.0 as f32,
+                    Height: self.size.1 as f32,
+                    MinDepth: 0.0,
+                    MaxDepth: 1.0,
+                    ..Default::default()
+                }]));
                 c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
                 c.VSSetShader(&self.vertex, None);
                 c.PSSetShader(fragment, None);
@@ -492,35 +835,93 @@ impl PlanesPass {
     /// picture and `constants` what SDL's draw of the texture would have applied. A plane set
     /// stays with its lease, which the caller holds and gives back with `give_back` after the
     /// last draw. `lock` runs the submission (under the decoder's lock for a surface read in place).
-    pub fn draw_direct(&mut self, target: &ID3D11RenderTargetView, viewport: [f32; 4], source: &DirectSource, parameters: &[u32; 8],
-        constants: &super::direct_planes::Constants, lock: &mut dyn FnMut(&mut dyn FnMut())) -> Result<(), String> {
-        if !viewport[2].is_finite() || !viewport[3].is_finite() || viewport[2] <= 0.0 || viewport[3] <= 0.0 {
+    pub fn draw_direct(
+        &mut self,
+        target: &ID3D11RenderTargetView,
+        viewport: [f32; 4],
+        source: &DirectSource,
+        parameters: &[u32; 8],
+        constants: &super::direct_planes::Constants,
+        lock: &mut dyn FnMut(&mut dyn FnMut()),
+    ) -> Result<(), String> {
+        if !viewport[2].is_finite()
+            || !viewport[3].is_finite()
+            || viewport[2] <= 0.0
+            || viewport[3] <= 0.0
+        {
             return Ok(());
         }
         let (planes_entry, surface_entry, array_entry, buffer) = {
             let shaders = self.direct_shaders()?;
-            (shaders.planes.clone(), shaders.surface.clone(), shaders.surface_array.clone(), shaders.constants.clone())
+            (
+                shaders.planes.clone(),
+                shaders.surface.clone(),
+                shaders.surface_array.clone(),
+                shaders.constants.clone(),
+            )
         };
-        let (fragment, slot, views, count, parameters): (ID3D11PixelShader, u32, [Option<ID3D11ShaderResourceView>; 3], usize, [u32; 8]) = match source {
-            DirectSource::Lease { lease, fence_value, deadline } => {
+        let (fragment, slot, views, count, parameters): (
+            ID3D11PixelShader,
+            u32,
+            [Option<ID3D11ShaderResourceView>; 3],
+            usize,
+            [u32; 8],
+        ) = match source {
+            DirectSource::Lease {
+                lease,
+                fence_value,
+                deadline,
+            } => {
                 let planes = lease.planes().clone();
                 self.retarget(&planes);
-                fence_ready_within(planes.decode_fence(), *fence_value, *deadline)?;
-                let views = self.views(&planes, lease.set()).map_err(|e| format!("cannot read the PyroWave planes: {e}"))?;
-                // SAFETY: The immediate context belongs to this (the presenting) thread; `fence_ready_within`
-                // bounded the wait above so an un-signalled fence fails loudly instead of causing a D3D11 TDR.
-                unsafe { self.queue.Wait(planes.decode_fence(), *fence_value) }.map_err(|e| format!("cannot order the picture after the PyroWave decode: {e}"))?;
+                self.decode_watchdog.check_fence(
+                    planes.decode_fence(),
+                    *fence_value,
+                    *deadline,
+                    "the PyroWave decode",
+                )?;
+                let views = self
+                    .views(&planes, lease.set())
+                    .map_err(|e| format!("cannot read the PyroWave planes: {e}"))?;
+                // SAFETY: The immediate context belongs to this (the presenting) thread; `decode_watchdog`
+                // checked liveness without CPU-stalling, and the GPU queue waits on `decode_fence`.
+                unsafe { self.queue.Wait(planes.decode_fence(), *fence_value) }.map_err(|e| {
+                    format!("cannot order the picture after the PyroWave decode: {e}")
+                })?;
                 (planes_entry, 1, views, 3, *parameters)
             }
             DirectSource::Frame => {
-                let frame = self.frame.as_ref().ok_or("no planar picture was uploaded")?;
+                let frame = self
+                    .frame
+                    .as_ref()
+                    .ok_or("no planar picture was uploaded")?;
                 (planes_entry, 1, frame.views.clone(), 3, *parameters)
             }
             DirectSource::Surface => {
                 let bound = self.bound.as_ref().ok_or("no 4:4:4 picture is bound")?;
                 match &bound.view {
-                    Some(view) => (array_entry, 5, [Some(view.clone()), None, None], 1, bound.parameters),
-                    None => (surface_entry, 4, [self.surface.as_ref().ok_or("no 4:4:4 picture was copied")?.view[0].clone(), None, None], 1, bound.parameters),
+                    Some(view) => (
+                        array_entry,
+                        5,
+                        [Some(view.clone()), None, None],
+                        1,
+                        bound.parameters,
+                    ),
+                    None => (
+                        surface_entry,
+                        4,
+                        [
+                            self.surface
+                                .as_ref()
+                                .ok_or("no 4:4:4 picture was copied")?
+                                .view[0]
+                                .clone(),
+                            None,
+                            None,
+                        ],
+                        1,
+                        bound.parameters,
+                    ),
                 }
             }
         };
@@ -529,10 +930,19 @@ impl PlanesPass {
         unsafe {
             let c = &self.deferred;
             c.ClearState();
-            write_cb(c, self.constants[0].as_ref().unwrap(), &parameters).map_err(|e| format!("cannot write plane constants: {e}"))?;
-            write_cb(c, &buffer, constants).map_err(|e| format!("cannot write direct plane constants: {e}"))?;
+            write_cb(c, self.constants[0].as_ref().unwrap(), &parameters)
+                .map_err(|e| format!("cannot write plane constants: {e}"))?;
+            write_cb(c, &buffer, constants)
+                .map_err(|e| format!("cannot write direct plane constants: {e}"))?;
             c.OMSetRenderTargets(Some(&[Some(target.clone())]), None);
-            c.RSSetViewports(Some(&[D3D11_VIEWPORT { TopLeftX: viewport[0], TopLeftY: viewport[1], Width: viewport[2], Height: viewport[3], MinDepth: 0.0, MaxDepth: 1.0 }]));
+            c.RSSetViewports(Some(&[D3D11_VIEWPORT {
+                TopLeftX: viewport[0],
+                TopLeftY: viewport[1],
+                Width: viewport[2],
+                Height: viewport[3],
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]));
             c.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             c.VSSetShader(&self.vertex, None);
             c.PSSetShader(&fragment, None);
@@ -557,7 +967,13 @@ impl PlanesPass {
 
     /// Draws a plane set a presenter holds into the target texture, as `draw` does but leaving
     /// the set with its lease (`give_back`).
-    pub fn draw_held(&mut self, lease: &Lease, fence_value: u64, parameters: &[u32; 8], deadline: std::time::Duration) -> Result<(), String> {
+    pub fn draw_held(
+        &mut self,
+        lease: &Lease,
+        fence_value: u64,
+        parameters: &[u32; 8],
+        deadline: std::time::Duration,
+    ) -> Result<(), String> {
         let planes = lease.planes().clone();
         self.record(&planes, lease.set(), fence_value, parameters, deadline)
     }
@@ -578,28 +994,57 @@ impl PlanesPass {
             // SAFETY: The plane pointer and pitch come from the live AVFrame, whose plane holds
             // the texture's rows; immediate-context `UpdateSubresource` avoids deferred command-list
             // double-copying and touches no pipeline state.
-            unsafe { self.context.UpdateSubresource(texture, 0, None, info.data[plane].cast_const().cast(), info.linesize[plane] as u32, 0) };
+            unsafe {
+                self.context.UpdateSubresource(
+                    texture,
+                    0,
+                    None,
+                    info.data[plane].cast_const().cast(),
+                    info.linesize[plane] as u32,
+                    0,
+                )
+            };
         }
         Ok(())
     }
 
     /// Draws the planes `upload_frame` put in last into the target texture.
     pub fn draw_uploaded_frame(&mut self, parameters: &[u32; 8]) -> Result<(), String> {
-        let views = self.frame.as_ref().ok_or("no planar picture was uploaded")?.views.clone();
-        self.record_views(&views, parameters).map_err(|e| format!("cannot record the picture's plane pass: {e}"))
+        let views = self
+            .frame
+            .as_ref()
+            .ok_or("no planar picture was uploaded")?
+            .views
+            .clone();
+        self.record_views(&views, parameters)
+            .map_err(|e| format!("cannot record the picture's plane pass: {e}"))
     }
 
     /// The textures for pictures of `info`'s shape, after checking that its planes are there.
     fn make_frame(&mut self, info: &media::FrameInfo) -> Result<(), String> {
-        let layout = media::PlanarLayout::of(info).ok_or_else(|| format!("frame kind {} has no planes to draw", info.kind))?;
+        let layout = media::PlanarLayout::of(info)
+            .ok_or_else(|| format!("frame kind {} has no planes to draw", info.kind))?;
         // Checked before anything is recorded, so a refused picture leaves no upload behind.
-        if let Some(plane) = (0..3).find(|&plane| info.data[plane].is_null() || info.linesize[plane] <= 0) {
+        if let Some(plane) =
+            (0..3).find(|&plane| info.data[plane].is_null() || info.linesize[plane] <= 0)
+        {
             return Err(format!("plane {plane} of the picture is missing"));
         }
-        if self.frame.as_ref().is_none_or(|frame| frame.layout != layout) {
+        if self
+            .frame
+            .as_ref()
+            .is_none_or(|frame| frame.layout != layout)
+        {
             self.frame = None;
             // SAFETY: Textures and views on the pass's own device.
-            self.frame = Some(unsafe { FramePlanes::new(&self.device, layout) }.map_err(|e| format!("cannot make the {}x{} picture planes: {e}", layout.width, layout.height))?);
+            self.frame = Some(
+                unsafe { FramePlanes::new(&self.device, layout) }.map_err(|e| {
+                    format!(
+                        "cannot make the {}x{} picture planes: {e}",
+                        layout.width, layout.height
+                    )
+                })?,
+            );
         }
         Ok(())
     }
@@ -610,7 +1055,11 @@ impl PlanesPass {
 ///
 /// # Safety
 /// `entry` and `profile` must be valid NUL-terminated `PCSTR` strings.
-pub(crate) unsafe fn compile(source: &[u8], entry: PCSTR, profile: PCSTR) -> windows::core::Result<ID3DBlob> {
+pub(crate) unsafe fn compile(
+    source: &[u8],
+    entry: PCSTR,
+    profile: PCSTR,
+) -> windows::core::Result<ID3DBlob> {
     let source = super::frame_warp::hlsl(source);
     let mut code = None;
     let mut errors: Option<ID3DBlob> = None;
@@ -632,7 +1081,13 @@ pub(crate) unsafe fn compile(source: &[u8], entry: PCSTR, profile: PCSTR) -> win
         if result.is_err()
             && let Some(errors) = errors
         {
-            eprintln!("nightjar shader: {}", String::from_utf8_lossy(std::slice::from_raw_parts(errors.GetBufferPointer().cast(), errors.GetBufferSize())));
+            eprintln!(
+                "nightjar shader: {}",
+                String::from_utf8_lossy(std::slice::from_raw_parts(
+                    errors.GetBufferPointer().cast(),
+                    errors.GetBufferSize()
+                ))
+            );
         }
         result?;
         Ok(code.unwrap())

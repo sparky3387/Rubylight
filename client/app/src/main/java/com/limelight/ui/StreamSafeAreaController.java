@@ -114,12 +114,18 @@ public final class StreamSafeAreaController implements DisplayManager.DisplayLis
         content.setOrientation(LinearLayout.VERTICAL);
         int pad = Math.round(24 * context.getResources().getDisplayMetrics().density);
         content.setPadding(pad, pad / 2, pad, 0);
-        SeekBar horizontal = slider(context, content, R.string.picture_position_horizontal, offset[0] + max, 2 * max);
-        SeekBar vertical = slider(context, content, R.string.picture_position_vertical, offset[1] + max, 2 * max);
+        TextView[] hValue = new TextView[1];
+        TextView[] vValue = new TextView[1];
+        SeekBar horizontal = slider(context, content, R.string.picture_position_horizontal, offset[0] + max, 2 * max, offset[0], hValue);
+        SeekBar vertical = slider(context, content, R.string.picture_position_vertical, offset[1] + max, 2 * max, offset[1], vValue);
         SeekBar.OnSeekBarChangeListener listener = new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar bar, int progress, boolean fromUser) {
+                int hx = horizontal.getProgress() - max;
+                int vy = vertical.getProgress() - max;
+                hValue[0].setText(formatOffsetPercent(hx));
+                vValue[0].setText(formatOffsetPercent(vy));
                 if (!fromUser) return;
-                PicturePosition.saveScreenOffset(prefs, display, rotation.getAsInt(), horizontal.getProgress() - max, vertical.getProgress() - max);
+                PicturePosition.saveScreenOffset(prefs, display, rotation.getAsInt(), hx, vy);
                 changed.run();
             }
             @Override public void onStartTrackingTouch(SeekBar bar) {}
@@ -136,15 +142,51 @@ public final class StreamSafeAreaController implements DisplayManager.DisplayLis
                 .setPositiveButton(android.R.string.ok, null).create();
     }
 
-    private static SeekBar slider(Context context, LinearLayout parent, int label, int progress, int max) {
+    private static String formatOffsetPercent(int permille) {
+        if (permille == 0) return "0%";
+        float pct = permille / 10f;
+        if (permille % 10 == 0) {
+            return String.format(java.util.Locale.getDefault(), "%+d%%", Math.round(pct));
+        }
+        return String.format(java.util.Locale.getDefault(), "%+.1f%%", pct);
+    }
+
+    private static SeekBar slider(Context context, LinearLayout parent, int label, int progress, int max,
+                                  int permille, TextView[] valueOut) {
+        float density = context.getResources().getDisplayMetrics().density;
+        int gap = Math.round(8 * density);
+        int touchMin = context.getResources().getDimensionPixelSize(R.dimen.nj_size_touch_min);
+        LinearLayout header = new LinearLayout(context);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams headerParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        if (parent.getChildCount() > 0) headerParams.topMargin = gap * 2;
         TextView title = new TextView(context);
         title.setText(label);
-        parent.addView(title);
+        title.setTextAppearance(context, R.style.TextAppearance_Nightjar_Label);
+        title.setTextColor(com.google.android.material.color.MaterialColors.getColor(
+                context, com.google.android.material.R.attr.colorOnSurface, 0));
+        header.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView readout = new TextView(context);
+        readout.setText(formatOffsetPercent(permille));
+        readout.setTextAppearance(context, R.style.TextAppearance_Nightjar_Supporting);
+        readout.setTextColor(com.google.android.material.color.MaterialColors.getColor(
+                context, com.google.android.material.R.attr.colorOnSurfaceVariant, 0));
+        LinearLayout.LayoutParams readoutParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        readoutParams.setMarginStart(gap);
+        header.addView(readout, readoutParams);
+        parent.addView(header, headerParams);
+        valueOut[0] = readout;
+
         SeekBar bar = new SeekBar(context);
         bar.setMax(max);
         bar.setProgress(progress);
+        bar.setMinimumHeight(touchMin);
         bar.setContentDescription(context.getString(label));
-        parent.addView(bar);
+        parent.addView(bar, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         return bar;
     }
 

@@ -27,14 +27,40 @@ serde_json = "1"
 sonora = "0.2"
 directories = "6"
 libloading = "0.8"
+memchr = "2"
 ash = { version = "0.38", default-features = false, features = ["std", "loaded"] }
+# Phase 1 native decode (native_decode/): pure-Rust parsers only; the crate's
+# backend features (vaapi/v4l2) stay off, its `codec` parsers are the only surface used.
+cros-codecs = "=0.0.6"
 
-[target.'cfg(not(target_os = "ios"))'.dependencies]
+# Software AV1 floor (media/sw_av1.rs): pure-Rust dav1d port behind the C ABI
+# FFmpeg's libdav1d uses. Pinned: 1.1.0 is the latest (and only 1.1.x) release;
+# its default features (asm, bitdepth_8, bitdepth_16) are kept, so 8- and
+# 10-bit decoding both work. The x86 asm kernels build with nasm.
+# rav1d 1.1.0 omits the src/arm/asm-offsets.h header used by its ARM64
+# assembly. Use its portable kernels at both bit depths on every ARM64 target.
+[target.'cfg(not(target_arch = "aarch64"))'.dependencies]
+rav1d = "=1.1.0"
+
+[target.'cfg(target_arch = "aarch64")'.dependencies]
+rav1d = { version = "=1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+
+# Software H.264 floor (media/sw_h264.rs): the openh264 crate's default `source`
+# feature compiles the bundled Cisco OpenH264 C++ from source (cc + nasm-rs when
+# nasm is on PATH, ~2x faster with it; never the `libloading` prebuilt binary).
+# Pinned: 0.9.10 is the current release. Its build script knows no `tvos` target, so
+# Apple TV leaves it out and keeps FFmpeg's H.264 decoder (media/sw_h264_tvos.rs).
+[target.'cfg(not(target_os = "tvos"))'.dependencies]
+openh264 = "=0.9.10"
+
+[target.'cfg(not(any(target_os = "ios", target_os = "tvos")))'.dependencies]
 rusb = { version = "0.9", features = ["vendored"] }
+# libusb's devices as USB/IP ones, and macOS's root helper for a device its drivers keep.
+nightjar-desktop-usb = { path = "../desktop-usb" }
 
 [target.'cfg(windows)'.dependencies]
 sdl3-sys = { version = "0.7", default-features = false, features = ["use-pkg-config"] }
-windows = { version = "0.62", features = ["Networking_Connectivity", "Win32_System_WinRT", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D10", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Wdk_Graphics_Direct3D", "Win32_Security", "Win32_System_Registry", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Networking_WinHttp", "Win32_Devices_HumanInterfaceDevice", "Win32_UI_Input", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_DxMediaObjects", "Win32_UI_Shell_PropertiesSystem", "Win32_System_SystemInformation", "Win32_System_Shutdown", "Win32_System_Power", "Win32_Security_Authorization"] }
+windows = { version = "0.62", features = ["Networking_Connectivity", "Win32_System_WinRT", "Win32_Graphics_Direct3D", "Win32_Graphics_Direct3D10", "Win32_Graphics_Direct3D11", "Win32_Graphics_Direct3D12", "Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_Graphics_Direct3D_Fxc", "Win32_Graphics_Dxgi", "Win32_Graphics_Dxgi_Common", "Win32_Graphics_Gdi", "Win32_Graphics_Dwm", "Wdk_Graphics_Direct3D", "Win32_Security", "Win32_System_Registry", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_NetworkManagement_WiFi", "Win32_Networking_WinSock", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Pipes", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Devices_Properties", "Win32_System_Diagnostics_Debug", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_Networking_WinHttp", "Win32_Devices_HumanInterfaceDevice", "Win32_UI_Input", "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_Media_DxMediaObjects", "Win32_UI_Shell_PropertiesSystem", "Win32_System_SystemInformation", "Win32_System_Shutdown", "Win32_System_Power", "Win32_Security_Authorization"] }
 windows-core = "0.62"
 
 [target.'cfg(target_os = "macos")'.dependencies]
@@ -43,7 +69,7 @@ system-configuration = "0.8"
 objc2-app-kit = { version = "0.2", default-features = false, features = ["NSScreen", "NSWorkspace"] }
 objc2 = "0.5"
 
-[target.'cfg(target_os = "ios")'.dependencies]
+[target.'cfg(any(target_os = "ios", target_os = "tvos"))'.dependencies]
 sdl3-sys = { version = "0.7", default-features = false, features = ["no-link"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -56,6 +82,8 @@ libc = "0.2"
 [build-dependencies]
 bindgen = "0.72"
 pkg-config = "0.3"
+# The vendored libde265 fallback's pinned-tarball checksum (build.rs).
+sha2 = "0.10"
 
 [dev-dependencies]
 nightjar-desktop-config = { path = "../desktop-config", features = ["test-lang", "test-support"] }

@@ -26,14 +26,18 @@
   let loading = $state(false);
   let error = $state('');
   let toggle = $state<HTMLDivElement>();
+  let line = $state<HTMLDivElement>();
   /** Only the latest listing asked for is shown. */
   let request = 0;
+  /** The folder last asked for, so Retry asks again for the same place. */
+  let lastPath = '';
 
   const what = $derived(kind === 'directory' ? 'folder' : kind === 'executable' ? 'program' : 'file');
   const atDrives = $derived(listing !== null && listing.path === '');
 
   async function load(path: string, fallBackToDrives = false) {
     const id = ++request;
+    lastPath = path;
     loading = true;
     error = '';
     try {
@@ -43,6 +47,8 @@
       if (id !== request) return;
       // A value that no longer exists, such as a removed drive.
       if (fallBackToDrives && path) return load('');
+      // Clear the listing: stale entries under an error look pickable but belong to another folder.
+      listing = null;
       error = failure instanceof Error ? failure.message : String(failure);
     } finally {
       if (id === request) loading = false;
@@ -56,7 +62,8 @@
 
   function close() {
     open = false;
-    toggle?.querySelector('button')?.focus();
+    // Back to the text field the picker fills; the Browse button only when there is none.
+    (line?.querySelector<HTMLElement>('input, textarea, select') ?? toggle?.querySelector('button'))?.focus();
   }
 
   function pick(path: string) {
@@ -82,16 +89,17 @@
 </script>
 
 <div class="path-picker">
-  <div class="line">
+  <div class="line" bind:this={line}>
     {@render children()}
     <div bind:this={toggle}>
-      <Button icon="folder" onclick={show}>{open ? 'Hide' : 'Browse'}</Button>
+      <Button icon="folder" expanded={open} controls="{uid}-browser" onclick={show}>{open ? 'Hide' : 'Browse'}</Button>
     </div>
   </div>
 
   {#if open}
     <div
       class="browser"
+      id="{uid}-browser"
       role="group"
       aria-label="Choose a {what} on the host"
       {@attach closeOnEscape}
@@ -123,12 +131,15 @@
         {#if loading && listing === null}
           <p class="muted state">Loading…</p>
         {:else if error}
-          <p class="notice danger">Listing the folder failed: {error}</p>
+          <div class="notice danger error-row" role="alert">
+            <span>Listing the folder failed: {error}</span>
+            <Button size="sm" icon="refresh" disabled={loading} onclick={() => void load(lastPath, true)}>Retry</Button>
+          </div>
         {:else if listing && listing.entries.length === 0}
           <p class="muted state">{kind === 'directory' ? 'No folders here.' : `No folders or ${what}s here.`}</p>
         {/if}
       </div>
-      {#if listing && listing.entries.length > 0}
+      {#if !error && listing && listing.entries.length > 0}
         <ul class="entries" aria-labelledby="{uid}-where" aria-busy={loading}>
           {#each listing.entries as entry (entry.path)}
             <li>
@@ -186,6 +197,13 @@
   }
   .state {
     font-size: var(--text-sm);
+  }
+  .error-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
   .entries {
     list-style: none;

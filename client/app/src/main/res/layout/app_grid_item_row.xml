@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Each small-library item keeps its name and actions in place as the PC's art arrives. -->
+<com.limelight.ui.PcRow xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="wrap_content" android:descendantFocusability="blocksDescendants">
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:gravity="center_vertical" android:orientation="horizontal"
+        android:paddingStart="@dimen/space_m" android:paddingEnd="@dimen/space_s"
+        android:paddingTop="@dimen/space_m" android:paddingBottom="@dimen/space_m">
+        <com.limelight.ui.CoverFrame android:id="@+id/library_thumbnail"
+            android:layout_width="80dp" android:layout_height="120dp" android:background="@drawable/library_thumbnail"
+            android:importantForAccessibility="noHideDescendants">
+            <com.limelight.ui.PosterImageView android:id="@id/grid_image"
+                android:layout_width="match_parent" android:layout_height="match_parent" android:scaleType="centerCrop" />
+            <TextView android:id="@id/grid_text" android:layout_width="match_parent" android:layout_height="match_parent"
+                android:textAppearance="@style/TextAppearance.Nightjar.Display" android:textColor="?attr/colorOnSurfaceVariant"
+                android:includeFontPadding="false" android:gravity="center" android:maxLines="1" />
+            <com.limelight.ui.StatusDisc android:id="@id/grid_status" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:layout_gravity="bottom|end" android:layout_margin="6dp" android:visibility="gone" />
+        </com.limelight.ui.CoverFrame>
+        <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+            android:layout_marginStart="@dimen/space_l" android:orientation="vertical" android:importantForAccessibility="noHideDescendants">
+            <TextView android:id="@+id/library_item_title" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:textAppearance="@style/TextAppearance.Nightjar.Title" android:textColor="?attr/colorOnSurface"
+                android:fontFamily="?attr/nightjarFaceStrong" android:letterSpacing="-0.02"
+                android:maxLines="3" android:ellipsize="end" />
+            <TextView android:id="@id/grid_role" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="6dp" android:drawablePadding="6dp" android:gravity="center_vertical"
+                android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant"
+                android:visibility="gone" />
+            <TextView android:id="@+id/library_item_state" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="6dp" android:drawablePadding="6dp" android:gravity="center_vertical"
+                android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant"
+                android:visibility="gone" />
+        </LinearLayout>
+        <ImageButton android:id="@id/grid_more" android:layout_width="48dp" android:layout_height="48dp"
+            android:background="@drawable/bg_icon_button" android:defaultFocusHighlightEnabled="false"
+            android:focusable="false" android:importantForAccessibility="yes" android:src="@drawable/ic_glass_more"
+            app:tint="?attr/colorOnSurfaceVariant" />
+    </LinearLayout>
+</com.limelight.ui.PcRow>

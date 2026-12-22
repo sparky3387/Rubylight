@@ -53,6 +53,25 @@ fn sample_at(draw: &WarpDraw, uv: [f32; 2]) -> ([f32; 2], f32) {
     (sampled, fade)
 }
 
+/// Evaluates one triangle's barycentric interpolation at `at`, matching the GPU draw rule.
+fn sample_triangle(mesh: &Mesh, triangle: &[i32; 3], at: [f32; 2]) -> Option<([f32; 2], f32)> {
+    let [a, b, c] = triangle.map(|i| mesh.corners[i as usize]);
+    let area =
+        (b.at[1] - c.at[1]) * (a.at[0] - c.at[0]) + (c.at[0] - b.at[0]) * (a.at[1] - c.at[1]);
+    if area.abs() < 1e-12 {
+        return None;
+    }
+    let wa =
+        ((b.at[1] - c.at[1]) * (at[0] - c.at[0]) + (c.at[0] - b.at[0]) * (at[1] - c.at[1])) / area;
+    let wb =
+        ((c.at[1] - a.at[1]) * (at[0] - c.at[0]) + (a.at[0] - c.at[0]) * (at[1] - c.at[1])) / area;
+    let wc = 1.0 - wa - wb;
+    (wa >= -1e-5 && wb >= -1e-5 && wc >= -1e-5).then(|| {
+        let mix = |value: fn(&Corner) -> f32| wa * value(&a) + wb * value(&b) + wc * value(&c);
+        ([mix(|c| c.uv[0]), mix(|c| c.uv[1])], mix(|c| c.fade))
+    })
+}
+
 /// Where the last triangle that covers `at` samples it and how bright, as the GPU draws them in
 /// order, interpolating linearly across each.
 fn mesh_sample(mesh: &Mesh, at: [f32; 2]) -> Option<([f32; 2], f32)> {
@@ -61,26 +80,129 @@ fn mesh_sample(mesh: &Mesh, at: [f32; 2]) -> Option<([f32; 2], f32)> {
         .0
         .iter()
         .rev()
-        .find_map(|triangle| {
-            let [a, b, c] = triangle.map(|i| mesh.corners[i as usize]);
-            let area = (b.at[1] - c.at[1]) * (a.at[0] - c.at[0])
-                + (c.at[0] - b.at[0]) * (a.at[1] - c.at[1]);
-            if area.abs() < 1e-12 {
-                return None;
+        .find_map(|triangle| sample_triangle(mesh, triangle, at))
+}
+
+/// Uniform 2D grid index over triangle AABBs storing indices in strictly descending draw order so
+/// repeated sampling matches [`mesh_sample`] bit-for-bit without scanning the whole mesh.
+struct MeshSampler<'a> {
+    mesh: &'a Mesh,
+    triangles: &'a [[i32; 3]],
+    min: [f32; 2],
+    inv_cell: [f32; 2],
+    grid: [usize; 2],
+    cells: Vec<Vec<u32>>,
+}
+
+impl<'a> MeshSampler<'a> {
+    fn new(mesh: &'a Mesh) -> Self {
+        let triangles = mesh.indices.as_chunks::<3>().0;
+        let mut min = [f32::INFINITY; 2];
+        let mut max = [f32::NEG_INFINITY; 2];
+        for triangle in triangles {
+            for &idx in triangle {
+                let p = mesh.corners[idx as usize].at;
+                min[0] = min[0].min(p[0]);
+                min[1] = min[1].min(p[1]);
+                max[0] = max[0].max(p[0]);
+                max[1] = max[1].max(p[1]);
             }
-            let wa = ((b.at[1] - c.at[1]) * (at[0] - c.at[0])
-                + (c.at[0] - b.at[0]) * (at[1] - c.at[1]))
-                / area;
-            let wb = ((c.at[1] - a.at[1]) * (at[0] - c.at[0])
-                + (a.at[0] - c.at[0]) * (at[1] - c.at[1]))
-                / area;
-            let wc = 1.0 - wa - wb;
-            (wa >= -1e-5 && wb >= -1e-5 && wc >= -1e-5).then(|| {
-                let mix =
-                    |value: fn(&Corner) -> f32| wa * value(&a) + wb * value(&b) + wc * value(&c);
-                ([mix(|c| c.uv[0]), mix(|c| c.uv[1])], mix(|c| c.fade))
-            })
-        })
+        }
+        let span = [max[0] - min[0], max[1] - min[1]];
+        if triangles.is_empty()
+            || !min[0].is_finite()
+            || !min[1].is_finite()
+            || !span[0].is_finite()
+            || !span[1].is_finite()
+            || span[0] <= 0.0
+            || span[1] <= 0.0
+        {
+            let all = (0..triangles.len() as u32).rev().collect();
+            return Self {
+                mesh,
+                triangles,
+                min: [0.0; 2],
+                inv_cell: [0.0; 2],
+                grid: [1, 1],
+                cells: vec![all],
+            };
+        }
+        let dim = ((triangles.len() as f32 / 2.0).sqrt().ceil() as usize).clamp(1, 64);
+        let grid = [dim, dim];
+        let inv_cell = [grid[0] as f32 / span[0], grid[1] as f32 / span[1]];
+        if !inv_cell[0].is_finite() || !inv_cell[1].is_finite() {
+            let all = (0..triangles.len() as u32).rev().collect();
+            return Self {
+                mesh,
+                triangles,
+                min: [0.0; 2],
+                inv_cell: [0.0; 2],
+                grid: [1, 1],
+                cells: vec![all],
+            };
+        }
+        let mut cells = vec![Vec::new(); grid[0] * grid[1]];
+        // Walk triangles in reverse draw order so every cell list stays strictly descending.
+        for (tri_idx, triangle) in triangles.iter().enumerate().rev() {
+            let [a, b, c] = triangle.map(|i| mesh.corners[i as usize].at);
+            let tmin = [a[0].min(b[0]).min(c[0]), a[1].min(b[1]).min(c[1])];
+            let tmax = [a[0].max(b[0]).max(c[0]), a[1].max(b[1]).max(c[1])];
+            // Expand by the barycentric -1e-5 tolerance (bounded by max triangle altitude <= w + h)
+            // plus float rounding slack so points near an edge always visit the triangle.
+            let scale = (tmax[0] - tmin[0]) + (tmax[1] - tmin[1]);
+            let margin = 2e-5 * scale.max(1.0)
+                + 1e-5
+                    * tmin[0]
+                        .abs()
+                        .max(tmax[0].abs())
+                        .max(tmin[1].abs())
+                        .max(tmax[1].abs());
+            let x0 = (((tmin[0] - margin) - min[0]) * inv_cell[0])
+                .floor()
+                .clamp(0.0, (grid[0] - 1) as f32) as usize;
+            let x1 = (((tmax[0] + margin) - min[0]) * inv_cell[0])
+                .floor()
+                .clamp(0.0, (grid[0] - 1) as f32) as usize;
+            let y0 = (((tmin[1] - margin) - min[1]) * inv_cell[1])
+                .floor()
+                .clamp(0.0, (grid[1] - 1) as f32) as usize;
+            let y1 = (((tmax[1] + margin) - min[1]) * inv_cell[1])
+                .floor()
+                .clamp(0.0, (grid[1] - 1) as f32) as usize;
+            let tri_u32 = tri_idx as u32;
+            for cy in y0..=y1 {
+                let row = cy * grid[0];
+                for cx in x0..=x1 {
+                    cells[row + cx].push(tri_u32);
+                }
+            }
+        }
+        Self {
+            mesh,
+            triangles,
+            min,
+            inv_cell,
+            grid,
+            cells,
+        }
+    }
+
+    fn sample(&self, at: [f32; 2]) -> Option<([f32; 2], f32)> {
+        if self.grid == [1, 1] {
+            return self.cells[0]
+                .iter()
+                .find_map(|&idx| sample_triangle(self.mesh, &self.triangles[idx as usize], at));
+        }
+        let cx = ((at[0] - self.min[0]) * self.inv_cell[0])
+            .floor()
+            .clamp(0.0, (self.grid[0] - 1) as f32) as usize;
+        let cy = ((at[1] - self.min[1]) * self.inv_cell[1])
+            .floor()
+            .clamp(0.0, (self.grid[1] - 1) as f32) as usize;
+        self.cells[cy * self.grid[0] + cx]
+            .iter()
+            .find_map(|&idx| sample_triangle(self.mesh, &self.triangles[idx as usize], at))
+    }
 }
 
 fn close(a: [f32; 2], b: [f32; 2]) -> bool {
@@ -227,13 +349,15 @@ fn the_mesh_samples_and_darkens_where_the_shaders_do() {
                 Fill::of(v2),
             );
             // The smoothstep is drawn as `RAMP_CUTS` straight pieces.
+            let sampler = MeshSampler::new(&mesh);
             let slack = 1e-4 + 0.0125 * strength;
             // Off every multiple of 0.01, where the shifted cells' edges are.
             for j in 0..50 {
                 for i in 0..50 {
                     let at = [(i as f32 + 0.37) / 50.0, (j as f32 + 0.37) / 50.0];
-                    let (uv, fade) =
-                        mesh_sample(&mesh, at).expect("the triangles cover the destination");
+                    let (uv, fade) = sampler
+                        .sample(at)
+                        .expect("the triangles cover the destination");
                     let (want_uv, want_fade) = sample_at(&draw, at);
                     assert!(
                         close(uv, want_uv) && (fade - want_fade).abs() < slack,
@@ -297,6 +421,7 @@ fn the_mesh_turns_a_picture_through_a_lens_as_the_shaders_do() {
             );
             // What the cells' chords may be off by (`lens_cells`), across a cell's diagonal
             // and over a triangle: `LENS_ERROR` unless the turn takes more cells than drawn.
+            let sampler = MeshSampler::new(&mesh);
             let cells = lens_cells(shift, lens, cross) as f32;
             let slack =
                 4.0 * (lens_bend(shift, lens, cross) / (8.0 * cells * cells)).max(LENS_ERROR);
@@ -318,8 +443,9 @@ fn the_mesh_turns_a_picture_through_a_lens_as_the_shaders_do() {
                         continue;
                     }
                     compared += 1;
-                    let (uv, fade) =
-                        mesh_sample(&mesh, at).expect("the triangles cover the destination");
+                    let (uv, fade) = sampler
+                        .sample(at)
+                        .expect("the triangles cover the destination");
                     // The fill darkens by up to 90% over 8% of the picture, at most 17 times as fast
                     // as it moves, along a smoothstep drawn as `RAMP_CUTS` straight pieces.
                     let dark = 20.0 * slack + 0.0125;
@@ -358,6 +484,91 @@ fn the_mesh_turns_a_picture_through_a_lens_as_the_shaders_do() {
         lens_cells([0.1, 0.0], [-3.0, 3.0, 1.0, 1.0], [0.0, 0.0]),
         MAX_LENS_CELLS
     );
+}
+
+#[test]
+fn mesh_sampler_matches_linear_reverse_scan_bit_for_bit() {
+    let hud = mask(12, 12, |x, y| {
+        (x >= 8 && y >= 9)
+            || ((4..7).contains(&x) && (3..6).contains(&y))
+            || (x == 0 && (2..5).contains(&y))
+    });
+    let hud = Arc::new(Hud::new(Arc::new(hud)));
+    let mut mesh = Mesh::default();
+    let v2 = [0.9, 0.0, -0.02, 0.015];
+    mesh.build(
+        [0.07, -0.04],
+        [0.18, -0.11, 1.02, 0.99],
+        [v2[2], v2[3]],
+        hud.areas(),
+        Fill::of(v2),
+    );
+    let sampler = MeshSampler::new(&mesh);
+    let bits = |r: Option<([f32; 2], f32)>| {
+        r.map(|(uv, f)| (uv[0].to_bits(), uv[1].to_bits(), f.to_bits()))
+    };
+
+    // Grid sweep including exact borders, corners, and points slightly outside [0, 1].
+    for j in -1..=25 {
+        for i in -1..=25 {
+            let at = [i as f32 / 24.0, j as f32 / 24.0];
+            assert_eq!(
+                bits(sampler.sample(at)),
+                bits(mesh_sample(&mesh, at)),
+                "parity mismatch at {at:?}"
+            );
+        }
+    }
+    // Check explicit overlapping triangles where draw order matters, including near-edge tolerance.
+    let mut overlap = Mesh::default();
+    overlap.corners = vec![
+        Corner {
+            at: [0.0, 0.0],
+            uv: [0.1, 0.2],
+            fade: 0.4,
+        },
+        Corner {
+            at: [1.0, 0.0],
+            uv: [0.3, 0.2],
+            fade: 0.5,
+        },
+        Corner {
+            at: [0.0, 1.0],
+            uv: [0.1, 0.4],
+            fade: 0.6,
+        },
+        Corner {
+            at: [0.2, 0.2],
+            uv: [0.7, 0.8],
+            fade: 0.9,
+        },
+        Corner {
+            at: [0.8, 0.2],
+            uv: [0.9, 0.8],
+            fade: 0.8,
+        },
+        Corner {
+            at: [0.5, 0.7],
+            uv: [0.6, 0.5],
+            fade: 0.7,
+        },
+    ];
+    overlap.indices = vec![0, 1, 2, 3, 4, 5];
+    let overlap_sampler = MeshSampler::new(&overlap);
+    for at in [
+        [0.1, 0.1],
+        [0.4, 0.3],
+        [0.5, 0.2 - 1e-6],
+        [0.2, 0.2],
+        [0.9, 0.9],
+        [-1e-6, 0.5],
+    ] {
+        assert_eq!(
+            bits(overlap_sampler.sample(at)),
+            bits(mesh_sample(&overlap, at)),
+            "overlap parity mismatch at {at:?}"
+        );
+    }
 }
 
 #[test]
@@ -922,6 +1133,85 @@ fn an_idle_locked_stream_wakes_only_for_input_a_held_stick_or_a_drawn_shift() {
 }
 
 #[test]
+fn sub_step_non_identity_redraws_identity_once_when_inactive_and_stationary_disarms_until_input() {
+    let warp = FrameWarp::new(Some(0), MASK_EDGE);
+    let model = Model {
+        mouse_gain: [-0.1, 0.0],
+        ..locked_mouse()
+    };
+    warp.on_model(model);
+    warp.note_mouse(1, 0);
+    warp.on_tags(&Tags {
+        model_generation: 1,
+        tags: vec![Tag {
+            frame: 5,
+            mouse_x: 0,
+            mouse_y: 0,
+            ..Tag::default()
+        }],
+    });
+
+    let mut presenter = Presenter::new(warp.clone());
+    presenter.model(&model);
+    presenter.picture(5, 1_000);
+    let start = Instant::now();
+    // Advance past fade-in so frame 5 draws a sub-step 0.1 px non-identity shift.
+    presenter.draw_at(start);
+    let settled = start + std::time::Duration::from_secs(1);
+    let drawn = presenter.draw_at(settled);
+    assert!(
+        (drawn.shift[0] + 0.0001).abs() < 1e-6,
+        "expected -0.1 px shift on 1000 px width: {drawn:?}"
+    );
+    presenter.presented(1_000);
+    assert_eq!(presenter.repeat.last_pixels(), [-0.1, 0.0]);
+
+    // While stationary at -0.1 px, one repeat check observes no change and disarms repeat wakes.
+    assert!(!presenter.repeat_at(11_000, settled, TIMING, 100_000));
+    assert_eq!(
+        presenter.repeat_due_us(10_000),
+        None,
+        "stationary non-zero shift must disarm repeat wakes until state or input changes"
+    );
+
+    // Unlock the model and let fade-out reach inactive: must permit ONE final identity redraw
+    // clearing the held 0.1 px displacement even though 0.1 < REPEAT_STEP (0.25).
+    warp.on_model(Model::default());
+    presenter.model(&Model::default());
+    let faded_out = settled + std::time::Duration::from_secs(2);
+    assert!(
+        presenter.repeat_due_us(10_000).is_some(),
+        "unlock must re-arm repeat wake to fade out"
+    );
+    assert!(
+        presenter.repeat_at(21_000, faded_out, TIMING, 100_000),
+        "returning from 0.1 px to inactive identity must trigger one final redraw"
+    );
+    let identity = presenter.draw_at(faded_out);
+    assert_eq!(
+        identity.shift,
+        [0.0, 0.0],
+        "final redraw clears 0.1 px shift"
+    );
+    presenter.presented(21_500);
+    assert_eq!(
+        presenter.repeat_due_us(10_000),
+        None,
+        "after identity redraw, repeat wakes stay disarmed until new input arrives"
+    );
+
+    // Re-locking and sending new input immediately re-arms via input_seq check.
+    warp.on_model(model);
+    presenter.model(&model);
+    assert_eq!(presenter.repeat_due_us(10_000), None);
+    warp.note_mouse(5, 0);
+    assert!(
+        presenter.repeat_due_us(10_000).is_some(),
+        "new input must re-arm repeat wakes via input_seq"
+    );
+}
+
+#[test]
 fn the_model_logs_lock_and_unlock_once_each() {
     let mut presenter = Presenter::new(FrameWarp::new(Some(0), MASK_EDGE));
     assert_eq!(
@@ -1114,4 +1404,27 @@ fn presenter_applies_consistent_scanout_lead_across_draw_repeat_and_raced_slices
             "repeat must not jump backwards relative to draw: {repeated:?} vs {drawn:?}"
         );
     }
+}
+
+#[test]
+fn repeat_tracks_homography_cross_terms_and_clears_stale_deferral_on_fresh_present() {
+    let mut repeat = Repeat::default();
+    repeat.presented_with_cross(0, [0.0, 0.0], [0.0, 0.0]);
+    // Pure cross-term change (>= REPEAT_CROSS) triggers a repeat even with zero centre shift.
+    assert!(!repeat.decide_with_cross(10_000, [0.0, 0.0], [5e-5, 0.0], TIMING));
+    assert!(repeat.decide_with_cross(20_000, [0.0, 0.0], [1e-4, 0.0], TIMING));
+
+    // A late-picture guard deferred checks to 25_001; a fresh present at 12_000 must clear that
+    // stale deferral so the new picture is eligible at 12_000 + refresh (22_000), not 25_001.
+    let vsync_next = Timing {
+        refresh_us: 10_000,
+        vsync: true,
+        next_picture_us: Some(20_000),
+    };
+    repeat.presented(1_000, [0.0, 0.0]);
+    assert!(!repeat.decide(11_000, [5.0, 0.0], vsync_next));
+    assert_eq!(repeat.due_us(10_000), Some(25_001));
+    repeat.presented(12_000, [0.0, 0.0]);
+    assert_eq!(repeat.due_us(10_000), Some(22_000));
+    assert!(repeat.decide(22_000, [5.0, 0.0], TIMING));
 }

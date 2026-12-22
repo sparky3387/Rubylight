@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">本裝置無法開啟它</string>
     <string name="usb_forwarding_code_invalid">無法傳送它的名稱或位址</string>
     <string name="usb_forwarding_code_host">無法連線到電腦</string>
+    <string name="usb_forwarding_hidden_button">已隱藏的裝置</string>
+    <string name="usb_forwarding_hidden_title">從 USB 轉發中隱藏</string>
+    <string name="usb_forwarding_all_hidden">所有已插入的 USB 裝置均已隱藏。開啟「已隱藏的裝置」即可重新顯示。</string>
 </resources>

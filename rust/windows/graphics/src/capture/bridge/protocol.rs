@@ -214,6 +214,9 @@ pub(crate) struct Lease {
     /// display driver needs no word: it finds the slot free by its mutex or
     /// its state word.
     pub(super) notify: Option<Notify>,
+    /// Set when a keyed-mutex hand-back fails so the capture session reopens
+    /// instead of returning a stuck slot to the WGC helper.
+    pub(super) failed: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 pub(super) enum Back {
     Keyed(crate::compute::KeyedLease),
@@ -228,6 +231,7 @@ impl Lease {
             slot,
             back: Back::Fenced(lent),
             notify: None,
+            failed: None,
         }
     }
     /// Order D3D11 work submitted after this on the image's device after the
@@ -262,9 +266,14 @@ impl Drop for Lease {
             Back::Fenced(_) => Ok(()),
         };
         if let Err(error) = returned {
-            tracing::debug!(error = %format!("{error:#}"), slot = self.slot, "shared capture texture handed back after a GPU error");
-        }
-        if let Some((freed, wake)) = &self.notify {
+            tracing::warn!(error = %format!("{error:#}"), slot = self.slot, "shared capture texture hand-back failed; reopening capture");
+            if let Some(failed) = &self.failed {
+                failed.store(true, std::sync::atomic::Ordering::Release);
+            }
+            if let Some((_, wake)) = &self.notify {
+                let _ = wake.set();
+            }
+        } else if let Some((freed, wake)) = &self.notify {
             freed.lock().unwrap().push(self.slot);
             // Wake the capture worker so the helper hears of the free texture now.
             let _ = wake.set();

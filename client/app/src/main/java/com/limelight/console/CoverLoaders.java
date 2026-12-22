@@ -18,6 +18,7 @@ import com.limelight.nativeapi.ConsoleSnapshot;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 
+import java.lang.ref.WeakReference;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -42,17 +43,29 @@ final class CoverLoaders {
     private final Context context;
     private final String uniqueId;
     private final int coverWidthDp;
+    private final int densityDpi;
     private final HeroArtLoader heroArtLoader;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Map<String, CachedAppAssetLoader> loaders = new HashMap<>();
     private final Map<String, String> addresses = new HashMap<>();
     private Consumer<NvApp> artListener;
+    private volatile boolean released;
 
     CoverLoaders(Context context, String uniqueId, int coverWidthDp) {
-        this.context = context;
+        Context appContext = context != null ? context.getApplicationContext() : null;
+        this.context = appContext != null ? appContext : context;
         this.uniqueId = uniqueId;
         this.coverWidthDp = coverWidthDp;
-        this.heroArtLoader = new HeroArtLoader(context, uniqueId);
+        this.densityDpi = context.getResources().getDisplayMetrics().densityDpi;
+        this.heroArtLoader = new HeroArtLoader(this.context, uniqueId);
+    }
+
+    static void clearMemoryCache() {
+        INFO_COVER_CACHE.evictAll();
+    }
+
+    static void trimMemoryCache(int maxBytes) {
+        INFO_COVER_CACHE.trimToSize(Math.max(1, maxBytes));
     }
 
     /** Wide hero artwork loader paired with this cover loader set. */
@@ -84,6 +97,7 @@ final class CoverLoaders {
 
     /** Shows the cover in {@code image}, or the title in {@code text} until there is one. */
     void bind(ComputerDetails host, NvApp app, ImageView image, TextView text) {
+        if (released) return;
         image.setTag(null);
         if (host == null) {
             CachedAppAssetLoader.clearBoundView(image);
@@ -113,7 +127,7 @@ final class CoverLoaders {
      * replaces the title once the file is there. Off the main thread; nothing shows when there is none.
      */
     private void bindInfoCover(NvApp app, ImageView image, TextView text) {
-        if (!GameInfo.coverWanted(context)) return;
+        if (released || !GameInfo.coverWanted(context)) return;
         String cacheKey = infoCoverKey(app);
         String tag = "game-info:" + app.getAssetCacheKey();
         image.setTag(tag);
@@ -122,15 +136,22 @@ final class CoverLoaders {
             applyInfoCover(app, image, text, cached);
             return;
         }
+        final Context appContext = context.getApplicationContext();
+        final int targetWidthDp = coverWidthDp;
+        final WeakReference<CoverLoaders> selfRef = new WeakReference<>(this);
+        final WeakReference<ImageView> imageRef = new WeakReference<>(image);
+        final WeakReference<TextView> textRef = new WeakReference<>(text);
         java.util.function.Consumer<java.io.File> show = file -> {
-            if (file == null) return;
+            CoverLoaders self = selfRef.get();
+            ImageView targetImage = imageRef.get();
+            if (file == null || self == null || self.released || targetImage == null) return;
             Bitmap existing = INFO_COVER_CACHE.get(cacheKey);
             Bitmap bitmap;
             if (existing != null && !existing.isRecycled()) {
                 bitmap = existing;
             } else {
-                DisplayMetrics metrics = context.getResources().getDisplayMetrics();
-                int wanted = Math.max(1, Math.round(coverWidthDp * metrics.density));
+                DisplayMetrics metrics = appContext.getResources().getDisplayMetrics();
+                int wanted = Math.max(1, Math.round(targetWidthDp * metrics.density));
                 BitmapFactory.Options bounds = new BitmapFactory.Options();
                 bounds.inJustDecodeBounds = true;
                 BitmapFactory.decodeFile(file.getAbsolutePath(), bounds);
@@ -141,28 +162,33 @@ final class CoverLoaders {
                 INFO_COVER_CACHE.put(cacheKey, bitmap);
             }
             final Bitmap ready = bitmap;
-            mainHandler.post(() -> {
-                if (!tag.equals(image.getTag())) return;
-                applyInfoCover(app, image, text, ready);
+            self.mainHandler.post(() -> {
+                CoverLoaders active = selfRef.get();
+                ImageView boundImage = imageRef.get();
+                TextView boundText = textRef.get();
+                if (active == null || active.released || boundImage == null || boundText == null) return;
+                if (!tag.equals(boundImage.getTag())) return;
+                active.applyInfoCover(app, boundImage, boundText, ready);
             });
         };
         // A cover kept on disk comes without a request; otherwise the lookup runs on the shared worker. Both off the
         // main thread, on bounded executors, and views asking for one game share one lookup.
-        GameInfo.get(context).cover(GameInfo.Game.of(app), show);
+        GameInfo.get(appContext).cover(GameInfo.Game.of(app), show);
     }
 
     /** The cover if it is in memory now (never starts a load), else null. */
     Bitmap peek(ComputerDetails host, NvApp app) {
-        return host == null ? null : loader(host).peekCover(app);
+        return released || host == null ? null : loader(host).peekCover(app);
     }
 
     /** True once the game is known to have no artwork, so its backdrop can stay the canvas instead of waiting for one. */
     boolean lacksArt(ComputerDetails host, NvApp app) {
-        return host == null || loader(host).hasNoArt(app);
+        return released || host == null || loader(host).hasNoArt(app);
     }
 
     /** Called on the main thread when a cover that was still loading has arrived (or turned out to be missing). */
     void setArtListener(Consumer<NvApp> listener) {
+        if (released) return;
         artListener = listener;
         for (CachedAppAssetLoader loader : loaders.values()) loader.setArtListener(listener);
     }
@@ -172,11 +198,9 @@ final class CoverLoaders {
         CachedAppAssetLoader loader = loaders.get(host.uuid);
         if (loader == null || !address.equals(addresses.get(host.uuid))) {
             if (loader != null) {
-                loader.cancelForegroundLoads();
-                loader.cancelBackgroundLoads();
+                loader.shutdown();
             }
-            int dpi = context.getResources().getDisplayMetrics().densityDpi;
-            double divisor = Math.max(1.0, ART_WIDTH_PX / (coverWidthDp * (dpi / 160.0)));
+            double divisor = Math.max(1.0, ART_WIDTH_PX / (coverWidthDp * (densityDpi / 160.0)));
             loader = new CachedAppAssetLoader(host, divisor,
                     new NetworkAssetLoader(context, uniqueId), new MemoryAssetLoader(), new DiskAssetLoader(context),
                     // Without artwork the card shows the title on the cover's own surface.
@@ -193,9 +217,12 @@ final class CoverLoaders {
      * the one this screen returns to would have to decode all of its own again.
      */
     void release() {
+        released = true;
+        artListener = null;
+        mainHandler.removeCallbacksAndMessages(null);
+        heroArtLoader.release();
         for (CachedAppAssetLoader loader : loaders.values()) {
-            loader.cancelForegroundLoads();
-            loader.cancelBackgroundLoads();
+            loader.shutdown();
         }
         loaders.clear();
         addresses.clear();

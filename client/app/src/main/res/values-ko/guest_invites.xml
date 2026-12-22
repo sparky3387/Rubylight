@@ -13,13 +13,12 @@
     <string name="invite_connecting_hint">최대 1분 정도 걸릴 수 있습니다.</string>
     <string name="invite_accepted_title">초대를 수락했습니다</string>
     <string name="invite_accepted">%1$s이(가) 목록에 추가되었습니다. 그곳에서 누군가 플레이하는 게임에 참가하면 그 사람이 들여보내 줍니다.</string>
-    <string name="invite_make_failed">초대를 만들지 못했습니다: %1$s</string>
     <string name="invite_title">인터넷으로 친구 초대</string>
-    <string name="invite_making">초대를 만드는 중…</string>
     <string name="invite_made">이 초대는 한 사람에게만 보내세요. 상대의 Nightjar를 게스트로 한 번 페어링하며 하루 동안 유효합니다.</string>
     <string name="invite_copy">초대 복사</string>
     <string name="invite_copied">초대를 복사했습니다</string>
     <string name="invite_share_text">Nightjar로 내 게임에 참가해 줘: 이 링크를 Nightjar에서 열거나, 복사해서 \'PC 추가\'에 붙여 넣어.\n%1$s</string>
     <string name="invite_share">초대 공유</string>
     <string name="invite_this_pc">PC</string>
+    <string name="invite_make_failed_generic">초대를 만들 수 없었습니다. PC가 켜져 있고 온라인인지 확인한 뒤 다시 시도하세요.</string>
 </resources>

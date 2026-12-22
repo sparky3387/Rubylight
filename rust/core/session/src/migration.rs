@@ -163,8 +163,11 @@ pub fn import(source: &Path, destination: &Path) -> Result<()> {
         }
     }
     // Validate familiar documents before committing an import; unknown fields stay.
-    let paired =
-        state::PairedState::load(&config.path("file_state", &source, "sunshine_state.json"))?;
+    let paired = state::PairedState::load_strict(&config.path(
+        "file_state",
+        &source,
+        "sunshine_state.json",
+    ))?;
     state::load_json(
         &config.path("file_apps", &source, "apps.json"),
         serde_json::json!({}),
@@ -352,7 +355,7 @@ pub fn import(source: &Path, destination: &Path) -> Result<()> {
 fn check(directory: &Path) -> Result<()> {
     let config = Config::load(&directory.join("sunshine.conf"))?;
     let files = state::ProfileFiles::new(&config, directory);
-    state::PairedState::load(&files.paired)?;
+    state::PairedState::load_strict(&files.paired)?;
     crypto::Identity::read(&files.certificate, &files.key)?;
     state::Credentials::load(&files.credentials)?;
     let mut aliases = state::load_json(&files.aliases, json!({"root":{}}))?;

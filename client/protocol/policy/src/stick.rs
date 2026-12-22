@@ -116,20 +116,12 @@ impl Subject for Traced {
             "deflection_x" | "deflection_y" => {
                 let a = floats(args, 4)?;
                 let (x, y) = deflection(a[0], a[1], a[2], a[3]);
-                if method == "deflection_x" {
-                    x
-                } else {
-                    y
-                }
+                if method == "deflection_x" { x } else { y }
             }
             "knob_x" | "knob_y" => {
                 let a = floats(args, 7)?;
                 let (x, y) = knob_center((a[0], a[1]), (a[2], a[3]), a[4], a[5], a[6]);
-                if method == "knob_x" {
-                    x
-                } else {
-                    y
-                }
+                if method == "knob_x" { x } else { y }
             }
             _ => return Err(format!("unknown call {method}")),
         };

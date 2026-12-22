@@ -131,8 +131,8 @@ test('a partial removal names the apps kept and counts what went', () => {
     tone: 'ok',
   });
   assert.deepEqual(
-    removalMessage(3, '3 games', { deleted: 2, kept: [{ name: 'Mirage', error: 'Neural Rendering could not be removed' }] }),
-    { text: 'Removed 2 of 3 games. Kept Mirage: Neural Rendering could not be removed', tone: 'warn' },
+    removalMessage(3, '3 games', { deleted: 2, kept: [{ name: 'Mirage', error: 'the game is currently running' }] }),
+    { text: 'Removed 2 of 3 games. Kept Mirage: the game is currently running', tone: 'warn' },
   );
 });
 
@@ -164,4 +164,65 @@ test('of two apps with one name, only the one that runs shows as running', async
   assert.ok(isRunningApp(status({ name: 'Hades', id: 7 }), steam));
   assert.ok(!isRunningApp({ ...status(null), appRunning: false, appName: '' }, steam));
   assert.ok(!isRunningApp(null, steam));
+});
+
+test('recent helpers order played games newest-first and ignore missing timestamps', () => {
+  const { lastPlayedApps, mostRecentUuid } = selection;
+  const apps = [
+    { name: 'Desktop', uuid: 'd' },
+    { name: 'Older', uuid: 'old', 'last-played': 1000 },
+    { name: 'Zero', uuid: 'zero', 'last-played': 0 },
+    { name: 'Newest', uuid: 'new', 'last-played': 5000 },
+    { name: 'Middle', uuid: 'mid', 'last-played': 2500 },
+  ];
+  assert.deepEqual(lastPlayedApps(apps, 2).map((app) => app.uuid), ['new', 'mid']);
+  assert.deepEqual(lastPlayedApps(apps, 0).map((app) => app.uuid), ['new', 'mid', 'old']);
+  assert.equal(mostRecentUuid(apps), 'new');
+  assert.equal(mostRecentUuid([{ name: 'Desktop', uuid: 'd' }]), null);
+});
+
+test('availableFilters omits clutter on plain libraries and exposes truthful buckets when diverse', () => {
+  const { availableFilters } = selection;
+  assert.deepEqual(availableFilters([{ name: 'Only', uuid: '1' }]), []);
+  assert.deepEqual(
+    availableFilters([
+      { name: 'Steam A', uuid: 'a', 'steam-id': '1' },
+      { name: 'Steam B', uuid: 'b', 'steam-id': '2' },
+    ]),
+    [],
+  );
+  const diverse = [
+    { name: 'Skybound', uuid: 's1', 'steam-id': '1', 'last-played': 200 },
+    { name: 'Desktop', uuid: 'd1' },
+    { name: 'Frostline', uuid: 'e1', 'launcher-source': 'epic', 'not-installed': true },
+  ];
+  assert.deepEqual(
+    availableFilters(diverse).map((opt) => [opt.id, opt.label, opt.count]),
+    [
+      ['all', 'All', 3],
+      ['recent', 'Recent', 1],
+      ['epic', 'Epic Games', 1],
+      ['steam', 'Steam', 1],
+      ['custom', 'Added manually', 1],
+      ['not-installed', 'Not installed', 1],
+    ],
+  );
+});
+
+test('filterApps combines search, source/status filters, and recent/name sorting without mutating input', () => {
+  const { filterApps } = selection;
+  const apps = [
+    { name: 'Zeta', uuid: 'z', 'steam-id': '10', 'last-played': 100 },
+    { name: 'Alpha', uuid: 'a', 'launcher-source': 'epic', 'not-installed': true },
+    { name: 'Beta', uuid: 'b', 'steam-id': '20', 'last-played': 300 },
+    { name: 'Desktop', uuid: 'd' },
+  ];
+  const snapshot = apps.map((app) => app.uuid);
+  assert.deepEqual(filterApps(apps, { filter: 'recent', sort: 'recent' }).map((a) => a.uuid), ['b', 'z']);
+  assert.deepEqual(filterApps(apps, { filter: 'steam', query: 'ze' }).map((a) => a.uuid), ['z']);
+  assert.deepEqual(filterApps(apps, { filter: 'custom' }).map((a) => a.uuid), ['d']);
+  assert.deepEqual(filterApps(apps, { filter: 'not-installed' }).map((a) => a.uuid), ['a']);
+  assert.deepEqual(filterApps(apps, { sort: 'name' }).map((a) => a.uuid), ['a', 'b', 'd', 'z']);
+  assert.deepEqual(filterApps(apps, { sort: 'recent' }).map((a) => a.uuid), ['b', 'z', 'a', 'd']);
+  assert.deepEqual(apps.map((app) => app.uuid), snapshot, 'input array stays untouched');
 });

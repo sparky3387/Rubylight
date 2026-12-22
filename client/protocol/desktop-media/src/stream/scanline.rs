@@ -64,7 +64,9 @@ impl Beam {
 
     /// The picture row a reading is on, None in the vertical blank (and past the last row).
     pub fn row_of(&self, sample: &Sample) -> Option<u32> {
-        if sample.vblank { return None; }
+        if sample.vblank {
+            return None;
+        }
         let row = sample.line.saturating_sub(self.blank_rows);
         (row < self.rows).then_some(row)
     }
@@ -76,7 +78,9 @@ impl Beam {
     /// once the beam has left the last row, where a variable refresh display waits for a flip.
     pub fn scan_left_ns(&self, sample: &Sample) -> Option<u64> {
         let end = self.blank_rows + self.rows;
-        (sample.line < end).then(|| ((f64::from(end - sample.line) * 1e6 / self.lines_per_ms) as u64).min(self.scan_ns))
+        (sample.line < end).then(|| {
+            ((f64::from(end - sample.line) * 1e6 / self.lines_per_ms) as u64).min(self.scan_ns)
+        })
     }
 
     /// How long ago the scan a reading belongs to began (ns): the counter keeps walking while a
@@ -89,7 +93,9 @@ impl Beam {
     /// fixed refresh wraps its counter at every scan's end and never does, and one reading past it
     /// (a mode switch while the calibration ran) is not enough. On a resume a 120 Hz VRR monitor
     /// read a 17.0 ms idle on an 8.31 ms scan.
-    pub fn idled(&self) -> bool { self.idle_scans >= 2 }
+    pub fn idled(&self) -> bool {
+        self.idle_scans >= 2
+    }
 
     /// How long after a scan began the beam reaches picture row `row` (ns).
     #[cfg_attr(not(test), allow(dead_code))] // only the tests read it; the probe and the race do not
@@ -133,7 +139,9 @@ fn rising_runs(samples: &[Sample]) -> Vec<&[Sample]> {
             from = at;
         }
     }
-    if from < samples.len() { runs.push(&samples[from..]); }
+    if from < samples.len() {
+        runs.push(&samples[from..]);
+    }
     runs
 }
 
@@ -152,7 +160,9 @@ fn slope(run: &[Sample]) -> Option<f64> {
         stl += t * l;
     }
     let denominator = n * stt - st * st;
-    if denominator.abs() < f64::EPSILON { return None; }
+    if denominator.abs() < f64::EPSILON {
+        return None;
+    }
     let rate = (n * stl - st * sl) / denominator;
     (rate > 0.0).then_some(rate)
 }
@@ -161,7 +171,11 @@ fn slope(run: &[Sample]) -> Option<f64> {
 fn median(values: &mut [f64]) -> f64 {
     values.sort_by(|a, b| a.total_cmp(b));
     let mid = values.len() / 2;
-    if values.len() % 2 == 1 { values[mid] } else { (values[mid - 1] + values[mid]) / 2.0 }
+    if values.len() % 2 == 1 {
+        values[mid]
+    } else {
+        (values[mid - 1] + values[mid]) / 2.0
+    }
 }
 
 #[cfg(any(windows, test))]
@@ -172,8 +186,15 @@ fn median(values: &mut [f64]) -> f64 {
 /// pixels; 0 takes the highest line the readings reached.
 pub fn calibrate(samples: &[Sample], picture_rows: u32) -> Result<Beam, CalibrationError> {
     let vblank = samples.iter().filter(|s| s.vblank).count();
-    let vblank_fraction = if samples.is_empty() { 0.0 } else { vblank as f64 / samples.len() as f64 };
-    let runs: Vec<&[Sample]> = rising_runs(samples).into_iter().filter(|run| run.len() >= MIN_RUN).collect();
+    let vblank_fraction = if samples.is_empty() {
+        0.0
+    } else {
+        vblank as f64 / samples.len() as f64
+    };
+    let runs: Vec<&[Sample]> = rising_runs(samples)
+        .into_iter()
+        .filter(|run| run.len() >= MIN_RUN)
+        .collect();
     let (mut rates, mut edges, mut tops) = (Vec::new(), Vec::new(), Vec::new());
     let (mut edge_low, mut edge_high) = (0u32, u32::MAX);
     let mut scanned = Vec::new();
@@ -188,7 +209,9 @@ pub fn calibrate(samples: &[Sample], picture_rows: u32) -> Result<Beam, Calibrat
             tops.push(f64::from(max_active));
         }
         // A refresh counts when its blanking was read (the counter begins in the blanking).
-        let Some(edge) = run.windows(2).find(|w| w[0].vblank && !w[1].vblank) else { continue };
+        let Some(edge) = run.windows(2).find(|w| w[0].vblank && !w[1].vblank) else {
+            continue;
+        };
         let Some(rate) = slope(run) else { continue };
         rates.push(rate);
         edge_low = edge_low.max(edge[0].line);
@@ -196,7 +219,11 @@ pub fn calibrate(samples: &[Sample], picture_rows: u32) -> Result<Beam, Calibrat
         scanned.push(*run);
     }
     if edges.is_empty() {
-        return Err(if runs.is_empty() { CalibrationError::NoScan } else { CalibrationError::Unsteady });
+        return Err(if runs.is_empty() {
+            CalibrationError::NoScan
+        } else {
+            CalibrationError::Unsteady
+        });
     }
     let rate = median(&mut rates);
     // Across refreshes with random sampling phase, `edge_low` bounds the blanking end from below
@@ -208,30 +235,64 @@ pub fn calibrate(samples: &[Sample], picture_rows: u32) -> Result<Beam, Calibrat
         median(&mut edges).round() as u32
     };
     // The highest line read is short of the last one by half a reading's walk on average.
-    let step = rate * median(&mut samples.windows(2).map(|w| (w[1].at_ns - w[0].at_ns) as f64).collect::<Vec<_>>());
+    let step = rate
+        * median(
+            &mut samples
+                .windows(2)
+                .map(|w| (w[1].at_ns - w[0].at_ns) as f64)
+                .collect::<Vec<_>>(),
+        );
     let top = (median(&mut tops) + step / 2.0).round() as u32 + 1;
-    let total_rows = if picture_rows > 0 { blank_rows + picture_rows } else { top };
+    let total_rows = if picture_rows > 0 {
+        blank_rows + picture_rows
+    } else {
+        top
+    };
     let rows = total_rows.saturating_sub(blank_rows);
-    if rows == 0 { return Err(CalibrationError::Unsteady); }
-    if picture_rows > 0 && (f64::from(top) - f64::from(total_rows)).abs() > f64::from(total_rows) * ROWS_TOLERANCE {
+    if rows == 0 {
+        return Err(CalibrationError::Unsteady);
+    }
+    if picture_rows > 0
+        && (f64::from(top) - f64::from(total_rows)).abs() > f64::from(total_rows) * ROWS_TOLERANCE
+    {
         return Err(CalibrationError::RowsDiffer);
     }
     let scan_ns = (f64::from(total_rows) / rate).round() as u64;
     // Vblank lines past the picture on scans that ran straight into the next one are a trailing
     // blanking (a front porch), not idling; a scan that ran on for half as long again as one is idling.
-    let straight = scanned.iter()
+    let straight = scanned
+        .iter()
         .filter(|run| (run[run.len() - 1].at_ns - run[0].at_ns) as f64 <= scan_ns as f64 * 1.5)
-        .flat_map(|run| run.iter().filter(|s| s.vblank && s.line >= blank_rows).map(|s| s.line))
-        .max().unwrap_or(0);
+        .flat_map(|run| {
+            run.iter()
+                .filter(|s| s.vblank && s.line >= blank_rows)
+                .map(|s| s.line)
+        })
+        .max()
+        .unwrap_or(0);
     let margin = blank_rows.max((rate * 1e6) as u32);
     let idle_from = (total_rows + margin).max(straight + 1);
-    let longest_idle_ns = (f64::from(samples.iter().filter(|s| s.vblank).map(|s| s.line).max().unwrap_or(0)) / rate) as u64;
+    let longest_idle_ns = (f64::from(
+        samples
+            .iter()
+            .filter(|s| s.vblank)
+            .map(|s| s.line)
+            .max()
+            .unwrap_or(0),
+    ) / rate) as u64;
     let idle_line = f64::from(total_rows) * 1.5;
-    let idle_scans = rising_runs(samples).iter()
-        .filter(|run| run.iter().any(|s| s.vblank && f64::from(s.line) >= idle_line))
+    let idle_scans = rising_runs(samples)
+        .iter()
+        .filter(|run| {
+            run.iter()
+                .any(|s| s.vblank && f64::from(s.line) >= idle_line)
+        })
         .count() as u32;
     Ok(Beam {
-        rows, blank_rows, total_rows, scan_ns,
+        rows,
+        blank_rows,
+        total_rows,
+        scan_ns,
         refresh_hz: 1e9 / scan_ns as f64,
         lines_per_ms: rate * 1e6,
         vblank_fraction,
@@ -293,14 +354,18 @@ pub fn restart(before: &Sample, after: &[Sample], beam: &Beam, longest_idle_ns: 
     if !before.vblank || before.line < beam.idle_from {
         return Restart::NotTested;
     }
-    let Some((index, first)) = after.iter().enumerate().find(|(_, s)| !s.vblank) else { return Restart::Missed };
+    let Some((index, first)) = after.iter().enumerate().find(|(_, s)| !s.vblank) else {
+        return Restart::Missed;
+    };
     // The scans' starts, counted back from their readings at the counter's rate.
-    let started = |s: &Sample| s.at_ns as i64 - (f64::from(s.line) * 1e6 / beam.lines_per_ms) as i64;
+    let started =
+        |s: &Sample| s.at_ns as i64 - (f64::from(s.line) * 1e6 / beam.lines_per_ms) as i64;
     let first_start = started(first);
     // Accept the first active reading when it is within the top 5% of rows, or when the helper's
     // short sleep crossed directly from vblank into active rows of a scan that started after
     // `before` (200 us slack for lines_per_ms rounding).
-    let near_top = u64::from(first.line.saturating_sub(beam.blank_rows)) * 100 < u64::from(beam.rows) * 5;
+    let near_top =
+        u64::from(first.line.saturating_sub(beam.blank_rows)) * 100 < u64::from(beam.rows) * 5;
     let crossed_from_vblank = index > 0
         && after[index - 1].vblank
         && first.at_ns.saturating_sub(after[index - 1].at_ns) <= 1_500_000
@@ -325,7 +390,10 @@ pub fn restart_delay_ns(after: &[Sample], beam: &Beam, before_ns: u64) -> Option
         } else {
             0
         };
-        first.at_ns.saturating_sub(into_active_ns).saturating_sub(before_ns)
+        first
+            .at_ns
+            .saturating_sub(into_active_ns)
+            .saturating_sub(before_ns)
     })
 }
 
@@ -360,7 +428,9 @@ pub const STEADY: f64 = 0.8;
 /// Whether the stream presents about as often as the display scans (70% of its top rate or more),
 /// so a VRR display never idles between its scans either: its presents tell a fixed refresh
 /// from a variable one no better than a still screen does.
-pub fn busy(content_hz: f64, display_hz: f64) -> bool { content_hz >= display_hz * 0.7 }
+pub fn busy(content_hz: f64, display_hz: f64) -> bool {
+    content_hz >= display_hz * 0.7
+}
 
 /// The restart check over the first presents of a stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -373,24 +443,37 @@ pub struct RestartCheck {
 impl RestartCheck {
     #[cfg(any(windows, test))]
     pub fn push(&mut self, result: Restart) {
-        if !self.running() { return; }
+        if !self.running() {
+            return;
+        }
         self.frames += 1;
         match result {
             Restart::NotTested => {}
             Restart::Began => self.tested += 1,
-            Restart::Missed => { self.tested += 1; self.missed += 1; }
+            Restart::Missed => {
+                self.tested += 1;
+                self.missed += 1;
+            }
         }
     }
 
     /// Whether the check is still looking at presents.
-    pub fn running(&self) -> bool { !self.failed() && !self.passed() && !self.starved() }
+    pub fn running(&self) -> bool {
+        !self.failed() && !self.passed() && !self.starved()
+    }
 
-    pub fn failed(&self) -> bool { self.missed >= CHECK_MISSES }
+    pub fn failed(&self) -> bool {
+        self.missed >= CHECK_MISSES
+    }
 
-    pub fn passed(&self) -> bool { self.tested >= CHECK_TESTED && !self.failed() }
+    pub fn passed(&self) -> bool {
+        self.tested >= CHECK_TESTED && !self.failed()
+    }
 
     /// Many presents and the display never idled for one: it scans all the time, a fixed refresh.
-    pub fn starved(&self) -> bool { self.frames >= CHECK_FRAMES && self.tested < 3 }
+    pub fn starved(&self) -> bool {
+        self.frames >= CHECK_FRAMES && self.tested < 3
+    }
 }
 
 /// What the stream's display and swap chain allow, and why not when they do not.
@@ -404,7 +487,9 @@ pub struct RaceCapability {
 }
 
 impl RaceCapability {
-    pub fn on(&self) -> bool { self.tearing && self.vrr && self.flip_inferred && self.scanline }
+    pub fn on(&self) -> bool {
+        self.tearing && self.vrr && self.flip_inferred && self.scanline
+    }
 }
 
 /// Everything the capability is decided from.
@@ -484,13 +569,19 @@ impl Verdict {
     pub fn line(&self) -> String {
         match self {
             Self::Checking => "checking the display".into(),
-            Self::On(beam, _) => format!("on, scan {:.2} ms over {} rows", beam.scan_ns as f64 / 1e6, beam.rows),
+            Self::On(beam, _) => format!(
+                "on, scan {:.2} ms over {} rows",
+                beam.scan_ns as f64 / 1e6,
+                beam.rows
+            ),
             Self::Off(reason, _) => format!("off ({})", reason.label()),
         }
     }
 
     /// The display scans at its own rate whatever is presented ("no VRR"): a tearing present tears.
-    pub fn fixed_refresh(&self) -> bool { matches!(self, Self::Off(Reason::NoVrr, _)) }
+    pub fn fixed_refresh(&self) -> bool {
+        matches!(self, Self::Off(Reason::NoVrr, _))
+    }
 
     /// Presents restarted the display's scan (the check passed), or DRM says VRR is on (Linux). The
     /// only verdicts a stream turned to V-Sync by a "no VRR" one returns from; an idle seen in the
@@ -509,22 +600,35 @@ impl Verdict {
     }
 }
 
-/// Decides from the evidence. Order of the reasons is the order of the design's table: tearing,
-/// scanline, then the window, then what the restart check says (no restart or not variable).
+/// Decides from the evidence. Order of the reasons is: tearing, fullscreen window, scanline,
+/// then what the restart check says (no restart or not variable). Checking `!e.fullscreen` before
+/// `!e.scanline` ensures windowed streams on platforms without a scanline API (such as Linux X11
+/// and Wayland) still yield `Reason::Windowed` and fall back to V-Sync + Display phase lock.
 pub fn decide(e: &Evidence) -> Verdict {
-    let mut capability = RaceCapability { tearing: e.tearing, vrr: false, flip_inferred: false, scanline: e.scanline };
-    if !e.tearing { return Verdict::Off(Reason::NoTearing, capability); }
-    if !e.scanline { return Verdict::Off(Reason::NoScanline, capability); }
-    let beam = match e.beam {
-        None => return Verdict::Checking,
-        Some(Err(CalibrationError::RowsDiffer)) => return Verdict::Off(Reason::RowsDiffer, capability),
-        Some(Err(_)) => return Verdict::Off(Reason::NoScan, capability),
-        Some(Ok(beam)) => beam,
+    let mut capability = RaceCapability {
+        tearing: e.tearing,
+        vrr: false,
+        flip_inferred: false,
+        scanline: e.scanline,
     };
+    if !e.tearing {
+        return Verdict::Off(Reason::NoTearing, capability);
+    }
     if !e.fullscreen {
         // A window that does not cover its display is not raced; the scan is not checked for it.
         return Verdict::Off(Reason::Windowed, capability);
     }
+    if !e.scanline {
+        return Verdict::Off(Reason::NoScanline, capability);
+    }
+    let beam = match e.beam {
+        None => return Verdict::Checking,
+        Some(Err(CalibrationError::RowsDiffer)) => {
+            return Verdict::Off(Reason::RowsDiffer, capability);
+        }
+        Some(Err(_)) => return Verdict::Off(Reason::NoScan, capability),
+        Some(Ok(beam)) => beam,
+    };
     // A fixed refresh scans all the time whatever is presented: the blanking is a small share of
     // the readings although the stream runs well below the display's top rate (1% on a 120 Hz
     // laptop panel at 60 fps, 65-76% on a 240 Hz VRR panel). One calibration in eight on the VRR
@@ -536,17 +640,38 @@ pub fn decide(e: &Evidence) -> Verdict {
     // busy rate no whole second has measured yet (`recent_hz`): the same monitor's check took its
     // 60 presents at 120 a second, judged by a first second of 52-77. Tested presents that missed
     // still do.
-    let check_hz = if e.check_hz > 0.0 { e.check_hz } else { e.content_hz };
+    let check_hz = if e.check_hz > 0.0 {
+        e.check_hz
+    } else {
+        e.content_hz
+    };
     let idled = beam.idled();
-    let fixed = check_hz > 0.0 && e.display_hz > 0.0 && !busy(check_hz, e.display_hz) && beam.vblank_fraction < 0.3;
+    let fixed = check_hz > 0.0
+        && e.display_hz > 0.0
+        && !busy(check_hz, e.display_hz)
+        && beam.vblank_fraction < 0.3;
     let steady = e.check_rates.is_none_or(|(low, high)| low >= high * STEADY);
     let rising = busy(e.recent_hz, e.display_hz);
-    if fixed && !idled && steady && !rising && e.check.running() && e.check.frames >= FIXED_FRAMES && e.check.tested == e.check.missed {
+    if fixed
+        && !idled
+        && steady
+        && !rising
+        && e.check.running()
+        && e.check.frames >= FIXED_FRAMES
+        && e.check.tested == e.check.missed
+    {
         return Verdict::Off(Reason::NoVrr, capability);
     }
     if e.check.failed() {
         capability.vrr = !fixed;
-        return Verdict::Off(if fixed { Reason::NoVrr } else { Reason::NoRestart }, capability);
+        return Verdict::Off(
+            if fixed {
+                Reason::NoVrr
+            } else {
+                Reason::NoRestart
+            },
+            capability,
+        );
     }
     if e.check.starved() {
         // Enough presents went by without the display ever idling after a scan. At a rate near
@@ -555,11 +680,22 @@ pub fn decide(e: &Evidence) -> Verdict {
         // when the stream slows well below it (the probe's `apply_surroundings`). A display the
         // calibration saw idle does wait for presents; these just never came while it idled.
         let busy = busy(check_hz, e.display_hz);
-        return Verdict::Off(if busy || idled { Reason::NoIdle } else { Reason::NoVrr }, capability);
+        return Verdict::Off(
+            if busy || idled {
+                Reason::NoIdle
+            } else {
+                Reason::NoVrr
+            },
+            capability,
+        );
     }
     capability.vrr = true;
     capability.flip_inferred = true;
-    if e.check.passed() { Verdict::On(beam, capability) } else { Verdict::Checking }
+    if e.check.passed() {
+        Verdict::On(beam, capability)
+    } else {
+        Verdict::Checking
+    }
 }
 
 #[cfg(windows)]
@@ -569,15 +705,16 @@ pub use win::Scanline;
 mod win {
     use super::{Follow, Sample};
     use std::time::Instant;
-    use windows::core::PCWSTR;
+    use windows::Wdk::Graphics::Direct3D::{
+        D3DKMT_CLOSEADAPTER, D3DKMT_GETSCANLINE, D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME,
+        D3DKMTCloseAdapter, D3DKMTGetScanLine, D3DKMTOpenAdapterFromGdiDisplayName,
+    };
     use windows::Win32::Foundation::HWND;
     use windows::Win32::Graphics::Gdi::{
-        EnumDisplayDevicesW, GetMonitorInfoW, MonitorFromWindow, DISPLAY_DEVICEW, HMONITOR, MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
+        DISPLAY_DEVICEW, EnumDisplayDevicesW, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST,
+        MONITORINFOEXW, MonitorFromWindow,
     };
-    use windows::Wdk::Graphics::Direct3D::{
-        D3DKMTCloseAdapter, D3DKMTGetScanLine, D3DKMTOpenAdapterFromGdiDisplayName, D3DKMT_CLOSEADAPTER, D3DKMT_GETSCANLINE,
-        D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME,
-    };
+    use windows::core::PCWSTR;
 
     /// `D3DKMTGetScanLine` on the monitor a window is on. Closes the adapter on drop.
     pub struct Scanline {
@@ -600,27 +737,50 @@ mod win {
             let (monitor, device, rows) = monitor_of(window)?;
             let (adapter, source) = open_adapter(&device)?;
             let id = monitor_id(&device);
-            let scan = Self { adapter, source, monitor, window, device, id, rows, clock };
+            let scan = Self {
+                adapter,
+                source,
+                monitor,
+                window,
+                device,
+                id,
+                rows,
+                clock,
+            };
             // A driver that opens the adapter but refuses the call is as good as none.
             scan.sample()?;
             Some(scan)
         }
 
         pub fn sample(&self) -> Option<Sample> {
-            if self.adapter == 0 { return None; }
-            let mut query = D3DKMT_GETSCANLINE { hAdapter: self.adapter, VidPnSourceId: self.source, ..Default::default() };
+            if self.adapter == 0 {
+                return None;
+            }
+            let mut query = D3DKMT_GETSCANLINE {
+                hAdapter: self.adapter,
+                VidPnSourceId: self.source,
+                ..Default::default()
+            };
             // SAFETY: a valid struct for the call; the adapter handle is open.
             let status = unsafe { D3DKMTGetScanLine(&mut query) };
             let at_ns = self.clock.elapsed().as_nanos() as u64;
-            status.is_ok().then_some(Sample { at_ns, line: query.ScanLine, vblank: query.InVerticalBlank })
+            status.is_ok().then_some(Sample {
+                at_ns,
+                line: query.ScanLine,
+                vblank: query.InVerticalBlank,
+            })
         }
 
         /// Reopens on the new monitor when the window moved to another one. When the new monitor
         /// cannot be opened the old handle is closed (it reads another display's scan) and every
         /// reading fails from then on.
         pub fn follow_window(&mut self) -> Follow {
-            let Some((monitor, device, rows)) = monitor_of(self.window) else { return Follow::Same };
-            if monitor == self.monitor { return Follow::Same; }
+            let Some((monitor, device, rows)) = monitor_of(self.window) else {
+                return Follow::Same;
+            };
+            if monitor == self.monitor {
+                return Follow::Same;
+            }
             self.close();
             let Some((adapter, source)) = open_adapter(&device) else {
                 self.monitor = monitor;
@@ -649,13 +809,19 @@ mod win {
         }
 
         /// The monitor's height in pixels: the rows the beam walks.
-        pub fn rows(&self) -> u32 { self.rows }
+        pub fn rows(&self) -> u32 {
+            self.rows
+        }
 
-        pub fn clock(&self) -> Instant { self.clock }
+        pub fn clock(&self) -> Instant {
+            self.clock
+        }
 
         fn close(&mut self) {
             if self.adapter != 0 {
-                let close = D3DKMT_CLOSEADAPTER { hAdapter: self.adapter };
+                let close = D3DKMT_CLOSEADAPTER {
+                    hAdapter: self.adapter,
+                };
                 // SAFETY: the handle came from the open call and is closed once.
                 let _ = unsafe { D3DKMTCloseAdapter(&close) };
                 self.adapter = 0;
@@ -664,7 +830,9 @@ mod win {
     }
 
     impl Drop for Scanline {
-        fn drop(&mut self) { self.close(); }
+        fn drop(&mut self) {
+            self.close();
+        }
     }
 
     fn monitor_of(window: HWND) -> Option<(HMONITOR, [u16; 32], u32)> {
@@ -673,9 +841,16 @@ mod win {
         let mut info = MONITORINFOEXW::default();
         info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
         // SAFETY: cbSize says which struct this is.
-        if !unsafe { GetMonitorInfoW(monitor, (&mut info as *mut MONITORINFOEXW).cast()) }.as_bool() { return None; }
+        if !unsafe { GetMonitorInfoW(monitor, (&mut info as *mut MONITORINFOEXW).cast()) }.as_bool()
+        {
+            return None;
+        }
         let rect = info.monitorInfo.rcMonitor;
-        Some((monitor, info.szDevice, (rect.bottom - rect.top).max(0) as u32))
+        Some((
+            monitor,
+            info.szDevice,
+            (rect.bottom - rect.top).max(0) as u32,
+        ))
     }
 
     /// `wingdi.h`'s `EDD_GET_DEVICE_INTERFACE_NAME`: `DeviceID` names the monitor's device
@@ -686,11 +861,25 @@ mod win {
     /// with the monitor when the outputs are renamed or another monitor takes the output, or the
     /// output's GDI name when Windows names no monitor there.
     fn monitor_id(device: &[u16; 32]) -> String {
-        let mut monitor = DISPLAY_DEVICEW { cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32, ..Default::default() };
+        let mut monitor = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
         // SAFETY: `cb` names the struct's size, as the call requires; `device` is a GDI output
         // name of the display this process draws on.
-        let found = unsafe { EnumDisplayDevicesW(PCWSTR(device.as_ptr()), 0, &mut monitor, EDD_GET_DEVICE_INTERFACE_NAME) };
-        let path = if found.as_bool() { utf16(&monitor.DeviceID) } else { String::new() };
+        let found = unsafe {
+            EnumDisplayDevicesW(
+                PCWSTR(device.as_ptr()),
+                0,
+                &mut monitor,
+                EDD_GET_DEVICE_INTERFACE_NAME,
+            )
+        };
+        let path = if found.as_bool() {
+            utf16(&monitor.DeviceID)
+        } else {
+            String::new()
+        };
         if path.is_empty() { utf16(device) } else { path }
     }
 
@@ -700,10 +889,15 @@ mod win {
     }
 
     fn open_adapter(device: &[u16; 32]) -> Option<(u32, u32)> {
-        let mut open = D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME { DeviceName: *device, ..Default::default() };
+        let mut open = D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME {
+            DeviceName: *device,
+            ..Default::default()
+        };
         // SAFETY: a valid struct for the call.
         let status = unsafe { D3DKMTOpenAdapterFromGdiDisplayName(&mut open) };
-        status.is_ok().then_some((open.hAdapter, open.VidPnSourceId))
+        status
+            .is_ok()
+            .then_some((open.hAdapter, open.VidPnSourceId))
     }
 }
 
@@ -716,14 +910,21 @@ pub fn collect(scan: &Scanline, window: Duration, every: Duration) -> Vec<Sample
     let clock = scan.clock();
     let end = clock.elapsed() + window;
     let every_ns = every.as_nanos().min(u64::MAX as u128) as u64;
-    let mut samples = Vec::with_capacity((window.as_nanos() / every.as_nanos().max(1)) as usize + 1);
+    let mut samples =
+        Vec::with_capacity((window.as_nanos() / every.as_nanos().max(1)) as usize + 1);
     while clock.elapsed() < end {
-        if let Some(sample) = scan.sample() { samples.push(sample); }
+        if let Some(sample) = scan.sample() {
+            samples.push(sample);
+        }
         let remaining = end.saturating_sub(clock.elapsed());
         let sleep_ns = every_ns.min(remaining.as_nanos().min(u64::MAX as u128) as u64);
-        if sleep_ns == 0 { break; }
+        if sleep_ns == 0 {
+            break;
+        }
         // SAFETY: `SDL_DelayNS` is thread-safe and uses the OS high-resolution waitable timer.
-        unsafe { sdl3_sys::everything::SDL_DelayNS(sleep_ns); }
+        unsafe {
+            sdl3_sys::everything::SDL_DelayNS(sleep_ns);
+        }
     }
     samples
 }
@@ -731,7 +932,11 @@ pub fn collect(scan: &Scanline, window: Duration, every: Duration) -> Vec<Sample
 /// Collects scanline readings with [`collect`] (sleep-paced, near-0% CPU) and calibrates; only
 /// falls back to [`collect_precise`] when too few samples land in each refresh (e.g. >300 Hz).
 #[cfg(windows)]
-pub fn calibrate_scan(scan: &Scanline, window: Duration, every: Duration) -> Result<Beam, CalibrationError> {
+pub fn calibrate_scan(
+    scan: &Scanline,
+    window: Duration,
+    every: Duration,
+) -> Result<Beam, CalibrationError> {
     let samples = collect(scan, window, every);
     match calibrate(&samples, scan.rows()) {
         Err(CalibrationError::NoScan | CalibrationError::Unsteady) => {
@@ -748,12 +953,17 @@ pub fn calibrate_scan(scan: &Scanline, window: Duration, every: Duration) -> Res
 pub fn collect_precise(scan: &Scanline, window: Duration, every: Duration) -> Vec<Sample> {
     let clock = scan.clock();
     let end = clock.elapsed() + window;
-    let mut samples = Vec::with_capacity((window.as_nanos() / every.as_nanos().max(1)) as usize + 1);
+    let mut samples =
+        Vec::with_capacity((window.as_nanos() / every.as_nanos().max(1)) as usize + 1);
     let mut next = clock.elapsed();
     while clock.elapsed() < end {
-        if let Some(sample) = scan.sample() { samples.push(sample); }
+        if let Some(sample) = scan.sample() {
+            samples.push(sample);
+        }
         next += every;
-        while clock.elapsed() < next { std::hint::spin_loop(); }
+        while clock.elapsed() < next {
+            std::hint::spin_loop();
+        }
     }
     samples
 }

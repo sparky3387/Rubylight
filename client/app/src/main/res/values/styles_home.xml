@@ -10,4 +10,11 @@
         <item name="android:fontWeight" tools:targetApi="p">700</item>
         <item name="android:letterSpacing">-0.02</item>
     </style>
+    <style name="TextAppearance.Nightjar.FeatureTitle" parent="TextAppearance.Nightjar.Display">
+        <item name="android:textSize">32sp</item>
+        <item name="android:lineHeight" tools:targetApi="p">37sp</item>
+        <item name="lineHeight">37sp</item>
+        <item name="android:letterSpacing">-0.025</item>
+    </style>
+    <style name="TextAppearance.Nightjar.ContinueTitle" parent="TextAppearance.Nightjar.FeatureTitle" />
 </resources>

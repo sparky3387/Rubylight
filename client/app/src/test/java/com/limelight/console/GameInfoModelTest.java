@@ -323,7 +323,7 @@ public class GameInfoModelTest {
         info.cover(DOOM, file -> called[0] = true);
         info.facts(DOOM, facts -> called[0] = true);
         info.prefetchFacts(Collections.singletonList(DOOM), () -> called[0] = true);
-        Thread.sleep(100);
+        flushExecutors(info);
         assertFalse(called[0]);
 
         Context context = org.robolectric.RuntimeEnvironment.getApplication();
@@ -387,8 +387,15 @@ public class GameInfoModelTest {
     }
 
     private static boolean waitFor(java.util.function.BooleanSupplier condition) throws Exception {
-        for (int i = 0; i < 100 && !condition.getAsBoolean(); i++) Thread.sleep(50);
+        for (int i = 0; i < 1000 && !condition.getAsBoolean(); i++) Thread.sleep(5);
         return condition.getAsBoolean();
+    }
+
+    private static void flushExecutors(GameInfo info) throws Exception {
+        for (String field : new String[] {"readers", "prefetchExecutor", "executor"}) {
+            java.util.concurrent.ExecutorService ex = org.robolectric.util.ReflectionHelpers.getField(info, field);
+            if (ex != null) ex.submit(() -> { }).get(5, java.util.concurrent.TimeUnit.SECONDS);
+        }
     }
 
     @Test
@@ -452,7 +459,7 @@ public class GameInfoModelTest {
         int afterFirst = sends.get();
         // The same keys: the game is not asked again.
         info.prefetchFacts(Collections.singletonList(DOOM), () -> { });
-        Thread.sleep(200);
+        flushExecutors(info);
         assertEquals(afterFirst, sends.get());
         // New keys: asked again.
         now[0] = new GameInfoModel.Keys("", "id2", "secret2");
@@ -504,5 +511,173 @@ public class GameInfoModelTest {
         assertEquals(1, info.downloads());
         assertNull(info.resolve(DOOM, true, false).image);
         assertEquals(1, info.downloads());
+    }
+
+    @Test
+    public void concurrentResolveSerializesSessionAndPreservesMergedFields() throws Exception {
+        File dir = temp();
+        GameInfoModel.Keys both = new GameInfoModel.Keys("sgdb-k", "igdb-id", "igdb-sec");
+        AtomicInteger twitchRequests = new AtomicInteger();
+        AtomicInteger concurrentTransports = new AtomicInteger();
+        AtomicInteger maxConcurrentTransports = new AtomicInteger();
+        java.util.concurrent.CountDownLatch firstLookupEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseFirstLookup = new java.util.concurrent.CountDownLatch(1);
+        boolean[] delayedOnce = {false};
+
+        GameInfo info = new GameInfo(dir, request -> {
+            int active = concurrentTransports.incrementAndGet();
+            maxConcurrentTransports.updateAndGet(prev -> Math.max(prev, active));
+            try {
+                String service = request.optString("service");
+                if (!delayedOnce[0]) {
+                    delayedOnce[0] = true;
+                    firstLookupEntered.countDown();
+                    try {
+                        releaseFirstLookup.await(2, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                if ("twitch".equals(service)) {
+                    twitchRequests.incrementAndGet();
+                    return new GameInfoModel.Reply(200,
+                            "{\"access_token\":\"tok\",\"expires_in\":3600,\"token_type\":\"bearer\"}", null);
+                }
+                if ("steam_grid_db".equals(service)) {
+                    String url = request.optString("url");
+                    if (url.contains("/search/autocomplete/")) {
+                        return new GameInfoModel.Reply(200,
+                                "{\"success\":true,\"data\":[{\"id\":42,\"name\":\"Doom\"}]}", null);
+                    }
+                    if (url.contains("/grids/game/")) {
+                        return new GameInfoModel.Reply(200,
+                                "{\"success\":true,\"data\":[{\"id\":1,\"score\":5,\"url\":\"https://example.invalid/c.png\"}]}",
+                                null);
+                    }
+                    return new GameInfoModel.Reply(200, "{\"success\":true,\"data\":[]}", null);
+                }
+                if ("igdb".equals(service)) {
+                    if (request.optString("url").contains("game_time_to_beats")) {
+                        return new GameInfoModel.Reply(200, "[{\"id\":1,\"game_id\":7,\"normally\":36000}]", null);
+                    }
+                    return new GameInfoModel.Reply(200,
+                            "[{\"id\":7,\"name\":\"Doom\",\"genres\":[{\"id\":1,\"name\":\"Shooter\"}]}]", null);
+                }
+                return new GameInfoModel.Reply(200, "[]", null);
+            } finally {
+                concurrentTransports.decrementAndGet();
+            }
+        }, () -> both, false);
+        info.setSleeper(GameInfoModelTest::advanceClock);
+
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(3);
+        try {
+            java.util.concurrent.Future<GameInfo.Entry> art1 = pool.submit(() -> info.resolve(DOOM, true, false));
+            assertTrue(firstLookupEntered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+            java.util.concurrent.Future<GameInfo.Entry> facts = pool.submit(() -> info.resolve(DOOM, false, true));
+            java.util.concurrent.Future<GameInfo.Entry> art2 = pool.submit(() -> info.resolve(DOOM, true, false));
+            Thread.sleep(15);
+            releaseFirstLookup.countDown();
+
+            assertNotNull(art1.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertNotNull(facts.get(5, java.util.concurrent.TimeUnit.SECONDS));
+            assertNotNull(art2.get(5, java.util.concurrent.TimeUnit.SECONDS));
+
+            assertEquals("lookups must never run concurrently on shared session/cache", 1, maxConcurrentTransports.get());
+            assertTrue("twitch OAuth token should be fetched at most once via shared session", twitchRequests.get() <= 1);
+
+            File recordFile = new File(dir, GameInfoModel.files("name:doom", null)[0]);
+            JSONObject merged = new JSONObject(new String(Files.readAllBytes(recordFile.toPath()), StandardCharsets.UTF_8));
+            assertEquals("https://example.invalid/c.png", merged.optString("cover"));
+            assertEquals("Shooter", merged.getJSONObject("facts").getJSONArray("genres").getString(0));
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    @Test
+    public void prefetchFactsDeduplicatesRepeatedBatchesAndCanCancel() throws Exception {
+        File dir = temp();
+        java.util.concurrent.ConcurrentHashMap<String, AtomicInteger> lookups = new java.util.concurrent.ConcurrentHashMap<>();
+        java.util.concurrent.CountDownLatch gateEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch gateRelease = new java.util.concurrent.CountDownLatch(1);
+
+        GameInfo info = new GameInfo(dir, request -> {
+            if ("twitch".equals(request.optString("service"))) {
+                return new GameInfoModel.Reply(200,
+                        "{\"access_token\":\"tok\",\"expires_in\":3600,\"token_type\":\"bearer\"}", null);
+            }
+            if ("igdb".equals(request.optString("service")) && !request.optString("url").contains("game_time_to_beats")) {
+                String body = request.optString("body");
+                String key = body.contains("Alpha") ? "Alpha" : body.contains("Beta") ? "Beta" : "Gamma";
+                lookups.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet();
+                if ("Alpha".equals(key)) {
+                    gateEntered.countDown();
+                    try {
+                        gateRelease.await(2, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return new GameInfoModel.Reply(200,
+                        "[{\"id\":7,\"name\":\"" + key + "\",\"genres\":[{\"id\":1,\"name\":\"Action\"}]}]", null);
+            }
+            return new GameInfoModel.Reply(200, "[]", null);
+        }, () -> IGDB, true);
+        info.setSleeper(GameInfoModelTest::advanceClock);
+
+        List<GameInfo.Game> batch = Arrays.asList(
+                new GameInfo.Game("Alpha", null, null, null),
+                new GameInfo.Game("Beta", null, null, null),
+                new GameInfo.Game("Gamma", null, null, null));
+        info.prefetchFacts(batch, () -> { });
+        assertTrue(gateEntered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        for (int i = 0; i < 4; i++) {
+            info.prefetchFacts(batch, () -> { });
+        }
+        gateRelease.countDown();
+        assertTrue(waitFor(() -> lookups.getOrDefault("Gamma", new AtomicInteger()).get() >= 1));
+        flushExecutors(info);
+        assertEquals(1, lookups.get("Alpha").get());
+        assertEquals(1, lookups.get("Beta").get());
+        assertEquals(1, lookups.get("Gamma").get());
+
+        // Cancellation clears queued games and suppresses callback delivery.
+        java.util.concurrent.CountDownLatch secondGate = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch secondRelease = new java.util.concurrent.CountDownLatch(1);
+        AtomicInteger canceledCallbacks = new AtomicInteger();
+        GameInfo cancelable = new GameInfo(temp(), request -> {
+            if ("twitch".equals(request.optString("service"))) {
+                return new GameInfoModel.Reply(200,
+                        "{\"access_token\":\"tok\",\"expires_in\":3600,\"token_type\":\"bearer\"}", null);
+            }
+            if ("igdb".equals(request.optString("service")) && !request.optString("url").contains("game_time_to_beats")) {
+                String body = request.optString("body");
+                String key = body.contains("One") ? "One" : "Two";
+                lookups.computeIfAbsent(key, k -> new AtomicInteger()).incrementAndGet();
+                if ("One".equals(key)) {
+                    secondGate.countDown();
+                    try {
+                        secondRelease.await(2, java.util.concurrent.TimeUnit.SECONDS);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return new GameInfoModel.Reply(200,
+                        "[{\"id\":9,\"name\":\"" + key + "\",\"genres\":[{\"id\":1,\"name\":\"Indie\"}]}]", null);
+            }
+            return new GameInfoModel.Reply(200, "[]", null);
+        }, () -> IGDB, true);
+        cancelable.setSleeper(GameInfoModelTest::advanceClock);
+        cancelable.prefetchFacts(Arrays.asList(
+                new GameInfo.Game("One", null, null, null),
+                new GameInfo.Game("Two", null, null, null)), canceledCallbacks::incrementAndGet);
+        assertTrue(secondGate.await(2, java.util.concurrent.TimeUnit.SECONDS));
+        cancelable.cancelPrefetch();
+        secondRelease.countDown();
+        flushExecutors(cancelable);
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+        assertNull("queued item after cancelPrefetch must not run", lookups.get("Two"));
+        assertEquals("cancelled callback must not fire", 0, canceledCallbacks.get());
     }
 }

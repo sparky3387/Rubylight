@@ -121,13 +121,14 @@ public class PairingApprovalTest {
             ActionSheet without = HostMenu.build(screen, pc("pc"), PcGridAdapter.RowState.READY, null, chosen::add);
             without.show();
             View content = without.findViewById(android.R.id.content);
-            MaterialButton dimmed = row(content, label);
-            assertNotNull("Findable without the grant", dimmed);
-            assertEquals(HostMenu.DISABLED_ALPHA, dimmed.getAlpha(), 0f);
+            MaterialButton locked = row(content, label);
+            assertNotNull("Findable without the grant", locked);
+            assertEquals("Permission guidance stays legible", 1f, locked.getAlpha(), 0f);
+            assertTrue(locked.isClickable() && locked.isFocusable());
             assertTrue("It names the permission", reason.contains("Approve new devices"));
             assertTrue("It points to the Devices page", reason.contains("Devices"));
             assertTrue(containsText(content, reason));
-            dimmed.performClick();
+            locked.performClick();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             assertEquals(List.of(HostMenu.PAIR_ANOTHER), chosen);
             chosen.clear();

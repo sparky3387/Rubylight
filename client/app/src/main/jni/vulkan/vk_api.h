@@ -102,6 +102,8 @@
 // but nothing depends on them (only traces use the queries, and a fence can be waited on
 // instead), so a device missing one still renders.
 #define VK_OPTIONAL_DEVICE_FUNCTIONS(X) \
+    X(vkGetSwapchainStatusKHR) \
+    X(vkGetImageSubresourceLayout2EXT) \
     X(vkSetHdrMetadataEXT) \
     X(vkGetPastPresentationTimingGOOGLE) \
     X(vkImportSemaphoreFdKHR) \
@@ -143,6 +145,10 @@ struct CustomVulkanDriver {
     }
 
     const char* errorMessage() const {
+        if (loaded != nullptr) {
+            // Pair acquire load with hook_impl / driver.cpp release store so error text is visible.
+            (void)__atomic_load_n(loaded, __ATOMIC_ACQUIRE);
+        }
         return (error != nullptr && error[0] != '\0') ? error : openError;
     }
 };

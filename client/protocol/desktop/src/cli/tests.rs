@@ -31,7 +31,10 @@ fn a_pairing_link_is_an_argument_of_its_own() {
     assert_eq!(args(&[huge.as_str()]), Ok(Parsed::Link(huge.clone())));
     // Any other positional argument stays the error it was.
     assert_eq!(args(&["ruby"]), Err("unknown argument ruby".into()));
-    assert_eq!(args(&["rubylightning"]), Err("unknown argument rubylightning".into()));
+    assert_eq!(
+        args(&["rubylightning"]),
+        Err("unknown argument rubylightning".into())
+    );
 }
 
 #[test]
@@ -49,11 +52,14 @@ fn a_link_cannot_add_arguments_and_errors_do_not_repeat_it() {
     }
 }
 
+// Linux and macOS (POSIX/unix): construct non-UTF-8 OsString bytes via OsStringExt.
 #[cfg(unix)]
 #[test]
 fn a_link_that_is_not_text_is_refused_without_being_repeated() {
     use std::os::unix::ffi::OsStringExt;
-    let parsed = parse([OsString::from_vec(b"rubylight://pair?otp=4821\xff".to_vec())]);
+    let parsed = parse([OsString::from_vec(
+        b"rubylight://pair?otp=4821\xff".to_vec(),
+    )]);
     assert_eq!(parsed, Ok(Parsed::Link(String::new())));
 }
 
@@ -107,16 +113,38 @@ fn options_of(list: &[&str]) -> StreamOptions {
 #[test]
 fn moondecks_moonlight_qt_command_line_starts_the_stream_with_its_options() {
     let parsed = args(&[
-        "--audio-config", "7.1-surround", "--resolution", "2560x1440", "--fps", "120", "--hdr", "--bitrate", "60000",
-        "--no-quit-after", "--performance-overlay", "--no-vsync", "--frame-pacing", "--video-codec", "HEVC",
-        "stream", "Gaming PC", "Steam Big Picture",
+        "--audio-config",
+        "7.1-surround",
+        "--resolution",
+        "2560x1440",
+        "--fps",
+        "120",
+        "--hdr",
+        "--bitrate",
+        "60000",
+        "--no-quit-after",
+        "--performance-overlay",
+        "--no-vsync",
+        "--frame-pacing",
+        "--video-codec",
+        "HEVC",
+        "stream",
+        "Gaming PC",
+        "Steam Big Picture",
     ]);
     let launch = match parsed {
         Ok(Parsed::Launch(launch)) => launch,
         other => panic!("{other:?}"),
     };
     // moonlight-qt closes once its command-line stream ends.
-    assert_eq!((launch.host.as_str(), launch.app.as_deref(), launch.quit_on_exit), ("Gaming PC", Some("Steam Big Picture"), true));
+    assert_eq!(
+        (
+            launch.host.as_str(),
+            launch.app.as_deref(),
+            launch.quit_on_exit
+        ),
+        ("Gaming PC", Some("Steam Big Picture"), true)
+    );
     let wanted = StreamOptions {
         resolution: Some((2560, 1440)),
         fps: Some(120),
@@ -135,33 +163,102 @@ fn moondecks_moonlight_qt_command_line_starts_the_stream_with_its_options() {
 
 #[test]
 fn moonlight_qt_options_follow_its_spelling_and_the_last_one_wins() {
-    assert_eq!(options_of(&["stream", "pc", "app", "--hdr", "--no-hdr"]).hdr, Some(false));
-    assert_eq!(options_of(&["--no-hdr", "--hdr", "--host", "pc"]).hdr, Some(true));
-    assert_eq!(options_of(&["--1080", "stream", "pc", "app"]).resolution, Some((1920, 1080)));
-    assert_eq!(options_of(&["--resolution=1280X800", "--4K", "stream", "pc", "app"]).resolution, Some((3840, 2160)));
-    assert_eq!(options_of(&["--video-codec", "h.264", "stream", "pc", "app"]).codec, Some(CodecPreference::H264));
-    assert_eq!(options_of(&["--video-codec=AV1", "stream", "pc", "app"]).codec, Some(CodecPreference::Av1));
-    assert_eq!(options_of(&["--video-codec", "auto", "stream", "pc", "app"]).codec, Some(CodecPreference::Auto));
-    assert_eq!(options_of(&["--video-decoder", "hardware", "stream", "pc", "app"]).decoder, Some(DecoderPreference::Auto));
-    assert_eq!(options_of(&["--display-mode", "borderless", "stream", "pc", "app"]).window_mode, Some(WindowMode::Borderless));
-    assert_eq!(options_of(&["--capture-system-keys", "fullscreen", "stream", "pc", "app"]).system_keys, Some((true, true)));
-    assert_eq!(options_of(&["--packet-size=8192", "stream", "pc", "app"]).packet_size, Some(8192));
-    assert_eq!(options_of(&["--mute-on-focus-loss", "stream", "pc", "app"]).mute_on_focus_loss, Some(true));
-    assert_eq!(options_of(&["--no-mute-on-focus-loss", "stream", "pc", "app"]).mute_on_focus_loss, Some(false));
+    assert_eq!(
+        options_of(&["stream", "pc", "app", "--hdr", "--no-hdr"]).hdr,
+        Some(false)
+    );
+    assert_eq!(
+        options_of(&["--no-hdr", "--hdr", "--host", "pc"]).hdr,
+        Some(true)
+    );
+    assert_eq!(
+        options_of(&["--1080", "stream", "pc", "app"]).resolution,
+        Some((1920, 1080))
+    );
+    assert_eq!(
+        options_of(&["--resolution=1280X800", "--4K", "stream", "pc", "app"]).resolution,
+        Some((3840, 2160))
+    );
+    assert_eq!(
+        options_of(&["--video-codec", "h.264", "stream", "pc", "app"]).codec,
+        Some(CodecPreference::H264)
+    );
+    assert_eq!(
+        options_of(&["--video-codec=AV1", "stream", "pc", "app"]).codec,
+        Some(CodecPreference::Av1)
+    );
+    assert_eq!(
+        options_of(&["--video-codec", "auto", "stream", "pc", "app"]).codec,
+        Some(CodecPreference::Auto)
+    );
+    assert_eq!(
+        options_of(&["--video-decoder", "hardware", "stream", "pc", "app"]).decoder,
+        Some(DecoderPreference::Auto)
+    );
+    assert_eq!(
+        options_of(&["--display-mode", "borderless", "stream", "pc", "app"]).window_mode,
+        Some(WindowMode::Borderless)
+    );
+    assert_eq!(
+        options_of(&["--capture-system-keys", "fullscreen", "stream", "pc", "app"]).system_keys,
+        Some((true, true))
+    );
+    assert_eq!(
+        options_of(&["--packet-size=8192", "stream", "pc", "app"]).packet_size,
+        Some(8192)
+    );
+    assert_eq!(
+        options_of(&["--mute-on-focus-loss", "stream", "pc", "app"]).mute_on_focus_loss,
+        Some(true)
+    );
+    assert_eq!(
+        options_of(&["--no-mute-on-focus-loss", "stream", "pc", "app"]).mute_on_focus_loss,
+        Some(false)
+    );
     // The action is found anywhere among the words, in any case, as moonlight-qt finds it.
-    assert_eq!(args(&["STREAM", "pc", "Desktop"]), Ok(Parsed::Launch(launch_of("pc", "Desktop"))));
+    assert_eq!(
+        args(&["STREAM", "pc", "Desktop"]),
+        Ok(Parsed::Launch(launch_of("pc", "Desktop")))
+    );
     // moonlight-qt's options Nightjar has no setting for are taken, so its command lines start.
-    for unused in ["--keep-awake", "--no-mouse-buttons-swap", "--touchscreen-trackpad", "--reverse-scroll-direction"] {
-        assert_eq!(options_of(&[unused, "stream", "pc", "app"]), StreamOptions::default(), "{unused}");
+    for unused in [
+        "--keep-awake",
+        "--no-mouse-buttons-swap",
+        "--touchscreen-trackpad",
+        "--reverse-scroll-direction",
+    ] {
+        assert_eq!(
+            options_of(&[unused, "stream", "pc", "app"]),
+            StreamOptions::default(),
+            "{unused}"
+        );
     }
 }
 
 #[test]
 fn moonlight_qts_list_names_a_host_and_takes_only_verbose() {
     // MoonDeck's call (its moonlightproxy.py `get_apps`).
-    assert_eq!(args(&["list", "Gaming PC"]), Ok(Parsed::List(List { host: "Gaming PC".into(), verbose: false })));
-    assert_eq!(args(&["--verbose", "LIST", "pc"]), Ok(Parsed::List(List { host: "pc".into(), verbose: true })));
-    assert_eq!(args(&["list", "pc", "extra"]), Ok(Parsed::List(List { host: "pc".into(), verbose: false })));
+    assert_eq!(
+        args(&["list", "Gaming PC"]),
+        Ok(Parsed::List(List {
+            host: "Gaming PC".into(),
+            verbose: false
+        }))
+    );
+    assert_eq!(
+        args(&["--verbose", "LIST", "pc"]),
+        Ok(Parsed::List(List {
+            host: "pc".into(),
+            verbose: true
+        }))
+    );
+    assert_eq!(
+        args(&["list", "pc", "extra"]),
+        Ok(Parsed::List(List {
+            host: "pc".into(),
+            verbose: false
+        }))
+    );
     for wrong in [
         &["list"][..],
         &["list", " "],
@@ -180,8 +277,15 @@ fn moonlight_qts_list_names_a_host_and_takes_only_verbose() {
 
 #[test]
 fn list_prints_one_app_name_a_line_without_host_actions() {
-    let terminate = App { control: AppControl::Terminate, ..app(3, "E16C", "Terminate") };
-    let apps = vec![app(1, "", "Desktop"), app(2, "5E1F-77", "Steam Big Picture"), terminate];
+    let terminate = App {
+        control: AppControl::Terminate,
+        ..app(3, "E16C", "Terminate")
+    };
+    let apps = vec![
+        app(1, "", "Desktop"),
+        app(2, "5E1F-77", "Steam Big Picture"),
+        terminate,
+    ];
     assert_eq!(app_names(&apps), "Desktop\nSteam Big Picture\n");
     assert_eq!(app_names(&[]), "");
 }
@@ -190,14 +294,27 @@ fn list_prints_one_app_name_a_line_without_host_actions() {
 fn list_errors_carry_moonlight_qts_exit_codes() {
     use nightjar_core::http::Error;
     let refused = Error::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
-    assert_eq!(list_error(&refused, "pc"), ("Failed to connect to pc".to_owned(), LIST_NO_PC));
+    assert_eq!(
+        list_error(&refused, "pc"),
+        ("Failed to connect to pc".to_owned(), LIST_NO_PC)
+    );
     assert_eq!(list_error(&Error::NotPaired, "pc").1, LIST_NO_PC);
-    assert!(list_error(&Error::NotPaired, "pc").0.starts_with("Computer pc has not been paired."));
+    assert!(
+        list_error(&Error::NotPaired, "pc")
+            .0
+            .starts_with("Computer pc has not been paired.")
+    );
     assert_eq!(list_error(&Error::CertificateMismatch, "pc").1, LIST_FAILED);
 }
 
 fn launch_of(host: &str, app: &str) -> Launch {
-    Launch { host: host.into(), app: Some(app.into()), quit_on_exit: true, join: None, options: StreamOptions::default() }
+    Launch {
+        host: host.into(),
+        app: Some(app.into()),
+        quit_on_exit: true,
+        join: None,
+        options: StreamOptions::default(),
+    }
 }
 
 #[test]
@@ -230,13 +347,24 @@ fn wrong_moonlight_qt_command_lines_are_errors() {
 
 #[test]
 fn moonlight_qt_options_change_one_streams_settings_as_moonlight_qt_does() {
-    let saved = Settings { width: 1920, height: 1080, fps: 60, bitrate_kbps: 40000, frame_pacing: FramePacing::Latency, ..Default::default() };
+    let saved = Settings {
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        bitrate_kbps: 40000,
+        frame_pacing: FramePacing::Latency,
+        ..Default::default()
+    };
     let mut settings = saved.clone();
     StreamOptions::default().apply(&mut settings);
     assert_eq!(settings, saved);
     // A resolution or rate without a bitrate gets the bitrate for them.
     let mut settings = saved.clone();
-    StreamOptions { fps: Some(120), ..Default::default() }.apply(&mut settings);
+    StreamOptions {
+        fps: Some(120),
+        ..Default::default()
+    }
+    .apply(&mut settings);
     assert_eq!((settings.fps, settings.bitrate_kbps), (120, 0));
     let mut settings = saved.clone();
     let options = StreamOptions {
@@ -255,7 +383,10 @@ fn moonlight_qt_options_change_one_streams_settings_as_moonlight_qt_does() {
     };
     options.apply(&mut settings);
     assert!(settings.mute_on_focus_loss, "--mute-on-focus-loss");
-    assert_eq!((settings.width, settings.height, settings.bitrate_kbps), (2560, 1600, 80000));
+    assert_eq!(
+        (settings.width, settings.height, settings.bitrate_kbps),
+        (2560, 1600, 80000)
+    );
     assert_eq!(settings.packet_size, 8192, "the run's jumbo packet size");
     assert!(settings.hdr && !settings.vsync && settings.overlay);
     assert_eq!(settings.frame_pacing, FramePacing::Smoothness);
@@ -263,10 +394,21 @@ fn moonlight_qt_options_change_one_streams_settings_as_moonlight_qt_does() {
     assert_eq!(settings.mouse_mode, MouseMode::Absolute);
     assert!(settings.capture_system_keys && !settings.system_keys_fullscreen_only);
     // A pacing already chosen that waits for the refresh stays; off is the lowest latency.
-    let mut settings = Settings { frame_pacing: FramePacing::CapFps, ..saved.clone() };
-    StreamOptions { frame_pacing: Some(true), ..Default::default() }.apply(&mut settings);
+    let mut settings = Settings {
+        frame_pacing: FramePacing::CapFps,
+        ..saved.clone()
+    };
+    StreamOptions {
+        frame_pacing: Some(true),
+        ..Default::default()
+    }
+    .apply(&mut settings);
     assert_eq!(settings.frame_pacing, FramePacing::CapFps);
-    StreamOptions { frame_pacing: Some(false), ..Default::default() }.apply(&mut settings);
+    StreamOptions {
+        frame_pacing: Some(false),
+        ..Default::default()
+    }
+    .apply(&mut settings);
     assert_eq!(settings.frame_pacing, FramePacing::Latency);
 }
 
@@ -318,9 +460,11 @@ fn ambiguous_and_unpaired_hosts_are_errors() {
     ];
     assert!(find_host(twins, "pc").unwrap_err().contains("UUID"));
     let unpaired = vec![entry(1, "a", "PC", None, false)];
-    assert!(find_host(unpaired, "PC")
-        .unwrap_err()
-        .contains("not paired"));
+    assert!(
+        find_host(unpaired, "PC")
+            .unwrap_err()
+            .contains("not paired")
+    );
 }
 
 fn app(id: i32, uuid: &str, name: &str) -> App {
@@ -349,9 +493,11 @@ fn apps_match_by_uuid_then_name() {
     ];
     assert_eq!(found(&apps, "desktop"), Ok(1));
     assert_eq!(found(&apps, "5e1f-77"), Ok(2));
-    assert!(found(&apps, "steam big picture")
-        .unwrap_err()
-        .contains("UUID"));
+    assert!(
+        found(&apps, "steam big picture")
+            .unwrap_err()
+            .contains("UUID")
+    );
     assert!(found(&apps, "Cyberpunk").unwrap_err().contains("Cyberpunk"));
 }
 
@@ -362,9 +508,11 @@ fn host_actions_are_no_apps_to_stream() {
         ..app(9, "E16C", "Terminate")
     };
     let apps = vec![app(1, "", "Desktop"), terminate];
-    assert!(found(&apps, "terminate")
-        .unwrap_err()
-        .contains("not an app to stream"));
+    assert!(
+        found(&apps, "terminate")
+            .unwrap_err()
+            .contains("not an app to stream")
+    );
     assert!(found(&apps, "e16c").is_err());
 }
 
@@ -518,7 +666,10 @@ fn a_launch_the_launcher_drops_ends_the_start() {
 fn the_start_waits_for_the_replace_prompt_and_its_cancel_closes() {
     let apps = || vec![app(1, "", "Steam"), app(5, "", "Desktop")];
     let refused = || running(apps(), Some((1, None)), true);
-    let confirming = || Seen { confirming: true, ..refused() };
+    let confirming = || Seen {
+        confirming: true,
+        ..refused()
+    };
     for confirm in [true, false] {
         let mut c = cli(Some("desktop"), false);
         assert_eq!(c.next(&refused()), Step::Launch(7, 5, false));
@@ -527,7 +678,13 @@ fn the_start_waits_for_the_replace_prompt_and_its_cancel_closes() {
         assert_eq!(c.next(&confirming()), Step::Wait);
         if confirm {
             // The launch with the answer gets the full limit.
-            assert_eq!(c.next(&Seen { busy: true, ..refused() }), Step::Wait);
+            assert_eq!(
+                c.next(&Seen {
+                    busy: true,
+                    ..refused()
+                }),
+                Step::Wait
+            );
             c.streaming_began();
             assert_eq!(c.next(&refused()), Step::Wait);
         } else {
@@ -656,7 +813,10 @@ fn quit_on_exit_closes_after_the_stream_and_keeps_its_error() {
 
 #[test]
 fn an_app_matches_its_name_without_the_legacy_ordering_prefix() {
-    let apps = vec![app(1, "", "\u{200b}\u{200c}MoonDeckStream"), app(2, "", "Desktop")];
+    let apps = vec![
+        app(1, "", "\u{200b}\u{200c}MoonDeckStream"),
+        app(2, "", "Desktop"),
+    ];
     assert_eq!(found(&apps, "MoonDeckStream"), Ok(1));
     assert_eq!(found(&apps, "\u{200b}Desktop"), Ok(2));
 }
@@ -682,7 +842,9 @@ fn the_second_screens_command_line_is_a_frontend_start_with_its_monitor() {
 fn a_joined_game_goes_to_the_second_screen_by_its_id() {
     use nightjar_core::http::{App, AppControl};
     use nightjar_desktop_config::config::HostRecord;
-    use nightjar_desktop_media::second_screen::{args, joined_running, split_flag, split_join, target};
+    use nightjar_desktop_media::second_screen::{
+        args, joined_running, split_flag, split_join, target,
+    };
     let mk_app = |name: &str, id: i32, uuid: &str, control: AppControl| App {
         name: name.into(),
         id,
@@ -698,7 +860,10 @@ fn a_joined_game_goes_to_the_second_screen_by_its_id() {
     assert_eq!(join, Ok(Some(77)));
     let (rest, point) = split_flag(rest);
     assert_eq!(point, Ok(Some((0, 0))));
-    assert!(matches!(crate::cli::parse(rest), Ok(crate::cli::Parsed::Launch(_))));
+    assert!(matches!(
+        crate::cli::parse(rest),
+        Ok(crate::cli::Parsed::Launch(_))
+    ));
     for bad in [
         &["--second-screen-join=x"][..],
         &["--second-screen-join="],
@@ -707,11 +872,19 @@ fn a_joined_game_goes_to_the_second_screen_by_its_id() {
         let (rest, join) = split_join(os(bad));
         assert!(join.is_err() && rest.is_empty(), "{bad:?}");
     }
-    let pc = HostRecord { unique_id: "PC-UUID".into(), ..HostRecord::default() };
+    let pc = HostRecord {
+        unique_id: "PC-UUID".into(),
+        ..HostRecord::default()
+    };
     let resume = mk_app("Resume", 9, "RESUME-UUID", AppControl::Resume);
     let game = mk_app("Game", 77, "GAME-UUID", AppControl::None);
     assert_eq!(
-        target(&pc, &resume, &[resume.clone(), game], joined_running(None, Some(77))),
+        target(
+            &pc,
+            &resume,
+            &[resume.clone(), game],
+            joined_running(None, Some(77))
+        ),
         Ok(("PC-UUID".into(), "GAME-UUID".into()))
     );
     assert_eq!(
@@ -753,14 +926,103 @@ fn disable_ui_gamepad_flag_splits_cleanly_for_gui_and_stream_launches() {
         "Desktop",
     ]));
     assert!(disabled);
-    assert!(matches!(parse(rest), Ok(Parsed::Launch(l)) if l.host == "Office" && l.app.as_deref() == Some("Desktop")));
+    assert!(
+        matches!(parse(rest), Ok(Parsed::Launch(l)) if l.host == "Office" && l.app.as_deref() == Some("Desktop"))
+    );
 
     let (rest, disabled) = split_disable_ui_gamepad(os(&["--host", "Office"]));
     assert!(!disabled);
     assert!(matches!(parse(rest), Ok(Parsed::Launch(l)) if l.host == "Office"));
 
     // Pairing link stays standalone and untouched.
-    let (rest, disabled) = split_disable_ui_gamepad(os(&["rubylight://pair?otp=1234", "--disable-ui-gamepad"]));
+    let (rest, disabled) =
+        split_disable_ui_gamepad(os(&["rubylight://pair?otp=1234", "--disable-ui-gamepad"]));
     assert!(!disabled);
     assert_eq!(rest.len(), 2);
+}
+
+#[test]
+fn second_screen_join_launches_immediately_via_host_seen_without_waiting_for_applist() {
+    use crate::hosts::{Apps, Hosts, Reach};
+    use nightjar_desktop_config::config::HostRecord;
+    use std::sync::Arc;
+
+    for (apps, cli_app) in [
+        (Apps::NotLoaded, Some("GAME-UUID".to_owned())),
+        (
+            Apps::Loaded(Arc::new(vec![app(77, "GAME-UUID", "Game")])),
+            Some("GAME-UUID".to_owned()),
+        ),
+        (Apps::Loading, None),
+    ] {
+        let mut hosts = Hosts::without_discovery(
+            vec![HostRecord {
+                unique_id: "uid-1".into(),
+                name: "PC".into(),
+                server_certificate: Some("CERT".into()),
+                ..Default::default()
+            }],
+            Arc::new(|| {}),
+        );
+        let id = hosts.list[0].id;
+        let info_xml = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><hostname>PC</hostname><uniqueid>uid-1</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state></root>"#;
+        hosts.list[0].reach = Reach::Online;
+        hosts.list[0].info = Some(
+            nightjar_core::http::ServerInfo::parse(info_xml, 47989).expect("valid host serverinfo"),
+        );
+        hosts.list[0].apps = apps;
+
+        let mut c = CliLaunch::new(
+            Launch {
+                host: "uid-1".into(),
+                app: cli_app,
+                quit_on_exit: true,
+                join: Some(77),
+                options: StreamOptions::default(),
+            },
+            &hosts,
+        )
+        .expect("paired saved host resolves");
+
+        let host_seen = c.host_seen(&hosts).expect("host is visible");
+        assert!(matches!(host_seen.apps, AppsSeen::NotLoaded));
+        assert_eq!(
+            c.next(&Seen {
+                identity: true,
+                host: Some(host_seen),
+                message: None,
+                busy: false,
+                confirming: false,
+            }),
+            Step::Launch(id, 77, true),
+            "--second-screen-join must launch immediately without stalling on LoadApps"
+        );
+    }
+}
+
+#[test]
+fn split_mcp_bridge_defaults_dev_off_and_parses_opt_in_flag() {
+    let (rest, cfg) = split_mcp_bridge(vec![
+        OsString::from("--enable-mcp-bridge"),
+        OsString::from("--host"),
+        OsString::from("PC"),
+    ])
+    .unwrap();
+    assert_eq!(rest, vec![OsString::from("--host"), OsString::from("PC")]);
+    assert!(cfg.enabled);
+    assert!(!cfg.allow_control);
+    assert!(!cfg.allow_dev);
+
+    let (rest, cfg) = split_mcp_bridge(vec![
+        OsString::from("--enable-mcp-bridge"),
+        OsString::from("--mcp-allow-control"),
+        OsString::from("--mcp-allow-dev"),
+        OsString::from("--mcp-socket=/tmp/nj.sock"),
+    ])
+    .unwrap();
+    assert!(rest.is_empty());
+    assert!(cfg.enabled);
+    assert!(cfg.allow_control);
+    assert!(cfg.allow_dev);
+    assert_eq!(cfg.socket, Some(std::path::PathBuf::from("/tmp/nj.sock")));
 }

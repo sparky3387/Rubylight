@@ -13,6 +13,7 @@ struct vec2 {
 };
 static vec2 operator-(vec2 a, vec2 b) { return {a.x - b.x, a.y - b.y}; }
 #include "../../main/jni/pyrowave-renderer/shaders/rotation.glsl"
+#include "../../main/jni/pyrowave-renderer/shaders_spv.h"
 
 static void same(float actual, float expected) {
     assert(std::abs(actual - expected) < 0.00001f);
@@ -212,7 +213,18 @@ static void dataspaceSymbolLookup() {
     assert(pyroFindSymbol(name, noNativewindow, lookup) == &setter);
 }
 
+static void warpRedraws() {
+    assert(pyroCanRedraw(false, PYRO_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH));
+    assert(pyroCanRedraw(false, PYRO_PRESENT_MODE_MAILBOX));
+    assert(pyroCanRedraw(true, PYRO_PRESENT_MODE_FIFO));
+    assert(!pyroCanRedraw(false, PYRO_PRESENT_MODE_FIFO));
+}
+
 static void swapchainImageCounts() {
+    // Shared presentation updates the one image already on display.
+    assert(pyroSwapchainImageCount(3, 0, PYRO_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH) == 1);
+    assert(pyroSwapchainImageCount(2, 8, PYRO_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH) == 1);
+
     // Android FIFO WSI exposes minImageCount == 3 without MAILBOX: must not add +1 (no 4th queue slot).
     assert(pyroSwapchainImageCount(3, 0, PYRO_PRESENT_MODE_FIFO) == 3);
     assert(pyroSwapchainImageCount(3, 8, PYRO_PRESENT_MODE_FIFO) == 3);
@@ -242,6 +254,7 @@ static void swapchainImageCounts() {
 
 int main() {
     swapchainFormatSelection();
+    warpRedraws();
     swapchainImageCounts();
     dataspaceSymbolLookup();
     rotationMapping();
@@ -277,4 +290,14 @@ int main() {
     assert(pyroUpscalingReason(UPSCALE_SGSR, false, 1920, 1080, smaller, true) == UPSCALING_NOT_NEEDED);
     const auto mixed = pyroViewport(1920, 1080, 2560, 720, true);
     assert(pyroUpscalingReason(UPSCALE_SGSR, false, 1920, 1080, mixed, true) == UPSCALING_NOT_NEEDED);
+
+    // ANB-14: PyroWaveColorParams carries the HLG transfer flag and matches regenerated SPIR-V blobs.
+    PyroWaveColorParams hlgParams{1, 1, 1, 0, 1};
+    assert(hlgParams.hlg == 1);
+    static_assert(sizeof(PyroWaveColorParams) == 20 && offsetof(PyroWaveColorParams, hlg) == 16);
+    assert(sizeof(fullscreen_vert_spv) > 16 && fullscreen_vert_spv[0] == 0x07230203u);
+    assert(sizeof(planar_csc_frag_spv) > 16 && planar_csc_frag_spv[0] == 0x07230203u);
+    assert(sizeof(sgsr_frag_spv) > 16 && sgsr_frag_spv[0] == 0x07230203u);
+    assert(sizeof(planar_csc_warp_frag_spv) > 16 && planar_csc_warp_frag_spv[0] == 0x07230203u);
+    assert(sizeof(sgsr_warp_frag_spv) > 16 && sgsr_warp_frag_spv[0] == 0x07230203u);
 }

@@ -77,7 +77,11 @@ impl SetHardwareCursorRequest {
         if (self.section_bytes as usize) < cursor::SECTION_BYTES {
             return Err(WireError::Invalid("section size"));
         }
-        if self.section == 0 || self.event == 0 {
+        if self.section == 0
+            || self.event == 0
+            || self.section == u64::MAX
+            || self.event == u64::MAX
+        {
             return Err(WireError::Invalid("handle"));
         }
         if self.section == self.event {

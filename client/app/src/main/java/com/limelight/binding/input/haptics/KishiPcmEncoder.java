@@ -27,6 +27,11 @@ public final class KishiPcmEncoder {
     private static final int RING_MASK = RING_SIZE - 1;
     private static final double CUTOFF_HZ = 1600.0;
 
+    /** Receives encoded 64-byte packets one at a time without allocating a list or per-packet arrays. */
+    public interface PacketConsumer {
+        void accept(byte[] packet);
+    }
+
     private final float[] kernel;
     private final float[] historyL = new float[RING_SIZE];
     private final float[] historyR = new float[RING_SIZE];
@@ -40,6 +45,7 @@ public final class KishiPcmEncoder {
 
     private final short[] packetL = new short[FRAMES_PER_PACKET];
     private final short[] packetR = new short[FRAMES_PER_PACKET];
+    private final byte[] scratchPacket = new byte[PACKET_BYTES];
     private int packetFill;
 
     public KishiPcmEncoder() {
@@ -99,9 +105,20 @@ public final class KishiPcmEncoder {
     /** Encodes a byte slice of interleaved stereo S16LE PCM into 64-byte Kishi packets. */
     public List<byte[]> encode(byte[] pcm, int offset, int length) {
         List<byte[]> packets = new ArrayList<>();
-        if (pcm == null || offset < 0 || length < 4 || offset + length > pcm.length) {
-            return packets;
+        encodeInto(pcm, offset, length, pkt -> packets.add(pkt.clone()));
+        return packets;
+    }
+
+    /**
+     * Encodes a byte slice of interleaved stereo S16LE PCM into 64-byte Kishi packets delivered
+     * to {@code consumer}. The {@code byte[]} passed to {@code consumer} is a reusable scratch
+     * buffer valid only for the duration of the callback.
+     */
+    public int encodeInto(byte[] pcm, int offset, int length, PacketConsumer consumer) {
+        if (pcm == null || consumer == null || offset < 0 || length < 4 || offset + length > pcm.length) {
+            return 0;
         }
+        int produced = 0;
         int frames = length / 4;
         for (int f = 0; f < frames; f++) {
             int idx = offset + f * 4;
@@ -111,34 +128,48 @@ public final class KishiPcmEncoder {
             historyL[historyHead] = l;
             historyR[historyHead] = r;
 
-            float fl = convolve(historyL, historyHead);
-            float fr = convolve(historyR, historyHead);
-            historyHead = (historyHead + 1) & RING_MASK;
+            // Only evaluate the 63-tap FIR at input positions read directly (phase in (0, 1)),
+            // first initialization (!hasPrevFiltered), or feeding prevFiltered for the next output
+            // sample (when the post-step phase for the next sample drops below 2.0 -> next < 1.0).
+            boolean needCurrent = !hasPrevFiltered
+                    || (phase < 1.0 && phase > 0.0)
+                    || (phase >= 1.0 ? phase < 2.0 : (phase + step) < 2.0);
 
-            if (!hasPrevFiltered) {
-                prevFilteredL = fl;
-                prevFilteredR = fr;
-                hasPrevFiltered = true;
+            float fl = 0f;
+            float fr = 0f;
+            if (needCurrent) {
+                fl = convolve(historyL, historyHead);
+                fr = convolve(historyR, historyHead);
+                if (!hasPrevFiltered) {
+                    prevFilteredL = fl;
+                    prevFilteredR = fr;
+                    hasPrevFiltered = true;
+                }
             }
+            historyHead = (historyHead + 1) & RING_MASK;
 
             while (phase < 1.0) {
                 float frac = (float) phase;
-                float interpL = prevFilteredL + (fl - prevFilteredL) * frac;
-                float interpR = prevFilteredR + (fr - prevFilteredR) * frac;
+                float interpL = frac == 0f ? prevFilteredL : prevFilteredL + (fl - prevFilteredL) * frac;
+                float interpR = frac == 0f ? prevFilteredR : prevFilteredR + (fr - prevFilteredR) * frac;
                 packetL[packetFill] = clampS16(interpL * OUTPUT_GAIN);
                 packetR[packetFill] = clampS16(interpR * OUTPUT_GAIN);
                 packetFill++;
                 if (packetFill == FRAMES_PER_PACKET) {
-                    packets.add(framePacket(packetL, packetR));
+                    framePacketInto(packetL, packetR, scratchPacket);
+                    consumer.accept(scratchPacket);
+                    produced++;
                     packetFill = 0;
                 }
                 phase += step;
             }
             phase -= 1.0;
-            prevFilteredL = fl;
-            prevFilteredR = fr;
+            if (needCurrent) {
+                prevFilteredL = fl;
+                prevFilteredR = fr;
+            }
         }
-        return packets;
+        return produced;
     }
 
     /** Builds a valid 64-byte all-zero silence packet with header and XOR checksum. */
@@ -150,9 +181,19 @@ public final class KishiPcmEncoder {
     /** Frames 12 stereo S16LE samples into one 64-byte Razer Kishi HID-PCM report. */
     public static byte[] framePacket(short[] left, short[] right) {
         byte[] pkt = new byte[PACKET_BYTES];
+        framePacketInto(left, right, pkt);
+        return pkt;
+    }
+
+    /** Frames 12 stereo S16LE samples into caller-provided {@code pkt} ({@code >= 64} bytes). */
+    public static void framePacketInto(short[] left, short[] right, byte[] pkt) {
         pkt[0] = 0x55;
         pkt[1] = (byte) 0xAA;
-        // pkt[2..6] remain 0x00
+        pkt[2] = 0;
+        pkt[3] = 0;
+        pkt[4] = 0;
+        pkt[5] = 0;
+        pkt[6] = 0;
         pkt[7] = 48; // 12 stereo frames * 4 bytes
         pkt[8] = (byte) 0xFE;
         pkt[9] = 0x79;
@@ -170,7 +211,11 @@ public final class KishiPcmEncoder {
             xor ^= pkt[i];
         }
         pkt[58] = xor;
-        return pkt;
+        pkt[59] = 0;
+        pkt[60] = 0;
+        pkt[61] = 0;
+        pkt[62] = 0;
+        pkt[63] = 0;
     }
 
     /** Verifies header markers and XOR checksum of a 64-byte Kishi packet. */

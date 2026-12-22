@@ -166,7 +166,7 @@ pub(super) struct GuestInbox {
 
 #[derive(Default)]
 pub(super) struct Inbox {
-    pub(super) queue: VecDeque<(GuestMessage, Yields)>,
+    pub(super) queue: VecDeque<(GuestMessage, Option<Yields>)>,
     /// Per guest with data waiting or a [`GuestMessage::Lost`] last in the queue; no entry for
     /// none.
     pub(super) waiting: HashMap<u64, Backlog>,
@@ -185,11 +185,12 @@ impl Inbox {
     /// The guest's last snapshot of `kind` still waiting, with nothing that keeps its order
     /// queued for the guest after it.
     fn snapshot(&mut self, guest: u64, kind: Snapshot) -> Option<&mut GuestMessage> {
-        for (message, yields) in self.queue.iter_mut().rev() {
+        for (message, cached) in self.queue.iter_mut().rev() {
             if message.guest() != guest {
                 continue;
             }
-            match *yields {
+            let yields = *cached.get_or_insert_with(|| Yields::of(message));
+            match yields {
                 Yields::Replace(k) if k == kind => return Some(message),
                 Yields::Keep => return None,
                 _ => {}
@@ -202,10 +203,12 @@ impl Inbox {
     /// waking for what was queued.
     fn push(&mut self, message: GuestMessage) -> (bool, bool) {
         let guest = message.guest();
-        let yields = Yields::of(&message);
         let data = self.waiting.get(&guest).map_or(0, |b| b.data);
+        let mut yields = None;
         if message.data() && data >= GUEST_QUEUE {
-            match yields {
+            let resolved = Yields::of(&message);
+            yields = Some(resolved);
+            match resolved {
                 Yields::Drop => return (false, false),
                 // The worker takes the guest's waiting messages before it sleeps: no wake.
                 Yields::Replace(kind) => {
@@ -222,7 +225,7 @@ impl Inbox {
                     return (false, false);
                 }
                 self.queue
-                    .push_back((GuestMessage::Lost(guest), Yields::Keep));
+                    .push_back((GuestMessage::Lost(guest), Some(Yields::Keep)));
                 return (false, true);
             }
         }
@@ -462,4 +465,78 @@ fn text(data: Vec<u8>, binary: bool, channel: &str, warned: Option<&AtomicBool>)
         tracing::warn!(channel, "{why}");
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_yields_skips_json_parsing_below_guest_queue_and_backfills_on_overflow() {
+        let mut inbox = Inbox::default();
+        let now = Instant::now();
+        let pad_state = |seq: u64| {
+            format!(
+                r#"{{"v":2,"type":"gamepad-state","controllerId":0,"seq":{seq},"buttons":0,"leftTrigger":0,"rightTrigger":0,"leftStickX":0,"leftStickY":0,"rightStickX":0,"rightStickY":0}}"#
+            )
+        };
+        let key_down = r#"{"v":1,"type":"key","code":"ShiftLeft","down":true}"#.to_string();
+
+        // Below GUEST_QUEUE: snapshot and key entries queue without computing Yields.
+        assert_eq!(
+            inbox.push(GuestMessage::Gamepad(1, pad_state(1), now)),
+            (true, true)
+        );
+        assert_eq!(
+            inbox.push(GuestMessage::Input(1, key_down, now)),
+            (true, true)
+        );
+        assert_eq!(
+            inbox.push(GuestMessage::Gamepad(1, pad_state(2), now)),
+            (true, true)
+        );
+        assert!(inbox.queue.iter().all(|(_, yields)| yields.is_none()));
+
+        // Fill up to GUEST_QUEUE; still no Yields resolved.
+        for _ in 3..GUEST_QUEUE {
+            assert_eq!(
+                inbox.push(GuestMessage::Input(
+                    1,
+                    r#"{"v":1,"type":"mouse-move","dx":1,"dy":0}"#.into(),
+                    now
+                )),
+                (true, true)
+            );
+        }
+        assert_eq!(inbox.waiting[&1].data, GUEST_QUEUE);
+        assert!(inbox.queue.iter().all(|(_, yields)| yields.is_none()));
+
+        // Overflow: motion is dropped, while pad snapshot lazily backfills and replaces seq 2
+        // without crossing the earlier ShiftLeft key.
+        assert_eq!(
+            inbox.push(GuestMessage::Input(
+                1,
+                r#"{"v":1,"type":"mouse-move","dx":2,"dy":0}"#.into(),
+                now
+            )),
+            (false, false)
+        );
+        assert_eq!(
+            inbox.push(GuestMessage::Gamepad(1, pad_state(3), now)),
+            (true, false)
+        );
+        assert_eq!(inbox.queue.len(), GUEST_QUEUE);
+        assert!(
+            matches!(&inbox.queue[2].0, GuestMessage::Gamepad(1, text, _) if text.contains(r#""seq":3"#))
+        );
+        assert_eq!(
+            inbox.queue[0].1, None,
+            "entries before seq 2 were not parsed"
+        );
+        assert_eq!(
+            inbox.queue[1].1, None,
+            "entries before seq 2 were not parsed"
+        );
+        assert_eq!(inbox.queue[2].1, Some(Yields::Replace(Snapshot::Pad(0))));
+    }
 }

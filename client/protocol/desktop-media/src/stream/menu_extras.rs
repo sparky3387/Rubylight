@@ -5,7 +5,9 @@
 
 use std::sync::Arc;
 
-use nightjar_core::http::native_api::audio::{reason, Audio, AudioWrite, HEADPHONE_SURROUND, NIGHT_MODE};
+use nightjar_core::http::native_api::audio::{
+    Audio, AudioWrite, HEADPHONE_SURROUND, NIGHT_MODE, reason,
+};
 use nightjar_core::http::native_api::capabilities::Capabilities;
 use nightjar_core::http::native_api::radeon::{Change, ControlState, Value};
 use nightjar_core::http::{AppRole, Feature, HostClient};
@@ -13,8 +15,8 @@ use nightjar_core::http::{AppRole, Feature, HostClient};
 use crate::gamepad::Gamepads;
 use crate::strings::{tr, trf};
 
-use super::pipeline::{lock, Notice};
 use super::Streaming;
+use super::pipeline::{Notice, lock};
 
 impl Streaming {
     /// The controller mouse switch shows while controllers reach the PC and one is connected.
@@ -29,6 +31,7 @@ impl Streaming {
         self.session.input(|q| active = pads.toggle_mouse(q));
         let Some(active) = active else { return };
         self.controller_mouse_active = active;
+        self.controller_mouse_next_tick = active.then(std::time::Instant::now);
         self.show_toast(mouse_toast(pads, active, self.settings.controller_mouse));
     }
 }
@@ -41,8 +44,14 @@ pub fn mouse_toast(pads: &Gamepads, active: bool, hold_start: bool) -> String {
         pads.swap_face_buttons,
     );
     match (active, hold_start) {
-        (true, true) => trf("Controller mouse enabled. {}/{} click; D-pad scrolls. Hold {} to return to gamepad.", &[&left, &right, &start]),
-        (true, false) => trf("Controller mouse enabled. {}/{} click; D-pad scrolls.", &[&left, &right]),
+        (true, true) => trf(
+            "Controller mouse enabled. {}/{} click; D-pad scrolls. Hold {} to return to gamepad.",
+            &[&left, &right, &start],
+        ),
+        (true, false) => trf(
+            "Controller mouse enabled. {}/{} click; D-pad scrolls.",
+            &[&left, &right],
+        ),
         (false, _) => tr("Controller mouse disabled.").to_owned(),
     }
 }
@@ -64,7 +73,10 @@ pub struct HostAudio {
 pub enum AudioAnswer {
     /// The offered switches (None when the capabilities weren't read) and, when there are any,
     /// their state.
-    Read { offered: Option<Vec<&'static str>>, audio: Result<Option<Audio>, String> },
+    Read {
+        offered: Option<Vec<&'static str>>,
+        audio: Result<Option<Audio>, String>,
+    },
     Changed(Result<Audio, String>),
 }
 
@@ -88,18 +100,29 @@ pub fn offered_switches(capabilities: &Capabilities) -> Vec<&'static str> {
 }
 
 pub fn audio_label(id: &str) -> &'static str {
-    if id == NIGHT_MODE { tr("Night mode") } else { tr("Headphone surround") }
+    if id == NIGHT_MODE {
+        tr("Night mode")
+    } else {
+        tr("Headphone surround")
+    }
 }
 
 /// The request that turns one switch on or off.
 pub fn audio_write(id: &str, on: bool) -> AudioWrite {
-    AudioWrite { changes: vec![Change { id: id.into(), value: Value::Bool(on) }] }
+    AudioWrite {
+        changes: vec![Change {
+            id: id.into(),
+            value: Value::Bool(on),
+        }],
+    }
 }
 
 impl HostAudio {
     /// The offered switches the PC's answer has, in the PC's state.
     pub fn switches(&self) -> Vec<Switch> {
-        let (Some(offered), Some(audio)) = (&self.offered, &self.audio) else { return Vec::new() };
+        let (Some(offered), Some(audio)) = (&self.offered, &self.audio) else {
+            return Vec::new();
+        };
         offered
             .iter()
             .filter_map(|&id| {
@@ -120,7 +143,8 @@ impl HostAudio {
 
     /// The line the menu shows when the PC offers switches but their state couldn't be read.
     pub fn problem(&self) -> Option<&'static str> {
-        self.unread.then(|| tr("The PC’s audio settings could not be read"))
+        self.unread
+            .then(|| tr("The PC’s audio settings could not be read"))
     }
 
     /// Takes the PC's answer; a failed change is the text to show.
@@ -141,12 +165,17 @@ impl HostAudio {
                     Err(error) => {
                         eprintln!("nightjar: the PC's audio settings were not read: {error}");
                         self.audio = None;
-                        self.unread = self.offered.as_ref().is_some_and(|offered| !offered.is_empty());
+                        self.unread = self
+                            .offered
+                            .as_ref()
+                            .is_some_and(|offered| !offered.is_empty());
                     }
                 }
             }
             AudioAnswer::Changed(Ok(audio)) => self.audio = Some(audio),
-            AudioAnswer::Changed(Err(error)) => return Err(trf("Could not change the PC’s audio: {}", &[&error])),
+            AudioAnswer::Changed(Err(error)) => {
+                return Err(trf("Could not change the PC’s audio: {}", &[&error]));
+            }
         }
         Ok(())
     }
@@ -158,17 +187,31 @@ fn read_host_audio(client: &HostClient, offered: Option<Vec<&'static str>>) -> A
         Some(offered) => offered,
         None => match client.native_capabilities() {
             Ok(capabilities) => offered_switches(&capabilities),
-            Err(e) => return AudioAnswer::Read { offered: None, audio: Err(e.to_string()) },
+            Err(e) => {
+                return AudioAnswer::Read {
+                    offered: None,
+                    audio: Err(e.to_string()),
+                };
+            }
         },
     };
-    let audio = if offered.is_empty() { Ok(None) } else { client.audio().map(Some).map_err(|e| e.to_string()) };
-    AudioAnswer::Read { offered: Some(offered), audio }
+    let audio = if offered.is_empty() {
+        Ok(None)
+    } else {
+        client.audio().map(Some).map_err(|e| e.to_string())
+    };
+    AudioAnswer::Read {
+        offered: Some(offered),
+        audio,
+    }
 }
 
 impl Streaming {
     /// The PC's client for the native API, on a stream that may use it.
     fn audio_client(&self) -> Option<Arc<HostClient>> {
-        if self.facts.role != AppRole::Stream || !self.plan.info.capabilities.has(Feature::NativeApi) {
+        if self.facts.role != AppRole::Stream
+            || !self.plan.info.capabilities.has(Feature::NativeApi)
+        {
             return None;
         }
         lock(&self.shared.host_client).clone()
@@ -177,8 +220,12 @@ impl Streaming {
     /// Reads the switches as the stream controls open, on a thread. A PC that offers none is not
     /// asked again in this stream.
     pub fn refresh_host_audio(&mut self) {
-        if self.host_audio.busy || self.host_audio.offered.as_ref().is_some_and(Vec::is_empty) { return; }
-        let Some(client) = self.audio_client() else { return };
+        if self.host_audio.busy || self.host_audio.offered.as_ref().is_some_and(Vec::is_empty) {
+            return;
+        }
+        let Some(client) = self.audio_client() else {
+            return;
+        };
         let (offered, shared) = (self.host_audio.offered.clone(), self.shared.clone());
         self.host_audio.busy = true;
         if let Err(error) = std::thread::Builder::new()
@@ -192,16 +239,28 @@ impl Streaming {
 
     /// Turns a switch on or off for this stream; the PC's answer sets what the menu shows.
     pub fn set_host_audio(&mut self, id: &'static str, on: bool) {
-        if self.host_audio.busy { return; }
-        let Some(client) = self.audio_client() else { return };
+        if self.host_audio.busy {
+            return;
+        }
+        let Some(client) = self.audio_client() else {
+            return;
+        };
         let shared = self.shared.clone();
         self.host_audio.busy = true;
-        if let Err(error) = std::thread::Builder::new().name("host-audio-write".into()).spawn(move || {
-            let answer = client.write_audio(&audio_write(id, on)).map_err(|e| e.to_string());
-            shared.notify(Notice::HostAudio(AudioAnswer::Changed(answer)));
-        }) {
+        if let Err(error) = std::thread::Builder::new()
+            .name("host-audio-write".into())
+            .spawn(move || {
+                let answer = client
+                    .write_audio(&audio_write(id, on))
+                    .map_err(|e| e.to_string());
+                shared.notify(Notice::HostAudio(AudioAnswer::Changed(answer)));
+            })
+        {
             self.host_audio.busy = false;
-            self.shared.notify(Notice::HostAudio(AudioAnswer::Changed(Err(error.to_string()))));
+            self.shared
+                .notify(Notice::HostAudio(AudioAnswer::Changed(Err(
+                    error.to_string()
+                ))));
         }
     }
 }
@@ -210,20 +269,31 @@ impl Streaming {
     /// For a frame without the menu: a slider change still waiting when the menu closed goes out
     /// now, instead of staying unsent while the menu shows it and leaving when the menu next opens.
     pub fn settle_bitrate_slider(&mut self, pending: bool) {
-        if !pending { return; }
+        if !pending {
+            return;
+        }
         let controls = self.menu_controls();
         if let Some(rates) = self.rate_change.as_ref().filter(|_| controls.rate_change) {
             if rates.bitrate_locked() {
                 // A slider change left from before a reconnect: the new stream's bitrate is not known yet.
-                eprintln!("nightjar: bitrate slider: the PC has not said what it counts the stream's bitrate as, {} kbps not sent", rates.menu_kbps);
+                eprintln!(
+                    "nightjar: bitrate slider: the PC has not said what it counts the stream's bitrate as, {} kbps not sent",
+                    rates.menu_kbps
+                );
             } else if rates.menu_busy() {
-                eprintln!("nightjar: bitrate slider: the PC is still answering, {} kbps not sent", rates.menu_kbps);
+                eprintln!(
+                    "nightjar: bitrate slider: the PC is still answering, {} kbps not sent",
+                    rates.menu_kbps
+                );
             } else {
                 self.change_rates();
             }
         } else if self.facts.runtime_bitrate && controls.http_bitrate {
             if self.adaptive_bitrate || self.bitrate_busy {
-                eprintln!("nightjar: bitrate slider: automatic bitrate or a change in flight, {} kbps not sent", self.bitrate_kbps);
+                eprintln!(
+                    "nightjar: bitrate slider: automatic bitrate or a change in flight, {} kbps not sent",
+                    self.bitrate_kbps
+                );
             } else {
                 self.set_bitrate();
             }
@@ -261,47 +331,119 @@ mod tests {
     #[test]
     fn the_audio_switches_show_only_what_the_pc_offers_and_allows() {
         let both = ["library", "audio.night_mode", "audio.headphone_surround"];
-        assert_eq!(offered_switches(&capabilities(&both, true, false)), [NIGHT_MODE, HEADPHONE_SURROUND]);
-        assert_eq!(offered_switches(&capabilities(&both, false, true)), [NIGHT_MODE, HEADPHONE_SURROUND], "Launch is enough");
-        assert!(offered_switches(&capabilities(&both, false, false)).is_empty(), "the host refuses List alone");
-        assert_eq!(offered_switches(&capabilities(&["audio.headphone_surround"], true, true)), [HEADPHONE_SURROUND]);
-        assert!(offered_switches(&capabilities(&["library", "session.couch_menu"], true, true)).is_empty(), "an older Rubylight");
+        assert_eq!(
+            offered_switches(&capabilities(&both, true, false)),
+            [NIGHT_MODE, HEADPHONE_SURROUND]
+        );
+        assert_eq!(
+            offered_switches(&capabilities(&both, false, true)),
+            [NIGHT_MODE, HEADPHONE_SURROUND],
+            "Launch is enough"
+        );
+        assert!(
+            offered_switches(&capabilities(&both, false, false)).is_empty(),
+            "the host refuses List alone"
+        );
+        assert_eq!(
+            offered_switches(&capabilities(&["audio.headphone_surround"], true, true)),
+            [HEADPHONE_SURROUND]
+        );
+        assert!(
+            offered_switches(&capabilities(
+                &["library", "session.couch_menu"],
+                true,
+                true
+            ))
+            .is_empty(),
+            "an older Rubylight"
+        );
 
         let mut menu = HostAudio::default();
         assert!(menu.switches().is_empty(), "nothing before the PC answered");
-        menu.answered(read(Some(vec![NIGHT_MODE, HEADPHONE_SURROUND]), Ok(Some(audio())))).unwrap();
+        menu.answered(read(
+            Some(vec![NIGHT_MODE, HEADPHONE_SURROUND]),
+            Ok(Some(audio())),
+        ))
+        .unwrap();
         assert_eq!(menu.problem(), None);
-        assert_eq!(menu.switches(), [
-            Switch { id: NIGHT_MODE, on: true, enabled: true, note: None },
-            Switch { id: HEADPHONE_SURROUND, on: false, enabled: true, note: Some("Applies next stream".into()) },
-        ]);
+        assert_eq!(
+            menu.switches(),
+            [
+                Switch {
+                    id: NIGHT_MODE,
+                    on: true,
+                    enabled: true,
+                    note: None
+                },
+                Switch {
+                    id: HEADPHONE_SURROUND,
+                    on: false,
+                    enabled: true,
+                    note: Some("Applies next stream".into())
+                },
+            ]
+        );
         // Only what the capabilities offer, even when the answer has more.
-        menu.answered(read(Some(vec![NIGHT_MODE]), Ok(Some(audio())))).unwrap();
-        assert_eq!(menu.switches().iter().map(|s| s.id).collect::<Vec<_>>(), [NIGHT_MODE]);
+        menu.answered(read(Some(vec![NIGHT_MODE]), Ok(Some(audio()))))
+            .unwrap();
+        assert_eq!(
+            menu.switches().iter().map(|s| s.id).collect::<Vec<_>>(),
+            [NIGHT_MODE]
+        );
         // A stream that has ended is unavailable: shown, not changeable.
         let mut ended = audio();
         ended.settings[0].state = ControlState::TemporarilyUnavailable;
         ended.settings[0].value = None;
         menu.answered(AudioAnswer::Changed(Ok(ended))).unwrap();
-        assert_eq!(menu.switches()[0], Switch { id: NIGHT_MODE, on: false, enabled: false, note: None });
+        assert_eq!(
+            menu.switches()[0],
+            Switch {
+                id: NIGHT_MODE,
+                on: false,
+                enabled: false,
+                note: None
+            }
+        );
         // A failed change says so.
-        assert!(menu.answered(AudioAnswer::Changed(Err("refused".into()))).unwrap_err().contains("refused"));
+        assert!(
+            menu.answered(AudioAnswer::Changed(Err("refused".into())))
+                .unwrap_err()
+                .contains("refused")
+        );
     }
 
-    fn read(offered: Option<Vec<&'static str>>, audio: Result<Option<Audio>, String>) -> AudioAnswer {
+    fn read(
+        offered: Option<Vec<&'static str>>,
+        audio: Result<Option<Audio>, String>,
+    ) -> AudioAnswer {
         AudioAnswer::Read { offered, audio }
     }
 
     #[test]
     fn a_failed_read_says_so_in_the_menu_instead_of_showing_nothing() {
         let mut menu = HostAudio::default();
-        menu.answered(read(Some(vec![NIGHT_MODE, HEADPHONE_SURROUND]), Ok(Some(audio())))).unwrap();
+        menu.answered(read(
+            Some(vec![NIGHT_MODE, HEADPHONE_SURROUND]),
+            Ok(Some(audio())),
+        ))
+        .unwrap();
         // The switches go, nothing stale stays, and the menu says why.
-        menu.answered(read(Some(vec![NIGHT_MODE, HEADPHONE_SURROUND]), Err("timed out".into()))).unwrap();
+        menu.answered(read(
+            Some(vec![NIGHT_MODE, HEADPHONE_SURROUND]),
+            Err("timed out".into()),
+        ))
+        .unwrap();
         assert!(menu.switches().is_empty());
-        assert_eq!(menu.problem(), Some("The PC’s audio settings could not be read"));
+        assert_eq!(
+            menu.problem(),
+            Some("The PC’s audio settings could not be read")
+        );
         // The next read that works takes the line away.
-        menu.answered(read(Some(vec![NIGHT_MODE, HEADPHONE_SURROUND]), Ok(Some(audio())))).unwrap();
+        menu.answered(read(
+            Some(vec![NIGHT_MODE, HEADPHONE_SURROUND]),
+            Ok(Some(audio())),
+        ))
+        .unwrap();
         assert_eq!(menu.problem(), None);
         assert_eq!(menu.switches().len(), 2);
         // The offered switches stay known when only the capabilities failed this time.
@@ -321,9 +463,18 @@ mod tests {
     #[test]
     fn a_switch_writes_the_hosts_request() {
         let write = serde_json::to_value(audio_write(HEADPHONE_SURROUND, true)).unwrap();
-        assert_eq!(write, serde_json::json!({ "changes": [{ "id": "audio.headphone_surround", "value": true }] }));
+        assert_eq!(
+            write,
+            serde_json::json!({ "changes": [{ "id": "audio.headphone_surround", "value": true }] })
+        );
         let write = serde_json::to_value(audio_write(NIGHT_MODE, false)).unwrap();
-        assert_eq!(write, serde_json::json!({ "changes": [{ "id": "audio.night_mode", "value": false }] }));
-        assert_eq!((audio_label(NIGHT_MODE), audio_label(HEADPHONE_SURROUND)), ("Night mode", "Headphone surround"));
+        assert_eq!(
+            write,
+            serde_json::json!({ "changes": [{ "id": "audio.night_mode", "value": false }] })
+        );
+        assert_eq!(
+            (audio_label(NIGHT_MODE), audio_label(HEADPHONE_SURROUND)),
+            ("Night mode", "Headphone surround")
+        );
     }
 }

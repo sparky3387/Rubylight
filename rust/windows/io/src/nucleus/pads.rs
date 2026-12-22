@@ -427,9 +427,10 @@ pub fn route(event: Input, slot: usize, players: usize) -> Result<Input, Dropped
             right_trigger,
             sticks,
         } => {
-            // A client whose controllers all left sends one last state: the
-            // slot's pad is released, never unplugged.
-            let released = active == 0;
+            // A client whose routed (lowest) controller left — either the last one
+            // (`active == 0`) or a lower id than any remaining controller — sends one
+            // last state: the slot's pad is released, never unplugged.
+            let released = active == 0 || u32::from(id) < active.trailing_zeros();
             if !released && id != active.trailing_zeros() as u16 {
                 return Err(Dropped::SecondController);
             }

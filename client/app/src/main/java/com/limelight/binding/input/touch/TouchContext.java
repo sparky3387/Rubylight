@@ -1,5 +1,9 @@
 package com.limelight.binding.input.touch;
 
+/**
+ * Per-pointer touchscreen gesture state machine contract implemented by absolute and relative
+ * touch mouse modes.
+ */
 public interface TouchContext {
     int getActionIndex();
     void setPointerCount(int pointerCount);

@@ -104,7 +104,13 @@ pub struct Current {
 
 impl Preset {
     /// The presets in the chips' order; [`chosen`] takes the first that matches.
-    pub const ALL: [Self; 5] = [Self::Native, Self::Enthusiast, Self::SmoothTv, Self::WifiAway, Self::BatterySaver];
+    pub const ALL: [Self; 5] = [
+        Self::Native,
+        Self::Enthusiast,
+        Self::SmoothTv,
+        Self::WifiAway,
+        Self::BatterySaver,
+    ];
 
     /// Its name, as the chips show it.
     pub fn label(self) -> &'static str {
@@ -123,7 +129,9 @@ impl Preset {
     pub fn fps(self, screen_fps: Option<u32>) -> Option<u32> {
         match self {
             Self::Native | Self::Enthusiast | Self::SmoothTv => None,
-            Self::WifiAway => Some(screen_fps.map_or(WIFI_AWAY_FPS, |top| WIFI_AWAY_FPS.min(top.max(1)))),
+            Self::WifiAway => {
+                Some(screen_fps.map_or(WIFI_AWAY_FPS, |top| WIFI_AWAY_FPS.min(top.max(1))))
+            }
             Self::BatterySaver => Some(BATTERY_SAVER_FPS),
         }
     }
@@ -167,7 +175,9 @@ impl Preset {
     /// clocks, which are opt-in, alone (`None` there).
     pub fn power(self) -> (bool, bool, Option<bool>) {
         match self {
-            Self::Native | Self::Enthusiast | Self::SmoothTv | Self::WifiAway => (false, true, None),
+            Self::Native | Self::Enthusiast | Self::SmoothTv | Self::WifiAway => {
+                (false, true, None)
+            }
             Self::BatterySaver => (true, false, Some(false)),
         }
     }
@@ -208,7 +218,9 @@ impl Preset {
 
 /// The preset these settings are, or `None` for Custom.
 pub fn chosen(current: &Current) -> Option<Preset> {
-    Preset::ALL.into_iter().find(|preset| preset.matches(current))
+    Preset::ALL
+        .into_iter()
+        .find(|preset| preset.matches(current))
 }
 
 /// The screen's top refresh rate as a stream frame rate, Android's
@@ -219,7 +231,6 @@ pub fn stream_frame_rate(panel_hz: f32) -> u32 {
     }
     panel_hz.round().clamp(1.0, 1000.0) as u32
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -242,15 +253,35 @@ mod tests {
     }
 
     fn battery() -> Current {
-        Current { fps_follows_screen: false, fps: 30, vrr: Some(false), pacing: Some(Pacing::CapFps), latency_switches_on: false, ..native() }
+        Current {
+            fps_follows_screen: false,
+            fps: 30,
+            vrr: Some(false),
+            pacing: Some(Pacing::CapFps),
+            latency_switches_on: false,
+            ..native()
+        }
     }
 
     fn smooth_tv() -> Current {
-        Current { vrr: Some(false), pacing: Some(Pacing::Smoothness), latency_switches_on: false, ..native() }
+        Current {
+            vrr: Some(false),
+            pacing: Some(Pacing::Smoothness),
+            latency_switches_on: false,
+            ..native()
+        }
     }
 
     fn wifi_away() -> Current {
-        Current { resolution_scale: Some(67), fps_follows_screen: false, fps: 60, vrr: Some(false), pacing: Some(Pacing::Balanced), latency_switches_on: false, ..native() }
+        Current {
+            resolution_scale: Some(67),
+            fps_follows_screen: false,
+            fps: 60,
+            vrr: Some(false),
+            pacing: Some(Pacing::Balanced),
+            latency_switches_on: false,
+            ..native()
+        }
     }
 
     /// What a platform reads after it set `preset`'s values (`latency_switches_on` as it was).
@@ -285,7 +316,10 @@ mod tests {
                     let current = set(preset, screen_fps, switches);
                     assert_eq!(chosen(&current), Some(preset), "{current:?}");
                     for other in Preset::ALL.into_iter().filter(|o| *o != preset) {
-                        assert!(!other.matches(&current), "{other:?} matches {preset:?}: {current:?}");
+                        assert!(
+                            !other.matches(&current),
+                            "{other:?} matches {preset:?}: {current:?}"
+                        );
                     }
                 }
             }
@@ -294,40 +328,124 @@ mod tests {
 
     #[test]
     fn the_four_presets_differ_from_each_other() {
-        let values = |p: Preset| (p.resolution_scale(), p.fps(Some(120)), p.pacing(), p.ultra_low_latency(), p.sets_latency_switches(), p.power());
+        let values = |p: Preset| {
+            (
+                p.resolution_scale(),
+                p.fps(Some(120)),
+                p.pacing(),
+                p.ultra_low_latency(),
+                p.sets_latency_switches(),
+                p.power(),
+            )
+        };
         for a in Preset::ALL {
             for b in Preset::ALL.into_iter().filter(|b| *b != a) {
                 assert_ne!(values(a), values(b), "{a:?} and {b:?}");
             }
         }
-        assert_eq!(Preset::ALL.map(Preset::label), ["Native (recommended)", "Enthusiast", "Smooth TV", "Wi-Fi / Away", "Battery saver"]);
+        assert_eq!(
+            Preset::ALL.map(Preset::label),
+            [
+                "Native (recommended)",
+                "Enthusiast",
+                "Smooth TV",
+                "Wi-Fi / Away",
+                "Battery saver"
+            ]
+        );
     }
 
     #[test]
     fn native_and_battery_saver_keep_their_values() {
-        assert_eq!((Preset::Native.resolution_scale(), Preset::Native.fps(Some(144)), Preset::Native.pacing()), (100, None, Pacing::Latency));
-        assert_eq!((Preset::Native.sets_latency_switches(), Preset::Native.power()), (true, (false, true, None)));
-        assert_eq!((Preset::BatterySaver.resolution_scale(), Preset::BatterySaver.fps(Some(24)), Preset::BatterySaver.pacing()), (100, Some(30), Pacing::CapFps));
-        assert_eq!((Preset::BatterySaver.sets_latency_switches(), Preset::BatterySaver.power()), (false, (true, false, Some(false))));
+        assert_eq!(
+            (
+                Preset::Native.resolution_scale(),
+                Preset::Native.fps(Some(144)),
+                Preset::Native.pacing()
+            ),
+            (100, None, Pacing::Latency)
+        );
+        assert_eq!(
+            (
+                Preset::Native.sets_latency_switches(),
+                Preset::Native.power()
+            ),
+            (true, (false, true, None))
+        );
+        assert_eq!(
+            (
+                Preset::BatterySaver.resolution_scale(),
+                Preset::BatterySaver.fps(Some(24)),
+                Preset::BatterySaver.pacing()
+            ),
+            (100, Some(30), Pacing::CapFps)
+        );
+        assert_eq!(
+            (
+                Preset::BatterySaver.sets_latency_switches(),
+                Preset::BatterySaver.power()
+            ),
+            (false, (true, false, Some(false)))
+        );
     }
 
     #[test]
     fn smooth_tv_and_wifi_away_set_their_outcomes() {
-        assert_eq!((Preset::SmoothTv.resolution_scale(), Preset::SmoothTv.fps(Some(120)), Preset::SmoothTv.pacing().key()), (100, None, "smoothness"));
-        assert_eq!((Preset::WifiAway.resolution_scale(), Preset::WifiAway.pacing().key()), (67, "balanced"));
-        assert_eq!(crate::resolution_scale::scaled(1920, 1080, Preset::WifiAway.resolution_scale()), (1280, 720), "two thirds");
+        assert_eq!(
+            (
+                Preset::SmoothTv.resolution_scale(),
+                Preset::SmoothTv.fps(Some(120)),
+                Preset::SmoothTv.pacing().key()
+            ),
+            (100, None, "smoothness")
+        );
+        assert_eq!(
+            (
+                Preset::WifiAway.resolution_scale(),
+                Preset::WifiAway.pacing().key()
+            ),
+            (67, "balanced")
+        );
+        assert_eq!(
+            crate::resolution_scale::scaled(1920, 1080, Preset::WifiAway.resolution_scale()),
+            (1280, 720),
+            "two thirds"
+        );
         // 60 fps, never above the screen's top rate.
         assert_eq!(Preset::WifiAway.fps(None), Some(60));
         assert_eq!(Preset::WifiAway.fps(Some(120)), Some(60));
         assert_eq!(Preset::WifiAway.fps(Some(50)), Some(50));
         for preset in [Preset::SmoothTv, Preset::WifiAway] {
-            assert!(!preset.sets_latency_switches(), "{preset:?} leaves the latency switches");
-            assert_eq!(preset.power(), Preset::Native.power(), "{preset:?} powers like Native");
-            assert!(preset.matches(&Current { latency_switches_on: true, ..set(preset, Some(120), false) }));
+            assert!(
+                !preset.sets_latency_switches(),
+                "{preset:?} leaves the latency switches"
+            );
+            assert_eq!(
+                preset.power(),
+                Preset::Native.power(),
+                "{preset:?} powers like Native"
+            );
+            assert!(preset.matches(&Current {
+                latency_switches_on: true,
+                ..set(preset, Some(120), false)
+            }));
         }
-        assert!(!Preset::WifiAway.matches(&Current { resolution_scale: Some(100), ..wifi_away() }));
-        assert!(!Preset::WifiAway.matches(&Current { fps: 50, ..wifi_away() }), "50 fps only where the screen tops out there");
-        assert!(Preset::WifiAway.matches(&Current { fps: 50, screen_fps: Some(50), ..wifi_away() }));
+        assert!(!Preset::WifiAway.matches(&Current {
+            resolution_scale: Some(100),
+            ..wifi_away()
+        }));
+        assert!(
+            !Preset::WifiAway.matches(&Current {
+                fps: 50,
+                ..wifi_away()
+            }),
+            "50 fps only where the screen tops out there"
+        );
+        assert!(Preset::WifiAway.matches(&Current {
+            fps: 50,
+            screen_fps: Some(50),
+            ..wifi_away()
+        }));
     }
 
     #[test]
@@ -355,7 +473,11 @@ mod tests {
         }
         for base in [smooth_tv(), wifi_away()] {
             // Not the frame rate's source (Wi-Fi / Away's is fixed already) or the latency switches.
-            for (_, change) in changes.iter().enumerate().filter(|(i, _)| ![2, 7].contains(i)) {
+            for (_, change) in changes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| ![2, 7].contains(i))
+            {
                 let mut current = base;
                 change(&mut current);
                 assert_eq!(chosen(&current), None, "{current:?}");
@@ -365,22 +487,63 @@ mod tests {
 
     #[test]
     fn battery_saver_leaves_the_latency_switches_alone() {
-        assert!(Preset::BatterySaver.matches(&Current { latency_switches_on: true, ..battery() }));
-        assert!(!Preset::BatterySaver.matches(&Current { fps: 60, ..battery() }));
+        assert!(Preset::BatterySaver.matches(&Current {
+            latency_switches_on: true,
+            ..battery()
+        }));
+        assert!(!Preset::BatterySaver.matches(&Current {
+            fps: 60,
+            ..battery()
+        }));
         assert!(Preset::Native.sets_latency_switches());
         assert!(!Preset::BatterySaver.sets_latency_switches());
     }
 
     #[test]
     fn android_power_settings_count_only_where_they_exist() {
-        let native_power = Power { reduce_refresh: false, codec_performance: true, gpu_max_clocks: true };
-        assert!(Preset::Native.matches(&Current { power: Some(native_power), ..native() }), "GPU clocks are Native's to leave");
-        assert!(!Preset::Native.matches(&Current { power: Some(Power { reduce_refresh: true, ..native_power }), ..native() }));
-        let saver = Power { reduce_refresh: true, codec_performance: false, gpu_max_clocks: false };
-        assert!(Preset::BatterySaver.matches(&Current { power: Some(saver), ..battery() }));
-        assert!(!Preset::BatterySaver.matches(&Current { power: Some(Power { gpu_max_clocks: true, ..saver }), ..battery() }));
-        assert!(Preset::SmoothTv.matches(&Current { power: Some(native_power), ..smooth_tv() }));
-        assert!(!Preset::WifiAway.matches(&Current { power: Some(saver), ..wifi_away() }));
+        let native_power = Power {
+            reduce_refresh: false,
+            codec_performance: true,
+            gpu_max_clocks: true,
+        };
+        assert!(
+            Preset::Native.matches(&Current {
+                power: Some(native_power),
+                ..native()
+            }),
+            "GPU clocks are Native's to leave"
+        );
+        assert!(!Preset::Native.matches(&Current {
+            power: Some(Power {
+                reduce_refresh: true,
+                ..native_power
+            }),
+            ..native()
+        }));
+        let saver = Power {
+            reduce_refresh: true,
+            codec_performance: false,
+            gpu_max_clocks: false,
+        };
+        assert!(Preset::BatterySaver.matches(&Current {
+            power: Some(saver),
+            ..battery()
+        }));
+        assert!(!Preset::BatterySaver.matches(&Current {
+            power: Some(Power {
+                gpu_max_clocks: true,
+                ..saver
+            }),
+            ..battery()
+        }));
+        assert!(Preset::SmoothTv.matches(&Current {
+            power: Some(native_power),
+            ..smooth_tv()
+        }));
+        assert!(!Preset::WifiAway.matches(&Current {
+            power: Some(saver),
+            ..wifi_away()
+        }));
     }
 
     #[test]

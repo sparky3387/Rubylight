@@ -1,7 +1,9 @@
 package com.limelight;
 
 import android.app.Application;
+import android.content.Intent;
 import android.os.Looper;
+import android.widget.EditText;
 import android.widget.GridView;
 import android.widget.TextView;
 
@@ -9,8 +11,10 @@ import androidx.appcompat.app.AlertDialog;
 
 import com.limelight.PcViewLifecycleTest.Library;
 import com.limelight.PcViewTestSupport.Input;
+import com.limelight.computers.HostMenuFixture;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.PairingManager;
+import com.limelight.nvstream.http.TestHosts;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -18,7 +22,9 @@ import org.robolectric.RuntimeEnvironment;
 import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowBuild;
 import org.robolectric.shadows.ShadowDialog;
+import org.robolectric.shadows.ShadowToast;
 import org.robolectric.util.ReflectionHelpers;
 
 import java.net.InetAddress;
@@ -40,6 +46,177 @@ import static org.junit.Assert.*;
 public class PcViewHostActionsTest {
     private final PcViewTestSupport support = new PcViewTestSupport();
 
+    private static String text(AlertDialog panel, int id) {
+        return ((TextView) panel.findViewById(id)).getText().toString();
+    }
+
+    @Test
+    public void unpairedHostSelectsTheLocalGuideAndBackCannotRaceItsAnswer() throws Exception {
+        ActivityController<Library> controller = support.pairingScreen(new CountDownLatch(1), 47989);
+        try {
+            Library screen = controller.get();
+            GridView grid = screen.findViewById(R.id.fragmentView);
+            ComputerDetails pc = ((PcView.ComputerObject) grid.getItemAtPosition(0)).details;
+            pc.alias = "Den";
+            String web = TestHosts.serverInfo("apollo-http-serverinfo.xml");
+            String[] replies = {web.replace("</root>", "<PairingGuide>1</PairingGuide></root>"), web,
+                    "<root status_code=\"200\"><PairStatus>0</PairStatus><PairingGuide>2</PairingGuide></root>"};
+            int[] guides = {R.string.pair_guide_devices, R.string.pair_pairing_help, R.string.pair_guide_generic};
+            for (int i = 0; i < guides.length; i++) {
+                ShadowBuild.setModel(i == 0 ? "Pocket 2" : i == 1 ? "" : "bad\nname");
+                pc.caps = TestHosts.caps(replies[i]);
+                grid.performItemClick(null, 0, 0);
+                var actions = screen.hostActions();
+                Thread worker = ReflectionHelpers.getField(actions, "pairingThread");
+                int attempt = ReflectionHelpers.getField(actions, "pairingGeneration");
+                AlertDialog dialog = ReflectionHelpers.getField(actions, "pairingDialog");
+                assertEquals("Den", text(dialog, R.id.pairing_cinema_pc));
+                assertEquals(screen.getString(guides[i]), text(dialog, R.id.pairing_cinema_where));
+                assertEquals(i == 0 ? screen.getString(R.string.pair_guide_enter_named, "Pocket 2")
+                        : screen.getString(R.string.pair_guide_enter), text(dialog, R.id.pairing_cinema_enter));
+
+                // A second activation must leave the PIN and its worker in place.
+                grid.performItemClick(null, 0, 0);
+                assertSame(worker, ReflectionHelpers.getField(actions, "pairingThread"));
+                dialog.onBackPressed();
+                showResult(actions, attempt, true, null, pc);
+                Shadows.shadowOf(Looper.getMainLooper()).idle();
+                worker.join(5000);
+                assertFalse(worker.isAlive());
+                assertNull(Shadows.shadowOf(screen).getNextStartedActivity());
+                assertTrue(ReflectionHelpers.<Boolean>getField(screen, "runningPolling"));
+            }
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void successWhileAwayConfirmsThePcAndOpensItsLibraryExactlyOnce() throws Exception {
+        CountDownLatch stopped = new CountDownLatch(1);
+        ActivityController<Library> controller = support.pairingScreen(stopped, 47989);
+        try {
+            Library screen = controller.get();
+            GridView grid = screen.findViewById(R.id.fragmentView);
+            ComputerDetails pc = ((PcView.ComputerObject) grid.getItemAtPosition(0)).details;
+            pc.alias = "Den";
+            grid.performItemClick(null, 0, 0);
+            var actions = screen.hostActions();
+            Thread worker = ReflectionHelpers.getField(actions, "pairingThread");
+            int attempt = ReflectionHelpers.getField(actions, "pairingGeneration");
+            controller.pause();
+            showResult(actions, attempt, true, null, pc);
+            showResult(actions, attempt, false, "late failure", pc);
+            assertNull(Shadows.shadowOf(screen).getNextStartedActivity());
+            assertTrue(actions.isPairing());
+            controller.resume();
+            stopped.countDown();
+            worker.join(5000);
+            assertFalse(worker.isAlive());
+            assertFalse(actions.isPairing());
+            assertFalse(actions.isShowingError());
+            assertEquals(screen.getString(R.string.pair_success_named, "Den"), ShadowToast.getTextOfLatestToast());
+            Intent library = Shadows.shadowOf(screen).getNextStartedActivity();
+            assertNotNull(library);
+            assertEquals(AppView.class.getName(), library.getComponent().getClassName());
+            assertEquals(pc.uuid, library.getStringExtra(AppView.UUID_EXTRA));
+            assertTrue(library.getBooleanExtra(AppView.NEW_PAIR_EXTRA, false));
+            showResult(actions, attempt, true, null, pc);
+            assertFalse(actions.deliverPendingResult());
+            assertNull(Shadows.shadowOf(screen).getNextStartedActivity());
+        } finally {
+            controller.pause().stop().destroy();
+            stopped.countDown();
+        }
+    }
+
+    @Test
+    public void aWrongPinOffersAnotherAttemptThatIgnoresTheFirstResult() throws Exception {
+        CountDownLatch stopped = new CountDownLatch(1);
+        ActivityController<Library> controller = support.pairingScreen(stopped, 47989);
+        try {
+            Library screen = controller.get();
+            GridView grid = screen.findViewById(R.id.fragmentView);
+            ComputerDetails pc = ((PcView.ComputerObject) grid.getItemAtPosition(0)).details;
+            grid.performItemClick(null, 0, 0);
+            var actions = screen.hostActions();
+            Thread worker = ReflectionHelpers.getField(actions, "pairingThread");
+            int attempt = ReflectionHelpers.getField(actions, "pairingGeneration");
+            String reason = screen.getString(R.string.pair_incorrect_pin);
+            showResult(actions, attempt, false, reason, pc);
+            AlertDialog failure = (AlertDialog) ShadowDialog.getLatestDialog();
+            assertEquals(reason, text(failure, android.R.id.message));
+            failure.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            AlertDialog retry = ReflectionHelpers.getField(actions, "pairingDialog");
+            assertTrue(retry.isShowing());
+            assertFalse(failure.isShowing());
+            assertNotEquals(attempt, (int) ReflectionHelpers.<Integer>getField(actions, "pairingGeneration"));
+            showResult(actions, attempt, true, null, pc);
+            assertTrue(retry.isShowing());
+            assertNull(Shadows.shadowOf(screen).getNextStartedActivity());
+            assertFalse(ReflectionHelpers.<Boolean>getField(screen, "runningPolling"));
+            retry.cancel();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            stopped.countDown();
+            worker.join(5000);
+            assertFalse(worker.isAlive());
+            assertTrue(ReflectionHelpers.<Boolean>getField(screen, "runningPolling"));
+            assertFalse(actions.isPairing());
+        } finally {
+            controller.pause().stop().destroy();
+            stopped.countDown();
+        }
+    }
+
+    @Test
+    public void oneTimePinValidationReturnsToTheIncompleteFieldAndNeverShowsItsSecret() throws Exception {
+        ActivityController<Library> controller = support.pairingScreen(new CountDownLatch(1), 47989);
+        try {
+            Library screen = controller.get();
+            GridView grid = screen.findViewById(R.id.fragmentView);
+            ComputerDetails pc = ((PcView.ComputerObject) grid.getItemAtPosition(0)).details;
+            pc.alias = "Desk";
+            var actions = screen.hostActions();
+            actions.pairWithOneTimePin(pc);
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            AlertDialog entry = (AlertDialog) ShadowDialog.getLatestDialog();
+            assertEquals("Desk", text(entry, R.id.pair_otp_pc));
+            assertTrue(screen.holdsForm());
+            assertFalse(actions.isPairing());
+            actions.pairWithOneTimePin(pc);
+            assertSame(entry, ShadowDialog.getLatestDialog());
+            EditText pin = entry.findViewById(R.id.pair_pin);
+            EditText phrase = entry.findViewById(R.id.pair_passphrase);
+            pin.setText("07");
+            phrase.requestFocus();
+            entry.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            assertTrue(pin.isFocused());
+            assertNotNull(pin.getError());
+            pin.setText("0743");
+            phrase.setText("abc");
+            entry.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            assertTrue(phrase.isFocused());
+            assertNotNull(phrase.getError());
+            phrase.setText("abcd");
+            entry.getButton(AlertDialog.BUTTON_POSITIVE).performClick();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            Thread worker = ReflectionHelpers.getField(actions, "pairingThread");
+            assertEquals("", pin.getText().toString());
+            assertEquals("", phrase.getText().toString());
+            AlertDialog waiting = ReflectionHelpers.getField(actions, "pairingDialog");
+            assertTrue(waiting.isShowing());
+            assertFalse(waiting.findViewById(R.id.pairing_cinema_pin).isShown());
+            assertFalse(waiting.findViewById(R.id.pairing_cinema_steps).isShown());
+            waiting.cancel();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            worker.join(5000);
+            assertFalse(worker.isAlive());
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
     @Test
     public void eachPcStateOffersItsOwnShortMenu() {
         ActivityController<Library> controller = support.pairingScreen(new CountDownLatch(0), 47989);
@@ -57,23 +234,21 @@ public class PcViewHostActionsTest {
             asleep.macAddress = "02:00:00:00:00:01";
             support.report(asleep);
 
-            assertEquals(labels(screen, R.string.library_open, R.string.applist_menu_resume, R.string.applist_menu_quit,
-                    R.string.pc_menu_settings, R.string.host_menu_rename, R.string.pcview_menu_unpair_pc,
-                    R.string.pcview_menu_delete_pc), sheetFor(screen, "Den"));
-            assertEquals(labels(screen, R.string.library_open, R.string.pc_menu_settings, R.string.host_menu_rename,
-                    R.string.pcview_menu_unpair_pc, R.string.pcview_menu_delete_pc), sheetFor(screen, "Office"));
-            assertEquals(labels(screen, R.string.pcview_menu_pair_pc, R.string.pair_otp_title, R.string.pc_menu_settings,
-                    R.string.host_menu_rename, R.string.discovery_help, R.string.pcview_menu_delete_pc),
-                    sheetFor(screen, "Apollo"));
+            assertEquals(labels(screen, R.string.applist_menu_resume, R.string.library_open, R.string.pc_menu_settings,
+                    R.string.host_menu_manage, R.string.applist_menu_quit), HostMenuFixture.titles(sheetFor(screen, "Den")));
+            assertEquals(labels(screen, R.string.library_open, R.string.pc_menu_settings, R.string.host_menu_manage),
+                    HostMenuFixture.titles(sheetFor(screen, "Office")));
+            assertEquals(labels(screen, R.string.pcview_menu_pair_pc, R.string.pair_otp_title, R.string.discovery_help,
+                    R.string.pc_menu_settings, R.string.host_menu_manage), HostMenuFixture.titles(sheetFor(screen, "Apollo")));
             // A PC this device has never read offers no one-time PIN.
-            assertEquals(labels(screen, R.string.pcview_menu_pair_pc, R.string.pc_menu_settings, R.string.host_menu_rename,
-                    R.string.discovery_help, R.string.pcview_menu_delete_pc), sheetFor(screen, "PC"));
-            assertEquals(labels(screen, R.string.pcview_menu_send_wol, R.string.pc_menu_settings, R.string.host_menu_rename,
-                    R.string.pcview_menu_delete_pc), sheetFor(screen, "Attic"));
+            assertEquals(labels(screen, R.string.pcview_menu_pair_pc, R.string.discovery_help, R.string.pc_menu_settings,
+                    R.string.host_menu_manage), HostMenuFixture.titles(sheetFor(screen, "PC")));
+            assertEquals(labels(screen, R.string.pcview_menu_send_wol, R.string.pc_menu_settings, R.string.host_menu_manage),
+                    HostMenuFixture.titles(sheetFor(screen, "Attic")));
             // Without a MAC address Wake is hidden and the sheet says how to get one.
             support.report(pc("lost", "Loft", ComputerDetails.State.OFFLINE, PairingManager.PairState.PAIRED));
-            assertEquals(labels(screen, R.string.pc_menu_settings, R.string.host_menu_rename,
-                    R.string.pcview_menu_delete_pc), sheetFor(screen, "Loft"));
+            assertEquals(labels(screen, R.string.pc_menu_settings, R.string.host_menu_manage),
+                    HostMenuFixture.titles(sheetFor(screen, "Loft")));
         } finally {
             controller.pause().stop().destroy();
         }
@@ -95,14 +270,18 @@ public class PcViewHostActionsTest {
             withheld.caps = com.limelight.nvstream.http.TestHosts.caps(power + "<SleepAllowed>0</SleepAllowed></root>");
             support.report(withheld);
 
-            java.util.List<String> sleep = labels(screen, R.string.library_open, R.string.host_menu_sleep,
-                    R.string.pc_menu_settings, R.string.host_menu_rename, R.string.pcview_menu_unpair_pc,
-                    R.string.pcview_menu_delete_pc);
-            // Allowed, Sleep PC is a plain row: it shipped in 3.0.0-rc.3 and carries no Experimental note.
-            assertEquals(sleep, sheetFor(screen, "Office"));
-            sleep.set(1, screen.getString(R.string.host_menu_sleep) + "\n"
-                    + screen.getString(R.string.host_feature_reason_sleep_permission) + " (dimmed)");
-            assertEquals(sleep, sheetFor(screen, "Den"));
+            for (ComputerDetails pc : new ComputerDetails[] {allowed, withheld}) {
+                screen.showComputerMenu(screen.findComputer(pc.uuid));
+                com.limelight.ui.ActionSheet menu = (com.limelight.ui.ActionSheet) ShadowDialog.getLatestDialog();
+                assertNull(HostMenuFixture.button(menu, R.string.pcview_menu_send_wol));
+                assertNull(HostMenuFixture.button(menu, R.string.host_menu_sleep));
+                HostMenuFixture.open(menu, R.string.control_center_power);
+                String reason = pc == allowed ? "" : "\n" + screen.getString(R.string.host_feature_reason_sleep_permission);
+                assertEquals(screen.getString(R.string.host_menu_sleep) + reason,
+                        HostMenuFixture.button(menu, R.string.host_menu_sleep).getText().toString());
+                menu.dismiss();
+                Shadows.shadowOf(Looper.getMainLooper()).idle();
+            }
         } finally {
             controller.pause().stop().destroy();
         }
@@ -120,12 +299,12 @@ public class PcViewHostActionsTest {
             AlertDialog dialog = ReflectionHelpers.getField(screen.hostActions(), "pairingDialog");
             assertNotNull(dialog);
             assertTrue(dialog.isShowing());
-            // The PC, its PIN in four cells, one instruction.
+            // With no advertised features, the user gets the generic streaming app instructions.
             assertEquals("PC", ((TextView) dialog.findViewById(R.id.pairing_cinema_pc)).getText().toString());
             com.limelight.ui.PinSlots cells = dialog.findViewById(R.id.pairing_cinema_pin);
             assertTrue(cells.shown().toString(), cells.shown().toString().matches("[0-9]{4}"));
             assertEquals(4, cells.getChildCount());
-            assertEquals(screen.getString(R.string.pair_pairing_help),
+            assertEquals(screen.getString(R.string.pair_guide_generic),
                     ((TextView) dialog.findViewById(R.id.pairing_cinema_where)).getText().toString());
             assertFalse(ReflectionHelpers.<Boolean>getField(screen, "runningPolling"));
 
@@ -314,7 +493,11 @@ public class PcViewHostActionsTest {
             com.limelight.ui.ActionSheet sheet = ReflectionHelpers.getField(screen, "addPcSheet");
             assertNotNull(sheet);
             assertTrue(sheet.isShowing());
-            sheet.dismiss();
+            android.view.View choices = sheet.findViewById(android.R.id.content);
+            assertNotNull(button(choices, screen.getString(R.string.ip_hint)));
+            assertTrue(button(choices, screen.getString(R.string.addpc_scan_code)).performClick());
+            Intent scan = Shadows.shadowOf(screen).getNextStartedActivity();
+            assertTrue(scan.getBooleanExtra(com.limelight.preferences.AddComputerManually.EXTRA_SCAN, false));
         } finally {
             controller.pause().stop().destroy();
         }
@@ -404,6 +587,7 @@ public class PcViewHostActionsTest {
                     String where = ((PcView.ComputerObject) grid.getItemAtPosition(row)).details.name + " by " + input;
                     com.limelight.ui.ActionSheet sheet = openOptionsWith(screen, row, input);
                     assertNotNull(where, sheet);
+                    HostMenuFixture.open(sheet, R.string.host_menu_manage);
                     java.util.List<String> actions = new java.util.ArrayList<>();
                     collectActions(sheet.findViewById(android.R.id.content), actions);
                     assertTrue(where + ": " + actions, actions.contains(screen.getString(R.string.host_menu_rename)));
@@ -429,6 +613,7 @@ public class PcViewHostActionsTest {
             assertEquals("Office", computer.details.name);
 
             com.limelight.ui.ActionSheet sheet = openOptionsWith(screen, 0, Input.LONG_PRESS);
+            HostMenuFixture.open(sheet, R.string.host_menu_manage);
             java.util.List<android.view.View> buttons = new java.util.ArrayList<>();
             findByText(sheet.findViewById(android.R.id.content), screen.getString(R.string.host_menu_rename), buttons);
             assertEquals(1, buttons.size());

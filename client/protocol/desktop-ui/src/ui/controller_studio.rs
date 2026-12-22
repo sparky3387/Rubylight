@@ -1,11 +1,18 @@
-//! Console-grade Visual Controller Studio for Desktop `Controls` and `Controller` settings.
-//! Renders a studio-hardware vector controller diagram adapting its silhouette and face-button
-//! glyphs (`Xbox`, `PlayStation` DualSense + touchpad, `Nintendo` swapped layout, `Steam Deck`)
-//! alongside a live Stick Deadzone & Response Curve graph driven by `Settings::deadzone`.
+//! Console-grade Interactive Visual Controller Studio for Desktop `Controls` and `Controller`
+//! settings. Renders an interactive studio-hardware vector controller diagram adapting its
+//! silhouette and face-button glyphs (`Xbox`, `PlayStation` DualSense + interactive touchpad &
+//! lightbar, `Nintendo` swapped layout, `Steam Deck` + dual interactive trackpads) alongside a
+//! scrubbable Stick Deadzone & Response Curve plot, spring-back stick physics, press ripples,
+//! live numeric telemetry, and an interactive Rumble / Haptics visual pulse test.
+
+mod input;
+
+use std::sync::{Arc, LazyLock};
 
 use crate::config::Settings;
+use crate::gamepad_types::{BUTTON_MAP, DeadZones, Mapping, PadSettings};
 use crate::glyphs::Style;
-use crate::pads_view::{PadBrand, PadsView};
+use crate::pads_view::{PadBrand, PadEntry, PadsView};
 use crate::strings::tr;
 use crate::theme::{
     ACCENT_TEXT, Look, MOON, ON_MOON, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, OUTLINE_VARIANT,
@@ -14,12 +21,24 @@ use crate::theme::{
 use crate::ui::settings_previews::Ink;
 use crate::ui::{glass, spring};
 use egui::{
-    Align2, Color32, CornerRadius, Id, Painter, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2,
-    vec2,
+    Align2, Color32, CornerRadius, CursorIcon, Id, Painter, Pos2, Rect, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2, pos2, vec2,
 };
+use input::{ControlTarget, Geometry, Reading};
 
 const CARD_PAD: f32 = 14.0;
-const PANEL_H: f32 = 186.0;
+const PANEL_H: f32 = 244.0;
+const RUMBLE_SECS: f64 = 0.55;
+const RIPPLE_SECS: f64 = 0.26;
+const GLOW_DECAY_SECS: f32 = 0.16;
+const TRAIL_SECS: f64 = 0.28;
+const TRAIL_CAP: usize = 10;
+
+/// Snappy damped spring used for stick thumb-cap rebound after release.
+const STICK_SPRING: spring::Tune = spring::Tune {
+    stiffness: 520.0,
+    ratio: 0.78,
+};
 
 /// Pre-translated strings supplied by `controller_section.rs` (scanned by `strings/tests`).
 #[derive(Clone, Copy)]
@@ -51,6 +70,13 @@ impl StudioLayout {
         Self::SteamDeck,
     ];
 
+    /// The layouts the preview offers: no Steam Deck connects to an Apple TV.
+    pub fn offered() -> impl Iterator<Item = Self> {
+        Self::ALL
+            .into_iter()
+            .filter(|layout| !(cfg!(target_os = "tvos") && *layout == Self::SteamDeck))
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Xbox => tr("Xbox"),
@@ -70,30 +96,156 @@ impl StudioLayout {
         }
     }
 
-    pub fn detect(pads: &PadsView, style: Style, swapped: bool) -> Self {
-        if pads.pads.iter().any(|p| {
+    fn detect(pad: Option<&PadEntry>, style: Style) -> Self {
+        if pad.is_some_and(|p| {
             let lower = p.name.to_ascii_lowercase();
             lower.contains("steam") || lower.contains("deck")
         }) {
             return Self::SteamDeck;
         }
-        match pads.pads.first().map(|p| p.brand) {
+        match pad.map(|p| p.brand) {
             Some(PadBrand::PlayStation) => Self::PlayStation,
             Some(PadBrand::Nintendo) => Self::Nintendo,
-            Some(PadBrand::Xbox) => {
-                if swapped {
-                    Self::Nintendo
-                } else {
-                    Self::Xbox
-                }
-            }
+            Some(PadBrand::Xbox) => Self::Xbox,
             None => match style {
                 Style::PlayStation => Self::PlayStation,
                 Style::Nintendo => Self::Nintendo,
-                Style::Xbox if swapped => Self::Nintendo,
                 Style::Xbox => Self::Xbox,
             },
         }
+    }
+}
+
+/// Per-studio transient visual state (press glows, ripples, stick trails, rumble pulse).
+#[derive(Clone, Debug)]
+struct StudioAnim {
+    rumble_start: f64,
+    rumble_until: f64,
+    last_buttons: u32,
+    press_at: [f64; 21],
+    release_at: [f64; 21],
+    glow: [f32; 21],
+    trail: [[(f32, f32, f64); TRAIL_CAP]; 2],
+    trail_len: [usize; 2],
+    last_stick: [(f32, f32); 2],
+}
+
+impl Default for StudioAnim {
+    fn default() -> Self {
+        Self {
+            rumble_start: -10.0,
+            rumble_until: -10.0,
+            last_buttons: 0,
+            press_at: [-10.0; 21],
+            release_at: [-10.0; 21],
+            glow: [0.0; 21],
+            trail: [[(0.0, 0.0, -10.0); TRAIL_CAP]; 2],
+            trail_len: [0; 2],
+            last_stick: [(0.0, 0.0); 2],
+        }
+    }
+}
+
+impl StudioAnim {
+    fn trigger_rumble(&mut self, now: f64) {
+        self.rumble_start = now;
+        self.rumble_until = now + RUMBLE_SECS;
+    }
+
+    fn rumble_progress(&self, now: f64) -> Option<f32> {
+        if now >= self.rumble_start && now < self.rumble_until {
+            let p = ((now - self.rumble_start) / RUMBLE_SECS).clamp(0.0, 1.0) as f32;
+            Some(p)
+        } else {
+            None
+        }
+    }
+
+    /// Updates press glows, ripples, and stick motion trails for the current frame.
+    /// Returns `true` when another frame should be scheduled for smooth motion.
+    fn step(&mut self, now: f64, reading: &Reading, motion: bool) -> bool {
+        let mut active = false;
+        let current_mask = reading.report.buttons;
+        for (i, flag) in BUTTON_MAP.into_iter().enumerate() {
+            let down = current_mask & flag != 0;
+            let was = self.last_buttons & flag != 0;
+            if down {
+                if !was {
+                    self.press_at[i] = now;
+                }
+                self.release_at[i] = -10.0;
+                self.glow[i] = 1.0;
+            } else {
+                if was {
+                    self.release_at[i] = now;
+                }
+                if motion && self.release_at[i] >= 0.0 && now >= self.release_at[i] {
+                    let elapsed = (now - self.release_at[i]) as f32;
+                    let level = (1.0 - elapsed / GLOW_DECAY_SECS).clamp(0.0, 1.0);
+                    self.glow[i] = level;
+                    if level > 0.0 {
+                        active = true;
+                    } else {
+                        self.release_at[i] = -10.0;
+                    }
+                } else {
+                    self.glow[i] = 0.0;
+                    self.release_at[i] = -10.0;
+                }
+            }
+            if motion && now >= self.press_at[i] && now - self.press_at[i] < RIPPLE_SECS {
+                active = true;
+            }
+        }
+        self.last_buttons = current_mask;
+
+        for stick_idx in 0..2 {
+            let (sx, sy) = reading.raw_sticks[stick_idx];
+            let moved = sx * sx + sy * sy > 0.0025;
+            if motion && moved {
+                let len = self.trail_len[stick_idx];
+                let anchor = if len == 0 {
+                    self.last_stick[stick_idx]
+                } else {
+                    let prev = self.trail[stick_idx][len - 1];
+                    (prev.0, prev.1)
+                };
+                if (anchor.0 - sx).hypot(anchor.1 - sy) > 0.04 {
+                    if len < TRAIL_CAP {
+                        self.trail[stick_idx][len] = (sx, sy, now);
+                        self.trail_len[stick_idx] = len + 1;
+                    } else {
+                        self.trail[stick_idx].copy_within(1.., 0);
+                        self.trail[stick_idx][TRAIL_CAP - 1] = (sx, sy, now);
+                    }
+                    self.last_stick[stick_idx] = (sx, sy);
+                }
+            } else if !moved {
+                self.last_stick[stick_idx] = (0.0, 0.0);
+            }
+            if !motion {
+                self.trail_len[stick_idx] = 0;
+            } else if self.trail_len[stick_idx] > 0 {
+                // Prune expired samples so an idle controller never requests repaints.
+                let mut write = 0;
+                for read in 0..self.trail_len[stick_idx] {
+                    let pt = self.trail[stick_idx][read];
+                    if now >= pt.2 && now - pt.2 < TRAIL_SECS {
+                        self.trail[stick_idx][write] = pt;
+                        write += 1;
+                    }
+                }
+                self.trail_len[stick_idx] = write;
+                if write > 0 {
+                    active = true;
+                }
+            }
+        }
+
+        if self.rumble_progress(now).is_some() {
+            active = true;
+        }
+        active
     }
 }
 
@@ -120,70 +272,295 @@ fn stick_ring_fractions(deadzone_pct: u32, outer_deadzone_pct: u32) -> (f32, f32
     (inner, outer)
 }
 
-/// Sample points `(x, y)` in `0.0..=1.0` for the stick response curve plot, handling the
-/// degenerate `outer_limit <= dz` case as a clean vertical step at `dz`.
-fn response_curve_points(dz_anim: f32, outer_anim: f32) -> Vec<(f32, f32)> {
+/// Precomputed unit-coordinate Bezier grip profile (30 vertices for the right grip; left is
+/// mirrored and reversed) so chassis silhouettes never run de Casteljau per frame.
+static GRIP_UNIT_POINTS: LazyLock<[(f32, f32); 30]> = LazyLock::new(|| {
+    let mut pts = [(0.0_f32, 0.0_f32); 30];
+    pts[0] = (42.0, -32.0);
+    pts[1] = (58.0, -32.0);
+    let mut idx = 2usize;
+    let mut start = pos2(58.0, -32.0);
+    for (bend, end) in [
+        (pos2(81.0, -32.0), pos2(88.0, -5.0)),
+        (pos2(99.0, 33.0), pos2(90.0, 42.0)),
+        (pos2(78.0, 54.0), pos2(64.0, 42.0)),
+        (pos2(53.0, 32.0), pos2(42.0, 22.0)),
+    ] {
+        for j in 1..=7 {
+            let t = j as f32 / 7.0;
+            let p = start.lerp(bend, t).lerp(bend.lerp(end, t), t);
+            pts[idx] = (p.x, p.y);
+            idx += 1;
+        }
+        start = end;
+    }
+    debug_assert_eq!(idx, 30);
+    pts
+});
+
+/// Precomputed unit circle for the 24-segment dashed outer deadzone ring (zero `sincosf`/frame).
+static OUTER_RING_UNIT: LazyLock<[Vec2; 25]> = LazyLock::new(|| {
+    std::array::from_fn(|step| {
+        let (s, c) = (step as f32 * std::f32::consts::TAU / 24.0).sin_cos();
+        vec2(c, s)
+    })
+});
+
+fn response_curve_points_stack(dz_anim: f32, outer_anim: f32) -> ([(f32, f32); 5], usize) {
     let dz_anim = dz_anim.clamp(0.0, 0.95);
     let outer_anim = outer_anim.clamp(0.0, 0.5);
     let outer_limit = (1.0 - outer_anim).max(dz_anim);
     let dz_pct = (dz_anim * 100.0).round() as u32;
     let outer_pct = (outer_anim * 100.0).round() as u32;
     if outer_limit <= dz_anim + 1e-4 || 100u32.saturating_sub(outer_pct) <= dz_pct {
-        vec![(0.0, 0.0), (dz_anim, 0.0), (dz_anim, 1.0), (1.0, 1.0)]
+        (
+            [
+                (0.0, 0.0),
+                (dz_anim, 0.0),
+                (dz_anim, 1.0),
+                (1.0, 1.0),
+                (0.0, 0.0),
+            ],
+            4,
+        )
     } else {
         let mid_x = (dz_anim + outer_limit) * 0.5;
-        [0.0_f32, dz_anim, mid_x, outer_limit, 1.0]
-            .into_iter()
-            .map(|x| (x, stick_response(x, dz_pct, outer_pct)))
-            .collect()
+        let xs = [0.0_f32, dz_anim, mid_x, outer_limit, 1.0];
+        (
+            std::array::from_fn(|i| (xs[i], stick_response(xs[i], dz_pct, outer_pct))),
+            5,
+        )
     }
 }
 
+/// Sample points `(x, y)` in `0.0..=1.0` for the stick response curve plot, handling the
+/// degenerate `outer_limit <= dz` case as a clean vertical step at `dz`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn response_curve_points(dz_anim: f32, outer_anim: f32) -> Vec<(f32, f32)> {
+    let (pts, len) = response_curve_points_stack(dz_anim, outer_anim);
+    pts[..len].to_vec()
+}
+
 /// Renders the Visual Controller Studio card at the top of `Controls` / `Controller`.
+/// Returns `Some(pad_key)` when the user triggers the Rumble Test button for a connected
+/// controller that supports hardware rumble.
 pub(in crate::ui) fn show(
     ui: &mut Ui,
     s: &Settings,
     style: Style,
     pads: &PadsView,
+    pad_rumble_support: &std::collections::BTreeMap<String, bool>,
     layered: bool,
     labels: &Labels<'_>,
-) {
-    let pick_id = Id::unique("controller-studio-layout");
-    let active_layout = ui
-        .data(|d| d.get_temp(pick_id))
-        .unwrap_or_else(|| StudioLayout::detect(pads, style, s.swap_face_buttons));
+) -> Option<Option<String>> {
+    let pad = pads.pads.first();
+    let default = Mapping::default();
+    let map = pad
+        .and_then(|p| pads.mappings.get(&p.key))
+        .unwrap_or(&default);
+    let layout = StudioLayout::detect(pad, style);
+    let rumble_supported = pad.map(|p| pad_rumble_support.get(&p.key).copied().unwrap_or(true));
+    studio(ui, s, pad, map, layout, rumble_supported, layered, labels)
+}
+
+/// The test page previews unsaved changes for the selected controller, including saved
+/// mappings whose device is currently disconnected.
+/// Returns `Some(pad_key)` when the user triggers the Rumble Test button for a rumble-capable pad.
+pub(in crate::ui) fn test_pad(
+    ui: &mut Ui,
+    s: &Settings,
+    pad: Option<&PadEntry>,
+    map: &Mapping,
+    pad_rumble_support: &std::collections::BTreeMap<String, bool>,
+) -> Option<Option<String>> {
+    let layout = StudioLayout::detect(pad, Style::Xbox);
+    let rumble_supported = pad.map(|p| pad_rumble_support.get(&p.key).copied().unwrap_or(true));
+    studio(
+        ui,
+        s,
+        pad,
+        map,
+        layout,
+        rumble_supported,
+        true,
+        &super::settings::controller_section::studio_labels(),
+    )
+}
+
+/// Keep all short presses visible to the test. One continuous hold on the same physical
+/// controller exits, even if the selected mapping disabled or reassigned that button.
+pub(in crate::ui) fn stop_test(ui: &mut Ui, pads: &PadsView, hold: &mut Option<(u8, f64)>) -> bool {
+    use crate::gamepad_types::sdl_button_index::EAST;
+    let held = pads.pads.iter().find(|pad| {
+        pad.read_raw
+            .as_ref()
+            .is_some_and(|read| read().0 & (1 << EAST) != 0)
+    });
+    let now = ui.input(|i| i.time);
+    let elapsed = match (held, *hold) {
+        (Some(pad), Some((id, since))) if id == pad.index => now - since,
+        _ => {
+            *hold = held.map(|p| (p.index, now));
+            0.0
+        }
+    };
+    if elapsed >= 1.2 {
+        *hold = None;
+        return true;
+    }
+    if let Some(pad) = held.or_else(|| pads.pads.first()) {
+        let east = Style::of_brands([pad.brand]).face(crate::glyphs::Face::East);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!("{} {}  ·  {}", tr("Hold"), east, tr("Stop test")));
+            if held.is_some() {
+                ui.add(egui::ProgressBar::new((elapsed / 1.2) as f32).desired_width(80.0));
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(16));
+            }
+        });
+    }
+    false
+}
+
+/// Pre-measured layout metrics and reusable text galleys for the response curve panel so each
+/// string is shaped once per frame instead of twice.
+struct CurveLayout {
+    plot: Rect,
+    head_h: f32,
+    foot_h: f32,
+    two_line_foot: bool,
+    heading: Arc<egui::Galley>,
+    single_foot: Option<Arc<egui::Galley>>,
+}
+
+/// Computes the response curve plot rectangle inside `curve_rect` so pointer hit-testing and
+/// painting share exact pixel geometry, wrapping the deadzone footer onto two clean lines when
+/// needed so no label is ever truncated on wide side-by-side layouts.
+fn curve_plot_rect(ui: &Ui, rect: Rect, zones: DeadZones, labels: &Labels<'_>) -> CurveLayout {
+    let painter = ui.painter();
+    let inner = rect.shrink(10.0);
+    let heading = painter.layout_no_wrap(
+        labels.stick_response.to_owned(),
+        semibold(text::CAPTION),
+        *ON_SURFACE,
+    );
+    let sample_numbers = painter.layout_no_wrap(
+        "100% → 100%".to_owned(),
+        semibold(text::CAPTION),
+        *ACCENT_TEXT,
+    );
+    let below = heading.size().x + sample_numbers.size().x + 8.0 > inner.width();
+    let head_h = heading.size().y + if below { sample_numbers.size().y } else { 0.0 };
+    let single_foot_galley = painter.layout_no_wrap(
+        format_curve_footer_single(zones, labels),
+        regular(text::CAPTION),
+        *ON_SURFACE_VARIANT,
+    );
+    let line_h = single_foot_galley.size().y;
+    let two_line_foot = single_foot_galley.size().x > inner.width();
+    let foot_h = if two_line_foot {
+        line_h * 2.0 + 2.0
+    } else {
+        line_h
+    };
+    // Leave clean breathing room for the compact axis ticks (`0% · 50% · 100%`) above the footer.
+    let axis_h = 13.0;
+    let plot = Rect::from_min_max(
+        pos2(inner.left() + 2.0, inner.top() + head_h + 6.0),
+        pos2(inner.right() - 2.0, inner.bottom() - foot_h - axis_h - 6.0),
+    );
+    CurveLayout {
+        plot,
+        head_h,
+        foot_h,
+        two_line_foot,
+        heading,
+        single_foot: (!two_line_foot).then_some(single_foot_galley),
+    }
+}
+
+type HeaderPillSlot = Option<(StudioLayout, &'static str, Arc<egui::Galley>, f32)>;
+
+struct HeaderGalleys {
+    title: Arc<egui::Galley>,
+    scope: Option<Arc<egui::Galley>>,
+    pills: [HeaderPillSlot; 4],
+    pill_count: usize,
+    pills_total_w: f32,
+}
+
+fn format_curve_footer_single(zones: DeadZones, labels: &Labels<'_>) -> String {
+    if zones.stick_outer > 0 {
+        format!(
+            "{}: {}% / {}%  ·  {}: {}%",
+            labels.stick_deadzone,
+            zones.stick,
+            zones.stick_outer,
+            labels.trigger_deadzone,
+            zones.trigger
+        )
+    } else {
+        format!(
+            "{}: {}%  ·  {}: {}%",
+            labels.stick_deadzone, zones.stick, labels.trigger_deadzone, zones.trigger
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn studio(
+    ui: &mut Ui,
+    s: &Settings,
+    pad: Option<&PadEntry>,
+    map: &Mapping,
+    default_layout: StudioLayout,
+    rumble_supported: Option<bool>,
+    layered: bool,
+    labels: &Labels<'_>,
+) -> Option<Option<String>> {
+    let pick_id = pad.map_or_else(
+        || Id::unique("controller-studio-layout"),
+        |p| ui.scope_id().with(("controller-studio-layout", &p.key)),
+    );
+    let anim_id = pick_id.with("studio-anim");
+    let curve_id = pick_id.with("studio-curve-scrub");
+    let active_layout = ui.data(|d| d.get_temp(pick_id)).unwrap_or(default_layout);
 
     let avail = ui.available_width().clamp(200.0, crate::ui::SETTINGS_W);
     let inner_w = (avail - CARD_PAD * 2.0).max(1.0);
-    let title_w = ui
-        .painter()
-        .layout_no_wrap(labels.title.to_owned(), semibold(text::LABEL), *ON_SURFACE)
-        .size()
-        .x;
-    let scope_w = if layered {
-        0.0
-    } else {
-        19.0 + ui
+    let title_galley =
+        ui.painter()
+            .layout_no_wrap(labels.title.to_owned(), semibold(text::LABEL), *ON_SURFACE);
+    let title_w = title_galley.size().x;
+    let scope_galley = (!layered).then(|| {
+        ui.painter().layout_no_wrap(
+            labels.scope.to_owned(),
+            regular(text::CAPTION),
+            *ON_SURFACE_VARIANT,
+        )
+    });
+    let scope_w = scope_galley.as_ref().map_or(0.0, |g| 19.0 + g.size().x);
+    let mut pill_slots: [HeaderPillSlot; 4] = [None, None, None, None];
+    let mut pill_count = 0usize;
+    let mut pills_w = 0.0_f32;
+    for layout in StudioLayout::offered() {
+        let words = layout.label();
+        let g = ui
             .painter()
-            .layout_no_wrap(
-                labels.scope.to_owned(),
-                regular(text::CAPTION),
-                *ON_SURFACE_VARIANT,
-            )
-            .size()
-            .x
+            .layout_no_wrap(words.to_owned(), semibold(text::CAPTION), *ON_SURFACE);
+        let w = g.size().x + 16.0;
+        pills_w += w;
+        pill_slots[pill_count] = Some((layout, words, g, w));
+        pill_count += 1;
+    }
+    pills_w += 6.0 * (pill_count.saturating_sub(1) as f32);
+    let header_galleys = HeaderGalleys {
+        title: title_galley,
+        scope: scope_galley,
+        pills: pill_slots,
+        pill_count,
+        pills_total_w: pills_w,
     };
-    let pills_w: f32 = StudioLayout::ALL
-        .into_iter()
-        .map(|l| {
-            ui.painter()
-                .layout_no_wrap(l.label().to_owned(), semibold(text::CAPTION), *ON_SURFACE)
-                .size()
-                .x
-                + 16.0
-        })
-        .sum::<f32>()
-        + 6.0 * (StudioLayout::ALL.len().saturating_sub(1) as f32);
     let side_by_side = avail >= 560.0;
     let header_stacked = avail < 520.0 || title_w + scope_w + 12.0 + pills_w > inner_w;
     let header_h = if header_stacked { 58.0 } else { 32.0 };
@@ -212,10 +589,9 @@ pub(in crate::ui) fn show(
         ui,
         inner,
         header_stacked,
-        layered,
         active_layout,
         pick_id,
-        labels,
+        header_galleys,
     );
 
     let body_top = inner.top() + header_h + space::S;
@@ -240,73 +616,95 @@ pub(in crate::ui) fn show(
         )
     };
 
+    let mut rumble_hardware_request: Option<Option<String>> = None;
     if ui.is_rect_visible(card_rect) {
-        paint_controller_panel(ui, pad_rect, s, active_layout, labels);
-        paint_curve_panel(ui, curve_rect, s, labels);
+        let pad_settings = PadSettings::from(s);
+        let zones = map.dead_zones(pad_settings.dead_zones);
+        let curve_layout = curve_plot_rect(ui, curve_rect, zones, labels);
+        let (curve_scrub, curve_hover) =
+            Geometry::interact_curve_plot(ui, curve_layout.plot, curve_id);
+
+        let geom = Geometry::new(pad_rect, active_layout);
+        let reading = geom.read(ui, pad, map, pad_settings, curve_scrub, curve_hover);
+
+        let now = ui.input(|i| i.time);
+        let motion = spring::motion(ui.ctx());
+        let mut anim = ui
+            .data(|d| d.get_temp::<StudioAnim>(anim_id))
+            .unwrap_or_default();
+        let mut keep_animating = anim.step(now, &reading, motion);
+
+        let rumble_clicked = paint_controller_panel(
+            ui,
+            pad_rect,
+            s,
+            active_layout,
+            labels,
+            &geom,
+            &reading,
+            &anim,
+            pick_id,
+            now,
+            motion,
+            rumble_supported,
+        );
+        if rumble_clicked {
+            anim.trigger_rumble(now);
+            keep_animating = true;
+            if rumble_supported == Some(true) {
+                rumble_hardware_request = Some(pad.map(|p| p.key.clone()));
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(anim_id, anim));
+        if keep_animating {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(16));
+        }
+
+        paint_curve_panel(ui, curve_rect, curve_layout, &reading, labels);
     }
+    rumble_hardware_request
 }
 
 fn paint_header(
     ui: &mut Ui,
     inner: Rect,
     stacked: bool,
-    layered: bool,
     active: StudioLayout,
     pick_id: Id,
-    labels: &Labels<'_>,
+    galleys: HeaderGalleys,
 ) {
-    let painter = ui.painter();
-    let title = painter.layout_no_wrap(labels.title.to_owned(), semibold(text::LABEL), *ON_SURFACE);
+    let title_sz = galleys.title.size();
     let title_pos = pos2(inner.left(), inner.top() + 4.0);
-    painter.galley(title_pos, title.clone(), *ON_SURFACE);
+    ui.painter().galley(title_pos, galleys.title, *ON_SURFACE);
 
     let pill_y = if stacked {
         inner.top() + 26.0
     } else {
         inner.top() + 1.0
     };
-    let pills: Vec<_> = StudioLayout::ALL
-        .into_iter()
-        .map(|layout| {
-            let words = layout.label();
-            let g =
-                ui.painter()
-                    .layout_no_wrap(words.to_owned(), semibold(text::CAPTION), *ON_SURFACE);
-            let w = g.size().x + 16.0;
-            (layout, words, g, w)
-        })
-        .collect();
-    let total_w: f32 = pills.iter().map(|(_, _, _, w)| *w).sum::<f32>()
-        + 6.0 * (pills.len().saturating_sub(1) as f32);
     let pills_left = if stacked {
         inner.left()
     } else {
-        (inner.right() - total_w).max(inner.left())
+        (inner.right() - galleys.pills_total_w).max(inner.left())
     };
 
-    if !layered {
-        let scope = ui.painter().layout_no_wrap(
-            labels.scope.to_owned(),
-            regular(text::CAPTION),
-            *ON_SURFACE_VARIANT,
-        );
-        let sx = title_pos.x + title.size().x + 10.0;
+    if let Some(scope) = galleys.scope {
+        let sx = title_pos.x + title_sz.x + 10.0;
         let limit_x = if stacked {
             inner.right()
         } else {
             pills_left - 8.0
         };
-        if sx + 9.0 + scope.size().x <= limit_x {
+        let scope_sz = scope.size();
+        if sx + 9.0 + scope_sz.x <= limit_x {
             ui.painter().circle_filled(
-                pos2(sx + 3.0, title_pos.y + title.size().y / 2.0),
+                pos2(sx + 3.0, title_pos.y + title_sz.y / 2.0),
                 2.5,
                 *ACCENT_TEXT,
             );
             ui.painter().galley(
-                pos2(
-                    sx + 9.0,
-                    title_pos.y + (title.size().y - scope.size().y) / 2.0,
-                ),
+                pos2(sx + 9.0, title_pos.y + (title_sz.y - scope_sz.y) / 2.0),
                 scope,
                 *ON_SURFACE_VARIANT,
             );
@@ -315,14 +713,16 @@ fn paint_header(
 
     let mut x = pills_left;
 
-    for (layout, words, g, w) in pills {
+    for (layout, words, g, w) in galleys.pills.into_iter().take(galleys.pill_count).flatten() {
         let rect = Rect::from_min_size(pos2(x, pill_y), vec2(w, 30.0));
         x += w + 6.0;
         if rect.left() < inner.left() - 1.0 || rect.right() > inner.right() + 1.0 {
             continue;
         }
         let selected = layout == active;
-        let resp = ui.interact(rect, pick_id.with(layout as u8), Sense::click());
+        let resp = ui
+            .interact(rect, pick_id.with(layout as u8), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
         resp.widget_info(move || {
             egui::WidgetInfo::selected(egui::Role::Button, true, selected, words)
         });
@@ -374,21 +774,249 @@ fn panel_box(painter: &Painter, rect: Rect) {
     );
 }
 
+/// Paints the top telemetry bar inside the controller panel (active control callout + live value).
+#[allow(clippy::too_many_arguments)]
+fn paint_telemetry_strip(
+    painter: &Painter,
+    rect: Rect,
+    s: &Settings,
+    layout: StudioLayout,
+    labels: &Labels<'_>,
+    reading: &Reading,
+    rumble_progress: Option<f32>,
+    rumble_supported: Option<bool>,
+) {
+    let hc = high_contrast();
+    let strip_y = rect.top() + 8.0;
+    let left_x = rect.left() + 10.0;
+    let right_x = rect.right() - 10.0;
+
+    // Collect currently pressed short button glyphs on the stack (zero heap allocation).
+    let face = layout.face_labels(s.swap_face_buttons);
+    let mut pressed_buf = [""; 16];
+    let mut pressed_len = 0usize;
+    let badge_map: [(usize, &str); 15] = [
+        (0, face[0]),
+        (1, face[1]),
+        (2, face[2]),
+        (3, face[3]),
+        (9, "LB"),
+        (10, "RB"),
+        (7, "L3"),
+        (8, "R3"),
+        (11, "↑"),
+        (12, "↓"),
+        (13, "←"),
+        (14, "→"),
+        (4, "VIEW"),
+        (5, "HOME"),
+        (6, "MENU"),
+    ];
+    for (idx, tag) in badge_map {
+        if reading.down(idx) {
+            pressed_buf[pressed_len] = tag;
+            pressed_len += 1;
+        }
+    }
+    if reading.down(20) {
+        pressed_buf[pressed_len] = "PAD";
+        pressed_len += 1;
+    }
+    let pressed_badges = &pressed_buf[..pressed_len];
+
+    let stick_active = reading.stick.0 > 0.01;
+    let trig_active = reading.raw_triggers[0] > 0.01
+        || reading.raw_triggers[1] > 0.01
+        || reading.report.lt > 0
+        || reading.report.rt > 0;
+    let any_live =
+        rumble_progress.is_some() || !pressed_badges.is_empty() || stick_active || trig_active;
+
+    // Right-hand numeric readout / short badge.
+    let right_text = if let Some((_tp_idx, (nx, ny))) = reading.touchpad_point
+        && (reading.active_control.is_some() || reading.down(20))
+    {
+        format!("{:.0}%, {:.0}%", nx * 100.0, ny * 100.0)
+    } else if stick_active {
+        let (rx, ry) = reading.raw_sticks[reading.active_stick];
+        let tag = if reading.active_stick == 0 { "L" } else { "R" };
+        format!("{tag} {:+.2}, {:+.2}", rx, ry)
+    } else if trig_active {
+        let lt_pct = (f32::from(reading.report.lt) * 100.0 / 255.0).round() as u32;
+        let rt_pct = (f32::from(reading.report.rt) * 100.0 / 255.0).round() as u32;
+        if reading.raw_triggers[0] >= reading.raw_triggers[1] {
+            format!("LT {lt_pct}%")
+        } else {
+            format!("RT {rt_pct}%")
+        }
+    } else if let Some(target) = reading.hovered {
+        target.short_badge(layout, s.swap_face_buttons).to_owned()
+    } else {
+        String::new()
+    };
+
+    let mut right_w = 0.0_f32;
+    if !right_text.is_empty() {
+        let g = painter.layout_no_wrap(
+            right_text,
+            semibold(text::CAPTION),
+            if any_live {
+                *ACCENT_TEXT
+            } else {
+                *ON_SURFACE_VARIANT
+            },
+        );
+        let pill_w = g.size().x + 12.0;
+        let pill_h = (g.size().y + 4.0).max(16.0);
+        let pill_rect =
+            Rect::from_min_size(pos2(right_x - pill_w, strip_y - 2.0), vec2(pill_w, pill_h));
+        let fill = if hc {
+            Color32::TRANSPARENT
+        } else if any_live {
+            MOON.gamma_multiply(0.16)
+        } else {
+            *SURFACE_HIGH
+        };
+        let stroke = if any_live {
+            Stroke::new(1.0, *ACCENT_TEXT)
+        } else {
+            Stroke::new(1.0, *OUTLINE_VARIANT)
+        };
+        painter.rect(
+            pill_rect,
+            CornerRadius::same(8),
+            fill,
+            stroke,
+            StrokeKind::Inside,
+        );
+        painter.galley(
+            pos2(
+                pill_rect.center().x - g.size().x / 2.0,
+                pill_rect.center().y - g.size().y / 2.0,
+            ),
+            g,
+            if any_live {
+                *ACCENT_TEXT
+            } else {
+                *ON_SURFACE_VARIANT
+            },
+        );
+        right_w = pill_w + 8.0;
+    }
+
+    // Left-hand live callout text.
+    let callout = if rumble_progress.is_some() {
+        if rumble_supported == Some(false) {
+            format!("{} · {}", labels.vibration, tr("Not supported"))
+        } else {
+            format!("{} · {}", labels.vibration, tr("Test"))
+        }
+    } else if !pressed_badges.is_empty() {
+        pressed_badges.join(" · ")
+    } else if let Some(target) = reading.active_control.or(reading.hovered) {
+        target.label(layout, s.swap_face_buttons)
+    } else if stick_active {
+        ControlTarget::Stick(reading.active_stick).label(layout, s.swap_face_buttons)
+    } else if trig_active {
+        let idx = usize::from(reading.raw_triggers[1] > reading.raw_triggers[0]);
+        ControlTarget::Trigger(idx).label(layout, s.swap_face_buttons)
+    } else {
+        layout.label().to_owned()
+    };
+
+    let dot_r = 2.8;
+    let max_label_w = (right_x - left_x - right_w - 14.0).max(40.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        callout,
+        if any_live || reading.hovered.is_some() {
+            semibold(text::CAPTION)
+        } else {
+            regular(text::CAPTION)
+        },
+        if any_live {
+            *ACCENT_TEXT
+        } else if reading.hovered.is_some() {
+            *ON_SURFACE
+        } else {
+            *ON_SURFACE_VARIANT
+        },
+    );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_label_w);
+    let galley = painter.layout_job(job);
+    let dot_center = pos2(left_x + dot_r, strip_y + galley.size().y / 2.0);
+    if any_live && !hc {
+        painter.circle_filled(dot_center, dot_r + 2.2, MOON.gamma_multiply(0.24));
+    }
+    painter.circle_filled(
+        dot_center,
+        dot_r,
+        if any_live {
+            *ACCENT_TEXT
+        } else if reading.hovered.is_some() {
+            *ON_SURFACE
+        } else {
+            *OUTLINE_VARIANT
+        },
+    );
+    painter.galley(
+        pos2(left_x + 10.0, strip_y),
+        galley,
+        if any_live {
+            *ACCENT_TEXT
+        } else if reading.hovered.is_some() {
+            *ON_SURFACE
+        } else {
+            *ON_SURFACE_VARIANT
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
 fn paint_controller_panel(
     ui: &mut Ui,
     rect: Rect,
     s: &Settings,
     layout: StudioLayout,
     labels: &Labels<'_>,
-) {
+    geom: &Geometry,
+    reading: &Reading,
+    anim: &StudioAnim,
+    pick_id: Id,
+    now: f64,
+    motion: bool,
+    rumble_supported: Option<bool>,
+) -> bool {
     let painter = ui.painter();
     panel_box(painter, rect);
+    let hc = high_contrast();
+    let rumble_p = anim.rumble_progress(now);
 
-    let stage = Rect::from_min_max(rect.min, pos2(rect.right(), rect.bottom() - 26.0));
-    let c = stage.center() + vec2(0.0, 4.0);
-    let u = (stage.width() / 248.0)
-        .min(stage.height() / 136.0)
-        .clamp(0.55, 1.25);
+    paint_telemetry_strip(
+        painter,
+        rect,
+        s,
+        layout,
+        labels,
+        reading,
+        rumble_p,
+        rumble_supported,
+    );
+
+    // Damped harmonic vibration offset during Rumble Test (disabled in Reduced Motion).
+    let shake = match (rumble_p, motion) {
+        (Some(p), true) => {
+            let env = (1.0 - p) * (1.0 - p);
+            let t = p * RUMBLE_SECS as f32;
+            vec2(
+                (t * 72.0).sin() * 2.6 * env * geom.unit,
+                (t * 58.0).cos() * 1.1 * env * geom.unit,
+            )
+        }
+        _ => Vec2::ZERO,
+    };
+
+    let c = geom.center + shake;
+    let u = geom.unit;
     let p = |dx: f32, dy: f32| c + vec2(dx * u, dy * u);
 
     let body_fill = match look() {
@@ -397,45 +1025,202 @@ fn paint_controller_panel(
         Look::Oled => Color32::from_rgb(0x10, 0x12, 0x18),
         Look::HighContrast => Color32::BLACK,
     };
-    let rim = Stroke::new(1.5, *OUTLINE);
+    let well_fill = match look() {
+        Look::Day => *SURFACE,
+        Look::Night => Color32::from_rgb(0x11, 0x14, 0x1C),
+        Look::Oled | Look::HighContrast => Color32::BLACK,
+    };
+    let rim_color = if rumble_p.is_some() {
+        *ACCENT_TEXT
+    } else {
+        *OUTLINE
+    };
+    let rim = Stroke::new(if rumble_p.is_some() { 1.8 } else { 1.5 }, rim_color);
     let quiet_rim = Stroke::new(1.1, *OUTLINE_VARIANT);
-    let active_trig = 1.0 - (s.trigger_deadzone as f32 / 100.0).clamp(0.0, 0.9);
 
-    for side in [-1.0_f32, 1.0] {
-        let trig = Rect::from_center_size(p(side * 60.0, -49.0), vec2(32.0 * u, 11.0 * u));
+    // Acoustic vibration wave arcs outside both outer grip flanks during Rumble Test.
+    if let Some(rp) = rumble_p {
+        let flank_x = if layout == StudioLayout::SteamDeck {
+            105.0
+        } else {
+            98.0
+        };
+        let flank_y = if layout == StudioLayout::SteamDeck {
+            2.0
+        } else {
+            14.0
+        };
+        for side in [-1.0_f32, 1.0] {
+            let origin = p(side * flank_x, flank_y);
+            let wave_count = if motion { 3 } else { 2 };
+            for wave in 0..wave_count {
+                let phase = if motion {
+                    ((rp * 2.4 + wave as f32 * 0.33) % 1.0).clamp(0.0, 1.0)
+                } else {
+                    0.35 + wave as f32 * 0.35
+                };
+                let spread = (4.0 + phase * 14.0) * u;
+                let arc_h = (12.0 + phase * 12.0) * u;
+                let alpha = (1.0 - phase * 0.7) * (1.0 - rp * 0.45) * if hc { 1.0 } else { 0.85 };
+                let stroke = Stroke::new(
+                    (1.9 - phase * 0.6).max(1.0),
+                    ACCENT_TEXT.gamma_multiply(alpha),
+                );
+                let mut pts = Vec::with_capacity(9);
+                for k in 0..=8 {
+                    let frac = (k as f32 / 8.0) * 2.0 - 1.0;
+                    let curve = (1.0 - frac * frac) * 4.5 * u;
+                    pts.push(pos2(
+                        origin.x + side * (spread + curve),
+                        origin.y + frac * arc_h,
+                    ));
+                }
+                painter.add(Shape::line(pts, stroke));
+            }
+        }
+    }
+
+    // Triggers (LT/RT) with deadzone notch and shoulders (LB/RB) with hover & press glow.
+    let trig_dz_frac = (f32::from(reading.zones.trigger) / 100.0).clamp(0.0, 0.9);
+    for (i, travel) in [reading.report.lt, reading.report.rt]
+        .into_iter()
+        .enumerate()
+    {
+        let trig = geom.triggers[i].translate(shake);
+        let trig_hovered = reading.hovered == Some(ControlTarget::Trigger(i));
+        let raw_t = reading.raw_triggers[i];
+        let trig_stroke = if travel > 0 || trig_hovered {
+            Stroke::new(1.4, *ACCENT_TEXT)
+        } else {
+            quiet_rim
+        };
+        if travel > 0 && !hc {
+            painter.rect_filled(
+                trig.expand(2.0),
+                CornerRadius::same(6),
+                MOON.gamma_multiply(0.16 * (f32::from(travel) / 255.0)),
+            );
+        }
         painter.rect(
             trig,
             CornerRadius::same(4),
             body_fill,
-            quiet_rim,
+            trig_stroke,
             StrokeKind::Inside,
         );
-        let fill_w = trig.width() * active_trig;
-        let bar = if side < 0.0 {
-            Rect::from_min_size(
-                pos2(trig.right() - fill_w, trig.top()),
-                vec2(fill_w, trig.height()),
-            )
-        } else {
-            Rect::from_min_size(trig.min, vec2(fill_w, trig.height()))
-        };
-        if !high_contrast() {
+        let inner_bar = trig.shrink(1.6);
+        // Raw partial fill while inside the trigger dead zone so players see filtering live.
+        if raw_t > 0.01 && travel == 0 && !hc {
+            let mut raw_bar = inner_bar;
+            let raw_w = raw_bar.width() * raw_t;
+            if i == 0 {
+                raw_bar.min.x = raw_bar.right() - raw_w;
+            } else {
+                raw_bar.max.x = raw_bar.left() + raw_w;
+            }
             painter.rect_filled(
-                bar.shrink(2.0),
+                raw_bar,
                 CornerRadius::same(2),
-                MOON.gamma_multiply(0.55),
+                ON_SURFACE_VARIANT.gamma_multiply(0.35),
             );
         }
-        let bump = Rect::from_center_size(p(side * 58.0, -37.0), vec2(38.0 * u, 8.0 * u));
+        if travel > 0 {
+            let mut bar = inner_bar;
+            let fill_w = bar.width() * f32::from(travel) / 255.0;
+            if i == 0 {
+                bar.min.x = bar.right() - fill_w;
+            } else {
+                bar.max.x = bar.left() + fill_w;
+            }
+            painter.rect_filled(bar, CornerRadius::same(2), *ACCENT_TEXT);
+        }
+        // Trigger deadzone threshold tick mark on the bar.
+        if trig_dz_frac > 0.005 {
+            let notch_x = if i == 0 {
+                inner_bar.right() - inner_bar.width() * trig_dz_frac
+            } else {
+                inner_bar.left() + inner_bar.width() * trig_dz_frac
+            };
+            painter.line_segment(
+                [
+                    pos2(notch_x, trig.top() + 1.0),
+                    pos2(notch_x, trig.bottom() - 1.0),
+                ],
+                Stroke::new(1.2, *ON_SURFACE),
+            );
+        }
+
+        let bump = geom.shoulders[i].translate(shake);
+        let sh_idx = 9 + i;
+        let sh_down = reading.down(sh_idx);
+        let sh_glow = anim.glow[sh_idx];
+        let sh_hovered = reading.hovered == Some(ControlTarget::Shoulder(i));
+        let bump_rect = if sh_down {
+            bump.translate(vec2(0.0, 1.0 * u))
+        } else {
+            bump
+        };
+        if sh_glow > 0.01 && !hc {
+            painter.rect_filled(
+                bump_rect.expand(2.5),
+                CornerRadius::same(5),
+                MOON.gamma_multiply(0.24 * sh_glow),
+            );
+        }
+        let bump_fill = if sh_down {
+            *MOON
+        } else if sh_glow > 0.01 && !hc {
+            MOON.gamma_multiply(0.28 * sh_glow)
+        } else if sh_hovered && !hc {
+            *SURFACE_HIGH
+        } else {
+            body_fill
+        };
+        let bump_stroke = if sh_down || sh_hovered || sh_glow > 0.01 {
+            Stroke::new(1.5, *ACCENT_TEXT)
+        } else {
+            rim
+        };
         painter.rect(
-            bump,
+            bump_rect,
             CornerRadius::same(3),
-            body_fill,
-            rim,
+            bump_fill,
+            bump_stroke,
             StrokeKind::Inside,
+        );
+        let value_buf;
+        let value: &str = if travel == 0 {
+            "0%"
+        } else {
+            value_buf = format!("{}%", (f32::from(travel) * 100.0 / 255.0).round());
+            &value_buf
+        };
+        painter.text(
+            if i == 0 {
+                trig.left_center() - vec2(5.0, 0.0)
+            } else {
+                trig.right_center() + vec2(5.0, 0.0)
+            },
+            if i == 0 {
+                Align2::RIGHT_CENTER
+            } else {
+                Align2::LEFT_CENTER
+            },
+            value,
+            if travel > 0 {
+                semibold(text::CAPTION)
+            } else {
+                regular(text::CAPTION)
+            },
+            if travel > 0 || trig_hovered {
+                *ACCENT_TEXT
+            } else {
+                *ON_SURFACE_VARIANT
+            },
         );
     }
 
+    // Controller chassis silhouette.
     if layout == StudioLayout::SteamDeck {
         let deck = Rect::from_center_size(p(0.0, 2.0), vec2(204.0 * u, 84.0 * u));
         painter.rect(
@@ -445,79 +1230,123 @@ fn paint_controller_panel(
             rim,
             StrokeKind::Inside,
         );
-        let screen = Rect::from_center_size(p(0.0, 2.0), vec2(90.0 * u, 56.0 * u));
+        let screen = Rect::from_center_size(p(0.0, 2.0), vec2(88.0 * u, 54.0 * u));
+        let screen_active = reading.stick.0 > 0.01
+            || reading.report.buttons != 0
+            || reading.report.lt > 0
+            || reading.report.rt > 0
+            || rumble_p.is_some();
         painter.rect(
             screen,
-            CornerRadius::same(4),
-            shade::TINT_TRACK_FILL.get(),
-            Stroke::new(1.2, *ACCENT_TEXT),
+            CornerRadius::same(5),
+            well_fill,
+            Stroke::new(
+                if screen_active { 1.5 } else { 1.1 },
+                if screen_active {
+                    *ACCENT_TEXT
+                } else {
+                    *OUTLINE
+                },
+            ),
             StrokeKind::Inside,
         );
-        for side in [-1.0_f32, 1.0] {
-            let pad = Rect::from_center_size(p(side * 64.0, 18.0), vec2(20.0 * u, 20.0 * u));
-            painter.rect(
-                pad,
-                CornerRadius::same(3),
-                *SURFACE,
-                Stroke::new(1.1, *ACCENT_TEXT),
-                StrokeKind::Inside,
+        // Subtle live telemetry horizon inside the Steam Deck screen.
+        let mid_y = screen.center().y;
+        let line_stroke = Stroke::new(
+            1.2,
+            if screen_active {
+                *ACCENT_TEXT
+            } else {
+                OUTLINE_VARIANT.gamma_multiply(0.65)
+            },
+        );
+        if rumble_p.is_some() && motion {
+            let mut wave = Vec::with_capacity(17);
+            for step in 0..=16 {
+                let frac = step as f32 / 16.0;
+                let wx = egui::lerp((screen.left() + 6.0 * u)..=(screen.right() - 6.0 * u), frac);
+                let amp = (1.0 - (frac * 2.0 - 1.0).abs()) * 7.0 * u;
+                let wy = mid_y + (frac * 18.0 + now as f32 * 40.0).sin() * amp;
+                wave.push(pos2(wx, wy));
+            }
+            painter.add(Shape::line(wave, line_stroke));
+        } else {
+            let (rx, ry) = reading.raw_sticks[reading.active_stick];
+            let dot = pos2(
+                screen.center().x + rx * screen.width() * 0.34,
+                screen.center().y - ry * screen.height() * 0.32,
+            );
+            painter.line_segment(
+                [
+                    pos2(screen.left() + 8.0 * u, mid_y),
+                    pos2(screen.right() - 8.0 * u, mid_y),
+                ],
+                Stroke::new(0.8, OUTLINE_VARIANT.gamma_multiply(0.45)),
+            );
+            painter.circle_filled(
+                dot,
+                if screen_active { 3.0 * u } else { 2.0 * u },
+                if screen_active {
+                    *ACCENT_TEXT
+                } else {
+                    *ON_SURFACE_VARIANT
+                },
             );
         }
     } else {
-        painter.add(Shape::convex_polygon(
-            vec![
-                p(-68.0, -32.0),
-                p(68.0, -32.0),
-                p(76.0, 18.0),
-                p(-76.0, 18.0),
-            ],
+        // Two convex grips and the bridge share one continuous outline. Round the
+        // bends in the shoulder and the heel while keeping the stick wells clear.
+        painter.rect_filled(
+            Rect::from_min_max(p(-42.0, -32.0), p(42.0, 22.0)),
+            0,
             body_fill,
-            Stroke::NONE,
-        ));
-        for side in [-1.0_f32, 1.0] {
-            painter.add(Shape::convex_polygon(
-                vec![
-                    p(side * 40.0, -20.0),
-                    p(side * 86.0, -14.0),
-                    p(side * 95.0, 32.0),
-                    p(side * 80.0, 47.0),
-                    p(side * 60.0, 43.0),
-                    p(side * 40.0, 18.0),
-                ],
-                body_fill,
-                Stroke::NONE,
-            ));
+        );
+        let unit_grip = &*GRIP_UNIT_POINTS;
+        let mut outline = Vec::with_capacity(60);
+        for side in [1.0_f32, -1.0] {
+            let mut handle = Vec::with_capacity(30);
+            if side > 0.0 {
+                for &(gx, gy) in unit_grip {
+                    handle.push(p(gx, gy));
+                }
+            } else {
+                for &(gx, gy) in unit_grip.iter().rev() {
+                    handle.push(p(-gx, gy));
+                }
+            }
+            outline.extend_from_slice(&handle);
+            painter.add(Shape::convex_polygon(handle, body_fill, Stroke::NONE));
         }
-        painter.add(Shape::closed_line(
-            vec![
-                p(-66.0, -32.0),
-                p(66.0, -32.0),
-                p(86.0, -14.0),
-                p(96.0, 32.0),
-                p(82.0, 48.0),
-                p(62.0, 44.0),
-                p(42.0, 18.0),
-                p(-42.0, 18.0),
-                p(-62.0, 44.0),
-                p(-82.0, 48.0),
-                p(-96.0, 32.0),
-                p(-86.0, -14.0),
-            ],
-            rim,
-        ));
+        painter.add(Shape::closed_line(outline, rim));
+        // Subtle recessed shoulder bridge accent line for studio hardware depth.
+        if !hc {
+            painter.line_segment(
+                [p(-38.0, -29.5), p(38.0, -29.5)],
+                Stroke::new(1.0, OUTLINE_VARIANT.gamma_multiply(0.55)),
+            );
+        }
     }
 
-    if layout == StudioLayout::PlayStation {
-        let tp = Rect::from_center_size(p(0.0, -15.0), vec2(54.0 * u, 24.0 * u));
-        let tp_stroke = if s.gamepad_touchpad_as_mouse {
-            Stroke::new(1.6, *ACCENT_TEXT)
+    // Interactive PlayStation DualSense touchpad (+ lightbar) or Steam Deck haptic trackpads.
+    for (tp_idx, maybe_tp) in geom.touchpads.into_iter().enumerate() {
+        let Some(tp_raw) = maybe_tp else { continue };
+        let tp = tp_raw.translate(shake);
+        let hovered = reading.hovered == Some(ControlTarget::Touchpad(tp_idx));
+        let active = reading.active_control == Some(ControlTarget::Touchpad(tp_idx))
+            || (tp_idx == 0 && reading.down(20));
+        let tp_glow = anim.glow[20];
+        let enabled_accent = layout == StudioLayout::PlayStation && s.gamepad_touchpad_as_mouse;
+        let tp_stroke = if active || hovered || rumble_p.is_some() || enabled_accent {
+            Stroke::new(if active { 1.8 } else { 1.4 }, *ACCENT_TEXT)
         } else {
             quiet_rim
         };
-        let tp_fill = if s.gamepad_touchpad_as_mouse && !high_contrast() {
-            MOON.gamma_multiply(0.16)
+        let tp_fill = if active && !hc {
+            MOON.gamma_multiply(0.24)
+        } else if (enabled_accent || hovered || tp_glow > 0.01) && !hc {
+            MOON.gamma_multiply(0.12)
         } else {
-            *SURFACE
+            well_fill
         };
         painter.rect(
             tp,
@@ -526,37 +1355,269 @@ fn paint_controller_panel(
             tp_stroke,
             StrokeKind::Inside,
         );
-        painter.circle_stroke(p(0.0, 6.0), 4.5 * u, Stroke::new(1.3, *ACCENT_TEXT));
-    } else if layout != StudioLayout::SteamDeck {
-        painter.circle_stroke(p(0.0, -14.0), 6.0 * u, Stroke::new(1.5, *ACCENT_TEXT));
-        painter.circle_filled(p(-18.0, -12.0), 2.3 * u, *OUTLINE);
-        painter.circle_filled(p(18.0, -12.0), 2.3 * u, *OUTLINE);
-    }
 
-    let (l_stick, dpad, r_stick) = match layout {
-        StudioLayout::PlayStation => (p(-28.0, 10.0), p(-56.0, -10.0), p(28.0, 10.0)),
-        StudioLayout::SteamDeck => (p(-64.0, -14.0), p(-86.0, -4.0), p(64.0, -14.0)),
-        StudioLayout::Xbox | StudioLayout::Nintendo => {
-            (p(-54.0, -10.0), p(-30.0, 8.0), p(30.0, 8.0))
-        }
-    };
-
-    let stick_r = 12.5 * u;
-    let (dz_frac, outer_frac) = stick_ring_fractions(s.deadzone, s.stick_outer_deadzone);
-    for center in [l_stick, r_stick] {
-        painter.circle(center, stick_r, *SURFACE, quiet_rim);
-        if dz_frac > 0.0 {
-            if !high_contrast() {
-                painter.circle_filled(center, stick_r * dz_frac, MOON.gamma_multiply(0.22));
+        // DualSense signature flanking lightbar strips.
+        if layout == StudioLayout::PlayStation {
+            let bar_color = if active || hovered || rumble_p.is_some() || enabled_accent {
+                *ACCENT_TEXT
+            } else {
+                OUTLINE.gamma_multiply(0.6)
+            };
+            let bar_w = if active || rumble_p.is_some() {
+                2.2
+            } else {
+                1.5
+            };
+            for edge_x in [tp.left() - 2.4 * u, tp.right() + 2.4 * u] {
+                painter.line_segment(
+                    [
+                        pos2(edge_x, tp.top() + 3.0 * u),
+                        pos2(edge_x, tp.bottom() - 3.0 * u),
+                    ],
+                    Stroke::new(bar_w, bar_color),
+                );
             }
-            painter.circle_stroke(center, stick_r * dz_frac, Stroke::new(1.5, *ACCENT_TEXT));
         }
-        if s.stick_outer_deadzone > 0 {
-            painter.circle_stroke(center, stick_r * outer_frac, Stroke::new(1.1, *ACCENT_TEXT));
+
+        // Live finger crosshair inside the touchpad/trackpad when hovered or pressed.
+        if let Some((pt_idx, (nx, ny))) = reading.touchpad_point
+            && pt_idx == tp_idx
+        {
+            let fp = pos2(
+                egui::lerp((tp.left() + 3.0)..=(tp.right() - 3.0), nx),
+                egui::lerp((tp.top() + 3.0)..=(tp.bottom() - 3.0), ny),
+            );
+            painter.line_segment(
+                [pos2(tp.left() + 2.0, fp.y), pos2(tp.right() - 2.0, fp.y)],
+                Stroke::new(0.8, ACCENT_TEXT.gamma_multiply(0.45)),
+            );
+            painter.line_segment(
+                [pos2(fp.x, tp.top() + 2.0), pos2(fp.x, tp.bottom() - 2.0)],
+                Stroke::new(0.8, ACCENT_TEXT.gamma_multiply(0.45)),
+            );
+            if active && !hc {
+                painter.circle_filled(fp, 5.5 * u, MOON.gamma_multiply(0.26));
+            }
+            painter.circle_filled(fp, if active { 3.2 * u } else { 2.3 * u }, *ACCENT_TEXT);
         }
     }
 
-    let (arm, thick) = (7.5 * u, 4.6 * u);
+    // Center menu buttons (View / Guide / Menu) with hover, glow, and press ripple.
+    for (i, raw_center) in geom.menu.into_iter().enumerate() {
+        let center = raw_center + shake;
+        let btn_idx = 4 + i;
+        let pressed = reading.down(btn_idx);
+        let glow = anim.glow[btn_idx];
+        let hovered = reading.hovered == Some(ControlTarget::Menu(i));
+        let r = if i == 1 {
+            if layout == StudioLayout::SteamDeck {
+                4.2 * u
+            } else {
+                5.4 * u
+            }
+        } else {
+            3.1 * u
+        };
+        paint_press_ripple(
+            painter,
+            center,
+            r,
+            anim.press_at[btn_idx],
+            now,
+            motion,
+            hc,
+            u,
+        );
+        if glow > 0.01 && !hc {
+            painter.circle_filled(center, r + 3.0 * u, MOON.gamma_multiply(0.22 * glow));
+        }
+        let stroke = if i == 1 || pressed || hovered || glow > 0.01 {
+            *ACCENT_TEXT
+        } else {
+            *OUTLINE
+        };
+        painter.circle(
+            center,
+            r,
+            if pressed { *MOON } else { well_fill },
+            Stroke::new(if pressed || hovered { 1.6 } else { 1.3 }, stroke),
+        );
+    }
+
+    // Analog Sticks (LS / RS) with deadzone rings, outer saturation ring, spring-back physics,
+    // fading motion trail, and dual raw-vs-output indicators.
+    let stick_r = 12.5 * u;
+    let DeadZones {
+        stick, stick_outer, ..
+    } = reading.zones;
+    let (dz_frac, outer_frac) = stick_ring_fractions(stick.into(), stick_outer.into());
+    for (index, axes) in [reading.report.ls, reading.report.rs]
+        .into_iter()
+        .enumerate()
+    {
+        let center = geom.sticks[index] + shake;
+        let hovered = reading.hovered == Some(ControlTarget::Stick(index));
+        let click_idx = 7 + index;
+        let clicked = reading.down(click_idx);
+        let click_glow = anim.glow[click_idx];
+
+        let target_out = vec2(f32::from(axes.0), -f32::from(axes.1)) / 32767.0;
+        let (raw_x, raw_y) = reading.raw_sticks[index];
+        let raw_vec = vec2(raw_x, -raw_y);
+        let raw_active = raw_vec.length_sq() > 0.0004;
+
+        // Track pointer/gamepad instantaneously while deflected; spring smoothly back on release.
+        let sx_id = pick_id.with(("stick-x", index));
+        let sy_id = pick_id.with(("stick-y", index));
+        let vis_x = if raw_active {
+            spring::animate(
+                ui.ctx(),
+                sx_id,
+                target_out.x,
+                spring::Tune {
+                    stiffness: 2200.0,
+                    ratio: 1.0,
+                },
+            )
+        } else {
+            spring::animate(ui.ctx(), sx_id, 0.0, STICK_SPRING)
+        };
+        let vis_y = if raw_active {
+            spring::animate(
+                ui.ctx(),
+                sy_id,
+                target_out.y,
+                spring::Tune {
+                    stiffness: 2200.0,
+                    ratio: 1.0,
+                },
+            )
+        } else {
+            spring::animate(ui.ctx(), sy_id, 0.0, STICK_SPRING)
+        };
+        let vis_offset = vec2(vis_x, vis_y);
+
+        if (hovered || clicked || click_glow > 0.01) && !hc {
+            painter.circle_filled(
+                center,
+                stick_r + 2.5 * u,
+                MOON.gamma_multiply(if clicked { 0.22 } else { 0.10 }),
+            );
+        }
+        painter.circle(
+            center,
+            stick_r,
+            well_fill,
+            if hovered || clicked {
+                Stroke::new(1.6, *ACCENT_TEXT)
+            } else {
+                quiet_rim
+            },
+        );
+        // Subtle 4-way cardinal compass ticks inside the stick well rim.
+        let tick_col = OUTLINE_VARIANT.gamma_multiply(if hc { 1.0 } else { 0.65 });
+        for dir in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
+            painter.line_segment(
+                [
+                    center + dir * (stick_r * 0.78),
+                    center + dir * (stick_r * 0.94),
+                ],
+                Stroke::new(1.0, tick_col),
+            );
+        }
+
+        if dz_frac > 0.0 {
+            if !hc {
+                painter.circle_filled(center, stick_r * dz_frac, MOON.gamma_multiply(0.20));
+            }
+            painter.circle_stroke(center, stick_r * dz_frac, Stroke::new(1.4, *ACCENT_TEXT));
+        }
+        if stick_outer > 0 {
+            let outer_r = stick_r * outer_frac;
+            let ring_pts: [Pos2; 25] =
+                std::array::from_fn(|step| center + OUTER_RING_UNIT[step] * outer_r);
+            painter.extend(Shape::dashed_line(
+                &ring_pts,
+                Stroke::new(1.1, ACCENT_TEXT.gamma_multiply(0.85)),
+                2.5 * u,
+                2.2 * u,
+            ));
+        }
+
+        // Fading luminous trail for recent stick motion.
+        if motion && !hc && anim.trail_len[index] > 1 {
+            let max_travel = stick_r - 3.0 * u;
+            for t_idx in 0..anim.trail_len[index] {
+                let (tx, ty, ts) = anim.trail[index][t_idx];
+                let age = ((now - ts) / TRAIL_SECS).clamp(0.0, 1.0) as f32;
+                let alpha = (1.0 - age) * 0.36;
+                let tv = vec2(tx, -ty);
+                let tp = center + tv / tv.length().max(1.0) * max_travel;
+                painter.circle_filled(
+                    tp,
+                    (1.5 + (1.0 - age) * 1.3) * u,
+                    MOON.gamma_multiply(alpha),
+                );
+            }
+        }
+
+        let max_travel = stick_r - 3.0 * u;
+        let puck = center + vis_offset / vis_offset.length().max(1.0) * max_travel;
+        let lit = vis_offset.length_sq() > 0.0004 || raw_active || clicked;
+
+        // Deflection vector line from well center to stick puck.
+        if vis_offset.length_sq() > 0.001 {
+            painter.line_segment([center, puck], Stroke::new(1.6, *ACCENT_TEXT));
+        }
+
+        // Raw pre-deadzone crosshair dot when raw differs meaningfully from post-deadzone output
+        // (e.g., nudging inside the dead zone ring or saturating past outer dead zone).
+        if raw_active {
+            let raw_pos = center + raw_vec / raw_vec.length().max(1.0) * max_travel;
+            if (raw_pos - puck).length() > 1.8 * u {
+                painter.circle_stroke(raw_pos, 2.2 * u, Stroke::new(1.1, *ON_SURFACE_VARIANT));
+            }
+        }
+
+        let puck_r = if clicked {
+            4.2 * u
+        } else if lit {
+            3.5 * u
+        } else {
+            2.6 * u
+        };
+        painter.circle(
+            puck,
+            puck_r,
+            if lit {
+                *ACCENT_TEXT
+            } else {
+                *ON_SURFACE_VARIANT
+            },
+            if lit {
+                Stroke::new(1.0, *ON_MOON)
+            } else {
+                Stroke::NONE
+            },
+        );
+        paint_press_ripple(
+            painter,
+            center,
+            stick_r,
+            anim.press_at[click_idx],
+            now,
+            motion,
+            hc,
+            u,
+        );
+        if clicked {
+            painter.circle_stroke(center, stick_r, Stroke::new(2.0, *ACCENT_TEXT));
+        }
+    }
+
+    // D-pad cross with per-direction hover, glow, and press highlight.
+    let dpad = geom.dpad + shake;
+    let (arm, thick) = (7.8 * u, 4.8 * u);
     painter.rect_filled(
         Rect::from_center_size(dpad, vec2(arm * 2.0, thick)),
         CornerRadius::same(2),
@@ -567,51 +1628,91 @@ fn paint_controller_panel(
         CornerRadius::same(2),
         *OUTLINE,
     );
+    if !hc {
+        painter.circle_filled(dpad, 1.8 * u, well_fill);
+    }
 
-    let cluster = if layout == StudioLayout::SteamDeck {
-        p(84.0, -6.0)
-    } else {
-        p(56.0, -10.0)
-    };
-    let step = if layout == StudioLayout::SteamDeck {
-        8.5 * u
-    } else {
-        11.5 * u
-    };
+    for (index, dir) in [-Vec2::Y, Vec2::Y, -Vec2::X, Vec2::X]
+        .into_iter()
+        .enumerate()
+    {
+        let tip = dpad + dir * (arm * 0.72);
+        let btn_idx = 11 + index;
+        let down = reading.down(btn_idx);
+        let glow = anim.glow[btn_idx];
+        let hovered = reading.hovered == Some(ControlTarget::Dpad(index));
+        paint_press_ripple(
+            painter,
+            tip,
+            thick * 0.72,
+            anim.press_at[btn_idx],
+            now,
+            motion,
+            hc,
+            u,
+        );
+        if (down || glow > 0.01) && !hc {
+            painter.circle_filled(
+                tip,
+                thick * 1.05,
+                MOON.gamma_multiply(0.24 * glow.max(if down { 1.0 } else { 0.0 })),
+            );
+        }
+        if down || glow > 0.05 {
+            painter.circle_filled(
+                tip,
+                thick * 0.72,
+                if down {
+                    *ACCENT_TEXT
+                } else {
+                    ACCENT_TEXT.gamma_multiply(glow)
+                },
+            );
+        } else if hovered {
+            painter.circle_stroke(tip, thick * 0.72, Stroke::new(1.2, *ACCENT_TEXT));
+        }
+    }
+
+    // Face buttons (A/B/X/Y or PlayStation symbols) with hover ring, glow, ripple, and micro-sink.
     let btn_r = if layout == StudioLayout::SteamDeck {
-        4.8 * u
+        4.7 * u
     } else {
-        6.2 * u
+        6.4 * u
     };
-    let glyphs = layout.face_labels(s.swap_face_buttons);
-    let offsets = [
-        vec2(0.0, step),
-        vec2(step, 0.0),
-        vec2(-step, 0.0),
-        vec2(0.0, -step),
-    ];
-    let highlight_all = s.swap_face_buttons || layout == StudioLayout::Nintendo;
-    for (idx, (off, glyph)) in offsets.into_iter().zip(glyphs).enumerate() {
-        let bc = cluster + off;
-        let accent = idx == 0 || highlight_all;
-        let fill = if idx == 0 && !high_contrast() {
+    // The thin ring follows the physical press. The solid button is the mapped output.
+    for (idx, glyph) in layout.face_labels(false).into_iter().enumerate() {
+        let bc = geom.face[idx] + shake;
+        let accent = reading.down(idx);
+        let glow = anim.glow[idx];
+        let hovered = reading.hovered == Some(ControlTarget::Face(idx));
+        paint_press_ripple(painter, bc, btn_r, anim.press_at[idx], now, motion, hc, u);
+        if (accent || glow > 0.01) && !hc {
+            painter.circle_filled(
+                bc,
+                btn_r + 3.2 * u,
+                MOON.gamma_multiply(0.24 * glow.max(if accent { 1.0 } else { 0.0 })),
+            );
+        }
+        if reading.raw_buttons & (1 << idx) != 0 {
+            painter.circle_stroke(bc, btn_r + 2.2, Stroke::new(1.1, *ON_SURFACE));
+        }
+        let draw_r = if accent { btn_r * 0.94 } else { btn_r };
+        let fill = if accent {
             *MOON
+        } else if glow > 0.05 && !hc {
+            MOON.gamma_multiply(0.30 * glow)
+        } else if hovered && !hc {
+            *SURFACE_HIGH
         } else {
-            *SURFACE
+            well_fill
         };
-        let stroke = if accent {
-            Stroke::new(1.4, *ACCENT_TEXT)
+        let stroke = if accent || hovered || glow > 0.05 {
+            Stroke::new(1.5, *ACCENT_TEXT)
         } else {
             Stroke::new(1.1, *OUTLINE)
         };
-        painter.circle(bc, btn_r, fill, stroke);
-        let ink = if idx == 0 && !high_contrast() {
-            *ON_MOON
-        } else if accent {
-            *ACCENT_TEXT
-        } else {
-            *ON_SURFACE
-        };
+        painter.circle(bc, draw_r, fill, stroke);
+        let ink = if accent { *ON_MOON } else { *ON_SURFACE };
         painter.text(
             bc,
             Align2::CENTER_CENTER,
@@ -621,135 +1722,341 @@ fn paint_controller_panel(
         );
     }
 
+    // Bottom capability strip with an interactive clickable/focusable Rumble Test pill.
+    paint_footer_pills(
+        ui,
+        rect,
+        s,
+        layout,
+        labels,
+        pick_id,
+        rumble_p.is_some(),
+        rumble_supported,
+        hc,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_press_ripple(
+    painter: &Painter,
+    center: Pos2,
+    base_r: f32,
+    press_at: f64,
+    now: f64,
+    motion: bool,
+    hc: bool,
+    unit: f32,
+) {
+    if !motion || now < press_at {
+        return;
+    }
+    let elapsed = now - press_at;
+    if elapsed >= RIPPLE_SECS {
+        return;
+    }
+    let t = (elapsed / RIPPLE_SECS) as f32;
+    let eased = 1.0 - (1.0 - t) * (1.0 - t);
+    let r = base_r + eased * 8.0 * unit;
+    let alpha = (1.0 - t) * if hc { 0.9 } else { 0.55 };
+    painter.circle_stroke(
+        center,
+        r,
+        Stroke::new(1.3, ACCENT_TEXT.gamma_multiply(alpha)),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_footer_pills(
+    ui: &mut Ui,
+    rect: Rect,
+    s: &Settings,
+    layout: StudioLayout,
+    labels: &Labels<'_>,
+    pick_id: Id,
+    rumbling: bool,
+    rumble_supported: Option<bool>,
+    hc: bool,
+) -> bool {
+    let painter = ui.painter();
+    let foot_y = rect.bottom() - 23.0;
+    let foot_h = 19.0;
+
+    // Interactive Rumble Test pill anchored on the right of the footer so it is always easy to hit.
+    let rumble_unsupported = rumble_supported == Some(false);
+    let rumble_label = if rumble_unsupported {
+        format!("{} · {}", labels.vibration, tr("Not supported"))
+    } else {
+        labels.vibration.to_owned()
+    };
+    let rumble_ink = if rumbling {
+        *ACCENT_TEXT
+    } else if rumble_unsupported {
+        *ON_SURFACE_VARIANT
+    } else {
+        *ON_SURFACE
+    };
+    let rumble_g =
+        painter.layout_no_wrap(rumble_label.clone(), semibold(text::CAPTION), rumble_ink);
+    let rumble_w = (rumble_g.size().x + 22.0).min((rect.width() * 0.56).max(76.0));
+    let rumble_rect = Rect::from_min_size(
+        pos2(rect.right() - 10.0 - rumble_w, foot_y),
+        vec2(rumble_w, foot_h),
+    );
+    let rumble_resp = ui
+        .interact(rumble_rect, pick_id.with("rumble-test"), Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
+    let vibration_word = labels.vibration;
+    rumble_resp.widget_info(move || {
+        let a11y_label = if rumble_unsupported {
+            format!("{vibration_word} · {}", tr("Not supported"))
+        } else {
+            format!("{vibration_word} · {}", tr("Test"))
+        };
+        egui::WidgetInfo::labeled(egui::Role::Button, true, a11y_label)
+    });
+    let rumble_triggered = rumble_resp.clicked()
+        || (rumble_resp.has_focus()
+            && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)));
+
+    let rumble_fill = if hc {
+        Color32::TRANSPARENT
+    } else if rumbling {
+        MOON.gamma_multiply(0.24)
+    } else if rumble_resp.hovered() || rumble_resp.has_focus() {
+        *SURFACE_HIGH
+    } else {
+        *SURFACE
+    };
+    let rumble_stroke = if rumbling || rumble_resp.hovered() || rumble_resp.has_focus() {
+        Stroke::new(1.2, *ACCENT_TEXT)
+    } else {
+        Stroke::new(1.0, *OUTLINE_VARIANT)
+    };
+    ui.painter().rect(
+        rumble_rect,
+        CornerRadius::same(10),
+        rumble_fill,
+        rumble_stroke,
+        StrokeKind::Inside,
+    );
+    let dot_col = if rumbling || (!s.disable_rumble && !rumble_unsupported) {
+        *ACCENT_TEXT
+    } else {
+        *OUTLINE_VARIANT
+    };
+    ui.painter().circle_filled(
+        pos2(rumble_rect.left() + 8.0, rumble_rect.center().y),
+        2.8,
+        dot_col,
+    );
+    let rumble_max_w = (rumble_w - 18.0).max(24.0);
+    let r_galley = if rumble_g.size().x <= rumble_max_w {
+        rumble_g
+    } else {
+        let mut r_job = egui::text::LayoutJob::simple_singleline(
+            rumble_label,
+            semibold(text::CAPTION),
+            rumble_ink,
+        );
+        r_job.wrap = egui::text::TextWrapping::truncate_at_width(rumble_max_w);
+        ui.painter().layout_job(r_job)
+    };
+    ui.painter().galley(
+        pos2(
+            rumble_rect.left() + 14.0,
+            rumble_rect.center().y - r_galley.size().y / 2.0,
+        ),
+        r_galley,
+        rumble_ink,
+    );
+    crate::ui::focus_ring(ui, rumble_rect, &rumble_resp, 10);
+
+    // Passive capability indicators on the left (`Motion`, `Touchpad input`).
     let pills = [
         (labels.motion, s.controller_motion),
         (
             labels.touchpad,
             s.gamepad_touchpad_as_mouse || layout == StudioLayout::PlayStation,
         ),
-        (labels.vibration, !s.disable_rumble),
     ];
-    let avail_pills = (rect.width() - 20.0 - 16.0).max(60.0);
-    let natural: Vec<f32> = pills
-        .iter()
-        .map(|(word, _)| {
-            painter
-                .layout_no_wrap((*word).to_owned(), regular(text::CAPTION), *ON_SURFACE)
-                .size()
-                .x
-                + 16.0
-        })
-        .collect();
-    let natural_sum: f32 = natural.iter().sum();
-    let per_pill_max = if natural_sum <= avail_pills {
-        avail_pills
-    } else {
-        (avail_pills / pills.len() as f32).max(40.0)
-    };
-    let mut x = rect.left() + 10.0;
-    let foot_y = rect.bottom() - 21.0;
-    for (word, active) in pills {
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            word.to_owned(),
-            regular(text::CAPTION),
-            *ON_SURFACE,
-        );
-        job.wrap = egui::text::TextWrapping::truncate_at_width((per_pill_max - 14.0).max(20.0));
-        let g = painter.layout_job(job);
-        let w = (g.size().x + 16.0).min(rect.right() - 8.0 - x);
-        if w < 24.0 {
-            break;
-        }
-        let pill = Rect::from_min_size(pos2(x, foot_y), vec2(w, 16.0));
-        painter.circle_filled(
-            pos2(pill.left() + 6.0, pill.center().y),
-            2.6,
-            if active {
-                *ACCENT_TEXT
-            } else {
-                *OUTLINE_VARIANT
-            },
-        );
-        let ink = if active {
-            *ON_SURFACE
+    let left_budget = (rumble_rect.left() - rect.left() - 18.0).max(0.0);
+    if left_budget >= 48.0 {
+        let galleys = [
+            ui.painter()
+                .layout_no_wrap(pills[0].0.to_owned(), regular(text::CAPTION), *ON_SURFACE),
+            ui.painter()
+                .layout_no_wrap(pills[1].0.to_owned(), regular(text::CAPTION), *ON_SURFACE),
+        ];
+        let natural_sum = galleys[0].size().x + 16.0 + galleys[1].size().x + 16.0 + 8.0;
+        let per_pill_max = if natural_sum <= left_budget {
+            left_budget
         } else {
-            *ON_SURFACE_VARIANT
+            ((left_budget - 8.0) / pills.len() as f32).max(36.0)
         };
-        painter.galley(
-            pos2(pill.left() + 12.0, pill.center().y - g.size().y / 2.0),
-            g,
-            ink,
-        );
-        x += w + 8.0;
+        let mut x = rect.left() + 10.0;
+        for ((word, active), pre_g) in pills.into_iter().zip(galleys) {
+            let avail_w = (rumble_rect.left() - 8.0 - x).min(per_pill_max);
+            if avail_w < 28.0 {
+                break;
+            }
+            let max_text_w = (avail_w - 14.0).max(16.0);
+            let g = if pre_g.size().x <= max_text_w {
+                pre_g
+            } else {
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    word.to_owned(),
+                    regular(text::CAPTION),
+                    *ON_SURFACE,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(max_text_w);
+                ui.painter().layout_job(job)
+            };
+            let w = (g.size().x + 14.0).min(avail_w);
+            let pill = Rect::from_min_size(pos2(x, foot_y), vec2(w, foot_h));
+            ui.painter().circle_filled(
+                pos2(pill.left() + 5.0, pill.center().y),
+                2.5,
+                if active {
+                    *ACCENT_TEXT
+                } else {
+                    *OUTLINE_VARIANT
+                },
+            );
+            let ink = if active {
+                *ON_SURFACE
+            } else {
+                *ON_SURFACE_VARIANT
+            };
+            ui.painter().galley(
+                pos2(pill.left() + 11.0, pill.center().y - g.size().y / 2.0),
+                g,
+                ink,
+            );
+            x += w + 8.0;
+        }
     }
+
+    rumble_triggered
 }
 
-fn paint_curve_panel(ui: &mut Ui, rect: Rect, s: &Settings, labels: &Labels<'_>) {
+fn paint_curve_panel(
+    ui: &mut Ui,
+    rect: Rect,
+    layout: CurveLayout,
+    reading: &Reading,
+    labels: &Labels<'_>,
+) {
+    let CurveLayout {
+        plot,
+        head_h,
+        foot_h,
+        two_line_foot,
+        heading,
+        single_foot,
+    } = layout;
+    let DeadZones {
+        stick,
+        stick_outer,
+        trigger,
+    } = reading.zones;
     let painter = ui.painter();
     panel_box(painter, rect);
 
     let inner = rect.shrink(10.0);
-    let heading = painter.layout_no_wrap(
-        labels.stick_response.to_owned(),
-        semibold(text::CAPTION),
-        *ON_SURFACE,
+
+    // Show live stick reading, or live curve hover preview when idle.
+    let (live_raw, live_output) = reading.stick;
+    let preview_hover = (live_raw <= 0.0)
+        .then_some(reading.curve_hover)
+        .flatten()
+        .map(|hx| (hx, stick_response(hx, stick.into(), stick_outer.into())));
+    let (disp_raw, disp_output) = preview_hover.unwrap_or((live_raw, live_output));
+
+    let readout = format!("{:.0}% → {:.0}%", disp_raw * 100.0, disp_output * 100.0);
+    let numbers = painter.layout_no_wrap(readout, semibold(text::CAPTION), *ACCENT_TEXT);
+    painter.galley(
+        pos2(
+            inner.right() - numbers.size().x,
+            inner.top() + head_h - numbers.size().y,
+        ),
+        numbers,
+        *ACCENT_TEXT,
     );
-    let head_h = heading.size().y;
     painter.galley(inner.min, heading, *ON_SURFACE);
 
     let dz_anim = spring::animate(
         ui.ctx(),
         Id::unique("studio-dz"),
-        (s.deadzone as f32 / 100.0).clamp(0.0, 0.95),
+        (stick as f32 / 100.0).clamp(0.0, 0.95),
         spring::FOCUS,
     )
     .clamp(0.0, 0.95);
     let outer_anim = spring::animate(
         ui.ctx(),
         Id::unique("studio-outer-dz"),
-        (s.stick_outer_deadzone as f32 / 100.0).clamp(0.0, 0.5),
+        (stick_outer as f32 / 100.0).clamp(0.0, 0.5),
         spring::FOCUS,
     )
     .clamp(0.0, 0.5);
 
-    let foot_str = if s.stick_outer_deadzone > 0 {
-        format!(
-            "{}: {}% / {}%  ·  {}: {}%",
-            labels.stick_deadzone,
-            s.deadzone,
-            s.stick_outer_deadzone,
-            labels.trigger_deadzone,
-            s.trigger_deadzone
-        )
-    } else {
-        format!(
-            "{}: {}%  ·  {}: {}%",
-            labels.stick_deadzone, s.deadzone, labels.trigger_deadzone, s.trigger_deadzone
-        )
-    };
-    let mut foot_job = egui::text::LayoutJob::simple_singleline(
-        foot_str,
-        regular(text::CAPTION),
-        *ON_SURFACE_VARIANT,
-    );
-    foot_job.wrap = egui::text::TextWrapping::truncate_at_width(inner.width().max(40.0));
-    let foot = painter.layout_job(foot_job);
-    let foot_h = foot.size().y;
-    painter.galley(
-        pos2(inner.left(), inner.bottom() - foot_h),
-        foot,
-        *ON_SURFACE_VARIANT,
-    );
+    if two_line_foot {
+        let line1 = if stick_outer > 0 {
+            format!("{}: {}% / {}%", labels.stick_deadzone, stick, stick_outer)
+        } else {
+            format!("{}: {}%", labels.stick_deadzone, stick)
+        };
+        let line2 = format!("{}: {}%", labels.trigger_deadzone, trigger);
+        let mut job1 = egui::text::LayoutJob::simple_singleline(
+            line1,
+            regular(text::CAPTION),
+            *ON_SURFACE_VARIANT,
+        );
+        job1.wrap = egui::text::TextWrapping::truncate_at_width(inner.width().max(40.0));
+        let g1 = painter.layout_job(job1);
+        let mut job2 = egui::text::LayoutJob::simple_singleline(
+            line2,
+            regular(text::CAPTION),
+            *ON_SURFACE_VARIANT,
+        );
+        job2.wrap = egui::text::TextWrapping::truncate_at_width(inner.width().max(40.0));
+        let g2 = painter.layout_job(job2);
+        let top_y = inner.bottom() - foot_h;
+        painter.galley(pos2(inner.left(), top_y), g1, *ON_SURFACE_VARIANT);
+        painter.galley(
+            pos2(inner.left(), inner.bottom() - g2.size().y),
+            g2,
+            *ON_SURFACE_VARIANT,
+        );
+    } else if let Some(foot) = single_foot {
+        painter.galley(
+            pos2(inner.left(), inner.bottom() - foot_h),
+            foot,
+            *ON_SURFACE_VARIANT,
+        );
+    }
 
-    let plot = Rect::from_min_max(
-        pos2(inner.left() + 2.0, inner.top() + head_h + 6.0),
-        pos2(inner.right() - 2.0, inner.bottom() - foot_h - 6.0),
-    );
     if plot.width() < 24.0 || plot.height() < 24.0 {
         return;
     }
 
     let ink = Ink::now();
+    // Subtle interactive highlight border when hovering or scrubbing the curve plot.
+    if reading.curve_hover.is_some() || reading.curve_dragging {
+        painter.rect_stroke(
+            plot.expand(1.5),
+            CornerRadius::same(4),
+            Stroke::new(
+                1.1,
+                if reading.curve_dragging {
+                    *ACCENT_TEXT
+                } else {
+                    OUTLINE.gamma_multiply(0.75)
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
+
     for step in 0..=4 {
         let t = step as f32 / 4.0;
         let gx = egui::lerp(plot.left()..=plot.right(), t);
@@ -761,6 +2068,22 @@ fn paint_curve_panel(ui: &mut Ui, rect: Rect, s: &Settings, labels: &Labels<'_>)
         painter.line_segment(
             [pos2(plot.left(), gy), pos2(plot.right(), gy)],
             Stroke::new(1.0, ink.quiet),
+        );
+    }
+
+    // Compact X-axis scale ticks (`0%`, `50%`, `100%`) directly under the plot.
+    let tick_y = plot.bottom() + 2.0;
+    for (frac, align, label) in [
+        (0.0_f32, Align2::LEFT_TOP, "0%"),
+        (0.5_f32, Align2::CENTER_TOP, "50%"),
+        (1.0_f32, Align2::RIGHT_TOP, "100%"),
+    ] {
+        painter.text(
+            pos2(egui::lerp(plot.left()..=plot.right(), frac), tick_y),
+            align,
+            label,
+            regular((text::CAPTION - 1.5).max(9.5)),
+            *ON_SURFACE_VARIANT,
         );
     }
 
@@ -816,25 +2139,76 @@ fn paint_curve_panel(ui: &mut Ui, rect: Rect, s: &Settings, labels: &Labels<'_>)
             Stroke::NONE,
         ));
     }
-    let pts: Vec<_> = response_curve_points(dz_anim, outer_anim)
-        .into_iter()
-        .map(|(x, y)| {
-            pos2(
-                egui::lerp(plot.left()..=plot.right(), x),
-                egui::lerp(plot.bottom()..=plot.top(), y),
-            )
-        })
-        .collect();
+    let (raw_pts, raw_len) = response_curve_points_stack(dz_anim, outer_anim);
+    let mut pts = Vec::with_capacity(raw_len);
+    for &(x, y) in &raw_pts[..raw_len] {
+        pts.push(pos2(
+            egui::lerp(plot.left()..=plot.right(), x),
+            egui::lerp(plot.bottom()..=plot.top(), y),
+        ));
+    }
     painter.add(Shape::line(pts, Stroke::new(2.4, ink.get)));
     painter.circle_filled(pos2(knee_x, plot.bottom()), 3.2, ink.get);
     if outer_anim > 0.005 {
         painter.circle_filled(pos2(outer_x, plot.top()), 3.2, ink.get);
+    }
+
+    // Dual-dot live marker (raw reference on 1:1 diagonal vs remapped output on curve).
+    let show_live = live_raw > 0.0;
+    if show_live || preview_hover.is_some() {
+        let marker_x = plot.left() + plot.width() * disp_raw;
+        let out_y = plot.bottom() - plot.height() * disp_output;
+        let ref_y = plot.bottom() - plot.height() * disp_raw;
+        let marker = pos2(marker_x, out_y);
+        let ref_pt = pos2(marker_x, ref_y);
+
+        // Crosshairs to X and Y axes.
+        let guide_alpha = if show_live { 0.85 } else { 0.45 };
+        painter.line_segment(
+            [pos2(marker_x, plot.bottom()), marker],
+            Stroke::new(1.0, ACCENT_TEXT.gamma_multiply(guide_alpha)),
+        );
+        painter.line_segment(
+            [pos2(plot.left(), out_y), marker],
+            Stroke::new(1.0, ACCENT_TEXT.gamma_multiply(guide_alpha * 0.7)),
+        );
+
+        // Delta segment connecting raw 1:1 diagonal point to remapped output point.
+        if (ref_y - out_y).abs() > 2.5 {
+            painter.line_segment(
+                [ref_pt, marker],
+                Stroke::new(1.3, ON_SURFACE_VARIANT.gamma_multiply(0.75)),
+            );
+            painter.circle(ref_pt, 3.0, *SURFACE, Stroke::new(1.2, *ON_SURFACE_VARIANT));
+        }
+
+        if show_live {
+            if !ink.high {
+                painter.circle_filled(marker, 9.0, MOON.gamma_multiply(0.24));
+            }
+            painter.circle(marker, 5.2, *MOON, Stroke::new(1.8, *ON_SURFACE));
+        } else {
+            painter.circle(marker, 4.2, *SURFACE, Stroke::new(1.6, *ACCENT_TEXT));
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_labels() -> Labels<'static> {
+        Labels {
+            title: "Controller Studio",
+            scope: "Applies to every game",
+            stick_response: "Stick response",
+            stick_deadzone: "Stick dead zone",
+            trigger_deadzone: "Trigger dead zone",
+            motion: "Motion",
+            touchpad: "Touchpad input",
+            vibration: "Vibration",
+        }
+    }
 
     #[test]
     fn layouts_adapt_face_labels_and_nintendo_swap() {
@@ -900,18 +2274,173 @@ mod tests {
     }
 
     #[test]
+    fn studio_anim_triggers_rumble_decays_glow_and_goes_idle_after_settling() {
+        let mut anim = StudioAnim::default();
+        let idle = Reading::sample((0, [0; 6]), &Mapping::default(), PadSettings::default());
+        assert!(
+            !anim.step(1.0, &idle, true),
+            "idle studio requests no repaints"
+        );
+
+        anim.trigger_rumble(1.0);
+        assert!(anim.rumble_progress(1.1).is_some());
+        assert!(
+            anim.step(1.1, &idle, true),
+            "active rumble requests repaints"
+        );
+        assert!(anim.rumble_progress(2.0).is_none());
+        assert!(
+            !anim.step(2.0, &idle, true),
+            "finished rumble settles cleanly"
+        );
+
+        let pressed = Reading::sample((1, [0; 6]), &Mapping::default(), PadSettings::default());
+        assert!(anim.step(2.1, &pressed, true));
+        assert_eq!(anim.glow[0], 1.0);
+        assert!(
+            anim.step(2.15, &idle, true),
+            "releasing button starts glow decay"
+        );
+        assert!(
+            anim.step(2.22, &idle, true),
+            "mid-decay glow is strictly between 0 and 1"
+        );
+        assert!(anim.glow[0] > 0.0 && anim.glow[0] < 1.0);
+        assert!(
+            !anim.step(3.0, &idle, true),
+            "fully decayed studio is idle again"
+        );
+        assert_eq!(anim.glow[0], 0.0);
+
+        // Reduced motion snaps glow immediately without extra frames.
+        anim.step(4.0, &pressed, false);
+        assert_eq!(anim.glow[0], 1.0);
+        assert!(!anim.step(4.02, &idle, false));
+        assert_eq!(anim.glow[0], 0.0);
+
+        // A slightly drifting or steadily held stick must NOT spin idle repaints once its
+        // initial trail expires (regression for `now - prev.2 > 0.025`).
+        let mut drift_anim = StudioAnim::default();
+        let drifted = Reading::sample(
+            (0, [3000, 0, 0, 0, 0, 0]),
+            &Mapping::default(),
+            PadSettings::default(),
+        );
+        assert!(drift_anim.step(1.0, &drifted, true));
+        assert!(drift_anim.step(1.05, &drifted, true));
+        assert_eq!(drift_anim.trail_len[0], 1);
+        assert!(!drift_anim.step(1.6, &drifted, true));
+        assert!(!drift_anim.step(1.7, &drifted, true));
+        assert_eq!(drift_anim.trail_len[0], 0);
+        let moved = Reading::sample(
+            (0, [16000, 0, 0, 0, 0, 0]),
+            &Mapping::default(),
+            PadSettings::default(),
+        );
+        assert!(drift_anim.step(1.8, &moved, true));
+        assert_eq!(drift_anim.trail_len[0], 1);
+    }
+
+    #[test]
+    fn rumble_test_emits_hardware_request_for_supported_pad_and_labels_unsupported() {
+        crate::theme::own_palette();
+        let labels = test_labels();
+        let settings = Settings::default();
+        let make_pads = |key: &str| PadsView {
+            pads: vec![PadEntry {
+                index: 0,
+                key: key.to_owned(),
+                name: "Test Pad".to_owned(),
+                brand: crate::pads_view::PadBrand::Xbox,
+                read_raw: None,
+            }],
+            ..PadsView::default()
+        };
+
+        let click_rumble = |supported: bool| -> (Option<Option<String>>, Vec<String>) {
+            let ctx = egui::Context::default();
+            let pads = make_pads("pad-1");
+            let mut support = std::collections::BTreeMap::new();
+            support.insert("pad-1".to_owned(), supported);
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(680.0, 420.0));
+            let mut rumble_pos = None;
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = show(ui, &settings, Style::Xbox, &pads, &support, false, &labels);
+                },
+            );
+            out.textures_delta.clear();
+            for s in &out.shapes {
+                if let egui::Shape::Text(t) = &s.shape
+                    && t.galley.text().starts_with(labels.vibration)
+                {
+                    rumble_pos = Some(t.pos + t.galley.size() * 0.5);
+                }
+            }
+            let pos = rumble_pos.expect("rumble pill present");
+            let mut req = None;
+            let mut last_texts = Vec::new();
+            for pressed in [true, false] {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ui| {
+                        if let Some(r) =
+                            show(ui, &settings, Style::Xbox, &pads, &support, false, &labels)
+                        {
+                            req = Some(r);
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+                last_texts = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            (req, last_texts)
+        };
+
+        let (supported_req, supported_texts) = click_rumble(true);
+        assert_eq!(supported_req, Some(Some("pad-1".to_owned())));
+        assert!(!supported_texts.iter().any(|t| t.contains("Not supported")));
+
+        let (unsupported_req, unsupported_texts) = click_rumble(false);
+        assert_eq!(
+            unsupported_req, None,
+            "unsupported controller must not send hardware rumble command"
+        );
+        assert!(
+            unsupported_texts
+                .iter()
+                .any(|t| t.contains("Not supported")),
+            "unsupported controller must be clearly labeled: {unsupported_texts:?}"
+        );
+    }
+
+    #[test]
     fn layout_pills_tab_left_to_right_in_wide_and_stacked_headers() {
         crate::theme::own_palette();
-        let labels = Labels {
-            title: "Controller Studio",
-            scope: "Applies to every game",
-            stick_response: "Stick response",
-            stick_deadzone: "Stick dead zone",
-            trigger_deadzone: "Trigger dead zone",
-            motion: "Motion controls",
-            touchpad: "Touchpad input",
-            vibration: "Vibration",
-        };
+        let labels = test_labels();
         let settings = Settings::default();
         let pads = PadsView::default();
         for width in [680.0_f32, 420.0_f32] {
@@ -928,7 +2457,15 @@ mod tests {
                     ..Default::default()
                 };
                 let mut out = ctx.run_ui(raw.take(), |ui| {
-                    show(ui, &settings, Style::Xbox, &pads, false, &labels);
+                    let _ = show(
+                        ui,
+                        &settings,
+                        Style::Xbox,
+                        &pads,
+                        &std::collections::BTreeMap::new(),
+                        false,
+                        &labels,
+                    );
                 });
                 out.textures_delta.clear();
             };
@@ -955,5 +2492,336 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stop_test_requests_repaints_while_east_held_and_exits_after_hold_duration() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU32, Ordering},
+        };
+        use std::time::Duration;
+
+        crate::theme::own_palette();
+        let ctx = egui::Context::default();
+        let buttons = Arc::new(AtomicU32::new(0));
+        let input = Arc::clone(&buttons);
+        let pads = PadsView {
+            pads: vec![PadEntry {
+                index: 0,
+                key: "pad".into(),
+                name: "Pad".into(),
+                brand: crate::pads_view::PadBrand::Xbox,
+                read_raw: Some(Arc::new(move || (input.load(Ordering::Relaxed), [0; 6]))),
+            }],
+            ..PadsView::default()
+        };
+        let mut hold = None;
+        let mut t = 1.0_f64;
+        let mut step = |time: f64| {
+            let mut exited = false;
+            let raw = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 200.0))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| {
+                exited = stop_test(ui, &pads, &mut hold);
+            });
+            out.textures_delta.clear();
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            (exited, delay)
+        };
+
+        // Settle initial egui font/layout frames with East released.
+        let mut idle_delay = Duration::ZERO;
+        for _ in 0..8 {
+            let (exited, delay) = step(t);
+            assert!(!exited);
+            idle_delay = delay;
+            t += 0.05;
+        }
+        assert!(
+            idle_delay > Duration::from_secs(1),
+            "released stop_test should stay idle: {idle_delay:?}"
+        );
+
+        // Hold East steadily with no new input events; drive frames strictly by `repaint_delay`.
+        buttons.store(
+            1 << crate::gamepad_types::sdl_button_index::EAST,
+            Ordering::Relaxed,
+        );
+        let mut exited = false;
+        let mut frames = 0;
+        for _ in 0..100 {
+            frames += 1;
+            let (done, delay) = step(t);
+            if done {
+                exited = true;
+                break;
+            }
+            assert!(
+                delay <= Duration::from_millis(20),
+                "stop_test must schedule timely repaints while East is held (frame {frames}): {delay:?}"
+            );
+            t += delay.max(Duration::from_millis(1)).as_secs_f64();
+        }
+        assert!(
+            exited,
+            "holding East must exit controller test within 1.2s without extra events"
+        );
+        assert!(hold.is_none());
+    }
+
+    /// Deterministic visual review renderer for Desktop Controller Studio across themes,
+    /// layouts, German localization, and live interactive states:
+    /// `NIGHTJAR_STUDIO_SHOTS=/tmp/controller-studio-review cargo test -p nightjar-desktop-ui --lib controller_studio_review_shots -- --ignored`.
+    #[test]
+    #[ignore = "writes PNGs; set NIGHTJAR_STUDIO_SHOTS"]
+    fn controller_studio_review_shots() {
+        use crate::shot::Canvas;
+        use crate::strings::Lang;
+        use std::sync::Arc;
+
+        let Some(dir) = std::env::var_os("NIGHTJAR_STUDIO_SHOTS").map(std::path::PathBuf::from)
+        else {
+            return;
+        };
+        std::fs::create_dir_all(&dir).expect("create studio shots dir");
+
+        let render = |name: &str,
+                      width: f32,
+                      height: f32,
+                      look_val: Look,
+                      lang: Lang,
+                      layout_style: Style,
+                      settings: Settings,
+                      pads: PadsView,
+                      rumble: bool,
+                      hover_curve: bool| {
+            crate::theme::own_look(look_val);
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            crate::strings::set(lang);
+
+            let ppp = 1.5_f32;
+            let mut canvas = Canvas::new((width * ppp) as usize, (height * ppp) as usize);
+            let screen = Rect::from_min_size(Pos2::ZERO, vec2(width, height));
+            let labels = crate::ui::settings::controller_section::studio_labels();
+
+            let mut t = 1.0_f64;
+            for frame_idx in 0..8 {
+                let mut events = Vec::new();
+                if hover_curve && frame_idx >= 4 {
+                    events.push(egui::Event::PointerMoved(pos2(width * 0.78, height * 0.56)));
+                }
+                if rumble && frame_idx == 5 {
+                    // Click the Rumble Test pill near bottom-right of the left panel.
+                    let rx = width * 0.50;
+                    let ry = height - 42.0;
+                    events.push(egui::Event::PointerMoved(pos2(rx, ry)));
+                    events.push(egui::Event::PointerButton {
+                        pos: pos2(rx, ry),
+                        pressed: true,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    events.push(egui::Event::PointerButton {
+                        pos: pos2(rx, ry),
+                        pressed: false,
+                        button: egui::PointerButton::Primary,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        time: Some(t),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::CentralPanel::default()
+                            .frame(
+                                egui::Frame::NONE
+                                    .fill(*crate::theme::NIGHT)
+                                    .inner_margin(16.0),
+                            )
+                            .show(ui, |ui| {
+                                let _ = show(
+                                    ui,
+                                    &settings,
+                                    layout_style,
+                                    &pads,
+                                    &std::collections::BTreeMap::new(),
+                                    false,
+                                    &labels,
+                                );
+                            });
+                    },
+                );
+                canvas.update_textures(&out.textures_delta);
+                out.textures_delta.clear();
+                if frame_idx == 7 {
+                    let prims = ctx.tessellate(out.shapes, ppp);
+                    canvas.paint(&prims, ppp);
+                }
+                t += 0.032;
+            }
+            canvas.save(&dir.join(format!("{name}.png")));
+            crate::strings::set(Lang::En);
+            crate::theme::own_palette();
+        };
+
+        let base_s = Settings {
+            deadzone: 15,
+            stick_outer_deadzone: 10,
+            trigger_deadzone: 8,
+            controller_motion: true,
+            gamepad_touchpad_as_mouse: true,
+            ..Settings::default()
+        };
+
+        // 1. Night — Idle Xbox with curve hover preview.
+        render(
+            "desktop-night-idle",
+            720.0,
+            340.0,
+            Look::Night,
+            Lang::En,
+            Style::Xbox,
+            base_s.clone(),
+            PadsView::default(),
+            false,
+            true,
+        );
+
+        // 2. Night — Active DualSense (stick deflected + A/RB/LT/RT pressed + touchpad).
+        let active_ps = PadsView {
+            pads: vec![PadEntry {
+                index: 0,
+                key: "ps5".into(),
+                name: "DualSense".into(),
+                brand: PadBrand::PlayStation,
+                read_raw: Some(Arc::new(|| {
+                    (
+                        (1 << 0) | (1 << 10) | (1 << 11) | (1 << 20),
+                        [21500, -15200, -11000, 9500, 19500, 29800],
+                    )
+                })),
+            }],
+            ..PadsView::default()
+        };
+        render(
+            "desktop-night-active-dualsense",
+            720.0,
+            340.0,
+            Look::Night,
+            Lang::En,
+            Style::PlayStation,
+            base_s.clone(),
+            active_ps.clone(),
+            false,
+            false,
+        );
+
+        // 3. Night — Live Rumble Test pulse on Xbox.
+        render(
+            "desktop-night-rumble",
+            720.0,
+            340.0,
+            Look::Night,
+            Lang::En,
+            Style::Xbox,
+            base_s.clone(),
+            PadsView::default(),
+            true,
+            false,
+        );
+
+        // 4. Day — Active Nintendo layout (swapped face buttons).
+        let mut day_s = base_s.clone();
+        day_s.swap_face_buttons = true;
+        let active_nin = PadsView {
+            pads: vec![PadEntry {
+                index: 0,
+                key: "switch".into(),
+                name: "Switch Pro".into(),
+                brand: PadBrand::Nintendo,
+                read_raw: Some(Arc::new(|| {
+                    (
+                        (1 << 1) | (1 << 9),
+                        [-18000, -14000, 12000, 8000, 25000, 9000],
+                    )
+                })),
+            }],
+            ..PadsView::default()
+        };
+        render(
+            "desktop-day-active-nintendo",
+            720.0,
+            340.0,
+            Look::Day,
+            Lang::En,
+            Style::Nintendo,
+            day_s,
+            active_nin,
+            false,
+            false,
+        );
+
+        // 5. OLED — Steam Deck active handheld layout.
+        let active_deck = PadsView {
+            pads: vec![PadEntry {
+                index: 0,
+                key: "deck".into(),
+                name: "Steam Deck".into(),
+                brand: PadBrand::Xbox,
+                read_raw: Some(Arc::new(|| {
+                    ((1 << 0) | (1 << 3), [17000, -11000, 0, 0, 14000, 26000])
+                })),
+            }],
+            ..PadsView::default()
+        };
+        render(
+            "desktop-oled-steamdeck",
+            720.0,
+            340.0,
+            Look::Oled,
+            Lang::En,
+            Style::Xbox,
+            base_s.clone(),
+            active_deck,
+            false,
+            false,
+        );
+
+        // 6. High-Contrast — Active DualSense.
+        render(
+            "desktop-hc-active",
+            720.0,
+            340.0,
+            Look::HighContrast,
+            Lang::En,
+            Style::PlayStation,
+            base_s.clone(),
+            active_ps,
+            false,
+            false,
+        );
+
+        // 7. German narrow stacked layout stress test.
+        render(
+            "desktop-de-stacked",
+            440.0,
+            610.0,
+            Look::Night,
+            Lang::De,
+            Style::Xbox,
+            base_s,
+            PadsView::default(),
+            false,
+            false,
+        );
     }
 }

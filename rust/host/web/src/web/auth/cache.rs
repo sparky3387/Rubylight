@@ -4,10 +4,12 @@ use butterpollo_session::state::Credentials;
 use sha2::{Digest, Sha256};
 use std::time::{Duration, Instant};
 
-/// Sign-in attempts per address over the last minute. The login form and
-/// Basic credentials share it, so neither lets a peer guess the password at
-/// full speed. This PC is never throttled, and IPv6 counts per /64, the
-/// block one LAN host can take addresses from.
+/// Sign-in attempts per address over the last minute. The login form,
+/// Basic credentials, and password verification share it, so none lets a peer
+/// guess the password at full speed. Loopback is intentionally throttled per
+/// address as well (local processes and reverse proxies can still brute-force),
+/// while non-loopback IPv6 counts per /64, the block one LAN host can take
+/// addresses from.
 pub(crate) struct SignIns {
     pub(crate) attempts: std::collections::HashMap<std::net::IpAddr, (Instant, u32)>,
 }

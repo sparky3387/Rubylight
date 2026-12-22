@@ -41,6 +41,5 @@
     <string name="library_import_controls_note">Nightjar 布局，或 Artemis 键盘布局和自定义按键文件</string>
     <string name="library_import_controls_title">%1$s 的控件</string>
     <string name="library_import_controls_replace">替换此电脑上这个游戏的屏幕控件？</string>
-    <string name="library_import_controls_saved">控件已保存，将在此游戏的下次串流中显示。</string>
     <string name="library_import_controls_error">无法读取文件。</string>
 </resources>

@@ -70,6 +70,8 @@ try:
 
     session = requests.Session()
     session.verify = False
+    anon = session.get(web + '/api/csrf-token', timeout=10); anon.raise_for_status()
+    session.headers['X-CSRF-Token'] = anon.json()['csrf_token']
     login = session.post(web + '/api/auth/login', json={'username': 'test', 'password': 'rust-smoke-only'}, timeout=10)
     login.raise_for_status()
     session.headers['X-CSRF-Token'] = login.json()['csrf_token']

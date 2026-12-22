@@ -5,7 +5,7 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use libloading::Library;
 
@@ -146,7 +146,12 @@ impl Event {
 
     /// `SDL_MouseMotionEvent`: (x, y, xrel, yrel).
     pub fn motion(&self) -> (i32, i32, i32, i32) {
-        (self.i32_at(20), self.i32_at(24), self.i32_at(28), self.i32_at(32))
+        (
+            self.i32_at(20),
+            self.i32_at(24),
+            self.i32_at(28),
+            self.i32_at(32),
+        )
     }
 
     /// `SDL_MouseButtonEvent`: (button, x, y).
@@ -181,12 +186,21 @@ impl Event {
 
     /// `SDL_ControllerTouchpadEvent`: (touchpad, finger, x, y, pressure).
     pub fn controller_touchpad(&self) -> (i32, i32, f32, f32, f32) {
-        (self.i32_at(12), self.i32_at(16), self.f32_at(20), self.f32_at(24), self.f32_at(28))
+        (
+            self.i32_at(12),
+            self.i32_at(16),
+            self.f32_at(20),
+            self.f32_at(24),
+            self.f32_at(28),
+        )
     }
 
     /// `SDL_ControllerSensorEvent`: (sensor, data).
     pub fn controller_sensor(&self) -> (i32, [f32; 3]) {
-        (self.i32_at(12), [self.f32_at(16), self.f32_at(20), self.f32_at(24)])
+        (
+            self.i32_at(12),
+            [self.f32_at(16), self.f32_at(20), self.f32_at(24)],
+        )
     }
 }
 
@@ -217,7 +231,7 @@ macro_rules! sdl_api {
         /// The SDL2 functions Nightjar calls.
         #[allow(non_snake_case)]
         pub struct Sdl {
-            _lib: Library,
+            lib: Arc<Library>,
             $( pub $name: unsafe extern "C" fn($($arg),*) $(-> $ret)?, )*
             $( pub $oname: Option<unsafe extern "C" fn($($oarg),*) $(-> $oret)?>, )*
         }
@@ -225,7 +239,8 @@ macro_rules! sdl_api {
         impl Sdl {
             fn bind(lib: Library) -> Result<Self, String> {
                 // SAFETY: each symbol is SDL2's exported C function with this exact signature
-                // (SDL 2.0's ABI); the library stays loaded in `_lib` for as long as `Sdl` lives.
+                // (SDL 2.0's ABI); the library stays loaded in `lib` for as long as `Sdl` or any
+                // cloned `Arc<Library>` (such as `panel_probe`) lives.
                 unsafe {
                     $(
                         let $name = *lib
@@ -238,7 +253,7 @@ macro_rules! sdl_api {
                             .ok()
                             .map(|f| *f);
                     )*
-                    Ok(Self { _lib: lib, $( $name, )* $( $oname, )* })
+                    Ok(Self { lib: Arc::new(lib), $( $name, )* $( $oname, )* })
                 }
             }
         }
@@ -301,6 +316,29 @@ sdl_api! {
 /// Guarded by a mutex so [`disable_wake`] synchronises with any in-flight push before `SDL_Quit`.
 static WAKE_PUSH: Mutex<Option<unsafe extern "C" fn(*mut Event) -> c_int>> = Mutex::new(None);
 
+/// Gates legacy SDL audio FFI calls against process-wide `SDL_Quit` teardown. Audio workers hold
+/// a read guard across each non-blocking SDL audio call; [`disable_audio`] takes the write lock
+/// before `SDL_Quit`, so even a detached worker after shutdown timeout can never race teardown.
+static SDL_AUDIO_ACTIVE: std::sync::RwLock<bool> = std::sync::RwLock::new(true);
+
+/// Acquires a shared lifetime guard while SDL is still initialized for legacy audio FFI calls.
+pub fn audio_guard() -> Option<std::sync::RwLockReadGuard<'static, bool>> {
+    let guard = SDL_AUDIO_ACTIVE.read().unwrap_or_else(|p| p.into_inner());
+    (*guard).then_some(guard)
+}
+
+/// Marks SDL audio inactive and waits for any in-flight legacy SDL audio FFI call before `SDL_Quit`.
+pub fn disable_audio() {
+    let mut active = SDL_AUDIO_ACTIVE.write().unwrap_or_else(|p| p.into_inner());
+    *active = false;
+}
+
+/// Re-enables SDL audio lifetime tracking (used when initialising SDL and in unit tests).
+pub fn enable_audio() {
+    let mut active = SDL_AUDIO_ACTIVE.write().unwrap_or_else(|p| p.into_inner());
+    *active = true;
+}
+
 /// Wakes the main thread's `SDL_WaitEventTimeout` from any thread, if SDL is active.
 pub fn wake() {
     let guard = WAKE_PUSH.lock().unwrap_or_else(|p| p.into_inner());
@@ -318,46 +356,55 @@ pub fn wake() {
 
 /// Whether [`wake`] can wake `SDL_WaitEventTimeout` immediately on worker events.
 pub fn has_waker() -> bool {
-    WAKE_PUSH.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+    WAKE_PUSH
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .is_some()
+}
+
+/// Opens the SDL2 library itself, for callers that bind their own symbols from it (the legacy
+/// audio output). The package ships it in `lib/backports/` (webosbrew's SDL-webOS, as
+/// moonlight-tv carries: LG's own SDL 2.0.14 does not deliver the remote's arrow keys), else
+/// the TV's own. Opening it again is a reference count, not a second SDL.
+pub fn load_library() -> Result<Library, String> {
+    let mut candidates = Vec::new();
+    if let Some(dir) = crate::paths::app_dir() {
+        let bundled = dir.join("lib/backports/libSDL2-2.0.so.0");
+        if bundled.exists() {
+            candidates.push(bundled);
+        }
+    }
+    candidates.extend(
+        ["libSDL2-2.0.so.0", "libSDL2-2.0.so", "libSDL2.so"]
+            .into_iter()
+            .map(std::path::PathBuf::from),
+    );
+    let mut last = String::new();
+    for name in candidates {
+        // Global, as a linked SDL would be: LG's NDL links libSDL2-2.0.so.0 and must find
+        // this same SDL (and its window) when it loads.
+        // SAFETY: loading SDL2 runs only its own initialisers.
+        let opened = unsafe {
+            libloading::os::unix::Library::open(
+                Some(&name),
+                libloading::os::unix::RTLD_LAZY | libloading::os::unix::RTLD_GLOBAL,
+            )
+        };
+        match opened {
+            Ok(lib) => {
+                crate::logf!("SDL2 from {}", name.display());
+                return Ok(lib.into());
+            }
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!("SDL2 could not be opened: {last}"))
 }
 
 impl Sdl {
-    /// Opens the SDL2 the package ships in `lib/backports/` (webosbrew's SDL-webOS, as
-    /// moonlight-tv carries: LG's own SDL 2.0.14 does not deliver the remote's arrow keys), else
-    /// the TV's own.
+    /// Opens the SDL2 the package ships, else the TV's own; see [`load_library`].
     pub fn load() -> Result<Self, String> {
-        let mut candidates = Vec::new();
-        if let Some(dir) = crate::paths::app_dir() {
-            let bundled = dir.join("lib/backports/libSDL2-2.0.so.0");
-            if bundled.exists() {
-                candidates.push(bundled);
-            }
-        }
-        candidates.extend(
-            ["libSDL2-2.0.so.0", "libSDL2-2.0.so", "libSDL2.so"]
-                .into_iter()
-                .map(std::path::PathBuf::from),
-        );
-        let mut last = String::new();
-        for name in candidates {
-            // Global, as a linked SDL would be: LG's NDL links libSDL2-2.0.so.0 and must find
-            // this same SDL (and its window) when it loads.
-            // SAFETY: loading SDL2 runs only its own initialisers.
-            let opened = unsafe {
-                libloading::os::unix::Library::open(
-                    Some(&name),
-                    libloading::os::unix::RTLD_LAZY | libloading::os::unix::RTLD_GLOBAL,
-                )
-            };
-            match opened {
-                Ok(lib) => {
-                    crate::logf!("SDL2 from {}", name.display());
-                    return Self::bind(lib.into());
-                }
-                Err(e) => last = e.to_string(),
-            }
-        }
-        Err(format!("SDL2 could not be opened: {last}"))
+        Self::bind(load_library()?)
     }
 
     pub fn error(&self) -> String {
@@ -408,9 +455,14 @@ impl Sdl {
     /// The panel's size in pixels and refresh rate in Hz, each where the TV tells: SDL-webOS asks
     /// the panel controller and the SoC's output rate. Each is a Luna call that waits, with no
     /// timeout, for the TV's answer (6 s once), so the probe runs on a thread of its own.
-    pub fn panel_probe(&self) -> impl FnOnce() -> (Option<(u32, u32)>, Option<u32>) + Send + 'static {
+    pub fn panel_probe(
+        &self,
+    ) -> impl FnOnce() -> (Option<(u32, u32)>, Option<u32>) + Send + 'static {
+        // Keep `libSDL2` mapped until the background Luna probe thread finishes even if `Sdl` drops.
+        let keep_lib = Arc::clone(&self.lib);
         let (resolution, refresh) = (self.webos_get_panel_resolution, self.webos_get_refresh_rate);
         move || {
+            let _keep_lib = keep_lib;
             let panel = resolution.and_then(|f| {
                 let (mut width, mut height): (c_int, c_int) = (0, 0);
                 // SAFETY: SDL_webOSGetPanelResolution(int *, int *) writes two ints; its Luna
@@ -431,7 +483,8 @@ impl Sdl {
     /// Whether the TV can show its on-screen keyboard (SDL-webOS's webOS text model).
     pub fn has_screen_keyboard(&self) -> bool {
         // SAFETY: SDL_HasScreenKeyboardSupport() on the main thread after SDL_Init.
-        self.has_screen_keyboard_support.is_some_and(|f| unsafe { f() } != 0)
+        self.has_screen_keyboard_support
+            .is_some_and(|f| unsafe { f() } != 0)
             && self.start_text_input.is_some()
             && self.stop_text_input.is_some()
             && self.is_text_input_active.is_some()
@@ -457,7 +510,8 @@ impl Sdl {
     /// False once the TV's keyboard was closed on the TV (its panel turns text input off).
     pub fn text_active(&self) -> bool {
         // SAFETY: SDL_IsTextInputActive() on the main thread.
-        self.is_text_input_active.is_some_and(|f| unsafe { f() } != 0)
+        self.is_text_input_active
+            .is_some_and(|f| unsafe { f() } != 0)
     }
 
     /// Keeps the TV screen awake while streaming or right after controller input, and lets webOS
@@ -504,6 +558,12 @@ impl Sdl {
     }
 }
 
+impl Drop for Sdl {
+    fn drop(&mut self) {
+        self.disable_wake();
+    }
+}
+
 /// An opened game controller and what the host is told about it.
 pub struct Controller {
     pub handle: NonNull<GameController>,
@@ -530,28 +590,47 @@ impl Controller {
             }
             let handle = NonNull::new((sdl.game_controller_open)(device_index))?;
             let joystick = (sdl.game_controller_get_joystick)(handle.as_ptr());
+            if joystick.is_null() {
+                (sdl.game_controller_close)(handle.as_ptr());
+                return None;
+            }
             let instance_id = (sdl.joystick_instance_id)(joystick);
+            if instance_id < 0 {
+                (sdl.game_controller_close)(handle.as_ptr());
+                return None;
+            }
             let name_ptr = (sdl.game_controller_name)(handle.as_ptr());
             let name = if name_ptr.is_null() {
                 "Controller".to_owned()
             } else {
                 CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
             };
-            let vendor = sdl.game_controller_get_vendor.map_or(0, |f| f(handle.as_ptr()));
-            let product = sdl.game_controller_get_product.map_or(0, |f| f(handle.as_ptr()));
-            let kind = sdl.game_controller_get_type.map_or(0, |f| f(handle.as_ptr()));
+            let vendor = sdl
+                .game_controller_get_vendor
+                .map_or(0, |f| f(handle.as_ptr()));
+            let product = sdl
+                .game_controller_get_product
+                .map_or(0, |f| f(handle.as_ptr()));
+            let kind = sdl
+                .game_controller_get_type
+                .map_or(0, |f| f(handle.as_ptr()));
             let rumble = match sdl.game_controller_has_rumble {
                 Some(f) => f(handle.as_ptr()) != 0,
                 None => sdl.game_controller_rumble.is_some(),
             };
             let gc = handle.as_ptr();
             let buttons = match sdl.game_controller_has_button {
-                Some(f) => (0..21).filter(|&b| f(gc, b) != 0).fold(0u32, |m, b| m | 1 << b),
+                Some(f) => (0..21)
+                    .filter(|&b| f(gc, b) != 0)
+                    .fold(0u32, |m, b| m | 1 << b),
                 // An SDL without the query: the buttons every controller has.
                 None => 0x7fff,
             };
             let triggers = sdl.game_controller_has_axis.is_none_or(|f| f(gc, 4) != 0);
-            let has_sensor = |sensor| sdl.game_controller_has_sensor.is_some_and(|f| f(gc, sensor) != 0);
+            let has_sensor = |sensor| {
+                sdl.game_controller_has_sensor
+                    .is_some_and(|f| f(gc, sensor) != 0)
+            };
             let (accel, gyro) = (has_sensor(SENSOR_ACCEL), has_sensor(SENSOR_GYRO));
             let touchpads = sdl.game_controller_get_num_touchpads.map_or(0, |f| f(gc));
             Some(Self {
@@ -590,5 +669,32 @@ impl Controller {
             // SAFETY: an open controller handle; SDL stops the effect after the duration (0 stops now).
             unsafe { f(self.handle.as_ptr(), low, high, duration_ms) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audio_guard_blocks_disable_audio_until_dropped_and_refuses_after() {
+        enable_audio();
+        let guard = audio_guard().expect("audio active");
+        let disabled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&disabled);
+        let handle = std::thread::spawn(move || {
+            disable_audio();
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        assert!(
+            !disabled.load(std::sync::atomic::Ordering::SeqCst),
+            "disable_audio must wait for active audio FFI guards before SDL_Quit"
+        );
+        drop(guard);
+        handle.join().unwrap();
+        assert!(disabled.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(audio_guard().is_none());
+        enable_audio();
     }
 }

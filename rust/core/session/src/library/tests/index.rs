@@ -9,6 +9,53 @@ fn program(path: &str) -> Option<Launch> {
         arguments: String::new(),
     })
 }
+
+/// All ROMs share a working folder. Selecting in reverse order also exercises
+/// lookups at both ends of the scan, without timing the scan or app teardown.
+#[test]
+#[ignore = "release benchmark, run explicitly with --ignored --nocapture"]
+fn library_import_benchmark() {
+    use std::time::{Duration, Instant};
+
+    let games: Vec<_> = (0..1500)
+        .map(|i| {
+            Game::new(
+                Source::Rom,
+                format!(r"handheld:d:\roms\game_{i:04}.rom"),
+                format!("Game {i:04}"),
+                Path::new(r"D:\Emulator"),
+                Some(Launch::Program {
+                    program: r"D:\Emulator\emulator.exe".into(),
+                    arguments: format!(r#""D:\ROMs\game_{i:04}.rom""#),
+                }),
+            )
+        })
+        .collect();
+    let selected: Vec<_> = games
+        .iter()
+        .rev()
+        .map(|game| Selection {
+            source: game.source,
+            id: game.id.clone(),
+        })
+        .collect();
+    let mut times = [Duration::ZERO; 11];
+    for elapsed in &mut times {
+        let mut apps = Vec::new();
+        let start = Instant::now();
+        let results = import(&mut apps, &games, &selected);
+        *elapsed = start.elapsed();
+        assert_eq!(apps.len(), games.len());
+        assert!(results.iter().all(|result| result.result == "added"));
+    }
+    times.sort_unstable();
+    println!(
+        "Import {} ROMs, median {:?}",
+        games.len(),
+        times[times.len() / 2]
+    );
+}
+
 /// Apps every kind of [`Game::matches`] finds, near misses and apps it never finds.
 fn indexed_apps() -> Vec<Value> {
     vec![
@@ -96,6 +143,80 @@ fn indexed_games() -> Vec<Game> {
 }
 
 #[test]
+fn batch_import_keeps_the_first_record_and_the_order_of_selections() {
+    let first = Game::new(
+        Source::Rom,
+        "one".into(),
+        "First".into(),
+        Path::new(r"D:\Emulator"),
+        program(r"D:\Emulator\emu.exe"),
+    );
+    let mut second = first.clone();
+    second.id = "two".into();
+    second.name = "Second".into();
+    let mut duplicate = first.clone();
+    duplicate.name = "Later scan".into();
+    let mut other = first.clone();
+    other.source = Source::Epic;
+    let games = [first.clone(), second.clone(), duplicate, other.clone()];
+    let choices = [
+        selected(&second),
+        selected(&first),
+        selected(&second),
+        Selection {
+            source: Source::Rom,
+            id: "missing".into(),
+        },
+        selected(&other),
+    ];
+    let mut apps = Vec::new();
+    let results = import(&mut apps, &games, &choices);
+    assert_eq!(
+        results.iter().map(|r| r.result).collect::<Vec<_>>(),
+        ["added", "added", "already_present", "failed", "added"]
+    );
+    assert_eq!(
+        apps,
+        [
+            second.app().unwrap(),
+            first.app().unwrap(),
+            other.app().unwrap()
+        ]
+    );
+
+    // A Playnite copy precedes the exact launcher match and wins in a linear scan.
+    apps.insert(0, json!({"name": "First", "playnite-id": "p1"}));
+    let index = AppIndex::new(&apps);
+    for game in &games {
+        assert_eq!(
+            index.find(&apps, game),
+            apps.iter().find(|app| game.matches(app))
+        );
+    }
+}
+
+#[test]
+fn launcher_folders_hide_only_themselves_and_their_ancestors() {
+    let game = |source, id: &str, path: &str| {
+        Game::new(source, id.into(), id.into(), Path::new(path), None)
+    };
+    let games = finish(vec![
+        game(Source::Epic, "owned", "D:/Games/One/"),
+        game(Source::Epic, "invalid", r"D:\Games\Two\..\Three"),
+        game(Source::Local, "library", r"d:\Games"),
+        game(Source::Local, "same", r"D:\GAMES\ONE"),
+        game(Source::Local, "child", r"D:\Games\One\child"),
+        game(Source::Local, "sibling", r"D:\Games\One More"),
+        game(Source::Local, "two", r"D:\Games\Two"),
+        game(Source::Local, "empty", ""),
+    ]);
+    assert_eq!(
+        games.iter().map(|g| g.id.as_str()).collect::<Vec<_>>(),
+        ["child", "empty", "invalid", "owned", "sibling", "two"]
+    );
+}
+
+#[test]
 fn the_app_index_finds_what_trying_every_app_finds() {
     let apps = indexed_apps();
     let games = indexed_games();
@@ -109,6 +230,12 @@ fn the_app_index_finds_what_trying_every_app_finds() {
             assert_eq!(
                 index.matches(apps, game),
                 expected,
+                "{} among {end} apps",
+                game.name
+            );
+            assert_eq!(
+                index.find(apps, game),
+                apps.iter().find(|app| game.matches(app)),
                 "{} among {end} apps",
                 game.name
             );

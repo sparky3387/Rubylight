@@ -10,7 +10,7 @@ use std::fmt;
 pub use rubylight_protocol::control::LinkState;
 use serde_json::Value;
 
-use crate::stats::{known, Stats};
+use crate::stats::{Stats, known};
 use crate::trace::{Args, Subject};
 
 pub const DOWN_INTERVAL_MS: u64 = 15_000;
@@ -30,7 +30,11 @@ pub const DEFAULT_MIN_FPS: u32 = 30;
 /// The choice a stored floor reads as: the nearest one offered, a tie taking the lower floor,
 /// which leaves Automatic quality more room.
 pub fn nearest_floor(choices: &[u32], stored: u32) -> u32 {
-    choices.iter().copied().min_by_key(|&c| (c.abs_diff(stored), c)).unwrap_or(stored)
+    choices
+        .iter()
+        .copied()
+        .min_by_key(|&c| (c.abs_diff(stored), c))
+        .unwrap_or(stored)
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -220,7 +224,11 @@ impl AdaptiveQualityController {
     /// After an automatic reconnect: the first decision returns to `target`, the step the stream
     /// before had reached, when it is a step down on this ladder; the ladder may climb back.
     pub fn resume_at(&mut self, target: Target) {
-        self.resume_level = self.levels.iter().position(|t| *t == target).filter(|&level| level > self.level);
+        self.resume_level = self
+            .levels
+            .iter()
+            .position(|t| *t == target)
+            .filter(|&level| level > self.level);
     }
 
     /// The ladder starts at `width`x`height`@`fps`. Floors below 240 lines, 15 FPS or an

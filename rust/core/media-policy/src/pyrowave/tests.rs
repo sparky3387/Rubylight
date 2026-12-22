@@ -846,3 +846,81 @@ fn gf16_aligned_payload_uses_slice_bytes_and_zero_fec_keeps_full_packet_budget()
     assert_eq!(super::gf16_whole_frame_fec_percentage(40), 5);
     assert_eq!(super::gf16_whole_frame_fec_percentage(100), 5);
 }
+
+#[test]
+fn large_moving_detail_fec_fast_rejects_and_recovers_once_static() {
+    let mut fec = super::fec::DetailFec::new(60_000);
+    let t0 = Instant::now();
+    let count = 256usize;
+    let recs: Vec<super::Record> = (0..count)
+        .map(|i| super::Record {
+            index: i as u32,
+            offset: i * 64,
+            size: 64,
+        })
+        .collect();
+    let mut frame = vec![0u8; count * 64];
+
+    // >128 records keeps changing across frames: must never emit static detail boost.
+    let mut t = t0;
+    for step in 0..8u8 {
+        t += Duration::from_millis(16);
+        for i in 0..count {
+            frame[i * 64] = (i as u8).wrapping_add(step);
+        }
+        let (detail_pct, _) = fec
+            .observe(&frame, Some(&recs), t, 20_000)
+            .expect("valid records");
+        assert_eq!(
+            detail_pct, 0,
+            "moving 256-record frame {step} should fast-reject"
+        );
+    }
+
+    // Once all 256 records stabilize, DetailFec emits non-zero static detail once held across interval.
+    assert_eq!(
+        fec.observe(&frame, Some(&recs), t + Duration::from_millis(16), 20_000)
+            .unwrap()
+            .0,
+        0
+    );
+    let settled = (0..12).any(|k| {
+        fec.observe(
+            &frame,
+            Some(&recs),
+            t + Duration::from_millis(32 + k * 50),
+            20_000,
+        )
+        .unwrap()
+        .0 > 0
+    });
+    assert!(settled, "static 256-record scene must trigger DetailFec");
+}
+
+#[test]
+fn stable_interval_repeat_and_fresh_cadence_does_not_overshoot_budget() {
+    let mut interval = super::Interval::new(Duration::from_millis(16), true);
+    let t0 = Instant::now();
+    let mut t = t0;
+    // Warm up into stable cadence.
+    for _ in 0..30 {
+        t += Duration::from_millis(16);
+        let _ = interval.next(t, false);
+    }
+
+    // Alternate repeat frames right before fresh frames across 120/240 Hz-like timing:
+    // cumulative allocated budget over 10 fresh cycles must not materially exceed elapsed time.
+    let mut total_budget = Duration::ZERO;
+    let start = t;
+    for _ in 0..10 {
+        t += Duration::from_millis(13);
+        total_budget += interval.next(t, true);
+        t += Duration::from_millis(3);
+        total_budget += interval.next(t, false);
+    }
+    let elapsed = t.saturating_duration_since(start);
+    assert!(
+        total_budget <= elapsed + Duration::from_millis(16),
+        "spent repeat budgets must be deducted from next fresh gap: budget={total_budget:?} elapsed={elapsed:?}"
+    );
+}

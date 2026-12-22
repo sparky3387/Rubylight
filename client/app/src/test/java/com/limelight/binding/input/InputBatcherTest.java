@@ -69,11 +69,15 @@ public class InputBatcherTest {
         assertEquals(List.of("0:2:3", "click", "0:4:5"), sent);
     }
 
-    @Test public void pollingUsesFractionalPanelRateAndSafeFallback() {
-        assertEquals(8_333_333, InputBatcher.intervalNs(120));
-        assertEquals(8_341_675, InputBatcher.intervalNs(119.88f));
-        assertEquals(16_666_667, InputBatcher.intervalNs(Float.NaN));
-        assertEquals(16_666_667, InputBatcher.intervalNs(0));
+    @Test public void motionFlushIntervalClampsPanelRateTo250Through1000Hz() {
+        assertEquals(4_000_000, InputBatcher.intervalNs(60));
+        assertEquals(4_000_000, InputBatcher.intervalNs(120));
+        assertEquals(4_000_000, InputBatcher.intervalNs(240));
+        assertEquals(4_000_000, InputBatcher.intervalNs(119.88f));
+        assertEquals(4_000_000, InputBatcher.intervalNs(Float.NaN));
+        assertEquals(4_000_000, InputBatcher.intervalNs(0));
+        assertEquals(2_000_000, InputBatcher.intervalNs(500));
+        assertEquals(1_000_000, InputBatcher.intervalNs(1000));
         assertEquals(1_000_000, InputBatcher.intervalNs(1001));
     }
 }

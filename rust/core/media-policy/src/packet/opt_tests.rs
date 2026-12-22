@@ -474,3 +474,524 @@ fn packet_slab_matches_packet_block_byte_for_byte_for_gf8_and_gf16_with_parallel
         );
     }
 }
+
+const H264_FIXTURE: &[u8] = include_bytes!("../bitstream/fixtures/amf-h264-ltr.bin");
+const HEVC_FIXTURE: &[u8] = include_bytes!("../bitstream/fixtures/amf-hevc-ltr.bin");
+
+fn codec_payload(codec: usize, len: usize) -> Vec<u8> {
+    let mut payload = match codec {
+        0 => H264_FIXTURE.to_vec(),
+        1 => HEVC_FIXTURE.to_vec(),
+        _ => (0..4096).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect(),
+    };
+    if len > payload.len() {
+        let start = payload.len();
+        payload.reserve(len - start);
+        for i in start..len {
+            payload.push(((i * 29 + codec * 17 + (i >> 7)) & 0xFF) as u8);
+        }
+    } else {
+        payload.truncate(len);
+    }
+    payload
+}
+
+fn wire_packetizer(packet_size: usize, key: Option<[u8; 16]>) -> VideoPacketizer {
+    VideoPacketizer {
+        sequence: 0x00FF_FFF8,
+        iv_counter: 7,
+        frame: 41,
+        packet_size,
+        fec_percent: 20,
+        min_fec: 2,
+        key,
+    }
+}
+
+fn slab_stride(packetizer: &VideoPacketizer) -> usize {
+    packetizer.packet_size + 16 + if packetizer.key.is_some() { 32 } else { 0 }
+}
+
+fn dirty_slab(packets: usize, stride: usize) -> PacketSlab {
+    let mut slab = PacketSlab::new();
+    slab.prepare(packets, stride);
+    slab.as_bytes_mut().fill(0xAA);
+    slab
+}
+
+fn seeded_dirty_pool(layout: &[(usize, usize)], stride: usize) -> SlabPool {
+    let pool = SlabPool::default();
+    for &(data, parity) in layout {
+        pool.give(dirty_slab(data + parity, stride));
+    }
+    pool
+}
+
+#[test]
+fn conventional_slab_matches_scalar_wire_bytes_across_codecs_encryption_and_rollover() {
+    let cases = [
+        // (codec, packet_size, payload_len, idr, after_invalidation, multi_block)
+        (0usize, 1392usize, 5_005usize, true, false, false),
+        (1, 1392, 6_327, false, true, false),
+        (2, 1392, 16_384, false, false, false),
+        (0, 512, 155_000, false, true, true),
+        (1, 512, 310_000, true, false, true),
+        (2, 512, 106_000, false, false, true),
+    ];
+    for (key, chacha_key) in [
+        (None, None),
+        (Some([0x11u8; 16]), None),
+        (Some([0x11u8; 16]), Some([0x77u8; 32])),
+    ] {
+        let options = FrameOptions {
+            extra_flags: 0x01,
+            chacha_key,
+            capture_start_us: Some(987_654_321),
+        };
+        for (codec, packet_size, payload_len, idr, after_invalidation, multi_block) in cases {
+            let payload = codec_payload(codec, payload_len);
+            let timestamp = 90_000u32.wrapping_add(payload_len as u32);
+            let latency_us = 350;
+            let mut scalar = wire_packetizer(packet_size, key);
+            let mut slab = scalar.clone();
+            let header_len =
+                crate::pyrowave::frame_header_bytes(options.capture_start_us.is_some());
+            let plan = scalar.conventional_plan_for_header(payload.len(), header_len);
+            if multi_block {
+                assert!(
+                    plan.layout.len() >= 2,
+                    "expected multi-block conventional frame for codec {codec} size {payload_len}"
+                );
+            } else {
+                assert_eq!(plan.layout.len(), 1, "codec {codec} size {payload_len}");
+            }
+            let (scalar_count, mut next) = scalar
+                .conventional_blocks_planned_with_options(
+                    &payload,
+                    idr,
+                    after_invalidation,
+                    timestamp,
+                    latency_us,
+                    &plan,
+                    options,
+                )
+                .unwrap();
+            let mut expected = Vec::with_capacity(scalar_count);
+            let mut block = Vec::new();
+            loop {
+                let filled = next(&mut block).unwrap();
+                if filled == 0 {
+                    break;
+                }
+                expected.extend(block[..filled].iter().cloned());
+            }
+            drop(next);
+            assert_eq!(expected.len(), scalar_count);
+
+            let stride = slab_stride(&slab);
+            let pool = seeded_dirty_pool(plan.layout.as_slice(), stride);
+            let (slab_count, slab_plan, iter) = slab
+                .conventional_blocks_slab_pooled_with_options(
+                    &payload,
+                    idr,
+                    after_invalidation,
+                    timestamp,
+                    latency_us,
+                    options,
+                    Some(&pool),
+                )
+                .unwrap();
+            assert_eq!(slab_count, scalar_count);
+            assert_eq!(slab_plan.layout, plan.layout);
+            assert_eq!(slab_plan.percentage, plan.percentage);
+            let mut actual = Vec::with_capacity(slab_count);
+            let mut slabs = Vec::new();
+            for item in iter {
+                let slab = item.unwrap();
+                actual.extend(slab.to_vec_packets());
+                slabs.push(slab);
+            }
+            assert_eq!(
+                actual,
+                expected,
+                "codec {codec} packet_size {packet_size} size {payload_len} key {}",
+                key.is_some()
+            );
+            for slab in slabs {
+                pool.give(slab);
+            }
+            assert_eq!(
+                (slab.sequence, slab.iv_counter, slab.frame),
+                (scalar.sequence, scalar.iv_counter, scalar.frame)
+            );
+        }
+    }
+}
+
+#[test]
+fn gf16_slab_matches_scalar_wire_bytes_with_layout_and_dirty_slabs() {
+    let fec = crate::fec_gf16::Gf16Fec {
+        percentage: 20,
+        minimum: 2,
+    };
+    let cases = [
+        // (codec, packet_size, payload_len, idr, after_invalidation, multi_block)
+        (0usize, 1392usize, 5_005usize, true, false, false),
+        (1, 1392, 6_327, false, true, false),
+        (2, 1392, 16_384, false, false, false),
+        (0, 512, 130_000, false, true, false),
+        (1, 512, 251_000, true, false, true),
+        (2, 512, 250_000, false, false, true),
+    ];
+    for (key, chacha_key) in [
+        (None, None),
+        (Some([0x11u8; 16]), None),
+        (Some([0x11u8; 16]), Some([0x77u8; 32])),
+    ] {
+        let options = FrameOptions {
+            extra_flags: 0x01,
+            chacha_key,
+            capture_start_us: Some(987_654_321),
+        };
+        for (codec, packet_size, payload_len, idr, after_invalidation, multi_block) in cases {
+            let payload = codec_payload(codec, payload_len);
+            let timestamp = 90_000u32.wrapping_add(payload_len as u32);
+            let latency_us = 350;
+            let mut scalar = wire_packetizer(packet_size, key);
+            let mut slab = scalar.clone();
+            let (scalar_count, gf_blocks, mut next) = scalar
+                .gf16_blocks_with_options(
+                    &payload,
+                    idr,
+                    after_invalidation,
+                    timestamp,
+                    latency_us,
+                    fec,
+                    options,
+                )
+                .unwrap();
+            if multi_block {
+                assert!(
+                    gf_blocks.len() >= 2,
+                    "expected multi-block GF16 frame for codec {codec} size {payload_len}"
+                );
+            } else {
+                assert_eq!(gf_blocks.len(), 1, "codec {codec} size {payload_len}");
+            }
+            let mut expected = Vec::with_capacity(scalar_count);
+            let mut block = Vec::new();
+            loop {
+                let filled = next(&mut block).unwrap();
+                if filled == 0 {
+                    break;
+                }
+                expected.extend(block[..filled].iter().cloned());
+            }
+            drop(next);
+            let expected_layout: Vec<(usize, usize)> = gf_blocks
+                .iter()
+                .map(|block| (block.data, block.parity))
+                .collect();
+            let stride = slab_stride(&slab);
+            let pool = seeded_dirty_pool(&expected_layout, stride);
+            let (slab_count, layout, iter) = slab
+                .gf16_blocks_slab_pooled_with_layout_options(
+                    &payload,
+                    idr,
+                    after_invalidation,
+                    timestamp,
+                    latency_us,
+                    fec,
+                    Some(&pool),
+                    options,
+                )
+                .unwrap();
+            assert_eq!(slab_count, scalar_count);
+            assert_eq!(layout.as_slice(), expected_layout.as_slice());
+            let mut actual = Vec::with_capacity(slab_count);
+            let mut slabs = Vec::new();
+            for item in iter {
+                let slab = item.unwrap();
+                actual.extend(slab.to_vec_packets());
+                slabs.push(slab);
+            }
+            assert_eq!(
+                actual,
+                expected,
+                "GF16 codec {codec} packet_size {packet_size} size {payload_len} key {}",
+                key.is_some()
+            );
+            for slab in slabs {
+                pool.give(slab);
+            }
+            assert_eq!(
+                (slab.sequence, slab.iv_counter, slab.frame),
+                (scalar.sequence, scalar.iv_counter, scalar.frame)
+            );
+        }
+    }
+}
+
+#[test]
+fn slab_early_blocks_and_incomplete_frames_match_scalar_state_and_bytes() {
+    let payload = codec_payload(0, 251_000);
+    let options = FrameOptions {
+        extra_flags: 0x01,
+        chacha_key: None,
+        capture_start_us: Some(123_456_789),
+    };
+    let key = Some([0x33u8; 16]);
+    let mut scalar = wire_packetizer(512, key);
+    let slab = scalar.clone();
+    let header_len = crate::pyrowave::frame_header_bytes(options.capture_start_us.is_some());
+    let plan = scalar.conventional_plan_for_header(payload.len(), header_len);
+    assert!(plan.layout.len() >= 2);
+    let (count, mut scalar_next) = scalar
+        .conventional_blocks_planned_with_options(&payload, true, false, 1234, 456, &plan, options)
+        .unwrap();
+    let mut scalar_block = Vec::new();
+    let first_filled = scalar_next(&mut scalar_block).unwrap();
+    let expected_first = scalar_block[..first_filled].to_vec();
+    drop(scalar_next);
+    assert_eq!(
+        first_filled,
+        plan.layout[0].0 + plan.layout[0].1,
+        "first conventional block"
+    );
+    let first_state = (scalar.sequence, scalar.iv_counter, scalar.frame);
+
+    let stride = slab_stride(&slab);
+
+    // Planned callback: first block into a dirty slab, then drop the frame.
+    let mut slab_planned = slab.clone();
+    let mut dirty = dirty_slab(first_filled, stride);
+    let (planned_count, mut planned_next) = slab_planned
+        .conventional_blocks_slab_planned_with_options(
+            &payload, true, false, 1234, 456, &plan, options,
+        )
+        .unwrap();
+    assert_eq!(planned_count, count);
+    assert_eq!(planned_next(&mut dirty).unwrap(), first_filled);
+    assert_eq!(dirty.to_vec_packets(), expected_first);
+    drop(planned_next);
+    assert_eq!(
+        (
+            slab_planned.sequence,
+            slab_planned.iv_counter,
+            slab_planned.frame
+        ),
+        first_state
+    );
+
+    // Unplanned callback returns the plan metadata before building block 0.
+    let mut slab_unplanned = slab.clone();
+    let mut dirty2 = dirty_slab(first_filled, stride);
+    let (unplanned_count, returned_plan, mut unplanned_next) = slab_unplanned
+        .conventional_blocks_slab_with_options(&payload, true, false, 1234, 456, options)
+        .unwrap();
+    assert_eq!(unplanned_count, count);
+    assert_eq!(returned_plan.layout, plan.layout);
+    assert_eq!(returned_plan.percentage, plan.percentage);
+    assert_eq!(unplanned_next(&mut dirty2).unwrap(), first_filled);
+    assert_eq!(dirty2.to_vec_packets(), expected_first);
+    drop(unplanned_next);
+    assert_eq!(
+        (
+            slab_unplanned.sequence,
+            slab_unplanned.iv_counter,
+            slab_unplanned.frame
+        ),
+        first_state
+    );
+
+    // Pooled iterator early stop: take only block 0 and abandon the frame.
+    let mut slab_pooled = slab.clone();
+    let pool = seeded_dirty_pool(plan.layout.as_slice(), stride);
+    {
+        let (pooled_count, _, iter) = slab_pooled
+            .conventional_blocks_slab_pooled_with_options(
+                &payload,
+                true,
+                false,
+                1234,
+                456,
+                options,
+                Some(&pool),
+            )
+            .unwrap();
+        assert_eq!(pooled_count, count);
+        let mut iter = iter;
+        let first = iter.next().unwrap().unwrap();
+        assert_eq!(first.to_vec_packets(), expected_first);
+    }
+    assert_eq!(
+        (
+            slab_pooled.sequence,
+            slab_pooled.iv_counter,
+            slab_pooled.frame
+        ),
+        first_state
+    );
+
+    // GF(2^16) early block matches scalar and leaves identical counters.
+    let fec = crate::fec_gf16::Gf16Fec {
+        percentage: 20,
+        minimum: 2,
+    };
+    let mut scalar16 = wire_packetizer(512, key);
+    let mut slab16_cb = scalar16.clone();
+    let slab16_pool = scalar16.clone();
+    let (scalar16_count, gf_blocks, mut scalar16_next) = scalar16
+        .gf16_blocks_with_options(&payload, true, false, 1234, 456, fec, options)
+        .unwrap();
+    assert!(gf_blocks.len() >= 2);
+    let mut scalar16_block = Vec::new();
+    let first16 = scalar16_next(&mut scalar16_block).unwrap();
+    let expected16 = scalar16_block[..first16].to_vec();
+    drop(scalar16_next);
+    let first_gf = gf_blocks[0];
+    assert_eq!(first16, first_gf.data + first_gf.parity);
+    let first16_state = (scalar16.sequence, scalar16.iv_counter, scalar16.frame);
+
+    let mut dirty16 = dirty_slab(first16, stride);
+    let (cb_count, cb_layout, mut cb_next) = slab16_cb
+        .gf16_blocks_slab_with_options(&payload, true, false, 1234, 456, fec, options)
+        .unwrap();
+    assert_eq!(cb_count, scalar16_count);
+    let expected_layout: Vec<(usize, usize)> = gf_blocks
+        .iter()
+        .map(|block| (block.data, block.parity))
+        .collect();
+    assert_eq!(cb_layout.as_slice(), expected_layout.as_slice());
+    assert_eq!(cb_next(&mut dirty16).unwrap(), first16);
+    assert_eq!(dirty16.to_vec_packets(), expected16);
+    drop(cb_next);
+    assert_eq!(
+        (slab16_cb.sequence, slab16_cb.iv_counter, slab16_cb.frame),
+        first16_state
+    );
+
+    let pool16 = seeded_dirty_pool(&expected_layout, stride);
+    let mut pooled16_slab = slab16_pool.clone();
+    {
+        let (pooled_count, pooled_layout, mut iter) = pooled16_slab
+            .gf16_blocks_slab_pooled_with_layout_options(
+                &payload,
+                true,
+                false,
+                1234,
+                456,
+                fec,
+                Some(&pool16),
+                options,
+            )
+            .unwrap();
+        assert_eq!(pooled_count, scalar16_count);
+        assert_eq!(pooled_layout.as_slice(), expected_layout.as_slice());
+        let first = iter.next().unwrap().unwrap();
+        assert_eq!(first.to_vec_packets(), expected16);
+    }
+    assert_eq!(
+        (
+            pooled16_slab.sequence,
+            pooled16_slab.iv_counter,
+            pooled16_slab.frame
+        ),
+        first16_state
+    );
+
+    // Empty and oversized conventional frames error identically without
+    // diverging counters; GF16 empty/odd frames do too.
+    for (payload, packet_size) in [(Vec::new(), 512usize), (vec![7u8; 1_000_000], 256usize)] {
+        let options = FrameOptions::default();
+        let mut scalar_err = wire_packetizer(packet_size, key);
+        let mut slab_err = scalar_err.clone();
+        let plan = scalar_err.conventional_plan_for_header(
+            payload.len(),
+            crate::pyrowave::frame_header_bytes(false),
+        );
+        let scalar_result = scalar_err
+            .conventional_blocks_planned_with_options(&payload, false, false, 1, 2, &plan, options)
+            .map(|_| ());
+        let slab_result = slab_err
+            .conventional_blocks_slab_planned_with_options(
+                &payload, false, false, 1, 2, &plan, options,
+            )
+            .map(|_| ());
+        let scalar_error = scalar_result.err().unwrap().to_string();
+        let slab_error = slab_result.err().unwrap().to_string();
+        assert_eq!(scalar_error, slab_error);
+        assert_eq!(
+            (slab_err.sequence, slab_err.iv_counter, slab_err.frame),
+            (scalar_err.sequence, scalar_err.iv_counter, scalar_err.frame)
+        );
+    }
+    for (payload, packet_size) in [(&[][..], 512usize), (&[1u8; 100][..], 1393usize)] {
+        let options = FrameOptions::default();
+        let mut scalar_err = wire_packetizer(packet_size, None);
+        let mut slab_err = scalar_err.clone();
+        let scalar_result = scalar_err
+            .gf16_blocks_with_options(payload, true, false, 1, 2, fec, options)
+            .map(|_| ());
+        let slab_result = slab_err
+            .gf16_blocks_slab_with_options(payload, true, false, 1, 2, fec, options)
+            .map(|_| ());
+        let scalar_error = scalar_result.err().unwrap().to_string();
+        let slab_error = slab_result.err().unwrap().to_string();
+        assert_eq!(scalar_error, slab_error);
+        assert_eq!(
+            (slab_err.sequence, slab_err.iv_counter, slab_err.frame),
+            (scalar_err.sequence, scalar_err.iv_counter, scalar_err.frame)
+        );
+    }
+}
+
+#[test]
+fn conventional_slab_apis_validate_parameters_before_planning() {
+    let options = FrameOptions::default();
+    let plan = ConventionalPlan {
+        layout: InlineBlocks::new(),
+        percentage: 0,
+    };
+    let payload = vec![0u8; 1024];
+    for (packet_size, fec_percent) in [(0usize, 20usize), (12, 20), (16, 20), (1392, 101)] {
+        let mut vp = wire_packetizer(packet_size, None);
+        vp.fec_percent = fec_percent;
+        let err = vp
+            .conventional_blocks_slab_with_options(&payload, false, false, 1, 2, options)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.to_string(), "invalid packetizer parameters");
+
+        let pool = SlabPool::default();
+        let err = vp
+            .conventional_blocks_slab_pooled_with_options(
+                &payload,
+                false,
+                false,
+                1,
+                2,
+                options,
+                Some(&pool),
+            )
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.to_string(), "invalid packetizer parameters");
+
+        let err = vp
+            .conventional_blocks_slab_pooled_with_options(
+                &payload, false, false, 1, 2, options, None,
+            )
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.to_string(), "invalid packetizer parameters");
+
+        let err = vp
+            .conventional_blocks_slab_planned_with_options(
+                &payload, false, false, 1, 2, &plan, options,
+            )
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(err.to_string(), "invalid packetizer parameters");
+    }
+}

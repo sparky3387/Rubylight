@@ -91,6 +91,8 @@ export function presetOutcome(id: string): string | undefined {
       return 'Prioritizes lowest encoding delay at the cost of some picture quality.';
     case 'reference':
       return 'Removes the keyframe size limit for fast, stable networks; uses more bandwidth on packet loss.';
+    case 'workstation':
+      return 'Tuned for crisp text, UI, and steady desktop pacing without aggressive gaming frame caps.';
     case 'balanced':
       return 'Default balance of low latency and crisp picture quality.';
   }

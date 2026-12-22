@@ -45,6 +45,7 @@ fn params<'a>(
         host_control_messages: &[],
         host_feature_flags: 0,
         fec_gf16_offered: false,
+        wifi_keepawake_offered: false,
         hires_pcm_offered: None,
         cipher_mask_offered: 0,
     }

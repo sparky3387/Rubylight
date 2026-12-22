@@ -17,13 +17,13 @@
     <string name="startup_app_minimized">La aplicación está minimizada. Restáurala en el PC, o cierra la sesión y vuelve a iniciarla.</string>
     <string name="startup_quit_failed">No se ha podido cerrar la sesión anterior. Termínala en el PC y vuelve a intentarlo.</string>
     <string name="startup_launch_failed">No se ha podido iniciar la aplicación. Comprueba que se abre en el PC y vuelve a intentarlo.</string>
-    <string name="applist_permission_required">Este dispositivo no puede ver la lista de aplicaciones. Permite ver aplicaciones a este dispositivo en la interfaz web del PC. La biblioteca se actualiza automáticamente.</string>
-    <string name="applist_load_failed">No se han podido cargar las aplicaciones del PC. Comprueba su aplicación de transmisión y el permiso de lista de aplicaciones de este dispositivo en los ajustes o en la interfaz web del PC. Reintentando automáticamente.</string>
+    <string name="applist_permission_required">En la app de streaming del PC, permite que este dispositivo vea la lista de aplicaciones y luego actualízala aquí.</string>
+    <string name="applist_load_failed">No se ha podido cargar la biblioteca. Comprueba la app de streaming y la conexión del PC e inténtalo de nuevo.</string>
     <string name="host_profile_unsaved_title">¿Guardar ajustes de transmisión?</string>
     <string name="host_profile_unsaved_message">No se han guardado los cambios en los ajustes de transmisión de este PC. Un modo de pantalla confirmado en su propio diálogo se guarda por separado.</string>
     <string name="host_profile_discard">Descartar cambios</string>
     <string name="preset_replace_settings">Esto sustituye la resolución, la velocidad de fotogramas, la tasa de bits, el ritmo de fotogramas, el escalado, VRR y los ajustes de rendimiento por los valores de este ajuste predefinido. Las opciones de códec y HDR no cambian.</string>
-    <string name="pair_otp_incorrect_pin">PIN rechazado. Genera un nuevo PIN de un solo uso en la interfaz web del PC y comprueba la frase de contraseña.</string>
+    <string name="pair_otp_incorrect_pin">PIN rechazado. Obtén un nuevo PIN de un solo uso en este PC e introdúcelo junto con su frase de contraseña.</string>
     <string name="pc_accessibility_actions">Acciones del PC</string>
     <string name="app_details">Nombre: %1$s\nAdmite HDR: %2$s\nID de la aplicación: %3$d</string>
     <string name="app_hdr_unknown">Desconocido</string>

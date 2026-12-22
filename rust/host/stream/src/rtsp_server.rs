@@ -1,3 +1,5 @@
+//! Encrypted and plaintext RTSP session handshake server for incoming stream launches.
+
 use crate::state::{Launch, Shared};
 use anyhow::{Context, Result, bail};
 use butterpollo_crypto::crypto;
@@ -27,12 +29,51 @@ impl std::fmt::Display for UnauthorizedPeer {
 impl std::error::Error for UnauthorizedPeer {}
 
 const MAX_CONNECTIONS: usize = 64;
+const MAX_CONNECTIONS_PER_PEER: usize = 16;
+
+struct PeerPermit {
+    counts: Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+    peer: std::net::IpAddr,
+}
+impl Drop for PeerPermit {
+    fn drop(&mut self) {
+        let mut counts = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.peer) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.peer);
+            }
+        }
+    }
+}
+fn acquire_peer_permit(
+    counts: &Arc<Mutex<HashMap<std::net::IpAddr, usize>>>,
+    peer: std::net::IpAddr,
+) -> Option<PeerPermit> {
+    let peer = peer.to_canonical();
+    let mut guard = counts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let count = guard.entry(peer).or_insert(0);
+    if *count >= MAX_CONNECTIONS_PER_PEER {
+        return None;
+    }
+    *count += 1;
+    Some(PeerPermit {
+        counts: counts.clone(),
+        peer,
+    })
+}
 
 pub async fn serve(address: SocketAddr, h: Shared, media: Arc<crate::stream::Media>) -> Result<()> {
     let listener = crate::network::tcp(address)?;
     let configurations = Arc::new(Mutex::new(HashMap::new()));
     let microphones = Arc::new(Mutex::new(HashSet::new()));
     let connections = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    let peer_connections = Arc::new(Mutex::new(HashMap::new()));
     let refused_warn = Arc::new(Mutex::new(crate::network::Throttle::new()));
     let unauthorized_warn = Arc::new(Mutex::new(crate::network::Throttle::new()));
     tracing::debug!(%address,"RTSP listener ready");
@@ -44,6 +85,12 @@ pub async fn serve(address: SocketAddr, h: Shared, media: Arc<crate::stream::Med
             }
             continue;
         };
+        let Some(peer_permit) = acquire_peer_permit(&peer_connections, peer.ip()) else {
+            if let Some(skipped) = refused_warn.lock().unwrap().allow() {
+                tracing::warn!(%peer, skipped, "RTSP connection rejected: per-peer connection cap reached");
+            }
+            continue;
+        };
         let accepted = tokio::time::Instant::now();
         let h = h.clone();
         let media = media.clone();
@@ -52,6 +99,7 @@ pub async fn serve(address: SocketAddr, h: Shared, media: Arc<crate::stream::Med
         let unauthorized_warn = unauthorized_warn.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let _peer_permit = peer_permit;
             if let Err(e) = connection(socket, peer, accepted, h, media, configs, mics).await {
                 if e.downcast_ref::<UnauthorizedPeer>().is_some() {
                     if let Some(skipped) = unauthorized_warn.lock().unwrap().allow() {
@@ -143,12 +191,16 @@ async fn connection(
         let launches = sessions.rtsp_for_peer(peer.ip());
         (launches, expired)
     };
-    drop(expired);
+    // Release expired launches off the async worker so display, audio, or co-op
+    // teardown never stalls the runtime or eats into this handshake's deadline.
+    if !expired.is_empty() {
+        tokio::task::spawn_blocking(move || drop(expired));
+    }
     if launches.is_empty() {
         return Err(UnauthorizedPeer.into());
     }
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(fixture) = &h.reconnect_fixture {
+    if let Some(fixture) = h.reconnect_fixture() {
         fixture.before_rtsp_cleanup().await;
     }
     {
@@ -201,8 +253,7 @@ async fn connection(
             let host_header = req.headers.get("host").cloned();
             #[cfg(any(test, feature = "test-support"))]
             let panics = h
-                .reconnect_fixture
-                .as_ref()
+                .reconnect_fixture()
                 .is_some_and(|fixture| fixture.ffmpeg_probe_panics());
             let probe = tokio::task::spawn_blocking(move || -> Result<_> {
                 #[cfg(any(test, feature = "test-support"))]
@@ -283,11 +334,17 @@ async fn connection(
                         config.phase_lock(),
                     )
                     .into_bytes();
-                    // AMF recovers lost references with long-term references;
-                    // NVENC invalidates them natively when the probe found the
-                    // driver can (flag 0x40000000).
+                    // AMF recovers lost references unless long-term references
+                    // are turned off; NVENC invalidates them natively when the
+                    // probe found the driver can (flag 0x40000000).
                     let backend = *h.probed_encoder.lock().unwrap();
-                    if flags & 0x40000000 != 0 && (backend == "nvenc" || backend == "amf") {
+                    if flags & 0x40000000 != 0
+                        && (backend == "nvenc"
+                            || (backend == "amf"
+                                && butterpollo_media_policy::encoder_policy::amf_offers_invalidation(
+                                    &config,
+                                )))
+                    {
                         body.extend_from_slice(b"a=x-nv-video[0].refPicInvalidation:1\r\n");
                     }
                     if let Some(custom) = launch.options.get("surroundParams")
@@ -387,6 +444,7 @@ async fn connection(
                     }
                 }
                 "ANNOUNCE" => {
+                    configs.lock().unwrap().remove(&launch.id);
                     let mut negotiated = Negotiated::from_sdp(&req.body)?;
                     butterpollo_media_policy::audio_passthrough::apply_announce_audio(
                         &mut negotiated,
@@ -526,7 +584,9 @@ async fn connection(
                         Some(message) => launch.warnings.set("stream_unencrypted", message),
                         None => launch.warnings.clear("stream_unencrypted"),
                     }
-                    if required_encryption && negotiated.encryption & 7 != 7 {
+                    if required_encryption
+                        && (!launch.rtsp_encrypted || negotiated.encryption & 7 != 7)
+                    {
                         code = 403;
                         reason = "Required control, audio and video encryption was not negotiated";
                         // The device reads why from `/serverinfo`, as for a refused launch.
@@ -610,14 +670,21 @@ async fn connection(
                                 %detail,
                                 "refusing stream: packed 4:4:4 unavailable"
                             );
-                            h.record_launch_failure(&launch.client.uuid, &detail);
+                            if !is_superseded(&h, &launch) {
+                                h.record_launch_failure(&launch.client.uuid, &detail);
+                            }
                         } else {
+                            // A blocking packed 4:4:4 probe can take seconds: refresh the
+                            // RTSP lease for PLAY and reject if the launch was superseded
+                            // or canceled while probing.
+                            if negotiated.chroma_packing != 0 {
+                                h.sessions.lock().unwrap().claim(&launch.id)?;
+                            }
                             // A retry that asks for an available codec drops the
                             // refusal the earlier attempt left on this launch.
                             note_codec_refusal(&launch.warnings, None);
                             note_pyrowave_minimum(&launch.warnings, &negotiated);
                             h.clear_failure(&launch.client.uuid);
-                            mics.lock().unwrap().remove(&launch.id);
                             headers.extend(
                                 butterpollo_media_policy::audio_passthrough::announce_response_headers(
                                     &negotiated,
@@ -671,10 +738,13 @@ async fn connection(
                         }
                         return Err(error);
                     }
+                    mics.lock().unwrap().remove(&launch.id);
                     let session = h.sessions.lock().unwrap().start(launch.clone(), config)?;
                     media.start(h.clone(), session);
                 }
                 "TEARDOWN" => {
+                    configs.lock().unwrap().remove(&launch.id);
+                    mics.lock().unwrap().remove(&launch.id);
                     let canceled = h.sessions.lock().unwrap().request_stop(Some(&launch.id));
                     if !canceled.is_empty() {
                         tokio::task::spawn_blocking(move || drop(canceled));
@@ -694,7 +764,7 @@ async fn connection(
             let unoffered_mic = req.method == "SETUP" && req.target.contains("=mic");
             let duplicate_play =
                 req.method == "PLAY" && h.sessions.lock().unwrap().active.contains_key(&launch.id);
-            if !unoffered_mic && !duplicate_play {
+            if !unoffered_mic && !duplicate_play && !is_superseded(&h, &launch) {
                 h.record_launch_failure(&launch.client.uuid, &format!("{error:#}"));
             }
             (code, reason) = if host_fault {
@@ -754,7 +824,7 @@ async fn connection(
 /// [`HANDSHAKE_DEADLINE`], or the reconnect matrix's shorter one.
 fn handshake_deadline(h: &Shared) -> Duration {
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(deadline) = h.reconnect_fixture.as_ref().and_then(|f| f.rtsp_deadline()) {
+    if let Some(deadline) = h.reconnect_fixture().and_then(|f| f.rtsp_deadline()) {
         return deadline;
     }
     let _ = h;
@@ -763,8 +833,7 @@ fn handshake_deadline(h: &Shared) -> Duration {
 /// The folder FFmpeg's libraries load from, or the reconnect matrix's failure to find it.
 fn ffmpeg_directory(h: &Shared) -> Result<std::path::PathBuf> {
     #[cfg(any(test, feature = "test-support"))]
-    if h.reconnect_fixture
-        .as_ref()
+    if h.reconnect_fixture()
         .is_some_and(|f| f.ffmpeg_directory_unknown())
     {
         bail!("the test host's folder is unknown");
@@ -792,6 +861,22 @@ fn encryption_refusal(peer: SocketAddr) -> String {
     format!(
         "this PC requires encrypted streams on {network} and this device did not turn encryption on: update its Moonlight app, or set {setting} to When the device supports it"
     )
+}
+/// Whether `launch` was already replaced by a newer pending or live session of the same
+/// client and role, so its late RTSP failure must not overwrite the newer launch's state.
+fn is_superseded(h: &Shared, launch: &Launch) -> bool {
+    let sessions = h.sessions.lock().unwrap();
+    !sessions.pending.contains_key(&launch.id)
+        && !sessions.active.contains_key(&launch.id)
+        && (sessions
+            .pending
+            .values()
+            .any(|p| p.client.uuid == launch.client.uuid && p.role == launch.role)
+            || sessions.active.values().any(|s| {
+                !s.stopping()
+                    && s.launch.client.uuid == launch.client.uuid
+                    && s.launch.role == launch.role
+            }))
 }
 /// Show why a launch was refused for its codec, or drop that refusal once a
 /// later attempt on the same launch asks for something the host has.

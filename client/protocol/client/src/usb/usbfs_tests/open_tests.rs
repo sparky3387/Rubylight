@@ -221,3 +221,126 @@ fn composite_descriptors_with_non_contiguous_interface_numbers_claim_all() {
         ["release 0", "release 2", "release 3", "connect 2", "close"]
     );
 }
+
+fn single_config_descriptors(config_value: u8) -> Vec<u8> {
+    let mut raw = vec![
+        18, 1, 0x00, 0x02, 0, 0, 0, 64, 0xc8, 0x2d, 0x01, 0x31, 0x00, 0x01, 1, 2, 0, 1,
+    ];
+    let mut cfg = Vec::new();
+    cfg.extend_from_slice(&interface(0, 0, 1, 0x03));
+    cfg.extend_from_slice(&endpoint(0x81, 3));
+    cfg.extend_from_slice(&interface(1, 0, 1, 0xff));
+    cfg.extend_from_slice(&endpoint(0x82, 3));
+    raw.extend(configuration(config_value, 2, &cfg));
+    raw
+}
+
+#[test]
+fn stalled_get_configuration_falls_back_only_for_sole_nonzero_configuration() {
+    // Rubylight #264: single-configuration dongle (e.g. 8BitDo receiver) stalls GET_CONFIGURATION
+    // with EPIPE (errno 32). Use its sole non-zero bConfigurationValue (tested with 2, not just 1)
+    // and synthesize host GET_CONFIGURATION from tracked state.
+    let kernel = FakeKernel::new();
+    {
+        let mut m = kernel.machine();
+        m.raw = Some(single_config_descriptors(2));
+        m.configuration_result = Some(Err(EPIPE));
+        m.drivers = vec![0];
+    }
+    let device = Arc::new(UsbfsDevice::open(kernel.clone(), PATH).unwrap());
+    let described = device.describe();
+    assert_eq!(described.configuration, 2);
+    assert_eq!(described.configurations, 1);
+    assert_eq!(described.interfaces, 2);
+    assert_eq!(
+        kernel.log(),
+        ["claim 0", "disconnect 0", "claim 0", "claim 1"]
+    );
+
+    // Host GET_CONFIGURATION during enumeration must be answered from tracked state without hitting
+    // the stalling EP0 endpoint.
+    let (tunnel, mut driver) = pipe();
+    let serving = device.clone();
+    let served = std::thread::spawn(move || serve(tunnel, serving));
+    driver.import("1-5").unwrap();
+    let get_cfg = driver.submit(0, wire::DIR_IN, 1, [0x80, 8, 0, 0, 0, 0, 1, 0], &[], &[]);
+    let (header, data, _) = driver.reply(true);
+    assert_eq!(status_of(&header), (get_cfg, 0));
+    assert_eq!(data, [2]);
+    assert!(submits(&kernel).is_empty());
+    drop(driver);
+    served.join().unwrap().unwrap();
+    drop(device);
+
+    // Multi-configuration device stalling GET_CONFIGURATION stays an error and closes.
+    let multi = FakeKernel::new();
+    multi.machine().configuration_result = Some(Err(EPIPE));
+    let err = UsbfsDevice::open(multi.clone(), PATH).err().unwrap();
+    assert!(err.contains("errno 32"), "{err}");
+    assert_eq!(multi.log(), ["close"]);
+
+    // Single configuration with invalid bConfigurationValue == 0 stays an error.
+    let zero_cfg = FakeKernel::new();
+    {
+        let mut m = zero_cfg.machine();
+        m.raw = Some(single_config_descriptors(0));
+        m.configuration_result = Some(Err(EPIPE));
+    }
+    assert!(UsbfsDevice::open(zero_cfg.clone(), PATH).is_err());
+    assert_eq!(zero_cfg.log(), ["close"]);
+
+    // Non-EPIPE failure (e.g. ENODEV on unplug) never falls back.
+    let unplugged = FakeKernel::new();
+    {
+        let mut m = unplugged.machine();
+        m.raw = Some(single_config_descriptors(1));
+        m.configuration_result = Some(Err(ENODEV));
+    }
+    let err = UsbfsDevice::open(unplugged.clone(), PATH).err().unwrap();
+    assert!(err.contains("errno 19"), "{err}");
+    assert_eq!(unplugged.log(), ["close"]);
+
+    // Explicitly unconfigured device (Ok(0)) is preserved without claiming any interface.
+    let unconfigured = FakeKernel::new();
+    {
+        let mut m = unconfigured.machine();
+        m.raw = Some(single_config_descriptors(1));
+        m.configuration_result = Some(Ok(0));
+    }
+    let dev0 = UsbfsDevice::open(unconfigured.clone(), PATH).unwrap();
+    assert_eq!(dev0.describe().configuration, 0);
+    assert_eq!(dev0.describe().interfaces, 0);
+    assert!(unconfigured.log().is_empty());
+    dev0.close();
+    assert_eq!(unconfigured.log(), ["close"]);
+
+    // Claim rollback still releases and reconnects drivers after an EPIPE fallback.
+    let rollback = FakeKernel::new();
+    {
+        let mut m = rollback.machine();
+        m.raw = Some(single_config_descriptors(2));
+        m.configuration_result = Some(Err(EPIPE));
+        m.drivers = vec![0];
+        m.refuse = Some(1);
+    }
+    assert!(UsbfsDevice::open(rollback.clone(), PATH).is_err());
+    assert_eq!(
+        rollback.log(),
+        [
+            "claim 0",
+            "disconnect 0",
+            "claim 0",
+            "claim 1",
+            "release 0",
+            "connect 0",
+            "close"
+        ]
+    );
+
+    // Sysfs bConfigurationValue parser preserves explicit unconfigured state (empty).
+    assert_eq!(parse_sysfs_configuration("1\n"), Some(1));
+    assert_eq!(parse_sysfs_configuration("2"), Some(2));
+    assert_eq!(parse_sysfs_configuration(""), Some(0));
+    assert_eq!(parse_sysfs_configuration("\n"), Some(0));
+    assert_eq!(parse_sysfs_configuration("bad"), None);
+}

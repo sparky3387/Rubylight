@@ -2,6 +2,9 @@
 
 use super::*;
 
+mod exact;
+pub use exact::ExactWindow;
+
 pub(super) const WGC_FRAME_POOL_CAPACITY: usize = 2;
 
 /// Select only within the current pool's capacity so a busy producer cannot
@@ -55,7 +58,13 @@ pub struct Wgc {
     intervals: butterpollo_media_policy::capture_policy::Intervals,
     origin: Instant,
     last_publish: Instant,
-    pub(super) held: Option<(Direct3D11CaptureFrame, Instant, Instant, Option<Instant>)>,
+    pub(super) held: Option<(
+        Direct3D11CaptureFrame,
+        Instant,
+        Instant,
+        Option<Instant>,
+        Instant,
+    )>,
     size: (i32, i32),
     color_space: Option<DXGI_COLOR_SPACE_TYPE>,
     color_check: Instant,
@@ -73,6 +82,8 @@ pub struct Wgc {
     /// Whether a window's capture keeps only its client area, without the
     /// title bar and borders (`capture_window_frame = client`).
     crop_client: bool,
+    /// Cached client-area crop keyed by surface size + TTL to avoid per-frame DWM RPCs.
+    client_crop: super::app_window::ClientCropCache,
     /// A window's new size restarts the capture at it. The helper
     /// cannot: its shared textures keep the first size, so it fails and the
     /// host reopens it at the new size.
@@ -396,11 +407,66 @@ impl Wgc {
         cursor: bool,
         window_client: bool,
     ) -> Result<Self> {
+        let mut capture = Self::prepare_device(gpu, hdr, high_rate, window, cursor, window_client)?;
+        capture.start()?;
+        tracing::info!(
+            output = %capture.gpu.display.display_name,
+            window = window.is_some(),
+            width = capture.size.0,
+            height = capture.size.1,
+            format = capture.format.0,
+            pixel = ?Pixel::try_from_dxgi_raw(capture.format.0),
+            color_space = capture.gpu.color_space().map(|space| space.0),
+            in_hdr = capture.gpu.display_in_hdr(),
+            sdr_white_nits = capture.gpu.sdr_white_nits(),
+            "Windows Graphics Capture opened"
+        );
+        Ok(capture)
+    }
+
+    fn start(&mut self) -> Result<()> {
+        // Own the pool/session before starting so failure closes them
+        // just like normal capture teardown.
+        self.session
+            .StartCapture()
+            .context("Windows Graphics Capture did not start")?;
+        if let Err(error) = self.enable_notifications() {
+            tracing::debug!(%error, "WGC idle notifications unavailable; retaining capture polling");
+        }
+        Ok(())
+    }
+
+    fn prepare_device(
+        gpu: Device,
+        hdr: bool,
+        high_rate: bool,
+        window: Option<usize>,
+        cursor: bool,
+        window_client: bool,
+    ) -> Result<Self> {
+        Self::prepare_exact_device(gpu, hdr, high_rate, window, cursor, window_client, None)
+    }
+
+    fn prepare_exact_device(
+        gpu: Device,
+        hdr: bool,
+        high_rate: bool,
+        window: Option<usize>,
+        cursor: bool,
+        window_client: bool,
+        pinned_monitor: Option<usize>,
+    ) -> Result<Self> {
         // SAFETY: `output` and `gpu.device` are live, `d.Monitor` is that output's monitor, and
         // every call returns owned COM or WinRT objects.
         unsafe {
             let output = gpu.output()?.clone();
             let d = output.GetDesc()?;
+            if let Some(expected) = pinned_monitor {
+                ensure!(
+                    window.is_none() && expected != 0 && d.Monitor.0 as usize == expected,
+                    "Child monitor changed"
+                );
+            }
             let color_space = gpu.color_description()?.map(|desc| desc.color_space);
             let native_hdr = color_space
                 .map(|space| space == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020)
@@ -449,7 +515,7 @@ impl Wgc {
                         match interop.CreateForMonitor::<GraphicsCaptureItem>(monitor) {
                             Ok(item) => break item,
                             Err(err)
-                                if err.code().0 == E_INVALIDARG && attempt < MAX_RETRIES =>
+                                if pinned_monitor.is_none() && err.code().0 == E_INVALIDARG && attempt < MAX_RETRIES =>
                             {
                                 attempt += 1;
                                 tracing::debug!(
@@ -470,6 +536,11 @@ impl Wgc {
                     (item, Source::Monitor(monitor.0 as usize))
                 }
             };
+            let size = item.Size()?;
+            ensure!(
+                size.Width > 0 && size.Height > 0,
+                "WGC returned an empty capture area"
+            );
             let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let flag = closed.clone();
             let closed_token = item
@@ -479,7 +550,6 @@ impl Wgc {
                 }))
                 .inspect_err(|error| tracing::warn!(%error, "WGC cannot report the display or window leaving; a capture that stops is found by its monitor or window check"))
                 .ok();
-            let size = item.Size()?;
             let format = if native_hdr {
                 DirectXPixelFormat::R16G16B16A16Float
             } else {
@@ -494,7 +564,7 @@ impl Wgc {
                 cursor,
                 high_rate,
             )?;
-            let mut capture = Self {
+            Ok(Self {
                 gpu,
                 pool,
                 session,
@@ -516,6 +586,7 @@ impl Wgc {
                 high_rate,
                 cursor,
                 crop_client: window.is_some() && window_client,
+                client_crop: super::app_window::ClientCropCache::default(),
                 follow_resize: true,
                 closed,
                 closed_token,
@@ -528,29 +599,7 @@ impl Wgc {
                 })),
                 source_keys: Vec::new(),
                 future_stamps: FutureStampFilter::default(),
-            };
-            // Own the pool/session before starting so failure closes them
-            // just like normal capture teardown.
-            capture
-                .session
-                .StartCapture()
-                .context("Windows Graphics Capture did not start")?;
-            if let Err(error) = capture.enable_notifications() {
-                tracing::debug!(%error, "WGC idle notifications unavailable; retaining capture polling");
-            }
-            tracing::info!(
-                output = %capture.gpu.display.display_name,
-                window = window.is_some(),
-                width = size.Width,
-                height = size.Height,
-                format = format.0,
-                pixel = ?Pixel::try_from_dxgi_raw(format.0),
-                color_space = capture.gpu.color_space().map(|space| space.0),
-                in_hdr = capture.gpu.display_in_hdr(),
-                sdr_white_nits = capture.gpu.sdr_white_nits(),
-                "Windows Graphics Capture opened"
-            );
-            Ok(capture)
+            })
         }
     }
     pub(super) fn frame_signal(&self) -> Option<&crate::timing::Signal> {
@@ -579,7 +628,7 @@ impl Wgc {
     }
     /// The client area's box in `texture` for a window whose capture keeps
     /// only it; None for the whole window or a display.
-    fn crop(&self, texture: &ID3D11Texture2D) -> Option<Crop> {
+    fn crop(&mut self, texture: &ID3D11Texture2D) -> Option<Crop> {
         if !self.crop_client {
             return None;
         }
@@ -589,7 +638,8 @@ impl Wgc {
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `texture` is live and `desc` is a live local that GetDesc fills.
         unsafe { texture.GetDesc(&mut desc) };
-        super::app_window::window_client_box(window, (desc.Width, desc.Height))
+        self.client_crop
+            .get_or_update(window, (desc.Width, desc.Height))
     }
     pub fn next_frame(&mut self) -> Result<Option<Image>> {
         // The CPU path cannot crop a window's frame without another copy
@@ -612,19 +662,26 @@ impl Wgc {
         })();
         // A CPU image carries no focus label.
         self.take_focus();
-        frame.Close()?;
+        // A Close failure must not discard the already-copied picture: the frame is
+        // superseded either way, and forcing a capture+encoder rebuild for it turns a
+        // good frame into a stall.
+        if let Err(error) = frame.Close() {
+            tracing::warn!(%error, "closing a superseded WGC frame failed; the copied picture still counts");
+        }
         result.map(Some)
     }
     pub fn next_gpu(&mut self, origin: u64) -> Result<Option<std::sync::Arc<GpuImage>>> {
         self.check_color_space()?;
         let now = Instant::now();
         if let Some(frame) = self.next_native_frame()? {
+            let detected = Instant::now();
             let composition = self.intervals.observe(nanos(now, self.origin));
-            if let Some((previous, _, _, _)) = self.held.take()
+            if let Some((previous, _, _, _, _)) = self.held.take()
                 && let Err(error) = previous.Close()
             {
-                let _ = frame.Close();
-                return Err(error.into());
+                // Closing the superseded held frame failed; the new frame is unaffected
+                // and must not be closed or failed with it.
+                tracing::warn!(%error, "closing the superseded held WGC frame failed; the new frame still counts");
             }
             let deadline = self.grid.as_ref().and_then(|grid| {
                 let grid = grid.lock().unwrap();
@@ -646,16 +703,16 @@ impl Wgc {
             });
             let (sampled_now, presented, stamp) = wgc_presentation(&frame);
             let presented = self.future_stamps.adjust(sampled_now, presented, stamp);
-            self.held = Some((frame, deadline.unwrap_or(now), presented, stamp));
+            self.held = Some((frame, deadline.unwrap_or(now), presented, stamp, detected));
         }
         if self
             .held
             .as_ref()
-            .is_none_or(|(_, deadline, _, _)| *deadline > now)
+            .is_none_or(|(_, deadline, _, _, _)| *deadline > now)
         {
             return Ok(None);
         }
-        let Some((frame, _, captured, stamp)) =
+        let Some((frame, _, captured, stamp, detected)) =
             acquire_snapshot_frame(self.owned.has_capacity(), || Ok(self.held.take()))?
         else {
             return Ok(None);
@@ -674,17 +731,25 @@ impl Wgc {
             if let Some(image) = image.as_mut() {
                 image.captured = captured;
                 image.wgc_stamp = stamp;
+                image.detected = detected;
                 image.focus = self.take_focus();
                 image.published = Instant::now();
                 image.origin = origin;
             }
             Ok(image)
         })();
-        frame.Close()?;
-        self.last_publish = now;
+        // As above: a Close failure after the copy must not drop a good picture, and
+        // the publish clock moves only when a picture was actually published.
+        if let Err(error) = frame.Close() {
+            tracing::warn!(%error, "closing the published WGC frame failed; the picture still counts");
+        }
+        let image = result?;
+        if image.is_some() {
+            self.last_publish = now;
+        }
         // The picture leaves the capture wrapped: the stream threads own it
         // through the same reference, without a clone of it.
-        Ok(result?.map(std::sync::Arc::new))
+        Ok(image.map(std::sync::Arc::new))
     }
     pub(super) fn next_native_frame(&mut self) -> Result<Option<Direct3D11CaptureFrame>> {
         if self.closed.load(std::sync::atomic::Ordering::Acquire) {
@@ -762,7 +827,7 @@ impl Wgc {
     /// session always sends a first frame.
     fn restart_at(&mut self, size: (i32, i32)) -> Result<()> {
         // Its frame came from the old buffers and shows the old size.
-        if let Some((frame, _, _, _)) = self.held.take() {
+        if let Some((frame, _, _, _, _)) = self.held.take() {
             let _ = frame.Close();
         }
         // Release old-size pooled capture textures and forget WGC's own source
@@ -782,6 +847,25 @@ impl Wgc {
             self.high_rate,
         )
         .context("Windows Graphics Capture could not follow the game window's new size")?;
+        self.replace_session(pool, session)
+            .context("Windows Graphics Capture did not restart at the game window's new size")?;
+        tracing::info!(
+            from = ?self.size,
+            to = ?size,
+            "game window resized; WGC capture restarted at the new size"
+        );
+        self.size = size;
+        self.client_crop.clear();
+        Ok(())
+    }
+
+    /// Swap only the frame pool and its configured session. Keep the
+    /// original capture item, including its permanent Closed notification.
+    fn replace_session(
+        &mut self,
+        pool: Direct3D11CaptureFramePool,
+        session: GraphicsCaptureSession,
+    ) -> Result<()> {
         // Revoked before the old pool closes, as in `close`.
         let notifications = self.notifications.take();
         if let Some((_, token)) = &notifications {
@@ -794,15 +878,7 @@ impl Wgc {
         if let Some((arrived, _)) = notifications {
             self.notify(arrived)?;
         }
-        self.session
-            .StartCapture()
-            .context("Windows Graphics Capture did not restart at the game window's new size")?;
-        tracing::info!(
-            from = ?self.size,
-            to = ?size,
-            "game window resized; WGC capture restarted at the new size"
-        );
-        self.size = size;
+        self.session.StartCapture()?;
         Ok(())
     }
     /// Whether the compositions since the last call changed the foreground
@@ -894,7 +970,7 @@ impl Wgc {
         if let Some(token) = self.closed_token.take() {
             let _ = self.item.RemoveClosed(token);
         }
-        if let Some((frame, _, _, _)) = self.held.take() {
+        if let Some((frame, _, _, _, _)) = self.held.take() {
             let _ = frame.Close();
         }
         self.forget_source_textures();

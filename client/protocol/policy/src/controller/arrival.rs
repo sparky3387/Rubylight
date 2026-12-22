@@ -684,10 +684,7 @@ mod tests {
             button::TOUCHPAD | STEAM_CONTROLS_BUTTONS
         );
         assert_eq!(onscreen_pad_capabilities(true), STEAM_CONTROLS_CAPABILITIES);
-        assert_ne!(
-            STEAM_CONTROLS_CAPABILITIES & sc::LI_CCAP_STEAM_HAPTIC,
-            0
-        );
+        assert_ne!(STEAM_CONTROLS_CAPABILITIES & sc::LI_CCAP_STEAM_HAPTIC, 0);
         assert!(carries_steam_controls(true, false, 0));
         assert!(!carries_steam_controls(true, true, 0));
         assert!(!carries_steam_controls(true, false, 1));
@@ -796,7 +793,11 @@ mod tests {
             controller_type::STEAM
         );
         assert_eq!(
-            arrival_type(controller_type::PS, controller_type::STEAM, button::TOUCHPAD),
+            arrival_type(
+                controller_type::PS,
+                controller_type::STEAM,
+                button::TOUCHPAD
+            ),
             controller_type::STEAM
         );
         // Unrecognized connect_as falls back to Automatic (detected / touchpad).
@@ -884,7 +885,11 @@ mod tests {
             ("vigem_ds4", Some("vigem_ds4"), controller_type::PS),
             ("nintendo", Some("vhf_switch"), controller_type::NINTENDO),
             ("vhf_switch", Some("vhf_switch"), controller_type::NINTENDO),
-            ("usbip_switch2", Some("usbip_switch2"), controller_type::NINTENDO),
+            (
+                "usbip_switch2",
+                Some("usbip_switch2"),
+                controller_type::NINTENDO,
+            ),
             ("steam", Some("vhf_steam"), controller_type::STEAM),
             ("vhf_steam", Some("vhf_steam"), controller_type::STEAM),
             ("  VHF_STEAM ", Some("vhf_steam"), controller_type::STEAM),

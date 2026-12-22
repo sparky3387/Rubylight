@@ -21,13 +21,14 @@
     <string name="pin_pcs_empty">Henüz bilgisayar eklenmedi.</string>
     <string name="pin_grace_title">Şu süreden sonra tekrar sor</string>
     <string name="pin_grace_always">Nightjar\'dan her çıkışta</string>
-    <string name="pin_grace_minutes">%d dakika</string>
+    <plurals name="pin_grace_minutes">
+        <item quantity="one">%d dakika</item>
+        <item quantity="other">%d dakika</item>
+    </plurals>
     <string name="pin_grace_hour">1 saat</string>
     <string name="pin_remove_title">PIN kaldırılsın mı?</string>
     <string name="pin_remove_message">Nightjar artık PIN istemeyecek.</string>
     <string name="pin_footer">PIN\'i unutursanız sıfırlamanın tek yolu Android ayarlarından Nightjar uygulama verilerini silmektir. Bu işlem eşleştirilmiş bilgisayarlarınızı da kaldırır, bu yüzden onları yeniden eşleştirmeniz gerekir.</string>
-    <string name="pin_saved">PIN kaydedildi</string>
-    <string name="pin_removed">PIN kaldırıldı</string>
     <string name="pin_title_app">Nightjar kilitli</string>
     <string name="pin_title_enter">PIN\'inizi girin</string>
     <string name="pin_title_choose">Bir PIN seçin</string>
@@ -51,4 +52,9 @@
     <string name="pin_dots_description">%2$d rakamdan %1$d tanesi girildi</string>
     <string name="pin_pcs_none_off">Seçili PC yok; kilit kapatıldı.</string>
     <string name="pin_save_failed">PIN kaydedilemedi. Tekrar deneyin.</string>
+    <string name="pin_hint">Yukarı ve Aşağı bir sıra seçer. Sol, Tamam ve Sağ o sıranın tuşlarına basar.</string>
+    <string name="pin_row_1">1. sıra: 1, 2, 3</string>
+    <string name="pin_row_2">2. sıra: 4, 5, 6</string>
+    <string name="pin_row_3">3. sıra: 7, 8, 9</string>
+    <string name="pin_row_4">4. sıra: Sil, 0, Onayla</string>
 </resources>

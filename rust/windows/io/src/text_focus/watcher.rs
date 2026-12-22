@@ -1,7 +1,7 @@
 //! UI Automation event handler and focus/text watcher state machine.
 use super::{
     WAKE_FOCUS, WAKE_TEXT,
-    element::{describe, read_text, runtime_id},
+    element::{bounding_rect, describe, read_text, runtime_id},
     post,
 };
 use anyhow::{Context, Result};
@@ -14,11 +14,12 @@ use windows::{
             IUIAutomationEventHandler, IUIAutomationEventHandler_Impl,
             IUIAutomationFocusChangedEventHandler, IUIAutomationFocusChangedEventHandler_Impl,
             TreeScope_Element, UIA_AriaRolePropertyId, UIA_AutomationIdPropertyId,
-            UIA_ClassNamePropertyId, UIA_ControlTypePropertyId, UIA_EVENT_ID,
-            UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_LocalizedControlTypePropertyId,
-            UIA_NamePropertyId, UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId,
-            UIA_Text_TextChangedEventId, UIA_Text_TextSelectionChangedEventId, UIA_TextPatternId,
-            UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
+            UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+            UIA_EVENT_ID, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId,
+            UIA_LocalizedControlTypePropertyId, UIA_NamePropertyId, UIA_ProcessIdPropertyId,
+            UIA_RuntimeIdPropertyId, UIA_Text_TextChangedEventId,
+            UIA_Text_TextSelectionChangedEventId, UIA_TextPatternId, UIA_ValueIsReadOnlyPropertyId,
+            UIA_ValuePatternId,
         },
     },
     core::{HRESULT, Ref, implement},
@@ -61,8 +62,8 @@ pub(super) struct Watcher {
     focus_handler: IUIAutomationFocusChangedEventHandler,
     text_handler: IUIAutomationEventHandler,
     max_text: usize,
-    /// The focused text field.
-    field: Option<(IUIAutomationElement, Field)>,
+    /// The focused text field and its cached desktop bounding rectangle (`[l, t, r, b]`).
+    field: Option<(IUIAutomationElement, Field, Option<[i32; 4]>)>,
     /// The focused text field's id ([`Focused::element`]), from its runtime id each time the
     /// focus moves to another one.
     element: u32,
@@ -92,6 +93,7 @@ impl Watcher {
                 UIA_LocalizedControlTypePropertyId,
                 UIA_RuntimeIdPropertyId,
                 UIA_ProcessIdPropertyId,
+                UIA_BoundingRectanglePropertyId,
             ] {
                 cache.AddProperty(property)?;
             }
@@ -224,22 +226,23 @@ impl Watcher {
             }
             let field = focused.and_then(|(element, described)| {
                 let field = text_input::classify(&described)?;
-                Some((element, field))
+                let bounds = bounding_rect(&element);
+                Some((element, field, bounds))
             });
             let read = field
                 .as_ref()
-                .filter(|(_, field)| self.max_text > 0 && !field.sensitive)
-                .map(|(element, _)| element.clone());
+                .filter(|(_, field, _)| self.max_text > 0 && !field.sensitive)
+                .map(|(element, _, _)| element.clone());
             self.follow(read);
             // Focus events also come for the element that has it; only another one counts.
             let same = match (&self.field, &field) {
-                (Some((before, _)), Some((element, _))) => self
+                (Some((before, _, _)), Some((element, _, _))) => self
                     .automation
                     .CompareElements(before, element)
                     .is_ok_and(|same| same.as_bool()),
                 _ => false,
             };
-            if let Some((element, _)) = &field
+            if let Some((element, _, _)) = &field
                 && !same
             {
                 self.element = match runtime_id(element) {
@@ -270,13 +273,15 @@ impl Watcher {
     unsafe fn report(&self, report: &dyn Fn(Option<Focused>)) {
         // SAFETY: on the watcher's thread, with COM initialized.
         unsafe {
-            report(self.field.as_ref().map(|(element, field)| {
+            report(self.field.as_ref().map(|(element, field, bounds)| {
                 Focused {
                     field: *field,
                     element: self.element,
                     surrounding: (self.max_text > 0 && !field.sensitive)
                         .then(|| read_text(element, self.max_text))
                         .flatten(),
+                    bounds: *bounds,
+                    rect: None,
                 }
             }));
         }

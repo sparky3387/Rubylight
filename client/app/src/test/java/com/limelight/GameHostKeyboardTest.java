@@ -230,6 +230,25 @@ public class GameHostKeyboardTest {
         }
     }
 
+    @Test
+    @Config(sdk = 36)
+    public void hostFieldRectPansToFocusedFieldEvenWhenTapWasElsewhereAndRePansOnUpdate() {
+        Game game = game();
+        StreamView stream = stream(game);
+        // Tap near the top (y = 200) to open a bottom text field (bottom ~ 0.85 * 65535 = 55705).
+        tap(game, stream, 200);
+        raiseWithRect(game, HostTextField.KIND_RAISE, 11, 5000, 50000, 40000, 55705);
+        insets(game, true, 1000);
+        float margin = HostKeyboard.MARGIN_DP * game.getResources().getDisplayMetrics().density;
+        float expectedBottom = (55705 / 65535f) * 2400f;
+        assertEquals(1400 - margin - expectedBottom, stream.getTranslationY(), 1.0f);
+
+        // Moving to another field while IME stays open updates the pan immediately.
+        raiseWithRect(game, HostTextField.KIND_UPDATE, 12, 5000, 38000, 40000, 45874);
+        float nextBottom = (45874 / 65535f) * 2400f;
+        assertEquals(1400 - margin - nextBottom, stream.getTranslationY(), 1.0f);
+    }
+
     private static Game game() {
         Game game = GameKeyboardOverlayTest.game(new GameKeyboardOverlayTest.RecordingConnection());
         ReflectionHelpers.setField(game, "prefConfig", new PreferenceConfiguration());
@@ -270,6 +289,15 @@ public class GameHostKeyboardTest {
         ReflectionHelpers.callInstanceMethod(game.keyboardInput, "onHostTextField",
                 ClassParameter.from(int.class, kind), ClassParameter.from(int.class, HostTextField.TYPE_TEXT),
                 ClassParameter.from(int.class, 0), ClassParameter.from(int.class, element));
+    }
+
+    private static void raiseWithRect(Game game, int kind, int element,
+                                      int left, int top, int right, int bottom) {
+        ReflectionHelpers.callInstanceMethod(game.keyboardInput, "onHostTextField",
+                ClassParameter.from(int.class, kind), ClassParameter.from(int.class, HostTextField.TYPE_TEXT),
+                ClassParameter.from(int.class, 0), ClassParameter.from(int.class, element),
+                ClassParameter.from(int.class, left), ClassParameter.from(int.class, top),
+                ClassParameter.from(int.class, right), ClassParameter.from(int.class, bottom));
     }
 
     /** The legacy probe's window is visible down to {@code visibleBottom} of the 2400 px stream window. */

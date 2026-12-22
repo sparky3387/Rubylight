@@ -106,6 +106,19 @@ impl FocusWatch {
         report: impl Fn(Option<Focused>) + Send + 'static,
         failed: impl Fn(anyhow::Error) + Send + 'static,
     ) -> Result<Self> {
+        Self::start_with_prepare(max_text, |_| {}, report, failed)
+    }
+
+    /// Like [`Self::start`], running `prepare` on the watcher thread outside the control lock
+    /// before delivering each focus snapshot to `report` under the control lock. Slow host
+    /// lookups (such as display bounds enumeration) stay out of `prepare`'s lock-free phase so
+    /// [`Self::set`] and [`Drop`] never wait on them.
+    pub fn start_with_prepare(
+        max_text: usize,
+        prepare: impl Fn(&mut Option<Focused>) + Send + 'static,
+        report: impl Fn(Option<Focused>) + Send + 'static,
+        failed: impl Fn(anyhow::Error) + Send + 'static,
+    ) -> Result<Self> {
         let control = Arc::new(Control::default());
         control.state().watch = Watch::On { max_text };
         let shared = control.clone();
@@ -115,7 +128,7 @@ impl FocusWatch {
                 let _ended = Ended(&shared);
                 if let Err(error) = wait_for_lingering(&shared).and_then(|()| {
                     // SAFETY: on this new thread, which owns the watcher's COM apartment.
-                    unsafe { run(&report, &failed, &shared) }
+                    unsafe { run(&prepare, &report, &failed, &shared) }
                 }) {
                     failed(error);
                 }
@@ -210,7 +223,49 @@ fn post(thread: u32, message: u32) {
     }
 }
 
+#[derive(Default)]
+struct Wakes {
+    focus: bool,
+    text: bool,
+    set: bool,
+}
+
+/// Wait for one message and coalesce the queued wakes. None ends the watch.
+fn next_wakes(control: &Control) -> Option<Wakes> {
+    // UI Automation can run a nested message loop that consumes the quit.
+    // Check the stop flag before blocking again. Release the lock first.
+    if control.state().stop {
+        return None;
+    }
+    // SAFETY: Both queue calls write a live local. Dispatch only messages
+    // retrieved from this thread's queue, which includes COM's own window.
+    unsafe {
+        let mut message = MSG::default();
+        if GetMessageW(&mut message, None, 0, 0).0 <= 0 {
+            return None;
+        }
+        let mut wakes = Wakes::default();
+        loop {
+            match message.message {
+                // A quit reissued by PostQuitMessage bypasses the wake
+                // filter. PM_REMOVE already took it out of the queue.
+                WM_QUIT => return None,
+                WAKE_FOCUS => wakes.focus = true,
+                WAKE_TEXT => wakes.text = true,
+                WAKE_SET => wakes.set = true,
+                _ => {
+                    DispatchMessageW(&message);
+                }
+            }
+            if !PeekMessageW(&mut message, None, WAKE_FOCUS, WAKE_SET, PM_REMOVE).as_bool() {
+                return Some(wakes);
+            }
+        }
+    }
+}
+
 unsafe fn run(
+    prepare: &dyn Fn(&mut Option<Focused>),
     report: &dyn Fn(Option<Focused>),
     failed: &dyn Fn(anyhow::Error),
     control: &Control,
@@ -232,10 +287,17 @@ unsafe fn run(
         CoInitializeEx(None, COINIT_APARTMENTTHREADED)
             .ok()
             .context("COM did not start for the focus watcher")?;
-        // Checked under the lock Drop and set take: once they return, a watcher that was
-        // stopped or paused while it read the focus reports nothing, so it never reports
-        // after the one that replaced it or after the client turned it off.
-        let report = |focused: Option<Focused>| {
+        // `prepare` runs outside `control.state()` so slow lookups never block control-thread
+        // `set()` or `Drop`. The lock is still taken around `report` so a stopped or paused
+        // watcher never reports after `set(Watch::Off)` or `Drop` returns.
+        let report = |mut focused: Option<Focused>| {
+            {
+                let state = control.state();
+                if state.stop || state.watch == Watch::Off {
+                    return;
+                }
+            }
+            prepare(&mut focused);
             let state = control.state();
             if !state.stop && state.watch != Watch::Off {
                 report(focused);
@@ -247,31 +309,15 @@ unsafe fn run(
             if let Err(error) = watcher.apply(watch, report) {
                 failed(error);
             }
-            while GetMessageW(&mut message, None, 0, 0).0 > 0 {
-                let (mut focus, mut text, mut set) = (false, false, false);
-                loop {
-                    match message.message {
-                        WAKE_FOCUS => focus = true,
-                        WAKE_TEXT => text = true,
-                        WAKE_SET => set = true,
-                        // COM's own window in this apartment.
-                        _ => {
-                            DispatchMessageW(&message);
-                        }
-                    }
-                    if !PeekMessageW(&mut message, None, WAKE_FOCUS, WAKE_SET, PM_REMOVE).as_bool()
-                    {
-                        break;
-                    }
-                }
-                if set {
+            while let Some(wakes) = next_wakes(control) {
+                if wakes.set {
                     let watch = control.state().watch;
                     if let Err(error) = watcher.apply(watch, report) {
                         failed(error);
                     }
-                } else if focus && watcher.registered {
+                } else if wakes.focus && watcher.registered {
                     watcher.focus_moved(report);
-                } else if text {
+                } else if wakes.text {
                     watcher.text_changed(report);
                 }
             }

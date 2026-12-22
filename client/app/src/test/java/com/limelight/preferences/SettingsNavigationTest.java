@@ -30,6 +30,7 @@ public class SettingsNavigationTest {
         ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup().visible();
         try {
             StreamSettings screen = controller.get();
+            screen.showSection(null);
             settle(screen);
             android.view.View root = screen.findViewById(android.R.id.content);
             root.measure(android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
@@ -72,6 +73,7 @@ public class SettingsNavigationTest {
         ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup().visible();
         try {
             StreamSettings screen = controller.get();
+            screen.showSection(null);
             settle(screen);
             android.view.View root = screen.findViewById(android.R.id.content);
             root.measure(android.view.View.MeasureSpec.makeMeasureSpec(1080, android.view.View.MeasureSpec.EXACTLY),
@@ -131,15 +133,16 @@ public class SettingsNavigationTest {
     }
 
     @Test
-    public void anUnknownSectionWithAnUnknownSettingOpensTheList() {
+    public void anUnknownSectionWithAnUnknownSettingOpensEssentials() {
         android.content.Intent intent = new android.content.Intent(
                 (android.content.Context) org.robolectric.RuntimeEnvironment.getApplication(), StreamSettings.class)
                 .putExtra(StreamSettings.EXTRA_SECTION, "nope").putExtra(StreamSettings.EXTRA_FOCUS_KEY, "no_such_setting");
         ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class, intent).setup().visible();
         try {
             settle(controller.get());
-            assertTrue(controller.get().getFragmentManager().findFragmentById(R.id.stream_settings)
-                    instanceof StreamSettings.RootFragment);
+            assertEquals("essentials", controller.get().section);
+            assertNotNull(((StreamSettings.SettingsFragment) SettingsStructureTest.shown(controller.get()))
+                    .getPreferenceScreen().findPreference("list_resolution"));
         } finally { controller.pause().stop().destroy(); }
     }
 
@@ -224,6 +227,50 @@ public class SettingsNavigationTest {
             assertSame(restored, screen.getFragmentManager().findFragmentById(R.id.stream_settings));
             assertNotNull(firstResult(((StreamSettings.SettingsFragment) restored).getPreferenceScreen()));
         } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    public void switchingSectionsReusesSettingsFragmentAndCachesDecoderProbe() throws Exception {
+        java.util.concurrent.atomic.AtomicInteger probes = new java.util.concurrent.atomic.AtomicInteger();
+        StreamSettings.SettingsFragment.DecoderWidthProbe previous = StreamSettings.SettingsFragment.decoderWidthProbe;
+        StreamSettings.SettingsFragment.decoderWidthProbe = context -> {
+            probes.incrementAndGet();
+            return 3840;
+        };
+        ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup().visible();
+        try {
+            StreamSettings screen = controller.get();
+            settle(screen);
+            StreamSettings.SettingsFragment initial = (StreamSettings.SettingsFragment)
+                    screen.getFragmentManager().findFragmentById(R.id.stream_settings);
+            assertNotNull(initial);
+            if (initial.decoderProbe != null) {
+                initial.decoderProbe.join(5000);
+            }
+            settle(screen);
+
+            for (String section : new String[] {"video", "display", "controller", "input", "simple"}) {
+                screen.showSection(section);
+                settle(screen);
+                StreamSettings.SettingsFragment current = (StreamSettings.SettingsFragment)
+                        screen.getFragmentManager().findFragmentById(R.id.stream_settings);
+                assertSame("section switch to " + section + " must reuse SettingsFragment in-place", initial, current);
+                assertEquals(section, current.getArguments().getString(StreamSettingsFragment.ARG_SECTION));
+                android.widget.ListView list = current.getView().findViewById(android.R.id.list);
+                if ("controller".equals(section)) {
+                    assertEquals(1, list.getHeaderViewsCount());
+                    assertNotNull(current.visibleStudio());
+                } else {
+                    assertEquals(0, list.getHeaderViewsCount());
+                    assertNull(current.visibleStudio());
+                }
+            }
+            assertEquals("decoder probe must run only once across section switches", 1, probes.get());
+        } finally {
+            StreamSettings.SettingsFragment.decoderWidthProbe = previous;
             controller.pause().stop().destroy();
         }
     }

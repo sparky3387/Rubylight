@@ -24,14 +24,62 @@ impl RemoveTemp {
     fn disarm(&mut self) {
         self.0 = None;
     }
+
+    async fn remove(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(path)).await;
+        }
+    }
 }
 
 impl Drop for RemoveTemp {
     fn drop(&mut self) {
         if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn_blocking(move || {
+                    let _ = std::fs::remove_file(path);
+                });
+            } else {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
+}
+
+async fn stream_body_to_file(
+    file: &mut tokio::fs::File,
+    body: &mut Body,
+) -> Result<u64, (StatusCode, String)> {
+    let mut total = 0u64;
+    while let Some(frame) =
+        std::future::poll_fn(|cx| std::pin::Pin::new(&mut *body).poll_frame(cx)).await
+    {
+        let frame = frame.map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                format!("backup upload failed: {e}"),
+            )
+        })?;
+        if let Ok(chunk) = frame.into_data() {
+            total = total.saturating_add(chunk.len() as u64);
+            if total > MAX_ARCHIVE {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "the archive is too large".into(),
+                ));
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        }
+    }
+    file.flush()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    file.sync_all()
+        .await
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    Ok(total)
 }
 
 /// Streams `POST /api/backup/inspect` straight to a temp file under `backups/` while enforcing
@@ -49,44 +97,25 @@ pub(super) async fn inspect(State(h): State<Shared>, mut body: Body) -> Response
     };
     let temp_path = folder.join(format!(".inspect-{}.tmp", uuid::Uuid::new_v4()));
     let mut guard = RemoveTemp(Some(temp_path.clone()));
-    let mut total = 0u64;
-    {
-        let mut file = match tokio::fs::File::create(&temp_path).await {
-            Ok(file) => file,
-            Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-        };
-        while let Some(frame) =
-            std::future::poll_fn(|cx| std::pin::Pin::new(&mut body).poll_frame(cx)).await
-        {
-            let frame = match frame {
-                Ok(frame) => frame,
-                Err(e) => {
-                    return error(
-                        StatusCode::BAD_REQUEST,
-                        &format!("backup upload failed: {e}"),
-                    );
-                }
-            };
-            if let Ok(chunk) = frame.into_data() {
-                total = total.saturating_add(chunk.len() as u64);
-                if total > MAX_ARCHIVE {
-                    return error(StatusCode::PAYLOAD_TOO_LARGE, "the archive is too large");
-                }
-                if let Err(e) = file.write_all(&chunk).await {
-                    return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-                }
-            }
-        }
-        if let Err(e) = file.flush().await {
+    let mut file = match tokio::fs::File::create(&temp_path).await {
+        Ok(file) => file,
+        Err(e) => {
+            guard.remove().await;
             return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
         }
-        if let Err(e) = file.sync_all().await {
-            return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    };
+    let written = stream_body_to_file(&mut file, &mut body).await;
+    // Close the OS handle synchronously before `rename` / `remove_file` on Windows.
+    drop(file.into_std().await);
+    let total = match written {
+        Ok(total) => total,
+        Err((status, message)) => {
+            guard.remove().await;
+            return error(status, &message);
         }
-        // Close the OS handle synchronously before `rename` / `remove_file` on Windows.
-        let _ = file.into_std().await;
-    }
+    };
     if total == 0 {
+        guard.remove().await;
         return error(
             StatusCode::BAD_REQUEST,
             "send the backup archive as the body",
@@ -100,8 +129,14 @@ pub(super) async fn inspect(State(h): State<Shared>, mut body: Body) -> Response
             guard.disarm();
             Json(answer).into_response()
         }
-        Ok(Err(e)) => error(StatusCode::BAD_REQUEST, &format!("{e:#}")),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+        Ok(Err(e)) => {
+            guard.remove().await;
+            error(StatusCode::BAD_REQUEST, &format!("{e:#}"))
+        }
+        Err(e) => {
+            guard.remove().await;
+            error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string())
+        }
     }
 }
 

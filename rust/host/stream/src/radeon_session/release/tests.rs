@@ -342,3 +342,18 @@ fn a_takeover_of_a_value_that_could_not_be_put_back_asks_for_a_relaunch() {
     assert!(warning.contains("relaunch the game"), "{warning}");
     assert_eq!(host.profile.vsync(), OFF);
 }
+
+#[test]
+fn sync_prunes_stale_vsync_holders_even_when_written_is_empty() {
+    const CUSTOM: u32 = 0x3261_0244;
+    let profile = Profile::default();
+    profile.clone().set(VSYNCMODE, CUSTOM).unwrap();
+    let host = Host::new(profile);
+    // Custom VSync value leaves `written` empty while registering `a` in `vsync_holders`.
+    host.launch("a", true).unwrap();
+    assert!(locked(&host.radeon.written).is_empty());
+    assert!(locked(&host.radeon.vsync_holders).contains("a"));
+    // Once `a` leaves, `sync` must prune `vsync_holders` even though `written` is empty.
+    host.settle(&[]);
+    assert!(locked(&host.radeon.vsync_holders).is_empty());
+}

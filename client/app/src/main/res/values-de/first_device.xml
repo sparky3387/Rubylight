@@ -55,7 +55,6 @@
     <string name="connection_test_failed">Tempo nicht gemessen: Der Test ist fehlgeschlagen</string>
     <string name="pair_connection_fix">Starte die Streaming-App des PCs im selben Netz.\nPrüfe die Firewall und versuch es erneut.</string>
     <string name="pair_try_again">Erneut versuchen</string>
-    <string name="discovery_add">PC manuell hinzufügen</string>
     <string name="discovery_help">Hilfe beim Koppeln</string>
     <string name="wol_help_title">Wake-on-LAN einrichten</string>
     <string name="wol_help_text">Weckt einen schlafenden PC von diesem Gerät aus. Der PC braucht aktiviertes Wake-on-LAN und eine Netzwerkverbindung per Kabel, und dieses Gerät muss sich einmal mit ihm verbunden haben, während er wach war.</string>

@@ -242,7 +242,10 @@ fn add_pc_reads_addresses_and_pairing_links() {
         Ok(Entry::Address("192.168.1.20".into(), Some(48123)))
     );
     assert_eq!(parse_entry("[::1]"), Ok(Entry::Address("::1".into(), None)));
-    assert_eq!(parse_entry("pc:port"), Err(ADDRESS_INVALID));
+    for bad_port in ["pc:port", "pc:0", "[::1]:65536"] {
+        assert_eq!(parse_entry(bad_port), Err(PORT_INVALID));
+    }
+    assert_eq!(parse_entry("not a host"), Err(ADDRESS_INVALID));
     let invitation = PairingUri {
         host: "192.168.4.2".into(),
         port: 48123,
@@ -1053,6 +1056,7 @@ fn away_wake_keys_follow_native_offerings_unpair_and_remove() {
             bundle.clone(),
         ))),
         update: None,
+        workstation_status: None,
     };
     send(
         &mut hosts,
@@ -1113,7 +1117,21 @@ fn away_wake_keys_follow_native_offerings_unpair_and_remove() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     assert!(saw_cancel.load(std::sync::atomic::Ordering::Acquire));
-    let (events, _) = hosts.drain(&egui::Context::default());
+    let mut events = Vec::new();
+    while std::time::Instant::now() < wait_deadline {
+        let (batch, _) = hosts.drain(&egui::Context::default());
+        events.extend(batch);
+        if matches!(
+            events.last(),
+            Some(Event::WakeRelayDone {
+                outcome: crate::hosts::wake_relay::Outcome::Cancelled,
+                ..
+            })
+        ) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
     assert!(matches!(
         events.last(),
         Some(Event::WakeRelayDone {
@@ -1131,6 +1149,7 @@ fn away_wake_keys_follow_native_offerings_unpair_and_remove() {
         wake: None,
         wake_relay: Some(crate::hosts::wake_relay::WakeRelaySync::NotOffered),
         update: None,
+        workstation_status: None,
     };
     send(
         &mut hosts,
@@ -1152,6 +1171,7 @@ fn away_wake_keys_follow_native_offerings_unpair_and_remove() {
         wake: None,
         wake_relay: Some(crate::hosts::wake_relay::WakeRelaySync::Offered(None)),
         update: None,
+        workstation_status: None,
     };
     send(
         &mut hosts,
@@ -1167,6 +1187,10 @@ fn away_wake_keys_follow_native_offerings_unpair_and_remove() {
         Some(crate::hosts::wake_relay::KeptEntry::NoRelay)
     );
     assert!(matches!(hosts.start_wake(id, 2), WakeStart::NoRelay { .. }));
+    // Subnet detection can miss the home LAN, for example on a routed Wi-Fi network.
+    hosts.get_mut(id).unwrap().record.mac = Some("02:00:00:00:00:01".into());
+    assert!(matches!(hosts.start_wake(id, 3), WakeStart::Lan));
+    assert!(hosts.no_relay_hint(id).is_some());
     hosts.remove(id);
     assert_eq!(hosts.wake_relay_keys.get("uid-1"), None);
 

@@ -34,4 +34,7 @@
     <string name="home_view_order_ascending">Rosnąco</string>
     <string name="home_view_order_descending">Malejąco</string>
     <string name="home_view_sort_host_order">Kolejność hosta</string>
+    <string name="home_games">Gry</string>
+    <string name="home_work">Praca</string>
+    <string name="home_workspaces">Obszary robocze</string>
 </resources>

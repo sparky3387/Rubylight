@@ -26,7 +26,7 @@ use std::{
     ptr,
     sync::{
         Arc, Condvar, Mutex, PoisonError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -38,6 +38,13 @@ use windows::Win32::{
 /// Pause between non-blocking `nvEncLockBitstream` retries if the driver reports
 /// `LOCK_BUSY` or `NEED_MORE_INPUT` right after signaling the completion event.
 const LOCK_BUSY_PAUSE: Duration = Duration::from_micros(200);
+
+// Written under the done lock. The session is the only consumer and can skip
+// the lock while waiting for the worker. An exited worker can still have
+// queued frames followed by the error that stopped it.
+const WAITING: u8 = 0;
+const AVAILABLE: u8 = 1;
+const EXITED: u8 = 2;
 
 /// One submitted async picture handed to the `nvenc-output` worker thread.
 pub(super) struct OutputJob {
@@ -57,20 +64,20 @@ pub(super) struct ExtractedBitstream {
     pub(super) idr: bool,
     pub(super) size: usize,
     pub(super) bytes: Vec<u8>,
+    /// When the completion event signaled: the hardware was done.
+    pub(super) ready_at: Instant,
 }
 
 struct Shared {
     jobs: Mutex<VecDeque<OutputJob>>,
     job_available: Condvar,
     done: Mutex<VecDeque<Result<ExtractedBitstream>>>,
-    /// Manual-reset event set while `done` is non-empty or after `exited` is set.
+    /// Manual-reset event set while `done` is non-empty or after the worker exits.
     ready: crate::timing::Signal,
     /// Manual-reset event set by [`OutputThread::stop`] so in-flight waits abort promptly.
     stop_event: crate::timing::Signal,
     stop: AtomicBool,
-    /// Set once `worker_loop` terminates (fatal error, stop, or unwind) so `drain()`
-    /// never stalls waiting on a worker that will not produce more outputs.
-    exited: AtomicBool,
+    output_state: AtomicU8,
 }
 
 /// Raw NVENC session pointer and function pointers passed to the output worker.
@@ -110,7 +117,7 @@ impl OutputThread {
             ready: crate::timing::Signal::new()?,
             stop_event: crate::timing::Signal::new()?,
             stop: AtomicBool::new(false),
-            exited: AtomicBool::new(false),
+            output_state: AtomicU8::new(WAITING),
         });
         let worker_shared = shared.clone();
         let session = WorkerSession {
@@ -149,22 +156,31 @@ impl OutputThread {
 
     /// Whether the worker loop has exited (fatal error, stop, or unwind).
     pub(super) fn has_exited(&self) -> bool {
-        self.shared.exited.load(Ordering::SeqCst)
+        self.shared.output_state.load(Ordering::Acquire) == EXITED
     }
 
     /// Pop the next extracted bitstream without blocking, clearing `ready`
     /// atomically when the queue empties unless the worker has already exited.
-    pub(super) fn try_pop(&self) -> Option<Result<ExtractedBitstream>> {
+    pub(super) fn try_pop(&self) -> Result<Option<ExtractedBitstream>> {
+        if self.shared.output_state.load(Ordering::Acquire) == WAITING {
+            return Ok(None);
+        }
         let mut done = self
             .shared
             .done
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let item = done.pop_front();
-        if done.is_empty() && !self.shared.exited.load(Ordering::SeqCst) {
-            let _ = self.shared.ready.reset();
+        // Check for exit only after consuming all queued results. An
+        // unlocked exit check after an empty poll can hide a driver error
+        // published between the poll and the check.
+        if done.is_empty() {
+            bail!("NVENC output thread exited with pending frames");
         }
-        item
+        if done.len() == 1 && !self.has_exited() {
+            self.shared.ready.reset()?;
+            self.shared.output_state.store(WAITING, Ordering::Release);
+        }
+        done.pop_front().transpose()
     }
 
     /// Signal the worker to stop and join it so no driver call can run after
@@ -198,7 +214,7 @@ struct ExitGuard<'a>(&'a Shared);
 impl Drop for ExitGuard<'_> {
     fn drop(&mut self) {
         let _done = self.0.done.lock().unwrap_or_else(PoisonError::into_inner);
-        self.0.exited.store(true, Ordering::SeqCst);
+        self.0.output_state.store(EXITED, Ordering::Release);
         let _ = self.0.ready.set();
     }
 }
@@ -230,10 +246,10 @@ fn worker_loop(shared: &Shared, session: &WorkerSession) {
             let mut done = shared.done.lock().unwrap_or_else(PoisonError::into_inner);
             let was_empty = done.is_empty();
             done.push_back(result);
-            if fatal {
-                shared.exited.store(true, Ordering::SeqCst);
-            }
             if was_empty || fatal {
+                shared
+                    .output_state
+                    .store(if fatal { EXITED } else { AVAILABLE }, Ordering::Release);
                 let _ = shared.ready.set();
             }
         }
@@ -268,6 +284,7 @@ fn process_job(
     if wait.0 != WAIT_OBJECT_0.0 + 1 {
         bail!("NVENC completion event failed");
     }
+    let ready_at = Instant::now();
 
     let raw = session.raw as *mut c_void;
     let output = job.output as NV_ENC_OUTPUT_PTR;
@@ -297,7 +314,14 @@ fn process_job(
             std::thread::sleep(LOCK_BUSY_PAUSE);
             continue;
         }
-        check_raw(status, "lock completed output", &session.functions, raw)?;
+        // Never call `nvEncGetLastErrorString(raw)` off the session thread:
+        // vendor header contract has no cross-thread lifetime guarantee.
+        check_raw(
+            status,
+            "lock completed output",
+            &session.functions,
+            ptr::null_mut(),
+        )?;
         let size = lock.bitstreamSizeInBytes as usize;
         let extracted = (|| -> Result<ExtractedBitstream> {
             if lock.outputTimeStamp != job.frame
@@ -319,11 +343,17 @@ fn process_job(
                 idr,
                 size,
                 bytes,
+                ready_at,
             })
         })();
         // SAFETY: `output` was locked by the successful `nvEncLockBitstream` above.
         let unlock_status = unsafe { unlock_fn(raw, output) };
-        check_raw(unlock_status, "unlock output", &session.functions, raw)?;
+        check_raw(
+            unlock_status,
+            "unlock output",
+            &session.functions,
+            ptr::null_mut(),
+        )?;
         if unlock_status != SUCCESS {
             bail!("NVENC unlock failed ({unlock_status})");
         }

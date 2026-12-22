@@ -132,6 +132,7 @@ impl StructLayout {
                         sem: (*frame).sem,
                         sem_value: (*frame).sem_value,
                         queue_family: (*frame).queue_family,
+                        #[cfg(test)]
                         internal: (*frame).internal,
                     }
                 }
@@ -145,6 +146,7 @@ impl StructLayout {
                         sem: (*frame).sem,
                         sem_value: (*frame).sem_value,
                         queue_family: (*frame).queue_family,
+                        #[cfg(test)]
                         internal: (*frame).internal,
                     }
                 }
@@ -259,6 +261,7 @@ pub(super) struct VkFrame60 {
     pub(super) layout: [vk::ImageLayout; 8],
     pub(super) sem: [vk::Semaphore; 8],
     pub(super) sem_value: [u64; 8],
+    #[allow(dead_code, reason = "C ABI field of libavutil's AVVkFrame; unused by our pure-Rust FrameLock")]
     pub(super) internal: *mut c_void,
     pub(super) offset: [isize; 8],
     pub(super) queue_family: [u32; 8],
@@ -279,8 +282,11 @@ pub(super) struct VkFrame61 {
     pub(super) sem_value: [u64; 8],
     pub(super) offset: [isize; 8],
     pub(super) queue_family: [u32; 8],
+    #[allow(dead_code, reason = "C ABI field of libavutil 61's AVVkFrame; preserves exact 536-byte size")]
     pub(super) internal: *mut c_void,
 }
+
+const _: () = assert!(std::mem::size_of::<VkFrame61>() == 536);
 
 /// An `AVVkFrame`'s access flags, 32 bits wide until libavutil 61.
 pub(super) enum Access<'a> {
@@ -329,12 +335,13 @@ pub(super) struct FrameNow {
     pub(super) sem: [vk::Semaphore; 8],
     pub(super) sem_value: [u64; 8],
     pub(super) queue_family: [u32; 8],
+    #[cfg(test)]
     pub(super) internal: *mut c_void,
 }
 
 /// FFmpeg's `AVDRMFrameDescriptor` (libavutil/hwcontext_drm.h): a DRM PRIME frame's `data[0]`.
 /// Only the layer formats are read; the rest is there for the layout.
-#[allow(dead_code)]
+#[allow(dead_code, reason = "FFmpeg AVDRMFrameDescriptor C ABI layout")]
 #[repr(C)]
 pub(super) struct DrmFrameDescriptor {
     pub(super) nb_objects: c_int,
@@ -343,7 +350,7 @@ pub(super) struct DrmFrameDescriptor {
     pub(super) layers: [DrmLayer; 4],
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "FFmpeg AVDRMObjectDescriptor C ABI layout")]
 #[repr(C)]
 pub(super) struct DrmObject {
     pub(super) fd: c_int,
@@ -351,7 +358,7 @@ pub(super) struct DrmObject {
     pub(super) format_modifier: u64,
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "FFmpeg AVDRMLayerDescriptor C ABI layout")]
 #[repr(C)]
 pub(super) struct DrmLayer {
     pub(super) format: u32,
@@ -359,7 +366,7 @@ pub(super) struct DrmLayer {
     pub(super) planes: [DrmPlane; 4],
 }
 
-#[allow(dead_code)]
+#[allow(dead_code, reason = "FFmpeg AVDRMPlaneDescriptor C ABI layout")]
 #[repr(C)]
 pub(super) struct DrmPlane {
     pub(super) object_index: c_int,

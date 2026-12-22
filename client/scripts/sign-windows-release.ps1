@@ -5,8 +5,8 @@
 #   .\scripts\sign-windows-release.ps1 -Tag v5.10.0
 #
 # Run it once the release workflow has finished and the draft holds both Windows zips and
-# installers, before the release checks (defender-scan.ps1, the smoke and the stream). For x86_64
-# and arm64 it signs nightjar.exe inside the zip, rebuilds the installer from that zip with
+# installers, before the release checks (the smoke and the stream). For x86_64
+# and arm64 it signs nightjar.exe and unsigned runtime DLLs inside the zip, rebuilds the installer from that zip with
 # packaging/windows/build-installer.ps1 -SignCommand (ISCC signs the installer and its uninstaller),
 # then uploads the four files and SHA256SUMS-<version>.txt with their new hashes and corrects the
 # release text's signing sentence. The release stays a draft. The rebuilt installer skips
@@ -30,6 +30,7 @@ param(
     [switch]$NoUpload
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'windows-release-payload.ps1')
 $Version = $Tag -replace '^v', ''
 $sumsName = "SHA256SUMS-$Version.txt"
 $client = Split-Path $PSScriptRoot
@@ -50,12 +51,6 @@ function Get-SigningCertificate {
     } | Sort-Object NotAfter -Descending | Select-Object -First 1
     if (!$certificate) { throw "No valid certificate '$Subject' with a key in CurrentUser\My: connect SimplySign Desktop (tray icon, Connect to SimplySign) and run again" }
     $certificate
-}
-function Assert-Signed([string]$Path) {
-    $signature = Get-AuthenticodeSignature -LiteralPath $Path
-    if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Thumbprint -ne $certificate.Thumbprint -or !$signature.TimeStamperCertificate) {
-        throw "$Path lacks a valid timestamped signature by $Subject ($($signature.Status))"
-    }
 }
 function Get-InnoSetup {
     if ($Iscc) { return $Iscc }
@@ -82,6 +77,9 @@ function Get-InnoSetup {
 
 $signtool = Get-Signtool
 $certificate = Get-SigningCertificate
+if ($env:CERTUM_THUMBPRINT -and $certificate.Thumbprint -ne $env:CERTUM_THUMBPRINT) {
+    throw 'Signing certificate differs from the SimplySign login'
+}
 Write-Host "Signing Nightjar $Tag as $($certificate.Subject) ($($certificate.Thumbprint))"
 if ($From) { $NoUpload = $true }
 $arches = 'x86_64', 'arm64'
@@ -114,23 +112,35 @@ if ($From) {
 # the command needs no quoted path.
 $env:PATH = "$(Split-Path $signtool);$env:PATH"
 $signCommand = "signtool.exe sign /sha1 $($certificate.Thumbprint) /fd sha256 /tr $TimestampUrl /td sha256 /d Nightjar /du https://github.com/$Repository `$f"
+# Validate both packages before using the key. Keep valid upstream DLL signatures intact.
+$unsignedByArch = @{}
+foreach ($arch in $arches) {
+    $stage = Join-Path $WorkDirectory "stage-$arch"
+    Expand-ReleasePayload (Join-Path $download "nightjar-desktop-$Version-windows-$arch.zip") $stage $arch
+    $unsignedByArch[$arch] = @(Get-UnsignedBinaries $stage $arch)
+}
 foreach ($arch in $arches) {
     $zipName = "nightjar-desktop-$Version-windows-$arch.zip"
     $stage = Join-Path $WorkDirectory "stage-$arch"
-    Expand-Archive -LiteralPath (Join-Path $download $zipName) -DestinationPath $stage
-    $exe = Join-Path $stage 'nightjar.exe'
-    if (!(Test-Path -LiteralPath $exe)) { throw "$zipName has no nightjar.exe at its top" }
-    if ((Get-AuthenticodeSignature -LiteralPath $exe).Status -ne 'NotSigned') { throw "nightjar.exe in $zipName is signed already" }
-    & $signtool sign /sha1 $certificate.Thumbprint /fd sha256 /tr $TimestampUrl /td sha256 /d Nightjar /du "https://github.com/$Repository" $exe | Out-Host
+    $targets = @(foreach ($name in $unsignedByArch[$arch]) { Join-Path $stage $name })
+    & $signtool sign /sha1 $certificate.Thumbprint /fd sha256 /tr $TimestampUrl /td sha256 /d Nightjar /du "https://github.com/$Repository" @targets | Out-Host
     if ($LASTEXITCODE -ne 0) { throw "signtool failed with exit code $LASTEXITCODE" }
-    Assert-Signed $exe
     # As package-windows.ps1 packs it: the files at the zip's top.
     $zip = Join-Path $out $zipName
     Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal
+    $verify = Join-Path $WorkDirectory "verify-$arch"
+    Expand-ReleasePayload $zip $verify $arch
+    foreach ($name in Get-ReleaseBinaries $arch) {
+        $path = Join-Path $verify $name
+        if ($name -in $unsignedByArch[$arch]) { Assert-Signed $path $certificate.Thumbprint }
+        elseif ((Get-FileHash -LiteralPath $path).Hash -ne (Get-FileHash -LiteralPath (Join-Path $stage $name)).Hash) {
+            throw "Upstream signed $name changed in $zipName"
+        }
+    }
     $smokeThis = $Smoke -and $arch -eq 'x86_64'
     & (Join-Path $client 'protocol\desktop\packaging\windows\build-installer.ps1') -Zip $zip -Out $out -Iscc $isccPath -SignCommand $signCommand -Smoke:$smokeThis | Out-Host
     $setup = Join-Path $out "nightjar-desktop-$Version-windows-$arch-setup.exe"
-    Assert-Signed $setup
+    Assert-Signed $setup $certificate.Thumbprint
 }
 
 if ($From) {
@@ -153,7 +163,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Uploading the signed files failed' }
 # The release workflow's text says no desktop, iOS/iPadOS or TV package is signed (release.yml).
 $unsigned = 'the desktop, iOS/iPadOS and TV packages (Windows installer and zip; '
 if ($release.body.Contains($unsigned)) {
-    $body = $release.body.Replace($unsigned, 'the Windows installers and nightjar.exe are signed by Ramazan Kara (Certum open-source code signing certificate); the other packages (')
+    $body = $release.body.Replace($unsigned, 'the Windows installers and nightjar.exe are signed by Ramazan Kara (Certum open-source code signing certificate), and the bundled Windows DLLs are also signed; the other packages (')
     $notes = Join-Path $WorkDirectory 'body.md'
     [IO.File]::WriteAllText($notes, $body)
     gh release edit $Tag -R $Repository --notes-file $notes

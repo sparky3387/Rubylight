@@ -1,48 +1,65 @@
-//! The background mode. Nucleus Co-op runs every background stream: there is
-//! no other mode and nothing to choose. The values earlier builds wrote to
-//! `background_mode` (`auto`, `child_session`, `virtual_display`) are retired
-//! settings ([`retired_background`], in `config::RETIRED_SETTINGS`): the host
-//! saves `nucleus` in their place and says so once. A value that is no mode
-//! at all is refused, never read as another mode.
+//! Select the host's background game provider before replacing any stream.
+//! Co-op entries always use their own helper. An unavailable provider never
+//! changes this choice or turns a background game into a desktop stream.
 use serde::Serialize;
 
-/// The setting earlier builds chose the background mode with.
-pub use butterpollo_config::config::BACKGROUND_MODE_KEY as KEY;
+pub use butterpollo_config::config::{
+    BACKGROUND_MODE_KEY as KEY, retired_background_mode as retired_background,
+};
 
-/// Whether `value` is a background mode an earlier build wrote (trimmed,
-/// any case).
-pub use butterpollo_config::config::retired_background_mode as retired_background;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
+    #[default]
+    Workstation,
+    // Retain the /api/coop wire name for existing clients. The setting
+    // uses a distinct value to distinguish it from past automatic writes.
     Nucleus,
+}
+
+pub const UNAVAILABLE: &str = "Workstation background games are unavailable in this build. Rubylight cannot verify separate game audio and controllers in an isolated Windows session. For supported games, select Co-op helper on the PC under All settings › Games › Play together › Background game mode and save.";
+pub const INVALID: &str = "Choose Workstation or Co-op helper under All settings › Games › Play together › Background game mode.";
+
+pub fn parse(text: &str) -> Result<Mode, String> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "" | "workstation" => Ok(Mode::Workstation),
+        "coop_helper" => Ok(Mode::Nucleus),
+        // Also cover a configuration read before migration.
+        other if retired_background(other) => Ok(Mode::Workstation),
+        other => Err(format!("{KEY} = {other} is not a mode. {INVALID}")),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Decision {
-    pub mode: Mode,
+    pub mode: Option<Mode>,
     pub label: &'static str,
     pub reason: &'static str,
 }
-impl Decision {
-    /// The only one.
-    pub fn nucleus() -> Self {
-        Self {
-            mode: Mode::Nucleus,
-            label: "Background streaming (co-op helper)",
-            reason: "The co-op helper is the background mode",
-        }
-    }
-}
 
-/// Check a `background_mode` value: only `nucleus` and none are modes.
-pub fn parse(text: &str) -> Result<(), String> {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "" | "nucleus" => Ok(()),
-        other => Err(format!(
-            "{KEY} = {other} is not a mode: the co-op helper is the only background mode (nucleus)"
-        )),
+impl Decision {
+    pub fn for_setting(value: &str, workstation_ready: bool) -> Self {
+        let mode = parse(value).ok();
+        let (label, reason) = match mode {
+            Some(Mode::Workstation) => (
+                "Workstation",
+                if workstation_ready {
+                    "Background games run in an isolated Windows session."
+                } else {
+                    UNAVAILABLE
+                },
+            ),
+            Some(Mode::Nucleus) => (
+                "Co-op helper",
+                "The PC owner selected the co-op helper for background games.",
+            ),
+            None => ("Invalid background game mode", INVALID),
+        };
+        Self {
+            mode,
+            label,
+            reason,
+        }
     }
 }
 
@@ -51,24 +68,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_nucleus_is_a_mode_and_earlier_values_are_retired() {
-        for text in ["", " nucleus ", "Nucleus"] {
-            assert_eq!(parse(text), Ok(()), "{text}");
-            assert!(!retired_background(text), "{text}");
+    fn only_an_explicit_helper_choice_can_use_it() {
+        for value in [
+            "",
+            " WorkStation ",
+            "auto",
+            " Child_Session ",
+            "virtual_display",
+            " NUCLEUS ",
+        ] {
+            assert_eq!(parse(value), Ok(Mode::Workstation));
+            let blocked = Decision::for_setting(value, false);
+            assert_eq!(blocked.mode, Some(Mode::Workstation));
+            assert_eq!(blocked.reason, UNAVAILABLE);
+            assert!(blocked.reason.contains("unavailable in this build"));
+            assert!(blocked.reason.contains("audio and controllers"));
+            assert!(blocked.reason.contains("select Co-op helper"));
+            assert!(blocked.reason.contains("Background game mode and save"));
+            assert_ne!(Decision::for_setting(value, true).reason, UNAVAILABLE);
         }
-        for text in ["auto", " Child_Session ", "virtual_display"] {
-            assert!(retired_background(text), "{text}");
+        for value in ["coop_helper", " COOP_HELPER "] {
+            assert_eq!(parse(value), Ok(Mode::Nucleus));
+            assert_eq!(
+                Decision::for_setting(value, false).mode,
+                Some(Mode::Nucleus)
+            );
         }
-        let error = parse("rdp").unwrap_err();
-        assert_eq!(
-            error,
-            "background_mode = rdp is not a mode: the co-op helper is the only background mode (nucleus)"
-        );
-        assert!(parse("child").is_err());
-        assert!(!retired_background("rdp"));
-        let d = Decision::nucleus();
-        assert_eq!(d.mode, Mode::Nucleus);
-        assert_eq!(d.label, "Background streaming (co-op helper)");
-        assert_eq!(d.reason, "The co-op helper is the background mode");
+        assert!(parse("rdp").is_err());
+        assert_eq!(Decision::for_setting("rdp", true).mode, None);
     }
 }

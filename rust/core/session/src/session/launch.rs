@@ -52,6 +52,9 @@ pub struct Launch<P = (), A = ()> {
     /// The platform host owns launch preparation. Keeping it on the launch
     /// gives expired, rejected and disconnected requests the same RAII teardown.
     pub preparation: Arc<std::sync::Mutex<Option<Box<dyn Preparation<P>>>>>,
+    /// The frame-limiter policy resolved for this session's display preparation, retained
+    /// across the preparation handoff so deferred sign-in updates compute per-session warnings.
+    pub limiter_policy: Arc<std::sync::Mutex<Option<butterpollo_media_policy::framegen::Policy>>>,
     pub vrr_requested: bool,
     pub host_audio: bool,
     pub requested_rate: u32,
@@ -102,6 +105,7 @@ impl<P, A> Clone for Launch<P, A> {
             rtsp_counter: self.rtsp_counter.clone(),
             rtsp_received: self.rtsp_received.clone(),
             preparation: self.preparation.clone(),
+            limiter_policy: self.limiter_policy.clone(),
             vrr_requested: self.vrr_requested,
             host_audio: self.host_audio,
             requested_rate: self.requested_rate,

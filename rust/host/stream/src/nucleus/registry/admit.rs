@@ -24,12 +24,11 @@ impl Registry {
         if game.kind() == Kind::Coop {
             return self.admit_game(request);
         }
-        log_background_mapping();
-        // A value earlier builds wrote is Nucleus Co-op too, until the next save replaces it.
         let setting = request.config.get(mode::KEY, "");
         let admitted = match mode::parse(setting) {
-            Err(reason) if !mode::retired_background(setting) => Err(Refusal::unavailable(reason)),
-            _ => self.admit_game(request),
+            Ok(mode::Mode::Nucleus) => self.admit_game(request),
+            Ok(mode::Mode::Workstation) => Err(Refusal::unavailable(mode::UNAVAILABLE)),
+            Err(reason) => Err(Refusal::unavailable(reason)),
         };
         admitted.map_err(|refusal| Refusal {
             message: format!(
@@ -295,17 +294,6 @@ impl Registry {
             }
         }
     }
-}
-
-/// The first background stream says once that `background_stream` and
-/// `background-stream` now run in Nucleus Co-op.
-fn log_background_mapping() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        tracing::info!(
-            "Co-op helper: background_stream (device) and background-stream (app) now run background streams in the co-op helper, which needs a handler for the game"
-        );
-    });
 }
 
 /// `message` as it reads after a colon: its neutral lead word lowercased, any

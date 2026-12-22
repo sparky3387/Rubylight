@@ -224,8 +224,17 @@ pub(super) fn scan_epic_v2_folders(
             errors.push(format!("{}: {error}", manifest.display()));
         }
         for game in found {
+            // The legacy `.item` id ends in the game's AppName and the v2 id in its
+            // artifactId, which need not agree: the same game read both ways is one
+            // game, told apart by its `namespace:item` ([`library::epic_cover_key`]).
+            let cover_key = library::epic_cover_key(&game.id);
             if games.iter().any(|existing| {
-                existing.source == Source::Epic && existing.id.eq_ignore_ascii_case(&game.id)
+                existing.source == Source::Epic
+                    && (existing.id.eq_ignore_ascii_case(&game.id)
+                        || cover_key.as_deref().is_some_and(|key| {
+                            library::epic_cover_key(&existing.id)
+                                .is_some_and(|existing_key| existing_key.eq_ignore_ascii_case(key))
+                        }))
             }) {
                 continue;
             }

@@ -340,19 +340,55 @@ def timing_lines(path, mark=(0, b'')):
 
 def collect(case, values, out):
     copied = []
-    target = out / 'collected'
+    seen_sources = set()
+    sources = []
+    out_resolved = out.resolve()
     for pattern in case.collect:
         for match in glob.glob(expand(pattern, values, case.id), recursive=True):
             source = pathlib.Path(match)
-            if out in source.parents:
+            source_resolved = source.resolve()
+            if out_resolved == source_resolved or out_resolved in source_resolved.parents:
                 continue
-            target.mkdir(exist_ok=True)
-            destination = target / source.name
-            if source.is_dir():
-                shutil.copytree(source, destination, dirs_exist_ok=True)
-            else:
-                shutil.copy2(source, destination)
-            copied.append(source)
+            if source_resolved in seen_sources:
+                continue
+            seen_sources.add(source_resolved)
+            sources.append(source)
+    if not sources:
+        return copied
+
+    common_parent = None
+    try:
+        common_parent = os.path.commonpath([os.path.abspath(s.parent) for s in sources])
+    except ValueError:
+        common_parent = None
+
+    target = out / 'collected'
+    target.mkdir(exist_ok=True)
+    used_destinations = set()
+    for source in sources:
+        if common_parent is not None:
+            rel = pathlib.Path(os.path.relpath(os.path.abspath(source), common_parent))
+            if str(rel) in ('', '.'):
+                rel = pathlib.Path(source.name or 'root')
+        else:
+            rel = pathlib.Path(source.parent.name, source.name) if source.parent.name else pathlib.Path(source.name)
+
+        destination = target / rel
+        if destination in used_destinations:
+            stem = destination.stem
+            suffix = destination.suffix
+            idx = 2
+            while destination in used_destinations:
+                destination = destination.with_name(f'{stem}-{idx}{suffix}')
+                idx += 1
+        used_destinations.add(destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+
+        if source.is_dir():
+            shutil.copytree(source, destination, dirs_exist_ok=True)
+        else:
+            shutil.copy2(source, destination)
+        copied.append(source)
     return copied
 
 

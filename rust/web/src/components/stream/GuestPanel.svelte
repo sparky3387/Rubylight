@@ -21,7 +21,7 @@
     type GuestReach,
     type GuestsStatus,
   } from '../../lib/api';
-  import { failed, notify } from '../../lib/feedback.svelte';
+  import { confirm, failed } from '../../lib/feedback.svelte';
   import { marked, poll } from '../../lib/format';
   import {
     CODECS,
@@ -224,12 +224,18 @@
     }
   }
 
+  let latestLoad = 0;
+
   async function load() {
+    const id = ++latestLoad;
     try {
-      status = await api.guests.status();
+      const next = await api.guests.status();
+      if (!alive || id !== latestLoad) return;
+      status = next;
       now = Date.now() / 1000;
       loadError = '';
     } catch (cause) {
+      if (!alive || id !== latestLoad) return;
       loadError = cause instanceof Error ? cause.message : String(cause);
     }
   }
@@ -309,7 +315,6 @@
   async function kick(guest: GuestEntry) {
     try {
       await api.guests.kick(guest.id);
-      notify(`${guest.name} left the stream.`, 'ok');
     } catch (cause) {
       failed(`Removing ${guest.name} failed`, cause);
     }
@@ -317,11 +322,20 @@
   }
 
   async function revoke(invite: GuestInvite) {
+    const watching = joinedWith(invite);
+    if (watching > 0) {
+      const ok = await confirm({
+        title: 'Revoke this link?',
+        message: `${watching} ${watching === 1 ? 'guest is' : 'guests are'} watching through this link right now. Revoking it disconnects ${watching === 1 ? 'them' : 'them all'} from the stream.`,
+        confirm: 'Revoke link',
+        danger: true,
+      });
+      if (!ok) return;
+    }
     try {
       await api.guests.revoke(invite.id);
-      notify('Link revoked.', 'ok');
     } catch (cause) {
-      failed('Revoking the link failed', cause);
+      failed('Revoking the link failed', cause, 'danger');
     }
     void load();
   }
@@ -332,9 +346,10 @@
     if (next) roomChoice = next;
     roomDialog = true;
     try {
-      monitors = await api.displays.devices();
+      const list = await api.displays.devices();
+      if (alive) monitors = list;
     } catch {
-      monitors = [];
+      if (alive) monitors = [];
     }
   }
 
@@ -352,10 +367,9 @@
         output: roomOutput || undefined,
       });
       roomDialog = false;
-      notify('This PC is open to browser guests.', 'ok');
       await load();
     } catch (cause) {
-      failed('Opening this PC to guests failed', cause);
+      failed('Opening this PC to guests failed', cause, 'danger');
     } finally {
       roomBusy = false;
     }
@@ -366,10 +380,9 @@
     roomBusy = true;
     try {
       await api.guests.stopRoom();
-      notify('Closed guest access for this PC.', 'ok');
       await load();
     } catch (cause) {
-      failed('Closing guest access failed', cause);
+      failed('Closing guest access failed', cause, 'danger');
     } finally {
       roomBusy = false;
     }

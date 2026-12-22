@@ -160,8 +160,46 @@ impl Store {
         let oldest = now_ms.saturating_sub(caps.age_ms);
         self.entries.retain(|entry| entry.ended_unix_ms >= oldest);
         self.entries.truncate(caps.entries.max(1));
-        while self.entries.len() > 1 && self.to_bytes().len() > caps.bytes {
-            self.entries.pop_back();
+        if self.entries.len() <= 1 {
+            return;
+        }
+        let slice = self.entries.make_contiguous();
+        if Self::pretty_len(self.version, slice) <= caps.bytes {
+            return;
+        }
+        let (mut lo, mut hi) = (1usize, slice.len());
+        while lo < hi {
+            let mid = lo + (hi - lo).div_ceil(2);
+            if Self::pretty_len(self.version, &slice[..mid]) <= caps.bytes {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        self.entries.truncate(lo);
+    }
+
+    fn pretty_len(version: u32, entries: &[Entry]) -> usize {
+        #[derive(Serialize)]
+        struct View<'a> {
+            version: u32,
+            entries: &'a [Entry],
+        }
+        struct ByteCounter(usize);
+        impl std::io::Write for ByteCounter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 += buf.len();
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut counter = ByteCounter(0);
+        if serde_json::to_writer_pretty(&mut counter, &View { version, entries }).is_ok() {
+            counter.0
+        } else {
+            0
         }
     }
 }
@@ -295,5 +333,35 @@ mod tests {
         assert_eq!(entry.loss_percent, None);
         assert_eq!(entry.p95_fps, 0.);
         assert_eq!(entry.requested_bitrate_kbps, 0);
+    }
+
+    #[test]
+    fn prune_with_byte_cap_matches_exact_pretty_json_length_on_large_deques() {
+        let mut store = Store::default();
+        for i in 0..500u64 {
+            store.entries.push_back(entry(&format!("sess-{i}"), 1_000));
+        }
+        // Make the deque non-contiguous by pushing to the front too.
+        store.entries.push_front(entry("newest", 1_000));
+        store.entries.pop_back();
+        assert_eq!(
+            Store::pretty_len(store.version, store.entries.make_contiguous()),
+            store.to_bytes().len()
+        );
+
+        let caps = Caps {
+            entries: 1000,
+            age_ms: MAX_AGE_MS,
+            bytes: 12_000,
+        };
+        store.prune_with(1_000, caps);
+        let kept = store.entries.len();
+        assert!(kept > 1 && kept < 500, "kept={kept}");
+        assert!(store.to_bytes().len() <= caps.bytes);
+        assert_eq!(store.entries.front().unwrap().id, "newest");
+
+        // Adding back the next oldest entry must exceed caps.bytes.
+        store.entries.push_back(entry("sess-next", 1_000));
+        assert!(store.to_bytes().len() > caps.bytes);
     }
 }

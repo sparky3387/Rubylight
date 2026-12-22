@@ -7,6 +7,8 @@ import android.os.Looper;
 import android.view.View;
 import android.widget.ListView;
 
+import com.limelight.ui.ScreenShots;
+
 import org.junit.Assume;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -37,6 +39,50 @@ import static org.junit.Assert.assertTrue;
 public class SettingsSectionsPreviewTest {
     private static final int W = 822, H = 8000;
     private static final String[] SECTIONS = {"simple", "video", "display", "controller", "input", "audio", "streaming", "app", "advanced", "debug"};
+
+    @Test @Config(qualifiers = "w393dp-h851dp-port-notnight-mdpi")
+    public void essentialsPhone() throws IOException {
+        landing("phone");
+    }
+
+    @Test @Config(qualifiers = "de-w393dp-h851dp-port-night-mdpi")
+    public void essentialsGerman() throws IOException {
+        landing("phone-de");
+    }
+
+    @Test @Config(qualifiers = "w1280dp-h720dp-land-night-mdpi")
+    public void essentialsWide() throws IOException {
+        landing("tablet");
+    }
+
+    @Test @Config(qualifiers = "w960dp-h540dp-land-television-night-xhdpi")
+    public void essentialsTv() throws IOException {
+        landing("tv");
+    }
+
+    @Test @Config(qualifiers = "w393dp-h851dp-port-night-mdpi")
+    public void essentialsPc() throws IOException {
+        File directory = ScreenShots.directory("android");
+        android.content.Intent intent = new android.content.Intent(org.robolectric.RuntimeEnvironment.getApplication(), HostStreamSettings.class)
+                .putExtra("host_uuid", "preview-pc").putExtra("host_name", "Living Room PC");
+        try (ActivityController<HostStreamSettings> controller = Robolectric.buildActivity(HostStreamSettings.class, intent).setup().visible()) {
+            ShadowLooper.idleMainLooper(300, TimeUnit.MILLISECONDS);
+            ScreenShots.capture(controller.get(), 393, 851, new File(directory, "pc.png"));
+        }
+    }
+
+    private void landing(String name) throws IOException {
+        File directory = ScreenShots.directory("android");
+        android.content.Intent intent = new android.content.Intent(org.robolectric.RuntimeEnvironment.getApplication(), StreamSettings.class)
+                .putExtra(com.limelight.ui.ShellBar.EXTRA_FROM_SHELL, true);
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class, intent).setup().visible()) {
+            StreamSettings screen = controller.get();
+            if ("tv".equals(name)) com.limelight.ui.TvScreensPreviewTest.leaveTouchMode(screen);
+            SettingsStructureTest.settle(screen);
+            android.util.DisplayMetrics size = screen.getResources().getDisplayMetrics();
+            ScreenShots.capture(screen, size.widthPixels, size.heightPixels, new File(directory, name + ".png"));
+        }
+    }
 
     @Test
     public void everySectionOpen() throws IOException {

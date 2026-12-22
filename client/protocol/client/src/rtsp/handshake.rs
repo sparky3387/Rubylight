@@ -205,6 +205,7 @@ impl Handshake {
                 fec_summaries: false,
                 capture_timing: false,
                 fec_gf16: false,
+                wifi_keepawake_ms: 0,
                 audio_pcm_format: None,
                 audio_redundancy: false,
                 cipher_choice: 0,
@@ -362,6 +363,7 @@ impl Handshake {
             host_control_messages: &describe.control_messages,
             host_feature_flags: describe.sunshine_feature_flags,
             fec_gf16_offered: describe.fec_gf16,
+            wifi_keepawake_offered: describe.wifi_keepawake,
             hires_pcm_offered: describe.hires_pcm,
             cipher_mask_offered: describe.cipher_mask,
         });
@@ -377,6 +379,7 @@ impl Handshake {
         self.out.dolby_vision_full_range = sdp.dolby_vision_full_range;
         self.out.config.color_range = sdp.color_range;
         self.out.fec_gf16 = sdp.fec_gf16;
+        self.out.wifi_keepawake_ms = sdp.wifi_keepawake_ms;
         self.out.audio_pcm_format = sdp.audio_pcm_format;
         self.out.audio_redundancy = sdp.audio_redundancy;
         self.out.cipher_choice = sdp.cipher_choice;

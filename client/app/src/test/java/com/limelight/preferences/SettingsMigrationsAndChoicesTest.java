@@ -42,6 +42,20 @@ public class SettingsMigrationsAndChoicesTest {
     }
 
     @Test
+    public void passthroughDefaultsToOffAndUnknownFormatsKeepAutomatic() {
+        Application app = RuntimeEnvironment.getApplication();
+        PreferenceConfiguration defaults = PreferenceConfiguration.readPreferences(app);
+        assertFalse(defaults.audioPassthrough);
+        assertEquals(0, defaults.audioPassthroughCodec);
+        prefs().edit().putBoolean("checkbox_audio_passthrough", true)
+                .putString("list_audio_passthrough_format", "future").commit();
+        assertEquals(0, PreferenceConfiguration.readPreferences(app).audioPassthroughCodec);
+        prefs().edit().putString("list_audio_passthrough_format", "eac3").commit();
+        assertEquals(com.limelight.binding.audio.AudioPassthrough.CODEC_EAC3,
+                PreferenceConfiguration.readPreferences(app).audioPassthroughCodec);
+    }
+
+    @Test
     public void renamedSettingsKeepTheirStoredValueUnderTheNewName() {
         for (String[] rename : PreferenceConfiguration.RENAMED_PREFS) {
             assertTrue(rename[0], RETIRED.contains(rename[0]));
@@ -56,6 +70,15 @@ public class SettingsMigrationsAndChoicesTest {
         assertFalse(PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).autoBitrate);
         assertFalse(prefs().contains("checkbox_auto_bitrate"));
         assertEquals(AutoBitrateChoice.PC, prefs().getString(AutoBitrateChoice.SETTINGS_KEY, null));
+
+        // Direct migrateKeyNames + retireUnusedPrefs must preserve checkbox_auto_bitrate in lower_bitrate.
+        prefs().edit().clear().putBoolean("checkbox_auto_bitrate", true).commit();
+        PreferenceMigrations.migrateKeyNames(prefs());
+        PreferenceMigrations.retireUnusedPrefs(prefs());
+        assertFalse(prefs().contains("checkbox_auto_bitrate"));
+        assertFalse(prefs().contains(AutoBitrateChoice.RETIRED_BUSY));
+        assertEquals(AutoBitrateChoice.SOONER, prefs().getString(AutoBitrateChoice.SETTINGS_KEY, null));
+        assertTrue(PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).autoBitrate);
     }
 
     @Test
@@ -104,6 +127,16 @@ public class SettingsMigrationsAndChoicesTest {
         assertFalse(prefs().contains("list_osc_style"));
         assertFalse(controller.contains("classic-migrated"));
         assertTrue(controller.getBoolean("classic-style", false));
+    }
+
+    @Test
+    public void aDecoderCrashResetClearsTheFrontBufferOptInWithVulkan() {
+        SharedPreferences p = prefs();
+        p.edit().putBoolean("checkbox_vulkan_render", true)
+                .putBoolean("checkbox_vulkan_front_buffer", true).commit();
+        PreferenceConfiguration.resetStreamingSettings(RuntimeEnvironment.getApplication());
+        assertFalse(p.contains("checkbox_vulkan_render"));
+        assertFalse(p.contains("checkbox_vulkan_front_buffer"));
     }
 
     @Test
@@ -455,5 +488,81 @@ public class SettingsMigrationsAndChoicesTest {
         StreamSettings.resetAllSettings(RuntimeEnvironment.getApplication());
         assertFalse(prefs().contains(SimpleProfile.VRR_OPT_IN));
         assertFalse(prefs().contains(SimpleProfile.VRR_LAST));
+    }
+
+    @Test
+    public void autoBitrateAndMigrationsAvoidFullMapCopiesAndUiHelperSkipsFullPrefRead() {
+        Application app = RuntimeEnvironment.getApplication();
+        prefs().edit().putString(AutoBitrateChoice.SETTINGS_KEY, AutoBitrateChoice.SOONER).commit();
+        int[] getAllCalls = {0};
+        SharedPreferences noGetAll = new SharedPreferences() {
+            @Override public Map<String, ?> getAll() {
+                getAllCalls[0]++;
+                return prefs().getAll();
+            }
+            @Override public String getString(String key, String defValue) { return prefs().getString(key, defValue); }
+            @Override public Set<String> getStringSet(String key, Set<String> defValues) { return prefs().getStringSet(key, defValues); }
+            @Override public int getInt(String key, int defValue) { return prefs().getInt(key, defValue); }
+            @Override public long getLong(String key, long defValue) { return prefs().getLong(key, defValue); }
+            @Override public float getFloat(String key, float defValue) { return prefs().getFloat(key, defValue); }
+            @Override public boolean getBoolean(String key, boolean defValue) { return prefs().getBoolean(key, defValue); }
+            @Override public boolean contains(String key) { return prefs().contains(key); }
+            @Override public Editor edit() { return prefs().edit(); }
+            @Override public void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l) {
+                prefs().registerOnSharedPreferenceChangeListener(l);
+            }
+            @Override public void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener l) {
+                prefs().unregisterOnSharedPreferenceChangeListener(l);
+            }
+        };
+
+        assertEquals(AutoBitrateChoice.SOONER, AutoBitrateChoice.read(noGetAll));
+        PreferenceMigrations.retireOscStyle(app, noGetAll);
+        PreferenceMigrations.migrateKeyNames(noGetAll);
+        assertEquals("clean preference reads must not copy the full preference map", 0, getAllCalls[0]);
+
+        prefs().edit().putBoolean("checkbox_gl_render", true).putString("list_languages", "de").commit();
+        try (var controller = org.robolectric.Robolectric.buildActivity(com.limelight.ui.UiNavigationTest.Screen.class).create()) {
+            com.limelight.utils.UiHelper.setLocale(controller.get());
+            assertTrue("UiHelper.setLocale must read only list_languages without running full migrations",
+                    prefs().contains("checkbox_gl_render"));
+            assertEquals("de", controller.get().getResources().getConfiguration().locale.getLanguage());
+        }
+    }
+
+    @Test
+    public void retiredKeyWrittenAfterCleanReadIsStillCleanedOnNextRead() {
+        Application app = RuntimeEnvironment.getApplication();
+        PreferenceConfiguration.readPreferences(app);
+        prefs().edit().putBoolean(SettingsCatalogGen.LEGACY_DISABLE_FRAME_DROP_PREF_STRING, true).commit();
+        PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
+        assertFalse(prefs().contains(SettingsCatalogGen.LEGACY_DISABLE_FRAME_DROP_PREF_STRING));
+        assertEquals(PreferenceConfiguration.FRAME_PACING_BALANCED, config.framePacing);
+    }
+
+    @Test
+    public void disableWarningsDefaultsOnAndUpgradingUsersMigrateOnce() {
+        Application app = RuntimeEnvironment.getApplication();
+        // New installs default to hiding unsolicited stream warnings/hints.
+        assertTrue(new PreferenceConfiguration().disableWarnings);
+        assertTrue(PreferenceConfiguration.readPreferences(app).disableWarnings);
+
+        // Fresh install applying XML defaults also starts with checkbox_disable_warnings = true.
+        prefs().edit().clear().commit();
+        android.preference.PreferenceManager.setDefaultValues(app, R.xml.preferences, true);
+        assertTrue(prefs().getBoolean("checkbox_disable_warnings", false));
+        assertTrue(PreferenceConfiguration.readPreferences(app).disableWarnings);
+
+        // Upgrading user who stored false from an older version is flipped to true once.
+        prefs().edit().clear().putBoolean("checkbox_disable_warnings", false).commit();
+        assertTrue(PreferenceConfiguration.readPreferences(app).disableWarnings);
+        assertTrue(prefs().getBoolean("checkbox_disable_warnings", false));
+
+        // Explicitly opting back into warnings after upgrade is preserved across future reads.
+        prefs().edit().putBoolean("checkbox_disable_warnings", false).commit();
+        assertFalse(PreferenceConfiguration.readPreferences(app).disableWarnings);
+        assertFalse(PreferenceConfiguration.readPreferences(app).disableWarnings);
+        assertFalse(PreferenceConfiguration.migrateDisableWarningsDefault(prefs()));
+        assertFalse(prefs().getBoolean("checkbox_disable_warnings", true));
     }
 }

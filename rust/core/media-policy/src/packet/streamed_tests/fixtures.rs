@@ -6,7 +6,7 @@ use super::*;
 type FixtureFrame = (u8, Vec<u8>, Vec<Vec<u8>>);
 
 /// A fixture of packets the host built, for a receiver in another repository
-/// to reassemble: `rust/tests/fixtures/slice-delivery-<name>.bin`.
+/// to reassemble: `client/protocol/client/tests/fixtures/slice-delivery-<name>.bin`.
 ///
 /// Little endian: the magic `RLSLICE1`; the packet size (u32); the GCM key (16
 /// bytes, all zero when the packets are plain); the frame count (u32); then per
@@ -115,8 +115,9 @@ fn streamed_frames_match_the_wire_fixtures_the_client_reassembles() {
             frames.push((1, payload, sent.packets));
         }
         let bytes = fixture(key, &frames);
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join(format!("../../tests/fixtures/slice-delivery-{name}.bin"));
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../../client/protocol/client/tests/fixtures/slice-delivery-{name}.bin"
+        ));
         if std::env::var_os("UPDATE_SLICE_FIXTURES").is_some() {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(&path, &bytes).unwrap();
@@ -124,8 +125,7 @@ fn streamed_frames_match_the_wire_fixtures_the_client_reassembles() {
         let stored = std::fs::read(&path).unwrap_or_default();
         assert!(
             stored == bytes,
-            "{} is out of date: run this test with UPDATE_SLICE_FIXTURES=1 and commit it \
-             (and the copy the Nightjar client tests read)",
+            "{} is out of date: run this test with UPDATE_SLICE_FIXTURES=1 and commit it",
             path.display()
         );
     }

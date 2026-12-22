@@ -106,9 +106,9 @@ public class PcSettingsTest {
             assertEquals("Den PC", toolbar.getTitle().toString());
             assertEquals(TestHosts.rubylight().familyLabel(app), toolbar.getSubtitle().toString());
             // Debug only on request or while the PC sets its value, as in Settings (SettingsHideTest).
-            assertEquals(List.of(app.getString(R.string.settings_section_video), app.getString(R.string.pc_settings_display),
-                    app.getString(R.string.settings_section_audio), app.getString(R.string.settings_section_controller),
-                    app.getString(R.string.pc_settings_connection), app.getString(R.string.pc_settings_host)), groups(screen));
+            assertEquals(List.of(app.getString(R.string.settings_section_video), app.getString(R.string.pc_settings_connection),
+                    app.getString(R.string.pc_settings_display), app.getString(R.string.settings_section_audio),
+                    app.getString(R.string.settings_section_controller), app.getString(R.string.pc_settings_host)), groups(screen));
         } finally {
             controller.pause().stop().destroy();
         }
@@ -118,8 +118,8 @@ public class PcSettingsTest {
     public void aHostWithoutDisplayControlsHasNoDisplayGroup() {
         ActivityController<HostStreamSettings> controller = open("sunshine-hub", TestHosts.fixture("sunshine-serverinfo.xml"));
         try {
-            assertEquals(List.of(app.getString(R.string.settings_section_video), app.getString(R.string.settings_section_audio),
-                    app.getString(R.string.settings_section_controller), app.getString(R.string.pc_settings_connection),
+            assertEquals(List.of(app.getString(R.string.settings_section_video), app.getString(R.string.pc_settings_connection),
+                    app.getString(R.string.settings_section_audio), app.getString(R.string.settings_section_controller),
                     app.getString(R.string.pc_settings_host)), groups(controller.get()));
         } finally {
             controller.pause().stop().destroy();
@@ -127,7 +127,7 @@ public class PcSettingsTest {
     }
 
     @Test
-    public void streamValuesSaySameAsAllPcsUntilThisPcSetsThem() {
+    public void streamValuesSayFromMainSettingsUntilThisPcSetsThem() {
         HostStreamProfile profile = new HostStreamProfile();
         profile.bitrate = 45500;
         profile.save(app, "own-bitrate-pc");
@@ -136,11 +136,11 @@ public class PcSettingsTest {
         ActivityController<HostStreamSettings> controller = open("own-bitrate-pc", TestHosts.rubylight());
         try {
             HostStreamSettings screen = controller.get();
-            String same = app.getString(R.string.host_profile_follows, "");
+            String fromMain = app.getString(R.string.settings_from_main);
             for (String key : new String[] {"resolution", "refresh", "codec", "hdr", "vrr"}) {
-                assertTrue(key, summary(row(screen, key)).startsWith(same));
+                assertTrue(key, summary(row(screen, key)).contains(fromMain));
             }
-            assertFalse(summary(row(screen, "bitrate")).startsWith(same));
+            assertFalse(summary(row(screen, "bitrate")).contains(fromMain));
         } finally {
             controller.pause().stop().destroy();
             com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = null;
@@ -326,6 +326,27 @@ public class PcSettingsTest {
             computer.macAddress = null;
             screen.showComputer(computer);
             assertEquals(app.getString(R.string.pc_settings_wake_ready), summary(row(screen, "wake")));
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void pairedPcWithoutMacDoesNotTellUserToPairAgain() {
+        ActivityController<HostStreamSettings> controller = open("paired-no-mac", TestHosts.rubylight());
+        try {
+            HostStreamSettings screen = controller.get();
+            ComputerDetails paired = pc("paired-no-mac", TestHosts.rubylight(), false);
+            paired.macAddress = null;
+            screen.showComputer(paired);
+            assertEquals(app.getString(R.string.pc_settings_wake_needs_mac), summary(row(screen, "wake")));
+            assertNotEquals(app.getString(R.string.pc_settings_wake_unknown), summary(row(screen, "wake")));
+
+            ComputerDetails unpaired = pc("paired-no-mac", TestHosts.rubylight(), false);
+            unpaired.pairState = PairingManager.PairState.NOT_PAIRED;
+            unpaired.macAddress = null;
+            screen.showComputer(unpaired);
+            assertEquals(app.getString(R.string.pc_settings_wake_unknown), summary(row(screen, "wake")));
         } finally {
             controller.pause().stop().destroy();
         }

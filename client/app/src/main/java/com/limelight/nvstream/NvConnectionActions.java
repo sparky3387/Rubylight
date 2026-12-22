@@ -144,6 +144,10 @@ final class NvConnectionActions {
         foundationAbrHttp(conn).configureFoundationAbr(FoundationAbr.disableRequest());
     }
 
+    static org.json.JSONObject sendFoundationAbrFeedback(NvConnection conn, org.json.JSONObject feedback) throws IOException {
+        return foundationAbrHttp(conn).sendFoundationAbrFeedback(feedback);
+    }
+
     static String getClipboard(NvConnection conn) throws IOException, XmlPullParserException {
         if (!conn.refreshHostDetails().canReadClipboard()) {
             throw new IOException("Host clipboard read permission denied");

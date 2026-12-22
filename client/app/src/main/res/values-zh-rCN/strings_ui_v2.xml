@@ -9,6 +9,7 @@
     <string name="stream_presets_help_title">关于预设</string>
     <string name="settings_version">版本 %1$s</string>
     <string name="settings_source">源代码和许可</string>
+    <string name="settings_support_development">支持开发</string>
     <string name="settings_csv_summary">将最近一次延迟基准测试结果导出为 CSV 文件。</string>
     <string name="host_profile_footer">离开前请保存串流设置。显示模式需在其对话框中通过“保存显示模式”单独保存。更改将在下次串流时生效。</string>
     <string name="stream_overlay_menu">叠加层</string>

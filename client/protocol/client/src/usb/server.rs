@@ -167,6 +167,41 @@ struct Pending {
     bytes: u64,
 }
 
+enum OutMessage {
+    Header([u8; wire::HEADER_BYTES]),
+    Submit {
+        header: [u8; wire::HEADER_BYTES],
+        data: Vec<u8>,
+        iso: Vec<IsoPacket>,
+    },
+}
+
+impl OutMessage {
+    fn byte_len(&self) -> usize {
+        match self {
+            Self::Header(_) => wire::HEADER_BYTES,
+            Self::Submit { data, iso, .. } => {
+                wire::HEADER_BYTES + data.len() + iso.len() * wire::ISO_PACKET_BYTES
+            }
+        }
+    }
+
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        out.clear();
+        match self {
+            Self::Header(header) => out.extend_from_slice(header),
+            Self::Submit { header, data, iso } => {
+                out.reserve(self.byte_len());
+                out.extend_from_slice(header);
+                out.extend_from_slice(data);
+                for packet in iso {
+                    out.extend_from_slice(&packet.encode());
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// Submits the device has yet to complete, with the bytes each asked for; a completion for
@@ -182,8 +217,9 @@ struct State {
     /// What made a completion close the tunnel.
     failure: Option<ServeError>,
     /// Answers waiting for the tunnel, in the order they go out. Only the writer thread
-    /// writes them, so a PC slow to read stops neither the serve loop nor a completion.
-    out: VecDeque<Vec<u8>>,
+    /// serializes and writes them into its reusable scratch buffer, so a PC slow to read
+    /// stops neither the serve loop nor a completion and individual completions avoid copies.
+    out: VecDeque<OutMessage>,
     /// The bytes in `out`: they count against [`MAX_BUFFERED`] until the writer takes them.
     /// Changed only together with `out`, so it never runs below zero.
     out_bytes: u64,
@@ -234,11 +270,11 @@ impl Shared {
 
     /// Queues `message` after every answer queued before it, for the writer thread. Dropped
     /// once serving ended or failed.
-    fn send(&self, mut state: MutexGuard<'_, State>, message: Vec<u8>) {
+    fn send(&self, mut state: MutexGuard<'_, State>, message: OutMessage) {
         if state.closed || state.failure.is_some() {
             return;
         }
-        state.out_bytes += message.len() as u64;
+        state.out_bytes += message.byte_len() as u64;
         state.out.push_back(message);
         self.queued.notify_one();
     }
@@ -246,21 +282,26 @@ impl Shared {
     /// The writer thread: writes the queued answers in order until serving ends or fails. A
     /// failed write clears the queue, records the failure and closes the tunnel.
     fn write_out(&self) {
+        let mut scratch = Vec::new();
         let mut state = self.state();
         loop {
             if state.closed || state.failure.is_some() {
                 return;
             }
             let Some(message) = state.out.pop_front() else {
-                state = self.queued.wait(state).unwrap_or_else(PoisonError::into_inner);
+                state = self
+                    .queued
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
                 continue;
             };
             // Out of the count as it leaves the queue: once written, the PC may answer before
             // this thread takes the lock again.
-            state.out_bytes -= message.len() as u64;
+            state.out_bytes -= message.byte_len() as u64;
             self.drained.notify_all();
             drop(state);
-            let written = self.tunnel.write_all(&message);
+            message.encode_into(&mut scratch);
+            let written = self.tunnel.write_all(&scratch);
             state = self.state();
             if let Err(e) = written {
                 state.out.clear();
@@ -342,7 +383,7 @@ fn finish(shared: &Shared, asked: &Asked, reply: Reply) {
 }
 
 /// The `RET_SUBMIT` for `reply`, or why it does not fit the submit.
-fn ret_submit(asked: &Asked, mut reply: Reply) -> Result<Vec<u8>, String> {
+fn ret_submit(asked: &Asked, mut reply: Reply) -> Result<OutMessage, String> {
     let seqnum = asked.seqnum;
     if reply.status != 0 && reply.iso.is_empty() && !asked.iso.is_empty() {
         // An isochronous failure with no per-packet statuses marks every packet failed.
@@ -395,15 +436,11 @@ fn ret_submit(asked: &Asked, mut reply: Reply) -> Result<Vec<u8>, String> {
         packets: asked.packets,
         errors: reply.error_count,
     };
-    let mut message = Vec::with_capacity(
-        wire::HEADER_BYTES + reply.data.len() + reply.iso.len() * wire::ISO_PACKET_BYTES,
-    );
-    message.extend_from_slice(&header.encode());
-    message.extend_from_slice(&reply.data);
-    for packet in &reply.iso {
-        message.extend_from_slice(&packet.encode());
-    }
-    Ok(message)
+    Ok(OutMessage::Submit {
+        header: header.encode(),
+        data: reply.data,
+        iso: reply.iso,
+    })
 }
 
 /// Serves `device` over `tunnel` until the host closes it (`Ok`) or something breaks. Answers
@@ -677,7 +714,7 @@ fn run(
                 };
                 // Queued like every completion, so the two never interleave.
                 let state = shared.room(shared.state());
-                shared.send(state, answer.encode().to_vec());
+                shared.send(state, OutMessage::Header(answer.encode()));
             }
             other => return Err(ServeError::Protocol(format!("the driver sent {other:?}"))),
         }

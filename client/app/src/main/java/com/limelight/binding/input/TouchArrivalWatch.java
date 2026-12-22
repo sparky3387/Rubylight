@@ -14,7 +14,7 @@ public final class TouchArrivalWatch {
     public static final long PAUSE_MS = 250;
     /** A baseline needs a real drag behind it. */
     static final int BASELINE_SAMPLES = 50;
-    /** Long gaps in a span that make it choppy. */
+    /** Several medium gaps or a single gap of at least 50 ms warrant a line. */
     static final int CHOPPY_GAPS = 5;
     /** The event log is short; one stream's lines stay a small part of it. */
     static final int MAX_LINES = 24;
@@ -43,7 +43,7 @@ public final class TouchArrivalWatch {
         }
 
         boolean choppy() {
-            return medium + longer >= CHOPPY_GAPS;
+            return longer > 0 || medium >= CHOPPY_GAPS;
         }
 
         void reset() {
@@ -59,6 +59,7 @@ public final class TouchArrivalWatch {
     private final Gaps samples = new Gaps();
     private final Gaps deliveries = new Gaps();
     private long startedMs = -1;
+    private long maxAgeMs, maxProcessingMs;
     private boolean baselineDone;
     private boolean wasChoppy;
     private int lines;
@@ -69,20 +70,23 @@ public final class TouchArrivalWatch {
         samples.note(sampleTimeMs);
     }
 
-    /** One delivered event. Once a period has passed it returns the line to log, if any. */
-    public String delivered(long nowMs) {
+    /** Receipt time and time spent handling the event, excluding this diagnostic. */
+    public String delivered(long nowMs, long processingMs) {
         deliveries.note(nowMs);
+        if (samples.count != 0) maxAgeMs = Math.max(maxAgeMs, nowMs - samples.last);
+        maxProcessingMs = Math.max(maxProcessingMs, processingMs);
         if (startedMs < 0) startedMs = nowMs;
         if (nowMs - startedMs < PERIOD_MS) return null;
         String line = lineForSpan(nowMs);
         startedMs = nowMs;
         samples.reset();
         deliveries.reset();
+        maxAgeMs = maxProcessingMs = 0;
         return line;
     }
 
     private String lineForSpan(long nowMs) {
-        boolean choppy = samples.choppy() || deliveries.choppy();
+        boolean choppy = samples.choppy() || deliveries.choppy() || maxAgeMs >= 25 || maxProcessingMs >= 25;
         boolean baseline = !baselineDone && samples.count >= BASELINE_SAMPLES;
         boolean recovered = wasChoppy && !choppy;
         if (baseline) baselineDone = true;
@@ -92,6 +96,8 @@ public final class TouchArrivalWatch {
         lines++;
         lastLineMs = nowMs;
         return "Touch arrivals: " + samples.count + " samples (" + samples + ", " + samples.pauses + " pauses), " +
-                deliveries.count + " deliveries (" + deliveries + ")";
+                deliveries.count + " deliveries (" + deliveries + "), " +
+                (samples.count - deliveries.count) + " historical samples, max age " + maxAgeMs +
+                " ms, max handling " + maxProcessingMs + " ms";
     }
 }

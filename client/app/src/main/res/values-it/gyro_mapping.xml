@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 e Vader 4 Pro (modalità Switch)</string>
     <string name="gyro_choice_custom">%1$s (personalizzato)</string>
     <string name="gyro_choice_new">Nuovo profilo personalizzato…</string>
-    <string name="gyro_mapping_saved">Salvato. Si applica dal prossimo stream.</string>
     <string name="gyro_profiles_title">Profili personalizzati</string>
     <string name="gyro_profile_new">Nuovo profilo…</string>
     <string name="gyro_profile_edit">Modifica</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">Copia di %1$s</string>
     <string name="gyro_profile_delete_title">Eliminare questo profilo?</string>
     <string name="gyro_profile_delete_message">I controller che usano %1$s tornano a Standard.</string>
-    <string name="gyro_profile_deleted">Profilo eliminato</string>
     <string name="gyro_profile_create_title">Nuovo profilo del giroscopio</string>
     <string name="gyro_profile_edit_title">Modifica profilo del giroscopio</string>
     <string name="gyro_profile_help">Per ogni direzione letta da un gioco, scegli l’asse del controller che la guida e invertilo se va nel verso sbagliato. Usa ogni asse una volta. Le sensibilità accelerano o rallentano la mira col movimento.</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">Inverti</string>
     <string name="gyro_profile_horizontal">Sensibilità sinistra e destra</string>
     <string name="gyro_profile_vertical">Sensibilità su e giù</string>
-    <string name="gyro_profile_saved">Profilo salvato. Si applica dal prossimo stream.</string>
 
     <!-- Impostazioni › Avanzate › Diagnostica › Mostra letture di movimento (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">Mostra letture di movimento</string>

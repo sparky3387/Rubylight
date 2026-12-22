@@ -95,7 +95,7 @@ pub fn swapchain_takes_hdr(renderer: *mut SDL_Renderer) -> bool {
     // SAFETY: The renderer and its associated window/device are live.
     unsafe {
         let props = SDL_GetRendererProperties(renderer);
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if super::renderer_is(renderer, "metal") {
             return SDL_GetNumberProperty(props, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, 0)
                 == i64::from(SDL_COLORSPACE_SRGB_LINEAR.0);
@@ -151,7 +151,10 @@ fn swapchain_state(device: *mut SDL_GPUDevice, window: *mut SDL_Window) -> Swapc
 
 /// The swapchain colour spaces the window of a GPU renderer is offered (under gamescope, by its
 /// WSI layer). None for other renderers.
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    test
+))]
 pub(super) fn offered(renderer: *mut SDL_Renderer) -> crate::handheld::Offered {
     // SAFETY: a live renderer; its device and window outlive the call.
     unsafe {
@@ -270,14 +273,14 @@ pub fn set_swapchain_hdr_metadata(window: *mut SDL_Window, metadata: Option<Swap
 
 /// The window of a GPU renderer is offered an HDR10 (ST 2084) swapchain.
 #[cfg_attr(windows, allow(dead_code))]
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub fn hdr10_offered(renderer: *mut SDL_Renderer) -> bool {
     offered(renderer).hdr10
 }
 
 /// Whether the renderer's swapchain offers scRGB, HDR's fallback once PQ failed.
 #[cfg_attr(windows, allow(dead_code))]
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
 pub fn scrgb_offered(renderer: *mut SDL_Renderer) -> bool {
     offered(renderer).scrgb
 }
@@ -310,7 +313,10 @@ pub fn set_hdr_asked(asked: bool) {
     HDR_ASKED.store(asked, std::sync::atomic::Ordering::Relaxed);
 }
 
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    test
+))]
 pub(super) fn hdr_asked() -> bool {
     HDR_ASKED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -329,9 +335,9 @@ fn compositor_window_hdr(window: *mut SDL_Window) -> bool {
             false,
         )
     };
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     let reported = crate::handheld::window_hdr_reported(flag, super::renderer::window_hdr_set_by_nightjar());
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     let reported = flag;
     reported
 }
@@ -376,7 +382,7 @@ pub fn display_hdr_capable(window: *mut SDL_Window, renderer: *mut SDL_Renderer)
     #[cfg(not(target_os = "linux"))]
     let kms_hdr = false;
     let gamescope = crate::handheld::gamescope();
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
     let gamescope_gpu_offered = if gamescope && !renderer.is_null() {
         // SAFETY: `renderer` is live on the main thread.
         let device = unsafe {
@@ -395,7 +401,7 @@ pub fn display_hdr_capable(window: *mut SDL_Window, renderer: *mut SDL_Renderer)
     } else {
         None
     };
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     let gamescope_gpu_offered = {
         let _ = renderer;
         None

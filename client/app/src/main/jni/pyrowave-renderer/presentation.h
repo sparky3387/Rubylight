@@ -70,7 +70,7 @@ inline PyroWaveViewport pyroRotateViewport(const PyroWaveViewport &view, PyroWav
 // Layouts shared with shaders/planar_csc.frag and shaders/sgsr.frag. Rotation is
 // clockwise quarter turns; each fragment maps its output UV back to source UV.
 struct PyroWaveColorParams {
-    int32_t tenBit, hdr, fullRange, rotationQuarterTurns;
+    int32_t tenBit, hdr, fullRange, rotationQuarterTurns, hlg;
 };
 
 struct PyroWaveSgsrParams {
@@ -79,7 +79,8 @@ struct PyroWaveSgsrParams {
     int32_t fullRange, rotationQuarterTurns;
 };
 
-static_assert(sizeof(PyroWaveColorParams) == 16 && offsetof(PyroWaveColorParams, rotationQuarterTurns) == 12);
+static_assert(sizeof(PyroWaveColorParams) == 20 && offsetof(PyroWaveColorParams, rotationQuarterTurns) == 12 &&
+              offsetof(PyroWaveColorParams, hlg) == 16);
 static_assert(sizeof(PyroWaveSgsrParams) == 28 && offsetof(PyroWaveSgsrParams, edgeSharpness) == 16 &&
               offsetof(PyroWaveSgsrParams, fullRange) == 20 && offsetof(PyroWaveSgsrParams, rotationQuarterTurns) == 24);
 
@@ -177,13 +178,23 @@ constexpr int32_t PYRO_DATASPACE_BT2020_HLG = 168165376;
 constexpr int32_t PYRO_PRESENT_MODE_IMMEDIATE = 0;
 constexpr int32_t PYRO_PRESENT_MODE_MAILBOX = 1;
 constexpr int32_t PYRO_PRESENT_MODE_FIFO = 2;
+constexpr int32_t PYRO_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH = 1000111001;
 constexpr int32_t PYRO_PRESENT_MODE_FIFO_LATEST_READY = 1000361000;
+
+// A redraw must be replaceable by a new picture due at the same refresh.
+// Untimed FIFO would queue both pictures, making the new one a refresh late.
+inline bool pyroCanRedraw(bool displayTiming, int32_t presentMode) {
+    return displayTiming || presentMode == PYRO_PRESENT_MODE_MAILBOX ||
+           presentMode == PYRO_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH;
+}
 
 // MAILBOX adds one spare image and FIFO_LATEST_READY ensures at least 3 images (1 scanning out,
 // 1 queued, 1 rendering) so a newer frame can replace a queued one before vsync without blocking
 // vkAcquireNextImageKHR. FIFO and IMMEDIATE keep minImageCount directly (Android WSI often
 // exposes minImageCount == 3 with FIFO only, where +1 would allocate a 4th queue slot).
 inline uint32_t pyroSwapchainImageCount(uint32_t minImageCount, uint32_t maxImageCount, int32_t presentMode) {
+    // A continuous-refresh swapchain has exactly one image regardless of the queue minimum.
+    if (presentMode == PYRO_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH) return 1;
     uint32_t count = minImageCount;
     if (presentMode == PYRO_PRESENT_MODE_MAILBOX && minImageCount < UINT32_MAX) {
         count = minImageCount + 1;

@@ -27,12 +27,15 @@ mod kernel;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod linux;
 
+pub use descriptors::{
+    Configuration, Descriptors, Interface, bus_and_device, parse_sysfs_configuration,
+    speed_of_megabits,
+};
 use descriptors::{guessed_speed, interface_count};
-pub use descriptors::{bus_and_device, speed_of_megabits, Configuration, Descriptors, Interface};
 pub use kernel::{
-    frames_of, Errno, IsoFrame, Kernel, Ready, Urb, UrbBox, EAGAIN, EBUSY, EINTR, EINVAL, ENODEV,
-    URB_BULK, URB_CONTROL, URB_INTERRUPT, URB_ISO, URB_ISO_ASAP, URB_SHORT_NOT_OK,
-    URB_ZERO_PACKET,
+    EAGAIN, EBUSY, EINTR, EINVAL, ENODEV, EPIPE, Errno, IsoFrame, Kernel, Ready, URB_BULK,
+    URB_CONTROL, URB_INTERRUPT, URB_ISO, URB_ISO_ASAP, URB_SHORT_NOT_OK, URB_ZERO_PACKET, Urb,
+    UrbBox, frames_of,
 };
 
 /// How long a reaper sleeps when nothing completes; only closing waits for it.
@@ -54,7 +57,13 @@ fn format_ifaces(ifaces: &[u8]) -> String {
     out
 }
 
-fn log_urb_error(state: &mut State, stage: &str, endpoint: u8, setup: Option<[u8; 8]>, status: i32) {
+fn log_urb_error(
+    state: &mut State,
+    stage: &str,
+    endpoint: u8,
+    setup: Option<[u8; 8]>,
+    status: i32,
+) {
     if status == 0 || status == wire::ENOENT || status == wire::ECONNRESET {
         return;
     }
@@ -108,7 +117,7 @@ impl Flight {
         }
     }
 
-    fn reply(&self) -> Reply {
+    fn into_reply(mut self) -> (Completion, Reply) {
         let urb = self.urb.urb();
         let actual = usize::try_from(urb.actual_length).unwrap_or(0);
         let mut reply = Reply {
@@ -127,8 +136,16 @@ impl Flight {
                 let actual = actual.min(self.length as usize);
                 match self.direction {
                     Direction::In => {
-                        reply.data =
-                            self.buffer[skip..(skip + actual).min(self.buffer.len())].to_vec()
+                        let end = (skip + actual).min(self.buffer.len());
+                        if skip == 0 {
+                            self.buffer.truncate(end);
+                        } else if end > skip {
+                            self.buffer.copy_within(skip..end, 0);
+                            self.buffer.truncate(end - skip);
+                        } else {
+                            self.buffer.clear();
+                        }
+                        reply.data = self.buffer;
                     }
                     Direction::Out => reply.sent = actual as u32,
                 }
@@ -156,7 +173,7 @@ impl Flight {
                 reply.error_count = u32::try_from(urb.error_count).unwrap_or(0);
             }
         }
-        reply
+        (self.done, reply)
     }
 }
 
@@ -180,12 +197,29 @@ struct State {
     closed: bool,
     /// Unplugged: nothing submits any more.
     gone: bool,
+    /// Number of threads currently running `Inner::intercept()` against `kernel` without holding
+    /// `state`. `UsbfsDevice::close()` waits until this drops to 0 before releasing interfaces,
+    /// reconnecting kernel drivers, or closing the fd.
+    intercepting: usize,
+}
+
+struct InterceptGuard<'a, K>(&'a Inner<K>);
+
+impl<K> Drop for InterceptGuard<'_, K> {
+    fn drop(&mut self) {
+        let mut state = self.0.state();
+        state.intercepting = state.intercepting.saturating_sub(1);
+        if state.intercepting == 0 {
+            self.0.intercept_done.notify_all();
+        }
+    }
 }
 
 struct Inner<K> {
     kernel: K,
     descriptors: Descriptors,
     state: Mutex<State>,
+    intercept_done: std::sync::Condvar,
     reaper: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
@@ -225,7 +259,9 @@ impl<K: Kernel> UsbfsDevice<K> {
                         error_logs: 0,
                         closed: false,
                         gone: false,
+                        intercepting: 0,
                     }),
+                    intercept_done: std::sync::Condvar::new(),
                     reaper: Mutex::new(None),
                 });
                 let configuration = inner.state().device.configuration;
@@ -283,9 +319,20 @@ impl<K: Kernel> UsbfsDevice<K> {
             .map_err(|e| format!("its descriptors did not read: {e}"))?;
         let descriptors =
             Descriptors::parse(&raw).map_err(|e| format!("its descriptors are broken: {e}"))?;
-        let configuration = kernel
-            .configuration()
-            .map_err(|e| format!("its configuration did not read: {e}"))?;
+        let configuration = match kernel.configuration() {
+            Ok(configuration) => configuration,
+            Err(EPIPE)
+                if descriptors.configurations.len() == 1
+                    && descriptors.configurations[0].value != 0 =>
+            {
+                let sole = descriptors.configurations[0].value;
+                super::warn(&format!(
+                    "USB: {path} stalled GET_CONFIGURATION ({EPIPE}); taking its sole configuration {sole} from its descriptors"
+                ));
+                sole
+            }
+            Err(e) => return Err(format!("its configuration did not read: {e}")),
+        };
         let speed = match kernel.speed() {
             Ok(speed) if speed != 0 => speed,
             unknown => {
@@ -345,8 +392,8 @@ impl<K: Kernel> UsbfsDevice<K> {
         }
     }
 
-    /// The URB and buffer for `transfer`, or the status it fails with.
-    fn build(&self, transfer: &Transfer) -> Result<(UrbBox, Vec<u8>, Shape), i32> {
+    /// The URB and buffer for `transfer`, moving `transfer`'s OUT payload/iso list when used.
+    fn build(&self, transfer: &mut Transfer) -> Result<(UrbBox, Vec<u8>, Shape), i32> {
         if transfer.is_control() {
             return build_control(transfer);
         }
@@ -387,10 +434,10 @@ impl<K: Kernel> UsbfsDevice<K> {
             raw.kind = URB_ISO;
             raw.flags = URB_ISO_ASAP;
             raw.number_of_packets = transfer.iso.len() as i32;
-            (urb, buffer, Shape::Iso(transfer.iso.clone()))
+            (urb, buffer, Shape::Iso(std::mem::take(&mut transfer.iso)))
         } else {
             let buffer = match transfer.direction {
-                Direction::Out => transfer.data.clone(),
+                Direction::Out => std::mem::take(&mut transfer.data),
                 Direction::In => vec![0; length],
             };
             let mut urb = UrbBox::new(0);
@@ -414,11 +461,23 @@ impl<K: Kernel> UsbfsDevice<K> {
     }
 }
 
-/// Returns whether an EP0 control request is handled via a kernel ioctl (`SET_CONFIGURATION`,
-/// `SET_INTERFACE`, `CLEAR_FEATURE(ENDPOINT_HALT)`, or `SET_FEATURE(PORT_RESET)`).
+/// Returns whether an EP0 control request is handled locally: standard `GET_CONFIGURATION`
+/// (answered from authoritative tracked state so dongles whose firmware stalls EP0 never break
+/// host enumeration even when sysfs supplied the initial value), or a state-changing kernel ioctl
+/// (`SET_CONFIGURATION`, `SET_INTERFACE`, `CLEAR_FEATURE(ENDPOINT_HALT)`, or `SET_FEATURE(PORT_RESET)`).
 fn is_intercepted(transfer: &Transfer) -> bool {
     let setup = transfer.setup;
     let value = u16::from_le_bytes([setup[2], setup[3]]);
+    let index = u16::from_le_bytes([setup[4], setup[5]]);
+    if setup[0] == 0x80
+        && setup[1] == 8
+        && value == 0
+        && index == 0
+        && transfer.direction == Direction::In
+        && transfer.length >= 1
+    {
+        return true;
+    }
     matches!(
         (setup[0], setup[1], value),
         (0x00, 9, _) | (0x01, 11, _) | (0x02, 1, 0) | (0x23, 3, 4)
@@ -426,12 +485,25 @@ fn is_intercepted(transfer: &Transfer) -> bool {
 }
 
 impl<K: Kernel> Inner<K> {
-    /// A standard request that changes the kernel's state, run through its ioctl; None for
-    /// any other, which goes to the device.
+    /// A standard request handled locally (`GET_CONFIGURATION` from tracked state, or a
+    /// state-changing kernel ioctl); None for any other, which goes to the device.
     fn intercept(&self, transfer: &Transfer) -> Option<Reply> {
         let setup = transfer.setup;
         let value = u16::from_le_bytes([setup[2], setup[3]]);
         let index = u16::from_le_bytes([setup[4], setup[5]]);
+        if setup[0] == 0x80
+            && setup[1] == 8
+            && value == 0
+            && index == 0
+            && transfer.direction == Direction::In
+            && transfer.length >= 1
+        {
+            let configuration = self.state().device.configuration;
+            return Some(Reply {
+                data: vec![configuration],
+                ..Reply::default()
+            });
+        }
         let result = match (setup[0], setup[1]) {
             // SET_CONFIGURATION.
             (0x00, 9) => self.set_configuration(value as u8),
@@ -612,6 +684,7 @@ fn pump_ep0_queue<K: Kernel>(inner: &Inner<K>) {
             } else if let Some((transfer, done)) = state.ep0_queue.pop_front() {
                 if is_intercepted(&transfer) {
                     state.ep0_in_flight = true;
+                    state.intercepting += 1;
                     Next::Intercept(transfer, done)
                 } else {
                     match build_control(&transfer) {
@@ -630,7 +703,9 @@ fn pump_ep0_queue<K: Kernel>(inner: &Inner<K>) {
         };
         match next {
             Next::Intercept(transfer, done) => {
+                let guard = InterceptGuard(inner);
                 let reply = inner.intercept(&transfer).unwrap_or_default();
+                drop(guard);
                 inner.state().ep0_in_flight = false;
                 done.complete(reply);
             }
@@ -757,8 +832,8 @@ fn complete<K: Kernel>(inner: &Inner<K>, urb: *mut Urb) {
         }
         (flight, was_control)
     };
-    let reply = flight.reply();
-    flight.done.complete(reply);
+    let (done, reply) = flight.into_reply();
+    done.complete(reply);
     if was_control {
         pump_ep0_queue(inner);
     }
@@ -806,7 +881,7 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
             .map_or(0, |i| i.class)
     }
 
-    fn submit(&self, transfer: Transfer, done: Completion) {
+    fn submit(&self, mut transfer: Transfer, done: Completion) {
         if transfer.is_control() {
             enum Action {
                 QueuedOrSubmitted,
@@ -824,6 +899,7 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
                     Action::QueuedOrSubmitted
                 } else if is_intercepted(&transfer) {
                     state.ep0_in_flight = true;
+                    state.intercepting += 1;
                     Action::Intercept(transfer, done)
                 } else {
                     match build_control(&transfer) {
@@ -846,7 +922,9 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
             match action {
                 Action::QueuedOrSubmitted => {}
                 Action::Intercept(transfer, done) => {
+                    let guard = InterceptGuard(&self.inner);
                     let reply = self.inner.intercept(&transfer).unwrap_or_default();
+                    drop(guard);
                     self.inner.state().ep0_in_flight = false;
                     done.complete(reply);
                     pump_ep0_queue(&self.inner);
@@ -869,7 +947,7 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
                 return done.complete(Reply::failed(wire::ENODEV));
             }
         }
-        let (urb, buffer, shape) = match self.build(&transfer) {
+        let (urb, buffer, shape) = match self.build(&mut transfer) {
             Ok(built) => built,
             Err(status) => return done.complete(Reply::failed(status)),
         };
@@ -941,6 +1019,19 @@ impl<K: Kernel> UsbDevice for UsbfsDevice<K> {
             && reaper.thread().id() != std::thread::current().id()
         {
             let _ = reaper.join();
+        }
+        // Wait for any in-flight `intercept()` ioctl (`set_configuration`, `set_interface`,
+        // `clear_halt`, `reset`) to finish before releasing interfaces, reconnecting kernel
+        // drivers, or closing the fd.
+        {
+            let mut state = self.inner.state();
+            while state.intercepting > 0 {
+                state = self
+                    .inner
+                    .intercept_done
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+            }
         }
         release_all(&self.inner);
         reconnect_all(&self.inner);

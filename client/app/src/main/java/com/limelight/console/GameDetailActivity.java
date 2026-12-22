@@ -10,6 +10,7 @@ import android.view.ViewGroup;
 import androidx.annotation.VisibleForTesting;
 
 import com.limelight.R;
+import com.limelight.computers.GameAction;
 import com.limelight.nativeapi.ConsoleRepository;
 import com.limelight.nativeapi.ConsoleSnapshot;
 import com.limelight.nativeapi.NativeCapabilities;
@@ -75,6 +76,8 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     /** Waking an offline PC to play: the wait, and the Play that follows once the PC answers and the page is fresh. */
     private HostWaker waker;
     private boolean playWhenReady;
+    private NvApp wakeGame;
+    private GameAction wakeTarget;
     Auto auto = Auto.OFF;
     /** The way the device was held when the page was laid out: upright it is the sheet, sideways the hero grown to a page. */
     private int laidOutFor;
@@ -95,6 +98,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     volatile boolean classicListCache;
 
     private final Runnable reload = this::reloadNow;
+    private final Runnable stopWaiting = () -> feed.stopWaiting();
 
     /** The data behind the screen; the debug demo overrides this with canned hosts. */
     protected ConsoleRepository createRepository(String uniqueId) {
@@ -167,7 +171,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         heldNow = laidOutFor;
         setContentView(R.layout.activity_game_detail);
         UiHelper.notifyNewRootView(this);
-        views.bind(hostUuid, appId, titleExtra, hostNameExtra, this::onPlay, this::onEnd, this::onFavourite);
+        views.bind(hostUuid, appId, titleExtra, hostNameExtra, this::onEnd, this::onFavourite);
 
         feed = new HostFeed(this, this);
         feed.bind();
@@ -190,6 +194,12 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     }
 
     @Override
+    public void onUserInteraction() {
+        super.onUserInteraction();
+        views.holdHeader();
+    }
+
+    @Override
     public boolean dispatchTouchEvent(android.view.MotionEvent event) {
         if (event.getActionMasked() == android.view.MotionEvent.ACTION_DOWN) {
             views.onInput(com.limelight.ui.InputSource.of(event), 0);
@@ -207,8 +217,12 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
 
     @Override
     public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
-        views.onInput(com.limelight.ui.InputSource.of(event),
-                event.getDevice() == null ? 0 : event.getDevice().getVendorId());
+        com.limelight.ui.InputSource source = com.limelight.ui.InputSource.of(event);
+        if (source != null) {
+            int vendor = source == com.limelight.ui.InputSource.PAD && event.getDevice() != null
+                    ? event.getDevice().getVendorId() : 0;
+            views.onInput(source, vendor);
+        }
         return super.dispatchGenericMotionEvent(event);
     }
 
@@ -225,6 +239,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         shown = true;
         followTurn();
         feed.resume();
+        if (feed.waiting()) handler.postDelayed(stopWaiting, HostFeed.WAIT_LIMIT_MS);
         // The game may have started or ended while the stream was in front.
         loadedSignature = null;
         scheduleReload();
@@ -242,6 +257,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
             feed.pause();
         }
         handler.removeCallbacks(reload);
+        handler.removeCallbacks(stopWaiting);
         super.onPause();
     }
 
@@ -267,6 +283,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
 
     @Override
     protected void onDestroy() {
+        views.dismissDialogs();
         com.limelight.utils.Dialog.closeDialogs(this);
         handler.removeCallbacksAndMessages(null);
         if (feed != null) {
@@ -280,11 +297,24 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     }
 
     @Override
+    public void onCheckChanged() {
+        if (model != null && currentHost() != null) views.renderPlay(model);
+    }
+
+    @Override
     public void onHostsChanged() {
+        if (currentHost() == null) {
+            // Drop even a pending read, and redraw if a PC with the same details is paired again.
+            generation++;
+            drawn.forget();
+            loadedSignature = null;
+            if (model != null) views.pcRemoved();
+            return;
+        }
         // An automatic start and a wake wait on the polls themselves, so each one reloads as long as they last.
         // Otherwise every poll reports the PC, changed or not, and only news is worth reading the page again for.
         boolean waitsOnPolls = auto != Auto.OFF || playWhenReady || isWakeWaiting();
-        if (waitsOnPolls || drawn.changed(drawnFrom(feed.host(hostUuid)), false)) {
+        if (waitsOnPolls || drawn.changed(drawnFrom(feed.host(hostUuid)), feed.checking(hostUuid))) {
             scheduleReload();
         }
     }
@@ -333,7 +363,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         }
         final ConsoleRepository repo = repository;
         final ComputerDetails computer = new ComputerDetails(current);
-        drawn.set(drawnFrom(current), false);
+        drawn.set(drawnFrom(current), feed.checking(hostUuid));
         final String signature = ConsoleHomeActivity.signature(Collections.singletonList(computer));
         // An automatic start acts only on a live page: a redraw of what the page has will not do.
         final boolean refresh = !signature.equals(loadedSignature) || (auto == Auto.GOING && !modelLive);
@@ -413,9 +443,10 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
     private void show(int mine, ComputerDetails computer, boolean online, boolean nativeHost, ConsoleSnapshot snapshot,
                       boolean control, boolean done, boolean live, int starVersion, Boolean starred) {
         GameDetailModel next = GameDetailModel.of(snapshot, hostUuid, OpenPlay.listedAs(snapshot.host(hostUuid), stableId, appId), titleExtra, hostNameExtra, online,
-                nativeHost, control);
+                nativeHost, control, online ? computer.hasRunningGame() : null);
         runOnUiThread(() -> {
-            if (mine != generation || isFinishing() || isDestroyed()) {
+            if (mine != generation || !shown || isFinishing() || isDestroyed()
+                    || !HostFeed.samePc(computer, currentHost())) {
                 return;
             }
             model = next;
@@ -433,10 +464,12 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
                     playWhenReady = false;
                     if (auto == Auto.GOING) {
                         openPlay.startAuto(next);
-                    } else if (next.canStart()) {
-                        onPlay();
                     } else {
-                        WakeFeedback.said(this, next.hostName, whyNot(next));
+                        int issue = wakeTarget.problem(currentHost(), feed.binder(), false);
+                        if (issue != 0) openPlay.wakeFailed(issue, null);
+                        else if (!GameAction.sameApp(wakeGame, next.app())) openPlay.wakeFailed(R.string.startup_app_missing, null);
+                        else if (next.canStart()) onPlay();
+                        else WakeFeedback.said(this, next.hostName, whyNot(next));
                     }
                 }
             }
@@ -459,9 +492,34 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         return GameDetailView.chipsDescription(chips);
     }
 
-    /** The PC is away and a wake packet can be sent to it (Wake-on-LAN is on and it has a MAC address); otherwise Play stays greyed out. */
+    /** The PC is away and Wake-on-LAN is enabled with a usable address. */
     boolean wakeable(GameDetailModel m) {
-        return m.canWake() && WakeOnLanSender.isEnabled(this) && HostWaker.canWake(this, currentHost());
+        return m.canWake() && HostWaker.canWake(this, currentHost());
+    }
+
+    boolean checking() {
+        return feed.checking(hostUuid);
+    }
+
+    boolean rechecking() {
+        return feed.rechecking();
+    }
+
+    void checkAgain(ComputerDetails pc) {
+        if (!shown || auto != Auto.OFF || playWhenReady || isWakeWaiting() || pc == null || !hostUuid.equals(pc.uuid)) return;
+        feed.checkAgain(pc);
+    }
+
+    /** Manual Play and Wake must still match the PC and permissions used to label the button. */
+    void playFromPage(ComputerDetails expected) {
+        if (!shown || isFinishing() || isDestroyed() || playWhenReady || isWakeWaiting() || feed.rechecking()) return;
+        ComputerDetails current = currentHost();
+        if (feed.binder() == null || !HostFeed.samePc(expected, current) || expected.state != current.state
+                || !model.hostOnline && !current.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
+            scheduleReload();
+            return;
+        }
+        onPlay();
     }
 
     /** Draws the page again from what it has, so notes that depended on the wait (waiting for the PC) clear. */
@@ -470,7 +528,7 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         if (model != null && computer != null) {
             render(model, computer);
         } else if (model != null) {
-            views.renderPlay(model);
+            views.pcRemoved();
         }
     }
 
@@ -548,6 +606,8 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
                 }
             });
         }
+        wakeGame = model.app();
+        wakeTarget = new GameAction(computer, feed.binder());
         playWhenReady = true;
         waker.start();
         render(model, computer);
@@ -566,10 +626,6 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
         String starHost = model.hostName;
         String starKey = model.source != null ? model.source.stableId() : "";
         worker.execute(() -> repo.setFavourite(hostUuid, starHost, starKey, appId, starTitle, starred));
-    }
-
-    private NvApp app() {
-        return CoverLoaders.appOf(model.title, model.appId, model.source);
     }
 
     ComputerDetails currentHost() {
@@ -594,15 +650,20 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
             openPlay.wakeFailed(R.string.error_manager_not_running, null);
             return;
         }
-        NvApp app = app();
+        NvApp app = model.app();
+        boolean reported = app.matchesRunningApp(computer.runningGameId, computer.runningGameUuid);
+        int issue = GameAction.accessProblem(computer, !model.resumes() && !reported);
+        if (issue == 0 && model.resumes() && !model.stillRunning(app, computer)) issue = R.string.library_replace_changed;
+        if (issue != 0) {
+            openPlay.wakeFailed(issue, null);
+            return;
+        }
         boolean confirms = computer.caps.has(HostCapabilities.Feature.HOST_CONFIRMS_REPLACEMENT);
         boolean launch = computer.hasPermission(ComputerDetails.PERMISSION_LAUNCH);
         boolean nativeHost = computer.caps.has(HostCapabilities.Feature.NATIVE_API);
-        PlayPlan plan = auto == Auto.GOING
-                ? PlayPlan.automatic(model, confirms, launch, nativeHost, controlCache,
-                        computer.hasRunningGame() && !app.matchesRunningApp(computer.runningGameId, computer.runningGameUuid),
-                        computer.runningGameId, computer.runningGameUuid)
-                : PlayPlan.of(model, confirms, launch, nativeHost, controlCache);
+        // A poll can report a game that started after this page was drawn, including during a wake.
+        PlayPlan plan = PlayPlan.automatic(model, confirms, launch, nativeHost, controlCache,
+                computer.hasRunningGame() && !reported, computer.runningGameId, computer.runningGameUuid);
         if (plan.kind == PlayPlan.Kind.START) {
             if (auto == Auto.GOING && model.source == null && !classicListCache) {
                 // Nothing says this id is still good: the PC's list could not be read, and none is saved.
@@ -618,9 +679,13 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
             OpenPlay.disarm(this);
         }
         // A host that confirms replacement asks the player itself; elsewhere the client asks, then closes the game.
-        UiHelper.showDialog(this, ReplaceRunningPrompt.ask(this, plan, model.title, app, new ReplaceRunningPrompt.Screen() {
-            @Override public ComputerDetails currentHost() {
-                return GameDetailActivity.this.currentHost();
+        UiHelper.showDialog(this, ReplaceRunningPrompt.ask(this, plan, model, app, new ReplaceRunningPrompt.Screen() {
+            @Override public HostFeed feed() {
+                return feed;
+            }
+
+            @Override public GameDetailModel currentModel(ComputerDetails pc) {
+                return model;
             }
 
             @Override public void start(NvApp starting, ComputerDetails on) {
@@ -648,16 +713,28 @@ public class GameDetailActivity extends NightjarActivity implements HostFeed.Lis
                 || model.endAction == GameDetailModel.EndAction.NONE) {
             return;
         }
-        NvApp app = app();
+        GameAction actionShown = new GameAction(computer, feed.binder());
+        NvApp app = model.app();
         int message = model.endAction == GameDetailModel.EndAction.CLOSE_GAME
                 ? R.string.stream_close_game_confirm : R.string.applist_quit_confirmation;
         int action = R.string.applist_menu_quit;
         UiHelper.showDialog(this, new com.limelight.ui.NavigationDialogBuilder(this).startOnCancel()
                 .setMessage(message)
-                .setPositiveButton(action, (dialog, which) -> end(app, computer, () -> runOnUiThread(() -> {
-                    loadedSignature = null;
-                    scheduleReload();
-                })))
+                .setPositiveButton(action, (dialog, which) -> {
+                    ComputerDetails current = currentHost();
+                    int issue = actionShown.problem(current, feed.binder(), true);
+                    if (issue == 0 && (!actionShown.sameSession(current) || model == null
+                            || !model.stillRunning(app, current))) issue = R.string.library_replace_changed;
+                    if (!GameAction.allowed(this, issue)) {
+                        loadedSignature = null;
+                        scheduleReload();
+                        return;
+                    }
+                    end(app, current, () -> runOnUiThread(() -> {
+                        loadedSignature = null;
+                        scheduleReload();
+                    }));
+                })
                 .setNegativeButton(android.R.string.cancel, null).create());
     }
 }

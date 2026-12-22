@@ -80,6 +80,14 @@ const LINES: &[(&str, &str)] = &[
         "2026-10-20T12:40:20.151120Z  WARN butterpollo::stall_watch: stream thread resumed after a stall thread=\"capture\" stream_id=\\\\.\\DISPLAY32 phase=\"capturing\" stalled_ms=31552",
     ),
     (
+        "virtual_display_rate",
+        "2026-12-10T17:29:15.088024Z  WARN butterpollo::stream::video::run::timings: the virtual display capture is below the stream's frame rate source_fps=30 capture_fps=28.752 stream_fps=60.0 display_fps=120.0 capture=\"idd-push\"",
+    ),
+    (
+        "source_rate",
+        "2026-12-10T17:30:15.088024Z  WARN butterpollo::stream::video::run::timings: the game or desktop is the frame-rate limit source_fps=30 capture_fps=60.0 stream_fps=60.0 display_fps=120.0 capture=\"idd-push\"",
+    ),
+    (
         "port_in_use",
         "2026-10-02T05:37:03.590000Z ERROR butterpollo: host failed error=bind 0.0.0.0:47989: Normalerweise darf jede Socketadresse (Protokoll, Netzwerkadresse oder Anschluss) nur jeweils einmal verwendet werden. (os error 10048)",
     ),
@@ -110,6 +118,10 @@ const LINES: &[(&str, &str)] = &[
     (
         "send_failed",
         "2026-10-07T12:37:06.661614Z  WARN butterpollo_win_io::net: UDP send failed; packets dropped and the client may stutter. Lower bitrate and check the network adapter code=10035 dropped=45",
+    ),
+    (
+        "network_queue",
+        "2026-12-10T17:31:15.088024Z  WARN butterpollo_session::session::warnings: The network to this device could not carry 150 Mbps of video (the network was holding video back in a growing queue). The host lowered the bitrate, as low as 110 Mbps so far, and raises it again as the link allows.",
     ),
     (
         "network_loss",

@@ -41,13 +41,7 @@ pub(crate) fn jb(val: bool) -> jboolean {
 }
 
 fn int_array(env: &JNIEnv, values: &[i32]) -> jintArray {
-    let Ok(arr) = env.new_int_array(values.len() as i32) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_int_array_region(&arr, 0, values).is_err() {
-        return std::ptr::null_mut();
-    }
-    arr.into_raw()
+    crate::bridge::new_int_array(env, values)
 }
 
 fn why_tag(why: &Why) -> &'static str {

@@ -10,6 +10,7 @@ import com.limelight.nvstream.jni.NightjarConsoleJni;
 
 import java.io.File;
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -64,6 +65,15 @@ public interface HiddenStore {
     /** Rust-backed persistent store in {@code context.getFilesDir()/console/hidden_apps.json}. */
     final class Preferences implements HiddenStore {
         private static final String IDS_SUFFIX = "#ids";
+        private static volatile boolean legacyChecked;
+        private static WeakReference<SharedPreferences> checkedPrefs;
+        private static WeakReference<SharedPreferences> watchedPrefs;
+        private static final SharedPreferences.OnSharedPreferenceChangeListener LEGACY_WRITE_WATCHER =
+                (prefs, key) -> {
+                    if (key != null && prefs.contains(key)) {
+                        legacyChecked = false;
+                    }
+                };
         private final Context app;
         private final SharedPreferences legacyPrefs;
 
@@ -84,25 +94,42 @@ public interface HiddenStore {
         }
 
         private void migrateLegacyIfPresent() {
-            migrateLegacy(app, ConsoleRepository.handleFor(app.getFilesDir()));
+            migrateLegacy(legacyPrefs, ConsoleRepository.handleFor(app.getFilesDir()));
         }
 
         static void migrateLegacy(Context app, long handle) {
             if (handle == 0L) return;
             SharedPreferences prefs = app.getSharedPreferences(AppView.HIDDEN_APPS_PREF_FILENAME, Context.MODE_PRIVATE);
+            migrateLegacy(prefs, handle);
+        }
+
+        private static void migrateLegacy(SharedPreferences prefs, long handle) {
+            if (handle == 0L) return;
+            WeakReference<SharedPreferences> checked = checkedPrefs;
+            if (legacyChecked && checked != null && checked.get() == prefs) return;
             synchronized (WRITES) {
-                Map<String, ?> all = prefs.getAll();
-                if (all.isEmpty()) return;
-                Json.Arr entries = collectLegacyEntries(prefs, all);
-                if (entries.length() > 0) {
-                    try {
-                        NightjarConsoleJni.repoImportLegacy(handle, "", "", entries.toString());
-                    } catch (RuntimeException | UnsatisfiedLinkError e) {
-                        com.limelight.LimeLog.warning("Legacy hidden apps import failed: " + e.getMessage());
-                        return;
-                    }
+                WeakReference<SharedPreferences> currentChecked = checkedPrefs;
+                if (legacyChecked && currentChecked != null && currentChecked.get() == prefs) return;
+                WeakReference<SharedPreferences> watched = watchedPrefs;
+                if (watched == null || watched.get() != prefs) {
+                    prefs.registerOnSharedPreferenceChangeListener(LEGACY_WRITE_WATCHER);
+                    watchedPrefs = new WeakReference<>(prefs);
                 }
-                prefs.edit().clear().commit();
+                Map<String, ?> all = prefs.getAll();
+                if (!all.isEmpty()) {
+                    Json.Arr entries = collectLegacyEntries(prefs, all);
+                    if (entries.length() > 0) {
+                        try {
+                            NightjarConsoleJni.repoImportLegacy(handle, "", "", entries.toString());
+                        } catch (RuntimeException | UnsatisfiedLinkError e) {
+                            com.limelight.LimeLog.warning("Legacy hidden apps import failed: " + e.getMessage());
+                            return;
+                        }
+                    }
+                    prefs.edit().clear().commit();
+                }
+                checkedPrefs = new WeakReference<>(prefs);
+                legacyChecked = true;
             }
         }
 

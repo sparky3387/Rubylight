@@ -121,8 +121,9 @@ fn save_clip_and_start_recording_create_clips_dir_before_make_room() {
         max_bytes: 1 << 20,
     };
 
-    // save_clip: quota_limit = 0 makes `make_room` fail before ReplayJob::spawn ever runs, so
-    // the clips folder existing proves `writable` created it prior to `make_room`.
+    // save_clip: the writer thread's `writable` creates the folder before its `make_room`
+    // refuses (quota_limit = 0), so the folder existing after the job is joined proves the
+    // order — and that neither scan ran on this (mux) thread.
     let save_root = ScratchDir::new("save-dir");
     let save_dir = save_root.0.join("clips");
     assert!(!save_dir.exists());
@@ -131,6 +132,7 @@ fn save_clip_and_start_recording_create_clips_dir_before_make_room() {
     worker.video(h264_idr(0, true), false);
     let (tx, rx) = sync_channel(1);
     worker.save_clip(30, Reply::Api(tx));
+    worker.poll_job(true);
     assert!(
         save_dir.is_dir(),
         "clips_dir must be created before make_room runs"
@@ -824,4 +826,214 @@ fn check_drops_pre_drain_guard_prevents_toctou_discontinuity_on_concurrent_drop(
         worker.ring.push_video(&worker.info, h264_p(1_010_000, 1)),
         Pushed::Stored
     ));
+}
+
+#[test]
+fn changed_ring_and_quota_settings_apply_live_to_the_running_worker() {
+    let f = crate::state::test_support::Fixture::new();
+    let shared = Shared::new(
+        "dvr-live-limits",
+        "Game".into(),
+        60,
+        std::env::temp_dir(),
+        20 << 30,
+    );
+    let limits = Limits {
+        max_us: 60_000_000,
+        max_bytes: 512 * 1024 * 1024,
+    };
+    let mut worker = Worker::new(f.host.clone(), Weak::new(), shared.clone(), limits);
+    assert_eq!(shared.capacity_secs(), 60);
+    assert_eq!(shared.quota_limit(), 20 << 30);
+
+    {
+        let mut config = f.host.config.write().unwrap();
+        config.values.insert("dvr_enabled".into(), "true".into());
+        config.values.insert("dvr_ring_seconds".into(), "30".into());
+        config.values.insert("dvr_quota_gb".into(), "5".into());
+        config.values.insert("dvr_max_ram_mb".into(), "256".into());
+    }
+    worker.config_at -= Duration::from_secs(2);
+    assert!(worker.tick(Instant::now()));
+    assert_eq!(shared.capacity_secs(), 30);
+    assert_eq!(shared.quota_limit(), 5 << 30);
+    assert_eq!(worker.ring.limits().max_us, 30_000_000);
+    assert_eq!(worker.ring.limits().max_bytes, 256 * 1024 * 1024);
+}
+
+#[test]
+fn save_clip_counts_a_running_recordings_in_flight_bytes() {
+    let f = crate::state::test_support::Fixture::new();
+    let root = ScratchDir::new("save-inflight");
+    let dir = root.0.join("clips");
+    let limits = Limits {
+        max_us: 60_000_000,
+        max_bytes: 1 << 20,
+    };
+    // Quota starts at 0 (only the empty room check at recording start sees it) and is sized
+    // below once the recording's in-flight bytes are known.
+    let shared = Shared::new("dvr-save-inflight", "Game".into(), 60, dir.clone(), 0);
+    let mut worker = Worker::new(f.host.clone(), Weak::new(), shared.clone(), limits);
+    assert_eq!(worker.start_recording(), Ok(()));
+    worker.video(h264_idr(0, true), false);
+    for i in 1..5u64 {
+        worker.video(h264_p(i * 33_333, i as u8), false);
+    }
+    assert!(worker.recording.is_some());
+    let in_flight = {
+        let recording = worker.recording.as_ref().unwrap();
+        recording.written() + recording.buffered_bytes()
+    };
+    let incoming: u64 = {
+        let clip = worker.ring.snapshot(60_000_000).unwrap();
+        clip.video.iter().map(|f| f.data.len() as u64).sum::<u64>()
+            + clip.audio.iter().map(|p| p.data.len() as u64).sum::<u64>()
+    };
+    assert!(
+        in_flight >= 256 && incoming > 0 && incoming <= in_flight,
+        "in_flight {in_flight}, incoming {incoming}"
+    );
+    // Completed manual clip + this save fit the limit on their own; counting the recording's
+    // in-flight bytes (which have no listed file yet) they do not.
+    let limit = in_flight + incoming + 4096;
+    shared.set_live_limits(60, limit);
+    let manual_id = "20260101-100000-manual-9999";
+    std::fs::write(
+        crate::dvr_store::video_path(&dir, manual_id),
+        vec![0u8; 4096 + 256],
+    )
+    .unwrap();
+    crate::dvr_store::write_sidecar(
+        &dir,
+        &rubylight_native_api::dvr::ClipSummary {
+            id: manual_id.into(),
+            app_title: "Game".into(),
+            created_unix_ms: 1,
+            kind: ClipKind::Manual,
+            container: "mp4".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let (tx, rx) = sync_channel(1);
+    worker.save_clip(30, Reply::Api(tx));
+    worker.poll_job(true);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(Answer::Refused(Reason::QuotaExceeded))
+    ));
+    worker.stop_recording(None);
+}
+
+#[test]
+fn stopping_a_recording_the_writer_cut_short_answers_failed_not_saved() {
+    let f = crate::state::test_support::Fixture::new();
+    let root = ScratchDir::new("stop-cut-short");
+    let dir = root.0.join("clips");
+    let shared = Shared::new("dvr-stop-cut", "Game".into(), 60, dir.clone(), 4_096);
+    let limits = Limits {
+        max_us: 60_000_000,
+        max_bytes: 1 << 20,
+    };
+    let mut worker = Worker::new(f.host.clone(), Weak::new(), shared, limits);
+    assert_eq!(worker.start_recording(), Ok(()));
+    // Exactly to the second fragment's flush (frame 122), then no more pictures: a later
+    // frame would see the writer's error and auto-stop the recording before the stop below.
+    // A fragment flushes when a frame's pts is at least 2,000,000us past the first buffered
+    // frame's: frame 0 (0us) flushes fragment 1 at frame 61 (61*33_333 = 2,033,313us; frame
+    // 60 is only 1,999,980us past it), leaving frame 61 first in fragment 2, which flushes at
+    // frame 122 by the same span. Frame 120 is only 1,966,647us past frame 61, so stopping
+    // there queues no second fragment for the writer to refuse.
+    for i in 0..=122u64 {
+        let pts_us = i * 33_333;
+        let frame = if i == 0 {
+            h264_idr(pts_us, true)
+        } else {
+            let mut data = vec![0, 0, 0, 1, 0x41, 0x9a];
+            data.resize(40, (i % 251) as u8);
+            VideoFrame::new(pts_us, false, data)
+        };
+        worker.video(frame, false);
+        if i == 62 {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    // Wait until the writer thread has refused the second fragment, without any tick: the
+    // recording is still up here, so this stop is the one that must not answer Saved.
+    for _ in 0..500 {
+        if worker
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.error().is_some())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        worker
+            .recording
+            .as_ref()
+            .is_some_and(|r| r.error() == Some(Reason::QuotaExceeded)),
+        "writer error should be QuotaExceeded, got {:?}",
+        worker.recording.as_ref().map(|r| r.error())
+    );
+    let (tx, rx) = sync_channel(1);
+    worker.stop_recording(Some(Reply::Api(tx)));
+    assert!(matches!(
+        rx.recv().unwrap(),
+        Answer::Failed(Reason::QuotaExceeded)
+    ));
+    // The salvaged first fragment is still a saved clip on disk.
+    assert_eq!(crate::dvr_store::list(&dir).len(), 1);
+}
+
+#[test]
+fn tap_encoded_owned_moves_frame_buffer_to_ring_without_copying() {
+    let f = crate::state::test_support::Fixture::new();
+    let s = f.session(
+        f.client(u32::MAX),
+        butterpollo_session::session::Role::Stream,
+    );
+    let receiver = s.dvr.arm().unwrap();
+    let scratch = ScratchDir::new("zero-copy");
+    let shared = Shared::new(
+        "dvr-zero-copy",
+        "Game".into(),
+        60,
+        scratch.0.clone(),
+        1 << 30,
+    );
+    let limits = Limits {
+        max_us: 60_000_000,
+        max_bytes: 1 << 20,
+    };
+    let mut worker = Worker::new(f.host.clone(), Weak::new(), shared, limits);
+
+    let payload = (*h264_idr(0, true).data).clone();
+    let expected_ptr = payload.as_ptr();
+    let mut encoded = butterpollo_win_graphics::encoder::Encoded {
+        bytes: payload,
+        unit: butterpollo_win_graphics::encoder::Unit::Whole,
+        idr: true,
+        after_invalidation: false,
+        ltr_marked: false,
+        framing: None,
+        presentation: Some(worker.origin + Duration::from_secs(1)),
+        ready_at: None,
+        latency: None,
+        frame_cap_bytes: None,
+        frame_cap_target: None,
+        reencoded: false,
+    };
+
+    crate::stream::dvr::tap_encoded_owned(&s, &mut encoded);
+    assert!(encoded.bytes.is_empty());
+    let item = receiver.recv().unwrap();
+    worker.take(item);
+
+    let clip = worker.ring.snapshot(60_000_000).unwrap();
+    assert_eq!(clip.video.len(), 1);
+    assert_eq!(clip.video[0].data.as_ptr(), expected_ptr);
 }

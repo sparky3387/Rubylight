@@ -115,9 +115,10 @@ if ($From) {
     if ($LASTEXITCODE -ne 0) { throw "No release $Tag in $Repository" }
     if (!$release.isDraft -and !$NoUpload) { throw "$Tag is published already; this script only finishes draft releases (-NoUpload for a dry run)" }
     # The release run is the tag's, or main's Run workflow; both built the draft's commit.
-    $running = gh run list -R $Repository --workflow rust-windows.yml --commit $release.targetCommitish --json status,url | ConvertFrom-Json |
-        Where-Object { $_.status -ne 'completed' }
-    if ($running -and !$NoUpload) { throw "The release run is still going ($($running[0].url)); run this when it has finished" }
+    $runsJson = gh run list -R $Repository --workflow rust-windows.yml --commit $release.targetCommitish --json status,url
+    if ($LASTEXITCODE -ne 0) { throw "Checking rust-windows.yml runs for $($release.targetCommitish) failed" }
+    $running = @($runsJson | ConvertFrom-Json | Where-Object { $_.status -ne 'completed' })
+    if ($running.Count -and !$NoUpload) { throw "The release run is still going ($($running[0].url)); run this when it has finished" }
     gh release download $Tag -R $Repository -p $zipName -p $setupName -D $download --clobber
     if ($LASTEXITCODE -ne 0) { throw "Downloading $Tag's Windows files failed" }
 }

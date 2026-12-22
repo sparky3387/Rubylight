@@ -323,3 +323,102 @@ fn create_controller_0x80070103_reopens_handle_and_recovers_controller() {
     assert_eq!(*log.lock().unwrap(), vec!["2 arrival 0".to_owned()]);
     assert!(warnings.snapshot().is_empty());
 }
+
+struct CrashThenRecoverPads {
+    opened: usize,
+    lost: bool,
+    log: Arc<Mutex<Vec<String>>>,
+}
+impl Pads for CrashThenRecoverPads {
+    fn apply(&mut self, event: &Event) -> Result<()> {
+        if let Event::Arrival { id, .. } = event {
+            if self.opened == 1 {
+                let err = super::super::gamepad_backend::driver_error(
+                    windows::Win32::Foundation::ERROR_DRIVER_PROCESS_TERMINATED.into(),
+                );
+                self.lost = super::super::gamepad_backend::driver_lost(&err);
+                return Err(err);
+            }
+            self.log
+                .lock()
+                .unwrap()
+                .push(format!("{} arrival {id}", self.opened));
+        }
+        Ok(())
+    }
+    fn refresh(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn feedback(&mut self) -> Vec<(u16, u16, Vec<u8>)> {
+        Vec::new()
+    }
+    fn motion_supported(&self, _id: u16) -> bool {
+        false
+    }
+    fn plugged(&self) -> bool {
+        !self.lost && self.opened > 1
+    }
+    fn release_all(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn lost(&self) -> bool {
+        self.lost
+    }
+    fn driver_present(&self) -> bool {
+        self.opened > 1
+    }
+    fn recover_driver() -> bool {
+        true
+    }
+}
+
+#[test]
+fn forget_lost_uses_fast_reopen_while_pnp_recovery_is_active() {
+    let _guard = RECOVERY_TEST_LOCK.lock().unwrap();
+    let opens = Arc::new(AtomicUsize::new(0));
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let warnings = Arc::new(butterpollo_session::session::Warnings::default());
+    let poll = Polling {
+        every: Duration::from_millis(5),
+        // Intentionally huge backoff so the test fails if `forget_lost` ignores
+        // `poll.reopen` after `recover_driver()` returns true (#310).
+        backoff: [
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_secs(30),
+            Duration::from_secs(60),
+        ],
+        reopen: Duration::from_millis(15),
+    };
+    let thread = GamepadThread::spawn_polled(
+        {
+            let opens = opens.clone();
+            let log = log.clone();
+            move || {
+                let opened = opens.fetch_add(1, Ordering::SeqCst) + 1;
+                Ok(CrashThenRecoverPads {
+                    opened,
+                    lost: false,
+                    log: log.clone(),
+                })
+            }
+        },
+        warnings.clone(),
+        poll,
+    )
+    .unwrap();
+
+    thread.send(Event::Arrival {
+        id: 0,
+        kind: 2,
+        capabilities: 0xfb,
+        buttons: 0,
+    });
+    assert!(
+        thread.wait_ready(1, Duration::from_secs(2)),
+        "0x8007050B with active PnP recovery must reopen at poll.reopen instead of sleeping through backoff"
+    );
+    assert_eq!(opens.load(Ordering::SeqCst), 2);
+    assert_eq!(*log.lock().unwrap(), vec!["2 arrival 0".to_owned()]);
+    assert!(warnings.snapshot().is_empty());
+}

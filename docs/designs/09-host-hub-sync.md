@@ -1,6 +1,6 @@
 # Item 09: Host Hub Sync (Profiles, Covers & Capabilities)
 
-Status: design, not implemented (Wave 2 — Rubylight & Nightjar 7.0.0). Rebased 2026-11-25 onto post-refactoring `origin/main` `955ef39598` (`v6.4.1`), `docs/designs/00-protocol-reservations.md`, and `tools/size_ratchet.json`.
+Status: implemented (Rubylight & Nightjar 7.0+); historical design spec — see [native-api.md](../native-api.md) and [code-map.md](../code-map.md) for current behaviour. Originally drafted 2026-11-25 against `origin/main` `955ef39598` (`v6.4.1`) and [protocol reservations](00-protocol-reservations.md).
 
 ## 1. Summary & User Experience
 

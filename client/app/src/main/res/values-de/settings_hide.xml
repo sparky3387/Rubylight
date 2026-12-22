@@ -7,6 +7,5 @@
     <string name="tag_unused_no_mouse">Nicht verwendet: Keine Maus angeschlossen</string>
     <string name="tag_unused_no_mouse_or_touchpad">Nicht verwendet: Keine Maus und kein Touchpad angeschlossen</string>
     <string name="tag_unused_no_keyboard">Nicht verwendet: Keine Tastatur angeschlossen</string>
-    <string name="tag_unused_no_fold">Nicht verwendet: Dieses Gerät lässt sich nicht falten, und Ausrichtung ist nicht „Mit dem Gerät drehen“</string>
     <string name="tag_unused_no_touchscreen">Nicht verwendet: Dieses Gerät hat keinen Touchscreen</string>
 </resources>

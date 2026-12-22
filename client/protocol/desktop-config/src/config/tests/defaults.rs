@@ -6,14 +6,19 @@ use super::super::*;
 fn home_is_on_unless_the_file_says_otherwise() {
     assert!(Settings::default().console_home);
     let old: Settings = serde_json::from_str("{\"fps\": 90}").unwrap();
-    assert!(old.console_home, "a settings file from before Home keeps it on");
+    assert!(
+        old.console_home,
+        "a settings file from before Home keeps it on"
+    );
     let off: Settings = serde_json::from_str("{\"console_home\": false}").unwrap();
     assert!(!off.console_home);
 }
 
 #[test]
 fn native_scale_defaults_normalizes_and_scales_preserving_aspect() {
-    use crate::stream_types::{Display, normalize_native_scale, scaled_native_resolution, stream_mode};
+    use crate::stream_types::{
+        Display, normalize_native_scale, scaled_native_resolution, stream_mode,
+    };
     assert_eq!(Settings::default().native_scale, 100);
     let old: Settings = serde_json::from_str("{}").unwrap();
     assert_eq!(old.native_scale, 100, "old files default to 100% native");
@@ -23,29 +28,61 @@ fn native_scale_defaults_normalizes_and_scales_preserving_aspect() {
     assert_eq!(normalize_native_scale(75), 75);
     assert_eq!(normalize_native_scale(50), 50);
 
-    let mbp = Display { width: 3024, height: 1964, refresh_hz: 120.0, refresh_reported: true };
+    let mbp = Display {
+        width: 3024,
+        height: 1964,
+        refresh_hz: 120.0,
+        refresh_reported: true,
+    };
     assert_eq!(scaled_native_resolution(mbp, 100), (3024, 1964));
     assert_eq!(scaled_native_resolution(mbp, 75), (2268, 1474));
     assert_eq!(scaled_native_resolution(mbp, 50), (1512, 982));
-    let uw = Display { width: 3440, height: 1440, refresh_hz: 144.0, refresh_reported: true };
+    let uw = Display {
+        width: 3440,
+        height: 1440,
+        refresh_hz: 144.0,
+        refresh_reported: true,
+    };
     assert_eq!(scaled_native_resolution(uw, 75), (2580, 1080));
     assert_eq!(scaled_native_resolution(uw, 50), (1720, 720));
     // #137: the picker's steps, 67 % being exactly two thirds.
     assert_eq!(crate::stream_types::NATIVE_SCALES, [85, 75, 67, 50]);
-    let p1080 = Display { width: 1920, height: 1080, refresh_hz: 60.0, refresh_reported: true };
+    let p1080 = Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60.0,
+        refresh_reported: true,
+    };
     assert_eq!(scaled_native_resolution(p1080, 67), (1280, 720));
     assert_eq!(scaled_native_resolution(p1080, 85), (1632, 918));
     assert_eq!(scaled_native_resolution(p1080, 75), (1440, 810));
     assert_eq!(scaled_native_resolution(p1080, 50), (960, 540));
-    let k4 = Display { width: 3840, height: 2160, refresh_hz: 60.0, refresh_reported: true };
+    let k4 = Display {
+        width: 3840,
+        height: 2160,
+        refresh_hz: 60.0,
+        refresh_reported: true,
+    };
     assert_eq!(scaled_native_resolution(k4, 67), (2560, 1440));
 
-    let scaled = Settings { native_scale: 75, ..Settings::default() };
+    let scaled = Settings {
+        native_scale: 75,
+        ..Settings::default()
+    };
     let (w, h, _, _) = stream_mode(&scaled, uw);
     assert_eq!((w, h), (2580, 1080));
-    let fixed = Settings { width: 1920, height: 1080, native_scale: 50, ..Settings::default() };
+    let fixed = Settings {
+        width: 1920,
+        height: 1080,
+        native_scale: 50,
+        ..Settings::default()
+    };
     let (w, h, _, _) = stream_mode(&fixed, uw);
-    assert_eq!((w, h), (1920, 1080), "explicit fixed resolution ignores native_scale");
+    assert_eq!(
+        (w, h),
+        (1920, 1080),
+        "explicit fixed resolution ignores native_scale"
+    );
 
     let mut migrated: Settings = serde_json::from_str(r#"{"native_scale": 0}"#).unwrap();
     migrated.migrate();
@@ -54,33 +91,91 @@ fn native_scale_defaults_normalizes_and_scales_preserving_aspect() {
     ov.capture(&scaled, &["width", "height", "native_scale"]);
     assert_eq!(ov.apply(&Settings::default()).native_scale, 75);
 
-    let panel_360 = Display { width: 2560, height: 1440, refresh_hz: 360.0, refresh_reported: true };
+    let panel_360 = Display {
+        width: 2560,
+        height: 1440,
+        refresh_hz: 360.0,
+        refresh_reported: true,
+    };
     let (_, _, fps_360, _) = stream_mode(&Settings::default(), panel_360);
-    assert_eq!(fps_360, 360, "display refresh rate above 240 Hz is not clamped down");
-    let panel_500 = Display { width: 1920, height: 1080, refresh_hz: 500.0, refresh_reported: true };
+    assert_eq!(
+        fps_360, 360,
+        "display refresh rate above 240 Hz is not clamped down"
+    );
+    let panel_500 = Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 500.0,
+        refresh_reported: true,
+    };
     let (_, _, fps_500, _) = stream_mode(&Settings::default(), panel_500);
-    assert_eq!(fps_500, 480, "display refresh rate aligns with 480 Hz ceiling");
+    assert_eq!(
+        fps_500, 480,
+        "display refresh rate aligns with 480 Hz ceiling"
+    );
 }
 
 #[test]
 fn native_in_a_space_stops_below_a_macbooks_notch() {
     use crate::stream_types::{Display, below_notch, stream_mode};
-    let mbp = Display { width: 3024, height: 1964, refresh_hz: 120.0, refresh_reported: true };
+    let mbp = Display {
+        width: 3024,
+        height: 1964,
+        refresh_hz: 120.0,
+        refresh_reported: true,
+    };
     // Own Space: a fullscreen Space stops below the notch's 64 rows (32 points at 2x).
     let space = below_notch(mbp, 64);
-    assert_eq!((space.width, space.height), (3024, 1900), "the area below the notch");
-    assert_eq!(space.refresh_hz, 120.0, "the refresh rate stays the display's");
+    assert_eq!(
+        (space.width, space.height),
+        (3024, 1900),
+        "the area below the notch"
+    );
+    assert_eq!(
+        space.refresh_hz, 120.0,
+        "the refresh rate stays the display's"
+    );
     let (w, h, fps, _) = stream_mode(&Settings::default(), space);
-    assert_eq!((w, h, fps), (3024, 1900, 120), "Native streams the window's own size");
-    let (w, h, _, _) = stream_mode(&Settings { native_scale: 50, ..Settings::default() }, space);
-    assert_eq!((w, h), (1512, 950), "a Native step scales the area below the notch");
-    let fixed = Settings { width: 2560, height: 1600, ..Settings::default() };
-    assert_eq!(stream_mode(&fixed, space).0, 2560, "a chosen size stays as chosen");
+    assert_eq!(
+        (w, h, fps),
+        (3024, 1900, 120),
+        "Native streams the window's own size"
+    );
+    let (w, h, _, _) = stream_mode(
+        &Settings {
+            native_scale: 50,
+            ..Settings::default()
+        },
+        space,
+    );
+    assert_eq!(
+        (w, h),
+        (1512, 950),
+        "a Native step scales the area below the notch"
+    );
+    let fixed = Settings {
+        width: 2560,
+        height: 1600,
+        ..Settings::default()
+    };
+    assert_eq!(
+        stream_mode(&fixed, space).0,
+        2560,
+        "a chosen size stays as chosen"
+    );
     // Borderless covers the notch, and a display without one has nothing to leave out.
     let whole = below_notch(mbp, 0);
     assert_eq!((whole.width, whole.height), (3024, 1964));
-    assert_eq!(below_notch(mbp, 65).height, 1898, "an odd count keeps the height even, inside the area");
-    assert_eq!(below_notch(mbp, 1964).height, 1964, "rows that would leave nothing are no notch");
+    assert_eq!(
+        below_notch(mbp, 65).height,
+        1898,
+        "an odd count keeps the height even, inside the area"
+    );
+    assert_eq!(
+        below_notch(mbp, 1964).height,
+        1964,
+        "rows that would leave nothing are no notch"
+    );
 }
 
 #[test]
@@ -93,7 +188,8 @@ fn windowed_launcher_defaults_on_macos_and_round_trips() {
         let json = format!(r#"{{"windowed_launcher":{value}}}"#);
         let parsed: Settings = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.windowed_launcher, value);
-        let back: Settings = serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
+        let back: Settings =
+            serde_json::from_str(&serde_json::to_string(&parsed).unwrap()).unwrap();
         assert_eq!(back.windowed_launcher, value);
     }
 }
@@ -104,10 +200,21 @@ fn windowed_launcher_defaults_on_macos_and_round_trips() {
 fn the_simple_choices_default_to_the_recommendation_and_read_back() {
     use nightjar_policy::simple_profile::{Hdr, Picture, Smoothness};
     let s = Settings::default();
-    assert_eq!((s.simple_smoothness, s.simple_picture, s.simple_hdr), (Smoothness::Auto, Picture::Auto, Hdr::Auto));
-    let old: Settings = serde_json::from_str("{\"frame_pacing\":\"Latency\",\"bitrate_kbps\":40000}").unwrap();
-    assert_eq!((old.simple_smoothness, old.simple_picture, old.simple_hdr), (Smoothness::Auto, Picture::Auto, Hdr::Auto));
-    assert_eq!((old.frame_pacing, old.bitrate_kbps), (crate::config::FramePacing::Latency, 40_000), "nothing above changed");
+    assert_eq!(
+        (s.simple_smoothness, s.simple_picture, s.simple_hdr),
+        (Smoothness::Auto, Picture::Auto, Hdr::Auto)
+    );
+    let old: Settings =
+        serde_json::from_str("{\"frame_pacing\":\"Latency\",\"bitrate_kbps\":40000}").unwrap();
+    assert_eq!(
+        (old.simple_smoothness, old.simple_picture, old.simple_hdr),
+        (Smoothness::Auto, Picture::Auto, Hdr::Auto)
+    );
+    assert_eq!(
+        (old.frame_pacing, old.bitrate_kbps),
+        (crate::config::FramePacing::Latency, 40_000),
+        "nothing above changed"
+    );
     let saved = Settings {
         simple_smoothness: Smoothness::Smoothest,
         simple_picture: Picture::SaveData,
@@ -116,16 +223,30 @@ fn the_simple_choices_default_to_the_recommendation_and_read_back() {
     };
     let json = serde_json::to_string(&saved).unwrap();
     let read: Settings = serde_json::from_str(&json).unwrap();
-    assert_eq!((read.simple_smoothness, read.simple_picture, read.simple_hdr), (Smoothness::Smoothest, Picture::SaveData, Hdr::Off));
-    assert!(json.contains("\"simple_smoothness\":\"smoothest\""), "{json}");
+    assert_eq!(
+        (read.simple_smoothness, read.simple_picture, read.simple_hdr),
+        (Smoothness::Smoothest, Picture::SaveData, Hdr::Off)
+    );
+    assert!(
+        json.contains("\"simple_smoothness\":\"smoothest\""),
+        "{json}"
+    );
 }
 
 #[test]
 fn the_theme_choice_keeps_the_stored_values_of_the_older_choices() {
     // Names, not positions: the file keeps reading after Light was added last.
-    for (theme, value) in [(Theme::System, "System"), (Theme::Dark, "Dark"), (Theme::Oled, "Oled"), (Theme::Light, "Light")] {
+    for (theme, value) in [
+        (Theme::System, "System"),
+        (Theme::Dark, "Dark"),
+        (Theme::Oled, "Oled"),
+        (Theme::Light, "Light"),
+    ] {
         assert_eq!(serde_json::to_value(theme).unwrap(), value, "{theme:?}");
-        assert_eq!(serde_json::from_value::<Theme>(serde_json::Value::String(value.into())).unwrap(), theme);
+        assert_eq!(
+            serde_json::from_value::<Theme>(serde_json::Value::String(value.into())).unwrap(),
+            theme
+        );
     }
     assert_eq!(Theme::ALL.len(), 4);
     assert_eq!(Theme::default(), Theme::Dark);
@@ -133,18 +254,34 @@ fn the_theme_choice_keeps_the_stored_values_of_the_older_choices() {
 
 #[test]
 fn choosing_nightjars_wait_forgets_the_saved_untrusted_displays() {
-    let dir = std::env::temp_dir().join(format!("nightjar-scan-untrusted-clear-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "nightjar-scan-untrusted-clear-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let store = Store::at(dir.clone()).unwrap();
     let first = r"\\?\DISPLAY#MON1#5&1&0&UID1#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
     let second = r"\\?\DISPLAY#MON2#5&1&0&UID2#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}";
-    store.save_scan_untrusted(&ScanUntrusted { displays: vec![first.into(), second.into()] }).unwrap();
+    store
+        .save_scan_untrusted(&ScanUntrusted {
+            displays: vec![first.into(), second.into()],
+        })
+        .unwrap();
     // Nightjar's wait forgets the display the user chose it for, and keeps the others.
     store.clear_scan_untrusted(Some(first)).unwrap();
-    assert_eq!(Store::at(dir.clone()).unwrap().scan_untrusted().displays, vec![second.to_owned()]);
+    assert_eq!(
+        Store::at(dir.clone()).unwrap().scan_untrusted().displays,
+        vec![second.to_owned()]
+    );
     // The choice in the main settings forgets them all.
     store.clear_scan_untrusted(None).unwrap();
-    assert!(Store::at(dir.clone()).unwrap().scan_untrusted().displays.is_empty());
+    assert!(
+        Store::at(dir.clone())
+            .unwrap()
+            .scan_untrusted()
+            .displays
+            .is_empty()
+    );
     std::fs::remove_dir_all(dir).ok();
 }
 
@@ -153,18 +290,34 @@ fn a_settings_file_from_before_accessibility_loads_with_the_defaults() {
     let old: Settings = serde_json::from_str("{\"fps\": 90}").unwrap();
     assert_eq!(old.ui_zoom, 0, "Auto is the default");
     assert!(!old.high_contrast);
+    assert!(old.home_artwork, "Home artwork defaults on");
     assert_eq!(old.reduce_motion, ReduceMotion::System);
     assert_eq!(old.language, Language::System);
     let set: Settings =
-        serde_json::from_str("{\"ui_zoom\":150,\"high_contrast\":true,\"reduce_motion\":\"Reduce\",\"language\":\"German\"}").unwrap();
-    assert_eq!((set.ui_zoom, set.high_contrast, set.reduce_motion, set.language), (150, true, ReduceMotion::Reduce, Language::German));
+        serde_json::from_str("{\"ui_zoom\":150,\"high_contrast\":true,\"home_artwork\":false,\"reduce_motion\":\"Reduce\",\"language\":\"German\"}").unwrap();
+    assert_eq!(
+        (
+            set.ui_zoom,
+            set.high_contrast,
+            set.home_artwork,
+            set.reduce_motion,
+            set.language
+        ),
+        (150, true, false, ReduceMotion::Reduce, Language::German)
+    );
 }
 
 #[test]
 fn a_value_from_a_newer_version_does_not_reset_the_other_settings() {
-    let set: Settings = serde_json::from_str("{\"fps\":90,\"reduce_motion\":\"Sometimes\",\"language\":\"Klingon\",\"ui_zoom\":130}").unwrap();
+    let set: Settings = serde_json::from_str(
+        "{\"fps\":90,\"reduce_motion\":\"Sometimes\",\"language\":\"Klingon\",\"ui_zoom\":130}",
+    )
+    .unwrap();
     assert_eq!((set.fps, set.ui_zoom), (90, 130));
-    assert_eq!((set.reduce_motion, set.language), (ReduceMotion::System, Language::System));
+    assert_eq!(
+        (set.reduce_motion, set.language),
+        (ReduceMotion::System, Language::System)
+    );
 }
 
 #[test]
@@ -183,7 +336,11 @@ fn zoom_steps_stay_inside_the_range_and_odd_values_snap() {
     assert_eq!(nearest_zoom(120), 115);
     assert_eq!(step_zoom(120, 1), 130);
     let set: Settings = serde_json::from_str("{\"ui_zoom\":250}").unwrap();
-    assert_eq!(nearest_zoom(set.ui_zoom), 250, "a stored 250 % loads as it is");
+    assert_eq!(
+        nearest_zoom(set.ui_zoom),
+        250,
+        "a stored 250 % loads as it is"
+    );
 }
 
 #[test]
@@ -194,39 +351,116 @@ fn the_old_default_zoom_moves_to_auto_once() {
     std::fs::write(dir.join("settings.json"), r#"{"ui_zoom":100}"#).unwrap();
     let mut old = store.settings();
     assert_eq!(old.ui_zoom, 0, "the old default 100 % becomes Auto");
-    assert_eq!(old.settings_version, 2);
+    assert_eq!(old.settings_version, 3);
     old.ui_zoom = 100;
     store.save_settings(&old).unwrap();
-    assert_eq!(store.settings().ui_zoom, 100, "a 100 % chosen after the migration is kept");
+    assert_eq!(
+        store.settings().ui_zoom,
+        100,
+        "a 100 % chosen after the migration is kept"
+    );
 
     std::fs::write(dir.join("settings.json"), r#"{"ui_zoom":150}"#).unwrap();
     assert_eq!(store.settings().ui_zoom, 150, "other stored sizes stay");
 
-    std::fs::write(dir.join("settings.json"), r#"{"ui_zoom":100,"ui_zoom_auto_migrated":true}"#).unwrap();
-    assert_eq!(store.settings().ui_zoom, 100, "a previously migrated 100 % choice stays");
+    std::fs::write(
+        dir.join("settings.json"),
+        r#"{"ui_zoom":100,"ui_zoom_auto_migrated":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        store.settings().ui_zoom,
+        100,
+        "a previously migrated 100 % choice stays"
+    );
 
     assert_eq!(Settings::default().ui_zoom, 0, "new installs start on Auto");
-    assert_eq!(Settings::default().settings_version, 2, "and do not migrate their choice later");
+    assert_eq!(
+        Settings::default().settings_version,
+        3,
+        "and do not migrate their choice later"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn the_old_default_captured_mouse_mode_moves_to_automatic_once() {
-    let dir = std::env::temp_dir().join(format!("nightjar-mouse-mode-migrate-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!(
+        "nightjar-mouse-mode-migrate-{}",
+        std::process::id()
+    ));
     let _ = std::fs::remove_dir_all(&dir);
     let store = Store::at(dir.clone()).unwrap();
-    std::fs::write(dir.join("settings.json"), r#"{"settings_version":1,"mouse_mode":"Capture"}"#).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        r#"{"settings_version":1,"mouse_mode":"Capture"}"#,
+    )
+    .unwrap();
     let mut old = store.settings();
-    assert_eq!(old.mouse_mode, MouseMode::Automatic, "the old default Captured becomes Automatic");
-    assert_eq!(old.settings_version, 2);
+    assert_eq!(
+        old.mouse_mode,
+        MouseMode::Automatic,
+        "the old default Captured becomes Automatic"
+    );
+    assert_eq!(old.settings_version, 3);
     old.mouse_mode = MouseMode::Capture;
     store.save_settings(&old).unwrap();
-    assert_eq!(store.settings().mouse_mode, MouseMode::Capture, "a Capture chosen after migration is kept");
+    assert_eq!(
+        store.settings().mouse_mode,
+        MouseMode::Capture,
+        "a Capture chosen after migration is kept"
+    );
 
-    std::fs::write(dir.join("settings.json"), r#"{"settings_version":1,"mouse_mode":"Absolute"}"#).unwrap();
-    assert_eq!(store.settings().mouse_mode, MouseMode::Absolute, "Desktop pointer stays");
+    std::fs::write(
+        dir.join("settings.json"),
+        r#"{"settings_version":1,"mouse_mode":"Absolute"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        store.settings().mouse_mode,
+        MouseMode::Absolute,
+        "Desktop pointer stays"
+    );
 
-    assert_eq!(Settings::default().mouse_mode, MouseMode::Automatic, "new installs start on Automatic");
+    assert_eq!(
+        Settings::default().mouse_mode,
+        MouseMode::Automatic,
+        "new installs start on Automatic"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_old_default_hide_connection_warnings_moves_to_on_once() {
+    let dir = std::env::temp_dir().join(format!(
+        "nightjar-hide-warnings-migrate-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store = Store::at(dir.clone()).unwrap();
+    std::fs::write(
+        dir.join("settings.json"),
+        r#"{"settings_version":2,"hide_connection_warnings":false}"#,
+    )
+    .unwrap();
+    let mut old = store.settings();
+    assert!(
+        old.hide_connection_warnings,
+        "the old default false becomes true once on upgrade"
+    );
+    assert_eq!(old.settings_version, 3);
+    old.hide_connection_warnings = false;
+    store.save_settings(&old).unwrap();
+    assert!(
+        !store.settings().hide_connection_warnings,
+        "opting back into warnings after migration is kept"
+    );
+
+    assert!(
+        Settings::default().hide_connection_warnings,
+        "new installs hide automatic stream warnings by default"
+    );
+    assert_eq!(Settings::default().settings_version, 3);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -238,7 +472,15 @@ fn retired_debug_keys_are_ignored_in_settings_and_dropped_from_overrides() {
     .unwrap();
     assert_eq!(parsed.fps, 120);
     let saved = serde_json::to_value(&parsed).unwrap();
-    for key in ["software_slices", "pyrowave_async_compute", "link_probe", "early_decode", "sops", "decode_queue_frames", "tell_host_wireless"] {
+    for key in [
+        "software_slices",
+        "pyrowave_async_compute",
+        "link_probe",
+        "early_decode",
+        "sops",
+        "decode_queue_frames",
+        "tell_host_wireless",
+    ] {
         assert!(saved.get(key).is_none(), "{key} must not be serialized");
     }
 
@@ -269,64 +511,115 @@ fn retired_beam_race_fields_are_ignored_on_load_and_omitted_on_save() {
 
 #[test]
 fn pyrowave_decoder_uses_the_platform_default_and_reads_from_the_file() {
-    let default = if cfg!(target_os = "macos") { PyroWaveDecoder::Cpu } else { PyroWaveDecoder::Gpu };
+    let default = if cfg!(target_os = "macos") {
+        PyroWaveDecoder::Cpu
+    } else {
+        PyroWaveDecoder::Gpu
+    };
     assert_eq!(Settings::default().pyrowave_decoder, default);
     let old: Settings = serde_json::from_str("{\"fps\": 90}").unwrap();
-    assert_eq!(old.pyrowave_decoder, default, "an older file gets the default");
+    assert_eq!(
+        old.pyrowave_decoder, default,
+        "an older file gets the default"
+    );
     let cpu: Settings = serde_json::from_str("{\"pyrowave_decoder\": \"Cpu\"}").unwrap();
-    assert_eq!(cpu.pyrowave_decoder, PyroWaveDecoder::Cpu, "a saved CPU choice stays");
+    assert_eq!(
+        cpu.pyrowave_decoder,
+        PyroWaveDecoder::Cpu,
+        "a saved CPU choice stays"
+    );
     let gpu: Settings = serde_json::from_str("{\"pyrowave_decoder\": \"Gpu\"}").unwrap();
     assert_eq!(gpu.pyrowave_decoder, PyroWaveDecoder::Gpu);
     let mut overrides = Overrides::default();
-    overrides.0.insert("pyrowave_decoder".into(), serde_json::json!("Gpu"));
-    assert_eq!(overrides.apply(&Settings::default()).pyrowave_decoder, PyroWaveDecoder::Gpu);
+    overrides
+        .0
+        .insert("pyrowave_decoder".into(), serde_json::json!("Gpu"));
+    assert_eq!(
+        overrides.apply(&Settings::default()).pyrowave_decoder,
+        PyroWaveDecoder::Gpu
+    );
 }
 
 #[test]
 fn yuv444_and_sdr10_default_off_and_ask_for_the_gpu_renderer() {
     let old: Settings = serde_json::from_str("{\"fps\": 90}").unwrap();
-    assert!(!old.prefer_yuv444 && !old.sdr_10bit, "an older file gets them off");
+    assert!(
+        !old.prefer_yuv444 && !old.sdr_10bit,
+        "an older file gets them off"
+    );
     assert!(!Settings::default().needs_gpu());
     let on: Settings = serde_json::from_str("{\"prefer_yuv444\": true}").unwrap();
-    assert!(on.needs_gpu(), "Linux draws 4:4:4 pictures with the plane pass");
+    assert!(
+        on.needs_gpu(),
+        "Linux draws 4:4:4 pictures with the plane pass"
+    );
     let on: Settings = serde_json::from_str("{\"sdr_10bit\": true}").unwrap();
     assert!(on.needs_gpu(), "and software 10-bit pictures too");
     // A game or PC that turns one on starts Nightjar with the GPU renderer as well.
     let mut overrides = Overrides::default();
     assert!(!overrides.needs_gpu());
-    overrides.0.insert("sdr_10bit".into(), serde_json::json!(true));
+    overrides
+        .0
+        .insert("sdr_10bit".into(), serde_json::json!(true));
     assert!(overrides.needs_gpu());
 }
 
 #[test]
 fn hdr_brightness_is_the_pcs_by_default_and_a_pc_can_follow_the_desktop() {
-    assert!(!Settings::default().hdr_desktop_brightness, "absolute: what HDR10 means and direct scanout needs");
+    assert!(
+        !Settings::default().hdr_desktop_brightness,
+        "absolute: what HDR10 means and direct scanout needs"
+    );
     let old: Settings = serde_json::from_str("{\"hdr\": true}").unwrap();
-    assert!(!old.hdr_desktop_brightness, "an older file gets the default");
+    assert!(
+        !old.hdr_desktop_brightness,
+        "an older file gets the default"
+    );
     let on: Settings = serde_json::from_str("{\"hdr_desktop_brightness\": true}").unwrap();
     assert!(on.hdr_desktop_brightness);
     let saved = serde_json::to_value(&on).unwrap();
-    assert_eq!(saved["hdr_desktop_brightness"], serde_json::json!(true), "saved under its own key");
+    assert_eq!(
+        saved["hdr_desktop_brightness"],
+        serde_json::json!(true),
+        "saved under its own key"
+    );
     let mut overrides = Overrides::default();
-    overrides.0.insert("hdr_desktop_brightness".into(), serde_json::json!(true));
-    assert!(overrides.apply(&Settings::default()).hdr_desktop_brightness, "a PC's own setting");
+    overrides
+        .0
+        .insert("hdr_desktop_brightness".into(), serde_json::json!(true));
+    assert!(
+        overrides.apply(&Settings::default()).hdr_desktop_brightness,
+        "a PC's own setting"
+    );
     assert!(!overrides.needs_gpu(), "the renderer HDR takes is enough");
 }
 
 #[test]
 fn frame_warp_is_off_by_default_and_saved_under_its_own_key() {
-    assert!(!Settings::default().frame_warp, "off until the player turns it on");
+    assert!(
+        !Settings::default().frame_warp,
+        "off until the player turns it on"
+    );
     let old: Settings = serde_json::from_str("{\"upscale_sharpness\": 70}").unwrap();
     assert!(!old.frame_warp, "an older file gets the default");
     let on: Settings = serde_json::from_str("{\"frame_warp\": true}").unwrap();
     assert!(on.frame_warp);
     let saved = serde_json::to_value(&on).unwrap();
-    assert_eq!(saved["frame_warp"], serde_json::json!(true), "saved under its own key");
+    assert_eq!(
+        saved["frame_warp"],
+        serde_json::json!(true),
+        "saved under its own key"
+    );
     let again: Settings = serde_json::from_value(saved).unwrap();
     assert_eq!(again, on, "it round-trips");
     let mut overrides = Overrides::default();
-    overrides.0.insert("frame_warp".into(), serde_json::json!(true));
-    assert!(overrides.apply(&Settings::default()).frame_warp, "a PC's or game's own setting");
+    overrides
+        .0
+        .insert("frame_warp".into(), serde_json::json!(true));
+    assert!(
+        overrides.apply(&Settings::default()).frame_warp,
+        "a PC's or game's own setting"
+    );
     assert!(!overrides.needs_gpu(), "every renderer draws it");
 }
 
@@ -334,10 +627,21 @@ fn frame_warp_is_off_by_default_and_saved_under_its_own_key() {
 fn the_renderer_choice_defaults_to_auto_and_reads_from_the_file() {
     assert_eq!(Settings::default().renderer, Renderer::Auto);
     let old: Settings = serde_json::from_str("{\"fps\": 90}").unwrap();
-    assert_eq!(old.renderer, Renderer::Auto, "an older file gets the default");
+    assert_eq!(
+        old.renderer,
+        Renderer::Auto,
+        "an older file gets the default"
+    );
     for choice in Renderer::ALL {
-        let saved = serde_json::to_string(&Settings { renderer: choice, ..Settings::default() }).unwrap();
-        assert_eq!(serde_json::from_str::<Settings>(&saved).unwrap().renderer, choice);
+        let saved = serde_json::to_string(&Settings {
+            renderer: choice,
+            ..Settings::default()
+        })
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Settings>(&saved).unwrap().renderer,
+            choice
+        );
     }
     let gpu: Settings = serde_json::from_str("{\"renderer\": \"Gpu\"}").unwrap();
     assert_eq!(gpu.renderer, Renderer::Gpu);
@@ -348,10 +652,17 @@ fn the_renderer_choice_defaults_to_auto_and_reads_from_the_file() {
 #[test]
 fn the_gpu_need_names_hdr_only_when_nothing_else_needs_the_renderer() {
     assert_eq!(Settings::default().gpu_need(), None);
-    let mut settings = Settings { hdr: true, ..Settings::default() };
+    let mut settings = Settings {
+        hdr: true,
+        ..Settings::default()
+    };
     assert_eq!(settings.gpu_need(), Some("HDR"));
     settings.upscaling = Upscaling::Fsr1;
-    assert_eq!(settings.gpu_need(), Some("upscaling"), "a stream that needs the renderer even in SDR");
+    assert_eq!(
+        settings.gpu_need(),
+        Some("upscaling"),
+        "a stream that needs the renderer even in SDR"
+    );
     settings.codec = CodecPreference::PyroWave;
     assert_eq!(settings.gpu_need(), Some("PyroWave"));
 }
@@ -361,13 +672,22 @@ fn a_stored_temporal_upscaling_reads_as_sgsr1_everywhere() {
     // The Temporal (SGSR 2) choice is gone: the settings file and every PC, game and profile layer read it as SGSR 1.
     let old: Settings = serde_json::from_str(r#"{"upscaling": "Sgsr2"}"#).unwrap();
     assert_eq!(old.upscaling, Upscaling::Sgsr1);
-    assert!(old.upscaling.is_shader(), "the sharpness row and the shader path");
+    assert!(
+        old.upscaling.is_shader(),
+        "the sharpness row and the shader path"
+    );
     for kept in ["Bilinear", "Fsr1", "Sgsr1", "Ai", "MetalFx"] {
         let s: Settings = serde_json::from_str(&format!(r#"{{"upscaling": "{kept}"}}"#)).unwrap();
-        assert_eq!(serde_json::to_string(&s.upscaling).unwrap(), format!("\"{kept}\""));
+        assert_eq!(
+            serde_json::to_string(&s.upscaling).unwrap(),
+            format!("\"{kept}\"")
+        );
     }
     let layer: Overrides = serde_json::from_str(r#"{"upscaling": "Sgsr2"}"#).unwrap();
-    assert_eq!(layer.apply(&Settings::default()).upscaling, Upscaling::Sgsr1);
+    assert_eq!(
+        layer.apply(&Settings::default()).upscaling,
+        Upscaling::Sgsr1
+    );
     let saved = serde_json::to_string(&old).unwrap();
     assert!(saved.contains("\"upscaling\":\"Sgsr1\""), "{saved}");
 }
@@ -385,7 +705,12 @@ fn files_round_trip() {
     store.save_settings(&settings).unwrap();
     assert_eq!(store.settings(), settings);
     let mut profiles = Profiles::default();
-    let id = profiles.create("Travel", serde_json::from_str(r#"{"fps":60,"hdr":false}"#).unwrap()).unwrap();
+    let id = profiles
+        .create(
+            "Travel",
+            serde_json::from_str(r#"{"fps":60,"hdr":false}"#).unwrap(),
+        )
+        .unwrap();
     profiles.active = Some(id);
     store.save_profiles(&profiles).unwrap();
     assert_eq!(store.profiles(), profiles);
@@ -395,10 +720,17 @@ fn files_round_trip() {
     assert_eq!(store.shortcuts(), shortcuts);
     // Stream hotkeys hold across a restart.
     assert!(store.hotkeys().is_empty());
-    let hotkeys = BTreeMap::from([("quit".to_string(), "CTRL+F9".to_string()), ("overlay".into(), "off".into())]);
+    let hotkeys = BTreeMap::from([
+        ("quit".to_string(), "CTRL+F9".to_string()),
+        ("overlay".into(), "off".into()),
+    ]);
     store.save_hotkeys(&hotkeys).unwrap();
     assert_eq!(store.hotkeys(), hotkeys);
-    let mapping = crate::gamepad_types::Mapping { name: "Test pad".into(), deadzone: 12, ..Default::default() };
+    let mapping = crate::gamepad_types::Mapping {
+        name: "Test pad".into(),
+        deadzone: 12,
+        ..Default::default()
+    };
     let mut mappings = BTreeMap::from([("usb:1234:0001".into(), mapping)]);
     store.save_controller_mappings(&mappings).unwrap();
     assert_eq!(store.controller_mappings(), mappings);
@@ -413,20 +745,27 @@ fn files_round_trip() {
         server_certificate: Some("PEM".into()),
         ..Default::default()
     }];
-    hosts[0].save_app_settings("game-a", 1, serde_json::from_str(r#"{"mouse_mode":"Absolute"}"#).unwrap());
+    hosts[0].save_app_settings(
+        "game-a",
+        1,
+        serde_json::from_str(r#"{"mouse_mode":"Absolute"}"#).unwrap(),
+    );
     store.save_hosts(&hosts).unwrap();
     assert_eq!(store.hosts(), hosts);
     // A settings file from an older version keeps the new fields' defaults.
     std::fs::write(dir.join("settings.json"), r#"{"fps": 90}"#).unwrap();
     assert_eq!(store.settings().fps, 90);
-    assert_eq!(store.settings().settings_version, 2);
+    assert_eq!(store.settings().settings_version, 3);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn host_settings_inherit_until_overridden() {
     let mut host: HostRecord = serde_json::from_str(r#"{"address":"pc.local"}"#).unwrap();
-    let mut global = Settings { fps: 120, ..Default::default() };
+    let mut global = Settings {
+        fps: 120,
+        ..Default::default()
+    };
     assert_eq!(host.settings(&global).fps, 120);
     host.settings = Some(serde_json::from_str(r#"{"fps":60,"microphone":true}"#).unwrap());
     global.fps = 144;
@@ -449,29 +788,50 @@ fn a_pcs_own_settings_count_each_game_once_and_clear_to_the_layers_below() {
     assert_eq!(host.own_settings(), (true, 2));
     host.clear_own_settings();
     assert_eq!(host.own_settings(), (false, 0));
-    let main = Settings { fps: 60, ..Default::default() };
+    let main = Settings {
+        fps: 60,
+        ..Default::default()
+    };
     assert_eq!(host.settings(&main).fps, 60);
     assert!(host.app_settings("a", 1).is_none());
 
-    let untouched: HostRecord = serde_json::from_str(r#"{"address":"pc.local","settings":{}}"#).unwrap();
+    let untouched: HostRecord =
+        serde_json::from_str(r#"{"address":"pc.local","settings":{}}"#).unwrap();
     assert_eq!(untouched.own_settings(), (false, 0));
 }
 
 #[test]
 fn a_setting_names_the_layer_it_comes_from() {
-    let profile = Profile::new(1, "Travel", serde_json::from_str(r#"{"bitrate_kbps":5000}"#).unwrap());
+    let profile = Profile::new(
+        1,
+        "Travel",
+        serde_json::from_str(r#"{"bitrate_kbps":5000}"#).unwrap(),
+    );
     let pc: Overrides = serde_json::from_str(r#"{"fps":120,"bitrate_kbps":9000}"#).unwrap();
     let game: Overrides = serde_json::from_str(r#"{"hdr":true}"#).unwrap();
-    assert_eq!(source(&["fps"], Some(&profile), Some(&pc), Some(&game)), Source::Pc);
-    assert_eq!(source(&["bitrate_kbps"], Some(&profile), None, Some(&game)), Source::Profile("Travel".into()));
-    assert_eq!(source(&["hdr"], Some(&profile), Some(&pc), Some(&game)), Source::Game);
-    assert_eq!(source(&["width", "height"], Some(&profile), Some(&pc), Some(&game)), Source::Main);
+    assert_eq!(
+        source(&["fps"], Some(&profile), Some(&pc), Some(&game)),
+        Source::Pc
+    );
+    assert_eq!(
+        source(&["bitrate_kbps"], Some(&profile), None, Some(&game)),
+        Source::Profile("Travel".into())
+    );
+    assert_eq!(
+        source(&["hdr"], Some(&profile), Some(&pc), Some(&game)),
+        Source::Game
+    );
+    assert_eq!(
+        source(&["width", "height"], Some(&profile), Some(&pc), Some(&game)),
+        Source::Main
+    );
     assert_eq!(source(&["fps"], None, None, None), Source::Main);
 }
 
 #[test]
 fn a_pc_alias_round_trips_and_an_old_file_has_none() {
-    let old: HostRecord = serde_json::from_str(r#"{"address":"pc.local","name":"DESKTOP-1"}"#).unwrap();
+    let old: HostRecord =
+        serde_json::from_str(r#"{"address":"pc.local","name":"DESKTOP-1"}"#).unwrap();
     assert_eq!(old.alias, None);
     let mut host = old;
     host.set_alias("  Living room  ");
@@ -480,20 +840,39 @@ fn a_pc_alias_round_trips_and_an_old_file_has_none() {
     assert_eq!(saved.alias.as_deref(), Some("Living room"));
     assert_eq!(saved.name, "DESKTOP-1", "the PC's own name is untouched");
     host.set_alias(&"x".repeat(60));
-    assert_eq!(host.alias.as_ref().map(|a| a.chars().count()), Some(ALIAS_MAX_CHARS));
+    assert_eq!(
+        host.alias.as_ref().map(|a| a.chars().count()),
+        Some(ALIAS_MAX_CHARS)
+    );
     host.set_alias("   ");
     assert_eq!(host.alias, None, "an empty name restores the PC's own");
 }
 
 #[test]
 fn partial_profiles_and_game_overrides_follow_their_layers() {
-    let mut global = Settings { fps: 120, microphone: true, ..Default::default() };
+    let mut global = Settings {
+        fps: 120,
+        microphone: true,
+        ..Default::default()
+    };
     let mut profiles = Profiles::default();
-    let id = profiles.create(" Home ", serde_json::from_str(r#"{"codec":"Av1","fps":90}"#).unwrap()).unwrap();
+    let id = profiles
+        .create(
+            " Home ",
+            serde_json::from_str(r#"{"codec":"Av1","fps":90}"#).unwrap(),
+        )
+        .unwrap();
     profiles.active = Some(id);
     assert!(profiles.create("HOME", Overrides::default()).is_err());
-    let mut host = HostRecord { settings: Some(serde_json::from_str(r#"{"fps":60}"#).unwrap()), ..Default::default() };
-    host.save_app_settings("game-a", 1, serde_json::from_str(r#"{"hdr":true,"microphone":false}"#).unwrap());
+    let mut host = HostRecord {
+        settings: Some(serde_json::from_str(r#"{"fps":60}"#).unwrap()),
+        ..Default::default()
+    };
+    host.save_app_settings(
+        "game-a",
+        1,
+        serde_json::from_str(r#"{"hdr":true,"microphone":false}"#).unwrap(),
+    );
     global.upscale_sharpness = 80;
     let base = host.settings(&profiles.settings(&global, crate::network_types::Kind::Other));
     let game = host.app_settings("game-a", 1).unwrap().apply(&base);
@@ -507,28 +886,60 @@ fn partial_profiles_and_game_overrides_follow_their_layers() {
     assert!(host.app_settings("", 1).is_some());
     host.save_app_settings("game-a", 1, Overrides::default());
     assert!(host.app_settings.is_empty());
+    host.save_app_settings(
+        "uuid-only",
+        0,
+        serde_json::from_str(r#"{"hdr":true}"#).unwrap(),
+    );
+    assert!(host.app_settings("uuid-only", 0).is_some());
+    assert!(!host.app_settings.contains_key("id:0"));
+    assert!(host.app_settings("", 0).is_none());
+    host.save_app_settings("", 0, serde_json::from_str(r#"{"hdr":true}"#).unwrap());
+    assert!(!host.app_settings.contains_key("id:0"));
+    host.save_app_settings("uuid-only", 0, Overrides::default());
+    assert!(host.app_settings.is_empty());
     profiles.delete(id);
     assert_eq!(profiles.active, None);
-    assert_eq!(profiles.settings(&global, crate::network_types::Kind::Other), global);
+    assert_eq!(
+        profiles.settings(&global, crate::network_types::Kind::Other),
+        global
+    );
 }
 
 #[test]
 fn network_choices_fall_back_and_deleted_rules_do_not_select_reused_ids() {
     use crate::network_types::{Kind, Network};
     let mut profiles = Profiles::default();
-    let active = profiles.create("Default", serde_json::from_str(r#"{"fps":60}"#).unwrap()).unwrap();
-    let travel = profiles.create("Travel", serde_json::from_str(r#"{"fps":30}"#).unwrap()).unwrap();
+    let active = profiles
+        .create(
+            "Default",
+            serde_json::from_str(r#"{"fps":60,"bitrate_kbps":100000}"#).unwrap(),
+        )
+        .unwrap();
+    let travel = profiles
+        .create(
+            "Travel",
+            serde_json::from_str(r#"{"fps":30,"bitrate_kbps":25000}"#).unwrap(),
+        )
+        .unwrap();
     profiles.active = Some(active);
     profiles.mobile = Some(travel);
     profiles.wifi = Some(travel);
     profiles.home = Some(active);
     profiles.home_wifi.push("Home".into());
     profiles.mobile_limit_kbps = 5000;
-    let mut network = Network { wifi: true, ssid: Some("Home".into()), ..Default::default() };
+    let mut network = Network {
+        wifi: true,
+        ssid: Some("Home".into()),
+        ..Default::default()
+    };
     assert_eq!(network.kind(&profiles.home_wifi), Kind::HomeWifi);
     assert_eq!(profiles.selected(Kind::Mobile), Some(active));
     profiles.automatic = true;
-    assert_eq!(profiles.settings(&Settings::default(), Kind::Mobile).fps, 30);
+    assert_eq!(
+        profiles.settings(&Settings::default(), Kind::Mobile).fps,
+        30
+    );
     assert_eq!(profiles.selected(Kind::Other), Some(active));
     network.metered = true;
     assert_eq!(network.kind(&profiles.home_wifi), Kind::Mobile);
@@ -537,12 +948,20 @@ fn network_choices_fall_back_and_deleted_rules_do_not_select_reused_ids() {
     network.metered = false;
     network.ssid = None;
     assert_eq!(network.kind(&profiles.home_wifi), Kind::Wifi);
+    let main = Settings::default();
+    assert_eq!(profiles.settings(&main, Kind::Wifi).bitrate_kbps, 25_000);
+    assert_eq!(profiles.settings(&main, Kind::Other).bitrate_kbps, 100_000);
+    assert_eq!(profiles.active, Some(active));
     profiles.delete(travel);
     assert_eq!((profiles.mobile, profiles.wifi), (None, None));
     assert_eq!(profiles.selected(Kind::Mobile), Some(active));
     profiles.mobile = Some(999);
-    assert_eq!(profiles.settings(&Settings::default(), Kind::Mobile), Settings::default());
-    let restored: Profiles = serde_json::from_str(&serde_json::to_string(&profiles).unwrap()).unwrap();
+    assert_eq!(
+        profiles.settings(&Settings::default(), Kind::Mobile),
+        Settings::default()
+    );
+    let restored: Profiles =
+        serde_json::from_str(&serde_json::to_string(&profiles).unwrap()).unwrap();
     assert_eq!(restored, profiles);
 }
 
@@ -552,7 +971,8 @@ fn client_roaming_is_on_and_mobile_data_off_by_default_and_in_old_files() {
     assert!(defaults.client_roaming && !defaults.roaming_metered);
     let old: Settings = serde_json::from_str(r#"{"fps":60,"tell_host_wireless":false}"#).unwrap();
     assert!(old.client_roaming && !old.roaming_metered);
-    let set: Settings = serde_json::from_str(r#"{"client_roaming":false,"roaming_metered":true}"#).unwrap();
+    let set: Settings =
+        serde_json::from_str(r#"{"client_roaming":false,"roaming_metered":true}"#).unwrap();
     assert!(!set.client_roaming && set.roaming_metered);
 }
 
@@ -564,7 +984,10 @@ fn play_over_the_internet_is_on_by_default_and_in_old_files() {
     let off: Settings = serde_json::from_str(r#"{"internet_play":false}"#).unwrap();
     assert!(!off.internet_play);
     // The host's reply is kept per PC and survives a save.
-    let record = HostRecord { internet_play: Some("{\"version\":1}".into()), ..Default::default() };
+    let record = HostRecord {
+        internet_play: Some("{\"version\":1}".into()),
+        ..Default::default()
+    };
     let saved: HostRecord = serde_json::from_str(&serde_json::to_string(&record).unwrap()).unwrap();
     assert_eq!(saved.internet_play.as_deref(), Some("{\"version\":1}"));
     let old: HostRecord = serde_json::from_str(r#"{"address":"192.0.2.1"}"#).unwrap();
@@ -607,11 +1030,114 @@ fn swap_macos_modifiers_defaults_off_and_overrides() {
     assert!(ov.apply(&Settings::default()).swap_macos_modifiers);
 }
 
+/// Android and desktop defaults for a shared boolean setting agree, except
+/// the documented divergences below (desktop on, Android off: a variable
+/// refresh rate and the touch/mouse extras stay opt-in on a phone). A new
+/// divergence fails here until it is documented in this list.
+#[test]
+fn android_and_desktop_defaults_match_except_the_documented_divergences() {
+    // (desktop key, Android key): the intentional default differences.
+    const DIVERGENT: [(&str, &str); 4] = [
+        ("vrr", "checkbox_vrr"),
+        ("pinch_to_zoom", "checkbox_pinch_to_zoom"),
+        ("mouse_nav_buttons", "checkbox_mouse_nav_buttons"),
+        ("device_haptics_fallback", "checkbox_vibrate_fallback"),
+    ];
+    #[derive(Default)]
+    struct Row {
+        key: Option<String>,
+        default: Option<String>,
+        link: Option<String>,
+    }
+    let catalog = include_str!("../../../../policy/settings.toml");
+    let (mut android, mut desktop) = (
+        std::collections::BTreeMap::new(),
+        std::collections::BTreeMap::new(),
+    );
+    let mut section: Option<(bool, Row)> = None; // (is_android, row)
+    macro_rules! flush {
+        () => {
+            if let Some((is_android, row)) = section.take()
+                && let Some(key) = row.key.clone()
+            {
+                if is_android {
+                    android.insert(key, row);
+                } else {
+                    desktop.insert(key, row);
+                }
+            }
+        };
+    }
+    for line in catalog.lines() {
+        let line = line.trim();
+        if line.starts_with("[[") {
+            flush!();
+            let is_android = line.contains("android_setting");
+            let is_desktop = line.contains("desktop_setting");
+            section = (is_android || is_desktop).then_some((is_android, Row::default()));
+            continue;
+        }
+        let Some((is_android, row)) = section.as_mut() else {
+            continue;
+        };
+        let field = |name: &str| {
+            line.strip_prefix(name)
+                .and_then(|v| v.trim().strip_prefix('"')?.strip_suffix('"'))
+        };
+        if let Some(value) = field("key =") {
+            row.key = Some(value.to_owned());
+        } else if *is_android {
+            if let Some(value) = field("xml_default =") {
+                row.default = Some(value.to_owned());
+            }
+        } else if let Some(value) = field("default_expr =") {
+            row.default = Some(value.to_owned());
+        }
+        let link_name = if *is_android {
+            "desktop_key ="
+        } else {
+            "android_key ="
+        };
+        if let Some(value) = field(link_name) {
+            row.link = Some(value.to_owned());
+        }
+    }
+    flush!();
+
+    let mut divergent = Vec::new();
+    for (desktop_key, row) in &desktop {
+        let (Some(android_key), Some(d), Some(a)) = (
+            row.link.as_deref(),
+            row.default.as_deref(),
+            row.link
+                .as_ref()
+                .and_then(|key| android.get(key))
+                .and_then(|r| r.default.as_deref()),
+        ) else {
+            continue;
+        };
+        if matches!((d, a), ("true" | "false", "true" | "false")) && d != a {
+            divergent.push((desktop_key.as_str(), android_key));
+        }
+    }
+    // The catalog's order is not the point: the set of divergences is.
+    divergent.sort();
+    let mut documented: Vec<(&str, &str)> = DIVERGENT.to_vec();
+    documented.sort();
+    assert_eq!(
+        divergent, documented,
+        "undocumented Android/desktop default divergence (or a documented one healed): update DIVERGENT"
+    );
+}
+
 #[test]
 fn emulated_controller_defaults_to_auto_and_overrides() {
     assert_eq!(Settings::default().emulated_controller, "auto");
     let old: Settings = serde_json::from_str(r#"{"fps": 60}"#).unwrap();
-    assert_eq!(old.emulated_controller, "auto", "older files default to auto");
+    assert_eq!(
+        old.emulated_controller, "auto",
+        "older files default to auto"
+    );
     let steam: Settings = serde_json::from_str(r#"{"emulated_controller": "vhf_steam"}"#).unwrap();
     assert_eq!(steam.emulated_controller, "vhf_steam");
     let saved = serde_json::to_value(&steam).unwrap();
@@ -619,7 +1145,20 @@ fn emulated_controller_defaults_to_auto_and_overrides() {
     let mut ov = Overrides::default();
     ov.capture(&steam, &["emulated_controller"]);
     assert!(ov.has(&["emulated_controller"]));
-    assert_eq!(ov.apply(&Settings::default()).emulated_controller, "vhf_steam");
-    assert_eq!(override_fields::field_differs(&Settings::default(), &steam, "emulated_controller"), Some(true));
-    assert_eq!(override_fields::field_differs(&Settings::default(), &Settings::default(), "emulated_controller"), Some(false));
+    assert_eq!(
+        ov.apply(&Settings::default()).emulated_controller,
+        "vhf_steam"
+    );
+    assert_eq!(
+        override_fields::field_differs(&Settings::default(), &steam, "emulated_controller"),
+        Some(true)
+    );
+    assert_eq!(
+        override_fields::field_differs(
+            &Settings::default(),
+            &Settings::default(),
+            "emulated_controller"
+        ),
+        Some(false)
+    );
 }

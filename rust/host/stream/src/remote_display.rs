@@ -1,3 +1,5 @@
+//! Remote client virtual-display topology layout persistence, snapshots, and activation.
+
 use crate::state::Shared;
 use anyhow::{Context, Result, bail};
 use butterpollo_media_policy::{
@@ -436,13 +438,6 @@ pub fn remember_placements_from_arranged_with_monitors(
     Ok(updated)
 }
 
-/// Persist inferred relative placements for any active client virtual displays present
-/// in `arranged`, querying monitors on the active input desktop.
-pub fn remember_placements_from_arranged(h: &Shared, arranged: &[Node]) -> Result<usize> {
-    let monitors = butterpollo_win_io::input::on_input_desktop(display::monitors)?;
-    remember_placements_from_arranged_with_monitors(h, arranged, &monitors)
-}
-
 fn remember_placements(h: &Shared, clients: &[String]) {
     if clients.is_empty() {
         return;
@@ -493,6 +488,26 @@ fn remember_placements(h: &Shared, clients: &[String]) {
 }
 
 pub fn disconnect(h: &Shared, client: Option<&str>) {
+    disconnect_with(h, client, |empty| {
+        if empty {
+            display::restore_positions()
+        } else {
+            layout(h).and_then(|saved| {
+                if saved.placements.is_empty() {
+                    Ok(())
+                } else {
+                    display::apply_layout(&saved.compose(&nodes(h)?)?)
+                }
+            })
+        }
+    });
+}
+
+fn disconnect_with(
+    h: &Shared,
+    client: Option<&str>,
+    restore_topology: impl FnOnce(bool) -> Result<()>,
+) {
     let removed_ids: Vec<String> = {
         let monitors = h.monitors.lock().unwrap_or_else(PoisonError::into_inner);
         monitors
@@ -501,9 +516,11 @@ pub fn disconnect(h: &Shared, client: Option<&str>) {
             .cloned()
             .collect()
     };
-    // Capture where the user dragged the remote monitor in Windows Display Settings
-    // before its virtual display is torn down.
-    remember_placements(h, &removed_ids);
+    if !removed_ids.is_empty() {
+        // Capture where the user dragged the remote monitor in Windows Display Settings
+        // before its virtual display is torn down.
+        remember_placements(h, &removed_ids);
+    }
     let canceled = h
         .sessions
         .lock()
@@ -520,6 +537,9 @@ pub fn disconnect(h: &Shared, client: Option<&str>) {
         .partition(|(id, _)| client.is_some_and(|c| c != id));
     *monitors = kept;
     drop(monitors);
+    if removed.is_empty() {
+        return;
+    }
     // While their displays still exist to be named.
     for lease in removed.values() {
         if let Err(error) = display_arrangement::retain(&lease.current_output(), false) {
@@ -532,18 +552,7 @@ pub fn disconnect(h: &Shared, client: Option<&str>) {
     let _layout = layout_turn();
     // From what is left now, not from what this call left behind.
     let empty = h.monitors.lock().unwrap().is_empty();
-    let result = if empty {
-        display::restore_positions()
-    } else {
-        layout(h).and_then(|saved| {
-            if saved.placements.is_empty() {
-                Ok(())
-            } else {
-                display::apply_layout(&saved.compose(&nodes(h)?)?)
-            }
-        })
-    };
-    if let Err(error) = result {
+    if let Err(error) = restore_topology(empty) {
         tracing::warn!(%error,"remote display topology restoration failed");
     }
 }
@@ -567,78 +576,3 @@ fn device_render_config(
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod device_config_tests {
-    use super::*;
-
-    #[test]
-    fn remote_monitor_render_config_honors_per_device_adapter_overrides() {
-        let f = crate::state::test_support::Fixture::new();
-        {
-            let mut global = f.host.config.write().unwrap();
-            global
-                .values
-                .insert("adapter_name".into(), "Global GPU".into());
-            global
-                .values
-                .insert("adapter_pnp_id".into(), "PCI\\GLOBAL".into());
-        }
-        let mut client = f.client(u32::MAX);
-        client.extra.insert(
-            "config_overrides".into(),
-            serde_json::json!({
-                "adapter_name": "Device GPU",
-                "adapter_pnp_id": "PCI\\DEVICE",
-            }),
-        );
-
-        let effective = device_render_config(&f.host, Some(&client));
-        assert_eq!(effective.get("adapter_name", ""), "Device GPU");
-        assert_eq!(effective.get("adapter_pnp_id", ""), "PCI\\DEVICE");
-
-        let fallback = device_render_config(&f.host, None);
-        assert_eq!(fallback.get("adapter_name", ""), "Global GPU");
-        assert_eq!(fallback.get("adapter_pnp_id", ""), "PCI\\GLOBAL");
-    }
-
-    #[test]
-    fn upsert_inferred_placement_clears_primary_on_offline_client_so_layout_stays_valid() {
-        use butterpollo_media_policy::topology::{Alignment, Edge, Placement};
-        let mut layout = Layout::default();
-        layout.placements.insert(
-            "offline-client".into(),
-            Placement {
-                anchor_kind: Kind::Physical,
-                anchor_id: "mon1".into(),
-                edge: Edge::Right,
-                alignment: Alignment::Start,
-                gap_px: 0,
-                primary: true,
-                offset_px: Some(0),
-            },
-        );
-        let active_primary = Placement {
-            anchor_kind: Kind::Physical,
-            anchor_id: "mon1".into(),
-            edge: Edge::Left,
-            alignment: Alignment::Start,
-            gap_px: 0,
-            primary: true,
-            offset_px: Some(0),
-        };
-        assert!(upsert_inferred_placement(
-            &mut layout,
-            "active-client",
-            active_primary
-        ));
-        assert!(!layout.placements["offline-client"].primary);
-        assert!(layout.placements["active-client"].primary);
-        layout
-            .validate(
-                &["offline-client".into(), "active-client".into()],
-                &["mon1".into()],
-            )
-            .expect("layout must remain valid with exactly one primary client");
-    }
-}

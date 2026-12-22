@@ -153,10 +153,12 @@ fn feed(
 /// Streams `rounds` through the receiver, the decode queue and the decoder thread, and returns
 /// the allocations both threads made in the measured rounds. Each round fills the queue to
 /// its bound behind a decoder held on its first frame, then lets the decoder drain it.
+/// `recovered_per_round` is how many packets each measured round loses and rebuilds.
 fn allocations_in_steady_streaming(
     counter: &'static AtomicU64,
     receiver: VideoReceiver,
     rounds: &Rounds,
+    recovered_per_round: u64,
 ) -> u64 {
     let shared = Arc::new(VideoShared::new(receiver));
     let gate = Arc::new(Gate::default());
@@ -208,7 +210,7 @@ fn allocations_in_steady_streaming(
     assert_eq!(stats.frame_drops, 0);
     assert_eq!(
         stats.packets_recovered,
-        (ROUNDS - 1) as u64,
+        (ROUNDS - 1) as u64 * recovered_per_round,
         "one per round"
     );
     assert_eq!(shared.counters.queue_overflows.load(Ordering::Relaxed), 0);
@@ -241,7 +243,7 @@ fn h264_streaming_allocates_nothing_per_packet_or_frame() {
         })
         .collect();
     let receiver = VideoReceiver::new(config(0x1));
-    let allocations = allocations_in_steady_streaming(&ALLOCATIONS, receiver, &rounds);
+    let allocations = allocations_in_steady_streaming(&ALLOCATIONS, receiver, &rounds, 1);
     assert_eq!(
         allocations, 0,
         "allocations in {MEASURED} rounds of {ROUND} frames"
@@ -308,7 +310,152 @@ fn pyrowave_early_chunks_allocate_nothing_per_packet_or_frame() {
                 .collect()
         })
         .collect();
-    let allocations = allocations_in_steady_streaming(&ALLOCATIONS, records(true), &rounds);
+    let allocations = allocations_in_steady_streaming(&ALLOCATIONS, records(true), &rounds, 1);
+    assert_eq!(
+        allocations, 0,
+        "allocations in {MEASURED} rounds of {ROUND} frames"
+    );
+}
+
+/// One GF(2^16) frame's datagrams: a key frame or a P frame over 1000-byte shards (the largest
+/// a 1024-byte packet size leaves room for), one block.
+fn gf16_frame(number: u32, payload: &[u8]) -> Vec<Vec<u8>> {
+    crate::fec_gf16::tests::frame_packets(number, payload, 1000, 8192, 20)
+}
+
+/// One GF(2^16) frame over `slice`-byte shards in blocks of at most `per_block` data shards,
+/// optionally with its final block's packets arriving before every earlier block.
+fn gf16_frame_ordered(
+    number: u32,
+    payload: &[u8],
+    slice: usize,
+    per_block: usize,
+    final_block_first: bool,
+) -> Vec<Vec<u8>> {
+    let packets = crate::fec_gf16::tests::frame_packets(number, payload, slice, per_block, 20);
+    if !final_block_first {
+        return packets;
+    }
+    let mut final_block = Vec::new();
+    let mut earlier = Vec::new();
+    for packet in packets {
+        let header = rubylight_protocol::fec_gf16::parse_packet(&packet)
+            .expect("GF(2^16) packet")
+            .0;
+        if header.block_index + 1 == header.block_count {
+            final_block.push(packet);
+        } else {
+            earlier.push(packet);
+        }
+    }
+    final_block.extend(earlier);
+    final_block
+}
+
+/// `ROUNDS` rounds of `ROUND` GF(2^16) frames: a key frame, then P frames. With `lose`, one data
+/// packet of the second frame of every round is lost and rebuilt from the block's parity.
+fn gf16_rounds(lose: bool) -> Rounds {
+    (0..ROUNDS)
+        .map(|round| {
+            (0..ROUND)
+                .map(|n| {
+                    let payload = if n == 0 { h264_idr() } else { h264_p(4000) };
+                    let mut packets = gf16_frame((round * ROUND + n) as u32 + 1, &payload);
+                    if lose && n == 1 {
+                        packets.remove(1);
+                    }
+                    packets
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn gf16_receiver() -> VideoReceiver {
+    let mut receiver = VideoReceiver::new(config(0x1));
+    receiver.enable_gf16();
+    receiver
+}
+
+#[test]
+fn gf16_streaming_allocates_nothing_per_packet_or_frame() {
+    static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+    let rounds = gf16_rounds(false);
+    let allocations = allocations_in_steady_streaming(&ALLOCATIONS, gf16_receiver(), &rounds, 0);
+    assert_eq!(
+        allocations, 0,
+        "allocations in {MEASURED} rounds of {ROUND} frames"
+    );
+}
+
+#[test]
+fn gf16_streaming_with_loss_allocates_nothing_per_packet_or_frame() {
+    static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+    let rounds = gf16_rounds(true);
+    let allocations = allocations_in_steady_streaming(&ALLOCATIONS, gf16_receiver(), &rounds, 1);
+    assert_eq!(
+        allocations, 0,
+        "allocations in {MEASURED} rounds of {ROUND} frames"
+    );
+}
+
+/// An H.264-looking key payload of exactly `len` bytes, so the receiver's video depacketizer
+/// emits a frame of that size.
+fn gf16_idr_payload(len: usize) -> Vec<u8> {
+    let mut payload = vec![
+        0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1F, 0, 0, 0, 1, 0x68, 0xCE, 0x3C, 0x80, 0, 0, 0, 1, 0x65,
+    ];
+    let prefix = payload.len();
+    payload.extend((0..len - prefix).map(|i| (i % 251) as u8 | 1));
+    assert_eq!(payload.len(), len);
+    payload
+}
+
+#[test]
+fn gf16_multiblock_final_block_first_allocates_nothing_in_steady_state() {
+    static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+    // 9 data shards over 1000-byte shards in blocks of 8: block 0 has 8 data shards and the
+    // final block 1 has 1, but block 1 arrives first every frame.
+    let payload = gf16_idr_payload(9 * 1000 - 8);
+    let rounds: Rounds = (0..ROUNDS)
+        .map(|round| {
+            (0..ROUND)
+                .map(|n| {
+                    let number = (round * ROUND + n) as u32 + 1;
+                    gf16_frame_ordered(number, &payload, 1000, 8, true)
+                })
+                .collect()
+        })
+        .collect();
+    let allocations = allocations_in_steady_streaming(&ALLOCATIONS, gf16_receiver(), &rounds, 0);
+    assert_eq!(
+        allocations, 0,
+        "allocations in {MEASURED} rounds of {ROUND} frames"
+    );
+}
+
+#[test]
+fn gf16_alternating_frame_sizes_allocate_nothing_in_steady_state() {
+    static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
+    // Alternating 9-shard (blocks of 8 + 1) and 2-shard frames at the same 1000-byte shard size.
+    let large = gf16_idr_payload(9 * 1000 - 8);
+    let small = gf16_idr_payload(2 * 1000 - 8);
+    let rounds: Rounds = (0..ROUNDS)
+        .map(|round| {
+            (0..ROUND)
+                .map(|n| {
+                    let frame = round * ROUND + n;
+                    let payload = if frame.is_multiple_of(2) {
+                        &large
+                    } else {
+                        &small
+                    };
+                    gf16_frame_ordered(frame as u32 + 1, payload, 1000, 8, false)
+                })
+                .collect()
+        })
+        .collect();
+    let allocations = allocations_in_steady_streaming(&ALLOCATIONS, gf16_receiver(), &rounds, 0);
     assert_eq!(
         allocations, 0,
         "allocations in {MEASURED} rounds of {ROUND} frames"

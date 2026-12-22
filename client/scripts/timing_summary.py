@@ -66,14 +66,29 @@ def column(rows, name):
     return [v for v in (number(r, name) for r in rows) if v is not None]
 
 
+def unverified_display_time(row):
+    """Also recognize older Android recordings that counted future request echoes as shown."""
+    if row.get("status") == "render_time_unverified":
+        return True
+    requested = row.get("release_timestamp_ns")
+    if not requested or requested != row.get("render_ns"):
+        return False
+    delivered = number(row, "callback_received_ns")
+    return 0 < (delivered or 0) < (number(row, "render_ns") or 0)
+
+
 def summarize(rows):
     """Metric name -> {percentile: value}, plus shown_fps and rows."""
     result = {"rows": len(rows)}
+    unverified = any(unverified_display_time(row) for row in rows)
     for name, percentiles in METRICS.items():
-        values = column(rows, name)
+        values = [] if unverified and name.endswith("_to_present_ms") else column(rows, name)
         result[name] = {p: percentile(values, p) for p in percentiles}
     fps = column(rows, "shown_fps")
-    result["shown_fps"] = statistics.median(fps) if fps else rendered_fps(rows)
+    if unverified:
+        result["shown_fps"] = float("nan")
+    else:
+        result["shown_fps"] = statistics.median(fps) if fps else rendered_fps(rows)
     return result
 
 
@@ -91,7 +106,7 @@ def pooled(legs):
     column, or the render stamps for a leg without it), since each leg has its own clock."""
     result = summarize([row for rows in legs for row in rows])
     rates = [summarize(rows)["shown_fps"] for rows in legs]
-    rates = [r for r in rates if r == r]
+    # Missing or unverified display evidence on one leg must fail a comparison.
     if rates:
         result["shown_fps"] = sum(rates) / len(rates)
     return result

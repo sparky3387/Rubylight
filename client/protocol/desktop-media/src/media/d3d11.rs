@@ -521,7 +521,7 @@ impl DecodeBridge {
         !self.removal_logged.swap(true, Ordering::AcqRel)
     }
 
-    /// Flushes any off-thread `SlotLease::drop` reuse signal deferred to the presenting thread.
+    /// Flushes any off-thread `SharedFrame::drop` reuse signal deferred to the presenting thread.
     fn flush_pending_on_renderer(&self) {
         let _ = self.render_thread.set(std::thread::current().id());
         let want = self.pending_flush.load(Ordering::Acquire);

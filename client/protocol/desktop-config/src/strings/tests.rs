@@ -14,10 +14,20 @@ fn english_is_the_literal_and_german_is_looked_up() {
     assert_eq!(translate(Lang::De, "Add PC"), "PC hinzufügen");
     assert_eq!(translate(Lang::De, "Frame limiter"), "Bildratenbegrenzer");
     assert_eq!(translate(Lang::En, "Frame limiter"), "Frame limiter");
-    assert!(Lang::De.texts().any(|t| t == "Bildratenbegrenzer"), "fonts see the full table");
-    assert_eq!(translate(Lang::De, "text nobody translated"), "text nobody translated");
+    assert!(
+        Lang::De.texts().any(|t| t == "Bildratenbegrenzer"),
+        "fonts see the full table"
+    );
+    assert_eq!(
+        translate(Lang::De, "text nobody translated"),
+        "text nobody translated"
+    );
     with_lang(Lang::De, || assert_eq!(tr("Cancel"), "Abbrechen"));
-    assert_eq!(tr("Cancel"), "Cancel", "another test's language does not leak");
+    assert_eq!(
+        tr("Cancel"),
+        "Cancel",
+        "another test's language does not leak"
+    );
 }
 
 #[test]
@@ -27,17 +37,32 @@ fn placeholders_are_filled_in_order_or_by_index() {
     assert_eq!(fill("{{}} {}", &[&5]), "{} 5");
     assert_eq!(fill("no holes", &[&1]), "no holes");
     assert_eq!(fill("{}", &[]), "");
-    assert_eq!(fill("{10}", &[&0, &1, &2, &3, &4, &5, &6, &7, &8, &9, &"ten"]), "ten");
-    assert_eq!(fill("{bad} and {1a} and {}", &[&"first", &"second", &"third"]), "first and second and third");
-    assert_eq!(fill("{999999999999999999999999999999}", &[&"fallback"]), "fallback");
-    with_lang(Lang::De, || assert_eq!(trf("Remove {}?", &[&"Büro"]), "Büro entfernen?"));
+    assert_eq!(
+        fill("{10}", &[&0, &1, &2, &3, &4, &5, &6, &7, &8, &9, &"ten"]),
+        "ten"
+    );
+    assert_eq!(
+        fill("{bad} and {1a} and {}", &[&"first", &"second", &"third"]),
+        "first and second and third"
+    );
+    assert_eq!(
+        fill("{999999999999999999999999999999}", &[&"fallback"]),
+        "fallback"
+    );
+    with_lang(Lang::De, || {
+        assert_eq!(trf("Remove {}?", &[&"Büro"]), "Büro entfernen?")
+    });
 }
 
 #[test]
 fn lang_index_matches_langs_table_in_constant_time() {
     assert_eq!(Lang::all().count(), LANGS.len());
     for (expected_idx, &(lang, ..)) in LANGS.iter().enumerate() {
-        assert_eq!(lang.index(), expected_idx, "{lang:?} discriminant must match LANGS order");
+        assert_eq!(
+            lang.index(),
+            expected_idx,
+            "{lang:?} discriminant must match LANGS order"
+        );
         assert_eq!(LANGS[lang.index()].0, lang);
     }
 }
@@ -45,8 +70,16 @@ fn lang_index_matches_langs_table_in_constant_time() {
 #[test]
 fn the_language_setting_follows_the_system_only_on_auto() {
     let system = vec!["nl-nl".to_owned(), "de-at".to_owned(), "en".to_owned()];
-    assert_eq!(resolve(Language::System, &system), Lang::De, "the first language Nightjar has");
-    assert_eq!(resolve(Language::System, &["nl".to_owned()]), Lang::En, "else English");
+    assert_eq!(
+        resolve(Language::System, &system),
+        Lang::De,
+        "the first language Nightjar has"
+    );
+    assert_eq!(
+        resolve(Language::System, &["nl".to_owned()]),
+        Lang::En,
+        "else English"
+    );
     assert_eq!(resolve(Language::System, &[]), Lang::En);
     assert_eq!(resolve(Language::English, &system), Lang::En);
     assert_eq!(resolve(Language::German, &[]), Lang::De);
@@ -70,7 +103,10 @@ fn production(source: &str) -> &str {
             let Some(end) = rest.find(']') else { break };
             rest = rest[end + 1..].trim_start();
         }
-        if rest.starts_with("mod ") || rest.starts_with("pub mod ") || rest.starts_with("pub(crate) mod ") {
+        if rest.starts_with("mod ")
+            || rest.starts_with("pub mod ")
+            || rest.starts_with("pub(crate) mod ")
+        {
             return &source[..start];
         }
     }
@@ -84,6 +120,8 @@ fn literal(text: &str) -> Option<(String, usize)> {
     while let Some((at, c)) = chars.next() {
         match c {
             '"' => return Some((out, at + 1)),
+            // Rust folds CRLF in source into LF. Keep offsets in the original bytes.
+            '\r' if text.as_bytes().get(at + 1) == Some(&b'\n') => {}
             '\\' => match chars.next()?.1 {
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
@@ -136,7 +174,10 @@ fn char_literal_len(text: &str) -> Option<usize> {
     chars.next();
     match chars.next()? {
         '\\' => text.get(3..)?.find('\'').map(|end| end + 4),
-        c => text.get(1 + c.len_utf8()..)?.starts_with('\'').then_some(c.len_utf8() + 2),
+        c => text
+            .get(1 + c.len_utf8()..)?
+            .starts_with('\'')
+            .then_some(c.len_utf8() + 2),
     }
 }
 
@@ -149,27 +190,30 @@ struct Lexed {
 
 fn lex(source: &str) -> Lexed {
     let text = production(source);
+    let bytes = text.as_bytes();
     let mut code = String::with_capacity(text.len());
     let mut literals = Vec::new();
     let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
-        let Some(c) = rest.chars().next() else { break };
-        if rest.starts_with("//") {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'/' && bytes.get(i + 1) == Some(&b'/') {
+            let rest = &text[i..];
             let end = rest.find('\n').unwrap_or(rest.len());
-            code.push_str(&" ".repeat(end));
+            code.extend(std::iter::repeat_n(' ', end));
             i += end;
-        } else if rest.starts_with("/*") {
+        } else if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let rest = &text[i..];
             let end = rest.find("*/").map_or(rest.len(), |e| e + 2);
             for ch in rest[..end].chars() {
                 if ch == '\n' {
                     code.push('\n');
                 } else {
-                    code.push_str(&" ".repeat(ch.len_utf8()));
+                    code.extend(std::iter::repeat_n(' ', ch.len_utf8()));
                 }
             }
             i += end;
-        } else if c == '"' {
+        } else if b == b'"' {
+            let rest = &text[i..];
             let used = match literal(rest) {
                 Some((value, used)) => {
                     literals.push((i, value));
@@ -179,13 +223,26 @@ fn lex(source: &str) -> Lexed {
             };
             code.push_str(&rest[..used]);
             i += used;
-        } else if c == '\'' {
+        } else if b == b'\'' {
+            let rest = &text[i..];
             let used = char_literal_len(rest).unwrap_or(1);
             code.push_str(&rest[..used]);
             i += used;
+        } else if b.is_ascii() {
+            let start = i;
+            i += 1;
+            while i < bytes.len() {
+                let next = bytes[i];
+                if !next.is_ascii() || matches!(next, b'/' | b'"' | b'\'') {
+                    break;
+                }
+                i += 1;
+            }
+            code.push_str(&text[start..i]);
         } else {
-            code.push(c);
-            i += c.len_utf8();
+            let ch = text[i..].chars().next().unwrap();
+            code.push(ch);
+            i += ch.len_utf8();
         }
     }
     Lexed { code, literals }
@@ -231,35 +288,32 @@ fn split_args(after: &str) -> Vec<&str> {
 /// Helpers that translate their text arguments themselves, and how many of the arguments
 /// after the prefix are text: call sites pass the English literal.
 const HELPERS: [(&str, usize); 14] = [
-    ("quiet_button(ui, ", 1),
-    ("danger_button(ui, ", 1),
-    ("rows.section(ui, ", 1),
-    ("rows.group(ui, ", 1),
-    ("primary_button(ui, ", 1),
-    ("text_button(ui, ", 1),
-    ("header_button(ui, ", 1),
-    ("chip(ui, ", 1),
-    ("state_chip(ui, ", 1),
-    ("link_button(ui, ", 1),
-    ("section(ui, ", 1),
-    ("section_at(ui, ", 1),
-    ("row(ui, ", 2),
+    ("quiet_button(", 1),
+    ("danger_button(", 1),
+    ("rows.section(", 1),
+    ("rows.group(", 1),
+    ("primary_button(", 1),
+    ("text_button(", 1),
+    ("header_button(", 1),
+    ("chip(", 1),
+    ("state_chip(", 1),
+    ("link_button(", 1),
+    ("section(", 1),
+    ("section_at(", 1),
+    ("row(", 2),
     ("setting_row(", 2),
 ];
 
 /// The text arguments of the helper call that `prefix` starts at `start` in `code`.
+/// Handles both single-line and multiline rustfmt-wrapped calls.
 fn helper_args<'a>(code: &'a str, prefix: &str, start: usize) -> Vec<&'a str> {
-    let from = start + prefix.len();
+    let args = split_args(&code[start + prefix.len()..]);
+    if args.first().map(|arg| arg.trim()) != Some("ui") {
+        return Vec::new();
+    }
     // `setting_row(ui, s, layer, &["key"], "Label", "Description", ...)`
-    let args = if prefix == "setting_row(" {
-        match code[from..].find("], ") {
-            Some(end) if end < 200 => &code[from + end + 3..],
-            _ => return Vec::new(),
-        }
-    } else {
-        &code[from..]
-    };
-    split_args(args)
+    let skip = if prefix == "setting_row(" { 4 } else { 1 };
+    args.into_iter().skip(skip).collect()
 }
 
 fn offset_in(code: &str, part: &str) -> usize {
@@ -286,62 +340,93 @@ struct Marked {
 
 /// Every literal inside `tr(...)`, `trf(...)` and `en(...)`, and the text arguments of the
 /// translating helpers.
-fn marked() -> Vec<Marked> {
-    let mut found = Vec::new();
-    for (file, source) in SOURCES.into_iter().chain(MARKED_ONLY) {
-        let lexed = lex(source);
-        let code = lexed.code.as_str();
-        for call in ["tr(", "trf(", "en("] {
-            let mut from = 0;
-            while let Some(at) = code[from..].find(call) {
-                let start = from + at;
-                from = start + call.len();
-                if !starts_call(code, start) {
-                    continue;
-                }
-                let tail = code[from..].trim_start();
-                if tail.starts_with('"')
-                    && let Some((text, _)) = literal(tail) {
-                        found.push(Marked { file, text, line: line_of(code, start), at: offset_in(code, tail) });
+fn marked() -> &'static [Marked] {
+    static MARKED: std::sync::OnceLock<Vec<Marked>> = std::sync::OnceLock::new();
+    MARKED.get_or_init(|| {
+        let mut found = Vec::new();
+        for (file, source) in SOURCES.into_iter().chain(MARKED_ONLY) {
+            let lexed = lex(source);
+            let code = lexed.code.as_str();
+            for call in ["tr(", "trf(", "en("] {
+                let mut from = 0;
+                while let Some(at) = code[from..].find(call) {
+                    let start = from + at;
+                    from = start + call.len();
+                    if !starts_call(code, start) {
+                        continue;
                     }
-            }
-        }
-        for (prefix, count) in HELPERS {
-            let mut from = 0;
-            while let Some(at) = code[from..].find(prefix) {
-                let start = from + at;
-                from = start + prefix.len();
-                if !starts_call(code, start) {
-                    continue;
+                    let tail = code[from..].trim_start();
+                    if tail.starts_with('"')
+                        && let Some((text, _)) = literal(tail)
+                    {
+                        found.push(Marked {
+                            file,
+                            text,
+                            line: line_of(code, start),
+                            at: offset_in(code, tail),
+                        });
+                    }
                 }
-                for arg in helper_args(code, prefix, start).into_iter().take(count) {
-                    let arg = arg.trim();
-                    if arg.starts_with('"')
-                        && let Some((text, _)) = literal(arg) {
-                            found.push(Marked { file, text, line: line_of(code, start), at: offset_in(code, arg) });
+            }
+            for (prefix, count) in HELPERS {
+                let mut from = 0;
+                while let Some(at) = code[from..].find(prefix) {
+                    let start = from + at;
+                    from = start + prefix.len();
+                    if !starts_call(code, start) {
+                        continue;
+                    }
+                    for arg in helper_args(code, prefix, start).into_iter().take(count) {
+                        let arg = arg.trim();
+                        if arg.starts_with('"')
+                            && let Some((text, _)) = literal(arg)
+                        {
+                            found.push(Marked {
+                                file,
+                                text,
+                                line: line_of(code, start),
+                                at: offset_in(code, arg),
+                            });
                         }
+                    }
                 }
             }
         }
-    }
-    found
+        found
+    })
 }
 
 #[test]
 fn literal_reader_handles_escapes_and_line_joins() {
     assert_eq!(literal("\"a\\nb\" rest").unwrap().0, "a\nb");
+    assert_eq!(literal("\"a\r\nb\" rest").unwrap(), ("a\nb".to_owned(), 6));
     assert_eq!(literal("\"say \\\"hi\\\"\"").unwrap().0, "say \"hi\"");
     assert_eq!(literal("\"one \\\n      two\"").unwrap().0, "one two");
+    assert_eq!(literal("\"one \\\r\n      two\"").unwrap().0, "one two");
     assert_eq!(literal("\"\\u{b7}\"").unwrap().0, "\u{b7}");
 }
 
 #[test]
 fn the_lexer_blanks_comments_and_keeps_strings() {
     let lexed = lex("a(\"x // y\", '\"'); // tr(\"gone\")\n/* tr(\"also\") */ b<'a>(\"z\")");
-    assert!(!lexed.code.contains("gone") && !lexed.code.contains("also"), "{}", lexed.code);
-    assert_eq!(lexed.literals.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["x // y", "z"]);
+    assert!(
+        !lexed.code.contains("gone") && !lexed.code.contains("also"),
+        "{}",
+        lexed.code
+    );
+    assert_eq!(
+        lexed
+            .literals
+            .iter()
+            .map(|(_, t)| t.as_str())
+            .collect::<Vec<_>>(),
+        ["x // y", "z"]
+    );
     assert_eq!(lexed.code.lines().count(), 2, "lines stay where they were");
-    assert_eq!(split_args("\"a, b\", f(1, 2), ','), tail"), ["\"a, b\"", " f(1, 2)", " ','"]);
+    assert_eq!(
+        split_args("\"a, b\", f(1, 2), ','), tail"),
+        ["\"a, b\"", " f(1, 2)", " ','"]
+    );
 }
 
 #[test]
@@ -354,33 +439,146 @@ fn every_marked_text_has_an_entry_in_every_language() {
             .filter(|m| !table.contains_key(m.text.as_str()))
             .map(|m| format!("{}:{}: {:?}", m.file, m.line, m.text))
             .collect();
-        assert!(missing.is_empty(), "no {lang:?} for:\n{}", missing.join("\n"));
+        assert!(
+            missing.is_empty(),
+            "no {lang:?} for:\n{}",
+            missing.join("\n")
+        );
     }
 }
 
 /// Texts a language may leave in English: names, key caps, units and loanwords. Any other
 /// entry that equals its English is a label nobody translated ("Back" shipped that way).
 const SAME_IN_ENGLISH: &[&str] = &[
-    "Xbox", "PlayStation", "Nintendo", "HDR", "CPU", "GPU", "Guide", "Start", "Radeon Anti-Lag", "Radeon Chill", "Radeon Boost",
-    "Radeon Image Sharpening", "Enhanced Sync", "Frame Rate Target Control", "AMD Fluid Motion Frames", "Radeon Super Resolution",
-    "Rubylight {}", "NVIDIA GameStream", "Nightjar {}", "{} %", "Ctrl", "Shift", "Ctrl+F", "V-Sync", "{} ms", "{} fps", "{} nits", "OK",
-    "Share / Misc", "PIN", "Co-op", "Enter", "Del", "{} s", "{} min", "Stereo", "Codec", "Back / Select", "Software", "Video", "Audio",
-    "Jitter", "Offline", "PCs", "Streaming", "App", "Relay (DERP)", "Store", "Bitrate", "Debug", "Headset", "Overlay",
-    "Frame pacing", "Input-only", "Mouse", "Display ({} Hz)", "X / West", "Paddle 1", "Paddle 2", "Paddle 3", "Paddle 4", "Type",
-    "Options", "Axes", "Compact", "Micro", "Direct", "{} minutes", "Passphrase", "Home", "Upscaling", "Folder", "Layout", "Logs", "Link",
-    "5.1 surround", "7.1 surround", "7.1.4 surround", "Game Bar", "Collection", "Online", "Desktop", "Renderer", "PC",
-    "Low Latency Mode", "Smooth Motion", "PyroWave", "USB", "Decoder", "Image", "System", "Frame Warp", "RTX HDR", "RTX Video",
-    "Online · {}", "Internet (IPv6)", "Controller", "Details", "Standard", "Genre", "Genres", "{} h", "Vibration", "Installation",
+    "Xbox",
+    "PlayStation",
+    "Nintendo",
+    "HDR",
+    "CPU",
+    "GPU",
+    "Guide",
+    "Start",
+    "Radeon Anti-Lag",
+    "Radeon Chill",
+    "Radeon Boost",
+    "Radeon Image Sharpening",
+    "Enhanced Sync",
+    "Frame Rate Target Control",
+    "AMD Fluid Motion Frames",
+    "Radeon Super Resolution",
+    "Rubylight {}",
+    "NVIDIA GameStream",
+    "Nightjar {}",
+    "{} %",
+    "Ctrl",
+    "Shift",
+    "Ctrl+F",
+    "V-Sync",
+    "{} ms",
+    "{} fps",
+    "{} nits",
+    "OK",
+    "Share / Misc",
+    "PIN",
+    "Co-op",
+    "Enter",
+    "Del",
+    "{} s",
+    "{} min",
+    "Stereo",
+    "Codec",
+    "Back / Select",
+    "Software",
+    "Video",
+    "Audio",
+    "Jitter",
+    "Offline",
+    "PCs",
+    "Streaming",
+    "App",
+    "Relay (DERP)",
+    "Store",
+    "Bitrate",
+    "Debug",
+    "Headset",
+    "Overlay",
+    "Frame pacing",
+    "Input-only",
+    "Mouse",
+    "Display ({} Hz)",
+    "X / West",
+    "Paddle 1",
+    "Paddle 2",
+    "Paddle 3",
+    "Paddle 4",
+    "Type",
+    "Options",
+    "Axes",
+    "Compact",
+    "Micro",
+    "Direct",
+    "{} minutes",
+    "Passphrase",
+    "Home",
+    "Upscaling",
+    "Folder",
+    "Layout",
+    "Logs",
+    "Link",
+    "5.1 surround",
+    "7.1 surround",
+    "7.1.4 surround",
+    "Game Bar",
+    "Collection",
+    "Online",
+    "Desktop",
+    "Renderer",
+    "PC",
+    "Low Latency Mode",
+    "Smooth Motion",
+    "PyroWave",
+    "USB",
+    "Decoder",
+    "Image",
+    "System",
+    "Frame Warp",
+    "RTX HDR",
+    "RTX Video",
+    "Online · {}",
+    "Internet (IPv6)",
+    "Controller",
+    "Details",
+    "Standard",
+    "Genre",
+    "Genres",
+    "{} h",
+    "Vibration",
+    "Installation",
     "Wake-on-LAN",
-    "Trackpad", "Touchpad", "Multi-touch",
-    "Steam Controller", "Xbox One", "Xbox 360 (ViGEmBus)", "DualShock 4", "DualSense (USB/IP)", "Switch 2 Pro (USB/IP)", "DualShock 4 (ViGEmBus)",
+    "Trackpad",
+    "Touchpad",
+    "Multi-touch",
+    "Steam Controller",
+    "Xbox One",
+    "Xbox 360 (ViGEmBus)",
+    "DualShock 4",
+    "DualSense (USB/IP)",
+    "Switch 2 Pro (USB/IP)",
+    "DualShock 4 (ViGEmBus)",
 ];
 
 #[test]
 fn no_table_leaves_a_label_in_english() {
     for (lang, ..) in &LANGS[1..] {
-        let untranslated: Vec<&str> = lang.entries().filter(|(english, text)| english == text && !SAME_IN_ENGLISH.contains(english)).map(|e| e.0).collect();
-        assert!(untranslated.is_empty(), "the {lang:?} table leaves these in English: {untranslated:?}");
+        let untranslated: Vec<&str> = lang
+            .entries()
+            .filter(|(english, text)| english == text && !SAME_IN_ENGLISH.contains(english))
+            .map(|e| e.0)
+            .collect();
+        assert!(
+            untranslated.is_empty(),
+            "the {lang:?} table leaves these in English: {untranslated:?}"
+        );
     }
 }
 
@@ -390,38 +588,80 @@ fn no_table_leaves_a_label_in_english() {
 fn a_test_only_item_does_not_end_the_scanned_source() {
     let source = "fn a() {}\n#[cfg(test)]\nfn helper() {}\nfn b() { tr(\"kept\"); }\n#[cfg(test)]\n#[path = \"x.rs\"]\nmod tests;\nfn c() {}";
     let scanned = production(source);
-    assert!(scanned.contains("tr(\"kept\")") && scanned.contains("fn helper"), "{scanned}");
-    assert!(!scanned.contains("mod tests") && !scanned.contains("fn c"), "{scanned}");
-    assert_eq!(production("fn a() {}\n#[cfg(test)]\nmod tests {}"), "fn a() {}\n");
+    assert!(
+        scanned.contains("tr(\"kept\")") && scanned.contains("fn helper"),
+        "{scanned}"
+    );
+    assert!(
+        !scanned.contains("mod tests") && !scanned.contains("fn c"),
+        "{scanned}"
+    );
+    assert_eq!(
+        production("fn a() {}\n#[cfg(test)]\nmod tests {}"),
+        "fn a() {}\n"
+    );
     assert_eq!(production("fn a() {}"), "fn a() {}");
 }
 
 #[test]
 fn every_table_is_clean() {
-    let used: std::collections::HashSet<String> = marked().into_iter().map(|m| m.text).collect();
+    let used: std::collections::HashSet<&str> = marked().iter().map(|m| m.text.as_str()).collect();
     for (lang, ..) in &LANGS[1..] {
         let mut seen = std::collections::HashSet::new();
         for (english, text) in lang.entries() {
-            assert!(seen.insert(english), "{english:?} is in the {lang:?} table twice");
-            assert!(!english.trim().is_empty() && !text.trim().is_empty(), "{english:?} has an empty side in {lang:?}");
+            assert!(
+                seen.insert(english),
+                "{english:?} is in the {lang:?} table twice"
+            );
+            assert!(
+                !english.trim().is_empty() && !text.trim().is_empty(),
+                "{english:?} has an empty side in {lang:?}"
+            );
             let (e, t) = (placeholders(english), placeholders(text));
             let sorted = |p: &[(usize, bool)]| {
                 let mut indexes: Vec<usize> = p.iter().map(|p| p.0).collect();
                 indexes.sort_unstable();
                 indexes
             };
-            assert_eq!(sorted(&e), sorted(&t), "{{}} differ in {lang:?} {english:?}");
+            assert_eq!(
+                sorted(&e),
+                sorted(&t),
+                "{{}} differ in {lang:?} {english:?}"
+            );
             // With several placeholders a translation may need another order, so it names
             // the English argument each one shows: {0}, {1}, ...
             if e.len() > 1 {
-                assert!(t.iter().all(|p| p.1), "several placeholders need {{0}}, {{1}}, ... in {lang:?}: {english:?}");
+                assert!(
+                    t.iter().all(|p| p.1),
+                    "several placeholders need {{0}}, {{1}}, ... in {lang:?}: {english:?}"
+                );
             }
-            assert_eq!(english.starts_with(' '), text.starts_with(' '), "leading space differs in {lang:?} {english:?}");
-            assert_eq!(english.ends_with('\n'), text.ends_with('\n'), "trailing newline differs in {lang:?} {english:?}");
-            assert_eq!(english.matches('\n').count(), text.matches('\n').count(), "line breaks differ in {lang:?} {english:?}");
+            assert_eq!(
+                english.starts_with(' '),
+                text.starts_with(' '),
+                "leading space differs in {lang:?} {english:?}"
+            );
+            assert_eq!(
+                english.ends_with('\n'),
+                text.ends_with('\n'),
+                "trailing newline differs in {lang:?} {english:?}"
+            );
+            assert_eq!(
+                english.matches('\n').count(),
+                text.matches('\n').count(),
+                "line breaks differ in {lang:?} {english:?}"
+            );
         }
-        let unused: Vec<&str> = lang.entries().map(|(e, _)| e).filter(|e| !used.contains(*e)).collect();
-        assert!(unused.is_empty(), "{lang:?} entries no source uses (renamed English text?):\n{}", unused.join("\n"));
+        let unused: Vec<&str> = lang
+            .entries()
+            .map(|(e, _)| e)
+            .filter(|e| !used.contains(*e))
+            .collect();
+        assert!(
+            unused.is_empty(),
+            "{lang:?} entries no source uses (renamed English text?):\n{}",
+            unused.join("\n")
+        );
     }
 }
 
@@ -429,46 +669,114 @@ fn every_table_is_clean() {
 fn every_language_can_be_chosen_in_the_settings() {
     assert_eq!(Language::ALL[0], Language::System);
     let offered: Vec<Lang> = Language::ALL.iter().filter_map(|l| chosen(*l)).collect();
-    assert_eq!(offered, LANGS.map(|l| l.0), "the settings list every language once, in order");
+    assert_eq!(
+        offered,
+        LANGS.map(|l| l.0),
+        "the settings list every language once, in order"
+    );
 }
 
 #[test]
 fn the_system_code_picks_the_language_and_script() {
-    for code in ["zh-CN", "zh_CN", "zh-Hans", "zh-Hans-CN", "zh-SG", "zh", "zh-Hans-HK"] {
+    for code in [
+        "zh-CN",
+        "zh_CN",
+        "zh-Hans",
+        "zh-Hans-CN",
+        "zh-SG",
+        "zh",
+        "zh-Hans-HK",
+    ] {
         assert_eq!(from_code(code), Some(Lang::ZhHans), "{code}");
     }
-    for code in ["zh-TW", "zh_TW", "zh-Hant", "zh-Hant-TW", "zh-HK", "zh-MO", "zh-Hant-CN"] {
+    for code in [
+        "zh-TW",
+        "zh_TW",
+        "zh-Hant",
+        "zh-Hant-TW",
+        "zh-HK",
+        "zh-MO",
+        "zh-Hant-CN",
+    ] {
         assert_eq!(from_code(code), Some(Lang::ZhHant), "{code}");
     }
     assert_eq!(from_code("pt-BR"), Some(Lang::PtBr));
     assert_eq!(from_code("pt_br"), Some(Lang::PtBr));
     assert_eq!(from_code("vi-VN"), Some(Lang::Vi));
-    assert_eq!(resolve(Language::System, &["zh-tw".to_owned(), "en-us".to_owned()]), Lang::ZhHant);
+    assert_eq!(
+        resolve(Language::System, &["zh-tw".to_owned(), "en-us".to_owned()]),
+        Lang::ZhHant
+    );
     assert_eq!(from_code("de-AT"), Some(Lang::De));
     assert_eq!(from_code("en_US"), Some(Lang::En));
     assert_eq!(from_code("nl"), None);
     assert_eq!(from_code(""), None);
     for lang in LANGS.map(|l| l.0) {
-        assert_eq!(from_code(LANGS[lang.index()].1), Some(lang), "{lang:?} answers to its own code");
+        assert_eq!(
+            from_code(LANGS[lang.index()].1),
+            Some(lang),
+            "{lang:?} answers to its own code"
+        );
     }
 }
 
 #[test]
 fn no_shown_text_says_experimental_in_any_language() {
     // Features ship plainly (ux/labels.md); setting keys such as experimental_packed_444 are not text.
+    let all_marked = marked();
     let says = |text: &str| text.to_lowercase().contains("experiment");
-    let labelled: Vec<String> = marked().into_iter().map(|m| m.text).filter(|t| says(t)).collect();
-    assert!(labelled.is_empty(), "English text says Experimental:\n{}", labelled.join("\n"));
+    let labelled: Vec<&str> = all_marked
+        .iter()
+        .map(|m| m.text.as_str())
+        .filter(|t| says(t))
+        .collect();
+    assert!(
+        labelled.is_empty(),
+        "English text says Experimental:\n{}",
+        labelled.join("\n")
+    );
     // The word in each language, as its Android translation would say it.
-    let words = ["experiment", "expérimental", "sperimental", "eksperyment", "эксперимент", "експеримент", "deneysel", "実験", "실험", "实验", "實驗"];
+    let words = [
+        "experiment",
+        "expérimental",
+        "sperimental",
+        "eksperyment",
+        "эксперимент",
+        "експеримент",
+        "deneysel",
+        "実験",
+        "실험",
+        "实验",
+        "實驗",
+    ];
     for (lang, ..) in &LANGS[1..] {
-        let found: Vec<&str> = lang.entries().map(|(_, t)| t).filter(|t| words.iter().any(|w| t.to_lowercase().contains(w))).collect();
-        assert!(found.is_empty(), "{lang:?} text says Experimental:\n{}", found.join("\n"));
+        let found: Vec<&str> = lang
+            .entries()
+            .map(|(_, t)| t)
+            .filter(|t| {
+                let lower = t.to_lowercase();
+                words.iter().any(|w| lower.contains(w))
+            })
+            .collect();
+        assert!(
+            found.is_empty(),
+            "{lang:?} text says Experimental:\n{}",
+            found.join("\n")
+        );
     }
-    let shown = |file: &str, text: &str| marked().iter().any(|m| m.file == file && m.text == text);
-    for (file, text) in [("app/control_center/pages.rs", "Send image to PC"), ("app/control_center/pages.rs", "Copy PC image here"), ("ui/pages.rs", "Shared folders"),
-        ("ui/settings/video_sections.rs", "4:4:4 full color"), ("ui/pages.rs", "Co-op"), ("ui/settings/controls_sections.rs", "Seamless network roaming"), ("ui/settings/controller_section.rs", "USB forwarding")]
-    {
+    let shown = |file: &str, text: &str| all_marked.iter().any(|m| m.file == file && m.text == text);
+    for (file, text) in [
+        ("app/control_center/pages.rs", "Send image to PC"),
+        ("app/control_center/pages.rs", "Copy PC image here"),
+        ("ui/pages.rs", "Shared folders"),
+        ("ui/settings/video_sections.rs", "4:4:4 full color"),
+        ("ui/pages.rs", "Co-op"),
+        (
+            "ui/settings/controls_sections.rs",
+            "Seamless network roaming",
+        ),
+        ("ui/settings/controller_section.rs", "USB forwarding"),
+    ] {
         assert!(shown(file, text), "{file} shows {text:?}");
     }
 }
@@ -477,11 +785,27 @@ fn no_shown_text_says_experimental_in_any_language() {
 fn no_shown_text_names_a_mod() {
     // Nightjar never names a mod (GPL-3.0 section 7(e)); the co-op page says co-op.
     let names = |text: &str| text.contains("Nucleus");
-    let english: Vec<String> = marked().into_iter().map(|m| m.text).filter(|t| names(t)).collect();
-    assert!(english.is_empty(), "English text names a mod:\n{}", english.join("\n"));
+    let english: Vec<&str> = marked()
+        .iter()
+        .map(|m| m.text.as_str())
+        .filter(|t| names(t))
+        .collect();
+    assert!(
+        english.is_empty(),
+        "English text names a mod:\n{}",
+        english.join("\n")
+    );
     for (lang, ..) in &LANGS[1..] {
-        let found: Vec<&str> = lookup(*lang).values().copied().filter(|t| names(t)).collect();
-        assert!(found.is_empty(), "{lang:?} text names a mod:\n{}", found.join("\n"));
+        let found: Vec<&str> = lookup(*lang)
+            .values()
+            .copied()
+            .filter(|t| names(t))
+            .collect();
+        assert!(
+            found.is_empty(),
+            "{lang:?} text names a mod:\n{}",
+            found.join("\n")
+        );
     }
 }
 
@@ -566,7 +890,9 @@ fn same_everywhere(text: &str) -> bool {
 
 /// The bare literal a UI call starts at `text`, which begins with the quote.
 fn bare(text: &str) -> Option<String> {
-    literal(text).map(|(t, _)| t).filter(|t| !same_everywhere(t))
+    literal(text)
+        .map(|(t, _)| t)
+        .filter(|t| !same_everywhere(t))
 }
 
 /// The bare literals a text argument is made of: the literal itself, the format string of a
@@ -577,7 +903,10 @@ fn bare_in(arg: &str) -> Vec<String> {
         return bare(arg).into_iter().collect();
     }
     if let Some(rest) = arg.strip_prefix("format!(") {
-        return split_args(rest).first().map(|first| bare_in(first)).unwrap_or_default();
+        return split_args(rest)
+            .first()
+            .map(|first| bare_in(first))
+            .unwrap_or_default();
     }
     if arg.starts_with("if ") {
         let mut out = Vec::new();
@@ -593,14 +922,16 @@ fn bare_in(arg: &str) -> Vec<String> {
 }
 
 /// `file:line: text` for every bare literal in the text argument of one of `calls`.
-fn bare_texts(file: &str, source: &str, calls: &[(&str, usize)]) -> Vec<String> {
-    let lexed = lex(source);
-    let code = lexed.code.as_str();
+fn bare_texts_in(file: &str, code: &str, calls: &[(&str, usize)]) -> Vec<String> {
     let mut found = Vec::new();
     for (call, which) in calls {
         for (start, _) in code.match_indices(call) {
             let args = split_args(&code[start + call.len()..]);
-            let arg = if *which == LAST { args.last() } else { args.get(*which) };
+            let arg = if *which == LAST {
+                args.last()
+            } else {
+                args.get(*which)
+            };
             for text in arg.map(|arg| bare_in(arg)).unwrap_or_default() {
                 found.push(format!("{file}:{}: {text:?}", line_of(code, start)));
             }
@@ -609,18 +940,39 @@ fn bare_texts(file: &str, source: &str, calls: &[(&str, usize)]) -> Vec<String> 
     found
 }
 
+/// `file:line: text` for every bare literal in the text argument of one of `calls`.
+fn bare_texts(file: &str, source: &str, calls: &[(&str, usize)]) -> Vec<String> {
+    let lexed = lex(source);
+    bare_texts_in(file, &lexed.code, calls)
+}
+
 #[test]
 fn no_text_is_left_in_the_ui_code() {
     let mut found = Vec::new();
     for (file, source) in SOURCES {
-        found.extend(bare_texts(file, source, &TEXT_CALLS));
-        // A formatted text passed to a helper is looked up as a whole and never found.
         let lexed = lex(source);
+        found.extend(bare_texts_in(file, &lexed.code, &TEXT_CALLS));
+        // A formatted text passed to a helper is looked up as a whole and never found.
         for (prefix, count) in HELPERS {
             for (start, _) in lexed.code.match_indices(prefix) {
-                for arg in helper_args(&lexed.code, prefix, start).into_iter().take(count) {
-                    if arg.trim_start().trim_start_matches('&').starts_with("format!(") && !bare_in(arg).is_empty() {
-                        found.push(format!("{file}:{}: format! in {}", line_of(&lexed.code, start), prefix.trim_end_matches(", ")));
+                if !starts_call(&lexed.code, start) {
+                    continue;
+                }
+                for arg in helper_args(&lexed.code, prefix, start)
+                    .into_iter()
+                    .take(count)
+                {
+                    if arg
+                        .trim_start()
+                        .trim_start_matches('&')
+                        .starts_with("format!(")
+                        && !bare_in(arg).is_empty()
+                    {
+                        found.push(format!(
+                            "{file}:{}: format! in {}",
+                            line_of(&lexed.code, start),
+                            prefix.trim_end_matches('(')
+                        ));
                     }
                 }
             }
@@ -638,15 +990,43 @@ fn no_text_is_left_in_the_ui_code() {
 fn the_scan_finds_what_it_is_meant_to_find() {
     let found = |code: &str| bare_texts("t.rs", code, &TEXT_CALLS);
     assert_eq!(found("ui.colored_label(ERROR, \"Broken\");").len(), 1);
-    assert_eq!(found("ui.label(\n    RichText::new(\n        \"Broken\"));").len(), 1);
+    assert_eq!(
+        found("ui.label(\n    RichText::new(\n        \"Broken\"));").len(),
+        1
+    );
     assert_eq!(found("ui.add(Label::new(\"Broken\"));").len(), 1);
     assert_eq!(found("painter.text(p, A, \"Broken\", f, c);").len(), 1);
     assert_eq!(found("ui.radio_value(&mut v, 1, \"Broken\");").len(), 1);
     assert_eq!(found("r.on_disabled_hover_text(\"Broken\");").len(), 1);
     assert_eq!(found("ui.label(format!(\"Broken {}\", x));").len(), 1);
-    assert_eq!(found("show_toast(if a { \"One\" } else { \"Two\" });").len(), 2);
-    assert!(found("ui.label(tr(\"Fine\")); ui.small(format!(\"{}\", x)); // ui.label(\"x\")").is_empty());
+    assert_eq!(
+        found("show_toast(if a { \"One\" } else { \"Two\" });").len(),
+        2
+    );
+    assert!(
+        found("ui.label(tr(\"Fine\")); ui.small(format!(\"{}\", x)); // ui.label(\"x\")")
+            .is_empty()
+    );
     assert!(found("ui.label(trf(\"Fine {}\", &[&x])); ui.label(\"1:2\");").is_empty());
+    let multi_row = "row(\n    ui,\n    \"Title\",\n    \"Detail\",\n    |ui| {},\n)";
+    assert_eq!(
+        helper_args(multi_row, "row(", 0)
+            .into_iter()
+            .take(2)
+            .map(str::trim)
+            .collect::<Vec<_>>(),
+        ["\"Title\"", "\"Detail\""]
+    );
+    let multi_setting = "setting_row(\n    ui,\n    s,\n    rows,\n    &[\"key\"],\n    \"Label\",\n    \"Help\",\n    |ui, s| {},\n)";
+    assert_eq!(
+        helper_args(multi_setting, "setting_row(", 0)
+            .into_iter()
+            .take(2)
+            .map(str::trim)
+            .collect::<Vec<_>>(),
+        ["\"Label\"", "\"Help\""]
+    );
+    assert!(helper_args("row(other, \"NotUi\", \"Skip\")", "row(", 0).is_empty());
 }
 
 #[test]
@@ -665,14 +1045,26 @@ fn windows_and_headers_keep_their_ids_across_languages() {
             }
         }
         for (at, _) in lexed.code.match_indices("from_label(") {
-            found.push(format!("{file}:{}: ComboBox::from_label takes its id from the label", line_of(&lexed.code, at)));
+            found.push(format!(
+                "{file}:{}: ComboBox::from_label takes its id from the label",
+                line_of(&lexed.code, at)
+            ));
         }
     }
-    assert!(found.is_empty(), "give these an explicit id:
-{}", found.join("
-"));
+    assert!(
+        found.is_empty(),
+        "give these an explicit id:
+{}",
+        found.join(
+            "
+"
+        )
+    );
     let source = lex("egui::Window::new(tr(\"T\")).anchor(a).show(&ctx, |ui| {});").code;
-    assert!(!source.split(".show(").next().unwrap().contains(".id("), "the check can fail");
+    assert!(
+        !source.split(".show(").next().unwrap().contains(".id("),
+        "the check can fail"
+    );
 }
 
 #[test]
@@ -683,11 +1075,19 @@ fn match_arm_texts_in_radeon_go_through_en() {
         for (at, _) in lexed.code.match_indices("=> ") {
             let tail = lexed.code[at + 3..].trim_start();
             if tail.starts_with('"') && bare(tail).is_some() {
-                found.push(format!("{file}:{}: {}", line_of(&lexed.code, at), tail.lines().next().unwrap_or("")));
+                found.push(format!(
+                    "{file}:{}: {}",
+                    line_of(&lexed.code, at),
+                    tail.lines().next().unwrap_or("")
+                ));
             }
         }
     }
-    assert!(found.is_empty(), "match arms with a bare text, wrap it in en():\n{}", found.join("\n"));
+    assert!(
+        found.is_empty(),
+        "match arms with a bare text, wrap it in en():\n{}",
+        found.join("\n")
+    );
 }
 
 #[test]
@@ -696,7 +1096,8 @@ fn a_translated_text_is_not_used_bare() {
     // tr(), trf(), en() or a helper's text argument would show in English. The stream
     // overlay's labels stay English and are not read here.
     let table = lookup(Lang::De);
-    let at: std::collections::HashSet<(&str, usize)> = marked().iter().map(|m| (m.file, m.at)).collect();
+    let at: std::collections::HashSet<(&str, usize)> =
+        marked().iter().map(|m| (m.file, m.at)).collect();
     let mut found = Vec::new();
     for (file, source) in SOURCES {
         let lexed = lex(source);
@@ -711,26 +1112,50 @@ fn a_translated_text_is_not_used_bare() {
             }
         }
     }
-    assert!(found.is_empty(), "translated text used without tr():\n{}", found.join("\n"));
+    assert!(
+        found.is_empty(),
+        "translated text used without tr():\n{}",
+        found.join("\n")
+    );
 }
 
 /// Android names the keys of a stream hotkey as these tables do, so both clients write a chord alike.
 #[test]
 fn android_names_the_hotkey_keys_as_these_tables_do() {
     let folders = [
-        (Lang::En, "values"), (Lang::De, "values-de"), (Lang::Es, "values-es"), (Lang::Fr, "values-fr"),
-        (Lang::It, "values-it"), (Lang::Ja, "values-ja"), (Lang::Ko, "values-ko"), (Lang::Pl, "values-pl"),
-        (Lang::PtBr, "values-pt-rBR"), (Lang::Ru, "values-ru"), (Lang::Tr, "values-tr"), (Lang::Uk, "values-uk"),
-        (Lang::Vi, "values-vi"), (Lang::ZhHans, "values-zh-rCN"), (Lang::ZhHant, "values-zh-rTW"),
+        (Lang::En, "values"),
+        (Lang::De, "values-de"),
+        (Lang::Es, "values-es"),
+        (Lang::Fr, "values-fr"),
+        (Lang::It, "values-it"),
+        (Lang::Ja, "values-ja"),
+        (Lang::Ko, "values-ko"),
+        (Lang::Pl, "values-pl"),
+        (Lang::PtBr, "values-pt-rBR"),
+        (Lang::Ru, "values-ru"),
+        (Lang::Tr, "values-tr"),
+        (Lang::Uk, "values-uk"),
+        (Lang::Vi, "values-vi"),
+        (Lang::ZhHans, "values-zh-rCN"),
+        (Lang::ZhHant, "values-zh-rTW"),
     ];
     assert_eq!(folders.len(), LANGS.len());
     let res = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../app/src/main/res");
     for (lang, folder) in folders {
         let path = res.join(folder).join("strings_stream_hotkeys.xml");
-        let xml = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-        for (name, key) in [("ctrl", "Ctrl"), ("shift", "Shift"), ("enter", "Enter"), ("del", "Del")] {
+        let xml =
+            std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        for (name, key) in [
+            ("ctrl", "Ctrl"),
+            ("shift", "Shift"),
+            ("enter", "Enter"),
+            ("del", "Del"),
+        ] {
             let open = format!("<string name=\"key_cap_{name}\">");
-            let start = xml.find(&open).unwrap_or_else(|| panic!("{folder} has no key_cap_{name}")) + open.len();
+            let start = xml
+                .find(&open)
+                .unwrap_or_else(|| panic!("{folder} has no key_cap_{name}"))
+                + open.len();
             let android = &xml[start..start + xml[start..].find("</string>").unwrap()];
             assert_eq!(android, translate(lang, key), "{folder} key_cap_{name}");
         }

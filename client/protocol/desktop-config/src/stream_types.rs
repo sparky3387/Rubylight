@@ -89,10 +89,7 @@ pub fn scaled_native_resolution(display: Display, scale_percent: u32) -> (u32, u
     nightjar_policy::resolution_scale::scaled(display.width, display.height, scale_percent)
 }
 
-/// The stream's resolution, rate and bitrate from the settings and display. The bitrate is the one
-/// for the chosen codec (`start_bitrate`), PyroWave's own while PyroWave is chosen, as the settings
-/// show it; a launch decides by what it offers the PC (`offers_pyrowave`).
-pub fn stream_mode(settings: &Settings, display: Display) -> (u32, u32, u32, u32) {
+fn resolved_stream_dimensions(settings: &Settings, display: Display) -> (u32, u32, u32) {
     let (mut w, mut h) = if settings.width == 0 || settings.height == 0 {
         scaled_native_resolution(display, settings.native_scale)
     } else {
@@ -105,7 +102,25 @@ pub fn stream_mode(settings: &Settings, display: Display) -> (u32, u32, u32, u32
     } else {
         settings.fps
     };
+    (w, h, fps)
+}
+
+/// The stream's resolution, rate and bitrate from the settings and display. The bitrate is the one
+/// for the chosen codec (`start_bitrate`), PyroWave's own while PyroWave is chosen, as the settings
+/// show it; a launch decides by what it offers the PC (`offers_pyrowave`).
+pub fn stream_mode(settings: &Settings, display: Display) -> (u32, u32, u32, u32) {
+    let (w, h, fps) = resolved_stream_dimensions(settings, display);
     (w, h, fps, start_bitrate(settings, w, h, fps, settings.codec.is_pyrowave(), 0))
+}
+
+/// Default bitrate for `settings` and `display` (`bitrate_kbps == 0`) without cloning [`Settings`].
+pub fn stream_mode_default_bitrate(settings: &Settings, display: Display) -> u32 {
+    let (w, h, fps) = resolved_stream_dimensions(settings, display);
+    if settings.codec.is_pyrowave() {
+        nightjar_policy::pyrowave::start_kbps(0, true, w, h, fps, 0)
+    } else {
+        config::default_bitrate_kbps(w, h, fps)
+    }
 }
 
 /// The bitrate a stream starts at: the chosen one, or the default for its size and frame rate. A

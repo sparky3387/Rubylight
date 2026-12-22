@@ -9,6 +9,7 @@ pub(in crate::stream) fn monitor_switch_allowed(s: &Session, config: &Config) ->
     s.launch.role == Role::Stream
         && s.launch.nucleus.is_none()
         && s.launch.guest().is_none()
+        && s.monitor_switch_eligible.load(Ordering::Acquire)
         && s.launch
             .client
             .allows(butterpollo_input_policy::input::KEYBOARD_PERMISSION)
@@ -99,8 +100,7 @@ fn switch_monitor(h: &Shared, control_wake: &Arc<UdpSocket>, s: &Arc<Session>, i
 
     #[cfg(any(test, feature = "test-support"))]
     let fixture_displays = h
-        .reconnect_fixture
-        .as_ref()
+        .reconnect_fixture()
         .map(|f| f.monitor_displays.lock().unwrap().clone());
     #[cfg(not(any(test, feature = "test-support")))]
     let fixture_displays: Option<Vec<String>> = None;
@@ -136,27 +136,13 @@ fn switch_monitor(h: &Shared, control_wake: &Arc<UdpSocket>, s: &Arc<Session>, i
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    if let Some(fixture) = &h.reconnect_fixture {
+    if let Some(fixture) = h.reconnect_fixture() {
         fixture
             .monitor_switches
             .lock()
             .unwrap()
             .push(selected.clone());
         apply_selection(h, control_wake, s, None, &selected);
-    }
-}
-
-fn owns_guest_game(h: &Shared, s: &Session) -> bool {
-    if butterpollo_session::state::device_uuid(&s.launch.client.uuid) != s.launch.client.uuid {
-        return false;
-    }
-    let current = h.current_app.lock().unwrap();
-    match current.as_ref() {
-        Some(app) => {
-            !app.background
-                && butterpollo_session::state::device_uuid(&app.owner) == s.launch.client.uuid
-        }
-        None => true,
     }
 }
 
@@ -167,53 +153,35 @@ fn apply_selection(
     prepared: Option<&crate::display_session::Ready>,
     selected: &str,
 ) {
-    let target_output = if let Some(prepared) = prepared {
+    if s.stopping() {
+        return;
+    }
+    if let Some(prepared) = prepared {
+        let Some((output, changed)) = prepared.apply_monitor_switch(h, s, selected) else {
+            tracing::debug!(
+                client = %s.launch.client.name,
+                selected = %selected,
+                "ignoring monitor switch after owner stream disconnected or changed"
+            );
+            return;
+        };
         let prepared_display = prepared.prepared_display_target().0;
-        let next_override = butterpollo_media_policy::monitor_switch::override_for_selection(
+        let overridden = butterpollo_media_policy::monitor_switch::override_for_selection(
             selected,
             &prepared_display,
-        );
-        let changed = prepared.set_monitor_override(next_override.clone());
-        let output = prepared.output();
+        )
+        .is_some();
         tracing::info!(
             client = %s.launch.client.name,
             selected = %selected,
             prepared = %prepared_display,
-            overridden = next_override.is_some(),
+            overridden,
+            output = %output,
             changed,
             "switched stream monitor"
         );
-        output
     } else {
-        selected.to_owned()
-    };
-    update_session_outputs(h, control_wake, s, &target_output, selected);
-}
-
-fn update_session_outputs(
-    h: &Shared,
-    control_wake: &Arc<UdpSocket>,
-    s: &Arc<Session>,
-    target_output: &str,
-    cursor_display: &str,
-) {
-    *s.output.write().unwrap() = target_output.to_owned();
-    s.client_cursor.follow_output(cursor_display);
-    let guests: Vec<Arc<Session>> = if owns_guest_game(h, s) {
-        h.sessions
-            .lock()
-            .unwrap()
-            .active
-            .values()
-            .filter(|other| other.launch.guest().is_some() && !other.stopping())
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
-    for guest in guests {
-        *guest.output.write().unwrap() = target_output.to_owned();
-        guest.client_cursor.follow_output(cursor_display);
+        crate::display_session::Ready::publish_monitor_switch_outputs(h, s, selected, selected);
     }
     let _ = control_wake.send(&[1]);
 }
@@ -241,6 +209,28 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::sync_channel(16);
 
         let f2 = VK_F1 + 1;
+        // Before display setup publishes eligibility, shortcuts pass through untouched.
+        peer.inputs = vec![
+            input::Input::Keyboard {
+                key: f2,
+                modifiers: MODIFIER_CTRL | MODIFIER_ALT | MODIFIER_SHIFT,
+                flags: 0,
+                down: true,
+            },
+            input::Input::Keyboard {
+                key: f2,
+                modifiers: 0,
+                flags: 0,
+                down: false,
+            },
+        ];
+        filter_input(&f.host, &mut peer, &session, &tx);
+        assert_eq!(peer.inputs.len(), 2);
+        assert!(rx.try_recv().is_err());
+
+        session
+            .monitor_switch_eligible
+            .store(true, Ordering::Release);
         peer.inputs = vec![
             input::Input::Keyboard {
                 key: VK_CONTROL,
@@ -331,11 +321,12 @@ mod tests {
         *remote.output.write().unwrap() = r"\\.\DISPLAY1".into();
 
         let shared = Arc::new(crate::display_session::MonitorOverride::default());
-        let ready = crate::display_session::test_support::retained_output(
+        let owner_prep = crate::display_session::test_support::active_output(
             &f.host,
             &Config::default(),
             r"\\.\DISPLAY1",
         );
+        let ready = owner_prep.display.clone();
         let guest_ready = crate::display_session::test_support::retained_output(
             &f.host,
             &Config::default(),
@@ -347,7 +338,10 @@ mod tests {
             &Config::default(),
             r"\\.\DISPLAY1",
         );
-        ready.bind_monitor_override(shared.clone(), true);
+        let owner_gen = ready.bind_monitor_override(shared.clone(), true).unwrap();
+        owner
+            .monitor_switch_generation
+            .store(owner_gen, Ordering::Release);
         guest_ready.bind_monitor_override(shared.clone(), false);
         earlier_owner_ready.bind_monitor_override(shared, true);
         {
@@ -389,11 +383,16 @@ mod tests {
             butterpollo_session::state::second_screen_uuid(&owner_launch.client.uuid);
         let screen2_launch = f.launch(screen2_client, Role::Stream);
         let screen2 = Session::new(screen2_launch, Default::default());
-        let screen2_ready = crate::display_session::test_support::retained_output(
+        let screen2_prep = crate::display_session::test_support::active_output(
             &f.host,
             &Config::default(),
             r"\\.\DISPLAY3",
         );
+        let screen2_ready = screen2_prep.display.clone();
+        let screen2_gen = screen2_ready.monitor_override_generation().unwrap();
+        screen2
+            .monitor_switch_generation
+            .store(screen2_gen, Ordering::Release);
         apply_selection(
             &f.host,
             &wake_tx,
@@ -415,5 +414,228 @@ mod tests {
         assert_eq!(*owner.output.read().unwrap(), r"\\.\DISPLAY1");
         assert_eq!(*guest.output.read().unwrap(), r"\\.\DISPLAY1");
         assert_eq!(*remote.output.read().unwrap(), r"\\.\DISPLAY1");
+    }
+
+    #[test]
+    fn apply_selection_updates_shared_scope_non_guest_followers_and_cursors() {
+        use butterpollo_input_policy::client_cursor::{CursorShapeRequest, Pointer};
+
+        let f = crate::state::test_support::Fixture::new();
+        let mut owner_client = f.client(u32::MAX);
+        owner_client.uuid = "device-a".into();
+        let owner_launch = f.launch(owner_client, Role::Stream);
+        let owner = Session::new(owner_launch.clone(), Default::default());
+
+        let mut peer_client = f.client(u32::MAX);
+        peer_client.uuid = "device-b".into();
+        let peer_launch = f.launch(peer_client, Role::Stream);
+        let peer = Session::new(peer_launch.clone(), Default::default());
+
+        let mut other_client = f.client(u32::MAX);
+        other_client.uuid = "device-c".into();
+        let other_launch = f.launch(other_client, Role::Stream);
+        let other = Session::new(other_launch.clone(), Default::default());
+
+        *owner.switch_scope.write().unwrap() = Some("shared-scope".into());
+        *peer.switch_scope.write().unwrap() = Some("shared-scope".into());
+        *other.switch_scope.write().unwrap() = Some("device-c".into());
+
+        *owner.output.write().unwrap() = r"\\.\DISPLAY1".into();
+        *peer.output.write().unwrap() = r"\\.\DISPLAY1".into();
+        *other.output.write().unwrap() = r"\\.\DISPLAY3".into();
+
+        // Arm client-drawn cursor sessions on peer and unrelated session, drain initial shape,
+        // and confirm only the shared-scope follower is re-queued when owner switches monitors.
+        let req = CursorShapeRequest {
+            enabled: true,
+            max_edge: 96,
+            want_position: false,
+            want_state: false,
+        }
+        .encode();
+        let pixels: Arc<[u8]> = Arc::from(vec![255u8; 4 * 4 * 4]);
+        let ptr = Pointer {
+            width: 4,
+            height: 4,
+            hotspot: [0, 0],
+            logic: false,
+            pixels: &pixels,
+        };
+        for (sess, disp) in [(&peer, r"\\.\DISPLAY1"), (&other, r"\\.\DISPLAY3")] {
+            assert_eq!(sess.client_cursor.on_request(&req, true, 1), Some(true));
+            assert!(sess.client_cursor.note(Some(ptr), disp));
+            assert!(
+                sess.client_cursor
+                    .take(1, Instant::now(), |_| Some(Ok(100)))
+                    .is_some()
+            );
+            assert!(!sess.client_cursor.queued());
+        }
+
+        let shared = Arc::new(crate::display_session::MonitorOverride::default());
+        let owner_prep = crate::display_session::test_support::active_output(
+            &f.host,
+            &Config::default(),
+            r"\\.\DISPLAY1",
+        );
+        let owner_ready = owner_prep.display.clone();
+        let peer_ready = crate::display_session::test_support::retained_output(
+            &f.host,
+            &Config::default(),
+            r"\\.\DISPLAY1",
+        );
+        let owner_gen = owner_ready
+            .bind_monitor_override(shared.clone(), true)
+            .unwrap();
+        owner
+            .monitor_switch_generation
+            .store(owner_gen, Ordering::Release);
+        peer_ready.bind_monitor_override(shared, false);
+        {
+            let mut sessions = f.host.sessions.lock().unwrap();
+            sessions
+                .active
+                .insert(owner_launch.id.clone(), owner.clone());
+            sessions.active.insert(peer_launch.id.clone(), peer.clone());
+            sessions
+                .active
+                .insert(other_launch.id.clone(), other.clone());
+        }
+
+        let wake_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        wake_rx.set_nonblocking(true).unwrap();
+        let wake_tx = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        wake_tx.connect(wake_rx.local_addr().unwrap()).unwrap();
+
+        apply_selection(
+            &f.host,
+            &wake_tx,
+            &owner,
+            Some(&owner_ready),
+            r"\\.\DISPLAY2",
+        );
+        assert_eq!(*owner.output.read().unwrap(), r"\\.\DISPLAY2");
+        assert_eq!(*peer.output.read().unwrap(), r"\\.\DISPLAY2");
+        assert!(peer.client_cursor.queued());
+        assert_eq!(*other.output.read().unwrap(), r"\\.\DISPLAY3");
+        assert!(!other.client_cursor.queued());
+    }
+
+    #[test]
+    fn apply_selection_rejects_in_flight_switch_after_last_owner_disconnects() {
+        let f = crate::state::test_support::Fixture::new();
+        let mut owner_client = f.client(u32::MAX);
+        owner_client.uuid = "device-a".into();
+        let owner_launch = f.launch(owner_client, Role::Stream);
+        let owner = Session::new(owner_launch.clone(), Default::default());
+
+        let mut peer_client = f.client(u32::MAX);
+        peer_client.uuid = "device-b".into();
+        let peer_launch = f.launch(peer_client, Role::Stream);
+        let peer = Session::new(peer_launch.clone(), Default::default());
+
+        *owner.switch_scope.write().unwrap() = Some("shared-scope".into());
+        *peer.switch_scope.write().unwrap() = Some("shared-scope".into());
+        *owner.output.write().unwrap() = r"\\.\DISPLAY1".into();
+        *peer.output.write().unwrap() = r"\\.\DISPLAY1".into();
+
+        let shared = Arc::new(crate::display_session::MonitorOverride::default());
+        let owner_prep = crate::display_session::test_support::active_output(
+            &f.host,
+            &Config::default(),
+            r"\\.\DISPLAY1",
+        );
+        let owner_ready = owner_prep.display.clone();
+        let peer_ready = crate::display_session::test_support::retained_output(
+            &f.host,
+            &Config::default(),
+            r"\\.\DISPLAY1",
+        );
+        let owner_gen = owner_ready
+            .bind_monitor_override(shared.clone(), true)
+            .unwrap();
+        owner
+            .monitor_switch_generation
+            .store(owner_gen, Ordering::Release);
+        peer_ready.bind_monitor_override(shared.clone(), false);
+        {
+            let mut sessions = f.host.sessions.lock().unwrap();
+            sessions
+                .active
+                .insert(owner_launch.id.clone(), owner.clone());
+            sessions.active.insert(peer_launch.id.clone(), peer.clone());
+        }
+
+        let wake_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        wake_rx.set_nonblocking(true).unwrap();
+        let wake_tx = Arc::new(UdpSocket::bind("127.0.0.1:0").unwrap());
+        wake_tx.connect(wake_rx.local_addr().unwrap()).unwrap();
+
+        // Owner disconnects while the worker still holds an upgraded `Arc<Ready>`.
+        drop(owner_prep);
+        apply_selection(
+            &f.host,
+            &wake_tx,
+            &owner,
+            Some(&owner_ready),
+            r"\\.\DISPLAY2",
+        );
+        assert!(!shared.is_set());
+        assert!(!owner_ready.has_monitor_override());
+        assert_eq!(owner_ready.output(), r"\\.\DISPLAY1");
+        assert_eq!(peer_ready.output(), r"\\.\DISPLAY1");
+        assert_eq!(*owner.output.read().unwrap(), r"\\.\DISPLAY1");
+        assert_eq!(*peer.output.read().unwrap(), r"\\.\DISPLAY1");
+        assert!(wake_rx.recv(&mut [0; 4]).is_err());
+
+        // Even if the same retained `Ready` resumes under a new session before the
+        // old session's worker runs (and before `owner.stopping()` is observed), the
+        // stale ownership generation must not mutate the resumed session's override.
+        let resumed_prep = owner_ready
+            .clone()
+            .resume(&f.host.directory, &Config::default(), Default::default())
+            .unwrap();
+        let resumed_gen = resumed_prep
+            .display
+            .bind_monitor_override(shared.clone(), true)
+            .unwrap();
+        assert_ne!(resumed_gen, owner_gen);
+
+        apply_selection(
+            &f.host,
+            &wake_tx,
+            &owner,
+            Some(&owner_ready),
+            r"\\.\DISPLAY2",
+        );
+        assert!(!shared.is_set());
+        assert!(!resumed_prep.display.has_monitor_override());
+        assert_eq!(resumed_prep.display.output(), r"\\.\DISPLAY1");
+        assert_eq!(peer_ready.output(), r"\\.\DISPLAY1");
+        assert_eq!(*peer.output.read().unwrap(), r"\\.\DISPLAY1");
+        assert!(wake_rx.recv(&mut [0; 4]).is_err());
+
+        // The resumed session itself, holding the new generation, can switch monitors.
+        let mut resumed_client = f.client(u32::MAX);
+        resumed_client.uuid = "device-a".into();
+        let resumed_launch = f.launch(resumed_client, Role::Stream);
+        let resumed_owner = Session::new(resumed_launch, Default::default());
+        *resumed_owner.switch_scope.write().unwrap() = Some("shared-scope".into());
+        *resumed_owner.output.write().unwrap() = r"\\.\DISPLAY1".into();
+        resumed_owner
+            .monitor_switch_generation
+            .store(resumed_gen, Ordering::Release);
+        apply_selection(
+            &f.host,
+            &wake_tx,
+            &resumed_owner,
+            Some(&resumed_prep.display),
+            r"\\.\DISPLAY2",
+        );
+        assert!(shared.is_set());
+        assert_eq!(resumed_prep.display.output(), r"\\.\DISPLAY2");
+        assert_eq!(*resumed_owner.output.read().unwrap(), r"\\.\DISPLAY2");
+        assert_eq!(*peer.output.read().unwrap(), r"\\.\DISPLAY2");
+        assert!(wake_rx.recv(&mut [0; 4]).is_ok());
     }
 }

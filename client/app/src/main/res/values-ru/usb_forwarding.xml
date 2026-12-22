@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">это устройство не смогло его открыть</string>
     <string name="usb_forwarding_code_invalid">его имя или адрес нельзя отправить</string>
     <string name="usb_forwarding_code_host">ПК недоступен</string>
+    <string name="usb_forwarding_hidden_button">Скрытые устройства</string>
+    <string name="usb_forwarding_hidden_title">Скрыть из перенаправления USB</string>
+    <string name="usb_forwarding_all_hidden">Все подключённые USB-устройства скрыты. Откройте «Скрытые устройства», чтобы снова показать их.</string>
 </resources>

@@ -10,7 +10,7 @@ use std::path::Path;
 use egui::epaint::{ClippedPrimitive, ImageData, Mesh, TextureId};
 use egui::{Color32, Pos2, Rect, TexturesDelta};
 
-use crate::live_glass::{level_size, Glass, Stage, LEVELS, LIVE_BACKDROP};
+use crate::live_glass::{Glass, LEVELS, LIVE_BACKDROP, Stage, level_size};
 
 struct Texture {
     size: [usize; 2],
@@ -31,8 +31,15 @@ impl Texture {
         let (x0, y0) = (x.floor(), y.floor());
         let (fx, fy) = (x - x0, y - y0);
         let (x0, y0) = (x0 as isize, y0 as isize);
-        let [a, b, c, d] = [self.texel(x0, y0), self.texel(x0 + 1, y0), self.texel(x0, y0 + 1), self.texel(x0 + 1, y0 + 1)];
-        std::array::from_fn(|i| (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy)
+        let [a, b, c, d] = [
+            self.texel(x0, y0),
+            self.texel(x0 + 1, y0),
+            self.texel(x0, y0 + 1),
+            self.texel(x0 + 1, y0 + 1),
+        ];
+        std::array::from_fn(|i| {
+            (a[i] * (1.0 - fx) + b[i] * fx) * (1.0 - fy) + (c[i] * (1.0 - fx) + d[i] * fx) * fy
+        })
     }
 
     /// This texture drawn over a whole target of `size`.
@@ -40,7 +47,10 @@ impl Texture {
         let mut pixels = Vec::with_capacity(size[0] * size[1]);
         for y in 0..size[1] {
             for x in 0..size[0] {
-                let uv = Pos2::new((x as f32 + 0.5) / size[0] as f32, (y as f32 + 0.5) / size[1] as f32);
+                let uv = Pos2::new(
+                    (x as f32 + 0.5) / size[0] as f32,
+                    (y as f32 + 0.5) / size[1] as f32,
+                );
                 let [r, g, b, a] = self.sample(uv).map(|v| (v * 255.0).round() as u8);
                 pixels.push(Color32::from_rgba_premultiplied(r, g, b, a));
             }
@@ -58,22 +68,41 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new(width: usize, height: usize) -> Self {
-        Self { width, height, pixels: vec![[0.0, 0.0, 0.0, 1.0]; width * height], textures: HashMap::new() }
+        Self {
+            width,
+            height,
+            pixels: vec![[0.0, 0.0, 0.0, 1.0]; width * height],
+            textures: HashMap::new(),
+        }
     }
 
     /// Takes the texture changes of a frame; call it for every frame from the first.
     pub fn update_textures(&mut self, delta: &TexturesDelta) {
-        for (id, change) in delta.set.iter().flat_map(|(id, changes)| changes.iter().map(move |c| (id, c))) {
+        for (id, change) in delta
+            .set
+            .iter()
+            .flat_map(|(id, changes)| changes.iter().map(move |c| (id, c)))
+        {
             let ImageData::Color(image) = &change.image;
             match change.pos {
                 None => {
-                    self.textures.insert(*id, Texture { size: image.size, pixels: image.pixels.clone() });
+                    self.textures.insert(
+                        *id,
+                        Texture {
+                            size: image.size,
+                            pixels: image.pixels.clone(),
+                        },
+                    );
                 }
                 Some([px, py]) => {
-                    let texture = self.textures.get_mut(id).expect("a patch to a known texture");
+                    let texture = self
+                        .textures
+                        .get_mut(id)
+                        .expect("a patch to a known texture");
                     for y in 0..image.size[1] {
                         for x in 0..image.size[0] {
-                            texture.pixels[(py + y) * texture.size[0] + px + x] = image.pixels[y * image.size[0] + x];
+                            texture.pixels[(py + y) * texture.size[0] + px + x] =
+                                image.pixels[y * image.size[0] + x];
                         }
                     }
                 }
@@ -88,11 +117,20 @@ impl Canvas {
     /// and the chrome samples its output.
     pub fn paint(&mut self, primitives: &[ClippedPrimitive], pixels_per_point: f32) {
         let mut glass = Glass::live();
-        glass.paint(&mut Page { canvas: self, ppp: pixels_per_point }, primitives, true);
+        glass.paint(
+            &mut Page {
+                canvas: self,
+                ppp: pixels_per_point,
+            },
+            primitives,
+            true,
+        );
     }
 
     fn draw(&mut self, clip: Rect, mesh: &Mesh, ppp: f32) {
-        let Some(texture) = self.textures.get(&mesh.texture_id) else { return };
+        let Some(texture) = self.textures.get(&mesh.texture_id) else {
+            return;
+        };
         let clip = [
             (clip.min.x * ppp).round().max(0.0) as usize,
             (clip.min.y * ppp).round().max(0.0) as usize,
@@ -110,10 +148,14 @@ impl Canvas {
     fn blur(&self) -> Texture {
         let scene = Texture {
             size: [self.width, self.height],
-            pixels: self.pixels.iter().map(|p| {
-                let [r, g, b, a] = p.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
-                Color32::from_rgba_premultiplied(r, g, b, a)
-            }).collect(),
+            pixels: self
+                .pixels
+                .iter()
+                .map(|p| {
+                    let [r, g, b, a] = p.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                    Color32::from_rgba_premultiplied(r, g, b, a)
+                })
+                .collect(),
         };
         LEVELS.iter().fold(scene, |from, &div| {
             let (w, h) = level_size((self.width as i32, self.height as i32), div);
@@ -183,7 +225,9 @@ fn fill_triangle(
     ppp: f32,
 ) {
     let mut p = v.map(|v| (v.pos.x * ppp, v.pos.y * ppp));
-    let edge = |a: (f32, f32), b: (f32, f32), x: f32, y: f32| (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0);
+    let edge = |a: (f32, f32), b: (f32, f32), x: f32, y: f32| {
+        (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0)
+    };
     let area = edge(p[0], p[1], p[2].0, p[2].1);
     if area == 0.0 {
         return;
@@ -200,11 +244,37 @@ fn fill_triangle(
     };
     let edges = [(p[1], p[2]), (p[2], p[0]), (p[0], p[1])];
     let own = edges.map(|(a, b)| owns(a, b));
-    let min_x = (p.iter().map(|p| p.0).fold(f32::MAX, f32::min).floor().max(0.0) as usize).max(clip[0]);
-    let max_x = (p.iter().map(|p| p.0).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(clip[2]);
-    let min_y = (p.iter().map(|p| p.1).fold(f32::MAX, f32::min).floor().max(0.0) as usize).max(clip[1]);
-    let max_y = (p.iter().map(|p| p.1).fold(f32::MIN, f32::max).ceil().max(0.0) as usize).min(clip[3]);
-    let colors = v.map(|v| [v.color.r(), v.color.g(), v.color.b(), v.color.a()].map(|c| f32::from(c) / 255.0));
+    let min_x = (p
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::MAX, f32::min)
+        .floor()
+        .max(0.0) as usize)
+        .max(clip[0]);
+    let max_x = (p
+        .iter()
+        .map(|p| p.0)
+        .fold(f32::MIN, f32::max)
+        .ceil()
+        .max(0.0) as usize)
+        .min(clip[2]);
+    let min_y = (p
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::MAX, f32::min)
+        .floor()
+        .max(0.0) as usize)
+        .max(clip[1]);
+    let max_y = (p
+        .iter()
+        .map(|p| p.1)
+        .fold(f32::MIN, f32::max)
+        .ceil()
+        .max(0.0) as usize)
+        .min(clip[3]);
+    let colors = v.map(|v| {
+        [v.color.r(), v.color.g(), v.color.b(), v.color.a()].map(|c| f32::from(c) / 255.0)
+    });
     for y in min_y..max_y {
         for x in min_x..max_x {
             let (cx, cy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -218,7 +288,9 @@ fn fill_triangle(
                 w[0] * v[0].uv.y + w[1] * v[1].uv.y + w[2] * v[2].uv.y,
             );
             let texel = texture.sample(uv);
-            let src: [f32; 4] = std::array::from_fn(|i| (w[0] * colors[0][i] + w[1] * colors[1][i] + w[2] * colors[2][i]) * texel[i]);
+            let src: [f32; 4] = std::array::from_fn(|i| {
+                (w[0] * colors[0][i] + w[1] * colors[1][i] + w[2] * colors[2][i]) * texel[i]
+            });
             let dst = &mut pixels[y * width + x];
             for i in 0..4 {
                 dst[i] = src[i] + dst[i] * (1.0 - src[3]);

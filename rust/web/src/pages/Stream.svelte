@@ -8,7 +8,9 @@
   import Panel from '../components/Panel.svelte';
   import Select from '../components/Select.svelte';
   import GuestPanel from '../components/stream/GuestPanel.svelte';
+  import { errorMessage as message } from '../lib/errors';
   import { backAfterRestart, confirmRestart } from '../components/maintenance/host';
+  import { confirmClose } from '../components/library/app';
   import { api, sessionCsrfToken } from '../lib/api';
   import { failed } from '../lib/feedback.svelte';
   import { link } from '../lib/router.svelte';
@@ -28,7 +30,8 @@
     type StreamOption,
   } from '../lib/webrtc/client';
   import { CursorController } from '../lib/webrtc/cursor';
-  import { buttonChanges, cropPadding, exitPointerLock, keyMessage, positionMessage, requestPointerLock, routePointer, shownSize, Wheel } from '../lib/webrtc/input';
+  import { CachedRect, cropPadding, exitPointerLock } from '../lib/webrtc/input';
+  import { createSurfaceInput } from '../lib/webrtc/surface-input';
   import { RefusedError } from '../lib/webrtc/signalling';
 
   // The socket opens on the click to connect, not with the page: one tab or browser holds it,
@@ -51,13 +54,38 @@
   let anyNetwork = $state(false);
   let apps = $state.raw<AppEntry[]>([]);
   let title = $state('');
+  let page = $state<HTMLDivElement>();
+  let bar = $state<HTMLDivElement>();
   let video = $state<HTMLVideoElement>();
   let surface = $state<HTMLDivElement>();
+  const videoRect = new CachedRect();
+  $effect(() => {
+    videoRect.setElement(video);
+    return () => videoRect.destroy();
+  });
+  // `<video>` in `/stream` sits in normal document flow below conditional banners and `.bar`,
+  // which can wrap or appear without changing `<video>`'s own size.
+  $effect(() => {
+    if (typeof ResizeObserver !== 'function') return;
+    const ro = new ResizeObserver(() => videoRect.invalidate());
+    if (page) ro.observe(page);
+    if (page?.parentElement) ro.observe(page.parentElement);
+    if (bar) ro.observe(bar);
+    return () => ro.disconnect();
+  });
+  $effect(() => {
+    void phase;
+    void status;
+    void error;
+    void quitting;
+    void muted;
+    void anyNetwork;
+    void pointerLocked;
+    void pointerLockPref;
+    videoRect.invalidate();
+  });
   let stream: ConsoleStream | null = null;
   let gone = false;
-  /** The mouse buttons the host holds, as a `MouseEvent.buttons` mask. */
-  let buttons = 0;
-  let wheelInput = new Wheel();
   let cursorCss = $state('');
   let surfaceFocused = $state(false);
   let canPointerLock = $state(false);
@@ -67,6 +95,23 @@
   /** What both this browser and the host can stream, and what the page asks for. */
   let options = $state.raw<StreamOption[]>([]);
   let choice = $state<Choice | null>(null);
+  const surfaceInput = createSurfaceInput({
+    isActive: () => phase === 'streaming',
+    getSurface: () => surface,
+    getVideo: () => video,
+    getStream: () => stream,
+    getVideoRect: () => videoRect,
+    getTargetSize: () => choice,
+    getPointerLockPref: () => pointerLockPref,
+    setPointerLockPref: (v) => (pointerLockPref = v),
+    getPointerLocked: () => pointerLocked,
+    setPointerLocked: (v) => (pointerLocked = v),
+    onKey: () => unmute(),
+    onPointerDown: () => {
+      videoRect.invalidate();
+      unmute();
+    },
+  });
 
   const CHOICE_KEY = 'butterpollo.stream';
   // A browser that blocks site data throws on localStorage: the choice then lasts for this visit.
@@ -110,15 +155,19 @@
 
   const live = $derived(phase === 'starting' || phase === 'streaming');
 
-  const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+
+  let checkSeq = 0;
 
   async function check() {
+    const seq = ++checkSeq;
     try {
       const config = await api.config.get();
+      if (gone || seq !== checkSeq) return;
       anyNetwork = String(config.origin_web_ui_allowed ?? '').trim() === 'wan';
       phase = on(config, 'webrtc_server', false) ? 'idle' : 'off';
       checked = true;
     } catch (cause) {
+      if (gone || seq !== checkSeq) return;
       error = message(cause);
       phase = 'failed';
     }
@@ -131,8 +180,11 @@
     late = false;
     try {
       const sessions = await api.sessions.status().catch(() => null);
+      if (gone) return;
       if ((sessions?.activeSessions ?? 0) > 0 && !(await confirmRestart())) return;
+      if (gone) return;
       const result = await api.config.patch({ webrtc_server: true });
+      if (gone) return;
       if (result.restart_required !== false) {
         turning = 'restarting';
         await api.host.restart();
@@ -141,9 +193,9 @@
           return;
         }
       }
-      await check();
+      if (!gone) await check();
     } catch (cause) {
-      failed('Streaming in this tab was not turned on', cause);
+      if (!gone) failed('Streaming in this tab was not turned on', cause);
     } finally {
       turning = null;
     }
@@ -235,8 +287,7 @@
     phase = 'starting';
     muted = false;
     video.muted = false;
-    buttons = 0;
-    wheelInput = new Wheel();
+    surfaceInput.reset();
     exitPointerLock();
     pointerLocked = false;
     cursor.reset();
@@ -281,17 +332,19 @@
 
   async function quit() {
     const current = stream;
-    if (!current) return;
+    if (quitting || !current || current.closed) return;
+    if (!(await confirmClose(title || 'the running game'))) return;
+    if (gone || stream !== current || current.closed) return;
     leave();
     quitting = true;
     try {
       await current.quit();
     } catch (cause) {
-      if (stream === current) error = message(cause);
+      if (!gone && stream === current) error = message(cause);
     } finally {
       quitting = false;
     }
-    void refreshApps();
+    if (!gone && stream === current) void refreshApps();
   }
 
   function fullscreen() {
@@ -311,102 +364,23 @@
     video.muted = muted = false;
   }
 
-  function syncPointerLock() {
-    const wasLocked = pointerLocked;
-    pointerLocked = surface != null && document.pointerLockElement === surface;
-    if (pointerLocked) {
-      if (document.activeElement !== surface) surface?.focus();
-    } else if (wasLocked) {
-      stream?.releaseAll();
-      buttons = 0;
-    }
-  }
-
-  function onPointerLockError() {
-    syncPointerLock();
-  }
-
-  function togglePointerLock(event?: MouseEvent) {
-    if (pointerLockPref) {
-      pointerLockPref = false;
-      exitPointerLock();
-      return;
-    }
-    const pointerType = (event as PointerEvent | undefined)?.pointerType;
-    if (pointerType === 'touch' || pointerType === 'pen') return;
-    pointerLockPref = true;
-    surface?.focus();
-    if (surface) void requestPointerLock(surface);
-  }
-
-  // Input goes to the host only while the picture has the focus.
-  function key(event: KeyboardEvent, down: boolean) {
-    if (phase !== 'streaming') return;
-    // Ctrl+Alt+Shift+Z gives the keyboard and mouse back to the page, as in Moonlight.
-    if (down && event.ctrlKey && event.altKey && event.shiftKey && event.code === 'KeyZ') {
-      event.preventDefault();
-      exitPointerLock();
-      surface?.blur();
-      return;
-    }
-    event.preventDefault();
-    unmute();
-    stream?.send(keyMessage(event.code, down));
-  }
-
-  function position(event: PointerEvent) {
-    if (phase !== 'streaming' || !video) return;
-    const size = { width: video.videoWidth, height: video.videoHeight };
-    const shown = choice ? shownSize(size, choice) : size;
-    stream?.send(positionMessage(event.clientX, event.clientY, video.getBoundingClientRect(), size, shown));
-  }
+  const syncPointerLock = () => surfaceInput.syncPointerLock();
+  const onPointerLockError = () => surfaceInput.syncPointerLock();
+  const togglePointerLock = (event?: MouseEvent) => surfaceInput.togglePointerLock(event);
+  const key = (event: KeyboardEvent, down: boolean) => surfaceInput.key(event, down);
+  const pointer = (event: PointerEvent) => surfaceInput.pointer(event);
+  const pressed = (mask: number) => surfaceInput.pressed(mask);
+  const wheel = (event: WheelEvent) => surfaceInput.wheel(event);
 
   $effect(() => {
     if (video && choice) return cropPadding(video, { width: choice.width, height: choice.height });
   });
 
-  /** Follows the buttons mask on every pointer event: a second button arrives as a move. */
-  function pointer(event: PointerEvent) {
-    if (phase !== 'streaming') return;
-    if (event.type === 'pointerdown') {
-      event.preventDefault();
-      unmute();
-      surface?.focus();
-    } else if (document.activeElement !== surface) {
-      return;
-    }
-    const route = routePointer(event, buttons, { pointerLockPref, pointerLocked });
-    if (route.kind === 'request-lock') {
-      if (surface) void requestPointerLock(surface);
-      return;
-    }
-    if (route.kind === 'relative') {
-      stream?.send(route.move);
-      for (const change of route.buttons) stream?.send(change);
-      buttons = route.mask;
-      return;
-    }
-    if (route.capture) surface?.setPointerCapture(event.pointerId);
-    position(event);
-    pressed(event.buttons);
-  }
-
-  function pressed(mask: number) {
-    for (const change of buttonChanges(buttons, mask)) stream?.send(change);
-    buttons = mask;
-  }
-
-  function wheel(event: WheelEvent) {
-    if (phase !== 'streaming' || document.activeElement !== surface) return;
-    event.preventDefault();
-    stream?.send(wheelInput.message(event.deltaX, event.deltaY, event.deltaMode));
-  }
-
   function blurred() {
     surfaceFocused = false;
     exitPointerLock();
     stream?.releaseAll();
-    buttons = 0;
+    surfaceInput.resetButtons();
   }
 
   onMount(() => {
@@ -431,7 +405,7 @@
   }}
 />
 
-<div class="page">
+<div class="page" bind:this={page}>
   <PageHeader title="Stream" subtitle="Play a game from this PC in this browser tab, with stereo sound, keyboard and mouse.">
   </PageHeader>
 
@@ -529,7 +503,7 @@
   {/if}
 
   <section class="player" hidden={!live} aria-label="Stream of {title}">
-    <div class="bar">
+    <div class="bar" bind:this={bar}>
       <span class="name">{title}</span>
       {#if status}<span class="muted" role="status">{status}</span>{/if}
       <span class="spacer"></span>
@@ -543,7 +517,7 @@
       {/if}
       <Button size="sm" icon="monitor" disabled={phase !== 'streaming'} onclick={fullscreen}>Full screen</Button>
       <Button size="sm" variant="secondary" onclick={disconnect}>Disconnect</Button>
-      <Button size="sm" variant="danger" icon="stop" onclick={quit}>Quit app</Button>
+      <Button size="sm" variant="danger" icon="stop" busy={quitting} disabled={quitting} onclick={quit}>Quit app</Button>
     </div>
     <!-- The picture takes every key and pointer event while it has the focus, as a game does. -->
     <!-- svelte-ignore a11y_no_noninteractive_tabindex, a11y_no_noninteractive_element_interactions -->
@@ -577,6 +551,13 @@
       {/if}
     </p>
   </section>
+
+  {#if live && choice && choice.codec !== 'h264'}
+    <p class="muted" role="status">
+      Guests watch this stream in their browser, which may not play {codecName(choice.codec)}. H.264 plays in every
+      browser — if a guest cannot join, switch the codec above to H.264.
+    </p>
+  {/if}
 
   {#if phase !== 'checking' && phase !== 'off' && phase !== 'failed'}
     <GuestPanel localStreaming={live} />

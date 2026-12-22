@@ -485,7 +485,9 @@ mod tests {
     fn healthy_high_bitrate_pyrowave_stream_never_clamps_and_recovers_to_full_rate() {
         // High-bitrate PyroWave streams (>800 Mbps: 4K60 900 Mbps, 4K120 1.49 Gbps, 2.5G 1.59 Gbps)
         // must never emit an unprovoked clamp down to 800 Mbps at t = 3 s on a 0%-loss link.
-        for initial_kbps in [900_000, 1_490_000, 1_592_525, 2_000_000, 2_831_156, 5_000_000, 8_000_000] {
+        for initial_kbps in [
+            900_000, 1_490_000, 1_592_525, 2_000_000, 2_831_156, 5_000_000, 8_000_000,
+        ] {
             let mut healthy = Bitrate::new(initial_kbps, 0, 0);
             assert_eq!(healthy.max_kbps(), initial_kbps);
             for second in 0..60 {
@@ -523,7 +525,10 @@ mod tests {
                 }
             }
         }
-        assert!(reached_full, "stream should recover back to 1,490,000 kbps, stopped at {prev}");
+        assert!(
+            reached_full,
+            "stream should recover back to 1,490,000 kbps, stopped at {prev}"
+        );
         assert_eq!(c.current_kbps(), 1_490_000);
     }
 
@@ -537,7 +542,11 @@ mod tests {
         assert_eq!(c.sample(&tick(3, 0.0)), None);
         assert_eq!(c.sample(&tick(4, 10.0)), Some(floor_4k60));
         c.applied(floor_4k60, 4000);
-        assert_eq!(c.sample(&tick(7, 10.0)), None, "already at PyroWave detail floor");
+        assert_eq!(
+            c.sample(&tick(7, 10.0)),
+            None,
+            "already at PyroWave detail floor"
+        );
 
         // Manual override to 1.59 Gbps preserves the PyroWave detail floor.
         c.overridden(1_592_525, 8000);
@@ -550,7 +559,11 @@ mod tests {
         at_floor.set_floor_kbps(floor_4k120);
         assert_eq!(at_floor.min_kbps(), floor_4k120 / 2);
         assert_eq!(at_floor.sample(&tick(3, 0.0)), None);
-        assert!(at_floor.sample(&tick(4, 10.0)).is_some_and(|kbps| kbps < floor_4k120));
+        assert!(
+            at_floor
+                .sample(&tick(4, 10.0))
+                .is_some_and(|kbps| kbps < floor_4k120)
+        );
     }
 
     /// An automatic reconnect starts again from the cut, below the same ceiling.

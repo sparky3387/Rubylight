@@ -196,3 +196,5 @@ pub mod stutter_report;
 pub mod timing_record;
 pub mod topology;
 pub mod virtual_output;
+pub mod wifi_keepawake;
+pub mod workstation;

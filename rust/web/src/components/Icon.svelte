@@ -33,6 +33,8 @@
     menu: 'M4 7h16M4 12h16M4 17h16',
     signout: 'M15 4h4v16h-4M10 8l-4 4 4 4M6 12h10',
     image: 'M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15.5 9.5h.01',
+    // A QR code: three finder squares and data modules on a 24-pixel grid.
+    qr: 'M2.5 2.5h7v7h-7zM5.5 5.5h1v1h-1zM14.5 2.5h7v7h-7zM17.5 5.5h1v1h-1zM2.5 14.5h7v7h-7zM5.5 17.5h1v1h-1zM12.5 12.5h.01M17 12.5h.01M19.5 12.5h.01M12.5 14.5h.01M15 14.5h.01M12.5 17h.01M17 17h.01M19.5 17h.01M15 19.5h.01M19.5 19.5h.01',
     upload: 'M12 16V5M7 10l5-5 5 5M5 20h14',
     copy: 'M9 9h11v11H9zM5 15H4V4h11v1',
     folder: 'M3 6h6l2 2h10v11H3z',

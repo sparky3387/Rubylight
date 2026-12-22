@@ -4,7 +4,7 @@
         android:importantForAccessibility="no">
         <com.limelight.ui.CoverCard android:id="@+id/conn_cover" android:layout_width="wrap_content" android:layout_height="wrap_content"
             android:layout_gravity="center" android:defaultFocusHighlightEnabled="false" android:descendantFocusability="blocksDescendants"
-            android:importantForAccessibility="yes">
+            android:importantForAccessibility="noHideDescendants">
             <com.limelight.ui.CoverFrame android:id="@+id/console_cover_frame" android:layout_width="160dp" android:layout_height="240dp">
                 <com.limelight.ui.PosterImageView android:id="@+id/conn_cover_image" android:layout_width="match_parent" android:layout_height="match_parent"
                     android:scaleType="centerCrop" android:importantForAccessibility="no" />

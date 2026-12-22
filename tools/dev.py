@@ -25,8 +25,8 @@ with <=40-line structured failure digests and each check's output in
 <log dir>/<run>/<check>.log with summary.json.
 Stops queueing new checks after failure unless --keep-going. Exits 1 if any check fails.
 """
-import argparse, concurrent.futures, dataclasses, datetime, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time, tomllib, uuid
-import build_lock, generated_docs
+import argparse, ast, concurrent.futures, dataclasses, datetime, hashlib, json, os, pathlib, re, shutil, subprocess, sys, tempfile, threading, time, tomllib, uuid
+import build_lock, code_map, generated_docs, log_digest
 from build_lock import StageLease, wait_child
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -36,15 +36,100 @@ def default_log_root():
     return build_lock.default_directory() / 'unified' / 'dev-check'
 
 
+DEFAULT_TOOLCHAIN_CHANNEL = '1.98.1'
+
+
+def pinned_toolchain_channel(root=ROOT):
+    """Pinned Rust toolchain channel from rust-toolchain.toml (e.g. '1.98.1')."""
+    try:
+        data = tomllib.loads((pathlib.Path(root) / 'rust-toolchain.toml').read_text(encoding='utf-8'))
+        channel = data.get('toolchain', {}).get('channel')
+        if isinstance(channel, str) and channel.strip():
+            return channel.strip()
+    except (OSError, ValueError):
+        pass
+    return DEFAULT_TOOLCHAIN_CHANNEL
+
+
 _IMPORT_LOG_ROOT = default_log_root()
 LOG_ROOT = _IMPORT_LOG_ROOT
-HOST_TOOLCHAIN = '1.98.1-x86_64-pc-windows-gnu'
+HOST_TOOLCHAIN = f'{pinned_toolchain_channel()}-x86_64-pc-windows-gnu'
 NEXTEST_CONFIG = '.config/nextest.toml'
-DIGEST_MAX_LINES = 40
+DIGEST_MAX_LINES = log_digest.DIGEST_MAX_LINES
 CLIENT_WORKSPACE = 'client/protocol'
+ANDROID_DEV_ABI = 'arm64-v8a'
+ANDROID_DEV_PROFILE = 'android-dev'
 # Files that change how every host crate builds.
 HOST_WIDE = ('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml', 'clippy.toml', '.cargo/',
              'rust/assets/version_info.rs')
+# Host workspace members that depend on Windows APIs or Windows host crates and cannot run on Linux/macOS.
+# Note: rust/vulkan-layer provides #[cfg(not(windows))] probe stubs and runs its unit tests on Linux.
+WINDOWS_ONLY_HOST_PREFIXES = (
+    'rust/windows/',
+    'rust/host',
+    'rust/setup',
+    'rust/probes',
+    'tests/host',
+    'tests/interop',
+)
+# Cross-crate files compiled directly by rust/setup/src/main.rs via #[path = "../../..."].
+# Because rust/setup does not declare a Cargo dependency on rust/windows/io, edits here must
+# explicitly pull rust/setup into host_dirs so dev.py catches standalone-compilation breaks.
+SETUP_PATH_INPUTS = (
+    'rust/core/media-policy/src/encoder_gpu.rs',
+    'rust/core/session/src/acl.rs',
+    'rust/core/session/src/host_service.rs',
+    'rust/core/session/src/version.rs',
+    'rust/core/src/update_files.rs',
+    'rust/windows/io/src/net_adapter.rs',
+    'rust/windows/io/src/wmi.rs',
+)
+# The probes package also contains Windows-only binaries. Select just the
+# portable workstation target when its fixtures or either contract changes.
+WORKSTATION_INPUTS = (
+    'rust/probes/Cargo.toml', 'rust/probes/src/workstation.rs', 'rust/probes/src/workstation/',
+    'rust/core/session/src/session/registry.rs',
+    'rust/core/session/src/workstation.rs', 'rust/core/session/src/workstation/',
+    'rust/core/media-policy/src/workstation.rs', 'rust/core/media-policy/src/workstation/',
+    'rust/host/stream/src/workstation.rs', 'rust/host/stream/src/workstation/',
+    'rust/host/stream/src/runtime.rs', 'rust/host/stream/src/nvhttp/launch.rs',
+    'rust/core/session/src/nucleus/mode.rs',
+    'rust/windows/io/src/tray.rs', 'rust/windows/io/src/tray/status.rs',
+    'rust/windows/graphics/src/capture/wgc/exact.rs',
+    'rust/windows/io/src/workstation.rs', 'rust/windows/io/src/workstation/',
+    'rust/windows/io/src/ipc/workstation.rs',
+    'rust/windows/io/src/audio_route/workstation.rs', 'rust/windows/io/src/audio_route/workstation/',
+    'rust/windows/io/src/process/spawn/workstation.rs', 'rust/windows/io/src/process/spawn/workstation/',
+    'client/protocol/client/src/work_audio.rs',
+    'client/protocol/client/src/work_input.rs',
+    'client/protocol/client/src/work_video.rs',
+    'client/protocol/client/src/work_files.rs',
+    'client/protocol/client/src/work_clipboard.rs',
+    'client/protocol/client/src/work_connection.rs',
+    'client/protocol/wire/src/work_bind.rs', 'client/protocol/wire/src/work_bind/',
+    'client/protocol/wire/src/work_audio.rs',
+    'client/protocol/wire/src/work_input.rs',
+    'client/protocol/wire/src/work_video.rs',
+    'client/protocol/wire/src/work_files.rs',
+    'client/protocol/wire/src/work_clipboard.rs', 'client/protocol/wire/src/work_clipboard/',
+    'client/protocol/native-api/src/workspace.rs', 'client/protocol/native-api/src/workstation_workspaces.rs',
+    'client/protocol/policy/src/workstation.rs', 'client/protocol/policy/src/workstation/',
+    'client/protocol/client/src/workspaces.rs', 'client/protocol/client/src/http/native_workstation_workspaces.rs',
+)
+WINDOWS_ONLY_DRIVER_DIRS = (
+    'rust/drivers/rubylight-vdisplay',
+    'rust/drivers/rubylight-vgamepad',
+)
+# rust/release Python test suites that exercise Windows-only APIs or PowerShell scripts.
+WINDOWS_ONLY_RELEASE_SUITES = frozenset({'test_release.py', 'test_linkspeed.py'})
+# Locale tables and validator checked by tools/i18n.py check.
+I18N_INPUTS = (
+    'rust/assets/locale/',
+    'client/protocol/desktop-config/src/strings/',
+    'client/app/src/main/res/values',
+    'tools/i18n.py',
+    'tools/i18n_glossary.json',
+)
 # The Windows service's workspace and what else goes into its executable
 # (rust/release/service_inputs.py), plus the toolchain and Cargo settings its
 # tests and clippy run with here.
@@ -56,12 +141,143 @@ SERVICE_INPUTS = ('rust/service/', 'rust/core/src/update_recovery.rs', 'rust/cor
 RELEASE_SUITES = ('test_release.py', 'test_gpu_hang.py', 'test_timing_report.py', 'test_cadence_matrix.py',
                   'test_user_idle.py', 'test_e2e_result.py')
 RELEASE_INPUTS = ('rust/release/', 'tools/nightjar_notes.py', '.github/workflows/rust-windows.yml') + SERVICE_INPUTS
+# Edits to shared plumbing run the full unittest suite even in --local mode.
+TOOLS_SHARED_PLUMBING = frozenset({
+    'dev.py', 'dev_cargo.py', 'dev.ps1', 'build_lock.py', 'log_digest.py',
+    'release_prep.py', 'requirements-test.txt',
+})
+RELEASE_SHARED_PLUMBING = frozenset({
+    'e2e.py', 'e2e_host.py', 'service_inputs.py', 'requirements-test.txt',
+})
 
 
 def release_suites(root=ROOT):
     """Discover all test_*.py suites in rust/release/ (falling back to RELEASE_SUITES)."""
     found = tuple(sorted(p.name for p in (root / 'rust/release').glob('test_*.py')))
     return found or RELEASE_SUITES
+
+
+def tool_suites(root=ROOT):
+    """Discover all test_*.py suites in tools/."""
+    return tuple(sorted(p.name for p in (root / 'tools').glob('test_*.py')))
+
+
+def _python_reverse_imports(directory):
+    """Map sibling filename -> set of *.py filenames in directory that reference it.
+
+    Scans AST imports (including level-1 relative imports) across all *.py files, and
+    quoted sibling filename references in test_*.py files so non-AST couplings (such as
+    `soak.ps1` or `runpy.run_path('e2e.py')`) are captured. Returns None on parse/read
+    failure so callers fail closed to the full suite.
+    """
+    base = pathlib.Path(directory)
+    try:
+        siblings = {p.name for p in base.iterdir() if p.is_file()}
+    except OSError:
+        return None
+    py_files = sorted(p for p in base.glob('*.py') if p.is_file())
+    tests = {p.name for p in py_files if p.name.startswith('test_')}
+    local_mods = {p.stem for p in py_files if not p.name.startswith('test_')}
+    sib_re = (
+        re.compile(r'(?<![A-Za-z0-9_.-])('
+                   + '|'.join(re.escape(n) for n in sorted(siblings, key=len, reverse=True))
+                   + r')(?![A-Za-z0-9_.-])')
+        if siblings else None
+    )
+    reverse = {name: set() for name in siblings}
+    for path in py_files:
+        try:
+            tree = ast.parse(path.read_text(encoding='utf-8'))
+        except (OSError, SyntaxError, ValueError):
+            return None
+        is_test = path.name in tests
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                targets = [alias.name.split('.')[0] for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                if node.level == 0 and node.module:
+                    targets = [node.module.split('.')[0]]
+                elif node.level == 1:
+                    targets = ([node.module.split('.')[0]] if node.module
+                               else [alias.name for alias in node.names])
+                else:
+                    continue
+            elif is_test and sib_re is not None and isinstance(node, ast.Constant) and isinstance(node.value, str):
+                for match in sib_re.finditer(node.value):
+                    ref = match.group(1)
+                    if ref != path.name:
+                        reverse[ref].add(path.name)
+                continue
+            else:
+                continue
+            for target in targets:
+                target_file = f'{target}.py'
+                if target in local_mods and target_file != path.name:
+                    reverse[target_file].add(path.name)
+    return reverse
+
+
+def select_python_tests(root, suite_dir, edited_paths, all_suites, shared_files=(), local=False):
+    """Return the unittest filenames to run for edited_paths under suite_dir.
+
+    Non-local runs, shared-plumbing edits (or reverse-edge escalations into them),
+    deleted/renamed files, parse errors, and unmapped files fall back to all_suites.
+    """
+    full = sorted(all_suites)
+    if not local or not edited_paths or not full:
+        return full
+    root_path = pathlib.Path(root)
+    suite_set = set(full)
+    shared_set = set(shared_files)
+    prefix = suite_dir.rstrip('/') + '/'
+    reverse = None
+    selected = set()
+    for raw in edited_paths:
+        path = posix(raw)
+        if not path.startswith(prefix):
+            return full
+        if not (root_path / path).is_file():
+            return full
+        rel = path[len(prefix):]
+        if rel in shared_set:
+            return full
+        if '/' in rel:
+            subdir = rel.split('/', 1)[0].replace('-', '_')
+            candidate = f'test_{subdir}.py'
+            if candidate in suite_set:
+                selected.add(candidate)
+                continue
+            return full
+        if rel.startswith('test_') and rel.endswith('.py'):
+            if rel in suite_set:
+                selected.add(rel)
+                continue
+            return full
+        if reverse is None:
+            reverse = _python_reverse_imports(root_path / suite_dir)
+            if reverse is None:
+                return full
+        hits = set()
+        stem = pathlib.PurePosixPath(rel).stem.replace('-', '_')
+        candidate = f'test_{stem}.py'
+        if candidate in suite_set:
+            hits.add(candidate)
+        seen_files = {rel}
+        stack = [rel]
+        while stack:
+            current = stack.pop()
+            for dep in reverse.get(current, ()):
+                if dep in shared_set:
+                    return full
+                if dep in suite_set:
+                    hits.add(dep)
+                elif dep not in seen_files:
+                    seen_files.add(dep)
+                    stack.append(dep)
+        if not hits:
+            return full
+        selected.update(hits)
+    return sorted(selected) if selected else full
 GRADLE_WIDE = ('client/build.gradle', 'client/settings.gradle', 'client/gradle.properties', 'client/gradle/',
                'client/app/build.gradle', 'client/app/proguard-rules.pro', 'client/app/src/main/res/',
                'client/app/src/main/AndroidManifest.xml')
@@ -78,11 +294,17 @@ class Check:
     items: list = dataclasses.field(default_factory=list)
     skip: str = ''
     check_only: list = dataclasses.field(default_factory=list)
+    binary: str = ''
+    features: list = dataclasses.field(default_factory=list)
 
     def describe(self):
         if self.skip:
             return self.skip
         base = ', '.join(self.items) if self.items else 'all'
+        if self.binary:
+            return f'{base} --bin {self.binary}'
+        if self.features:
+            base = f'{base} --features {",".join(self.features)}'
         if self.check_only:
             return f'{base} (+{len(self.check_only)} check-only)'
         return base
@@ -94,6 +316,7 @@ def posix(path):
 
 def workspace(root, manifest_dir):
     """Package name, directory and path dependencies of each workspace member."""
+    root = root.resolve()
     base = root / manifest_dir
     manifest = tomllib.loads((base / 'Cargo.toml').read_text(encoding='utf-8'))['workspace']
     members, defaults = {}, set()
@@ -106,8 +329,8 @@ def workspace(root, manifest_dir):
             for kind in ('dependencies', 'dev-dependencies', 'build-dependencies'):
                 for spec in table.get(kind, {}).values():
                     if isinstance(spec, dict) and 'path' in spec:
-                        deps.add(posix((directory / spec['path']).resolve().relative_to(root.resolve())))
-        rel = posix(directory.relative_to(root.resolve()))
+                        deps.add(posix((directory / spec['path']).resolve().relative_to(root)))
+        rel = posix(directory.relative_to(root))
         members[rel] = (package['package']['name'], deps)
         if member in manifest.get('default-members', manifest['members']):
             defaults.add(rel)
@@ -140,54 +363,147 @@ def under(path, entries):
     return any(path.startswith(e) if e.endswith('/') else path == e for e in entries)
 
 
+def is_windows_only_host_dir(rel):
+    """Whether a host workspace member directory requires Windows."""
+    rel = posix(rel).rstrip('/')
+    for prefix in WINDOWS_ONLY_HOST_PREFIXES:
+        if prefix.endswith('/'):
+            if rel.startswith(prefix):
+                return True
+        elif rel == prefix or rel.startswith(prefix + '/'):
+            return True
+    return False
+
+
+def android_sdk_dir(root=ROOT, env=None):
+    """Return an existing Android SDK root from env, client/local.properties, or ~/Android/Sdk."""
+    env = os.environ if env is None else env
+    for key in ('ANDROID_HOME', 'ANDROID_SDK_ROOT'):
+        val = env.get(key, '').strip()
+        if val and pathlib.Path(val).is_dir():
+            return pathlib.Path(val).resolve()
+    local_props = pathlib.Path(root) / 'client' / 'local.properties'
+    if local_props.is_file():
+        try:
+            for line in local_props.read_text(encoding='utf-8', errors='replace').splitlines():
+                stripped = line.strip()
+                if stripped.startswith('sdk.dir='):
+                    raw = stripped.split('=', 1)[1].strip().replace('\\:', ':').replace('\\\\', '\\')
+                    if raw and pathlib.Path(raw).is_dir():
+                        return pathlib.Path(raw).resolve()
+        except OSError:
+            pass
+    default_sdk = pathlib.Path.home() / 'Android' / 'Sdk'
+    if default_sdk.is_dir():
+        return default_sdk.resolve()
+    return None
+
+
+def _is_i18n_input(path):
+    return any(
+        path.startswith(entry) if (entry.endswith('/') or entry.endswith('values')) else path == entry
+        for entry in I18N_INPUTS
+    )
+
+
 def gradle_tests(root, sources):
     """Gradle --tests filters for the unit tests covering the changed app sources."""
-    tests = [p for p in (root / 'client/app/src').glob('test*/**/*') if p.suffix in ('.java', '.kt')]
-    names = {p: p.stem for p in tests}
+    src = root / 'client/app/src'
 
     def qualified(path):
-        parts = path.relative_to(root / 'client/app/src').parts
+        parts = path.relative_to(src).parts
         # src/<set>/<java|kotlin>/<package...>/<Class>.<ext>
         return '.'.join(parts[2:-1] + (path.stem,))
 
-    filters, uncovered = set(), []
+    filters, classes = set(), set()
     for source in sources:
-        path = root / source
-        if posix(source).split('/')[3].startswith('test'):  # a test itself
+        path = root / posix(source)
+        if path.relative_to(src).parts[0].startswith('test'):
             filters.add(qualified(path))
-            continue
-        # FooTest, else FooSomethingTest, else the tests that name Foo.
-        cls = path.stem
-        direct = [t for t, n in names.items() if re.fullmatch(re.escape(cls) + r'Tests?', n)]
-        if not direct:
-            direct = [t for t, n in names.items() if re.fullmatch(re.escape(cls) + r'[A-Z]\w*Tests?', n)]
-        if not direct:
-            word = re.compile(r'\b%s\b' % re.escape(cls))
-            direct = [t for t in tests if re.fullmatch(r'\w*Tests?', t.stem)
-                      and word.search(t.read_text(encoding='utf-8', errors='replace'))]
-        if direct:
-            filters.update(qualified(t) for t in direct)
         else:
-            uncovered.append(cls)
-    return sorted(filters), uncovered
+            classes.add(path.stem)
+    if not classes:
+        return sorted(filters), []
+
+    # Prefer FooTest(s) over FooSomethingTest(s), independently for each edited class.
+    exact, related, tests = {}, {}, []
+    for path in src.glob('test*/**/*'):
+        if path.suffix not in ('.java', '.kt'):
+            continue
+        match = re.fullmatch(r'(.*)Tests?', path.stem)
+        if not match:
+            continue
+        name = match[1]
+        if name in classes:
+            exact.setdefault(name, []).append(path)
+        for boundary in re.finditer(r'(?=[A-Z]\w*$)', name):
+            prefix = name[:boundary.start()]
+            if prefix in classes:
+                related.setdefault(prefix, []).append(path)
+        if re.fullmatch(r'\w*', name):
+            tests.append(path)
+    for cls in classes:
+        filters.update(qualified(t) for t in exact.get(cls, related.get(cls, ())))
+
+    # Fall back to whole-word references. Read each test at most once per plan, even
+    # when hundreds of production classes changed. Keep finding *all* referring tests.
+    pending = classes - exact.keys() - related.keys()
+    uncovered = pending.copy()
+    if pending:
+        # A single literal search is cheaper than tokenizing the whole tree.
+        words = {cls for cls in pending if re.fullmatch(r'\w+', cls)} if len(pending) > 1 else set()
+        literals = {cls: re.compile(r'\b%s\b' % re.escape(cls)) for cls in pending - words}
+        for test in tests:
+            body = test.read_text(encoding='utf-8', errors='replace')
+            found = words.intersection(re.findall(r'\w+', body)) if words else set()
+            found.update(cls for cls, pattern in literals.items() if cls in body and pattern.search(body))
+            if found:
+                filters.add(qualified(test))
+                uncovered.difference_update(found)
+    return sorted(filters), sorted(uncovered)
 
 
-def plan(paths, root=ROOT, fast=False, local=False):
+def crate_check(name, kind, members, affected, edited=()):
+    """Local runs test edits and compile their dependants. With no direct edit,
+    e.g. a shared dependency outside this workspace, test every affected crate."""
+    crates = {members[d][0] for d in affected}
+    direct = {members[d][0] for d in edited if d in affected}
+    tests = direct or crates
+    return Check(name, kind, sorted(tests), check_only=sorted(crates - tests))
+
+
+def plan(paths, root=ROOT, fast=False, local=False, platform=None):
     """The checks for a list of repository-relative paths, and the paths no check covers."""
+    platform = sys.platform if platform is None else platform
+    is_windows = platform == 'win32'
     paths = sorted({posix(p) for p in paths})
-    host, host_default = workspace(root, '.')
-    client, client_default = workspace(root, CLIENT_WORKSPACE)
-    # Directories outside the host workspace that host crates take by path (client/protocol/core).
-    host_external = {d for _, deps in host.values() for d in deps if d not in host}
+    # App, console, docs and tooling edits do not need either Cargo dependency graph.
+    # The host also consumes Nightjar crates by path, so protocol edits need both.
+    cargo_paths = [p for p in paths if not p.endswith('.md')
+                   and not p.startswith(('client/app/', 'docs/', 'tools/', 'rust/web/', 'rust/release/'))]
+    host = workspace(root, '.')[0] if cargo_paths else {}
+    client, client_default = {}, set()
+    if any(p.startswith(CLIENT_WORKSPACE + '/') for p in cargo_paths):
+        client, client_default = workspace(root, CLIENT_WORKSPACE)
+    host_paths = set(host).union(*(deps for _, deps in host.values()))
     interop = root / 'tests/interop'
     interop_in_host = 'tests/interop' in host
 
-    host_dirs, client_dirs, client_all, service = set(), set(), False, False
-    app_sources, gradle_all, web, release, tools, interop_hit, arch_hit, notes = [], False, False, set(), False, False, False, []
+    host_dirs, client_dirs, wdk_drivers = set(), set(), set()
+    app_sources, notes, release, release_paths, tools_paths = [], [], set(), [], []
+    release_full = False
+    client_all = service = gradle_all = web = tools = client_scripts = decky = interop_hit = arch_hit = i18n = code_map_hit = False
     for path in paths:
         hit = False
+        if code_map.is_checked_doc(path):
+            code_map_hit = True
+            hit = True
+            if path.startswith(code_map.SKILLS_DIR + '/'):
+                tools = True
+                tools_paths.append('tools/test_scaffold.py')
         if path.endswith('.md'):
-            notes.append(path)
+            if not hit and not generated_docs.affected([path]):
+                notes.append(path)
             continue
         if path.endswith(('.rs', '.java', '.kt', '.c', '.cpp', '.h', '.hpp', '.ts', '.svelte')):
             arch_hit = True
@@ -195,17 +511,24 @@ def plan(paths, root=ROOT, fast=False, local=False):
         if under(path, HOST_WIDE):
             host_dirs.update(host)
             hit = True
-        d = owner(path, set(host) | host_external)
+        d = owner(path, host_paths)
         if d:
             host_dirs.add(d)
             hit = True
             if d.startswith('rust/core') or d.startswith('rust/host'):
                 interop_hit = True
+        if path in SETUP_PATH_INPUTS and 'rust/setup' in host:
+            host_dirs.add('rust/setup')
+            hit = True
+        for drv in WINDOWS_ONLY_DRIVER_DIRS:
+            if path == drv or path.startswith(drv + '/'):
+                wdk_drivers.add(pathlib.PurePosixPath(drv).name)
+                hit = True
         if path in ('rust/core/src/update_recovery.rs', 'rust/core/src/update_files.rs', 'rust/core/src/state/file.rs') and 'rust/core/session' in host:
             host_dirs.add('rust/core/session')
             interop_hit = True
             hit = True
-        d = owner(path, set(client))
+        d = owner(path, client)
         if d or under(path, CLIENT_WIDE):
             if d:
                 client_dirs.add(d)
@@ -229,54 +552,97 @@ def plan(paths, root=ROOT, fast=False, local=False):
             web = True
             hit = True
         if under(path, RELEASE_INPUTS):
-            release.update(release_suites(root))
-            # The script's own suite, or the suite itself.
-            name = pathlib.PurePosixPath(path).name
-            for suite in (name, f'test_{name}'):
-                if path.startswith('rust/release/') and re.fullmatch(r'test_\w+\.py', suite) \
-                        and (root / 'rust/release' / suite).is_file():
-                    release.add(suite)
+            if path.startswith('rust/release/'):
+                release_paths.append(path)
+            else:
+                release_full = True
+            hit = True
+        if _is_i18n_input(path):
+            i18n = True
             hit = True
         if path.startswith('tools/'):
             tools = True
+            tools_paths.append(path)
+            if path == 'tools/code_map.py':
+                code_map_hit = True
+            hit = True
+        if (
+            (path.startswith(('.github/workflows/', 'client/.github/workflows/')) and path.endswith(('.yml', '.yaml')))
+            or path.startswith('client/.github/scripts/')
+        ):
+            tools = True
+            tools_paths.append('tools/test_ci.py')
+            hit = True
+        if path.startswith('client/scripts/'):
+            client_scripts = True
+            hit = True
+        if path.startswith('client/decky/'):
+            decky = True
             hit = True
         if not hit:
-            notes.append(path)
+            if not generated_docs.affected([path]):
+                notes.append(path)
 
+    if release_full:
+        release.update(release_suites(root))
+    elif release_paths:
+        release.update(select_python_tests(root, 'rust/release', release_paths, release_suites(root),
+                                           RELEASE_SHARED_PLUMBING, local=local))
+    tools_items = ['tools/test_*.py']
+    if tools and local:
+        all_tools = tool_suites(root)
+        narrowed = select_python_tests(root, 'tools', tools_paths, all_tools,
+                                       TOOLS_SHARED_PLUMBING, local=True)
+        if narrowed and narrowed != sorted(all_tools):
+            tools_items = narrowed
     checks = []
+    local_tests = local and not fast
     if host_dirs:
-        crates = sorted(host[d][0] for d in dependants(host, host_dirs) if d in host)
+        affected = dependants(host, host_dirs)
+        # Windows host adapters call into the session crate alongside the
+        # probe. Neither depends on the other, so include the portable
+        # integration check even when only an adapter changed.
+        workstation = not is_windows and 'rust/probes' in host and any(
+            under(path, WORKSTATION_INPUTS + HOST_WIDE) for path in cargo_paths)
+        if workstation:
+            affected.add('rust/probes')
         if interop_in_host and interop_hit:
-            crates = sorted(set(crates) | {host['tests/interop'][0]})
-        if local and not fast:
-            direct = sorted(host[d][0] for d in host_dirs if d in host)
-            if direct and len(direct) < len(crates):
-                extra = [c for c in crates if c not in direct]
-                checks.append(Check('host', 'host', direct, check_only=extra))
-            else:
-                checks.append(Check('host', 'host', crates))
-        else:
-            checks.append(Check('host', 'host', crates))
+            affected.add('tests/interop')
+        windows = {d for d in affected if not is_windows and is_windows_only_host_dir(d)}
+        runnable = affected - windows
+        if runnable:
+            check = crate_check('host', 'host', host, runnable, host_dirs if local_tests else ())
+            if 'rust/probes' in host_dirs and 'rust/probes' in runnable:
+                check.features = ['butterpollo-probes/dev-probes']
+            checks.append(check)
+        if workstation:
+            checks.append(Check('workstation', 'host', [host['rust/probes'][0]], binary='workstation_probe'))
+        if windows:
+            skipped = sorted(host[d][0] for d in windows)
+            checks.append(Check('host-windows', 'host', skipped, skip='windows-only: ' + ', '.join(skipped)))
+    if wdk_drivers:
+        ordered_drivers = sorted(wdk_drivers)
+        skip_reason = ('windows-only: ' if not is_windows else 'WDK build required (rust\\build.ps1): ') + ', '.join(ordered_drivers)
+        checks.append(Check('drivers', 'driver', ordered_drivers, skip=skip_reason))
     if client_dirs or client_all:
         # A lock file change checks the default members; a crate changed with it still gets its own check.
         dirs = dependants(client, client_dirs) | (set(client_default) if client_all else set())
-        crates = sorted(client[d][0] for d in dirs)
-        if local and not fast and client_dirs and not client_all:
-            direct = sorted(client[d][0] for d in client_dirs if d in client)
-            if direct and len(direct) < len(crates):
-                extra = [c for c in crates if c not in direct]
-                checks.append(Check('client-protocol', 'client', direct, check_only=extra))
-            else:
-                checks.append(Check('client-protocol', 'client', crates))
-        else:
-            checks.append(Check('client-protocol', 'client', crates))
+        edited = client_dirs if local_tests and not client_all else ()
+        checks.append(crate_check('client-protocol', 'client', client, dirs, edited))
     if interop_hit and not interop_in_host:
         if (interop / 'Cargo.toml').is_file():
-            checks.append(Check('interop', 'interop', ['tests/interop']))
+            if is_windows:
+                checks.append(Check('interop', 'interop', ['tests/interop']))
+            else:
+                checks.append(Check('interop', 'interop', ['tests/interop'], skip='windows-only: tests/interop'))
         else:
             checks.append(Check('interop', 'interop', skip='tests/interop does not exist yet'))
     if service:
-        checks.append(Check('service', 'service', ['butterpollo-service']))
+        if is_windows:
+            checks.append(Check('service', 'service', ['butterpollo-service']))
+        else:
+            checks.append(Check('service', 'service', ['butterpollo-service'],
+                                skip='windows-only: butterpollo-service'))
     if fast:
         if gradle_all or app_sources:
             checks.append(Check('app', 'gradle', skip='skipped in --fast'))
@@ -285,30 +651,58 @@ def plan(paths, root=ROOT, fast=False, local=False):
         if release:
             checks.append(Check('release-py', 'python', skip='skipped in --fast'))
         if tools:
-            checks.append(Check('tools-py', 'tools', ['tools/test_*.py']))
-        checks.append(Check('code-map', 'code_map', ['docs/code-map.md', 'client/docs/code-map.md']))
+            checks.append(Check('tools-py', 'tools', tools_items))
+        if client_scripts:
+            checks.append(Check('client-scripts', 'client_scripts', ['client/scripts/test_*.py', 'client/scripts/*.test.mjs']))
+        if decky:
+            checks.append(Check('decky', 'decky', ['client/decky/tests']))
+        if i18n:
+            checks.append(Check('i18n', 'i18n', ['tools/i18n.py check']))
+        checks.append(Check('code-map', 'code_map',
+                            [*code_map.MAPS, *code_map.AGENT_DOCS, f'{code_map.SKILLS_DIR}/*/SKILL.md']))
         checks.append(Check('arch-check', 'arch', ['tools/arch_check.py']))
         checks.append(Check('generated-docs', 'generated', [d.path for d in generated_docs.DOCS]))
         return checks, notes
+    sdk_skip = ''
+    if (gradle_all or app_sources) and not is_windows and android_sdk_dir(root) is None:
+        sdk_skip = 'Android SDK unavailable (set ANDROID_HOME or ANDROID_SDK_ROOT)'
     if gradle_all:
-        checks.append(Check('app', 'gradle', []))
+        checks.append(Check('app', 'gradle', [], skip=sdk_skip))
     elif app_sources:
         filters, uncovered = gradle_tests(root, app_sources)
         if filters:
-            checks.append(Check('app', 'gradle', filters))
+            checks.append(Check('app', 'gradle', filters, skip=sdk_skip))
         if uncovered:
             checks.append(Check('app-uncovered', 'gradle',
-                                skip='no unit tests cover ' + ', '.join(sorted(set(uncovered)))))
+                                skip='no unit tests cover ' + ', '.join(uncovered)))
     if web:
         checks.append(Check('web', 'web', ['check', 'node --test', 'build']))
     if release:
-        checks.append(Check('release-py', 'python', sorted(release)))
+        if is_windows:
+            checks.append(Check('release-py', 'python', sorted(release)))
+        else:
+            portable_rel = [s for s in sorted(release) if s not in WINDOWS_ONLY_RELEASE_SUITES]
+            win_rel = [s for s in sorted(release) if s in WINDOWS_ONLY_RELEASE_SUITES]
+            if portable_rel:
+                checks.append(Check('release-py', 'python', portable_rel))
+            if win_rel:
+                checks.append(Check('release-py-win', 'python', win_rel,
+                                    skip='windows-only: ' + ', '.join(win_rel)))
     if tools:
-        checks.append(Check('tools-py', 'tools', ['tools/test_*.py']))
+        checks.append(Check('tools-py', 'tools', tools_items))
+    if client_scripts:
+        checks.append(Check('client-scripts', 'client_scripts', ['client/scripts/test_*.py', 'client/scripts/*.test.mjs']))
+    if decky:
+        checks.append(Check('decky', 'decky', ['client/decky/tests']))
+    if i18n:
+        checks.append(Check('i18n', 'i18n', ['tools/i18n.py check']))
     # A generated doc, its generator or its sources: is the doc still what they generate?
     generated = generated_docs.affected(paths)
     if generated:
         checks.append(Check('generated-docs', 'generated', [d.path for d in generated]))
+    if code_map_hit:
+        checks.append(Check('code-map', 'code_map',
+                            [*code_map.MAPS, *code_map.AGENT_DOCS, f'{code_map.SKILLS_DIR}/*/SKILL.md']))
     if checks or arch_hit:
         checks.append(Check('arch-check', 'arch', ['tools/arch_check.py']))
     return checks, notes
@@ -323,9 +717,30 @@ def git(*args, root=ROOT):
 
 def changed(base, root=ROOT):
     merge_base = git('merge-base', 'HEAD', base, root=root).strip()
-    files = git('diff', '--name-only', '--no-renames', merge_base, root=root).splitlines()
-    files += git('ls-files', '--others', '--exclude-standard', root=root).splitlines()
-    return merge_base, [f for f in files if f]
+    files = git('diff', '--name-only', '--no-renames', '-z', merge_base, root=root)
+    files += git('ls-files', '-z', '--others', '--exclude-standard', root=root)
+    return merge_base, files.split('\0')[:-1]
+
+
+def explicit_paths(paths, root=ROOT):
+    """Expand directories like changed(): tracked files plus unignored new files.
+    Preserve explicit filenames, including those deleted from the checkout."""
+    files, directories = set(), set()
+    for arg in paths:
+        path = (root / posix(arg)).absolute()
+        try:
+            rel = pathlib.Path(os.path.normpath(path)).relative_to(root).as_posix()
+        except ValueError:
+            raise SystemExit(f'Path outside this checkout: {arg}') from None
+        if path.is_dir():
+            directories.add(rel)
+        else:
+            files.add(rel)
+    if directories:
+        listed = git('--literal-pathspecs', 'ls-files', '-z', '--cached', '--others',
+                     '--exclude-standard', '--', *sorted(directories), root=root)
+        files.update(listed.split('\0')[:-1])
+    return sorted(files)
 
 
 def worktree_name(root=ROOT):
@@ -481,16 +896,19 @@ def use_incremental(args=None, env=None):
         return False
     if raw == '1':
         return True
-    return bool(getattr(args, 'incremental', False) or getattr(args, 'local', False))
+    return bool(getattr(args, 'incremental', False))
+
+
+def checkout_digest(root):
+    resolved = path_key(pathlib.Path(root).resolve())
+    return hashlib.sha256(resolved.encode('utf-8')).hexdigest()[:8]
 
 
 def incremental_slot_name(root, kind):
     """Stable pool slot name pinned to one checkout so other worktrees never wipe its fingerprints."""
-    resolved = path_key(pathlib.Path(root).resolve())
     slug = re.sub(r'[^A-Za-z0-9_-]+', '-', worktree_name(root)).strip('-') or 'checkout'
-    digest = hashlib.sha256(resolved.encode('utf-8')).hexdigest()[:8]
     bucket = 'client' if kind in ('client', 'interop') else 'host'
-    return f'incr-{slug[:24]}-{digest}-{bucket}'
+    return f'incr-{slug[:24]}-{checkout_digest(root)}-{bucket}'
 
 
 def stage_groups(check, root, args):
@@ -654,17 +1072,25 @@ def _strip_target_dir_env(env):
 
 
 def _ensure_sccache_server(wrapper, env):
-    """Best-effort start of the sccache server detached from our Windows job object so
-    exiting this dev check never kills a shared sccache server used by concurrent builds."""
+    """Best-effort start of the sccache server detached from our process group / Windows job
+    object so exiting this dev check never kills a shared sccache server used by concurrent builds."""
+    server_env = dict(env)
+    server_env.setdefault('SCCACHE_IDLE_TIMEOUT', '3600')
     if os.name != 'nt':
+        if sys.platform.startswith('linux'):
+            server_env.setdefault('SCCACHE_CACHE_SIZE', '40G')
+        try:
+            subprocess.run([wrapper, '--start-server'], env=server_env, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           start_new_session=True, timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            pass
         return
     flags = (
         getattr(subprocess, 'CREATE_BREAKAWAY_FROM_JOB', 0)
         | getattr(subprocess, 'CREATE_NO_WINDOW', 0)
         | getattr(subprocess, 'NORMAL_PRIORITY_CLASS', build_lock.NORMAL_PRIORITY_CLASS)
     )
-    server_env = dict(env)
-    server_env.setdefault('SCCACHE_IDLE_TIMEOUT', '3600')
     try:
         subprocess.run([wrapper, '--start-server'], env=server_env, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -673,10 +1099,17 @@ def _ensure_sccache_server(wrapper, env):
         pass
 
 
+def _is_sccache_wrapper(value):
+    return bool(value) and pathlib.PureWindowsPath(value.replace('/', '\\')).stem.lower() == 'sccache'
+
+
 def apply_sccache(env, start_server=False, incremental=False):
     """Enable sccache automatically when available on PATH, unless incremental or disabled."""
     if incremental or env.get('RUBYLIGHT_INCREMENTAL', '').strip() == '1':
         env['CARGO_INCREMENTAL'] = '1'
+        for key in ('RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER'):
+            if _is_sccache_wrapper(env.get(key)):
+                env.pop(key, None)
         return env
     if env.get('RUBYLIGHT_NO_SCCACHE', '').strip() == '1':
         return env
@@ -686,7 +1119,7 @@ def apply_sccache(env, start_server=False, incremental=False):
     if not wrapper:
         return env
     env['RUSTC_WRAPPER'] = wrapper
-    env.setdefault('CARGO_INCREMENTAL', '0')
+    env['CARGO_INCREMENTAL'] = '0'
     if start_server:
         _ensure_sccache_server(wrapper, env)
     return env
@@ -721,9 +1154,9 @@ def host_env(target, lock_directory=None, fast=False, set_target_dir_env=False, 
     env = _strip_target_dir_env(tool_env(fast=fast, lock_directory=lock_directory))
     sys_exe_dir = _python_dir(env)
     cargo_bin = _cargo_bin_dir(env)
-    msys = _msys_ucrt_dir(env)
-    pyrowave = _pyrowave_dir(env)
     if os.name == 'nt':
+        msys = _msys_ucrt_dir(env)
+        pyrowave = _pyrowave_dir(env)
         required = (
             cargo_bin / 'cargo.exe',
             msys / 'bin' / 'gcc.exe',
@@ -734,10 +1167,13 @@ def host_env(target, lock_directory=None, fast=False, set_target_dir_env=False, 
             if not need.exists():
                 raise RuntimeError(f'rl-env: {need} is missing')
         env['RUSTUP_TOOLCHAIN'] = HOST_TOOLCHAIN
-    env['PATH'] = prepend_path(env.get('PATH', ''), [sys_exe_dir, str(cargo_bin), str(msys / 'bin'), str(pyrowave / 'bin')])
-    env['LIBCLANG_PATH'] = str(msys / 'bin')
-    env['BUTTERPOLLO_VULKAN_INCLUDE'] = str(msys / 'include')
-    env['BUTTERPOLLO_PYROWAVE_ROOT'] = str(pyrowave)
+        env['PATH'] = prepend_path(env.get('PATH', ''), [sys_exe_dir, str(cargo_bin), str(msys / 'bin'), str(pyrowave / 'bin')])
+        env['LIBCLANG_PATH'] = str(msys / 'bin')
+        env['BUTTERPOLLO_VULKAN_INCLUDE'] = str(msys / 'include')
+        env['BUTTERPOLLO_PYROWAVE_ROOT'] = str(pyrowave)
+    else:
+        env['RUSTUP_TOOLCHAIN'] = pinned_toolchain_channel()
+        env['PATH'] = prepend_path(env.get('PATH', ''), [sys_exe_dir, str(cargo_bin)])
     shader_pool = (pathlib.Path(env[build_lock.POOL_ENV]).resolve()
                    if env.get(build_lock.POOL_ENV) else build_lock.pool_directory(lock_directory))
     env.setdefault('BUTTERPOLLO_SHADER_CACHE_DIR', str(shader_pool / 'shader-cache'))
@@ -753,13 +1189,18 @@ def host_env(target, lock_directory=None, fast=False, set_target_dir_env=False, 
     return apply_sccache(apply_gnu_lld(env), start_server=True, incremental=incremental)
 
 
-def client_env(target, fast=False, lock_directory=None, set_target_dir_env=False, incremental=False):
+def client_env(target, fast=False, lock_directory=None, set_target_dir_env=False, incremental=False,
+               start_server=True):
     env = _strip_target_dir_env(tool_env(fast=fast, lock_directory=lock_directory))
     sys_exe_dir = _python_dir(env)
     cargo_bin = _cargo_bin_dir(env)
-    msys_bin = _msys_ucrt_dir(env) / 'bin'
-    env['PATH'] = prepend_path(env.get('PATH', ''), [sys_exe_dir, str(cargo_bin), str(msys_bin)])
-    env['LIBCLANG_PATH'] = str(msys_bin)
+    if os.name == 'nt':
+        msys_bin = _msys_ucrt_dir(env) / 'bin'
+        env['PATH'] = prepend_path(env.get('PATH', ''), [sys_exe_dir, str(cargo_bin), str(msys_bin)])
+        env['LIBCLANG_PATH'] = str(msys_bin)
+    else:
+        env['RUSTUP_TOOLCHAIN'] = pinned_toolchain_channel()
+        env['PATH'] = prepend_path(env.get('PATH', ''), [sys_exe_dir, str(cargo_bin)])
     if set_target_dir_env and target is not None:
         env['CARGO_TARGET_DIR'] = str(target)
     env['CARGO_BUILD_JOBS'] = str(build_lock.cargo_jobs(lock_directory))
@@ -767,7 +1208,7 @@ def client_env(target, fast=False, lock_directory=None, set_target_dir_env=False
     env.setdefault('NEXTEST_TEST_THREADS', threads)
     env.setdefault('RUST_TEST_THREADS', threads)
     env.setdefault('CARGO_PROFILE_DEV_DEBUG', '0')
-    return apply_sccache(apply_gnu_lld(env), start_server=True, incremental=incremental)
+    return apply_sccache(apply_gnu_lld(env), start_server=start_server, incremental=incremental)
 
 
 def interop_env(target, fast=False, lock_directory=None, set_target_dir_env=False, incremental=False):
@@ -786,7 +1227,7 @@ def interop_env(target, fast=False, lock_directory=None, set_target_dir_env=Fals
 
 def service_env(target, fast=False, lock_directory=None, set_target_dir_env=False):
     env = client_env(pathlib.Path(target) / 'service', fast=fast, lock_directory=lock_directory,
-                     set_target_dir_env=set_target_dir_env)
+                     set_target_dir_env=set_target_dir_env, start_server=False)
     for name in ('RUSTFLAGS', 'CARGO_ENCODED_RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS',
                  'CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS',
                  'RUSTC_WRAPPER', 'CARGO_BUILD_RUSTC_WRAPPER', 'CARGO_INCREMENTAL',
@@ -833,6 +1274,15 @@ def gradle_env(fast=False, lock_directory=None, target=None):
         if extra:
             env['PATH'] = prepend_path(env.get('PATH', ''), extra)
         apply_gnu_lld(env)
+    else:
+        extra = [str(p) for p in (_cargo_bin_dir(env),) if p.is_dir()]
+        if extra:
+            env['PATH'] = prepend_path(env.get('PATH', ''), extra)
+        env.setdefault('RUSTUP_TOOLCHAIN', pinned_toolchain_channel())
+        sdk = android_sdk_dir(env=env)
+        if sdk is not None:
+            env.setdefault('ANDROID_HOME', str(sdk))
+            env.setdefault('ANDROID_SDK_ROOT', str(sdk))
     apply_sccache(env, start_server=True)
     short = short_windows_temp(env)
     if short:
@@ -867,22 +1317,30 @@ def default_gradle_test_forks(cpus=None, memory_gb=None):
     return None
 
 
-def gradle_command(root, items, test_list_path=None, temp_dir=None, daemon=None, max_workers=None, unit_test_forks=None):
+def gradle_command(root, items, test_list_path=None, temp_dir=None, daemon=None, max_workers=None,
+                   unit_test_forks=None, platform=None, app_build_dir=None):
     """The app tests for these classes (via --tests or -PrubylightTestList), or the whole suite + lint."""
     # By its full path: with NoDefaultCurrentDirectoryInExePath set, cmd
     # doesn't look in its working folder for a bare gradlew.bat.
+    platform = sys.platform if platform is None else platform
+    is_windows = platform == 'win32'
     if daemon is None:
         daemon = not (os.environ.get('CI') or os.environ.get('RUBYLIGHT_GRADLE_NO_DAEMON', '').strip() == '1')
     workers = max_workers if max_workers is not None else (2 if os.environ.get('CI') else 4)
-    command = ['cmd', '/c', str(root / 'client' / 'gradlew.bat')]
+    command = ['cmd', '/c', str(root / 'client' / 'gradlew.bat')] if is_windows else [str(root / 'client' / 'gradlew')]
     if not daemon:
         command.append('--no-daemon')
     command.append(f'--max-workers={workers}')
     forks = unit_test_forks if unit_test_forks is not None else default_gradle_test_forks()
     if forks and forks > 2:
         command.append(f'-PunitTestForks={forks}')
+    if not is_windows and not os.environ.get('CI') and os.environ.get('RUBYLIGHT_ANDROID_ALL_ABIS', '').strip() != '1':
+        command.append(f'-PabiFilters={ANDROID_DEV_ABI}')
+        command.append(f'-PrustProfile={ANDROID_DEV_PROFILE}')
     if temp_dir:
         command.append(f'-Djava.io.tmpdir={temp_dir}')
+    if app_build_dir is not None:
+        command.append(f'-PrubylightAppBuildDir={app_build_dir}')
     command.append(GRADLE_TASK)
     if not items:
         return command + [GRADLE_LINT_TASK]
@@ -1084,6 +1542,8 @@ def doctest_crates(root, manifest_dir, crates):
 
 
 def start_user_idle(root, env):
+    if os.name != 'nt':
+        return None
     idle = root / 'rust/release/user_idle.py'
     if not idle.is_file():
         return None
@@ -1291,19 +1751,21 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
             local=False, incremental=False):
     if not log.exists():
         log.write_text('', encoding='utf-8')
-    incr = incremental or local
+    incr = bool(incremental)
     profile = 'local' if local else None
     if check.kind == 'host':
         env = host_env(target, lock_directory=lock_directory, fast=fast, incremental=incr)
         jobs = str(build_lock.cargo_jobs(lock_directory))
         p_args = [a for c in check.items for a in ('-p', c)]
+        features = ['--features', ','.join(check.features)] if check.features else []
+        binary = ['--bin', check.binary] if check.binary else []
         if fast:
-            cmd = ['cargo', 'check', *p_args, '--tests', '--locked', '-j', jobs,
+            cmd = ['cargo', 'check', *p_args, *features, *(binary or ['--tests']), '--locked', '-j', jobs,
                    '--target-dir', str(target), '--message-format=json']
             return run(cmd, log, root, env, json_messages=True) == 0
-        if run(['cargo', 'fmt', '--', '--check'], log, root, env) != 0:
+        if run(['cargo', 'fmt', *(p_args if local or binary else []), '--', '--check'], log, root, env) != 0:
             return False
-        clippy_cmd = ['cargo', 'clippy', *p_args, '--all-targets', '--locked', '-j', jobs,
+        clippy_cmd = ['cargo', 'clippy', *p_args, *features, *(binary or ['--all-targets']), '--locked', '-j', jobs,
                       '--target-dir', str(target), '--message-format=json', '--', '-D', 'warnings']
         if run(clippy_cmd, log, root, env, json_messages=True) != 0:
             return False
@@ -1315,21 +1777,17 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
                 return False
         use_nextest = has_nextest(env)
         if use_nextest:
-            pre_cmd = ['cargo', 'nextest', 'run', *nextest_args(root, profile=profile), *p_args, '--locked',
-                       '--build-jobs', jobs, '--target-dir', str(target), '--no-run']
+            test_cmd = ['cargo', 'nextest', 'run', *nextest_args(root, profile=profile), *p_args, *features, *binary, '--locked',
+                        '--build-jobs', jobs, '--target-dir', str(target)]
         else:
-            pre_cmd = ['cargo', 'test', *p_args, '--locked', '-j', jobs, '--target-dir', str(target), '--no-run']
-        if run(pre_cmd, log, root, env) != 0:
+            test_cmd = ['cargo', 'test', *p_args, *features, *binary, '--locked', '-j', jobs, '--target-dir', str(target)]
+        # Only the Windows idle monitor needs compilation outside the measured interval.
+        if sys.platform == 'win32' and run([*test_cmd, '--no-run'], log, root, env) != 0:
             return False
         mark = start_user_idle(root, env)
         try:
-            if use_nextest:
-                test_cmd = ['cargo', 'nextest', 'run', *nextest_args(root, profile=profile), *p_args, '--locked',
-                            '--build-jobs', jobs, '--target-dir', str(target)]
-            else:
-                test_cmd = ['cargo', 'test', *p_args, '--locked', '-j', jobs, '--target-dir', str(target)]
             ok = run(test_cmd, log, root, env) == 0
-            if ok and use_nextest and not local:
+            if ok and use_nextest and not local and not binary:
                 doc_crates = doctest_crates(root, '.', check.items)
                 if doc_crates:
                     doc_args = [a for c in doc_crates for a in ('-p', c)]
@@ -1391,17 +1849,24 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
         before = os.environ.get('TEMP'), os.environ.get('TMP')
         env = gradle_env(fast=fast, lock_directory=lock_directory, target=target)
         normalized = env.get('TEMP') if os.name == 'nt' and env.get('TEMP') and (env.get('TEMP'), env.get('TMP')) != before else None
+        # Javac tracks incremental changes per checkout. A shared classes directory
+        # can retain tests that only exist in the previous checkout, even under a lock.
+        app_dir = None
+        if local and target and not env.get('CI'):
+            app_dir = pathlib.Path(target).resolve() / f'app-{checkout_digest(root)}'
         list_path = None
         try:
             try:
-                command = gradle_command(root, check.items, temp_dir=normalized)
+                command = gradle_command(root, check.items, temp_dir=normalized, app_build_dir=app_dir)
             except ValueError:
-                fd, raw = tempfile.mkstemp(prefix='rubylight-tests-', suffix='.txt', dir=env.get('TEMP'))
+                fd, raw = tempfile.mkstemp(prefix='rubylight-tests-', suffix='.txt', dir=env.get('TEMP') or env.get('TMPDIR'))
                 os.close(fd)
                 list_path = pathlib.Path(raw)
-                command = gradle_command(root, check.items, test_list_path=list_path, temp_dir=normalized)
+                command = gradle_command(root, check.items, test_list_path=list_path,
+                                         temp_dir=normalized, app_build_dir=app_dir)
             if '--no-daemon' not in command and not _ensure_gradle_daemon(root, env, temp_dir=normalized):
-                command = [*command[:3], '--no-daemon', *command[3:]]
+                prefix_len = 3 if sys.platform == 'win32' else 1
+                command = [*command[:prefix_len], '--no-daemon', *command[prefix_len:]]
             return run(command, log, root / 'client', env) == 0
         finally:
             if list_path is not None:
@@ -1421,7 +1886,38 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
         return run_unittest_parallel(root, 'rust/release', check.items, log, env)
     if check.kind == 'tools':
         env = tool_env(fast=fast, lock_directory=lock_directory)
-        return run_unittest_parallel(root, 'tools', ['test_*.py'], log, env)
+        patterns = ['test_*.py'] if check.items == ['tools/test_*.py'] else check.items
+        return run_unittest_parallel(root, 'tools', patterns, log, env)
+    if check.kind == 'client_scripts':
+        env = tool_env(fast=fast, lock_directory=lock_directory)
+        if not run_unittest_parallel(root, 'client/scripts', ['test_*.py'], log, env):
+            return False
+        mjs_tests = sorted(p.relative_to(root).as_posix() for p in (root / 'client/scripts').glob('*.test.mjs'))
+        if mjs_tests and shutil.which('node', path=env.get('PATH')):
+            if run(['node', '--test', *mjs_tests], log, root, env=env) != 0:
+                return False
+        return True
+    if check.kind == 'decky':
+        env = tool_env(fast=fast, lock_directory=lock_directory)
+        if not run_unittest_parallel(root, 'client/decky/tests', ['test_*.py'], log, env):
+            return False
+        steam_test = root / 'client/decky/tests/steam.test.mjs'
+        node_bin = shutil.which('node', path=env.get('PATH'))
+        if steam_test.is_file() and node_bin:
+            ver = subprocess.run([node_bin, '--version'], capture_output=True, text=True, env=env)
+            m = re.match(r'^v(\d+)\.(\d+)', (ver.stdout or '').strip())
+            node_ver = (int(m.group(1)), int(m.group(2))) if m else (0, 0)
+            if (node_ver[0] == 22 and node_ver[1] >= 18) or node_ver >= (23, 6):
+                node_cmd = [node_bin, '--test', str(steam_test)]
+            elif (node_ver[0] == 22 and node_ver[1] >= 6) or (node_ver[0] == 23 and node_ver[1] < 6):
+                node_cmd = [node_bin, '--experimental-strip-types', '--test', str(steam_test)]
+            else:
+                node_cmd = None
+                log.write(f'== skipping {steam_test.name}: Node {ver.stdout.strip()} < 22.6 (needs native TS stripping)\n')
+                log.flush()
+            if node_cmd and run(node_cmd, log, root, env=env) != 0:
+                return False
+        return True
     if check.kind == 'generated':
         env = tool_env(fast=fast, lock_directory=lock_directory)
         py = preferred_python(env)
@@ -1435,81 +1931,33 @@ def execute(check, root, log, target, fresh_dependencies=False, fast=False, lock
         env = tool_env(fast=fast, lock_directory=lock_directory)
         py = preferred_python(env)
         return run([py, str(root / 'tools/arch_check.py')], log, root, env=env) == 0
+    if check.kind == 'i18n':
+        env = tool_env(fast=fast, lock_directory=lock_directory)
+        py = preferred_python(env)
+        return run([py, str(root / 'tools/i18n.py'), 'check'], log, root, env=env) == 0
     raise ValueError(check.kind)
 
 
-_ANSI_RE = re.compile(r'\x1b\[[0-9;]*[A-Za-z]')
+_ANSI_RE = log_digest.ANSI_RE
 
 
 def extract_failure_lines(kind, log_text):
     """Extract structured `file:line:col` diagnostics and failing test names from a check log."""
-    lines = [_ANSI_RE.sub('', raw).rstrip('\r') for raw in log_text.splitlines()]
+    lines = [log_digest.strip_ansi(raw) for raw in log_text.splitlines()]
     out = []
     if kind in ('host', 'client', 'service', 'interop'):
-        i = 0
-        while i < len(lines):
-            stripped = lines[i].strip()
-            m_err = re.match(r'^error(?:\[([^\]]+)\])?:\s*(.+)$', stripped)
-            if m_err and not m_err.group(2).startswith(('could not compile', 'aborting due to')):
-                code = f'[{m_err.group(1)}]' if m_err.group(1) else ''
-                msg = m_err.group(2)
-                loc = None
-                for j in range(i + 1, min(i + 4, len(lines))):
-                    m_loc = re.match(r'^\s*-->\s+((?:[A-Za-z]:)?.+?:\d+:\d+)\s*$', lines[j])
-                    if m_loc:
-                        loc = m_loc.group(1)
-                        break
-                out.append(f'{loc}: error{code}: {msg}' if loc else f'error{code}: {msg}')
-            elif re.match(r'^[^\s].*?\.(?:rs|c|cpp|h):\d+:\d+:\s*(?:error|warning)', stripped):
-                out.append(stripped)
-            elif m_fmt := re.match(r'^Diff in (.+?) at line (\d+):', stripped):
-                out.append(f'{m_fmt.group(1)}:{m_fmt.group(2)}:1: rustfmt diff')
-            elif re.match(r'^(?:FAIL|TIMEOUT|LEAK)\s+\[[^\]]+\]\s+\S+', stripped):
-                out.append(stripped)
-            elif m_test := re.match(r'^test\s+(\S+)\s+\.\.\.\s+FAILED$', stripped):
-                out.append(f'FAILED test {m_test.group(1)}')
-            elif m_panic := re.match(r"^thread '[^']+' panicked at ((?:[A-Za-z]:)?[^:]+:\d+:\d+):$", stripped):
-                detail = lines[i + 1].strip() if i + 1 < len(lines) else ''
-                out.append(f'{m_panic.group(1)}: panicked: {detail}' if detail else f'{m_panic.group(1)}: panicked')
-            elif m_old_panic := re.match(r"^thread '[^']+' panicked at '(.+?)',\s*((?:[A-Za-z]:)?[^:]+:\d+:\d+)$", stripped):
-                out.append(f'{m_old_panic.group(2)}: panicked: {m_old_panic.group(1)}')
-            elif any(tok in stripped for tok in ('undefined reference to', 'ld.lld: error:', 'ld.lld.exe: error:', 'error: linking with')):
-                out.append(stripped)
-            i += 1
+        for i in range(len(lines)):
+            if hit := log_digest.extract_rust_line(lines, i):
+                out.append(hit)
     elif kind == 'gradle':
-        for i, line in enumerate(lines):
-            stripped = line.strip()
-            if m := re.match(r'^(.+?\.java):(\d+):\s*error:\s*(.+)$', stripped):
-                out.append(f'{m.group(1)}:{m.group(2)}:1: error: {m.group(3)}')
-            elif m := re.match(r'^e:\s*(?:file:///)?(.+?\.kt):(\d+):(\d+)\s+(.+)$', stripped):
-                out.append(f'{m.group(1)}:{m.group(2)}:{m.group(3)}: error: {m.group(4)}')
-            elif m := re.match(r'^e:\s*(.+?\.kt):\s*\((\d+),\s*(\d+)\):\s*(.+)$', stripped):
-                out.append(f'{m.group(1)}:{m.group(2)}:{m.group(3)}: error: {m.group(4)}')
-            elif m := re.match(r'^(.+?):(\d+):\s*Error:\s*(.+)$', stripped):
-                out.append(f'{m.group(1)}:{m.group(2)}:1: lint error: {m.group(3)}')
-            elif re.match(r'^\S.*?>\s*\S.*?\s+FAILED$', stripped):
-                out.append(stripped)
-            elif stripped == '* What went wrong:' and i + 1 < len(lines) and lines[i + 1].strip():
-                out.append(lines[i + 1].strip())
+        for i in range(len(lines)):
+            if hit := log_digest.extract_gradle_line(lines, i):
+                out.append(hit)
     elif kind == 'web':
-        i = 0
-        while i < len(lines):
-            stripped = lines[i].strip()
-            if m := re.match(r'^([^\s].*?\.(?:svelte|ts|tsx|js|mjs)):(\d+):(\d+)\s+(Error|Warn):\s*(.+)$', stripped):
-                out.append(f'{m.group(1)}:{m.group(2)}:{m.group(3)}: {m.group(4)}: {m.group(5)}')
-            elif m := re.match(r'^([^\s].*?\.(?:svelte|ts|tsx|js|mjs)):(\d+):(\d+)$', stripped):
-                if i + 1 < len(lines) and lines[i + 1].strip():
-                    out.append(f'{m.group(1)}:{m.group(2)}:{m.group(3)}: {lines[i + 1].strip()}')
-                else:
-                    out.append(stripped)
-            elif re.match(r'^(?:[✖✗]\s+|not ok \d+\s+-\s+)', stripped):
-                out.append(stripped)
-            elif m := re.search(r'at .*?\(([^()]+\.(?:svelte|ts|tsx|js|mjs):\d+:\d+)\)', stripped):
-                out.append(f'{m.group(1)}: {stripped}')
-            elif stripped.startswith(('error during build:', '[vite]')) or re.match(r'^file:\s*\S+:\d+:\d+', stripped):
-                out.append(stripped)
-            i += 1
-    elif kind in ('python', 'tools', 'code_map', 'arch', 'generated'):
+        for i in range(len(lines)):
+            if hit := log_digest.extract_web_line(lines, i):
+                out.append(hit)
+    elif kind in ('python', 'tools', 'client_scripts', 'decky', 'code_map', 'arch', 'generated', 'i18n'):
         pending_test = None
         for line in lines:
             stripped = line.strip()
@@ -1526,6 +1974,8 @@ def extract_failure_lines(kind, log_text):
                 ln = m.group(2) or '1'
                 col = m.group(3) or '1'
                 out.append(f'{m.group(1)}:{ln}:{col}: {m.group(4)}')
+            elif re.match(r'^(?:[✖✗]\s+|not ok \d+\s+-\s+)', stripped):
+                out.append(stripped)
             elif stripped.startswith(('Stale:', 'AssertionError', 'RuntimeError:', 'SyntaxError:', 'ImportError:')):
                 out.append(stripped)
     deduped = list(dict.fromkeys(out))
@@ -1546,31 +1996,19 @@ def format_failure_digest(failed_items, max_lines=DIGEST_MAX_LINES):
         except OSError:
             text = ''
         extracted = extract_failure_lines(check.kind, text)
-        blocks.append((check.name, log_path, extracted))
-    lines = []
-    if len(blocks) == 1:
-        name, log_path, extracted = blocks[0]
-        lines.append(f'FAIL {name} ({log_path}):')
-        lines.extend(f'  {item}' for item in extracted)
-    else:
-        per_block = max(2, (max_lines - 1) // len(blocks) - 1)
-        overflow = []
-        for name, log_path, extracted in blocks:
-            lines.append(f'FAIL {name} ({log_path}):')
-            shown = extracted[:per_block]
-            lines.extend(f'  {item}' for item in shown)
-            overflow.extend(f'  [{name}] {item}' for item in extracted[per_block:])
-        lines.extend(overflow)
-    if len(lines) > max_lines:
-        omitted = len(lines) - (max_lines - 1)
-        lines = lines[:max_lines - 1] + [f'... (+{omitted} more diagnostic lines in logs)']
-    return lines
+        blocks.append((check.name, f'FAIL {check.name} ({log_path}):', extracted))
+    return log_digest.format_bounded_digest(
+        blocks,
+        max_lines=max_lines,
+        min_per_block=2,
+        overflow_suffix=' in logs',
+    )
 
 
 def check_lane(check):
     if check.kind in ('host', 'client', 'service', 'interop'):
         return 'cargo'
-    if check.kind in ('python', 'tools'):
+    if check.kind in ('python', 'tools', 'client_scripts', 'decky'):
         return 'python'
     return check.kind
 
@@ -1591,18 +2029,18 @@ def main(argv=None):
     parser.add_argument('--fast', action='store_true',
                         help='run static checks, cargo check --tests, and svelte-check only')
     parser.add_argument('--local', action='store_true',
-                        help='fast inner-loop check: pinned CARGO_INCREMENTAL=1 target, nextest local profile, test edited crates + check dependants')
+                        help='fast inner-loop check: warm sccache target pool, nextest local profile, test edited crates + check dependants, narrow Python tests')
     parser.add_argument('--incremental', action='store_true',
                         help='use a checkout-pinned CARGO_INCREMENTAL=1 target slot instead of shared sccache slots')
     parser.add_argument('--log-dir', type=pathlib.Path)
     parser.add_argument('--target-dir', type=pathlib.Path)
-    parser.add_argument('--paths', nargs='*', help='plan for these paths instead of the changed files')
+    parser.add_argument('--paths', nargs='*', help='check these files or directories relative to the repository root')
     parser.add_argument('--keep-going', action='store_true', help='run remaining independent checks after a failure')
     parser.add_argument('--fresh-dependencies', action='store_true', help='force npm ci for web checks')
     parser.add_argument('--lock-directory', type=pathlib.Path, help='shared machine lock directory')
     parser.add_argument('--lock-timeout', type=float, default=1800, help='maximum build wait in seconds')
     parser.add_argument('--pool', type=pathlib.Path,
-                        help='warm target pool (default: C:\\src\\rl-target-pool with the machine locks, else beside them)')
+                        help='warm target pool (default: machine pool with the machine locks, else beside them)')
     args = parser.parse_args(argv)
     if args.lock_timeout < 0:
         parser.error('--lock-timeout must be nonnegative')
@@ -1623,9 +2061,10 @@ def main(argv=None):
         merge_base, paths = changed(args.base, root)
         print(f'{len(paths)} changed files against {args.base} (merge base {merge_base[:9]})')
     else:
-        paths = args.paths
+        paths = explicit_paths(args.paths, root)
     checks, unchecked = plan(paths, root, fast=args.fast, local=args.local)
-    where = str(args.target_dir) if args.target_dir else f'a warm slot of {args.pool or build_lock.pool_directory(args.lock_directory)}'
+    slot = 'a checkout-pinned incremental slot' if use_incremental(args) else 'a warm slot'
+    where = str(args.target_dir) if args.target_dir else f'{slot} of {args.pool or build_lock.pool_directory(args.lock_directory)}'
     run_id = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '-' + uuid.uuid4().hex[:8]
     base_log_root = (build_lock.lock_directory(args.lock_directory) / 'unified' / 'dev-check') if args.lock_directory else (
         LOG_ROOT if LOG_ROOT != _IMPORT_LOG_ROOT else default_log_root()
@@ -1641,6 +2080,8 @@ def main(argv=None):
         print(f'Plan (Cargo target: {where}; logs in {log_dir}):')
         for check in checks:
             print(f'  {check.name:<16} {"SKIP" if check.skip else "run":<5} {check.describe()}')
+            if check.check_only:
+                print(f'  {"":<16} check {", ".join(check.check_only)}')
         return 0
     log_dir.mkdir(parents=True, exist_ok=True)
     rows = [None] * len(checks)

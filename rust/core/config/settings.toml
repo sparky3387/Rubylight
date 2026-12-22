@@ -22,9 +22,9 @@ hardware_metrics = [
   "gpu_vram_used_mb",
   "gpu_vram_usage_percent",
 ]
-settings_30_order = ["pen_barrel_roll", "touch_mode", "touch_sensitivity", "touch_gestures", "client_cursor", "webhooks", "dd_rotation_option", "dd_manual_rotation", "nucleus_path", "nucleus_coop_players"]
-override_order = ["controller", "gamepad", "ds4_back_as_touchpad_click", "guide_button_hotkey", "motion_as_ds4", "touchpad_as_ds4", "back_grip_r4", "back_grip_l4", "back_grip_r5", "back_grip_l5", "steam_deck_controller", "keyboard", "key_repeat_delay", "key_repeat_frequency", "always_send_scancodes", "key_rightalt_to_key_win", "mouse", "high_resolution_scrolling", "native_pen_touch", "mouse_mode", "native_touchpad", "keybindings", "couch_menu", "couch_menu_open_with", "couch_menu_controller_chord", "couch_menu_hold_ms", "couch_menu_corner_hold_ms", "couch_menu_keyboard_chord", "audio_haptics", "audio_haptics_strength", "audio_sink", "audio_capture_mode", "audio_sink_capture_only", "audio_night_mode", "audio_headphone_surround", "virtual_sink", "stream_audio", "play_audio_on_pc", "stream_mic", "adapter_name", "adapter_pnp_id", "dd_configuration_option", "dd_resolution_option", "dd_manual_resolution", "dd_refresh_rate_option", "dd_manual_refresh_rate", "dd_hdr_option", "dd_config_revert_delay", "dd_disconnect_behavior", "dd_hold_layout_while_paused", "dd_paused_virtual_display_timeout_secs", "dd_snapshot_exclude_devices", "dd_snapshot_restore_hotkey", "dd_snapshot_restore_hotkey_modifiers", "dd_activate_virtual_display", "dd_virtual_display_scale", "virtual_display_d3d12", "max_bitrate", "phase_lock", "minimum_fps_target", "stream_preset", "fec_percentage", "packet_pacing", "bitrate_adaptation", "pyrowave_critical_fec_percentage", "hevc_mode", "av1_mode", "capture", "capture_window", "capture_window_exe", "capture_window_title", "capture_window_closed", "capture_window_frame", "encoder", "frame_limiter_enable", "frame_limiter_fps_limit", "virtual_display_refresh", "rtss_frame_limit_type", "amd_quality", "amd_realtime_gpu_priority", "nvenc_preset", "nvenc_realtime_hags", "encoder_focus", "hdr_peak_brightness", "rtx_hdr", "rtx_hdr_sdr_brightness", "rtx_hdr_contrast", "rtx_hdr_saturation", "rtx_hdr_middle_gray", "rtx_video", "rtx_video_intensity", "rtx_video_scale", "hdr_dynamic_metadata", "hdr_sdr_tone_map", "keyboard_follows_focus", "text_input_surrounding_text", "keyboard_layout", "touch_mode", "touch_sensitivity", "touch_gestures", "client_cursor", "dd_rotation_option", "dd_manual_rotation", "privacy_curtain_mode", "privacy_curtain_image", "steam_big_picture"]
-restart_order = ["port", "address_family", "bind_address", "enable_discovery", "sunshine_name", "upnp", "stream_mic", "origin_web_ui_allowed", "internet_play", "internet_play_stun_servers", "webrtc_server", "webrtc_port", "webrtc_media_port", "enable_dsu_server", "dsu_server_port", "dsu_server_lan", "system_tray", "hide_tray_controls", "log_path", "hevc_mode", "av1_mode", "encoder", "adapter_name", "adapter_pnp_id", "output_name", "file_state", "credentials_file", "file_apps", "cert", "pkey"]
+settings_30_order = ["pen_barrel_roll", "touch_mode", "touch_sensitivity", "touch_gestures", "client_cursor", "webhooks", "dd_rotation_option", "dd_manual_rotation", "background_mode", "nucleus_path", "nucleus_coop_players"]
+override_order = ["controller", "gamepad", "sdl_gamepad_compatibility", "ds4_back_as_touchpad_click", "back_button_timeout", "guide_button_chord", "motion_as_ds4", "touchpad_as_ds4", "back_grip_r4", "back_grip_l4", "back_grip_r5", "back_grip_l5", "steam_deck_controller", "keyboard", "key_repeat_delay", "key_repeat_frequency", "always_send_scancodes", "key_rightalt_to_key_win", "guide_button_hotkey", "mouse", "high_resolution_scrolling", "native_pen_touch", "mouse_mode", "native_touchpad", "keybindings", "couch_menu", "couch_menu_open_with", "couch_menu_controller_chord", "couch_menu_hold_ms", "couch_menu_corner_hold_ms", "couch_menu_keyboard_chord", "couch_menu_text_scale", "audio_haptics", "audio_haptics_strength", "audio_sink", "audio_capture_mode", "audio_sink_capture_only", "audio_night_mode", "audio_headphone_surround", "virtual_sink", "stream_audio", "play_audio_on_pc", "stream_mic", "adapter_name", "adapter_pnp_id", "dd_configuration_option", "dd_resolution_option", "dd_manual_resolution", "dd_refresh_rate_option", "dd_manual_refresh_rate", "dd_hdr_option", "dd_config_revert_delay", "dd_disconnect_behavior", "dd_hold_layout_while_paused", "dd_paused_virtual_display_timeout_secs", "dd_snapshot_exclude_devices", "dd_snapshot_restore_hotkey", "dd_snapshot_restore_hotkey_modifiers", "dd_activate_virtual_display", "dd_virtual_display_scale", "virtual_display_d3d12", "max_bitrate", "phase_lock", "minimum_fps_target", "stream_preset", "fec_percentage", "packet_pacing", "bitrate_adaptation", "pyrowave_critical_fec_percentage", "hevc_mode", "av1_mode", "capture", "capture_window", "capture_window_exe", "capture_window_title", "capture_window_closed", "capture_window_frame", "encoder", "frame_limiter_enable", "frame_limiter_fps_limit", "virtual_display_refresh", "rtss_frame_limit_type", "amd_usage", "amd_rc", "amd_peak_bitrate_ratio", "amd_vbv_buffer_frames", "amd_max_frame_size", "amd_qvbr_quality_level", "amd_enforce_hrd", "amd_quality", "amd_preanalysis", "amd_vbaq", "amd_coder", "amd_ltr_frames", "amd_smart_access_video", "amd_split_frame", "amd_high_motion_quality_boost", "amd_av1_screen_content", "amd_av1_latency_mode", "amd_realtime_gpu_priority", "nvenc_preset", "nvenc_twopass", "nvenc_rate_control", "nvenc_target_quality", "nvenc_peak_bitrate_ratio", "nvenc_spatial_aq", "nvenc_temporal_aq", "nvenc_vbv_increase", "nvenc_split_encode", "nvenc_weighted_prediction", "nvenc_min_qp_h264", "nvenc_min_qp_hevc", "nvenc_min_qp_av1", "nvenc_h264_cavlc", "nvenc_insert_filler_data", "nvenc_high_refresh", "nvenc_realtime_hags", "encoder_focus", "hdr_peak_brightness", "rtx_hdr", "rtx_hdr_sdr_brightness", "rtx_hdr_contrast", "rtx_hdr_saturation", "rtx_hdr_middle_gray", "rtx_video", "rtx_video_intensity", "rtx_video_scale", "hdr_dynamic_metadata", "hdr_sdr_tone_map", "keyboard_follows_focus", "text_input_surrounding_text", "keyboard_layout", "touch_mode", "touch_sensitivity", "touch_gestures", "client_cursor", "dd_rotation_option", "dd_manual_rotation", "privacy_curtain_mode", "privacy_curtain_image", "steam_big_picture"]
+restart_order = ["port", "address_family", "bind_address", "enable_discovery", "sunshine_name", "upnp", "origin_web_ui_allowed", "internet_play", "internet_play_stun_servers", "webrtc_server", "webrtc_port", "webrtc_media_port", "enable_dsu_server", "dsu_server_port", "dsu_server_lan", "system_tray", "hide_tray_controls", "log_path", "hevc_mode", "av1_mode", "encoder", "adapter_name", "adapter_pnp_id", "output_name", "nvenc_latency_over_power", "file_state", "credentials_file", "file_apps", "cert", "pkey"]
 
 [web]
 main_budget = 12
@@ -106,27 +106,27 @@ playnite = "Playnite"
 
 [[web.main_sections]]
 id = "pc"
-title = "This PC"
-description = "PC name, Wake-on-LAN, and updates."
-keys = ["sunshine_name", "updates"]
+title = "General"
+description = "PC name shown to paired devices."
+keys = ["sunshine_name"]
 
 [[web.main_sections]]
 id = "picture"
 title = "Picture"
-description = "Quality preset, resolution, and display behavior."
-keys = ["stream_preset", "virtual_display_mode", "dd_resolution_option", "virtual_display_layout"]
+description = "Quality preset and display behavior."
+keys = ["stream_preset", "virtual_display_mode", "virtual_display_layout"]
 
 [[web.main_sections]]
 id = "sound"
-title = "Sound & controls"
-description = "Audio, microphone, and controller access."
-keys = ["stream_audio", "stream_mic", "controller"]
+title = "Audio"
+description = "Stream audio to your device."
+keys = ["stream_audio"]
 
 [[web.main_sections]]
-id = "games"
-title = "Games"
-description = "App behavior when streaming ends."
-keys = ["terminate_on_pause"]
+id = "network"
+title = "Network & access"
+description = "Allow new devices to pair."
+keys = ["enable_pairing"]
 
 [web.shared_options]
 locales = [
@@ -180,6 +180,11 @@ gripOptions = [
   { value = "touchpad", label = "Touchpad click" },
   { value = "misc", label = "Share (Xbox) / Mute (DualSense)" },
 ]
+tristate = [
+  { value = "auto", label = "Driver default" },
+  { value = "enabled", label = "On" },
+  { value = "disabled", label = "Off" },
+]
 adjust = [
   { value = "disabled", label = "Keep current" },
   { value = "auto", label = "Match device" },
@@ -209,7 +214,29 @@ rotations = [
 ]
 
 [web.shared_aliases]
+coderWords = { spellings = { ac = "cabac", vlc = "cavlc" } }
 switchWords = { match = "case", spellings = { 0 = "disabled", 1 = "enabled", true = "enabled", yes = "enabled", enable = "enabled", on = "enabled", false = "disabled", no = "disabled", disable = "disabled", off = "disabled" } }
+
+[docs]
+# Settings documented in the hand-written "Settings outside the console" section of
+# docs/configuration.md instead of the generated "All settings" tables.
+outside_console = [
+  "file_state",
+  "file_apps",
+  "credentials_file",
+  "cert",
+  "pkey",
+  "wgc_compute_copy",
+  "wgc_high_rate_capture",
+  "wgc_drain_to_newest",
+  "wgc_cursor_capture",
+  "wgc_helper_streaming_scope",
+  "wgc_helper_zero_copy",
+  "wgc_user_helper",
+  "idd_push_zero_copy",
+  "frame_pacing_predictive",
+  "video_send_thread",
+]
 
 [[docs.sections]]
 heading = "### This PC"
@@ -230,6 +257,7 @@ keys = [
   "hardware_metrics",
   "hardware_metrics_interval",
   "hardware_metrics_selection",
+  "webhooks",
 ]
 
 [[docs.sections]]
@@ -279,6 +307,7 @@ keys = [
   "encoder_focus",
   "dvr_enabled",
   "dvr_ring_seconds",
+  "dvr_max_ram_mb",
   "dvr_quota_gb",
   "dvr_directory",
   "adapter_pnp_id",
@@ -303,9 +332,43 @@ keys = [
   "phase_lock",
   "minimum_fps_target",
   "limit_framerate",
+  "amd_usage",
   "amd_quality",
+  "amd_rc",
+  "amd_peak_bitrate_ratio",
+  "amd_vbv_buffer_frames",
+  "amd_max_frame_size",
+  "amd_qvbr_quality_level",
+  "amd_preanalysis",
+  "amd_vbaq",
+  "amd_enforce_hrd",
+  "amd_coder",
+  "amd_ltr_frames",
+  "amd_high_motion_quality_boost",
+  "amd_smart_access_video",
+  "amd_split_frame",
+  "amd_av1_latency_mode",
+  "amd_av1_screen_content",
+  "amd_av1_tiles",
   "amd_realtime_gpu_priority",
   "nvenc_preset",
+  "nvenc_rate_control",
+  "nvenc_target_quality",
+  "nvenc_peak_bitrate_ratio",
+  "nvenc_twopass",
+  "nvenc_high_refresh",
+  "nvenc_spatial_aq",
+  "nvenc_temporal_aq",
+  "nvenc_split_encode",
+  "nvenc_latency_over_power",
+  "nvidia_virtual_display_vsync",
+  "nvenc_vbv_increase",
+  "nvenc_weighted_prediction",
+  "nvenc_h264_cavlc",
+  "nvenc_insert_filler_data",
+  "nvenc_min_qp_h264",
+  "nvenc_min_qp_hevc",
+  "nvenc_min_qp_av1",
   "nvenc_realtime_hags",
   "rtss_install_path",
   "rtss_frame_limit_type",
@@ -335,6 +398,7 @@ keys = [
   "key_repeat_frequency",
   "keyboard_follows_focus",
   "text_input_surrounding_text",
+  "guide_button_hotkey",
   "touch_mode",
   "high_resolution_scrolling",
   "native_pen_touch",
@@ -345,13 +409,15 @@ keys = [
   "touch_gestures",
   "client_cursor",
   "gamepad",
+  "sdl_gamepad_compatibility",
   "enable_dsu_server",
   "forward_rumble",
   "audio_haptics",
   "audio_haptics_strength",
   "motion_as_ds4",
   "ds4_back_as_touchpad_click",
-  "guide_button_hotkey",
+  "back_button_timeout",
+  "guide_button_chord",
   "touchpad_as_ds4",
   "dsu_server_port",
   "dsu_server_lan",
@@ -361,6 +427,7 @@ keys = [
   "couch_menu_hold_ms",
   "couch_menu_corner_hold_ms",
   "couch_menu_keyboard_chord",
+  "couch_menu_text_scale",
   "steam_deck_controller",
   "back_grip_l4",
   "back_grip_r4",
@@ -404,6 +471,7 @@ keys = [
   "library_local_exclude",
   "library_rom_profiles",
   "steamgriddb_api_key",
+  "background_mode",
   "nucleus_path",
   "nucleus_coop_players",
   "guest_join",
@@ -474,6 +542,12 @@ keys = [
   "remember_me_refresh_token_ttl_seconds",
   "min_log_level",
   "log_path",
+  "mcp_computer_use_enabled",
+  "mcp_require_session_approval",
+  "mcp_panic_hotkey",
+  "mcp_human_takeover_cooldown_ms",
+  "mcp_max_actions_per_sec",
+  "mcp_spectator_virtual_display",
 ]
 
 
@@ -485,6 +559,7 @@ values = [
 ]
 renamed = [
   { old = "rtss_path", current = "rtss_install_path" },
+  { old = "nvenc_force_split_encode", current = "nvenc_split_encode" },
   { old = "rtx_hdr_peak_brightness", current = "hdr_peak_brightness" },
   { old = "frame_limiter_auto_virtual_framegen", current = "virtual_display_refresh" },
 ]
@@ -518,6 +593,8 @@ removed = [
   "compute_queue_realtime",
   "amd_input_queue_size",
   "amd_lowlatency_mode",
+  "amd_av1_cdf_update",
+  "amd_av1_cdf_frame_end",
   "pyrowave_encode_overlap",
   "vdd_in_driver_encode",
   "amd_vpe",
@@ -556,48 +633,10 @@ removed = [
   "legacy_ordering",
   "envvar_compatibility_mode",
   "lossless_scaling_legacy_auto_detect",
-  "nvenc_force_split_encode",
-  "nvenc_enable_min_qp",
-  "amd_usage",
-  "amd_rc",
-  "amd_peak_bitrate_ratio",
-  "amd_vbv_buffer_frames",
-  "amd_max_frame_size",
-  "amd_qvbr_quality_level",
-  "amd_preanalysis",
-  "amd_vbaq",
-  "amd_enforce_hrd",
-  "amd_coder",
-  "amd_ltr_frames",
-  "amd_high_motion_quality_boost",
-  "amd_smart_access_video",
-  "amd_split_frame",
-  "amd_av1_latency_mode",
-  "amd_av1_screen_content",
-  "amd_av1_tiles",
-  "nvenc_rate_control",
-  "nvenc_target_quality",
-  "nvenc_peak_bitrate_ratio",
-  "nvenc_twopass",
-  "nvenc_spatial_aq",
-  "nvenc_temporal_aq",
-  "nvenc_split_encode",
-  "nvenc_latency_over_power",
-  "nvidia_virtual_display_vsync",
-  "nvenc_vbv_increase",
-  "nvenc_weighted_prediction",
-  "nvenc_h264_cavlc",
-  "nvenc_insert_filler_data",
-  "nvenc_min_qp_h264",
-  "nvenc_min_qp_hevc",
-  "nvenc_min_qp_av1",
-  "amd_av1_cdf_update",
-  "amd_av1_cdf_frame_end",
   "playnite_focus_exit_on_first",
   "frame_limiter_provider",
   "rtss_allow_virtual_display_override",
   "absolute_left_release_delay",
-  "back_button_timeout",
   "dualsense_haptics_gain",
   "audio_haptics_curve",
   "audio_haptics_gate",
@@ -607,7 +646,7 @@ removed = [
   "dd_always_restore_from_golden",
   "dd_mode_remapping",
 ]
-removed_prefixes = ["qsv_", "sw_"]
+removed_prefixes = ["qsv_", "sw_"] # retired FFmpeg-only Quick Sync and software encoder knobs
 folded = [
   "dd_hdr_request_override",
   "link_rate_adaptation",
@@ -618,9 +657,15 @@ folded = [
   "remote_monitor_disconnect_on_stream_end",
   "remote_monitor_disconnect_on_client_disconnect",
   "dd_config_revert_on_disconnect",
+  "nvenc_enable_min_qp",
   "auto_update",
 ]
-removed_app_keys = ["frame-gen-limiter-fix"]
+min_qp = [
+  { key = "nvenc_min_qp_h264", default = 19 },
+  { key = "nvenc_min_qp_hevc", default = 23 },
+  { key = "nvenc_min_qp_av1", default = 23 },
+]
+removed_app_keys = ["frame-gen-limiter-fix", "neural-anr", "neural-rendering"]
 renamed_app_switches = [
   { old = "virtual-screen", current = "virtual-display" },
 ]
@@ -646,8 +691,8 @@ type = "enum"
 default = "en"
 category = "general"
 group = "Name and language"
-label = "Console language"
-description = "Language for the fallback HTML console and connected tools. The main web console is English only."
+label = "Couch-menu and fallback console language"
+description = "Language for the Couch Menu and the fallback HTML console and connected tools. The main web console is English only."
 control = { kind = "select", options_ref = "locales" }
 aliases = { match = "dash" }
 
@@ -656,6 +701,7 @@ key = "enable_pairing"
 part = "basics_core"
 type = "bool"
 default = true
+tier = "home"
 category = "network"
 group = "Pairing"
 label = "Allow new pairings"
@@ -705,7 +751,6 @@ key = "updates"
 part = "basics_core"
 type = "enum"
 default = "tell_me"
-tier = "home"
 category = "general"
 group = "Updates"
 label = "Automatic updates"
@@ -718,14 +763,14 @@ rust_accessor = { kind = "enum_ci", method = "updates", ret = "UpdatesMode", var
 key = "update_check_interval"
 part = "basics_core"
 type = "int"
-default = 86400
+default = 3600
 category = "general"
 group = "Updates"
 label = "Update check frequency"
 description = "How often to check for new releases, or check once daily at a fixed time."
 details = "Daily mode uses this PC's local clock and runs on the next wake or idle window if missed. Custom intervals are in seconds (minimum 3600)."
 inactive_hint = "Set Automatic updates to Notify only or Install automatically to use this setting."
-control = { kind = "number", min = 3600, step = 1, unit = "s", presets = [{ value = 21600, label = "Every 6 hours" }, { value = 86400, label = "Daily" }, { value = 604800, label = "Weekly" }], daily = { key = "update_check_time", label = "Daily at a set time" } }
+control = { kind = "number", min = 3600, step = 1, unit = "s", presets = [{ value = 3600, label = "Hourly" }, { value = 21600, label = "Every 6 hours" }, { value = 86400, label = "Daily" }, { value = 604800, label = "Weekly" }], daily = { key = "update_check_time", label = "Daily at a set time" } }
 visible_when = { text_neq = "updates", default = "tell_me", value = "off" }
 doc_summary = "How often to check for new releases, or check daily at a set time."
 
@@ -919,6 +964,7 @@ inactive_hint = "Enable USB forwarding to use this setting."
 control = { kind = "number", min = 1, max = 16, step = 1 }
 visible_when = { on = "usb_forwarding", default = false }
 rust_accessor = { kind = "ranged_int", method = "usb_max_devices", ret = "u8", min = 1, max = 16, doc = "How many forwarded USB devices the host takes at once (`usb_max_devices`, 1 to 16, 4 by default)." }
+validate = { kind = "int_range", min = 1, max = 16, error = "usb_max_devices must be between 1 and 16" }
 
 [[setting]]
 key = "port"
@@ -943,9 +989,9 @@ restart = true
 category = "network"
 group = "Ports and addresses"
 label = "IP protocol"
-description = "Choose IPv4 only or IPv4 and IPv6. Ignored when a specific Listen address is set."
+description = "Choose IPv4 only, IPv6 only, or IPv4 and IPv6. Ignored when a specific Listen address is set."
 details = "With IPv4 only, Play over the internet will not advertise this PC's IPv6 address."
-control = { kind = "select", options = [{ value = "ipv4", label = "IPv4 only" }, { value = "both", label = "IPv4 and IPv6" }] }
+control = { kind = "select", options = [{ value = "ipv4", label = "IPv4 only" }, { value = "both", label = "IPv4 and IPv6" }, { value = "ipv6", label = "IPv6 only" }] }
 
 [[setting]]
 key = "bind_address"
@@ -1122,6 +1168,7 @@ inactive_hint = "Enable File transfer to use this setting."
 control = { kind = "number", min = 1, step = 1, unit = "MiB" }
 visible_when = { on = "file_transfer", default = false }
 rust_accessor = { kind = "mib_bytes", method = "file_transfer_max_bytes", min = 1, max_expr = "i64::MAX / (1024 * 1024)", doc = "The largest upload in bytes (`file_transfer_max_mb`, MiB, 4096 by default)." }
+validate = { kind = "int_range", min = 1, max = 8796093022207, error = "file_transfer_max_mb must be 1 or more" }
 
 [[setting]]
 key = "file_transfer_stream_mbps"
@@ -1135,6 +1182,7 @@ description = "Caps combined upload and download speed during active streams so 
 inactive_hint = "Enable File transfer to use this setting."
 control = { kind = "number", min = 0, step = 1, unit = "Mbit/s" }
 visible_when = { on = "file_transfer", default = false }
+validate = { kind = "int_range", min = 0, max = 9223372036854775807, error = "file_transfer_stream_mbps must be 0 or more" }
 
 [[setting]]
 key = "shared_folders"
@@ -1175,6 +1223,7 @@ inactive_hint = "Enable Clipboard images to use this setting."
 control = { kind = "number", min = 1, max = 64, step = 1, unit = "MiB" }
 visible_when = { on = "clipboard_image", default = true }
 rust_accessor = { kind = "mib_bytes", method = "clipboard_image_max_bytes", min = 1, max = 64, doc = "The largest clipboard image in bytes (`clipboard_image_max_mb`, MiB, 1 to 64, 16 by default)." }
+validate = { kind = "int_range", min = 1, max = 64, error = "clipboard_image_max_mb must be between 1 and 64" }
 
 [[setting]]
 key = "lan_encryption_mode"
@@ -1276,6 +1325,106 @@ details = "Custom values range from 60 to 31622400 seconds."
 control = { kind = "number", min = 60, max = 31622400, step = 1, unit = "s", presets = [{ value = 86400, label = "1 day" }, { value = 604800, label = "1 week" }, { value = 2592000, label = "30 days" }, { value = 7776000, label = "90 days" }, { value = 31622400, label = "366 days" }] }
 
 [[setting]]
+key = "mcp_computer_use_enabled"
+part = "basics_core"
+type = "bool"
+default = false
+override_allowed = false
+restart = false
+advanced = true
+category = "advanced"
+group = "MCP computer use"
+label = "Allow MCP Computer Use"
+description = "Let local MCP clients request screen, keyboard, and mouse control on this PC. Leave off unless you actively use an MCP assistant."
+details = "Disabled by default for safety. All control stays behind session approval, human takeover preemption, the panic hotkey, and action rate limits. Host-wide only."
+control = { kind = "toggle" }
+validate = { kind = "bool", error = "mcp_computer_use_enabled must be true or false" }
+
+[[setting]]
+key = "mcp_require_session_approval"
+part = "basics_core"
+type = "bool"
+default = true
+override_allowed = false
+restart = false
+advanced = true
+category = "advanced"
+group = "MCP computer use"
+label = "Require approval per MCP session"
+description = "Require explicit human approval before an MCP client can send input. Leave on unless running trusted unattended local automation."
+inactive_hint = "Enable Allow MCP Computer Use to use this setting."
+control = { kind = "toggle" }
+visible_when = { on = "mcp_computer_use_enabled", default = false }
+validate = { kind = "bool", error = "mcp_require_session_approval must be true or false" }
+
+[[setting]]
+key = "mcp_panic_hotkey"
+part = "basics_core"
+type = "string"
+default = "Ctrl+Alt+Esc"
+override_allowed = false
+restart = false
+advanced = true
+category = "advanced"
+group = "MCP computer use"
+label = "MCP panic takeover hotkey"
+description = "Global shortcut that immediately kills MCP control and releases all held keys and buttons. Leave blank to restore Ctrl+Alt+Esc."
+inactive_hint = "Enable Allow MCP Computer Use to use this setting."
+control = { kind = "text", placeholder = "Ctrl+Alt+Esc" }
+visible_when = { on = "mcp_computer_use_enabled", default = false }
+
+[[setting]]
+key = "mcp_human_takeover_cooldown_ms"
+part = "basics_core"
+type = "int"
+default = 5000
+override_allowed = false
+restart = false
+advanced = true
+category = "advanced"
+group = "MCP computer use"
+label = "MCP human takeover cooldown"
+description = "Milliseconds to pause MCP control after local mouse or keyboard input preempts it (500 to 60000 ms)."
+inactive_hint = "Enable Allow MCP Computer Use to use this setting."
+control = { kind = "number", min = 500, max = 60000, step = 500, unit = "ms" }
+visible_when = { on = "mcp_computer_use_enabled", default = false }
+validate = { kind = "int_range", min = 500, max = 60000, error = "mcp_human_takeover_cooldown_ms must be between 500 and 60000" }
+
+[[setting]]
+key = "mcp_max_actions_per_sec"
+part = "basics_core"
+type = "int"
+default = 10
+override_allowed = false
+restart = false
+advanced = true
+category = "advanced"
+group = "MCP computer use"
+label = "MCP max actions per second"
+description = "Maximum input actions per second an MCP client may execute (1 to 60). Lower values make agent actions easier to monitor and stop."
+inactive_hint = "Enable Allow MCP Computer Use to use this setting."
+control = { kind = "number", min = 1, max = 60, step = 1 }
+visible_when = { on = "mcp_computer_use_enabled", default = false }
+validate = { kind = "int_range", min = 1, max = 60, error = "mcp_max_actions_per_sec must be between 1 and 60" }
+
+[[setting]]
+key = "mcp_spectator_virtual_display"
+part = "basics_core"
+type = "bool"
+default = true
+override_allowed = false
+restart = false
+advanced = true
+category = "advanced"
+group = "MCP computer use"
+label = "Prefer isolated Spectator virtual display for MCP"
+description = "Prefer an isolated Spectator virtual display for MCP sessions so agents do not disturb your primary desktop monitor."
+inactive_hint = "Enable Allow MCP Computer Use to use this setting."
+control = { kind = "toggle" }
+visible_when = { on = "mcp_computer_use_enabled", default = false }
+validate = { kind = "bool", error = "mcp_spectator_virtual_display must be true or false" }
+
+[[setting]]
 key = "stream_audio"
 part = "basics_io"
 type = "bool"
@@ -1313,10 +1462,10 @@ override_allowed = true
 category = "audio"
 group = "Sound"
 label = "Audio source"
-description = "System audio captures all PC sound. Game only captures just the launched game in stereo, excluding browsers and notifications."
-details = "Reconnect to apply. Game only requires a verified game process (otherwise streams silence with a warning), outputs stereo only, and routes the game to virtual speakers without changing the Windows default."
+description = "Stream all PC sound, the launched game, or the frontmost app on each streamed display."
+details = "Reconnect to apply. Game only and Display app use stereo process capture on Windows build 20348 or newer. Display app leaves PC playback unchanged. Use separate apps on each display. If the selected app has windows on multiple displays, the stream goes silent."
 inactive_hint = "Enable Stream audio to use this setting."
-control = { kind = "select", options = [{ value = "system", label = "System audio" }, { value = "game", label = "Game only (stereo)" }] }
+control = { kind = "select", options = [{ value = "system", label = "System audio" }, { value = "game", label = "Game only (stereo)" }, { value = "display", label = "Display app (stereo)" }] }
 visible_when = { ref = "streamsAudio" }
 
 [[setting]]
@@ -1456,8 +1605,6 @@ part = "basics_io"
 type = "bool"
 default = true
 override_allowed = true
-restart = true
-tier = "home"
 category = "audio"
 group = "Microphone"
 label = "Client microphone"
@@ -1495,7 +1642,6 @@ part = "basics_io"
 type = "bool"
 default = true
 override_allowed = true
-tier = "home"
 category = "input"
 group = "Input devices"
 label = "Controller input"
@@ -1546,7 +1692,7 @@ visible_when = { ref = "keyboardOn" }
 key = "key_repeat_delay"
 part = "basics_io"
 type = "int"
-default = 500
+default = 250
 override_allowed = true
 category = "input"
 group = "Keyboard"
@@ -1560,7 +1706,7 @@ visible_when = { ref = "keyboardOn" }
 key = "key_repeat_frequency"
 part = "basics_io"
 type = "float"
-default = 24.9
+default = 30.0
 override_allowed = true
 category = "input"
 group = "Keyboard"
@@ -1630,6 +1776,23 @@ details = "Example Windows keyboard layout ID: 00000407 for German."
 inactive_hint = "Enable Keyboard input to use this setting. Paired devices also need Keyboard permission."
 control = { kind = "text", placeholder = "client, us or 00000407", mono = true }
 visible_when = { ref = "keyboardOn" }
+
+[[setting]]
+key = "guide_button_hotkey"
+part = "basics_io"
+type = "string"
+default = ""
+override_allowed = true
+category = "input"
+group = "Keyboard"
+label = "Keyboard shortcut for Guide button"
+description = "Optional keyboard key or shortcut (for example, F13, ScrollLock, or Ctrl+Alt+G) that presses the virtual controller's Guide/Home button. Leave blank to disable."
+details = "Lets keyboard and HTPC users open Steam Overlay or Big Picture without a physical controller. If no virtual controller is active yet, pressing this shortcut connects one automatically."
+inactive_hint = "Enable Keyboard input and Controller input to use this setting. Paired devices also need Keyboard and Controllers permission."
+control = { kind = "text", placeholder = "Off (e.g. F13, ScrollLock, Ctrl+Alt+G)" }
+visible_when = { all = [{ ref = "keyboardOn" }, { ref = "controllerOn" }] }
+doc_default = "Off (`\"\"`)"
+doc_summary = "Optional keyboard key or chord (`F13`, `ScrollLock`, `Ctrl+Alt+G`, etc.) bound to the virtual controller's Guide/Home button."
 
 [[setting]]
 key = "high_resolution_scrolling"
@@ -1710,6 +1873,23 @@ visible_when = { ref = "controllerOn" }
 doc_summary = "Virtual controller model shown to games. Automatic matches each device's controller; USB/IP and ViGEmBus types require their respective drivers."
 
 [[setting]]
+key = "sdl_gamepad_compatibility"
+part = "basics_io"
+type = "enum"
+default = "auto"
+override_allowed = true
+category = "input"
+group = "Controllers"
+label = "Xbox compatibility in SDL games"
+description = "Restores buttons and sticks when older SDL games detect only LT and RT. Quit and relaunch the game to apply changes."
+details = "Automatic disables SDL Raw Input when Rubylight launches a game with 1–4 virtual Xbox One or Xbox Series controllers. On also covers later connections. Off keeps the game’s defaults. Explicit SDL input settings take priority. XInput supports four controllers and may change button mappings."
+inactive_hint = "Enable Controller input to use this setting. Paired devices also need Controllers permission."
+control = { kind = "select", options = [{ value = "auto", label = "Automatic" }, { value = "on", label = "On" }, { value = "off", label = "Off" }] }
+visible_when = { ref = "controllerOn" }
+validate = { kind = "select" }
+doc_summary = "Disable SDL Raw Input for games Rubylight starts with 1–4 virtual Xbox One or Xbox Series controllers. On also covers later connections. Off keeps the game's defaults."
+
+[[setting]]
 key = "motion_as_ds4"
 part = "basics_io"
 type = "bool"
@@ -1756,21 +1936,39 @@ control = { kind = "toggle" }
 visible_when = { all = [{ ref = "controllerOn" }, { raw_eq = "gamepad", value = "vigem_ds4" }] }
 
 [[setting]]
-key = "guide_button_hotkey"
+key = "back_button_timeout"
 part = "basics_io"
-type = "string"
-default = ""
+type = "int"
+default = -1
 override_allowed = true
 category = "input"
 group = "Controllers"
-label = "Keyboard shortcut for Guide button"
-description = "Optional keyboard key or shortcut (for example, F13, ScrollLock, or Ctrl+Alt+G) that presses the virtual controller's Guide/Home button. Leave blank to disable."
-details = "Lets keyboard and HTPC users open Steam Overlay or Big Picture without a physical controller. If no virtual controller is active yet, pressing this shortcut connects one automatically."
+label = "Hold Back for Guide"
+description = "Hold the Guide trigger button or chord (Back/Select by default) for this long to press Guide/Home. Set to -1 to disable."
+details = "Lets controllers, handhelds, or TV remotes without a usable Guide button open Steam Overlay or Big Picture. Values from 0 to 60000 ms press Guide for 100 ms once held (0 fires immediately); -1 disables."
 inactive_hint = "Enable Controller input to use this setting. Paired devices also need Controllers permission."
-control = { kind = "text", placeholder = "Off (e.g. F13, ScrollLock, Ctrl+Alt+G)" }
+control = { kind = "number", min = -1, max = 60000, step = 1, unit = "ms", presets = [{ value = -1, label = "Off" }, { value = 0, label = "0 ms" }, { value = 500, label = "500 ms" }, { value = 1000, label = "1000 ms" }, { value = 2000, label = "2000 ms" }] }
 visible_when = { ref = "controllerOn" }
-doc_default = "Off (`\"\"`)"
-doc_summary = "Optional keyboard key or chord (`F13`, `ScrollLock`, `Ctrl+Alt+G`, etc.) bound to the virtual controller's Guide/Home button."
+doc_default = "Off (`-1`)"
+doc_summary = "Hold the configured Guide button or chord (`guide_button_chord`, Back/Select by default) for this many milliseconds (0-60000) to emulate Guide/Home; -1 disables."
+validate = { kind = "int_range", min = -1, max = 60000, error = "back_button_timeout must be between -1 and 60000" }
+
+[[setting]]
+key = "guide_button_chord"
+part = "basics_io"
+type = "string"
+default = "back"
+override_allowed = true
+category = "input"
+group = "Controllers"
+label = "Guide button trigger"
+description = "Controller button or chord held to press Guide/Home (default: back). Join multiple buttons with +, such as lb+rb+y."
+details = "Used when Hold Back for Guide is 0 ms or higher. Accepts any single button or chord: back/select, start, lb/l1, rb/r1, l3, r3, a, b, x, y, up/down/left/right, paddle1 to paddle4 (r4/l4/r5/l5), touchpad, or misc. Client-reserved shortcuts (such as Nightjar's default Start+Select+LB+RB quit combo or Start+Select Control Center combo) only reach the host if reassigned on the client first. Leave blank for Back/Select."
+inactive_hint = "Enable Controller input and set Hold Back for Guide to 0 ms or higher to use this setting."
+control = { kind = "text", placeholder = "back (e.g. lb+rb+y or r4)", mono = true }
+visible_when = { ref = "controllerOn" }
+doc_default = "`back`"
+doc_summary = "Controller button or `+`-joined chord (default `back`, e.g. `lb+rb+y` or `r4`) held for `back_button_timeout` ms to emulate Guide/Home."
 
 [[setting]]
 key = "enable_dsu_server"
@@ -1842,8 +2040,8 @@ default = false
 override_allowed = true
 category = "input"
 group = "Controllers"
-label = "Audio-to-haptics"
-description = "Convert game bass and impacts into DualSense haptics when a game sends no rumble of its own. Applies immediately."
+label = "Host audio-to-haptics"
+description = "Convert game bass and impacts into DualSense haptics when a game sends no rumble of its own; this host setting is separate from the client's audio-to-haptics. Applies immediately."
 details = "Requires a client supporting DualSense waveform haptics. Automatically pauses whenever the game sends native rumble and resumes one minute after."
 inactive_hint = "Enable Controller input and Controller vibration to use this setting."
 control = { kind = "toggle" }
@@ -1859,7 +2057,7 @@ category = "input"
 group = "Controllers"
 label = "Audio haptics strength"
 description = "Intensity of audio-driven haptics (0 disables). Values above 100% boost quiet effects but may clip loud hits."
-inactive_hint = "Enable Audio-to-haptics to use this setting."
+inactive_hint = "Enable Host audio-to-haptics to use this setting."
 control = { kind = "number", min = 0, max = 200, step = 5, unit = "%" }
 visible_when = { ref = "audioHapticsOn" }
 
@@ -1951,6 +2149,22 @@ control = { kind = "select", options = [{ value = "ctrl+alt+backspace", label = 
 visible_when = { ref = "couchMenuOn" }
 doc_default = "`ctrl+alt+backspace`"
 doc_summary = "Keyboard shortcut for the couch menu (`ctrl+alt+backspace`, `ctrl+alt+home`, `ctrl+alt+end`, or `ctrl+alt+insert`)."
+
+[[setting]]
+key = "couch_menu_text_scale"
+part = "basics_io"
+type = "enum"
+default = "auto"
+override_allowed = true
+category = "input"
+group = "Couch menu"
+label = "Couch menu text size"
+description = "Size of the couch menu's text: Automatic follows the stream size, and Small, Normal and Large force a fixed step (the menu still steps down when the stream cannot fit it)."
+details = "A change applies the next time the couch menu is drawn. A per-device override applies the same way; a per-app override applies from the next stream."
+inactive_hint = "Enable Couch menu to use this setting."
+control = { kind = "select", options = [{ value = "auto", label = "Automatic" }, { value = "small", label = "Small" }, { value = "normal", label = "Normal" }, { value = "large", label = "Large" }] }
+visible_when = { ref = "couchMenuOn" }
+doc_summary = "Couch menu text size (`auto`, `small`, `normal` or `large`); Automatic follows the stream size."
 
 [[setting]]
 key = "steam_deck_controller"
@@ -2071,8 +2285,8 @@ tier = "home"
 category = "video"
 group = "Preset"
 label = "Stream preset"
-description = "Choose between lowest latency, balanced defaults, or maximum keyframe quality. Any individual setting changed below overrides the preset."
-details = "Balanced uses Rubylight's defaults. Lowest latency caps every frame (including recovery keyframes) to a single frame's bitrate budget and enables NVENC split-frame encoding. Reference quality removes recovery keyframe size caps for fast, stable links. Can be overridden per app or device."
+description = "Choose between lowest latency, balanced defaults, reference keyframes, or workstation pacing. Any setting changed below overrides the preset."
+details = "Balanced is Rubylight's defaults. Lowest latency holds every frame, recovery keyframes included, to one frame's bitrate share, turns off NVENC two-pass and spatial AQ, splits NVENC frames across engines, and keeps one frame in flight. Reference quality removes the recovery-keyframe size limit on AMD and loosens NVENC's VBV to five frames. Workstation keeps quality presets at defaults and disables the automatic gaming pace-based frame cap for steady desktop text and UI pacing. Can be overridden per app or device."
 control = { kind = "select", options_ref = "stream_presets" }
 aliases = { match = "dash" }
 
@@ -2180,6 +2394,7 @@ description = "Allow clients to stream with HEVC (H.265) and HDR over HEVC when 
 details = "Profiles that fail the startup GPU probe are never advertised. Off disables HEVC completely."
 control = { kind = "select", options = [{ value = "0", label = "Enabled" }, { value = "1", label = "Off" }] }
 aliases = { spellings = { "2" = "0", "3" = "0" } }
+validate = { kind = "int_range", min = 0, max = 3, error = "hevc_mode must be between 0 and 3" }
 
 [[setting]]
 key = "av1_mode"
@@ -2195,6 +2410,7 @@ description = "Allow clients to stream with AV1 and HDR over AV1 when your GPU s
 details = "Profiles that fail the startup GPU probe are never advertised. Off disables AV1 completely."
 control = { kind = "select", options = [{ value = "0", label = "Enabled" }, { value = "1", label = "Off" }] }
 aliases = { spellings = { "2" = "0", "3" = "0" } }
+validate = { kind = "int_range", min = 0, max = 3, error = "av1_mode must be between 0 and 3" }
 
 [[setting]]
 key = "rtx_video"
@@ -2321,14 +2537,16 @@ validate = { kind = "bool", error = "phase_lock must be true or false" }
 key = "minimum_fps_target"
 part = "video_stream"
 type = "int"
-default = 20
+default = ""
+default_text = "Automatic"
 override_allowed = true
 category = "video"
 group = "Frame pacing"
 label = "Static screen refresh rate"
-description = "How often to re-send an unchanged screen (does not limit game FPS). Lower values save bandwidth on static desktops."
-details = "Set to 0 for automatic (1/5 of stream FPS, minimum 10; full rate for PyroWave). Values close to stream FPS can delay incoming game frames."
+description = "An unchanged screen normally repeats at the client's stream rate. With VRR, idle Desktop sessions repeat at up to 48 fps and idle games at up to 20 fps."
+details = "Leave empty or set 0 for automatic refresh. On VRR, Desktop waits a quarter second before increasing the repeat rate from 20 to 48 fps. The stream rate always sets the upper limit. Lower rates save bandwidth. High repeat rates can delay new frames."
 control = { kind = "number", min = 0, max = 1000, step = 0.1, unit = "fps" }
+doc_default = "Automatic"
 
 [[setting]]
 key = "limit_framerate"
@@ -2353,6 +2571,7 @@ group = "Bitrate and network"
 label = "Maximum bitrate"
 description = "Upper bitrate limit in Kbps (for example, 50000 for 50 Mbps). Set to 0 to let each client choose freely."
 control = { kind = "number", min = 0, step = 1, unit = "Kbps" }
+validate = { kind = "int_range", min = 0, max = 9223372036854775807, error = "max_bitrate must be 0 or more" }
 
 [[setting]]
 key = "fec_percentage"
@@ -2364,8 +2583,9 @@ category = "video"
 group = "Bitrate and network"
 label = "Error correction (FEC)"
 description = "Extra recovery data sent to repair lost network packets. Higher values handle packet loss better but reduce video quality at the same bitrate."
-details = "Percentage of each frame's video packets. Applies to every codec, PyroWave included. Clients like Nightjar can request up to 50%."
-control = { kind = "number", min = 0, max = 100, step = 1, unit = "%" }
+details = "Percentage of each frame's video packets sent as recovery data instead of picture. Applies to every codec, PyroWave included. The host-wide limit is 80%: above it the encoder's share of the bitrate would leave too little picture, so saves above 80% are refused. Clients like Nightjar can request up to 50% for one stream. PyroWave's critical-layer share below is separate: it counts parity against the critical layer only, so it may exceed this wire share."
+control = { kind = "number", min = 0, max = 80, step = 1, unit = "%" }
+validate = { kind = "int_range", min = 0, max = 80, error = "fec_percentage must be between 0 and 80" }
 
 [[setting]]
 key = "pyrowave_critical_fec_percentage"
@@ -2377,8 +2597,9 @@ category = "video"
 group = "Bitrate and network"
 label = "PyroWave error correction"
 description = "Legacy separate error correction value for PyroWave. Reset to default to follow Error correction (FEC)."
-details = "Protects critical low-frequency image data on newer clients or full frames on older ones. Set to 0 to disable."
+details = "Protects critical low-frequency image data on newer clients or full frames on older ones. Set to 0 to disable. Unlike Error correction (FEC), this counts parity against the critical layer only, not the whole wire budget, so its range is the protocol's 0 to 255 percent; the PyroWave sender still keeps the picture inside the stream's bitrate."
 control = { kind = "number", min = 0, max = 255, step = 1, unit = "%" }
+validate = { kind = "int_range", min = 0, max = 255, error = "pyrowave_critical_fec_percentage must be between 0 and 255" }
 visible_when = { ref = "pyrowaveCustomFec" }
 doc_default = "follows `fec_percentage`"
 doc_summary = "Legacy PyroWave error correction override; reset to follow Error correction (FEC)."
@@ -2456,6 +2677,7 @@ inactive_hint = "Enable Instant replay & clips to use this setting."
 control = { kind = "number", min = 128, max = 2048, step = 64, unit = "MiB" }
 visible_when = { on = "dvr_enabled", default = false }
 rust_accessor = { kind = "clamped_int", method = "dvr_max_ram_mb", ret = "u32", min = 128, max = 2048, doc = "The replay buffer's memory ceiling in MiB (`dvr_max_ram_mb`, clamped to 128..=2048, 512 by default)." }
+validate = { kind = "int_range", min = 128, max = 2048, error = "dvr_max_ram_mb must be between 128 and 2048" }
 
 [[setting]]
 key = "dvr_quota_gb"
@@ -2495,10 +2717,10 @@ restart = true
 category = "encoders"
 group = "Encoder"
 label = "Video encoder"
-description = "Warning: selecting an encoder your GPU lacks causes all streams to fail. Automatic picks your GPU's native encoder (AMD AMF or NVIDIA NVENC)."
-details = "Automatic uses AMD AMF or NVIDIA NVENC for H.264, HEVC, and AV1, and PyroWave's own encoder for PyroWave streams. Streams fail visibly rather than falling back silently."
-control = { kind = "select", options = [{ value = "auto", label = "Automatic" }, { value = "amf", label = "AMD AMF" }, { value = "nvenc", label = "NVIDIA NVENC" }, { value = "pyrowave", label = "PyroWave (auto for other codecs)" }] }
-aliases = { spellings = { amdvce = "amf", amdvce_experimental = "amf", amdvce_ffmpeg = "amf", amdvce_legacy = "amf", nvenc_experimental = "nvenc", nvenc_legacy = "nvenc" } }
+description = "Warning: selecting an encoder your GPU lacks causes all streams to fail. Automatic picks your GPU's native encoder (AMD AMF, NVIDIA NVENC or Intel Quick Sync)."
+details = "Automatic picks the native encoder of the chosen or only GPU, preferring AMD AMF or NVIDIA NVENC over Intel Quick Sync on hybrid PCs. Intel Quick Sync uses native hardware encoding (not FFmpeg) with D3D11 and 4:2:0; its codecs are determined by the GPU probe. PyroWave uses its own encoder. Streams fail visibly rather than falling back silently."
+control = { kind = "select", options = [{ value = "auto", label = "Automatic" }, { value = "amf", label = "AMD AMF" }, { value = "nvenc", label = "NVIDIA NVENC" }, { value = "qsv", label = "Intel Quick Sync" }, { value = "pyrowave", label = "PyroWave (auto for other codecs)" }] }
+aliases = { spellings = { amdvce = "amf", amdvce_experimental = "amf", amdvce_ffmpeg = "amf", amdvce_legacy = "amf", nvenc_experimental = "nvenc", nvenc_legacy = "nvenc", quicksync = "qsv" } }
 
 [[setting]]
 key = "adapter_name"
@@ -2548,6 +2770,23 @@ visible_when = { any = [{ ref = "amf" }, { ref = "nvenc" }] }
 doc_summary = "Allocate extra bitrate to static regions such as text and HUDs. See [Encoder focus](#encoder-focus)."
 
 [[setting]]
+key = "amd_usage"
+part = "video_encoders"
+type = "enum"
+default = "ultralowlatency"
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "Encoding profile"
+description = "Ultra low latency keeps the encoder queue short. Other profiles can improve quality at the cost of extra delay."
+details = "In 4K60 tests, Transcoding, Low latency, and High quality added 7-20 ms of encode delay compared to Ultra low latency. Driver default uses Transcoding."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options = [{ value = "ultralowlatency", label = "Ultra low latency" }, { value = "lowlatency", label = "Low latency" }, { value = "lowlatency_high_quality", label = "Low latency, high quality" }, { value = "high_quality", label = "High quality" }, { value = "webcam", label = "Webcam" }, { value = "transcoding", label = "Transcoding" }, { value = "auto", label = "Driver default" }] }
+visible_when = { ref = "amf" }
+caution_when = { ref = "amfUsageCaution" }
+validate = { kind = "select" }
+
+[[setting]]
 key = "amd_quality"
 part = "video_encoders"
 type = "enum"
@@ -2562,6 +2801,269 @@ inactive_hint = "Applies when encoding with AMD AMF."
 control = { kind = "select", options = [{ value = "speed", label = "Speed" }, { value = "balanced", label = "Balanced" }, { value = "quality", label = "Quality" }, { value = "auto", label = "Driver default" }] }
 visible_when = { ref = "amf" }
 caution_when = { when = { read_eq = "amd_quality", default = "speed", value = "quality" }, message = "Adds encode latency at 4K (especially on AV1) compared to Speed." }
+
+[[setting]]
+key = "amd_rc"
+part = "video_encoders"
+type = "enum"
+default = "vbr_latency"
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "Rate control"
+description = "Unsupported modes can prevent a stream from starting. Leave this on Latency-constrained VBR for low delay."
+details = "Quality VBR, High-quality VBR and High-quality CBR enable pre-analysis for 8-bit SDR. HDR and 10-bit SDR use Peak-constrained VBR in those modes. Constant QP ignores the bitrate target."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options = [{ value = "vbr_latency", label = "Latency-constrained VBR" }, { value = "vbr_peak", label = "Peak-constrained VBR" }, { value = "cbr", label = "Constant bitrate" }, { value = "qvbr", label = "Quality VBR" }, { value = "hqvbr", label = "High-quality VBR" }, { value = "hqcbr", label = "High-quality CBR" }, { value = "cqp", label = "Constant QP" }, { value = "auto", label = "Driver default" }] }
+visible_when = { ref = "amf" }
+caution_when = { when = { read_in = "amd_rc", default = "vbr_latency", values = ["qvbr", "hqvbr", "hqcbr"] }, message = "Enables pre-analysis, adding ~20 ms of latency on 4K SDR streams." }
+validate = { kind = "select" }
+
+[[setting]]
+key = "amd_peak_bitrate_ratio"
+part = "video_encoders"
+type = "enum"
+default = 0
+override_allowed = true
+advanced = true
+category = "encoders"
+group = "AMD AMF"
+label = "Peak bitrate multiplier"
+description = "An unsupported peak can prevent streaming. Allow a higher bitrate for busy scenes only if your network has room for bursts."
+details = "Driver default leaves the peak unchanged. The maximum size of a single recovery frame is a separate setting."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options = [{ value = "0", label = "Driver default" }, { value = "1", label = "1× stream bitrate" }, { value = "1.5", label = "1.5× stream bitrate" }, { value = "2", label = "2× stream bitrate" }] }
+visible_when = { ref = "amf" }
+
+[[setting]]
+key = "amd_vbv_buffer_frames"
+part = "video_encoders"
+type = "enum"
+default = 0
+override_allowed = true
+advanced = true
+category = "encoders"
+group = "AMD AMF"
+label = "Rate-control buffer (VBV)"
+description = "An unsupported buffer size can prevent streaming. A smaller buffer reduces bitrate spikes at the cost of picture quality."
+details = "Each frame represents one frame’s share of the requested bitrate. Driver default leaves the buffer size unchanged."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options = [{ value = "0", label = "Driver default" }, { value = "0.5", label = "Half a frame" }, { value = "1", label = "One frame" }, { value = "2", label = "Two frames" }] }
+visible_when = { ref = "amf" }
+
+[[setting]]
+key = "amd_max_frame_size"
+part = "video_encoders"
+type = "enum"
+default = "auto"
+override_allowed = true
+advanced = true
+category = "encoders"
+group = "AMD AMF"
+label = "Max frame size"
+description = "Limit the size of individual frames, including recovery keyframes. Tighter limits reduce bursts and can soften busy scenes."
+details = "Automatic scales with network pacing (2x-8x frame budget) while staying within Moonlight's 4-block FEC limit. 0 uses the driver default. Unsupported caps warn and continue."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options = [{ value = "auto", label = "Automatic (follow network)" }, { value = "0", label = "Driver default" }, { value = "1", label = "1× frame budget" }, { value = "2", label = "2× frame budget" }, { value = "4", label = "4× frame budget" }, { value = "8", label = "8× frame budget" }] }
+visible_when = { ref = "amf" }
+caution_when = { when = { read_eq = "amd_max_frame_size", default = "auto", value = "0" }, message = "Uncapped keyframes can exceed error correction limits and break the picture on packet loss." }
+
+[[setting]]
+key = "amd_qvbr_quality_level"
+part = "video_encoders"
+type = "int"
+default = 0
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "Quality VBR target"
+description = "Target quality level for Quality VBR from 1 (lowest) to 51 (highest). Set to 0 for driver default."
+inactive_hint = "Applies to AMD AMF when Rate control is set to Quality VBR (SDR only)."
+control = { kind = "number", min = 0, max = 51, step = 1 }
+visible_when = { all = [{ ref = "amf" }, { read_eq = "amd_rc", default = "vbr_latency", value = "qvbr" }] }
+validate = { kind = "int_range", min = 0, max = 51, error = "amd_qvbr_quality_level must be between 0 and 51" }
+
+[[setting]]
+key = "amd_preanalysis"
+part = "video_encoders"
+type = "bool"
+default = false
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "Pre-analysis"
+description = "Unsupported drivers can refuse the stream. Pre-analysis can improve bitrate allocation but adds delay on 8-bit SDR streams."
+details = "Quality rate-control modes enable this automatically. HDR and 10-bit SDR always skip pre-analysis."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "toggle" }
+visible_when = { ref = "amf" }
+caution_when = { when = { on = "amd_preanalysis", default = false }, message = "Adds ~20 ms of latency on 4K SDR streams." }
+validate = { kind = "bool", error = "amd_preanalysis must be true or false" }
+
+[[setting]]
+key = "amd_vbaq"
+part = "video_encoders"
+type = "enum"
+default = ""
+default_text = "Off for H.264, on for HEVC and AV1"
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "Adaptive quantization (VBAQ)"
+description = "Gives smooth areas more bits to reduce blocking. Default enables it for HEVC/AV1 and disables it for H.264."
+details = "Disabled under Constant QP. Benchmarks showed lower H.264 quality when forced on."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options = [{ value = "", label = "Default (HEVC/AV1 on, H.264 off)" }, { value = "auto", label = "Driver default" }, { value = "enabled", label = "On" }, { value = "disabled", label = "Off" }] }
+aliases_ref = "switchWords"
+visible_when = { ref = "amf" }
+validate = { kind = "tristate" }
+
+[[setting]]
+key = "amd_enforce_hrd"
+part = "video_encoders"
+type = "bool"
+default = false
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "Strict buffer limits (HRD)"
+description = "Strictly enforces the decoder buffer model to flatten bitrate spikes. May reduce image quality on some GPUs."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "toggle" }
+visible_when = { ref = "amf" }
+validate = { kind = "bool", error = "amd_enforce_hrd must be true or false" }
+
+[[setting]]
+key = "amd_coder"
+part = "video_encoders"
+type = "enum"
+default = "auto"
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "H.264 entropy coding"
+description = "CABAC compresses H.264 more efficiently. Try CAVLC if an older device struggles to decode H.264."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options = [{ value = "auto", label = "Driver default" }, { value = "cabac", label = "CABAC" }, { value = "cavlc", label = "CAVLC" }] }
+aliases_ref = "coderWords"
+visible_when = { ref = "amf" }
+validate = { kind = "select" }
+
+[[setting]]
+key = "amd_ltr_frames"
+part = "video_encoders"
+type = "int"
+default = 4
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "Long-term reference frames"
+description = "Keep older frames to recover from packet loss with less data. Set this to 0 if a device freezes during recovery."
+details = "Applies to H.264, HEVC, and AV1 (default 4). Can be overridden per device under Devices."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "number", min = 0, max = 4, step = 1, unit = "frames" }
+visible_when = { ref = "amf" }
+validate = { kind = "int_range", min = 0, max = 4, error = "amd_ltr_frames must be between 0 and 4" }
+
+[[setting]]
+key = "amd_high_motion_quality_boost"
+part = "video_encoders"
+type = "enum"
+default = "auto"
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "High-motion quality boost"
+description = "Asks the AMD driver to improve detail during fast motion where supported."
+details = "If unsupported by the driver, encoding continues with the driver default and logs a warning."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options_ref = "tristate" }
+aliases_ref = "switchWords"
+visible_when = { ref = "amf" }
+validate = { kind = "tristate" }
+
+[[setting]]
+key = "amd_smart_access_video"
+part = "video_encoders"
+type = "enum"
+default = "auto"
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "SmartAccess Video"
+description = "Forcing this on can prevent streaming on unsupported systems. Compatible AMD GPUs can share the encoding work."
+details = "Leave this on Driver default unless your PC has both integrated and discrete AMD graphics."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options_ref = "tristate" }
+aliases_ref = "switchWords"
+visible_when = { ref = "amf" }
+validate = { kind = "tristate" }
+
+[[setting]]
+key = "amd_split_frame"
+part = "video_encoders"
+type = "enum"
+default = "auto"
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "Split-frame encoding"
+description = "Split HEVC and AV1 frames across dual encoder engines on supported AMD GPUs."
+details = "Automatic enables it when the driver leaves it off. Ignored for H.264 and single-engine GPUs."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options = [{ value = "auto", label = "Automatic" }, { value = "enabled", label = "On" }, { value = "disabled", label = "Off" }] }
+aliases_ref = "switchWords"
+visible_when = { ref = "amf" }
+validate = { kind = "tristate" }
+
+[[setting]]
+key = "amd_av1_latency_mode"
+part = "video_encoders"
+type = "enum"
+default = "auto"
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "AV1 latency mode"
+description = "Lower latency can increase power use. Leave this on Driver default unless AV1 encoding falls behind."
+details = "The Ultra low latency profile already requests low delay. Driver default leaves the AV1 latency setting untouched."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options = [{ value = "auto", label = "Driver default" }, { value = "none", label = "Balance latency and power" }, { value = "power_saving", label = "Real time, power saving" }, { value = "realtime", label = "Real time" }, { value = "lowest", label = "Lowest latency" }] }
+visible_when = { ref = "amf" }
+caution_when = { when = { read_eq = "amd_av1_latency_mode", default = "auto", value = "none" }, message = "Adds ~1.3 ms per AV1 frame compared to Lowest latency." }
+validate = { kind = "select" }
+
+[[setting]]
+key = "amd_av1_screen_content"
+part = "video_encoders"
+type = "enum"
+default = "auto"
+override_allowed = true
+category = "encoders"
+group = "AMD AMF"
+label = "AV1 screen content tools"
+description = "An unsupported choice can prevent AV1 streaming. Turn on screen content tools to improve text and desktop detail."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options_ref = "tristate" }
+aliases_ref = "switchWords"
+visible_when = { ref = "amf" }
+validate = { kind = "tristate" }
+
+[[setting]]
+key = "amd_av1_tiles"
+part = "video_encoders"
+type = "enum"
+default = 0
+advanced = true
+category = "encoders"
+group = "AMD AMF"
+label = "AV1 tiles"
+description = "An unsupported tile count can prevent AV1 streaming. Automatic follows the client request up to four tiles per frame."
+details = "Automatic falls back to the driver's tile count if rejected; manual values are strictly enforced."
+inactive_hint = "Applies when encoding with AMD AMF."
+control = { kind = "select", options = [{ value = "0", label = "Automatic" }, { value = "1", label = "1" }, { value = "2", label = "2" }, { value = "4", label = "4" }] }
+visible_when = { ref = "amf" }
+validate = { kind = "select" }
 
 [[setting]]
 key = "amd_realtime_gpu_priority"
@@ -2594,6 +3096,288 @@ details = "When Frame time guard is enabled, Rubylight automatically drops to a 
 inactive_hint = "Applies when encoding with NVIDIA NVENC."
 control = { kind = "select", options = [{ value = "1", label = "P1 (fastest)" }, { value = "2", label = "P2" }, { value = "3", label = "P3" }, { value = "4", label = "P4" }, { value = "5", label = "P5" }, { value = "6", label = "P6" }, { value = "7", label = "P7 (slowest)" }] }
 visible_when = { ref = "nvenc" }
+
+[[setting]]
+key = "nvenc_rate_control"
+part = "video_encoders"
+type = "enum"
+default = "cbr"
+override_allowed = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Rate control"
+description = "Constant bitrate (CBR) keeps network traffic steady. Variable bitrate (VBR) lets complex scenes burst higher, which can drop packets on weak links."
+details = "Variable bitrate uses Target quality and Peak bitrate multiplier below to govern quality and burst ceilings."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "select", options = [{ value = "cbr", label = "Constant bitrate" }, { value = "vbr", label = "Variable bitrate" }] }
+visible_when = { ref = "nvenc" }
+validate = { kind = "select" }
+
+[[setting]]
+key = "nvenc_target_quality"
+part = "video_encoders"
+type = "int"
+default = 0
+override_allowed = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "VBR target quality"
+description = "Target quality for Variable bitrate (lower is sharper and uses more bandwidth). Set to 0 for automatic."
+details = "Range 0-51 for H.264/HEVC and 0-63 for AV1."
+inactive_hint = "Applies to NVIDIA NVENC when Rate control is set to Variable bitrate."
+control = { kind = "number", min = 0, max = 63, step = 1 }
+visible_when = { all = [{ ref = "nvenc" }, { read_eq = "nvenc_rate_control", default = "cbr", value = "vbr" }] }
+validate = { kind = "int_range", min = 0, max = 63, error = "nvenc_target_quality must be between 0 and 63" }
+
+[[setting]]
+key = "nvenc_peak_bitrate_ratio"
+part = "video_encoders"
+type = "enum"
+default = "1.5"
+override_allowed = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Peak bitrate multiplier"
+description = "Maximum bitrate burst allowed in Variable bitrate mode. Higher values improve busy scenes but create larger network bursts."
+inactive_hint = "Applies to NVIDIA NVENC when Rate control is set to Variable bitrate."
+control = { kind = "select", options = [{ value = "1", label = "1× stream bitrate" }, { value = "1.25", label = "1.25× stream bitrate" }, { value = "1.5", label = "1.5× stream bitrate" }, { value = "2", label = "2× stream bitrate" }, { value = "3", label = "3× stream bitrate" }] }
+visible_when = { all = [{ ref = "nvenc" }, { read_eq = "nvenc_rate_control", default = "cbr", value = "vbr" }] }
+validate = { kind = "select" }
+
+[[setting]]
+key = "nvenc_twopass"
+part = "video_encoders"
+type = "enum"
+default = "quarter_res"
+override_allowed = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Multi-pass encoding"
+description = "A second pass helps control bitrate spikes but uses more GPU time. Try Off if the encoder falls behind."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "select", options = [{ value = "disabled", label = "Off" }, { value = "quarter_res", label = "Quarter resolution" }, { value = "full_res", label = "Full resolution" }] }
+visible_when = { ref = "nvenc" }
+validate = { kind = "select" }
+
+[[setting]]
+key = "nvenc_high_refresh"
+part = "video_encoders"
+type = "bool"
+default = false
+override_allowed = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "High refresh mode"
+description = "Use single-pass encoding for HEVC and AV1 streams at 120 fps or higher, including 119.88 fps. This can reduce encoder load at the cost of some detail."
+details = "Uses the requested stream rate and takes effect on the next stream. An explicit Multi-pass encoding choice takes priority. Spatial adaptive quantization stays as configured."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "toggle" }
+visible_when = { ref = "nvenc" }
+
+[[setting]]
+key = "nvenc_spatial_aq"
+part = "video_encoders"
+type = "bool"
+default = true
+override_allowed = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Spatial adaptive quantization"
+description = "Give smooth areas more bits to reduce visible blocking. Turn this off if you need more detail in textured areas."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "toggle" }
+visible_when = { ref = "nvenc" }
+validate = { kind = "bool", error = "nvenc_spatial_aq must be true or false" }
+
+[[setting]]
+key = "nvenc_temporal_aq"
+part = "video_encoders"
+type = "bool"
+default = false
+override_allowed = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Temporal adaptive quantization"
+description = "Allocates extra bits to parts of the picture that stay static across frames. Unsupported GPUs ignore it with a warning."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "toggle" }
+visible_when = { ref = "nvenc" }
+validate = { kind = "bool", error = "nvenc_temporal_aq must be true or false" }
+
+[[setting]]
+key = "nvenc_split_encode"
+part = "video_encoders"
+type = "enum"
+default = "auto"
+override_allowed = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Split-frame encoding"
+description = "Splits HEVC and AV1 frames across multiple NVENC engines for higher throughput. Turn off if visible seams appear at low bitrates."
+details = "Automatic lets the driver split frames and can force a split at high pixel rates or when one engine would miss the frame deadline. Driver decides leaves the choice to NVIDIA. Requires HEVC or AV1 and NVENC API 12.2 or newer."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "select", options = [{ value = "auto", label = "Automatic" }, { value = "driver_decides", label = "Driver decides" }, { value = "enabled", label = "On" }, { value = "disabled", label = "Off" }, { value = "two_strips", label = "2 strips" }, { value = "three_strips", label = "3 strips" }, { value = "four_strips", label = "4 strips" }] }
+aliases = { spellings = { true = "enabled", forced = "enabled", false = "disabled" } }
+visible_when = { ref = "nvenc" }
+doc_summary = "Splits HEVC and AV1 frames across multiple NVENC engines for higher speed. Turn off or use Driver decides if seams appear at low bitrates."
+validate = { kind = "select" }
+
+[[setting]]
+key = "nvenc_latency_over_power"
+part = "video_encoders"
+type = "bool"
+default = true
+restart = true
+advanced = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Maximum GPU clocks while streaming"
+description = "Keep GPU clocks high for Rubylight when the GPU is lightly loaded. This can increase power use."
+details = "Changes the Rubylight driver profile only. Restart the host to apply the change."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "toggle" }
+visible_when = { ref = "nvenc" }
+validate = { kind = "bool", error = "nvenc_latency_over_power must be true or false" }
+
+[[setting]]
+key = "nvidia_virtual_display_vsync"
+part = "video_encoders"
+type = "bool"
+default = false
+advanced = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Force VSync on virtual display"
+description = "Temporarily enables NVIDIA global VSync during virtual display streams to fix skipped frames (such as with DLSS frame generation). Restart running games."
+details = "Restores your original VSync setting when the stream ends. Per-game driver profiles and custom values are left untouched."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "toggle" }
+visible_when = { ref = "nvenc" }
+validate = { kind = "bool", error = "nvidia_virtual_display_vsync must be true or false" }
+
+[[setting]]
+key = "nvenc_vbv_increase"
+part = "video_encoders"
+type = "int"
+default = 0
+override_allowed = true
+advanced = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Frame size headroom (%)"
+description = "Allows single frames to exceed the average bitrate budget by this percentage. Improves busy scenes but can cause packet loss on weaker networks."
+details = "400 allows frames up to 5x the average size. Ignored by drivers that do not support custom VBV sizes."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "number", min = 0, max = 400, step = 1, unit = "%" }
+visible_when = { ref = "nvenc" }
+validate = { kind = "int_range", min = 0, max = 400, error = "nvenc_vbv_increase must be between 0 and 400" }
+
+[[setting]]
+key = "nvenc_weighted_prediction"
+part = "video_encoders"
+type = "bool"
+default = false
+override_allowed = true
+advanced = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Weighted prediction"
+description = "Improve fades and lighting transitions on supported GPUs. Requires Direct3D 11 and can prevent split-frame encoding."
+details = "With Direct3D 12 the host logs a warning and continues without weighted prediction."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "toggle" }
+visible_when = { ref = "nvenc" }
+validate = { kind = "bool", error = "nvenc_weighted_prediction must be true or false" }
+
+[[setting]]
+key = "nvenc_h264_cavlc"
+part = "video_encoders"
+type = "bool"
+default = false
+override_allowed = true
+advanced = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Use CAVLC for H.264"
+description = "Use simpler H.264 coding for older decoders. CAVLC needs more bandwidth than CABAC for the same quality."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "toggle" }
+visible_when = { ref = "nvenc" }
+doc_summary = "Use simpler CAVLC entropy coding instead of CABAC for H.264 (requires ~10% more bitrate for equal quality)."
+validate = { kind = "bool", error = "nvenc_h264_cavlc must be true or false" }
+
+[[setting]]
+key = "nvenc_insert_filler_data"
+part = "video_encoders"
+type = "bool"
+default = false
+override_allowed = true
+advanced = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "Insert filler data"
+description = "Pad simple frames to keep a constant bitrate. Leave this off to save bandwidth when the picture barely changes."
+inactive_hint = "Applies to NVIDIA NVENC when Rate control is set to Constant bitrate."
+control = { kind = "toggle" }
+visible_when = { all = [{ ref = "nvenc" }, { read_eq = "nvenc_rate_control", default = "cbr", value = "cbr" }] }
+validate = { kind = "bool", error = "nvenc_insert_filler_data must be true or false" }
+
+[[setting]]
+key = "nvenc_min_qp_h264"
+part = "video_encoders"
+type = "int"
+default = 0
+override_allowed = true
+advanced = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "H.264 minimum QP"
+description = "Caps maximum H.264 quality (0-51) so easy scenes save bits for complex ones. Set to 0 to disable."
+details = "Higher values cap quality sooner, keeping extra bitrate headroom for demanding scenes."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "number", min = 0, max = 51, step = 1 }
+visible_when = { ref = "nvenc" }
+doc_default = "`0` (off)"
+doc_summary = "Minimum quantization parameter for H.264 (0-51; 0 disables)."
+validate = { kind = "int_range", min = 0, max = 51, error = "nvenc_min_qp_h264 must be between 0 and 51" }
+
+[[setting]]
+key = "nvenc_min_qp_hevc"
+part = "video_encoders"
+type = "int"
+default = 0
+override_allowed = true
+advanced = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "HEVC minimum QP"
+description = "Caps maximum HEVC quality (0-51) so easy scenes save bits for complex ones. Set to 0 to disable."
+details = "Higher values cap quality sooner, keeping extra bitrate headroom for demanding scenes."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "number", min = 0, max = 51, step = 1 }
+visible_when = { ref = "nvenc" }
+doc_default = "`0` (off)"
+doc_summary = "Minimum quantization parameter for HEVC (0-51; 0 disables)."
+validate = { kind = "int_range", min = 0, max = 51, error = "nvenc_min_qp_hevc must be between 0 and 51" }
+
+[[setting]]
+key = "nvenc_min_qp_av1"
+part = "video_encoders"
+type = "int"
+default = 0
+override_allowed = true
+advanced = true
+category = "encoders"
+group = "NVIDIA NVENC"
+label = "AV1 minimum QP"
+description = "Caps maximum AV1 quality (0-255) so easy scenes save bits for complex ones. Set to 0 to disable."
+details = "Higher values cap quality sooner, keeping extra bitrate headroom for demanding scenes."
+inactive_hint = "Applies when encoding with NVIDIA NVENC."
+control = { kind = "number", min = 0, max = 255, step = 1 }
+visible_when = { ref = "nvenc" }
+doc_default = "`0` (off)"
+doc_summary = "Minimum quantization parameter for AV1 (0-255; 0 disables)."
+validate = { kind = "int_range", min = 0, max = 255, error = "nvenc_min_qp_av1 must be between 0 and 255" }
 
 [[setting]]
 key = "nvenc_realtime_hags"
@@ -2721,7 +3505,6 @@ part = "display_screen"
 type = "enum"
 default = "auto"
 override_allowed = true
-tier = "home"
 category = "display"
 group = "Resolution and refresh rate"
 label = "Display resolution"
@@ -3048,6 +3831,7 @@ label = "Virtual display peak brightness"
 description = "HDR peak brightness (in nits) reported by virtual displays. Match your client screen's maximum brightness."
 details = "Overridden by a client's HDR color profile unless set per device or app. Also used as the target peak for RTX HDR."
 control = { kind = "number", min = 400, max = 2000, step = 1, unit = "nits" }
+validate = { kind = "int_range", min = 400, max = 2000, error = "hdr_peak_brightness must be between 400 and 2000" }
 
 [[setting]]
 key = "rtx_hdr"
@@ -3084,6 +3868,7 @@ visible_when = { ref = "rtxHdr" }
 host_gated = "nvidia"
 host_reason = "rtx_hdr"
 doc_summary = "Boost SDR brightness in RTX HDR streams (0-100)."
+validate = { kind = "int_range", min = 0, max = 100, error = "rtx_hdr_sdr_brightness must be between 0 and 100" }
 
 [[setting]]
 key = "rtx_hdr_contrast"
@@ -3101,6 +3886,7 @@ visible_when = { ref = "rtxHdr" }
 host_gated = "nvidia"
 host_reason = "rtx_hdr"
 doc_summary = "RTX HDR contrast (-100 to 100; per-game NVIDIA profile overrides)."
+validate = { kind = "int_range", min = -100, max = 100, error = "rtx_hdr_contrast must be between -100 and 100" }
 
 [[setting]]
 key = "rtx_hdr_saturation"
@@ -3118,6 +3904,7 @@ visible_when = { ref = "rtxHdr" }
 host_gated = "nvidia"
 host_reason = "rtx_hdr"
 doc_summary = "RTX HDR saturation (-100 to 100; per-game NVIDIA profile overrides)."
+validate = { kind = "int_range", min = -100, max = 100, error = "rtx_hdr_saturation must be between -100 and 100" }
 
 [[setting]]
 key = "rtx_hdr_middle_gray"
@@ -3135,6 +3922,7 @@ visible_when = { ref = "rtxHdr" }
 host_gated = "nvidia"
 host_reason = "rtx_hdr"
 doc_summary = "RTX HDR mid-tone brightness (10-100; per-game NVIDIA profile overrides)."
+validate = { kind = "int_range", min = 10, max = 100, error = "rtx_hdr_middle_gray must be between 10 and 100" }
 
 [[setting]]
 key = "fallback_mode"
@@ -3170,7 +3958,6 @@ key = "terminate_on_pause"
 part = "library"
 type = "bool"
 default = false
-tier = "home"
 category = "library"
 group = "App behavior"
 label = "Close app on disconnect"
@@ -3192,6 +3979,7 @@ description = "Seconds an app gets to exit cleanly when you quit it before Rubyl
 details = "Range 0 to 300 seconds. Applies to manual quits for apps without a custom shutdown timeout; see Game exit grace delay for games exiting on their own."
 control = { kind = "number", min = 0, max = 300, step = 1, unit = "s" }
 caution_when = { when = { str_trim_eq = "exit_timeout", default = "", value = "0" }, message = "Apps will be force-closed immediately without time to save or shut down." }
+validate = { kind = "int_range", min = 0, max = 300, error = "exit_timeout must be between 0 and 300" }
 
 [[setting]]
 key = "game_exit_grace_secs"
@@ -3206,6 +3994,7 @@ description = "Seconds to wait after a tracked game exits on its own before endi
 details = "Range 0 to 60 seconds. Keeps the stream open if a launcher hands off to a game or a game restarts itself; raise it if streams end while a game restarts."
 control = { kind = "number", min = 0, max = 60, step = 1, unit = "s" }
 rust_accessor = { kind = "clamped_int", method = "game_exit_grace_secs", ret = "u64", min = 0, max = 60, doc = "Seconds to wait after a tracked game exits on its own before ending the stream (clamped to 0..=60, 5 by default)." }
+validate = { kind = "int_range", min = 0, max = 60, error = "game_exit_grace_secs must be between 0 and 60" }
 
 [[setting]]
 key = "quick_suspend"
@@ -3308,6 +4097,7 @@ description = "Maximum number of recently played games to import when Sync all i
 inactive_hint = "Turn off Sync all installed games to use this setting."
 control = { kind = "number", min = 0, max = 200, step = 1 }
 visible_when = { ref = "recent" }
+validate = { kind = "int_range", min = 0, max = 200, error = "library_recent_games must be between 0 and 200" }
 
 [[setting]]
 key = "library_recent_max_age_days"
@@ -3766,7 +4556,7 @@ label = "Touch input mode"
 description = "Send client touch input directly to Windows, or emulate a mouse or trackpad for games that lack touch support. Requires Native pen and touch."
 details = "Mouse mode moves the cursor and holds left-click on touch. Trackpad mode swipes to move and taps to click. Ignored when Native pen and touch is off."
 control = { kind = "select", options = [{ value = "client", label = "Native touch" }, { value = "mouse", label = "Mouse" }, { value = "trackpad", label = "Trackpad" }] }
-rust_accessor = { kind = "enum_exact", method = "touch_mode", ret = "TouchMode", variants = [["client", "TouchMode::Client"], ["mouse", "TouchMode::Mouse"], ["trackpad", "TouchMode::Trackpad"]], doc = "`touch_mode`: `client` (the default), `mouse` or `trackpad`." }
+rust_accessor = { kind = "enum_ci", method = "touch_mode", ret = "TouchMode", variants = [["client", "TouchMode::Client"], ["mouse", "TouchMode::Mouse"], ["trackpad", "TouchMode::Trackpad"]], doc = "`touch_mode`: `client` (the default), `mouse` or `trackpad`." }
 
 [[setting]]
 key = "touch_sensitivity"
@@ -3781,6 +4571,7 @@ group = "Mouse, pen and touch"
 label = "Touch sensitivity"
 description = "Pointer and two-finger scroll speed percentage in Trackpad touch mode."
 control = { kind = "number", min = 25, max = 400, step = 1, unit = "%" }
+validate = { kind = "int_range", min = 25, max = 400, error = "touch_sensitivity must be between 25 and 400" }
 visible_when = { raw_neq = "touch_mode", default = "client", value = "client" }
 rust_accessor = { kind = "ranged_int", method = "touch_sensitivity", ret = "u16", min = 25, max = 400, doc = "Pointer movement for a swipe in mouse or trackpad mode, in percent (25 to 400, 100 by default)." }
 
@@ -3843,7 +4634,7 @@ label = "Display rotation"
 description = "Match device rotates the streamed display to match portrait or landscape clients automatically. Restores physical monitors after streaming."
 details = "Creates portrait/landscape virtual displays automatically or rotates physical monitors (requires Windows Graphics Capture while rotated)."
 control = { kind = "select", fixed = { value = "manual", key = "dd_manual_rotation" }, options_ref = "adjust" }
-rust_accessor = { kind = "enum_exact", method = "dd_rotation_option", ret = "DisplayAdjust", variants = [["disabled", "DisplayAdjust::Disabled"], ["auto", "DisplayAdjust::Auto"], ["manual", "DisplayAdjust::Manual"]], doc = "`dd_rotation_option`: `disabled` (the default), `auto` or `manual`." }
+rust_accessor = { kind = "enum_ci", method = "dd_rotation_option", ret = "DisplayAdjust", variants = [["disabled", "DisplayAdjust::Disabled"], ["auto", "DisplayAdjust::Auto"], ["manual", "DisplayAdjust::Manual"]], doc = "`dd_rotation_option`: `disabled` (the default), `auto` or `manual`." }
 
 [[setting]]
 key = "dd_manual_rotation"
@@ -3864,6 +4655,20 @@ visible_when = { str_trim_eq = "dd_rotation_option", default = "", value = "manu
 rust_accessor = { kind = "set_int", method = "dd_manual_rotation", ret = "u16", allowed = [0, 90, 180, 270], doc = "`dd_manual_rotation`: 0 (the default), 90, 180 or 270 degrees clockwise." }
 
 [[setting]]
+key = "background_mode"
+part = "extensions"
+type = "string"
+default = "workstation"
+settings_30 = true
+settings_30_default = "workstation"
+category = "library"
+group = "Play together"
+label = "Background game mode"
+description = "Workstation blocks the game if Windows isolation checks fail. Choose Co-op helper to use the helper for supported background games."
+details = "Applies to the next background launch. Co-op games always use the helper. Background gaming grants no access to the Work desktop."
+control = { kind = "select", options = [{ value = "workstation", label = "Workstation" }, { value = "coop_helper", label = "Co-op helper" }] }
+
+[[setting]]
 key = "nucleus_path"
 part = "extensions"
 type = "string"
@@ -3873,7 +4678,7 @@ settings_30_default = ""
 category = "library"
 group = "Play together"
 label = "Co-op helper folder"
-description = "Folder containing the unpacked co-op helper 2.4.2 (under C:\\Program Files) required for multi-instance co-op and background streaming."
+description = "Folder containing the unpacked co-op helper 2.4.2 (under C:\\Program Files) required for multi-instance co-op and for background games when you select Co-op helper."
 details = "Validated on save; folders that cannot launch the helper are rejected with the reason."
 control = { kind = "text", placeholder = "C:\\Program Files\\Co-op helper", mono = true, browse = "directory" }
 rust_accessor = { kind = "opt_path", method = "nucleus_path", doc = "The Nucleus Co-op folder: `nucleus_path`, or None for an earlier Rubylight's install, if any." }
@@ -3891,6 +4696,7 @@ label = "Max co-op players"
 description = "Maximum players in a multi-instance co-op session (1 to 4). Actual limit depends on the game handler and available controllers."
 control = { kind = "number", min = 1, max = 4, step = 1 }
 rust_accessor = { kind = "ranged_int", method = "nucleus_coop_players", ret = "u32", min = 1, max = 4, doc = "The most players a co-op session gets (1 to 4, 4 by default)." }
+validate = { kind = "int_range", min = 1, max = 4, error = "nucleus_coop_players must be between 1 and 4" }
 
 [[setting]]
 key = "file_state"
@@ -3926,3 +4732,63 @@ part = "outside_console"
 type = "string"
 default = "credentials/cakey.pem"
 restart = true
+
+[[setting]]
+key = "wgc_compute_copy"
+part = "outside_console"
+type = "bool"
+default = true
+
+[[setting]]
+key = "wgc_high_rate_capture"
+part = "outside_console"
+type = "bool"
+default = false
+
+[[setting]]
+key = "wgc_drain_to_newest"
+part = "outside_console"
+type = "bool"
+default = false
+
+[[setting]]
+key = "wgc_cursor_capture"
+part = "outside_console"
+type = "bool"
+default = true
+
+[[setting]]
+key = "wgc_helper_streaming_scope"
+part = "outside_console"
+type = "bool"
+default = false
+
+[[setting]]
+key = "wgc_helper_zero_copy"
+part = "outside_console"
+type = "bool"
+default = true
+
+[[setting]]
+key = "wgc_user_helper"
+part = "outside_console"
+type = "bool"
+default = false
+
+[[setting]]
+key = "idd_push_zero_copy"
+part = "outside_console"
+type = "bool"
+default = true
+
+[[setting]]
+key = "frame_pacing_predictive"
+part = "outside_console"
+type = "bool"
+default = true
+
+[[setting]]
+key = "video_send_thread"
+part = "outside_console"
+type = "bool"
+default = true

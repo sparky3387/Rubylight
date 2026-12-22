@@ -57,14 +57,11 @@ mod tests {
 
     #[test]
     fn toggle_request_rejects_unknown_fields() {
-        let ok: PrivacyCurtainToggleRequest =
-            serde_json::from_str(r#"{"mode":"blank"}"#).unwrap();
+        let ok: PrivacyCurtainToggleRequest = serde_json::from_str(r#"{"mode":"blank"}"#).unwrap();
         assert_eq!(ok.mode, PrivacyCurtainMode::Blank);
         assert!(
-            serde_json::from_str::<PrivacyCurtainToggleRequest>(
-                r#"{"mode":"blank","typo":true}"#
-            )
-            .is_err()
+            serde_json::from_str::<PrivacyCurtainToggleRequest>(r#"{"mode":"blank","typo":true}"#)
+                .is_err()
         );
     }
 }

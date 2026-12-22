@@ -120,7 +120,7 @@ public final class UpdateFlow {
             synchronized (manualWaitLock) {
                 if (checking.get()) {
                     waitingManualActivity = new java.lang.ref.WeakReference<>(activity);
-                    Toast.makeText(activity, R.string.update_checking, Toast.LENGTH_SHORT).show();
+                    // Already checking: the result below is the feedback, not a per-tap toast.
                     return;
                 }
             }
@@ -128,7 +128,7 @@ public final class UpdateFlow {
                 return;
             }
         }
-        Toast.makeText(activity, R.string.update_checking, Toast.LENGTH_SHORT).show();
+        // Checking is silent; the outcome (up to date, found, or failed) is delivered below.
         UpdatePrefs prefs = new UpdatePrefs(activity);
         new Thread(() -> {
             int message = 0;
@@ -226,8 +226,14 @@ public final class UpdateFlow {
             UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                     .setTitle(R.string.update_allow_title)
                     .setMessage(R.string.update_allow_message)
-                    .setPositiveButton(R.string.update_allow_open, (dialog, which) ->
-                            activity.startActivity(UpdateInstaller.installPermissionSettings(app)))
+                    .setPositiveButton(R.string.update_allow_open, (dialog, which) -> {
+                        try {
+                            activity.startActivity(UpdateInstaller.installPermissionSettings(app));
+                        } catch (android.content.ActivityNotFoundException | SecurityException e) {
+                            LimeLog.warning("Install permission settings unavailable: " + e);
+                            showError(activity, R.string.update_error_install_blocked);
+                        }
+                    })
                     .setNegativeButton(android.R.string.cancel, null)
                     .create());
             return;
@@ -264,22 +270,35 @@ public final class UpdateFlow {
                         }
                     });
                 });
-                activity.runOnUiThread(progress::dismiss);
+                dismissProgressSafely(activity, progress);
                 UpdateInstaller.install(app, apk);
             } catch (UpdateException e) {
-                activity.runOnUiThread(progress::dismiss);
+                dismissProgressSafely(activity, progress);
                 if (e.reason != UpdateException.Reason.CANCELLED) {
                     LimeLog.warning("Update failed: " + e);
                     activity.runOnUiThread(() -> showError(activity, errorMessage(e.reason)));
                 }
             } catch (Exception e) {
                 LimeLog.warning("Update failed: " + e);
-                activity.runOnUiThread(progress::dismiss);
+                dismissProgressSafely(activity, progress);
                 activity.runOnUiThread(() -> showError(activity, R.string.update_error_install_start));
             } finally {
                 updating.set(false);
             }
         }, "nightjar-update").start();
+    }
+
+    private static void dismissProgressSafely(Activity activity, AlertDialog progress) {
+        if (activity == null || progress == null) return;
+        activity.runOnUiThread(() -> {
+            if (!activity.isDestroyed() && progress.isShowing()) {
+                try {
+                    progress.dismiss();
+                } catch (IllegalArgumentException ignored) {
+                    // Window detached concurrently with Activity teardown.
+                }
+            }
+        });
     }
 
     /** The download's dialog and the two views its progress changes. */

@@ -1,0 +1,4 @@
+• Stream approved Windows apps or an isolated desktop in Workstation Mode. Use a pen, hear app audio, forward your mic, resize the display, share clipboard items and resume file transfers.
+• Set defaults for all PCs and games, then override only what you need.
+• Resume a game from Home. Nightjar remembers Games or Work for each PC.
+• Updated 120 Hz pacing, clearer display timing reports, a visible local mouse pointer and support for uncompressed Vulkan front buffers.

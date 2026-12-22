@@ -73,10 +73,10 @@ pub(super) trait Source {
     fn current(&self) -> bool;
     fn refresh(&mut self, identity: &Identity) -> Result<Self::Output>;
     fn describe(&self, output: &Self::Output) -> Option<Description>;
-    /// The output's refresh rate in Hz, 0 when unknown.
-    fn refresh_hz(&self, identity: &Identity) -> u32;
-    /// Windows' "SDR content brightness" in nits, 100.0 when unavailable.
-    fn sdr_white_nits(&self, identity: &Identity) -> f32;
+    /// The output's refresh rate in Hz, `None` when transiently unavailable.
+    fn refresh_hz(&self, identity: &Identity) -> Option<u32>;
+    /// Windows' "SDR content brightness" in nits, `None` when unavailable.
+    fn sdr_white_nits(&self, identity: &Identity) -> Option<f32>;
 }
 
 struct Cache<S: Source> {
@@ -114,9 +114,14 @@ impl<S: Source> Cache<S> {
         if now >= self.next_check {
             self.generation += 1;
             self.next_check = now + CHECK_INTERVAL;
-            // Read with the colour, at its interval only.
-            self.refresh = self.source.refresh_hz(&self.identity);
-            self.sdr_white_nits = self.source.sdr_white_nits(&self.identity);
+            // Read with the colour, at its interval only; keep the previous
+            // valid value when a transient display-config query returns None.
+            if let Some(refresh) = self.source.refresh_hz(&self.identity) {
+                self.refresh = refresh;
+            }
+            if let Some(sdr_white_nits) = self.source.sdr_white_nits(&self.identity) {
+                self.sdr_white_nits = sdr_white_nits;
+            }
             let mut attempts = 0;
             let result = loop {
                 attempts += 1;
@@ -249,12 +254,13 @@ impl Source for Dxgi {
         }
     }
 
-    fn refresh_hz(&self, identity: &Identity) -> u32 {
-        current_refresh_hz(&identity.name)
+    fn refresh_hz(&self, identity: &Identity) -> Option<u32> {
+        let hz = current_refresh_hz(&identity.name);
+        (hz > 0).then_some(hz)
     }
 
-    fn sdr_white_nits(&self, identity: &Identity) -> f32 {
-        sdr_white_nits_for_display(&identity.name).unwrap_or(100.0)
+    fn sdr_white_nits(&self, identity: &Identity) -> Option<f32> {
+        sdr_white_nits_for_display(&identity.name)
     }
 }
 

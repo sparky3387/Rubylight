@@ -9,12 +9,19 @@ use super::*;
 #[test]
 #[ignore = "writes PNGs; set NIGHTJAR_SHOTS"]
 fn settings_screenshots() {
-    let Some(dir) = std::env::var_os("NIGHTJAR_SHOTS").map(std::path::PathBuf::from) else { return };
+    let Some(dir) = std::env::var_os("NIGHTJAR_SHOTS").map(std::path::PathBuf::from) else {
+        return;
+    };
     std::fs::create_dir_all(&dir).expect("the folder for the screenshots");
     let only = std::env::var("NIGHTJAR_SHOTS_ONLY").unwrap_or_default();
     for (width, height, ppp) in [(1280.0, 800.0, 1.5), (1920.0, 1080.0, 1.0)] {
         for high in [false, true] {
-            let size = format!("{}x{}{}", width as u32, height as u32, if high { "-high-contrast" } else { "" });
+            let size = format!(
+                "{}x{}{}",
+                width as u32,
+                height as u32,
+                if high { "-high-contrast" } else { "" }
+            );
             let fresh = || {
                 let mut f = home_with_games(1);
                 f.size = vec2(width, height);
@@ -45,7 +52,13 @@ fn settings_screenshots() {
             f.l.settings_view.to_top = true;
             f.settle();
             // A row's hint, under the pointer.
-            let rate = f.placed.iter().find(|(t, ..)| t == "Frame rate").expect("the row").1.center();
+            let rate = f
+                .placed
+                .iter()
+                .find(|(t, ..)| t == "Frame rate")
+                .expect("the row")
+                .1
+                .center();
             f.frame(vec![egui::Event::PointerMoved(rate)]);
             shoot(&mut f, "settings-hint");
             f.frame(vec![egui::Event::PointerGone]);
@@ -129,9 +142,18 @@ fn settings_screenshots() {
             // and a saved pace.
             for count in 0..3 {
                 let mut f = fresh();
-                f.hosts = network_test_pcs(&[("Desk", true, Reach::Online), ("Den", true, Reach::Offline)][..count]);
+                f.hosts = network_test_pcs(
+                    &[("Desk", true, Reach::Online), ("Den", true, Reach::Offline)][..count],
+                );
                 if count == 2 {
-                    f.hosts.list[0].record.pace = Some(crate::config::PaceCalibration { pace_mbps: 180, client_link_mbps: 1000, host_link_mbps: 2500, wifi: false, ssid: None, qualified: true });
+                    f.hosts.list[0].record.pace = Some(crate::config::PaceCalibration {
+                        pace_mbps: 180,
+                        client_link_mbps: 1000,
+                        host_link_mbps: 2500,
+                        wifi: false,
+                        ssid: None,
+                        qualified: true,
+                    });
                 }
                 f.l.go(Screen::Settings);
                 f.l.settings_view.more = [true; crate::ui::settings::SECTION_COUNT];
@@ -150,9 +172,16 @@ fn settings_screenshots() {
             // A PC's settings with two of its own values, over a profile.
             let mut f = fresh();
             let pc = f.hosts.list[0].id;
-            let travel = f.l.profiles.create("Travel", serde_json::from_str(r#"{"bitrate_kbps":20000}"#).unwrap()).unwrap();
+            let travel =
+                f.l.profiles
+                    .create(
+                        "Travel",
+                        serde_json::from_str(r#"{"bitrate_kbps":20000}"#).unwrap(),
+                    )
+                    .unwrap();
             f.l.profiles.active = Some(travel);
-            f.hosts.list[0].record.settings = Some(serde_json::from_str(r#"{"fps":120,"hdr":true}"#).unwrap());
+            f.hosts.list[0].record.settings =
+                Some(serde_json::from_str(r#"{"fps":120,"hdr":true}"#).unwrap());
             f.l.open_host_settings(pc, &f.hosts.list[0]);
             shoot(&mut f, "pc-settings");
             f.l.settings_view.section = "Debug";
@@ -160,9 +189,19 @@ fn settings_screenshots() {
             shoot(&mut f, "pc-settings-debug");
             f.l.settings_view.section = "Video";
             // A game's settings: one of its own, the rest from the PC, the profile and the main settings.
-            let app = nightjar_policy::http::App { name: "Racing Game".into(), uuid: "install-0".into(), ..game(1000) };
+            let app = nightjar_policy::http::App {
+                name: "Racing Game".into(),
+                uuid: "install-0".into(),
+                ..game(1000)
+            };
             f.l.open_app_settings(pc, &f.hosts.list[0], app);
-            f.l.edit_overrides.capture(&Settings { codec: CodecPreference::Hevc, ..Settings::default() }, &["codec"]);
+            f.l.edit_overrides.capture(
+                &Settings {
+                    codec: CodecPreference::Hevc,
+                    ..Settings::default()
+                },
+                &["codec"],
+            );
             f.l.edit_settings = f.l.edit_overrides.apply(&f.l.inherited_settings);
             shoot(&mut f, "game-settings");
             // The main settings while a profile is in use.
@@ -179,17 +218,29 @@ fn jumbo_video_packets_are_offered_only_by_a_pc_that_offers_them() {
     use egui::accesskit::Role;
     let mut plain = settings_read_with(Settings::default());
     in_section(&mut plain, "Streaming");
-    assert!(!shows(&plain, "Jumbo frames (9000-byte)"), "{:?}", plain.drawn);
+    assert!(
+        !shows(&plain, "Jumbo frames (9000-byte)"),
+        "{:?}",
+        plain.drawn
+    );
 
     let mut f = settings_with_pcs(&[("Desk", true, Reach::Online)]);
     in_section(&mut f, "Streaming");
     assert!(shows(&f, "Jumbo frames (9000-byte)"), "{:?}", f.drawn);
     assert!(!f.l.settings.jumbo_frames, "off by default");
-    let bounds = f.access.as_ref().expect("AccessKit is on").nodes.iter()
+    let bounds = f
+        .access
+        .as_ref()
+        .expect("AccessKit is on")
+        .nodes
+        .iter()
         .find(|(_, n)| n.role() == Role::Switch && n.label() == Some("Jumbo frames (9000-byte)"))
         .map(|(_, n)| n.bounds().expect("laid out"))
         .expect("the row's switch");
-    let at = Pos2::new(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+    let at = Pos2::new(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    );
     f.click_at(at, egui::PointerButton::Primary);
     assert!(f.l.settings.jumbo_frames, "the row turns the setting on");
 
@@ -212,31 +263,69 @@ fn the_connection_test_and_frame_pace_are_in_the_main_settings_and_a_pcs_own() {
             f.l.open_host_settings(id, &f.hosts.list[0]);
         }
         in_section(&mut f, "Streaming");
-        assert!(f.l.settings_view.drawn.contains(&("connection_test", false)), "{page:?}: a main row: {:?}", f.l.settings_view.drawn);
+        assert!(
+            f.l.settings_view
+                .drawn
+                .contains(&("connection_test", false)),
+            "{page:?}: a main row: {:?}",
+            f.l.settings_view.drawn
+        );
         // One PC is the PC: nothing to choose. An action: no box of a PC's own, no Reset.
         assert_eq!(row_words(&f, "Connection test"), ["Test"], "{page:?}");
         let commands = click_text(&mut f, "Test");
-        assert!(matches!(commands[..], [Command::NetworkTest { host, calibrate: false }] if host == id), "{page:?}: {} commands", commands.len());
+        assert!(
+            matches!(commands[..], [Command::NetworkTest { host, calibrate: false }] if host == id),
+            "{page:?}: {} commands",
+            commands.len()
+        );
         in_section(&mut f, "Debug");
         assert!(shows(&f, "Diagnostics"), "{page:?}: {:?}", f.drawn);
-        assert_eq!(row_words(&f, "PyroWave pace calibration"), ["Calibrate"], "{page:?}: nothing to clear before a calibration");
+        assert_eq!(
+            row_words(&f, "PyroWave pace calibration"),
+            ["Calibrate"],
+            "{page:?}: nothing to clear before a calibration"
+        );
         let commands = click_text(&mut f, "Calibrate");
-        assert!(matches!(commands[..], [Command::NetworkTest { host, calibrate: true }] if host == id), "{page:?}: {} commands", commands.len());
+        assert!(
+            matches!(commands[..], [Command::NetworkTest { host, calibrate: true }] if host == id),
+            "{page:?}: {} commands",
+            commands.len()
+        );
     }
     // A saved pace says so and can be cleared, from the main settings too.
-    f.hosts.list[0].record.pace = Some(crate::config::PaceCalibration { pace_mbps: 180, client_link_mbps: 1000, host_link_mbps: 2500, wifi: false, ssid: None, qualified: true });
+    f.hosts.list[0].record.pace = Some(crate::config::PaceCalibration {
+        pace_mbps: 180,
+        client_link_mbps: 1000,
+        host_link_mbps: 2500,
+        wifi: false,
+        ssid: None,
+        qualified: true,
+    });
     f.l.go(Screen::Settings);
     in_section(&mut f, "Debug");
     assert!(shows(&f, "180 Mbps · confirmed"), "{:?}", f.drawn);
     let commands = click_text(&mut f, "Clear");
-    assert!(matches!(commands[..], [Command::ClearPace(host)] if host == id), "{} commands", commands.len());
+    assert!(
+        matches!(commands[..], [Command::ClearPace(host)] if host == id),
+        "{} commands",
+        commands.len()
+    );
 
     let at = |name: &str| SETTINGS_SECTIONS.iter().position(|s| *s == name).unwrap();
-    for (query, row, section) in [("connection test", "Connection test", "Streaming"), ("download speed", "Connection test", "Streaming"),
-        ("pyrowave pace", "PyroWave pace calibration", "Debug"), ("diagnostics", "PyroWave pace calibration", "Debug")] {
+    for (query, row, section) in [
+        ("connection test", "Connection test", "Streaming"),
+        ("download speed", "Connection test", "Streaming"),
+        ("pyrowave pace", "PyroWave pace calibration", "Debug"),
+        ("diagnostics", "PyroWave pace calibration", "Debug"),
+    ] {
         f.l.settings_view.query = query.into();
         f.settle();
-        assert!(shows(&f, row) && f.l.settings_view.found[at(section)] > 0, "{query}: {:?} {:?}", f.l.settings_view.found, f.drawn);
+        assert!(
+            shows(&f, row) && f.l.settings_view.found[at(section)] > 0,
+            "{query}: {:?} {:?}",
+            f.l.settings_view.found,
+            f.drawn
+        );
     }
     f.l.settings_view.query = "pyrowave pace".into();
     f.settle();
@@ -247,14 +336,28 @@ fn the_connection_test_and_frame_pace_are_in_the_main_settings_and_a_pcs_own() {
 /// online until the user picks another, never one that is not paired. One off the network says so.
 #[test]
 fn the_main_settings_tests_choose_among_several_paired_pcs() {
-    let mut f = settings_with_pcs(&[("Loft", false, Reach::Online), ("Desk", true, Reach::Offline), ("Den", true, Reach::Online)]);
+    let mut f = settings_with_pcs(&[
+        ("Loft", false, Reach::Online),
+        ("Desk", true, Reach::Offline),
+        ("Den", true, Reach::Online),
+    ]);
     let (loft, desk, den) = (f.hosts.list[0].id, f.hosts.list[1].id, f.hosts.list[2].id);
     in_section(&mut f, "Streaming");
     let words = row_words(&f, "Connection test");
-    assert!(words.contains(&"Test") && words.contains(&"Den"), "the paired PC that is online: {words:?}");
-    assert_eq!(f.l.settings_view.test_pc, None, "nothing is chosen until the user does");
+    assert!(
+        words.contains(&"Test") && words.contains(&"Den"),
+        "the paired PC that is online: {words:?}"
+    );
+    assert_eq!(
+        f.l.settings_view.test_pc, None,
+        "nothing is chosen until the user does"
+    );
     let commands = click_text(&mut f, "Test");
-    assert!(matches!(commands[..], [Command::NetworkTest { host, calibrate: false }] if host == den), "{} commands", commands.len());
+    assert!(
+        matches!(commands[..], [Command::NetworkTest { host, calibrate: false }] if host == den),
+        "{} commands",
+        commands.len()
+    );
 
     // The list has the paired PCs only; choosing one moves both tests to it.
     click_text(&mut f, "Den");
@@ -263,27 +366,54 @@ fn the_main_settings_tests_choose_among_several_paired_pcs() {
     assert_eq!(f.l.settings_view.test_pc, Some(desk));
     // It is off the network: both tests wait for it.
     let words = row_words(&f, "Connection test");
-    assert!(words.contains(&"Desk") && words.contains(&"Offline") && !words.contains(&"Test"), "{words:?}");
+    assert!(
+        words.contains(&"Desk") && words.contains(&"Offline") && !words.contains(&"Test"),
+        "{words:?}"
+    );
     in_section(&mut f, "Debug");
     let words = row_words(&f, "PyroWave pace calibration");
-    assert!(words.contains(&"Desk") && words.contains(&"Offline") && !words.contains(&"Calibrate"), "{words:?}");
+    assert!(
+        words.contains(&"Desk") && words.contains(&"Offline") && !words.contains(&"Calibrate"),
+        "{words:?}"
+    );
     f.hosts.list[1].reach = Reach::Online;
     f.settle();
     let commands = click_text(&mut f, "Calibrate");
-    assert!(matches!(commands[..], [Command::NetworkTest { host, calibrate: true }] if host == desk), "{} commands", commands.len());
+    assert!(
+        matches!(commands[..], [Command::NetworkTest { host, calibrate: true }] if host == desk),
+        "{} commands",
+        commands.len()
+    );
 
     // The choice is the launcher's, not a setting, and holds only while that PC is listed.
     assert_eq!(f.l.settings, Settings::default());
-    let pc = |f: &Frames, chosen| network_test_pc(&test_pcs(Screen::Settings, &f.hosts, Host::bandwidth_test), chosen).map(|h| h.id);
+    let pc = |f: &Frames, chosen| {
+        network_test_pc(
+            &test_pcs(Screen::Settings, &f.hosts, Host::bandwidth_test),
+            chosen,
+        )
+        .map(|h| h.id)
+    };
     assert_eq!(pc(&f, Some(den)), Some(den));
-    assert_eq!(pc(&f, Some(loft)), Some(desk), "not paired: the first paired PC that is online");
+    assert_eq!(
+        pc(&f, Some(loft)),
+        Some(desk),
+        "not paired: the first paired PC that is online"
+    );
     assert_eq!(pc(&f, Some(u64::MAX)), Some(desk), "forgotten");
     f.hosts.list[1].reach = Reach::Offline;
     f.hosts.list[2].reach = Reach::Unknown;
-    assert_eq!(pc(&f, None), Some(desk), "none online: the first paired one");
+    assert_eq!(
+        pc(&f, None),
+        Some(desk),
+        "none online: the first paired one"
+    );
 
     // One paired PC beside one that is not: nothing to choose.
-    let mut f = settings_with_pcs(&[("Loft", false, Reach::Online), ("Desk", true, Reach::Online)]);
+    let mut f = settings_with_pcs(&[
+        ("Loft", false, Reach::Online),
+        ("Desk", true, Reach::Online),
+    ]);
     in_section(&mut f, "Streaming");
     assert_eq!(row_words(&f, "Connection test"), ["Test"], "{:?}", f.drawn);
 }
@@ -296,9 +426,19 @@ fn the_tests_have_no_row_without_a_pc_that_runs_them() {
     for pcs in [&[][..], &[("Loft", false, Reach::Online)][..]] {
         let mut f = settings_with_pcs(pcs);
         in_section(&mut f, "Streaming");
-        assert!(!shows(&f, "Connection test") && shows(&f, "Auto-reconnect") && shows(&f, "Seamless network roaming"), "{:?}", f.drawn);
+        assert!(
+            !shows(&f, "Connection test")
+                && shows(&f, "Auto-reconnect")
+                && shows(&f, "Seamless network roaming"),
+            "{:?}",
+            f.drawn
+        );
         in_section(&mut f, "Debug");
-        assert!(!shows(&f, "PyroWave pace calibration") && shows(&f, "Error correction (FEC)"), "{:?}", f.drawn);
+        assert!(
+            !shows(&f, "PyroWave pace calibration") && shows(&f, "Error correction (FEC)"),
+            "{:?}",
+            f.drawn
+        );
         assert!(test_pcs(Screen::Settings, &f.hosts, Host::bandwidth_test).is_empty());
     }
     // A paired PC that never said it has a speed test (stock hosts): the delay test is there.
@@ -308,9 +448,17 @@ fn the_tests_have_no_row_without_a_pc_that_runs_them() {
     assert_eq!(row_words(&f, "Connection test"), ["Test"], "{:?}", f.drawn);
     let id = f.hosts.list[0].id;
     let commands = click_text(&mut f, "Test");
-    assert!(matches!(commands[..], [Command::NetworkTest { host, calibrate: false }] if host == id), "{} commands", commands.len());
+    assert!(
+        matches!(commands[..], [Command::NetworkTest { host, calibrate: false }] if host == id),
+        "{} commands",
+        commands.len()
+    );
     in_section(&mut f, "Debug");
-    assert!(!shows(&f, "PyroWave pace calibration"), "no calibration without PyroWave: {:?}", f.drawn);
+    assert!(
+        !shows(&f, "PyroWave pace calibration"),
+        "no calibration without PyroWave: {:?}",
+        f.drawn
+    );
 }
 
 /// Nightjar #87: system keys can go to the PC only while the stream is full screen. One row with
@@ -318,17 +466,40 @@ fn the_tests_have_no_row_without_a_pc_that_runs_them() {
 #[test]
 fn system_keys_only_in_full_screen_is_a_choice_of_send_system_keys() {
     let defaults = Settings::default();
-    assert!(defaults.capture_system_keys && !defaults.system_keys_fullscreen_only, "as before: in a window too");
+    assert!(
+        defaults.capture_system_keys && !defaults.system_keys_fullscreen_only,
+        "as before: in a window too"
+    );
     let old: Settings = serde_json::from_str(r#"{"capture_system_keys":false}"#).unwrap();
-    assert!(!old.capture_system_keys && !old.system_keys_fullscreen_only, "a settings file from before");
-    let saved = serde_json::to_value(Settings { system_keys_fullscreen_only: true, ..Settings::default() }).unwrap();
-    assert_eq!((saved["capture_system_keys"].as_bool(), saved["system_keys_fullscreen_only"].as_bool()), (Some(true), Some(true)));
+    assert!(
+        !old.capture_system_keys && !old.system_keys_fullscreen_only,
+        "a settings file from before"
+    );
+    let saved = serde_json::to_value(Settings {
+        system_keys_fullscreen_only: true,
+        ..Settings::default()
+    })
+    .unwrap();
+    assert_eq!(
+        (
+            saved["capture_system_keys"].as_bool(),
+            saved["system_keys_fullscreen_only"].as_bool()
+        ),
+        (Some(true), Some(true))
+    );
     let mut f = settings_with(Settings::default());
     f.l.settings_view.section = "Mouse & keyboard";
     open_folds(&mut f);
-    assert!(shows(&f, "Send system keys") && !shows(&f, "System keys only in full screen"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Send system keys") && !shows(&f, "System keys only in full screen"),
+        "{:?}",
+        f.drawn
+    );
     let rows = setting_keys(&f);
-    let at = rows.iter().position(|key| *key == "capture_system_keys").unwrap();
+    let at = rows
+        .iter()
+        .position(|key| *key == "capture_system_keys")
+        .unwrap();
     assert_eq!(rows[at + 1], "right_alt_as_meta", "one row");
 }
 
@@ -338,7 +509,10 @@ fn system_keys_only_in_full_screen_is_a_choice_of_send_system_keys() {
 fn keyboard_follows_text_fields_is_a_controls_setting_on_by_default() {
     assert!(Settings::default().keyboard_follows_text_fields);
     let old: Settings = serde_json::from_str("{}").unwrap();
-    assert!(old.keyboard_follows_text_fields, "a settings file from before");
+    assert!(
+        old.keyboard_follows_text_fields,
+        "a settings file from before"
+    );
     let off: Settings = serde_json::from_str(r#"{"keyboard_follows_text_fields":false}"#).unwrap();
     assert!(!off.keyboard_follows_text_fields);
     let mut f = settings_with(Settings::default());
@@ -348,11 +522,25 @@ fn keyboard_follows_text_fields_is_a_controls_setting_on_by_default() {
         f.l.settings_view.section = "Mouse & keyboard";
         open_folds(&mut f);
         let rows = setting_keys(&f);
-        let at = rows.iter().position(|key| *key == "keyboard_follows_text_fields").unwrap_or_else(|| panic!("{screen:?}: {rows:?}"));
-        assert_eq!(rows[at + 1], "clipboard_sync", "{screen:?}: adjacent under Keyboard, as on Android");
-        assert!(shows(&f, "Auto-open keyboard for text fields"), "{:?}", f.drawn);
+        let at = rows
+            .iter()
+            .position(|key| *key == "keyboard_follows_text_fields")
+            .unwrap_or_else(|| panic!("{screen:?}: {rows:?}"));
+        assert_eq!(
+            rows[at + 1],
+            "clipboard_sync",
+            "{screen:?}: adjacent under Keyboard, as on Android"
+        );
+        assert!(
+            shows(&f, "Auto-open keyboard for text fields"),
+            "{:?}",
+            f.drawn
+        );
     }
-    assert!(ANDROID_KEYS.contains(&("keyboard_follows_text_fields", "checkbox_keyboard_follows_text_fields")));
+    assert!(ANDROID_KEYS.contains(&(
+        "keyboard_follows_text_fields",
+        "checkbox_keyboard_follows_text_fields"
+    )));
 }
 
 /// A row that does nothing with another setting's value, or on this computer, says why under its
@@ -360,15 +548,26 @@ fn keyboard_follows_text_fields_is_a_controls_setting_on_by_default() {
 #[test]
 fn rows_that_do_nothing_here_say_why() {
     use crate::config::MouseMode;
-    let mut f = settings_with(Settings { mouse_mode: MouseMode::Absolute, ..Settings::default() });
+    let mut f = settings_with(Settings {
+        mouse_mode: MouseMode::Absolute,
+        ..Settings::default()
+    });
     open_folds(&mut f);
     in_section(&mut f, "Mouse & keyboard");
-    assert!(shows(&f, "Not used with Desktop pointer"), "Mouse speed: {:?}", f.drawn);
-    assert!(shows(&f, "Not used: this computer has no on-screen keyboard"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Not used with Desktop pointer"),
+        "Mouse speed: {:?}",
+        f.drawn
+    );
+    assert!(
+        !shows(&f, "Not used: this computer has no on-screen keyboard"),
+        "built-in PC keyboard works on Desktop without an OS keyboard: {:?}",
+        f.drawn
+    );
     f.l.screen_keyboard = true;
     f.l.settings.mouse_mode = MouseMode::Capture;
     f.settle();
-    assert!(!shows(&f, "Not used: this computer has no on-screen keyboard") && !shows(&f, "Not used with"), "{:?}", f.drawn);
+    assert!(!shows(&f, "Not used with"), "{:?}", f.drawn);
     // Automatic sends relative movement while a game holds the pointer: Mouse speed counts.
     f.l.settings.mouse_mode = MouseMode::Automatic;
     f.settle();
@@ -377,13 +576,21 @@ fn rows_that_do_nothing_here_say_why() {
     f.settle();
     // Local cursor draws in the Desktop pointer and Automatic modes.
     in_section(&mut f, "Debug");
-    assert!(shows(&f, "Not used with Captured"), "Local cursor: {:?}", f.drawn);
+    assert!(
+        shows(&f, "Not used with Captured"),
+        "Local cursor: {:?}",
+        f.drawn
+    );
     f.l.settings.mouse_mode = MouseMode::Absolute;
     f.settle();
     assert!(!shows(&f, "Not used with Captured"), "{:?}", f.drawn);
     f.l.settings.mouse_mode = MouseMode::Automatic;
     f.settle();
-    assert!(!shows(&f, "Not used with Automatic") && !shows(&f, "Not used with Captured"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "Not used with Automatic") && !shows(&f, "Not used with Captured"),
+        "{:?}",
+        f.drawn
+    );
 }
 
 /// The rows that were two switches each are one choice, and a value saved by an earlier version
@@ -392,47 +599,129 @@ fn rows_that_do_nothing_here_say_why() {
 /// the place of the busy network wherever it ran.
 #[test]
 fn paired_switches_read_as_one_choice() {
-    let display = crate::stream_types::Display { width: 1920, height: 1080, refresh_hz: 60.0, refresh_reported: true };
+    let display = crate::stream_types::Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60.0,
+        refresh_reported: true,
+    };
     let value = |json: &str, key: &str| {
         let s: Settings = serde_json::from_str(json).unwrap();
         value_text(key, &s, &display, crate::glyphs::Style::Xbox)
     };
     assert_eq!(value("{}", "back_opens_menu"), "Back");
-    assert_eq!(value(r#"{"back_as_guide":true}"#, "back_opens_menu"), "Guide");
-    assert_eq!(value(r#"{"back_opens_menu":true,"back_as_guide":true}"#, "back_as_guide"), "Control Center");
+    assert_eq!(
+        value(r#"{"back_as_guide":true}"#, "back_opens_menu"),
+        "Guide"
+    );
+    assert_eq!(
+        value(
+            r#"{"back_opens_menu":true,"back_as_guide":true}"#,
+            "back_as_guide"
+        ),
+        "Control Center"
+    );
     assert_eq!(value("{}", "capture_system_keys"), "Always");
-    assert_eq!(value(r#"{"system_keys_fullscreen_only":true}"#, "capture_system_keys"), "In full screen");
-    assert_eq!(value(r#"{"capture_system_keys":false,"system_keys_fullscreen_only":true}"#, "capture_system_keys"), "Off");
+    assert_eq!(
+        value(
+            r#"{"system_keys_fullscreen_only":true}"#,
+            "capture_system_keys"
+        ),
+        "In full screen"
+    );
+    assert_eq!(
+        value(
+            r#"{"capture_system_keys":false,"system_keys_fullscreen_only":true}"#,
+            "capture_system_keys"
+        ),
+        "Off"
+    );
     assert_eq!(value("{}", "client_roaming"), "Except mobile data");
-    assert_eq!(value(r#"{"roaming_metered":true}"#, "roaming_metered"), "Any network");
-    assert_eq!(value(r#"{"client_roaming":false,"roaming_metered":true}"#, "client_roaming"), "Off");
+    assert_eq!(
+        value(r#"{"roaming_metered":true}"#, "roaming_metered"),
+        "Any network"
+    );
+    assert_eq!(
+        value(
+            r#"{"client_roaming":false,"roaming_metered":true}"#,
+            "client_roaming"
+        ),
+        "Off"
+    );
     assert_eq!(value("{}", "lower_bitrate"), "PC default");
-    assert_eq!(value(r#"{"lower_bitrate":"sooner"}"#, "lower_bitrate"), "Aggressive");
-    assert_eq!(value(r#"{"lower_bitrate":"keep"}"#, "lower_bitrate"), "Off (fixed bitrate)");
+    assert_eq!(
+        value(r#"{"lower_bitrate":"sooner"}"#, "lower_bitrate"),
+        "Aggressive"
+    );
+    assert_eq!(
+        value(r#"{"lower_bitrate":"keep"}"#, "lower_bitrate"),
+        "Off (fixed bitrate)"
+    );
     // A PC's own value carries the key.
     let mut own_rate = Overrides::default();
-    own_rate.capture(&Settings { lower_bitrate: LowerBitrate::Keep, ..Settings::default() }, &["lower_bitrate"]);
-    assert_eq!(own_rate.apply(&Settings::default()).lower_bitrate, LowerBitrate::Keep, "Never for this PC over the main setting");
+    own_rate.capture(
+        &Settings {
+            lower_bitrate: LowerBitrate::Keep,
+            ..Settings::default()
+        },
+        &["lower_bitrate"],
+    );
+    assert_eq!(
+        own_rate.apply(&Settings::default()).lower_bitrate,
+        LowerBitrate::Keep,
+        "Never for this PC over the main setting"
+    );
     let json = serde_json::to_string(&own_rate).unwrap();
-    assert_eq!(serde_json::from_str::<Overrides>(&json).unwrap().apply(&Settings::default()).lower_bitrate, LowerBitrate::Keep);
+    assert_eq!(
+        serde_json::from_str::<Overrides>(&json)
+            .unwrap()
+            .apply(&Settings::default())
+            .lower_bitrate,
+        LowerBitrate::Keep
+    );
 
     // A PC's own value keeps both switches of its choice, so the layer reads whole.
     let mut own = Overrides::default();
-    let chosen = Settings { back_opens_menu: false, back_as_guide: true, ..Settings::default() };
+    let chosen = Settings {
+        back_opens_menu: false,
+        back_as_guide: true,
+        ..Settings::default()
+    };
     own.capture(&chosen, &["back_opens_menu", "back_as_guide"]);
-    let main = Settings { back_opens_menu: true, ..Settings::default() };
+    let main = Settings {
+        back_opens_menu: true,
+        ..Settings::default()
+    };
     let applied = own.apply(&main);
-    assert!(!applied.back_opens_menu && applied.back_as_guide, "Guide for this PC over the main Stream menu");
+    assert!(
+        !applied.back_opens_menu && applied.back_as_guide,
+        "Guide for this PC over the main Stream menu"
+    );
     // The old rows are gone from every section.
-    for gone in ["back_as_guide", "system_keys_fullscreen_only", "roaming_metered", "adaptive_bitrate", "client_hint_bitrate", "keep_bitrate"] {
-        assert!(SECTION_KEYS.iter().all(|rows| rows.iter().all(|keys| keys[0] != gone)), "{gone} names no row");
+    for gone in [
+        "back_as_guide",
+        "system_keys_fullscreen_only",
+        "roaming_metered",
+        "adaptive_bitrate",
+        "client_hint_bitrate",
+        "keep_bitrate",
+    ] {
+        assert!(
+            SECTION_KEYS
+                .iter()
+                .all(|rows| rows.iter().all(|keys| keys[0] != gone)),
+            "{gone} names no row"
+        );
     }
 }
 
 /// Runs `draw` in a bare frame `width` wide.
 fn bare_frame<R>(width: f32, draw: impl FnOnce(&mut Ui) -> R) -> R {
     let ctx = egui::Context::default();
-    let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))), ..Default::default() };
+    let input = egui::RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 800.0))),
+        ..Default::default()
+    };
     let (mut draw, mut out) = (Some(draw), None);
     let mut output = ctx.run_ui(input, |ui| {
         if let Some(draw) = draw.take() {
@@ -448,14 +737,24 @@ fn bare_frame<R>(width: f32, draw: impl FnOnce(&mut Ui) -> R) -> R {
 fn rows_that_follow_each_other_are_one_group_across_the_column() {
     let (a, b, c, column_width) = bare_frame(1000.0, |ui| {
         let column_width = ui.available_width();
-        let a = group_row(ui, |ui| { ui.label("a"); });
-        let b = group_row(ui, |ui| { ui.label("b"); });
+        let a = group_row(ui, |ui| {
+            ui.label("a");
+        });
+        let b = group_row(ui, |ui| {
+            ui.label("b");
+        });
         ui.add_space(30.0);
-        let c = group_row(ui, |ui| { ui.label("c"); });
+        let c = group_row(ui, |ui| {
+            ui.label("c");
+        });
         (a, b, c, column_width)
     });
     assert!((a.bottom() - b.top()).abs() < 0.5, "{a:?} then {b:?}");
-    assert!((a.width() - column_width).abs() < 0.5, "{} of {column_width}", a.width());
+    assert!(
+        (a.width() - column_width).abs() < 0.5,
+        "{} of {column_width}",
+        a.width()
+    );
     assert!(c.top() - b.bottom() >= 30.0, "{b:?} then {c:?}");
 }
 
@@ -465,10 +764,18 @@ fn a_column_ends_with_the_page_and_stops_at_its_widest_on_a_wide_window() {
     for (window, most) in [(800.0, 800.0), (3000.0, SETTINGS_W)] {
         let right = bare_frame(window, |ui| {
             let mut right = 0.0;
-            column(ui, SETTINGS_W, |ui| right = group_row(ui, |ui| { ui.label("a"); }).right());
+            column(ui, SETTINGS_W, |ui| {
+                right = group_row(ui, |ui| {
+                    ui.label("a");
+                })
+                .right()
+            });
             right
         });
-        assert!(right <= most + 8.0 && right > most - 60.0, "at {window}: {right}");
+        assert!(
+            right <= most + 8.0 && right > most - 60.0,
+            "at {window}: {right}"
+        );
     }
 }
 
@@ -477,11 +784,22 @@ fn a_column_ends_with_the_page_and_stops_at_its_widest_on_a_wide_window() {
 #[test]
 fn a_group_heading_is_written_as_it_reads() {
     // The Refresh rate group's rows show with Variable refresh rate off.
-    let mut f = settings_with(Settings { vrr: false, ..Settings::default() });
+    let mut f = settings_with(Settings {
+        vrr: false,
+        ..Settings::default()
+    });
     f.l.settings_view.section = "Display & image";
     open_folds(&mut f);
-    assert!(shows(&f, "Refresh rate") && shows(&f, "PC display"), "{:?}", f.drawn);
-    assert!(!shows(&f, "REFRESH RATE") && !shows(&f, "Fine-tuning"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Refresh rate") && shows(&f, "PC display"),
+        "{:?}",
+        f.drawn
+    );
+    assert!(
+        !shows(&f, "REFRESH RATE") && !shows(&f, "Fine-tuning"),
+        "{:?}",
+        f.drawn
+    );
 }
 
 /// The switch and the list choice take the sizes the design gives every control.
@@ -489,10 +807,17 @@ fn a_group_heading_is_written_as_it_reads() {
 fn a_switch_and_a_list_choice_have_the_designed_size() {
     let (switch, choice) = bare_frame(1000.0, |ui| {
         let switch = toggle(ui, &mut true).rect;
-        let choice = Combo::from_id_salt("choice").selected_text("Automatic").show_ui(ui, |_| {}).response.rect;
+        let choice = Combo::from_id_salt("choice")
+            .selected_text("Automatic")
+            .show_ui(ui, |_| {})
+            .response
+            .rect;
         (switch, choice)
     });
-    assert_eq!(switch.size(), vec2(design_tokens::SIZE_SWITCH_W, design_tokens::SIZE_SWITCH_H));
+    assert_eq!(
+        switch.size(),
+        vec2(design_tokens::SIZE_SWITCH_W, design_tokens::SIZE_SWITCH_H)
+    );
     assert_eq!(choice.height(), COMBO_HEIGHT);
 }
 
@@ -514,35 +839,51 @@ fn a_controller_opening_a_list_focuses_its_first_option() {
         };
         let (mut button, mut first) = (egui::Id::NULL, None);
         let mut output = ctx.run_ui(input, |ui| {
-            let shown = Combo::from_id_salt("choice").selected_text(options[selected]).show_ui(ui, |ui| {
-                for (i, option) in options.iter().enumerate() {
-                    let response = ui.selectable_value(&mut selected, i, *option);
-                    if i == 0 {
-                        first = Some(response.id);
+            let shown = Combo::from_id_salt("choice")
+                .selected_text(options[selected])
+                .show_ui(ui, |ui| {
+                    for (i, option) in options.iter().enumerate() {
+                        let response = ui.selectable_value(&mut selected, i, *option);
+                        if i == 0 {
+                            first = Some(response.id);
+                        }
                     }
-                }
-            });
+                });
             button = shown.response.id;
         });
         output.textures_delta.clear();
         (button, first)
     };
     let tap = |key: Key| {
-        let event = |pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
         vec![event(true), event(false)]
     };
     // The list's button is the only control, so Tab lands on it.
     frame(vec![]);
     let (button, _) = frame(tap(Key::Tab));
     frame(vec![]);
-    assert_eq!(ctx.memory(|m| m.focused()), Some(button), "the list's button has focus");
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(button),
+        "the list's button has focus"
+    );
     // A (Enter) opens the list and its first option is drawn.
     let (_, first) = frame(tap(Key::Enter));
     assert!(egui::ComboBox::is_open(&ctx, button), "the list opened");
     assert!(first.is_some(), "the first option was drawn");
     // The next frame finds the focus on the first option, not left on the button.
     frame(vec![]);
-    assert_eq!(ctx.memory(|m| m.focused()), first, "the first option has focus, not an empty slot above it");
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        first,
+        "the first option has focus, not an empty slot above it"
+    );
 }
 
 #[test]
@@ -573,7 +914,11 @@ fn home_wifi_ssid_controls_reflect_platform_support_and_keep_remove() {
     click_text(&mut f, "Add");
     assert_eq!(f.l.profiles.home_wifi, vec!["StudioNet".to_owned()]);
     click_text(&mut f, "Remove");
-    assert!(f.l.profiles.home_wifi.is_empty(), "{:?}", f.l.profiles.home_wifi);
+    assert!(
+        f.l.profiles.home_wifi.is_empty(),
+        "{:?}",
+        f.l.profiles.home_wifi
+    );
 }
 
 #[test]
@@ -583,7 +928,11 @@ fn act_as_a_lan_wake_relay_shows_live_status_and_actions_in_streaming() {
     open_folds(&mut f);
     f.settle();
     assert!(shows(&f, "Remote wake relay"), "{:?}", f.drawn);
-    assert!(!shows(&f, "Re-enroll") && !shows(&f, "Leave"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "Re-enroll") && !shows(&f, "Leave"),
+        "{:?}",
+        f.drawn
+    );
 
     f.l.settings.wake_relay = true;
     f.l.wake_relay = WakeRelayView {
@@ -597,9 +946,29 @@ fn act_as_a_lan_wake_relay_shows_live_status_and_actions_in_streaming() {
     };
     f.settle();
     let note_shown = |needle: &str| f.drawn.iter().any(|t| t.contains(needle));
-    assert!(note_shown("Relaying for 2 PCs (3 devices)."), "{:?}", f.drawn);
-    assert!(note_shown("Last wake: Gaming PC: magic packets sent."), "{:?}", f.drawn);
-    assert!(note_shown("Symmetric NAT: only devices behind a cone NAT can reach this relay."), "{:?}", f.drawn);
-    assert!(click_text(&mut f, "Re-enroll").iter().any(|c| matches!(c, Command::WakeRelayReenroll)));
-    assert!(click_text(&mut f, "Leave").iter().any(|c| matches!(c, Command::WakeRelayLeave)));
+    assert!(
+        note_shown("Relaying for 2 PCs (3 devices)."),
+        "{:?}",
+        f.drawn
+    );
+    assert!(
+        note_shown("Last wake: Gaming PC: magic packets sent."),
+        "{:?}",
+        f.drawn
+    );
+    assert!(
+        note_shown("Symmetric NAT: only devices behind a cone NAT can reach this relay."),
+        "{:?}",
+        f.drawn
+    );
+    assert!(
+        click_text(&mut f, "Re-enroll")
+            .iter()
+            .any(|c| matches!(c, Command::WakeRelayReenroll))
+    );
+    assert!(
+        click_text(&mut f, "Leave")
+            .iter()
+            .any(|c| matches!(c, Command::WakeRelayLeave))
+    );
 }

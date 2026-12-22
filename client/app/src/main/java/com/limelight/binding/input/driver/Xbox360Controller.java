@@ -9,6 +9,10 @@ import com.limelight.nvstream.input.ControllerPacket;
 
 import java.nio.ByteBuffer;
 
+/**
+ * Userspace USB driver for wired Xbox 360 and compatible third-party gamepads handling input
+ * packets, LED initialization, and rumble output.
+ */
 public class Xbox360Controller extends AbstractXboxController {
     private static final int XB360_IFACE_SUBCLASS = 93;
     private static final int XB360_IFACE_PROTOCOL = 1; // Wired only

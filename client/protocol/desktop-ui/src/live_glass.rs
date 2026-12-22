@@ -116,17 +116,23 @@ impl std::hash::Hasher for FastHasher {
 /// triangle, so a hover elsewhere in the same batched mesh leaves it alone. Equal hashes mean the
 /// chain's last output still holds.
 pub fn fingerprint(primitives: &[ClippedPrimitive], regions: &[Rect]) -> u64 {
+    if regions.is_empty() {
+        return FastHasher::new().finish();
+    }
     let mut hash = FastHasher::new();
+    let mut near = Vec::with_capacity(regions.len());
     for clipped in primitives {
         let Primitive::Mesh(mesh) = &clipped.primitive else {
             continue;
         };
         let clip = clipped.clip_rect;
-        let near: Vec<Rect> = regions
-            .iter()
-            .map(|r| r.expand(BLUR_REACH).intersect(clip))
-            .filter(|r| r.is_positive())
-            .collect();
+        near.clear();
+        near.extend(
+            regions
+                .iter()
+                .map(|r| r.expand(BLUR_REACH).intersect(clip))
+                .filter(|r| r.is_positive()),
+        );
         if near.is_empty() {
             continue;
         }
@@ -242,7 +248,14 @@ pub fn forced_by(value: Option<&str>) -> Option<Tier> {
 
 /// The crash guard's fingerprint: this build on this OS, and the stage's renderer and driver.
 fn fingerprint_of<S: Stage>(stage: &S) -> String {
-    format!("{} {} {}", crate::VERSION, std::env::consts::OS, stage.driver()).trim_end().to_owned()
+    format!(
+        "{} {} {}",
+        crate::VERSION,
+        std::env::consts::OS,
+        stage.driver()
+    )
+    .trim_end()
+    .to_owned()
 }
 
 /// The tier's landing and when the chain runs. No SDL in here: a frame without a boundary reaches
@@ -420,7 +433,11 @@ impl Glass {
     /// stream's, an abort) is not taken for the glass's.
     fn disarm(&mut self) {
         if let Some(fingerprint) = self.armed.take() {
-            self.memory.save(Stored { guard: Guard::clear(&fingerprint), trips: 0, ..self.memory.stored().clone() });
+            self.memory.save(Stored {
+                guard: Guard::clear(&fingerprint),
+                trips: 0,
+                ..self.memory.stored().clone()
+            });
         }
     }
 
@@ -441,7 +458,11 @@ impl Glass {
         primitives: &[ClippedPrimitive],
         textures_changed: bool,
     ) {
-        let found = self.pass_tier().probed().then(|| find_boundary(primitives)).flatten();
+        let found = self
+            .pass_tier()
+            .probed()
+            .then(|| find_boundary(primitives))
+            .flatten();
         let Some((at, boundary)) = found else {
             if self.held {
                 self.held = false;
@@ -502,20 +523,34 @@ impl Glass {
         if self.probe.as_ref().is_none_or(|probe| probe.tier() != tier) {
             self.probe = Probe::new(tier, hz);
         }
-        let Some(probe) = self.probe.as_mut() else { return };
+        let Some(probe) = self.probe.as_mut() else {
+            return;
+        };
         let work_ns = (f64::from(ms.max(0.0)) * 1e6) as u64;
-        let Some(verdict) = probe.frame(elapsed, work_ns, None) else { return };
+        let Some(verdict) = probe.frame(elapsed, work_ns, None) else {
+            return;
+        };
         let (frames, slow) = probe.counts();
         self.probe = None;
         self.decided = Some(tier);
         let budget_ms = probe::budget_ns(hz) as f64 / 1e6;
-        let measured = format!("{slow} of {frames} runs over {:.0} % of a {budget_ms:.1} ms frame", probe::P90_BUDGET_FRACTION * 100.0);
+        let measured = format!(
+            "{slow} of {frames} runs over {:.0} % of a {budget_ms:.1} ms frame",
+            probe::P90_BUDGET_FRACTION * 100.0
+        );
         match verdict {
             Verdict::StepDown(_) if self.forced.is_some() => {
-                eprintln!("nightjar: {} glass held by NIGHTJAR_GLASS, {measured}", tier.key());
+                eprintln!(
+                    "nightjar: {} glass held by NIGHTJAR_GLASS, {measured}",
+                    tier.key()
+                );
             }
             Verdict::StepDown(next) => {
-                eprintln!("nightjar: {} glass steps down to {}: {measured}", tier.key(), next.key());
+                eprintln!(
+                    "nightjar: {} glass steps down to {}: {measured}",
+                    tier.key(),
+                    next.key()
+                );
                 self.landing = Some(next);
                 self.decided = None;
                 self.changed = true;
@@ -544,31 +579,50 @@ impl Glass {
         }
         let fingerprint = fingerprint_of(stage);
         let stored = self.memory.stored().clone();
-        let trips = if stored.guard.tripped(&fingerprint) { stored.trips.saturating_add(1) } else { 0 };
+        let trips = if stored.guard.tripped(&fingerprint) {
+            stored.trips.saturating_add(1)
+        } else {
+            0
+        };
         if trips >= probe::GUARD_TRIPS {
             eprintln!("nightjar: {}", probe::GUARD_WARNING);
             self.landing = Some(Tier::Baked);
             self.changed = true;
-            self.memory.save(Stored { tier: Some(Tier::Baked), guard: Guard::clear(&fingerprint), trips: 0 });
+            self.memory.save(Stored {
+                tier: Some(Tier::Baked),
+                guard: Guard::clear(&fingerprint),
+                trips: 0,
+            });
             return;
         }
         if trips > 0 {
-            eprintln!("nightjar: the last live-surface probe on this build and driver did not finish; trying it once more before baked surfaces");
+            eprintln!(
+                "nightjar: the last live-surface probe on this build and driver did not finish; trying it once more before baked surfaces"
+            );
         }
-        let stored_tier = stored.tier.filter(|_| stored.guard.fingerprint == fingerprint);
+        let stored_tier = stored
+            .tier
+            .filter(|_| stored.guard.fingerprint == fingerprint);
         if stored_tier == Some(Tier::Baked) {
             // A probe on this build and driver already stepped down to baked: no target is made.
             self.landing = Some(Tier::Baked);
             self.changed = true;
             return;
         }
-        self.memory.save(Stored { tier: stored_tier, guard: Guard::arm(&fingerprint), trips });
+        self.memory.save(Stored {
+            tier: stored_tier,
+            guard: Guard::arm(&fingerprint),
+            trips,
+        });
         self.armed = Some(fingerprint);
         match stage.targets_work() {
             Ok(()) => {
                 // Targets are all live needs on the desktop; high contrast is applied per frame
                 // (`tier`), so leaving it brings the landed tier back.
-                let device = Device { live: true, ..Device::default() };
+                let device = Device {
+                    live: true,
+                    ..Device::default()
+                };
                 self.landed_on(probe::land(&device, stored_tier));
             }
             Err(why) => self.step_down(&why),

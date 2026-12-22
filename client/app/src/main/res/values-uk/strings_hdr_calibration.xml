@@ -21,8 +21,6 @@
     <string name="hdr_calibration_reset_step">Скинути крок</string>
     <string name="hdr_calibration_clear_saved">Видалити збережене</string>
     <string name="hdr_calibration_controls_hint">Вліво/Вправо: точно · Утримання, L1/R1 або −−/++: грубо · OK/A: далі · Назад/B: попередній</string>
-    <string name="hdr_calibration_saved_toast">Калібрування HDR збережено: %1$s</string>
-    <string name="hdr_calibration_cleared_toast">Збережене калібрування HDR видалено</string>
     <string name="hdr_calibration_coarse_down_cd">Сильно зменшити</string>
     <string name="hdr_calibration_fine_down_cd">Зменшити</string>
     <string name="hdr_calibration_fine_up_cd">Збільшити</string>

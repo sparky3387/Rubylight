@@ -2,16 +2,50 @@
 
 use super::*;
 
+#[test]
+fn vrr_only_falls_back_for_a_window_that_can_actually_be_windowed() {
+    use crate::{config::WindowMode, platform_hooks::PlatformHooks};
+
+    let desktop = PlatformHooks::default();
+    assert!(desktop.windowed_stream(WindowMode::Windowed));
+    assert!(!desktop.windowed_stream(WindowMode::Borderless));
+    let fullscreen = PlatformHooks {
+        fills_screen: || true,
+        ..desktop
+    };
+    assert!(!fullscreen.windowed_stream(WindowMode::Windowed));
+}
+
 /// The profile notice's line sits beside its button's middle, not at the button's top.
 #[test]
 fn the_profile_notice_lines_up_with_its_button() {
     let mut f = settings_with(Settings::default());
-    let travel = f.l.profiles.create("Travel", serde_json::from_str(r#"{"bitrate_kbps":20000}"#).unwrap()).unwrap();
+    let travel =
+        f.l.profiles
+            .create(
+                "Travel",
+                serde_json::from_str(r#"{"bitrate_kbps":20000}"#).unwrap(),
+            )
+            .unwrap();
     f.l.profiles.active = Some(travel);
     f.settle();
-    let at = |text: &str| f.placed.iter().find(|(t, ..)| t.starts_with(text)).unwrap_or_else(|| panic!("{text}: {:?}", f.drawn)).1.center().y;
-    let (line, button) = (at("Streams on this network use the profile Travel."), at("Manage profiles"));
-    assert!((line - button).abs() < 2.0, "the notice at {line}, its button at {button}");
+    let at = |text: &str| {
+        f.placed
+            .iter()
+            .find(|(t, ..)| t.starts_with(text))
+            .unwrap_or_else(|| panic!("{text}: {:?}", f.drawn))
+            .1
+            .center()
+            .y
+    };
+    let (line, button) = (
+        at("Streams on this network use the profile Travel."),
+        at("Manage profiles"),
+    );
+    assert!(
+        (line - button).abs() < 2.0,
+        "the notice at {line}, its button at {button}"
+    );
 }
 
 /// SECTION_KEYS lists every setting row in the order drawn with the folds open, so a PC's count
@@ -42,17 +76,25 @@ fn the_section_key_table_is_what_the_page_draws() {
         // Only where a saved PC offers more than stock packets; the fixture PC has no serverinfo.
         "jumbo_frames" => false,
         "frame_pacing" => !vrr,
-        // Separate V-Sync and Fractional V-Sync switches, always shown with status notes where unused.
+        // Separate V-Sync, Fractional V-Sync, and Display phase lock switches, always shown with status notes where unused.
         "vsync" => true,
         "fractional_vsync" => true,
+        "phase_lock" => true,
         "renderer" | "display_output" | "steamos_dock_vrr_recovery" => cfg!(target_os = "linux"),
-        "swap_macos_modifiers" => cfg!(any(target_os = "macos", target_os = "ios")),
+        "swap_macos_modifiers" => cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )),
         "graphics_card" => graphics_card_here(),
         other if crate::ui::settings::ios::is_ios_only(other) => cfg!(target_os = "ios"),
         _ => true,
     };
     for vrr in [false, true] {
-        let mut f = settings_with(Settings { vrr, ..changed.clone() });
+        let mut f = settings_with(Settings {
+            vrr,
+            ..changed.clone()
+        });
         f.l.tearing_supported = true;
         open_folds(&mut f);
         for (at, section) in SETTINGS_SECTIONS.iter().enumerate() {
@@ -60,7 +102,11 @@ fn the_section_key_table_is_what_the_page_draws() {
             f.settle();
             let mut drawn = setting_keys(&f);
             drawn.dedup();
-            let listed: Vec<&str> = SECTION_KEYS[at].iter().map(|keys| keys[0]).filter(|k| only_here(k, vrr)).collect();
+            let listed: Vec<&str> = SECTION_KEYS[at]
+                .iter()
+                .map(|keys| keys[0])
+                .filter(|k| only_here(k, vrr))
+                .collect();
             assert_eq!(drawn, listed, "{section}, VRR {vrr}");
         }
     }
@@ -71,7 +117,12 @@ fn the_section_key_table_is_what_the_page_draws() {
 /// global renderer / display output / API key settings; Video position stays in Display & image.
 #[test]
 fn the_developer_rows_and_diagnostics_are_in_debug() {
-    const DEBUG: [&str; 4] = ["error_correction", "pyrowave_decoder", "decoder", "cursor_shapes"];
+    const DEBUG: [&str; 4] = [
+        "error_correction",
+        "pyrowave_decoder",
+        "decoder",
+        "cursor_shapes",
+    ];
     assert_eq!(SETTINGS_SECTIONS.last(), Some(&"Debug"));
     let wanted = DEBUG.to_vec();
     let mut f = settings_with(Settings::default());
@@ -80,33 +131,65 @@ fn the_developer_rows_and_diagnostics_are_in_debug() {
     for screen in [Screen::Settings, Screen::HostSettings(id)] {
         f.l.go(screen);
         for section in SETTINGS_SECTIONS {
-            if screen != Screen::Settings && matches!(section, "App" | "Recommended" | "Advanced") { continue; }
+            if screen != Screen::Settings && matches!(section, "App" | "Recommended" | "Advanced") {
+                continue;
+            }
             f.l.settings_view.section = section;
             f.settle();
             let drawn = setting_keys(&f);
             match section {
                 "Debug" => assert_eq!(drawn, wanted, "{screen:?}: Debug holds exactly these"),
-                _ => assert!(!drawn.iter().any(|k| DEBUG.contains(k)), "{screen:?} {section}: {drawn:?}"),
+                _ => assert!(
+                    !drawn.iter().any(|k| DEBUG.contains(k)),
+                    "{screen:?} {section}: {drawn:?}"
+                ),
             }
-            assert_eq!(drawn.contains(&"align_video_top"), section == "Display & image", "{screen:?} {section}: {drawn:?}");
+            assert_eq!(
+                drawn.contains(&"align_video_top"),
+                section == "Display & image",
+                "{screen:?} {section}: {drawn:?}"
+            );
             // Full color range is a display-matching choice: Display & image, not Debug.
-            assert_eq!(drawn.contains(&"full_range"), section == "Display & image", "{screen:?} {section}: {drawn:?}");
+            assert_eq!(
+                drawn.contains(&"full_range"),
+                section == "Display & image",
+                "{screen:?} {section}: {drawn:?}"
+            );
             if section == "Advanced" {
                 // The renderer, display output and SteamOS dock recovery are Linux's choices for the whole app.
-                assert_eq!(drawn.contains(&"renderer"), cfg!(target_os = "linux"), "{drawn:?}");
-                assert_eq!(drawn.contains(&"display_output"), cfg!(target_os = "linux"), "{drawn:?}");
-                assert_eq!(drawn.contains(&"steamos_dock_vrr_recovery"), cfg!(target_os = "linux"), "{drawn:?}");
+                assert_eq!(
+                    drawn.contains(&"renderer"),
+                    cfg!(target_os = "linux"),
+                    "{drawn:?}"
+                );
+                assert_eq!(
+                    drawn.contains(&"display_output"),
+                    cfg!(target_os = "linux"),
+                    "{drawn:?}"
+                );
+                assert_eq!(
+                    drawn.contains(&"steamos_dock_vrr_recovery"),
+                    cfg!(target_os = "linux"),
+                    "{drawn:?}"
+                );
                 assert!(!drawn.contains(&"cursor_shapes"), "{screen:?}: {drawn:?}");
             }
         }
     }
     f.l.go(Screen::Settings);
-    for (query, row) in [("error correction", "Error correction (FEC)"), ("local cursor", "Local cursor")] {
+    for (query, row) in [
+        ("error correction", "Error correction (FEC)"),
+        ("local cursor", "Local cursor"),
+    ] {
         f.l.settings_view.query = query.into();
         f.settle();
         // A search lists "Debug" with the switch off; the section's count says the row was found there.
-        assert!(shows(&f, row) && f.l.settings_view.found[SETTINGS_SECTIONS.len() - 1] > 0,
-            "{query} finds {row} in Debug: {:?} {:?}", f.l.settings_view.found, f.drawn);
+        assert!(
+            shows(&f, row) && f.l.settings_view.found[SETTINGS_SECTIONS.len() - 1] > 0,
+            "{query} finds {row} in Debug: {:?} {:?}",
+            f.l.settings_view.found,
+            f.drawn
+        );
     }
 }
 
@@ -124,20 +207,94 @@ fn the_vrr_rows_follow_their_own_gates() {
         f
     };
     for vrr in [false, true] {
-        let f = display(Settings { vrr, frame_pacing: crate::config::FramePacing::Latency, ..Settings::default() }, true);
+        let f = display(
+            Settings {
+                vrr,
+                frame_pacing: crate::config::FramePacing::Latency,
+                ..Settings::default()
+            },
+            true,
+        );
         assert!(shows(&f, vrr_row), "{:?}", f.drawn);
         // V-Sync is one row with its even cadence, which says why it holds nothing under VRR.
-        assert_eq!((shows(&f, pacing), shows(&f, vsync)), (!vrr, true), "VRR {vrr}: {:?}", f.drawn);
-        assert_eq!(shows(&f, "Not used with Variable refresh rate"), vrr, "VRR {vrr}: {:?}", f.drawn);
-        assert!(!shows(&f, "Real VRR") && !shows(&f, "Tear-free VRR"), "VRR {vrr}: one row: {:?}", f.drawn);
-        assert!(shows(&f, "Upscaling"), "VRR {vrr}: the next group is its own");
+        assert_eq!(
+            (shows(&f, pacing), shows(&f, vsync)),
+            (!vrr, true),
+            "VRR {vrr}: {:?}",
+            f.drawn
+        );
+        assert_eq!(
+            shows(&f, "Not used with Variable refresh rate"),
+            vrr,
+            "VRR {vrr}: {:?}",
+            f.drawn
+        );
+        assert!(
+            !shows(&f, "Real VRR") && !shows(&f, "Tear-free VRR"),
+            "VRR {vrr}: one row: {:?}",
+            f.drawn
+        );
+        assert!(
+            shows(&f, "Upscaling"),
+            "VRR {vrr}: the next group is its own"
+        );
     }
-    let f = display(Settings { vrr: false, frame_pacing: crate::config::FramePacing::Balanced, ..Settings::default() }, true);
-    assert!(shows(&f, pacing) && shows(&f, vsync), "a pacing that waits keeps V-Sync on, its cadence still a choice: {:?}", f.drawn);
-    if cfg!(windows) {
-        let f = display(Settings { vrr: true, frame_pacing: crate::config::FramePacing::Latency, ..Settings::default() }, false);
-        assert!(!shows(&f, vrr_row) && shows(&f, pacing) && shows(&f, vsync), "{:?}", f.drawn);
-    }
+    let f = display(
+        Settings {
+            vrr: false,
+            frame_pacing: crate::config::FramePacing::Balanced,
+            ..Settings::default()
+        },
+        true,
+    );
+    assert!(
+        shows(&f, pacing) && shows(&f, vsync),
+        "a pacing that waits keeps V-Sync on, its cadence still a choice: {:?}",
+        f.drawn
+    );
+    let f = display(
+        Settings {
+            vrr: true,
+            frame_pacing: crate::config::FramePacing::Latency,
+            ..Settings::default()
+        },
+        false,
+    );
+    assert!(
+        !shows(&f, vrr_row) && shows(&f, pacing) && shows(&f, vsync),
+        "{:?}",
+        f.drawn
+    );
+    // On Linux with opt-in dock VRR recovery and a non-VRR display (`tearing_supported = false`),
+    // the VRR toggle remains offered so the user can configure preflight recovery, while Frame
+    // pacing stays visible and V-Sync / Fractional V-Sync / Display phase lock are NOT falsely
+    // marked unused with VRR.
+    let dock_recovery = display(
+        Settings {
+            vrr: true,
+            steamos_dock_vrr_recovery: true,
+            frame_pacing: crate::config::FramePacing::Balanced,
+            vsync: true,
+            ..Settings::default()
+        },
+        false,
+    );
+    assert_eq!(
+        shows(&dock_recovery, vrr_row),
+        cfg!(target_os = "linux"),
+        "{:?}",
+        dock_recovery.drawn
+    );
+    assert!(
+        shows(&dock_recovery, pacing) && shows(&dock_recovery, vsync),
+        "{:?}",
+        dock_recovery.drawn
+    );
+    assert!(
+        !shows(&dock_recovery, "Not used with Variable refresh rate"),
+        "{:?}",
+        dock_recovery.drawn
+    );
     // Windowed VRR falls back to V-Sync, so Variable refresh rate notes the fallback and V-Sync
     // does not falsely claim it is unused with Variable refresh rate.
     let windowed = display(
@@ -151,24 +308,72 @@ fn the_vrr_rows_follow_their_own_gates() {
         true,
     );
     assert!(
-        shows(&windowed, "In Windowed mode, Variable refresh rate falls back to your V-Sync setting."),
+        shows(
+            &windowed,
+            "In Windowed mode, Variable refresh rate falls back to your V-Sync setting."
+        ),
         "{:?}",
         windowed.drawn
     );
-    assert!(!shows(&windowed, "Not used with Variable refresh rate"), "{:?}", windowed.drawn);
+    assert!(
+        !shows(&windowed, "Not used with Variable refresh rate"),
+        "{:?}",
+        windowed.drawn
+    );
+    if crate::ui::settings::vrr_tear_free_applies() {
+        let mut f = display(Settings::default(), true);
+        assert!(
+            row_words(&f, vrr_row).contains(&"On"),
+            "{:?}",
+            row_words(&f, vrr_row)
+        );
+        click_value(&mut f, vrr_row, "On");
+        click_last(&mut f, "Fastest");
+        f.settle();
+        assert_eq!(
+            (f.l.settings.vrr, f.l.settings.vrr_tear_free),
+            (true, false)
+        );
+        assert!(
+            row_words(&f, vrr_row).contains(&"Fastest"),
+            "{:?}",
+            row_words(&f, vrr_row)
+        );
+        click_value(&mut f, vrr_row, "Fastest");
+        click_last(&mut f, "Off");
+        f.settle();
+        assert!(!f.l.settings.vrr);
+        click_value(&mut f, vrr_row, "Off");
+        click_last(&mut f, "On");
+        f.settle();
+        assert_eq!((f.l.settings.vrr, f.l.settings.vrr_tear_free), (true, true));
+    }
 }
 
 /// Sharper colored text is one choice, Off or On; under PyroWave it has
 /// no row, nor has Less color banding or Video decoding (in Debug).
 #[test]
 fn sharper_colored_text_is_one_choice_hidden_under_pyrowave() {
-    let mut f = settings_with(Settings { prefer_yuv444: true, ..Settings::default() });
+    let mut f = settings_with(Settings {
+        prefer_yuv444: true,
+        ..Settings::default()
+    });
     open_folds(&mut f);
-    assert!(row_words(&f, "4:4:4 full color").contains(&"On") && shows(&f, "10-bit SDR color"), "{:?}", f.drawn);
+    assert!(
+        row_words(&f, "4:4:4 full color").contains(&"On") && shows(&f, "10-bit SDR color"),
+        "{:?}",
+        f.drawn
+    );
     click_value(&mut f, "4:4:4 full color", "On");
     let commands = click_last(&mut f, "Off");
     assert!(!f.l.settings.prefer_yuv444, "Off turns it off");
-    assert!(commands.iter().any(|c| matches!(c, Command::AskFullChromaAgain)), "{} commands", commands.len());
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, Command::AskFullChromaAgain)),
+        "{} commands",
+        commands.len()
+    );
     click_value(&mut f, "4:4:4 full color", "Off");
     click_last(&mut f, "On");
     assert!(f.l.settings.prefer_yuv444, "On writes it");
@@ -176,40 +381,69 @@ fn sharper_colored_text_is_one_choice_hidden_under_pyrowave() {
     f.settle();
     assert!(shows(&f, "Video decoding"), "{:?}", f.drawn);
 
-    let mut f = settings_with(Settings { codec: CodecPreference::PyroWave, prefer_yuv444: true, ..Settings::default() });
+    let mut f = settings_with(Settings {
+        codec: CodecPreference::PyroWave,
+        prefer_yuv444: true,
+        ..Settings::default()
+    });
     open_folds(&mut f);
-    assert!(!shows(&f, "4:4:4 full color") && !shows(&f, "10-bit SDR color"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "4:4:4 full color") && !shows(&f, "10-bit SDR color"),
+        "{:?}",
+        f.drawn
+    );
     f.l.settings_view.section = "Debug";
     f.settle();
-    assert!(!shows(&f, "Video decoding") && shows(&f, "PyroWave decoder"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "Video decoding") && shows(&f, "PyroWave decoder"),
+        "{:?}",
+        f.drawn
+    );
 }
 
-/// A PC's own value on a row its codec hides (Sharper colored text under PyroWave) still counts;
-/// with the codec given back, the row shows with its box ticked, and the box gives it back.
+/// A PC's own value on a row its codec hides (4:4:4 full color under PyroWave) still counts;
+/// once the codec is reset back to main settings, the row reappears customized with its own Reset.
 #[test]
 fn a_pcs_own_value_on_a_hidden_row_comes_back_with_its_row() {
-    use egui::accesskit::{Role, Toggled};
+    use egui::accesskit::Role;
     let mut f = Frames::new(record("PC", true, false), Reach::Online);
     f.size = vec2(1280.0, 4000.0);
     f.ctx.enable_accesskit();
     f.l.settings_view.more = [true; crate::ui::settings::SECTION_COUNT];
-    f.hosts.list[0].record.settings = Some(serde_json::from_str(r#"{"codec":"PyroWave","prefer_yuv444":true}"#).unwrap());
+    f.hosts.list[0].record.settings =
+        Some(serde_json::from_str(r#"{"codec":"PyroWave","prefer_yuv444":true}"#).unwrap());
     let id = f.hosts.list[0].id;
     f.l.open_host_settings(id, &f.hosts.list[0]);
     f.settle();
-    let row_box = |f: &Frames, row: &str| {
-        f.access.as_ref().expect("AccessKit is on").nodes.iter()
-            .find(|(_, n)| n.role() == Role::CheckBox && n.label() == Some("For this PC") && n.description() == Some(row))
-            .map(|(_, n)| (n.toggled(), n.bounds().expect("laid out")))
+    let row_reset = |f: &Frames, row: &str| {
+        let prefix = format!("Reset {row} to its default,");
+        f.access
+            .as_ref()
+            .expect("AccessKit is on")
+            .nodes
+            .iter()
+            .find(|(_, n)| {
+                n.role() == Role::Button && n.label().is_some_and(|l| l.starts_with(&prefix))
+            })
+            .map(|(_, n)| n.bounds().expect("laid out"))
     };
-    assert!(row_box(&f, "4:4:4 full color").is_none() && shows(&f, "2 settings are set here."), "{:?}", f.drawn);
+    assert!(
+        row_reset(&f, "4:4:4 full color").is_none() && shows(&f, "2 settings are set here."),
+        "{:?}",
+        f.drawn
+    );
     let click = |f: &mut Frames, bounds: egui::accesskit::Rect| {
-        f.click_at(Pos2::new(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32), egui::PointerButton::Primary);
+        f.click_at(
+            Pos2::new(
+                ((bounds.x0 + bounds.x1) / 2.0) as f32,
+                ((bounds.y0 + bounds.y1) / 2.0) as f32,
+            ),
+            egui::PointerButton::Primary,
+        );
     };
-    let (_, codec) = row_box(&f, "Video codec").expect("the codec's box");
+    let codec = row_reset(&f, "Video codec").expect("the codec's Reset button");
     click(&mut f, codec);
-    let (toggled, bounds) = row_box(&f, "4:4:4 full color").expect("the row is back");
-    assert_eq!(toggled, Some(Toggled::True), "with the PC's own value");
+    let bounds = row_reset(&f, "4:4:4 full color").expect("the row is back with its PC override");
     click(&mut f, bounds);
     assert!(f.l.edit_overrides.is_empty(), "{:?}", f.l.edit_overrides);
 }
@@ -218,8 +452,23 @@ fn a_pcs_own_value_on_a_hidden_row_comes_back_with_its_row() {
 /// entry, never to a Reset or control of another row, with changed rows above and below.
 #[test]
 fn left_never_lands_on_another_rows_reset() {
-    let focused = |f: &Frames| f.ctx.memory(|m| m.focused()).and_then(|id| f.ctx.read_response(id)).map(|r| r.rect);
-    let changed = [Settings { fps: 120, ..Settings::default() }, Settings { fps: 60, bitrate_kbps: 40_000, ..Settings::default() }];
+    let focused = |f: &Frames| {
+        f.ctx
+            .memory(|m| m.focused())
+            .and_then(|id| f.ctx.read_response(id))
+            .map(|r| r.rect)
+    };
+    let changed = [
+        Settings {
+            fps: 120,
+            ..Settings::default()
+        },
+        Settings {
+            fps: 60,
+            bitrate_kbps: 40_000,
+            ..Settings::default()
+        },
+    ];
     for width in [1280.0, 900.0] {
         for (case, settings) in changed.iter().enumerate() {
             for step in 0..8 {
@@ -232,24 +481,45 @@ fn left_never_lands_on_another_rows_reset() {
                     f.press(Key::ArrowDown);
                 }
                 let from = focused(&f).expect("a row's control has focus");
-                let entry = f.placed.iter().filter(|(t, ..)| t == "Video").map(|p| p.1)
-                    .min_by(|a, b| a.height().total_cmp(&b.height())).expect("the entry");
+                let entry = f
+                    .placed
+                    .iter()
+                    .filter(|(t, ..)| t == "Video")
+                    .map(|p| p.1)
+                    .min_by(|a, b| a.height().total_cmp(&b.height()))
+                    .expect("the entry");
                 if from.contains(entry.center()) {
                     continue;
                 }
                 f.press(Key::ArrowLeft);
                 let to = focused(&f).expect("Left keeps a focus");
                 let same_row = to.top() < from.bottom() && from.top() < to.bottom();
-                assert!(to.contains(entry.center()) || same_row, "{width} case {case} step {step}: Left from {from:?} lands on {to:?}, not the entry {entry:?} or its row");
+                assert!(
+                    to.contains(entry.center()) || same_row,
+                    "{width} case {case} step {step}: Left from {from:?} lands on {to:?}, not the entry {entry:?} or its row"
+                );
             }
         }
     }
     // A changed row's own Reset is still left of its control.
-    let mut f = settings_with(Settings { width: 1280, height: 720, ..Settings::default() });
+    let mut f = settings_with(Settings {
+        width: 1280,
+        height: 720,
+        ..Settings::default()
+    });
     let from = focused(&f).expect("Resolution has focus");
     f.press(Key::ArrowLeft);
-    let reset = f.placed.iter().find(|(t, ..)| t == "Reset").expect("Resolution's Reset").1;
-    assert!(focused(&f).is_some_and(|r| r.contains(reset.center())), "Left from {from:?} reaches the row's Reset {reset:?}, not {:?}", focused(&f));
+    let reset = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == "Reset")
+        .expect("Resolution's Reset")
+        .1;
+    assert!(
+        focused(&f).is_some_and(|r| r.contains(reset.center())),
+        "Left from {from:?} reaches the row's Reset {reset:?}, not {:?}",
+        focused(&f)
+    );
 }
 
 /// Escape (B) in the search field leaves it for the first row found, so the D-pad carries on.
@@ -260,29 +530,63 @@ fn escape_in_the_search_moves_focus_to_the_rows() {
     f.frame(vec![egui::Event::Text("hdr".into())]);
     f.settle();
     f.press(Key::Escape);
-    let focused = |f: &Frames| f.ctx.memory(|m| m.focused()).and_then(|id| f.ctx.read_response(id)).map(|r| r.rect);
-    let results = f.placed.iter().find(|(t, ..)| t == "Results for “hdr”").expect("the results").1;
-    assert_eq!(f.l.settings_view.query, "hdr", "the first Escape keeps the search");
-    assert!(focused(&f).is_some_and(|r| r.left() > results.left() && r.top() > results.bottom()), "a row found has focus: {:?}", focused(&f));
+    let focused = |f: &Frames| {
+        f.ctx
+            .memory(|m| m.focused())
+            .and_then(|id| f.ctx.read_response(id))
+            .map(|r| r.rect)
+    };
+    let results = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == "Results for “hdr”")
+        .expect("the results")
+        .1;
+    assert_eq!(
+        f.l.settings_view.query, "hdr",
+        "the first Escape keeps the search"
+    );
+    assert!(
+        focused(&f).is_some_and(|r| r.left() > results.left() && r.top() > results.bottom()),
+        "a row found has focus: {:?}",
+        focused(&f)
+    );
     // With nothing found, the open section's entry takes it.
     f.press_with(Key::F, egui::Modifiers::COMMAND);
     f.frame(vec![egui::Event::Text("zzzz".into())]);
     f.settle();
     f.press(Key::Escape);
-    let entry = f.placed.iter().filter(|(t, ..)| t == "Video").map(|p| p.1).min_by(|a, b| a.height().total_cmp(&b.height())).expect("the entry");
-    assert!(focused(&f).is_some_and(|r| r.contains(entry.center())), "the entry has focus: {:?}", focused(&f));
+    let entry = f
+        .placed
+        .iter()
+        .filter(|(t, ..)| t == "Video")
+        .map(|p| p.1)
+        .min_by(|a, b| a.height().total_cmp(&b.height()))
+        .expect("the entry");
+    assert!(
+        focused(&f).is_some_and(|r| r.contains(entry.center())),
+        "the entry has focus: {:?}",
+        focused(&f)
+    );
 }
 
 /// Ctrl+F is the page's: with a dialog open it leaves the focus where it is.
 #[test]
 fn ctrl_f_leaves_an_open_dialog_alone() {
     let mut f = settings_with(Settings::default());
-    f.l.ask(Dialog::Message { title: "Network test failed".into(), body: "The PC did not answer.".into() });
+    f.l.ask(Dialog::Message {
+        title: "Network test failed".into(),
+        body: "The PC did not answer.".into(),
+    });
     f.settle();
     let before = f.ctx.memory(|m| m.focused());
     assert!(before.is_some(), "the dialog's button has focus");
     f.press_with(Key::F, egui::Modifiers::COMMAND);
-    assert_eq!(f.ctx.memory(|m| m.focused()), before, "the dialog keeps the focus");
+    assert_eq!(
+        f.ctx.memory(|m| m.focused()),
+        before,
+        "the dialog keeps the focus"
+    );
 }
 
 /// A PC's own value without a row on the page (e.g. from a newer build) still counts, and Clear all clears it.
@@ -290,14 +594,27 @@ fn ctrl_f_leaves_an_open_dialog_alone() {
 fn a_pcs_value_without_a_row_counts_and_clears() {
     let mut f = Frames::new(record("PC", true, false), Reach::Online);
     f.size = vec2(1280.0, 4000.0);
-    f.hosts.list[0].record.settings = Some(serde_json::from_str(r#"{"future_setting":true}"#).unwrap());
+    f.hosts.list[0].record.settings =
+        Some(serde_json::from_str(r#"{"future_setting":true}"#).unwrap());
     let id = f.hosts.list[0].id;
     f.l.open_host_settings(id, &f.hosts.list[0]);
     f.settle();
-    assert!(shows(&f, "1 setting is set here.") && shows(&f, "1 of them has no row on this page; Clear all clears it too."), "{:?}", f.drawn);
-    click_text(&mut f, "Clear all for this PC");
+    assert!(
+        shows(&f, "1 setting is set here.")
+            && shows(
+                &f,
+                "1 of them has no row on this page; Clear all clears it too."
+            ),
+        "{:?}",
+        f.drawn
+    );
+    click_text(&mut f, "Reset overrides");
     click_text(&mut f, "Clear all");
-    assert!(f.l.edit_overrides.is_empty() && shows(&f, "Nothing is set here yet."), "{:?}", f.drawn);
+    assert!(
+        f.l.edit_overrides.is_empty() && shows(&f, "Using main settings"),
+        "{:?}",
+        f.drawn
+    );
 }
 
 /// Bitrate on mobile data is the profiles' cap, Android's list: on the main settings once this
@@ -305,22 +622,56 @@ fn a_pcs_value_without_a_row_counts_and_clears() {
 #[test]
 fn bitrate_on_mobile_data_is_the_profiles_cap() {
     let arrays = include_str!("../../../../../app/src/main/res/values/arrays.xml");
-    let values = arrays.split("<string-array name=\"mobile_bitrate_values\"").nth(1).and_then(|a| a.split("</string-array>").next()).expect("Android's list");
-    let android: Vec<u32> = values.split("<item>").skip(1).filter_map(|i| i.split("</item>").next()?.trim().parse().ok()).collect();
+    let values = arrays
+        .split("<string-array name=\"mobile_bitrate_values\"")
+        .nth(1)
+        .and_then(|a| a.split("</string-array>").next())
+        .expect("Android's list");
+    let android: Vec<u32> = values
+        .split("<item>")
+        .skip(1)
+        .filter_map(|i| i.split("</item>").next()?.trim().parse().ok())
+        .collect();
     assert_eq!(android, MOBILE_BITRATES_KBPS, "the same choices as Android");
     let mut f = settings_with(Settings::default());
-    assert!(!shows(&f, "Mobile data bitrate cap"), "not on mobile data, no cap: {:?}", f.drawn);
+    assert!(
+        !shows(&f, "Mobile data bitrate cap"),
+        "not on mobile data, no cap: {:?}",
+        f.drawn
+    );
     f.l.profiles.mobile_limit_kbps = 5_000;
     f.settle();
-    assert!(!shows(&f, "Mobile data bitrate cap"), "folded behind More Video settings: {:?}", f.drawn);
-    open_folds(&mut f);
-    assert_eq!(row_words(&f, "Mobile data bitrate cap"), ["5 Mbps"], "a folded row with its value");
-    assert!(f.l.settings_view.drawn.contains(&("mobile_bitrate", true)));
+    assert!(
+        shows(&f, "Mobile data bitrate cap"),
+        "a configured mobile bitrate cap surfaces outside the closed fold: {:?}",
+        f.drawn
+    );
+    assert_eq!(
+        row_words(&f, "Mobile data bitrate cap"),
+        ["5 Mbps"],
+        "surfaced customized row shows its value"
+    );
+    assert!(f.l.settings_view.drawn.contains(&("mobile_bitrate", false)));
     click_value(&mut f, "Mobile data bitrate cap", "5 Mbps");
     let commands = click_last(&mut f, "10 Mbps");
     assert_eq!(f.l.profiles.mobile_limit_kbps, 10_000);
-    assert!(commands.iter().any(|c| matches!(c, Command::SaveProfiles)), "{} commands", commands.len());
+    assert!(
+        commands.iter().any(|c| matches!(c, Command::SaveProfiles)),
+        "{} commands",
+        commands.len()
+    );
     assert_eq!(f.l.settings, Settings::default(), "a cap, not a setting");
+    // Resetting the cap back to Off while on metered data folds it behind More Video settings.
+    f.l.profiles.mobile_limit_kbps = 0;
+    f.l.network.metered = true;
+    f.settle();
+    assert!(
+        !shows(&f, "Mobile data bitrate cap"),
+        "default Off stays folded behind More Video settings: {:?}",
+        f.drawn
+    );
+    open_folds(&mut f);
+    assert!(f.l.settings_view.drawn.contains(&("mobile_bitrate", true)));
     let id = f.hosts.list[0].id;
     f.l.open_host_settings(id, &f.hosts.list[0]);
     f.settle();
@@ -334,58 +685,161 @@ fn the_controller_rows_open_their_page_and_controllers_is_one_choice() {
     let mut f = settings_with(Settings::default());
     f.l.settings_view.section = "Mouse & keyboard";
     f.settle();
-    assert!(!shows(&f, "Controller Studio") && !shows(&f, "Open") && shows(&f, "Mouse mode"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "Controller Studio") && !shows(&f, "Open") && shows(&f, "Mouse mode"),
+        "{:?}",
+        f.drawn
+    );
     f.l.settings_view.section = "Controller";
     f.settle();
-    assert!(shows(&f, "Controller Studio") && shows(&f, "Stick dead zone") && shows(&f, "Trigger dead zone") && shows(&f, "Vibration"), "its main rows: {:?}", f.drawn);
+    assert!(
+        shows(&f, "Controller Studio")
+            && shows(&f, "Stick dead zone")
+            && shows(&f, "Trigger dead zone")
+            && shows(&f, "Vibration"),
+        "its main rows: {:?}",
+        f.drawn
+    );
     for (button, test) in [("Button remapping", false), ("Test", true)] {
         f.l.controller_test = !test;
         // The button, right of the row's label.
-        let at = f.placed.iter().filter(|(t, ..)| t == button).map(|p| p.1).max_by(|a, b| a.left().total_cmp(&b.left())).expect("the button");
+        let at = f
+            .placed
+            .iter()
+            .filter(|(t, ..)| t == button)
+            .map(|p| p.1)
+            .max_by(|a, b| a.left().total_cmp(&b.left()))
+            .expect("the button");
         let commands = f.click_at(at.center(), egui::PointerButton::Primary);
-        assert!(commands.iter().any(|c| matches!(c, Command::ControllerSettings)), "{button}: {} commands", commands.len());
+        assert!(
+            commands
+                .iter()
+                .any(|c| matches!(c, Command::ControllerSettings)),
+            "{button}: {} commands",
+            commands.len()
+        );
         assert_eq!(f.l.controller_test, test, "{button}");
         f.l.go(Screen::Settings);
         f.settle();
     }
     open_folds(&mut f);
-    assert!(shows(&f, "Nintendo button layout") && shows(&f, "Stick dead zone"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Nintendo button layout") && shows(&f, "Stick dead zone"),
+        "{:?}",
+        f.drawn
+    );
     click_value(&mut f, "Controllers", "Separate players");
     click_last(&mut f, "Single player");
-    assert_eq!((f.l.settings.controllers, f.l.settings.multi_controller), (true, false));
+    assert_eq!(
+        (f.l.settings.controllers, f.l.settings.multi_controller),
+        (true, false)
+    );
     click_value(&mut f, "Controllers", "Single player");
     click_last(&mut f, "Off");
     assert!(!f.l.settings.controllers, "Off sends none");
-    assert!(!shows(&f, "Nintendo button layout") && !shows(&f, "Stick dead zone") && shows(&f, "Controllers"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "Nintendo button layout")
+            && !shows(&f, "Stick dead zone")
+            && shows(&f, "Controllers"),
+        "{:?}",
+        f.drawn
+    );
 }
 
 /// The controller editor shows today's controller settings under their own keys with their own
 /// defaults: gathering them in one section changes nothing the PC receives.
 #[test]
 fn the_controller_editor_keeps_every_key_and_default() {
-    let at = SETTINGS_SECTIONS.iter().position(|s| *s == "Controller").expect("the section");
+    let at = SETTINGS_SECTIONS
+        .iter()
+        .position(|s| *s == "Controller")
+        .expect("the section");
     let keys: Vec<&str> = SECTION_KEYS[at]
         .iter()
         .flat_map(|row| row.iter().copied())
         .filter(|k| !crate::ui::settings::ios::is_ios_only(k))
         .collect();
-    assert_eq!(keys, ["controllers", "multi_controller", "deadzone", "trigger_deadzone", "disable_rumble", "rumble_feel",
-        "emulated_controller", "stick_outer_deadzone", "controller_motion", "swap_face_buttons", "gamepad_quit_combo", "controller_mouse", "analog_scrolling", "mouse_fixed_step",
-        "mouse_emulation_sensitivity", "gamepad_touchpad_as_mouse", "background_controllers", "disable_ui_gamepad", "gamepad_menu_combo", "control_center_scale", "guide_hold_ms", "back_opens_menu", "back_as_guide",
-        "stream_menu_buttons", "controller_audio", "usb_forwarding"]);
+    assert_eq!(
+        keys,
+        [
+            "controllers",
+            "multi_controller",
+            "deadzone",
+            "trigger_deadzone",
+            "disable_rumble",
+            "rumble_feel",
+            "emulated_controller",
+            "stick_outer_deadzone",
+            "controller_motion",
+            "swap_face_buttons",
+            "gamepad_quit_combo",
+            "controller_mouse",
+            "analog_scrolling",
+            "mouse_fixed_step",
+            "mouse_emulation_sensitivity",
+            "gamepad_radial_wheel",
+            "gamepad_touchpad_as_mouse",
+            "background_controllers",
+            "disable_ui_gamepad",
+            "gamepad_menu_combo",
+            "control_center_scale",
+            "guide_hold_ms",
+            "back_opens_menu",
+            "back_as_guide",
+            "stream_menu_buttons",
+            "controller_audio",
+            "usb_forwarding"
+        ]
+    );
     let d = Settings::default();
     assert!(d.controllers && d.multi_controller && d.controller_motion && d.controller_mouse);
     assert_eq!(d.emulated_controller, "auto");
-    assert_eq!((d.deadzone, d.stick_outer_deadzone, d.trigger_deadzone, d.mouse_emulation_sensitivity, d.control_center_scale, d.guide_hold_ms), (0, 0, 0, 100, 0, 1000));
-    assert!(!d.disable_rumble && !d.swap_face_buttons && !d.mouse_fixed_step && !d.gamepad_touchpad_as_mouse);
-    assert!(!d.background_controllers && !d.disable_ui_gamepad && !d.back_opens_menu && !d.back_as_guide && !d.controller_audio && !d.usb_forwarding);
+    assert_eq!(
+        (
+            d.deadzone,
+            d.stick_outer_deadzone,
+            d.trigger_deadzone,
+            d.mouse_emulation_sensitivity,
+            d.control_center_scale,
+            d.guide_hold_ms
+        ),
+        (0, 0, 0, 100, 0, 1000)
+    );
+    assert!(
+        !d.disable_rumble
+            && !d.swap_face_buttons
+            && !d.mouse_fixed_step
+            && !d.gamepad_radial_wheel
+            && !d.gamepad_touchpad_as_mouse
+    );
+    assert!(
+        !d.background_controllers
+            && !d.disable_ui_gamepad
+            && !d.back_opens_menu
+            && !d.back_as_guide
+            && !d.controller_audio
+            && !d.usb_forwarding
+    );
     assert_eq!(d.rumble_feel, nightjar_policy::rumble::RumbleFeel::Standard);
-    assert_eq!(d.gamepad_quit_combo, crate::config::GamepadQuitCombo::StartSelectLbRb);
-    assert_eq!(d.gamepad_menu_combo, crate::config::GamepadMenuCombo::StartSelect, "Start+Select by default, as before the setting");
+    assert_eq!(
+        d.gamepad_quit_combo,
+        crate::config::GamepadQuitCombo::StartSelectLbRb
+    );
+    assert_eq!(
+        d.gamepad_menu_combo,
+        crate::config::GamepadMenuCombo::StartSelect,
+        "Start+Select by default, as before the setting"
+    );
     assert_eq!(d.analog_scrolling, crate::config::AnalogScrolling::Right);
     assert!(d.stream_menu_buttons.is_empty());
     // Controller is its own top-level section with its main rows above the fold; Mouse & keyboard has no controller_editor jump row.
-    assert!(main_row("mouse_mode") && main_row("deadzone") && main_row("trigger_deadzone") && main_row("controllers") && !main_row("swap_face_buttons"));
+    assert!(
+        main_row("mouse_mode")
+            && main_row("deadzone")
+            && main_row("trigger_deadzone")
+            && main_row("controllers")
+            && !main_row("swap_face_buttons")
+    );
 }
 
 #[test]
@@ -409,6 +863,11 @@ fn ios_settings_hides_desktop_rows_and_shows_mobile_rows() {
     f.settle();
     open_folds(&mut f);
     assert!(!shows(&f, "Minimize to system tray"), "{:?}", f.drawn);
+
+    f.l.settings_view.section = "Video";
+    f.settle();
+    open_folds(&mut f);
+    assert!(!shows(&f, "Native decoders"), "{:?}", f.drawn);
 }
 
 /// When Nightjar opens is one choice for Home and the start screen; A chosen game is listed once a
@@ -420,15 +879,36 @@ fn when_nightjar_opens_is_one_choice() {
     f.settle();
     assert_eq!(row_words(&f, "Startup screen"), ["Home"]);
     click_value(&mut f, "Startup screen", "Home");
-    assert!(shows(&f, "Show my PCs") && shows(&f, "Continue my last game") && !shows(&f, "A chosen game"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Show my PCs")
+            && shows(&f, "Continue my last game")
+            && !shows(&f, "A chosen game"),
+        "{:?}",
+        f.drawn
+    );
     click_last(&mut f, "Show my PCs");
-    assert_eq!((f.l.settings.open_on_start, f.l.settings.console_home), (crate::config::OpenOnStart::Pcs, false));
-    f.l.open_game = Some(crate::config::OpenGame { host: "uid".into(), install_id: "a".into(), app_id: 7, title: "Racing Game".into() });
+    assert_eq!(
+        (f.l.settings.open_on_start, f.l.settings.console_home),
+        (crate::config::OpenOnStart::Pcs, false)
+    );
+    f.l.open_game = Some(crate::config::OpenGame {
+        host: "uid".into(),
+        install_id: "a".into(),
+        app_id: 7,
+        title: "Racing Game".into(),
+    });
     f.settle();
     click_value(&mut f, "Startup screen", "Show my PCs");
     click_last(&mut f, "Racing Game");
-    assert_eq!(f.l.settings.open_on_start, crate::config::OpenOnStart::Chosen);
-    assert!(row_words(&f, "Startup screen").contains(&"Racing Game"), "{:?}", f.drawn);
+    assert_eq!(
+        f.l.settings.open_on_start,
+        crate::config::OpenOnStart::Chosen
+    );
+    assert!(
+        row_words(&f, "Startup screen").contains(&"Racing Game"),
+        "{:?}",
+        f.drawn
+    );
 }
 
 /// The Controller buttons page: one switch for the test, in the rows' style, and no sentence
@@ -441,15 +921,41 @@ fn the_controller_buttons_page_has_one_test_switch_and_no_repeated_hints() {
     f.ctx.enable_accesskit();
     f.l.go(Screen::Controllers);
     f.l.controller_key = "pad".into();
-    f.l.controller_mapping = crate::gamepad_types::Mapping { name: "Pad".into(), ..Default::default() };
+    f.l.controller_mapping = crate::gamepad_types::Mapping {
+        name: "Pad".into(),
+        ..Default::default()
+    };
     f.settle();
-    assert!(shows(&f, "Button remapping") && shows(&f, "Controller test"), "{:?}", f.drawn);
-    assert!(!f.drawn.iter().any(|t| t.starts_with("Choose the physical axis") || t.starts_with("Default follows the Nintendo") || t.starts_with("Test input")), "{:?}", f.drawn);
-    let switch = f.access.as_ref().expect("AccessKit is on").nodes.iter()
+    assert!(
+        shows(&f, "Button remapping") && shows(&f, "Controller test"),
+        "{:?}",
+        f.drawn
+    );
+    assert!(
+        !f.drawn
+            .iter()
+            .any(|t| t.starts_with("Choose the physical axis")
+                || t.starts_with("Default follows the Nintendo")
+                || t.starts_with("Test input")),
+        "{:?}",
+        f.drawn
+    );
+    let switch = f
+        .access
+        .as_ref()
+        .expect("AccessKit is on")
+        .nodes
+        .iter()
         .find(|(_, n)| n.role() != Role::Label && n.label() == Some("Controller test"))
         .and_then(|(_, n)| n.bounds())
         .expect("the test's switch");
-    f.click_at(Pos2::new(((switch.x0 + switch.x1) / 2.0) as f32, ((switch.y0 + switch.y1) / 2.0) as f32), egui::PointerButton::Primary);
+    f.click_at(
+        Pos2::new(
+            ((switch.x0 + switch.x1) / 2.0) as f32,
+            ((switch.y0 + switch.y1) / 2.0) as f32,
+        ),
+        egui::PointerButton::Primary,
+    );
     assert!(f.l.controller_test);
 }
 
@@ -457,23 +963,62 @@ fn the_controller_buttons_page_has_one_test_switch_and_no_repeated_hints() {
 /// the page does not show the row.
 #[test]
 fn never_survives_every_recommended_choice_but_save_data() {
-    let display = Display { width: 2560, height: 1440, refresh_hz: 120.0, refresh_reported: true };
+    let display = Display {
+        width: 2560,
+        height: 1440,
+        refresh_hz: 120.0,
+        refresh_reported: true,
+    };
     let caps = simple_caps(&display, false, true);
     let recommended = simple::recommended(&caps);
-    let mut s = Settings { lower_bitrate: LowerBitrate::Keep, ..Settings::default() };
+    let mut s = Settings {
+        lower_bitrate: LowerBitrate::Keep,
+        ..Settings::default()
+    };
     for choices in [
-        simple::Choices { smoothness: simple::Smoothness::Smoothest, ..recommended },
-        simple::Choices { hdr: simple::Hdr::Off, ..recommended },
-        simple::Choices { picture: simple::Picture::Auto, ..recommended },
-        simple::Choices { picture: simple::Picture::Best, ..recommended },
-    ].into_iter().enumerate() {
+        simple::Choices {
+            smoothness: simple::Smoothness::Smoothest,
+            ..recommended
+        },
+        simple::Choices {
+            hdr: simple::Hdr::Off,
+            ..recommended
+        },
+        simple::Choices {
+            picture: simple::Picture::Auto,
+            ..recommended
+        },
+        simple::Choices {
+            picture: simple::Picture::Best,
+            ..recommended
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
         simple_apply(&mut s, &display, &caps, choices.1);
         assert_eq!(s.lower_bitrate, LowerBitrate::Keep, "choice {}", choices.0);
     }
-    simple_apply(&mut s, &display, &caps, simple::Choices { picture: simple::Picture::SaveData, ..recommended });
+    simple_apply(
+        &mut s,
+        &display,
+        &caps,
+        simple::Choices {
+            picture: simple::Picture::SaveData,
+            ..recommended
+        },
+    );
     assert_eq!(s.lower_bitrate, LowerBitrate::WhenFramesLost);
     // Leaving Save data takes back the lowering it turned on.
-    simple_apply(&mut s, &display, &caps, simple::Choices { picture: simple::Picture::Auto, ..recommended });
+    simple_apply(
+        &mut s,
+        &display,
+        &caps,
+        simple::Choices {
+            picture: simple::Picture::Auto,
+            ..recommended
+        },
+    );
     assert_eq!(s.lower_bitrate, LowerBitrate::Off);
 }
 
@@ -481,17 +1026,35 @@ fn never_survives_every_recommended_choice_but_save_data() {
 /// reads as its own choice over a main Never.
 #[test]
 fn an_old_switch_override_over_never_reads_as_its_own_choice() {
-    let never = Settings { lower_bitrate: LowerBitrate::Keep, ..Settings::default() };
-    for (json, choice) in [(r#"{"adaptive_bitrate":true}"#, LowerBitrate::WhenFramesLost), (r#"{"adaptive_bitrate":false,"client_hint_bitrate":false}"#, LowerBitrate::Off),
-        (r#"{"client_hint_bitrate":true}"#, LowerBitrate::WhenFramesLost)] {
+    let never = Settings {
+        lower_bitrate: LowerBitrate::Keep,
+        ..Settings::default()
+    };
+    for (json, choice) in [
+        (r#"{"adaptive_bitrate":true}"#, LowerBitrate::WhenFramesLost),
+        (
+            r#"{"adaptive_bitrate":false,"client_hint_bitrate":false}"#,
+            LowerBitrate::Off,
+        ),
+        (
+            r#"{"client_hint_bitrate":true}"#,
+            LowerBitrate::WhenFramesLost,
+        ),
+    ] {
         let layer: Overrides = serde_json::from_str(json).unwrap();
         assert_eq!(layer.apply(&never).lower_bitrate, choice, "{json}");
     }
     // A layer without the row leaves the main Never; one saved with Never keeps it.
     let other: Overrides = serde_json::from_str(r#"{"fps":60}"#).unwrap();
     assert_eq!(other.apply(&never).lower_bitrate, LowerBitrate::Keep);
-    let kept: Overrides = serde_json::from_str(r#"{"adaptive_bitrate":false,"client_hint_bitrate":false,"keep_bitrate":true}"#).unwrap();
-    assert_eq!(kept.apply(&Settings::default()).lower_bitrate, LowerBitrate::Keep);
+    let kept: Overrides = serde_json::from_str(
+        r#"{"adaptive_bitrate":false,"client_hint_bitrate":false,"keep_bitrate":true}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        kept.apply(&Settings::default()).lower_bitrate,
+        LowerBitrate::Keep
+    );
 }
 
 /// Lower bitrate's list open on the Video section, at 1920x1080:
@@ -499,7 +1062,9 @@ fn an_old_switch_override_over_never_reads_as_its_own_choice() {
 #[test]
 #[ignore = "writes PNGs; set NIGHTJAR_SHOTS"]
 fn lower_bitrate_open_screenshot() {
-    let Some(dir) = std::env::var_os("NIGHTJAR_SHOTS").map(std::path::PathBuf::from) else { return };
+    let Some(dir) = std::env::var_os("NIGHTJAR_SHOTS").map(std::path::PathBuf::from) else {
+        return;
+    };
     std::fs::create_dir_all(&dir).expect("the folder for the screenshots");
     let mut f = home_with_games(1);
     f.size = vec2(1920.0, 1080.0);
@@ -511,11 +1076,25 @@ fn lower_bitrate_open_screenshot() {
     f.l.settings_view.more = [true; crate::ui::settings::SECTION_COUNT];
     f.l.settings_view.to_top = true;
     f.settle();
-    let at = f.placed.iter().find(|(t, ..)| t == "PC default").expect("the row's value").1.center();
+    let at = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == "PC default")
+        .expect("the row's value")
+        .1
+        .center();
     f.click_at(at, egui::PointerButton::Primary);
     f.settle();
-    assert!(f.placed.iter().any(|(t, ..)| t == "Off (fixed bitrate)"), "the list is open");
-    assert!(!f.placed.iter().any(|(t, ..)| t == "When the network is busy"), "no longer a choice");
+    assert!(
+        f.placed.iter().any(|(t, ..)| t == "Off (fixed bitrate)"),
+        "the list is open"
+    );
+    assert!(
+        !f.placed
+            .iter()
+            .any(|(t, ..)| t == "When the network is busy"),
+        "no longer a choice"
+    );
     f.shoot(&dir, "settings-lower-bitrate-open-1920x1080");
 }
 
@@ -531,11 +1110,22 @@ fn the_control_center_combo_gives_way_to_the_exit_shortcut() {
     });
     open_folds(&mut f);
     in_section(&mut f, "Controller");
-    assert_eq!(f.l.settings.gamepad_menu_combo, GamepadMenuCombo::StartSelectLbRb, "no clash, kept");
+    assert_eq!(
+        f.l.settings.gamepad_menu_combo,
+        GamepadMenuCombo::StartSelectLbRb,
+        "no clash, kept"
+    );
     f.l.settings.gamepad_quit_combo = GamepadQuitCombo::default();
     f.settle();
-    assert_eq!(f.l.settings.gamepad_menu_combo, GamepadMenuCombo::StartSelect);
-    assert_eq!(f.l.settings.gamepad_quit_combo, GamepadQuitCombo::StartSelectLbRb, "the exit shortcut keeps its reset");
+    assert_eq!(
+        f.l.settings.gamepad_menu_combo,
+        GamepadMenuCombo::StartSelect
+    );
+    assert_eq!(
+        f.l.settings.gamepad_quit_combo,
+        GamepadQuitCombo::StartSelectLbRb,
+        "the exit shortcut keeps its reset"
+    );
 }
 
 #[test]
@@ -546,7 +1136,7 @@ fn desktop_menu_and_quit_combo_pickers_exclude_each_other() {
         gamepad_menu_combo: GamepadMenuCombo::SelectLbRbY,
         ..Settings::default()
     });
-    f.size = vec2(1920.0, 1600.0);
+    f.size = vec2(1920.0, 3200.0);
     open_folds(&mut f);
     in_section(&mut f, "Controller");
     let style = crate::glyphs::Style::Xbox;
@@ -556,34 +1146,77 @@ fn desktop_menu_and_quit_combo_pickers_exclude_each_other() {
     let other_label = style.quit_combo(GamepadQuitCombo::StartLbRbA);
 
     // Open the Control Center combo picker: the active quit combo (Start+Select+LB+RB) is omitted.
-    let menu_at = f.placed.iter().find(|(t, ..)| t == &menu_label).expect("menu combo picker").1.center();
+    let menu_at = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == &menu_label)
+        .expect("menu combo picker")
+        .1
+        .center();
     f.click_at(menu_at, egui::PointerButton::Primary);
     f.settle();
-    assert!(f.placed.iter().any(|(t, ..)| t == "Unset"), "menu picker is open");
-    assert!(f.placed.iter().any(|(t, ..)| t == &start_select), "default Start+Select offered");
-    assert!(f.placed.iter().any(|(t, ..)| t == &other_label), "non-conflicting combo offered");
+    assert!(
+        f.placed.iter().any(|(t, ..)| t == "Unset"),
+        "menu picker is open"
+    );
+    assert!(
+        f.placed.iter().any(|(t, ..)| t == &start_select),
+        "default Start+Select offered"
+    );
+    assert!(
+        f.placed.iter().any(|(t, ..)| t == &other_label),
+        "non-conflicting combo offered"
+    );
     // The quit combo's label appears once on its own row, not as a second choice in the open menu dropdown.
-    assert_eq!(f.placed.iter().filter(|(t, ..)| t == &quit_label).count(), 1, "active quit combo omitted from menu picker");
+    assert_eq!(
+        f.placed.iter().filter(|(t, ..)| t == &quit_label).count(),
+        1,
+        "active quit combo omitted from menu picker"
+    );
 
     // Close menu dropdown by pressing Escape, then open the quit combo picker: LB+RB+A+B is omitted.
     f.press(egui::Key::Escape);
     f.settle();
-    let quit_at = f.placed.iter().find(|(t, ..)| t == &quit_label).expect("quit combo picker").1.center();
+    let quit_at = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == &quit_label)
+        .expect("quit combo picker")
+        .1
+        .center();
     f.click_at(quit_at, egui::PointerButton::Primary);
     f.settle();
-    assert!(f.placed.iter().any(|(t, ..)| t == &other_label), "non-conflicting quit combo offered");
+    assert!(
+        f.placed.iter().any(|(t, ..)| t == &other_label),
+        "non-conflicting quit combo offered"
+    );
     // The menu combo's label appears once on its own row, not as a second choice in the open quit dropdown.
-    assert_eq!(f.placed.iter().filter(|(t, ..)| t == &menu_label).count(), 1, "active menu combo omitted from quit picker");
+    assert_eq!(
+        f.placed.iter().filter(|(t, ..)| t == &menu_label).count(),
+        1,
+        "active menu combo omitted from quit picker"
+    );
 }
 
 #[test]
 fn emulated_controller_extended_models_gate_on_gamepad_override_and_round_trip() {
     let base_xml = "<root status_code=\"200\"><uniqueid>uid</uniqueid><state>SUNSHINE_SERVER_FREE</state><PairStatus>1</PairStatus><RustHostVersion>3.0.0</RustHostVersion></root>";
-    let cap_xml = base_xml.replace("</root>", "<GamepadOverrideVersion>1</GamepadOverrideVersion></root>");
+    let cap_xml = base_xml.replace(
+        "</root>",
+        "<GamepadOverrideVersion>1</GamepadOverrideVersion></root>",
+    );
     let without_cap = nightjar_policy::http::ServerInfo::parse(base_xml, 47989).unwrap();
     let with_cap = nightjar_policy::http::ServerInfo::parse(&cap_xml, 47989).unwrap();
-    assert!(!without_cap.capabilities.has(nightjar_policy::http::Feature::GamepadOverride));
-    assert!(with_cap.capabilities.has(nightjar_policy::http::Feature::GamepadOverride));
+    assert!(
+        !without_cap
+            .capabilities
+            .has(nightjar_policy::http::Feature::GamepadOverride)
+    );
+    assert!(
+        with_cap
+            .capabilities
+            .has(nightjar_policy::http::Feature::GamepadOverride)
+    );
 
     // Main settings (host caps absent): extended Rubylight models are offered.
     let mut f = settings_read_with(Settings::default());
@@ -591,7 +1224,11 @@ fn emulated_controller_extended_models_gate_on_gamepad_override_and_round_trip()
     in_section(&mut f, "Controller");
     assert!(shows(&f, "Emulated controller"));
     click_value(&mut f, "Emulated controller", "Automatic");
-    assert!(shows(&f, "Steam Controller") && shows(&f, "Xbox One") && shows(&f, "DualSense (USB/IP)"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Steam Controller") && shows(&f, "Xbox One") && shows(&f, "DualSense (USB/IP)"),
+        "{:?}",
+        f.drawn
+    );
     click_last(&mut f, "Steam Controller");
     assert_eq!(f.l.settings.emulated_controller, "steam");
 
@@ -603,20 +1240,76 @@ fn emulated_controller_extended_models_gate_on_gamepad_override_and_round_trip()
     open_folds(&mut f);
     in_section(&mut f, "Controller");
     click_value(&mut f, "Emulated controller", "Automatic");
-    assert!(shows(&f, "Steam Controller") && !shows(&f, "Xbox One") && !shows(&f, "DualSense (USB/IP)"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Steam Controller") && !shows(&f, "Xbox One") && !shows(&f, "DualSense (USB/IP)"),
+        "{:?}",
+        f.drawn
+    );
     f.press(egui::Key::Escape);
     f.settle();
 
     // Host advertising GamepadOverrideVersion=1: extended models show on per-game settings and override cleanly.
     f.hosts.list[0].info = Some(with_cap);
-    let app = nightjar_policy::http::App { name: "Game 00".into(), uuid: "install-0".into(), ..game(1000) };
+    let app = nightjar_policy::http::App {
+        name: "Game 00".into(),
+        uuid: "install-0".into(),
+        ..game(1000)
+    };
     f.hosts.list[0].apps = Apps::Loaded(Arc::new(vec![app.clone()]));
     f.l.open_app_settings(pc, &f.hosts.list[0], app);
     open_folds(&mut f);
     in_section(&mut f, "Controller");
     click_value(&mut f, "Emulated controller", "Automatic");
-    assert!(shows(&f, "Steam Controller") && shows(&f, "Xbox One") && shows(&f, "DualSense (USB/IP)"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Steam Controller") && shows(&f, "Xbox One") && shows(&f, "DualSense (USB/IP)"),
+        "{:?}",
+        f.drawn
+    );
     click_last(&mut f, "DualSense (USB/IP)");
     assert_eq!(f.l.edit_settings.emulated_controller, "usbip_ds5");
     assert!(f.l.edit_overrides.has(&["emulated_controller"]));
+}
+
+#[test]
+fn layered_quit_and_menu_combo_conflict_captures_override_and_survives_untick() {
+    use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
+    let mut f = settings_read_with(Settings {
+        gamepad_quit_combo: GamepadQuitCombo::LbRbAB,
+        gamepad_menu_combo: GamepadMenuCombo::StartSelectLbRb,
+        ..Settings::default()
+    });
+    let pc = f.hosts.list[0].id;
+    f.l.open_host_settings(pc, &f.hosts.list[0]);
+    open_folds(&mut f);
+    in_section(&mut f, "Controller");
+
+    // Changing the PC's exit shortcut onto the inherited Control Center combo resets the
+    // Control Center combo and records that reset in layered overrides so it persists.
+    f.l.edit_settings.gamepad_quit_combo = GamepadQuitCombo::StartSelectLbRb;
+    f.l.edit_overrides
+        .capture(&f.l.edit_settings, &["gamepad_quit_combo"]);
+    f.settle();
+    assert_eq!(
+        f.l.edit_settings.gamepad_menu_combo,
+        GamepadMenuCombo::StartSelect
+    );
+    assert!(
+        f.l.edit_overrides.has(&["gamepad_menu_combo"]),
+        "reset menu combo must be captured in layered overrides"
+    );
+    assert_eq!(
+        f.l.edit_overrides.apply(&f.l.settings).gamepad_menu_combo,
+        GamepadMenuCombo::StartSelect
+    );
+
+    // Clearing the Control Center override back onto a conflicting inherited value resolves the
+    // conflict after the Control Center row and keeps the non-conflicting default captured.
+    f.l.edit_overrides.clear(&["gamepad_menu_combo"]);
+    f.l.edit_settings.gamepad_menu_combo = f.l.settings.gamepad_menu_combo;
+    f.settle();
+    assert_eq!(
+        f.l.edit_settings.gamepad_menu_combo,
+        GamepadMenuCombo::StartSelect
+    );
+    assert!(f.l.edit_overrides.has(&["gamepad_menu_combo"]));
 }

@@ -78,11 +78,52 @@ impl LayoutWatch {
     }
     /// Record a check of the displays that came back on.
     pub fn observe(&mut self, switched_on: &[String], now: std::time::Instant) -> LayoutAction {
-        let displays: Vec<String> = switched_on
+        self.observe_returns(switched_on, now, false)
+    }
+    /// A recovered virtual display needs its layout immediately. Count the
+    /// monitors that layout would switch off against the same limit as the
+    /// periodic watch, even if they returned too briefly to pass SETTLE.
+    /// As for normal polling, a failed device save counts the attempt here.
+    /// Otherwise call `reapplied` only after a successful layout.
+    pub fn observe_recovery(
+        &mut self,
+        switched_on: &[String],
+        now: std::time::Instant,
+        save_device_failed: bool,
+    ) -> LayoutAction {
+        self.since = None;
+        let displays = self.returning(switched_on);
+        self.classify_returns(displays, now, save_device_failed)
+    }
+    /// Once the display device fails a save, count attempts even if a reapply
+    /// fails too (#263). Otherwise every refusal excuses the next attempt and
+    /// we can cycle the capture output indefinitely. Wait out the secure desktop.
+    pub fn observe_after_device_failure(
+        &mut self,
+        switched_on: &[String],
+        now: std::time::Instant,
+        secure: bool,
+    ) -> LayoutAction {
+        if secure {
+            self.since = None;
+            return LayoutAction::Wait;
+        }
+        self.observe_returns(switched_on, now, true)
+    }
+    fn returning(&self, switched_on: &[String]) -> Vec<String> {
+        switched_on
             .iter()
             .filter(|display| !self.kept.contains(display))
             .cloned()
-            .collect();
+            .collect()
+    }
+    fn observe_returns(
+        &mut self,
+        switched_on: &[String],
+        now: std::time::Instant,
+        count_attempts: bool,
+    ) -> LayoutAction {
+        let displays = self.returning(switched_on);
         if displays.is_empty() {
             self.since = None;
             return LayoutAction::Wait;
@@ -92,9 +133,20 @@ impl LayoutWatch {
             return LayoutAction::Wait;
         }
         self.since = None;
+        self.classify_returns(displays, now, count_attempts)
+    }
+    fn classify_returns(
+        &mut self,
+        displays: Vec<String>,
+        now: std::time::Instant,
+        count_attempts: bool,
+    ) -> LayoutAction {
+        if displays.is_empty() {
+            return LayoutAction::Wait;
+        }
         self.returns
             .retain(|(_, at)| now.duration_since(*at) < Self::RETURN_WINDOW);
-        let excused = self.excused(now);
+        let excused = !count_attempts && self.excused(now);
         let (kept_now, displays): (Vec<String>, Vec<String>) =
             displays.into_iter().partition(|display| {
                 !excused
@@ -102,6 +154,10 @@ impl LayoutWatch {
                         >= Self::RETURNS
             });
         self.kept.extend(kept_now.iter().cloned());
+        if count_attempts {
+            self.returns
+                .extend(displays.iter().map(|d| (d.clone(), now)));
+        }
         LayoutAction::Reapply { displays, kept_now }
     }
     /// The layout was put back for `displays`; a refused attempt, or one after

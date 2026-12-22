@@ -569,7 +569,7 @@ fn queued(mut link: Link, ms: f64, delay: f64) -> Link {
 /// --nocapture`. Only `report`, `changes`, `frames` and `queue_log` are read,
 /// so the file also runs against an older controller.
 #[test]
-#[ignore]
+#[ignore = "long-running field report (5 minutes a run); run with --ignored --nocapture"]
 fn field_report() {
     const RUN: f64 = 300.;
     println!(

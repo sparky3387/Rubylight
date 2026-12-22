@@ -55,7 +55,6 @@
     <string name="connection_test_failed">Vitesse non mesurée : le test a échoué</string>
     <string name="pair_connection_fix">Utilisez le même réseau et lancez l’application de streaming du PC.\nVérifiez son pare-feu, puis réessayez.</string>
     <string name="pair_try_again">Réessayer</string>
-    <string name="discovery_add">Ajouter un PC manuellement</string>
     <string name="discovery_help">Aide à l’association</string>
     <string name="wol_help_title">Configurer Wake-on-LAN</string>
     <string name="wol_help_text">Réveille un PC en veille depuis cet appareil. Le PC doit avoir Wake-on-LAN activé et une connexion réseau filaire, et cet appareil doit s’y être connecté une fois pendant qu’il était allumé.</string>

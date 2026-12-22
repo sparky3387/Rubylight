@@ -2,7 +2,6 @@
 <resources>
     <string name="title_checkbox_mouse_emulation_fixed_step">Schrittweise Controller-Maus</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">Im Controller-Mausmodus X halten, um den Cursor in festen Pixelschritten für kleine UI-Ziele zu bewegen. Y wechselt die Schrittgröße (1–128 px).</string>
-    <string name="stream_mouse_step">Mausschritt: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">Systemtasten senden</string>
     <string name="title_checkbox_back_as_meta">Tastatur-Zurück sendet Windows-Taste</string>
     <string name="summary_checkbox_back_as_meta">Belegt die Zurück-Taste einer physischen Tastatur mit der Windows-Taste statt Esc. Androids Zurück-Geste und Kontrollzentrum-Kürzel funktionieren weiter.</string>

@@ -1,6 +1,6 @@
 # Item 12: Phone Safe Area, Both-Ways Landscape Flip & Manual Display Centering (#152, #190)
 
-Status: design, not implemented (Wave 2 — Rubylight & Nightjar 7.0.0). Rebased **2026-11-25** onto post-refactoring `origin/main` (`955ef39598`, `v6.4.1`), `docs/designs/00-protocol-reservations.md`, and `tools/size_ratchet.json` (18 files).
+Status: implemented (Nightjar 7.0+); historical design spec — see [client/docs/code-map.md](../../client/docs/code-map.md) and [client/docs/settings.md](../../client/docs/settings.md) for current behaviour. Originally drafted 2026-11-25 against `origin/main` (`955ef39598`, `v6.4.1`) and [protocol reservations](00-protocol-reservations.md).
 
 > **Post-6.4.1 Rebase Note (`StreamOrientation.REVERSE_LANDSCAPE = 4` ALREADY SHIPPED!):**
 > `6.4.1` (`55616c9aa6` + `98354a7863`) already landed `StreamOrientation.REVERSE_LANDSCAPE = 4` (`"reverse_landscape"`, `SCREEN_ORIENTATION_REVERSE_LANDSCAPE`). Item 12 builds cleanly ON TOP of `REVERSE_LANDSCAPE = 4`: new **`LANDSCAPE_FLIP`** takes index **`5`** (never colliding with `4`!), adds one-tap **Flip 180°**, adds deterministic `nightjar-policy::safe_area` (`VideoScaling.SAFE_FIT = 4`, cutout + API 31+ `RoundedCorner` + gesture bar + fold hinge + `DisplayListener` for `ROTATION_90 ↔ ROTATION_270` with 0 `0x5532` sends), and folds open **Nightjar `#190`** (optional manual horizontal/vertical display-centering offset inside Safe Area for asymmetrical camera cutouts & curved edges).

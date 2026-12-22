@@ -21,12 +21,6 @@ struct Image {
     /// is actually submitted (`menu_submitted`).
     in_copy_dest: bool,
 }
-struct Upload {
-    buffer: ID3D12Resource,
-    bytes: u64,
-    /// The conversion that copies from it.
-    fence: u64,
-}
 #[derive(Default)]
 pub(super) struct Menu {
     overlay: Option<Overlay>,
@@ -38,7 +32,7 @@ pub(super) struct Menu {
     /// Per-slot cached menu SRV identity `(ring_index, overlay_revision)` so
     /// steady-state menu frames skip recreating `at(VIEW)` every frame.
     slot_srv: [Option<(usize, u64)>; SLOTS],
-    upload: Option<Upload>,
+    upload: UploadRing,
     /// Images uploaded and passes recorded, for the tests.
     uploads: u64,
     passes: u64,
@@ -52,9 +46,7 @@ impl Menu {
         for image in &self.ring {
             work.keep(&image.texture);
         }
-        if let Some(upload) = &self.upload {
-            work.keep(&upload.buffer);
-        }
+        self.upload.retain(work);
     }
     /// The conversion reading `pass` is about to be submitted: from now on
     /// its texture, and with a copy the upload buffer, are read until
@@ -66,10 +58,8 @@ impl Menu {
             return;
         };
         self.ring[pass.index].read = u64::MAX;
-        if pass.copy.is_some()
-            && let Some(upload) = &mut self.upload
-        {
-            upload.fence = u64::MAX;
+        if let Some(upload_index) = pass.upload_index {
+            self.upload.submitting(upload_index);
         }
     }
     pub(super) fn mark_submitted(
@@ -77,13 +67,13 @@ impl Menu {
         index: usize,
         revision: u64,
         fence: u64,
-        has_copy: bool,
+        upload_index: Option<usize>,
     ) {
         self.current = Some((index, revision));
         self.ring[index].read = fence;
         self.ring[index].in_copy_dest = false;
-        if has_copy && let Some(upload) = &mut self.upload {
-            upload.fence = fence;
+        if let Some(upload_index) = upload_index {
+            self.upload.mark_submitted(upload_index, fence);
         }
     }
 }
@@ -98,6 +88,8 @@ pub(super) struct Pass {
     /// A new panel image to copy first: the upload buffer, the image size,
     /// and whether the texture is new (still `COPY_DEST`).
     copy: Option<(ID3D12Resource, [u32; 2], bool)>,
+    /// Index of the upload buffer in [`Menu::upload`] when `copy` is `Some`.
+    upload_index: Option<usize>,
     groups: [u32; 2],
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -220,8 +212,8 @@ impl Converter {
             );
         }
         let size = overlay.image_size();
-        let (index, copy) = match self.menu.current {
-            Some((index, revision)) if revision == overlay.revision => (index, None),
+        let (index, copy, upload_index) = match self.menu.current {
+            Some((index, revision)) if revision == overlay.revision => (index, None, None),
             current => {
                 let mut ring = [([0, 0], 0u64); RING];
                 let ring_slice = if self.menu.ring.len() <= RING {
@@ -252,9 +244,9 @@ impl Converter {
                     }
                 };
                 let fresh = self.menu.ring[index].in_copy_dest;
-                let buffer = self.menu_upload(&overlay)?;
+                let (upload_index, buffer) = self.menu_upload(&overlay)?;
                 self.menu.uploads += 1;
-                (index, Some((buffer, size, fresh)))
+                (index, Some((buffer, size, fresh)), Some(upload_index))
             }
         };
         let texture = self.menu.ring[index].texture.clone();
@@ -282,46 +274,25 @@ impl Converter {
             revision: overlay.revision,
             texture,
             copy,
+            upload_index,
             groups: [constants[6].div_ceil(8), constants[7].div_ceil(8)],
         }))
     }
-    /// The panel image in the upload buffer, once its last copy has run.
-    fn menu_upload(&mut self, overlay: &Overlay) -> Result<ID3D12Resource> {
+    /// Copy `overlay` into an idle upload buffer from the menu upload ring.
+    fn menu_upload(&mut self, overlay: &Overlay) -> Result<(usize, ID3D12Resource)> {
         let [width, height] = overlay.image_size();
         let pitch = (width * 4).div_ceil(256) * 256;
         let bytes = u64::from(pitch) * u64::from(height);
-        if let Some(upload) = &self.menu.upload {
-            self.compute.wait(upload.fence)?;
-        }
-        if self.menu.upload.as_ref().is_none_or(|u| u.bytes < bytes) {
-            let mut buffer: Option<ID3D12Resource> = None;
-            // SAFETY: The device is live and the descriptions outlive the call.
-            unsafe {
-                self.compute.device.CreateCommittedResource(
-                    &D3D12_HEAP_PROPERTIES {
-                        Type: D3D12_HEAP_TYPE_UPLOAD,
-                        ..Default::default()
-                    },
-                    D3D12_HEAP_FLAG_NONE,
-                    &buffer_desc(bytes),
-                    D3D12_RESOURCE_STATE_GENERIC_READ,
-                    None,
-                    &mut buffer,
-                )?;
-            }
-            self.menu.upload = Some(Upload {
-                buffer: buffer.context("no couch menu upload buffer")?,
-                bytes,
-                fence: 0,
-            });
-        }
-        let upload = self.menu.upload.as_mut().expect("made above");
+        let (upload_index, buffer) =
+            self.menu
+                .upload
+                .acquire(&self.compute, bytes, "no couch menu upload buffer")?;
         let row = width as usize * 4;
-        // SAFETY: The buffer's last copy has run (waited above), it holds `pitch * height` bytes,
-        // and `validate` checked that `rgba` holds `row * height`.
+        // SAFETY: The acquired upload buffer's last copy has finished, it holds `pitch * height`
+        // bytes, and `validate` checked that `rgba` holds `row * height`.
         unsafe {
             let mut mapped = std::ptr::null_mut();
-            upload.buffer.Map(0, None, Some(&mut mapped))?;
+            buffer.Map(0, None, Some(&mut mapped))?;
             for y in 0..height as usize {
                 std::ptr::copy_nonoverlapping(
                     overlay.rgba.as_ptr().add(y * row),
@@ -329,16 +300,16 @@ impl Converter {
                     row,
                 );
             }
-            upload.buffer.Unmap(0, None);
+            buffer.Unmap(0, None);
         }
-        Ok(upload.buffer.clone())
+        Ok((upload_index, buffer))
     }
     /// The conversion that reads `pass` was submitted as `fence`. Only now
     /// does its texture count as holding the panel: a conversion that failed
     /// before submitting never ran its copy.
     pub(super) fn menu_submitted(&mut self, pass: &Pass, fence: u64) {
         self.menu
-            .mark_submitted(pass.index, pass.revision, fence, pass.copy.is_some());
+            .mark_submitted(pass.index, pass.revision, fence, pass.upload_index);
     }
 }
 fn menu_texture(device: &ID3D12Device, [width, height]: [u32; 2]) -> Result<Image> {
@@ -541,5 +512,19 @@ mod tests {
         converter.menu_submitted(&retry, 1);
         assert!(!converter.menu.ring[retry.index].in_copy_dest);
         Ok(())
+    }
+
+    #[test]
+    fn menu_upload_ring_rotates_buffers_across_active_slots_without_waiting() {
+        let mut fences = vec![];
+        for slot in 0..SLOTS {
+            let next_fence = 100 + slot as u64;
+            let picked = pick_upload(&fences, 64 * 64 * 4, SLOTS, |fence| fence < 100);
+            assert_eq!(picked, UploadPick::Push);
+            fences.push((64 * 64 * 4, next_fence));
+        }
+        // Once slot 0's fence (100) retires, the next revision reuses slot 0 instead of waiting.
+        let picked = pick_upload(&fences, 64 * 64 * 4, SLOTS, |fence| fence <= 100);
+        assert_eq!(picked, UploadPick::Reuse(0));
     }
 }

@@ -14,7 +14,7 @@ use rubylight_protocol::{
     audio_ext, clipboard_sync, controller_identity, cursor_shape, fec_gf16, fec_report, frame_warp,
     frame_warp_v2, gamepad_override, hdr, hdr_calibration, keyboard_layout, launch_curtain,
     party_audio, pen, pipeline_rates, quick_suspend, rate_change, session_cipher, stream_dvr,
-    text_input, transport_feedback, usb, video_packet,
+    text_input, transport_feedback, usb, video_packet, wifi_keepawake,
 };
 
 pub use rubylight_protocol::fec_report::FecChoice;
@@ -165,6 +165,9 @@ pub struct Offered {
     /// `GamepadOverrideVersion`: host honours `rlGamepad` launch option to select a virtual
     /// controller profile for one stream.
     pub gamepad_override: bool,
+    /// `WifiKeepAwakeVersion` and `a=x-rl-video.wifiKeepAwake:1`: opt-in idle-gap keep-awake
+    /// datagrams on the video UDP socket to prevent aggressive Wi-Fi radio sleep batching.
+    pub wifi_keepawake: bool,
 }
 
 impl Offered {
@@ -205,6 +208,7 @@ impl Offered {
         ltr_ack: false,
         hdr_calibration: false,
         gamepad_override: false,
+        wifi_keepawake: false,
     };
 
     /// The serverinfo elements of what is offered, in a fixed order; none for
@@ -356,6 +360,12 @@ impl Offered {
                 gamepad_override::GAMEPAD_OVERRIDE_VERSION.to_string(),
             ));
         }
+        if self.wifi_keepawake {
+            fields.push((
+                wifi_keepawake::SERVERINFO_FIELD,
+                wifi_keepawake::SERVERINFO_VERSION.to_string(),
+            ));
+        }
         fields
     }
 
@@ -392,6 +402,13 @@ impl Offered {
         }
         if self.fec_gf16 {
             lines.push_str(&format!("a={}:1\r\n", fec_gf16::DESCRIBE_ATTRIBUTE));
+        }
+        if self.wifi_keepawake {
+            lines.push_str(&format!(
+                "a={}:{}\r\n",
+                wifi_keepawake::DESCRIBE_ATTRIBUTE,
+                wifi_keepawake::SERVERINFO_VERSION
+            ));
         }
         if let Some(format) = self.hires_pcm {
             lines.push_str(&format!(
@@ -595,6 +612,13 @@ impl Offered {
             bail!(
                 "{} 1 was not offered",
                 session_cipher::AUDIO_AEAD_ANNOUNCE_ATTRIBUTE
+            );
+        }
+        if n.wifi_keepawake_ms != 0 && !self.wifi_keepawake {
+            bail!(
+                "{} {} was not offered",
+                wifi_keepawake::ANNOUNCE_ATTRIBUTE,
+                n.wifi_keepawake_ms
             );
         }
         Ok(())

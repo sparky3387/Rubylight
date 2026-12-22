@@ -27,13 +27,7 @@ pub(crate) fn jbool(v: bool) -> jboolean {
 }
 
 pub(crate) fn int_array(env: &mut JNIEnv, values: &[i32]) -> jintArray {
-    let Ok(arr) = env.new_int_array(values.len() as i32) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_int_array_region(&arr, 0, values).is_err() {
-        return std::ptr::null_mut();
-    }
-    arr.into_raw()
+    crate::bridge::new_int_array(env, values)
 }
 
 fn codec_from_ordinal(ordinal: jint) -> Option<Codec> {

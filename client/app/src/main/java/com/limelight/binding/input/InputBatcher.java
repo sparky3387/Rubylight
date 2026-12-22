@@ -3,6 +3,10 @@ package com.limelight.binding.input;
 import java.util.Arrays;
 import java.util.function.Consumer;
 
+/**
+ * Coalesces high-rate mouse motion and analog controller updates within a flush window while
+ * flushing immediately on button, trigger-edge, or boundary events.
+ */
 public final class InputBatcher {
     public static final class MouseMotion {
         public int x, y;
@@ -23,9 +27,12 @@ public final class InputBatcher {
         this.sendMouse = sendMouse;
     }
 
+    // Motion flush is decoupled from panel refresh: clamp(panelHz, 250, 1000) Hz.
+    // Android-only; desktop input is SDL-event-driven with no poll timer and already immediate.
+    // Inputs above 1000 Hz still sum/latest-wins within a window, so wire rate caps at <=1000 Hz.
     public static long intervalNs(float panelHz) {
         if (!Float.isFinite(panelHz) || panelHz <= 0) panelHz = 60;
-        return Math.round(1_000_000_000.0 / Math.max(1, Math.min(1000, panelHz)));
+        return Math.round(1_000_000_000.0 / Math.max(250, Math.min(1000, panelHz)));
     }
 
     // kind: relative, absolute, or relative mapped into an absolute coordinate space.

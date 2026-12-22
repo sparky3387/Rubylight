@@ -4,16 +4,11 @@ import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNull;
 
-import android.app.Application;
-
 import com.limelight.nvstream.jni.NightjarJni;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -26,8 +21,6 @@ import java.util.List;
  * The wire contract with libnightjar_core: {@link LibraryOrder} sends its requests through
  * {@link NightjarJni#libraryOrderCall} and reads the answers matching protocol/android/src/library_order_contract.json.
  */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class LibraryOrderTest {
     private static JSONArray cases() throws Exception {
         for (String path : new String[] {"../protocol/android/src/library_order_contract.json", "protocol/android/src/library_order_contract.json"}) {

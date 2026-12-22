@@ -18,6 +18,10 @@ import androidx.annotation.VisibleForTesting;
 import com.limelight.LimeLog;
 import com.limelight.preferences.PreferenceConfiguration;
 
+/**
+ * Android {@link MediaCodec} discovery, codec allowlists, vendor low-latency tuning keys, and
+ * device-specific decoder quirk checks.
+ */
 public class MediaCodecHelper {
     public static final boolean SHOULD_BYPASS_SOFTWARE_BLOCK = MediaCodecCapabilities.SHOULD_BYPASS_SOFTWARE_BLOCK;
 
@@ -86,6 +90,15 @@ public class MediaCodecHelper {
         return false;
     }
 
+    /** Whether this device exposes a MediaTek hardware video decoder. Needs no {@link #initialize}. */
+    public static boolean hasMediaTekDecoder() {
+        return MediaCodecCapabilities.hasMediaTekDecoder();
+    }
+
+    static boolean isMediaTekDecoder(String decoderName) {
+        return MediaCodecCapabilities.isMediaTekDecoder(decoderName);
+    }
+
     static boolean usesVendorLowLatency(boolean vendorLowLatency, String decoderName, boolean vulkanOutput) {
         return MediaCodecLowLatencyOptions.usesVendorLowLatency(vendorLowLatency, decoderName, vulkanOutput);
     }
@@ -107,6 +120,40 @@ public class MediaCodecHelper {
                 whitelistedHevcDecoders, refFrameInvalidationHevcPrefixes);
 
         initialized = true;
+    }
+
+    private static final java.util.concurrent.atomic.AtomicBoolean warmingUp =
+            new java.util.concurrent.atomic.AtomicBoolean();
+
+    /**
+     * Warms {@link #initialize} and the cached {@link android.media.MediaCodecList} on a
+     * background thread. Building the codec list is a blocking call to the media service that
+     * can stall for seconds; doing it before the first stream (PcView's benchmark path, or the
+     * start of Game setup) keeps that stall off the UI thread. Idempotent and race-safe with
+     * the synchronous {@link #initialize}: both are synchronized on this class.
+     */
+    public static void warmUpAsync(Context context, String glRenderer) {
+        if (initialized || !warmingUp.compareAndSet(false, true)) return;
+        Context app = context != null ? context.getApplicationContext() : null;
+        if (app == null) {
+            warmingUp.set(false);
+            return;
+        }
+        Thread thread = new Thread(() -> {
+            try {
+                initialize(app, glRenderer);
+                MediaCodecDiscovery.getMediaCodecList();
+            } catch (RuntimeException e) {
+                // A failed warm-up is retried by the synchronous initialize on the stream path.
+                LimeLog.warning("Codec discovery warm-up failed: " + e.getClass().getSimpleName() +
+                        ": " + e.getMessage());
+            } finally {
+                warmingUp.set(false);
+            }
+        }, "Codec discovery warm-up");
+        thread.setDaemon(true);
+        thread.setPriority(Thread.MIN_PRIORITY);
+        thread.start();
     }
 
     static boolean decoderSupportsAndroidRLowLatency(MediaCodecInfo decoderInfo, String mimeType) {
@@ -142,7 +189,8 @@ public class MediaCodecHelper {
             LimeLog.info(decoderName + " integer vendor parameters: " + params);
         } catch (Exception e) {
             // Tolerate buggy codecs
-            e.printStackTrace();
+            LimeLog.severe("Vendor parameter probe failed for " + decoderName + ": " +
+                    e.getClass().getSimpleName() + ": " + e.getMessage());
             unprobeableDecoders.add(decoderName);
             return null;
         } finally {
@@ -205,7 +253,14 @@ public class MediaCodecHelper {
                                                       boolean lowLatency, boolean vendorLowLatency, boolean performanceHints,
                                                       int hevcLowLatencyMode) {
         return setDecoderLowLatencyOptions(videoFormat, decoderInfo, tryNumber, lowLatency, vendorLowLatency,
-                performanceHints, hevcLowLatencyMode, true);
+                performanceHints, hevcLowLatencyMode, PreferenceConfiguration.MTK_LOW_LATENCY_AUTO, true);
+    }
+
+    public static boolean setDecoderLowLatencyOptions(MediaFormat videoFormat, MediaCodecInfo decoderInfo, int tryNumber,
+                                                      boolean lowLatency, boolean vendorLowLatency, boolean performanceHints,
+                                                      int hevcLowLatencyMode, int mtkLowLatencyMode) {
+        return setDecoderLowLatencyOptions(videoFormat, decoderInfo, tryNumber, lowLatency, vendorLowLatency,
+                performanceHints, hevcLowLatencyMode, mtkLowLatencyMode, true);
     }
 
     /** As above; without logOverrides the Amlogic HEVC warnings stay out, for a format that is only compared. */
@@ -213,7 +268,15 @@ public class MediaCodecHelper {
                                                boolean lowLatency, boolean vendorLowLatency, boolean performanceHints,
                                                int hevcLowLatencyMode, boolean logOverrides) {
         return MediaCodecLowLatencyOptions.setDecoderLowLatencyOptions(videoFormat, decoderInfo, tryNumber,
-                lowLatency, vendorLowLatency, performanceHints, hevcLowLatencyMode, logOverrides);
+                lowLatency, vendorLowLatency, performanceHints, hevcLowLatencyMode,
+                PreferenceConfiguration.MTK_LOW_LATENCY_AUTO, logOverrides);
+    }
+
+    static boolean setDecoderLowLatencyOptions(MediaFormat videoFormat, MediaCodecInfo decoderInfo, int tryNumber,
+                                               boolean lowLatency, boolean vendorLowLatency, boolean performanceHints,
+                                               int hevcLowLatencyMode, int mtkLowLatencyMode, boolean logOverrides) {
+        return MediaCodecLowLatencyOptions.setDecoderLowLatencyOptions(videoFormat, decoderInfo, tryNumber,
+                lowLatency, vendorLowLatency, performanceHints, hevcLowLatencyMode, mtkLowLatencyMode, logOverrides);
     }
 
     static int googleOperatingRate(MediaFormat format, MediaCodecInfo decoderInfo) {
@@ -235,9 +298,17 @@ public class MediaCodecHelper {
 
     static List<String> vendorAddedKeys(List<String> configured, MediaFormat keyless, MediaCodecInfo decoderInfo,
                                         int tryNumber, boolean lowLatency, boolean performanceHints,
+                                        int hevcLowLatencyMode, int mtkLowLatencyMode, List<String> vendorParams) {
+        return MediaCodecLowLatencyOptions.vendorAddedKeys(configured, keyless, decoderInfo, tryNumber,
+                lowLatency, performanceHints, hevcLowLatencyMode, mtkLowLatencyMode, vendorParams);
+    }
+
+    static List<String> vendorAddedKeys(List<String> configured, MediaFormat keyless, MediaCodecInfo decoderInfo,
+                                        int tryNumber, boolean lowLatency, boolean performanceHints,
                                         int hevcLowLatencyMode, List<String> vendorParams) {
         return MediaCodecLowLatencyOptions.vendorAddedKeys(configured, keyless, decoderInfo, tryNumber,
-                lowLatency, performanceHints, hevcLowLatencyMode, vendorParams);
+                lowLatency, performanceHints, hevcLowLatencyMode,
+                PreferenceConfiguration.MTK_LOW_LATENCY_AUTO, vendorParams);
     }
 
     static List<String> droppedTuningKeys(List<String> firstTry, List<String> configured) {
@@ -254,6 +325,10 @@ public class MediaCodecHelper {
 
     static boolean debugSwitch(String name, boolean defaultValue) {
         return MediaCodecCapabilities.debugSwitch(name, defaultValue);
+    }
+
+    public static String debugProperty(String name) {
+        return MediaCodecCapabilities.debugProperty(name);
     }
 
     public static boolean decoderNeedsConstrainedHighProfile(String decoderName) {

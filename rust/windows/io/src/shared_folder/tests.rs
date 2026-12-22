@@ -332,3 +332,30 @@ fn an_upload_lands_in_its_folder_which_stays_put_until_it_ends() {
         Err(UserFolderError::Io(error)) if error.kind() == io::ErrorKind::NotFound
     ));
 }
+
+#[test]
+fn work_rejects_linked_files_and_rolls_back_partial_publication_by_handle() {
+    let r = rig();
+    let names = ["readme.txt"];
+    assert!(r.folder.open_work_file(&names).is_ok());
+    fs::hard_link(r.root.join(names[0]), r.outside.join("linked.txt")).unwrap();
+    assert!(r.folder.open_work_file(&names).is_err());
+    let folder = r.folder.upload_folder(&[]).unwrap();
+    let mut first = r.folder.create_part(&folder, names[0]).unwrap();
+    first.write_all(b"new").unwrap();
+    let second = r.folder.create_part(&folder, "other.txt").unwrap();
+    let path = r.root.join(first.publish_pending().unwrap());
+    assert!(path.exists());
+    drop((first, second));
+    assert!(!path.exists());
+    assert_eq!(fs::read(r.root.join(names[0])).unwrap(), b"hello");
+}
+
+#[test]
+fn work_policy_rejects_a_junction_above_the_profile() {
+    let r = rig();
+    let alias = r.outside.join("alias");
+    junction(&r.root, &alias);
+    let path = alias.join("saves").join("workstation-windows.json");
+    assert!(crate::workstation::supervisor::setup::policy_exists(&path).is_err());
+}

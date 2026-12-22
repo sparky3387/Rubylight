@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="title_gamepad_radial_wheel">Ruota radiale tenendo Start</string>
-    <string name="summary_gamepad_radial_wheel">Tieni premuto Start per aprire una ruota rapida a 8 settori per Centro di controllo, mouse, tastiera, ciclo HUD, scorciatoie, microfono/clip e disconnessione annullabile. Una pressione breve va comunque al gioco, senza ritardo se disattivata.</string>
+    <string name="summary_gamepad_radial_wheel">Tieni premuto Start per aprire una ruota rapida a 8 settori per Centro di controllo, mouse, tastiera, statistiche sulle prestazioni, istantanea, salvataggio clip, disattivazione del microfono e disconnessione annullabile. Una pressione breve va comunque al gioco, senza ritardo se disattivata.</string>
     <string name="radial_wheel_control_center">Centro di\ncontrollo</string>
     <string name="radial_wheel_mouse">Mouse</string>
     <string name="radial_wheel_keyboard">Tastiera</string>
@@ -48,4 +48,6 @@
     <string name="stick_calibration_reset_done">Calibrazione stick reimpostata</string>
     <string name="stick_calibration_left_stick">Stick sinistro</string>
     <string name="stick_calibration_right_stick">Stick destro</string>
+    <string name="radial_wheel_screenshot">Istantanea</string>
+    <string name="radial_wheel_unavailable">Non disponibile</string>
 </resources>

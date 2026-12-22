@@ -429,7 +429,7 @@ impl Host {
         if state == State::Stopping || another_launches {
             return Err(Refusal::Busy.into());
         }
-        // A background game belongs to Nucleus Co-op, and a co-op session has no running app.
+        // Background games and co-op instances are separate from the host's running app.
         let (previous_owner, previous_display, generation, game, app_id) =
             locked(&self.current_app)
                 .as_ref()

@@ -333,6 +333,9 @@ pub fn watch(
             })
         };
         loop {
+            if stopped(Duration::ZERO) {
+                break;
+            }
             // A check that failed decides nothing: the next one comes after
             // the same interval.
             let present = |driver: Driver| {
@@ -356,18 +359,23 @@ pub fn watch(
                     }
                 }
             };
-            let ask = |_: Driver| match tasks::virtual_display(&host, &stop) {
-                Ok(tasks::Driver::Installed) => Some(true),
-                Ok(tasks::Driver::Missing(reason)) => {
-                    tracing::warn!(%reason, "the host cannot use the virtual display driver");
-                    refusal = reason;
-                    Some(false)
+            let ask = |_: Driver| {
+                if stopped(Duration::ZERO) {
+                    return None;
                 }
-                // The service stops, which ended the task.
-                Err(_) if stop.wait(Duration::ZERO).unwrap_or(true) => None,
-                Err(error) => {
-                    tracing::error!(error = %format!("{error:#}"), "the host could not check the virtual display driver");
-                    None
+                match tasks::virtual_display(&host, &stop) {
+                    Ok(tasks::Driver::Installed) => Some(true),
+                    Ok(tasks::Driver::Missing(reason)) => {
+                        tracing::warn!(%reason, "the host cannot use the virtual display driver");
+                        refusal = reason;
+                        Some(false)
+                    }
+                    // The service stops, which ended the task.
+                    Err(_) if stop.wait(Duration::ZERO).unwrap_or(true) => None,
+                    Err(error) => {
+                        tracing::error!(error = %format!("{error:#}"), "the host could not check the virtual display driver");
+                        None
+                    }
                 }
             };
             let mut due = round(&mut watches, present, ask, Instant::now);

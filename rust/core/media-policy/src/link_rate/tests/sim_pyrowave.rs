@@ -471,3 +471,46 @@ fn a_pyrowave_stream_under_its_own_floor_settles_at_what_the_path_carries() {
         sim.mean_kbps(240., 300.)
     );
 }
+
+#[test]
+fn transient_encoder_floor_expires_in_limited_state_when_capacity_drops() {
+    // Two transient overshoots latch `encoder_floor` while staying in `State::Limited`.
+    // Once the hold expires, a subsequent link-capacity drop must still cut below that floor.
+    let mut sim = Sim::new(q(Link::constant(22.), 50.), 40_000, 20.);
+    sim.encoder_min_kbps = 26_000;
+    sim.run(12.);
+    assert_eq!(sim.lr.state(), State::Limited);
+    let latched = sim.lr.snapshot(sim.at(12.))["encoder_floor_kbps"]
+        .as_u64()
+        .unwrap();
+    assert!(
+        latched >= 22_000,
+        "expected encoder_floor latched during transient overshoot: {latched}"
+    );
+
+    // Complex scene ends and link carries 22 Mbps cleanly (below ceiling 40 Mbps, so still Limited),
+    // then link drops to 8 Mbps after the encoder floor hold expires.
+    sim.encoder_min_kbps = 0;
+    sim.link = Link::step(22., 8., 68., 150.);
+    sim.link.queue_ms = 50.;
+    sim.run(120.);
+
+    assert_eq!(
+        sim.lr.snapshot(sim.at(75.))["encoder_floor_kbps"]
+            .as_u64()
+            .unwrap(),
+        0,
+        "stale encoder_floor should expire after ENCODER_FLOOR_HOLD"
+    );
+    let post_drop_min = sim
+        .kbps_log
+        .iter()
+        .filter(|(t, _)| *t >= 85.)
+        .map(|(_, k)| *k)
+        .min()
+        .unwrap();
+    assert!(
+        post_drop_min <= 12_000,
+        "expired encoder_floor should allow cuts when link drops: min={post_drop_min}"
+    );
+}

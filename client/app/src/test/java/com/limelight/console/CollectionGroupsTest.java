@@ -6,16 +6,11 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-import android.app.Application;
-
 import com.limelight.nvstream.jni.NightjarJni;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -29,8 +24,6 @@ import java.util.List;
  * The wire contract with libnightjar_core: {@link CollectionGroups} sends its requests through
  * {@link NightjarJni#collectionsCall} and reads the answers matching protocol/android/src/collections_contract.json.
  */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class CollectionGroupsTest {
     private static JSONArray cases() throws Exception {
         for (String path : new String[] {"../protocol/android/src/collections_contract.json", "protocol/android/src/collections_contract.json"}) {

@@ -110,12 +110,17 @@ fn serve<D: Device>(shared: &Shared<D>, stream: TcpStream) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_write_timeout(Some(WRITE_WAIT))?;
     stream.set_read_timeout(Some(READ_SLICE))?;
+    let generation = {
+        let mut link = shared.link.lock().unwrap();
+        link.generation = link.generation.wrapping_add(1);
+        link.generation
+    };
     {
         let mut writer = shared.writer.lock().unwrap();
         if shared.stop.load(Ordering::Acquire) {
             return Ok(());
         }
-        *writer = Some(stream.try_clone()?);
+        *writer = Some((generation, stream.try_clone()?));
     }
     let deadline = Some(Instant::now() + IMPORT_WAIT);
     let read =
@@ -229,7 +234,10 @@ fn serve<D: Device>(shared: &Shared<D>, stream: TcpStream) -> io::Result<()> {
                     };
                     if !valid || link.iso.len() >= 64 {
                         drop(link);
-                        shared.send(&transfer.reply(if valid { -12 } else { EPIPE }, &[], &[]));
+                        shared.send(
+                            generation,
+                            &transfer.reply(if valid { -12 } else { EPIPE }, &[], &[]),
+                        );
                     } else {
                         link.iso_next[endpoint as usize] = Some(due);
                         link.iso.push_back(transfer);
@@ -265,7 +273,7 @@ fn serve<D: Device>(shared: &Shared<D>, stream: TcpStream) -> io::Result<()> {
                         )
                     };
                     if !drained.is_empty() {
-                        shared.send_batch(&drained);
+                        shared.send_batch(generation, &drained);
                     }
                     if answer.is_some() {
                         let reset = (setup.request_type == 0 && setup.request == 9)
@@ -295,7 +303,7 @@ fn serve<D: Device>(shared: &Shared<D>, stream: TcpStream) -> io::Result<()> {
                                 }
                                 cancelled
                             };
-                            shared.send_batch(&cancelled);
+                            shared.send_batch(generation, &cancelled);
                         }
                     }
                     match answer {
@@ -310,7 +318,7 @@ fn serve<D: Device>(shared: &Shared<D>, stream: TcpStream) -> io::Result<()> {
                     let mut link = shared.link.lock().unwrap();
                     if link.pending.len() + link.held.len() >= 64 {
                         drop(link);
-                        shared.send(&ret(RET_SUBMIT, seqnum, -12, None, 0));
+                        shared.send(generation, &ret(RET_SUBMIT, seqnum, -12, None, 0));
                         continue;
                     }
                     link.pending.push_back(Transfer {
@@ -338,7 +346,7 @@ fn serve<D: Device>(shared: &Shared<D>, stream: TcpStream) -> io::Result<()> {
                     );
                     // The OUT transfer completes before the IN transfer that
                     // carries its answer, as on the wire.
-                    shared.send(&reply);
+                    shared.send(generation, &reply);
                     if retry {
                         let mut link = shared.link.lock().unwrap();
                         link.retry_held();
@@ -347,7 +355,7 @@ fn serve<D: Device>(shared: &Shared<D>, stream: TcpStream) -> io::Result<()> {
                     }
                     continue;
                 };
-                shared.send(&reply);
+                shared.send(generation, &reply);
             }
             CMD_UNLINK => {
                 let victim = be32(&h, 20);
@@ -357,7 +365,7 @@ fn serve<D: Device>(shared: &Shared<D>, stream: TcpStream) -> io::Result<()> {
                     let status = if found { ECONNRESET } else { 0 };
                     ret(RET_UNLINK, seqnum, status, None, 0)
                 };
-                shared.send(&reply);
+                shared.send(generation, &reply);
             }
             _ => {
                 return Err(io::Error::other(format!(
@@ -515,13 +523,25 @@ pub(super) fn report<D: Device>(shared: &Shared<D>) {
             }
         }
         // Drain back-to-back queued HID/bulk reports onto subsequent waiting URBs immediately
-        // instead of sleeping for `shared.period` between reports. Periodic endpoints return
-        // `interrupt_queued() == false` so ping-pong URBs stay paced at `shared.period`.
-        let more_ready = sent
-            && link
-                .pending
-                .iter()
-                .any(|t| device.interrupt_queued(t.endpoint));
+        // instead of sleeping for `shared.period` between reports (including 1-URB-in-flight
+        // callers whose `link.pending` emptied when `transfer_in` succeeded). Periodic
+        // endpoints return `interrupt_queued() == false` so ping-pong URBs stay paced at
+        // `shared.period`.
+        let mut endpoints = served;
+        for transfer in &link.pending {
+            endpoints |= 1u32 << (transfer.endpoint & 31);
+        }
+        let mut more_ready = false;
+        if sent {
+            while endpoints != 0 {
+                let ep = endpoints.trailing_zeros() as u8;
+                endpoints &= endpoints - 1;
+                if device.interrupt_queued(ep) {
+                    more_ready = true;
+                    break;
+                }
+            }
+        }
         drop(device);
         if sent {
             link.changed = more_ready;
@@ -531,8 +551,9 @@ pub(super) fn report<D: Device>(shared: &Shared<D>) {
             link.idle = true;
         }
         if !replies.is_empty() {
+            let generation = link.generation;
             drop(link);
-            shared.send_batch(&replies);
+            shared.send_batch(generation, &replies);
             link = shared.link.lock().unwrap();
         }
     }

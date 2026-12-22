@@ -319,4 +319,36 @@ public class StreamLayersTest {
         autoResolved.values.applyTo(config);
         assertEquals("auto", config.emulatedController);
     }
+
+    @Test
+    public void vulkanRenderInheritsAndFollowsLayerPrecedence() {
+        profile("1", "TV", "v2;vulkan_render=true");
+        stored.put(StreamProfiles.ACTIVE, "1");
+
+        // Named profile enables Vulkan when higher layers leave it unset.
+        StreamLayers.Input in = input(Network.OTHER);
+        StreamLayers.Result fromProfile = StreamLayers.resolve(in);
+        assertEquals(Boolean.TRUE, fromProfile.values.vulkanRender);
+        assertEquals(Source.PROFILE, fromProfile.source(Field.VULKAN_RENDER));
+
+        // PC override explicitly turning Vulkan off beats the named profile's on.
+        in.pcValues = "v2;vulkan_render=false";
+        StreamLayers.Result fromPc = StreamLayers.resolve(in);
+        assertEquals(Boolean.FALSE, fromPc.values.vulkanRender);
+        assertEquals(Source.PC, fromPc.source(Field.VULKAN_RENDER));
+
+        // Game override explicitly turning Vulkan back on beats the PC's off.
+        in.gameValues = "v2;vulkan_render=true";
+        StreamLayers.Result fromGame = StreamLayers.resolve(in);
+        assertEquals(Boolean.TRUE, fromGame.values.vulkanRender);
+        assertEquals(Source.GAME, fromGame.source(Field.VULKAN_RENDER));
+
+        // Switching to a profile without vulkan_render inherits from main settings.
+        profile("2", "Tablet", "v2;bitrate=80000");
+        stored.put(StreamProfiles.ACTIVE, "2");
+        StreamLayers.Input tabletIn = input(Network.OTHER);
+        StreamLayers.Result fromTablet = StreamLayers.resolve(tabletIn);
+        assertNull(fromTablet.values.vulkanRender);
+        assertEquals(Source.MAIN, fromTablet.source(Field.VULKAN_RENDER));
+    }
 }

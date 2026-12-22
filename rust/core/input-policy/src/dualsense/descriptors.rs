@@ -23,6 +23,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+//! Composite USB DualSense device, configuration, HID report, calibration, and firmware descriptors.
+
 pub(super) const DEVICE: [u8; 18] = [
     0x12, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x40, 0x4c, 0x05, 0xe6, 0x0c, 0x00, 0x01, 0x01, 0x02,
     0x03, 0x01,

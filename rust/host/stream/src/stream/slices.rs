@@ -169,9 +169,12 @@ enum Mode {
 pub struct Routed {
     /// A frame for the send path: a whole one, or a unit to stream.
     pub frame: Option<Encoded>,
-    /// A streamed frame was still open when a new frame began: its last unit
-    /// never came and the caller must drop what it kept of it.
+    /// A streamed or joined frame was still open when a new frame began: its
+    /// last unit never came and the caller must drop what it kept of it.
     pub interrupted: bool,
+    /// A partial frame was discarded inside the router itself (an interrupted
+    /// joined buffer, or an orphan slice received while idle).
+    pub discarded: bool,
 }
 
 #[derive(Default)]
@@ -202,19 +205,23 @@ impl Route {
         let (index, last) = match frame.unit {
             Unit::Whole => {
                 let interrupted = self.mode != Mode::Idle;
+                let discarded = self.mode == Mode::Join;
                 self.mode = Mode::Idle;
                 frame_pool::give(std::mem::take(&mut self.joined));
                 return Routed {
                     frame: Some(frame),
                     interrupted,
+                    discarded,
                 };
             }
             Unit::Slice { index } => (index, false),
             Unit::Last { index } => (index, true),
         };
         let mut interrupted = false;
+        let mut discarded = false;
         if index == 0 {
             interrupted = self.mode != Mode::Idle;
+            discarded = self.mode == Mode::Join;
             frame_pool::give(std::mem::take(&mut self.joined));
             self.mode = if stream(&frame) {
                 Mode::Stream
@@ -233,7 +240,10 @@ impl Route {
         }
         let frame = match mode {
             // A unit of a frame whose start was not seen cannot be sent.
-            Mode::Idle => None,
+            Mode::Idle => {
+                discarded = true;
+                None
+            }
             Mode::Stream => Some(frame),
             Mode::Join => {
                 append(&mut self.joined, &frame.bytes, self.last_joined_len);
@@ -249,11 +259,19 @@ impl Route {
                 })
             }
         };
-        Routed { frame, interrupted }
+        Routed {
+            frame,
+            interrupted,
+            discarded,
+        }
     }
     /// A streamed frame is open.
     pub fn streaming(&self) -> bool {
         self.mode == Mode::Stream
+    }
+    /// Either a streamed or a joined frame is open.
+    pub fn active(&self) -> bool {
+        self.mode != Mode::Idle
     }
 }
 

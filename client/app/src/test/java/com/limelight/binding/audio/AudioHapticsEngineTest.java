@@ -360,4 +360,37 @@ public class AudioHapticsEngineTest {
             lastCtrlHigh = 0;
         }
     }
+
+    @Test
+    public void configChangeInvalidatesStaleStepOutputAndResolveIntoMatchesResolve() {
+        FakeNativeBridge bridge = new FakeNativeBridge();
+        FakeOutputSink sink = new FakeOutputSink();
+        AudioHapticsEngine engine = new AudioHapticsEngine(bridge, sink);
+        AudioHapticsEngine.Config enabled = new AudioHapticsEngine.Config(
+                true, AudioHapticsEngine.SCENE_GAME, AudioHapticsEngine.TARGET_CONTROLLER, 100, 10);
+        engine.updateConfig(enabled);
+
+        bridge.nextProcessed = 480;
+        bridge.nextOut = new int[] {18000, 14000, 0, 1, 0, 1};
+        assertTrue(engine.stepOnce(new int[6]));
+        assertEquals((short) 14000, sink.lastCtrlLow);
+
+        // Pausing resets outputs and increments configGeneration; stopping must keep them cleared.
+        engine.setPaused(true);
+        assertEquals(0, sink.lastCtrlLow);
+        int clearsAfterPause = sink.controllerClears;
+        assertFalse(engine.stepOnce(new int[6]));
+        assertEquals(clearsAfterPause, sink.controllerClears);
+
+        RumblePriorityTracker tracker = new RumblePriorityTracker();
+        tracker.setAudioHaptics((short) 1234, (short) 5678);
+        RumblePriorityTracker.ResolvedRumble expected = tracker.resolve((short) 0, 100L);
+        RumblePriorityTracker.ResolvedRumble scratch = new RumblePriorityTracker.ResolvedRumble(
+                (short) 0, (short) 0, RumblePriorityTracker.Source.NONE);
+        tracker.resolveInto((short) 0, 100L, scratch);
+        assertEquals(expected.low, scratch.low);
+        assertEquals(expected.high, scratch.high);
+        assertEquals(expected.source, scratch.source);
+        engine.stop();
+    }
 }

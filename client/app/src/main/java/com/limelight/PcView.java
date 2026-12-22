@@ -50,6 +50,10 @@ import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.egl.EGLDisplay;
 import javax.microedition.khronos.opengles.GL10;
 
+/**
+ * Paired-PC browser activity managing host discovery polling, pairing, Wake-on-LAN, EGL
+ * capability probing, and host shortcuts.
+ */
 public class PcView extends NightjarActivity implements AdapterFragmentCallbacks {
     private final PcViewChrome viewChrome = new PcViewChrome(this);
     private final PcViewActions viewActions = new PcViewActions(this);
@@ -202,7 +206,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
     /** A pairing, a wake or a failure's dialog keeps this screen until it is done; it then follows the form. */
     @Override
     protected boolean holdsForm() {
-        return hostActions.isPairing() || hostActions.isWaking() || hostActions.isShowingError();
+        return hostActions.hasPairingPanel() || hostActions.isWaking() || hostActions.isShowingError();
     }
 
     @Override
@@ -225,6 +229,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
             Intent home = new Intent(this, com.limelight.console.ConsoleHomeActivity.class);
             if (openPlay != null) {
                 // The game's page over Home: Cancel, a failed start and the stream's end all land there.
+                home.putExtra(com.limelight.console.ConsoleHomeActivity.EXTRA_OPEN_GAMES, true);
                 startActivities(new Intent[] {home, openPlay});
             } else {
                 startActivity(home);
@@ -340,7 +345,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
     private void startComputerUpdates() {
         // Only allow polling to start if we're bound to CMS, polling is not already running,
         // and our activity is in the foreground.
-        if (managerBinder != null && !runningPolling && inForeground) {
+        if (managerBinder != null && !runningPolling && inForeground && !hostActions.isPairing()) {
             freezeUpdates = false;
             // Another screen may have removed or disabled a shortcut since: the first poll publishes each again.
             shortcutHelper.forgetPublished();
@@ -402,6 +407,14 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
     public void onDestroy() {
         super.onDestroy();
 
+        if (pcMenu != null) {
+            if (pcMenu.isShowing()) pcMenu.dismiss();
+            pcMenu = null;
+        }
+        if (addPcSheet != null) {
+            if (addPcSheet.isShowing()) addPcSheet.dismiss();
+            addPcSheet = null;
+        }
         viewChrome.onDestroy();
         hostActions.destroy();
         shortcutPublisher.shutdownNow();
@@ -497,16 +510,17 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
     }
 
     /**
-     * The PC's menu, in this order: Open library, Resume and Quit, Join co-op, Shared folders, Pair, one-time PIN, Wake
-     * or Sleep, Files, PC settings, Rename, Unpair or Pairing help, then Remove PC last. Touch reaches it by long press
-     * or the three dots, a mouse by right-click, a D-pad or keyboard by Menu or Shift+F10, a controller by X.
+     * The same state-aware menu as Home. Everyday actions come first, with Files, Manage PC and
+     * Power opening in place. Touch reaches it by long press or the three dots, a mouse by right-click,
+     * a D-pad or keyboard by Menu or Shift+F10, a controller by X.
      */
     void showComputerMenu(ComputerObject computer) {
         if (pcMenu != null) return;
-        stopComputerUpdates(false);
+        // Keep receiving session changes while Resume and Quit are on screen.
+        if (computer.rowState() != PcGridAdapter.RowState.RUNNING) stopComputerUpdates(false);
         String game = computer.runningGame != null ? computer.runningGame.getAppName() : null;
         ActionSheet sheet = HostMenu.build(this, computer.details, computer.rowState(), game,
-                action -> viewActions.onComputerAction(computer, action));
+                viewActions.menuActions(computer));
         pcMenu = sheet;
         sheet.setOnDismissListener(dialog -> {
             pcMenu = null;
@@ -521,7 +535,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         hostActions.wake(computer);
     }
 
-    private ComputerObject findComputer(String uuid) {
+    ComputerObject findComputer(String uuid) {
         for (int i = 0; i < pcGridAdapter.getCount(); i++) {
             ComputerObject computer = (ComputerObject) pcGridAdapter.getItem(i);
             if (computer.details.uuid.equals(uuid)) {
@@ -601,7 +615,8 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         }
         if (details.state == ComputerDetails.State.ONLINE) {
             existingEntry.wakeSentAt = 0;
-            com.limelight.update.HostUpdateChecker.check(this, details.caps, pcGridAdapter::notifyDataSetChanged);
+            com.limelight.update.HostUpdateChecker.check(this, details.caps,
+                    view -> { if (view.pcGridAdapter != null) view.pcGridAdapter.notifyDataSetChanged(); });
         }
         viewActions.findRunningGame(existingEntry);
         // The first saved app list of a PC without the native API makes Home available.
@@ -637,6 +652,7 @@ public class PcView extends NightjarActivity implements AdapterFragmentCallbacks
         /** The running game from the PC's app list, once it has been found there. */
         public NvApp runningGame;
         String runningGameKey;
+        String runningGameList;
         /** When this device last sent the PC a wake signal, in elapsed realtime; 0 for never. */
         public long wakeSentAt;
         /** What a poll last had the grid draw this row from: every field of the PC, and whether it was waking. */

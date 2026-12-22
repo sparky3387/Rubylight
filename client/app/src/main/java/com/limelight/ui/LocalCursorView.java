@@ -2,6 +2,7 @@ package com.limelight.ui;
 
 import android.content.Context;
 import android.graphics.Canvas;
+import android.graphics.Region;
 import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.view.View;
@@ -15,6 +16,7 @@ import com.limelight.R;
  */
 public class LocalCursorView extends View {
     private Drawable cursor;
+    private final int[] parentLocation = new int[2];
     private float hotspotX, hotspotY;
     private int cursorWidth = -1, cursorHeight = -1;
     private float pointerX = Float.NaN, pointerY = Float.NaN;
@@ -99,6 +101,19 @@ public class LocalCursorView extends View {
         pointerY = y;
         setTranslationX(x - getLeft() - hotspotX);
         setTranslationY(y - getTop() - hotspotY);
+    }
+
+    @Override
+    public boolean gatherTransparentRegion(Region region) {
+        // SurfaceView's transparent region is computed at layout. A translation alone leaves
+        // the old hint in place, so Android can clip the pointer as soon as it moves (#222).
+        // While visible, reserve the area the pointer can reach without another layout.
+        if (region != null && cursor != null && getVisibility() == VISIBLE && getParent() instanceof View parent) {
+            parent.getLocationInWindow(parentLocation);
+            int x = parentLocation[0], y = parentLocation[1];
+            region.op(x, y, x + parent.getWidth(), y + parent.getHeight(), Region.Op.DIFFERENCE);
+        }
+        return super.gatherTransparentRegion(region);
     }
 
     @Override

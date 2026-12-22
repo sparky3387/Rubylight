@@ -65,14 +65,22 @@ public class SimpleProfilePreference extends MaterialListPreference {
     public CharSequence getEntry() {
         // The summary is read whenever the screen's values refresh, which is also when the settings can
         // have changed under the row: follow them before the framework's remembered value is used.
-        String shown = shownChoice();
+        if (noPreferences()) {
+            String stored = readStored();
+            if (!stored.equals(super.getValue())) {
+                super.setValue(stored);
+            }
+            return getContext().getString(R.string.settings_custom);
+        }
+        String choice = SimpleProfile.rowChoice(getContext(), getKey());
+        String shown = choice != null ? choice : readStored();
         if (!shown.equals(super.getValue())) {
             super.setValue(shown);
         }
-        if (noPreferences() || SimpleProfile.custom(getContext(), getKey())) {
+        if (choice == null) {
             return getContext().getString(R.string.settings_custom);
         }
-        int index = findIndexOfValue(getValue());
+        int index = findIndexOfValue(shown);
         return index >= 0 ? getEntries()[index] : super.getEntry();
     }
 

@@ -54,24 +54,6 @@ public final class PadHeldInputs {
         }
     }
 
-    /** Presses {@code count} keys from {@code vks} in forward order. */
-    public void pressKeys(int[] vks, int count) {
-        if (vks == null) return;
-        int limit = Math.min(count, vks.length);
-        for (int i = 0; i < limit; i++) {
-            key(vks[i], true);
-        }
-    }
-
-    /** Releases {@code count} keys from {@code vks} in reverse order so non-modifiers lift first. */
-    public void releaseKeys(int[] vks, int count) {
-        if (vks == null) return;
-        int limit = Math.min(count, vks.length);
-        for (int i = limit - 1; i >= 0; i--) {
-            key(vks[i], false);
-        }
-    }
-
     public int keyRefCount(int vk) {
         return vk >= 1 && vk < KEY_CAPACITY ? keyRefs[vk] : 0;
     }

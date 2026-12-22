@@ -498,8 +498,10 @@ async fn a_write_cannot_slip_between_a_restores_check_and_its_queueing() {
         .expect("the restore thread checked its generation");
     let _second = rig.streaming();
     let before = rig.host().radeon.writes_noted("parity-device");
+    let write_entered = std::sync::atomic::AtomicBool::new(false);
     std::thread::scope(|scope| {
         let write = scope.spawn(|| {
+            write_entered.store(true, std::sync::atomic::Ordering::Release);
             rig.host().radeon.apply(
                 "parity-device",
                 GPU,
@@ -509,10 +511,17 @@ async fn a_write_cannot_slip_between_a_restores_check_and_its_queueing() {
                 }],
             )
         });
-        // The write waits for the restore to be queued: it has not even noted itself.
-        std::thread::sleep(Duration::from_millis(300));
-        assert_eq!(rig.host().radeon.writes_noted("parity-device"), before);
-        assert!(!write.is_finished());
+        until("write thread entered apply", || {
+            write_entered.load(std::sync::atomic::Ordering::Acquire)
+        });
+        // Wait across bounded poll turns while the restore holds the queueing lock: the write
+        // must stay blocked without noting itself.
+        let settle_deadline = Clock::now() + Duration::from_millis(120);
+        while Clock::now() < settle_deadline {
+            assert_eq!(rig.host().radeon.writes_noted("parity-device"), before);
+            assert!(!write.is_finished());
+            std::thread::sleep(Duration::from_millis(10));
+        }
         release.send(()).unwrap();
         write.join().unwrap().unwrap();
     });

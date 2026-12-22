@@ -20,6 +20,7 @@ import android.text.TextUtils;
 
 import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.grid.assets.PlaceholderArt;
+import com.limelight.utils.ShortcutHelper;
 
 import java.io.File;
 import java.io.FileNotFoundException;
@@ -27,6 +28,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.util.List;
 
+/**
+ * Read-only {@link ContentProvider} serving cached box art and generated title posters for
+ * Android TV channels and launchers.
+ */
 public class PosterContentProvider extends ContentProvider {
 
 
@@ -45,7 +50,7 @@ public class PosterContentProvider extends ContentProvider {
 
     static {
         sUriMatcher = new UriMatcher(UriMatcher.NO_MATCH);
-        sUriMatcher.addURI(AUTHORITY, BOXART_PATH, BOXART_URI_ID);
+        sUriMatcher.addURI(AUTHORITY, BOXART_PATH + "/*/*", BOXART_URI_ID);
     }
 
     @Override
@@ -54,8 +59,7 @@ public class PosterContentProvider extends ContentProvider {
         if (match == BOXART_URI_ID) {
             return openBoxArtFile(uri, mode);
         }
-        return openBoxArtFile(uri, mode);
-
+        throw new FileNotFoundException("Unsupported URI: " + uri);
     }
 
     public ParcelFileDescriptor openBoxArtFile(Uri uri, String mode) throws FileNotFoundException {
@@ -69,7 +73,8 @@ public class PosterContentProvider extends ContentProvider {
         }
         String appId = segments.get(APP_ID_PATH_INDEX);
         String uuid = segments.get(COMPUTER_UUID_PATH_INDEX);
-        if (!DiskAssetLoader.isValidCacheKey(appId) || !uuid.matches("[0-9a-fA-F-]+")) {
+        if (!DiskAssetLoader.isValidCacheKey(appId) || (!uuid.matches("[0-9a-fA-F-]+")
+                && !ShortcutHelper.validHostKey(uuid))) {
             throw new FileNotFoundException();
         }
         File file = mDiskAssetLoader.getFile(uuid, appId);

@@ -14,7 +14,10 @@ final class DualSenseHapticsQueue {
     static final int FADE_FRAMES = 96; // ~2 ms linear fade-in / fade-out at 48 kHz.
     static final int MAX_FRAMES = 3840; // 80 ms bounded backlog; evict oldest on overflow.
     private static final int MAX_SEQ_GAP_KEEP = 2; // Preserve queue across a 1-packet gap.
+    private static final int MAX_CHUNK_BYTES = 960;
+    private static final int CHUNK_POOL_SIZE = 24;
     private final ArrayDeque<Chunk> chunks = new ArrayDeque<>();
+    private final ArrayDeque<Chunk> freeChunks = new ArrayDeque<>(CHUNK_POOL_SIZE);
     private boolean haveSequence, haveNonzero, playing;
     private int sequence, queuedFrames;
     private long lastNonzero;
@@ -25,17 +28,28 @@ final class DualSenseHapticsQueue {
     private int fadeOutRemaining;
 
     private static final class Chunk {
-        final byte[] pcm;
-        final long received;
+        final byte[] pcm = new byte[MAX_CHUNK_BYTES];
+        int length;
+        long received;
         int offset;
-        Chunk(byte[] pcm, long received) {
-            this.pcm = pcm.clone();
-            this.received = received;
+    }
+
+    DualSenseHapticsQueue() {
+        for (int i = 0; i < CHUNK_POOL_SIZE; i++) {
+            freeChunks.add(new Chunk());
         }
     }
 
     synchronized void offer(int nextSequence, byte[] pcm, long now) {
-        if (pcm == null || pcm.length == 0 || pcm.length > 960 || pcm.length % 4 != 0) return;
+        if (pcm == null) return;
+        offer(nextSequence, pcm, 0, pcm.length, now);
+    }
+
+    synchronized void offer(int nextSequence, byte[] pcm, int pcmOffset, int pcmLength, long now) {
+        if (pcm == null || pcmOffset < 0 || pcmLength <= 0 || pcmLength > MAX_CHUNK_BYTES
+                || (pcmLength & 3) != 0 || pcmOffset + pcmLength > pcm.length) {
+            return;
+        }
         // Signed subtraction also handles wrap from 0xffffffff to zero.
         if (haveSequence) {
             int delta = nextSequence - sequence;
@@ -55,30 +69,45 @@ final class DualSenseHapticsQueue {
         sequence = nextSequence;
         haveSequence = true;
         boolean nonzero = false;
-        for (byte sample : pcm) nonzero |= sample != 0;
+        for (int i = 0; i < pcmLength; i++) nonzero |= pcm[pcmOffset + i] != 0;
         if (nonzero) {
             lastNonzero = now;
             haveNonzero = true;
         }
         if (!active(now)) return; // Continuous host silence must not suppress ordinary rumble.
-        enqueue(pcm, now);
+        enqueue(pcm, pcmOffset, pcmLength, now);
     }
 
     /** Queues a local test pulse without disturbing host sequence tracking. */
     synchronized void offerTest(byte[] pcm, long now) {
-        if (pcm == null || pcm.length == 0 || pcm.length > 960 || (pcm.length & 3) != 0) return;
+        if (pcm == null || pcm.length == 0 || pcm.length > MAX_CHUNK_BYTES || (pcm.length & 3) != 0) return;
         lastNonzero = now;
         haveNonzero = true;
-        enqueue(pcm, now);
+        enqueue(pcm, 0, pcm.length, now);
     }
 
-    private void enqueue(byte[] pcm, long now) {
-        int frames = pcm.length / 4;
-        chunks.addLast(new Chunk(pcm, now));
+    private void enqueue(byte[] pcm, int pcmOffset, int pcmLength, long now) {
+        int frames = pcmLength / 4;
+        Chunk slot = freeChunks.pollFirst();
+        if (slot == null) {
+            slot = new Chunk();
+        }
+        System.arraycopy(pcm, pcmOffset, slot.pcm, 0, pcmLength);
+        slot.length = pcmLength;
+        slot.received = now;
+        slot.offset = 0;
+        chunks.addLast(slot);
         queuedFrames += frames;
         while (queuedFrames > MAX_FRAMES && !chunks.isEmpty()) {
             Chunk evicted = chunks.removeFirst();
-            queuedFrames -= (evicted.pcm.length - evicted.offset) / 4;
+            queuedFrames -= (evicted.length - evicted.offset) / 4;
+            recycleChunk(evicted);
+        }
+    }
+
+    private void recycleChunk(Chunk chunk) {
+        if (freeChunks.size() < CHUNK_POOL_SIZE) {
+            freeChunks.addLast(chunk);
         }
     }
 
@@ -98,7 +127,8 @@ final class DualSenseHapticsQueue {
         if (clear) Arrays.fill(usb, (byte)0);
         while (!chunks.isEmpty() && now - chunks.peekFirst().received >= STALE_NS) {
             Chunk stale = chunks.removeFirst();
-            queuedFrames -= (stale.pcm.length - stale.offset) / 4;
+            queuedFrames -= (stale.length - stale.offset) / 4;
+            recycleChunk(stale);
         }
         if (!playing && !chunks.isEmpty()) {
             boolean ready = queuedFrames >= START_WATERMARK_FRAMES
@@ -124,7 +154,7 @@ final class DualSenseHapticsQueue {
                     }
                     break;
                 }
-                int count = Math.min(USB_FRAMES - frame, (chunk.pcm.length - chunk.offset) / 4);
+                int count = Math.min(USB_FRAMES - frame, (chunk.length - chunk.offset) / 4);
                 for (int i = 0; i < count; i++) {
                     int off = chunk.offset;
                     int rawL = (chunk.pcm[off] & 0xFF) | (chunk.pcm[off + 1] << 8);
@@ -147,7 +177,10 @@ final class DualSenseHapticsQueue {
                     frame++;
                 }
                 queuedFrames -= count;
-                if (chunk.offset == chunk.pcm.length) chunks.removeFirst();
+                if (chunk.offset == chunk.length) {
+                    chunks.removeFirst();
+                    recycleChunk(chunk);
+                }
             }
         }
         while (frame < USB_FRAMES && fadeOutRemaining > 0) {
@@ -171,7 +204,9 @@ final class DualSenseHapticsQueue {
     }
 
     private void clearSamples() {
-        chunks.clear();
+        while (!chunks.isEmpty()) {
+            recycleChunk(chunks.removeFirst());
+        }
         queuedFrames = 0;
     }
 

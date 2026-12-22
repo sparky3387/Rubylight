@@ -1,8 +1,10 @@
 <script lang="ts">
+  import { tick } from 'svelte';
   import Button from '../Button.svelte';
   import Field from '../Field.svelte';
   import AppCover from './AppCover.svelte';
   import { api } from '../../lib/api';
+  import { errorMessage as reason } from '../../lib/errors';
   import { failed } from '../../lib/feedback.svelte';
   import { coverPath } from './app';
   import { coverFromFile, searchCovers, type CoverCandidate } from './covers';
@@ -43,7 +45,6 @@
   });
   $effect(() => () => controller?.abort());
 
-  const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
   async function search(text: string) {
     controller?.abort();
@@ -74,6 +75,14 @@
   function toggleFinder() {
     open = !open;
     if (open && !query) query = name;
+    if (open) {
+      // The search field appears with the panel: bring it into view and focus it.
+      void tick().then(() => {
+        const input = document.getElementById(`${uid}-query`);
+        input?.scrollIntoView({ block: 'center' });
+        input?.focus({ preventScroll: true });
+      });
+    }
   }
 
   async function choose(candidate: CoverCandidate) {
@@ -117,53 +126,57 @@
 
 <div class="picker">
   <div class="head">
-  <div class="preview">
-    <AppCover
-      name={draft.app.name}
-      uuid={draft.saved.uuid}
-      path={path && path === savedPath ? savedPath : ''}
-      src={preview}
-      style={selectedStyle}
-      alt={name ? `Cover of ${name}` : 'Cover'}
-    />
-  </div>
-  <div class="side">
-  {#if path !== savedPath}
-    <p class="change">
-      {path
-        ? `New cover. Save to keep it${playnite ? ' and to set it in Playnite' : ''}.`
-        : 'Cover removed. Save to keep the change.'}
-    </p>
-  {:else if !path}
-    <p class="muted change">No cover. Devices show their default image.</p>
-  {/if}
+    <div class="preview">
+      <AppCover
+        name={draft.app.name}
+        uuid={draft.saved.uuid}
+        path={path && path === savedPath ? savedPath : ''}
+        src={preview}
+        style={selectedStyle}
+        alt={name ? `Cover of ${name}` : 'Cover'}
+      />
+    </div>
+    <div class="side">
+      {#if path !== savedPath}
+        <p class="change">
+          {path
+            ? `New cover. Save to keep it${playnite ? ' and to set it in Playnite' : ''}.`
+            : 'Cover removed. Save to keep the change.'}
+        </p>
+      {:else if !path}
+        <p class="muted change">No custom cover. Devices show the generated cover.</p>
+      {/if}
 
-  <div class="actions">
-    <Button size="sm" icon="search" disabled={storing !== ''} onclick={toggleFinder}>
-      {open ? 'Hide search' : 'Find cover'}
-    </Button>
-    <Button size="sm" icon="upload" busy={storing === 'upload'} disabled={storing !== ''} onclick={() => fileInput?.click()}>
-      Upload image
-    </Button>
-    <Button size="sm" variant="ghost" disabled={!path || storing !== ''} onclick={remove}>Remove cover</Button>
+      <div class="actions">
+        <Button size="sm" icon="search" disabled={storing !== ''} onclick={toggleFinder}>
+          {open ? 'Hide search' : 'Find cover'}
+        </Button>
+        <Button size="sm" icon="upload" busy={storing === 'upload'} disabled={storing !== ''} onclick={() => fileInput?.click()}>
+          Upload image
+        </Button>
+        {#if path}
+          <Button size="sm" variant="ghost" disabled={storing !== ''} onclick={remove}>Remove cover</Button>
+        {/if}
+      </div>
+    </div>
   </div>
-  <Field
-    label="Auto-generated cover style"
-    id="{uid}-cover-style"
-    hint={selectedStyle ? 'Shown whenever this app has no custom cover image.' : `Automatic picks “${COVER_STYLE_OPTIONS.find((o) => o.value === autoStyle)?.label ?? autoStyle}” from the title.`}
-  >
-    <select
+  <div class="style-field">
+    <Field
+      label="Auto-generated cover style"
       id="{uid}-cover-style"
-      class="select"
-      value={selectedStyle}
-      onchange={(event) => draft.setText('cover-style', event.currentTarget.value)}
+      hint={selectedStyle ? 'Shown whenever this app has no custom cover image.' : `Automatic picks “${COVER_STYLE_OPTIONS.find((o) => o.value === autoStyle)?.label ?? autoStyle}” from the title.`}
     >
-      {#each COVER_STYLE_OPTIONS as option (option.value)}
-        <option value={option.value}>{option.label}</option>
-      {/each}
-    </select>
-  </Field>
-  </div>
+      <select
+        id="{uid}-cover-style"
+        class="select"
+        value={selectedStyle}
+        onchange={(event) => draft.setText('cover-style', event.currentTarget.value)}
+      >
+        {#each COVER_STYLE_OPTIONS as option (option.value)}
+          <option value={option.value}>{option.label}</option>
+        {/each}
+      </select>
+    </Field>
   </div>
   <input
     bind:this={fileInput}
@@ -237,29 +250,34 @@
     gap: var(--space-4);
     min-width: 0;
   }
-  /* The cover beside its buttons, so the panel stays about as tall as General. */
+  /* The cover sits top-aligned beside its actions; the fallback style field sits cleanly below. */
   .head {
     display: grid;
-    grid-template-columns: minmax(96px, 120px) minmax(0, 1fr);
+    grid-template-columns: 76px minmax(0, 1fr);
     gap: var(--space-4);
-    align-items: end;
+    align-items: start;
   }
   .side {
     display: grid;
-    gap: var(--space-3);
+    gap: var(--space-2);
     min-width: 0;
   }
   .side .actions {
     display: grid;
     justify-items: stretch;
   }
-  @container (max-width: 260px) {
+  .style-field {
+    padding-top: var(--space-3);
+    border-top: 1px solid var(--line);
+  }
+  @container (max-width: 240px) {
     .head {
-      grid-template-columns: minmax(0, 160px);
+      grid-template-columns: minmax(0, 120px);
     }
   }
   .preview {
     width: 100%;
+    --radius: var(--radius-sm);
   }
   .change {
     font-size: var(--text-xs);

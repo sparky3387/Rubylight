@@ -30,7 +30,7 @@ mod images;
 mod share;
 
 pub use images::SharedImages;
-pub use share::{get_instance_proc_addr, SdlVulkan, ShareInfo};
+pub use share::{SdlVulkan, ShareInfo, get_instance_proc_addr};
 
 #[cfg(test)]
 use images::sharing;
@@ -62,7 +62,11 @@ pub enum PlaneHandoff {
 impl PlaneHandoff {
     /// What `SAMPLE_PLANES`'s value asks for: sampling in place, unless it is 0.
     pub fn of(value: Option<&OsStr>) -> Self {
-        if value.is_some_and(|value| value == "0") { Self::Copy } else { Self::Sample }
+        if value.is_some_and(|value| value == "0") {
+            Self::Copy
+        } else {
+            Self::Sample
+        }
     }
 
     pub fn from_environment() -> Self {
@@ -82,7 +86,9 @@ impl PlaneHandoff {
     pub fn line(self) -> String {
         match self {
             Self::Sample => "the presenter samples the decoder's plane images in place".into(),
-            Self::Copy => format!("the presenter copies the decoder's plane images ({SAMPLE_PLANES}=0)"),
+            Self::Copy => {
+                format!("the presenter copies the decoder's plane images ({SAMPLE_PLANES}=0)")
+            }
         }
     }
 }
@@ -116,6 +122,8 @@ const COMPUTE_INDEX: &CStr = c"SDL.gpu.device.vulkan.compute_queue_index";
 pub const FEATURES_PROPERTY: &CStr = c"nightjar.pyrowave.vulkan_features";
 /// Wraps a VkImage as an SDL GPU texture (the same patch).
 pub const TEXTURE_IMAGE_PROPERTY: &CStr = c"SDL.gpu.texture.create.vulkan.image";
+/// Selects which plane aspect (`COLOR` or `PLANE_0..2`) a wrapped Vulkan image's view samples (the same patch).
+pub const TEXTURE_IMAGE_ASPECT_PROPERTY: &CStr = c"SDL.gpu.texture.create.vulkan.image_aspect";
 
 /// The subgroup operations the decoder's shaders use (pyrowave.h).
 const SUBGROUP_OPS: vk::SubgroupFeatureFlags = vk::SubgroupFeatureFlags::from_raw(
@@ -162,7 +170,13 @@ impl Chain {
 
     /// The decoder's features that are on.
     pub fn features(&mut self) -> Features {
-        Features(FEATURES.iter().enumerate().filter(|(_, feature)| *(feature.field)(self) != vk::FALSE).fold(0, |bits, (bit, _)| bits | 1 << bit))
+        Features(
+            FEATURES
+                .iter()
+                .enumerate()
+                .filter(|(_, feature)| *(feature.field)(self) != vk::FALSE)
+                .fold(0, |bits, (bit, _)| bits | 1 << bit),
+        )
     }
 }
 
@@ -179,20 +193,76 @@ struct Feature {
 /// The features the SDK's decoder and Granite use (pyrowave.h and the SDK's shaders), and the one
 /// only FFmpeg's Vulkan video adds (`Features::video`), one bit each in `Features`.
 const FEATURES: [Feature; 14] = [
-    Feature { name: "subgroupSizeControl", required: true, field: |c| &mut c.v13.subgroup_size_control },
-    Feature { name: "computeFullSubgroups", required: true, field: |c| &mut c.v13.compute_full_subgroups },
-    Feature { name: "synchronization2", required: true, field: |c| &mut c.v13.synchronization2 },
-    Feature { name: "timelineSemaphore", required: true, field: |c| &mut c.v12.timeline_semaphore },
-    Feature { name: "shaderStorageImageWriteWithoutFormat", required: false, field: |c| &mut c.pdf2.features.shader_storage_image_write_without_format },
-    Feature { name: "shaderStorageImageExtendedFormats", required: false, field: |c| &mut c.pdf2.features.shader_storage_image_extended_formats },
-    Feature { name: "shaderInt16", required: false, field: |c| &mut c.pdf2.features.shader_int16 },
-    Feature { name: "storageBuffer16BitAccess", required: false, field: |c| &mut c.v11.storage_buffer16_bit_access },
-    Feature { name: "uniformAndStorageBuffer16BitAccess", required: false, field: |c| &mut c.v11.uniform_and_storage_buffer16_bit_access },
-    Feature { name: "storageBuffer8BitAccess", required: false, field: |c| &mut c.v12.storage_buffer8_bit_access },
-    Feature { name: "uniformAndStorageBuffer8BitAccess", required: false, field: |c| &mut c.v12.uniform_and_storage_buffer8_bit_access },
-    Feature { name: "shaderFloat16", required: false, field: |c| &mut c.v12.shader_float16 },
-    Feature { name: "shaderInt8", required: false, field: |c| &mut c.v12.shader_int8 },
-    Feature { name: "samplerYcbcrConversion", required: false, field: |c| &mut c.v11.sampler_ycbcr_conversion },
+    Feature {
+        name: "subgroupSizeControl",
+        required: true,
+        field: |c| &mut c.v13.subgroup_size_control,
+    },
+    Feature {
+        name: "computeFullSubgroups",
+        required: true,
+        field: |c| &mut c.v13.compute_full_subgroups,
+    },
+    Feature {
+        name: "synchronization2",
+        required: true,
+        field: |c| &mut c.v13.synchronization2,
+    },
+    Feature {
+        name: "timelineSemaphore",
+        required: true,
+        field: |c| &mut c.v12.timeline_semaphore,
+    },
+    Feature {
+        name: "shaderStorageImageWriteWithoutFormat",
+        required: false,
+        field: |c| &mut c.pdf2.features.shader_storage_image_write_without_format,
+    },
+    Feature {
+        name: "shaderStorageImageExtendedFormats",
+        required: false,
+        field: |c| &mut c.pdf2.features.shader_storage_image_extended_formats,
+    },
+    Feature {
+        name: "shaderInt16",
+        required: false,
+        field: |c| &mut c.pdf2.features.shader_int16,
+    },
+    Feature {
+        name: "storageBuffer16BitAccess",
+        required: false,
+        field: |c| &mut c.v11.storage_buffer16_bit_access,
+    },
+    Feature {
+        name: "uniformAndStorageBuffer16BitAccess",
+        required: false,
+        field: |c| &mut c.v11.uniform_and_storage_buffer16_bit_access,
+    },
+    Feature {
+        name: "storageBuffer8BitAccess",
+        required: false,
+        field: |c| &mut c.v12.storage_buffer8_bit_access,
+    },
+    Feature {
+        name: "uniformAndStorageBuffer8BitAccess",
+        required: false,
+        field: |c| &mut c.v12.uniform_and_storage_buffer8_bit_access,
+    },
+    Feature {
+        name: "shaderFloat16",
+        required: false,
+        field: |c| &mut c.v12.shader_float16,
+    },
+    Feature {
+        name: "shaderInt8",
+        required: false,
+        field: |c| &mut c.v12.shader_int8,
+    },
+    Feature {
+        name: "samplerYcbcrConversion",
+        required: false,
+        field: |c| &mut c.v11.sampler_ycbcr_conversion,
+    },
 ];
 
 /// A set of the decoder's features, bit n for `FEATURES[n]`.
@@ -201,7 +271,13 @@ pub struct Features(pub u32);
 
 impl Features {
     pub fn required() -> Self {
-        Self(FEATURES.iter().enumerate().filter(|(_, feature)| feature.required).fold(0, |bits, (bit, _)| bits | 1 << bit))
+        Self(
+            FEATURES
+                .iter()
+                .enumerate()
+                .filter(|(_, feature)| feature.required)
+                .fold(0, |bits, (bit, _)| bits | 1 << bit),
+        )
     }
 
     pub fn all() -> Self {
@@ -212,7 +288,18 @@ impl Features {
     /// vkQueueSubmit2, orders its pictures with timeline semaphores and (FFmpeg 7.1) makes a
     /// Y'CbCr conversion for its picture views.
     pub fn video() -> Self {
-        Self(FEATURES.iter().enumerate().filter(|(_, feature)| matches!(feature.name, "synchronization2" | "timelineSemaphore" | "samplerYcbcrConversion")).fold(0, |bits, (bit, _)| bits | 1 << bit))
+        Self(
+            FEATURES
+                .iter()
+                .enumerate()
+                .filter(|(_, feature)| {
+                    matches!(
+                        feature.name,
+                        "synchronization2" | "timelineSemaphore" | "samplerYcbcrConversion"
+                    )
+                })
+                .fold(0, |bits, (bit, _)| bits | 1 << bit),
+        )
     }
 
     pub fn and(self, other: Self) -> Self {
@@ -228,7 +315,12 @@ impl Features {
     }
 
     pub fn names(self) -> Vec<&'static str> {
-        FEATURES.iter().enumerate().filter(|(bit, _)| self.0 & (1 << bit) != 0).map(|(_, feature)| feature.name).collect()
+        FEATURES
+            .iter()
+            .enumerate()
+            .filter(|(bit, _)| self.0 & (1 << bit) != 0)
+            .map(|(_, feature)| feature.name)
+            .collect()
     }
 }
 
@@ -260,16 +352,27 @@ fn rank(kind: vk::PhysicalDeviceType) -> u32 {
 /// operations and the required features. The optional features asked for are the ones they all
 /// have, so no device SDL could pick is refused for them.
 pub fn plan(devices: &[DeviceCaps]) -> Result<Features, String> {
-    let best = devices.iter().map(|device| rank(device.kind)).max().ok_or("Vulkan lists no devices")?;
+    let best = devices
+        .iter()
+        .map(|device| rank(device.kind))
+        .max()
+        .ok_or("Vulkan lists no devices")?;
     let mut features = Features::all();
     for device in devices.iter().filter(|device| rank(device.kind) == best) {
         let name = &device.name;
         if device.api < vk::API_VERSION_1_3 {
-            return Err(format!("{name} supports Vulkan {}.{}, sharing it needs 1.3", vk::api_version_major(device.api), vk::api_version_minor(device.api)));
+            return Err(format!(
+                "{name} supports Vulkan {}.{}, sharing it needs 1.3",
+                vk::api_version_major(device.api),
+                vk::api_version_minor(device.api)
+            ));
         }
         let ops = SUBGROUP_OPS & !device.subgroup_ops;
         if !ops.is_empty() {
-            return Err(format!("{name} lacks subgroup operations (missing bits {:#x} of VkSubgroupFeatureFlags)", ops.as_raw()));
+            return Err(format!(
+                "{name} lacks subgroup operations (missing bits {:#x} of VkSubgroupFeatureFlags)",
+                ops.as_raw()
+            ));
         }
         let missing = Features::required().without(device.supported);
         if !missing.is_empty() {
@@ -293,13 +396,24 @@ pub fn plan_video(devices: &[DeviceCaps]) -> Result<crate::vulkan_video::Extensi
 
 /// `plan_video` for the `wanted` extensions (`Extensions::wanted`): the video ones that decode a
 /// codec and the import ones, those that are wanted.
-pub fn plan_video_for(devices: &[DeviceCaps], wanted: crate::vulkan_video::Extensions) -> Result<crate::vulkan_video::Extensions, String> {
-    let best = devices.iter().map(|device| rank(device.kind)).max().ok_or("Vulkan lists no devices")?;
+pub fn plan_video_for(
+    devices: &[DeviceCaps],
+    wanted: crate::vulkan_video::Extensions,
+) -> Result<crate::vulkan_video::Extensions, String> {
+    let best = devices
+        .iter()
+        .map(|device| rank(device.kind))
+        .max()
+        .ok_or("Vulkan lists no devices")?;
     let mut video = crate::vulkan_video::Extensions(u32::MAX);
     for device in devices.iter().filter(|device| rank(device.kind) == best) {
         let name = &device.name;
         if device.api < vk::API_VERSION_1_3 {
-            return Err(format!("{name} supports Vulkan {}.{}, FFmpeg's Vulkan video needs 1.3", vk::api_version_major(device.api), vk::api_version_minor(device.api)));
+            return Err(format!(
+                "{name} supports Vulkan {}.{}, FFmpeg's Vulkan video needs 1.3",
+                vk::api_version_major(device.api),
+                vk::api_version_minor(device.api)
+            ));
         }
         let missing = Features::video().without(device.supported);
         if !missing.is_empty() {
@@ -309,6 +423,11 @@ pub fn plan_video_for(devices: &[DeviceCaps], wanted: crate::vulkan_video::Exten
     }
     let video = video.and(wanted);
     let (usable, mapping, interop) = (video.usable(), video.mapping(), video.interop());
+    let foreign = if !mapping.is_empty() {
+        video.foreign_queue()
+    } else {
+        crate::vulkan_video::Extensions::default()
+    };
     // Interop alone is enough: NVDEC's pictures are copied into the device by CUDA (`CudaMap`),
     // and with no video or import extensions neither Vulkan video (`device_context` checks
     // `usable`) nor VAAPI's mapping (`map_plan` checks `mapping`) is tried on it.
@@ -319,18 +438,25 @@ pub fn plan_video_for(devices: &[DeviceCaps], wanted: crate::vulkan_video::Exten
             "the Vulkan devices SDL picks from lack the video decoding extensions, the DMA-BUF import ones and the CUDA interop ones".into()
         });
     }
-    Ok(crate::vulkan_video::Extensions(usable.0 | mapping.0 | interop.0))
+    Ok(crate::vulkan_video::Extensions(
+        usable.0 | mapping.0 | interop.0 | foreign.0,
+    ))
 }
 
 /// The video extensions the GPU renderer's request would ask for (`plan_video` of the devices the
 /// loader lists), or why Vulkan video cannot be used: a plan without the video decoding extensions
 /// (the CUDA interop ones alone) is no Vulkan video.
 pub fn video_devices() -> Result<crate::vulkan_video::Extensions, String> {
-    vulkan_video_of(plan_video_for(&query_devices()?, crate::vulkan_video::Extensions::wanted(true, false)))
+    vulkan_video_of(plan_video_for(
+        &query_devices()?,
+        crate::vulkan_video::Extensions::wanted(true, false),
+    ))
 }
 
 /// `video_devices` of a plan: only one with the video decoding extensions decodes with Vulkan video.
-fn vulkan_video_of(planned: Result<crate::vulkan_video::Extensions, String>) -> Result<crate::vulkan_video::Extensions, String> {
+fn vulkan_video_of(
+    planned: Result<crate::vulkan_video::Extensions, String>,
+) -> Result<crate::vulkan_video::Extensions, String> {
     let planned = planned?;
     if planned.usable().is_empty() {
         return Err("the Vulkan devices SDL picks from lack the video decoding extensions".into());
@@ -342,17 +468,36 @@ fn vulkan_video_of(planned: Result<crate::vulkan_video::Extensions, String>) -> 
 fn query_devices() -> Result<Vec<DeviceCaps>, String> {
     // SAFETY: Plain Vulkan calls on handles made here; the instance is destroyed before returning.
     unsafe {
-        let entry = ash::Entry::load().map_err(|e| format!("libvulkan.so.1 cannot be loaded ({e})"))?;
-        let version = entry.try_enumerate_instance_version().ok().flatten().unwrap_or(vk::API_VERSION_1_0);
+        let entry =
+            ash::Entry::load().map_err(|e| format!("libvulkan.so.1 cannot be loaded ({e})"))?;
+        let version = entry
+            .try_enumerate_instance_version()
+            .ok()
+            .flatten()
+            .unwrap_or(vk::API_VERSION_1_0);
         if version < vk::API_VERSION_1_3 {
-            return Err(format!("the Vulkan loader supports {}.{}, sharing the renderer's device needs 1.3", vk::api_version_major(version), vk::api_version_minor(version)));
+            return Err(format!(
+                "the Vulkan loader supports {}.{}, sharing the renderer's device needs 1.3",
+                vk::api_version_major(version),
+                vk::api_version_minor(version)
+            ));
         }
         let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
         let instance = entry
-            .create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None)
+            .create_instance(
+                &vk::InstanceCreateInfo::default().application_info(&app),
+                None,
+            )
             .map_err(|e| format!("the Vulkan loader cannot create an instance ({e})"))?;
-        let devices = instance.enumerate_physical_devices().map_err(|e| format!("Vulkan lists no devices ({e})"));
-        let caps = devices.map(|devices| devices.into_iter().map(|device| caps_of(&instance, device)).collect());
+        let devices = instance
+            .enumerate_physical_devices()
+            .map_err(|e| format!("Vulkan lists no devices ({e})"));
+        let caps = devices.map(|devices| {
+            devices
+                .into_iter()
+                .map(|device| caps_of(&instance, device))
+                .collect()
+        });
         instance.destroy_instance(None);
         caps
     }
@@ -371,7 +516,10 @@ pub unsafe fn caps_of(instance: &ash::Instance, device: vk::PhysicalDevice) -> D
     }
     let properties = properties.properties;
     DeviceCaps {
-        name: properties.device_name_as_c_str().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default(),
+        name: properties
+            .device_name_as_c_str()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default(),
         kind: properties.device_type,
         api: properties.api_version,
         subgroup_ops: subgroup.supported_operations,
@@ -402,17 +550,29 @@ impl RendererRequest {
         // pictures are not to be mapped.
         let wanted = crate::vulkan_video::Extensions::wanted(
             crate::vulkan_video::Choice::from_environment() != crate::vulkan_video::Choice::Off,
-            crate::vulkan_video::map_switched_on(std::env::var_os(crate::vulkan_video::MAP_ENVIRONMENT).as_deref()),
+            crate::vulkan_video::map_switched_on(
+                std::env::var_os(crate::vulkan_video::MAP_ENVIRONMENT).as_deref(),
+            ),
         );
-        let (features, video) = Self::halves(pyrowave.then(|| plan(&devices)), video.then(|| plan_video_for(&devices, wanted)))?;
+        let (features, video) = Self::halves(
+            pyrowave.then(|| plan(&devices)),
+            video.then(|| plan_video_for(&devices, wanted)),
+        )?;
         let mut chain = Chain::new();
         chain.enable(features);
         let extensions = video.names().iter().map(|name| name.as_ptr()).collect();
-        let mut request = Box::new(Self { features, video, chain, extensions, options: SDL_GPUVulkanOptions::default() });
+        let mut request = Box::new(Self {
+            features,
+            video,
+            chain,
+            extensions,
+            options: SDL_GPUVulkanOptions::default(),
+        });
         request.options.vulkan_api_version = vk::API_VERSION_1_3;
         // SDL reads the Vulkan 1.0 features from their own pointer and the 1.1 to 1.3 structs from the list.
         request.options.feature_list = (&raw mut request.chain.v11).cast();
-        request.options.vulkan_10_physical_device_features = (&raw mut request.chain.pdf2.features).cast();
+        request.options.vulkan_10_physical_device_features =
+            (&raw mut request.chain.pdf2.features).cast();
         request.options.device_extension_count = request.extensions.len() as u32;
         request.options.device_extension_names = request.extensions.as_mut_ptr();
         Ok(request)
@@ -423,25 +583,38 @@ impl RendererRequest {
     /// Vulkan video's); without PyroWave's, only the ones Vulkan video needs; without video, no
     /// extensions, PyroWave's plan alone. A wanted half that is missing is logged; an error when
     /// no half is left.
-    fn halves(pyrowave: Option<Result<Features, String>>, video: Option<Result<crate::vulkan_video::Extensions, String>>) -> Result<(Features, crate::vulkan_video::Extensions), String> {
+    fn halves(
+        pyrowave: Option<Result<Features, String>>,
+        video: Option<Result<crate::vulkan_video::Extensions, String>>,
+    ) -> Result<(Features, crate::vulkan_video::Extensions), String> {
         match (pyrowave, video) {
-            (Some(Ok(features)), Some(Ok(video))) => Ok((Features(features.0 | Features::video().0), video)),
+            (Some(Ok(features)), Some(Ok(video))) => {
+                Ok((Features(features.0 | Features::video().0), video))
+            }
             (Some(Ok(features)), video) => {
                 if let Some(Err(why)) = video {
-                    crate::vulkan_video::note(&format!("the GPU renderer is made without Vulkan video: {why}"));
+                    crate::vulkan_video::note(&format!(
+                        "the GPU renderer is made without Vulkan video: {why}"
+                    ));
                 }
                 Ok((features, Default::default()))
             }
             (pyrowave, Some(Ok(video))) => {
                 if let Some(Err(why)) = pyrowave {
-                    note(&format!("the GPU renderer is made without PyroWave's Vulkan features, so PyroWave GPU decoding will read its planes back: {why}"));
+                    note(&format!(
+                        "the GPU renderer is made without PyroWave's Vulkan features, so PyroWave GPU decoding will read its planes back: {why}"
+                    ));
                 }
                 Ok((Features::video(), video))
             }
-            (Some(Err(pyrowave)), Some(Err(video))) => Err(format!("{pyrowave}; and for Vulkan video, {video}")),
+            (Some(Err(pyrowave)), Some(Err(video))) => {
+                Err(format!("{pyrowave}; and for Vulkan video, {video}"))
+            }
             (Some(Err(pyrowave)), None) => Err(pyrowave),
             (None, Some(Err(video))) => Err(format!("for Vulkan video, {video}")),
-            (None, None) => Err("neither PyroWave nor Vulkan video decodes on the renderer's device".into()),
+            (None, None) => {
+                Err("neither PyroWave nor Vulkan video decodes on the renderer's device".into())
+            }
         }
     }
 
@@ -474,13 +647,21 @@ impl RendererRequest {
     pub unsafe fn mark(&self, renderer: *mut SDL_Renderer) -> bool {
         // SAFETY: Caller guarantees `renderer` is a live SDL renderer created with `options`.
         unsafe {
-            let device: *mut SDL_GPUDevice = crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER).cast();
+            let device: *mut SDL_GPUDevice =
+                crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER).cast();
             if device.is_null() || driver_of(device) != "vulkan" {
                 return false;
             }
             let props = SDL_GetGPUDeviceProperties(device);
-            SDL_SetNumberProperty(props, FEATURES_PROPERTY.as_ptr(), i64::from(self.features.0))
-                && SDL_SetNumberProperty(props, crate::vulkan_video::EXTENSIONS_PROPERTY.as_ptr(), i64::from(self.video.0))
+            SDL_SetNumberProperty(
+                props,
+                FEATURES_PROPERTY.as_ptr(),
+                i64::from(self.features.0),
+            ) && SDL_SetNumberProperty(
+                props,
+                crate::vulkan_video::EXTENSIONS_PROPERTY.as_ptr(),
+                i64::from(self.video.0),
+            )
         }
     }
 }
@@ -494,7 +675,11 @@ unsafe fn driver_of(device: *mut SDL_GPUDevice) -> String {
     // SAFETY: Caller guarantees `device` is a live SDL GPU device.
     unsafe {
         let driver = SDL_GetGPUDeviceDriver(device);
-        if driver.is_null() { String::new() } else { CStr::from_ptr(driver).to_string_lossy().into_owned() }
+        if driver.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(driver).to_string_lossy().into_owned()
+        }
     }
 }
 

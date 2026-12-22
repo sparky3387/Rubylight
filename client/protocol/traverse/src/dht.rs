@@ -2,7 +2,7 @@
 //! items: `get` and `put` of a value signed with an Ed25519 key, named by the SHA-1 of the key
 //! and a salt. [`Lookup`] is the iterative search towards a target, without IO.
 
-use crate::{bencode::Value, Millis};
+use crate::{Millis, bencode::Value};
 use std::{
     cmp::Ordering,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
@@ -19,6 +19,14 @@ pub const ALPHA: usize = 4;
 pub const QUERY_TIMEOUT: Millis = 2_000;
 /// The largest value BEP 44 stores.
 pub const MAX_VALUE: usize = 1000;
+/// Largest KRPC datagram we parse (standard BEP 44 replies are well under 2 KiB).
+const MAX_KRPC_BYTES: usize = 4096;
+/// Maximum compact `nodes`/`nodes6` entries parsed per reply (standard BEP 5 sends `K = 8`).
+const MAX_REPLY_NODES: usize = K * 4;
+/// Maximum candidates allowed per IP address in a single [`Lookup`] (anti-eclipse/reflection).
+const MAX_CANDIDATES_PER_IP: usize = 2;
+/// Maximum total outbound queries per [`Lookup`] (bounds reflection/amplification).
+pub(crate) const MAX_LOOKUP_QUERIES: usize = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Node {
@@ -182,14 +190,25 @@ pub fn is_krpc(datagram: &[u8]) -> bool {
     datagram.first() == Some(&b'd')
 }
 
-/// Whether `ip` is routable on the public internet (rejects loopback, private, link-local,
-/// multicast, broadcast, unspecified, and documentation/benchmark ranges for DHT nodes).
+/// Whether `ip` is routable on the public internet (rejects loopback, private, CGNAT,
+/// link-local, multicast, broadcast, unspecified, reserved, and documentation/benchmark ranges).
 fn is_public_dht_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
-            !v4.is_unspecified()
+            let octets = v4.octets();
+            let this_network = octets[0] == 0;
+            let cgnat = octets[0] == 100 && (octets[1] & 0xc0) == 64;
+            let ietf_protocol = octets[0] == 192 && octets[1] == 0 && octets[2] == 0;
+            let benchmarking = octets[0] == 198 && (octets[1] & 0xfe) == 18;
+            let reserved = octets[0] >= 240;
+            !this_network
+                && !v4.is_unspecified()
                 && !v4.is_loopback()
                 && !v4.is_private()
+                && !cgnat
+                && !ietf_protocol
+                && !benchmarking
+                && !reserved
                 && !v4.is_link_local()
                 && !v4.is_multicast()
                 && !v4.is_broadcast()
@@ -199,19 +218,37 @@ fn is_public_dht_ip(ip: IpAddr) -> bool {
             if let Some(mapped) = v6.to_ipv4_mapped() {
                 return is_public_dht_ip(IpAddr::V4(mapped));
             }
-            let seg0 = v6.segments()[0];
-            let unique_local = (seg0 & 0xfe00) == 0xfc00;
-            let link_local = (seg0 & 0xffc0) == 0xfe80;
+            let seg = v6.segments();
+            let unique_local = (seg[0] & 0xfe00) == 0xfc00;
+            let link_local = (seg[0] & 0xffc0) == 0xfe80;
+            let site_local = (seg[0] & 0xffc0) == 0xfec0;
+            let documentation = seg[0] == 0x2001 && seg[1] == 0x0db8;
+            let discard_only = seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0;
+            let nat64_well_known = seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0;
+            let nat64_local = seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001;
             !v6.is_unspecified()
                 && !v6.is_loopback()
                 && !v6.is_multicast()
                 && !unique_local
                 && !link_local
+                && !site_local
+                && !documentation
+                && !discard_only
+                && !nat64_well_known
+                && !nat64_local
         }
     }
 }
 
 pub fn parse(datagram: &[u8]) -> Option<Message> {
+    if datagram.len() > MAX_KRPC_BYTES {
+        return None;
+    }
     let message = crate::bencode::decode(datagram)?;
     let tid = message.get(b"t")?.as_bytes()?.to_vec();
     match message.get(b"y")?.as_bytes()? {
@@ -220,24 +257,40 @@ pub fn parse(datagram: &[u8]) -> Option<Message> {
             let fixed = |key: &[u8]| r.get(key).and_then(Value::as_bytes);
             let mut nodes = Vec::new();
             if let Some(compact) = fixed(b"nodes") {
-                nodes.extend(compact.as_chunks::<26>().0.iter().map(|chunk| Node {
-                    id: chunk[..20].try_into().unwrap(),
-                    address: SocketAddr::new(
-                        IpAddr::V4(Ipv4Addr::new(chunk[20], chunk[21], chunk[22], chunk[23])),
-                        u16::from_be_bytes([chunk[24], chunk[25]]),
-                    ),
-                }));
+                nodes.extend(
+                    compact
+                        .as_chunks::<26>()
+                        .0
+                        .iter()
+                        .take(MAX_REPLY_NODES)
+                        .map(|chunk| Node {
+                            id: chunk[..20].try_into().unwrap(),
+                            address: SocketAddr::new(
+                                IpAddr::V4(Ipv4Addr::new(
+                                    chunk[20], chunk[21], chunk[22], chunk[23],
+                                )),
+                                u16::from_be_bytes([chunk[24], chunk[25]]),
+                            ),
+                        }),
+                );
             }
             if let Some(compact) = fixed(b"nodes6") {
-                nodes.extend(compact.as_chunks::<38>().0.iter().map(|chunk| Node {
-                    id: chunk[..20].try_into().unwrap(),
-                    address: SocketAddr::new(
-                        IpAddr::V6(Ipv6Addr::from(
-                            <[u8; 16]>::try_from(&chunk[20..36]).unwrap(),
-                        )),
-                        u16::from_be_bytes([chunk[36], chunk[37]]),
-                    ),
-                }));
+                nodes.extend(
+                    compact
+                        .as_chunks::<38>()
+                        .0
+                        .iter()
+                        .take(MAX_REPLY_NODES)
+                        .map(|chunk| Node {
+                            id: chunk[..20].try_into().unwrap(),
+                            address: SocketAddr::new(
+                                IpAddr::V6(Ipv6Addr::from(
+                                    <[u8; 16]>::try_from(&chunk[20..36]).unwrap(),
+                                )),
+                                u16::from_be_bytes([chunk[36], chunk[37]]),
+                            ),
+                        }),
+                );
             }
             nodes.retain(|node| node.address.port() != 0 && is_public_dht_ip(node.address.ip()));
             Some(Message::Reply {
@@ -297,6 +350,7 @@ pub struct Lookup {
     target: Id,
     candidates: Vec<Candidate>,
     next_tid: u16,
+    queries_sent: usize,
 }
 
 impl Lookup {
@@ -320,6 +374,7 @@ impl Lookup {
             target,
             candidates,
             next_tid: first_tid,
+            queries_sent: 0,
         }
     }
 
@@ -357,7 +412,7 @@ impl Lookup {
         // Only the K closest that have not failed are worth asking.
         let mut considered = 0;
         for index in 0..self.candidates.len() {
-            if in_flight >= ALPHA || considered >= K {
+            if in_flight >= ALPHA || considered >= K || self.queries_sent >= MAX_LOOKUP_QUERIES {
                 break;
             }
             match self.candidates[index].state {
@@ -368,6 +423,7 @@ impl Lookup {
                     self.candidates[index].state = State::Asked { tid, at: now };
                     out.push((self.candidates[index].address, tid));
                     in_flight += 1;
+                    self.queries_sent += 1;
                 }
                 _ => {}
             }
@@ -391,25 +447,50 @@ impl Lookup {
         if candidate.id.is_none() {
             candidate.id = reply.id;
         }
-        for node in &reply.nodes {
+        for node in reply.nodes.iter().take(MAX_REPLY_NODES) {
             if node.address.is_ipv4() != from.is_ipv4() {
                 continue;
             }
-            if !self
+            if self
                 .candidates
                 .iter()
                 .any(|known| known.address == node.address || known.id == Some(node.id))
             {
-                self.candidates.push(Candidate {
-                    id: Some(node.id),
-                    address: node.address,
-                    state: State::Fresh,
-                });
+                continue;
             }
+            let same_ip = self
+                .candidates
+                .iter()
+                .filter(|known| known.address.ip() == node.address.ip())
+                .count();
+            if same_ip >= MAX_CANDIDATES_PER_IP {
+                continue;
+            }
+            self.candidates.push(Candidate {
+                id: Some(node.id),
+                address: node.address,
+                state: State::Fresh,
+            });
         }
-        // Bounded memory: the closest few hundred are plenty.
+        // Bounded memory: never let unverified `Fresh` entries from a hostile reply evict
+        // already `Answered` (token-holding) or in-flight `Asked` nodes.
         if self.candidates.len() > 256 {
-            self.sort();
+            let target = self.target;
+            let state_rank = |state: &State| match state {
+                State::Answered { .. } | State::Asked { .. } => 0u8,
+                State::Fresh => 1u8,
+                State::Failed => 2u8,
+            };
+            self.candidates.sort_by(|a, b| {
+                state_rank(&a.state)
+                    .cmp(&state_rank(&b.state))
+                    .then_with(|| match (&a.id, &b.id) {
+                        (Some(x), Some(y)) => closer(&target, x, y),
+                        (Some(_), None) => Ordering::Less,
+                        (None, Some(_)) => Ordering::Greater,
+                        (None, None) => Ordering::Equal,
+                    })
+            });
             self.candidates.truncate(256);
         }
         true
@@ -429,8 +510,19 @@ impl Lookup {
         }
     }
 
-    /// Done when nothing is in flight and the K closest live nodes have answered.
+    /// Done when nothing is in flight and either the K closest live nodes have answered or
+    /// the total query budget has been exhausted.
     pub fn done(&mut self) -> bool {
+        if self
+            .candidates
+            .iter()
+            .any(|c| matches!(c.state, State::Asked { .. }))
+        {
+            return false;
+        }
+        if self.queries_sent >= MAX_LOOKUP_QUERIES {
+            return true;
+        }
         self.sort();
         let mut live = self
             .candidates
@@ -438,10 +530,6 @@ impl Lookup {
             .filter(|c| c.state != State::Failed)
             .take(K);
         live.all(|c| matches!(c.state, State::Answered { .. }))
-            && !self
-                .candidates
-                .iter()
-                .any(|c| matches!(c.state, State::Asked { .. }))
     }
 
     /// The closest nodes that answered with a write token, for a put.
@@ -485,10 +573,7 @@ impl Newest {
             return;
         }
         if let Some(item) = reply.item(salt)
-            && self
-                .item
-                .as_ref()
-                .is_none_or(|known| item.seq > known.seq)
+            && self.item.as_ref().is_none_or(|known| item.seq > known.seq)
         {
             self.item = Some(item);
         }
@@ -709,6 +794,187 @@ mod tests {
             panic!("expected reply");
         };
         assert_eq!(reply.nodes.len(), 1);
-        assert_eq!(reply.nodes[0].address, SocketAddr::from(([93, 184, 216, 34], 6881)));
+        assert_eq!(
+            reply.nodes[0].address,
+            SocketAddr::from(([93, 184, 216, 34], 6881))
+        );
+    }
+
+    #[test]
+    fn parse_rejects_special_use_ips_oversized_datagrams_and_excess_nodes() {
+        let mut raw_v4 = Vec::new();
+        for addr in [
+            SocketAddr::from(([0, 1, 2, 3], 6881)),
+            SocketAddr::from(([100, 64, 0, 1], 6881)),
+            SocketAddr::from(([100, 127, 255, 254], 6881)),
+            SocketAddr::from(([198, 18, 0, 1], 6881)),
+            SocketAddr::from(([192, 0, 0, 1], 6881)),
+            SocketAddr::from(([240, 0, 0, 1], 6881)),
+            SocketAddr::from(([93, 184, 216, 34], 6881)),
+        ] {
+            raw_v4.extend(compact(&[(id(1), addr)]));
+        }
+        let mut raw_v6 = Vec::new();
+        for ip in [
+            "2001:db8::1",
+            "fec0::1",
+            "100::1",
+            "64:ff9b::1",
+            "64:ff9b:1::1",
+            "2606:4700:4700::1111",
+        ] {
+            let v6: Ipv6Addr = ip.parse().unwrap();
+            raw_v6.extend_from_slice(&id(2));
+            raw_v6.extend_from_slice(&v6.octets());
+            raw_v6.extend_from_slice(&6881u16.to_be_bytes());
+        }
+        let datagram = Value::dict([
+            ("t", Value::bytes(*b"bb")),
+            ("y", Value::bytes(*b"r")),
+            (
+                "r",
+                Value::dict([
+                    ("id", Value::bytes(id(3))),
+                    ("nodes", Value::bytes(raw_v4)),
+                    ("nodes6", Value::bytes(raw_v6)),
+                ]),
+            ),
+        ])
+        .encode();
+        let Some(Message::Reply { reply, .. }) = parse(&datagram) else {
+            panic!("expected reply");
+        };
+        assert_eq!(
+            reply.nodes,
+            vec![
+                Node {
+                    id: id(1),
+                    address: SocketAddr::from(([93, 184, 216, 34], 6881)),
+                },
+                Node {
+                    id: id(2),
+                    address: "[2606:4700:4700::1111]:6881".parse().unwrap(),
+                },
+            ]
+        );
+
+        // Oversized KRPC datagrams are rejected before bencode decoding.
+        let huge = vec![b'd'; MAX_KRPC_BYTES + 1];
+        assert_eq!(parse(&huge), None);
+
+        // Excess nodes in a single reply are bounded to MAX_REPLY_NODES.
+        let mut many_nodes = Vec::new();
+        for i in 1..=(MAX_REPLY_NODES + 20) {
+            let mut node_id = [0u8; 20];
+            node_id[0] = i as u8;
+            let addr = SocketAddr::from(([93, 184, 216, i as u8], 6881));
+            many_nodes.extend(compact(&[(node_id, addr)]));
+        }
+        let capped = Value::dict([
+            ("t", Value::bytes(*b"cc")),
+            ("y", Value::bytes(*b"r")),
+            (
+                "r",
+                Value::dict([
+                    ("id", Value::bytes(id(4))),
+                    ("nodes", Value::bytes(many_nodes)),
+                ]),
+            ),
+        ])
+        .encode();
+        let Some(Message::Reply { reply, .. }) = parse(&capped) else {
+            panic!("expected reply");
+        };
+        assert_eq!(reply.nodes.len(), MAX_REPLY_NODES);
+    }
+
+    #[test]
+    fn lookup_caps_per_ip_preserves_answered_nodes_and_enforces_query_budget() {
+        let target = [0u8; 20];
+        let router = SocketAddr::from(([93, 184, 216, 200], 6881));
+        let mut lookup = Lookup::new(target, &[router], 0);
+        let queries = lookup.poll(0);
+        assert_eq!(queries.len(), 1);
+        let (to, tid) = queries[0];
+        assert_eq!(to, router);
+
+        // One IP pretending to be 10 distinct nodes is capped to MAX_CANDIDATES_PER_IP.
+        let flood_ip = Ipv4Addr::new(93, 184, 216, 50);
+        let same_ip_nodes: Vec<Node> = (0..10u16)
+            .map(|p| {
+                let mut nid = [0x80; 20];
+                nid[19] = p as u8;
+                Node {
+                    id: nid,
+                    address: SocketAddr::new(IpAddr::V4(flood_ip), 7000 + p),
+                }
+            })
+            .collect();
+        let reply = Reply {
+            id: Some([0xff; 20]),
+            nodes: same_ip_nodes,
+            token: Some(b"router-tok".to_vec()),
+            ..Reply::default()
+        };
+        assert!(lookup.on_reply(&tid, to, &reply));
+        assert_eq!(
+            lookup
+                .candidates
+                .iter()
+                .filter(|c| c.address.ip() == IpAddr::V4(flood_ip))
+                .count(),
+            MAX_CANDIDATES_PER_IP
+        );
+
+        // Now flood replies with >256 distinct IPs carrying fabricated IDs closer to target
+        // than `router` ([0xff; 20]): `router` (Answered with token) must NOT be evicted,
+        // and the lookup must terminate once MAX_LOOKUP_QUERIES is reached.
+        let mut next_ip = 1u32;
+        let mut now = 100u64;
+        let mut total_queries = 1usize;
+        while !lookup.done() {
+            let batch = lookup.poll(now);
+            total_queries += batch.len();
+            assert!(
+                total_queries <= MAX_LOOKUP_QUERIES,
+                "exceeded MAX_LOOKUP_QUERIES: {total_queries}"
+            );
+            for (peer, qtid) in batch {
+                let mut fabricated = Vec::new();
+                for _ in 0..MAX_REPLY_NODES {
+                    let ip_idx = next_ip;
+                    next_ip += 1;
+                    // Strictly decreasing XOR distance toward `target = [0; 20]` simulates an
+                    // adversarial infinite-descent Sybil chain.
+                    let mut nid = [0u8; 20];
+                    nid[16..20].copy_from_slice(&(u32::MAX - ip_idx).to_be_bytes());
+                    let ip = Ipv4Addr::new(
+                        93,
+                        ((ip_idx >> 16) & 0xff) as u8,
+                        ((ip_idx >> 8) & 0xff) as u8,
+                        (ip_idx & 0xff).max(1) as u8,
+                    );
+                    fabricated.push(Node {
+                        id: nid,
+                        address: SocketAddr::new(IpAddr::V4(ip), 6881),
+                    });
+                }
+                let mut peer_id = [0x40; 20];
+                peer_id[16..20].copy_from_slice(&(total_queries as u32).to_be_bytes());
+                let rep = Reply {
+                    id: Some(peer_id),
+                    nodes: fabricated,
+                    token: None,
+                    ..Reply::default()
+                };
+                assert!(lookup.on_reply(&qtid, peer, &rep));
+            }
+            now += 10;
+        }
+        assert_eq!(total_queries, MAX_LOOKUP_QUERIES);
+        assert!(
+            lookup.writable().iter().any(|(addr, _)| *addr == router),
+            "answered router with token was evicted by unverified fresh nodes"
+        );
     }
 }

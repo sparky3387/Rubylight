@@ -2,15 +2,15 @@
 //! over D-Bus on Linux, `pmset` on macOS), re-exporting pure types from
 //! `nightjar-desktop-config::power_types`.
 
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{Receiver, channel};
 
 pub use nightjar_desktop_config::power_types::Offer;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use nightjar_desktop_config::power_types::PowerAction;
 #[cfg(any(target_os = "linux", test))]
 use nightjar_desktop_config::power_types::logind_offer;
 #[cfg(any(windows, test))]
 use nightjar_desktop_config::power_types::windows_offers;
-#[cfg(any(target_os = "linux", target_os = "macos", test))]
-use nightjar_desktop_config::power_types::PowerAction;
 
 /// What this PC offers, asked off the UI thread; `waker` wakes the UI once it is known.
 pub fn probe(waker: crate::hosts::Waker) -> Receiver<Vec<Offer>> {
@@ -55,7 +55,7 @@ fn offers() -> Vec<Offer> {
 
 #[cfg(target_os = "linux")]
 fn offers() -> Vec<Offer> {
-    use zbus::blocking::{connection::Builder, Proxy};
+    use zbus::blocking::{Proxy, connection::Builder};
     let manager = (|| -> zbus::Result<Proxy<'static>> {
         let connection = Builder::system()?
             .method_timeout(std::time::Duration::from_secs(5))
@@ -97,12 +97,15 @@ fn perform(offer: Offer) -> Result<(), String> {
     enable_shutdown_privilege()?;
     match action.shutdown_flags() {
         Some(flags) => {
-            let reason = SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED;
+            let reason =
+                SHTDN_REASON_MAJOR_OTHER | SHTDN_REASON_MINOR_OTHER | SHTDN_REASON_FLAG_PLANNED;
             // SAFETY: no machine name (this PC) and no message; plain values otherwise.
             let error = unsafe { InitiateShutdownW(None, None, 0, SHUTDOWN_FLAGS(flags), reason) };
             match error {
                 0 => Ok(()),
-                code => Err(windows::core::Error::from(windows::core::HRESULT::from_win32(code)).message()),
+                code => Err(
+                    windows::core::Error::from(windows::core::HRESULT::from_win32(code)).message(),
+                ),
             }
         }
         // SAFETY: plain values: sleep, not hibernate, not forced, wake events stay on.
@@ -116,17 +119,23 @@ fn perform(offer: Offer) -> Result<(), String> {
 #[cfg(windows)]
 fn enable_shutdown_privilege() -> Result<(), String> {
     use windows::Win32::Foundation::{
-        CloseHandle, GetLastError, ERROR_NOT_ALL_ASSIGNED, HANDLE, LUID,
+        CloseHandle, ERROR_NOT_ALL_ASSIGNED, GetLastError, HANDLE, LUID,
     };
     use windows::Win32::Security::{
-        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED,
+        AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED,
         SE_SHUTDOWN_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
     };
     use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
     let mut token = HANDLE::default();
     // SAFETY: the pseudo handle of this process and a handle to fill in.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token) }
-        .map_err(|e| e.message())?;
+    unsafe {
+        OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        )
+    }
+    .map_err(|e| e.message())?;
     let result = (|| {
         let mut luid = LUID::default();
         // SAFETY: a constant privilege name and a LUID to fill in.
@@ -153,9 +162,41 @@ fn enable_shutdown_privilege() -> Result<(), String> {
     result
 }
 
+/// A friendly logind failure line: timeouts mean the password prompt was never answered (the
+/// interactive wait is bounded, currently 120 s, with no cancel), refusals mean logind said
+/// no; raw zbus text stays in the log line for diagnosis.
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn logind_error_text(error: &str, interactive: bool) -> String {
+    let lower = error.to_ascii_lowercase();
+    let plain = if lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("timedout")
+    {
+        if interactive {
+            "logind did not answer in time — the authentication prompt may have been missed or timed out. Nothing was done."
+        } else {
+            "logind did not answer in time. Nothing was done."
+        }
+    } else if lower.contains("accessdenied")
+        || lower.contains("not authorized")
+        || lower.contains("authentication")
+    {
+        "logind refused: this user is not allowed to do that right now."
+    } else if lower.contains("no such")
+        || lower.contains("serviceunknown")
+        || lower.contains("not found")
+        || lower.contains("was not provided")
+    {
+        "logind is not available on this system."
+    } else {
+        return format!("logind failed: {error}");
+    };
+    format!("{plain} ({error})")
+}
+
 #[cfg(target_os = "linux")]
 fn perform(offer: Offer) -> Result<(), String> {
-    use zbus::blocking::{connection::Builder, Proxy};
+    use zbus::blocking::{Proxy, connection::Builder};
     let wait = std::time::Duration::from_secs(if offer.interactive { 120 } else { 5 });
     let call = || -> zbus::Result<()> {
         let connection = Builder::system()?.method_timeout(wait).build()?;
@@ -167,12 +208,15 @@ fn perform(offer: Offer) -> Result<(), String> {
         )?;
         manager.call::<_, _, ()>(offer.action.login1_method(), &(offer.interactive,))
     };
-    call().map_err(|e| e.to_string())
+    call().map_err(|e| logind_error_text(&e.to_string(), offer.interactive))
 }
 
 #[cfg(target_os = "macos")]
 fn offers() -> Vec<Offer> {
-    vec![Offer { action: PowerAction::Sleep, interactive: false }]
+    vec![Offer {
+        action: PowerAction::Sleep,
+        interactive: false,
+    }]
 }
 
 #[cfg(target_os = "macos")]
@@ -187,16 +231,26 @@ fn perform(offer: Offer) -> Result<(), String> {
     if output.status.success() {
         Ok(())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).trim().to_owned())
+        let reason = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let reason = if reason.is_empty() {
+            String::from_utf8_lossy(&output.stdout).trim().to_owned()
+        } else {
+            reason
+        };
+        Err(if reason.is_empty() {
+            crate::strings::tr("pmset could not put this Mac to sleep.").into()
+        } else {
+            format!("pmset: {reason}")
+        })
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn offers() -> Vec<Offer> {
     Vec::new()
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn perform(_offer: Offer) -> Result<(), String> {
     Err("Device power actions are not supported on iOS.".into())
 }
@@ -209,7 +263,10 @@ mod tests {
     fn each_action_asks_the_system_for_its_own_thing() {
         let methods: Vec<&str> = PowerAction::ALL.iter().map(|a| a.login1_method()).collect();
         assert_eq!(methods, ["PowerOff", "Reboot", "Suspend"]);
-        let flags: Vec<Option<u32>> = PowerAction::ALL.iter().map(|a| a.shutdown_flags()).collect();
+        let flags: Vec<Option<u32>> = PowerAction::ALL
+            .iter()
+            .map(|a| a.shutdown_flags())
+            .collect();
         assert_eq!(flags, [Some(8), Some(4), None]);
         assert!(flags.iter().flatten().all(|f| f & 0x1 == 0 && f & 0x2 == 0));
     }
@@ -232,11 +289,17 @@ mod tests {
         let sleep = PowerAction::Sleep;
         assert_eq!(
             logind_offer(sleep, Some("yes")),
-            Some(Offer { action: sleep, interactive: false })
+            Some(Offer {
+                action: sleep,
+                interactive: false
+            })
         );
         assert_eq!(
             logind_offer(sleep, Some("challenge")),
-            Some(Offer { action: sleep, interactive: true })
+            Some(Offer {
+                action: sleep,
+                interactive: true
+            })
         );
         for answer in [Some("no"), Some("na"), Some("maybe"), None] {
             assert_eq!(logind_offer(sleep, answer), None, "{answer:?}");
@@ -247,8 +310,14 @@ mod tests {
     #[test]
     fn the_flags_are_windows_own() {
         use windows::Win32::System::Shutdown::{SHUTDOWN_POWEROFF, SHUTDOWN_RESTART};
-        assert_eq!(PowerAction::ShutDown.shutdown_flags(), Some(SHUTDOWN_POWEROFF.0));
-        assert_eq!(PowerAction::Restart.shutdown_flags(), Some(SHUTDOWN_RESTART.0));
+        assert_eq!(
+            PowerAction::ShutDown.shutdown_flags(),
+            Some(SHUTDOWN_POWEROFF.0)
+        );
+        assert_eq!(
+            PowerAction::Restart.shutdown_flags(),
+            Some(SHUTDOWN_RESTART.0)
+        );
     }
 
     #[test]
@@ -267,7 +336,10 @@ mod tests {
                 "{name}"
             );
         }
-        assert!(!manifest.contains("--socket=system-bus"), "only the names Nightjar calls");
+        assert!(
+            !manifest.contains("--socket=system-bus"),
+            "only the names Nightjar calls"
+        );
     }
 
     #[test]
@@ -288,7 +360,9 @@ mod tests {
         }
         // Exporting xdg-run/gamescope-stats aborts bwrap on stale SteamOS symlinks.
         assert!(
-            !manifest.lines().any(|l| l.trim().starts_with("- --filesystem=xdg-run/gamescope-stats")),
+            !manifest.lines().any(|l| l
+                .trim()
+                .starts_with("- --filesystem=xdg-run/gamescope-stats")),
             "Flatpak must not export xdg-run/gamescope-stats"
         );
         // Host Gamescope WSI manifest must parse cleanly and point at the host layer library.
@@ -300,22 +374,62 @@ mod tests {
             layer["layer"]["library_path"],
             "/var/run/host/usr/lib/libVkLayer_FROG_gamescope_wsi_x86_64.so"
         );
-        assert_eq!(layer["layer"]["enable_environment"]["ENABLE_GAMESCOPE_WSI"], "1");
-        assert_eq!(layer["layer"]["disable_environment"]["DISABLE_GAMESCOPE_WSI"], "1");
-        let launcher = include_str!(
-            "../packaging/linux/flatpak/nightjar-gamescope-launcher.sh"
+        assert_eq!(
+            layer["layer"]["enable_environment"]["ENABLE_GAMESCOPE_WSI"],
+            "1"
         );
+        assert_eq!(
+            layer["layer"]["disable_environment"]["DISABLE_GAMESCOPE_WSI"],
+            "1"
+        );
+        let launcher = include_str!("../packaging/linux/flatpak/nightjar-gamescope-launcher.sh");
         assert!(launcher.contains("VK_ADD_IMPLICIT_LAYER_PATH"));
         assert!(launcher.contains("NIGHTJAR_FLATPAK_SAVED_PRELOAD"));
         assert!(launcher.contains("probe-gamescope-wsi"));
         assert_eq!(crate::startup::decode_saved_flatpak_preload(None), None);
-        assert_eq!(crate::startup::decode_saved_flatpak_preload(Some("")), Some(None));
+        assert_eq!(
+            crate::startup::decode_saved_flatpak_preload(Some("")),
+            Some(None)
+        );
         assert_eq!(
             crate::startup::decode_saved_flatpak_preload(Some("x/usr/lib/libfoo.so")),
             Some(Some("/usr/lib/libfoo.so"))
         );
-        assert_eq!(crate::startup::decode_saved_flatpak_preload(Some("x")), Some(Some("")));
-        assert_eq!(crate::startup::decode_saved_flatpak_preload(Some("bad")), None);
+        assert_eq!(
+            crate::startup::decode_saved_flatpak_preload(Some("x")),
+            Some(Some(""))
+        );
+        assert_eq!(
+            crate::startup::decode_saved_flatpak_preload(Some("bad")),
+            None
+        );
+    }
+
+    #[test]
+    fn logind_errors_say_what_happened_in_plain_words() {
+        assert!(logind_error_text("TimedOut", true).contains("did not answer"));
+        assert!(logind_error_text("TimedOut", true).contains("Nothing was done"));
+        // The two real zbus shapes: a D-Bus TimedOut reply and a method-timeout expiry.
+        let timed_out_reply =
+            logind_error_text("org.freedesktop.DBus.Error.TimedOut: no details", true);
+        assert!(timed_out_reply.contains("did not answer"));
+        assert!(logind_error_text("I/O error: timed out", false).contains("did not answer"));
+        assert!(
+            logind_error_text("TimedOut", true).contains("(TimedOut)"),
+            "raw text after the plain words"
+        );
+        assert!(
+            logind_error_text("org.freedesktop.DBus.Error.AccessDenied", false).contains("refused")
+        );
+        assert!(
+            logind_error_text("The name org.freedesktop.login1 was not provided", false)
+                .contains("not available")
+        );
+        assert!(logind_error_text("ServiceUnknown", false).contains("not available"));
+        assert!(
+            logind_error_text("something odd", false).contains("something odd"),
+            "unknown errors keep their text"
+        );
     }
 
     #[test]

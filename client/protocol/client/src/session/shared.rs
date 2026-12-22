@@ -6,7 +6,7 @@ use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::{audio, error, net, roam, video, AudioRenderer, Listener, VideoDecoder};
 use crate::control::driver::{self, ControlHandle};
@@ -35,6 +35,10 @@ pub(crate) struct Shared {
     pub(super) host_watch: Mutex<Option<HostWatch>>,
     /// What raising the stream's threads came to so far, each said once (`raise_thread`).
     pub(super) raise_outcomes: Mutex<Vec<String>>,
+    /// Latched true if any video receive/decode thread had to be abandoned past the teardown
+    /// deadline (including during partial `VideoStream::start` rollback in `Drop`), so callers
+    /// know a live worker may still borrow the decoder / GPU device.
+    pub(super) video_abandoned: AtomicBool,
 }
 
 /// Where [`super::Session::watch_host`] looks for the PC.
@@ -66,6 +70,7 @@ impl Shared {
             wire_bytes: AtomicU64::new(0),
             host_watch: Mutex::new(None),
             raise_outcomes: Mutex::new(Vec::new()),
+            video_abandoned: AtomicBool::new(false),
         }
     }
 
@@ -193,6 +198,70 @@ pub(super) fn first_outcome(seen: &Mutex<Vec<String>>, outcome: String) -> bool 
     }
     seen.push(outcome);
     true
+}
+
+/// How long one session teardown waits in total for its threads to end. The session threads
+/// leave promptly once their stop flags land (the 100 ms socket timeouts, the queue
+/// shutdowns), so this is slack for a decoder or renderer wedged in a platform callback:
+/// past it the thread is abandoned instead of blocking `stop` forever. It stays under the
+/// Android app's 10 s stuck-stop report, so a Rust-side abandon is logged here long before
+/// Java reports the stop as stuck; a stop wedged inside a decoder's own `stop`/`cleanup`
+/// call (not a join) is Java's to report.
+pub(super) const TEARDOWN_JOIN_BUDGET: Duration = Duration::from_secs(5);
+
+/// Outcome of [`join_bounded_outcome`], distinguishing a thread that actually ended (normally
+/// or by panic) from one abandoned past the teardown deadline that is still running.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum JoinOutcome<T> {
+    Finished(T),
+    Panicked,
+    Abandoned,
+}
+
+/// Joins `handle` by `deadline`; past it the thread is abandoned: its handle is forgotten
+/// (detached, never joined again) and [`JoinOutcome::Abandoned`] comes back so callers know
+/// the thread (and any decoder/renderer handle it owns) is still alive.
+pub(super) fn join_bounded_outcome<T>(
+    handle: JoinHandle<T>,
+    thread_name: &str,
+    deadline: Instant,
+    log: &dyn Fn(&str),
+) -> JoinOutcome<T> {
+    while !handle.is_finished() {
+        if Instant::now() >= deadline {
+            log(&format!(
+                "SEVERE: the {thread_name} thread did not end by the teardown deadline; \
+                 abandoning it — its decoder/renderer handles leak with it and are never reused"
+            ));
+            std::mem::forget(handle);
+            return JoinOutcome::Abandoned;
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    match handle.join() {
+        Ok(value) => JoinOutcome::Finished(value),
+        Err(_) => {
+            log(&format!("SEVERE: the {thread_name} thread panicked during teardown"));
+            JoinOutcome::Panicked
+        }
+    }
+}
+
+/// Joins `handle` by `deadline`; past it the thread is abandoned: its handle is forgotten
+/// (detached, never joined again) and `None` comes back, so the caller never reuses the
+/// decoder or renderer that thread still holds. The wedged thread leaks with its captures
+/// for as long as it runs; the session is already marked stopping, so nothing new is
+/// handed to it. `None` also comes back when the thread panicked.
+pub(super) fn join_bounded<T>(
+    handle: JoinHandle<T>,
+    thread_name: &str,
+    deadline: Instant,
+    log: &dyn Fn(&str),
+) -> Option<T> {
+    match join_bounded_outcome(handle, thread_name, deadline, log) {
+        JoinOutcome::Finished(value) => Some(value),
+        JoinOutcome::Panicked | JoinOutcome::Abandoned => None,
+    }
 }
 
 pub(super) struct Microphone {
@@ -325,19 +394,34 @@ impl Parts {
         }
     }
 
-    /// LiStopConnection's order: input, audio, video, control, then the audio socket. The
-    /// route poll stops first, so no roam moves a stream that is stopping.
-    pub(super) fn teardown(&mut self) {
+    /// Stops the session threads cleanly: signals control teardown before potentially blocking
+    /// audio/video decoder cleanup so the host hears the disconnect even if media cleanup stalls,
+    /// while still joining every thread within the teardown deadline.
+    ///
+    /// Returns `true` when video threads stopped cleanly, or `false` if a video thread was
+    /// abandoned past the teardown deadline and may still borrow a GPU device.
+    pub(super) fn teardown(&mut self) -> bool {
+        // Marked dead first, so no thread reports a termination or takes new work while the
+        // joins below run (and an abandoned thread stays abandoned).
         self.shared.stopping.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + TEARDOWN_JOIN_BUDGET;
+        let shared = self.shared.clone();
+        let log = |line: &str| shared.warn(line);
         if let Some(roamer) = &self.roamer {
             roamer.stop();
         }
         if let Some(thread) = self.roam_poll.take() {
-            let _ = thread.join();
+            let _ = join_bounded(thread, "roam poll", deadline, &log);
         }
         *self.microphone.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // Signal the control thread to flush final input releases and send the ENet disconnect
+        // before synchronous audio/video decoder cleanup runs, so a slow or hung decoder release
+        // cannot leave the host streaming to a ghost session (nightjar#366).
+        if let Some(control) = &self.control {
+            control.stop();
+        }
         if let Some(stream) = self.audio.take()
-            && let Some(renderer) = stream.stop()
+            && let Some(renderer) = stream.stop_until(deadline)
         {
             self.audio_renderer = Some(renderer);
         }
@@ -345,10 +429,14 @@ impl Parts {
             renderer.stop();
             renderer.cleanup();
         }
-        if let Some(stream) = self.video.take()
-            && let Some(decoder) = stream.stop()
-        {
-            self.video_decoder = Some(decoder);
+        if let Some(stream) = self.video.take() {
+            let shutdown = stream.stop_until(deadline);
+            if shutdown.abandoned {
+                self.shared.video_abandoned.store(true, Ordering::Release);
+            }
+            if let Some(decoder) = shutdown.decoder {
+                self.video_decoder = Some(decoder);
+            }
         }
         if let Some(mut pinger) = self.video_pinger.take() {
             pinger.stop();
@@ -357,16 +445,14 @@ impl Parts {
             decoder.stop();
             decoder.cleanup();
         }
-        if let Some(control) = &self.control {
-            control.stop();
-        }
         if let Some(thread) = self.control_thread.take() {
-            let _ = thread.join();
+            let _ = join_bounded(thread, "ControlRecv", deadline, &log);
         }
         if let Some(mut pinger) = self.audio_pinger.take() {
             pinger.stop();
         }
         self.audio_socket = None;
+        !self.shared.video_abandoned.load(Ordering::Acquire)
     }
 }
 
@@ -381,4 +467,82 @@ pub(super) fn rtsp_error_code(error: &RtspError) -> i32 {
 
 pub(super) fn io_code(e: &io::Error) -> i32 {
     e.raw_os_error().unwrap_or(error::FAILED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_thread_that_ends_returns_its_value() {
+        let handle = std::thread::spawn(|| 7);
+        let lines = std::cell::RefCell::new(Vec::new());
+        let value = join_bounded(
+            handle,
+            "test",
+            Instant::now() + Duration::from_secs(10),
+            &|line| lines.borrow_mut().push(line.to_owned()),
+        );
+        assert_eq!(value, Some(7));
+        assert!(lines.borrow().is_empty());
+    }
+
+    /// A thread wedged past the deadline is abandoned (its handle forgotten) instead of
+    /// blocking teardown forever, and the abandon is logged with the thread's name.
+    #[test]
+    fn a_wedged_thread_is_abandoned_at_the_deadline() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            let _ = released.recv();
+            9
+        });
+        let lines = std::cell::RefCell::new(Vec::new());
+        let began = Instant::now();
+        let value = join_bounded(
+            handle,
+            "wedged",
+            Instant::now() + Duration::from_millis(50),
+            &|line| lines.borrow_mut().push(line.to_owned()),
+        );
+        assert_eq!(value, None, "an abandoned thread hands back no value to reuse");
+        assert!(
+            began.elapsed() < Duration::from_secs(2),
+            "the deadline ends the wait"
+        );
+        assert!(
+            lines.borrow().iter().any(|line| line.contains("wedged")),
+            "the abandon names the thread: {:?}",
+            lines.borrow()
+        );
+        release.send(()).expect("release the wedged thread");
+    }
+
+    #[test]
+    fn join_bounded_outcome_distinguishes_finished_panicked_and_abandoned() {
+        let lines = std::cell::RefCell::new(Vec::new());
+        let log = |line: &str| lines.borrow_mut().push(line.to_owned());
+
+        let finished = std::thread::spawn(|| 42);
+        assert_eq!(
+            join_bounded_outcome(finished, "done", Instant::now() + Duration::from_secs(5), &log),
+            JoinOutcome::Finished(42)
+        );
+
+        let panicked = std::thread::spawn(|| -> i32 { panic!("boom") });
+        assert_eq!(
+            join_bounded_outcome(panicked, "panic", Instant::now() + Duration::from_secs(5), &log),
+            JoinOutcome::Panicked
+        );
+
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let stuck = std::thread::spawn(move || {
+            let _ = released.recv();
+            1
+        });
+        assert_eq!(
+            join_bounded_outcome(stuck, "stuck", Instant::now() + Duration::from_millis(30), &log),
+            JoinOutcome::Abandoned
+        );
+        let _ = release.send(());
+    }
 }

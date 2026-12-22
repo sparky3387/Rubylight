@@ -3,7 +3,12 @@
 use super::{Launch, Role, Session, Transport};
 use anyhow::{Result, bail};
 use butterpollo_media_policy::rtsp::Negotiated;
-use std::{collections::BTreeMap, net::IpAddr, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    net::IpAddr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 pub struct Sessions<P = (), A = ()> {
     pub pending: BTreeMap<String, Launch<P, A>>,
@@ -11,6 +16,17 @@ pub struct Sessions<P = (), A = ()> {
     pub teardown: BTreeMap<String, Instant>,
     /// Told when a launch is queued or a stream starts ([`Sessions::with_waker`]).
     waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    idle_watch: Option<Arc<()>>,
+}
+
+/// A local confirmation must not survive even a short-lived stream. This
+/// observation cannot hold the host open or block a launch.
+pub struct IdleWatch(std::sync::Weak<()>);
+
+impl IdleWatch {
+    pub fn current(&self) -> bool {
+        self.0.strong_count() != 0
+    }
 }
 impl<P, A> Default for Sessions<P, A> {
     fn default() -> Self {
@@ -19,6 +35,7 @@ impl<P, A> Default for Sessions<P, A> {
             active: BTreeMap::new(),
             teardown: BTreeMap::new(),
             waker: None,
+            idle_watch: None,
         }
     }
 }
@@ -29,7 +46,8 @@ impl<P, A> Sessions<P, A> {
         self.waker = Some(Arc::new(waker));
         self
     }
-    fn wake(&self) {
+    fn wake(&mut self) {
+        self.idle_watch = None;
         if let Some(waker) = &self.waker {
             waker();
         }
@@ -159,6 +177,32 @@ impl<P, A> Sessions<P, A> {
         self.teardown
             .insert(session.launch.id.clone(), Instant::now());
     }
+    /// Forget teardowns older than `max_age` and return their session ids.
+    ///
+    /// A teardown normally leaves this map when its stream thread finishes
+    /// (`stream/video/teardown.rs`); one wedged forever would otherwise
+    /// keep [`Sessions::owns_capture`] busy and every launch of that
+    /// session answering 503 STILL_CLOSING. Reaping the entry only
+    /// forgets the marker: the wedged thread still holds its own
+    /// resources until it ends or the host restarts, and its later
+    /// removal is a no-op. The caller stops the session's app and logs.
+    pub fn reap_stuck_teardown(&mut self, max_age: Duration, now: Instant) -> Vec<String> {
+        let stuck: Vec<String> = self
+            .teardown
+            .iter()
+            .filter(|(_, since)| now.duration_since(**since) > max_age)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &stuck {
+            self.teardown.remove(id);
+            tracing::error!(
+                session = %id,
+                max_age_seconds = max_age.as_secs(),
+                "stream teardown exceeded its bound; forgetting it so later launches are not blocked forever"
+            );
+        }
+        stuck
+    }
     pub fn fail_start(&mut self, session: &Session<P, A>, reason: impl Into<String>) {
         session.fail(reason);
         self.active.remove(&session.launch.id);
@@ -176,6 +220,16 @@ impl<P, A> Sessions<P, A> {
     }
     pub fn owns_capture(&self) -> bool {
         !self.pending.is_empty() || !self.active.is_empty() || !self.teardown.is_empty()
+    }
+
+    /// Capture one uninterrupted interval without a launch, stream or teardown.
+    pub fn watch_idle(&mut self) -> Option<IdleWatch> {
+        if self.owns_capture() {
+            return None;
+        }
+        Some(IdleWatch(Arc::downgrade(
+            self.idle_watch.get_or_insert_with(|| Arc::new(())),
+        )))
     }
     /// No stream runs, tears down or is about to start. Unlike
     /// `owns_capture`, an expired launch that nothing has removed yet, such
@@ -388,6 +442,7 @@ mod tests {
             rtsp_counter: Default::default(),
             rtsp_received: Default::default(),
             preparation: Default::default(),
+            limiter_policy: Default::default(),
             vrr_requested: false,
             host_audio: false,
             requested_rate: 60_000,
@@ -401,6 +456,27 @@ mod tests {
             held: None,
             warnings: Default::default(),
         }
+    }
+
+    #[test]
+    fn idle_watch_never_revives_after_a_launch_or_host_restart() {
+        let mut sessions = Sessions::default();
+        let first = sessions.watch_idle().unwrap();
+        let second = sessions.watch_idle().unwrap();
+        assert!(first.current() && second.current());
+        let launch = test_launch("test", "guest", Ipv4Addr::LOCALHOST.into());
+        drop(sessions.queue(launch.clone()).unwrap());
+        assert!(!first.current() && !second.current());
+        assert!(sessions.watch_idle().is_none());
+        let active = sessions.start(launch, Negotiated::default()).unwrap();
+        assert!(sessions.watch_idle().is_none());
+        sessions.begin_teardown(&active);
+        assert!(sessions.watch_idle().is_none());
+        sessions.teardown.clear();
+        let fresh = sessions.watch_idle().unwrap();
+        assert!(fresh.current() && !first.current());
+        drop(sessions);
+        assert!(!fresh.current());
     }
 
     #[test]
@@ -449,6 +525,27 @@ mod tests {
         let devices = sessions.streaming_devices();
         assert!(devices.contains("owner"));
         assert!(!devices.contains("guest"));
+    }
+
+    #[test]
+    fn a_stuck_teardown_is_reaped_after_its_bound_and_a_fresh_one_is_kept() {
+        let mut sessions = Sessions::<(), ()>::default();
+        sessions.teardown.insert("stuck".into(), Instant::now());
+        sessions.teardown.insert("fresh".into(), Instant::now());
+        // Nothing older than a minute is reaped yet.
+        assert!(
+            sessions
+                .reap_stuck_teardown(Duration::from_secs(60), Instant::now())
+                .is_empty()
+        );
+        // Backdating the stuck entry past the bound reaps only it.
+        let old = Instant::now() - Duration::from_secs(61);
+        sessions.teardown.insert("stuck".into(), old);
+        let reaped = sessions.reap_stuck_teardown(Duration::from_secs(60), Instant::now());
+        assert_eq!(reaped, ["stuck"]);
+        assert!(!sessions.teardown.contains_key("stuck"));
+        assert!(sessions.teardown.contains_key("fresh"));
+        assert!(sessions.owns_capture(), "the fresh teardown still counts");
     }
 
     #[test]

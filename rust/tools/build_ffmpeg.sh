@@ -7,6 +7,8 @@
 #     tarball  the official ffmpeg-8.1.3.tar.xz from https://ffmpeg.org/releases/,
 #              already checked against its SHA-256 by build.ps1
 #     prefix   install prefix
+#   rust/tools/build_ffmpeg.sh --check prefix
+#     Check against FFMPEG_SOURCE_SHA256 without the tarball. Exit 2 on a cache miss.
 #
 # Environment:
 #   FFMPEG_WORKDIR  sources + build tree (default: $PWD/ffmpeg-work)
@@ -34,11 +36,13 @@ fi
 # link.exe ahead of MSYS utilities. Use this MSYS installation's tools first.
 export PATH="/ucrt64/bin:/usr/bin:$PATH"
 
-mkdir -p "$WORKDIR" "$PREFIX"
-WORKDIR=$(cd "$WORKDIR" && pwd)
+if [[ "$TARBALL" == --check ]]; then
+	: "${FFMPEG_SOURCE_SHA256:?--check needs the pinned source hash}"
+	[[ -d "$PREFIX" ]] || exit 2
+else
+	mkdir -p "$PREFIX"
+fi
 PREFIX=$(cd "$PREFIX" && pwd)
-SRC=$WORKDIR/ffmpeg-$VERSION
-BUILD=$WORKDIR/build
 LICENSE_DIR=$PREFIX/share/licenses/ffmpeg
 # build.ps1 passes the hash it checked: MSYS sha256sum fails without a console
 # ("failed to set file descriptor text/binary mode") in a scheduled task.
@@ -65,8 +69,8 @@ CONFIGURE=(
 	# static library into avutil instead of shipping libwinpthread-1.dll.
 	# (-static would also take MSYS2's own libavutil.a for avcodec.)
 	--extra-libs=-l:libwinpthread.a
-	--enable-encoder=ac3,eac3
-	--enable-decoder=ac3,eac3
+	"--enable-encoder=ac3,eac3"
+	"--enable-decoder=ac3,eac3"
 	--enable-parser=ac3
 )
 
@@ -99,7 +103,13 @@ if [[ -f "$LICENSE_DIR/build-info.txt" ]] &&
 	exit 0
 fi
 
+[[ "$TARBALL" != --check ]] || exit 2
+
 # 1. A clean source tree from the checked tarball.
+mkdir -p "$WORKDIR"
+WORKDIR=$(cd "$WORKDIR" && pwd)
+SRC=$WORKDIR/ffmpeg-$VERSION
+BUILD=$WORKDIR/build
 rm -rf "$SRC" "$BUILD" "$LICENSE_DIR/build-info.txt"
 tar -xJf "$TARBALL" -C "$WORKDIR"
 if [[ ! -x "$SRC/configure" ]]; then

@@ -55,9 +55,24 @@ final class ControlCenterPage {
         return spacing;
     }
 
-    /** Draws the controller caps on the status rows added from here on, and says them; their buttons work either way. */
+    /** Draws the controller caps on existing and future cards/rows, and says them; their buttons work either way. */
     void setCapsShown(boolean shown) {
+        if (capsShown == shown) return;
         capsShown = shown;
+        propagateCaps(content, shown);
+    }
+
+    private static void propagateCaps(ViewGroup group, boolean shown) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            android.view.View child = group.getChildAt(i);
+            if (child instanceof TileGrid.Tile) {
+                ((TileGrid.Tile) child).setCapShown(shown);
+            } else if (child instanceof MenuRow) {
+                ((MenuRow) child).setCapShown(shown);
+            } else if (child instanceof ViewGroup) {
+                propagateCaps((ViewGroup) child, shown);
+            }
+        }
     }
 
     int windowHeightDp() {

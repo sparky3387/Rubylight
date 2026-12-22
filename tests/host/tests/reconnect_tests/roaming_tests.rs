@@ -189,6 +189,49 @@ async fn roam(roamer: &mut Roamer, session: &Session, control: &UdpSocket) -> Re
     Ok(())
 }
 
+/// Retries PROBE/CHALLENGE/CONFIRM at Nightjar's 250 ms pace until the host's 1 s move cooldown
+/// (`COMMIT_INTERVAL`) clears and the move commits, bounded by `WAIT`.
+async fn roam_when_ready(
+    roamer: &mut Roamer,
+    session: &Session,
+    control: &UdpSocket,
+) -> Result<()> {
+    let roams = session.roams();
+    let deadline = Instant::now() + WAIT;
+    while Instant::now() < deadline {
+        if let Some(Payload::Challenge {
+            nonce_c: 7,
+            challenge,
+        }) = roamer
+            .exchange(
+                control,
+                Payload::Probe {
+                    nonce_c: 7,
+                    flags: 0,
+                },
+                Duration::from_millis(250),
+            )
+            .await?
+            && matches!(
+                roamer
+                    .exchange(
+                        control,
+                        Payload::Confirm { challenge },
+                        Duration::from_millis(250),
+                    )
+                    .await?,
+                Some(Payload::Migrated { challenge: c }) if c == challenge
+            )
+        {
+            assert_eq!(session.client_ip(), control.local_addr()?.ip());
+            assert_eq!(session.roams(), roams + 1);
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    anyhow::bail!("timed out waiting for roam cooldown to clear");
+}
+
 /// PROBE, CHALLENGE, CONFIRM, MIGRATED from 127.0.0.2: ENet input, video and the host's
 /// control messages follow the client there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -383,10 +426,9 @@ async fn a_second_roam_moves_the_stream_again() -> Result<()> {
     let control = moved_udp()?;
     roam(&mut roamer, &session, &control).await?;
     follow(&h, &launch, &session, &client, control).await?;
-    // A session moves at most once a second.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // A session moves at most once a second: poll until the cooldown clears.
     let control = udp_at(SocketAddr::from((MOVED_AGAIN, 0)))?;
-    roam(&mut roamer, &session, &control).await?;
+    roam_when_ready(&mut roamer, &session, &control).await?;
     assert_eq!(session.roams(), 2);
     follow(&h, &launch, &session, &client, control).await?;
     assert_eq!(
@@ -410,9 +452,8 @@ async fn a_client_can_roam_back_to_its_launch_address() -> Result<()> {
     let control = moved_udp()?;
     roam(&mut roamer, &session, &control).await?;
     follow(&h, &launch, &session, &client, control).await?;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
     let home = rebind(client.control_address).await?;
-    roam(&mut roamer, &session, &home).await?;
+    roam_when_ready(&mut roamer, &session, &home).await?;
     assert_eq!(session.client_ip(), IpAddr::from([127, 0, 0, 1]));
     follow(&h, &launch, &session, &client, home).await?;
     // The termination message reaches the client back home.
@@ -447,7 +488,17 @@ async fn a_connect_from_a_retired_address_waits_for_the_roamed_session() -> Resu
     let other_session = h.h.sessions.lock().unwrap().active[&other.id].clone();
     let dropped = Client::sending_from(h.ports, other.clone(), retired)?;
     let frames = client.frames.load(Ordering::Acquire);
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    let dropped_wait = Instant::now();
+    until(
+        "roamed stream stays active while retired address connect is dropped",
+        WAIT,
+        || {
+            assert_eq!(keyframes(&other_session), 0, "its ENet connect was dropped");
+            client.frames.load(Ordering::Acquire) > frames + 15
+                && dropped_wait.elapsed() >= Duration::from_millis(300)
+        },
+    )
+    .await;
     assert_eq!(keyframes(&other_session), 0, "its ENet connect was dropped");
     assert!(client.frames.load(Ordering::Acquire) > frames + 2);
     assert!(!session.stopping());
@@ -495,10 +546,9 @@ async fn a_connect_from_an_address_a_client_roamed_on_from_connects_at_once() ->
         video_peer(&h, &launch) == Some(moved_video)
     })
     .await;
-    // A session moves at most once a second.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    // A session moves at most once a second: poll until the cooldown clears.
     let control = moved_udp()?;
-    roam(&mut roamer, &session, &control).await?;
+    roam_when_ready(&mut roamer, &session, &control).await?;
     follow(&h, &launch, &session, &client, control).await?;
     let other = h.launch(1, true).await?;
     h.rtsp(&other, 1, "ANNOUNCE", "a=x-nv-video[0].clientViewportWd:640\r\na=x-nv-video[0].clientViewportHt:480\r\na=x-ss-general.encryptionEnabled:0\r\n").await?;

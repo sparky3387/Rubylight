@@ -28,6 +28,10 @@ import androidx.window.layout.WindowLayoutInfo;
 
 import com.limelight.R;
 
+/**
+ * Manages system-bar/cutout/rounded-corner safe insets, foldable hinge pane placement, and
+ * responsive grid column calculations across form factors.
+ */
 public final class AdaptiveLayout {
     /** Listener registered on the stream root to receive safe-area padding updates immediately. */
     public interface SafeInsetsListener {

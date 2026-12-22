@@ -1,9 +1,18 @@
 package com.limelight.binding.input;
 
-import com.limelight.nvstream.jni.NightjarInputJni;
-
-/** Which host vibration requests reach a motor, and how strongly this device vibrates in a controller's place. */
+/**
+ * Which host vibration requests reach a motor, and how strongly this device vibrates in a controller's place.
+ *
+ * <p>Pure Java mirror of {@code nightjar_policy::rumble} so high-frequency rumble and audio-haptics
+ * ticks incur zero JNI crossings or allocations.
+ */
 public final class RumblePolicy {
+    private static final double STRONG_DEAD = 0.02;
+    private static final double STRONG_FLOOR = 0.25;
+    private static final double STRONG_GAMMA = 0.7;
+    private static final double SUBTLE_CAP = 0.6;
+    private static final double SUBTLE_GAMMA = 1.5;
+
     private RumblePolicy() {}
 
     /**
@@ -34,25 +43,53 @@ public final class RumblePolicy {
 
         /** The feel stored under this key; anything unknown is Standard. */
         public static Feel fromKey(String key) {
-            int ord = NightjarInputJni.rumbleFeelFromKey(key);
-            Feel[] all = values();
-            return (ord >= 0 && ord < all.length) ? all[ord] : STANDARD;
+            if ("strong".equals(key)) {
+                return STRONG;
+            }
+            if ("subtle".equals(key)) {
+                return SUBTLE;
+            }
+            return STANDARD;
         }
     }
 
     /** An unsigned 16-bit motor level after the feel's curve; zero stays zero. */
     public static short shapeMotor(short motor, Feel feel) {
-        return NightjarInputJni.rumbleShapeMotor(motor, feel.ordinal());
+        int level = motor & 0xFFFF;
+        if (level == 0 || feel == null || feel == Feel.STANDARD) {
+            return motor;
+        }
+        double f = level / 65535.0;
+        double y;
+        if (feel == Feel.STRONG) {
+            y = f < STRONG_DEAD ? 0.0 : STRONG_FLOOR + (1.0 - STRONG_FLOOR) * Math.pow(f, STRONG_GAMMA);
+        } else {
+            y = SUBTLE_CAP * Math.pow(f, SUBTLE_GAMMA);
+        }
+        long rounded = Math.round(y * 65535.0);
+        if (rounded < 0L) rounded = 0L;
+        if (rounded > 65535L) rounded = 65535L;
+        return (short) rounded;
     }
 
     /** A 0-255 vibration amplitude after the feel's curve. */
     public static int shapeAmplitude(int amplitude, Feel feel) {
-        return NightjarInputJni.rumbleShapeAmplitude(amplitude, feel.ordinal());
+        if (amplitude <= 0) {
+            return 0;
+        }
+        int clamped = Math.min(amplitude, 255);
+        if (feel == null || feel == Feel.STANDARD) {
+            return clamped;
+        }
+        short level = (short) (clamped * 257);
+        return Math.min(255, (shapeMotor(level, feel) & 0xFFFF) >>> 8);
     }
 
     /** Scales an unsigned 16-bit motor level by a percentage, capped at full strength. */
     public static short scaleMotor(short motor, int strengthPercent) {
-        return NightjarInputJni.rumbleScaleMotor(motor, strengthPercent);
+        long pct = Math.max(0L, (long) strengthPercent);
+        long scaled = ((motor & 0xFFFFL) * pct) / 100L;
+        return (short) Math.min(0xFFFEL, scaled);
     }
 
     /**
@@ -61,7 +98,10 @@ public final class RumblePolicy {
      * the feel's curve. Standard is the mix alone, so strength still sets it at every percent.
      */
     public static int singleMotorAmplitude(short lowFreqMotor, short highFreqMotor, Feel feel, int strengthPercent) {
-        return NightjarInputJni.rumbleSingleMotorAmplitude(lowFreqMotor, highFreqMotor, feel.ordinal(), strengthPercent);
+        int low = (scaleMotor(lowFreqMotor, strengthPercent) & 0xFFFF) >>> 8;
+        int high = (scaleMotor(highFreqMotor, strengthPercent) & 0xFFFF) >>> 8;
+        int mixed = (int) ((low * 0.80) + (high * 0.33));
+        return shapeAmplitude(Math.min(255, mixed), feel);
     }
 
     /** The PWM period a device without amplitude control is pulsed over, in milliseconds. */
@@ -74,7 +114,18 @@ public final class RumblePolicy {
      */
     public static long[] pwmTimings(int amplitude, Feel feel) {
         long[] out = new long[2];
-        NightjarInputJni.rumblePwmTimings(amplitude, feel.ordinal(), out);
+        pwmTimings(amplitude, feel, out);
         return out;
+    }
+
+    /** Zero-allocation overload writing {@code {onMs, offMs}} into {@code out} ({@code length >= 2}). */
+    public static void pwmTimings(int amplitude, Feel feel, long[] out) {
+        int clamped = Math.max(0, Math.min(255, amplitude));
+        long on = (long) ((clamped / 255.0) * PWM_PERIOD_MS);
+        if (feel != null && feel != Feel.STANDARD && clamped > 0) {
+            on = Math.max(1L, on);
+        }
+        out[0] = on;
+        out[1] = PWM_PERIOD_MS - on;
     }
 }

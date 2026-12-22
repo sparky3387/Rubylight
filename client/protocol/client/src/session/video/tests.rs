@@ -5,10 +5,25 @@ mod backlog;
 mod direct_and_refresh;
 mod staging;
 
-use super::queue::{CHUNK_QUEUE_BOUND, SKIP_BACKLOG, SKIP_HOLD_US};
+use super::queue::{CHUNK_QUEUE_BOUND, MAX_SPARE_BATCHES, SKIP_BACKLOG, SKIP_HOLD_US};
 use super::*;
 use crate::video::tests::early_chunks::{records, Blocks};
 use std::sync::mpsc;
+
+#[test]
+fn an_unrecoverable_status_wakes_control_even_without_a_keyframe_request() {
+    let signal = |parity| {
+        VideoSignal::FecStatus(crate::video::FecStatus {
+            total_data_packets: 10,
+            total_parity_packets: 2,
+            received_data_packets: 8,
+            received_parity_packets: parity,
+            ..Default::default()
+        })
+    };
+    assert!(wakes_control(&signal(1)));
+    assert!(!wakes_control(&signal(2)));
+}
 
 /// How long a test waits for something it caused before calling it a hang. Only a hang
 /// runs into it: no test passes or fails on how fast a thread gets scheduled.
@@ -23,8 +38,16 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-fn next_item(queue: &FrameQueue) -> Item {
-    queue.wait(&mut Vec::new()).expect("an item")
+/// The next item on its own, exactly as the queue hands one over without batching, and the run
+/// of one chunk batch it filled.
+fn next_item(queue: &FrameQueue, run: &mut Vec<ChunkBatch>) -> Waited {
+    queue.wait_one(&mut Vec::new(), run)
+}
+
+/// Takes the next item on its own, handing `returned` back under the queue's lock as the
+/// decoder thread does.
+fn next_item_wait(queue: &FrameQueue, returned: &mut Vec<ChunkBatch>) -> Waited {
+    queue.wait_one(returned, &mut Vec::new())
 }
 
 #[test]
@@ -36,9 +59,15 @@ fn the_queue_is_bounded_and_shuts_down() {
     assert!(queue.offer(Frame::default()).is_err());
     assert_eq!(queue.flush().len(), DECODE_UNIT_QUEUE_BOUND);
     queue.offer(Frame::default()).unwrap();
-    assert!(queue.wait(&mut Vec::new()).is_some());
+    assert!(matches!(
+        queue.wait_one(&mut Vec::new(), &mut Vec::new()),
+        Waited::Frame(..)
+    ));
     queue.shutdown();
-    assert!(queue.wait(&mut Vec::new()).is_none());
+    assert!(matches!(
+        queue.wait_one(&mut Vec::new(), &mut Vec::new()),
+        Waited::Shutdown
+    ));
     assert!(queue.offer(Frame::default()).is_err());
 }
 
@@ -70,7 +99,10 @@ fn chunks_have_their_own_bound_and_a_drop_is_reported() {
     assert!(!queue.offer_chunk(false, 2, &[9]), "over the bound is a drop");
     assert!(queue.offer(Frame::default()).is_ok(), "frames are bounded apart from chunks");
     assert_eq!(queue.len(), 1, "len counts frames");
-    assert!(matches!(next_item(&queue), Item::Chunk(c) if c.first && c.data == [1, 2, 3]));
+    let mut run = Vec::new();
+    assert!(matches!(next_item(&queue, &mut run), Waited::Chunks { .. }));
+    let chunk = run[0].get(0).expect("the chunk");
+    assert!(chunk.first && chunk.data == [1, 2, 3]);
     assert!(queue.offer_chunk(false, 0, &[4]), "room again once one is taken");
     assert!(!queue.offer_chunk(false, 0, &[5]));
     queue.shutdown();
@@ -84,32 +116,78 @@ fn returned_buffers_come_back_in_batches_and_are_reused() {
         assert!(queue.offer_chunk(false, 0, &[1]));
     }
     let spares = || lock(&queue.state).spare.len();
-    let mut back: Vec<Vec<u8>> = (0..RETURN_BATCH - 1)
-        .map(|_| Vec::with_capacity(2048))
+    let mut back: Vec<ChunkBatch> = (0..RETURN_BATCH - 1)
+        .map(|_| ChunkBatch::with_buffer(2048))
         .collect();
-    queue.wait(&mut back);
+    next_item_wait(&queue, &mut back);
     assert_eq!((back.len(), spares()), (RETURN_BATCH - 1, 0), "fewer than a batch stay");
-    back.push(Vec::with_capacity(2048));
-    queue.wait(&mut back);
+    back.push(ChunkBatch::with_buffer(2048));
+    next_item_wait(&queue, &mut back);
     assert_eq!((back.len(), spares()), (0, RETURN_BATCH), "a batch goes back in one lock");
     // Two of the four are left; the next chunk takes a returned buffer.
     queue.offer_chunk(false, 0, &[7]);
     assert_eq!(spares(), RETURN_BATCH - 1);
     let mut last = None;
     for _ in 0..3 {
-        last = queue.wait(&mut Vec::new());
+        let mut run = Vec::new();
+        if let Waited::Chunks { .. } = next_item(&queue, &mut run) {
+            last = run.pop();
+        }
     }
-    let Some(Item::Chunk(chunk)) = last else {
-        panic!("a chunk")
-    };
-    assert_eq!(chunk.data, [7]);
-    assert!(chunk.data.capacity() >= 2048, "an offered chunk reuses a returned buffer");
+    let batch = last.expect("a chunk");
+    assert_eq!(batch.get(0).expect("a chunk").data, [7]);
+    assert!(
+        batch.buffer_capacity() >= 2048,
+        "an offered chunk reuses a returned buffer"
+    );
     // The spares are bounded.
-    let mut many: Vec<Vec<u8>> = (0..CHUNK_QUEUE_BOUND + 10).map(|_| Vec::new()).collect();
+    let mut many: Vec<ChunkBatch> = (0..MAX_SPARE_BATCHES + 10)
+        .map(|_| ChunkBatch::default())
+        .collect();
     queue.offer_chunk(false, 0, &[8]);
-    queue.wait(&mut many);
+    queue.wait_one(&mut many, &mut Vec::new());
     assert!(many.is_empty());
-    assert_eq!(spares(), CHUNK_QUEUE_BOUND);
+    assert_eq!(spares(), MAX_SPARE_BATCHES);
+}
+
+#[test]
+fn consecutive_partial_and_full_drains_never_grow_the_returned_capacity() {
+    let queue = FrameQueue::default();
+    for i in 0..RETURN_BATCH - 1 {
+        assert!(queue.offer_chunk(i == 0, 0, &[i as u8]));
+    }
+    let mut returned = Vec::with_capacity(RETURNED_CAPACITY);
+    let mut drained = Vec::with_capacity(POP_BATCH);
+    assert!(matches!(
+        queue.wait_batch(&mut returned, &mut drained, POP_BATCH, None),
+        Waited::Chunks { .. }
+    ));
+    assert_eq!(drained.len(), RETURN_BATCH - 1);
+    returned.append(&mut drained);
+    assert_eq!(returned.len(), RETURN_BATCH - 1);
+    assert_eq!(
+        returned.capacity(),
+        RETURNED_CAPACITY,
+        "a partial run fits without growing the returned capacity"
+    );
+
+    // A full POP_BATCH run arrives while RETURN_BATCH - 1 batches are still held.
+    for i in 0..POP_BATCH {
+        assert!(queue.offer_chunk(i == 0, 0, &[0x80 | i as u8]));
+    }
+    assert!(matches!(
+        queue.wait_batch(&mut returned, &mut drained, POP_BATCH, None),
+        Waited::Chunks { .. }
+    ));
+    assert_eq!(returned.len(), RETURN_BATCH - 1, "the partial run is still held");
+    assert_eq!(drained.len(), POP_BATCH);
+    returned.append(&mut drained);
+    assert_eq!(returned.len(), RETURN_BATCH + POP_BATCH - 1);
+    assert_eq!(
+        returned.capacity(),
+        RETURNED_CAPACITY,
+        "returning a full drained run never reallocates"
+    );
 }
 
 #[test]
@@ -124,15 +202,117 @@ fn a_frame_takes_its_chunk_buffers_back_before_the_decoder_holds_it() {
     queue.offer(Frame::default()).unwrap();
     let mut back = Vec::new();
     for _ in 0..3 {
-        let Some(Item::Chunk(chunk)) = queue.wait(&mut back) else {
-            panic!("a chunk")
-        };
-        back.push(chunk.data);
+        let mut run = Vec::new();
+        assert!(matches!(next_item(&queue, &mut run), Waited::Chunks { .. }));
+        back.push(run.pop().expect("a chunk"));
     }
     let spares = || lock(&queue.state).spare.len();
     assert_eq!((back.len(), spares()), (3, 0), "chunks alone wait for a batch");
-    assert!(matches!(queue.wait(&mut back), Some(Item::Frame(_))));
+    assert!(matches!(
+        queue.wait_one(&mut back, &mut Vec::new()),
+        Waited::Frame(..)
+    ));
     assert_eq!((back.len(), spares()), (0, 3), "the frame hands them back");
+}
+
+/// The queue's items flattened to what a decoder sees, with the frames queued behind each.
+#[derive(Debug, PartialEq)]
+enum Taken {
+    Chunk {
+        first: bool,
+        data: Vec<u8>,
+        behind: usize,
+    },
+    Frame {
+        number: u32,
+        behind: usize,
+    },
+}
+
+/// Takes everything queued, at most `max` chunk batches per wait, and how many waits it took.
+fn take_all(queue: &FrameQueue, max: usize) -> (Vec<Taken>, usize) {
+    let mut out = Vec::new();
+    let mut returned = Vec::new();
+    let mut run = Vec::new();
+    let mut waits = 0;
+    while !lock(&queue.state).items.is_empty() {
+        waits += 1;
+        match queue.wait_batch(&mut returned, &mut run, max, None) {
+            Waited::Chunks { behind, .. } => {
+                for batch in run.drain(..) {
+                    out.extend(batch.chunks().map(|chunk| Taken::Chunk {
+                        first: chunk.first,
+                        data: chunk.data.to_vec(),
+                        behind,
+                    }));
+                }
+            }
+            Waited::Frame(frame, behind) => out.push(Taken::Frame {
+                number: frame.number,
+                behind,
+            }),
+            Waited::TimedOut | Waited::Shutdown => break,
+        }
+    }
+    (out, waits)
+}
+
+#[test]
+fn a_batched_pop_takes_the_same_items_and_behind_counts_as_one_at_a_time() {
+    // A stream's shape: each frame behind its three chunks, then the chunks of the frame in
+    // progress when the last receive call ended.
+    let fill = || {
+        let queue = FrameQueue::default();
+        for number in 1..=4u32 {
+            for i in 0..3 {
+                assert!(queue.offer_chunk(i == 0, 0, &[number as u8, i]));
+            }
+            queue.offer(numbered(number, FrameType::P)).unwrap();
+        }
+        for i in 0..7 {
+            assert!(queue.offer_chunk(i == 0, 0, &[9]));
+        }
+        queue
+    };
+    let (one, one_waits) = take_all(&fill(), 1);
+    let (many, many_waits) = take_all(&fill(), POP_BATCH);
+    assert_eq!(one, many, "same chunks, frames and behind counts");
+    assert_eq!(
+        one.iter()
+            .filter(|t| matches!(t, Taken::Frame { .. }))
+            .count(),
+        4
+    );
+    assert_eq!(one_waits, 4 * 4 + 7, "one wait an item, frames included");
+    assert_eq!(many_waits, 4 + 4 + 1, "one wait a run, one a frame");
+}
+
+#[test]
+fn pop_batch_takes_the_queued_chunk_runs_and_stops_at_a_frame() {
+    let queue = FrameQueue::default();
+    for _ in 0..3 {
+        assert!(queue.offer_chunk(false, 0, &[1]));
+    }
+    queue.offer(Frame::default()).unwrap();
+    for _ in 0..2 {
+        assert!(queue.offer_chunk(false, 0, &[2]));
+    }
+    let mut returned = Vec::new();
+    let mut out = Vec::new();
+    assert_eq!(queue.pop_batch(&mut returned, &mut out), Some(1));
+    assert_eq!(out.len(), 3, "the run before the frame, never past it");
+    out.clear();
+    assert_eq!(
+        queue.pop_batch(&mut returned, &mut out),
+        None,
+        "a frame stays queued"
+    );
+    assert!(matches!(
+        queue.wait_one(&mut returned, &mut Vec::new()),
+        Waited::Frame(..)
+    ));
+    assert_eq!(queue.pop_batch(&mut returned, &mut out), Some(0));
+    assert_eq!(out.len(), 2, "the run behind the frame");
 }
 
 #[test]
@@ -142,9 +322,10 @@ fn a_sleeping_waiter_hands_back_what_it_holds_and_wakes_for_a_chunk() {
     let waiter = {
         let queue = queue.clone();
         std::thread::spawn(move || {
-            let mut back = vec![Vec::new(), Vec::new(), Vec::new()];
-            let item = queue.wait(&mut back);
-            tx.send((item.is_some(), back.len())).unwrap();
+            let mut back: Vec<ChunkBatch> = (0..3).map(|_| ChunkBatch::default()).collect();
+            let item = queue.wait_one(&mut back, &mut Vec::new());
+            tx.send((matches!(item, Waited::Chunks { .. }), back.len()))
+                .unwrap();
         })
     };
     // It sleeps on the empty queue after giving its three buffers back.
@@ -321,6 +502,7 @@ fn feed(shared: &VideoShared, packets: &[Vec<u8>]) {
             staged: None,
             signals: &mut signals,
             recovery_anchor: None,
+            frame_completed: false,
         };
         receiver.receive(packet, 7, &mut sink);
     }
@@ -356,6 +538,7 @@ fn refresh(shared: &VideoShared) {
         staged: None,
         signals: &mut signals,
         recovery_anchor: None,
+        frame_completed: false,
     };
     lock(&shared.receiver).request_decoder_refresh(&mut sink);
 }
@@ -415,4 +598,40 @@ fn backlog(shared: &VideoShared, frames: u32, first_type: FrameType) {
         };
         assert!(shared.queue.offer(numbered(number, frame_type)).is_ok());
     }
+}
+
+#[test]
+fn partial_video_stream_abandonment_latches_on_shared_for_parts_teardown() {
+    struct NoopListener;
+    impl crate::session::Listener for NoopListener {}
+
+    let mut parts = crate::session::shared::Parts::new(Arc::new(NoopListener), false, false);
+    let (release, released) = mpsc::channel::<()>();
+    let (started_tx, started_rx) = mpsc::channel::<()>();
+    let mut partial = VideoStream {
+        shared: Arc::new(VideoShared::new(records(false))),
+        session: parts.shared.clone(),
+        stop: Arc::new(AtomicBool::new(false)),
+        pinger: None,
+        receive: None,
+        decode: Some(std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let _ = released.recv();
+            None
+        })),
+    };
+    started_rx.recv().expect("wedged video decode thread started");
+
+    // Simulate a partial-startup rollback hitting the deadline (same helper `Drop` calls).
+    let shutdown = partial.shutdown_inner(Instant::now() + Duration::from_millis(20));
+    assert!(shutdown.abandoned);
+    assert!(
+        parts.shared.video_abandoned.load(Ordering::Acquire),
+        "VideoStream abandonment must publish onto Shared even before parts.video is assigned"
+    );
+    assert!(
+        !parts.teardown(),
+        "Parts::teardown must still report abandoned rollback when parts.video was never set"
+    );
+    let _ = release.send(());
 }

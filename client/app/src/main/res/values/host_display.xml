@@ -10,7 +10,6 @@
     <string name="host_display_extended_isolated">Extended and separated — PC stays primary</string>
     <string name="host_display_extended_primary_isolated">Extended and separated — virtual display primary</string>
     <string name="host_display_physical">Physical display (no virtual display)</string>
-    <string name="host_display_saved">Display choice saved. It applies from the next stream.</string>
     <string name="host_display_save">Save display mode</string>
     <string name="host_display_explanation">Pick a mode and tap Save display mode; changes apply on the next stream.\n\nUse PC setting follows the host’s configuration. Exclusive turns off physical monitors while streaming. Extend keeps physical monitors on; choose whether the virtual display or your PC monitor is primary (where games open). Separated modes place the virtual display out of cursor reach. Physical display streams your monitor directly.\n\nRequires host support; on other PCs, Virtual display controls this behavior.</string>
     <string name="host_administration_menu">Open the PC’s web UI</string>

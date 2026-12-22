@@ -172,8 +172,12 @@ impl HostSpake2Pairing {
         client_spake_a: &[u8],
     ) -> Result<(Vec<u8>, [u8; CONFIRM_LEN])> {
         self.require(Phase::AwaitingChallenge)?;
-        let (pake, spake_b) = start_checked(false, &self.pin, &self.client_fp, &self.host_fp)?;
+        let started = start_checked(false, &self.pin, &self.client_fp, &self.host_fp);
         self.pin.zeroize();
+        let Ok((pake, spake_b)) = started else {
+            self.phase = Phase::Complete;
+            bail!("malformed host SPAKE2 state");
+        };
         let res = pake.finish_with_session_secret(client_spake_a);
         let Ok((confirms, secret)) = res else {
             self.phase = Phase::Complete;
@@ -197,10 +201,11 @@ impl HostSpake2Pairing {
     ) -> Result<Zeroizing<[u8; 32]>> {
         self.require(Phase::AwaitingProof)?;
         self.phase = Phase::Complete;
-        let expected = self
-            .expected_client_confirm
-            .take()
-            .ok_or_else(|| anyhow::anyhow!("missing expected client confirmation"))?;
+        let expected = Zeroizing::new(
+            self.expected_client_confirm
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("missing expected client confirmation"))?,
+        );
         let secret = self.session_secret.take();
         if !verify_confirmation(&expected, client_confirm) {
             bail!("client SPAKE2 confirmation failed");
@@ -214,11 +219,35 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn test_host() -> Identity {
+        Identity::from_pem(
+            include_str!("../testdata/test-host.pem").into(),
+            include_str!("../testdata/test-host.key").into(),
+        )
+        .unwrap()
+    }
+
+    fn test_client() -> Identity {
+        Identity::from_pem(
+            include_str!("../testdata/test-client.pem").into(),
+            include_str!("../testdata/test-client.key").into(),
+        )
+        .unwrap()
+    }
+
+    fn test_other() -> Identity {
+        Identity::from_pem(
+            include_str!("../testdata/test-other.pem").into(),
+            include_str!("../testdata/test-other.key").into(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn real_rsa_certificates_pair_via_spake2_and_reject_wrong_pin_or_mitm() {
-        let host = Identity::generate().unwrap();
-        let client = Identity::generate().unwrap();
-        let mitm = Identity::generate().unwrap();
+        let host = test_host();
+        let client = test_client();
+        let mitm = test_other();
         let cfp = identity_fingerprint(&client);
         let hfp = identity_fingerprint(&host);
         let mitm_fp = identity_fingerprint(&mitm);
@@ -278,8 +307,8 @@ mod tests {
 
     #[test]
     fn host_invite_pin_and_exporter_context_cross_check_with_wire() {
-        let host = Identity::generate().unwrap();
-        let client = Identity::generate().unwrap();
+        let host = test_host();
+        let client = test_client();
         let pin = "0123456789abcdef0123456789ABCDEF";
         let mut sp = HostSpake2Pairing::for_invite(
             "guest-1".into(),

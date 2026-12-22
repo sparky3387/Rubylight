@@ -17,6 +17,26 @@ const uint32_t *warpSgsrFragSpv(size_t *sizeBytes) {
     return sgsr_warp_frag_spv;
 }
 
+const uint32_t *lutPlanarCscFragSpv(size_t *sizeBytes) {
+    *sizeBytes = sizeof(planar_csc_lut_frag_spv);
+    return planar_csc_lut_frag_spv;
+}
+
+const uint32_t *lutSgsrFragSpv(size_t *sizeBytes) {
+    *sizeBytes = sizeof(sgsr_lut_frag_spv);
+    return sgsr_lut_frag_spv;
+}
+
+const uint32_t *warpLutPlanarCscFragSpv(size_t *sizeBytes) {
+    *sizeBytes = sizeof(planar_csc_warp_lut_frag_spv);
+    return planar_csc_warp_lut_frag_spv;
+}
+
+const uint32_t *warpLutSgsrFragSpv(size_t *sizeBytes) {
+    *sizeBytes = sizeof(sgsr_warp_lut_frag_spv);
+    return sgsr_warp_lut_frag_spv;
+}
+
 bool Renderer::createSwapchain(bool allowEmpty) {
     // An image taken ahead goes with the old swapchain; its fence must signal before the
     // new swapchain's first acquire uses it.
@@ -87,7 +107,13 @@ bool Renderer::createSwapchain(bool allowEmpty) {
         if (!check(vk.GetPhysicalDeviceSurfacePresentModesKHR(physicalDevice, surface, &modeCount, modes.data()), "present modes")) return false;
         modes.resize(modeCount);
         VkPresentModeKHR selectedMode = VK_PRESENT_MODE_FIFO_KHR;
-        if (fifoLatestReadyFeatures.presentModeFifoLatestReady &&
+        frontBuffer = frontBuffer &&
+                std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR) != modes.end();
+        if (frontBuffer) {
+            selectedMode = VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR;
+            // Only the first draw has a present ID. Subsequent writes have no scanout timestamp.
+            displayTimingSupported = false;
+        } else if (fifoLatestReadyFeatures.presentModeFifoLatestReady &&
             std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_FIFO_LATEST_READY_EXT) != modes.end()) {
             selectedMode = VK_PRESENT_MODE_FIFO_LATEST_READY_EXT;
         } else if (std::find(modes.begin(), modes.end(), VK_PRESENT_MODE_MAILBOX_KHR) != modes.end()) {
@@ -96,6 +122,7 @@ bool Renderer::createSwapchain(bool allowEmpty) {
             // extra frame or two of delay.
             selectedMode = VK_PRESENT_MODE_MAILBOX_KHR;
         }
+        LOGI("Actual presentation timestamps: %s", displayTimingSupported ? "VK_GOOGLE_display_timing" : "unavailable");
         presentMode.store(selectedMode, std::memory_order_relaxed);
     }
 
@@ -156,6 +183,7 @@ bool Renderer::createSwapchain(bool allowEmpty) {
         vk.DestroySwapchainKHR(device, swapchain, nullptr);
     }
     swapchain = newSwapchain;
+    sharedPresented = false;
     surfaceEmpty = false;
     swapchainExtent = info.imageExtent;
     displayExtent = logicalExtent;
@@ -177,6 +205,7 @@ bool Renderer::createSwapchain(bool allowEmpty) {
     if (!check(vk.GetSwapchainImagesKHR(device, swapchain, &count, nullptr), "swapchain image count") || count == 0) return false;
     swapchainImages.resize(count);
     if (!check(vk.GetSwapchainImagesKHR(device, swapchain, &count, swapchainImages.data()), "swapchain images")) return false;
+    if (frontBuffer && count != 1) return false;
     swapchainImages.resize(count);
     if (submissionDiagnostics.isEnabled()) {
         LOGI("PyroWave swapchain profile: min=%u max=%u requested=%u actual=%u mode=%s "
@@ -295,19 +324,22 @@ bool Renderer::createPipeline() {
     attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
     attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-    attachment.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    attachment.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    VkAttachmentReference colorRef = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    // After the first transition the shared image must stay in this layout, even inside the subpass.
+    attachment.initialLayout = frontBuffer ? VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR : VK_IMAGE_LAYOUT_UNDEFINED;
+    attachment.finalLayout = frontBuffer ? VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR : VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    VkAttachmentReference colorRef = {0, frontBuffer ? VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR :
+                                                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
     VkSubpassDescription subpass = {};
     subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
     subpass.colorAttachmentCount = 1;
     subpass.pColorAttachments = &colorRef;
-    // Order the layout transition after the acquire semaphore wait.
+    // Order consecutive writes to the same image when drawing in place.
     VkSubpassDependency dependency = {};
     dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
     dependency.dstSubpass = 0;
     dependency.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    if (frontBuffer) dependency.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     VkRenderPassCreateInfo rpInfo = {VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
     rpInfo.attachmentCount = 1;

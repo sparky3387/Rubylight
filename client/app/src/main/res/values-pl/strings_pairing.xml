@@ -7,7 +7,13 @@
     <string name="pair_otp_invalid_pin">Wpisz czterocyfrowy kod PIN z komputera.</string>
     <string name="pair_otp_invalid_passphrase">Wpisz hasło komputera (co najmniej cztery znaki).</string>
     <string name="guide_title">Połącz się z komputerem</string>
-    <string name="guide_text">Nightjar znajduje komputery w tej sieci, na których działa aplikacja do strumieniowania zgodna z Moonlight. Wybierz swój, a potem wpisz kod PIN wyświetlany na tym urządzeniu w ustawieniach lub interfejsie WWW komputera.</string>
+    <string name="guide_text">Uruchom aplikację do strumieniowania na komputerze. Wybierz komputer w Nightjar i wpisz PIN w aplikacji na komputerze.</string>
     <string name="guide_done">OK</string>
     <string name="guide_troubleshooting">Pomoc</string>
+    <string name="pair_guide_devices">Na komputerze otwórz konsolę aplikacji do strumieniowania i wybierz „Devices”.</string>
+    <string name="pair_guide_generic">Na komputerze otwórz aplikację do strumieniowania i znajdź prośbę o sparowanie.</string>
+    <string name="pair_guide_enter">Wybierz to urządzenie i wpisz widoczny powyżej PIN.</string>
+    <string name="pair_success_named">Sparowano z %1$s</string>
+    <string name="discovery_start">Uruchom aplikację do strumieniowania na komputerze i połącz oba urządzenia z tą samą siecią.</string>
+    <string name="pair_guide_enter_named">Wybierz %1$s i wpisz widoczny powyżej PIN.</string>
 </resources>

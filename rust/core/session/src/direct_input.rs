@@ -12,7 +12,9 @@ use rubylight_protocol::direct_input::{
     DatagramRef, Header, KEY_BLOCK, MAX_DATAGRAM_BYTES, MAX_PAYLOAD_BYTES, ReplayGuard,
     SESSION_TAG_BYTES, TAG_BLOCK, write_datagram,
 };
+use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub use rubylight_protocol::direct_input::{
@@ -61,8 +63,9 @@ struct StreamFences {
     /// Bitmask of axes (`lt=0, rt=1, ls=2, rs=3`) last seen non-zero for each controller slot,
     /// so only axes that actually transitioned non-zero -> zero on reliable ENet get fenced.
     controller_nonzero_axes: [u8; 16],
-    /// Brief fence on axes that returned to neutral via reliable ENet `(zero_axes_mask, until)`.
-    controller_zero_fence: [Option<(u8, Instant)>; 16],
+    /// Independent fences per axis (`lt=0, rt=1, ls=2, rs=3`) after returning to neutral via
+    /// reliable ENet, so subsequent unrelated button or axis transitions cannot wipe an active fence.
+    controller_zero_fence: [[Option<Instant>; 4]; 16],
     /// Brief fence after a reliable ENet gyro park `(0, 0, 0)` per controller slot.
     gyro_park_until: [Option<Instant>; 16],
     /// Brief fence after a reliable ENet touch UP/CANCEL/HOVER_LEAVE per `(controller, bucket)`.
@@ -94,14 +97,22 @@ impl StreamFences {
                 let dropped_axes = prev_nonzero & zero_axes;
                 self.controller_state[slot] = Some((active_mask, buttons));
                 self.controller_nonzero_axes[slot] = !zero_axes & 0x0F;
-                self.controller_zero_fence[slot] =
-                    (dropped_axes != 0).then_some((dropped_axes, now + RELIABLE_FENCE));
+                let until = now + RELIABLE_FENCE;
+                for (axis, fence) in self.controller_zero_fence[slot].iter_mut().enumerate() {
+                    let bit = 1u8 << axis;
+                    if dropped_axes & bit != 0 {
+                        *fence = Some(fence.map_or(until, |prev| prev.max(until)));
+                    } else if zero_axes & bit == 0 {
+                        // Newer reliable ENet state explicitly moved this axis away from neutral.
+                        *fence = None;
+                    }
+                }
             }
             ReliableInput::ControllerArrival { controller } if usize::from(controller) < 16 => {
                 let slot = usize::from(controller);
                 self.controller_state[slot] = None;
                 self.controller_nonzero_axes[slot] = 0;
-                self.controller_zero_fence[slot] = None;
+                self.controller_zero_fence[slot] = [None; 4];
                 self.gyro_park_until[slot] = None;
                 self.touch_end_until[slot] = [None; 4];
             }
@@ -132,7 +143,7 @@ impl StreamFences {
         match key {
             StreamKey::Controller(controller) if usize::from(controller) < 16 => {
                 if payload.len() < 34 {
-                    return true;
+                    return false;
                 }
                 let slot = usize::from(controller);
                 let active = u16::from_le_bytes([payload[12], payload[13]]);
@@ -143,11 +154,11 @@ impl StreamFences {
                 {
                     return false;
                 }
-                if let Some((zero_axes, until)) = self.controller_zero_fence[slot]
-                    && now < until
-                {
-                    let nonzero = controller_payload_nonzero_axes(payload);
-                    if nonzero & zero_axes != 0 {
+                let nonzero = controller_payload_nonzero_axes(payload);
+                for axis in 0..4 {
+                    if nonzero & (1 << axis) != 0
+                        && self.controller_zero_fence[slot][axis].is_some_and(|until| now < until)
+                    {
                         return false;
                     }
                 }
@@ -208,6 +219,39 @@ pub fn seal_into(
     write_datagram(&header, &gcm_tag, &ciphertext[..len], out)
 }
 
+type DirectInputReplayMap = HashMap<(String, [u8; 16]), Arc<Mutex<ReplayGuard>>>;
+
+/// Direct-UDP input replay windows per `(launch.id, launch.key)`, kept across ENet control
+/// disconnects, reconnects, and control-worker restarts so a live launch never discards its
+/// anti-replay state under the same `rikey`, while distinct launches starting with an
+/// identical key begin cleanly.
+#[derive(Clone, Default)]
+pub struct DirectInputReplayMemory(Arc<Mutex<DirectInputReplayMap>>);
+
+impl DirectInputReplayMemory {
+    pub fn for_launch(&self, id: &str, key: [u8; 16]) -> Arc<Mutex<ReplayGuard>> {
+        Arc::clone(
+            self.0
+                .lock()
+                .unwrap()
+                .entry((id.to_owned(), key))
+                .or_insert_with(|| Arc::new(Mutex::new(ReplayGuard::default()))),
+        )
+    }
+
+    pub fn retain_launches<'a>(&self, live: impl IntoIterator<Item = (&'a str, &'a [u8; 16])>) {
+        let keys: Vec<(&str, [u8; 16])> = live.into_iter().map(|(id, key)| (id, *key)).collect();
+        self.0
+            .lock()
+            .unwrap()
+            .retain(|(id, key), _| keys.iter().any(|(k_id, k_key)| k_id == id && k_key == key));
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.lock().unwrap().is_empty()
+    }
+}
+
 /// Authenticated direct-UDP input table for one control socket, parameterized by peer handle `P`.
 pub struct DirectInputTable<P> {
     entries: Vec<Entry<P>>,
@@ -226,7 +270,7 @@ struct Entry<P> {
     peer_addr: SocketAddr,
     keys: DirectInputKeys,
     sealer: PacketSealer,
-    replay: ReplayGuard,
+    replay: Arc<Mutex<ReplayGuard>>,
     fences: StreamFences,
 }
 
@@ -239,7 +283,7 @@ impl<P: Copy + Eq> DirectInputTable<P> {
             if existing.keys != keys {
                 existing.keys = keys;
                 existing.sealer = PacketSealer::new(&keys.key);
-                existing.replay = ReplayGuard::default();
+                existing.replay = Arc::new(Mutex::new(ReplayGuard::default()));
                 existing.fences = StreamFences::default();
             }
             return;
@@ -250,7 +294,38 @@ impl<P: Copy + Eq> DirectInputTable<P> {
             peer_addr,
             keys,
             sealer,
-            replay: ReplayGuard::default(),
+            replay: Arc::new(Mutex::new(ReplayGuard::default())),
+            fences: StreamFences::default(),
+        });
+    }
+
+    /// Registers or replaces a peer's direct-UDP input credentials backed by a persistent
+    /// per-launch [`ReplayGuard`] from [`DirectInputReplayMemory::for_launch`].
+    pub fn insert_with_replay(
+        &mut self,
+        peer_id: P,
+        rikey: &[u8; 16],
+        peer_addr: SocketAddr,
+        replay: Arc<Mutex<ReplayGuard>>,
+    ) {
+        let keys = DirectInputKeys::derive(rikey);
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.peer_id == peer_id) {
+            existing.peer_addr = peer_addr;
+            if existing.keys != keys || !Arc::ptr_eq(&existing.replay, &replay) {
+                existing.keys = keys;
+                existing.sealer = PacketSealer::new(&keys.key);
+                existing.replay = replay;
+                existing.fences = StreamFences::default();
+            }
+            return;
+        }
+        let sealer = PacketSealer::new(&keys.key);
+        self.entries.push(Entry {
+            peer_id,
+            peer_addr,
+            keys,
+            sealer,
+            replay,
             fences: StreamFences::default(),
         });
     }
@@ -307,7 +382,8 @@ impl<P: Copy + Eq> DirectInputTable<P> {
             return None;
         }
         let seq = parsed.header.seq;
-        if !entry.replay.check_window(seq) {
+        let mut replay = entry.replay.lock().unwrap();
+        if !replay.check_window(seq) {
             return None;
         }
         let len = parsed.ciphertext.len();
@@ -322,23 +398,24 @@ impl<P: Copy + Eq> DirectInputTable<P> {
         }
         let additive = parsed.header.is_additive();
         if additive {
-            if !entry.replay.accept_for(seq, true, StreamKey::Other) {
+            if !replay.accept_for(seq, true, StreamKey::Other) {
                 return None;
             }
             return Some((entry.peer_id, len));
         }
         let key = StreamKey::from_payload(&out[..len]);
-        if !entry.replay.check_superseding(seq, key) {
+        if !replay.check_superseding(seq, key) {
             return None;
         }
         if !entry.fences.allows(key, &out[..len], now) {
             // Mark the authenticated seq seen so it cannot be replayed after the fence expires.
-            entry.replay.mark_seen(seq);
+            replay.mark_seen(seq);
             return None;
         }
-        if !entry.replay.accept_for(seq, false, key) {
+        if !replay.accept_for(seq, false, key) {
             return None;
         }
+        drop(replay);
         if let StreamKey::Controller(controller) = key
             && usize::from(controller) < 16
             && len >= 34
@@ -755,6 +832,285 @@ mod tests {
                     t0 + Duration::from_millis(6),
                 )
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn unrelated_button_or_other_axis_does_not_wipe_active_zero_axis_fence() {
+        let keys = DirectInputKeys::derive(&RIKEY);
+        let mut table = DirectInputTable::default();
+        table.insert(1usize, &RIKEY, addr(50000));
+        let t0 = Instant::now();
+        let mut plain = [0u8; MAX_PAYLOAD_BYTES];
+
+        // Start with both left and right sticks deflected via direct UDP.
+        let (both_deflected, both_len) = seal(
+            &keys,
+            1,
+            &controller_payload(0, 1, 0, 0, 0, (12000, 0), (9000, 0)),
+        );
+        assert!(
+            table
+                .open_into_at(addr(50000), &both_deflected[..both_len], &mut plain, t0)
+                .is_some()
+        );
+
+        // 1. Reliable ENet returns left stick (bit 2) to neutral while right stick (bit 3) stays deflected.
+        table.note_reliable_input(
+            1usize,
+            ReliableInput::Controller {
+                controller: 0,
+                active_mask: 1,
+                buttons: 0,
+                zero_axes: 0b0111,
+            },
+            t0 + Duration::from_millis(1),
+        );
+
+        // 2. 2 ms later, reliable ENet releases the right stick (bit 3) too; LS fence must remain intact!
+        table.note_reliable_input(
+            1usize,
+            ReliableInput::Controller {
+                controller: 0,
+                active_mask: 1,
+                buttons: 0,
+                zero_axes: 0b1111,
+            },
+            t0 + Duration::from_millis(3),
+        );
+
+        // Delayed pre-release left-stick packet at t0 + 5 ms must still be fenced out.
+        let (stale_ls, stale_ls_len) = seal(
+            &keys,
+            2,
+            &controller_payload(0, 1, 0, 0, 0, (11000, 0), (0, 0)),
+        );
+        assert!(
+            table
+                .open_into_at(
+                    addr(50000),
+                    &stale_ls[..stale_ls_len],
+                    &mut plain,
+                    t0 + Duration::from_millis(5),
+                )
+                .is_none(),
+            "releasing RS must not wipe active LS neutral fence"
+        );
+
+        // 3. Unrelated button press with all axes still zero must NOT wipe either fence.
+        table.note_reliable_input(
+            1usize,
+            ReliableInput::Controller {
+                controller: 0,
+                active_mask: 1,
+                buttons: 0x1000,
+                zero_axes: 0b1111,
+            },
+            t0 + Duration::from_millis(6),
+        );
+        let (stale_ls_btn, stale_ls_btn_len) = seal(
+            &keys,
+            3,
+            &controller_payload(0, 1, 0x1000, 0, 0, (11000, 0), (0, 0)),
+        );
+        assert!(
+            table
+                .open_into_at(
+                    addr(50000),
+                    &stale_ls_btn[..stale_ls_btn_len],
+                    &mut plain,
+                    t0 + Duration::from_millis(7),
+                )
+                .is_none(),
+            "button press must not wipe active LS neutral fence"
+        );
+
+        // 4. Newer reliable ENet state where LS itself becomes non-zero clears only the LS fence
+        //    while leaving the RS fence intact.
+        table.note_reliable_input(
+            1usize,
+            ReliableInput::Controller {
+                controller: 0,
+                active_mask: 1,
+                buttons: 0x1000,
+                zero_axes: 0b1011,
+            },
+            t0 + Duration::from_millis(8),
+        );
+        let (fresh_ls, fresh_ls_len) = seal(
+            &keys,
+            4,
+            &controller_payload(0, 1, 0x1000, 0, 0, (7000, 0), (0, 0)),
+        );
+        assert!(
+            table
+                .open_into_at(
+                    addr(50000),
+                    &fresh_ls[..fresh_ls_len],
+                    &mut plain,
+                    t0 + Duration::from_millis(8),
+                )
+                .is_some()
+        );
+        let (stale_rs, stale_rs_len) = seal(
+            &keys,
+            5,
+            &controller_payload(0, 1, 0x1000, 0, 0, (7000, 0), (6000, 0)),
+        );
+        assert!(
+            table
+                .open_into_at(
+                    addr(50000),
+                    &stale_rs[..stale_rs_len],
+                    &mut plain,
+                    t0 + Duration::from_millis(9),
+                )
+                .is_none(),
+            "clearing LS fence on reliable LS deflection must leave RS fence active"
+        );
+
+        // 5. After RS fence expiry, fresh RS deflection is allowed.
+        let (fresh_rs, fresh_rs_len) = seal(
+            &keys,
+            6,
+            &controller_payload(0, 1, 0x1000, 0, 0, (7000, 0), (5000, 0)),
+        );
+        assert!(
+            table
+                .open_into_at(
+                    addr(50000),
+                    &fresh_rs[..fresh_rs_len],
+                    &mut plain,
+                    t0 + RELIABLE_FENCE + Duration::from_millis(5),
+                )
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn short_controller_payload_is_rejected_by_stream_fences() {
+        let keys = DirectInputKeys::derive(&RIKEY);
+        let mut table = DirectInputTable::default();
+        table.insert(1usize, &RIKEY, addr(50000));
+        let t0 = Instant::now();
+        let mut plain = [0u8; MAX_PAYLOAD_BYTES];
+
+        // Reliable button-release fence active for controller 0.
+        table.note_reliable_input(
+            1usize,
+            ReliableInput::Controller {
+                controller: 0,
+                active_mask: 1,
+                buttons: 0,
+                zero_axes: 0x0F,
+            },
+            t0,
+        );
+
+        // Truncated MULTI_CONTROLLER payload (< 34 bytes) must be fenced out instead of
+        // returning true and bypassing button/axis fence validation.
+        let mut short = [0u8; 20];
+        short[0..4].copy_from_slice(&16u32.to_be_bytes());
+        short[4..8].copy_from_slice(&12u32.to_le_bytes());
+        short[10..12].copy_from_slice(&0u16.to_le_bytes());
+        let (wire, wire_len) = seal(&keys, 1, &short);
+        assert!(
+            table
+                .open_into_at(addr(50000), &wire[..wire_len], &mut plain, t0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn replay_memory_persists_across_disconnect_reconnect_and_prunes_ended_launches() {
+        let keys = DirectInputKeys::derive(&RIKEY);
+        let memory = DirectInputReplayMemory::default();
+        assert!(memory.is_empty());
+
+        let mut table = DirectInputTable::default();
+        table.insert_with_replay(
+            7usize,
+            &RIKEY,
+            addr(50000),
+            memory.for_launch("launch-1", RIKEY),
+        );
+        assert!(!memory.is_empty());
+
+        let mut plain = [0u8; MAX_PAYLOAD_BYTES];
+        let mut additive_wires = Vec::new();
+        for seq in 1..=5u32 {
+            let mut wire = [0u8; MAX_DATAGRAM_BYTES];
+            let len = seal_into(
+                &keys.key,
+                Header {
+                    flags: FLAG_ADDITIVE,
+                    session_tag: keys.session_tag,
+                    seq,
+                },
+                &[0, 0, 0, 8, 7, 0, 0, 0, 0, seq as u8, 0, 0],
+                &mut wire,
+            )
+            .unwrap();
+            assert_eq!(
+                table.open_into(addr(50000), &wire[..len], &mut plain),
+                Some((7, 12))
+            );
+            additive_wires.push((wire, len));
+        }
+        let (gyro6, gyro6_len) = seal(&keys, 6, &gyro_payload(0, 1.0, 2.0, 3.0));
+        assert!(
+            table
+                .open_into(addr(50000), &gyro6[..gyro6_len], &mut plain)
+                .is_some()
+        );
+
+        // Simulate ENet disconnect + reconnect (new peer slot & source port) under the same launch.
+        table.remove(7usize);
+        table.insert_with_replay(
+            9usize,
+            &RIKEY,
+            addr(50001),
+            memory.for_launch("launch-1", RIKEY),
+        );
+
+        // Every previously accepted packet (seq <= 6) MUST be rejected after reconnect.
+        for (wire, len) in &additive_wires {
+            assert!(
+                table
+                    .open_into(addr(50001), &wire[..*len], &mut plain)
+                    .is_none(),
+                "replayed additive packet with seq <= N must be rejected after reconnect"
+            );
+        }
+        assert!(
+            table
+                .open_into(addr(50001), &gyro6[..gyro6_len], &mut plain)
+                .is_none(),
+            "replayed superseding packet with seq <= N must be rejected after reconnect"
+        );
+
+        // Fresh packet seq = 7 succeeds on the reconnected peer.
+        let (gyro7, gyro7_len) = seal(&keys, 7, &gyro_payload(0, 4.0, 5.0, 6.0));
+        assert!(
+            table
+                .open_into(addr(50001), &gyro7[..gyro7_len], &mut plain)
+                .is_some()
+        );
+
+        // Pruning ended launches removes launch-1; a distinct launch with the same rikey starts fresh.
+        memory.retain_launches(std::iter::empty());
+        assert!(memory.is_empty());
+        table.remove(9usize);
+        table.insert_with_replay(
+            10usize,
+            &RIKEY,
+            addr(50002),
+            memory.for_launch("launch-2", RIKEY),
+        );
+        let (wire1, len1) = &additive_wires[0];
+        assert_eq!(
+            table.open_into(addr(50002), &wire1[..*len1], &mut plain),
+            Some((10, 12))
         );
     }
 }

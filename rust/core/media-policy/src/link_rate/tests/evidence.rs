@@ -623,3 +623,79 @@ fn uncovered_rfi_with_elevated_rtt_triggers_cut_even_when_fec_status_was_seen() 
         rig.kinds()
     );
 }
+
+#[test]
+fn on_status_saturates_ring_missing_count_without_overflow() {
+    let mut lr = LinkRate::new(true, &stream(40_000), 0, 20);
+    let t0 = Instant::now();
+    lr.on_ping(t0, &[4, 0, 0, 0, 0, 0, 0, 0]);
+    // Establish a low RTT floor, then elevate RTT so rebuilt blocks count excess loss.
+    let period = Duration::from_micros(16_667);
+    lr.tick(t0, Duration::from_millis(10), 20, period, 40_000, true);
+    let t1 = t0 + Duration::from_millis(150);
+    lr.on_ping(t1, &[4, 0, 0, 0, 0, 0, 0, 0]);
+    lr.tick(t1, Duration::from_millis(80), 20, period, 40_000, true);
+
+    lr.on_sent(1, 100, 100_000, t1);
+    lr.ring[1 % RING].missing = u32::MAX - 2;
+
+    // Rebuilt block with excess data missing saturates at u32::MAX.
+    lr.on_status(
+        &Status {
+            frame: 1,
+            highest_received: 99,
+            next_contiguous: 0,
+            missing_before_highest: 10,
+            data: 80,
+            parity: 16,
+            received_data: 70,
+            received_parity: 16,
+            percentage: 20,
+            block: 0,
+            blocks: 2,
+        },
+        t1,
+    );
+    assert_eq!(lr.sent(1).unwrap().missing, u32::MAX);
+
+    // Unrebuilt block on the same frame also saturates without overflowing.
+    lr.on_status(
+        &Status {
+            frame: 1,
+            highest_received: 50,
+            next_contiguous: 0,
+            missing_before_highest: 46,
+            data: 80,
+            parity: 16,
+            received_data: 40,
+            received_parity: 0,
+            percentage: 20,
+            block: 1,
+            blocks: 2,
+        },
+        t1,
+    );
+    assert_eq!(lr.sent(1).unwrap().missing, u32::MAX);
+}
+
+#[test]
+fn an_isolated_gap_on_a_flat_busy_path_does_not_halve_the_rate() {
+    for (rtt, sustained, damped) in [(3, false, true), (3, true, false), (15, false, false)] {
+        let mut rig = Rig::new(100_000);
+        rig.rtt = Duration::from_millis(3);
+        rig.clean(10_000);
+        rig.rtt = Duration::from_millis(rtt);
+        let start = rig.frame + 1;
+        rig.run(150, |lr, frame, now| {
+            if sustained || frame < start + 3 {
+                unrecoverable(lr, frame, now);
+            }
+        });
+        assert_eq!(rig.cuts(), 1, "cut on the first evaluation");
+        if damped {
+            assert!((68_000..=70_000).contains(&rig.kbps));
+        } else {
+            assert!(rig.kbps <= 50_000);
+        }
+    }
+}

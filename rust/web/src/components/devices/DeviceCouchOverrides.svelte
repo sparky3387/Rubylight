@@ -1,6 +1,6 @@
 <script lang="ts">
   import Field from '../Field.svelte';
-  import { COUCH_KEYBOARD_CHORDS, COUCH_OPEN_WITH_OPTIONS, type Draft } from './device';
+  import { COUCH_KEYBOARD_CHORDS, COUCH_OPEN_WITH_OPTIONS, COUCH_TEXT_SCALES, type Draft } from './device';
 
   let {
     uid,
@@ -105,6 +105,18 @@
         <option value={draft.couch.couch_menu_keyboard_chord}>{draft.couch.couch_menu_keyboard_chord} (not a choice)</option>
       {/if}
       {#each COUCH_KEYBOARD_CHORDS as option (option.value)}
+        <option value={option.value}>{option.label}</option>
+      {/each}
+    </select>
+  </Field>
+  <Field
+    label="Couch menu text size"
+    id="{uid}-couch-scale"
+    hint="Size of the couch menu text on this device's stream. Leave empty to use the host setting."
+  >
+    <select id="{uid}-couch-scale" class="select" bind:value={draft.couch.couch_menu_text_scale}>
+      <option value="">Use the host setting</option>
+      {#each COUCH_TEXT_SCALES as option (option.value)}
         <option value={option.value}>{option.label}</option>
       {/each}
     </select>

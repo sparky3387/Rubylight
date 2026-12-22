@@ -13,15 +13,39 @@ struct Log {
 }
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
 
-/// Open `%TEMP%\butterpollo-setup-<unix time>.log`.
+/// Open `%TEMP%\butterpollo-setup-<unix time>-<pid>-<nonce>.log` exclusively
+/// (`create_new`) so a pre-created file or symlink in a shared temp directory
+/// is never truncated or followed.
 pub fn open() -> Option<PathBuf> {
-    let seconds = SystemTime::now()
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    open_at(
-        std::env::temp_dir().join(format!("butterpollo-setup-{seconds}.log")),
-        false,
-    )
+        .unwrap_or_default();
+    let seconds = now.as_secs();
+    let nanos = now.subsec_nanos();
+    let pid = std::process::id();
+    let temp = std::env::temp_dir();
+    for attempt in 0u32..16 {
+        let path = temp.join(format!(
+            "butterpollo-setup-{seconds}-{pid}-{nanos:09x}-{attempt}.log"
+        ));
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&path)
+        {
+            *LOG.lock().unwrap() = Some(Log {
+                path: path.clone(),
+                file,
+                started: Instant::now(),
+            });
+            line(format!(
+                "Rubylight setup {} (unix time {seconds})",
+                env!("CARGO_PKG_VERSION")
+            ));
+            return Some(path);
+        }
+    }
+    None
 }
 /// Open the log at `path`, after what it holds if `append`.
 pub fn open_at(path: PathBuf, append: bool) -> Option<PathBuf> {

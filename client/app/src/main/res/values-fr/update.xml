@@ -7,7 +7,6 @@
     <string name="summary_check_updates">Recherche automatiquement les mises à jour au démarrage sans rien installer tout seul.</string>
     <string name="title_check_updates_now">Rechercher les mises à jour maintenant</string>
     <string name="summary_check_updates_now">Vérifie immédiatement si une nouvelle version de Nightjar est disponible.</string>
-    <string name="update_checking">Recherche de mises à jour…</string>
     <string name="update_up_to_date">La version installée est la plus récente</string>
     <string name="update_check_failed">Impossible de rechercher les mises à jour</string>
     <string name="update_available_title">Mise à jour disponible</string>

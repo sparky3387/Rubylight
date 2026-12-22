@@ -42,19 +42,25 @@ public class HeroStageView extends View {
     static final float CROP_ABOVE = 0.22f;
     /** Maximum longer side for a prepared sharp hero bitmap, keeping detail crisp without unbounded memory use. */
     static final int SHARP_MAX_SIDE = 1080;
+    /** The narrowest art that may take the sharp full-bleed stage: below this aspect (portrait
+     *  covers are ~0.67) a cover-scale crop fills the stage with a slice of the picture, so the
+     *  stage stays empty and the backdrop's wash carries the game instead. Mirrors the desktop. */
+    static final float SHARP_MIN_ASPECT = 1.2f;
     /** WCAG contrast thresholds. */
     public static final double TEXT_CONTRAST = 4.5;
     public static final double ENHANCED_CONTRAST = 7.0;
     public static final double CONTROL_CONTRAST = 3.0;
 
-    /** Multi-stop vertical scrim stops: subtle top chrome cushion, crisp open art showcase, smooth melt to canvas. */
-    private static final float[] VERT_STOPS_WIDE = {0f, 0.14f, 0.54f, 0.76f, 0.90f, 1f};
-    private static final float[] VERT_ALPHAS_WIDE_NIGHT = {0.26f, 0.00f, 0.10f, 0.62f, 0.92f, 1.00f};
-    private static final float[] VERT_ALPHAS_WIDE_DAY = {0.28f, 0.00f, 0.14f, 0.68f, 0.94f, 1.00f};
+    /** Multi-stop vertical scrim stops: subtle top chrome cushion, crisp open art showcase, smooth melt to canvas.
+     *  The melt starts higher and reaches the canvas sooner than a late fade would, so the artwork's
+     *  lower edge dissolves into the page instead of cutting off over the shelves below (nightjar#338). */
+    private static final float[] VERT_STOPS_WIDE = {0f, 0.14f, 0.48f, 0.68f, 0.84f, 1f};
+    private static final float[] VERT_ALPHAS_WIDE_NIGHT = {0.30f, 0.00f, 0.16f, 0.74f, 1.00f, 1.00f};
+    private static final float[] VERT_ALPHAS_WIDE_DAY = {0.32f, 0.00f, 0.20f, 0.80f, 1.00f, 1.00f};
 
-    private static final float[] VERT_STOPS_TALL = {0f, 0.14f, 0.44f, 0.64f, 0.77f, 0.90f, 1f};
-    private static final float[] VERT_ALPHAS_TALL_NIGHT = {0.26f, 0.00f, 0.04f, 0.56f, 0.86f, 0.96f, 1.00f};
-    private static final float[] VERT_ALPHAS_TALL_DAY = {0.30f, 0.00f, 0.08f, 0.64f, 0.90f, 0.97f, 1.00f};
+    private static final float[] VERT_STOPS_TALL = {0f, 0.14f, 0.40f, 0.58f, 0.72f, 0.88f, 1f};
+    private static final float[] VERT_ALPHAS_TALL_NIGHT = {0.30f, 0.00f, 0.10f, 0.68f, 0.96f, 1.00f, 1.00f};
+    private static final float[] VERT_ALPHAS_TALL_DAY = {0.34f, 0.00f, 0.14f, 0.74f, 1.00f, 1.00f, 1.00f};
 
     /** Directional horizontal text-zone scrim on wide layouts (mirrored in RTL): guarantees >= 7:1 on left, clear on right. */
     private static final float[] HORIZ_STOPS_WIDE = {0f, 0.34f, 0.54f, 0.74f, 1f};
@@ -72,6 +78,7 @@ public class HeroStageView extends View {
     private final Matrix matrix = new Matrix();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final boolean highContrast;
+    private boolean artSuppressed;
     private final long fadeMs;
     private Executor executor = WORKER;
     /** Dark ink on light canvas -> Day scrim; light ink on obsidian canvas -> Night scrim. */
@@ -142,6 +149,12 @@ public class HeroStageView extends View {
             if (readable == null) return null;
             int srcW = readable.getWidth();
             int srcH = readable.getHeight();
+            if (!readable.hasAlpha() && readable.getConfig() != Bitmap.Config.ALPHA_8
+                    && Math.max(srcW, srcH) <= SHARP_MAX_SIDE) {
+                Bitmap reused = readable;
+                readable = null;
+                return reused;
+            }
             float scale = Math.min(1f, SHARP_MAX_SIDE / (float) Math.max(srcW, srcH));
             int dstW = Math.max(1, Math.round(srcW * scale));
             int dstH = Math.max(1, Math.round(srcH * scale));
@@ -207,23 +220,51 @@ public class HeroStageView extends View {
         layOut();
     }
 
+    /** Suppresses hero artwork on this stage without switching to High Contrast styling. */
+    public void setArtSuppressed(boolean suppressed) {
+        if (artSuppressed == suppressed) return;
+        artSuppressed = suppressed;
+        if (suppressed) {
+            asked++;
+            change(null, false);
+        } else if (source != null) {
+            prepare(false);
+        } else {
+            invalidate();
+        }
+    }
+
+    private boolean suppressArt() {
+        return highContrast || artSuppressed;
+    }
+
     /** For tests: prepares hero bitmaps synchronously on the caller's thread. */
     public void setWorker(Executor worker) {
         executor = worker;
     }
 
-    /** Shows crisp full-bleed hero artwork (or clears it when {@code cover == null}), optionally cross-fading. */
+    /** Whether {@code cover} is wide enough for the sharp full-bleed stage. */
+    public static boolean sharpEnough(Bitmap cover) {
+        return cover != null && !cover.isRecycled() && cover.getHeight() > 0
+                && cover.getWidth() / (float) cover.getHeight() >= SHARP_MIN_ASPECT;
+    }
+
+    /**
+     * Shows crisp full-bleed hero artwork (or clears it when {@code cover == null} or too narrow
+     * for the stage, see {@link #SHARP_MIN_ASPECT}), optionally cross-fading.
+     */
     public void show(Bitmap cover, boolean animate) {
-        if (cover == source) return;
-        source = cover;
+        Bitmap wanted = sharpEnough(cover) ? cover : null;
+        if (wanted == source) return;
+        source = wanted;
         prepare(animate);
     }
 
     private void prepare(boolean animate) {
         int asking = ++asked;
         Bitmap cover = source;
-        if (cover == null || highContrast) {
-            change(null, animate && !highContrast);
+        if (cover == null || suppressArt()) {
+            change(null, animate && !suppressArt());
             return;
         }
         int page = canvasColor;
@@ -374,7 +415,7 @@ public class HeroStageView extends View {
 
     @Override
     protected void onDraw(Canvas canvas) {
-        if (highContrast || artRect.isEmpty()) return;
+        if (suppressArt() || artRect.isEmpty()) return;
         boolean drewOld = old != null && outgoing.getShader() != null && fade < 1f;
         boolean drewNew = art != null && incoming.getShader() != null;
         if (!drewOld && !drewNew) return;

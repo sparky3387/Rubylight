@@ -16,6 +16,10 @@ import com.limelight.preferences.AddComputerManually;
 import com.limelight.preferences.StreamSettings;
 import com.limelight.utils.HelpLauncher;
 
+/**
+ * Global keyboard and gamepad navigation shortcuts, unhandled pad-Y swallowing, and grid or
+ * preference list focus bindings for Nightjar activities.
+ */
 public final class UiNavigation {
     public static void install(Activity activity, View root) {
         ViewCompat.addOnUnhandledKeyEventListener(root, (view, event) -> handleKey(activity, event));

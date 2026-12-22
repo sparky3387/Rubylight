@@ -330,6 +330,27 @@ public class FrameLatencyStatsLifecycleTest {
     }
 
     @Test
+    public void recoveryIdrOnlyFinishesOlderInputsWithoutAnOutput() throws Exception {
+        FrameLatencyStats stats = new FrameLatencyStats();
+        stats.onDecoderInput(1, 10, 100, 100, 200, (char) 0);
+        stats.onDecoderOutput(0, 10, 300);
+        stats.onOutputReleased(0, 400, true, true);
+        stats.onDecoderInput(2, 20, 500, 500, 600, (char) 0);
+        stats.onDecoderInput(3, 30, 600, 600, 700, (char) 0, -1, 2);
+        stats.onDecoderInput(4, 40, 700, 700, 800, (char) 0);
+        assertEquals(-1, stats.discardStalledInputsBefore(40));
+        assertEquals(2, stats.discardStalledInputsBefore(30));
+        stats.onFrameRendered(10, 450);
+        stats.discardPending("stream_ended");
+        StringWriter csv = new StringWriter();
+        stats.writeCsv(csv);
+        assertTrue(csv.toString().contains("1,10,100,200,300,450,400,rendered,"));
+        assertTrue(csv.toString().contains("2,20,500,600,,,,decoder_stall,"));
+        assertTrue(csv.toString().contains("3,30,600,700,,,,stream_ended,"));
+        assertTrue(csv.toString().contains("4,40,700,800,,,,stream_ended,"));
+    }
+
+    @Test
     public void lateCallbacksAfterCodecResetCannotCompleteNewBuffers() throws Exception {
         FrameLatencyStats stats = new FrameLatencyStats();
         stats.onDecoderInput(1, 10, 100, 100, 200, (char) 0);

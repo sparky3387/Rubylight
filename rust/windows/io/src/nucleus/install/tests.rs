@@ -79,6 +79,16 @@ fn tree() -> Tree {
     std::fs::create_dir_all(folder.join("handlers")).unwrap();
     std::fs::write(folder.join(r"handlers\Game.js"), b"var Game = {};").unwrap();
     std::fs::create_dir_all(folder.join(r"content\Game\Instance0")).unwrap();
+    // A TEMP its creator doesn't own outright (C:\t, from the drive root's
+    // permissions: Users read, Authenticated Users modify, neither writes
+    // the owner) refuses restrict's WRITE_OWNER open, owner or not. First
+    // give the owner full control with no owner in the descriptor, which
+    // needs only the owner's implicit WRITE_DAC, then restrict whole.
+    let granted = format!(
+        "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{})",
+        owner()
+    );
+    crate::process::restrict(&top, &granted).unwrap();
     crate::process::restrict(&top, &sddl("")).unwrap();
     Tree {
         _dir: dir,

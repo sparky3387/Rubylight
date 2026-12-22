@@ -98,7 +98,7 @@ public class AndroidAudioAAudioRecoveryTest {
         ReflectionHelpers.setField(renderer, "nativeAudio", 1L);
         ReflectionHelpers.setField(renderer, "bufferPolicy", new AudioBufferPolicy(192, 384, 384, 0, 0));
         renderer.play();
-        assertEquals(1, renderer.reopens);
+        assertEquals(AndroidAudioRenderer.REOPEN_MAX_ATTEMPTS, renderer.reopens);
         assertEquals("AAudio disconnected and AAudio did not reopen", renderer.fallbackReason);
         assertEquals(Long.valueOf(1), ReflectionHelpers.<Long>getField(renderer, "droppedWrites"));
     }
@@ -207,7 +207,7 @@ public class AndroidAudioAAudioRecoveryTest {
     @Test public void anAAudioThatDoesNotReopenFallsBackToAudioTrack() {
         ScriptedRenderer renderer = disconnectedAAudio();
         renderer.play();
-        assertEquals(1, renderer.reopens);
+        assertEquals(AndroidAudioRenderer.REOPEN_MAX_ATTEMPTS, renderer.reopens);
         assertEquals("AAudio disconnected and AAudio did not reopen", renderer.fallbackReason);
         assertEquals("the buffer goes to the AudioTrack", 1, renderer.nextResult);
     }

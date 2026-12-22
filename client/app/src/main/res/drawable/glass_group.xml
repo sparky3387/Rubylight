@@ -1,7 +1,0 @@
-<?xml version="1.0" encoding="utf-8"?>
-<!-- A panel over art: a thin tint and a lit edge. -->
-<shape xmlns:android="http://schemas.android.com/apk/res/android">
-    <corners android:radius="18dp" />
-    <solid android:color="?attr/glassGroupOnArt" />
-    <stroke android:width="0.75dp" android:color="?attr/glassGroupRim" />
-</shape>

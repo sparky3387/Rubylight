@@ -21,9 +21,10 @@ use rubylight_native_api::wake_relay::{
 };
 use rubylight_traverse::wake_relay as traverse;
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::{Mutex, PoisonError},
+    sync::{LazyLock, Mutex, PoisonError},
 };
 
 /// Whether this PC offers the away wake relay: the setting is on, and so is Play over the
@@ -64,18 +65,40 @@ fn path(h: &Host) -> PathBuf {
     path_in(&h.directory)
 }
 
+/// Folders already confirmed to carry administrator-only ACLs during this process.
+static SECURED_DIRS: LazyLock<Mutex<HashSet<PathBuf>>> = LazyLock::new(Default::default);
+
 fn ensure_credentials_dir(directory: &Path) -> Result<PathBuf> {
     let folder = directory.join("credentials");
     if butterpollo_win_io::process::is_system() {
         match std::fs::symlink_metadata(&folder) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                SECURED_DIRS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&folder);
                 butterpollo_win_io::process::create_folder_administrators_only(&folder)?;
+                SECURED_DIRS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .insert(folder.clone());
             }
             Err(error) => return Err(error.into()),
-            Ok(_) => {}
+            Ok(_) => {
+                let already_secured = SECURED_DIRS
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .contains(&folder);
+                if !already_secured {
+                    butterpollo_win_io::process::restrict_to_administrators(&folder)
+                        .with_context(|| format!("securing {}", folder.display()))?;
+                    SECURED_DIRS
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(folder.clone());
+                }
+            }
         }
-        butterpollo_win_io::process::restrict_to_administrators(&folder)
-            .with_context(|| format!("securing {}", folder.display()))?;
     } else {
         std::fs::create_dir_all(&folder)?;
     }
@@ -179,6 +202,37 @@ fn now_unix() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
+fn eligible_relay_ids(h: &Host) -> HashSet<String> {
+    h.paired
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clients
+        .iter()
+        .filter(|client| client.enabled && client.allows_host_control())
+        .map(|client| device_id(&client.cert))
+        .collect()
+}
+
+/// Drops any enrolled relays whose paired device was unpaired, disabled, or lost Host
+/// control, and rotates the wake-relay epoch when requested or when any relay was removed.
+/// Leaves hosts that have never enrolled a wake relay untouched (creates no file).
+pub fn reconcile_paired(h: &Host, rotate_epoch: bool) -> Result<()> {
+    let _file = FILE.lock().unwrap_or_else(PoisonError::into_inner);
+    if !path(h).exists() && !legacy_path(&h.directory).exists() {
+        return Ok(());
+    }
+    let mut relays = load(h)?;
+    let eligible = eligible_relay_ids(h);
+    let before = relays.relays.len();
+    relays.relays.retain(|relay| eligible.contains(&relay.id));
+    let removed = relays.relays.len() != before;
+    if rotate_epoch || removed {
+        relays.rotate(new_secret);
+        save(h, &relays)?;
+    }
+    Ok(())
+}
+
 /// `GET /wake/relay`: the relays, and for a caller with Launch applications the keys it asks
 /// them with.
 pub fn info(h: &Host, client: &Client) -> Result<WakeRelayInfo, Refused> {
@@ -200,14 +254,19 @@ pub fn info(h: &Host, client: &Client) -> Result<WakeRelayInfo, Refused> {
         let _file = FILE.lock().unwrap_or_else(PoisonError::into_inner);
         load(h)?
     };
+    let eligible = eligible_relay_ids(h);
+    let live_relays: Vec<&Relay> = relays
+        .relays
+        .iter()
+        .filter(|relay| eligible.contains(&relay.id))
+        .collect();
     let epoch = relays.epoch();
     let device = traverse::device_id(&client.cert);
     let bundle = launch.then(|| WakeRelayBundle {
         target_id: target_id.clone(),
         epoch,
         device: hex::encode(device),
-        relays: relays
-            .relays
+        relays: live_relays
             .iter()
             .filter_map(|relay| {
                 let secret = traverse::parse_hex::<32>(&relay.secret)?;
@@ -224,7 +283,7 @@ pub fn info(h: &Host, client: &Client) -> Result<WakeRelayInfo, Refused> {
         enabled: true,
         target_id,
         epoch,
-        relays: relays.relays.iter().map(peer).collect(),
+        relays: live_relays.into_iter().map(peer).collect(),
         bundle,
     })
 }
@@ -287,7 +346,8 @@ fn assign(
         .power()
         .adapters()
         .context("reading the network adapters")?;
-    let own = relay::lan_address(peer.ip(), &adapters).ok_or(Refused::Relay(Refusal::NotOnLan))?;
+    let own = relay::lan_assignment_address(peer.ip(), &adapters)
+        .ok_or(Refused::Relay(Refusal::NotOnLan))?;
     if !create && !relays.relays.iter().any(|relay| relay.id == id) {
         return Err(Refused::Relay(Refusal::UnknownRelay));
     }
@@ -321,10 +381,16 @@ pub fn console_status(h: &Host) -> Result<serde_json::Value> {
         let _file = FILE.lock().unwrap_or_else(PoisonError::into_inner);
         load(h)?
     };
+    let eligible = eligible_relay_ids(h);
     Ok(serde_json::json!({
         "enabled": offered(&h.config_snapshot()),
         "epoch": relays.epoch(),
-        "relays": relays.relays.iter().map(peer).collect::<Vec<_>>(),
+        "relays": relays
+            .relays
+            .iter()
+            .filter(|relay| eligible.contains(&relay.id))
+            .map(peer)
+            .collect::<Vec<_>>(),
     }))
 }
 

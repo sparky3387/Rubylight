@@ -55,6 +55,7 @@ public final class PadTouchZone {
     public int sensitivityPercent = DEFAULT_SENSITIVITY;
     public boolean invertY;
     public String accelerationCurve = PointerAcceleration.LINEAR;
+    PadGyroConfig gyro;
     public TapAction tapAction = TapAction.NONE;
 
     public PadTouchZone() {
@@ -167,6 +168,7 @@ public final class PadTouchZone {
         setSensitivityPercent(other.sensitivityPercent);
         invertY = other.invertY;
         setAccelerationCurve(other.accelerationCurve);
+        gyro = kind.isLook() ? other.gyro : null;
         tapAction = other.tapAction == null ? TapAction.NONE : other.tapAction;
     }
 

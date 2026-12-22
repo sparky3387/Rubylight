@@ -47,9 +47,10 @@ public class GameHardwareMetricsTest {
         game.findViewById(R.id.performanceOverlayScroll).setVisibility(View.GONE);
         update(game);
         assertEquals(1, connection.stops);
-        assertEquals("Client statistics", text(game));
+        assertTrue((Boolean) ReflectionHelpers.getField(game.overlays, "perfOverlayDirtyWhileHidden"));
         game.findViewById(R.id.performanceOverlayScroll).setVisibility(View.VISIBLE);
         update(game);
+        assertEquals("Client statistics", text(game));
         deliver(first, sample(2));
         assertEquals("Client statistics", text(game));
         deliver(connection.listener, sample(3));

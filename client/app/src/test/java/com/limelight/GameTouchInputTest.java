@@ -8,6 +8,7 @@ import android.view.View;
 import android.widget.FrameLayout;
 
 import com.limelight.binding.input.HeldInputState;
+import com.limelight.binding.input.TouchArrivalWatch;
 import com.limelight.binding.input.TouchLayout;
 import com.limelight.binding.input.touch.TouchMode;
 import com.limelight.binding.input.touch.TrackpadPointer;
@@ -25,8 +26,10 @@ import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.Shadows;
 import org.robolectric.annotation.Config;
+import org.robolectric.shadows.ShadowSystemClock;
 import org.robolectric.util.ReflectionHelpers;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -45,6 +48,47 @@ import static org.junit.Assert.*;
         shadows = PcViewLifecycleTest.NoNativeMoonBridge.class,
         instrumentedPackages = "com.limelight.nvstream.jni")
 public class GameTouchInputTest {
+    @Test
+    public void aPressIsNotedOnceAndTouchTimingIncludesSendingTheMove() {
+        RecordingConnection connection = new RecordingConnection() {
+            @Override public void sendMouseMove(short x, short y) {
+                super.sendMouseMove(x, y);
+                ShadowSystemClock.advanceBy(Duration.ofMillis(29));
+            }
+        };
+        Game game = game(connection);
+        int[] presses = {0};
+        StreamView stream = new StreamView(game) {
+            @Override public void onStreamPress(MotionEvent event) {
+                if (event.getActionMasked() == MotionEvent.ACTION_DOWN) presses[0]++;
+            }
+        };
+        stream.layout(0, 0, 800, 400);
+        ReflectionHelpers.setField(game, "streamView", stream);
+        touchConfig(game, TouchMode.TRACKPAD);
+        ReflectionHelpers.callInstanceMethod(game.touchInput, "initializeTouchContexts");
+        long start = android.os.SystemClock.uptimeMillis();
+        touchAt(game, stream, MotionEvent.ACTION_DOWN, 200, 200, start);
+        touchAt(game, stream, MotionEvent.ACTION_MOVE, 240, 200, start);
+        assertEquals(1, presses[0]);
+        assertEquals(1, connection.moves.size());
+        TouchArrivalWatch watch = ReflectionHelpers.getField(game.touchInput, "touchArrivals");
+        long end = start + TouchArrivalWatch.PERIOD_MS;
+        watch.sample(end);
+        String line = watch.delivered(end, 0);
+        assertNotNull(line);
+        assertTrue(line, line.contains("max handling 29 ms"));
+    }
+
+    @Test
+    @Config(sdk = 30)
+    public void touchesBesideOnScreenControlsRequestUnbufferedPointerInput() {
+        GameTouchControls controls = touchControls(game(new RecordingConnection()));
+        View passthrough = ReflectionHelpers.getField(controls, "passthrough");
+        int sources = ReflectionHelpers.getField(passthrough, "mUnbufferedInputSource");
+        assertTrue((sources & InputDevice.SOURCE_CLASS_POINTER) != 0);
+    }
+
     @Test
     public void directPointingAccountsForCutoutAndFoldPaneOrigins() {
         for (int[] origin : new int[][] {{0, 0}, {48, 24}, {1050, 0}, {0, 600}}) {
@@ -527,6 +571,53 @@ public class GameTouchInputTest {
                 pointer.isMouseLocalCursor());
     }
 
+    @org.robolectric.annotation.Implements(android.view.InputDevice.class)
+    public static class CountingInputDeviceShadow {
+        static int getDeviceIdsCalls;
+
+        @org.robolectric.annotation.Implementation
+        protected static int[] getDeviceIds() {
+            getDeviceIdsCalls++;
+            return new int[0];
+        }
+    }
+
+    @Test
+    @Config(shadows = CountingInputDeviceShadow.class)
+    public void notePhysicalMouseUsedEnumeratesInputDevicesOnlyOnceWhileActiveAndHotplugStillResets() {
+        CountingInputDeviceShadow.getDeviceIdsCalls = 0;
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        PreferenceConfiguration config = touchConfig(game, TouchMode.TRACKPAD);
+        config.mouseMode = com.limelight.preferences.MouseModeChoice.AUTOMATIC;
+        config.localMouseCursor = true;
+        layout(game, 0, 0);
+        ReflectionHelpers.callInstanceMethod(game.touchInput, "initializeTouchContexts");
+
+        // First physical mouse event checks whether an external mouse is attached.
+        game.touchInput.notePhysicalMouseUsed();
+        assertTrue(game.touchInput.physicalMouseActive());
+        assertEquals(1, CountingInputDeviceShadow.getDeviceIdsCalls);
+
+        // High-rate mouse move/hover packets must return early without re-enumerating InputDevices.
+        for (int i = 0; i < 500; i++) {
+            game.touchInput.notePhysicalMouseUsed();
+        }
+        assertEquals("repeated notePhysicalMouseUsed() calls must not invoke InputDevice.getDeviceIds()",
+                1, CountingInputDeviceShadow.getDeviceIdsCalls);
+
+        // Hotplug removal still re-enumerates InputDevices and clears physicalMouseSeen.
+        ReflectionHelpers.setField(game.touchInput, "hadExternalMouse", true);
+        game.touchInput.onInputDevicesChanged();
+        assertEquals(2, CountingInputDeviceShadow.getDeviceIdsCalls);
+        assertFalse(game.touchInput.physicalMouseActive());
+
+        // Subsequent mouse input enumerates once again to re-engage physical mouse mode.
+        game.touchInput.notePhysicalMouseUsed();
+        assertEquals(3, CountingInputDeviceShadow.getDeviceIdsCalls);
+        assertTrue(game.touchInput.physicalMouseActive());
+    }
+
     static com.limelight.ui.DesktopGestures enableZoom(Game game) {
         StreamView stream = ReflectionHelpers.getField(game, "streamView");
         com.limelight.ui.DesktopGestures desktop = new com.limelight.ui.DesktopGestures(game, stream,
@@ -726,6 +817,14 @@ public class GameTouchInputTest {
             else if (event == MoonBridge.LI_TOUCH_EVENT_UP || event == MoonBridge.LI_TOUCH_EVENT_CANCEL) {
                 heldTouches.remove(pointer);
             } else if (event == MoonBridge.LI_TOUCH_EVENT_CANCEL_ALL) heldTouches.clear();
+            return 0;
+        }
+
+        @Override public int sendTouchEvents(byte[] events, int[] ids, float[] xs, float[] ys, float[] pressures,
+                                             float[] majors, float[] minors, short[] rotations, int count) {
+            for (int i = 0; i < count; i++) {
+                sendTouchEvent(events[i], ids[i], xs[i], ys[i], pressures[i], majors[i], minors[i], rotations[i]);
+            }
             return 0;
         }
     }

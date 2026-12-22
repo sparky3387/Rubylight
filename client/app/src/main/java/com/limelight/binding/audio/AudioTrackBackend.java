@@ -26,6 +26,9 @@ final class AudioTrackBackend {
     private final AndroidAudioRenderer renderer;
     private final Context context;
     private final boolean enableAudioFx;
+    // Serializes reading/applying local gain against AudioTrack publication in build() and
+    // teardown in release() so recreation can never overwrite a concurrent mute/unmute.
+    private final Object gainLock = new Object();
 
     private volatile AudioTrack track;
     // Samples the current AudioTrack accepted; its playback head gives what it still holds.
@@ -49,6 +52,33 @@ final class AudioTrackBackend {
 
     AudioTrack current() {
         return track;
+    }
+
+    /** Applies client-side local stream gain ({@code 0.0f..=1.0f}) to the active PCM AudioTrack. */
+    void applyCurrentVolume() {
+        synchronized (gainLock) {
+            AudioTrack current = track;
+            if (current == null) return;
+            setTrackVolume(current, renderer.effectiveLocalGain());
+        }
+    }
+
+    private void publishTrackWithCurrentGain(AudioTrack created) {
+        synchronized (gainLock) {
+            track = created;
+            float gain = renderer.effectiveLocalGain();
+            if (gain < 1.0f) {
+                setTrackVolume(created, gain);
+            }
+        }
+    }
+
+    private static void setTrackVolume(AudioTrack target, float gain) {
+        float clamped = Math.max(0.0f, Math.min(1.0f, gain));
+        try {
+            target.setVolume(clamped);
+        } catch (IllegalStateException | UnsupportedOperationException ignored) {
+        }
     }
 
     void delayNextRecreate(long now) {
@@ -99,6 +129,7 @@ final class AudioTrackBackend {
                 minBufferFrames = minFrames;
                 outputBurst = renderer.outputFramesPerBuffer();
                 floorFrames = 0;
+                AudioTrack created;
                 if (multichannel) {
                     // Multichannel HDMI/AVR (e.g. Shield TV Android 11 DirectOutputThread): allocate at
                     // max(bufferSize, minBufferBytes) aligned to frame size and never shrink below
@@ -106,17 +137,19 @@ final class AudioTrackBackend {
                     // startThreshold deadlocks.
                     int capacityBytes = AudioBufferPolicy.multichannelTrackBufferBytes(bufferSize, minBytes, frameBytes);
                     bufferSize = capacityBytes;
-                    track = renderer.createAudioTrack(renderer.channelConfig, renderer.sampleRate, capacityBytes, false);
+                    created = renderer.createAudioTrack(renderer.channelConfig, renderer.sampleRate, capacityBytes, false);
+                    publishTrackWithCurrentGain(created);
                     renderer.setReserve(capacityBytes / frameBytes);
                     perfMode = renderer.trackPerformanceMode();
                     floorFrames = Math.max(renderer.samplesPerFrame * 2, minFrames);
-                    int granted = track.getBufferSizeInFrames();
+                    int granted = created.getBufferSizeInFrames();
                     renderer.setReserve(granted > 0 ? granted : capacityBytes / frameBytes);
                 } else {
                     // The granted path is unknown until the track exists, so size for the normal mixer.
                     int capacityBytes = Math.max(bufferSize, AudioBufferPolicy.trackCapacityFrames(
                             renderer.samplesPerFrame, minFrames, outputBurst) * frameBytes);
-                    track = renderer.createAudioTrack(renderer.channelConfig, renderer.sampleRate, capacityBytes, lowLatency);
+                    created = renderer.createAudioTrack(renderer.channelConfig, renderer.sampleRate, capacityBytes, lowLatency);
+                    publishTrackWithCurrentGain(created);
                     renderer.setReserve(capacityBytes / frameBytes);
                     // The framework may refuse the fast path. Such a track runs on the normal mixer, whose
                     // period is far above two packets, so the buffer must not go below its own minimum.
@@ -124,22 +157,22 @@ final class AudioTrackBackend {
                     floorFrames = AudioBufferPolicy.trackFloorFrames(Build.VERSION.SDK_INT, perfMode, lowLatency,
                             renderer.samplesPerFrame, minFrames, outputBurst);
                     boolean fast = AudioBufferPolicy.trackIsFast(Build.VERSION.SDK_INT, perfMode, lowLatency);
-                    int actual = track.setBufferSizeInFrames(Math.max(bufferSize / frameBytes, floorFrames));
-                    int granted = actual > 0 ? actual : track.getBufferSizeInFrames();
+                    int actual = created.setBufferSizeInFrames(Math.max(bufferSize / frameBytes, floorFrames));
+                    int granted = actual > 0 ? actual : created.getBufferSizeInFrames();
                     renderer.bufferPolicy = AudioBufferPolicy.forTrack(
                             AudioBufferPolicy.trackStepFrames(fast, renderer.samplesPerFrame, outputBurst),
-                            track.getBufferCapacityInFrames(), floorFrames,
-                            granted, track.getUnderrunCount(), renderer.uptimeMillis(),
+                            created.getBufferCapacityInFrames(), floorFrames,
+                            granted, created.getUnderrunCount(), renderer.uptimeMillis(),
                             AudioBufferPolicy.maxReserveFrames(renderer.sampleRate));
                     renderer.setReserve(granted);
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     AudioDeviceInfo preferred = renderer.preferredOutputDevice();
                     if (preferred != null) {
-                        track.setPreferredDevice(preferred);
+                        created.setPreferredDevice(preferred);
                     }
                 }
-                track.play();
+                created.play();
                 renderer.refreshRoute(-1);
 
                 // Successfully created working AudioTrack. We're done here.
@@ -153,10 +186,14 @@ final class AudioTrackBackend {
             } catch (Exception e) {
                 // Try to release the AudioTrack if we got far enough
                 e.printStackTrace();
+                AudioTrack failed;
+                synchronized (gainLock) {
+                    failed = track;
+                    track = null;
+                }
                 try {
-                    if (track != null) {
-                        track.release();
-                        track = null;
+                    if (failed != null) {
+                        failed.release();
                     }
                 } catch (Exception ignored) {}
             }
@@ -340,8 +377,11 @@ final class AudioTrackBackend {
 
     void release() {
         setAudioFxSession(false);
-        AudioTrack oldTrack = track;
-        track = null;
+        AudioTrack oldTrack;
+        synchronized (gainLock) {
+            oldTrack = track;
+            track = null;
+        }
         samplesWritten = 0;
         firstWrittenAtMs = 0;
         headAdvanced = false;

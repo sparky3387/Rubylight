@@ -223,4 +223,88 @@ public class HostKeyboardTest {
         keyboard.onVisibility(true, 3_100);
         assertEquals(0, keyboard.pan(2000, 900, 400, 1200, 24), 0);
     }
+
+    @Test
+    public void hostFieldRectTakesPrecedenceOverPressAndUpdatesWhileKeyboardIsOpen() {
+        assertTrue(Float.isNaN(HostKeyboard.fieldTopFraction(-1, -1, -1, -1)));
+        assertTrue(Float.isNaN(HostKeyboard.fieldBottomFraction(-1, -1, -1, -1)));
+        assertTrue(Float.isNaN(HostKeyboard.fieldBottomFraction(100, 100, 100, 200)));
+        assertTrue(Float.isNaN(HostKeyboard.fieldBottomFraction(100, 200, 200, 200)));
+        assertTrue(Float.isNaN(HostKeyboard.fieldBottomFraction(0, 0, 65536, 1000)));
+        assertEquals(0.61f, HostKeyboard.fieldTopFraction(1000, 40000, 30000, 52428), 0.002f);
+        assertEquals(0.8f, HostKeyboard.fieldBottomFraction(1000, 40000, 30000, 52428), 0.001f);
+
+        // User tapped near the top (0.10) to open a dialog whose compact input sits near the bottom (0.80..0.85).
+        keyboard.onPress(0.10f, 1_000);
+        keyboard.onFocus(42, 0.80f, 0.85f);
+        keyboard.onVisibility(true, 1_100);
+        // focus = 0.85 * 2400 = 2040, visibleBottom = 1400, margin = 24 -> pan = -664.
+        assertEquals(-664, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // Moving focus to another compact field higher up while the keyboard stays open updates the pan.
+        keyboard.onFocus(43, 0.60f, 0.65f);
+        // focus = 0.65 * 2400 = 1560, visibleBottom = 1400, margin = 24 -> pan = -184.
+        assertEquals(-184, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // An update without a rect keeps the current pan instead of snapping mid-typing.
+        keyboard.onFocus(43, Float.NaN, Float.NaN);
+        assertEquals(-184, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // After closing and lowering, a manually opened keyboard on an auto-focused compact field (no tap)
+        // still pans using the host field's bottom edge.
+        keyboard.onVisibility(false, 2_000);
+        keyboard.onLower();
+        keyboard.onFocus(99, 0.70f, 0.75f);
+        keyboard.onVisibility(true, 20_000);
+        assertEquals(-424, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // Lowering clears fieldTop/fieldBottom so a later focus without a rect falls back to pressY.
+        keyboard.onVisibility(false, 21_000);
+        keyboard.onLower();
+        keyboard.onPress(0.70f, 22_000);
+        keyboard.onFocus(100, Float.NaN, Float.NaN);
+        keyboard.onVisibility(true, 22_100);
+        // focus = 0.70 * 2400 = 1680 -> pan = 1400 - 24 - 1680 = -304.
+        assertEquals(-304, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+    }
+
+    @Test
+    public void tallEditableDocumentPrefersRecentTapSoCaretIsNotPannedOffscreen() {
+        // Full-height editor spanning 0.05..0.95 (2160 px tall, taller than 1400 px above keyboard).
+        // Tapping near the top (0.15 -> 360 px) must NOT pan by -904 px and push the tap offscreen.
+        keyboard.onPress(0.15f, 1_000);
+        keyboard.onFocus(50, 0.05f, 0.95f);
+        keyboard.onVisibility(true, 1_100);
+        assertEquals(0, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // Tapping near the bottom of the same tall editor (0.75 -> 1800 px) pans to keep the tap visible.
+        keyboard.onVisibility(false, 2_000);
+        keyboard.onPress(0.75f, 3_000);
+        keyboard.onFocus(50, 0.05f, 0.95f);
+        keyboard.onVisibility(true, 3_100);
+        assertEquals(-424, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // Without a recent tap inside the tall editor, clamp so the top edge stays onscreen (-120 px).
+        keyboard.onVisibility(false, 4_000);
+        keyboard.onLower();
+        keyboard.onFocus(51, 0.05f, 0.95f, 20_000);
+        keyboard.onVisibility(true, 20_000);
+        assertEquals(-120, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+
+        // Switching while the keyboard remains open from a compact bottom field to a newly tapped
+        // line inside a tall editor captures the fresh press and keeps that caret above the IME.
+        keyboard.onVisibility(false, 21_000);
+        keyboard.onLower();
+        keyboard.onPress(0.82f, 22_000);
+        keyboard.onFocus(60, 0.80f, 0.85f, 22_050);
+        keyboard.onVisibility(true, 22_100);
+        assertEquals(-664, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+        // Now tap at 0.75 (1800 px) inside a tall editor (0.05..0.95) without closing the IME.
+        keyboard.onPress(0.75f, 23_000);
+        keyboard.onFocus(61, 0.05f, 0.95f, 23_050);
+        assertEquals(-424, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+        // Switching to a tall editor via Tab much later (stale press) clamps to the field top.
+        keyboard.onFocus(62, 0.05f, 0.95f, 40_000);
+        assertEquals(-120, keyboard.pan(2400, 1000, 0, 2400, 24), 0.1f);
+    }
 }

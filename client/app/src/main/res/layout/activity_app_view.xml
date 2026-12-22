@@ -1,103 +1,105 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A PC's games: the ambient of the game in focus, the grid over it, and the glass chrome on top. The first child of a GlassHost is
-     what the glass floats over. AppView places the tabs and search for the form factor and the grid under the chrome (PageChrome). -->
+<!-- The PC stays above Games and Work. The grid starts below this header and scrolls clear of the shell. -->
 <com.limelight.ui.GlassHost xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto"
     android:id="@+id/glass_host" android:layout_width="match_parent" android:layout_height="match_parent">
     <FrameLayout android:id="@+id/library_content" android:layout_width="match_parent" android:layout_height="match_parent"
         android:clipChildren="false" android:clipToPadding="false">
-        <com.limelight.ui.BackdropView android:id="@+id/library_backdrop" android:layout_width="match_parent" android:layout_height="match_parent"
-            android:importantForAccessibility="no" />
-        <!-- Starts where the chrome ends. The grid clips its rows there itself, so the selected card's halo can reach past it. -->
         <FrameLayout android:id="@+id/appFragmentContainer" android:layout_width="match_parent" android:layout_height="match_parent"
             android:clipChildren="false" android:clipToPadding="false" />
         <View android:id="@+id/library_foot_fade" android:layout_width="match_parent" android:layout_height="@dimen/home_foot_fade"
             android:layout_gravity="bottom" android:importantForAccessibility="no" />
-        <!-- Offline, nothing to show: one line and what can be done about it, in the middle of the page. -->
-        <LinearLayout android:id="@+id/library_status_panel" android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_gravity="center" android:orientation="vertical" android:gravity="center_horizontal"
-            android:clipChildren="false" android:clipToPadding="false"
-            android:paddingStart="@dimen/space_xl" android:paddingEnd="@dimen/space_xl" android:visibility="gone">
-            <TextView android:id="@+id/app_list_status" android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:gravity="center" android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurface"
-                android:accessibilityLiveRegion="polite" android:visibility="gone" />
-            <com.limelight.ui.GlassButton android:id="@+id/library_retry" style="@style/Widget.Nightjar.Glass.Control"
-                android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="@dimen/space_l"
-                android:text="@string/library_retry" android:visibility="gone" />
+        <LinearLayout android:id="@+id/library_status_panel" android:layout_width="match_parent" android:layout_height="match_parent"
+            android:orientation="vertical" android:clipChildren="false" android:clipToPadding="false" android:visibility="gone">
+            <include layout="@layout/view_library_recovery" />
         </LinearLayout>
     </FrameLayout>
+    <include layout="@layout/view_home_work" />
     <ProgressBar android:id="@+id/library_loading" style="?android:attr/progressBarStyleHorizontal"
         android:layout_width="match_parent" android:layout_height="3dp" android:indeterminate="true" android:visibility="gone" />
-    <!-- The top chrome. A phone's screen is named by the PC capsule; a handheld and a TV add the title of the game in focus and its keys. -->
     <LinearLayout android:id="@+id/library_chrome" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
         android:clipToPadding="false" android:clipChildren="false" android:paddingTop="@dimen/shell_overscan_vertical">
         <LinearLayout android:id="@+id/library_top_row" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:orientation="horizontal" android:gravity="center_vertical" android:clipChildren="false" android:clipToPadding="false">
-            <com.limelight.ui.GlassSurface android:id="@id/library_back" android:layout_width="@dimen/glass_capsule" android:layout_height="@dimen/glass_capsule"
-                android:layout_marginEnd="@dimen/space_s" android:focusable="true" android:clickable="true" android:defaultFocusHighlightEnabled="false"
-                android:contentDescription="@string/settings_navigate_up" android:nextFocusDown="@+id/fragmentView">
-                <ImageView android:layout_width="22dp" android:layout_height="22dp" android:layout_gravity="center"
-                    android:src="@drawable/ic_arrow_back" app:tint="?attr/colorOnSurface" android:importantForAccessibility="no" />
-            </com.limelight.ui.GlassSurface>
-            <Space android:id="@+id/library_space_before" android:layout_width="0dp" android:layout_height="0dp" android:layout_weight="1" />
-            <com.limelight.ui.GlassSurface android:id="@+id/library_options" android:layout_width="wrap_content" android:layout_height="@dimen/glass_capsule"
-                android:focusable="true" android:clickable="true" android:defaultFocusHighlightEnabled="false"
-                android:contentDescription="@string/library_options" android:nextFocusDown="@+id/fragmentView">
-                <LinearLayout android:layout_width="wrap_content" android:layout_height="match_parent" android:orientation="horizontal"
-                    android:gravity="center_vertical" android:paddingStart="16dp" android:paddingEnd="14dp">
-                    <View android:id="@+id/library_pc_dot" android:layout_width="9dp" android:layout_height="9dp" />
-                    <TextView android:id="@+id/library_pc_name" android:layout_width="wrap_content" android:layout_height="wrap_content"
-                        android:layout_marginStart="9dp" android:layout_marginEnd="6dp" android:maxLines="1" android:ellipsize="end" android:maxWidth="220dp"
-                        android:textAppearance="@style/TextAppearance.Nightjar.Glass.Capsule" android:textColor="?attr/colorOnSurface" />
-                    <ImageView android:layout_width="17dp" android:layout_height="17dp" android:src="@drawable/ic_glass_down"
-                        app:tint="?attr/colorOnSurface" android:importantForAccessibility="no" />
-                </LinearLayout>
-            </com.limelight.ui.GlassSurface>
-            <Space android:id="@+id/library_space_after" android:layout_width="0dp" android:layout_height="0dp" android:layout_weight="1" android:visibility="gone" />
-            <!-- One search: here on a handheld and a TV, beside the tabs at the foot on a phone, as on Home. -->
-            <com.limelight.ui.GlassSurface android:id="@+id/library_search_button" android:layout_width="@dimen/glass_capsule" android:layout_height="@dimen/glass_capsule"
-                android:layout_marginStart="@dimen/space_s" android:focusable="true" android:clickable="true" android:defaultFocusHighlightEnabled="false"
-                android:contentDescription="@string/library_search" android:nextFocusDown="@+id/fragmentView">
-                <ImageView android:layout_width="22dp" android:layout_height="22dp" android:layout_gravity="center"
-                    android:src="@drawable/ic_glass_search" app:tint="?attr/colorOnSurface" android:importantForAccessibility="no" />
-            </com.limelight.ui.GlassSurface>
+            <ImageButton android:id="@id/library_back" android:layout_width="48dp" android:layout_height="48dp"
+                android:background="@drawable/bg_icon_button" android:defaultFocusHighlightEnabled="false"
+                android:contentDescription="@string/settings_navigate_up" android:nextFocusDown="@+id/fragmentView"
+                android:src="@drawable/ic_arrow_back" app:tint="?attr/colorOnSurface" />
+            <LinearLayout android:id="@+id/library_identity" android:layout_width="0dp" android:layout_weight="1"
+                android:layout_height="wrap_content" android:gravity="center_vertical" android:orientation="horizontal"
+                android:paddingStart="@dimen/space_s" android:paddingEnd="@dimen/space_s">
+                <View android:id="@+id/library_pc_dot" android:layout_width="8dp" android:layout_height="8dp"
+                    android:importantForAccessibility="no" />
+                <TextView android:id="@+id/library_pc_name" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginStart="8dp" android:maxLines="1" android:ellipsize="end" android:accessibilityHeading="true"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Glass.Size17" android:fontFamily="?attr/nightjarFaceStrong"
+                    android:textColor="?attr/colorOnSurface" />
+            </LinearLayout>
+            <androidx.appcompat.widget.SearchView android:id="@+id/library_search"
+                android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                android:minHeight="@dimen/touch_target" android:background="@drawable/settings_search_background"
+                app:queryBackground="@android:color/transparent" app:submitBackground="@android:color/transparent"
+                android:visibility="gone" app:queryHint="@string/library_search" app:iconifiedByDefault="false"
+                android:inputType="text" android:imeOptions="actionSearch" />
+            <ImageButton android:id="@+id/library_options" android:layout_width="48dp" android:layout_height="48dp"
+                android:background="@drawable/bg_icon_button" android:defaultFocusHighlightEnabled="false"
+                android:contentDescription="@string/library_options" android:nextFocusDown="@id/fragmentView"
+                android:src="@drawable/ic_tune" app:tint="?attr/colorOnSurface" />
+            <ImageButton android:id="@+id/library_search_button" android:layout_width="48dp" android:layout_height="48dp"
+                android:background="@drawable/bg_icon_button" android:defaultFocusHighlightEnabled="false"
+                android:contentDescription="@string/library_search" android:nextFocusDown="@id/fragmentView"
+                android:src="@drawable/ic_glass_search" app:tint="?attr/colorOnSurface" />
         </LinearLayout>
-        <androidx.appcompat.widget.SearchView android:id="@+id/library_search"
-            android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="@dimen/space_s"
-            android:minHeight="@dimen/touch_target" android:background="@drawable/settings_search_background"
-            app:queryBackground="@android:color/transparent" app:submitBackground="@android:color/transparent"
-            android:visibility="gone" app:queryHint="@string/library_search" app:iconifiedByDefault="false"
-            android:inputType="text" android:imeOptions="actionSearch" />
-        <!-- What the grid holds when it is not simply every shown game: a search's matches, or hidden games shown. -->
-        <TextView android:id="@+id/library_summary" android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:maxLines="1" android:ellipsize="end" android:textAppearance="@style/TextAppearance.Nightjar.Caption"
-            android:textColor="?attr/colorOnSurfaceVariant" android:accessibilityLiveRegion="polite" android:visibility="gone" />
-        <TextView android:id="@+id/library_focus_title" android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:maxLines="1" android:ellipsize="end" android:textAppearance="@style/TextAppearance.Nightjar.Glass.PageTitle" android:fontFamily="?attr/nightjarFaceStrong"
-            android:letterSpacing="-0.02" android:textColor="?attr/colorOnSurface" android:shadowColor="#66000000" android:shadowRadius="12" android:shadowDy="2"
-            android:importantForAccessibility="no" android:visibility="gone" />
-        <!-- Expands cleanly at large font scales while keeping a minimum height so keycaps never clip. -->
-        <TextView android:id="@+id/library_focus_status" android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:minHeight="@dimen/library_hint_height"
-            android:gravity="center_vertical|start" android:maxLines="1" android:ellipsize="end" android:textAppearance="@style/TextAppearance.Nightjar.Glass.PageStatus" android:fontFamily="?attr/nightjarFaceStrong"
-            android:textColor="?attr/colorOnSurface" android:importantForAccessibility="no" android:visibility="gone" />
-        <!-- A TV's status while the saved library still fills the grid: above the grid, never over its tiles (nightjar#7). -->
-        <LinearLayout android:id="@+id/library_status_banner" android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:orientation="horizontal" android:gravity="center_vertical" android:paddingTop="@dimen/space_s"
-            android:clipChildren="false" android:clipToPadding="false"
-            android:layout_marginBottom="@dimen/space_s" android:visibility="gone">
-            <TextView android:id="@+id/app_list_status_banner" android:layout_width="0dp" android:layout_height="wrap_content"
-                android:layout_weight="1" android:maxLines="2" android:ellipsize="end"
-                android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurfaceVariant"
-                android:accessibilityLiveRegion="polite" />
-            <com.limelight.ui.GlassButton android:id="@+id/library_retry_banner" style="@style/Widget.Nightjar.Glass.Control"
-                android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:layout_marginStart="@dimen/space_l" android:text="@string/library_retry" android:visibility="gone" />
+        <include layout="@layout/view_home_destinations" />
+        <LinearLayout android:id="@+id/library_games_header" android:layout_width="match_parent"
+            android:layout_height="wrap_content" android:orientation="vertical"
+            android:clipChildren="false" android:clipToPadding="false">
+            <LinearLayout android:id="@+id/library_heading" android:layout_width="match_parent"
+                android:layout_height="wrap_content" android:layout_marginTop="@dimen/space_m" android:orientation="horizontal"
+                android:gravity="center_vertical" android:baselineAligned="false" android:visibility="gone">
+                <TextView android:id="@+id/library_title" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:text="@string/console_section_library" android:textAppearance="@style/TextAppearance.Nightjar.Glass.LargeTitle"
+                    android:textColor="?attr/colorOnSurface" android:accessibilityHeading="true" />
+                <TextView android:id="@+id/library_count" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:minHeight="24dp" android:minWidth="24dp" android:gravity="center" android:paddingHorizontal="7dp"
+                    android:layout_marginStart="@dimen/space_m" android:background="@drawable/library_count"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant" />
+                <Space android:layout_width="0dp" android:layout_height="0dp" android:layout_weight="1" />
+                <ImageButton android:id="@+id/library_refresh" android:layout_width="48dp" android:layout_height="48dp"
+                    android:background="@drawable/bg_icon_button" android:defaultFocusHighlightEnabled="false"
+                    android:contentDescription="@string/library_refresh" android:nextFocusDown="@id/fragmentView"
+                    android:src="@drawable/ic_refresh" app:tint="?attr/colorOnSurface" />
+            </LinearLayout>
+            <!-- What the grid holds when it is not simply every shown game: a search's matches, or hidden games shown. -->
+            <TextView android:id="@+id/library_summary" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:maxLines="1" android:ellipsize="end" android:textAppearance="@style/TextAppearance.Nightjar.Caption"
+                android:textColor="?attr/colorOnSurfaceVariant" android:accessibilityLiveRegion="polite" android:visibility="gone" />
+            <TextView android:id="@+id/library_focus_title" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:maxLines="1" android:ellipsize="end" android:textAppearance="@style/TextAppearance.Nightjar.Glass.PageTitle" android:fontFamily="?attr/nightjarFaceStrong"
+                android:letterSpacing="-0.02" android:textColor="?attr/colorOnSurface"
+                android:importantForAccessibility="no" android:visibility="gone" />
+            <!-- Expands cleanly at large font scales while keeping a minimum height so keycaps never clip. -->
+            <TextView android:id="@+id/library_focus_status" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:minHeight="@dimen/library_hint_height"
+                android:gravity="center_vertical|start" android:maxLines="1" android:ellipsize="end" android:textAppearance="@style/TextAppearance.Nightjar.Glass.PageStatus" android:fontFamily="?attr/nightjarFaceStrong"
+                android:textColor="?attr/colorOnSurface" android:importantForAccessibility="no" android:visibility="gone" />
+            <!-- Status while the saved library still fills the grid: above the grid, never over its tiles (nightjar#7). -->
+            <LinearLayout android:id="@+id/library_status_banner" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:gravity="center_vertical" android:paddingTop="@dimen/space_s"
+                android:clipChildren="false" android:clipToPadding="false"
+                android:layout_marginBottom="@dimen/space_s" android:visibility="gone">
+                <TextView android:id="@+id/app_list_status_banner" android:layout_width="0dp" android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurfaceVariant"
+                    android:accessibilityLiveRegion="polite" />
+                <com.limelight.ui.GlassButton android:id="@+id/library_retry_banner" style="@style/Widget.Nightjar.Glass.Control"
+                    android:layout_width="wrap_content" android:layout_height="wrap_content"
+                    android:layout_marginStart="@dimen/space_l" android:text="@string/library_retry" android:visibility="gone" />
+            </LinearLayout>
         </LinearLayout>
     </LinearLayout>
     <!-- The running game, one press from coming back: above the tabs on a phone, alone at a handheld's foot. A TV's first tile does this. -->
     <com.limelight.ui.GlassSurface android:id="@+id/library_resume" android:layout_width="match_parent" android:layout_height="@dimen/library_resume_height"
         android:layout_gravity="bottom" android:visibility="gone" android:clipChildren="false" android:clipToPadding="false">
-        <!-- Resume's glow reaches past the button: a clip here would leave its corners square. -->
         <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent" android:orientation="horizontal"
             android:clipChildren="false" android:clipToPadding="false"
             android:gravity="center_vertical" android:paddingStart="16dp" android:paddingEnd="6dp">

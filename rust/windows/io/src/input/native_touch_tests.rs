@@ -61,11 +61,15 @@ pub(super) fn hid_paths() -> Result<BTreeSet<String>> {
             let detail = data.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             SetupDiGetDeviceInterfaceDetailW(set.0, &interface, Some(detail), size, None, None)?;
-            paths.insert(
-                PCWSTR((*detail).DevicePath.as_ptr())
-                    .to_string()?
-                    .to_lowercase(),
-            );
+            let path_ptr = data
+                .as_ptr()
+                .cast::<u8>()
+                .add(std::mem::offset_of!(
+                    SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+                    DevicePath
+                ))
+                .cast::<u16>();
+            paths.insert(PCWSTR(path_ptr).to_string()?.to_lowercase());
         }
         Ok(paths)
     }

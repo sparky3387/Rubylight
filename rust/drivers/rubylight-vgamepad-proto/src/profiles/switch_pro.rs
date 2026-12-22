@@ -4,7 +4,8 @@
 // Ported from Nonary/libvirtualgamepad driver/src/switch_pro.h and switch_pro.cpp.
 // Adapted for Rubylight by RamazanKara (https://github.com/RamazanKara/Rubylight).
 
-//! Nintendo Switch Pro Controller (USB, `VID_057E&PID_2009`) profile.
+//! Nintendo Switch Pro Controller (`VID_057E&PID_2009`) and individual Joy-Con (L)
+//! (`PID_2006`) / Joy-Con (R) (`PID_2007`) profiles.
 
 use crate::protocol::{
     BatteryState, BatteryStateRequest, InputStateRequest, MotionKind, MotionStateRequest,
@@ -23,6 +24,8 @@ pub const REPORT_SIZE: usize = 64;
 
 pub const VENDOR_ID: u16 = 0x057E;
 pub const PRODUCT_ID: u16 = 0x2009;
+pub const JOYCON_LEFT_PRODUCT_ID: u16 = 0x2006;
+pub const JOYCON_RIGHT_PRODUCT_ID: u16 = 0x2007;
 pub const VERSION: u16 = 0x0200;
 
 pub const STICK_CENTER: i32 = 2048;
@@ -71,6 +74,8 @@ mod switch_btn {
     pub const X: u8 = 0x02;
     pub const B: u8 = 0x04;
     pub const A: u8 = 0x08;
+    pub const SR: u8 = 0x10;
+    pub const SL: u8 = 0x20;
     pub const R: u8 = 0x40;
     pub const ZR: u8 = 0x80;
 
@@ -129,9 +134,41 @@ pub const DESCRIPTOR: &[u8] = &[
 ];
 
 const SWITCH_MAC: [u8; 6] = [0x02, 0x56, 0x47, 0x53, 0x57, 0x50];
+const SWITCH_JOYCON_L_MAC: [u8; 6] = [0x02, 0x56, 0x47, 0x53, 0x4A, 0x4C];
+const SWITCH_JOYCON_R_MAC: [u8; 6] = [0x02, 0x56, 0x47, 0x53, 0x4A, 0x52];
+
+/// Which Nintendo Switch controller model a virtual slot impersonates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SwitchKind {
+    #[default]
+    Pro,
+    JoyConLeft,
+    JoyConRight,
+}
+
+impl SwitchKind {
+    /// Nintendo `SUB_REQUEST_DEVICE_INFO` (0x02) and `USB_REQUEST_STATUS` (0x81 0x01) type byte.
+    pub const fn device_info_type(self) -> u8 {
+        match self {
+            Self::JoyConLeft => 0x01,
+            Self::JoyConRight => 0x02,
+            Self::Pro => 0x03,
+        }
+    }
+
+    pub const fn mac(self) -> [u8; 6] {
+        match self {
+            Self::Pro => SWITCH_MAC,
+            Self::JoyConLeft => SWITCH_JOYCON_L_MAC,
+            Self::JoyConRight => SWITCH_JOYCON_R_MAC,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SwitchState {
+    pub kind: SwitchKind,
+    pub slot: u8,
     pub timer: u8,
     pub battery_level: u8,
     pub cable_connected: bool,
@@ -146,24 +183,54 @@ pub struct SwitchState {
 
 impl Default for SwitchState {
     fn default() -> Self {
+        Self::for_kind(SwitchKind::Pro)
+    }
+}
+
+impl SwitchState {
+    pub const fn for_kind(kind: SwitchKind) -> Self {
+        Self::for_slot(kind, 0)
+    }
+
+    pub const fn for_slot(kind: SwitchKind, slot: u8) -> Self {
+        // Right Joy-Con hardware negates X and Y after axis mapping (SDL_hidapi_switch.c), so
+        // upright +1g gravity maps to raw Z = -4096 instead of +4096.
+        let rest_accel_z = match kind {
+            SwitchKind::JoyConRight => -4096,
+            SwitchKind::Pro | SwitchKind::JoyConLeft => 4096,
+        };
         Self {
+            kind,
+            slot,
             timer: 0,
             battery_level: 8,
             cable_connected: true,
             charging: false,
             gyro: [0; 3],
-            accel: [0, 0, 4096],
+            accel: [0, 0, rest_accel_z],
             player_lights: 0x01,
             imu_enabled: false,
             vibration_enabled: false,
             handshake_complete: false,
         }
     }
-}
 
-impl SwitchState {
+    /// Big-endian MAC reported in `SUB_REQUEST_DEVICE_INFO` (0x21 0x02), unique per kind and slot.
+    pub const fn mac(&self) -> [u8; 6] {
+        let mut mac = self.kind.mac();
+        mac[5] ^= self.slot;
+        mac
+    }
+
+    /// Reversed-byte-order MAC reported in `USB_REQUEST_STATUS` (0x81 0x01), matching
+    /// SDL's `BReadDeviceInfo` reversal (`SDL_hidapi_switch.c`).
+    pub const fn usb_mac(&self) -> [u8; 6] {
+        let m = self.mac();
+        [m[5], m[4], m[3], m[2], m[1], m[0]]
+    }
+
     pub fn reset(&mut self) {
-        *self = Self::default();
+        *self = Self::for_slot(self.kind, self.slot);
     }
 }
 
@@ -242,6 +309,7 @@ pub fn encode_input(
 ) -> [u8; REPORT_SIZE] {
     let mut r = [0u8; REPORT_SIZE];
     r[0] = INPUT_REPORT_ID;
+    let kind = state.as_ref().map_or(SwitchKind::Pro, |st| st.kind);
     if let Some(st) = state {
         st.timer = st.timer.wrapping_add(1);
         r[1] = st.timer;
@@ -277,6 +345,15 @@ pub fn encode_input(
     }
     if (input.buttons & button_mask::NORTH) != 0 {
         right |= switch_btn::X;
+    }
+    if kind == SwitchKind::JoyConRight {
+        // Vertical SDL Joy-Con (R): SR -> RIGHT_PADDLE1 (PADDLE_1), SL -> RIGHT_PADDLE2 (PADDLE_3).
+        if (input.buttons & button_mask::PADDLE_1) != 0 {
+            right |= switch_btn::SR;
+        }
+        if (input.buttons & button_mask::PADDLE_3) != 0 {
+            right |= switch_btn::SL;
+        }
     }
     if (input.buttons & button_mask::RIGHT_SHOULDER) != 0 {
         right |= switch_btn::R;
@@ -320,6 +397,15 @@ pub fn encode_input(
     if (input.buttons & button_mask::DPAD_LEFT) != 0 {
         left |= switch_btn::LEFT;
     }
+    if kind == SwitchKind::JoyConLeft {
+        // Vertical SDL Joy-Con (L): SR -> LEFT_PADDLE2 (PADDLE_4), SL -> LEFT_PADDLE1 (PADDLE_2).
+        if (input.buttons & button_mask::PADDLE_4) != 0 {
+            left |= switch_btn::SR;
+        }
+        if (input.buttons & button_mask::PADDLE_2) != 0 {
+            left |= switch_btn::SL;
+        }
+    }
     if (input.buttons & button_mask::LEFT_SHOULDER) != 0 {
         left |= switch_btn::L;
     }
@@ -338,19 +424,35 @@ pub fn encode_input(
 }
 
 pub fn apply_motion(motion: &MotionStateRequest, state: &mut SwitchState) -> bool {
+    // Switch Pro and Joy-Con (L): SDL maps raw (x, y, z) -> (-y, +z, -x).
+    // Joy-Con (R): SDL additionally flips X and Y -> (+y, -z, -x) (SDL_hidapi_switch.c).
+    let flip_xy = state.kind == SwitchKind::JoyConRight;
+    let map_axes = |x: i64, y: i64, z: i64, convert: fn(i64) -> i16| -> [i16; 3] {
+        if flip_xy {
+            [convert(-z), convert(x), convert(-y)]
+        } else {
+            [convert(-z), convert(-x), convert(y)]
+        }
+    };
     match MotionKind::from_raw(motion.motion_type) {
         Some(MotionKind::Accelerometer) => {
             let convert = |milli: i64| clamp_i16((milli * 4096) / 9807);
-            state.accel[0] = convert(-i64::from(motion.z_milli));
-            state.accel[1] = convert(-i64::from(motion.x_milli));
-            state.accel[2] = convert(i64::from(motion.y_milli));
+            state.accel = map_axes(
+                i64::from(motion.x_milli),
+                i64::from(motion.y_milli),
+                i64::from(motion.z_milli),
+                convert,
+            );
             true
         }
         Some(MotionKind::Gyroscope) => {
             let convert = |milli: i64| clamp_i16((milli * GYRO_SENSITIVITY) / (936 * 1000));
-            state.gyro[0] = convert(-i64::from(motion.z_milli));
-            state.gyro[1] = convert(-i64::from(motion.x_milli));
-            state.gyro[2] = convert(i64::from(motion.y_milli));
+            state.gyro = map_axes(
+                i64::from(motion.x_milli),
+                i64::from(motion.y_milli),
+                i64::from(motion.z_milli),
+                convert,
+            );
             true
         }
         None => false,
@@ -385,11 +487,18 @@ pub fn handle_usb_command(
     reply.fill(0);
     reply[0] = USB_REPLY_ID;
     reply[1] = report[1];
+    let (kind, usb_mac) = state.as_ref().map_or_else(
+        || {
+            let def = SwitchState::default();
+            (def.kind, def.usb_mac())
+        },
+        |st| (st.kind, st.usb_mac()),
+    );
     match report[1] {
         USB_REQUEST_STATUS => {
             reply[2] = 0x00;
-            reply[3] = 0x03;
-            reply[4..10].copy_from_slice(&SWITCH_MAC);
+            reply[3] = kind.device_info_type();
+            reply[4..10].copy_from_slice(&usb_mac);
             10
         }
         USB_HANDSHAKE => {
@@ -427,9 +536,9 @@ pub fn handle_subcommand(
             reply[13] = 0x82;
             reply[15] = 0x04;
             reply[16] = 0x21;
-            reply[17] = 0x03;
+            reply[17] = state.kind.device_info_type();
             reply[18] = 0x02;
-            reply[19..25].copy_from_slice(&SWITCH_MAC);
+            reply[19..25].copy_from_slice(&state.mac());
             reply[25] = 0x01;
             reply[26] = 0x01;
             REPORT_SIZE
@@ -545,7 +654,9 @@ mod tests {
             10
         );
         assert_eq!(reply[0], USB_REPLY_ID);
-        assert_eq!(&reply[4..10], &SWITCH_MAC);
+        let mut reversed_pro_mac = SWITCH_MAC;
+        reversed_pro_mac.reverse();
+        assert_eq!(&reply[4..10], &reversed_pro_mac);
 
         assert_eq!(
             handle_usb_command(&[USB_COMMAND_ID, USB_HANDSHAKE], Some(&mut st), &mut reply),
@@ -596,5 +707,127 @@ mod tests {
         assert!(decode_rumble(&rumble_pkt, &mut fb));
         assert_eq!(fb.high_frequency, 32861);
         assert_eq!(fb.low_frequency, 0);
+    }
+
+    #[test]
+    fn individual_joycon_profiles_expose_identity_r_zr_sl_sr_and_imu_orientation() {
+        // Joy-Con (R): type 0x02, R/ZR/SR/SL, and Right Joy-Con IMU sign convention.
+        let mut right = SwitchState::for_kind(SwitchKind::JoyConRight);
+        assert_eq!(right.accel, [0, 0, -4096]);
+        let mut reply = [0u8; REPORT_SIZE];
+        assert_eq!(
+            handle_usb_command(
+                &[USB_COMMAND_ID, USB_REQUEST_STATUS],
+                Some(&mut right),
+                &mut reply
+            ),
+            10
+        );
+        assert_eq!(reply[3], 0x02);
+        let mut reversed_right_mac = SWITCH_JOYCON_R_MAC;
+        reversed_right_mac.reverse();
+        assert_eq!(&reply[4..10], &reversed_right_mac);
+
+        let mut info_cmd = [0u8; 64];
+        info_cmd[0] = RUMBLE_SUBCOMMAND_ID;
+        info_cmd[10] = SUB_REQUEST_DEVICE_INFO;
+        assert_eq!(
+            handle_subcommand(
+                &info_cmd,
+                &InputStateRequest::default(),
+                &mut right,
+                &mut reply
+            ),
+            REPORT_SIZE
+        );
+        assert_eq!(reply[17], 0x02);
+        assert_eq!(&reply[19..25], &SWITCH_JOYCON_R_MAC);
+
+        // Two same-side Joy-Cons on different slots expose distinct MACs and reversed USB MACs.
+        let mut right_slot2 = SwitchState::for_slot(SwitchKind::JoyConRight, 2);
+        assert_ne!(right_slot2.mac(), right.mac());
+        let mut usb_reply2 = [0u8; REPORT_SIZE];
+        assert_eq!(
+            handle_usb_command(
+                &[USB_COMMAND_ID, USB_REQUEST_STATUS],
+                Some(&mut right_slot2),
+                &mut usb_reply2
+            ),
+            10
+        );
+        let mut info_reply2 = [0u8; REPORT_SIZE];
+        assert_eq!(
+            handle_subcommand(
+                &info_cmd,
+                &InputStateRequest::default(),
+                &mut right_slot2,
+                &mut info_reply2
+            ),
+            REPORT_SIZE
+        );
+        let mut expected_usb2 = right_slot2.mac();
+        expected_usb2.reverse();
+        assert_eq!(&usb_reply2[4..10], &expected_usb2);
+        assert_eq!(&info_reply2[19..25], &right_slot2.mac());
+
+        let right_input = InputStateRequest {
+            buttons: button_mask::RIGHT_SHOULDER | button_mask::PADDLE_1 | button_mask::PADDLE_3,
+            right_trigger: 255,
+            ..Default::default()
+        };
+        let r_pkt = encode_input(&right_input, Some(&mut right));
+        assert_eq!(
+            r_pkt[3] & (switch_btn::R | switch_btn::ZR | switch_btn::SR | switch_btn::SL),
+            switch_btn::R | switch_btn::ZR | switch_btn::SR | switch_btn::SL
+        );
+
+        let gyro = MotionStateRequest {
+            motion_type: MotionKind::Gyroscope as u8,
+            x_milli: 936_000,
+            y_milli: 936_000,
+            z_milli: 936_000,
+            ..Default::default()
+        };
+        assert!(apply_motion(&gyro, &mut right));
+        // Host SDL Right Joy-Con transform: (+raw_y, -raw_z, -raw_x) recovers (+x, +y, +z).
+        assert_eq!(right.gyro, [-13371, 13371, -13371]);
+
+        let accel = MotionStateRequest {
+            motion_type: MotionKind::Accelerometer as u8,
+            x_milli: 0,
+            y_milli: 9807,
+            z_milli: 0,
+            ..Default::default()
+        };
+        assert!(apply_motion(&accel, &mut right));
+        assert_eq!(right.accel, [0, 0, -4096]);
+
+        // Joy-Con (L): type 0x01, L/ZL/SL/SR, and standard Switch IMU sign convention.
+        let mut left = SwitchState::for_kind(SwitchKind::JoyConLeft);
+        assert_eq!(left.accel, [0, 0, 4096]);
+        assert_eq!(
+            handle_subcommand(
+                &info_cmd,
+                &InputStateRequest::default(),
+                &mut left,
+                &mut reply
+            ),
+            REPORT_SIZE
+        );
+        assert_eq!(reply[17], 0x01);
+        assert_eq!(&reply[19..25], &SWITCH_JOYCON_L_MAC);
+
+        let left_input = InputStateRequest {
+            buttons: button_mask::LEFT_SHOULDER | button_mask::PADDLE_2 | button_mask::PADDLE_4,
+            left_trigger: 255,
+            ..Default::default()
+        };
+        let l_pkt = encode_input(&left_input, Some(&mut left));
+        assert_eq!(
+            l_pkt[5] & (switch_btn::L | switch_btn::ZL | switch_btn::SL | switch_btn::SR),
+            switch_btn::L | switch_btn::ZL | switch_btn::SL | switch_btn::SR
+        );
+        assert!(apply_motion(&gyro, &mut left));
+        assert_eq!(left.gyro, [-13371, -13371, 13371]);
     }
 }

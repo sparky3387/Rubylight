@@ -251,4 +251,120 @@ public class PadEditorStudioTest extends ModernControllerHarness {
         assertTrue(controller.isEditing());
         controller.finishEditing(false);
     }
+
+    @Test public void wireCompareAndCachedTouchZoneDrawerMatchSerializedUndoBehavior() {
+        open();
+        PadLayout a = new PadLayout();
+        PadLayout b = a.copy();
+        assertEquals(PadLayoutCodec.WireMatch.SAME, PadLayoutCodec.compareWire(a, b));
+
+        // Discrete edits report DIFFERENT without serialization.
+        b.spec(PadLayout.Control.A).opacity = 50;
+        assertEquals(PadLayoutCodec.WireMatch.DIFFERENT, PadLayoutCodec.compareWire(a, b));
+        b.spec(PadLayout.Control.A).opacity = 100;
+        assertEquals(PadLayoutCodec.WireMatch.SAME, PadLayoutCodec.compareWire(a, b));
+
+        // Sub-epsilon float differences on placed controls fall into MAYBE so exact wire rounding resolves them.
+        b.spec(PadLayout.Control.LB).cx = 0.25000f;
+        b.spec(PadLayout.Control.LB).cy = 0.30000f;
+        PadLayout c = b.copy();
+        c.spec(PadLayout.Control.LB).cx = 0.25001f;
+        assertEquals(PadLayoutCodec.WireMatch.MAYBE, PadLayoutCodec.compareWire(b, c));
+        assertEquals(b.serialize(), c.serialize());
+
+        // Slider reverted to original value clears undo step via compareWire.
+        editor.select(PadLayout.Control.LB);
+        editor.setOpacity(50);
+        assertTrue(editor.canUndo());
+        editor.setOpacity(100);
+        assertFalse(editor.canUndo());
+
+        // Touch zones + custom buttons draw repeatedly using surface's cached TouchZoneDrawer.
+        editor.addTouchZone();
+        editor.addCustomButton();
+        android.graphics.Canvas canvas = new android.graphics.Canvas(
+                android.graphics.Bitmap.createBitmap(800, 480, android.graphics.Bitmap.Config.ARGB_8888));
+        surface.draw(canvas);
+        surface.draw(canvas);
+        assertTrue(editor.canUndo());
+        controller.finishEditing(false);
+    }
+
+    @Test public void redoReappliesUndoneEditsAndClearsOnNewEdit() {
+        open();
+        assertFalse(editor.canUndo());
+        assertFalse(editor.canRedo());
+        editor.select(PadLayout.Control.RB);
+        editor.scaleBy(.2f);
+        assertEquals(1.2f, editor.draft().spec(PadLayout.Control.RB).scale(), 1e-3);
+        assertTrue(editor.canUndo());
+        assertFalse(editor.canRedo());
+
+        editor.undo();
+        assertEquals(1.0f, editor.draft().spec(PadLayout.Control.RB).scale(), 1e-3);
+        assertFalse(editor.canUndo());
+        assertTrue(editor.canRedo());
+
+        editor.redo();
+        assertEquals(1.2f, editor.draft().spec(PadLayout.Control.RB).scale(), 1e-3);
+        assertTrue(editor.canUndo());
+        assertFalse(editor.canRedo());
+
+        // Undoing again and applying a fresh edit drops the stale redo branch.
+        editor.undo();
+        assertTrue(editor.canRedo());
+        editor.setOpacity(55);
+        assertFalse(editor.canRedo());
+        assertEquals(55, editor.draft().spec(PadLayout.Control.RB).opacity);
+        controller.finishEditing(false);
+    }
+
+    @Test public void liveTestModeSimulatesMultiTouchSticksAndButtonsLocallyWithoutEditingDraft() {
+        open();
+        assertFalse(editor.isTestMode());
+        float stickX = centreX(PadLayout.Control.LEFT_STICK);
+        float stickY = centreY(PadLayout.Control.LEFT_STICK);
+        float rtX = centreX(PadLayout.Control.RT);
+        float rtY = centreY(PadLayout.Control.RT);
+        int sentBefore = reports.size() + keys.size();
+
+        editor.setTestMode(true);
+        assertTrue(editor.isTestMode());
+        assertNull("entering test mode clears selection", editor.selected());
+
+        // Drag Left Stick right and upward in Live Test Mode.
+        touch(MotionEvent.ACTION_DOWN, stickX, stickY);
+        touch(MotionEvent.ACTION_MOVE, stickX + 80, stickY - 40);
+        assertTrue("stick should be active in Live Test Mode", editor.isTestPressed(PadLayout.Control.LEFT_STICK));
+        float[] defl = editor.testStickDeflection(PadLayout.Control.LEFT_STICK);
+        assertTrue("deflected right and up: " + defl[0] + "," + defl[1], defl[0] > 0.4f && defl[1] > 0.2f);
+
+        // Layout coordinates must NOT move while testing.
+        assertEquals(stickX, centreX(PadLayout.Control.LEFT_STICK), 0.01f);
+        assertEquals(stickY, centreY(PadLayout.Control.LEFT_STICK), 0.01f);
+        assertFalse("testing never creates undo edits", editor.canUndo());
+        assertEquals("live test mode never sends input packets to the stream", sentBefore, reports.size() + keys.size());
+
+        // Render a frame of Live Test Mode to exercise halos, stick arcs, and live HUD pill.
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                Math.max(1, surface.getWidth()), Math.max(1, surface.getHeight()),
+                android.graphics.Bitmap.Config.ARGB_8888);
+        try {
+            surface.draw(new android.graphics.Canvas(bmp));
+        } finally {
+            bmp.recycle();
+        }
+        touch(MotionEvent.ACTION_UP, stickX + 80, stickY - 40);
+
+        // Press RT button in Live Test Mode.
+        touch(MotionEvent.ACTION_DOWN, rtX, rtY);
+        assertTrue(editor.isTestPressed(PadLayout.Control.RT));
+        touch(MotionEvent.ACTION_UP, rtX, rtY);
+        assertFalse(editor.isTestPressed(PadLayout.Control.RT));
+
+        // Flip back to Edit Mode cleanly.
+        editor.setTestMode(false);
+        assertFalse(editor.isTestMode());
+        controller.finishEditing(false);
+    }
 }

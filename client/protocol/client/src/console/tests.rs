@@ -192,6 +192,93 @@ fn stores_handle_sanitize_recents_cap_damaged_favourites_and_forget() {
 }
 
 #[test]
+fn cached_native_snapshots_keep_metadata_and_follow_pairing_and_eviction() {
+    let dir = temp_dir("shared-library");
+    let repo = ConsoleRepository::new(&dir);
+    let mut lib = NativeLibrary::from(Library {
+        revision: "saved".into(),
+        games: vec![sample_game("id", 1, "Game", Some("steam:1"))],
+    });
+    lib.extra[0].hero = Some("/hero".into());
+    lib.collections.insert("id".into(), vec!["Racing".into()]);
+    lib.playtime_minutes.insert("id".into(), 12);
+    repo.library_store().save("pc", &lib).unwrap();
+    let mut hosts = [host_desc("pc", "PC")];
+    let old = repo.cached(&hosts);
+    assert_eq!(old.titles[0].best().hero_path.as_deref(), Some("/hero"));
+    assert_eq!(old.titles[0].playtime_minutes(), Some(12));
+    assert_eq!(old.titles[0].collections(), ["Racing"]);
+    assert_eq!(repo.cached(&hosts).titles, old.titles);
+    hosts[0].paired = false;
+    assert!(repo.cached(&hosts).titles.is_empty());
+    hosts[0].paired = true;
+    lib.library.games[0].title = "Renamed".into();
+    repo.library_store().save("pc", &lib).unwrap();
+    assert_eq!(repo.cached(&hosts).titles, old.titles);
+    repo.clear_in_memory_cache();
+    assert_eq!(repo.cached(&hosts).titles[0].title, "Renamed");
+    assert_eq!(old.titles[0].title, "Game");
+    repo.forget_host("pc");
+    assert!(repo.cached(&hosts).titles.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn cached_snapshots_repair_only_unique_ids_and_preserve_legacy_order_across_hosts() {
+    let dir = temp_dir("hidden-snapshots");
+    let repo = ConsoleRepository::new(&dir);
+    let library = NativeLibrary::from(Library {
+        revision: "saved".into(),
+        games: [("Moved", 8), ("DUP", 2), ("dup", 3), ("Zulu", 4), ("Beta", 4), ("moved", 0)]
+            .into_iter().map(|(id, app)| sample_game(id, app, id, None)).collect(),
+    });
+    let mut hosts = [host_desc("pc1", "First"), host_desc("pc2", "Second")];
+    hosts[1].paired = false;
+    let store = repo.hidden_store();
+    for host in &hosts {
+        repo.library_store().save(&host.uuid, &library).unwrap();
+        store.set_app(&host.uuid, 1, "MOVED", true).unwrap();
+        store.set_app(&host.uuid, 5, "Dup", true).unwrap();
+        store.changed(&host.uuid, &[], &[4]).unwrap();
+    }
+    let keys = || store.list().into_iter().map(|f| (f.install_id, f.app_id)).collect::<Vec<_>>();
+    repo.cached(&hosts);
+    let first = keys();
+    assert_eq!(first, [("MOVED".into(), 8), ("Dup".into(), 5), ("Beta".into(), 4),
+                       ("MOVED".into(), 1), ("Dup".into(), 5), ("".into(), 4)]);
+    hosts[1].paired = true;
+    repo.cached(&hosts);
+    let both = keys();
+    assert_eq!(&both[..3], &both[3..]);
+    assert_eq!(&both[..3], &first[..3]);
+    repo.cached(&hosts);
+    assert_eq!(keys(), both);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn hidden_following_prefers_exact_ids_and_upgrades_only_the_right_legacy_keys() {
+    let dir = temp_dir("follow-bare");
+    let hidden = HiddenStore::new(&dir);
+    hidden.set_app("a", 1, "game", true).unwrap();
+    hidden.set_app("a", 2, "MOVED", true).unwrap();
+    hidden.changed("a", &[], &[0, 3, 3, 4]).unwrap();
+    hidden.changed("b", &[], &[3]).unwrap();
+    let games = BTreeMap::from([
+        ("GAME".into(), 9), ("game".into(), 5), ("moved".into(), 7),
+        ("Beta".into(), 3), ("Zulu".into(), 3), ("".into(), 4),
+    ]);
+    let ids = hidden.following("a", &games).unwrap();
+    assert_eq!(ids.into_iter().collect::<Vec<_>>(), [3, 4, 5, 7]);
+    let list = hidden.list();
+    assert_eq!(list.iter().map(|f| f.install_id.as_str()).collect::<Vec<_>>(),
+        ["game", "MOVED", "Beta", "", ""]);
+    assert_eq!(hidden.changed("a", &[3, 4], &[4, 4]).unwrap().into_iter().collect::<Vec<_>>(), [4, 5, 7]);
+    assert_eq!(hidden.of_app_ids("b").into_iter().collect::<Vec<_>>(), [3]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn repository_refreshes_respects_cooldown_and_reconciles_favourites() {
     let dir = temp_dir("repo");
     let repo = ConsoleRepository::new(&dir);
@@ -244,6 +331,34 @@ fn repository_refreshes_respects_cooldown_and_reconciles_favourites() {
     assert_eq!(snap2.titles[0].title, "Portal");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn failed_capability_probes_reuse_only_the_correct_pcs_saved_features() {
+    let dir = temp_dir("saved-features");
+    let repo = ConsoleRepository::new(&dir);
+    let mut lib = NativeLibrary::from(Library {
+        revision: "r1".into(),
+        games: vec![sample_game("", 0, "Not added", Some("gog:c"))],
+    });
+    lib.extra[0].added = false;
+    repo.library_store().save_entry("a", &lib, 0, &["library.unadded".into()]).unwrap();
+    repo.library_store().save("b", &lib).unwrap();
+    let hosts = [host_desc("a", "A"), host_desc("b", "B")];
+    let transport = MockTransport {
+        caps_calls: AtomicUsize::new(0),
+        fail_caps: true,
+        libs: Mutex::new(BTreeMap::from([("a".into(), lib.clone()), ("b".into(), lib)])),
+    };
+    for _ in 0..2 {
+        let snap = repo.refresh(&hosts, &transport);
+        assert_eq!(snap.titles.len(), 1);
+        assert_eq!(snap.titles[0].copies.len(), 1);
+        assert_eq!(snap.titles[0].best().host_uid, "a");
+        assert!(snap.host_states.iter().all(|h| !h.capabilities_fetched));
+    }
+    assert_eq!(transport.caps_calls.load(Ordering::SeqCst), 2);
+    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

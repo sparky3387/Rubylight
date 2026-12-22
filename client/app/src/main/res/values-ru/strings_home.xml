@@ -5,7 +5,10 @@
     <string name="pc_status_waking">Просыпается…</string>
     <string name="discovery_connect_help">Как подключиться</string>
     <string name="pc_list_searching">Поиск других ПК в этой сети</string>
-    <string name="pc_menu_settings">Настройки ПК…</string>
+    <string name="pc_menu_settings">Настроить для этого ПК</string>
     <string name="pc_menu_resume_game">Продолжить %1$s</string>
     <string name="pc_menu_quit_game">Закрыть %1$s</string>
+    <string name="discovery_still_looking">Всё ещё идёт поиск ПК. Проверьте, что ПК включён, находится в той же сети и что его стриминговое приложение запущено.</string>
+    <string name="pc_settings_wake_needs_mac">Подключитесь к включённому компьютеру и проверьте на нём настройки Wake-on-LAN.</string>
+    <string name="host_wake_needs_mac">Подключитесь к включённому компьютеру, чтобы Nightjar мог получить адрес для пробуждения.</string>
 </resources>

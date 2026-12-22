@@ -6,6 +6,7 @@ import static com.limelight.nativeapi.NativeApiFixtures.nativeHost;
 import static com.limelight.nativeapi.NativeApiFixtures.ok;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 import static org.robolectric.Shadows.shadowOf;
@@ -65,6 +66,7 @@ public class GameDetailWakeTest {
         static final List<String> played = Collections.synchronizedList(new ArrayList<>());
         /** This page's own starts: a page another test left behind can still add to {@link #played}. */
         final List<String> plays = Collections.synchronizedList(new ArrayList<>());
+        final List<String> quits = new ArrayList<>();
 
         @Override public boolean bindService(Intent intent, ServiceConnection connection, int flags) {
             return false;
@@ -81,6 +83,10 @@ public class GameDetailWakeTest {
         @Override protected void play(NvApp app, ComputerDetails computer) {
             played.add(app.getAppName());
             plays.add(app.getAppName());
+        }
+
+        @Override protected void end(NvApp app, ComputerDetails computer, Runnable onComplete) {
+            quits.add(app.getAppName());
         }
     }
 
@@ -106,7 +112,10 @@ public class GameDetailWakeTest {
         PreferenceManager.getDefaultSharedPreferences(context).edit().clear().commit();
     }
 
-    private static ComputerManagerService.ComputerManagerBinder binder() {
+    private final List<String> polls = Collections.synchronizedList(new ArrayList<>());
+    private ComputerDetails answer;
+
+    private ComputerManagerService.ComputerManagerBinder binder() {
         return new ComputerManagerService().new ComputerManagerBinder() {
             @Override public boolean isPersistent() { return false; }
             @Override public void startPolling(ComputerManagerListener listener) { }
@@ -114,6 +123,10 @@ public class GameDetailWakeTest {
             @Override public void renameComputer(String uuid, String alias) { }
             @Override public void removeComputer(ComputerDetails computer) { }
             @Override public void invalidateStateForComputer(String uuid) { }
+            @Override public ComputerDetails pollComputerNow(String uuid) {
+                polls.add(uuid);
+                return answer != null ? answer : nativeHost(uuid, "Tower", false);
+            }
             @Override public String getUniqueId() { return "unique"; }
             @Override public void waitForPollingStopped() { }
         };
@@ -123,7 +136,7 @@ public class GameDetailWakeTest {
         long end = System.currentTimeMillis() + 5000;
         while (!done.getAsBoolean() && System.currentTimeMillis() < end) {
             shadowOf(Looper.getMainLooper()).idleFor(50, java.util.concurrent.TimeUnit.MILLISECONDS);
-            Thread.sleep(20);
+            Thread.sleep(5);
         }
         assertTrue("in time", done.getAsBoolean());
     }
@@ -171,6 +184,12 @@ public class GameDetailWakeTest {
             shadowOf(Looper.getMainLooper()).idleFor(ms, TimeUnit.MILLISECONDS);
         }
 
+        void readsDone() throws Exception {
+            ReflectionHelpers.<java.util.concurrent.ExecutorService>getField(screen, "worker")
+                    .submit(() -> { }).get(5, TimeUnit.SECONDS);
+            pass(20);
+        }
+
         void waitForWakeButton() throws Exception {
             String wake = screen.getString(R.string.console_wake_and_play);
             await(() -> play.getText().toString().equals(wake) && play.isEnabled());
@@ -202,9 +221,64 @@ public class GameDetailWakeTest {
             await(() -> Detail.played.size() == 1);
             assertEquals("Portal", Detail.played.get(0));
             page.pass(60_000);
-            Thread.sleep(200);
+            page.readsDone();
             page.pass(1_000);
             assertEquals("exactly one start", 1, Detail.played.size());
+        } finally {
+            page.close();
+        }
+    }
+
+    @Test
+    public void quitFromTheDetailPageDoesNotEndANewSessionAfterThePcReturns() throws Exception {
+        Page page = new Page("aa:bb:cc:dd:ee:ff");
+        try {
+            page.waitForWakeButton();
+            page.rig.transport.reply("tower", "session", ok(NativeApiFixtures.session("streaming", "you",
+                    "{\"install_id\":\"t-portal\",\"app_id\":11,\"title\":\"Portal\"}", "[]")));
+            ComputerDetails host = nativeHost("tower", "Tower", true);
+            host.runningGameId = 11;
+            page.feed.update(host);
+            View quit = page.screen.findViewById(R.id.detail_end);
+            await(quit::isShown);
+            assertTrue(quit.performClick());
+            androidx.appcompat.app.AlertDialog dialog =
+                    (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            ComputerDetails next = new ComputerDetails(host);
+            next.runningGameId = 12;
+            page.feed.update(next);
+            dialog.getButton(androidx.appcompat.app.AlertDialog.BUTTON_POSITIVE).performClick();
+            page.pass(10);
+            assertTrue(page.screen.quits.isEmpty());
+            assertEquals(page.screen.getString(R.string.library_replace_changed),
+                    org.robolectric.shadows.ShadowToast.getTextOfLatestToast());
+        } finally {
+            page.close();
+        }
+    }
+
+    @Test
+    public void wakeAndPlayCannotLaunchAReplacementUnderTheSameNameAndNumber() throws Exception {
+        Page page = new Page("aa:bb:cc:dd:ee:ff");
+        try {
+            page.waitForWakeButton();
+            page.play.performClick();
+            await(() -> Detail.woken.size() == 1);
+            page.rig.transport.reply("tower", "library", ok(library("r2", game("different-install", 11,
+                    "Portal", "steam:400", false))));
+            page.host(true, "aa:bb:cc:dd:ee:ff");
+            page.pass(1_100);
+            // The refreshed model can arrive before the waker's next tick handles the pending start.
+            await(() -> {
+                android.app.Dialog dialog = org.robolectric.shadows.ShadowDialog.getLatestDialog();
+                return dialog != null && dialog.isShowing();
+            });
+            assertEquals("different-install", page.screen.model.source.stableId());
+            assertTrue(page.screen.plays.isEmpty());
+            androidx.appcompat.app.AlertDialog dialog =
+                    (androidx.appcompat.app.AlertDialog) org.robolectric.shadows.ShadowDialog.getLatestDialog();
+            assertEquals(page.screen.getString(R.string.startup_app_missing),
+                    ((TextView) dialog.findViewById(android.R.id.message)).getText().toString());
         } finally {
             page.close();
         }
@@ -242,7 +316,7 @@ public class GameDetailWakeTest {
 
             page.host(true, "aa:bb:cc:dd:ee:ff");
             page.pass(5_000);
-            Thread.sleep(300);
+            page.readsDone();
             page.pass(1_000);
             assertTrue("a late answer starts nothing", Detail.played.isEmpty());
         } finally {
@@ -261,12 +335,12 @@ public class GameDetailWakeTest {
             page.controller.pause();
             page.host(true, "aa:bb:cc:dd:ee:ff");
             page.pass(5_000);
-            Thread.sleep(300);
+            page.readsDone();
             page.pass(1_000);
             assertTrue(Detail.played.isEmpty());
             page.controller.resume();
             page.pass(5_000);
-            Thread.sleep(300);
+            page.readsDone();
             page.pass(1_000);
             assertTrue("and not when it comes back either", Detail.played.isEmpty());
         } finally {
@@ -300,15 +374,16 @@ public class GameDetailWakeTest {
     }
 
     @Test
-    public void aPcWithoutAMacAddressKeepsPlayGreyedOutAsBefore() throws Exception {
+    public void aPcWithoutAMacAddressOffersACheckInsteadOfPlay() throws Exception {
         Page page = new Page(null);
         try {
             String offline = page.screen.getString(R.string.library_offline);
             await(() -> page.note.getText().toString().equals(offline));
-            assertFalse(page.play.isEnabled());
-            assertEquals(page.screen.getString(R.string.library_play), page.play.getText().toString());
+            assertTrue(page.play.isEnabled());
+            assertEquals(page.screen.getString(R.string.files_refresh), page.play.getText().toString());
             page.play.performClick();
-            Thread.sleep(100);
+            await(() -> polls.size() == 1 && page.play.isEnabled());
+            assertEquals("tower", polls.get(0));
             assertTrue(Detail.woken.isEmpty());
             assertTrue(Detail.played.isEmpty());
         } finally {
@@ -317,7 +392,7 @@ public class GameDetailWakeTest {
     }
 
     @Test
-    public void wakeOnLanDisabledKeepsPlayGreyedOutAndSendsNoWake() throws Exception {
+    public void wakeOnLanDisabledOffersACheckAndSendsNoWake() throws Exception {
         PreferenceManager.getDefaultSharedPreferences(context).edit()
                 .putBoolean(PreferenceConfiguration.WAKE_ON_LAN_PREF_STRING, false)
                 .commit();
@@ -325,12 +400,67 @@ public class GameDetailWakeTest {
         try {
             String offline = page.screen.getString(R.string.library_offline);
             await(() -> page.note.getText().toString().equals(offline));
-            assertFalse(page.play.isEnabled());
-            assertEquals(page.screen.getString(R.string.library_play), page.play.getText().toString());
+            assertTrue(page.play.isEnabled());
+            assertEquals(page.screen.getString(R.string.files_refresh), page.play.getText().toString());
             page.play.performClick();
-            Thread.sleep(100);
+            await(() -> polls.size() == 1 && page.play.isEnabled());
+            assertEquals("tower", polls.get(0));
             assertTrue(Detail.woken.isEmpty());
             assertTrue(Detail.played.isEmpty());
+        } finally {
+            page.close();
+        }
+    }
+
+    @Test
+    public void staleWakeDoesNotSendAfterLaunchPermissionWasLostAndRemovalClearsSettings() throws Exception {
+        Page page = new Page("aa:bb:cc:dd:ee:ff");
+        try {
+            page.waitForWakeButton();
+            ComputerDetails denied = new ComputerDetails(page.screen.currentHost());
+            denied.permission = ComputerDetails.PERMISSION_LIST;
+            page.feed.update(denied);
+            page.play.performClick();
+            await(() -> page.play.getText().toString().equals(page.screen.getString(R.string.files_refresh)));
+            assertTrue(Detail.woken.isEmpty());
+            assertTrue(Detail.played.isEmpty());
+            View settings = page.screen.findViewById(R.id.detail_profile);
+            assertTrue(settings.isShown());
+            page.feed.forget("tower");
+            assertFalse(settings.isShown());
+            assertFalse(settings.performClick());
+            page.play.performClick();
+            assertTrue(polls.isEmpty());
+            assertNull(shadowOf(page.screen).getNextStartedActivity());
+        } finally {
+            page.close();
+        }
+    }
+
+    @Test
+    public void checkingAWakeablePcCannotQueueAStartAndSettingsStillOpen() throws Exception {
+        Page page = new Page("aa:bb:cc:dd:ee:ff");
+        try {
+            page.waitForWakeButton();
+            TextView check = page.screen.findViewById(R.id.detail_stream_options);
+            assertTrue(check.isShown());
+            assertEquals(page.screen.getString(R.string.files_refresh), check.getText().toString());
+            answer = nativeHost("tower", "Tower", true);
+            check.performClick();
+            check.performClick();
+            assertEquals(page.screen.getString(R.string.pc_checking), check.getText().toString());
+            assertFalse(page.play.isEnabled());
+            View settings = page.screen.findViewById(R.id.detail_profile);
+            assertTrue(settings.isShown() && settings.performClick());
+            Intent intent = shadowOf(page.screen).getNextStartedActivity();
+            assertEquals("tower", intent.getStringExtra("host_uuid"));
+            assertEquals(11, intent.getIntExtra("app_id", -1));
+            await(() -> page.play.getText().toString().equals(page.screen.getString(R.string.library_play)));
+            assertEquals(Collections.singletonList("tower"), polls);
+            assertTrue(Detail.woken.isEmpty());
+            assertTrue(Detail.played.isEmpty());
+            assertEquals(page.screen.getString(R.string.settings), check.getText().toString());
+            assertEquals(page.screen.getString(R.string.game_settings_action), check.getContentDescription());
         } finally {
             page.close();
         }

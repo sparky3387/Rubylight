@@ -295,7 +295,9 @@ pub fn connect(
         let stop = shared.clone();
         interrupt.on_interrupt(move || {
             stop.stop.store(true, Ordering::Release);
-            stop.waker.wake();
+            if !stop.wake_pending.swap(true, Ordering::AcqRel) {
+                stop.waker.wake();
+            }
         })
     });
     let deadline = Instant::now() + config.connect_timeout;
@@ -467,13 +469,14 @@ impl ControlClient {
             if drain_input {
                 queue.drain_batch(now, contact_lost, &mut self.input);
                 None
-            } else if window_full && !contact_lost && queue.len() < INPUT_HOLD_LIMIT {
-                // The acknowledgement that opens the window wakes the loop (see `run`).
-                queue.clear_mouse_timer_armed();
-                self.input_waits_for_window = !queue.is_empty();
-                None
             } else {
-                queue.poll_batch(now, contact_lost, &mut self.input)
+                let hold_reliable =
+                    window_full && !contact_lost && queue.len() < INPUT_HOLD_LIMIT;
+                let (wake, waited) =
+                    queue.poll_batch_with_window(now, contact_lost, hold_reliable, &mut self.input);
+                // The acknowledgement that opens the window wakes the loop (see `run`).
+                self.input_waits_for_window = waited;
+                wake
             }
         };
         self.video_signals.clear();

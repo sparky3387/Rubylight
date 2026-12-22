@@ -701,6 +701,7 @@ impl Actor {
         };
         let (events, receiver) = unbounded_channel();
         let bridge = Bridge::new(events);
+        bridge.attach_guests(crate::WebRtcRuntime::for_host(&self.h).guests.clone());
         // Routing, spawning the transport's threads and starting the session block.
         let (h, media, peer) = (self.h.clone(), self.media.clone(), self.peer);
         let live_bridge = bridge.clone();

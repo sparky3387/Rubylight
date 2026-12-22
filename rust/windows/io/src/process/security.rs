@@ -247,148 +247,177 @@ pub fn restrict(folder: &Path, sddl: &str) -> Result<()> {
             OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
         },
     };
+    struct LocalDescriptor(PSECURITY_DESCRIPTOR);
+    impl Drop for LocalDescriptor {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                // SAFETY: `self.0` was allocated by `ConvertStringSecurityDescriptorToSecurityDescriptorW`
+                // and is freed once here, including on early return or unwind.
+                let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+            }
+        }
+    }
     let sddl = wide(std::ffi::OsStr::new(sddl))?;
-    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let mut raw_descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `sddl` is NUL-terminated and outlives the call; `dacl` and `owner` point into
-    // `descriptor`, which is freed once after the traversal completes.
+    // `descriptor.0`, which stays alive until `descriptor` drops after traversal completes.
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             PCWSTR(sddl.as_ptr()),
             1,
-            &mut descriptor,
+            &mut raw_descriptor,
             None,
         )?;
-        let result = (|| -> Result<()> {
-            let mut present = BOOL(0);
-            let mut defaulted = BOOL(0);
-            let mut dacl: *mut ACL = std::ptr::null_mut();
-            let mut owner = PSID::default();
-            GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted)?;
-            GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)?;
-            let has_owner = !owner.is_invalid();
-            let mut security_info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
-            let mut base_access = READ_CONTROL.0 | WRITE_DAC.0 | FILE_READ_ATTRIBUTES.0;
-            if has_owner {
-                security_info |= OWNER_SECURITY_INFORMATION;
-                base_access |= WRITE_OWNER.0;
-            }
-            let open_node = |path: &Path,
-                             expect_dir: Option<bool>|
-             -> Result<(OwnedHandle, bool)> {
-                let name = wide(path.as_os_str())?;
-                let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
-                let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
-                let list_access = expect_dir != Some(false);
-                let access = if list_access {
-                    base_access | FILE_LIST_DIRECTORY.0
-                } else {
-                    base_access
-                };
-                match CreateFileW(
-                    PCWSTR(name.as_ptr()),
-                    access,
-                    share,
-                    None,
-                    OPEN_EXISTING,
-                    flags,
-                    None,
-                ) {
-                    Ok(handle) => Ok((owned(handle), list_access)),
-                    Err(error)
-                        if expect_dir.is_none()
-                            && error.code()
-                                == windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0) =>
-                    {
-                        CreateFileW(
-                            PCWSTR(name.as_ptr()),
-                            base_access,
-                            share,
-                            None,
-                            OPEN_EXISTING,
-                            flags,
-                            None,
-                        )
-                        .map(|handle| (owned(handle), false))
-                        .with_context(|| format!("opening {}", path.display()))
-                    }
-                    Err(error) => Err(error).with_context(|| format!("opening {}", path.display())),
-                }
+        let descriptor = LocalDescriptor(raw_descriptor);
+        let mut present = BOOL(0);
+        let mut defaulted = BOOL(0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut owner = PSID::default();
+        GetSecurityDescriptorOwner(descriptor.0, &mut owner, &mut defaulted)?;
+        GetSecurityDescriptorDacl(descriptor.0, &mut present, &mut dacl, &mut defaulted)?;
+        if !present.as_bool() || dacl.is_null() {
+            bail!("security descriptor has no DACL");
+        }
+        let has_owner = !owner.is_invalid();
+        let mut security_info = DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION;
+        let mut base_access = READ_CONTROL.0 | WRITE_DAC.0 | FILE_READ_ATTRIBUTES.0;
+        if has_owner {
+            security_info |= OWNER_SECURITY_INFORMATION;
+            base_access |= WRITE_OWNER.0;
+        }
+        let open_node = |path: &Path, expect_dir: Option<bool>| -> Result<(OwnedHandle, bool)> {
+            let name = wide(path.as_os_str())?;
+            let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+            let flags = FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS;
+            let list_access = expect_dir != Some(false);
+            let access = if list_access {
+                base_access | FILE_LIST_DIRECTORY.0
+            } else {
+                base_access
             };
-            let restrict_handle = |path: &Path, handle: HANDLE| -> Result<bool> {
+            match CreateFileW(
+                PCWSTR(name.as_ptr()),
+                access,
+                share,
+                None,
+                OPEN_EXISTING,
+                flags,
+                None,
+            ) {
+                Ok(handle) => Ok((owned(handle), list_access)),
+                Err(error)
+                    if expect_dir.is_none()
+                        && error.code()
+                            == windows::core::HRESULT::from_win32(ERROR_ACCESS_DENIED.0) =>
+                {
+                    CreateFileW(
+                        PCWSTR(name.as_ptr()),
+                        base_access,
+                        share,
+                        None,
+                        OPEN_EXISTING,
+                        flags,
+                        None,
+                    )
+                    .map(|handle| (owned(handle), false))
+                    .with_context(|| format!("opening {}", path.display()))
+                }
+                Err(error) => Err(error).with_context(|| format!("opening {}", path.display())),
+            }
+        };
+        let restrict_handle = |path: &Path, handle: HANDLE| -> Result<(bool, (u32, u32, u32))> {
+            let mut info =
+                windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
+            GetFileInformationByHandle(handle, &mut info)
+                .with_context(|| format!("reading attributes of {}", path.display()))?;
+            if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                bail!("{} is a reparse point", path.display());
+            }
+            SetSecurityInfo(
+                handle,
+                SE_FILE_OBJECT,
+                security_info,
+                has_owner.then_some(owner),
+                None,
+                Some(dacl),
+                None,
+            )
+            .ok()
+            .with_context(|| format!("setting permissions on {}", path.display()))?;
+            Ok((
+                info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0,
+                (
+                    info.dwVolumeSerialNumber,
+                    info.nFileIndexHigh,
+                    info.nFileIndexLow,
+                ),
+            ))
+        };
+        struct Frame {
+            dir: std::path::PathBuf,
+            /// Pin every active directory and ancestor without `FILE_SHARE_DELETE`
+            /// until all of its descendants finish, preventing rename/junction swaps.
+            _handle: OwnedHandle,
+            children: std::vec::IntoIter<(std::ffi::OsString, u32)>,
+        }
+        let (root_handle, root_list_access) = open_node(folder, None)?;
+        let (root_is_dir, root_id) = restrict_handle(folder, raw(&root_handle))?;
+        let mut stack = Vec::new();
+        if root_is_dir {
+            let list_handle = if root_list_access {
+                root_handle
+            } else {
+                // Keep `root_handle` open while reopening with `FILE_LIST_DIRECTORY` and verify
+                // the reopened handle refers to the exact same non-reparse directory object.
+                let (reopened, _) = open_node(folder, Some(true))?;
                 let mut info =
                     windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
-                GetFileInformationByHandle(handle, &mut info)
-                    .with_context(|| format!("reading attributes of {}", path.display()))?;
+                GetFileInformationByHandle(raw(&reopened), &mut info)
+                    .with_context(|| format!("reading attributes of {}", folder.display()))?;
                 if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                    bail!("{} is a reparse point", path.display());
+                    bail!("{} is a reparse point", folder.display());
                 }
-                SetSecurityInfo(
-                    handle,
-                    SE_FILE_OBJECT,
-                    security_info,
-                    has_owner.then_some(owner),
-                    None,
-                    Some(dacl),
-                    None,
-                )
-                .ok()
-                .with_context(|| format!("setting permissions on {}", path.display()))?;
-                Ok(info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
+                let reopened_id = (
+                    info.dwVolumeSerialNumber,
+                    info.nFileIndexHigh,
+                    info.nFileIndexLow,
+                );
+                if reopened_id != root_id {
+                    bail!("{} changed while applying permissions", folder.display());
+                }
+                drop(root_handle);
+                reopened
             };
-            struct Frame {
-                dir: std::path::PathBuf,
-                children: std::vec::IntoIter<(std::ffi::OsString, u32)>,
+            let entries = list_directory_by_handle(raw(&list_handle), folder)?;
+            stack.push(Frame {
+                dir: folder.to_path_buf(),
+                _handle: list_handle,
+                children: entries.into_iter(),
+            });
+        }
+        while let Some(frame) = stack.last_mut() {
+            let Some((name, entry_attrs)) = frame.children.next() else {
+                stack.pop();
+                continue;
+            };
+            let child_path = frame.dir.join(&name);
+            if entry_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                bail!("{} is a reparse point", child_path.display());
             }
-            let (root_handle, root_list_access) = open_node(folder, None)?;
-            let root_is_dir = restrict_handle(folder, raw(&root_handle))?;
-            let mut stack = Vec::new();
-            if root_is_dir {
-                let list_handle = if root_list_access {
-                    root_handle
-                } else {
-                    drop(root_handle);
-                    let (reopened, _) = open_node(folder, Some(true))?;
-                    let mut info =
-                        windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION::default();
-                    GetFileInformationByHandle(raw(&reopened), &mut info)
-                        .with_context(|| format!("reading attributes of {}", folder.display()))?;
-                    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                        bail!("{} is a reparse point", folder.display());
-                    }
-                    reopened
-                };
-                let entries = list_directory_by_handle(raw(&list_handle), folder)?;
-                drop(list_handle);
+            let expect_dir = entry_attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
+            let (child_handle, _) = open_node(&child_path, Some(expect_dir))?;
+            let (is_dir, _) = restrict_handle(&child_path, raw(&child_handle))?;
+            if is_dir {
+                let entries = list_directory_by_handle(raw(&child_handle), &child_path)?;
                 stack.push(Frame {
-                    dir: folder.to_path_buf(),
+                    dir: child_path,
+                    _handle: child_handle,
                     children: entries.into_iter(),
                 });
             }
-            while let Some(frame) = stack.last_mut() {
-                let Some((name, entry_attrs)) = frame.children.next() else {
-                    stack.pop();
-                    continue;
-                };
-                let child_path = frame.dir.join(&name);
-                if entry_attrs & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
-                    bail!("{} is a reparse point", child_path.display());
-                }
-                let expect_dir = entry_attrs & FILE_ATTRIBUTE_DIRECTORY.0 != 0;
-                let (child_handle, _) = open_node(&child_path, Some(expect_dir))?;
-                let is_dir = restrict_handle(&child_path, raw(&child_handle))?;
-                if is_dir {
-                    let entries = list_directory_by_handle(raw(&child_handle), &child_path)?;
-                    drop(child_handle);
-                    stack.push(Frame {
-                        dir: child_path,
-                        children: entries.into_iter(),
-                    });
-                }
-            }
-            Ok(())
-        })();
-        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-        result
+        }
+        drop(descriptor);
+        Ok(())
     }
 }
 
@@ -427,24 +456,52 @@ unsafe fn list_directory_by_handle(
             }
         }
         let base = buffer.as_ptr().cast::<u8>();
+        let buf_len = byte_len as usize;
+        let name_offset = std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName);
         let mut offset = 0usize;
-        loop {
-            // SAFETY: Windows writes valid `FILE_FULL_DIR_INFO` records within `byte_len` bytes,
-            // chained by `NextEntryOffset` until 0.
-            let entry = unsafe { &*base.add(offset).cast::<FILE_FULL_DIR_INFO>() };
-            let name_units = (entry.FileNameLength as usize) / size_of::<u16>();
-            let name_ptr = (&raw const entry.FileName).cast::<u16>();
-            // SAFETY: `FileName` holds `name_units` UTF-16 code units inside the returned buffer.
-            let name = std::ffi::OsString::from_wide(unsafe {
-                std::slice::from_raw_parts(name_ptr, name_units)
-            });
-            if name != "." && name != ".." {
-                entries.push((name, entry.FileAttributes));
+        while offset.is_multiple_of(align_of::<u16>())
+            && offset
+                .checked_add(size_of::<FILE_FULL_DIR_INFO>())
+                .is_some_and(|end| end <= buf_len)
+        {
+            // SAFETY: `offset + size_of::<FILE_FULL_DIR_INFO>() <= buf_len` and Windows aligns
+            // `FILE_FULL_DIR_INFO` records on 8-byte boundaries. Keep raw pointer provenance across
+            // the variable-length `FileName` tail instead of creating `&FILE_FULL_DIR_INFO`.
+            let (next_entry_offset, file_attributes, name_bytes) = unsafe {
+                let entry_ptr = base.add(offset).cast::<FILE_FULL_DIR_INFO>();
+                (
+                    std::ptr::addr_of!((*entry_ptr).NextEntryOffset).read_unaligned(),
+                    std::ptr::addr_of!((*entry_ptr).FileAttributes).read_unaligned(),
+                    std::ptr::addr_of!((*entry_ptr).FileNameLength).read_unaligned() as usize,
+                )
+            };
+            let name_units = name_bytes / size_of::<u16>();
+            let name_end = offset
+                .checked_add(name_offset)
+                .and_then(|start| start.checked_add(name_units * size_of::<u16>()));
+            if let Some(end) = name_end
+                && end <= buf_len
+            {
+                // SAFETY: `offset + name_offset + name_units * 2 <= buf_len` inside `buffer`,
+                // which is 8-byte aligned and `name_offset` is 2-byte aligned.
+                let wide_slice = unsafe {
+                    std::slice::from_raw_parts(
+                        base.add(offset + name_offset).cast::<u16>(),
+                        name_units,
+                    )
+                };
+                let name = std::ffi::OsString::from_wide(wide_slice);
+                if name != "." && name != ".." {
+                    entries.push((name, file_attributes));
+                }
             }
-            if entry.NextEntryOffset == 0 {
+            if next_entry_offset == 0 {
                 break;
             }
-            offset += entry.NextEntryOffset as usize;
+            let Some(next) = offset.checked_add(next_entry_offset as usize) else {
+                break;
+            };
+            offset = next;
         }
     }
     Ok(entries)
@@ -603,11 +660,18 @@ pub(super) unsafe fn dacl_allowed(dacl: *const ACL, mask: u32) -> Result<Vec<Str
             match header.AceType {
                 // ACCESS_ALLOWED_ACE_TYPE.
                 0 => {
-                    let allowed = &*ace.cast::<ACCESS_ALLOWED_ACE>();
-                    if allowed.Mask & mask != 0 {
-                        writers.push(sid_text(PSID(
-                            (&raw const allowed.SidStart).cast_mut().cast(),
-                        ))?);
+                    anyhow::ensure!(
+                        usize::from(header.AceSize) >= size_of::<ACCESS_ALLOWED_ACE>(),
+                        "access control entry is truncated"
+                    );
+                    let ace_mask = (&raw const (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask).read();
+                    if ace_mask & mask != 0 {
+                        let sid = PSID(
+                            ace.cast::<u8>()
+                                .add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                                .cast(),
+                        );
+                        writers.push(sid_text(sid)?);
                     }
                 }
                 // Compound, object, callback and callback object allowing entries.

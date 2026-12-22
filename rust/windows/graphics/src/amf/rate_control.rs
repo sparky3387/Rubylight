@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use butterpollo_media_policy::WarningSink as Warnings;
 use butterpollo_media_policy::encoder_policy::Property;
+use std::time::Instant;
 
 pub(super) fn frame_cap_name(codec: u8) -> &'static str {
     match codec {
@@ -204,6 +205,10 @@ pub(super) struct State {
     ceiling: Option<i64>,
     /// The target the driver was last given, at most the ceiling.
     applied: u32,
+    /// When the last bitrate change was attempted at the driver; small
+    /// increases inside [`butterpollo_media_policy::encoder_backlog::BITRATE_INCREASE_MIN_INTERVAL`]
+    /// of it are coalesced instead of writing properties every frame.
+    applied_at: Instant,
     scale_frame_cap: bool,
     limits: [AppliedLimit; 3],
 }
@@ -214,6 +219,7 @@ impl State {
             requested: bitrate,
             ceiling: None,
             applied: bitrate,
+            applied_at: Instant::now(),
             scale_frame_cap,
             limits: std::array::from_fn(|_| AppliedLimit {
                 bitrate,
@@ -242,24 +248,24 @@ impl State {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn requested(&self) -> u32 {
         self.requested
     }
 
+    /// Returns `true` when `TargetBitrate` was actually written to the driver.
     pub(super) fn update(
         &mut self,
         codec: u8,
         bitrate: u32,
+        now: Instant,
         warnings: &dyn Warnings,
         mut read: impl FnMut(&'static str) -> Option<Limit>,
         mut set: impl FnMut(&'static str, i64) -> Result<()>,
-    ) {
+    ) -> bool {
         if bitrate == self.requested {
-            return;
+            return false;
         }
-        // Preserve the existing policy: do not retry a refused target on every
-        // frame. Another requested bitrate gets its own attempt.
-        self.requested = bitrate;
         // Above the driver's ceiling the target stays at it, and says so.
         let requested = bitrate;
         let bitrate = held(bitrate, self.ceiling);
@@ -270,9 +276,30 @@ impl State {
         }
         if bitrate == self.applied {
             // The driver already runs at it, even after a refused step.
+            self.requested = requested;
             warnings.clear("encoder_bitrate");
-            return;
+            return false;
         }
+        // AIMD recovery grows the wanted rate by a fraction of a percent per
+        // feedback tick; writing the target and limits every frame costs
+        // several driver calls each time. Coalesce small increases: they are
+        // re-evaluated next frame (the requested latch stays put, so a
+        // refused target's no-retry rule is not weakened), and one lands once
+        // it reaches 5% over the applied rate or 250 ms have passed.
+        // Decreases always go through at once.
+        if bitrate > self.applied
+            && !butterpollo_media_policy::encoder_backlog::bitrate_increase_due(
+                self.applied,
+                bitrate,
+                now.saturating_duration_since(self.applied_at),
+            )
+        {
+            return false;
+        }
+        // Preserve the existing policy: do not retry a refused target on every
+        // frame. Another requested bitrate gets its own attempt.
+        self.requested = requested;
+        self.applied_at = now;
         let target_name = match codec {
             0 => "TargetBitrate",
             1 => "HevcTargetBitrate",
@@ -280,7 +307,7 @@ impl State {
         };
         if let Err(error) = set(target_name, i64::from(bitrate) * 1000) {
             warnings.set("encoder_bitrate", &format!("AMF rejected the requested bitrate {bitrate} Kbps ({error:#}); the driver kept its previous rate, so the displayed target is not the applied bitrate. Reconnect at the desired bitrate or update the AMD driver."));
-            return;
+            return false;
         }
         warnings.clear("encoder_bitrate");
         self.applied = bitrate;
@@ -359,6 +386,7 @@ impl State {
                 ),
             );
         }
+        true
     }
 }
 

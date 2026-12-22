@@ -14,6 +14,7 @@
     <string name="hardware_title">PC 하드웨어(모든 GPU)</string>
     <string name="hardware_cpu">PC CPU: %1$s%%</string>
     <string name="hardware_gpu_summary">PC GPU %1$d: %2$s%% · %3$s °C · %4$s W</string>
+    <string name="hardware_gpu_summary_named">%1$s: %2$s%% · %3$s °C · %4$s W</string>
     <string name="hardware_sample">PC 샘플: Unix epoch 이후 %1$d ms · 간격: %2$d ms</string>
     <string name="hardware_gpu_name">GPU %1$d · %2$s</string>
     <string name="hardware_gpu_unnamed">이름 없는 GPU</string>
@@ -26,4 +27,6 @@
     <string name="hardware_gpu_encoder">비디오 인코더: %1$s%%</string>
     <string name="stats_capture_to_display">지연 시간: %1$s ms (±%2$s ms) 캡처에서 표시까지</string>
     <string name="stats_capture_to_submit">지연 시간: %1$s ms (±%2$s ms) 캡처에서 제출까지</string>
+    <string name="stats_capture_to_display_short">표시까지 %1$.1f ms</string>
+    <string name="stats_capture_to_submit_short">제출까지 %1$.1f ms</string>
 </resources>

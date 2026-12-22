@@ -8,9 +8,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{jint, jlong, jstring};
-use nightjar_core::hosts::client_pool::HostClientPool;
 use nightjar_core::hosts::applist::{ApplistPollerHandle, ApplistUpdate};
-use nightjar_core::http::ClientIdentity;
+use nightjar_core::hosts::client_pool::HostClientPool;
 
 use crate::http::new_jstring;
 use crate::slab::{Slab, lock};
@@ -43,6 +42,12 @@ pub(crate) fn drain_all_pollers() {
     }
 }
 
+fn pool_for_host_manager(host_manager_handle: jlong) -> Option<Arc<HostClientPool>> {
+    HOST_MANAGERS
+        .get(host_manager_handle)
+        .map(|bridge| Arc::clone(bridge.manager.pool()))
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_applistPollerStart(
     mut env: JNIEnv,
@@ -56,21 +61,11 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_applistP
     let Some(address) = jstr(&mut env, &address) else {
         return 0;
     };
-    let cert_bytes = if cert_der.is_null() {
-        return 0;
-    } else if let Ok(bytes) = env.convert_byte_array(&cert_der) {
-        bytes
-    } else {
+    let Some(cert_bytes) = crate::bridge::byte_array_vec(&env, &cert_der) else {
         return 0;
     };
-    let pool: Arc<HostClientPool> = match HOST_MANAGERS.get(host_manager_handle) {
-        Some(bridge) => Arc::clone(bridge.manager.pool()),
-        None => {
-            let Ok(id) = ClientIdentity::generate() else {
-                return 0;
-            };
-            Arc::new(HostClientPool::new(Arc::new(id)))
-        }
+    let Some(pool) = pool_for_host_manager(host_manager_handle) else {
+        return 0;
     };
     let updates: Arc<(Mutex<VecDeque<ApplistUpdate>>, Condvar)> =
         Arc::new((Mutex::new(VecDeque::new()), Condvar::new()));
@@ -144,5 +139,17 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_applistP
 ) {
     if let Some(bridge) = APPLIST_POLLERS.take(handle) {
         bridge.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_host_manager_handle_returns_none_without_identity_generation() {
+        assert!(pool_for_host_manager(0).is_none());
+        assert!(pool_for_host_manager(-1).is_none());
+        assert!(pool_for_host_manager(i64::MAX).is_none());
     }
 }

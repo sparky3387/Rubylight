@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_main_title">Ana ayarlar</string>
+    <string name="settings_using_main">Ana ayarlar kullanılıyor</string>
+    <string name="settings_scope_game">Buradaki değişiklikler yalnızca bu oyun için geçerlidir.</string>
+    <string name="settings_scope_pc">Buradaki değişiklikler yalnızca bu bilgisayar için geçerlidir.</string>
+    <string name="settings_from_main">Ana ayarlardan</string>
+    <string name="settings_show_details">Ayrıntıları göster</string>
+    <string name="settings_hide_details">Ayrıntıları gizle</string>
+    <string name="settings_essentials">Temel ayarlar</string>
+    <string name="settings_blanket_defaults">Genel varsayılanlar</string>
+    <string name="settings_defaults_scope">Aksi belirtilmedikçe tüm bilgisayarlar ve oyunlar için geçerlidir</string>
+    <string name="settings_customize">Tek bir bilgisayar veya oyun için özelleştir</string>
+    <string name="settings_only_changes">Yalnızca burada değiştirdiğiniz ayarlar varsayılanların yerini alır.</string>
+    <string name="settings_overrides">İstisnalar ve profiller</string>
+    <string name="settings_reset_overrides">İstisnaları sıfırla</string>
+    <string name="settings_categories">Kategoriye göre göz at</string>
+    <string name="game_uses_defaults">Genel varsayılanları kullanır</string>
+    <string name="game_uses_overrides">Bu oyuna özel ayarlar</string>
+    <string name="game_uses_pc">Bu bilgisayarın ayarlarını kullanır</string>
+</resources>

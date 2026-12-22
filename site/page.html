@@ -4,9 +4,10 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{title}} · Rubylight</title>
-<meta name="color-scheme" content="dark light">
+<meta name="color-scheme" content="light dark">
 <meta name="theme-color" content="#f3f4f7" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#090a0d" media="(prefers-color-scheme: dark)">
+<link rel="canonical" href="{{canonical}}">
 <link rel="icon" href="{{root}}favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="{{root}}tokens.css">
 <link rel="stylesheet" href="{{root}}style.css">
@@ -14,23 +15,42 @@
 <body class="doc-page">
 <a class="skip-link" href="#main">Skip to content</a>
 <header class="topbar">
-  <div class="topbar-inner">
-    <a class="brand" href="{{root}}index.html"><span class="mark" aria-hidden="true">R</span>Rubylight</a>
-    <nav class="topnav" aria-label="Documentation">{{nav}}</nav>
-    <a class="button small" href="{{download_url}}">Download {{download_label}}</a>
+  <div class="wrap bar">
+    <a class="brand" href="{{root}}index.html"><img src="{{root}}favicon.svg" width="30" height="30" alt="">Rubylight</a>
+    <a class="docs-link" href="{{root}}docs/index.html">Documentation</a>
+    <a class="button primary" href="{{download_url}}">Download {{download_label}}</a>
   </div>
 </header>
-<main id="main" tabindex="-1" class="doc">
-{{toc}}
-<article class="prose">
-{{content}}
-</article>
-<p class="doc-source"><a href="{{source}}">View this page on GitHub</a></p>
-</main>
-<footer class="footer">
-  <div class="footer-inner">
-    <span><span class="mark small" aria-hidden="true">R</span> Rubylight · GPL-3.0</span>
-    <span><a href="https://github.com/RamazanKara/Rubylight">GitHub</a> · <a href="https://github.com/RamazanKara/Rubylight/releases">Releases</a> · <a href="https://github.com/RamazanKara/Rubylight/issues">Issues</a> · <a href="{{root}}docs/code-signing-policy.html">Code signing policy</a> · <a href="{{root}}docs/privacy.html">Privacy</a></span>
+<div class="wrap doc-layout">
+  <aside class="topics">
+    <nav class="doc-nav" aria-label="Documentation">{{nav}}</nav>
+    <details class="browse" name="topics">
+      <summary>Browse docs</summary>
+      <nav class="doc-nav" aria-label="Documentation">{{nav}}</nav>
+    </details>
+    {{toc}}
+  </aside>
+  <main id="main" tabindex="-1">
+    <article class="prose">
+      {{content}}
+    </article>
+    <div class="doc-source">
+      <a href="{{source}}">View source on GitHub</a>
+      <a href="#main">Back to top ↑</a>
+    </div>
+  </main>
+</div>
+<footer class="wrap footer">
+  <div class="footer-row">
+    <strong>Rubylight by <a href="https://github.com/RamazanKara">RamazanKara</a></strong>
+    <a href="https://github.com/RamazanKara/Rubylight/blob/main/LICENSE">GPL-3.0-only</a>
+    <a href="https://github.com/RamazanKara/Rubylight">GitHub</a>
+    <a href="https://github.com/RamazanKara/Rubylight/releases">Releases</a>
+    <a href="https://github.com/RamazanKara/Rubylight/issues">Issues</a>
+    <a href="{{root}}rust/THIRD_PARTY.html">Third-party components</a>
+    <a href="{{root}}docs/code-signing-policy.html">Code signing policy</a>
+    <a href="{{root}}docs/privacy.html">Privacy</a>
+    <a href="https://buymeacoffee.com/RamazanKara">Support development</a>
   </div>
 </footer>
 </body>

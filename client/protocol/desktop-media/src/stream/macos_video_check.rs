@@ -18,16 +18,34 @@ fn draw(
     format: u32,
 ) -> Vec<[u8; 3]> {
     let info = frame.info();
+    draw_picture(
+        renderer,
+        texture,
+        Picture::Frame(frame),
+        format,
+        info.width,
+        info.height,
+    )
+}
+
+fn draw_picture(
+    renderer: *mut SDL_Renderer,
+    texture: &mut VideoTexture,
+    picture: Picture,
+    format: u32,
+    width: i32,
+    height: i32,
+) -> Vec<[u8; 3]> {
     let decoded = Decoded {
-        picture: Picture::Frame(frame),
+        picture,
         setup: VideoSetup {
             format,
-            width: info.width,
-            height: info.height,
+            width,
+            height,
             fps: 60,
             chroma_packing: 0,
-            logical_width: info.width,
-            logical_height: info.height,
+            logical_width: width,
+            logical_height: height,
             color_space: 1,
             color_range: 0,
         },
@@ -43,11 +61,7 @@ fn draw(
         first_block_us: 0,
         visible: None,
     };
-    assert!(
-        texture.upload(renderer, &decoded),
-        "{:?}",
-        texture.failure
-    );
+    assert!(texture.upload(renderer, &decoded), "{:?}", texture.failure);
     drop(decoded);
     // The renderer, texture and readback surface are live on the main thread.
     unsafe {
@@ -126,12 +140,17 @@ fn check_surfaces(renderer: *mut SDL_Renderer) {
                 super::super::metalfx::Spatial::new(renderer, input, (input.0 * 2, input.1 * 2))
                     .expect("MetalFX scaler");
             // Submit twice: catches output IOSurface lifetime and command ordering regressions.
-            for _ in 0..2 {
+            for submission in 0..2 {
                 unsafe {
                     let scaled = pass
                         .draw(renderer, buffer, &info)
                         .expect("MetalFX submission");
-                    assert!(pass.gpu_ms.is_finite() && pass.gpu_ms > 0.0);
+                    // The shared queue reports the last completed draw. The readback
+                    // below completes the first submission before we sample again.
+                    assert!(pass.gpu_ms.is_finite() && pass.gpu_ms >= 0.0);
+                    if submission != 0 {
+                        assert!(pass.gpu_ms > 0.0);
+                    }
                     assert!(SDL_RenderTexture(
                         renderer,
                         scaled,
@@ -202,6 +221,91 @@ fn check_surfaces(renderer: *mut SDL_Renderer) {
     texture.destroy();
 }
 
+// Read through the same presenter as a stream. Alternating two different pictures with
+// two sets forces reuse and catches a stale or prematurely returned texture.
+#[cfg(pyrowave_metal)]
+fn check_pyrowave(renderer: *mut SDL_Renderer) {
+    use crate::stream::pyrowave::{GpuStream, Pyrowave};
+    use nightjar_core::sdp::{
+        VIDEO_FORMAT_PYROWAVE, VIDEO_FORMAT_PYROWAVE_444, VIDEO_FORMAT_PYROWAVE_MAIN10,
+        VIDEO_FORMAT_PYROWAVE_MAIN10_444,
+    };
+
+    let device = crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);
+    for (full, width, height, formats, frames) in [
+        (
+            false,
+            132,
+            98,
+            [VIDEO_FORMAT_PYROWAVE, VIDEO_FORMAT_PYROWAVE_MAIN10],
+            [
+                include_bytes!("../../tests/fixtures/pyrowave-420-8.bin").as_slice(),
+                include_bytes!("../../tests/fixtures/pyrowave-420-10.bin").as_slice(),
+            ],
+        ),
+        (
+            true,
+            131,
+            97,
+            [VIDEO_FORMAT_PYROWAVE_444, VIDEO_FORMAT_PYROWAVE_MAIN10_444],
+            [
+                include_bytes!("../../tests/fixtures/pyrowave-444-8.bin").as_slice(),
+                include_bytes!("../../tests/fixtures/pyrowave-444-10.bin").as_slice(),
+            ],
+        ),
+    ] {
+        for (ten, format) in [false, true].into_iter().zip(formats) {
+            let mut decoder = GpuStream::new(device, width, height, full, ten, 2).unwrap();
+            let mut cpu = Pyrowave::cpu(width, height, full).unwrap();
+            let mut texture = VideoTexture::new(false, false);
+            let mut reference = VideoTexture::new(false, false);
+            // Reuse both plane sets, then reconnect with the last picture still on screen.
+            for (index, data) in [frames[0], frames[1], frames[0], frames[1]]
+                .into_iter()
+                .enumerate()
+            {
+                if index == 2 {
+                    decoder.flush();
+                    cpu.flush();
+                }
+                let gpu = decoder.frame(data, &mut || false).unwrap();
+                let expected = cpu.frame(data, &mut || false).unwrap();
+                let got = draw_picture(
+                    renderer,
+                    &mut texture,
+                    gpu.picture,
+                    format,
+                    width as i32,
+                    height as i32,
+                );
+                let want = draw_picture(
+                    renderer,
+                    &mut reference,
+                    expected.picture,
+                    format,
+                    width as i32,
+                    height as i32,
+                );
+                assert!(got.windows(2).any(|pair| pair[0] != pair[1]));
+                let error = got
+                    .iter()
+                    .flatten()
+                    .zip(want.iter().flatten())
+                    .map(|(a, b)| a.abs_diff(*b))
+                    .max()
+                    .unwrap();
+                assert!(
+                    error <= 3,
+                    "PyroWave Metal {width}x{height} 10-bit={ten}: {error} codes from CPU"
+                );
+            }
+            texture.destroy();
+            reference.destroy();
+            println!("PyroWave Metal {width}x{height} 10-bit={ten} passed");
+        }
+    }
+}
+
 pub fn run() {
     upscale::check_scalers();
     // The test subprocess owns SDL and all its resources until this check exits.
@@ -217,22 +321,51 @@ pub fn run() {
         let native = crate::sdl::create_renderer_with(window, false, false);
         assert!(!native.is_null(), "{}", crate::sdl::error());
         assert_eq!(crate::sdl::renderer_name(native), "metal");
+        #[cfg(pyrowave_metal)]
+        {
+            // The launcher uses the Metal renderer until a stream needs the GPU renderer.
+            let device = crate::sdl::renderer_pointer(native, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);
+            assert!(device.is_null());
+            for ten_bit in [false, true] {
+                (0..500)
+                    .find_map(|_| {
+                        crate::stream::pyrowave_mode::settings_probe_with_auto(
+                            device, ten_bit, true,
+                        )
+                        .or_else(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            None
+                        })
+                    })
+                    .expect("the PyroWave settings probe timed out")
+                    .expect("Auto offers PyroWave before the renderer switch");
+            }
+            crate::stream::pyrowave_mode::settings_probe_reset();
+        }
         check_surfaces(native);
-        crate::sdl::destroy_renderer(native);
+        let _ = crate::sdl::destroy_renderer(native);
 
         let renderer = crate::sdl::create_renderer_with(window, true, false);
         assert!(!renderer.is_null(), "{}", crate::sdl::error());
         for depth in [false, true] {
+            #[cfg(pyrowave_metal)]
+            crate::stream::pyrowave_mode::gpu_probe(
+                crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER),
+                depth,
+            )
+            .expect("PyroWave on the stream renderer");
             pyrowave_gpu::probe(renderer, depth).expect("PyroWave fixture reconstruction");
             color_probe::planes_drawable(renderer, depth).expect("Metal plane shader");
         }
+        #[cfg(pyrowave_metal)]
+        check_pyrowave(renderer);
         let modes = packed444::probe(renderer, Hardware::VideoToolbox)
             .expect("packed 4:4:4 pixel comparison");
         assert_ne!(modes, 0, "no packed format passed");
         println!(
             "Metal readback passed for NV12/P010 imports and uploads, both scalers, PyroWave and packed modes {modes:#x}"
         );
-        crate::sdl::destroy_renderer(renderer);
+        let _ = crate::sdl::destroy_renderer(renderer);
         benchmark_fixture(window);
         SDL_DestroyWindow(window);
         SDL_Quit();
@@ -342,7 +475,7 @@ fn benchmark_fixture(window: *mut SDL_Window) {
             drop(native);
             drop(shader);
             video.destroy();
-            crate::sdl::destroy_renderer(renderer);
+            let _ = crate::sdl::destroy_renderer(renderer);
         }
     }
 }

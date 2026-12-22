@@ -49,6 +49,7 @@ fn a_failed_block_abandons_a_frame_handed_over_block_by_block() {
         let handed = slot.hand_over(blocks, |block| Prepared {
             blocks: vec![block],
             peer: "127.0.0.1:12345".parse().unwrap(),
+            packet_size: 1392,
             claimed: now,
             processing: 0,
             latency: 0,
@@ -203,6 +204,7 @@ fn a_streamed_frame_goes_out_whole() {
                 reencoded: false,
                 frame_cap_target: None,
                 latency: None,
+                ready_at: None,
                 presentation: None,
             }],
             client.local_addr().unwrap(),
@@ -403,7 +405,13 @@ fn budget_sized_1080p_frame() -> (Vec<Vec<Vec<u8>>>, u64, Duration) {
     };
     let (packets, _, blocks) = packetizer.pyrowave_blocks(&framed, 0, 0, fec).unwrap();
     let blocks = blocks.collect::<Result<Vec<_>>>().unwrap();
-    let demand = demand_bps(packets, packet_size, true, false, fps_millihz);
+    let demand = demand_bps(
+        packets,
+        packet_size,
+        true,
+        butterpollo_media_policy::network_pacing::overhead(false),
+        fps_millihz,
+    );
     let bps = butterpollo_media_policy::network_pacing::pyrowave_route_rate_bps(
         0,
         kbps,
@@ -413,6 +421,30 @@ fn budget_sized_1080p_frame() -> (Vec<Vec<Vec<u8>>>, u64, Duration) {
         Default::default(),
     );
     (blocks, bps, period)
+}
+
+#[test]
+fn wire_demand_counts_the_tunnel_sealing_the_caller_passes_in() {
+    use butterpollo_media_policy::network_pacing::overhead;
+    let plain = demand_bps(10, 1000, true, overhead(false), 60_000);
+    let tunnelled = demand_bps(
+        10,
+        1000,
+        true,
+        overhead(false) + crate::video_send::TUNNEL_OVERHEAD,
+        60_000,
+    );
+    // 10 packets x 40 sealing bytes x 60 fps x 8 bits.
+    assert_eq!(tunnelled - plain, 10 * 40 * 60 * 8);
+    // The batch limit shrinks by the same sealing overhead.
+    let bps = 100_000_000;
+    assert!(
+        batch_limit(
+            bps,
+            1000,
+            overhead(false) + crate::video_send::TUNNEL_OVERHEAD
+        ) <= batch_limit(bps, 1000, overhead(false))
+    );
 }
 
 #[test]
@@ -431,7 +463,14 @@ fn paced_budget_sized_1080p_frame_leaves_within_85_percent_of_the_period() {
             if pacer.due() > now {
                 now = pacer.due() + wake;
             }
-            let count = Batch::count(remaining, batch_limit(bps, remaining[0].len(), false));
+            let count = Batch::count(
+                remaining,
+                batch_limit(
+                    bps,
+                    remaining[0].len(),
+                    butterpollo_media_policy::network_pacing::overhead(false),
+                ),
+            );
             let bytes = remaining[..count].iter().map(Vec::len).sum();
             now += send;
             pacer.sent(now, bytes, count, false, bps);
@@ -481,7 +520,14 @@ fn pyrowave_loopback_sends_a_budget_sized_1080p_frame_within_85_percent_of_the_p
                 if pacer.due() > Instant::now() {
                     timer.until_paced(pacer.due());
                 }
-                let count = Batch::count(remaining, batch_limit(bps, remaining[0].len(), false));
+                let count = Batch::count(
+                    remaining,
+                    batch_limit(
+                        bps,
+                        remaining[0].len(),
+                        butterpollo_media_policy::network_pacing::overhead(false),
+                    ),
+                );
                 let bytes = batch.send(&socket, &remaining[..count], peer)?;
                 pacer.sent(Instant::now(), bytes, count, false, bps);
                 remaining = &remaining[count..];

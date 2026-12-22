@@ -10,6 +10,12 @@ publish = false
 # They are bins, not examples of core and windows: building examples brings
 # every member's dev-dependencies into feature resolution, which rebuilt
 # Windows crates with test-only features for the package.
+[features]
+# Internal zero-test hardware dev probes; off by default so workspace clippy and
+# test builds skip compiling and linking them. Probes with unit tests stay
+# un-gated so `cargo nextest run --workspace --locked` always runs every test.
+dev-probes = []
+
 [[bin]]
 name = "butterpollo-performance"
 path = "src/performance.rs"
@@ -29,16 +35,19 @@ test = false
 name = "amf_quality"
 path = "src/amf_quality.rs"
 test = false
+required-features = ["dev-probes"]
 
 [[bin]]
 name = "audio_probe"
 path = "src/audio_probe.rs"
 test = false
+required-features = ["dev-probes"]
 
 [[bin]]
 name = "gpu_load"
 path = "src/gpu_load.rs"
 test = false
+required-features = ["dev-probes"]
 
 [[bin]]
 name = "input_latency_probe"
@@ -56,14 +65,10 @@ path = "src/motion_probe.rs"
 test = true
 
 [[bin]]
-name = "pyrowave_compatibility"
-path = "src/pyrowave_compatibility.rs"
-test = false
-
-[[bin]]
 name = "radeon_probe"
 path = "src/radeon_probe.rs"
 test = false
+required-features = ["dev-probes"]
 
 [[bin]]
 name = "system_launch"
@@ -74,6 +79,7 @@ test = true
 name = "udp_pacing_probe"
 path = "src/udp_pacing_probe.rs"
 test = false
+required-features = ["dev-probes"]
 
 [[bin]]
 name = "udp_shaper"
@@ -84,24 +90,28 @@ test = true
 name = "webrtc_tone"
 path = "src/webrtc_tone.rs"
 test = false
+required-features = ["dev-probes"]
+
+[[bin]]
+name = "workstation_probe"
+path = "src/workstation.rs"
+test = true
 
 [dependencies]
 anyhow.workspace = true
 butterpollo-crypto = { path = "../core/crypto" }
 butterpollo-config = { path = "../core/config" }
 butterpollo-media-policy = { path = "../core/media-policy" }
-butterpollo-input-policy = { path = "../core/input-policy" }
-butterpollo-session = { path = "../core/session" }
 rubylight-protocol = { path = "../../client/protocol/core" }
 half = "2"
 hex = "0.4"
 libloading = "0.8"
 serde_json.workspace = true
 socket2 = "0.6"
-tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
 [target.'cfg(windows)'.dependencies]
+butterpollo-session = { path = "../core/session" }
 butterpollo-win-display = { path = "../windows/display" }
 butterpollo-win-graphics = { path = "../windows/graphics" }
 butterpollo-win-io = { path = "../windows/io" }
@@ -122,7 +132,10 @@ windows = { version = "0.62.2", features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Media_Multimedia",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -130,9 +143,16 @@ windows = { version = "0.62.2", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
     "Win32_System_Performance",
+    "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_StationsAndDesktops",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Variant",
+    "Win32_System_WindowsProgramming",
     "Win32_System_WinRT",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
@@ -143,6 +163,15 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Input_Pointer",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rubylight-wire = { path = "../../client/protocol/wire" }
+tempfile = "3.23"
+butterpollo-session = { path = "../core/session" }
+nightjar-core = { path = "../../client/protocol/client" }
+nightjar-policy = { path = "../../client/protocol/policy" }
 
 [build-dependencies]
 embed-resource = "3.0.12"

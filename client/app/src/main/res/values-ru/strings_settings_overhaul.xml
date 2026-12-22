@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_main_title">Основные настройки</string>
+    <string name="settings_using_main">Используются основные настройки</string>
+    <string name="settings_scope_game">Изменения действуют только для этой игры.</string>
+    <string name="settings_scope_pc">Изменения действуют только для этого ПК.</string>
+    <string name="settings_from_main">Из основных настроек</string>
+    <string name="settings_show_details">Показать подробности</string>
+    <string name="settings_hide_details">Скрыть подробности</string>
+    <string name="settings_essentials">Основные</string>
+    <string name="settings_blanket_defaults">Общие настройки по умолчанию</string>
+    <string name="settings_defaults_scope">Действуют для всех ПК и игр, если не заданы отдельные настройки</string>
+    <string name="settings_customize">Настроить для одного ПК или игры</string>
+    <string name="settings_only_changes">Значения по умолчанию заменяются только для изменённых здесь настроек.</string>
+    <string name="settings_overrides">Исключения и профили</string>
+    <string name="settings_reset_overrides">Сбросить исключения</string>
+    <string name="settings_categories">По категориям</string>
+    <string name="game_uses_defaults">Используются общие настройки по умолчанию</string>
+    <string name="game_uses_overrides">Особые настройки для этой игры</string>
+    <string name="game_uses_pc">Используются настройки этого ПК</string>
+</resources>

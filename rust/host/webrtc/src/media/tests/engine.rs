@@ -385,7 +385,7 @@ fn control_and_gamepad_channels_carry_messages_both_ways() {
 fn the_input_channel_is_accepted_only_when_authenticated() {
     let mut link = Link::connected(spec(VideoCodec::H264, false));
     link.client_opens("input");
-    link.run(Duration::from_millis(60));
+    link.run(CHANNEL_CLOSE_WAIT);
     assert!(
         link.host_events
             .contains(&TransportEvent::ChannelRejected("input".into())),
@@ -421,7 +421,7 @@ fn the_input_channel_is_accepted_only_when_authenticated() {
     // Revoking the session closes the channel on the next message.
     link.authenticated.store(false, Ordering::Release);
     link.client_writes_to(input, &[1]);
-    link.run(Duration::from_millis(30));
+    link.run(CHANNEL_CLOSE_WAIT);
     assert!(!link.host_events.contains(&TransportEvent::Input {
         data: vec![1],
         binary: true
@@ -432,6 +432,12 @@ fn the_input_channel_is_accepted_only_when_authenticated() {
         .filter(|e| **e == TransportEvent::ChannelRejected("input".into()))
         .count();
     assert_eq!(rejected, 2, "the revoked channel is refused and closed");
+    let closed = link
+        .closed_by_host
+        .iter()
+        .filter(|label| label.as_str() == "input")
+        .count();
+    assert_eq!(closed, 2, "the revoked channel is closed on the client");
 }
 
 #[test]
@@ -441,7 +447,7 @@ fn unknown_channel_labels_are_closed() {
     link.client_opens("shell");
     // A second channel that claims a host label is refused too.
     link.client_opens("control");
-    link.run(Duration::from_millis(60));
+    link.run(CHANNEL_CLOSE_WAIT);
     assert!(
         link.host_events
             .contains(&TransportEvent::ChannelRejected("shell".into())),
@@ -516,6 +522,51 @@ fn av1_frames_keep_their_buffer_when_delimiters_go() {
         let stripped = strip_av1_temporal_delimiters(frame).unwrap();
         assert_eq!(stripped.as_ptr(), at);
     }
+}
+
+#[test]
+fn av1_frame_data_share_strips_leading_and_middle_delimiters_and_rejects_malformed() {
+    let keyframe = av1_frame(true, 300);
+    let shared_lead = FrameData::Owned(keyframe.clone())
+        .share(VideoCodec::Av1)
+        .unwrap();
+    assert_eq!(&*shared_lead, &keyframe[2..]);
+
+    let plain = obu(6, &filler(200, 1));
+    let multi_lead = [TD.to_vec(), TD.to_vec(), plain.clone()].concat();
+    assert_eq!(
+        &*FrameData::Owned(multi_lead).share(VideoCodec::Av1).unwrap(),
+        plain.as_slice()
+    );
+    assert_eq!(
+        &*FrameData::Owned(plain.clone())
+            .share(VideoCodec::Av1)
+            .unwrap(),
+        plain.as_slice()
+    );
+    assert!(
+        FrameData::Owned(TD.to_vec())
+            .share(VideoCodec::Av1)
+            .unwrap()
+            .is_empty()
+    );
+
+    let two = [plain.clone(), TD.to_vec(), plain.clone()].concat();
+    assert_eq!(
+        &*FrameData::Owned(two).share(VideoCodec::Av1).unwrap(),
+        [plain.clone(), plain].concat().as_slice()
+    );
+
+    assert!(
+        FrameData::Owned(vec![0x32, 0x40, 1, 2])
+            .share(VideoCodec::Av1)
+            .is_err()
+    );
+    assert!(
+        FrameData::Owned(vec![0x80, 0])
+            .share(VideoCodec::Av1)
+            .is_err()
+    );
 }
 
 #[test]
@@ -716,7 +767,7 @@ fn ice_restart_edits_offer_prevents_overlap_and_survives_transient_connected_and
 }
 
 #[test]
-fn second_ice_restart_replaces_unanswered_pending_offer_after_cooldown() {
+fn second_ice_restart_trigger_is_skipped_while_first_unanswered() {
     let mut link = Link::connected(spec(VideoCodec::H264, false));
     link.host_events.clear();
 
@@ -739,27 +790,25 @@ fn second_ice_restart_replaces_unanswered_pending_offer_after_cooldown() {
         .to_owned();
 
     // First offer goes unanswered; after ICE_RESTART_COOLDOWN the second rate-limited trigger
-    // must replace the unanswered pending offer with a fresh one.
+    // must not overwrite the pending offer the client may still be answering: it is skipped.
     link.now += crate::ice_resilience::ICE_RESTART_COOLDOWN;
     let _ = link.host.advance(link.now).unwrap();
-    let second_offer = link
-        .host
-        .take_events()
-        .into_iter()
-        .find_map(|event| match event {
-            TransportEvent::IceRestartNeeded { offer_sdp } => Some(offer_sdp),
-            _ => None,
-        })
-        .expect("expected second ICE restart offer after cooldown");
-    let second_ufrag = second_offer
-        .lines()
-        .find_map(|l| l.strip_prefix("a=ice-ufrag:"))
-        .unwrap()
-        .to_owned();
-    assert_ne!(second_ufrag, first_ufrag);
+    let events = link.host.take_events();
+    assert!(
+        events
+            .iter()
+            .all(|e| !matches!(e, TransportEvent::IceRestartNeeded { .. })),
+        "a second trigger while unanswered must be skipped, got {events:?}"
+    );
+    assert!(
+        link.host.begin_ice_restart().unwrap().is_none(),
+        "the first offer is still the pending one"
+    );
+    let _ = first_ufrag;
 
-    let second_answer = answer(&mut link.client, &second_offer);
-    assert!(link.host.accept_ice_restart_answer(&second_answer).unwrap());
+    // The answer to the first (still pending) offer is the one accepted.
+    let first_answer = answer(&mut link.client, &first_offer);
+    assert!(link.host.accept_ice_restart_answer(&first_answer).unwrap());
 }
 
 #[test]

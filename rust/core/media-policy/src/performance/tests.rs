@@ -243,26 +243,59 @@ fn fec_frame_slots_report_what_retaining_every_frame_did() {
         );
     }
 }
-/// A picture's stamps from the nine stage times, in microseconds.
+/// A picture's stamps from the nine stage times after delivery and ready, in
+/// microseconds; the synthetic picture has no delivery gap and the hardware
+/// is ready at submission.
 fn stamped(start: Instant, stages: [u64; 9]) -> Stamps {
-    let mut points = [start; 10];
+    let mut points = [start; 12];
     for (index, us) in stages.into_iter().enumerate() {
-        points[index + 1] = points[index] + Duration::from_micros(us);
+        points[index + 2] = points[index + 1] + Duration::from_micros(us);
     }
     Stamps {
         presented: points[0],
-        acquired: points[1],
-        published: points[2],
-        claimed: points[3],
-        submitted: points[4],
-        encoded: points[5],
-        packetized: points[6],
-        prepared: points[7],
-        first_sent: points[8],
-        last_sent: points[9],
+        detected: points[1],
+        acquired: points[2],
+        published: points[3],
+        claimed: points[4],
+        submitted: points[5],
+        ready: points[5],
+        encoded: points[6],
+        packetized: points[7],
+        prepared: points[8],
+        first_sent: points[9],
+        last_sent: points[10],
         streamed: None,
     }
 }
 
 mod stages;
 mod stutter;
+
+#[test]
+fn out_of_order_timestamps_never_panic_in_record_timing_window_or_snapshot() {
+    let mut p = Performance::default();
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_millis(50);
+    let t2 = t0 + Duration::from_millis(1200);
+
+    // Later thread acquires the lock and records first (setting bucket = t2 and frames.front = t2).
+    p.record(t2, 2_000, 12_000);
+    // Earlier timestamps arrive afterwards (bucket rollover check + frames pruning check).
+    p.record(t1, 1_500, 10_000);
+    p.record(t0, 1_000, 8_000);
+
+    // Window & snapshot taken with an instant earlier than `frames.front().at`.
+    let window = p.window(t0);
+    assert_eq!(window.frames.len(), 3);
+    let snap = window.snapshot();
+    assert_eq!(snap["sample_frames"], 3);
+    assert_eq!(snap["fps"], 0.0);
+    assert_eq!(snap["bitrate_mbps"], 0.0);
+
+    // Rollover after bucket was reset to t0, followed by another out-of-order stamp.
+    p.record(t2 + Duration::from_millis(100), 2_200, 14_000);
+    p.record(t1, 1_800, 9_000);
+    let latest = p.snapshot(t2 + Duration::from_millis(150));
+    assert!(latest["fps"].as_f64().is_some_and(f64::is_finite));
+    assert!(latest["bitrate_mbps"].as_f64().is_some_and(f64::is_finite));
+}

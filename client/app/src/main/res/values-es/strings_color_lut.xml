@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="color_lut_title">Calibración de color (LUT 3D)</string>
+    <string name="color_lut_summary">Importa archivos LUT 3D Adobe .cube por pantalla para calibración de color SDR y HDR10</string>
+    <string name="color_lut_off">Desactivado</string>
+    <string name="color_lut_disabled">Deshabilitado</string>
+    <string name="color_lut_display_header">Pantalla: %1$s</string>
+    <string name="color_lut_explanation">Importa archivos LUT 3D Adobe .cube separados (hasta 65×65×65) para SDR y HDR10 en esta pantalla. Se aplica después del mapeo de tonos, el escalado y Frame Warp; las superposiciones no cambian.</string>
+    <string name="color_lut_inherited_note">Se usa la calibración genérica de la pantalla integrada hasta que importes una LUT para esta pantalla.</string>
+    <string name="color_lut_sdr_title">LUT de color SDR</string>
+    <string name="color_lut_hdr_title">LUT de color HDR10</string>
+    <string name="color_lut_not_assigned">Sin asignar</string>
+    <string name="color_lut_status_enabled">Activado</string>
+    <string name="color_lut_status_disabled">Desactivado</string>
+    <string name="color_lut_status_missing">Falta el archivo: vuelve a importar el .cube</string>
+    <string name="color_lut_enable_toggle">Activar para esta pantalla</string>
+    <string name="color_lut_import">Importar .cube</string>
+    <string name="color_lut_remove">Quitar</string>
+    <string name="color_lut_working">Validando LUT…</string>
+    <string name="color_lut_imported">Se importó %1$s (%2$s)</string>
+    <string name="color_lut_import_failed">No se pudo importar la LUT: %1$s</string>
+    <string name="color_lut_removed">LUT de color eliminada</string>
+    <string name="color_lut_no_picker">No hay un selector de archivos disponible en este dispositivo</string>
+    <string name="color_lut_bypass_dolby_vision">LUT 3D omitida para Dolby Vision</string>
+    <string name="color_lut_bypass_hlg">LUT 3D omitida para HDR HLG</string>
+    <string name="color_lut_unavailable_hdr">La LUT 3D HDR10 requiere el renderizador Vulkan</string>
+    <string name="color_lut_missing_file_notice">Falta el archivo LUT 3D guardado; vuelve a importarlo en Ajustes</string>
+    <string name="color_lut_corrupt_notice">No se pudo cargar el archivo LUT 3D guardado; vuelve a importarlo en Ajustes</string>
+    <string name="color_lut_reconnect_required">Vuelve a conectar la transmisión para aplicar la LUT 3D de esta pantalla</string>
+    <string name="stream_color_lut">LUT de color</string>
+    <string name="color_lut_gpu_failed_notice">No se pudo aplicar la calibración LUT 3D en esta GPU</string>
+    <string name="color_lut_direct_fallback_notice">Calibración LUT 3D pausada tras cambiar a salida directa</string>
+    <string name="color_lut_unknown_display">No se pudo identificar la pantalla externa; la calibración LUT de color está desactivada en esta pantalla.</string>
+    <string name="color_lut_save_failed">No se pudo guardar la configuración de la LUT de color</string>
+</resources>

@@ -43,6 +43,5 @@
     <string name="library_import_controls_note">Nightjar-Layout oder Artemis-Tastaturlayout und Datei mit eigenen Tasten</string>
     <string name="library_import_controls_title">Steuerung für %1$s</string>
     <string name="library_import_controls_replace">Die Bildschirmsteuerung dieses Spiels auf diesem PC ersetzen?</string>
-    <string name="library_import_controls_saved">Steuerung gespeichert. Sie erscheint beim nächsten Stream dieses Spiels.</string>
     <string name="library_import_controls_error">Die Datei konnte nicht gelesen werden.</string>
 </resources>

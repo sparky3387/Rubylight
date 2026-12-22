@@ -271,6 +271,10 @@ bool VulkanRenderer::ensurePipeline() {
 }
 
 void VulkanRenderer::destroyPipelines() {
+    if (lutPipeline_) {
+        vk_.vkDestroyPipeline(device_, lutPipeline_, nullptr);
+        lutPipeline_ = VK_NULL_HANDLE;
+    }
     if (pipeline_) {
         vk_.vkDestroyPipeline(device_, pipeline_, nullptr);
         pipeline_ = VK_NULL_HANDLE;

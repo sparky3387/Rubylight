@@ -15,7 +15,7 @@
 //! | ack | `02`, next expected u32, received bitmap u64, window u16 |
 
 use crate::Millis;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::VecDeque;
 
 pub type StreamId = u32;
 
@@ -78,15 +78,27 @@ struct Segment {
     payload: Vec<u8>,
 }
 
+const WINDOW_USIZE: usize = WINDOW as usize;
+const WINDOW_MASK: u32 = WINDOW - 1;
+const RECV_WORDS: usize = WINDOW_USIZE / 64;
+
 pub struct Reliable {
     next_stream: StreamId,
     next_seq: u32,
     unsent: VecDeque<(u32, Vec<u8>, usize)>,
-    in_flight: BTreeMap<u32, Sent>,
+    /// Contiguous in-flight segments covering `[in_flight_base .. in_flight_base + in_flight.len())`.
+    in_flight: VecDeque<Sent>,
+    in_flight_base: u32,
+    /// Lower bound on the earliest retransmission deadline across unsacked `in_flight` segments
+    /// (`0` forces a scan on the next `poll_transmit`, `Millis::MAX` means none due).
+    earliest_due: Millis,
     buffered: usize,
     peer_window: u32,
     recv_next: u32,
-    recv: BTreeMap<u32, Segment>,
+    /// Lazily allocated 256-slot out-of-order receive ring indexed by `seq & WINDOW_MASK`.
+    recv_slots: Option<Box<[Option<Segment>; WINDOW_USIZE]>>,
+    recv_mask: [u64; RECV_WORDS],
+    recv_len: usize,
     events: VecDeque<Event>,
     ack_due: bool,
     window_closed: bool,
@@ -109,11 +121,15 @@ impl Reliable {
             next_stream: if initiator { 1 } else { 2 },
             next_seq: 0,
             unsent: VecDeque::new(),
-            in_flight: BTreeMap::new(),
+            in_flight: VecDeque::new(),
+            in_flight_base: 0,
+            earliest_due: Millis::MAX,
             buffered: 0,
             peer_window: WINDOW,
             recv_next: 0,
-            recv: BTreeMap::new(),
+            recv_slots: None,
+            recv_mask: [0; RECV_WORDS],
+            recv_len: 0,
             events: VecDeque::new(),
             ack_due: false,
             window_closed: false,
@@ -127,6 +143,49 @@ impl Reliable {
             probe_unacked: 0,
             dead: false,
         }
+    }
+
+    #[inline]
+    fn in_flight_get_mut(&mut self, seq: u32) -> Option<&mut Sent> {
+        let idx = seq.wrapping_sub(self.in_flight_base) as usize;
+        self.in_flight.get_mut(idx)
+    }
+
+    #[inline]
+    fn push_in_flight(&mut self, seq: u32, sent: Sent) {
+        if self.in_flight.is_empty() {
+            self.in_flight_base = seq;
+        } else {
+            debug_assert_eq!(
+                seq,
+                self.in_flight_base
+                    .wrapping_add(self.in_flight.len() as u32)
+            );
+        }
+        let due = sent.sent_at.saturating_add(self.backoff(sent.retries));
+        self.earliest_due = self.earliest_due.min(due);
+        self.in_flight.push_back(sent);
+    }
+
+    #[inline]
+    fn recv_has(&self, slot: usize) -> bool {
+        (self.recv_mask[slot >> 6] & (1u64 << (slot & 63))) != 0
+    }
+
+    #[inline]
+    fn recv_take(&mut self, seq: u32) -> Option<Segment> {
+        if self.recv_len == 0 {
+            return None;
+        }
+        let slot = (seq & WINDOW_MASK) as usize;
+        if !self.recv_has(slot) {
+            return None;
+        }
+        self.recv_mask[slot >> 6] &= !(1u64 << (slot & 63));
+        self.recv_len -= 1;
+        self.recv_slots
+            .as_mut()
+            .and_then(|slots| slots[slot].take())
     }
 
     fn queue(&mut self, stream: StreamId, flags: u8, target: u8, payload: &[u8]) {
@@ -157,6 +216,10 @@ impl Reliable {
             return 0;
         }
         let taken = data.len().min(self.capacity());
+        if taken == 0 {
+            return 0;
+        }
+        self.unsent.reserve(taken.div_ceil(MAX_PAYLOAD));
         for chunk in data[..taken].chunks(MAX_PAYLOAD) {
             self.queue(stream, 0, 0, chunk);
         }
@@ -189,6 +252,7 @@ impl Reliable {
         self.unsent.is_empty() && self.in_flight.is_empty()
     }
 
+    #[inline]
     fn backoff(&self, retries: u32) -> Millis {
         (self.rto << retries.min(5)).min(MAX_RTO)
     }
@@ -202,7 +266,7 @@ impl Reliable {
             return self.probe_at;
         }
         self.in_flight
-            .values()
+            .iter()
             .filter(|sent| !sent.sacked)
             .map(|sent| {
                 if sent.force {
@@ -216,39 +280,58 @@ impl Reliable {
 
     /// The next segment to send, if any: an acknowledgement, a retransmission, then new data.
     pub fn poll_transmit(&mut self, now: Millis) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.poll_transmit_into(now, &mut out).then_some(out)
+    }
+
+    /// Writes the next segment to send into `out`, reusing its allocation across calls.
+    pub(crate) fn poll_transmit_into(&mut self, now: Millis, out: &mut Vec<u8>) -> bool {
         if self.dead {
-            return None;
+            return false;
         }
         if self.ack_due {
             self.ack_due = false;
-            return Some(self.ack());
+            self.write_ack(out);
+            return true;
         }
         if self.peer_window == 0 {
             if self.in_flight.is_empty() && self.unsent.is_empty() {
                 self.probe_at = None;
-                return None;
+                return false;
             }
             let delay = self.backoff(self.probe_retries);
             let due = *self.probe_at.get_or_insert(now + delay);
             if now < due {
-                return None;
+                return false;
             }
             if self.probe_unacked >= MAX_RETRIES {
                 self.dead = true;
                 self.events.push_back(Event::Dead);
-                return None;
+                return false;
             }
             self.probe_unacked += 1;
             self.probe_retries = self.probe_retries.saturating_add(1);
             self.probe_at = Some(now + self.backoff(self.probe_retries));
-            if let Some(sent) = self.in_flight.values_mut().find(|sent| !sent.sacked) {
+            if let Some(sent) = self.in_flight.iter_mut().find(|sent| !sent.sacked) {
                 sent.sent_at = now;
                 sent.force = false;
-                return Some(sent.bytes.clone());
+                out.clear();
+                out.extend_from_slice(&sent.bytes);
+                return true;
+            }
+            if let Some(sent) = self.in_flight.front_mut() {
+                sent.sacked = false;
+                sent.sent_at = now;
+                sent.force = false;
+                self.earliest_due = 0;
+                out.clear();
+                out.extend_from_slice(&sent.bytes);
+                return true;
             }
             if let Some((seq, bytes, payload)) = self.unsent.pop_front() {
-                let copy = bytes.clone();
-                self.in_flight.insert(
+                out.clear();
+                out.extend_from_slice(&bytes);
+                self.push_in_flight(
                     seq,
                     Sent {
                         bytes,
@@ -260,41 +343,54 @@ impl Reliable {
                         force: false,
                     },
                 );
-                return Some(copy);
+                return true;
             }
-            return None;
+            return false;
         }
-        let rto = self.rto;
-        let mut died = false;
-        let mut resend = None;
-        for sent in self.in_flight.values_mut() {
-            let due = sent.sent_at + (rto << sent.retries.min(5)).min(MAX_RTO);
-            if sent.sacked || !(sent.force || now >= due) {
-                continue;
+        if !self.in_flight.is_empty() && now >= self.earliest_due {
+            let rto = self.rto;
+            let mut died = false;
+            let mut resend_idx = None;
+            let mut min_due = Millis::MAX;
+            for (idx, sent) in self.in_flight.iter_mut().enumerate() {
+                if sent.sacked {
+                    continue;
+                }
+                let due = sent
+                    .sent_at
+                    .saturating_add((rto << sent.retries.min(5)).min(MAX_RTO));
+                if sent.force || now >= due {
+                    if sent.retries >= MAX_RETRIES {
+                        died = true;
+                        break;
+                    }
+                    sent.retries += 1;
+                    sent.sent_at = now;
+                    sent.force = false;
+                    resend_idx = Some(idx);
+                    break;
+                }
+                min_due = min_due.min(due);
             }
-            if sent.retries >= MAX_RETRIES {
-                died = true;
-                break;
+            if died {
+                self.dead = true;
+                self.events.push_back(Event::Dead);
+                return false;
             }
-            sent.retries += 1;
-            sent.sent_at = now;
-            sent.force = false;
-            resend = Some(sent.bytes.clone());
-            break;
-        }
-        if died {
-            self.dead = true;
-            self.events.push_back(Event::Dead);
-            return None;
-        }
-        if resend.is_some() {
-            return resend;
+            if let Some(idx) = resend_idx {
+                self.earliest_due = 0;
+                out.clear();
+                out.extend_from_slice(&self.in_flight[idx].bytes);
+                return true;
+            }
+            self.earliest_due = min_due;
         }
         if (self.in_flight.len() as u32) < self.peer_window.min(WINDOW)
             && let Some((seq, bytes, payload)) = self.unsent.pop_front()
         {
-            let copy = bytes.clone();
-            self.in_flight.insert(
+            out.clear();
+            out.extend_from_slice(&bytes);
+            self.push_in_flight(
                 seq,
                 Sent {
                     bytes,
@@ -306,33 +402,38 @@ impl Reliable {
                     force: false,
                 },
             );
-            return Some(copy);
+            return true;
         }
-        None
+        false
     }
 
+    #[inline]
     fn window(&self) -> u32 {
-        WINDOW.saturating_sub(self.recv.len() as u32 + (self.events.len() as u32).min(WINDOW))
+        WINDOW.saturating_sub(self.recv_len as u32 + (self.events.len() as u32).min(WINDOW))
     }
 
-    fn ack(&mut self) -> Vec<u8> {
-        let mut sack = 0u64;
-        // `recv` holds at most WINDOW segments, all ahead of `recv_next` modulo 2^32: walking
-        // every key finds those past a wrap, which a range would miss.
-        for &seq in self.recv.keys() {
-            let offset = seq.wrapping_sub(self.recv_next).wrapping_sub(1);
-            if offset < 64 {
-                sack |= 1 << offset;
+    fn write_ack(&mut self, out: &mut Vec<u8>) {
+        let sack = if self.recv_len == 0 {
+            0u64
+        } else {
+            let start = (self.recv_next.wrapping_add(1) & WINDOW_MASK) as usize;
+            let word = start >> 6;
+            let bit = start & 63;
+            if bit == 0 {
+                self.recv_mask[word]
+            } else {
+                (self.recv_mask[word] >> bit)
+                    | (self.recv_mask[(word + 1) & (RECV_WORDS - 1)] << (64 - bit))
             }
-        }
+        };
         let window = self.window();
         self.window_closed = window == 0;
-        let mut out = Vec::with_capacity(15);
+        out.clear();
+        out.reserve(15);
         out.push(ACK);
         out.extend_from_slice(&self.recv_next.to_be_bytes());
         out.extend_from_slice(&sack.to_be_bytes());
         out.extend_from_slice(&(window.min(u16::MAX as u32) as u16).to_be_bytes());
-        out
     }
 
     /// Takes a segment from the peer.
@@ -351,24 +452,47 @@ impl Reliable {
                     // and `window = 0` without advancing or buffering.
                     return;
                 }
-                self.recv.entry(seq).or_insert_with(|| Segment {
-                    stream: u32::from_be_bytes(segment[5..9].try_into().unwrap()),
-                    flags: segment[9],
-                    target: segment[10],
-                    payload: segment[DATA_HEADER..].to_vec(),
-                });
-                while let Some(segment) = self.recv.remove(&self.recv_next) {
+                if ahead == 0 {
+                    // In-order fast path: deliver directly without touching the reorder ring.
+                    let stream = u32::from_be_bytes(segment[5..9].try_into().unwrap());
+                    let flags = segment[9];
+                    let target = segment[10];
                     self.recv_next = self.recv_next.wrapping_add(1);
-                    self.deliver(segment);
-                    if self.window() == 0 {
-                        break;
+                    self.deliver_slice(stream, flags, target, &segment[DATA_HEADER..]);
+                    while self.window() > 0
+                        && let Some(buffered) = self.recv_take(self.recv_next)
+                    {
+                        self.recv_next = self.recv_next.wrapping_add(1);
+                        self.deliver(buffered);
                     }
+                    return;
+                }
+                let slot = (seq & WINDOW_MASK) as usize;
+                if !self.recv_has(slot) {
+                    let slots = self
+                        .recv_slots
+                        .get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+                    slots[slot] = Some(Segment {
+                        stream: u32::from_be_bytes(segment[5..9].try_into().unwrap()),
+                        flags: segment[9],
+                        target: segment[10],
+                        payload: segment[DATA_HEADER..].to_vec(),
+                    });
+                    self.recv_mask[slot >> 6] |= 1u64 << (slot & 63);
+                    self.recv_len += 1;
                 }
             }
             ACK if segment.len() >= 15 => {
                 let cum = u32::from_be_bytes(segment[1..5].try_into().unwrap());
-                // Drop reordered stale ACKs before mutating `peer_window` or `last_cum`.
-                if seq_before(cum, self.last_cum) {
+                // Drop reordered stale ACKs or impossible future ACKs past the transmitted
+                // frontier (excluding queued-but-unsent segments) before mutating `peer_window`
+                // or `last_cum`.
+                let sent_frontier = self
+                    .unsent
+                    .front()
+                    .map(|&(seq, ..)| seq)
+                    .unwrap_or(self.next_seq);
+                if seq_before(cum, self.last_cum) || seq_before(sent_frontier, cum) {
                     return;
                 }
                 let sack = u64::from_be_bytes(segment[5..13].try_into().unwrap());
@@ -387,11 +511,12 @@ impl Reliable {
                     self.probe_retries = 0;
                     if was_closed {
                         // Resume promptly once the peer reopens its window.
-                        for sent in self.in_flight.values_mut() {
+                        for sent in &mut self.in_flight {
                             if !sent.sacked {
                                 sent.force = true;
                             }
                         }
+                        self.earliest_due = 0;
                     }
                 }
             }
@@ -400,26 +525,34 @@ impl Reliable {
     }
 
     fn on_ack(&mut self, cum: u32, sack: u64, now: Millis) {
-        let acked: Vec<u32> = self
-            .in_flight
-            .keys()
-            .copied()
-            .filter(|&seq| seq_before(seq, cum))
-            .collect();
-        let progressed = !acked.is_empty();
-        for seq in acked {
-            if let Some(sent) = self.in_flight.remove(&seq) {
-                self.buffered -= sent.payload;
-                // Karn: only a segment sent once times the round trip.
-                if sent.retries == 0 {
-                    self.sample(now.saturating_sub(sent.first_sent));
-                }
+        let mut progressed = false;
+        while !self.in_flight.is_empty() && seq_before(self.in_flight_base, cum) {
+            let sent = self.in_flight.pop_front().unwrap();
+            self.in_flight_base = self.in_flight_base.wrapping_add(1);
+            self.buffered -= sent.payload;
+            // Karn: only a segment sent once times the round trip.
+            if sent.retries == 0 {
+                self.sample(now.saturating_sub(sent.first_sent));
             }
+            progressed = true;
         }
-        for offset in 0..64 {
-            if sack & (1 << offset) != 0
-                && let Some(sent) = self.in_flight.get_mut(&cum.wrapping_add(1 + offset))
-            {
+        if self.in_flight.is_empty() {
+            self.earliest_due = Millis::MAX;
+        }
+        // The cumulative ACK edge itself is unacknowledged by definition: clear any
+        // stale `sacked` mark left over if the receiver previously SACKed it while
+        // its receive window closed so it stays eligible for probes and retransmission.
+        if let Some(edge) = self.in_flight_get_mut(cum)
+            && edge.sacked
+        {
+            edge.sacked = false;
+            self.earliest_due = 0;
+        }
+        let mut bits = sack;
+        while bits != 0 {
+            let offset = bits.trailing_zeros();
+            bits &= bits - 1;
+            if let Some(sent) = self.in_flight_get_mut(cum.wrapping_add(1 + offset)) {
                 sent.sacked = true;
             }
         }
@@ -429,14 +562,16 @@ impl Reliable {
         } else if sack != 0 {
             self.repeats += 1;
             if self.repeats == 3
-                && let Some(sent) = self.in_flight.get_mut(&cum)
+                && let Some(sent) = self.in_flight_get_mut(cum)
             {
                 sent.force = true;
+                self.earliest_due = 0;
             }
         }
     }
 
     fn sample(&mut self, rtt: Millis) {
+        let old_rto = self.rto;
         match self.srtt {
             None => {
                 self.srtt = Some(rtt);
@@ -448,6 +583,9 @@ impl Reliable {
             }
         }
         self.rto = (self.srtt.unwrap() + (4 * self.rttvar).max(10)).clamp(MIN_RTO, MAX_RTO);
+        if self.rto < old_rto {
+            self.earliest_due = 0;
+        }
     }
 
     fn deliver(&mut self, segment: Segment) {
@@ -472,12 +610,30 @@ impl Reliable {
         }
     }
 
+    fn deliver_slice(&mut self, stream: StreamId, flags: u8, target: u8, payload: &[u8]) {
+        if flags & FLAG_OPEN != 0 {
+            self.events.push_back(Event::Opened { stream, target });
+        }
+        if !payload.is_empty() {
+            self.events.push_back(Event::Data {
+                stream,
+                data: payload.to_vec(),
+            });
+        }
+        if flags & FLAG_FIN != 0 {
+            self.events.push_back(Event::Finished { stream });
+        }
+        if flags & FLAG_RESET != 0 {
+            self.events.push_back(Event::Reset { stream });
+        }
+    }
+
     pub fn poll_event(&mut self) -> Option<Event> {
         let event = self.events.pop_front();
         if event.is_some() {
             let mut advanced = false;
             while self.window() > 0
-                && let Some(segment) = self.recv.remove(&self.recv_next)
+                && let Some(segment) = self.recv_take(self.recv_next)
             {
                 self.recv_next = self.recv_next.wrapping_add(1);
                 self.deliver(segment);
@@ -709,7 +865,10 @@ mod tests {
 
         let closed_at = window_closed_at.expect("receiver advertised zero window");
         assert_eq!(sender.peer_window, 0);
-        assert!(!sender.is_dead(), "zero-window stall with live peer must not kill path");
+        assert!(
+            !sender.is_dead(),
+            "zero-window stall with live peer must not kill path"
+        );
         assert!(
             sender.next_timeout().is_some(),
             "zero-window probe timer must be scheduled in next_timeout"
@@ -763,5 +922,108 @@ mod tests {
         );
         assert!(!sender.is_dead());
         assert!(sender.is_idle());
+    }
+
+    fn make_ack(cum: u32, sack: u64, window: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(15);
+        out.push(ACK);
+        out.extend_from_slice(&cum.to_be_bytes());
+        out.extend_from_slice(&sack.to_be_bytes());
+        out.extend_from_slice(&window.to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn zero_window_persist_recovers_when_cumulative_edge_was_previously_sacked() {
+        let mut sender = Reliable::new(true);
+        let stream = sender.open(1);
+        sender.write(stream, &[0xAB; MAX_PAYLOAD * 2]);
+        let mut seqs = Vec::new();
+        while let Some(seg) = sender.poll_transmit(0) {
+            seqs.push(u32::from_be_bytes(seg[1..5].try_into().unwrap()));
+        }
+        assert!(seqs.len() >= 3);
+        let (s0, s1) = (seqs[0], seqs[1]);
+
+        // Receiver SACKs s1 (offset 0 from s0) while s0 is still missing.
+        sender.handle(&make_ack(s0, 1, 16), 10);
+        assert!(sender.in_flight_get_mut(s1).unwrap().sacked);
+
+        // Next ACK advances cumulative to s1 AND closes the receive window to 0 (e.g. receiver
+        // reneged/dropped s1 after filling its queue, or stale SACK bit remained on s1).
+        sender.handle(&make_ack(s1, 0, 0), 20);
+        assert!(
+            !sender.in_flight_get_mut(s1).unwrap().sacked,
+            "cumulative ACK edge must clear stale sacked flag"
+        );
+
+        // Even if every remaining in-flight segment were marked sacked while peer_window == 0,
+        // the persist probe must still transmit the oldest segment instead of incrementing
+        // probe_unacked without sending a probe.
+        for sent in &mut sender.in_flight {
+            sent.sacked = true;
+        }
+        let due = sender.next_timeout().expect("probe deadline scheduled");
+        let probe = sender
+            .poll_transmit(due)
+            .expect("zero-window persist must fall back to oldest in-flight segment");
+        assert_eq!(probe[0], DATA);
+        assert_eq!(u32::from_be_bytes(probe[1..5].try_into().unwrap()), s1);
+        assert!(!sender.is_dead());
+    }
+
+    #[test]
+    fn future_ack_beyond_next_seq_is_ignored() {
+        let mut sender = Reliable::new(true);
+        let stream = sender.open(1);
+        sender.write(stream, b"hello");
+        while sender.poll_transmit(0).is_some() {}
+        let before_cum = sender.last_cum;
+        let before_inflight = sender.in_flight.len();
+        let future_cum = sender.next_seq.wrapping_add(10);
+
+        sender.handle(&make_ack(future_cum, 0, 16), 10);
+        assert_eq!(sender.last_cum, before_cum);
+        assert_eq!(sender.in_flight.len(), before_inflight);
+    }
+
+    #[test]
+    fn ack_for_queued_but_unsent_segment_is_rejected() {
+        let mut sender = Reliable::new(true);
+        let stream = sender.open(1);
+        sender.write(stream, &[0x55; MAX_PAYLOAD * 3]);
+        // 4 segments queued (`seq 0..4`), none transmitted yet (`sent_frontier == 0`).
+        assert_eq!(sender.next_seq, 4);
+        assert_eq!(sender.unsent.len(), 4);
+        assert!(sender.in_flight.is_empty());
+
+        // Bogus ACK for queued-but-unsent seq 1 (<= next_seq) must be ignored completely.
+        sender.handle(&make_ack(1, 0, 0), 10);
+        assert_eq!(sender.last_cum, 0);
+        assert_eq!(sender.peer_window, WINDOW);
+        assert!(sender.probe_at.is_none());
+
+        // Transmit exactly one segment (`seq 0`), leaving `seq 1..4` unsent (`sent_frontier == 1`).
+        let seg0 = sender.poll_transmit(10).expect("seq 0 transmitted");
+        assert_eq!(u32::from_be_bytes(seg0[1..5].try_into().unwrap()), 0);
+        assert_eq!(sender.in_flight.len(), 1);
+        assert_eq!(sender.unsent.len(), 3);
+
+        // ACK claiming receipt of unsent `seq 1` (`cum == 2`) must be rejected.
+        sender.handle(&make_ack(2, 0, 8), 20);
+        assert_eq!(sender.last_cum, 0);
+        assert_eq!(sender.in_flight.len(), 1);
+        assert_eq!(sender.peer_window, WINDOW);
+
+        // Valid ACK at the transmitted frontier (`cum == 1`) is accepted cleanly.
+        sender.handle(&make_ack(1, 0, 8), 30);
+        assert_eq!(sender.last_cum, 1);
+        assert!(sender.in_flight.is_empty());
+        assert_eq!(sender.peer_window, 8);
+
+        // Still-unsent `seq 1` (`cum == 2`) remains rejected until transmitted.
+        sender.handle(&make_ack(2, 0, 4), 40);
+        assert_eq!(sender.last_cum, 1);
+        assert_eq!(sender.peer_window, 8);
     }
 }

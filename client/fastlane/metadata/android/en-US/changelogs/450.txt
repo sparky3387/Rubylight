@@ -1,0 +1,3 @@
+• Major Android streaming & responsiveness upgrade: borrowed zero-copy PyroWave chunk batches, lock-free JNI checks, off-thread ADPF performance hints, unified native audio drift handling, stack Vulkan cleanup, and batched multi-touch.
+• Fixed Play over the internet from IPv4-only networks (phone hotspots and CGNAT). Thanks to Jason Tsorlinis (@jtsorlinis, #286).
+• Added opt-in USB driver rumble for the GameSir G7 Pro 8K 2.4 GHz dongle in yellow HID mode when "Always use the USB driver" is on.

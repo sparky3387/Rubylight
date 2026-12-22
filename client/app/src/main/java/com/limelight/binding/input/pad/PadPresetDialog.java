@@ -23,12 +23,15 @@ import com.limelight.R;
 import com.limelight.ui.AppTheme;
 import com.limelight.ui.NavigationDialogBuilder;
 
+import java.text.DateFormat;
+import java.util.Date;
 import java.util.List;
 
 /**
- * Dialog sheets for managing named reusable touch/controller presets (Nightjar #302):
+ * Dialog sheets for managing named reusable touch/controller presets (Nightjar #302, #401, #402):
  * the Touch Layout Editor preset manager (Built-in + Saved presets with Save current as..., Apply,
- * Use for this game, Rename, and Delete) and the mid-stream Control Center quick preset switcher.
+ * Overwrite, History restore, Use for this game, Rename, Delete, and Undo delete) and the
+ * mid-stream Control Center quick preset switcher.
  */
 public final class PadPresetDialog {
     private PadPresetDialog() {
@@ -94,6 +97,20 @@ public final class PadPresetDialog {
                                              float d, AlertDialog[] holder) {
         container.removeAllViews();
         SharedPreferences store = editor.store();
+        int gap = Math.round(6 * d);
+        PadNamedPresets.DeletedEntry deleted = PadNamedPresets.lastDeleted(store);
+        if (deleted != null) {
+            TextView undoDelete = makeChip(context, d,
+                    context.getString(R.string.pad_preset_undo_delete, deleted.name), true);
+            undoDelete.setOnClickListener(v -> {
+                PadNamedPresets.Entry restored = PadNamedPresets.restoreLastDeleted(store);
+                if (restored != null) {
+                    editor.onPresetRestored(restored.id);
+                }
+                populateSavedPresets(context, editor, container, d, holder);
+            });
+            container.addView(undoDelete, marginLp(0, 0, 0, Math.round(8 * d)));
+        }
         List<PadNamedPresets.Entry> entries = PadNamedPresets.list(store);
         if (entries.isEmpty()) {
             TextView empty = new TextView(context);
@@ -105,7 +122,6 @@ public final class PadPresetDialog {
             return;
         }
         String boundId = editor.boundGamePresetId();
-        int gap = Math.round(6 * d);
         for (PadNamedPresets.Entry entry : entries) {
             boolean isBound = entry.id.equals(boundId);
             LinearLayout card = new LinearLayout(context);
@@ -131,14 +147,22 @@ public final class PadPresetDialog {
             header.addView(title, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
             card.addView(header, marginLp(0, 0, 0, gap));
 
-            LinearLayout actions = new LinearLayout(context);
-            actions.setOrientation(LinearLayout.HORIZONTAL);
+            // Row 1: primary actions (Apply, Overwrite, optional Use for game).
+            LinearLayout primaryRow = new LinearLayout(context);
+            primaryRow.setOrientation(LinearLayout.HORIZONTAL);
             TextView applyBtn = makeChip(context, d, context.getString(R.string.pad_preset_apply), false);
             applyBtn.setOnClickListener(v -> {
                 editor.applyNamedPreset(entry.id);
                 if (holder[0] != null) holder[0].dismiss();
             });
-            actions.addView(applyBtn, weightLp(gap));
+            primaryRow.addView(applyBtn, weightLp(gap));
+
+            TextView overwriteBtn = makeChip(context, d, context.getString(R.string.pad_preset_overwrite), false);
+            overwriteBtn.setOnClickListener(v -> {
+                if (holder[0] != null) holder[0].dismiss();
+                showOverwriteConfirm(context, editor, entry, false);
+            });
+            primaryRow.addView(overwriteBtn, weightLp(editor.gameAvailable() ? gap : 0));
 
             if (editor.gameAvailable()) {
                 TextView useBtn = makeChip(context, d,
@@ -148,7 +172,22 @@ public final class PadPresetDialog {
                     editor.toggleGamePresetBinding(entry.id);
                     populateSavedPresets(context, editor, container, d, holder);
                 });
-                actions.addView(useBtn, weightLp(gap));
+                primaryRow.addView(useBtn, weightLp(0));
+            }
+            card.addView(primaryRow, marginLp(0, 0, 0, gap));
+
+            // Row 2: management actions (History when recorded, Rename, Delete).
+            LinearLayout manageRow = new LinearLayout(context);
+            manageRow.setOrientation(LinearLayout.HORIZONTAL);
+            List<PadNamedPresets.Version> versions = PadNamedPresets.listVersions(store, entry.id);
+            if (!versions.isEmpty()) {
+                TextView historyBtn = makeChip(context, d,
+                        context.getString(R.string.pad_preset_history, versions.size()), false);
+                historyBtn.setOnClickListener(v -> {
+                    if (holder[0] != null) holder[0].dismiss();
+                    showVersionHistoryDialog(context, editor, entry, versions);
+                });
+                manageRow.addView(historyBtn, weightLp(gap));
             }
 
             TextView renameBtn = makeChip(context, d, context.getString(R.string.pad_preset_rename), false);
@@ -156,16 +195,16 @@ public final class PadPresetDialog {
                 if (holder[0] != null) holder[0].dismiss();
                 showRenamePrompt(context, editor, entry);
             });
-            actions.addView(renameBtn, weightLp(gap));
+            manageRow.addView(renameBtn, weightLp(gap));
 
             TextView deleteBtn = makeChip(context, d, context.getString(R.string.pad_kbm_delete), false);
             deleteBtn.setOnClickListener(v -> {
                 if (holder[0] != null) holder[0].dismiss();
                 showDeleteConfirm(context, editor, entry);
             });
-            actions.addView(deleteBtn, weightLp(0));
+            manageRow.addView(deleteBtn, weightLp(0));
 
-            card.addView(actions);
+            card.addView(manageRow);
             container.addView(card, marginLp(0, 0, 0, Math.round(8 * d)));
         }
     }
@@ -187,10 +226,69 @@ public final class PadPresetDialog {
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.pad_preset_save, (dialog, which) -> {
                     String name = PadNamedPresets.sanitizeName(input.getText().toString());
-                    if (!name.isEmpty()) {
+                    if (name.isEmpty()) return;
+                    PadNamedPresets.Entry existing = PadNamedPresets.findByName(editor.store(), name);
+                    if (existing != null) {
+                        showOverwriteConfirm(context, editor, existing, true, name);
+                    } else {
                         PadNamedPresets.create(editor.store(), name, editor.isLandscape(), editor.draft());
                     }
                 })
+                .create());
+    }
+
+    private static void showOverwriteConfirm(Context context, PadEditor editor,
+                                             PadNamedPresets.Entry entry, boolean offerSaveAsNew) {
+        showOverwriteConfirm(context, editor, entry, offerSaveAsNew, entry.name);
+    }
+
+    private static void showOverwriteConfirm(Context context, PadEditor editor,
+                                             PadNamedPresets.Entry entry, boolean offerSaveAsNew,
+                                             String requestedName) {
+        com.google.android.material.dialog.MaterialAlertDialogBuilder builder = new NavigationDialogBuilder(context)
+                .startOnCancel()
+                .setTitle(R.string.pad_preset_overwrite_title)
+                .setMessage(context.getString(
+                        offerSaveAsNew ? R.string.pad_preset_overwrite_exists : R.string.pad_preset_overwrite_confirm,
+                        entry.name))
+                .setNegativeButton(android.R.string.cancel, null)
+                .setPositiveButton(R.string.pad_preset_overwrite, (dialog, which) -> {
+                    if (PadNamedPresets.overwrite(editor.store(), entry.id, editor.isLandscape(), editor.draft()) != null) {
+                        editor.onPresetOverwritten(entry.id);
+                    }
+                });
+        if (offerSaveAsNew) {
+            builder.setNeutralButton(R.string.pad_preset_save_as_new, (dialog, which) ->
+                    PadNamedPresets.create(editor.store(), requestedName, editor.isLandscape(), editor.draft()));
+        }
+        editor.showSubDialog(builder.create());
+    }
+
+    private static void showVersionHistoryDialog(Context context, PadEditor editor,
+                                                 PadNamedPresets.Entry entry,
+                                                 List<PadNamedPresets.Version> versions) {
+        DateFormat format = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT);
+        String[] labels = new String[versions.size()];
+        for (int i = 0; i < versions.size(); i++) {
+            PadNamedPresets.Version version = versions.get(i);
+            String orient = context.getString(version.landscape
+                    ? R.string.pad_preset_history_landscape : R.string.pad_preset_history_portrait);
+            String when = version.savedAtMs > 0L ? format.format(new Date(version.savedAtMs)) : "";
+            labels[i] = context.getString(R.string.pad_preset_history_item, i + 1, orient, when);
+        }
+        editor.showSubDialog(new NavigationDialogBuilder(context)
+                .setTitle(R.string.pad_preset_history_title)
+                .setItems(labels, (dialog, which) -> {
+                    if (which >= 0 && which < versions.size()) {
+                        PadNamedPresets.Version restored =
+                                PadNamedPresets.restoreVersion(editor.store(), entry.id, which);
+                        if (restored != null && restored.landscape == editor.isLandscape()) {
+                            editor.applyNamedPreset(entry.id);
+                            editor.onPresetOverwritten(entry.id);
+                        }
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
                 .create());
     }
 

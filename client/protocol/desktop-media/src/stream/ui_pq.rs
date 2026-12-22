@@ -57,31 +57,53 @@ impl UiPq {
     pub unsafe fn new(renderer: *mut SDL_Renderer) -> Result<Self, String> {
         // SAFETY: caller guarantees `renderer` is a live SDL GPU renderer on the calling thread.
         unsafe {
-            let device: *mut SDL_GPUDevice = crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER).cast();
+            let device: *mut SDL_GPUDevice =
+                crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER).cast();
             if device.is_null() {
                 return Err("the renderer has no GPU device".into());
             }
-            let shader = SDL_CreateGPUShader(device, &SDL_GPUShaderCreateInfo {
-                code: FRAGMENT_SPIRV.as_ptr(),
-                code_size: FRAGMENT_SPIRV.len(),
-                entrypoint: c"fragment".as_ptr(),
-                format: SDL_GPU_SHADERFORMAT_SPIRV,
-                stage: SDL_GPU_SHADERSTAGE_FRAGMENT,
-                // The mesh's own texture, which SDL binds in the first slot of a textured draw.
-                num_samplers: 1,
-                num_uniform_buffers: 1,
-                ..Default::default()
-            });
+            let shader = SDL_CreateGPUShader(
+                device,
+                &SDL_GPUShaderCreateInfo {
+                    code: FRAGMENT_SPIRV.as_ptr(),
+                    code_size: FRAGMENT_SPIRV.len(),
+                    entrypoint: c"fragment".as_ptr(),
+                    format: SDL_GPU_SHADERFORMAT_SPIRV,
+                    stage: SDL_GPU_SHADERSTAGE_FRAGMENT,
+                    // The mesh's own texture, which SDL binds in the first slot of a textured draw.
+                    num_samplers: 1,
+                    num_uniform_buffers: 1,
+                    ..Default::default()
+                },
+            );
             if shader.is_null() {
-                return Err(format!("the overlay's PQ shader cannot be created: {}", crate::sdl::error()));
+                return Err(format!(
+                    "the overlay's PQ shader cannot be created: {}",
+                    crate::sdl::error()
+                ));
             }
-            let state = SDL_CreateGPURenderState(renderer, &SDL_GPURenderStateCreateInfo { fragment_shader: shader, ..Default::default() });
+            let state = SDL_CreateGPURenderState(
+                renderer,
+                &SDL_GPURenderStateCreateInfo {
+                    fragment_shader: shader,
+                    ..Default::default()
+                },
+            );
             if state.is_null() {
-                let error = format!("the overlay's PQ render state cannot be created: {}", crate::sdl::error());
+                let error = format!(
+                    "the overlay's PQ render state cannot be created: {}",
+                    crate::sdl::error()
+                );
                 SDL_ReleaseGPUShader(device, shader);
                 return Err(error);
             }
-            Ok(Self { renderer, device, shader, state, look: None })
+            Ok(Self {
+                renderer,
+                device,
+                shader,
+                state,
+                look: None,
+            })
         }
     }
 
@@ -98,11 +120,24 @@ impl UiPq {
         unsafe {
             let mut color_scale = 1.0;
             SDL_GetRenderColorScale(renderer, &mut color_scale);
-            let sdr_white = SDL_GetFloatProperty(SDL_GetRendererProperties(renderer), SDL_PROP_RENDERER_SDR_WHITE_POINT_FLOAT, 1.0);
-            let now = look(sdr_white, color_scale, crate::sdl::present_encoding(renderer));
+            let sdr_white = SDL_GetFloatProperty(
+                SDL_GetRendererProperties(renderer),
+                SDL_PROP_RENDERER_SDR_WHITE_POINT_FLOAT,
+                1.0,
+            );
+            let now = look(
+                sdr_white,
+                color_scale,
+                crate::sdl::present_encoding(renderer),
+            );
             if self.look != Some(now) {
                 // SDL flushes what was queued with the old constants before it takes the new ones.
-                if !SDL_SetGPURenderStateFragmentUniforms(self.state, 0, (&now as *const Look).cast(), std::mem::size_of::<Look>() as u32) {
+                if !SDL_SetGPURenderStateFragmentUniforms(
+                    self.state,
+                    0,
+                    (&now as *const Look).cast(),
+                    std::mem::size_of::<Look>() as u32,
+                ) {
                     self.look = None;
                     return std::ptr::null_mut();
                 }
@@ -131,13 +166,32 @@ mod tests {
     #[test]
     fn the_constants_are_sdls_colour_scale_and_the_presents_encoding() {
         // PQ: SDL's colour scale for a draw is the renderer's times the SDR white point.
-        assert_eq!(look(2.5375, 1.0, [0.0; 4]), Look { color_scale: 2.5375, mode: 0.0, min_nits: 0.0, inv_range: 0.0 });
+        assert_eq!(
+            look(2.5375, 1.0, [0.0; 4]),
+            Look {
+                color_scale: 2.5375,
+                mode: 0.0,
+                min_nits: 0.0,
+                inv_range: 0.0
+            }
+        );
         assert_eq!(look(2.5, 0.5, [0.0; 4]).color_scale, 1.25);
         // Gamma 2.2 with its range, as the scanout present gets it.
         let encoding = crate::stream::wl_scanout::Encoding::constants(1, 0.05, 1000.05);
-        assert_eq!(look(1.0, 1.0, encoding), Look { color_scale: 1.0, mode: 1.0, min_nits: 0.05, inv_range: 1.0 / 1000.0 });
+        assert_eq!(
+            look(1.0, 1.0, encoding),
+            Look {
+                color_scale: 1.0,
+                mode: 1.0,
+                min_nits: 0.05,
+                inv_range: 1.0 / 1000.0
+            }
+        );
         // An empty range is PQ, as for the plane pass.
-        assert_eq!(look(1.0, 1.0, [1.0, 0.05, 0.0, 0.0]), look(1.0, 1.0, [0.0; 4]));
+        assert_eq!(
+            look(1.0, 1.0, [1.0, 0.05, 0.0, 0.0]),
+            look(1.0, 1.0, [0.0; 4])
+        );
     }
 
     #[test]
@@ -151,16 +205,32 @@ mod tests {
     #[test]
     fn the_module_was_built_from_the_shader_as_it_is() {
         use sha2::Digest;
-        let sha256 = |bytes: &[u8]| -> String { sha2::Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect() };
+        let sha256 = |bytes: &[u8]| -> String {
+            sha2::Sha256::digest(bytes)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect()
+        };
         let stamp = include_str!("../ui_pq_fragment.spv.sha256");
         let recorded = |name: &str| {
-            stamp.lines().filter(|line| !line.starts_with('#')).find_map(|line| line.strip_prefix(name)?.strip_prefix(' ')).map(str::trim).unwrap_or_else(|| panic!("the stamp names no {name}"))
+            stamp
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+                .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+                .map(str::trim)
+                .unwrap_or_else(|| panic!("the stamp names no {name}"))
         };
         let shader = include_str!("../ui_pq.hlsl").replace("\r\n", "\n");
-        assert_eq!(sha256(shader.as_bytes()), recorded("ui_pq.hlsl"),
-            "ui_pq.hlsl changed: regenerate ui_pq_fragment.spv with the command in its header and update ui_pq_fragment.spv.sha256");
-        assert_eq!(sha256(FRAGMENT_SPIRV), recorded("ui_pq_fragment.spv"),
-            "ui_pq_fragment.spv changed without its stamp: put its SHA-256 in ui_pq_fragment.spv.sha256");
+        assert_eq!(
+            sha256(shader.as_bytes()),
+            recorded("ui_pq.hlsl"),
+            "ui_pq.hlsl changed: regenerate ui_pq_fragment.spv with the command in its header and update ui_pq_fragment.spv.sha256"
+        );
+        assert_eq!(
+            sha256(FRAGMENT_SPIRV),
+            recorded("ui_pq_fragment.spv"),
+            "ui_pq_fragment.spv changed without its stamp: put its SHA-256 in ui_pq_fragment.spv.sha256"
+        );
     }
 
     /// The encodes are the present passes' own, so the overlay has the brightness it had through

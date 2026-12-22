@@ -26,8 +26,10 @@ Evidence, any one of:
 - a new or changed live kernel report from the display driver watchdog,
   which Windows writes a few seconds after the engine timeout.
 """
+import os
 import pathlib
 import re
+import sys
 import time
 
 LIVE_KERNEL_REPORTS = pathlib.Path(r'C:\Windows\LiveKernelReports')
@@ -93,7 +95,14 @@ class Guard:
 
     def __init__(self, host_log, reports=LIVE_KERNEL_REPORTS, clock=time.monotonic):
         self.host_log = pathlib.Path(host_log)
-        self.offset = self.host_log.stat().st_size if self.host_log.exists() else 0
+        self.log_error = None
+        try:
+            self.offset = self.host_log.stat().st_size
+        except FileNotFoundError:
+            self.offset = 0
+        except OSError as error:
+            self.offset = 0
+            self.log_error = f'{self.host_log}: {type(error).__name__}: {error}'
         self.reports = pathlib.Path(reports)
         self.before = _reports(self.reports)
         self.clock = clock
@@ -110,18 +119,39 @@ class Guard:
             self.scanner.feed(line.decode(errors='replace'), now)
 
     def check(self):
+        if self.scanner.evidence:
+            return self.scanner.evidence
         now = self.clock()
-        if self.host_log.exists():
-            if self.host_log.stat().st_size < self.offset:
+        log_error = None
+        try:
+            size = self.host_log.stat().st_size
+        except FileNotFoundError:
+            size = None
+        except OSError as error:
+            size = None
+            log_error = f'{self.host_log}: {type(error).__name__}: {error}'
+        if size is not None:
+            if size < self.offset:
                 # Rotated (rust/core/src/logfile.rs, 32 MiB): the old file is name.1 now. Its
                 # last lines first, then the new file from its start.
                 rotated = self.host_log.with_name(self.host_log.name + '.1')
-                if rotated.exists() and rotated.stat().st_size >= self.offset:
-                    self._read(rotated, now)
-                    if self.partial:
-                        self.scanner.feed(self.partial.decode(errors='replace'), now)
+                try:
+                    if rotated.stat().st_size >= self.offset:
+                        self._read(rotated, now)
+                        if self.partial:
+                            self.scanner.feed(self.partial.decode(errors='replace'), now)
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    log_error = f'{rotated}: {type(error).__name__}: {error}'
                 self.offset, self.partial = 0, b''
-            self._read(self.host_log, now)
+            try:
+                self._read(self.host_log, now)
+            except FileNotFoundError:
+                pass
+            except OSError as error:
+                log_error = f'{self.host_log}: {type(error).__name__}: {error}'
+        self.log_error = log_error
         evidence = self.scanner.check(now)
         if evidence:
             return evidence
@@ -159,10 +189,37 @@ def watch(host_log, evidence, stop, ready=None, reports=LIVE_KERNEL_REPORTS, pol
         sleep(poll)
 
 
-def hang_result(case, codec, mode, vrr, evidence):
-    return dict(case=case, codec=codec, mode=mode, vrr=vrr, passed=False, gpu_hang=evidence,
-                failures=[f'stopped at an AMD video engine hang: {evidence}. Do not retry: reboot '
-                          'if Device Manager shows the Radeon with Code 31, then run the check again'])
+def exit_hang_process(code=EXIT_GPU_HANG, *, hard_exit=False):
+    """Exit with EXIT_GPU_HANG without letting CPython's interpreter-shutdown flush
+    of a broken stdout/stderr pipe turn exit code 3 into 120."""
+    for name in ('stdout', 'stderr'):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            continue
+        try:
+            stream.flush()
+        except OSError:
+            try:
+                fd = stream.fileno()
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(devnull, fd)
+                finally:
+                    os.close(devnull)
+            except (OSError, ValueError, AttributeError):
+                pass
+    if hard_exit:
+        os._exit(code)
+    sys.exit(code)
+
+
+def hang_result(case, codec, mode, vrr, evidence, *, log_error=None):
+    result = dict(case=case, codec=codec, mode=mode, vrr=vrr, passed=False, gpu_hang=evidence,
+                  failures=[f'stopped at an AMD video engine hang: {evidence}. Do not retry: reboot '
+                            'if Device Manager shows the Radeon with Code 31, then run the check again'])
+    if isinstance(log_error, str) and log_error:
+        result['host_log_error'] = log_error
+    return result
 
 
 if __name__ == '__main__':

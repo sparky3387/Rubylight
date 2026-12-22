@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="settings_global_context">Valori predefiniti per tutti i PC. Ogni PC può usare impostazioni di stream proprie.</string>
-    <string name="settings_changes_saved">Le modifiche vengono salvate automaticamente</string>
     <string name="settings_search_results">Risultati della ricerca</string>
     <string name="settings_back_to_search">Torna ai risultati della ricerca</string>
     <string name="settings_back_to_overview">Torna alle impostazioni</string>

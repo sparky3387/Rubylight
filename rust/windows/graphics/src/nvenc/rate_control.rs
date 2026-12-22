@@ -82,13 +82,14 @@ pub(super) fn configure_rate_control(
             "NVENC custom VBV unavailable; the driver controls buffering and may increase latency. Update the NVIDIA driver"
         );
     }
-    let vbr_supported = session
-        .cap(_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES)
-        .unwrap_or(0)
-        & _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR as i32
-        != 0;
     session.rate_control = match tuning.rate_control {
-        RateControl::Vbr { .. } if !vbr_supported => {
+        RateControl::Vbr { .. }
+            if session
+                .cap(_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORTED_RATECONTROL_MODES)
+                .unwrap_or(0)
+                & _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR as i32
+                == 0 =>
+        {
             tracing::warn!(
                 "NVENC VBR rate control unavailable on this GPU; encoding at a constant bitrate. Update the NVIDIA driver or set nvenc_rate_control to cbr"
             );
@@ -114,13 +115,15 @@ pub(super) fn configure_rate_control(
     rc.version = session.api.structure(1, false);
     rc.averageBitRate = session.stream.bitrate_kbps * 1000;
     rc.maxBitRate = rate_control.max_bitrate(rc.averageBitRate);
-    match rate_control {
-        RateControl::Cbr => rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR,
+    // Target quality is VBR-only and the console specifies whole QP steps.
+    // Clear both parts of any fractional target inherited from the preset.
+    (rc.rateControlMode, rc.targetQuality) = match rate_control {
+        RateControl::Cbr => (_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_CBR, 0),
         RateControl::Vbr { target_quality, .. } => {
-            rc.rateControlMode = _NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR;
-            rc.targetQuality = target_quality;
+            (_NV_ENC_PARAMS_RC_MODE_NV_ENC_PARAMS_RC_VBR, target_quality)
         }
-    }
+    };
+    rc.targetQualityLSB = 0;
     rc.set_zeroReorderDelay(1);
     rc.set_enableLookahead(0);
     rc.lookaheadDepth = 0;

@@ -401,3 +401,129 @@ fn windows_reads_a_process_device() -> Result<()> {
     );
     Ok(())
 }
+
+/// Unrelated process starts hit the in-memory journal cache without touching
+/// disk or extending the remaining [`SWEEP`] deadline.
+#[test]
+fn unrelated_starts_skip_journal_reload_and_keep_sweep_deadline() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let fake = Fake::default();
+    let state = quit_by_itself(&fake, directory.path())?;
+    let saved = load(directory.path())?;
+    struct Unrelated<'a> {
+        fake: &'a Fake,
+        dir: &'a Path,
+        saved: &'a Journal,
+        step: usize,
+        waited: Vec<Duration>,
+    }
+    impl Starts for Unrelated<'_> {
+        fn next(&mut self, timeout: Duration) -> Result<Option<(u32, String)>> {
+            self.waited.push(timeout);
+            std::thread::sleep(Duration::from_millis(300));
+            let unreadable = self.dir.join("audio-app-recovery.unreadable.json");
+            let step = self.step;
+            self.step += 1;
+            match step {
+                0 => {
+                    // Corrupt on disk without bumping `save()` generation: if an
+                    // unrelated start reloaded the file, `load()` would rename it.
+                    std::fs::write(path(self.dir), b"{not valid json")?;
+                    Ok(Some((5, r"c:\windows\system32\notepad.exe".into())))
+                }
+                1 => {
+                    assert!(
+                        !unreadable.exists(),
+                        "unrelated start must not reload journal"
+                    );
+                    Ok(Some((6, r"c:\windows\system32\calc.exe".into())))
+                }
+                _ => {
+                    assert!(
+                        !unreadable.exists(),
+                        "second unrelated start must not reload journal"
+                    );
+                    save(self.dir, self.saved)?;
+                    started(self.fake, 9);
+                    Ok(None)
+                }
+            }
+        }
+    }
+    let mut starts = Unrelated {
+        fake: &fake,
+        dir: directory.path(),
+        saved: &saved,
+        step: 0,
+        waited: Vec::new(),
+    };
+    watch_starts(&fake, &state, directory.path(), &mut starts)?;
+    assert_eq!(starts.waited[0], SWEEP);
+    assert!(starts.waited[1] < SWEEP, "waits: {:?}", starts.waited);
+    assert!(
+        starts.waited[2] + Duration::from_millis(250) < starts.waited[1],
+        "sweep deadline must not reset on unrelated starts: {:?}",
+        starts.waited
+    );
+    assert_eq!(fake.device(GAME, eConsole), HEADSET);
+    assert!(!state.lock().unwrap().watching);
+    Ok(())
+}
+
+/// Saving a new journal entry invalidates the watcher's in-memory cache so the
+/// next start of the newly saved game is restored immediately.
+#[test]
+fn journal_generation_refreshes_cached_exes_when_new_game_waits() -> Result<()> {
+    const GAME_2: &str = r"e:\games\other\other-game.exe";
+    let directory = tempfile::tempdir()?;
+    let fake = Fake::default();
+    let state = quit_by_itself(&fake, directory.path())?;
+    struct DynamicJournal<'a> {
+        fake: &'a Fake,
+        dir: &'a Path,
+        step: usize,
+    }
+    impl Starts for DynamicJournal<'_> {
+        fn next(&mut self, _timeout: Duration) -> Result<Option<(u32, String)>> {
+            let step = self.step;
+            self.step += 1;
+            match step {
+                0 => {
+                    let mut journal = load(self.dir)?;
+                    journal.apps.push(App {
+                        exe: GAME_2.into(),
+                        before: [HEADSET.into(), String::new()],
+                        applied: SINK.into(),
+                        previous_applied: None,
+                    });
+                    save(self.dir, &journal)?;
+                    self.fake
+                        .devices
+                        .borrow_mut()
+                        .insert((GAME_2.into(), eConsole.0), SINK.into());
+                    self.fake.running.borrow_mut().push((11, GAME_2.into()));
+                    Ok(Some((11, GAME_2.into())))
+                }
+                _ => {
+                    started(self.fake, 9);
+                    Ok(None)
+                }
+            }
+        }
+    }
+    let listed_before = fake.listed.borrow().len();
+    let mut starts = DynamicJournal {
+        fake: &fake,
+        dir: directory.path(),
+        step: 0,
+    };
+    watch_starts(&fake, &state, directory.path(), &mut starts)?;
+    assert_eq!(fake.device(GAME_2, eConsole), HEADSET);
+    assert_eq!(fake.device(GAME, eConsole), HEADSET);
+    assert_eq!(
+        fake.listed.borrow().len(),
+        listed_before + 2,
+        "only the startup and final None sweeps should list running processes"
+    );
+    Ok(())
+}

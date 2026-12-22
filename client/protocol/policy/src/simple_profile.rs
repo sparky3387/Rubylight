@@ -64,7 +64,11 @@ pub struct Choices {
 
 impl Default for Choices {
     fn default() -> Self {
-        Self { smoothness: Smoothness::Auto, picture: Picture::Auto, hdr: Hdr::Auto }
+        Self {
+            smoothness: Smoothness::Auto,
+            picture: Picture::Auto,
+            hdr: Hdr::Auto,
+        }
     }
 }
 
@@ -83,7 +87,12 @@ impl Choices {
 }
 
 impl Smoothness {
-    pub const ALL: [Self; 4] = [Self::Auto, Self::Smoothest, Self::Balanced, Self::LowestDelay];
+    pub const ALL: [Self; 4] = [
+        Self::Auto,
+        Self::Smoothest,
+        Self::Balanced,
+        Self::LowestDelay,
+    ];
 
     pub fn key(self) -> &'static str {
         match self {
@@ -96,7 +105,10 @@ impl Smoothness {
 
     /// Anything a newer version stored reads as the recommended choice.
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|choice| choice.key() == key).unwrap_or(Self::Auto)
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.key() == key)
+            .unwrap_or(Self::Auto)
     }
 
     /// English label; the apps translate it as they show it.
@@ -122,7 +134,10 @@ impl Picture {
     }
 
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|choice| choice.key() == key).unwrap_or(Self::Auto)
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.key() == key)
+            .unwrap_or(Self::Auto)
     }
 
     pub fn label(self) -> &'static str {
@@ -145,7 +160,10 @@ impl Hdr {
     }
 
     pub fn from_key(key: &str) -> Self {
-        Self::ALL.into_iter().find(|choice| choice.key() == key).unwrap_or(Self::Auto)
+        Self::ALL
+            .into_iter()
+            .find(|choice| choice.key() == key)
+            .unwrap_or(Self::Auto)
     }
 
     pub fn label(self) -> &'static str {
@@ -171,7 +189,13 @@ pub struct Display {
 
 impl Default for Display {
     fn default() -> Self {
-        Self { width: 1920, height: 1080, refresh_hz: 60, hdr: false, vrr: false }
+        Self {
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            hdr: false,
+            vrr: false,
+        }
     }
 }
 
@@ -199,7 +223,12 @@ pub struct Decoder {
 
 impl Default for Decoder {
     fn default() -> Self {
-        Self { h264: true, hevc: false, av1: false, hdr: false }
+        Self {
+            h264: true,
+            hevc: false,
+            av1: false,
+            hdr: false,
+        }
     }
 }
 
@@ -338,7 +367,11 @@ pub struct Current {
 /// refresh rate where the screen offers it, the bitrate for the size and rate, and HDR wherever the
 /// whole chain supports it.
 pub fn recommended(_capabilities: &Capabilities) -> Choices {
-    Choices { smoothness: Smoothness::Auto, picture: Picture::Auto, hdr: Hdr::Auto }
+    Choices {
+        smoothness: Smoothness::Auto,
+        picture: Picture::Auto,
+        hdr: Hdr::Auto,
+    }
 }
 
 /// The concrete settings a set of choices means on this device and PC.
@@ -389,6 +422,8 @@ pub fn values(choices: Choices, capabilities: &Capabilities) -> Values {
         codec,
         hdr,
         adaptive_bitrate: choices.picture == Picture::SaveData,
+        // Adaptive quality belongs to the Picture row, not Smoothness: Save data alone turns the
+        // quality ladder on, including under Lowest delay, whose own keys are pacing and syncs.
         adaptive_quality: if choices.picture == Picture::SaveData {
             AdaptiveQuality::SavePower
         } else {
@@ -433,8 +468,16 @@ pub fn matches(choices: Choices, capabilities: &Capabilities, current: &Current)
 /// count: a hand change that happens to equal another profile still reads as Custom. A request from
 /// before the stored choices existed reads as the recommended combination when it matches exactly.
 pub fn chosen(current: &Current, capabilities: &Capabilities) -> Option<Choices> {
-    let stored = match (current.stored_smoothness, current.stored_picture, current.stored_hdr) {
-        (Some(smoothness), Some(picture), Some(hdr)) => Choices { smoothness, picture, hdr },
+    let stored = match (
+        current.stored_smoothness,
+        current.stored_picture,
+        current.stored_hdr,
+    ) {
+        (Some(smoothness), Some(picture), Some(hdr)) => Choices {
+            smoothness,
+            picture,
+            hdr,
+        },
         (None, None, None) => recommended(capabilities),
         _ => return None,
     };
@@ -443,14 +486,24 @@ pub fn chosen(current: &Current, capabilities: &Capabilities) -> Option<Choices>
     // in SDR, so the row reads Off until the player chooses Auto or turns HDR on in the Video
     // settings. A stream that asks for HDR reads Auto. On a chain that cannot show HDR at all both
     // choices stream the same SDR picture, so the stored choice stands there.
-    let shown = Choices { hdr: shown_hdr(stored.hdr, capabilities, current), ..stored };
+    let shown = Choices {
+        hdr: shown_hdr(stored.hdr, capabilities, current),
+        ..stored
+    };
     matches(shown, capabilities, current).then_some(shown)
 }
 
 /// The HDR choice the HDR row shows for a stream in `current`: Auto while it asks for HDR, Off while
 /// HDR could stream but is turned off, and the stored choice on a chain that cannot show HDR.
 fn shown_hdr(stored: Hdr, capabilities: &Capabilities, current: &Current) -> Hdr {
-    let could = values(Choices { hdr: Hdr::Auto, ..Choices::default() }, capabilities).hdr;
+    let could = values(
+        Choices {
+            hdr: Hdr::Auto,
+            ..Choices::default()
+        },
+        capabilities,
+    )
+    .hdr;
     match (current.hdr, could) {
         (true, _) => Hdr::Auto,
         (false, true) => Hdr::Off,
@@ -463,7 +516,7 @@ fn shown_hdr(stored: Hdr, capabilities: &Capabilities, current: &Current) -> Hdr
 /// against the shared contract file.
 pub mod json {
     use super::*;
-    use serde_json::{json, Value};
+    use serde_json::{Value, json};
 
     #[derive(Deserialize)]
     struct Request {
@@ -532,7 +585,9 @@ pub mod json {
     pub fn call(request: &str) -> String {
         let request: Request = match serde_json::from_str(request) {
             Ok(request) => request,
-            Err(error) => return json!({"error": "invalid", "detail": error.to_string()}).to_string(),
+            Err(error) => {
+                return json!({"error": "invalid", "detail": error.to_string()}).to_string();
+            }
         };
         let capabilities = capabilities(&request);
         let answer = match request.op.as_str() {
@@ -540,9 +595,15 @@ pub mod json {
             "values" => values_json(&values(choices(&request), &capabilities)),
             "chosen" => match request.current {
                 Some(current) => json!({"choices": chosen(&current, &capabilities)}),
-                None => return json!({"error": "invalid", "detail": "chosen needs current"}).to_string(),
+                None => {
+                    return json!({"error": "invalid", "detail": "chosen needs current"})
+                        .to_string();
+                }
             },
-            other => return json!({"error": "invalid", "detail": format!("unknown op {other}")}).to_string(),
+            other => {
+                return json!({"error": "invalid", "detail": format!("unknown op {other}")})
+                    .to_string();
+            }
         };
         json!({"ok": answer}).to_string()
     }

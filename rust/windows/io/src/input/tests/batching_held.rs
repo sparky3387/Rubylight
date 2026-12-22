@@ -598,7 +598,7 @@ fn xbox_moonlight_zero_gap_fkey_tap_holds_for_minimum_pulse_and_preserves_chords
     );
     assert!(injector.keys.is_empty());
 
-    // 3. Rapid double-tap of F5 before 25 ms flushes the first release before re-pressing.
+    // 3. Rapid double-tap of F5 before 12 ms flushes the first release before re-pressing.
     assert!(
         injector
             .apply_all(&[
@@ -635,4 +635,300 @@ fn xbox_moonlight_zero_gap_fkey_tap_holds_for_minimum_pulse_and_preserves_chords
     assert_eq!(calls(), [described(&[injector.key_scan(0x75, false, 0)])]);
     assert!(injector.deferred_key_releases.is_empty());
     assert!(injector.keys.is_empty());
+}
+
+#[test]
+fn lifo_rollover_deferred_key_releases_drain_all_due_without_spinning() {
+    let mut injector = recording();
+    injector.synthetic_tap_hold = DEFAULT_SYNTHETIC_TAP_HOLD;
+
+    // Simulate fast LIFO rollover inside 5 ms: F11 down -> F12 down -> F12 up -> F11 up.
+    // F12 is pushed first with a later `due` than F11; trailing RShift must track max(due).
+    assert!(
+        injector
+            .apply_all(&[
+                key(0xa1, true),
+                key(0x7a, true),
+                key(0x7b, true),
+                key(0x7b, false),
+                key(0x7a, false),
+                key(0xa1, false),
+            ])
+            .is_empty()
+    );
+    let _ = calls();
+    assert_eq!(injector.deferred_key_releases.len(), 3);
+    let past = Instant::now() - Duration::from_millis(2);
+    let future = Instant::now() + Duration::from_secs(5);
+    // Out-of-order queue: front (F12) is in the future, middle (F11) is already due,
+    // and trailing modifier (RShift) is anchored to the latest due (future, not back/F11).
+    injector.deferred_key_releases[0].due = future;
+    injector.deferred_key_releases[1].due = past;
+    injector.deferred_key_releases[2].due = future;
+
+    assert_eq!(injector.next_due(), Some(past));
+    injector.due().unwrap();
+
+    // F11 released immediately even though F12 at front() is still pending; RShift stayed held.
+    assert_eq!(calls(), [described(&[injector.key_scan(0x7a, false, 0)])]);
+    assert_eq!(injector.deferred_key_releases.len(), 2);
+    assert_eq!(
+        injector.next_due(),
+        Some(future),
+        "next_due must advance past the drained middle entry instead of busy-spinning"
+    );
+    assert!(injector.keys.contains(&0x7b) && injector.keys.contains(&0xa1));
+    assert!(!injector.keys.contains(&0x7a));
+
+    // When F12 and RShift become due, both drain in order (F12 before RShift).
+    for entry in &mut injector.deferred_key_releases {
+        entry.due = Instant::now() - Duration::from_millis(1);
+    }
+    injector.due().unwrap();
+    assert_eq!(
+        calls(),
+        [
+            described(&[injector.key_scan(0x7b, false, 0)]),
+            described(&[injector.key_scan(0xa1, false, 0)]),
+        ]
+    );
+    assert!(injector.deferred_key_releases.is_empty());
+    assert!(injector.keys.is_empty());
+
+    // Also verify deferred_key_release_due picks max(due) rather than back().due when
+    // an out-of-order earlier entry sits at back().
+    let mut mod_injector = recording();
+    mod_injector.synthetic_tap_hold = DEFAULT_SYNTHETIC_TAP_HOLD;
+    mod_injector
+        .deferred_key_releases
+        .push_back(DeferredKeyRelease {
+            key: 0x7c,
+            flags: 0,
+            due: future,
+        });
+    mod_injector
+        .deferred_key_releases
+        .push_back(DeferredKeyRelease {
+            key: 0x7d,
+            flags: 0,
+            due: past,
+        });
+    assert_eq!(
+        mod_injector.deferred_key_release_due(0xa1, Instant::now()),
+        Some(future)
+    );
+}
+
+#[test]
+fn deferred_synthetic_modifier_tap_flushes_before_subsequent_keypress_and_click() {
+    let mut injector = recording();
+    injector.synthetic_tap_hold = DEFAULT_SYNTHETIC_TAP_HOLD;
+
+    // 1. OSK / macro sends ShiftDown -> F13Down -> F13Up -> ShiftUp -> F14Down ("Ab" not "AB")
+    // within 5 ms across a single pass or consecutive passes.
+    assert!(
+        injector
+            .apply_all(&[
+                key(0x10, true),
+                key(0x7c, true),
+                key(0x7c, false),
+                key(0x10, false),
+            ])
+            .is_empty()
+    );
+    let _ = calls();
+    assert_eq!(injector.deferred_key_releases.len(), 2);
+    assert!(injector.keys.contains(&0xa0));
+
+    // A different key (F14) arrives before 12 ms: F13Up and ShiftUp must flush BEFORE F14Down.
+    injector.apply(&key(0x7d, true)).unwrap();
+    assert_eq!(
+        calls(),
+        [
+            described(&[injector.key_scan(0x7c, false, 0)]),
+            described(&[injector.key_scan(0xa0, false, 0)]),
+            described(&[injector.key_scan(0x7d, true, 0)]),
+        ]
+    );
+    assert!(!injector.keys.contains(&0xa0));
+    assert!(!HELD.lock().unwrap().contains_key(&(true, 0xa0)));
+    injector.release_all();
+    let _ = calls();
+
+    // 2. Ctrl tap followed immediately by a different key in the SAME batch flushes CtrlUp first.
+    assert!(
+        injector
+            .apply_all(&[
+                key(0x11, true),
+                key(0x84, true),
+                key(0x84, false),
+                key(0x11, false),
+                key(0x85, true),
+            ])
+            .is_empty()
+    );
+    assert_eq!(
+        calls(),
+        [
+            described(&[injector.key_scan(0xa2, true, 0)]),
+            described(&[injector.key_scan(0x84, true, 0)]),
+            described(&[injector.key_scan(0x84, false, 0)]),
+            described(&[injector.key_scan(0xa2, false, 0)]),
+            described(&[injector.key_scan(0x85, true, 0)]),
+        ]
+    );
+    assert!(!injector.keys.contains(&0xa2));
+    injector.release_all();
+    let _ = calls();
+
+    // 3. Deferred Shift tap followed by a mouse click flushes ShiftUp before MouseButton down.
+    assert!(
+        injector
+            .apply_all(&[
+                key(0x10, true),
+                key(0x80, true),
+                key(0x80, false),
+                key(0x10, false),
+                click(6, true),
+            ])
+            .is_empty()
+    );
+    assert_eq!(
+        calls(),
+        [
+            described(&[injector.key_scan(0xa0, true, 0)]),
+            described(&[injector.key_scan(0x80, true, 0)]),
+            described(&[injector.key_scan(0x80, false, 0)]),
+            described(&[injector.key_scan(0xa0, false, 0)]),
+            described(&[Injector::button(6, true)]),
+        ]
+    );
+    injector.release_all();
+    let _ = calls();
+}
+
+#[test]
+fn deferred_release_flush_preserves_pending_event_order() {
+    let mut injector = recording();
+    injector.synthetic_tap_hold = DEFAULT_SYNTHETIC_TAP_HOLD;
+
+    // 1. Defer F18 release, then send [Relative, F18 down] in one batch:
+    // `Relative` is in `self.pending` without a keyboard press; F18 up must NOT jump ahead of it.
+    assert!(
+        injector
+            .apply_all(&[key(0x81, true), key(0x81, false)])
+            .is_empty()
+    );
+    let _ = calls();
+    assert!(
+        injector
+            .apply_all(&[Event::Relative { x: 7, y: -3 }, key(0x81, true)])
+            .is_empty()
+    );
+    assert_eq!(
+        calls(),
+        [
+            described(&[Injector::mouse(7, -3, 0, MOUSEEVENTF_MOVE)]),
+            described(&[injector.key_scan(0x81, false, 0)]),
+            described(&[injector.key_scan(0x81, true, 0)]),
+        ]
+    );
+    injector.release_all();
+    let _ = calls();
+
+    // 2. Non-deferred KeyUp(F19) in `self.pending` before KeyDown(F18) when [F20 up, RShift up]
+    // are deferred: F19 up must flush BEFORE the deferred releases and F18 down.
+    injector.apply(&key(0x82, true)).unwrap();
+    injector
+        .key_pressed_at
+        .insert(0x82, Instant::now() - Duration::from_millis(20));
+    let _ = calls();
+    assert!(
+        injector
+            .apply_all(&[
+                key(0xa1, true),
+                key(0x83, true),
+                key(0x83, false),
+                key(0xa1, false),
+            ])
+            .is_empty()
+    );
+    let _ = calls();
+    assert!(
+        injector
+            .apply_all(&[key(0x82, false), key(0x81, true)])
+            .is_empty()
+    );
+    assert_eq!(
+        calls(),
+        [
+            described(&[injector.key_scan(0x82, false, 0)]),
+            described(&[injector.key_scan(0x83, false, 0)]),
+            described(&[injector.key_scan(0xa1, false, 0)]),
+            described(&[injector.key_scan(0x81, true, 0)]),
+        ]
+    );
+    injector.release_all();
+    let _ = calls();
+}
+
+#[test]
+fn stage_routes_synthetic_modifier_group_to_injection_only_for_non_vhf_target() {
+    let mut injector = recording();
+    injector.policy.always_send_scancodes = false;
+    let order = SEND_ORDER.lock().unwrap();
+
+    // Layout-dependent non-normalized 'A' (`flags = 1`, `scancode = 0`) cannot route over VHF HID,
+    // so the entire [ShiftDown, A, ShiftUp] group is staged with `MouseRoute::Injection`.
+    let non_vhf = Event::Keyboard {
+        key: 0x41,
+        modifiers: keyboard_mouse::MODIFIER_SHIFT,
+        flags: 1,
+        down: true,
+    };
+    injector.stage(&non_vhf, &order).unwrap();
+    assert_eq!(
+        injector.pending.routes,
+        vec![
+            MouseRoute::Injection,
+            MouseRoute::Injection,
+            MouseRoute::Injection
+        ]
+    );
+    injector.pending.inputs.clear();
+    injector.pending.routes.clear();
+    injector.pending.events.clear();
+    HELD.lock().unwrap().remove(&(true, 0x41));
+
+    // Layout-independent F1 (`0x70`) CAN route over VHF HID, so it stays `MouseRoute::Auto`.
+    let vhf = Event::Keyboard {
+        key: 0x70,
+        modifiers: keyboard_mouse::MODIFIER_SHIFT,
+        flags: 1,
+        down: true,
+    };
+    injector.stage(&vhf, &order).unwrap();
+    assert_eq!(
+        injector.pending.routes,
+        vec![MouseRoute::Auto, MouseRoute::Auto, MouseRoute::Auto]
+    );
+    injector.pending.inputs.clear();
+    injector.pending.routes.clear();
+    injector.pending.events.clear();
+    HELD.lock().unwrap().remove(&(true, 0x70));
+    drop(order);
+
+    // Repeating a non-VHF key with synthetic modifiers sets `forced_route = Injection` during `send`.
+    injector.repeat = Some((
+        0x41,
+        1,
+        keyboard_mouse::MODIFIER_SHIFT,
+        Instant::now() - Duration::from_millis(1),
+    ));
+    injector.vhf_keyboard = true;
+    injector.due().unwrap();
+    assert!(injector.forced_route.get().is_none());
+    let repeat_calls = calls();
+    assert_eq!(repeat_calls.len(), 1);
+    assert_eq!(repeat_calls[0].len(), 3);
 }

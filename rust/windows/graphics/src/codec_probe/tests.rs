@@ -1,6 +1,6 @@
 use super::*;
 #[test]
-fn the_packed_probe_gets_the_encoder_settings_of_either_vendor() {
+fn the_packed_probe_gets_the_encoder_settings_of_every_backend() {
     let config = Config::parse(
         "encoder = nvenc\nnvenc_preset = 4\namd_quality = quality\nadapter_name = GPU\nport = 48123\n",
     )
@@ -11,6 +11,17 @@ fn the_packed_probe_gets_the_encoder_settings_of_either_vendor() {
         ["amd_quality", "encoder", "nvenc_preset"]
     );
     assert_eq!(options["nvenc_preset"], "4");
+    // The native Quick Sync selection survives, but retired FFmpeg options stay out.
+    let mut qsv = Config::default();
+    qsv.values.insert("encoder".into(), "qsv".into());
+    qsv.values.insert("qsv_preset".into(), "slow".into());
+    qsv.values.insert("adapter_name".into(), "GPU".into());
+    let options = encoder_options(&qsv);
+    assert_eq!(
+        options.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["encoder"]
+    );
+    assert_eq!(options["encoder"], "qsv");
 }
 #[test]
 fn optional_codec_worker_exit_and_stall_end_the_probe_with_an_error() {
@@ -292,6 +303,7 @@ fn packed_probe_accepts_1080p_at_60_and_120_fps() {
                     output: String::new(),
                     adapter_name: String::new(),
                     adapter_pnp_id: String::new(),
+                    capture: String::new(),
                     packed: Some(mode),
                     encoder_options: BTreeMap::new(),
                 },
@@ -329,6 +341,7 @@ fn packed_probe_accepts_sliced_hevc_at_2560x1600() {
                 output: String::new(),
                 adapter_name: String::new(),
                 adapter_pnp_id: String::new(),
+                capture: String::new(),
                 packed: Some(mode),
                 encoder_options: BTreeMap::new(),
             },
@@ -366,6 +379,7 @@ fn packed_probe_holds_a_bitrate_above_the_driver_ceiling() {
                 output: String::new(),
                 adapter_name: String::new(),
                 adapter_pnp_id: String::new(),
+                capture: String::new(),
                 packed: Some(mode),
                 encoder_options: BTreeMap::new(),
             },

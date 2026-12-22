@@ -48,10 +48,12 @@ fn only_a_streamed_frames_first_unit_takes_the_pictures_claim() {
     claims.push(Claim {
         key: now,
         presented: now,
+        detected: now,
         acquired: now,
         published: now,
         claimed: now,
         submitted: now,
+        ready: now,
     });
     let mut first = slice(0, 1, 1);
     first.presentation = Some(now);
@@ -88,7 +90,7 @@ fn the_packetizer_thread_sends_each_block_of_a_streamed_frame_as_one_part() {
     );
     assert_eq!(first.layout.len(), 1);
     assert_eq!(first.counts[0], first.layout[0].0 + first.layout[0].1);
-    assert_eq!(first.blocks[0].len(), first.counts[0]);
+    assert_eq!(first.blocks.stored_packets(0), first.counts[0]);
     // The next frame's number is spent as soon as block 0 is built.
     assert_eq!(first.payload_bytes, 20 * 1008);
     submit_units(&sender, vec![last(1, 20, 2)]);
@@ -282,10 +284,12 @@ fn a_streamed_frame_goes_out_in_order_and_is_timed_once() {
     claims.push(Claim {
         key,
         presented: key,
+        detected: key,
         acquired: key,
         published: key,
         claimed: key,
         submitted: key,
+        ready: key,
     });
     let mut first = slice(0, 20, 1);
     first.presentation = Some(key);
@@ -410,10 +414,12 @@ fn a_frame_cut_off_after_its_first_block_leaves_no_stats_or_timing_behind() {
         claims.push(Claim {
             key,
             presented: key,
+            detected: key,
             acquired: key,
             published: key,
             claimed: key,
             submitted: key,
+            ready: key,
         });
     }
     let addr = receiver.local_addr().unwrap();
@@ -468,10 +474,12 @@ fn a_streamed_frame_lost_in_its_first_block_stops_and_is_not_stamped() {
     claims.push(Claim {
         key,
         presented: key,
+        detected: key,
         acquired: key,
         published: key,
         claimed: key,
         submitted: key,
+        ready: key,
     });
     let addr = receiver.local_addr().unwrap();
     let mut first = slice(0, 20, 1);
@@ -680,4 +688,344 @@ fn an_open_streamed_frame_counts_toward_the_claim_backlog_only() {
         .unwrap();
     assert!(!timeout.timed_out());
     assert_eq!(state.claim_backlog(None).unwrap(), 0);
+}
+
+/// Regression (HSM-02): when `Slot::enqueue` fails (fatal sender error) or
+/// `slot.stop` is set, `Streams::unit` aborts remaining blocks of the sliced
+/// frame immediately instead of FEC-encoding the rest.
+#[test]
+fn streamed_push_aborts_remaining_blocks_on_enqueue_failure_or_stop() {
+    let fixture = crate::state::test_support::Fixture::new();
+    let session = fixture.session(
+        fixture.client(0),
+        butterpollo_session::session::Role::Stream,
+    );
+
+    // 1. Enqueue failure on block 0 returns the slot error and aborts block 1.
+    let slot = Slot {
+        state: Mutex::new(State {
+            error: Some("transport dead".into()),
+            ..empty_state()
+        }),
+        recovery_lead_nanos: AtomicU64::new(slot::NO_RECOVERY_LEAD),
+        slabs: SlabPool::default(),
+        changed: Condvar::new(),
+        ready_changed: Condvar::new(),
+        ready_signal: butterpollo_win_graphics::timing::Signal::new().unwrap(),
+        stop: AtomicBool::new(false),
+        stop_signal: butterpollo_win_graphics::timing::Signal::new().unwrap(),
+        stream_id: "enqueue-fail".into(),
+    };
+    let mut wire = packetizer(None);
+    let mut streams = streamed::Streams::new(2);
+    let now = Instant::now();
+    streams.begin(
+        &session,
+        &mut wire,
+        streamed::Start {
+            peer: peer(),
+            claimed: now,
+            polled: now,
+            packetized: now,
+            processing: 0,
+            age: 0,
+            claim: None,
+            timestamp: 9000,
+            capture_start_us: None,
+            ltr_marked: false,
+            cap: Some(400 * 1008),
+            blocks: 2,
+        },
+    );
+    let seq_before = wire.sequence;
+    let mut fec_reported = None;
+    let err = streams
+        .unit(
+            &slot,
+            &session,
+            &mut wire,
+            vec![0x5Au8; 300 * 1008],
+            true,
+            now,
+            Duration::ZERO,
+            &mut fec_reported,
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("transport dead"),
+        "expected slot error, got {err:#}"
+    );
+    // Block 0 built <= 255 packets; block 1 was never FEC-encoded so sequence
+    // stayed below the 300-shard total.
+    let built_packets = wire.sequence.wrapping_sub(seq_before);
+    assert!(
+        built_packets > 0 && built_packets <= 255,
+        "only block 0 should have been built, got {built_packets} packets"
+    );
+
+    // 2. Stop signaled while `enqueue` waits on a full `ready` slot aborts block 1.
+    let slot_stop = Arc::new(Slot {
+        state: Mutex::new(empty_state()),
+        recovery_lead_nanos: AtomicU64::new(slot::NO_RECOVERY_LEAD),
+        slabs: SlabPool::default(),
+        changed: Condvar::new(),
+        ready_changed: Condvar::new(),
+        ready_signal: butterpollo_win_graphics::timing::Signal::new().unwrap(),
+        stop: AtomicBool::new(false),
+        stop_signal: butterpollo_win_graphics::timing::Signal::new().unwrap(),
+        stream_id: "enqueue-stop".into(),
+    });
+    let mut wire_stop = packetizer(None);
+    let mut streams_stop = streamed::Streams::new(2);
+    streams_stop.begin(
+        &session,
+        &mut wire_stop,
+        streamed::Start {
+            peer: peer(),
+            claimed: now,
+            polled: now,
+            packetized: now,
+            processing: 0,
+            age: 0,
+            claim: None,
+            timestamp: 9000,
+            capture_start_us: None,
+            ltr_marked: false,
+            cap: Some(400 * 1008),
+            blocks: 2,
+        },
+    );
+    // Pre-fill `ready` so block 0's `enqueue` waits until `slot_stop.stop()` wakes it.
+    slot_stop
+        .enqueue(Prepared {
+            blocks: PreparedBlocks::Blocks(InlineBlocks::new()),
+            counts: InlineBlocks::new(),
+            layout: InlineBlocks::new(),
+            packetizer: wire_stop.clone(),
+            wire_frame: 0,
+            idr: false,
+            after_invalidation: false,
+            frame_cap_bytes: None,
+            cap_target_bytes: None,
+            reencoded: false,
+            fec_limited: false,
+            payload_bytes: 0,
+            peer: peer(),
+            claimed: now,
+            polled: now,
+            last_polled: now,
+            early_blocks: 0,
+            packetized: now,
+            prepared: now,
+            latency: 0,
+            processing: 0,
+            age: 0,
+            claim: None,
+            timestamp: 0,
+            stream: None,
+            whole: true,
+            frame_wire_bytes: None,
+            planned_frame: None,
+        })
+        .unwrap();
+    let seq_stop_before = wire_stop.sequence;
+    let slot_trigger = slot_stop.clone();
+    std::thread::scope(|scope| {
+        let stopper = scope.spawn(move || {
+            std::thread::sleep(Duration::from_millis(15));
+            slot_trigger.stop();
+        });
+        let res = streams_stop.unit(
+            &slot_stop,
+            &session,
+            &mut wire_stop,
+            vec![0x33u8; 300 * 1008],
+            true,
+            now,
+            Duration::ZERO,
+            &mut None,
+        );
+        stopper.join().unwrap();
+        assert!(res.is_ok());
+    });
+    let built_on_stop = wire_stop.sequence.wrapping_sub(seq_stop_before);
+    assert!(
+        built_on_stop > 0 && built_on_stop <= 255,
+        "only block 0 should have been built before stop aborted block 1, got {built_on_stop}"
+    );
+}
+
+#[test]
+fn skip_pending_and_interrupted_streamed_frame_signal_dvr_discontinuity_in_order() {
+    use butterpollo_media_policy::dvr::{
+        Limits, Pushed, Reassembler, Ring, StreamInfo, UnitKind, VideoCodec,
+    };
+    use butterpollo_session::session::dvr_tap::{TapItem, TapUnit};
+
+    let drain_into_dvr = |rx: &std::sync::mpsc::Receiver<TapItem>,
+                          reasm: &mut Reassembler,
+                          ring: &mut Ring,
+                          expected_seq: &mut u64,
+                          pts_us: &mut u64|
+     -> (usize, usize) {
+        let info = StreamInfo {
+            codec: VideoCodec::H264,
+            hdr: None,
+            audio: None,
+        };
+        let mut stored = 0usize;
+        let mut discontinuities = 0usize;
+        for item in rx.try_iter() {
+            if let TapItem::Video {
+                seq,
+                bytes,
+                unit,
+                idr,
+                ..
+            } = item
+            {
+                assert_eq!(seq, *expected_seq, "tap items must stay contiguous");
+                *expected_seq = seq + 1;
+                let kind = match unit {
+                    TapUnit::Whole => UnitKind::Whole,
+                    TapUnit::Slice(index) => UnitKind::Slice { index },
+                    TapUnit::Last(index) => UnitKind::Last { index },
+                };
+                *pts_us += 16_666;
+                let frame = reasm.push(kind, idr, *pts_us, bytes);
+                if reasm.take_discontinuity() {
+                    ring.discontinuity();
+                    discontinuities += 1;
+                }
+                if let Some(frame) = frame
+                    && matches!(ring.push_video(&info, frame), Pushed::Stored)
+                {
+                    stored += 1;
+                }
+            }
+        }
+        (stored, discontinuities)
+    };
+
+    // 1. `skip_pending()` drops an untapped P-frame in `pending` while an earlier P-frame
+    // is still packetizing: the discontinuity arrives AFTER the earlier P-frame and BEFORE
+    // the following in-flight P-frame so Ring rejects the P-frame until the next IDR.
+    let fixture = crate::state::test_support::Fixture::new();
+    let session = fixture.session(
+        fixture.client(0),
+        butterpollo_session::session::Role::Stream,
+    );
+    let dvr_rx = session.dvr.arm().unwrap();
+    let sender = streaming_sender(session.clone(), 2, 2);
+
+    // Valid H.264 Annex-B payloads so Ring stores/validates parameter sets cleanly.
+    let idr_bytes = vec![
+        0, 0, 0, 1, 0x67, 0x64, 0x00, 0x0c, 0xac, 0xd9, 0x43, 0x44, 0, 0, 0, 1, 0x68, 0xeb, 0xe3,
+        0xcb, 0, 0, 0, 1, 0x65, 0x88, 0x84, 0x21,
+    ];
+    let p_frame = |tag: u8| {
+        let mut encoded = unit(butterpollo_win_graphics::encoder::Unit::Whole, 1, tag);
+        encoded
+            .bytes
+            .splice(0..0, [0, 0, 0, 1, 0x41, 0x9a, 0x22, tag]);
+        encoded
+    };
+    let mut idr1 = keyframe(1);
+    idr1.bytes = idr_bytes.clone();
+
+    submit_units(&sender, vec![idr1]);
+    take_prepared(&sender);
+    // Frame 2 (P-frame) stays in `ready` so Frame 3 (P-frame) finishes tapping and blocks on
+    // `enqueue` while Frame 4 (P-frame) sits untapped in `pending`.
+    submit_units(&sender, vec![p_frame(2)]);
+    drop(wait_prepared(&sender));
+    {
+        let state = sender.slot.state.lock().unwrap();
+        let (_state, timeout) = sender
+            .slot
+            .changed
+            .wait_timeout_while(state, WAIT, |s| s.sending)
+            .unwrap();
+        assert!(!timeout.timed_out());
+    }
+    submit_units(&sender, vec![p_frame(3)]);
+    {
+        let state = sender.slot.state.lock().unwrap();
+        let (_state, timeout) = sender
+            .slot
+            .changed
+            .wait_timeout_while(state, WAIT, |s| s.pending.is_some() || !s.sending)
+            .unwrap();
+        assert!(!timeout.timed_out());
+    }
+    submit_units(&sender, vec![p_frame(4)]);
+    // Skip Frame 4 (pending) and Frame 2 (ready), leaving Frame 3 finishing packetization.
+    sender.skip_pending().unwrap();
+    // Drain Frame 3 once it finishes `enqueue`.
+    let p3 = take_whole(&sender);
+    assert_eq!(p3.stream, None);
+    // Submit an in-flight P-frame (Frame 5) that referenced the dropped Frame 4.
+    submit_units(&sender, vec![p_frame(5)]);
+    let p5 = take_whole(&sender);
+    assert_eq!(p5.stream, None);
+
+    let mut reasm = Reassembler::new();
+    let mut ring = Ring::new(Limits {
+        max_us: 60_000_000,
+        max_bytes: 1 << 20,
+    });
+    let mut expected_seq = 0u64;
+    let mut pts_us = 0u64;
+    let (stored_before_idr, disc_count) = drain_into_dvr(
+        &dvr_rx,
+        &mut reasm,
+        &mut ring,
+        &mut expected_seq,
+        &mut pts_us,
+    );
+    assert_eq!(disc_count, 1, "skip_pending must emit one discontinuity");
+    // Only IDR1, P2, and P3 were stored; P5 (after discontinuity) was dropped!
+    assert_eq!(stored_before_idr, 3);
+    let mut idr2 = keyframe(1);
+    idr2.bytes = idr_bytes;
+    submit_units(&sender, vec![idr2]);
+    let _idr2 = take_prepared(&sender);
+    let (stored_after_idr, disc_after_idr) = drain_into_dvr(
+        &dvr_rx,
+        &mut reasm,
+        &mut ring,
+        &mut expected_seq,
+        &mut pts_us,
+    );
+    assert_eq!((stored_after_idr, disc_after_idr), (1, 0));
+
+    // 2. `Streams::interrupted` emits a DVR discontinuity before dropping an open sliced P-frame.
+    // One shard (`< 1` block) keeps block 0 open without enqueueing into `ready`.
+    submit_units(&sender, vec![slice(0, 1, 10)]);
+    // Wait until packetizer starts/opens the streamed frame.
+    {
+        let state = sender.slot.state.lock().unwrap();
+        let (_state, timeout) = sender
+            .slot
+            .changed
+            .wait_timeout_while(state, WAIT, |s| !s.streaming)
+            .unwrap();
+        assert!(!timeout.timed_out());
+    }
+    // Interrupt with another P-frame without sending `Last`.
+    submit_units(&sender, vec![p_frame(11)]);
+    let p11 = take_whole(&sender);
+    assert_eq!(p11.stream, None);
+    let (stored_after_interrupt, disc_interrupt) = drain_into_dvr(
+        &dvr_rx,
+        &mut reasm,
+        &mut ring,
+        &mut expected_seq,
+        &mut pts_us,
+    );
+    assert_eq!(disc_interrupt, 1);
+    assert_eq!(
+        stored_after_interrupt, 0,
+        "P-frame after interrupted streamed frame must await next IDR"
+    );
 }

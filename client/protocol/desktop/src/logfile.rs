@@ -26,7 +26,7 @@
 use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
-#[cfg(not(target_os = "ios"))]
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
 use std::process::Stdio;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
@@ -42,23 +42,34 @@ pub const PREV: &str = "nightjar.prev.log";
 pub fn logs_dir() -> io::Result<PathBuf> {
     let logs = crate::config::config_dir()?.join("logs");
     // The second screen's process (dual screen mode) runs beside the first and keeps its own.
-    Ok(if crate::second_screen::this_process() { logs.join("second-screen") } else { logs })
+    Ok(if crate::second_screen::this_process() {
+        logs.join("second-screen")
+    } else {
+        logs
+    })
 }
 
 /// Show the logs folder in the system's file manager (or iOS share sheet for the latest log/report).
 pub fn open_folder() -> Result<(), String> {
     let dir = logs_dir().map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let report = dir.join(REPORT);
-        let target = if report.is_file() { report } else { dir.join(CURRENT) };
+        let target = if report.is_file() {
+            report
+        } else {
+            dir.join(CURRENT)
+        };
         if crate::ios_bridge::share_file(std::ptr::null_mut(), &target) {
             return Ok(());
         }
-        return Err(format!("Could not present iOS share sheet for {}", target.display()));
+        return Err(format!(
+            "Could not present iOS share sheet for {}",
+            target.display()
+        ));
     }
-    #[cfg(not(target_os = "ios"))]
+    #[cfg(not(any(target_os = "ios", target_os = "tvos")))]
     {
         let opener = match std::env::consts::OS {
             "windows" => "explorer",
@@ -90,10 +101,12 @@ pub fn write_report(dir: &Path, header: &str) -> io::Result<PathBuf> {
     for (title, name) in [("This run's log", CURRENT), ("The run before's log", PREV)] {
         match std::fs::read(dir.join(name)) {
             Ok(bytes) => {
-                text.push_str(&format!("
+                text.push_str(&format!(
+                    "
 
 {title} ({name}):
-"));
+"
+                ));
                 text.push_str(&String::from_utf8_lossy(&bytes));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -102,13 +115,18 @@ pub fn write_report(dir: &Path, header: &str) -> io::Result<PathBuf> {
     }
     let dumps = crash_dumps(dir);
     if !dumps.is_empty() {
-        text.push_str("
+        text.push_str(
+            "
 
 Crash dumps in the logs folder, listed and not included:
-");
+",
+        );
         for (name, bytes) in dumps {
-            text.push_str(&format!("{name}: {} KiB
-", bytes.div_ceil(1024)));
+            text.push_str(&format!(
+                "{name}: {} KiB
+",
+                bytes.div_ceil(1024)
+            ));
         }
     }
     let path = dir.join(REPORT);
@@ -164,12 +182,24 @@ pub struct Rotation {
 pub fn rotate(dir: &Path) -> io::Result<Rotation> {
     std::fs::create_dir_all(dir)?;
     match move_current(dir) {
-        Ok(()) => Ok(Rotation { file: File::create(dir.join(CURRENT))?, warning: None }),
+        Ok(()) => Ok(Rotation {
+            file: File::create(dir.join(CURRENT))?,
+            warning: None,
+        }),
         Err(e) => {
-            let warning = format!("could not move {CURRENT} to {PREV} ({e}), the earlier log is overwritten");
+            let warning =
+                format!("could not move {CURRENT} to {PREV} ({e}), the earlier log is overwritten");
             let current = dir.join(CURRENT);
-            let file = File::create(&current).or_else(|_| std::fs::OpenOptions::new().append(true).create(true).open(&current))?;
-            Ok(Rotation { file, warning: Some(warning) })
+            let file = File::create(&current).or_else(|_| {
+                std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(&current)
+            })?;
+            Ok(Rotation {
+                file,
+                warning: Some(warning),
+            })
         }
     }
 }
@@ -207,7 +237,10 @@ pub struct Stamper {
 
 impl Default for Stamper {
     fn default() -> Self {
-        Self { at_line_start: true, pending_cr: false }
+        Self {
+            at_line_start: true,
+            pending_cr: false,
+        }
     }
 }
 
@@ -350,10 +383,22 @@ pub fn add_secrets(record: &crate::config::HostRecord) {
         nightjar_core::report::redact::add_secret(secret);
     }
     // The PC's internet addresses from its internet play reply stay out of logs too.
-    if let Some(reply) = record.internet_play.as_deref().and_then(|text| nightjar_core::http::InternetPlay::parse(text).ok()) {
-        let addresses = reply.ipv6.iter().map(ToString::to_string)
+    if let Some(reply) = record
+        .internet_play
+        .as_deref()
+        .and_then(|text| nightjar_core::http::InternetPlay::parse(text).ok())
+    {
+        let addresses = reply
+            .ipv6
+            .iter()
+            .map(ToString::to_string)
             .chain(reply.external_ipv4.map(|ip| ip.to_string()))
-            .chain(reply.endpoints.iter().map(|endpoint| endpoint.ip().to_string()));
+            .chain(
+                reply
+                    .endpoints
+                    .iter()
+                    .map(|endpoint| endpoint.ip().to_string()),
+            );
         for address in addresses {
             nightjar_core::report::redact::add_secret(&address);
         }
@@ -366,7 +411,9 @@ fn redact_line(line: &[u8], out: &mut Vec<u8>) {
         _ => (line, &b""[..]),
     };
     if !text.is_empty() {
-        out.extend_from_slice(nightjar_core::report::redact::scrub(&String::from_utf8_lossy(text)).as_bytes());
+        out.extend_from_slice(
+            nightjar_core::report::redact::scrub(&String::from_utf8_lossy(text)).as_bytes(),
+        );
     }
     out.extend_from_slice(end);
 }
@@ -443,11 +490,21 @@ impl LogFile {
     pub fn open_with(dir: &Path, cap: u64, continuing: bool) -> io::Result<Self> {
         let rotation = if continuing {
             std::fs::create_dir_all(dir)?;
-            Rotation { file: std::fs::OpenOptions::new().append(true).create(true).open(dir.join(CURRENT))?, warning: None }
+            Rotation {
+                file: std::fs::OpenOptions::new()
+                    .append(true)
+                    .create(true)
+                    .open(dir.join(CURRENT))?,
+                warning: None,
+            }
         } else {
             rotate(dir)?
         };
-        let written = if continuing { rotation.file.metadata().map_or(0, |meta| meta.len()) } else { 0 };
+        let written = if continuing {
+            rotation.file.metadata().map_or(0, |meta| meta.len())
+        } else {
+            0
+        };
         Ok(Self {
             dir: dir.to_path_buf(),
             cap,
@@ -510,7 +567,9 @@ impl LogFile {
                 Err(e) => {
                     // Keep appending to the file that is open, and try again after another cap.
                     self.limit = self.written + self.cap;
-                    self.warnings.push(format!("could not rotate {CURRENT} ({e}), it keeps growing"));
+                    self.warnings.push(format!(
+                        "could not rotate {CURRENT} ({e}), it keeps growing"
+                    ));
                 }
             }
         }
@@ -553,7 +612,10 @@ pub struct Backlog {
 
 impl Backlog {
     pub fn new(limit: usize) -> Self {
-        Self { queued: AtomicUsize::new(0), limit }
+        Self {
+            queued: AtomicUsize::new(0),
+            limit,
+        }
     }
 
     /// The writer took a chunk of `bytes`.
@@ -577,7 +639,12 @@ pub struct Chunk {
 /// back and sent together with the next read, and only when `backlog` is used up (a stalled disk)
 /// are they dropped and counted, so the pipe keeps draining and `eprintln!` on the stream threads
 /// never blocks on the disk. The next chunk that fits carries the count.
-pub fn pump_reader(mut read: impl FnMut(&mut [u8]) -> usize, mut forward: impl FnMut(&[u8]), files: SyncSender<Chunk>, backlog: &Backlog) {
+pub fn pump_reader(
+    mut read: impl FnMut(&mut [u8]) -> usize,
+    mut forward: impl FnMut(&[u8]),
+    files: SyncSender<Chunk>,
+    backlog: &Backlog,
+) {
     let mut buffer = [0u8; 16 * 1024];
     let mut pending: Vec<u8> = Vec::new();
     let mut pending_at = SystemTime::now();
@@ -605,7 +672,11 @@ pub fn pump_reader(mut read: impl FnMut(&mut [u8]) -> usize, mut forward: impl F
         }
         let size = pending.len();
         backlog.queued.fetch_add(size, Ordering::SeqCst);
-        match files.try_send(Chunk { at: pending_at, bytes: std::mem::take(&mut pending), lost }) {
+        match files.try_send(Chunk {
+            at: pending_at,
+            bytes: std::mem::take(&mut pending),
+            lost,
+        }) {
             Ok(()) => lost = 0,
             Err(TrySendError::Full(chunk)) => {
                 backlog.queued.fetch_sub(size, Ordering::SeqCst);
@@ -616,7 +687,11 @@ pub fn pump_reader(mut read: impl FnMut(&mut [u8]) -> usize, mut forward: impl F
     }
     // The pipe is closed and the writer is draining: this is the one place that may wait for it.
     if !writer_gone && (!pending.is_empty() || lost > 0) {
-        let _ = files.send(Chunk { at: pending_at, bytes: pending, lost });
+        let _ = files.send(Chunk {
+            at: pending_at,
+            bytes: pending,
+            lost,
+        });
     }
 }
 
@@ -642,7 +717,10 @@ fn write_chunk_noting(log: &mut LogFile, owed: &mut usize, chunk: &Chunk) -> io:
 }
 
 fn note_dropped(log: &mut LogFile, owed: &mut usize, at: SystemTime) -> io::Result<()> {
-    log.note(&format!("{owed} bytes of log output were dropped, the disk was too slow"), at)?;
+    log.note(
+        &format!("{owed} bytes of log output were dropped, the disk was too slow"),
+        at,
+    )?;
     *owed = 0;
     Ok(())
 }
@@ -650,7 +728,12 @@ fn note_dropped(log: &mut LogFile, owed: &mut usize, at: SystemTime) -> io::Resu
 /// The file writer thread's loop, until the reader hangs up. It takes everything that is queued
 /// before it flushes. A file error is reported once through `warn` and stops the file side;
 /// chunks keep being taken so the backlog does not fill for that reason.
-pub fn pump_writer(chunks: Receiver<Chunk>, backlog: &Backlog, mut log: LogFile, mut warn: impl FnMut(&str)) {
+pub fn pump_writer(
+    chunks: Receiver<Chunk>,
+    backlog: &Backlog,
+    mut log: LogFile,
+    mut warn: impl FnMut(&str),
+) {
     for text in log.take_warnings() {
         warn(&text);
     }
@@ -673,11 +756,10 @@ pub fn pump_writer(chunks: Receiver<Chunk>, backlog: &Backlog, mut log: LogFile,
             }
             next = chunks.try_recv().ok();
         }
-        if healthy
-            && let Err(e) = log.flush() {
-                healthy = false;
-                warn(&format!("log file stopped: {e}"));
-            }
+        if healthy && let Err(e) = log.flush() {
+            healthy = false;
+            warn(&format!("log file stopped: {e}"));
+        }
     }
     if healthy && owed > 0 {
         let _ = note_dropped(&mut log, &mut owed, last);

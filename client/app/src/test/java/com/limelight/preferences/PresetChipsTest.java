@@ -47,6 +47,7 @@ public class PresetChipsTest {
     }
 
     private static View presetRow(StreamSettings screen) {
+        screen.showSection(null);
         SettingsStructureTest.settle(screen);
         View root = screen.findViewById(android.R.id.content);
         root.measure(View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY),
@@ -116,7 +117,10 @@ public class PresetChipsTest {
             assertNotNull(confirmation);
             assertEquals(screen.getString(R.string.preset_replace_settings),
                     ((TextView) confirmation.findViewById(android.R.id.message)).getText().toString());
-            assertEquals(screen.getResources().getStringArray(R.array.stream_preset_names)[3],
+            String[] allNames = screen.getResources().getStringArray(R.array.stream_preset_names);
+            String[] names = com.limelight.binding.video.DisplayFrameRatePolicy.vrrOffered(screen)
+                    ? allNames : new String[] {allNames[0], allNames[2], allNames[3], allNames[4]};
+            assertEquals(names[3],
                     ((TextView) confirmation.findViewById(androidx.appcompat.R.id.alertTitle)).getText().toString());
             confirmation.getButton(AlertDialog.BUTTON_NEGATIVE).performClick();
         }

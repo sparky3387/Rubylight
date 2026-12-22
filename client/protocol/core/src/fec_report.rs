@@ -119,8 +119,7 @@ impl FecReport {
     }
 }
 
-/// Frames skipped between two finished blocks that still count as lost: a longer jump is a
-/// stall or a renumbering, which the next estimate shouldn't take as shard loss.
+/// Longest gap across which to infer missing blocks of the two observed frames.
 pub const MAX_SKIPPED_FRAMES: u32 = 30;
 
 /// One FEC block the video queue finished, completed or given up, with the queue's counters.
@@ -141,7 +140,8 @@ pub struct FecBlock {
 }
 
 /// Blocks between two finished ones that no packet announced: the rest of `last`'s frame and
-/// the blocks before `next` (whole frames counted as one block each, their layout unknown).
+/// the blocks before `next` in its frame. A host may supersede a queued frame before
+/// sending a single packet. A gap in frame numbers alone says nothing about shard loss.
 /// After a given-up block the queue drops the rest of its frame itself, so those don't count;
 /// a step back or more than [`MAX_SKIPPED_FRAMES`] counts nothing.
 fn blocks_never_seen(last: &FecBlock, next: &FecBlock) -> (u32, u32) {
@@ -161,7 +161,7 @@ fn blocks_never_seen(last: &FecBlock, next: &FecBlock) -> (u32, u32) {
         last.block_count
             .saturating_sub(last.block_index.saturating_add(1))
     };
-    (u32::from(rest), frames - 1 + u32::from(next.block_index))
+    (u32::from(rest), u32::from(next.block_index))
 }
 
 /// A client's video FEC outcomes since its last [`FecReport`], on a millisecond clock.
@@ -180,7 +180,7 @@ impl FecTally {
     ///
     /// Only shards whose arrival could be seen count: a completed block up to its last arrival
     /// (parity still in flight is neither lost nor sent), a given-up block whole. Blocks
-    /// missing between this one and the last, which no packet announced, count whole and lost.
+    /// missing from an observed frame's announced layout count whole and lost.
     pub fn block(&mut self, block: FecBlock, now_ms: u64) {
         self.since_ms.get_or_insert(now_ms);
         let total = block.data_shards.saturating_add(block.parity_shards);

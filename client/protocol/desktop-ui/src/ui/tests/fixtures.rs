@@ -1,4 +1,4 @@
-//! Page, store, demo, neural, link, backdrop, and game-facts fixtures for launcher UI tests.
+//! Page, store, demo, link, backdrop, and game-facts fixtures for launcher UI tests.
 
 use super::*;
 
@@ -14,14 +14,26 @@ pub(super) fn home_with_games(count: u32) -> Frames {
             store: None,
             installed: Some(true),
             running: false,
-            artwork: Artwork { cover: None, hero: None, version: String::new() },
+            artwork: Artwork {
+                cover: None,
+                hero: None,
+                version: String::new(),
+            },
             last_played: None,
             playtime_minutes: None,
             collections: Vec::new(),
         })
         .collect();
-    let mut f = Frames::with(record("Desk", true, true), Reach::Online, Some(answer(true, 0)), Vec::new());
-    f.hosts.list[0].native.library = Some(Arc::new(Library { revision: "r1".into(), games }));
+    let mut f = Frames::with(
+        record("Desk", true, true),
+        Reach::Online,
+        Some(answer(true, 0)),
+        Vec::new(),
+    );
+    f.hosts.list[0].native.library = Some(Arc::new(Library {
+        revision: "r1".into(),
+        games,
+    }));
     f.l.go(Screen::Home);
     f.settle();
     f
@@ -31,64 +43,31 @@ pub(super) fn home_with_games(count: u32) -> Frames {
 pub(super) fn game_page_with_profiles(names: &[&str]) -> Frames {
     let mut f = home_with_games(1);
     let pc = f.hosts.list[0].id;
-    f.hosts.list[0].apps = Apps::Loaded(Arc::new(vec![nightjar_policy::http::App { name: "Game 00".into(), uuid: "install-0".into(), ..game(1000) }]));
-    f.l.profiles.entries = names.iter().zip(1u64..).map(|(name, id)| crate::config::Profile::new(id, *name, Default::default())).collect();
-    f.l.go(Screen::Game { host: pc, app: 1000 });
+    f.hosts.list[0].apps = Apps::Loaded(Arc::new(vec![nightjar_policy::http::App {
+        name: "Game 00".into(),
+        uuid: "install-0".into(),
+        ..game(1000)
+    }]));
+    f.l.profiles.entries = names
+        .iter()
+        .zip(1u64..)
+        .map(|(name, id)| crate::config::Profile::new(id, *name, Default::default()))
+        .collect();
+    f.l.go(Screen::Game {
+        host: pc,
+        app: 1000,
+    });
     f.settle();
     f
 }
 
 /// The last `text` drawn below the chrome: a popup's rows come after the page's.
 pub(super) fn last_text_at(f: &Frames, text: &str) -> egui::Pos2 {
-    f.placed.iter().rfind(|(t, r, _)| t == text && r.top() > chrome::PAGE_TOP).map(|p| p.1.center()).unwrap_or_else(|| panic!("{text} in {:?}", f.drawn))
-}
-
-/// A PC whose game's frame generation answers `state` to every read and write.
-pub(super) struct FixedNeural(pub(super) std::sync::Mutex<nightjar_policy::http::Neural>);
-
-impl crate::neural_page::NeuralSource for FixedNeural {
-    fn neural(&self, _: &str) -> Result<nightjar_policy::http::Neural, nightjar_policy::http::Error> {
-        Ok(self.0.lock().unwrap().clone())
-    }
-    fn write(&self, _: &nightjar_policy::http::NeuralWrite) -> Result<nightjar_policy::http::Neural, nightjar_policy::http::Error> {
-        Ok(self.0.lock().unwrap().clone())
-    }
-    fn cancel(&self) {}
-}
-
-/// The game's page on a PC that lists frame generation, its panel open with `on` and `reason`.
-pub(super) fn game_page_with_neural(on: bool, state: rubylight_native_api::radeon::ControlState, reason: Option<&str>) -> Frames {
-    let mut f = home_with_games(1);
-    let pc = f.hosts.list[0].id;
-    f.hosts.list[0].apps = Apps::Loaded(Arc::new(vec![nightjar_policy::http::App { name: "Game 00".into(), uuid: "install-0".into(), ..game(1000) }]));
-    f.hosts.list[0].info = Some(answer(true, 0));
-    let info = f.hosts.list[0].info.as_mut().unwrap();
-    let evidence = info.capabilities.evidence().unwrap().clone();
-    info.capabilities = nightjar_policy::http::HostCapabilities::from_evidence(nightjar_policy::http::Evidence { paired: true, view_permission: true, native_api_version: 1, native_capabilities: true, neural_offered: true, ..evidence });
-    let neural = nightjar_policy::http::Neural {
-        app: "install-0".into(),
-        accepted: true,
-        gpu: Some("AMD Radeon 780M Graphics".into()),
-        gpu_note: None,
-        switches: vec![nightjar_policy::http::NeuralSwitch { id: nightjar_policy::http::FRAME_GENERATION.into(), state, on, reason: reason.map(str::to_owned), why: None }],
-        replaces_earlier_upscaling: false,
-        job: None,
-        mode: None,
-        release: None,
-    };
-    f.l.go(Screen::Game { host: pc, app: 1000 });
-    f.l.neural.open(pc, 1000, "install-0".into(), std::sync::Arc::new(FixedNeural(std::sync::Mutex::new(neural))), std::sync::Arc::new(|| {}));
-    for _ in 0..400 {
-        f.l.neural.poll(Some((pc, 1000)));
-        if f.l.neural.state_for(pc, 1000).is_some_and(|open| open.state.is_some()) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
-    }
-    f.size = vec2(1280.0, 1000.0);
-    f.settle();
-    f.settle();
-    f
+    f.placed
+        .iter()
+        .rfind(|(t, r, _)| t == text && r.top() > chrome::PAGE_TOP)
+        .map(|p| p.1.center())
+        .unwrap_or_else(|| panic!("{text} in {:?}", f.drawn))
 }
 
 /// Where the round Back shows, on a page that has one.
@@ -120,7 +99,12 @@ pub(super) fn galley_inks(shape: &egui::Shape, text: &str, out: &mut Vec<Color32
 }
 
 /// Home on its own, gathered as the page does.
-pub(super) fn draw_home(l: &mut Launcher, ui: &mut Ui, view: &View<'_>, commands: &mut Vec<Command>) {
+pub(super) fn draw_home(
+    l: &mut Launcher,
+    ui: &mut Ui,
+    view: &View<'_>,
+    commands: &mut Vec<Command>,
+) {
     let sources: Vec<Source> = view.hosts.list.iter().map(Source::of).collect();
     let data = home::HomeData::gather(l, &sources);
     l.home(ui, view, &sources, data, commands);
@@ -132,7 +116,9 @@ pub(super) fn meshes_holding(shapes: &[egui::epaint::ClippedShape], color: Color
     fn walk(shape: &egui::Shape, color: Color32, out: &mut Vec<Rect>) {
         match shape {
             egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| walk(s, color, out)),
-            egui::Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == color) => out.push(mesh.calc_bounds()),
+            egui::Shape::Mesh(mesh) if mesh.vertices.iter().any(|v| v.color == color) => {
+                out.push(mesh.calc_bounds())
+            }
             _ => {}
         }
     }
@@ -173,13 +159,26 @@ pub(super) fn hover_card(f: &mut Frames, card: Rect) {
 /// The card of the only PC, by its own id.
 pub(super) fn pc_card_rect(f: &Frames) -> Rect {
     let id = f.hosts.list[0].id;
-    f.ctx.read_response(Id::unique(("pc-card", id))).expect("the card").rect
+    f.ctx
+        .read_response(Id::unique(("pc-card", id)))
+        .expect("the card")
+        .rect
 }
 
 /// A PC's page with `count` apps, some running.
 pub(super) fn app_grid(count: i32, running: i32) -> Frames {
-    let games: Vec<_> = (1..=count).map(|id| nightjar_policy::http::App { name: format!("App {id}"), ..game(id) }).collect();
-    let mut f = Frames::with(record("Den", true, true), Reach::Online, Some(answer(true, running)), games);
+    let games: Vec<_> = (1..=count)
+        .map(|id| nightjar_policy::http::App {
+            name: format!("App {id}"),
+            ..game(id)
+        })
+        .collect();
+    let mut f = Frames::with(
+        record("Den", true, true),
+        Reach::Online,
+        Some(answer(true, running)),
+        games,
+    );
     let id = f.hosts.list[0].id;
     f.size = vec2(1280.0, 800.0);
     f.l.go(Screen::Apps(id));
@@ -198,8 +197,15 @@ pub(super) fn three_pcs() -> (Frames, [u64; 3]) {
     crate::theme::apply(&ctx);
     let mut l = launcher(false, false);
     l.go(Screen::Hosts);
-    let mut hosts = Hosts::without_discovery(vec![record("Den", true, true), attic, cellar], Arc::new(|| {}));
-    for (host, reach) in hosts.list.iter_mut().zip([Reach::Online, Reach::Online, Reach::Offline]) {
+    let mut hosts = Hosts::without_discovery(
+        vec![record("Den", true, true), attic, cellar],
+        Arc::new(|| {}),
+    );
+    for (host, reach) in hosts
+        .list
+        .iter_mut()
+        .zip([Reach::Online, Reach::Online, Reach::Offline])
+    {
         host.reach = reach;
     }
     hosts.list[0].apps = Apps::Loaded(Arc::new(vec![game(1)]));
@@ -212,7 +218,12 @@ pub(super) fn three_pcs() -> (Frames, [u64; 3]) {
 
 /// Where the bar's capsule is, by the name in it.
 pub(super) fn capsule_at(f: &Frames, name: &str) -> Pos2 {
-    f.placed.iter().find(|(t, r, _)| t == name && r.top() < 68.0).expect("the capsule names its PC").1.center()
+    f.placed
+        .iter()
+        .find(|(t, r, _)| t == name && r.top() < 68.0)
+        .expect("the capsule names its PC")
+        .1
+        .center()
 }
 
 pub(super) fn focus_capsule(f: &mut Frames) {
@@ -222,17 +233,35 @@ pub(super) fn focus_capsule(f: &mut Frames) {
 
 /// The name in the row that has the focus, if a row of the sheet has it.
 pub(super) fn focused_row(f: &Frames) -> Option<String> {
-    let rect = f.ctx.memory(|m| m.focused()).and_then(|id| f.ctx.read_response(id))?.rect;
-    f.placed.iter().find(|(t, r, _)| rect.height() == 60.0 && rect.contains_rect(*r) && ["Den", "Attic", "Cellar"].contains(&t.as_str())).map(|(t, ..)| t.clone())
+    let rect = f
+        .ctx
+        .memory(|m| m.focused())
+        .and_then(|id| f.ctx.read_response(id))?
+        .rect;
+    f.placed
+        .iter()
+        .find(|(t, r, _)| {
+            rect.height() == 60.0
+                && rect.contains_rect(*r)
+                && ["Den", "Attic", "Cellar"].contains(&t.as_str())
+        })
+        .map(|(t, ..)| t.clone())
 }
 
 /// The demo library's cover art (the same covers the Android demo and README use).
 pub(super) fn demo_art(ctx: &egui::Context, n: usize) -> Art {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../app/src/debug/assets/demo/art/{}.jpg", n + 1));
-    let image = image::load_from_memory(&std::fs::read(&path).expect("the demo cover")).expect("a JPEG").to_rgba8();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!("../../app/src/debug/assets/demo/art/{}.jpg", n + 1));
+    let image = image::load_from_memory(&std::fs::read(&path).expect("the demo cover"))
+        .expect("a JPEG")
+        .to_rgba8();
     let size = [image.width() as usize, image.height() as usize];
     let color_image = egui::ColorImage::from_rgba_unmultiplied(size, &image);
-    let tex = ctx.load_texture(format!("demo-art-{n}"), color_image.clone(), egui::TextureOptions::LINEAR);
+    let tex = ctx.load_texture(
+        format!("demo-art-{n}"),
+        color_image.clone(),
+        egui::TextureOptions::LINEAR,
+    );
     crate::ambient::register_cover(ctx, Some(tex.id()), None, &color_image);
     Art::Ready(tex)
 }
@@ -240,10 +269,25 @@ pub(super) fn demo_art(ctx: &egui::Context, n: usize) -> Art {
 /// The showcase library. Store keys as a host sends them (console.rs names them). Ten Steam games
 /// overflow a row at both sizes, so Steam's ends in its All tile; one Epic game is not installed.
 pub(super) const POLISH_GAMES: [(&str, &str); 19] = [
-    ("Desktop", ""), ("Racing Game", "steam"), ("Open World", "steam"), ("Space Sim", "microsoft"), ("Puzzle Night", "gog"),
-    ("Retro Arcade", "steam"), ("Strategy", "battlenet"), ("Music Studio", "steam"), ("Ocean Explorer", "steam"), ("Skybound", "steam"),
-    ("Ashfall", "microsoft"), ("Brightwater", "steam"), ("Cinder Road", "steam"), ("Deep Field", "steam"), ("Ember Keep", "steam"),
-    ("Frostline", "epic"), ("Glass Harbor", "battlenet"), ("Hollow Peak", "epic"), ("Iron Tide", ""),
+    ("Desktop", ""),
+    ("Racing Game", "steam"),
+    ("Open World", "steam"),
+    ("Space Sim", "microsoft"),
+    ("Puzzle Night", "gog"),
+    ("Retro Arcade", "steam"),
+    ("Strategy", "battlenet"),
+    ("Music Studio", "steam"),
+    ("Ocean Explorer", "steam"),
+    ("Skybound", "steam"),
+    ("Ashfall", "microsoft"),
+    ("Brightwater", "steam"),
+    ("Cinder Road", "steam"),
+    ("Deep Field", "steam"),
+    ("Ember Keep", "steam"),
+    ("Frostline", "epic"),
+    ("Glass Harbor", "battlenet"),
+    ("Hollow Peak", "epic"),
+    ("Iron Tide", ""),
 ];
 
 /// Presses Down until focus lands on the widget drawn with `text` (a menu's value or item, a
@@ -251,8 +295,16 @@ pub(super) const POLISH_GAMES: [(&str, &str); 19] = [
 pub(super) fn focus_down_to(f: &mut Frames, text: &str) -> bool {
     for _ in 0..16 {
         f.press(Key::ArrowDown);
-        let focused = f.ctx.memory(|m| m.focused()).and_then(|id| f.ctx.read_response(id)).map(|r| r.rect);
-        let at = f.placed.iter().find(|(t, ..)| t == text).map(|p| p.1.center());
+        let focused = f
+            .ctx
+            .memory(|m| m.focused())
+            .and_then(|id| f.ctx.read_response(id))
+            .map(|r| r.rect);
+        let at = f
+            .placed
+            .iter()
+            .find(|(t, ..)| t == text)
+            .map(|p| p.1.center());
         if focused.zip(at).is_some_and(|(r, at)| r.contains(at)) {
             return true;
         }
@@ -270,10 +322,20 @@ pub(super) fn pick_inherited_frame_rate(by_reader: bool) {
     f.l.go(Screen::Apps(id));
     f.l.open_app_settings(id, &f.hosts.list[0], game(7));
     f.settle();
-    assert!(focus_down_to(&mut f, "120 fps"), "Down reaches the inherited Frame rate menu");
+    assert!(
+        focus_down_to(&mut f, "120 fps"),
+        "Down reaches the inherited Frame rate menu"
+    );
     f.press(Key::Enter);
-    assert!(focus_down_to(&mut f, "60 fps"), "Down walks into the open menu: {:?}", f.drawn);
-    assert!(f.l.edit_overrides.is_empty(), "walking the menu chooses nothing");
+    assert!(
+        focus_down_to(&mut f, "60 fps"),
+        "Down walks into the open menu: {:?}",
+        f.drawn
+    );
+    assert!(
+        f.l.edit_overrides.is_empty(),
+        "walking the menu chooses nothing"
+    );
     if by_reader {
         let item = f.ctx.memory(|m| m.focused()).unwrap();
         let click = egui::accesskit::ActionRequest {
@@ -287,11 +349,27 @@ pub(super) fn pick_inherited_frame_rate(by_reader: bool) {
     } else {
         f.press(Key::Enter);
     }
-    assert!(f.l.edit_overrides.has(&["fps"]), "the chosen item overrides the row");
+    assert!(
+        f.l.edit_overrides.has(&["fps"]),
+        "the chosen item overrides the row"
+    );
     assert_eq!(f.l.edit_overrides.apply(&f.l.inherited_settings).fps, 60);
-    assert!(!shows(&f, "240 fps"), "choosing closes the menu: {:?}", f.drawn);
+    assert!(
+        !shows(&f, "240 fps"),
+        "choosing closes the menu: {:?}",
+        f.drawn
+    );
+    assert!(
+        focus_shows(&f, "60 fps"),
+        "choosing returns to the edited row"
+    );
     let commands = f.press(Key::Escape);
-    assert!(commands.iter().any(|c| matches!(c, Command::SaveAppSettings(_))), "B leaves and saves");
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, Command::SaveAppSettings(_))),
+        "B leaves and saves"
+    );
 }
 
 /// A paired PC whose library holds `games` (title, store key, installed), on Home.
@@ -304,18 +382,37 @@ pub(super) fn home_with_stores(games: &[(&str, &str, bool)]) -> Frames {
             install_id: format!("install-{n}"),
             app_id: 1000 + n as u32,
             title: (*title).into(),
-            game_id: Some(format!("{}:{n}", if key.is_empty() { "custom" } else { key })),
-            store: (!key.is_empty()).then(|| Store { source: (*key).into(), id: n.to_string(), name: String::new() }),
+            game_id: Some(format!(
+                "{}:{n}",
+                if key.is_empty() { "custom" } else { key }
+            )),
+            store: (!key.is_empty()).then(|| Store {
+                source: (*key).into(),
+                id: n.to_string(),
+                name: String::new(),
+            }),
             installed: Some(*installed),
             running: false,
-            artwork: Artwork { cover: None, hero: None, version: String::new() },
+            artwork: Artwork {
+                cover: None,
+                hero: None,
+                version: String::new(),
+            },
             last_played: None,
             playtime_minutes: None,
             collections: Vec::new(),
         })
         .collect();
-    let mut f = Frames::with(record("Desk", true, true), Reach::Online, Some(answer(true, 0)), Vec::new());
-    f.hosts.list[0].native.library = Some(Arc::new(Library { revision: "r1".into(), games }));
+    let mut f = Frames::with(
+        record("Desk", true, true),
+        Reach::Online,
+        Some(answer(true, 0)),
+        Vec::new(),
+    );
+    f.hosts.list[0].native.library = Some(Arc::new(Library {
+        revision: "r1".into(),
+        games,
+    }));
     f.l.go(Screen::Home);
     f.settle();
     f
@@ -323,7 +420,9 @@ pub(super) fn home_with_stores(games: &[(&str, &str, bool)]) -> Frames {
 
 /// Twelve Steam games, two from Epic, Battle.net and Xbox each, one not installed, and an app of no store.
 pub(super) fn store_mix() -> Frames {
-    let mut games: Vec<(String, &str, bool)> = (0..12).map(|n| (format!("Steam {n:02}"), "steam", true)).collect();
+    let mut games: Vec<(String, &str, bool)> = (0..12)
+        .map(|n| (format!("Steam {n:02}"), "steam", true))
+        .collect();
     games.extend([
         ("Fortnite".to_owned(), "epic", true),
         ("Alan Wake 2".to_owned(), "epic", false),
@@ -333,12 +432,23 @@ pub(super) fn store_mix() -> Frames {
         ("Forza Horizon 5".to_owned(), "microsoft", true),
         ("Desktop".to_owned(), "", true),
     ]);
-    let borrowed: Vec<(&str, &str, bool)> = games.iter().map(|(t, k, i)| (t.as_str(), *k, *i)).collect();
+    let borrowed: Vec<(&str, &str, bool)> =
+        games.iter().map(|(t, k, i)| (t.as_str(), *k, *i)).collect();
     home_with_stores(&borrowed)
 }
 
 pub(super) fn in_collections(f: &mut Frames, games: &[(&str, &[&str])]) {
-    f.hosts.list[0].native.collections = Arc::new(games.iter().map(|(id, names)| ((*id).to_owned(), names.iter().map(|n| (*n).to_owned()).collect())).collect());
+    f.hosts.list[0].native.collections = Arc::new(
+        games
+            .iter()
+            .map(|(id, names)| {
+                (
+                    (*id).to_owned(),
+                    names.iter().map(|n| (*n).to_owned()).collect(),
+                )
+            })
+            .collect(),
+    );
     f.settle();
 }
 
@@ -385,12 +495,24 @@ pub(super) fn wheel(f: &mut Frames, at: Pos2, points: f32) {
 
 /// Where a destination of the top bar is drawn.
 pub(super) fn destination_at(f: &Frames, name: &str) -> Rect {
-    f.placed.iter().filter(|(t, ..)| t == name).map(|p| p.1).min_by(|a, b| a.top().total_cmp(&b.top())).expect(name)
+    if let Some(response) = f.ctx.read_response(Id::unique(("nav", name))) {
+        return response.rect;
+    }
+    f.placed
+        .iter()
+        .filter(|(t, ..)| t == name)
+        .map(|p| p.1)
+        .min_by(|a, b| a.top().total_cmp(&b.top()))
+        .expect(name)
 }
 
 /// Drops egui's focus, as a click on blank space or Escape does.
 pub(super) fn drop_focus(f: &mut Frames) {
-    f.ctx.memory_mut(|m| if let Some(id) = m.focused() { m.surrender_focus(id) });
+    f.ctx.memory_mut(|m| {
+        if let Some(id) = m.focused() {
+            m.surrender_focus(id)
+        }
+    });
     f.settle();
     assert_eq!(f.ctx.memory(|m| m.focused()), None);
 }
@@ -410,8 +532,16 @@ pub(super) fn latency_benchmark_frames(high: bool) -> Frames {
     let mut l = launcher(false, false);
     l.settings.high_contrast = high;
     l.go(Screen::LatencyBenchmark);
-    l.latency_bench.device = Some(crate::latency_bench::Device { panel_hz: Some(143.998), audio: Some((48_000, 480)), gpu: None });
-    let mut f = Frames::over(ctx, l, Hosts::without_discovery(Vec::new(), Arc::new(|| {})));
+    l.latency_bench.device = Some(crate::latency_bench::Device {
+        panel_hz: Some(143.998),
+        audio: Some((48_000, 480)),
+        gpu: None,
+    });
+    let mut f = Frames::over(
+        ctx,
+        l,
+        Hosts::without_discovery(Vec::new(), Arc::new(|| {})),
+    );
     f.size = vec2(1280.0, 800.0);
     f
 }
@@ -463,47 +593,39 @@ pub(super) fn redeems(commands: &[Command]) -> bool {
 
 /// What a screen reader is told is on screen, with where.
 pub(super) fn read_out(f: &Frames) -> Vec<(String, egui::accesskit::Rect)> {
-    f.access.as_ref().unwrap().nodes.iter().filter_map(|(_, n)| Some((n.label().or(n.value())?.to_owned(), n.bounds()?))).collect()
+    f.access
+        .as_ref()
+        .unwrap()
+        .nodes
+        .iter()
+        .filter_map(|(_, n)| Some((n.label().or(n.value())?.to_owned(), n.bounds()?)))
+        .collect()
 }
 
 /// The screen's share of the live chain's first region in the last frame.
 pub(super) fn blurred_share(f: &Frames) -> f32 {
     let boundary = f.shapes.iter().find_map(|c| match &c.shape {
-        egui::Shape::Callback(call) => (call.callback.as_ref() as &dyn std::any::Any).downcast_ref::<crate::live_glass::Boundary>(),
+        egui::Shape::Callback(call) => (call.callback.as_ref() as &dyn std::any::Any)
+            .downcast_ref::<crate::live_glass::Boundary>(),
         _ => None,
     });
     let regions = &boundary.expect("the live tier paints a boundary").regions;
     regions[0].area() / (f.size.x * f.size.y)
 }
 
-/// Steps frames until the backdrop's fade ends, checking each against the one before: the fade only
-/// runs forward, a frame's step at a time, and it ends.
-pub(super) fn follow_the_fade(f: &mut Frames, what: &str) -> Vec<backdrop::Painted> {
-    let mut last = backdrop::painted(&f.ctx);
-    let mut frames = Vec::new();
-    for n in 0..12 {
-        f.frame(Vec::new());
-        let now = backdrop::painted(&f.ctx);
-        if last.fading && now.fading {
-            assert!(now.along >= last.along, "{what}, frame {n}: the fade starts over: {last:?} then {now:?}");
-            assert!(now.along - last.along <= 0.35, "{what}, frame {n}: the fade jumps: {last:?} then {now:?}");
-        }
-        frames.push(now);
-        last = now;
-    }
-    assert!(!last.fading, "{what}: the fade ends");
-    frames
-}
-
-/// What the backdrop painted under the last frame's page: its shapes, in their order.
-pub(super) fn backdrop_shapes(f: &Frames) -> &[egui::Shape] {
+/// The first full-window fill under the page, before any controls or dialogs.
+pub(super) fn canvas_fill(f: &Frames) -> Color32 {
     f.shapes
         .iter()
         .find_map(|clipped| match &clipped.shape {
-            egui::Shape::Vec(shapes) if matches!(shapes.first(), Some(egui::Shape::Rect(r)) if r.rect.min == Pos2::ZERO && r.fill == crate::theme::obsidian_ruby::NIGHT_CANVAS) => Some(shapes.as_slice()),
+            egui::Shape::Rect(r)
+                if r.rect == f.ctx.content_rect() && r.fill != Color32::TRANSPARENT =>
+            {
+                Some(r.fill)
+            }
             _ => None,
         })
-        .expect("the backdrop under the page")
+        .expect("opaque canvas")
 }
 
 /// The demo's PCs page: one running a game, one online, one asleep and one not paired.
@@ -513,7 +635,12 @@ pub(super) fn four_pcs() -> Frames {
 
 /// [`four_pcs`] and `more` paired PCs after them.
 pub(super) fn pcs_more(more: usize) -> Frames {
-    let mut records = vec![record("Living Room PC", true, true), record("Studio PC", true, true), record("Office PC", true, true), record("Game Room PC", false, false)];
+    let mut records = vec![
+        record("Living Room PC", true, true),
+        record("Studio PC", true, true),
+        record("Office PC", true, true),
+        record("Game Room PC", false, false),
+    ];
     records.extend((0..more).map(|n| record(&format!("PC {n}"), true, false)));
     for (n, record) in records.iter_mut().enumerate() {
         record.address = format!("192.0.2.{}", 80 + n);
@@ -524,7 +651,12 @@ pub(super) fn pcs_more(more: usize) -> Frames {
     let mut l = launcher(false, false);
     l.go(Screen::Hosts);
     let mut hosts = Hosts::without_discovery(records, Arc::new(|| {}));
-    for (host, reach) in hosts.list.iter_mut().zip([Reach::Online, Reach::Online, Reach::Offline, Reach::Online]) {
+    for (host, reach) in
+        hosts
+            .list
+            .iter_mut()
+            .zip([Reach::Online, Reach::Online, Reach::Offline, Reach::Online])
+    {
         host.reach = reach;
     }
     hosts.list[0].apps = Apps::Loaded(Arc::new(vec![game(1)]));
@@ -533,13 +665,32 @@ pub(super) fn pcs_more(more: usize) -> Frames {
 
 /// A small cover texture of this test's own.
 pub(super) fn cover_texture(f: &Frames, name: &str) -> egui::TextureHandle {
-    f.ctx.load_texture(name, egui::ColorImage::new([3, 4], vec![Color32::GRAY; 12]), egui::TextureOptions::LINEAR)
+    f.ctx.load_texture(
+        name,
+        egui::ColorImage::new([3, 4], vec![Color32::GRAY; 12]),
+        egui::TextureOptions::LINEAR,
+    )
 }
 
 /// A PC with one game in its list, and the launch of that game as app/launch.rs hands it to the scene.
 pub(super) fn launching() -> (Frames, ConnectingView) {
-    let mut f = Frames::with(record("Living Room PC", true, true), Reach::Online, Some(answer(true, 0)), vec![nightjar_policy::http::App { name: "Racing Game".into(), ..game(7) }]);
-    let launch = ConnectingView { app: "Racing Game".into(), host: "Living Room PC".into(), stage: "Checking network profile".into(), host_id: f.hosts.list[0].id, app_id: 7, notice: None };
+    let mut f = Frames::with(
+        record("Living Room PC", true, true),
+        Reach::Online,
+        Some(answer(true, 0)),
+        vec![nightjar_policy::http::App {
+            name: "Racing Game".into(),
+            ..game(7)
+        }],
+    );
+    let launch = ConnectingView {
+        app: "Racing Game".into(),
+        host: "Living Room PC".into(),
+        stage: "Checking network profile".into(),
+        host_id: f.hosts.list[0].id,
+        app_id: 7,
+        notice: None,
+    };
     f.connecting = Some(launch.clone());
     f.settle();
     (f, launch)
@@ -547,11 +698,22 @@ pub(super) fn launching() -> (Frames, ConnectingView) {
 
 /// Clicks the last `text` drawn: a dialog's, over the page.
 pub(super) fn click_in_dialog(f: &mut Frames, text: &str) -> Vec<Command> {
-    let at = f.placed.iter().rev().find(|(t, ..)| t == text).unwrap_or_else(|| panic!("{text:?} is not drawn: {:?}", f.drawn)).1.center();
+    let at = f
+        .placed
+        .iter()
+        .rev()
+        .find(|(t, ..)| t == text)
+        .unwrap_or_else(|| panic!("{text:?} is not drawn: {:?}", f.drawn))
+        .1
+        .center();
     f.click_at(at, egui::PointerButton::Primary)
 }
 
-pub(super) fn game_facts(genres: &[&str], themes: &[&str], normally_hours: u64) -> nightjar_policy::game_info::cache::Facts {
+pub(super) fn game_facts(
+    genres: &[&str],
+    themes: &[&str],
+    normally_hours: u64,
+) -> nightjar_policy::game_info::cache::Facts {
     nightjar_policy::game_info::cache::Facts {
         name: String::new(),
         genres: genres.iter().map(|g| (*g).to_owned()).collect(),
@@ -565,7 +727,13 @@ pub(super) fn game_facts(genres: &[&str], themes: &[&str], normally_hours: u64) 
 
 /// The key the first PC's game `title` keeps its facts under, as the pages look it up.
 pub(super) fn facts_key(f: &Frames, title: &str) -> String {
-    let game = f.hosts.list[0].library().expect("a library").games.iter().find(|g| g.title == title).expect(title);
+    let game = f.hosts.list[0]
+        .library()
+        .expect("a library")
+        .games
+        .iter()
+        .find(|g| g.title == title)
+        .expect(title);
     let looked_up = crate::hosts::game_of(&game.title, game.game_id.as_deref(), None);
     nightjar_policy::game_info::names::key(&looked_up.name, looked_up.steam)
 }

@@ -212,6 +212,14 @@ impl RouteUpkeep {
     fn sink(&self) -> String {
         self.sink.lock().unwrap().clone()
     }
+    /// Whether the upkeep thread is gone (it starts by taking COM and leaves
+    /// at once when that fails), so its sink would stay the first round's
+    /// forever and `changed` would never fire.
+    fn finished(&self) -> bool {
+        self.thread
+            .as_ref()
+            .is_some_and(|thread| thread.is_finished())
+    }
     /// Whether a round picked another sink since the last call; one atomic load when not.
     fn take_changed(&self) -> bool {
         self.changed.load(Ordering::Relaxed) && self.changed.swap(false, Ordering::Acquire)
@@ -263,17 +271,15 @@ impl Media {
         let _com = ComGuard::new()?;
         let _priority = Priority::input();
         let config = effective_config(&h, &s.launch)?;
-        let game_audio = config.get("audio_capture_mode", "system") == "game";
+        let capture_mode = super::config::audio_capture_mode_setting(&config);
+        let game_audio = matches!(capture_mode, "game" | "display");
         anyhow::ensure!(
-            matches!(
-                config.get("audio_capture_mode", "system"),
-                "system" | "game"
-            ),
-            "unknown audio capture mode; choose System audio or Game only in Audio settings"
+            matches!(capture_mode, "system" | "game" | "display"),
+            "unknown audio capture mode; choose System audio, Game only or Display app in Audio settings"
         );
-        let muted = !config.boolean("stream_audio", true)
+        let muted = !super::config::audio_stream_enabled(&config)
             || (s.launch.role == Role::RemoteMonitor
-                && config.boolean("remote_monitor_mute_audio", false));
+                && super::config::remote_monitor_audio_muted(&config));
         // A GameStream client may pick PCM, AC3 or E-AC3 in its ANNOUNCE; WebRTC is Opus.
         let codec = match webrtc {
             Some(_) => Codec::Opus,
@@ -338,7 +344,7 @@ impl Media {
         };
         let mut capture: Option<Loopback> = None;
         // Hidden: when each captured packet arrived and each went out, for support.
-        let trace = config.boolean("audio_cadence_trace", false);
+        let trace = super::config::audio_cadence_trace_enabled(&config);
         let mut cadence = trace.then(|| CadenceDump {
             trace: butterpollo_media_policy::audio_cadence::Trace::new(),
             directory: h.directory.clone(),
@@ -418,24 +424,29 @@ impl Media {
                     )
                 };
                 packetizer.set_redundant(s.audio_redundancy_active.load(Ordering::Relaxed));
-                Box::new(GameStreamAudio::new(
-                    &self.audio,
-                    &self.peers,
-                    &s.launch.id,
-                    packetizer,
-                    s.config.audio_qos,
-                ))
+                Box::new(
+                    GameStreamAudio::new(
+                        &self.audio,
+                        &self.peers,
+                        &s.launch.id,
+                        packetizer,
+                        s.config.audio_qos,
+                    )
+                    .with_session(&s),
+                )
             }
         };
         let client_channels = usize::from(s.config.audio_channels);
         let start = Instant::now();
         let mut loss = butterpollo_media_policy::audio::HostLoss::default();
         // Packet deadlines, silence for a quiet endpoint, and where each packet sits in the
-        // stream in 48 kHz samples; the WebRTC RTP clock follows that, not wall time.
-        let mut pace = AudioPace::new(Instant::now(), interval, frames);
+        // stream in stream-rate samples; the WebRTC RTP clock follows that, not wall time.
+        let mut pace = AudioPace::with_rate(Instant::now(), interval, frames, target_rate);
         let mut last_loss = None;
         let mut ping = audio_sink::PingWait::default();
         let mut upkeep: Option<RouteUpkeep> = None;
+        let mut upkeep_dead_warned = false;
+        let mut dvr_passthrough_warned = false;
         let timer = butterpollo_win_graphics::timing::Timer::new()?;
         let silence = couch.silence(frames);
         // Each pass's packets, in room kept from pass to pass.
@@ -556,7 +567,19 @@ impl Media {
                         s.launch.warnings.clear("audio_virtual_sink");
                     }
                     let selected = match &upkeep {
-                        Some(upkeep) => upkeep.sink(),
+                        Some(upkeep) if !upkeep.finished() => upkeep.sink(),
+                        // The upkeep thread died (its COM start failed): ask the
+                        // route here, once a second, instead of capturing the
+                        // first round's sink forever.
+                        Some(upkeep) => {
+                            if !upkeep_dead_warned {
+                                upkeep_dead_warned = true;
+                                tracing::warn!(
+                                    "audio route upkeep thread ended; re-querying the capture sink on the audio thread"
+                                );
+                            }
+                            route_upkeep(route, &config, &s.launch.warnings, &upkeep.sink())
+                        }
                         None => upkeep
                             .insert(RouteUpkeep::start(
                                 route.clone(),
@@ -616,6 +639,7 @@ impl Media {
                                 tracing::info!(
                                     channels = capture_channels,
                                     source_channels = value.source().0,
+                                    source_mask = %format_args!("{:#x}", value.source().1),
                                     event_driven = value.event_driven(),
                                     "WASAPI audio capture started"
                                 );
@@ -655,7 +679,9 @@ impl Media {
             // Sunshine sends them. On a fixed tick each waited up to a packet,
             // and a tick just before a late chunk sent silence in its place.
             let mut on_interrupted = |error: &anyhow::Error| {
-                let recovery = if game_audio {
+                let recovery = if capture_mode == "display" {
+                    "sending silence until this display has a verified app again."
+                } else if game_audio {
                     "sending silence until a verified game process can be captured again. No system audio is captured. Check the game's launch entry if this repeats."
                 } else {
                     "reopening WASAPI and sending silence until it recovers. Check the playback device if this repeats."
@@ -716,12 +742,35 @@ impl Media {
             if ready {
                 output.set_redundant(s.audio_redundancy_active.load(Ordering::Relaxed));
                 output.begin_pass();
+                // DVR taps only the Opus track and clips carry no other audio,
+                // so a passthrough stream's clips would be silent.
+                if codec != Codec::Opus && s.dvr.is_armed() && !dvr_passthrough_warned {
+                    dvr_passthrough_warned = true;
+                    s.launch.warnings.set(
+                        "dvr_audio_passthrough",
+                        format!("Stream DVR clips will have no sound on this stream: it uses {} audio, and clips are stored from the Opus track. Use Opus audio for clips with sound.", codec.name()),
+                    );
+                } else if !s.dvr.is_armed() && dvr_passthrough_warned {
+                    dvr_passthrough_warned = false;
+                    s.launch.warnings.clear("dvr_audio_passthrough");
+                }
+                // Counted before the mutable pass below borrows the samples.
+                let packet_count = packets.samples.len();
                 for (index, (samples, &at)) in packets
                     .samples
                     .iter_mut()
                     .zip(&packets.positions)
                     .enumerate()
                 {
+                    // A pass that read a stall's backlog at once sends it at
+                    // packet pace instead of bursting the socket (whose
+                    // ENOBUFS wait then stalls the drain); their positions
+                    // already carry where each packet belongs.
+                    pace_burst_packet(
+                        &timer,
+                        audio_sink::burst_send_at(now, interval, index, packet_count),
+                    );
+                    let packet_at = if index == 0 { now } else { Instant::now() };
                     if index >= pre_processed && !hires {
                         couch.process_with_party(
                             &s.audio,
@@ -736,7 +785,7 @@ impl Media {
                                 .push_mirror(&s.launch.id, samples, client_channels);
                         }
                     }
-                    let dropped = encoder.send(output.as_mut(), samples, now, at, &s.dvr)?;
+                    let dropped = encoder.send(output.as_mut(), samples, packet_at, at, &s.dvr)?;
                     for _ in 0..dropped.refused {
                         loss.unsent();
                     }
@@ -791,10 +840,19 @@ impl Media {
     }
 }
 
+/// Waits until a burst packet's paced deadline using the high-resolution
+/// waitable timer instead of coarse `thread::sleep`.
+fn pace_burst_packet(timer: &butterpollo_win_graphics::timing::Timer, until: Option<Instant>) {
+    if let Some(deadline) = until {
+        timer.until(deadline);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::audio_sink::{
-        AudioCapture, AudioPace, ChunkAssembler, HAPTICS_TAP_FRAMES, Packets, collect_chunked_into,
+        AudioCapture, AudioPace, ChunkAssembler, HAPTICS_TAP_FRAMES, Packets, burst_send_at,
+        collect_chunked_into, retire,
     };
     use super::surround_shortfall;
     use anyhow::Result;
@@ -937,6 +995,86 @@ mod tests {
                 )
             );
         }
+    }
+    #[test]
+    fn retiring_a_capture_counts_the_audio_the_kernel_still_holds() {
+        struct FakeCapture {
+            kernel: u64,
+            discarded: u64,
+        }
+        impl AudioCapture for FakeCapture {
+            fn since_drained(&mut self) -> Option<Duration> {
+                None
+            }
+            fn read_into(&mut self, _frames: usize, _out: &mut Vec<f32>) -> Result<bool> {
+                Ok(false)
+            }
+            fn take_delivered(&mut self) -> Option<Duration> {
+                None
+            }
+            fn buffer(&self) -> Duration {
+                Duration::from_millis(20)
+            }
+            fn take_trimmed(&mut self) -> u64 {
+                0
+            }
+            fn take_discarded(&mut self) -> u64 {
+                self.discarded
+            }
+            fn drain_pending(&mut self) {
+                self.discarded += self.kernel;
+                self.kernel = 0;
+            }
+        }
+        let base = Instant::now();
+        let mut capture = FakeCapture {
+            kernel: 960,
+            discarded: 0,
+        };
+        let mut loss = HostLoss::default();
+        let mut pace = AudioPace::new(base, Duration::from_millis(10), 480);
+        retire(&mut capture, None, &mut loss, &mut pace, base);
+        // The 960 kernel-held samples were counted as lost before the next packet.
+        let mut packets = vec![vec![0.0; 480]];
+        assert_eq!(pace.stamp(base, &mut packets, &[0.0; 480]), vec![960]);
+    }
+    #[test]
+    fn a_stall_burst_is_paced_at_the_packet_interval_only_for_short_bursts() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(10);
+        assert_eq!(burst_send_at(start, interval, 0, 3), Some(start));
+        assert_eq!(
+            burst_send_at(start, interval, 2, 3),
+            Some(start + Duration::from_millis(20))
+        );
+        // An ordinary one- or two-packet pass is never delayed.
+        assert_eq!(burst_send_at(start, interval, 1, 2), None);
+        // A burst spanning more than 25 ms is sent as it comes.
+        assert_eq!(burst_send_at(start, interval, 3, 4), None);
+        assert_eq!(
+            burst_send_at(start, Duration::from_millis(8), 3, 4),
+            Some(start + Duration::from_millis(24))
+        );
+        assert_eq!(burst_send_at(start, Duration::from_millis(32), 2, 3), None);
+    }
+
+    #[test]
+    fn burst_drain_paces_through_high_res_timer_and_skips_past_deadlines() {
+        let timer = butterpollo_win_graphics::timing::Timer::new().unwrap();
+        let past = Instant::now() - Duration::from_millis(20);
+        let t0 = Instant::now();
+        super::pace_burst_packet(&timer, None);
+        super::pace_burst_packet(&timer, Some(past));
+        assert!(
+            t0.elapsed() < Duration::from_millis(10),
+            "None or past burst deadlines must return without sleeping"
+        );
+        let deadline = Instant::now() + Duration::from_millis(8);
+        super::pace_burst_packet(&timer, Some(deadline));
+        assert!(
+            Instant::now() >= deadline,
+            "pace_burst_packet must not wake before the paced deadline"
+        );
     }
 }
 

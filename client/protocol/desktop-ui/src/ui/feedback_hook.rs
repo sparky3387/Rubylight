@@ -106,7 +106,10 @@ mod tests {
     use nightjar_policy::ui_feedback_contract::{Haptic, Sound};
 
     fn at(ctx: &Context, seconds: f64) {
-        let input = egui::RawInput { time: Some(seconds), ..Default::default() };
+        let input = egui::RawInput {
+            time: Some(seconds),
+            ..Default::default()
+        };
         ctx.run_ui(input, |_| {}).textures_delta.clear();
     }
 
@@ -127,7 +130,10 @@ mod tests {
         set_sounds_enabled(&ctx, false);
         let toggle = report(&ctx, Event::Toggle);
         assert_eq!(toggle.haptic, Some(Haptic::Click));
-        assert_eq!(toggle.sound, None, "sounds off when user disables ui_sounds");
+        assert_eq!(
+            toggle.sound, None,
+            "sounds off when user disables ui_sounds"
+        );
     }
 
     #[test]
@@ -146,7 +152,10 @@ mod tests {
         at(&ctx, 1.0);
         assert!(!report(&ctx, Event::Confirm).is_none());
         set_stream_active(&ctx, true);
-        assert!(drain(&ctx).is_empty(), "entering stream clears queued feedback");
+        assert!(
+            drain(&ctx).is_empty(),
+            "entering stream clears queued feedback"
+        );
         for event in Event::ALL {
             assert!(report(&ctx, event).is_none(), "{event:?}");
         }

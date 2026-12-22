@@ -100,8 +100,20 @@ impl SessionThread<'_> {
             latest,
             consumer: &capture_wake,
         };
+        // The runtime configuration's revision, raised whenever it is
+        // replaced: cached derivations (the enhancement choice and cursor
+        // policy inputs below) are parsed again only then, not for every
+        // picture.
+        let mut runtime_revision = 0_u64;
         let mut last_cursor_policy = None;
-        sync_cursor_policy(latest, &capture_wake, s, &c, &mut last_cursor_policy);
+        sync_cursor_policy(
+            latest,
+            &capture_wake,
+            s,
+            &c,
+            runtime_revision,
+            &mut last_cursor_policy,
+        );
         // The rate pacing follows, and the period the send path reads.
         let mut paced_rate = stream.fps_millihz();
         let mut stream_period = rates.period;
@@ -124,15 +136,18 @@ impl SessionThread<'_> {
         // A stable surplus of WGC compositions can also be aligned
         // with the game's updates.
         let vrr = s.config.vrr_low_latency;
-        let arrival_pacing = vrr
-            || butterpollo_media_policy::stream_policy::Pacing::from_config(&c)
-                == butterpollo_media_policy::stream_policy::Pacing::Arrival;
+        let pacing = butterpollo_media_policy::stream_policy::Pacing::from_config(&c);
+        let arrival_pacing =
+            vrr || pacing == butterpollo_media_policy::stream_policy::Pacing::Arrival;
+        let hybrid_pacing =
+            !vrr && pacing == butterpollo_media_policy::stream_policy::Pacing::Arrival;
         let source_phase_eligible = vrr || config::frame_pacing_predictive(&c);
         let new_pacer = |rates: &butterpollo_media_policy::reconfigure::Rates, cfg: &Config| {
             let predictive = config::frame_pacing_predictive(cfg);
             butterpollo_media_policy::stream_policy::Pacer::new(Instant::now(), rates.period)
                 .with_static_period(rates.static_period)
                 .with_prediction(predictive)
+                .with_hybrid(hybrid_pacing)
                 .with_prediction_floor(if vrr {
                     Duration::from_millis(2)
                 } else {
@@ -197,10 +212,6 @@ impl SessionThread<'_> {
             .lock()
             .unwrap()
             .set_enabled(config::phase_lock_enabled(&runtime_config));
-        // The runtime configuration's revision, raised whenever it is
-        // replaced: the enhancement choice below is parsed again only then,
-        // not for every picture.
-        let mut runtime_revision = 0_u64;
         // The capture backend, read once and again only after a recovery:
         // every backend change goes through a capture reset, and the worker
         // writes the backend it opened before the capture's first new
@@ -247,6 +258,18 @@ impl SessionThread<'_> {
         // still pins the allocation so its address can't be reused by a new
         // `GpuImage` and compare equal.
         let mut last_image: Option<std::sync::Weak<GpuImage>> = None;
+        // A cursor snapshot can supersede an unclaimed desktop. Keep the
+        // origin this encoder accepted, independently of the last Arc seen.
+        let mut submitted_origin = 0;
+        // Only a Desktop launch gets the higher idle refresh rate. Check once,
+        // outside the frame loop, without relying on the app's display name.
+        let mut desktop_since = (vrr
+            && h.current_app
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|app| app.id == s.launch.app_id && app.is_desktop()))
+        .then(Instant::now);
         // The couch menu's panel; one atomic load a frame while closed.
         let mut menu = crate::couch_menu::VideoOverlay::default();
         // Frame Warp's passes over captures, for a client that asked (0x5543).
@@ -259,6 +282,9 @@ impl SessionThread<'_> {
         // for the per-claim trace.
         let mut first_seen: Option<(usize, Instant, Option<Duration>, Option<Instant>)> = None;
         let mut video_qos = crate::stream::qos::Tagged::default();
+        let mut cached_peer: Option<SocketAddr> = None;
+        let mut cached_peer_roams = s.roams();
+        let mut peer_checked_at: Option<Instant> = None;
         let mut admission_trace = trace_send.then(AdmissionTrace::default);
         let mut trace_attempt = 0_u64;
         // The checks the encode loop still makes a frame (display
@@ -303,6 +329,12 @@ impl SessionThread<'_> {
             }
             if Instant::now() >= live_at {
                 live_at = Instant::now() + Duration::from_millis(250);
+                // Release retained GPU work whose fences completed since
+                // teardown, without waiting for session teardown: encoder
+                // rebuilds reuse the healthy Compute, so nothing else in a
+                // live session drains completed bundles. No-ops fast when
+                // nothing is retained.
+                butterpollo_win_graphics::compute::drain_retained();
                 let version = h.config_version.load(Ordering::Acquire);
                 if version != config_version
                     || calibration_due.is_some_and(|due| Instant::now() >= due)
@@ -325,6 +357,7 @@ impl SessionThread<'_> {
                     &capture_wake,
                     s,
                     &runtime_config,
+                    runtime_revision,
                     &mut last_cursor_policy,
                 );
                 sync_stream_output(s, &prepared, latest, &mut output);
@@ -382,8 +415,7 @@ impl SessionThread<'_> {
                 s.phase_sync.lock().unwrap().reset();
             }
             let period = stream_period;
-            latest.check()?;
-            if latest.needs_release(&capture_wake) {
+            if latest.check_and_release_needed(&capture_wake)? {
                 release_capture_resources(
                     encoder,
                     &mut last_image,
@@ -425,7 +457,19 @@ impl SessionThread<'_> {
                         .is_guest_room()
                         .then_some(SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)))
                 }),
-                None => m.peers.lock().unwrap().get(&s.launch.id, false),
+                None => {
+                    const PEER_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+                    let roams = s.roams();
+                    if cached_peer.is_none()
+                        || roams != cached_peer_roams
+                        || peer_checked_at.is_none_or(|at| at.elapsed() >= PEER_REFRESH_INTERVAL)
+                    {
+                        cached_peer = m.peers.lock().unwrap().get(&s.launch.id, false);
+                        cached_peer_roams = roams;
+                        peer_checked_at = Some(Instant::now());
+                    }
+                    cached_peer
+                }
             };
             let Some(peer) = peer else {
                 // A roam drops the old path's address until the new one pings.
@@ -455,15 +499,36 @@ impl SessionThread<'_> {
             }
             progress.mark(crate::stall_watch::Phase::Picture);
             let capture_tick = Instant::now();
+            let capture_deadline = Instant::now() + period.min(Duration::from_millis(50));
             let image =
                 AdmissionTrace::measure(&mut admission_trace, AdmissionWait::Capture, || {
-                    latest.wait_for_frame(
+                    wait_for_capture_or_recovery(
+                        &s,
+                        &mut menu,
+                        [stream.width, stream.height],
+                        encoder,
+                        &mut recovery,
+                        latest,
                         &timer,
                         &capture_wake,
-                        Instant::now() + period.min(Duration::from_millis(50)),
+                        &last_image,
+                        capture_deadline,
+                        |output, poll_tick| {
+                            inline_sender.send_frames(
+                                &ctx,
+                                output,
+                                peer,
+                                Duration::ZERO,
+                                latest,
+                                poll_tick,
+                            )
+                        },
                     )
                 })?;
-            let Some(mut raw_image) = image else {
+            // Drop the waited `Arc` before reading the atomic `(image, PacingSnapshot)`
+            // pair so a recovery clearing `latest` in between can never keep a GPU
+            // image alive when `release_capture_resources` acknowledges the reset.
+            let Some((mut raw_image, mut pacing)) = pair_waited_capture(latest, image)? else {
                 release_capture_resources(
                     encoder,
                     &mut last_image,
@@ -490,12 +555,20 @@ impl SessionThread<'_> {
                         backend,
                     );
             }
-            // Whether this capture only extends the focus window's
-            // picture, read before an enhancement replaces the image and
-            // a later capture can take its place (`None` then).
-            let extends_capture = latest.extends_capture(&raw_image);
             let checks_started = Instant::now();
-            require_hdr_source(&s, || raw_image.gpu.display_in_hdr(), true)?;
+            // WebRTC HDR: a transient SDR frame (mode switch, exclusive
+            // fullscreen) is held back inside the fallback grace instead of
+            // ending the stream; only sustained SDR ends it. The held frame
+            // is dropped, so the client keeps the last HDR picture meanwhile.
+            if m.webrtc_hdr_gate(
+                &s,
+                &mut hdr_fallback,
+                raw_image.gpu.display_in_hdr(),
+                enhancer.hdr_peak(&runtime_config).is_some(),
+                Instant::now(),
+            )? {
+                continue;
+            }
             let frame_checks = checks_started.elapsed();
             // Check whether a format-changing enhancement transition (RTX HDR)
             // is pending before pacing, repeat deferral and backpressure.
@@ -527,23 +600,27 @@ impl SessionThread<'_> {
             // driver's frame push failed; the cached value is read again
             // once the capture recovers.
             pacer.set_source_phase(source_phase);
-            // One read of the capture's pacing fields for every decision
-            // this frame makes from them.
-            let pacing = latest.pacing_snapshot();
             if arrival_pacing {
                 // Another window's update next to the focus window's
                 // picture is no update of the source: learned as one, a
                 // window composed at 240 Hz beside a 60 Hz game could
                 // move the phase onto its compositions, and each game
-                // frame then waited for the next of them. A capture
-                // replaced before it was read is left out.
-                if extends_capture == Some(false) {
+                // frame then waited for the next of them.
+                if !pacing.extends_picture {
                     pacer.observe_source(raw_image.captured);
                 }
                 pacer.observe_source_rate(pacing.source_rate);
                 pacer.observe_picture(pacing.picture_start, pacing.late_picture_interval);
                 pacer.observe_extension(pacing.extends_picture);
             }
+            let mut desktop_updated = last_image.is_none()
+                || butterpollo_media_policy::capture_policy::desktop_changed(
+                    raw_image.desktop_updated,
+                    raw_image.origin,
+                    submitted_origin,
+                );
+            // Use one interval for admission, repeat checks and the resend grid.
+            let static_period = rates.static_period_for(desktop_since.map(|at| at.elapsed()));
             let (admission_recovering, encoding, sending, encoding_limit) = match check_admission(
                 &ctx,
                 encoder,
@@ -554,9 +631,11 @@ impl SessionThread<'_> {
                 latest,
                 &capture_wake,
                 &raw_image,
+                desktop_updated,
                 &last_image,
                 &stream,
-                &rates,
+                rates.limit_static_rate,
+                static_period,
                 &pacing,
                 arrival_pacing,
                 rebuild_encoder,
@@ -606,6 +685,7 @@ impl SessionThread<'_> {
                 // Static-desktop repeats must encode the freshly toggled or
                 // retuned texture instead of reusing the previous frame.
                 last_image = None;
+                desktop_updated = true;
             }
             if m.sync_hdr_state(
                 &s,
@@ -660,9 +740,13 @@ impl SessionThread<'_> {
                     RebuildOutcome::Ready {
                         raw_image: fresh_raw,
                         image: fresh_img,
+                        pacing: fresh_pacing,
                     } => {
+                        // The rebuilt encoder has no earlier desktop to repeat.
+                        desktop_updated = true;
                         raw_image = fresh_raw;
                         image = fresh_img;
+                        pacing = fresh_pacing;
                         metadata_due = Instant::now();
                         rebuild_encoder = false;
                     }
@@ -673,7 +757,6 @@ impl SessionThread<'_> {
                 Instant::now() >= cadence.deadline()
             } else {
                 let now = Instant::now();
-                let static_period = rates.static_period_for(raw_image.captured.elapsed());
                 let repeat_deadline = if arrival_pacing {
                     let due = pacer.repeat_deadline(
                         encoded_at + static_period,
@@ -689,11 +772,12 @@ impl SessionThread<'_> {
             let active = encoder
                 .as_mut()
                 .expect("a missing encoder is rebuilt above");
-            let (output, begin, fresh, recovering, presented_captured, last_submitted) =
+            let (output, begin, fresh, recovering, presented_captured, last_submitted, submitted) =
                 match encode_frame(
                     self,
                     &runtime_config,
                     &runtime_config,
+                    runtime_revision,
                     &prepared,
                     &progress,
                     latest,
@@ -730,6 +814,7 @@ impl SessionThread<'_> {
                     first_seen,
                     &raw_image,
                     &image,
+                    desktop_updated,
                     &last_image,
                     &pacing,
                     admission_recovering,
@@ -755,7 +840,58 @@ impl SessionThread<'_> {
                         recovering,
                         presented_captured,
                         last_submitted,
+                        true,
                     ),
+                    // Deliberately dropped (PyroWave's budget guard):
+                    // consumed, never re-offered. It rides the Encoded tail
+                    // below with `submitted = false` -- captured and pacing
+                    // advance and the picture is marked seen, so attempts
+                    // hold cadence and PyroWave's interval (hence its next
+                    // budget) grows by a period each time -- but it counts
+                    // neither as submitted nor as a claim, and no warp pass
+                    // runs for a picture that never reached the client.
+                    EncodeStep::Dropped {
+                        output,
+                        begin,
+                        fresh,
+                        recovering,
+                    } => (
+                        output,
+                        begin,
+                        fresh,
+                        recovering,
+                        image.captured,
+                        None,
+                        false,
+                    ),
+                    EncodeStep::Shed { output, begin } => {
+                        // The encoder refused this picture (AMF queue full):
+                        // the output drained during its wait still goes out,
+                        // but nothing was submitted, so no claim is fabricated
+                        // for it, the pipeline does not count it as submitted,
+                        // and pacing credit is not spent. `last_image` stays
+                        // on the last accepted picture, so this one is claimed
+                        // fresh again -- next period at the earliest: the wait
+                        // below keeps a still-full queue from spinning this
+                        // loop on instant retries (the shed attempt's own
+                        // queue wait is the only other brake).
+                        first_seen = None;
+                        let call_latency = begin.elapsed();
+                        let send_context = send_ctx!(period, &runtime_config);
+                        inline_sender.send_frames(
+                            &send_context,
+                            output,
+                            peer,
+                            call_latency,
+                            latest,
+                            capture_tick,
+                        )?;
+                        let retry_at = begin + period;
+                        if Instant::now() < retry_at {
+                            timer.until(retry_at);
+                        }
+                        continue;
+                    }
                     EncodeStep::Skipped => {
                         // Record the cursor-only capture as seen so the next iteration enters
                         // the static repeat wait cleanly without advancing `encoded_at` or
@@ -789,17 +925,32 @@ impl SessionThread<'_> {
             let (slot, pictures, captures) = latest.frame_counts();
             let (pictures, captures) = pipeline_follow.advance(slot, pictures, captures);
             s.stats.pipeline.captured(pictures, captures);
-            s.stats.pipeline.submitted(!fresh);
-            if fresh {
+            // A deliberately dropped picture (PyroWave's budget guard) was
+            // captured and consumed but not submitted: no count, no claim.
+            if submitted {
+                submitted_origin = raw_image.origin;
+                // Cursor-only captures have new timestamps even when the device
+                // draws the pointer separately and the desktop pixels are unchanged.
+                if fresh
+                    && desktop_updated
+                    && let Some(since) = &mut desktop_since
+                {
+                    *since = raw_image.captured;
+                }
+                s.stats.pipeline.submitted(!fresh);
+            }
+            if fresh && submitted {
                 claims
                     .borrow_mut()
                     .push(butterpollo_media_policy::performance::Claim {
                         key: presented_captured,
                         presented: image.captured,
+                        detected: image.detected,
                         acquired: image.acquired,
                         published: image.published,
                         claimed: begin,
                         submitted: last_submitted.filter(|at| *at >= begin).unwrap_or(begin),
+                        ready: begin,
                     });
             }
             advance_pacing(
@@ -813,12 +964,12 @@ impl SessionThread<'_> {
                 &mut encoded_at,
                 begin,
                 period,
-                rates.static_period,
+                static_period,
                 arrival_pacing,
-                vrr,
                 config::phase_lock_enabled(&runtime_config),
                 fresh,
                 (fresh && raw_image.desktop_updated).then_some(raw_image.acquired),
+                fresh.then_some((image.captured, raw_image.desktop_updated)),
                 recovering,
                 &pacing,
                 raw_image.gpu.refresh_hz(),
@@ -838,8 +989,11 @@ impl SessionThread<'_> {
             )?;
             // After the frame went out, off its path: Frame Warp's passes. Use `raw_image` rather
             // than RTX-enhanced `image` so Frame Warp does not wait on RTX D3D11 fences or silently
-            // skip when RTX Video falls back to a non-shared surface pool.
-            frame_warp.frame(h, s, &raw_image, fresh, (stream.width, stream.height));
+            // skip when RTX Video falls back to a non-shared surface pool. A dropped picture
+            // never reached the client, so no warp pass runs for it.
+            if submitted {
+                frame_warp.frame(h, s, &raw_image, fresh, (stream.width, stream.height));
+            }
         }
         Ok(())
     }
@@ -877,6 +1031,137 @@ fn release_capture_resources(
     *backend_due = true;
 }
 
+fn recovery_or_menu_pending(
+    s: &Session,
+    menu: &mut crate::couch_menu::VideoOverlay,
+    target: [u32; 2],
+) -> bool {
+    menu.poll(&s.couch_menu, target);
+    menu.dirty
+        || s.idr.load(Ordering::Acquire)
+        || s.dvr.keyframe_pending()
+        || s.client_cursor.needs_frame()
+        || s.invalidation.lock().unwrap().is_some()
+}
+
+/// Consumes the image returned by `wait_for_capture_or_recovery`, dropping its
+/// `Arc` before reading the atomic `(image, PacingSnapshot)` pair so a capture
+/// recovery clearing `latest` in between can never leave a GPU image reference
+/// alive when `release_capture_resources` acknowledges the generation reset.
+fn pair_waited_capture<T>(
+    latest: &capture::Latest<T>,
+    waited: Option<Arc<T>>,
+) -> Result<Option<(Arc<T>, capture::PacingSnapshot)>> {
+    match waited {
+        Some(waited) => {
+            drop(waited);
+            latest.current_with_pacing()
+        }
+        None => Ok(None),
+    }
+}
+
+/// Waits for a newer captured picture, pending encoder output, or recovery/menu
+/// wake without bouncing on `wait_for_frame_or` when `current` is still live
+/// or sleeping past an already-consumed `capture_wake` for IDR/menu updates.
+#[allow(clippy::too_many_arguments)]
+fn wait_for_capture_or_recovery<T, E: EncoderOutput>(
+    s: &Session,
+    menu: &mut crate::couch_menu::VideoOverlay,
+    target: [u32; 2],
+    encoder: &mut Option<E>,
+    recovery: &mut EncoderRecovery,
+    latest: &capture::Latest<T>,
+    timer: &butterpollo_win_graphics::timing::Timer,
+    capture_wake: &Consumer,
+    last_image: &Option<std::sync::Weak<T>>,
+    capture_deadline: Instant,
+    mut send_output: impl FnMut(Vec<butterpollo_win_graphics::encoder::Encoded>, Instant) -> Result<()>,
+) -> Result<Option<Arc<T>>> {
+    loop {
+        // Finished encoder output otherwise waits until the next frame's encode
+        // or an admission poll collects it, quantizing its send to the frame
+        // period. While no newer picture than the claimed one is current, wait
+        // on the encoder's output event too: waking on encode completion
+        // collects and sends it here, then re-waits for the capture.
+        let output = match encoder.as_ref() {
+            Some(active) if recovery.pending(active) => {
+                output_wait(Some(active), Instant::now(), capture_deadline).1
+            }
+            _ => None,
+        };
+        let claimed = last_image.as_ref().and_then(|held| held.upgrade());
+        match (output, claimed) {
+            (Some(event), Some(current)) => {
+                if recovery_or_menu_pending(s, menu, target) {
+                    break Ok(Some(current));
+                }
+                latest.wait_if_current_or(
+                    timer,
+                    capture_wake,
+                    &current,
+                    capture_deadline,
+                    Some(event),
+                )?;
+                match latest.current()? {
+                    None => {
+                        break latest.wait_for_frame_or(
+                            timer,
+                            capture_wake,
+                            capture_deadline,
+                            Some(event),
+                        );
+                    }
+                    Some(newest) if !Arc::ptr_eq(&newest, &current) => {
+                        break Ok(Some(newest));
+                    }
+                    Some(newest) if Instant::now() >= capture_deadline => {
+                        break Ok(Some(newest));
+                    }
+                    Some(_) => {
+                        let poll_tick = Instant::now();
+                        let output = recovery.collect(encoder, &s.launch.warnings, Instant::now)?;
+                        // A joined slice, a scene-cut replacement or a busy
+                        // NVENC lock can consume a wake without yielding bytes.
+                        // Resume the encoder's event or timed poll even when
+                        // the desktop stays still for the rest of this period.
+                        let idle = output.is_empty()
+                            && !encoder.as_ref().is_some_and(EncoderOutput::output_held);
+                        send_output(output, poll_tick)?;
+                        if recovery_or_menu_pending(s, menu, target) {
+                            break latest.current();
+                        }
+                        if idle {
+                            // The event woke us with nothing ready to collect; keep
+                            // waiting while `current` stays newest without `event` so
+                            // we neither spin nor bounce through `wait_for_frame_or`.
+                            latest.wait_if_current_or(
+                                timer,
+                                capture_wake,
+                                &current,
+                                capture_deadline,
+                                None,
+                            )?;
+                            break match latest.current()? {
+                                None => latest.wait_for_frame_or(
+                                    timer,
+                                    capture_wake,
+                                    capture_deadline,
+                                    None,
+                                ),
+                                Some(newest) => Ok(Some(newest)),
+                            };
+                        }
+                    }
+                }
+            }
+            (output, _) => {
+                break latest.wait_for_frame_or(timer, capture_wake, capture_deadline, output);
+            }
+        }
+    }
+}
+
 /// Clears stale encoder stall timing and drains one batch of completed in-flight
 /// encoder outputs before parking a PC-owned guest room with zero viewers.
 /// Returns `true` while more in-flight output or a newly detected device loss
@@ -887,13 +1172,13 @@ fn drain_encoder_before_park<E: EncoderOutput>(
     warnings: &butterpollo_session::session::Warnings,
     claims: &std::cell::RefCell<butterpollo_media_policy::performance::Claims>,
 ) -> Result<bool> {
-    recovery.backlog_since = None;
+    recovery.full_backlog = None;
     if !encoder.as_ref().is_some_and(EncoderOutput::pending) {
         return Ok(false);
     }
     let drained = recovery.collect(encoder, warnings, Instant::now)?;
     for frame in drained {
-        let _ = claims.borrow_mut().take(frame.presentation);
+        let _ = claims.borrow_mut().take(frame.presentation, frame.ready_at);
     }
     Ok(recovery.device_loss.is_some() || encoder.as_ref().is_some_and(EncoderOutput::pending))
 }
@@ -905,6 +1190,7 @@ mod tests {
     struct FakePendingEncoder {
         outputs: std::collections::VecDeque<Vec<butterpollo_win_graphics::encoder::Encoded>>,
         pending_count: usize,
+        event: Option<Arc<butterpollo_win_graphics::timing::Signal>>,
     }
 
     impl EncoderOutput for FakePendingEncoder {
@@ -923,16 +1209,67 @@ mod tests {
             4
         }
         fn log_stall(&self) {}
+        fn output_event(&self) -> Option<&butterpollo_win_graphics::timing::Signal> {
+            self.event.as_deref()
+        }
+        fn output_held(&self) -> bool {
+            // An empty batch before another scripted batch models a held slice.
+            !self.outputs.is_empty()
+        }
     }
 
     #[test]
-    fn drain_encoder_before_park_clears_backlog_since_and_drains_in_flight_frames() {
+    fn admission_capture_wait_drains_joined_slices_without_another_capture() -> Result<()> {
+        let fixture = crate::state::test_support::Fixture::new();
+        let session = fixture.session(fixture.client(u32::MAX), Role::Stream);
+        session.idr.store(false, Ordering::Release);
+        let latest = capture::Latest::new();
+        let image = Arc::new(7u8);
+        latest.publish_captured(image.clone(), Instant::now())?;
+        let wake = latest.subscribe(std::sync::Weak::new())?;
+        let signal = Arc::new(butterpollo_win_graphics::timing::Signal::new()?);
+        signal.set()?;
+        // All three slices belong to a keyframe. Each next slice is ready
+        // by the time the video thread returns to its wait.
+        let mut encoder = Some(FakePendingEncoder {
+            outputs: std::collections::VecDeque::from([
+                vec![],
+                vec![],
+                vec![crate::stream::encoder_tests::frame(true)],
+            ]),
+            pending_count: 1,
+            event: Some(signal),
+        });
+        let mut sent = 0;
+        let got = wait_for_capture_or_recovery(
+            &session,
+            &mut crate::couch_menu::VideoOverlay::default(),
+            [3840, 2160],
+            &mut encoder,
+            &mut EncoderRecovery::default(),
+            &latest,
+            &butterpollo_win_graphics::timing::Timer::new()?,
+            &wake,
+            &Some(Arc::downgrade(&image)),
+            Instant::now() + Duration::from_millis(200),
+            |batch, _| {
+                sent += batch.len();
+                Ok(())
+            },
+        )?;
+        assert!(Arc::ptr_eq(&got.unwrap(), &image));
+        assert_eq!(sent, 1, "the encoder completed before the next capture");
+        Ok(())
+    }
+
+    #[test]
+    fn drain_encoder_before_park_clears_full_backlog_and_drains_in_flight_frames() {
         let warnings = butterpollo_session::session::Warnings::default();
         let claims =
             std::cell::RefCell::new(butterpollo_media_policy::performance::Claims::default());
         let stale_since = Instant::now() - Duration::from_secs(10);
         let mut recovery = EncoderRecovery {
-            backlog_since: Some(stale_since),
+            full_backlog: Some(encoder_backlog::StallTimer::new(stale_since)),
             ..Default::default()
         };
         let t1 = Instant::now();
@@ -950,6 +1287,7 @@ mod tests {
                     reencoded: false,
                     frame_cap_target: None,
                     latency: None,
+                    ready_at: None,
                     presentation: Some(t1),
                 }],
                 vec![butterpollo_win_graphics::encoder::Encoded {
@@ -963,31 +1301,193 @@ mod tests {
                     reencoded: false,
                     frame_cap_target: None,
                     latency: None,
+                    ready_at: None,
                     presentation: Some(t2),
                 }],
             ]),
             pending_count: 2,
+            event: None,
         });
 
-        // First pass clears stale backlog_since, drains frame 1, and reports more pending.
+        // First pass clears stale full_backlog, drains frame 1, and reports more pending.
         assert!(
             drain_encoder_before_park(&mut encoder, &mut recovery, &warnings, &claims).unwrap()
         );
-        assert!(recovery.backlog_since.is_none());
+        assert!(recovery.full_backlog.is_none());
         assert_eq!(encoder.as_ref().unwrap().pending_count, 1);
 
         // Second pass drains frame 2 and leaves the encoder completely idle.
         assert!(
             !drain_encoder_before_park(&mut encoder, &mut recovery, &warnings, &claims).unwrap()
         );
-        assert!(recovery.backlog_since.is_none());
+        assert!(recovery.full_backlog.is_none());
         assert!(!encoder.as_ref().unwrap().pending());
 
-        // Even with nothing pending, a stale backlog_since is cleared before parking.
-        recovery.backlog_since = Some(stale_since);
+        // Even with nothing pending, a stale full_backlog is cleared before parking.
+        recovery.full_backlog = Some(encoder_backlog::StallTimer::new(stale_since));
         assert!(
             !drain_encoder_before_park(&mut encoder, &mut recovery, &warnings, &claims).unwrap()
         );
-        assert!(recovery.backlog_since.is_none());
+        assert!(recovery.full_backlog.is_none());
+    }
+
+    #[test]
+    fn admission_capture_wait_avoids_spurious_bounce_and_serves_recovery_without_delay()
+    -> Result<()> {
+        let fixture = crate::state::test_support::Fixture::new();
+        let session = fixture.session(fixture.client(u32::MAX), Role::Stream);
+        session.idr.store(false, Ordering::Release);
+        let latest = capture::Latest::<u8>::new();
+        let image = Arc::new(7u8);
+        latest.publish_captured(image.clone(), Instant::now())?;
+        let wake = latest.subscribe(std::sync::Weak::new())?;
+        wake.wake_on_recovery(&session);
+        let last_image = Some(Arc::downgrade(&image));
+        let timer = butterpollo_win_graphics::timing::Timer::new()?;
+        let mut menu = crate::couch_menu::VideoOverlay::default();
+        let mut recovery = EncoderRecovery::default();
+
+        // 1. Spurious encoder output signal (`idle == true`) while `current` is still live
+        // must keep waiting until `capture_deadline` rather than bouncing immediately.
+        let signal = Arc::new(butterpollo_win_graphics::timing::Signal::new()?);
+        signal.set()?;
+        let mut idle_encoder = Some(FakePendingEncoder {
+            outputs: std::collections::VecDeque::new(),
+            pending_count: 1,
+            event: Some(signal),
+        });
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(20);
+        let got = wait_for_capture_or_recovery(
+            &session,
+            &mut menu,
+            [1920, 1080],
+            &mut idle_encoder,
+            &mut recovery,
+            &latest,
+            &timer,
+            &wake,
+            &last_image,
+            deadline,
+            |_, _| Ok(()),
+        )?;
+        assert!(Arc::ptr_eq(&got.unwrap(), &image));
+        assert!(
+            started.elapsed() >= Duration::from_millis(12),
+            "spurious output wake bounced early in {:?}",
+            started.elapsed()
+        );
+
+        // 2. Output event wakes wait, 1 of 2 pending frames drains (`idle == false`), and
+        // `request_idr()` fires before re-wait: must break immediately instead of sleeping
+        // past the consumed `capture_wake` up to `capture_deadline`.
+        let out_signal = Arc::new(butterpollo_win_graphics::timing::Signal::new()?);
+        out_signal.set()?;
+        let mut busy_encoder = Some(FakePendingEncoder {
+            outputs: std::collections::VecDeque::from([vec![
+                butterpollo_win_graphics::encoder::Encoded {
+                    bytes: vec![1, 2, 3],
+                    framing: None,
+                    unit: butterpollo_win_graphics::encoder::Unit::Whole,
+                    idr: false,
+                    after_invalidation: false,
+                    ltr_marked: false,
+                    frame_cap_bytes: None,
+                    reencoded: false,
+                    frame_cap_target: None,
+                    latency: None,
+                    ready_at: None,
+                    presentation: None,
+                },
+            ]]),
+            pending_count: 2,
+            event: Some(out_signal),
+        });
+        let started = Instant::now();
+        let mut drained = 0usize;
+        let got = wait_for_capture_or_recovery(
+            &session,
+            &mut menu,
+            [1920, 1080],
+            &mut busy_encoder,
+            &mut recovery,
+            &latest,
+            &timer,
+            &wake,
+            &last_image,
+            started + Duration::from_millis(200),
+            |batch, _| {
+                drained += batch.len();
+                session.request_idr();
+                Ok(())
+            },
+        )?;
+        assert!(Arc::ptr_eq(&got.unwrap(), &image));
+        assert_eq!(drained, 1);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "pending IDR stalled past capture wait: {:?}",
+            started.elapsed()
+        );
+        // Second call with `idr` still set (after `capture_wake` was already consumed)
+        // breaks immediately at the top without waiting for `capture_deadline`.
+        let started = Instant::now();
+        let got = wait_for_capture_or_recovery(
+            &session,
+            &mut menu,
+            [1920, 1080],
+            &mut busy_encoder,
+            &mut recovery,
+            &latest,
+            &timer,
+            &wake,
+            &last_image,
+            started + Duration::from_millis(200),
+            |_, _| Ok(()),
+        )?;
+        assert!(Arc::ptr_eq(&got.unwrap(), &image));
+        assert!(started.elapsed() < Duration::from_millis(50));
+        Ok(())
+    }
+
+    #[test]
+    fn pair_waited_capture_drops_waited_image_before_recovery_release() -> Result<()> {
+        let latest = capture::Latest::new();
+        let wake = latest.subscribe(std::sync::Weak::new())?;
+        let start = Instant::now();
+        let ms = |at: u64| start + Duration::from_millis(at);
+        let waited_image = Arc::new(1u8);
+        let old = Arc::downgrade(&waited_image);
+        latest.publish_captured(waited_image, ms(0))?;
+        let waited = latest.current()?;
+        // Capture recovery clears `latest` between the wait and the paired read.
+        latest.begin_recovery()?;
+        let paired = pair_waited_capture(&latest, waited)?;
+        assert!(paired.is_none());
+        // The waited `Arc` must already be released before acknowledging the generation.
+        assert!(
+            old.upgrade().is_none(),
+            "waited GPU image was still alive when capture recovery acknowledged release"
+        );
+        latest.release_generation(&wake);
+        assert!(latest.consumers_released());
+
+        // When a newer picture publishes between the wait and the paired read, the paired
+        // read returns the newer image with its own matching pacing snapshot.
+        for frame in 0..40u8 {
+            latest.publish_focus(Arc::new(frame + 10), ms(16 * u64::from(frame)), Some(true))?;
+        }
+        let first = Arc::new(100u8);
+        latest.publish_focus(first.clone(), ms(640), Some(true))?;
+        let waited = latest.current()?;
+        assert!(Arc::ptr_eq(waited.as_ref().unwrap(), &first));
+        let newer = Arc::new(101u8);
+        latest.publish_focus(newer.clone(), ms(648), Some(false))?;
+        let (paired_image, paired_pacing) =
+            pair_waited_capture(&latest, waited)?.expect("paired newer image");
+        assert!(Arc::ptr_eq(&paired_image, &newer));
+        assert!(paired_pacing.extends_picture);
+        assert_eq!(paired_pacing.picture_start, Some(ms(640)));
+        Ok(())
     }
 }

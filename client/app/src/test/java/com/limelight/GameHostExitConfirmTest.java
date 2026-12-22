@@ -37,6 +37,7 @@ public class GameHostExitConfirmTest {
     @Test
     public void everyHostExitConfirmIsTheRedOfHomesConfirms() {
         int[][] confirms = {
+                {R.string.stream_leave_and_quit, R.string.stream_leave_and_quit_confirm},
                 {R.string.stream_quit_game, R.string.stream_quit_game_confirm},
                 {R.string.stream_close_game, R.string.stream_close_game_confirm},
                 {R.string.stream_end_session, R.string.stream_end_session_confirm},

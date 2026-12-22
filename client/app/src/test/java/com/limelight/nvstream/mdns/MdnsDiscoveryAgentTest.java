@@ -80,6 +80,99 @@ public class MdnsDiscoveryAgentTest {
                 new Inet6Address[0]);
     }
 
+    private static class WakingPc implements MdnsDiscoveryListener {
+        final List<Runnable> retries = new ArrayList<>();
+        final List<String> probes = new ArrayList<>();
+        boolean ready;
+
+        @Override public boolean notifyComputerAdded(MdnsComputer computer) {
+            probes.add(computer.getName());
+            return ready;
+        }
+
+        @Override public void notifyDiscoveryFailure(Exception e) { throw new AssertionError(e); }
+
+        MdnsDiscoveryAgent agent() {
+            return new MdnsDiscoveryAgent(this) {
+                public void startDiscovery(int interval) { resetDiscovery(); }
+                public void stopDiscovery() { resetDiscovery(); }
+                @Override void retryLater(Runnable probe) { retries.add(probe); }
+            };
+        }
+    }
+
+    @Test
+    public void anAnnouncementBeforeServerInfoIsReadyGetsOneRecheck() throws Exception {
+        WakingPc pc = new WakingPc();
+        try (MdnsDiscoveryAgent agent = pc.agent()) {
+            agent.startDiscovery(1000);
+            announce(agent, "PC", "127.0.0.2");
+            announce(agent, "PC", "127.0.0.2");
+            assertEquals(1, pc.probes.size());
+            assertEquals(1, pc.retries.size());
+            pc.ready = true;
+            pc.retries.remove(0).run();
+            agent.stopDiscovery();
+            agent.startDiscovery(1000);
+            announce(agent, "PC", "127.0.0.2");
+            assertEquals("The retry's answer is remembered", 2, pc.probes.size());
+
+            pc.ready = false;
+            announce(agent, "Offline", "127.0.0.3");
+            pc.retries.remove(0).run();
+            assertEquals(Arrays.asList("PC", "PC", "Offline", "Offline"), pc.probes);
+            assertTrue("No repeated probes of an unreachable PC", pc.retries.isEmpty());
+        }
+    }
+
+    @Test
+    public void aLaterAnnouncementCanRecoverAfterBothAttemptsFail() throws Exception {
+        WakingPc pc = new WakingPc();
+        try (MdnsDiscoveryAgent agent = pc.agent()) {
+            agent.startDiscovery(1000);
+            pc.ready = true;
+            announce(agent, "PC", "127.0.0.1");
+            pc.ready = false;
+            announce(agent, "PC", "127.0.0.2");
+            for (int i = 0; i < 10; i++) announce(agent, "PC", "127.0.0.2");
+            assertEquals(1, pc.retries.size());
+            pc.retries.remove(0).run();
+            assertEquals(3, pc.probes.size());
+            assertTrue(pc.retries.isEmpty());
+
+            pc.ready = true;
+            announce(agent, "PC", "127.0.0.1");
+            assertEquals("The working interface is still remembered", 3, pc.probes.size());
+            announce(agent, "PC", "127.0.0.2");
+            announce(agent, "PC", "127.0.0.2");
+            assertEquals("A later update can reach the new lease without a goodbye", 4, pc.probes.size());
+            assertTrue(pc.retries.isEmpty());
+        }
+    }
+
+    @Test
+    public void aDeferredProbeCannotOutliveItsAnnouncement() throws Exception {
+        WakingPc pc = new WakingPc();
+        try (MdnsDiscoveryAgent agent = pc.agent()) {
+            agent.startDiscovery(1000);
+            announce(agent, "PC", "127.0.0.2");
+            announce(agent, "Other", "127.0.0.3");
+            agent.serviceLost("PC", agent.getDiscoveryGeneration());
+            announce(agent, "PC", "127.0.0.2");
+            pc.retries.get(0).run();
+            pc.retries.get(1).run();
+            assertEquals(Arrays.asList("PC", "Other", "PC", "Other"), pc.probes);
+
+            agent.stopDiscovery();
+            agent.startDiscovery(1000);
+            announce(agent, "PC", "127.0.0.2");
+            pc.retries.get(2).run();
+            agent.forgetAnsweredComputers();
+            pc.retries.get(3).run();
+            assertEquals("Stale timers cannot add a PC back", 5, pc.probes.size());
+        }
+    }
+
     @Test
     public void unspecifiedAndMulticastAddressesAreNotGlobalHosts() throws Exception {
         assertNull(MdnsDiscoveryAgent.getBestIpv6Address(new Inet6Address[] {

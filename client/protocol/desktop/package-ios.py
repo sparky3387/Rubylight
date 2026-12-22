@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a relocatable, ad-hoc-signed Nightjar.app (and optional sideloadable .ipa) for iOS / iPadOS."""
+"""Build a relocatable, ad-hoc-signed Nightjar.app (and optional sideloadable .ipa) for iOS / iPadOS or tvOS."""
 import argparse
 import json
 import os
@@ -10,15 +10,42 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import zlib
 
 DESKTOP = Path(__file__).resolve().parent
 WORKSPACE = DESKTOP.parent
 DESKTOP_MEDIA = WORKSPACE / "desktop-media"
 ROOT = WORKSPACE.parent
 
-BUNDLE_ID = "io.github.ramazankara.nightjar.ios"
-DEFAULT_DEPLOY_TARGET = "16.0"
 IOS_PREFIX_TAG = "NIGHTJAR_IOS_PREFIX="
+
+# What differs between the iPhone/iPad and the Apple TV build. tvOS is a tier 3 Rust target: it has no
+# prebuilt standard library, so it builds std itself on a nightly toolchain.
+PLATFORMS = {
+    "ios": {
+        "name": "iOS",
+        "sdks": ("iphoneos", "iphonesimulator"),
+        "deploy_env": "IPHONEOS_DEPLOYMENT_TARGET",
+        "default_deploy": "16.0",
+        "bundle_id": "io.github.ramazankara.nightjar.ios",
+        "plist_platforms": ("iPhoneOS", "iPhoneSimulator"),
+        "macho": ("IOS", "IOSSIMULATOR"),
+        "cargo_args": [],
+    },
+    "tvos": {
+        "name": "tvOS",
+        "sdks": ("appletvos", "appletvsimulator"),
+        "deploy_env": "TVOS_DEPLOYMENT_TARGET",
+        "default_deploy": "17.0",
+        "bundle_id": "io.github.ramazankara.nightjar.tvos",
+        "plist_platforms": ("AppleTVOS", "AppleTVSimulator"),
+        "macho": ("TVOS", "TVOSSIMULATOR"),
+        "cargo_args": ["-Zbuild-std=std,panic_abort"],
+    },
+}
+TVOS_TOOLCHAIN = os.environ.get("NIGHTJAR_TVOS_TOOLCHAIN", "nightly")
+# Obsidian Ruby, the launch screen's colour, behind the Apple TV icon and Top Shelf art.
+BACKGROUND_RGB = (0x14, 0x16, 0x1F)
 
 
 def parse_version_tuple(version):
@@ -46,6 +73,9 @@ RUST_TARGETS = {
     ("iphoneos", "arm64"): "aarch64-apple-ios",
     ("iphonesimulator", "arm64"): "aarch64-apple-ios-sim",
     ("iphonesimulator", "x86_64"): "x86_64-apple-ios",
+    ("appletvos", "arm64"): "aarch64-apple-tvos",
+    ("appletvsimulator", "arm64"): "aarch64-apple-tvos-sim",
+    ("appletvsimulator", "x86_64"): "x86_64-apple-tvos",
 }
 
 # Minimal full-screen LaunchScreen storyboard in Obsidian Ruby (#14161F) so iOS launches at native
@@ -118,20 +148,57 @@ def build_info_plist(
     simulator,
     extra_icon_plist=None,
     has_asset_catalog=True,
+    platform="ios",
 ):
-    """Constructs the iOS/iPadOS Info.plist dictionary."""
+    """Constructs the iOS/iPadOS or tvOS Info.plist dictionary."""
     short_version = version
     bundle_version = version.split("-")[0]
+    spec = PLATFORMS[platform]
+    if platform == "tvos":
+        info = {
+            "CFBundleExecutable": "nightjar",
+            "CFBundleName": "Nightjar",
+            "CFBundleDisplayName": "Nightjar",
+            "CFBundleIdentifier": spec["bundle_id"],
+            "CFBundlePackageType": "APPL",
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleShortVersionString": short_version,
+            "CFBundleVersion": bundle_version,
+            "CFBundleSupportedPlatforms": [spec["plist_platforms"][1 if simulator else 0]],
+            "LSRequiresIPhoneOS": True,
+            "MinimumOSVersion": deploy,
+            "UIDeviceFamily": [3],
+            "UIRequiredDeviceCapabilities": ["arm64"],
+            # The Siri Remote is a micro gamepad; DualSense, Xbox and MFi pads are extended ones.
+            "GCSupportedGameControllers": [
+                {"ProfileName": "ExtendedGamepad"},
+                {"ProfileName": "MicroGamepad"},
+            ],
+            "GCSupportsControllerUserInteraction": True,
+            "NSLocalNetworkUsageDescription": (
+                "Discover and stream from the gaming PCs you pair with Nightjar."
+            ),
+            "NSBonjourServices": ["_nvstream._tcp"],
+            "CFBundleURLTypes": [
+                {
+                    "CFBundleURLName": "Rubylight pairing",
+                    "CFBundleURLSchemes": ["rubylight"],
+                }
+            ],
+        }
+        if has_asset_catalog:
+            info.update(extra_icon_plist or {})
+        return info
     info = {
         "CFBundleExecutable": "nightjar",
         "CFBundleName": "Nightjar",
         "CFBundleDisplayName": "Nightjar",
-        "CFBundleIdentifier": BUNDLE_ID,
+        "CFBundleIdentifier": spec["bundle_id"],
         "CFBundlePackageType": "APPL",
         "CFBundleInfoDictionaryVersion": "6.0",
         "CFBundleShortVersionString": short_version,
         "CFBundleVersion": bundle_version,
-        "CFBundleSupportedPlatforms": ["iPhoneSimulator" if simulator else "iPhoneOS"],
+        "CFBundleSupportedPlatforms": [spec["plist_platforms"][1 if simulator else 0]],
         "LSRequiresIPhoneOS": True,
         "MinimumOSVersion": deploy,
         "UIDeviceFamily": [1, 2],
@@ -268,6 +335,121 @@ def compile_assets_and_storyboard(app, work, deploy, sdk):
     return extra_plist, has_asset_catalog
 
 
+def solid_png(path, width, height, rgb):
+    """Writes an opaque single-colour PNG (the back layer of the parallax icon)."""
+    row = b"\x00" + bytes(rgb) * width
+    raw = zlib.compress(row * height, 9)
+
+    def chunk(kind, data):
+        body = kind + data
+        return len(data).to_bytes(4, "big") + body + zlib.crc32(body).to_bytes(4, "big")
+
+    header = width.to_bytes(4, "big") + height.to_bytes(4, "big") + b"\x08\x02\x00\x00\x00"
+    path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", header) + chunk(b"IDAT", raw) + chunk(b"IEND", b""))
+
+
+def centered_icon_png(source, path, width, height, icon_height):
+    """Scales the square app icon to `icon_height` and centres it on a `width`x`height` background."""
+    colour = "".join(f"{c:02X}" for c in BACKGROUND_RGB)
+    subprocess.run(["sips", "-z", str(icon_height), str(icon_height), str(source), "--out", str(path)],
+                   check=True, capture_output=True)
+    subprocess.run(["sips", "--padToHeightWidth", str(height), str(width), "--padColor", colour, str(path)],
+                   check=True, capture_output=True)
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def imageset(directory, images):
+    """An .imageset of `(scale, width, height, make)` entries, `make(path, width, height)` drawing each."""
+    entries = []
+    for scale, width, height, make in images:
+        name = f"{scale}.png"
+        directory.mkdir(parents=True, exist_ok=True)
+        make(directory / name, width, height)
+        entries.append({"filename": name, "idiom": "tv", "scale": scale})
+    write_json(directory / "Contents.json", {"images": entries, "info": {"author": "xcode", "version": 1}})
+
+
+def compile_tv_brand_assets(app, work, deploy, sdk):
+    """Compiles the Apple TV icon (a two-layer parallax image stack) and Top Shelf art into Assets.car."""
+    source = DESKTOP / "packaging/icons/ios/1024.png"
+    xcassets = work / "Assets.xcassets"
+    write_json(xcassets / "Contents.json", {"info": {"author": "xcode", "version": 1}})
+    brand = xcassets / "App Icon & Top Shelf Image.brandassets"
+    info = {"author": "xcode", "version": 1}
+
+    def back(path, width, height):
+        solid_png(path, width, height, BACKGROUND_RGB)
+
+    def front(path, width, height):
+        centered_icon_png(source, path, width, height, round(height * 0.8))
+
+    def stack(name, sizes):
+        directory = brand / f"{name}.imagestack"
+        for layer, make in (("Front", front), ("Back", back)):
+            imageset(
+                directory / f"{layer}.imagestacklayer/Content.imageset",
+                [(scale, w, h, make) for scale, w, h in sizes],
+            )
+            write_json(directory / f"{layer}.imagestacklayer/Contents.json", {"info": info})
+        write_json(
+            directory / "Contents.json",
+            {"layers": [{"filename": "Front.imagestacklayer"}, {"filename": "Back.imagestacklayer"}], "info": info},
+        )
+
+    stack("App Icon", [("1x", 400, 240), ("2x", 800, 480)])
+    stack("App Icon - App Store", [("1x", 1280, 768)])
+    imageset(brand / "Top Shelf Image.imageset", [("1x", 1920, 720, front), ("2x", 3840, 1440, front)])
+    imageset(brand / "Top Shelf Image Wide.imageset", [("1x", 2320, 720, front), ("2x", 4640, 1440, front)])
+    write_json(
+        brand / "Contents.json",
+        {
+            "assets": [
+                {"filename": "App Icon - App Store.imagestack", "idiom": "tv", "role": "primary-app-icon", "size": "1280x768"},
+                {"filename": "App Icon.imagestack", "idiom": "tv", "role": "primary-app-icon", "size": "400x240"},
+                {"filename": "Top Shelf Image Wide.imageset", "idiom": "tv", "role": "top-shelf-image-wide", "size": "2320x720"},
+                {"filename": "Top Shelf Image.imageset", "idiom": "tv", "role": "top-shelf-image", "size": "1920x720"},
+            ],
+            "info": info,
+        },
+    )
+
+    partial_plist = work / "actool-partial.plist"
+    res = subprocess.run(
+        [
+            "xcrun", "actool", "--compile", str(app),
+            "--platform", sdk,
+            "--minimum-deployment-target", deploy,
+            "--target-device", "tv",
+            "--app-icon", "App Icon & Top Shelf Image",
+            "--output-partial-info-plist", str(partial_plist),
+            str(xcassets),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode == 0 and partial_plist.is_file() and (app / "Assets.car").is_file():
+        return plistlib.loads(partial_plist.read_bytes()), True
+    # Without an icon the app still installs and runs; the Home Screen shows a placeholder.
+    sys.stderr.write(f"warning: actool failed ({res.returncode}): {res.stderr.strip()} {res.stdout.strip()}\n")
+    return {}, False
+
+
+def sdk_build_keys(sdk):
+    """The DT* keys Xcode writes into every app's Info.plist. Sideloading signers read DTPlatformName
+    to pick the provisioning profile's platform: without it an Apple TV app gets an iOS profile."""
+    version = output("xcrun", "--sdk", sdk, "--show-sdk-version")
+    return {
+        "DTPlatformName": sdk,
+        "DTPlatformVersion": version,
+        "DTSDKName": f"{sdk}{version}",
+        "DTSDKBuild": output("xcrun", "--sdk", sdk, "--show-sdk-build-version"),
+    }
+
+
 def copy_licenses(notices, prefix):
     """Copies GPL/third-party notices and FFmpeg patches into the bundle's Licenses/ directory."""
     notices.mkdir(parents=True, exist_ok=True)
@@ -275,6 +457,7 @@ def copy_licenses(notices, prefix):
     shutil.copy2(ROOT / "CONTRIBUTORS.md", notices)
     shutil.copy2(DESKTOP / "assets/Figtree-OFL.txt", notices)
     shutil.copy2(DESKTOP / "assets/NOTICE-SONORA.txt", notices)
+    shutil.copy2(DESKTOP / "assets/NOTICE-DECODERS.txt", notices)
     shutil.copy2(ROOT / "app/src/main/assets/pyrowave_notices.txt", notices)
     for notice in ("NOTICE-FSR1.txt", "NOTICE-SGSR1.txt"):
         shutil.copy2(ROOT / "app/src/main/assets" / notice, notices)
@@ -282,13 +465,27 @@ def copy_licenses(notices, prefix):
     shutil.copy2(DESKTOP_MEDIA / "ios-deps.sh", notices / "media-sources.sh")
 
 
+def ios_build_env(base, triple, deploy, deploy_env="IPHONEOS_DEPLOYMENT_TARGET"):
+    env = dict(base, **{deploy_env: deploy})
+    if triple == "x86_64-apple-ios":
+        # openh264-sys2 0.9.10 prefixes NASM symbols for macOS but misses Intel
+        # iOS Simulator. Use its portable C++ fallback on this simulator only.
+        env["OPENH264_NO_ASM"] = "1"
+    return env
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--debug", action="store_true", help="bundle a debug build")
     parser.add_argument(
+        "--tvos",
+        action="store_true",
+        help="build the Apple TV app (appletvos / appletvsimulator) instead of the iPhone and iPad one",
+    )
+    parser.add_argument(
         "--simulator",
         action="store_true",
-        help="build for the iOS Simulator (iphonesimulator) instead of a physical device (iphoneos)",
+        help="build for the Simulator (iphonesimulator / appletvsimulator) instead of a physical device",
     )
     parser.add_argument(
         "--arch",
@@ -303,22 +500,27 @@ def main():
     )
     parser.add_argument(
         "--deploy-target",
-        default=os.environ.get("IPHONEOS_DEPLOYMENT_TARGET", DEFAULT_DEPLOY_TARGET),
-        help=f"minimum iOS version (default: {DEFAULT_DEPLOY_TARGET})",
+        help="minimum OS version (default: $IPHONEOS_DEPLOYMENT_TARGET or 16.0 for iOS, "
+        "$TVOS_DEPLOYMENT_TARGET or 17.0 for tvOS)",
     )
     args = parser.parse_args()
 
+    platform = "tvos" if args.tvos else "ios"
+    spec = PLATFORMS[platform]
     if sys.platform != "darwin":
-        parser.error("build the iOS app on macOS with Xcode installed")
-    sdk = "iphonesimulator" if args.simulator else "iphoneos"
+        parser.error(f"build the {spec['name']} app on macOS with Xcode installed")
+    sdk = spec["sdks"][1 if args.simulator else 0]
     if (sdk, args.arch) not in RUST_TARGETS:
         parser.error(f"unsupported SDK/architecture combination: {sdk} / {args.arch}")
     if args.simulator and args.ipa:
-        parser.error("--ipa is only for physical device (iphoneos) builds, not --simulator")
+        parser.error(f"--ipa is only for physical device ({spec['sdks'][0]}) builds, not --simulator")
+    if platform == "tvos":
+        # Every cargo and rustc call below (metadata, sysroot, build) uses the std-building toolchain.
+        os.environ["RUSTUP_TOOLCHAIN"] = TVOS_TOOLCHAIN
 
     triple = RUST_TARGETS[(sdk, args.arch)]
     profile = "debug" if args.debug else "release"
-    deploy = args.deploy_target
+    deploy = args.deploy_target or os.environ.get(spec["deploy_env"]) or spec["default_deploy"]
     target_root = Path(
         json.loads(output("cargo", "metadata", "--no-deps", "--format-version=1"))["target_directory"]
     )
@@ -329,7 +531,7 @@ def main():
     lock = (target_root / ".ios-package.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX)
 
-    env = dict(os.environ, IPHONEOS_DEPLOYMENT_TARGET=deploy)
+    env = ios_build_env(os.environ, triple, deploy, spec["deploy_env"])
     log = target_root / f"ios-deps-{sdk}-{args.arch}.log"
     with log.open("w", encoding="utf-8") as stream:
         result = subprocess.run(
@@ -369,7 +571,7 @@ def main():
     ]
     flags = [f"--remap-path-prefix={source}={public}" for source, public in roots]
     flags += ["-C", "link-arg=-ObjC"]
-    config = """target.'cfg(target_os = "ios")'.rustflags = """ + json.dumps(flags)
+    config = f"""target.'cfg(target_os = "{platform}")'.rustflags = """ + json.dumps(flags)
 
     command = [
         "cargo",
@@ -382,9 +584,13 @@ def main():
         "--target",
         triple,
         "--message-format=json-render-diagnostics",
+        *spec["cargo_args"],
     ]
     if not args.debug:
         command.append("--release")
+    elif args.simulator and os.environ.get("GITHUB_ACTIONS") == "true":
+        # The simulator smoke test only needs to launch the app. It has no CPU rendering suite.
+        command += ["--config", "profile.dev.package.nightjar-desktop-ui.opt-level=0"]
 
     build = subprocess.run(command, env=env, cwd=WORKSPACE, check=True, stdout=subprocess.PIPE, text=True)
     messages = (json.loads(line) for line in build.stdout.splitlines() if line.startswith("{"))
@@ -410,17 +616,20 @@ def main():
         if slices != [args.arch]:
             raise RuntimeError(f"{binary.name} has architectures {slices}, expected {args.arch}")
         plat, minos = build_platform_and_minos(binary)
-        expected_plat = "IOSSIMULATOR" if args.simulator else "IOS"
+        expected_plat = spec["macho"][1 if args.simulator else 0]
         if plat != expected_plat:
             raise RuntimeError(f"{binary.name} has Mach-O platform {plat}, expected {expected_plat}")
         requested_minos = parse_version_tuple(deploy)
         if minos > requested_minos:
-            raise RuntimeError(f"{binary.name} requires iOS {minos}, newer than requested {deploy}")
+            raise RuntimeError(f"{binary.name} requires {spec['name']} {minos}, newer than requested {deploy}")
         for dep in dependencies(binary):
             if not dep.startswith(("/usr/lib/", "/System/Library/")):
                 raise RuntimeError(f"{binary.name} dynamically links non-system library: {dep}")
 
-        extra_icon_plist, has_asset_catalog = compile_assets_and_storyboard(app, work, deploy, sdk)
+        if platform == "tvos":
+            extra_icon_plist, has_asset_catalog = compile_tv_brand_assets(app, work, deploy, sdk)
+        else:
+            extra_icon_plist, has_asset_catalog = compile_assets_and_storyboard(app, work, deploy, sdk)
         copy_licenses(app / "Licenses", prefix)
 
         info = build_info_plist(
@@ -429,7 +638,9 @@ def main():
             simulator=args.simulator,
             extra_icon_plist=extra_icon_plist,
             has_asset_catalog=has_asset_catalog,
+            platform=platform,
         )
+        info.update(sdk_build_keys(sdk))
         with (app / "Info.plist").open("wb") as plist_file:
             plistlib.dump(info, plist_file, fmt=plistlib.FMT_BINARY)
 
@@ -437,7 +648,7 @@ def main():
         subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
 
-        ipa_path = work / f"Nightjar-{version}-ios-{args.arch}.ipa"
+        ipa_path = work / f"Nightjar-{version}-{platform}-{args.arch}.ipa"
         if args.ipa:
             payload = work / "Payload"
             payload.mkdir()

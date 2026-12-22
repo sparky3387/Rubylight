@@ -25,6 +25,16 @@ fn streaming(h: &Shared) -> bool {
         .values()
         .any(|session| session.launch.role == Role::Stream && !session.stopping())
 }
+/// Whether a monitor or input-only session is live: it holds no app, so
+/// the tray icon stays Ready, but the tooltip says a session is there.
+fn monitor_or_input(h: &Shared) -> bool {
+    h.sessions
+        .lock()
+        .unwrap()
+        .active
+        .values()
+        .any(|session| session.launch.role != Role::Stream && !session.stopping())
+}
 fn application_finished(h: &Shared) -> Option<AppStop<'static>> {
     application_finished_with(
         h,
@@ -48,13 +58,17 @@ fn application_finished_with(
     // Asked even with a stream: that one closes the window of the device that came back.
     let awaited = h.game_awaited(streaming);
     let connected = streaming || awaited || h.quick_suspend.suspended();
-    let scan_for = {
+    let (scan_for, watch_target, adopted_target) = {
         let mut current = h.current_app.lock().unwrap();
         let app = current.as_mut()?;
         if app.connection_state(connected) {
             return Some(AppStop::Paused);
         }
-        app.wants_processes().then(|| app.generation.clone())
+        (
+            app.wants_processes().then(|| app.generation.clone()),
+            app.precheck_watch_game(),
+            app.precheck_adopted(),
+        )
     };
     let scan = match scan_for
         .as_deref()
@@ -91,6 +105,19 @@ fn application_finished_with(
         }
         None => None,
     };
+    let mut prechecked_watch = watch_target.map(|(generation, pids, mut processes)| {
+        processes.extend(crate::process::RunningApp::collect_watched_pids(
+            &pids,
+            &image_path,
+        ));
+        (generation, processes)
+    });
+    let prechecked_adopted = adopted_target.map(|(generation, processes)| {
+        (
+            generation,
+            crate::game_settings::verified_running(&processes),
+        )
+    });
     h.current_app
         .lock()
         .unwrap()
@@ -100,7 +127,14 @@ fn application_finished_with(
             let scan = scan
                 .as_ref()
                 .filter(|_| scan_for.as_deref() == Some(app.generation.as_str()));
-            match app.exited(scan) {
+            let watched = prechecked_watch.take().and_then(|(generation, processes)| {
+                (generation == app.generation).then_some(processes)
+            });
+            let adopted_running = prechecked_adopted
+                .as_ref()
+                .filter(|(generation, _)| generation == &app.generation)
+                .map(|(_, running)| *running);
+            match app.exited_prechecked(scan, watched, adopted_running) {
                 Ok(finished) => finished,
                 Err(error) => {
                     tracing::warn!(%error, "application exit check failed");
@@ -186,9 +220,11 @@ fn user_action(h: &Shared, action: Action, web_port: u16) {
                 tracing::warn!(%error, page, "could not open the administration console");
             }
         }
+        Action::DisconnectWork => crate::workstation::local::disconnect(h),
         Action::StopSessions => {
             let h = h.clone();
             tokio::task::spawn_blocking(move || {
+                h.stop_launch(|_| true);
                 let _transition = h.launch_transition.lock().unwrap();
                 release_displays(&h);
             });
@@ -198,6 +234,7 @@ fn user_action(h: &Shared, action: Action, web_port: u16) {
             let h = h.clone();
             // Stopping the app waits for it to exit.
             tokio::task::spawn_blocking(move || {
+                h.stop_launch(|_| true);
                 let _transition = h.launch_transition.lock().unwrap();
                 // While the stream a move waited for still runs: see `Host::stop_app`.
                 h.settle_move();
@@ -223,13 +260,6 @@ fn user_action(h: &Shared, action: Action, web_port: u16) {
                 match crate::settings_backup::export_from_tray(&h) {
                     Ok(path) => {
                         tracing::info!(path = %path.display(), "settings backed up from the tray");
-                        butterpollo_win_io::tray::notify(
-                            "Settings backed up",
-                            &format!(
-                                "Saved to {}. Pairing identity and sign-in are not in it.",
-                                path.display()
-                            ),
-                        );
                     }
                     Err(error) => {
                         tracing::warn!(error = %format!("{error:#}"), "the tray settings backup failed");
@@ -346,14 +376,24 @@ fn show_app(h: &Shared, tray: &mut butterpollo_session::tray::Tracker) {
         None
     };
     butterpollo_win_io::tray::set_live_bitrate(live_bitrate);
+    let extra = monitor_or_input(h);
     let current = butterpollo_session::tray::Status {
         app,
         streaming: is_streaming,
+        active: is_streaming || extra,
     };
     let Some(_) = tray.update(current) else {
         return;
     };
-    butterpollo_win_io::tray::show_app(tray.icon(), tray.app(), tray.summary().as_deref());
+    // A monitor/input session surfaces in the tooltip only: the tracker's
+    // streaming flag (and its pause notices) still means a Stream role.
+    let summary = match (tray.summary(), extra) {
+        (Some(summary), true) => Some(format!("{summary} (+ monitor/input)")),
+        (Some(summary), false) => Some(summary),
+        (None, true) => Some("Monitor or input session".to_owned()),
+        (None, false) => None,
+    };
+    butterpollo_win_io::tray::show_app(tray.icon(), tray.app(), summary.as_deref());
 }
 /// End every stream and remote monitor and release the displays they held,
 /// which removes the virtual displays and restores the layout.
@@ -470,6 +510,7 @@ fn idle(h: &Shared) -> bool {
         && h.app_audio.lock().unwrap().is_none()
         && h.app_display.lock().unwrap().is_empty()
         && h.monitors.lock().unwrap().is_empty()
+        && !h.curtain.up()
         && !matches!(
             h.updates.lock().unwrap()["phase"].as_str(),
             Some("waiting" | "downloading" | "ready" | "installing")
@@ -488,10 +529,20 @@ fn idle_until(now: Instant, timers: impl IntoIterator<Item = Instant>) -> Instan
 }
 /// Hands each tray action on, and wakes the idle loop for it, from a thread that ends with the
 /// tray.
-fn forward_actions(actions: Receiver<Action>, wake: Arc<Notify>) -> Receiver<Action> {
+fn forward_actions(
+    actions: Receiver<Action>,
+    wake: Arc<Notify>,
+    host: &Shared,
+) -> Receiver<Action> {
+    let weak = Arc::downgrade(host);
     let (forward, forwarded) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         for action in actions {
+            if matches!(action, Action::DisconnectWork) {
+                let Some(host) = weak.upgrade() else { return };
+                crate::workstation::local::disconnect(&host);
+                continue;
+            }
             if forward.send(action).is_err() {
                 return;
             }
@@ -575,11 +626,6 @@ pub async fn maintain(
     web_port: u16,
 ) {
     {
-        // Rubylight 3.0's AMDNR download serves nothing any more.
-        let h = h.clone();
-        tokio::task::spawn_blocking(move || crate::neural::clear_legacy_cache(&h));
-    }
-    {
         // Installing Steam Streaming Speakers and waiting for their endpoint took seconds in the
         // first launch's audio route. This runs off the launch path: it holds no route lock, a
         // launch that starts meanwhile never waits for it, and a route's snapshot keeps the user's
@@ -590,30 +636,33 @@ pub async fn maintain(
             butterpollo_win_io::audio_route::warm_steam_speakers(&config, &directory);
         });
     }
+    {
+        let h = h.clone();
+        tokio::spawn(async move {
+            crate::lossless::recover_on_startup_task(h).await;
+        });
+    }
     let mut update_at = Some(Instant::now());
     // The settings revision the release check last read: a save can change
     // the interval, and it wakes the loop, so the check follows the revision
     // instead of looking every second.
     let mut settings_version = h.config_version.load(Ordering::Acquire);
-    // The pending Neural Rendering removals retry on their own cadence; the
-    // first look asks whether any are recorded.
-    let mut removal_at = Instant::now();
     let mut steam_at = Instant::now() + Duration::from_secs(5);
-    let mut launcher_at = Instant::now();
-    let launcher_reading = Arc::new(AtomicBool::new(false));
     // A launched game's window brought back after a mode switch left it minimised or behind its
-    // store client (issue #131): every couple of seconds while an app runs, off the stream's
-    // thread, and only while a look can still do anything.
-    let mut focus_at = Instant::now() + crate::launch_focus::EVERY;
-    let focus_reading = Arc::new(AtomicBool::new(false));
+    // store client (issue #131), plus launcher prompts and curtain state: run in one exclusive
+    // pass sharing a single OS process/window snapshot per tick.
+    let mut look_at = Instant::now();
+    let looking = Arc::new(AtomicBool::new(false));
     let mut wake_at = Instant::now();
     let waking = Arc::new(AtomicBool::new(false));
     let library_ticking = Arc::new(AtomicBool::new(false));
     let covers_fetching = Arc::new(AtomicBool::new(false));
     let updating = Arc::new(AtomicBool::new(false));
     let mut display_recovery = DisplayRecoveryRetry::default();
+    let mut deferred_limiter = DeferredLimiter::default();
     let mut library_tick_watch = LibraryTickWatch::default();
     let mut hotkey = RestoreHotkey::default();
+    let mut work_owner = crate::workstation::local::Owner::default();
     let mut tray = butterpollo_session::tray::Tracker::default();
     let mut auto_lock = crate::auto_lock::Watch::default();
     let mut housekeeping: Option<tokio::task::JoinHandle<()>> = None;
@@ -630,7 +679,7 @@ pub async fn maintain(
     // was powered off at stream end (issue #200). Idle when nothing is pending.
     let _audio_restore_watch =
         butterpollo_win_io::audio_route::PendingRestoreWatch::start(h.directory.clone());
-    let actions = actions.map(|actions| forward_actions(actions, wake.clone()));
+    let actions = actions.map(|actions| forward_actions(actions, wake.clone(), &h));
     while !h.stop.load(Ordering::Acquire) {
         if stop_signal.requested() {
             tracing::info!("service requested host shutdown");
@@ -673,19 +722,18 @@ pub async fn maintain(
             // an unchanged journal.
             spawn_session_tick(&h, &ticking);
             start_deferred(&h);
+            deferred_limiter.poll(&h, Instant::now());
         }
         hotkey.poll(&h);
-        if Instant::now() >= launcher_at && !resting {
-            launcher_at = crate::launch_curtain::next_look(&h, crate::launcher_watch::EVERY);
+        work_owner.poll(&h);
+        if Instant::now() >= look_at && !resting {
+            look_at = crate::launch_curtain::next_look(&h, crate::launch_focus::EVERY);
             let h = h.clone();
-            spawn_exclusive(&launcher_reading, move || crate::launcher_watch::watch(&h));
-        }
-        if Instant::now() >= focus_at && !resting {
-            focus_at = crate::launch_curtain::next_look(&h, crate::launch_focus::EVERY);
-            let h = h.clone();
-            spawn_exclusive(&focus_reading, move || {
-                crate::launch_focus::watch(&h);
-                crate::launch_curtain::tick(&h);
+            spawn_exclusive(&looking, move || {
+                let mut desktop: crate::launch_focus::DesktopSnapshot = Default::default();
+                crate::launcher_watch::watch_with(&h, &mut desktop);
+                crate::launch_focus::watch_with(&h, &mut desktop);
+                crate::launch_curtain::tick_with(&h, &mut desktop);
             });
         }
         if Instant::now() >= wake_at {
@@ -725,13 +773,6 @@ pub async fn maintain(
             }
             update_at = crate::updater::next_deadline(&h);
         }
-        if Instant::now() >= removal_at {
-            if crate::neural::removal_due(&h) {
-                let h = h.clone();
-                tokio::task::spawn_blocking(move || crate::neural::remove_pending(&h));
-            }
-            removal_at = crate::neural::removal_due_at(&h);
-        }
         // Poll the updater only when an update is in flight or its periodic
         // tidy/report housekeeping is due, never on every 100 ms streaming tick.
         if crate::updater::active(&h) || crate::updater::housekeeping_due() {
@@ -740,29 +781,45 @@ pub async fn maintain(
             spawn_exclusive(&updating, move || crate::updater::poll(&h));
         }
         auto_lock.poll(&h);
+        let now = Instant::now();
         let recovery_pending = butterpollo_win_display::display_recovery::has_pending();
-        let session_ready = if display_recovery.needs_session_check(recovery_pending, resting) {
-            tokio::task::spawn_blocking(recovery_session_ready)
+        display_recovery.drain_result(now);
+        if !recovery_pending {
+            display_recovery.reset();
+        }
+        if display_recovery.needs_session_check(now, recovery_pending, resting) {
+            let session_ready = tokio::task::spawn_blocking(recovery_session_ready)
                 .await
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        display_recovery.poll(
-            Instant::now(),
-            recovery_pending,
-            resting,
-            || session_ready,
-            |active, result| {
-                let wake = wake.clone();
-                spawn_exclusive(&active, move || {
-                    let outcome = butterpollo_win_display::display_recovery::recover_pending()
-                        .map_err(|error| format!("{error:#}"));
-                    *result.lock().unwrap() = Some(outcome);
-                    wake.notify_one();
-                });
-            },
-        );
+                .unwrap_or(false);
+            // Re-check `idle(&h)` after awaiting `recovery_session_ready` and serialize
+            // `recover_pending()` behind `launch_transition` so a concurrent launch cannot
+            // race with startup display restoration.
+            let still_resting = idle(&h);
+            display_recovery.poll(
+                now,
+                recovery_pending,
+                still_resting,
+                || session_ready,
+                |active, result| {
+                    let wake = wake.clone();
+                    let host = h.clone();
+                    spawn_exclusive(&active, move || {
+                        let Ok(_transition) = host.launch_transition.try_lock() else {
+                            wake.notify_one();
+                            return;
+                        };
+                        if !idle(&host) {
+                            wake.notify_one();
+                            return;
+                        }
+                        let outcome = butterpollo_win_display::display_recovery::recover_pending()
+                            .map_err(|error| format!("{error:#}"));
+                        *result.lock().unwrap() = Some(outcome);
+                        wake.notify_one();
+                    });
+                },
+            );
+        }
         if actions.is_some() {
             show_app(&h, &mut tray);
             butterpollo_win_io::tray::release_overdue_notices();
@@ -788,17 +845,17 @@ pub async fn maintain(
             .then(butterpollo_win_io::tray::notices_due)
             .flatten();
         // Each job's own deadline: the release check, the updater's tidy and
-        // report, the pending removals' retry, the library and cover checks,
-        // the sleep-after-idle look, and the tray's notices. The loop rests
-        // until the earliest of them, or until an event wakes it.
+        // report, the library and cover checks, the sleep-after-idle look,
+        // and the tray's notices. The loop rests until the earliest of them,
+        // or until an event wakes it.
         let timers = [
             update_at,
             Some(crate::updater::housekeeping_at()),
-            Some(removal_at),
             Some(wake_at),
             Some(steam_at),
             notices,
             auto_lock.due(),
+            work_owner.due(),
             display_recovery.due(butterpollo_win_display::display_recovery::has_pending()),
         ];
         let at = idle_until(Instant::now(), timers.into_iter().flatten());
@@ -863,10 +920,19 @@ impl DisplayRecoveryRetry {
         }
     }
 
-    fn needs_session_check(&self, pending: bool, resting: bool) -> bool {
-        pending && resting && !self.active.load(Ordering::Acquire)
+    fn reset(&mut self) {
+        self.waiting_for_session = false;
+        self.next_at = None;
     }
 
+    fn needs_session_check(&self, now: Instant, pending: bool, resting: bool) -> bool {
+        pending
+            && resting
+            && !self.active.load(Ordering::Acquire)
+            && self.next_at.is_none_or(|at| now >= at)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn poll(
         &mut self,
         now: Instant,
@@ -880,8 +946,7 @@ impl DisplayRecoveryRetry {
     ) {
         self.drain_result(now);
         if !pending {
-            self.waiting_for_session = false;
-            self.next_at = None;
+            self.reset();
             return;
         }
         if !resting || self.active.load(Ordering::Acquire) {
@@ -910,6 +975,123 @@ impl DisplayRecoveryRetry {
     fn due(&self, pending: bool) -> Option<Instant> {
         pending.then_some(self.next_at).flatten()
     }
+}
+
+/// Polls a deferred pre-sign-in RTSS frame limiter once per second off the async
+/// thread and refreshes active stream warnings once it finishes.
+#[derive(Default)]
+struct DeferredLimiter {
+    next_check: Option<Instant>,
+    active: Arc<AtomicBool>,
+}
+
+impl DeferredLimiter {
+    const CHECK_INTERVAL: Duration = Duration::from_secs(1);
+
+    fn poll(&mut self, h: &Shared, now: Instant) {
+        self.poll_with(
+            now,
+            butterpollo_win_io::limiter::pending_sign_in(),
+            |active| {
+                let h = h.clone();
+                spawn_exclusive(active, move || {
+                    if butterpollo_win_io::limiter::try_apply_pending_sign_in()
+                        == butterpollo_win_io::limiter::SignInApply::Finished
+                    {
+                        refresh_limiter_warnings(&h);
+                    }
+                });
+            },
+        );
+    }
+
+    fn poll_with(&mut self, now: Instant, pending: bool, spawn: impl FnOnce(&Arc<AtomicBool>)) {
+        if !pending {
+            self.next_check = None;
+            return;
+        }
+        if self.active.load(Ordering::Acquire) {
+            return;
+        }
+        if self.next_check.is_some_and(|at| now < at) {
+            return;
+        }
+        self.next_check = Some(now + Self::CHECK_INTERVAL);
+        spawn(&self.active);
+    }
+}
+
+/// Serializes all `"display_limiter"` warning updates across stream setup, deferred
+/// sign-in completion, and live retarget completion so an older read of limiter state
+/// cannot overwrite a newer refresh. Lock order is strictly this lock -> session,
+/// display, or limiter read locks.
+pub(crate) fn with_limiter_warning_lock<R>(f: impl FnOnce() -> R) -> R {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap();
+    f()
+}
+
+pub(crate) fn refresh_limiter_warnings(h: &Shared) {
+    refresh_limiter_warnings_with(h, butterpollo_win_io::limiter::current_warning);
+}
+
+fn refresh_limiter_warnings_with(
+    h: &Shared,
+    warning_for: impl Fn(&butterpollo_media_policy::framegen::Policy, bool) -> Option<String>,
+) {
+    with_limiter_warning_lock(|| {
+        let launches: Vec<crate::state::Launch> = {
+            let sessions = h.sessions.lock().unwrap();
+            sessions
+                .active
+                .values()
+                .filter(|session| {
+                    session.launch.role != Role::InputOnly
+                        && session.launch.nucleus.is_none()
+                        && !session.stopping()
+                })
+                .map(|session| session.launch.clone())
+                .chain(
+                    sessions
+                        .pending
+                        .values()
+                        .filter(|launch| launch.role != Role::InputOnly && launch.nucleus.is_none())
+                        .cloned(),
+                )
+                .collect()
+        };
+        for launch in launches {
+            let framegen = launch
+                .preparation
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|prep| prep.prepared().display.framegen())
+                .or_else(|| launch.limiter_policy.lock().unwrap().clone())
+                .or_else(|| {
+                    (launch.role == Role::Stream)
+                        .then(|| {
+                            h.app_display
+                                .lock()
+                                .unwrap()
+                                .get(&launch.client.uuid)
+                                .map(|(lease, _)| lease.framegen())
+                        })
+                        .flatten()
+                });
+            let Some(policy) = framegen else {
+                continue;
+            };
+            let explicit = crate::stream::effective_config(h, &launch).is_ok_and(|c| {
+                butterpollo_media_policy::framegen::limiter_mode(&c)
+                    == butterpollo_media_policy::framegen::LimiterMode::Always
+            });
+            match warning_for(&policy, explicit) {
+                Some(message) => launch.warnings.set("display_limiter", message),
+                None => launch.warnings.clear("display_limiter"),
+            }
+        }
+    });
 }
 
 #[cfg(test)]

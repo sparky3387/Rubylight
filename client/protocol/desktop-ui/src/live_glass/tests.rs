@@ -1,6 +1,6 @@
 use super::*;
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
-use egui::{pos2, Color32};
+use egui::{Color32, pos2};
 
 fn mesh(rects: &[(Rect, Color32)]) -> ClippedPrimitive {
     let mut m = Mesh::default();
@@ -83,7 +83,11 @@ fn a_clip_change_on_content_under_the_chrome_changes_the_print() {
         content.clip_rect = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, bottom));
         fingerprint(&[content], &chrome)
     };
-    assert_ne!(print(60.0), print(30.0), "the same triangles, less of them showing");
+    assert_ne!(
+        print(60.0),
+        print(30.0),
+        "the same triangles, less of them showing"
+    );
 }
 
 /// What reached the stage, in order.
@@ -259,7 +263,11 @@ fn nothing_changed_under_the_chrome_runs_no_chain() {
     glass.paint(&mut stage, &chrome_frame(Color32::RED), false);
     stage.calls.clear();
     glass.paint(&mut stage, &chrome_frame(Color32::RED), false);
-    assert_eq!(stage.calls, [Call::Mesh, Call::Mesh], "the same frame again");
+    assert_eq!(
+        stage.calls,
+        [Call::Mesh, Call::Mesh],
+        "the same frame again"
+    );
 
     stage.calls.clear();
     let mut hover_far_below = chrome_frame(Color32::RED);
@@ -319,7 +327,11 @@ fn a_chain_over_budget_steps_down_once_keeping_the_frame_it_decided_on() {
     stage.calls.clear();
     glass.paint(&mut stage, &chrome_frame(Color32::GREEN), true);
     glass.settle(&mut stage);
-    assert_eq!(stage.calls, [Call::Mesh, Call::Mesh], "and never comes back");
+    assert_eq!(
+        stage.calls,
+        [Call::Mesh, Call::Mesh],
+        "and never comes back"
+    );
 }
 
 #[test]
@@ -330,11 +342,18 @@ fn a_chain_within_budget_stays_live_and_stops_timing() {
         // Asked before the frame draws, so the GPU renderer keeps it readable.
         assert!(glass.timing(), "run {n}");
         stage.calls.clear();
-        glass.paint(&mut stage, &chrome_frame(Color32::from_gray(n as u8)), false);
+        glass.paint(
+            &mut stage,
+            &chrome_frame(Color32::from_gray(n as u8)),
+            false,
+        );
         assert_eq!(stage.calls[2], Call::End { timed: true });
     }
     assert_eq!(glass.pass_tier(), Tier::Live);
-    assert!(!glass.timing(), "the frames go straight into the swapchain again");
+    assert!(
+        !glass.timing(),
+        "the frames go straight into the swapchain again"
+    );
     stage.calls.clear();
     glass.paint(&mut stage, &chrome_frame(Color32::GREEN), false);
     assert_eq!(stage.calls[2], Call::End { timed: false }, "no more waits");
@@ -342,7 +361,10 @@ fn a_chain_within_budget_stays_live_and_stops_timing() {
 
 #[test]
 fn only_a_live_chain_still_measured_times_its_frames() {
-    assert!(!Glass::new(None).timing(), "untried: baked until the targets are tried");
+    assert!(
+        !Glass::new(None).timing(),
+        "untried: baked until the targets are tried"
+    );
     assert!(!Glass::new(Some(Tier::Baked)).timing());
     let mut glass = Glass::live();
     assert!(glass.timing());
@@ -353,9 +375,16 @@ fn only_a_live_chain_still_measured_times_its_frames() {
 #[test]
 fn a_chain_that_cannot_be_timed_steps_down_saying_why() {
     let mut glass = Glass::live();
-    let mut stage = Recorder { end_fails: true, ..stage() };
+    let mut stage = Recorder {
+        end_fails: true,
+        ..stage()
+    };
     glass.paint(&mut stage, &chrome_frame(Color32::RED), false);
-    assert_eq!(glass.pass_tier(), Tier::Baked, "a time that waited for nothing is no verdict");
+    assert_eq!(
+        glass.pass_tier(),
+        Tier::Baked,
+        "a time that waited for nothing is no verdict"
+    );
     assert!(!glass.timing());
 }
 
@@ -366,19 +395,35 @@ fn another_refresh_rate_judges_the_chain_against_its_own_budget() {
     stage.ms = 10.0;
     glass.set_refresh(60.0);
     for n in 0..probe::PROBE_FRAMES {
-        glass.paint(&mut stage, &chrome_frame(Color32::from_gray(n as u8)), false);
+        glass.paint(
+            &mut stage,
+            &chrome_frame(Color32::from_gray(n as u8)),
+            false,
+        );
     }
     assert_eq!(glass.pass_tier(), Tier::Live, "10 ms holds at 60 Hz");
     // The same rate changes nothing: no new timing.
     glass.set_refresh(60.0);
     stage.calls.clear();
     glass.paint(&mut stage, &chrome_frame(Color32::GREEN), false);
-    assert!(stage.calls.contains(&Call::End { timed: false }), "{:?}", stage.calls);
+    assert!(
+        stage.calls.contains(&Call::End { timed: false }),
+        "{:?}",
+        stage.calls
+    );
     glass.set_refresh(120.0);
     for n in 0..probe::PROBE_FRAMES {
-        glass.paint(&mut stage, &chrome_frame(Color32::from_rgb(n as u8, 1, 2)), false);
+        glass.paint(
+            &mut stage,
+            &chrome_frame(Color32::from_rgb(n as u8, 1, 2)),
+            false,
+        );
     }
-    assert_eq!(glass.pass_tier(), Tier::Baked, "10 ms is over budget at 120 Hz");
+    assert_eq!(
+        glass.pass_tier(),
+        Tier::Baked,
+        "10 ms is over budget at 120 Hz"
+    );
 }
 
 #[test]
@@ -397,7 +442,11 @@ fn a_window_with_no_pixels_skips_the_frame_and_stays_live() {
     stage.size = size;
     stage.begin_fails = false;
     glass.paint(&mut stage, &chrome_frame(Color32::RED), false);
-    assert!(stage.calls.contains(&Call::Begin), "back with its pixels: {:?}", stage.calls);
+    assert!(
+        stage.calls.contains(&Call::Begin),
+        "back with its pixels: {:?}",
+        stage.calls
+    );
 }
 
 #[test]
@@ -431,7 +480,11 @@ fn the_targets_are_tried_once_on_the_first_launcher_frame() {
     assert!(!glass.set_over_video(false));
     glass.settle(&mut stage);
     assert_eq!(stage.calls, [Call::Try]);
-    assert_eq!(glass.pass_tier(), Tier::Live, "the best tier: the live chain");
+    assert_eq!(
+        glass.pass_tier(),
+        Tier::Live,
+        "the best tier: the live chain"
+    );
     assert!(glass.take_changed(), "the next pass lays out live");
     glass.settle(&mut stage);
     assert_eq!(stage.calls, [Call::Try], "once");
@@ -462,7 +515,11 @@ fn nightjar_glass_holds_the_tier_for_an_a_b_run() {
     live.head_start_ms = probe::SETTLE_MS;
     stage.ms = 30.0;
     for n in 0..probe::PROBE_FRAMES {
-        live.paint(&mut stage, &chrome_frame(Color32::from_gray(n as u8)), false);
+        live.paint(
+            &mut stage,
+            &chrome_frame(Color32::from_gray(n as u8)),
+            false,
+        );
     }
     assert_eq!(live.pass_tier(), Tier::Live, "over budget and held");
 }
@@ -524,14 +581,24 @@ fn over_video_with_the_menu_closed_nothing_is_held_and_no_pass_runs() {
     let mut glass = Glass::landed(Tier::Live);
     let mut stage = stage();
     glass.paint(&mut stage, &chrome_frame(Color32::RED), true);
-    assert!(stage.calls.contains(&Call::Begin), "the launcher ran its chain");
+    assert!(
+        stage.calls.contains(&Call::Begin),
+        "the launcher ran its chain"
+    );
     assert!(glass.set_over_video(true), "its targets go with the stream");
     stage.calls.clear();
     // The stream's frames: its overlay's meshes, and none at all with the menu closed.
     glass.paint(&mut stage, &[], false);
     glass.paint(&mut stage, &chrome_frame(Color32::RED), false);
     glass.settle(&mut stage);
-    assert!(!stage.calls.iter().any(|c| matches!(c, Call::Begin | Call::End { .. } | Call::Release | Call::Try)), "{:?}", stage.calls);
+    assert!(
+        !stage.calls.iter().any(|c| matches!(
+            c,
+            Call::Begin | Call::End { .. } | Call::Release | Call::Try
+        )),
+        "{:?}",
+        stage.calls
+    );
     assert_eq!(glass.pass_tier(), Tier::Baked);
     assert!(!glass.timing());
 }
@@ -541,16 +608,35 @@ fn one_unfinished_probe_gets_another_try_and_a_finished_one_forgets_it() {
     let fingerprint = fingerprint_of(&stage());
     // The last start armed the guard and never cleared it: a crash, or the app killed, or a
     // device reset, between landing and the first clean frame.
-    let once = Stored { tier: None, guard: Guard::arm(&fingerprint), trips: 0 };
+    let once = Stored {
+        tier: None,
+        guard: Guard::arm(&fingerprint),
+        trips: 0,
+    };
     let mut glass = Glass::new(None).remembering(Memory::in_memory(once));
     let mut stage = stage();
     glass.settle(&mut stage);
     assert_eq!(stage.calls, [Call::Try], "the targets are tried again");
     assert_eq!(glass.pass_tier(), Tier::Live);
-    assert_eq!(glass.memory().stored(), &Stored { tier: None, guard: Guard::arm(&fingerprint), trips: 1 }, "armed, counting the unfinished one");
+    assert_eq!(
+        glass.memory().stored(),
+        &Stored {
+            tier: None,
+            guard: Guard::arm(&fingerprint),
+            trips: 1
+        },
+        "armed, counting the unfinished one"
+    );
     // This try gets through its first frame: the count starts over.
     glass.paint(&mut stage, &chrome_frame(Color32::RED), false);
-    assert_eq!(glass.memory().stored(), &Stored { tier: None, guard: Guard::clear(&fingerprint), trips: 0 });
+    assert_eq!(
+        glass.memory().stored(),
+        &Stored {
+            tier: None,
+            guard: Guard::clear(&fingerprint),
+            trips: 0
+        }
+    );
 }
 
 #[test]
@@ -558,14 +644,30 @@ fn a_probe_that_never_finished_twice_in_a_row_trips_the_guard() {
     let fingerprint = fingerprint_of(&stage());
     assert!(fingerprint.starts_with(crate::VERSION));
     // The second start in a row whose probe never finished on this build and driver.
-    let crashed = Stored { tier: None, guard: Guard::arm(&fingerprint), trips: 1 };
+    let crashed = Stored {
+        tier: None,
+        guard: Guard::arm(&fingerprint),
+        trips: 1,
+    };
     let mut glass = Glass::new(None).remembering(Memory::in_memory(crashed));
     let mut stage = stage();
     glass.settle(&mut stage);
-    assert!(stage.calls.is_empty(), "no target is made: {:?}", stage.calls);
+    assert!(
+        stage.calls.is_empty(),
+        "no target is made: {:?}",
+        stage.calls
+    );
     assert_eq!(glass.pass_tier(), Tier::Baked);
     let stored = glass.memory().stored().clone();
-    assert_eq!(stored, Stored { tier: Some(Tier::Baked), guard: Guard::clear(&fingerprint), trips: 0 }, "baked stored, the guard cleared");
+    assert_eq!(
+        stored,
+        Stored {
+            tier: Some(Tier::Baked),
+            guard: Guard::clear(&fingerprint),
+            trips: 0
+        },
+        "baked stored, the guard cleared"
+    );
 
     // The next start finds baked stored for this build: baked, and no guard armed again.
     let mut next = Glass::new(None).remembering(Memory::in_memory(stored.clone()));
@@ -575,7 +677,11 @@ fn a_probe_that_never_finished_twice_in_a_row_trips_the_guard() {
     assert!(!next.memory().stored().guard.in_flight);
 
     // An update of the build, the GPU or its driver gets a fresh try, the count with it.
-    let other = Stored { tier: Some(Tier::Baked), guard: Guard::arm("another build or driver"), trips: 1 };
+    let other = Stored {
+        tier: Some(Tier::Baked),
+        guard: Guard::arm("another build or driver"),
+        trips: 1,
+    };
     let mut updated = Glass::new(None).remembering(Memory::in_memory(other));
     updated.settle(&mut stage);
     assert_eq!(stage.calls, [Call::Try]);
@@ -591,13 +697,26 @@ fn a_new_renderer_clears_the_guard_on_disk_before_it_is_armed_again() {
     let mut stage = stage();
     glass.settle(&mut stage);
     let fingerprint = fingerprint_of(&stage);
-    assert!(glass.memory().stored().guard.tripped(&fingerprint), "armed before the first frame");
+    assert!(
+        glass.memory().stored().guard.tripped(&fingerprint),
+        "armed before the first frame"
+    );
     glass.renderer_changed();
-    assert!(!glass.memory().stored().guard.in_flight, "a start after this finds no unfinished probe");
+    assert!(
+        !glass.memory().stored().guard.in_flight,
+        "a start after this finds no unfinished probe"
+    );
     // The new renderer's first launcher frame tries its targets and arms the guard again.
     glass.settle(&mut stage);
     assert_eq!(stage.calls, [Call::Try, Call::Try]);
-    assert_eq!(glass.memory().stored(), &Stored { tier: None, guard: Guard::arm(&fingerprint), trips: 0 });
+    assert_eq!(
+        glass.memory().stored(),
+        &Stored {
+            tier: None,
+            guard: Guard::arm(&fingerprint),
+            trips: 0
+        }
+    );
 }
 
 #[test]
@@ -606,19 +725,36 @@ fn the_guard_is_armed_before_the_first_probed_frame_and_cleared_when_the_probe_e
     let mut stage = stage();
     glass.settle(&mut stage);
     let fingerprint = fingerprint_of(&stage);
-    assert!(glass.memory().stored().guard.tripped(&fingerprint), "armed before the probe");
+    assert!(
+        glass.memory().stored().guard.tripped(&fingerprint),
+        "armed before the probe"
+    );
     assert_eq!(glass.pass_tier(), Tier::Live);
     assert!(!glass.timing(), "the screen settles first");
     glass.head_start_ms = probe::SETTLE_MS;
     for n in 0..probe::PROBE_FRAMES {
-        glass.paint(&mut stage, &chrome_frame(Color32::from_gray(n as u8)), false);
+        glass.paint(
+            &mut stage,
+            &chrome_frame(Color32::from_gray(n as u8)),
+            false,
+        );
     }
     assert_eq!(glass.pass_tier(), Tier::Live, "a fast chain keeps live");
-    assert_eq!(glass.memory().stored(), &Stored { tier: Some(Tier::Live), guard: Guard::clear(&fingerprint), trips: 0 });
+    assert_eq!(
+        glass.memory().stored(),
+        &Stored {
+            tier: Some(Tier::Live),
+            guard: Guard::clear(&fingerprint),
+            trips: 0
+        }
+    );
 
     // A failing chain ends the probe too: the guard clears, nothing new is stored.
     let mut failing = Glass::new(None).remembering(Memory::in_memory(Stored::default()));
-    let mut stage = Recorder { end_fails: true, ..self::stage() };
+    let mut stage = Recorder {
+        end_fails: true,
+        ..self::stage()
+    };
     failing.settle(&mut stage);
     failing.paint(&mut stage, &chrome_frame(Color32::RED), false);
     assert_eq!(failing.pass_tier(), Tier::Baked);
@@ -636,8 +772,15 @@ fn the_guard_clears_after_the_first_clean_frame_and_when_a_stream_starts() {
     let fingerprint = fingerprint_of(&stage);
     assert!(glass.memory().stored().guard.tripped(&fingerprint));
     glass.paint(&mut stage, &chrome_frame(Color32::RED), false);
-    assert!(!glass.memory().stored().guard.in_flight, "one clean frame clears it");
-    assert_eq!(glass.memory().stored().tier, None, "the probe has no verdict yet");
+    assert!(
+        !glass.memory().stored().guard.in_flight,
+        "one clean frame clears it"
+    );
+    assert_eq!(
+        glass.memory().stored().tier,
+        None,
+        "the probe has no verdict yet"
+    );
     assert_eq!(glass.pass_tier(), Tier::Live);
 
     // A stream that starts before the chain ever ran draws no chain either.
@@ -657,7 +800,11 @@ fn a_fast_screen_is_judged_against_a_120_hz_frame() {
     stage.ms = 5.5;
     glass.set_refresh(240.0);
     for n in 0..probe::PROBE_FRAMES {
-        glass.paint(&mut stage, &chrome_frame(Color32::from_gray(n as u8)), false);
+        glass.paint(
+            &mut stage,
+            &chrome_frame(Color32::from_gray(n as u8)),
+            false,
+        );
     }
     assert_eq!(glass.pass_tier(), Tier::Live);
     assert!(!glass.timing(), "decided");

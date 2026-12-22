@@ -1,9 +1,9 @@
 //! Play over the internet for the app's `com.limelight.computers.InternetPlay`: the same paths,
 //! tunnel and words desktop Nightjar uses (`nightjar_core::internet`), one JSON call at a time.
 
+use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
-use jni::JNIEnv;
 
 use crate::native_api;
 

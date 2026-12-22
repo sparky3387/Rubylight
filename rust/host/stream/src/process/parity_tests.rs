@@ -7,10 +7,13 @@ fn background_mode_survives_a_deferred_launch() {
     let fixture = Fixture::new();
     let app: App = serde_json::from_value(json!({"name":"Background"})).unwrap();
     for background in [false, true] {
-        let args = HashMap::from([(
-            BACKGROUND_ARG.into(),
-            if background { "1" } else { "0" }.into(),
-        )]);
+        let args = HashMap::from([
+            (
+                BACKGROUND_ARG.into(),
+                if background { "1" } else { "0" }.into(),
+            ),
+            (SDL_GAMEPAD_ARG.into(), "1".into()),
+        ]);
         for environment in [
             Ok(BTreeMap::new()),
             Err(anyhow::anyhow!("no signed-in user")),
@@ -30,26 +33,86 @@ fn background_mode_survives_a_deferred_launch() {
     }
 }
 
-/// A launch checks Neural Rendering's files first and fails loudly when they
-/// are gone or the switch is busy with the game.
 #[test]
-fn a_launch_fails_when_neural_rendering_is_broken_or_busy() {
-    let fixture = Fixture::new();
-    // In the temp folder, under `%LOCALAPPDATA%`: other games' anti-cheat
-    // there (BattlEye's own folder) doesn't refuse this one.
-    let folder = fixture.host.directory.join("Game");
-    std::fs::create_dir_all(&folder).unwrap();
-    std::fs::write(folder.join("Game.exe"), "MZ").unwrap();
-    let app: App = serde_json::from_value(json!({"name": "Game", "uuid": "game",
-        crate::neural::KEY: {"exe": folder.join("Game.exe")}}))
+fn sdl_gamepad_hint_reaches_the_game_and_its_child_but_not_hooks() {
+    let f = Fixture::new();
+    let user = butterpollo_win_io::process::user_environment();
+    let elevated = user.is_err();
+    let raw = "SDL_JOYSTICK_RAWINPUT";
+    let inherited = match &user {
+        Ok(environment) => environment.get(raw).cloned(),
+        Err(_) => std::env::var(raw).ok(),
+    };
+    let folder = &f.host.directory;
+    let probe = folder.join("read-pad.cmd");
+    // Read each process's own environment, without expansion by its parent shell.
+    std::fs::write(
+        &probe,
+        "@echo off\r\n> %1 set SDL_JOYSTICK_\r\nexit /b 0\r\n",
+    )
     .unwrap();
-    let launch =
-        || launch_with_environment(&fixture.host, &app, &HashMap::new(), Ok(BTreeMap::new()));
-    let error = format!("{:#}", launch().err().unwrap());
-    assert!(error.contains("files are gone"), "{error}");
-    crate::neural::start_job(&fixture.host, "game", "remove", "remove").unwrap();
-    let error = format!("{:#}", launch().err().unwrap());
-    assert!(error.contains("busy"), "{error}");
+    let command = |name: &str| {
+        format!(
+            r#"cmd.exe /d /c call "{}" "{}""#,
+            probe.display(),
+            folder.join(name).display()
+        )
+    };
+    let app: App = serde_json::from_value(json!({
+        "name":"Game", "cmd": command("game"), "elevated":elevated,
+        "prep-cmd":[{"do":command("prep"), "undo":command("undo"), "elevated":elevated}],
+        "detached":[command("helper")],
+    }))
+    .unwrap();
+    let args = HashMap::from([
+        (SDL_GAMEPAD_ARG.into(), "1".into()),
+        (BACKGROUND_ARG.into(), "1".into()),
+    ]);
+    for saved in [false, true] {
+        if saved {
+            f.host.app_document.write().unwrap()["env"] = json!({"sdl_joystick_rawinput":"1"});
+        }
+        let running = launch_with_environment(&f.host, &app, &args, Ok(BTreeMap::new())).unwrap();
+        assert_eq!(running.environment.contains_key(raw), saved);
+        assert_eq!(
+            running
+                .child
+                .as_ref()
+                .unwrap()
+                .wait(Duration::from_secs(5))
+                .unwrap(),
+            0
+        );
+        drop(running);
+        let read = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap();
+        let game = read("game");
+        assert!(game.contains("SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS=1"));
+        assert!(game.contains(if saved {
+            "SDL_JOYSTICK_RAWINPUT=1"
+        } else {
+            "SDL_JOYSTICK_RAWINPUT=0"
+        }));
+        let prep = read("prep");
+        assert_eq!(
+            prep.lines()
+                .find_map(|line| line.strip_prefix("SDL_JOYSTICK_RAWINPUT=")),
+            if saved {
+                Some("1")
+            } else {
+                inherited.as_deref()
+            }
+        );
+        assert_eq!(prep, read("undo"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !std::fs::read_to_string(folder.join("helper")).is_ok_and(|s| s == prep) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "helper did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::remove_file(folder.join("helper")).unwrap();
+    }
 }
 
 #[test]

@@ -146,12 +146,12 @@ fn a_shape_change_rebuilds_before_the_first_frame_and_reopens_after() {
         verdict((ring::STATUS_RENEW_REQUIRED, 0), fp16, true),
         Verdict::Renew
     );
-    for status in [
-        ring::STATUS_OPEN_FAILED,
-        ring::STATUS_WRONG_ADAPTER,
-        ring::STATUS_DEVICE_LOST,
-        99,
-    ] {
+    assert_eq!(
+        verdict((ring::STATUS_DEVICE_LOST, 0), fp16, false),
+        Verdict::DeviceLost,
+        "a driver-reported device loss is typed, not a generic failure"
+    );
+    for status in [ring::STATUS_OPEN_FAILED, ring::STATUS_WRONG_ADAPTER, 99] {
         assert!(matches!(
             verdict((status, 0), fp16, false),
             Verdict::Fail(_)

@@ -1,3 +1,5 @@
+//! Per-host route, link medium, speed, and VPN heuristics for stream network classification.
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::time::Duration;
@@ -132,6 +134,8 @@ fn interface_toward(addr: SocketAddr) -> Option<Interface> {
     use windows::Win32::NetworkManagement::IpHelper::{GetBestInterfaceEx, GetIfEntry2, MIB_IF_ROW2};
     use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR, SOCKADDR_IN, SOCKADDR_IN6};
     let mut index = 0u32;
+    // SAFETY: `SOCKADDR_IN`/`SOCKADDR_IN6` are POD structs zero-initialized before populating
+    // family and address fields; `GetBestInterfaceEx` inspects `sa_family` and writes `&mut index`.
     let status = unsafe {
         match addr {
             SocketAddr::V4(v4) => {
@@ -150,8 +154,10 @@ fn interface_toward(addr: SocketAddr) -> Option<Interface> {
         }
     };
     if status != 0 { return None; }
+    // SAFETY: `MIB_IF_ROW2` is a plain-old-data Win32 struct where all-zeros is valid.
     let mut row: MIB_IF_ROW2 = unsafe { std::mem::zeroed() };
     row.InterfaceIndex = index;
+    // SAFETY: `row` is initialized with `InterfaceIndex` for `GetIfEntry2` to populate.
     if unsafe { GetIfEntry2(&mut row) }.0 != 0 { return None; }
     // All ones means the adapter does not report a speed.
     let mbps = if row.ReceiveLinkSpeed == u64::MAX { 0 } else { (row.ReceiveLinkSpeed / 1_000_000).min(u32::MAX as u64) as u32 };
@@ -183,6 +189,7 @@ fn interface_of_address<'a>(local: IpAddr, addresses: impl IntoIterator<Item = (
 #[cfg(not(windows))]
 fn interface_addresses() -> Result<Vec<(String, IpAddr)>, String> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `&mut head` is a valid out-pointer populated by `getifaddrs` and freed below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(format!("getifaddrs failed: {}", std::io::Error::last_os_error()));
     }
@@ -195,20 +202,25 @@ fn interface_addresses() -> Result<Vec<(String, IpAddr)>, String> {
         if ifa.ifa_addr.is_null() || ifa.ifa_name.is_null() {
             continue;
         }
+        // SAFETY: `ifa.ifa_addr` was checked non-null and stays valid until `freeifaddrs`.
         let address = match i32::from(unsafe { (*ifa.ifa_addr).sa_family }) {
             libc::AF_INET => {
+                // SAFETY: `sa_family == AF_INET`, so `ifa.ifa_addr` points to a `sockaddr_in`.
                 let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
                 IpAddr::V4(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)))
             }
             libc::AF_INET6 => {
+                // SAFETY: `sa_family == AF_INET6`, so `ifa.ifa_addr` points to a `sockaddr_in6`.
                 let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
                 IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr))
             }
             _ => continue,
         };
+        // SAFETY: `ifa.ifa_name` was checked non-null and is a NUL-terminated string valid until `freeifaddrs`.
         let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy().into_owned();
         found.push((name, address));
     }
+    // SAFETY: `head` was returned by a successful `getifaddrs` call above and is freed once.
     unsafe { libc::freeifaddrs(head) };
     Ok(found)
 }
@@ -265,7 +277,7 @@ fn interface_toward(addr: SocketAddr) -> Option<Interface> {
 
 /// The interface `name` as sysfs describes it.
 #[cfg(target_os = "linux")]
-fn interface_of_sysfs(name: &str) -> Interface {
+fn sysfs_details(name: &str) -> (Interface, bool) {
     let base = format!("/sys/class/net/{name}");
     let read = |file: &str| std::fs::read_to_string(format!("{base}/{file}")).ok();
     let devtype = read("uevent").and_then(|uevent| {
@@ -280,7 +292,14 @@ fn interface_of_sysfs(name: &str) -> Interface {
     let flags = read("flags").and_then(|t| u32::from_str_radix(t.trim().trim_start_matches("0x"), 16).ok());
     let mac = read("address");
     let vpn = vpn_of_sysfs(arphrd, mtu, flags, mac.as_deref().map(str::trim), name);
-    Interface { medium, link_mbps: mbps, vpn }
+    let cellular = devtype.as_deref() == Some("wwan");
+    (Interface { medium, link_mbps: mbps, vpn }, cellular)
+}
+
+/// The interface `name` as sysfs describes it.
+#[cfg(target_os = "linux")]
+fn interface_of_sysfs(name: &str) -> Interface {
+    sysfs_details(name).0
 }
 
 /// Client roaming: one look at the network the stream runs on. The route toward the host (the
@@ -362,6 +381,13 @@ fn local_toward(remote: SocketAddr) -> Option<IpAddr> {
 /// read (then nothing is known about it).
 fn link(remote: SocketAddr) -> Result<Option<Link>, String> {
     let Some(local) = local_toward(remote) else { return Ok(None) };
+    #[cfg(target_os = "linux")]
+    let network = match read_nm() {
+        Ok(Some(network)) => network,
+        Ok(None) => read_sysfs_toward(remote).unwrap_or_default(),
+        Err(nm_err) => read_sysfs_toward(remote).map_err(|_| nm_err)?,
+    };
+    #[cfg(not(target_os = "linux"))]
     let network = read()?;
     Ok(Some(Link { local, wifi: network.wifi, cellular: network.cellular, ssid: network.ssid, metered: network.metered }))
 }
@@ -449,7 +475,7 @@ const SETTLE: Duration = Duration::from_secs(2);
 enum Ask {
     Pace(Pace),
     /// The system told of a change.
-    #[cfg_attr(not(windows), allow(dead_code))]
+    #[cfg_attr(not(any(windows, target_os = "linux")), allow(dead_code))]
     Changed,
     Stop,
 }
@@ -627,8 +653,143 @@ fn told(asks: Sender<Ask>) -> Option<Box<dyn std::any::Any>> {
     }
 }
 
-/// NetworkManager's signals are not listened for: the network is read at the launcher's old pace.
-#[cfg(not(windows))]
+/// Listens to Linux `NETLINK_ROUTE` link, address, and route multicast groups so network
+/// changes wake the watcher immediately instead of polling every five seconds.
+#[cfg(target_os = "linux")]
+fn told(asks: Sender<Ask>) -> Option<Box<dyn std::any::Any>> {
+    use std::io::Write;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    struct NetlinkWatch {
+        wake_write: Option<OwnedFd>,
+        thread: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Drop for NetlinkWatch {
+        fn drop(&mut self) {
+            if let Some(fd) = self.wake_write.take() {
+                let mut file = std::fs::File::from(fd);
+                let _ = file.write_all(&[1]);
+                drop(file);
+            }
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        }
+    }
+
+    // SAFETY: SOCK_RAW netlink socket with CLOEXEC/NONBLOCK; fd is wrapped in OwnedFd immediately on success.
+    let sock_raw = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_NONBLOCK | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if sock_raw < 0 {
+        return None;
+    }
+    // SAFETY: valid newly opened file descriptor from socket().
+    let sock = unsafe { OwnedFd::from_raw_fd(sock_raw) };
+
+    let groups = (libc::RTMGRP_LINK
+        | libc::RTMGRP_IPV4_IFADDR
+        | libc::RTMGRP_IPV6_IFADDR
+        | libc::RTMGRP_IPV4_ROUTE
+        | libc::RTMGRP_IPV6_ROUTE) as u32;
+    // SAFETY: sockaddr_nl is plain-old-data and zeroed leaves reserved nl_pad bytes at 0.
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    addr.nl_groups = groups;
+    // SAFETY: sock is a valid AF_NETLINK fd and addr points to an initialized sockaddr_nl of matching length.
+    if unsafe {
+        libc::bind(
+            sock.as_raw_fd(),
+            (&raw const addr).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        return None;
+    }
+
+    let mut pipe_fds = [-1; 2];
+    // SAFETY: pipe_fds points to two valid i32 slots populated atomically by pipe2.
+    if unsafe { libc::pipe2(pipe_fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    // SAFETY: both descriptors were freshly created by pipe2().
+    let wake_read = unsafe { OwnedFd::from_raw_fd(pipe_fds[0]) };
+    // SAFETY: second descriptor created by pipe2().
+    let wake_write = unsafe { OwnedFd::from_raw_fd(pipe_fds[1]) };
+
+    let thread = std::thread::Builder::new()
+        .name("NetworkNetlink".into())
+        .spawn(move || {
+            let mut fds = [
+                libc::pollfd { fd: sock.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: wake_read.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+            ];
+            let mut buf = [0u8; 4096];
+            loop {
+                fds[0].revents = 0;
+                fds[1].revents = 0;
+                // SAFETY: fds has two live, owned pollfd descriptors for the lifetime of this loop.
+                let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
+                if rc < 0 {
+                    if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                        continue;
+                    }
+                    break;
+                }
+                if fds[1].revents != 0 {
+                    break;
+                }
+                if fds[0].revents & (libc::POLLIN | libc::POLLERR) != 0 {
+                    let mut saw_change = false;
+                    loop {
+                        // SAFETY: buf is a valid writable byte slice; MSG_DONTWAIT prevents blocking while draining.
+                        let n = unsafe {
+                            libc::recv(
+                                sock.as_raw_fd(),
+                                buf.as_mut_ptr().cast(),
+                                buf.len(),
+                                libc::MSG_DONTWAIT,
+                            )
+                        };
+                        if n > 0 {
+                            saw_change = true;
+                            continue;
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        let err = std::io::Error::last_os_error().raw_os_error();
+                        if err == Some(libc::EINTR) {
+                            continue;
+                        }
+                        if err == Some(libc::ENOBUFS) {
+                            saw_change = true;
+                            continue;
+                        }
+                        break;
+                    }
+                    if saw_change && asks.send(Ask::Changed).is_err() {
+                        break;
+                    }
+                }
+                if fds[0].revents & (libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+
+    Some(Box::new(NetlinkWatch { wake_write: Some(wake_write), thread: Some(thread) }))
+}
+
+/// Other Unix targets do not listen for OS signals yet: the network is read at the launcher's old pace.
+#[cfg(all(not(windows), not(target_os = "linux")))]
 fn told(_asks: Sender<Ask>) -> Option<Box<dyn std::any::Any>> {
     None
 }
@@ -637,7 +798,8 @@ fn told(_asks: Sender<Ask>) -> Option<Box<dyn std::any::Any>> {
 fn read() -> Result<Network, String> {
     use windows::Networking::Connectivity::{NetworkInformation, NetworkCostType};
     use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
-    // Each query runs on a fresh worker; balance its WinRT apartment on every return path.
+    // SAFETY: Each `read()` call balances its own successful `RoInitialize` with a matching
+    // `RoUninitialize` before returning, including nested calls on the persistent watcher thread.
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| e.to_string())?;
     let result = (|| -> windows::core::Result<Network> {
         let profile = NetworkInformation::GetInternetConnectionProfile().or_else(|_| {
@@ -661,6 +823,7 @@ fn read() -> Result<Network, String> {
             error: None,
         })
     })();
+    // SAFETY: balances the `RoInitialize` call above on the same worker thread.
     unsafe { RoUninitialize(); }
     result.map_err(|e| e.to_string())
 }
@@ -672,8 +835,42 @@ fn linux_dbus_slot() -> &'static std::sync::Mutex<Option<zbus::blocking::Connect
 }
 
 #[cfg(target_os = "linux")]
-fn read() -> Result<Network, String> {
-    use zbus::{blocking::{connection::Builder, Proxy}, zvariant::OwnedObjectPath};
+fn is_dbus_transport_error(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::InputOutput(_)
+            | zbus::Error::Address(_)
+            | zbus::Error::Connection(_, _)
+            | zbus::Error::Handshake(_)
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_sysfs_toward(addr: SocketAddr) -> Result<Network, String> {
+    let name = interface_name_toward(addr)?;
+    let (iface, cellular) = sysfs_details(&name);
+    Ok(Network {
+        wifi: iface.medium == Medium::Wireless && !cellular,
+        cellular,
+        link_mbps: iface.link_mbps,
+        ..Default::default()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn read_sysfs_default() -> Result<Network, String> {
+    let v4 = SocketAddr::from((Ipv4Addr::new(192, 0, 2, 1), 9));
+    let v6 = SocketAddr::from(("2001:db8::1".parse::<Ipv6Addr>().unwrap(), 9));
+    read_sysfs_toward(v4).or_else(|_| read_sysfs_toward(v6))
+}
+
+#[cfg(target_os = "linux")]
+fn read_nm() -> Result<Option<Network>, String> {
+    use zbus::{
+        blocking::{connection::Builder, proxy, Proxy},
+        proxy::CacheProperties,
+        zvariant::OwnedObjectPath,
+    };
     let connection = {
         let mut guard = linux_dbus_slot().lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = guard.as_ref() {
@@ -688,15 +885,29 @@ fn read() -> Result<Network, String> {
             conn
         }
     };
-    let query = || -> zbus::Result<Network> {
-        let proxy = |path: &str, interface: &str| Proxy::new_owned(connection.clone(), "org.freedesktop.NetworkManager", path.to_owned(), interface.to_owned());
+    let query = || -> zbus::Result<Option<Network>> {
+        let proxy = |path: &str, interface: &str| -> zbus::Result<Proxy<'static>> {
+            proxy::Builder::<Proxy<'static>>::new(&connection)
+                .destination("org.freedesktop.NetworkManager")?
+                .path(path.to_owned())?
+                .interface(interface.to_owned())?
+                .cache_properties(CacheProperties::No)
+                .build()
+        };
         let manager = proxy("/org/freedesktop/NetworkManager", "org.freedesktop.NetworkManager")?;
         let primary: OwnedObjectPath = manager.get_property("PrimaryConnection")?;
+        if primary.as_str() == "/" {
+            return Ok(None);
+        }
         let active = proxy(primary.as_str(), "org.freedesktop.NetworkManager.Connection.Active")?;
         let kind: String = active.get_property("Type")?;
         let metered: u32 = manager.get_property("Metered")?;
-        let mut network = Network { wifi: kind == "802-11-wireless", cellular: matches!(kind.as_str(), "gsm" | "cdma"),
-            metered: matches!(metered, 1 | 3), ..Default::default() };
+        let mut network = Network {
+            wifi: kind == "802-11-wireless",
+            cellular: matches!(kind.as_str(), "gsm" | "cdma"),
+            metered: matches!(metered, 1 | 3),
+            ..Default::default()
+        };
         let devices: Vec<OwnedObjectPath> = active.get_property("Devices")?;
         if let Some(path) = devices.first() {
             if network.wifi {
@@ -704,6 +915,9 @@ fn read() -> Result<Network, String> {
                 network.link_mbps = device.get_property::<u32>("Bitrate").unwrap_or(0) / 1000;
                 network.ssid = (|| -> zbus::Result<Option<String>> {
                     let ap: OwnedObjectPath = device.get_property("ActiveAccessPoint")?;
+                    if ap.as_str() == "/" {
+                        return Ok(None);
+                    }
                     let access = proxy(ap.as_str(), "org.freedesktop.NetworkManager.AccessPoint")?;
                     let bytes: Vec<u8> = access.get_property("Ssid")?;
                     Ok(String::from_utf8(bytes).ok().filter(|s| !s.is_empty()))
@@ -713,13 +927,24 @@ fn read() -> Result<Network, String> {
                     .get_property("Speed").unwrap_or(0);
             }
         }
-        Ok(network)
+        Ok(Some(network))
     };
     query().map_err(|e| {
-        // Drop the cached bus connection so a daemon restart or closed socket reconnects next poll.
-        *linux_dbus_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        if is_dbus_transport_error(&e) {
+            // Drop the cached bus connection so a daemon restart or closed socket reconnects next poll.
+            *linux_dbus_slot().lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
         e.to_string()
     })
+}
+
+#[cfg(target_os = "linux")]
+fn read() -> Result<Network, String> {
+    match read_nm() {
+        Ok(Some(network)) => Ok(network),
+        Ok(None) => Ok(read_sysfs_default().unwrap_or_default()),
+        Err(nm_err) => read_sysfs_default().map_err(|_| nm_err),
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -753,7 +978,7 @@ fn read() -> Result<Network, String> {
     Ok(Network { wifi: interface.medium == Medium::Wireless && !cellular, cellular, ..Default::default() })
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn ios_interface(name: &str) -> (Interface, bool) {
     let vpn = name.starts_with("utun") || name.starts_with("ipsec") || name.starts_with("ppp");
     let cellular = name.starts_with("pdp_ip");
@@ -783,13 +1008,13 @@ fn ios_interface(name: &str) -> (Interface, bool) {
     (Interface { medium, link_mbps: 0, vpn }, cellular)
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn interface_toward(addr: SocketAddr) -> Option<Interface> {
     let name = interface_name_toward(addr).ok()?;
     Some(ios_interface(&name).0)
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 fn read() -> Result<Network, String> {
     if let Some(info) = crate::ios_bridge::read_network_info() {
         return Ok(Network {

@@ -170,9 +170,9 @@ def run(args):
         set_prefs()
         host = fec.start_host(tag)
         fec.adb('logcat', '-c')
-        logcat = subprocess.Popen([fec.ADB, '-s', fec.SERIAL, 'logcat', '-v', 'epoch'],
-                                  stdout=open(OUT / f'{tag}-logcat.txt', 'w', encoding='utf-8', errors='replace'),
-                                  stderr=subprocess.DEVNULL)
+        with open(OUT / f'{tag}-logcat.txt', 'w', encoding='utf-8', errors='replace') as logcat_out:
+            logcat = subprocess.Popen([fec.ADB, '-s', fec.SERIAL, 'logcat', '-v', 'epoch'],
+                                      stdout=logcat_out, stderr=subprocess.DEVNULL)
         fec.sh(f'am start -n {fec.PACKAGE}/com.limelight.ShortcutTrampoline --es Name njrf --es AppUuid {fec.APP_UUID} '
                '--es AppName Desktop --ez HDR false')
         time.sleep(args.warmup)
@@ -220,8 +220,7 @@ def run(args):
             blackhole(False)
         if args.event == 'wifi':
             fec.sh('svc wifi enable', check=False)
-        if logcat is not None:
-            logcat.terminate()
+        fec.stop_process(logcat)
         fec.sh(f'am force-stop {fec.PACKAGE}', check=False)
         if host is not None:
             fec.stop_host(host)
@@ -235,6 +234,8 @@ def run(args):
     with open(OUT / 'results.jsonl', 'a') as f:
         f.write(json.dumps(result) + '\n')
     print(json.dumps(result), flush=True)
+    if result['pass'] is False:
+        raise SystemExit(1)
 
 
 def restart_time(args):

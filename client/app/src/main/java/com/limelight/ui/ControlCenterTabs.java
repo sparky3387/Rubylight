@@ -69,9 +69,11 @@ final class ControlCenterTabs {
         if (highContrast) {
             track.setColor(0xFF000000);
             track.setStroke(Math.round(2 * density), ContextCompat.getColor(context, R.color.nj_hc_color_rim));
-        } else {
+        } else if (television) {
             track.setColor(ContextCompat.getColor(context, R.color.nj_surface_control_center_rail_fill));
             track.setStroke(Math.max(1, Math.round(density)), ContextCompat.getColor(context, R.color.nj_glass_chrome_live_rim_top));
+        } else {
+            track.setColor(android.graphics.Color.TRANSPARENT);
         }
         container.setBackground(track);
         if (television) {
@@ -210,7 +212,8 @@ final class ControlCenterTabs {
             pill.setInsetBottom(0);
             int sidePad = Math.round(8 * density);
             pill.setPaddingRelative(sidePad, 0, sidePad, 0);
-            pill.setBackground(new ControlCenterCards.Tint(context, ControlCenterCards.Tint.Kind.RAIL, pillRadius));
+            pill.setBackground(new ControlCenterCards.Tint(context, television || highContrast
+                    ? ControlCenterCards.Tint.Kind.RAIL : ControlCenterCards.Tint.Kind.TAB, pillRadius));
             pill.setContentDescription(text);
             pill.setTag(tab);
             pill.setOnClickListener(v -> {

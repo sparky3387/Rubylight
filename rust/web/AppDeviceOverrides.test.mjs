@@ -98,3 +98,50 @@ test('reset reads the device blocks again', () => {
   assert.deepEqual(draft.deviceFiles, {});
   assert.equal(draft.changed, false);
 });
+
+test('game override summaries count explicit Off and zero, leaving other scopes intact on reset', async () => {
+  const { gameOverrides, resetGameOverrides, setGameOverride } = await server.ssrLoadModule('/src/components/library/game-overrides.ts');
+  const device = { tv: { 'config-overrides': { max_bitrate: 40000 } } };
+  const draft = new AppDraft(app({
+    'device-overrides': device, 'config-overrides': { future_key: 42, max_bitrate: 0, stream_mic: false, stream_preset: '' },
+    'play-audio-on-pc': false, 'virtual-display': false, 'game-files': [limit],
+  }));
+  assert.equal(gameOverrides(draft.app).label, '3 custom overrides');
+  resetGameOverrides(draft.app);
+  assert.equal(gameOverrides(draft.app).label, 'Uses blanket host defaults');
+  assert.equal(draft.changed, true);
+  assert.deepEqual(draft.record()['device-overrides'], device);
+  assert.deepEqual(draft.record()['game-files'], [limit]);
+  assert.deepEqual(draft.record()['config-overrides'], { future_key: 42, stream_preset: '' });
+  assert.equal(draft.record().cmd, 'game.exe');
+  setGameOverride(draft.app, 'stream_preset', 'reference');
+  assert.equal(gameOverrides(draft.app).label, '1 custom override');
+  draft.reset(draft.saved);
+  assert.equal(draft.changed, false);
+  assert.equal(draft.app['play-audio-on-pc'], false);
+  assert.equal(draft.app['config-overrides'].max_bitrate, 0);
+});
+
+test('invalid game override text blocks saving until the draft is reset', () => {
+  const draft = new AppDraft(app({}));
+  draft.gameOverrideInvalid = true;
+  assert.equal(draft.changed, true);
+  assert.equal(draft.invalid, true);
+  assert.match(draft.problems.join(' '), /game override/);
+  draft.reset(draft.saved);
+  assert.equal(draft.invalid, false);
+  assert.equal(draft.changed, false);
+});
+
+test('game and device previews resolve legacy aliases once, and Reset clears the whole setting', async () => {
+  const { gameLayer, gameOverrides, setGameOverride } = await server.ssrLoadModule('/src/components/library/game-overrides.ts');
+  const draft = new AppDraft(app({ 'phase-lock': true, 'rtx-hdr': true, 'config-overrides': { rtx_hdr: false } }));
+  assert.deepEqual(gameLayer(draft.app), { phase_lock: true, rtx_hdr: false });
+  assert.equal(gameOverrides(draft.app).label, '2 custom overrides');
+  setGameOverride(draft.app, 'phase_lock', false);
+  assert.equal(draft.record()['phase-lock'], false);
+  setGameOverride(draft.app, 'rtx_hdr', undefined);
+  assert.deepEqual(gameLayer(draft.app), { phase_lock: false });
+  assert.equal(gameOverrides(draft.app).label, '1 custom override');
+  assert.equal(draft.record()['rtx-hdr'], undefined);
+});

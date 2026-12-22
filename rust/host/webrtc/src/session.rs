@@ -126,7 +126,7 @@ impl Sender {
             );
             let latency = frame.latency.unwrap_or(call_latency);
             let claimed = polled.checked_sub(latency).unwrap_or(polled);
-            let claim = claims.take(frame.presentation);
+            let claim = claims.take(frame.presentation, frame.ready_at);
             let capture = monotonic(&self.last, frame.presentation.unwrap_or(claimed));
             let bytes = frame.bytes.len() as u64;
             let submitted = self.media.submit_video(VideoFrame {
@@ -227,6 +227,9 @@ struct Bridge {
     bitrate_adaptation: AtomicBool,
     /// Whether this stream may omit the OS pointer from video and send cursor shapes/positions.
     cursor_shape_offered: AtomicBool,
+    /// The guests of this stream, whose smallest BWE estimate caps the shared encode beside
+    /// this transport's own estimate. None in tests that never attach it.
+    guests: Mutex<Option<Arc<crate::guests::Guests>>>,
     events: UnboundedSender<Event>,
     /// The session's input worker, attached before the transport starts so no frame the client
     /// sends early is lost.
@@ -241,13 +244,26 @@ impl Bridge {
             connected: AtomicBool::new(false),
             bitrate_adaptation: AtomicBool::new(true),
             cursor_shape_offered: AtomicBool::new(false),
+            guests: Mutex::new(None),
             events,
             input: Mutex::new(None),
         })
     }
 
+    fn guests(&self) -> Option<Arc<crate::guests::Guests>> {
+        self.guests.lock().unwrap().clone()
+    }
+
+    fn attach_guests(&self, guests: Arc<crate::guests::Guests>) {
+        guests.set_bitrate_adaptation(self.bitrate_adaptation.load(Ordering::Acquire));
+        *self.guests.lock().unwrap() = Some(guests);
+    }
+
     fn set_bitrate_adaptation(&self, enabled: bool) {
         self.bitrate_adaptation.store(enabled, Ordering::Release);
+        if let Some(guests) = self.guests() {
+            guests.set_bitrate_adaptation(enabled);
+        }
     }
 
     fn set_cursor_shape_offered(&self, offered: bool) {
@@ -327,9 +343,17 @@ impl Bridge {
                 if !self.bitrate_adaptation.load(Ordering::Acquire) {
                     return;
                 }
-                if let Some(session) = self.session()
-                    && let Some((previous, capped)) = session.apply_webrtc_bwe_bitrate(target_kbps)
-                {
+                // Guests forward the same encode: the smallest guest estimate caps it beside
+                // this transport's own, so the owner's good link never drowns a guest's poor one.
+                let Some(session) = self.session() else {
+                    return;
+                };
+                let applied = if let Some(guests) = self.guests() {
+                    guests.apply_owner_bwe(&session, target_kbps)
+                } else {
+                    session.apply_webrtc_bwe_bitrate(target_kbps)
+                };
+                if let Some((previous, capped)) = applied {
                     tracing::info!(
                         previous_kbps = previous,
                         target_kbps = capped,

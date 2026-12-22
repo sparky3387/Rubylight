@@ -1,0 +1,21 @@
+{
+  "revision": 4,
+  "generation": 2,
+  "request_id": 3,
+  "apps": [
+    {
+      "app_id": 101,
+      "state": "running",
+      "presentation": 1
+    },
+    {
+      "app_id": 202,
+      "state": "closed"
+    },
+    {
+      "app_id": 303,
+      "state": "preparing",
+      "presentation": 2
+    }
+  ]
+}

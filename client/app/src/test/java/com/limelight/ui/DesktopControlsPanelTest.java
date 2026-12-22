@@ -421,4 +421,45 @@ public class DesktopControlsPanelTest {
             for (int i = 0; i < group.getChildCount(); i++) collect(group.getChildAt(i), type, results);
         }
     }
+
+    /** AAU-30: onMeasure never mutates the child view tree synchronously; breakpoint rebuilds post outside measure. */
+    @Test public void measureDefersWideRebuildOutsideOnMeasure() {
+        try (ActivityController<UiNavigationTest.Screen> screen = Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()) {
+            DesktopControlsPanel panel = new DesktopControlsPanel(screen.get(), new RecordingSink(), () -> { }, () -> { });
+            panel.setMode(DesktopControlsPanel.Mode.COMBINED);
+            View bodyBeforeMeasure = panel.getChildAt(1);
+            assertEquals(android.widget.LinearLayout.VERTICAL,
+                    ((android.widget.LinearLayout) bodyBeforeMeasure).getOrientation());
+
+            panel.measure(View.MeasureSpec.makeMeasureSpec(1000, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.AT_MOST));
+            assertEquals(264, panel.getMeasuredHeight());
+            assertSame("onMeasure must not synchronously rebuild child views",
+                    bodyBeforeMeasure, panel.getChildAt(1));
+
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            View bodyAfterPost = panel.getChildAt(1);
+            assertNotSame("wide combined layout is rebuilt asynchronously after measure",
+                    bodyBeforeMeasure, bodyAfterPost);
+            assertEquals(android.widget.LinearLayout.HORIZONTAL,
+                    ((android.widget.LinearLayout) bodyAfterPost).getOrientation());
+        }
+    }
+
+    /** AAU-30: wide screens (>= 650dp) initialize wide in the constructor with no extra rebuild during first measure. */
+    @Test @Config(qualifiers = "w960dp-h600dp-land-mdpi")
+    public void wideScreenInitializesWideWithoutMeasureRebuild() {
+        try (ActivityController<UiNavigationTest.Screen> screen = Robolectric.buildActivity(UiNavigationTest.Screen.class).setup()) {
+            DesktopControlsPanel panel = panel(screen, new RecordingSink());
+            panel.setMode(DesktopControlsPanel.Mode.COMBINED);
+            View initialBody = panel.getChildAt(1);
+            assertEquals(android.widget.LinearLayout.HORIZONTAL,
+                    ((android.widget.LinearLayout) initialBody).getOrientation());
+            panel.measure(View.MeasureSpec.makeMeasureSpec(960, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(600, View.MeasureSpec.AT_MOST));
+            org.robolectric.shadows.ShadowLooper.idleMainLooper();
+            assertSame("no rebuild triggered on wide screen initial measure",
+                    initialBody, panel.getChildAt(1));
+        }
+    }
 }

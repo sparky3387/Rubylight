@@ -116,7 +116,32 @@ static void anUnknownOperationIsReportedOnceAndThenLeftAlone() {
     assert(calls.count == 1);
 }
 
+static int resetWindow(NativeWindowMirror*, int operation, ...) {
+    va_list args;
+    va_start(args, operation);
+    assert(va_arg(args, int) == 0);
+    va_end(args);
+    assert(operation == (calls.count == 0 ? 21 : 22));
+    ++calls.count;
+    return operation == 21 ? calls.result : 0;
+}
+
+static void aFrontBufferReturnsToOrdinaryQueueingBeforeDecoderHandover() {
+    NativeWindowMirror fake = window();
+    fake.perform = resetWindow;
+    calls = {};
+    assert(nwds::restoreBufferQueue(&fake) && calls.count == 2);
+    calls = {};
+    calls.result = -EINVAL;
+    assert(!nwds::restoreBufferQueue(&fake) && calls.count == 2);
+    calls = {};
+    fake.common.magic = 0;
+    assert(!nwds::restoreBufferQueue(&fake) && calls.count == 0);
+    assert(!nwds::restoreBufferQueue(nullptr));
+}
+
 int main() {
+    aFrontBufferReturnsToOrdinaryQueueingBeforeDecoderHandover();
     theMagicIsAndroidsWindowMagic();
     performGetsOperation34WithThePayload();
     nothingIsClearedThatWasNeverSet();

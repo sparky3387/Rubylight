@@ -41,8 +41,10 @@ mod journal;
 pub use ini::{value_of, with_value};
 use io::local;
 pub use io::{Access, as_host};
+#[cfg(all(test, windows))]
+use io::{linked, pin};
 #[cfg(test)]
-use io::{linked, move_in, pin, recover};
+use io::{move_in, recover};
 pub(crate) use io::{reach, replace};
 pub use journal::{Change, Journal, Scope, apply, restore};
 
@@ -230,7 +232,7 @@ pub fn check_path(path: &str) -> Result<()> {
         bail!("the file must be one line of at most {MAX_PATH} characters");
     }
     let bytes = path.as_bytes();
-    if matches!(bytes.first(), Some(b'\\' | b'/')) {
+    if matches!(bytes.first(), Some(b'\\' | b'/')) && !crate::network_path::posix_absolute(path) {
         bail!(
             "{path}: network and device paths are not taken; start with a drive letter or name a file in the app's folder"
         );

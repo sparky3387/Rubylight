@@ -30,7 +30,7 @@ pub(crate) use hdr::hdr_matches_applied;
 pub use hdr::{sdr_white_nits, set_hdr};
 pub use modes::{
     dpi_scale, highest_refresh, largest_scale, mode, output_scale, scale_percent, set_dpi_scale,
-    set_mode, timing_matches, virtual_scale,
+    set_mode, timing_matches, timing_matches_exact, virtual_scale,
 };
 pub use recovery::{
     DisplayDiagnostics, DisplayStatus, Guard, Retained, Snapshot, apply_layout, baseline_nodes,

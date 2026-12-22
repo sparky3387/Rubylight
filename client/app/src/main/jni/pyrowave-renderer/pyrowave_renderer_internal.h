@@ -18,7 +18,7 @@ public:
     bool create(ANativeWindow *nativeWindow, int streamWidth, int streamHeight, int frameRate,
                 float displayRefreshRate, float topRefreshRate, int pacingMode,
                 bool fullChroma, bool tenBitOutput, bool fullRangeOutput, bool stretchOutput,
-                int upscale, float sharpness, bool preacquireSetting);
+                int upscale, float sharpness, bool preacquireSetting, bool requestFrontBuffer);
     int submit(const uint8_t *data, size_t length, int64_t ptsUs, int64_t hostPresentationTimeUs,
                int64_t vsyncNs, int64_t intervalNs);
     void pushChunks(const uint8_t *data, size_t length, bool first);
@@ -38,6 +38,23 @@ public:
     void pollRenderedFrames();
     void setHdrMode(bool enabled, const uint8_t *metadata);
     void setTransfer(bool hlgTransfer);
+    static constexpr int kLutStatusNone = 0;
+    static constexpr int kLutStatusUploaded = 1;
+    static constexpr int kLutStatusActive = 2;
+    static constexpr int kLutStatusFailed = 3;
+    void setColorLut(uint32_t size, const float domainMin[3], const float domainMax[3],
+                     const uint8_t *rgba16f, size_t byteLen, bool forHdr, bool enabled,
+                     int64_t revision);
+    void setColorLutEnabled(bool enabled);
+    void clearColorLut(int64_t revision);
+    uint64_t colorLutStatusPacked() const { return lutStatusPacked.load(std::memory_order_acquire); }
+    int64_t colorLutStatusRevision() const {
+        return static_cast<int64_t>(lutStatusPacked.load(std::memory_order_acquire) >> 2);
+    }
+    int colorLutStatusState() const {
+        return static_cast<int>(lutStatusPacked.load(std::memory_order_acquire) & 3ULL);
+    }
+    bool colorLutActive() const { return colorLutActiveAtomic.load(std::memory_order_relaxed); }
     void takeEvents(std::vector<jlong> &completed, std::vector<jlong> &released,
                     std::vector<jlong> &rendered);
 
@@ -63,6 +80,7 @@ public:
     std::atomic<uint32_t> lastEarlyFallbacks{0};
     std::atomic<float> lastRecordLossPercent{0.0f};
     bool displayTimingSupported = false;
+    bool frontBuffer = false;  // Negotiated before starting workers, fixed for the render pass.
     // Filled by completion/presentation workers, drained by nativePollRenderedFrames.
     std::mutex eventsMutex;
     std::vector<jlong> completedFrames;  // (ptsUs, completionNs), published before release
@@ -132,6 +150,9 @@ private:
     void completionLoop();
     void presentLoop();
     bool presentSlot(int index);
+    PyroAcquire takeDrawImage(uint32_t *imageIndex, uint64_t timeoutNs);
+    bool submitDraw(Slot &slot, uint32_t imageIndex, VkPresentTimeGOOGLE &presentTime,
+                    VkResult &presented, int64_t *submittedNs = nullptr, int64_t *releasedNs = nullptr);
     bool recordDraw(int index, uint32_t imageIndex, const FrameWarpApi *warp, int32_t *warpMask);
 
     bool warpRedraws() const;
@@ -176,10 +197,79 @@ private:
     bool createWarpResources();
     void destroyWarpResources();
 
+    // Client-side 3D color LUT (nightjar#356), owned by the present thread.
+    struct PendingColorLut {
+        bool hasUpdate = false;
+        bool clear = false;
+        bool fail = false;
+        bool enabledOnly = false;
+        int64_t revision = 0;
+        uint32_t size = 0;
+        float domainMin[3] = {0.0f, 0.0f, 0.0f};
+        float domainMax[3] = {1.0f, 1.0f, 1.0f};
+        std::vector<uint8_t> rgba16f;
+        bool forHdr = false;
+        bool enabled = false;
+    };
+    struct AbandonedLutUpload {
+        VkFence fence = VK_NULL_HANDLE;
+        VkCommandBuffer cmd = VK_NULL_HANDLE;
+        VkBuffer staging = VK_NULL_HANDLE;
+        VkDeviceMemory stagingMemory = VK_NULL_HANDLE;
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+    };
+    PendingColorLut pendingLut;  // Under slotMutex
+    std::vector<AbandonedLutUpload> abandonedLutUploads;  // Present thread / teardown
+    LutFunctions lutVk;
+    VkSampler lutSampler = VK_NULL_HANDLE;
+    VkDescriptorSetLayout lutSetLayout = VK_NULL_HANDLE;
+    VkDescriptorPool lutPool = VK_NULL_HANDLE;
+    VkDescriptorSet lutSet = VK_NULL_HANDLE;
+    VkBuffer lutUbo = VK_NULL_HANDLE;
+    VkDeviceMemory lutUboMemory = VK_NULL_HANDLE;
+    void *lutUboMapped = nullptr;
+    VkImage lutImage = VK_NULL_HANDLE;
+    VkDeviceMemory lutMemory = VK_NULL_HANDLE;
+    VkImageView lutView = VK_NULL_HANDLE;
+    VkPipelineLayout lutLayout = VK_NULL_HANDLE;
+    VkPipelineLayout lutUpscaleLayout = VK_NULL_HANDLE;
+    VkPipelineLayout warpLutLayout = VK_NULL_HANDLE;
+    VkPipelineLayout warpLutUpscaleLayout = VK_NULL_HANDLE;
+    VkPipeline lutPipeline = VK_NULL_HANDLE;
+    VkPipeline lutUpscalePipeline = VK_NULL_HANDLE;
+    VkPipeline warpLutPipeline = VK_NULL_HANDLE;
+    VkPipeline warpLutUpscalePipeline = VK_NULL_HANDLE;
+    bool lutUploaded = false;
+    bool lutForHdr = false;
+    bool lutEnabled = false;
+    int64_t lutRevision = 0;
+    // Packed (revision << 2) | (state & 3) so revision and status are observed atomically.
+    std::atomic<uint64_t> lutStatusPacked{0};
+    std::atomic<bool> colorLutActiveAtomic{false};
+    void publishLutStatus(int64_t revision, int state);
+    void drainAbandonedLutUploads(bool forceDestroy);
+    bool lutActive() const;
+    bool loadLutFunctions();
+    int32_t lutMemoryType(uint32_t bits, VkMemoryPropertyFlags flags) const;
+    bool waitAllDrawFences();
+    bool ensureLutBaseResources();
+    bool ensureLutPipelines(bool withWarp, bool withUpscale);
+    bool uploadLutImage(uint32_t size, const float domainMin[3], const float domainMax[3],
+                        const uint8_t *rgba16f, size_t byteLen);
+    bool applyPendingLut();
+    void destroyLutImage();
+    void destroyLutResources(bool deviceIdle);
+
     PyroAcquire acquireImage(uint32_t *imageIndex, uint64_t timeoutNs);
     bool settleAcquireFence();
     void configurePreacquire(bool setting);
     bool createPresentClock(float topRefreshRate);
+    // Front-buffer draws run on arrival. Only Frame Warp needs the display phase between them.
+    bool needsDisplayClock() const {
+        return !frontBuffer || warpApi.load(std::memory_order_acquire) != nullptr;
+    }
     void refreshDisplayClock();
     void dropSlot(int index);
     void pushRelease(int64_t ptsUs, int64_t releaseNs, bool shown);
@@ -263,6 +353,8 @@ private:
     // Guards the hand-over between the decode and present threads, and pending HDR changes.
     std::mutex slotMutex;
     std::condition_variable slotReady;
+    // Signaled only when stopPresenter or failed becomes true so paced sleeps do not wake on each decode.
+    std::condition_variable stopCv;
     uint32_t replacedSinceReport = 0;
     bool stopPresenter = false;
     bool hdrPending = false;
@@ -334,6 +426,7 @@ private:
     // Present thread, or teardown after it ended: the image between acquire and present.
     PyroWaveImageHold imageHold;
     bool preacquireImages = false;
+    bool sharedPresented = false;  // Present thread, reset on each swapchain creation.
 
     // This command buffer only initializes plane layouts before workers start.
     // SDK-owned per-pass GPU timings are logged; completion times remain in CSV.

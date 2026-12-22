@@ -182,13 +182,7 @@ static LIMITER_SLAB: MutexSlab<Limiter> = MutexSlab::new();
 // --- JNI helpers ---
 
 fn float_array(env: &mut JNIEnv, values: &[f32]) -> jfloatArray {
-    let Ok(arr) = env.new_float_array(values.len() as i32) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_float_array_region(&arr, 0, values).is_err() {
-        return std::ptr::null_mut();
-    }
-    arr.into_raw()
+    crate::bridge::new_float_array(env, values)
 }
 
 /// `[haptic, sound]` as the app reads it: `haptic|sound`, an empty side for none.
@@ -388,6 +382,28 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarUiPolicyJni_contr
             .to_string(),
     };
     new_jstring(&env, &answer)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarUiPolicyJni_workBrowserAddress(
+    mut env: JNIEnv,
+    _: JClass,
+    host: JString,
+    port: jint,
+) -> jstring {
+    text(&mut env, &host)
+        .and_then(|host| {
+            nightjar_policy::workstation::browser::address(&host, port.try_into().ok()?)
+        })
+        .map_or(std::ptr::null_mut(), |s| new_jstring(&env, &s))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarUiPolicyJni_workBrowserSeconds(
+    _: JNIEnv,
+    _: JClass,
+) -> jint {
+    nightjar_policy::workstation::browser::VISIT_SECONDS as jint
 }
 
 #[cfg(test)]

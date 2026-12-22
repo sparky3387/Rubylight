@@ -3,11 +3,11 @@ package com.limelight.console;
 import android.app.Activity;
 import android.content.Context;
 import android.content.DialogInterface;
-import android.widget.Toast;
 
 import androidx.appcompat.app.AlertDialog;
 
 import com.limelight.R;
+import com.limelight.computers.GameAction;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 
@@ -19,13 +19,11 @@ import java.util.function.Consumer;
  * Resume (or on Cancel when nothing can be resumed), never on the button that destroys it.
  */
 final class ReplaceRunningPrompt {
-    private ReplaceRunningPrompt() {
-    }
-
     /** What the screen asking does with the answer. */
     interface Screen {
-        /** The PC as it is known now, or null when it is gone. */
-        ComputerDetails currentHost();
+        HostFeed feed();
+
+        GameDetailModel currentModel(ComputerDetails pc);
 
         void start(NvApp app, ComputerDetails computer);
 
@@ -39,43 +37,67 @@ final class ReplaceRunningPrompt {
     }
 
     /** The prompt for {@code plan}, acting on what the PC runs when it is answered. {@code activity} is the screen's own. */
-    static AlertDialog ask(Activity activity, PlayPlan plan, String starting, NvApp app, Screen screen) {
-        NvApp running = plan.runningApp();
-        return build(activity, plan.runningTitle, starting,
-                plan.canResume ? () -> resume(activity, running, screen) : null,
-                () -> replace(activity, plan, running, app, screen));
+    static AlertDialog ask(Activity activity, PlayPlan plan, GameDetailModel page, NvApp app, Screen screen) {
+        ReplaceRunningPrompt prompt = new ReplaceRunningPrompt(activity, plan, page, app, screen);
+        return build(activity, plan.runningTitle, page.title, plan.canResume ? prompt::resume : null, prompt::replace);
     }
 
-    /** What the host runs may have changed while the prompt was open: Resume only acts on what was named. */
-    private static void resume(Activity activity, NvApp running, Screen screen) {
-        ComputerDetails computer = screen.currentHost();
-        if (computer == null || PlayPlan.recheck(running, computer.runningGameId, computer.runningGameUuid)
-                != PlayPlan.Check.SAME) {
-            changed(activity, screen);
-            return;
-        }
-        screen.resume(running, computer);
+    private final Activity activity;
+    private final PlayPlan plan;
+    private final GameDetailModel page;
+    private final NvApp app, running;
+    private final Screen screen;
+    private final GameAction shown;
+
+    private ReplaceRunningPrompt(Activity activity, PlayPlan plan, GameDetailModel page, NvApp app, Screen screen) {
+        this.activity = activity;
+        this.plan = plan;
+        this.page = page;
+        this.app = app;
+        this.running = plan.runningApp();
+        this.screen = screen;
+        this.shown = new GameAction(screen.feed().host(page.hostUuid), screen.feed().binder());
     }
 
-    private static void replace(Activity activity, PlayPlan plan, NvApp running, NvApp app, Screen screen) {
-        ComputerDetails computer = screen.currentHost();
-        if (computer == null) {
-            return;
+    /** Recheck both games. Closing the old game can itself take long enough for a new poll to arrive. */
+    private ComputerDetails checked(boolean replace) {
+        if (activity.isFinishing() || activity.isDestroyed()) return null;
+        ComputerDetails pc = screen.feed().host(page.hostUuid);
+        int issue = shown.problem(pc, screen.feed().binder(), replace);
+        if (issue == 0) {
+            GameDetailModel current = screen.currentModel(pc);
+            PlayPlan.Check check = PlayPlan.recheck(running, pc.runningGameId, pc.runningGameUuid);
+            if (current == null || !page.hostUuid.equals(current.hostUuid)
+                    || check == PlayPlan.Check.CHANGED || check == PlayPlan.Check.GONE && !replace
+                    || pc.hasRunningGame() && !shown.sameSession(pc)
+                    || plan.runningTitle != null && current.otherRunningTitle != null
+                    && !GameAction.sameApp(running, CoverLoaders.appOf(current.otherRunningTitle,
+                            current.otherRunningAppId, current.otherRunningSource))) {
+                issue = R.string.library_replace_changed;
+            } else if (replace && (!current.canStart() || !GameAction.sameApp(page.app(), current.app()))) {
+                issue = R.string.startup_app_missing;
+            }
         }
-        PlayPlan.Check check = PlayPlan.recheck(running, computer.runningGameId, computer.runningGameUuid);
-        if (check == PlayPlan.Check.CHANGED) {
-            // Another game than the one named runs now: closing it would not be what the player agreed to.
-            changed(activity, screen);
-            return;
-        }
-        if (check == PlayPlan.Check.SAME && plan.closeNatively) {
+        if (GameAction.allowed(activity, issue)) return pc;
+        screen.reload();
+        return null;
+    }
+
+    private void resume() {
+        ComputerDetails pc = checked(false);
+        if (pc != null) screen.resume(running, pc);
+    }
+
+    private void replace() {
+        ComputerDetails computer = checked(true);
+        if (computer == null) return;
+        if (computer.hasRunningGame() && plan.closeNatively) {
             // Like Close game: through the native API, and only a closed game is followed by the start.
             screen.close(running, computer, closed -> {
                 if (closed) {
                     activity.runOnUiThread(() -> {
-                        if (!activity.isFinishing() && !activity.isDestroyed()) {
-                            screen.start(app, computer);
-                        }
+                        ComputerDetails current = checked(true);
+                        if (current != null) screen.start(app, current);
                     });
                 }
             });
@@ -83,11 +105,6 @@ final class ReplaceRunningPrompt {
         }
         // Gone already, or the classic quit: the connection quits what runs, then starts.
         screen.start(app, computer);
-    }
-
-    private static void changed(Activity activity, Screen screen) {
-        Toast.makeText(activity, R.string.library_replace_changed, Toast.LENGTH_LONG).show();
-        screen.reload();
     }
 
     /**

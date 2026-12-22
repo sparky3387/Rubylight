@@ -208,6 +208,8 @@ impl Filter {
                     model_size,
                     is_hdr,
                 );
+                // Flush the prepared proxy pass before VSR reads it on NGX/CUDA.
+                self.device.context.Flush();
                 Ok((copy, passes.proxy.as_raw()))
             })();
             self.lock.Leave();
@@ -442,6 +444,7 @@ struct ProxyPasses {
     resolve: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
+    last_constants: Option<ProxyConstants>,
     proxy: ID3D11Texture2D,
     proxy_view: ID3D11ShaderResourceView,
     proxy_target: ID3D11RenderTargetView,
@@ -520,6 +523,7 @@ impl ProxyPasses {
                 resolve: resolve.context("no resolve shader")?,
                 sampler: sampler.context("no linear clamp sampler")?,
                 constants: constants.context("no proxy constant buffer")?,
+                last_constants: None,
                 proxy,
                 proxy_view,
                 proxy_target,
@@ -675,14 +679,38 @@ impl ProxyPasses {
         self.model_shape = model_shape;
         Ok(())
     }
+    /// Upload `constants` into the proxy constant buffer only when they change.
+    ///
     /// # Safety
     /// The caller holds the device's multithread lock.
+    unsafe fn upload_constants(
+        &mut self,
+        context: &ID3D11DeviceContext,
+        constants: ProxyConstants,
+    ) {
+        if self.last_constants != Some(constants) {
+            // SAFETY: `self.constants` is a live 32-byte constant buffer on this device and
+            // `constants` is a live `#[repr(C)]` 32-byte value.
+            unsafe {
+                context.UpdateSubresource(
+                    &self.constants,
+                    0,
+                    None,
+                    (&constants as *const ProxyConstants).cast(),
+                    0,
+                    0,
+                );
+            }
+            self.last_constants = Some(constants);
+        }
+    }
+    /// # Safety
+    /// The caller holds the device's multithread lock and has uploaded current constants.
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw(
         &self,
         device: &Device,
         shader: &ID3D11PixelShader,
-        constants: ProxyConstants,
         views: &[Option<ID3D11ShaderResourceView>],
         target: &ID3D11RenderTargetView,
         width: u32,
@@ -692,14 +720,6 @@ impl ProxyPasses {
         // SAFETY: every bound object is live on this device; the bindings are cleared after the
         // draw, and the other passes on this context set their own state.
         unsafe {
-            context.UpdateSubresource(
-                &self.constants,
-                0,
-                None,
-                (&constants as *const ProxyConstants).cast(),
-                0,
-                0,
-            );
             context.IASetInputLayout(None);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             context.VSSetShader(&self.vertex, None);
@@ -725,20 +745,23 @@ impl ProxyPasses {
         }
     }
     unsafe fn prepare(
-        &self,
+        &mut self,
         device: &Device,
         original: &ID3D11ShaderResourceView,
         source_shape: (u32, u32),
         model_shape: (u32, u32),
         is_hdr: bool,
     ) {
-        // SAFETY: the caller holds the device's multithread lock, as `draw` requires; the view
-        // and target are live on `device`.
+        // SAFETY: the caller holds the device's multithread lock, as `upload_constants` and
+        // `draw` require; the view and target are live on `device`.
         unsafe {
+            self.upload_constants(
+                &device.context,
+                ProxyConstants::new(source_shape, model_shape, is_hdr),
+            );
             self.draw(
                 device,
                 &self.prepare,
-                ProxyConstants::new(source_shape, model_shape, is_hdr),
                 &[Some(original.clone())],
                 &self.proxy_target,
                 model_shape.0,
@@ -757,14 +780,17 @@ impl ProxyPasses {
         model_shape: (u32, u32),
         is_hdr: bool,
     ) -> Result<()> {
-        // SAFETY: the caller holds the device's multithread lock, as `draw` requires; both
-        // textures and `output_target` are live on `device`.
+        // SAFETY: the caller holds the device's multithread lock, as `upload_constants` and
+        // `draw` require; both textures and `output_target` are live on `device`.
         unsafe {
             let enhanced = self.enhanced_view(device, enhanced, model_shape.0, model_shape.1)?;
+            self.upload_constants(
+                &device.context,
+                ProxyConstants::new(source_shape, model_shape, is_hdr),
+            );
             self.draw(
                 device,
                 &self.resolve,
-                ProxyConstants::new(source_shape, model_shape, is_hdr),
                 &[
                     Some(original.clone()),
                     Some(self.proxy_view.clone()),

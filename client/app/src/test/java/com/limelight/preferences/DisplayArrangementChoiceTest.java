@@ -149,14 +149,17 @@ public class DisplayArrangementChoiceTest {
             HostStreamSettings.SettingsFragment fragment = (HostStreamSettings.SettingsFragment)
                     controller.get().getFragmentManager().findFragmentById(com.limelight.R.id.host_profile_settings);
             Preference row = fragment.findPreference("host_display");
-            // Without a choice of its own, the PC follows Settings, as its other rows say.
-            String followsSettings = app.getString(com.limelight.R.string.host_profile_same_as_all_value,
-                    app.getString(com.limelight.R.string.host_display_exclusive));
+            // Without a choice of its own, the PC uses main settings, as its other rows say.
+            String exclusive = app.getString(com.limelight.R.string.host_display_exclusive);
+            String followsSettings = app.getString(com.limelight.R.string.layers_value_from, exclusive,
+                    app.getString(com.limelight.R.string.settings_from_main));
+            String inheritChoice = app.getString(com.limelight.R.string.settings_joined,
+                    app.getString(com.limelight.R.string.settings_using_main), exclusive);
             assertEquals(followsSettings, row.getSummary().toString().split("\\n")[0]);
             row.getOnPreferenceClickListener().onPreferenceClick(row);
             AlertDialog picker = (AlertDialog) ShadowDialog.getLatestDialog();
-            // Same as all PCs first, then the choices.
-            assertEquals(followsSettings, picker.getListView().getAdapter().getItem(0).toString());
+            // Using main settings first, then the choices.
+            assertEquals(inheritChoice, picker.getListView().getAdapter().getItem(0).toString());
             assertEquals(9, picker.getListView().getCount());
             assertEquals(0, picker.getListView().getCheckedItemPosition());
             int pcOwn = 1 + DisplayArrangementChoice.PC_OWN;
@@ -184,8 +187,7 @@ public class DisplayArrangementChoiceTest {
             // Nothing of its own is left: no stored values at all.
             assertNull(HostStreamProfile.load(app, "fold-pc"));
             assertEquals(HostDisplayChoice.EXCLUSIVE, HostDisplayChoice.load(app, "fold-pc"));
-            assertEquals(app.getString(com.limelight.R.string.host_profile_same_as_all_value,
-                    app.getString(com.limelight.R.string.host_display_exclusive)), row.getSummary().toString().split("\n")[0]);
+            assertEquals(followsSettings, row.getSummary().toString().split("\n")[0]);
             SharedPreferences.Editor editor = prefs().edit();
             DisplayArrangementChoice.saveMain(editor, 3);
             editor.commit();

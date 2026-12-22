@@ -29,7 +29,6 @@
     <string name="profiles_copy_name">%1$s kopyası</string>
     <string name="profiles_delete_title">%1$s silinsin mi?</string>
     <string name="profiles_delete_message">Bu profili kullanan yayınlar bunun yerine ana ayarları kullanır. Bu işlem geri alınamaz.</string>
-    <string name="profiles_deleted">Profil silindi</string>
     <string name="profiles_in_use">Kullanılan profil</string>
     <string name="profiles_none">Yok (ana ayarlar)</string>
     <string name="profiles_main_settings">ana ayarlar</string>
@@ -85,12 +84,10 @@
     <string name="layers_saved_context">Değişiklikler, kaydettikten sonraki yayında uygulanır.</string>
     <string name="layers_unsaved_context">Kaydedilmemiş değişiklikler</string>
     <string name="layers_unsaved_message">Bu yayın ayarlarında yaptığınız değişiklikler kaydedilmedi.</string>
-    <string name="layers_reset">Tüm değerleri temizle</string>
     <string name="layers_reset_message">Tüm değerler “Ayarlanmadı” durumuna döner. Uygulamak için kaydedin.</string>
     <string name="layers_status_empty">Burada hiçbir şey ayarlanmadı: tüm değerler alt katmanlardan gelir.</string>
     <string name="layers_status_custom">Tüm değerleri “Ayarlanmadı” durumuna döndürür.</string>
     <string name="layers_footer">Çıkmadan önce kaydedin. Değişiklikler sonraki yayına uygulanır, zaten çalışan bir yayına asla uygulanmaz.</string>
-    <string name="layers_not_set_value">Ayarlanmadı (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">ana ayarlardan</string>
     <string name="layers_from_profile">%1$s profilinden</string>

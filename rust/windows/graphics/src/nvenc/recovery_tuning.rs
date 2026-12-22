@@ -140,8 +140,11 @@ pub(super) fn resolve_split_and_subframe(session: &Session, tuning: &Tuning) -> 
     } else {
         0
     };
-    let split = if subframe && session.stream.codec == 1 {
-        split_reason = "subframe";
+    // AUTO (0) still lets the driver split HEVC at high resolutions.
+    // Both subframe readback and weighted prediction exclude even that mode.
+    let split = if session.stream.codec == 1 && (subframe || weighted) && session.api.modern_depth()
+    {
+        split_reason = if subframe { "subframe" } else { "weighted" };
         SPLIT_DISABLED
     } else {
         split
@@ -178,10 +181,7 @@ pub(super) fn apply_split_and_subframe(
     init: &mut NV_ENC_INITIALIZE_PARAMS,
 ) -> Result<()> {
     init.set_enableWeightedPrediction(u32::from(plan.weighted));
-    if codec != 0
-        && api.modern_depth()
-        && (!(codec == 1 && plan.weighted) || plan.split == SPLIT_DISABLED)
-    {
+    if codec != 0 && api.modern_depth() {
         init.set_splitEncodeMode(plan.split);
     }
     init.set_reportSliceOffsets(u32::from(plan.subframe));
@@ -212,11 +212,10 @@ pub(super) fn verify_split_invariants(
         );
     }
     let split_active = mode != SPLIT_DISABLED && (mode != 0 || api.modern_depth());
-    if codec == 1 && init.enableSubFrameWrite() != 0 && mode != SPLIT_DISABLED && api.modern_depth()
-    {
+    if codec == 1 && init.enableSubFrameWrite() != 0 && split_active {
         bail!("NVENC HEVC splitEncodeMode ({mode}) cannot combine with enableSubFrameWrite");
     }
-    if codec == 1 && init.enableWeightedPrediction() != 0 && mode != 0 && mode != SPLIT_DISABLED {
+    if codec == 1 && init.enableWeightedPrediction() != 0 && split_active {
         bail!("NVENC HEVC splitEncodeMode ({mode}) cannot combine with enableWeightedPrediction");
     }
     if init.enableOutputInVidmem() != 0 && split_active && mode != 0 {

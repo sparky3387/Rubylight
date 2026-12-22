@@ -283,6 +283,10 @@ impl rusty_enet::Socket for ControlSocket {
                     self.direct_input
                         .open_into(peer, &buffer[..size], &mut plain)
                 {
+                    // Authenticated direct input teaches the reply pin too, as every
+                    // ENet datagram does: after an interface/VPN change these may be the
+                    // only datagrams arriving, and replies must leave from the same source.
+                    self.socket.answer_from(from, local);
                     self.first_received.get_or_insert_with(Instant::now);
                     self.direct_inputs.push((peer_id, plain, len));
                     if self.direct_inputs.len() >= SWALLOWED_PER_RECEIVE {

@@ -2,7 +2,7 @@
 <resources>
     <string name="title_auto_reconnect">Auto-reconnect</string>
     <string name="summary_auto_reconnect">Automatically reconnects to your running game if the connection drops (up to 5 tries per minute).</string>
-    <string name="stream_recovery_attempt">Reconnecting to your game… Attempt %1$d of %2$d.</string>
+    <string name="stream_recovery_attempt">Reconnecting · Attempt %1$d of %2$d</string>
     <string name="stream_recovery_session_changed">The previous game session is no longer available. Automatic recovery stopped to avoid starting or replacing a game.</string>
     <string name="continue_here_browser_stream">Another device is playing this game in a browser, and this stream can’t run beside it. End that stream first.</string>
     <string name="stream_recovery_exhausted">Automatic recovery could not reconnect within one minute. Your game was not quit. Check the connection, then choose Reconnect to try again.</string>
@@ -12,5 +12,8 @@
     <string name="stream_recovery_unreachable">The PC could not be reached.</string>
     <string name="stream_recovery_paused">Automatic recovery stopped when you left the stream. Choose Reconnect to continue.</string>
     <string name="stream_stop_timeout">The previous connection has not closed yet. Try again in a moment.</string>
-    <string name="startup_launch_timeout">The PC didn’t answer the start within %1$d seconds. Try again, or check what the PC is doing.</string>
+    <plurals name="startup_launch_timeout">
+        <item quantity="one">The PC didn’t answer the start within %1$d second. Try again, or check what the PC is doing.</item>
+        <item quantity="other">The PC didn’t answer the start within %1$d seconds. Try again, or check what the PC is doing.</item>
+    </plurals>
 </resources>

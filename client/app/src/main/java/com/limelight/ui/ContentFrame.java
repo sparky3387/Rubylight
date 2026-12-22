@@ -39,10 +39,6 @@ public class ContentFrame extends FrameLayout {
         }
     }
 
-    public int getMaxContentWidth() {
-        return maxContentWidth;
-    }
-
     private int columnWidth() {
         long limit = (long) maxContentWidth + getPaddingLeft() + getPaddingRight();
         return (int) Math.min(Integer.MAX_VALUE, limit);

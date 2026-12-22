@@ -4,16 +4,17 @@
 //! stored keys (`StartScreen`), so the app's "When Nightjar opens" picker is held to the same mapping
 //! as desktop's row by the shared contract file.
 
+use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
-use jni::JNIEnv;
 
 use crate::native_api;
 
 pub fn call(request: Option<&str>) -> String {
     match request {
         Some(request) => nightjar_policy::open_play::json::call(request),
-        None => serde_json::json!({"error": "invalid", "detail": "the request is not a string"}).to_string(),
+        None => serde_json::json!({"error": "invalid", "detail": "the request is not a string"})
+            .to_string(),
     }
 }
 
@@ -40,7 +41,8 @@ mod tests {
     /// a change on either side of the JNI call fails one of the two.
     #[test]
     fn answers_each_request_of_the_shared_contract_exactly() {
-        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("open_play_contract.json")).unwrap();
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("open_play_contract.json")).unwrap();
         assert!(cases.len() >= 14);
         for case in cases {
             let request = case["request"].to_string();

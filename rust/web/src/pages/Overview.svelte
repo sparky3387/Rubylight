@@ -6,41 +6,48 @@
   import CoopCard from '../components/overview/CoopCard.svelte';
   import GuestsCard from '../components/overview/GuestsCard.svelte';
   import InviteCard from '../components/overview/InviteCard.svelte';
-  import { coverPath, coverStyle, coverVersion, placeholder } from '../components/library/app';
+  import { coverPath, coverStyle } from '../components/library/app';
+  import { launcherOf, LAUNCHER_NAMES } from '../components/library/selection.svelte';
   import { homeLead, problems } from '../lib/host-readiness';
-  import { applyFix, dismissWarning, fixes } from '../lib/host-fixes.svelte';
+  import { errorMessage as reason } from '../lib/errors';
+  import { dismissWarning, fixes } from '../lib/host-fixes.svelte';
   import CopyButton from '../components/CopyButton.svelte';
   import Panel from '../components/Panel.svelte';
   import ConnectHelp from '../components/overview/ConnectHelp.svelte';
+  import PairingBanner from '../components/PairingBanner.svelte';
   import PairPanel from '../components/devices/PairPanel.svelte';
   import ConnectionList from '../components/overview/ConnectionList.svelte';
+  import WorkDesktops from '../components/workstations/WorkDesktops.svelte';
+  import { extractWorkstationOverview } from '../lib/workstations';
+  import { checkLink, gameAccess, gameStep, type GameAccess } from '../components/overview/game-readiness';
+  import ReviewFix from '../components/overview/ReviewFix.svelte';
   import HostReadiness from '../components/overview/HostReadiness.svelte';
   import RunningApp from '../components/overview/RunningApp.svelte';
+  import SessionDisplay from '../components/overview/SessionDisplay.svelte';
   import LiveCommandStage from '../components/overview/LiveCommandStage.svelte';
   import StreamCard from '../components/overview/StreamCard.svelte';
   import SuspendedGameBanner from '../components/session/SuspendedGameBanner.svelte';
   import { heroGame, pairedCopy, readyCopy } from '../components/overview/now-playing';
   import {
-    api, ApiError, type App, type Client, type CoopSessions, type GuestInvites, type PowerStatus, type QuickSuspendStatus, type SessionGuestsStatus, type SessionStatus,
+    api, ApiError, PERM, type App, type Client, type CoopSessions, type GuestInvites, type PowerStatus, type PrivacyCurtainStatus, type QuickSuspendStatus, type SessionGuestsStatus, type SessionStatus,
     type StreamSession,
   } from '../lib/api';
   import { shown as guestsShown } from '../lib/session-guests';
   import { isSuspended } from '../lib/quick-suspend';
   import { endedTitle, endedTone, endText, homeSessions, lastEnded, liveCoop } from '../lib/coop-view';
   import Banner from '../components/Banner.svelte';
-  import { confirm, failed, notify } from '../lib/feedback.svelte';
+  import { confirm, failed } from '../lib/feedback.svelte';
   import { marked, poll } from '../lib/format';
   import { checkPowerStatus } from '../lib/power';
   import { link } from '../lib/router.svelte';
   import { fetchSessionStatus, refreshMetadata, session } from '../lib/session.svelte';
 
-  // The art Home shows before a device is paired, and when no game has been played.
-  const landscape = new URL('../assets/home-landscape.webp', import.meta.url).href;
-
   let sessions = $state<StreamSession[] | null>(null);
   let status = $state<SessionStatus | null>(null);
   /** Quick Suspend's state; null while unknown or when the host did not answer. */
   let quick = $state<QuickSuspendStatus | null>(null);
+  /** Live physical monitor privacy curtain state; null while unknown or on older hosts. */
+  let curtain = $state<PrivacyCurtainStatus | null>(null);
   let sessionsError = $state<string | null>(null);
   let statusError = $state<string | null>(null);
   let metadataError = $state<string | null>(null);
@@ -49,21 +56,45 @@
   let helpOpen = $state(false);
   let apps = $state<App[] | null>(null);
   let appsError = $state('');
+  let access = $state<GameAccess | null>(null);
+  let idleConnected = $state<number>();
+  let latestGames = 0;
   async function loadGames() {
-    try { apps = (await api.apps.list()).apps; appsError = ''; }
-    catch (error) { appsError = reason(error); }
+    const id = ++latestGames;
+    try {
+      const next = (await api.apps.list()).apps;
+      if (!mounted || id !== latestGames) return;
+      apps = next;
+      appsError = '';
+    } catch (error) {
+      if (!mounted || id !== latestGames) return;
+      appsError = reason(error);
+    }
   }
   /** uuid of the device being disconnected. */
   let disconnecting = $state<string | null>(null);
-  /** The device paired while this page was open: the pairing stays on top with its card. */
-  let welcomed = $state<Client | null>(null);
+  /** Undefined before pairing, a client on success, null while pairing another. */
+  let welcomed = $state<Client | null>();
+  const canLaunch = $derived(welcomed?.enabled && (welcomed.perm & PERM.LAUNCH_APPS) !== 0);
 
   // Whether devices can wake this PC, once one is paired: read on arrival and on Recheck, never polled.
   let power = $state<PowerStatus | null>(null);
+  /** Why wake-on-LAN could not be read; without it the wake check silently vanished. */
+  let powerError = $state<string | null>(null);
   let powerAsked = false;
+  let latestPower = 0;
   async function loadPower() {
-    try { power = checkPowerStatus(await api.power.status()); }
-    catch { power = null; }
+    const id = ++latestPower;
+    try {
+      const next = checkPowerStatus(await api.power.status());
+      if (!mounted || id !== latestPower) return;
+      power = next;
+      powerError = null;
+    } catch (error) {
+      if (!mounted || id !== latestPower) return;
+      power = null;
+      powerError = reason(error);
+    }
   }
 
   // Live co-op games: one card each, with the paired devices to invite while one runs.
@@ -76,22 +107,31 @@
   const coopEnded = $derived(lastEnded(coop));
   /** The ended session whose banner was dismissed. */
   let coopDismissed = $state<number | null>(null);
+  let latestCoop = 0;
   async function refreshCoop() {
+    const id = ++latestCoop;
+    let next: CoopSessions;
     try {
-      coop = await api.coop.sessions();
+      next = await api.coop.sessions();
+      if (!mounted || id !== latestCoop) return;
+      coop = next;
       coopAt = Date.now();
       coopError = '';
     } catch (error) {
+      if (!mounted || id !== latestCoop) return;
       // A host without co-op answers nothing to show; a card already shown says it is stale.
       coopError = reason(error);
       return;
     }
-    if (!liveCoop(coop).length) return;
+    if (!liveCoop(next).length) return;
     try {
       // After the status's await, so marked here: the poll's own mark covers only its first request.
-      coopClients = (await marked(() => api.clients.list())).clients;
+      const list = (await marked(() => api.clients.list())).clients;
+      if (!mounted || id !== latestCoop) return;
+      coopClients = list;
       coopClientsError = '';
     } catch (error) {
+      if (!mounted || id !== latestCoop) return;
       coopClientsError = reason(error);
     }
   }
@@ -100,8 +140,20 @@
   const streams = $derived((sessions ?? []).filter((item) => item.role === 'stream'));
   const others = $derived((sessions ?? []).filter((item) => item.role !== 'stream'));
   const live = $derived(streams.filter((item) => item.state === 'RUNNING').length);
+  // One device can have both video and input connections. Count each UUID once,
+  // and never present a failed poll as a PC with no active sessions.
+  const active = $derived(sessionsError ? undefined : sessions?.filter((item) => item.state === 'RUNNING'));
   const unavailable = $derived(Boolean(sessionsError || statusError || metadataError));
   const paired = $derived((metadata?.paired_devices ?? 0) > 0);
+  /** One summarized sentence per stale source, for the single banner below. */
+  const staleParts = $derived.by<string[]>(() => {
+    const parts: string[] = [];
+    if (sessionsError) parts.push(sessions ? `showing the last known stream state (${sessionsError})` : `streams could not be loaded (${sessionsError})`);
+    if (statusError) parts.push(`the running app could not be refreshed (${statusError})`);
+    if (metadataError) parts.push(`this PC's details could not be refreshed (${metadataError})`);
+    if (powerError && paired) parts.push(`wake-on-LAN status is unknown (${powerError})`);
+    return parts;
+  });
   const wakePower = $derived(paired ? power : null);
   // What needs a look, ranked: the hero leads with the first and its button fixes it.
   const found = $derived(metadata ? problems(metadata, wakePower, fixes.dismissed) : []);
@@ -115,8 +167,37 @@
     top,
   }));
   /** Nothing paired yet: pairing is the top of Home, and stays there with the new device's card once one pairs. */
-  const firstRun = $derived(Boolean(metadata) && !unavailable && !live && !top?.blocking && (!paired || welcomed !== null));
-  const heroProblem = $derived(lead === 'blocked' || lead === 'problem' ? top : undefined);
+  const firstRun = $derived(Boolean(metadata) && !unavailable && !live && !top?.blocking && (!paired || welcomed !== undefined));
+  const pairBelow = $derived(!firstRun && !paired && metadata && !unavailable);
+  // A fresh device list is needed only for idle guidance. Keep pairing on
+  // PairPanel's own list and never add a client poll to a running session.
+  const checkAccess = $derived(!firstRun && !status?.appRunning && !active?.length &&
+    (lead === 'ready' || lead === 'problem') && metadata?.encoder_status.state !== 'checking');
+  // A paired device can be connected without streaming. Reuse the idle
+  // access check for that count, and deduplicate live session connections.
+  const connected = $derived(checkAccess ? idleConnected : active && new Set(active.map(item => item.uuid)).size);
+  $effect(() => {
+    access = null;
+    idleConnected = undefined;
+    if (!checkAccess || !metadata) return;
+    let current = true;
+    void marked(() => api.clients.list()).then(({ clients }) => {
+      if (!current) return;
+      access = gameAccess(clients);
+      idleConnected = clients.filter(client => client.connected).length;
+    }).catch(() => {
+      if (current) access = 'unknown';
+    });
+    return () => { current = false; };
+  });
+  const nextStep = $derived(checkAccess ? gameStep(access, apps) : null);
+  const pairedStep = $derived(welcomed && canLaunch ? gameStep(gameAccess([welcomed]), apps) : null);
+  const checking = $derived(lead === 'checking' || (lead === 'problem' && metadata?.encoder_status.state === 'checking') ||
+    (checkAccess && (!access || (!nextStep && !apps && !appsError))));
+  // Optional wake and audio setup must not hide where to start a playable stream.
+  const limited = $derived(lead === 'problem' && metadata?.encoder_status.state === 'ready' &&
+    found.every((item) => item.id === 'wake' || item.id === 'audio'));
+  const heroProblem = $derived(!firstRun && !nextStep && !checking && !limited && (lead === 'blocked' || lead === 'problem') ? top : undefined);
   /** The checks list itself: for the problems the hero doesn't name, or on request. */
   const showChecks = $derived(detailsOpen || found.length > (heroProblem ? 1 : 0));
   // A stream of the desktop shows no last-played game as if it were playing.
@@ -128,45 +209,175 @@
     metadata ? (metadata.pc_addresses ?? []).filter((address) => address !== metadata.pc_address) : [],
   );
 
-  const devices = (count: number) => `${count} ${count === 1 ? 'device' : 'devices'}`;
-  const reason = (failure: unknown) => (failure instanceof Error ? failure.message : String(failure));
-
   const heading = $derived.by(() => {
-    if (lead === 'unavailable') return 'Can’t reach this PC';
-    if (lead === 'checking') return 'Checking this PC…';
+    if (firstRun) {
+      if (welcomed) return canLaunch && !pairedStep && apps && metadata?.encoder_status.state === 'ready' && !top
+        ? 'Ready to play' : 'Device paired';
+      return paired ? 'Pair another device' : 'Let’s connect your device';
+    }
+    if (lead === 'live') return 'Streaming';
+    if (lead === 'unavailable') return metadataError ? 'Can’t reach this PC' : 'Session status unavailable';
+    if (checking) return 'Checking this PC…';
+    if (nextStep) return nextStep.heading;
     if (heroProblem) return heroProblem.headline;
+    if (status?.appRunning) return status.paused ? 'Game paused' : 'Game running';
+    if (active?.length) return 'Device connected';
+    if (appsError) return 'Can’t load your games';
+    if (limited) return found.some((item) => item.id === 'audio') ? 'Ready without sound' : 'Ready while awake';
     return 'Ready to play';
   });
   const copy = $derived.by(() => {
-    if (lead === 'unavailable') return 'Its latest state is unavailable.';
-    if (lead === 'checking') return 'Checking streaming, displays and audio…';
-    if (heroProblem) return heroProblem.text;
-    if (game && game.state !== 'last') return `${game.name} is ${game.state === 'paused' ? 'paused' : 'running'} on this PC.`;
-    // Paired and idle: the next step is on the device, so name it.
+    if (firstRun) {
+      if (welcomed && !canLaunch) return 'This device can’t start games with its current permissions. Review its access in Devices.';
+      if (welcomed && metadata?.encoder_status.state === 'checking') return 'Rubylight is still checking the video encoder.';
+      if (pairedStep) return pairedStep.copy;
+      if (welcomed && !apps) return appsError ? 'Check the Games library or retry below.' : 'Loading games…';
+      return canLaunch && welcomed ? pairedCopy(welcomed.name, metadata?.host_name) : '';
+    }
+    if (lead === 'unavailable') return metadataError
+      ? 'Check that Rubylight is running on this PC and try again.'
+      : 'Rubylight couldn’t confirm what’s running. Retry to get the current session status.';
+    if (checking) return checkAccess ? 'Checking games and device permissions…' : 'Checking streaming, displays and audio…';
+    if (nextStep) return nextStep.copy;
+    if (heroProblem) return heroProblem.help || heroProblem.text;
+    if (game && game.state !== 'last') return game.state === 'paused'
+      ? `Open Nightjar or Moonlight on a paired device to resume ${game.name}.`
+      : `${game.name} is running on this PC.`;
+    if (active?.length) return 'Check the connections below to see how this PC is in use.';
+    if (appsError) return 'Check the Games library or retry below.';
     if (paired) return readyCopy(metadata?.host_name);
     return '';
   });
   const gameLabel = $derived(!game ? '' : game.state === 'paused' ? 'Paused' : game.state === 'running' ? 'Running' : 'Last played');
   /** A device streams: the live command stage is the top of Home, with every stream's row and Quit game in it. */
   const staged = $derived(lead === 'live' && streams.length > 0);
-  /** The hero's art: the game's cover, blurred behind the text, or its tint without one; the landscape without a game. */
-  const art = $derived.by(() => {
-    if (!game) return { image: landscape, blur: false, hue: 0 };
-    const hue = placeholder(game.name).hue;
-    const path = game.app ? coverPath(game.app) : '';
-    const uuid = game.app?.uuid;
-    return { image: uuid && path ? api.apps.coverUrl(uuid, coverVersion(path)) : '', blur: true, hue };
+  const showArt = $derived(!status?.appRunning && !active?.length && !sessionsError);
+  const allowPair = $derived(!firstRun && !pairBelow && !unavailable && !checking &&
+    nextStep?.href !== '/devices?pair=qr');
+  const browseGames = $derived(allowPair && checkAccess && access === 'ready' && apps?.length);
+  const pcState = $derived(unavailable ? 'Status unavailable' : !metadata ? 'Checking…' : 'Online');
+  const workOverview = $derived(extractWorkstationOverview(metadata, status));
+  const showOpenWork = $derived(
+    Boolean(
+      workOverview &&
+        (workOverview.readiness === 'ready' ||
+          workOverview.phase === 'active' ||
+          workOverview.phase === 'detached'),
+    ),
+  );
+  const workAgent = $derived(
+    workOverview?.agent &&
+      (workOverview.agent.active || workOverview.agent.paused || workOverview.agent.awaiting_approval)
+      ? workOverview.agent
+      : null,
+  );
+  const workCard = $derived.by(() => {
+    if (!workOverview) {
+      return {
+        href: '/workstations',
+        mode: 'Check availability',
+        detail: 'Review device access for a separate Windows desktop.',
+        tone: 'accent' as 'accent' | 'ok' | 'warn' | 'danger',
+      };
+    }
+    const href = workOverview.next_action?.href ?? '/workstations';
+    if (workOverview.emergency) {
+      return {
+        href: '/workstations',
+        mode: workOverview.emergency === 'disconnecting' ? 'Disconnecting' : 'Disconnected at PC',
+        detail: 'New Work connections need local approval until Rubylight restarts.',
+        tone: 'warn' as const,
+      };
+    }
+    if (workOverview.phase === 'active' || workOverview.phase === 'detached' || workOverview.phase === 'blocked') {
+      const mode =
+        workOverview.phase === 'active'
+          ? 'Active session'
+          : workOverview.phase === 'detached'
+            ? 'Session running'
+            : 'Session blocked';
+      const parts: string[] = [];
+      if (workOverview.controller) parts.push(`Controller: ${workOverview.controller}`);
+      else if (workOverview.phase === 'detached') parts.push('Detached — apps running');
+      if (workOverview.viewer_count > 0) {
+        const viewerLabel =
+          workOverview.viewers.length > 0 && workOverview.viewers.length <= 2
+            ? `${workOverview.viewer_count === 1 ? 'Viewer' : 'Viewers'}: ${workOverview.viewers.join(', ')}`
+            : `${workOverview.viewer_count} ${workOverview.viewer_count === 1 ? 'viewer' : 'viewers'}`;
+        parts.push(viewerLabel);
+      }
+      if (!parts.length && workOverview.next_action?.label) parts.push(workOverview.next_action.label);
+      return {
+        href,
+        mode,
+        detail: parts.join(' · ') || 'Manage the active workstation session and viewers.',
+        tone: (workOverview.phase === 'blocked' ? 'danger' : workOverview.phase === 'active' ? 'ok' : 'warn') as 'ok' | 'warn' | 'danger',
+      };
+    }
+    if (workOverview.readiness === 'ready') {
+      return {
+        href,
+        mode: 'Ready',
+        detail: workOverview.next_action?.label
+          ? `${workOverview.next_action.label}${workOverview.next_action.detail ? ` — ${workOverview.next_action.detail}` : ''}`
+          : 'Separate Windows desktop is ready. Review device access and resource profiles.',
+        tone: 'ok' as const,
+      };
+    }
+    if (workOverview.readiness === 'needs_repair') {
+      return {
+        href,
+        mode: 'Repair needed',
+        detail: workOverview.next_action?.label || 'Review owned workstation recovery items.',
+        tone: 'warn' as const,
+      };
+    }
+    if (workOverview.readiness === 'needs_setup') {
+      return {
+        href,
+        mode: 'Setup needed',
+        detail: workOverview.next_action?.label || 'Finish guided checks and device permissions.',
+        tone: 'warn' as const,
+      };
+    }
+    if (workOverview.readiness === 'blocked') {
+      return {
+        href,
+        mode: 'Blocked',
+        detail: workOverview.next_action?.label || 'Review blocked readiness checks for this PC.',
+        tone: 'danger' as const,
+      };
+    }
+    return {
+      href,
+      mode: 'Unavailable',
+      detail: workOverview.next_action?.label || 'Review readiness checks and device access for a separate Windows desktop.',
+      tone: 'accent' as const,
+    };
+  });
+  // Keep the last or running game reachable by name even outside the first six.
+  const shelf = $derived.by(() => {
+    if (!apps) return [];
+    const recent = !staged && game?.app;
+    return recent ? [recent, ...apps.filter((app) => app !== recent).slice(0, 5)] : apps.slice(0, 6);
   });
 
   // Newest wins: a poll still in flight must not overwrite the refresh that follows a disconnect.
   let latestSessions = 0;
   async function refreshSessions() {
     const id = ++latestSessions;
-    const [list, current, paused] = await Promise.allSettled([api.sessions.streams(), fetchSessionStatus(), api.sessions.suspendStatus()]);
+    const [list, current, paused, curtainReply] = await Promise.allSettled([
+      api.sessions.streams(),
+      fetchSessionStatus(),
+      api.sessions.suspendStatus(),
+      api.privacyCurtain.status(),
+    ]);
     if (id !== latestSessions) return;
     quick = paused.status === 'fulfilled' ? paused.value : null;
+    curtain = curtainReply.status === 'fulfilled' ? curtainReply.value : null;
     if (list.status === 'fulfilled') {
       sessions = list.value.sessions ?? [];
+      if (live) welcomed = undefined;
       sessionsError = null;
     } else {
       sessionsError = reason(list.reason);
@@ -228,7 +439,7 @@
 
   async function recheck() {
     rechecking = true;
-    await Promise.all([loadMetadata(), paired ? loadPower() : undefined]);
+    await Promise.all([loadMetadata(), paired ? loadPower() : undefined, unavailable ? refreshSessions() : undefined]);
     syncMetadataPoll();
     rechecking = false;
   }
@@ -249,7 +460,6 @@
     disconnecting = target.uuid;
     try {
       await api.clients.disconnect(target.uuid);
-      notify(`Disconnected ${name}.`, 'ok');
       await refreshSessions();
     } catch (failure) {
       failed(`Disconnecting ${name} failed`, failure);
@@ -262,25 +472,39 @@
   let deviceGuests = $state<SessionGuestsStatus | null>(null);
   // Invites to play over the internet: the links waiting and the devices paired from one.
   let invites = $state<GuestInvites | null>(null);
+  let latestGuests = 0;
+  let latestInvites = 0;
   function syncDeviceGuests(next: SessionGuestsStatus | null) {
+    latestGuests++;
     deviceGuests = next;
     session.guestStatus = next;
   }
+  function syncInvites(next: GuestInvites | null) {
+    latestInvites++;
+    invites = next;
+  }
   async function refreshDeviceGuests() {
+    const guestId = ++latestGuests;
     try {
-      syncDeviceGuests(await api.sessionGuests.status());
+      const next = await api.sessionGuests.status();
+      if (mounted && guestId === latestGuests) syncDeviceGuests(next);
     } catch {
       // A host without guests answers nothing to show.
-      syncDeviceGuests(null);
+      if (mounted && guestId === latestGuests) syncDeviceGuests(null);
     }
+    if (!mounted) return;
+    const inviteId = ++latestInvites;
     try {
       // Asked after the status's await, past the poll's own mark: unmarked, it would count as someone using the
       // console every two seconds and keep the PC from sleeping while this page is open.
-      invites = await marked(() => api.sessionGuests.invites());
+      const nextInvites = await marked(() => api.sessionGuests.invites());
+      if (mounted && inviteId === latestInvites) invites = nextInvites;
     } catch (error) {
       // A missed answer keeps the last one: taking the card away would lose a link it shows only once. A refusal
       // (this account may no longer invite, or the host has no invites) has nothing to show.
-      if (error instanceof ApiError && error.status >= 400 && error.status < 500) invites = null;
+      if (mounted && inviteId === latestInvites && error instanceof ApiError && error.status >= 400 && error.status < 500) {
+        invites = null;
+      }
     }
   }
 
@@ -326,90 +550,136 @@
 
 <h1 class="visually-hidden">Home</h1>
 
-{#snippet helpToggle()}
-  <button class="text-action" onclick={() => (helpOpen = !helpOpen)} aria-expanded={helpOpen}>Connection help</button>
+{#if session.pending.length && !firstRun && !pairBelow}
+  <PairingBanner requests={session.pending} />
+{/if}
+
+{#snippet connectionHelp()}
+  <button class="help" aria-expanded={helpOpen} aria-controls={helpOpen ? 'connection-help' : undefined}
+    onclick={() => (helpOpen = !helpOpen)}>
+    <Icon name="help" size={18} /> Connection help <Icon name="chevron" size={15} />
+  </button>
 {/snippet}
 
-{#snippet foot()}
-  <div class="hero-foot">
-    <span class="fact"><Icon name="monitor" />{metadata?.host_name ?? 'This PC'}</span>
-    <a class="fact" href="/devices" use:link><Icon name="devices" />{metadata ? `${devices(metadata.paired_devices)} paired` : 'Checking devices…'}</a>
-    <button class="text-action details-link" class:open={detailsOpen} onclick={() => (detailsOpen = !detailsOpen)} aria-expanded={detailsOpen}>{detailsOpen ? 'Hide PC details' : 'PC details'}<Icon name="chevron" size={16} /></button>
+<section class="summary" aria-label="PC status">
+  <div class="readiness">
+    <div class="identity">
+      <p class="machine"><bdi>{metadata?.host_name || 'This PC'}</bdi></p>
+      <button class="details-link" class:open={detailsOpen} onclick={() => (detailsOpen = !detailsOpen)}
+        aria-label={detailsOpen ? 'Hide PC details' : 'PC details'} aria-expanded={detailsOpen}
+        aria-controls={detailsOpen ? 'pc-details checks' : undefined} aria-describedby="pc-state">
+        <span class="dot" class:online={metadata && !unavailable} class:warn={unavailable}></span>
+        <span id="pc-state">{pcState}</span>
+        <span class="label">{detailsOpen ? 'Hide PC details' : 'PC details'}</span><Icon name="chevron" size={14} />
+      </button>
+    </div>
+    {#if !firstRun && (active || detailsOpen)}
+      <div class="counts">
+        <a href="/sessions" use:link>Active sessions <strong>{active?.length ?? '–'}</strong></a>
+        <a href="/devices?view=paired" use:link>Connected devices <strong>{connected ?? '–'}</strong></a>
+      </div>
+    {/if}
+  </div>
+  {#if detailsOpen}
+    <div id="pc-details" class="details">
+      {#if metadata}
+        <Panel title="This PC">
+          <dl class="facts">
+            <dt class="host-address">Address</dt>
+            <dd class="row host-address">
+              <span class="num">{metadata.pc_address}</span>
+              <CopyButton value={metadata.pc_address} label="Copy address" what="the address" />
+            </dd>
+            {#each addresses as address}<dt class="host-address">Other address</dt><dd class="num host-address">{address}</dd>{/each}
+            <dt class="host-version">Version</dt><dd class="host-version">{metadata.version}</dd>
+          </dl>
+        </Panel>
+      {/if}
+      {@render checks()}
+    </div>
+  {/if}
+  {#if firstRun}
+    <div class="pair">
+      <h2>{heading}</h2>
+      {#if copy}<p role="status">{copy}</p>{/if}
+      <PairPanel bare onpaired={(client) => (welcomed = client)} />
+      <div class="actions">
+        {#if welcomed && !canLaunch}<Button href="/devices?view=paired">Review devices</Button>{/if}
+        {#if pairedStep && pairedStep.href !== '/devices?pair=qr'}<Button href={pairedStep.href}>{pairedStep.action}</Button>{/if}
+        {@render connectionHelp()}
+      </div>
+    </div>
+  {:else if !staged}
+    <div class="guide" class:illustrated={showArt}>
+      {#if showArt}
+        <div class="landscape" class:unavailable={unavailable || heroProblem?.blocking}>
+          <SessionDisplay idle />
+        </div>
+      {/if}
+      <div class="start">
+        <div class="context"><Icon name="gamepad" size={20} />Game streaming{#if !unavailable && !checking && active?.length === 0 && !status?.appRunning}{' · Idle'}{/if}</div>
+        <h2>{heading}</h2>
+        <p role="status">{copy}</p>
+        <div class="actions">
+          {#if unavailable || nextStep && access === 'unknown'}
+            <Button variant="primary" icon="refresh" busy={rechecking} onclick={recheck}>Retry</Button>
+          {/if}
+          {#if nextStep}
+            <Button variant={access === 'unknown' ? 'secondary' : 'primary'} href={nextStep.href}>{nextStep.action}</Button>
+          {:else if heroProblem?.fix}
+            <ReviewFix check={heroProblem} primary onfixed={fixed} onrecheck={recheck} />
+          {:else if heroProblem?.href}
+            <Button variant="primary" href={checkLink(heroProblem)}>{heroProblem.settings}</Button>
+          {:else if heroProblem?.warning}
+            <Button href="/troubleshoot" variant="primary">Troubleshoot</Button>
+            <Button variant="ghost" busy={fixes.running === heroProblem.id} disabled={Boolean(fixes.running)}
+              onclick={() => heroProblem && dismissWarning(heroProblem, recheck)}>Dismiss</Button>
+          {:else if browseGames}
+            <Button icon="gamepad" variant="primary" href="/library">Browse games</Button>
+          {:else if allowPair}
+            <Button icon="link" href="/devices?pair=qr">Pair a device</Button>
+          {/if}
+          {#if heroProblem && !showChecks}
+            <Button variant="ghost" icon="refresh" busy={rechecking} onclick={recheck}>Recheck</Button>
+          {/if}
+          {#if !checking}{@render connectionHelp()}{/if}
+        </div>
+      </div>
+    </div>
+  {/if}
+  {#if helpOpen && !staged}
+    <div class="details" id="connection-help">
+      <Panel title="Connect from your device"><ConnectHelp metadata={metadataError ? null : metadata} /></Panel>
+    </div>
+  {/if}
+</section>
+
+{#snippet checks()}
+  <div id="checks" class="anchor">
+    <HostReadiness {metadata} power={wakePower} error={metadataError} checking={rechecking} onrecheck={recheck}
+      compact={!detailsOpen}
+      onfixed={fixed} skip={detailsOpen ? undefined : heroProblem?.id} />
   </div>
 {/snippet}
 
-{#if firstRun}
-  <!-- Nothing paired: the top is pairing, its two ways side by side. -->
-  <section class="hero first" aria-label="PC status">
-    <div class="backdrop" style:background-image={`url(${landscape})`} aria-hidden="true"></div>
-    <div class="hero-main">
-      <div class="hero-body">
-        <h2><span class="status-dot" class:ready={welcomed}></span>{welcomed ? 'Ready to play' : 'Let’s connect your device'}</h2>
-        <p class="hero-copy">{welcomed ? pairedCopy(welcomed.name, metadata?.host_name) : 'Play your PC games on a phone, tablet, TV or another PC.'}</p>
-        <div class="hero-actions">
-          {#if welcomed}<Button variant="primary" href="/library">See your games</Button>{/if}
-          {@render helpToggle()}
-        </div>
-      </div>
-    </div>
-    <div class="pair"><PairPanel bare onpaired={(client) => (welcomed = client)} /></div>
-  </section>
-{:else if staged}
-  <LiveCommandStage label="PC status" {streams} {game} {status} stale={Boolean(sessionsError)} {quick} {disconnecting} ondisconnect={disconnect} onchange={refreshSessions}>
-    {@render foot()}
-  </LiveCommandStage>
-{:else}
-  <section class="hero" class:art={!art.blur} aria-label="PC status">
-    <div class="backdrop" class:blur={art.blur} class:tint={art.blur && !art.image} style:--hue={art.hue}
-      style:background-image={art.image ? `url("${art.image}")` : undefined} aria-hidden="true"></div>
-    <div class="hero-main">
-      <div class="hero-body">
-        <h2><span class="status-dot" class:ready={lead === 'ready' || lead === 'live'} class:warn={heroProblem || lead === 'unavailable'}></span>{heading}</h2>
-        {#if copy}<p class="hero-copy" role="status">{copy}</p>{/if}
-        <div class="hero-actions">
-          {#if lead === 'unavailable'}
-            <Button variant="primary" busy={rechecking} onclick={() => { void recheck(); void refreshSessions(); }}>Retry</Button>
-          {:else if heroProblem?.fix}
-            <Button variant="primary" busy={fixes.running === heroProblem.id} disabled={Boolean(fixes.running)} onclick={() => heroProblem && applyFix(heroProblem, fixed)}>
-              {heroProblem.fix.label}<span class="visually-hidden">: {heroProblem.title}</span>
-            </Button>
-          {:else if heroProblem?.href}
-            <Button variant="primary" href={heroProblem.href}>{heroProblem.settings}</Button>
-          {:else if heroProblem?.warning}
-            <Button variant="primary" busy={fixes.running === heroProblem.id} disabled={Boolean(fixes.running)} onclick={() => heroProblem && dismissWarning(heroProblem, recheck)}>Dismiss</Button>
-          {:else if lead === 'ready'}
-            <Button variant="primary" href="/library">See your games</Button>
-          {/if}
-          {@render helpToggle()}
-        </div>
-      </div>
-      {#if game}
-        <a class="now" href={game.app?.uuid ? `/library/${encodeURIComponent(game.app.uuid)}` : '/library'} use:link>
-          <span class="art-frame"><AppCover name={game.name} uuid={game.app?.uuid} path={game.app ? coverPath(game.app) : ''} style={game.app ? coverStyle(game.app) : ''} /></span>
-          <span class="now-text"><span class="now-label">{gameLabel}</span><strong>{game.name}</strong></span>
-        </a>
-      {/if}
-    </div>
-    {@render foot()}
-  </section>
+{#if staged}
+  <LiveCommandStage label="Live stream" {streams} {game} {status} stale={Boolean(sessionsError)} {quick} {curtain} {disconnecting} ondisconnect={disconnect} onchange={refreshSessions} />
 {/if}
-
 {#if quick && isSuspended(quick)}<SuspendedGameBanner {quick} onchange={refreshSessions} />{/if}
-{#if sessionsError}<p class="notice danger" role="alert">{sessions ? 'Showing the last known stream state. ' : ''}{sessionsError}</p>{/if}
-{#if statusError}<p class="notice danger" role="alert">Could not refresh the running app: {statusError}</p>{/if}
-{#if metadataError}<p class="notice danger" role="alert">Could not refresh this PC's details: {metadataError}</p>{/if}
+{#if staleParts.length}
+  <p class="notice danger" role="alert">Some of this page is out of date: {staleParts.join('; ')}.</p>
+{/if}
 
-{#if showChecks}
-  <div id="checks" class="anchor"><HostReadiness {metadata} power={wakePower} error={metadataError} checking={rechecking} onrecheck={recheck} onfixed={fixed}
-    skip={detailsOpen ? undefined : heroProblem?.id} /></div>
+{#if showChecks && !detailsOpen && !unavailable}{@render checks()}{/if}
+{#if pairBelow}<PairPanel />{/if}
+{#if streams.length && !staged}
+  <Panel title="Connected streams" flush>
+    {#each streams as stream}<StreamCard {stream} busy={disconnecting === stream.uuid} ondisconnect={disconnect} />{/each}
+  </Panel>
 {/if}
-{#if detailsOpen && metadata}
-  <Panel title="This PC"><dl class="facts"><dt class="host-address">Address</dt><dd class="row host-address"><span class="num">{metadata.pc_address}</span><CopyButton value={metadata.pc_address} label="Copy address" what="the address" /></dd>
-    {#each addresses as address}<dt class="host-address">Other address</dt><dd class="num host-address">{address}</dd>{/each}
-    <dt class="host-version">Version</dt><dd class="host-version">{metadata.version}</dd></dl></Panel>
-{/if}
-{#if helpOpen}<Panel title="Connect from your device"><ConnectHelp {metadata} /></Panel>{/if}
-{#if !firstRun && !paired && metadata && !unavailable}<PairPanel />{/if}
+{#if others.length}<Panel flush><ConnectionList sessions={others} busy={disconnecting} ondisconnect={disconnect} /></Panel>{/if}
+{#if status?.appRunning && !staged}<RunningApp {status} {quick} error={statusError} onchange={refreshSessions} />{/if}
+
 {#if coopError && coopGames.length}<p class="notice danger" role="alert">Showing the last known co-op state. {coopError}</p>{/if}
 {#if coopEnded?.end && coopEnded.id !== coopDismissed}
   <Banner tone={endedTone(coopEnded.end)} title={endedTitle(coopEnded)} live ondismiss={() => (coopDismissed = coopEnded.id)}>
@@ -422,140 +692,400 @@
 {#if deviceGuests && guestsShown(deviceGuests)}
   <GuestsCard status={deviceGuests} onchange={syncDeviceGuests} />
 {/if}
-{#if invites && paired}
-  <InviteCard {invites} onchange={(next) => (invites = next)} />
-{/if}
-{#if streams.length && !staged}
-  <Panel title="Connected streams" flush>
-    {#each streams as stream}<StreamCard {stream} busy={disconnecting === stream.uuid} ondisconnect={disconnect} />{/each}
-  </Panel>
-{/if}
-{#if others.length}<Panel title="Other connections" flush><ConnectionList sessions={others} busy={disconnecting} ondisconnect={disconnect} /></Panel>{/if}
-{#if status?.appRunning && !staged}<RunningApp {status} {quick} error={statusError} onchange={refreshSessions} />{/if}
-
-<section class="games" aria-labelledby="games-title">
-  <header><h2 id="games-title">Your games</h2><a href="/library" use:link>All games <Icon name="chevron" /></a></header>
-  {#if appsError}<div class="notice danger games-error" role="alert"><span>Could not load games: {appsError}</span><Button size="sm" onclick={loadGames}>Retry</Button></div>
-  {:else if !apps}<p class="muted">Loading games…</p>
-  {:else if !apps.length}<p class="empty">No games yet. Games from Steam and your other launchers appear here by themselves. <a href="/library" use:link>Launchers</a></p>
-  {:else}<div class="game-shelf">
-    {#each apps.slice(0, 6) as app (app.uuid ?? app.name)}
-      <a class="game" href={app.uuid ? `/library/${encodeURIComponent(app.uuid)}` : '/library'} use:link>
-        <span class="art-frame"><AppCover name={app.name} uuid={app.uuid} path={coverPath(app)} style={coverStyle(app)} /></span><strong class="name">{app.name}</strong>
+<div class="tools">
+  <nav aria-label="Quick links">
+    <!-- Opening Workstations runs Windows discovery. Home reads only additive summary fields from metadata/status. -->
+    <div class="work-row">
+      <a class="work" href={workCard.href} use:link>
+        <span class="desktop"><WorkDesktops /></span>
+        <span class="work-copy">
+          <strong>Workstations <span class="mode" class:ok={workCard.tone === 'ok'} class:warn={workCard.tone === 'warn'} class:danger={workCard.tone === 'danger'}>{workCard.mode}</span></strong>
+          <span>{workCard.detail}</span>
+        </span>
+        <Icon name="chevron" />
       </a>
-    {/each}
-  </div>{/if}
-</section>
+      {#if showOpenWork || workAgent}
+        <div class="work-quick-actions">
+          {#if workAgent}
+            <span
+              class="agent-pill"
+              class:paused={workAgent.paused || workAgent.awaiting_approval}
+              role="status"
+            >
+              {workAgent.awaiting_approval
+                ? 'AI Agent Awaiting Approval'
+                : workAgent.paused
+                  ? 'AI Agent Paused'
+                  : 'AI Agent Active'}
+            </span>
+            <a class="agent-quick-link" href="/workstations" use:link>
+              {workAgent.awaiting_approval ? 'Approve / Deny' : 'Pause / Take over'}
+            </a>
+          {/if}
+          {#if showOpenWork}
+            <a class="open-work-cta" href="/work">
+              <Icon name="external" size={16} /> Open Work
+            </a>
+          {/if}
+        </div>
+      {/if}
+    </div>
+    {#if staged || browseGames || allowPair && (heroProblem?.fix || heroProblem?.href || heroProblem?.warning || nextStep)}
+      <div class="shortcuts">
+        {#if staged}<a href="/library" use:link><Icon name="gamepad" size={20} />Games</a>{/if}
+        {#if allowPair}<a href="/devices?pair=qr" use:link><Icon name="link" size={20} />Pair a device</a>{/if}
+      </div>
+    {/if}
+  </nav>
+  {#if !staged || appsError}
+    <div class="games-heading">
+      <h2>Games</h2>
+      <a href="/library" use:link>Open library <Icon name="chevron" size={15} /></a>
+    </div>
+    {#if appsError}
+      <div class="notice danger games-error" role="alert"><span>Could not load games: {appsError}</span><Button size="sm" onclick={loadGames}>Retry</Button></div>
+    {:else if !apps}
+      <p class="empty muted">Loading games…</p>
+    {:else if !apps.length}
+      <p class="empty">Games from Steam and your other launchers appear here automatically.</p>
+    {:else}
+      <div class="shelf">
+        {#each shelf as app (app.uuid ?? app.name)}
+          {@const source = launcherOf(app)}
+          <a class="game" href={app.uuid ? `/library/${encodeURIComponent(app.uuid)}` : '/library'} use:link>
+            <span class="thumbnail"><AppCover name={app.name} uuid={app.uuid} path={coverPath(app)} style={coverStyle(app)} /></span>
+            <span>
+              <strong>{app.name}</strong>
+              {#if app['not-installed']}
+                <small>Not installed</small>
+              {:else if game?.app === app}
+                <small class="recent">{gameLabel}</small>
+              {:else if source}
+                <small>{LAUNCHER_NAMES[source]}</small>
+              {/if}
+            </span>
+          </a>
+        {/each}
+      </div>
+    {/if}
+  {/if}
+  {#if invites && paired}
+    <InviteCard {invites} onchange={syncInvites} />
+  {/if}
+</div>
 
 <style>
-  .anchor { display: grid; scroll-margin-top: var(--space-4); }
-
-  /* The top: status over art, dark in both themes like game art. */
-  .hero { position: relative; isolation: isolate; overflow: hidden; border: 1px solid var(--media-line); border-radius: var(--radius-xl); background: var(--media-bg); color: var(--media-ink); box-shadow: var(--media-edge), var(--shadow); }
-  .hero-main :focus-visible, .hero-foot :focus-visible { outline-color: var(--media-focus); }
-  .backdrop { position: absolute; inset: 0; z-index: var(--z-below); background-color: var(--media-bg); background-size: cover; background-position: center; }
-  /* A cover is a poster: blurred to a wash of its colours behind the text, sharp in its frame. */
-  .backdrop.blur { inset: -48px; filter: blur(32px) saturate(1.3); opacity: 0.9; }
-  .backdrop.tint {
-    background-image:
-      radial-gradient(130% 90% at 85% 10%, oklch(from var(--media-bg) calc(l + 0.26) 0.09 var(--hue) / 0.85), transparent 70%),
-      linear-gradient(165deg, oklch(from var(--media-bg) calc(l + 0.14) 0.06 var(--hue)), oklch(from var(--media-bg) calc(l + 0.02) 0.03 var(--hue)));
+  .anchor {
+    display: grid;
+    scroll-margin-top: var(--space-4);
   }
-  .hero-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--space-5) var(--space-6); padding: var(--space-6); min-height: 240px;
-    background: linear-gradient(90deg, color-mix(in srgb, var(--media-bg) 92%, transparent) 0%, color-mix(in srgb, var(--media-bg) 74%, transparent) 55%, color-mix(in srgb, var(--media-bg) 60%, transparent) 100%); }
-  /* The landscape is the picture itself: the scrim only holds the text. */
-  .hero.art .hero-main, .first .hero-main { background: linear-gradient(90deg, color-mix(in srgb, var(--media-bg) 93%, transparent) 0%, color-mix(in srgb, var(--media-bg) 65%, transparent) 45%, transparent 78%); }
-  .hero-body { display: grid; align-content: center; justify-items: start; gap: var(--space-3); min-width: 0; }
-  .hero h2 { display: flex; align-items: center; gap: var(--space-3); font-size: clamp(var(--text-xl), 3vw, var(--text-2xl)); letter-spacing: var(--tracking-display); max-width: 680px; }
-  .status-dot { width: 12px; height: 12px; flex: none; border-radius: 50%; --dot: var(--media-idle); --halo: var(--media-halo-idle); background: var(--dot); box-shadow: var(--halo); }
-  .status-dot.ready { --dot: var(--media-ok); --halo: var(--media-halo-ok); }
-  .status-dot.warn { --dot: var(--media-warn); --halo: var(--media-halo-warn); }
-  .hero-copy { max-width: 520px; font-size: var(--text-md); color: var(--media-ink-2); }
-  .hero-actions { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-2) var(--space-5); margin-top: var(--space-2); }
-  .hero-actions :global(.primary) { min-width: 168px; min-height: 48px; padding-inline: var(--space-5); font-size: var(--text); }
-  .text-action { display: inline-flex; gap: var(--space-1); align-items: center; padding: calc(var(--space-3) - 2px) 2px; min-height: var(--control-height); border: 0; border-radius: var(--radius-sm); background: none; color: inherit; font-weight: var(--weight-medium); text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 45%, transparent); text-underline-offset: 4px; cursor: pointer; transition: text-decoration-color var(--duration-fast); }
-  .text-action:hover { text-decoration-color: currentColor; }
-
-  /* The game: its cover, like the library's, with what it is to Home. */
-  .now { display: grid; gap: var(--space-2); width: 148px; color: inherit; text-decoration: none; border-radius: var(--radius); }
-  .art-frame { display: block; border-radius: var(--radius); transition: transform var(--duration-fast) var(--ease-standard), box-shadow var(--duration-fast) var(--ease-standard); }
-  .now .art-frame { box-shadow: var(--media-shadow); }
-  .now:hover .art-frame, .game:hover .art-frame { transform: translateY(-2px); box-shadow: var(--shadow-raised); }
-  .now:hover .art-frame { box-shadow: var(--media-shadow); }
-  .now-text { display: grid; gap: 2px; min-width: 0; }
-  .now-label { font-size: var(--text-xs); font-weight: var(--weight-semibold); letter-spacing: var(--tracking-label); text-transform: uppercase; color: var(--media-ink-2); }
-  .now strong { font-size: var(--text-sm); font-weight: var(--weight-semibold); line-height: var(--leading-snug); overflow-wrap: anywhere; }
-  .now:hover strong { text-decoration: underline; text-underline-offset: 3px; }
-
-  .hero-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 0 var(--space-5); padding: 0 var(--space-6); background: color-mix(in srgb, var(--media-bg) 82%, transparent); border-top: 1px solid var(--media-line); font-size: var(--text-sm); color: var(--media-ink-2); }
-  .fact { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--control-height); }
-  .fact :global(svg) { color: var(--media-idle); }
-  a.fact { text-decoration: none; border-radius: var(--radius-sm); }
-  a.fact:hover { color: var(--media-ink); text-decoration: underline; text-underline-offset: 4px; }
-  .details-link { margin-inline-start: auto; color: var(--media-ink); }
-  .details-link :global(svg) { transition: transform var(--duration-fast) var(--ease-standard); }
-  .details-link.open :global(svg) { transform: rotate(90deg); }
-
-  /* First run: a short band of art over the two ways to pair, kept on the media plane in both themes. */
-  .first .hero-main { min-height: 0; grid-template-columns: minmax(0, 1fr); }
-  .pair {
-    --panel: var(--media-panel-raised);
-    --panel-raised: var(--media-panel-raised);
-    --sunken: var(--media-panel);
-    --field: var(--media-panel);
-    --ink: var(--media-ink);
-    --ink-2: var(--media-ink-2);
-    --muted: var(--media-idle);
-    --line: var(--media-line);
-    --line-strong: var(--media-line-strong);
-    --focus: var(--media-focus);
-    --edge: var(--media-edge);
-    --ok: var(--media-ok);
-    --ok-soft: color-mix(in srgb, var(--media-ok) 14%, var(--media-panel));
-    --ok-line: color-mix(in srgb, var(--media-ok) 36%, var(--media-panel));
-    --warn: var(--media-warn);
-    --warn-soft: color-mix(in srgb, var(--media-warn) 14%, var(--media-panel));
-    --warn-line: color-mix(in srgb, var(--media-warn) 36%, var(--media-panel));
-    --danger: var(--media-danger);
-    --danger-soft: color-mix(in srgb, var(--media-danger) 14%, var(--media-panel));
-    --danger-line: color-mix(in srgb, var(--media-danger) 40%, var(--media-panel));
-    --accent-text: var(--media-accent-text);
-    --accent-soft: color-mix(in srgb, var(--media-accent-text) 16%, var(--media-panel));
-    --accent-line: color-mix(in srgb, var(--media-accent-text) 40%, var(--media-panel));
-    padding: var(--space-5) var(--space-6) var(--space-6);
-    background: color-mix(in srgb, var(--media-panel) 94%, var(--media-bg));
-    color: var(--media-ink);
-    border-top: 1px solid var(--media-line);
+  .summary, .tools {
+    min-width: 0;
+    container-type: inline-size;
   }
-
+  .readiness, .details-link, .counts, .counts a, .actions, .shortcuts,
+  .shortcuts a, .games-heading, .games-heading a, .context, .help {
+    display: flex;
+    align-items: center;
+    gap: var(--space-2);
+  }
+  .readiness, .games-heading {
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  .machine {
+    font-family: var(--font-display);
+    font-size: clamp(var(--text-xl), 9.8cqw, var(--text-2xl));
+    font-weight: var(--weight-bold);
+    letter-spacing: var(--tracking-display);
+    line-height: var(--leading-tight);
+  }
+  .identity { min-width: 0; }
+  .details-link, .help {
+    min-height: var(--control-height);
+    padding: 0;
+    max-width: 100%;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    cursor: pointer;
+    text-align: start;
+  }
+  .details-link { color: var(--ink-2); font-weight: var(--weight-medium); }
+  .details-link .label {
+    padding-inline-start: var(--space-3);
+    margin-inline-start: var(--space-1);
+    border-inline-start: 1px solid var(--line);
+  }
+  .details-link :global(svg), .help :global(svg:last-child) { transition: transform var(--duration-base) var(--ease-standard); }
+  .details-link :global(svg) { transform: rotate(90deg); }
+  .details-link.open :global(svg) { transform: rotate(-90deg); }
+  .dot {
+    flex: none;
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: var(--muted);
+  }
+  .dot.online { background: var(--ok); }
+  .dot.warn { background: var(--warn); }
+  .details { animation: console-enter var(--duration-base) var(--ease-enter); display: grid; gap: var(--space-4); margin-block: var(--space-3); }
+  .counts { gap: var(--space-2); flex-wrap: wrap; }
+  .counts a {
+    min-height: var(--control-height);
+    padding: 0 var(--space-3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-pill);
+    background: var(--panel);
+    text-decoration: none;
+    color: var(--muted);
+    font-size: var(--text-sm);
+    transition:
+      border-color var(--duration-fast) var(--ease-standard),
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard);
+  }
+  .counts a:hover {
+    border-color: var(--line-strong);
+    background: var(--sunken);
+  }
+  .counts strong { font-size: var(--text); font-variant-numeric: tabular-nums; color: var(--ink); }
+  .details-link:hover, .counts a:hover, .game:hover strong, .work:hover strong { color: var(--accent-text); }
+  .guide {
+    margin-block-start: var(--space-3);
+    padding: var(--space-5);
+    border-radius: var(--radius-lg);
+    background: var(--panel);
+    background-image: var(--wash);
+    border: 1px solid var(--line);
+    box-shadow: var(--edge), var(--shadow);
+  }
+  .guide.illustrated {
+    display: grid;
+    grid-template-columns: minmax(0, 1.08fr) minmax(0, 1fr);
+    gap: var(--space-7);
+    align-items: center;
+  }
+  .landscape {
+    width: 100%;
+    max-width: 484px;
+    justify-self: center;
+    overflow: hidden;
+  }
+  .landscape.unavailable { filter: grayscale(1); }
+  .context { color: var(--ink-2); font-weight: var(--weight-semibold); margin-bottom: var(--space-2); }
+  .guide h2, .pair h2 {
+    font-size: var(--text-xl);
+    font-weight: var(--weight-bold);
+    letter-spacing: var(--tracking-display);
+    line-height: var(--leading-tight);
+    text-wrap: balance;
+  }
+  .illustrated h2 { font-size: clamp(var(--text-xl), 4.1cqw, var(--text-hero)); }
+  .start p, .pair > p {
+    margin-top: var(--space-3);
+    font-size: var(--text-md);
+    line-height: var(--leading-snug);
+    letter-spacing: var(--tracking-tight);
+    max-width: 45ch;
+    color: var(--ink-2);
+  }
+  .actions { margin-top: var(--space-4); gap: var(--space-2) var(--space-4); flex-wrap: wrap; }
+  .help, .shortcuts a, .games-heading a {
+    color: var(--accent-text);
+    cursor: pointer;
+    font-weight: var(--weight-semibold);
+    min-height: var(--control-height);
+    text-decoration: none;
+    border-radius: var(--radius-sm);
+  }
+  .help:hover, .shortcuts a:hover, .games-heading a:hover { text-decoration: underline; }
+  .help[aria-expanded='true'] :global(svg:last-child) { transform: rotate(90deg); }
+  .pair { display: grid; gap: var(--space-4); margin-block-start: var(--space-4); }
+  .pair .actions, .pair > p { margin-top: 0; }
+  .tools { display: grid; gap: var(--space-4); }
+  nav { display: grid; gap: var(--space-3); }
+  .work-row {
+    display: grid;
+    gap: var(--space-1);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--panel);
+    box-shadow: var(--edge), var(--shadow);
+    overflow: hidden;
+    transition: border-color var(--duration-fast) var(--ease-standard);
+  }
+  .work-row:hover {
+    border-color: var(--line-strong);
+  }
+  .work-quick-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
+    padding: var(--space-2) var(--space-4) var(--space-3);
+    border-top: 1px solid var(--line);
+    background: var(--sunken);
+  }
+  .agent-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px var(--space-3);
+    border: 1px solid var(--agent-active-rim);
+    border-radius: var(--radius-pill);
+    background: var(--agent-active-fill);
+    color: var(--agent-active-ink);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+    box-shadow: none;
+  }
+  .agent-pill.paused {
+    border-color: var(--agent-paused-rim);
+    background: var(--agent-paused-fill);
+    color: var(--agent-paused-ink);
+  }
+  .agent-quick-link,
+  .open-work-cta {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1-5);
+    min-height: var(--control-height);
+    padding: 0 var(--space-3);
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-sm);
+    background: var(--panel);
+    color: var(--ink);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+    text-decoration: none;
+  }
+  .agent-quick-link:hover,
+  .open-work-cta:hover {
+    background: var(--sunken);
+    color: var(--accent-text);
+  }
+  .work {
+    display: grid;
+    grid-template-columns: var(--bar-height) minmax(0, 1fr) auto;
+    align-items: center;
+    gap: var(--space-4);
+    padding: var(--space-4) var(--space-5);
+    text-decoration: none;
+  }
+  .work :global(svg:last-child) {
+    color: var(--muted);
+    transition:
+      transform var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .work:hover :global(svg:last-child) {
+      transform: translateX(3px);
+      color: var(--accent-text);
+    }
+  }
+  .work, .game {
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard),
+      translate var(--duration-fast) var(--ease-standard);
+  }
+  .work:hover, .game:hover { background: var(--sunken); }
+  @media (prefers-reduced-motion: no-preference) {
+    .game:active { translate: 0 1px; }
+  }
+  .work-copy { display: grid; gap: 2px; color: var(--ink-2); }
+  .work-copy strong {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    column-gap: var(--space-3);
+    color: var(--ink);
+    font-size: var(--text-md);
+    font-weight: var(--weight-semibold);
+    letter-spacing: var(--tracking-tight);
+  }
+  .mode {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px var(--space-2);
+    border: 1px solid var(--accent-line);
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-size: var(--text-xs);
+    font-weight: var(--weight-semibold);
+    letter-spacing: 0;
+  }
+  .mode.ok { border-color: var(--ok-line); background: var(--ok-soft); color: var(--ok); }
+  .mode.warn { border-color: var(--warn-line); background: var(--warn-soft); color: var(--warn); }
+  .mode.danger { border-color: var(--danger-line); background: var(--danger-soft); color: var(--danger); }
+  .shortcuts {
+    gap: var(--space-2);
+    flex-wrap: wrap;
+  }
+  .shortcuts a {
+    padding: 0 var(--space-3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    text-decoration: none;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard);
+  }
+  .shortcuts a:hover {
+    background: var(--sunken);
+    border-color: var(--line-strong);
+    text-decoration: none;
+  }
+  .games-heading { margin-top: var(--space-1); }
+  .shelf {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 17.5rem), 1fr));
+    gap: var(--space-3);
+  }
+  .game {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
+    padding: var(--space-3);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--panel);
+    box-shadow: var(--edge), var(--shadow);
+    text-decoration: none;
+  }
+  .game:hover {
+    border-color: var(--line-strong);
+  }
+  .game:focus-visible { outline-offset: -3px; }
+  .game strong { font-weight: var(--weight-semibold); }
+  .thumbnail {
+    flex: none;
+    width: 42px;
+    --radius: var(--radius-sm);
+  }
+  small {
+    display: block;
+    font-size: var(--text-xs);
+    color: var(--muted);
+  }
+  .recent { color: var(--accent-text); font-weight: var(--weight-medium); }
   .games-error { align-items: center; justify-content: space-between; flex-wrap: wrap; }
-  .games { display: grid; gap: var(--space-4); }
-  .games header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; }
-  .games h2 { font-size: var(--text-xl); letter-spacing: var(--tracking-tight); }
-  .games header a { display: inline-flex; align-items: center; gap: var(--space-2); min-height: var(--control-height); text-decoration: none; }
-  /* The library's covers: 2:3, lifted on hover, the name in the accent. */
-  .game-shelf { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: var(--space-5) var(--space-4); }
-  .game { display: grid; align-content: start; gap: var(--space-2); min-width: 0; color: inherit; text-decoration: none; border-radius: var(--radius); }
-  .name { font-weight: var(--weight-medium); font-size: var(--text-sm); line-height: var(--leading-snug); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; transition: color var(--duration-fast) var(--ease-standard); }
-  .game:hover .name { color: var(--accent-text); }
-  .empty { padding: var(--space-5); border: 1px dashed var(--line-strong); border-radius: var(--radius-lg); }
-
-  @media (max-width: 1100px) {
-    .game-shelf { grid-template-columns: repeat(4, minmax(0, 1fr)); }
-    .game:nth-child(n + 5) { display: none; }
-  }
-  @media (max-width: 700px) {
-    /* A phone stacks the text over the art: one even scrim keeps all of it readable. */
-    .hero-main, .hero.art .hero-main, .first .hero-main { grid-template-columns: minmax(0, 1fr); padding: var(--space-5); min-height: 0; background: color-mix(in srgb, var(--media-bg) 80%, transparent); }
-    .hero-actions { flex-direction: column; align-items: stretch; justify-self: stretch; gap: var(--space-1); }
-    .hero-actions .text-action { align-self: flex-start; }
-    .now { width: auto; grid-template-columns: 64px minmax(0, 1fr); align-items: center; gap: var(--space-3); }
-    .hero-foot { padding: var(--space-1) var(--space-5); gap: 0 var(--space-4); }
-    .details-link { margin-inline-start: 0; }
-    .pair { padding: var(--space-4); }
-  }
-  @media (max-width: 520px) {
-    .game-shelf { grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-4) var(--space-3); }
-    .game:nth-child(n + 5) { display: grid; }
+  .empty { color: var(--ink-2); }
+  @container (max-width: 760px) {
+    .readiness { gap: var(--space-2); }
+    .guide { margin-block-start: var(--space-2); padding: var(--space-4); }
+    .guide.illustrated { grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
+    .illustrated h2 { font-size: clamp(var(--text-xl), 9.4cqw, var(--text-2xl)); }
+    .start p { margin-block-start: var(--space-2); font-size: var(--text); }
+    .landscape { max-width: 340px; }
+    .counts { gap: var(--space-2); font-size: var(--text-xs); }
+    .machine { font-size: var(--text-xl); }
+    .identity { width: 100%; }
+    .counts strong { font-size: var(--text-sm); }
+    .work { grid-template-columns: var(--space-7) minmax(0, 1fr) auto; gap: var(--space-3); padding: var(--space-4); }
+    .work-copy span { font-size: var(--text-xs); }
   }
 </style>

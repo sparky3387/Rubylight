@@ -9,21 +9,22 @@ use ash::vk;
 use sdl3_sys::everything::*;
 
 use crate::media::ffi::{
-    av_buffer_unref, av_hwdevice_ctx_alloc, av_hwdevice_ctx_init, av_pix_fmt_desc_get,
-    avcodec_get_hw_frames_parameters, avutil_version, AVBufferRef, AVCodecContext, AVFrame,
-    AVHWDeviceContext, AVHWFramesContext, AVPixelFormat, AV_HWDEVICE_TYPE_VULKAN,
-    AV_PIX_FMT_NV12, AV_PIX_FMT_NV24, AV_PIX_FMT_P010LE, AV_PIX_FMT_P410LE, AV_PIX_FMT_RGBA,
-    AV_PIX_FMT_VULKAN, AV_PIX_FMT_VUYA, AV_PIX_FMT_VUYX, AV_PIX_FMT_XV30LE,
+    AV_HWDEVICE_TYPE_VULKAN, AV_PIX_FMT_NV12, AV_PIX_FMT_NV24, AV_PIX_FMT_P010LE,
+    AV_PIX_FMT_P410LE, AV_PIX_FMT_RGBA, AV_PIX_FMT_VULKAN, AV_PIX_FMT_VUYA, AV_PIX_FMT_VUYX,
+    AV_PIX_FMT_XV30LE, AVBufferRef, AVCodecContext, AVFrame, AVHWDeviceContext, AVHWFramesContext,
+    AVPixelFormat, av_buffer_unref, av_hwdevice_ctx_alloc, av_hwdevice_ctx_init,
+    av_pix_fmt_desc_get, avcodec_get_hw_frames_parameters, avutil_version,
 };
 use crate::media::{Codec, Pictures};
 use crate::stream::pyrowave_sdk::zero_copy::{self, Chain, Features, SdlVulkan};
 
 use super::abi::{
-    ffmpeg_supported, DeviceContext60, DeviceContext61, FramesContext, QueueFamily, StructLayout,
+    DeviceContext60, DeviceContext61, FramesContext, QueueFamily, StructLayout, ffmpeg_supported,
 };
+use super::vaapi_cuda::DISABLE_MULTIPLANE;
 use super::{
-    codec_extension, codec_operation, note, Extensions, DECODE_FAMILIES, EXTENSIONS,
-    EXTENSIONS_PROPERTY, MAP_ENVIRONMENT, MAP_EXTENSIONS,
+    DECODE_FAMILIES, EXTENSIONS, EXTENSIONS_PROPERTY, Extensions, MAP_ENVIRONMENT, MAP_EXTENSIONS,
+    SAMPLE_ENVIRONMENT, codec_extension, codec_operation, note, sample_switched_on,
 };
 
 /// What the device context's callbacks need, kept in its `user_opaque` until FFmpeg frees it.
@@ -240,7 +241,14 @@ pub unsafe fn map_device_context(
     // SAFETY: Caller guarantees `gpu` is null or a live SDL GPU device outliving the context.
     unsafe {
         let renderer = made_with(gpu);
-        map_plan(switched_on, renderer.as_ref().map(|&(_, extensions)| extensions).map_err(Clone::clone), same_gpu)?;
+        map_plan(
+            switched_on,
+            renderer
+                .as_ref()
+                .map(|&(_, extensions)| extensions)
+                .map_err(Clone::clone),
+            same_gpu,
+        )?;
         let (sdl, extensions) = renderer?;
         let instance = ash::Instance::load(
             &ash::StaticFn {
@@ -262,7 +270,10 @@ pub(super) unsafe fn made_with(gpu: *mut SDL_GPUDevice) -> Result<(SdlVulkan, Ex
         // The presenter's copy submits with vkQueueSubmit2 and waits on timeline semaphores.
         sdl.require(Features::video())?;
         let props = SDL_GetGPUDeviceProperties(gpu);
-        Ok((sdl, Extensions(SDL_GetNumberProperty(props, EXTENSIONS_PROPERTY.as_ptr(), 0) as u32)))
+        Ok((
+            sdl,
+            Extensions(SDL_GetNumberProperty(props, EXTENSIONS_PROPERTY.as_ptr(), 0) as u32),
+        ))
     }
 }
 
@@ -284,10 +295,9 @@ pub unsafe fn render_minor(gpu: *mut SDL_GPUDevice) -> Result<u32, String> {
         let listed = instance
             .enumerate_device_extension_properties(sdl.physical_device)
             .unwrap_or_default();
-        if !listed
-            .iter()
-            .any(|extension| extension.extension_name_as_c_str() == Ok(c"VK_EXT_physical_device_drm"))
-        {
+        if !listed.iter().any(|extension| {
+            extension.extension_name_as_c_str() == Ok(c"VK_EXT_physical_device_drm")
+        }) {
             return Err("the renderer's Vulkan driver does not name its DRM node (no VK_EXT_physical_device_drm)".into());
         }
         let mut drm = vk::PhysicalDeviceDrmPropertiesEXT::default();
@@ -302,7 +312,8 @@ pub(super) fn render_node_minor(has_render: bool, minor: i64) -> Result<u32, Str
     if !has_render {
         return Err("the renderer's GPU has no DRM render node".into());
     }
-    u32::try_from(minor).map_err(|_| format!("the renderer's GPU reports render node minor {minor}"))
+    u32::try_from(minor)
+        .map_err(|_| format!("the renderer's GPU reports render node minor {minor}"))
 }
 
 /// The render node VAAPI opens on for the renderer `gpu`, when `map_plan` says its pictures will
@@ -314,7 +325,11 @@ pub(super) fn render_node_minor(has_render: bool, minor: i64) -> Result<u32, Str
 pub unsafe fn map_node(gpu: *mut SDL_GPUDevice, switched_on: bool) -> Result<u32, String> {
     // SAFETY: Caller guarantees `gpu` is null or a live SDL GPU device.
     unsafe {
-        map_plan(switched_on, made_with(gpu).map(|(_, extensions)| extensions), Ok(()))?;
+        map_plan(
+            switched_on,
+            made_with(gpu).map(|(_, extensions)| extensions),
+            Ok(()),
+        )?;
         render_minor(gpu)
     }
 }
@@ -371,10 +386,20 @@ pub(super) fn picture_sw_format(ten_bit: bool, chroma444: bool) -> AVPixelFormat
 /// The Vulkan and SDL formats of `Planes`' image `plane`: R8 and R8G8, or R16 and R16G16 for
 /// 10-bit; one R8G8B8A8 or A2B10G10R10 image when `interleaved` (a mapped 4:4:4 VAAPI picture's
 /// R8G8B8A8 or A2R10G10B10 copies into it bit for bit, the shader swaps the 10-bit channels).
-pub(super) fn plane_format(plane: usize, ten_bit: bool, interleaved: bool) -> (vk::Format, SDL_GPUTextureFormat) {
+pub(super) fn plane_format(
+    plane: usize,
+    ten_bit: bool,
+    interleaved: bool,
+) -> (vk::Format, SDL_GPUTextureFormat) {
     match (interleaved, plane, ten_bit) {
-        (true, _, false) => (vk::Format::R8G8B8A8_UNORM, SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM),
-        (true, _, true) => (vk::Format::A2B10G10R10_UNORM_PACK32, SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM),
+        (true, _, false) => (
+            vk::Format::R8G8B8A8_UNORM,
+            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
+        ),
+        (true, _, true) => (
+            vk::Format::A2B10G10R10_UNORM_PACK32,
+            SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM,
+        ),
         (false, 0, false) => (vk::Format::R8_UNORM, SDL_GPU_TEXTUREFORMAT_R8_UNORM),
         (false, 0, true) => (vk::Format::R16_UNORM, SDL_GPU_TEXTUREFORMAT_R16_UNORM),
         (false, _, false) => (vk::Format::R8G8_UNORM, SDL_GPU_TEXTUREFORMAT_R8G8_UNORM),
@@ -414,6 +439,35 @@ pub(super) fn depth_and_chroma(format: AVPixelFormat) -> Option<(bool, bool)> {
     Some((ten_bit, chroma444))
 }
 
+/// Asks FFmpeg to make decode images the presenter can wrap and sample plane by plane
+/// (`Planes::sample_vulkan_video`): mutable-format, sampled-capable images
+/// (`VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT`, `VK_IMAGE_USAGE_SAMPLED_BIT` |
+/// `VK_IMAGE_USAGE_TRANSFER_SRC_BIT`), one image per plane. Returns the three values as FFmpeg
+/// allocated them, so `restore_default_frames` can put exactly those back.
+fn unlock_sampleable_frames(
+    vulkan: &mut FramesContext,
+) -> (vk::ImageCreateFlags, vk::ImageUsageFlags, c_int) {
+    let allocated = (vulkan.img_flags, vulkan.usage, vulkan.flags);
+    vulkan.img_flags |= vk::ImageCreateFlags::MUTABLE_FORMAT;
+    vulkan.usage |= vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC;
+    // AV_VK_FRAME_FLAG_DISABLE_MULTIPLANE (4) in `AVVulkanFramesContext::flags`: one image per
+    // plane, as SDL can only wrap single-plane images; the copy path handles separate images too.
+    vulkan.flags |= DISABLE_MULTIPLANE;
+    allocated
+}
+
+/// Puts the values `unlock_sampleable_frames` saved back. A driver that refuses mutable-format
+/// images must keep working through the copy path exactly as before that ask, so the retry in
+/// `frames_context` allocates with FFmpeg's own values, not with the asked-for bits cleared
+/// out of whatever FFmpeg had chosen.
+#[cfg(test)]
+fn restore_default_frames(
+    vulkan: &mut FramesContext,
+    allocated: (vk::ImageCreateFlags, vk::ImageUsageFlags, c_int),
+) {
+    (vulkan.img_flags, vulkan.usage, vulkan.flags) = allocated;
+}
+
 /// Makes the decoder's frames context (`AVCodecContext::hw_frames_ctx`, in `get_format`) in the
 /// two-plane format `check_profile` approved for `pictures`, the one `Planes` copies. Left to
 /// itself, FFmpeg picks the driver's format nearest the stream's, a three-plane one where the
@@ -441,11 +495,13 @@ pub unsafe fn frames_context(
                     "the stream's pictures are {}, not the {} the device was checked for",
                     describe(ten_bit, chroma444),
                     describe(wanted.0, wanted.1)
-                ))
+                ));
             }
-            None => return Err(format!(
-                "the stream's pictures are in FFmpeg format {stream}, not 8- or 10-bit 4:2:0 or 4:4:4"
-            )),
+            None => {
+                return Err(format!(
+                    "the stream's pictures are in FFmpeg format {stream}, not 8- or 10-bit 4:2:0 or 4:4:4"
+                ));
+            }
         }
         av_buffer_unref(&mut context.hw_frames_ctx);
         let status = avcodec_get_hw_frames_parameters(
@@ -463,7 +519,9 @@ pub unsafe fn frames_context(
         let vulkan = &mut *frames.hwctx.cast::<FramesContext>();
         let (chosen, format) = (frames.sw_format, picture_sw_format(wanted.0, wanted.1));
         if chosen != format {
-            note(&format!("FFmpeg would decode into format {chosen}; the frames are made in {format}, the two-plane format the presenter copies"));
+            note(&format!(
+                "FFmpeg would decode into format {chosen}; the frames are made in {format}, the two-plane format the presenter copies"
+            ));
         }
         frames.sw_format = format;
         vulkan.format = [vk::Format::UNDEFINED; 8];
@@ -472,7 +530,40 @@ pub unsafe fn frames_context(
         if frames.initial_pool_size != 0 {
             frames.initial_pool_size += 3;
         }
-        let status = av_hwframe_ctx_init(context.hw_frames_ctx);
+        // `SAMPLE_ENVIRONMENT=0` (sampling off) asks for nothing beyond FFmpeg's defaults, so
+        // when it is off the allocation below is exactly as before this ask existed.
+        let allocated = if sample_switched_on(std::env::var_os(SAMPLE_ENVIRONMENT).as_deref()) {
+            Some(unlock_sampleable_frames(vulkan))
+        } else {
+            None
+        };
+        let mut status = av_hwframe_ctx_init(context.hw_frames_ctx);
+        if status < 0 && allocated.is_some() {
+            // The driver refused the mutable/sampled ask: allocate a fresh `AVHWFramesContext`
+            // (FFmpeg does not guarantee `av_hwframe_ctx_init` is safely retryable after partial
+            // failure) with default values so such a driver keeps decoding via the copy path.
+            note(&format!(
+                "vulkan video: mutable/sampled frames unavailable (error {status}); using default allocation"
+            ));
+            av_buffer_unref(&mut context.hw_frames_ctx);
+            status = avcodec_get_hw_frames_parameters(
+                context,
+                context.hw_device_ctx,
+                AV_PIX_FMT_VULKAN,
+                &mut context.hw_frames_ctx,
+            );
+            if status >= 0 {
+                let fresh_frames = &mut *(*context.hw_frames_ctx).data.cast::<AVHWFramesContext>();
+                let fresh_vulkan = &mut *fresh_frames.hwctx.cast::<FramesContext>();
+                fresh_frames.sw_format = format;
+                fresh_vulkan.format = [vk::Format::UNDEFINED; 8];
+                fresh_vulkan.format[0] = picture_format(wanted.0, wanted.1);
+                if fresh_frames.initial_pool_size != 0 {
+                    fresh_frames.initial_pool_size += 3;
+                }
+                status = av_hwframe_ctx_init(context.hw_frames_ctx);
+            }
+        }
         if status < 0 {
             av_buffer_unref(&mut context.hw_frames_ctx);
             return Err(format!(
@@ -601,7 +692,10 @@ unsafe fn check_profile(
                 .iter()
                 .map(|format| format.format.as_raw())
                 .collect();
-            return Err(format!("the renderer's Vulkan device decodes {what} into VkFormats {listed:?}, not {}, the two-plane format the presenter copies", wanted.as_raw()));
+            return Err(format!(
+                "the renderer's Vulkan device decodes {what} into VkFormats {listed:?}, not {}, the two-plane format the presenter copies",
+                wanted.as_raw()
+            ));
         }
         Ok(())
     }
@@ -674,5 +768,50 @@ pub unsafe fn sw_format(frame: *const AVFrame) -> crate::media::ffi::AVPixelForm
             return crate::media::ffi::AV_PIX_FMT_NONE;
         }
         (*(*frames).data.cast::<AVHWFramesContext>()).sw_format
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sampleable ask adds only its own bits, and restoring puts FFmpeg's allocated values
+    /// back exactly, so a driver that refuses mutable-format images retries with the
+    /// pre-ask allocation and keeps working through the copy path.
+    #[test]
+    fn unlocking_sampleable_frames_only_adds_its_bits_and_restores() {
+        // SAFETY: A plain C struct; all-zero is valid, and `vulkan` outlives its use here.
+        let mut vulkan: FramesContext = unsafe { std::mem::zeroed() };
+        vulkan.usage = vk::ImageUsageFlags::STORAGE;
+        vulkan.flags = 8; // A bit that is not ours: the ask and the restore both leave it.
+        let allocated = unlock_sampleable_frames(&mut vulkan);
+        assert!(
+            vulkan
+                .img_flags
+                .contains(vk::ImageCreateFlags::MUTABLE_FORMAT),
+            "mutable-format images, so a plane view can be made of a decode image"
+        );
+        assert!(
+            vulkan
+                .usage
+                .contains(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_SRC),
+            "sampled-capable images, with FFmpeg's own usage kept"
+        );
+        assert_eq!(
+            vulkan.usage.as_raw(),
+            vk::ImageUsageFlags::STORAGE.as_raw()
+                | vk::ImageUsageFlags::SAMPLED.as_raw()
+                | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
+        );
+        assert_eq!(vulkan.flags & DISABLE_MULTIPLANE, DISABLE_MULTIPLANE);
+        assert_eq!(DISABLE_MULTIPLANE, 4, "AV_VK_FRAME_FLAG_DISABLE_MULTIPLANE");
+        assert_eq!(vulkan.flags, 8 | DISABLE_MULTIPLANE);
+        restore_default_frames(&mut vulkan, allocated);
+        assert_eq!(
+            vulkan.img_flags.as_raw(),
+            vk::ImageCreateFlags::empty().as_raw()
+        );
+        assert_eq!(vulkan.usage.as_raw(), vk::ImageUsageFlags::STORAGE.as_raw());
+        assert_eq!(vulkan.flags, 8);
     }
 }

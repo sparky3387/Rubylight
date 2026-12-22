@@ -2,8 +2,15 @@
   "setting": "stream_preset",
   "default": "balanced",
   "covered": [
+    { "key": "amd_max_frame_size", "default": "auto" },
     { "key": "amd_quality", "default": "speed" },
-    { "key": "nvenc_preset", "default": "1" }
+    { "key": "amd_preanalysis", "default": "false" },
+    { "key": "nvenc_vbv_increase", "default": "0" },
+    { "key": "nvenc_preset", "default": "1" },
+    { "key": "nvenc_twopass", "default": "quarter_res" },
+    { "key": "nvenc_spatial_aq", "default": "true" },
+    { "key": "nvenc_temporal_aq", "default": "false" },
+    { "key": "nvenc_split_encode", "default": "auto" }
   ],
   "presets": [
     {
@@ -11,12 +18,26 @@
       "label": "Lowest latency",
       "description": "Uses fastest encoder presets, caps every frame (including recovery keyframes) to one frame's bitrate budget, disables NVENC multipass and spatial AQ, enables NVENC split-frame encoding, and limits D3D12/PyroWave pipeline depth to 1 for lowest latency with slightly lower image quality.",
       "settings": {
+        "amd_max_frame_size": "1",
         "amd_quality": "speed",
-        "nvenc_preset": "1"
+        "amd_preanalysis": "false",
+        "nvenc_vbv_increase": "0",
+        "nvenc_preset": "1",
+        "nvenc_twopass": "disabled",
+        "nvenc_spatial_aq": "false",
+        "nvenc_temporal_aq": "false",
+        "nvenc_split_encode": "enabled"
       },
       "evidence": {
+        "amd_max_frame_size": "rust/PERFORMANCE.md, \"October 7, 2026: AMF rate control and recovery keyframes\", \"Decision and limits\": a one-frame cap cut the largest recovery frame of 4K40 HEVC by 66% (265,995 to 89,626 bytes) with the same steady-state frame sizes and encode time within 0.1 ms.",
         "amd_quality": "rust/PERFORMANCE.md, \"October 7: AMF split-frame encoding\", quality preset rows: the quality preset costs 1.0 ms (HEVC) and 12 ms (AV1) per 4K60 frame over speed.",
-        "nvenc_preset": "NVENC's counterpart of amd_quality = speed: P1, the fastest preset. Measured on AMF only: rust/PERFORMANCE.md, \"October 7: AMF split-frame encoding\", quality preset rows."
+        "amd_preanalysis": "rust/PERFORMANCE.md, same table: pre-analysis takes 25 ms per 4K60 frame (HEVC and AV1) against 5-6 ms without.",
+        "nvenc_vbv_increase": "NVENC's counterpart of amd_max_frame_size = 1: a one-frame VBV, which NVENC also holds keyframes to. Measured on AMF only: rust/PERFORMANCE.md, \"October 7, 2026: AMF rate control and recovery keyframes\", \"Decision and limits\".",
+        "nvenc_preset": "NVENC's counterpart of amd_quality = speed: P1, the fastest preset. Measured on AMF only: rust/PERFORMANCE.md, \"October 7: AMF split-frame encoding\", quality preset rows.",
+        "nvenc_twopass": "NVIDIA's NVENC programming guide describes the additional encoding pass used for bit allocation. Lowest latency skips this pass.",
+        "nvenc_spatial_aq": "NVIDIA's NVENC programming guide describes CUDA use for spatial adaptive quantization. Lowest latency avoids this work.",
+        "nvenc_temporal_aq": "NVENC's counterpart of amd_preanalysis = false: no analysis across frames. Measured on AMF only: rust/PERFORMANCE.md, \"October 7: AMF split-frame encoding\", pre-analysis rows.",
+        "nvenc_split_encode": "NVIDIA's NVENC programming guide: split frame encoding improves encoding speed and degrades quality; other hosts' configuration guides recommend enabling it at 2560x1440 120 Hz. AMF decides split through amd_split_frame."
       }
     },
     {
@@ -30,8 +51,25 @@
       "id": "reference",
       "label": "Reference quality",
       "description": "Removes the size limit on recovery keyframes for fast, stable links. Uses more bandwidth during packet loss; rate control and quality presets stay at defaults.",
-      "settings": {},
-      "evidence": {}
+      "settings": {
+        "amd_max_frame_size": "0",
+        "nvenc_vbv_increase": "400"
+      },
+      "evidence": {
+        "amd_max_frame_size": "rust/PERFORMANCE.md, \"Decision and limits\": the cap lowered encoded payload from 64 to 51 Mbps in the 63 Mbps recovery run, so removing it makes recovery keyframes larger on the wire. HEVC was measured with a one-frame cap; H.264 was not measured separately with one.",
+        "nvenc_vbv_increase": "NVENC's counterpart of amd_max_frame_size = 0: NVENC always has a VBV, so the loosest one it takes, five frames, lets recovery keyframes grow. Measured on AMF only: rust/PERFORMANCE.md, \"Decision and limits\"."
+      }
+    },
+    {
+      "id": "workstation",
+      "label": "Workstation",
+      "description": "Tuned for crisp text, UI, and steady desktop pacing without aggressive gaming frame caps. Keeps encoder quality presets at their defaults and disables the automatic pace-based frame cap.",
+      "settings": {
+        "amd_max_frame_size": "2"
+      },
+      "evidence": {
+        "amd_max_frame_size": "Keeps the fixed two-frame Workstation budget without gaming pace adjustments. See rust/PERFORMANCE.md on AMF rate control and recovery keyframes."
+      }
     }
   ]
 }

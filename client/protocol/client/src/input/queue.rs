@@ -27,7 +27,7 @@ pub const MOTION_BATCHING_INTERVAL: Duration = Duration::from_millis(1);
 /// a 4 or 8 kHz mouse is merged ([`InputQueue::set_relative_motion_floor`]).
 pub const FAST_MOUSE_FLOOR: Duration = Duration::from_micros(500);
 /// Text waits this long after earlier input so Windows has processed key events first.
-pub const TEXT_SETTLE: Duration = Duration::from_millis(50);
+pub const TEXT_SETTLE: Duration = Duration::from_millis(10);
 const WHEEL_DELTA: i32 = 120;
 const MAX_MOTION_TYPES: usize = 2;
 /// The controller slots GFE's GameStream takes: its gamepad numbers fold past the fourth, and
@@ -294,17 +294,34 @@ impl InputQueue {
         self.direct_input = sender;
     }
 
+    /// Whether `self.entries` contains a mouse event other than `RelativeMouse` (when
+    /// `allow_relative` is true) or other than `AbsoluteMouse` (when false). Used to scope
+    /// Direct-UDP mouse ordering barriers to conflicting mouse events only.
+    pub(super) fn has_mouse_barrier(&self, allow_relative: bool) -> bool {
+        self.entries.iter().any(|entry| {
+            is_mouse_entry(entry)
+                && !(allow_relative && matches!(entry, Entry::RelativeMouse))
+                && !(!allow_relative && matches!(entry, Entry::AbsoluteMouse))
+        })
+    }
+
+    pub(super) fn has_controller_setup_for(&self, controller: u8) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| is_controller_setup_for(entry, controller))
+    }
+
+    pub(super) fn has_controller_touch_barrier_for(&self, controller: u8) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| is_controller_touch_barrier_for(entry, controller))
+    }
+
     /// Whether the control thread needs to wake to process queued input. Returns `false` when
     /// the queue is empty (e.g. sent directly over UDP) or when only a mouse flush timer is
     /// pending and the control thread is already armed for that deadline.
     pub(crate) fn needs_wake(&self) -> bool {
         !self.is_empty() && !self.mouse_timer_armed
-    }
-
-    /// Clears the armed mouse-timer flag when the control thread skips polling the input queue
-    /// (e.g. while ENet's reliable window is full) so future mouse updates can wake it again.
-    pub(crate) fn clear_mouse_timer_armed(&mut self) {
-        self.mouse_timer_armed = false;
     }
 
     /// Attempts to send a continuous input event directly over UDP outside ENet.
@@ -486,6 +503,60 @@ impl InputQueue {
     fn offer_event(&mut self, event: InputEvent) -> Result<(), InputError> {
         self.offer(Entry::Event(Pending::new(event)))
     }
+}
+
+fn is_mouse_entry(entry: &Entry) -> bool {
+    matches!(entry, Entry::RelativeMouse | Entry::AbsoluteMouse)
+        || matches!(
+            entry,
+            Entry::Event(Pending {
+                event: InputEvent::MouseMove { .. }
+                    | InputEvent::MousePosition { .. }
+                    | InputEvent::MouseButton { .. }
+                    | InputEvent::Scroll { .. }
+                    | InputEvent::HScroll { .. },
+                ..
+            })
+        )
+}
+
+fn entry_channel(entry: &Entry) -> u8 {
+    match entry {
+        Entry::Event(pending) => pending.channel,
+        Entry::Controller { state, .. } => state.channel,
+        Entry::RelativeMouse | Entry::AbsoluteMouse => crate::control::wire::channel::MOUSE,
+        Entry::Motion { number, .. } => crate::control::wire::channel::SENSOR_BASE + *number,
+        Entry::Text(_) => crate::control::wire::channel::UTF8,
+    }
+}
+
+fn is_controller_setup_for(entry: &Entry, controller: u8) -> bool {
+    matches!(
+        entry,
+        Entry::Event(Pending {
+            event: InputEvent::ControllerArrival { number, .. }
+                | InputEvent::ControllerIdentity { number, .. }
+                | InputEvent::SpeakerBinding { number, .. },
+            ..
+        }) if *number == controller
+    ) || matches!(
+        entry,
+        Entry::Event(Pending {
+            event: InputEvent::SteamAttributes(attrs),
+            ..
+        }) if attrs.controller == controller
+    )
+}
+
+fn is_controller_touch_barrier_for(entry: &Entry, controller: u8) -> bool {
+    is_controller_setup_for(entry, controller)
+        || matches!(
+            entry,
+            Entry::Event(Pending {
+                event: InputEvent::ControllerTouch { number, .. },
+                ..
+            }) if *number == controller
+        )
 }
 
 #[cfg(test)]

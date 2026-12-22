@@ -8,10 +8,36 @@ use nightjar_desktop_media::shortcuts_runtime::ButtonSdlExt;
 
 mod helpers;
 pub(crate) use helpers::{
-    animations_seen, effective_launcher_window_mode, pointer_input, ui_gamepad_navigation_allowed,
-    window_shown, FolderPick, StickNav, TriggerNav,
+    FolderPick, StickNav, TriggerNav, animations_seen, effective_launcher_window_mode,
+    launcher_gamepad_input_allowed, pointer_input, sc26_stream_local_routing_allowed,
+    ui_gamepad_navigation_allowed, window_input_focused, window_shown,
 };
-use helpers::decodes_on_device;
+use helpers::{decodes_on_device, synth_sc26_mouse_button, synth_sc26_mouse_motion};
+
+impl App {
+    /// A retry must keep the original PC, app and resume intent, even if discovery has
+    /// changed the current selection. The PC may have disappeared while connecting.
+    fn attempt_failed(&mut self, connecting: &Connecting, body: String) {
+        let plan = connecting.plan();
+        let kind = LaunchKind::of_plan(plan.join, plan.small_stream_input_only, plan.mic_only);
+        let mode = stream::stream_mode(&connecting.settings, plan.display);
+        let view = ConnectingView {
+            host_id: plan.host_id,
+            app_id: plan.app.id,
+            app: connecting.app_name.clone(),
+            host: connecting.host_name.clone(),
+            stage: String::new(),
+            notice: None,
+        };
+        self.failed_launch = Some((plan.host_id, plan.app.id, plan.resume, kind));
+        self.launcher.connection_failed(
+            view,
+            body,
+            Some(ui::settings_line(mode)),
+            plan.recovery.is_some(),
+        );
+    }
+}
 
 thread_local! {
     /// Monotonic counter bumped on the main thread whenever `handle_launcher_event` processes a
@@ -19,6 +45,9 @@ thread_local! {
     static LAUNCHER_WAKE_EVENTS: Cell<u64> = const { Cell::new(0) };
     /// True once the launcher UI has rendered at least one visible frame.
     static LAUNCHER_DRAWN_ONCE: Cell<bool> = const { Cell::new(false) };
+    /// When the launcher last drew, for [`App::hold_full_rate`].
+    #[cfg(target_os = "ios")]
+    static LAUNCHER_DREW: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Inputs deciding whether the launcher should run egui layout/paint/present on this iteration
@@ -69,6 +98,116 @@ pub(crate) const fn should_run_launcher_ui(g: LauncherUiGate) -> bool {
     real_update || animation_tick
 }
 
+/// The launcher can request its first attachment. Only query SDL for display
+/// details when the launcher has work queued or a live session needs servicing.
+pub(crate) fn drain_work_intents(
+    work: &mut workstation::WorkCoordinator,
+    launcher: &mut Launcher,
+    hosts: &mut Hosts,
+    display: impl FnOnce() -> Display,
+) -> bool {
+    if !work.has_active_session() && launcher.work_intents().is_empty() {
+        return false;
+    }
+    let display = display();
+    let client_display = nightjar_core::http::native_api::workstation::ClientDisplay {
+        width: display.width.max(240),
+        height: display.height.max(240),
+        refresh_millihz: (display.refresh_hz.max(30.0) * 1000.0).round() as u32,
+        hdr: launcher.hdr_display,
+    };
+    work.drain_intents(launcher, hosts, client_display)
+}
+
+/// Whether the pass egui asked for, `wait` from now, belongs to this turn of the loop. iPhone Duo's
+/// turns come `once_per_refresh`, and each looks a moment earlier after the last pass than a whole
+/// `frame`: held to the full frame it would skip to the next turn at random, and a page coasting
+/// after a flick moved by one and two refreshes in turn, which shook. There less than half a frame
+/// early is now.
+fn repaint_is_due(wait: Duration, frame: Duration, once_per_refresh: bool) -> bool {
+    if once_per_refresh {
+        wait < frame / 2
+    } else {
+        wait.is_zero()
+    }
+}
+
+/// Maps a launcher `SDL_EVENT_KEY_DOWN` keyboard payload to its launcher hotkey action,
+/// ignoring auto-repeated key-down events so holding F11 or F12 does not toggle repeatedly.
+pub(crate) fn launcher_hotkey_action(key: &SDL_KeyboardEvent) -> Option<Action> {
+    if key.repeat {
+        return None;
+    }
+    shortcuts_runtime::key_action(Scope::Launcher, key.scancode, key.r#mod)
+}
+
+/// Visible idle launcher wakeup cadence when waiting for non-animation housekeeping.
+pub(crate) const LAUNCHER_IDLE_VISIBLE_MS: i32 = 250;
+/// Minimized or hidden-to-tray launcher wakeup ceiling (clamped down by host/nav timers).
+pub(crate) const LAUNCHER_IDLE_HIDDEN_MS: i32 = 5_000;
+/// Active busy wakeup cadence.
+pub(crate) const LAUNCHER_ACTIVE_POLL_MS: i32 = 16;
+
+/// Inputs computing the launcher's `SDL_WaitEventTimeout` budget for one iteration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct LauncherTimeoutInputs {
+    pub renderer_lost: bool,
+    pub state_changed: bool,
+    pub sc26_event: bool,
+    pub busy: bool,
+    pub seen: bool,
+    pub nav_repeat_in: Option<Duration>,
+    pub repaint_in: Option<Duration>,
+    pub next_host_poll: Option<Duration>,
+}
+
+/// Computes the launcher wait timeout in milliseconds, relaxing idle minimized/tray windows up to
+/// [`LAUNCHER_IDLE_HIDDEN_MS`] (clamped by scheduled timers) and waking immediately (`0`) when
+/// background work already queued a UI update before waiting.
+pub(crate) const fn launcher_idle_timeout_ms(i: LauncherTimeoutInputs) -> i32 {
+    if i.renderer_lost || i.state_changed || i.sc26_event {
+        return 0;
+    }
+    let mut timeout = if i.busy {
+        LAUNCHER_ACTIVE_POLL_MS
+    } else if i.seen {
+        LAUNCHER_IDLE_VISIBLE_MS
+    } else {
+        LAUNCHER_IDLE_HIDDEN_MS
+    };
+    if let Some(next) = i.nav_repeat_in {
+        let ms = next.as_millis();
+        let capped = if ms > 250 { 250 } else { ms as i32 };
+        let step = capped + 1;
+        if step < timeout {
+            timeout = step;
+        }
+    }
+    if let Some(wait) = i.repaint_in {
+        let ms = wait.as_nanos().div_ceil(1_000_000);
+        let clamped = if ms > i32::MAX as u128 {
+            i32::MAX
+        } else {
+            ms as i32
+        };
+        if clamped < timeout {
+            timeout = clamped;
+        }
+    }
+    if let Some(wait) = i.next_host_poll {
+        let ms = wait.as_nanos().div_ceil(1_000_000);
+        let clamped = if ms > i32::MAX as u128 {
+            i32::MAX
+        } else {
+            ms as i32
+        };
+        if clamped < timeout {
+            timeout = clamped;
+        }
+    }
+    timeout
+}
+
 /// SDL events that can change whether this window's display supports HDR (`nightjar#276`):
 /// HDR state changes, display/mode changes, display hotplug, or regaining window focus (after
 /// toggling OS HDR in another window).
@@ -85,6 +224,21 @@ pub(crate) fn refreshes_hdr_display(kind: SDL_EventType) -> bool {
 }
 
 impl App {
+    /// iPhone Duo: keeps the screen at its full refresh rate while a page is under a finger, coasts or
+    /// animates (the launcher drew within the last moment), and in a stream without a display link of
+    /// its own.
+    #[cfg(target_os = "ios")]
+    pub(crate) fn hold_full_rate(&self) {
+        let moving = LAUNCHER_DREW
+            .with(Cell::get)
+            .is_some_and(|drew| drew.elapsed() < Duration::from_millis(500));
+        let unasked = self
+            .streaming
+            .as_ref()
+            .is_some_and(|(streaming, _)| !streaming.asks_for_full_rate());
+        ios_bridge::hold_full_rate(unasked || moving);
+    }
+
     /// Refreshes `launcher.hdr_display` from the single-source-of-truth display HDR probe.
     pub(crate) fn refresh_hdr_display(&mut self) {
         let capable = sdl::display_hdr_capable(self.window, self.renderer);
@@ -101,6 +255,23 @@ impl App {
         )
     }
 
+    /// Whether gamepad / SC26 HID input may currently drive launcher menus: requires UI gamepad
+    /// navigation to be enabled AND the launcher window to be shown and holding SDL input focus
+    /// (`nightjar#429`).
+    pub(crate) fn launcher_gamepad_allowed(&self) -> bool {
+        let flags = if self.window.is_null() {
+            SDL_WindowFlags(0)
+        } else {
+            // SAFETY: SDL window flags query on the main thread.
+            unsafe { SDL_GetWindowFlags(self.window) }
+        };
+        launcher_gamepad_input_allowed(
+            self.cli_disable_ui_gamepad,
+            self.launcher.settings.disable_ui_gamepad,
+            flags,
+        )
+    }
+
     /// Gamepad buttons and the left stick become arrow keys, Enter and Escape for egui.
     /// Returns `true` when navigation emitted a key or updated held stick state.
     pub(crate) fn navigate(&mut self, event: &SDL_Event) -> bool {
@@ -114,7 +285,11 @@ impl App {
         unsafe {
             match SDL_EventType(event.r#type) {
                 SDL_EVENT_GAMEPAD_BUTTON_DOWN => {
-                    let swap = if self.streaming.is_some() { self.pads.swap_face_buttons } else { self.launcher.settings.swap_face_buttons };
+                    let swap = if self.streaming.is_some() {
+                        self.pads.swap_face_buttons
+                    } else {
+                        self.launcher.settings.swap_face_buttons
+                    };
                     let button = SDL_GamepadButton(i32::from(event.gbutton.button));
                     let key = match button {
                         SDL_GAMEPAD_BUTTON_DPAD_UP => Some(egui::Key::ArrowUp),
@@ -122,16 +297,25 @@ impl App {
                         SDL_GAMEPAD_BUTTON_DPAD_LEFT => Some(egui::Key::ArrowLeft),
                         SDL_GAMEPAD_BUTTON_DPAD_RIGHT => Some(egui::Key::ArrowRight),
                         // What the other buttons do is the binding list's (shortcuts.rs, which Help shows).
-                        _ => match shortcuts::Button::from_sdl(button).and_then(|b| shortcuts::pad_action(b, swap)) {
+                        _ => match shortcuts::Button::from_sdl(button)
+                            .and_then(|b| shortcuts::pad_action(b, swap))
+                        {
                             Some(Action::OpenSettings) => {
-                                if self.streaming.is_none() && matches!(self.launcher.dialog, Dialog::None) && !self.attempts.is_connecting() && self.probe.is_none() {
-                                    if let Some(command) = self.launcher.screen.save_command() { self.command(command); }
+                                if self.streaming.is_none()
+                                    && matches!(self.launcher.dialog, Dialog::None)
+                                    && !self.launch_pending()
+                                {
+                                    if let Some(command) = self.launcher.screen.save_command() {
+                                        self.command(command);
+                                    }
                                     self.launcher.open_settings();
                                 }
                                 None
                             }
                             Some(action @ (Action::PreviousTab | Action::NextTab)) => {
-                                if self.streaming.is_none() && self.launcher.screen == Screen::HdrCalibration {
+                                if self.streaming.is_none()
+                                    && self.launcher.screen == Screen::HdrCalibration
+                                {
                                     return {
                                         let key = if action == Action::NextTab {
                                             egui::Key::PageUp
@@ -142,10 +326,50 @@ impl App {
                                         true
                                     };
                                 }
-                                if self.streaming.is_none() && !self.attempts.is_connecting() && self.probe.is_none() {
+                                if self.streaming.is_none() && !self.launch_pending() {
+                                    // Resolve the current window display BEFORE drawing modals or emitting LUT commands so
+                                    // mutations never race across monitor moves, and clear unknown displays immediately.
+                                    match screen_of(self.window) {
+                                        Some(screen) => {
+                                            if self.launcher.current_display_id != screen.id
+                                                || self.launcher.current_display_name != screen.name
+                                            {
+                                                self.launcher.current_display_id =
+                                                    screen.id.clone();
+                                                self.launcher.current_display_name =
+                                                    screen.name.clone();
+                                                self.launcher.profiles.screen = Some(screen);
+                                                #[cfg(target_os = "linux")]
+                                                crate::startup::refresh_linux_vrr_support(
+                                                    self.window,
+                                                    &mut self.launcher,
+                                                );
+                                                self.sync_color_lut_status();
+                                            }
+                                        }
+                                        None => {
+                                            if !self.launcher.current_display_id.is_empty()
+                                                || !self.launcher.current_display_name.is_empty()
+                                            {
+                                                self.launcher.current_display_id.clear();
+                                                self.launcher.current_display_name.clear();
+                                                self.launcher.profiles.screen = None;
+                                                self.sync_color_lut_status();
+                                            }
+                                        }
+                                    }
+                                    if matches!(self.launcher.dialog, Dialog::ColorLut) {
+                                        self.sync_color_lut_status();
+                                    }
                                     let mut commands = Vec::new();
-                                    self.launcher.step_destination(&self.gui.ctx, action == Action::NextTab, &mut commands);
-                                    for command in commands { self.command(command); }
+                                    self.launcher.step_destination(
+                                        &self.gui.ctx,
+                                        action == Action::NextTab,
+                                        &mut commands,
+                                    );
+                                    for command in commands {
+                                        self.command(command);
+                                    }
                                 }
                                 None
                             }
@@ -155,15 +379,45 @@ impl App {
                     };
                     if let Some(key) = key {
                         self.push_nav(key);
-                        if matches!(key, egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight) {
-                            self.nav_repeat.hold(event.gbutton.which.0, nav_repeat::Input::Button(event.gbutton.button), key, Instant::now());
+                        if matches!(
+                            key,
+                            egui::Key::ArrowUp
+                                | egui::Key::ArrowDown
+                                | egui::Key::ArrowLeft
+                                | egui::Key::ArrowRight
+                        ) {
+                            // Gamescope's sidebar may leave SDL focus with the launcher (#429).
+                            // Capture the first accepted direction only, without identifying the pad.
+                            #[cfg(target_os = "linux")]
+                            if self.streaming.is_none() && handheld::gamescope() {
+                                static FIRST: std::sync::Once = std::sync::Once::new();
+                                FIRST.call_once(|| {
+                                    let source = self.pads.launcher_pad_source(event.gbutton.which);
+                                    let flags = SDL_GetWindowFlags(self.window);
+                                    eprintln!(
+                                        "nightjar: Gamescope launcher D-pad: source={source}, input_focus={}, keyboard_focus={}, occluded={}",
+                                        window_input_focused(flags),
+                                        SDL_GetKeyboardFocus() == self.window,
+                                        flags & SDL_WINDOW_OCCLUDED != 0,
+                                    );
+                                });
+                            }
+                            self.nav_repeat.hold(
+                                event.gbutton.which.0,
+                                nav_repeat::Input::Button(event.gbutton.button),
+                                key,
+                                Instant::now(),
+                            );
                         }
                         return true;
                     }
                     false
                 }
                 SDL_EVENT_GAMEPAD_BUTTON_UP => {
-                    self.nav_repeat.release(event.gbutton.which.0, nav_repeat::Input::Button(event.gbutton.button));
+                    self.nav_repeat.release(
+                        event.gbutton.which.0,
+                        nav_repeat::Input::Button(event.gbutton.button),
+                    );
                     true
                 }
                 SDL_EVENT_GAMEPAD_AXIS_MOTION => {
@@ -197,9 +451,15 @@ impl App {
                     if next != 0 {
                         let key = if next < 0 { key_neg } else { key_pos };
                         self.push_nav(key);
-                        self.nav_repeat.hold(a.which.0, nav_repeat::Input::Axis(a.axis, next > 0), key, Instant::now());
+                        self.nav_repeat.hold(
+                            a.which.0,
+                            nav_repeat::Input::Axis(a.axis, next > 0),
+                            key,
+                            Instant::now(),
+                        );
                     } else {
-                        self.nav_repeat.release(a.which.0, nav_repeat::Input::Axis(a.axis, prev > 0));
+                        self.nav_repeat
+                            .release(a.which.0, nav_repeat::Input::Axis(a.axis, prev > 0));
                     }
                     true
                 }
@@ -209,6 +469,12 @@ impl App {
     }
 
     pub(crate) fn handle_sc26_launcher_events(&mut self, events: &[SDL_Event]) {
+        let allowed = self.launcher_gamepad_allowed();
+        if !allowed {
+            self.stick_nav.clear();
+            self.trigger_nav.clear();
+            self.nav_repeat.clear();
+        }
         for event in events {
             // SAFETY: reading event type and matching union fields.
             let kind = SDL_EventType(unsafe { event.r#type });
@@ -217,9 +483,10 @@ impl App {
                 self.stick_nav.remove_pad(pad_id);
                 self.trigger_nav.remove_pad(pad_id);
                 self.nav_repeat.remove_pad(pad_id);
+                self.cancel_sc26_launcher_pointer_buttons();
                 continue;
             }
-            if !self.ui_gamepad_enabled() {
+            if !allowed {
                 continue;
             }
             if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id)) {
@@ -241,21 +508,177 @@ impl App {
         }
     }
 
+    /// Cancels any SC26 trackpad mouse button currently held in `self.gui` (for example on focus
+    /// loss, controller removal / USB arbitration, or disabling controllers) without activating
+    /// hovered launcher buttons (`nightjar#418`).
+    pub(crate) fn cancel_sc26_launcher_pointer_buttons(&mut self) {
+        let mut held = Sc26StreamPointerButtons::load(&self.gui);
+        if !held.any_held() {
+            return;
+        }
+        let scale = Scale::of(self.window);
+        if cancel_sc26_stream_pointer_buttons_in_gui(&mut self.gui, scale, &mut held) {
+            held.store(&self.gui);
+            self.window_changed = true;
+        }
+    }
+
+    /// Translates physical SC26 trackpad movement, pad clicks, and forced cancels into local
+    /// launcher cursor motion, clicks, and non-clicking off-screen button releases (updating both
+    /// SDL's cursor via `SDL_WarpMouseInWindow` and egui's pointer for KMS software cursor +
+    /// hover/click routing, `nightjar#418`).
+    pub(crate) fn handle_sc26_launcher_pointer(
+        &mut self,
+        events: &[nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent],
+    ) {
+        // SAFETY: SDL window flags query on the main thread.
+        let flags = if self.window.is_null() {
+            SDL_WindowFlags(0)
+        } else {
+            unsafe { SDL_GetWindowFlags(self.window) }
+        };
+        let focused = (flags & SDL_WINDOW_INPUT_FOCUS) != 0;
+        let shown = window_shown(flags);
+        let route_local = self.ui_gamepad_enabled() && focused && shown && self.pads.has_sc26();
+        let mut held_before = Sc26StreamPointerButtons::load(&self.gui);
+        if events.is_empty() && !held_before.any_held() {
+            return;
+        }
+        let scale = Scale::of(self.window);
+        let connected_pads = self.pads.connected_count();
+        let mut pad_drop_cancelled = false;
+        if held_before.any_held() && connected_pads < held_before.held_pad_count {
+            pad_drop_cancelled =
+                cancel_sc26_stream_pointer_buttons_in_gui(&mut self.gui, scale, &mut held_before);
+            if pad_drop_cancelled {
+                held_before.store(&self.gui);
+            }
+        }
+        // SAFETY: SDL mouse query on the main thread.
+        let seed_mouse = unsafe {
+            if route_local && SDL_HasMouse() {
+                let (mut mx, mut my) = (0.0f32, 0.0f32);
+                SDL_GetMouseState(&mut mx, &mut my);
+                Some((mx, my))
+            } else {
+                None
+            }
+        };
+        let pads = &mut self.pads;
+        let outcome = route_sc26_launcher_pointer(
+            events,
+            route_local,
+            scale,
+            &mut self.gui,
+            |ev, window_size| pads.apply_sc26_menu_pointer(ev, window_size, seed_mouse),
+        );
+        let mut held_after = Sc26StreamPointerButtons::load(&self.gui);
+        let target_pad_count = if held_after.any_held() {
+            connected_pads
+        } else {
+            0
+        };
+        if held_after.held_pad_count != target_pad_count {
+            held_after.held_pad_count = target_pad_count;
+            held_after.store(&self.gui);
+        }
+        if outcome.user_pointer_active {
+            self.screen_awake.active(Instant::now());
+            if self.pointer.input(handheld::Input::Mouse) == Some(true) {
+                // SAFETY: SDL cursor call on the main thread.
+                unsafe { SDL_ShowCursor() };
+            }
+            self.launcher.input_source = input_source::InputSource::None;
+        }
+        if let Some((x, y)) = outcome.warp_to
+            && !self.window.is_null()
+            && focused
+        {
+            // SAFETY: live focused launcher window on the main thread.
+            unsafe { SDL_WarpMouseInWindow(self.window, x, y) };
+        }
+        if outcome.gui_changed || pad_drop_cancelled {
+            self.window_changed = true;
+        }
+    }
+
+    fn drain_work_agent_action(&mut self) {
+        let Some(action) = self.work.take_agent_action() else {
+            return;
+        };
+        let _ = self
+            .work
+            .apply_agent_action(action, self.mcp_bridge.as_ref(), &self.hosts);
+    }
+
     pub(super) fn handle_launcher_event(&mut self, event: &SDL_Event) {
+        if self.work.handle_sdl_event(event) {
+            self.drain_work_agent_action();
+            self.window_changed = true;
+            return;
+        }
+        // Global MCP panic kill-switch (`Ctrl+Alt+Esc` / configured `takeover_hotkey`) when the
+        // main launcher window holds focus alongside an active local MCP bridge or a Work host
+        // advertising `Feature::WorkstationAgent` (including before the first poll completes).
+        // SAFETY: `event.r#type` is the leading union discriminant; `event.key` matches `KEY_DOWN`.
+        let remote_agent_reachable = self.work.has_active_remote_agent()
+            || self
+                .work
+                .active_host_id()
+                .is_some_and(|id| self.hosts.offers_workstation_agent(id));
+        if (self.mcp_bridge.is_some() || remote_agent_reachable)
+            && SDL_EventType(unsafe { event.r#type }) == SDL_EVENT_KEY_DOWN
+            && unsafe { !event.key.repeat }
+        {
+            let local_hud = self
+                .mcp_bridge
+                .as_ref()
+                .map(mcp_bridge::McpBridge::hud_snapshot);
+            // SAFETY: `event.key` is active because `event.r#type == SDL_EVENT_KEY_DOWN`.
+            let matched = unsafe {
+                workstation::is_work_agent_panic_chord_any(
+                    event.key.scancode,
+                    event.key.r#mod,
+                    &[local_hud.as_ref(), self.work.remote_agent_hud()],
+                )
+            };
+            if matched {
+                if self.work.has_active_session() {
+                    self.work.release_local_input_for_agent_takeover();
+                }
+                if let Some(bridge) = self.mcp_bridge.as_ref() {
+                    let _ = bridge.trigger_panic_kill_switch();
+                    if self.work.has_active_session() {
+                        self.work.sync_local_agent_hud(Some(bridge.hud_snapshot()));
+                    }
+                }
+                if self.work.has_active_session() {
+                    let _ = self.work.dispatch_remote_agent_action(
+                        ui::stream_hud::AgentBannerAction::TakeOver,
+                        &self.hosts,
+                    );
+                }
+                self.window_changed = true;
+                return;
+            }
+        }
         let controller_test =
             self.launcher.screen == Screen::Controllers && self.launcher.controller_test;
         if launcher_event_wakes_frame(event, controller_test, self.stick_nav.any_held()) {
             LAUNCHER_WAKE_EVENTS.with(|n| n.set(n.get().wrapping_add(1)));
         }
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if self.take_pairing_url(event) { return; }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        if self.take_pairing_url(event) {
+            return;
+        }
         log_window_hdr(event);
         self.track_visibility(event);
         // SAFETY: reading the event type.
         self.window_changed |= window_needs_a_frame(SDL_EventType(unsafe { event.r#type }));
+        let pad_allowed = self.launcher_gamepad_allowed();
         if let Some(source) = input_source::of(event, |id| self.pads.real_pad_type(id)) {
             if matches!(source, input_source::InputSource::Pad(_)) {
-                if self.ui_gamepad_enabled() {
+                if pad_allowed {
                     self.screen_awake.active(Instant::now());
                     self.launcher.input_source = source;
                 }
@@ -272,12 +695,24 @@ impl App {
             self.launcher.system_light = sdl::system_light();
             self.window_changed = true;
         }
-        if !cfg!(target_os = "ios") && (kind == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || another_display(kind)) {
+        if !cfg!(any(target_os = "ios", target_os = "tvos"))
+            && (kind == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || another_display(kind))
+        {
             window_place::set_minimum_size(self.window);
         }
         if another_display(kind) {
             self.gui.set_refresh(display_of(self.window).refresh_hz);
             self.launcher.profiles.screen = screen_of(self.window);
+        }
+        // A phone that folds (iPhone Duo) changes screens as a resize of its window: the size
+        // Settings shows follows it.
+        #[cfg(target_os = "ios")]
+        if matches!(
+            kind,
+            SDL_EVENT_WINDOW_RESIZED | SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED
+        ) && startup::ios_phone_panel(self.window).is_some()
+        {
+            self.launcher.display = stream_display_of(self.window);
         }
         if refreshes_hdr_display(kind) {
             if kind != SDL_EVENT_WINDOW_FOCUS_GAINED {
@@ -286,61 +721,106 @@ impl App {
             self.refresh_hdr_display();
         }
         // SAFETY: SDL cursor calls on the main thread.
-        match self.pointer.input(pointer_input(event)) {
-            Some(true) => unsafe { SDL_ShowCursor(); },
-            Some(false) => unsafe { SDL_HideCursor(); },
-            None => {}
+        let p_input = pointer_input(event);
+        if p_input != handheld::Input::Controller || pad_allowed {
+            match self.pointer.input(p_input) {
+                Some(true) => unsafe {
+                    SDL_ShowCursor();
+                },
+                Some(false) => unsafe {
+                    SDL_HideCursor();
+                },
+                None => {}
+            }
         }
         let scale = Scale::of(self.window);
         // SAFETY: union members read by event type.
         unsafe {
             match SDL_EventType(event.r#type) {
                 SDL_EVENT_QUIT => {
+                    self.pads.stop_rumble();
                     self.quit_requested = true;
                     self.running = false;
                 }
                 SDL_EVENT_WINDOW_CLOSE_REQUESTED => {
+                    self.pads.stop_rumble();
                     if self.can_hide_to_tray() {
                         self.hide_to_tray();
                     } else {
                         self.running = false;
                     }
                 }
+                SDL_EVENT_WINDOW_FOCUS_LOST => {
+                    self.pads.stop_rumble();
+                    self.stick_nav.clear();
+                    self.trigger_nav.clear();
+                    self.nav_repeat.clear();
+                    self.cancel_sc26_launcher_pointer_buttons();
+                }
                 SDL_EVENT_GAMEPAD_ADDED => {
                     if let Err(why) = self.pads.added(event.gdevice.which) {
-                        self.launcher.notify(tr("Controller not connected"), why.message());
+                        self.launcher
+                            .notify(tr("Controller not connected"), why.message());
                     }
                 }
                 SDL_EVENT_GAMEPAD_REMOVED => {
+                    self.pads.stop_rumble();
                     self.stick_nav.remove_pad(event.gdevice.which.0);
                     self.trigger_nav.remove_pad(event.gdevice.which.0);
                     self.nav_repeat.remove_pad(event.gdevice.which.0);
                     self.pads.removed(event.gdevice.which);
                 }
-                SDL_EVENT_GAMEPAD_BUTTON_DOWN | SDL_EVENT_GAMEPAD_BUTTON_UP | SDL_EVENT_GAMEPAD_AXIS_MOTION => {
-                    if self.ui_gamepad_enabled()
-                        && (self.launcher.screen != Screen::Controllers || !self.launcher.controller_test)
+                SDL_EVENT_GAMEPAD_BUTTON_DOWN
+                | SDL_EVENT_GAMEPAD_BUTTON_UP
+                | SDL_EVENT_GAMEPAD_AXIS_MOTION => {
+                    if !pad_allowed {
+                        self.stick_nav.clear();
+                        self.trigger_nav.clear();
+                        self.nav_repeat.clear();
+                    } else if self.launcher.screen != Screen::Controllers
+                        || !self.launcher.controller_test
                     {
                         self.navigate(event);
                     }
                 }
                 // A stream hotkey being recorded takes every key, F11 and F12 too; an arrow or Enter
                 // alone goes on to egui and moves in the dialog.
-                SDL_EVENT_KEY_DOWN if self.launcher.recording_hotkey() && !hotkey_sdl::moves_in_hotkey_dialog(event.key.scancode, event.key.r#mod) => {
-                    if let Some(command) = self.launcher.hotkey_input(hotkey_sdl::hotkey_input(event.key.scancode, event.key.r#mod, event.key.repeat)) {
+                SDL_EVENT_KEY_DOWN
+                    if self.launcher.recording_hotkey()
+                        && !hotkey_sdl::moves_in_hotkey_dialog(
+                            event.key.scancode,
+                            event.key.r#mod,
+                        ) =>
+                {
+                    if let Some(command) = self.launcher.hotkey_input(hotkey_sdl::hotkey_input(
+                        event.key.scancode,
+                        event.key.r#mod,
+                        event.key.repeat,
+                    )) {
                         self.command(command);
                     }
                 }
                 SDL_EVENT_AUDIO_DEVICE_ADDED | SDL_EVENT_AUDIO_DEVICE_REMOVED => {
                     stream::invalidate_audio_device_cache();
                 }
-                SDL_EVENT_KEY_DOWN if !event.key.repeat && shortcuts_runtime::key_action(Scope::Launcher, event.key.scancode, event.key.r#mod) == Some(Action::Screenshot) => {
+                SDL_EVENT_KEY_DOWN
+                    if launcher_hotkey_action(&event.key) == Some(Action::Screenshot) =>
+                {
                     self.screenshot_requested = true;
                 }
-                SDL_EVENT_KEY_DOWN if shortcuts_runtime::key_action(Scope::Launcher, event.key.scancode, event.key.r#mod) == Some(Action::Fullscreen) => {
+                SDL_EVENT_KEY_DOWN
+                    if launcher_hotkey_action(&event.key) == Some(Action::Fullscreen) =>
+                {
                     let fullscreen = SDL_GetWindowFlags(self.window) & SDL_WINDOW_FULLSCREEN != 0;
                     SDL_SetWindowFullscreenMode(self.window, std::ptr::null());
                     SDL_SetWindowFullscreen(self.window, !fullscreen);
+                }
+                SDL_EVENT_MOUSE_MOTION => {
+                    if !matches!(event.motion.which, SDL_TOUCH_MOUSEID | SDL_PEN_MOUSEID) {
+                        self.pads
+                            .sync_sc26_menu_cursor(event.motion.x, event.motion.y);
+                    }
+                    self.gui.handle(event, scale);
                 }
                 _ => {
                     self.gui.handle(event, scale);
@@ -350,10 +830,15 @@ impl App {
     }
 
     pub(crate) fn launcher_frame(&mut self) {
-        let mut state_changed = false;
+        // The last UI pass can queue a Work action after this loop's event wait.
+        let mut state_changed = !self.launcher.work_intents().is_empty();
         // Ending attempts that their workers let go of since the last frame (a stuck one stays):
         // the settings below must see what is still in use, not what ended moments ago.
+        let was_busy = self.attempts.is_busy();
         self.attempts.reap();
+        if was_busy && !self.attempts.is_busy() && self.streaming.is_none() {
+            self.ui_feedback.resume_after_stream();
+        }
         for ended in self.attempts.drain_teardowns() {
             self.push_teardown(ended);
         }
@@ -361,7 +846,8 @@ impl App {
         if self.pads.arbitration_due() {
             state_changed = true;
             for why in self.pads.arbitrate(None, false) {
-                self.launcher.notify(tr("Controller not connected"), why.message());
+                self.launcher
+                    .notify(tr("Controller not connected"), why.message());
             }
         }
         // Scan and drain physical SC26 HID pads only when controllers are enabled so Lizard Mode
@@ -374,8 +860,13 @@ impl App {
                 self.launcher.toast(notice);
             }
             let sc26_events = self.pads.take_sc26_events();
-            sc26_event = !sc26_events.is_empty();
+            let sc26_pointer = self.pads.take_sc26_pointer_events();
+            sc26_event = self.launcher_gamepad_allowed()
+                && (!sc26_events.is_empty() || !sc26_pointer.is_empty());
             self.handle_sc26_launcher_events(&sc26_events);
+            self.handle_sc26_launcher_pointer(&sc26_pointer);
+        } else {
+            self.cancel_sc26_launcher_pointer_buttons();
         }
         // What Nightjar left shared in usbipd-win when it stopped: asked about once at start.
         #[cfg(windows)]
@@ -383,12 +874,14 @@ impl App {
             use nightjar_desktop_media::usb_windows;
             if let Some(count) = usb_windows::take_start_notice() {
                 state_changed = true;
-                self.launcher.ask_after(Dialog::ConfirmUsbGiveBack { count });
+                self.launcher
+                    .ask_after(Dialog::ConfirmUsbGiveBack { count });
             }
             match usb_windows::take_given_back() {
                 Some(Ok(count)) if count > 0 => {
                     state_changed = true;
-                    self.launcher.toast(trf("USB devices given back to Windows: {}", &[&count]));
+                    self.launcher
+                        .toast(trf("USB devices given back to Windows: {}", &[&count]));
                 }
                 Some(Err(why)) => {
                     state_changed = true;
@@ -403,45 +896,75 @@ impl App {
         self.leave_hdr_after_stream();
         #[cfg(windows)]
         self.apply_graphics_card();
+        // Drain screenshot completions that arrived before wait so toasts render immediately.
+        state_changed |= self.drain_screenshot_results();
         // Wait for input or a worker; animate the spinner while something runs.
-        let busy = self.attempts.is_connecting() || self.waking.host().is_some() || self.network_launch.is_some() || self.network_test.is_some()
-            || self.probe.is_some()
-            || self.launcher.remote.running() || self.launcher.files.busy()
+        let busy = self.launch_pending()
+            || self.waking.host().is_some()
+            || self.network_test.is_some()
+            || self.launcher.remote.running()
+            || self.launcher.files.busy()
             || matches!(self.launcher.dialog, Dialog::Pairing { .. })
-            || self.identity.is_some() || self.autostream.is_some()
-            || self.launcher.pin.as_ref().is_some_and(pin_ui::PinLock::busy);
-        let frame = Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
+            || self.identity.is_some()
+            || self.autostream.is_some()
+            || self
+                .launcher
+                .pin
+                .as_ref()
+                .is_some_and(pin_ui::PinLock::busy)
+            || self.work.has_active_session();
         // SAFETY: a live window, read on the main thread.
-        let seen = animations_seen(unsafe { SDL_GetWindowFlags(self.window) });
-        let timeout = if busy || (seen && self.launcher.settings.controllers && self.pads.has_sc26()) {
-            16
-        } else {
-            250
-        };
-        // A held direction wakes the loop for its next step.
-        let timeout = self.nav_repeat.next(Instant::now()).map_or(timeout, |next| timeout.min(next.as_millis().min(250) as i32 + 1));
-        // So does egui while it animates or settles a layout, at most once per refresh: without
-        // this, a scroll, a hover fade or an opening list moved only when the next input came.
-        // Not while nobody can see it: minimized, hidden, covered or in the background, the loop
-        // keeps its own wake for workers and input.
-        let timeout = if self.is_renderer_lost() { 0 } else if seen { self.gui.repaint_in(frame).map_or(timeout, |wait| timeout.min(ceil_ms(wait))) } else { timeout };
+        let flags_before = unsafe { SDL_GetWindowFlags(self.window) };
+        let seen = animations_seen(flags_before);
+        let shown_before = window_shown(flags_before);
+        let repaint_in = seen
+            .then(|| {
+                let frame =
+                    Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
+                self.gui.repaint_in(frame)
+            })
+            .flatten();
+        let now = Instant::now();
+        let next_host_poll = (!self.attempts.is_connecting())
+            .then(|| {
+                self.hosts
+                    .next_poll_in(now, shown_before, self.waking.host())
+            })
+            .flatten();
+        // SC26 events and async screenshot encodes wake SDL directly via `self.waker`, so neither
+        // needs a 16 ms active-poll clamp when the launcher is otherwise idle.
+        let timeout = launcher_idle_timeout_ms(LauncherTimeoutInputs {
+            renderer_lost: self.is_renderer_lost(),
+            state_changed,
+            sc26_event,
+            busy,
+            seen,
+            nav_repeat_in: self.nav_repeat.next(now),
+            repaint_in,
+            next_host_poll,
+        });
         let wake_before = LAUNCHER_WAKE_EVENTS.with(Cell::get);
-        self.wait_launcher_events(timeout, seen);
+        if self.wait_launcher_events(timeout, seen) {
+            state_changed = true;
+        }
         let sdl_event = LAUNCHER_WAKE_EVENTS.with(Cell::get) != wake_before;
         if !self.running {
             return;
         }
+        // Drain screenshot completions finishing during wait BEFORE `should_run_launcher_ui` and
+        // `gui.run()` so completion toasts appear immediately on the very next drawn frame.
+        state_changed |= self.drain_screenshot_results();
         // Before a stream this frame may start, which holds the screen itself.
         self.screen_awake.apply(Instant::now());
         // Before anything this frame launches or draws: SDL lost its device (`recover_renderer`).
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if self.is_renderer_lost() {
             state_changed = true;
             self.recover_renderer();
         }
         state_changed |= self.repeat_navigation();
         let had_dialog = !matches!(self.launcher.dialog, Dialog::None);
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         if let Some(scanned) = ios_bridge::take_qr_scan_result() {
             self.links.put(scanned);
             state_changed = true;
@@ -452,32 +975,65 @@ impl App {
         }
         #[cfg(feature = "demo-library")]
         self.demo_steps();
-        let test_events: Vec<_> = self.network_test.as_ref().map(|test| test.events.try_iter().collect()).unwrap_or_default();
+        let test_events: Vec<_> = self
+            .network_test
+            .as_ref()
+            .map(|test| test.events.try_iter().collect())
+            .unwrap_or_default();
         if !test_events.is_empty() {
             state_changed = true;
         }
-        let calibrate = self.network_test.as_ref().is_some_and(|test| test.calibrate);
+        let calibrate = self
+            .network_test
+            .as_ref()
+            .is_some_and(|test| test.calibrate);
         for event in test_events {
             match event {
-                network_test::Event::Progress(stage) => self.launcher.dialog = Dialog::NetworkTest { stage, calibrate },
+                network_test::Event::Progress(stage) => {
+                    self.launcher.dialog = Dialog::NetworkTest { stage, calibrate }
+                }
                 network_test::Event::Done(result) => {
                     let host = self.network_test.take().unwrap().host;
                     match result {
                         // Its result replaces the running test's dialog, as Android's does.
-                        Ok(network_test::Outcome::Connection(result)) => self.launcher.ask(Dialog::ConnectionTest { host, result }),
+                        Ok(network_test::Outcome::Connection(result)) => {
+                            self.launcher.ask(Dialog::ConnectionTest { host, result })
+                        }
                         // A pace confirmed twice is a notice; one past some loss limits says why in a dialog.
-                        Ok(network_test::Outcome::Pace(calibration, _)) if calibration.qualified => {
-                            self.launcher.toast(trf("Saved {} Mbps frame pace", &[&calibration.pace_mbps]));
-                            if let Some(host) = self.hosts.get_mut(host) { host.record.pace = Some(calibration); self.save_hosts(); }
+                        Ok(network_test::Outcome::Pace(calibration, _))
+                            if calibration.qualified =>
+                        {
+                            self.launcher
+                                .toast(trf("Saved {} Mbps frame pace", &[&calibration.pace_mbps]));
+                            if let Some(host) = self.hosts.get_mut(host) {
+                                host.record.pace = Some(calibration);
+                                self.save_hosts();
+                            }
                         }
                         Ok(network_test::Outcome::Pace(calibration, measurement)) => {
-                            let text = trf("Saved {} Mbps frame pace ({}). Packet loss {}%, worst 100 ms loss {}%, missing frame tails {}%. The calibration applies while the network and endpoint link speeds match.",
-                                &[&calibration.pace_mbps, &if calibration.qualified { tr("confirmed twice") } else { tr("best measured result; some loss limits exceeded") },
-                                &format!("{:.2}", measurement.loss), &format!("{:.2}", measurement.worst_window_loss), &format!("{:.2}", measurement.tail_loss())]);
-                            if let Some(host) = self.hosts.get_mut(host) { host.record.pace = Some(calibration); self.save_hosts(); }
+                            let text = trf(
+                                "Saved {} Mbps frame pace ({}). Packet loss {}%, worst 100 ms loss {}%, missing frame tails {}%. The calibration applies while the network and endpoint link speeds match.",
+                                &[
+                                    &calibration.pace_mbps,
+                                    &if calibration.qualified {
+                                        tr("confirmed twice")
+                                    } else {
+                                        tr("best measured result; some loss limits exceeded")
+                                    },
+                                    &format!("{:.2}", measurement.loss),
+                                    &format!("{:.2}", measurement.worst_window_loss),
+                                    &format!("{:.2}", measurement.tail_loss()),
+                                ],
+                            );
+                            if let Some(host) = self.hosts.get_mut(host) {
+                                host.record.pace = Some(calibration);
+                                self.save_hosts();
+                            }
                             self.launcher.notify(tr("PyroWave calibration"), text);
                         }
-                        Err(error) => self.launcher.notify(tr("Network test failed"), error),
+                        Err(error) => self
+                            .launcher
+                            .toast(trf("Network test failed: {}", &[&error])),
                     }
                 }
             }
@@ -493,36 +1049,50 @@ impl App {
         // A start's decoder checks, run on a worker since the last frame.
         self.probe_step();
         if let Some(receiver) = &self.network_query
-            && let Ok(network) = receiver.try_recv() {
-                state_changed = true;
-                self.launcher.network = network;
-                self.network_query = None;
-                if let Some((host, app, resume, kind)) = self.network_launch.take() { self.launch_ready(host, app, resume, kind); }
+            && let Ok(network) = receiver.try_recv()
+        {
+            state_changed = true;
+            self.launcher.network = network;
+            self.network_query = None;
+            if let Some((host, app, resume, kind)) = self.network_launch.take() {
+                self.launch_ready(host, app, resume, kind);
             }
+        }
         if let Some((export, receiver)) = &self.shortcut_file
-            && let Ok(result) = receiver.try_recv() {
-                state_changed = true;
-                let export = *export;
-                self.shortcut_file = None;
-                match result {
-                    Ok(Some(path)) if export => {
-                        match std::fs::write(&path, self.launcher.shortcuts.encode()) {
-                            Ok(()) => self.launcher.toast(tr("Shortcuts exported")),
-                            Err(e) => self.launcher.message(tr("Could not export shortcuts"), e.to_string()),
-                        }
+            && let Ok(result) = receiver.try_recv()
+        {
+            state_changed = true;
+            let export = *export;
+            self.shortcut_file = None;
+            match result {
+                Ok(Some(path)) if export => {
+                    match std::fs::write(&path, self.launcher.shortcuts.encode()) {
+                        Ok(()) => self.launcher.toast(tr("Shortcuts exported")),
+                        Err(e) => self
+                            .launcher
+                            .message(tr("Could not export shortcuts"), e.to_string()),
                     }
-                    Ok(Some(path)) => match shortcuts::read(&path) {
-                        Ok(entries) => self.launcher.dialog = Dialog::ImportShortcuts(entries),
-                        Err(e) => self.launcher.message(tr("Could not import shortcuts"), e),
-                    },
-                    Ok(None) => {}
-                    Err(e) => self.launcher.message(tr("File dialog unavailable"), e),
                 }
+                Ok(Some(path)) => match shortcuts::read(&path) {
+                    Ok(entries) => self.launcher.dialog = Dialog::ImportShortcuts(entries),
+                    Err(e) => self.launcher.message(tr("Could not import shortcuts"), e),
+                },
+                Ok(None) => {}
+                Err(e) => self.launcher.message(tr("File dialog unavailable"), e),
             }
-        if let Some(result) = self.latency_csv_file.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
+        }
+        if let Some(result) = self
+            .latency_csv_file
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
             state_changed = true;
             self.latency_csv_file = None;
-            let kept = self.store.dir().join("statistics").join(stream::LATENCY_CSV);
+            let kept = self
+                .store
+                .dir()
+                .join("statistics")
+                .join(stream::LATENCY_CSV);
             match result.map(|chosen| chosen.map(|path| std::fs::copy(&kept, &path))) {
                 Ok(None) => {}
                 Ok(Some(Ok(_))) => self.launcher.toast(tr("Latency CSV saved.")),
@@ -533,12 +1103,53 @@ impl App {
                 Err(e) => self.launcher.message(tr("File dialog unavailable"), e),
             }
         }
-        if let Some(offers) = self.power_probe.as_ref().and_then(|receiver| receiver.try_recv().ok()) {
+        if let Some(result) = self
+            .color_lut_file
+            .as_ref()
+            .and_then(|(_, _, _, receiver)| receiver.try_recv().ok())
+            && let Some((kind, display_id, display_name, _)) = self.color_lut_file.take()
+        {
+            state_changed = true;
+            match result {
+                Ok(None) => {}
+                Ok(Some(path)) => match self.store.import_color_lut(
+                    &display_id,
+                    &display_name,
+                    kind,
+                    &path,
+                    &mut self.launcher.color_lut_store,
+                ) {
+                    Ok(slot) => {
+                        self.launcher.color_lut_error = None;
+                        self.sync_color_lut_status();
+                        self.launcher.toast(trf(
+                            "Imported 3D LUT {} ({}×{}×{}).",
+                            &[&slot.label, &slot.size, &slot.size, &slot.size],
+                        ));
+                    }
+                    Err(err) => {
+                        self.launcher.color_lut_error = Some(err);
+                    }
+                },
+                Err(err) => {
+                    self.launcher.color_lut_error = Some(err);
+                }
+            }
+        }
+        if let Some(offers) = self
+            .power_probe
+            .as_ref()
+            .and_then(|receiver| receiver.try_recv().ok())
+        {
             state_changed = true;
             self.launcher.power = offers;
             self.power_probe = None;
         }
-        if let Some((offer, result)) = self.power_request.as_ref().and_then(|(offer, receiver)| receiver.try_recv().ok().map(|r| (*offer, r))) {
+        if let Some((offer, result)) = self
+            .power_request
+            .as_ref()
+            .and_then(|(offer, receiver)| receiver.try_recv().ok().map(|r| (*offer, r)))
+        {
             state_changed = true;
             self.power_request = None;
             if let Err(why) = result {
@@ -546,40 +1157,46 @@ impl App {
                 self.launcher.notify(tr(offer.action.failed()), why);
             }
         }
-        if let Some(result) = self.folder_pick.as_ref().and_then(|(_, receiver)| receiver.try_recv().ok())
+        if let Some(result) = self
+            .folder_pick
+            .as_ref()
+            .and_then(|(_, receiver)| receiver.try_recv().ok())
             && let Some((pick, _)) = self.folder_pick.take()
-                && let Some((title, body)) = finish_folder_pick(&mut self.launcher.folders, pick, result) {
-                    state_changed = true;
-                    self.launcher.message(title, body);
-                }
+            && let Some((title, body)) =
+                finish_folder_pick(&mut self.launcher.folders, pick, result)
+        {
+            state_changed = true;
+            self.launcher.message(title, body);
+        }
         if let Some(receiver) = &self.identity
-            && let Ok(result) = receiver.try_recv() {
-                state_changed = true;
-                self.identity = None;
-                match result {
-                    Ok(identity) => {
-                        let saved = nightjar_core::hosts::IdentityFile {
-                            unique_id: identity.unique_id().to_owned(),
-                            certificate_pem: identity.certificate_pem().to_owned(),
-                            private_key_pem: identity.private_key_pem().to_owned(),
-                        };
-                        if let Err(e) = self.identity_store.save_identity(&saved) {
-                            eprintln!("nightjar: saving the pairing key failed: {e}");
-                            self.launcher.notify(
+            && let Ok(result) = receiver.try_recv()
+        {
+            state_changed = true;
+            self.identity = None;
+            match result {
+                Ok(identity) => {
+                    let saved = nightjar_core::hosts::IdentityFile {
+                        unique_id: identity.unique_id().to_owned(),
+                        certificate_pem: identity.certificate_pem().to_owned(),
+                        private_key_pem: identity.private_key_pem().to_owned(),
+                    };
+                    if let Err(e) = self.identity_store.save_identity(&saved) {
+                        eprintln!("nightjar: saving the pairing key failed: {e}");
+                        self.launcher.notify(
                                 crate::strings::tr("Could not save this choice"),
                                 crate::strings::trf(
                                     "The pairing key could not be saved, so the PCs paired with this device have to be paired again after a restart: {}",
                                     &[&e],
                                 ),
                             );
-                        }
-                        self.hosts.set_identity(Arc::new(identity));
-                        self.launcher.identity_ready = true;
-                        self.hosts.poll(true, None);
                     }
-                    Err(e) => self.launcher.notify(tr("No pairing key"), e),
+                    self.hosts.set_identity(Arc::new(identity));
+                    self.launcher.identity_ready = true;
+                    self.hosts.poll(true, None);
                 }
+                Err(e) => self.launcher.notify(tr("No pairing key"), e),
             }
+        }
         // While the window is minimized or hidden only the PC being woken and those just quit or
         // left are polled: the others are asked again, all at once, when it is back.
         if !self.attempts.is_connecting() {
@@ -636,10 +1253,14 @@ impl App {
                         *host = id;
                     }
                     // The first pairing on this install: Home says what Auto set up for this PC.
-                    if result.is_ok() && self.launcher.offer_setup_card(id, self.hosts.paired_with(id))
-                        && let Err(e) = self.store.save_settings(&self.launcher.settings) {
-                            eprintln!("nightjar: saving settings failed: {e}");
-                        }
+                    if result.is_ok()
+                        && self
+                            .launcher
+                            .offer_setup_card(id, self.hosts.paired_with(id))
+                        && let Err(e) = self.store.save_settings(&self.launcher.settings)
+                    {
+                        eprintln!("nightjar: saving settings failed: {e}");
+                    }
                     if self.launcher.pairing_finished(id, result.map(|_| ())) {
                         self.save_hosts();
                         self.hosts.load_apps(id);
@@ -647,12 +1268,24 @@ impl App {
                     }
                 }
                 HostEvent::Quit { id, result } => match result {
-                    Err(e) if self.quitting_on_leave.as_ref().is_some_and(|(host, _)| *host == id) => {
+                    Err(e)
+                        if self
+                            .quitting_on_leave
+                            .as_ref()
+                            .is_some_and(|(host, _)| *host == id) =>
+                    {
                         let (_, name) = self.quitting_on_leave.take().expect("checked above");
-                        self.launcher.notify(tr("Could not quit the game"), crate::hosts::quit_failure(&e, &name));
+                        // The game is still running on the PC, which its card shows; a toast, not a modal.
+                        self.launcher.toast(crate::hosts::quit_failure(&e, &name));
                     }
                     Ok(()) => {
-                        if self.quitting_on_leave.as_ref().is_some_and(|(host, _)| *host == id) { self.quitting_on_leave = None; }
+                        if self
+                            .quitting_on_leave
+                            .as_ref()
+                            .is_some_and(|(host, _)| *host == id)
+                        {
+                            self.quitting_on_leave = None;
+                        }
                         if self.pending_launch.is_some_and(|(host, _)| host == id) {
                             let (_, app) = self.pending_launch.take().expect("checked above");
                             self.launch(id, app, false, LaunchKind::Stream, LaunchFrom::Replace);
@@ -662,45 +1295,117 @@ impl App {
                         if self.pending_launch.is_some_and(|(host, _)| host == id) {
                             self.pending_launch = None;
                         }
-                        let name = self.hosts.get(id).map_or_else(|| tr("the running app").to_owned(), |h| crate::ui::running_name(&h.ui_view()));
-                        self.launcher.notify(tr("Could not quit the game"), crate::hosts::quit_failure(&e, &name));
+                        let name = self.hosts.get(id).map_or_else(
+                            || tr("the running app").to_owned(),
+                            |h| crate::ui::running_name(&h.ui_view()),
+                        );
+                        self.launcher.toast(crate::hosts::quit_failure(&e, &name));
                     }
                 },
                 // A packet that could not be sent at all (no network, no route) ends the wait.
                 // Only the running wake ends: a send of a cancelled one may fail after a new one began.
-                HostEvent::Wake { id, run, result: Err(e) } => {
+                HostEvent::Wake {
+                    id,
+                    run,
+                    result: Err(e),
+                } => {
                     if self.waking.failed(id, run) {
                         self.away_wake.clear();
-                        self.launcher.notify(tr("Could not wake the PC"), e);
+                        self.launcher.toast(trf("Could not wake the PC: {}", &[&e]));
                     }
                 }
                 HostEvent::WakeProgress { id, run, status } => {
-                    if self.away_wake.active && self.waking.current().is_some_and(|w| w.host == id && w.run == run) {
+                    if self.away_wake.active
+                        && self
+                            .waking
+                            .current()
+                            .is_some_and(|w| w.host == id && w.run == run)
+                    {
                         self.away_wake.status = status;
                     }
                 }
-                HostEvent::WakeRelayDone { id, run, name, outcome, relays } => {
+                HostEvent::WakeRelayDone {
+                    id,
+                    run,
+                    name,
+                    outcome,
+                    relays,
+                } => {
                     let mut ctx = super::WakeContext {
                         hosts: &mut self.hosts,
                         waking: &mut self.waking,
                         away: &mut self.away_wake,
                         launcher: &mut self.launcher,
                     };
-                    super::on_wake_relay_done_at(&mut ctx, id, run, &name, outcome, &relays, Instant::now());
+                    super::on_wake_relay_done_at(
+                        &mut ctx,
+                        id,
+                        run,
+                        &name,
+                        outcome,
+                        &relays,
+                        Instant::now(),
+                    );
                 }
-                HostEvent::Sleep { id, ask, name, confirmed, result } => self.launcher.sleep_answered(id, ask, &name, confirmed, result.map(|s| s.into_ui(&mut self.pending_power_handed, ask))),
-                HostEvent::PcPower { id, ask, name, action, confirmed, result } => self.launcher.pc_power_answered(id, ask, &name, action, confirmed, result.map(|s| s.into_ui(&mut self.pending_power_handed, ask))),
-                HostEvent::HostUpdate { id, name, result } => self.launcher.update_answered(id, &name, result.map(hosts::UpdateStep::into_ui)),
-                HostEvent::PairingAnswer { id, request, name, denied, result } => self.launcher.pairing_answered(id, &request, &name, denied, result),
+                HostEvent::Sleep {
+                    id,
+                    ask,
+                    name,
+                    confirmed,
+                    result,
+                } => self.launcher.sleep_answered(
+                    id,
+                    ask,
+                    &name,
+                    confirmed,
+                    result.map(|s| s.into_ui(&mut self.pending_power_handed, ask)),
+                ),
+                HostEvent::PcPower {
+                    id,
+                    ask,
+                    name,
+                    action,
+                    confirmed,
+                    result,
+                } => self.launcher.pc_power_answered(
+                    id,
+                    ask,
+                    &name,
+                    action,
+                    confirmed,
+                    result.map(|s| s.into_ui(&mut self.pending_power_handed, ask)),
+                ),
+                HostEvent::HostUpdate { id, name, result } => {
+                    self.launcher
+                        .update_answered(id, &name, result.map(hosts::UpdateStep::into_ui))
+                }
+                HostEvent::PairingAnswer {
+                    id,
+                    request,
+                    name,
+                    denied,
+                    result,
+                } => self
+                    .launcher
+                    .pairing_answered(id, &request, &name, denied, result),
                 HostEvent::Unpaired { id, result } => {
                     if crate::hosts::now_unpaired(&result) {
+                        self.work.teardown_host_session(
+                            id,
+                            Some(nightjar_policy::workstation::LossReason::Revoked),
+                        );
+                        self.work.sync_launcher_attachment(&mut self.launcher);
                         self.forget_library(id);
                     }
                     if let Err(e) = result {
                         self.launcher.notify(tr("Could not unpair"), e);
                     }
                 }
-                HostEvent::Session { action, result: Err(e), .. } => {
+                HostEvent::Session {
+                    action,
+                    result: Err(e),
+                    ..
+                } => {
                     let title = match action {
                         ActionId::CloseGame => tr("Could not quit the game"),
                         ActionId::End => tr("Could not end the session"),
@@ -714,32 +1419,108 @@ impl App {
                     self.forget_pin_grant();
                     self.launcher.notify(tr("Could not continue here"), e);
                 }
-                HostEvent::ContinueHere { id, app, result: Ok(()) } => self.launch(id, app, true, LaunchKind::Stream, LaunchFrom::Launcher),
-                HostEvent::SelectRead { id, app, resume, too, read } => self.handle_select_read(id, app, resume, too, read),
-                HostEvent::StreamMoved { id, app, device: Some(device) } if self.streaming.is_none() && !self.attempts.is_connecting() => {
+                HostEvent::ContinueHere {
+                    id,
+                    app,
+                    result: Ok(()),
+                } => self.launch(id, app, true, LaunchKind::Stream, LaunchFrom::Launcher),
+                HostEvent::SelectRead {
+                    token,
+                    id,
+                    app,
+                    resume,
+                    too,
+                    read,
+                } if self.select_read.answered(token, id, app) => {
+                    self.handle_select_read(id, app, resume, too, read);
+                }
+                HostEvent::StreamMoved {
+                    id,
+                    app,
+                    device: Some(device),
+                } if self.streaming.is_none() && !self.launch_pending() => {
                     eprintln!("nightjar: the stream moved to {device}");
                     self.show_moved(id, app, device);
                 }
-                HostEvent::MoveWatched { id, app, token, read } => self.handle_move_watched(id, app, token, read),
+                HostEvent::MoveWatched {
+                    id,
+                    app,
+                    token,
+                    read,
+                } => self.handle_move_watched(id, app, token, read),
                 HostEvent::HubSync { id, engine, .. } => {
                     if let Some(conflict) = engine.conflict
                         && matches!(self.launcher.dialog, Dialog::None)
                     {
-                        self.launcher.dialog = Dialog::HubConflict { host: id, conflict: Box::new(conflict) };
+                        self.launcher.dialog = Dialog::HubConflict {
+                            host: id,
+                            conflict: Box::new(conflict),
+                        };
                     }
                 }
-                HostEvent::Action { result: Err(e), .. } => self.launcher.notify(tr("The PC action failed"), e),
+                HostEvent::Action { result: Err(e), .. } => {
+                    self.launcher.notify(tr("The PC action failed"), e)
+                }
+                HostEvent::Workstation { id, reply, .. } => {
+                    self.work
+                        .handle_event(id, reply, &mut self.launcher, &mut self.hosts);
+                    state_changed = true;
+                }
                 _ => {}
             }
+        }
+        self.work.set_stream_audio_suppressed(
+            ui_feedback::launcher_audio_suppressed(
+                self.streaming.is_some(),
+                self.attempts.is_busy(),
+            ),
+        );
+        let work_state_changed = self.work.poll_runtime_with_launcher(&mut self.launcher);
+        if work_state_changed {
+            state_changed = true;
+        }
+        if self.work.has_active_session() {
+            self.work.sync_local_agent_hud(
+                self.mcp_bridge
+                    .as_ref()
+                    .map(mcp_bridge::McpBridge::hud_snapshot),
+            );
+            if self.work.poll_remote_agent(&mut self.launcher, &self.hosts) {
+                self.window_changed = true;
+                self.gui.ctx.request_repaint();
+            }
+        }
+        if drain_work_intents(&mut self.work, &mut self.launcher, &mut self.hosts, || {
+            stream_display_of(self.window)
+        }) {
+            self.window_changed = true;
+            self.gui.ctx.request_repaint();
+        }
+        // Work surfaces are independent SDL windows: render them even when the
+        // launcher window is minimized or hidden, while their media is pumped.
+        if self.work.has_active_session() {
+            if self.work.needs_surface_render() {
+                self.work.render_surfaces();
+            }
+            self.drain_work_agent_action();
+        } else if work_state_changed
+            && self
+                .work
+                .sync_post_teardown_ui(&mut self.launcher, &mut self.hosts)
+        {
+            self.window_changed = true;
+            self.gui.ctx.request_repaint();
+            state_changed = true;
         }
         // A launch without a network query in flight is waiting for its app list (see
         // `launch_ready`); it goes on once the list is no longer loading.
         if self.network_query.is_none()
             && let Some((host, app, resume, kind)) = self.network_launch
-                && !matches!(self.hosts.get(host).map(|h| &h.apps), Some(Apps::Loading)) {
-                    self.network_launch = None;
-                    self.launch_ready(host, app, resume, kind);
-                }
+            && !matches!(self.hosts.get(host).map(|h| &h.apps), Some(Apps::Loading))
+        {
+            self.network_launch = None;
+            self.launch_ready(host, app, resume, kind);
+        }
         self.wake_step();
         let had_replace = self.pending_replace.is_some();
         self.replace_step();
@@ -755,7 +1536,11 @@ impl App {
         }
         // A cancelled start's worker may still be inside a call that cannot be stopped; it ends on
         // its own, and a stream it makes late is stopped there.
+        let was_busy = self.attempts.is_busy();
         self.attempts.reap();
+        if was_busy && !self.attempts.is_busy() && self.streaming.is_none() {
+            self.ui_feedback.resume_after_stream();
+        }
         for ended in self.attempts.drain_teardowns() {
             self.push_teardown(ended);
         }
@@ -770,13 +1555,23 @@ impl App {
                     for ended in connecting.take_teardowns() {
                         self.push_teardown(ended);
                     }
-                    if decodes_on_device(connecting.plan()) && !connecting.plan().device.holds(self.renderer_device()) {
+                    if decodes_on_device(connecting.plan())
+                        && !connecting.plan().device.holds(self.renderer_device())
+                    {
                         // SDL made its Direct3D 11 device again while connecting (a driver reset):
                         // the decoder's pictures are on the old device, which nothing draws.
-                        let why = connecting.plan().device.removed_reason().map_or(String::new(), |why| format!(" (the old one was removed: {why})"));
-                        eprintln!("nightjar: the renderer's Direct3D 11 device changed while connecting{why}; the stream ends");
+                        let why = connecting
+                            .plan()
+                            .device
+                            .removed_reason()
+                            .map_or(String::new(), |why| {
+                                format!(" (the old one was removed: {why})")
+                            });
+                        eprintln!(
+                            "nightjar: the renderer's Direct3D 11 device changed while connecting{why}; the stream ends"
+                        );
                         self.push_teardown(stream::reap_session(session));
-                        self.launcher.notify(tr("The stream could not start"), tr("The graphics driver was reset, which ended the stream. Connect again."));
+                        self.attempt_failed(&connecting, tr("The graphics driver was reset, which ended the stream. Connect again.").to_owned());
                     } else {
                         self.begin_stream(connecting, session, facts);
                         return;
@@ -791,14 +1586,10 @@ impl App {
                         self.push_teardown(ended);
                     }
                     let gone = self.attempts.take();
+                    self.ui_feedback.resume_after_stream();
                     match failed {
                         ConnectFailed::Message(e) => match gone {
-                            Some(c) => {
-                                let plan = c.plan();
-                                let launch = (plan.host_id, plan.app.id, plan.resume, LaunchKind::of_plan(plan.join, plan.small_stream_input_only, plan.mic_only));
-                                let mode = stream::stream_mode(&c.settings, plan.display);
-                                self.start_failed(launch, Some(c.app_name.clone()), Some(mode), e);
-                            }
+                            Some(c) => self.attempt_failed(&c, e),
                             None => self.launcher.message(tr("The stream could not start"), e),
                         },
                         ConnectFailed::ConfirmReplace(plan) => {
@@ -806,8 +1597,12 @@ impl App {
                                 self.ask_replace(plan);
                             }
                         }
-                        ConnectFailed::Moved { host, app, device } => self.show_moved(host, app, device),
-                        ConnectFailed::PackedRefused(plan) => self.restart_without_full_chroma(&plan),
+                        ConnectFailed::Moved { host, app, device } => {
+                            self.show_moved(host, app, device)
+                        }
+                        ConnectFailed::PackedRefused(plan) => {
+                            self.restart_without_full_chroma(&plan)
+                        }
                     }
                 }
             }
@@ -817,13 +1612,13 @@ impl App {
             // The worker stopped answering (a decoder made or a device created while the driver
             // resets): the screen ends the attempt and says so instead of waiting for ever.
             let connecting = self.attempts.take().expect("an overdue start");
-            eprintln!("nightjar: the start did not answer within {} s; the attempt ends", stream::CONNECT_TIMEOUT.as_secs());
-            let plan = connecting.plan();
-            let launch = (plan.host_id, plan.app.id, plan.resume, LaunchKind::of_plan(plan.join, plan.small_stream_input_only, plan.mic_only));
-            let mode = stream::stream_mode(&connecting.settings, plan.display);
-            let name = connecting.app_name.clone();
+            eprintln!(
+                "nightjar: the start did not answer within {} s; the attempt ends",
+                stream::CONNECT_TIMEOUT.as_secs()
+            );
+            self.attempt_failed(&connecting, stream::connect_timeout_text());
             self.attempts.end(connecting);
-            self.start_failed(launch, Some(name), Some(mode), stream::connect_timeout_text());
+            self.ui_feedback.resume_after_stream();
         }
         state_changed |= answered;
 
@@ -871,8 +1666,12 @@ impl App {
             }
             return;
         }
-        let repaint_due = animations_seen_now
-            && self.gui.repaint_in(frame).is_some_and(|wait| wait.is_zero());
+        let repaint_due = animations_seen_now && {
+            let frame = Duration::from_secs_f32(1.0 / display_of(self.window).refresh_hz.max(30.0));
+            self.gui
+                .repaint_in(frame)
+                .is_some_and(|wait| repaint_is_due(wait, frame, ios_bridge::known_foldable()))
+        };
         if !should_run_launcher_ui(LauncherUiGate {
             shown: shown_now,
             animations_seen: animations_seen_now,
@@ -889,6 +1688,8 @@ impl App {
             return;
         }
         LAUNCHER_DRAWN_ONCE.with(|drawn| drawn.set(true));
+        #[cfg(target_os = "ios")]
+        LAUNCHER_DREW.with(|drew| drew.set(Some(Instant::now())));
 
         let launch_notice = match (&self.steamos_vrr_overlay_note, &self.dock_vrr_note) {
             (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
@@ -896,40 +1697,76 @@ impl App {
             (None, Some(b)) => Some(b.clone()),
             (None, None) => None,
         };
-        let connecting = self.attempts.current().map(|c| ConnectingView {
-            app: c.app_name.clone(),
-            host: c.host_name.clone(),
-            stage: c.stage.clone(),
-            host_id: c.host_id,
-            app_id: c.plan().app.id,
-            notice: launch_notice.clone(),
-        }).or_else(|| self.probe.as_ref().map(|probe| {
-            let (host, app, ..) = probe.launch();
-            let pc = self.hosts.get(host);
-            ConnectingView {
-                app: pc.and_then(|h| app_name_of(h, app)).unwrap_or_else(|| probe.app_name().to_owned()),
-                host: pc.map_or(String::new(), |h| h.display_name().to_owned()),
-                stage: probe.stage().into(),
-                host_id: host,
-                app_id: app,
+        self.launcher.reconnecting = self
+            .attempts
+            .current()
+            .is_some_and(|c| c.plan().recovery.is_some());
+        let connecting = self
+            .attempts
+            .current()
+            .map(|c| ConnectingView {
+                app: c.app_name.clone(),
+                host: c.host_name.clone(),
+                stage: c.stage.clone(),
+                host_id: c.host_id,
+                app_id: c.plan().app.id,
                 notice: launch_notice.clone(),
-            }
-        })).or_else(|| self.network_launch.map(|(host, app, ..)| {
-            let pc = self.hosts.get(host);
-            ConnectingView {
-                app: pc.and_then(|h| app_name_of(h, app)).unwrap_or_else(|| tr("Starting stream").into()),
-                host: pc.map_or(String::new(), |h| h.display_name().to_owned()),
-                // What the player waits for; the network read behind it is the log's business.
-                stage: strings::en("Connecting").into(),
-                host_id: host,
-                app_id: app,
-                notice: launch_notice,
-            }
-        }));
-        let waking = self.waking.host().and_then(|id| self.hosts.get(id)).map(|h| ui::WakingView {
-            host: h.display_name().to_owned(),
-            status: if self.away_wake.active { self.away_wake.status.clone() } else { String::new() },
-        });
+            })
+            .or_else(|| {
+                self.probe.as_ref().map(|probe| {
+                    let (host, app, ..) = probe.launch();
+                    let pc = self.hosts.get(host);
+                    ConnectingView {
+                        app: pc
+                            .and_then(|h| app_name_of(h, app))
+                            .unwrap_or_else(|| probe.app_name().to_owned()),
+                        host: pc.map_or(String::new(), |h| h.display_name().to_owned()),
+                        stage: probe.stage().into(),
+                        host_id: host,
+                        app_id: app,
+                        notice: launch_notice.clone(),
+                    }
+                })
+            })
+            .or_else(|| {
+                self.select_read
+                    .target()
+                    .or_else(|| self.network_launch.map(|(host, app, ..)| (host, app)))
+                    .map(|(host, app)| {
+                        let pc = self.hosts.get(host);
+                        ConnectingView {
+                            app: pc
+                                .and_then(|h| app_name_of(h, app))
+                                .unwrap_or_else(|| tr("Starting stream").into()),
+                            host: pc.map_or(String::new(), |h| h.display_name().to_owned()),
+                            stage: if self.select_read.target().is_some() {
+                                strings::en("Checking your paired PC…")
+                            } else if self.network_query.is_none()
+                                && pc.is_some_and(|h| matches!(h.apps, Apps::Loading))
+                            {
+                                strings::en("Loading the games…")
+                            } else {
+                                strings::en("Connecting")
+                            }
+                            .into(),
+                            host_id: host,
+                            app_id: app,
+                            notice: launch_notice,
+                        }
+                    })
+            });
+        let waking = self
+            .waking
+            .host()
+            .and_then(|id| self.hosts.get(id))
+            .map(|h| ui::WakingView {
+                host: h.display_name().to_owned(),
+                status: if self.away_wake.active {
+                    self.away_wake.status.clone()
+                } else {
+                    String::new()
+                },
+            });
         #[cfg(feature = "demo-library")]
         let demo_scrolling = self.demo_scrolling();
         if self.launcher.screen == Screen::Settings {
@@ -952,10 +1789,43 @@ impl App {
             self.launcher.hdr_calibration_notice =
                 ui::calibration_notice(hdr_active, kms::active());
         }
+        // Resolve the current window display BEFORE drawing modals or emitting LUT commands so
+        // mutations never race across monitor moves, and clear unknown displays immediately.
+        match screen_of(self.window) {
+            Some(screen) => {
+                if self.launcher.current_display_id != screen.id
+                    || self.launcher.current_display_name != screen.name
+                {
+                    self.launcher.current_display_id = screen.id.clone();
+                    self.launcher.current_display_name = screen.name.clone();
+                    self.launcher.profiles.screen = Some(screen);
+                    #[cfg(target_os = "linux")]
+                    crate::startup::refresh_linux_vrr_support(self.window, &mut self.launcher);
+                    self.sync_color_lut_status();
+                }
+            }
+            None => {
+                if !self.launcher.current_display_id.is_empty()
+                    || !self.launcher.current_display_name.is_empty()
+                {
+                    self.launcher.current_display_id.clear();
+                    self.launcher.current_display_name.clear();
+                    self.launcher.profiles.screen = None;
+                    self.sync_color_lut_status();
+                }
+            }
+        }
+        if matches!(self.launcher.dialog, Dialog::ColorLut) {
+            self.sync_color_lut_status();
+        }
         let mut commands = Vec::new();
         let launcher = &mut self.launcher;
         let hosts_view = self.hosts.ui_view();
         let pads_view = self.pads.view();
+        let rumble_map = self.pads.rumble_support_map();
+        if launcher.pad_rumble_support != rumble_map {
+            launcher.pad_rumble_support = rumble_map;
+        }
         let updates = &mut self.updates;
         self.gui.set_readable(true);
         self.gui.set_over_video(false);
@@ -968,10 +1838,15 @@ impl App {
             self.gui.set_over_video(true);
         }
         let ui_renderer = kms_cal_renderer.unwrap_or(self.renderer);
-        ui::safe_area::set_mobile_context(
-            &self.gui.ctx,
-            startup::mobile_context(self.window, self.gui.ctx.zoom_factor()),
+        let mut mobile = startup::mobile_context(
+            self.window,
+            self.gui.ctx.zoom_factor(),
+            launcher.settings.duo_rail_right,
         );
+        if let Some(duo) = mobile.duo.as_mut() {
+            duo.finger = launcher.input_source == crate::input_source::InputSource::None;
+        }
+        ui::safe_area::set_mobile_context(&self.gui.ctx, mobile);
         ui::feedback_hook::set_sounds_enabled(&self.gui.ctx, launcher.settings.ui_sounds);
         let output = self.gui.run(self.window, ui_renderer, |ui| {
             #[cfg(feature = "demo-library")]
@@ -989,11 +1864,24 @@ impl App {
                 },
             );
         });
-        let stream_active = self.streaming.is_some();
-        let sounds_enabled = self.launcher.settings.ui_sounds;
+        let stream_active =
+            ui_feedback::launcher_audio_suppressed(self.streaming.is_some(), self.attempts.is_busy());
+        let launching_stream = commands.iter().any(|cmd| {
+            matches!(
+                cmd,
+                Command::Launch { .. }
+                    | Command::LaunchUnasked { .. }
+                    | Command::LaunchInputOnly { .. }
+                    | Command::ConfirmReplace
+            )
+        });
+        let sounds_enabled = self.launcher.settings.ui_sounds && !launching_stream;
         let feedback_batch = ui::feedback_hook::drain(&self.gui.ctx);
         let pad_rumble_ok = !self.launcher.settings.disable_rumble
-            && matches!(self.launcher.input_source, crate::input_source::InputSource::Pad(_));
+            && matches!(
+                self.launcher.input_source,
+                crate::input_source::InputSource::Pad(_)
+            );
         self.ui_feedback.play_batch(
             &feedback_batch,
             stream_active,
@@ -1003,13 +1891,6 @@ impl App {
         if self.launcher.screen == Screen::Settings && !self.hdr_probed_for_settings {
             self.refresh_hdr_display();
             self.hdr_probed_for_settings = true;
-        }
-        if let Some(screen) = screen_of(self.window)
-            && self.launcher.current_display_id != screen.id
-        {
-            self.launcher.current_display_id = screen.id.clone();
-            self.launcher.current_display_name = screen.name.clone();
-            self.launcher.profiles.screen = Some(screen);
         }
         let calibrating_after = self.launcher.screen == Screen::HdrCalibration;
         // Before the frame's commands, so a cover it asks for is sized for this window.
@@ -1030,16 +1911,22 @@ impl App {
             // On a PQ renderer the launcher draws its white at the compositor's SDR white,
             // except during HDR calibration where exact 1:1 absolute PQ nits must be preserved.
             #[cfg(target_os = "linux")]
-            let rescaled = sdl::launcher_white(renderer, self.streaming.is_none() && !was_calibrating);
+            let rescaled =
+                sdl::launcher_white(renderer, self.streaming.is_none() && !was_calibrating);
             #[cfg(not(target_os = "linux"))]
             let rescaled = false;
             // The latency benchmark's frames each reach the screen, paced by V-Sync, as Android's
             // Choreographer frames are.
-            let must_draw = std::mem::take(&mut self.window_changed) || self.screenshot_requested || rescaled || self.latency_bench.timing() || was_calibrating;
+            let must_draw = std::mem::take(&mut self.window_changed)
+                || self.screenshot_requested
+                || rescaled
+                || self.latency_bench.timing()
+                || was_calibrating;
             // A screenshot or capture reads the frame back, and so does live glass's timed chain: the
             // frame stays in the GPU renderer's back buffer.
             #[cfg(feature = "demo-library")]
-            let read_back = self.screenshot_requested || self.demo_capture_pending() || self.gui.glass_timing();
+            let read_back =
+                self.screenshot_requested || self.demo_capture_pending() || self.gui.glass_timing();
             #[cfg(not(feature = "demo-library"))]
             let read_back = self.screenshot_requested || self.gui.glass_timing();
             sdl::read_back_frames(renderer, read_back);
@@ -1060,15 +1947,18 @@ impl App {
             if drew && !self.is_renderer_lost() {
                 #[cfg(feature = "demo-library")]
                 self.demo_drew();
-                self.take_screenshot("launcher");
+                self.capture_pending_screenshot("launcher");
                 // SAFETY: a live renderer.
                 present_failed = !unsafe { SDL_RenderPresent(self.renderer) };
                 if !present_failed {
                     self.latency_bench.presented(session_now_ns());
                     self.launcher.latency_bench = self.latency_bench.state();
                 }
-                static FIRST_FRAME_SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                if let Some(line) = first_frame_line(&FIRST_FRAME_SAID, LAUNCH.get().map(|at| at.elapsed())) {
+                static FIRST_FRAME_SAID: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if let Some(line) =
+                    first_frame_line(&FIRST_FRAME_SAID, LAUNCH.get().map(|at| at.elapsed()))
+                {
                     eprintln!("{line}");
                 }
             }
@@ -1091,11 +1981,103 @@ impl App {
             self.launcher.hdr_calibration_notice =
                 ui::calibration_notice(hdr_active, kms::active());
         }
-        if swapchain_switched || was_calibrating != calibrating_after || was_calibrating != now_calibrating {
+        if swapchain_switched
+            || was_calibrating != calibrating_after
+            || was_calibrating != now_calibrating
+        {
             self.window_changed = true;
             self.gui.ctx.request_repaint();
         }
     }
+
+    /// Refreshes the active display's missing-asset flags and renderer support note for the
+    /// Color LUT modal.
+    pub(crate) fn sync_color_lut_status(&mut self) {
+        let entry = self
+            .launcher
+            .color_lut_store
+            .resolve_display(&self.launcher.current_display_id)
+            .map(|(e, _, _)| e);
+        let sdr_missing = entry
+            .and_then(|e| e.sdr.as_ref())
+            .is_some_and(|slot| !self.store.color_lut_asset_exists(&slot.file_id));
+        let hdr_missing = entry
+            .and_then(|e| e.hdr.as_ref())
+            .is_some_and(|slot| !self.store.color_lut_asset_exists(&slot.file_id));
+        self.launcher.color_lut_missing_assets = (sdr_missing, hdr_missing);
+
+        #[cfg(target_os = "linux")]
+        {
+            let renderer_name = sdl::renderer_name(self.renderer);
+            self.launcher.color_lut_renderer_note = if self.launcher.settings.renderer
+                == config::Renderer::OpenGl
+            {
+                Some(
+                    tr("3D LUT color calibration requires the GPU renderer. Set Renderer to Automatic or GPU (Vulkan).")
+                        .to_owned(),
+                )
+            } else if kms::active() && !stream::lut::can_apply_lut_on_renderer(&renderer_name) {
+                Some(
+                    tr("3D LUT color calibration requires the GPU renderer and is unavailable on KMS video planes.")
+                        .to_owned(),
+                )
+            } else {
+                None
+            };
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        {
+            self.launcher.color_lut_renderer_note = if self.launcher.settings.upscaling
+                == config::Upscaling::MetalFx
+            {
+                Some(
+                        tr("3D LUT color calibration requires the GPU renderer and is inactive while MetalFX upscaling is selected.")
+                            .to_owned(),
+                    )
+            } else {
+                None
+            };
+        }
+        #[cfg(windows)]
+        {
+            let renderer_name = sdl::renderer_name(self.renderer);
+            self.launcher.color_lut_renderer_note =
+                if stream::lut::can_apply_lut_on_renderer(&renderer_name) {
+                    None
+                } else {
+                    Some(
+                        tr("3D LUT color calibration requires the GPU or Direct3D 11 renderer.")
+                            .to_owned(),
+                    )
+                };
+        }
+    }
+}
+
+/// Routes drained SC26 trackpad pointer events locally against the launcher's `gui`, reusing
+/// the same off-screen non-clicking cancellation and held-button tracking as in-stream overlays
+/// (`nightjar#418`).
+pub(crate) fn route_sc26_launcher_pointer(
+    events: &[nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent],
+    route_local: bool,
+    scale: Scale,
+    gui: &mut Gui,
+    apply_event: impl FnMut(
+        nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent,
+        (f32, f32),
+    ) -> Option<
+        nightjar_desktop_media::steam_controller_2026::Sc26MenuMouseAction,
+    >,
+) -> Sc26StreamPointerOutcome {
+    route_sc26_pointer_with(
+        events,
+        route_local,
+        scale,
+        gui,
+        apply_event,
+        synth_sc26_mouse_motion,
+        synth_sc26_mouse_button,
+    )
 }
 
 /// The key egui gets for a controller button's launcher action (`shortcuts::PAD`).
@@ -1118,9 +2100,14 @@ pub(crate) fn start_folder_pick(
     choose: impl FnOnce() -> sdl::FileChoice,
 ) {
     // Only the browser's own page asks.
-    let Some(at) = folders.state_for(host).map(|open| open.place.clone()) else { return };
+    let Some(at) = folders.state_for(host).map(|open| open.place.clone()) else {
+        return;
+    };
     if slot.is_some() {
-        folders.transfer_refused(host, tr("A file dialog is already open. Finish it first.").to_owned());
+        folders.transfer_refused(
+            host,
+            tr("A file dialog is already open. Finish it first.").to_owned(),
+        );
         return;
     }
     *slot = Some((pick(at), choose()));
@@ -1139,7 +2126,12 @@ pub(crate) fn finish_folder_pick(
         Ok(Some(chosen)) => chosen,
     };
     let taken = match pick {
-        FolderPick::Download { host, at, name, size } => folders.download(host, &at, &name, size, chosen),
+        FolderPick::Download {
+            host,
+            at,
+            name,
+            size,
+        } => folders.download(host, &at, &name, size, chosen),
         FolderPick::Upload { host, at } => folders.upload(host, &at, chosen),
     };
     (!taken).then(|| {
@@ -1152,7 +2144,24 @@ pub(crate) fn finish_folder_pick(
 
 #[cfg(test)]
 mod idle_gate_tests {
-    use super::{LauncherUiGate, should_run_launcher_ui};
+    use super::{LauncherUiGate, repaint_is_due, should_run_launcher_ui};
+    use std::time::Duration;
+
+    #[test]
+    fn a_duo_draws_a_coasting_page_at_every_refresh() {
+        let frame = Duration::from_micros(8_333);
+        let early = Duration::from_micros(400);
+        assert!(repaint_is_due(early, frame, true));
+        assert!(repaint_is_due(Duration::ZERO, frame, true));
+        assert!(
+            !repaint_is_due(Duration::from_millis(50), frame, true),
+            "a later pass still waits"
+        );
+        assert!(
+            !repaint_is_due(early, frame, false),
+            "other devices keep their pace"
+        );
+    }
 
     const IDLE_FOCUSED: LauncherUiGate = LauncherUiGate {
         shown: true,
@@ -1195,34 +2204,424 @@ mod idle_gate_tests {
         assert!(!should_run_launcher_ui(IDLE_UNFOCUSED));
 
         // First visible frame draws immediately (focused or unfocused).
-        assert!(should_run_launcher_ui(LauncherUiGate { has_drawn_once: false, ..IDLE_FOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { has_drawn_once: false, ..IDLE_UNFOCUSED }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            has_drawn_once: false,
+            ..IDLE_FOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            has_drawn_once: false,
+            ..IDLE_UNFOCUSED
+        }));
 
         // Focused visible window wakes on both real updates and continuous animations.
-        assert!(should_run_launcher_ui(LauncherUiGate { sdl_event: true, ..IDLE_FOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { sc26_event: true, ..IDLE_FOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { state_changed: true, ..IDLE_FOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { window_changed: true, ..IDLE_FOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { gui_input_pending: true, ..IDLE_FOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { busy_or_animating: true, ..IDLE_FOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { repaint_due: true, ..IDLE_FOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { controller_test: true, ..IDLE_FOCUSED }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            sdl_event: true,
+            ..IDLE_FOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            sc26_event: true,
+            ..IDLE_FOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            state_changed: true,
+            ..IDLE_FOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            window_changed: true,
+            ..IDLE_FOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            gui_input_pending: true,
+            ..IDLE_FOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            busy_or_animating: true,
+            ..IDLE_FOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            repaint_due: true,
+            ..IDLE_FOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            controller_test: true,
+            ..IDLE_FOCUSED
+        }));
     }
 
     #[test]
     fn launcher_ui_gate_paints_unfocused_visible_window_on_real_updates_only() {
         // Visible unfocused windows MUST still paint on real updates (never freeze!).
-        assert!(should_run_launcher_ui(LauncherUiGate { has_drawn_once: false, ..IDLE_UNFOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { sdl_event: true, ..IDLE_UNFOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { sc26_event: true, ..IDLE_UNFOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { state_changed: true, ..IDLE_UNFOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { window_changed: true, ..IDLE_UNFOCUSED }));
-        assert!(should_run_launcher_ui(LauncherUiGate { gui_input_pending: true, ..IDLE_UNFOCUSED }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            has_drawn_once: false,
+            ..IDLE_UNFOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            sdl_event: true,
+            ..IDLE_UNFOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            sc26_event: true,
+            ..IDLE_UNFOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            state_changed: true,
+            ..IDLE_UNFOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            window_changed: true,
+            ..IDLE_UNFOCUSED
+        }));
+        assert!(should_run_launcher_ui(LauncherUiGate {
+            gui_input_pending: true,
+            ..IDLE_UNFOCUSED
+        }));
 
         // Continuous animation ticks are suppressed when unfocused (`animations_seen == false`).
-        assert!(!should_run_launcher_ui(LauncherUiGate { busy_or_animating: true, ..IDLE_UNFOCUSED }));
-        assert!(!should_run_launcher_ui(LauncherUiGate { repaint_due: true, ..IDLE_UNFOCUSED }));
-        assert!(!should_run_launcher_ui(LauncherUiGate { controller_test: true, ..IDLE_UNFOCUSED }));
+        assert!(!should_run_launcher_ui(LauncherUiGate {
+            busy_or_animating: true,
+            ..IDLE_UNFOCUSED
+        }));
+        assert!(!should_run_launcher_ui(LauncherUiGate {
+            repaint_due: true,
+            ..IDLE_UNFOCUSED
+        }));
+        assert!(!should_run_launcher_ui(LauncherUiGate {
+            controller_test: true,
+            ..IDLE_UNFOCUSED
+        }));
+    }
+
+    #[test]
+    fn launcher_idle_timeout_relaxes_when_hidden_or_sc26_disabled_and_wakes_on_screenshot() {
+        use super::{
+            LAUNCHER_ACTIVE_POLL_MS, LAUNCHER_IDLE_HIDDEN_MS, LAUNCHER_IDLE_VISIBLE_MS,
+            LauncherTimeoutInputs, launcher_idle_timeout_ms,
+        };
+        use std::time::Duration;
+
+        let base = LauncherTimeoutInputs::default();
+        assert_eq!(launcher_idle_timeout_ms(base), LAUNCHER_IDLE_HIDDEN_MS);
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs { seen: true, ..base }),
+            LAUNCHER_IDLE_VISIBLE_MS
+        );
+        // Active work clamps to 16 ms; SC26 events and screenshot completions wake via waker -> 0 ms.
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                seen: true,
+                busy: true,
+                ..base
+            }),
+            LAUNCHER_ACTIVE_POLL_MS
+        );
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                seen: true,
+                sc26_event: true,
+                ..base
+            }),
+            0
+        );
+        // Host recheck/wake timer clamps the 5 s minimized budget.
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                next_host_poll: Some(Duration::from_millis(900)),
+                ..base
+            }),
+            900
+        );
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                state_changed: true,
+                ..base
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn screenshot_results_drain_before_draw_and_produce_toast_without_extra_interaction() {
+        use super::{LauncherTimeoutInputs, launcher_idle_timeout_ms};
+        let mut toasts = Vec::new();
+        let changed = super::helpers::apply_screenshot_results(
+            vec![Ok(std::path::PathBuf::from("/tmp/nightjar-test.png"))],
+            &mut |toast| toasts.push(toast),
+        );
+        assert!(changed);
+        assert_eq!(toasts.len(), 1);
+        assert!(toasts[0].contains("nightjar-test.png"));
+        // Draining completion sets `state_changed = true`, yielding immediate 0 ms draw timeout.
+        assert_eq!(
+            launcher_idle_timeout_ms(LauncherTimeoutInputs {
+                state_changed: changed,
+                ..LauncherTimeoutInputs::default()
+            }),
+            0
+        );
+    }
+
+    #[test]
+    fn sc26_trackpad_pointer_events_move_and_click_egui_launcher_cursor() {
+        use super::helpers::{synth_sc26_mouse_button, synth_sc26_mouse_motion};
+        use crate::gui::{Gui, Scale};
+        use nightjar_desktop_media::steam_controller_2026::{
+            Sc26MenuCursor, Sc26MenuMouseAction, Sc26PointerEvent,
+        };
+
+        let mut gui = Gui::new();
+        let scale = Scale {
+            pixels_per_point: 1.0,
+            density: 1.0,
+            size: egui::Vec2::new(3840.0, 2160.0),
+        };
+        let mut cursor = Sc26MenuCursor::default();
+        let mut clicked = false;
+
+        let run_pass = |gui: &mut Gui, time: f64, clicked: &mut bool| {
+            let events = gui.take_events();
+            let mut out = gui.ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(3840.0, 2160.0),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let rect = egui::Rect::from_center_size(
+                        egui::Pos2::new(2179.2, 950.4),
+                        egui::Vec2::new(200.0, 80.0),
+                    );
+                    if ui.put(rect, egui::Button::new("Settings")).clicked() {
+                        *clicked = true;
+                    }
+                },
+            );
+            out.textures_delta.clear();
+        };
+
+        run_pass(&mut gui, 0.0, &mut clicked);
+        let Sc26MenuMouseAction::Motion { x, y, xrel, yrel } = cursor
+            .apply(
+                Sc26PointerEvent::Move { dx: 0.1, dy: -0.05 },
+                (scale.size.x, scale.size.y),
+                None,
+            )
+            .expect("SC26 trackpad move")
+        else {
+            panic!("expected Motion");
+        };
+        gui.handle(&synth_sc26_mouse_motion(x, y, xrel, yrel), scale);
+        run_pass(&mut gui, 0.05, &mut clicked);
+        let pos = gui
+            .ctx
+            .input(|i| i.pointer.latest_pos())
+            .expect("egui pointer updated by SC26 trackpad");
+        assert!((pos.x - 2179.2).abs() < 0.5 && (pos.y - 950.4).abs() < 0.5);
+
+        let Sc26MenuMouseAction::Button {
+            x: bx,
+            y: by,
+            primary,
+            down,
+        } = cursor
+            .apply(
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: true,
+                },
+                (scale.size.x, scale.size.y),
+                None,
+            )
+            .expect("press")
+        else {
+            panic!("expected Button");
+        };
+        gui.handle(&synth_sc26_mouse_button(bx, by, primary, down), scale);
+        run_pass(&mut gui, 0.10, &mut clicked);
+        gui.handle(&synth_sc26_mouse_button(bx, by, primary, false), scale);
+        run_pass(&mut gui, 0.15, &mut clicked);
+        assert!(
+            clicked,
+            "SC26 right-pad click must click hovered launcher button"
+        );
+    }
+
+    #[test]
+    fn sc26_launcher_cancel_and_focus_loss_release_held_button_without_clicking() {
+        use super::{Sc26StreamPointerButtons, route_sc26_launcher_pointer};
+        use crate::gui::{Gui, Scale};
+        use nightjar_desktop_media::gamepad::Gamepads;
+        use nightjar_desktop_media::steam_controller_2026::Sc26PointerEvent;
+
+        let mut gui = Gui::new();
+        let scale = Scale {
+            pixels_per_point: 1.0,
+            density: 1.0,
+            size: egui::Vec2::new(1280.0, 720.0),
+        };
+        let mut pads = Gamepads::default();
+        let mut clicked = false;
+        let mut secondary_clicked = false;
+
+        let run_launcher_ui =
+            |gui: &mut Gui, time: f64, clicked: &mut bool, secondary_clicked: &mut bool| {
+                let events = gui.take_events();
+                let mut out = gui.ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::Vec2::new(1280.0, 720.0),
+                        )),
+                        time: Some(time),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| {
+                        // Centered over the default SC26 cursor seed (640, 360).
+                        let rect = egui::Rect::from_center_size(
+                            egui::Pos2::new(640.0, 360.0),
+                            egui::Vec2::new(220.0, 72.0),
+                        );
+                        let resp = ui.put(rect, egui::Button::new("Launch"));
+                        if resp.clicked() {
+                            *clicked = true;
+                        }
+                        if resp.secondary_clicked() {
+                            *secondary_clicked = true;
+                        }
+                    },
+                );
+                out.textures_delta.clear();
+            };
+
+        run_launcher_ui(&mut gui, 0.0, &mut clicked, &mut secondary_clicked);
+
+        // 1. Move onto the launcher button and press & hold right-pad click (primary).
+        let press = route_sc26_launcher_pointer(
+            &[
+                Sc26PointerEvent::Move { dx: 0.0, dy: 0.0 },
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: true,
+                },
+            ],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(press.gui_changed && press.user_pointer_active);
+        assert!(Sc26StreamPointerButtons::load(&gui).primary);
+        run_launcher_ui(&mut gui, 0.05, &mut clicked, &mut secondary_clicked);
+        assert!(gui.ctx.input(|i| i.pointer.primary_down()));
+        assert!(!clicked);
+
+        // 2. Unplug/cancel the SC26 while holding the launcher button (`Sc26PointerEvent::Cancel`
+        //    propagated through `apply_sc26_menu_pointer` -> `Sc26MenuMouseAction::Cancel`):
+        //    egui must release cleanly with zero `.clicked()`, zero `any_down()`, and no hover!
+        let cancel = route_sc26_launcher_pointer(
+            &[Sc26PointerEvent::Cancel],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(cancel.gui_changed);
+        assert!(!cancel.user_pointer_active);
+        assert_eq!(cancel.warp_to, None);
+        assert!(!Sc26StreamPointerButtons::load(&gui).any_held());
+        run_launcher_ui(&mut gui, 0.10, &mut clicked, &mut secondary_clicked);
+        assert!(
+            !clicked,
+            "unplugging/canceling SC26 in launcher must NEVER click the held button"
+        );
+        assert!(!secondary_clicked);
+        assert!(
+            gui.ctx.input(|i| !i.pointer.any_down()),
+            "egui pointer must not remain pressed after SC26 cancel"
+        );
+        assert!(gui.ctx.input(|i| !i.pointer.any_click()));
+        assert_eq!(gui.ctx.input(|i| i.pointer.latest_pos()), None);
+
+        // 3. Spurious post-cancel button release is ignored with zero GUI changes or clicks.
+        let stray = route_sc26_launcher_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: true,
+                down: false,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        assert!(!stray.gui_changed);
+        assert!(gui.take_events().is_empty());
+
+        // 4. Focus loss (`route_local == false`) while holding primary + secondary clicks in the
+        //    launcher also cancels off-screen with zero `.clicked()` / `.secondary_clicked()`.
+        let _ = route_sc26_launcher_pointer(
+            &[
+                Sc26PointerEvent::Button {
+                    primary: true,
+                    down: true,
+                },
+                Sc26PointerEvent::Button {
+                    primary: false,
+                    down: true,
+                },
+            ],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        run_launcher_ui(&mut gui, 0.15, &mut clicked, &mut secondary_clicked);
+        assert!(
+            gui.ctx
+                .input(|i| i.pointer.primary_down() && i.pointer.secondary_down())
+        );
+
+        let focus_lost = route_sc26_launcher_pointer(&[], false, scale, &mut gui, |ev, size| {
+            pads.apply_sc26_menu_pointer(ev, size, None)
+        });
+        assert!(focus_lost.gui_changed);
+        assert!(!Sc26StreamPointerButtons::load(&gui).any_held());
+        run_launcher_ui(&mut gui, 0.20, &mut clicked, &mut secondary_clicked);
+        assert!(!clicked);
+        assert!(!secondary_clicked);
+        assert!(gui.ctx.input(|i| !i.pointer.any_down()));
+        assert_eq!(gui.ctx.input(|i| i.pointer.latest_pos()), None);
+
+        // 5. Afterwards, a normal press + release clicks the launcher button cleanly!
+        let _ = route_sc26_launcher_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: true,
+                down: true,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        run_launcher_ui(&mut gui, 0.25, &mut clicked, &mut secondary_clicked);
+        assert!(gui.ctx.input(|i| i.pointer.primary_down()));
+        let _ = route_sc26_launcher_pointer(
+            &[Sc26PointerEvent::Button {
+                primary: true,
+                down: false,
+            }],
+            true,
+            scale,
+            &mut gui,
+            |ev, size| pads.apply_sc26_menu_pointer(ev, size, None),
+        );
+        run_launcher_ui(&mut gui, 0.30, &mut clicked, &mut secondary_clicked);
+        assert!(
+            clicked,
+            "normal launcher button clicks must still work cleanly after SC26 cancel/focus loss"
+        );
     }
 }
-

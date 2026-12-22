@@ -190,8 +190,12 @@ impl AdaptiveBitrateController {
         &self.last_reason
     }
 
-    pub fn ceiling_kbps(&self) -> u32 { self.ceiling_kbps }
-    pub fn floor_kbps(&self) -> u32 { self.floor_kbps }
+    pub fn ceiling_kbps(&self) -> u32 {
+        self.ceiling_kbps
+    }
+    pub fn floor_kbps(&self) -> u32 {
+        self.floor_kbps
+    }
 
     fn update_floor(&mut self) {
         let nominal = built_in_floor_kbps(self.width, self.height, self.fps, self.codec)
@@ -814,9 +818,16 @@ mod tests {
         // so the retry waits STEP_BACK_RETRY_HEALTHY_MS (15 s).
         for s in 1..=15 {
             now += 1000;
-            assert_eq!(c.sample(&stats(now, 0.0)), None, "must hold before 15 s healthy (at {s} s)");
+            assert_eq!(
+                c.sample(&stats(now, 0.0)),
+                None,
+                "must hold before 15 s healthy (at {s} s)"
+            );
         }
         now += 1000;
-        assert!(c.sample(&stats(now, 0.0)).is_some(), "retries at 15 s healthy");
+        assert!(
+            c.sample(&stats(now, 0.0)).is_some(),
+            "retries at 15 s healthy"
+        );
     }
 }

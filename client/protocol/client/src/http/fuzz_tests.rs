@@ -3,7 +3,7 @@
 
 use proptest::collection::vec;
 use proptest::prelude::*;
-use proptest::sample::{select, Index};
+use proptest::sample::{Index, select};
 
 use super::capabilities::{Evidence, HostCapabilities};
 use super::serverinfo::{self, ServerInfo};

@@ -163,11 +163,15 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPinJni_storeSetPi
     let Some(entry) = STORE_SLAB.get(handle) else {
         return new_jstring(&env, "invalid store handle");
     };
-    if pin.is_null() {
-        return new_jstring(&env, "null PIN");
-    }
-    let Ok(bytes) = env.convert_byte_array(&pin) else {
-        return new_jstring(&env, "invalid PIN bytes");
+    let Some(bytes) = crate::bridge::byte_array_vec(&env, &pin) else {
+        return new_jstring(
+            &env,
+            if pin.is_null() {
+                "null PIN"
+            } else {
+                "invalid PIN bytes"
+            },
+        );
     };
     let result = if iterations > 0 {
         entry.store.set_pin_with(&bytes, iterations as u32)
@@ -220,10 +224,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPinJni_storeTryPi
     let Some(entry) = STORE_SLAB.get(handle) else {
         return long_array(&mut env, &[3, 0]);
     };
-    if pin.is_null() {
-        return long_array(&mut env, &[1, 0]);
-    }
-    let Ok(pin_bytes) = env.convert_byte_array(&pin) else {
+    let Some(pin_bytes) = crate::bridge::byte_array_vec(&env, &pin) else {
         return long_array(&mut env, &[1, 0]);
     };
     entry.clock.update(elapsed, boot);

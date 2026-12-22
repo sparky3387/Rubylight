@@ -10,7 +10,7 @@ cbuffer Picture : register(b0) {
 #endif
     uint width; uint height; uint paddedWidth; uint paddedHeight;
     uint level; uint operation; uint flags; float sdrWhite;
-#ifdef VULKAN
+#if defined(VULKAN) && !defined(WAVELET)
     // Flag 512, the planes entry only (planes_gpu.rs `draw_direct`): the target rectangle the
     // picture fills (x, y, w, h in target pixels), the picture's visible size, and what SDL's own
     // draw of the picture texture would do after the conversion: its tone map (factors 1 and 2,
@@ -52,6 +52,14 @@ float3 inverse(int i, int a, int n) {
         - 0.091271760 * (coefficient(i - 3, a, n) + coefficient(i + 3, a, n))
         + 0.026748758 * (coefficient(i - 4, a, n) + coefficient(i + 4, a, n));
 }
+// BT.2020 10-bit SDR OETF inverse (transfer_characteristics = 14) and primaries to linear BT.709.
+float3 bt2020SdrToLinear709(float3 v) {
+    v = saturate(v);
+    float3 lin = lerp(pow(abs((v + 0.0992968268) / 1.0992968268), 1.0 / 0.45), v / 4.5, step(v, 0.081242858));
+    return float3(dot(lin, float3(1.660491, -0.587641, -0.072850)),
+                  dot(lin, float3(-0.124550, 1.132900, -0.008349)),
+                  dot(lin, float3(-0.018151, -0.100579, 1.118730)));
+}
 float3 linearRgb(float3 samples) {
     bool ten = (flags & 16) != 0;
     bool full = (flags & 1) != 0;
@@ -69,6 +77,7 @@ float3 linearRgb(float3 samples) {
     float3 rgb = float3(r, (y - k.r * r - k.b * b) / k.g, b);
     if (!hdr) {
         rgb = saturate(rgb);
+        if (colorMatrix == 2) return bt2020SdrToLinear709(rgb);
         return lerp(pow((rgb + 0.055) / 1.055, 2.4), rgb / 12.92, step(rgb, 0.04045));
     }
     if ((flags & 128) != 0) {
@@ -135,19 +144,43 @@ Texture2D<float4> planeCb : register(t1, space2);
 Texture2D<float> planeCr : register(t2, space2);
 // Frame Warp's HUD mask, flag 512 only: byte x / 8 of row y holds cell x in bit x % 8.
 Texture2D<float> hudMask : register(t3, space2);
-#define CB(cb) ((cb).x)
-#define CR(cb, cr) (((flags & 256) != 0) ? (cb).y : (cr))
 #define HIGH_BITS if ((flags & 272) == 272) samples *= 65535.0 / 65472.0;
-#define INTERLEAVED(t) (((flags & 16) != 0) ? (t).grb : (t).bgr)
+float3 interleavedRgb(float4 t) {
+    return ((flags & 16) != 0) ? t.grb : t.bgr;
+}
+void sampleChroma(float2 uv, out float cbOut, out float crOut) {
+    float4 cb = planeCb.SampleLevel(sampleLinear, uv, 0);
+    cbOut = cb.x;
+    if ((flags & 256) != 0) {
+        crOut = cb.y;
+    } else {
+        crOut = planeCr.SampleLevel(sampleLinear, uv, 0);
+    }
+}
+void loadChroma(int3 p, out float cbOut, out float crOut) {
+    float4 cb = planeCb.Load(p);
+    cbOut = cb.x;
+    if ((flags & 256) != 0) {
+        crOut = cb.y;
+    } else {
+        crOut = planeCr.Load(p);
+    }
+}
 #else
 Texture2D<float> planeY : register(t1);
 Texture2D<float> planeCb : register(t2);
 Texture2D<float> planeCr : register(t3);
-#define CB(cb) cb
-#define CR(cb, cr) cr
 #define HIGH_BITS
+void sampleChroma(float2 uv, out float cbOut, out float crOut) {
+    cbOut = planeCb.SampleLevel(sampleLinear, uv, 0);
+    crOut = planeCr.SampleLevel(sampleLinear, uv, 0);
+}
+void loadChroma(int3 p, out float cbOut, out float crOut) {
+    cbOut = planeCb.Load(p);
+    crOut = planeCr.Load(p);
+}
 #endif
-#ifdef VULKAN
+#if defined(VULKAN) && !defined(WAVELET)
 static const float3x3 bt709to2020 = { 0.627404, 0.329283, 0.043313, 0.069097, 0.919541, 0.011362, 0.016391, 0.088013, 0.895595 };
 static const float3x3 bt2020to709 = { 1.660496, -0.587656, -0.072840, -0.124547, 1.132895, -0.008348, -0.018154, -0.100597, 1.118751 };
 // SDL's sRGBfromLinear (texture_advanced.frag.hlsl), for a target that is not linear.
@@ -205,15 +238,14 @@ float4 planesDirect(float2 position) {
     uint2 size;
     planeCb.GetDimensions(size.x, size.y);
     if ((flags & 2048) != 0) {
-        samples = INTERLEAVED(planeCb.SampleLevel(sampleLinear, at / float2(size), 0));
+        samples = interleavedRgb(planeCb.SampleLevel(sampleLinear, at / float2(size), 0));
     } else {
         uint2 lumaSize;
         planeY.GetDimensions(lumaSize.x, lumaSize.y);
         samples.x = planeY.SampleLevel(sampleLinear, at / float2(lumaSize), 0);
         float2 chromaAt = at + float2((flags & 16384) != 0 ? 0.0 : 0.5, 0.0);
         float2 uv = (flags & 32) != 0 ? at / float2(size) : clamp(chromaAt * 0.5, 0.5, visible * 0.5 - 0.5) / float2(size);
-        samples.y = CB(planeCb.SampleLevel(sampleLinear, uv, 0));
-        samples.z = CR(planeCb.SampleLevel(sampleLinear, uv, 0), planeCr.SampleLevel(sampleLinear, uv, 0));
+        sampleChroma(uv, samples.y, samples.z);
     }
     if ((flags & 64) != 0) samples *= 65535.0 / 1023.0;
     HIGH_BITS
@@ -232,29 +264,27 @@ float4 planesDirect(float2 position) {
 }
 #endif
 float4 planes(float4 position : SV_Position) : SV_Target {
-#ifdef VULKAN
+#if defined(VULKAN) && !defined(WAVELET)
     if ((flags & 512) != 0) return planesDirect(position.xy);
 #endif
     int3 p = int3(int2(position.xy), 0);
     float3 samples;
 #ifdef VULKAN
     if ((flags & 2048) != 0) {
-        samples = INTERLEAVED(planeCb.Load(p));
+        samples = interleavedRgb(planeCb.Load(p));
     } else
 #endif
     {
         samples.x = planeY.Load(p);
         if ((flags & 32) != 0) {
-            samples.y = CB(planeCb.Load(p));
-            samples.z = CR(planeCb.Load(p), planeCr.Load(p));
+            loadChroma(p, samples.y, samples.z);
         } else {
             // Chroma is half size: sample it where the CPU path does.
             uint2 size;
             planeCb.GetDimensions(size.x, size.y);
             float2 chromaAt = position.xy + float2((flags & 16384) != 0 ? 0.0 : 0.5, 0.0);
             float2 uv = clamp(chromaAt * 0.5, 0.5, float2(width, height) * 0.5 - 0.5) / float2(size);
-            samples.y = CB(planeCb.SampleLevel(sampleLinear, uv, 0));
-            samples.z = CR(planeCb.SampleLevel(sampleLinear, uv, 0), planeCr.SampleLevel(sampleLinear, uv, 0));
+            sampleChroma(uv, samples.y, samples.z);
         }
     }
     if ((flags & 64) != 0) samples *= 65535.0 / 1023.0;

@@ -28,8 +28,6 @@
     <string name="hdr_calibration_enter_invalid">Enter valid luminance numbers in nits.</string>
     <string name="hdr_calibration_clear_saved">Clear saved</string>
     <string name="hdr_calibration_controls_hint">Left/Right: fine · Hold, L1/R1 or −−/++: coarse · OK/A: next · Back/B: previous</string>
-    <string name="hdr_calibration_saved_toast">HDR calibration saved: %1$s</string>
-    <string name="hdr_calibration_cleared_toast">Saved HDR calibration cleared</string>
     <string name="hdr_calibration_coarse_down_cd">Decrease coarse</string>
     <string name="hdr_calibration_fine_down_cd">Decrease</string>
     <string name="hdr_calibration_fine_up_cd">Increase</string>

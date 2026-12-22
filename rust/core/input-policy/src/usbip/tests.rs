@@ -787,3 +787,61 @@ fn set_interface_alt_zero_drains_inflight_iso_out_and_flushes_speaker_tail() {
     assert_eq!(&frames[1].samples[95 * 4..96 * 4], &[0; 4]);
     assert!(frames[1].samples[96 * 4..].iter().all(|&b| b == 0));
 }
+
+#[test]
+fn single_in_flight_urb_drains_queued_hid_reports_without_waiting_for_period() {
+    use crate::virtual_hid::{HidMouse, button};
+
+    let export = Export::listen(HidMouse::new("MOUSE"), Duration::from_secs(10)).unwrap();
+    let mut client = TcpStream::connect((Ipv4Addr::LOCALHOST, export.port())).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let mut req = op_reply(OP_REQ_IMPORT, 0);
+    req.extend_from_slice(b"1-1");
+    req.resize(40, 0);
+    client.write_all(&req).unwrap();
+    let mut imported = [0u8; 320];
+    client.read_exact(&mut imported).unwrap();
+
+    export.with(|mouse| {
+        mouse.button(button::LEFT, true);
+        mouse.button(button::LEFT, false);
+        mouse.button(button::RIGHT, true);
+    });
+    export.changed();
+
+    let start = Instant::now();
+    let mut reports = Vec::new();
+    for seqnum in 1..=3u32 {
+        let mut submit = Vec::new();
+        for word in [CMD_SUBMIT, seqnum, 0x0001_0002, 1, 1, 0, 8, 0, 0, 1] {
+            submit.extend_from_slice(&word.to_be_bytes());
+        }
+        submit.extend_from_slice(&[0u8; 8]);
+        client.write_all(&submit).unwrap();
+
+        let mut header = [0u8; 48];
+        client.read_exact(&mut header).unwrap_or_else(|e| {
+            panic!(
+                "seqnum {seqnum} read failed ({e:?}), already got {}",
+                reports.len()
+            )
+        });
+        assert_eq!(be32(&header, 0), RET_SUBMIT);
+        assert_eq!(be32(&header, 4), seqnum);
+        assert_eq!(be32(&header, 24), 8);
+        let mut data = [0u8; 8];
+        client.read_exact(&mut data).unwrap();
+        reports.push(data);
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "draining 3 queued reports with 1 URB in flight stalled on 10s period: {:?}",
+        start.elapsed()
+    );
+    assert_eq!(reports[0][1], button::LEFT);
+    assert_eq!(reports[1][1], 0);
+    assert_eq!(reports[2][1], button::RIGHT);
+}

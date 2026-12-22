@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">단계별 컨트롤러 마우스</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">컨트롤러 마우스 모드에서 X를 길게 누르면 작은 UI를 맞추기 쉽도록 커서가 고정 픽셀 단위로 이동합니다. Y를 눌러 단계 크기(1-128 px)를 전환합니다.</string>
-    <string name="stream_mouse_step">마우스 단계: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">시스템 키 보내기</string>
     <string name="title_checkbox_back_as_meta">키보드 뒤로 키로 Windows 키 보내기</string>
     <string name="summary_checkbox_back_as_meta">물리 키보드의 Back 키를 Esc 대신 Windows 키로 매핑합니다. Android 뒤로 제스처와 제어 센터 단축키는 그대로 작동합니다.</string>

@@ -117,19 +117,24 @@ export function boxesTouch(a: Box, b: Box): boolean {
 
 /** Whether every display belongs to a single edge-connected component. */
 export function isContiguous(boxes: readonly Box[]): boolean {
-  if (boxes.length <= 1) return true;
-  const visited = new Set<number>([0]);
-  const queue = [0];
-  while (queue.length > 0) {
-    const i = queue.shift() as number;
-    for (let j = 0; j < boxes.length; j++) {
-      if (!visited.has(j) && boxesTouch(boxes[i] as Box, boxes[j] as Box)) {
-        visited.add(j);
-        queue.push(j);
+  const n = boxes.length;
+  if (n <= 1) return true;
+  const visited = new Uint8Array(n);
+  const queue = new Int32Array(n);
+  visited[0] = 1;
+  queue[0] = 0;
+  let head = 0;
+  let tail = 1;
+  while (head < tail) {
+    const a = boxes[queue[head++]!]!;
+    for (let j = 0; j < n; j++) {
+      if (!visited[j] && boxesTouch(a, boxes[j]!)) {
+        visited[j] = 1;
+        queue[tail++] = j;
       }
     }
   }
-  return visited.size === boxes.length;
+  return tail === n;
 }
 
 /** Extract editable layout boxes when every display has reported spatial geometry. */
@@ -173,21 +178,55 @@ export function setPrimaryBox(boxes: readonly LayoutBox[], id: string): LayoutBo
 }
 
 /** Snap an edge-aligned coordinate to nearby reference stops (start, center, end). */
-function snapAxis(value: number, size: number, anchors: readonly { start: number; size: number }[], threshold: number): number {
+function snapAxisX(value: number, size: number, others: readonly LayoutBox[], threshold: number): number {
   let best = value;
   let bestDist = threshold + 1;
-  for (const a of anchors) {
-    const stops = [
-      a.start,
-      a.start + a.size - size,
-      a.start + Math.round((a.size - size) / 2),
-    ];
-    for (const stop of stops) {
-      const dist = Math.abs(value - stop);
-      if (dist < bestDist) {
-        bestDist = dist;
-        best = stop;
-      }
+  for (let i = 0; i < others.length; i++) {
+    const o = others[i]!;
+    const s0 = o.x;
+    const d0 = Math.abs(value - s0);
+    if (d0 < bestDist) {
+      bestDist = d0;
+      best = s0;
+    }
+    const s1 = o.x + o.width - size;
+    const d1 = Math.abs(value - s1);
+    if (d1 < bestDist) {
+      bestDist = d1;
+      best = s1;
+    }
+    const s2 = o.x + Math.round((o.width - size) / 2);
+    const d2 = Math.abs(value - s2);
+    if (d2 < bestDist) {
+      bestDist = d2;
+      best = s2;
+    }
+  }
+  return best;
+}
+
+function snapAxisY(value: number, size: number, others: readonly LayoutBox[], threshold: number): number {
+  let best = value;
+  let bestDist = threshold + 1;
+  for (let i = 0; i < others.length; i++) {
+    const o = others[i]!;
+    const s0 = o.y;
+    const d0 = Math.abs(value - s0);
+    if (d0 < bestDist) {
+      bestDist = d0;
+      best = s0;
+    }
+    const s1 = o.y + o.height - size;
+    const d1 = Math.abs(value - s1);
+    if (d1 < bestDist) {
+      bestDist = d1;
+      best = s1;
+    }
+    const s2 = o.y + Math.round((o.height - size) / 2);
+    const d2 = Math.abs(value - s2);
+    if (d2 < bestDist) {
+      bestDist = d2;
+      best = s2;
     }
   }
   return best;
@@ -204,77 +243,150 @@ export function snapBox(
   boxes: readonly LayoutBox[],
   threshold = SNAP_THRESHOLD_PX,
 ): { x: number; y: number; snapped: boolean } {
-  const moving = boxes.find((b) => b.id === movingId);
-  if (!moving) return { x: Math.round(rawX), y: Math.round(rawY), snapped: false };
-  const others = boxes.filter((b) => b.id !== movingId);
-  if (others.length === 0) return { x: Math.round(rawX), y: Math.round(rawY), snapped: false };
+  let moving: LayoutBox | undefined;
+  const others: LayoutBox[] = [];
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i]!;
+    if (b.id === movingId && !moving) moving = b;
+    else others.push(b);
+  }
+  if (!moving || others.length === 0) return { x: Math.round(rawX), y: Math.round(rawY), snapped: false };
 
   const rx = Math.round(rawX);
   const ry = Math.round(rawY);
   const w = moving.width;
   const h = moving.height;
+  const otherCount = others.length;
 
-  // Generate candidate positions touching each of the 4 sides of every other display.
-  // Each candidate stays clamped so it shares at least 1 px of edge with the anchor,
-  // magnetically snapping corners & centers along the parallel axis.
-  type Candidate = { x: number; y: number; dist: number };
-  const picked: { best: Candidate | null } = { best: null };
-  const xAnchors = others.map((o) => ({ start: o.x, size: o.width }));
-  const yAnchors = others.map((o) => ({ start: o.y, size: o.height }));
+  // Precompute edge-connected components of `others` once outside the candidate loop.
+  // A non-overlapping candidate makes the full layout contiguous iff it touches at least one box
+  // in every connected component of `others` (when `compCount === 1`, any single touch suffices).
+  const comp = new Int32Array(otherCount);
+  comp.fill(-1);
+  const bfsQueue = new Int32Array(otherCount);
+  let compCount = 0;
+  for (let start = 0; start < otherCount; start++) {
+    if (comp[start] !== -1) continue;
+    comp[start] = compCount;
+    bfsQueue[0] = start;
+    let head = 0;
+    let tail = 1;
+    while (head < tail) {
+      const a = others[bfsQueue[head++]!]!;
+      for (let j = 0; j < otherCount; j++) {
+        if (comp[j] === -1 && boxesTouch(a, others[j]!)) {
+          comp[j] = compCount;
+          bfsQueue[tail++] = j;
+        }
+      }
+    }
+    compCount++;
+  }
+  const allCompsMask = compCount <= 30 ? (1 << compCount) - 1 : 0;
+
+  let hasBest = false;
+  let bestX = 0;
+  let bestY = 0;
+  let bestDist = Infinity;
 
   const tryCandidate = (cx: number, cy: number, magnetic = false) => {
-    const candidate: Box = { x: cx, y: cy, width: w, height: h };
-    if (others.some((o) => boxesOverlap(candidate, o))) return;
-    if (!others.some((o) => boxesTouch(candidate, o))) return;
-    const all = [...others, candidate];
-    if (!isContiguous(all)) return;
+    const cx2 = cx + w;
+    const cy2 = cy + h;
+    let touchedMask = 0;
+    let touchedAny = false;
+    for (let i = 0; i < otherCount; i++) {
+      const o = others[i]!;
+      const ox = o.x;
+      const oy = o.y;
+      const ox2 = ox + o.width;
+      const oy2 = oy + o.height;
+      if (cx < ox2 && cx2 > ox && cy < oy2 && cy2 > oy) return;
+      const touchX = (cx2 === ox || ox2 === cx) && Math.min(cy2, oy2) > Math.max(cy, oy);
+      const touchY = (cy2 === oy || oy2 === cy) && Math.min(cx2, ox2) > Math.max(cx, ox);
+      if (touchX || touchY) {
+        touchedAny = true;
+        if (compCount > 1 && compCount <= 30) {
+          touchedMask |= 1 << comp[i]!;
+        }
+      }
+    }
+    if (!touchedAny) return;
+    if (compCount > 1) {
+      if (compCount <= 30) {
+        if (touchedMask !== allCompsMask) return;
+      } else if (!isContiguous([...others, { x: cx, y: cy, width: w, height: h }])) {
+        return;
+      }
+    }
     // Reward magnetically aligned edges so a snapped stop beats an unaligned clamped coordinate within threshold.
     const dist = Math.hypot(cx - rx, cy - ry) - (magnetic ? threshold : 0);
-    if (!picked.best || dist < picked.best.dist) picked.best = { x: cx, y: cy, dist };
+    if (!hasBest || dist < bestDist) {
+      hasBest = true;
+      bestX = cx;
+      bestY = cy;
+      bestDist = dist;
+    }
   };
 
-  for (const anchor of others) {
+  for (let i = 0; i < otherCount; i++) {
+    const anchor = others[i]!;
     // Clamp parallel axis to preserve >= 1px shared edge segment (prefer >= min(64, dim) when possible).
     const minOverlapY = Math.min(64, h, anchor.height);
     const minOverlapX = Math.min(64, w, anchor.width);
     const clampedY = Math.max(anchor.y - h + minOverlapY, Math.min(anchor.y + anchor.height - minOverlapY, ry));
     const snappedY = Math.max(
       anchor.y - h + 1,
-      Math.min(anchor.y + anchor.height - 1, snapAxis(clampedY, h, yAnchors, threshold)),
+      Math.min(anchor.y + anchor.height - 1, snapAxisY(clampedY, h, others, threshold)),
     );
     const clampedX = Math.max(anchor.x - w + minOverlapX, Math.min(anchor.x + anchor.width - minOverlapX, rx));
     const snappedX = Math.max(
       anchor.x - w + 1,
-      Math.min(anchor.x + anchor.width - 1, snapAxis(clampedX, w, xAnchors, threshold)),
+      Math.min(anchor.x + anchor.width - 1, snapAxisX(clampedX, w, others, threshold)),
     );
 
+    const leftX = anchor.x - w;
+    const rightX = anchor.x + anchor.width;
+    const aboveY = anchor.y - h;
+    const belowY = anchor.y + anchor.height;
+
     // Left & right of anchor
-    tryCandidate(anchor.x - w, snappedY, snappedY !== clampedY);
-    tryCandidate(anchor.x - w, clampedY, false);
-    tryCandidate(anchor.x + anchor.width, snappedY, snappedY !== clampedY);
-    tryCandidate(anchor.x + anchor.width, clampedY, false);
+    tryCandidate(leftX, snappedY, snappedY !== clampedY);
+    tryCandidate(leftX, clampedY, false);
+    tryCandidate(rightX, snappedY, snappedY !== clampedY);
+    tryCandidate(rightX, clampedY, false);
     // Above & below anchor
-    tryCandidate(snappedX, anchor.y - h, snappedX !== clampedX);
-    tryCandidate(clampedX, anchor.y - h, false);
-    tryCandidate(snappedX, anchor.y + anchor.height, snappedX !== clampedX);
-    tryCandidate(clampedX, anchor.y + anchor.height, false);
+    tryCandidate(snappedX, aboveY, snappedX !== clampedX);
+    tryCandidate(clampedX, aboveY, false);
+    tryCandidate(snappedX, belowY, snappedX !== clampedX);
+    tryCandidate(clampedX, belowY, false);
 
     // Also try exact corner-aligned touches on all 4 sides in case clamped point overlapped a 3rd monitor
-    for (const cy of [anchor.y, anchor.y + anchor.height - h, anchor.y + Math.round((anchor.height - h) / 2)]) {
-      tryCandidate(anchor.x - w, cy);
-      tryCandidate(anchor.x + anchor.width, cy);
-    }
-    for (const cx of [anchor.x, anchor.x + anchor.width - w, anchor.x + Math.round((anchor.width - w) / 2)]) {
-      tryCandidate(cx, anchor.y - h);
-      tryCandidate(cx, anchor.y + anchor.height);
-    }
+    const cy0 = anchor.y;
+    const cy1 = anchor.y + anchor.height - h;
+    const cy2 = anchor.y + Math.round((anchor.height - h) / 2);
+    tryCandidate(leftX, cy0);
+    tryCandidate(rightX, cy0);
+    tryCandidate(leftX, cy1);
+    tryCandidate(rightX, cy1);
+    tryCandidate(leftX, cy2);
+    tryCandidate(rightX, cy2);
+
+    const cx0 = anchor.x;
+    const cx1 = anchor.x + anchor.width - w;
+    const cx2 = anchor.x + Math.round((anchor.width - w) / 2);
+    tryCandidate(cx0, aboveY);
+    tryCandidate(cx0, belowY);
+    tryCandidate(cx1, aboveY);
+    tryCandidate(cx1, belowY);
+    tryCandidate(cx2, aboveY);
+    tryCandidate(cx2, belowY);
   }
 
-  if (picked.best) {
+  if (hasBest) {
     return {
-      x: picked.best.x,
-      y: picked.best.y,
-      snapped: picked.best.x !== rx || picked.best.y !== ry,
+      x: bestX,
+      y: bestY,
+      snapped: bestX !== rx || bestY !== ry,
     };
   }
   return { x: moving.x, y: moving.y, snapped: true };

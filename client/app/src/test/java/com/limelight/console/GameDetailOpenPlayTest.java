@@ -197,7 +197,7 @@ public class GameDetailOpenPlayTest extends GameDetailOpenPlayCase {
         assertEquals(context.getString(R.string.library_replace_message, "Portal"),
                 ((TextView) prompt.findViewById(android.R.id.message)).getText().toString());
         pass(5000);
-        Thread.sleep(200);
+        readsDone();
         pass(1000);
         assertTrue("nothing starts without the player", GameDetailWakeTest.Detail.played.isEmpty());
         assertFalse("the player decides now", OpenPlay.armed(context));

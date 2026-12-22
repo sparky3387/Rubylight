@@ -11,14 +11,18 @@ pub fn toward(host: IpAddr) -> Option<IpAddr> {
         .iter()
         .filter(|i| i.is_oper_up() && !i.is_loopback())
         .filter_map(|i| match &i.addr {
-            if_addrs::IfAddr::V4(v4) if same_subnet(v4.ip, v4.netmask, host) => Some((i.name.as_str(), v4.ip)),
+            if_addrs::IfAddr::V4(v4) if same_subnet(v4.ip, v4.netmask, host) => {
+                Some((i.name.as_str(), v4.ip))
+            }
             _ => None,
         })
         .collect();
     if on_link.is_empty() {
         return None;
     }
-    default_gateway_on(&on_link).filter(|gateway| *gateway != host).map(IpAddr::V4)
+    default_gateway_on(&on_link)
+        .filter(|gateway| *gateway != host)
+        .map(IpAddr::V4)
 }
 
 fn same_subnet(ip: Ipv4Addr, netmask: Ipv4Addr, host: Ipv4Addr) -> bool {
@@ -81,7 +85,10 @@ fn parse_proc_route_entries(table: &str) -> Vec<(&str, Ipv4Addr, u32)> {
             let _flags = fields.next();
             let _refcnt = fields.next();
             let _use_count = fields.next();
-            let metric = fields.next().and_then(|m| m.parse::<u32>().ok()).unwrap_or(0);
+            let metric = fields
+                .next()
+                .and_then(|m| m.parse::<u32>().ok())
+                .unwrap_or(0);
             (destination == "00000000" && gateway != 0)
                 .then(|| (iface, Ipv4Addr::from(gateway.to_le_bytes()), metric))
         })
@@ -100,7 +107,10 @@ fn parse_proc_route_for_interfaces(table: &str, on_link: &[(&str, Ipv4Addr)]) ->
 
 #[cfg(test)]
 fn parse_proc_route(table: &str) -> Option<Ipv4Addr> {
-    parse_proc_route_entries(table).into_iter().next().map(|(_, gateway, _)| gateway)
+    parse_proc_route_entries(table)
+        .into_iter()
+        .next()
+        .map(|(_, gateway, _)| gateway)
 }
 
 #[cfg(test)]
@@ -113,7 +123,11 @@ mod tests {
         let mask = Ipv4Addr::new(255, 255, 255, 0);
         assert!(same_subnet(ip, mask, Ipv4Addr::new(192, 168, 4, 69)));
         assert!(!same_subnet(ip, mask, Ipv4Addr::new(192, 168, 5, 69)));
-        assert!(!same_subnet(ip, Ipv4Addr::UNSPECIFIED, Ipv4Addr::new(192, 168, 4, 69)));
+        assert!(!same_subnet(
+            ip,
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::new(192, 168, 4, 69)
+        ));
     }
 
     #[test]
@@ -122,7 +136,10 @@ mod tests {
             wlan0\t0004A8C0\t00000000\t0001\n\
             wlan0\t00000000\t0104A8C0\t0003\n";
         assert_eq!(parse_proc_route(table), Some(Ipv4Addr::new(192, 168, 4, 1)));
-        assert_eq!(parse_proc_route("Iface\tDestination\tGateway\nwlan0\t0004A8C0\t00000000\n"), None);
+        assert_eq!(
+            parse_proc_route("Iface\tDestination\tGateway\nwlan0\t0004A8C0\t00000000\n"),
+            None
+        );
     }
 
     #[test]

@@ -55,7 +55,6 @@
     <string name="connection_test_failed">Hız ölçülmedi: test başarısız oldu</string>
     <string name="pair_connection_fix">Aynı ağı kullanın ve bilgisayarın yayın uygulamasını başlatın.\nGüvenlik duvarını kontrol edip tekrar deneyin.</string>
     <string name="pair_try_again">Tekrar dene</string>
-    <string name="discovery_add">Bilgisayarı elle ekle</string>
     <string name="discovery_help">Eşleştirme yardımı</string>
     <string name="wol_help_title">Wake-on-LAN’i ayarla</string>
     <string name="wol_help_text">Uyuyan bir bilgisayarı bu cihazdan uyandırır. Bilgisayarda Wake-on-LAN’in açık ve kablolu bir ağ bağlantısının olması gerekir; bu cihaz da bilgisayar uyanıkken ona en az bir kez bağlanmış olmalıdır.</string>

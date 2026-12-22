@@ -7,6 +7,5 @@
     <string name="tag_unused_no_mouse">Not used: no mouse is connected</string>
     <string name="tag_unused_no_mouse_or_touchpad">Not used: no mouse or touchpad is connected</string>
     <string name="tag_unused_no_keyboard">Not used: no keyboard is connected</string>
-    <string name="tag_unused_no_fold">Not used: this device doesn’t fold, and Orientation isn’t Rotate with device</string>
     <string name="tag_unused_no_touchscreen">Not used: this device has no touch screen</string>
 </resources>

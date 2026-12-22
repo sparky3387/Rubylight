@@ -1,21 +1,17 @@
 // Uses the same optional Playwright runtime as tests/console_browser.cjs, with no host process.
 const assert = require('node:assert/strict');
 const { before, after, test } = require('node:test');
-const { warmUp } = require('./browser-warmup.cjs');
+const { startViteServer, warmUp } = require('./browser-warmup.cjs');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 
 let server, browser, base;
 before(async () => {
-  const { createServer } = await import('vite');
-  const { svelte } = await import('@sveltejs/vite-plugin-svelte');
-  server = await createServer({
-    root: __dirname, configFile: false,
-    plugins: [svelte(), {
-      name: 'parity-fixture',
-      resolveId(id) { if (id === '/parity-test.js') return '\0parity-test'; },
-      load(id) {
-        if (id !== '\0parity-test') return;
-        return `
+  ({ server, base } = await startViteServer(__dirname, [{
+    name: 'parity-fixture',
+    resolveId(id) { if (id === '/parity-test.js') return '\0parity-test'; },
+    load(id) {
+      if (id !== '\0parity-test') return;
+      return `
           import { mount } from 'svelte';
           import AppEditor from '/src/components/library/AppEditor.svelte';
           import Settings from '/src/pages/Settings.svelte';
@@ -24,19 +20,15 @@ before(async () => {
             props: { position: null, status: null, onsaved: async () => {},
               onmove: async () => {}, ondeleted: () => {}, onstatus: () => {} }
           });`;
-      },
-      configureServer(server) {
-        server.middlewares.use((req, res, next) => {
-          if (!['/library/new', '/settings/library'].includes(req.url)) return next();
-          res.setHeader('Content-Type', 'text/html');
-          res.end('<!doctype html><html><body><script type="module" src="/parity-test.js"></script></body></html>');
-        });
-      },
-    }],
-    server: { host: '127.0.0.1', port: 0, hmr: false },
-  });
-  await server.listen();
-  base = `http://127.0.0.1:${server.httpServer.address().port}`;
+    },
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        if (!['/library/new', '/settings/library'].includes(req.url)) return next();
+        res.setHeader('Content-Type', 'text/html');
+        res.end('<!doctype html><html><body><script type="module" src="/parity-test.js"></script></body></html>');
+      });
+    },
+  }]));
   browser = await chromium.launch({
     headless: true, args: ['--disable-gpu', '--disable-background-networking'],
     ...(process.env.CHROMIUM_EXECUTABLE ? { executablePath: process.env.CHROMIUM_EXECUTABLE } : {}),

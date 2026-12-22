@@ -92,7 +92,15 @@ pub fn run(
                     left_disabled.set(true);
                 }
             }
-            install::register(&install, &entries)?;
+            // The new files are in place and the host started: listing the
+            // installation in Apps failing afterwards must not roll the
+            // finished update back, so it is only a note (the console
+            // record has no notes channel, so the setup log carries it).
+            if let Err(error) = install::register(&install, &entries) {
+                line(format!(
+                    "note: Rubylight could not be listed in Apps: {error:#}"
+                ));
+            }
             Ok(())
         },
         || {
@@ -179,9 +187,15 @@ fn prepare(
     // A non-shared handle rejects another updater until this transaction ends.
     *lock = Some(open_lock(profile).context("Another update is already running")?);
     // The new backup must hold one whole version, not what an interrupted
-    // update left.
+    // update left. Stop the service first if recovery is actually needed so
+    // loaded binaries do not block `Backup::restore` from removing added files.
     install::ensure_idle(install::probe(profile), end_streams)?;
-    recover_or_supersede(&profile.join("update-result.json"))?;
+    let result_path = profile.join("update-result.json");
+    if has_pending_recovery(&result_path) {
+        progress.set("Stopping Rubylight…");
+        system::stop_service(detect::service())?;
+    }
+    recover_or_supersede_for(&result_path, Some(&install))?;
     if let Err(error) = install::remove_legacy_staging(&system::program_data()) {
         line(format!("warning: {error:#}"));
     }
@@ -281,8 +295,30 @@ fn open_lock_for(profile: &Path, wait: Duration) -> std::io::Result<std::fs::Fil
 /// another setup holds update.lock (`lock` is this one's, if taken), and
 /// never over a record that names a backup still to be put back.
 pub(crate) fn record_refusal(profile: &Path, lock: Option<std::fs::File>, error: &anyhow::Error) {
+    use std::os::windows::fs::MetadataExt;
     let recorded = (|| -> Result<()> {
-        system::trusted_ancestors(profile.parent().context("profile has no parent")?)?;
+        let root = profile.parent().context("profile has no parent")?;
+        system::trusted_parents(root)?;
+        system::trusted_dir_only(root)?;
+        system::trusted_dir_only(profile)?;
+        for name in ["update.lock", "update-result.json", "update-result.tmp"] {
+            let entry = profile.join(name);
+            match std::fs::symlink_metadata(&entry) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+                Ok(meta) => {
+                    if meta.file_attributes() & 0x400 != 0 || !meta.is_file() {
+                        bail!("{} is not a regular file", entry.display());
+                    }
+                    if let Some(writer) = system::other_writer(&entry)? {
+                        bail!(
+                            "{} may be changed by {writer}, not only Administrators, SYSTEM or TrustedInstaller",
+                            entry.display()
+                        );
+                    }
+                }
+            }
+        }
         let _lock = match lock {
             Some(lock) => lock,
             None => open_lock(profile)?,
@@ -459,8 +495,53 @@ fn check_service_folder(service: &Path, install: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `result` records an interrupted update that still needs rollback.
+fn has_pending_recovery(result: &Path) -> bool {
+    let Ok(bytes) = std::fs::read(result) else {
+        return false;
+    };
+    let Ok(record) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    matches!(
+        record["phase"].as_str(),
+        Some("installing" | "recovery_failed")
+    ) && record["backup"].as_str().is_some()
+        && record["install"].as_str().is_some()
+}
+
+/// Supersede any interrupted-update recovery record without touching the old
+/// (potentially untrusted) installation or backup folder — used when
+/// `move_install` relocates Rubylight out of an untrusted directory.
+pub fn supersede_pending(profile: &Path) -> Result<()> {
+    let result = profile.join("update-result.json");
+    if !has_pending_recovery(&result) {
+        return Ok(());
+    }
+    let _lock = open_lock(profile)
+        .context("Cannot update the recovery record; another setup may still be running")?;
+    if !has_pending_recovery(&result) {
+        return Ok(());
+    }
+    let record: serde_json::Value = std::fs::read(&result)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    let kept = record["backup"]
+        .as_str()
+        .map_or_else(String::new, |backup| {
+            format!(" Its backup is kept in {backup}.")
+        });
+    write_record(
+        &result,
+        &json!({"version":record["version"],"phase":"superseded","previous_backup":record["backup"],
+                "error":format!("An earlier update was not rolled back into the previous untrusted folder. Setup {} installs its complete package in the new location.{kept}", env!("CARGO_PKG_VERSION"))}),
+    )
+}
+
 /// Roll back an update that power loss or a crash interrupted, unless a
 /// setup is running (it holds update.lock). See recover_locked.
+#[cfg(test)]
 pub fn recover(profile: &Path) -> Result<()> {
     let result = profile.join("update-result.json");
     if !result.is_file() {
@@ -468,15 +549,28 @@ pub fn recover(profile: &Path) -> Result<()> {
     }
     let _lock = open_lock(profile)
         .context("Cannot recover the previous update; another setup may still be running")?;
-    recover_or_supersede(&result)
+    recover_or_supersede_for(&result, None)
+}
+/// Roll back an interrupted update only when its recovery record points to
+/// `expected_install` and both the install and backup folders pass full trust
+/// verification; otherwise supersede the record so the upcoming complete
+/// installation proceeds safely without writing to an untrusted location.
+pub fn recover_for(profile: &Path, expected_install: &Path) -> Result<()> {
+    let result = profile.join("update-result.json");
+    if !result.is_file() {
+        return Ok(());
+    }
+    let _lock = open_lock(profile)
+        .context("Cannot recover the previous update; another setup may still be running")?;
+    recover_or_supersede_for(&result, Some(expected_install))
 }
 /// Setup installs a complete package next, so an update that cannot be
 /// rolled back must not block it: that would leave a mix of two versions
 /// that neither setup nor the in-app updater could ever replace. The record
 /// stops naming a backup to restore, so the service never puts the old
 /// backup over the new files; the backup folder itself is kept.
-fn recover_or_supersede(result: &Path) -> Result<()> {
-    let Err(error) = recover_locked(result) else {
+fn recover_or_supersede_for(result: &Path, expected_install: Option<&Path>) -> Result<()> {
+    let Err(error) = recover_locked_for(result, expected_install) else {
         return Ok(());
     };
     line(format!(
@@ -497,13 +591,17 @@ fn recover_or_supersede(result: &Path) -> Result<()> {
                 "error":format!("An earlier update could not be rolled back ({error:#}). Setup {} replaces the installed files with its complete package.{kept}", env!("CARGO_PKG_VERSION"))}),
     )
 }
+#[cfg(test)]
+fn recover_locked(result: &Path) -> Result<()> {
+    recover_locked_for(result, None)
+}
 /// With update.lock held: if the last update still says "installing" after
 /// its backup was made, its setup never finished, so the files the backup
 /// holds are put back. The service does the same when it starts
 /// (butterpollo_session::update_recovery); keep the two in step. The service
 /// also records an update that stopped before its backup ([`started`]) as
 /// failed; setup leaves that record, since it writes its own next.
-fn recover_locked(result: &Path) -> Result<()> {
+fn recover_locked_for(result: &Path, expected_install: Option<&Path>) -> Result<()> {
     let bytes = match std::fs::read(result) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -519,12 +617,57 @@ fn recover_locked(result: &Path) -> Result<()> {
     ) else {
         return Ok(());
     };
+    let backup_path = Path::new(backup);
+    let install_path = Path::new(install);
+    // Never read a backup from or write into a path containing reparse points
+    // (either at an ancestor or inside the target tree).
+    let validated = (|| -> Result<()> {
+        system::no_reparse_ancestors(backup_path).context("update backup ancestor is untrusted")?;
+        system::no_reparse_ancestors(install_path)
+            .context("update install ancestor is untrusted")?;
+        system::no_reparse_points(backup_path).context("update backup path is untrusted")?;
+        system::no_reparse_points(install_path).context("update install path is untrusted")?;
+        if let Some(expected) = expected_install {
+            let expected_canon = std::fs::canonicalize(expected)?;
+            let install_canon = std::fs::canonicalize(install_path)?;
+            if !install_canon
+                .as_os_str()
+                .eq_ignore_ascii_case(expected_canon.as_os_str())
+            {
+                bail!(
+                    "recovery record names {}, which does not match {}",
+                    install_path.display(),
+                    expected.display()
+                );
+            }
+            let staging_canon = std::fs::canonicalize(install::staging_root(expected))?;
+            let backup_canon = std::fs::canonicalize(backup_path)?;
+            let mut backup_parts = backup_canon.components();
+            let inside_staging = staging_canon.components().all(|part| {
+                backup_parts
+                    .next()
+                    .is_some_and(|b| b.as_os_str().eq_ignore_ascii_case(part.as_os_str()))
+            });
+            if !inside_staging {
+                bail!(
+                    "recovery backup {} is outside {}",
+                    backup_path.display(),
+                    staging_canon.display()
+                );
+            }
+            system::trusted_parents(install_path)?;
+            system::trusted_tree(install_path, &[])?;
+            system::trusted_tree(backup_path, &[])?;
+        }
+        Ok(())
+    })();
     line(format!(
         "the update to {} did not finish; restoring {install} from {backup}",
         record["version"]
     ));
-    let restored =
-        Backup::load(Path::new(backup)).and_then(|saved| saved.restore(Path::new(install)));
+    let restored = validated
+        .and_then(|()| Backup::load(backup_path))
+        .and_then(|saved| saved.restore(install_path));
     let (phase, message) = match &restored {
         Ok(()) => (
             "rolled_back",

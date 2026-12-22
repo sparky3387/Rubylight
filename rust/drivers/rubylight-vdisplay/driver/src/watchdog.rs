@@ -218,12 +218,22 @@ pub unsafe extern "C" fn evt_file_cleanup(file_object: WDFFILEOBJECT) {
     if let Some((pid, removed)) = reaped {
         let n = removed.len();
         crate::monitor::depart(removed);
-        dbglog!("[rlvd] owner {pid}: last control handle closed; departed {n} monitor(s)");
+        if n > 0 {
+            dbglog!("[rlvd] owner {pid}: last control handle closed; departed {n} monitor(s)");
+        }
     }
 }
 
 /// One tick: depart the monitors of every owner silent for the whole window.
 unsafe extern "C" fn evt_timer(_timer: WDFTIMER) {
+    // Non-blocking `try_read` so `device_d0_exit` / `device_release_hardware` / `device_cleanup`
+    // holding `POWER_GATE.write()` while calling `WdfTimerStop(..., Wait=TRUE)` never deadlocks,
+    // and this tick cannot invoke IddCx DDIs during power-down or device removal.
+    let _power = match crate::adapter::POWER_GATE.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
     if !crate::adapter::powered() {
         return;
     }

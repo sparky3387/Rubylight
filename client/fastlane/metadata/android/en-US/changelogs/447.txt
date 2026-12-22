@@ -1,0 +1,6 @@
+• Hibernate PC from the PC menu when supported by the host.
+• USB forwarding can hide unwanted devices, stops Android TV built-in prompts, and handles dongles that stall configuration reads.
+• Already-connected BLE Steam Controllers recover input on stream start and resume.
+• Stream stop sends disconnect before decoder cleanup.
+• Smoother swipes in Android’s Lowest latency mode, especially at 120 fps on a 120 Hz screen.
+• Nightjar retries lost recovery requests when video stops arriving.

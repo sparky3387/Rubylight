@@ -390,3 +390,615 @@ fn target_prefilter_and_image_path_cache_skip_redundant_lookups() {
     assert_eq!(second, first);
     assert_eq!(reused.as_deref(), Some(r"C:\Game\reused.exe"));
 }
+
+#[test]
+fn recover_from_journal_caps_size_and_requires_matching_session() {
+    let dir = std::env::temp_dir().join(format!("lossless-nb5-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("Settings.xml");
+    let options = butterpollo_media_policy::lossless::options(
+        &serde_json::json!({"frame-generation-mode": "lossless-scaling", "lossless-scaling-profile": "recommended"}),
+        &butterpollo_config::config::Config::default(),
+        120.,
+    )
+    .unwrap();
+    let with_ours = with_profile(SETTINGS, &options.profile, "game.exe").unwrap();
+    let journal_lock = Mutex::new(0);
+
+    // 1. Oversized journal (> MAX_JOURNAL_BYTES) is rejected without reading unboundedly or closing anything.
+    std::fs::write(&settings, with_ours.as_bytes()).unwrap();
+    std::fs::write(journal_path(&settings), vec![b' '; MAX_JOURNAL_BYTES + 1]).unwrap();
+    let mut closed = Vec::new();
+    let err = recover_from_journal_with_lock(
+        &settings,
+        Some(1),
+        |p, s| closed.push((p.to_path_buf(), s)),
+        &journal_lock,
+    )
+    .unwrap_err();
+    assert!(format!("{err:#}").contains("limit"), "{err:#}");
+    assert!(closed.is_empty());
+
+    // 2. Journal targeting another Windows session must NOT close that session's process.
+    write_journal(
+        &settings,
+        &SettingsJournal {
+            program: dir.join("LosslessScaling.exe"),
+            session: 99,
+        },
+    )
+    .unwrap();
+    recover_from_journal_with_lock(
+        &settings,
+        Some(1),
+        |p, s| closed.push((p.to_path_buf(), s)),
+        &journal_lock,
+    )
+    .unwrap();
+    assert!(closed.is_empty(), "mismatched session must not close");
+    assert!(!journal_path(&settings).exists());
+    assert!(!std::fs::read_to_string(&settings).unwrap().contains(TITLE));
+
+    // 3. Matching session DOES call `close` before stripping profile.
+    std::fs::write(&settings, with_ours.as_bytes()).unwrap();
+    write_journal(
+        &settings,
+        &SettingsJournal {
+            program: dir.join("LosslessScaling.exe"),
+            session: 2,
+        },
+    )
+    .unwrap();
+    recover_from_journal_with_lock(
+        &settings,
+        Some(2),
+        |p, s| closed.push((p.to_path_buf(), s)),
+        &journal_lock,
+    )
+    .unwrap();
+    assert_eq!(closed, vec![(dir.join("LosslessScaling.exe"), 2)]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn recover_from_journal_skips_while_session_is_active() {
+    let dir = std::env::temp_dir().join(format!("lossless-active-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("Settings.xml");
+    std::fs::write(&settings, SETTINGS).unwrap();
+
+    let options = butterpollo_media_policy::lossless::options(
+        &serde_json::json!({"frame-generation-mode": "lossless-scaling", "lossless-scaling-profile": "recommended"}),
+        &butterpollo_config::config::Config::default(),
+        120.,
+    )
+    .unwrap();
+    let applied = Mutex::new(None);
+    let journal_lock = Mutex::new(0);
+    let program = dir.join("LosslessScaling.exe");
+
+    // Failed initial write does not claim an active owner.
+    assert!(
+        apply_settings_and_journal_with_lock(
+            &options,
+            &program,
+            &settings,
+            7,
+            "launcher.exe",
+            &applied,
+            |_, _| bail!("write failed"),
+            &journal_lock,
+        )
+        .is_err()
+    );
+    assert_eq!(*journal_lock.lock().unwrap(), 0);
+
+    // Live session applies profile and journal: owner count becomes 1.
+    apply_settings_and_journal_with_lock(
+        &options,
+        &program,
+        &settings,
+        7,
+        "launcher.exe",
+        &applied,
+        write_settings,
+        &journal_lock,
+    )
+    .unwrap();
+    assert_eq!(*journal_lock.lock().unwrap(), 1);
+
+    // Retargeting within the same session keeps owner count at 1.
+    apply_settings_and_journal_with_lock(
+        &options,
+        &program,
+        &settings,
+        7,
+        "game.exe",
+        &applied,
+        write_settings,
+        &journal_lock,
+    )
+    .unwrap();
+    assert_eq!(*journal_lock.lock().unwrap(), 1);
+
+    // Detached startup recovery running while the session is active must skip completely:
+    // never call `close`, never strip `Settings.xml`, and never delete the journal.
+    let mut closed = Vec::new();
+    recover_from_journal_with_lock(
+        &settings,
+        Some(7),
+        |p, s| closed.push((p.to_path_buf(), s)),
+        &journal_lock,
+    )
+    .unwrap();
+    assert!(closed.is_empty(), "live session must not be closed");
+    assert!(
+        journal_path(&settings).exists(),
+        "live journal must survive"
+    );
+    assert!(
+        std::fs::read_to_string(&settings).unwrap().contains(TITLE),
+        "live profile must stay in Settings.xml"
+    );
+
+    // Cleanup decrements owner count back to 0, closes, restores Settings.xml, and removes journal.
+    let live = applied.lock().unwrap().take().unwrap();
+    cleanup_applied_with(&live, &journal_lock, |p, s| {
+        closed.push((p.to_path_buf(), s))
+    })
+    .unwrap();
+    assert_eq!(*journal_lock.lock().unwrap(), 0);
+    assert_eq!(closed, vec![(program.clone(), 7)]);
+    assert!(!journal_path(&settings).exists());
+    assert!(!std::fs::read_to_string(&settings).unwrap().contains(TITLE));
+
+    // Once idle (owner count == 0), orphaned crash recovery runs normally.
+    let with_ours = with_profile(SETTINGS, &options.profile, "game.exe").unwrap();
+    std::fs::write(&settings, with_ours.as_bytes()).unwrap();
+    write_journal(
+        &settings,
+        &SettingsJournal {
+            program: program.clone(),
+            session: 7,
+        },
+    )
+    .unwrap();
+    closed.clear();
+    recover_from_journal_with_lock(
+        &settings,
+        Some(7),
+        |p, s| closed.push((p.to_path_buf(), s)),
+        &journal_lock,
+    )
+    .unwrap();
+    assert_eq!(closed, vec![(program, 7)]);
+    assert!(!journal_path(&settings).exists());
+    assert!(!std::fs::read_to_string(&settings).unwrap().contains(TITLE));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn apply_settings_and_journal_rolls_back_applied_on_write_failure() {
+    let dir = std::env::temp_dir().join(format!("lossless-nb6-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let settings = dir.join("Settings.xml");
+    std::fs::write(&settings, SETTINGS).unwrap();
+
+    let options = butterpollo_media_policy::lossless::options(
+        &serde_json::json!({"frame-generation-mode": "lossless-scaling", "lossless-scaling-profile": "recommended"}),
+        &butterpollo_config::config::Config::default(),
+        120.,
+    )
+    .unwrap();
+    let applied = Mutex::new(None);
+    let journal_lock = Mutex::new(0);
+    let program = dir.join("LosslessScaling.exe");
+
+    // 1. Initial apply fails during `write_settings`: `applied` must remain `None` and the
+    // journal must be removed so teardown never kills an unrelated Lossless Scaling process.
+    let err = apply_settings_and_journal_with_lock(
+        &options,
+        &program,
+        &settings,
+        1,
+        "launcher.exe",
+        &applied,
+        |_, _| bail!("injected write failure"),
+        &journal_lock,
+    )
+    .unwrap_err();
+    assert!(
+        format!("{err:#}").contains("injected write failure"),
+        "{err:#}"
+    );
+    assert!(
+        applied.lock().unwrap().is_none(),
+        "applied must remain None when initial write_settings fails"
+    );
+    assert!(
+        !journal_path(&settings).exists(),
+        "journal must be removed when initial write_settings fails"
+    );
+
+    // 2. Successful initial apply populates `applied` and writes `Settings.xml` + journal;
+    // a subsequent retarget write failure keeps `applied` and the journal so teardown still
+    // cleans up the first profile.
+    apply_settings_and_journal_with_lock(
+        &options,
+        &program,
+        &settings,
+        1,
+        "launcher.exe",
+        &applied,
+        write_settings,
+        &journal_lock,
+    )
+    .unwrap();
+    assert!(applied.lock().unwrap().is_some());
+    assert!(journal_path(&settings).exists());
+
+    assert!(
+        apply_settings_and_journal_with_lock(
+            &options,
+            &program,
+            &settings,
+            1,
+            "game.exe",
+            &applied,
+            |_, _| bail!("retarget write failure"),
+            &journal_lock,
+        )
+        .is_err()
+    );
+    assert!(applied.lock().unwrap().is_some());
+    assert!(journal_path(&settings).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn monitor_with_keeps_transient_launcher_folder_fallback_without_resleeping() {
+    use std::sync::atomic::AtomicUsize;
+
+    type ApplyLog = Arc<Mutex<Vec<(u32, Option<String>)>>>;
+
+    struct TransientLauncherOps {
+        applies: ApplyLog,
+        launch_waits: Arc<AtomicUsize>,
+        phase: Arc<AtomicUsize>,
+        ticks: Arc<std::sync::atomic::AtomicU64>,
+    }
+    impl MonitorOps for TransientLauncherOps {
+        fn processes(&self) -> Result<Vec<butterpollo_session::steam::Process>> {
+            let phase = self.phase.load(Ordering::Acquire);
+            if phase == 0 {
+                Ok(vec![butterpollo_session::steam::Process {
+                    pid: 10,
+                    parent: 0,
+                    started: 1,
+                    name: "launcher.exe".into(),
+                }])
+            } else {
+                // Launcher exited; game runs from the same folder (`folder()` returns None).
+                Ok(vec![butterpollo_session::steam::Process {
+                    pid: 20,
+                    parent: 10,
+                    started: 2,
+                    name: "game.exe".into(),
+                }])
+            }
+        }
+        fn image_path(&self, pid: u32) -> Option<String> {
+            match pid {
+                10 => Some(r"C:\Games\MyGame\launcher.exe".into()),
+                20 => Some(r"C:\Games\MyGame\game.exe".into()),
+                _ => None,
+            }
+        }
+        fn has_window(&self, _pid: u32) -> bool {
+            true
+        }
+        fn usage(&self, pid: u32) -> Option<(u64, u64, u64)> {
+            let tick = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+            match pid {
+                10 => Some((1, tick * 1_000_000, 32 * 1024 * 1024)),
+                20 => Some((2, tick * 2_000_000, 256 * 1024 * 1024)),
+                _ => None,
+            }
+        }
+        fn is_alive(&self, pid: u32, _started: u64) -> bool {
+            let phase = self.phase.load(Ordering::Acquire);
+            (phase == 0 && pid == 10) || (phase >= 1 && pid == 20)
+        }
+        fn wait(&self, stop: &AtomicBool, duration: Duration) -> bool {
+            if duration >= Duration::from_millis(50) {
+                self.launch_waits.fetch_add(1, Ordering::Relaxed);
+            }
+            std::thread::sleep(duration.min(Duration::from_millis(2)));
+            !stop.load(Ordering::Acquire)
+        }
+        fn apply(&mut self, game: &Sample, folder: Option<&str>) -> Result<()> {
+            self.applies
+                .lock()
+                .unwrap()
+                .push((game.process.pid, folder.map(str::to_owned)));
+            Ok(())
+        }
+    }
+
+    let applies = Arc::new(Mutex::new(Vec::new()));
+    let launch_waits = Arc::new(AtomicUsize::new(0));
+    let phase = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let applies_bg = applies.clone();
+    let phase_bg = phase.clone();
+    let stop_bg = stop.clone();
+
+    let driver = std::thread::spawn(move || {
+        while applies_bg.lock().unwrap().is_empty() {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        phase_bg.store(1, Ordering::Release);
+        while applies_bg.lock().unwrap().len() < 2 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        stop_bg.store(true, Ordering::Release);
+    });
+
+    let mut ops = TransientLauncherOps {
+        applies: applies.clone(),
+        launch_waits: launch_waits.clone(),
+        phase,
+        ticks: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+    };
+    let known = HashSet::new();
+    monitor_with(
+        &known,
+        0,
+        &|| None,
+        &stop,
+        None,
+        1,
+        Duration::from_millis(8),
+        Duration::from_millis(2),
+        Duration::from_millis(60),
+        &mut ops,
+    )
+    .unwrap();
+    driver.join().unwrap();
+
+    assert_eq!(
+        *applies.lock().unwrap(),
+        vec![(10, None), (20, Some(r"C:\Games\MyGame".into())),]
+    );
+    assert_eq!(
+        launch_waits.load(Ordering::Acquire),
+        1,
+        "transient launcher exit must keep current fallback and skip second launch_delay"
+    );
+}
+
+mod hsc10_tests {
+    use super::super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    const SETTINGS: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<Settings>
+  <Hotkey>S</Hotkey>
+  <HotkeyModifierKeys>Control, Alt</HotkeyModifierKeys>
+  <GameProfiles>
+    <Profile>
+      <Title>Default</Title>
+      <ScaleType>LS1</ScaleType>
+    </Profile>
+  </GameProfiles>
+</Settings>"#;
+
+    #[test]
+    fn negative_caches_unreadable_pids_until_evicted_and_retargets_persistent_launcher() {
+        struct MockOps {
+            scans: Arc<AtomicUsize>,
+            probes: Arc<AtomicUsize>,
+            applies: Arc<Mutex<Vec<u32>>>,
+            launch_waits: Arc<AtomicUsize>,
+            ticks: Arc<std::sync::atomic::AtomicU64>,
+            spawn_game: Arc<AtomicBool>,
+        }
+        impl MonitorOps for MockOps {
+            fn processes(&self) -> Result<Vec<butterpollo_session::steam::Process>> {
+                self.scans.fetch_add(1, Ordering::Relaxed);
+                let mut list = vec![
+                    butterpollo_session::steam::Process {
+                        pid: 100,
+                        parent: 0,
+                        started: 1,
+                        name: "anticheat.exe".into(),
+                    },
+                    butterpollo_session::steam::Process {
+                        pid: 200,
+                        parent: 0,
+                        started: 1,
+                        name: "launcher.exe".into(),
+                    },
+                ];
+                if self.spawn_game.load(Ordering::Acquire) {
+                    list.push(butterpollo_session::steam::Process {
+                        pid: 201,
+                        parent: 200,
+                        started: 2,
+                        name: "game.exe".into(),
+                    });
+                }
+                Ok(list)
+            }
+            fn image_path(&self, pid: u32) -> Option<String> {
+                self.probes.fetch_add(1, Ordering::Relaxed);
+                match pid {
+                    200 => Some(r"C:\Game\launcher.exe".into()),
+                    201 => Some(r"C:\Game\game.exe".into()),
+                    _ => None,
+                }
+            }
+            fn has_window(&self, _pid: u32) -> bool {
+                true
+            }
+            fn usage(&self, pid: u32) -> Option<(u64, u64, u64)> {
+                let tick = self.ticks.fetch_add(1, Ordering::Relaxed) + 1;
+                match pid {
+                    200 => Some((1, 1_000_000 + tick * 100, 16 * 1024 * 1024)),
+                    201 => Some((2, tick * 10_000_000, 512 * 1024 * 1024)),
+                    _ => None,
+                }
+            }
+            fn is_alive(&self, _pid: u32, _started: u64) -> bool {
+                // Persistent launcher stays alive after spawning the game.
+                true
+            }
+            fn wait(&self, stop: &AtomicBool, duration: Duration) -> bool {
+                if duration >= Duration::from_millis(50) {
+                    self.launch_waits.fetch_add(1, Ordering::Relaxed);
+                }
+                std::thread::sleep(duration.min(Duration::from_millis(2)));
+                !stop.load(Ordering::Acquire)
+            }
+            fn apply(&mut self, game: &Sample, _folder: Option<&str>) -> Result<()> {
+                self.applies.lock().unwrap().push(game.process.pid);
+                Ok(())
+            }
+        }
+
+        let mut cache: HashMap<(u32, u64), Option<String>> = HashMap::new();
+        let mut misses = 0usize;
+        assert_eq!(
+            cached_image_path_entry(&mut cache, (99, 1), |_| {
+                misses += 1;
+                None
+            }),
+            None
+        );
+        assert_eq!(
+            cached_image_path_entry(&mut cache, (99, 1), |_| {
+                misses += 1;
+                Some("late.exe".into())
+            }),
+            None
+        );
+        assert_eq!(
+            misses, 1,
+            "None result must be negative-cached per PID identity"
+        );
+
+        let scans = Arc::new(AtomicUsize::new(0));
+        let probes = Arc::new(AtomicUsize::new(0));
+        let applies = Arc::new(Mutex::new(Vec::new()));
+        let launch_waits = Arc::new(AtomicUsize::new(0));
+        let spawn_game = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
+        let applies_bg = applies.clone();
+        let spawn_bg = spawn_game.clone();
+
+        let stopper = std::thread::spawn(move || {
+            while applies_bg.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            spawn_bg.store(true, Ordering::Release);
+            while applies_bg.lock().unwrap().len() < 2 {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            stop_bg.store(true, Ordering::Release);
+        });
+
+        let mut ops = MockOps {
+            scans: scans.clone(),
+            probes: probes.clone(),
+            applies: applies.clone(),
+            launch_waits: launch_waits.clone(),
+            ticks: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            spawn_game,
+        };
+        let known = HashSet::new();
+        monitor_with(
+            &known,
+            0,
+            &|| None,
+            &stop,
+            None,
+            1,
+            Duration::from_millis(8),
+            Duration::from_millis(2),
+            Duration::from_millis(60),
+            &mut ops,
+        )
+        .unwrap();
+        stopper.join().unwrap();
+        assert_eq!(*applies.lock().unwrap(), vec![200, 201]);
+        assert_eq!(
+            launch_waits.load(Ordering::Acquire),
+            1,
+            "retargeting from a live persistent launcher must skip launch_delay"
+        );
+        assert!(
+            probes.load(Ordering::Acquire) < scans.load(Ordering::Acquire) * 2,
+            "negative caching should avoid probing every PID on every tick"
+        );
+    }
+
+    #[test]
+    fn session_drop_and_crash_journal_restore_settings_idempotently() {
+        let dir = std::env::temp_dir().join(format!("lossless-hsc10-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("Settings.xml");
+        let options = butterpollo_media_policy::lossless::options(
+            &serde_json::json!({"frame-generation-mode": "lossless-scaling", "lossless-scaling-profile": "recommended"}),
+            &butterpollo_config::config::Config::default(),
+            120.,
+        )
+        .unwrap();
+        let with_ours = with_profile(SETTINGS, &options.profile, "game.exe").unwrap();
+        std::fs::write(&settings, with_ours.as_bytes()).unwrap();
+        let program = dir.join("MissingLosslessScaling.exe");
+
+        // Drop without calling `stop()` still restores `Settings.xml` and removes the journal.
+        write_journal(
+            &settings,
+            &SettingsJournal {
+                program: program.clone(),
+                session: 0,
+            },
+        )
+        .unwrap();
+        let session = Session {
+            stop: Arc::new(AtomicBool::new(false)),
+            applied: Arc::new(Mutex::new(Some(Applied {
+                settings: settings.clone(),
+                program,
+                session: 0,
+            }))),
+            worker: None,
+        };
+        drop(session);
+        let restored = std::fs::read_to_string(&settings).unwrap();
+        assert!(!restored.contains(TITLE), "{restored}");
+        assert!(!journal_path(&settings).exists());
+
+        // Crash recovery strips an orphaned profile when journal survives a hard crash.
+        std::fs::write(&settings, with_ours.as_bytes()).unwrap();
+        write_journal(
+            &settings,
+            &SettingsJournal {
+                program: dir.join("LosslessScaling.exe"),
+                session: 0,
+            },
+        )
+        .unwrap();
+        recover_from_journal(&settings).unwrap();
+        let recovered = std::fs::read_to_string(&settings).unwrap();
+        assert!(!recovered.contains(TITLE), "{recovered}");
+        assert!(!journal_path(&settings).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

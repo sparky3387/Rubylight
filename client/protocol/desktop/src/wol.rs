@@ -3,7 +3,7 @@
 
 pub use nightjar_core::wol::{WakeStep as Step, WakeWait, Wakes, targets};
 
-use nightjar_core::wol::{Links, WakeHost, plan, send_udp};
+use nightjar_core::wol::{Links, WakeHost, prepare};
 use nightjar_desktop_config::config::HostRecord;
 
 fn read_links() -> Links {
@@ -37,8 +37,7 @@ pub fn wake(host: &HostRecord) -> Result<(), String> {
         own_wake_macs: &host.own_wake_macs,
         fallback_http_port: host.http_port,
     };
-    let plan = plan(&wake_host, &read_links())?;
-    send_udp(&plan)
+    prepare(&wake_host, &read_links())?.send()
 }
 
 fn collect_endpoints(host: &HostRecord) -> Vec<(String, u16)> {
@@ -48,8 +47,15 @@ fn collect_endpoints(host: &HostRecord) -> Vec<(String, u16)> {
         if trimmed.is_empty() {
             return;
         }
-        let port = if port == 0 { nightjar_core::http::DEFAULT_HTTP_PORT } else { port };
-        if !out.iter().any(|(a, p): &(String, u16)| a.eq_ignore_ascii_case(trimmed) && *p == port) {
+        let port = if port == 0 {
+            nightjar_core::http::DEFAULT_HTTP_PORT
+        } else {
+            port
+        };
+        if !out
+            .iter()
+            .any(|(a, p): &(String, u16)| a.eq_ignore_ascii_case(trimmed) && *p == port)
+        {
             out.push((trimmed.to_owned(), port));
         }
     };
@@ -92,11 +98,26 @@ mod tests {
             other_addresses: vec!["10.0.0.10".into(), "192.168.1.10".into()],
             remote_address: Some("203.0.113.5".into()),
             pinned_address: Some("198.51.100.7".into()),
-            local_endpoint: Some(EndpointSlot { address: "192.168.1.11".into(), port: 47989 }),
-            manual_endpoint: Some(EndpointSlot { address: "10.0.0.11".into(), port: 47990 }),
-            ipv6_endpoint: Some(EndpointSlot { address: "2001:db8::1".into(), port: 47989 }),
-            remote_endpoint: Some(EndpointSlot { address: "203.0.113.5".into(), port: 47989 }),
-            pinned_endpoint: Some(EndpointSlot { address: "198.51.100.8".into(), port: 48010 }),
+            local_endpoint: Some(EndpointSlot {
+                address: "192.168.1.11".into(),
+                port: 47989,
+            }),
+            manual_endpoint: Some(EndpointSlot {
+                address: "10.0.0.11".into(),
+                port: 47990,
+            }),
+            ipv6_endpoint: Some(EndpointSlot {
+                address: "2001:db8::1".into(),
+                port: 47989,
+            }),
+            remote_endpoint: Some(EndpointSlot {
+                address: "203.0.113.5".into(),
+                port: 47989,
+            }),
+            pinned_endpoint: Some(EndpointSlot {
+                address: "198.51.100.8".into(),
+                port: 48010,
+            }),
             ..Default::default()
         };
         let got = collect_endpoints(&host);

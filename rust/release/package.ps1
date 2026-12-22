@@ -6,8 +6,8 @@ param(
     [ValidateSet('debug', 'release')][string]$ProfileName = 'release'
 )
 $ErrorActionPreference = 'Stop'
-$Distribution = (Resolve-Path -LiteralPath $Distribution).ProviderPath
-$TargetDirectory = (Resolve-Path -LiteralPath $TargetDirectory).ProviderPath
+$Distribution = (Resolve-Path -LiteralPath $Distribution).ProviderPath.TrimEnd('\', '/')
+$TargetDirectory = (Resolve-Path -LiteralPath $TargetDirectory).ProviderPath.TrimEnd('\', '/')
 # This is run again after signing the individual binaries. Never hash the old
 # manifest into the new manifest, and only then build the archive and installer.
 $manifestPath = Join-Path $Distribution 'manifest.json'

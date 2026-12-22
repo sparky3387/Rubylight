@@ -1,9 +1,9 @@
 import { api, type CoopSession } from '../../lib/api';
-import { endConfirmation, joinSteps, removeConfirmation, type Invitee, type Seat } from '../../lib/coop-view';
+import { endConfirmation, removeConfirmation, type Invitee, type Seat } from '../../lib/coop-view';
 import { confirm } from '../../lib/feedback.svelte';
 
 /** Runs one card action: marks it busy, says how it went and reloads the card. */
-export type Run = (action: string, task: () => Promise<unknown>, done: string, failure: string) => Promise<void>;
+export type Run = (action: string, task: () => Promise<unknown>, failure: string) => Promise<void>;
 
 /**
  * The co-op card's buttons. Remove and End ask first, and a cancelled question sends nothing.
@@ -14,19 +14,13 @@ export function cardActions(session: () => CoopSession, run: Run) {
     async remove(seat: Seat) {
       const current = session();
       if (!(await confirm(removeConfirmation(seat)))) return;
-      await run(
-        `remove:${seat.slot}`,
-        () => api.coop.kick(current.id, seat.slot),
-        `${seat.name ?? seat.label} left ${current.title}.`,
-        'Removing the player failed',
-      );
+      await run(`remove:${seat.slot}`, () => api.coop.kick(current.id, seat.slot), 'Removing the player failed');
     },
     async letJoin(device: Invitee) {
       const current = session();
       await run(
         `join:${device.uuid}`,
         () => api.clients.update({ uuid: device.uuid, coop_join: true }),
-        `${device.name} can join. ${joinSteps(current)}`,
         `Letting ${device.name} join failed`,
       );
     },
@@ -37,7 +31,6 @@ export function cardActions(session: () => CoopSession, run: Run) {
       await run(
         'end',
         () => api.coop.end(current.id),
-        background ? `The background stream of ${current.title} is ending.` : `Co-op in ${current.title} is ending.`,
         background ? 'Ending the stream failed' : 'Ending co-op failed',
       );
     },

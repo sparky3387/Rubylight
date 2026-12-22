@@ -46,13 +46,12 @@ public class ConsoleModePreference extends MaterialSwitchPreference {
     @Override
     protected boolean persistBoolean(boolean value) {
         if (binding) return true;
-        boolean stored = PreferenceManager.getDefaultSharedPreferences(getContext()).edit()
+        PreferenceManager.getDefaultSharedPreferences(getContext()).edit()
                 .putBoolean(HomeSettings.PREF_KEY, value)
                 // Both directions name the screen this row is; Turn off opens the PC list, not a game.
                 .putString(com.limelight.console.OpenPlay.SETTING,
                         StartScreenChoice.openFor(value ? StartScreenChoice.HOME : StartScreenChoice.PCS))
-                .commit();
-        if (!stored) com.limelight.LimeLog.warning("Console mode: the choice could not be saved");
-        return stored;
+                .apply();
+        return true;
     }
 }

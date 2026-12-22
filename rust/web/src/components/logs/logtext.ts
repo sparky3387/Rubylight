@@ -19,15 +19,168 @@ const RECORD = /^(\d{4}-\d\d-\d\dT\S+)\s+(TRACE|DEBUG|INFO|WARN|ERROR)\b/;
 
 let nextId = 1;
 
+function isDigit(code: number): boolean {
+  return code >= 48 && code <= 57;
+}
+
+function isAsciiSpace(code: number): boolean {
+  return code === 32 || (code >= 9 && code <= 13);
+}
+
+function isWordChar(code: number): boolean {
+  return (
+    (code >= 48 && code <= 57) ||
+    (code >= 65 && code <= 90) ||
+    (code >= 97 && code <= 122) ||
+    code === 95
+  );
+}
+
+function matchLevel(text: string, at: number, len: number): Level | null {
+  const c0 = text.charCodeAt(at);
+  if (c0 === 73) {
+    // INFO
+    if (
+      at + 4 <= len &&
+      text.charCodeAt(at + 1) === 78 &&
+      text.charCodeAt(at + 2) === 70 &&
+      text.charCodeAt(at + 3) === 79 &&
+      (at + 4 === len || !isWordChar(text.charCodeAt(at + 4)))
+    ) {
+      return 'INFO';
+    }
+    return null;
+  }
+  if (c0 === 87) {
+    // WARN
+    if (
+      at + 4 <= len &&
+      text.charCodeAt(at + 1) === 65 &&
+      text.charCodeAt(at + 2) === 82 &&
+      text.charCodeAt(at + 3) === 78 &&
+      (at + 4 === len || !isWordChar(text.charCodeAt(at + 4)))
+    ) {
+      return 'WARN';
+    }
+    return null;
+  }
+  if (c0 === 69) {
+    // ERROR
+    if (
+      at + 5 <= len &&
+      text.charCodeAt(at + 1) === 82 &&
+      text.charCodeAt(at + 2) === 82 &&
+      text.charCodeAt(at + 3) === 79 &&
+      text.charCodeAt(at + 4) === 82 &&
+      (at + 5 === len || !isWordChar(text.charCodeAt(at + 5)))
+    ) {
+      return 'ERROR';
+    }
+    return null;
+  }
+  if (c0 === 68) {
+    // DEBUG
+    if (
+      at + 5 <= len &&
+      text.charCodeAt(at + 1) === 69 &&
+      text.charCodeAt(at + 2) === 66 &&
+      text.charCodeAt(at + 3) === 85 &&
+      text.charCodeAt(at + 4) === 71 &&
+      (at + 5 === len || !isWordChar(text.charCodeAt(at + 5)))
+    ) {
+      return 'DEBUG';
+    }
+    return null;
+  }
+  if (c0 === 84) {
+    // TRACE
+    if (
+      at + 5 <= len &&
+      text.charCodeAt(at + 1) === 82 &&
+      text.charCodeAt(at + 2) === 65 &&
+      text.charCodeAt(at + 3) === 67 &&
+      text.charCodeAt(at + 4) === 69 &&
+      (at + 5 === len || !isWordChar(text.charCodeAt(at + 5)))
+    ) {
+      return 'TRACE';
+    }
+  }
+  return null;
+}
+
 /** Parse complete lines; `previous` is the level of the line before the first one. */
 export function parse(raw: string[], previous: Level | null): LogLine[] {
   let level = previous;
-  return raw.map((line) => {
-    const text = line.replace(ANSI, '').replace(/\r$/, '');
-    const record = RECORD.exec(text);
-    if (record) level = record[2] as Level;
-    return { id: nextId++, text, level, time: record?.[1]?.length ?? 0 };
-  });
+  const count = raw.length;
+  const out = new Array<LogLine>(count);
+  for (let i = 0; i < count; i++) {
+    const line = raw[i]!;
+    let text = line.indexOf('\x1b') !== -1 ? line.replace(ANSI, '') : line;
+    if (text.length > 0 && text.charCodeAt(text.length - 1) === 13) {
+      text = text.slice(0, -1);
+    }
+    let time = 0;
+    const len = text.length;
+    if (
+      len >= 17 &&
+      text.charCodeAt(4) === 45 &&
+      text.charCodeAt(7) === 45 &&
+      text.charCodeAt(10) === 84 &&
+      isDigit(text.charCodeAt(0)) &&
+      isDigit(text.charCodeAt(1)) &&
+      isDigit(text.charCodeAt(2)) &&
+      isDigit(text.charCodeAt(3)) &&
+      isDigit(text.charCodeAt(5)) &&
+      isDigit(text.charCodeAt(6)) &&
+      isDigit(text.charCodeAt(8)) &&
+      isDigit(text.charCodeAt(9))
+    ) {
+      let at = 11;
+      let fallback = false;
+      while (at < len) {
+        const c = text.charCodeAt(at);
+        if (c >= 128) {
+          fallback = true;
+          break;
+        }
+        if (isAsciiSpace(c)) break;
+        at++;
+      }
+      if (fallback) {
+        const record = RECORD.exec(text);
+        if (record) {
+          level = record[2] as Level;
+          time = record[1]!.length;
+        }
+      } else if (at > 11 && at < len) {
+        const timeEnd = at;
+        while (at < len) {
+          const c = text.charCodeAt(at);
+          if (c >= 128) {
+            fallback = true;
+            break;
+          }
+          if (!isAsciiSpace(c)) break;
+          at++;
+        }
+        if (fallback) {
+          const record = RECORD.exec(text);
+          if (record) {
+            level = record[2] as Level;
+            time = record[1]!.length;
+          }
+        } else if (at > timeEnd && at < len) {
+          const found = matchLevel(text, at, len);
+          if (found !== null) {
+            level = found;
+            time = timeEnd;
+          }
+        }
+      }
+    }
+    out[i] = { id: nextId++, text, level, time };
+  }
+  return out;
 }
 
 export function passes(line: LogLine, filter: LevelFilter): boolean {

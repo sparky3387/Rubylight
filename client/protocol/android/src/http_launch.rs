@@ -66,9 +66,15 @@ fn parse_launch_request(v: &Value) -> Result<LaunchRequest, Error> {
         });
     let hdr_calibration = v["hdr_calibration"].as_object().map(|c| {
         HdrCalibrationVolume {
-            min_millinits: c["min_millinits"].as_u64().unwrap_or(5).min(u16::MAX as u64) as u16,
+            min_millinits: c["min_millinits"]
+                .as_u64()
+                .unwrap_or(5)
+                .min(u16::MAX as u64) as u16,
             peak_nits: c["peak_nits"].as_u64().unwrap_or(1000).min(u16::MAX as u64) as u16,
-            max_fall_nits: c["max_fall_nits"].as_u64().unwrap_or(400).min(u16::MAX as u64) as u16,
+            max_fall_nits: c["max_fall_nits"]
+                .as_u64()
+                .unwrap_or(400)
+                .min(u16::MAX as u64) as u16,
         }
         .normalized()
     });

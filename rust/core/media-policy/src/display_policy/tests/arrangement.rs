@@ -329,10 +329,15 @@ fn shared_and_recreated_displays_keep_the_first_owners_original_primary() {
             Position { x: 1920, y: 0 }
         };
         assert_eq!(result[1].desired_position, first);
+        let gap = if arrangement == Arrangement::Isolated {
+            Arrangement::ISOLATED_GAP_PX
+        } else {
+            0
+        };
         assert_eq!(
             result[2].desired_position,
             Position {
-                x: first.x + 1920,
+                x: first.x + 1920 + gap,
                 y: first.y
             }
         );
@@ -422,13 +427,27 @@ fn several_streams_share_one_layout_without_overlapping() {
     assert_eq!(at(&extended, "physical"), (true, true, 0, 0));
     assert_eq!(at(&extended, "first"), (true, false, 1920, 0));
     assert_eq!(at(&extended, "second"), (true, false, 3840, 0));
-    // Isolated: streamed displays sit next to each other, away from the rest.
+    // Isolated: each additional streamed display is separated by
+    // Arrangement::ISOLATED_GAP_PX dead-zone away from the others so
+    // cursors/windows never bleed across.
     let isolated = Arrangement::Isolated
         .compose_all(&nodes, &targets, &[])
         .unwrap();
     assert_eq!(at(&isolated, "first"), (true, false, 64000, 64000));
-    assert_eq!(at(&isolated, "second"), (true, false, 65920, 64000));
+    assert_eq!(
+        at(&isolated, "second"),
+        (
+            true,
+            false,
+            64000 + 1920 + Arrangement::ISOLATED_GAP_PX,
+            64000
+        )
+    );
     assert_eq!(at(&isolated, "physical"), (true, true, 0, 0));
+    assert!(
+        at(&isolated, "second").2 >= at(&isolated, "first").2 + 1920 + Arrangement::ISOLATED_GAP_PX,
+        "isolated displays must never touch adjacent edges"
+    );
     // One target is the single-stream layout.
     let single = Arrangement::Exclusive
         .compose_all(&nodes, &targets[..1], &[])
@@ -478,5 +497,43 @@ fn remote_monitors_keep_pc_displays_on_and_honor_primary_only() {
         Some(Arrangement::Primary)
     );
     assert_eq!(layout("extended"), None);
-    assert_eq!(layout("extended_isolated"), None);
+    assert_eq!(layout("extended_isolated"), Some(Arrangement::Isolated));
+}
+
+#[test]
+fn multiple_isolated_displays_keep_dead_zone_gap_and_check_overflow() {
+    let nodes = vec![
+        node("physical", 0),
+        node("first", 1920),
+        node("second", 3840),
+        node("third", 5760),
+    ];
+    let targets = vec!["first".into(), "second".into(), "third".into()];
+    let isolated = Arrangement::Isolated
+        .compose_all(&nodes, &targets, &[])
+        .unwrap();
+    let x = |id: &str| {
+        isolated
+            .iter()
+            .find(|n| n.device_id == id)
+            .unwrap()
+            .desired_position
+            .x
+    };
+    assert_eq!(x("physical"), 0);
+    assert_eq!(x("first"), 64000);
+    assert_eq!(x("second"), 64000 + 1920 + Arrangement::ISOLATED_GAP_PX);
+    assert_eq!(
+        x("third"),
+        64000 + (1920 + Arrangement::ISOLATED_GAP_PX) * 2
+    );
+
+    // Overflowing width must return an error instead of saturating to an adjacent edge.
+    let mut huge = nodes;
+    huge[1].mode.width = u32::MAX;
+    assert!(
+        Arrangement::Isolated
+            .compose_all(&huge, &targets, &[])
+            .is_err()
+    );
 }

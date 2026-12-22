@@ -1,13 +1,14 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="title_gamepad_radial_wheel">Hold Start radial wheel</string>
-    <string name="summary_gamepad_radial_wheel">Hold Start to open an 8-sector quick wheel for Control Center, mouse mode, keyboard, HUD cycle, shortcuts, mic/clip, and cancelable disconnect. Short-tapping Start still goes to the game, with zero extra delay when off.</string>
+    <string name="summary_gamepad_radial_wheel">Hold Start for about 0.4 seconds to open the wheel. You can open Control Center, switch mouse mode, open the PC keyboard, change the performance overlay, take a screenshot, save a clip, mute the mic, or disconnect with a chance to cancel. A short press still goes to the game, with no added delay when the wheel is off.</string>
     <string name="radial_wheel_control_center">Control\nCenter</string>
     <string name="radial_wheel_mouse">Mouse</string>
     <string name="radial_wheel_keyboard">Keyboard</string>
     <string name="radial_wheel_hud">HUD</string>
     <string name="radial_wheel_win_key">Win</string>
     <string name="radial_wheel_game_bar">Game Bar</string>
+    <string name="radial_wheel_screenshot">Screenshot</string>
     <string name="radial_wheel_mic_mute">Mute Mic</string>
     <string name="radial_wheel_mic_unmute">Unmute\nMic</string>
     <string name="radial_wheel_save_clip">Save Clip</string>
@@ -48,4 +49,5 @@
     <string name="stick_calibration_reset_done">Stick calibration reset</string>
     <string name="stick_calibration_left_stick">Left stick</string>
     <string name="stick_calibration_right_stick">Right stick</string>
+    <string name="radial_wheel_unavailable">Unavailable</string>
 </resources>

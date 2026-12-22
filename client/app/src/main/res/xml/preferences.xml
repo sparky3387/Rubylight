@@ -92,7 +92,7 @@
             android:defaultValue="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_more_video">
-        <Preference android:key="more_video" android:title="@string/settings_more" android:persistent="false" />
+        <com.limelight.preferences.FoldPreference android:key="more_video" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_basic_settings">
         <!-- The one adaptive bitrate setting: The PC decides, Lower it sooner or Never: keep my bitrate. The choice
@@ -129,6 +129,11 @@
             android:key="hdr_calibration"
             android:title="@string/hdr_calibration_title"
             android:summary="@string/hdr_calibration_summary"
+            android:persistent="false" />
+        <Preference
+            android:key="color_lut"
+            android:title="@string/color_lut_title"
+            android:summary="@string/color_lut_summary"
             android:persistent="false" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_hdr_max_brightness"
@@ -222,7 +227,7 @@
             android:defaultValue="latency" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_more_display">
-        <Preference android:key="more_display" android:title="@string/settings_more" android:persistent="false" />
+        <com.limelight.preferences.FoldPreference android:key="more_display" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_display_refresh" android:title="@string/settings_category_refresh">
         <!-- V-Sync at a fraction of the refresh on a whole multiple of the stream (FramePacingPolicy.refreshesPerFrame). -->
@@ -230,6 +235,12 @@
             android:key="checkbox_fractional_vsync"
             android:title="@string/title_fractional_vsync"
             android:dialogMessage="@string/summary_fractional_vsync"
+            android:defaultValue="true" />
+        <!-- Display phase lock (0x5530): reports display latch timing to compatible hosts. -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_phase_lock"
+            android:title="@string/title_phase_lock"
+            android:dialogMessage="@string/summary_phase_lock"
             android:defaultValue="true" />
         <!-- Off, On or On, matched to the game: writes checkbox_reduce_refresh_rate and
              checkbox_content_rate_frame_rate (LowerRefreshChoice). The game's rate needs a host that sends frame
@@ -312,7 +323,7 @@
             android:defaultValue="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_more_input">
-        <Preference android:key="more_input" android:title="@string/settings_more" android:persistent="false" />
+        <com.limelight.preferences.FoldPreference android:key="more_input" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_input_settings" android:title="@string/settings_category_touch_mouse">
         <com.limelight.preferences.MaterialSwitchPreference
@@ -495,6 +506,13 @@
             android:dialogMessage="@string/summary_checkbox_right_alt_as_meta"
             android:defaultValue="false" />
         <com.limelight.preferences.MaterialListPreference
+            android:key="list_work_shortcut_mode"
+            android:title="@string/title_work_shortcut_mode"
+            android:dialogMessage="@string/summary_work_shortcut_mode"
+            android:entries="@array/work_shortcut_mode_names"
+            android:entryValues="@array/work_shortcut_mode_values"
+            android:defaultValue="smart" />
+        <com.limelight.preferences.MaterialListPreference
             android:key="list_pc_keyboard_layout"
             android:title="@string/pc_keyboard_layout_title"
             android:dialogMessage="@string/pc_keyboard_layout_summary"
@@ -630,7 +648,7 @@
             android:defaultValue="standard" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_more_controller">
-        <Preference android:key="more_controller" android:title="@string/settings_more" android:persistent="false" />
+        <com.limelight.preferences.FoldPreference android:key="more_controller" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_gamepad_settings" android:title="@string/category_gamepad_settings">
         <com.limelight.preferences.SeekBarPreference
@@ -826,11 +844,6 @@
             android:dialogMessage="@string/summary_usb_dualsense_haptics"
             android:defaultValue="false" />
         <com.limelight.preferences.MaterialSwitchPreference
-            android:key="checkbox_waveform_rumble_fallback"
-            android:title="@string/title_waveform_rumble_fallback"
-            android:dialogMessage="@string/summary_waveform_rumble_fallback"
-            android:defaultValue="false" />
-        <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_usb_switch_pro"
             android:title="@string/title_usb_switch_pro"
             android:dialogMessage="@string/summary_usb_switch_pro"
@@ -870,7 +883,7 @@
             android:defaultValue="true" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_more_audio">
-        <Preference android:key="more_audio" android:title="@string/settings_more" android:persistent="false" />
+        <com.limelight.preferences.FoldPreference android:key="more_audio" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_audio_settings">
         <com.limelight.preferences.MaterialListPreference
@@ -939,6 +952,13 @@
             android:title="@string/title_checkbox_audio_passthrough"
             android:dialogMessage="@string/summary_checkbox_audio_passthrough"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_audio_passthrough_format"
+            android:title="@string/title_list_audio_passthrough_format"
+            android:dialogMessage="@string/summary_list_audio_passthrough_format"
+            android:entries="@array/audio_passthrough_format_names"
+            android:entryValues="@array/audio_passthrough_format_values"
+            android:defaultValue="auto" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_audio_haptics"
             android:title="@string/title_checkbox_audio_haptics"
@@ -976,6 +996,12 @@
             android:max="100"
             android:defaultValue="15"
             android:text="%" />
+        <!-- Plays host waveform haptics (incl. the host's audio-to-haptics) as rumble; grouped with audio-to-haptics (#339). -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_waveform_rumble_fallback"
+            android:title="@string/title_waveform_rumble_fallback"
+            android:dialogMessage="@string/summary_waveform_rumble_fallback"
+            android:defaultValue="false" />
     </PreferenceCategory>
 
     <!-- Streaming -->
@@ -1005,7 +1031,7 @@
             android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_more_streaming">
-        <Preference android:key="more_streaming" android:title="@string/settings_more" android:persistent="false" />
+        <com.limelight.preferences.FoldPreference android:key="more_streaming" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_streaming_connection" android:title="@string/settings_category_connection">
         <com.limelight.preferences.MaterialSwitchPreference
@@ -1035,11 +1061,24 @@
             android:title="@string/title_jumbo_frames"
             android:dialogMessage="@string/summary_jumbo_frames"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_wifi_keepawake"
+            android:title="@string/title_wifi_keepawake"
+            android:dialogMessage="@string/summary_wifi_keepawake"
+            android:defaultValue="true" />
         <!-- Last resort after the local network, IPv6 and a forwarded port (InternetPlay, nightjar-core internet.rs). -->
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_internet_play"
             android:title="@string/title_internet_play"
             android:dialogMessage="@string/summary_internet_play"
+            android:defaultValue="true" />
+        <!-- Android only (the desktop test is manual-only): the automatic conntest after a
+             failed start, termination or manual add. The manual Test the network button is
+             not gated by it. Read by PreferenceReader, not the shared settings catalog. -->
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="conntest_auto"
+            android:title="@string/title_conntest_auto"
+            android:dialogMessage="@string/summary_conntest_auto"
             android:defaultValue="true" />
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_wake_on_lan"
@@ -1050,7 +1089,7 @@
             android:key="checkbox_disable_warnings"
             android:title="@string/title_checkbox_disable_warnings"
             android:dialogMessage="@string/summary_checkbox_disable_warnings"
-            android:defaultValue="false" />
+            android:defaultValue="true" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_streaming">
         <Preference
@@ -1111,7 +1150,7 @@
             android:summary="@string/summary_check_updates_now" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_more_app">
-        <Preference android:key="more_app" android:title="@string/settings_more" android:persistent="false" />
+        <com.limelight.preferences.FoldPreference android:key="more_app" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_ui_settings">
         <com.limelight.preferences.MaterialSwitchPreference
@@ -1137,6 +1176,11 @@
             android:key="checkbox_small_icon_mode"
             android:title="@string/title_checkbox_small_icon_mode"
             android:dialogMessage="@string/summary_checkbox_small_icon_mode" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_home_artwork"
+            android:title="@string/title_home_artwork"
+            android:dialogMessage="@string/summary_home_artwork"
+            android:defaultValue="true" />
         <!-- Lists the Debug section (StreamSettings.debugListed); a changed Debug setting lists it anyway. -->
         <com.limelight.preferences.MaterialSwitchPreference
             android:key="checkbox_show_debug_settings"
@@ -1182,12 +1226,19 @@
             android:key="checkbox_phone_performance_hints"
             android:title="@string/title_phone_performance_hints"
             android:dialogMessage="@string/summary_phone_performance_hints"
-            android:defaultValue="true" />
+            android:defaultValue="false" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_decoder_cpu_warmup"
+            android:title="@string/title_decoder_cpu_warmup"
+            android:dialogMessage="@string/summary_decoder_cpu_warmup"
+            android:entries="@array/decoder_cpu_warmup_names"
+            android:entryValues="@array/decoder_cpu_warmup_values"
+            android:defaultValue="off" />
         <!-- Shown on arm64 Adreno devices only, like the driver screen itself (GpuDriverStore.isSupported). -->
         <Preference android:key="gpu_driver" android:title="@string/gpu_driver_title" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_more_advanced">
-        <Preference android:key="more_advanced" android:title="@string/settings_more" android:persistent="false" />
+        <com.limelight.preferences.FoldPreference android:key="more_advanced" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_advanced_compatibility" android:title="@string/settings_category_compatibility">
         <!-- Off is still stored in checkbox_disable_hevc_low_latency; this key tells Auto from On
@@ -1204,6 +1255,29 @@
             android:title="@string/title_vulkan_render"
             android:dialogMessage="@string/summary_vulkan_render"
             android:defaultValue="false" />
+        <com.limelight.preferences.MaterialSwitchPreference
+            android:key="checkbox_vulkan_front_buffer"
+            android:title="@string/title_vulkan_front_buffer"
+            android:dialogMessage="@string/summary_vulkan_front_buffer"
+            android:defaultValue="false" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_mtk_low_latency_mode"
+            android:title="@string/title_mtk_low_latency_mode"
+            android:dialogMessage="@string/summary_mtk_low_latency_mode"
+            android:entries="@array/mtk_low_latency_mode_names"
+            android:entryValues="@array/mtk_low_latency_mode_values"
+            android:defaultValue="auto" />
+        <com.limelight.preferences.MaterialListPreference
+            android:key="list_low_latency_release_mode"
+            android:title="@string/title_low_latency_release_mode"
+            android:dialogMessage="@string/summary_low_latency_release_mode"
+            android:entries="@array/low_latency_release_mode_names"
+            android:entryValues="@array/low_latency_release_mode_values"
+            android:defaultValue="standard" />
+        <Preference
+            android:key="reset_vendor_key_hangs"
+            android:title="@string/title_reset_vendor_key_hangs"
+            android:persistent="false" />
     </PreferenceCategory>
 
     <!-- Debug: settings whose default is right for nearly everyone, kept for troubleshooting. -->
@@ -1227,7 +1301,7 @@
             android:defaultValue="host" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_more_debug">
-        <Preference android:key="more_debug" android:title="@string/settings_more" android:persistent="false" />
+        <com.limelight.preferences.FoldPreference android:key="more_debug" android:title="@string/settings_more" android:persistent="false" />
     </PreferenceCategory>
     <PreferenceCategory android:key="category_debug_diagnostics" android:title="@string/settings_category_diagnostics">
         <com.limelight.preferences.MaterialSwitchPreference

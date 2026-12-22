@@ -379,6 +379,66 @@ fn a_legacy_repair_that_failed_partway_is_finished_by_the_next_run() -> Result<(
     Ok(())
 }
 #[test]
+fn an_interrupted_import_is_wiped_only_when_no_rubylight_exists_yet() -> Result<()> {
+    // A setup that died mid-import left a partial profile that used to
+    // refuse every later setup. With the journal present, the previous
+    // host still there and no Rubylight service or entry yet, the retry
+    // wipes the partial profile and imports again.
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("Butterpollo");
+    let profile = root.join("config");
+    std::fs::create_dir_all(&profile)?;
+    let host = temp.path().join("Vibepollo");
+    let source = host.join("config");
+    std::fs::create_dir_all(&source)?;
+    std::fs::write(source.join("sunshine.conf"), b"port=47989\n")?;
+    let product = crate::detect::Product {
+        key: "{0A1B}".into(),
+        name: "Vibepollo".into(),
+        version: "1.0.0".into(),
+        location: Some(host.clone()),
+        uninstall: None,
+        quiet_uninstall: None,
+        msi: true,
+        root: windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+    };
+    begin_import(&profile, &source)?;
+    assert!(import_marker_path(&profile).is_file());
+    std::fs::write(profile.join("partial.json"), b"{")?;
+    let found = crate::detect::Found {
+        packages: vec![product.clone()],
+        ..Default::default()
+    };
+    recover_interrupted_import(&found, &profile)?;
+    assert!(
+        !profile.join("partial.json").exists(),
+        "partial profile kept"
+    );
+    assert!(!import_marker_path(&profile).exists(), "journal kept");
+    // The conservative half: once a Rubylight service exists, the same
+    // journal must never wipe what may be Rubylight's own settings.
+    std::fs::create_dir_all(&profile)?;
+    std::fs::write(profile.join("sunshine.conf"), b"partial")?;
+    begin_import(&profile, &source)?;
+    let installed = crate::detect::Found {
+        service_install: Some(host.clone()),
+        packages: vec![product],
+        ..Default::default()
+    };
+    recover_interrupted_import(&installed, &profile)?;
+    assert!(
+        profile.join("sunshine.conf").is_file(),
+        "installed profile was wiped"
+    );
+    // The settings stay, but the stale journal is cleared here too, so later
+    // setups do not re-report an import that will never resume.
+    assert!(
+        !import_marker_path(&profile).exists(),
+        "journal kept in the service-exists branch"
+    );
+    Ok(())
+}
+#[test]
 fn an_installed_profile_gone_after_setup_looked_is_an_error() -> Result<()> {
     // The repair found nothing to check and went on; the update then
     // made the profile with the permissions ProgramData gives everyone.

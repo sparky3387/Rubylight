@@ -3,10 +3,11 @@
 use std::time::Duration;
 
 use super::{
-    ADDITIVE_INCREASE, APP_LIMITED, Change, ChangeKind, Congestion, DECREASE_FACTOR, Decision,
-    FEC_ABSORBS, FORGET_CAPACITY, LOSS_CUT_GAP_US, LOSS_HIGH, LOSS_LOW, MAX_CUT, MIN_ADDITIVE_BPS,
-    MULTIPLICATIVE_INCREASE, NEAR_CAPACITY, PACE_FRACTION, PACE_HEADROOM, PACE_SAMPLES,
-    PACE_WINDOW_US, RECOVERED_FRACTION, RECOVERIES, RECOVERY_CAP_US, RateState, STALE_US,
+    ADDITIVE_INCREASE, APP_LIMITED, BaseDelay, Change, ChangeKind, Congestion, DECREASE_FACTOR,
+    Decision, FEC_ABSORBS, FORGET_CAPACITY, LOSS_CUT_GAP_US, LOSS_HIGH, LOSS_LOW, MAX_CUT,
+    MIN_ADDITIVE_BPS, MULTIPLICATIVE_INCREASE, NEAR_CAPACITY, PACE_FRACTION, PACE_HEADROOM,
+    PACE_PROBE_FACTOR, PACE_PROBE_US, PACE_SAMPLES, PACE_WINDOW_US, RECOVERED_FRACTION, RECOVERIES,
+    RECOVERY_CAP_US, RateState, STALE_US, Trendline,
 };
 
 impl Congestion {
@@ -30,9 +31,35 @@ impl Congestion {
             self.delay_bps = self.max_bps as f64;
             self.loss_bps = self.max_bps as f64;
             self.state = RateState::Hold;
+            self.inter.reset();
+            self.trend = Trendline::default();
+            self.acked.clear();
+            self.acked_received_sum = 0;
+            self.acked_sent_sum = 0;
+            self.sent_unacked = 0;
+            self.losses.clear();
+            self.losses_packets_sum = 0;
+            self.losses_lost_sum = 0;
+            self.last_arrival = None;
+            self.base_delay = BaseDelay::default();
+            self.capacity_bps = None;
             self.recovering = None;
             self.loss_fence_us = None;
-            return Decision::default();
+            self.bottleneck.clear();
+            self.bottleneck_bps = None;
+            self.last_bottleneck_us = None;
+            self.bottleneck_active = false;
+            return super::Decision::default();
+        }
+        if self.bottleneck_active
+            && self
+                .last_bottleneck_us
+                .is_none_or(|at| now_us.saturating_sub(at) > PACE_WINDOW_US + PACE_PROBE_US)
+        {
+            self.bottleneck.clear();
+            self.bottleneck_bps = None;
+            self.last_bottleneck_us = None;
+            self.bottleneck_active = false;
         }
         let before = self.target_bps();
         let acked = self.acked_bps();
@@ -47,7 +74,7 @@ impl Congestion {
         } else if target < self.max_bps {
             self.limited = true;
         }
-        Decision {
+        super::Decision {
             video_bps: (target < self.max_bps).then_some(target),
             pace_bps: self.pace_bps(now_us),
         }
@@ -121,10 +148,11 @@ impl Congestion {
     }
 
     fn loss_rate(&mut self, now_us: u64, dt: f64, before: u64, rtt_us: u64) {
+        let max_bps = self.max_bps as f64;
         let Some(loss) = self.loss() else {
-            if self.losses_packets_sum > 0 && self.losses_lost_sum == 0 {
-                self.loss_bps = (self.loss_bps * (1. + MULTIPLICATIVE_INCREASE).powf(dt))
-                    .min(self.max_bps as f64);
+            if self.losses_packets_sum > 0 && self.losses_lost_sum == 0 && self.loss_bps < max_bps {
+                self.loss_bps =
+                    (self.loss_bps * (1. + MULTIPLICATIVE_INCREASE).powf(dt)).min(max_bps);
             }
             return;
         };
@@ -145,9 +173,8 @@ impl Congestion {
                 self.counters.loss_cuts += 1;
                 self.note(ChangeKind::Loss, before, self.target_bps(), 0, loss);
             }
-        } else if loss < self.loss_recovery_threshold() {
-            self.loss_bps =
-                (self.loss_bps * (1. + MULTIPLICATIVE_INCREASE).powf(dt)).min(self.max_bps as f64);
+        } else if loss < self.loss_recovery_threshold() && self.loss_bps < max_bps {
+            self.loss_bps = (self.loss_bps * (1. + MULTIPLICATIVE_INCREASE).powf(dt)).min(max_bps);
         }
     }
 
@@ -168,17 +195,24 @@ impl Congestion {
     }
 
     pub(super) fn pace_bps(&self, now_us: u64) -> Option<u64> {
+        let est = self.bottleneck_bps?;
+        let target_floor = self.target_bps() as f64 * PACE_HEADROOM;
         let recent = self
             .bottleneck
             .iter()
-            .filter(|(at, _)| at + PACE_WINDOW_US >= now_us)
+            .filter(|(at, _)| at.saturating_add(PACE_WINDOW_US) >= now_us)
             .count();
-        if recent < PACE_SAMPLES {
-            return None;
+        if recent >= PACE_SAMPLES {
+            return Some((est * PACE_FRACTION).max(target_floor) as u64);
         }
-        let pace =
-            (self.bottleneck_bps? * PACE_FRACTION).max(self.target_bps() as f64 * PACE_HEADROOM);
-        Some(pace as u64)
+        if self.bottleneck_active
+            && self
+                .last_bottleneck_us
+                .is_some_and(|at| now_us.saturating_sub(at) <= PACE_WINDOW_US + PACE_PROBE_US)
+        {
+            return Some((est * PACE_PROBE_FACTOR).max(target_floor) as u64);
+        }
+        None
     }
 
     fn note(&mut self, kind: ChangeKind, from_bps: u64, to_bps: u64, acked_bps: u64, loss: f64) {
@@ -189,5 +223,62 @@ impl Congestion {
             acked_bps,
             loss,
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::congestion::{Feedback, PacketResult};
+
+    #[test]
+    fn stale_resets_windowed_state_while_preserving_cumulative_metrics() {
+        let mut cc = Congestion::new(2_000_000, 50_000_000);
+        let rtt = Duration::from_millis(10);
+        let packets: Vec<PacketResult> = (0..120)
+            .map(|i| PacketResult {
+                sent_us: i * 1_000,
+                arrival_us: (i % 20 != 0).then_some(i * 1_200 + 5_000),
+                wire_bytes: 1_200,
+            })
+            .collect();
+        cc.on_feedback(
+            120_000,
+            Feedback {
+                packets: &packets,
+                stride: 1,
+                late: 1,
+                skipped: 2,
+            },
+            64,
+        );
+        cc.capacity_bps = Some(20_000_000.);
+        cc.sent_unacked = 4_800;
+        let _ = cc.tick(120_000, rtt, 0);
+        let counters_before = cc.counters();
+        let delay_before = cc.stream_delay().count();
+        assert!(counters_before.reports > 0);
+        assert!(delay_before > 0);
+        assert!(!cc.acked.is_empty());
+        assert!(!cc.losses.is_empty());
+
+        let stale_at = 120_000 + STALE_US;
+        let decision = cc.tick(stale_at, rtt, 0);
+        assert_eq!(decision, Decision::default());
+        assert!(cc.acked.is_empty());
+        assert_eq!(cc.acked_received_sum, 0);
+        assert_eq!(cc.acked_sent_sum, 0);
+        assert_eq!(cc.sent_unacked, 0);
+        assert!(cc.losses.is_empty());
+        assert_eq!(cc.losses_packets_sum, 0);
+        assert_eq!(cc.losses_lost_sum, 0);
+        assert_eq!(cc.last_arrival, None);
+        assert_eq!(cc.capacity_bps, None);
+        assert_eq!(cc.usage(), crate::congestion::Usage::Normal);
+        assert_eq!(cc.target_bps(), 50_000_000);
+        // Cumulative diagnostics remain intact across roam/drop reset.
+        assert_eq!(cc.counters().reports, counters_before.reports);
+        assert_eq!(cc.counters().packets, counters_before.packets);
+        assert_eq!(cc.stream_delay().count(), delay_before);
     }
 }

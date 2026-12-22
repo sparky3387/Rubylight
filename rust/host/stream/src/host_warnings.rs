@@ -56,13 +56,17 @@ fn file_stamp(path: &Path) -> Option<std::io::Result<Option<FileStamp>>> {
     }
 }
 
-fn cache_store(path: &Path, saved: &Saved) {
-    let stamp = file_stamp(path).and_then(Result::ok).flatten();
+fn cache_store(path: &Path, saved: &Saved, stamp: Option<FileStamp>) {
     *SAVED_CACHE.lock().unwrap() = Some(CachedSaved {
         path: path.to_path_buf(),
         stamp,
         saved: saved.clone(),
     });
+}
+
+/// The stamp the file has now, for a save that just wrote it.
+fn written_stamp(path: &Path) -> Option<FileStamp> {
+    file_stamp(path).and_then(Result::ok).flatten()
 }
 
 /// Cached view of `warnings.json` for read-only metadata polling, re-reading only when the file
@@ -89,9 +93,21 @@ fn load_cached(directory: &Path) -> Result<Saved> {
     {
         return Ok(cached.saved.clone());
     }
-    let saved = load(directory)?;
-    cache_store(&path, &saved);
-    Ok(saved)
+    // Stamp what the file was before the read (as the credentials reload
+    // does), not what it is after: a write landing mid-read then differs
+    // from the stamp and is re-read next time instead of being skipped.
+    // A failed load is cached under the same stamp, so polling a file
+    // that cannot be read does not re-read and re-error every call.
+    match load(directory) {
+        Ok(saved) => {
+            cache_store(&path, &saved, stamp);
+            Ok(saved)
+        }
+        Err(error) => {
+            cache_store(&path, &Saved::default(), stamp);
+            Err(error)
+        }
+    }
 }
 
 /// The saved notices and dismissals. A file that is not valid JSON counts as
@@ -125,7 +141,7 @@ pub fn restore(directory: &Path, warnings: &Warnings) {
 fn write_saved(directory: &Path, saved: &Saved) -> Result<()> {
     let path = directory.join(FILE);
     butterpollo_session::state::write_json(&path, saved)?;
-    cache_store(&path, saved);
+    cache_store(&path, saved, written_stamp(&path));
     Ok(())
 }
 
@@ -188,7 +204,7 @@ fn show_automatic_gpu(
         Some(gpu) => warnings.set(
             AUTOMATIC_GPU,
             format!(
-                "Graphics card is on Automatic, so Rubylight streams from {gpu} rather than the GPU Windows lists first, unless the streamed display is connected to another AMD or NVIDIA GPU. To stream on another GPU, choose it under Graphics card in Settings."
+                "Graphics card is on Automatic, so Rubylight streams from {gpu} rather than the GPU Windows lists first, unless the streamed display is connected to another AMD, NVIDIA or Intel GPU. To stream on another GPU, choose it under Graphics card in Settings."
             ),
         ),
         None => warnings.clear(AUTOMATIC_GPU),
@@ -495,6 +511,31 @@ mod tests {
         // Rewrite `warnings.json` directly on disk to prove visible() refreshes when the stamp changes.
         std::fs::write(directory.path().join(FILE), b"{}")?;
         assert_eq!(visible(directory.path(), &warnings).len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_warnings_file_is_cached_until_it_changes() -> Result<()> {
+        let directory = tempdir()?;
+        // A directory where the file belongs: reading it fails.
+        std::fs::create_dir(directory.path().join(FILE))?;
+        // The first load reports the failure...
+        assert!(load_cached(directory.path()).is_err());
+        // ...and the unchanged file's failure is cached: the same stamp
+        // answers with the empty fallback instead of re-reading.
+        let cached = load_cached(directory.path())?;
+        assert!(cached.notices.is_empty() && cached.dismissed.is_empty());
+        // Replacing it with a readable file (a new stamp) is picked up.
+        std::fs::remove_dir(directory.path().join(FILE))?;
+        std::fs::write(
+            directory.path().join(FILE),
+            br#"{"dismissed":{"codec_support":"AV1 missing"}}"#,
+        )?;
+        let loaded = load_cached(directory.path())?;
+        assert_eq!(
+            loaded.dismissed.get("codec_support").map(String::as_str),
+            Some("AV1 missing")
+        );
         Ok(())
     }
 }

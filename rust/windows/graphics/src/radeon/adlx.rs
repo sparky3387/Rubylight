@@ -329,7 +329,10 @@ impl RadeonBackend for AdlxBackend {
         write_setting(&session.ctx(gpu), id, value).map_err(BackendError)
     }
     fn gpu_identities(&mut self) -> Vec<super::control::GpuIdentity> {
-        gpu_identities().unwrap_or_default()
+        gpu_identities().unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read ADLX GPU identities; multi-GPU selection may fall back to the first adapter");
+            Vec::new()
+        })
     }
 }
 

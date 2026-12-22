@@ -1,0 +1,3 @@
+Play or resume recent games directly from Home. Test controller mappings and try stick and trigger dead zones before saving. Touch controls give clearer feedback, and the layout editor shows where each control responds.
+
+Smoothest video now spaces frames more evenly at matching refresh rates. The landscape menu fits more shortcuts. Find capture timing in Debug. Android TV starts streams without a battery prompt.

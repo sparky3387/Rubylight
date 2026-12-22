@@ -22,8 +22,10 @@ def set_prefs(pacing):
     prefs = f.pset(f.run_as(f'cat {path}').replace('\r\n', '\n'), 'frame_pacing', 'string', pacing)
     with tempfile.NamedTemporaryFile('w', newline='\n', suffix='.xml', delete=False) as t:
         t.write(prefs)
-    f.adb('push', t.name, '/data/local/tmp/nj-smoothest-prefs.xml')
-    os.unlink(t.name)
+    try:
+        f.adb('push', t.name, '/data/local/tmp/nj-smoothest-prefs.xml')
+    finally:
+        os.unlink(t.name)
     f.run_as(f'cp /data/local/tmp/nj-smoothest-prefs.xml {path}')
     f.sh('rm -f /data/local/tmp/nj-smoothest-prefs.xml')
     if f'<string name="frame_pacing">{pacing}</string>' not in f.run_as(f'cat {path}'):
@@ -99,11 +101,12 @@ def run(args):
         f.run_as('rm -f files/butterpollo-latency.csv files/butterpollo-latency.csv.tmp')
         host = f.start_host(tag)
         # The test-owned moving desktop: every frame changes, so the stream stays at 60 fps. It covers the monitor.
-        motion = subprocess.Popen([str(f.MOTION_PROBE), f.primary_monitor()['display_name'], str(args.seconds + 40),
-                                   str(OUT / f'{tag}-motion.json'), '60', '128'],
-                                  stdout=open(OUT / f'{tag}-motion.log', 'w'), stderr=subprocess.STDOUT,
-                                  creationflags=0x08000000,
-                                  env=dict(os.environ, PATH=r'C:\msys64\ucrt64\bin;' + os.environ['PATH']))
+        with open(OUT / f'{tag}-motion.log', 'w') as motion_log:
+            motion = subprocess.Popen([str(f.MOTION_PROBE), f.primary_monitor()['display_name'], str(args.seconds + 40),
+                                       str(OUT / f'{tag}-motion.json'), '60', '128'],
+                                      stdout=motion_log, stderr=subprocess.STDOUT,
+                                      creationflags=0x08000000,
+                                      env=dict(os.environ, PATH=r'C:\msys64\ucrt64\bin;' + os.environ['PATH']))
         time.sleep(1.5)
         if motion.poll() is not None:
             raise SystemExit(f'motion probe exited {motion.returncode}')
@@ -122,15 +125,14 @@ def run(args):
         f.sh(f'am force-stop {f.PACKAGE}')
         time.sleep(2)
         f.stop_host(host); host = None
-        motion.terminate(); motion = None
+        f.stop_process(motion); motion = None
         text = f.run_as('cat files/butterpollo-latency.csv', check=False)
         if 'frame_number' not in text:
             text = f.run_as('cat files/butterpollo-latency.csv.tmp', check=False)
         (OUT / f'{tag}-latency.csv').write_text(text.replace('\r\n', '\n'))
         shutil.copy(f.PROFILE / 'logs' / 'butterpollo.log', OUT / f'{tag}-host.log')
     finally:
-        if motion is not None:
-            motion.terminate()
+        f.stop_process(motion)
         if host is not None:
             f.stop_host(host)
         f.release_locks()

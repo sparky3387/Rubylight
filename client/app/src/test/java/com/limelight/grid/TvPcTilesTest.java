@@ -7,6 +7,7 @@ import static org.junit.Assert.assertTrue;
 
 import android.app.Application;
 import android.graphics.Bitmap;
+import android.graphics.RectF;
 import android.graphics.drawable.BitmapDrawable;
 import android.preference.PreferenceManager;
 import android.provider.Settings;
@@ -43,7 +44,7 @@ import org.robolectric.shadows.ShadowLooper;
 import java.io.File;
 import java.io.FileOutputStream;
 
-/** The PCs screen on TV: fixed-size tiles in a row from the page margin, their focus, their state and the game they are running. */
+/** TV PC cards, their focus, their state and the game they are running. */
 @RunWith(RobolectricTestRunner.class)
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 @Config(sdk = 30, application = Application.class, qualifiers = "w960dp-h540dp-land-television-xhdpi",
@@ -57,16 +58,20 @@ public class TvPcTilesTest {
         Settings.Global.putFloat(RuntimeEnvironment.getApplication().getContentResolver(),
                 Settings.Global.ANIMATOR_DURATION_SCALE, 1f);
         PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication()).edit().clear().commit();
-        TileBackdrops.clear();
-        TileBackdrops.setWorker(Runnable::run);
+        inlineCoverLoads(true);
     }
 
     @After
     public void tearDown() {
-        TileBackdrops.setWorker(null);
-        TileBackdrops.clear();
+        inlineCoverLoads(false);
         if (controller != null) controller.close();
         RuntimeEnvironment.setFontScale(1f);
+    }
+
+    /** Let activity previews exercise the same disk decode and cache without sleeping for a worker. */
+    public static void inlineCoverLoads(boolean enabled) {
+        TileBackdrops.clear();
+        TileBackdrops.setWorker(enabled ? Runnable::run : null);
     }
 
     private MotionTest.Screen screen() {
@@ -184,7 +189,7 @@ public class TvPcTilesTest {
     }
 
     @Test
-    public void aPcPlayingAGameShowsItsCoverOnTheScreenAndTheOthersNone() throws Exception {
+    public void aRunningGameKeepsItsWholeCoverAndRecyclingClearsIt() throws Exception {
         MotionTest.Screen screen = screen();
         NvApp game = new NvApp("Racing Game", 2, false);
         writeCover(screen, "live", game, 0xFFCC4422);
@@ -196,8 +201,8 @@ public class TvPcTilesTest {
         ShadowLooper.idleMainLooper();
         ImageView backdrop = playing.findViewById(R.id.grid_backdrop);
         assertTrue(backdrop.getDrawable() instanceof BitmapDrawable);
-        Bitmap shown = ((BitmapDrawable) backdrop.getDrawable()).getBitmap();
-        assertTrue("cut for the monitor's wide face", shown.getWidth() > shown.getHeight());
+        layOutTile(playing, screen);
+        Bitmap shown = assertWholeCover(backdrop, 60, 90);
         assertEquals("the cover's own colour, not darkened", 0xFFCC4422, shown.getPixel(shown.getWidth() / 2, shown.getHeight() / 2));
         TextView status = playing.findViewById(R.id.grid_status);
         assertNotNull("the dot", status.getCompoundDrawablesRelative()[0]);
@@ -205,10 +210,35 @@ public class TvPcTilesTest {
         ImageView again = bind(screen, adapter, 0).findViewById(R.id.grid_backdrop);
         assertTrue(again.getDrawable() instanceof BitmapDrawable);
 
-        View away = bind(screen, adapter, 1);
+        View away = adapter.getView(1, playing, new FrameLayout(screen));
         assertNull(((ImageView) away.findViewById(R.id.grid_backdrop)).getDrawable());
         assertEquals("a tile keeps its name at the foot when no PC has an update",
                 View.GONE, away.findViewById(R.id.grid_update).getVisibility());
+    }
+
+    @Test
+    public void aLandscapeCoverAlsoFitsWithoutLosingItsSides() throws Exception {
+        MotionTest.Screen screen = screen();
+        NvApp game = new NvApp("Wide Game", 9, false);
+        writeCover(screen, "wide", game, 0xFF336699, 160, 90);
+        PcGridAdapter adapter = new PcGridAdapter(screen, PreferenceConfiguration.readPreferences(screen));
+        adapter.addComputer(pc("wide", ComputerDetails.State.ONLINE, PairingManager.PairState.PAIRED, game));
+        View tile = bind(screen, adapter, 0);
+        ShadowLooper.idleMainLooper();
+        layOutTile(tile, screen);
+        assertWholeCover(tile.findViewById(R.id.grid_backdrop), 160, 90);
+    }
+
+    private static Bitmap assertWholeCover(ImageView backdrop, int width, int height) {
+        Bitmap shown = ((BitmapDrawable) backdrop.getDrawable()).getBitmap();
+        assertEquals(width, shown.getWidth());
+        assertEquals(height, shown.getHeight());
+        assertEquals(ImageView.ScaleType.FIT_CENTER, backdrop.getScaleType());
+        RectF art = new RectF(backdrop.getDrawable().getBounds());
+        backdrop.getImageMatrix().mapRect(art);
+        assertTrue("whole cover is visible: " + art, art.width() > 0 && art.height() > 0 &&
+                art.left >= 0 && art.top >= 0 && art.right <= backdrop.getWidth() + 1 && art.bottom <= backdrop.getHeight() + 1);
+        return shown;
     }
 
     @Test
@@ -239,9 +269,13 @@ public class TvPcTilesTest {
     }
 
     private static void writeCover(MotionTest.Screen screen, String uuid, NvApp game, int color) throws Exception {
+        writeCover(screen, uuid, game, color, 60, 90);
+    }
+
+    private static void writeCover(MotionTest.Screen screen, String uuid, NvApp game, int color, int width, int height) throws Exception {
         File file = new DiskAssetLoader(screen).getFile(uuid, game.getAssetCacheKey());
         assertTrue(file.getParentFile().isDirectory() || file.getParentFile().mkdirs());
-        Bitmap cover = Bitmap.createBitmap(60, 90, Bitmap.Config.ARGB_8888);
+        Bitmap cover = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888);
         cover.eraseColor(color);
         try (FileOutputStream out = new FileOutputStream(file)) {
             cover.compress(Bitmap.CompressFormat.PNG, 100, out);
@@ -301,7 +335,7 @@ public class TvPcTilesTest {
         return rect;
     }
 
-    /** The cover is on the monitor's face now, so the name never has to read over a white one. */
+    /** A white cover should leave the name on the panel below it. */
     @Test
     public void aTilesNameSitsUnderTheCoverNotOnIt() throws Exception {
         MotionTest.Screen screen = screen();
@@ -383,28 +417,28 @@ public class TvPcTilesTest {
 
     /** The width a 1080p TV leaves inside its overscan: 864dp, at xhdpi. */
     private static final int CONTENT = 864 * 2;
-    private static final int CELL = 212 * 2;
 
     private static void measure(View grid) {
         grid.measure(View.MeasureSpec.makeMeasureSpec(CONTENT, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY));
     }
 
-    /** The row starts at the page's margin with the title, however many PCs there are: as many columns as fit, no padding added. */
+    /** A pair fills the row. A single PC is centred, with the same width as one of a pair. */
     @Test
-    public void pcsStartAtTheMarginWhateverTheirCount() {
-        for (int count : new int[] {1, 2, 5}) {
+    public void tvCardsShareTheRowUpToTheAvailableColumns() {
+        for (int count : new int[] {1, 2, 3, 4, 5}) {
             AdaptiveGridView grid = grid(screen(), count);
             measure(grid);
-            assertEquals(4, grid.getNumColumns());
-            assertEquals(0, grid.getPaddingLeft());
-            assertEquals(0, grid.getPaddingRight());
+            grid.layout(0, 0, CONTENT, grid.getMeasuredHeight());
+            assertEquals(Math.min(4, count), grid.getNumColumns());
+            assertEquals(CONTENT / Math.max(2, grid.getNumColumns()), grid.getChildAt(0).getWidth());
+            assertEquals(count == 1 ? CONTENT / 4 : 0, grid.getChildAt(0).getLeft());
             controller.close();
             controller = null;
         }
     }
 
-    /** nightjar#7: portrait cover artwork is vertically centered inside the monitor preview (FACE_CROP_Y = 0.50f). */
+    /** nightjar#7: the handheld's monitor preview still centres the portrait crop. */
     @Test
     public void cropToFaceCentersPortraitArtworkVertically() {
         assertEquals(0.50f, TileBackdrops.FACE_CROP_Y, 0.0001f);

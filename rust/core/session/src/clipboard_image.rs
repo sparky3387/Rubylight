@@ -244,14 +244,20 @@ pub fn encode_png(image: &Image) -> Result<Vec<u8>, ImageError> {
     if alpha {
         writer.write_image_data(&image.rgba).map_err(failed)?;
     } else {
-        let rgb: Vec<u8> = image
-            .rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|&[r, g, b, _]| [r, g, b])
-            .collect();
-        writer.write_image_data(&rgb).map_err(failed)?;
+        use std::io::Write;
+        let row_rgba = image.width as usize * 4;
+        let mut row_rgb = Vec::with_capacity(image.width as usize * 3);
+        let mut stream = writer.stream_writer().map_err(failed)?;
+        for line in image.rgba.chunks_exact(row_rgba) {
+            row_rgb.clear();
+            for &[r, g, b, _] in line.as_chunks::<4>().0 {
+                row_rgb.extend_from_slice(&[r, g, b]);
+            }
+            stream
+                .write_all(&row_rgb)
+                .map_err(|error| ImageError::Malformed(error.to_string()))?;
+        }
+        stream.finish().map_err(failed)?;
     }
     writer.finish().map_err(failed)?;
     Ok(out)

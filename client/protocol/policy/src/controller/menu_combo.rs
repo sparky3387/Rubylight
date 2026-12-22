@@ -35,12 +35,22 @@ pub struct Gate {
 impl Gate {
     /// The gate as four ints for a caller that keeps it across JNI (Android's Control Center).
     pub fn pack(&self) -> [u32; 4] {
-        [self.held, self.swallowed, self.deferred, u32::from(self.chorded)]
+        [
+            self.held,
+            self.swallowed,
+            self.deferred,
+            u32::from(self.chorded),
+        ]
     }
 
     /// The gate [`Self::pack`] gave.
     pub fn unpack(raw: [u32; 4]) -> Self {
-        Self { held: raw[0], swallowed: raw[1], deferred: raw[2], chorded: raw[3] != 0 }
+        Self {
+            held: raw[0],
+            swallowed: raw[1],
+            deferred: raw[2],
+            chorded: raw[3] != 0,
+        }
     }
 
     /// Whether the menu did not see `bit`'s press (its key repeats are not the menu's either).
@@ -99,7 +109,10 @@ mod tests {
     use crate::gamepad_constants::button::{A, B, BACK, LB, PLAY, RB, X, Y};
 
     fn run(gate: &mut Gate, combo: u32, presses: &[(u32, bool)]) -> Vec<Step> {
-        presses.iter().map(|&(bit, down)| gate.step(bit, down, combo)).collect()
+        presses
+            .iter()
+            .map(|&(bit, down)| gate.step(bit, down, combo))
+            .collect()
     }
 
     #[test]
@@ -113,19 +126,41 @@ mod tests {
     #[test]
     fn unset_passes_every_button() {
         let mut gate = Gate::default();
-        let steps = run(&mut gate, 0, &[(LB, true), (RB, true), (X, true), (Y, true), (Y, false), (LB, false)]);
+        let steps = run(
+            &mut gate,
+            0,
+            &[
+                (LB, true),
+                (RB, true),
+                (X, true),
+                (Y, true),
+                (Y, false),
+                (LB, false),
+            ],
+        );
         assert!(steps.iter().all(|s| *s == Step::Pass), "{steps:?}");
     }
 
     #[test]
     fn the_combo_closes_the_menu_in_any_order_and_nothing_on_the_way_acts() {
         let combo = PLAY | BACK | LB | RB;
-        for order in [[PLAY, BACK, LB, RB], [LB, RB, PLAY, BACK], [BACK, LB, PLAY, RB]] {
+        for order in [
+            [PLAY, BACK, LB, RB],
+            [LB, RB, PLAY, BACK],
+            [BACK, LB, PLAY, RB],
+        ] {
             let mut gate = Gate::default();
             let downs: Vec<_> = order.iter().map(|&b| gate.step(b, true, combo)).collect();
-            assert_eq!(downs, [Step::Swallow, Step::Swallow, Step::Swallow, Step::Close], "{order:?}");
+            assert_eq!(
+                downs,
+                [Step::Swallow, Step::Swallow, Step::Swallow, Step::Close],
+                "{order:?}"
+            );
             let ups: Vec<_> = order.iter().map(|&b| gate.step(b, false, combo)).collect();
-            assert!(ups.iter().all(|s| *s == Step::Swallow), "{order:?}: {ups:?}");
+            assert!(
+                ups.iter().all(|s| *s == Step::Swallow),
+                "{order:?}: {ups:?}"
+            );
             assert_eq!(gate, Gate::default());
         }
     }
@@ -134,28 +169,62 @@ mod tests {
     fn a_combo_button_alone_runs_on_release_and_other_buttons_pass() {
         let combo = PLAY | BACK | LB | RB;
         let mut gate = Gate::default();
-        assert_eq!(run(&mut gate, combo, &[(BACK, true), (BACK, false)]), [Step::Swallow, Step::Replay]);
-        assert_eq!(run(&mut gate, combo, &[(LB, true), (LB, false)]), [Step::Swallow, Step::Replay]);
-        assert_eq!(run(&mut gate, combo, &[(X, true), (X, false), (A, true), (A, false)]), [Step::Pass; 4]);
+        assert_eq!(
+            run(&mut gate, combo, &[(BACK, true), (BACK, false)]),
+            [Step::Swallow, Step::Replay]
+        );
+        assert_eq!(
+            run(&mut gate, combo, &[(LB, true), (LB, false)]),
+            [Step::Swallow, Step::Replay]
+        );
+        assert_eq!(
+            run(
+                &mut gate,
+                combo,
+                &[(X, true), (X, false), (A, true), (A, false)]
+            ),
+            [Step::Pass; 4]
+        );
         // Over a button outside the combo, a combo button is the menu's at once.
-        assert_eq!(run(&mut gate, combo, &[(A, true), (RB, true), (RB, false), (A, false)]), [Step::Pass; 4]);
+        assert_eq!(
+            run(
+                &mut gate,
+                combo,
+                &[(A, true), (RB, true), (RB, false), (A, false)]
+            ),
+            [Step::Pass; 4]
+        );
     }
 
     #[test]
     fn two_combo_buttons_without_finishing_run_nothing() {
         let combo = LB | RB | A | B;
         let mut gate = Gate::default();
-        let steps = run(&mut gate, combo, &[(LB, true), (RB, true), (RB, false), (LB, false)]);
+        let steps = run(
+            &mut gate,
+            combo,
+            &[(LB, true), (RB, true), (RB, false), (LB, false)],
+        );
         assert!(steps.iter().all(|s| *s == Step::Swallow), "{steps:?}");
-        assert_eq!(run(&mut gate, combo, &[(RB, true), (RB, false)]), [Step::Swallow, Step::Replay]);
+        assert_eq!(
+            run(&mut gate, combo, &[(RB, true), (RB, false)]),
+            [Step::Swallow, Step::Replay]
+        );
     }
 
     #[test]
     fn the_buttons_that_opened_the_menu_are_not_its() {
         let combo = LB | RB | A | B;
         let mut gate = Gate::default();
-        let steps = run(&mut gate, combo, &[(A, false), (B, false), (LB, false), (RB, false)]);
+        let steps = run(
+            &mut gate,
+            combo,
+            &[(A, false), (B, false), (LB, false), (RB, false)],
+        );
         assert!(steps.iter().all(|s| *s == Step::Swallow), "{steps:?}");
-        assert_eq!(run(&mut gate, combo, &[(X, true), (X, false)]), [Step::Pass, Step::Pass]);
+        assert_eq!(
+            run(&mut gate, combo, &[(X, true), (X, false)]),
+            [Step::Pass, Step::Pass]
+        );
     }
 }

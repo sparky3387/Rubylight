@@ -4,7 +4,7 @@ Nightjar is written and maintained by [RamazanKara](https://github.com/RamazanKa
 
 ## Pull requests
 
-[umbertomarotta](https://github.com/umbertomarotta), [chakib-belgaid](https://github.com/chakib-belgaid), [griff12](https://github.com/griff12), [justin-delano](https://github.com/justin-delano), [madesho](https://github.com/madesho), [kobimx](https://github.com/kobimx), [fpanizza1](https://github.com/fpanizza1), [MarcAlmirallBertran](https://github.com/MarcAlmirallBertran), [Sapd](https://github.com/Sapd)
+[umbertomarotta](https://github.com/umbertomarotta), [chakib-belgaid](https://github.com/chakib-belgaid), [griff12](https://github.com/griff12), [justin-delano](https://github.com/justin-delano), [madesho](https://github.com/madesho), [kobimx](https://github.com/kobimx), [fpanizza1](https://github.com/fpanizza1), [MarcAlmirallBertran](https://github.com/MarcAlmirallBertran), [Sapd](https://github.com/Sapd), [kidoman](https://github.com/kidoman), [cliwen21](https://github.com/cliwen21), [zerofltexx](https://github.com/zerofltexx), [harleybong](https://github.com/harleybong), [ouryuk](https://github.com/ouryuk)
 
 ## Testers and bug reporters
 

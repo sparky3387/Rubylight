@@ -1,14 +1,15 @@
 package com.limelight.computers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Application;
 import android.os.Looper;
-import android.view.View;
-import android.view.ViewGroup;
+import android.view.KeyEvent;
 
 import com.limelight.R;
 import com.limelight.grid.PcGridAdapter;
@@ -35,10 +36,11 @@ import org.robolectric.annotation.Config;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Restart PC, Shut down PC and Update the PC's host in a PC's menu: only where the host's capabilities, as last read,
- * list power.restart, power.shutdown and update. Without the grant, Restart PC alone is shown, dimmed, with the
+ * list power.restart, power.shutdown and update. Without the grant, Restart PC alone is shown with the
  * reason, as on desktop; the update only with Host control and a newer release to install.
  */
 @RunWith(RobolectricTestRunner.class)
@@ -59,9 +61,14 @@ public class HostMenuPcPowerTest {
     }
 
     private static String capabilities(String features, boolean restartShutdown, boolean hostControl) {
+        return capabilities(features, restartShutdown, hostControl, false);
+    }
+
+    private static String capabilities(String features, boolean restartShutdown, boolean hostControl, boolean sleep) {
         return "{\"ok\":{\"api_version\":1,\"host\":{\"name\":\"PC\",\"version\":\"3.3.0\",\"unique_id\":\"U\"},"
                 + "\"features\":[" + features + "],\"permissions\":{\"list\":true,\"view\":true,\"launch\":true,"
-                + "\"host_control\":" + hostControl + ",\"restart_shutdown\":" + restartShutdown + "}}}";
+                + "\"host_control\":" + hostControl + ",\"restart_shutdown\":" + restartShutdown
+                + ",\"sleep\":" + sleep + "}}}";
     }
 
     private static NativeApiClient api(String envelope) {
@@ -158,55 +165,69 @@ public class HostMenuPcPowerTest {
         assertEquals("3.4.0", HostMenu.updateOffer(pc(), READY));
     }
 
-    private static List<MaterialButton> rows(View view, List<MaterialButton> into) {
-        if (view instanceof MaterialButton) {
-            into.add((MaterialButton) view);
-        } else if (view instanceof ViewGroup) {
-            for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) {
-                rows(((ViewGroup) view).getChildAt(i), into);
-            }
-        }
-        return into;
-    }
-
-    private static MaterialButton row(ActionSheet sheet, String label) {
-        for (MaterialButton button : rows(sheet.findViewById(android.R.id.content), new ArrayList<>())) {
-            if (button.getText().toString().startsWith(label)) return button;
-        }
-        return null;
-    }
-
     @Test
-    public void theMenuListsThemAndEachChoosesItsAction() throws Exception {
+    public void powerAndUpdateNeedAnExplicitChoiceOnTheirOwnPage() throws Exception {
         try (ActivityController<ToolbarIconTintTest.Screen> controller =
                      Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
             ToolbarIconTintTest.Screen screen = controller.get();
-            String restart = screen.getString(R.string.host_menu_restart);
-            String shutdown = screen.getString(R.string.host_menu_shutdown);
-            String update = screen.getString(R.string.host_menu_update);
             List<Integer> chosen = new ArrayList<>();
-
             read(capabilities("\"power.restart\",\"power.shutdown\",\"update\"", true, true));
             readUpdate("3.4.0");
-            ActionSheet menu = HostMenu.build(screen, pc(), READY, null, chosen::add);
-            menu.show();
-            MaterialButton[] entries = {row(menu, restart), row(menu, shutdown), row(menu, update)};
-            for (MaterialButton entry : entries) {
+            for (int label : new int[]{R.string.host_menu_restart, R.string.host_menu_shutdown, R.string.host_menu_update}) {
+                ActionSheet menu = HostMenu.build(screen, pc(), READY, null, chosen::add);
+                menu.show();
+                assertNull(HostMenuFixture.button(menu, label));
+                int before = chosen.size();
+                HostMenuFixture.open(menu, label == R.string.host_menu_update
+                        ? R.string.host_menu_manage : R.string.control_center_power);
+                assertEquals(before, chosen.size());
+                MaterialButton entry = HostMenuFixture.button(menu, label);
                 assertNotNull(entry);
                 assertEquals(1f, entry.getAlpha(), 0f);
-            }
-            assertEquals("Update the PC’s streaming app", entries[2].getText().toString());
-            for (MaterialButton entry : entries) {
+                assertEquals(screen.getString(label), entry.getText().toString());
                 entry.performClick();
+                Shadows.shadowOf(Looper.getMainLooper()).idle();
+                assertFalse(menu.isShowing());
             }
-            Shadows.shadowOf(Looper.getMainLooper()).idle();
             assertEquals(List.of(HostMenu.RESTART, HostMenu.SHUT_DOWN, HostMenu.UPDATE_HOST), chosen);
-            menu.dismiss();
         }
     }
 
     @Test
-    public void withoutTheGrantOnlyADimmedRestartWithTheReasonIsListed() throws Exception {
+    @Config(qualifiers = "w960dp-h540dp-land-television-night-xhdpi")
+    public void repeatedOkIsSafeWhenShutdownIsTheOnlyPowerAction() throws Exception {
+        try (ActivityController<ToolbarIconTintTest.Screen> controller =
+                     Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
+            ToolbarIconTintTest.Screen screen = controller.get();
+            for (boolean allowed : new boolean[]{true, false}) {
+                read(capabilities("\"power.shutdown\"", allowed, false));
+                List<Integer> chosen = new ArrayList<>();
+                ActionSheet menu = HostMenu.build(screen, pc(), READY, null, chosen::add);
+                menu.show();
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(400, TimeUnit.MILLISECONDS);
+                MaterialButton power = HostMenuFixture.button(menu, R.string.control_center_power);
+                assertTrue(power.requestFocusFromTouch());
+                HostMenuFixture.open(menu, R.string.control_center_power);
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(400, TimeUnit.MILLISECONDS);
+                assertSame(menu.findViewById(R.id.action_sheet_back), menu.getCurrentFocus());
+                assertNull(HostMenuFixture.button(menu, R.string.host_menu_restart));
+                assertNull(HostMenuFixture.button(menu, R.string.host_administration_menu));
+                MaterialButton shutdown = HostMenuFixture.button(menu, R.string.host_menu_shutdown);
+                assertNotNull(shutdown);
+                String reason = screen.getString(R.string.host_feature_reason_restart_shutdown_permission);
+                assertEquals(!allowed, shutdown.getText().toString().contains(reason));
+                menu.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_CENTER));
+                menu.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_CENTER));
+                Shadows.shadowOf(Looper.getMainLooper()).idleFor(400, TimeUnit.MILLISECONDS);
+                assertSame(power, menu.getCurrentFocus());
+                assertTrue(chosen.isEmpty());
+                menu.dismiss();
+            }
+        }
+    }
+
+    @Test
+    public void withoutTheGrantOnlyALockedRestartWithTheReasonIsListed() throws Exception {
         try (ActivityController<ToolbarIconTintTest.Screen> controller =
                      Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
             ToolbarIconTintTest.Screen screen = controller.get();
@@ -214,12 +235,13 @@ public class HostMenuPcPowerTest {
             read(capabilities("\"power.restart\",\"power.shutdown\"", false, false));
             ActionSheet menu = HostMenu.build(screen, pc(), READY, null, chosen::add);
             menu.show();
-            MaterialButton restart = row(menu, screen.getString(R.string.host_menu_restart));
+            HostMenuFixture.open(menu, R.string.control_center_power);
+            MaterialButton restart = HostMenuFixture.button(menu, R.string.host_menu_restart);
             assertNotNull(restart);
-            assertNull(row(menu, screen.getString(R.string.host_menu_shutdown)));
-            assertEquals(HostMenu.DISABLED_ALPHA, restart.getAlpha(), 0f);
+            assertNull(HostMenuFixture.button(menu, R.string.host_menu_shutdown));
+            assertEquals(1f, restart.getAlpha(), 0f);
             String reason = screen.getString(R.string.host_feature_reason_restart_shutdown_permission);
-            assertTrue("The reason is shown", containsText(menu.findViewById(android.R.id.content), reason));
+            assertTrue("The reason is shown", restart.getText().toString().contains(reason));
             // Still reachable: choosing it asks the host again.
             restart.performClick();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
@@ -227,16 +249,44 @@ public class HostMenuPcPowerTest {
         }
     }
 
-    private static boolean containsText(View view, String text) {
-        if (view instanceof android.widget.TextView
-                && ((android.widget.TextView) view).getText().toString().contains(text)) {
-            return true;
+    @Test
+    public void hibernateFollowsPowerHibernateFeatureAndSleepGrant() throws Exception {
+        try (ActivityController<ToolbarIconTintTest.Screen> controller =
+                     Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
+            ToolbarIconTintTest.Screen screen = controller.get();
+
+            // Enabled when host lists power.hibernate and grants sleep (even without restart_shutdown).
+            List<Integer> chosen = new ArrayList<>();
+            read(capabilities("\"power.hibernate\"", false, false, true));
+            ActionSheet enabledMenu = HostMenu.build(screen, pc(), READY, null, chosen::add);
+            enabledMenu.show();
+            HostMenuFixture.open(enabledMenu, R.string.control_center_power);
+            MaterialButton hib = HostMenuFixture.button(enabledMenu, R.string.host_menu_hibernate);
+            assertNotNull(hib);
+            assertEquals(1f, hib.getAlpha(), 0f);
+            hib.performClick();
+            Shadows.shadowOf(Looper.getMainLooper()).idle();
+            assertEquals(List.of(HostMenu.HIBERNATE), chosen);
+            enabledMenu.dismiss();
+
+            // Locked with sleep permission reason when sleep grant is off and Sleep PC is absent.
+            read(capabilities("\"power.hibernate\"", false, false, false));
+            ActionSheet lockedMenu = HostMenu.build(screen, pc(), READY, null, id -> { });
+            lockedMenu.show();
+            HostMenuFixture.open(lockedMenu, R.string.control_center_power);
+            MaterialButton locked = HostMenuFixture.button(lockedMenu, R.string.host_menu_hibernate);
+            assertNotNull(locked);
+            assertEquals(1f, locked.getAlpha(), 0f);
+            assertTrue(locked.getText().toString().contains(screen.getString(R.string.host_feature_reason_sleep_permission)));
+            lockedMenu.dismiss();
+
+            // Hidden when host does not advertise power.hibernate.
+            read(capabilities("\"power.restart\"", true, false, true));
+            ActionSheet hiddenMenu = HostMenu.build(screen, pc(), READY, null, id -> { });
+            hiddenMenu.show();
+            HostMenuFixture.open(hiddenMenu, R.string.control_center_power);
+            assertNull(HostMenuFixture.button(hiddenMenu, R.string.host_menu_hibernate));
+            hiddenMenu.dismiss();
         }
-        if (view instanceof ViewGroup) {
-            for (int i = 0; i < ((ViewGroup) view).getChildCount(); i++) {
-                if (containsText(((ViewGroup) view).getChildAt(i), text)) return true;
-            }
-        }
-        return false;
     }
 }

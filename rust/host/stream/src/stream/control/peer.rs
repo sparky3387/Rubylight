@@ -93,8 +93,10 @@ impl Drop for ControlPeer {
             injector.detach_gamepads();
         }
         // The cursor goes back into the video when its device leaves.
-        if let Some(s) = &self.session {
-            s.client_cursor.end(self.cursor_owner);
+        if let Some(s) = &self.session
+            && s.client_cursor.end(self.cursor_owner)
+        {
+            s.wake_recovery();
         }
     }
 }
@@ -111,7 +113,7 @@ impl ControlPeer {
         let _ = h;
         Self {
             #[cfg(any(test, feature = "test-support"))]
-            _fixture_input: h.reconnect_fixture.as_ref().map(|f| f.input()),
+            _fixture_input: h.reconnect_fixture().map(|f| f.input()),
             id: launch.id.clone(),
             injector: None,
             injector_tried: false,
@@ -185,6 +187,7 @@ impl ControlPeer {
         &mut self,
         s: &Arc<Session>,
         watch: TextWatch,
+        default_display: String,
         wake: &Arc<UdpSocket>,
     ) {
         if let Some(watcher) = &self.focus_watch {
@@ -194,11 +197,69 @@ impl ControlPeer {
         let TextWatch::On { max_text } = watch else {
             return;
         };
+        let prepare_session = Arc::downgrade(s);
         let session = Arc::downgrade(s);
         let failed = session.clone();
         let wake = wake.clone();
-        let started = butterpollo_win_io::text_focus::FocusWatch::start(
+        // Cache the streamed display's desktop bounding rectangle on the watcher thread keyed by
+        // `(output_revision, display_name)` so keystroke/focus bursts never re-enumerate DXGI.
+        // Runs in `prepare` (outside the watcher's control lock) and only when the client asked
+        // for `field_rect`.
+        struct CachedMonitor {
+            rev: u64,
+            display: String,
+            rect: Option<[i32; 4]>,
+            checked_at: Option<Instant>,
+        }
+        let cached_monitor = Mutex::new(CachedMonitor {
+            rev: u64::MAX,
+            display: String::new(),
+            rect: None,
+            checked_at: None,
+        });
+        let started = butterpollo_win_io::text_focus::FocusWatch::start_with_prepare(
             max_text,
+            move |focused| {
+                let Some(item) = focused.as_mut() else {
+                    return;
+                };
+                let Some(bounds) = item.bounds else {
+                    return;
+                };
+                let Some(s) = prepare_session.upgrade() else {
+                    return;
+                };
+                if !s.text_input.wants_field_rect() {
+                    return;
+                }
+                let rev = s.output_revision();
+                let active = s.output.read().unwrap().clone();
+                let display = if active.is_empty() {
+                    default_display.as_str()
+                } else {
+                    active.as_str()
+                };
+                let monitor = if display.trim().starts_with("window:") {
+                    None
+                } else {
+                    let mut guard = cached_monitor.lock().unwrap();
+                    let stale_miss = guard.rect.is_none()
+                        && guard
+                            .checked_at
+                            .is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
+                    if guard.rev != rev || guard.display != display || stale_miss {
+                        guard.rev = rev;
+                        guard.display.clear();
+                        guard.display.push_str(display);
+                        guard.rect = butterpollo_win_graphics::foreground::display_rect(display);
+                        guard.checked_at = Some(Instant::now());
+                    }
+                    guard.rect
+                };
+                item.rect = monitor.and_then(|mon| {
+                    butterpollo_input_policy::text_input::normalize_field_rect(bounds, mon)
+                });
+            },
             move |focused| {
                 if let Some(s) = session.upgrade() {
                     s.text_input.note(focused, Instant::now());

@@ -2,7 +2,6 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::c_void,
     time::{Duration, Instant},
 };
 
@@ -73,6 +72,7 @@ fn stream_active() -> bool {
 
 #[cfg(windows)]
 fn hdr_supported(window: usize) -> bool {
+    use std::ffi::c_void;
     use windows::Win32::{Devices::Display::*, Foundation::*, Graphics::Gdi::*};
     // SAFETY: every pointer passed is to a local of the size its header
     // states, and the path and mode buffers hold the counts Windows reported.
@@ -85,26 +85,40 @@ fn hdr_supported(window: usize) -> bool {
         {
             return false;
         }
-        let (mut paths_len, mut modes_len) = (0, 0);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len)
-            .is_err()
-            || paths_len > 256
-            || modes_len > 768
-        {
-            return false;
+        let mut paths = Vec::new();
+        let mut queried = false;
+        for _ in 0..4 {
+            let (mut paths_len, mut modes_len) = (0u32, 0u32);
+            if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut paths_len, &mut modes_len)
+                != ERROR_SUCCESS
+                || paths_len == 0
+                || paths_len > 256
+                || modes_len > 768
+            {
+                return false;
+            }
+            paths.clear();
+            paths.resize(paths_len as usize, DISPLAYCONFIG_PATH_INFO::default());
+            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); modes_len.max(1) as usize];
+            let status = QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut paths_len,
+                paths.as_mut_ptr(),
+                &mut modes_len,
+                modes.as_mut_ptr(),
+                None,
+            );
+            if status == ERROR_INSUFFICIENT_BUFFER {
+                continue;
+            }
+            if status != ERROR_SUCCESS {
+                return false;
+            }
+            paths.truncate((paths_len as usize).min(paths.len()));
+            queried = true;
+            break;
         }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); paths_len as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); modes_len as usize];
-        if QueryDisplayConfig(
-            QDC_ONLY_ACTIVE_PATHS,
-            &mut paths_len,
-            paths.as_mut_ptr(),
-            &mut modes_len,
-            modes.as_mut_ptr(),
-            None,
-        )
-        .is_err()
-        {
+        if !queried {
             return false;
         }
         let hdr = |r#type, size, adapter_id, id| DISPLAYCONFIG_DEVICE_INFO_HEADER {
@@ -113,7 +127,7 @@ fn hdr_supported(window: usize) -> bool {
             adapterId: adapter_id,
             id,
         };
-        for path in &paths[..paths_len as usize] {
+        for path in &paths {
             let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
                 header: hdr(
                     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,

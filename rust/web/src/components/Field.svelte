@@ -26,7 +26,7 @@
   {#if error}
     <p class="error" id={id ? `${id}-error` : undefined} role="alert">{error}</p>
   {:else if hint}
-    <p class="hint">{hint}</p>
+    <p class="hint" id={id ? `${id}-hint` : undefined}>{hint}</p>
   {/if}
 </div>
 

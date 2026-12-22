@@ -7,7 +7,9 @@ use nightjar_core::http::AppRole;
 use nightjar_policy::choices::LowerBitrate;
 use nightjar_policy::client_hint;
 use nightjar_policy::stats::Stats;
-use rubylight_protocol::rate_change::{Reason, RateChangeRequest, RateChangeResult, Status, RATE_CHANGE_MESSAGE_TYPE};
+use rubylight_protocol::rate_change::{
+    RATE_CHANGE_MESSAGE_TYPE, RateChangeRequest, RateChangeResult, Reason, Status,
+};
 
 use crate::strings::{tr, trf};
 
@@ -115,7 +117,13 @@ pub struct RateChange {
 impl RateChange {
     /// `hint` runs the client-hint controller from the stream's bitrate, under this client's
     /// cap `limit_kbps` (0 for none).
-    pub fn new(bitrate_kbps: u32, fps_millihz: u32, hint: bool, limit_kbps: u32, now_ms: u64) -> Self {
+    pub fn new(
+        bitrate_kbps: u32,
+        fps_millihz: u32,
+        hint: bool,
+        limit_kbps: u32,
+        now_ms: u64,
+    ) -> Self {
         Self {
             next_serial: 1,
             pending: Vec::new(),
@@ -173,13 +181,23 @@ impl RateChange {
 
     /// The query could not be sent: once more a second later ([`Self::query_again`]), then the
     /// stream goes on without it. Quietly, as the stream did before it asked.
-    pub fn query_unsent(&mut self, request: &RateChangeRequest, error: &dyn std::fmt::Display, now_ms: u64) {
+    pub fn query_unsent(
+        &mut self,
+        request: &RateChangeRequest,
+        error: &dyn std::fmt::Display,
+        now_ms: u64,
+    ) {
         self.take(request.serial);
         if !std::mem::replace(&mut self.query_retried, true) {
-            eprintln!("nightjar: rate change: the bitrate query could not be sent yet ({error}); trying again in a second");
+            eprintln!(
+                "nightjar: rate change: the bitrate query could not be sent yet ({error}); trying again in a second"
+            );
             self.query_again_at = Some(now_ms + TICK_MS);
         } else {
-            eprintln!("nightjar: rate change: the bitrate query could not be sent ({error}); the stream goes on from {} kbps", self.configured_kbps);
+            eprintln!(
+                "nightjar: rate change: the bitrate query could not be sent ({error}); the stream goes on from {} kbps",
+                self.configured_kbps
+            );
             self.asking = false;
         }
     }
@@ -187,12 +205,16 @@ impl RateChange {
     /// The PC said it lowered the bitrate for the network (a 0x5538 notice, limited or floor):
     /// an answer to the query that comes after it may hold that cut, so it is not used.
     pub fn pc_lowered(&mut self) {
-        if self.asking { self.cut_before_answer = true; }
+        if self.asking {
+            self.cut_before_answer = true;
+        }
     }
 
     /// Syncs the client-hint baseline with a host `0x5538` notice before any client takeover.
     pub fn sync_host_link(&mut self, current_kbps: u32, ceiling_kbps: u32) {
-        if let Some(hint) = &mut self.hint { hint.sync_host_link(current_kbps, ceiling_kbps); }
+        if let Some(hint) = &mut self.hint {
+            hint.sync_host_link(current_kbps, ceiling_kbps);
+        }
     }
 
     /// While the query waits, the menu's bitrate cannot change the stream's: a number picked now
@@ -208,7 +230,9 @@ impl RateChange {
     }
     /// The query once more, a second after it could not be sent.
     pub fn query_again(&mut self, now_ms: u64) -> Option<RateChangeRequest> {
-        if !self.query_again_at.is_some_and(|at| now_ms >= at) { return None; }
+        if !self.query_again_at.is_some_and(|at| now_ms >= at) {
+            return None;
+        }
         self.query_again_at = None;
         Some(self.request(Origin::Query, 0, 0, now_ms))
     }
@@ -218,16 +242,26 @@ impl RateChange {
     /// client has set). `None` once sent, while the query waits for its answer, or when "Never"
     /// is not chosen.
     pub fn takeover_request(&mut self, now_ms: u64) -> Option<RateChangeRequest> {
-        if self.asking || !std::mem::take(&mut self.keep_pending) { return None; }
+        if self.asking || !std::mem::take(&mut self.keep_pending) {
+            return None;
+        }
         self.kept = true;
         let kbps = self.keep_kbps();
-        eprintln!("nightjar: keep my bitrate: sending the stream's {kbps} kbps as a bitrate change so the PC stops lowering it");
+        eprintln!(
+            "nightjar: keep my bitrate: sending the stream's {kbps} kbps as a bitrate change so the PC stops lowering it"
+        );
         Some(self.request(Origin::Keep, kbps, 0, now_ms))
     }
 
     /// The stream's tick: the takeover goes out with the first tick that saw video.
-    pub fn takeover_on_tick(&mut self, recent_video: bool, now_ms: u64) -> Option<RateChangeRequest> {
-        if !recent_video { return None; }
+    pub fn takeover_on_tick(
+        &mut self,
+        recent_video: bool,
+        now_ms: u64,
+    ) -> Option<RateChangeRequest> {
+        if !recent_video {
+            return None;
+        }
         self.takeover_request(now_ms)
     }
 
@@ -243,17 +277,23 @@ impl RateChange {
     pub fn keep_now(&mut self, now_ms: u64) -> Option<RateChangeRequest> {
         let steering = self.hint_active();
         self.hint = None;
-        if !steering && (self.kept || self.keep_pending) { return None; }
+        if !steering && (self.kept || self.keep_pending) {
+            return None;
+        }
         if self.asking {
             // From the stream's bitrate as the PC counts it: the takeover goes out after its answer.
-            eprintln!("nightjar: keep my bitrate (stream menu): goes out once the PC answered the bitrate query");
+            eprintln!(
+                "nightjar: keep my bitrate (stream menu): goes out once the PC answered the bitrate query"
+            );
             self.keep_pending = true;
             return None;
         }
         self.keep_pending = false;
         self.kept = true;
         let kbps = self.keep_kbps();
-        eprintln!("nightjar: keep my bitrate (stream menu): sending {kbps} kbps as a bitrate change so the PC stops lowering it");
+        eprintln!(
+            "nightjar: keep my bitrate (stream menu): sending {kbps} kbps as a bitrate change so the PC stops lowering it"
+        );
         Some(self.request(Origin::Keep, kbps, 0, now_ms))
     }
 
@@ -274,7 +314,9 @@ impl RateChange {
     /// before had cut to.
     pub fn resume_hint(&mut self, kbps: u32) {
         self.resume_kbps = Some(kbps);
-        if let Some(hint) = &mut self.hint { hint.resume_from(kbps); }
+        if let Some(hint) = &mut self.hint {
+            hint.resume_from(kbps);
+        }
     }
 
     /// The client-hint controller steers this stream's bitrate.
@@ -284,34 +326,63 @@ impl RateChange {
 
     /// The controller can still lower the bitrate before Automatic quality reduces the stream size.
     pub fn hint_has_room(&self) -> bool {
-        self.hint.as_ref().is_some_and(client_hint::Bitrate::has_room_before_quality_reduction)
+        self.hint
+            .as_ref()
+            .is_some_and(client_hint::Bitrate::has_room_before_quality_reduction)
     }
 
     /// A menu request waits for its result.
     pub fn menu_busy(&self) -> bool {
-        self.pending.iter().any(|(_, origin, _)| *origin == Origin::Menu)
+        self.pending
+            .iter()
+            .any(|(_, origin, _)| *origin == Origin::Menu)
     }
 
-    fn request(&mut self, origin: Origin, bitrate_kbps: u32, fps_millihz: u32, now_ms: u64) -> RateChangeRequest {
+    fn request(
+        &mut self,
+        origin: Origin,
+        bitrate_kbps: u32,
+        fps_millihz: u32,
+        now_ms: u64,
+    ) -> RateChangeRequest {
         let serial = self.next_serial;
         self.next_serial = self.next_serial.wrapping_add(1).max(1);
         self.pending.push((serial, origin, now_ms));
-        RateChangeRequest { serial, bitrate_kbps, fps_millihz }
+        RateChangeRequest {
+            serial,
+            bitrate_kbps,
+            fps_millihz,
+        }
     }
 
     /// The menu's request: only the fields that differ from the stream's. `Err` is a toast.
     pub fn menu_request(&mut self, now_ms: u64) -> Result<RateChangeRequest, String> {
         let fps_millihz = (self.menu_fps * 1000.0).round() as u32;
         if self.asking && self.menu_kbps != self.bitrate_kbps {
-            eprintln!("nightjar: rate change: {} kbps not sent: the PC has not said yet what it counts this stream's bitrate as", self.menu_kbps);
+            eprintln!(
+                "nightjar: rate change: {} kbps not sent: the PC has not said yet what it counts this stream's bitrate as",
+                self.menu_kbps
+            );
             self.menu_kbps = self.bitrate_kbps;
         }
-        let bitrate = if self.menu_kbps != self.bitrate_kbps { self.menu_kbps } else { 0 };
-        let fps = if fps_millihz != self.fps_millihz { fps_millihz } else { 0 };
+        let bitrate = if self.menu_kbps != self.bitrate_kbps {
+            self.menu_kbps
+        } else {
+            0
+        };
+        let fps = if fps_millihz != self.fps_millihz {
+            fps_millihz
+        } else {
+            0
+        };
         if bitrate == 0 && fps == 0 {
             return Err(tr("The stream already runs at this bitrate and frame rate.").to_owned());
         }
-        let request = RateChangeRequest { serial: 0, bitrate_kbps: bitrate, fps_millihz: fps };
+        let request = RateChangeRequest {
+            serial: 0,
+            bitrate_kbps: bitrate,
+            fps_millihz: fps,
+        };
         if !request.valid() {
             return Err(tr("This stream cannot use the requested size or frame rate.").to_owned());
         }
@@ -326,7 +397,10 @@ impl RateChange {
             return None;
         }
         let hint = self.hint.as_mut()?;
-        if self.last_tick_ms.is_some_and(|at| stats.now_ms < at + TICK_MS) {
+        if self
+            .last_tick_ms
+            .is_some_and(|at| stats.now_ms < at + TICK_MS)
+        {
             return None;
         }
         self.last_tick_ms = Some(stats.now_ms);
@@ -338,23 +412,37 @@ impl RateChange {
     /// controller stops, as for a refusal.
     pub fn expire(&mut self, now_ms: u64) -> Option<String> {
         let mut toast = None;
-        while let Some(at) = self.pending.iter().position(|(_, _, sent)| now_ms >= sent + ANSWER_MS) {
+        while let Some(at) = self
+            .pending
+            .iter()
+            .position(|(_, _, sent)| now_ms >= sent + ANSWER_MS)
+        {
             let (serial, origin, _) = self.pending.remove(at);
             eprintln!("nightjar: rate change {serial} got no answer in {ANSWER_MS} ms");
             toast = Some(match origin {
                 Origin::Menu => tr("The PC did not answer the rate change.").to_owned(),
                 Origin::Hint => {
-                    if let Some(hint) = &mut self.hint { hint.refused(); }
-                    trf("Loss-based bitrate stopped: {}", &[&tr("the PC did not answer")])
+                    if let Some(hint) = &mut self.hint {
+                        hint.refused();
+                    }
+                    trf(
+                        "Loss-based bitrate stopped: {}",
+                        &[&tr("the PC did not answer")],
+                    )
                 }
                 Origin::Keep => {
-                    eprintln!("nightjar: keep my bitrate: the PC did not answer; it may still lower the bitrate");
+                    eprintln!(
+                        "nightjar: keep my bitrate: the PC did not answer; it may still lower the bitrate"
+                    );
                     self.kept = false;
                     continue;
                 }
                 Origin::Query => {
                     // Quietly, as before the query: the takeover and the controller start from the stream's own.
-                    eprintln!("nightjar: rate change: the PC did not answer the bitrate query; the stream goes on from {} kbps", self.configured_kbps);
+                    eprintln!(
+                        "nightjar: rate change: the PC did not answer the bitrate query; the stream goes on from {} kbps",
+                        self.configured_kbps
+                    );
                     self.asking = false;
                     continue;
                 }
@@ -364,14 +452,22 @@ impl RateChange {
     }
 
     /// `request` could not be sent: its toast. The controller stops, as for a refusal.
-    pub fn send_failed(&mut self, request: &RateChangeRequest, error: &dyn std::fmt::Display) -> String {
+    pub fn send_failed(
+        &mut self,
+        request: &RateChangeRequest,
+        error: &dyn std::fmt::Display,
+    ) -> String {
         let origin = self.take(request.serial);
         if origin == Some(Origin::Hint) {
-            if let Some(hint) = &mut self.hint { hint.refused(); }
+            if let Some(hint) = &mut self.hint {
+                hint.refused();
+            }
             return trf("Loss-based bitrate stopped: {}", &[error]);
         }
         if origin == Some(Origin::Keep) {
-            eprintln!("nightjar: keep my bitrate: the change could not be sent ({error}); the PC may still lower the bitrate");
+            eprintln!(
+                "nightjar: keep my bitrate: the change could not be sent ({error}); the PC may still lower the bitrate"
+            );
             self.kept = false;
             return trf("Could not change the stream: {}", &[error]);
         }
@@ -386,14 +482,25 @@ impl RateChange {
     /// The host's answer to one request.
     pub fn result(&mut self, result: &RateChangeResult, now_ms: u64) -> Answer {
         let Some(origin) = self.take(result.serial) else {
-            eprintln!("nightjar: rate change result for serial {} that is not pending, ignored", result.serial);
+            eprintln!(
+                "nightjar: rate change result for serial {} that is not pending, ignored",
+                result.serial
+            );
             return Answer::default();
         };
         if origin == Origin::Query && (self.query_retried || self.cut_before_answer) {
             // Video ran before the PC handled it (a retried query), or the PC said it lowered the
             // bitrate first: the answer may be a cut, which would be kept for the whole stream.
-            eprintln!("nightjar: rate change: the PC's answer to the bitrate query ({} kbps) may hold a cut it made {}; the stream goes on from {} kbps",
-                result.bitrate_kbps, if self.cut_before_answer { "before it" } else { "while the query waited to go out" }, self.configured_kbps);
+            eprintln!(
+                "nightjar: rate change: the PC's answer to the bitrate query ({} kbps) may hold a cut it made {}; the stream goes on from {} kbps",
+                result.bitrate_kbps,
+                if self.cut_before_answer {
+                    "before it"
+                } else {
+                    "while the query waited to go out"
+                },
+                self.configured_kbps
+            );
             self.asking = false;
             self.query_again_at = None;
             return Answer::default();
@@ -403,7 +510,8 @@ impl RateChange {
         // The host answers a request with a rate once its switch ran, with the bitrate it set
         // then, so a bitrate-only request sent after it is answered first: an older result keeps
         // the newer bitrate.
-        let newest = self.bitrate_serial == 0 || (result.serial.wrapping_sub(self.bitrate_serial) as i32) > 0;
+        let newest = self.bitrate_serial == 0
+            || (result.serial.wrapping_sub(self.bitrate_serial) as i32) > 0;
         if result.bitrate_kbps > 0 && newest {
             self.bitrate_serial = result.serial;
             self.bitrate_kbps = result.bitrate_kbps;
@@ -423,7 +531,9 @@ impl RateChange {
             Origin::Menu => {
                 if changed && answer.bitrate_kbps.is_some() {
                     // A bitrate set by hand: the controller's range follows it.
-                    if let Some(hint) = &mut self.hint { hint.overridden(self.bitrate_kbps, now_ms); }
+                    if let Some(hint) = &mut self.hint {
+                        hint.overridden(self.bitrate_kbps, now_ms);
+                    }
                     answer.by_hand = true;
                     // The PC stands back for a bitrate the player chose, as for the takeover.
                     self.chosen_kbps = Some(self.bitrate_kbps);
@@ -432,32 +542,58 @@ impl RateChange {
                 answer.toast = Some(menu_text(result));
             }
             Origin::Keep => {
-                eprintln!("nightjar: keep my bitrate: the PC answered {:?} at {} kbps{}", result.bitrate.status, result.bitrate_kbps,
-                    if changed { "; it no longer lowers the bitrate" } else { "; it may still lower the bitrate" });
+                eprintln!(
+                    "nightjar: keep my bitrate: the PC answered {:?} at {} kbps{}",
+                    result.bitrate.status,
+                    result.bitrate_kbps,
+                    if changed {
+                        "; it no longer lowers the bitrate"
+                    } else {
+                        "; it may still lower the bitrate"
+                    }
+                );
                 // Refused: the PC still lowers the bitrate, so the switch shows off and the notice may say so.
-                if !changed { self.kept = false; }
+                if !changed {
+                    self.kept = false;
+                }
             }
             Origin::Query => {
                 self.asking = false;
                 self.query_again_at = None;
                 if result.bitrate_kbps > 0 {
-                    eprintln!("nightjar: rate change: the PC counts this stream's bitrate as {} kbps; keep my bitrate and the client-hint controller start from it", result.bitrate_kbps);
+                    eprintln!(
+                        "nightjar: rate change: the PC counts this stream's bitrate as {} kbps; keep my bitrate and the client-hint controller start from it",
+                        result.bitrate_kbps
+                    );
                     self.configured_kbps = result.bitrate_kbps;
                     // Unless a change by hand was answered first: the controller follows that one.
                     if answer.bitrate_kbps.is_some()
-                        && let Some(hint) = &mut self.hint {
-                            *hint = client_hint::Bitrate::new(result.bitrate_kbps, self.limit_kbps, now_ms);
-                            if self.floor_kbps > 0 { hint.set_floor_kbps(self.floor_kbps); }
-                            if let Some(kbps) = self.resume_kbps { hint.resume_from(kbps); }
+                        && let Some(hint) = &mut self.hint
+                    {
+                        *hint =
+                            client_hint::Bitrate::new(result.bitrate_kbps, self.limit_kbps, now_ms);
+                        if self.floor_kbps > 0 {
+                            hint.set_floor_kbps(self.floor_kbps);
                         }
+                        if let Some(kbps) = self.resume_kbps {
+                            hint.resume_from(kbps);
+                        }
+                    }
                 } else {
-                    eprintln!("nightjar: rate change: the PC's answer to the bitrate query named no bitrate; the stream goes on from {} kbps", self.configured_kbps);
+                    eprintln!(
+                        "nightjar: rate change: the PC's answer to the bitrate query named no bitrate; the stream goes on from {} kbps",
+                        self.configured_kbps
+                    );
                 }
                 // It changed nothing: the stream follows only a count that differs from its own.
-                if answer.bitrate_kbps == Some(before_kbps) { answer.bitrate_kbps = None; }
+                if answer.bitrate_kbps == Some(before_kbps) {
+                    answer.bitrate_kbps = None;
+                }
             }
             Origin::Hint => {
-                let Some(hint) = &mut self.hint else { return answer };
+                let Some(hint) = &mut self.hint else {
+                    return answer;
+                };
                 if changed {
                     hint.applied(self.bitrate_kbps, now_ms);
                 } else if result.bitrate.reason == Reason::Superseded {
@@ -465,7 +601,10 @@ impl RateChange {
                     hint.overridden(self.bitrate_kbps, now_ms);
                 } else {
                     hint.refused();
-                    answer.toast = Some(trf("Loss-based bitrate stopped: {}", &[&reason_text(result.bitrate.reason)]));
+                    answer.toast = Some(trf(
+                        "Loss-based bitrate stopped: {}",
+                        &[&reason_text(result.bitrate.reason)],
+                    ));
                 }
             }
         }
@@ -476,7 +615,9 @@ impl RateChange {
     pub fn bitrate_set(&mut self, kbps: u32, now_ms: u64) {
         self.bitrate_kbps = kbps;
         self.menu_kbps = kbps;
-        if let Some(hint) = &mut self.hint { hint.overridden(kbps, now_ms); }
+        if let Some(hint) = &mut self.hint {
+            hint.overridden(kbps, now_ms);
+        }
     }
 
     /// The rate changed another way (a 0x5532 reconfigure).
@@ -521,12 +662,20 @@ pub fn keep_switch(rates: Option<&RateChange>, adaptive_bitrate: bool) -> Option
 /// Keep my bitrate as the main settings keep it: Lower bitrate's Never when on, The PC decides
 /// when off, stored as choosing them in Settings stores them.
 pub fn store_keep(settings: &mut crate::config::Settings, keep: bool) {
-    settings.lower_bitrate = if keep { LowerBitrate::Keep } else { LowerBitrate::Off };
+    settings.lower_bitrate = if keep {
+        LowerBitrate::Keep
+    } else {
+        LowerBitrate::Off
+    };
 }
 
 fn fps_text(fps_millihz: u32) -> String {
     let fps = f64::from(fps_millihz) / 1000.0;
-    if fps_millihz.is_multiple_of(1000) { format!("{fps:.0}") } else { format!("{fps:.3}") }
+    if fps_millihz.is_multiple_of(1000) {
+        format!("{fps:.0}")
+    } else {
+        format!("{fps:.3}")
+    }
 }
 
 fn reason_text(reason: Reason) -> &'static str {
@@ -549,14 +698,26 @@ fn menu_text(result: &RateChangeResult) -> String {
     let bitrate = match result.bitrate.status {
         Status::Unchanged => None,
         Status::Applied => Some(trf("Bitrate set to {} kbps.", &[&kbps])),
-        Status::Clamped => Some(trf("Bitrate limited to {} kbps: {}.", &[&kbps, &reason_text(result.bitrate.reason)])),
-        Status::Refused => Some(trf("Bitrate not changed: {}.", &[&reason_text(result.bitrate.reason)])),
+        Status::Clamped => Some(trf(
+            "Bitrate limited to {} kbps: {}.",
+            &[&kbps, &reason_text(result.bitrate.reason)],
+        )),
+        Status::Refused => Some(trf(
+            "Bitrate not changed: {}.",
+            &[&reason_text(result.bitrate.reason)],
+        )),
     };
     let rate = match result.fps.status {
         Status::Unchanged => None,
         Status::Applied => Some(trf("Frame rate set to {} fps.", &[&fps])),
-        Status::Clamped => Some(trf("Frame rate limited to {} fps: {}.", &[&fps, &reason_text(result.fps.reason)])),
-        Status::Refused => Some(trf("Frame rate not changed: {}.", &[&reason_text(result.fps.reason)])),
+        Status::Clamped => Some(trf(
+            "Frame rate limited to {} fps: {}.",
+            &[&fps, &reason_text(result.fps.reason)],
+        )),
+        Status::Refused => Some(trf(
+            "Frame rate not changed: {}.",
+            &[&reason_text(result.fps.reason)],
+        )),
     };
     match (bitrate, rate) {
         (Some(a), Some(b)) => format!("{a} {b}"),
@@ -564,7 +725,6 @@ fn menu_text(result: &RateChangeResult) -> String {
         (None, None) => tr("The PC changed nothing.").to_owned(),
     }
 }
-
 
 #[cfg(test)]
 mod tests;

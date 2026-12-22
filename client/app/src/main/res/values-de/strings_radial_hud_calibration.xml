@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="title_gamepad_radial_wheel">Start-Halten-Radialmenü</string>
-    <string name="summary_gamepad_radial_wheel">Halte Start gedrückt, um ein 8-Sektoren-Radialmenü für Kontrollzentrum, Mausmodus, Tastatur, HUD-Wechsel, Kürzel, Mikrofon/Clip und abbrechbares Trennen zu öffnen. Kurzes Tippen geht weiter ans Spiel, ausgeschaltet ohne Verzögerung.</string>
+    <string name="summary_gamepad_radial_wheel">Halte Start gedrückt, um ein 8-Sektoren-Radialmenü für Kontrollzentrum, Mausmodus, Tastatur, HUD-Wechsel, Bildschirmfoto, Clip speichern, Mikrofon stummschalten und abbrechbares Trennen zu öffnen. Kurzes Tippen geht weiter ans Spiel, ausgeschaltet ohne Verzögerung.</string>
     <string name="radial_wheel_control_center">Kontroll-\nzentrum</string>
     <string name="radial_wheel_mouse">Maus</string>
     <string name="radial_wheel_keyboard">Tastatur</string>
@@ -48,4 +48,6 @@
     <string name="stick_calibration_reset_done">Stick-Kalibrierung zurückgesetzt</string>
     <string name="stick_calibration_left_stick">Linker Stick</string>
     <string name="stick_calibration_right_stick">Rechter Stick</string>
+    <string name="radial_wheel_screenshot">Bildschirm-\nfoto</string>
+    <string name="radial_wheel_unavailable">Nicht verfügbar</string>
 </resources>

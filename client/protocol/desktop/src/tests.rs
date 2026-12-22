@@ -408,21 +408,29 @@ fn menu_keys_ignore_repeats_and_back_leaves_the_drawn_page() {
 #[test]
 fn the_overlay_sits_in_its_corner() {
     use config::OverlayCorner;
+    use ui::safe_area::SafeAreaInsets;
+    let none = SafeAreaInsets::ZERO;
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::TopLeft),
+        super::overlay_anchor(OverlayCorner::TopLeft, none),
         (egui::Align2::LEFT_TOP, egui::vec2(16.0, 16.0))
     );
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::BottomRight),
+        super::overlay_anchor(OverlayCorner::BottomRight, none),
         (egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0))
     );
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::TopRight).0,
+        super::overlay_anchor(OverlayCorner::TopRight, none).0,
         egui::Align2::RIGHT_TOP
     );
     assert_eq!(
-        super::overlay_anchor(OverlayCorner::BottomLeft).0,
+        super::overlay_anchor(OverlayCorner::BottomLeft, none).0,
         egui::Align2::LEFT_BOTTOM
+    );
+    // iPhone Duo closed in landscape: the camera is in the top left corner.
+    let camera = SafeAreaInsets { left: 84.0, ..none };
+    assert_eq!(
+        super::overlay_anchor(OverlayCorner::TopLeft, camera),
+        (egui::Align2::LEFT_TOP, egui::vec2(100.0, 16.0))
     );
 }
 
@@ -542,18 +550,26 @@ fn the_color_probe_runs_once_per_decoder() {
 #[test]
 fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     shortcuts::isolate_thread_hotkeys_for_test();
-    let prefix = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    let prefix = if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
         "Control+Option+Shift"
     } else {
         "Ctrl+Alt+Shift"
     };
-    let ctrl = if cfg!(any(target_os = "macos", target_os = "ios")) {
+    let ctrl = if cfg!(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )) {
         "Control"
     } else {
         "Ctrl"
     };
     assert_eq!(
-        start_toast(None, None, None),
+        start_toast(None, None, None, true),
         format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Z releases input")
     );
     // It names the key the layout has there: the key labelled Y on QWERTZ.
@@ -562,7 +578,7 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
         sdl3_sys::everything::SDLK_Y,
     )]);
     assert_eq!(
-        start_toast(None, None, None),
+        start_toast(None, None, None, true),
         format!("{prefix}+Tab opens controls, {prefix}+Q disconnects, {prefix}+Y releases input")
     );
     crate::shortcuts_runtime::use_layout(&[]);
@@ -570,24 +586,51 @@ fn a_stream_starts_with_what_became_of_4_4_4_and_10_bit_next_to_the_warning() {
     shortcuts::record_hotkey("quit", &["CTRL".into(), "F9".into()]).unwrap();
     shortcuts::turn_off_hotkey("capture").unwrap();
     assert_eq!(
-        start_toast(None, None, None),
+        start_toast(None, None, None, true),
         format!("{prefix}+Tab opens controls, {ctrl}+F9 disconnects")
     );
     assert_eq!(
-        start_toast(None, Some("Streaming in YUV 4:4:4."), None),
+        start_toast(None, Some("Streaming in YUV 4:4:4."), None, true),
         "Streaming in YUV 4:4:4."
     );
     assert_eq!(
         start_toast(
             Some("Wi-Fi name unavailable."),
             Some("Streaming in YUV 4:4:4."),
-            None
+            None,
+            true
         ),
         "Wi-Fi name unavailable.\nStreaming in YUV 4:4:4."
     );
     assert_eq!(
-        start_toast(Some("Wi-Fi name unavailable."), None, None),
+        start_toast(Some("Wi-Fi name unavailable."), None, None, true),
         "Wi-Fi name unavailable."
+    );
+    // Default Settings::hide_connection_warnings == true suppresses every unsolicited
+    // stream-start hint, notice, and host-update toast while opt-in restores them.
+    let defaults = crate::config::Settings::default();
+    assert!(defaults.hide_connection_warnings);
+    assert_eq!(
+        stream_start_toast(
+            defaults.hide_connection_warnings,
+            Some("Wi-Fi name unavailable."),
+            Some("Streaming in YUV 4:4:4."),
+            Some("Start+Back opens the Control Center".into()),
+            true,
+        ),
+        None
+    );
+    assert_eq!(
+        stream_start_toast(false, None, Some("Streaming in YUV 4:4:4."), None, true).as_deref(),
+        Some("Streaming in YUV 4:4:4.")
+    );
+    assert_eq!(
+        host_update_start_toast(defaults.hide_connection_warnings, Some("8.0.1")),
+        None
+    );
+    assert!(
+        host_update_start_toast(false, Some("8.0.1"))
+            .is_some_and(|text| text.contains("Rubylight 8.0.1"))
     );
 }
 
@@ -691,6 +734,12 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
         e
     };
     let axis = |value: i16| event(SDL_EVENT_GAMEPAD_AXIS_MOTION, &|e| e.gaxis.value = value);
+    let trigger = |axis_id: SDL_GamepadAxis, value: i16| {
+        event(SDL_EVENT_GAMEPAD_AXIS_MOTION, &|e| {
+            e.gaxis.axis = axis_id.0 as u8;
+            e.gaxis.value = value;
+        })
+    };
     let motion = |which: SDL_MouseID| event(SDL_EVENT_MOUSE_MOTION, &|e| e.motion.which = which);
     let button =
         |which: SDL_MouseID| event(SDL_EVENT_MOUSE_BUTTON_DOWN, &|e| e.button.which = which);
@@ -700,6 +749,15 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
     );
     assert_eq!(pointer_input(&axis(20000)), handheld::Input::Controller);
     assert_eq!(pointer_input(&axis(-20000)), handheld::Input::Controller);
+    assert_eq!(
+        pointer_input(&trigger(SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 32767)),
+        handheld::Input::Other,
+        "triggers do not hide the cursor or drop pointer mode"
+    );
+    assert_eq!(
+        pointer_input(&trigger(SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 32767)),
+        handheld::Input::Other
+    );
     assert_eq!(
         pointer_input(&axis(1500)),
         handheld::Input::Other,
@@ -743,19 +801,34 @@ fn the_pointer_follows_real_controller_and_mouse_input_only() {
 fn under_gamescope_a_stream_starts_with_start_back_and_the_hdr_note() {
     use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
     let name = |combo: GamepadQuitCombo| format!("{combo:?}");
-    let pad = |menu| pad_menu_hint(menu, GamepadQuitCombo::StartSelectLbRb, name);
+    let pad = |menu| pad_menu_hint(menu, GamepadQuitCombo::StartSelectLbRb, None, name);
     assert_eq!(
-        start_toast(None, None, pad(GamepadMenuCombo::StartSelect)),
+        start_toast(None, None, pad(GamepadMenuCombo::StartSelect), true),
         "Start+Back opens the Control Center"
     );
     assert_eq!(
-        start_toast(None, Some(HDR_OFF_NOTE), pad(GamepadMenuCombo::StartSelect)),
+        pad_menu_hint(
+            GamepadMenuCombo::StartSelect,
+            GamepadQuitCombo::StartSelectLbRb,
+            Some("Options+Share".into()),
+            name
+        ),
+        Some("Options+Share opens the Control Center".into()),
+        "a DualSense's own names, on an Apple TV"
+    );
+    assert_eq!(
+        start_toast(
+            None,
+            Some(HDR_OFF_NOTE),
+            pad(GamepadMenuCombo::StartSelect),
+            true
+        ),
         HDR_OFF_NOTE,
         "a note replaces the hint"
     );
     // The hint follows "Buttons to show/hide the Control Center"; Unset leaves it to the hotkeys.
     assert_eq!(
-        start_toast(None, None, pad(GamepadMenuCombo::LbRbAB)),
+        start_toast(None, None, pad(GamepadMenuCombo::LbRbAB), true),
         "LbRbAB opens the Control Center"
     );
     assert_eq!(pad(GamepadMenuCombo::Unset), None);
@@ -1098,7 +1171,7 @@ fn a_lost_renderer_is_made_again_on_the_same_window_in_its_colorspace() {
             assert!(!old.is_null(), "{}", sdl::error());
             let kind = sdl::renderer_name(old);
             assert_eq!(kind, "direct3d11");
-            sdl::destroy_renderer(old);
+            assert!(sdl::destroy_renderer(old));
             let made = sdl::remake_renderer(window, linear, &kind, Duration::from_secs(2));
             assert!(!made.is_null(), "{}", sdl::error());
             assert_eq!(sdl::renderer_name(made), kind);
@@ -1119,7 +1192,7 @@ fn a_lost_renderer_is_made_again_on_the_same_window_in_its_colorspace() {
                 !sdl::renderer_pointer(made, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER).is_null(),
                 "a device to decode on"
             );
-            sdl::destroy_renderer(made);
+            assert!(sdl::destroy_renderer(made));
         }
         // A device still held elsewhere (a launch's, its decoder's) keeps the old swap chain on the
         // window until that device is flushed; without the flush SDL fell to "direct3d" here.
@@ -1129,7 +1202,7 @@ fn a_lost_renderer_is_made_again_on_the_same_window_in_its_colorspace() {
             old,
             SDL_PROP_RENDERER_D3D11_DEVICE_POINTER,
         ));
-        sdl::destroy_renderer(old);
+        assert!(sdl::destroy_renderer(old));
         held.flush_released();
         // No patience: the first try is kept, whatever it is.
         let made = sdl::remake_renderer(window, false, "direct3d11", Duration::ZERO);
@@ -1139,7 +1212,7 @@ fn a_lost_renderer_is_made_again_on_the_same_window_in_its_colorspace() {
             "direct3d11",
             "the held device's swap chain left the window"
         );
-        sdl::destroy_renderer(made);
+        assert!(sdl::destroy_renderer(made));
         drop(held);
         SDL_DestroyWindow(window);
         SDL_Quit();
@@ -1413,6 +1486,7 @@ fn macos_relaunch_detects_app_bundle_and_bounds_wait() {
 
 /// A device still in use is not a renderer failure: only the stream that asked is refused, and the
 /// GPU renderer stays on offer for the next one.
+// Linux and macOS (unix): RendererState::rebuild_refused and Rebuild are compiled on Unix.
 #[test]
 #[cfg(unix)]
 fn a_busy_switch_does_not_mark_the_gpu_renderer_failed() {
@@ -1626,5 +1700,37 @@ fn overlay_diagnostics_has_single_report_a_problem_control() {
         arm.matches("tr(\"Report a problem\")").count(),
         1,
         "Overlay and diagnostics should expose exactly one Report a problem action"
+    );
+}
+
+#[test]
+fn launcher_fullscreen_and_screenshot_ignore_key_repeat() {
+    use nightjar_desktop_config::shortcuts::Action;
+    use sdl3_sys::everything::{
+        SDL_KMOD_NONE, SDL_KeyboardEvent, SDL_SCANCODE_F11, SDL_SCANCODE_F12,
+    };
+
+    let make = |scancode, repeat| SDL_KeyboardEvent {
+        scancode,
+        r#mod: SDL_KMOD_NONE,
+        repeat,
+        ..Default::default()
+    };
+
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, false)),
+        Some(Action::Fullscreen)
+    );
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F11, true)),
+        None
+    );
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, false)),
+        Some(Action::Screenshot)
+    );
+    assert_eq!(
+        app::launcher_hotkey_action(&make(SDL_SCANCODE_F12, true)),
+        None
     );
 }

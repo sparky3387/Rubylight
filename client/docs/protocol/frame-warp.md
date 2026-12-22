@@ -52,18 +52,19 @@ stick = M.stick_gain * integral from tau to now of curve(stick sent)  (per axis)
 shift = clamp(mouse if M.mouse_locked + stick if M.stick_locked, -M.max_offset, +M.max_offset)
 ```
 
-Shifts are in picture pixels (the stream's video size, `M.picture_width` by `M.picture_height`) and move the content: the client samples the picture at `position - shift`. Mouse y grows downward as in `MouseMove`; the stick's y is the input stream's (up is positive), and the model's sign carries the direction. `curve` is the stick response below. The sums wrap at 2³²; take differences as signed 32-bit values. How the client fills the strip that the shift uncovers is its own choice: Nightjar mirrors `position - shift` back into the picture and darkens the fill by up to 35% over its first 8% of the picture past the edge. Where `position - shift` lands on the HUD mask, Nightjar samples `position` itself, so the HUD isn't drawn a second time beside itself.
+Shifts are in picture pixels (the stream's video size, `M.picture_width` by `M.picture_height`) and move the content: the client samples the picture at `position - shift`. Mouse y grows downward as in `MouseMove`; the stick's y is the input stream's (up is positive), and the model's sign carries the direction. `curve` is the stick response below. The sums wrap at 2³²; take differences as signed 32-bit values. How the client fills the strip that the shift uncovers is its own choice: Nightjar reflects `position - shift` back inside by a quarter of how far past the edge it is and darkens the fill by up to `edge fade / 255` over its first 8% of the picture past the edge (default 90/255 ≈ 35%). Where `position - shift` lands on the HUD mask, Nightjar probes up to `HUD guard` mask cells back along the shift for background before falling back to `position` itself, so the HUD isn't drawn a second time beside itself.
 
-**The lens.** A game draws through a perspective camera, so a turn moves the edges of its picture farther than the centre: twice as far at the left and right edges of a 90 degree field of view. A model may therefore carry the camera's focal length `M.focal` in picture pixels (`M.picture_width / 2 / tan(horizontal field of view / 2)`), and its gains are then those of the picture's centre. `shift / M.focal` is the angle the camera turned by, per axis, and the client draws the picture turned by it. With `t = tan(shift / M.focal)` per axis, `size` the picture's size, and positions `p` as fractions of the picture with `q = p - 0.5`:
+**The lens.** A game draws through a perspective camera, so a turn moves the edges of its picture farther than the centre: twice as far at the left and right edges of a 90 degree field of view. A model may therefore carry the camera's focal length `M.focal` in picture pixels (`M.picture_width / 2 / tan(horizontal field of view / 2)`), and its gains are then those of the picture's centre. `a = shift / M.focal` is the angle the camera turned by, per axis, and Nightjar projects the picture through the exact 2-DOF rotational homography `K * R_x(a.y) * R_y(-a.x) * K⁻¹` normalized by its bottom-right entry (`d0 = cos(a.x) * cos(a.y)`). With `size` the picture's size and positions `p` as fractions of the picture with `q = p - 0.5`:
 
 ```text
-centre = M.focal * t                                  (how far the picture's centre moves, in pixels)
-k      = t * size / M.focal
-n      = (sqrt(1 + t.y²), sqrt(1 + t.x²))
-source = 0.5 + (q * n - centre / size) / max(1 + dot(q, k), 0.25)
+centre = M.focal * (tan(a.x) / cos(a.y), tan(a.y))   (how far the picture's centre moves, in pixels)
+k      = (tan(a.x) * size.x / M.focal, tan(a.y) / cos(a.x) * size.y / M.focal)
+h00    = 1 / cos(a.y),   h11 = 1 / cos(a.x),   h01 = 0,   h10 = -tan(a.x) * tan(a.y) * (size.x / size.y)
+num    = (q.x * h00 + q.y * h01, q.x * h10 + q.y * h11) - centre / size
+source = 0.5 + num / max(1 + dot(q, k), 0.25)
 ```
 
-and the client samples the picture at `source` instead of `position - shift`. This is exact for a turn about one axis and within the product of the two tangents for both at once (under a pixel at the corners of a shift of 3% of the picture each way). A model without a focal length (0, or a 48-byte model) describes a picture that moves alike everywhere, and `source` is then `p - shift / size`. The edge fill and the HUD mask apply to `source` as they do to `position - shift`. A client asks for the focal length with the request's lens flag; one that does not is sent none.
+and the client samples the picture at `source` instead of `position - shift`. This is exact for single-axis and combined diagonal yaw+pitch turns (with `h01 = h10 = 0` on a single axis). A model without a focal length (0, or a 48-byte model) describes a picture that moves alike everywhere, and `source` is then `p - shift / size`. The edge fill and the HUD mask apply to `source` as they do to `position - shift`. A client asks for the focal length with the request's lens flag; one that does not is sent none.
 
 The client should compute the shift as late as it can before each present, and draw the same picture again with a new shift on refreshes between pictures. When nothing has been sent for 600 ms, both sums are equal to the host's (no input is in flight), so a lost count lasts until the next pause; Nightjar uses this to rebase. When the model unlocks or the client stops, the shift fades to zero over about 150 ms rather than jumping.
 
@@ -151,7 +152,7 @@ One per tagged frame, after its tags: the gyro as a third camera input, a confid
 | Offset | Size | Field | Rule |
 | --- | --- | --- | --- |
 | 0 | u8 | version | 2 (0 rejects) |
-| 1 | u8 | flags | Bit 0 gyro gain locked; bit 1 the picture just cut to another scene; bit 2 a pointer shows on the host; bit 3 soft HUD edges; bit 4 locked from the game's saved prior; bit 5 the gyro's yaw is the z axis (the host's choice for yaw axes 2); bit 6 `gyro tag` names packet `gyro seq`. Unknown bits are ignored |
+| 1 | u8 | flags | Bit 0 gyro gain locked; bit 1 the picture just cut to another scene; bit 2 a pointer shows on the host; bit 3 soft HUD edges; bit 4 locked from the game's saved prior; bit 5 the gyro's yaw is the z axis (the host's choice for yaw axes 2); bit 6 `gyro tag` names packet `gyro seq`; bit 7 vertical pitch is clamped at a pitch stop (suppress vertical shift independently while keeping horizontal yaw active). Unknown bits are ignored |
 | 2 | u16 | model generation | As the tags' |
 | 4 | u32 | frame | The video frame number, as the tags' |
 | 8 | u16 | camera confidence | 0 to 65535 for 0 to 1: how sure the host is that the camera moves the picture |

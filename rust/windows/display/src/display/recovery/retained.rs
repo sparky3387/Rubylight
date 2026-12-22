@@ -32,11 +32,25 @@ impl Retained {
         )
     }
     pub fn current_output(&self) -> String {
-        self.guard
-            .lock()
-            .unwrap()
+        crate::lock_unpoisoned(&self.guard)
             .as_ref()
             .map_or_else(|| self.output.clone(), |g| g.output.clone())
+    }
+    /// Whether `monitor` is the active display owned by this retained virtual
+    /// display lease, verified via the underlying driver-backed
+    /// `VirtualDisplay::owns_monitor` route and device-path check at the
+    /// guard's current output name and generation (with no pending recovery
+    /// restore). Returns `false` for inert/released leases and for any other
+    /// monitor, including another Rubylight virtual display reassigned the
+    /// same OS display name.
+    pub fn owns_monitor(&self, monitor: &Monitor) -> bool {
+        crate::lock_unpoisoned(&self.guard)
+            .as_ref()
+            .is_some_and(|guard| {
+                guard
+                    .virtual_warm_state(std::slice::from_ref(monitor))
+                    .is_some()
+            })
     }
     /// A lease with no display behind it, for the host's tests: it holds
     /// no guard or worker, so dropping it touches nothing.
@@ -159,13 +173,13 @@ impl Retained {
                             }
                         }
                     }
-                    let base = Duration::from_millis(if pending || retry_feed {
-                        25
-                    } else if worker_active.load(std::sync::atomic::Ordering::Acquire) != 0 {
-                        100
-                    } else {
-                        250
-                    });
+                    let base = lease_wait(
+                        retry_feed,
+                        pending,
+                        Instant::now(),
+                        retry_at,
+                        worker_active.load(std::sync::atomic::Ordering::Acquire) != 0,
+                    );
                     std::thread::park_timeout(heartbeat.next_tick(base, Duration::from_secs(1)));
                 }
             })?;
@@ -199,5 +213,73 @@ impl Drop for Retained {
             let _ = worker.join();
         }
         crate::lock_unpoisoned(&self.guard).take();
+    }
+}
+
+fn lease_wait(
+    retry_feed: bool,
+    pending: bool,
+    now: Instant,
+    retry_at: Instant,
+    active: bool,
+) -> Duration {
+    if retry_feed || (pending && now >= retry_at) {
+        return Duration::from_millis(25);
+    }
+    let cadence = Duration::from_millis(if active { 100 } else { 250 });
+    if pending {
+        cadence.min(retry_at.saturating_duration_since(now))
+    } else {
+        cadence
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lease_wait_respects_recovery_backoff_until_retry_at() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+
+        // During 1 s recovery backoff, idle/active cadence replaces 40 Hz polling.
+        assert_eq!(
+            lease_wait(false, true, now, later, false),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            lease_wait(false, true, now, later, true),
+            Duration::from_millis(100)
+        );
+        // When remaining backoff is shorter than cadence, wake exactly at `retry_at`.
+        assert_eq!(
+            lease_wait(false, true, now, now + Duration::from_millis(40), false),
+            Duration::from_millis(40)
+        );
+        // Due retry or failed feed keeps the fast 25 ms retry interval.
+        assert_eq!(
+            lease_wait(false, true, later, later, false),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            lease_wait(true, true, now, later, false),
+            Duration::from_millis(25)
+        );
+    }
+
+    #[test]
+    fn inert_retained_lease_never_claims_monitor_ownership() {
+        let retained = Retained::inert(r"\\.\DISPLAY9");
+        let mut rby_monitor = monitor("{rby-other}", 1, false);
+        rby_monitor.display_name = r"\\.\DISPLAY9".into();
+        rby_monitor.monitor_device_path =
+            r"\\?\DISPLAY#RBY0001#1&28a6823a&0&UID258#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                .into();
+        assert!(rby_monitor.is_rubylight());
+        assert!(
+            !retained.owns_monitor(&rby_monitor),
+            "inert retained lease without a live driver-backed VirtualDisplay must fail closed"
+        );
     }
 }

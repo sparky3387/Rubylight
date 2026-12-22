@@ -8,9 +8,10 @@
   import Button from '../components/Button.svelte';
   import PageHeader from '../components/PageHeader.svelte';
   import ClipPreview from '../components/dvr/ClipPreview.svelte';
+  import { errorMessage as reason } from '../lib/errors';
   import ClipsPanel from '../components/dvr/ClipsPanel.svelte';
   import DvrLivePanel from '../components/dvr/DvrLivePanel.svelte';
-  import { clipName, mergeFirstPage, refusalText, savedAt, savedNotice } from '../components/dvr/dvr-view';
+  import { clipName, mergeFirstPage, refusalText, savedAt } from '../components/dvr/dvr-view';
   import { api, type ClipSummary, type ConsoleDvrStatus } from '../lib/api';
   import { confirm, failed, notify } from '../lib/feedback.svelte';
   import { poll } from '../lib/format';
@@ -26,9 +27,11 @@
   let loadingMore = $state(false);
   let deleting = $state<string | null>(null);
   let opening = $state(false);
+  let folderOpened = $state(false);
+  let folderTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => () => clearTimeout(folderTimer));
   let previewing = $state<ClipSummary | null>(null);
 
-  const reason = (value: unknown) => (value instanceof Error ? value.message : String(value));
 
   // Only the newest poll may land, as the Sessions page's stream poll does.
   let latest = 0;
@@ -92,8 +95,7 @@
     if (saving) return;
     saving = true;
     try {
-      const reply = await api.dvr.saveClip();
-      notify(savedNotice(reply.clip), 'ok');
+      await api.dvr.saveClip();
       await Promise.all([loadStatus(), loadClips()]);
     } catch (failure) {
       notify(`The clip was not saved: ${refusalText(failure)}`, 'danger');
@@ -109,12 +111,7 @@
     try {
       const reply = await api.dvr.record(action);
       if (dvr) dvr = { ...dvr, ...reply.dvr };
-      if (reply.clip) {
-        notify(savedNotice(reply.clip), 'ok');
-        await loadClips();
-      } else if (action === 'start') {
-        notify('Recording started.', 'ok');
-      }
+      if (reply.clip) await loadClips();
       void loadStatus();
     } catch (failure) {
       notify(`${action === 'start' ? 'Recording did not start' : 'Recording did not stop'}: ${refusalText(failure)}`, 'danger');
@@ -137,7 +134,6 @@
       await api.dvr.remove(clip.id);
       clips = (clips ?? []).filter((candidate) => candidate.id !== clip.id);
       if (previewing?.id === clip.id) previewing = null;
-      notify(`Deleted ${clipName(clip)}.`, 'ok');
       await loadClips();
     } catch (failure) {
       failed(`Deleting ${clipName(clip)} failed`, failure);
@@ -150,7 +146,9 @@
     opening = true;
     try {
       await api.dvr.openFolder();
-      notify('The clips folder opened on this PC’s desktop.', 'ok');
+      folderOpened = true;
+      clearTimeout(folderTimer);
+      folderTimer = setTimeout(() => (folderOpened = false), 3000);
     } catch (failure) {
       failed('Opening the clips folder failed', failure);
     } finally {
@@ -171,7 +169,7 @@
 <div class="page">
   <PageHeader title="Clips" subtitle="Instant replays and recordings saved on this PC, newest first.">
     {#snippet actions()}
-      <Button icon="folder" busy={opening} onclick={openFolder}>Open clips folder</Button>
+      <Button icon={folderOpened ? 'check' : 'folder'} busy={opening} onclick={openFolder}>{folderOpened ? 'Opened on this PC' : 'Open clips folder'}</Button>
     {/snippet}
   </PageHeader>
 

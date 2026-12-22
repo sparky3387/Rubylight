@@ -36,6 +36,7 @@ import com.limelight.nvstream.http.HostHttpResponseException;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.NvHTTP;
+import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarSessionJni;
 import com.limelight.preferences.PreferenceConfiguration;
@@ -53,6 +54,7 @@ import java.security.cert.X509Certificate;
 import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -80,10 +82,15 @@ public class NvConnection {
 
     private static Semaphore connectionAllowed = new Semaphore(1);
     static long connectionWaitMs = 15_000;
+    // stop()'s bounded wait for the native-stop helper before it may be abandoned (once entered).
+    static long nativeStopWaitMs = 10_000;
 
     final boolean isMonkey;
     final Context appContext;
     volatile ComputerDetails hostDetails = new ComputerDetails();
+    // Keep the reason alongside its localized text. Several preflight refusals share code zero.
+    private volatile int startupFailureMessage;
+    private volatile PermissionCache permissionCache;
     NvHTTP http;
     NvHTTP foundationAbrHttp;
     private Thread connectionThread;
@@ -112,6 +119,7 @@ public class NvConnection {
     final AtomicReference<List<MicProcessing.Effect>> micNotice = new AtomicReference<>();
     final AtomicBoolean micFailed = new AtomicBoolean();
     volatile Runnable micNoticeListener;
+    volatile Runnable micStateListener;
 
     static final class ControllerMicrophoneState {
         final boolean allowed, ready, hostMuted;
@@ -178,6 +186,27 @@ public class NvConnection {
         connectionAllowed.release();
     }
 
+    // Waits up to waitMs for the native-stop helper, then - if it is still running - until it has
+    // entered synchronized(MoonBridge.class) or ended without entering: only then may the caller
+    // release the connection permit (see stop()). Returns true when the waiting thread was
+    // interrupted; the caller restores the interrupt flag.
+    static boolean awaitNativeStop(Thread nativeStop, CountDownLatch enteredClassLock, long waitMs) {
+        boolean interrupted = false;
+        try {
+            nativeStop.join(waitMs);
+        } catch (InterruptedException e) {
+            interrupted = true;
+        }
+        while (nativeStop.isAlive() && enteredClassLock.getCount() > 0) {
+            try {
+                enteredClassLock.await(100, TimeUnit.MILLISECONDS);
+            } catch (InterruptedException e) {
+                interrupted = true;
+            }
+        }
+        return interrupted;
+    }
+
     public synchronized void start(final AudioRenderer audioRenderer,
             final VideoDecoderRenderer videoDecoderRenderer, final NvConnectionListener connectionListener) {
         if (connectionThread != null || stopRequested) return;
@@ -191,6 +220,7 @@ public class NvConnection {
         synchronized (this) {
             if (stopRequested) return;
             stopRequested = true;
+            micStateListener = null;
             controllerMicrophones.clear();
             stopHardwareMetricsPolling();
             metricsHandle = hardwareMetricsPollerHandle;
@@ -205,16 +235,71 @@ public class NvConnection {
             if (nativeStarted) MoonBridge.interruptConnection();
         }
         if (metricsHandle != 0) NightjarSessionJni.metricsPollerDestroy(metricsHandle);
+        boolean wasNativeConnected;
         synchronized (MoonBridge.class) {
             NvConnectionAudio.stopMicrophone(this);
             if (roamingWatch != null) {
                 roamingWatch.stop();
                 roamingWatch = null;
             }
-            if (nativeConnected) {
-                nativeConnected = false;
-                MoonBridge.stopConnection();
-                MoonBridge.cleanupBridge();
+            // Captured under the class lock, as before: Preflight sets nativeConnected
+            // under it, so this read cannot miss a start completing right now.
+            wasNativeConnected = nativeConnected;
+            nativeConnected = false;
+        }
+        if (wasNativeConnected) {
+            // The native stop used to run here under MoonBridge.class, and the connection
+            // semaphore was released only after it returned: a stuck Java/native stop held
+            // the class lock and the sole permit forever, and every later connection timed
+            // out acquiring it. GameConnection already runs this stop() on its "Stop stream"
+            // thread and reports a stuck stop after 10 s, but it could not release this
+            // permit. So the stop now runs on a helper thread and is waited on for a bounded
+            // 10 s (the same budget): the helper still takes MoonBridge.class, so all bridge
+            // use stays serialized exactly as before. Abandoning the helper after that budget
+            // is safe only once it has entered the class lock: it then holds the lock until
+            // its stopConnection/cleanupBridge are done, and a later connection's Preflight
+            // start (also under that lock) cannot overtake the teardown even if the permit is
+            // released while the helper is still running. A helper that has not entered yet
+            // must not be abandoned: releasing the permit then would let the next session
+            // start and the late helper tear it down. So after the budget (or an interrupt) we
+            // keep waiting until the entered latch fires or the helper ends without entering.
+            // Preflight's finally releases only when the native start never happened, so the
+            // two paths stay disjoint and the permit can neither be stranded nor released twice.
+            CountDownLatch enteredClassLock = new CountDownLatch(1);
+            Thread nativeStop = new Thread(() -> {
+                try {
+                    synchronized (MoonBridge.class) {
+                        enteredClassLock.countDown();
+                        MoonBridge.stopConnection();
+                        MoonBridge.cleanupBridge();
+                    }
+                } catch (Throwable t) {
+                    LimeLog.severe("Native connection stop failed", t);
+                }
+            }, "Stop native bridge");
+            nativeStop.setDaemon(true);
+            boolean helperStarted;
+            try {
+                nativeStop.start();
+                helperStarted = true;
+            } catch (Throwable t) {
+                // start() itself failed (e.g. OutOfMemoryError): the helper never runs and never
+                // enters the class lock, so releasing the permit below is safe.
+                LimeLog.severe("Native connection stop could not start", t);
+                helperStarted = false;
+            }
+            try {
+                if (helperStarted) {
+                    boolean interrupted = awaitNativeStop(nativeStop, enteredClassLock, nativeStopWaitMs);
+                    if (nativeStop.isAlive()) {
+                        LimeLog.severe("Native connection stop still running after " + nativeStopWaitMs +
+                                " ms; releasing the connection");
+                    } else if (interrupted) {
+                        LimeLog.severe("Interrupted waiting for the native connection stop; releasing the connection");
+                    }
+                    if (interrupted) Thread.currentThread().interrupt();
+                }
+            } finally {
                 synchronized (this) { nativeStarted = false; }
                 connectionAllowed.release();
             }
@@ -222,6 +307,19 @@ public class NvConnection {
     }
 
     public ComputerDetails getHostDetails() { return hostDetails; }
+    public int getStartupFailureMessage() { return startupFailureMessage; }
+
+    void reportStartupFailure(@androidx.annotation.StringRes int messageId) {
+        reportStartupFailure(messageId, appContext.getString(messageId));
+    }
+
+    void reportStartupFailure(@androidx.annotation.StringRes int messageId, String message) {
+        startupFailureMessage = messageId;
+        context.connListener.displayMessage(message);
+    }
+
+    /** Whether this stream's route toward the PC was detected as Wi-Fi (not Ethernet or cellular-only). */
+    public boolean isWifiRoute() { return context.linkHints != null && context.linkHints.wifi; }
     public int getStartBitrateKbps() { return context.startBitrateKbps; }
     public String getLaunchWarningCode() { return context.launchWarningCode; }
     public String getLaunchWarningMessage() { return context.launchWarningMessage; }
@@ -467,7 +565,7 @@ public class NvConnection {
     }
 
     static String launchFailureMessage(Context context, HostHttpResponseException e) {
-        return NvConnectionLaunch.launchFailureMessage(context, e);
+        return NvConnectionLaunch.launchFailure(context, e).text;
     }
 
     // --- Microphone & Controller Audio ---
@@ -475,9 +573,6 @@ public class NvConnection {
     boolean controllerMicrophoneOwnsRoute() { return NvConnectionAudio.controllerMicrophoneOwnsRoute(this); }
     synchronized boolean microphoneCapturePermitted() { return NvConnectionAudio.microphoneCapturePermitted(this); }
     void startMicrophone() { NvConnectionAudio.startMicrophone(this, false); }
-    static int audioPassthroughCodecs(boolean enabled, boolean muted, int channels) {
-        return NvConnectionAudio.audioPassthroughCodecs(enabled, muted, channels);
-    }
 
     public boolean controllerMicrophonePermitted() {
         return canSendControllerInput() && microphoneCapturePermitted();
@@ -526,14 +621,6 @@ public class NvConnection {
         }
     }
 
-    public MicRoute.InputMode getMicrophoneInputMode() {
-        return micInputMode;
-    }
-
-    public boolean isMicrophoneBluetoothAllowed() {
-        return micAllowBluetooth;
-    }
-
     /** Returns a snapshot MicRoute configured with this stream's current selection. */
     public MicRoute createMicrophoneRouteSnapshot() {
         return new MicRoute(appContext, micInputMode, micAllowBluetooth);
@@ -558,16 +645,25 @@ public class NvConnection {
         if (listener != null && (micNotice.get() != null || micFailed.get())) listener.run();
     }
 
+    /** Registers a callback invoked whenever microphone availability, route, or mute state changes. */
+    public void setMicrophoneStateListener(Runnable listener) {
+        micStateListener = listener;
+        if (listener != null) listener.run();
+    }
+
     public List<MicProcessing.Effect> takeMicrophoneNotice() { return micNotice.getAndSet(null); }
     public boolean takeMicrophoneFailure() { return micFailed.getAndSet(false); }
     public synchronized MicrophoneStatus getMicrophoneStatus() { return NvConnectionAudio.getMicrophoneStatus(this); }
 
     public void setMicrophoneMuted(boolean muted) {
+        boolean changed;
         synchronized (this) {
+            changed = micMuted != muted;
             micMuted = muted;
             if (microphone != null) microphone.setMuted(muted);
         }
         if (!muted && nativeConnected) NvConnectionAudio.startMicrophone(this, true);
+        if (changed) NvConnectionAudio.notifyMicrophoneStateChanged(this);
     }
 
     public boolean isMicrophoneMuted() { return micMuted; }
@@ -594,8 +690,51 @@ public class NvConnection {
                 inputBatcher::flush, 0, inputIntervalNs, TimeUnit.NANOSECONDS);
     }
 
-    public boolean canSendInput() { return (NvConnectionActions.streamPermissionBits(this, hostDetails) & 1) != 0; }
-    public boolean canSendControllerInput() { return canSendInput() && (NvConnectionActions.streamPermissionBits(this, hostDetails) & 2) != 0; }
+    private static final class PermissionCache {
+        final ComputerDetails details;
+        final boolean stopRequested;
+        final boolean paired;
+        final long permission;
+        final boolean runtimeBitrate;
+        final int bits;
+
+        PermissionCache(ComputerDetails details, boolean stopRequested, boolean paired,
+                        long permission, boolean runtimeBitrate, int bits) {
+            this.details = details;
+            this.stopRequested = stopRequested;
+            this.paired = paired;
+            this.permission = permission;
+            this.runtimeBitrate = runtimeBitrate;
+            this.bits = bits;
+        }
+    }
+
+    private int cachedStreamPermissionBits() {
+        ComputerDetails details = hostDetails;
+        boolean stopped = stopRequested;
+        boolean paired = details != null && details.pairState == PairingManager.PairState.PAIRED;
+        long permission = details != null ? details.permission : 0L;
+        boolean runtimeBitrate = details != null
+                && details.caps.has(HostCapabilities.Feature.RUNTIME_BITRATE);
+        PermissionCache cache = permissionCache;
+        if (cache != null
+                && cache.details == details
+                && cache.stopRequested == stopped
+                && cache.paired == paired
+                && cache.permission == permission
+                && cache.runtimeBitrate == runtimeBitrate) {
+            return cache.bits;
+        }
+        int bits = NvConnectionActions.streamPermissionBits(this, details);
+        permissionCache = new PermissionCache(
+                details, stopped, paired, permission, runtimeBitrate, bits);
+        return bits;
+    }
+
+    public boolean canSendInput() { return (cachedStreamPermissionBits() & 1) != 0; }
+    public boolean canSendControllerInput() {
+        return canSendInput() && (cachedStreamPermissionBits() & 2) != 0;
+    }
 
     // --- Host Actions & Native API ---
 
@@ -608,7 +747,7 @@ public class NvConnection {
     public String hostFailureReason() { return NvConnectionActions.hostFailureReason(this); }
     public int startFoundationAbr(int maxKbps) throws IOException { return NvConnectionActions.startFoundationAbr(this, maxKbps); }
     public void stopFoundationAbr() throws IOException { NvConnectionActions.stopFoundationAbr(this); }
-    public JSONObject sendFoundationAbrFeedback(JSONObject feedback) throws IOException { return http.sendFoundationAbrFeedback(feedback); }
+    public JSONObject sendFoundationAbrFeedback(JSONObject feedback) throws IOException { return NvConnectionActions.sendFoundationAbrFeedback(this, feedback); }
     public String getClipboard() throws IOException, XmlPullParserException { return NvConnectionActions.getClipboard(this); }
     public boolean getClipboardImage(OutputStream out) throws IOException, XmlPullParserException { return NvConnectionActions.getClipboardImage(this, out); }
     public void quitApp() throws IOException, XmlPullParserException { NvConnectionActions.quitApp(this); }
@@ -692,6 +831,11 @@ public class NvConnection {
 
     public int sendTouchEvent(byte type, int id, float x, float y, float p, float major, float minor, short rot) {
         return canSendInput() ? MoonBridge.sendTouchEvent(type, id, x, y, p, major, minor, rot) : MoonBridge.LI_ERR_UNSUPPORTED;
+    }
+
+    public int sendTouchEvents(byte[] events, int[] ids, float[] xs, float[] ys, float[] pressures,
+                               float[] majors, float[] minors, short[] rotations, int count) {
+        return canSendInput() ? MoonBridge.sendTouchEvents(events, ids, xs, ys, pressures, majors, minors, rotations, count) : MoonBridge.LI_ERR_UNSUPPORTED;
     }
 
     public int touchpadTransport() { return canSendInput() ? MoonBridge.touchpadTransport() : MoonBridge.TOUCHPAD_NONE; }

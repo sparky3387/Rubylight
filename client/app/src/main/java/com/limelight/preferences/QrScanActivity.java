@@ -15,6 +15,7 @@ import androidx.camera.view.PreviewView;
 import androidx.core.content.ContextCompat;
 
 import com.google.common.util.concurrent.ListenableFuture;
+import com.google.zxing.qrcode.QRCodeReader;
 import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.nvstream.http.PairingLink;
@@ -23,6 +24,7 @@ import com.limelight.ui.TopAppBar;
 import com.limelight.utils.UiHelper;
 
 import java.nio.ByteBuffer;
+import java.util.Arrays;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -41,8 +43,11 @@ public class QrScanActivity extends NightjarActivity {
     /** How long the lit corners stay before the scan closes. */
     static final long RECOGNISED_MS = 240;
     private volatile boolean found;
-    // The analysis thread's copy of the frame, reused while the size stays.
+    /** The recognised link, kept so a rotation during the recognised beat still delivers it. */
+    private volatile String pendingLink;
+    // The analysis thread's copy of the frame and QR reader, reused across frames.
     private byte[] frame;
+    private final QRCodeReader qrReader = new QRCodeReader();
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -55,6 +60,17 @@ public class QrScanActivity extends NightjarActivity {
         status = findViewById(R.id.qr_scan_status);
         preview = findViewById(R.id.qr_scan_preview);
         frameView = findViewById(R.id.qr_scan_frame);
+
+        if (savedInstanceState != null && savedInstanceState.getBoolean("qr_found", false)) {
+            pendingLink = savedInstanceState.getString("qr_link");
+            if (pendingLink != null) {
+                found = true;
+                setResult(RESULT_OK, new Intent().putExtra(EXTRA_LINK, pendingLink));
+                frameView.setRecognised(true);
+                frameView.postDelayed(this::finish, RECOGNISED_MS);
+                return;
+            }
+        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
             cameraFailed(null);
@@ -91,9 +107,16 @@ public class QrScanActivity extends NightjarActivity {
             if (found) return;
             ImageProxy.PlaneProxy plane = image.getPlanes()[0];
             ByteBuffer buffer = plane.getBuffer();
-            if (frame == null || frame.length != buffer.remaining()) frame = new byte[buffer.remaining()];
-            buffer.get(frame);
-            String text = QrCodes.decode(frame, image.getWidth(), image.getHeight(), plane.getRowStride());
+            int remaining = buffer.remaining();
+            int rowStride = plane.getRowStride();
+            int height = image.getHeight();
+            int needed = Math.max(remaining, rowStride * height);
+            if (frame == null || frame.length < needed) frame = new byte[needed];
+            buffer.get(frame, 0, remaining);
+            if (needed > remaining) {
+                Arrays.fill(frame, remaining, needed, (byte) 0);
+            }
+            String text = QrCodes.decode(frame, image.getWidth(), height, rowStride, qrReader);
             if (text != null) runOnUiThread(() -> read(text));
         } finally {
             image.close();
@@ -104,6 +127,7 @@ public class QrScanActivity extends NightjarActivity {
         if (found || isFinishing() || isDestroyed()) return;
         if (PairingLink.parse(text) != null) {
             found = true;
+            pendingLink = text;
             setResult(RESULT_OK, new Intent().putExtra(EXTRA_LINK, text));
             // The corners light up in the accent, long enough to be seen, then the pairing goes on.
             frameView.setRecognised(true);
@@ -116,6 +140,13 @@ public class QrScanActivity extends NightjarActivity {
     private void cameraFailed(Exception e) {
         LimeLog.warning("QR scan: the camera did not start" + (e == null ? " (no permission)" : ": " + e));
         status.setText(R.string.qr_scan_camera_failed);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        outState.putBoolean("qr_found", found);
+        outState.putString("qr_link", pendingLink);
     }
 
     @Override

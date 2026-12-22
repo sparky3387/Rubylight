@@ -239,6 +239,8 @@ pub struct RtspOutcome {
     pub capture_timing: bool,
     /// Negotiated GF(2^16) Leopard-RS video FEC (`x-rl-video[0].fecGf16:1`).
     pub fec_gf16: bool,
+    /// Negotiated Wi-Fi radio keep-awake interval in ms (`x-rl-video[0].wifiKeepAwake`), 0 when off.
+    pub wifi_keepawake_ms: u16,
     /// Negotiated Hi-Res PCM format (`x-rl-audio.pcmFormat`), or `None` for legacy 48 kHz s16le.
     pub audio_pcm_format: Option<rubylight_protocol::audio_ext::PcmFormat>,
     /// Negotiated loss-gated repeated-packet audio redundancy (`x-rl-audio.redundancy:1`).

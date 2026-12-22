@@ -23,6 +23,7 @@
 //! as moves then, and an echo of the client's own input never does. The host tells the two
 //! apart because it holds no network delay: its short memory of injected positions is enough,
 //! as in the reference host (Nonary/vibeshine#367).
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -194,6 +195,8 @@ struct State {
     /// stream lifetime so disable/re-enable cycles never reset below in-flight
     /// unreliable packets. Positions and states share it.
     pos_seq: u32,
+    /// Monotonically increasing identifier for each enabled [`Session`].
+    next_session_id: u64,
 }
 
 /// The stream's next `0x5542` seq.
@@ -203,6 +206,7 @@ fn next_seq(pos_seq: &mut u32) -> u32 {
 }
 
 struct Session {
+    id: u64,
     /// The control peer that enabled it.
     owner: usize,
     max_edge: u16,
@@ -247,6 +251,8 @@ struct Session {
     motion: Option<Motion>,
     /// The picture the newest frame was normalized across, for the injected tolerance.
     picture: (u32, u32),
+    /// Cached normalized tolerance for `picture`, recomputed only when `picture` changes.
+    injected_tolerance: (u16, u16),
 }
 
 /// The client's mouse input since the last state was taken.
@@ -274,7 +280,7 @@ impl Session {
         if motion.relative {
             return true;
         }
-        let (tx, ty) = injected_tolerance(self.picture);
+        let (tx, ty) = self.injected_tolerance;
         !self
             .injected
             .iter()
@@ -306,8 +312,9 @@ struct BlankShape {
 }
 
 impl Session {
-    fn new(owner: usize, request: &CursorShapeRequest) -> Self {
+    fn new(id: u64, owner: usize, request: &CursorShapeRequest) -> Self {
         Self {
+            id,
             owner,
             max_edge: request.max_edge,
             want_position: request.want_position,
@@ -330,6 +337,7 @@ impl Session {
             injected: VecDeque::with_capacity(INJECTED_POSITIONS),
             motion: None,
             picture: (0, 0),
+            injected_tolerance: injected_tolerance((0, 0)),
         }
     }
 }
@@ -358,41 +366,41 @@ impl ClientCursor {
     pub fn on_request(&self, payload: &[u8], offered: bool, owner: usize) -> Option<bool> {
         let request =
             CursorShapeRequest::decode(payload).filter(|request| offered || !request.enabled)?;
-        let mut state = self.state.lock().unwrap();
-        let was_active = state.session.is_some();
-        if request.enabled {
-            state.session = Some(Session::new(owner, &request));
-            self.pos_dirty.store(false, Ordering::Release);
-            self.toggle_gen.fetch_add(1, Ordering::Release);
-        } else if state.session.as_ref().is_some_and(|s| s.owner == owner) {
-            state.session = None;
-            self.dirty.store(false, Ordering::Release);
-            self.pos_dirty.store(false, Ordering::Release);
-            if was_active {
-                self.toggle_gen.fetch_add(1, Ordering::Release);
-            }
+        if !request.enabled {
+            self.end(owner);
+            return Some(false);
         }
-        self.active
-            .store(state.session.is_some(), Ordering::Release);
-        self.state_session.store(
-            state.session.as_ref().is_some_and(|s| s.want_state),
-            Ordering::Release,
-        );
-        Some(request.enabled)
+        let mut state = self.state.lock().unwrap();
+        let id = state.next_session_id.wrapping_add(1);
+        state.next_session_id = id;
+        state.session = Some(Session::new(id, owner, &request));
+        self.pos_dirty.store(false, Ordering::Release);
+        self.publish_toggle(state.session.as_ref());
+        Some(true)
+    }
+
+    /// Called under the session lock. A video pass that acquires this
+    /// generation must see the new mode before acknowledging the toggle.
+    fn publish_toggle(&self, session: Option<&Session>) {
+        self.active.store(session.is_some(), Ordering::Release);
+        self.state_session
+            .store(session.is_some_and(|s| s.want_state), Ordering::Release);
+        self.toggle_gen.fetch_add(1, Ordering::Release);
     }
 
     /// Control peer `owner` went: its session ends, and the pointer is drawn into the
-    /// video again. Another peer's session stays.
-    pub fn end(&self, owner: usize) {
+    /// video again. Another peer's session stays. Returns `true` when `owner`'s active
+    /// session ended so callers can wake a static-desktop video loop immediately.
+    pub fn end(&self, owner: usize) -> bool {
         let mut state = self.state.lock().unwrap();
         if state.session.as_ref().is_some_and(|s| s.owner == owner) {
             state.session = None;
-            self.active.store(false, Ordering::Release);
-            self.state_session.store(false, Ordering::Release);
             self.dirty.store(false, Ordering::Release);
             self.pos_dirty.store(false, Ordering::Release);
-            self.toggle_gen.fetch_add(1, Ordering::Release);
+            self.publish_toggle(None);
+            return true;
         }
+        false
     }
 
     /// Whether the stream leaves the pointer out of the video.
@@ -458,6 +466,9 @@ impl ClientCursor {
         separated: bool,
         captured_at: Option<Instant>,
     ) -> bool {
+        if !self.active.load(Ordering::Acquire) {
+            return false;
+        }
         let mut state = self.state.lock().unwrap();
         let Some(session) = state.session.as_mut() else {
             return false;
@@ -475,8 +486,9 @@ impl ClientCursor {
                     .frame
                     .map_or(session.last_visible, |frame| frame.position),
             };
-            if picture.0 > 0 && picture.1 > 0 {
+            if picture.0 > 0 && picture.1 > 0 && session.picture != picture {
                 session.picture = picture;
+                session.injected_tolerance = injected_tolerance(picture);
             }
             // Only a genuinely new capture sample acquired at or after the client's mouse input
             // finished injecting can prove the PC held the cursor against that input. Reused
@@ -485,8 +497,12 @@ impl ClientCursor {
             // the client pointer backwards.
             if let (Some(motion), Some(at)) = (session.motion.as_mut(), captured_at)
                 && at >= motion.injected_at
+                && !motion.fresh
             {
                 motion.fresh = true;
+                if visible {
+                    changed = true;
+                }
             }
             // Whether its shape draws nothing is the control thread's work, once a shape.
             let frame = FrameCursor {
@@ -599,12 +615,56 @@ impl ClientCursor {
         now: Instant,
         scale: impl FnOnce(&str) -> Option<anyhow::Result<u32>>,
     ) -> Option<Vec<u8>> {
+        let plan = {
+            let mut state = self.state.lock().unwrap();
+            let plan = plan_take(&mut state, owner, now, scale);
+            if !state.session.as_ref().is_some_and(|s| s.dirty) {
+                self.dirty.store(false, Ordering::Release);
+            }
+            plan
+        };
+        let (session_id, noted, max_edge, display_scale, keep_original) = match plan {
+            TakePlan::Ready(payload) => return payload,
+            TakePlan::Convert {
+                session_id,
+                noted,
+                max_edge,
+                display_scale,
+                keep_original,
+            } => (session_id, noted, max_edge, display_scale, keep_original),
+        };
+        let prepared = prepare_shape(&noted, max_edge, display_scale, keep_original);
+        #[cfg(test)]
+        tests::ON_PREPARE.with(|hook| {
+            if let Some(f) = hook.borrow_mut().as_mut() {
+                f();
+            }
+        });
         let mut state = self.state.lock().unwrap();
-        let taken = take_shape(&mut state, owner, now, scale);
-        if !state.session.as_ref().is_some_and(|s| s.dirty) {
-            self.dirty.store(false, Ordering::Release);
+        let session = state
+            .session
+            .as_mut()
+            .filter(|s| s.owner == owner && s.id == session_id)?;
+        if session.dirty {
+            // A newer pointer shape or output landed while converting outside the lock.
+            return None;
         }
-        taken
+        let (shown, payload, image_miss) = match prepared {
+            PreparedShape::Simple(shape, shown) => (shown, shape.encode(), false),
+            PreparedShape::Image { id, hash, encoded } => {
+                if session.cache_hit_or_insert(id, hash) {
+                    (Shown::Id(id), CursorShape::Show { id }.encode(), false)
+                } else {
+                    (Shown::Id(id), encoded, true)
+                }
+            }
+        };
+        if session.shown == Some(shown) && !image_miss {
+            return None;
+        }
+        session.shown = Some(shown);
+        session.sent_at = Some(now);
+        payload
     }
 
     /// Whether the control loop should look for a shape.
@@ -651,6 +711,9 @@ impl ClientCursor {
         inputs: impl IntoIterator<Item = &'a Input>,
         injected_at: Instant,
     ) {
+        if !self.state_session.load(Ordering::Acquire) {
+            return;
+        }
         let mut mouse = inputs
             .into_iter()
             .filter(|input| matches!(input, Input::Absolute { .. } | Input::Relative { .. }))
@@ -720,7 +783,9 @@ impl ClientCursor {
     /// display, and any change beyond the position. Nothing before the session's first frame.
     pub fn take_state(&self, owner: usize) -> Option<(Vec<u8>, bool)> {
         let mut state = self.state.lock().unwrap();
-        let State { session, pos_seq } = &mut *state;
+        let State {
+            session, pos_seq, ..
+        } = &mut *state;
         let session = session
             .as_mut()
             .filter(|s| s.owner == owner && s.want_state)?;
@@ -770,20 +835,43 @@ fn injected_position(x: i16, y: i16, width: i16, height: i16) -> (u16, u16) {
     )
 }
 
-/// The message to send control peer `owner` now; see [`ClientCursor::take`].
-fn take_shape(
+enum TakePlan {
+    Ready(Option<Vec<u8>>),
+    Convert {
+        session_id: u64,
+        noted: Noted,
+        max_edge: u16,
+        display_scale: u16,
+        keep_original: bool,
+    },
+}
+
+enum PreparedShape {
+    Image {
+        id: u32,
+        hash: u64,
+        encoded: Option<Vec<u8>>,
+    },
+    Simple(CursorShape, Shown),
+}
+
+/// Decides under the lock whether [`ClientCursor::take`] can answer immediately
+/// or needs out-of-lock pixel conversion/shrinking/encoding.
+fn plan_take(
     state: &mut State,
     owner: usize,
     now: Instant,
     scale: impl FnOnce(&str) -> Option<anyhow::Result<u32>>,
-) -> Option<Vec<u8>> {
-    let session = state.session.as_mut().filter(|s| s.owner == owner)?;
+) -> TakePlan {
+    let Some(session) = state.session.as_mut().filter(|s| s.owner == owner) else {
+        return TakePlan::Ready(None);
+    };
     if !session.dirty
         || session
             .sent_at
             .is_some_and(|at| now.saturating_duration_since(at) < INTERVAL)
     {
-        return None;
+        return TakePlan::Ready(None);
     }
     let noted = session.noted.clone().flatten();
     if let Some(noted) = &noted
@@ -794,7 +882,7 @@ fn take_shape(
     {
         let Some(percent) = scale(&noted.output) else {
             session.scale_pending = true;
-            return None;
+            return TakePlan::Ready(None);
         };
         let percent = match percent {
             Ok(percent) => percent,
@@ -807,46 +895,56 @@ fn take_shape(
     }
     session.dirty = false;
     session.scale_pending = false;
-    let shape = match noted {
-        None => CursorShape::Hide,
-        Some(noted) => {
-            let display_scale = session.scale.as_ref().map_or(MIN_SCALE, |s| s.1);
-            let keep_original = session.max_edge > LEGACY_MAX_EDGE;
-            match image(&noted, session.max_edge, display_scale, keep_original) {
-                Converted::Hidden => CursorShape::Hide,
-                Converted::Unusable(why) => {
-                    tracing::warn!(
-                        width = noted.width,
-                        height = noted.height,
-                        why,
-                        "pointer shape not sent; the device draws its own"
-                    );
-                    CursorShape::Default
-                }
-                Converted::Image(image) => session.define(image),
-            }
+    let Some(noted) = noted else {
+        if session.shown == Some(Shown::Hide) {
+            return TakePlan::Ready(None);
         }
+        session.shown = Some(Shown::Hide);
+        session.sent_at = Some(now);
+        return TakePlan::Ready(CursorShape::Hide.encode());
     };
-    let shown = match &shape {
-        CursorShape::Hide => Shown::Hide,
-        CursorShape::Default => Shown::Default,
-        CursorShape::Show { id } | CursorShape::Image { id, .. } => Shown::Id(*id),
-    };
-    // A change back to what the device shows sends nothing.
-    if session.shown == Some(shown) && !matches!(shape, CursorShape::Image { .. }) {
-        return None;
+    let display_scale = session.scale.as_ref().map_or(MIN_SCALE, |s| s.1);
+    let keep_original = session.max_edge > LEGACY_MAX_EDGE;
+    TakePlan::Convert {
+        session_id: session.id,
+        noted,
+        max_edge: session.max_edge,
+        display_scale,
+        keep_original,
     }
-    session.shown = Some(shown);
-    session.sent_at = Some(now);
-    shape.encode()
+}
+
+/// Converts, shrinks, hashes, and wire-encodes a pointer shape without holding `state`.
+fn prepare_shape(
+    noted: &Noted,
+    max_edge: u16,
+    display_scale: u16,
+    keep_original: bool,
+) -> PreparedShape {
+    match image(noted, max_edge, display_scale, keep_original) {
+        Converted::Hidden => PreparedShape::Simple(CursorShape::Hide, Shown::Hide),
+        Converted::Unusable(why) => {
+            tracing::warn!(
+                width = noted.width,
+                height = noted.height,
+                why,
+                "pointer shape not sent; the device draws its own"
+            );
+            PreparedShape::Simple(CursorShape::Default, Shown::Default)
+        }
+        Converted::Image(image) => {
+            let hash = hash(&image);
+            let id = ((hash as u32) ^ ((hash >> 32) as u32)).max(1);
+            let encoded = CursorShape::Image { id, image }.encode();
+            PreparedShape::Image { id, hash, encoded }
+        }
+    }
 }
 
 impl Session {
-    /// SHOW for an id the device still caches with this image, IMAGE otherwise; the id
-    /// becomes the most recently used.
-    fn define(&mut self, image: CursorImage) -> CursorShape {
-        let hash = hash(&image);
-        let id = ((hash as u32) ^ ((hash >> 32) as u32)).max(1);
+    /// Updates the session LRU cache for `(id, hash)` and returns `true` when
+    /// the device already holds this exact image (`SHOW`).
+    fn cache_hit_or_insert(&mut self, id: u32, hash: u64) -> bool {
         let cached = self.sent.iter().position(|&(sent, _)| sent == id);
         let same = cached.is_some_and(|at| self.sent[at].1 == hash);
         if let Some(at) = cached {
@@ -856,11 +954,7 @@ impl Session {
         if self.sent.len() > CACHE_ENTRIES {
             self.sent.remove(0);
         }
-        if same {
-            CursorShape::Show { id }
-        } else {
-            CursorShape::Image { id, image }
-        }
+        same
     }
 }
 
@@ -880,11 +974,12 @@ fn hash(image: &CursorImage) -> u64 {
         image.original_width,
         image.original_height,
     ];
-    for byte in fields
-        .iter()
-        .flat_map(|field| field.to_le_bytes())
-        .chain(image.pixels.iter().copied())
-    {
+    for field in fields {
+        for byte in field.to_le_bytes() {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    for &byte in &image.pixels {
         hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
@@ -901,47 +996,46 @@ enum Converted {
 /// follows the glyph's whole opaque silhouette, not only the inverting pixels: Windows'
 /// inverted cursor schemes surround an inverting body (`AND=1, XOR=1`) with an opaque black
 /// border (`AND=0, XOR=0`), and a ring drawn under that border would not be seen (issue 192).
-fn outline(rgba: &mut [u8], width: usize, height: usize, inverting: &[bool]) {
+fn outline(rgba: &mut [u8], width: usize, height: usize, stack: &mut Vec<usize>) {
     // Only the black glyph needs the ring: inversion and the opaque black border of Windows'
     // inverted schemes. A white or coloured cursor is already visible.
-    let black: Vec<bool> = rgba
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|pixel| pixel[3] != 0 && pixel[..3] == [0, 0, 0])
-        .collect();
-    let mut glyph = vec![false; width * height];
-    let mut stack: Vec<usize> = inverting
-        .iter()
-        .enumerate()
-        .filter_map(|(at, &inverting)| inverting.then_some(at))
-        .collect();
-    for &at in &stack {
-        glyph[at] = true;
+    // Every pixel in `stack` is already opaque black; transparent 8-neighbors are painted white
+    // immediately (white is non-black so it is never re-queued, and 8-adjacency is symmetric).
+    let words = (width * height).div_ceil(64);
+    let mut stack_bits = [0u64; 256];
+    let mut heap_bits = Vec::new();
+    let bits: &mut [u64] = if words <= stack_bits.len() {
+        &mut stack_bits[..words]
+    } else {
+        heap_bits.resize(words, 0);
+        &mut heap_bits[..]
+    };
+    for &at in stack.iter() {
+        bits[at >> 6] |= 1u64 << (at & 63);
     }
+    let rgba_px = rgba.as_chunks_mut::<4>().0;
     while let Some(at) = stack.pop() {
-        let (x, y) = (at % width, at / width);
-        for ny in y.saturating_sub(1)..=(y + 1).min(height - 1) {
-            for nx in x.saturating_sub(1)..=(x + 1).min(width - 1) {
-                let neighbor = ny * width + nx;
-                if !glyph[neighbor] && black[neighbor] {
-                    glyph[neighbor] = true;
-                    stack.push(neighbor);
+        let x = at % width;
+        let y = at / width;
+        let y0 = y.saturating_sub(1);
+        let y1 = (y + 1).min(height - 1);
+        let x0 = x.saturating_sub(1);
+        let x1 = (x + 1).min(width - 1);
+        for ny in y0..=y1 {
+            let row = ny * width;
+            for nx in x0..=x1 {
+                let neighbor = row + nx;
+                let p = &mut rgba_px[neighbor];
+                if p[3] == 0 {
+                    *p = [255, 255, 255, 255];
+                } else if p[0] == 0 && p[1] == 0 && p[2] == 0 {
+                    let word = &mut bits[neighbor >> 6];
+                    let mask = 1u64 << (neighbor & 63);
+                    if *word & mask == 0 {
+                        *word |= mask;
+                        stack.push(neighbor);
+                    }
                 }
-            }
-        }
-    }
-    for y in 0..height {
-        for x in 0..width {
-            let at = y * width + x;
-            if rgba[at * 4 + 3] != 0 {
-                continue;
-            }
-            let touches = (y.saturating_sub(1)..(y + 2).min(height)).any(|ny| {
-                (x.saturating_sub(1)..(x + 2).min(width)).any(|nx| glyph[ny * width + nx])
-            });
-            if touches {
-                rgba[at * 4..at * 4 + 4].copy_from_slice(&[255, 255, 255, 255]);
             }
         }
     }
@@ -951,7 +1045,7 @@ fn outline(rgba: &mut [u8], width: usize, height: usize, inverting: &[bool]) {
 /// black with a white outline around the glyph. `Unusable` when it is out of bounds, and
 /// `Hidden` when nothing of it is visible: the one rule by which a shape is sent as HIDE
 /// (0x5541) and a state reports the cursor hidden ([`shape_blank`]).
-fn straight(noted: &Noted) -> Result<Vec<u8>, Converted> {
+fn straight_cow(noted: &Noted) -> Result<Cow<'_, [u8]>, Converted> {
     let (width, height) = (noted.width as usize, noted.height as usize);
     if width == 0 || height == 0 || width > 1024 || height > 1024 {
         return Err(Converted::Unusable("size"));
@@ -959,27 +1053,62 @@ fn straight(noted: &Noted) -> Result<Vec<u8>, Converted> {
     if noted.pixels.len() != width * height * 4 {
         return Err(Converted::Unusable("pixel count"));
     }
-    let mut rgba = noted.pixels.to_vec();
-    if noted.logic {
-        let inverting: Vec<bool> = rgba
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|p| p[3] == 128 && p[..3] != [0, 0, 0])
-            .collect();
-        for (at, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            *pixel = match pixel[3] {
-                255 => [pixel[0], pixel[1], pixel[2], 255],
-                128 if inverting[at] => [0, 0, 0, 255],
-                _ => [0; 4],
-            };
+    if !noted.logic {
+        if !noted.pixels.as_chunks::<4>().0.iter().any(|p| p[3] != 0) {
+            return Err(Converted::Hidden);
         }
-        outline(&mut rgba, width, height, &inverting);
+        return Ok(Cow::Borrowed(&noted.pixels));
     }
-    if rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
+    let src = noted.pixels.as_chunks::<4>().0;
+    let mut rgba = vec![0u8; noted.pixels.len()];
+    let dst = rgba.as_chunks_mut::<4>().0;
+    let mut stack = Vec::new();
+    let mut any_visible = false;
+    for (at, (&s, d)) in src.iter().zip(dst.iter_mut()).enumerate() {
+        match s[3] {
+            255 => {
+                *d = [s[0], s[1], s[2], 255];
+                any_visible = true;
+            }
+            128 if s[0] != 0 || s[1] != 0 || s[2] != 0 => {
+                *d = [0, 0, 0, 255];
+                stack.push(at);
+                any_visible = true;
+            }
+            _ => {}
+        }
+    }
+    if !any_visible {
         return Err(Converted::Hidden);
     }
-    Ok(rgba)
+    if !stack.is_empty() {
+        outline(&mut rgba, width, height, &mut stack);
+    }
+    Ok(Cow::Owned(rgba))
+}
+
+#[cfg(test)]
+fn straight(noted: &Noted) -> Result<Vec<u8>, Converted> {
+    straight_cow(noted).map(Cow::into_owned)
+}
+
+/// Zero-allocation early-exit check for whether `noted` draws nothing (`straight`'s `Hidden`).
+fn is_shape_blank(noted: &Noted) -> bool {
+    let (width, height) = (noted.width as usize, noted.height as usize);
+    if width == 0 || height == 0 || width > 1024 || height > 1024 {
+        return false;
+    }
+    if noted.pixels.len() != width * height * 4 {
+        return false;
+    }
+    let pixels = noted.pixels.as_chunks::<4>().0;
+    if noted.logic {
+        !pixels
+            .iter()
+            .any(|p| p[3] == 255 || (p[3] == 128 && p[..3] != [0, 0, 0]))
+    } else {
+        !pixels.iter().any(|p| p[3] != 0)
+    }
 }
 
 /// Whether `noted` draws nothing ([`straight`]'s `Hidden`), worked out once a shape: `known`
@@ -993,7 +1122,7 @@ fn shape_blank(known: &mut Option<BlankShape>, noted: &Noted) -> bool {
     }
     #[cfg(test)]
     tests::BLANK_SCANS.with(|scans| scans.set(scans.get() + 1));
-    let blank = matches!(straight(noted), Err(Converted::Hidden));
+    let blank = is_shape_blank(noted);
     *known = Some(BlankShape {
         pixels: noted.pixels.clone(),
         width: noted.width,
@@ -1010,7 +1139,7 @@ fn shape_blank(known: &mut Option<BlankShape>, noted: &Noted) -> bool {
 /// [`LEGACY_MAX_EDGE`] also gets the full extent in `original_width`/`original_height`, so it
 /// can draw the pointer at the size the host drew it.
 fn image(noted: &Noted, max_edge: u16, display_scale: u16, keep_original: bool) -> Converted {
-    let rgba = match straight(noted) {
+    let rgba = match straight_cow(noted) {
         Ok(rgba) => rgba,
         Err(converted) => return converted,
     };
@@ -1022,7 +1151,7 @@ fn image(noted: &Noted, max_edge: u16, display_scale: u16, keep_original: bool) 
     let edge = usize::from(max_edge.max(1));
     let longer = width.max(height);
     let (image_width, image_height, pixels, scale, original) = if longer <= edge {
-        (width, height, rgba, display_scale, (0, 0))
+        (width, height, rgba.into_owned(), display_scale, (0, 0))
     } else {
         let to_width = (width * edge / longer).max(1);
         let to_height = (height * edge / longer).max(1);
@@ -1055,37 +1184,81 @@ fn image(noted: &Noted, max_edge: u16, display_scale: u16, keep_original: bool) 
 
 /// Box-filters straight-alpha RGBA from `from` to the smaller `to`, weighting color by alpha.
 fn shrink(rgba: &[u8], from: (usize, usize), to: (usize, usize)) -> Vec<u8> {
-    let mut out = Vec::with_capacity(to.0 * to.1 * 4);
+    let mut out = vec![0u8; to.0 * to.1 * 4];
+    let src = rgba.as_chunks::<4>().0;
+    let dst = out.as_chunks_mut::<4>().0;
+    if from.0 == to.0 * 2 && from.1 == to.1 * 2 {
+        for ty in 0..to.1 {
+            let row0 = &src[(ty * 2) * from.0..][..from.0];
+            let row1 = &src[(ty * 2 + 1) * from.0..][..from.0];
+            let out_row = &mut dst[ty * to.0..][..to.0];
+            for (tx, out_px) in out_row.iter_mut().enumerate() {
+                let x = tx * 2;
+                let p00 = row0[x];
+                let p01 = row0[x + 1];
+                let p10 = row1[x];
+                let p11 = row1[x + 1];
+                let a00 = u32::from(p00[3]);
+                let a01 = u32::from(p01[3]);
+                let a10 = u32::from(p10[3]);
+                let a11 = u32::from(p11[3]);
+                let alpha = a00 + a01 + a10 + a11;
+                if alpha == 0 {
+                    continue;
+                }
+                let half = alpha >> 1;
+                let r = u32::from(p00[0]) * a00
+                    + u32::from(p01[0]) * a01
+                    + u32::from(p10[0]) * a10
+                    + u32::from(p11[0]) * a11;
+                let g = u32::from(p00[1]) * a00
+                    + u32::from(p01[1]) * a01
+                    + u32::from(p10[1]) * a10
+                    + u32::from(p11[1]) * a11;
+                let b = u32::from(p00[2]) * a00
+                    + u32::from(p01[2]) * a01
+                    + u32::from(p10[2]) * a10
+                    + u32::from(p11[2]) * a11;
+                *out_px = [
+                    ((r + half) / alpha) as u8,
+                    ((g + half) / alpha) as u8,
+                    ((b + half) / alpha) as u8,
+                    ((alpha + 2) >> 2) as u8,
+                ];
+            }
+        }
+        return out;
+    }
     for ty in 0..to.1 {
-        let (y0, y1) = (
-            ty * from.1 / to.1,
-            ((ty + 1) * from.1 / to.1).max(ty * from.1 / to.1 + 1),
-        );
-        for tx in 0..to.0 {
-            let (x0, x1) = (
-                tx * from.0 / to.0,
-                ((tx + 1) * from.0 / to.0).max(tx * from.0 / to.0 + 1),
-            );
-            let (mut color, mut alpha, mut count) = ([0u64; 3], 0u64, 0u64);
+        let y0 = ty * from.1 / to.1;
+        let y1 = ((ty + 1) * from.1 / to.1).max(y0 + 1);
+        let out_row = &mut dst[ty * to.0..][..to.0];
+        for (tx, out_px) in out_row.iter_mut().enumerate() {
+            let x0 = tx * from.0 / to.0;
+            let x1 = ((tx + 1) * from.0 / to.0).max(x0 + 1);
+            let (mut r, mut g, mut b, mut alpha) = (0u64, 0u64, 0u64, 0u64);
+            let count = ((y1 - y0) * (x1 - x0)) as u64;
             for y in y0..y1 {
-                for x in x0..x1 {
-                    let p = &rgba[(y * from.0 + x) * 4..][..4];
+                let row = &src[y * from.0..];
+                for p in &row[x0..x1] {
                     let a = u64::from(p[3]);
-                    for channel in 0..3 {
-                        color[channel] += u64::from(p[channel]) * a;
+                    if a != 0 {
+                        r += u64::from(p[0]) * a;
+                        g += u64::from(p[1]) * a;
+                        b += u64::from(p[2]) * a;
+                        alpha += a;
                     }
-                    alpha += a;
-                    count += 1;
                 }
             }
-            // A fully transparent box has no color.
-            let channel = |c: u64| (c + alpha / 2).checked_div(alpha).unwrap_or(0) as u8;
-            out.extend([
-                channel(color[0]),
-                channel(color[1]),
-                channel(color[2]),
-                ((alpha + count / 2) / count) as u8,
-            ]);
+            if alpha != 0 {
+                let half = alpha / 2;
+                *out_px = [
+                    ((r + half) / alpha) as u8,
+                    ((g + half) / alpha) as u8,
+                    ((b + half) / alpha) as u8,
+                    ((alpha + count / 2) / count) as u8,
+                ];
+            }
         }
     }
     out

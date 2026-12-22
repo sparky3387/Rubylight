@@ -114,7 +114,8 @@ final class GameHostTextInput {
     // tap, click or key on the stream unless they closed it for this field (the host's element id,
     // 0 from a host that sends none); a lower hides only a keyboard the host opened. The keyboard
     // the user opened stays open.
-    void onHostTextField(int kind, int inputType, int flags, int element) {
+    void onHostTextField(int kind, int inputType, int flags, int element,
+                         int left, int top, int right, int bottom) {
         if (game.isFinishing() || game.streamView == null) return;
         if (kind == HostTextField.KIND_LOWER) {
             LimeLog.info("Host text field lost focus");
@@ -125,15 +126,31 @@ final class GameHostTextInput {
         if (kind != HostTextField.KIND_RAISE && kind != HostTextField.KIND_UPDATE) return;
         LimeLog.info("Host text field focused: type " + inputType + ", flags " + flags +
                 ", element " + Integer.toHexString(element));
-        hostKeyboard.onFocus(element);
+        float fieldTop = HostKeyboard.fieldTopFraction(left, top, right, bottom);
+        float fieldBottom = HostKeyboard.fieldBottomFraction(left, top, right, bottom);
+        if (!Float.isNaN(fieldBottom) && game.desktopGestures != null &&
+                game.desktopGestures.viewport().isTransformed()) {
+            int streamHeight = game.streamView.getHeight();
+            if (streamHeight > 0) {
+                com.limelight.ui.DesktopViewport vp = game.desktopGestures.viewport();
+                if (!Float.isNaN(fieldTop)) {
+                    fieldTop = (vp.y() + fieldTop * streamHeight * vp.scale()) / streamHeight;
+                }
+                fieldBottom = (vp.y() + fieldBottom * streamHeight * vp.scale()) / streamHeight;
+            }
+        }
+        hostKeyboard.onFocus(element, fieldTop, fieldBottom, SystemClock.uptimeMillis());
         reportKeyboardLayout();
         if (!HostTextField.mayShowKeyboard(game.foreground, game.connected, game.streamMenu != null,
                 game.conn != null && game.conn.canSendInput(), owner.isPcKeyboardVisible(), hasHardwareKeyboard())) {
             return;
         }
-        boolean visible = isSystemKeyboardVisible();
+        boolean visible = hostKeyboard.visible() || isSystemKeyboardVisible();
         game.streamView.setHostTextField(new HostTextField(inputType, flags));
-        if (visible) return;
+        if (visible) {
+            updateKeyboardPan();
+            return;
+        }
         long now = SystemClock.uptimeMillis();
         if (!hostKeyboard.mayOpen(now)) {
             LimeLog.info(hostKeyboard.dismissedHere() ? "Keyboard stays closed: closed for this field" :

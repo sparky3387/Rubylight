@@ -88,3 +88,23 @@ export interface FlatpakUpdateApplyResponse {
   message: string | null;
   error: string | null;
 }
+
+export interface SteamLaunchSpecResponse {
+  ok: boolean;
+  shortcut_name: string;
+  exe: string;
+  start_dir: string;
+  launch_options: string;
+  argv: string[];
+  command: string;
+  managed_app_id: number | null;
+  host: string | null;
+  app: string | null;
+  resumed_directly?: boolean;
+  error: string | null;
+}
+
+export interface ManagedShortcutSaveResponse {
+  ok: boolean;
+  app_id: number | null;
+}

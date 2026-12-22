@@ -3,10 +3,10 @@
 use butterpollo_media_policy::rtsp::Negotiated;
 use serde::Serialize;
 use std::{
-    net::IpAddr,
+    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -186,6 +186,8 @@ pub struct Session<P = (), A = ()> {
     pub launch: Launch<P, A>,
     pub config: Negotiated,
     pub stop: AtomicBool,
+    /// Reopening a window must never reset the encrypted game packet counter.
+    pub(crate) game_video_claimed: AtomicBool,
     /// Set before `stop` when the stream ends on an error, so the client is
     /// told it failed rather than that the host closed it.
     pub failed: AtomicBool,
@@ -200,6 +202,9 @@ pub struct Session<P = (), A = ()> {
     pub source_checked: AtomicBool,
     pub idr: AtomicBool,
     pub invalidation: std::sync::Mutex<Option<(u64, u64)>>,
+    /// Lock-free mirror of `invalidation.is_some()`, set under the mutex when
+    /// pushed and cleared under the mutex when drained.
+    pub invalidation_pending: AtomicBool,
     /// The client's long-term reference confirmations (0x0350) and recent loss; the encode
     /// thread takes them when it plans a repair ([`butterpollo_media_policy::ltr::AckedRefs`]).
     pub ltr_acks: std::sync::Mutex<butterpollo_media_policy::ltr::AckedRefs>,
@@ -224,9 +229,9 @@ pub struct Session<P = (), A = ()> {
     /// The route policy paced the last frame faster than the Wi-Fi rate, so
     /// a latch that slows it may be the whole fix (see `LinkRate::on_latch`).
     pace_was_fast: AtomicBool,
-    /// Latest pre-latch fast pacing rate (bps, strictly above `safe`) seen on
-    /// this path, 0 before any fast frame, on non-fast routes, or after a roam.
-    last_fast_bps: AtomicU64,
+    /// Last fast rate before a provisional latch, or the actual adaptive rate
+    /// on a remembered route. Zero until sent and after a roam.
+    last_pace_bps: AtomicU64,
     pub automatic_pacing:
         std::sync::Mutex<butterpollo_media_policy::adaptive_pacing::AdaptivePacing>,
     /// Whether `automatic_pacing` is enabled, set with it at stream start or on loss handoff.
@@ -249,6 +254,11 @@ pub struct Session<P = (), A = ()> {
     /// launched with `rlFecPercentage=auto`.
     pub client_fec:
         std::sync::Mutex<Option<butterpollo_media_policy::statistical_fec::StatisticalFec>>,
+    /// Dedicated mirror of `client_fec` for whole-payload sizing so searches never block `client_fec`.
+    whole_payload_fec:
+        std::sync::Mutex<Option<butterpollo_media_policy::statistical_fec::StatisticalFec>>,
+    /// Serializes feedback with FEC reconfiguration and the path boundary.
+    fec_report_sync: std::sync::Mutex<fec::FeedbackPath>,
     /// Whether `client_fec` is set: frames skip its lock otherwise.
     client_fec_on: AtomicBool,
     /// Host-driven loss-adaptive video FEC for stock Moonlight clients (`FecChoice::Host`
@@ -297,6 +307,19 @@ pub struct Session<P = (), A = ()> {
     pub doctor: std::sync::Mutex<crate::native::doctor::Trials>,
     pub started: Instant,
     pub output: OutputSlot,
+    /// Live monitor-switch scope shared by streams on the same virtual display or
+    /// owner/guest group; written during video setup so monitor switches update
+    /// every follower's output and client cursor.
+    pub switch_scope: std::sync::RwLock<Option<String>>,
+    /// Whether this stream owns monitor-switching authority for its display target
+    /// (`false` until display setup registers an owned target, and `false` for
+    /// guests, joined non-owner streams, and game-window captures), keeping keyboard
+    /// shortcut interception aligned with target registration.
+    pub monitor_switch_eligible: AtomicBool,
+    /// Ownership generation issued by `Ready::bind_monitor_override` when this session
+    /// acquired monitor-switching authority (`0` when unregistered or torn down), so
+    /// an in-flight switch cannot cross a disconnect/resume boundary on a retained display.
+    pub monitor_switch_generation: AtomicU64,
     /// Whether the stream is currently sending HDR; starts at `config.hdr`,
     /// drops to `false` if a GameStream display leaves HDR, and returns to
     /// `true` once display HDR becomes active again so the encoder, `0x010e`
@@ -365,13 +388,20 @@ pub struct Session<P = (), A = ()> {
     pub audio_redundancy_active: AtomicBool,
     /// Last `stats.packets` count accounted for by `audio_redundancy`.
     pub(super) audio_redundancy_sent_packets: AtomicU64,
+    /// Opt-in Wi-Fi radio keep-awake gap-fill interval in ms (0 = off, 2..=10 = active),
+    /// initialized from RTSP ANNOUNCE and live-toggleable by Stream Doctor.
+    wifi_keepawake_ms: AtomicU16,
+    /// Wakes the active video/PyroWave transport thread immediately when `wifi_keepawake_ms`
+    /// transitions from 0 to active mid-stream.
+    keepawake_wake: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 /// The client's address after its roams.
 struct Roam {
     client: IpAddr,
     at: Option<Instant>,
-    /// No video ping has come from the path the client roamed to yet.
-    new_path: bool,
+    /// Destination confirmed by the latest video ping. Cleared on every
+    /// roam, including a port change behind the same NAT.
+    video_peer: Option<SocketAddr>,
 }
 fn pack_stream_mode(mode: butterpollo_media_policy::reconfigure::Mode) -> u64 {
     match (u16::try_from(mode.width), u16::try_from(mode.height)) {
@@ -416,18 +446,23 @@ impl<P, A> Session<P, A> {
             bitrate,
         );
         let audio_redundancy_active = audio_redundancy.active();
+        let wifi_keepawake_ms = rubylight_protocol::wifi_keepawake::clamp_interval_ms(u32::from(
+            config.wifi_keepawake_ms,
+        ));
         Arc::new(Self {
             encoder: Default::default(),
             capture_warnings: Default::default(),
             launch,
             config,
             stop: AtomicBool::new(false),
+            game_video_claimed: AtomicBool::new(false),
             failed: AtomicBool::new(false),
             encoder_failed: AtomicBool::new(false),
             failure: std::sync::Mutex::new(None),
             source_checked: AtomicBool::new(false),
             idr: AtomicBool::new(true),
             invalidation: Default::default(),
+            invalidation_pending: AtomicBool::new(false),
             ltr_acks: Default::default(),
             recovery_wake: Default::default(),
             bitrate: AtomicU32::new(bitrate),
@@ -438,7 +473,7 @@ impl<P, A> Session<P, A> {
             transport_sent: butterpollo_media_policy::congestion::SendLedger::new(started),
             congestion_pacing_bps: AtomicU64::new(0),
             pace_was_fast: AtomicBool::new(false),
-            last_fast_bps: AtomicU64::new(0),
+            last_pace_bps: AtomicU64::new(0),
             automatic_pacing: Default::default(),
             automatic_pacing_on: AtomicBool::new(false),
             automatic_pacing_seeded: AtomicBool::new(false),
@@ -448,6 +483,8 @@ impl<P, A> Session<P, A> {
             fec_percent: AtomicU32::new(20),
             fec_ceiling: AtomicU32::new(20),
             client_fec: Default::default(),
+            whole_payload_fec: Default::default(),
+            fec_report_sync: Default::default(),
             client_fec_on: AtomicBool::new(false),
             host_fec: Default::default(),
             host_fec_on: AtomicBool::new(false),
@@ -468,6 +505,9 @@ impl<P, A> Session<P, A> {
             doctor: Default::default(),
             started,
             output: OutputSlot::new(),
+            switch_scope: std::sync::RwLock::new(None),
+            monitor_switch_eligible: AtomicBool::new(false),
+            monitor_switch_generation: AtomicU64::new(0),
             hdr_active: AtomicBool::new(hdr),
             hdr_metadata: Default::default(),
             hdr_revision: AtomicU64::new(1),
@@ -488,7 +528,7 @@ impl<P, A> Session<P, A> {
             roam: std::sync::Mutex::new(Roam {
                 client: launch_peer,
                 at: None,
-                new_path: false,
+                video_peer: None,
             }),
             roams: AtomicU32::new(0),
             audio: Default::default(),
@@ -502,6 +542,8 @@ impl<P, A> Session<P, A> {
             audio_redundancy: std::sync::Mutex::new(audio_redundancy),
             audio_redundancy_active: AtomicBool::new(audio_redundancy_active),
             audio_redundancy_sent_packets: AtomicU64::new(0),
+            wifi_keepawake_ms: AtomicU16::new(wifi_keepawake_ms),
+            keepawake_wake: std::sync::Mutex::new(None),
         })
     }
     /// Derived 32-byte ChaCha20-Poly1305 session key when the client negotiated
@@ -559,7 +601,7 @@ impl<P, A> Session<P, A> {
         *self.roam.lock().unwrap() = Roam {
             client: client.to_canonical(),
             at: Some(now),
-            new_path: true,
+            video_peer: None,
         };
         self.roams.fetch_add(1, Ordering::AcqRel);
     }
@@ -576,6 +618,10 @@ impl<P, A> Session<P, A> {
             0
         }
     }
+    /// The wireless hint, like the link speed, describes only the ANNOUNCE path.
+    pub fn client_wireless(&self) -> bool {
+        self.roams() == 0 && self.config.client_wireless
+    }
     /// The client's pace hint (`pyrowavePaceMbps`), 0 once it roamed, as
     /// [`Self::client_link_mbps`].
     pub fn client_pace_mbps(&self) -> u32 {
@@ -585,14 +631,73 @@ impl<P, A> Session<P, A> {
             0
         }
     }
-    /// True once per roam, for the first video ping from the new path.
-    pub fn take_new_path(&self) -> bool {
-        std::mem::take(&mut self.roam.lock().unwrap().new_path)
+    /// Remember the video destination. True once per roam, for the first
+    /// video ping from the new path.
+    pub fn take_new_path(&self, peer: SocketAddr) -> bool {
+        let mut roam = self.roam.lock().unwrap();
+        let first = roam.video_peer.replace(peer).is_none();
+        first && roam.at.is_some()
+    }
+    /// Current confirmed video destination for keep-awake traffic: follows every roam, pauses
+    /// while a roam is waiting for the client's first video ping on the new path, and falls back
+    /// to `fallback` before any roam when no ping thread ran (unit tests).
+    pub fn active_video_peer(&self, fallback: SocketAddr) -> Option<SocketAddr> {
+        let roam = self.roam.lock().unwrap();
+        if let Some(peer) = roam.video_peer {
+            Some(peer)
+        } else if roam.at.is_some() {
+            None
+        } else {
+            Some(fallback)
+        }
+    }
+    /// Active Wi-Fi keep-awake gap-fill interval in milliseconds (`0` when disabled).
+    pub fn wifi_keepawake_ms(&self) -> u16 {
+        self.wifi_keepawake_ms.load(Ordering::Acquire)
+    }
+    /// Sets the Wi-Fi keep-awake interval (`0` disables, nonzero clamps to `2..=10` ms) and wakes
+    /// the video transport thread if one is registered.
+    pub fn set_wifi_keepawake_ms(&self, interval_ms: u16) -> u16 {
+        let clamped = rubylight_protocol::wifi_keepawake::clamp_interval_ms(u32::from(interval_ms));
+        self.wifi_keepawake_ms.store(clamped, Ordering::Release);
+        let wake = self
+            .keepawake_wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+        clamped
+    }
+    /// Registers or clears the callback that wakes the video transport thread when
+    /// `wifi_keepawake_ms` changes live mid-stream.
+    pub fn set_keepawake_wake(&self, waker: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self
+            .keepawake_wake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = waker;
     }
     /// The client's video now takes the path it roamed to: what pacing learned about
     /// the old path no longer holds. The automatic pacing estimate starts over and
     /// the keyframe-loss guard starts over without the old path's latch.
     pub fn new_network_path(&self) {
+        let mut feedback = self.fec_report_sync.lock().unwrap();
+        let now = Instant::now();
+        feedback.roamed = true;
+        feedback.roamed_at = Some(now);
+        feedback.passed_boundary = false;
+        feedback.previous_frame = self
+            .stats
+            .video_frame
+            .load(Ordering::Acquire)
+            .checked_sub(1)
+            .map(|v| v as u32);
+        {
+            let _congestion = self.congestion.lock().unwrap();
+            self.transport_sent.new_path(now);
+            self.congestion_pacing_bps.store(0, Ordering::Release);
+        }
         // Advance `path_epoch` while holding `keyframe_loss` and reset it first,
         // then reset `automatic_pacing` and clear the warning under the pacing
         // lock so a concurrent `report_keyframe_loss` from the old path cannot
@@ -615,7 +720,8 @@ impl<P, A> Session<P, A> {
             self.automatic_pacing_seeded.store(false, Ordering::Release);
             self.automatic_pacing_on
                 .store(keep_adaptive, Ordering::Release);
-            self.last_fast_bps.store(0, Ordering::Release);
+            self.last_pace_bps.store(0, Ordering::Release);
+            self.pace_was_fast.store(false, Ordering::Release);
             self.launch.warnings.clear("network_keyframe_loss");
         }
     }
@@ -646,6 +752,8 @@ impl<P, A> Session<P, A> {
         reconfigure.applied_now(applied);
         self.applied_mode
             .store(pack_stream_mode(applied), Ordering::Release);
+        drop(reconfigure);
+        self.refresh_typical_fec();
     }
     /// Roll back a refused mode switch and refresh the lock-free `stream_mode()` mirror.
     pub fn refuse_reconfigure(
@@ -658,6 +766,8 @@ impl<P, A> Session<P, A> {
         reconfigure.refused(from, applied);
         self.applied_mode
             .store(pack_stream_mode(applied), Ordering::Release);
+        drop(reconfigure);
+        self.refresh_typical_fec();
         self.rate_changes.switched(from, Some(reason));
     }
     /// The size and rate the client asked for, which its display keeps; the

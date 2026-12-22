@@ -7,9 +7,11 @@ import android.media.MediaCodec;
 import android.media.MediaCodecInfo;
 import android.media.MediaCrypto;
 import android.media.MediaFormat;
+import android.view.Display;
 import android.view.Surface;
 
 import com.limelight.nvstream.jni.MoonBridge;
+import com.limelight.preferences.HdrFormatChoice;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import org.junit.After;
@@ -18,6 +20,7 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.Shadows;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.Implementation;
@@ -222,6 +225,25 @@ public class DirectDecodeUnitSubmitTest {
         assertEquals(MoonBridge.DR_OK, submitAfterTheCheck());
         assertQueued(PICTURE.length);
         assertNull(directCopy());
+    }
+
+    @Test
+    public void vulkanHonorsHdrFormatWhenTheHostStillSendsHdr10Plus() {
+        useVulkan();
+        Display display = renderer.outputDisplay;
+        Shadows.shadowOf(display).setDisplayHdrCapabilities(display.getDisplayId(), 1000, 500, 0.05f,
+                Display.HdrCapabilities.HDR_TYPE_HDR10, Display.HdrCapabilities.HDR_TYPE_HDR10_PLUS);
+        renderer.announcedHdrFormat = HdrFormatPolicy.PQ;
+        renderer.videoFormat = MoonBridge.VIDEO_FORMAT_H265_MAIN10;
+        for (HdrFormatChoice choice : new HdrFormatChoice[] {
+                HdrFormatChoice.AUTO, HdrFormatChoice.HDR10, HdrFormatChoice.NO_DOLBY_VISION}) {
+            renderer.prefs.hdrFormat = choice;
+            renderer.vulkanHelper.configureVulkanHdr10Plus();
+            assertEquals(MoonBridge.DR_OK, submitDirect());
+            assertQueued(PICTURE.length);
+            assertArrayEquals(choice.name(), choice == HdrFormatChoice.HDR10 ? null :
+                    Hdr10PlusSeiTest.bytes(Hdr10PlusSeiTest.T35), renderer.vulkanHdr10PlusNoted);
+        }
     }
 
     // A renderer without a native one behind it: what the frame notes reach is dropped.

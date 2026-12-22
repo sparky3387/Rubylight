@@ -9,10 +9,11 @@
 #   PKG_CONFIG_PATH=<prefix>/lib/pkgconfig protocol/desktop-media/ffmpeg-decode-only.sh <ffmpeg source> <ffmpeg prefix>
 #
 # <prefix> gets dav1d as a shared library (ffmpeg-decode-only.sh ships it next to libavcodec)
-# with its licence in share/licenses/dav1d/COPYING, and the NVIDIA codec headers
+# with its licence in share/licenses/dav1d/COPYING, libde265 (the HEVC software floor) as a
+# static library with its licence in share/licenses/libde265/COPYING, and the NVIDIA codec headers
 # (nv-codec-headers: headers only, NVDEC loads the driver's libraries at run time) and the Vulkan
 # headers with a vulkan.pc (headers only: FFmpeg's Vulkan video uses the renderer's loader), all
-# at the versions and SHA-256 below. Needs curl, gcc, meson, ninja, nasm 2.14 or newer and make.
+# at the versions and SHA-256 below. Needs curl, gcc, g++, meson, ninja, cmake, nasm 2.14 or newer and make.
 set -euo pipefail
 
 prefix=${1:?install prefix}
@@ -24,6 +25,8 @@ nvcodec_sha256=043e46265517855f13bcb98b3a225b2761b2a83983b1645fa1d05876f1c3a781
 # FFmpeg 9 wants 1.3.277 or newer for Vulkan video decoding.
 vulkan_version=1.4.341
 vulkan_sha256=d73bc5036b6556b741f6985ff600ca720308c5f2850e4a43ceb498bd3de069e7
+de265_version=1.1.3
+de265_sha256=554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905
 
 mkdir -p "$prefix"
 prefix=$(cd "$prefix" && pwd)
@@ -33,11 +36,13 @@ cd "$work"
 curl -sSLf --retry 5 --retry-all-errors -o dav1d.tar.xz "https://downloads.videolan.org/pub/videolan/dav1d/$dav1d_version/dav1d-$dav1d_version.tar.xz"
 curl -sSLf --retry 5 --retry-all-errors -o nv-codec-headers.tar.gz "https://github.com/FFmpeg/nv-codec-headers/releases/download/n$nvcodec_version/nv-codec-headers-$nvcodec_version.tar.gz"
 curl -sSLf --retry 5 --retry-all-errors -o vulkan-headers.tar.gz "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/vulkan-sdk-$vulkan_version.0.tar.gz"
+curl -sSLf --retry 5 --retry-all-errors -o libde265.tar.gz "https://github.com/strukturag/libde265/releases/download/v$de265_version/libde265-$de265_version.tar.gz"
 printf '%s  %s\n' "$dav1d_sha256" dav1d.tar.xz "$nvcodec_sha256" nv-codec-headers.tar.gz \
-	"$vulkan_sha256" vulkan-headers.tar.gz | sha256sum -c -
+	"$vulkan_sha256" vulkan-headers.tar.gz "$de265_sha256" libde265.tar.gz | sha256sum -c -
 tar -xf dav1d.tar.xz
 tar -xf nv-codec-headers.tar.gz
 tar -xf vulkan-headers.tar.gz
+tar -xf libde265.tar.gz
 
 # --libdir=lib, not the multiarch lib/x86_64-linux-gnu meson picks on Debian: one known path.
 meson setup dav1d-build "dav1d-$dav1d_version" --prefix="$prefix" --libdir=lib --buildtype=release \
@@ -45,6 +50,15 @@ meson setup dav1d-build "dav1d-$dav1d_version" --prefix="$prefix" --libdir=lib -
 meson compile -C dav1d-build ${JOBS:+-j "$JOBS"}
 meson install -C dav1d-build
 install -Dm644 "dav1d-$dav1d_version/COPYING" "$prefix/share/licenses/dav1d/COPYING"
+
+# libde265 static: Nightjar links it into the executable (the HEVC software floor), so no
+# libde265.so ships or is needed at run time.
+cmake -S "libde265-$de265_version" -B libde265-build -DCMAKE_BUILD_TYPE=Release \
+	-DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
+	-DBUILD_SHARED_LIBS=OFF -DENABLE_SDL=OFF -DENABLE_ENCODER=OFF -DENABLE_SHERLOCK265=OFF
+cmake --build libde265-build --parallel ${JOBS:-$(nproc)}
+cmake --install libde265-build
+install -Dm644 "libde265-$de265_version/COPYING" "$prefix/share/licenses/libde265/COPYING"
 
 make -C "nv-codec-headers-$nvcodec_version" PREFIX="$prefix" install
 
@@ -55,4 +69,4 @@ cp -R "Vulkan-Headers-vulkan-sdk-$vulkan_version.0/include/vulkan" \
 printf '%s\n' "prefix=$prefix" 'includedir=${prefix}/include' '' 'Name: vulkan' \
 	'Description: Vulkan headers' "Version: $vulkan_version" 'Cflags: -I${includedir}' \
 	>"$prefix/lib/pkgconfig/vulkan.pc"
-echo "$prefix: dav1d $dav1d_version, nv-codec-headers $nvcodec_version, Vulkan headers $vulkan_version"
+echo "$prefix: dav1d $dav1d_version, libde265 $de265_version, nv-codec-headers $nvcodec_version, Vulkan headers $vulkan_version"

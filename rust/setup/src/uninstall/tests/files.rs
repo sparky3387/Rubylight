@@ -395,6 +395,36 @@ fn pending_rename_pruning_drops_stale_install_deletions_and_keeps_unrelated_and_
     );
 }
 #[test]
+fn only_a_settings_folders_own_untrusted_copies_are_swept_with_it() {
+    assert!(is_untrusted_sibling(
+        "Butterpollo",
+        "Butterpollo.untrusted-123"
+    ));
+    assert!(is_untrusted_sibling(
+        "Butterpollo",
+        "Butterpollo.untrusted-123-1"
+    ));
+    assert!(!is_untrusted_sibling("Butterpollo", "Butterpollo"));
+    assert!(!is_untrusted_sibling(
+        "Butterpollo",
+        "Butterpollo2.untrusted-123"
+    ));
+    assert!(!is_untrusted_sibling("Butterpollo", "Other.untrusted-123"));
+    assert!(!is_untrusted_sibling(
+        "Butterpollo",
+        "Butterpollo.untrusted"
+    ));
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("Butterpollo");
+    write(&root.join("config\\sunshine.conf"), "ours");
+    let aside = temp.path().join("Butterpollo.untrusted-1700000000");
+    write(&aside.join("config\\sunshine.conf"), "moved aside");
+    let other = temp.path().join("Butterpollo2.untrusted-1700000000");
+    write(&other.join("keep.txt"), "not ours");
+    assert_eq!(untrusted_siblings(&root), vec![aside.clone()]);
+}
+
+#[test]
 fn rename_aside_for_delete_moves_regular_files_and_skips_dirs_or_already_renamed() {
     let temp = tempfile::tempdir().unwrap();
     let file = temp.path().join("butterpollo.exe");

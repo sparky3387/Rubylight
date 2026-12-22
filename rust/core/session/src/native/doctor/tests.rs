@@ -23,6 +23,7 @@ fn facts(owner: bool, live: u32) -> Facts {
         owner,
         may_change: true,
         ceiling_kbps: OPEN,
+        live_keepawake_ms: 0,
         encoder: Some(encoder(live)),
         stages: None,
     }
@@ -80,7 +81,8 @@ fn a_change_since_the_trial_wins_over_its_undo() {
         trials,
         Trials {
             issued: 1,
-            bitrate: None
+            bitrate: None,
+            wifi_keepawake: None,
         }
     );
 }
@@ -173,6 +175,7 @@ fn without_a_stream_nothing_is_offered() {
             owner: false,
             may_change: true,
             ceiling_kbps: OPEN,
+            live_keepawake_ms: 0,
             encoder: None,
             stages: None,
         },
@@ -206,4 +209,60 @@ fn the_stages_carry_the_reports_attribution_and_rates() {
     assert_eq!(stages.dominant_stage, Some(HostStage::Encode));
     assert_eq!(stages.lost_us.encode, 26_000);
     assert_eq!(stages.pipeline_rates.unwrap().submit_mhz, Some(100_000));
+}
+
+#[test]
+fn wifi_keepawake_trial_applies_undoes_and_refuses_when_already_active() {
+    let mut trials = Trials::default();
+    let offered = snapshot(facts(true, 45_000), &trials);
+    assert_eq!(offered.eligible_remedies.len(), 2);
+    let ka = &offered.eligible_remedies[1];
+    assert_eq!(ka.id, RemedyId::WifiKeepAwake);
+    assert!(ka.configurable && ka.reason.is_none());
+
+    // Already active from RTSP launch -> refused cleanly.
+    let mut active_launch = facts(true, 45_000);
+    active_launch.live_keepawake_ms = 2;
+    let already = &snapshot(active_launch, &trials).eligible_remedies[1];
+    assert!(!already.configurable);
+    assert_eq!(already.reason.as_deref(), Some("already_active"));
+
+    // Apply and undo.
+    let target = trials.check_apply_keepawake(true, 0).unwrap();
+    assert_eq!(
+        target,
+        rubylight_protocol::wifi_keepawake::DEFAULT_INTERVAL_MS
+    );
+    let id = trials.applied_keepawake(0, target);
+
+    let mut applied_facts = facts(true, 45_000);
+    applied_facts.live_keepawake_ms = target;
+    let applied = snapshot(applied_facts, &trials);
+    assert_eq!(applied.active_trials.len(), 1);
+    assert_eq!(applied.active_trials[0].remedy, RemedyId::WifiKeepAwake);
+    assert!(applied.active_trials[0].can_undo);
+    assert_eq!(applied.active_trials[0].applied_value, u32::from(target));
+    assert_eq!(applied.active_trials[0].previous_value, 0);
+    assert_eq!(
+        applied.eligible_remedies[1].reason.as_deref(),
+        Some("trial_active")
+    );
+
+    // Guest cannot apply or undo.
+    assert_eq!(
+        trials.check_apply_keepawake(false, 0),
+        Err(Refusal::NotOwner)
+    );
+    assert_eq!(
+        trials.begin_undo_keepawake(false, Some(&id), target),
+        Err(Refusal::NotOwner)
+    );
+
+    assert_eq!(trials.begin_undo_keepawake(true, Some(&id), target), Ok(0));
+    trials.undone_keepawake();
+    assert!(
+        snapshot(facts(true, 45_000), &trials)
+            .active_trials
+            .is_empty()
+    );
 }

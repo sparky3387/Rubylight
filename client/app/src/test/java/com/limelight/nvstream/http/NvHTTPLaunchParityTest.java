@@ -1,17 +1,12 @@
 /** Launch-oriented parity tests for NvHTTP over loopback TestHttpServer. */
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import com.limelight.nvstream.ConnectionContext;
 import com.limelight.nvstream.StreamConfiguration;
 import com.limelight.preferences.HostDisplayChoice;
 import com.limelight.utils.ClipboardSync;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -33,8 +28,6 @@ import javax.crypto.spec.SecretKeySpec;
 
 import static org.junit.Assert.*;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NvHTTPLaunchParityTest {
     private static final class Query {
         private final Map<String, List<String>> params = new LinkedHashMap<>();

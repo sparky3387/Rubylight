@@ -1,0 +1,4 @@
+- Wake your PC and get back in the game. Nightjar remembers its wake address and checks again if the PC is still starting or has changed addresses.
+- Smoother 60 fps playback on 120 Hz screens. At matching rates, Nightjar can prevent repeated skips by holding a frame for one refresh.
+- Fewer video freezes when packets arrive out of order.
+- CPU warm-up now has distinct levels and a new Sustained option. It uses extra battery and stays off by default.

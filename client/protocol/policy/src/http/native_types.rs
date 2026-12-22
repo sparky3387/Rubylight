@@ -14,7 +14,7 @@ pub use super::native_api::session::{MovedTo, PlayingOn};
 use super::native_api::session::{Owner, Session, State};
 use super::session_guests::{FEATURE_GUEST_INVITES, FEATURE_SESSION_GUESTS};
 use serde::de::Error as _;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 
 pub const FEATURE_LIBRARY_UNADDED: &str = "library.unadded";
@@ -94,6 +94,9 @@ pub struct FilePermissions {
     /// The device may restart and shut down the PC (its own grant on the host).
     #[serde(default, deserialize_with = "bool_or_false")]
     pub restart_shutdown: bool,
+    /// The device may put the PC to sleep or hibernate it (`allow_sleep` on the host).
+    #[serde(default, deserialize_with = "bool_or_false")]
+    pub sleep: bool,
     /// The device may approve new devices, and nothing else (its own grant on the host).
     #[serde(default, deserialize_with = "bool_or_false")]
     pub pairing_approve: bool,
@@ -173,6 +176,24 @@ impl NativeCapabilities {
     pub fn offers_usb_forwarding(&self) -> bool {
         self.files.usb && self.has_feature(FEATURE_USB)
     }
+
+    /// Whether paired Work controller workspace sync is offered: the current native
+    /// `workstation.workspaces.v1` listing and live View streams permission. Other gaming grants
+    /// alone never enable it.
+    pub fn offers_workstation_workspaces(&self) -> bool {
+        self.capabilities.api_version == 1
+            && self.capabilities.permissions.view
+            && self.has_feature(rubylight_native_api::feature::WORKSTATION_WORKSPACES)
+    }
+
+    /// Whether paired Work session control is offered: the current native
+    /// `workstation.control.v1` listing and live View streams permission. Other gaming grants
+    /// alone never enable it; the host's answer says which routes the live Work grant allows.
+    pub fn offers_workstation_control(&self) -> bool {
+        self.capabilities.api_version == 1
+            && self.capabilities.permissions.view
+            && self.has_feature(rubylight_native_api::feature::WORKSTATION_CONTROL)
+    }
 }
 
 /// Whether `session` represents an active host session (not idle/stopping/unknown).
@@ -212,6 +233,7 @@ impl<'de> Deserialize<'de> for NativeCapabilities {
                 "shared_folders",
                 "coop_join",
                 "restart_shutdown",
+                "sleep",
                 "pairing_approve",
             ] {
                 if perms.get(key).is_some_and(|v| !v.is_boolean()) {
@@ -271,9 +293,9 @@ impl NativeCapabilities {
 }
 
 /// `GET /library` with each game's `last_played`, `playtime_minutes`, `collections`, and
-/// `extra` (`added`, `launchable`, `hero`/`logo`/`landscape` artwork), read from the same body:
-/// the pinned `Game` predates them. Written back, the fields sit in their games again, so
-/// Android's Java and a saved library read them as a host sends them.
+/// `extra` (`added`, `launchable`, `hero`/`logo`/`landscape` artwork) read from the same body.
+/// The writer in `library_json` puts these fields back into their games so Java and the
+/// disk cache receive the same format as a host response.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NativeLibrary {
     pub library: Library,
@@ -331,12 +353,11 @@ impl From<Library> for NativeLibrary {
     }
 }
 
-fn non_empty_str(value: Option<&serde_json::Value>) -> Option<String> {
+fn non_empty_str(value: Option<&serde_json::Value>) -> Option<&str> {
     value
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
 }
 
 type NormalizedGame = (GameExtra, Option<u64>, Option<u64>, Vec<String>);
@@ -388,7 +409,9 @@ fn normalize_game_value(
     match fields.get_mut("store") {
         Some(serde_json::Value::Object(store)) => {
             if let Some(source) = non_empty_str(store.get("source")) {
-                store.insert("source".into(), source.into());
+                if store["source"] != source {
+                    store.insert("source".into(), source.into());
+                }
                 if !store.get("id").is_some_and(|v| v.is_string()) {
                     store.insert("id".into(), serde_json::Value::String(String::new()));
                 }
@@ -407,20 +430,19 @@ fn normalize_game_value(
     let (hero, logo, landscape) = match fields.get_mut("artwork") {
         Some(serde_json::Value::Object(art)) => {
             let cover = non_empty_str(art.get("cover"));
-            let hero = non_empty_str(art.get("hero"));
-            let logo = non_empty_str(art.get("logo"));
-            let landscape = non_empty_str(art.get("landscape"));
-            let version = art
-                .get("version")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("")
-                .to_owned();
+            let hero = non_empty_str(art.get("hero")).map(str::to_owned);
+            let logo = non_empty_str(art.get("logo")).map(str::to_owned);
+            let landscape = non_empty_str(art.get("landscape")).map(str::to_owned);
             if let Some(c) = cover {
-                art.insert("cover".into(), c.into());
+                if art["cover"] != c {
+                    art.insert("cover".into(), c.into());
+                }
             } else {
                 art.remove("cover");
             }
-            art.insert("version".into(), version.into());
+            if !art.get("version").is_some_and(serde_json::Value::is_string) {
+                art.insert("version".into(), serde_json::Value::String(String::new()));
+            }
             (hero, logo, landscape)
         }
         _ => {
@@ -477,114 +499,49 @@ fn normalize_game_value(
 
 impl<'de> Deserialize<'de> for NativeLibrary {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let mut value = serde_json::Value::deserialize(deserializer)?;
+        Self::from_json(serde_json::Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
+}
+
+impl NativeLibrary {
+    /// Cache files and Android callbacks already contain a parsed JSON library.
+    /// Normalize it in place instead of deserializing a second JSON tree.
+    pub fn from_json(mut value: serde_json::Value) -> Result<Self, serde_json::Error> {
         let mut last_played = BTreeMap::new();
         let mut playtime_minutes = BTreeMap::new();
         let mut collections = BTreeMap::new();
-        let mut extra = Vec::new();
-        for game in value
+        let games = value
             .get_mut("games")
-            .and_then(serde_json::Value::as_array_mut)
-            .into_iter()
-            .flatten()
-        {
+            .and_then(serde_json::Value::as_array_mut);
+        let mut extra = Vec::with_capacity(games.as_ref().map_or(0, |games| games.len()));
+        for game in games.into_iter().flatten() {
             let (game_extra, lp, pt, cols) =
-                normalize_game_value(game, true).map_err(D::Error::custom)?;
+                normalize_game_value(game, true).map_err(serde_json::Error::custom)?;
             extra.push(game_extra);
             let Some(id) = game
                 .get("install_id")
                 .and_then(serde_json::Value::as_str)
                 .filter(|s| !s.is_empty())
-                .map(str::to_owned)
             else {
                 continue;
             };
             if let Some(at) = lp {
-                last_played.insert(id.clone(), at);
+                last_played.insert(id.to_owned(), at);
             }
             if let Some(minutes) = pt {
-                playtime_minutes.insert(id.clone(), minutes);
+                playtime_minutes.insert(id.to_owned(), minutes);
             }
             if !cols.is_empty() {
-                collections.insert(id, cols);
+                collections.insert(id.to_owned(), cols);
             }
         }
         Ok(Self {
-            library: Library::deserialize(value).map_err(D::Error::custom)?,
+            library: Library::deserialize(value)?,
             last_played,
             playtime_minutes,
             collections,
             extra,
         })
-    }
-}
-
-impl Serialize for NativeLibrary {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        use serde::ser::Error as _;
-        let mut value = serde_json::to_value(&self.library).map_err(S::Error::custom)?;
-        if let Some(games) = value["games"].as_array_mut() {
-            for (idx, game) in games.iter_mut().enumerate() {
-                let extra = self.extra_for(idx);
-                let install_id = game["install_id"]
-                    .as_str()
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned);
-                let at = install_id
-                    .as_deref()
-                    .and_then(|id| self.last_played.get(id))
-                    .copied();
-                let minutes = install_id
-                    .as_deref()
-                    .and_then(|id| self.playtime_minutes.get(id))
-                    .copied();
-                let names = install_id
-                    .as_deref()
-                    .and_then(|id| self.collections.get(id))
-                    .cloned()
-                    .filter(|v| !v.is_empty());
-                let Some(fields) = game.as_object_mut() else {
-                    continue;
-                };
-                if !extra.added && install_id.is_none() {
-                    fields.insert("install_id".into(), serde_json::Value::Null);
-                }
-                if !extra.added {
-                    fields.insert("added".into(), false.into());
-                } else {
-                    fields.insert("added".into(), true.into());
-                }
-                if let Some(launchable) = extra.launchable {
-                    fields.insert("launchable".into(), launchable.into());
-                }
-                if let Some(art) = fields
-                    .get_mut("artwork")
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    if let Some(hero) = extra.hero {
-                        art.insert("hero".into(), hero.into());
-                    }
-                    if let Some(logo) = extra.logo {
-                        art.insert("logo".into(), logo.into());
-                    }
-                    if let Some(landscape) = extra.landscape {
-                        art.insert("landscape".into(), landscape.into());
-                    }
-                }
-                if let Some(at) = at {
-                    fields.insert("last_played".into(), at.into());
-                }
-                if let Some(minutes) = minutes {
-                    fields.insert("playtime_minutes".into(), minutes.into());
-                }
-                if let Some(names) = names {
-                    fields.insert("collections".into(), names.into());
-                } else {
-                    fields.remove("collections");
-                }
-            }
-        }
-        value.serialize(serializer)
     }
 }
 
@@ -661,6 +618,44 @@ mod tests {
         let re_encoded = serde_json::to_string(&lib).unwrap();
         let reparsed: NativeLibrary = serde_json::from_str(&re_encoded).unwrap();
         assert_eq!(lib, reparsed);
+    }
+
+    #[test]
+    fn library_writer_overlays_metadata_and_preserves_null_and_absent_fields() {
+        let mut lib = NativeLibrary::from_json(serde_json::json!({
+            "revision": "r1",
+            "games": [
+                {"install_id": "id", "app_id": 1, "title": "Game", "last_played": 1,
+                 "playtime_minutes": 60, "collections": ["Old"],
+                 "artwork": {"version": "v", "hero": "/old", "cover": "/cover"}},
+                {"install_id": null, "added": false, "title": "Not added"},
+                {"install_id": "legacy", "app_id": 3, "title": "Legacy",
+                 "artwork": {"version": "v", "hero": "/base"}}
+            ]
+        }))
+        .unwrap();
+        lib.last_played.insert("id".into(), 5);
+        lib.playtime_minutes.clear();
+        lib.collections.clear();
+        lib.extra[0].hero = Some("/new".into());
+        lib.extra[0].logo = Some("/logo".into());
+        lib.extra[0].launchable = Some(false);
+        lib.extra.truncate(2);
+        let written = serde_json::to_value(&lib).unwrap();
+        assert_eq!(
+            written["games"][0],
+            serde_json::json!({
+                "install_id": "id", "app_id": 1, "title": "Game", "game_id": null,
+                "added": true, "store": null, "installed": null, "running": false,
+                "launchable": false, "last_played": 5, "playtime_minutes": 60,
+                "artwork": {"version": "v", "cover": "/cover", "hero": "/new", "logo": "/logo"}
+            })
+        );
+        let unadded = &written["games"][1];
+        assert_eq!(unadded.get("install_id"), Some(&serde_json::Value::Null));
+        assert!(unadded.get("launchable").is_none());
+        assert_eq!(written["games"][2]["added"], true);
+        assert_eq!(written["games"][2]["artwork"]["hero"], "/base");
     }
 
     #[test]

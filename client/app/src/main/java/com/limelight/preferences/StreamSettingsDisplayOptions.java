@@ -34,64 +34,79 @@ import java.util.List;
 final class StreamSettingsDisplayOptions {
     private StreamSettingsDisplayOptions() { }
 
-    static void configureDisplayAndMediaCapabilities(StreamSettingsFragment fragment, SwitchPreference hdr) {
-        Activity activity = fragment.getActivity();
-        Display display = activity.getWindowManager().getDefaultDisplay();
-        float maxSupportedFps = display.getRefreshRate();
-        boolean television = activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEVISION);
+    /** Display-mode, cutout, HDR, and audio capabilities cached at Activity scope per display/panel geometry. */
+    static final class DisplayCapabilities {
+        final int displayId;
+        final int pixelCount;
+        final String panelResolution;
+        final int maxSupportedResW;
+        final float maxSupportedFps;
+        final int cutoutWidth;
+        final int cutoutHeight;
+        final List<int[]> modeSizes;
+        final boolean foundHdr10;
+        final boolean hasDolbyVision;
+        final boolean surround714Playable;
 
-        // Hide non-supported resolution/FPS combinations
+        DisplayCapabilities(int displayId, int pixelCount, String panelResolution, int maxSupportedResW,
+                            float maxSupportedFps, int cutoutWidth, int cutoutHeight, List<int[]> modeSizes,
+                            boolean foundHdr10, boolean hasDolbyVision, boolean surround714Playable) {
+            this.displayId = displayId;
+            this.pixelCount = pixelCount;
+            this.panelResolution = panelResolution;
+            this.maxSupportedResW = maxSupportedResW;
+            this.maxSupportedFps = maxSupportedFps;
+            this.cutoutWidth = cutoutWidth;
+            this.cutoutHeight = cutoutHeight;
+            this.modeSizes = modeSizes;
+            this.foundHdr10 = foundHdr10;
+            this.hasDolbyVision = hasDolbyVision;
+            this.surround714Playable = surround714Playable;
+        }
+    }
+
+    private static DisplayCapabilities probeDisplayCapabilities(Activity activity) {
+        Display display = PreferenceConfiguration.activeDisplay(activity);
+        if (display == null) display = activity.getWindowManager().getDefaultDisplay();
+        int displayId = display != null ? display.getDisplayId() : Display.INVALID_DISPLAY;
+        Display.Mode activeMode = display != null ? display.getMode() : null;
+        int pixelCount = activeMode != null ? activeMode.getPhysicalWidth() * activeMode.getPhysicalHeight() : 0;
+
+        float maxSupportedFps = display != null ? display.getRefreshRate() : 60f;
         int maxSupportedResW = 0;
-
-        // Add a native resolution with any insets included for users that don't want content
-        // behind the notch of their display
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+        int cutoutWidth = 0;
+        int cutoutHeight = 0;
+        if (display != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             DisplayCutout cutout;
-
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                // Use the much nicer Display.getCutout() API on Android 10+
                 cutout = display.getCutout();
             } else {
-                // Android 9 only
                 WindowInsets insets = activity.getWindow().getDecorView().getRootWindowInsets();
                 cutout = insets == null ? null : insets.getDisplayCutout();
             }
-
             if (cutout != null) {
                 int widthInsets = cutout.getSafeInsetLeft() + cutout.getSafeInsetRight();
                 int heightInsets = cutout.getSafeInsetBottom() + cutout.getSafeInsetTop();
-
                 if (widthInsets != 0 || heightInsets != 0) {
                     DisplayMetrics metrics = new DisplayMetrics();
                     display.getRealMetrics(metrics);
-
-                    int width = Math.max(metrics.widthPixels - widthInsets, metrics.heightPixels - heightInsets);
-                    int height = Math.min(metrics.widthPixels - widthInsets, metrics.heightPixels - heightInsets);
-
-                    addNativeResolutionEntries(fragment, width, height, true);
+                    cutoutWidth = Math.max(metrics.widthPixels - widthInsets, metrics.heightPixels - heightInsets);
+                    cutoutHeight = Math.min(metrics.widthPixels - widthInsets, metrics.heightPixels - heightInsets);
                 }
             }
         }
 
-        // Always allow resolutions that are smaller or equal to the active
-        // display resolution because decoders can report total non-sense to us.
-        // For example, a p201 device reports:
-        // AVC Decoder: OMX.amlogic.avc.decoder.awesome
-        // HEVC Decoder: OMX.amlogic.hevc.decoder.awesome
-        // AVC supported width range: 64 - 384
-        // HEVC supported width range: 64 - 544
-        for (Display.Mode candidate : display.getSupportedModes()) {
-            // Some devices report their dimensions in the portrait orientation
-            // where height > width. Normalize these to the conventional width > height
-            // arrangement before we process them.
-            int width = Math.max(candidate.getPhysicalWidth(), candidate.getPhysicalHeight());
-            int height = Math.min(candidate.getPhysicalWidth(), candidate.getPhysicalHeight());
-
-            // Some TVs report strange values here, so let's avoid native resolutions on a TV
-            // unless they report greater than 4K resolutions.
-            if (!television || (width > 3840 || height > 2160)) {
-                addNativeResolutionEntries(fragment, width, height, false);
-            }
+        Display.Mode[] supportedModes = display != null ? display.getSupportedModes() : new Display.Mode[0];
+        List<int[]> modeSizes = new ArrayList<>(supportedModes.length);
+        int[][] rawModes = new int[supportedModes.length][];
+        for (int i = 0; i < supportedModes.length; i++) {
+            Display.Mode candidate = supportedModes[i];
+            int pw = candidate.getPhysicalWidth();
+            int ph = candidate.getPhysicalHeight();
+            rawModes[i] = new int[] {pw, ph};
+            int width = Math.max(pw, ph);
+            int height = Math.min(pw, ph);
+            modeSizes.add(new int[] {width, height});
 
             if ((width >= 3840 || height >= 2160) && maxSupportedResW < 3840) {
                 maxSupportedResW = 3840;
@@ -100,78 +115,52 @@ final class StreamSettingsDisplayOptions {
             } else if ((width >= 1920 || height >= 1080) && maxSupportedResW < 1920) {
                 maxSupportedResW = 1920;
             }
-
             if (candidate.getRefreshRate() > maxSupportedFps) {
                 maxSupportedFps = candidate.getRefreshRate();
             }
         }
 
-        // #137: this screen's size at 85, 75, 67 and 50 %, where its own size is listed too (not on a TV below 4K).
-        String panel = PreferenceConfiguration.nativeResolution(activity);
-        if (!television || (panel != null && PreferenceConfiguration.getWidthFromResolutionString(panel) > 3840)) {
-            ResolutionSteps.addTo(activity, (ListPreference) fragment.findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING), panel);
+        String panel = null;
+        if (display != null) {
+            android.graphics.Point real = new android.graphics.Point();
+            display.getRealSize(real);
+            int[] size = PreferenceResolution.panelSize(real.x, real.y, rawModes);
+            if (size != null && size[0] > 0 && size[1] > 0) {
+                panel = Math.max(size[0], size[1]) + "x" + Math.min(size[0], size[1]);
+            }
         }
 
-        // The decoders' width ranges can only raise the slot. Reading them builds a
-        // MediaCodecList, a blocking call to the media service that hit an ANR on a
-        // MediaTek Android 15 device (V+ c519d37): probe off the main thread and drop
-        // the sizes the decoders can't take once it's done.
-        final int displayResW = maxSupportedResW;
-        final Context appContext = activity.getApplicationContext();
-        final StreamSettings.SettingsFragment.DecoderWidthProbe probe = StreamSettings.SettingsFragment.decoderWidthProbe;
-        fragment.decoderProbe = new Thread(() -> {
-            int decoderResW;
-            try {
-                decoderResW = probe.probe(appContext);
-            } catch (RuntimeException e) {
-                LimeLog.warning("Decoder resolution probe failed: " + e.getMessage());
-                return;
-            }
-            activity.runOnUiThread(() -> {
-                if (fragment.isAdded() && fragment.getActivity() == activity && !activity.isFinishing()) {
-                    removeUndecodableResolutions(fragment, Math.max(displayResW, decoderResW));
-                }
-            });
-        }, "Decoder resolution probe");
-        fragment.decoderProbe.start();
-        // TVs can report a smaller panel than the screen they drive, so they keep every size.
-        ((ResolutionPreference) fragment.findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING))
-                .ensureSelectedResolutionEntry();
-        sortResolutionEntries(fragment, !television);
+        int[] hdrTypes = display != null ? HdrPolicy.displayHdrTypes(display) : null;
+        boolean foundHdr10 = HdrPolicy.hasHdr10(hdrTypes);
+        boolean hasDolbyVision = foundHdr10 && HdrPolicy.hasDolbyVision(hdrTypes);
+        boolean surround714Playable = Surround714.playable(activity);
+        return new DisplayCapabilities(displayId, pixelCount, panel, maxSupportedResW, maxSupportedFps,
+                cutoutWidth, cutoutHeight, modeSizes, foundHdr10, hasDolbyVision, surround714Playable);
+    }
 
-        if (!PreferenceConfiguration.readPreferences(activity).unlockFps) {
-            // We give some extra room in case the FPS is rounded down
-            if (maxSupportedFps < 118) {
-                removeValue(fragment, PreferenceConfiguration.FPS_PREF_STRING, "120", new Runnable() {
-                    @Override
-                    public void run() {
-                        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(fragment.getActivity());
-                        setValue(fragment, PreferenceConfiguration.FPS_PREF_STRING, "90");
-                        resetBitrateToDefault(prefs, null, null);
-                    }
-                });
+    static void configureDisplayAndMediaCapabilities(StreamSettingsFragment fragment, SwitchPreference hdr) {
+        Activity activity = fragment.getActivity();
+        boolean television = activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEVISION);
+        StreamSettingsNavigation nav = activity instanceof StreamSettings ? ((StreamSettings) activity).nav : null;
+        DisplayCapabilities caps = nav != null ? nav.displayCapabilities : null;
+        if (caps == null) {
+            caps = probeDisplayCapabilities(activity);
+            if (nav != null) {
+                nav.displayCapabilities = caps;
             }
-            if (maxSupportedFps < 88) {
-                // 1080p is unsupported
-                removeValue(fragment, PreferenceConfiguration.FPS_PREF_STRING, "90", new Runnable() {
-                    @Override
-                    public void run() {
-                        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(fragment.getActivity());
-                        setValue(fragment, PreferenceConfiguration.FPS_PREF_STRING, "60");
-                        resetBitrateToDefault(prefs, null, null);
-                    }
-                });
-            }
-            // Never remove 30 FPS or 60 FPS
         }
-        addNativeFrameRateEntry(fragment, maxSupportedFps);
-        ((FpsPreference) fragment.findPreference(PreferenceConfiguration.FPS_PREF_STRING)).ensureSelectedFpsEntry();
+
+        int maxSupportedResW = caps.maxSupportedResW;
+        float maxSupportedFps = caps.maxSupportedFps;
+        String panel = caps.panelResolution;
+
+        applyResolutionAndFpsOptions(fragment, caps, television, false);
 
         // 7.1.4 only where this device plays it. A 7.1.4 choice made on another route (spatial
         // headphones) stays picked; the stream asks for 7.1 while it isn't playable.
         ListPreference audioConfig = (ListPreference) fragment.findPreference(PreferenceConfiguration.AUDIO_CONFIG_PREF_STRING);
         if (audioConfig != null && !PreferenceConfiguration.AUDIO_CONFIG_714.equals(audioConfig.getValue())
-                && !Surround714.playable(activity)) {
+                && !caps.surround714Playable) {
             LimeLog.info("Excluding 7.1.4 audio: no output plays 12 channels");
             removeValue(fragment, PreferenceConfiguration.AUDIO_CONFIG_PREF_STRING, PreferenceConfiguration.AUDIO_CONFIG_714, () -> { });
         }
@@ -188,7 +177,7 @@ final class StreamSettingsDisplayOptions {
 
         // We must now ensure our display is compatible with HDR10 (the capabilities are
         // null on some devices, e.g. Lenovo Mirage Solo, Android 8.0)
-        boolean foundHdr10 = HdrPolicy.hasHdr10(HdrPolicy.displayHdrTypes(display));
+        boolean foundHdr10 = caps.foundHdr10;
 
         if (!foundHdr10) {
             LimeLog.info("Excluding HDR toggle based on display capabilities");
@@ -202,7 +191,7 @@ final class StreamSettingsDisplayOptions {
             hdr.setSummary(R.string.summary_hdr_shield_firmware_update);
         }
 
-        if (foundHdr10 && !HdrPolicy.hasDolbyVision(HdrPolicy.displayHdrTypes(display))) {
+        if (foundHdr10 && !caps.hasDolbyVision) {
             // A stored No Dolby Vision stays, listed: it counts again on a Dolby Vision screen.
             String stored = ((ListPreference) fragment.findPreference(HdrFormatChoice.PREF_KEY)).getValue();
             if (!HdrFormatChoice.NO_DOLBY_VISION.value.equals(stored)) {
@@ -217,11 +206,12 @@ final class StreamSettingsDisplayOptions {
             public boolean onPreferenceChange(Preference preference, Object newValue) {
                 SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(fragment.getActivity());
                 String valueStr = (String) newValue;
+                String currentPanel = panel != null ? panel : PreferenceConfiguration.nativeResolution(fragment.getActivity());
 
                 // Picking this screen's native size keeps following the screen; any other size stays fixed.
                 prefs.edit().putBoolean(PreferenceConfiguration.RESOLUTION_FOLLOWS_SCREEN_PREF_STRING,
                         !((ResolutionPreference) preference).isChoosingCustomResolution() &&
-                                valueStr.equals(PreferenceConfiguration.nativeResolution(fragment.getActivity()))).apply();
+                                valueStr.equals(currentPanel)).apply();
 
                 // Write the new bitrate value
                 resetBitrateToDefault(prefs, valueStr, null);
@@ -245,6 +235,116 @@ final class StreamSettingsDisplayOptions {
         });
     }
 
+    /** Rebuilds resolution and frame rate picker options in-memory using Activity-cached display/decoder capabilities. */
+    static void refreshDynamicOptions(StreamSettingsFragment fragment) {
+        Activity activity = fragment.getActivity();
+        if (activity == null) return;
+        boolean television = activity.getPackageManager().hasSystemFeature(PackageManager.FEATURE_TELEVISION);
+        StreamSettingsNavigation nav = activity instanceof StreamSettings ? ((StreamSettings) activity).nav : null;
+        DisplayCapabilities caps = nav != null ? nav.displayCapabilities : null;
+        if (caps == null) {
+            caps = probeDisplayCapabilities(activity);
+            if (nav != null) {
+                nav.displayCapabilities = caps;
+            }
+        }
+        applyResolutionAndFpsOptions(fragment, caps, television, true);
+    }
+
+    private static void applyResolutionAndFpsOptions(StreamSettingsFragment fragment, DisplayCapabilities caps,
+                                                     boolean television, boolean refreshing) {
+        Activity activity = fragment.getActivity();
+        if (activity == null) return;
+        StreamSettingsNavigation nav = activity instanceof StreamSettings ? ((StreamSettings) activity).nav : null;
+        String panel = caps.panelResolution;
+        int maxSupportedResW = caps.maxSupportedResW;
+        float maxSupportedFps = caps.maxSupportedFps;
+
+        ResolutionPreference resPref = (ResolutionPreference) fragment.findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING);
+        if (refreshing && resPref != null && fragment.baseResolutionEntries != null && fragment.baseResolutionEntryValues != null) {
+            resPref.setEntries(fragment.baseResolutionEntries.clone());
+            resPref.setEntryValues(fragment.baseResolutionEntryValues.clone());
+        }
+        FpsPreference fpsPref = (FpsPreference) fragment.findPreference(PreferenceConfiguration.FPS_PREF_STRING);
+        if (refreshing && fpsPref != null && fragment.baseFpsEntries != null && fragment.baseFpsEntryValues != null) {
+            fpsPref.setEntries(fragment.baseFpsEntries.clone());
+            fpsPref.setEntryValues(fragment.baseFpsEntryValues.clone());
+        }
+
+        if (caps.cutoutWidth > 0 && caps.cutoutHeight > 0) {
+            addNativeResolutionEntries(fragment, caps.cutoutWidth, caps.cutoutHeight, true, panel);
+        }
+        for (int[] size : caps.modeSizes) {
+            int width = size[0];
+            int height = size[1];
+            if (!television || (width > 3840 || height > 2160)) {
+                addNativeResolutionEntries(fragment, width, height, false, panel);
+            }
+        }
+        if (!television || (panel != null && PreferenceConfiguration.getWidthFromResolutionString(panel) > 3840)) {
+            ResolutionSteps.addTo(activity, resPref, panel);
+        }
+
+        final int displayResW = maxSupportedResW;
+        final Context appContext = activity.getApplicationContext();
+        final StreamSettings.SettingsFragment.DecoderWidthProbe probe = StreamSettings.SettingsFragment.decoderWidthProbe;
+        Integer cachedDecoderResW = nav != null ? nav.cachedDecoderWidth(probe) : null;
+        if (cachedDecoderResW != null) {
+            removeUndecodableResolutions(fragment, Math.max(displayResW, cachedDecoderResW));
+        } else if (!refreshing || fragment.decoderProbe == null) {
+            fragment.decoderProbe = new Thread(() -> {
+                int decoderResW;
+                try {
+                    decoderResW = probe.probe(appContext);
+                } catch (RuntimeException e) {
+                    LimeLog.warning("Decoder resolution probe failed: " + e.getMessage());
+                    return;
+                }
+                if (nav != null) {
+                    nav.cacheDecoderWidth(probe, decoderResW);
+                }
+                activity.runOnUiThread(() -> {
+                    if (fragment.isAdded() && fragment.getActivity() == activity && !activity.isFinishing()) {
+                        removeUndecodableResolutions(fragment, Math.max(displayResW, decoderResW));
+                    }
+                });
+            }, "Decoder resolution probe");
+            fragment.decoderProbe.start();
+        }
+        if (resPref != null) {
+            resPref.ensureSelectedResolutionEntry();
+        }
+        sortResolutionEntries(fragment, !television, panel);
+
+        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
+        if (!prefs.getBoolean(PreferenceConfiguration.UNLOCK_FPS_STRING, PreferenceConfiguration.DEFAULT_UNLOCK_FPS)) {
+            if (maxSupportedFps < 118) {
+                removeValue(fragment, PreferenceConfiguration.FPS_PREF_STRING, "120", new Runnable() {
+                    @Override
+                    public void run() {
+                        SharedPreferences p = PreferenceManager.getDefaultSharedPreferences(fragment.getActivity());
+                        setValue(fragment, PreferenceConfiguration.FPS_PREF_STRING, "90");
+                        resetBitrateToDefault(p, null, null);
+                    }
+                });
+            }
+            if (maxSupportedFps < 88) {
+                removeValue(fragment, PreferenceConfiguration.FPS_PREF_STRING, "90", new Runnable() {
+                    @Override
+                    public void run() {
+                        SharedPreferences p = PreferenceManager.getDefaultSharedPreferences(fragment.getActivity());
+                        setValue(fragment, PreferenceConfiguration.FPS_PREF_STRING, "60");
+                        resetBitrateToDefault(p, null, null);
+                    }
+                });
+            }
+        }
+        addNativeFrameRateEntry(fragment, maxSupportedFps);
+        if (fpsPref != null) {
+            fpsPref.ensureSelectedFpsEntry();
+        }
+    }
+
     static void setValue(StreamSettingsFragment fragment, String preferenceKey, String value) {
         ListPreference pref = (ListPreference) fragment.findPreference(preferenceKey);
         pref.setValue(value);
@@ -264,7 +364,7 @@ final class StreamSettingsDisplayOptions {
 
     // A size taken from this screen: the panel itself, or the area beside its camera cutout.
     static void addNativeResolutionEntry(StreamSettingsFragment fragment, int nativeWidth, int nativeHeight,
-            boolean avoidsCutout, boolean portrait) {
+            boolean avoidsCutout, boolean portrait, String panel) {
         ListPreference pref = (ListPreference) fragment.findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING);
         String newValue = nativeWidth + "x" + nativeHeight;
 
@@ -277,7 +377,6 @@ final class StreamSettingsDisplayOptions {
         }
 
         String size = nativeWidth + "×" + nativeHeight;
-        String panel = PreferenceConfiguration.nativeResolution(fragment.getActivity());
         String landscape = Math.max(nativeWidth, nativeHeight) + "x" + Math.min(nativeWidth, nativeHeight);
         String newName;
         if (avoidsCutout) {
@@ -291,11 +390,12 @@ final class StreamSettingsDisplayOptions {
         appendPreferenceEntry(pref, newName, newValue);
     }
 
-    static void addNativeResolutionEntries(StreamSettingsFragment fragment, int nativeWidth, int nativeHeight, boolean avoidsCutout) {
+    static void addNativeResolutionEntries(StreamSettingsFragment fragment, int nativeWidth, int nativeHeight,
+            boolean avoidsCutout, String panel) {
         if (PreferenceConfiguration.isSquarishScreen(nativeWidth, nativeHeight)) {
-            addNativeResolutionEntry(fragment, nativeHeight, nativeWidth, avoidsCutout, true);
+            addNativeResolutionEntry(fragment, nativeHeight, nativeWidth, avoidsCutout, true, panel);
         }
-        addNativeResolutionEntry(fragment, nativeWidth, nativeHeight, avoidsCutout, false);
+        addNativeResolutionEntry(fragment, nativeWidth, nativeHeight, avoidsCutout, false, panel);
     }
 
     // Fixed sizes larger than the panel would only be scaled down again; they stay listed while chosen.
@@ -306,9 +406,8 @@ final class StreamSettingsDisplayOptions {
     }
 
     // Largest first, so this screen's own size leads the list.
-    static void sortResolutionEntries(StreamSettingsFragment fragment, boolean hideLargerThanPanel) {
+    static void sortResolutionEntries(StreamSettingsFragment fragment, boolean hideLargerThanPanel, String panel) {
         ListPreference pref = (ListPreference) fragment.findPreference(PreferenceConfiguration.RESOLUTION_PREF_STRING);
-        String panel = PreferenceConfiguration.nativeResolution(fragment.getActivity());
         List<String[]> entries = new ArrayList<>();
         List<CharSequence> presets = Arrays.asList(fragment.getResources().getStringArray(R.array.resolution_values));
         for (int i = 0; i < pref.getEntryValues().length; i++) {

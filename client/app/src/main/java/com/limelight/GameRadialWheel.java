@@ -66,6 +66,9 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
             public void onTouchSelectSector(int sectorIndex) {
                 if (state.isWheelOpen()) {
                     StartRadialWheelState.Sector sector = StartRadialWheelState.Sector.fromIndex(sectorIndex);
+                    if (sector != null && !isSectorAvailable(sector)) {
+                        return;
+                    }
                     dismiss(true);
                     if (sector != null) {
                         executeSector(sector);
@@ -167,7 +170,7 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
                 startDisconnectCountdown();
             } else {
                 hideView();
-                if (sector != null) {
+                if (sector != null && isSectorAvailable(sector)) {
                     executeSector(sector);
                 }
             }
@@ -244,6 +247,8 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
     }
 
     private void openWheelUi() {
+        // The hold timer runs on main. Clear touch slots and their resends before neutralizing the host.
+        if (game.modernController != null) game.modernController.releaseInput();
         if (game.controllerHandler != null) {
             // Release all held game inputs so zero interference reaches the host while wheel is open.
             game.controllerHandler.releaseInput();
@@ -252,13 +257,31 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
             if (view == null || !state.isWheelOpen()) {
                 return;
             }
-            boolean dvrActive = game.streamDvr != null && game.streamDvr.isActive();
+            boolean screenshotAvailable = isSectorAvailable(StartRadialWheelState.Sector.SCREENSHOT);
+            boolean dvrAvailable = isSectorAvailable(StartRadialWheelState.Sector.SAVE_CLIP);
+            boolean micAvailable = isSectorAvailable(StartRadialWheelState.Sector.MIC_MUTE);
             boolean micMuted = game.conn != null && game.conn.isMicrophoneMuted();
-            view.refreshDefaultLabels(dvrActive, micMuted);
+            view.refreshDefaultLabels(screenshotAvailable, dvrAvailable, micAvailable, micMuted);
             view.setSelectedSector(state.selectedSector());
             view.setVisibility(View.VISIBLE);
             view.bringToFront();
         });
+    }
+
+    private boolean isSectorAvailable(StartRadialWheelState.Sector sector) {
+        if (sector == null) return false;
+        switch (sector) {
+            case SCREENSHOT:
+                return game.app != null
+                        && game.app.getRole() != com.limelight.nvstream.http.NvApp.Role.INPUT_ONLY
+                        && StreamScreenshot.isSupported();
+            case SAVE_CLIP:
+                return game.streamDvr != null && game.streamDvr.isActive();
+            case MIC_MUTE:
+                return game.conn != null && game.conn.getMicrophoneStatus().canMute();
+            default:
+                return true;
+        }
     }
 
     private void startDisconnectCountdown() {
@@ -296,16 +319,18 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
                 case HUD_CYCLE:
                     game.overlays.cyclePerformanceOverlay();
                     break;
-                case WINDOWS_KEY:
-                    game.keyboardInput.sendMenuShortcut(KeyEvent.KEYCODE_META_LEFT);
+                case SCREENSHOT:
+                    if (isSectorAvailable(StartRadialWheelState.Sector.SCREENSHOT)) {
+                        game.menuActions.captureStreamScreenshot();
+                    }
                     break;
-                case GAME_BAR:
-                    game.keyboardInput.sendMenuShortcut(KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_G);
-                    break;
-                case MIC_OR_CLIP:
+                case SAVE_CLIP:
                     if (game.streamDvr != null && game.streamDvr.isActive()) {
                         game.streamDvr.choose(StreamMenu.Item.SAVE_CLIP);
-                    } else {
+                    }
+                    break;
+                case MIC_MUTE:
+                    if (game.conn != null && game.conn.getMicrophoneStatus().canMute()) {
                         game.menuActions.toggleMicrophoneMuteFromWheel();
                     }
                     break;
@@ -327,6 +352,7 @@ final class GameRadialWheel implements ControllerHandler.RadialWheelHost {
 
     private void hideView() {
         runOnMain(() -> {
+            if (game.modernController != null) game.modernController.refreshGyro();
             if (view != null) {
                 view.setVisibility(View.GONE);
             }

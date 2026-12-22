@@ -1,4 +1,4 @@
-// Streaming, performance, display, co-op, game settings and neural API types.
+// Streaming, performance, display, co-op and game settings API types.
 
 export interface PerfSample {
   fps: number;
@@ -23,10 +23,14 @@ export interface StageTimings {
   frames: number;
   window_seconds: number;
   capture: StageTiming;
+  delivery: StageTiming;
   hold: StageTiming;
   claim: StageTiming;
   convert: StageTiming;
-  encode: StageTiming;
+  encode_hw?: StageTiming;
+  collect?: StageTiming;
+  /** Older hosts combined hardware encode and collection in this field. */
+  encode?: StageTiming;
   queue: StageTiming;
   packetize: StageTiming;
   send_queue: StageTiming;
@@ -106,6 +110,17 @@ export interface StreamSession {
   video_format: 0 | 1 | 2 | 3;
   hdr: boolean;
   vrr: boolean;
+  /** Chroma format of the coded picture: native YUV 4:4:4, packed 4:4:4 (carried in a 4:2:0 picture) or 4:2:0. Absent from older hosts. */
+  chroma?: '420' | '444' | 'packed_444';
+  /** Bits per sample the stream is coded at. Absent from older hosts. */
+  bit_depth?: 8 | 10;
+  /** Milliseconds since the client last sent each kind of admitted input, or null if never seen during the stream. */
+  last_input_ms_ago?: {
+    keyboard: number | null;
+    mouse: number | null;
+    touch: number | null;
+    controller: number | null;
+  };
   encoder_bitrate_kbps: number;
   /** The host's network bitrate control: `limited` and `floor` mean the picture runs below `ceiling_kbps` because the network lost packets. */
   link_rate?: {
@@ -276,6 +291,17 @@ export interface GoldenStatus {
   comparison_available: boolean;
   current_mismatch_reason: string;
 }
+/** Physical monitor privacy curtain mode (`GET /api/privacy-curtain`, `POST /api/privacy-curtain/mode`). */
+export type PrivacyCurtainMode = 'off' | 'blank' | 'poster';
+/** Live physical monitor privacy curtain snapshot from the host. */
+export interface PrivacyCurtainStatus {
+  status: true;
+  mode: PrivacyCurtainMode;
+  active: boolean;
+  emergency_dismissed: boolean;
+  can_toggle: boolean;
+  monitors_covered: number;
+}
 export interface LimiterStatus {
   status: true;
   enabled: boolean;
@@ -352,20 +378,6 @@ export interface CoopGame {
   /** The co-op entry's name in the library: `<name> (Co-op)`. */
   entry: string;
 }
-/** What the Neural Rendering switch is doing for one app, or how it ended. */
-export interface NeuralJob {
-  /** `update` is the check a launch runs on a game that has it on. */
-  action: 'install' | 'remove' | 'update';
-  phase: 'download' | 'place' | 'remove' | 'done' | 'failed';
-  /** Bytes so far and in all: the download, then the copy into the game's folder. */
-  done: number;
-  total: number;
-  error?: string;
-  /** The game's program could not be found: the user picks it. */
-  choose_exe: boolean;
-  /** Files that changed since they were placed and stayed in the game's folder. */
-  kept: string[];
-}
 /** `GET /api/game-settings?uuid=`: the saved app's game settings files and registry keys, per paired device. */
 export interface GameSettingsStatus {
   /** As saved. */
@@ -378,33 +390,6 @@ export interface GameSettingsStatus {
   pending: { id: string; device: string; deviceName: string; running: boolean; error: string | null }[];
   /** Where the host keeps the copies and the PC's originals. */
   folder: string;
-}
-/** `GET /api/neural?uuid=`: the game page's Neural Rendering switch. */
-export interface NeuralStatus {
-  /** The one-time notice before the first download. */
-  accepted: boolean;
-  /** Whether this PC's GPU can run frame generation; `reason` says why not. */
-  available: boolean;
-  /** The GPU it runs on: the one Rubylight streams with, else another of the PC's. */
-  gpu: string | null;
-  /** When `gpu` is not the GPU Rubylight streams with: that it runs when the game renders there. */
-  gpu_note?: string | null;
-  reason: string | null;
-  found: boolean;
-  enabled: boolean;
-  /** The program frame generation sits beside, once it is in. */
-  exe: string | null;
-  release: string | null;
-  /** `full`: the host's own package; `addon`: added to an upscaler mod the user installed. */
-  mode: 'full' | 'addon' | null;
-  /**
-   * The game's own check before any switch, while it is off: `why` is `anti_cheat`, `no_frame_generation`, `game`
-   * (refused, `reason` says why) or `choose_program` (Rubylight can't tell which program is the game).
-   */
-  game?: { why: string; reason: string } | null;
-  /** Rubylight 3.0's neural upscaling, still in the game's folder until the user removes it. */
-  earlier_upscaling: { exe: string | null; release: string | null } | null;
-  job: NeuralJob | null;
 }
 /**
  * Where Nucleus Co-op stands: `installed` is an earlier Rubylight's own install, `configured` the folder the user
@@ -435,8 +420,8 @@ export interface CoopInstall {
 export interface CoopStatus {
   mode: {
     setting: string;
-    /** Nucleus Co-op is the only background mode. */
-    mode: 'nucleus';
+    /** An unrecognized manual setting has no active mode. */
+    mode: 'workstation' | 'nucleus' | null;
     label: string;
     reason: string;
   };

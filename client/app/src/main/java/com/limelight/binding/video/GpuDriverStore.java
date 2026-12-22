@@ -19,6 +19,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -26,15 +27,27 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
+/**
+ * Manages imported Adreno/Mali Vulkan GPU driver packages, ELF/manifest validation, active
+ * selection, and crash-fallback tracking.
+ */
 public final class GpuDriverStore {
     static final long MAX_ARCHIVE_BYTES = 128L * 1024 * 1024;
     static final long MAX_UNPACKED_BYTES = 256L * 1024 * 1024;
     private static final int MAX_FILES = 64;
     private static final int MAX_DRIVERS = 8;
+    private static final String[] EMPTY_NAMES = new String[0];
     private static final Map<String, Integer> active = new HashMap<>();
+    private static String cachedRootPath;
+    private static long cachedRootMtime = Long.MIN_VALUE;
+    private static String[] cachedDirNames;
+    private static List<Driver> cachedDrivers;
+    private static Map<String, Driver> cachedDriversById;
+    static final AtomicInteger diskReadsForTest = new AtomicInteger();
 
     public static final class Driver {
         public final String id, name, vendor, description, libraryName;
@@ -135,6 +148,7 @@ public final class GpuDriverStore {
     }
 
     private static Driver read(File directory) throws IOException {
+        diskReadsForTest.incrementAndGet();
         File metadata = new File(directory, "meta.json");
         if (metadata.length() > 16384) throw new IOException("Driver metadata is too large");
         try (InputStream input = new FileInputStream(metadata)) {
@@ -170,61 +184,135 @@ public final class GpuDriverStore {
         }
     }
 
-    public static synchronized List<Driver> list(Context context) {
+    private static synchronized void invalidateCache() {
+        cachedRootPath = null;
+        cachedRootMtime = Long.MIN_VALUE;
+        cachedDirNames = null;
+        cachedDrivers = null;
+        cachedDriversById = null;
+    }
+
+    private static boolean isUuidDirName(String name) {
+        if (name == null || name.length() != 36) return false;
+        for (int i = 0; i < 36; i++) {
+            char c = name.charAt(i);
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || c == '-')) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static String[] driverDirNames(File base) {
+        String[] names = base.list();
+        if (names == null || names.length == 0) {
+            return EMPTY_NAMES;
+        }
+        int count = 0;
+        for (String name : names) {
+            if (isUuidDirName(name)) {
+                count++;
+            }
+        }
+        if (count == 0) {
+            return EMPTY_NAMES;
+        }
+        String[] result = new String[count];
+        int index = 0;
+        for (String name : names) {
+            if (isUuidDirName(name)) {
+                result[index++] = name;
+            }
+        }
+        Arrays.sort(result);
+        return result;
+    }
+
+    private static synchronized void ensureCache(Context context) {
+        File base = root(context);
+        String rootPath = base.getAbsolutePath();
+        long mtime = base.isDirectory() ? base.lastModified() : -1L;
+        String[] dirNames = mtime >= 0 ? driverDirNames(base) : EMPTY_NAMES;
+        if (cachedDrivers != null
+                && rootPath.equals(cachedRootPath)
+                && mtime == cachedRootMtime
+                && Arrays.equals(dirNames, cachedDirNames)) {
+            return;
+        }
         List<Driver> drivers = new ArrayList<>();
-        File[] directories = root(context).listFiles();
+        Map<String, Driver> byId = new HashMap<>();
+        File[] directories = base.listFiles();
         if (directories != null) {
             for (File directory : directories) {
-                if (!directory.isDirectory() || !directory.getName().matches("[0-9a-f-]{36}")) continue;
+                if (!directory.isDirectory() || !isUuidDirName(directory.getName())) continue;
                 try {
-                    drivers.add(read(directory));
+                    Driver driver = read(directory);
+                    drivers.add(driver);
+                    byId.put(driver.id, driver);
                 } catch (IOException ignored) {
                     // Incomplete imports are never offered to the loader.
                 }
             }
         }
         drivers.sort(Comparator.comparing(driver -> driver.name));
-        return drivers;
+        cachedRootPath = rootPath;
+        cachedRootMtime = mtime;
+        cachedDirNames = dirNames;
+        cachedDrivers = drivers;
+        cachedDriversById = byId;
+    }
+
+    public static synchronized List<Driver> list(Context context) {
+        ensureCache(context);
+        return new ArrayList<>(cachedDrivers);
     }
 
     @SuppressLint("ApplySharedPref")
-    public static synchronized Driver selected(Context context) {
+    public static Driver selected(Context context) {
         VulkanRendererBridge.setAppContext(context);
-        SharedPreferences prefs = preferences(context);
-        String selected = prefs.getString("selected", "");
-        String interrupted = prefs.getString("active", "");
-        if (!interrupted.isEmpty() && !active.containsKey(interrupted)) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !wasCrashExit(context)) {
-                prefs.edit().remove("active").commit();
-            } else {
-                // A crash names no reason: the notice says only that the custom driver failed.
-                SharedPreferences.Editor edit = prefs.edit().remove("active").putBoolean("fallback", true)
-                        .remove("fallbackReason");
-                if (selected.equals(interrupted)) {
-                    edit.remove("selected");
-                    selected = "";
+        synchronized (GpuDriverStore.class) {
+            SharedPreferences prefs = preferences(context);
+            String selected = prefs.getString("selected", "");
+            String interrupted = prefs.getString("active", "");
+            if (!interrupted.isEmpty() && !active.containsKey(interrupted)) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !wasCrashExit(context)) {
+                    prefs.edit().remove("active").commit();
+                } else {
+                    // A crash names no reason: the notice says only that the custom driver failed.
+                    SharedPreferences.Editor edit = prefs.edit().remove("active").putBoolean("fallback", true)
+                            .remove("fallbackReason");
+                    if (selected.equals(interrupted)) {
+                        edit.remove("selected");
+                        selected = "";
+                    }
+                    edit.commit();
                 }
-                edit.commit();
             }
+            if (selected.isEmpty()) return null;
+            ensureCache(context);
+            Driver driver = cachedDriversById.get(selected);
+            if (driver != null) return driver;
+            prefs.edit().remove("selected").apply();
+            return null;
         }
-        if (selected.isEmpty()) return null;
-        for (Driver driver : list(context)) if (driver.id.equals(selected)) return driver;
-        prefs.edit().remove("selected").apply();
-        return null;
     }
 
     @SuppressLint("ApplySharedPref")
-    public static synchronized void select(Context context, Driver driver) {
+    public static void select(Context context, Driver driver) {
         VulkanRendererBridge.setAppContext(context);
-        SharedPreferences.Editor edit = preferences(context).edit()
-                .putString("selected", driver == null ? "" : driver.id)
-                .putBoolean("fallback", false)
-                .remove("fallbackReason");
-        if (driver != null) {
-            edit.remove(videoImportFailedKey(driver.id));
+        synchronized (GpuDriverStore.class) {
+            SharedPreferences.Editor edit = preferences(context).edit()
+                    .putString("selected", driver == null ? "" : driver.id)
+                    .putBoolean("fallback", false)
+                    .remove("fallbackReason");
+            if (driver != null) {
+                edit.remove(videoImportFailedKey(driver.id));
+            }
+            edit.commit();
+            invalidateCache();
+            PyroWaveDecoderRenderer.clearCustomDriverReadinessCache();
+            VulkanRendererBridge.onCustomDriverChanged();
         }
-        edit.commit();
-        VulkanRendererBridge.onCustomDriverChanged();
     }
 
     private static String videoImportFailedKey(String driverId) {
@@ -396,6 +484,7 @@ public final class GpuDriverStore {
         } finally {
             deleteInside(base, staging);
             if (!archive.delete() && archive.exists()) archive.deleteOnExit();
+            invalidateCache();
         }
     }
 
@@ -415,7 +504,11 @@ public final class GpuDriverStore {
         if (active.containsKey(driver.id)) throw new IOException("Stop the stream before removing its driver");
         if (driver.id.equals(preferences(context).getString("selected", ""))) select(context, null);
         PyroWaveDecoderRenderer.clearCustomDriverReadinessCache();
-        deleteInside(root(context), driver.directory);
+        try {
+            deleteInside(root(context), driver.directory);
+        } finally {
+            invalidateCache();
+        }
     }
 
     private static void deleteInside(File base, File file) throws IOException {

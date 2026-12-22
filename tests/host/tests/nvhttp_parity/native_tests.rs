@@ -41,8 +41,12 @@ mod continue_here;
 mod coop;
 #[path = "native_tests/couch_menu.rs"]
 mod couch_menu;
+#[path = "native_tests/displays.rs"]
+mod displays;
 #[path = "native_tests/doctor.rs"]
 mod doctor;
+#[path = "native_tests/dvr.rs"]
+mod dvr;
 #[path = "native_tests/files.rs"]
 mod files;
 #[path = "native_tests/folders.rs"]
@@ -55,8 +59,6 @@ mod hub;
 mod invites;
 #[path = "native_tests/launcher.rs"]
 mod launcher;
-#[path = "native_tests/neural.rs"]
-mod neural;
 #[path = "native_tests/pairing.rs"]
 mod pairing;
 #[path = "native_tests/party_audio.rs"]
@@ -75,6 +77,12 @@ mod usb;
 mod wake;
 #[path = "native_tests/wake_relay.rs"]
 mod wake_relay;
+#[path = "native_tests/workstation.rs"]
+mod workstation;
+#[path = "native_tests/workstation_agent.rs"]
+mod workstation_agent;
+#[path = "native_tests/workstation_workspaces.rs"]
+mod workstation_workspaces;
 
 use reply::{HOST_VERSION, Reply, paired_device as device};
 
@@ -127,9 +135,64 @@ async fn api(f: &Fixture, connection: &Connection, method: &str, path: &str) -> 
     .await
 }
 
+const TEST_CLIENT_CERT_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/test-client.pem");
+const TEST_CLIENT_KEY_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/test-client.key");
+const TEST_OTHER_CERT_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/test-other.pem");
+const TEST_OTHER_KEY_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/test-other.key");
+const TEST_EXTRA_CERT_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/moonlight-tv-client.pem");
+const TEST_EXTRA_KEY_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/moonlight-tv-client.key");
+
+pub(super) fn test_client_identity() -> Identity {
+    Identity::from_pem(TEST_CLIENT_CERT_PEM.into(), TEST_CLIENT_KEY_PEM.into()).unwrap()
+}
+pub(super) fn test_other_identity() -> Identity {
+    Identity::from_pem(TEST_OTHER_CERT_PEM.into(), TEST_OTHER_KEY_PEM.into()).unwrap()
+}
+pub(super) fn test_extra_identity() -> Identity {
+    Identity::from_pem(TEST_EXTRA_CERT_PEM.into(), TEST_EXTRA_KEY_PEM.into()).unwrap()
+}
+/// Returns a static test identity whose certificate is not already paired or pending on `host`,
+/// falling back to `Identity::generate()` once the static fixtures are all in use.
+/// Checks `test-other` and `moonlight-tv-client` before `test-client` so `other_device` stays
+/// distinct from `asking("TV")` even when called before `TV` enters `pins`.
+pub(super) fn unused_test_identity(host: &Shared) -> Identity {
+    let paired_certs: Vec<String> = host
+        .paired
+        .read()
+        .unwrap()
+        .clients
+        .iter()
+        .map(|c| c.cert.clone())
+        .collect();
+    let pending_certs: Vec<String> = host
+        .pins
+        .lock()
+        .unwrap()
+        .values()
+        .map(|p| p.certificate.clone())
+        .collect();
+    for make in [
+        test_other_identity,
+        test_extra_identity,
+        test_client_identity,
+    ] {
+        let id = make();
+        if !paired_certs.contains(&id.certificate) && !pending_certs.contains(&id.certificate) {
+            return id;
+        }
+    }
+    Identity::generate().unwrap()
+}
+
 /// Another paired device, with its own certificate.
 fn other_device(f: &Fixture, perm: u32, host_control: bool) -> Connection {
-    let identity = Identity::generate().unwrap();
+    let identity = unused_test_identity(&f.host);
     let mut client = Client {
         name: "Other device".into(),
         cert: identity.certificate.clone(),
@@ -232,8 +295,8 @@ impl Setup {
     }
 }
 
-const SERVERINFO_UNPAIRED: &str = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><NetworkPathVersion>0</NetworkPathVersion><HardwareMetricsVersion>0</HardwareMetricsVersion><hostname>Snapshot</hostname><HostPlatform>windows</HostPlatform><appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion><uniqueid>{UNIQUE}</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>0</PairStatus><currentgame>0</currentgame><currentgameuuid></currentgameuuid><state>SUNSHINE_SERVER_FREE</state><LocalIP>127.0.0.1</LocalIP><mac>01:02:03:04:05:06</mac><MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC><ServerCodecModeSupport>769</ServerCodecModeSupport><RustHostVersion>{VERSION}</RustHostVersion><RustHostEncoderBitrateKbps>0</RustHostEncoderBitrateKbps><RustHostInitialEncoderBitrateKbps>0</RustHostInitialEncoderBitrateKbps><RustHostLastFailure></RustHostLastFailure><RustHostSessionCount></RustHostSessionCount><RustHostPendingSessionCount></RustHostPendingSessionCount><RustHostApplicationActive></RustHostApplicationActive><RustHostProfile></RustHostProfile><PyroWaveHostLinkMbps>1000</PyroWaveHostLinkMbps><PyroWaveBandwidthProbeBytes>0</PyroWaveBandwidthProbeBytes><PyroWaveUdpProbeVersion>0</PyroWaveUdpProbeVersion><PyroWaveUdpHandshakeVersion>0</PyroWaveUdpHandshakeVersion><PyroWaveUdpProbeBurstVersion>0</PyroWaveUdpProbeBurstVersion><PyroWaveWireBudgetVersion>0</PyroWaveWireBudgetVersion><PyroWaveCriticalFecPercentage></PyroWaveCriticalFecPercentage><PyroWaveMinParityShards></PyroWaveMinParityShards><Permission>0</Permission><FrameLimiterSupported>1</FrameLimiterSupported><FrameLimiterEnabled>1</FrameLimiterEnabled><VirtualDisplayFrameLimiterEnabled>1</VirtualDisplayFrameLimiterEnabled><FrameLimiterFpsLimitMilliHz>0</FrameLimiterFpsLimitMilliHz><VirtualDisplayCapable>true</VirtualDisplayCapable><VirtualDisplayDriverReady>false</VirtualDisplayDriverReady><ControllerPreparation>1</ControllerPreparation><VirtualDisplayHDRCapable>true</VirtualDisplayHDRCapable><Packed444Modes>0</Packed444Modes><HdrFormats>79</HdrFormats><MaxVideoPacket>8192</MaxVideoPacket><FecControlVersion>1</FecControlVersion><BandwidthProbeVersion>1</BandwidthProbeVersion><AudioCodecs>3</AudioCodecs><AudioLayouts>15</AudioLayouts><TextInputVersion>2</TextInputVersion><KeyboardLayoutVersion>1</KeyboardLayoutVersion><PenBarrelRollVersion>1</PenBarrelRollVersion><PipelineRatesVersion>1</PipelineRatesVersion><DisplayScaleVersion>1</DisplayScaleVersion><SecondScreenVersion>1</SecondScreenVersion><FrameWarpProtocol>2</FrameWarpProtocol><ControllerIdentityVersion>1</ControllerIdentityVersion><StreamDvrVersion>1</StreamDvrVersion><HdrDynamicControl>1</HdrDynamicControl><PartyAudioVersion>1</PartyAudioVersion><FecGf16Version>1</FecGf16Version><AudioHiResPcmVersion>1</AudioHiResPcmVersion><PairingPakeVersion>1</PairingPakeVersion><SessionCiphers>7</SessionCiphers><LtrAckVersion>1</LtrAckVersion><HdrCalibrationVersion>1</HdrCalibrationVersion><GamepadOverrideVersion>1</GamepadOverrideVersion></root>"#;
-const SERVERINFO_PAIRED: &str = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><NetworkPathVersion>1</NetworkPathVersion><HardwareMetricsVersion>1</HardwareMetricsVersion><hostname>Snapshot</hostname><HostPlatform>windows</HostPlatform><appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion><uniqueid>{UNIQUE}</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><currentgame>0</currentgame><currentgameuuid></currentgameuuid><state>SUNSHINE_SERVER_FREE</state><LocalIP>127.0.0.1</LocalIP><mac>01:02:03:04:05:06</mac><MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC><ServerCodecModeSupport>769</ServerCodecModeSupport><RustHostVersion>{VERSION}</RustHostVersion><RustHostEncoderBitrateKbps>0</RustHostEncoderBitrateKbps><RustHostInitialEncoderBitrateKbps>0</RustHostInitialEncoderBitrateKbps><RustHostLastFailure></RustHostLastFailure><RustHostSessionCount></RustHostSessionCount><RustHostPendingSessionCount></RustHostPendingSessionCount><RustHostApplicationActive></RustHostApplicationActive><RustHostProfile></RustHostProfile><PyroWaveHostLinkMbps>1000</PyroWaveHostLinkMbps><PyroWaveBandwidthProbeBytes>33554432</PyroWaveBandwidthProbeBytes><PyroWaveUdpProbeVersion>1</PyroWaveUdpProbeVersion><PyroWaveUdpHandshakeVersion>1</PyroWaveUdpHandshakeVersion><PyroWaveUdpProbeBurstVersion>1</PyroWaveUdpProbeBurstVersion><PyroWaveWireBudgetVersion>1</PyroWaveWireBudgetVersion><PyroWaveCriticalFecPercentage>20</PyroWaveCriticalFecPercentage><PyroWaveMinParityShards>2</PyroWaveMinParityShards><Permission>119480064</Permission><FrameLimiterSupported>1</FrameLimiterSupported><FrameLimiterEnabled>1</FrameLimiterEnabled><VirtualDisplayFrameLimiterEnabled>1</VirtualDisplayFrameLimiterEnabled><FrameLimiterFpsLimitMilliHz>0</FrameLimiterFpsLimitMilliHz><VirtualDisplayCapable>true</VirtualDisplayCapable><VirtualDisplayDriverReady>false</VirtualDisplayDriverReady><ControllerPreparation>1</ControllerPreparation><VirtualDisplayHDRCapable>true</VirtualDisplayHDRCapable><PowerActionVersion>1</PowerActionVersion><SleepSupported>0</SleepSupported><SleepAllowed>0</SleepAllowed><RustHostInternetPlayVersion>0</RustHostInternetPlayVersion><Packed444Modes>0</Packed444Modes><HdrFormats>79</HdrFormats><MaxVideoPacket>8192</MaxVideoPacket><FecControlVersion>1</FecControlVersion><BandwidthProbeVersion>1</BandwidthProbeVersion><AudioCodecs>3</AudioCodecs><AudioLayouts>15</AudioLayouts><TextInputVersion>2</TextInputVersion><KeyboardLayoutVersion>1</KeyboardLayoutVersion><PenBarrelRollVersion>1</PenBarrelRollVersion><PipelineRatesVersion>1</PipelineRatesVersion><DisplayScaleVersion>1</DisplayScaleVersion><SecondScreenVersion>1</SecondScreenVersion><FrameWarpProtocol>2</FrameWarpProtocol><ControllerIdentityVersion>1</ControllerIdentityVersion><StreamDvrVersion>1</StreamDvrVersion><HdrDynamicControl>1</HdrDynamicControl><PartyAudioVersion>1</PartyAudioVersion><FecGf16Version>1</FecGf16Version><AudioHiResPcmVersion>1</AudioHiResPcmVersion><PairingPakeVersion>1</PairingPakeVersion><SessionCiphers>7</SessionCiphers><LtrAckVersion>1</LtrAckVersion><HdrCalibrationVersion>1</HdrCalibrationVersion><GamepadOverrideVersion>1</GamepadOverrideVersion></root>"#;
+const SERVERINFO_UNPAIRED: &str = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><NetworkPathVersion>0</NetworkPathVersion><HardwareMetricsVersion>0</HardwareMetricsVersion><hostname>Snapshot</hostname><HostPlatform>windows</HostPlatform><appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion><uniqueid>{UNIQUE}</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>0</PairStatus><currentgame>0</currentgame><currentgameuuid></currentgameuuid><state>SUNSHINE_SERVER_FREE</state><LocalIP>127.0.0.1</LocalIP><mac>01:02:03:04:05:06</mac><MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC><ServerCodecModeSupport>769</ServerCodecModeSupport><RustHostVersion>{VERSION}</RustHostVersion><RustHostEncoderBitrateKbps>0</RustHostEncoderBitrateKbps><RustHostInitialEncoderBitrateKbps>0</RustHostInitialEncoderBitrateKbps><RustHostLastFailure></RustHostLastFailure><RustHostSessionCount></RustHostSessionCount><RustHostPendingSessionCount></RustHostPendingSessionCount><RustHostApplicationActive></RustHostApplicationActive><RustHostProfile></RustHostProfile><PyroWaveHostLinkMbps>1000</PyroWaveHostLinkMbps><PyroWaveBandwidthProbeBytes>0</PyroWaveBandwidthProbeBytes><PyroWaveUdpProbeVersion>0</PyroWaveUdpProbeVersion><PyroWaveUdpHandshakeVersion>0</PyroWaveUdpHandshakeVersion><PyroWaveUdpProbeBurstVersion>0</PyroWaveUdpProbeBurstVersion><PyroWaveWireBudgetVersion>0</PyroWaveWireBudgetVersion><PyroWaveCriticalFecPercentage></PyroWaveCriticalFecPercentage><PyroWaveMinParityShards></PyroWaveMinParityShards><Permission>0</Permission><FrameLimiterSupported>1</FrameLimiterSupported><FrameLimiterEnabled>1</FrameLimiterEnabled><VirtualDisplayFrameLimiterEnabled>1</VirtualDisplayFrameLimiterEnabled><FrameLimiterFpsLimitMilliHz>0</FrameLimiterFpsLimitMilliHz><VirtualDisplayCapable>true</VirtualDisplayCapable><VirtualDisplayDriverReady>false</VirtualDisplayDriverReady><ControllerPreparation>1</ControllerPreparation><VirtualDisplayHDRCapable>true</VirtualDisplayHDRCapable><PairingGuide>1</PairingGuide><Packed444Modes>0</Packed444Modes><HdrFormats>79</HdrFormats><MaxVideoPacket>8192</MaxVideoPacket><FecControlVersion>1</FecControlVersion><BandwidthProbeVersion>1</BandwidthProbeVersion><AudioCodecs>3</AudioCodecs><AudioLayouts>15</AudioLayouts><TextInputVersion>3</TextInputVersion><KeyboardLayoutVersion>1</KeyboardLayoutVersion><PenBarrelRollVersion>1</PenBarrelRollVersion><PipelineRatesVersion>1</PipelineRatesVersion><DisplayScaleVersion>1</DisplayScaleVersion><SecondScreenVersion>1</SecondScreenVersion><FrameWarpProtocol>2</FrameWarpProtocol><ControllerIdentityVersion>1</ControllerIdentityVersion><StreamDvrVersion>1</StreamDvrVersion><HdrDynamicControl>1</HdrDynamicControl><PartyAudioVersion>1</PartyAudioVersion><FecGf16Version>1</FecGf16Version><AudioHiResPcmVersion>1</AudioHiResPcmVersion><PairingPakeVersion>1</PairingPakeVersion><SessionCiphers>7</SessionCiphers><LtrAckVersion>1</LtrAckVersion><HdrCalibrationVersion>1</HdrCalibrationVersion><GamepadOverrideVersion>1</GamepadOverrideVersion><WifiKeepAwakeVersion>1</WifiKeepAwakeVersion></root>"#;
+const SERVERINFO_PAIRED: &str = r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><NetworkPathVersion>1</NetworkPathVersion><HardwareMetricsVersion>1</HardwareMetricsVersion><hostname>Snapshot</hostname><HostPlatform>windows</HostPlatform><appversion>7.1.431.-1</appversion><GfeVersion>3.23.0.74</GfeVersion><uniqueid>{UNIQUE}</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><currentgame>0</currentgame><currentgameuuid></currentgameuuid><state>SUNSHINE_SERVER_FREE</state><LocalIP>127.0.0.1</LocalIP><mac>01:02:03:04:05:06</mac><MaxLumaPixelsHEVC>1869449984</MaxLumaPixelsHEVC><ServerCodecModeSupport>769</ServerCodecModeSupport><RustHostVersion>{VERSION}</RustHostVersion><RustHostEncoderBitrateKbps>0</RustHostEncoderBitrateKbps><RustHostInitialEncoderBitrateKbps>0</RustHostInitialEncoderBitrateKbps><RustHostLastFailure></RustHostLastFailure><RustHostSessionCount></RustHostSessionCount><RustHostPendingSessionCount></RustHostPendingSessionCount><RustHostApplicationActive></RustHostApplicationActive><RustHostProfile></RustHostProfile><PyroWaveHostLinkMbps>1000</PyroWaveHostLinkMbps><PyroWaveBandwidthProbeBytes>33554432</PyroWaveBandwidthProbeBytes><PyroWaveUdpProbeVersion>1</PyroWaveUdpProbeVersion><PyroWaveUdpHandshakeVersion>1</PyroWaveUdpHandshakeVersion><PyroWaveUdpProbeBurstVersion>1</PyroWaveUdpProbeBurstVersion><PyroWaveWireBudgetVersion>1</PyroWaveWireBudgetVersion><PyroWaveCriticalFecPercentage>20</PyroWaveCriticalFecPercentage><PyroWaveMinParityShards>2</PyroWaveMinParityShards><Permission>119480064</Permission><FrameLimiterSupported>1</FrameLimiterSupported><FrameLimiterEnabled>1</FrameLimiterEnabled><VirtualDisplayFrameLimiterEnabled>1</VirtualDisplayFrameLimiterEnabled><FrameLimiterFpsLimitMilliHz>0</FrameLimiterFpsLimitMilliHz><VirtualDisplayCapable>true</VirtualDisplayCapable><VirtualDisplayDriverReady>false</VirtualDisplayDriverReady><ControllerPreparation>1</ControllerPreparation><VirtualDisplayHDRCapable>true</VirtualDisplayHDRCapable><PairingGuide>1</PairingGuide><PowerActionVersion>1</PowerActionVersion><SleepSupported>0</SleepSupported><SleepAllowed>0</SleepAllowed><RustHostInternetPlayVersion>0</RustHostInternetPlayVersion><Packed444Modes>0</Packed444Modes><HdrFormats>79</HdrFormats><MaxVideoPacket>8192</MaxVideoPacket><FecControlVersion>1</FecControlVersion><BandwidthProbeVersion>1</BandwidthProbeVersion><AudioCodecs>3</AudioCodecs><AudioLayouts>15</AudioLayouts><TextInputVersion>3</TextInputVersion><KeyboardLayoutVersion>1</KeyboardLayoutVersion><PenBarrelRollVersion>1</PenBarrelRollVersion><PipelineRatesVersion>1</PipelineRatesVersion><DisplayScaleVersion>1</DisplayScaleVersion><SecondScreenVersion>1</SecondScreenVersion><FrameWarpProtocol>2</FrameWarpProtocol><ControllerIdentityVersion>1</ControllerIdentityVersion><StreamDvrVersion>1</StreamDvrVersion><HdrDynamicControl>1</HdrDynamicControl><PartyAudioVersion>1</PartyAudioVersion><FecGf16Version>1</FecGf16Version><AudioHiResPcmVersion>1</AudioHiResPcmVersion><PairingPakeVersion>1</PairingPakeVersion><SessionCiphers>7</SessionCiphers><LtrAckVersion>1</LtrAckVersion><HdrCalibrationVersion>1</HdrCalibrationVersion><GamepadOverrideVersion>1</GamepadOverrideVersion><WifiKeepAwakeVersion>1</WifiKeepAwakeVersion></root>"#;
 const APPLIST: &str = r#"<?xml version="1.0"?><root status_code="200"><App><AppTitle>Desktop</AppTitle><UUID>11111111-1111-4111-8111-111111111111</UUID><IDX>0</IDX><ID>958645192</ID><ArtVersion>958645192</ArtVersion><IsHdrSupported>1</IsHdrSupported></App><App><AppTitle>Dota 2</AppTitle><UUID>22222222-2222-4222-8222-222222222222</UUID><IDX>1</IDX><ID>831329605</ID><ArtVersion>831329605</ArtVersion><IsHdrSupported>1</IsHdrSupported></App><App><AppTitle>Remote Monitor</AppTitle><UUID>9a1c5a25-58fe-40e0-b9aa-7d3f00000005</UUID><IDX>0</IDX><ID>2147483505</ID><ArtVersion>remote-session-v6</ArtVersion><IsHdrSupported>1</IsHdrSupported></App></root>"#;
 const CANCEL: &str =
     r#"<?xml version="1.0" encoding="utf-8"?><root status_code="200"><cancel>1</cancel></root>"#;

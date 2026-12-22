@@ -165,6 +165,8 @@ public class StageView extends View {
     /** The light's strength on this look, against the token's. */
     private float strength() {
         if (look == AppTheme.Look.HIGH_CONTRAST) return 0f;
+        int light = color(getContext(), look == AppTheme.Look.DAY ? R.color.nj_day_sky_glow : R.color.nj_sky_glow);
+        if ((light >>> 24) == 0) return 0f;
         return look == AppTheme.Look.OLED || (television && look != AppTheme.Look.DAY) ? LIGHT_DIM : 1f;
     }
 
@@ -191,7 +193,7 @@ public class StageView extends View {
                 }
                 // A TV's canvas is darker than a phone's: the top comes down with it, and the foot is the canvas itself.
                 int canvas = color(context, R.color.nj_color_canvas_tv);
-                return new int[] {mix(canvas, color(context, R.color.nj_sky_top), LIGHT_DIM), canvas, canvas};
+                return new int[] {mix(canvas, color(context, R.color.nj_sky_top), strength()), canvas, canvas};
         }
     }
 

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onMount, tick, type Component } from 'svelte';
   import Icon from './components/Icon.svelte';
   import Button from './components/Button.svelte';
   import AuthLayout from './components/AuthLayout.svelte';
@@ -20,31 +20,39 @@
   import { checkSession, heartbeat, session, signedOut } from './lib/session.svelte';
   import { liveBadge } from './lib/shell';
   import { applyTheme, storedTheme, type Theme } from './lib/theme';
-  import Overview from './pages/Overview.svelte';
-  import Library from './pages/Library.svelte';
-  import LibraryImport from './pages/LibraryImport.svelte';
-  import Stream from './pages/Stream.svelte';
-  import Devices from './pages/Devices.svelte';
-  import Settings from './pages/Settings.svelte';
-  import SettingsHome from './pages/SettingsHome.svelte';
-  import Logs from './pages/Logs.svelte';
-  import Sessions from './pages/Sessions.svelte';
-  import Clips from './pages/Clips.svelte';
-  import Help from './pages/Help.svelte';
-  import Troubleshoot from './pages/Troubleshoot.svelte';
-  import Tokens from './pages/Tokens.svelte';
-  import Webhooks from './pages/Webhooks.svelte';
-  import Login from './pages/Login.svelte';
-  import Setup from './pages/Setup.svelte';
-  import NotFound from './pages/NotFound.svelte';
+  // Pages load as their own chunks, on the navigation that needs them: the shell (and the
+  // first paint of Home) no longer carries every page's code. The loaders below key by page
+  // name; `pageName` picks the key for the current address, exactly as the old static map did.
+  type PageModule = { default: Component<any> };
+  const loaders: Record<string, () => Promise<PageModule>> = {
+    Overview: () => import('./pages/Overview.svelte'),
+    Library: () => import('./pages/Library.svelte'),
+    LibraryImport: () => import('./pages/LibraryImport.svelte'),
+    Stream: () => import('./pages/Stream.svelte'),
+    Devices: () => import('./pages/Devices.svelte'),
+    Workstations: () => import('./pages/Workstations.svelte'),
+    Settings: () => import('./pages/Settings.svelte'),
+    SettingsHome: () => import('./pages/SettingsHome.svelte'),
+    Logs: () => import('./pages/Logs.svelte'),
+    Sessions: () => import('./pages/Sessions.svelte'),
+    Clips: () => import('./pages/Clips.svelte'),
+    Help: () => import('./pages/Help.svelte'),
+    Troubleshoot: () => import('./pages/Troubleshoot.svelte'),
+    Tokens: () => import('./pages/Tokens.svelte'),
+    Webhooks: () => import('./pages/Webhooks.svelte'),
+    Login: () => import('./pages/Login.svelte'),
+    Setup: () => import('./pages/Setup.svelte'),
+    NotFound: () => import('./pages/NotFound.svelte'),
+  };
 
   // The sidebar: the everyday pages, Help last; everything else in Advanced, folded (lib/navigation.ts).
   let theme = $state<Theme>(storedTheme());
   let menuOpen = $state(false);
   let signingOut = $state(false);
   let menuButton = $state<HTMLButtonElement>();
+  let rail = $state<HTMLElement>();
   let content = $state<HTMLElement>();
-  let lastPath = route.path;
+  let lastPath = route.path + route.search;
   /** The quick switcher (Ctrl+K or ⌘K). */
   let switcherOpen = $state(false);
   /** Bumped to draw the page again after the switcher synced the games the Games page lists. */
@@ -59,24 +67,55 @@
   const inAdvanced = $derived(advanced.some(current));
   let advancedOpen = $state(false);
 
-  const Page = $derived.by(() => {
-    if (session.state === 'needs-setup' || route.path === '/setup') return Setup;
-    if (session.state === 'signed-out' || route.path === '/login') return Login;
-    if (route.path === '/') return Overview;
-    if (route.path === '/library/import') return LibraryImport;
-    if (match('/library') || match('/library/:uuid')) return Library;
-    if (route.path === '/stream') return Stream;
-    if (route.path === '/devices') return Devices;
-    if (route.path === '/settings') return SettingsHome;
-    if (match('/settings/:section')) return Settings;
-    if (route.path === '/logs') return Logs;
-    if (route.path === '/help') return Help;
-    if (route.path === '/troubleshoot') return Troubleshoot;
-    if (route.path === '/sessions') return Sessions;
-    if (route.path === '/clips') return Clips;
-    if (route.path === '/tokens') return Tokens;
-    if (route.path === '/webhooks') return Webhooks;
-    return NotFound;
+  const pageName = $derived.by(() => {
+    if (session.state === 'checking' || session.state === 'unavailable') return null;
+    if (session.state === 'needs-setup' || route.path === '/setup') return 'Setup';
+    if (session.state === 'signed-out' || route.path === '/login') return 'Login';
+    if (route.path === '/') return 'Overview';
+    if (route.path === '/library/import') return 'LibraryImport';
+    if (match('/library') || match('/library/:uuid')) return 'Library';
+    if (route.path === '/stream') return 'Stream';
+    if (route.path === '/devices') return 'Devices';
+    if (route.path === '/workstations') return 'Workstations';
+    if (route.path === '/settings') return 'SettingsHome';
+    if (match('/settings/:section')) return 'Settings';
+    if (route.path === '/logs') return 'Logs';
+    if (route.path === '/help') return 'Help';
+    if (route.path === '/troubleshoot') return 'Troubleshoot';
+    if (route.path === '/sessions') return 'Sessions';
+    if (route.path === '/clips') return 'Clips';
+    if (route.path === '/tokens') return 'Tokens';
+    if (route.path === '/webhooks') return 'Webhooks';
+    return 'NotFound';
+  });
+  let LoadedPage = $state<Component<any> | null>(null);
+  // Switching between the console and an account form remounts the page snippet
+  // before the chunk loader effect runs. Never mount the previous page there:
+  // its initial requests can outlive sign-out or redirect first run to login.
+  let loadedFor = $state<string | null>(null);
+  const activePage = $derived(loadedFor === pageName ? LoadedPage : null);
+  /** Why the page chunk could not load (a host self-update can 404 the hashed chunk this shell references). */
+  let loadError = $state('');
+  $effect(() => {
+    const name = pageName;
+    const load = name && loaders[name];
+    let stale = false;
+    loadedFor = name;
+    LoadedPage = null;
+    loadError = '';
+    if (!load) return;
+    void load()
+      .then((module) => {
+        if (!stale) LoadedPage = module.default;
+      })
+      .catch((error: unknown) => {
+        if (stale) return;
+        LoadedPage = null;
+        loadError = error instanceof Error ? error.message : String(error);
+      });
+    return () => {
+      stale = true;
+    };
   });
   const bare = $derived(route.path === '/login' || route.path === '/setup' || session.state !== 'signed-in');
 
@@ -104,6 +143,22 @@
     menuButton?.focus();
   }
 
+  // The router does nothing for the exact current address. That link must
+  // still leave the compact menu and return the user to the page.
+  function returnToPage(event: MouseEvent) {
+    if (!menuOpen || event.button || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey) return;
+    if ((event.currentTarget as HTMLAnchorElement).href !== location.href) return;
+    menuOpen = false;
+    void tick().then(() => content?.focus({ preventScroll: true }));
+  }
+
+  // Keep the page in view when the user tabs or clicks out of the phone's
+  // navigation. A confirmation may still need to return focus to Sign out.
+  function outsideMenu(event: Event) {
+    if (!menuOpen || !(event.target instanceof Element) || rail?.contains(event.target)) return;
+    if (!event.target.closest('dialog') && !document.querySelector('dialog[open]')) menuOpen = false;
+  }
+
   /** Ctrl+K, or ⌘K on a Mac, opens the quick switcher anywhere in the console and closes it again. */
   function shortcut(event: KeyboardEvent) {
     if (event.defaultPrevented || event.altKey || event.shiftKey || !(event.ctrlKey || event.metaKey)) return;
@@ -127,12 +182,15 @@
     return poll(heartbeat, 3000);
   });
   onMount(() => {
-    const resized = () => (compact = narrow?.matches ?? false);
+    const resized = () => {
+      compact = narrow?.matches ?? false;
+      menuOpen = false;
+    };
     narrow?.addEventListener('change', resized);
     return () => narrow?.removeEventListener('change', resized);
   });
   $effect(() => {
-    const path = route.path;
+    const path = route.path + route.search;
     if (path === lastPath) return;
     lastPath = path;
     menuOpen = false;
@@ -147,7 +205,7 @@
   // Initial auth mounts the target page after the browser's first-load hash lookup ran;
   // scroll to #hash once the signed-in page is in the DOM.
   $effect(() => {
-    if (session.state !== 'signed-in' || bare) return;
+    if (session.state !== 'signed-in' || bare || !activePage) return;
     void route.path;
     const raw = typeof location === 'undefined' ? '' : location.hash.slice(1);
     if (!raw) return;
@@ -164,11 +222,27 @@
 </script>
 
 <svelte:window
+  onfocusin={outsideMenu}
+  onpointerdown={outsideMenu}
   onkeydown={(event) => {
     closeMenu(event);
     if (!bare && session.state === 'signed-in' && !session.reconnecting) shortcut(event);
   }}
 />
+
+{#snippet page()}
+  {#if activePage}
+    {@const Page = activePage}
+    <Page />
+  {:else if loadedFor === pageName && loadError}
+    <div class="load-failure">
+      <p class="notice danger" role="alert">This page could not be loaded: {loadError}. Rubylight may have updated — reload to get the new version.</p>
+      <Button variant="primary" onclick={() => location.reload()}>Reload</Button>
+    </div>
+  {:else}
+    <p class="loading-page" role="status">Loading page…</p>
+  {/if}
+{/snippet}
 
 {#snippet cannotConnect()}
   <AuthLayout>
@@ -196,32 +270,32 @@
 {/snippet}
 
 {#if session.state === 'checking'}
-  <div class="loading" aria-busy="true"></div>
+  <div class="loading" aria-busy="true"><p role="status">Loading Rubylight…</p></div>
 {:else if session.state === 'unavailable'}
   {@render cannotConnect()}
 {:else if bare}
-  <Page />
+  {@render page()}
 {:else}
   <!-- The host stopped answering: the notice covers the page, which keeps its unsaved edits until the host is back. -->
   {#if session.reconnecting}<div class="reconnecting">{@render cannotConnect()}</div>{/if}
   <div class="shell" inert={session.reconnecting} aria-hidden={session.reconnecting || undefined}>
     <a class="skip-link" href="#main-content" onclick={(event) => { event.preventDefault(); content?.focus(); }}>Skip to content</a>
-    <aside class:open={menuOpen}>
+    <aside class:open={menuOpen} bind:this={rail}>
       <div class="side">
         <div class="brand-row">
-          <a class="brand" href="/" use:link>
-            <BrandMark size={32} />
+          <a class="brand" href="/" use:link onclick={returnToPage}>
+            <BrandMark size={30} />
             <span>Rubylight</span>
           </a>
           {#if compact}{@render search()}{/if}
           <button bind:this={menuButton} class="menu" aria-label="Menu" aria-controls="main-navigation" aria-expanded={menuOpen} onclick={() => (menuOpen = !menuOpen)}>
-            <Icon name="menu" />
+            <Icon name={menuOpen ? 'x' : 'menu'} />
           </button>
         </div>
         <nav id="main-navigation" aria-label="Main">
           {#snippet links(items: NavItem[])}
             {#each items as item (item.path)}
-              <a href={item.path} use:link aria-current={current(item) ? 'page' : undefined}>
+              <a href={item.path} use:link onclick={returnToPage} aria-current={current(item) ? 'page' : undefined}>
                 <Icon name={item.icon} />
                 {item.label}
                 {#if item.path === '/' && compact && badge?.streaming}<LiveBadge {badge} dot />{/if}
@@ -253,7 +327,11 @@
         </div>
       </div>
     </aside>
-    <div class="stage">
+    <div class="stage"
+      class:everyday={primary.some(current) && route.path !== '/settings'}
+      class:overview={route.path === '/'}
+      class:settings={route.path === '/settings' || route.path.startsWith('/settings/')}
+    >
       {#if !compact}
         <!-- The command bar: find anything, see what plays now, pick the theme. -->
         <div class="bar" role="toolbar" aria-label="Console">
@@ -265,13 +343,13 @@
         </div>
       {/if}
       <main id="main-content" tabindex="-1" bind:this={content}>
-        {#if session.pending.length && route.path !== '/devices'}
+        {#if session.pending.length && route.path !== '/devices' && route.path !== '/'}
           <PairingBanner requests={session.pending} />
         {/if}
         {#if session.guestStatus?.waiting.length && route.path !== '/'}
           <GuestJoinBanner status={session.guestStatus} />
         {/if}
-        {#key pageKey}<Page />{/key}
+        {#key pageKey}{@render page()}{/key}
       </main>
     </div>
   </div>
@@ -301,6 +379,21 @@
   }
   .loading {
     min-height: 100vh;
+    display: grid;
+    place-items: center;
+    color: var(--muted);
+    font-size: var(--text-sm);
+  }
+  .loading-page {
+    padding: var(--space-6) 0;
+    color: var(--muted);
+    font-size: var(--text-sm);
+  }
+  .load-failure {
+    display: grid;
+    gap: var(--space-3);
+    justify-items: start;
+    padding: var(--space-6) 0;
   }
   .reconnecting {
     position: fixed;
@@ -320,7 +413,7 @@
      sign out) stay reachable. */
   aside {
     border-inline-end: 1px solid var(--line);
-    background: var(--bg);
+    background: var(--panel);
   }
   .side {
     position: sticky;
@@ -329,15 +422,15 @@
     height: 100dvh;
     display: flex;
     flex-direction: column;
-    gap: var(--space-4);
-    padding: var(--space-3) var(--space-3) var(--space-4);
+    gap: var(--space-3);
+    padding: 0 var(--space-3) var(--space-2);
   }
   .brand-row {
     display: flex;
     justify-content: space-between;
     align-items: center;
     gap: var(--space-1);
-    min-height: calc(var(--bar-height) - var(--space-3));
+    min-height: var(--bar-height);
     padding-inline: var(--space-2) 0;
   }
   .brand {
@@ -349,7 +442,9 @@
     border-radius: var(--radius);
     font-family: var(--font-display);
     font-weight: var(--weight-bold);
-    font-size: var(--text-lg);
+    /* A larger text scale should still fit the name beside the fixed ruby. */
+    font-size: min(var(--text-lg), var(--nav-width) / 8);
+    line-height: var(--leading-tight);
     text-decoration: none;
     letter-spacing: var(--tracking-display);
   }
@@ -362,9 +457,8 @@
     min-width: 0;
     padding-inline: var(--space-4) var(--space-2);
     border: 1px solid var(--line);
-    border-radius: var(--radius-pill);
-    background: var(--panel);
-    box-shadow: var(--edge);
+    border-radius: var(--radius);
+    background: var(--field);
     color: var(--muted);
     font-size: var(--text-sm);
     text-align: start;
@@ -388,7 +482,7 @@
     flex: none;
     padding: 2px var(--space-2);
     border: 1px solid var(--line);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-xs);
     background: var(--sunken);
     color: var(--ink-2);
     font-size: var(--text-xs);
@@ -424,7 +518,6 @@
     gap: 2px;
   }
   .advanced {
-    margin-top: auto;
     padding-top: var(--space-2);
     border-top: 1px solid var(--line);
   }
@@ -435,10 +528,8 @@
     padding: 0 var(--space-3);
     border-radius: var(--radius);
     color: var(--muted);
-    font-size: var(--text-xs);
-    font-weight: var(--weight-semibold);
-    letter-spacing: var(--tracking-label);
-    text-transform: uppercase;
+    font-size: var(--text-sm);
+    font-weight: var(--weight-medium);
     transition:
       background var(--duration-fast),
       color var(--duration-fast);
@@ -456,9 +547,6 @@
   .advanced .nav-group {
     padding-top: 2px;
   }
-  .advanced a {
-    font-size: var(--text-sm);
-  }
   nav a {
     position: relative;
     display: flex;
@@ -472,7 +560,8 @@
     font-weight: var(--weight-medium);
     transition:
       background var(--duration-fast),
-      color var(--duration-fast);
+      color var(--duration-fast),
+      translate var(--duration-fast) var(--ease-standard);
   }
   nav a :global(svg) {
     flex: none;
@@ -492,7 +581,7 @@
     color: var(--ink);
     font-weight: var(--weight-semibold);
   }
-  nav a[aria-current='page']::before {
+  nav a::before {
     content: '';
     position: absolute;
     inset-inline-start: 0;
@@ -500,6 +589,13 @@
     width: 3px;
     border-radius: var(--radius-pill);
     background: var(--accent);
+    opacity: 0;
+    transform: scaleY(0.35);
+    transition: opacity var(--duration-fast), transform var(--duration-base) var(--ease-standard);
+  }
+  nav a[aria-current='page']::before {
+    opacity: 1;
+    transform: scaleY(1);
   }
   nav a[aria-current='page'] :global(svg) {
     color: var(--accent-text);
@@ -509,16 +605,13 @@
     display: grid;
     gap: var(--space-2);
   }
-  /* This PC, as a small card: its name, the address a device connects to, and the version. */
+  /* This PC: its name, the address a device connects to, and the version. */
   .host {
     display: grid;
     min-width: 0;
-    padding: var(--space-3);
-    border: 1px solid var(--line);
-    border-radius: var(--radius);
-    background: var(--panel);
-    box-shadow: var(--edge);
+    padding: var(--space-3) var(--space-3) 0;
     font-size: var(--text-sm);
+    border-top: 1px solid var(--line);
   }
   .host .name {
     display: flex;
@@ -589,7 +682,15 @@
     width: 100%;
     max-width: 1500px;
     margin-inline: auto;
-    padding-inline: var(--space-6);
+    padding-inline: var(--space-5);
+  }
+  /* Match the host defaults sheet without moving the command bar between routes. */
+  .everyday main {
+    width: min(100%, 1060px);
+    margin-inline: auto;
+  }
+  .overview main {
+    gap: var(--space-5);
   }
   .bar {
     display: flex;
@@ -597,20 +698,23 @@
     justify-content: space-between;
     gap: var(--space-4);
     min-height: var(--bar-height);
-    padding-block: var(--space-3) 0;
+    padding-block: var(--space-1);
+    border-bottom: 1px solid var(--line);
   }
   .bar-end {
     display: flex;
     align-items: center;
     gap: var(--space-3);
-    min-width: 0;
+    min-width: calc(3 * var(--control-height) + 2px);
   }
+  .bar-end:has(:global(.live-badge)) { min-width: calc(5 * var(--control-height)); }
+  .settings { container: settings-page / inline-size; }
   main {
-    padding-block: var(--space-5) var(--space-7);
+    padding-block: var(--space-5) var(--space-6);
     min-width: 0;
     display: grid;
     align-content: start;
-    gap: var(--space-5);
+    gap: var(--space-4);
     isolation: isolate;
   }
   /* Page changes (lib/router.svelte.ts starts them; none under reduced motion): the rail
@@ -639,7 +743,7 @@
     mix-blend-mode: normal;
   }
   :global(::view-transition-new(root)) {
-    animation: var(--duration-slow) var(--ease-enter) both rubylight-page-in;
+    animation: var(--duration-fast) var(--ease-enter) both rubylight-page-in;
     mix-blend-mode: normal;
   }
   :global(::view-transition-group(game-cover)) {
@@ -654,7 +758,6 @@
   @keyframes -global-rubylight-page-in {
     from {
       opacity: 0;
-      transform: translateY(8px);
     }
   }
   @media (max-width: 860px) {
@@ -664,6 +767,7 @@
     }
     /* The phone's top bar is no taller than the window, so it carries the name itself. */
     aside {
+      background: var(--bg);
       position: sticky;
       top: 0;
       z-index: var(--z-sticky);
@@ -678,12 +782,30 @@
       max-height: 100vh;
       max-height: 100dvh;
       overflow-y: auto;
+      overscroll-behavior: contain;
+      scroll-padding-block-start: var(--bar-height);
       padding: var(--space-2) var(--space-3);
       gap: var(--space-3);
     }
     .brand-row {
       min-height: var(--control-height);
     }
+    .brand { font-size: min(var(--text-lg), 10vw); }
+    aside.open .brand-row {
+      flex: none;
+      position: sticky;
+      top: calc(-1 * var(--space-2));
+      z-index: var(--z-raised);
+      margin-block: calc(-1 * var(--space-2));
+      padding-block: var(--space-2);
+      background: var(--bg);
+      border-bottom: 1px solid var(--line);
+    }
+    .menu[aria-expanded='true'] {
+      background: var(--accent-soft);
+      color: var(--accent-text);
+    }
+    .overview main { gap: var(--space-4); }
     /* In the phone's top bar Search is an icon beside the menu, always in reach. */
     .find {
       flex: none;
@@ -712,22 +834,21 @@
       display: none;
     }
     aside.open nav {
+      animation: console-enter var(--duration-base) var(--ease-enter);
       display: flex;
       flex: none;
       overflow: visible;
     }
     aside.open .foot {
+      animation: console-enter var(--duration-base) var(--ease-enter);
       display: grid;
       padding-bottom: var(--space-2);
-    }
-    .advanced {
-      margin-top: 0;
     }
     .stage {
       padding-inline: var(--space-4);
     }
     main {
-      padding-block: var(--space-5) var(--space-6);
+      padding-block: var(--space-4) var(--space-6);
     }
   }
 </style>

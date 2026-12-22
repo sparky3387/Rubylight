@@ -8,6 +8,21 @@ import static org.junit.Assert.*;
 
 public class AddComputerManuallyTest {
     @Test
+    public void portErrorsDoNotMisidentifyIpv6OrMalformedHostNames() {
+        for (String value : new String[]{"pc.local:0", "127.0.0.1:99999", "my_pc:no", "[::1]:65536",
+                "pc.local:", "[::1]:"}) {
+            assertNull(value, AddComputerManually.parseHostInput(value));
+            assertEquals(value, com.limelight.R.string.add_pc_port_error, AddComputerManually.addressError(value));
+        }
+        for (String value : new String[]{"invalid host:0", "pc.local/path", "not:a:pc", ":0", "[::1"}) {
+            assertEquals(value, com.limelight.R.string.add_pc_address_error, AddComputerManually.addressError(value));
+        }
+        for (String value : new String[]{"::", "2001:db8::", "pc.local:1", "[::1]:65535"}) {
+            assertNotNull(value, AddComputerManually.parseHostInput(value));
+        }
+    }
+
+    @Test
     public void hostInputAcceptsNamesAndIpv6ButRejectsIgnoredUrlPartsAndInvalidPorts() {
         for (String value : new String[]{"gaming-pc", "pc.local",
                 "192.168.1.10:47989", "[::1]:47989", "::1"}) {

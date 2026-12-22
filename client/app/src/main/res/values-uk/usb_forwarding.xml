@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">цей пристрій не зміг його відкрити</string>
     <string name="usb_forwarding_code_invalid">його назву або адресу не можна надіслати</string>
     <string name="usb_forwarding_code_host">ПК недоступний</string>
+    <string name="usb_forwarding_hidden_button">Приховані пристрої</string>
+    <string name="usb_forwarding_hidden_title">Приховати з перенаправлення USB</string>
+    <string name="usb_forwarding_all_hidden">Усі під’єднані USB-пристрої приховано. Відкрийте «Приховані пристрої», щоб знову показати їх.</string>
 </resources>

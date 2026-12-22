@@ -250,10 +250,7 @@ pub fn installing(h: &Shared) -> bool {
 }
 
 pub fn busy(h: &Shared) -> bool {
-    let sessions = h.sessions.lock().unwrap();
-    let busy = !sessions.active.is_empty() || !sessions.pending.is_empty();
-    drop(sessions);
-    busy || h.current_app.lock().unwrap().is_some() || !h.monitors.lock().unwrap().is_empty()
+    crate::power_action::busy_excluding_install(h).is_some()
 }
 
 /// Queue the latest release. `immediately` is the user's "Install now": it does not
@@ -353,7 +350,10 @@ pub fn held_for_others(h: &Shared) -> Option<butterpollo_session::power_action::
     }
     let by = state["now_by"].as_str()?.to_owned();
     drop(state);
-    crate::power_action::streaming(h, Some(&by))
+    crate::power_action::streaming(h, Some(&by)).or_else(|| {
+        h.workstation_busy()
+            .then_some(butterpollo_session::power_action::Busy::Work)
+    })
 }
 
 pub fn cancel(h: &Shared) -> Result<()> {
@@ -492,27 +492,32 @@ fn poll_with(h: &Shared, hashed: Option<Hashed>, hash: &dyn Fn(&std::path::Path)
         let h = h.clone();
         tokio::spawn(async move {
             let result = download(&h, &id, &candidate).await;
-            let mut state = h.updates.lock().unwrap();
-            if state["download_id"] != id {
-                drop(state);
-                if let Ok(path) = result {
-                    remove_download(path.parent().unwrap());
-                }
-                return;
-            }
-            finish_download(&mut state, result);
-            // A failure that keeps its version attempted (an installer that does not match its
-            // release) is not downloaded again automatically: the console says so.
-            if state["phase"] == "failed"
-                && state["automatic"] == true
-                && let Some(version) = state["attempted_version"].as_str()
             {
-                let (version, reason) = (
-                    version.to_owned(),
-                    state["error"].as_str().unwrap_or_default().to_owned(),
-                );
-                drop(state);
-                raise_failed_install(&h, &version, &reason);
+                let mut state = h.updates.lock().unwrap();
+                if state["download_id"] == id {
+                    finish_download(&mut state, result);
+                    // A failure that keeps its version attempted (an installer that does not match its
+                    // release) is not downloaded again automatically: the console says so.
+                    if state["phase"] == "failed"
+                        && state["automatic"] == true
+                        && let Some(version) = state["attempted_version"].as_str()
+                    {
+                        let (version, reason) = (
+                            version.to_owned(),
+                            state["error"].as_str().unwrap_or_default().to_owned(),
+                        );
+                        drop(state);
+                        raise_failed_install(&h, &version, &reason);
+                    }
+                    return;
+                }
+            }
+            // A superseded download owns only its staging directory. Never
+            // hold the update state while waiting for disk cleanup.
+            if let Ok(path) = result
+                && let Some(dir) = path.parent().map(Path::to_path_buf)
+            {
+                let _ = tokio::task::spawn_blocking(move || remove_download(&dir)).await;
             }
         });
     } else {
@@ -541,6 +546,28 @@ fn poll_with(h: &Shared, hashed: Option<Hashed>, hash: &dyn Fn(&std::path::Path)
                 return poll_with(h, Some(hashed), hash);
             }
             (None, None) => None,
+        };
+        // Serialize and re-check right before spawning setup so an automatic update
+        // or device-initiated Install now can never interrupt a racing Work start,
+        // startup measurement, detached session, or pending cleanup.
+        let respect_work = !install_now || !state["now_by"].is_null();
+        let work_runtime = respect_work.then(|| h.work_runtime.get()).flatten();
+        let _work_admission = if let Some(runtime) = &work_runtime {
+            let Ok(guard) = runtime.admission.try_lock() else {
+                state["idle_since"] = json!(0);
+                return;
+            };
+            if h.workstation_busy_with_admission_held() {
+                state["idle_since"] = json!(0);
+                return;
+            }
+            Some(guard)
+        } else {
+            if respect_work && h.workstation_busy() {
+                state["idle_since"] = json!(0);
+                return;
+            }
+            None
         };
         if state["automatic"] == true
             && let Some(version) = state["queued_version"].as_str()
@@ -583,10 +610,14 @@ fn poll_with(h: &Shared, hashed: Option<Hashed>, hash: &dyn Fn(&std::path::Path)
             let setup_pid = child.id();
             let setup_started = butterpollo_win_io::process::creation_time(setup_pid);
             let setup = (setup_started != 0).then_some((setup_pid, setup_started));
-            butterpollo_session::state::write_json(
+            if let Err(error) = butterpollo_session::state::write_json(
                 &h.directory.join("update-result.json"),
                 &installing_record(&candidate.version, &install, setup),
-            )?;
+            ) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
             drop(update_lock);
             let h = h.clone();
             std::thread::spawn(move || {
@@ -614,9 +645,6 @@ fn poll_with(h: &Shared, hashed: Option<Hashed>, hash: &dyn Fn(&std::path::Path)
         }
     }
 }
-
-#[cfg(test)]
-mod tests;
 
 /// Hold `update.lock` across spawning setup and recording its identity in
 /// `update-result.json` so setup cannot race ahead of the write and service
@@ -650,3 +678,6 @@ fn installing_record(version: &str, install: &Path, setup: Option<(u32, u64)>) -
     }
     record
 }
+
+#[cfg(test)]
+mod tests;

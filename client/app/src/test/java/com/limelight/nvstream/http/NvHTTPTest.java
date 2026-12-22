@@ -1,23 +1,43 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
+import com.limelight.nvstream.jni.Json;
 import com.limelight.nvstream.jni.NightjarHttpJni;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.StringReader;
 import java.util.LinkedList;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertSame;
+import static org.junit.Assert.assertTrue;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NvHTTPTest {
+    @Test
+    public void liveServerInfoAddsMetadataWithoutReplacingTheManagersConfirmedEndpoint() throws Exception {
+        String xml = "<root status_code=\"200\"><uniqueid>stable</uniqueid>"
+                + "<state>MJOLNIR_STATE_SERVER_FREE</state><GfeVersion>3.23.0.74</GfeVersion>"
+                + "<mac>00:00:00:00:00:00</mac><LocalIP>192.0.2.77</LocalIP></root>";
+        Json.Obj raw = NvHttpJson.unwrapOkObj(NightjarHttpJni.parseServerInfoXml(xml, 47989, false), true);
+        // A standalone lookup has only the PC's advertised address.
+        assertEquals(new ComputerDetails.AddressTuple("192.0.2.77", 47989),
+                NvHttpJson.detailsFromSnapshot(raw, 47989).localAddress);
+
+        ComputerDetails merged = new ComputerDetails();
+        ComputerDetails.AddressTuple confirmed = new ComputerDetails.AddressTuple("127.0.0.1", 48020);
+        merged.localAddress = confirmed;
+        merged.macAddress = "02:00:00:00:00:01";
+        merged.pairState = PairingManager.PairState.PAIRED;
+        NvHTTP.applyServerInfoSnapshot(merged, raw);
+
+        assertSame(confirmed, merged.localAddress);
+        assertEquals("02:00:00:00:00:01", merged.macAddress);
+        assertEquals(PairingManager.PairState.PAIRED, merged.pairState);
+        assertTrue(merged.sessionIdle);
+        assertTrue(merged.nvidiaServer);
+    }
+
     @Test
     public void appListStripsLegacyOrderZeroWidthPrefixFromAppTitle() throws Exception {
         LinkedList<NvApp> apps = NvHTTP.getAppListByReader(new StringReader(

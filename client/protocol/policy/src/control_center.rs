@@ -1,8 +1,6 @@
-//! The Control Center both clients open over a stream: a rail of eight modules, each a page of
-//! cards and rows, with Return to stream and the ways out under every page. It is the stream
-//! menu's content ([`crate::stream_menu`]) sorted by what it is about instead of one grid and a
-//! More list: every tile the menu has sits in exactly one module, so nothing a client offers is
-//! lost, and a module nothing is offered for does not show.
+//! The in-stream Control Center on both clients. Four tabs group the available actions into
+//! modules, with Return to stream and the ways out under every page. Each offered tile has
+//! one home. A single Shortcuts card opens the full list and editor.
 //!
 //! The controller's four menu buttons (Y, X, LB, RB) stay the user's own choices; the triggers
 //! step through the modules. What a later PC feature adds ([`Extra`]) shows only when the PC says
@@ -23,7 +21,7 @@ use crate::viewport_scale::FormFactor;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Module {
-    /// The keyboards, the mouse, the overlay, the clipboard and the user's shortcuts.
+    /// Immediate input and overlay controls, plus the shortcut library.
     Quick,
     /// Quality, the picture and how it is shown.
     Picture,
@@ -42,8 +40,16 @@ pub enum Module {
 }
 
 impl Module {
-    pub const ALL: [Module; 8] =
-        [Module::Quick, Module::Picture, Module::Audio, Module::Clips, Module::Pc, Module::Controller, Module::Guests, Module::Power];
+    pub const ALL: [Module; 8] = [
+        Module::Quick,
+        Module::Picture,
+        Module::Audio,
+        Module::Clips,
+        Module::Pc,
+        Module::Controller,
+        Module::Guests,
+        Module::Power,
+    ];
 
     /// The name under its icon on the rail: `key` names Android's `control_center_<key>` string
     /// and `en` is the English text the desktop translates. One short word, so eight fit a
@@ -89,7 +95,12 @@ pub enum DrawerTab {
 }
 
 impl DrawerTab {
-    pub const ALL: [DrawerTab; 4] = [DrawerTab::Quick, DrawerTab::Picture, DrawerTab::Audio, DrawerTab::ControlsPc];
+    pub const ALL: [DrawerTab; 4] = [
+        DrawerTab::Quick,
+        DrawerTab::Picture,
+        DrawerTab::Audio,
+        DrawerTab::ControlsPc,
+    ];
 
     /// The tab's Android string key suffix (`control_center_<key>`) and English label.
     pub fn label(self) -> Label {
@@ -117,7 +128,9 @@ impl DrawerTab {
             Module::Quick | Module::Clips => DrawerTab::Quick,
             Module::Picture => DrawerTab::Picture,
             Module::Audio => DrawerTab::Audio,
-            Module::Controller | Module::Pc | Module::Guests | Module::Power => DrawerTab::ControlsPc,
+            Module::Controller | Module::Pc | Module::Guests | Module::Power => {
+                DrawerTab::ControlsPc
+            }
         }
     }
 
@@ -127,7 +140,12 @@ impl DrawerTab {
             DrawerTab::Quick => &[Module::Quick, Module::Clips],
             DrawerTab::Picture => &[Module::Picture],
             DrawerTab::Audio => &[Module::Audio],
-            DrawerTab::ControlsPc => &[Module::Controller, Module::Pc, Module::Guests, Module::Power],
+            DrawerTab::ControlsPc => &[
+                Module::Controller,
+                Module::Pc,
+                Module::Guests,
+                Module::Power,
+            ],
         }
     }
 }
@@ -136,23 +154,42 @@ impl DrawerTab {
 /// ([`FOOTER`]) and the menu's own More and Close have none.
 pub fn module_of(tile: &str) -> Option<Module> {
     Some(match tile {
-        "keyboard" | "pc_keyboard" | "controller_mouse" | "overlay" | "shortcuts" | "touch_mode" | "zoom" | "clipboard_send"
-        | "clipboard_receive" | "mouse_cursor" | "keyboard_keys" | "zoom_reset" | "picture_in_picture" | "image_clipboard_send"
-        | "image_clipboard_receive" | "help" => Module::Quick,
-        "bitrate" | "rate_change" | "video_output" | "overlay_page" | "picture" | "video_scaling" | "automatic_quality"
-        | "automatic_bitrate" | "stream_size" | "stream_health" | "export_statistics" | "picture_position"
-        | "flip_screen" => Module::Picture,
-        // The PC's night mode and headphone surround are sound, beside the microphone.
-        "microphone" | "mic_button" | "mic_input_device" | "night_mode" | "headphone_surround"
-        | "audio_haptics" | "controller_audio" => Module::Audio,
-        "native_page" | "server_commands" | "host_menu" | "files" | "host_web_ui" | "host_status" => Module::Pc,
-        "onscreen_controls" | "controls_layout" | "menu_button" | "game_controls" | "usb_devices"
-        | "waveform_haptics" | "controller_settings" => {
-            Module::Controller
+        "keyboard" | "controller_mouse" | "overlay" | "shortcuts" | "touch_mode" | "help" => {
+            Module::Quick
         }
+        "bitrate" | "rate_change" | "video_output" | "overlay_page" | "picture" | "color_lut"
+        | "video_scaling" | "automatic_quality" | "automatic_bitrate" | "stream_size"
+        | "stream_health" | "monitor_switch" | "export_statistics" | "picture_position"
+        | "flip_screen" | "zoom" | "zoom_reset" | "picture_in_picture" => Module::Picture,
+        // Local stream volume and the PC's night mode / headphone surround sit beside the microphone.
+        "stream_volume" | "microphone" | "mic_button" | "mic_input_device" | "night_mode"
+        | "headphone_surround" | "audio_haptics" | "controller_audio" => Module::Audio,
+        "native_page"
+        | "server_commands"
+        | "host_menu"
+        | "privacy_curtain"
+        | "files"
+        | "host_web_ui"
+        | "host_status"
+        | "clipboard_send"
+        | "clipboard_receive"
+        | "image_clipboard_send"
+        | "image_clipboard_receive" => Module::Pc,
+        "onscreen_controls"
+        | "controls_layout"
+        | "menu_button"
+        | "game_controls"
+        | "usb_devices"
+        | "waveform_haptics"
+        | "controller_settings"
+        | "pc_keyboard"
+        | "mouse_cursor"
+        | "keyboard_keys" => Module::Controller,
         "guests" => Module::Guests,
         // Quick Suspend: the host offers one of the two, as its game runs or waits paused.
-        "suspend_game" | "resume_game" | "reconnect" | "end_host_session" | "end_session" => Module::Power,
+        "suspend_game" | "resume_game" | "reconnect" | "end_host_session" | "end_session" => {
+            Module::Power
+        }
         _ => return None,
     })
 }
@@ -208,13 +245,41 @@ impl Extra {
 
 /// Every gated card, in the order its module shows them, after the module's tiles.
 pub const EXTRAS: &[Extra] = &[
-    Extra { id: "tone_map", module: Module::Picture, gate: Gate::HdrSdrToneMap },
-    Extra { id: "frame_warp", module: Module::Picture, gate: Gate::FrameWarp },
-    Extra { id: "party_mix", module: Module::Audio, gate: Gate::PartyAudio },
-    Extra { id: "save_clip", module: Module::Clips, gate: Gate::StreamDvr },
-    Extra { id: "record", module: Module::Clips, gate: Gate::StreamDvr },
-    Extra { id: "input_deck", module: Module::Controller, gate: Gate::InputDeck },
-    Extra { id: "quick_suspend", module: Module::Power, gate: Gate::QuickSuspend },
+    Extra {
+        id: "tone_map",
+        module: Module::Picture,
+        gate: Gate::HdrSdrToneMap,
+    },
+    Extra {
+        id: "frame_warp",
+        module: Module::Picture,
+        gate: Gate::FrameWarp,
+    },
+    Extra {
+        id: "party_mix",
+        module: Module::Audio,
+        gate: Gate::PartyAudio,
+    },
+    Extra {
+        id: "save_clip",
+        module: Module::Clips,
+        gate: Gate::StreamDvr,
+    },
+    Extra {
+        id: "record",
+        module: Module::Clips,
+        gate: Gate::StreamDvr,
+    },
+    Extra {
+        id: "input_deck",
+        module: Module::Controller,
+        gate: Gate::InputDeck,
+    },
+    Extra {
+        id: "quick_suspend",
+        module: Module::Power,
+        gate: Gate::QuickSuspend,
+    },
 ];
 
 pub fn extra(id: &str) -> Option<&'static Extra> {
@@ -225,8 +290,8 @@ pub fn extra(id: &str) -> Option<&'static Extra> {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Page {
     pub module: Module,
-    /// Its cards, in order: the menu's first-page tiles of this module, then gated extras, and on
-    /// Quick the user's shortcuts and Add.
+    /// The module's tiles followed by gated extras. Clients without a dedicated Shortcuts page
+    /// can still expose individual shortcuts here.
     pub cards: Vec<Cell>,
     /// Its rows under the cards: what the menu kept one level down.
     pub rows: Vec<&'static str>,
@@ -265,7 +330,11 @@ impl Dock {
         let Some(at) = self.pages.iter().position(|page| page.module == from) else {
             return self.pages.first().map_or(Module::Quick, |page| page.module);
         };
-        let to = if forward { (at + 1).min(self.pages.len() - 1) } else { at.saturating_sub(1) };
+        let to = if forward {
+            (at + 1).min(self.pages.len() - 1)
+        } else {
+            at.saturating_sub(1)
+        };
         self.pages[to].module
     }
 
@@ -274,7 +343,10 @@ impl Dock {
     pub fn hotkey(&self, key: Hotkey) -> Option<(Module, usize)> {
         let id = *self.buttons.get(&key)?;
         self.pages.iter().find_map(|page| {
-            let at = page.cards.iter().position(|cell| matches!(cell, Cell::Tile { id: tile, .. } if *tile == id))?;
+            let at = page
+                .cards
+                .iter()
+                .position(|cell| matches!(cell, Cell::Tile { id: tile, .. } if *tile == id))?;
             Some((page.module, at))
         })
     }
@@ -283,7 +355,11 @@ impl Dock {
     pub fn tabs(&self) -> Vec<DrawerTab> {
         let mut shown: Vec<DrawerTab> = DrawerTab::ALL
             .into_iter()
-            .filter(|tab| tab.modules().iter().any(|m| self.page(*m).is_some_and(|p| !p.is_empty())))
+            .filter(|tab| {
+                tab.modules()
+                    .iter()
+                    .any(|m| self.page(*m).is_some_and(|p| !p.is_empty()))
+            })
             .collect();
         if shown.is_empty() {
             shown.push(DrawerTab::Quick);
@@ -293,14 +369,22 @@ impl Dock {
 
     /// All pages belonging to `tab`, ordered by [`DrawerTab::modules`].
     pub fn tab_pages(&self, tab: DrawerTab) -> Vec<&Page> {
-        tab.modules().iter().filter_map(|module| self.page(*module)).collect()
+        tab.modules()
+            .iter()
+            .filter_map(|module| self.page(*module))
+            .collect()
     }
 
     /// Which [`DrawerTab`] holds tile `id`, or `None` for footer actions.
     pub fn tab_of(&self, id: &str) -> Option<DrawerTab> {
         self.pages
             .iter()
-            .find(|page| page.cards.iter().any(|cell| matches!(cell, Cell::Tile { id: tile, .. } if *tile == id)) || page.rows.contains(&id))
+            .find(|page| {
+                page.cards
+                    .iter()
+                    .any(|cell| matches!(cell, Cell::Tile { id: tile, .. } if *tile == id))
+                    || page.rows.contains(&id)
+            })
             .map(|page| DrawerTab::from_module(page.module))
     }
 
@@ -310,7 +394,11 @@ impl Dock {
         let Some(at) = tabs.iter().position(|&tab| tab == from) else {
             return tabs[0];
         };
-        let to = if forward { (at + 1).min(tabs.len() - 1) } else { at.saturating_sub(1) };
+        let to = if forward {
+            (at + 1).min(tabs.len() - 1)
+        } else {
+            at.saturating_sub(1)
+        };
         tabs[to]
     }
 }
@@ -318,22 +406,53 @@ impl Dock {
 /// The Control Center for these offers: [`stream_menu::TILES`] sorted directly into modules.
 /// `shortcuts` is `None` where shortcuts cannot be sent. An offer may also name an
 /// [`Extra`]; it shows only when `gates` allows it.
-pub fn dock(offers: &[Offer], shortcuts: Option<usize>, buttons: &Buttons, gates: &Gates) -> Result<Dock, UnknownTile> {
-    let (extras, tiles): (Vec<Offer>, Vec<Offer>) = offers.iter().cloned().partition(|offer| extra(&offer.id).is_some());
+pub fn dock(
+    offers: &[Offer],
+    shortcuts: Option<usize>,
+    buttons: &Buttons,
+    gates: &Gates,
+) -> Result<Dock, UnknownTile> {
+    let (extras, tiles): (Vec<Offer>, Vec<Offer>) = offers
+        .iter()
+        .cloned()
+        .partition(|offer| extra(&offer.id).is_some());
     let resolved_buttons = stream_menu::resolve_buttons(&tiles, buttons)?;
-    let mut pages: Vec<Page> = Module::ALL.into_iter().map(|module| Page { module, cards: Vec::new(), rows: Vec::new() }).collect();
+    let mut pages: Vec<Page> = Module::ALL
+        .into_iter()
+        .map(|module| Page {
+            module,
+            cards: Vec::new(),
+            rows: Vec::new(),
+        })
+        .collect();
     let mut footer = vec![stream_menu::CLOSE];
     for tile in stream_menu::TILES {
-        let Some(offer) = tiles.iter().find(|o| o.id == tile.id) else { continue };
+        let Some(offer) = tiles.iter().find(|o| o.id == tile.id) else {
+            continue;
+        };
         match tile.place {
             stream_menu::Place::Grid => {
-                let Some(module) = module_of(tile.id) else { return Err(UnknownTile(tile.id.to_owned())) };
+                let Some(module) = module_of(tile.id) else {
+                    return Err(UnknownTile(tile.id.to_owned()));
+                };
                 // A tile with two buttons shows the first.
-                let hotkey = Hotkey::ALL.into_iter().find(|key| resolved_buttons.get(key) == Some(&tile.id));
-                push_card(&mut pages, module, Cell::Tile { id: tile.id, on: offer.on, hotkey });
+                let hotkey = Hotkey::ALL
+                    .into_iter()
+                    .find(|key| resolved_buttons.get(key) == Some(&tile.id));
+                push_card(
+                    &mut pages,
+                    module,
+                    Cell::Tile {
+                        id: tile.id,
+                        on: offer.on,
+                        hotkey,
+                    },
+                );
             }
             stream_menu::Place::More => {
-                let Some(module) = module_of(tile.id) else { return Err(UnknownTile(tile.id.to_owned())) };
+                let Some(module) = module_of(tile.id) else {
+                    return Err(UnknownTile(tile.id.to_owned()));
+                };
                 if let Some(page) = pages.iter_mut().find(|page| page.module == module) {
                     page.rows.push(tile.id);
                 }
@@ -341,19 +460,39 @@ pub fn dock(offers: &[Offer], shortcuts: Option<usize>, buttons: &Buttons, gates
             stream_menu::Place::Footer => match module_of(tile.id) {
                 // Ending the PC's session is no everyday way out: it sits in Power.
                 Some(module) => {
-                    push_card(&mut pages, module, Cell::Tile { id: tile.id, on: offer.on, hotkey: None });
+                    push_card(
+                        &mut pages,
+                        module,
+                        Cell::Tile {
+                            id: tile.id,
+                            on: offer.on,
+                            hotkey: None,
+                        },
+                    );
                 }
                 None => footer.push(tile.id),
             },
         }
     }
     for gated in EXTRAS {
-        let Some(offer) = extras.iter().find(|offer| offer.id == gated.id) else { continue };
+        let Some(offer) = extras.iter().find(|offer| offer.id == gated.id) else {
+            continue;
+        };
         if gated.allowed(gates) {
-            push_card(&mut pages, gated.module, Cell::Tile { id: gated.id, on: offer.on, hotkey: None });
+            push_card(
+                &mut pages,
+                gated.module,
+                Cell::Tile {
+                    id: gated.id,
+                    on: offer.on,
+                    hotkey: None,
+                },
+            );
         }
     }
-    if let Some(count) = shortcuts {
+    // Both apps have a dedicated page for running and editing shortcuts. Expanding it again
+    // here would displace live controls and put destructive keystrokes next to common toggles.
+    if let Some(count) = shortcuts.filter(|_| !tiles.iter().any(|tile| tile.id == "shortcuts")) {
         for idx in 0..count.min(crate::shortcuts::MAX_SHORTCUTS) {
             push_card(&mut pages, Module::Quick, Cell::Shortcut(idx));
         }
@@ -362,7 +501,11 @@ pub fn dock(offers: &[Offer], shortcuts: Option<usize>, buttons: &Buttons, gates
         }
     }
     pages.retain(|page| page.module == Module::Quick || !page.is_empty());
-    Ok(Dock { pages, footer, buttons: resolved_buttons })
+    Ok(Dock {
+        pages,
+        footer,
+        buttons: resolved_buttons,
+    })
 }
 
 fn push_card(pages: &mut [Page], module: Module, cell: Cell) {
@@ -386,9 +529,13 @@ pub enum Placement {
 /// rail is where the thumb or the D-pad expects it on each.
 pub fn placement(form: FormFactor, width_dp: f32, height_dp: f32) -> Placement {
     match form {
-        FormFactor::Phone if width_dp < DOCK_MIN_WINDOW_DP && height_dp > width_dp => Placement::Sheet,
+        FormFactor::Phone if width_dp < DOCK_MIN_WINDOW_DP && height_dp > width_dp => {
+            Placement::Sheet
+        }
         // A desktop window dragged narrower than a dock and a margin of the game.
-        FormFactor::Desktop if width_dp < DOCK_MIN_WINDOW_DP && height_dp > width_dp => Placement::Sheet,
+        FormFactor::Desktop if width_dp < DOCK_MIN_WINDOW_DP && height_dp > width_dp => {
+            Placement::Sheet
+        }
         _ => Placement::Dock,
     }
 }
@@ -431,7 +578,11 @@ pub fn surface(open: bool, live: &Live) -> Option<Surface> {
     }
     Some(if live.high_contrast || live.tier == Tier::Solid {
         Surface::Solid
-    } else if live.tier == Tier::Live && live.blur_available && !live.power_save && !live.thermal_severe {
+    } else if live.tier == Tier::Live
+        && live.blur_available
+        && !live.power_save
+        && !live.thermal_severe
+    {
         Surface::Blurred
     } else {
         Surface::Baked
@@ -448,7 +599,16 @@ mod tests {
     }
 
     fn ids(page: &Page) -> Vec<&'static str> {
-        page.cards.iter().filter_map(|cell| if let Cell::Tile { id, .. } = cell { Some(*id) } else { None }).collect()
+        page.cards
+            .iter()
+            .filter_map(|cell| {
+                if let Cell::Tile { id, .. } = cell {
+                    Some(*id)
+                } else {
+                    None
+                }
+            })
+            .collect()
     }
 
     #[test]
@@ -459,8 +619,16 @@ mod tests {
         }
         let dock = dock(&everything(), Some(2), &Buttons::new(), &Gates::default()).unwrap();
         for tile in TILES {
-            let cards = dock.pages.iter().filter(|page| ids(page).contains(&tile.id)).count();
-            let rows = dock.pages.iter().filter(|page| page.rows.contains(&tile.id)).count();
+            let cards = dock
+                .pages
+                .iter()
+                .filter(|page| ids(page).contains(&tile.id))
+                .count();
+            let rows = dock
+                .pages
+                .iter()
+                .filter(|page| page.rows.contains(&tile.id))
+                .count();
             let footer = dock.footer.iter().filter(|id| **id == tile.id).count();
             assert_eq!(cards + rows + footer, 1, "{}", tile.id);
             // What the menu showed on its first page stays a card; its More rows stay rows.
@@ -471,30 +639,117 @@ mod tests {
             }
         }
         assert_eq!(dock.footer.first(), Some(&CLOSE));
-        assert_eq!(dock.footer, [CLOSE, "disconnect", "close_game", "quit_game"]);
+        assert_eq!(
+            dock.footer,
+            [CLOSE, "disconnect", "close_game", "quit_game"]
+        );
     }
 
     #[test]
     fn modules_follow_the_rail_and_empty_ones_do_not_show() {
         let full = dock(&everything(), None, &Buttons::new(), &Gates::default()).unwrap();
         let modules: Vec<Module> = full.pages.iter().map(|page| page.module).collect();
-        assert_eq!(modules, [Module::Quick, Module::Picture, Module::Audio, Module::Pc, Module::Controller, Module::Guests, Module::Power]);
-        assert!(full.page(Module::Clips).is_none(), "nothing saves clips yet");
-        let bare = dock(&[Offer::action("disconnect")], None, &Buttons::new(), &Gates::default()).unwrap();
+        assert_eq!(
+            modules,
+            [
+                Module::Quick,
+                Module::Picture,
+                Module::Audio,
+                Module::Pc,
+                Module::Controller,
+                Module::Guests,
+                Module::Power
+            ]
+        );
+        assert!(
+            full.page(Module::Clips).is_none(),
+            "nothing saves clips yet"
+        );
+        let bare = dock(
+            &[Offer::action("disconnect")],
+            None,
+            &Buttons::new(),
+            &Gates::default(),
+        )
+        .unwrap();
         assert_eq!(bare.pages.len(), 1, "Quick is always there");
         assert!(bare.pages[0].is_empty());
         assert_eq!(bare.footer, [CLOSE, "disconnect"]);
     }
 
     #[test]
-    fn the_quick_page_ends_with_the_shortcuts() {
-        let dock = dock(&everything(), Some(2), &Buttons::new(), &Gates::default()).unwrap();
-        let quick = dock.page(Module::Quick).unwrap();
-        assert_eq!(ids(quick)[..5], ["keyboard", "pc_keyboard", "controller_mouse", "overlay", "shortcuts"]);
-        assert_eq!(quick.cards[quick.cards.len() - 3..], [Cell::Shortcut(0), Cell::Shortcut(1), Cell::Add]);
-        assert!(quick.rows.contains(&"help"));
-        let none = super::dock(&everything(), None, &Buttons::new(), &Gates::default()).unwrap();
-        assert!(!none.page(Module::Quick).unwrap().cards.iter().any(|cell| matches!(cell, Cell::Shortcut(_) | Cell::Add)));
+    fn quick_keeps_a_single_entry_point_for_all_saved_shortcuts() {
+        for count in [0, 1, crate::shortcuts::MAX_SHORTCUTS] {
+            let dock = dock(
+                &everything(),
+                Some(count),
+                &Buttons::new(),
+                &Gates::default(),
+            )
+            .unwrap();
+            let quick = dock.page(Module::Quick).unwrap();
+            assert_eq!(
+                ids(quick),
+                [
+                    "keyboard",
+                    "controller_mouse",
+                    "overlay",
+                    "shortcuts",
+                    "touch_mode"
+                ]
+            );
+            assert_eq!(quick.cards.len(), 5);
+            assert_eq!(quick.rows, ["help"]);
+            assert_eq!(dock.hotkey(Hotkey::Lb), Some((Module::Quick, 3)));
+        }
+    }
+
+    #[test]
+    fn inline_shortcuts_are_reachable_if_the_client_lacks_a_shortcuts_page() {
+        let inline = dock(
+            &[Offer::action("keyboard")],
+            Some(2),
+            &Buttons::new(),
+            &Gates::default(),
+        )
+        .unwrap();
+        let quick = inline.page(Module::Quick).unwrap();
+        assert_eq!(
+            quick.cards[1..],
+            [Cell::Shortcut(0), Cell::Shortcut(1), Cell::Add]
+        );
+        let none = dock(
+            &[Offer::action("keyboard")],
+            None,
+            &Buttons::new(),
+            &Gates::default(),
+        )
+        .unwrap();
+        assert_eq!(none.page(Module::Quick).unwrap().cards.len(), 1);
+    }
+
+    #[test]
+    fn related_actions_travel_together_and_assigned_buttons_follow_them() {
+        let mut buttons = Buttons::new();
+        buttons.insert(Hotkey::X, "clipboard_send".into());
+        let d = dock(&everything(), Some(0), &buttons, &Gates::default()).unwrap();
+        for id in [
+            "clipboard_send",
+            "clipboard_receive",
+            "image_clipboard_send",
+            "image_clipboard_receive",
+        ] {
+            assert_eq!(module_of(id), Some(Module::Pc));
+        }
+        for id in ["pc_keyboard", "mouse_cursor", "keyboard_keys"] {
+            assert_eq!(module_of(id), Some(Module::Controller));
+        }
+        for id in ["zoom", "zoom_reset", "picture_in_picture"] {
+            assert_eq!(module_of(id), Some(Module::Picture));
+        }
+        let (module, index) = d.hotkey(Hotkey::X).unwrap();
+        assert_eq!(module, Module::Pc);
+        assert_eq!(ids(d.page(module).unwrap())[index], "clipboard_send");
     }
 
     #[test]
@@ -511,40 +766,105 @@ mod tests {
         let dock = dock(&everything(), None, &buttons, &Gates::default()).unwrap();
         assert_eq!(dock.buttons.get(&Hotkey::Y), Some(&"microphone"));
         assert_eq!(dock.hotkey(Hotkey::Y), Some((Module::Audio, 0)));
-        assert_eq!(dock.hotkey(Hotkey::X).map(|(module, _)| module), Some(Module::Quick));
+        assert_eq!(
+            dock.hotkey(Hotkey::X).map(|(module, _)| module),
+            Some(Module::Quick)
+        );
         let audio = dock.page(Module::Audio).unwrap();
-        assert_eq!(audio.cards[0], Cell::Tile { id: "microphone", on: None, hotkey: Some(Hotkey::Y) });
+        assert_eq!(
+            audio.cards[0],
+            Cell::Tile {
+                id: "microphone",
+                on: None,
+                hotkey: Some(Hotkey::Y)
+            }
+        );
     }
 
     #[test]
     fn a_switch_keeps_its_state() {
-        let offers = [Offer::switch("microphone", true), Offer::switch("overlay", false), Offer::switch("end_session", false)];
+        let offers = [
+            Offer::switch("microphone", true),
+            Offer::switch("overlay", false),
+            Offer::switch("end_session", false),
+        ];
         let dock = dock(&offers, None, &Buttons::new(), &Gates::default()).unwrap();
-        assert_eq!(dock.page(Module::Audio).unwrap().cards, [Cell::Tile { id: "microphone", on: Some(true), hotkey: None }]);
-        assert_eq!(dock.page(Module::Power).unwrap().cards, [Cell::Tile { id: "end_session", on: Some(false), hotkey: None }]);
+        assert_eq!(
+            dock.page(Module::Audio).unwrap().cards,
+            [Cell::Tile {
+                id: "microphone",
+                on: Some(true),
+                hotkey: None
+            }]
+        );
+        assert_eq!(
+            dock.page(Module::Power).unwrap().cards,
+            [Cell::Tile {
+                id: "end_session",
+                on: Some(false),
+                hotkey: None
+            }]
+        );
         assert_eq!(dock.footer, [CLOSE]);
     }
 
     #[test]
     fn a_gated_card_needs_the_pcs_feature() {
-        let offers = [Offer::action("keyboard"), Offer::action("save_clip"), Offer::action("quick_suspend")];
+        let offers = [
+            Offer::action("keyboard"),
+            Offer::action("save_clip"),
+            Offer::action("quick_suspend"),
+        ];
         let closed = dock(&offers, None, &Buttons::new(), &Gates::default()).unwrap();
         assert!(closed.page(Module::Clips).is_none() && closed.page(Module::Power).is_none());
-        let open = dock(&offers, None, &Buttons::new(), &Gates { stream_dvr: true, ..Gates::default() }).unwrap();
+        let open = dock(
+            &offers,
+            None,
+            &Buttons::new(),
+            &Gates {
+                stream_dvr: true,
+                ..Gates::default()
+            },
+        )
+        .unwrap();
         assert_eq!(ids(open.page(Module::Clips).unwrap()), ["save_clip"]);
-        assert!(open.page(Module::Power).is_none(), "one feature opens only its own cards");
+        assert!(
+            open.page(Module::Power).is_none(),
+            "one feature opens only its own cards"
+        );
         // A gate alone shows nothing: the client has to offer the card too.
-        let unoffered = dock(&[Offer::action("keyboard")], None, &Buttons::new(), &Gates { stream_dvr: true, ..Gates::default() }).unwrap();
+        let unoffered = dock(
+            &[Offer::action("keyboard")],
+            None,
+            &Buttons::new(),
+            &Gates {
+                stream_dvr: true,
+                ..Gates::default()
+            },
+        )
+        .unwrap();
         assert!(unoffered.page(Module::Clips).is_none());
         for gated in EXTRAS {
             assert!(!gated.allowed(&Gates::default()), "{}", gated.id);
-            assert!(stream_menu::tile(gated.id).is_none(), "{} is also a tile", gated.id);
+            assert!(
+                stream_menu::tile(gated.id).is_none(),
+                "{} is also a tile",
+                gated.id
+            );
         }
     }
 
     #[test]
     fn an_unknown_offer_is_an_error() {
-        assert_eq!(dock(&[Offer::action("warp_drive")], None, &Buttons::new(), &Gates::default()), Err(UnknownTile("warp_drive".into())));
+        assert_eq!(
+            dock(
+                &[Offer::action("warp_drive")],
+                None,
+                &Buttons::new(),
+                &Gates::default()
+            ),
+            Err(UnknownTile("warp_drive".into()))
+        );
     }
 
     #[test]
@@ -552,9 +872,17 @@ mod tests {
         let dock = dock(&everything(), None, &Buttons::new(), &Gates::default()).unwrap();
         assert_eq!(dock.step(Module::Quick, true), Module::Picture);
         assert_eq!(dock.step(Module::Quick, false), Module::Quick);
-        assert_eq!(dock.step(Module::Audio, true), Module::Pc, "Clips is skipped while it has nothing");
+        assert_eq!(
+            dock.step(Module::Audio, true),
+            Module::Pc,
+            "Clips is skipped while it has nothing"
+        );
         assert_eq!(dock.step(Module::Power, true), Module::Power);
-        assert_eq!(dock.step(Module::Clips, true), Module::Quick, "a module that is not shown starts over");
+        assert_eq!(
+            dock.step(Module::Clips, true),
+            Module::Quick,
+            "a module that is not shown starts over"
+        );
     }
 
     #[test]
@@ -573,28 +901,73 @@ mod tests {
         assert_eq!(placement(FormFactor::Phone, 673.0, 841.0), Placement::Dock);
         assert_eq!(placement(FormFactor::Phone, 841.0, 673.0), Placement::Dock);
         assert_eq!(placement(FormFactor::Phone, 852.0, 393.0), Placement::Dock);
-        assert_eq!(placement(FormFactor::Handheld, 1280.0, 720.0), Placement::Dock);
+        assert_eq!(
+            placement(FormFactor::Handheld, 1280.0, 720.0),
+            Placement::Dock
+        );
         assert_eq!(placement(FormFactor::Tv, 960.0, 540.0), Placement::Dock);
-        assert_eq!(placement(FormFactor::Desktop, 1280.0, 800.0), Placement::Dock);
-        assert_eq!(placement(FormFactor::Desktop, 480.0, 900.0), Placement::Sheet);
+        assert_eq!(
+            placement(FormFactor::Desktop, 1280.0, 800.0),
+            Placement::Dock
+        );
+        assert_eq!(
+            placement(FormFactor::Desktop, 480.0, 900.0),
+            Placement::Sheet
+        );
     }
 
     #[test]
     fn closed_costs_nothing_and_open_blurs_only_when_allowed() {
-        let live = Live { tier: Tier::Live, blur_available: true, power_save: false, thermal_severe: false, high_contrast: false };
+        let live = Live {
+            tier: Tier::Live,
+            blur_available: true,
+            power_save: false,
+            thermal_severe: false,
+            high_contrast: false,
+        };
         assert_eq!(surface(false, &live), None);
         assert_eq!(surface(true, &live), Some(Surface::Blurred));
         for dropped in [
-            Live { blur_available: false, ..live },
-            Live { power_save: true, ..live },
-            Live { thermal_severe: true, ..live },
-            Live { tier: Tier::Baked, ..live },
+            Live {
+                blur_available: false,
+                ..live
+            },
+            Live {
+                power_save: true,
+                ..live
+            },
+            Live {
+                thermal_severe: true,
+                ..live
+            },
+            Live {
+                tier: Tier::Baked,
+                ..live
+            },
         ] {
             assert_eq!(surface(true, &dropped), Some(Surface::Baked), "{dropped:?}");
             assert_eq!(surface(false, &dropped), None);
         }
-        assert_eq!(surface(true, &Live { high_contrast: true, ..live }), Some(Surface::Solid));
-        assert_eq!(surface(true, &Live { tier: Tier::Solid, ..live }), Some(Surface::Solid));
+        assert_eq!(
+            surface(
+                true,
+                &Live {
+                    high_contrast: true,
+                    ..live
+                }
+            ),
+            Some(Surface::Solid)
+        );
+        assert_eq!(
+            surface(
+                true,
+                &Live {
+                    tier: Tier::Solid,
+                    ..live
+                }
+            ),
+            Some(Surface::Solid)
+        );
     }
 
     #[test]
@@ -617,12 +990,32 @@ mod tests {
 
     #[test]
     fn drawer_tabs_group_offers_and_clamp_steps() {
-        let full = dock(&everything(), Some(1), &Buttons::new(), &Gates { stream_dvr: true, ..Gates::default() }).unwrap();
-        assert_eq!(full.tabs(), [DrawerTab::Quick, DrawerTab::Picture, DrawerTab::Audio, DrawerTab::ControlsPc]);
+        let full = dock(
+            &everything(),
+            Some(1),
+            &Buttons::new(),
+            &Gates {
+                stream_dvr: true,
+                ..Gates::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            full.tabs(),
+            [
+                DrawerTab::Quick,
+                DrawerTab::Picture,
+                DrawerTab::Audio,
+                DrawerTab::ControlsPc
+            ]
+        );
         assert_eq!(full.tab_of("keyboard"), Some(DrawerTab::Quick));
         assert_eq!(full.tab_of("bitrate"), Some(DrawerTab::Picture));
         assert_eq!(full.tab_of("microphone"), Some(DrawerTab::Audio));
-        assert_eq!(full.tab_of("onscreen_controls"), Some(DrawerTab::ControlsPc));
+        assert_eq!(
+            full.tab_of("onscreen_controls"),
+            Some(DrawerTab::ControlsPc)
+        );
         assert_eq!(full.tab_of("host_status"), Some(DrawerTab::ControlsPc));
         assert_eq!(full.tab_of("guests"), Some(DrawerTab::ControlsPc));
         assert_eq!(full.tab_of("reconnect"), Some(DrawerTab::ControlsPc));
@@ -630,19 +1023,72 @@ mod tests {
         assert_eq!(full.step_tab(DrawerTab::Quick, false), DrawerTab::Quick);
         assert_eq!(full.step_tab(DrawerTab::Quick, true), DrawerTab::Picture);
         assert_eq!(full.step_tab(DrawerTab::Audio, true), DrawerTab::ControlsPc);
-        assert_eq!(full.step_tab(DrawerTab::ControlsPc, true), DrawerTab::ControlsPc);
+        assert_eq!(
+            full.step_tab(DrawerTab::ControlsPc, true),
+            DrawerTab::ControlsPc
+        );
         assert_eq!(full.tab_pages(DrawerTab::ControlsPc).len(), 4);
 
         // Without audio or picture offers, Quick steps directly to Controls & PC.
-        let minimal = dock(&[Offer::action("keyboard"), Offer::action("reconnect"), Offer::action("disconnect")], None, &Buttons::new(), &Gates::default()).unwrap();
+        let minimal = dock(
+            &[
+                Offer::action("keyboard"),
+                Offer::action("reconnect"),
+                Offer::action("disconnect"),
+            ],
+            None,
+            &Buttons::new(),
+            &Gates::default(),
+        )
+        .unwrap();
         assert_eq!(minimal.tabs(), [DrawerTab::Quick, DrawerTab::ControlsPc]);
-        assert_eq!(minimal.step_tab(DrawerTab::Quick, true), DrawerTab::ControlsPc);
+        assert_eq!(
+            minimal.step_tab(DrawerTab::Quick, true),
+            DrawerTab::ControlsPc
+        );
         assert_eq!(minimal.step_tab(DrawerTab::Audio, true), DrawerTab::Quick);
 
         // Clips folds into Quick when Stream DVR is gated on.
-        let with_dvr = dock(&[Offer::action("keyboard"), Offer::action("save_clip")], None, &Buttons::new(), &Gates { stream_dvr: true, ..Gates::default() }).unwrap();
+        let with_dvr = dock(
+            &[Offer::action("keyboard"), Offer::action("save_clip")],
+            None,
+            &Buttons::new(),
+            &Gates {
+                stream_dvr: true,
+                ..Gates::default()
+            },
+        )
+        .unwrap();
         assert_eq!(with_dvr.tabs(), [DrawerTab::Quick]);
         assert_eq!(with_dvr.tab_of("save_clip"), Some(DrawerTab::Quick));
         assert_eq!(with_dvr.tab_pages(DrawerTab::Quick).len(), 2);
+
+        // 8.0 Control Center controls route cleanly to their tabs; local stream volume keeps Audio
+        // visible on every host even without mic or host audio capabilities.
+        let volume_only = dock(
+            &[
+                Offer::action("stream_volume"),
+                Offer::action("monitor_switch"),
+                Offer::action("privacy_curtain"),
+                Offer::action("disconnect"),
+            ],
+            None,
+            &Buttons::new(),
+            &Gates::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            volume_only.tabs(),
+            [DrawerTab::Picture, DrawerTab::Audio, DrawerTab::ControlsPc]
+        );
+        assert_eq!(volume_only.tab_of("stream_volume"), Some(DrawerTab::Audio));
+        assert_eq!(
+            volume_only.tab_of("monitor_switch"),
+            Some(DrawerTab::Picture)
+        );
+        assert_eq!(
+            volume_only.tab_of("privacy_curtain"),
+            Some(DrawerTab::ControlsPc)
+        );
     }
 }

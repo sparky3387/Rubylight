@@ -42,16 +42,17 @@ impl Poll {
 pub enum Pick {
     Apply(Remedy),
     UndoBitrate,
+    UndoWifiKeepAwake,
     UndoResolution,
 }
 
 /// What a pick asks of the stream.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// `POST /stream/doctor/apply`: the host's bitrate step-down.
-    HostApply,
-    /// `POST /stream/doctor/apply`: the undo of the host's trial with this id.
-    HostUndo(String),
+    /// `POST /stream/doctor/apply`: apply a host remedy (`BitrateStepdown` or `WifiKeepAwake`).
+    HostApply(RemedyId),
+    /// `POST /stream/doctor/apply`: undo the host's trial with this id.
+    HostUndo(RemedyId, String),
     /// The classic trial's step.
     Trial(TrialOffer),
     /// The stream size's mode change, to this mode.
@@ -70,15 +71,49 @@ pub struct DoctorV2 {
     pub(super) resized: Option<(Reconfigure, Reconfigure)>,
     /// The last read's failure, logged once.
     pub(super) read_error: Option<String>,
+    /// Cached SteamOS VRR overlay hint so open Doctor cards re-probe config at most every [`POLL_EVERY`].
+    pub(super) vrr_overlay_warning: Option<(bool, std::time::Instant, Option<String>)>,
 }
 
 impl DoctorV2 {
+    /// Returns the cached SteamOS VRR overlay warning for `vrr_active`, probing at most once per
+    /// [`POLL_EVERY`] so open Doctor draws do not read config files on every frame.
+    pub fn cached_vrr_overlay_warning(
+        &mut self,
+        vrr_active: bool,
+        now: std::time::Instant,
+        probe: impl FnOnce(bool) -> Option<String>,
+    ) -> Option<String> {
+        if !vrr_active {
+            self.vrr_overlay_warning = None;
+            return None;
+        }
+        if let Some((active, at, cached)) = &self.vrr_overlay_warning
+            && *active == vrr_active
+            && now.saturating_duration_since(*at) < POLL_EVERY
+        {
+            return cached.clone();
+        }
+        let value = probe(vrr_active);
+        self.vrr_overlay_warning = Some((vrr_active, now, value.clone()));
+        value
+    }
+
     /// The host's bitrate trial Undo returns from, while it may be undone.
     pub fn host_trial(&self) -> Option<&str> {
         let trials = &self.snapshot.as_ref()?.active_trials;
         trials
             .iter()
             .find(|trial| trial.remedy == RemedyId::BitrateStepdown && trial.can_undo)
+            .map(|trial| trial.trial_id.as_str())
+    }
+
+    /// The host's Wi-Fi keep-awake trial Undo returns from, while it may be undone.
+    pub fn host_keepawake_trial(&self) -> Option<&str> {
+        let trials = &self.snapshot.as_ref()?.active_trials;
+        trials
+            .iter()
+            .find(|trial| trial.remedy == RemedyId::WifiKeepAwake && trial.can_undo)
             .map(|trial| trial.trial_id.as_str())
     }
 
@@ -138,6 +173,14 @@ impl DoctorV2 {
                 }
                 None => trial == TrialOffer::Try && self.host_trial().is_none(),
             };
+        let keepawake_host = snapshot.and_then(|s| {
+            s.eligible_remedies
+                .iter()
+                .find(|remedy| remedy.id == RemedyId::WifiKeepAwake)
+        });
+        let wifi_keepawake = !self.applying
+            && keepawake_host.is_some_and(|remedy| remedy.configurable)
+            && self.host_keepawake_trial().is_none();
         let live = snapshot
             .and_then(|s| s.encoder.as_ref())
             .map_or(0, |encoder| encoder.live_bitrate_kbps);
@@ -145,6 +188,7 @@ impl DoctorV2 {
             bitrate,
             live_kbps: if live > 0 { live } else { stream_kbps },
             resize: resize && !self.applying,
+            wifi_keepawake,
         }
     }
 
@@ -152,10 +196,13 @@ impl DoctorV2 {
     /// (`trial`); none when it no longer applies.
     pub fn step(&self, pick: Pick, mode: Reconfigure, trial: TrialOffer) -> Option<Step> {
         match pick {
-            Pick::Apply(Remedy::BitrateStepdown { on_host: true, .. }) => Some(Step::HostApply),
+            Pick::Apply(Remedy::BitrateStepdown { on_host: true, .. }) => {
+                Some(Step::HostApply(RemedyId::BitrateStepdown))
+            }
             Pick::Apply(Remedy::BitrateStepdown { .. }) => {
                 (trial == TrialOffer::Try).then_some(Step::Trial(TrialOffer::Try))
             }
+            Pick::Apply(Remedy::WifiKeepAwake) => Some(Step::HostApply(RemedyId::WifiKeepAwake)),
             Pick::Apply(Remedy::ResolutionStepdown { width, height, .. }) => {
                 Some(Step::Mode(Reconfigure {
                     width: u16::try_from(width).ok()?,
@@ -163,11 +210,76 @@ impl DoctorV2 {
                     fps_millihz: mode.fps_millihz,
                 }))
             }
+            Pick::Apply(
+                Remedy::FallbackToHevc
+                | Remedy::RetryHardwareDecode
+                | Remedy::ResetVirtualDisplay
+                | Remedy::RetryConnection,
+            ) => None,
             Pick::UndoBitrate => match self.host_trial() {
-                Some(id) => Some(Step::HostUndo(id.to_owned())),
+                Some(id) => Some(Step::HostUndo(RemedyId::BitrateStepdown, id.to_owned())),
                 None => (trial == TrialOffer::Undo).then_some(Step::Trial(TrialOffer::Undo)),
             },
+            Pick::UndoWifiKeepAwake => self
+                .host_keepawake_trial()
+                .map(|id| Step::HostUndo(RemedyId::WifiKeepAwake, id.to_owned())),
             Pick::UndoResolution => self.resize_undo(mode).map(Step::Mode),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vrr_overlay_warning_cache_throttles_probes_within_poll_interval() {
+        let mut doctor = DoctorV2::default();
+        let t0 = Instant::now();
+        let probes = std::cell::Cell::new(0u32);
+        let probe = |active: bool| {
+            probes.set(probes.get() + 1);
+            active.then(|| "overlay off".to_owned())
+        };
+        assert_eq!(doctor.cached_vrr_overlay_warning(false, t0, probe), None);
+        assert_eq!(probes.get(), 0, "inactive VRR never probes");
+
+        assert_eq!(
+            doctor
+                .cached_vrr_overlay_warning(true, t0, probe)
+                .as_deref(),
+            Some("overlay off")
+        );
+        assert_eq!(probes.get(), 1);
+
+        // Rapid draws inside POLL_EVERY reuse the cached warning without probing again.
+        assert_eq!(
+            doctor
+                .cached_vrr_overlay_warning(true, t0 + POLL_EVERY / 2, probe)
+                .as_deref(),
+            Some("overlay off")
+        );
+        assert_eq!(probes.get(), 1);
+
+        // Once POLL_EVERY elapses, the next look refreshes.
+        assert_eq!(
+            doctor
+                .cached_vrr_overlay_warning(true, t0 + POLL_EVERY, probe)
+                .as_deref(),
+            Some("overlay off")
+        );
+        assert_eq!(probes.get(), 2);
+
+        // Turning VRR off clears the cache so re-enabling probes immediately.
+        assert_eq!(
+            doctor.cached_vrr_overlay_warning(false, t0 + POLL_EVERY, probe),
+            None
+        );
+        assert!(
+            doctor
+                .cached_vrr_overlay_warning(true, t0 + POLL_EVERY, probe)
+                .is_some()
+        );
+        assert_eq!(probes.get(), 3);
     }
 }

@@ -182,7 +182,12 @@ public class PyroWaveFrameWarpWiringTest {
         String core = read("../protocol/client/src/frame_warp.rs");
         assertTrue(core.contains("pub const FLAT: [f32; 4] = [0.0, 0.0, 1.0, 1.0];"));
         assertTrue(core.contains("pub const MIN_DEPTH: f32 = 0.25;"));
-        assertTrue(core.contains("pub fn source_homography(p: [f32; 2], shift: [f32; 2], lens: [f32; 4], cross: [f32; 2]) -> [f32; 2] {"));
+        String normalizedCore = core.replaceAll("\\s+", " ")
+                .replace("( ", "(")
+                .replace(", )", ")")
+                .replace(" )", ")");
+        assertTrue(normalizedCore.contains(
+                "pub fn source_homography(p: [f32; 2], shift: [f32; 2], lens: [f32; 4], cross: [f32; 2]) -> [f32; 2] {"));
         String[][] shaders = {
                 {"src/main/jni/vulkan/shaders/video_warp.frag", "picture", "pc.warpLens", "pc.warp", "pc.warpV2"},
                 {"src/main/assets/shaders/warp.frag", "picture", "lens", "warp", "uWarpV2"},
@@ -271,5 +276,33 @@ public class PyroWaveFrameWarpWiringTest {
         // Only Frame Warp holds a picture for redraws
         assertTrue(cpp.contains("if (!warpRedraws()) return;\n    std::lock_guard<std::mutex> lock(slotMutex);\n" +
                 "    schedule.hold(index);"));
+    }
+
+    // All three renderers disarm when the host stops Frame Warp at zero shift, and GlesUpscaler drains
+    // a waiting frame immediately when onRefresh retires a signaled fence.
+    @Test
+    public void allThreeRenderersDisarmAtZeroShiftAndGlesDrainsWaitingFrame() throws Exception {
+        assertTrue(GlesUpscaler.shouldDisarmZeroShift(0f, 0f, 0f, 0f));
+        assertFalse(GlesUpscaler.shouldDisarmZeroShift(0.25f, 0f, 0f, 0f));
+        assertFalse(GlesUpscaler.shouldDisarmZeroShift(0f, 0f, 1e-4f, 0f));
+
+        String gles = read("src/main/java/com/limelight/binding/video/GlesUpscaler.java");
+        assertTrue(gles.contains("if (fence != 0 && pollFenceNonBlocking() && frameAvailable) {\n"
+                + "            drawFrame();\n"
+                + "            return;\n"
+                + "        }"));
+        assertTrue(gles.contains("if (!active && shouldDisarmZeroShift(drawnShiftX, drawnShiftY, drawnCrossH01, drawnCrossH10)) {"));
+
+        String vulkan = read("src/main/jni/vulkan/vulkan_renderer_loop.cpp");
+        assertTrue(vulkan.contains("warpDrawn_.active = false;"));
+        assertTrue(vulkan.contains("pacer_.setPresentAhead(presentsAhead());"));
+
+        String pyro = read("src/main/jni/pyrowave-renderer/pyrowave_warp.cpp");
+        assertTrue(pyro.contains("warpDrawn.active = false;"));
+
+        String bridge = read("src/main/jni/vulkan/vulkan_bridge.cpp");
+        assertTrue(bridge.contains("if (!outputSurface) {\n        return 0;\n    }"));
+        assertTrue(bridge.contains("if (bytes) {\n            renderer->setHdrMode("));
+        assertTrue(bridge.contains("if (!renderer || !out || env->GetArrayLength(out) < 6) {"));
     }
 }

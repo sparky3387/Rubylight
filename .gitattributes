@@ -32,3 +32,9 @@ client/app/src/main/java/com/limelight/preferences/*Gen.java text eol=lf merge=r
 docs/configuration.md text eol=lf merge=rubylight-generated
 rust/core/config/src/config/*_gen.rs text eol=lf merge=rubylight-generated
 rust/web/src/lib/schema/*.gen.ts text eol=lf merge=rubylight-generated
+site/tokens.css text eol=lf merge=rubylight-generated
+client/app/src/main/res/drawable/ic_home_nightjar.xml text eol=lf merge=rubylight-generated
+client/app/src/main/res/values/design_tokens.xml text eol=lf merge=rubylight-generated
+client/protocol/desktop-ui/src/ui/design_tokens.rs text eol=lf merge=rubylight-generated
+client/protocol/desktop-ui/src/ui/design_tokens/looks.rs text eol=lf merge=rubylight-generated
+client/site/assets/design-tokens.css text eol=lf merge=rubylight-generated

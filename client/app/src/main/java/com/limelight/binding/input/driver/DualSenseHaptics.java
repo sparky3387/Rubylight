@@ -4,11 +4,16 @@ import com.limelight.LimeLog;
 
 import java.util.function.Consumer;
 
+/**
+ * Asynchronous USB audio playback and microphone capture worker driving DualSense waveform
+ * haptics, speaker, headphone audio, and mic streams.
+ */
 final class DualSenseHaptics implements AutoCloseable {
     private final DualSenseHapticsQueue queue = new DualSenseHapticsQueue();
     private final DualSenseUsbAudio audio;
     private final DualSenseHapticsQueue speaker = new DualSenseHapticsQueue();
     private final DualSenseHapticsQueue headphones = new DualSenseHapticsQueue();
+    private final byte[] headphoneScratch = new byte[960];
     private int headphoneSequence;
     interface Microphone {
         boolean enabled();
@@ -135,16 +140,18 @@ final class DualSenseHaptics implements AutoCloseable {
 
     void microphone(Microphone microphone) { this.microphone = microphone; }
     void speaker(int sequence, byte[] samples) { if (!stopped) speaker.offer(sequence, samples, System.nanoTime()); }
+    void speaker(int sequence, byte[] samples, int offset, int length) {
+        if (!stopped) speaker.offer(sequence, samples, offset, length, System.nanoTime());
+    }
     synchronized void headphones(short[] pcm, int length, float volume) {
         for (int offset = 0; offset < length;) {
             int count = Math.min(480, length - offset) & ~1;
             if (count == 0) break;
-            byte[] bytes = new byte[count * 2];
             for (int i = 0; i < count; i++) {
                 int sample = Math.round(pcm[offset + i] * volume);
-                bytes[i * 2] = (byte)sample; bytes[i * 2 + 1] = (byte)(sample >> 8);
+                headphoneScratch[i * 2] = (byte)sample; headphoneScratch[i * 2 + 1] = (byte)(sample >> 8);
             }
-            headphones.offer(headphoneSequence++, bytes, System.nanoTime()); offset += count;
+            headphones.offer(headphoneSequence++, headphoneScratch, 0, count * 2, System.nanoTime()); offset += count;
         }
     }
     private void capture() {

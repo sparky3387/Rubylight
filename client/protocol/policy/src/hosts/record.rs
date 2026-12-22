@@ -80,7 +80,7 @@ fn app_key(uuid: &str, id: i32) -> String {
 
 impl SharedHostFields {
     pub fn can_wake(&self) -> bool {
-        self.mac.is_some() || !self.wake_macs.is_empty() || !self.own_wake_macs.is_empty()
+        crate::wol::can_wake(self.mac.as_deref(), &self.wake_macs, &self.own_wake_macs)
     }
 
     pub fn set_alias(&mut self, text: &str) {

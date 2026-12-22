@@ -10,6 +10,9 @@ use std::time::{Duration, Instant};
 
 use crate::link_rate::LinkRate;
 
+/// Minimum interval between updates of the host's busy verdict.
+pub(crate) const BUSY_WINDOW: Duration = Duration::from_millis(500);
+
 /// The share of its bitrate in payload bytes that makes an H.26x stream busy.
 pub const BYTE_SHARE: f64 = 0.6;
 /// The same for PyroWave: its rate control holds each picture to one frame's
@@ -24,15 +27,20 @@ const LOG: usize = 1024;
 
 /// One slot per recent wire frame, written by the video sender only.
 ///
-/// A slot is two words, `frame << 32 | packets` and `wire_bytes << 32 | ms`
-/// (milliseconds since the log started). `head` counts the frames written and
-/// is stored last with release ordering, so a reader that loads it sees whole
-/// slots below it.
+/// Each slot pairs an even/odd seq-lock sequence counter with two payload
+/// words: `frame << 32 | packets` and `wire_bytes << 32 | ms` (milliseconds
+/// since the log started). `head` counts the frames written and is stored last
+/// with release ordering, so a reader that loads it sees whole slots below it.
+struct SentSlot {
+    seq: AtomicU64,
+    words: [AtomicU64; 2],
+}
+
 pub struct SentLog {
     started: Instant,
     head: AtomicU64,
     live: AtomicBool,
-    slots: Box<[[AtomicU64; 2]]>,
+    slots: Box<[SentSlot]>,
 }
 
 impl SentLog {
@@ -42,7 +50,10 @@ impl SentLog {
             head: AtomicU64::new(0),
             live: AtomicBool::new(false),
             slots: (0..LOG)
-                .map(|_| [AtomicU64::new(0), AtomicU64::new(0)])
+                .map(|_| SentSlot {
+                    seq: AtomicU64::new(0),
+                    words: [AtomicU64::new(0), AtomicU64::new(0)],
+                })
                 .collect(),
         }
     }
@@ -72,14 +83,21 @@ impl SentLog {
         let n = self.head.load(Ordering::Relaxed);
         let slot = &self.slots[n as usize % LOG];
         let ms = now.saturating_duration_since(self.started).as_millis() as u32;
-        slot[0].store(
+        let seq = (n / LOG as u64) * 2;
+        // Mark the slot odd (write in progress) and emit a release fence so
+        // any reader observing either word below via an acquire load also
+        // sees the odd sequence in the closing check.
+        slot.seq.store(seq + 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        slot.words[0].store(
             u64::from(frame) << 32 | u64::from(packets),
             Ordering::Relaxed,
         );
-        slot[1].store(
+        slot.words[1].store(
             u64::from(wire_bytes.min(u64::from(u32::MAX)) as u32) << 32 | u64::from(ms),
             Ordering::Relaxed,
         );
+        slot.seq.store(seq + 2, Ordering::Release);
         self.head.store(n + 1, Ordering::Release);
     }
 
@@ -92,14 +110,17 @@ impl SentLog {
         let first = (*cursor).max(head.saturating_sub(LOG as u64 - 2));
         for n in first..head {
             let slot = &self.slots[n as usize % LOG];
-            let (a, b) = (
-                slot[0].load(Ordering::Relaxed),
-                slot[1].load(Ordering::Relaxed),
-            );
-            // The slot words must be read before the head is read again; the
-            // fence keeps the relaxed loads above from moving below it.
-            fence(Ordering::Acquire);
-            if self.head.load(Ordering::Relaxed).wrapping_sub(n) >= LOG as u64 - 1 {
+            let expected = (n / LOG as u64) * 2 + 2;
+            let s1 = slot.seq.load(Ordering::Acquire);
+            if s1 != expected {
+                continue;
+            }
+            // Acquire word loads pair with `fence(Ordering::Release)` in
+            // `record` and prevent the closing `seq` check from hoisting.
+            let a = slot.words[0].load(Ordering::Acquire);
+            let b = slot.words[1].load(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Relaxed);
+            if s2 != s1 {
                 continue;
             }
             each(
@@ -186,7 +207,7 @@ impl LinkControl {
             return false;
         };
         let elapsed = now.saturating_duration_since(at);
-        if elapsed < Duration::from_millis(500) {
+        if elapsed < BUSY_WINDOW {
             return self.busy;
         }
         self.sample = Some((now, frames, bytes));
@@ -340,5 +361,25 @@ mod tests {
         link.busy(t0, 0, 0, period, 200_000, PYROWAVE_BYTE_SHARE);
         let t1 = t0 + Duration::from_secs(1);
         assert!(!link.busy(t1, 20, 25_000_000 / 3, period, 200_000, PYROWAVE_BYTE_SHARE));
+    }
+
+    #[test]
+    fn sent_log_seqlock_skips_in_progress_and_overwritten_slots() {
+        let started = Instant::now();
+        let log = SentLog::new(started);
+        log.set_live(true);
+        for frame in 0..5u32 {
+            log.record(frame, frame + 1, u64::from(frame + 10), started);
+        }
+        // Simulate an in-progress writer holding slot 2 at an odd seq-lock counter.
+        log.slots[2].seq.store(1, Ordering::Release);
+        // Simulate slot 3 having already been overwritten by a later lap.
+        log.slots[3].seq.store(4, Ordering::Release);
+
+        let mut cursor = 0;
+        let mut seen = Vec::new();
+        log.drain(&mut cursor, |f, p, b, _| seen.push((f, p, b)));
+        assert_eq!(seen, [(0, 1, 10), (1, 2, 11), (4, 5, 14)]);
+        assert_eq!(cursor, 5);
     }
 }

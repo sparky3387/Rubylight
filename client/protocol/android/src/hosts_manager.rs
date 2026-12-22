@@ -10,8 +10,8 @@ use std::time::Duration;
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass, JString};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jstring};
-use nightjar_core::hosts::manager::{HostManager, HostSnapshot, LinkAddOutcome};
 use nightjar_core::hosts::HostEntry;
+use nightjar_core::hosts::manager::{HostManager, HostSnapshot, LinkAddOutcome};
 use nightjar_core::http::ClientIdentity;
 use nightjar_policy::hosts::{EndpointSlot, HostReachState};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,34 @@ pub(crate) struct ManagedHostBridge {
     closed: Arc<AtomicBool>,
 }
 
+// Compare the target the player selected, both before network I/O and at save.
+// A local key can survive a DHCP move or a change to the pinned route.
+#[derive(Deserialize)]
+struct PairingSelection {
+    uuid: String,
+    server_id: String,
+    active: Option<EndpointSlot>,
+    pinned: Option<EndpointSlot>,
+    https_port: u16,
+    server_cert_b64: Option<String>,
+}
+
 impl ManagedHostBridge {
+    pub(super) fn pairing_target(&self, selection: &str) -> Option<HostSnapshot> {
+        let target: PairingSelection = serde_json::from_str(selection).ok()?;
+        let current = self.manager.get_snapshot(&target.uuid)?;
+        (current.entry.server_id() == target.server_id
+            && current.active_endpoint == target.active
+            && current.pinned_endpoint == target.pinned
+            && current.request_https_port() == target.https_port
+            && current
+                .entry
+                .server_certificate_der()
+                .map(|der| super::base64_encode(&der))
+                == target.server_cert_b64)
+            .then_some(current)
+    }
+
     fn shutdown_nonblocking(&self) {
         {
             let _q = lock(&self.events.0);
@@ -117,10 +144,7 @@ fn snapshot_to_dto(s: &HostSnapshot) -> JniSnapshotDto {
 }
 
 fn jbytes(env: &JNIEnv, arr: &JByteArray) -> Option<Vec<u8>> {
-    if arr.is_null() {
-        return None;
-    }
-    env.convert_byte_array(arr).ok()
+    crate::bridge::byte_array_vec(env, arr)
 }
 
 fn jb(v: bool) -> jboolean {
@@ -145,7 +169,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
         jstr(&mut env, &key_pem),
     ) {
         (Some(uid), Some(cert), Some(key)) if !uid.is_empty() => {
-            ClientIdentity::from_pem(&uid, &cert, &key).ok().map(Arc::new)
+            ClientIdentity::from_pem(&uid, &cert, &key)
+                .ok()
+                .map(Arc::new)
         }
         _ => None,
     };
@@ -359,7 +385,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
     let Ok(sha) = <[u8; 32]>::try_from(sha_vec) else {
         return new_jstring(&env, UNREACHABLE);
     };
-    let (outcome, snap) = bridge.manager.add_computer_for_link(input_to_entry(dto), sha);
+    let (outcome, snap) = bridge
+        .manager
+        .add_computer_for_link(input_to_entry(dto), sha);
     let code = match outcome {
         LinkAddOutcome::Added => 0,
         LinkAddOutcome::Unreachable => 1,
@@ -383,8 +411,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
     let Some(bridge) = HOST_MANAGERS.get(handle) else {
         return JNI_FALSE;
     };
-    let (Some(raw), Some(reply)) = (jstr(&mut env, &dto_json), jstr(&mut env, &internet_play_reply))
-    else {
+    let (Some(raw), Some(reply)) = (
+        jstr(&mut env, &dto_json),
+        jstr(&mut env, &internet_play_reply),
+    ) else {
         return JNI_FALSE;
     };
     let Ok(dto) = serde_json::from_str::<JniHostInputDto>(&raw) else {
@@ -443,17 +473,17 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
     uuid: JString,
     address: JString,
     port: jint,
-) {
+) -> jboolean {
     let Some(bridge) = HOST_MANAGERS.get(handle) else {
-        return;
+        return JNI_FALSE;
     };
     let Some(uuid) = jstr(&mut env, &uuid) else {
-        return;
+        return JNI_FALSE;
     };
     let slot = jstr(&mut env, &address)
         .filter(|a| !a.is_empty() && port > 0)
         .and_then(|a| EndpointSlot::new(&a, port.min(u16::MAX as i32) as u16));
-    let _ = bridge.manager.pin_address(&uuid, slot);
+    jb(bridge.manager.pin_address(&uuid, slot).unwrap_or(false))
 }
 
 #[unsafe(no_mangle)]
@@ -473,23 +503,23 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostManagerSetServerCertificate(
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostManagerSavePairing(
     mut env: JNIEnv,
     _: JClass,
     handle: jlong,
-    uuid: JString,
+    selection: JString,
     cert_der: JByteArray,
-) {
+) -> jboolean {
     let Some(bridge) = HOST_MANAGERS.get(handle) else {
-        return;
+        return JNI_FALSE;
     };
-    let Some(uuid) = jstr(&mut env, &uuid) else {
-        return;
+    let Some(selected) = jstr(&mut env, &selection).and_then(|s| bridge.pairing_target(&s)) else {
+        return JNI_FALSE;
     };
-    let pem = jbytes(&env, &cert_der).map(|b| nightjar_core::http::pem_encode_certificate(&b));
-    let _ = bridge
-        .manager
-        .set_server_certificate_pem(&uuid, pem.as_deref());
+    let Some(der) = jbytes(&env, &cert_der).filter(|bytes| !bytes.is_empty()) else {
+        return JNI_FALSE;
+    };
+    jb(bridge.manager.save_pairing(&selected, &der).is_ok())
 }
 
 #[unsafe(no_mangle)]
@@ -522,6 +552,22 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
         bridge
             .manager
             .reset_network_state(available != 0, at_ms.max(0) as u64);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostManagerPollNow(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    uuid: JString,
+) {
+    let Some(bridge) = HOST_MANAGERS.get(handle) else {
+        return;
+    };
+    if let Some(uuid) = jstr(&mut env, &uuid) {
+        // A manual check uses the saved PC's normal poll and event stream, bypassing its cooldown.
+        bridge.manager.poll_host(&uuid, true);
     }
 }
 
@@ -588,9 +634,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_hostMana
         return;
     };
     let reply = jstr(&mut env, &reply_json).filter(|s| !s.is_empty());
-    let _ = bridge
-        .manager
-        .import_internet_play(&uuid, reply.as_deref());
+    let _ = bridge.manager.import_internet_play(&uuid, reply.as_deref());
 }
 
 #[unsafe(no_mangle)]

@@ -184,8 +184,30 @@ pub(super) fn token_in_administrators(token: &OwnedHandle) -> Result<bool> {
             (buffer.len() * size_of::<usize>()) as u32,
             &mut needed,
         )?;
-        let groups = &*buffer.as_ptr().cast::<TOKEN_GROUPS>();
-        let groups = std::slice::from_raw_parts(groups.Groups.as_ptr(), groups.GroupCount as usize);
+        let groups_ptr = buffer.as_ptr().cast::<TOKEN_GROUPS>();
+        let count = (&raw const (*groups_ptr).GroupCount).read() as usize;
+        let groups_offset = std::mem::offset_of!(TOKEN_GROUPS, Groups);
+        let needed_bytes = groups_offset
+            .checked_add(
+                count
+                    .checked_mul(size_of::<SID_AND_ATTRIBUTES>())
+                    .ok_or_else(|| anyhow::anyhow!("token group count overflow"))?,
+            )
+            .ok_or_else(|| anyhow::anyhow!("token group buffer overflow"))?;
+        anyhow::ensure!(
+            needed_bytes <= buffer.len() * size_of::<usize>(),
+            "Windows returned truncated token groups"
+        );
+        let groups = if count == 0 {
+            &[]
+        } else {
+            let entries_ptr = buffer
+                .as_ptr()
+                .cast::<u8>()
+                .add(groups_offset)
+                .cast::<SID_AND_ATTRIBUTES>();
+            std::slice::from_raw_parts(entries_ptr, count)
+        };
         Ok(groups
             .iter()
             .any(|group| IsWellKnownSid(group.Sid, WinBuiltinAdministratorsSid).as_bool()))

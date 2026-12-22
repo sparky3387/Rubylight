@@ -4,9 +4,12 @@ import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.RectF;
+import android.os.SystemClock;
 import android.util.AttributeSet;
 import android.util.TypedValue;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewParent;
 import android.widget.LinearLayout;
 
 import androidx.core.content.res.ResourcesCompat;
@@ -20,17 +23,18 @@ import com.limelight.ui.Motion;
 import com.limelight.ui.Springs;
 
 /**
- * A settings preview card: a small drawn picture of what a choice does (a frame timeline, a tone curve,
- * a screen with bars), on the control surface with its 1 dp rim, over the card's own text. A setting's row shows the
- * picture of its current choice; its picker shows one card per choice, the chosen one in the amber container and the
- * focused one in the ring (SettingsPreviews). The picture is a few shapes drawn at run time: amber is what the choice
- * gives, neutral is the reference, high contrast draws lines only. Nothing moves at rest; a changed choice springs to
- * its new picture, or cuts with Reduce motion. The geometry is PreviewPacing, PreviewTone and PreviewScaling.
+ * A flagship interactive settings preview card: renders a calibrated studio visualizer (motion-target
+ * oscilloscope for Frame pacing, sunset HDR calibration plate with Before/After split loupe for HDR,
+ * or anodized monitor viewport for Video scaling) over the choice caption.
+ *
+ * Springs smoothly to new choices, animates fluidly at 60 fps while hovered/focused/interacted,
+ * supports direct horizontal touch/hover scrubbing on the HDR comparator, freezes cleanly when
+ * idle or under Reduced Motion, and drops to pure opaque line schematics in High Contrast.
  */
 public class SettingsPreviewCard extends LinearLayout {
     static final int NONE = -1, PACING = 0, TONE = 1, SCALING = 3;
-    /** Compact visual chip picture height over caption; sleeker density without losing diagram clarity. */
-    private static final float PICTURE_DP = 46f, PAD_DP = 10f, GAP_DP = 6f, CHIP_MIN_HEIGHT_DP = 84f;
+    /** Luxurious calibrated studio viewport height over caption while keeping pickers compact. */
+    private static final float PICTURE_DP = 64f, PAD_DP = 10f, GAP_DP = 8f, CHIP_MIN_HEIGHT_DP = 104f;
     // Material's disabled content opacity, as in color/text_on_surface.xml
     private static final float DISABLED_ALPHA = 0.38f;
 
@@ -47,6 +51,35 @@ public class SettingsPreviewCard extends LinearLayout {
     private int kind = NONE;
     private float from, to;
     private boolean chosen;
+
+    // Interactive motion / touch-scrub state (active only on focus/hover/scrub when motion is enabled).
+    private boolean hovering;
+    private boolean scrubbing;
+    private float downX, downY;
+    private long lastTickMs;
+    private boolean ticking;
+    private final Runnable ticker = new Runnable() {
+        @Override
+        public void run() {
+            if (!ticking || !isAttachedToWindow()) {
+                ticking = false;
+                return;
+            }
+            if (!shouldAnimateLive()) {
+                ticking = false;
+                lastTickMs = 0L;
+                return;
+            }
+            long now = SystemClock.uptimeMillis();
+            if (lastTickMs > 0L) {
+                float dt = Math.min(0.05f, Math.max(0f, (now - lastTickMs) / 1000f));
+                inks.phase = (inks.phase + dt) % 600f;
+            }
+            lastTickMs = now;
+            invalidate();
+            postOnAnimation(this);
+        }
+    };
 
     public SettingsPreviewCard(Context context, AttributeSet attrs) {
         super(context, attrs);
@@ -74,9 +107,10 @@ public class SettingsPreviewCard extends LinearLayout {
         int secondary = MaterialColors.getColor(context, com.google.android.material.R.attr.colorOnSurfaceVariant, 0xFFC7CDD9);
         int onChosen = MaterialColors.getColor(context, R.attr.glassOnSelected, label);
         inks.linesOnly = look == AppTheme.Look.HIGH_CONTRAST;
+        inks.dayTheme = look == AppTheme.Look.DAY;
+        inks.chosen = chosen;
         if (chosen) {
-            // On the ruby selected container the picture draws in its own crisp ink.
-            inks.accent = onChosen;
+            inks.accent = inks.linesOnly ? onChosen : 0xFFFF567E;
             inks.neutral = inks.linesOnly ? onChosen : secondary;
         } else {
             inks.accent = ResourcesCompat.getColor(getResources(), look == AppTheme.Look.DAY ? R.color.nj_day_color_moon_ink
@@ -131,7 +165,7 @@ public class SettingsPreviewCard extends LinearLayout {
         return to;
     }
 
-    /** The amber container of the chosen card in a picker. */
+    /** The Obsidian Ruby container of the chosen card in a picker. */
     void setChosen(boolean chosen) {
         if (this.chosen == chosen) return;
         this.chosen = chosen;
@@ -143,6 +177,32 @@ public class SettingsPreviewCard extends LinearLayout {
         return chosen;
     }
 
+    /** Current normalized Before/After split position (exposed for interactive scrubbing tests). */
+    float splitPosition() {
+        return inks.split;
+    }
+
+    private boolean shouldAnimateLive() {
+        return isEnabled() && !Motion.reduced(getContext()) && (hovering || isFocused() || scrubbing);
+    }
+
+    private void syncLiveAnimation() {
+        inks.interactive = hovering || isFocused() || scrubbing;
+        if (shouldAnimateLive()) {
+            if (!ticking && isAttachedToWindow()) {
+                ticking = true;
+                lastTickMs = SystemClock.uptimeMillis();
+                postOnAnimation(ticker);
+            }
+        } else {
+            ticking = false;
+            lastTickMs = 0L;
+            if (Motion.reduced(getContext())) inks.phase = 0f;
+            removeCallbacks(ticker);
+        }
+        invalidate();
+    }
+
     private void land() {
         if (spring != null && spring.isRunning()) spring.cancel();
         progress.setValue(1f);
@@ -151,19 +211,75 @@ public class SettingsPreviewCard extends LinearLayout {
     @Override
     protected void onDetachedFromWindow() {
         land();
+        ticking = false;
+        removeCallbacks(ticker);
         super.onDetachedFromWindow();
     }
 
     @Override
     public void setEnabled(boolean enabled) {
         super.setEnabled(enabled);
-        invalidate();
+        syncLiveAnimation();
     }
 
     @Override
     protected void drawableStateChanged() {
         super.drawableStateChanged();
-        invalidate();
+        syncLiveAnimation();
+    }
+
+    @Override
+    protected void onFocusChanged(boolean gainFocus, int direction, android.graphics.Rect previouslyFocusedRect) {
+        super.onFocusChanged(gainFocus, direction, previouslyFocusedRect);
+        syncLiveAnimation();
+    }
+
+    @Override
+    public boolean onHoverEvent(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_HOVER_ENTER || action == MotionEvent.ACTION_HOVER_MOVE) {
+            hovering = true;
+            if (kind == TONE && box.width() > 1f) {
+                inks.split = Math.max(0.12f, Math.min(0.88f, (event.getX() - box.left) / box.width()));
+            }
+            syncLiveAnimation();
+        } else if (action == MotionEvent.ACTION_HOVER_EXIT) {
+            hovering = false;
+            syncLiveAnimation();
+        }
+        return super.onHoverEvent(event);
+    }
+
+    @Override
+    public boolean onTouchEvent(MotionEvent event) {
+        if (kind == TONE && isEnabled() && box.width() > 1f) {
+            int action = event.getActionMasked();
+            if (action == MotionEvent.ACTION_DOWN && box.contains(event.getX(), event.getY())) {
+                downX = event.getX();
+                downY = event.getY();
+                scrubbing = false;
+            } else if (action == MotionEvent.ACTION_MOVE) {
+                float dx = Math.abs(event.getX() - downX);
+                float dy = Math.abs(event.getY() - downY);
+                if (!scrubbing && dx > 6f * inks.dp && dx > dy) {
+                    scrubbing = true;
+                    ViewParent parent = getParent();
+                    if (parent != null) parent.requestDisallowInterceptTouchEvent(true);
+                }
+                if (scrubbing) {
+                    inks.split = Math.max(0.12f, Math.min(0.88f, (event.getX() - box.left) / box.width()));
+                    syncLiveAnimation();
+                    return true;
+                }
+            } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                if (scrubbing) {
+                    scrubbing = false;
+                    syncLiveAnimation();
+                    return true;
+                }
+            }
+        }
+        return super.onTouchEvent(event);
     }
 
     @Override
@@ -217,6 +333,13 @@ public class SettingsPreviewCard extends LinearLayout {
             default:
                 PreviewScaling.draw(canvas, box, Math.round(from), Math.round(to), t, inks);
                 break;
+        }
+        // Subtle luminous selection indicator pip tucked in the top-right corner of the viewport bezel.
+        if (chosen && !inks.linesOnly) {
+            float dotX = box.right - 7f * inks.dp;
+            float dotY = box.top + 7f * inks.dp;
+            canvas.drawCircle(dotX, dotY, 4.5f * inks.dp, inks.fill(inks.rubyBright(), 0.34f));
+            canvas.drawCircle(dotX, dotY, 2.3f * inks.dp, inks.fill(inks.rubyBright(), 1f));
         }
     }
 }

@@ -142,8 +142,8 @@ test('Sessions is a page of its own under Advanced, polling the live streams eve
   const advanced = nav.slice(nav.indexOf('export const advanced'));
   assert.match(advanced, /path: '\/sessions',\s*label: 'Sessions'/);
   const app = source('App.svelte');
-  assert.match(app, /import Sessions from '\.\/pages\/Sessions\.svelte';/);
-  assert.match(app, /route\.path === '\/sessions'\) return Sessions;/);
+  assert.match(app, /Sessions: \(\) => import\('\.\/pages\/Sessions\.svelte'\),/);
+  assert.match(app, /route\.path === '\/sessions'\) return 'Sessions';/);
 });
 
 test('the page reads the history once and the live streams through the shared poll', () => {

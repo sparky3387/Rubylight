@@ -9,7 +9,7 @@ pub fn route_is_wireless(host_route_wireless: bool, client_wireless: bool) -> bo
 }
 
 /// The route ceiling, before startup and loss-responsive pacing. Wired/unknown
-/// routes allow up to 800 Mbps. Confirmed Wi-Fi retains twice the
+/// routes allow up to 800 Mbps. Confirmed Wi-Fi retains three times the
 /// encoder bitrate, allowing at least 25% headroom above packetized demand.
 /// Explicit limits retain the stream-bitrate floor, subject to the physical link.
 pub fn rate_bps(
@@ -89,7 +89,7 @@ pub fn rate_bps_following_client(
             .saturating_mul(1000)
             .max(u64::from(stream_kbps) * 1100)
     } else if wireless {
-        (u64::from(stream_kbps) * 2000)
+        (u64::from(stream_kbps) * 3000)
             .max(needed_bps.saturating_add(needed_bps / 4))
             .clamp(1_000_000, 800_000_000)
     } else {
@@ -97,7 +97,13 @@ pub fn rate_bps_following_client(
     };
     if link_bps > 0 {
         let cap = link_bps.saturating_mul(4) / 5;
-        let floor = client_floor_bps(stream_kbps, host_link_bps, client_link_bps);
+        let mut floor = client_floor_bps(stream_kbps, host_link_bps, client_link_bps);
+        // Only relax the client's 4/5 margin for automatic pacing when
+        // packet headers and parity still fit the measured path. A slower
+        // host port, an infeasible stream and a manual limit keep their caps.
+        if configured_kbps <= 0 && floor > 0 && needed_bps <= link_bps {
+            floor = floor.max(needed_bps);
+        }
         requested.min(cap.max(floor)).max(1)
     } else {
         requested
@@ -118,20 +124,23 @@ pub const SMALL_RECV_BUF_THRESHOLD_KIB: u32 = 1024;
 /// wired Shield TV Pro) full route pacing applies with zero artificial cap.
 pub const RECV_BUF_DRAIN_WINDOW: Duration = Duration::from_millis(16);
 
+/// Leave a quarter of a constrained socket free for packets still in flight.
+/// Use the same wire-byte allowance for the send rate and recovery pictures.
+fn recv_buf_burst_bytes(recv_buf_kib: u32) -> Option<u64> {
+    (1..SMALL_RECV_BUF_THRESHOLD_KIB)
+        .contains(&recv_buf_kib)
+        .then(|| u64::from(recv_buf_kib) * 1024 * 3 / 4)
+}
+
 /// Maximum burst-pacing rate in bps for a client that reported a small granted
 /// UDP receive buffer (`x-rl-video[0].recvBufKiB`), or `None` when unknown (`0`)
 /// or healthy (`>= SMALL_RECV_BUF_THRESHOLD_KIB`). Never drops below the
 /// stream's own steady-state wire demand (with 12.5% headroom / 1.1x encoder
 /// bitrate floor) so ordinary P-frames never queue on the host.
 pub fn recv_buf_pace_cap_bps(recv_buf_kib: u32, stream_kbps: u32, needed_bps: u64) -> Option<u64> {
-    if recv_buf_kib == 0 || recv_buf_kib >= SMALL_RECV_BUF_THRESHOLD_KIB {
-        return None;
-    }
-    let buf_bytes = u64::from(recv_buf_kib).saturating_mul(1024);
+    let burst = recv_buf_burst_bytes(recv_buf_kib)?;
     let window_ms = RECV_BUF_DRAIN_WINDOW.as_millis().max(1) as u64;
-    // 75% of buf_bytes in bits per second over RECV_BUF_DRAIN_WINDOW:
-    // buf_bytes * 8 * (3 / 4) * 1000 / window_ms = buf_bytes * 6000 / window_ms.
-    let budget_bps = buf_bytes.saturating_mul(6_000) / window_ms;
+    let budget_bps = burst * 8_000 / window_ms;
     let floor_bps = needed_bps
         .saturating_add(needed_bps / 8)
         .max(u64::from(stream_kbps).saturating_mul(1100))
@@ -200,8 +209,9 @@ pub fn above_120_fps(period: Duration) -> bool {
     !period.is_zero() && period < HIGH_HZ_PERIOD
 }
 
-/// The wire time of one batch: [`BATCH_WINDOW`], and above 120 fps no more than a quarter of the
-/// frame period, so a frame leaves in at least four paced batches.
+/// Limit a batch to 1 ms of wire time or a quarter period, whichever is
+/// shorter. The quarter-period bound takes effect above 250 Hz. A frame
+/// that needs less wire time can still fit in a single batch.
 pub fn batch_window(period: Duration) -> Duration {
     if above_120_fps(period) {
         BATCH_WINDOW.min(period / 4)
@@ -219,12 +229,23 @@ pub fn batch_payload_limit_for_period(
     maximum: usize,
     period: Duration,
 ) -> usize {
+    batch_payload_limit_for_period_with_overhead(bps, datagram, overhead(ipv6), maximum, period)
+}
+
+/// [`batch_payload_limit_for_period`] with an explicit per-packet wire overhead
+/// (a tunnelled peer's sealing included).
+pub fn batch_payload_limit_for_period_with_overhead(
+    bps: u64,
+    datagram: usize,
+    wire_overhead: usize,
+    maximum: usize,
+    period: Duration,
+) -> usize {
     let window = batch_window(period);
     if window == BATCH_WINDOW {
-        // The unchanged path: the same function, so not a byte differs.
-        return batch_payload_limit(bps, datagram, ipv6, maximum);
+        return batch_payload_limit_with_overhead(bps, datagram, wire_overhead, maximum);
     }
-    let wire_packet = datagram.saturating_add(overhead(ipv6)) as u64;
+    let wire_packet = datagram.saturating_add(wire_overhead) as u64;
     let window_ns = window.as_nanos().min(u128::from(u64::MAX)) as u64;
     let bytes = (u128::from(bps) * u128::from(window_ns) / 8_000_000_000) as u64;
     let packets = (bytes / wire_packet.max(1)).max(1);
@@ -244,8 +265,28 @@ pub fn startup_batch_payload_limit_for_period(
     maximum: usize,
     period: Duration,
 ) -> usize {
+    startup_batch_payload_limit_for_period_with_overhead(
+        frame,
+        bps,
+        datagram,
+        overhead(ipv6),
+        maximum,
+        period,
+    )
+}
+
+/// [`startup_batch_payload_limit_for_period`] with an explicit per-packet wire
+/// overhead (a tunnelled peer's sealing included).
+pub fn startup_batch_payload_limit_for_period_with_overhead(
+    frame: u32,
+    bps: u64,
+    datagram: usize,
+    wire_overhead: usize,
+    maximum: usize,
+    period: Duration,
+) -> usize {
     let cap = startup_batch_cap(frame, maximum);
-    batch_payload_limit_for_period(bps, datagram, ipv6, cap, period)
+    batch_payload_limit_for_period_with_overhead(bps, datagram, wire_overhead, cap, period)
 }
 
 /// Whether `payload` is a client control periodic ping (`type 4`, 8 bytes:
@@ -410,6 +451,17 @@ pub fn pyrowave_batch_limit(bps: u64, packet: usize, ipv6: bool) -> usize {
     batch_payload_limit(bps, packet, ipv6, 65_507.min(packet.saturating_mul(64)))
 }
 
+/// [`pyrowave_batch_limit`] with an explicit per-packet wire overhead (a
+/// tunnelled peer's sealing included), for callers that already counted it.
+pub fn pyrowave_batch_limit_with_overhead(bps: u64, packet: usize, wire_overhead: usize) -> usize {
+    batch_payload_limit_with_overhead(
+        bps,
+        packet,
+        wire_overhead,
+        65_507.min(packet.saturating_mul(64)),
+    )
+}
+
 /// Stable wire allowance for adaptation. Records include their headers and
 /// critical parity in the encoder budget. Legacy containers can add one
 /// four-byte length per eight-byte record, plus transport framing. Charge
@@ -420,6 +472,23 @@ pub fn pyrowave_wire_rate_bps(
     records: bool,
     period: Duration,
 ) -> u64 {
+    pyrowave_wire_rate_bps_for_header(
+        kbps,
+        packet_size,
+        records,
+        period,
+        crate::pyrowave::BASE_FRAME_HEADER_BYTES,
+    )
+}
+
+/// PyroWave wire allowance including the negotiated short frame header.
+pub fn pyrowave_wire_rate_bps_for_header(
+    kbps: u32,
+    packet_size: usize,
+    records: bool,
+    period: Duration,
+    header_bytes: usize,
+) -> u64 {
     let packet = packet_size.saturating_add(crate::pyrowave::WIRE_OVERHEAD) as f64;
     let minimum = (packet * 8. / period.as_secs_f64().max(0.000_001)).ceil() as u64;
     if records {
@@ -428,8 +497,8 @@ pub fn pyrowave_wire_rate_bps(
     let payload = packet_size.saturating_sub(16).max(1) as f64;
     let bytes = (f64::from(kbps) * 125. * period.as_secs_f64()).ceil();
     // The legacy container's packet count adds four bytes before the
-    // transport's eight-byte frame header. Both can cross a shard boundary.
-    let packets = ((bytes * 1.5 + 12.) / payload).ceil();
+    // negotiated frame header. Both can cross a shard boundary.
+    let packets = ((bytes * 1.5 + 4. + header_bytes as f64) / payload).ceil();
     ((packets * packet * 8. / period.as_secs_f64().max(0.000_001)).ceil() as u64).max(minimum)
 }
 
@@ -467,8 +536,18 @@ pub fn overhead(ipv6: bool) -> usize {
 /// further bounded by the user's payload limit. Always allow one datagram.
 /// Small batches protect downstream queues even when the host NIC is fast.
 pub fn batch_payload_limit(bps: u64, datagram: usize, ipv6: bool, maximum: usize) -> usize {
-    let wire_packet = datagram.saturating_add(overhead(ipv6)) as u64;
-    let packets = (bps / 8000 / wire_packet).max(1);
+    batch_payload_limit_with_overhead(bps, datagram, overhead(ipv6), maximum)
+}
+
+/// [`batch_payload_limit`] with an explicit per-packet wire overhead.
+pub fn batch_payload_limit_with_overhead(
+    bps: u64,
+    datagram: usize,
+    wire_overhead: usize,
+    maximum: usize,
+) -> usize {
+    let wire_packet = datagram.saturating_add(wire_overhead) as u64;
+    let packets = (bps / 8000 / wire_packet.max(1)).max(1);
     packets
         .saturating_mul(datagram as u64)
         .min(maximum as u64)
@@ -521,19 +600,62 @@ pub fn video_wire_rate_bps_for(
     ipv6: bool,
     fec_gf16: bool,
 ) -> u64 {
+    video_wire_rate_bps_with_extra(packetizer, stream_kbps, period, ipv6, fec_gf16, 0)
+}
+
+/// [`video_wire_rate_bps_for`] with `extra_overhead_bytes` charged per
+/// datagram beyond Ethernet/IP/UDP framing (for example a tunnel header).
+pub fn video_wire_rate_bps_with_extra(
+    packetizer: &crate::packet::VideoPacketizer,
+    stream_kbps: u32,
+    period: Duration,
+    ipv6: bool,
+    fec_gf16: bool,
+    extra_overhead_bytes: usize,
+) -> u64 {
+    video_wire_rate_bps_for_header(
+        packetizer,
+        stream_kbps,
+        period,
+        ipv6,
+        fec_gf16,
+        extra_overhead_bytes,
+        crate::pyrowave::BASE_FRAME_HEADER_BYTES,
+    )
+}
+
+/// Average frame demand with the negotiated frame header and per-datagram tunnel overhead.
+pub fn video_wire_rate_bps_for_header(
+    packetizer: &crate::packet::VideoPacketizer,
+    stream_kbps: u32,
+    period: Duration,
+    ipv6: bool,
+    fec_gf16: bool,
+    extra_overhead_bytes: usize,
+    header_bytes: usize,
+) -> u64 {
     let payload = (f64::from(stream_kbps) * 125. * period.as_secs_f64()).ceil() as usize;
-    video_frame_wire_rate_bps(packetizer, payload, period, ipv6, fec_gf16)
+    video_frame_wire_rate_bps_for_header(
+        packetizer,
+        payload,
+        period,
+        ipv6,
+        fec_gf16,
+        extra_overhead_bytes,
+        header_bytes,
+    )
 }
 
 fn gf16_frame_packets(
     packetizer: &crate::packet::VideoPacketizer,
     payload: usize,
+    header_bytes: usize,
 ) -> Option<usize> {
     let slice = crate::fec_gf16::slice_bytes(packetizer.packet_size)?;
     if !crate::fec_gf16::shard_bytes_ok(slice) {
         return None;
     }
-    let total_shards = (payload + crate::pyrowave::BASE_FRAME_HEADER_BYTES).div_ceil(slice);
+    let total_shards = (payload + header_bytes).div_ceil(slice);
     let fec = crate::fec_gf16::Gf16Fec {
         percentage: packetizer.fec_percent.min(100),
         minimum: packetizer.min_fec,
@@ -562,29 +684,67 @@ pub fn video_frame_wire_rate_bps(
     ipv6: bool,
     fec_gf16: bool,
 ) -> u64 {
+    video_frame_wire_rate_bps_with_extra(packetizer, payload, period, ipv6, fec_gf16, 0)
+}
+
+/// [`video_frame_wire_rate_bps`] with `extra_overhead_bytes` charged per
+/// datagram beyond Ethernet/IP/UDP framing (for example a tunnel header).
+pub fn video_frame_wire_rate_bps_with_extra(
+    packetizer: &crate::packet::VideoPacketizer,
+    payload: usize,
+    period: Duration,
+    ipv6: bool,
+    fec_gf16: bool,
+    extra_overhead_bytes: usize,
+) -> u64 {
+    video_frame_wire_rate_bps_for_header(
+        packetizer,
+        payload,
+        period,
+        ipv6,
+        fec_gf16,
+        extra_overhead_bytes,
+        crate::pyrowave::BASE_FRAME_HEADER_BYTES,
+    )
+}
+
+/// Wire demand for a single encoded frame with negotiated framing.
+pub fn video_frame_wire_rate_bps_for_header(
+    packetizer: &crate::packet::VideoPacketizer,
+    payload: usize,
+    period: Duration,
+    ipv6: bool,
+    fec_gf16: bool,
+    extra_overhead_bytes: usize,
+    header_bytes: usize,
+) -> u64 {
     if payload == 0 {
         return 0;
     }
     let packets: usize = if fec_gf16 {
-        gf16_frame_packets(packetizer, payload)
+        gf16_frame_packets(packetizer, payload, header_bytes)
     } else {
         None
     }
     .unwrap_or_else(|| {
         packetizer
-            .conventional_plan(payload)
+            .conventional_plan_for_header(payload, header_bytes)
             .layout
             .iter()
             .map(|(data, fec)| data + fec)
             .sum()
     });
     let datagram = packetizer.packet_size + 16 + if packetizer.key.is_some() { 32 } else { 0 };
-    (packets as f64 * (datagram + overhead(ipv6)) as f64 * 8. / period.as_secs_f64()).ceil() as u64
+    let wire_packet = datagram
+        .saturating_add(overhead(ipv6))
+        .saturating_add(extra_overhead_bytes);
+    (packets as f64 * wire_packet as f64 * 8. / period.as_secs_f64().max(1e-6)).ceil() as u64
 }
 
 /// Pace used to size and send a recovery picture (an IDR keyframe or
-/// reference-invalidation repair). Confirmed wireless routes cap recovery
-/// bursts to their 2x wireless `safe_bps` allowance unless an explicit
+/// reference-invalidation repair). Both the encoder and sender supply the
+/// safe rate for the recovery parity. Wireless and unmeasured WAN routes cap recovery
+/// bursts to their 3x wireless `safe_bps` allowance unless an explicit
 /// `configured_kbps` override is set, keeping clean-link P-frame headroom
 /// (up to 4x on unknown-link Wi-Fi) from inflating keyframes and flooding
 /// access-point queues.
@@ -592,9 +752,12 @@ pub fn recovery_pace_bps(
     pace_bps: u64,
     safe_bps: u64,
     configured_kbps: i64,
-    wireless: bool,
+    host_wireless: bool,
+    client_wireless: bool,
+    remote_unknown: bool,
 ) -> u64 {
-    if configured_kbps <= 0 && wireless {
+    if configured_kbps <= 0 && (route_is_wireless(host_wireless, client_wireless) || remote_unknown)
+    {
         pace_bps.min(safe_bps)
     } else {
         pace_bps
@@ -617,6 +780,30 @@ pub fn recovery_frame_cap(
     packet_size: usize,
     ipv6: bool,
 ) -> u64 {
+    recovery_frame_cap_for_receiver(
+        pace_bps,
+        bitrate_kbps,
+        period,
+        fec_percent,
+        packet_size,
+        ipv6,
+        0,
+    )
+}
+
+/// Like [`recovery_frame_cap`], but also fit a recovery picture into one
+/// receive burst when the client reports a small buffer. Two stream periods
+/// can span several socket drain windows (#291). Keep the two-frame quality
+/// floor even when that leaves a longer send. Pass zero for manual pacing.
+pub fn recovery_frame_cap_for_receiver(
+    pace_bps: u64,
+    bitrate_kbps: u32,
+    period: Duration,
+    fec_percent: usize,
+    packet_size: usize,
+    ipv6: bool,
+    recv_buf_kib: u32,
+) -> u64 {
     let average = f64::from(bitrate_kbps) * 125. * period.as_secs_f64();
     let minimum = two_frames(bitrate_kbps, period);
     let maximum = ((average * 8.).floor() as u64).max(minimum);
@@ -625,8 +812,11 @@ pub fn recovery_frame_cap(
     let payload = packet_size.saturating_sub(16).max(1) as f64;
     let wire = packet_size.saturating_add(48 + overhead(ipv6)) as f64;
     let expansion = wire / payload * (1. + fec_percent.min(100) as f64 / 100.);
-    let budget = pace_bps as f64 / 8. * period.as_secs_f64() * 2. / expansion;
-    (budget.floor() as u64).clamp(minimum, maximum)
+    let mut wire_budget = pace_bps as f64 / 8. * period.as_secs_f64() * 2.;
+    if let Some(burst) = recv_buf_burst_bytes(recv_buf_kib) {
+        wire_budget = wire_budget.min(burst as f64);
+    }
+    ((wire_budget / expansion).floor() as u64).clamp(minimum, maximum)
 }
 
 /// [`recovery_frame_cap`]'s `cap` held to `fec_whole`, the largest frame that
@@ -705,25 +895,78 @@ pub const STARTUP_ENOBUFS_FRAMES: u32 = 15;
 pub const STARTUP_ENOBUFS_WAIT: Duration = Duration::from_millis(30);
 
 /// Total transient `WSAENOBUFS` retry budget for one video frame (`frame` is
-/// the 1-based wire frame counter). Steady-state frames keep [`SEND_FRAME_WAIT`]
-/// even at high refresh rates so brief driver buffer exhaustion recovers without
-/// adding latency when the adapter accepts datagrams immediately.
-pub fn enobufs_frame_wait(frame: u32) -> Duration {
+/// the 1-based wire frame counter, `period` the frame interval). Startup
+/// frames keep the wider [`STARTUP_ENOBUFS_WAIT`]; steady-state frames wait
+/// at most one frame period ([`frame_send_wait`]), so brief driver buffer
+/// exhaustion recovers without holding a high-refresh frame past its
+/// successor, and adds no latency when the adapter accepts datagrams at once.
+pub fn enobufs_frame_wait(frame: u32, period: Duration) -> Duration {
     if (1..=STARTUP_ENOBUFS_FRAMES).contains(&frame) {
         STARTUP_ENOBUFS_WAIT
     } else {
-        SEND_FRAME_WAIT
+        frame_send_wait(period)
+    }
+}
+
+/// One picture's cumulative wait for socket space. Only a refusal starts the
+/// clock. Pacing between sends costs nothing, and alternating refusal types
+/// cannot spend the same picture period twice.
+#[derive(Debug)]
+pub struct FrameRetryBudget {
+    wait: Duration,
+    enobufs_wait: Duration,
+    blocked: Duration,
+    started: Option<Instant>,
+}
+
+impl FrameRetryBudget {
+    pub fn new(wait: Duration, enobufs_wait: Duration) -> Self {
+        Self {
+            wait,
+            enobufs_wait,
+            blocked: Duration::ZERO,
+            started: None,
+        }
+    }
+
+    /// Backoff and readiness polling for this refusal share one deadline.
+    pub fn deadline(&mut self, now: Instant, enobufs: bool) -> Instant {
+        let limit = if enobufs {
+            self.enobufs_wait
+        } else {
+            self.wait
+        };
+        *self.started.get_or_insert(now) + limit.saturating_sub(self.blocked)
+    }
+
+    /// Charge the wait even when it led to a successful retry.
+    pub fn finish_wait(&mut self, now: Instant) {
+        if let Some(started) = self.started.take() {
+            self.blocked += now.saturating_duration_since(started);
+        }
+    }
+
+    pub fn spent(&self) -> bool {
+        self.blocked >= self.wait.max(self.enobufs_wait)
     }
 }
 
 /// Whether the software pacer can defer to the host NIC's hardware TX line-rate
 /// clock without introducing 500 µs Windows timer overshoot jitter: only on a
 /// confirmed wired route with no manual cap when the active pace is already at
-/// least 80% (`4/5`, matching `rate_bps_following_client`'s wired ceiling) of the
-/// host NIC's physical link speed (never on loopback, Wi-Fi, or when a slower
-/// client link or congestion latch caps below host line rate).
+/// least 95% (`19/20`) of the host NIC's physical link speed (never on loopback,
+/// Wi-Fi, or when a slower client link or congestion latch caps below host line
+/// rate).
+///
+/// The threshold must stay above the default wired ceiling: 800 Mbps is exactly
+/// 80% of a 1 GbE link, so the former 80% gate engaged the bypass for every
+/// hint-less stock client on a gigabit route, leaving its bursts unpaced. At
+/// 95% the bypass only engages for a pace that derives from a measured or
+/// client-reported link (PyroWave's follow-client ceiling is 95% of the slower
+/// link), preserving the #211 timer-jitter motivation where the NIC clock
+/// really is the binding constraint.
 pub fn is_line_rate(bps: u64, route_bps: u64, wireless: bool, configured_kbps: i64) -> bool {
-    !wireless && configured_kbps <= 0 && route_bps > 0 && bps >= route_bps.saturating_mul(4) / 5
+    !wireless && configured_kbps <= 0 && route_bps > 0 && bps >= route_bps.saturating_mul(19) / 20
 }
 
 pub struct Pacer {
@@ -763,3 +1006,72 @@ impl Pacer {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod overhead_tests {
+    use super::*;
+
+    #[test]
+    fn startup_batch_payload_limit_with_overhead_accounts_for_tunnel_bytes() {
+        let datagram = 1_200;
+        let maximum = 64 * 1024;
+        let bps = 100_000_000;
+        let base_overhead = overhead(false);
+        let tunnel_overhead = base_overhead + 32;
+        for period in [
+            Duration::from_micros(16_667), // 60 Hz (1 ms window)
+            Duration::from_micros(2_000),  // 500 Hz (0.5 ms window)
+        ] {
+            assert_eq!(
+                startup_batch_payload_limit_for_period(10, bps, datagram, false, maximum, period),
+                startup_batch_payload_limit_for_period_with_overhead(
+                    10,
+                    bps,
+                    datagram,
+                    base_overhead,
+                    maximum,
+                    period,
+                )
+            );
+            let plain = startup_batch_payload_limit_for_period_with_overhead(
+                10,
+                bps,
+                datagram,
+                base_overhead,
+                maximum,
+                period,
+            );
+            let tunnelled = startup_batch_payload_limit_for_period_with_overhead(
+                10,
+                bps,
+                datagram,
+                tunnel_overhead,
+                maximum,
+                period,
+            );
+            assert!(
+                tunnelled <= plain,
+                "tunnel overhead must never enlarge batch limit: {tunnelled} > {plain}"
+            );
+            // Verify packet count matches window budget including tunnel overhead.
+            let window_ns = batch_window(period).as_nanos() as u64;
+            let bytes = (u128::from(bps) * u128::from(window_ns) / 8_000_000_000) as u64;
+            let expected_packets =
+                (bytes / datagram.saturating_add(tunnel_overhead) as u64).max(1) as usize;
+            assert_eq!(
+                tunnelled,
+                (expected_packets * datagram).min(maximum).max(datagram)
+            );
+        }
+        // First STARTUP_BATCH_FRAMES stay capped to STARTUP_BATCH_CAP_BYTES.
+        let startup = startup_batch_payload_limit_for_period_with_overhead(
+            1,
+            bps,
+            datagram,
+            tunnel_overhead,
+            maximum,
+            Duration::from_micros(16_667),
+        );
+        assert!(startup <= STARTUP_BATCH_CAP_BYTES);
+    }
+}

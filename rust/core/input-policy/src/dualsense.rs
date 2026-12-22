@@ -25,43 +25,8 @@ pub const TAIL_IDLE: Duration = Duration::from_millis(16);
 /// Upper age bound for flushing an idle tail: past this (e.g. after a driver stall or resume),
 /// discard the orphaned fragment instead of re-stamping it as fresh audio.
 pub const TAIL_MAX_AGE: Duration = Duration::from_millis(56);
-/// `dualsense_haptics_gain`: how strongly a game's own waveform haptics drive
-/// the composite DualSense's two actuators, as a multiple of what the game
-/// sent (0 to 4, 1 by default). Ordinary rumble and adaptive triggers are
-/// never scaled.
-pub const HAPTICS_GAIN: &str = "dualsense_haptics_gain";
-pub const HAPTICS_GAIN_DEFAULT: u16 = 100;
-pub const HAPTICS_GAIN_MAX: f64 = 4.;
 static SEQUENCES: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
 static SPEAKER_SEQUENCES: [AtomicU32; 16] = [const { AtomicU32::new(0) }; 16];
-
-/// `value` of [`HAPTICS_GAIN`] as percent of what the game sent, or `None`
-/// when it is not a multiple between 0 and 4.
-pub fn parse_haptics_gain(value: &str) -> Option<u16> {
-    let gain: f64 = butterpollo_config::config::number_text(value)
-        .parse()
-        .ok()?;
-    (gain.is_finite() && (0.0..=HAPTICS_GAIN_MAX).contains(&gain))
-        .then_some((gain * 100.).round() as u16)
-}
-
-/// [`HAPTICS_GAIN`] as the host reads it; a value the console would refuse is
-/// reported and leaves the game's own strength.
-pub fn haptics_gain(config: &butterpollo_config::config::Config) -> u16 {
-    let value = config.get(HAPTICS_GAIN, "1");
-    parse_haptics_gain(value).unwrap_or_else(|| {
-        butterpollo_config::config::invalid(HAPTICS_GAIN, value);
-        HAPTICS_GAIN_DEFAULT
-    })
-}
-
-/// Refuses a [`HAPTICS_GAIN`] value the host would not use.
-pub fn check_haptics_gain(value: &str) -> anyhow::Result<()> {
-    match parse_haptics_gain(value) {
-        Some(_) => Ok(()),
-        None => anyhow::bail!("{HAPTICS_GAIN} must be a multiple between 0 and {HAPTICS_GAIN_MAX}"),
-    }
-}
 
 pub struct DualSense {
     slot: u8,
@@ -78,13 +43,12 @@ pub struct DualSense {
     protocol: u8,
     mute: [u8; 2],
     volume: [[i16; 5]; 2],
+    volume_gains: [[f32; 2]; 2],
     rumble: Option<[u8; 4]>,
     rgb: Option<[u8; 3]>,
     triggers: [Option<[u8; 11]>; 2],
     pending: u8,
     waveform: bool,
-    /// `dualsense_haptics_gain` in percent of what the game sent.
-    haptics_gain: u16,
     packetizer: haptics::Packetizer,
     pcm: haptics::Queue,
     speaker_packetizer: haptics::Packetizer,
@@ -124,12 +88,12 @@ impl DualSense {
             protocol: 1,
             mute: [0; 2],
             volume: [[0; 5]; 2],
+            volume_gains: [[1.0; 2]; 2],
             rumble: None,
             rgb: None,
             triggers: [None; 2],
             pending: 0,
             waveform: false,
-            haptics_gain: HAPTICS_GAIN_DEFAULT,
             packetizer: Default::default(),
             pcm: Default::default(),
             speaker_packetizer: Default::default(),
@@ -215,12 +179,6 @@ impl DualSense {
             | (u8::from(self.triggers[0].is_some()) << 3)
             | (u8::from(self.triggers[1].is_some()) << 2);
         self.audio_pending = true;
-    }
-    /// `dualsense_haptics_gain`, in percent of what the game sent: applied
-    /// where the game's actuator channels become 0x5601 frames. Ordinary
-    /// rumble, lights and adaptive triggers keep the game's values.
-    pub fn set_haptics_gain(&mut self, percent: u16) {
-        self.haptics_gain = percent;
     }
     pub fn enumerated(&self) -> bool {
         self.hid_seen && self.audio_seen
@@ -428,7 +386,8 @@ impl DualSense {
     }
     fn input_report(&mut self) -> Vec<u8> {
         self.input[7] = self.input[7].wrapping_add(1);
-        let ticks = (self.epoch.elapsed().as_micros() / 3) as u32;
+        // DualSense rgucSensorTimestamp ticks at 3 MHz (3 ticks per microsecond).
+        let ticks = self.epoch.elapsed().as_micros().wrapping_mul(3) as u32;
         self.input[28..32].copy_from_slice(&ticks.to_le_bytes());
         self.input.to_vec()
     }
@@ -474,17 +433,21 @@ impl DualSense {
                 }
             }
         }
-        // Preserve partial audio controls independently of triggers and lights.
-        for (flag, src, target) in [(0x10, 5, 2), (0x20, 6, 3), (0x40, 7, 4), (0x80, 8, 5)] {
-            if bytes[1] & flag != 0 {
-                self.audio_output[0] |= flag;
-                self.audio_output[target] = bytes[src];
-                self.audio_pending = true;
-            }
-        }
-        for (flag, src, target) in [(1, 9, 6), (2, 10, 7)] {
-            if bytes[2] & flag != 0 {
-                self.audio_output[1] |= flag;
+        // Preserve partial audio controls independently of triggers and lights,
+        // only marking pending when a validity flag or byte actually changed.
+        for &(byte_idx, out_idx, flag, src, target) in &[
+            (1usize, 0usize, 0x10u8, 5usize, 2usize),
+            (1, 0, 0x20, 6, 3),
+            (1, 0, 0x40, 7, 4),
+            (1, 0, 0x80, 8, 5),
+            (2, 1, 0x01, 9, 6),
+            (2, 1, 0x02, 10, 7),
+        ] {
+            if bytes[byte_idx] & flag != 0
+                && ((self.audio_output[out_idx] & flag) == 0
+                    || self.audio_output[target] != bytes[src])
+            {
+                self.audio_output[out_idx] |= flag;
                 self.audio_output[target] = bytes[src];
                 self.audio_pending = true;
             }
@@ -707,6 +670,7 @@ impl Device for DualSense {
             }
             (2, 0, 1) if length == 2 => {
                 self.volume[control][channel] = i16::from_le_bytes([data[0], data[1]]);
+                self.volume_gains[control] = volume_gains(&self.volume[control]);
                 Some(vec![])
             }
             _ => None,
@@ -749,70 +713,107 @@ impl Device for DualSense {
                 return Some(vec![0; n]);
             }
             let mut samples = self.capture.read(n, Instant::now());
-            audio_volume(&mut samples, &self.volume[1], false);
+            audio_volume(&mut samples, self.volume_gains[1], false);
             return Some(samples);
         }
-        if self.audio_flags & controller_audio::PLAYBACK != 0 {
-            let mut stereo: Vec<_> = data
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .flat_map(|f| f[..4].iter().copied())
-                .collect();
-            audio_volume(&mut stereo, &self.volume[0], self.mute[0] != 0);
-            let now = Instant::now();
-            for samples in self.speaker_packetizer.push(&stereo, now) {
-                self.push_speaker_samples(samples, now);
+        let need_playback = self.audio_flags & controller_audio::PLAYBACK != 0;
+        let now = if need_playback || self.waveform {
+            Some(Instant::now())
+        } else {
+            None
+        };
+        if need_playback {
+            let now = now.unwrap();
+            let frames = data.as_chunks::<8>().0;
+            let mut packetizer = std::mem::take(&mut self.speaker_packetizer);
+            if frames.is_empty() {
+                packetizer.push_with(&[], now, |_| {});
+            } else {
+                let mut stereo = [0u8; 196];
+                for chunk in frames.chunks(49) {
+                    let len = copy_stereo_slice::<0>(chunk, &mut stereo);
+                    audio_volume(&mut stereo[..len], self.volume_gains[0], self.mute[0] != 0);
+                    packetizer.push_with(&stereo[..len], now, |samples| {
+                        self.push_speaker_samples(samples, now);
+                    });
+                }
             }
+            self.speaker_packetizer = packetizer;
         }
         if self.waveform {
             // Windows/game audio already applies volume. Preserve only the two
             // actuator channels byte-for-byte; speaker sound travels separately.
-            let mut stereo: Vec<_> = data
-                .as_chunks::<8>()
-                .0
-                .iter()
-                .flat_map(|frame| frame[4..8].iter().copied())
-                .collect();
-            actuator_gain(&mut stereo, self.haptics_gain);
-            let now = Instant::now();
-            for samples in self.packetizer.push(&stereo, now) {
-                self.push_pcm_samples(samples, now);
+            let now = now.unwrap();
+            let frames = data.as_chunks::<8>().0;
+            let mut packetizer = std::mem::take(&mut self.packetizer);
+            if frames.is_empty() {
+                packetizer.push_with(&[], now, |_| {});
+            } else {
+                let mut stereo = [0u8; 196];
+                for chunk in frames.chunks(49) {
+                    let len = copy_stereo_slice::<4>(chunk, &mut stereo);
+                    packetizer.push_with(&stereo[..len], now, |samples| {
+                        self.push_pcm_samples(samples, now);
+                    });
+                }
             }
+            self.packetizer = packetizer;
         }
         Some(vec![])
     }
 }
-fn audio_volume(samples: &mut [u8], volume: &[i16; 5], muted: bool) {
+fn copy_stereo_slice<const OFFSET: usize>(frames: &[[u8; 8]], out: &mut [u8; 196]) -> usize {
+    for (frame, dst) in frames.iter().zip(out.as_chunks_mut::<4>().0) {
+        dst.copy_from_slice(&frame[OFFSET..OFFSET + 4]);
+    }
+    frames.len() * 4
+}
+
+fn volume_gains(volume: &[i16; 5]) -> [f32; 2] {
+    std::array::from_fn(|channel| {
+        let db = (i32::from(volume[0]) + i32::from(volume[channel + 1])) as f32 / 256.;
+        if db == 0. {
+            1.0
+        } else {
+            10_f32.powf(db.clamp(-100., 40.) / 20.)
+        }
+    })
+}
+
+#[inline(always)]
+fn scale_s16(sample: i16, gain: f32) -> i16 {
+    let scaled = f32::from(sample) * gain;
+    if scaled >= 32767. {
+        32767
+    } else if scaled <= -32768. {
+        -32768
+    } else {
+        let v = f64::from(scaled);
+        (v + 0.5_f64.copysign(v)) as i16
+    }
+}
+
+fn audio_volume(samples: &mut [u8], gains: [f32; 2], muted: bool) {
     if muted {
         samples.fill(0);
         return;
     }
-    for channel in 0..2 {
-        let db = (i32::from(volume[0]) + i32::from(volume[channel + 1])) as f32 / 256.;
-        if db == 0. {
-            continue;
-        }
-        let gain = 10_f32.powf(db.clamp(-100., 40.) / 20.);
-        for frame in samples.as_chunks_mut::<4>().0 {
-            let at = channel * 2;
-            let sample = i16::from_le_bytes([frame[at], frame[at + 1]]);
-            let scaled = (f32::from(sample) * gain).round().clamp(-32768., 32767.) as i16;
-            frame[at..at + 2].copy_from_slice(&scaled.to_le_bytes());
-        }
-    }
-}
-/// Scales stereo S16LE actuator samples by `percent` of what the game sent,
-/// clipping at full scale. 100 leaves them untouched.
-fn actuator_gain(samples: &mut [u8], percent: u16) {
-    if percent == HAPTICS_GAIN_DEFAULT {
+    let [gl, gr] = gains;
+    if gl == 1.0 && gr == 1.0 {
         return;
     }
-    for sample in samples.as_chunks_mut::<2>().0 {
-        let value = i16::from_le_bytes([sample[0], sample[1]]);
-        let scaled = (i32::from(value) * i32::from(percent) / 100)
-            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
-        *sample = scaled.to_le_bytes();
+    if gl != 1.0 && gr != 1.0 {
+        for frame in samples.as_chunks_mut::<4>().0 {
+            let l = scale_s16(i16::from_le_bytes([frame[0], frame[1]]), gl).to_le_bytes();
+            let r = scale_s16(i16::from_le_bytes([frame[2], frame[3]]), gr).to_le_bytes();
+            *frame = [l[0], l[1], r[0], r[1]];
+        }
+    } else {
+        let (at, gain) = if gl != 1.0 { (0, gl) } else { (2, gr) };
+        for frame in samples.as_chunks_mut::<4>().0 {
+            let scaled = scale_s16(i16::from_le_bytes([frame[at], frame[at + 1]]), gain);
+            frame[at..at + 2].copy_from_slice(&scaled.to_le_bytes());
+        }
     }
 }
 fn usb_string(s: &str) -> Vec<u8> {

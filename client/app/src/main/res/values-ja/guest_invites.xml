@@ -13,13 +13,12 @@
     <string name="invite_connecting_hint">最大 1 分ほどかかることがあります。</string>
     <string name="invite_accepted_title">招待を受け入れました</string>
     <string name="invite_accepted">%1$s が一覧に追加されました。そこで誰かがプレイしているゲームに参加すると、その人が許可します。</string>
-    <string name="invite_make_failed">招待を作成できませんでした: %1$s</string>
     <string name="invite_title">インターネット経由で友達を招待</string>
-    <string name="invite_making">招待を作成しています…</string>
     <string name="invite_made">この招待は 1 人だけに送ってください。相手の Nightjar をゲストとして 1 回だけペアリングし、1 日有効です。</string>
     <string name="invite_copy">招待をコピー</string>
     <string name="invite_copied">招待をコピーしました</string>
     <string name="invite_share_text">Nightjar で私のゲームに参加して: このリンクを Nightjar で開くか、コピーして「PC を追加」に貼り付けてね。\n%1$s</string>
     <string name="invite_share">招待を共有</string>
     <string name="invite_this_pc">PC</string>
+    <string name="invite_make_failed_generic">招待を作成できませんでした。PC の電源が入っていてオンラインか確認して、もう一度お試しください。</string>
 </resources>

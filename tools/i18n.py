@@ -4,7 +4,7 @@ Spans all three localization surfaces in Rubylight / Nightjar:
   - Host JSONs:    rust/assets/locale/*.json (22 locales)
   - Desktop JSONL: client/protocol/desktop-config/src/strings/*.jsonl (14 tables, merge=union;
                    one ["english", "translated"] JSON array per line)
-  - Android XML:   client/app/src/main/res/values*/ (all 42 values* folders: base + TV + qualifiers)
+  - Android XML:   client/app/src/main/res/values*/ (base + TV + all resource qualifiers)
 
 Usage:
   python tools/i18n.py check [--surface all|host|desktop|android] [--strict-host] [--json]
@@ -87,6 +87,27 @@ DEFAULT_SAME_IN_ENGLISH = frozenset({
     'Ctrl', 'Shift', 'Enter', 'Del', 'OK', 'PIN', 'Co-op', 'Stereo', 'Codec',
     'Software', 'Video', 'Audio', 'PC', 'PCs', 'App', 'USB', 'PyroWave',
     'RTX HDR', 'RTX Video', 'V-Sync', 'Bitrate', 'Debug', 'Overlay', 'Mouse',
+})
+DEFAULT_ANDROID_SAME_IN_ENGLISH = frozenset({
+    'Xbox', 'PlayStation', 'Nintendo', 'HDR', 'CPU', 'GPU', 'Guide', 'Start',
+    'Radeon Anti-Lag', 'Radeon Chill', 'Radeon Boost', 'Radeon Image Sharpening',
+    'Enhanced Sync', 'Frame Rate Target Control', 'AMD Fluid Motion Frames',
+    'Radeon Super Resolution', 'NVIDIA GameStream', 'Ctrl', 'Shift', 'Ctrl+F',
+    'V-Sync', 'OK', 'Share / Misc', 'PIN', 'Co-op', 'Enter', 'Del', 'Stereo',
+    'Codec', 'Back / Select', 'Software', 'Video', 'Audio', 'Jitter', 'Offline',
+    'PCs', 'Streaming', 'App', 'Relay (DERP)', 'Store', 'Bitrate', 'Debug',
+    'Headset', 'Overlay', 'Frame pacing', 'Input-only', 'Mouse', 'X / West',
+    'Paddle 1', 'Paddle 2', 'Paddle 3', 'Paddle 4', 'Type', 'Options', 'Axes',
+    'Compact', 'Micro', 'Direct', 'Passphrase', 'Home', 'Upscaling', 'Folder',
+    'Layout', 'Logs', 'Link', '5.1 surround', '7.1 surround', '7.1.4 surround',
+    'Game Bar', 'Collection', 'Online', 'Desktop', 'Renderer', 'PC',
+    'Low Latency Mode', 'Smooth Motion', 'PyroWave', 'USB', 'Decoder', 'Image',
+    'System', 'Frame Warp', 'RTX HDR', 'RTX Video', 'Internet (IPv6)',
+    'Controller', 'Details', 'Standard', 'Genre', 'Genres', 'Vibration',
+    'Installation', 'Wake-on-LAN', 'Trackpad', 'Touchpad', 'Multi-touch',
+    'Steam Controller', 'Xbox One', 'Xbox 360 (ViGEmBus)', 'DualShock 4',
+    'DualSense (USB/IP)', 'Switch 2 Pro (USB/IP)', 'DualShock 4 (ViGEmBus)',
+    'Beacon · ES-DE · Daijisho · Pegasus',
 })
 DEFAULT_TIGHT_LABELS = frozenset({
     'addpc_button', 'applist_menu_cancel', 'crash_report_not_now',
@@ -598,6 +619,40 @@ def load_tight_labels(root):
     return set(re.findall(r'"([^"]+)"', m.group(1)))
 
 
+def load_android_same_in_english(root):
+    """Read SAME_IN_ENGLISH from TranslationResourcesTest.java (mirrors the desktop list)."""
+    java = root / ANDROID_TESTS_JAVA
+    if not java.is_file():
+        return set(DEFAULT_ANDROID_SAME_IN_ENGLISH)
+    text = java.read_text(encoding='utf-8')
+    m = re.search(r'SAME_IN_ENGLISH\s*=\s*Set\.of\((.*?)\);', text, re.S)
+    if not m:
+        return set(DEFAULT_ANDROID_SAME_IN_ENGLISH)
+    return set(re.findall(r'"([^"]+)"', m.group(1)))
+
+
+def android_is_long_prose(english):
+    """Long prose a translation may not leave in English (mirrors TranslationResourcesTest).
+
+    At least 20 characters and four words outside placeholders (so format-only strings and
+    unit labels never count), spanning at least two sentences or 90 characters. Single-sentence
+    hints under 90 characters are not flagged; German is exempt at the call sites.
+    """
+    text = english.strip()
+    if len(text) < 20:
+        return False
+    words = re.findall(r'[^\W\d_]+', ANDROID_PH_RE.sub(' ', text), flags=re.UNICODE)
+    if len(words) < 4:
+        return False
+    sentences = len(re.findall(r'[.!?]+(?=\s|$)', text))
+    return sentences >= 2 or len(text) >= 90
+
+
+def android_same_normalize(text):
+    """Fold Android escapes and the typographic apostrophe so copies compare equal."""
+    return android_unescape(text).replace('\u2019', "'")
+
+
 def android_placeholders(text):
     return sorted(m.group(0) for m in ANDROID_PH_RE.finditer(text))
 
@@ -694,6 +749,7 @@ def check_android(root):
         return {'folders': 0, 'base_locales': 0, 'tv_locales': 0, 'keys': 0, 'issues': [f'android: missing {ANDROID_REL}']}
 
     tight_labels = load_tight_labels(root)
+    same_in_english = load_android_same_in_english(root)
     all_values_dirs = sorted(d for d in res_dir.iterdir() if d.is_dir() and d.name.startswith('values'))
     base_dirs = {}
     tv_dirs = {}
@@ -710,7 +766,7 @@ def check_android(root):
         else:
             other_dirs.append(d)
 
-    # Validate XML well-formedness & LF across ALL qualifier values-* folders (all 42 folders covered!)
+    # Validate XML well-formedness and LF even in size- or version-specific folders.
     for d in other_dirs:
         _, dir_issues = load_android_dir(d)
         issues.extend(dir_issues)
@@ -756,6 +812,10 @@ def check_android(root):
                     )
                 if name in tight_labels and not fits_tight_label(eng, val):
                     issues.append(f'{where}: "{val}" is too long for tight label "{eng}"')
+                if (loc != 'de' and eng not in same_in_english
+                        and android_same_normalize(val) == android_same_normalize(eng)
+                        and android_is_long_prose(eng)):
+                    issues.append(f'{where}: long prose left in English: {eng!r}')
 
     # Check values-television/ vs 14 values-<lang>-television/
     tv_default_dir = res_dir / 'values-television'
@@ -788,6 +848,10 @@ def check_android(root):
                         issues.append(
                             f'{where}: placeholders {android_placeholders(val)} differ from {android_placeholders(eng)}'
                         )
+                    if (eng is not None and loc != 'de' and eng not in same_in_english
+                            and android_same_normalize(val) == android_same_normalize(eng)
+                            and android_is_long_prose(eng)):
+                        issues.append(f'{where}: long prose left in English: {eng!r}')
 
     return {
         'folders': len(all_values_dirs),

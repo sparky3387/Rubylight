@@ -49,6 +49,7 @@ pub unsafe extern "C" fn device_d0_exit(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::adapter::suspend();
+    crate::adapter::drain_assigns();
     crate::watchdog::pause();
     crate::monitor::suspend_capture();
     crate::direct_3d_device::retire_pool();
@@ -65,6 +66,7 @@ pub unsafe extern "C" fn device_release_hardware(
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::adapter::suspend();
+    crate::adapter::drain_assigns();
     crate::watchdog::pause();
     crate::monitor::cleanup_for_device_removal();
     crate::direct_3d_device::retire_pool();
@@ -96,8 +98,10 @@ pub unsafe extern "C" fn device_cleanup(_object: WDFOBJECT) {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     crate::adapter::suspend();
+    crate::adapter::drain_assigns();
     crate::watchdog::stop();
     crate::monitor::cleanup_for_device_removal();
+    crate::monitor::drop_retired_cursor_events();
     crate::direct_3d_device::retire_pool();
     crate::adapter::stop();
 }
@@ -146,10 +150,15 @@ unsafe fn fill_monitor_modes<M>(
             STATUS_SUCCESS
         };
     }
-    // SAFETY: the caller's buffer holds `in_count >= count` entries.
-    let out = unsafe { core::slice::from_raw_parts_mut(p_modes, count as usize) };
-    for (item, slot) in flatten(&modes).zip(out.iter_mut()) {
-        *slot = make(item.width, item.height, item.refresh_mhz);
+    if count > 0 {
+        if p_modes.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: `p_modes` is non-null and the caller's buffer holds `in_count >= count` entries.
+        let out = unsafe { core::slice::from_raw_parts_mut(p_modes, count as usize) };
+        for (item, slot) in flatten(&modes).zip(out.iter_mut()) {
+            *slot = make(item.width, item.height, item.refresh_mhz);
+        }
     }
     out_args.PreferredMonitorModeIdx = 0;
     STATUS_SUCCESS
@@ -160,15 +169,20 @@ pub unsafe extern "C" fn parse_monitor_description(
     p_in: *const iddcx::IDARG_IN_PARSEMONITORDESCRIPTION,
     p_out: *mut iddcx::IDARG_OUT_PARSEMONITORDESCRIPTION,
 ) -> NTSTATUS {
-    // SAFETY: the framework passes live in/out args, an EDID of `DataSize` bytes and room for
-    // `MonitorModeBufferInputCount` modes.
+    // SAFETY: the framework passes live in/out args, an EDID of `DataSize` bytes (when non-null)
+    // and room for `MonitorModeBufferInputCount` modes.
     unsafe {
         let in_args = &*p_in;
-        fill_monitor_modes(
+        let edid_bytes = if in_args.MonitorDescription.pData.is_null() {
+            &[]
+        } else {
             core::slice::from_raw_parts(
                 in_args.MonitorDescription.pData.cast::<u8>(),
                 in_args.MonitorDescription.DataSize as usize,
-            ),
+            )
+        };
+        fill_monitor_modes(
+            edid_bytes,
             in_args.MonitorModeBufferInputCount,
             in_args.pMonitorModes,
             &mut *p_out,
@@ -185,11 +199,16 @@ pub unsafe extern "C" fn parse_monitor_description2(
     // SAFETY: as for `parse_monitor_description`, with IDDCX_MONITOR_MODE2 entries.
     unsafe {
         let in_args = &*p_in;
-        fill_monitor_modes(
+        let edid_bytes = if in_args.MonitorDescription.pData.is_null() {
+            &[]
+        } else {
             core::slice::from_raw_parts(
                 in_args.MonitorDescription.pData.cast::<u8>(),
                 in_args.MonitorDescription.DataSize as usize,
-            ),
+            )
+        };
+        fill_monitor_modes(
+            edid_bytes,
             in_args.MonitorModeBufferInputCount,
             in_args.pMonitorModes,
             &mut *p_out,
@@ -234,7 +253,10 @@ unsafe fn fill_target_modes<M>(
         };
     }
     if count > 0 {
-        // SAFETY: the caller's buffer holds `in_count >= count` entries.
+        if p_modes.is_null() {
+            return STATUS_INVALID_PARAMETER;
+        }
+        // SAFETY: `p_modes` is non-null and the caller's buffer holds `in_count >= count` entries.
         let out = unsafe { core::slice::from_raw_parts_mut(p_modes, count as usize) };
         for (item, slot) in flatten(&modes).zip(out.iter_mut()) {
             *slot = make(item.width, item.height, item.refresh_mhz);
@@ -389,6 +411,14 @@ pub unsafe extern "C" fn assign_swap_chain(
         LowPart: render_adapter.LowPart,
         HighPart: render_adapter.HighPart,
     };
+    let Some(_assign) = crate::adapter::enter_assign() else {
+        dbglog!("[rlvd] assign_swap_chain: device not powered; deleting swap chain immediately");
+        // SAFETY: `swap_chain` is the framework's live swap chain handle.
+        unsafe {
+            call_unsafe_wdf_function_binding!(WdfObjectDelete, swap_chain as WDFOBJECT);
+        }
+        return STATUS_SUCCESS;
+    };
     let entry = crate::registry::find(|m| m.object() == Some(monitor));
     let requested_d3d12 = entry.as_ref().is_some_and(|m| m.wants_d3d12());
     let use_d3d12 = crate::entry::resolve_d3d12(requested_d3d12);
@@ -398,26 +428,30 @@ pub unsafe extern "C" fn assign_swap_chain(
         render_adapter.LowPart,
         if use_d3d12 { "D3D12" } else { "D3D11" }
     );
-    if let Some(m) = &entry {
-        drop(m.take_swap());
-    }
-    if let Some(device) = crate::direct_3d_device::pooled_device(luid, use_d3d12) {
-        if let Some(m) = &entry {
-            m.set_render_luid(luid);
+    let Some(entry) = entry.filter(|m| !m.is_gone()) else {
+        dbglog!("[rlvd] assign_swap_chain: departed monitor; deleting swap chain immediately");
+        // SAFETY: `swap_chain` is the framework's live swap chain handle.
+        unsafe {
+            call_unsafe_wdf_function_binding!(WdfObjectDelete, swap_chain as WDFOBJECT);
         }
+        return STATUS_SUCCESS;
+    };
+    drop(entry.take_swap());
+    if let Some(device) = crate::direct_3d_device::pooled_device(luid, use_d3d12) {
+        entry.set_render_luid(luid);
         let mut processor = crate::swap_chain_processor::SwapChainProcessor::new();
         processor.run(
             swap_chain,
             device,
             in_args.hNextSurfaceAvailable,
-            entry.as_ref().map(Arc::downgrade).unwrap_or_default(),
+            Arc::downgrade(&entry),
         );
-        match &entry {
-            Some(m) => {
-                drop(m.set_swap(processor));
-                m.on_swap_chain_assigned();
+        match entry.set_swap(processor) {
+            Ok(displaced) => {
+                drop(displaced);
+                entry.on_swap_chain_assigned();
             }
-            None => drop(processor),
+            Err(rejected) => drop(rejected),
         }
     } else {
         dbglog!("[rlvd] assign_swap_chain: no D3D device; deleting the swap chain for a retry");

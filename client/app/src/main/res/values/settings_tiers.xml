@@ -64,6 +64,7 @@
     </string-array>
     <string-array name="settings_tier_advanced" translatable="false">
         <item>checkbox_phone_performance_hints</item>
+        <item>list_decoder_cpu_warmup</item>
         <item>gpu_driver</item>
     </string-array>
     <string-array name="settings_tier_debug" translatable="false">

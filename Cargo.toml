@@ -1,5 +1,5 @@
 [workspace]
-members = ["rust/core/crypto", "rust/core/config", "rust/core/media-policy", "rust/core/input-policy", "rust/core/session", "rust/windows/abi", "rust/windows/pnp", "rust/windows/graphics", "rust/windows/display", "rust/windows/io", "rust/host", "rust/host/stream", "rust/host/webrtc", "rust/host/web", "rust/vulkan-layer", "rust/setup", "rust/drivers/rubylight-vdisplay-proto", "rust/drivers/rubylight-vgamepad-proto", "rust/probes", "tests/host", "tests/interop"]
+members = ["rust/core/crypto", "rust/core/config", "rust/core/media-policy", "rust/core/input-policy", "rust/core/session", "rust/windows/abi", "rust/windows/pnp", "rust/windows/graphics", "rust/windows/display", "rust/windows/io", "rust/host", "rust/host/stream", "rust/host/webrtc", "rust/host/web", "rust/vulkan-layer", "rust/setup", "rust/drivers/rubylight-vdisplay-proto", "rust/drivers/rubylight-vgamepad-proto", "rust/probes", "rust/mcp", "tests/host", "tests/interop"]
 # The virtual display and gamepad drivers build alone under the WDK toolchain: see
 # rust/drivers/rubylight-vdisplay and rust/drivers/rubylight-vgamepad.
 # The Windows service is a workspace of its own, so that its executable stays the same across
@@ -14,7 +14,7 @@ resolver = "3"
 rusty_enet = { path = "client/protocol/vendor/rusty_enet" }
 
 [workspace.package]
-version = "7.8.4"
+version = "8.0.1"
 edition = "2024"
 rust-version = "1.94"
 license = "GPL-3.0-only"

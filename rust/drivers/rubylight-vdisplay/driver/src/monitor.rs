@@ -53,11 +53,15 @@ pub struct Stats {
     pub surface_format: AtomicU32,
     pub acquired: AtomicU64,
     pub pushed: AtomicU64,
-    /// The current ring's textures are open on the rendering device.
-    pub ring_open: AtomicBool,
+    /// Generation of the frame ring currently open on the rendering device (`0` = none).
+    pub ring_open_gen: AtomicU32,
     /// Hardware cursor separation is currently armed and active on this monitor.
     pub hardware_cursor_active: AtomicBool,
 }
+
+/// Cursor events retired during `EvtDeviceReleaseHardware` and kept alive until WDF's
+/// `EvtCleanupCallback` finishes tearing down child `IDDCX_MONITOR` objects.
+static RETIRED_CURSOR_EVENTS: Mutex<Vec<Arc<OwnedHandle>>> = Mutex::new(Vec::new());
 
 pub struct Monitor {
     /// The process whose ADD created this monitor; every later verb must come from it.
@@ -195,13 +199,15 @@ impl Monitor {
         lock(&self.modes).clone()
     }
 
-    /// Install the worker for a fresh assignment. Returns what it displaced, or `proc` itself
-    /// once torn down, for the caller to drop (join) with no lock held.
-    #[must_use]
-    pub fn set_swap(&self, proc: SwapChainProcessor) -> Option<SwapChainProcessor> {
+    /// Install the worker for a fresh assignment. Returns `Ok(displaced)` on install, or
+    /// `Err(proc)` when torn down or not powered, for the caller to drop (join) with no lock held.
+    pub fn set_swap(
+        &self,
+        proc: SwapChainProcessor,
+    ) -> Result<Option<SwapChainProcessor>, SwapChainProcessor> {
         let mut slot = lock(&self.swap);
         if self.gone.load(Ordering::SeqCst) || !crate::adapter::powered() {
-            return Some(proc);
+            return Err(proc);
         }
         let displaced = slot.replace(proc);
         // Wake once installed so a ring change that raced before `set_swap` does not wait
@@ -209,7 +215,7 @@ impl Monitor {
         if let Some(p) = slot.as_ref() {
             p.wake();
         }
-        displaced
+        Ok(displaced)
     }
 
     #[must_use]
@@ -320,6 +326,37 @@ impl Monitor {
     /// worker outside any lock, and when `disarm` is true reverts IddCx to software cursor
     /// composition (skip during `EvtDeviceD0Exit` power transitions).
     pub fn clear_hardware_cursor_local(&self, generation: u32, disarm: bool) -> bool {
+        self.clear_hardware_cursor_with(generation, disarm, crate::hardware_cursor::disarm_ddi)
+    }
+
+    fn finish_removed_cursor_clear(
+        &self,
+        disarm: bool,
+        disarm_with: impl FnOnce(&Self, &OwnedHandle) -> bool,
+    ) -> bool {
+        if disarm && lock(&self.cursor).is_none() {
+            if self.cursor_ddi_armed.load(Ordering::Acquire) {
+                if let Some(ev) = self.cursor_event_existing() {
+                    return disarm_with(self, &ev);
+                }
+                self.note_cursor_ddi_disarmed();
+            } else {
+                self.note_cursor_ddi_disarmed();
+            }
+        } else {
+            self.stats
+                .hardware_cursor_active
+                .store(false, Ordering::Release);
+        }
+        true
+    }
+
+    fn clear_hardware_cursor_with(
+        &self,
+        generation: u32,
+        disarm: bool,
+        disarm_with: impl FnOnce(&Self, &OwnedHandle) -> bool,
+    ) -> bool {
         let removed = {
             let mut slot = lock(&self.cursor);
             let matches = slot
@@ -329,22 +366,7 @@ impl Monitor {
         };
         if let Some(cursor) = removed {
             drop(cursor);
-            if disarm && lock(&self.cursor).is_none() {
-                if self.cursor_ddi_armed.load(Ordering::Acquire) {
-                    if let Some(ev) = self.cursor_event_existing() {
-                        let _ = crate::hardware_cursor::disarm_ddi(self, &ev);
-                    } else {
-                        self.note_cursor_ddi_disarmed();
-                    }
-                } else {
-                    self.note_cursor_ddi_disarmed();
-                }
-            } else {
-                self.stats
-                    .hardware_cursor_active
-                    .store(false, Ordering::Release);
-            }
-            return true;
+            return self.finish_removed_cursor_clear(disarm, disarm_with);
         }
         // `suspend_capture` stops `self.cursor` with `disarm = false` during `EvtDeviceD0Exit`
         // to avoid invoking `IddCxMonitorSetupHardwareCursor` inside D0Exit. If a host clear
@@ -355,7 +377,7 @@ impl Monitor {
             && (generation == 0 || self.cursor_ddi_gen.load(Ordering::Acquire) == generation)
         {
             if let Some(ev) = self.cursor_event_existing() {
-                return crate::hardware_cursor::disarm_ddi(self, &ev);
+                return disarm_with(self, &ev);
             }
             self.note_cursor_ddi_disarmed();
             return true;
@@ -409,7 +431,7 @@ impl Monitor {
             }
             let displaced = slot.replace(Arc::new(ring));
             self.ring_gen.fetch_add(1, Ordering::AcqRel);
-            self.stats.ring_open.store(false, Ordering::Release);
+            self.stats.ring_open_gen.store(0, Ordering::Release);
             displaced
         };
         self.wake_swap();
@@ -425,7 +447,7 @@ impl Monitor {
             let mut slot = lock(&self.ring);
             let ring = slot.take()?;
             let seq = self.ring_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            self.stats.ring_open.store(false, Ordering::Release);
+            self.stats.ring_open_gen.store(0, Ordering::Release);
             (ring, seq)
         };
         self.wake_swap();
@@ -441,7 +463,7 @@ impl Monitor {
             }
             let ring = slot.take()?;
             let seq = self.ring_gen.fetch_add(1, Ordering::AcqRel) + 1;
-            self.stats.ring_open.store(false, Ordering::Release);
+            self.stats.ring_open_gen.store(0, Ordering::Release);
             (ring, seq)
         };
         self.wake_swap();
@@ -502,7 +524,7 @@ impl Monitor {
         let ring_generation = lock(&self.ring).as_ref().map_or(0, |r| r.generation);
         if ring_generation != 0 {
             flags |= control::MONITOR_RING;
-            if self.stats.ring_open.load(Ordering::Acquire) {
+            if self.stats.ring_open_gen.load(Ordering::Acquire) == ring_generation {
                 flags |= control::MONITOR_RING_OPEN;
             }
         }
@@ -569,12 +591,14 @@ pub(crate) fn depart(removed: Vec<Arc<Monitor>>) {
         m.teardown();
     }
     for m in removed {
+        let (id, owner) = (m.id, m.owner);
         if m.claim_departure()
             && let Some(object) = m.object()
         {
             // SAFETY: `object` arrived, and this call won its one departure claim.
             unsafe { wdk_iddcx::IddCxMonitorDeparture(object) };
         }
+        registry::release_departing(id, owner);
     }
 }
 
@@ -756,7 +780,8 @@ pub fn create_monitor(owner: u32, req: &AddRequest) -> Result<(u32, u32, u32, i3
     dbglog!("[rlvd] IddCxMonitorArrival(id={id}) -> {st:#x}");
     if !wdk_iddcx::nt_success(st) {
         monitor.state.store(DEPARTED, Ordering::Release);
-        remove_entry(&monitor);
+        let _ = registry::remove_entry(&monitor);
+        monitor.teardown();
         // SAFETY: `object` never arrived, so no departure ran on it, and only this thread
         // deletes it.
         unsafe {
@@ -765,28 +790,38 @@ pub fn create_monitor(owner: u32, req: &AddRequest) -> Result<(u32, u32, u32, i3
         return Err(st);
     }
 
-    // A removal that ran while the create was in flight marked or unlinked the monitor;
-    // nothing else will depart it, so undo it here.
-    let arrived = monitor
-        .state
-        .compare_exchange(CREATING, ARRIVED, Ordering::AcqRel, Ordering::Acquire)
-        .is_ok();
-    let linked = registry::find(|m| m.id == id).is_some_and(|m| Arc::ptr_eq(&m, &monitor));
-    if !arrived || !linked {
-        dbglog!("[rlvd] create_monitor(id={id}): cleared mid-create; departing it");
-        monitor.teardown();
-        if !arrived || monitor.claim_departure() {
-            // SAFETY: `object` arrived just above, and this is its one departure.
-            unsafe { wdk_iddcx::IddCxMonitorDeparture(object) };
-        }
-        return Err(crate::STATUS_NOT_FOUND);
-    }
     let arrival = Arrival {
         target_id: arrival_out.OsTargetId,
         luid_low: arrival_out.OsAdapterLuid.LowPart,
         luid_high: arrival_out.OsAdapterLuid.HighPart,
     };
     let _ = monitor.arrival.set(arrival);
+
+    // A removal that ran while the create was in flight marked or unlinked the monitor.
+    // If `!arrived`, `depart()` observed `CREATING -> DEPARTED` and skipped departure, so we
+    // depart it here. If `arrived && !linked`, the unlinking caller is actively running
+    // `depart()` (joining workers and calling `IddCxMonitorDeparture`), so we must not steal
+    // `claim_departure()` while its workers are still stopping.
+    let arrived = monitor
+        .state
+        .compare_exchange(CREATING, ARRIVED, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    let linked = registry::find(|m| m.id == id).is_some_and(|m| Arc::ptr_eq(&m, &monitor));
+    if !arrived {
+        dbglog!("[rlvd] create_monitor(id={id}): cleared mid-create; departing it");
+        registry::reserve_departing(id, owner);
+        monitor.teardown();
+        // SAFETY: `object` arrived just above, and this is its one departure.
+        unsafe { wdk_iddcx::IddCxMonitorDeparture(object) };
+        registry::release_departing(id, owner);
+        return Err(crate::STATUS_NOT_FOUND);
+    }
+    if !linked {
+        dbglog!(
+            "[rlvd] create_monitor(id={id}): unlinked after arrival; concurrent depart owns teardown"
+        );
+        return Err(crate::STATUS_NOT_FOUND);
+    }
     Ok((id, arrival.target_id, arrival.luid_low, arrival.luid_high))
 }
 
@@ -865,11 +900,24 @@ pub fn clear_all(owner: u32) {
 }
 
 /// Device removal: release every monitor's worker and ring without departing them; the
-/// framework tears the IddCx monitors down with the device.
+/// framework tears the IddCx monitors down with the device. Retain any armed cursor events
+/// until `EvtCleanupCallback` ([`drop_retired_cursor_events`]) so IddCx never signals a
+/// closed handle during child-monitor teardown.
 pub fn cleanup_for_device_removal() {
-    for m in registry::remove(|_| true) {
+    let removed = registry::remove(|_| true);
+    registry::clear_departing();
+    for m in removed {
+        if let Some(ev) = lock(&m.cursor_event).take() {
+            lock(&RETIRED_CURSOR_EVENTS).push(ev);
+        }
         m.teardown();
     }
+}
+
+/// Drop cursor notification events retained past `EvtDeviceReleaseHardware`, once WDF
+/// `EvtCleanupCallback` has completed child-object teardown.
+pub fn drop_retired_cursor_events() {
+    lock(&RETIRED_CURSOR_EVENTS).clear();
 }
 
 /// Sleep preserves the monitor's object, identity, mode history and lease. Only

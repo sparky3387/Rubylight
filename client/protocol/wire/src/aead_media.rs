@@ -15,12 +15,8 @@ use crate::crypto::{CbcKey, GcmKey};
 use crate::mic;
 use crate::packet::ControlCipher;
 use crate::spake2::{hkdf_expand_sha256, hkdf_extract_sha256};
-use aes_gcm::{
-    Aes128Gcm,
-    aead::{AeadInPlace, KeyInit},
-};
 use anyhow::{Result, bail};
-use chacha20poly1305::{ChaCha20Poly1305, Nonce as ChaChaNonce, Tag as ChaChaTag};
+use ring::aead::{AES_128_GCM, Aad, CHACHA20_POLY1305, LessSafeKey, Nonce, Tag, UnboundKey};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use zeroize::{Zeroize, Zeroizing};
@@ -106,14 +102,6 @@ impl MediaSuite {
         }
     }
 
-    pub const fn from_wire_id(id: u8) -> Option<Self> {
-        match id {
-            0 => Some(Self::Aes128Gcm),
-            1 => Some(Self::ChaCha20Poly1305),
-            _ => None,
-        }
-    }
-
     /// `SessionCiphers` / `x-rl-cipher` mask bit (`1` = AES-128-GCM, `2` = ChaCha20-Poly1305).
     pub const fn cipher_mask_bit(self) -> u8 {
         match self {
@@ -127,13 +115,6 @@ impl MediaSuite {
             CIPHER_MASK_AES_128_GCM => Some(Self::Aes128Gcm),
             CIPHER_MASK_CHACHA20_POLY1305 => Some(Self::ChaCha20Poly1305),
             _ => None,
-        }
-    }
-
-    pub const fn key_len(self) -> usize {
-        match self {
-            Self::Aes128Gcm => 16,
-            Self::ChaCha20Poly1305 => 32,
         }
     }
 
@@ -266,14 +247,18 @@ pub fn negotiate_session_cipher(
     SessionCipherPolicy::AuthenticatedAead(suite)
 }
 
-/// Pre-expanded ChaCha20-Poly1305 AEAD key (RFC 8439, 32-byte key, 12-byte nonce, 16-byte tag).
-pub struct ChaChaKey(ChaCha20Poly1305);
+/// Pre-expanded ChaCha20-Poly1305 AEAD key (RFC 8439, 32-byte key, 12-byte nonce, 16-byte tag),
+/// backed by `ring` for hardware/SIMD acceleration.
+pub struct ChaChaKey(Box<LessSafeKey>);
 
 impl ChaChaKey {
     pub fn new(key: &[u8; 32]) -> Self {
-        Self(ChaCha20Poly1305::new(key.into()))
+        let unbound = UnboundKey::new(&CHACHA20_POLY1305, key)
+            .expect("32-byte key is always valid for ChaCha20-Poly1305");
+        Self(Box::new(LessSafeKey::new(unbound)))
     }
 
+    #[inline]
     pub fn seal_in_place(
         &self,
         nonce: &[u8; NONCE_LEN],
@@ -282,9 +267,11 @@ impl ChaChaKey {
     ) -> Result<[u8; TAG_LEN]> {
         let tag = self
             .0
-            .encrypt_in_place_detached(ChaChaNonce::from_slice(nonce), aad, data)
+            .seal_in_place_separate_tag(Nonce::assume_unique_for_key(*nonce), Aad::from(aad), data)
             .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 encryption failed"))?;
-        Ok(tag.into())
+        let mut out = [0u8; TAG_LEN];
+        out.copy_from_slice(tag.as_ref());
+        Ok(out)
     }
 
     pub fn seal(
@@ -298,6 +285,7 @@ impl ChaChaKey {
         Ok((tag, buf))
     }
 
+    #[inline]
     pub fn open_in_place(
         &self,
         nonce: &[u8; NONCE_LEN],
@@ -305,14 +293,21 @@ impl ChaChaKey {
         tag: &[u8; TAG_LEN],
         data: &mut [u8],
     ) -> Result<()> {
-        self.0
-            .decrypt_in_place_detached(
-                ChaChaNonce::from_slice(nonce),
-                aad,
+        if self
+            .0
+            .open_in_place_separate_tag(
+                Nonce::assume_unique_for_key(*nonce),
+                Aad::from(aad),
+                Tag::from(*tag),
                 data,
-                ChaChaTag::from_slice(tag),
+                0..,
             )
-            .map_err(|_| anyhow::anyhow!("ChaCha20-Poly1305 authentication failed"))
+            .is_err()
+        {
+            data.zeroize();
+            bail!("ChaCha20-Poly1305 authentication failed");
+        }
+        Ok(())
     }
 
     pub fn open_into<'a>(
@@ -350,15 +345,18 @@ impl ChaChaKey {
     }
 }
 
-/// Unified 12-byte-nonce AEAD cipher over AES-128-GCM and ChaCha20-Poly1305.
+/// Unified 12-byte-nonce AEAD cipher over AES-128-GCM and ChaCha20-Poly1305,
+/// backed by `ring` for AES-NI / ARMv8 Crypto / SIMD acceleration.
 pub enum AeadCipher {
-    Aes128Gcm(Box<Aes128Gcm>),
+    Aes128Gcm(Box<LessSafeKey>),
     ChaCha20Poly1305(ChaChaKey),
 }
 
 impl AeadCipher {
     pub fn aes128_gcm(key: &[u8; 16]) -> Self {
-        Self::Aes128Gcm(Box::new(Aes128Gcm::new(key.into())))
+        let unbound = UnboundKey::new(&AES_128_GCM, key)
+            .expect("16-byte key is always valid for AES-128-GCM");
+        Self::Aes128Gcm(Box::new(LessSafeKey::new(unbound)))
     }
 
     pub fn chacha20_poly1305(key: &[u8; 32]) -> Self {
@@ -390,6 +388,7 @@ impl AeadCipher {
         }
     }
 
+    #[inline]
     pub fn seal_in_place(
         &self,
         nonce: &[u8; NONCE_LEN],
@@ -399,14 +398,21 @@ impl AeadCipher {
         match self {
             Self::Aes128Gcm(gcm) => {
                 let tag = gcm
-                    .encrypt_in_place_detached(nonce.into(), aad, data)
+                    .seal_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(*nonce),
+                        Aad::from(aad),
+                        data,
+                    )
                     .map_err(|_| anyhow::anyhow!("AES-128-GCM encryption failed"))?;
-                Ok(tag.into())
+                let mut out = [0u8; TAG_LEN];
+                out.copy_from_slice(tag.as_ref());
+                Ok(out)
             }
             Self::ChaCha20Poly1305(chacha) => chacha.seal_in_place(nonce, aad, data),
         }
     }
 
+    #[inline]
     pub fn open_in_place(
         &self,
         nonce: &[u8; NONCE_LEN],
@@ -415,9 +421,22 @@ impl AeadCipher {
         data: &mut [u8],
     ) -> Result<()> {
         match self {
-            Self::Aes128Gcm(gcm) => gcm
-                .decrypt_in_place_detached(nonce.into(), aad, data, tag.into())
-                .map_err(|_| anyhow::anyhow!("AES-128-GCM authentication failed")),
+            Self::Aes128Gcm(gcm) => {
+                if gcm
+                    .open_in_place_separate_tag(
+                        Nonce::assume_unique_for_key(*nonce),
+                        Aad::from(aad),
+                        Tag::from(*tag),
+                        data,
+                        0..,
+                    )
+                    .is_err()
+                {
+                    data.zeroize();
+                    bail!("AES-128-GCM authentication failed");
+                }
+                Ok(())
+            }
             Self::ChaCha20Poly1305(chacha) => chacha.open_in_place(nonce, aad, tag, data),
         }
     }
@@ -486,19 +505,6 @@ impl MediaKeys {
         };
         hkdf_expand_sha256(exporter, &[b"rl media h2c"], &mut keys.host_to_client);
         hkdf_expand_sha256(exporter, &[b"rl media c2h"], &mut keys.client_to_host);
-        keys
-    }
-
-    /// Derives directional secrets from a 16-byte RTSP launch `rikey` and session `context`
-    /// when a TLS exporter is unavailable.
-    pub fn from_rikey(rikey: &[u8; 16], suite: MediaSuite, context: &[u8]) -> Self {
-        let mut master = [0u8; 32];
-        let mut prk = [0u8; 32];
-        prk[..16].copy_from_slice(rikey);
-        hkdf_expand_sha256(&prk, &[b"rl rikey master", context], &mut master);
-        let keys = Self::derive(&master, suite);
-        master.zeroize();
-        prk.zeroize();
         keys
     }
 }
@@ -633,11 +639,6 @@ impl MediaSessionCrypto {
         let at = self.clear_len.min(wire.len());
         let (aad, rest) = wire.split_at_mut(at);
         Ok(at + self.open_media(seq, aad, rest)?)
-    }
-
-    /// Seals `buf` (`plaintext || TAG_LEN_scratch`) with explicit `aad`.
-    pub fn seal_media(&self, seq: u64, aad: &[u8], buf: &mut [u8]) -> Result<()> {
-        self.send.key(seq).seal(seq, aad, buf)
     }
 
     /// Opens `buf` (`ciphertext || tag`) in place with explicit `aad`, returning plaintext length.
@@ -987,8 +988,7 @@ impl ControlAeadCipher {
             }
             Self::ChaCha20Poly1305 { chacha } => {
                 let iv = Self::v2_iv(seq, origin);
-                let (head, body) = out.split_at_mut(24);
-                chacha.seal_in_place(&iv, &head[..8], body)?
+                chacha.seal_in_place(&iv, &[], &mut out[24..])?
             }
         };
         out[8..24].copy_from_slice(&tag);
@@ -1031,7 +1031,7 @@ impl ControlAeadCipher {
             }
             Self::ChaCha20Poly1305 { chacha } => {
                 let iv = Self::v2_iv(seq, peer_origin);
-                chacha.open_into(&iv, &packet[..8], tag, sealed, scratch)?
+                chacha.open_into(&iv, &[], tag, sealed, scratch)?
             }
         };
         if scratch.len() < 4 {
@@ -1206,7 +1206,9 @@ impl AudioAeadOpener {
 
 /// Gated audio packet crypto preserving legacy Moonlight AES-128-CBC when AEAD is not negotiated.
 pub enum AudioPacketCrypto {
-    Plain,
+    Plain {
+        seq: u16,
+    },
     LegacyCbc {
         cbc: Box<CbcKey>,
         key_id: u32,
@@ -1229,7 +1231,7 @@ impl AudioPacketCrypto {
         exporter_secret: Option<&[u8; 32]>,
     ) -> Self {
         if !encrypted {
-            return Self::Plain;
+            return Self::Plain { seq: 0 };
         }
         match policy {
             SessionCipherPolicy::LegacyMoonlight => Self::LegacyCbc {
@@ -1254,14 +1256,14 @@ impl AudioPacketCrypto {
     /// Seals an audio RTP packet using the negotiated mode.
     pub fn seal_rtp(&mut self, timestamp: u32, payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
         match self {
-            Self::Plain => {
+            Self::Plain { seq } => {
                 out.clear();
-                let seq = 0u16;
                 out.extend_from_slice(&[0x80, 97]);
                 out.extend_from_slice(&seq.to_be_bytes());
                 out.extend_from_slice(&timestamp.to_be_bytes());
                 out.extend_from_slice(&0u32.to_be_bytes());
                 out.extend_from_slice(payload);
+                *seq = seq.wrapping_add(1);
                 Ok(())
             }
             Self::LegacyCbc { cbc, key_id, seq } => {
@@ -1289,7 +1291,7 @@ impl AudioPacketCrypto {
             bail!("short RTP audio packet");
         }
         match self {
-            Self::Plain => {
+            Self::Plain { .. } => {
                 out.clear();
                 out.extend_from_slice(&datagram[12..]);
                 Ok(out.as_slice())
@@ -1431,6 +1433,14 @@ pub enum MicPacketCrypto {
     },
 }
 
+impl Drop for MicPacketCrypto {
+    fn drop(&mut self) {
+        if let Self::LegacyCbc { key, .. } = self {
+            key.zeroize();
+        }
+    }
+}
+
 impl MicPacketCrypto {
     pub fn from_policy(
         policy: SessionCipherPolicy,
@@ -1464,17 +1474,38 @@ impl MicPacketCrypto {
     pub fn seal_opus(&mut self, timestamp: u32, opus: &[u8], out: &mut Vec<u8>) -> Result<()> {
         match self {
             Self::LegacyCbc {
-                key,
+                cbc,
                 key_id,
                 single_pkcs7,
                 seq,
                 ..
             } => {
-                *out = if *single_pkcs7 {
-                    mic::seal_single(key, *key_id, *seq, timestamp, opus)
+                let iv = mic::iv(*key_id, *seq);
+                out.clear();
+                out.reserve(mic::HEADER + opus.len() + 32);
+                out.push(0);
+                out.push(mic::PACKET_TYPE_OPUS);
+                out.extend_from_slice(&seq.to_le_bytes());
+                out.extend_from_slice(&timestamp.to_le_bytes());
+                out.extend_from_slice(&mic::MAGIC.to_le_bytes());
+                if *single_pkcs7 {
+                    cbc.seal_append(&iv, opus, out);
                 } else {
-                    mic::seal(key, *key_id, *seq, timestamp, opus)
-                };
+                    let pad = (16 - opus.len() % 16) % 16;
+                    if pad == 0 {
+                        cbc.seal_append(&iv, opus, out);
+                    } else if opus.len() + pad <= mic::MAX_PACKET_BYTES {
+                        let mut stack = [0u8; mic::MAX_PACKET_BYTES];
+                        stack[..opus.len()].copy_from_slice(opus);
+                        stack[opus.len()..opus.len() + pad].fill(pad as u8);
+                        cbc.seal_append(&iv, &stack[..opus.len() + pad], out);
+                    } else {
+                        let mut padded = Vec::with_capacity(opus.len() + pad);
+                        padded.extend_from_slice(opus);
+                        padded.resize(opus.len() + pad, pad as u8);
+                        cbc.seal_append(&iv, &padded, out);
+                    }
+                }
                 *seq = seq.wrapping_add(1);
                 Ok(())
             }
@@ -1764,7 +1795,7 @@ mod tests {
             (5, 0x0206, b"input".to_vec())
         );
 
-        // ChaCha20 control isolates directions and authenticates envelope header.
+        // ChaCha20 control isolates directions and matches production ControlCipher empty AAD.
         let chacha_ctl = ControlAeadCipher::for_policy(
             SessionCipherPolicy::AuthenticatedAead(MediaSuite::ChaCha20Poly1305),
             &rikey,
@@ -1779,6 +1810,24 @@ mod tests {
             (11, 0x0200, b"ping".to_vec())
         );
         assert!(chacha_ctl.open(StreamRole::Client, &sealed).is_err());
+
+        // Plain audio RTP packets must advance the RTP sequence number per packet.
+        let mut plain_audio = AudioPacketCrypto::from_policy(
+            SessionCipherPolicy::LegacyMoonlight,
+            false,
+            &rikey,
+            0,
+            None,
+        );
+        let mut pkt = Vec::new();
+        let mut out_plain = Vec::new();
+        for expected_seq in 0..3u16 {
+            plain_audio
+                .seal_rtp(expected_seq as u32 * 5, b"pcm", &mut pkt)
+                .unwrap();
+            assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), expected_seq);
+            assert_eq!(plain_audio.open_rtp(&pkt, &mut out_plain).unwrap(), b"pcm");
+        }
     }
 
     #[test]
@@ -1804,19 +1853,33 @@ mod tests {
             b"opus-frame"
         );
 
-        let mut legacy_mic = MicPacketCrypto::from_policy(
-            SessionCipherPolicy::LegacyMoonlight,
-            &rikey,
-            0x5678,
-            true,
-            Some(&exporter),
-        );
-        assert!(!legacy_mic.is_aead());
-        legacy_mic.seal_opus(50, b"mic-frame", &mut pkt).unwrap();
-        assert_eq!(
-            legacy_mic.open_opus(&pkt, &mut plain).unwrap(),
-            b"mic-frame"
-        );
+        for single in [true, false] {
+            let mut legacy_mic = MicPacketCrypto::from_policy(
+                SessionCipherPolicy::LegacyMoonlight,
+                &rikey,
+                0x5678,
+                single,
+                Some(&exporter),
+            );
+            assert!(!legacy_mic.is_aead());
+            let mut buf = Vec::with_capacity(128);
+            let ptr = buf.as_ptr();
+            for (seq, sample) in [
+                (0u16, &b"mic-frame"[..]),
+                (1, &[0x42u8; 16]),
+                (2, &[0x33u8; 31]),
+            ] {
+                legacy_mic.seal_opus(50, sample, &mut buf).unwrap();
+                assert_eq!(buf.as_ptr(), ptr, "seal_opus must reuse output buffer");
+                let expected = if single {
+                    mic::seal_single(&rikey, 0x5678, seq, 50, sample)
+                } else {
+                    mic::seal(&rikey, 0x5678, seq, 50, sample)
+                };
+                assert_eq!(buf, expected);
+                assert_eq!(legacy_mic.open_opus(&buf, &mut plain).unwrap(), sample);
+            }
+        }
 
         // Authenticated AEAD audio & mic for both AES-128-GCM and ChaCha20-Poly1305.
         for suite in [MediaSuite::Aes128Gcm, MediaSuite::ChaCha20Poly1305] {

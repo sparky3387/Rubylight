@@ -2,24 +2,19 @@
 
 [Nightjar](../README.md) · [Download](../README.md#download) · [Settings reference](settings.md) · [Troubleshooting](TROUBLESHOOTING.md)
 
-Nightjar streams games from your PC to Android phones, tablets and handhelds, Android TV and Fire TV, iPhone and iPad, LG webOS TVs, and Windows, Linux and macOS computers. It works with any Moonlight-compatible host, such as Sunshine, Apollo, Vibepollo, Rubylight and NVIDIA GameStream, and turns on each host extension from the capabilities the host reports.
+Install Nightjar on the device you play from. It works with any Moonlight-compatible PC, including Sunshine, Apollo, Vibepollo, Rubylight and NVIDIA GameStream. Check [platform requirements](../README.md#requirements) for phones, handhelds, TVs and computers.
 
-Find your task below. Conventions used throughout:
-
-- The **PC** is the computer you stream from; the **host** is the streaming software running on it; **this device** is the one running Nightjar.
-- Settings are named exactly as they appear in the app, with their path: **Settings → Streaming → Recover interrupted streams**.
-- Where a feature depends on the host, the page names the capability it needs and the hosts known to provide it.
-- **Windows and Linux** in a page's text means the desktop app, which also runs on macOS; [Nightjar for macOS, Windows and Linux](../protocol/desktop/README.md#macos) says what differs on a Mac.
+The **PC** runs the game and the **host** software. **This device** runs Nightjar. Menu paths use the labels in the app, such as **Settings → Streaming → Recover interrupted streams**. Features depend on what each host offers and permits. Desktop instructions generally cover Windows, Linux and macOS. See [macOS differences](../protocol/desktop/README.md#macos).
 
 <a id="user-guide"></a>
 
 ## Get started
 
-New to Nightjar? Read the [quick start](quick-start.md): install a host, add the PC, pair and start the first stream.
+The [quick start](quick-start.md) walks you through adding a PC, pairing and starting your first stream.
 
 | I want to | Read |
 | --- | --- |
-| Install Nightjar | [Download](../README.md#download) · [Nightjar for macOS, Windows and Linux](../protocol/desktop/README.md) · [iOS and iPadOS](ios.md) · [Steam Deck and Linux handhelds](steam-deck.md) · [LG webOS TVs](webos.md) |
+| Install Nightjar | [Download](../README.md#download) · [Nightjar for macOS, Windows and Linux](../protocol/desktop/README.md) · [iOS and iPadOS](ios.md) · [Apple TV](tvos.md) · [Steam Deck and Linux handhelds](steam-deck.md) · [LG webOS TVs](webos.md) |
 | Stream for the first time | [Quick start](quick-start.md) |
 | Pair with a PIN, a one-time PIN or a QR code | [Pairing and permissions](pairing.md) |
 | Know what Nightjar can do with my host | [Features](features.md) · [Host feature support](PARITY-MATRIX.md) |
@@ -29,6 +24,7 @@ New to Nightjar? Read the [quick start](quick-start.md): install a host, add the
 | I want to | Read |
 | --- | --- |
 | Find my way around Home, a game's page and the PC's options | [Home and the session menu](console.md) |
+| Stream isolated Windows apps in Work mode | [Games and Work](console.md#games-and-work) |
 | Sync per-game profiles, settings and cover art across devices (Host Hub Sync) | [Features](features.md#library) · [Host feature support](PARITY-MATRIX.md) |
 | Use the 4-tab Control Center during a stream, or leave a game | [The Control Center](controls.md#the-control-center) · [Leaving a game](controls.md#leaving-a-game) |
 | Wake or put the PC to sleep, or install a host update with one tap | [Wake a sleeping PC](pairing.md#wake-a-sleeping-pc) · [The PC's power and host updates](console.md#the-pcs-power-and-host-updates) |
@@ -38,7 +34,7 @@ New to Nightjar? Read the [quick start](quick-start.md): install a host, add the
 | Start games from Beacon, ES-DE, Daijisho, Pegasus or the TV's home screen | [Launcher integrations](FRONTENDS.md) |
 | Share the clipboard, files, folders or USB devices with the PC | [Clipboard, files, folders and USB devices](sharing.md) |
 | Change how a setting, a profile or one game behaves | [Settings reference](settings.md) |
-| Run Nightjar on macOS (Own Space, VideoToolbox, MetalFX, KosmicKrisp PyroWave) | [Nightjar on macOS](../protocol/desktop/README.md#macos) · [MetalFX on macOS](macos-metalfx.md) |
+| Run Nightjar on macOS (Own Space, VideoToolbox, MetalFX, native Metal PyroWave) | [Nightjar on macOS](../protocol/desktop/README.md#macos) · [MetalFX on macOS](macos-metalfx.md) |
 | Use Nightjar on a TV, or with a screen reader | [On a TV](console.md#on-a-tv) · [Accessibility on Android](console.md#accessibility-on-android) · [Accessibility on Windows and Linux](console.md#accessibility-on-windows-and-linux) |
 
 ## Play anywhere
@@ -151,6 +147,6 @@ The desktop client ports the keyboard table, controller mapping, special key com
 
 Artwork is provided by [SteamGridDB](https://www.steamgriddb.com) and game facts (genres, themes, time to beat) by [IGDB.com](https://www.igdb.com), both with the player's own keys and neither bundled; their images and data stay under their services' terms. IGDB's API is free for non-commercial use under the Twitch Developer Services Agreement. Nightjar's client for both is its own, written from their public API documentation.
 
-Nightjar for macOS on Apple silicon bundles KosmicKrisp, the Vulkan-on-Metal driver from Mesa 26.2.7 by LunarG and the Mesa contributors (MIT), with SPIRV-Tools and SPIRV-Headers vulkan-sdk-1.4.357.0 (Apache-2.0 and the Khronos MIT-style license) and the Khronos Vulkan loader vulkan-sdk-1.4.357.0 (Apache-2.0); their license texts are in `Nightjar.app/Contents/Resources/Licenses`. The PyroWave library it bundles is Granite-based and carries a macOS build patch to Granite (MIT).
+On Apple silicon, Nightjar includes the native Metal PyroWave decoder and its MIT license in `Nightjar.app/Contents/Resources/Licenses/PyroWave-SDK-MIT`. Optional Vulkan builds bundle KosmicKrisp, the Vulkan-on-Metal driver from Mesa 26.2.7 by LunarG and the Mesa contributors (MIT), with SPIRV-Tools and SPIRV-Headers vulkan-sdk-1.4.357.0 (Apache-2.0 and the Khronos MIT-style license) and the Khronos Vulkan loader vulkan-sdk-1.4.357.0 (Apache-2.0); their license texts are in `Nightjar.app/Contents/Resources/Licenses`. The Vulkan build’s PyroWave library is Granite-based and carries a macOS build patch to Granite (MIT).
 
 Retain the bundled third-party notices when redistributing: [PyroWave, Granite, volk, libadrenotools and renderer credits](../app/src/main/assets/pyrowave_notices.txt), [AMD FSR 1.0 shaders (MIT)](../app/src/main/assets/NOTICE-FSR1.txt), and [Qualcomm SGSR 1 shaders (BSD-3-Clause)](../app/src/main/assets/NOTICE-SGSR1.txt). Native dependencies retain their license notices in the source submodules and vendored source directories. libadrenotools supplies the per-app Vulkan driver loader; it does not replace the Android system driver.

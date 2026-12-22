@@ -292,58 +292,57 @@ fn status(app: Option<&str>, streaming: bool) -> Status {
     Status {
         app: app.map(str::to_owned),
         streaming,
+        active: streaming,
     }
-}
-fn title(change: Option<Option<Notice>>) -> Option<&'static str> {
-    change.expect("a change").map(|(title, _)| title)
 }
 #[test]
 fn launch_connect_pause_resume_and_stop() {
     let mut tray = Tracker::default();
     assert_eq!(tray.icon(), Icon::Idle);
     assert_eq!(tray.summary(), None);
-    assert_eq!(
-        tray.update(status(Some("Desktop"), false)),
-        Some(Some((
-            "App launched",
-            "Streaming started for Desktop".to_owned()
-        )))
-    );
+    // A launch, pause, resume or stop moves the icon and tooltip only:
+    // every change is Some(None), never a notification.
+    assert_eq!(tray.update(status(Some("Desktop"), false)), Some(None));
     assert_eq!(tray.icon(), Icon::Streaming);
-    // The client connects after the launch: no notification.
+    // The client connects after the launch: no change to report.
     assert_eq!(tray.update(status(Some("Desktop"), true)), Some(None));
     assert_eq!(tray.update(status(Some("Desktop"), true)), None);
-    assert_eq!(
-        title(tray.update(status(Some("Desktop"), false))),
-        Some("Stream paused")
-    );
+    assert_eq!(tray.update(status(Some("Desktop"), false)), Some(None));
     assert_eq!(tray.icon(), Icon::Paused);
     assert_eq!(tray.summary().as_deref(), Some("Desktop is paused"));
-    assert_eq!(
-        title(tray.update(status(Some("Desktop"), true))),
-        Some("Stream resumed")
-    );
+    assert_eq!(tray.update(status(Some("Desktop"), true)), Some(None));
     assert_eq!(tray.icon(), Icon::Streaming);
     assert_eq!(tray.app(), Some("Desktop"));
-    assert_eq!(
-        tray.update(status(None, false)),
-        Some(Some((
-            "App stopped",
-            "Streaming stopped for Desktop".to_owned()
-        )))
-    );
+    assert_eq!(tray.update(status(None, false)), Some(None));
     assert_eq!(tray.icon(), Icon::Idle);
     assert_eq!(tray.app(), None);
 }
 #[test]
-fn switching_apps_announces_the_new_one_and_clears_the_pause() {
+fn a_monitor_or_input_session_without_an_app_shows_the_streaming_icon() {
+    let mut tray = Tracker::default();
+    // No app runs, but a monitor or input-only session is live.
+    let live = Status {
+        app: None,
+        streaming: false,
+        active: true,
+    };
+    assert_eq!(tray.update(live.clone()), Some(None));
+    assert_eq!(tray.icon(), Icon::Streaming);
+    assert_eq!(tray.summary(), None, "there is no app to name");
+    assert_eq!(tray.update(live), None, "unchanged");
+    // It ends: the icon goes idle again.
+    assert_eq!(tray.update(Status::default()), Some(None));
+    assert_eq!(tray.icon(), Icon::Idle);
+}
+#[test]
+fn switching_apps_clears_the_pause_and_shows_no_notice() {
     let mut tray = Tracker::default();
     tray.update(status(Some("Desktop"), true));
     tray.update(status(Some("Desktop"), false));
     assert_eq!(tray.icon(), Icon::Paused);
     assert_eq!(
-        title(tray.update(status(Some("Steam Big Picture"), false))),
-        Some("App launched")
+        tray.update(status(Some("Steam Big Picture"), false)),
+        Some(None)
     );
     assert_eq!(tray.icon(), Icon::Streaming);
     assert_eq!(

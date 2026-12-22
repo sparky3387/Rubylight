@@ -33,7 +33,10 @@ final class MediaCodecDecodeLoop {
     ByteBuffer nextInputBuffer;
     // When the decoder first had no input buffer for a frame since it last gave one, else -1.
     private volatile long noInputSinceMs = -1;
+    private static final int HANDED_UNIT_POOL_SLOTS = 16;
     private final SubmitHandoff.BytePool handoffPool = new SubmitHandoff.BytePool();
+    private final HandedUnit[] unitPool = new HandedUnit[HANDED_UNIT_POOL_SLOTS];
+    private int unitPoolCount;
     private boolean badUnitLogged;
 
     boolean needsSpsBitstreamFixup, isExynos4;
@@ -51,6 +54,9 @@ final class MediaCodecDecodeLoop {
 
     long lastTimestampUs;
     private long lastDecoderDrops;
+    // A stall request can discard pictures until the next successful IDR submission.
+    // Keep this separate from the decoder output marker: even prefetch can ask for a retry.
+    private boolean stallGapExpected;
     private long baseTimestampUs;
     long rawInputPtr;
     private int pyroWaveFailures;
@@ -63,13 +69,19 @@ final class MediaCodecDecodeLoop {
 
     /** A unit as the worker thread takes it: the engine reuses its buffers once the call returns. */
     static final class HandedUnit {
-        final byte[] data;
-        final int length, type, frameNumber, frameType;
-        final char hostProcessingLatency;
-        final long receiveTimeUs, enqueueTimeUs, receiveTimeNs, presentationTimeUs;
+        byte[] data;
+        int length, type, frameNumber, frameType;
+        char hostProcessingLatency;
+        long receiveTimeUs, enqueueTimeUs, receiveTimeNs, presentationTimeUs;
 
         HandedUnit(byte[] data, int length, int type, int frameNumber, int frameType, char hostProcessingLatency,
                    long receiveTimeUs, long enqueueTimeUs, long receiveTimeNs, long presentationTimeUs) {
+            set(data, length, type, frameNumber, frameType, hostProcessingLatency,
+                    receiveTimeUs, enqueueTimeUs, receiveTimeNs, presentationTimeUs);
+        }
+
+        void set(byte[] data, int length, int type, int frameNumber, int frameType, char hostProcessingLatency,
+                 long receiveTimeUs, long enqueueTimeUs, long receiveTimeNs, long presentationTimeUs) {
             this.data = data;
             this.length = length;
             this.type = type;
@@ -81,9 +93,23 @@ final class MediaCodecDecodeLoop {
             this.receiveTimeNs = receiveTimeNs;
             this.presentationTimeUs = presentationTimeUs;
         }
+
+        void clear() {
+            this.data = null;
+            this.length = 0;
+            this.type = 0;
+            this.frameNumber = 0;
+            this.frameType = 0;
+            this.hostProcessingLatency = 0;
+            this.receiveTimeUs = 0;
+            this.enqueueTimeUs = 0;
+            this.receiveTimeNs = 0;
+            this.presentationTimeUs = 0;
+        }
     }
 
     void clearInputBuffersOnRecovery() {
+        stallGapExpected = false;
         nextInputBuffer = null;
         nextInputBufferIndex = -1;
         // The new codec's wait for a buffer counts from its own first miss.
@@ -91,8 +117,10 @@ final class MediaCodecDecodeLoop {
     }
 
     void resetForSetup() {
+        stallGapExpected = false;
         baseTimestampUs = 0;
         lastTimestampUs = 0;
+        r.recovery.resetForSetup();
         clearSpsCache();
     }
 
@@ -275,10 +303,43 @@ final class MediaCodecDecodeLoop {
                           long receiveTimeUs, long enqueueTimeUs, long receiveTimeNs, long presentationTimeUs,
                           int frames, boolean keyUnit) {
         byte[] bytes = copyOfUnit(decodeUnitData, decodeUnitLength);
-        HandedUnit unit = bytes == null ? null : new HandedUnit(bytes, decodeUnitLength, decodeUnitType,
+        HandedUnit unit = bytes == null ? null : acquireHandedUnit(bytes, decodeUnitLength, decodeUnitType,
                 frameNumber, frameType, frameHostProcessingLatency, receiveTimeUs, enqueueTimeUs,
                 receiveTimeNs, presentationTimeUs);
         return handoff.enqueue(unit, frames, keyUnit, frameNumber);
+    }
+
+    private HandedUnit acquireHandedUnit(byte[] data, int length, int type, int frameNumber, int frameType,
+                                         char hostProcessingLatency, long receiveTimeUs, long enqueueTimeUs,
+                                         long receiveTimeNs, long presentationTimeUs) {
+        HandedUnit unit;
+        synchronized (unitPool) {
+            if (unitPoolCount > 0) {
+                unit = unitPool[--unitPoolCount];
+                unitPool[unitPoolCount] = null;
+            } else {
+                unit = null;
+            }
+        }
+        if (unit == null) {
+            return new HandedUnit(data, length, type, frameNumber, frameType, hostProcessingLatency,
+                    receiveTimeUs, enqueueTimeUs, receiveTimeNs, presentationTimeUs);
+        }
+        unit.set(data, length, type, frameNumber, frameType, hostProcessingLatency,
+                receiveTimeUs, enqueueTimeUs, receiveTimeNs, presentationTimeUs);
+        return unit;
+    }
+
+    private void recycleHandedUnit(HandedUnit unit) {
+        if (unit == null) return;
+        byte[] data = unit.data;
+        unit.clear();
+        handoffPool.release(data);
+        synchronized (unitPool) {
+            if (unitPoolCount < unitPool.length) {
+                unitPool[unitPoolCount++] = unit;
+            }
+        }
     }
 
     private byte[] copyOfUnit(byte[] array, int length) {
@@ -311,7 +372,7 @@ final class MediaCodecDecodeLoop {
     void enableSubmitHandoff() {
         r.submitHandoff = new SubmitHandoff<>(15, "InputSubmit",
                 () -> Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY),
-                r::submitHanded, u -> handoffPool.release(u.data));
+                r::submitHanded, this::recycleHandedUnit);
     }
 
     boolean awaitSubmitWorker(SubmitHandoff<HandedUnit> handoff) {
@@ -354,9 +415,10 @@ final class MediaCodecDecodeLoop {
         } else if (frameNumber != r.lastFrameNumber && frameNumber != r.lastFrameNumber + 1) {
             long decoderDrops = decoderDropsTotal();
             SubmitHandoff<HandedUnit> handoff = r.submitHandoff;
-            // The frames dropped while waiting for the keyframe the net asked for were no network loss.
-            if (safetyNet != null && frameType == MoonBridge.FRAME_TYPE_IDR &&
-                    safetyNet.takeAnsweredGap(frameNumber - r.lastFrameNumber - 1)) {
+            // After DR_NEED_IDR the depacketizer discards pictures until the requested keyframe.
+            if (frameType == MoonBridge.FRAME_TYPE_IDR &&
+                    ((safetyNet != null && safetyNet.takeAnsweredGap(frameNumber - r.lastFrameNumber - 1)) ||
+                            stallGapExpected)) {
                 lastDecoderDrops = decoderDrops;
                 if (handoff != null) handoff.takeKeyGap();
             } else if (handoff != null && frameType == MoonBridge.FRAME_TYPE_IDR && handoff.takeKeyGap()) {
@@ -403,8 +465,10 @@ final class MediaCodecDecodeLoop {
         }
         if (frameType == MoonBridge.FRAME_TYPE_IDR) {
             r.recovery.clearStallIdrRequest();
-        } else if (r.recovery.consumeStallIdrRequest()) {
-            return 2;
+        } else {
+            // If another P-picture got through, a later gap is no longer explained by this request.
+            stallGapExpected = r.recovery.consumeStallIdrRequest();
+            if (stallGapExpected) return 2;
         }
         return 0;
     }
@@ -542,6 +606,7 @@ final class MediaCodecDecodeLoop {
                 frameHostProcessingLatency, presentationTimeUs)) {
             return MoonBridge.DR_NEED_IDR;
         }
+        if (frameType == MoonBridge.FRAME_TYPE_IDR) stallGapExpected = false;
         KeyframeSafetyNet safetyNet = r.keyframeSafetyNet;
         if (safetyNet != null && frameType != MoonBridge.FRAME_TYPE_IDR) {
             safetyNet.onFrame(decodeUnitLength);
@@ -564,9 +629,13 @@ final class MediaCodecDecodeLoop {
         boolean queued = false;
         try {
             if ((codecFlags & MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                int inputsBefore = r.numFramesIn;
                 r.frameLatencyStats.onDecoderInput(frameNumber, timestampUs, receiveTimeNs, enqueueTimeNs,
-                        System.nanoTime(), hostProcessingLatency, hostRtpUs);
-                r.numFramesIn++;
+                        System.nanoTime(), hostProcessingLatency, hostRtpUs, inputsBefore);
+                if ((codecFlags & MediaCodec.BUFFER_FLAG_SYNC_FRAME) != 0) {
+                    r.recovery.submittingKeyframe(timestampUs, frameNumber);
+                }
+                r.numFramesIn = inputsBefore + 1;
                 counted = true;
             }
             r.videoDecoder.queueInputBuffer(nextInputBufferIndex,
@@ -595,7 +664,10 @@ final class MediaCodecDecodeLoop {
             return false;
         } finally {
             // Taken back before a recovery sets the depth base from the counts.
-            if (counted && !queued) r.numFramesIn--;
+            if (counted && !queued) {
+                r.numFramesIn--;
+                r.recovery.inputRejected(timestampUs);
+            }
             codecRecovered = r.recovery.doCodecRecoveryIfRequired(MediaCodecDecoderRenderer.CR_FLAG_INPUT_THREAD);
         }
 

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 /// Another paired device, by name.
 fn device(s: &Setup, uuid: &str, name: &str, perm: u32) -> (Client, Connection) {
-    let identity = Identity::generate().unwrap();
+    let identity = unused_test_identity(s.host());
     let client = Client {
         name: name.into(),
         cert: identity.certificate.clone(),

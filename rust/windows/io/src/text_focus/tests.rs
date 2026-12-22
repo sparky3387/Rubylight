@@ -30,6 +30,41 @@ fn wait_until(done: impl Fn() -> bool) {
 }
 
 #[test]
+fn a_quit_behind_a_focus_wake_ends_the_batch() {
+    // A private queue needs neither a window nor UI Automation. Read one
+    // batch at a time so a lost quit fails here instead of hanging the test.
+    std::thread::spawn(|| {
+        let control = Control::default();
+        // SAFETY: Create this thread's queue and post only plain values to it.
+        let enqueue = unsafe {
+            let _ = PeekMessageW(&mut MSG::default(), None, 0, 0, PM_NOREMOVE);
+            let thread = GetCurrentThreadId();
+            move |msg| PostThreadMessageW(thread, msg, WPARAM(0), LPARAM(0)).unwrap()
+        };
+        enqueue(WAKE_FOCUS);
+        enqueue(WAKE_TEXT);
+        enqueue(WAKE_SET);
+        let wakes = next_wakes(&control).unwrap();
+        assert!(wakes.focus && wakes.text && wakes.set);
+
+        enqueue(WAKE_FOCUS);
+        // A nested message loop can reissue a quit with PostQuitMessage.
+        // This generated quit bypasses PeekMessageW's wake filter.
+        // SAFETY: PostQuitMessage applies only to this private thread.
+        unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
+        assert!(next_wakes(&control).is_none());
+
+        // A nested pump already took the quit. Give a broken implementation
+        // a wake so this assertion also fails without blocking.
+        control.state().stop = true;
+        enqueue(WAKE_SET);
+        assert!(next_wakes(&control).is_none());
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
 fn the_watcher_starts_reports_the_focus_and_stops() {
     let _serial = serial();
     let reports = Arc::new(Mutex::new(0));

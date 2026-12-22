@@ -2,6 +2,10 @@ package com.limelight.utils;
 
 import java.util.Arrays;
 
+/**
+ * Ring-buffer collector computing mean, p95, and p99 timings for frame intervals, Choreographer
+ * callbacks, input age, and timer jitter.
+ */
 public final class LatencyBenchmarkStats {
     public static final int FRAME_INTERVAL = 0;
     public static final int CALLBACK_DELAY = 1;
@@ -25,6 +29,42 @@ public final class LatencyBenchmarkStats {
         samples[metric][positions[metric]] = durationNs;
         positions[metric] = (positions[metric] + 1) % WINDOW_SIZE;
         counts[metric] = Math.min(WINDOW_SIZE, counts[metric] + 1);
+    }
+
+    /** Every kept sample, metric by metric, for {@link #restore} (a rotation-sized bundle). */
+    public long[] exportSamples() {
+        int total = 0;
+        for (int count : counts) total += count;
+        long[] flat = new long[total];
+        int offset = 0;
+        for (int metric = 0; metric < samples.length; metric++) {
+            System.arraycopy(samples[metric], 0, flat, offset, counts[metric]);
+            offset += counts[metric];
+        }
+        return flat;
+    }
+
+    public int[] exportCounts() {
+        return counts.clone();
+    }
+
+    public long exportLastFrameNs() {
+        return lastFrameNs;
+    }
+
+    /** Rebuilds from {@link #exportSamples()}/{@link #exportCounts()}; positions restart after the kept samples. */
+    public void restore(long[] flat, int[] savedCounts, long savedLastFrameNs) {
+        if (flat == null || savedCounts == null) return;
+        int offset = 0;
+        for (int metric = 0; metric < samples.length && metric < savedCounts.length; metric++) {
+            int count = Math.max(0, Math.min(WINDOW_SIZE, savedCounts[metric]));
+            int take = Math.min(count, Math.max(0, flat.length - offset));
+            System.arraycopy(flat, offset, samples[metric], 0, take);
+            counts[metric] = take;
+            positions[metric] = take % WINDOW_SIZE;
+            offset += count;
+        }
+        lastFrameNs = savedLastFrameNs;
     }
 
     public double[] summary(int metric) {

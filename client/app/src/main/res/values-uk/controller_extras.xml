@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">Покрокова миша контролера</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">У режимі миші контролера утримуйте X, щоб зміщувати курсор фіксованими кроками в пікселях для дрібних елементів. Натискайте Y для зміни кроку (1-128 px).</string>
-    <string name="stream_mouse_step">Крок миші: %1$d пкс</string>
     <string name="title_checkbox_capture_system_keys">Надсилати системні клавіші</string>
     <string name="title_checkbox_back_as_meta">«Назад» на клавіатурі як клавіша Windows</string>
     <string name="summary_checkbox_back_as_meta">Призначити клавішу «Назад» фізичної клавіатури як клавішу Windows замість Esc. Жест «Назад» Android і гаряча клавіша Центру керування працюватимуть далі.</string>

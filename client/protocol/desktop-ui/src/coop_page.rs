@@ -4,8 +4,8 @@
 //! is then the normal launch of the session's entry. One request at a time on a worker thread;
 //! leaving the page cancels it.
 
-use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use nightjar_policy::http::{
     Coop, CoopEndReason, CoopJoined, CoopPhase, CoopProblem, CoopSession, Error,
@@ -21,7 +21,6 @@ pub trait CoopSource: Send + Sync {
     /// Ends every request in flight, and every later one, with `Error::Cancelled`.
     fn cancel(&self);
 }
-
 
 enum Answer {
     Listed(u64, Result<Coop, CoopProblem>),
@@ -61,7 +60,6 @@ impl Drop for Open {
         self.source.cancel();
     }
 }
-
 
 impl CoopSessions {
     /// Opens the list for `host` and asks the PC for it.

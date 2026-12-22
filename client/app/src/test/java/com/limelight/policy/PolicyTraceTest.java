@@ -1,12 +1,8 @@
 package com.limelight.policy;
 
-import android.app.Application;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.lang.reflect.Constructor;
@@ -29,8 +25,6 @@ import static org.junit.Assert.assertTrue;
  * against the Java policies, so they stay equal to nightjar-policy. org.json is only real under
  * Robolectric.
  */
-@RunWith(org.robolectric.RobolectricTestRunner.class)
-@Config(sdk = 28, application = Application.class)
 public class PolicyTraceTest {
     // Gradle runs unit tests in the app module.
     private static final File TRACES = new File("../protocol/policy/tests/traces");

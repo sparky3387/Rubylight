@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The artwork belongs to the game. Its name, status and primary action stay on the page canvas. -->
+<com.limelight.ui.CoverCard xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:focusable="true" android:clickable="true" android:orientation="vertical"
+    android:defaultFocusHighlightEnabled="false" android:descendantFocusability="blocksDescendants">
+    <com.limelight.ui.CoverFrame android:id="@+id/console_cover_frame"
+        android:layout_width="match_parent" android:layout_height="@dimen/home_continue_art_height">
+        <com.limelight.console.ResumeImageView android:id="@+id/console_cover"
+            android:layout_width="match_parent" android:layout_height="match_parent"
+            android:scaleType="centerCrop" android:importantForAccessibility="no" />
+        <com.limelight.console.ResumePlaceholder android:id="@+id/console_cover_text"
+            android:layout_width="0dp" android:layout_height="0dp"
+            android:importantForAccessibility="no" />
+        <com.limelight.console.ResumeImageView android:id="@+id/continue_wide_art"
+            android:layout_width="match_parent" android:layout_height="match_parent"
+            android:visibility="gone" android:importantForAccessibility="no" />
+        <ImageView android:id="@+id/continue_bookmark" android:layout_width="32dp" android:layout_height="45dp"
+            android:layout_gravity="top|end" android:layout_marginEnd="20dp" android:src="@drawable/ic_running_bookmark"
+            android:importantForAccessibility="no" android:visibility="gone" />
+    </com.limelight.ui.CoverFrame>
+    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:paddingStart="20dp" android:paddingEnd="16dp" android:paddingTop="@dimen/home_continue_title_gap"
+        android:orientation="vertical" android:clipChildren="false" android:clipToPadding="false">
+        <TextView android:id="@+id/hero_card_title"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:maxLines="2" android:ellipsize="end" android:includeFontPadding="false"
+            android:textAppearance="@style/TextAppearance.Nightjar.ContinueTitle"
+            android:fontFamily="?attr/nightjarFaceBold" android:textColor="?attr/colorOnSurface" />
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/home_continue_status_gap" android:orientation="horizontal" android:gravity="center_vertical">
+            <TextView android:id="@+id/console_subtitle" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:maxLines="1" android:ellipsize="end" android:maxWidth="214dp"
+                android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant" />
+            <TextView android:id="@+id/console_badge" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:maxLines="1" android:ellipsize="end" android:visibility="gone" android:drawablePadding="6dp"
+                android:layout_marginStart="8dp" android:drawableStart="@drawable/continue_separator"
+                android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant" />
+        </LinearLayout>
+        <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/home_continue_action_gap" android:orientation="horizontal" android:gravity="center_vertical"
+            android:clipChildren="false" android:clipToPadding="false">
+            <com.limelight.ui.GlassButton android:id="@+id/hero_card_play" style="@style/Widget.Nightjar.Glass.QuickPlay"
+                android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                android:minHeight="@dimen/home_continue_action_height" android:minWidth="@dimen/touch_target"
+                android:paddingStart="16dp" android:paddingEnd="16dp"
+                android:paddingTop="4dp" android:paddingBottom="4dp" android:textAppearance="@style/TextAppearance.Nightjar.Glass.Play"
+                android:maxLines="1" app:icon="@drawable/ic_glass_play" app:iconSize="21dp" app:iconPadding="8dp"
+                android:focusable="false" android:importantForAccessibility="yes" />
+            <ImageButton android:id="@+id/hero_card_more"
+                android:layout_width="@dimen/touch_target" android:layout_height="@dimen/home_continue_action_height"
+                android:layout_marginStart="12dp" android:background="?attr/selectableItemBackgroundBorderless"
+                android:src="@drawable/ic_glass_more" app:tint="?attr/colorOnSurface"
+                android:contentDescription="@string/console_hint_options"
+                android:focusable="false" android:importantForAccessibility="yes" />
+        </LinearLayout>
+    </LinearLayout>
+</com.limelight.ui.CoverCard>

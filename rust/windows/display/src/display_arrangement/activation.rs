@@ -19,7 +19,7 @@ impl Activation {
             return Ok(None);
         }
         let mut state = crate::lock_unpoisoned(activation_state());
-        let available = Topology::query_all()?.monitors();
+        let available = Topology::query_all()?.available_basic_monitors();
         let target = available
             .iter()
             .find(|monitor| monitor.matches(output))
@@ -28,18 +28,46 @@ impl Activation {
             state.users += 1;
             return Ok(Some(Self));
         }
-        let before = Snapshot::capture()?;
-        if before
+        let current = Snapshot::capture()?;
+        let pending = if state.users == 0 {
+            crate::display_recovery::pending_activation()?
+        } else {
+            None
+        };
+        let target_active = current
             .nodes
             .iter()
-            .any(|node| node.device_id == target.device_id && node.active)
-        {
+            .any(|node| node.device_id == target.device_id && node.active);
+        if target_active {
+            // Adopt a pending crashed/deferred activation of this display instead of
+            // returning `None` and letting background recovery switch it off mid-stream.
+            if let Some((pending_before, _)) = pending
+                && !pending_before
+                    .nodes
+                    .iter()
+                    .any(|node| node.device_id == target.device_id && node.active)
+            {
+                let applied = current.nodes;
+                crate::display_recovery::activation(Some((
+                    pending_before.clone(),
+                    applied.clone(),
+                )))?;
+                state.before = Some(pending_before);
+                state.applied = applied;
+                state.key = target.device_id.clone();
+                state.users = 1;
+                return Ok(Some(Self));
+            }
             return Ok(None);
         }
         if state.users != 0 {
             bail!("another stream owns a different display activation");
         }
-        let mut ids: Vec<_> = before
+        let was_pending = pending.is_some();
+        let before = pending
+            .map(|(pending_before, _)| pending_before)
+            .unwrap_or_else(|| current.clone());
+        let mut ids: Vec<_> = current
             .nodes
             .iter()
             .filter(|node| node.active)
@@ -56,7 +84,9 @@ impl Activation {
             Ok(applied) => applied,
             Err(error) => {
                 before.restore()?;
-                crate::display_recovery::activation(None)?;
+                if !was_pending || before.displays_connected() {
+                    crate::display_recovery::activation(None)?;
+                }
                 return Err(error);
             }
         };
@@ -64,7 +94,9 @@ impl Activation {
             crate::display_recovery::activation(Some((before.clone(), applied.clone())))
         {
             before.restore()?;
-            crate::display_recovery::activation(None)?;
+            if !was_pending || before.displays_connected() {
+                crate::display_recovery::activation(None)?;
+            }
             return Err(error);
         }
         state.before = Some(before);

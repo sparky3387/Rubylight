@@ -197,16 +197,11 @@ public class StreamMenuModelAndShortcutsTest {
             assertEquals("RB", ((TileGrid.Tile) menu.reveal(OVERLAY)).hotkey());
             assertNull(((TileGrid.Tile) menu.reveal(PC_KEYBOARD)).hotkey());
             assertEquals("LB", ((TileGrid.Tile) menu.reveal(SHORTCUTS)).hotkey());
-            // The user's shortcuts with their keys, then Add, stay on Quick.
+            // Quick has one entry for the library regardless of how many chords are saved.
             assertEquals(ControlCenterModel.QUICK, menu.module());
-            List<android.view.View> own = cards(menu, StreamMenuModel.Cell.Kind.SHORTCUT);
-            assertEquals(2, own.size());
-            assertEquals("Snip\nWin + Shift + S", text(own.get(0)));
-            assertEquals("Steam overlay\nShift + Tab", text(own.get(1)));
-            List<android.view.View> add = cards(menu, StreamMenuModel.Cell.Kind.ADD);
-            assertEquals(1, add.size());
-            assertEquals(activity.getString(R.string.keyboard_shortcuts_add), text(add.get(0)));
-            assertSame("Add closes the page's cards", add.get(0), menu.grid().getChildAt(menu.grid().getChildCount() - 1));
+            assertTrue(cards(menu, StreamMenuModel.Cell.Kind.SHORTCUT).isEmpty());
+            assertTrue(cards(menu, StreamMenuModel.Cell.Kind.ADD).isEmpty());
+            assertNotNull(menu.row(SHORTCUTS));
             assertTrue(items(menu.entries()).containsAll(Arrays.asList(KEYBOARD, DISCONNECT)));
             // Return to stream and the ways out stand under the page, outside the part that scrolls.
             assertSame(menu.sheet().primary(), menu.row(CLOSE));
@@ -224,12 +219,16 @@ public class StreamMenuModelAndShortcutsTest {
             assertTrue(menu.sheet().isShowing());
             // Return to Quick via LB/RB tab stepping.
             menu.select(ControlCenterModel.QUICK);
-            // A shortcut card sends its keys.
-            cards(menu, StreamMenuModel.Cell.Kind.SHORTCUT).get(0).performClick();
-            assertArrayEquals(KeyboardShortcuts.parseChord("WIN+SHIFT+S"), saved.sent.get(0));
-            // Shortcuts subpage opens from its card, where Y does nothing; B returns; Y runs the keyboard.
             menu.reveal(SHORTCUTS).performClick();
             assertEquals(StreamMenu.Page.SHORTCUTS, menu.page());
+            TileGrid library = findGrid(menu.sheet().getWindow().getDecorView());
+            assertEquals("Snip\nWin + Shift + S", text(library.getChildAt(0)));
+            assertEquals("Steam overlay\nShift + Tab", text(library.getChildAt(1)));
+            assertEquals(activity.getString(R.string.keyboard_shortcuts_add), text(library.getChildAt(library.getChildCount() - 1)));
+            assertTrue(saved.sent.isEmpty());
+            library.getChildAt(0).performClick();
+            assertArrayEquals(KeyboardShortcuts.parseChord("WIN+SHIFT+S"), saved.sent.get(0));
+            // In the subpage Y does nothing. B returns to Quick where Y opens the keyboard.
             press(menu, KeyEvent.KEYCODE_BUTTON_Y);
             assertEquals(StreamMenu.Page.SHORTCUTS, menu.page());
             press(menu, KeyEvent.KEYCODE_BUTTON_B);
@@ -316,9 +315,7 @@ public class StreamMenuModelAndShortcutsTest {
             SavedShortcuts saved = new SavedShortcuts().add("Caps Lock", "CAPS_LOCK").add("Snip", "WIN+SHIFT+S");
             StreamMenu menu = new StreamMenu(activity, () -> state, item -> { }, null, saved);
             menu.show();
-            List<android.view.View> own = cards(menu, StreamMenuModel.Cell.Kind.SHORTCUT);
-            assertEquals("Caps Lock", text(own.get(0)));
-            assertEquals("Snip\nWin + Shift + S", text(own.get(1)));
+            assertTrue(cards(menu, StreamMenuModel.Cell.Kind.SHORTCUT).isEmpty());
             menu.reveal(SHORTCUTS).performClick();
             TileGrid tiles = findGrid(menu.sheet().getWindow().getDecorView());
             List<String> texts = new ArrayList<>();

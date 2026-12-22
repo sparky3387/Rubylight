@@ -7,12 +7,12 @@ use std::hash::{Hash, Hasher};
 
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
-    pos2, vec2, Color32, Context, Pos2, Rect, Shape, TextureHandle, TextureId, TextureOptions,
+    Color32, Context, Pos2, Rect, Shape, TextureHandle, TextureId, TextureOptions, pos2, vec2,
 };
 
 use super::glass;
 use crate::ambient;
-use crate::theme::{look, shade, Look};
+use crate::theme::{Look, look, shade};
 
 /// What the page wants behind it.
 pub(super) enum Want {
@@ -24,9 +24,7 @@ pub(super) enum Want {
         glow: Color32,
     },
     /// A game without art: its tile's gradient.
-    Tile {
-        title: String,
-    },
+    Tile { title: String },
     /// A cover still on its way, or a page that belongs to the last: what shows now stays.
     Keep,
     /// A page without art: the stage.
@@ -213,11 +211,7 @@ impl Ambient {
             };
             self.day_art.remove(&old);
         }
-        let handle = ctx.load_texture(
-            format!("ambient-day-{key}"),
-            baked,
-            TextureOptions::LINEAR,
-        );
+        let handle = ctx.load_texture(format!("ambient-day-{key}"), baked, TextureOptions::LINEAR);
         self.day_art_order.push_back(cache_key.clone());
         self.day_art.insert(cache_key, handle.clone());
         Some(handle)
@@ -280,7 +274,13 @@ impl Ambient {
                 );
             }
         } else {
-            self.show(ctx, hash_of(("art", &key, night_id)), night, Shows::Art, glow);
+            self.show(
+                ctx,
+                hash_of(("art", &key, night_id)),
+                night,
+                Shows::Art,
+                glow,
+            );
         }
     }
 
@@ -313,7 +313,13 @@ impl Ambient {
                 texture
             }
         };
-        self.show(ctx, hash_of(("stage", look)), texture, Shows::Stage, Color32::TRANSPARENT);
+        self.show(
+            ctx,
+            hash_of(("stage", look)),
+            texture,
+            Shows::Stage,
+            Color32::TRANSPARENT,
+        );
     }
 
     /// The backdrop's shapes this frame, all at once, for a test (the launcher goes through
@@ -413,9 +419,9 @@ impl Ambient {
 }
 
 mod veil;
-use veil::{day_wash, fade_over};
 #[cfg(test)]
-pub(super) use veil::{band_foot, painted, Painted};
+pub(super) use veil::{Painted, band_foot, painted};
+use veil::{day_wash, fade_over};
 #[cfg(test)]
 use veil::{painted_id, veil_at, veil_height};
 

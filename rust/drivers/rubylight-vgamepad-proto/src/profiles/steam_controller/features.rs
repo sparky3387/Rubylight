@@ -321,7 +321,7 @@ pub fn get_feature(id: u8, buffer: &mut [u8], state: &Sc26State) -> usize {
     if id != FEATURES_REPORT_ID || buffer.len() < FEATURE_REPORT_SIZE {
         return 0;
     }
-    buffer.fill(0);
+    buffer[..FEATURE_REPORT_SIZE].fill(0);
     if state.features.have_reply {
         buffer[..FEATURE_REPORT_SIZE].copy_from_slice(&state.features.reply);
     } else {

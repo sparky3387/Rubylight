@@ -6,6 +6,50 @@
 
 use std::time::{Duration, Instant};
 
+/// One uninterrupted spell with a full encoder and no output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StallTimer {
+    since: Instant,
+    last_input_wait: Instant,
+}
+
+impl StallTimer {
+    pub fn new(since: Instant) -> Self {
+        Self {
+            since,
+            last_input_wait: since,
+        }
+    }
+
+    pub fn elapsed(&self, now: Instant) -> Duration {
+        now.saturating_duration_since(self.since)
+    }
+
+    /// Only probe the oldest input once the ordinary stall limit is up.
+    /// A GPU still converting it has given the encoder no chance to run.
+    /// Allow the usual encode window after the last confirmed wait, but
+    /// never outlive the longest existing stall limit on a stuck fence.
+    pub fn expired(
+        &mut self,
+        now: Instant,
+        recreations: u32,
+        input_pending: impl FnOnce() -> bool,
+    ) -> bool {
+        let elapsed = self.elapsed(now);
+        let limit = crate::stream_policy::encoder_stall_limit(recreations);
+        if elapsed < limit {
+            return false;
+        }
+        if elapsed >= crate::stream_policy::encoder_stall_limit(u32::MAX) {
+            return true;
+        }
+        if input_pending() {
+            self.last_input_wait = now;
+        }
+        now.saturating_duration_since(self.last_input_wait) >= limit
+    }
+}
+
 /// AMF's existing blocking QueryOutput allowance when querying on the stream thread.
 pub const QUERY_TIMEOUT: Duration = Duration::from_millis(1);
 /// AMF's blocking QueryOutput timeout when the dedicated `amf-output` thread owns queries:
@@ -15,17 +59,20 @@ pub const OUTPUT_THREAD_QUERY_TIMEOUT: Duration = Duration::from_millis(50);
 /// event instead of 1 ms blocking `QueryOutput` polling.
 pub const OUTPUT_THREAD_OVERLAP_MARGIN: Duration = Duration::from_micros(500);
 
-/// Defer synthetic repeat-frame submission whenever the hardware encoder already has a frame
-/// in flight (unless a recovery/IDR/menu-update requires an immediate encode). Prevents high
-/// `minimum_fps_target` settings (e.g. 240 Hz) from filling the encoder queue with repeats
-/// behind real game frames when VCN/NVENC is saturated.
+/// A due repeat on a busy encoder normally waits for the real frame in flight.
+/// At capacity, leave the wait to normal backpressure so it can detect stalls.
+/// With room left, a driver may need another input to produce any output. Give
+/// it one stall window to drain before allowing that repeat through admission.
 #[must_use]
-pub const fn defer_repeat_for_busy_encoder(
-    is_repeat: bool,
+pub fn defer_repeat_for_busy_encoder(
     recovering: bool,
-    encoder_pending: bool,
+    encoding: usize,
+    encoder_limit: usize,
+    since_submit: Duration,
 ) -> bool {
-    is_repeat && !recovering && encoder_pending
+    !recovering
+        && encoding < encoder_limit
+        && since_submit < crate::stream_policy::encoder_stall_limit(0)
 }
 
 /// Whether a poll that can block for [`QUERY_TIMEOUT`] still returns by
@@ -34,10 +81,63 @@ pub fn query_fits(now: Instant, deadline: Instant) -> bool {
     deadline.saturating_duration_since(now) >= QUERY_TIMEOUT
 }
 
+/// The least time between two applied encoder-bitrate increases.
+pub const BITRATE_INCREASE_MIN_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Whether an encoder bitrate change is due now: a decrease or an unchanged
+/// rate always is, and an increase is due once it reaches 5% above the
+/// applied rate or the last applied change was at least
+/// [`BITRATE_INCREASE_MIN_INTERVAL`] ago. AIMD recovery otherwise asks for a
+/// new rate every feedback tick, and each ask costs the encoder a driver
+/// reconfiguration (AMF writes several properties; NVENC reconfigures, and
+/// without dynamic bitrate support drains and resets with a forced IDR).
+pub fn bitrate_increase_due(
+    applied_kbps: u32,
+    requested_kbps: u32,
+    since_applied: Duration,
+) -> bool {
+    requested_kbps <= applied_kbps
+        || since_applied >= BITRATE_INCREASE_MIN_INTERVAL
+        || u64::from(requested_kbps - applied_kbps) * 20 >= u64::from(applied_kbps.max(1))
+}
+
+/// Whether a bitrate decrease needs an encoder reset now. Only the resetting
+/// path (a driver without in-place dynamic bitrate) coalesces: every apply
+/// drains the encoder and forces an IDR there, and AIMD backoff can ask for
+/// less every frame. A drop of 20% or more, or one
+/// [`BITRATE_INCREASE_MIN_INTERVAL`] after the last applied change, goes
+/// through at once; smaller drops inside that window are deferred.
+pub fn bitrate_decrease_due(
+    applied_kbps: u32,
+    requested_kbps: u32,
+    since_applied: Duration,
+    reset: bool,
+) -> bool {
+    requested_kbps >= applied_kbps
+        || !reset
+        || since_applied >= BITRATE_INCREASE_MIN_INTERVAL
+        || u64::from(applied_kbps - requested_kbps) * 5 >= u64::from(applied_kbps.max(1))
+}
+
 /// One picture encoding and another queued or being sent.
 pub const DEFAULT_LIMIT: usize = 2;
 /// The native AMF adapter's existing bound on retained input surfaces.
 pub const AMF_SURFACE_LIMIT: usize = 8;
+/// Rolling sample window for `service_time` and `frame_time` so temporary
+/// slowdowns do not lengthen overlap waits while brief fast frames (e.g. black
+/// or loading screens) decay out instead of locking an extra queued frame.
+const SERVICE_WINDOW: usize = 64;
+
+fn push_window_min(
+    window: &mut std::collections::VecDeque<Duration>,
+    sample: Duration,
+) -> Duration {
+    if window.len() == SERVICE_WINDOW {
+        window.pop_front();
+    }
+    window.push_back(sample);
+    window.iter().copied().min().unwrap_or(sample)
+}
 
 /// Learn the smallest demonstrated AMF pipeline without shrinking its driver
 /// queue or releasing surfaces before their native ownership callbacks.
@@ -53,6 +153,8 @@ pub struct AmfBacklog {
     overlap_margin: Duration,
     retained: Option<usize>,
     outstanding: usize,
+    service_times: std::collections::VecDeque<Duration>,
+    frame_times: std::collections::VecDeque<Duration>,
     service_time: Option<Duration>,
     frame_time: Option<Duration>,
     overlap_lead: Option<Duration>,
@@ -67,13 +169,17 @@ impl AmfBacklog {
         let lookahead = lookahead.filter(|depth| *depth < AMF_SURFACE_LIMIT);
         Self {
             lookahead,
+            // Prime at least 4 inputs and enough to satisfy pre-analysis lookahead
+            // (`depth + 1`), bounded by AMF's retained surface pool.
             startup_limit: lookahead.map_or(DEFAULT_LIMIT, |depth| {
-                (4 + depth * 2).min(AMF_SURFACE_LIMIT)
+                depth.saturating_add(1).clamp(4, AMF_SURFACE_LIMIT)
             }),
             pipeline_floor: 1,
             overlap_margin: QUERY_TIMEOUT * 2,
             retained: None,
             outstanding: 0,
+            service_times: std::collections::VecDeque::new(),
+            frame_times: std::collections::VecDeque::new(),
             service_time: None,
             frame_time: None,
             overlap_lead: None,
@@ -185,12 +291,13 @@ impl AmfBacklog {
             // A saturated encoder needs conversion of its next input to overlap
             // the current picture. Claim near its predicted completion, rather
             // than keeping that next picture queued for an entire encode.
-            // Keep the fastest sample so delayed polls and temporary GPU load
-            // do not lengthen the wait and leave the encoder idle.
-            let service = self.service_time.map_or(encoding, |old| old.min(encoding));
+            // Keep the fastest sample over a bounded window so delayed polls and
+            // temporary GPU load do not lengthen the wait, while brief black or
+            // loading frames decay out once normal frames resume.
+            let service = push_window_min(&mut self.service_times, encoding);
             self.service_time = Some(service);
             let total = encoding.saturating_add(preparation);
-            self.frame_time = Some(self.frame_time.map_or(total, |old| old.min(total)));
+            self.frame_time = Some(push_window_min(&mut self.frame_times, total));
             // Leave a wake-up jitter margin before the predicted finish so conversion overlaps
             // the end of the current encode without double-queuing behind split-frame VCN.
             let lead = service.saturating_sub(preparation + self.overlap_margin);

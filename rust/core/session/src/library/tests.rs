@@ -39,7 +39,7 @@ fn local_folders() -> Vec<(PathBuf, Vec<Program>)> {
         .into_iter()
         .map(|(name, files)| {
             (
-                Path::new(r"D:\Games").join(name),
+                PathBuf::from(format!(r"D:\Games\{name}")),
                 files
                     .into_iter()
                     .map(|(path, size)| Program {

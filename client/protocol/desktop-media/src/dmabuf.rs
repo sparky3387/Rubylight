@@ -46,6 +46,8 @@ const fn fourcc(code: &[u8; 4]) -> u32 {
 pub const DRM_FORMAT_R8: u32 = fourcc(b"R8  ");
 pub const DRM_FORMAT_GR88: u32 = fourcc(b"GR88");
 const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+/// `DRM_FORMAT_MOD_LINEAR` (`fourcc_mod_code(NONE, 0)`): row-major memory, no tiling.
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
 const EGL_NONE: i32 = 0x3038;
 const EGL_WIDTH: i32 = 0x3057;
@@ -112,6 +114,329 @@ pub fn layer_attributes(descriptor: &Descriptor, index: usize, width: u32, heigh
     }
     values[len] = EGL_NONE;
     LayerAttributes { values, len: len + 1 }
+}
+
+/// How a surface's combined Vulkan import may be used (`vulkan_video::imports`): copied
+/// into the presenter's planes, or sampled where the decoder wrote it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CombinedImportKind {
+    Copy,
+    Sample,
+}
+
+/// What the driver lists for one DRM modifier in one Vulkan format
+/// (`VkDrmFormatModifierPropertiesEXT`): its memory-plane count and tiling features,
+/// or [`ModifierProperties::UNLISTED`] when it lists no such modifier for the format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModifierProperties {
+    pub plane_count: Option<u32>,
+    pub transfer_src: bool,
+    pub sampled_image: bool,
+}
+
+impl ModifierProperties {
+    /// The driver lists no such modifier for the format.
+    pub const UNLISTED: Self = Self { plane_count: None, transfer_src: false, sampled_image: false };
+}
+
+/// Whether a surface exported in `descriptor_modifier` may be imported as ONE combined
+/// Vulkan explicit-modifier image in `import_modifier` ([`CombinedImport::modifier`])
+/// describing `plane_count` memory planes (one per descriptor layer, see
+/// [`combined_import`]), and whether in place: `import_properties` is what the driver
+/// lists for `import_modifier` in the combined image's multiplane Vulkan format
+/// (`ModifierProperties`: plane count, `transfer_src` and `sampled_image` tiling
+/// features).
+///
+/// The descriptor's one modifier describes the whole picture and decides the
+/// combined image's memory planes: for Intel Y-tiling it is a two-memory-plane
+/// modifier of the multiplane NV12 format, so the driver must list exactly
+/// `plane_count` planes for it in the combined format — a listing with more
+/// (an auxiliary/CCS plane) or fewer cannot be described from the descriptor's
+/// layouts and is refused (the caller falls back visibly). One image per layer
+/// cannot represent such a surface: the descriptor modifier on a split R8 or
+/// GR88 image misplaces the chroma layer's data on ANV/iHD (its samples land
+/// at even byte positions, their complements at the odd ones, NUC mapped-VAAPI
+/// diagnostic), and a split image created linear reads the tiled memory as
+/// linear; only the combined multiplane image, with every layer's layout as
+/// one of its plane layouts, matches what the modifier describes. Sampling
+/// in place is taken only where verified, keyed off the descriptor modifier
+/// as before: an Intel-tiled surface (vendor 1, any non-linear token: Y-tile,
+/// Tile4) is copied instead, because the mapped-VAAPI picture test on ANV/iHD
+/// reads black through the sampled route there.
+pub fn modifier_combined_import(
+    descriptor_modifier: u64,
+    import_modifier: u64,
+    plane_count: u32,
+    import_properties: ModifierProperties,
+    want_sampled: bool,
+) -> Result<CombinedImportKind, String> {
+    if descriptor_modifier == DRM_FORMAT_MOD_INVALID {
+        return Err("the driver named no DRM format modifier for the surface".into());
+    }
+    if import_modifier != descriptor_modifier {
+        return Err(format!("import modifier {import_modifier:#x} does not match descriptor modifier {descriptor_modifier:#x}"));
+    }
+    match import_properties.plane_count {
+        None => Err(format!("the driver does not list modifier {descriptor_modifier:#x} for the combined image's Vulkan format")),
+        Some(planes) if planes != plane_count => Err(format!(
+            "modifier {descriptor_modifier:#x} has {planes} memory planes, but the combined image describes {plane_count} planes from the descriptor's layers"
+        )),
+        Some(_) => {
+            if !import_properties.transfer_src {
+                return Err(format!("the driver does not transfer from modifier {descriptor_modifier:#x} images"));
+            }
+            let intel_tiled = descriptor_modifier != DRM_FORMAT_MOD_LINEAR && descriptor_modifier >> 56 == 1;
+            Ok(if want_sampled && import_properties.sampled_image && !intel_tiled {
+                CombinedImportKind::Sample
+            } else {
+                CombinedImportKind::Copy
+            })
+        }
+    }
+}
+
+/// One surface's combined explicit Vulkan import plan (`vulkan_video::imports`): ONE
+/// image in the multiplane format the descriptor's layer formats stand for
+/// (`vulkan_video::imports::combined_format`), with one memory plane per descriptor
+/// layer at that layer's offset and pitch (`va_drmcommon.h`'s
+/// `layers[].offset[plane]`/`pitch[plane]`, the values FFmpeg's VAAPI-to-DRM export
+/// copies verbatim), created with the one modifier — never a list the driver chooses
+/// among (`VkImageDrmFormatModifierListCreateInfoEXT` is not used). The modifier is
+/// the single object's own (`objects[0]`), the one the descriptor names for the
+/// whole picture; the caller still exact-matches it against the driver's modifier
+/// properties for the combined format (`modifier_combined_import`), whose plane
+/// count must equal `plane_count`. Refusing here is for a descriptor one combined
+/// image cannot describe: a layer with more than one plane, layers not all in the
+/// single object (one image binds one imported DMA-BUF at offset 0, the layouts
+/// carrying the planes' offsets), no layers, or no modifier named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CombinedImport {
+    /// The single object the image's memory is imported from: always object 0.
+    pub object_index: usize,
+    /// The one modifier the image is created with: the descriptor's own, for the
+    /// whole picture.
+    pub modifier: u64,
+    /// Memory planes the explicit layouts describe: one per descriptor layer
+    /// (two for a separate-layer NV12/P010 export, one for an interleaved 4:4:4).
+    pub plane_count: u32,
+    /// Each plane's `(offset, pitch)` in layer order, up to `plane_count`.
+    pub planes: [(u64, u64); 4],
+}
+
+/// `descriptor` as a [`CombinedImport`], or why one combined image cannot describe it.
+pub fn combined_import(descriptor: &Descriptor) -> Result<CombinedImport, String> {
+    if descriptor.num_objects != 1 {
+        return Err(format!(
+            "the export has {} objects, not the one object a combined import binds",
+            descriptor.num_objects
+        ));
+    }
+    if descriptor.num_layers == 0 || descriptor.num_layers as usize > descriptor.layers.len() {
+        return Err(format!(
+            "the export has {} layers, not the one or two a combined import describes",
+            descriptor.num_layers
+        ));
+    }
+    let modifier = descriptor.objects[0].drm_format_modifier;
+    if modifier == DRM_FORMAT_MOD_INVALID {
+        return Err("the driver named no DRM format modifier for the surface".into());
+    }
+    let mut planes = [(0u64, 0u64); 4];
+    for (index, layer) in descriptor.layers[..descriptor.num_layers as usize].iter().enumerate() {
+        if layer.num_planes != 1 {
+            return Err(format!(
+                "layer {index} has {} planes, not the one plane per layer a combined import carries",
+                layer.num_planes
+            ));
+        }
+        if layer.object_index[0] != 0 {
+            return Err(format!(
+                "layer {index} names object {}, not the single object 0 a combined import binds",
+                layer.object_index[0]
+            ));
+        }
+        planes[index] = (u64::from(layer.offset[0]), u64::from(layer.pitch[0]));
+    }
+    Ok(CombinedImport {
+        object_index: 0,
+        modifier,
+        plane_count: descriptor.num_layers,
+        planes,
+    })
+}
+
+#[cfg(test)]
+mod modifier_import_tests {
+    use super::*;
+
+    /// `I915_FORMAT_MOD_Y_TILED` (`fourcc_mod_code(INTEL, 2)`).
+    const INTEL_Y_TILED: u64 = (1 << 56) | 2;
+    /// An AMD-vendor tiled modifier (vendor 2).
+    const AMD_TILED: u64 = (2 << 56) | 0x8020;
+
+    fn listed(plane_count: u32, transfer_src: bool, sampled_image: bool) -> ModifierProperties {
+        ModifierProperties { plane_count: Some(plane_count), transfer_src, sampled_image }
+    }
+
+    #[test]
+    fn modifier_combined_import_refuses_what_a_combined_image_cannot_describe() {
+        assert!(
+            modifier_combined_import(DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_INVALID, 1, listed(1, true, true), true).is_err(),
+            "no modifier named"
+        );
+        assert!(
+            modifier_combined_import(INTEL_Y_TILED, DRM_FORMAT_MOD_LINEAR, 2, listed(2, true, true), false).is_err(),
+            "the import modifier is the descriptor's, never a substitute"
+        );
+        assert!(
+            modifier_combined_import(INTEL_Y_TILED, INTEL_Y_TILED, 2, ModifierProperties::UNLISTED, true).is_err(),
+            "descriptor modifier not listed for the combined format"
+        );
+        assert!(
+            modifier_combined_import(DRM_FORMAT_MOD_LINEAR, DRM_FORMAT_MOD_LINEAR, 2, listed(2, false, true), false).is_err(),
+            "no transfer out of the image"
+        );
+        // The driver's plane count for the modifier must be the descriptor layers'
+        // count: fewer cannot hold the planes, more (an auxiliary/CCS plane) has a
+        // layout the descriptor does not carry.
+        assert!(
+            modifier_combined_import(INTEL_Y_TILED, INTEL_Y_TILED, 2, listed(1, true, true), false).is_err(),
+            "a one-plane listing cannot describe the two descriptor planes"
+        );
+        assert!(
+            modifier_combined_import(INTEL_Y_TILED, INTEL_Y_TILED, 2, listed(3, true, true), false).is_err(),
+            "an auxiliary third plane has no layout in the descriptor"
+        );
+        assert!(
+            modifier_combined_import(INTEL_Y_TILED, INTEL_Y_TILED, 1, listed(2, true, true), false).is_err(),
+            "a single-layer descriptor under a two-plane modifier is refused"
+        );
+    }
+
+    /// `Descriptor` is handed to libva's `vaExportSurfaceHandle` as a
+    /// `VADRMPRIMESurfaceDescriptor` (va_drmcommon.h): the field order below is that struct's,
+    /// so a swapped `offset`/`pitch` (or a wrong layer stride) would silently read garbage
+    /// plane layouts where they are consumed (`layer_attributes`, `layer_layout`).
+    #[test]
+    fn descriptor_layout_is_va_drmcommon_s() {
+        use std::mem::offset_of;
+        assert_eq!(offset_of!(Object, fd), 0);
+        assert_eq!(offset_of!(Object, size), 4);
+        assert_eq!(offset_of!(Object, drm_format_modifier), 8);
+        assert_eq!(std::mem::size_of::<Object>(), 16);
+        assert_eq!(offset_of!(Layer, drm_format), 0);
+        assert_eq!(offset_of!(Layer, num_planes), 4);
+        assert_eq!(offset_of!(Layer, object_index), 8);
+        assert_eq!(offset_of!(Layer, offset), 24);
+        assert_eq!(offset_of!(Layer, pitch), 40);
+        assert_eq!(std::mem::size_of::<Layer>(), 56);
+        assert_eq!(offset_of!(Descriptor, fourcc), 0);
+        assert_eq!(offset_of!(Descriptor, width), 4);
+        assert_eq!(offset_of!(Descriptor, height), 8);
+        assert_eq!(offset_of!(Descriptor, num_objects), 12);
+        assert_eq!(offset_of!(Descriptor, objects), 16);
+        assert_eq!(offset_of!(Descriptor, num_layers), 80);
+        assert_eq!(offset_of!(Descriptor, layers), 84);
+    }
+
+    #[test]
+    fn modifier_combined_import_samples_only_where_verified() {
+        // Routing is keyed off the descriptor modifier, as the split import's was:
+        // Intel-tiled is copied even where the driver lists sampling, everything
+        // else is sampled where verified.
+        let own = |modifier: u64, planes: u32, properties: ModifierProperties, want_sampled: bool| {
+            modifier_combined_import(modifier, modifier, planes, properties, want_sampled).unwrap()
+        };
+        assert_eq!(own(DRM_FORMAT_MOD_LINEAR, 1, listed(1, true, true), true), CombinedImportKind::Sample, "linear single plane, sampled, wanted");
+        assert_eq!(own(DRM_FORMAT_MOD_LINEAR, 2, listed(2, true, true), true), CombinedImportKind::Sample, "split linear layers: sampled where verified");
+        assert_eq!(own(INTEL_Y_TILED, 2, listed(2, true, true), true), CombinedImportKind::Copy, "Intel-tiled on ANV/iHD: copied, never sampled in place");
+        assert_eq!(own(INTEL_Y_TILED, 1, listed(1, true, true), true), CombinedImportKind::Copy, "Intel-tiled single plane: copied as before");
+        assert_eq!(own(AMD_TILED, 2, listed(2, true, true), true), CombinedImportKind::Sample, "AMD-tiled: sampled as before");
+        assert_eq!(own(DRM_FORMAT_MOD_LINEAR, 1, listed(1, true, false), true), CombinedImportKind::Copy, "the driver does not sample it");
+        assert_eq!(own(DRM_FORMAT_MOD_LINEAR, 1, listed(1, true, true), false), CombinedImportKind::Copy, "the caller does not want sampling");
+    }
+
+    /// The NUC iHD export (128x128 NV12, one object): luma at offset 0, chroma at 16384, both
+    /// pitches 128 (bytes a row: 128 R8 samples, 64 GR88 samples), the object's modifier
+    /// `fourcc_mod_code(INTEL, 2)` (Y-tiling), the token the driver named.
+    fn nuc_descriptor() -> Descriptor {
+        let mut descriptor = Descriptor {
+            fourcc: fourcc(b"NV12"),
+            width: 128,
+            height: 128,
+            num_objects: 1,
+            num_layers: 2,
+            ..Default::default()
+        };
+        descriptor.objects[0] = Object { fd: 7, size: 24576, drm_format_modifier: 0x0100_0000_0000_0002 };
+        descriptor.layers[0] = Layer {
+            drm_format: DRM_FORMAT_R8,
+            num_planes: 1,
+            object_index: [0, 0, 0, 0],
+            offset: [0, 0, 0, 0],
+            pitch: [128, 0, 0, 0],
+        };
+        descriptor.layers[1] = Layer {
+            drm_format: DRM_FORMAT_GR88,
+            num_planes: 1,
+            object_index: [0, 0, 0, 0],
+            offset: [16384, 0, 0, 0],
+            pitch: [128, 0, 0, 0],
+        };
+        descriptor
+    }
+
+    #[test]
+    fn combined_import_is_one_image_for_the_nuc_descriptor_at_the_layers_layouts() {
+        // The NUC shape as one combined image: the descriptor's own Intel Y-tiled
+        // modifier (two memory planes of the multiplane format), object 0 bound
+        // once at 0, luma and chroma layouts in layer order.
+        let plan = combined_import(&nuc_descriptor()).unwrap();
+        assert_eq!(plan.modifier, 0x0100_0000_0000_0002, "the descriptor's Intel Y-tiled modifier, objects[0]");
+        assert_eq!(plan.object_index, 0);
+        assert_eq!(plan.plane_count, 2);
+        assert_eq!(plan.planes[0], (0, 128), "luma at offset 0, pitch 128");
+        assert_eq!(plan.planes[1], (16384, 128), "chroma at offset 16384, pitch 128");
+
+        // A single-layer descriptor (4:4:4 interleaved) is the same one-plane plan
+        // in its own modifier, unchanged.
+        let mut descriptor = nuc_descriptor();
+        descriptor.num_layers = 1;
+        let plan = combined_import(&descriptor).unwrap();
+        assert_eq!(plan.modifier, 0x0100_0000_0000_0002, "single layer: the descriptor's modifier");
+        assert_eq!(plan.plane_count, 1);
+        assert_eq!(plan.planes[0], (0, 128));
+
+        // A multi-layer linear descriptor is already linear.
+        let mut descriptor = nuc_descriptor();
+        descriptor.objects[0].drm_format_modifier = DRM_FORMAT_MOD_LINEAR;
+        let plan = combined_import(&descriptor).unwrap();
+        assert_eq!(plan.modifier, DRM_FORMAT_MOD_LINEAR);
+        assert_eq!(plan.planes[1], (16384, 128));
+    }
+
+    #[test]
+    fn combined_import_refuses_what_one_image_cannot_describe() {
+        let mut descriptor = nuc_descriptor();
+        descriptor.layers[1].num_planes = 2;
+        assert!(combined_import(&descriptor).is_err(), "a multi-plane layer's second layout is not carried per layer");
+
+        let mut descriptor = nuc_descriptor();
+        descriptor.layers[1].object_index[0] = 1;
+        assert!(combined_import(&descriptor).is_err(), "a layer in another object cannot bind with object 0 at offset 0");
+
+        let mut descriptor = nuc_descriptor();
+        descriptor.num_objects = 2;
+        assert!(combined_import(&descriptor).is_err(), "a multi-object export is refused visibly, not bound partially");
+
+        let mut descriptor = nuc_descriptor();
+        descriptor.objects[0].drm_format_modifier = DRM_FORMAT_MOD_INVALID;
+        assert!(combined_import(&descriptor).is_err(), "no modifier named");
+
+        let mut descriptor = nuc_descriptor();
+        descriptor.num_layers = 0;
+        assert!(combined_import(&descriptor).is_err(), "no layers");
+    }
 }
 
 fn fourcc_name(code: u32) -> String {

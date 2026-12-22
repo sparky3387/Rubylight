@@ -7,7 +7,6 @@
     <string name="summary_check_updates">Tự động kiểm tra bản cập nhật khi khởi động mà không tự cài đặt.</string>
     <string name="title_check_updates_now">Kiểm tra bản cập nhật ngay</string>
     <string name="summary_check_updates_now">Kiểm tra ngay bản Nightjar mới hơn.</string>
-    <string name="update_checking">Đang kiểm tra bản cập nhật…</string>
     <string name="update_up_to_date">Bạn đang dùng phiên bản mới nhất</string>
     <string name="update_check_failed">Không thể kiểm tra bản cập nhật</string>
     <string name="update_available_title">Có bản cập nhật</string>

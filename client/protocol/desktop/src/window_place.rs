@@ -3,7 +3,7 @@
 
 use sdl3_sys::everything::*;
 
-pub use nightjar_desktop_config::window_place_types::{record, restore, Placement, Rect, Seen};
+pub use nightjar_desktop_config::window_place_types::{Placement, Rect, Seen, record, restore};
 
 /// Each display's name and usable bounds (without the taskbar).
 fn displays() -> Vec<(SDL_DisplayID, String, Rect)> {
@@ -23,9 +23,20 @@ fn displays() -> Vec<(SDL_DisplayID, String, Rect)> {
                 let name = if name.is_null() {
                     String::new()
                 } else {
-                    std::ffi::CStr::from_ptr(name).to_string_lossy().into_owned()
+                    std::ffi::CStr::from_ptr(name)
+                        .to_string_lossy()
+                        .into_owned()
                 };
-                (id, name, Rect { x: r.x, y: r.y, w: r.w, h: r.h })
+                (
+                    id,
+                    name,
+                    Rect {
+                        x: r.x,
+                        y: r.y,
+                        w: r.w,
+                        h: r.h,
+                    },
+                )
             })
             .collect();
         SDL_free(ids.cast());
@@ -41,17 +52,45 @@ pub fn display_bounds() -> Vec<(SDL_DisplayID, Rect)> {
             let mut r = SDL_Rect::default();
             // SAFETY: an id SDL just listed; on failure the bounds stay empty.
             unsafe { SDL_GetDisplayBounds(id, &mut r) };
-            (id, Rect { x: r.x, y: r.y, w: r.w, h: r.h })
+            (
+                id,
+                Rect {
+                    x: r.x,
+                    y: r.y,
+                    w: r.w,
+                    h: r.h,
+                },
+            )
         })
         .collect()
+}
+
+/// Says once that Wayland compositors ignore SDL placement requests, so second-screen and
+/// restored windows land where the compositor puts them (the saved 0,0 is not a bug to chase).
+fn note_wayland_placement() {
+    static NOTED: std::sync::Once = std::sync::Once::new();
+    // desktop-media's video_driver() exists only on Linux (see startup.rs for the same gate).
+    #[cfg(target_os = "linux")]
+    let wayland = crate::sdl::video_driver() == "wayland";
+    #[cfg(not(target_os = "linux"))]
+    let wayland = false;
+    if wayland {
+        NOTED.call_once(|| {
+            eprintln!("nightjar: window: Wayland compositor chooses placement; requested positions are ignored");
+        });
+    }
 }
 
 /// Moves the hidden new window to the middle of the display that holds `point` (the second
 /// screen's monitor). False, with the window left where it is, when no display holds it.
 pub fn move_to_display_at(window: *mut SDL_Window, point: (i32, i32)) -> bool {
+    note_wayland_placement();
     // SAFETY: a live window on the main thread; the point is plain data.
     unsafe {
-        let id = SDL_GetDisplayForPoint(&SDL_Point { x: point.0, y: point.1 });
+        let id = SDL_GetDisplayForPoint(&SDL_Point {
+            x: point.0,
+            y: point.1,
+        });
         if id == 0 {
             return false;
         }
@@ -62,6 +101,7 @@ pub fn move_to_display_at(window: *mut SDL_Window, point: (i32, i32)) -> bool {
 
 /// Moves the hidden new window to its saved place, or leaves it on the primary display (logged).
 pub fn apply(window: *mut SDL_Window, saved: Option<&Placement>) {
+    note_wayland_placement();
     let Some(saved) = saved else { return };
     let named: Vec<(String, Rect)> = displays()
         .into_iter()
@@ -130,12 +170,19 @@ fn minimum_size(scale: f32, room: Option<(i32, i32)>) -> (i32, i32) {
 }
 
 fn usable_room(window: *mut SDL_Window) -> Option<(i32, i32)> {
-    let mut usable = SDL_Rect { x: 0, y: 0, w: 0, h: 0 };
+    let mut usable = SDL_Rect {
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
     let (mut top, mut left, mut bottom, mut right) = (0, 0, 0, 0);
     // SAFETY: the window is alive, on the main thread; all out pointers are live.
     unsafe {
         if !SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &mut usable) {
-            eprintln!("nightjar: the display's usable area is unknown, the window's minimum is not capped");
+            eprintln!(
+                "nightjar: the display's usable area is unknown, the window's minimum is not capped"
+            );
             return None;
         }
         if !SDL_GetWindowBordersSize(window, &mut top, &mut left, &mut bottom, &mut right) {
@@ -185,7 +232,11 @@ mod minimum_tests {
         assert_eq!(minimum_size(1.0, None), (720, 490));
         assert_eq!(minimum_size(1.5, None), (1080, 735));
         assert_eq!(minimum_size(0.0, None), (720, 490), "a failed read");
-        assert_eq!(minimum_size(1.0, Some((1920, 1040))), (720, 490), "room to spare");
+        assert_eq!(
+            minimum_size(1.0, Some((1920, 1040))),
+            (720, 490),
+            "room to spare"
+        );
     }
 
     #[test]
@@ -200,9 +251,25 @@ mod minimum_tests {
 
     #[test]
     fn retina_and_wayland_hidpi_do_not_double_scale_minimum_size() {
-        assert_eq!(minimum_size_scale(2.0, 2.0), 1.0, "macOS Retina / Wayland 2x points");
-        assert_eq!(minimum_size_scale(1.5, 1.5), 1.0, "Wayland 150% fractional points");
-        assert_eq!(minimum_size_scale(1.5, 1.0), 1.5, "Windows 150% physical pixels");
-        assert_eq!(minimum_size_scale(0.0, 2.0), 1.0, "invalid display scale falls back");
+        assert_eq!(
+            minimum_size_scale(2.0, 2.0),
+            1.0,
+            "macOS Retina / Wayland 2x points"
+        );
+        assert_eq!(
+            minimum_size_scale(1.5, 1.5),
+            1.0,
+            "Wayland 150% fractional points"
+        );
+        assert_eq!(
+            minimum_size_scale(1.5, 1.0),
+            1.5,
+            "Windows 150% physical pixels"
+        );
+        assert_eq!(
+            minimum_size_scale(0.0, 2.0),
+            1.0,
+            "invalid display scale falls back"
+        );
     }
 }

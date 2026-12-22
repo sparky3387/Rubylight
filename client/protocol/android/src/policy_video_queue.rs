@@ -16,12 +16,52 @@ use crate::policy_recovery::new_jstring;
 use crate::slab::MutexSlab;
 use crate::string;
 
+struct DebtSlot {
+    inner: Debt,
+    pending_event: Option<String>,
+}
+
+impl DebtSlot {
+    fn new() -> Self {
+        Self {
+            inner: Debt::new(),
+            pending_event: None,
+        }
+    }
+
+    fn sync_event(&mut self) {
+        if let Some(event) = self.inner.take_event() {
+            self.pending_event = Some(event);
+        }
+    }
+}
+
+struct DisplayWatchSlot {
+    inner: DisplayQueueWatch,
+    pending_event: Option<String>,
+}
+
+impl DisplayWatchSlot {
+    fn new() -> Self {
+        Self {
+            inner: DisplayQueueWatch::new(),
+            pending_event: None,
+        }
+    }
+
+    fn sync_event(&mut self) {
+        if let Some(event) = self.inner.take_event() {
+            self.pending_event = Some(event);
+        }
+    }
+}
+
 static RESIDENCY_SLAB: MutexSlab<Residency> = MutexSlab::new();
 static DISPLAY_GATE_SLAB: MutexSlab<DisplayGate> = MutexSlab::new();
 static RECENT_LEVEL_SLAB: MutexSlab<RecentLevel> = MutexSlab::new();
-static DEBT_SLAB: MutexSlab<Debt> = MutexSlab::new();
+static DEBT_SLAB: MutexSlab<DebtSlot> = MutexSlab::new();
 static IN_FLIGHT_SLAB: MutexSlab<InFlight> = MutexSlab::new();
-static DISPLAY_WATCH_SLAB: MutexSlab<DisplayQueueWatch> = MutexSlab::new();
+static DISPLAY_WATCH_SLAB: MutexSlab<DisplayWatchSlot> = MutexSlab::new();
 static PRESENT_SCHEDULER_SLAB: MutexSlab<PresentSchedulerState> = MutexSlab::new();
 static RECOVERY_BACKOFF_SLAB: MutexSlab<DecoderRecoveryBackoff> = MutexSlab::new();
 static COMPOSITOR_WATCH_SLAB: MutexSlab<CompositorWatch> = MutexSlab::new();
@@ -47,9 +87,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_queueSl
         0 => RESIDENCY_SLAB.insert(Residency::new()),
         1 => DISPLAY_GATE_SLAB.insert(DisplayGate::new()),
         2 => RECENT_LEVEL_SLAB.insert(RecentLevel::new()),
-        3 => DEBT_SLAB.insert(Debt::new()),
+        3 => DEBT_SLAB.insert(DebtSlot::new()),
         4 => IN_FLIGHT_SLAB.insert(InFlight::new()),
-        5 => DISPLAY_WATCH_SLAB.insert(DisplayQueueWatch::new()),
+        5 => DISPLAY_WATCH_SLAB.insert(DisplayWatchSlot::new()),
         6 => PRESENT_SCHEDULER_SLAB.insert(PresentSchedulerState::new()),
         7 => RECOVERY_BACKOFF_SLAB.insert(DecoderRecoveryBackoff::new()),
         _ => COMPOSITOR_WATCH_SLAB.insert(CompositorWatch::new()),
@@ -82,16 +122,18 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recover
     _: JClass,
     delays_ms: JLongArray,
 ) -> jlong {
-    let backoff = if delays_ms.is_null() {
-        DecoderRecoveryBackoff::new()
-    } else {
-        let len = env.get_array_length(&delays_ms).unwrap_or(0).max(0) as usize;
+    let backoff = if let Some(len) = crate::bridge::array_len(&env, &delays_ms) {
         let mut buf = vec![0i64; len];
-        if len > 0 && env.get_long_array_region(&delays_ms, 0, &mut buf).is_err() {
+        if len > 0
+            && crate::bridge::clear_err(&env, env.get_long_array_region(&delays_ms, 0, &mut buf))
+                .is_none()
+        {
             DecoderRecoveryBackoff::new()
         } else {
             DecoderRecoveryBackoff::with_delays(buf)
         }
+    } else {
+        DecoderRecoveryBackoff::new()
     };
     RECOVERY_BACKOFF_SLAB.insert(backoff)
 }
@@ -157,7 +199,8 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_residen
         .unwrap_or(0)
 }
 
-/// Consolidated per-frame residency update (`on_output` + `track`) under one JNI crossing and slab lock.
+/// Consolidated per-frame residency update (`on_output` + `track` + `should_drop`) under one
+/// JNI crossing and slab lock. Packs `(excess_ns << 1) | should_drop`.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_residencyOnOutputAndTrack(
     _: JNIEnv,
@@ -166,12 +209,14 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_residen
     input_to_output_ns: jlong,
     now_ns: jlong,
     content_interval_ns: jlong,
+    depth: jint,
 ) -> jlong {
     RESIDENCY_SLAB
         .with(handle, |r| {
-            let excess = r.on_output(input_to_output_ns, now_ns);
+            let excess = r.on_output(input_to_output_ns, now_ns).max(0);
             r.track(excess, content_interval_ns);
-            excess
+            let should_drop = r.should_drop(depth);
+            (excess.min(i64::MAX >> 1) << 1) | i64::from(should_drop)
         })
         .unwrap_or(0)
 }
@@ -263,25 +308,43 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_debtOp(
     flag: jboolean,
 ) -> jlong {
     DEBT_SLAB
-        .with(handle, |debt| match op {
+        .with(handle, |slot| match op {
             0 => {
-                debt.watch_display(flag != JNI_FALSE);
+                slot.inner.watch_display(flag != JNI_FALSE);
                 0
             }
-            1 => jlong::from(debt.watches_display()),
-            2 => debt.on_output(a, b, c, d, e),
-            3 => jlong::from(debt.should_drop()),
+            1 => jlong::from(slot.inner.watches_display()),
+            2 => {
+                let excess = slot.inner.on_output(a, b, c, d, e);
+                slot.sync_event();
+                excess
+            }
+            3 => jlong::from(slot.inner.should_drop()),
             4 => {
-                debt.on_dropped();
-                0
+                slot.inner.on_dropped();
+                slot.sync_event();
+                jlong::from(slot.pending_event.is_some())
             }
             5 => {
-                debt.on_no_newer();
+                slot.inner.on_no_newer();
+                slot.sync_event();
+                jlong::from(slot.pending_event.is_some())
+            }
+            6 => {
+                slot.inner.reset();
+                slot.pending_event = None;
                 0
             }
+            // Coalesced per-frame output step: runs on_output + should_drop + event check
+            // under a single JNI crossing and DEBT_SLAB lock.
             _ => {
-                debt.reset();
-                0
+                let excess = slot.inner.on_output(a, b, c, d, e);
+                slot.sync_event();
+                let should_drop = slot.inner.should_drop();
+                let has_event = slot.pending_event.is_some();
+                (excess.clamp(0, i64::MAX >> 2) << 2)
+                    | (jlong::from(has_event) << 1)
+                    | jlong::from(should_drop)
             }
         })
         .unwrap_or(0)
@@ -293,8 +356,32 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_debtTak
     _: JClass,
     handle: jlong,
 ) -> jstring {
-    let event = DEBT_SLAB.with(handle, |debt| debt.take_event()).flatten();
+    let event = DEBT_SLAB
+        .with(handle, |slot| {
+            slot.pending_event
+                .take()
+                .or_else(|| slot.inner.take_event())
+        })
+        .flatten();
     opt_jstring(&env, event)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_inFlightCountAndRelease(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    now_ns: jlong,
+    codec_pts_us: jlong,
+    due_at_ns: jlong,
+) -> jint {
+    IN_FLIGHT_SLAB
+        .with(handle, |inf| {
+            let count = inf.count(now_ns);
+            inf.on_released(codec_pts_us, due_at_ns);
+            count
+        })
+        .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
@@ -363,16 +450,22 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_display
     flag: jboolean,
 ) -> jlong {
     DISPLAY_WATCH_SLAB
-        .with(handle, |w| match op {
+        .with(handle, |slot| match op {
             0 => {
-                w.configure_mode(flag != JNI_FALSE, a, b != 0);
-                0
+                slot.inner.configure_mode(flag != JNI_FALSE, a, b != 0);
+                slot.sync_event();
+                jlong::from(slot.pending_event.is_some())
             }
             1 => {
-                w.on_rendered(a, b);
-                0
+                slot.inner.on_rendered(a, b);
+                slot.sync_event();
+                jlong::from(slot.pending_event.is_some())
             }
-            _ => jlong::from(w.take_drop(a)),
+            _ => {
+                let drop = slot.inner.take_drop(a);
+                slot.sync_event();
+                jlong::from(drop) | (jlong::from(slot.pending_event.is_some()) << 1)
+            }
         })
         .unwrap_or(0)
 }
@@ -384,7 +477,11 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_display
     handle: jlong,
 ) -> jstring {
     let event = DISPLAY_WATCH_SLAB
-        .with(handle, |w| w.take_event())
+        .with(handle, |slot| {
+            slot.pending_event
+                .take()
+                .or_else(|| slot.inner.take_event())
+        })
         .flatten();
     opt_jstring(&env, event)
 }
@@ -414,7 +511,14 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_composi
                 0
             }
             3 => jlong::from(w.poll(a.max(0) as u64, flag != JNI_FALSE, b != 0) as i32),
-            _ => i64::from(w.is_locked_on()),
+            4 => i64::from(w.is_locked_on()),
+            5 => i64::from(w.start_remembered_probe(a.max(0) as u64)),
+            6 => i64::from(w.is_callback_recovery_locked()),
+            7 => {
+                w.on_untimed_callback(a.max(0) as u64);
+                0
+            }
+            _ => 0,
         })
         .unwrap_or(0)
 }
@@ -525,50 +629,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_recover
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_decoderWantsCatchUp(
-    mut env: JNIEnv,
-    _: JClass,
-    residency_handle: jlong,
-    mode: jint,
-    enqueue_ns: jlong,
-    now_ns: jlong,
-    fps_milli_hz: jint,
-    drained: jint,
-    max_output_drain: jint,
-    scheduled: jboolean,
-    frames_in: jint,
-    frames_out: jint,
-    depth_base: jint,
-) -> jint {
-    match RESIDENCY_SLAB.with(residency_handle, |r| {
-        video_queue::wants_catch_up(
-            mode,
-            enqueue_ns,
-            now_ns,
-            fps_milli_hz,
-            drained,
-            max_output_drain,
-            scheduled != JNI_FALSE,
-            frames_in,
-            frames_out,
-            depth_base,
-            r,
-        )
-    }) {
-        Some(Some(r)) => r as jint,
-        Some(None) => {
-            let _ = env.throw_new(
-                "java/lang/IllegalArgumentException",
-                "Invalid stream frame rate",
-            );
-            0
-        }
-        None => 0,
-    }
-}
-
-#[unsafe(no_mangle)]
-#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_decoderRecoveryOp(
     _: JNIEnv,
     _: JClass,
@@ -648,19 +708,43 @@ mod tests {
             let now_ns = 1_000_000_000 + i * frame_ns;
             let expected = separate.on_output(io_ns, now_ns);
             separate.track(expected, frame_ns);
-            let actual = RESIDENCY_SLAB
+            let packed = RESIDENCY_SLAB
                 .with(combined_h, |r| {
-                    let excess = r.on_output(io_ns, now_ns);
+                    let excess = r.on_output(io_ns, now_ns).max(0);
                     r.track(excess, frame_ns);
-                    excess
+                    (excess.min(i64::MAX >> 1) << 1) | i64::from(r.should_drop(1))
                 })
                 .unwrap();
-            assert_eq!(actual, expected);
-            let drop_combined = RESIDENCY_SLAB
-                .with(combined_h, |r| r.should_drop(1))
-                .unwrap();
-            assert_eq!(drop_combined, separate.should_drop(1));
+            assert_eq!(packed >> 1, expected);
+            assert_eq!((packed & 1) != 0, separate.should_drop(1));
         }
         assert!(RESIDENCY_SLAB.remove(combined_h));
+    }
+
+    #[test]
+    fn debt_op7_packs_excess_event_and_should_drop_cleanly() {
+        use super::{DEBT_SLAB, DebtSlot};
+        use nightjar_policy::video_queue::Debt;
+        let h = DEBT_SLAB.insert(DebtSlot::new());
+        let mut separate = Debt::new();
+        for i in 0..32_i64 {
+            let i2o = if i < 6 { 2_000_000 } else { 25_000_000 };
+            let expected_excess =
+                separate.on_output(i2o, 0, 1_000_000 + i * 16_666_667, 16_666_667, 0);
+            let packed = DEBT_SLAB
+                .with(h, |slot| {
+                    let excess =
+                        slot.inner
+                            .on_output(i2o, 0, 1_000_000 + i * 16_666_667, 16_666_667, 0);
+                    slot.sync_event();
+                    let sd = slot.inner.should_drop();
+                    let ev = slot.pending_event.is_some();
+                    (excess.clamp(0, i64::MAX >> 2) << 2) | (i64::from(ev) << 1) | i64::from(sd)
+                })
+                .unwrap();
+            assert_eq!(packed >> 2, expected_excess);
+            assert_eq!((packed & 1) != 0, separate.should_drop());
+        }
+        assert!(DEBT_SLAB.remove(h));
     }
 }

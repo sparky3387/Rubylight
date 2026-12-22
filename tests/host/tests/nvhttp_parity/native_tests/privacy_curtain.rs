@@ -48,11 +48,17 @@ async fn privacy_curtain_status_matches_fixture_and_enforces_permissions() {
         .await
         .assert_error(403, "permission_required");
 
-    // Launcher gets 400 invalid_request on unknown fields, and 200 on valid mode.
+    // Launcher gets 400 invalid_request on unknown fields. Without owning a session or
+    // Host control it cannot move the physical monitors' curtain (409 not_session_owner);
+    // with Host control the toggle goes through.
     let launcher = Setup::new();
     toggle(&launcher, r#"{"mode":"blank","extra":1}"#)
         .await
         .assert_error(400, "invalid_request");
+    toggle(&launcher, r#"{"mode":"blank"}"#)
+        .await
+        .assert_error(409, "not_session_owner");
+    launcher.host_control(true);
 
     let ok = toggle(&launcher, r#"{"mode":"off"}"#).await;
     assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());

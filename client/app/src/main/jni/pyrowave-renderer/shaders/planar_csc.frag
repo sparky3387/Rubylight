@@ -7,10 +7,19 @@ layout(location = 0) out vec4 frag;
 layout(set = 0, binding = 0) uniform sampler2D u_y;
 layout(set = 0, binding = 1) uniform sampler2D u_cb;
 layout(set = 0, binding = 2) uniform sampler2D u_cr;
-layout(push_constant) uniform Color { int ten_bit; int hdr; int full_range; int rotationQuarterTurns; } color;
+layout(push_constant) uniform Color { int ten_bit; int hdr; int full_range; int rotationQuarterTurns; int hlg; } color;
 #include "ycbcr.glsl"
 #ifdef FRAME_WARP
 #include "frame_warp.glsl"
+#include "../../vulkan/shaders/hlg.glsl"
+
+vec3 hlgToLinear(vec3 e) {
+    return vec3(hlgInverseOetf(e.r), hlgInverseOetf(e.g), hlgInverseOetf(e.b));
+}
+
+vec3 linearToHlg(vec3 y) {
+    return vec3(hlgOetf(y.r), hlgOetf(y.g), hlgOetf(y.b));
+}
 
 // SMPTE ST 2084 EOTF, returning linear light where 1.0 is 10000 nits (matching vulkan/shaders/video_common.glsl)
 vec3 pqToLinear(vec3 e) {
@@ -34,6 +43,9 @@ vec3 linearToPq(vec3 y) {
     return pow((c1 + c2 * ym) / (1.0 + c3 * ym), vec3(m2));
 }
 #endif
+#ifdef LUT3D
+#include "lut3d.glsl"
+#endif
 
 void main() {
     vec2 uv = pyroSourceUv(v_uv, color.rotationQuarterTurns);
@@ -45,12 +57,20 @@ void main() {
 #ifdef FRAME_WARP
     if (warpFade < 1.0) {
         if (color.hdr != 0) {
-            // PQ HDR: attenuate in linear light so border vignette never shifts hue
-            rgb = linearToPq(pqToLinear(clamp(rgb, 0.0, 1.0)) * warpFade);
+            // Attenuate in linear light so border vignette never shifts hue on PQ or HLG.
+            if (color.hlg != 0) {
+                rgb = linearToHlg(hlgToLinear(clamp(rgb, 0.0, 1.0)) * warpFade);
+            } else {
+                rgb = linearToPq(pqToLinear(clamp(rgb, 0.0, 1.0)) * warpFade);
+            }
         } else {
             rgb *= warpFade;
         }
     }
 #endif
-    frag = vec4(clamp(rgb, 0.0, 1.0), 1.0);
+    rgb = clamp(rgb, 0.0, 1.0);
+#ifdef LUT3D
+    rgb = applyLut3D(rgb);
+#endif
+    frag = vec4(rgb, 1.0);
 }

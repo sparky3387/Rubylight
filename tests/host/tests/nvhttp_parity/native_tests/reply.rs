@@ -1,5 +1,5 @@
 //! Shared HTTP reply assertion helper and secondary paired-device builder for `native_tests`.
-use super::{ApiSession, Client, Connection, Identity, Setup};
+use super::{ApiSession, Client, Connection, Setup, unused_test_identity};
 use axum::http::{HeaderMap, StatusCode, header};
 pub(super) use butterpollo_stream::stream::reconnect_harness::HOST_VERSION;
 use serde_json::Value;
@@ -51,7 +51,7 @@ impl Reply {
 
 /// Another paired device, by name.
 pub(super) fn paired_device(s: &Setup, uuid: &str, name: &str, perm: u32) -> (Client, Connection) {
-    let identity = Identity::generate().unwrap();
+    let identity = unused_test_identity(s.host());
     let client = Client {
         name: name.into(),
         cert: identity.certificate.clone(),

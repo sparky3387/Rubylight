@@ -428,12 +428,25 @@ public class GameRateChangeTest {
     }
 
     @Test
+    public void defaultSettingsSuppressLinkLoweredToastWhileKeepingLinkNoticeForOverlay() {
+        assertTrue(h.prefs.disableWarnings);
+        h.prefs.enablePerfOverlay = false;
+        h.game.linkNotice(1, 50_000, 18_400);
+        ShadowLooper.idleMainLooper();
+        assertNotNull("overlay still receives linkNotice", h.game.linkNotice);
+        assertEquals(18_400, h.game.linkNotice.currentKbps);
+        assertFalse(h.game.linkLoweredTold);
+        assertNull("no unsolicited toast by default", ShadowToast.getLatestToast());
+    }
+
+    @Test
     public void thePcLoweringTheBitrateIsToldOncePerStreamNotOverTheOverlayAndNeverWithNever() {
         assertTrue(GameAdaptation.tellLinkLowered(false, false, false));
         assertFalse("once per stream", GameAdaptation.tellLinkLowered(true, false, false));
         assertFalse("the overlay has its own line", GameAdaptation.tellLinkLowered(false, true, false));
         assertFalse("not with Never", GameAdaptation.tellLinkLowered(false, false, true));
 
+        h.prefs.disableWarnings = false;
         h.prefs.enablePerfOverlay = false;
         com.limelight.binding.video.LinkNoticeStatus status = com.limelight.binding.video.LinkNoticeStatus.parse(1, 50_000, 18_400);
         // A PC that took no rate changes: what happened, and no remedy that would not work.
@@ -461,6 +474,7 @@ public class GameRateChangeTest {
 
     @Test
     public void theNoticeStaysQuietWhileTheOverlayShows() {
+        h.prefs.disableWarnings = false;
         ReflectionHelpers.setField(h.game, "performanceOverlayScroll", h.game.findViewById(R.id.performanceOverlayScroll));
         h.game.performanceOverlayScroll.setVisibility(View.VISIBLE);
         h.game.adaptation.noteLinkLowered(com.limelight.binding.video.LinkNoticeStatus.parse(1, 50_000, 18_400));

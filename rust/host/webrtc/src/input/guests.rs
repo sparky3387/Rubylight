@@ -6,7 +6,7 @@ use super::{
     sink::{Reply, controller_event},
 };
 use crate::media::ControlSender;
-use butterpollo_input_policy::input::required_permission;
+use butterpollo_input_policy::input::{Input, required_permission};
 use butterpollo_session::webrtc::{
     gamepad::{self, GamepadMessage, MAX_GAMEPADS, Outcome},
     guests::Permission,
@@ -22,6 +22,9 @@ pub(super) struct Guest {
     /// Its own keys and buttons, released when it leaves.
     pub(super) channel: InputChannel,
     pub(super) control: Option<Reply>,
+    /// When its gamepad and input channels last carried a message, for the staleness watchdog.
+    pub(super) last_gamepad_at: Option<Instant>,
+    pub(super) last_input_at: Option<Instant>,
 }
 
 impl Core {
@@ -42,6 +45,8 @@ impl Core {
                 permission,
                 channel: InputChannel::new(mode.width, mode.height),
                 control: None,
+                last_gamepad_at: None,
+                last_input_at: None,
             },
         );
     }
@@ -66,6 +71,11 @@ impl Core {
             Err(error) => return self.invalid("gamepad", &error),
         };
         let remap = |controller_id| guest_controller(tag, controller_id);
+        let state_controller = match &message {
+            GamepadMessage::State(state) => remap(state.controller_id),
+            _ => None,
+        };
+        let record_activity = state_controller.is_some();
         let outcome = match message {
             GamepadMessage::Connected(mut connected) => {
                 remap(connected.controller_id).map(|controller_id| {
@@ -95,8 +105,24 @@ impl Core {
         if !outcome.accepted && outcome.actions.is_empty() {
             self.summary.gamepad_ignored += 1;
         }
+        if let Some(guest) = self.guests.get_mut(&id) {
+            guest.last_gamepad_at = Some(now);
+        }
         self.received = Some(now);
-        self.actions(outcome.actions, now);
+        self.actions(outcome.actions, now, record_activity);
+        if outcome.accepted
+            && permission.keyboard_mouse()
+            && let Some(cid) = state_controller
+            && self.pads.mouse_moving(cid)
+            && self
+                .session
+                .launch
+                .client
+                .allows(required_permission(&Input::Relative { x: 0, y: 0 }))
+        {
+            self.session
+                .note_input(&Input::Relative { x: 0, y: 0 }, now);
+        }
         self.received = None;
     }
 
@@ -141,7 +167,10 @@ impl Core {
         }
         let mask = guest.permission.input_mask();
         let events = match butterpollo_session::webrtc::input::parse(text) {
-            Ok(message) => guest.channel.translate(message),
+            Ok(message) => {
+                guest.last_input_at = Some(now);
+                guest.channel.translate(message)
+            }
             Err(error) => return self.invalid("input", &error),
         };
         let mut allowed = Vec::with_capacity(events.len());
@@ -150,6 +179,7 @@ impl Core {
                 self.summary.dropped += 1;
                 continue;
             }
+            self.session.note_input(&event, now);
             if let Some(guest) = self.guests.get_mut(&id) {
                 guest.channel.observe(&event);
             }

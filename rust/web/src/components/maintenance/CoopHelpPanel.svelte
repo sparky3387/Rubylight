@@ -9,6 +9,7 @@
   import { api, type CoopStatus } from '../../lib/api';
   import { EARLIER_COPY_GAMES, folderTitle, nucleusRelease, sentence } from '../../lib/coop-view';
   import { settingLink } from '../../lib/quick-switch';
+  import { link } from '../../lib/router.svelte';
   import { installPill } from './coop';
   import { statusLoader } from './status-loader';
   import { reason } from './util';
@@ -46,12 +47,15 @@
   });
 </script>
 
-<Panel title="Co-op helper" level={3} description="Co-op games, and games played while someone uses this PC.">
+<Panel title="Co-op helper" level={3} description="Co-op games and background game settings.">
   {#snippet actions()}
     {#if install}<StatusPill status={install.status} label={install.label} />{/if}
   {/snippet}
   {#if status && release}
     <div class="stack">
+      {#if status.mode?.mode !== 'nucleus' && status.mode?.reason}
+        <p>{status.mode.reason} <a href={settingLink('background_mode')} use:link>Background game mode</a></p>
+      {/if}
       {#if status.install.version || status.install.path || status.install.chosen}
         <dl class="facts">
           {#if status.install.version}

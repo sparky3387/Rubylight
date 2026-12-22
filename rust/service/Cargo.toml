@@ -7,7 +7,7 @@
 # rust/release/service_inputs.py checks it.
 [package]
 name = "butterpollo-service"
-version = "1.0.8"
+version = "1.0.17"
 edition = "2024"
 rust-version = "1.88"
 license = "GPL-3.0-only"
@@ -28,7 +28,8 @@ windows-service = "=0.8.1"
 windows = { version = "0.62.2", features = [
  "Win32_Devices_DeviceAndDriverInstallation", "Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_ToolHelp",
  "Win32_System_Environment", "Win32_System_JobObjects", "Win32_System_Registry",
- "Win32_System_RemoteDesktop", "Win32_System_Threading"
+ "Win32_System_RemoteDesktop", "Win32_System_Services", "Win32_System_Threading",
+ "Win32_System_WindowsProgramming", "Win32_UI_WindowsAndMessaging"
 ] }
 
 [build-dependencies]

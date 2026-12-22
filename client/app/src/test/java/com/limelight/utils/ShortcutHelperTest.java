@@ -5,6 +5,8 @@ import com.limelight.nvstream.http.NvApp;
 
 import org.junit.Test;
 
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertNotEquals;
 
@@ -13,6 +15,18 @@ public class ShortcutHelperTest {
         ComputerDetails computer = new ComputerDetails();
         computer.uuid = uuid;
         return computer;
+    }
+
+    @Test
+    public void shortcutsKeepPortAndAppNumbersSeparate() {
+        String uuid = "5d16bcc0-992e-4b09-a76c-9a94243015f8";
+        assertTrue(ShortcutHelper.validHostKey(uuid));
+        assertTrue(ShortcutHelper.validHostKey(uuid + "#65535"));
+        for (String invalid : new String[] {"", "0", "012", "+1", "65536", "1#2", "../2"}) {
+            assertFalse(ShortcutHelper.validHostKey(uuid + "#" + invalid));
+        }
+        assertNotEquals(ShortcutHelper.getShortcutIdForGame(computer(uuid + "#12"), new NvApp("A", 34, false)),
+                ShortcutHelper.getShortcutIdForGame(computer(uuid + "#123"), new NvApp("B", 4, false)));
     }
 
     @Test

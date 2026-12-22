@@ -10,11 +10,11 @@ use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use nightjar_core::hosts::manager::{HostManager, HostSnapshot};
-use nightjar_core::hosts::pairing::{PairSecret, execute_pair_checked};
-use nightjar_core::hosts::HostEntry;
+use nightjar_core::hosts::pairing::{PairSecret, execute_pair_for_entry};
+use nightjar_core::hosts::{EndpointSlot, HostEntry};
 use nightjar_core::http::HostClient;
-use nightjar_policy::hosts::pairing::PairFailureKind;
 use nightjar_policy::hosts::DEFAULT_HTTP_PORT;
+use nightjar_policy::hosts::pairing::PairFailureKind;
 use nightjar_policy::http::{App, ServerInfo};
 
 use crate::app::{Event, send_event};
@@ -22,22 +22,58 @@ use crate::logf;
 
 /// Disk budget for cached box-art thumbnails under `<data_dir>/covers/` (40 MiB).
 const COVER_DISK_BUDGET: u64 = 40 * 1024 * 1024;
+/// High-water mark above [`COVER_DISK_BUDGET`] before scanning the disk cache to prune.
+const COVER_DISK_HIGH_WATER: u64 = COVER_DISK_BUDGET + 4 * 1024 * 1024;
 
 const MDNS_SERVICE: &str = "_nvstream._tcp.local.";
 
-/// Where and how to reach a PC for one request.
-struct Reach {
-    address: String,
-    http_port: u16,
-    https_port: u16,
-    cert_der: Option<Vec<u8>>,
+/// Build the request from the same snapshot used for identity and pairing checks.
+fn request_client(manager: &HostManager, selected: &HostSnapshot) -> Result<HostClient, String> {
+    let endpoint = selected.request_endpoint();
+    manager
+        .pool()
+        .take(
+            &endpoint.address,
+            endpoint.port,
+            selected.request_https_port(),
+            selected.entry.server_certificate_der().as_deref(),
+        )
+        .map(|(client, _)| client)
+        .map_err(|e| e.to_string())
+}
+
+/// Keep the expected server ID and TLS pin from one registry snapshot.
+pub struct SelectedClient {
+    client: HostClient,
+    server_id: String,
+}
+
+impl SelectedClient {
+    pub fn verify(self) -> Result<(HostClient, ServerInfo), String> {
+        let info = self
+            .client
+            .server_info_https()
+            .map_err(|e| format!("The PC could not be reached: {e}"))?;
+        verify_identity(&self.server_id, &info)?;
+        Ok((self.client, info))
+    }
+}
+
+fn verify_identity(server_id: &str, info: &ServerInfo) -> Result<(), String> {
+    if server_id.is_empty() || info.unique_id != server_id {
+        return Err("The PC's identity changed.".into());
+    }
+    if !info.paired {
+        return Err("This TV is no longer paired with the PC. Pair it again.".into());
+    }
+    Ok(())
 }
 
 pub struct Hosts {
     manager: HostManager,
     events: Sender<Event>,
     _mdns: Option<mdns_sd::ServiceDaemon>,
-    adding: Arc<Mutex<HashSet<String>>>,
+    adding: Arc<Mutex<HashSet<EndpointSlot>>>,
     /// The PCs being read again on a worker, and whether another read was asked for meanwhile.
     refreshing: Arc<Mutex<HashMap<String, bool>>>,
     covers: Sender<CoverJob>,
@@ -70,6 +106,9 @@ impl Hosts {
         manager.set_listener(Some(Arc::new(move |_snapshot: &HostSnapshot| {
             send_event(&tx, Event::HostsChanged);
         })));
+        // Each poll is a fresh TLS handshake on a weak TV CPU: stretch the steady-state
+        // cadence, and pause polling entirely while streaming (see `App::sync_host_polling`).
+        manager.set_poll_cadence(5_000, 12_000);
         manager.start_polling();
         let covers = start_cover_worker(events.clone());
         let mut hosts = Self {
@@ -84,47 +123,32 @@ impl Hosts {
         Ok(hosts)
     }
 
-    fn reach(&self, uuid: &str) -> Option<Reach> {
-        let s = self.manager.get_snapshot(uuid)?;
-        let shared = &s.entry.shared;
-        let (address, http_port) = match &s.active_endpoint {
-            Some(e) => (e.address.clone(), e.port),
-            None => (shared.address.clone(), shared.http_port),
-        };
-        let https_port = s
-            .server_info
-            .as_ref()
-            .map_or(shared.https_port, |i| i.https_port);
-        Some(Reach {
-            address,
-            http_port: if http_port == 0 {
-                DEFAULT_HTTP_PORT
-            } else {
-                http_port
-            },
-            https_port,
-            cert_der: s.entry.server_certificate_der(),
+    /// A client for one request to `uuid`, pinned to its certificate once paired.
+    pub fn client(&self, uuid: &str) -> Result<HostClient, String> {
+        self.selected_client(uuid).map(|selected| selected.client)
+    }
+
+    pub fn selected_client(&self, uuid: &str) -> Result<SelectedClient, String> {
+        let reach = self
+            .manager
+            .get_snapshot(uuid)
+            .ok_or("This PC is no longer known.")?;
+        Ok(SelectedClient {
+            client: request_client(&self.manager, &reach)?,
+            server_id: reach.entry.server_id().to_owned(),
         })
     }
 
-    /// A client for one request to `uuid`, pinned to its certificate once paired.
-    pub fn client(&self, uuid: &str) -> Result<HostClient, String> {
-        let reach = self.reach(uuid).ok_or("This PC is no longer known.")?;
-        let (client, _) = self
-            .manager
-            .pool()
-            .take(
-                &reach.address,
-                reach.http_port,
-                reach.https_port,
-                reach.cert_der.as_deref(),
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(client)
+    pub fn address(&self, uuid: &str) -> Option<String> {
+        self.manager
+            .get_snapshot(uuid)
+            .map(|s| s.request_endpoint().address)
     }
 
-    pub fn address(&self, uuid: &str) -> Option<String> {
-        self.reach(uuid).map(|r| r.address)
+    /// Parks or resumes the background serverinfo polls. Paused while a stream is
+    /// connecting or running; resuming forces one immediate pass per PC.
+    pub fn set_polling_paused(&self, paused: bool) {
+        self.manager.set_polling_paused(paused);
     }
 
     /// Reads a PC again on a worker: one that is off waits out its connection timeouts there,
@@ -184,15 +208,7 @@ impl Hosts {
                     let Some(address) = addresses.first().map(ToString::to_string) else {
                         continue;
                     };
-                    let known = manager.snapshots().iter().any(|s| {
-                        s.entry.shared.address == address
-                            || s.entry.shared.other_addresses.contains(&address)
-                    });
-                    if known {
-                        continue;
-                    }
-                    let port = service.port;
-                    add_in_background(&manager, &adding, &events, address, port, false);
+                    add_in_background(&manager, &adding, &events, address, service.port, false);
                 }
             })
             .ok()?;
@@ -224,20 +240,16 @@ impl Hosts {
         let manager = self.manager.clone();
         let events = self.events.clone();
         let uuid = uuid.to_owned();
-        let reach = self.reach(&uuid);
+        let reach = manager.get_snapshot(&uuid);
         std::thread::spawn(move || {
             let result = (|| -> Result<(), String> {
                 let reach = reach.ok_or("This PC is no longer known.")?;
-                let (client, _) = manager
-                    .pool()
-                    .take(&reach.address, reach.http_port, reach.https_port, None)
-                    .map_err(|e| e.to_string())?;
-                let der = execute_pair_checked(&client, &PairSecret::Pin(pin), false, false, &[])
-                    .map_err(pair_failure_text)?;
-                let mut entry = HostEntry::default();
-                entry.set_server_certificate_der(Some(&der));
+                let client = request_client(&manager, &reach)?;
+                let der =
+                    execute_pair_for_entry(&client, &PairSecret::Pin(pin), &reach.entry, false)
+                        .map_err(pair_failure_text)?;
                 manager
-                    .set_server_certificate_pem(&uuid, entry.shared.server_certificate.as_deref())
+                    .save_pairing(&reach, &der)
                     .map_err(|e| e.to_string())?;
                 manager.poll_host(&uuid, true);
                 Ok(())
@@ -252,14 +264,10 @@ impl Hosts {
     pub fn load_apps(&self, uuid: &str) {
         let events = self.events.clone();
         let uuid = uuid.to_owned();
-        let client = self.client(&uuid);
+        let client = self.selected_client(&uuid);
         std::thread::spawn(move || {
             let result = (|| -> Result<(Vec<App>, Box<ServerInfo>), String> {
-                let client = client?;
-                let info = client.server_info_https().map_err(|e| e.to_string())?;
-                if !info.paired {
-                    return Err("This TV is no longer paired with the PC. Pair it again.".into());
-                }
+                let (client, info) = client?.verify()?;
                 let mut apps = client
                     .app_list(&info.capabilities)
                     .map_err(|e| e.to_string())?;
@@ -306,7 +314,10 @@ impl Hosts {
                         .then(|| client.host_update().ok())
                         .flatten();
                     let pairing_requests = if capabilities.may_approve_pairing() {
-                        client.pairing_requests().map(|r| r.requests).unwrap_or_default()
+                        client
+                            .pairing_requests()
+                            .map(|r| r.requests)
+                            .unwrap_or_default()
                     } else {
                         Vec::new()
                     };
@@ -368,16 +379,13 @@ impl Hosts {
         });
     }
 
+    /// Closing from the PC list must also finish before a reconnect starts.
     pub fn quit_app(&self, uuid: &str) {
         let events = self.events.clone();
         let uuid = uuid.to_owned();
         let client = self.client(&uuid);
-        std::thread::spawn(move || {
-            let result = client.and_then(|c| match c.cancel() {
-                Ok(true) => Ok(()),
-                Ok(false) => Err("The PC did not close the game.".to_owned()),
-                Err(e) => Err(e.to_string()),
-            });
+        crate::stream::spawn_host_teardown(move || {
+            let result = client.and_then(crate::quit::quit_app);
             send_event(&events, Event::Quit { uuid, result });
         });
     }
@@ -413,37 +421,65 @@ impl Hosts {
     }
 }
 
+// A retained alternate can now belong to another service. Let the manager probe it.
+fn reserve_add(
+    adding: &Mutex<HashSet<EndpointSlot>>,
+    address: String,
+    port: u16,
+    mut known: impl Iterator<Item = EndpointSlot>,
+) -> Option<EndpointSlot> {
+    let endpoint = EndpointSlot {
+        address,
+        port: if port == 0 { DEFAULT_HTTP_PORT } else { port },
+    };
+    if known.any(|current| current == endpoint) {
+        return None;
+    }
+    adding
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .insert(endpoint.clone())
+        .then_some(endpoint)
+}
+
 fn add_in_background(
     manager: &HostManager,
-    adding: &Arc<Mutex<HashSet<String>>>,
+    adding: &Arc<Mutex<HashSet<EndpointSlot>>>,
     events: &Sender<Event>,
     address: String,
     port: u16,
     manual: bool,
 ) {
-    if !adding
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .insert(address.clone())
-    {
+    let known = if manual {
+        Vec::new()
+    } else {
+        manager.snapshots()
+    };
+    let current = known.iter().map(HostSnapshot::request_endpoint);
+    let Some(endpoint) = reserve_add(adding, address, port, current) else {
         return;
-    }
+    };
     let manager = manager.clone();
     let adding = adding.clone();
     let events = events.clone();
     std::thread::spawn(move || {
         let mut entry = HostEntry::default();
+        let address = &endpoint.address;
         entry.shared.address = address.clone();
-        entry.shared.http_port = if port == 0 { DEFAULT_HTTP_PORT } else { port };
+        entry.shared.http_port = endpoint.port;
         entry.shared.manual = manual;
         let added = manager.add_computer_blocking(entry);
         adding
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .remove(&address);
+            .remove(&endpoint);
         logf!(
             "add {address}: {}",
-            if added.is_some() { "found" } else { "no answer" }
+            if added.is_some() {
+                "found"
+            } else {
+                "no answer"
+            }
         );
         if manual {
             let result = added
@@ -462,111 +498,123 @@ fn add_in_background(
 fn start_cover_worker(events: Sender<Event>) -> Sender<CoverJob> {
     let (tx, rx) = std::sync::mpsc::channel::<CoverJob>();
     let root = crate::paths::data_dir().join("covers");
-    let _ = std::thread::Builder::new().name("covers".into()).spawn(move || {
-        prune_cover_disk_cache(&root, COVER_DISK_BUDGET);
-        while let Ok(job) = rx.recv() {
-            let dir = root.join(safe_name(&job.uuid));
-            let _ = std::fs::create_dir_all(&dir);
-            let file = dir.join(format!("{}-{}.png", job.app_id, safe_name(&job.version)));
-            enum CoverOutcome {
-                Ready(image::RgbaImage),
-                Missing,
-                Transient,
-            }
-            let mut wrote_cache = false;
-            let cover = match std::fs::read(&file) {
-                Ok(cached) if cached.is_empty() => CoverOutcome::Missing,
-                Ok(cached) => match image::load_from_memory(&cached) {
-                    Ok(img) => CoverOutcome::Ready(img.to_rgba8()),
-                    Err(_) => {
-                        let _ = std::fs::remove_file(&file);
-                        CoverOutcome::Transient
-                    }
-                },
-                Err(_) => match job.client.as_ref().map(|c| c.box_art(job.app_id)) {
-                    Ok(Ok(bytes)) if nightjar_core::http::is_placeholder_box_art(&bytes) => {
-                        if std::fs::write(&file, b"").is_ok() {
-                            remove_stale_cover_versions(&dir, job.app_id, &file);
-                            wrote_cache = true;
+    let _ = std::thread::Builder::new()
+        .name("covers".into())
+        .spawn(move || {
+            let mut cache_bytes = prune_cover_disk_cache(&root, COVER_DISK_BUDGET);
+            while let Ok(job) = rx.recv() {
+                let dir = root.join(safe_name(&job.uuid));
+                let _ = std::fs::create_dir_all(&dir);
+                let file = dir.join(format!("{}-{}.png", job.app_id, safe_name(&job.version)));
+                enum CoverOutcome {
+                    Ready(image::RgbaImage),
+                    Missing,
+                    Transient,
+                }
+                let mut wrote_cache = false;
+                let cover = match std::fs::read(&file) {
+                    Ok(cached) if cached.is_empty() => CoverOutcome::Missing,
+                    Ok(cached) => match image::load_from_memory(&cached) {
+                        Ok(img) => CoverOutcome::Ready(img.to_rgba8()),
+                        Err(_) => {
+                            let _ = std::fs::remove_file(&file);
+                            CoverOutcome::Transient
                         }
-                        CoverOutcome::Missing
-                    }
-                    Ok(Ok(bytes)) => match thumbnail(&bytes) {
-                        Some(thumb) => {
-                            let part = file.with_extension("part");
-                            match thumb.save_with_format(&part, image::ImageFormat::Png) {
-                                Ok(()) => {
-                                    if std::fs::rename(&part, &file).is_ok() {
-                                        remove_stale_cover_versions(&dir, job.app_id, &file);
-                                        wrote_cache = true;
-                                    } else {
+                    },
+                    Err(_) => match job.client.as_ref().map(|c| c.box_art(job.app_id)) {
+                        Ok(Ok(bytes)) if nightjar_core::http::is_placeholder_box_art(&bytes) => {
+                            if std::fs::write(&file, b"").is_ok() {
+                                let freed = remove_stale_cover_versions(&dir, job.app_id, &file);
+                                cache_bytes = cache_bytes.saturating_sub(freed);
+                                wrote_cache = true;
+                            }
+                            CoverOutcome::Missing
+                        }
+                        Ok(Ok(bytes)) => match thumbnail(&bytes) {
+                            Some(thumb) => {
+                                let part = file.with_extension("part");
+                                match thumb.save_with_format(&part, image::ImageFormat::Png) {
+                                    Ok(()) => {
+                                        let added = std::fs::metadata(&part).map_or(0, |m| m.len());
+                                        if std::fs::rename(&part, &file).is_ok() {
+                                            let freed = remove_stale_cover_versions(
+                                                &dir, job.app_id, &file,
+                                            );
+                                            cache_bytes = cache_bytes
+                                                .saturating_sub(freed)
+                                                .saturating_add(added);
+                                            wrote_cache = true;
+                                        } else {
+                                            let _ = std::fs::remove_file(&part);
+                                        }
+                                    }
+                                    Err(e) => {
                                         let _ = std::fs::remove_file(&part);
+                                        logf!("cover {} not cached: {e}", job.app_id);
                                     }
                                 }
-                                Err(e) => {
-                                    let _ = std::fs::remove_file(&part);
-                                    logf!("cover {} not cached: {e}", job.app_id);
-                                }
+                                CoverOutcome::Ready(thumb)
                             }
-                            CoverOutcome::Ready(thumb)
+                            None => CoverOutcome::Missing,
+                        },
+                        Ok(Err(e)) => {
+                            logf!("cover {}: {e}", job.app_id);
+                            CoverOutcome::Transient
                         }
-                        None => CoverOutcome::Missing,
+                        Err(e) => {
+                            logf!("cover {}: {e}", job.app_id);
+                            CoverOutcome::Transient
+                        }
                     },
-                    Ok(Err(e)) => {
-                        logf!("cover {}: {e}", job.app_id);
-                        CoverOutcome::Transient
+                };
+                if wrote_cache && cache_bytes > COVER_DISK_HIGH_WATER {
+                    cache_bytes = prune_cover_disk_cache(&root, COVER_DISK_BUDGET);
+                }
+                let event = match cover {
+                    CoverOutcome::Ready(cover) => {
+                        let size = [cover.width() as usize, cover.height() as usize];
+                        let image = egui::ColorImage::from_rgba_unmultiplied(size, cover.as_raw());
+                        // Both the ambient backdrop and the 97-tap Gaussian hero wash are baked here
+                        // off the ARM UI thread.
+                        let ambient = nightjar_desktop_ui::ambient::bake(&image);
+                        let prepared =
+                            nightjar_desktop_ui::ambient::PreparedCover::from_cover(&image);
+                        Event::Cover {
+                            uuid: job.uuid,
+                            app_id: job.app_id,
+                            version: job.version,
+                            image,
+                            ambient,
+                            prepared,
+                        }
                     }
-                    Err(e) => {
-                        logf!("cover {}: {e}", job.app_id);
-                        CoverOutcome::Transient
-                    }
-                },
-            };
-            if wrote_cache {
-                prune_cover_disk_cache(&root, COVER_DISK_BUDGET);
-            }
-            let event = match cover {
-                CoverOutcome::Ready(cover) => {
-                    let size = [cover.width() as usize, cover.height() as usize];
-                    let image = egui::ColorImage::from_rgba_unmultiplied(size, cover.as_raw());
-                    // Both the ambient backdrop and the 97-tap Gaussian hero wash are baked here
-                    // off the ARM UI thread.
-                    let ambient = nightjar_desktop_ui::ambient::bake(&image);
-                    let prepared = nightjar_desktop_ui::ambient::PreparedCover::from_cover(&image);
-                    Event::Cover {
+                    CoverOutcome::Missing => Event::CoverMissing {
                         uuid: job.uuid,
                         app_id: job.app_id,
                         version: job.version,
-                        image,
-                        ambient,
-                        prepared,
-                    }
+                    },
+                    CoverOutcome::Transient => Event::CoverFailed {
+                        uuid: job.uuid,
+                        app_id: job.app_id,
+                        version: job.version,
+                    },
+                };
+                if !send_event(&events, event) {
+                    return;
                 }
-                CoverOutcome::Missing => Event::CoverMissing {
-                    uuid: job.uuid,
-                    app_id: job.app_id,
-                    version: job.version,
-                },
-                CoverOutcome::Transient => Event::CoverFailed {
-                    uuid: job.uuid,
-                    app_id: job.app_id,
-                    version: job.version,
-                },
-            };
-            if !send_event(&events, event) {
-                return;
             }
-        }
-    });
+        });
     tx
 }
 
-/// Removes stale cached `{app_id}-*.png` files for `app_id` in `dir` other than `keep`.
-fn remove_stale_cover_versions(dir: &Path, app_id: i32, keep: &Path) {
+/// Removes stale cached `{app_id}-*.png` files for `app_id` in `dir` other than `keep`,
+/// returning the total bytes removed.
+fn remove_stale_cover_versions(dir: &Path, app_id: i32, keep: &Path) -> u64 {
     let prefix = format!("{app_id}-");
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return 0;
     };
+    let mut freed = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
         if path == keep {
@@ -576,16 +624,20 @@ fn remove_stale_cover_versions(dir: &Path, app_id: i32, keep: &Path) {
             continue;
         };
         if name.starts_with(&prefix) && name.ends_with(".png") {
-            let _ = std::fs::remove_file(&path);
+            let size = entry.metadata().map_or(0, |m| m.len());
+            if std::fs::remove_file(&path).is_ok() {
+                freed = freed.saturating_add(size);
+            }
         }
     }
+    freed
 }
 
 /// Prunes cached cover files under `root` oldest-mtime-first until total disk usage fits within
-/// `budget` bytes.
-fn prune_cover_disk_cache(root: &Path, budget: u64) {
+/// `budget` bytes, returning the remaining bytes on disk.
+fn prune_cover_disk_cache(root: &Path, budget: u64) -> u64 {
     let Ok(hosts) = std::fs::read_dir(root) else {
-        return;
+        return 0;
     };
     let mut files: Vec<(SystemTime, u64, std::path::PathBuf)> = Vec::new();
     let mut total: u64 = 0;
@@ -615,7 +667,7 @@ fn prune_cover_disk_cache(root: &Path, budget: u64) {
         }
     }
     if total <= budget {
-        return;
+        return total;
     }
     files.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.2.cmp(&b.2)));
     for (_, size, path) in files {
@@ -626,17 +678,29 @@ fn prune_cover_disk_cache(root: &Path, budget: u64) {
             total = total.saturating_sub(size);
         }
     }
+    total
 }
 
 /// A cover from the PC (PNG or JPEG) at a little over the size a tile draws it.
 fn thumbnail(bytes: &[u8]) -> Option<image::RgbaImage> {
-    Some(image::load_from_memory(bytes).ok()?.thumbnail(360, 480).to_rgba8())
+    Some(
+        image::load_from_memory(bytes)
+            .ok()?
+            .thumbnail(360, 480)
+            .to_rgba8(),
+    )
 }
 
 /// A file name from a PC's id or an art version.
 fn safe_name(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
         .collect()
 }
 
@@ -654,17 +718,22 @@ fn split_port(text: &str) -> (String, u16) {
 
 fn pair_failure_text(kind: PairFailureKind) -> String {
     match kind {
-        PairFailureKind::PinWrong | PairFailureKind::OneTimePinWrong | PairFailureKind::LinkPinWrong => {
+        PairFailureKind::PinWrong
+        | PairFailureKind::OneTimePinWrong
+        | PairFailureKind::LinkPinWrong => {
             "The PIN did not match. Start pairing again and type the PIN shown on the TV.".into()
         }
         PairFailureKind::AlreadyInProgress => {
             "The PC is pairing with another device. Try again in a moment.".into()
         }
-        PairFailureKind::InGame => "The PC is streaming a game. Quit it on the PC, then pair.".into(),
+        PairFailureKind::InGame => {
+            "The PC is streaming a game. Quit it on the PC, then pair.".into()
+        }
         PairFailureKind::Network => "The PC could not be reached while pairing.".into(),
         PairFailureKind::ServerUnverified => "The PC's answer could not be verified.".into(),
         PairFailureKind::Declined | PairFailureKind::Refused => {
-            "The PC refused to pair. Allow new devices in the host's settings, then try again.".into()
+            "The PC refused to pair. Allow new devices in the host's settings, then try again."
+                .into()
         }
         PairFailureKind::LinkCertMismatch | PairFailureKind::Failed => {
             "Pairing failed. Try again; if it keeps failing, restart the host on the PC.".into()
@@ -690,7 +759,7 @@ fn local_broadcasts() -> std::collections::BTreeSet<Ipv4Addr> {
                 && ifa.ifa_flags & libc::IFF_LOOPBACK as u32 == 0
             {
                 let broad = ifa.ifa_ifu;
-                if !broad.is_null() {
+                if !broad.is_null() && i32::from((*broad).sa_family) == libc::AF_INET {
                     let sin = &*(broad as *const libc::sockaddr_in);
                     out.insert(Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr)));
                 }
@@ -702,25 +771,46 @@ fn local_broadcasts() -> std::collections::BTreeSet<Ipv4Addr> {
     out
 }
 
-/// One PC's client for a game page's Neural Rendering (`nightjar_desktop_ui::neural_page`): the
-/// panel reads and writes from its own worker, as on the desktop.
-pub struct NeuralClient(pub HostClient);
-
-impl nightjar_desktop_ui::neural_page::NeuralSource for NeuralClient {
-    fn neural(&self, app: &str) -> Result<nightjar_core::http::Neural, nightjar_core::http::Error> {
-        self.0.neural(app)
-    }
-    fn write(&self, write: &nightjar_core::http::NeuralWrite) -> Result<nightjar_core::http::Neural, nightjar_core::http::Error> {
-        self.0.write_neural(write)
-    }
-    fn cancel(&self) {
-        self.0.cancel_pending_requests();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn apps_and_launch_require_the_exact_server_id_and_pair_status() {
+        let mut info = ServerInfo::parse(
+            r#"<root status_code="200"><uniqueid>pc</uniqueid><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state></root>"#,
+            DEFAULT_HTTP_PORT,
+        ).unwrap();
+        assert!(verify_identity("pc", &info).is_ok());
+        assert!(verify_identity("pc#48989", &info).is_err());
+        assert!(verify_identity("PC", &info).is_err());
+        info.paired = false;
+        assert!(verify_identity("pc", &info).is_err());
+    }
+
+    #[test]
+    fn discovery_rechecks_stale_manual_ports_but_deduplicates_current_and_pending() {
+        let address = "192.0.2.1";
+        let local = EndpointSlot::new(address, DEFAULT_HTTP_PORT).unwrap();
+        let manual = EndpointSlot::new(address, 48989).unwrap();
+        let pending = Mutex::new(HashSet::new());
+        let discover = |port, active: &EndpointSlot| {
+            reserve_add(
+                &pending,
+                address.into(),
+                port,
+                std::iter::once(active.clone()),
+            )
+        };
+        assert!(discover(0, &local).is_none());
+        assert!(discover(48989, &manual).is_none());
+        let first = discover(48989, &local).unwrap();
+        assert!(discover(48989, &local).is_none());
+        assert!(discover(49989, &local).is_some());
+        pending.lock().unwrap().remove(&first);
+        assert!(discover(49989, &local).is_none());
+        assert!(discover(48989, &local).is_some());
+    }
 
     #[test]
     fn remove_stale_cover_versions_keeps_current_and_other_apps() {
@@ -744,7 +834,10 @@ mod tests {
         assert!(!old_v1.exists(), "stale v1 should be removed");
         assert!(!old_v2.exists(), "stale v2 should be removed");
         assert!(current.exists(), "current version must remain");
-        assert!(other_app.exists(), "other app_id with shared prefix must remain");
+        assert!(
+            other_app.exists(),
+            "other app_id with shared prefix must remain"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -771,12 +864,29 @@ mod tests {
         std::fs::write(&f3, vec![3u8; 40]).expect("write f3");
 
         // Total is 120 bytes; budget 80 bytes must evict the oldest file (f1).
-        prune_cover_disk_cache(&root, 80);
+        let remaining = prune_cover_disk_cache(&root, 80);
+        assert_eq!(remaining, 80);
 
         assert!(!f1.exists(), "oldest cover should be evicted");
         assert!(f2.exists(), "newer cover f2 should stay");
         assert!(f3.exists(), "newest cover f3 should stay");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn remove_stale_cover_versions_reports_freed_bytes() {
+        let dir = std::env::temp_dir().join(format!(
+            "nightjar-webos-freed-covers-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create dir");
+        let old = dir.join("7-v1.png");
+        let keep = dir.join("7-v2.png");
+        std::fs::write(&old, vec![0u8; 32]).expect("write old");
+        std::fs::write(&keep, vec![0u8; 48]).expect("write keep");
+        assert_eq!(remove_stale_cover_versions(&dir, 7, &keep), 32);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -2,10 +2,10 @@
 
 use std::sync::atomic::Ordering;
 
+use super::super::{DecodeStatus, VideoDecoder, now_us};
 use super::queue::StagedChunks;
 use super::refresh::KeyFrameRequests;
-use super::{lock, VideoShared};
-use super::super::{now_us, DecodeStatus, VideoDecoder};
+use super::{VideoShared, lock};
 use crate::video::{Frame, FrameType, VideoReceiver, VideoSignal, VideoSink};
 
 /// The decoder when it runs on the receive thread (`CAPABILITY_DIRECT_SUBMIT`): the frames the
@@ -35,11 +35,22 @@ impl Direct {
     }
 
     /// Submits the ready frames; runs without the receiver's lock, since the decoder may wait
-    /// for an input buffer.
-    pub(super) fn submit(&mut self, shared: &VideoShared) {
-        for frame in self.ready.drain(..) {
+    /// for an input buffer. Emits `FrameReceived { frame, ltr: true }` only after
+    /// [`VideoShared::reanchor_admit`] admits the frame and `decoder.submit` returns `Ok`.
+    pub(super) fn submit(&mut self, shared: &VideoShared, signals: &mut Vec<VideoSignal>) {
+        let mut ready = self.ready.drain(..);
+        while let Some(frame) = ready.next() {
+            // A second failed IDR can be inside the request pacing window. Its
+            // dependents are still unusable while the next request is held.
+            if frame.frame_type != FrameType::Idr && self.refresh.held_until_us().is_some() {
+                self.done.push(frame);
+                continue;
+            }
             if !self.decoder.intra_only() && !shared.reanchor_admit(&frame) {
-                shared.counters.reanchor_held.fetch_add(1, Ordering::Relaxed);
+                shared
+                    .counters
+                    .reanchor_held
+                    .fetch_add(1, Ordering::Relaxed);
                 self.done.push(frame);
                 continue;
             }
@@ -50,6 +61,12 @@ impl Direct {
                         self.decoded_key_frame = true;
                         self.refresh.key_frame_decoded();
                     }
+                    if frame.ltr {
+                        signals.push(VideoSignal::FrameReceived {
+                            frame: frame.number,
+                            ltr: true,
+                        });
+                    }
                     false
                 }
                 DecodeStatus::NeedIdr => {
@@ -59,12 +76,22 @@ impl Direct {
             };
             self.need_refresh |= self.refresh.request(need_idr, now_us);
             self.done.push(frame);
+            if need_idr {
+                // A single packet can close more than one records envelope. Flush
+                // any remaining submissions before settling the decoder's request.
+                self.done.extend(ready);
+                break;
+            }
         }
     }
 
     /// Sends a held key frame request once its window has passed, for the receive thread
     /// between datagrams: without further frames nothing else would. Returns whether it did.
-    pub(super) fn send_held(&mut self, shared: &VideoShared, signals: &mut Vec<VideoSignal>) -> bool {
+    pub(super) fn send_held(
+        &mut self,
+        shared: &VideoShared,
+        signals: &mut Vec<VideoSignal>,
+    ) -> bool {
         if !self.refresh.request(false, now_us) {
             return false;
         }
@@ -74,6 +101,7 @@ impl Direct {
             staged: None,
             signals,
             recovery_anchor: None,
+            frame_completed: false,
         };
         lock(&shared.receiver).request_decoder_refresh(&mut sink);
         true
@@ -85,14 +113,6 @@ impl Direct {
         self.decoded_key_frame
             || self.need_refresh
             || (!self.rfi_cleared && !self.decoder.recovers_with_rfi())
-    }
-
-    /// Returns submitted frames via the lock-free return queue when no receiver feedback needs
-    /// settling, avoiding a redundant `shared.receiver` lock at the end of a direct-submit batch.
-    pub(super) fn hand_back_done(&mut self, shared: &VideoShared) {
-        for frame in self.done.drain(..) {
-            shared.returns.give(frame);
-        }
     }
 
     /// Hands the submissions' feedback and frames back to the receiver.
@@ -119,6 +139,7 @@ impl Direct {
                 staged: None,
                 signals,
                 recovery_anchor: None,
+                frame_completed: false,
             };
             receiver.request_decoder_refresh(&mut sink);
         }
@@ -135,38 +156,40 @@ pub(super) struct Sink<'a> {
     /// call ([`super::receive_batch`]). Without, each chunk is queued at once.
     pub(super) staged: Option<&'a mut StagedChunks>,
     pub(super) signals: &'a mut Vec<VideoSignal>,
-    /// Set to `Some((is_idr, after_invalidation))` if this `receive` call already delivered a
-    /// recovery anchor to the decoder queue.
-    pub(super) recovery_anchor: Option<(bool, bool)>,
+    /// Set to `Some((frame_number, is_idr, after_invalidation))` if this `receive` call already
+    /// delivered a recovery anchor to the decoder queue.
+    pub(super) recovery_anchor: Option<(u32, bool, bool)>,
+    /// Whether an LTR frame completed at packet reassembly during this receive call so batch
+    /// section boundaries remain intact without pushing a duplicate `FrameReceived` signal.
+    pub(super) frame_completed: bool,
 }
 
 impl VideoSink for Sink<'_> {
     fn frame(&mut self, frame: Frame) -> Result<(), Frame> {
+        let frame_number = frame.number;
         let key_frame = frame.frame_type == FrameType::Idr;
         let after_invalidation = frame.after_invalidation;
-        if key_frame {
-            self.shared.key_frame.store(true, Ordering::Relaxed);
-        }
-        if key_frame || after_invalidation {
-            self.recovery_anchor = Some((key_frame, after_invalidation));
-        }
-        if let Some(direct) = self.direct.as_deref_mut() {
+        let result = if let Some(direct) = self.direct.as_deref_mut() {
             direct.ready.push(frame);
-            return Ok(());
-        }
-        let result = match self.staged.as_deref_mut() {
-            Some(staged) => {
-                let (dropped, result) = self.shared.queue.offer_behind(staged, frame);
-                self.shared.counters.count_chunks_dropped(dropped);
-                result
-            }
-            None => self.shared.queue.offer(frame),
+            Ok(())
+        } else if let Some(staged) = self.staged.as_deref_mut() {
+            let (dropped, result) = self.shared.queue.offer_behind(staged, frame);
+            self.shared.counters.count_chunks_dropped(dropped);
+            result
+        } else {
+            self.shared.queue.offer(frame)
         };
         if result.is_err() {
             self.shared
                 .counters
                 .queue_overflows
                 .fetch_add(1, Ordering::Relaxed);
+        } else if key_frame || after_invalidation {
+            // A refused frame never reaches the decoder and cannot end recovery.
+            if key_frame {
+                self.shared.key_frame.store(true, Ordering::Relaxed);
+            }
+            self.recovery_anchor = Some((frame_number, key_frame, after_invalidation));
         }
         result
     }
@@ -180,6 +203,24 @@ impl VideoSink for Sink<'_> {
     }
 
     fn signal(&mut self, signal: VideoSignal) {
+        // A confirmed loss or the depacketizer's 120-frame fallback can request
+        // an IDR just before the 500 ms backstop. Send that request immediately
+        // and give it a full response window before asking again.
+        if matches!(signal, VideoSignal::RequestIdr)
+            && self.shared.reanchor_active.load(Ordering::Acquire)
+        {
+            lock(&self.shared.reanchor)
+                .gate
+                .keyframe_requested(now_us() / 1000);
+        }
+        // Hold back 0x0350 LTR acknowledgment (`ltr: true`) at packet reassembly without
+        // emitting a duplicate `FrameReceived` that would double-count `interval_good_frames`:
+        // `Direct::submit` and `decode_loop` emit `FrameReceived { frame, ltr: true }` once
+        // after ReanchorGate admits the frame and the decoder returns `DecodeStatus::Ok`.
+        if matches!(signal, VideoSignal::FrameReceived { ltr: true, .. }) {
+            self.frame_completed = true;
+            return;
+        }
         self.signals.push(signal);
     }
 

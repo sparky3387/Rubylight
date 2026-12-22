@@ -322,4 +322,34 @@ public class OverlayPlacementTest {
         assertTrue("Portrait top margin must keep overlay on-screen (" + portraitLp.topMargin + ")",
                 portraitLp.topMargin >= 10 && portraitLp.topMargin + 80 <= 2400);
     }
+
+    /** AAU-24: attach skips obstacle collection while GONE and collects once per layout pass when visible. */
+    @Test
+    public void attachSkipsHiddenOverlayAndCollectsObstaclesOncePerLayout() {
+        Activity activity = Robolectric.buildActivity(Activity.class).setup().get();
+        FrameLayout parent = new FrameLayout(activity);
+        View overlay = new View(activity);
+        parent.addView(overlay, new FrameLayout.LayoutParams(WIDTH, HEIGHT, Gravity.TOP | Gravity.START));
+        activity.setContentView(parent);
+        parent.measure(View.MeasureSpec.makeMeasureSpec(2400, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(1080, View.MeasureSpec.EXACTLY));
+        parent.layout(0, 0, 2400, 1080);
+
+        java.util.concurrent.atomic.AtomicInteger collects = new java.util.concurrent.atomic.AtomicInteger();
+        Runnable detach = OverlayPlacement.attach(overlay, parent, out -> {
+            collects.incrementAndGet();
+            out.add(new Rect(0, 0, 50, 50));
+        }, () -> OverlayPlacement.Corner.TOP_LEFT, null);
+        try {
+            overlay.setVisibility(View.GONE);
+            parent.getViewTreeObserver().dispatchOnGlobalLayout();
+            assertEquals("no obstacle traversal while overlay is GONE", 0, collects.get());
+
+            overlay.setVisibility(View.VISIBLE);
+            parent.getViewTreeObserver().dispatchOnGlobalLayout();
+            assertEquals("single obstacle traversal per visible layout pass", 1, collects.get());
+        } finally {
+            detach.run();
+        }
+    }
 }

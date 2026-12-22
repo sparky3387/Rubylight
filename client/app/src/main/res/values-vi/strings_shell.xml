@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">Cầm tay</string>
     <string name="title_control_center_scale">Cỡ Trung tâm điều khiển</string>
     <string name="summary_control_center_scale">Điều chỉnh kích cỡ Trung tâm điều khiển trong luồng mà không làm thay đổi video trò chơi. Tự động theo Tỷ lệ giao diện.</string>
+    <string name="host_menu_hibernate">Ngủ đông PC</string>
+    <string name="host_hibernate_title">Cho %1$s ngủ đông?</string>
+    <string name="host_hibernate_message">PC lưu phiên làm việc vào ổ đĩa rồi tắt nguồn.</string>
+    <string name="host_hibernate_action">Ngủ đông</string>
+    <string name="host_hibernate_accepted">%1$s đang vào chế độ ngủ đông</string>
+    <string name="host_hibernate_refused_title">Không thể cho %1$s ngủ đông</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s vẫn có thể đang vào chế độ ngủ đông</string>
+    <string name="title_home_artwork">Ảnh nền Trang chủ</string>
+    <string name="summary_home_artwork">Hiển thị ảnh nền của trò chơi nổi bật phía sau Trang chủ. Tắt để dùng nền trơn; ảnh bìa ô và trang trò chơi không thay đổi.</string>
+    <string name="host_menu_manage">Quản lý PC</string>
 </resources>

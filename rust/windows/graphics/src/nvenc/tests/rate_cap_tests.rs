@@ -69,7 +69,7 @@ fn a_five_frame_vbv_is_the_bound_until_the_host_caps_under_it() -> Result<()> {
     let mut encoder = session_with(
         &Negotiated::default(),
         ApiVersion(13, 0),
-        "stream_preset = reference\n",
+        "nvenc_vbv_increase = 400\n",
     )?;
     let ceiling = encoder.config.rcParams.vbvBufferSize;
     assert!(u64::from(ceiling).abs_diff(single * 5) <= 5, "{ceiling}");
@@ -520,7 +520,10 @@ fn reencoded_scene_cut_overshoot_tightens_vbv_and_coalesces_with_apply_bitrate()
     let two_frames = 548_750_u64;
 
     let _ = encoder.queue_frame_cap(target, two_frames);
-    encoder.apply_bitrate(219_500, true)??;
+    assert!(matches!(
+        encoder.apply_bitrate(219_500, true)?,
+        BitrateOutcome::Applied
+    ));
     encoder.cut_limit = Some(target);
 
     // Startup IDR fits.
@@ -541,7 +544,10 @@ fn reencoded_scene_cut_overshoot_tightens_vbv_and_coalesces_with_apply_bitrate()
 
     state(|d| d.reconfigure_count = 0);
     let _ = encoder.queue_frame_cap(target, two_frames);
-    encoder.apply_bitrate(200_000, true)??;
+    assert!(matches!(
+        encoder.apply_bitrate(200_000, true)?,
+        BitrateOutcome::Applied
+    ));
     state(|d| {
         assert_eq!(d.reconfigure_count, 1);
         let (_, cfg) = d.reconfigured.take().unwrap();
@@ -552,6 +558,119 @@ fn reencoded_scene_cut_overshoot_tightens_vbv_and_coalesces_with_apply_bitrate()
         );
         assert_eq!(cfg.rcParams.vbvInitialDelay, cfg.rcParams.vbvBufferSize);
     });
+    drop(encoder);
+    assert_clean();
+    Ok(())
+}
+
+#[test]
+fn resetting_bitrate_decreases_coalesce_small_drops_inside_the_interval() -> Result<()> {
+    reset();
+    state(|d| d.no_dynamic_bitrate = true);
+    let stream = Negotiated {
+        bitrate_kbps: 20_000,
+        ..Default::default()
+    };
+    let mut encoder = session(&stream, ApiVersion(13, 0))?;
+    assert!(!encoder.dynamic_bitrate);
+    let reconfigures = state(|d| d.reconfigure_count);
+
+    // Under 20% right after a change: deferred, no driver reset.
+    encoder.bitrate_changed_at = Some(Instant::now());
+    assert!(matches!(
+        encoder.apply_bitrate(18_000, false)?,
+        BitrateOutcome::Deferred
+    ));
+    assert_eq!(state(|d| d.reconfigure_count), reconfigures);
+    assert_eq!(encoder.stream.bitrate_kbps, 20_000);
+
+    // A 20% drop is due at once and resets with a forced IDR.
+    encoder.bitrate_changed_at = Some(Instant::now());
+    assert!(matches!(
+        encoder.apply_bitrate(16_000, false)?,
+        BitrateOutcome::Applied
+    ));
+    assert_eq!(state(|d| d.reconfigure_count), reconfigures + 1);
+    assert_eq!(encoder.stream.bitrate_kbps, 16_000);
+    assert!(encoder.force_idr);
+
+    // The interval end lets a smaller drop through.
+    encoder.bitrate_changed_at = Some(Instant::now() - Duration::from_millis(250));
+    assert!(matches!(
+        encoder.apply_bitrate(15_000, false)?,
+        BitrateOutcome::Applied
+    ));
+    assert_eq!(state(|d| d.reconfigure_count), reconfigures + 2);
+    assert_eq!(encoder.stream.bitrate_kbps, 15_000);
+    drop(encoder);
+    assert_clean();
+
+    // Dynamic bitrate reconfigures a decrease in place, without a reset.
+    reset();
+    let mut encoder = session(&stream, ApiVersion(13, 0))?;
+    assert!(encoder.dynamic_bitrate);
+    encoder.force_idr = false;
+    let reconfigures = state(|d| d.reconfigure_count);
+    encoder.bitrate_changed_at = Some(Instant::now());
+    assert!(matches!(
+        encoder.apply_bitrate(18_000, false)?,
+        BitrateOutcome::Applied
+    ));
+    assert_eq!(state(|d| d.reconfigure_count), reconfigures + 1);
+    assert!(!encoder.force_idr);
+    drop(encoder);
+    assert_clean();
+    Ok(())
+}
+
+#[test]
+fn a_frame_cap_failure_is_reported_as_one_on_deferred_and_latched_paths() -> Result<()> {
+    // Equal bitrate: only the frame cap is applied, and its failure is a
+    // cap failure.
+    reset();
+    let mut encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
+    let frame = u64::from(encoder.config.rcParams.vbvBufferSize).div_ceil(8);
+    let current = encoder.stream.bitrate_kbps;
+    let _ = encoder.queue_frame_cap(frame / 2, 0);
+    state(|d| d.reject_reconfigure = true);
+    assert!(matches!(
+        encoder.apply_bitrate(current, true)?,
+        BitrateOutcome::CapFailed(_)
+    ));
+    drop(encoder);
+    assert_clean();
+
+    // Latched bitrate: refusing the bitrate reports Refused once; a cap
+    // failure on the latched retry is CapFailed, not another refusal.
+    reset();
+    let mut encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
+    let frame = u64::from(encoder.config.rcParams.vbvBufferSize).div_ceil(8);
+    state(|d| d.reject_reconfigure = true);
+    assert!(matches!(
+        encoder.apply_bitrate(40_000, false)?,
+        BitrateOutcome::Refused(_)
+    ));
+    let _ = encoder.queue_frame_cap(frame / 2, 0);
+    assert!(matches!(
+        encoder.apply_bitrate(40_000, true)?,
+        BitrateOutcome::CapFailed(_)
+    ));
+    assert_eq!(encoder.stream.bitrate_kbps, current);
+    drop(encoder);
+    assert_clean();
+
+    // Coalesced small rise: deferred, and its cap failure is CapFailed.
+    reset();
+    let mut encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
+    let frame = u64::from(encoder.config.rcParams.vbvBufferSize).div_ceil(8);
+    encoder.bitrate(10_000)?;
+    let _ = encoder.queue_frame_cap(frame / 4, 0);
+    state(|d| d.reject_reconfigure = true);
+    assert!(matches!(
+        encoder.apply_bitrate(10_050, true)?,
+        BitrateOutcome::CapFailed(_)
+    ));
+    assert_eq!(encoder.stream.bitrate_kbps, 10_000);
     drop(encoder);
     assert_clean();
     Ok(())

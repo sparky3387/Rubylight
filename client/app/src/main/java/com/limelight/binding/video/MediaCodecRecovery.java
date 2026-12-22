@@ -1,8 +1,9 @@
 package com.limelight.binding.video;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.List;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 import android.media.MediaCodec;
 import android.media.MediaCodec.CodecException;
@@ -38,11 +39,56 @@ final class MediaCodecRecovery {
     // Whether the running recovery went past its first step (CodecRecoverySteps.Codec.escalated).
     private boolean recoveryEscalated;
 
-    // 1 Hz output-progress watchdog (polled on Video - Latency, zero hot-path overhead).
-    final AtomicBoolean pendingStallIdr = new AtomicBoolean();
+    // The 1 Hz watchdog still covers startup, sparse input and escalation to flush/reset.
+    static final class StallWindow {
+        final int inputs, outputs;
+
+        StallWindow(int inputs, int outputs) {
+            this.inputs = inputs;
+            this.outputs = outputs;
+        }
+    }
+
+    final AtomicReference<StallWindow> pendingStallIdr = new AtomicReference<>();
     private int lastStallFramesIn;
     private int lastStallFramesOut;
     private int outputStallSeconds;
+    // Owned by the watchdog. The input thread consumes both counts in one snapshot.
+    private int slowStartIn;
+
+    // At 60 fps a stalled codec can swallow more than 120 pictures before two full
+    // watchdog ticks pass (#291). Require both sustained input and elapsed time so a
+    // burst, a pause, or a few frames at a low rate cannot trip the early request.
+    private static final int STALL_MIN_INPUTS = 12;
+    private static final int STALL_MIN_MS = 250;
+    private static final int STALL_INPUT_GAP_MS = 100;
+    private volatile int inputsAtReset;
+    private int outputsAtReset;
+    private volatile int lastEmptyPollOut = -1;
+    private int watchStartOut;
+    private int watchStartIn;
+    private long watchStartMs = -1;
+    private long previousInputMs;
+    private int requestedAtOutput = -1;
+    private long requestedAtMs = -1;
+
+    // Published before queueInputBuffer: even a synchronous output can see its own boundary.
+    private static final class StallKeyframe {
+        final long ptsUs, requestMs;
+        final int frameNumber, inputsBefore;
+
+        StallKeyframe(long ptsUs, long requestMs, int frameNumber, int inputsBefore) {
+            this.ptsUs = ptsUs;
+            this.requestMs = requestMs;
+            this.frameNumber = frameNumber;
+            this.inputsBefore = inputsBefore;
+        }
+    }
+
+    // A late output can let a second stall start before the first repair decodes.
+    // The usual output path reads just the oldest pending boundary.
+    private final ArrayDeque<StallKeyframe> stallKeyframes = new ArrayDeque<>();
+    private volatile StallKeyframe firstStallKeyframe;
 
     private volatile MediaCodecDecoderRenderer.RendererException initialException;
     volatile long initialExceptionTimestamp;
@@ -105,8 +151,7 @@ final class MediaCodecRecovery {
                     r.outputBufferQueueLimit = 1;
                 }
                 r.frameLatencyStats.discardPending("codec_reset");
-                // Frames inside the codec are gone; the scheduler counts from here.
-                r.decoderDepthBase = r.numFramesIn - r.numFramesOut;
+                resetOutputWatch();
                 r.submitWork.reset();
                 r.framePresenter.cadenceGuard.onFlushOrReset();
                 r.framePresenter.resetAccumulators();
@@ -123,7 +168,7 @@ final class MediaCodecRecovery {
                         r.asyncMode.flushAndStart(r.videoDecoder);
                         r.codecRecoveryType.set(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE);
                     } catch (IllegalStateException e) {
-                        e.printStackTrace();
+                        LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
 
                         // Something went wrong during the restart, let's use a bigger hammer
                         // and try a reset instead.
@@ -194,7 +239,6 @@ final class MediaCodecRecovery {
                         r.recoveryAfterFailure = false;
                         r.hangResetPending = false;
                         outputStallSeconds = 0;
-                        pendingStallIdr.set(false);
                         boolean sameDecoder = decoderBefore != null && decoderBefore.equals(r.session.lowLatencyKeysDecoder);
                         if (withoutKeys) {
                             r.restartWithoutVendorKeys = false;
@@ -211,7 +255,7 @@ final class MediaCodecRecovery {
                         }
                     } catch (IllegalStateException e) {
                         // Not even a decoder set up from scratch works: end the stream.
-                        e.printStackTrace();
+                        LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                         r.telemetry.failDecoder(r.telemetry.decoderName() + " could not be set up again after it failed (" + e + ")", e);
                         return true;
                     }
@@ -232,7 +276,7 @@ final class MediaCodecRecovery {
                         LimeLog.info("Waiting to quiesce decoder threads: " + r.codecRecoveryThreadQuiescedFlags);
                         r.codecRecoveryMonitor.wait(1000);
                     } catch (InterruptedException e) {
-                        e.printStackTrace();
+                        LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
 
                         // InterruptedException clears the thread's interrupt status. Since we can't
                         // handle that here, we will re-interrupt the thread to set the interrupt
@@ -325,7 +369,7 @@ final class MediaCodecRecovery {
                     return true;
                 } catch (IOException | IllegalArgumentException | IllegalStateException e) {
                     // IllegalStateException: a MediaCodec.CodecException, as when no decoder is free yet.
-                    e.printStackTrace();
+                    LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                     LimeLog.warning("Decoder " + name + " could not be created again after its release (" + e +
                             "); setting the decoder up from scratch");
                     return false;
@@ -406,12 +450,12 @@ final class MediaCodecRecovery {
                             MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART)) {
                         r.restartReason = "CodecException";
                         LimeLog.info("Decoder requires restart for recoverable CodecException");
-                        e.printStackTrace();
+                        LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                     } else if (r.codecRecoveryType.compareAndSet(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH,
                             MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART)) {
                         r.restartReason = "CodecException";
                         LimeLog.info("Decoder flush promoted to restart for recoverable CodecException");
-                        e.printStackTrace();
+                        LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                     } else if (!checkExpectedRecoveryType(true)) {
                         return false;
                     }
@@ -419,15 +463,15 @@ final class MediaCodecRecovery {
                     if (r.codecRecoveryType.compareAndSet(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE,
                             MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET)) {
                         LimeLog.info("Decoder requires reset for non-recoverable CodecException");
-                        e.printStackTrace();
+                        LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                     } else if (r.codecRecoveryType.compareAndSet(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH,
                             MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET)) {
                         LimeLog.info("Decoder flush promoted to reset for non-recoverable CodecException");
-                        e.printStackTrace();
+                        LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                     } else if (r.codecRecoveryType.compareAndSet(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART,
                             MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET)) {
                         LimeLog.info("Decoder restart promoted to reset for non-recoverable CodecException");
-                        e.printStackTrace();
+                        LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                     } else if (!checkExpectedRecoveryType(false)) {
                         return false;
                     }
@@ -450,15 +494,15 @@ final class MediaCodecRecovery {
                 if (r.codecRecoveryType.compareAndSet(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE,
                         MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET)) {
                     LimeLog.info("Decoder requires reset for IllegalStateException");
-                    e.printStackTrace();
+                    LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                 } else if (r.codecRecoveryType.compareAndSet(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_FLUSH,
                         MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET)) {
                     LimeLog.info("Decoder flush promoted to reset for IllegalStateException");
-                    e.printStackTrace();
+                    LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                 } else if (r.codecRecoveryType.compareAndSet(MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESTART,
                         MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_RESET)) {
                     LimeLog.info("Decoder restart promoted to reset for IllegalStateException");
-                    e.printStackTrace();
+                    LimeLog.severe("Decoder recovery failed: " + e.getClass().getSimpleName() + ": " + e.getMessage());
                 } else if (!checkExpectedRecoveryType(false)) {
                     return false;
                 }
@@ -526,44 +570,174 @@ final class MediaCodecRecovery {
         return pending;
     }
 
+    void resetForSetup() {
+        lastStallFramesIn = r.numFramesIn;
+        lastStallFramesOut = r.numFramesOut;
+        outputStallSeconds = 0;
+        resetOutputWatch();
+    }
+
+    // Called at setup or with the codec threads quiesced. A flush keeps the 1 Hz reset deadline.
+    private void resetOutputWatch() {
+        // The previous queue is gone, including after a reconnect with the same renderer.
+        lastEmptyPollOut = -1;
+        outputsAtReset = r.numFramesOut;
+        inputsAtReset = r.numFramesIn;
+        r.decoderDepthBase = inputsAtReset - outputsAtReset;
+        requestedAtOutput = -1;
+        requestedAtMs = -1;
+        stallKeyframes.clear();
+        firstStallKeyframe = null;
+        clearStallIdrRequest();
+    }
+
+    // A sync renderer stuck in releaseOutputBuffer cannot tell us whether the codec is empty.
+    // Only its first timed-out dequeue after an output needs to publish this observation.
+    void onOutputPollTimeout() {
+        lastEmptyPollOut = r.numFramesOut;
+    }
+
+    // Input thread, before submitting the next P-frame. Reuse its arrival timestamp.
     boolean consumeStallIdrRequest() {
-        return pendingStallIdr.get() && pendingStallIdr.getAndSet(false);
+        int out = r.numFramesOut;
+        StallWindow window = pendingStallIdr.get() == null ? null : pendingStallIdr.getAndSet(null);
+        boolean slow = window != null && window.outputs == out && window.inputs >= inputsAtReset;
+        long nowMs = r.lastVideoFrameTimeMs;
+        if (watchStartMs < 0 || out != watchStartOut || nowMs - previousInputMs > STALL_INPUT_GAP_MS) {
+            watchStartOut = out;
+            watchStartIn = r.numFramesIn;
+            watchStartMs = nowMs;
+        }
+        previousInputMs = nowMs;
+        long elapsedMs = nowMs - watchStartMs;
+        if (!slow && (out == outputsAtReset || elapsedMs < STALL_MIN_MS ||
+                r.numFramesIn - watchStartIn < STALL_MIN_INPUTS)) return false;
+        // A slow display can hold up the drain thread after the codec has returned
+        // a picture. Leave the existing slow watchdog in charge of a stuck renderer.
+        if (!slow && (r.asyncMode.isActive() ? r.asyncMode.hasPendingDecodedOutput() : lastEmptyPollOut != out)) {
+            watchStartMs = -1;
+            return false;
+        }
+        // Request only once until output resumes, even when the 1 Hz check fires too.
+        if (out == requestedAtOutput || r.stopping || r.videoDecoder == null || r.hangResetPending ||
+                (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0 ||
+                r.codecRecoveryType.get() != MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE ||
+                r.numFramesOut != out) return false;
+
+        requestedAtOutput = out;
+        requestedAtMs = nowMs;
+        int accepted = r.numFramesIn - (slow ? window.inputs : watchStartIn);
+        String interval = slow ? STALL_IDR_SECONDS + " watchdog ticks" : elapsedMs + " ms";
+        LimeLog.warning(r.telemetry.decoderName() + " accepted " + accepted + " frames with 0 outputs over " +
+                interval + ", requesting IDR at frame " + r.lastFrameNumber);
+        return true;
     }
 
     void clearStallIdrRequest() {
-        if (pendingStallIdr.get()) {
-            pendingStallIdr.set(false);
+        watchStartMs = -1;
+        if (pendingStallIdr.get() != null) {
+            pendingStallIdr.set(null);
         }
+    }
+
+    boolean awaitingStallKeyframe() {
+        return requestedAtMs >= 0;
+    }
+
+    void submittingKeyframe(long ptsUs, int frameNumber) {
+        if (!awaitingStallKeyframe()) return;
+        synchronized (this) {
+            // Keep at most the history covered by the latency tracker.
+            if (stallKeyframes.size() == FrameLatencyStats.MAX_PENDING) stallKeyframes.removeFirst();
+            stallKeyframes.addLast(new StallKeyframe(ptsUs, requestedAtMs, frameNumber, r.numFramesIn));
+            firstStallKeyframe = stallKeyframes.getFirst();
+            requestedAtMs = -1;
+        }
+    }
+
+    synchronized void inputRejected(long ptsUs) {
+        StallKeyframe key = stallKeyframes.peekLast();
+        if (key == null || key.ptsUs != ptsUs) return;
+        stallKeyframes.removeLast();
+        firstStallKeyframe = stallKeyframes.peekFirst();
+        requestedAtMs = key.requestMs;
+    }
+
+    private synchronized StallKeyframe takeRecoveryThrough(long ptsUs, boolean knownInput) {
+        if (!knownInput) {
+            // Diagnostics may have expired while idle. Only a submitted repair is still known.
+            for (StallKeyframe candidate : stallKeyframes) {
+                if (candidate.ptsUs == ptsUs) {
+                    knownInput = true;
+                    break;
+                }
+            }
+            if (!knownInput) return null;
+        }
+        StallKeyframe key = null;
+        while (!stallKeyframes.isEmpty() && stallKeyframes.getFirst().ptsUs <= ptsUs) {
+            key = stallKeyframes.removeFirst();
+        }
+        firstStallKeyframe = stallKeyframes.peekFirst();
+        return key;
+    }
+
+    // Before counting this output. A codec can silently swallow even the requested IDR.
+    // Accept a later timestamp only if it matches an actual queued picture. Ignore stale
+    // callbacks and timestamps the codec invented, and keep everything behind the output.
+    void noteOutput(long ptsUs) {
+        StallKeyframe first = firstStallKeyframe;
+        if (first == null || ptsUs < first.ptsUs) return;
+        int inputsBefore = r.frameLatencyStats.discardStalledInputsBefore(ptsUs);
+        StallKeyframe key = takeRecoveryThrough(ptsUs, inputsBefore >= 0);
+        if (key == null) return;
+        // Count through the picture that actually resumed playback. During an idle gap the
+        // earlier timing records can expire, including the repair itself. Its exact timestamp
+        // is the only safe fallback when the resumed picture is no longer in the history.
+        if (inputsBefore < 0) inputsBefore = key.inputsBefore;
+        int skipped = Math.max(0, inputsBefore - r.numFramesOut - r.decoderDepthBase);
+        r.decoderDepthBase += skipped;
+        String recovery = ptsUs == key.ptsUs ? "returned the recovery IDR at frame " :
+                "resumed on a later picture after the recovery IDR at frame ";
+        LimeLog.info("Decoder " + recovery + key.frameNumber + " after " +
+                (SystemClock.uptimeMillis() - key.requestMs) + " ms, " + skipped + " older inputs without output");
     }
 
     void onOutputProgressTick() {
         if (r.stopping || (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0 || r.videoDecoder == null) {
             outputStallSeconds = 0;
-            pendingStallIdr.set(false);
+            pendingStallIdr.set(null);
             lastStallFramesIn = r.numFramesIn;
             lastStallFramesOut = r.numFramesOut;
             return;
         }
+        int resetIn = inputsAtReset;
         int framesIn = r.numFramesIn;
         int framesOut = r.numFramesOut;
-        int deltaIn = framesIn - lastStallFramesIn;
+        int deltaIn = framesIn - Math.max(lastStallFramesIn, resetIn);
         int deltaOut = framesOut - lastStallFramesOut;
         lastStallFramesIn = framesIn;
         lastStallFramesOut = framesOut;
 
         if (deltaOut > 0 || deltaIn <= 0) {
             outputStallSeconds = 0;
-            pendingStallIdr.set(false);
+            pendingStallIdr.set(null);
             return;
         }
         if (r.codecRecoveryType.get() != MediaCodecDecoderRenderer.CR_RECOVERY_TYPE_NONE || r.hangResetPending) {
             return;
         }
+        // A clean flush starts a new observation. A watchdog flush at tick four
+        // must still reach the reset deadline if the new queue stays silent.
+        if (outputStallSeconds < STALL_FLUSH_SECONDS && slowStartIn < resetIn) {
+            outputStallSeconds = 0;
+        }
+        if (outputStallSeconds == 0) {
+            slowStartIn = framesIn - deltaIn;
+        }
         outputStallSeconds++;
         if (outputStallSeconds == STALL_IDR_SECONDS) {
-            LimeLog.warning(r.telemetry.decoderName() + " accepted " + deltaIn +
-                    " frames with 0 outputs over " + outputStallSeconds + " s; requesting IDR");
-            pendingStallIdr.set(true);
+            pendingStallIdr.set(new StallWindow(slowStartIn, framesOut));
         } else if (outputStallSeconds == STALL_FLUSH_SECONDS) {
             LimeLog.warning(r.telemetry.decoderName() + " produced 0 outputs over " +
                     outputStallSeconds + " s; flushing decoder");
@@ -575,7 +749,7 @@ final class MediaCodecRecovery {
             }
         } else if (outputStallSeconds >= STALL_RESET_SECONDS) {
             outputStallSeconds = 0;
-            pendingStallIdr.set(false);
+            pendingStallIdr.set(null);
             int stallMs = STALL_RESET_SECONDS * 1000;
             if (!resetHungDecoder(stallMs, true)) {
                 r.telemetry.failDecoder(r.telemetry.decoderName() + " produced no output for " + stallMs + " ms" +

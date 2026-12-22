@@ -20,6 +20,27 @@ header extension, capture-clock probes (0x5510/0x5511), <HostPlatform> serverinf
 field, and client-selected Dolby AC-3 / E-AC-3 quality negotiation follow
 Nonary/Vibepollo, Nonary/vibeshine (PR #430), and Nonary/moonlight-qt (GPLv3).
 
+PyroWave Android renderer
+
+Nightjar's Android PyroWave renderer is adapted from
+joemossjr16/artemis-android-pyrowave (https://github.com/joemossjr16/artemis-android-pyrowave)
+at commit 387d3a5c, GPL-3.0: client/app/src/main/jni/pyrowave-renderer/pyrowave_device.cpp,
+pyrowave_hdr_timing.cpp, pyrowave_pipeline.cpp, pyrowave_present.cpp, pyrowave_probe.cpp,
+pyrowave_renderer.cpp and pyrowave_warp.cpp, pyrowave_renderer_internal.h and
+pyrowave_vulkan.h in the same folder, and PyroWaveDecoderRenderer.java
+(client/app/src/main/java/com/limelight/binding/video/PyroWaveDecoderRenderer.java).
+The shipped notice is in client/app/src/main/assets/pyrowave_notices.txt.
+
+Moonlight-X Vulkan renderer
+
+Nightjar's Vulkan renderer for MediaCodec streams is adapted from
+MoreOrLessSoftware/moonlight-android (https://github.com/MoreOrLessSoftware/moonlight-android)
+at commit 3e6665e7d192ac5e7f639f8f8172cda04701924e, GPL-3.0: the renderer files in
+client/app/src/main/jni/vulkan (including frame_pacer and present_scheduler) and
+VulkanRendererBridge.java (client/app/src/main/java/com/limelight/binding/video/VulkanRendererBridge.java),
+as client/app/src/main/jni/vulkan/SOURCE records. The shipped notice is in
+client/app/src/main/assets/pyrowave_notices.txt.
+
 KosmicKrisp and the Vulkan loader (Nightjar for macOS)
 
 Nightjar for macOS on Apple silicon bundles libvulkan_kosmickrisp.dylib, the
@@ -85,6 +106,14 @@ follow Foundation Sunshine's src/nvenc/. Its native YUV 4:4:4 path for NVENC (co
 79423092eda6ccd011e58d04236c8f16e02765c5, src/nvenc/common_impl/ and the
 convert_yuv444_* shaders) was compared with LizardByte Sunshine's, where that path
 originates and from which Rubylight's is ported (see LizardByte Sunshine below).
+On 2026-12-21, RamazanKara's Rubylight (https://github.com/RamazanKara/Rubylight)
+restored the AMF and NVENC controls and adapted the NVENC rate control code to
+retain the configured VBR peak when the stream bitrate changes.
+
+The optional NVENC high refresh mode in rust/core/media-policy/src/nvenc.rs
+follows resolve_two_pass in AlkaidLab/foundation-sunshine, src/nvenc/frame_budget.cpp
+(commit 9a4542b42084c325a37f0565f40cf4bdc80f88e0, Foundation Sunshine authors, GPL-3.0).
+
 Per-app stream-menu commands (the app key menu-cmd with name, cmd and elevated,
 rust/core/input-policy/src/menu_commands.rs) follow Foundation Sunshine's menu commands
 (src/process.cpp, src/nvhttp/apps.cpp); the undo is Rubylight's.
@@ -93,11 +122,6 @@ Settings backup and restore from the console and the tray
 Foundation Sunshine v2025.1011.143611's tray export, import and restore (pull
 request 248); the archive format and its checks are Rubylight's.
 
-The AMF video converter option (amd_vpe: rust/core/media-policy/src/amf_vpe.rs,
-rust/windows/graphics/src/amf/vpe.rs) and its scene-linear HLG prepass (hlg_scene_cs in
-rust/windows/abi/src/shaders/color.hlsl, rust/windows/graphics/src/gpu_color/hlg_scene.rs) are
-ported from Foundation Sunshine's amd_vpe (src/amf/amf_vpe_d3d11.cpp and
-prepare_hlg_scene_cs.hlsl, AlkaidLab/foundation-sunshine PR #1216, commit 1add1ed).
 The physical monitor privacy curtain (`WDA_EXCLUDEFROMCAPTURE` blank screen / poster overlay,
 rust/core/session/src/privacy_curtain.rs and rust/windows/display/src/privacy_curtain.rs) and
 one-click USB/IP Repair Doctor (rust/core/session/src/usbip_doctor.rs and
@@ -112,7 +136,7 @@ duplicated output.
 
 The virtual mouse with its choice of Automatic, Virtual mouse and Injection
 (mouse_mode, rust/core/input-policy/src/input_policy.rs; rust/core/input-policy/src/virtual_hid.rs and
-rust/windows/io/src/input/virtual_hid.rs) follows Foundation Sunshine's virtual mouse,
+rust/windows/io/src/input/virtual_hid.rs and rust/windows/io/src/input/virtual_hid/) follows Foundation Sunshine's virtual mouse,
 which is a driver of its own; Rubylight's runs natively through its first-party UMDF2 VHF
 driver (with NKRO keyboard and Consumer Control HID descriptor layouts adapted from
 Nonary/libvirtualgamepad, MIT) and falls back cleanly to its USB/IP virtual device or
@@ -173,6 +197,21 @@ default values and L1 limits of the dolby_vision crate 3.4.0 of dovi_tool
 (https://github.com/quietvoid/dovi_tool, tag libdovi-3.4.0), Copyright (c) 2026
 quietvoid, MIT. The MIT terms are included in rust/THIRD_PARTY.md.
 
+Intel Video Processing Library
+
+The Quick Sync bindings use Intel's Video Processing Library headers in
+rust/windows/abi/include/vpl (https://github.com/intel/libvpl), Copyright
+(c) 2020 Intel Corporation, MIT. See third-party/licenses/libvpl-LICENSE.txt.
+
+Annex
+
+The Windows child desktop (rust/windows/io/src/workstation/desktop.rs,
+used by rust/probes/src/workstation/connect.rs)
+adapts the ActiveX session viewer from Rubylight's earlier port of Annex
+(https://github.com/mattxslv/annex), Copyright (c) 2026 mattxslv, with ocr1n's
+launcher rework (mattxslv/annex#2). The MIT terms are in
+third-party/licenses/annex-LICENSE.txt.
+
 Nucleus Co-op
 
 Background streaming and co-op (rust/core/session/src/nucleus/, rust/windows/io/src/nucleus/)
@@ -182,27 +221,6 @@ licensed. Rubylight neither bundles nor downloads them: the user downloads
 Nucleus Co-op 2.4.2 from its GitHub release and chooses its folder, whose
 NucleusCoop.exe the host checks by size and SHA-256. Game handlers come from Nucleus Co-op's
 handler hub and are the user's own content.
-
-ANR frame generation (Neural Rendering)
-
-The per-app frame generation switch (rust/core/session/src/neural.rs, rust/host/stream/src/neural.rs)
-installs ANR frame generation by apex-compute (https://github.com/apex-compute/ANR),
-release FG-V.B16, into a game's folder. Its authors publish no license for it.
-Rubylight does not host, bundle, mirror or modify any of its files: at the user's
-request the host downloads the release's anr-fg-V.B16-full.zip and
-anr-fg-V.B16-addon.zip from that GitHub release on the user's PC, checks them against
-the SHA-256 Rubylight pins, GitHub's digests and the release's SHA256SUMS.txt, and
-copies the files unmodified. The full package carries OptiScaler (GPL-3.0) with its
-license texts, which are copied with it. The console and Nightjar call the feature
-frame generation and do not brand it with the mod's name.
-
-AMDNR (Rubylight 3.0's Neural Rendering)
-
-Rubylight 3.0's per-app Neural Rendering switch installed AMDNR by 3zwr1
-(https://github.com/3zwr1/AMD-NR---OptiScaler), a GPL-3.0 licensed fork of
-OptiScaler, and its lmxxf runtime by Kien (MIT), downloaded only at the user's request
-and copied unmodified. ANR frame generation replaced it on 2026-11-14; Rubylight now
-only removes AMDNR from the games it put it in, by the manifest it wrote then.
 
 InputPlumber and SDL
 
@@ -222,6 +240,15 @@ button and motion mapping, and SDL 3's SDL_hidapi_switch2.c
 (https://github.com/libsdl-org/SDL, zlib license, Copyright (C) 1997-2026 Sam
 Lantinga) for the axis scales, stick calibration, the initialisation SDL sends, HD
 rumble and motion timestamps.
+
+SDL (Android controller reports)
+
+Nightjar Android's DualSense and Switch Pro report layouts are adapted from SDL:
+DualSenseReport.java (client/app/src/main/java/com/limelight/binding/input/driver/DualSenseReport.java)
+from SDL_hidapi_ps5.c, and SwitchProReport.java
+(client/app/src/main/java/com/limelight/binding/input/driver/SwitchProReport.java) from
+SDL_hidapi_switch.c (https://github.com/libsdl-org/SDL, zlib license, Copyright (C) 1997-2026
+Sam Lantinga). Their in-file notices keep the SDL terms.
 
 DS4Windows and Foundation Sunshine (DSU motion server)
 
@@ -276,6 +303,30 @@ The TV display compatibility dot (client/app/src/main/java/com/limelight/ui/
 CompositorHeartbeat.java, with its test CompositorHeartbeatTest.java) is ported from the
 fork's app/src/main/java/com/limelight/ui/CompositorHeartbeat.java and its test, branch
 Artemide_Experimental_Async, commit 784b4eca.
+
+The base CPU work and rest intervals for Balanced, Strong and Sustained and the
+battery temperature limits in client/app/src/main/java/com/limelight/binding/video/
+DecoderCpuWarmup.java follow derflacco's app/src/main/java/com/limelight/perf/
+CpuWarmUp.java, branch Artemide_Experimental_Async, commit bfdadbb8 (GPL-3.0).
+
+Nightjar's opt-in Fast V-Sync cooperative pacing helper (client/app/src/main/java/
+com/limelight/binding/video/NanoPacer.java), opt-in Immediate frame release
+(releaseOutputBuffer with timestamp 0L, GPU Raw mode), and opt-in MediaTek Boost
+preset keys (media.low-latency.enable, vendor.low-latency.enable, ultra-low-latency,
+KEY_PRIORITY=0, and try 1 vdec-lowlatency) are adapted from derflacco's fork
+(https://github.com/derflacco/moonlight-android, branch Artemide_Experimental_Async,
+NanoPacer.java commit 6796bc6c and MediaCodecHelper.java/MediaCodecDecoderRenderer.java
+commit bfdadbb8, GPL-3.0). Modified for Rubylight/Nightjar by RamazanKara
+(https://github.com/RamazanKara/Rubylight, GPL-3.0-only) on 2026-12-21 to add stop
+signaling, direct BufferInfo forwarding, format-change propagation, strict 1:1 rate
+matching, bounded drain/wait/spin, static rate tables, and propagated codec errors.
+
+Moonlight iOS/tvOS (Apple TV controller selection)
+
+Nightjar's Apple TV controller filter (client/protocol/desktop-media/src/gamepad.rs)
+follows the extended-gamepad rule in Limelight/Input/ControllerSupport.m by Cameron
+Gutman, Copyright (c) 2014 Moonlight Stream (https://github.com/moonlight-stream/moonlight-ios,
+GPL-3.0). Nightjar implements the check using SDL's controller mappings.
 
 jvanderv42's Nightjar fork (gyroscope mapping)
 
@@ -340,7 +391,8 @@ Steam Controller paths in rust/windows/io/src/input/gamepads.rs: the explicit-cl
 split trackpads, haptic and settings forwarding, firmware attributes) follows
 Nonary/Vibepollo 2.0.6's docs/steam_controller.md (GPL-3.0). The wire format is the one
 rubylight_protocol::steam_controller already credits. Nightjar's direct HID protocol decoder and drivers for the physical Steam Controller (2026)
-(client/protocol/policy/src/sc26_hid.rs, client/protocol/desktop-media/src/steam_controller_2026.rs,
+(client/protocol/policy/src/sc26_hid.rs, client/protocol/desktop-media/src/steam_controller_2026.rs
+and client/protocol/desktop-media/src/steam_controller_2026/,
 client/app/src/main/java/com/limelight/binding/input/driver/SteamController2026Driver.java,
 SteamControllerBleDriver.java, and SteamControllerBleManager.java) follow the HID input, battery,
 feature, and haptic report layouts documented in libvirtualgamepad
@@ -504,13 +556,20 @@ the Start-hold radial quick wheel, draggable customizable performance HUD, and h
 calibration concepts (StartRadialWheelState.java, RadialQuickWheelView.java,
 PerformanceHudConfig.java, OverlayDragMath.java, GamepadStickCalibration.java,
 StickCalibrationActivity.java), all under client/app/src/main/java/com/limelight.
+PresentJitter.java (client/app/src/main/java/com/limelight/binding/video/PresentJitter.java,
+from V+'s JitterMonitor), BitrateSlider.java
+(client/app/src/main/java/com/limelight/ui/BitrateSlider.java, from V+'s
+BitrateCardController.kt) and HdrBrightness.java
+(client/app/src/main/java/com/limelight/utils/HdrBrightness.java, from HdrBrightness.kt)
+with its Rust counterpart luminance.rs (client/protocol/policy/src/http/luminance.rs)
+are likewise ported from Moonlight V+ (GPL-3.0).
 
 Clipboard sync (control message 0x5508) uses Moonlight V+'s frame and behaviour
 (moonlight-common-c PR #5 in the V+ fork, ClipboardSyncManager.kt, MoonBridge.java;
 GPL-3.0), so a V+ client syncs with the host unchanged: the frame and its echo tokens
 in client/protocol/core/src/clipboard_sync.rs, the rules in
 client/protocol/client/src/control/clipboard_sync.rs, the host's side in
-rust/host/stream/src/stream/clipboard_sync.rs, and Nightjar's in
+rust/host/stream/src/stream/clipboard_sync.rs and rust/host/stream/src/stream/clipboard_sync/, and Nightjar's in
 client/app/src/main/java/com/limelight/utils/ClipboardSync.java and
 client/protocol/desktop-media/src/stream/clipboard_sync.rs.
 
@@ -530,6 +589,12 @@ and their labels in client/protocol/policy/src/input_glyphs.rs, which Android re
 client/protocol/android/src/policy_ui_70.rs and
 client/app/src/main/java/com/limelight/ui/InputSource.java, and the desktop's drawing of them
 in client/protocol/desktop-ui/src/glyphs.rs.
+Nightjar desktop's stream menu extras (client/protocol/desktop-media/src/stream/menu_extras.rs),
+Linux USB forwarding (client/protocol/desktop-media/src/usb_linux.rs), DMA-BUF presentation
+(client/protocol/desktop-media/src/dmabuf.rs), Windows crash dumps
+(client/protocol/desktop/src/crash_dump.rs) and its update check
+(client/protocol/desktop/src/update_check.rs) are likewise ported from Moonlight V+ PC
+(https://github.com/qiin2333/moonlight-qt, GPL-3.0).
 Its Vulkan video decoding on Linux is ported from moonlight-qt's plvk.cpp
 (https://github.com/moonlight-stream/moonlight-qt, GPL-3.0, Cameron Gutman and
 contributors) as Moonlight V+ ships it: FFmpeg's Vulkan device context filled from the
@@ -565,8 +630,9 @@ Also from Nonary's moonlight-qt fork (https://github.com/Nonary/moonlight-qt, GP
 6a6a3c630f35), on Linux / SteamOS: Flatpak Steam Input virtual gamepad identity exposure
 (`xdg-data/Steam/config/virtualgamepadinfo.txt:ro`), the host Gamescope WSI Vulkan layer probe,
 implicit layer manifest, and launcher wrapper with SteamOS 3.10+ libstdc++ compatibility and
-LD_PRELOAD restoration (client/protocol/desktop/packaging/linux/flatpak/ and
-client/protocol/desktop/src/startup.rs), Steam Performance Overlay (MangoApp) VRR advisory
+LD_PRELOAD restoration (client/protocol/desktop/packaging/linux/flatpak/, including
+probe-gamescope-wsi.c, and client/protocol/desktop/src/startup.rs), Steam Performance
+Overlay (MangoApp) VRR advisory
 detection (client/protocol/desktop-media/src/stream/steamos_vrr/overlay_warning.rs), and the
 opt-in BenQ GR10 dock HDMI VRR recovery state machine
 (client/protocol/desktop-media/src/stream/steamos_vrr/gr10_recovery.rs).
@@ -592,7 +658,56 @@ Nightjar's microphone echo canceller on Android (client/protocol/android/src/ech
 WebRTC's AEC3 through sonora 0.2.0 (https://github.com/dignifiedquire/sonora), a Rust port
 of WebRTC audio processing. Copyright (c) 2011, The WebRTC Project Authors; Copyright (c)
 2016, Arun Raghavan and contributors; Copyright (c) 2026, dignifiedquire. BSD 3-Clause; the
-full notice ships in the app as client/app/src/main/assets/NOTICE-SONORA.txt.
+full notice ships in the app as client/app/src/main/assets/NOTICE-SONORA.txt. Nightjar
+desktop's microphone noise suppression and automatic gain
+(client/protocol/desktop-media/src/stream/mic_dsp.rs) run through the same sonora port.
+
+cros-codecs
+
+Nightjar desktop's native bitstream layer (client/protocol/desktop-media/src/native_decode/)
+parses H.264, HEVC and AV1 parameter sets and slice/frame headers through cros-codecs 0.0.6
+(https://github.com/google/crosvm/tree/main/media/libcros_codecs), the ChromeOS/CrosVM
+stateless codec parsers, used with default features only (no VA-API/V4L2 backend).
+Copyright 2022 The ChromiumOS Authors. BSD 3-Clause; the full notice ships with the crate
+(its LICENSE file) and is recorded in rust/THIRD_PARTY.md.
+
+rav1d
+
+Nightjar desktop's last-resort software AV1 decoder (client/protocol/desktop-media/src/media/sw_av1.rs)
+runs rav1d 1.1.0 (https://github.com/memorysafety/rav1d), a pure-Rust port of dav1d behind
+dav1d's C ABI, pinned in client/protocol/desktop-media/Cargo.toml and used only when FFmpeg
+has no AV1 software decoder to open. Copyright (c) 2018-2019, VideoLAN and dav1d authors;
+Copyright (c) 2023-2024, VideoLAN, dav1d authors, and Internet Security Research Group.
+BSD 2-Clause; the full license text is third-party/licenses/rav1d-COPYING.txt.
+
+libde265
+
+Nightjar desktop's last-resort software HEVC decoder (client/protocol/desktop-media/src/media/sw_hevc.rs)
+runs libde265 (https://github.com/strukturag/libde265), used only when FFmpeg has no HEVC
+software decoder to open. The shipped packages link the pinned 1.1.3 release statically,
+built into their FFmpeg prefix by client/protocol/desktop-media/ffmpeg-decode-only.sh,
+macos-deps.sh, ios-deps.sh and ffmpeg-deps-linux.sh (the Windows and Linux packages also
+ship its licence as licenses-libde265/); development builds take a system libde265 through
+pkg-config (MSYS2's mingw-w64-ucrt-x86_64-libde265 on Windows) or build.rs's vendored
+fallback of the same pinned release (URL and SHA-256 in build.rs). Copyright (c) 2013-2014
+struktur AG, Dirk Farin <farin@struktur.de>, and the libde265 contributors. LGPL-3.0-or-later;
+the full license text is third-party/licenses/libde265-COPYING.txt. Static linking: the
+corresponding source is the pinned release tarball named above, and the Nightjar executable
+linking it can be relinked against a modified libde265 by rebuilding with that build in the
+prefix (or NIGHTJAR_LIBDE265_DIR), as licenses-libde265/SOURCE.txt in the packages says.
+
+openh264
+
+Nightjar desktop's last-resort software H.264 decoder (client/protocol/desktop-media/src/media/sw_h264.rs)
+runs the openh264 crate 0.9.10 (https://github.com/ralfbiedert/openh264-rust), pinned in
+client/protocol/desktop-media/Cargo.toml and used only when FFmpeg has no H.264 software
+decoder to open. Its default `source` feature compiles the bundled Cisco OpenH264 from source
+(https://github.com/cisco/openh264, commit 1bca62311e447fd9c39fc93de2c4b96cd5ce971c in
+openh264-sys2 0.9.10's upstream/VERSION) with cc — plus nasm assembly when `nasm` is on PATH,
+plain C++ without or on the Intel iOS Simulator — and never Cisco's prebuilt binary (the crate's `libloading` feature stays
+off). Copyright (c) 2013, Cisco Systems (the OpenH264 core library); the Rust wrapper is
+Copyright (c) Ralf Biedert. Both BSD 2-Clause; the full license texts are
+third-party/licenses/openh264-COPYING.txt.
 
 Snapdragon Game Super Resolution 1 (SGSR 1)
 
@@ -605,6 +720,22 @@ in the app as client/app/src/main/assets/NOTICE-SGSR1.txt. It ships in:
 - Android PyroWave renderer: client/app/src/main/jni/pyrowave-renderer/shaders/sgsr.frag and its
   SPIR-V in shaders_spv.h;
 - desktop: client/protocol/desktop-media/src/upscale.hlsl, src/upscale.spv and src/metal/upscale.metal.
+
+Bundled components
+
+These components ship with their license texts beside them:
+
+- libadrenotools (BSD 2-Clause, Copyright (c) 2021 Billy Laws;
+  https://github.com/bylaws/libadrenotools at 8fae8ce254dfc1344527e05301e43f37dea2df80):
+  text in client/app/src/main/assets/pyrowave_notices.txt.
+- AMD FSR 1 (MIT, Copyright (c) 2021 Advanced Micro Devices, Inc.): text in
+  client/app/src/main/assets/NOTICE-FSR1.txt.
+- Figtree font (SIL Open Font License 1.1, Copyright 2022 The Figtree Project Authors):
+  text in client/app/src/main/assets/Figtree-OFL.txt.
+- dav1d (BSD-2-Clause), linked by the desktop FFmpeg builds: its COPYING is copied into
+  desktop packages as licenses-dav1d/COPYING by
+  client/protocol/desktop-media/ffmpeg-decode-only.sh, and as licenses/dav1d/COPYING by
+  client/protocol/desktop-media/macos-deps.sh.
 
 libvirtualgamepad (rubylight-vgamepad and rubylight-vgamepad-proto)
 
@@ -623,7 +754,14 @@ and rust/drivers/rubylight-vgamepad/LICENSE-MIT:
   (from driver/src/{profile,xbox_one,xbox_series,dualshock4,dualsense,switch_pro,steam_controller,
   pid_ff}.{h,cpp} and include/libvirtualgamepad/{ds4_usb,ds5_usb,sc26_usb}.h):
   rust/drivers/rubylight-vgamepad-proto/src/profiles/{mod,generic,xbox_one,xbox_series,dualshock4,
-  dualsense,switch_pro,steam_controller,pid_ff}.rs.
+  dualsense,switch_pro,steam_controller,pid_ff,vhid_input}.rs.
+- Steam Controller feature/input encoding, VHF and input lifecycle and the protocol
+  feedback/request wire structs (from include/libvirtualgamepad/sc26_usb.h and
+  driver/src/steam_controller.{h,cpp}, driver/src/driver.cpp and
+  include/libvirtualgamepad/protocol.h):
+  rust/drivers/rubylight-vgamepad-proto/src/profiles/steam_controller/{features,input}.rs,
+  rust/drivers/rubylight-vgamepad-proto/src/lifecycle/{vhf,input}.rs and
+  rust/drivers/rubylight-vgamepad-proto/src/protocol/{feedback,requests}.rs.
 - UMDF 2 VHF source driver entrypoint, PnP/Power callbacks, local I/O target, Configuration
   Manager child check, PID periodic timer, SC26 high-resolution keepalive worker and INF
   (from driver/src/driver.cpp and driver/VibeshineVhfGamepad.inf.in):

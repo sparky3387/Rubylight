@@ -2,11 +2,15 @@ package com.limelight.ui;
 
 import android.app.Activity;
 import android.content.Context;
+import android.view.View;
 import android.widget.LinearLayout;
 
 import com.google.android.material.button.MaterialButton;
 import com.limelight.R;
 import com.limelight.binding.audio.MicRoute;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 /**
  * In-stream Control Center sheet allowing mid-stream switching of the active Android microphone
@@ -26,8 +30,11 @@ public final class MicInputSheet {
     private final MicRoute route;
     private final Callbacks callbacks;
 
+    private static final String KEY_BT_OPT_IN = "bt_opt_in";
+
     private MicRoute.InputMode selectedMode;
     private boolean allowBluetoothMic;
+    private final Map<String, View> focusables = new LinkedHashMap<>();
 
     public MicInputSheet(
             Activity activity,
@@ -59,8 +66,19 @@ public final class MicInputSheet {
         return allowBluetoothMic;
     }
 
+    private String focusedKey() {
+        View current = root.findFocus();
+        if (current == null) return null;
+        for (Map.Entry<String, View> entry : focusables.entrySet()) {
+            if (entry.getValue() == current) return entry.getKey();
+        }
+        return null;
+    }
+
     private void rebuild() {
+        String restoreKey = focusedKey();
         root.removeAllViews();
+        focusables.clear();
         route.setSelection(selectedMode, allowBluetoothMic);
         MicRoute.Resolution resolution = route.resolveCurrentInput();
 
@@ -75,7 +93,7 @@ public final class MicInputSheet {
             sheet.addNote(root, context.getString(R.string.mic_input_sheet_a2dp_protected), false);
         }
 
-        addModeRow(MicRoute.InputMode.AUTO, R.string.mic_input_auto, R.drawable.ic_mic);
+        MaterialButton first = addModeRow(MicRoute.InputMode.AUTO, R.string.mic_input_auto, R.drawable.ic_mic);
         addModeRow(MicRoute.InputMode.BUILTIN, R.string.mic_input_builtin, R.drawable.ic_mic);
         addModeRow(MicRoute.InputMode.WIRED, R.string.mic_input_wired, R.drawable.ic_headphones);
         addModeRow(MicRoute.InputMode.USB, R.string.mic_input_usb, R.drawable.ic_usb);
@@ -85,10 +103,17 @@ public final class MicInputSheet {
                 context.getString(R.string.title_checkbox_mic_allow_bluetooth));
         StreamMenuCatalog.markToggleRow(btOptIn, allowBluetoothMic);
         btOptIn.setOnClickListener(v -> apply(selectedMode, !allowBluetoothMic));
+        focusables.put(KEY_BT_OPT_IN, btOptIn);
         sheet.addNote(root, context.getString(R.string.mic_input_sheet_bt_tradeoff), false);
+
+        sheet.setFirstAction(first);
+        if (restoreKey != null) {
+            View target = focusables.get(restoreKey);
+            if (target != null) target.requestFocus();
+        }
     }
 
-    private void addModeRow(MicRoute.InputMode mode, int labelRes, int iconRes) {
+    private MaterialButton addModeRow(MicRoute.InputMode mode, int labelRes, int iconRes) {
         String label = context.getString(labelRes);
         if (mode != MicRoute.InputMode.AUTO) {
             String deviceName = route.connectedDeviceNameFor(mode);
@@ -101,6 +126,8 @@ public final class MicInputSheet {
         MaterialButton row = sheet.addAction(root, iconRes, label);
         StreamMenuCatalog.markToggleRow(row, selectedMode == mode);
         row.setOnClickListener(v -> apply(mode, allowBluetoothMic));
+        focusables.put("mode:" + mode.name(), row);
+        return row;
     }
 
     private void apply(MicRoute.InputMode nextMode, boolean nextAllowBt) {

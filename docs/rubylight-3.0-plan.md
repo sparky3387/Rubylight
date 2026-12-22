@@ -171,12 +171,12 @@ Each track starts with a spike and needs the user's go-ahead.
 | Parallel agents step on each other | Each gets its own worktree; briefs name the files they own |
 | Beam racing (B10) races the network and the decoder: a late packet shows as blur near the bottom | Wired links only, a safety margin of decoded rows, fallback to present-on-decode, loss gate in B10 |
 | Android runs two engines until B8 lands | New client features go into `nightjar-core` only; the C engine gets fixes only |
-| AMD encoder hangs (exit code 3) | Stop and investigate, never retry (CLAUDE.md) |
-| Usage budget | One brief per slice, sized to about 100 turns; Sonnet implements, Opus reviews, Haiku runs gates; one session per milestone |
+| AMD encoder hangs (exit code 3) | Stop and investigate, never retry (`AGENTS.md`) |
+| Usage budget | One brief per slice (about 100 turns) covering implementation, independent review and verification. One session per milestone. |
 
 ## Not carried over from the draft
 
-- The role and persona section and the "never stop" directive. `CLAUDE.md` and the global rules decide how agents work and when they stop.
+- The role and persona section and the "never stop" directive. `AGENTS.md` and the global rules decide how agents work and when they stop.
 - Eight separate project records. This file, `rust/PERFORMANCE.md`, `rust/RELEASE_NOTES.md`, `floor.json` and `docs/hardware-matrix.md` cover them, and git history is the removed-code inventory.
 - Milestone 0 as an open-ended audit. The audit is the table above.
 - A UI-framework evaluation and Linux hosts in 3.0. See decisions 8 and 11. (The monorepo came later; see decision 7.)

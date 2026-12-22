@@ -20,13 +20,13 @@
     <string name="pin_pcs_empty">아직 추가된 PC가 없습니다.</string>
     <string name="pin_grace_title">다시 요청하는 시간</string>
     <string name="pin_grace_always">Nightjar를 나갈 때마다</string>
-    <string name="pin_grace_minutes">%d분</string>
+    <plurals name="pin_grace_minutes">
+        <item quantity="other">%d분</item>
+    </plurals>
     <string name="pin_grace_hour">1시간</string>
     <string name="pin_remove_title">PIN을 삭제할까요?</string>
     <string name="pin_remove_message">Nightjar가 더 이상 PIN을 요청하지 않습니다.</string>
     <string name="pin_footer">PIN을 잊어버린 경우 Android 설정에서 Nightjar의 앱 데이터를 지우는 방법밖에 없습니다. 이때 페어링된 PC도 함께 삭제되므로 다시 페어링해야 합니다.</string>
-    <string name="pin_saved">PIN을 저장했습니다</string>
-    <string name="pin_removed">PIN을 삭제했습니다</string>
     <string name="pin_title_app">Nightjar가 잠겨 있습니다</string>
     <string name="pin_title_enter">PIN 입력</string>
     <string name="pin_title_choose">PIN 선택</string>
@@ -50,4 +50,9 @@
     <string name="pin_dots_description">%2$d자리 중 %1$d자리 입력됨</string>
     <string name="pin_pcs_none_off">선택한 PC가 없어 잠금을 껐습니다.</string>
     <string name="pin_save_failed">PIN을 저장할 수 없습니다. 다시 시도하세요.</string>
+    <string name="pin_hint">위쪽과 아래쪽으로 줄을 고르고, 왼쪽, 선택, 오른쪽으로 해당 키를 누릅니다.</string>
+    <string name="pin_row_1">1행: 1, 2, 3</string>
+    <string name="pin_row_2">2행: 4, 5, 6</string>
+    <string name="pin_row_3">3행: 7, 8, 9</string>
+    <string name="pin_row_4">4행: 삭제, 0, 확인</string>
 </resources>

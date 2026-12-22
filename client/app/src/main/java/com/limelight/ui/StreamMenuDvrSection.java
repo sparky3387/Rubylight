@@ -67,6 +67,8 @@ public final class StreamMenuDvrSection {
     private int pendingId, pendingOp;
     private long pendingAt;
     private Runnable onChange;
+    private String lastNotifiedStructure;
+    private boolean notifyingTextOnly;
 
     public StreamMenuDvrSection(Context context, Sender sender, Consumer<CharSequence> toast, LongSupplier clock) {
         this.context = context;
@@ -127,17 +129,35 @@ public final class StreamMenuDvrSection {
         else if (rows[0].problem && rows[0].detail != null) toast.accept(rows[0].detail);
     }
 
-    /** The lines under the Clips cards, captioned Instant Replay; nothing without a line. */
-    void addNotes(ControlCenterPage view) {
+    /** The lines under the Clips cards, captioned Instant Replay; returns the retained [save, record] note views. */
+    android.widget.TextView[] addNotes(ControlCenterPage view) {
         LinearLayout group = null;
-        for (Row row : rows()) {
+        android.widget.TextView[] notes = new android.widget.TextView[2];
+        Row[] currentRows = rows();
+        for (int i = 0; i < currentRows.length; i++) {
+            Row row = currentRows[i];
             if (row.detail == null) continue;
             if (group == null) {
                 view.addSection(R.string.stream_dvr_title);
                 group = view.addGroup();
             }
-            view.addNote(group, row.detail, row.problem);
+            notes[i] = view.addNote(group, row.detail, row.problem);
         }
+        return notes;
+    }
+
+    /**
+     * Structural layout key for the DVR section (card mode, enablement, note presence, error tint),
+     * omitting dynamic buffer/recording seconds so 1 Hz updates refresh note text in place without
+     * rebuilding the Control Center page or resetting focus.
+     */
+    String structureKey() {
+        Row[] currentRows = rows();
+        StringBuilder key = new StringBuilder(recording() ? "rec" : "-");
+        for (Row row : currentRows) {
+            key.append('\n').append(row.enabled).append(':').append(row.problem).append(':').append(row.detail != null);
+        }
+        return key.toString();
     }
 
     /** What the Clips page shows of the state, so a change rebuilds it: the lines and which recording card. */
@@ -168,6 +188,9 @@ public final class StreamMenuDvrSection {
 
     /** The host's state: an answer to a request (its id) or its own push (0). UI thread. */
     public void onState(int requestId, int state, int reason, int bufferedSecs, int recordingSecs) {
+        boolean unchanged = known && this.state == state && this.reason == reason
+                && this.bufferedSecs == bufferedSecs && this.recordingSecs == recordingSecs
+                && pendingOp == 0;
         known = true;
         this.state = state;
         this.reason = reason;
@@ -177,8 +200,9 @@ public final class StreamMenuDvrSection {
         if (requestId != 0 && requestId == pendingId && pendingOp == OP_START) {
             pendingOp = 0;
             if (state != RECORDING) toast.accept(reasonText(context, reason));
+            unchanged = false;
         }
-        update();
+        if (!unchanged) update();
     }
 
     /** The host's result for a saved clip or a stopped recording; shows it as a toast. UI thread. */
@@ -229,8 +253,21 @@ public final class StreamMenuDvrSection {
         return new Row[] {save, record};
     }
 
+    public boolean isNotifyingTextOnly() {
+        return notifyingTextOnly;
+    }
+
     private void update() {
-        if (onChange != null) onChange.run();
+        String structure = structureKey();
+        boolean textOnly = structure.equals(lastNotifiedStructure);
+        lastNotifiedStructure = structure;
+        if (onChange == null) return;
+        notifyingTextOnly = textOnly;
+        try {
+            onChange.run();
+        } finally {
+            notifyingTextOnly = false;
+        }
     }
 
     /** The toast for a clip result: what was saved, or the host's reason. */

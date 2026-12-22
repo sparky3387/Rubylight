@@ -37,20 +37,11 @@ public final class HomeViewSheet {
         button.setOnClickListener(v -> onOpen.run());
         GlassForm form = GlassForm.of(activity);
         if (form != GlassForm.PHONE) {
-            // A TV's layout has one search; the other forms' top row shows its own and hides the foot's.
-            View top = activity.findViewById(R.id.home_search_top);
-            ShellBar.linkTopRow(activity, R.id.home_pc, R.id.console_view,
-                    top != null && top.getVisibility() == View.VISIBLE ? R.id.home_search_top : R.id.home_search);
+            ShellBar.linkTopRow(activity, R.id.home_pc, R.id.console_view, R.id.home_search);
             return;
         }
-        // A phone's bar is at the foot: View is past its last tab.
-        ViewGroup tabs = activity.findViewById(R.id.shell_bar_items);
-        if (tabs != null && tabs.getChildCount() > 0) {
-            View last = tabs.getChildAt(tabs.getChildCount() - 1);
-            last.setNextFocusRightId(R.id.console_view);
-            button.setNextFocusLeftId(last.getId());
-        }
-        button.setNextFocusRightId(R.id.console_view);
+        button.setNextFocusLeftId(R.id.shell_home);
+        button.setNextFocusRightId(R.id.home_search);
     }
 
     /** Opens the View sheet if not already showing; saves and recreates the activity on close when changed. */
@@ -74,6 +65,12 @@ public final class HomeViewSheet {
         LinearLayout[] columns = television ? sheet.addColumns(2) : null;
         LinearLayout left = columns == null ? null : columns[0];
         LinearLayout right = columns == null ? null : columns[1];
+        if (GlassForm.of(activity) == GlassForm.PHONE && activity instanceof ConsoleHomeActivity) {
+            sheet.addAction(R.drawable.ic_library, activity.getString(R.string.console_all_games_title)).setOnClickListener(v -> {
+                sheet.dismiss();
+                activity.startActivity(new android.content.Intent(activity, ((ConsoleHomeActivity) activity).allGamesActivity()));
+            });
+        }
         addSection(sheet, left, R.string.home_view_layout);
         // A list's lines have one size, so Size shows only for the covers' layouts.
         View[] sizeSection = new View[2];
@@ -116,6 +113,16 @@ public final class HomeViewSheet {
             }
         });
         sheet.show();
+    }
+
+    /** Dismisses an open View sheet without triggering a recreate when the activity is tearing down. */
+    void dismiss() {
+        ActionSheet sheet = viewSheet;
+        viewSheet = null;
+        if (sheet != null) {
+            sheet.setOnClosed(null);
+            if (sheet.isShowing()) sheet.dismiss();
+        }
     }
 
     private static int groupIcon(HomeView.Group group) {

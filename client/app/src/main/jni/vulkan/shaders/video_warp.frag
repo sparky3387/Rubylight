@@ -96,6 +96,20 @@ void main() {
         vec3 s1 = texture(uVideo, clamp(clampedUv + stepUv, pc.uvClamp.xy, pc.uvClamp.zw)).rgb;
         sampled = sampled * 0.5 + (s0 + s1) * 0.25;
     }
+#ifdef LUT3D
+    // Calibrated variant: tone map and apply Warp edge fade in display-referred RGB before LUT + dither.
+    vec3 mapped = toneMapColor(sampled);
+    if (fade < 1.0) {
+        if (pc.params.z == OUTPUT_PASSTHROUGH && pc.params2.z > 0.5 && pc.params2.z < 1.5) {
+            mapped = linearToPq(pqToLinear(mapped) * fade);
+        } else if (pc.params.z == OUTPUT_PASSTHROUGH && pc.params2.z > 1.5) {
+            mapped = linearToHlg(hlgToLinear(mapped) * fade);
+        } else {
+            mapped *= fade;
+        }
+    }
+    outColor = ditherAndEmit(applyLut3D(mapped));
+#else
     outColor = outputColor(sampled);
     if (fade < 1.0) {
         if (pc.params.z == OUTPUT_PASSTHROUGH && pc.params2.z > 0.5 && pc.params2.z < 1.5) {
@@ -108,4 +122,5 @@ void main() {
             outColor.rgb *= fade;
         }
     }
+#endif
 }

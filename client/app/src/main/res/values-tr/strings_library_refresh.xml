@@ -13,7 +13,7 @@
     <string name="library_no_matches">Aramanızla eşleşen oyun yok.</string>
     <string name="library_clear_search">Aramayı temizle</string>
     <string name="library_all_hidden">Tüm oyunlar gizli</string>
-    <string name="library_no_apps">Bu bilgisayarda uygulama yok</string>
+    <string name="library_no_apps">Henüz uygulama paylaşılmadı</string>
     <string name="library_offline">Bu bilgisayar çevrimdışı. Kayıtlı kitaplığınız hâlâ burada. Oynamak için yeniden bağlanın.</string>
     <string name="library_hidden_notice">Oyun kitaplığınızdan gizlendi</string>
     <string name="library_undo">Geri al</string>
@@ -25,4 +25,5 @@
         <item quantity="one">%1$d oyun · gizliler dahil</item>
         <item quantity="other">%1$d oyun · gizliler dahil</item>
     </plurals>
+    <string name="library_empty_hint">Bilgisayardaki yayın uygulamasına bir oyun veya uygulama ekleyin, ardından listeyi buradan yenileyin.</string>
 </resources>

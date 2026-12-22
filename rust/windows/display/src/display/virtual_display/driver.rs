@@ -54,7 +54,17 @@ pub fn virtual_display_installed() -> bool {
 pub fn ensure_virtual_display_available() -> bool {
     Control::open_recovering().is_ok()
 }
+/// Why this Windows cannot load the virtual display driver at all, whatever
+/// setup recorded: below build 22631 (IddCx 1.10) the driver cannot bind, so
+/// telling the console to repair or reinstall it would be false.
+fn unsupported_os_reason(build: Option<u32>) -> Option<String> {
+    use butterpollo_media_policy::os_gate::{Feature, missing};
+    missing(build, Feature::VirtualDisplay)
+}
 pub fn virtual_display_status() -> serde_json::Value {
+    if let Some(reason) = unsupported_os_reason(windows_build()) {
+        return serde_json::json!({"capable":false,"ready":false,"reason":reason,"protocol":"rubylight"});
+    }
     match Control::open() {
         Ok(control) => serde_json::json!({
             "capable": true,
@@ -86,7 +96,22 @@ fn driver_problem(error: &anyhow::Error) -> String {
 /// policy refusing the driver signed on the PC, or a failed install) comes first: it says what
 /// the user can do. Otherwise the error explains it.
 pub(super) fn problem_text(error: &anyhow::Error, recorded: Option<String>) -> String {
+    problem_text_for(error, recorded, windows_build())
+}
+
+/// [`problem_text`] for an explicit Windows build, so tests do not depend on the
+/// build of the machine running them.
+pub(super) fn problem_text_for(
+    error: &anyhow::Error,
+    recorded: Option<String>,
+    build: Option<u32>,
+) -> String {
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_NO_MORE_ITEMS};
+    // An unsupported Windows build outranks any recorded Problem: the driver
+    // cannot bind there, so a repair instruction would be false comfort.
+    if let Some(reason) = unsupported_os_reason(build) {
+        return reason;
+    }
     if let Some(recorded) = recorded.filter(|text| !text.trim().is_empty()) {
         return recorded;
     }
@@ -264,5 +289,25 @@ impl DisplayProvider for Control {
     }
     fn pushes_frames(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unsupported_windows_build_is_reported_whatever_setup_recorded() {
+        // Windows 10 22H2 and 11 22H2 are below the IddCx 1.10 floor.
+        for build in [19045, 22000, 22621] {
+            let reason = unsupported_os_reason(Some(build))
+                .expect("build below 22631 must name the unsupported OS");
+            assert!(reason.contains("22631"), "{reason}");
+            assert!(reason.contains("physical display"), "{reason}");
+        }
+        assert!(unsupported_os_reason(Some(22631)).is_none());
+        assert!(unsupported_os_reason(Some(26100)).is_none());
+        // An unreadable build is treated as capable, as elsewhere.
+        assert!(unsupported_os_reason(None).is_none());
     }
 }

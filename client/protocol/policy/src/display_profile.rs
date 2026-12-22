@@ -38,7 +38,10 @@ impl DisplayMatcher {
             return None;
         }
         let name = name.trim();
-        Some(Self { id: id.to_owned(), name: if name.is_empty() { id } else { name }.to_owned() })
+        Some(Self {
+            id: id.to_owned(),
+            name: if name.is_empty() { id } else { name }.to_owned(),
+        })
     }
 
     /// True when `screen` is the screen this matcher was saved for. Names compare without
@@ -52,8 +55,13 @@ impl DisplayMatcher {
     /// built-in panel (`builtin:<w>x<h>`), so existing built-in profiles stay valid on foldables
     /// unless a panel-specific profile matches first.
     pub fn matches_builtin_fallback(&self, screen: &DisplayMatcher) -> bool {
-        let (mine, theirs) = (self.id.trim().to_ascii_lowercase(), screen.id.trim().to_ascii_lowercase());
-        mine == Self::BUILT_IN && theirs.starts_with(Self::BUILT_IN_PANEL) && theirs.len() > Self::BUILT_IN_PANEL.len()
+        let (mine, theirs) = (
+            self.id.trim().to_ascii_lowercase(),
+            screen.id.trim().to_ascii_lowercase(),
+        );
+        mine == Self::BUILT_IN
+            && theirs.starts_with(Self::BUILT_IN_PANEL)
+            && theirs.len() > Self::BUILT_IN_PANEL.len()
     }
 }
 
@@ -61,7 +69,10 @@ impl DisplayMatcher {
 /// matcher matches exactly, falling back to generic [`DisplayMatcher::BUILT_IN`] when `screen` is a
 /// specific foldable panel (`builtin:<w>x<h>`). None when the screen is unknown or no profile is
 /// kept for it, so the network choice or the profile in use decides as before.
-pub fn pick<'a, T>(rules: impl IntoIterator<Item = (T, Option<&'a DisplayMatcher>)>, screen: Option<&DisplayMatcher>) -> Option<T> {
+pub fn pick<'a, T>(
+    rules: impl IntoIterator<Item = (T, Option<&'a DisplayMatcher>)>,
+    screen: Option<&DisplayMatcher>,
+) -> Option<T> {
     let screen = screen?;
     let mut fallback: Option<T> = None;
     for (id, matcher) in rules {
@@ -78,7 +89,7 @@ pub fn pick<'a, T>(rules: impl IntoIterator<Item = (T, Option<&'a DisplayMatcher
 
 /// One JSON request in, one JSON answer out, for Android's `StreamLayers`.
 pub mod json {
-    use super::{pick, DisplayMatcher};
+    use super::{DisplayMatcher, pick};
     use serde::Deserialize;
 
     #[derive(Deserialize)]
@@ -100,10 +111,18 @@ pub mod json {
     pub fn call(request: &str) -> String {
         match serde_json::from_str::<Request>(request) {
             Ok(request) => {
-                let picked = pick(request.rules.iter().map(|r| (r.profile.as_str(), r.display.as_ref())), request.screen.as_ref());
+                let picked = pick(
+                    request
+                        .rules
+                        .iter()
+                        .map(|r| (r.profile.as_str(), r.display.as_ref())),
+                    request.screen.as_ref(),
+                );
                 serde_json::json!({ "profile": picked }).to_string()
             }
-            Err(e) => serde_json::json!({ "error": "invalid", "detail": e.to_string() }).to_string(),
+            Err(e) => {
+                serde_json::json!({ "error": "invalid", "detail": e.to_string() }).to_string()
+            }
         }
     }
 }
@@ -120,7 +139,10 @@ mod tests {
     fn a_screen_calls_up_the_profile_kept_for_it_and_nothing_else() {
         let (retina, dell) = (screen("Built-in Retina Display"), screen("DELL U2720Q"));
         let rules = [(1u64, None), (2, Some(&retina)), (3, Some(&dell))];
-        assert_eq!(pick(rules, Some(&screen("built-in retina display "))), Some(2));
+        assert_eq!(
+            pick(rules, Some(&screen("built-in retina display "))),
+            Some(2)
+        );
         assert_eq!(pick(rules, Some(&dell)), Some(3));
         assert_eq!(pick(rules, Some(&screen("LG HDR 4K"))), None);
         assert_eq!(pick(rules, None), None);
@@ -141,8 +163,14 @@ mod tests {
     fn answers_android_requests_in_json() {
         let request = r#"{"rules":[{"profile":"4","display":null},{"profile":"7","display":{"id":"external:HDMI Screen","name":"HDMI Screen"}}],"screen":{"id":"external:hdmi screen"}}"#;
         assert_eq!(json::call(request), r#"{"profile":"7"}"#);
-        assert_eq!(json::call(r#"{"rules":[],"screen":{"id":"builtin"}}"#), r#"{"profile":null}"#);
-        assert_eq!(json::call(r#"{"rules":[{"profile":"1","display":{"id":"builtin"}}]}"#), r#"{"profile":null}"#);
+        assert_eq!(
+            json::call(r#"{"rules":[],"screen":{"id":"builtin"}}"#),
+            r#"{"profile":null}"#
+        );
+        assert_eq!(
+            json::call(r#"{"rules":[{"profile":"1","display":{"id":"builtin"}}]}"#),
+            r#"{"profile":null}"#
+        );
         assert!(json::call("not json").contains("\"error\":\"invalid\""));
     }
 
@@ -159,11 +187,23 @@ mod tests {
         // Generic builtin never matches an external display.
         assert_eq!(pick([(1u64, Some(&generic))], Some(&hdmi)), None);
         // Panel-specific profile wins over generic builtin regardless of list order.
-        assert_eq!(pick([(1u64, Some(&generic)), (2, Some(&inner))], Some(&inner)), Some(2));
-        assert_eq!(pick([(1u64, Some(&generic)), (2, Some(&inner))], Some(&cover)), Some(1));
+        assert_eq!(
+            pick([(1u64, Some(&generic)), (2, Some(&inner))], Some(&inner)),
+            Some(2)
+        );
+        assert_eq!(
+            pick([(1u64, Some(&generic)), (2, Some(&inner))], Some(&cover)),
+            Some(1)
+        );
         // Distinct cover and inner profiles stay isolated from one another.
-        assert_eq!(pick([(1u64, Some(&cover)), (2, Some(&inner))], Some(&cover)), Some(1));
-        assert_eq!(pick([(1u64, Some(&cover)), (2, Some(&inner))], Some(&inner)), Some(2));
+        assert_eq!(
+            pick([(1u64, Some(&cover)), (2, Some(&inner))], Some(&cover)),
+            Some(1)
+        );
+        assert_eq!(
+            pick([(1u64, Some(&cover)), (2, Some(&inner))], Some(&inner)),
+            Some(2)
+        );
         assert_eq!(pick([(1u64, Some(&cover))], Some(&screen("builtin"))), None);
     }
 }

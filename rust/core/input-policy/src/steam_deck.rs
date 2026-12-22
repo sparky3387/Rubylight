@@ -103,7 +103,6 @@ impl State {
     /// Applies a Moonlight event for this controller. Returns whether the
     /// report changed; other kinds of event are ignored.
     pub fn apply(&mut self, event: &Input) -> bool {
-        let before = self.clone();
         match *event {
             Input::Controller {
                 buttons,
@@ -112,9 +111,13 @@ impl State {
                 sticks,
                 ..
             } => {
+                let triggers = [left_trigger, right_trigger];
+                let changed =
+                    self.buttons != buttons || self.triggers != triggers || self.sticks != sticks;
                 self.buttons = buttons;
-                self.triggers = [left_trigger, right_trigger];
+                self.triggers = triggers;
                 self.sticks = sticks;
+                changed
             }
             Input::Motion { kind, xyz, .. } => {
                 // SDL reads the Deck's sensors in its own axes as
@@ -128,9 +131,13 @@ impl State {
                 let raw = |v: f32| (v * scale).round().clamp(-32768., 32767.) as i16;
                 let axes = [raw(xyz[0]), raw(-xyz[2]), raw(xyz[1])];
                 if kind == 1 {
+                    let changed = self.accel != axes;
                     self.accel = axes;
+                    changed
                 } else {
+                    let changed = self.gyro != axes;
                     self.gyro = axes;
+                    changed
                 }
             }
             Input::ControllerTouch {
@@ -146,33 +153,42 @@ impl State {
                 // Each takes one finger: a second one is ignored until the
                 // first lifts.
                 if event == 7 {
-                    self.pads = Default::default();
-                } else if let Some(pad) = self.pads.get_mut(usize::from(touchpad)) {
-                    let mine = pad.pointer.is_none_or(|p| p == pointer);
-                    match event {
-                        1 | 3 if mine => {
-                            pad.pointer = Some(pointer);
-                            pad.x = pad_axis(x);
-                            pad.y = pad_axis(1. - y);
-                            pad.pressure = (pressure.clamp(0., 1.) * 32767.) as u16;
-                        }
-                        2 | 4 | 6 if pad.pointer == Some(pointer) => *pad = Pad::default(),
-                        _ => {}
-                    }
+                    let default = [Pad::default(); 2];
+                    let changed = self.pads != default;
+                    self.pads = default;
+                    return changed;
                 }
+                let Some(pad) = self.pads.get_mut(usize::from(touchpad)) else {
+                    return false;
+                };
+                let before = *pad;
+                let mine = pad.pointer.is_none_or(|p| p == pointer);
+                match event {
+                    1 | 3 if mine => {
+                        pad.pointer = Some(pointer);
+                        pad.x = pad_axis(x);
+                        pad.y = pad_axis(1. - y);
+                        pad.pressure = (pressure.clamp(0., 1.) * 32767.) as u16;
+                    }
+                    2 | 4 | 6 if pad.pointer == Some(pointer) => *pad = Pad::default(),
+                    _ => return false,
+                }
+                *pad != before
             }
-            _ => return false,
+            _ => false,
         }
-        *self != before
     }
     /// The input report with packet number `packet`.
     pub fn report(&self, packet: u32) -> [u8; 64] {
         let mut low = 0;
         let mut high = 0;
-        for (flag, l, h) in BUTTONS {
-            if self.buttons & flag != 0 {
-                low |= l;
-                high |= h;
+        let buttons = self.buttons;
+        if buttons != 0 {
+            for &(flag, l, h) in &BUTTONS {
+                if buttons & flag != 0 {
+                    low |= l;
+                    high |= h;
+                }
             }
         }
         if self.triggers[0] > TRIGGER_CLICK {
@@ -181,10 +197,12 @@ impl State {
         if self.triggers[1] > TRIGGER_CLICK {
             low |= R2;
         }
-        for (pad, touch) in self.pads.iter().zip(PAD_TOUCH) {
-            if pad.pointer.is_some() {
-                low |= touch;
-            }
+        let [left, right] = self.pads;
+        if left.pointer.is_some() {
+            low |= PAD_TOUCH[0];
+        }
+        if right.pointer.is_some() {
+            low |= PAD_TOUCH[1];
         }
         let mut r = [0u8; 64];
         // ValveInReportHeader_t: version 1, ID_CONTROLLER_DECK_STATE, length.
@@ -192,38 +210,27 @@ impl State {
         r[4..8].copy_from_slice(&packet.to_le_bytes());
         r[8..12].copy_from_slice(&low.to_le_bytes());
         r[12..16].copy_from_slice(&high.to_le_bytes());
-        let [left, right] = self.pads;
         // The quaternion (bytes 36..44) stays zero, as InputPlumber leaves
         // it; Steam reads the rates.
-        let words = [
-            (16, left.x),
-            (18, left.y),
-            (20, right.x),
-            (22, right.y),
-            (24, self.accel[0]),
-            (26, self.accel[1]),
-            (28, self.accel[2]),
-            (30, self.gyro[0]),
-            (32, self.gyro[1]),
-            (34, self.gyro[2]),
-            (48, self.sticks[0]),
-            (50, self.sticks[1]),
-            (52, self.sticks[2]),
-            (54, self.sticks[3]),
-        ];
-        for (at, value) in words {
-            r[at..at + 2].copy_from_slice(&value.to_le_bytes());
-        }
+        r[16..18].copy_from_slice(&left.x.to_le_bytes());
+        r[18..20].copy_from_slice(&left.y.to_le_bytes());
+        r[20..22].copy_from_slice(&right.x.to_le_bytes());
+        r[22..24].copy_from_slice(&right.y.to_le_bytes());
+        r[24..26].copy_from_slice(&self.accel[0].to_le_bytes());
+        r[26..28].copy_from_slice(&self.accel[1].to_le_bytes());
+        r[28..30].copy_from_slice(&self.accel[2].to_le_bytes());
+        r[30..32].copy_from_slice(&self.gyro[0].to_le_bytes());
+        r[32..34].copy_from_slice(&self.gyro[1].to_le_bytes());
+        r[34..36].copy_from_slice(&self.gyro[2].to_le_bytes());
         // Raw triggers run 0..=32767; SDL maps them to its trigger axis.
-        let unsigned = [
-            (44, trigger(self.triggers[0])),
-            (46, trigger(self.triggers[1])),
-            (56, left.pressure),
-            (58, right.pressure),
-        ];
-        for (at, value) in unsigned {
-            r[at..at + 2].copy_from_slice(&value.to_le_bytes());
-        }
+        r[44..46].copy_from_slice(&trigger(self.triggers[0]).to_le_bytes());
+        r[46..48].copy_from_slice(&trigger(self.triggers[1]).to_le_bytes());
+        r[48..50].copy_from_slice(&self.sticks[0].to_le_bytes());
+        r[50..52].copy_from_slice(&self.sticks[1].to_le_bytes());
+        r[52..54].copy_from_slice(&self.sticks[2].to_le_bytes());
+        r[54..56].copy_from_slice(&self.sticks[3].to_le_bytes());
+        r[56..58].copy_from_slice(&left.pressure.to_le_bytes());
+        r[58..60].copy_from_slice(&right.pressure.to_le_bytes());
         r
     }
 }
@@ -249,12 +256,12 @@ pub struct SteamDeck {
 }
 impl SteamDeck {
     /// `serial` is what Steam keeps the controller's settings under; at most
-    /// 20 characters are reported.
+    /// 20 ASCII characters are reported.
     pub fn new(serial: &str) -> Self {
         Self {
             state: State::default(),
             packet: 0,
-            serial: serial.chars().take(20).collect(),
+            serial: serial.chars().filter(char::is_ascii).take(20).collect(),
             command: 0,
             rumble: None,
         }
@@ -599,5 +606,16 @@ mod tests {
         let first = deck.interrupt(3).unwrap();
         let second = deck.interrupt(3).unwrap();
         assert_eq!((long(&first, 4), long(&second, 4)), (1, 2));
+    }
+
+    #[test]
+    fn non_ascii_serial_never_overflows_feature_report() {
+        let mut deck = SteamDeck::new(&format!("{}DECK-1234567890-EXTRA", "é".repeat(25)));
+        let mut ask = [0u8; 64];
+        ask[0] = 0xae;
+        deck.control(&setup(0x21, 9, 0x300, 2, 64), &ask);
+        let reply = deck.control(&setup(0xa1, 1, 0x300, 2, 64), &[]).unwrap();
+        assert_eq!(reply.len(), 64);
+        assert_eq!(&reply[..23], b"\xae\x14\x01DECK-1234567890-EXTR");
     }
 }

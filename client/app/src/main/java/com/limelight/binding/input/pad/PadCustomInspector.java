@@ -44,6 +44,11 @@ final class PadCustomInspector {
     private final float density;
     private boolean binding;
 
+    private TextView gyroMode, gyroValue;
+    private LinearLayout gyroOptions;
+    private SeekBar gyroSensitivity;
+    private SwitchCompat gyroAcceleration;
+
     // Zone inspector widgets
     private final TextView[] kindChips = new TextView[4];
     private final TextView[] presetChips = new TextView[4];
@@ -122,6 +127,7 @@ final class PadCustomInspector {
                 if (z == null || z.kind == k) return;
                 editor.recordCheckpoint();
                 z.kind = k;
+                if (k.isMove()) z.gyro = null;
                 if (k == PadTouchZone.Kind.MOVE_WASD && z.tapAction != PadTouchZone.TapAction.NONE) {
                     z.tapAction = PadTouchZone.TapAction.NONE;
                 }
@@ -239,6 +245,28 @@ final class PadCustomInspector {
         tapBlock.addView(tRow);
         tapRow = tapBlock;
         lookCol.addView(tapBlock, marginLp(0, 0, 0, gap));
+        gyroMode = makeChip("");
+        gyroMode.setMaxLines(3);
+        gyroMode.setOnClickListener(v -> PadGyroPicker.show(context, editor));
+        lookCol.addView(gyroMode);
+        gyroOptions = new LinearLayout(context);
+        gyroOptions.setOrientation(LinearLayout.VERTICAL);
+        gyroValue = new TextView(context);
+        gyroSensitivity = makeSeekRow(gyroOptions, context.getString(R.string.touch_gyro_sensitivity),
+                gyroValue, PadTouchZone.MAX_SENSITIVITY - PadTouchZone.MIN_SENSITIVITY, progress -> {
+                    PadTouchZone z = editor.selectedZone();
+                    if (z == null || z.gyro == null) return;
+                    z.gyro = z.gyro.tune(progress + PadTouchZone.MIN_SENSITIVITY, z.gyro.accelerate);
+                });
+        gyroAcceleration = makeSwitch(context.getString(R.string.touch_gyro_accel), checked -> {
+            PadTouchZone z = editor.selectedZone();
+            if (binding || z == null || z.gyro == null) return;
+            editor.recordCheckpoint();
+            z.gyro = z.gyro.tune(z.gyro.sensitivity, checked);
+            editor.notifyEdited();
+        });
+        gyroOptions.addView(gyroAcceleration);
+        lookCol.addView(gyroOptions);
         lookGroup = lookCol;
         zoneSection.addView(lookCol);
 
@@ -420,6 +448,13 @@ final class PadCustomInspector {
             deadzoneBar.setProgress(dz);
             deadzoneValue.setText(dz + "%");
         } else {
+            gyroMode.setText(PadGyroPicker.label(context, zone.gyro));
+            gyroOptions.setVisibility(zone.gyro == null ? View.GONE : View.VISIBLE);
+            if (zone.gyro != null) {
+                gyroSensitivity.setProgress(zone.gyro.sensitivity - PadTouchZone.MIN_SENSITIVITY);
+                gyroValue.setText(java.text.NumberFormat.getPercentInstance().format(zone.gyro.sensitivity / 100d));
+                gyroAcceleration.setChecked(zone.gyro.accelerate);
+            }
             int sensProg = Math.max(0, Math.min(
                     PadTouchZone.MAX_SENSITIVITY - PadTouchZone.MIN_SENSITIVITY,
                     zone.sensitivityPercent - PadTouchZone.MIN_SENSITIVITY));
@@ -534,72 +569,85 @@ final class PadCustomInspector {
         return tile;
     }
 
-    static void drawTouchZones(Context context, Canvas canvas, PadLayout draft, float w, float h,
-                               float density, String selectedZoneId) {
-        if (draft == null || w <= 0f || h <= 0f) return;
-        boolean hc = AppTheme.isHighContrast(context);
-        int accent = ContextCompat.getColor(context, hc ? R.color.nj_hc_color_moon : R.color.nj_pad_studio_selected_rim);
-        Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-        Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
-        stroke.setStyle(Paint.Style.STROKE);
-        stroke.setPathEffect(new DashPathEffect(new float[] {6f * density, 4f * density}, 0f));
-        Paint badgeBg = new Paint(Paint.ANTI_ALIAS_FLAG);
-        Paint badgeRim = new Paint(Paint.ANTI_ALIAS_FLAG);
-        badgeRim.setStyle(Paint.Style.STROKE);
-        TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG);
-        text.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12f,
-                context.getResources().getDisplayMetrics()));
-        text.setTypeface(Typeface.DEFAULT_BOLD);
-        float[] box = new float[4];
-        RectF rect = new RectF();
-        RectF badgeRect = new RectF();
-        float radius = 12f * density;
-        for (PadTouchZone z : draft.touchZones()) {
-            z.pixelBounds(w, h, box);
-            rect.set(box[0], box[1], box[0] + box[2], box[1] + box[3]);
-            boolean selected = z.id.equals(selectedZoneId);
-            boolean move = z.kind.isMove();
-            if (hc) {
-                fill.setColor(Color.argb(selected ? 76 : 44, 0, 0, 0));
-            } else {
-                // Distinct cool-cyan tint for Move zones and warm-ruby tint for Look zones.
-                fill.setColor(move
-                        ? Color.argb(selected ? 52 : 28, 56, 189, 248)
-                        : ColorUtils.setAlphaComponent(accent, selected ? 52 : 28));
-            }
-            canvas.drawRoundRect(rect, radius, radius, fill);
-            stroke.setStrokeWidth((selected ? 2.25f : hc ? 1.75f : 1.25f) * density);
-            stroke.setColor(selected ? accent : hc ? Color.WHITE : Color.argb(150, 255, 255, 255));
-            canvas.drawRoundRect(rect, radius, radius, stroke);
+    static final class TouchZoneDrawer {
+        private final boolean hc;
+        private final int accent;
+        private final float density;
+        private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint stroke = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint badgeBg = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint badgeRim = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final TextPaint text = new TextPaint(Paint.ANTI_ALIAS_FLAG);
+        private final float[] box = new float[4];
+        private final RectF rect = new RectF();
+        private final RectF badgeRect = new RectF();
 
-            // High-contrast scrim pill behind the zone badge so text stays >= 4.5:1 over bright game frames.
-            String rawBadge = kindName(context, z.kind) + (z.opacity == 0 ? " (0%)" : "");
+        TouchZoneDrawer(Context context, float density) {
+            this.density = density;
+            this.hc = AppTheme.isHighContrast(context);
+            this.accent = ContextCompat.getColor(context, hc ? R.color.nj_hc_color_moon : R.color.nj_pad_studio_selected_rim);
+            stroke.setStyle(Paint.Style.STROKE);
+            stroke.setPathEffect(new DashPathEffect(new float[] {6f * density, 4f * density}, 0f));
+            badgeRim.setStyle(Paint.Style.STROKE);
+            text.setTextSize(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 12f,
+                    context.getResources().getDisplayMetrics()));
+            text.setTypeface(Typeface.DEFAULT_BOLD);
+        }
+
+        void draw(Context context, Canvas canvas, PadLayout draft, float w, float h, String selectedZoneId) {
+            if (draft == null || w <= 0f || h <= 0f || draft.touchZones().isEmpty()) return;
+            float radius = 12f * density;
             float badgePadH = 8f * density;
             float badgePadV = 4f * density;
-            float maxTextW = Math.max(0f, rect.width() - 16f * density - badgePadH * 2f);
-            if (maxTextW >= 16f * density) {
-                String badge = TextUtils.ellipsize(rawBadge, text, maxTextW, TextUtils.TruncateAt.END).toString();
-                float textW = text.measureText(badge);
-                Paint.FontMetrics fm = text.getFontMetrics();
-                float textH = fm.descent - fm.ascent;
-                float bx = rect.left + 8f * density;
-                float by = rect.top + 8f * density;
-                badgeRect.set(bx, by, bx + textW + badgePadH * 2f, by + textH + badgePadV * 2f);
-                badgeBg.setColor(hc ? 0xFF000000 : 0xD9111318);
-                canvas.drawRoundRect(badgeRect, 8f * density, 8f * density, badgeBg);
-                badgeRim.setStrokeWidth((hc ? 1.5f : 1f) * density);
-                badgeRim.setColor(selected ? accent : hc ? Color.WHITE : Color.argb(90, 255, 255, 255));
-                canvas.drawRoundRect(badgeRect, 8f * density, 8f * density, badgeRim);
-                text.setColor(selected && hc ? accent : Color.WHITE);
-                canvas.drawText(badge, bx + badgePadH, by + badgePadV - fm.ascent, text);
+            for (PadTouchZone z : draft.touchZones()) {
+                z.pixelBounds(w, h, box);
+                rect.set(box[0], box[1], box[0] + box[2], box[1] + box[3]);
+                boolean selected = z.id.equals(selectedZoneId);
+                boolean move = z.kind.isMove();
+                if (hc) {
+                    fill.setColor(Color.argb(selected ? 76 : 44, 0, 0, 0));
+                } else {
+                    // Distinct cool-cyan tint for Move zones and warm-ruby tint for Look zones.
+                    fill.setColor(move
+                            ? Color.argb(selected ? 52 : 28, 56, 189, 248)
+                            : ColorUtils.setAlphaComponent(accent, selected ? 52 : 28));
+                }
+                canvas.drawRoundRect(rect, radius, radius, fill);
+                stroke.setStrokeWidth((selected ? 2.25f : hc ? 1.75f : 1.25f) * density);
+                stroke.setColor(selected ? accent : hc ? Color.WHITE : Color.argb(150, 255, 255, 255));
+                canvas.drawRoundRect(rect, radius, radius, stroke);
+
+                // High-contrast scrim pill behind the zone badge so text stays >= 4.5:1 over bright game frames.
+                String rawBadge = kindName(context, z.kind) + (z.opacity == 0 ? " (0%)" : "");
+                float maxTextW = Math.max(0f, rect.width() - 16f * density - badgePadH * 2f);
+                if (maxTextW >= 16f * density) {
+                    String badge = TextUtils.ellipsize(rawBadge, text, maxTextW, TextUtils.TruncateAt.END).toString();
+                    float textW = text.measureText(badge);
+                    Paint.FontMetrics fm = text.getFontMetrics();
+                    float textH = fm.descent - fm.ascent;
+                    float bx = rect.left + 8f * density;
+                    float by = rect.top + 8f * density;
+                    badgeRect.set(bx, by, bx + textW + badgePadH * 2f, by + textH + badgePadV * 2f);
+                    badgeBg.setColor(hc ? 0xFF000000 : 0xD9111318);
+                    canvas.drawRoundRect(badgeRect, 8f * density, 8f * density, badgeBg);
+                    badgeRim.setStrokeWidth((hc ? 1.5f : 1f) * density);
+                    badgeRim.setColor(selected ? accent : hc ? Color.WHITE : Color.argb(90, 255, 255, 255));
+                    canvas.drawRoundRect(badgeRect, 8f * density, 8f * density, badgeRim);
+                    text.setColor(selected && hc ? accent : Color.WHITE);
+                    canvas.drawText(badge, bx + badgePadH, by + badgePadV - fm.ascent, text);
+                }
             }
         }
     }
 
     static void drawCustomButtons(PadSkin70 skin, Canvas canvas, PadLayout draft,
                                   float w, float h, float density, float baseOpacity) {
-        if (draft == null || skin == null || w <= 0f || h <= 0f) return;
-        float[] box = new float[4];
+        drawCustomButtons(skin, canvas, draft, w, h, density, baseOpacity, new float[4]);
+    }
+
+    static void drawCustomButtons(PadSkin70 skin, Canvas canvas, PadLayout draft,
+                                  float w, float h, float density, float baseOpacity, float[] box) {
+        if (draft == null || skin == null || w <= 0f || h <= 0f || draft.customButtons().isEmpty()) return;
         try {
             for (PadCustomButton button : draft.customButtons()) {
                 button.bounds(w, h, density, box);

@@ -19,9 +19,10 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   property names their families), `SDL_PROP_GPU_DEVICE_CREATE_VULKAN_COMPUTE_QUEUE_BOOLEAN`,
   which gives it one compute queue for PyroWave's decodes (Granite's pick: a family with compute
   but not graphics first, else a second queue of a compute family; device properties name it,
-  its family and index), and `SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_NUMBER`, which
+  its family and index), `SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_NUMBER`, which
   wraps an image the app owns in an `SDL_GPUTexture` (never cycled, moved, transitioned or freed
-  by SDL). The comments it adds to `SDL_gpu.h` are the contract.
+  by SDL), and `SDL_PROP_GPU_TEXTURE_CREATE_VULKAN_IMAGE_ASPECT_NUMBER`, which selects a
+  plane aspect (`COLOR` or `PLANE_0..2`) when wrapping a multi-planar `VkImage`. The comments it adds to `SDL_gpu.h` are the contract.
 - `patches/pq-present.patch` (GPU renderer only) lets the app hand the renderer a SPIR-V
   vertex and fragment shader (`SDL.renderer.create.gpu.pq_vertex_spirv`/`_size` and
   `pq_fragment_spirv`/`_size`) with `SRGB_LINEAR` output: the renderer then draws into an
@@ -41,6 +42,19 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   `VkHdrMetadataEXT` the app keeps in the window property `SDL.window.gpu.hdr_metadata_pointer`,
   each time `SDL.window.gpu.hdr_metadata_serial` changes and on each new swapchain. SDL 3.4.20
   never sets HDR metadata.
+- `patches/metal-highlight-shoulder.patch` (Metal renderer, iOS only: `desktop-media/ios-deps.sh`
+  applies it) tone maps HDR pictures without dimming white: up to 60 % of the headroom, and at
+  least up to white, a picture keeps its brightness, and what is brighter bends so that its peak
+  meets the headroom. SDL's own curve takes white to 72 % where the headroom is 2. The renderer
+  compiles the patched shaders from text only for a window with the property
+  `SDL.window.metal.highlight_shoulder` (Nightjar sets it on iPhone Duo) and tells in
+  `SDL.window.metal.highlight_shoulder_used` whether it did; elsewhere it keeps SDL's metallib.
+- `patches/metal-sharp-downscale.patch` (the same patched shaders, so iPhone Duo only) draws a
+  video picture that is made smaller, as on the folded phone's outer screen, through a Catmull-Rom
+  filter of 6x6 texels for its brightness, held between the four nearest texels. SDL's linear
+  filter skips texels there and small text loses strokes. A picture made up to a tenth larger, as
+  2560x1600 on the open phone, goes through the same filter, where the linear one blurs small text.
+  At its own size or larger still nothing changes.
 - `patches/window-target.patch` (GPU renderer only) draws a frame straight into its swapchain
   image instead of the backbuffer, which SDL 3.4.20 blits to the swapchain at present. The image
   is acquired on the frame's first draw into the window's target (a clear before it is folded into
@@ -62,9 +76,16 @@ either (libsdl-org/SDL issue 10876; pull request 14157 adds no Vulkan path).
   `SDL.renderer.gpu.video_only_frame` holds the value SDL settled for the latest frame. The output
   colorspace, HDR headroom and SDR white point properties do not change. The comment above
   `GPU_FrameEligible` is the contract.
-- `patches/display-hdr-state.patch` keeps `SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN` true to the
-  display's HDR state. SDL 3.4.20 sets it once, when the display is added, and a Wayland
-  compositor's answer about an output can come later. Drop it once upstream SDL updates it.
+- `patches/event-wakeup-race.patch` (all backends with `WaitEventTimeout`: Linux via `build.rs`
+  and macOS via `desktop-media/macos-deps.sh`) re-checks `SDL_PeepEvents` immediately after
+  publishing `_this->wakeup_window` in `SDL_WaitEventTimeout_Device`, so a cross-thread
+  `SDL_PushEvent` racing before the atomic store cannot strand the render thread in
+  `WaitEventTimeout` until its idle timeout expires.
+- `patches/display-hdr-state.patch` (Linux via `build.rs` and macOS via `desktop-media/macos-deps.sh`)
+  keeps `SDL_PROP_DISPLAY_HDR_ENABLED_BOOLEAN` true to the display's HDR state when
+  `SDL_SetDisplayHDRProperties` updates it (late Wayland output answers and macOS
+  `Cocoa_UpdateDisplays` HDR toggles). SDL 3.4.20 sets it once, when the display is added. Drop it
+  once upstream SDL updates it.
 - `patches/renderer-sdr-white.patch` lets the app set the SDR white a renderer with `SRGB_LINEAR`
   output draws with, in the float window property `SDL.window.renderer.sdr_white_level` (above
   zero; read where the renderer reads the window's own level, at creation and on each HDR report).

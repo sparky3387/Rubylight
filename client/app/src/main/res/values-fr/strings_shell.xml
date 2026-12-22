@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">Portable</string>
     <string name="title_control_center_scale">Taille du Centre de contrôle</string>
     <string name="summary_control_center_scale">Ajuste la taille du Centre de contrôle en jeu sans redimensionner la vidéo. Automatique suit l’échelle de l’interface.</string>
+    <string name="host_menu_hibernate">Mettre le PC en veille prolongée</string>
+    <string name="host_hibernate_title">Mettre %1$s en veille prolongée ?</string>
+    <string name="host_hibernate_message">Le PC enregistre sa session sur le disque puis s’éteint.</string>
+    <string name="host_hibernate_action">Veille prolongée</string>
+    <string name="host_hibernate_accepted">%1$s passe en veille prolongée</string>
+    <string name="host_hibernate_refused_title">Impossible de mettre %1$s en veille prolongée</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s peut encore passer en veille prolongée</string>
+    <string name="title_home_artwork">Illustration d’accueil</string>
+    <string name="summary_home_artwork">Affiche l’illustration du jeu mis en avant derrière Accueil. Désactivez-la pour un fond uni ; les jaquettes et pages de jeu restent inchangées.</string>
+    <string name="host_menu_manage">Gérer le PC</string>
 </resources>

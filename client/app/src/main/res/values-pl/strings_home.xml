@@ -5,7 +5,10 @@
     <string name="pc_status_waking">Wybudzanie…</string>
     <string name="discovery_connect_help">Jak się połączyć</string>
     <string name="pc_list_searching">Szukanie innych komputerów w tej sieci</string>
-    <string name="pc_menu_settings">Ustawienia komputera…</string>
+    <string name="pc_menu_settings">Dostosuj dla tego komputera</string>
     <string name="pc_menu_resume_game">Wznów: %1$s</string>
     <string name="pc_menu_quit_game">Zamknij: %1$s</string>
+    <string name="discovery_still_looking">Nadal szukam komputerów. Sprawdź, czy komputer jest włączony, w tej samej sieci i czy jego aplikacja do strumieniowania działa.</string>
+    <string name="pc_settings_wake_needs_mac">Połącz się z włączonym komputerem i sprawdź na nim ustawienia Wake-on-LAN.</string>
+    <string name="host_wake_needs_mac">Połącz się z włączonym komputerem, aby Nightjar mógł zapisać jego adres do wybudzania.</string>
 </resources>

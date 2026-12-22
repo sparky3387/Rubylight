@@ -1,10 +1,653 @@
-# Rubylight 7.8.4 for Windows
+# Rubylight 8.0.1 for Windows
 
 [Documentation](../docs/README.md) · [Install and migrate](../docs/getting-started.md) · [Configuration](../docs/configuration.md) · [Features](../docs/features.md)
 
-**Release history:** [7.8.4](#new-in-784) · [7.8.3](#new-in-783) · [7.8.2](#new-in-782) · [7.8.1](#new-in-781) · [7.8.0](#new-in-780) · [7.7.1](#new-in-771) · [7.7.0](#new-in-770) · [7.6.0](#new-in-760) · [7.5.1](#new-in-751) · [7.5.0](#new-in-750) · [7.4.2](#new-in-742) · [7.4.1](#new-in-741) · [7.4.0](#new-in-740) · [7.3.2](#new-in-732) · [7.3.1](#new-in-731) · [7.3.0](#new-in-730) · [7.2.0](#new-in-720) · [7.1.2](#new-in-712) · [7.1.1](#new-in-711) · [7.1.0](#new-in-710) · [7.0.4](#new-in-704) · [7.0.3](#new-in-703) · [7.0.2](#new-in-702) · [7.0.1](#new-in-701) · [7.0.0](#new-in-700) · [6.5.3](#new-in-653) · [6.5.2](#new-in-652) · [6.5.1](#new-in-651) · [6.5.0](#new-in-650) · [6.4.5](#new-in-645) · [6.4.4](#new-in-644) · [6.4.3](#new-in-643) · [6.4.1](#new-in-641) · [6.4.0](#new-in-640) · [6.3.3](#new-in-633) · [6.3.2](#new-in-632) · [6.3.1](#new-in-631) · [6.3.0](#new-in-630) · [6.2.0](#new-in-620) · [6.1.0](#new-in-610) · [6.0.1](#new-in-601) · [6.0.0](#new-in-600) · [4.8.0](#new-in-480) · [4.7.1](#new-in-471) · [4.7.0](#new-in-470) · [4.6.0](#new-in-460) · [4.5.0](#new-in-450) · [4.4.0](#new-in-440) · [4.3.3](#new-in-433) · [4.3.2](#new-in-432) · [4.3.1](#new-in-431) · [4.3.0](#new-in-430) · [4.2.0](#new-in-420) · [4.1.0](#new-in-410) · [4.0.2](#new-in-402) · [4.0.1](#new-in-401) · [4.0.0](#new-in-400) · [3.11.10](#new-in-31110) · [3.11.9](#new-in-3119) · [3.11.8](#new-in-3118) · [3.11.7](#new-in-3117) · [3.11.6](#new-in-3116) · [3.11.5](#new-in-3115) · [3.11.4](#new-in-3114) · [3.11.3](#new-in-3113) · [3.11.2](#new-in-3112) · [3.11.1](#new-in-3111) · [3.11.0](#new-in-3110) · [3.10.0](#new-in-3100) · [3.9.0](#new-in-390) · [3.8.0](#new-in-380) · [3.7.0](#new-in-370) · [3.6.2](#new-in-362) · [3.6.1](#new-in-361) · [3.6.0](#new-in-360) · [3.5.0](#new-in-350) · [3.4.0](#new-in-340) · [3.3.0](#new-in-330) · [3.2.2](#new-in-322) · [3.2.1](#new-in-321) · [3.2.0](#new-in-320) · [3.1.1](#new-in-311) · [3.1.0](#new-in-310) · [3.0.1](#new-in-301) · [3.0.0](#new-in-300) · [3.0.0-rc.5](#new-in-300-rc5) · [3.0.0-rc.4](#new-in-300-rc4) · [3.0.0-rc.3](#new-in-300-rc3) · [3.0.0-rc.2](#new-in-300-rc2) · [3.0.0-rc.1](#new-in-300-rc1) · [3.0.0-beta.1](#new-in-300-beta1) · [3.0.0-alpha.3](#new-in-300-alpha3) · [3.0.0-alpha.2](#new-in-300-alpha2) · [3.0.0-alpha.1](#new-in-300-alpha1) · [2.6.0](#new-in-260) · [2.5.13](#new-in-2513) · [2.5.12](#new-in-2512) · [2.5.11](#new-in-2511) · [2.5.10](#new-in-2510) · [2.5.9](#new-in-259) · [2.5.8](#new-in-258) · [2.5.7](#new-in-257) · [2.5.6](#new-in-256) · [2.5.5](#new-in-255) · [2.5.4](#new-in-254) · [2.5.3](#new-in-253) · [2.5.2](#new-in-252) · [2.5.1](#new-in-251) · [2.5.0](#new-in-250) · [2.4.8](#new-in-248) · [2.4.7](#new-in-247) · [2.4.6](#new-in-246) · [2.4.5](#new-in-245) · [2.4.4](#new-in-244) · [2.4.3](#new-in-243) · [2.4.2](#new-in-242) · [2.4.1](#new-in-241) · [2.4.0](#new-in-240) · [2.3.1](#new-in-231) · [2.3.0](#new-in-230) · [2.2.2 – 2.2.21](#new-in-2221) · [2.2.1](#new-in-221) · [2.2.0](#new-in-220) · [2.1.0](#new-in-210) · [2.0.x](#new-in-201) · [release candidates](#new-in-rc30)
+**Release history:** [8.0.1](#new-in-801) · [8.0.0](#new-in-800) · [7.9.6](#new-in-796) · [7.9.5](#new-in-795) · [7.9.4](#new-in-794) · [7.9.3](#new-in-793) · [7.9.2](#new-in-792) · [7.9.1](#new-in-791) · [7.9.0](#new-in-790) · [7.8.10](#new-in-7810) · [7.8.9](#new-in-789) · [7.8.8](#new-in-788) · [7.8.7](#new-in-787) · [7.8.6](#new-in-786) · [7.8.5](#new-in-785) · [7.8.4](#new-in-784) · [7.8.3](#new-in-783) · [7.8.2](#new-in-782) · [7.8.1](#new-in-781) · [7.8.0](#new-in-780) · [7.7.1](#new-in-771) · [7.7.0](#new-in-770) · [7.6.0](#new-in-760) · [7.5.1](#new-in-751) · [7.5.0](#new-in-750) · [7.4.2](#new-in-742) · [7.4.1](#new-in-741) · [7.4.0](#new-in-740) · [7.3.2](#new-in-732) · [7.3.1](#new-in-731) · [7.3.0](#new-in-730) · [7.2.0](#new-in-720) · [7.1.2](#new-in-712) · [7.1.1](#new-in-711) · [7.1.0](#new-in-710) · [7.0.4](#new-in-704) · [7.0.3](#new-in-703) · [7.0.2](#new-in-702) · [7.0.1](#new-in-701) · [7.0.0](#new-in-700) · [6.5.3](#new-in-653) · [6.5.2](#new-in-652) · [6.5.1](#new-in-651) · [6.5.0](#new-in-650) · [6.4.5](#new-in-645) · [6.4.4](#new-in-644) · [6.4.3](#new-in-643) · [6.4.1](#new-in-641) · [6.4.0](#new-in-640) · [6.3.3](#new-in-633) · [6.3.2](#new-in-632) · [6.3.1](#new-in-631) · [6.3.0](#new-in-630) · [6.2.0](#new-in-620) · [6.1.0](#new-in-610) · [6.0.1](#new-in-601) · [6.0.0](#new-in-600) · [4.8.0](#new-in-480) · [4.7.1](#new-in-471) · [4.7.0](#new-in-470) · [4.6.0](#new-in-460) · [4.5.0](#new-in-450) · [4.4.0](#new-in-440) · [4.3.3](#new-in-433) · [4.3.2](#new-in-432) · [4.3.1](#new-in-431) · [4.3.0](#new-in-430) · [4.2.0](#new-in-420) · [4.1.0](#new-in-410) · [4.0.2](#new-in-402) · [4.0.1](#new-in-401) · [4.0.0](#new-in-400) · [3.11.10](#new-in-31110) · [3.11.9](#new-in-3119) · [3.11.8](#new-in-3118) · [3.11.7](#new-in-3117) · [3.11.6](#new-in-3116) · [3.11.5](#new-in-3115) · [3.11.4](#new-in-3114) · [3.11.3](#new-in-3113) · [3.11.2](#new-in-3112) · [3.11.1](#new-in-3111) · [3.11.0](#new-in-3110) · [3.10.0](#new-in-3100) · [3.9.0](#new-in-390) · [3.8.0](#new-in-380) · [3.7.0](#new-in-370) · [3.6.2](#new-in-362) · [3.6.1](#new-in-361) · [3.6.0](#new-in-360) · [3.5.0](#new-in-350) · [3.4.0](#new-in-340) · [3.3.0](#new-in-330) · [3.2.2](#new-in-322) · [3.2.1](#new-in-321) · [3.2.0](#new-in-320) · [3.1.1](#new-in-311) · [3.1.0](#new-in-310) · [3.0.1](#new-in-301) · [3.0.0](#new-in-300) · [3.0.0-rc.5](#new-in-300-rc5) · [3.0.0-rc.4](#new-in-300-rc4) · [3.0.0-rc.3](#new-in-300-rc3) · [3.0.0-rc.2](#new-in-300-rc2) · [3.0.0-rc.1](#new-in-300-rc1) · [3.0.0-beta.1](#new-in-300-beta1) · [3.0.0-alpha.3](#new-in-300-alpha3) · [3.0.0-alpha.2](#new-in-300-alpha2) · [3.0.0-alpha.1](#new-in-300-alpha1) · [2.6.0](#new-in-260) · [2.5.13](#new-in-2513) · [2.5.12](#new-in-2512) · [2.5.11](#new-in-2511) · [2.5.10](#new-in-2510) · [2.5.9](#new-in-259) · [2.5.8](#new-in-258) · [2.5.7](#new-in-257) · [2.5.6](#new-in-256) · [2.5.5](#new-in-255) · [2.5.4](#new-in-254) · [2.5.3](#new-in-253) · [2.5.2](#new-in-252) · [2.5.1](#new-in-251) · [2.5.0](#new-in-250) · [2.4.8](#new-in-248) · [2.4.7](#new-in-247) · [2.4.6](#new-in-246) · [2.4.5](#new-in-245) · [2.4.4](#new-in-244) · [2.4.3](#new-in-243) · [2.4.2](#new-in-242) · [2.4.1](#new-in-241) · [2.4.0](#new-in-240) · [2.3.1](#new-in-231) · [2.3.0](#new-in-230) · [2.2.2 – 2.2.21](#new-in-2221) · [2.2.1](#new-in-221) · [2.2.0](#new-in-220) · [2.1.0](#new-in-210) · [2.0.x](#new-in-201) · [release candidates](#new-in-rc30)
 
-Rubylight, called Butterpollo until rc.29, is written in Rust: host, native helpers, service and setup, with a Svelte web console. The 7.8.4 installer is named `rubylight-setup-7.8.4.exe` and upgrades an existing Vibepollo or Butterpollo installation in place, keeping settings, paired devices, the app library and covers. Codec SDKs and Windows drivers remain external components; the setup installs the drivers.
+Rubylight, called Butterpollo until rc.29, is written in Rust: host, native helpers, service and setup, with a Svelte web console. The 8.0.1 installer is named `rubylight-setup-8.0.1.exe` and upgrades an existing Vibepollo or Butterpollo installation in place, keeping settings, paired devices, the app library and covers. Codec SDKs and Windows drivers remain external components; the setup installs the drivers.
+
+## New in 8.0.1
+
+**Rubylight 8.0.1 is a powerhouse follow-up to 8.0.0 — bringing back full AMD AMF and NVIDIA NVENC tuning controls, unlocking native individual Joy-Con (L/R) and custom Guide button chords, expanding Workstation Mode to Windows Education and IoT Enterprise with smarter preflight checks, reviving legacy Intel Quick Sync GPUs, and shipping alongside a packed Nightjar 8.0.1 upgrade across Android TV, macOS, Desktop, and webOS CI!**
+
+#### What's new
+
+- **Full AMD AMF & NVIDIA NVENC encoder controls are back:** Fine-tune rate control, frame limits, adaptive quantization, and split encoding under **All settings → Picture** — or stick with the tuned defaults — plus disable AMD long-term reference frames per device. Existing values still in your config apply automatically again (re-enter any settings removed by an earlier version).
+- **Custom Guide button or multi-button chords (#326):** Map any single button or `+`-joined combo (like `lb+rb+y` or `r4`) via the new **Guide button trigger** (`guide_button_chord`, per-device and per-app overridable) alongside **Hold Back for Guide**, cleanly suppressing chord buttons until release across VHF, ViGEmBus, and USB/IP controllers.
+- **Native individual Nintendo Joy-Con (L/R) virtual gamepads (#325):** Connecting a single Joy-Con now exposes a dedicated Joy-Con (L) or Joy-Con (R) virtual controller with proper shoulder/SL/SR mapping and upright Right Joy-Con IMU axes, while paired Joy-Cons stay Switch Pro.
+- **Hourly update checks by default (#309):** Rubylight now checks for new releases every hour so fixes reach you the same day they ship, with a new **Hourly** option in **Update check frequency** (keeping any custom schedule or **Off** setting intact). Thanks to **Jason Tsorlinis** (@jtsorlinis, #309).
+- **Workstation Mode on Windows Education, Pro Education & IoT Enterprise (#327):** Setup and startup now accept Windows Education, Pro Education (including N editions), and IoT Enterprise / LTSC instead of rejecting them before live child-session and isolation checks run.
+- **Companion Nightjar 8.0.1 upgrade:** Ships alongside MediaTek Android TV decoder defaults, direct full-range SDR deferral, and a unified **Lowest-latency release method** selector (**Standard**, **Follow PC frame timing**, **Fast V-Sync**, **Immediate**), a fix restoring true 5.1/7.1 surround sound on Desktop and SteamOS (#299), 256 custom touch buttons with preset History & Undo ([nightjar#400](https://github.com/RamazanKara/nightjar/issues/400), [nightjar#401](https://github.com/RamazanKara/nightjar/issues/401), [nightjar#402](https://github.com/RamazanKara/nightjar/issues/402)), macOS Game Mode & SDL3 wakeup fixes ([nightjar#420](https://github.com/RamazanKara/nightjar/issues/420)), Desktop overlay/tab polish ([nightjar#418](https://github.com/RamazanKara/nightjar/issues/418), [nightjar#422](https://github.com/RamazanKara/nightjar/issues/422), [nightjar#429](https://github.com/RamazanKara/nightjar/issues/429)), and a webOS 4.4 legacy playback CI testing build (available as an optional CI artifact ahead of full release distribution). Thanks to **harleybong** (@harleybong, https://github.com/RamazanKara/nightjar/pull/394). Thanks to **harleybong** (@harleybong, https://github.com/RamazanKara/nightjar/pull/426). Thanks to **Karan Misra** (@kidoman, #304).
+
+#### Fixes
+
+##### Workstation Mode
+- **Starts and resumes cleanly from idle and detached hosts ([nightjar#428](https://github.com/RamazanKara/nightjar/issues/428)):** Verified idle, ended, or detached Workstation hosts now report ready immediately so **Start** and **Resume** work reliably without disrupting live sessions or masking real isolation blocks.
+- **Up-front clipboard preflight & refusal diagnostics:** Workstations Setup now detects Windows Clipboard History and Cloud Sync read-only before startup, surfaces the one-click repair action right away, explains the exact refusal cause (clipboard history/sync, child audio, or child desktop) instead of blaming Independent desktop, and lets you retry verification directly from the footer.
+
+##### Video & Console
+- **Intel Quick Sync works on older Intel Media SDK 1.x GPUs (#257):** Older integrated GPUs such as Intel UHD Graphics 620 now initialize hardware encoding instead of failing when legacy drivers do not support API 1.35 or optional coding-option buffers.
+- **Web Console Quick Switcher focus & host-guided mobile keyboard panning (#308):** Chromium's UI Automation focus now lands cleanly on the Quick Switcher search box rather than the first result, and the host now shares focused text-field coordinates so mobile clients keep auto-focused inputs above the keyboard.
+
+##### Sessions & MCP
+- **Per-stream input activity tracking for automation & idle tools (#311):** `GET /api/rtsp/sessions` now reports per-kind `last_input_ms_ago` (`keyboard`, `mouse`, `touch`, `controller`) while ignoring telemetry, battery updates, and idle motion sensors.
+- **MCP Computer Use packaging & spectator polish:** `rubylight-mcp` is bundled cleanly with reconciled spectator display snapping and reliable service pipe discovery.
+
+<details>
+<summary>Under the hood</summary>
+
+- **Virtual Gamepad driver profiles:** Dedicated Joy-Con (L) (`057E:2006`) and Joy-Con (R) (`057E:2007`) identities with L/ZL/R/ZR and SL/SR remapping plus Right Joy-Con IMU axis correction (#325).
+- **Legacy Intel Quick Sync fallback:** `libmfxhw64.dll` requests minimum API 1.13, gates 10-bit P010 encoding on Media SDK 1.19+ or VPL 2.x, and retries encoder query without optional `mfxExtCodingOption2` / `mfxExtCodingOption` buffers (#257).
+- **Text input protocol (`TextInputVersion` 3):** `0x553B` text-field notices optionally carry the focused field's normalized bounding rectangle (`field_rect`, bit 3) so mobile clients can pan inputs cleanly above the on-screen keyboard (#308). `QuickSwitcher` defers `aria-activedescendant` until arrow-key navigation.
+- **Workstation status contract:** `GET /api/native/v1/workstation/status` maps idle/cleanly ended/detached verified providers to `ready: true`, pending local approval to `ready: false`, and lost isolation or pending cleanup to `phase: "blocked"` with `ready: false`.
+- **Sessions API (`GET /api/rtsp/sessions`):** Exposes `last_input_ms_ago` for `keyboard`, `mouse`, `touch` (touch + pen), and `controller` (`null` when no input of that kind was admitted) (#311).
+
+</details>
+
+## New in 8.0.0
+
+**Welcome to Rubylight 8.0.0 — the single biggest, boldest, fastest release in Rubylight's history!**
+
+Rubylight 8.0.0 transforms your Windows PC from a 4K120 HDR game-streaming host into a complete multi-world streaming powerhouse. Play a fullscreen game at your desk while someone else runs approved Windows apps or a private desktop in **Workstation Mode** over dedicated mutual TLS 1.3 — with zero focus bleed, zero input bleed, isolated app audio, a private virtual microphone, native `PT_PEN` stylus input, bidirectional clipboard, SHA-256 shared folders, and a standalone isolated `/work/` browser client. Connect AI assistants safely through the new standalone **`rubylight-mcp`** server with **human-always-wins guardrails**, instant Windows Raw Input preemption, a zero-blur **AI Agent Active** perimeter HUD, hardware-verified **Spectator** display isolation, and a global `Ctrl+Alt+Esc` kill switch. Take command mid-stream with **Instant Multi-Monitor Switching**, **Instant Replay DVR Clips & Screenshots**, **Live Privacy Curtain (Blank & Poster)**, a **Built-in Desktop Virtual Keyboard**, an **8-Sector Radial Action Wheel**, **Live Visual Settings Previews**, **Blanket Defaults** across a fluid zero-blur Studio UI, **Zero-Nagware Quiet Defaults**, **Intel Quick Sync** codec probing, **Bidirectional Keep Wi-Fi Awake** on by default, and **Apple Silicon native Metal PyroWave GPU decoding** in Nightjar for Mac.
+
+Underneath every single new capability sits a **massive two-round profiling and optimization overhaul** verified in `--release` builds across the entire stack — delivering up to **88.6× faster** Web Console hot loops, **49.0× faster** native HEVC NAL parsing, **39× faster** Host Couch Menu rendering, **37.4× faster** Frame Warp mask generation, **24.7× faster** MCP frame differencing, **18.1× faster** Android Frame Warp packing, **9.8× faster** 1000 Hz Android gamepad input with **0 B/op** GC allocations, **6.7× faster** AVX-512/AVX2 GFNI FEC (`4.74 GB/s`), and **zero** silent regressions across our full Radeon RX 7900 XT hardware validation suite.
+
+| 8.0.0 Flagship Pillar | What Lands Today |
+| --- | --- |
+| **Workstation Mode (Windows Pro & Enterprise)** | Isolated Windows child session over mutual TLS 1.3 (`rubylight-work/1`), guided Web Console setup with atomic hot-start (zero service restart), multi-window apps + Full desktop consent, native `PT_PEN` pen input, isolated app audio + private virtual mic, bidirectional clipboard, SHA-256 resumable shared folders, granular zero-by-default permissions, resource profiles, and an isolated `:47991/work/` browser client. |
+| **MCP Computer Use (`rubylight-mcp`)** | Standalone MCP server (zero `rmcp` dependency in Rubylight or Nightjar), off by default, Approve/Deny session gating, 1-click Console Setup Card, zero-blur teal/amber AI Agent Active perimeter HUD with live 5-action mini-feed, Windows Raw Input instant human takeover (`5000 ms` cooldown + held-input release), global `Ctrl+Alt+Esc` kill switch, verified Spectator virtual display isolation, and opt-in `--dev` E2E diagnostics. |
+| **Live In-Stream Control Suite** | Instant mid-stream **Multi-Monitor Switching** (`/api/native/v1/displays`) + Console **Display Topology Preview**, **Instant Replay DVR Clips & Screenshots** (`/api/native/v1/dvr/*`) with dedicated Clips browsers on Console, Desktop & Android, and **Live Privacy Curtain** (`Blank` & `Poster` modes, `/api/native/v1/privacy-curtain`). |
+| **Blanket Defaults & Studio UX** | Settings opens on **Blanket defaults** (8 everyday controls across 5 clear groups) with per-PC/per-game overrides neatly separated, live visual previews for HDR, Frame Pacing, Upscaling & Display Layout, unified opaque flat Studio UI (`160–200 ms` reduced-motion-aware transitions, zero blur), Home ruby resume bookmark, **Built-in Desktop Virtual Keyboard**, **Radial Action Wheel**, and **Zero-Nagware Quiet Defaults**. |
+| **Two-Round `--release` Performance Overhaul** | Massive measured speedups across host capture, Couch Menu (`33×–39×`), Frame Warp (`37.4×`), MCP vision (`14×–24.7×`), H.264/HEVC parsing (`45×–49×` client / `3.5×–8.4×` host), GF16 FEC (`2.8×` host / `6.7×` client at `4.74 GB/s`), audio DSP (`1.9×–5.65×`), pacing (`2.0×–6.0×`), and 1000 Hz Android input (`9.8×`, `0 B/op`). |
+| **Companion Nightjar 8.0.0** | Ships simultaneously across Android, Android TV, Windows, Linux, SteamOS, macOS, iOS (`iPhone Duo` via iOS 27.1 SDK), Apple TV, and webOS — including native Apple Silicon **Metal PyroWave GPU decoding**, Linux `--kms` GPU-first overlay compositing & adaptive vblank deferral, Steam Controller (2026) udev/trackpad support, and GameSir G7 Pro 8K USB support. |
+
+#### Huge Thanks to Our 8.0.0 Community Contributors
+
+Rubylight and Nightjar 8.0.0 are stronger thanks to five community pull requests merged directly into this release:
+
+- **Virtualized Web Console log viewer (#318):** Draws only the visible log rows so scrolling through massive host logs stays effortlessly smooth. Thanks to **Andrea Cappuccio** (@hood, #318).
+- **Native Apple Silicon Metal PyroWave GPU decoder (#301, #314):** Ships the native Metal PyroWave GPU decoder in Nightjar for Mac release builds, keeping PyroWave frames on the Apple Silicon GPU from decode through display. Thanks to **Karan Misra** (@kidoman, #301). Thanks to **Karan Misra** (@kidoman, #314).
+- **Windows 10-bit SDR & Optimus washout fix (#313, nightjar#403):** Eliminates scRGB swapchain desktop washout for 10-bit SDR streams on Windows SDR and Optimus hybrid displays. Thanks to **Mayank Vijay Kumar** (@mayankvijay123, #313).
+- **Play & Quit game for another device's running game (#317, #316):** Offers **Play** (instead of a refused Resume) and a working **Quit game** when another paired device left a game or Desktop running. Thanks to **Ben Clarke** (@bclarke123, #317).
+- **SDL audio output-switch deadlock fix (#312):** Switching headphones, USB docks, or monitor speakers mid-stream no longer cuts sound or freezes Nightjar Desktop when leaving the stream. Thanks to **Jason Tsorlinis** (@jtsorlinis, #312).
+
+---
+
+#### What's new
+
+##### Workstation Mode (Windows Pro & Enterprise) — One PC, Two Completely Isolated Worlds
+
+Share one Windows PC without ever fighting over the screen, keyboard, mouse, or clipboard. **Workstation Mode** runs approved desktop applications — or an opt-in full isolated child desktop — inside a background Windows child session streamed over a dedicated mutual **TLS 1.3** transport (`rubylight-work/1`), leaving local fullscreen gaming at the physical desk completely undisturbed. Verified on **Windows 11 Pro (Radeon RX 7900 XT)** in release builds: live AMD H.264 `1280×720` video, pinned keyboard and pointer input, bidirectional clipboard, detach and resume across generations, **Emergency disconnect in `6.2 ms`**, and **`0` console focus or input events across `8,940` samples**.
+
+- **Guided Console setup with atomic hot-start (zero service restart):** Configure Workstation Mode step by step under **Workstations → Setup** in the Web Console, complete with automated Windows readiness checks, safe one-click repairs, dedicated TCP port configuration (default `55421`), up to **32 approved local executables**, up to **32 shared folders**, optional isolated audio playback, optional isolated virtual microphone, and optional Full desktop presentation. Saving applies atomically with ACL verification and **hot-starts the Workstation runtime live without restarting the Rubylight service** — and shared-folder edits take effect immediately without interrupting active sessions.
+- **Multi-window apps, Full desktop switching & native `PT_PEN` stylus input:** Launch multiple approved apps simultaneously, switch cleanly between individual windows, or switch into **Full desktop** presentation with explicit viewer consent. Drive apps naturally with keyboard, mouse, smooth scroll wheel, and **native Windows `PT_PEN` stylus input** (full pressure, tilt, barrel button, and eraser support), dynamically resize, rescale DPI, or rotate the virtual panel on the fly, and open a limited-user terminal when permitted.
+- **Isolated app audio & private isolated virtual microphone:** Stream child-session application audio independently from local desk audio. When **Isolated microphone** is enabled in setup and a controller device has **Microphone** permission, its voice feeds a private virtual capture endpoint inside the limited owner helper — **the PC's physical microphone is never opened**.
+- **Bidirectional clipboard & resumable SHA-256 shared folders:** Exchange text, images, and explicit single-file clipboard offers in both directions (separately permission-gated). Browse configured shared folders, resume interrupted transfers automatically, **cancel individual active or paused transfers without disconnecting**, and verify every completed transfer end to end with **SHA-256** integrity checks.
+- **Granular zero-by-default permissions, Watch, Continue here & Emergency disconnect:** Pairing a device for gaming grants **zero** Workstation access. Grant View, Control, Terminal, clipboard-in/clipboard-out, Files, Audio playback, Microphone, Notifications, Internet access, and Local approval independently per device. Invite any paired viewer by name (**Watch** within one minute), hand control smoothly to another permitted device with **Continue here**, **Detach & Resume** later with your open apps still running, or hit **Emergency disconnect** locally at the PC to terminate active sessions instantly.
+- **Workstations management console & resource profiles:** Monitor live PC readiness, recent activity, active viewers, PID + start-time verified workstation-scoped processes, idle auto-policies, and one-click host resource profiles (**Balanced**, **Protect local gaming**, **Workstation priority**, and **Custom**), paired with the new **`Workstation` stream preset** tuned for razor-sharp text and steady desktop pacing.
+- **Standalone isolated browser `/work/` client (`:47991/work/`):** Share scoped viewer links or locally approved browser controller sessions on a separate public HTTPS listener (`:47991/work/`) using **single-use expiring invite codes** — strictly isolated from Web Console cookies, `/play/`, and `/guest/`. Features live video, Opus audio playback, keyboard/pointer/scroll input, bidirectional text/image/file clipboard, resumable shared-folder transfers, live display sizing, desktop presentation consent, a built-in **Diagnostics** drawer, and **instant WebSocket cutoff on revocation**.
+- **Full Nightjar Desktop & Android support + fail-closed background games:** Switch effortlessly between **Games** and **Work** per PC in Nightjar Desktop and Android (Nightjar remembers your last tab without auto-starting streams). Workstation is also now the default background game mode — if Windows isolation checks ever fail, the app stays closed rather than silently leaking onto your local console desktop.
+- **Honest 8.0 scope limits:** Workstation Mode supports **1 virtual monitor** in 8.0.0. Session-isolated security-key forwarding (**WebAuthn / FIDO2**) ships with its protocol and UI plumbing ready, but host capability advertisement intentionally remains disabled pending verification with a physically connected hardware security key.
+
+##### MCP Computer Use (`rubylight-mcp`) — Safe AI Agent Control Where Humans Always Win
+
+Let MCP-compatible AI assistants (Claude, Codex, Cursor, T3 Code, Antigravity, and any Model Context Protocol client) see and operate a streamed desktop through the brand-new standalone **`rubylight-mcp`** server (`rust/mcp`) — engineered from day one around **zero bloat** and **human-always-wins safety guardrails**.
+
+- **Standalone binary, zero dependency bloat:** `rubylight-mcp` runs as its own isolated executable with **zero `rmcp` dependency** in Rubylight Host or Nightjar Desktop. Default stdio mode exposes 9 core `computer-use` tools (and supports strictly loopback `127.0.0.1` Streamable HTTP with constant-time Bearer, `Host`, and `Origin` checks).
+- **Off by default, explicit local Approve / Deny & 1-click Setup Card:** Disabled by default in Settings. Turning on **Settings → Advanced → MCP computer use** unlocks the live **MCP Setup Card** (`Bridge ready` status, copyable 1-click JSON client config, `rubylight-mcp --doctor` command, and live global hotkey registration indicator). Every incoming agent session requires explicit local **Approve / Deny** confirmation before a single input event is accepted.
+- **Zero-blur AI Agent Active Perimeter HUD & live 5-action mini-feed:** Whenever an AI agent holds a lease, an unmistakable zero-blur **teal `AI AGENT ACTIVE`** perimeter border frames the session across the **Web Console**, **Nightjar Desktop**, and **Nightjar Android** — complete with an expandable **live 5-action redacted mini-feed** showing the last five actions in real time.
+- **Instant Windows Raw Input physical takeover & `Ctrl+Alt+Esc` kill switch:** Touch your physical mouse or keyboard and process-wide Windows Raw Input **immediately preempts the agent**, releases every held key and mouse button, flips the perimeter border to **amber `AI AGENT PAUSED`**, and engages a configurable cooldown (default **`5000 ms`**). Press global **`Ctrl+Alt+Esc`** anywhere — or click the standalone Web Console **Pause / Take over** controls (available even when Work is idle!) — to trigger the panic kill switch, which can only be cleared manually from local UI.
+- **Verified Spectator virtual display isolation, rate limiting & redacted audit logs:** Hardware-verified **Spectator virtual display** isolation keeps agent activity off your primary monitor. Actions are rate-limited (`10 actions/s` default), held-key watchdogs prevent stuck modifiers, and clipboard payloads are automatically redacted (`<redacted N bytes>`) in the bounded audit feed.
+- **Opt-in `--dev` isolated E2E testing profile:** Pass `--dev` during isolated QA to expose diagnostic automation tools (`dev_process`, `dev_telemetry`, `dev_logs`, `dev_config`, `dev_fault_inject`, `dev_watchdogs`, `dev_wait_for_state`, `dev_assert_frame`) strictly outside default production mode.
+
+##### Instant Multi-Monitor Switching, In-Stream DVR Clips & Live Privacy Curtain
+
+- **Instant Multi-Monitor Switching & Interactive Display Topology Preview:** Jump between active physical and virtual host monitors live mid-stream directly from the **Control Center** on Nightjar Desktop and Android (or press `Ctrl+Alt+Shift+F1`–`F12`), powered by the additive `/api/native/v1/displays` endpoint. In Console Settings and Displays, the new interactive **Display Topology Preview** lets you visually inspect and arrange physical and virtual monitors, verify golden saved layouts, and preview cursor-isolation and physical-monitor behavior in real time.
+- **Instant In-Stream Replay / DVR Clips & Screenshots:** Save zero-re-encode **Instant Replay** MP4 highlights and crisp local or host screenshots right from the middle of a stream via `/api/native/v1/dvr/*`. Browse, download with live progress and cancellation, delete, and share your captured replays seamlessly from the Web Console **Clips** page, Nightjar Desktop, and Nightjar Android's dedicated **`DvrClipsActivity`** browser.
+- **Live Privacy Curtain (Blank & Poster Mode):** Keep your physical monitors private in a shared room while streaming remotely. Toggle **Blank** or **Poster** coverage directly from the Web Console Home stage or Nightjar Desktop and Android's Control Center (`/api/native/v1/privacy-curtain`) with confirmed active-coverage verification, clear failure diagnostics if Windows blocks overlay coverage, and immediate one-click retry.
+
+##### Blanket Defaults, Live Visual Previews, Fluid Studio UI & Quiet Defaults
+
+- **Blanket host defaults & effortless override studio:** Settings now opens straight onto **Blanket host defaults** — **8 everyday controls across 5 crystal-clear groups** that apply globally unless explicitly overridden. Per-PC overrides, per-game overrides, manual encoder tuning, and ROM profiles stay cleanly tucked behind secondary disclosures with transparent inheritance summaries, one-click reset to inherited defaults, and instant full-catalog search across all **15 languages** — while preserving every single existing user setting and upgrade migration.
+- **Live Visual Settings Previews:** Stop guessing what video sliders do. Real-time interactive visual previews for **HDR** (split-loupe + live tone curve), **Frame Pacing** (calibrated oscilloscope & motion runway), **Upscaling** (optical micro-detail split-lens), and **Display Layout** now run live across Nightjar Desktop and Web Console Settings.
+- **Fluid unified opaque flat Studio UI:** Home, Games, Devices, Workstations, Clips, Sessions, and Settings now speak one cohesive Studio design language — crisp opaque neutral surfaces, hairline dividers, zero backdrop blur, and subtle **`160–200 ms` eased transitions** that strictly honor `prefers-reduced-motion`. **Home** elevates live telemetry sparklines, readiness, active sessions, and a ruby resume bookmark; **Games** pairs cover-lit cards with launcher filters, sorting, and inline override badges; **Devices** streamlines QR/PIN pairing and plain-English Approve/Decline access controls. Flagship Rubylight and Nightjar READMEs and interactive demo media have also been refreshed end to end for 8.0.
+- **Zero-Nagware Quiet Defaults:** Noisy mid-stream diagnostic popups and stutter nags — including *"Why did my stream stutter?"* interruptions and **Phone performance hints** — are now **disabled by default**. Enjoy an uninterrupted stream out of the box while keeping full on-demand diagnostics, telemetry overlays, and Stream Doctor ready whenever you ask for them.
+
+##### Built-in Desktop Virtual Keyboard, Radial Action Wheel, Quick Sync, Wi-Fi Keep-Awake & Ecosystem Upgrades
+
+- **Built-in Desktop Virtual Keyboard:** Nightjar Desktop now ships an integrated tactile on-screen PC virtual keyboard supporting gamepad, pointer, and touch input — complete with 6-row (`Esc`, `F1`–`F12`, navigation cluster) and Compact layouts, sticky/locked modifiers, full visibility on **Linux `--kms` overlay planes**, unified overlay capture restoration, and **instant automatic dismissal with first-key pass-through** the moment you start typing on a physical keyboard.
+- **8-Sector Radial Action Wheel:** Hold **Start** on a controller in Nightjar Desktop (matching Android) to flick instantaneously through **Control Center**, **Mouse**, **Keyboard**, **Stats**, **Screenshot**, **Save clip**, **Mute mic**, and cancelable **Disconnect** with zero blur.
+- **Complete Neural Rendering removal & safe legacy cleanup migration:** Neural Rendering has been cleanly removed from the host, Web Console, Native API, and Nightjar. On upgrade, an automatic, **handle-verified legacy cleanup migration** safely removes leftover files and restores original game configs without interrupting upgrades or breaking existing `apps.json` libraries.
+- **Intel Quick Sync codec detection:** Rubylight now probes your Intel graphics driver's hardware encode capabilities for multi-GPU PCs, allowing explicit Intel GPU selection when desired while automatic selection preserves existing AMD Radeon and NVIDIA preference.
+- **Bidirectional Keep Wi-Fi Awake on by default:** Combines 2 ms host downlink gap-fill (`RLKA` keep-awake datagrams) with tiny 4 ms client uplink keep-awake packets on the video socket for Wi-Fi streams to Rubylight 8.0+ hosts — keeping aggressive mobile Wi-Fi power savers from batching frames into micro-stutters. Automatically stays off on wired connections and unsupported hosts, and remains configurable in Settings.
+- **Apple Silicon Native Metal PyroWave GPU Decoder (#301, #314):** Nightjar for Mac release builds now include the native Metal PyroWave GPU decoder on Apple Silicon, keeping PyroWave video entirely on the GPU from decode through display (CPU remains the default). Thanks to **Karan Misra** (@kidoman, #301). Thanks to **Karan Misra** (@kidoman, #314).
+- **iPhone Duo support (#306):** Nightjar iOS builds now target the **iOS 27.1 SDK** so Nightjar fills the open inner display and supports half-open layouts while preserving full iOS 16.0 compatibility.
+- **Quiet community support:** Added unobtrusive [`buymeacoffee.com/RamazanKara`](https://buymeacoffee.com/RamazanKara) links across GitHub, documentation, the website, and software for anyone who would like to support ongoing development.
+
+---
+
+#### Massive Two-Round Performance & Profiling Overhaul (`--release`)
+
+Before locking 8.0.0, we ran a dedicated **two-round CPU, memory, SIMD, and lock-contention profiling campaign** across the Windows host, Web Console, shared protocol crates, Nightjar Desktop, and Nightjar Android. Every number below is a verified `--release` microbenchmark measurement:
+
+##### Host Capture, Video, Encoding, Pacing, Audio, MCP & Web Console
+
+| Subsystem / Hot Path | Verified `--release` Speedup | Key Win |
+| --- | --- | --- |
+| **Web Console hot loops** | **4.1× – 88.6× faster** | Tightened reactive UI/telemetry hot loops + virtualized log scrolling (#318) |
+| **Host Couch Menu rendering** | **33× – 39× faster** | Dramatically slashed CPU rasterization time on every live menu redraw |
+| **Frame Warp `mask::shape` / `Mesh::build_lens`** | **37.4× / 4.95× faster** | Eliminated redundant trig & allocation work in warp geometry generation |
+| **MCP `pixel_diff` & 4K blank/diff checks** | **24.7×** (`pixel_diff`), **11.6×** (4K blank), **3.3×** (4K diff) | Vectorized frame-change screening for near-zero capture overhead |
+| **MCP JPEG Q85 encoding & SHA-256** | **14.0×** (JPEG Q85) / **6.3×** (SHA-256) | **30% smaller JPEG payloads** alongside faster vision frame hashing |
+| **H.264 / HEVC RBSP parsing** | **8.4× / 3.5× faster** | Fast-path emulation-prevention scanning on encoded bitstreams |
+| **Scene-change detection & motion estimation** | **7.5× / 6.2× faster** | Leaner pixel-block analysis on the host encode decision path |
+| **`WireBudget::encoder_kbps`** | **4.9× – 8.7× faster** | **Bit-exact** across all 14 `abr_sim` baselines |
+| **`switch2` input translation** | **4.4× – 6.7× faster** | Exact integer stick math verified across all 65,536 `i16` values |
+| **Pacing (`source_phase` / `cadence` / `congestion`)** | **2.2×–5.9×** / **2.0×–3.9×** / **1.7×–3.4× faster** | Lower jitter and faster per-frame timing decisions at 120–480 Hz |
+| **Host GF16 FEC (1 MiB slab)** | **2.8× faster** | Faster Reed-Solomon parity generation for high-bitrate 4K120 streams |
+| **Library reconciliation & config parsing** | **2.1× faster** (**-76% allocs**) / **-60% allocs** | Snappier startup, library syncs, and override resolution |
+| **Binaural & Night Mode audio DSP** | **1.9× – 2.1× faster** (**-80% CPU instructions**) | Massively lighter spatial and dynamic-range processing |
+| **Audio `Resampler` & `PartyMixer`** | **1.6× faster** | Cleaner multi-stream & Party Audio mixing headroom |
+| **PyroWave framing & FEC** | **1.6× – 1.9× faster** (**0 heap allocations**) | Zero-allocation packetization on ultra-low-latency wavelet frames |
+
+##### Nightjar Desktop, Shared Protocol & Media
+
+| Subsystem / Hot Path | Verified `--release` Speedup | Key Win |
+| --- | --- | --- |
+| **Native HEVC / H.264 200 KB NAL parser** | **49.0× / 45.3× faster** (`198 µs → 4.0 µs`) | Sub-5-microsecond bitstream NAL framing on 4K keyframes |
+| **`ReplayWindow` packet deduplication** | **20.0× faster** | Ultra-fast O(1) bitset sliding-window packet validation |
+| **DualSense Bluetooth CRC & report building** | **7.5× / 6.6× faster** | Snappier wireless haptics, trigger, and controller speaker output |
+| **1000 Hz `PadActivity` & Work volatile zeroize** | **7.4×** / **7.2× faster** (`63 GB/s`) | Zero-stall high-polling input and instantaneous `63 GB/s` teardown wipes |
+| **Client GF16 FEC (AVX-512 / AVX2 GFNI)** | **6.7× faster** (`4.74 GB/s`) | Blistering SIMD packet recovery at `4.74 GB/s` throughput |
+| **`DrawTime` pacer, Work audio drain & stereo downmix** | **6.0×** / **5.9×** / **4.0× faster** | Tighter frame scheduling and lower client audio thread wake cost |
+| **Internet Play reliable stream** | **3.2× – 4.7× faster** | Higher throughput and steadier remote relay/WAN transport |
+| **Workstation `work_video` & wire framing** | **2.8× faster** (`work_video`) | Plus single-allocation in-place framing across `work_audio`, `work_input`, `work_files`, `work_clipboard`, and `work_webauthn` while preserving `ChaCha20Poly1305` for guaranteed `ZeroizeOnDrop` |
+| **Desktop UI hot paths** | **1.64×** (Radial Wheel), **1.62×** (`PresentClock`), **1.39×** (Settings Previews), **1.21×** (PC Keyboard) | Smoother overlay composition and instant interactive studio feedback |
+
+##### Nightjar Android (Rust JNI, AAudio C++, 1000 Hz Java Hot Path)
+
+| Subsystem / Hot Path | Verified `--release` Speedup | Key Win |
+| --- | --- | --- |
+| **Android `frame_warp::pack_r8`** | **18.1× faster** | Zero per-update heap allocations on the Frame Warp texture path |
+| **1000 Hz Android Java gamepad hot path** | **9.8× faster** (**0 B/op GC allocations**) | Eliminates GC stutter at 1000 Hz polling (+ **0 B/op** DualSense mic/packet path) |
+| **Echo-canceller reference downmix** | **5.65× faster** | Lighter real-time voice-chat echo reference conditioning |
+| **AAudio fade & lock-free ring hot path** | **3.27× faster** | **-73% ARM64 `ldar`** barriers and **-100% CAS** loops on audio callbacks |
+| **`pcm_s24le` audio conversion** | **1.98× faster** | Faster 24-bit PCM sample packing on Hi-Res streams |
+
+---
+
+#### Fixes
+
+##### Host Pacing & Motion Consistency
+- **On-Arrival frame selection & high-refresh motion consistency (#144, #291):** Fixed On-Arrival frame-selection and motion-consistency regressions on high-refresh and frame-capped setups (such as 480 Hz / 120 Hz displays running 60 fps RTSS-capped games). On displays running at least 2× the stream rate, **On arrival** pacing now gives a game frame one extra refresh to arrive before sending a standalone cursor update so cursor-only updates no longer steal game-frame pacing credit (#291).
+- **Cursor hold below stream rate:** When a game renders below the configured stream rate, Rubylight now holds cursor-only updates whenever sending them would push back the next expected game frame — while letting a fresh game picture interrupt the wait immediately.
+- **Static screen refresh rate default (`minimum_fps_target`):** Leaving **Static screen refresh rate** empty or `0` now cleanly defaults to the client's stream rate on fixed-refresh displays while keeping a 20 fps keepalive floor on VRR streams so sub-rate games are never interleaved with duplicate repeats.
+
+##### Drivers, Windows Service, GPU & App Library
+- **Virtual gamepad stability & shutdown safety (#310):** Fixed `WUDFHost.exe` heap corruption (`0xc0000374`) on Windows 10 and Windows 11 23H2 triggered when applications send oversized HID feature or input requests to virtual PlayStation or Steam controllers, and guarded active VHF submissions against driver shutdown races (#310).
+- **Keyboard preservation across in-place driver updates (#269):** Pre-checks parent PnP state and waits for confirmed driver readiness before removing legacy gamepad drivers during in-place updates, preventing keyboard input loss during upgrades (#269).
+- **AMD GPU priority & RTX Video surface flush (#315):** Restricted high GPU priority scheduling cleanly to AMD Radeon GPUs and flushed RTX Video surfaces properly to eliminate non-HDR flicker and unnecessary GPU load spikes (#315).
+- **Uninstalled game library reconciliation (#319):** Library reconciliation now cleanly detects and reconciles uninstalled games without leaving stale broken entries behind (#319).
+- **Updated Windows service (`butterpollo-service.exe` `v1.0.17`):** Ships a hardened `v1.0.17` Windows service with early stop-signal guards in `driver_watch`, major `supervisor` lifecycle reliability improvements, and task hardening.
+
+##### Host Audio & Text-Field Notices
+- **Disabled virtual audio sinks & transactional rollback (#322):** Safely re-enables a disabled virtual audio sink when host speakers are unchecked, backed by transactional recovery-journal rollback so previously disabled audio endpoints are restored cleanly on disconnect (#322).
+- **7.1 surround speaker layout & `FULL_RANGE_SPEAKERS` (#299):** Matches the virtual audio sink's Windows speaker layout and `FULL_RANGE_SPEAKERS` flags to the negotiated surround format and guards E-AC3 channel limits so 7.1 surround streams cleanly (#299).
+- **Virtual-sink audio across reconnects (#226):** Preserves virtual audio sink routing reliably across rapid stream disconnects and reconnects without dropping audio (#226).
+- **Text-field notices (#308):** Accurately reports cursor/caret field position and editable search comboboxes while continuing to reject read-only dropdowns (#308).
+
+##### Web Console
+- **Virtualized log scrolling (#318):** The Web Console log viewer now renders only the lines in the viewport for silky-smooth scrolling even on huge host logs. Thanks to **Andrea Cappuccio** (@hood, #318).
+
+---
+
+#### Nightjar 8.0.0 Highlights (Released Alongside Rubylight 8.0.0)
+
+- **Workstation Mode on Desktop & Android:** Dedicated **Games** / **Work** tabs per PC (remembered without auto-starting), 6-tab Work hub (Overview, Applications, Displays, Devices, Files, Performance), multi-window SDL3 surfaces (H.264/HEVC/AV1) and Android freeform windows, native `PT_PEN` pressure/tilt/barrel/eraser support, isolated app audio & forwarded microphone, bidirectional clipboard text/image/file offers, resumable SHA-256 shared-folder transfers with per-transfer cancellation, dynamic display scale/DPI/rotation, saved workspace layouts, live AI Agent Active HUD, and always-local **`Ctrl+Alt+Shift+R`** input release on Desktop.
+- **Built-in Desktop Virtual Keyboard & 8-Sector Radial Action Wheel:** Full 6-row & Compact on-screen virtual keyboard with gamepad/pointer/touch control, Linux `--kms` overlay-plane visibility, automatic dismissal with first-key pass-through on physical keyboard input, and an instant hold-Start 8-sector Radial Action Wheel.
+- **Live Control Center 8.0 & Visual Settings Previews:** Mid-stream **Multi-Monitor Switcher**, **Live Privacy Curtain (Blank & Poster)**, **Instant Replay DVR Clips & Screenshots** (`DvrClipsActivity` on Android + Desktop), **Blanket defaults** across all 15 languages, real-time HDR / Frame Pacing / Upscaling / Display Layout visual previews, Home ruby resume bookmark, quiet zero-nagware defaults, and bidirectional **Keep Wi-Fi awake** on by default.
+- **Apple Silicon Native Metal PyroWave GPU Decoder (#301, #314):** Ships native GPU-decoded Metal PyroWave in Nightjar for Mac release builds (CPU remains default). Thanks to **Karan Misra** (@kidoman, #301). Thanks to **Karan Misra** (@kidoman, #314).
+- **iPhone Duo Support (#306):** Built with the iOS 27.1 SDK to fill the open inner display and support half-open layouts while preserving iOS 16.0 compatibility.
+- **Windows 10-bit SDR & Optimus Washout Fix (#313, nightjar#403):** Avoids scRGB swapchain desktop washout for 10-bit SDR streams on Windows SDR and Optimus hybrid displays. Thanks to **Mayank Vijay Kumar** (@mayankvijay123, #313).
+- **Play & Quit Game for Another Device's Running Game (#317, #316):** Offers **Play** instead of a refused Resume and a working **Quit game** when another device left a game or Desktop running. Thanks to **Ben Clarke** (@bclarke123, #317).
+- **SDL Audio Output-Switch Deadlock Fix (#312):** Switching headphones, docks, or monitor speakers mid-stream no longer cuts audio or freezes Nightjar Desktop on exit. Thanks to **Jason Tsorlinis** (@jtsorlinis, #312).
+- **Linux `--kms` GPU-First Overlay & Adaptive Vblank Deferral (nightjar#419, nightjar#412):** Added a 3-tier GPU-first KMS overlay compositor fixing the Control Center 60→2 FPS drop (nightjar#419), and deferred fixed-refresh blocking KMS commits to a short adaptive margin before vblank (with sustained-queue hysteresis and clean non-VRR fallback) to slash standing 1-frame queue latency (nightjar#412).
+- **Linux Steam Controller (2026) Packaging, Mappings & Menu Trackpad Navigation (nightjar#395, nightjar#417, nightjar#418):** `.deb` and `.rpm` packages now install `70-nightjar-steam-controller.rules` out of the box for USB, BLE, and wireless puck access, paired with corrected button mappings (nightjar#417), full trackpad cursor and click navigation across Nightjar menus and overlays (nightjar#418), and clean disconnect/touch-release handling (nightjar#395).
+- **Full Chroma 4:4:4 & macOS MetalFX Fullscreen Fixes (nightjar#325, nightjar#420):** Fixed packed 4:4:4 decoder handling and verified Level 2.1 non-lossless HEVC/AV1 paths (nightjar#325), and fixed macOS fullscreen MetalFX output sizing and audio stutter (nightjar#420).
+- **Android Cursor, Vulkan Front Buffers, GameSir G7 Pro 8K, TV PIN & Unlocked FPS Pacing (#222, nightjar#35, nightjar#379, nightjar#399, nightjar#421):**
+  - Fixed `LocalCursorView` translation clipping against `SurfaceView`'s transparent region so locally drawn pointers stay visible under Direct Driver Push (#222).
+  - Requests uncompressed Vulkan front-buffer swapchain images via `VK_EXT_image_compression_control_swapchain` when supported, with a one-time driver compression warning localized across all 15 languages (nightjar#399).
+  - Added the **GameSir G7 Pro 8K** (`3537:10B8`) USB device filter so Android remembers *"Always allow"* USB permissions (nightjar#421).
+  - Added **Android TV PIN row quick-entry** localized across all 15 languages (nightjar#35).
+  - Added adaptive **`HostFrameClock`** frame-time pacing for **Unlocked FPS** on Android < 16 and 90 Hz Android TVs (nightjar#379), alongside fixed-refresh held-turn protection and echoed decoder timestamp filtering.
+
+<details><summary>Under the hood</summary>
+
+- **Workstation transport, media pacing & isolation architecture:** Dedicated `rubylight-work/1` mutual TLS 1.3 ALPN (pinned certificates, session resumption and 0-RTT disabled), `RWVD` v1 host-to-client video datagram framing (`2.8×` faster framing/conversion), `RWIP` v1 keyboard/pointer/wheel/native `PT_PEN` input framing, `RWFT` v1 authenticated resumable file transfers with `RWFC` per-transfer cancellation (`file_cancel`), SHA-256 verification and handle-based Windows path containment, and `RWWA` v1 WebAuthn/FIDO2 dynamic virtual channel plumbing (host advertisement intentionally disabled pending physical security-key verification). The five Workstation wire channels (`work_audio`, `work_input`, `work_files`, `work_clipboard`, and `work_webauthn`) land single-allocation in-place framing while strictly preserving `ChaCha20Poly1305` for guaranteed `ZeroizeOnDrop` secret erasure. Dedicated helper playback and microphone pipes isolate 5 ms audio blocks with high-resolution Windows waitable timers and PI-driven PPM audio drift trimming; the isolated microphone redirects `mstscax`'s delayed WINMM capture imports inside the limited owner helper to a private PCM queue with zero path to any physical microphone. Includes additive `/api/native/v1/workstation/*`, `/api/native/v1/displays`, `/api/native/v1/dvr/*`, and `/api/native/v1/privacy-curtain` endpoints, atomic ACL-verified hot-start provisioning, `IMsRdpClient9::UpdateSessionDisplaySettings` single-panel sizing/DPI/orientation, `RecoveryJournalV2` unwind checks, bounded `WTSDown` teardown confirmation, and an isolated standalone `/work/` browser bundle.
+- **MCP Computer Use & Spectator display architecture:** Standalone `rust/mcp` (`rubylight-mcp`) binary keeping `rmcp` completely outside Rubylight Host and Nightjar binaries; shared zero-dep `rubylight_native_api::mcp_ipc` wire types and `AgentGuard` safety core (default-off, Approve/Deny gating, process-wide Windows Raw Input HITL preemption + cooldown, `Ctrl+Alt+Esc` panic kill switch, stuck-key watchdog, rate limiter, redacted bounded audit log); per-owner isolated Spectator virtual displays with 8192 px dead-zone stride; lock-free `Stats::mcp_snapshot`; and strictly opt-in `--dev` isolated E2E diagnostic tools.
+- **Neural Rendering cleanup, settings catalog & codebase hygiene:** Completely removed Neural Rendering from host, Web Console, Native API, and Nightjar with handle-verified legacy file/config cleanup on upgrade while keeping retired `apps.json` and setting keys migration-safe; deduplicated ~1,670 LOC across shared GPU/video pipelines; tightened `tokio` feature sets; extracted shared `no_std` filename safety into `rubylight-protocol`; and enforced bidirectional Nightjar settings symmetry and full 15-locale completeness checks.
+- **Windows service (`butterpollo-service.exe` `v1.0.17`), security & dependency hardening:** Updated `butterpollo-service.exe` to **`v1.0.17`** with `driver_watch` stop-signal guards, `supervisor` lifecycle hardening, and task robustness. Hardened `POST /api/password` PBKDF2 verification with throttling (`429`), tightened `origin_allowed` and `/work/` `Host` authority validation against DNS rebinding, and eliminated dual-lock API token comparisons via `Arc<CompiledTokens>`. Upgraded `vite` (`7.3.8`, **0 npm audit vulnerabilities**), `rollup` (`^4.59.0`), GitHub Pages Actions (`node24`), and core TLS, async, and parser crates; updated `retry-apple-runner.yml` for `xcode-*` runners; and pinned `ic_home_nightjar.xml` to LF.
+- **Release-build host validation (Radeon RX 7900 XT, Windows 11 Pro):** Verified **13/13** isolated E2E streaming cases (1080p60 H.264/HEVC/AV1 at `60.000` / `60.000` / `59.998 fps`, 1440p120 HEVC at `119.993 fps` with `8.83 ms` arrival p99, HDR HEVC/AV1, and PyroWave 4:4:4; `10,700` decoded frames with continuous audio and zero encoder stalls or hangs), **8/8** protocol checks, **68/68** short-soak cases (`26` reconnects, `1.151 s` median), and live Workstation isolation (AMD H.264 `1280×720`, `6.2 ms` emergency disconnect, `0` console focus/input events across `8,940` samples).
+
+</details>
+
+## New in 7.9.6
+
+Rubylight 7.9.6 isolates the virtual gamepad driver so controller crashes recover cleanly in seconds, guards AMD Direct Capture against 10-bit SDR misclassification, stops redundant virtual-display cursor frames from displacing game updates, and adds opt-in Wi-Fi keep-awake support for Nightjar clients on aggressive power-saving radios.
+
+#### What's new
+
+- **Keep Wi-Fi awake for aggressive power-saving radios.** When a compatible Wi-Fi client opts in (at stream start or live via Stream Doctor), the host sends tiny 4-byte keep-awake packets during quiet gaps longer than 2 ms on the video socket so radio power saving does not batch frames into stutters. Off by default, with zero impact on wired streams or stock Moonlight clients.
+
+#### Fixes
+
+- **Virtual gamepad stability and faster crash recovery (#310).** Rubylight Virtual Gamepad now runs in its own isolated `WUDFHost.exe` process and recovers cleanly from driver restarts and reconnects within seconds instead of stalling.
+- **Virtual display cursor pacing (#291).** Repeated notifications for an unchanged pointer or SDR cursor white-level updates on a Rubylight virtual display no longer emit duplicate desktop pictures that can displace a game frame.
+- **AMD Direct Capture 10-bit SDR guard.** AMD Direct Capture no longer misclassifies 10-bit SDR (`R10G10B10A2_UNORM`) surfaces on non-HDR displays as HDR10 PQ, falling back cleanly to Windows Graphics Capture with a visible notice instead of tinting the stream or looping.
+
+<details><summary>Under the hood</summary>
+
+- Isolated the UMDF2 virtual gamepad into its own `WUDFHost.exe`, closed a double-free on late `VhfCreate` failures, dropped stale sibling HID handles, and classified `ERROR_DRIVER_PROCESS_TERMINATED` (`0x8007050B`) as a lost driver for immediate PnP recovery (#310).
+- Advertised `WifiKeepAwakeVersion=1` and `a=x-rl-video.wifiKeepAwake:1` for gap-only `RLKA` keep-awake datagrams controlled via Stream Doctor's `wifi_keep_awake` remedy.
+- Refreshed DXGI display color state on AMD Direct Capture surface-format transitions without locking the watcher per frame, and tracked the active rejected display across stream, primary-display, fullscreen, and stall recovery.
+
+</details>
+
+## New in 7.9.5
+
+Rubylight 7.9.5 keeps game frames in step with your display when you change refresh rates or move the mouse in a frame-capped game. Streams also recover more reliably after packet loss or a network switch.
+
+#### Fixes
+
+**Display and capture**
+
+- **Display Phase Lock** resets when the display or refresh rate changes and checks whether variable refresh is active before adjusting frame timing.
+- **On arrival** gives a new game frame priority over a cursor update in capped games. Moving the mouse no longer displaces a desktop frame waiting for the encoder (#291).
+- **Direct Driver Push** updates cursor visibility even on a still desktop when a client changes cursor mode or disconnects (#222).
+- **NVIDIA** streams avoid unnecessary encoder restarts during brief stalls while the GPU prepares a frame (#267).
+
+**Network and recovery**
+
+- Switching networks clears the previous connection’s limits. Delayed loss reports from that connection no longer cut the new bitrate.
+- Adaptive bitrate recovers after a lasting change in latency and handles short bursts of loss more smoothly. A single repaired packet no longer keeps wired streams at a slower pace indefinitely.
+- Clients with small receive buffers get smaller recovery frames to reduce packet bursts. The host log shows the pacing limit.
+
+**Input and controllers**
+
+- **Steam Controller (2026)** under Automatic controller selection now connects as a Steam Controller while Steam is running instead of attaching as a Steam Deck, and suppresses unchanged controller reports so trackpad releases no longer fling the cursor (nightjar#395).
+
+<details><summary>Under the hood</summary>
+
+- Phase adjustments avoid overshooting by a full frame or claiming a Windows Graphics Capture frame too early.
+- The host waits for the oldest pending NVIDIA conversion before restarting a stalled encoder.
+- Error correction counts distinct lost frames, excludes frames the host stopped sending and follows frame rate changes. Bitrate and recovery budgets include packet headers and parity.
+- Fresh loss can reapply a wired connection’s previous pacing limit. Wireless pacing recovers as delivery stabilizes.
+
+</details>
+
+## New in 7.9.4
+
+**Another big end-to-end latency win across both host and client.** Rubylight 7.9.4 keeps AMD AMF and NVIDIA NVENC encoder output flowing straight through capture waits with 4× fewer long frame gaps at 4K120, adds single-pass **High refresh mode** for 120+ fps NVENC HEVC and AV1, stops shared virtual displays from dropping down to WGC, and pairs with **Nightjar 7.9.4**'s biggest client-side latency and display upgrade yet (Android Vulkan front-buffer rendering & ARR fixed-refresh pacing, Linux Vulkan default & native Vulkan Video AV1, 250 Hz desktop controller mouse, Apple ProMotion live rate tracking, leaner Windows/Apple decode paths, and per-display 3D LUT `.cube` color calibration).
+
+#### What's new
+
+- **Non-stop AMF & NVENC output during capture waits + sharper packetization.** AMD AMF sliced HEVC keyframes and scene-cut IDR resubmissions stay armed in the output wait instead of pausing for the next capture—cutting requested keyframe claim-to-last-packet latency from `12.31 ms` to `9.74 ms`, request-to-arrival from `16.68 ms` to `13.69 ms`, request-to-decode completion from `21.48 ms` to `18.33 ms`, and slashing arrival gaps over `12.5 ms` by **4×** (`46 → 11`) in 4K120 HEVC @ 100 Mbps VRR release tests (with steady 4K120 AV1 hitting `5.45 ms` median / `5.90 ms` p99 capture-to-last-packet and zero long gaps). Busy post-completion NVENC output locks fall back cleanly to polling instead of stalling, and parallel packet/FEC/encryption workers close jobs the instant all chunks are claimed (trimming delayed-worker slab packetize time from `73.52 → 58.42 µs` at 128 shards and `333.84 → 304.77 µs` at 576 shards in release probes).
+- **NVIDIA NVENC High refresh mode for 120+ fps.** Pushing 120 fps, 119.88 fps, or higher on HEVC or AV1? Enable **All settings → Picture → NVIDIA NVENC → High refresh mode** for single-pass encoding that cuts encoder load and tightens frame times when two-pass encoding is the bottleneck. Starts off and can be toggled per app or per device.
+- **Direct frame-push capture on shared virtual displays.** Multi-device streams sharing a virtual display (**Shared across devices** or **Stream here too** on a running game) now reuse the virtual display driver's direct frame-push capture when capture settings are compatible instead of falling back to Windows Graphics Capture (WGC).
+
+#### Fixes
+
+- **Per-device virtual displays for Desktop (#297).** With **Virtual display** set to **Automatic (per device)** or **One per device**, connecting a second paired device to **Desktop** (including via **Stream here too**) now gives that device its own virtual display instead of attaching it to the first device's virtual display, while guests joining Desktop and devices joining a running game continue sharing the active display.
+- **RTSS frame limiter waits for Windows sign-in (#294).** Streams launched from the Windows sign-in screen before a user session is active no longer fail RTSS initialization with `0x800703F0` or leave the session uncapped with a stale error in **Maintenance → Frame limiter**. Rubylight now defers starting RTSS until sign-in, attaches automatically (or starts RTSS after a short settle window), applies the active frame limit, and clears stale limiter errors without a service restart.
+
+<details><summary>Under the hood</summary>
+
+- Rearmed the host video loop's encoder output wait in `rust/host/stream/src/stream/video/run.rs` and `rust/windows/graphics/src/amf/output.rs` whenever AMF makes progress across joined HEVC slices or scene-cut IDR resubmissions while preserving the idle sleep path on an empty queue.
+- Added a bounded polling fallback in `rust/windows/graphics/src/nvenc/output.rs` when `nvEncLockBitstream` stays busy after completion signaling, and wired single-pass HEVC/AV1 `high_refresh_mode` through NVENC session setup, config schema, web console, and all 22 host locales.
+- Closed parallel `PacketPool` jobs (`rust/core/media-policy/src/packet/parallel.rs`) as soon as the final chunk is claimed so the caller waits only for workers that actually acquired a job reference, avoiding tail stalls on late worker wakeups.
+- Scoped per-device Desktop virtual display routing, hardened retained display reuse and shared monitor-switch ownership, and enabled shared direct `idd-push` frame capture across compatible multi-session virtual display clients (`d2a7a3a70d`, `beb288ba3c`).
+- Classified missing-user `WTSQueryUserToken` errors (`NoSignedInUser`) in `rust/windows/io/src/limiter/sign_in.rs`, deferred RTSS startup off the async runtime until interactive sign-in, preserved shared-lease multi-stream protection, and serialized `display_limiter` warning refreshes (`d342cfd112`).
+
+</details>
+
+## New in 7.9.3
+
+**A major full-stack throughput and low-latency performance upgrade across capture, encoding, packetization, Internet Play, and WebRTC.** Rubylight 7.9.3 switches host video packetization to contiguous pooled packet slabs over single-buffer UDP GSO, overhauls Internet Play and remote WAN/WebRTC pacing for steadier high-bitrate streams and fast congestion recovery, and restores reliable Internet Play on IPv4-only networks.
+
+#### What's new
+
+- **Contiguous packet-slab streaming & single-buffer UDP GSO.** Video packetization and GF(2^16) FEC now write straight into pooled contiguous packet slabs for H.264, HEVC, and AV1 (verified bit-identical to scalar output across all 12 codec/FEC modes, alongside reusable conventional-buffer packetization benchmarked at `47.8 µs` for 192 data shards / 231 packets and `156.6 µs` for 576 data shards / 693 packets in release builds), eliminating per-packet heap allocations on the hot send path (`0.03 ms` host packetize and `0.25–0.30 ms` send jitter on a pre-release 1080p120 HEVC Wi-Fi run).
+- **Nonblocking Internet Play & faster WAN/WebRTC recovery.** Internet Play switches to nonblocking polled/batched UDP I/O (`recvmmsg`/`sendmmsg` on Linux and Android) with direct media dispatch, a zero-mutex LAN fast path, WAN-aware tunnel pacing, and IPv6-roam MTU headroom. WebRTC now paces against the active ICE media destination to eliminate burst stalls on remote links, and unified bandwidth recovery climbs back faster after congestion drops (recovering from 4 to 20 Mbps within 10 s under clean feedback in BWE tests).
+- **Leaner capture, PyroWave, and AMF hot paths.** Single-lock frame capture handoff, cached cursor policies with coalesced cursor-only wakeups, 4-lane PyroWave detail-FEC hashing (`0.86 ms` mean host time at 1080p60 HDR10 4:4:4 PyroWave), grow-only serialized send buffers, and zero-allocation H.264 long-term-reference rewriting trim CPU and jitter on the default path.
+
+#### Fixes
+
+- **Internet Play over IPv4-only networks.** Fixed a dual-stack rendezvous regression from 7.8.6 where IPv4 datagrams and STUN answers could be dropped on IPv4-only networks such as phone hotspots and carrier-grade NAT. Thanks to **Jason Tsorlinis** (@jtsorlinis, #286).
+
+<details><summary>Under the hood</summary>
+
+- Added contiguous pooled `PacketSlab` serialization for conventional H.264/HEVC/AV1 and GF(2^16) FEC (`rust/core/media-policy/src/packet.rs`, `rust/host/stream/src/video_send/`), feeding single-`WSABUF` UDP GSO batches in `rust/windows/io/src/net/datagram.rs` with zero per-packet `Vec` churn and bounded slab pooling.
+- Replaced blocking socket loops in `rubylight-traverse` with nonblocking `poll`/`WSAPoll` readiness waits, Linux/Android `recvmmsg`/`sendmmsg` batching, direct media dispatch, an atomic outer-peer routing cache, drop-on-`WouldBlock` media sends, and IPv6-roam MTU adjustment.
+- Fixed dual-stack socket address mapping, scope-preserving `unmap_ipv4`, mapped-bind bootstrap resolution, and wildcard `[::]` STUN judgment in `rubylight-traverse` so IPv4-only peers and hotspots rendezvous cleanly without advertising bogus native IPv6 candidates.
+- Synced WebRTC `SendQueue` remote pacing from the active ICE media destination (`!routed_same_link`), added a 1 Mbps floor and widened `u64` arithmetic for automatic remote pacing, and unified `bwe.rs` post-congestion recovery (verified 4→20 Mbps in <=10 s under clean feedback) while keeping congestion and reconnect guards intact.
+- Combined capture-handoff locks and cached cursor policy checks in `rust/host/stream/src/stream/capture.rs`, parallelized PyroWave detail-FEC record hashing across four independent 64-bit lanes with sampled-hash reuse, serialized grow-only PyroWave socket send-buffer sizing, and eliminated per-frame heap allocations during AMF H.264 LTR NAL rewriting.
+
+</details>
+
+## New in 7.9.2
+
+This update fixes a startup crash in Vulkan apps and stops repeated audio device changes while Rubylight is idle. It also brings back Guide button emulation for controllers without a dedicated Guide button.
+
+### What's new
+
+- **Separate sound for each display.** Select **Display app (stereo)** as the audio source on each device to hear the frontmost app on its streamed display. Use different apps on each screen. Windows cannot separate two windows that share an audio process.
+- **Hold Back for Guide** is back under **Sound & controls → Controllers**. Pick a hold time for all controllers, or override it for one device or app. It stays off by default. The Guide keyboard shortcut is under **Keyboard**.
+- **Faster library imports.** Rubylight does less work when scanning large ROM collections and game folders alongside launcher libraries.
+
+### Fixes
+
+- Vulkan games and utilities can start again when the Windows loader asks Rubylight’s HDR layer for startup functions before registering a new instance.
+- Audio recovery no longer repeatedly switches Windows defaults when a saved device is unavailable. This could interrupt playback or reset spatial sound.
+
+<details><summary>Under the hood</summary>
+
+- Library scans index installed games and folders so a large collection sharing one emulator no longer needs a comparison between every pair of games.
+- The audio watcher separates device arrivals from notifications about its own changes and waits between unsuccessful retries.
+
+</details>
+
+## New in 7.9.1
+
+**The biggest bug-fix and optimization pass in Rubylight's history.** Rubylight 7.9.1 sweeps every layer of the Windows host—capture, GPU conversion, encoding, Frame Warp v2, congestion control, audio, input, virtual drivers, WebRTC browser streaming, Internet Play, and the web console—landing over 220 targeted fixes that eliminate CPU busy-spins, lock stalls, VRAM leaks, recovery blind spots, and security edge cases from end to end.
+
+#### Highlights
+
+- **Zero-spin WebRTC & browser streaming.** Eliminated a permanent 100% CPU busy-spin on the real-time WebRTC input thread during `/play` and `/guest` sessions, fixed a browser `Gamepad` spread bug that killed gamepad input and menus on menu open or alt-tab, restored full relative mouse deltas in `MoveQueue`, and stopped slow or brief guest dips from permanently ratcheting down everyone's shared bitrate.
+- **Steadier Frame Warp v2, congestion control & GF(2^16) recovery.** Fixed Frame Warp v2 stillness covariance windup and ghost-lock gain jumps after menus or cutscenes, wired GF(2^16) FEC loss feedback end to end so adaptive bitrate, adaptive FEC, adaptive pacing, and audio redundancy stay active (including high-bitrate PyroWave), and fixed sticky overuse cuts, permanent pacing-ceiling locks, and LTR reference-slot thrashing at high refresh rates.
+- **Cleaner capture, encoding & GPU pipelines.** Fixed early-block sender backlog undercounting and AMD AMF pre-analysis lookahead/service-time tracking, moved 30-second HDR ICC disk reads and RTX HDR NVAPI polling off real-time video and input threads, switched pointer/Couch Menu uploads to multi-slot rings, fixed a copy-mode VRAM leak on reshape, and hardened the global HDR Vulkan layer so it never breaks surface probing in other apps.
+- **Snappier input, audio & virtual drivers.** Fixed fast key-rollover control-loop spins and modifier leaks on rapid/OSK typing, preserved held buttons across automatic USB/IP controller handoffs, eliminated host crashes in the DSU motion server, made Couch/Party Audio host speaker mirroring event-driven, and hardened virtual display, virtual gamepad, and USB/IP driver lifecycles and self-repair.
+- **Hardened security, faster library syncs & rock-solid setup.** Closed a SteamGridDB URL host-bypass SSRF and user-impersonation gaps in Playnite cover conversion, sped up large Steam/Playnite library syncs and Native API auth, protected active streams from Tokio worker starvation and teardown races, and fixed driver repair on LAN-bound hosts.
+
+#### Fixes
+
+**Streaming, capture & encoding**
+
+- **Encoder backlog & AMD AMF pacing.** Fixed early-block video sending undercounting two overlapping frames as one, fixed AMD AMF startup surface limits for pre-analysis lookahead depths 4–7, and prevented a single fast black or loading screen from permanently latching extra encode queue depth.
+- **Video-thread stalls eliminated.** Moved 30-second HDR calibration ICC disk reads and 250 ms RTX HDR foreground/NVAPI polling off the real-time video and control threads, switched pointer and Couch Menu GPU uploads to multi-slot rings, cached WGC client-area window crops instead of querying DWM every frame, and replaced the per-frame GPU-busy mutex with an atomic read.
+- **Clean sliced-frame aborts & PyroWave stability.** Sliced frames now abort FEC encoding and transmission immediately on stop or abandonment, PyroWave teardown wakes its workers cleanly without lost-wakeup delays, PyroWave VRR moving scenes skip redundant full-frame hashing, and repeat frames no longer cause fresh frames to overshoot the wire budget.
+- **GPU & driver hygiene.** Fixed a copy-mode indirect-display VRAM leak on reshape/renewal, flushed D3D11 retained snapshots before returning swap-chain surfaces to DWM, serialized startup PyroWave probing against newly launched streams, prevented concurrent Desktop Duplication startup races, and restricted the global HDR Vulkan layer to hook only extensions actually enabled by each app's instance.
+
+**Frame Warp v2, pacing & loss recovery**
+
+- **Frame Warp v2 stability & responsiveness.** Added excitation-gated forgetting and clean lock clearing so standing still in menus or cutscenes cannot wind up covariance or cause a sudden warp jump on the next camera twitch, precomputed stick integrals and moved heavy fitting off the host lock, and fixed mismatched gain scaling on mid-stream resolution changes.
+- **Closed-loop GF(2^16) & LTR recovery.** Wired GF(2^16) FEC status feedback (`0x5502` / `0x5539`) into host adaptive bitrate, adaptive FEC, adaptive pacing, audio redundancy, and keyframe-loss diagnostics (preventing false "decoder stuck" reports under real packet loss), coordinated LTR acknowledgments with client decode submission, and fixed high-refresh LTR slot-0 traps that forced unnecessary full keyframes.
+- **Adaptive bitrate & FEC recovery.** Made delay-based overuse detection edge-triggered during queue drain so transient Wi-Fi spikes do not compound bitrate cuts, removed synthetic bottleneck echoes that locked pacing ceilings for the rest of a session, let boosted host FEC step back down on low-packet-rate streams, and accounted for actual negotiated Hi-Res PCM bitrates in stream budgets.
+
+**Browser streaming & web console**
+
+- **Browser `/play` and `/guest` gameplay.** Fixed the permanent 100% CPU busy-spin on the real-time WebRTC input thread, fixed WebIDL `Gamepad` release copying so opening menus, hiding tabs, or blurring the window no longer kills gamepad input, summed relative mouse deltas per frame in `MoveQueue`, added `playoutDelayHint = 0` for guests, and separated WebRTC keyframe gating by drop epoch so stale P-frames never precede a recovery keyframe.
+- **Fair guest rooms & low-jitter WebRTC media.** Guest bandwidth estimation now honors `bitrate_adaptation = off` and restores bitrate when a slower guest leaves, RTX NACK retransmissions send unpaced with priority, idle frame pacing anchors to true wall time without a 1 ms shift, and sealed WebRTC pairing preserves its challenge nonce across stray authentication attempts.
+- **Web console & Native API.** Fixed overlapping Maintenance panel polling timers, ensured turning Steam ON syncs Steam games immediately, invalidated cached `/stream` video rects whenever banners or toolbars resize above the player, fixed the ROM-profiles settings row layout, cached API token catalogs/patterns (matching HTTP methods case-insensitively) and paired client DER certificates, guarded refused file uploads from starving the transfer pacer, and streamed Native API downloads and hub snapshot ETags without double copies.
+
+**Audio, voice & Stream DVR**
+
+- **Party Audio & host speaker mirroring.** Added generation checks to Party Audio voice slots so rapidly reused slots cannot cross-inject microphone audio, tightened consumer ring-buffer drift bounds, upgraded host speaker mirroring to event-driven WASAPI with proactive low-water silence padding and non-hanging timeout recovery, and fixed Night-mode audio DSP gain spikes when toggled rapidly.
+- **Hi-Res PCM, Opus & audio routing.** Fixed Hi-Res PCM post-stall capture buffer bounds, Opus in-band FEC frame-length handling, saved audio-format `cbSize` validation, high-resolution post-stall audio burst pacing, and audio-route lock ordering during watcher notifications and virtual-audio driver installs.
+- **Stream DVR.** Continued evicting older instant-replay clips when needed to satisfy the free-disk floor, avoided synchronous encoded-bitstream clones on the video thread while armed, signaled in-band discontinuities whenever raw or sliced P-frames drop before tapping so recordings wait cleanly for the next keyframe, and gave write-check probes unique temp paths.
+
+**Input, controllers, DSU & USB forwarding**
+
+- **Keyboard, mouse, touchpad & Direct-UDP input.** Fixed fast overlapping key-rollover control-loop busy-spins and Shift/Ctrl/Alt modifier leaks on rapid/OSK typing, kept synthetic modifier-wrapped non-HID keys atomic, tracked Direct-UDP neutral-axis fences independently per axis so button presses cannot leave sticks stuck, enforced monotonic Precision Touchpad scan times on burst reports, and hardened local-input takeover across desktop switches.
+- **Controllers, DSU & virtual drivers.** Fixed panicking timestamp subtractions that could crash the DSU motion server and host process, stopped 1,000 Hz DSU wakeups when no emulator is subscribed, preserved held inputs across automatic USB/IP DualSense/Steam Deck/Switch 2 handoffs, deduplicated DualSense HID audio reports, kept retiring virtual HID slots locked until deletion finishes, stopped the Steam Controller keepalive loop from spinning on wait errors, and bounded legacy virtual gamepad teardown waits.
+- **USB forwarding & USB/IP Repair Doctor.** Host shutdown now waits briefly for active USB/IP detach relays to finish before exiting, USB/IP Repair Doctor runs its installer inside a kill-on-close Job Object and continues past early service-start failures on disabled PnP devnodes, and repair eligibility no longer conflicts with pending reboot states.
+
+**Display management, library, security, Internet Play & setup**
+
+- **Displays & recovery.** Fixed the 1-byte offset bug in VESA E-EDID 1.4 display range-limit parsing, moved the display-recovery journal mutex to the machine-wide `Global\` namespace across Fast User Switching, cleared stale markers when adopting crashed display/HDR state, prevented snapshot restores from colliding with preserved concurrent virtual displays, and narrowed global display locks during creation and teardown.
+- **Security, config, backup & migration.** Hardened SteamGridDB cover URLs against backslash host-bypass SSRF, routed Playnite cover conversion through user-impersonated reparse-safe reads, normalized quoted guest permissions, stripped secret keys during `secrets: false` backup restores, tightened support-bundle secret redaction, kept legacy host migrations strictly read-only on source directories, and fixed corrupt paired-state copy recovery, config comment/quote parsing, and exFAT/FAT32 game-settings restores.
+- **Library syncs, co-op, Quick Suspend & launchers.** Fixed Playnite named-pipe truncation on large (>2–3 MiB) libraries, capped/cached Steam `appinfo.vdf` parsing and drastically reduced Steam artwork sync syscalls, preserved hand-edited synced games on uninstall/aging, fixed Quick Suspend parent/child ordering under Windows PID reuse, reduced Lossless Scaling and launch-curtain process polling overhead, and stopped Neural Rendering eligibility checks from reading whole game executables into RAM.
+- **Internet Play, Wake Relay, setup & Windows service.** Fixed IPv4 unicast Wake-on-LAN and IPv6 link-local wake-relay boot checks, pruned unreachable address families in STUN discovery, ran bucketed and legacy DHT lookups/publishes concurrently, enforced Internet Play punch freshness unconditionally, accounted for outer IPv6 headers and tunnel overhead in tunnel MTU/rate calculations, fixed `setup --repair-drivers --now` on LAN-bound hosts, advanced Windows service `StopPending` checkpoints during long shutdowns, and prevented timed-out crash dumps from deadlocking fatal panics.
+
+<details><summary>Under the hood</summary>
+
+**Capture, encoding, GPU compute & virtual drivers**
+
+- Tracked distinct wire frame numbers for transmitting vs newly opened early-block frames in `video_send/slot.rs` so overlapping frames report backlog `2` instead of `1` against the 2-frame in-flight limit.
+- Added an explicit early-stop signal in sliced video `StreamedFrame::push` / `push_blocks` emit closures (`inline_send/sliced.rs`, `video_send/streamed.rs`) so abandoned or stopped sliced frames halt FEC encoding and UDP transmission immediately.
+- Moved `hdr_profile::peak_luminance` ICC/ICM disk reads onto an asynchronous background refresh so real-time video and shared ENet control threads always read cached peaks non-blockingly.
+- Locked pending/ready mutexes before condition-variable notifications in `pyrowave_send::Sender::drop` and re-checked stop state inside the lock to eliminate 250–500 ms teardown stalls.
+- Guarded `capture_worker` cursor-policy and target-list pruning with atomic revision counters, combined `extends_capture` and `pacing_snapshot` under a single `Latest::state` lock, added single-flight startup placeholders per `CaptureKey` to serialize Desktop Duplication creation, and fixed `AdmissionWait::Capture` spurious-wake bounces and consumed-wake delays on pending IDR or dirty Couch Menu overlays.
+- Updated inline sliced sending to call `trim_recycled_block`, emit roaming `new_route` warnings, and record abandoned packet counts; reused route/pacing state across inline handoff and send without cloning the packetizer; used effective tunnel-capped packet sizes in tunnelled PyroWave demand/pacing math; and switched armed DVR video tapping to reference-counted bitstream buffers with in-band discontinuity signaling whenever raw or partial sliced/joined P-frames drop before reaching the tap.
+- Fixed AMD AMF `startup_limit` in `encoder_backlog.rs` (`(depth + 1).max(4).min(AMF_SURFACE_LIMIT)`) for pre-analysis lookahead 4–7 and replaced the non-decaying all-time minimum `service_time` latch with rolling/decaying tracking.
+- Dispatched only `needed = (count - 1).min(workers)` workers in `packet/parallel.rs` (`Pool::for_each_with`) instead of waking idle threads when `count == 2`; added coarse/early-exit sampling to PyroWave `DetailFec::observe` on VRR/fractional frames (keeping `sample_mask` adapting cleanly after small late frames); accounted for intervening repeat frames in PyroWave `Interval::next`; and passed `fec_gf16` into `WireBudget::minimum_encoder_kbps`.
+- Flushed D3D11 retained-snapshot `CopyResource` work before returning IddCx swap-chain surfaces in `rubylight-vdisplay`, batched D3D12 ring + retained-snapshot copies into a single `ExecuteCommandLists` submission, validated `u64::MAX` (`INVALID_HANDLE_VALUE`) in `SetHardwareCursorRequest`, rejected `clock_10khz == 0` in virtual EDID detailed timing descriptors, and propagated `disarm_ddi` results in `clear_hardware_cursor_local`.
+- Converted `compute/convert.rs` pointer uploads and `compute_menu.rs` Couch Menu uploads to multi-slot upload rings; poisoned `slot.fence = u64::MAX` before `compute.execute` in `FrameWarpGpu::submit` and preserved stuck fences in `compute_hdr_stats::executed`; evicted `Handoff::imported` textures in `idd_push` copy-mode `reshape`/`Renew`; incremented `cache_epoch` and dropped `Compute::opened` before releasing evicted COM refs in `Handoff::drop`; attached `present_timing::Stamper` to the input desktop and cleared stale foreground PIDs on null HWND; cached WGC client-area window crops to eliminate per-frame DWM ALPC calls; validated non-null/non-negative `AVPacket` pointers/sizes in `ffmpeg::Codec::drain`; and released `AMFSurface*` on `validate_surface` failure in AMD Direct Capture.
+- Validated instance handles and per-instance enabled extension hooks in `rust/vulkan-layer` (`vkGetInstanceProcAddr` / `vkGetPhysicalDeviceProcAddr`) before returning hook pointers.
+- Checked active sessions after publishing standard codecs and acquired `optional_probe` before startup PyroWave probing; switched RTX HDR 250 ms tuning off blocking `current_app.lock()` and off the video thread; and moved `LAST_GPU_BUSY` telemetry to a lock-free atomic.
+
+**Frame Warp v2, congestion control, FEC & cross-boundary transport**
+
+- Added excitation-gated directional forgetting to Frame Warp v2 RLS (`rls.rs`, `rls_joint.rs`) and cleared `locked`/`warm_locked` whenever `best` clears; precomputed `StickIntegrals` and moved heavy v2/lens fitting off `FrameWarpHost` lock without running redundant legacy `Lens` alongside `LensFast`; cached previous thumbnail histograms/block means using fixed stack arrays in `scene_change`/`motion::measure`; rescaled `V2State` thumbnail gains by `new_thumb / old_thumb` on dynamic resolution changes; and updated stored picture dimensions when saving locked v2 priors.
+- Wired GF(2^16) FEC status feedback (`0x5502` / `0x5539`) end to end so host audio redundancy, `HostAdaptiveFec`, `LinkRate` (including PyroWave + GF(2^16)), adaptive burst pacing, and keyframe-loss storm diagnosis all stay active under loss; coordinated host LTR confirmation with client post-gate/post-submit `0x0350` acknowledgments; fixed LTR candidate cost evaluation, high-refresh slot protection, and `self.pending` cleanup on `invalidate()` fallback.
+- Reset `Trendline::usage` to `Normal` on non-firing overuse updates during queue drain; stopped pushing synthetic bottleneck pacing echoes on clean groups and cleared bottleneck state on stale-feedback reset; preserved clean-packet accumulation across `HostAdaptiveFec::tick` windows; fixed `ClientFec::observe` report bucketing and log-space `tail()` underflow; switched `Performance` timestamp deltas to `saturating_duration_since`; used `negotiated_audio_kbps` in `stream_policy::share_breakdown`; clamped zero divisors in `network_pacing.rs`; used `saturating_add` in `LinkRate::on_status`; added bounded decay to `LinkRate::encoder_floor`; fixed `SentLog::drain` seq-lock ordering for non-TSO architectures; and set `Negotiated::webrtc` `launch_fec = 0`.
+- Coordinated `performance` and `stutter` snapshots in `Stats::stutter_window`; dropped `automatic_pacing` mutex before logging/warning; stored `audio_redundancy_active` under lock, refreshed `fec_split` when adaptive FEC decays to baseline, and snapshotted `ClientFec` params outside the 1,020-shard search; pre-constructed `LessSafeKey` per session in `RoamTable`; and included `TUNNEL_OVERHEAD` and outer punched IPv6 address-family checks in `inline_send` and `video_send/mtu.rs`.
+
+**Audio, voice & Stream DVR**
+
+- Guarded `Night::resume` against near-zero `total_db` cancellation and clamped rescaled `leveller_db`/`compressor_db`; tightened `PartyVoiceSlot` consumer drift bounds with post-read write-position checks; added monotonic `AtomicU64` generations to `PartyVoiceSlot` / `PartyTap` to prevent ABA slot cross-injection.
+- Switched `CouchMirror` to event-driven WASAPI (`AUDCLNT_STREAMFLAGS_EVENTCALLBACK`), proactive low-water silence padding, proper `IAudioClient`-before-event drop ordering on setup errors, and generation-gated detached thread journal/recovery cleanup so timed-out workers cannot clobber newer active mirrors; dropped `audio_route::ACTIVE` before restore-watcher notifications and multi-second driver installs, preserved pending `capture_before` recovery journals across `apply_virtual_format` while stripping `capture_before` under `JOURNAL_FILE` whenever `MicrophoneRoute` owns recording, and serialized format-failure rollback under `ACTIVE` and recovery reads under `JOURNAL_FILE`; used actual output sample rates in `CaptureSamples::read_into` jitter bounds and `AudioClock` cadence diagnostics; used `self.frames` for Opus in-band FEC decode; validated `WAVEFORMATEX::cbSize` before COM `SetDeviceFormat`; paced post-stall audio drains via the waitable `Timer`; exited `mic::keep_gain` when gain is absent and cached legacy CBC mic keys per launch; and kept `audio_app_route` sweep deadlines, cached watched exes, and unlocked error-path process scans.
+- Continued evicting `ClipKind::Replay` entries in DVR quota planning until the free-disk floor is satisfied; used unique `.write-check-{pid}-{seq}` paths and age-gated sweeps in `dvr_store`.
+
+**Input, controllers, virtual drivers, DSU & USB forwarding**
+
+- Replaced panicking `Instant::duration_since` with `saturating_duration_since` in DSU `Clients::subscribers`/`prune`; gated `dsu::observe` wakeups on an `AtomicBool` subscriber flag outside the state lock; and swept all cleared session slots in DSU `Slots::apply`.
+- Tracked per-axis expiry arrays (`[[Option<Instant>; 4]; 16]`) in `StreamFences::note` so button presses no longer clear active neutral thumbstick/trigger fences early.
+- Ordered `deferred_key_releases` by due time and flushed pending batches plus wrapped deferred modifiers before injecting new keypresses; kept `with_modifiers` atomic via `SendInput` for non-HID targets; coalesced virtual HID mouse ops with unapplied-suffix fallback; added a sleep/resume reopen grace window for virtual HID Precision Touchpad; cleared `plugged` on mid-stream USB/IP mouse disconnects; and enforced signed-modular monotonic scan times in `PrecisionTouchpad::scan_time`.
+- Preserved held gamepad states across virtual HID to USB/IP DualSense/Steam Deck/Switch 2 handoffs; deduplicated `DualSense::hid_output` audio-pending flags; eliminated per-ms heap allocations and `powf` calls in DualSense USB/IP iso handling; checked served endpoints in USB/IP `report()` `more_ready`; filtered ASCII bytes in `SteamDeck::new` serials; kept `rubylight-vgamepad` virtual HID slots in `Stopping` until device deletion finishes and exited `sc26_loop` cleanly on `WAIT_FAILED`; released `SLOTS`/`STRANDED` locks before stranded unplugs, kept `profiles`/`active` consistent on unplug error, and cleared `guide_override` on last disconnect; bounded legacy virtual gamepad notification teardown waits with a reaper thread; fixed `usbip_pad` stdout/stderr pipe draining; rate-limited unmapped paddle warnings and moved `GamepadThread` init outside `SEND_ORDER`; fixed `Hotkey::register` timeout cleanup; throttled UIA `ValuePattern` text-focus fallbacks; fixed `local_input` desktop-switch retries, pre-throttle `GetRawInputData`, error-cache poisoning, and `RIDEV_DEVNOTIFY` eviction; moved cursor blank-check and shrink/encode outside `ClientCursor` lock; and recognized controller-0 release in co-op pad routing while controller 1 is active.
+- Awaited active USB/IP detach relays during host shutdown (`h.usb.wait_drained`); wrapped `usbip_doctor` bundled installer runs in a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object with bounded pipe draining; continued past non-fatal `StartServiceW("usbip2_ude")` failures on disabled PnP devnodes; set `can_repair = false` when `RestartRequired`; and used checked multiplication in shared `usbip::iso_descriptors`.
+
+**WebRTC, Web Console & Native API**
+
+- Armed WebRTC `Core::wait` stale deadlines only for channels holding active state using `max(channel + STALE_AFTER, latest + OVERALL_STALE_AFTER)` and filtered owner pad watchdog checks strictly to owner pads; replaced `{ ...pad }` spread on browser WebIDL `Gamepad` objects with explicit property copying (`releasedPad()`) and scheduled `requestAnimationFrame` before polling with error isolation.
+- Respected `bitrate_adaptation` in guest BWE and recomputed `owner_target.min(min_guest_bwe)` on updates and disconnects; added monotonic drop-epoch keyframe gating in WebRTC media queues; summed relative `'mouse-move'` deltas in `MoveQueue` with backpressure ordering; anchored idle `SendQueue::fill_batch` against true `now`; sent `VIDEO_RTX_PT` unpaced with priority; deferred `GuestInbox` JSON parsing until queue eviction is needed; snapshotted `challenge.nonce` into `PendingPairing` and rejected `authenticate` while pairing is pending; added `playoutDelayHint = 0` to `GuestStream`; ran `routed_link` via `spawn_blocking` and fixed PC-owned guest room stream counts; sliced AV1 frames with leading temporal delimiters without double copies; and deserialized WebRTC input/gamepad JSON directly into typed enums with `match`-based key lookup.
+- Normalized quoted guest config keys (`guest_join`, `guest_default_permission`), checked 45 s approval expiry and device deduplication in `multiclient::Guests`, and gave answered requests their own cleanup grace window.
+- Cached `token_catalog()` and pre-parsed token hashes/scope regexes in memory (matching HTTP methods case-insensitively against the offered catalog and deduplicating `scope.path` on issue); cached parsed client DER/fingerprints in `PairedState::client_by_certificate`; skipped/bounded refused file-upload drains; streamed Native API downloads directly with disconnect-aware pacing; stream-hashed `/api/native/v1/hub/snapshot` ETags in one pass; checked console TLS certificate validity windows on load; and used constant-time comparison for 256-bit power confirmation tokens.
+- Guarded Maintenance panel `setTimeout` loops against overlapping refreshes; fixed `LauncherSources.svelte` Steam toggle immediate sync; cached DOM rects (invalidating cached `<video>` rects in `Stream.svelte` when banners or toolbars shift vertical layout) and removed per-frame `JSON.stringify` pad comparisons in browser clients; and fixed `SettingRow.svelte` `'rom-profiles'` grouping and `hasCoverApiKey` propagation.
+
+**Display management, session lifecycle, library, security, Internet Play, setup & tooling**
+
+- Fixed 1-byte shifted offsets in VESA E-EDID 1.4 `0xFD` Display Range Limits parsing; moved the display-recovery journal mutex to `Global\`; cleared `stale` and stamped current host PID on adopted display/HDR recovery entries; kept prior `VirtualDisplay` registration in `OWNED` on `maintain()` rollback; prevented `Snapshot::restore_excluding` from colliding at `(0, 0)` with preserved concurrent/remote displays or leaving zero active displays at `(0, 0)` (with case-insensitive display ID matching); returned early in `remote_display::disconnect` when nothing was removed; narrowed `DISPLAYS`/`SETTINGS`/`OWNED` mutex scopes while keeping expiring display guards registered in `SETTINGS` across Win32 `restore_settings` and `display_recovery::release` until `display_lock` releases; fell back to calling-thread execution if `on_input_desktop` thread spawn fails; slept until `retry_at` in `Retained::create_options`; gated `DisplayRecoveryRetry` checks on backoff; combined Radeon profile `gpu`/`panel` queries into one worker call; checked `RUNDOWN_MAX` before `DuplicateHandle` and validated `PosterBitmap` buffer sizes; and collected all active sessions' outputs (ignoring `Off` session images) in multi-session `CurtainState`.
+- Respected `launch_owns` in `Machine::stopping()`; coordinated wedged-teardown reaping with `launch_transition`; offloaded blocking NVHTTP/pairing/probe/updater/maintenance/neural work onto `spawn_blocking`; made `--creds` edit only credential/revocation state without running `Host::load`; batched disconnect `paired.json` updates into one write; ran full teardown hooks in `replace_launch_app`; centralized host-busy guards across power, updater, golden display, and backup restore; canceled stalled launches from tray Stop/Quit; added RAII reset to `AutoLockWatch`; computed Quick Suspend freeze depth from true process-tree roots using a single snapshot and unlocked bounded helper waits; validated process start times in Steam and background-window trackers; shared one process/window snapshot across launch-focus/curtain/watch ticks; throttled `adopted_running()` outside `current_app` lock; improved Lossless Scaling negative PID caching, persistent-launcher retargeting, active-owner-tracked bounded/serialized startup journal recovery (skipping live sessions), `apply_game` rollback, and cleanup; unlocked RTSS `limiter::STATE` around external IPC and replaced 2 ms pipe polling; parsed PE import tables instead of reading whole `.exe` files in Neural eligibility checks, serialized cold Neural probes, and avoided double-walking identical folders while always walking game folders with full anti-cheat scan depth across junctions; normalized `..`/duplicate separators and required drive roots in co-op path checks, honored `OWN_STATUS_TTL`, and cached COM automation / hoisted ACL setup out of co-op retry loops.
+- Validated SteamGridDB cover URLs strictly against backslash host-bypass SSRF; routed Playnite cover conversion through user-impersonated reparse-safe reads; fixed Playnite named-pipe `MAX_PENDING_BYTES` double-counting and switched to overlapped event waits; unlocked `LaunchState` during Playnite process scans; capped, cached (preserving already-cached hits across 256-entry evictions and concurrent stamp rotations), and bounds-checked Steam `appinfo.vdf` parsing; precomputed validated Steam artwork directories and merged portrait/hero passes; checked `.meta` before reading Steam covers (tracking `portrait=ok`/`portrait=pending` so fallback covers past the per-pass Store budget still upgrade to 600×900 portraits on later syncs), serialized syncs, and added error backoff; removed duplicate Steam scans and unlocked cold discovery caches; ran `hand_over()` before pruning uninstalled/aged apps in third-party launcher and Playnite sync; eliminated quadratic sync/reorder loops and full DOM `catcache.bin` parses; fell back from `hard_link` to `rename` on exFAT/FAT32 in game-settings restores; fixed legacy pacing override migration, read-only migration imports, config comment/escaped-quote parsing, `null` per-device app overrides and uppercase `'X'` resolution parsing, corrupt `paired` copy-fallback reset, `secrets: false` backup stripping and disk-staged rollback, `log_redact` secret patterns and 5-part OIDs, linear `session_history` pruning, streaming opaque clipboard PNG encoding, clipboard UTF-16 limit/ANSI `DROPFILES`/single-open image probing, clipboard file-paste sequence tracking and disconnect cancellation, DER-based invite pairing matching, and cached webhook secrets.
+- Fixed IPv4 unicast Wake-on-LAN and IPv6 link-local `scope_id` wake-relay boot probes; pruned unreachable address families in STUN discovery; ran bucketed and legacy DHT lookups/publishes concurrently; enforced punch timestamp freshness unconditionally on Internet Play host slots; replaced the 128-word tunnel anti-replay shift with an O(1) ring buffer; added persistent-error backoff in tunnel loopback forwarding; fixed plain audio RTP sequence numbering and control AEAD AAD alignment; removed redundant second boot UPnP discovery rounds, reused a shared UPnP HTTP client, avoided repeated wake-relay ACL rewrites and double interface scans in invite creation, throttled updater download locking, and initialized startup logging early.
+- Fixed `setup --repair-drivers --now` idle checks on LAN-bound hosts; snapshotted held TCP/UDP ports once in side-by-side port selection; fixed `TOKEN_USER` alignment and `oem*.inf`/registry-loop hygiene in setup; guarded null `lpSockaddr` and switched interface/WoL scans to `GetIfEntry2Ex(MibIfEntryNormalWithoutStatistics)`; hardened Windows Firewall diagnostics (`VARIANT` type, active enabled profiles, TCP/UDP protocol); advanced Windows service `StopPending` checkpoints during shutdown; avoided deadlocking fatal panics after timed-out crash dumps; preserved PowerShell stderr in wake helpers; and fixed `look_probe` deadline tracking and `gpu_load` empty-sample guards.
+- **Diagnostics, tooling & test hygiene:** Added comprehensive host-to-Nightjar protocol contract tests (GF(2^16) feedback, LTR ack + re-anchor gating, Direct-UDP fences, capture-clock sync, Hi-Res PCM, and 7.x control extensions) and replaced flaky wall-clock test sleeps; forwarded `BUTTERPOLLO_TIMING_RECORD`/`RUST_LOG` into elevated E2E runs; fixed sibling-directory escaping and UTF-8 slicing in WebRTC test helpers; guarded all mutating `tools/release_prep.py` steps against prior errors; terminated hung SSH stepper processes before closing stdout in `linkspeed.py`; and fixed hardware-check runner flags, artifact-name collisions, relative path resolution in `focus_ab.py`, and handle/process cleanup across release and hardware A/B harnesses.
+
+</details>
+
+## New in 7.9.0
+
+**Hibernate your PC from paired devices, exact fractional refresh rates, and steadier frame capture.** Rubylight 7.9.0 adds Hibernate PC support, applies exact 59.94 / 119.88 / 23.976 Hz display modes, and cleans up occasional repeated capture frames and USB forwarding edge cases.
+
+#### What's new
+
+- **Hibernate PC from paired devices ([#268](https://github.com/RamazanKara/Rubylight/issues/268)).** Devices granted **Sleep and hibernate PC** can now hibernate an idle PC whenever Windows has full hibernation enabled, including Modern Standby laptops where Sleep PC is unavailable.
+
+#### Fixes
+
+- **Fractional refresh rates.** Virtual and physical displays now apply exact 59.94, 119.88 and 23.976 Hz modes when requested instead of rounding to 60, 120 or 240 Hz, keep fractional frame limits across reconnects, and restore physical displays accurately back to 60.00 Hz when a stream ends.
+- **Frame pacing.** Fixed occasional repeated frames when Windows Graphics Capture delivers two updates of the same game frame.
+- **USB forwarding ([#264](https://github.com/RamazanKara/Rubylight/issues/264)).** Fixed USB/IP configuration queries for dongles that stall standard reads and prevented stale replies from a closed connection from affecting a new client.
+
+<details><summary>Under the hood</summary>
+
+- Added the additive v1 native API endpoint `POST /api/native/v1/power/hibernate`, capability `power.hibernate` (gated on `HIBERFILE_TYPE_FULL`), and webhook event `power.hibernate`. Power confirmation tokens are scoped to the actions each device is allowed to run.
+- Tightened refresh-rate matching to a 5 mHz tolerance for explicit fractional requests and symmetric restoration, added exclusive virtual-display lease retiming for integer-to-fractional RTSP refinements, and routed live FPS virtual-display retiming through the display lease with a per-display generation counter.
+- Updated `butterpollo-media-policy` capture admission to wait out non-updated duplicate Windows Graphics Capture callbacks before claiming the next slot, while still flushing final frames if the source goes idle.
+- Tagged USB/IP links and writers with a monotonic client generation in `butterpollo-input-policy` and answered host `GET_CONFIGURATION` requests from tracked device state.
+
+</details>
+
+## New in 7.8.10
+
+**Smoother camera pans at 60 fps on a 120 Hz screen.** Rubylight 7.8.10 fixes a timing glitch that could make motion hitch even while the frame counter held steady.
+
+#### Fixes
+
+- **Frame pacing.** When a game runs at 120 fps and you stream at 60 fps, Rubylight could repeatedly skip a source frame while trying to line up with a fixed 120 Hz display. The fix applies automatically with clients that report display timing.
+
+<details><summary>Under the hood</summary>
+
+The host now checks whether moving capture by one source frame actually gave the client more time before the next refresh. If the display deadline moved by the same amount, Rubylight stops repeating that adjustment and keeps tracking clock drift.
+
+</details>
+
+## New in 7.8.9
+
+Rubylight 7.8.9 fixes a repeated Radeon driver warning and restores your Windows scaling choice when you reconnect.
+
+#### Fixes
+
+- **Radeon.** Starting an AV1 stream no longer triggers the false driver update prompt reported on the RX 9070 XT (#283).
+- **Virtual displays.** Choosing **Keep** leaves your Windows scale alone again. Since 7.8.6, reconnecting could reset a 1440p display to 175%. Choose **Recommended** for automatic scaling by resolution. A scale requested by Nightjar still takes priority. Thanks to **Jason Tsorlinis** (@jtsorlinis, #282).
+
+<details><summary>Under the hood</summary>
+
+Rubylight now sets the AMD encoder’s lookahead depth only when the driver reports that pre-analysis is active.
+
+</details>
+
+## New in 7.8.8
+
+Rubylight 7.8.8 improves stream recovery when an encoder falls behind and makes it easier to check the picture format negotiated with your device.
+
+#### What's new
+
+- **Live colour format.** Home and copied diagnostics show the stream’s bit depth and whether it uses 4:2:0, native 4:4:4 or packed 4:4:4. Thanks to **Ben Clarke** (@bclarke123, #272).
+- **Stream details on phones.** The format now has a full line below the cover. Opening the details takes you to the device shown on Home, even as another device disconnects.
+
+#### Fixes
+
+- A stream can recover when the encoder stops returning frames on a still desktop.
+- An AMD encoder with a full queue can drop a late frame while keeping the frames needed for recovery.
+- The on-screen keyboard can open again after you disconnect while a text field is gaining or losing focus.
+- A still picture no longer makes the time from presentation to transmission look longer than it was. The timing breakdown also includes encoding time from older hosts.
+- If the NVIDIA output worker stops after a driver error, Rubylight now reports the original error more reliably.
+
+<details><summary>Under the hood</summary>
+
+- The NVIDIA encoder avoids redundant texture checks and reuses conversion settings. Its output worker skips unnecessary locks when there is no bitstream to collect.
+- When Rubylight confirms a direct Ethernet connection at both ends, regular video frames can start with 10% error correction. Recovery frames and explicit settings keep their usual protection.
+- Delay-based congestion control waits for valid timing feedback before tracking individual packets.
+
+</details>
+
+## New in 7.8.7
+
+Rubylight 7.8.7 limits display changes after a Windows device failure and picks up controls held while a virtual USB DualSense connects. Help & diagnostics now tells you where to look when a stream says 60 fps but motion still stutters.
+
+#### What's new
+
+- **A closer look at stutter ([#267](https://github.com/RamazanKara/Rubylight/issues/267)).** The log analysis in **Help & diagnostics** now tells you when the game or desktop produced too few new pictures and when capture from a virtual display fell behind. Repeated pictures can keep the stream counter at 60 fps while the game looks choppy. The report suggests what to check during play, including the game's frame cap and the display refresh rate.
+- **A separate diagnosis for network delay.** When video backs up and Rubylight lowers the bitrate, the report now explains why you can feel input lag even if every packet gets through. It suggests pausing other transfers and comparing the same scene.
+
+#### Fixes
+
+- **A monitor that keeps coming back on during an exclusive stream ([#263](https://github.com/RamazanKara/Rubylight/issues/263)).** If Windows reports a device failure while saving the exclusive display layout, Rubylight stops repeating the save. It limits attempts to switch a returning monitor back off and warns you on the stream card if it stays on. Your display choice and desktop recovery information are preserved.
+- **Held controls work as soon as the USB DualSense connects ([Nightjar #346](https://github.com/RamazanKara/nightjar/issues/346)).** With the USB DualSense profile selected, you no longer have to let go and press again if you were holding a button, trigger or stick while Windows was connecting the virtual controller. A button you already released stays released.
+- **Packet loss advice covers Ethernet too.** A growing queue could be mistaken for packet loss. When the log does show missing packets, the suggested checks now include link speed and cabling at both ends of a wired connection, alongside the Wi-Fi checks.
+
+<details>
+<summary>Under the hood</summary>
+
+- **Exclusive display recovery.** Saving a layout can apply the display mode again. After Windows error 31 (`ERROR_GEN_FAILURE`), Rubylight leaves a monitor on the third time it comes back within five minutes, even if Windows refused an earlier attempt to switch it off. Each monitor has its own count. Rubylight waits through the secure desktop and keeps any earlier saved layout available for restoration.
+- **Controller startup.** The virtual USB DualSense starts with the latest state received from the client, including Back-to-Home and Guide. Disconnecting, parking the controller or failing to attach it clears the pending state.
+
+</details>
+
+If you play with Nightjar, [Nightjar 7.8.4](https://github.com/RamazanKara/nightjar/releases/tag/v7.8.4) also fixes choppy windowed playback on high-refresh Windows displays and speeds up browsing large game libraries.
+
+**Tested.** The full local checks, `rust\build.ps1` and Windows CI passed. On the Radeon RX 7900 XT release PC, the signed build passed the upgrade, display and protocol checks and [all 11 streams](https://github.com/RamazanKara/Rubylight/releases/download/v7.8.7/VALIDATION.json), including HEVC at 120 and 144 fps and PyroWave HDR 4:4:4. The receiver decoded 10,192 frames with zero decode errors. The [Moonlight laptop check](https://github.com/RamazanKara/Rubylight/releases/download/v7.8.7/REAL-CLIENT.json) received 120.15 fps with AV1 and 120.27 fps with HEVC in HDR. The exclusive display tests at 2408 × 1506 ran at 60 and 120 fps on Radeon. The retry loop in #263 is fixed. The original RTX 5090 device loss still needs confirmation.
+
+## New in 7.8.6
+
+Rubylight 7.8.6 is a hardening and polish release from a full codebase audit: streams recover instead of wedging, encoder and tunnel pacing stop wasting frames, setup says plainly what it did, and the console, tray and couch menu ask before destructive actions. Internet play now works over IPv6-only networks, browser guests get trickled ICE, a shared bandwidth budget and honest codec errors, and a creator's pairing secret no longer crosses the LAN in clear text.
+
+#### What's new
+
+- **The couch menu can change picture settings.** Its Radeon page lists the driver's toggles, choices and sliders by name and writes them through the same journaled path as the console (permission rechecked at the press, Restore behind a confirm); the preset row saves the device's preset for the next stream. Focus moves and confirms tick once in your hands, a new **Couch menu text size** setting sizes the panel, menu changes apply without reconnecting, and turning every open-way off closes an open menu at once instead of leaving it frozen.
+- **Internet play works on IPv6-only networks.** The rendezvous socket is dual-stack where the host listens on IPv6, the host publishes its own global IPv6 addresses alongside STUN endpoints, and STUN is asked over IPv6 where it has addresses — so an IPv6-only friend can punch back to the PC, and wake relays can enroll over IPv6 and wake by unicast as well as broadcast. Hosts without IPv6 keep the IPv4 path exactly as before.
+- **Browser guests get a fairer, clearer stream.** Pages trickle ICE candidates as the browser finds them, guests share one bandwidth budget driven by the smallest guest estimate (a guest the uplink plainly cannot carry is refused with a reason), codec mismatches name the codec and profile with a plain ask to switch the host to H.264, failed ICE restarts rejoin instead of freezing, dropped guests rejoin with backoff, and stalled browser input lets go of held keys instead of leaving them pressed on the desktop.
+- **Frames reach the client sooner, with less encoder churn.** Finished encoder output is collected as soon as the encoder signals completion (up to a frame period sooner), bitrate increases are coalesced to 5% steps or four a second while recovering (removing drain/reset/forced-keyframe storms on NVENC), a refused NVENC bitrate is tried once and kept at the old rate with a correctly named warning, and idle Desktop Duplication backs off to a 10 ms wait instead of polling every 500 µs.
+- **Destructive actions ask first, and problems stay visible.** Quitting a stream, discarding edits, resetting a display arrangement, revoking a watched guest link, creating a full-control token, and every tray stop/quit/restart now confirm (tray defaults to No). Error toasts for failed saves, token revokes, game removals, launcher saves and pairing stay until dismissed, invalid drafts name their problems with a Review action, and a page that fails to load after an update offers Reload instead of spinning.
+- **WebRTC pairing from another device is sealed, and plain pairing is refused.** Updated clients send an ephemeral P-256 key and the host seals the new device secret to that one attempt, so it never crosses the unencrypted LAN WebSocket. **Deliberate break:** older TV apps that pair over plain `ws://` have no key to seal to and are now refused before any PIN is asked, with a message naming the requirement — use the updated `/play` page or pair over HTTPS. This feature is off by default; pairing from this PC over loopback is unchanged.
+
+#### Fixes
+
+**Streaming, capture and encoding**
+
+- **A stream that cannot finish closing no longer blocks new ones forever.** A teardown wedged past a minute is forgotten and its game stopped, instead of every later launch answering "still closing" until the host restarted.
+- **WebRTC HDR survives a brief HDR blink** (the same two-second grace GameStream had), and HDR returns need a steady second before the stream switches back, so flickering display modes no longer rebuild the encoder back and forth.
+- **High-refresh checks read the right EDID numbers**, including the +255 Hz flag, **displays that never come back expire out of recovery** instead of blocking it forever, **virtual display scaling is journalled** (and reset to Windows' recommendation when unconfigured), **cloned displays can be arranged**, and the display map shows fractional rates like 59.94 Hz.
+- **AMD Direct Capture notices a lost GPU even while its frame pool is full**, encoder rebuilds that keep being refused now back off and give up inside the recovery window instead of recreating every frame, finished GPU work is released during the session instead of accumulating to teardown, a virtual-display driver loss follows the device-loss recovery path, capture creation retries briefly through a driver reset, and the texture caches are bounded so long sessions do not pin every texture ever opened.
+- **Audio device changes are tracked even if route upkeep fails to start**, Mouse Keys left on by a crashed host are restored at the next start, a second held key no longer steals the first key's repeat, dropped capture backlogs no longer click, and audio left behind by a stall is sent at packet pace instead of in one burst. Stream DVR warns when clips would be silent on PCM/Dolby passthrough streams.
+- **Keyboard input survives an in-place update (#269).** If the virtual keyboard's first write after a driver reinstall goes to a child device that is not started yet, the driver now retires that child instead of swallowing every key until the host restarts — the host falls back to injected keys for that stream and the next stream recreates the keyboard. Setup also restarts the gamepad driver device and waits for it to settle when its package changed, so the new host never opens against a half-restarted stack.
+- **Clips are honest about space and success:** in-progress recordings count toward the quota before a save, room-making re-checks freed bytes instead of trusting the plan, cut-short recordings report Failed (salvaged part kept) rather than Saved, settings changes apply to the running stream (the folder still changes next stream, and status says so), recovered clips keep their game and time, orphan files are swept when the replay buffer arms, the quota display counts what is being written, and long clip writes no longer stall intake or leak into the next stream.
+
+**Console, tray and library**
+
+- **Quieter notices, correctly aimed.** The console no longer toasts successes its pages already show, repeated warnings collapse into one, a settings save shows one notice, wake/restart problems that need action stay until dismissed, saving a synced game once explains that future syncs will no longer rename or remove it, and a settings restore names the snapshot of your previous settings. The tray confirms stop/quit/restart (No preselected), works from the keyboard, badges by shape instead of colour alone, shows monitor/input sessions, and no longer balloons pairings, starts or backup successes.
+- **Launcher and Steam syncs respect your edits.** Moved or renamed launcher games follow their new target/name, hand edits (changed command, picked cover) hand the app over to you instead of being overwritten or deleted by the next sync, a downloading game no longer retriggers a full Steam sync every 30 seconds, cover downloads are budgeted per pass, stale covers are swept, replaced launcher art is picked up, SteamGridDB only asks about recognisable games and no longer sends your version, Epic duplicates and Xbox multi-program packages resolve correctly, and the Add games list reuses a recent scan.
+- **Game-file restores never run inline under the session lock**, app-library reloads stamp before reading (a mid-read write is picked up next time, an unreadable file retries only once it changes), and a damaged paired-devices file is moved aside as a `.bad` backup with a loud warning instead of stopping the host — restore the backup to get pairings back; sign-in credentials stay strict.
+
+**Network, pairing and security**
+
+- **Tunnelled video fits the path** (1400-byte budget incl. encryption, tunnel sealing and outer headers, overhead counted by the pacer, on every send path), **gigabit clients without a link hint are paced again** (line-rate bypass now needs 95% of link speed), FEC workers run above normal priority, the shared socket buffer only grows, and ping-socket/probe/control-restart failure handling no longer spams logs.
+- **Legacy Moonlight pairing can only start from the local network** (its 4-digit PIN was recoverable offline from a captured handshake), **API tokens can no longer enroll devices** (PIN/OTP/QR need a signed-in session; token permissions the host will refuse are marked host-sign-in-only and unselectable, and quitting a game or installing an update counts as full control), **console sign-in fails closed without its CSRF cookie**, and **wrong usernames cost the same derivation work as wrong passwords**.
+- **A device that cannot stream hears why** — not-paired, disabled and not-permitted answers now name their own fix. Couch Party Audio requires the launch opt-in it was offered, and link-notice subscriptions are accepted only when the host offered them.
+- **Hosts are findable on real LANs:** mDNS advertises Ethernet/Wi-Fi addresses instead of overlay ones (overlay-only PCs still advertise), an IPv6-only listen option exists, PPPoE default routes count as uplinks again, invites no longer publish Teredo/6to4/documentation/tunnel addresses, browser guests are not offered VPN tunnel addresses, and a host reachable only via WAN is tried again through a VPN after repeated local failures instead of being held back forever. When discovery finds nothing (multicast-blocked networks), clients now probe their own subnet once, boundedly, and the PC list says so.
+
+**Setup and service**
+
+- **Setup tells the truth about drivers and leftovers:** on Windows before 23H2 it says the virtual display driver needs the newer Windows (and records why for the console) instead of silently skipping it or claiming a repair worked; the confirmation dialog no longer promises it installs there. Uninstall now keeps Rubylight's own drivers unless `--remove-drivers` is passed and reports restart-required (3010); factory reset deletes the whole data folder including clips, backups and `.untrusted-*` copies, and says so.
+- **Setup is safer to run twice:** one setup at a time (second instance gets a clear message), a power cut mid-import is recognised and re-imported instead of stranding settings, a LAN-address host is treated as possibly streaming, downgrades are refused against the running host as well as its Apps entry, `--repair` only trusts Rubylight's own service (and reinstalls it when only files remain), and non-Rubylight hosts are named before setup stops them.
+- **Post-install cosmetics no longer fail a finished install**, except securing the settings folder, which retries after service start and then warns prominently on its own. A PC that cannot run Rubylight is refused before the administrator prompt, declining it exits quietly, and stale setup tasks, staging and shortcuts are swept on start/uninstall. Other users' per-user installs are now noted in the summary.
+- **The service notices a wedged host** (session-heartbeat watch during sessions) and **stops restarting a host that keeps failing to start** after five failures in five minutes, leaving a marker the next host start surfaces once in the console warnings; shutdown waits and helper-task output are bounded, and startup threads that never report in fail with a named ten-second timeout instead of hanging their caller.
+
+**Settings**
+
+- **Error correction has one limit everywhere:** the FEC setting stops at 80% in the console, saves, bitrate budget and on the wire (PyroWave's critical-layer share keeps its own 0–255%); invalid values are refused at save time instead of failing every stream; saved times are clamped to what is enforced; removed settings warn once by name instead of vanishing silently; shadow/file-only settings (WGC copy modes, frame pacing prediction, send thread) are documented in the guide; and the preset descriptions now describe the treatment actually applied instead of presenting removed per-encoder keys.
+- **The language setting is labelled for what it controls:** "Couch-menu and fallback console language" (the main web console stays English), and Couch Menu strings are now translated for Bulgarian, Czech, Hungarian, Japanese, Korean, Polish, Russian, Turkish, Ukrainian, Vietnamese and Chinese.
+
+<details>
+<summary>Under the hood</summary>
+
+- **Protocol discipline:** messages are read only at the version the receiver parses; newer feature versions surface as "update the host" instead of silently dropping frames; the client's control-message table now holds 64 entries so reserved IDs cannot crowd out DVR, Quick Suspend and Party Audio. Party Audio and link-notice subscriptions are enforced against what the handshake offered.
+- **Internet rendezvous privacy:** DHT record keys now rotate hourly with the record target (bucketed derivation from the paired secret), dual-published alongside the legacy static key until a future release drops it — legacy copies remain linkable by that static key until then, and this release does not claim cross-window unlinkability while both are published. Wake-relay records follow the same rotation.
+- **Encoder/congestion internals:** encoder output is now also collected from the capture wait (event-driven paths; polling encoders keep the plain wait), bitrate increases coalesce at 5%/250 ms with immediate decreases and latched refusals on both AMF and NVENC, and the pacer's line-rate bypass threshold moved from 80% to 95% of measured link speed.
+- **Liveness:** wedged teardowns are reaped by age with the session machine settling through the existing guard drop; the supervisor watches the session journal heartbeat only in active states and caps restarts at five per five minutes across all failure kinds; clipboard staging sweeps are age-gated so concurrent session creation cannot delete a fresh sibling directory.
+- **Build and review hygiene:** architecture baselines are now content-pinned per line (rotation-proof), Nightjar platform CI runs on pull requests without publishing, every client release leg pins Rust 1.98.1, shader headers are verified against regeneration on non-PR runs, and the release tool suites fail loudly instead of skipping when their modules cannot import.
+
+</details>
+
+**Tested.** CI's full Rust suite (7,715 tests) and the full local gate passed on this code, as did `rust\build.ps1`. On the RX 7900 XT release PC the packaged build passed the h264/hevc streams and all protocol checks, and the short soak's HEVC-120 case (0 long intervals, interval p99 8.8 ms); on the Radeon 780M laptop that same case shows frame gaps on this release and on 7.8.5 alike (alternating A/B runs), from capture, encode and decode sharing one integrated GPU. NVIDIA NVENC changes passed CI compilation and unit tests and have not been run on NVIDIA hardware.
+
+## New in 7.8.5
+
+Rubylight 7.8.5 hardens setup and driver handling — commands keep their timeouts, uninstall refuses to delete under a running service, driver setup waits its turn — keeps a wedged virtual display driver from hanging the host, and closes three console-token scoping holes.
+
+#### Fixes
+
+- **Setup commands keep their timeout.** When a driver script's helper keeps the output pipe open, setup now returns the timeout error instead of waiting forever.
+- **Uninstall no longer deletes under a running service.** If the Rubylight service cannot be stopped, uninstall stops with an explanation and leaves the installation intact instead of deleting files around a service that then restarts.
+- **Driver setup waits its turn.** When another setup is already installing drivers, driver setup now skips with a note for the service's next repair pass instead of running the scripts unlocked at the same time.
+- **A stuck virtual display driver times out cleanly.** A control request to a wedged display driver now reports a timeout instead of hanging the host's capture thread.
+- **Virtual display GPU priority matches the rest of the host (#263).** The D3D11 virtual display path no longer forces realtime GPU priority (7) on NVIDIA adapters — the gate the other paths already had, missed at this call site — and its workers notice a removed GPU right away instead of freezing on a still image while the host sees a live heartbeat.
+- **Update recovery restores what it can.** When an interrupted update is rolled back at service start, one file that cannot be put back no longer blocks every file after it.
+- **Scoped console tokens stay in their lane.** A token granted only the support-bundle download can no longer add the crash memory dump, device secrets (Internet Play rendezvous and WebRTC) no longer appear in the client list, and a token can no longer probe arbitrary file paths through the Lossless Scaling status check.
+- **The privacy curtain belongs to the player.** Toggling the physical monitors' privacy curtain now requires the device running the game (either of its screens) or Host control, instead of any paired device with Launch permission.
+
+**Tested.** Full local gate (`tools\dev.ps1 check`) passed: host, app, web, service, release-py, generated-docs and arch-check (two timing-sensitive client tests flake under the parallel local gate and pass in isolation; they document this themselves). An independent review of the whole 7.8.4..7.8.5 range was run before release; its findings are fixed in this release. On the RX 7900 XT release PC, release candidate `7.8.5-rc.35` passed the `h264`, `hevc`, `av1`, `hevc-vrr`, `hevc-recovery`, `hevc-behind`, `hevc-120`, `hevc-warp` and `pyrowave` streams and the protocol checks. `pyrowave-hdr-444` was not validated: it needs Windows HDR turned on, which was off on that PC (the receiver decoded no frames, as it also does for 7.8.4 there), so it is recorded as skipped. The virtual-display GPU-priority change (#263) still wants a retest on the reporter's RTX 5090 setup.
 
 ## New in 7.8.4
 

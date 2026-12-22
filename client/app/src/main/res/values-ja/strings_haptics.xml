@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">コントローラー</string>
     <string name="audio_haptics_target_both">両方</string>
     <string name="title_seekbar_audio_haptics_intensity">オーディオハプティクス強度</string>
-    <string name="summary_seekbar_audio_haptics_intensity">振動の強さを10%〜200%の範囲で調整します。</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">振動の強さを10%〜200%の範囲で調整します。</string>
     <string name="title_seekbar_audio_haptics_noise_gate">オーディオハプティクス ノイズゲート</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">このしきい値未満の静かな背景音を無視し、会話や環境音で振動し続けないようにします。</string>
     <string name="stream_audio_haptics_menu">オーディオ連動ハプティクス</string>

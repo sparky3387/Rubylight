@@ -572,3 +572,96 @@ fn a_confirmation_of_a_replaced_frame_is_dropped_and_a_new_mark_is_unconfirmed()
         "frame 12's slot was reused by 24"
     );
 }
+
+#[test]
+fn prefer_acked_avoids_ancient_slot_zero_trap_and_protects_confirmed_rotating_slot() {
+    // Simulate a 240 fps stream where only Slot 0 (IDR frame 1) is confirmed initially
+    // and recent frames live in rotating slots 1..=3.
+    let mut references = References::new(4, Counter::Explicit);
+    references.encoded(true, 100_000);
+    references.encoded(false, 5_000);
+    for frame in 1..=100 {
+        let plan = references.plan(frame, frame == 1);
+        references.accepted(frame, &plan);
+    }
+    // Slot 0 holds ancient IDR frame 1 (confirmed); slots 1..3 hold recent unacked 92..100.
+    assert_eq!(references.slots[0], Some(1));
+    references.acknowledge_all(&engaged(&[1]));
+    // Frame 100 is unacked in slots, Slot 0 is too costly (100 * 5000 >= 100_000).
+    // Must fall back to the newest unacked slot (frame 96) instead of picking Slot 0 and
+    // forcing a full IDR.
+    assert!(references.invalidate(98, 99));
+    let repair = references.plan(101, false);
+    assert!(repair.after_invalidation);
+    let chosen_slot = repair.reference.unwrap();
+    assert_ne!(chosen_slot, 0, "must not trap on ancient Slot 0");
+    assert_eq!(references.slots[chosen_slot], Some(96));
+    references.accepted(101, &repair);
+
+    // High-FPS late-ACK pacing + confirmed rotating slot protection:
+    // Submit frames 102..=140 while engaged; an ACK for an evicted mark (e.g. 108 at 128)
+    // widens mark_every so later rotating slots survive RTT and get confirmed & protected.
+    let mut refs = References::new(4, Counter::Explicit);
+    refs.encoded(true, 100_000);
+    refs.encoded(false, 2_000);
+    for frame in 1..=28 {
+        let plan = refs.plan(frame, frame == 1);
+        refs.accepted(frame, &plan);
+    }
+    // Frame 8 was overwritten at frame 20 (age 20 frames > 12). Engaged ACK triggers adaptation.
+    refs.acknowledge_all(&engaged(&[8]));
+    assert!(refs.mark_every() > 4);
+    for frame in 29..=60 {
+        let plan = refs.plan(frame, false);
+        refs.accepted(frame, &plan);
+    }
+    // Confirm one rotating slot and advance several marks: that slot stays protected.
+    let target_frame = refs.slots[1].unwrap();
+    assert!(refs.acknowledge(target_frame));
+    for frame in 61..=100 {
+        let plan = refs.plan(frame, false);
+        refs.accepted(frame, &plan);
+    }
+    assert!(
+        refs.acknowledged(target_frame),
+        "confirmed rotating slot {target_frame} should stay protected while affordable"
+    );
+}
+
+#[test]
+fn failed_invalidate_clears_pending_so_throttled_idr_never_uses_stale_repair() {
+    let mut references = References::new(4, Counter::Explicit);
+    references.encoded(true, 82_000);
+    for _ in 0..8 {
+        references.encoded(false, 10_000);
+    }
+    for frame in 1..=20 {
+        let plan = references.plan(frame, frame == 1);
+        references.accepted(frame, &plan);
+    }
+    // Loss 18..19 sets a pending LTR repair anchored at slot 1 (frame 16; 5 * 10k < 82k).
+    assert!(references.invalidate(18, 19));
+    assert!(references.invalidation_pending());
+
+    // Before the repair is submitted, an unrepairable loss (1..=19 has no anchor before 1)
+    // arrives and asks for an IDR (`false`). If the caller's IdrStormGuard throttles the IDR,
+    // the next non-IDR `plan()` must NOT execute the stale pending repair.
+    assert!(!references.invalidate(1, 19));
+    assert!(!references.invalidation_pending());
+    let next = references.plan(21, false);
+    assert!(!next.after_invalidation);
+    assert_eq!(next.reference, None);
+
+    // Also test cost-rejection and counter-rejection clearing pending.
+    assert!(references.invalidate(19, 19));
+    assert!(references.invalidation_pending());
+    assert!(!references.invalidate(10, 19)); // cost >= keyframe_bytes (20 * 10k > 82k)
+    assert!(!references.invalidation_pending());
+
+    let mut hevc = submitted(Counter::PictureOrder, 160);
+    assert!(hevc.invalidate(157, 158));
+    assert!(hevc.invalidation_pending());
+    assert!(!hevc.invalidate(10, 158)); // outside HEVC POC order window
+    assert!(!hevc.invalidation_pending());
+    assert!(!hevc.plan(161, false).after_invalidation);
+}

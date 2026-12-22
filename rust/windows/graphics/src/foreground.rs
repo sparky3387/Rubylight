@@ -155,16 +155,6 @@ pub fn active_window() -> Option<ForegroundWindow> {
 pub fn display_rect(display: &str) -> Option<[i32; 4]> {
     crate::capture::display_rect(display)
 }
-/// For the active non-shell foreground window on the input desktop, returns
-/// `(pid, window_rect, monitor_rect, exclusive_fullscreen)` compared against
-/// `display` (the primary monitor when `display` is empty, falling back to the
-/// window's nearest monitor if DXGI lookup fails). Read-only; returns `None` if no
-/// active non-shell window exists or neither rectangle can be read.
-pub fn foreground_geometry(display: &str) -> Option<(u32, [i32; 4], [i32; 4], bool)> {
-    let fg = active_window()?;
-    let monitor = display_rect(display).or(fg.window_monitor_rect)?;
-    Some((fg.pid, fg.window_rect, monitor, fg.exclusive_fullscreen))
-}
 fn rect_has_area(rect: [i32; 4]) -> bool {
     rect[2] > rect[0] && rect[3] > rect[1]
 }

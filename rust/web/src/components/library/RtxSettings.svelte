@@ -43,7 +43,7 @@
           <NumberField {draft} key="rtx-hdr-middle-gray" label="Middle gray" hint="Mid-tone brightness, 10 to 100 (higher is brighter)." placeholder="Host setting" />
         </div>
       {:else}
-        <Banner tone="danger" title="RTX HDR is unavailable on this PC">
+        <Banner tone="info" title="RTX HDR is unavailable on this PC">
           {offered.errors.rtx_hdr ?? 'The NVIDIA graphics card or driver does not offer it.'}
         </Banner>
       {/if}
@@ -68,7 +68,7 @@
           <NumberField {draft} key="rtx-video-scale" label="Processing scale" unit="%" hint="Model scale, 50 to 100 in 5% steps; lower reduces GPU load." placeholder="Host setting" />
         </div>
       {:else}
-        <Banner tone="danger" title="RTX Video enhancement is unavailable on this PC">
+        <Banner tone="info" title="RTX Video enhancement is unavailable on this PC">
           {offered.errors.rtx_video ?? 'The NVIDIA graphics card or driver does not offer it.'}
         </Banner>
       {/if}

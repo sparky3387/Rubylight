@@ -15,6 +15,9 @@ use std::sync::{Arc, atomic::Ordering};
 /// The session warning naming an enhancement that was asked for and does
 /// not run.
 const WARNING: &str = "nvidia_enhancement";
+/// Prefix framing the single JSON payload line emitted by `--nvidia-probe` so
+/// unrelated stdout noise from DXGI/Vulkan layers or overlays is ignored.
+const PROBE_PREFIX: &str = "NVIDIA-PROBE ";
 
 /// Asks the GPU and driver which enhancements they offer, once at startup.
 /// NVIDIA's NGX runs in a process of its own (`--nvidia-probe`): a crash or
@@ -32,7 +35,9 @@ pub(crate) fn probe(h: &Shared) {
         elapsed_ms = started.elapsed().as_millis() as u64,
         "NVIDIA image enhancements checked"
     );
-    *h.nvidia_enhancement_errors.lock().unwrap() = errors;
+    *h.nvidia_enhancement_errors
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = errors;
 }
 
 /// The `--nvidia-probe` process: NGX's check, printed as one JSON line. A
@@ -58,10 +63,19 @@ pub fn probe_main(profile: &std::path::Path) -> i32 {
         .map(|(feature, error)| (feature.to_owned(), error.into()))
         .collect();
     println!(
-        "{}",
+        "{PROBE_PREFIX}{}",
         serde_json::json!({"offered": offered, "errors": errors})
     );
     0
+}
+
+fn extract_probe_line(lines: impl Iterator<Item = std::io::Result<String>>) -> Option<String> {
+    for line in lines.map_while(Result::ok) {
+        if let Some(payload) = line.strip_prefix(PROBE_PREFIX) {
+            return Some(payload.to_owned());
+        }
+    }
+    None
 }
 
 /// Runs NVIDIA's check in its own process, as this host's user.
@@ -82,13 +96,14 @@ fn probe_child(profile: &std::path::Path) -> nvidia_enhance::Offer {
         Ok(child) => child,
         Err(error) => return probe_failed(format!("NVIDIA's check could not start: {error}")),
     };
-    // The answer is one line. Read on its own thread: the crash reporter the
-    // check starts holds the pipe open after the check exits.
+    // The answer is one framed line; scan past any DXGI/Vulkan/overlay stdout
+    // noise. Read on its own thread: the crash reporter the check starts holds
+    // the pipe open after the check exits.
     let (sender, lines) = std::sync::mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
-            if let Some(Ok(line)) = std::io::BufReader::new(stdout).lines().next() {
-                let _ = sender.send(line);
+            if let Some(payload) = extract_probe_line(std::io::BufReader::new(stdout).lines()) {
+                let _ = sender.send(payload);
             }
         });
     }
@@ -120,7 +135,7 @@ pub fn status(h: &Shared) -> serde_json::Value {
     let errors: serde_json::Map<String, serde_json::Value> = h
         .nvidia_enhancement_errors
         .lock()
-        .unwrap()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .iter()
         .map(|(feature, error)| ((*feature).to_owned(), error.as_str().into()))
         .collect();
@@ -405,11 +420,107 @@ impl Enhancer {
 mod active {
     use super::*;
     use anyhow::Context as _;
-    use butterpollo_win_graphics::{rtx_profiles::Profiles, rtx_video, truehdr};
+    use butterpollo_win_graphics::{
+        capture::Display, foreground::Tracker, rtx_profiles::Profiles, rtx_video, truehdr,
+    };
     use std::{
-        sync::Weak,
+        collections::BTreeMap,
+        sync::{Weak, mpsc},
         time::{Duration, Instant},
     };
+
+    #[derive(Clone, Default)]
+    pub(super) struct TuneSample {
+        pub(super) visible: Option<String>,
+        pub(super) profile: BTreeMap<String, i64>,
+    }
+
+    #[derive(Clone, Default)]
+    struct TuneSnapshot {
+        seq: u64,
+        sample: TuneSample,
+    }
+
+    /// Offloads the 250 ms foreground-app + NVAPI driver-profile poll off the
+    /// real-time video encode thread, publishing updates via a `watch` channel.
+    pub(super) struct TunePoller {
+        requests: Option<mpsc::SyncSender<(Shared, Display)>>,
+        snapshots: tokio::sync::watch::Receiver<TuneSnapshot>,
+        seen_seq: u64,
+    }
+
+    impl TunePoller {
+        pub(super) fn new() -> Self {
+            let mut foreground: Option<Tracker> = None;
+            let mut profiles: Option<Profiles> = None;
+            Self::with_poll(move |h, display| {
+                let app = h.try_current_app()?;
+                let (running, owned) = (
+                    app.is_some(),
+                    app.as_ref()
+                        .and_then(|app| app.child.as_ref())
+                        .and_then(|child| child.process_ids().ok())
+                        .unwrap_or_default(),
+                );
+                drop(app);
+                let visible = running
+                    .then(|| {
+                        foreground
+                            .get_or_insert_with(Tracker::default)
+                            .poll(&owned, display)
+                    })
+                    .flatten();
+                let profile = profiles
+                    .get_or_insert_with(Profiles::new)
+                    .poll(visible.as_deref())
+                    .clone();
+                Some(TuneSample { visible, profile })
+            })
+        }
+
+        pub(super) fn with_poll(
+            mut poll: impl FnMut(&Shared, &Display) -> Option<TuneSample> + Send + 'static,
+        ) -> Self {
+            let (requests, receiver) = mpsc::sync_channel::<(Shared, Display)>(1);
+            let (tx, snapshots) = tokio::sync::watch::channel(TuneSnapshot::default());
+            let started = std::thread::Builder::new()
+                .name("rtx-hdr-tune".into())
+                .spawn(move || {
+                    let mut seq = 0u64;
+                    while let Ok((h, display)) = receiver.recv() {
+                        if let Some(sample) = poll(&h, &display) {
+                            seq = seq.wrapping_add(1).max(1);
+                            let _ = tx.send(TuneSnapshot { seq, sample });
+                        }
+                    }
+                })
+                .is_ok();
+            Self {
+                requests: started.then_some(requests),
+                snapshots,
+                seen_seq: 0,
+            }
+        }
+
+        pub(super) fn trigger(&self, h: &Shared, display: &Display) {
+            if let Some(requests) = &self.requests {
+                let _ = requests.try_send((h.clone(), display.clone()));
+            }
+        }
+
+        pub(super) fn latest(&mut self, force: bool) -> Option<TuneSample> {
+            let changed = self.snapshots.has_changed().unwrap_or(false);
+            if !changed && !force {
+                return None;
+            }
+            let snapshot = self.snapshots.borrow_and_update().clone();
+            if snapshot.seq == 0 || (!force && snapshot.seq == self.seen_seq) {
+                return None;
+            }
+            self.seen_seq = snapshot.seq;
+            Some(snapshot.sample)
+        }
+    }
 
     pub(super) fn can_reuse_cached(
         same_source: bool,
@@ -459,12 +570,11 @@ mod active {
         /// A constant-rate repeat names its content (`GpuImage::origin`), so
         /// the copy made for the fresh picture serves its repeats.
         last: Option<(Weak<GpuImage>, u64, Arc<GpuImage>)>,
-        profiles: Option<Profiles>,
-        foreground: Option<butterpollo_win_graphics::foreground::Tracker>,
+        pub(super) poller: Option<TunePoller>,
         pub(super) profile_due: Option<Instant>,
         /// Last foreground app + NVIDIA driver profile applied by [`Self::tune`]:
         /// unchanged polls return `None` with no `Config` clone or revision bump.
-        pub(super) last_tune: Option<(Option<String>, std::collections::BTreeMap<String, i64>)>,
+        pub(super) last_tune: Option<(Option<String>, BTreeMap<String, i64>)>,
         /// Set when [`Self::tune`] returned `Some(Config)` so the resulting
         /// `runtime_revision` bump is recognized as self-inflicted.
         pub(super) tuned_revision_pending: bool,
@@ -482,8 +592,7 @@ mod active {
             if device != self.device {
                 *self = Self {
                     selected: self.selected,
-                    profiles: self.profiles.take(),
-                    foreground: self.foreground.take(),
+                    poller: self.poller.take(),
                     parsed: self.parsed.clone(),
                     device,
                     ..Self::default()
@@ -671,40 +780,33 @@ mod active {
             image: &GpuImage,
             base: &Config,
         ) -> Option<Config> {
+            self.tune_display(h, &image.gpu.display, base)
+        }
+
+        pub(super) fn tune_display(
+            &mut self,
+            h: &Shared,
+            display: &Display,
+            base: &Config,
+        ) -> Option<Config> {
             if self.selected != Enhancement::RtxHdr {
                 self.profile_due = None;
                 self.last_tune = None;
+                self.poller = None;
                 return None;
             }
             let now = Instant::now();
-            if self.profile_due.is_some_and(|due| now < due) {
-                return None;
+            let poller = self.poller.get_or_insert_with(TunePoller::new);
+            if self.profile_due.is_none_or(|due| now >= due) {
+                self.profile_due = Some(now + Duration::from_millis(250));
+                poller.trigger(h, display);
             }
-            self.profile_due = Some(now + Duration::from_millis(250));
-            let (running, owned) = {
-                let app = h.current_app.lock().unwrap();
-                (
-                    app.is_some(),
-                    app.as_ref()
-                        .and_then(|app| app.child.as_ref())
-                        .and_then(|child| child.process_ids().ok())
-                        .unwrap_or_default(),
-                )
-            };
-            let visible = running
-                .then(|| {
-                    self.foreground
-                        .get_or_insert_with(butterpollo_win_graphics::foreground::Tracker::default)
-                        .poll(&owned, &image.gpu.display)
-                })
-                .flatten();
-            let profiles = self.profiles.get_or_insert_with(Profiles::new);
-            let profile = profiles.poll(visible.as_deref());
+            let sample = poller.latest(self.last_tune.is_none())?;
             resolve_tune(
                 &mut self.last_tune,
                 &mut self.tuned_revision_pending,
-                visible,
-                profile,
+                sample.visible,
+                &sample.profile,
                 base,
             )
         }
@@ -732,77 +834,3 @@ mod active {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod opt_tests {
-    use super::*;
-    use std::collections::BTreeMap;
-
-    #[test]
-    fn parsed_caches_rtx_video_quality_and_scale() {
-        let low = Config::parse("rtx_video_intensity = 25\nrtx_video_scale = 75\n").unwrap();
-        let ultra = Config::parse("rtx_video_intensity = 100\nrtx_video_scale = 50\n").unwrap();
-        let off = Config::parse("rtx_video_intensity = 0\n").unwrap();
-        let parsed_low = parse(1, 0, 0x10de, "RTX", Pixel::Bgra8, false, &low);
-        assert_eq!(parsed_low.quality, Some(1));
-        assert_eq!(parsed_low.scale, 75);
-        let parsed_ultra = parse(2, 0, 0x10de, "RTX", Pixel::Bgra8, false, &ultra);
-        assert_eq!(parsed_ultra.quality, Some(4));
-        assert_eq!(parsed_ultra.scale, 50);
-        let parsed_off = parse(3, 0, 0x10de, "RTX", Pixel::Bgra8, false, &off);
-        assert_eq!(parsed_off.quality, None);
-        assert_eq!(parsed_off.scale, 100);
-    }
-
-    #[test]
-    fn resolve_tune_skips_unchanged_app_and_profile_polls() {
-        let base = Config::default();
-        let mut last = None;
-        let mut pending = false;
-        let mut profile = BTreeMap::new();
-        profile.insert("rtx_hdr_contrast".to_owned(), 25);
-
-        let first = active::resolve_tune(
-            &mut last,
-            &mut pending,
-            Some("game.exe".into()),
-            &profile,
-            &base,
-        );
-        assert!(first.is_some());
-        assert!(pending);
-
-        // Identical app and profile returns None (no Config clone, no revision bump).
-        pending = false;
-        let same = active::resolve_tune(
-            &mut last,
-            &mut pending,
-            Some("game.exe".into()),
-            &profile,
-            &base,
-        );
-        assert!(same.is_none());
-        assert!(!pending);
-
-        // Profile value change triggers a fresh Config.
-        profile.insert("rtx_hdr_contrast".to_owned(), 40);
-        let updated = active::resolve_tune(
-            &mut last,
-            &mut pending,
-            Some("game.exe".into()),
-            &profile,
-            &base,
-        );
-        assert!(updated.is_some());
-        assert!(pending);
-
-        // Foreground app change triggers a fresh Config even with an empty profile.
-        pending = false;
-        let empty = BTreeMap::new();
-        let desktop = active::resolve_tune(&mut last, &mut pending, None, &empty, &base);
-        assert!(desktop.is_some());
-        assert!(pending);
-        pending = false;
-        assert!(active::resolve_tune(&mut last, &mut pending, None, &empty, &base).is_none());
-    }
-}

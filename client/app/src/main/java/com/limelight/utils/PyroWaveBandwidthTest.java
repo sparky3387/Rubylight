@@ -16,6 +16,10 @@ import org.xmlpull.v1.XmlPullParserException;
 
 import java.io.IOException;
 
+/**
+ * Interactive connection test dialog measuring host latency, jitter, loss, and PyroWave or
+ * Foundation Sunshine throughput against the configured stream bitrate.
+ */
 public final class PyroWaveBandwidthTest {
     /** Whether each Sunshine-family PC (by uuid) has Foundation Sunshine's bandwidth test, asked once per run. */
     private static final java.util.concurrent.ConcurrentHashMap<String, Boolean> FOUNDATION_TEST =

@@ -2,6 +2,8 @@
 <resources>
     <string name="conn_back">戻る</string>
     <string name="conn_test_network">ネットワークをテスト</string>
-    <string name="nettest_text_clear">ストリーミングを妨げるものはありません。</string>
+    <string name="title_conntest_auto">失敗後にネットワークを自動でテスト</string>
+    <string name="summary_conntest_auto">ストリームを開始できない場合や中断した場合、またはアドレスで追加した PC に接続できない場合に、ネットワークテストを自動で実行し、公開 IP アドレスをテストサーバーに送信します。自動テストを止めるにはこの設定をオフにしてください。手動テストは引き続き使えます。</string>
+    <string name="nettest_text_clear">ブロックされたポートは見つかりませんでした。PC がオンラインか確認してください。</string>
     <string name="nettest_text_unknown">テストを完了できませんでした。</string>
 </resources>

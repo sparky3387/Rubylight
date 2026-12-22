@@ -1,11 +1,6 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 import org.xmlpull.v1.XmlPullParserException;
 
 import java.security.PrivateKey;
@@ -13,8 +8,6 @@ import java.security.cert.X509Certificate;
 
 import static org.junit.Assert.*;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NvHTTPNetworkingTest {
     private NvHTTP http(String address) throws Exception {
         return new NvHTTP(new ComputerDetails.AddressTuple(address, 47989), 47984, "client", null,

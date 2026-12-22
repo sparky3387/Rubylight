@@ -85,7 +85,12 @@ function Lock-Try([string] $Path, [string] $Owner) {
     if ($Path -eq $script:CheckBuildLock -or $Path -eq $script:CheckRunLock) {
         # Deny deletion while this owner is running, including by legacy
         # age-based waiters. Reads and ownership-change diagnostics still work.
-        $script:CheckBuildGuards[$Path] = [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite')
+        try {
+            $script:CheckBuildGuards[$Path] = Invoke-LockFile { [IO.File]::Open($Path, 'Open', 'Read', 'ReadWrite') }
+        } catch {
+            try { Invoke-LockFile { [IO.File]::Delete($Path) } } catch { }
+            throw
+        }
     }
     $text
 }
@@ -330,20 +335,33 @@ function Wait-Quiet([string] $Out) {
 
 # Exit code 3, as e2e.py's: tools/hw/run.py stops its batch only on that.
 function Stop-AtHang([string] $Case, [string] $ResultPath) {
-    $hang = (Get-Content -LiteralPath $ResultPath -Raw | ConvertFrom-Json).gpu_hang
+    $script:StoppedAtGpuHang = $true
+    $hang = 'unknown (result.json unavailable)'
+    if (Test-Path -LiteralPath $ResultPath) {
+        try {
+            $parsed = (Get-Content -LiteralPath $ResultPath -Raw | ConvertFrom-Json).gpu_hang
+            if ($parsed) { $hang = $parsed }
+        } catch { }
+    }
     Write-Host "stream $Case stopped at an AMD video engine hang: $hang. Not retried: reboot if Device Manager shows the Radeon with Code 31, then run the check again." -ForegroundColor Red
     exit $EXIT_GPU_HANG
 }
 
 function Invoke-StreamCase([string] $Case, [string[]] $Stream, [string] $Run) {
+    $script:StoppedAtGpuHang = $false
+    $script:CheckRetried = $false
     $quiet = Join-Path $Run "quiet-$Case.json"
     $resultPath = Join-Path $Run "e2e-$Case\result.json"
     $held = Enter-StreamLocks
     try {
+        # A refusal before e2e.py creates its case must not recycle a previous result.
+        if (Test-Path -LiteralPath $resultPath) { Remove-Item -LiteralPath $resultPath -Force }
         Wait-Quiet $quiet
         Lock-Refresh $script:CheckBuildLock $held.build
         try {
             & $python "$tools\e2e.py" @Stream --quiet-wait $quiet
+            if ($LASTEXITCODE -eq $EXIT_GPU_HANG) { Stop-AtHang $Case $resultPath }
+            if ($LASTEXITCODE) { throw "e2e.py failed with exit code $LASTEXITCODE" }
         } catch {
             # e2e.py stopped at an AMD video engine hang (gpu_hang.py). Windows is
             # resetting the GPU; a retry would stream on it and hang or fail again.
@@ -360,14 +378,17 @@ function Invoke-StreamCase([string] $Case, [string[]] $Stream, [string] $Run) {
             Write-Warning "stream $Case failed; preserving its logs and retrying once. Check shared CPU/GPU load and tone.log; a second failure stops the check."
             $failed = Join-Path $Run "e2e-$Case-failed"
             if (([IO.Path]::GetFullPath($failed) | Split-Path -Parent) -ne [IO.Path]::GetFullPath($Run)) { throw 'Test output left the work directory' }
-            Remove-Item -LiteralPath $failed -Recurse -Force -ErrorAction SilentlyContinue
+            if (Test-Path -LiteralPath $failed) { Remove-Item -LiteralPath $failed -Recurse -Force }
             # A run refused before it started (a busy installed host) left no logs.
             if (Test-Path -LiteralPath "$Run\e2e-$Case") { Move-Item -LiteralPath "$Run\e2e-$Case" -Destination $failed }
+            $script:CheckRetried = Test-Path -LiteralPath (Join-Path $failed 'result.json')
             Lock-Refresh $script:CheckBuildLock $held.build
             Wait-Quiet $quiet
             Lock-Refresh $script:CheckBuildLock $held.build
             try {
                 & $python "$tools\e2e.py" @Stream --quiet-wait $quiet
+                if ($LASTEXITCODE -eq $EXIT_GPU_HANG) { Stop-AtHang $Case $resultPath }
+                if ($LASTEXITCODE) { throw "e2e.py failed with exit code $LASTEXITCODE" }
             } catch {
                 if ($LASTEXITCODE -eq $EXIT_GPU_HANG) { Stop-AtHang $Case $resultPath }
                 throw
@@ -375,7 +396,7 @@ function Invoke-StreamCase([string] $Case, [string[]] $Stream, [string] $Run) {
         }
     } finally {
         Exit-CheckLocks $held
-        Write-LockLost $resultPath
-        if ($script:CheckLockLost.Count) { throw 'Shared lock ownership lost; stopping validation. See result.json lock_warnings.' }
+        if (-not $script:StoppedAtGpuHang) { Write-LockLost $resultPath }
+        if ($script:CheckLockLost.Count -and -not $script:StoppedAtGpuHang) { throw 'Shared lock ownership lost; stopping validation. See result.json lock_warnings.' }
     }
 }

@@ -176,12 +176,19 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_audioHap
     if len == 0 {
         return 0;
     }
-    let mut buf = vec![0i16; len];
-    if env.get_short_array_region(&pcm, 0, &mut buf).is_err() {
+    let mut stack = [0i16; 1920];
+    let mut heap = Vec::new();
+    let buf: &mut [i16] = if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        heap.resize(len, 0);
+        &mut heap
+    };
+    if env.get_short_array_region(&pcm, 0, buf).is_err() {
         let _ = env.exception_clear();
         return 0;
     }
-    ring().try_push_interleaved(&buf, channels as usize, sample_rate.max(8_000) as u32) as jint
+    ring().try_push_interleaved(buf, channels as usize, sample_rate.max(8_000) as u32) as jint
 }
 
 #[unsafe(no_mangle)]

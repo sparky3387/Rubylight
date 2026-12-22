@@ -1,0 +1,1 @@
+- **VRR Desktop refresh.** When you stream Desktop and the picture stays still for a quarter second, automatic refresh now targets up to 48 fps. Game launches and manual **Static screen refresh rate** settings keep their previous behavior.

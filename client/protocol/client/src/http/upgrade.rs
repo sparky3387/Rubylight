@@ -1,12 +1,12 @@
 //! TLS connection upgrade helper (`101 Switching Protocols`) used by USB tunneling.
 
 use super::Error;
+#[cfg(windows)]
+use super::transport::abort_blocked_io;
 use super::transport::{
     Abort, Cancel, Request, connect_with_cancels, io_tls_error, tls_error, tls_server_name,
     user_agent, write_timeout,
 };
-#[cfg(windows)]
-use super::transport::abort_blocked_io;
 use super::wire::{Reader, read_body, read_head};
 use rustls::{ClientConnection, StreamOwned};
 use socket2::{SockRef, TcpKeepalive};
@@ -179,7 +179,8 @@ pub(crate) fn upgrade_with_cancels(
         let _ = SockRef::from(&sock).set_tcp_keepalive(&keepalive);
         Ok(Ok(Upgraded {
             socket: sock,
-            writing: Mutex::new(()),
+            reading: Mutex::new(ReadScratch::default()),
+            writing: Mutex::new(Vec::new()),
             tls: Mutex::new(UpgradedTls { conn, early }),
             closed: AtomicBool::new(false),
             busy: AtomicUsize::new(0),
@@ -199,23 +200,36 @@ pub(crate) fn upgrade_with_cancels(
 
 /// How long [`Upgraded::close`] waits to send the host its close_notify.
 const CLOSE_NOTIFY_WAIT: Duration = Duration::from_millis(100);
+/// Per-connection receive buffer size matching a TLS record payload budget so reads take
+/// encrypted TCP bytes directly without `MSG_PEEK` probes or per-call allocations.
+const READ_SCRATCH_BYTES: usize = 16 * 1024;
 
 /// A TLS connection the host switched to another protocol. One thread may read while others
-/// write: a read waits for bytes without holding the TLS state, and a write holds it only to
-/// encrypt, never while the socket takes the records.
+/// write: a read waits for socket bytes outside the TLS lock and feeds them to rustls without
+/// holding `tls` across blocking I/O, and a write holds `tls` only to encrypt into a reusable
+/// per-connection buffer, never while the socket takes the records.
 ///
-/// Lock order: `writing` before `tls`; a read takes `tls` alone.
+/// Lock order: `reading` before `tls`; `writing` before `tls` (`close` never acquires `reading`).
 pub struct Upgraded {
-    /// Single handle used for `peek`, `read_tls`, `write_all` and `close_notify`, so
-    /// `shutdown` and Windows `CancelIoEx` wake every blocked reader and writer reliably.
+    /// Single handle used for `read`, `write_all` and `close_notify`, so `shutdown` and Windows
+    /// `CancelIoEx` wake every blocked reader and writer reliably.
     socket: TcpStream,
-    /// Orders writers, so records reach the socket in the order they were encrypted.
-    writing: Mutex<()>,
+    /// Serializes readers and retains a reusable receive buffer plus any unconsumed TLS bytes.
+    reading: Mutex<ReadScratch>,
+    /// Orders writers and retains a reusable TLS record buffer across writes.
+    writing: Mutex<Vec<u8>>,
     tls: Mutex<UpgradedTls>,
     /// Sticky close flag checked before every blocking socket call.
     closed: AtomicBool,
-    /// Number of threads currently inside a blocking socket call (`peek`, `read_tls`, `write_all`).
+    /// Number of threads currently inside a blocking socket call (`read`, `write_all`).
     busy: AtomicUsize,
+}
+
+#[derive(Default)]
+struct ReadScratch {
+    buf: Vec<u8>,
+    pos: usize,
+    len: usize,
 }
 
 struct UpgradedTls {
@@ -253,6 +267,13 @@ impl Upgraded {
 
     /// Reads what arrived, waiting for it; 0 once the host closed.
     pub fn read(&self, bytes: &mut [u8]) -> std::io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let mut scratch = self
+            .reading
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         loop {
             {
                 let mut tls = self.tls();
@@ -262,6 +283,17 @@ impl Upgraded {
                     tls.early.drain(..n);
                     return Ok(n);
                 }
+                while scratch.pos < scratch.len {
+                    let mut slice = &scratch.buf[scratch.pos..scratch.len];
+                    let taken = tls.conn.read_tls(&mut slice)?;
+                    if taken == 0 {
+                        break;
+                    }
+                    scratch.pos += taken;
+                    tls.conn
+                        .process_new_packets()
+                        .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+                }
                 match tls.conn.reader().read(bytes) {
                     Ok(n) => return Ok(n),
                     Err(e) if e.kind() == ErrorKind::WouldBlock => {}
@@ -269,24 +301,24 @@ impl Upgraded {
                     Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Ok(0),
                     Err(e) => return Err(e),
                 }
+                if scratch.pos < scratch.len {
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        "TLS incoming buffer stalled",
+                    ));
+                }
             }
-            let mut probe = [0];
-            match self.guard_io(|| self.socket.peek(&mut probe)) {
-                Ok(_) => {}
-                Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+            if scratch.buf.is_empty() {
+                scratch.buf.resize(READ_SCRATCH_BYTES, 0);
             }
-            let mut tls = self.tls();
-            let mut socket_ref = &self.socket;
-            match self.guard_io(|| tls.conn.read_tls(&mut socket_ref)) {
+            let n = match self.guard_io(|| (&self.socket).read(&mut scratch.buf)) {
                 Ok(0) => return Ok(0),
-                Ok(_) => {}
+                Ok(n) => n,
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
-            }
-            tls.conn
-                .process_new_packets()
-                .map_err(|e| std::io::Error::new(ErrorKind::InvalidData, e))?;
+            };
+            scratch.pos = 0;
+            scratch.len = n;
         }
     }
 
@@ -303,11 +335,11 @@ impl Upgraded {
 
     /// Sends `bytes` whole, as one write.
     pub fn write_all(&self, mut bytes: &[u8]) -> std::io::Result<()> {
-        let _writing = self
+        let mut records = self
             .writing
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut records = Vec::new();
+        records.clear();
         while !bytes.is_empty() {
             if self.closed.load(Ordering::SeqCst) {
                 return Err(std::io::Error::new(
@@ -327,11 +359,12 @@ impl Upgraded {
                 }
                 bytes = &bytes[n..];
                 while conn.wants_write() {
-                    conn.write_tls(&mut records)?;
+                    conn.write_tls(&mut *records)?;
                 }
             }
-            self.guard_io(|| (&self.socket).write_all(&records))?;
+            let result = self.guard_io(|| (&self.socket).write_all(&records));
             records.clear();
+            result?;
         }
         Ok(())
     }
@@ -368,7 +401,8 @@ impl Upgraded {
             let _ = self.socket.set_write_timeout(Some(CLOSE_NOTIFY_WAIT));
             let mut socket_ref = &self.socket;
             while tls.conn.wants_write() && tls.conn.write_tls(&mut socket_ref).is_ok_and(|n| n > 0)
-            {}
+            {
+            }
         }
         let _ = self.socket.shutdown(Shutdown::Both);
         #[cfg(windows)]

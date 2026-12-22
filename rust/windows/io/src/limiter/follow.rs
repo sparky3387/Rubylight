@@ -12,6 +12,7 @@ use std::{
 
 static FOLLOWING: AtomicBool = AtomicBool::new(false);
 static QUEUE_CLAMPING: AtomicBool = AtomicBool::new(false);
+static PENDING_SIGN_IN: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn sync_flags(state: &State) {
     let tracked = tracked_single_stream(state);
@@ -23,6 +24,10 @@ pub(super) fn sync_flags(state: &State) {
             .is_some_and(|follow| follow.queue_clamp && !follow.standing_down);
     FOLLOWING.store(is_following, Ordering::Release);
     QUEUE_CLAMPING.store(is_clamping, Ordering::Release);
+    PENDING_SIGN_IN.store(
+        state.users > 0 && state.pending_sign_in.is_some(),
+        Ordering::Release,
+    );
 }
 
 /// A single stream's dynamic RTSS cap state (`follow_display` and/or `frame_limiter_queue_clamp`).
@@ -83,16 +88,32 @@ pub fn follow_display(display: Option<Rate>) {
     let spawned = std::thread::Builder::new()
         .name("limiter-display".into())
         .spawn(move || {
+            let _op = super::rtss_op().lock().unwrap();
+            let (directory, root) = {
+                let mut guard = state().lock().unwrap();
+                let state = &mut *guard;
+                // The stream may have ended, and another begun, since this was asked for.
+                let Some(follow) = state.follow.as_mut().filter(|follow| follow.id == id) else {
+                    return;
+                };
+                follow.changing = false;
+                if wanted_change(state, display) != Some(stand_down) {
+                    return;
+                }
+                let follow = state.follow.as_mut().unwrap();
+                follow.changing = true;
+                (state.directory.clone(), follow.root.clone())
+            };
+            let result = retarget(&directory, &root, stand_down);
+            let off_after_err = result.is_err().then(|| profile_is_no_limit(&root));
             let mut guard = state().lock().unwrap();
             let state = &mut *guard;
-            // The stream may have ended, and another begun, since this was asked for.
             let Some(follow) = state.follow.as_mut().filter(|follow| follow.id == id) else {
                 return;
             };
             follow.changing = false;
-            if wanted_change(state, display) == Some(stand_down) {
-                change_followed(state, stand_down, Some(display));
-            }
+            commit_followed_result(follow, stand_down, Some(display), result, off_after_err);
+            sync_flags(state);
         });
     match spawned {
         Ok(_) => follow.changing = true,
@@ -116,9 +137,15 @@ pub fn queue_clamping() -> bool {
     QUEUE_CLAMPING.load(Ordering::Acquire)
 }
 
+/// Whether an active stream's RTSS frame limit is deferred waiting for a Windows user to sign in.
+pub fn pending_sign_in() -> bool {
+    PENDING_SIGN_IN.load(Ordering::Acquire)
+}
+
 fn tracked_single_stream(state: &State) -> bool {
     state.users == 1
         && state.active == "rtss"
+        && !state.shared
         && state
             .follow
             .as_ref()
@@ -151,13 +178,23 @@ pub(super) fn wanted_change(state: &State, display: Rate) -> Option<bool> {
     (stand_down != follow.standing_down).then_some(stand_down)
 }
 
-/// Take the followed cap off or put it back, in place: the journal keeps what RTSS held
-/// before the stream, and the stream's end restores that either way.
-pub(super) fn change_followed(state: &mut State, stand_down: bool, display: Option<Rate>) {
-    let Some(follow) = state.follow.as_mut() else {
-        return;
-    };
-    let result = retarget(&state.directory, &follow.root, stand_down);
+fn profile_is_no_limit(root: &Path) -> bool {
+    rtss::read(root)
+        .and_then(|profile| rtss::properties(&profile))
+        .is_ok_and(|current| {
+            no_limit()
+                .iter()
+                .all(|(key, value)| current.get(key) == Some(value))
+        })
+}
+
+fn commit_followed_result(
+    follow: &mut Follow,
+    stand_down: bool,
+    display: Option<Rate>,
+    result: Result<()>,
+    off_after_err: Option<bool>,
+) {
     let display_hz = display.map(|rate| f64::from(rate.0) / 1000.);
     match result {
         Ok(()) => {
@@ -172,16 +209,23 @@ pub(super) fn change_followed(state: &mut State, stand_down: bool, display: Opti
         Err(error) => {
             follow.failed = true;
             // RTSS may hold the new value without having confirmed it: go by its profile.
-            let off = rtss::read(&follow.root)
-                .and_then(|profile| rtss::properties(&profile))
-                .is_ok_and(|current| {
-                    no_limit()
-                        .iter()
-                        .all(|(key, value)| current.get(key) == Some(value))
-                });
+            let off = off_after_err.unwrap_or(false);
             follow.standing_down = off;
             tracing::warn!(stand_down, limit_off = off, display_hz, error = %format!("{error:#}"), "the automatic frame limit could not follow the display's refresh rate; RTSS keeps what it has now until the stream ends");
         }
+    }
+}
+
+/// Take the followed cap off or put it back, in place: the journal keeps what RTSS held
+/// before the stream, and the stream's end restores that either way.
+pub(super) fn change_followed(state: &mut State, stand_down: bool, display: Option<Rate>) {
+    let Some(root) = state.follow.as_ref().map(|follow| follow.root.clone()) else {
+        return;
+    };
+    let result = retarget(&state.directory, &root, stand_down);
+    let off_after_err = result.is_err().then(|| profile_is_no_limit(&root));
+    if let Some(follow) = state.follow.as_mut() {
+        commit_followed_result(follow, stand_down, display, result, off_after_err);
     }
     sync_flags(state);
 }
@@ -203,15 +247,30 @@ pub fn follow_queue_clamp(rendered_fps_milli: u32, gpu_busy_percent: Option<u8>)
     let spawned = std::thread::Builder::new()
         .name("limiter-clamp".into())
         .spawn(move || {
+            let _op = super::rtss_op().lock().unwrap();
+            let (directory, root) = {
+                let mut guard = state().lock().unwrap();
+                let state = &mut *guard;
+                let Some(follow) = state.follow.as_mut().filter(|follow| follow.id == id) else {
+                    return;
+                };
+                follow.changing = false;
+                if wanted_clamp(state, rendered_fps_milli, gpu_busy_percent) != Some(next) {
+                    return;
+                }
+                let follow = state.follow.as_mut().unwrap();
+                follow.changing = true;
+                (state.directory.clone(), follow.root.clone())
+            };
+            let result = retarget_clamp(&directory, &root, next);
             let mut guard = state().lock().unwrap();
             let state = &mut *guard;
             let Some(follow) = state.follow.as_mut().filter(|follow| follow.id == id) else {
                 return;
             };
             follow.changing = false;
-            if wanted_clamp(state, rendered_fps_milli, gpu_busy_percent) == Some(next) {
-                change_clamped(state, next);
-            }
+            commit_clamped_result(follow, next, result);
+            sync_flags(state);
         });
     match spawned {
         Ok(_) => follow.changing = true,
@@ -245,11 +304,8 @@ pub(super) fn wanted_clamp(
     (next != follow.clamped_rate).then_some(next)
 }
 
-pub(super) fn change_clamped(state: &mut State, clamped: Option<Rate>) {
-    let Some(follow) = state.follow.as_mut() else {
-        return;
-    };
-    match retarget_clamp(&state.directory, &follow.root, clamped) {
+fn commit_clamped_result(follow: &mut Follow, clamped: Option<Rate>, result: Result<()>) {
+    match result {
         Ok(()) => {
             follow.clamped_rate = clamped;
             if let Some(rate) = clamped {
@@ -262,6 +318,16 @@ pub(super) fn change_clamped(state: &mut State, clamped: Option<Rate>) {
             follow.failed = true;
             tracing::warn!(clamped = ?clamped.map(Rate::rational), error = %format!("{error:#}"), "dynamic queue clamp could not update RTSS; keeping current limit until the stream ends");
         }
+    }
+}
+
+pub(super) fn change_clamped(state: &mut State, clamped: Option<Rate>) {
+    let Some(root) = state.follow.as_ref().map(|follow| follow.root.clone()) else {
+        return;
+    };
+    let result = retarget_clamp(&state.directory, &root, clamped);
+    if let Some(follow) = state.follow.as_mut() {
+        commit_clamped_result(follow, clamped, result);
     }
     sync_flags(state);
 }

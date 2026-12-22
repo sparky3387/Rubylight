@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.preference.PreferenceManager;
 
 import java.util.Map;
+import java.util.WeakHashMap;
 
 /**
  * Lower bitrate, the one adaptive bitrate setting: The PC decides ({@link #PC}), Lower it sooner ({@link #SOONER}: this
@@ -35,6 +36,18 @@ public final class AutoBitrateChoice {
     /** The PCs' own choices of the busy controller, for conventional codecs (first) and PyroWave. */
     static final String[] RETIRED_STORES = {"AdaptiveBitrate", "PyroWaveBitrate"};
 
+    private static final WeakHashMap<SharedPreferences, StoreTracker> RETIRED_TRACKERS = new WeakHashMap<>();
+
+    private static final class StoreTracker {
+        boolean empty;
+        boolean clearing;
+        final SharedPreferences.OnSharedPreferenceChangeListener listener = (p, key) -> {
+            synchronized (RETIRED_TRACKERS) {
+                if (!clearing) empty = false;
+            }
+        };
+    }
+
     private AutoBitrateChoice() {
     }
 
@@ -55,13 +68,21 @@ public final class AutoBitrateChoice {
         return PC.equals(value) || SOONER.equals(value) || KEEP.equals(value) ? (String) value : null;
     }
 
+    private static String safeGetValidChoice(SharedPreferences prefs, String key) {
+        try {
+            return valid(prefs.getString(key, null));
+        } catch (ClassCastException e) {
+            return null;
+        }
+    }
+
     /** The Settings value. */
     public static String read(SharedPreferences prefs) {
         if (switchesStored(prefs)) {
             return fromSwitches(prefs.getBoolean(RETIRED_BUSY, false), prefs.getBoolean(RETIRED_LOST, false),
                     prefs.getBoolean(RETIRED_KEEP, false));
         }
-        String stored = valid(prefs.getAll().get(SETTINGS_KEY));
+        String stored = safeGetValidChoice(prefs, SETTINGS_KEY);
         return stored != null ? stored : PC;
     }
 
@@ -84,13 +105,31 @@ public final class AutoBitrateChoice {
      * kept, and one the new store already holds stays.
      */
     static void migratePcChoices(Context context, String settings) {
-        SharedPreferences target = context.getSharedPreferences(PC_STORE, Context.MODE_PRIVATE);
+        SharedPreferences target = null;
         SharedPreferences.Editor edit = null;
         java.util.Set<String> taken = new java.util.HashSet<>();
         for (String name : RETIRED_STORES) {
             SharedPreferences old = context.getSharedPreferences(name, Context.MODE_PRIVATE);
+            StoreTracker tracker;
+            synchronized (RETIRED_TRACKERS) {
+                tracker = RETIRED_TRACKERS.get(old);
+                if (tracker == null) {
+                    tracker = new StoreTracker();
+                    old.registerOnSharedPreferenceChangeListener(tracker.listener);
+                    RETIRED_TRACKERS.put(old, tracker);
+                }
+                if (tracker.empty) continue;
+            }
             Map<String, ?> all = old.getAll();
-            if (all.isEmpty()) continue;
+            if (all.isEmpty()) {
+                synchronized (RETIRED_TRACKERS) {
+                    tracker.empty = true;
+                }
+                continue;
+            }
+            if (target == null) {
+                target = context.getSharedPreferences(PC_STORE, Context.MODE_PRIVATE);
+            }
             for (Map.Entry<String, ?> entry : all.entrySet()) {
                 String pc = entry.getKey();
                 if (!(entry.getValue() instanceof Boolean) || target.contains(pc) || !taken.add(pc)) continue;
@@ -99,7 +138,19 @@ public final class AutoBitrateChoice {
                 edit = edit != null ? edit : target.edit();
                 edit.putString(pc, choice);
             }
-            old.edit().clear().apply();
+            synchronized (RETIRED_TRACKERS) {
+                tracker.clearing = true;
+            }
+            try {
+                old.edit().clear().apply();
+                synchronized (RETIRED_TRACKERS) {
+                    tracker.empty = true;
+                }
+            } finally {
+                synchronized (RETIRED_TRACKERS) {
+                    tracker.clearing = false;
+                }
+            }
         }
         if (edit != null) edit.apply();
     }
@@ -108,7 +159,7 @@ public final class AutoBitrateChoice {
     public static String forPc(Context context, String pcUuid) {
         migrate(context);
         if (pcUuid != null) {
-            String own = valid(context.getSharedPreferences(PC_STORE, Context.MODE_PRIVATE).getAll().get(pcUuid));
+            String own = safeGetValidChoice(context.getSharedPreferences(PC_STORE, Context.MODE_PRIVATE), pcUuid);
             if (own != null) return own;
         }
         return read(PreferenceManager.getDefaultSharedPreferences(context));

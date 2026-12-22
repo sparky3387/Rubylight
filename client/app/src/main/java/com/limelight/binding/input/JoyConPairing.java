@@ -21,6 +21,8 @@ public final class JoyConPairing {
     public static final int NINTENDO_VENDOR_ID = 0x057e;
     public static final int JOYCON_LEFT_PRODUCT_ID = 0x2006;
     public static final int JOYCON_RIGHT_PRODUCT_ID = 0x2007;
+    /** Combined Left+Right Joy-Con pair PID (matches SDL/joycond), sent to hosts when both halves share a slot. */
+    public static final int JOYCON_PAIR_PRODUCT_ID = 0x2008;
 
     /** Physical half of a Nintendo Joy-Con pair. */
     public enum Side {
@@ -42,6 +44,18 @@ public final class JoyConPairing {
             return Side.RIGHT;
         }
         return null;
+    }
+
+    /**
+     * Product ID reported in {@code ControllerIdentity}: combined L+R pairs announce
+     * {@link #JOYCON_PAIR_PRODUCT_ID} so the host keeps a full Switch Pro virtual controller,
+     * while an unpaired single half keeps its individual Left/Right Joy-Con ID (#325).
+     */
+    public static int effectiveIdentityProductId(int vendorId, int productId, boolean paired) {
+        if (paired && sideFor(vendorId, productId) != null) {
+            return JOYCON_PAIR_PRODUCT_ID;
+        }
+        return productId;
     }
 
     /**

@@ -8,7 +8,11 @@ use nightjar_desktop_config::pin_lock::PinStoreBackend;
 
 /// Opens the real `nightjar_core::pin_lock::PinStore` backend wired into `PlatformHooks`.
 pub fn open_store(dir: &Path) -> Arc<dyn PinStoreBackend> {
-    Arc::new(PinStore::new(dir, Arc::new(SystemClock), Arc::new(RingPinCrypto)))
+    Arc::new(PinStore::new(
+        dir,
+        Arc::new(SystemClock),
+        Arc::new(RingPinCrypto),
+    ))
 }
 
 /// How far two estimates of the boot time may lie apart and still be the same start (Windows,
@@ -26,9 +30,9 @@ pub fn same_boot_estimate(stored: i64, now: i64) -> bool {
 
 #[cfg(not(windows))]
 fn boot_id_number(id: &str) -> i64 {
-    let hash = id
-        .bytes()
-        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
     hash as i64
 }
 
@@ -39,15 +43,38 @@ fn uptime_ms() -> i64 {
 }
 
 #[cfg(not(windows))]
-#[allow(clippy::unnecessary_cast, reason = "time_t and c_long are 32-bit on 32-bit Linux")]
+#[allow(
+    clippy::unnecessary_cast,
+    reason = "time_t and c_long are 32-bit on 32-bit Linux"
+)]
 fn uptime_ms() -> i64 {
-    let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let mut t = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     let clock = libc::CLOCK_MONOTONIC_RAW;
     #[cfg(target_os = "linux")]
     let clock = libc::CLOCK_BOOTTIME;
     if unsafe { libc::clock_gettime(clock, &mut t) } != 0 {
-        panic!("boot clock unavailable: {}", std::io::Error::last_os_error());
+        // Never panic at startup over a clock: fall back to CLOCK_MONOTONIC, then to 0, and
+        // say so once. The PIN lock then estimates the boot time from the wall clock alone.
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| {
+            eprintln!(
+                "nightjar: the boot clock is unavailable ({}); the PIN lock falls back to CLOCK_MONOTONIC, then 0",
+                std::io::Error::last_os_error()
+            )
+        });
+        let mut mono = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut mono) } == 0 {
+            t = mono;
+        } else {
+            return 0;
+        }
     }
     t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000
 }
@@ -55,7 +82,7 @@ fn uptime_ms() -> i64 {
 fn system_boot() -> (i64, bool) {
     static BOOT: std::sync::OnceLock<(i64, bool)> = std::sync::OnceLock::new();
     *BOOT.get_or_init(|| {
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         {
             let mut uuid = [0u8; 37];
             let mut len = uuid.len();
@@ -123,6 +150,10 @@ mod tests {
         let clock = SystemClock;
         assert!(clock.is_this_boot(clock.boot()), "this run's own boot");
         assert_eq!(clock.boot(), clock.boot(), "measured once per run");
+        assert!(
+            clock.elapsed() >= 0,
+            "the boot clock reading never panics, it falls back"
+        );
         #[cfg(not(windows))]
         assert_ne!(boot_id_number("a"), boot_id_number("b"));
     }
@@ -130,7 +161,8 @@ mod tests {
     #[test]
     fn register_wires_pin_lock_open_to_real_pbkdf2_pin_store() {
         crate::startup::register_hooks();
-        let dir = std::env::temp_dir().join(format!("nightjar-pin-clock-real-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nightjar-pin-clock-real-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();
         {
             let lock = nightjar_desktop_ui::pin_ui::PinLock::open(&dir);
@@ -144,12 +176,18 @@ mod tests {
                 lock.store.try_pin(b"1111"),
                 nightjar_policy::pin::Outcome::Wrong { .. }
             ));
-            assert_eq!(lock.store.try_pin(b"2468"), nightjar_policy::pin::Outcome::Ok);
+            assert_eq!(
+                lock.store.try_pin(b"2468"),
+                nightjar_policy::pin::Outcome::Ok
+            );
         }
         {
             let reopened = nightjar_desktop_ui::pin_ui::PinLock::open(&dir);
             assert!(reopened.store.has_pin(), "persists across PinLock::open");
-            assert_eq!(reopened.store.try_pin(b"2468"), nightjar_policy::pin::Outcome::Ok);
+            assert_eq!(
+                reopened.store.try_pin(b"2468"),
+                nightjar_policy::pin::Outcome::Ok
+            );
         }
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -133,7 +133,7 @@ impl FileOffer {
             return false;
         }
         let mut sum: u64 = 0;
-        let mut seen: Vec<String> = Vec::with_capacity(self.files.len());
+        let mut seen: Vec<(String, bool)> = Vec::with_capacity(self.files.len());
         for entry in &self.files {
             if !validate_relative_path(&entry.path) {
                 return false;
@@ -141,11 +141,18 @@ impl FileOffer {
             if entry.dir && entry.size != 0 {
                 return false;
             }
-            let lower = entry.path.to_ascii_lowercase();
-            if seen.iter().any(|p| p == &lower) {
+            let lower = entry.path.to_lowercase();
+            let is_ancestor = |parent: &str, child: &str| {
+                child.starts_with(parent) && child.as_bytes().get(parent.len()) == Some(&b'/')
+            };
+            if seen.iter().any(|(prev, prev_dir)| {
+                prev == &lower
+                    || (!*prev_dir && is_ancestor(prev, &lower))
+                    || (!entry.dir && is_ancestor(&lower, prev))
+            }) {
                 return false;
             }
-            seen.push(lower);
+            seen.push((lower, entry.dir));
             let Some(next) = sum.checked_add(entry.size) else {
                 return false;
             };
@@ -317,9 +324,11 @@ pub fn validate_relative_path(path: &str) -> bool {
         || path.ends_with('/')
         || path.contains('\\')
         || path.contains(':')
-        || path
-            .bytes()
-            .any(|b| b < 0x20 || b == 0x7F || matches!(b, b'<' | b'>' | b'"' | b'|' | b'?' | b'*'))
+        || path.chars().any(|c| {
+            c.is_control()
+                || crate::filename_safety::is_format_character(c)
+                || matches!(c, '<' | '>' | '"' | '|' | '?' | '*')
+        })
     {
         return false;
     }
@@ -332,44 +341,12 @@ pub fn validate_relative_path(path: &str) -> bool {
             || seg == ".."
             || seg.ends_with('.')
             || seg.ends_with(' ')
+            || crate::filename_safety::is_reserved_stem(seg)
         {
-            return false;
-        }
-        let stem = seg.split('.').next().unwrap_or(seg);
-        if is_windows_reserved_name(stem) {
             return false;
         }
     }
     depth >= 1
-}
-
-fn is_windows_reserved_name(stem: &str) -> bool {
-    let upper = stem.to_ascii_uppercase();
-    matches!(
-        upper.as_str(),
-        "CON"
-            | "PRN"
-            | "AUX"
-            | "NUL"
-            | "COM1"
-            | "COM2"
-            | "COM3"
-            | "COM4"
-            | "COM5"
-            | "COM6"
-            | "COM7"
-            | "COM8"
-            | "COM9"
-            | "LPT1"
-            | "LPT2"
-            | "LPT3"
-            | "LPT4"
-            | "LPT5"
-            | "LPT6"
-            | "LPT7"
-            | "LPT8"
-            | "LPT9"
-    )
 }
 
 pub fn is_hex_id(id: &str, min_len: usize, max_len: usize) -> bool {

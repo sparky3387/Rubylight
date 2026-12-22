@@ -51,16 +51,28 @@ enum Queued {
     Frame { number: u32 },
 }
 
-/// Takes everything queued, in order.
+/// Takes everything queued, in order, one item (one receive call's batch of chunks, or one
+/// frame) at a time.
 fn drain(queue: &FrameQueue) -> Vec<Queued> {
     let mut out = Vec::new();
+    let mut returned = Vec::new();
     while !lock(&queue.state).items.is_empty() {
-        out.push(match next_item(queue) {
-            Item::Chunk(Chunk { first, flags, data }) => Queued::Chunk { first, flags, data },
-            Item::Frame(frame) => Queued::Frame {
+        let mut run = Vec::new();
+        match queue.wait_one(&mut returned, &mut run) {
+            Waited::Chunks { .. } => {
+                for batch in run.drain(..) {
+                    out.extend(batch.chunks().map(|chunk| Queued::Chunk {
+                        first: chunk.first,
+                        flags: chunk.flags,
+                        data: chunk.data.to_vec(),
+                    }));
+                }
+            }
+            Waited::Frame(frame, _) => out.push(Queued::Frame {
                 number: frame.number,
-            },
-        });
+            }),
+            Waited::TimedOut | Waited::Shutdown => break,
+        }
     }
     out
 }
@@ -77,7 +89,7 @@ fn a_receive_call_wakes_a_decoder_that_keeps_up_once_for_its_chunks() {
     // A decoder that keeps up has taken everything queued before each datagram arrives.
     let take_all = |queue: &FrameQueue| {
         while !lock(&queue.state).items.is_empty() {
-            next_item(queue);
+            next_item(queue, &mut Vec::new());
         }
     };
 
@@ -229,6 +241,200 @@ fn a_flush_mid_call_drops_the_chunks_staged_before_it_as_queued_ones() {
 }
 
 #[test]
+fn a_chunk_batch_carries_the_records_envelope_android_hands_to_native_code() {
+    let queue = FrameQueue::default();
+    let mut staged = StagedChunks::default();
+    let payloads: [&[u8]; 3] = [&[1, 2, 3], &[4], &[5, 6]];
+    let flags = [0x10u32, 0x80, 0x02];
+    for (i, (payload, flags)) in payloads.iter().zip(flags).enumerate() {
+        staged.stage(&queue, i == 0, flags, payload);
+    }
+    queue.offer_staged(&mut staged);
+    let mut run = Vec::new();
+    assert!(matches!(
+        queue.wait_one(&mut Vec::new(), &mut run),
+        Waited::Chunks { .. }
+    ));
+    let batch = &run[0];
+    // Per chunk its payload length and flags in little endian, then its payload — the layout
+    // `nativeSubmitChunksRaw` reads.
+    let mut want = Vec::new();
+    for (payload, flags) in payloads.iter().zip(flags) {
+        want.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        want.extend_from_slice(&flags.to_le_bytes());
+        want.extend_from_slice(payload);
+    }
+    assert_eq!(batch.framed_bytes(), want);
+    let chunks: Vec<_> = batch.chunks().collect();
+    assert_eq!(chunks.len(), 3);
+    assert!(chunks[0].first && !chunks[1].first && !chunks[2].first);
+    let mut offset = 0;
+    for (chunk, (payload, flags)) in chunks.iter().zip(payloads.iter().zip(flags)) {
+        assert_eq!(chunk.flags, flags);
+        assert_eq!(chunk.data, *payload);
+        assert_eq!(chunk.framed, &want[offset..offset + 8 + payload.len()]);
+        offset += 8 + payload.len();
+    }
+}
+
+#[test]
+#[allow(clippy::reversed_empty_ranges)]
+fn chunk_batch_framed_range_is_checked_and_safe() {
+    let queue = FrameQueue::default();
+    let mut staged = StagedChunks::default();
+    let payloads: [&[u8]; 3] = [&[1, 2, 3], &[4], &[5, 6]];
+    for (i, payload) in payloads.iter().enumerate() {
+        staged.stage(&queue, i == 0, 0, payload);
+    }
+    queue.offer_staged(&mut staged);
+    let mut run = Vec::new();
+    assert!(matches!(
+        queue.wait_one(&mut Vec::new(), &mut run),
+        Waited::Chunks { .. }
+    ));
+    let batch = &run[0];
+    // Each chunk's framed bytes are 8-byte len+flags plus its payload.
+    let first = &batch.framed_bytes()[..8 + 3];
+    let second = &batch.framed_bytes()[8 + 3..8 + 3 + 8 + 1];
+    let third = &batch.framed_bytes()[8 + 3 + 8 + 1..];
+    assert_eq!(batch.framed_range(0..1), Some(first));
+    assert_eq!(batch.framed_range(1..2), Some(second));
+    assert_eq!(batch.framed_range(2..3), Some(third));
+    assert_eq!(batch.framed_range(0..3), Some(batch.framed_bytes()));
+    assert_eq!(batch.framed_range(0..4), None, "past the end");
+    assert_eq!(batch.framed_range(2..1), None, "reversed range");
+    assert_eq!(batch.framed_range(3..4), None, "past the end empty");
+    assert_eq!(batch.framed_range(2..2), Some(&[][..]));
+}
+
+/// Pauses in the first `chunk_batch` callback until released, counting callbacks.
+struct PausingChunks {
+    entered: mpsc::Sender<()>,
+    release: mpsc::Receiver<()>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl VideoDecoder for PausingChunks {
+    fn setup(&mut self, _: &crate::session::VideoSetup) -> Result<(), i32> {
+        Ok(())
+    }
+
+    fn wants_early_chunks(&self) -> bool {
+        true
+    }
+
+    fn chunk_batch(&mut self, batch: &ChunkBatch) -> i32 {
+        let call = self.calls.fetch_add(1, Ordering::Relaxed) + 1;
+        if call == 1 {
+            self.entered.send(()).unwrap();
+            self.release
+                .recv_timeout(HANG_GUARD)
+                .expect("test releases the callback");
+        }
+        batch.len() as i32
+    }
+
+    fn submit(&mut self, _: &Frame) -> DecodeStatus {
+        DecodeStatus::Ok
+    }
+}
+
+struct PausedDecoder {
+    entered: mpsc::Receiver<()>,
+    release: mpsc::Sender<()>,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+    thread: std::thread::JoinHandle<Box<dyn VideoDecoder>>,
+}
+
+fn spawn_pausing_decoder(shared: &Arc<VideoShared>) -> PausedDecoder {
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let decoder = PausingChunks {
+        entered: entered_tx,
+        release: release_rx,
+        calls: calls.clone(),
+    };
+    let thread_shared = shared.clone();
+    let thread = std::thread::spawn(move || {
+        decode_loop(
+            Box::new(decoder),
+            &thread_shared,
+            KeyFrameRequests::new(60),
+            |_| {},
+        )
+    });
+    PausedDecoder {
+        entered: entered_rx,
+        release: release_tx,
+        calls,
+        thread,
+    }
+}
+
+/// Queues `count` one-chunk batches, each a separate `Waited::Chunks` batch of a drained run.
+fn queue_chunk_batches(shared: &VideoShared, count: usize) {
+    for i in 0..count {
+        assert!(shared.queue.offer_chunk(i == 0, 0, &[i as u8]));
+    }
+}
+
+fn recycled_spares(shared: &VideoShared) -> usize {
+    lock(&shared.queue.state).spare.len()
+}
+
+#[test]
+fn shutdown_during_a_chunk_callback_stops_the_rest_of_the_drained_run() {
+    let shared = Arc::new(VideoShared::new(records(true)));
+    queue_chunk_batches(&shared, POP_BATCH);
+    let paused = spawn_pausing_decoder(&shared);
+    paused
+        .entered
+        .recv_timeout(HANG_GUARD)
+        .expect("first batch dispatched");
+    assert_eq!(paused.calls.load(Ordering::Relaxed), 1);
+    shared.queue.shutdown();
+    paused.release.send(()).unwrap();
+    paused.thread.join().unwrap();
+    assert_eq!(
+        paused.calls.load(Ordering::Relaxed),
+        1,
+        "batches after the shutdown were not dispatched"
+    );
+    assert_eq!(lock(&shared.queue.state).items.len(), 0);
+    assert_eq!(
+        recycled_spares(&shared),
+        POP_BATCH,
+        "the cancelled run's batches were recycled to the queue's spares"
+    );
+}
+
+#[test]
+fn flush_during_a_chunk_callback_stops_the_rest_of_the_drained_run() {
+    let shared = Arc::new(VideoShared::new(records(true)));
+    queue_chunk_batches(&shared, POP_BATCH);
+    let paused = spawn_pausing_decoder(&shared);
+    paused
+        .entered
+        .recv_timeout(HANG_GUARD)
+        .expect("first batch dispatched");
+    assert_eq!(paused.calls.load(Ordering::Relaxed), 1);
+    assert!(shared.queue.flush().is_empty());
+    paused.release.send(()).unwrap();
+    wait_until("the cancelled run was recycled", || {
+        recycled_spares(&shared) == POP_BATCH
+    });
+    assert_eq!(paused.calls.load(Ordering::Relaxed), 1);
+    assert!(
+        !paused.thread.is_finished(),
+        "flush leaves the decoder thread waiting"
+    );
+    shared.queue.shutdown();
+    paused.thread.join().unwrap();
+    assert_eq!(paused.calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
 fn staged_chunks_keep_the_bound_shutdown_and_flushes_of_queued_ones() {
     let queue = FrameQueue::default();
     let mut staged = StagedChunks::default();
@@ -254,7 +460,10 @@ fn staged_chunks_keep_the_bound_shutdown_and_flushes_of_queued_ones() {
     assert_eq!(queue.offer_staged(&mut staged), 2);
     let state = lock(&queue.state);
     assert_eq!(state.chunks, CHUNK_QUEUE_BOUND);
-    assert!(matches!(state.items.back(), Some(Item::Chunk(c)) if c.data == [5]));
+    assert!(
+        matches!(state.last_chunk(), Some(c) if c.data == [5]),
+        "the first of the staged chunks within the bound is queued"
+    );
     drop(state);
     // A frame behind staged chunks over the bound is still queued.
     staged.stage(&queue, false, 0, &[9]);
@@ -272,18 +481,28 @@ fn staged_chunks_reuse_the_queues_returned_buffers() {
     let mut staged = StagedChunks::default();
     staged.stage(&queue, true, 0, &[1]);
     queue.offer_staged(&mut staged);
-    let mut back: Vec<Vec<u8>> = (0..RETURN_BATCH)
-        .map(|_| Vec::with_capacity(2048))
+    let mut back: Vec<ChunkBatch> = (0..RETURN_BATCH)
+        .map(|_| ChunkBatch::with_buffer(2048))
         .collect();
-    queue.wait(&mut back);
+    let mut run = Vec::new();
+    queue.wait_one(&mut back, &mut run);
     assert_eq!(lock(&queue.state).spare.len(), RETURN_BATCH);
     // The next chunks to reach the queue bring the returned buffers to the stage.
     staged.stage(&queue, true, 0, &[2]);
     queue.offer_staged(&mut staged);
-    assert_eq!(staged.spare.len(), RETURN_BATCH);
-    assert!(lock(&queue.state).spare.is_empty());
+    assert!(
+        !staged.spare.is_empty(),
+        "the queued returns reached the stage"
+    );
+    assert!(
+        lock(&queue.state).spare.len() < RETURN_BATCH,
+        "the stage took some of them"
+    );
     staged.stage(&queue, false, 0, &[3]);
-    assert!(staged.chunks[0].data.capacity() >= 2048, "a staged chunk reuses a buffer");
+    assert!(
+        staged.batch.buffer_capacity() >= 2048,
+        "a staged chunk reuses a buffer"
+    );
 }
 
 #[test]

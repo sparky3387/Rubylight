@@ -271,6 +271,7 @@ public class ComputerDatabaseManager {
     private static ComputerDetails fromJsonObj(Json.Obj obj) {
         ComputerDetails details = new ComputerDetails();
         details.uuid = obj.optString("uuid", "");
+        details.serverId = obj.optString("server_id", null);
         details.name = obj.optString("name", "");
         details.localAddress = slotFromJson(obj.optObject("local"));
         details.remoteAddress = slotFromJson(obj.optObject("remote"));

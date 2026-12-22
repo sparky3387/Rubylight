@@ -14,6 +14,7 @@ pub type Result<T> = std::result::Result<T, Unsupported>;
 pub const TRUNCATED: Unsupported = Unsupported("header cut short");
 /// A NAL unit's new bytes, and the index in the old unit from which its
 /// bytes follow them unchanged.
+#[cfg(test)]
 pub type Replacement = (Vec<u8>, usize);
 /// One NAL unit edit whose replacement bytes live in a shared `heads` scratch
 /// buffer, so rewriting a multi-slice frame allocates no per-slice vectors.
@@ -307,6 +308,7 @@ impl Writer {
 
 /// The NAL units of an Annex B buffer, each without its start code. Zero
 /// bytes before a start code belong to it, as a NAL unit never ends in zero.
+#[cfg(test)]
 pub fn units(bytes: &[u8]) -> Vec<(usize, usize)> {
     let mut starts = Vec::new();
     let mut out = Vec::new();
@@ -319,24 +321,36 @@ pub fn units(bytes: &[u8]) -> Vec<(usize, usize)> {
 pub fn units_into(bytes: &[u8], starts: &mut Vec<usize>, out: &mut Vec<(usize, usize)>) {
     starts.clear();
     out.clear();
+    let len = bytes.len();
     let mut index = 0;
-    while index + 2 < bytes.len() {
-        // No start code begins at a byte that is not zero: skip eight
-        // bytes at a time while none is.
-        if let Some(word) = bytes.get(index..index + 8) {
-            let word = u64::from_le_bytes(word.try_into().unwrap());
-            if word.wrapping_sub(0x0101_0101_0101_0101) & !word & 0x8080_8080_8080_8080 == 0 {
-                index += 8;
-                continue;
-            }
-        }
-        if bytes[index + 2] > 1 {
-            index += 3;
-        } else if bytes[index + 2] == 1 && bytes[index] == 0 && bytes[index + 1] == 0 {
-            starts.push(index + 3);
-            index += 3;
+    while index + 2 < len {
+        // Jump straight to the next zero byte using SIMD `memchr` (no start code can
+        // begin at a non-zero byte).
+        let Some(rel) = memchr::memchr(0, &bytes[index..len - 2]) else {
+            break;
+        };
+        index += rel;
+        let b1 = bytes[index + 1];
+        if b1 != 0 {
+            index += 2;
         } else {
-            index += 1;
+            let b2 = bytes[index + 2];
+            if b2 == 1 {
+                starts.push(index + 3);
+                index += 3;
+            } else if b2 == 0 {
+                // Fast-skip runs of 3+ consecutive zeros (`00 00 00 ... 01` or padding).
+                let mut j = index + 3;
+                while j < len && bytes[j] == 0 {
+                    j += 1;
+                }
+                if j < len && bytes[j] == 1 {
+                    starts.push(j + 1);
+                }
+                index = j + 1;
+            } else {
+                index += 3;
+            }
         }
     }
     out.reserve(starts.len());
@@ -415,6 +429,7 @@ pub fn splice_into(
 }
 
 /// `bytes` with the NAL units at `edits` replaced, copied once.
+#[cfg(test)]
 pub fn assemble(bytes: &[u8], edits: Vec<((usize, usize), Replacement)>) -> Vec<u8> {
     let mut output = Vec::new();
     assemble_into(bytes, edits, &mut output);
@@ -422,6 +437,7 @@ pub fn assemble(bytes: &[u8], edits: Vec<((usize, usize), Replacement)>) -> Vec<
 }
 
 /// [`assemble`] into `output`, which is cleared first and keeps its capacity.
+#[cfg(test)]
 pub fn assemble_into(
     bytes: &[u8],
     edits: Vec<((usize, usize), Replacement)>,

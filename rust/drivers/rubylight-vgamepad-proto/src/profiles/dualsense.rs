@@ -154,21 +154,27 @@ fn fill_pairing(buffer: &mut [u8], address: &[u8; 6]) {
     buffer[9] = 0x00;
 }
 
+pub const fn feature_report_len(id: u8) -> Option<usize> {
+    match id {
+        FEATURE_CALIBRATION_ID => Some(CALIBRATION.len()),
+        FEATURE_PAIRING_ID => Some(20),
+        FEATURE_FIRMWARE_ID => Some(FIRMWARE.len()),
+        _ => None,
+    }
+}
+
 pub fn get_feature(id: u8, buffer: &mut [u8], state: &Ds5FeatureState) -> usize {
-    let length = match id {
-        FEATURE_CALIBRATION_ID => CALIBRATION.len(),
-        FEATURE_PAIRING_ID => 20,
-        FEATURE_FIRMWARE_ID => FIRMWARE.len(),
-        _ => return 0,
+    let Some(length) = feature_report_len(id) else {
+        return 0;
     };
     if buffer.len() < length {
         return 0;
     }
-    buffer.fill(0);
+    buffer[..length].fill(0);
     match id {
         FEATURE_CALIBRATION_ID => buffer[..length].copy_from_slice(&CALIBRATION),
         FEATURE_FIRMWARE_ID => buffer[..length].copy_from_slice(&FIRMWARE),
-        FEATURE_PAIRING_ID => fill_pairing(buffer, &state.address),
+        FEATURE_PAIRING_ID => fill_pairing(&mut buffer[..length], &state.address),
         _ => {}
     }
     length
@@ -508,5 +514,29 @@ mod tests {
         assert_eq!(fb.low_frequency, 0xAA00);
         assert_eq!(fb.left_trigger.mode, 0x02);
         assert_eq!(fb.red, 0x11);
+    }
+
+    #[test]
+    fn ds5_get_feature_never_writes_past_report_length() {
+        let features = Ds5FeatureState::default();
+        let mut buf = [0xA5u8; 128];
+
+        for &(report, length) in &[
+            (FEATURE_CALIBRATION_ID, CALIBRATION.len()),
+            (FEATURE_PAIRING_ID, 20),
+            (FEATURE_FIRMWARE_ID, FIRMWARE.len()),
+        ] {
+            buf.fill(0xA5);
+            assert_eq!(get_feature(report, &mut buf, &features), length);
+            assert_eq!(buf[0], report);
+            if report == FEATURE_PAIRING_ID {
+                assert_eq!(&buf[7..10], &[0x08, 0x25, 0x00]);
+                assert!(buf[10..20].iter().all(|&b| b == 0));
+            }
+            assert!(
+                buf[length..].iter().all(|&b| b == 0xA5),
+                "report {report:#x} overwrote bytes past its {length}-byte length"
+            );
+        }
     }
 }

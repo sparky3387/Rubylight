@@ -262,8 +262,12 @@ mod tests {
 
     #[test]
     fn a_live_process_with_its_start_time_is_another_owner_but_a_reused_pid_is_not() {
-        let mut child = std::process::Command::new("cmd")
-            .args(["/c", "ping -n 20 127.0.0.1 >nul"])
+        // Spawn ping directly (no cmd shell): killing only the shell would orphan the
+        // ping grandchild, which nextest flags as a leaked process.
+        let mut child = std::process::Command::new("ping")
+            .args(["-n", "20", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
         let started = identity(child.id()).unwrap().unwrap();

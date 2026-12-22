@@ -4,7 +4,13 @@ use super::*;
 
 /// The games of `pool` under `filter` whose title holds the lowercase `words`, in `sort`'s order.
 #[cfg(test)]
-pub(super) fn matching<'a>(pool: &'a [console::Entry], filter: &console::LibraryFilter, words: &str, sort: console::Sort, played: console::Played<'_>) -> Vec<&'a console::Entry> {
+pub(super) fn matching<'a>(
+    pool: &'a [console::Entry],
+    filter: &console::LibraryFilter,
+    words: &str,
+    sort: console::Sort,
+    played: console::Played<'_>,
+) -> Vec<&'a console::Entry> {
     let mut shown = console::filtered(pool, filter, sort, played);
     if !words.is_empty() {
         shown.retain(|entry| entry.title.to_lowercase().contains(words));
@@ -23,14 +29,24 @@ pub(in crate::ui) fn entry_index_in(pool: &[console::Entry], entry: &console::En
 
 /// A library entry as a facts lookup takes it, with the key its facts are kept under.
 #[cfg(test)]
-pub(in crate::ui) fn entry_game(entry: &console::Entry) -> (String, nightjar_policy::game_info::job::Game) {
+pub(in crate::ui) fn entry_game(
+    entry: &console::Entry,
+) -> (String, nightjar_policy::game_info::job::Game) {
     let steam = nightjar_policy::game_info::names::steam_id(entry.key.strip_prefix("game:"));
-    let game = nightjar_policy::game_info::job::Game { name: entry.title.clone(), steam };
-    (nightjar_policy::game_info::names::key(&game.name, steam), game)
+    let game = nightjar_policy::game_info::job::Game {
+        name: entry.title.clone(),
+        steam,
+    };
+    (
+        nightjar_policy::game_info::names::key(&game.name, steam),
+        game,
+    )
 }
 
 /// A length bucket's name in the Length chip and its list.
-pub(in crate::ui) fn length_name(length: nightjar_policy::game_info::library::Length) -> &'static str {
+pub(in crate::ui) fn length_name(
+    length: nightjar_policy::game_info::library::Length,
+) -> &'static str {
     use nightjar_policy::game_info::library::Length;
     match length {
         Length::Short => en("Under 5 hours"),
@@ -55,55 +71,15 @@ pub(super) fn count_chips(
     }
     debug_assert_eq!(entries.len(), entry_meta.len());
     debug_assert_eq!(hidden.len(), hidden_meta.len());
-    let mut has_hidden = false;
-    for chip in chips.iter_mut() {
-        chip.count = 0;
-        if chip.filter == console::LibraryFilter::Hidden {
-            has_hidden = true;
-        }
-    }
-    let hidden_count = if has_hidden {
-        hidden_meta.iter().filter(|meta| meta.title_lower.contains(words)).count()
-    } else {
-        0
-    };
-    for (entry, meta) in entries.iter().zip(entry_meta) {
-        if !meta.title_lower.contains(words) {
-            continue;
-        }
-        let added = entry.added();
-        let installed = entry.installed();
-        let store = entry.store();
-        let mut collections: Option<Vec<String>> = None;
-        for chip in chips.iter_mut() {
-            let hit = match &chip.filter {
-                console::LibraryFilter::All => added,
-                console::LibraryFilter::Installed => added && installed,
-                console::LibraryFilter::NotInstalled => added && !installed,
-                console::LibraryFilter::Store(s) => added && store == Some(s.as_str()),
-                console::LibraryFilter::Games => added && store.is_some(),
-                console::LibraryFilter::Other => added && store.is_none(),
-                console::LibraryFilter::Collection(c) => {
-                    added && collections.get_or_insert_with(|| entry.collections()).iter().any(|col| col == c)
-                }
-                console::LibraryFilter::NoCollection => {
-                    added && collections.get_or_insert_with(|| entry.collections()).is_empty()
-                }
-                console::LibraryFilter::Unadded => !added,
-                console::LibraryFilter::Hidden => false,
-            };
-            if hit {
-                chip.count += 1;
-            }
-        }
-    }
-    if has_hidden {
-        for chip in chips.iter_mut() {
-            if chip.filter == console::LibraryFilter::Hidden {
-                chip.count = hidden_count;
-            }
-        }
-    }
+    let matching = entries
+        .iter()
+        .zip(entry_meta)
+        .filter_map(|(entry, meta)| meta.title_lower.contains(words).then_some(entry));
+    let hidden_count = hidden_meta
+        .iter()
+        .filter(|meta| meta.title_lower.contains(words))
+        .count();
+    nightjar_policy::console::filters::recount_filters(chips, matching, hidden_count);
 }
 
 /// Above a cover of `width`, what its rise under the focus and its ring take, and a gap.
@@ -115,7 +91,13 @@ pub(in crate::ui) fn ring_clearance(width: f32) -> f32 {
 /// The places of `rows` lines of covers while the games are on their way, `captioned` as the covers
 /// that will land there are, `widest` at most as theirs are, under one chip of `words` with a
 /// spinner. A screen reader hears the words.
-pub(in crate::ui) fn loading_covers(ui: &mut Ui, words: &str, rows: usize, captioned: bool, widest: f32) {
+pub(in crate::ui) fn loading_covers(
+    ui: &mut Ui,
+    words: &str,
+    rows: usize,
+    captioned: bool,
+    widest: f32,
+) {
     let (columns, width) = grid_up_to(ui.available_width(), widest);
     let top = ui.cursor().min;
     let row_h = cover_height(width) + if captioned { POSTER_CAPTION } else { 0.0 };
@@ -130,7 +112,10 @@ pub(in crate::ui) fn loading_covers(ui: &mut Ui, words: &str, rows: usize, capti
             });
         }
     });
-    let room = Rect::from_min_size(top, vec2(ui.available_width(), rows as f32 * (row_h + GRID_ROW_GAP)));
+    let room = Rect::from_min_size(
+        top,
+        vec2(ui.available_width(), rows as f32 * (row_h + GRID_ROW_GAP)),
+    );
     loading_chip(ui, room, words);
 }
 
@@ -139,24 +124,75 @@ fn loading_chip(ui: &mut Ui, room: Rect, words: &str) {
     const H: f32 = 40.0;
     const R: f32 = 8.0;
     let said = words.to_owned();
-    let words = ui.painter().layout_no_wrap(said.clone(), regular(text::LABEL), *ON_SURFACE);
-    let rect = Rect::from_center_size(room.center(), vec2(14.0 + 2.0 * R + 10.0 + words.size().x + 18.0, H));
+    let words = ui
+        .painter()
+        .layout_no_wrap(said.clone(), regular(text::LABEL), *ON_SURFACE);
+    let rect = Rect::from_center_size(
+        room.center(),
+        vec2(14.0 + 2.0 * R + 10.0 + words.size().x + 18.0, H),
+    );
     let mut out = Vec::new();
     glass::control(&mut out, ui.ctx(), rect, H / 2.0);
     ui.painter().extend(out);
-    let spinning = Rect::from_min_size(pos2(rect.left() + 14.0, rect.center().y - R), Vec2::splat(2.0 * R));
+    let spinning = Rect::from_min_size(
+        pos2(rect.left() + 14.0, rect.center().y - R),
+        Vec2::splat(2.0 * R),
+    );
     ui.scope_builder(UiBuilder::new().max_rect(spinning), |ui| spinner(ui, R));
-    ui.painter().galley(pos2(spinning.right() + 10.0, rect.center().y - words.size().y / 2.0), words, *ON_SURFACE);
+    ui.painter().galley(
+        pos2(
+            spinning.right() + 10.0,
+            rect.center().y - words.size().y / 2.0,
+        ),
+        words,
+        *ON_SURFACE,
+    );
     ui.interact(rect, Id::unique(("loading-chip", &said)), Sense::hover())
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &said));
 }
 
 /// A Play that waits for its PC's app list, and the page it was pressed on.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(in crate::ui) struct PendingPlay {
     pub host: u64,
+    pub host_uid: String,
     pub app: u32,
+    pub install_id: String,
     pub screen: Screen,
+}
+
+/// A fixed button can change targets when a poll arrives in the same frame as Enter
+/// or between pointer down and release. Keep focus, but accept only the action shown.
+pub(in crate::ui) fn clicked_for(response: &Response, target: impl std::hash::Hash) -> bool {
+    let target = egui::util::hash(target);
+    let held = response.is_pointer_button_down_on();
+    let unchanged = response.ctx.data_mut(|data| {
+        let last = data.get_temp_mut_or_insert_with(response.id.with("action-target"), || target);
+        let same = *last == target;
+        if !held {
+            *last = target;
+        }
+        same
+    });
+    response.clicked() && unchanged
+}
+
+/// Home and both detail layouts keep one focus stop for Wake, Play and Resume.
+pub(in crate::ui) fn game_action_clicked(
+    response: &Response,
+    host: &Host,
+    game: &rubylight_native_api::library::Game,
+    label: &str,
+    working: bool,
+) -> bool {
+    let target = (
+        host.id,
+        &host.record.unique_id,
+        game.app_id,
+        &game.install_id,
+        &game.title,
+    );
+    clicked_for(response, (target, label, working)) && !working
 }
 
 /// What a game can do on its PC now ([`Launcher::play_state`]).
@@ -173,16 +209,20 @@ pub(in crate::ui) struct PlayState {
 impl PlayState {
     /// Whether Play is on: the PC can start it, and its app list has the entry or may yet.
     pub(in crate::ui) fn could_play(&self, host: &Host) -> bool {
-        self.detail.can_start && (self.classic.is_some() || matches!(host.apps, Apps::NotLoaded | Apps::Loading))
+        self.detail.can_start
+            && (self.classic.is_some() || matches!(host.apps, Apps::NotLoaded | Apps::Loading))
     }
 
     /// Why the PC's app list stops a game that could start, once the list has had its say.
     pub(in crate::ui) fn list_problem(&self, host: &Host) -> Option<String> {
+        if host.reach == Reach::Online && host.paired() && !availability::has_list_access(host) {
+            return Some(tr("Library access required").to_owned());
+        }
         if !self.detail.can_start || self.classic.is_some() {
             return None;
         }
         match &host.apps {
-            Apps::Failed(e) => Some(trf("The app list could not be loaded. {}", &[&e])),
+            Apps::Failed(e) => Some(trf("The app list could not be loaded. {}", &[&tr(e)])),
             Apps::Loaded(_) => Some(tr("The PC’s app list has no entry for this game.").to_owned()),
             Apps::NotLoaded | Apps::Loading => None,
         }
@@ -202,7 +242,12 @@ pub(in crate::ui) fn shown_art<'a>(view: &'a View<'_>, host: u64, app: u32) -> O
 
 /// [`shown_art`] gated on `has_cover`: when the PC reports no cover URL (`!has_cover`), an online
 /// PC immediately shows its fallback gradient tile instead of waiting on a placeholder.
-pub(in crate::ui) fn shown_cover_art<'a>(view: &'a View<'_>, host: u64, app: u32, has_cover: bool) -> Option<&'a Art> {
+pub(in crate::ui) fn shown_cover_art<'a>(
+    view: &'a View<'_>,
+    host: u64,
+    app: u32,
+    has_cover: bool,
+) -> Option<&'a Art> {
     let pc = view.hosts.get(host)?;
     match pc.art.get(&(app as i32)) {
         Some(art) => Some(art),
@@ -214,7 +259,11 @@ pub(in crate::ui) fn shown_cover_art<'a>(view: &'a View<'_>, host: u64, app: u32
 /// Whether a paired PC that is up and shares its library has not sent it yet.
 pub(in crate::ui) fn library_loading(view: &View<'_>) -> bool {
     view.hosts.list.iter().any(|h| {
-        h.reach == Reach::Online && h.paired() && h.native_api() && h.native.library.is_none() && h.native.error.is_none()
+        h.reach == Reach::Online
+            && h.paired()
+            && h.native_api()
+            && h.native.library.is_none()
+            && h.native.error.is_none()
     })
 }
 
@@ -225,7 +274,10 @@ pub(in crate::ui) fn favourite_key(item: &console::Starred) -> String {
 
 /// The card to focus once favourite `index` loses its star: the next, else the previous; None
 /// when it was the last.
-pub(in crate::ui) fn favourite_neighbour(starred: &[console::Starred], index: usize) -> Option<String> {
+pub(in crate::ui) fn favourite_neighbour(
+    starred: &[console::Starred],
+    index: usize,
+) -> Option<String> {
     console::neighbour(starred.len(), index).map(|near| favourite_key(&starred[near]))
 }
 
@@ -235,30 +287,65 @@ pub(in crate::ui) fn favourite_neighbour(starred: &[console::Starred], index: us
 pub(in crate::ui) fn card_neighbour(cards: &[(String, String)], key: &str) -> Option<String> {
     let at = cards.iter().position(|(card, _)| card == key)?;
     let game = &cards[at].1;
-    cards[at + 1..].iter().chain(cards[..at].iter().rev()).find(|(_, other)| other != game).map(|(card, _)| card.clone())
+    cards[at + 1..]
+        .iter()
+        .chain(cards[..at].iter().rev())
+        .find(|(_, other)| other != game)
+        .map(|(card, _)| card.clone())
+}
+
+/// A PC card can switch from opening the library to resuming a game during a click.
+pub(in crate::ui) fn pc_card_clicked(response: &Response, host: &Host, quick_resume: bool) -> bool {
+    let resume = quick_resume.then(|| running_target(host));
+    let checking = pcs::card_checking(host);
+    clicked_for(
+        response,
+        (
+            host.id,
+            &host.record.unique_id,
+            host.paired(),
+            host.reach == Reach::Online,
+            checking,
+            resume,
+        ),
+    ) && !checking
 }
 
 /// Quick resume: a paired PC running a game from its known library goes straight back into it.
 pub(in crate::ui) fn host_clicked(host: &Host, quick_resume: bool, commands: &mut Vec<Command>) {
-    let running = running_entry(host).filter(|_| host.paired());
-    if let Some(app) = running.filter(|_| nightjar_policy::launch::resumes_on_pc_tap(quick_resume, true)) {
-        commands.push(Command::Launch { host: host.id, app: app.id, resume: true });
+    let running = running_entry(host);
+    if let Some(app) =
+        running.filter(|_| nightjar_policy::launch::resumes_on_pc_tap(quick_resume, true))
+    {
+        commands.push(Command::Launch {
+            host: host.id,
+            app: app.id,
+            resume: true,
+        });
     } else if host.paired() {
         commands.push(Command::OpenApps(host.id));
-    } else if host.reach == Reach::Offline {
-        commands.push(Command::Refresh(host.id));
-    } else {
+    } else if host.reach == Reach::Online {
         commands.push(Command::Pair(host.id));
+    } else if !host.checking {
+        commands.push(Command::Refresh(host.id));
     }
 }
 
 /// Whether a game offers Input-only through a small stream, and what blocks it now: only an
 /// ordinary game on a PC without its own Input-only mode, with the setting on, that leaves the
 /// PC's running game alone.
-pub(in crate::ui) fn small_stream_offer(host: &Host, app: &nightjar_policy::http::App, running: bool, any_host: bool) -> Option<Option<nightjar_policy::launch::InputOnlyBlocker>> {
+pub(in crate::ui) fn small_stream_offer(
+    host: &Host,
+    app: &nightjar_policy::http::App,
+    running: bool,
+    any_host: bool,
+) -> Option<Option<nightjar_policy::launch::InputOnlyBlocker>> {
     use nightjar_policy::launch::{self, InputOnlyMode};
     let lists_input_only = matches!(&host.apps, Apps::Loaded(apps) if apps.iter().any(|a| a.role(false) == nightjar_policy::http::AppRole::InputOnly));
-    let tiles = host.info.as_ref().is_some_and(|i| i.capabilities.has(nightjar_policy::http::Feature::RemoteSessionTiles));
+    let tiles = host.info.as_ref().is_some_and(|i| {
+        i.capabilities
+            .has(nightjar_policy::http::Feature::RemoteSessionTiles)
+    });
     let offered = app.control == nightjar_policy::http::AppControl::None
         && launch::keeps_running_game(host.running_app().is_some(), running)
         && launch::input_only_mode(any_host, tiles, lists_input_only) == InputOnlyMode::SmallStream;
@@ -277,7 +364,9 @@ pub fn policy_role(role: nightjar_policy::http::AppRole) -> nightjar_policy::lau
     }
 }
 
-pub(in crate::ui) fn policy_control(control: nightjar_policy::http::AppControl) -> nightjar_policy::launch::Control {
+pub(in crate::ui) fn policy_control(
+    control: nightjar_policy::http::AppControl,
+) -> nightjar_policy::launch::Control {
     use nightjar_policy::http::AppControl;
     use nightjar_policy::launch::Control;
     match control {
@@ -292,13 +381,36 @@ pub(in crate::ui) fn policy_control(control: nightjar_policy::http::AppControl) 
     }
 }
 
+/// A PC can reuse an app number or move an installation to another number.
+pub(in crate::ui) fn is_running_entry(host: &Host, app: &nightjar_policy::http::App) -> bool {
+    host.info.as_ref().is_some_and(|info| {
+        info.current_game != 0
+            && app.matches_running_app(info.current_game, info.current_game_uuid.as_deref())
+    })
+}
+
 /// The library entry of the app the PC is running, when its library is known.
 pub(in crate::ui) fn running_entry(host: &Host) -> Option<&nightjar_policy::http::App> {
-    let running = host.running_app()?;
+    host.running_app()?;
+    if availability::Availability::of(host, None) != availability::Availability::Ready {
+        return None;
+    }
     match &host.apps {
-        Apps::Loaded(apps) => apps.iter().find(|a| a.matches_running_app(running, None) && !a.is_control_action()),
+        Apps::Loaded(apps) => apps
+            .iter()
+            .find(|a| is_running_entry(host, a) && !a.is_control_action()),
         _ => None,
     }
+}
+
+/// Identify what Resume or Quit would affect even on PCs without a current-game UUID.
+pub(in crate::ui) fn running_target(host: &Host) -> impl std::hash::Hash + '_ {
+    let current = host
+        .info
+        .as_ref()
+        .map(|info| (info.current_game, info.current_game_uuid.as_deref()));
+    let entry = running_entry(host).map(|app| (app.id, &app.uuid, &app.name));
+    (host.id, &host.record.unique_id, current, entry)
 }
 
 /// A name that starts a sentence: the stand-in "the running app" gets its capital, a game's own
@@ -308,14 +420,22 @@ pub fn at_sentence_start(name: &str) -> String {
         return name.to_owned();
     }
     let mut chars = name.chars();
-    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+    chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().chain(chars).collect()
+    })
 }
 
 /// The game's title and the device playing it, when selecting `app` asks first because another
 /// device plays that very game. Never on a PC that does not offer moving the stream.
-pub fn playing_elsewhere(host: &Host, app: i32, read: &nightjar_policy::http::StreamMove) -> Option<(String, String)> {
+pub fn playing_elsewhere(
+    host: &Host,
+    app: i32,
+    read: &nightjar_policy::http::StreamMove,
+) -> Option<(String, String)> {
     let offered = host.info.as_ref().is_some_and(|info| {
-        info.capabilities.availability(nightjar_policy::http::Feature::ContinueHere) == nightjar_policy::http::Availability::Supported
+        info.capabilities
+            .availability(nightjar_policy::http::Feature::ContinueHere)
+            == nightjar_policy::http::Availability::Supported
     });
     let playing = read.playing_on.as_ref();
     let known = match &host.apps {
@@ -331,7 +451,11 @@ pub fn playing_elsewhere(host: &Host, app: i32, read: &nightjar_policy::http::St
 
 /// The app a join starts: `app`, or the game the PC says runs when `app` is a tile that only names
 /// a way to reach it (a stream's Resume or Running Game).
-pub fn join_target(known: Option<&nightjar_policy::http::App>, app: i32, playing: Option<&nightjar_policy::http::PlayingOn>) -> i32 {
+pub fn join_target(
+    known: Option<&nightjar_policy::http::App>,
+    app: i32,
+    playing: Option<&nightjar_policy::http::PlayingOn>,
+) -> i32 {
     let tile = known.is_some_and(|known| known.control != nightjar_policy::http::AppControl::None);
     match playing {
         Some(playing) if tile => playing.app.app_id as i32,
@@ -342,7 +466,12 @@ pub fn join_target(known: Option<&nightjar_policy::http::App>, app: i32, playing
 /// What the prompt about another device's game starts when answered, app and resume: a tile that
 /// only names a way to reach the game resumes the game itself, since the stream refuses a resume of
 /// anything but the app the PC runs.
-pub fn asked_start(known: Option<&nightjar_policy::http::App>, app: i32, resume: bool, playing: Option<&nightjar_policy::http::PlayingOn>) -> (i32, bool) {
+pub fn asked_start(
+    known: Option<&nightjar_policy::http::App>,
+    app: i32,
+    resume: bool,
+    playing: Option<&nightjar_policy::http::PlayingOn>,
+) -> (i32, bool) {
     let target = join_target(known, app, playing);
     (target, resume || target != app)
 }
@@ -351,11 +480,19 @@ pub fn asked_start(known: Option<&nightjar_policy::http::App>, app: i32, resume:
 /// id alone can have been given to another game since the list was read. A tile that only names a
 /// way to reach the game (a stream's Resume or Running Game) means whatever runs, as `join_target`
 /// has it.
-pub(in crate::ui) fn plays_this_game(known: Option<&nightjar_policy::http::App>, app: i32, playing: &nightjar_policy::http::PlayingOn) -> bool {
+pub(in crate::ui) fn plays_this_game(
+    known: Option<&nightjar_policy::http::App>,
+    app: i32,
+    playing: &nightjar_policy::http::PlayingOn,
+) -> bool {
     use nightjar_policy::http::AppControl;
     match known {
-        Some(known) if matches!(known.control, AppControl::Resume | AppControl::RunningGame) => true,
-        Some(known) => known.matches_running_app(playing.app.app_id as i32, Some(&playing.app.install_id)),
+        Some(known) if matches!(known.control, AppControl::Resume | AppControl::RunningGame) => {
+            true
+        }
+        Some(known) => {
+            known.matches_running_app(playing.app.app_id as i32, Some(&playing.app.install_id))
+        }
         None => playing.app.app_id as i32 == app,
     }
 }
@@ -381,14 +518,29 @@ pub(in crate::ui) fn head_refresh(host: &Host, refreshing_empty: Option<u64>) ->
 
 /// What a Resume names: the list's entry, else the id the PC reports, which is all a resume needs.
 pub(in crate::ui) fn resume_target(host: &Host) -> Option<i32> {
-    running_app_id(host).or(host.running_app())
+    running_app_id(host).or_else(|| {
+        let running = host.running_app()?;
+        // A missing entry can resume by number. An entry with a conflicting UUID cannot.
+        if let Apps::Loaded(apps) = &host.apps
+            && apps
+                .iter()
+                .any(|a| a.id == running && !a.is_control_action() && !is_running_entry(host, a))
+        {
+            return None;
+        }
+        Some(running)
+    })
 }
 
 /// Where the game page's stream size, rate and bitrate come from, for those not from the main
 /// settings: a PC or profile override would otherwise hold them out of sight of the game's
 /// settings ("Frame rate set for this PC").
-pub(in crate::ui) fn summary_sources(profile: Option<&crate::config::Profile>, pc: Option<&Overrides>, game: Option<&Overrides>) -> Vec<String> {
-    use crate::config::{source, Source as Layer};
+pub(in crate::ui) fn summary_sources(
+    profile: Option<&crate::config::Profile>,
+    pc: Option<&Overrides>,
+    game: Option<&Overrides>,
+) -> Vec<String> {
+    use crate::config::{Source as Layer, source};
     let rows: [(&str, &[&str]); 4] = [
         (en("Resolution"), &["width", "height", "native_scale"]),
         (en("Frame rate"), &["fps"]),
@@ -454,14 +606,38 @@ mod tests {
     #[test]
     fn count_chips_matches_exact_filtered_counts_without_sorting() {
         let entries = vec![
-            test_entry("game:steam:1145360", "Hades", Some("steam"), true, &["Action", "Faves"]),
-            test_entry("game:steam:1145350", "Hades II", Some("steam"), false, &["Action"]),
-            test_entry("game:epic:hades-demo", "Hades Demo", Some("epic"), true, &[]),
+            test_entry(
+                "game:steam:1145360",
+                "Hades",
+                Some("steam"),
+                true,
+                &["Action", "Faves"],
+            ),
+            test_entry(
+                "game:steam:1145350",
+                "Hades II",
+                Some("steam"),
+                false,
+                &["Action"],
+            ),
+            test_entry(
+                "game:epic:hades-demo",
+                "Hades Demo",
+                Some("epic"),
+                true,
+                &[],
+            ),
             test_entry("app:custom:1", "Hades Helper", None, true, &[]),
             test_entry("game:gog:42", "Balatro", Some("gog"), false, &["Cards"]),
         ];
         let hidden = vec![
-            test_entry("game:steam:999", "Hades Test Build", Some("steam"), true, &[]),
+            test_entry(
+                "game:steam:999",
+                "Hades Test Build",
+                Some("steam"),
+                true,
+                &[],
+            ),
             test_entry("game:steam:888", "Other Hidden", Some("steam"), false, &[]),
         ];
         let entry_meta: Vec<_> = entries.iter().map(console::EntryMeta::of).collect();
@@ -469,27 +645,93 @@ mod tests {
 
         let make_chips = || {
             vec![
-                console::FilterChip { filter: console::LibraryFilter::All, store_name: None, count: 0 },
-                console::FilterChip { filter: console::LibraryFilter::Installed, store_name: None, count: 0 },
-                console::FilterChip { filter: console::LibraryFilter::NotInstalled, store_name: None, count: 0 },
-                console::FilterChip { filter: console::LibraryFilter::Store("steam".into()), store_name: None, count: 0 },
-                console::FilterChip { filter: console::LibraryFilter::Store("epic".into()), store_name: None, count: 0 },
-                console::FilterChip { filter: console::LibraryFilter::Games, store_name: None, count: 0 },
-                console::FilterChip { filter: console::LibraryFilter::Other, store_name: None, count: 0 },
-                console::FilterChip { filter: console::LibraryFilter::Collection("Action".into()), store_name: None, count: 0 },
-                console::FilterChip { filter: console::LibraryFilter::Collection("Cards".into()), store_name: None, count: 0 },
-                console::FilterChip { filter: console::LibraryFilter::NoCollection, store_name: None, count: 0 },
-                console::FilterChip { filter: console::LibraryFilter::Hidden, store_name: None, count: 0 },
+                console::FilterChip {
+                    filter: console::LibraryFilter::All,
+                    store_name: None,
+                    count: 0,
+                },
+                console::FilterChip {
+                    filter: console::LibraryFilter::Installed,
+                    store_name: None,
+                    count: 0,
+                },
+                console::FilterChip {
+                    filter: console::LibraryFilter::NotInstalled,
+                    store_name: None,
+                    count: 0,
+                },
+                console::FilterChip {
+                    filter: console::LibraryFilter::Store("steam".into()),
+                    store_name: None,
+                    count: 0,
+                },
+                console::FilterChip {
+                    filter: console::LibraryFilter::Store("epic".into()),
+                    store_name: None,
+                    count: 0,
+                },
+                console::FilterChip {
+                    filter: console::LibraryFilter::Games,
+                    store_name: None,
+                    count: 0,
+                },
+                console::FilterChip {
+                    filter: console::LibraryFilter::Other,
+                    store_name: None,
+                    count: 0,
+                },
+                console::FilterChip {
+                    filter: console::LibraryFilter::Collection("Action".into()),
+                    store_name: None,
+                    count: 0,
+                },
+                console::FilterChip {
+                    filter: console::LibraryFilter::Collection("Cards".into()),
+                    store_name: None,
+                    count: 0,
+                },
+                console::FilterChip {
+                    filter: console::LibraryFilter::NoCollection,
+                    store_name: None,
+                    count: 0,
+                },
+                console::FilterChip {
+                    filter: console::LibraryFilter::Hidden,
+                    store_name: None,
+                    count: 0,
+                },
             ]
         };
 
         for query in ["hades", "bal", "test", "nonexistent"] {
             let mut fast = make_chips();
-            count_chips(&mut fast, &entries, &entry_meta, &hidden, &hidden_meta, query);
+            count_chips(
+                &mut fast,
+                &entries,
+                &entry_meta,
+                &hidden,
+                &hidden_meta,
+                query,
+            );
             for chip in &fast {
-                let pool = if chip.filter == console::LibraryFilter::Hidden { &hidden } else { &entries };
-                let expected = matching(pool, &chip.filter, query, console::Sort::default(), console::Played::default()).len();
-                assert_eq!(chip.count, expected, "query={query:?} filter={:?}", chip.filter);
+                let pool = if chip.filter == console::LibraryFilter::Hidden {
+                    &hidden
+                } else {
+                    &entries
+                };
+                let expected = matching(
+                    pool,
+                    &chip.filter,
+                    query,
+                    console::Sort::default(),
+                    console::Played::default(),
+                )
+                .len();
+                assert_eq!(
+                    chip.count, expected,
+                    "query={query:?} filter={:?}",
+                    chip.filter
+                );
             }
         }
     }

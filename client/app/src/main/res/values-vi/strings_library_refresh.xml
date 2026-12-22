@@ -13,7 +13,7 @@
     <string name="library_no_matches">Không có trò chơi nào khớp với tìm kiếm của bạn.</string>
     <string name="library_clear_search">Xóa tìm kiếm</string>
     <string name="library_all_hidden">Tất cả trò chơi đều bị ẩn</string>
-    <string name="library_no_apps">Không có ứng dụng trên PC này</string>
+    <string name="library_no_apps">Chưa có ứng dụng nào được chia sẻ</string>
     <string name="library_offline">PC này đang ngoại tuyến. Thư viện đã lưu của bạn vẫn còn đây. Hãy kết nối lại để chơi.</string>
     <string name="library_hidden_notice">Đã ẩn trò chơi khỏi thư viện</string>
     <string name="library_undo">Hoàn tác</string>
@@ -23,4 +23,5 @@
     <plurals name="library_showing_hidden">
         <item quantity="other">%1$d trò chơi · gồm cả trò chơi đã ẩn</item>
     </plurals>
+    <string name="library_empty_hint">Trong ứng dụng phát trực tuyến trên PC, hãy thêm trò chơi hoặc ứng dụng rồi làm mới danh sách tại đây.</string>
 </resources>

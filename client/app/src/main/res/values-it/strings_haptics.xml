@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">Controller</string>
     <string name="audio_haptics_target_both">Entrambi</string>
     <string name="title_seekbar_audio_haptics_intensity">Intensità audio in aptica</string>
-    <string name="summary_seekbar_audio_haptics_intensity">Regola la forza della vibrazione dal 10% al 200%.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">Regola la forza della vibrazione dal 10% al 200%.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">Soglia rumore audio in aptica</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">Ignora l\'audio di sottofondo debole sotto questa soglia così dialoghi e ambiente restano calmi.</string>
     <string name="stream_audio_haptics_menu">Audio in aptica</string>

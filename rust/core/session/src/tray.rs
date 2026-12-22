@@ -1,6 +1,6 @@
-//! What the notification-area icon says about the running app, and the
-//! notifications Vibepollo shows when an app starts, pauses, resumes and
-//! stops.
+//! What the notification-area icon says about the running app. An app
+//! starting, pausing, resuming or stopping moves the icon and tooltip
+//! only; it shows no notification.
 
 use std::{
     collections::VecDeque,
@@ -20,6 +20,10 @@ pub enum Icon {
 pub struct Status {
     pub app: Option<String>,
     pub streaming: bool,
+    /// A session of any role is live (a stream, a remote monitor or an
+    /// input-only session): the icon shows streaming even though no app
+    /// runs and there is no pause to report.
+    pub active: bool,
 }
 /// A notification: title and text.
 pub type Notice = (&'static str, String);
@@ -33,10 +37,12 @@ pub struct Tracker {
 }
 impl Tracker {
     pub fn icon(&self) -> Icon {
-        match (&self.status.app, self.paused) {
-            (None, _) => Icon::Idle,
-            (Some(_), false) => Icon::Streaming,
-            (Some(_), true) => Icon::Paused,
+        if self.paused && self.status.app.is_some() {
+            Icon::Paused
+        } else if self.status.app.is_some() || self.status.active {
+            Icon::Streaming
+        } else {
+            Icon::Idle
         }
     }
     pub fn app(&self) -> Option<&str> {
@@ -52,36 +58,31 @@ impl Tracker {
         })
     }
     /// Take the current status. Returns None when nothing changed, else
-    /// the notification for the change, if it has one.
+    /// Some(None): the change moves the icon and tooltip, and shows no
+    /// notification. A launch, pause, resume or stop is the user's own
+    /// doing on their client; the tray icon already says it.
     pub fn update(&mut self, current: Status) -> Option<Option<Notice>> {
         if current == self.status {
             return None;
         }
         let previous = std::mem::replace(&mut self.status, current);
         let current = &self.status;
-        let notice = match (&previous.app, &current.app) {
+        match (&previous.app, &current.app) {
             (_, Some(app)) if previous.app.as_ref() != Some(app) => {
                 self.paused = false;
-                Some(("App launched", format!("Streaming started for {app}")))
             }
-            (Some(app), None) => {
+            (Some(_), None) => {
                 self.paused = false;
-                Some(("App stopped", format!("Streaming stopped for {app}")))
             }
-            (Some(_), Some(app)) if previous.streaming && !current.streaming => {
+            (Some(_), Some(_)) if previous.streaming && !current.streaming => {
                 self.paused = true;
-                Some((
-                    "Stream paused",
-                    format!("{app} keeps running; reconnect from Moonlight to resume."),
-                ))
             }
-            (Some(_), Some(app)) if self.paused && current.streaming => {
+            (Some(_), Some(_)) if self.paused && current.streaming => {
                 self.paused = false;
-                Some(("Stream resumed", format!("Streaming {app} again")))
             }
-            _ => None,
-        };
-        Some(notice)
+            _ => {}
+        }
+        Some(None)
     }
 }
 

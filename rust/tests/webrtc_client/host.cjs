@@ -305,6 +305,8 @@ class TestHost {
     return response.json;
   }
   async login() {
+    const anon = await this.api('GET', '/api/csrf-token');
+    this.csrf = anon.csrf_token;
     const login = await this.api('POST', '/api/auth/login', {username: this.o.username, password: this.o.password});
     this.csrf = login.csrf_token;
   }

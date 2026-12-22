@@ -16,7 +16,68 @@ pub(super) struct VirtualSelection<'a> {
     pub(super) mode: &'a str,
     pub(super) client_virtual: Option<bool>,
     pub(super) virtual_mode: bool,
+    pub(super) headless_fallback: bool,
     pub(super) output: String,
+}
+
+/// Effective physical/virtual display output override from guest-room, app, or client settings.
+pub(super) fn display_output_override<'a>(
+    launch: &'a Launch,
+    app: Option<&'a butterpollo_session::state::App>,
+) -> Option<&'a str> {
+    launch
+        .guest_room_output()
+        .or_else(|| {
+            app.and_then(|a| a.extra.get("display-output"))
+                .and_then(serde_json::Value::as_str)
+        })
+        .or_else(|| {
+            launch
+                .client
+                .extra
+                .get("output_name_override")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+        })
+}
+
+/// Pure virtual-display request inputs shared by fresh preparation and retained-lease checks.
+pub(super) fn virtual_display_request<'a>(
+    launch: &Launch,
+    app: Option<&butterpollo_session::state::App>,
+    config: &'a Config,
+    client_display: Option<HostDisplay>,
+    background: bool,
+    mode: &str,
+    output_override: Option<&'a str>,
+) -> butterpollo_media_policy::display_policy::VirtualDisplayRequest<'a> {
+    let client_virtual = launch
+        .options
+        .get("virtualDisplay")
+        .map(|value| value != "0");
+    butterpollo_media_policy::display_policy::VirtualDisplayRequest {
+        client_requested: client_virtual == Some(true)
+            || matches!(client_display, Some(HostDisplay::Virtual(_))),
+        // Streaming the PC's own monitor would show the device whatever
+        // the person at the PC is doing.
+        client_physical: client_display == Some(HostDisplay::Physical) && !background,
+        client_forced: background
+            || launch
+                .client
+                .extra
+                .get("always_use_virtual_display")
+                .is_some_and(|v| v == true || v == "true"),
+        app_requested: app.is_some_and(|a| {
+            crate::process::app_bool(a, "virtual-display", false)
+                // Apollo's earlier name, which loading the library also
+                // moves (`migrate_app`).
+                || crate::process::app_bool(a, "virtual-screen", false)
+        }),
+        configured: mode != "disabled" || config.boolean("dd_activate_virtual_display", false),
+        output_override,
+        configured_output: config.get("output_name", ""),
+        headless: false,
+    }
 }
 
 /// Decide whether this launch uses a virtual display, warn when fallback occurs,
@@ -56,32 +117,19 @@ pub(super) fn select_virtual_mode<'a>(
             mode,
             client_virtual,
             virtual_mode: false,
+            headless_fallback: false,
             output: output.to_owned(),
         });
     }
-    let mut display_request = butterpollo_media_policy::display_policy::VirtualDisplayRequest {
-        client_requested: client_virtual == Some(true)
-            || matches!(client_display, Some(HostDisplay::Virtual(_))),
-        // Streaming the PC's own monitor would show the device whatever
-        // the person at the PC is doing.
-        client_physical: client_display == Some(HostDisplay::Physical) && !background,
-        client_forced: background
-            || launch
-                .client
-                .extra
-                .get("always_use_virtual_display")
-                .is_some_and(|v| v == true || v == "true"),
-        app_requested: app.is_some_and(|a| {
-            crate::process::app_bool(a, "virtual-display", false)
-                // Apollo's earlier name, which loading the library also
-                // moves (`migrate_app`).
-                || crate::process::app_bool(a, "virtual-screen", false)
-        }),
-        configured: mode != "disabled" || config.boolean("dd_activate_virtual_display", false),
+    let mut display_request = virtual_display_request(
+        launch,
+        app,
+        config,
+        client_display,
+        background,
+        mode,
         output_override,
-        configured_output: config.get("output_name", ""),
-        headless: false,
-    };
+    );
     if !physical_only && !display_request.requested() {
         display_request.headless =
             butterpollo_win_graphics::capture::displays().is_ok_and(|displays| displays.is_empty());
@@ -141,6 +189,7 @@ pub(super) fn select_virtual_mode<'a>(
         mode,
         client_virtual,
         virtual_mode,
+        headless_fallback: display_request.headless && virtual_mode,
         output: resolved_output,
     })
 }

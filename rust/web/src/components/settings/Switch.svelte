@@ -67,7 +67,7 @@
   .thumb {
     position: absolute;
     top: 4px;
-    left: 4px;
+    inset-inline-start: 4px;
     width: 12px;
     height: 12px;
     border-radius: 50%;
@@ -92,6 +92,10 @@
   input:checked + .track .thumb {
     background: var(--accent-ink);
     transform: translateX(18px);
+  }
+  /* RTL: the thumb starts at the right (inset-inline-start), so it must travel left. */
+  .switch:dir(rtl) input:checked + .track .thumb {
+    transform: translateX(-18px);
   }
   input:focus-visible + .track {
     outline: var(--focus-width) solid var(--focus);

@@ -10,11 +10,12 @@ import java.util.Iterator;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
-// The stream's 0x553C rate changes: the ones asked for in the stream menu, and the client-hint
-// automatic bitrate's. Each request gets a serial the host echoes, so its result reaches whoever
-// asked. Automatic bitrate waits while a request from the menu is outstanding, and a bitrate set
-// by hand becomes its new start. A request the host leaves unanswered is given up on after
-// ANSWER_MS, as on desktop (nightjar-desktop's stream::rate_change).
+/**
+ * Tracks 0x553C stream rate changes requested from the stream menu and client-hint automatic
+ * bitrate. Each request gets a serial the host echoes so its result reaches whoever asked,
+ * automatic bitrate waits while a manual request is outstanding, and unanswered requests time out
+ * after {@link #ANSWER_MS} (matching desktop's {@code stream::rate_change}).
+ */
 final class StreamRateChanges {
     // A request the host has not answered in this long is given up on, loudly.
     static final long ANSWER_MS = 5000;
@@ -147,9 +148,16 @@ final class StreamRateChanges {
         startAutomatic(initialKbps, 0, nowMs);
     }
 
+    private void closeAutomatic() {
+        if (automatic != null) {
+            automatic.close();
+            automatic = null;
+        }
+    }
+
     // limitKbps is this client's cap on the range (see clientLimitKbps), 0 for none.
     void startAutomatic(int initialKbps, int limitKbps, long nowMs) {
-        if (automatic != null) automatic.close();
+        closeAutomatic();
         automatic = new ClientHintBitrateController(initialKbps, limitKbps, nowMs);
         automaticSerial = 0;
     }
@@ -161,8 +169,7 @@ final class StreamRateChanges {
     }
 
     void stopAutomatic() {
-        if (automatic != null) automatic.close();
-        automatic = null;
+        closeAutomatic();
         automaticSerial = 0;
     }
 
@@ -221,7 +228,7 @@ final class StreamRateChanges {
             return new Outcome(Answer.AUTOMATIC, takesBitrate);
         }
         automatic.refused();
-        automatic = null;
+        closeAutomatic();
         return new Outcome(Answer.AUTOMATIC_STOPPED, takesBitrate);
     }
 
@@ -258,7 +265,7 @@ final class StreamRateChanges {
             } else if (automatic != null && serial == automaticSerial) {
                 automaticSerial = 0;
                 automatic.refused();
-                automatic = null;
+                closeAutomatic();
                 expired.add(Answer.AUTOMATIC_NO_ANSWER);
             }
         }

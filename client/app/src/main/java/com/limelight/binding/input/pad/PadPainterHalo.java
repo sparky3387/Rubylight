@@ -6,7 +6,7 @@ import android.graphics.Region;
 import android.os.Build;
 
 /**
- * Draws the press cue past a control's edge for {@link PadPainter}: the amber light a held or easing part spills on
+ * Draws the press cue past a control's edge for {@link PadPainter}: the ruby light a held or easing part spills on
  * the glass around it ({@link PadSkin70#glowDisc}), so a thumb covering a small button still shows it answered. It
  * comes on with the press and fades as the part eases back; nothing runs on after that. Plain strokes from the skin's
  * paints, so frames allocate nothing.
@@ -54,7 +54,7 @@ final class PadPainterHalo {
                 break;
             case PILL:
                 p.rect.set(left + edge, top + edge, left + width - edge, top + height - edge);
-                skin.glowSlab(canvas, p.rect, Math.min(p.rect.width(), p.rect.height()) / 2, state.press[0]);
+                skin.glowSlab(canvas, p.rect, PadPainterControls.pillRadius(control, p.rect), state.press[0]);
                 break;
             case DPAD_ARM: {
                 boolean vertical = control == PadLayout.Control.DPAD_UP || control == PadLayout.Control.DPAD_DOWN;

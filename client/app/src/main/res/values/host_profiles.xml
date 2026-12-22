@@ -2,17 +2,14 @@
 <resources>
     <string name="host_profile_status_global">Every value follows the settings for all PCs.</string>
     <string name="host_profile_status_custom">Puts every value back to the settings for all PCs.</string>
-    <string name="host_profile_explanation">Values you set here apply to this PC only. Everything marked “Same as all PCs” follows the main Stream settings, including later changes.</string>
     <string name="host_profile_width">Width</string>
     <string name="host_profile_height">Height</string>
-    <string name="host_profile_match_screen">Use this screen</string>
     <string name="host_profile_native">Screen size (follows this screen)</string>
     <string name="host_profile_refresh">Frame rate (FPS)</string>
     <string name="host_profile_bitrate">Bitrate (Mbps)</string>
     <string name="host_profile_scale">PC render resolution (%)</string>
     <string name="host_profile_hdr">HDR</string>
     <string name="host_profile_save">Save</string>
-    <string name="host_profile_reset">Same as all PCs for everything</string>
     <string name="host_profile_saved">PC streaming settings saved</string>
     <string name="host_profile_reset_done">This PC now uses the settings for all PCs</string>
     <string name="host_profile_invalid_number">Enter a whole number from %1$d to %2$d</string>
@@ -25,8 +22,6 @@
         <item>@string/videoformat_h264always</item>
         <item>@string/videoformat_pyrowave</item>
     </string-array>
-    <string name="host_profile_follows">Same as all PCs · %1$s</string>
-    <string name="host_profile_same_as_all_value">Same as all PCs (%1$s)</string>
     <string name="host_profile_on">On</string>
     <string name="host_profile_off">Off</string>
 </resources>

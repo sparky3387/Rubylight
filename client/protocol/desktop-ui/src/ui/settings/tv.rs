@@ -15,8 +15,10 @@ const HIDDEN: &[&str] = &[
     "lower_bitrate",
     "hdr_format",
     "hdr_calibration",
+    "color_lut",
     "prefer_yuv444",
     "sdr_10bit",
+    "native_decoders",
     "frame_warp",
     "adaptive_quality",
     "quality_min_short_edge",
@@ -74,9 +76,9 @@ const HIDDEN: &[&str] = &[
     "client_roaming",
     "network_grace_ms",
     "jumbo_frames",
+    "wifi_keepawake",
     "internet_play",
     "wake_on_lan",
-    "hide_connection_warnings",
     "compact_overlay_device_info",
     "floating_stream_button",
     "dual_screen",
@@ -114,11 +116,70 @@ const HIDDEN: &[&str] = &[
 /// Sections with no row left on a TV, left out of its section list.
 const HIDDEN_SECTIONS: &[&str] = &[en("Display & image"), en("Advanced"), en("Debug")];
 
+/// An Apple TV streams with the iPhone's media engine, so it keeps what webOS leaves out (picture,
+/// pacing, upscaling, HDR) and leaves out what an iPhone does (`ios::hides`, `ios::is_ios_only`)
+/// and what this box has no part for: a mouse, a keyboard to drive the app, a pasteboard, a
+/// microphone, a cellular link, files, and a touch screen for the floating button.
+const APPLE_TV_HIDDEN: &[&str] = &[
+    // The PIN store uses a separate file that tvOS can purge while keeping pairings.
+    "pin_lock",
+    // There is no file picker on Apple TV to import a .cube file.
+    "color_lut",
+    "disable_ui_gamepad",
+    "mouse_mode",
+    "mouse_speed",
+    "keyboard_follows_text_fields",
+    "clipboard_sync",
+    "capture_system_keys",
+    "system_keys_fullscreen_only",
+    "right_alt_as_meta",
+    "swap_macos_modifiers",
+    "keyboard_shortcuts",
+    "microphone",
+    "mic_echo_cancel",
+    "mic_noise_suppression",
+    "mic_auto_gain",
+    "mic_gain",
+    "client_roaming",
+    "roaming_metered",
+    "floating_stream_button",
+    "input_only_any_host",
+    "cursor_shapes",
+    // No battery, and the time is the TV's own.
+    "compact_overlay_device_info",
+    "logs",
+    "report_problem",
+    // Rows without a setting of their own, named by their action.
+    "mobile_bitrate",
+    "restart_nightjar",
+    "steamgriddb_key",
+    "igdb_client_id",
+    "igdb_client_secret",
+    // Needs the network adapter set to 9000-byte frames, which tvOS does not let an app do.
+    "jumbo_frames",
+];
+
+/// The sections an Apple TV is left with nothing in.
+const APPLE_TV_HIDDEN_SECTIONS: &[&str] = &[en("Mouse & keyboard"), en("Advanced")];
+
+/// Whether PyroWave is on offer. A webOS TV decodes in its video hardware, which has no PyroWave;
+/// an Apple TV decodes it on its processor as an iPhone does.
+pub(super) fn pyrowave_offered(tv: bool) -> bool {
+    !tv || cfg!(target_os = "tvos")
+}
+
 pub(super) fn hides(id: &str) -> bool {
-    HIDDEN.contains(&id)
+    if cfg!(target_os = "tvos") {
+        APPLE_TV_HIDDEN.contains(&id) || super::ios::hides(id)
+    } else {
+        HIDDEN.contains(&id)
+    }
 }
 
 pub(super) fn hides_section(name: &str) -> bool {
+    if cfg!(target_os = "tvos") {
+        return APPLE_TV_HIDDEN_SECTIONS.contains(&name);
+    }
     HIDDEN_SECTIONS.contains(&name)
 }
 
@@ -133,23 +194,32 @@ pub fn stream_may_fall_behind(width: u32, height: u32, fps: u32) -> bool {
 
 /// What a TV says of such a stream, in the player's language.
 pub fn fall_behind_warning() -> &'static str {
-    tr("This may be more than the TV can decode in time. If the stream falls behind, choose a lower frame rate or resolution.")
+    tr(
+        "This may be more than the TV can decode in time. If the stream falls behind, choose a lower frame rate or resolution.",
+    )
 }
 
 /// Live warning shown once per stream when the TV's decoder falls behind during playback.
 pub fn decoder_falling_behind_warning() -> &'static str {
-    tr("The TV’s decoder is falling behind. Lower the frame rate or resolution for smoother streaming.")
+    tr(
+        "The TV’s decoder is falling behind. Lower the frame rate or resolution for smoother streaming.",
+    )
 }
 
 /// Note shown under Send system keys on a TV, explaining Esc/Windows forwarding and how to open
 /// the Control Center when short BACK goes to the PC as Esc.
 pub fn system_keys_note() -> &'static str {
-    tr("On a TV, Always sends Esc and the Windows key to the PC; hold BACK on the remote or press Ctrl+Alt+Shift+Tab for the Control Center.")
+    tr(
+        "On a TV, Always sends Esc and the Windows key to the PC; hold BACK on the remote or press Ctrl+Alt+Shift+Tab for the Control Center.",
+    )
 }
 
 /// On a TV (webOS), `MouseMode::Automatic` falls back to `MouseMode::Capture` at runtime;
 /// map it consistently for display, summaries, and dependent-row notes.
-pub(in crate::ui) fn effective_tv_mouse_mode(tv: bool, mode: crate::config::MouseMode) -> crate::config::MouseMode {
+pub(in crate::ui) fn effective_tv_mouse_mode(
+    tv: bool,
+    mode: crate::config::MouseMode,
+) -> crate::config::MouseMode {
     if tv && mode == crate::config::MouseMode::Automatic {
         crate::config::MouseMode::Capture
     } else {
@@ -162,7 +232,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tv_hides_unimplemented_hdr_calibration() {
-        assert!(hides("hdr_calibration"));
+    fn tv_skips_file_import_and_cache_only_pin_lock() {
+        for hidden in [HIDDEN, APPLE_TV_HIDDEN] {
+            assert!(hidden.contains(&"color_lut"));
+            assert!(hidden.contains(&"pin_lock"));
+        }
+        assert!(hides("color_lut"));
+        assert!(hides("pin_lock"));
+        assert_eq!(hides("hdr_calibration"), !cfg!(target_os = "tvos"));
+        assert!(HIDDEN.contains(&"hdr_calibration"));
+        assert!(!APPLE_TV_HIDDEN.contains(&"hdr_calibration"));
+        assert!(
+            !HIDDEN.contains(&"hide_connection_warnings")
+                && !APPLE_TV_HIDDEN.contains(&"hide_connection_warnings")
+                && !hides("hide_connection_warnings"),
+            "TV users can opt back into stream warnings"
+        );
     }
 }

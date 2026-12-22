@@ -1,4 +1,4 @@
-# Local measurement tool tests: they need numpy and pillow, which CI does not install.
+# Local measurement tool tests: they need numpy and pillow (tools/requirements-test.txt, installed by CI's lint job).
 # Run: python -m unittest discover -s rust/release -p test_chroma_quality.py
 import io, pathlib, shutil, tempfile, unittest
 try:
@@ -7,6 +7,11 @@ try:
     import chroma_fixtures as fixtures
     import chroma_quality as quality
 except ModuleNotFoundError as exc:
+    # A missing module under test is an error, never a skip; only a missing
+    # third-party dependency (numpy/Pillow) skips. Per-test fixture needs
+    # (Windows fonts) still skip individually below.
+    if exc.name in ('chroma_fixtures', 'chroma_quality'):
+        raise
     raise unittest.SkipTest(f'requires optional dependency ({exc.name})')
 
 

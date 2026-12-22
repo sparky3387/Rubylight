@@ -26,7 +26,7 @@ impl Lan for FakeLan {
         self.bursts.lock().unwrap().push(burst.clone());
         burst.packets.len()
     }
-    fn is_up(&self, _: SocketAddrV4) -> bool {
+    fn is_up(&self, _: SocketAddr) -> bool {
         self.probes.fetch_add(1, Ordering::SeqCst);
         self.up.load(Ordering::Acquire)
     }
@@ -48,7 +48,7 @@ fn enrollment() -> Enrollment {
         secret: [21; 32],
         macs: vec![MAC],
         broadcasts: vec![Ipv4Addr::new(192, 168, 1, 255)],
-        address: Some(Ipv4Addr::new(192, 168, 1, 30)),
+        address: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 30))),
         http_port: 47989,
         devices: vec![device()],
     }
@@ -314,7 +314,7 @@ fn a_path_built_again_for_a_device_session_never_repeats_a_sequence_number() {
 }
 
 fn wait_until(mut cond: impl FnMut() -> bool) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     while !cond() {
         assert!(std::time::Instant::now() < deadline, "timed out waiting");
         thread::sleep(Duration::from_millis(5));
@@ -667,4 +667,335 @@ fn boot_wait_sends_waiting_for_boot_and_keepalives_until_host_wakes() {
             .any(|p| matches!(p, Progress::Status(s) if s.status == Status::WaitingForBoot)),
         "expected periodic WaitingForBoot keepalive during boot wait: {seen:?}"
     );
+}
+
+#[test]
+fn sources_resolves_lan_unicast_and_limited_broadcast_without_subnet_broadcast() {
+    let to = |ip: [u8; 4]| SocketAddrV4::new(ip.into(), crate::wake_relay::WOL_PORT);
+    let interfaces = [
+        Interface {
+            ip: Ipv4Addr::new(192, 168, 1, 10),
+            prefix: 24,
+        },
+        Interface {
+            ip: Ipv4Addr::new(192, 168, 1, 11),
+            prefix: 24,
+        },
+        Interface {
+            ip: Ipv4Addr::new(203, 0, 113, 10),
+            prefix: 24,
+        },
+    ];
+
+    // Normal burst with directed broadcast, limited broadcast, and PC unicast on the same subnet.
+    let burst = crate::wake_relay::burst(
+        &[MAC],
+        &[
+            to([192, 168, 1, 255]),
+            to([255, 255, 255, 255]),
+            to([192, 168, 1, 30]),
+            to([172, 16, 0, 30]),
+            to([203, 0, 113, 5]),
+        ],
+    );
+    let from = sources(&burst, &interfaces);
+    assert_eq!(from.len(), burst.packets.len());
+    for ((destination, _), source) in burst.packets.iter().zip(&from) {
+        let expected = match destination.ip().octets() {
+            [192, 168, 1, 255] | [255, 255, 255, 255] | [192, 168, 1, 30] => {
+                Some(Ipv4Addr::new(192, 168, 1, 10))
+            }
+            _ => None,
+        };
+        assert_eq!(*source, expected, "{destination}");
+    }
+
+    // Even without a matching directed broadcast, unicast + limited broadcast both resolve to the
+    // matching LAN interface instead of dropping every packet.
+    let unicast_only =
+        crate::wake_relay::burst(&[MAC], &[to([192, 168, 1, 30]), to([255, 255, 255, 255])]);
+    assert_eq!(
+        sources(&unicast_only, &interfaces),
+        vec![Some(Ipv4Addr::new(192, 168, 1, 10)); unicast_only.packets.len()]
+    );
+
+    // Overlapping private subnets prefer the exact broadcast / most-specific LAN interface.
+    let overlapping = [
+        Interface {
+            ip: Ipv4Addr::new(10, 0, 0, 1),
+            prefix: 8,
+        },
+        Interface {
+            ip: Ipv4Addr::new(10, 1, 0, 1),
+            prefix: 24,
+        },
+    ];
+    let overlap_burst =
+        crate::wake_relay::burst(&[MAC], &[to([10, 1, 0, 255]), to([10, 1, 0, 30])]);
+    assert_eq!(
+        sources(&overlap_burst, &overlapping),
+        vec![Some(Ipv4Addr::new(10, 1, 0, 1)); overlap_burst.packets.len()]
+    );
+}
+
+#[test]
+fn watch_probes_link_local_v6_with_interface_scope_id() {
+    struct ScopedLan {
+        probed: Mutex<Vec<SocketAddr>>,
+    }
+    impl Lan for ScopedLan {
+        fn interfaces(&self) -> Vec<Interface> {
+            Vec::new()
+        }
+        fn interfaces_v6(&self) -> Vec<Ipv6Interface> {
+            vec![Ipv6Interface {
+                ip: "fe80::20".parse().unwrap(),
+                prefix: 64,
+                scope_id: 7,
+            }]
+        }
+        fn send(&self, burst: &Burst) -> usize {
+            burst.packets_v6.len()
+        }
+        fn is_up(&self, address: SocketAddr) -> bool {
+            self.probed.lock().unwrap().push(address);
+            matches!(address, SocketAddr::V6(v6) if v6.scope_id() == 7)
+        }
+    }
+
+    let lan = Arc::new(ScopedLan {
+        probed: Mutex::new(Vec::new()),
+    });
+    let peer = WakeRelayPeer::start(
+        RelayConfig {
+            bind: loopback(),
+            stun_servers: Vec::new(),
+            bootstrap: Vec::new(),
+        },
+        lan.clone(),
+    )
+    .unwrap();
+    let mut enrolled = enrollment();
+    let link_local: std::net::Ipv6Addr = "fe80::30".parse().unwrap();
+    enrolled.broadcasts.clear();
+    enrolled.address = Some(IpAddr::V6(link_local));
+    peer.set_enrollments(vec![enrolled]);
+
+    let result = request_wake(request(&peer, 2), &AtomicBool::new(false), &mut |_| {});
+    peer.stop();
+    assert_eq!(result.map(|s| s.status), Ok(Status::HostAwake));
+    assert_eq!(
+        lan.probed.lock().unwrap().as_slice(),
+        &[SocketAddr::V6(std::net::SocketAddrV6::new(
+            link_local, 47989, 0, 7
+        ))]
+    );
+}
+
+#[test]
+fn requester_look_up_finds_legacy_concurrently_without_waiting_on_dead_bucketed() {
+    let dht_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    dht_peer
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let dht_addr = dht_peer.local_addr().unwrap();
+    let node = Node::bind(loopback(), vec![dht_addr.to_string()]).unwrap();
+    let secret = device_secret(&[21; 32], TARGET, &device(), 2);
+    let keys = Keys::new(secret);
+    let unix = unix_now();
+    let window = record::window(unix);
+    let relay_record = Record {
+        role: Role::WakeRelay,
+        time: unix,
+        session: [0x55; 16],
+        peer_session: [0; 16],
+        nat: Nat::None,
+        endpoints: vec!["127.0.0.1:49001".parse().unwrap()],
+        ports: None,
+    };
+    let [_, legacy_item] = relay_record.items(&keys, window, [3; 12]);
+    let legacy_target = crate::dht::Item::target(&legacy_item.key, &legacy_item.salt);
+
+    let responder = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        for _ in 0..8 {
+            let Ok((len, from)) = dht_peer.recv_from(&mut buf) else {
+                break;
+            };
+            let Some(msg) = crate::bencode::decode(&buf[..len]) else {
+                continue;
+            };
+            let Some(tid) = msg.get(b"t").and_then(crate::bencode::Value::as_bytes) else {
+                continue;
+            };
+            let Some(target) = msg
+                .get(b"a")
+                .and_then(|a| a.get(b"target"))
+                .and_then(crate::bencode::Value::as_bytes)
+            else {
+                continue;
+            };
+            if target == legacy_target {
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    (
+                        "r",
+                        crate::bencode::Value::dict([
+                            ("id", crate::bencode::Value::bytes([7u8; 20])),
+                            ("token", crate::bencode::Value::bytes(*b"tok")),
+                            ("v", crate::bencode::Value::bytes(legacy_item.value.clone())),
+                            ("k", crate::bencode::Value::bytes(legacy_item.key)),
+                            ("seq", crate::bencode::Value::Int(legacy_item.seq)),
+                            ("sig", crate::bencode::Value::bytes(legacy_item.signature)),
+                        ]),
+                    ),
+                ])
+                .encode();
+                let _ = dht_peer.send_to(&reply, from);
+                break;
+            }
+        }
+    });
+
+    let started = std::time::Instant::now();
+    let found = requester::look_up(&node, &keys, &AtomicBool::new(false));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "requester look_up waited on dead bucketed query: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(found.map(|r| r.session), Some([0x55; 16]));
+    node.stop();
+    responder.join().unwrap();
+}
+
+#[test]
+fn requester_sends_close_on_exit_and_relay_clears_active_path() {
+    let lan = Arc::new(FakeLan::default());
+    lan.up.store(true, Ordering::Release);
+    let peer = relay(lan);
+    let result = request_wake(request(&peer, 2), &AtomicBool::new(false), &mut |_| {});
+    assert_eq!(result.map(|s| s.status), Ok(Status::HostAwake));
+    // Requester must send Kind::Close upon receiving the final status so the relay tears down
+    // the active path immediately instead of holding it for the 45 s idle timeout.
+    wait_until(|| peer.shared.paths.lock().unwrap().active.is_empty());
+    peer.stop();
+}
+
+#[test]
+fn wake_path_guards_connected_peer_against_stale_punch_and_completes_punching_on_request() {
+    let lan = Arc::new(FakeLan::default());
+    let peer = relay(lan);
+    let relay_address = peer.local_addr().unwrap();
+    let primary = UdpSocket::bind(loopback()).unwrap();
+    primary
+        .set_read_timeout(Some(Duration::from_millis(600)))
+        .unwrap();
+    let alternate = UdpSocket::bind(loopback()).unwrap();
+    alternate
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+
+    let secret = enrollment().device_secret(&device());
+    let base_keys = Keys::new(secret);
+    let session = [0x61; 16];
+    let k = base_keys.path(&peer.session(), &session);
+    let now = unix_now();
+
+    // Seed path in `Punching` state via DHT poll, then send a WakeRequest directly (simulating
+    // a lost PunchAck): puncher must transition to Connected and stop punching.
+    let polled = Record {
+        role: Role::WakeRequester,
+        time: now,
+        session,
+        peer_session: peer.session(),
+        nat: Nat::None,
+        endpoints: vec![primary.local_addr().unwrap()],
+        ports: None,
+    };
+    peer.apply_polled_record(k.tag, &polled);
+    assert!(matches!(
+        peer.shared.paths.lock().unwrap().active[&k.tag]
+            .puncher
+            .state(),
+        punch::State::Punching
+    ));
+
+    let sealer = Sealer::new(&k.client_to_host, k.tag, session);
+    let mut opener = Opener::new(&k.host_to_client, k.tag);
+    let req = WakeRequest::new(TARGET, device(), 2, now).encode(&secret);
+    primary
+        .send_to(&sealer.seal(Kind::WakeRequest, 0, &req), relay_address)
+        .unwrap();
+    let mut buf = [0u8; 2048];
+    // The relay may have already sent a `Punch` probe to `primary` while the path was `Punching`;
+    // drain any in-flight probes until the `WakeStatus` reply to our `WakeRequest` arrives.
+    let mut got_status = false;
+    for _ in 0..8 {
+        let (len, _) = primary.recv_from(&mut buf).unwrap();
+        match opener.open(&buf[..len]).unwrap().kind {
+            Kind::Punch => continue,
+            Kind::WakeStatus => {
+                got_status = true;
+                break;
+            }
+            other => panic!("expected WakeStatus or in-flight Punch, got {other:?}"),
+        }
+    }
+    assert!(
+        got_status,
+        "did not receive WakeStatus after draining in-flight Punch probes"
+    );
+    assert_eq!(
+        peer.shared.paths.lock().unwrap().active[&k.tag].peer,
+        Some(primary.local_addr().unwrap())
+    );
+    assert!(matches!(
+        peer.shared.paths.lock().unwrap().active[&k.tag].puncher.state(),
+        punch::State::Connected(addr) if addr == primary.local_addr().unwrap()
+    ));
+
+    // A delayed Punch from an alternate candidate address must NOT overwrite `path.peer` once
+    // Connected (though it still replies with PunchAck to the sender).
+    alternate
+        .send_to(
+            &sealer.seal(Kind::Punch, 0, &wire::punch_stamp(now)),
+            relay_address,
+        )
+        .unwrap();
+    let (len, _) = alternate.recv_from(&mut buf).unwrap();
+    assert_eq!(opener.open(&buf[..len]).unwrap().kind, Kind::PunchAck);
+    assert_eq!(
+        peer.shared.paths.lock().unwrap().active[&k.tag].peer,
+        Some(primary.local_addr().unwrap()),
+        "delayed alternate-address Punch must not hijack Connected path.peer"
+    );
+
+    // While the connected path was heard recently, a polled record for a newer session does not
+    // clobber it; once silent beyond PATH_HEALTHY_FOR (25 s), a newer polled record replaces it.
+    let heard = peer.shared.paths.lock().unwrap().active[&k.tag].heard;
+    let newer_session = [0x62; 16];
+    let newer_record = Record {
+        role: Role::WakeRequester,
+        time: now + 5,
+        session: newer_session,
+        peer_session: peer.session(),
+        nat: Nat::None,
+        endpoints: vec![alternate.local_addr().unwrap()],
+        ports: None,
+    };
+    peer.apply_polled_record_at(k.tag, &newer_record, heard + 10_000);
+    assert_eq!(
+        peer.shared.paths.lock().unwrap().active[&k.tag].session,
+        session,
+        "healthy connected path must not be replaced by polled record"
+    );
+    peer.apply_polled_record_at(k.tag, &newer_record, heard + 26_000);
+    assert_eq!(
+        peer.shared.paths.lock().unwrap().active[&k.tag].session,
+        newer_session,
+        "stale connected path silent beyond 25 s must be replaced by newer polled record"
+    );
+    peer.stop();
 }

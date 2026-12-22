@@ -315,10 +315,12 @@ fn metrics_json(m: &HardwareMetrics) -> Value {
         .iter()
         .map(|(k, v)| (k.to_owned(), json!(v)))
         .collect();
+    let labels = nightjar_policy::overlay::gpu_labels(m.gpus.iter().map(|gpu| gpu.name.as_str()));
     let gpus: Vec<Value> = m
         .gpus
         .iter()
-        .map(|g: &GpuMetrics| {
+        .zip(labels)
+        .map(|(g, label): (&GpuMetrics, String)| {
             let readings: serde_json::Map<String, Value> = g
                 .metrics
                 .iter()
@@ -327,6 +329,7 @@ fn metrics_json(m: &HardwareMetrics) -> Value {
             json!({
                 "id": g.id,
                 "name": g.name,
+                "label": label,
                 "metrics": Value::Object(readings),
             })
         })

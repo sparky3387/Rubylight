@@ -339,6 +339,14 @@ impl DeviceState {
         slot.force_feedback = def.force_feedback;
         slot.ds4.features.address[0] = req.controller_id as u8;
         slot.ds5.features.address[0] = req.controller_id as u8;
+        slot.switch_pro = switch_pro::SwitchState::for_slot(
+            match def.id {
+                Profile::SwitchJoyConLeft => switch_pro::SwitchKind::JoyConLeft,
+                Profile::SwitchJoyConRight => switch_pro::SwitchKind::JoyConRight,
+                _ => switch_pro::SwitchKind::Pro,
+            },
+            req.controller_id as u8,
+        );
         slot.sc26.stamp_slot_serial(req.controller_id);
 
         slot.container_id = CONTROLLER_CONTAINER_BASE | u128::from(req.controller_id as u8);
@@ -383,7 +391,9 @@ impl DeviceState {
         owner: OwnerToken,
         start_succeeded: bool,
     ) -> bool {
-        let slot = &mut self.slots[controller_id as usize];
+        let Some(slot) = self.slots.get_mut(controller_id as usize) else {
+            return false;
+        };
         if start_succeeded
             && !self.stopping
             && self.powered
@@ -393,9 +403,11 @@ impl DeviceState {
             slot.state = SlotState::Active;
             true
         } else {
-            slot.state = SlotState::Stopping;
-            slot.feedback_pending = false;
-            slot.vhf = None;
+            if slot.is_owned_by(owner) && slot.state == SlotState::Starting {
+                slot.state = SlotState::Stopping;
+                slot.feedback_pending = false;
+                slot.vhf = None;
+            }
             false
         }
     }

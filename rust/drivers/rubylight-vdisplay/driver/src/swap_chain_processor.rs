@@ -273,10 +273,18 @@ impl SwapChainProcessor {
             if terminate.load(Ordering::Relaxed) {
                 break;
             }
-            if device.is_removed() {
+            // Live query, not only the cached flag: an idle worker must notice a removed
+            // adapter itself instead of freezing on a heartbeat-alive header while the
+            // device is gone (#263).
+            if !device.is_alive() {
                 dbglog!(
-                    "[rlvd] swap-chain (D3D12): device epoch {} removed (target={target_id}); exiting for reassignment",
-                    device.epoch()
+                    "[rlvd] swap-chain (D3D12): device epoch {} {} (target={target_id}); exiting for reassignment",
+                    device.epoch(),
+                    if device.is_hardware_removed() {
+                        "removed"
+                    } else {
+                        "retired"
+                    }
                 );
                 break;
             }
@@ -287,6 +295,9 @@ impl SwapChainProcessor {
                 pacer.on_idle();
             }
             drop(owner);
+            if device.is_retired() {
+                break;
+            }
             rings.beat();
 
             let mut in_args = IDARG_IN_RELEASEANDACQUIREBUFFER2::default();
@@ -308,6 +319,9 @@ impl SwapChainProcessor {
             };
 
             if (hr as u32) == E_PENDING {
+                // Release completed copy-list references (including DWM swap-chain surfaces)
+                // before idling so idle desktops do not pin swap-chain buffers indefinitely.
+                copier.release_completed();
                 let Some(owner) = monitor.upgrade() else {
                     break;
                 };
@@ -399,7 +413,7 @@ impl SwapChainProcessor {
                 break;
             }
         }
-        rings.teardown(d3d12, &mut copier);
+        rings.teardown(device, d3d12, copier);
         drop(worker_guard);
     }
 
@@ -484,10 +498,18 @@ impl SwapChainProcessor {
             if terminate.load(Ordering::Relaxed) {
                 break;
             }
-            if device.is_removed() {
+            // Live query, not only the cached flag: an idle worker must notice a removed
+            // adapter itself instead of freezing on a heartbeat-alive header while the
+            // device is gone (#263).
+            if !device.is_alive() {
                 dbglog!(
-                    "[rlvd] swap-chain (D3D11): device epoch {} removed (target={target_id}); exiting for reassignment",
-                    device.epoch()
+                    "[rlvd] swap-chain (D3D11): device epoch {} {} (target={target_id}); exiting for reassignment",
+                    device.epoch(),
+                    if device.is_hardware_removed() {
+                        "removed"
+                    } else {
+                        "retired"
+                    }
                 );
                 break;
             }
@@ -498,6 +520,9 @@ impl SwapChainProcessor {
                 pacer.on_idle();
             }
             drop(owner);
+            if device.is_retired() {
+                break;
+            }
             rings.beat();
 
             let mut in_args = IDARG_IN_RELEASEANDACQUIREBUFFER2 {
@@ -637,6 +662,8 @@ struct RingState12 {
     handles: Option<Arc<RingHandles>>,
     open: Option<OpenRing12>,
     retained: Retained12,
+    /// Set when `close_open_ring` already spent its bounded drain budget without completing.
+    drain_failed: bool,
 }
 
 #[derive(Default)]
@@ -668,7 +695,7 @@ impl Retained12 {
             .is_some_and(|(_, d)| shape12(d) == (width, height, format.0 as u32))
         {
             if self.texture.is_some() {
-                copier.drain_gpu(d3d12);
+                let _ = copier.drain_gpu(d3d12);
             }
             self.texture = None;
             self.pending.clear();
@@ -713,6 +740,10 @@ impl Retained12 {
         self.texture.as_ref().map(|(t, _)| t)
     }
 
+    fn can_retain(desc: &D3D12_RESOURCE_DESC) -> bool {
+        desc.SampleDesc.Count == 1 && desc.DepthOrArraySize == 1 && desc.MipLevels <= 1
+    }
+
     fn keep(
         &mut self,
         d3d12: &ID3D12Device,
@@ -722,35 +753,9 @@ impl Retained12 {
         frame: Frame,
         now: Instant,
     ) {
-        self.keep_with(d3d12, copier, surface, desc, frame, true, now);
-    }
-
-    fn keep_published(
-        &mut self,
-        d3d12: &ID3D12Device,
-        copier: &mut Copier,
-        surface: &ID3D12Resource,
-        desc: &D3D12_RESOURCE_DESC,
-        frame: Frame,
-        now: Instant,
-    ) {
-        self.keep_with(d3d12, copier, surface, desc, frame, false, now);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn keep_with(
-        &mut self,
-        d3d12: &ID3D12Device,
-        copier: &mut Copier,
-        surface: &ID3D12Resource,
-        desc: &D3D12_RESOURCE_DESC,
-        frame: Frame,
-        pending: bool,
-        now: Instant,
-    ) {
         self.pending.clear();
         self.last_retained = None;
-        if desc.SampleDesc.Count != 1 || desc.DepthOrArraySize != 1 || desc.MipLevels > 1 {
+        if !Self::can_retain(desc) {
             return;
         }
         let (width, height, _) = shape12(desc);
@@ -759,11 +764,7 @@ impl Retained12 {
         };
         match copier.copy(&[(texture, surface)], None) {
             Ok(()) => {
-                if pending {
-                    self.pending.set(frame);
-                } else {
-                    self.pending.mark_published(frame);
-                }
+                self.pending.set(frame);
                 self.last_retained = Some(now);
             }
             Err(e) => dbglog!("[rlvd] swap-chain (D3D12): keeping retained frame failed: {e:?}"),
@@ -821,20 +822,38 @@ impl Retained12 {
 }
 
 impl RingState12 {
-    fn close_open_ring(&mut self, d3d12: &ID3D12Device, copier: &mut Copier) {
-        if self.open.is_some() {
-            copier.drain_gpu(d3d12);
-        }
+    fn close_open_ring(
+        &mut self,
+        monitor: &Monitor,
+        d3d12: &ID3D12Device,
+        copier: &mut Copier,
+    ) -> bool {
+        monitor.stats.ring_open_gen.store(0, Ordering::Release);
+        let drained = if self.open.is_some() {
+            copier.drain_gpu(d3d12)
+        } else {
+            true
+        };
         self.open = None;
         self.handles = None;
+        drained
     }
 
-    fn teardown(&mut self, d3d12: &ID3D12Device, copier: &mut Copier) {
-        // Always drain in-flight copies (including `Retained12::keep` copies submitted
-        // while no ring was open) before teardown drops retained textures and `copier`.
-        copier.drain_gpu(d3d12);
+    fn teardown(&mut self, device: &Arc<Direct3DDevice>, d3d12: &ID3D12Device, mut copier: Copier) {
+        // Always drain or verify confirmed hardware removal before dropping D3D12
+        // textures, command allocators, and fences — never skip GPU draining merely
+        // because `device` was software-retired (`retire_pool` or a drain timeout).
+        let drained = if self.drain_failed {
+            copier.try_complete_or_removed(d3d12)
+        } else {
+            copier.drain_gpu(d3d12)
+        };
         self.open = None;
         self.handles = None;
+        self.retained.texture = None;
+        if !drained && !device.is_hardware_removed() {
+            crate::copier::defer_drop(copier, Arc::clone(device), d3d12.clone());
+        }
     }
 
     fn is_open(&self) -> bool {
@@ -866,7 +885,13 @@ impl RingState12 {
             monitor.note_ring_settled(worker_id, Some(h.generation), seq);
             return true;
         }
-        self.close_open_ring(d3d12, copier);
+        if !self.close_open_ring(monitor, d3d12, copier) {
+            self.drain_failed = true;
+            if !device.is_hardware_removed() {
+                device.retire();
+            }
+            return true;
+        }
         monitor.note_ring_settled(worker_id, None, seq);
         self.handles = handles;
         let Some(h) = &self.handles else {
@@ -883,7 +908,12 @@ impl RingState12 {
                     h.format,
                     monitor.target_id()
                 );
-                monitor.stats.ring_open.store(true, Ordering::Release);
+                if monitor.ring_gen.load(Ordering::Acquire) == seq {
+                    monitor
+                        .stats
+                        .ring_open_gen
+                        .store(h.generation, Ordering::Release);
+                }
                 self.retained.seed(device, d3d12, copier, &mut open);
                 let generation = h.generation;
                 self.open = Some(open);
@@ -967,20 +997,30 @@ impl RingState12 {
                 .keep(d3d12, copier, surface, &desc, frame, now);
             return false;
         };
-        match open.push(device, d3d12, copier, surface, &desc, frame) {
+        let should_retain = RetainedSnapshotPolicy::should_snapshot(
+            self.retained.matches_shape(&desc),
+            self.retained.pending.is_pending(),
+            now,
+            self.retained.last_published,
+            self.retained.last_retained,
+        );
+        let snapshot = if should_retain && open.fits(&desc) && Retained12::can_retain(&desc) {
+            self.retained
+                .texture(d3d12, copier, width, height, desc.Format)
+        } else {
+            None
+        };
+        let snapshot_copied = snapshot.is_some();
+        match open.push(device, d3d12, copier, surface, &desc, frame, snapshot) {
             Pushed::Published => {
                 stats.pushed.fetch_add(1, Ordering::AcqRel);
-                let should_retain = RetainedSnapshotPolicy::should_snapshot(
-                    self.retained.matches_shape(&desc),
-                    self.retained.pending.is_pending(),
-                    now,
-                    self.retained.last_published,
-                    self.retained.last_retained,
-                );
                 self.retained.last_published = Some(now);
-                if should_retain {
-                    self.retained
-                        .keep_published(d3d12, copier, surface, &desc, frame, now);
+                if snapshot_copied {
+                    self.retained.pending.mark_published(frame);
+                    self.retained.last_retained = Some(now);
+                } else if should_retain {
+                    self.retained.pending.clear();
+                    self.retained.last_retained = None;
                 }
                 false
             }
@@ -1110,8 +1150,13 @@ impl Retained11 {
         let Some(texture) = self.texture(d3d11, desc.Width, desc.Height, desc.Format) else {
             return;
         };
-        // SAFETY: both textures live on this device with matching shape.
-        unsafe { context.CopyResource(texture, surface) };
+        // SAFETY: both textures live on this device with matching shape; flushing submits the
+        // retained copy before `run_d3d11` hands `surface` back to DWM via
+        // `IddCxSwapChainFinishedProcessingFrame`.
+        unsafe {
+            context.CopyResource(texture, surface);
+            context.Flush();
+        }
         if pending {
             self.pending.set(frame);
         } else {
@@ -1190,16 +1235,22 @@ impl Retained11 {
 }
 
 impl RingState11 {
-    fn close_open_ring(&mut self, device: &Direct3DDevice) {
-        if self.open.is_some() {
-            device.drain_d3d11_gpu(&mut self.drain_query);
+    fn close_open_ring(&mut self, monitor: Option<&Monitor>, device: &Direct3DDevice) -> bool {
+        if let Some(m) = monitor {
+            m.stats.ring_open_gen.store(0, Ordering::Release);
         }
+        let drained = if self.open.is_some() {
+            device.drain_d3d11_gpu(&mut self.drain_query)
+        } else {
+            true
+        };
         self.open = None;
         self.handles = None;
+        drained
     }
 
     fn teardown(&mut self, device: &Direct3DDevice) {
-        self.close_open_ring(device);
+        let _ = self.close_open_ring(None, device);
         self.drain_query = None;
     }
 
@@ -1239,7 +1290,12 @@ impl RingState11 {
         {
             self.retained.take_from(d3d11, context, open, old);
         }
-        self.close_open_ring(device);
+        if !self.close_open_ring(Some(monitor), device) {
+            if !device.is_hardware_removed() {
+                device.retire();
+            }
+            return true;
+        }
         monitor.note_ring_settled(worker_id, None, seq);
         self.handles = handles;
         let Some(h) = &self.handles else {
@@ -1256,7 +1312,12 @@ impl RingState11 {
                     h.format,
                     monitor.target_id()
                 );
-                monitor.stats.ring_open.store(true, Ordering::Release);
+                if monitor.ring_gen.load(Ordering::Acquire) == seq {
+                    monitor
+                        .stats
+                        .ring_open_gen
+                        .store(h.generation, Ordering::Release);
+                }
                 self.retained.seed(device, d3d11, context, &mut open);
                 let generation = h.generation;
                 self.open = Some(open);
@@ -1395,5 +1456,39 @@ mod tests {
         assert!(!use_rt_gpu(false, true));
         assert!(!use_rt_gpu(true, false));
         assert!(!use_rt_gpu(false, false));
+    }
+
+    #[test]
+    fn retained12_accepts_only_single_sample_single_mip_2d_surfaces() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+
+        let mut desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Alignment: 0,
+            Width: 1920,
+            Height: 1080,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT(87),
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_NONE,
+        };
+        assert!(super::Retained12::can_retain(&desc));
+        desc.SampleDesc.Count = 4;
+        assert!(!super::Retained12::can_retain(&desc));
+        desc.SampleDesc.Count = 1;
+        desc.DepthOrArraySize = 2;
+        assert!(!super::Retained12::can_retain(&desc));
+        desc.DepthOrArraySize = 1;
+        desc.MipLevels = 2;
+        assert!(!super::Retained12::can_retain(&desc));
     }
 }

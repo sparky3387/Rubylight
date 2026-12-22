@@ -120,9 +120,9 @@ fn a_battle_net_game_has_blizzards_anti_cheat() {
         );
     }
     // Never above the game's folder or in a folder games share.
-    let deep = dir.path().join(r"Mods\a\b\c\Mod.exe");
+    let deep = dir.path().join("Mods/a/b/c/Mod.exe");
     std::fs::create_dir_all(deep.parent().unwrap()).unwrap();
-    std::fs::write(dir.path().join(r"Mods\.build.info"), b"").unwrap();
+    std::fs::write(dir.path().join("Mods/.build.info"), b"").unwrap();
     assert_eq!(
         anti_cheat(&Setup::new(&deep.to_string_lossy(), "G", None)),
         None
@@ -130,7 +130,7 @@ fn a_battle_net_game_has_blizzards_anti_cheat() {
     let programs = dir.path().join("Program Files (x86)");
     std::fs::create_dir_all(programs.join("Puzzle")).unwrap();
     std::fs::write(programs.join(".build.info"), b"").unwrap();
-    let puzzle = programs.join(r"Puzzle\Puzzle.exe");
+    let puzzle = programs.join("Puzzle/Puzzle.exe");
     assert_eq!(
         anti_cheat(&Setup::new(&puzzle.to_string_lossy(), "G", None)),
         None
@@ -205,6 +205,18 @@ fn a_network_share_or_windows_own_program_is_refused_before_it_opens() {
         r"C:\Windows\notepad.exe is part of Windows, not a game"
     );
     assert!(refused_path(r"\\?\c:\windows\System32\mspaint.exe", windows).is_some());
+    // Traversal, duplicate separators, verbatim .., and relative paths cannot bypass the checks.
+    assert!(refused_path(r"C:\Games\..\Windows\System32\cmd.exe", windows).is_some());
+    assert!(refused_path(r"C:\\Windows\\notepad.exe", windows).is_some());
+    assert!(refused_path(r"\\?\C:\Games\..\Windows\notepad.exe", windows).is_some());
+    assert!(refused_path(r"relative\game.exe", windows).is_some());
+    assert!(refused_path(r"C:relative.exe", windows).is_some());
+    assert_eq!(
+        on_this_pc(r"C:\\Games\.\Ice\..\Ice\Ice.exe"),
+        Some(r"C:\Games\Ice\Ice.exe".into())
+    );
+    assert_eq!(on_this_pc(r"relative\game.exe"), None);
+    assert_eq!(on_this_pc(r"C:relative.exe"), None);
     // The user's own folders and other drives are fine.
     for game in [
         r"C:\Users\Player\Games\Ice\Ice.exe",

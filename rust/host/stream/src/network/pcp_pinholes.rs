@@ -69,11 +69,12 @@ async fn remove_pinholes(
         return;
     }
     let locals = portmap::ipv6_locals(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED));
+    let gateways = ipv6_gateways();
     let mappings: Vec<Mapping> = leases.iter().map(|lease| lease.mapping()).collect();
     // A mapping is gone only when every router and address asked confirmed it.
     let mut confirmed: Option<Vec<Mapping>> = None;
     for (local, index) in locals {
-        for gateway in &ipv6_gateways() {
+        for gateway in &gateways {
             let Ok(mut mapper) = portmap::PortMapper::ipv6(*gateway, local, index, secret).await
             else {
                 continue;
@@ -300,10 +301,33 @@ pub(super) async fn renew_pinholes(
     {
         held.firewall = None;
     }
-    if held.firewall.is_none() {
+    if held.firewall.is_none() && held.pinholes.is_empty() {
         held.firewall = ipv6::discover(bind).await.ok();
     }
     if apply_firewall_round(held, guest, wanted).await {
+        // Close any previously active PCPv6 pinholes so guest leases are not left open
+        // after UPnP IGDv2 takes over.
+        if !held.pinholes.is_empty() {
+            let mut confirmed: Option<Vec<Mapping>> = None;
+            for mut mapper in held.pinholes.drain(..) {
+                let answered = mapper.close().await;
+                confirmed = Some(match confirmed {
+                    None => answered,
+                    Some(previous) => previous
+                        .into_iter()
+                        .filter(|mapping| answered.contains(mapping))
+                        .collect(),
+                });
+            }
+            if let Some(confirmed) = confirmed
+                && !confirmed.is_empty()
+            {
+                record
+                    .lock()
+                    .unwrap()
+                    .remove_confirmed(|method| method == LeaseMethod::PcpV6, &confirmed);
+            }
+        }
         return;
     }
     let gateways = ipv6_gateways();
@@ -476,8 +500,17 @@ mod tests {
             protocol: Protocol::UDP,
             port: 48132,
         }];
-        // Clear default gateways on this test thread so `pcp_route` genuinely returns `None`.
-        let prev_gateways = TEST_NET.with(|net| net.borrow_mut().gateways.replace(Vec::new()));
+        // Reset thread-local network overrides with empty gateways (and no stale LAN adapters)
+        // so `pcp_route` genuinely returns `None`.
+        let prev_net = TEST_NET.with(|net| {
+            std::mem::replace(
+                &mut *net.borrow_mut(),
+                TestNet {
+                    gateways: Some(Vec::new()),
+                    ..Default::default()
+                },
+            )
+        });
         renew_pcp_v4(
             &mut held,
             IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -490,7 +523,7 @@ mod tests {
             None,
         )
         .await;
-        TEST_NET.with(|net| net.borrow_mut().gateways = prev_gateways);
+        TEST_NET.with(|net| *net.borrow_mut() = prev_net);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(
             held.mapper.is_none(),

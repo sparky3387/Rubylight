@@ -121,6 +121,36 @@ public class SettingsHideTest {
     }
 
     @Test
+    @Config(sdk = {28, 29})
+    public void passthroughFormatFollowsAndroidSupportAndTheMoreSwitch() {
+        String parent = "checkbox_audio_passthrough";
+        String format = "list_audio_passthrough_format";
+        prefs().edit().putString(format, "unknown").commit();
+        boolean available = android.os.Build.VERSION.SDK_INT >= 29;
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            StreamSettings.SettingsFragment audio = open(screen, "audio");
+            assertTrue(StreamSettings.foldsInSection(context(), "audio", format));
+            assertEquals(available, visible(audio).contains(parent));
+            assertFalse(visible(audio).contains(format));
+            ((TwoStatePreference) audio.findPreference(parent)).setChecked(true);
+            settle(screen);
+            assertEquals(available, visible(audio).contains(format));
+            if (available) {
+                assertEquals(visible(audio).indexOf(parent) + 1, visible(audio).indexOf(format));
+                android.preference.ListPreference picker = (android.preference.ListPreference) audio.findPreference(format);
+                assertEquals("auto", picker.getValue());
+                assertArrayEquals(new String[] {"auto", "ac3", "eac3"}, picker.getEntryValues());
+                picker.setValue("ac3");
+                ((TwoStatePreference) audio.findPreference(parent)).setChecked(false);
+                settle(screen);
+                assertFalse(visible(audio).contains(format));
+                assertEquals("ac3", prefs().getString(format, null));
+            }
+        }
+    }
+
+    @Test
     public void showDebugSettingsIsAnAppSwitchOffByDefaultAndItsValueIsKept() {
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
@@ -144,6 +174,7 @@ public class SettingsHideTest {
         StreamSettings.rememberRail(context(), true);
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
+            screen.showSection(null);
             settle(screen);
             assertTrue("More settings is open", listed(screen, "advanced"));
             assertFalse("not by default", listed(screen, "debug"));
@@ -513,17 +544,20 @@ public class SettingsHideTest {
     }
 
     @Test
-    public void theMoreCountLeavesOutRowsThatDoNothing() {
+    public void aDeviceRowHiddenBecauseItDoesNothingComesBackInItsPlace() {
         try (ActivityController<StreamSettings> controller = start()) {
             StreamSettings screen = controller.get();
             StreamSettings.SettingsFragment fragment = open(screen, "input");
-            screen.moreOpen.remove("input");
-            fragment.devicesChanged();
-            String without = String.valueOf(fragment.findPreference("more_input").getTitle());
+            assertFalse("no touchpad: its own row is left out",
+                    visible(fragment).contains("checkbox_native_touchpad"));
+            assertEquals(screen.getString(R.string.settings_more),
+                    String.valueOf(fragment.findPreference("more_input").getTitle()));
             devices.touchpad = true;
             fragment.devicesChanged();
-            String with = String.valueOf(fragment.findPreference("more_input").getTitle());
-            assertNotEquals("a touchpad adds its rows to the count", without, with);
+            assertTrue("a touchpad adds its rows", visible(fragment).contains("checkbox_native_touchpad"));
+            assertEquals("the fold keeps its plain label",
+                    screen.getString(R.string.settings_more),
+                    String.valueOf(fragment.findPreference("more_input").getTitle()));
         }
     }
 
@@ -539,6 +573,87 @@ public class SettingsHideTest {
                 assertSame(fragment.findPreference("yuv444").getParent(), fullRange.getParent());
                 assertNotNull("always: a layer above may choose an upscaler that sharpens", fragment.findPreference("sharpness"));
             }
+        }
+    }
+
+    private static int countOccurrences(String text, String needle) {
+        int count = 0;
+        int idx = 0;
+        while ((idx = text.indexOf(needle, idx)) >= 0) {
+            count++;
+            idx += needle.length();
+        }
+        return count;
+    }
+
+    @Test
+    @Config(qualifiers = "en-w1280dp-h720dp-land-mdpi")
+    public void repeatedSectionSwitchesNeverDuplicateWhenReasonsOnOffScreenNoteRows() {
+        prefs().edit().putInt("performance_overlay_opacity", 60).commit();
+        try (ActivityController<StreamSettings> controller = start()) {
+            StreamSettings screen = controller.get();
+            settle(screen);
+
+            String sharpnessReason = SettingRules.whenReason(
+                    context(), PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING, prefs(), devices);
+            String adaptiveReason = SettingRules.whenReason(
+                    context(), SettingRules.ADAPTIVE_QUALITY_MIN_RESOLUTION, prefs(), devices);
+            String overlayReason = SettingRules.whenReason(
+                    context(), "performance_overlay_opacity", prefs(), devices);
+            assertNotNull(sharpnessReason);
+            assertNotNull(adaptiveReason);
+            assertNotNull(overlayReason);
+
+            // Unfold Display and Video (or open them via More) so their NOTE_ROWS stay active off-screen.
+            open(screen, "display");
+            open(screen, "video");
+
+            // Search once to populate all search summaries and clear searchSummariesStale.
+            StreamSettings.SettingsFragment initialSearch = search(screen, "Sharpness");
+            Preference initialSharpness = result(initialSearch, PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING);
+            assertNotNull(initialSharpness);
+            assertEquals(1, countOccurrences(String.valueOf(initialSharpness.getSummary()), sharpnessReason));
+
+            // Switch across unrelated sections (switchSectionInPlace(..., false) keeps searchSummariesStale == false)
+            // and trigger refreshState() while off-screen NOTE_ROWS / WHEN_ROWS live outside getPreferenceScreen().
+            for (String section : new String[]{"audio", "input", "app", "audio", "controller"}) {
+                StreamSettings.SettingsFragment switched = open(screen, section);
+                switched.refreshState();
+            }
+
+            // Re-searching hits the early-return in prepareSearchSummaries(): off-screen rows must not repeat reasons.
+            StreamSettings.SettingsFragment searchSharpness = search(screen, "Sharpness");
+            Preference cachedSharpness = result(searchSharpness, PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING);
+            assertNotNull(cachedSharpness);
+            assertEquals(String.valueOf(cachedSharpness.getSummary()),
+                    1, countOccurrences(String.valueOf(cachedSharpness.getSummary()), sharpnessReason));
+
+            StreamSettings.SettingsFragment searchAdaptive = search(screen, "Minimum");
+            Preference minRes = result(searchAdaptive, SettingRules.ADAPTIVE_QUALITY_MIN_RESOLUTION);
+            Preference minFps = result(searchAdaptive, SettingRules.ADAPTIVE_QUALITY_MIN_FPS);
+            assertNotNull(minRes);
+            assertNotNull(minFps);
+            assertEquals(String.valueOf(minRes.getSummary()),
+                    1, countOccurrences(String.valueOf(minRes.getSummary()), adaptiveReason));
+            assertEquals(String.valueOf(minFps.getSummary()),
+                    1, countOccurrences(String.valueOf(minFps.getSummary()), adaptiveReason));
+
+            StreamSettings.SettingsFragment searchOpacity = search(screen, "Opacity");
+            Preference cachedOpacity = result(searchOpacity, "performance_overlay_opacity");
+            assertNotNull(cachedOpacity);
+            assertEquals(String.valueOf(cachedOpacity.getSummary()),
+                    1, countOccurrences(String.valueOf(cachedOpacity.getSummary()), overlayReason));
+
+            // Opening the owning sections after repeated switches also preserves a single reason suffix.
+            StreamSettings.SettingsFragment display = open(screen, "display");
+            CharSequence displaySummary = display.findPreference(PreferenceConfiguration.UPSCALING_SHARPNESS_PREF_STRING).getSummary();
+            assertEquals(String.valueOf(displaySummary), 1, countOccurrences(String.valueOf(displaySummary), sharpnessReason));
+
+            StreamSettings.SettingsFragment video = open(screen, "video");
+            CharSequence videoResSummary = video.findPreference(SettingRules.ADAPTIVE_QUALITY_MIN_RESOLUTION).getSummary();
+            CharSequence videoFpsSummary = video.findPreference(SettingRules.ADAPTIVE_QUALITY_MIN_FPS).getSummary();
+            assertEquals(String.valueOf(videoResSummary), 1, countOccurrences(String.valueOf(videoResSummary), adaptiveReason));
+            assertEquals(String.valueOf(videoFpsSummary), 1, countOccurrences(String.valueOf(videoFpsSummary), adaptiveReason));
         }
     }
 

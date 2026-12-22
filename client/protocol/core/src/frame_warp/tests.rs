@@ -12,14 +12,20 @@ fn request_prefix_round_trips_and_rejects_bad_fields() {
         lens: false,
     };
     assert_eq!(request.encode_prefix(), [1, 1, 3, 0, 0xC0, 0x03, 0, 0]);
-    assert_eq!(FrameWarpRequest::decode_prefix(&request.encode_prefix()), Some(request));
+    assert_eq!(
+        FrameWarpRequest::decode_prefix(&request.encode_prefix()),
+        Some(request)
+    );
     // A client that draws the lens says so in the flags; their other bits are ignored.
     let lens = FrameWarpRequest {
         lens: true,
         ..request
     };
     assert_eq!(lens.encode_prefix(), [1, 1, 3, 1, 0xC0, 0x03, 0, 0]);
-    assert_eq!(FrameWarpRequest::decode_prefix(&lens.encode_prefix()), Some(lens));
+    assert_eq!(
+        FrameWarpRequest::decode_prefix(&lens.encode_prefix()),
+        Some(lens)
+    );
     assert_eq!(
         FrameWarpRequest::decode_prefix(&[1, 1, 3, 0xFE, 0xC0, 0x03, 0, 0]),
         Some(request)
@@ -30,12 +36,30 @@ fn request_prefix_round_trips_and_rejects_bad_fields() {
         mask_max_width: 0,
         lens: false,
     };
-    assert_eq!(FrameWarpRequest::decode_prefix(&none.encode_prefix()), Some(none));
-    assert_eq!(FrameWarpRequest::decode_prefix(&[0, 1, 0, 0, 0, 0, 0, 0]), None);
-    assert_eq!(FrameWarpRequest::decode_prefix(&[1, 2, 0, 0, 0, 0, 0, 0]), None);
-    assert_eq!(FrameWarpRequest::decode_prefix(&[1, 1, 16, 0, 0, 0, 0, 0]), None);
-    assert_eq!(FrameWarpRequest::decode_prefix(&[1, 1, 0, 0, 0x01, 0x08, 0, 0]), None);
-    assert_eq!(FrameWarpRequest::decode_prefix(&[1, 1, 0, 0, 0, 0, 0]), None);
+    assert_eq!(
+        FrameWarpRequest::decode_prefix(&none.encode_prefix()),
+        Some(none)
+    );
+    assert_eq!(
+        FrameWarpRequest::decode_prefix(&[0, 1, 0, 0, 0, 0, 0, 0]),
+        None
+    );
+    assert_eq!(
+        FrameWarpRequest::decode_prefix(&[1, 2, 0, 0, 0, 0, 0, 0]),
+        None
+    );
+    assert_eq!(
+        FrameWarpRequest::decode_prefix(&[1, 1, 16, 0, 0, 0, 0, 0]),
+        None
+    );
+    assert_eq!(
+        FrameWarpRequest::decode_prefix(&[1, 1, 0, 0, 0x01, 0x08, 0, 0]),
+        None
+    );
+    assert_eq!(
+        FrameWarpRequest::decode_prefix(&[1, 1, 0, 0, 0, 0, 0]),
+        None
+    );
     // The whole request appends.
     assert!(FrameWarpRequest::decode_prefix(&[2, 1, 0, 0, 0, 0, 0, 0, 9]).is_some());
 }
@@ -68,8 +92,22 @@ fn tags_round_trip_oldest_first() {
     longer.push(0);
     assert_eq!(Tags::decode(&longer), Some(tags));
     assert_eq!(Tags::decode(&wire[..wire.len() - 1]), None);
-    assert!(Tags { model_generation: 0, tags: vec![] }.encode().is_none());
-    assert!(Tags { model_generation: 0, tags: vec![Tag::default(); 5] }.encode().is_none());
+    assert!(
+        Tags {
+            model_generation: 0,
+            tags: vec![]
+        }
+        .encode()
+        .is_none()
+    );
+    assert!(
+        Tags {
+            model_generation: 0,
+            tags: vec![Tag::default(); 5]
+        }
+        .encode()
+        .is_none()
+    );
     let mut bad = wire;
     bad[1] = 0;
     assert_eq!(Tags::decode(&bad), None);
@@ -104,23 +142,59 @@ fn model_round_trips_and_rejects_out_of_bounds() {
     extended.extend_from_slice(&[1, 2, 3]);
     assert_eq!(Model::decode(&extended), Some(model()));
     // A model as first defined, and one cut inside the focal length, have no lens.
-    let flat = Model { focal: 0.0, ..model() };
+    let flat = Model {
+        focal: 0.0,
+        ..model()
+    };
     assert_eq!(Model::decode(&wire[..MODEL_FLAT_BYTES]), Some(flat));
     assert_eq!(Model::decode(&wire[..MODEL_BYTES - 1]), Some(flat));
     assert_eq!(flat.lens(), None);
     assert_eq!(Model::decode(&wire[..MODEL_FLAT_BYTES - 1]), None);
     for broken in [
-        Model { mouse_gain: [f32::NAN, 0.0], ..model() },
-        Model { stick_gain: [0.0, f32::INFINITY], ..model() },
-        Model { stick_deadzone: 0.6, ..model() },
-        Model { stick_exponent: 1.2, ..model() },
-        Model { max_offset: [-1.0, 0.0], ..model() },
-        Model { confidence: 1.5, ..model() },
-        Model { picture_width: 0, ..model() },
-        Model { focal: -1.0, ..model() },
-        Model { focal: 0.5, ..model() },
-        Model { focal: f32::NAN, ..model() },
-        Model { focal: 2_000_000.0, ..model() },
+        Model {
+            mouse_gain: [f32::NAN, 0.0],
+            ..model()
+        },
+        Model {
+            stick_gain: [0.0, f32::INFINITY],
+            ..model()
+        },
+        Model {
+            stick_deadzone: 0.6,
+            ..model()
+        },
+        Model {
+            stick_exponent: 1.2,
+            ..model()
+        },
+        Model {
+            max_offset: [-1.0, 0.0],
+            ..model()
+        },
+        Model {
+            confidence: 1.5,
+            ..model()
+        },
+        Model {
+            picture_width: 0,
+            ..model()
+        },
+        Model {
+            focal: -1.0,
+            ..model()
+        },
+        Model {
+            focal: 0.5,
+            ..model()
+        },
+        Model {
+            focal: f32::NAN,
+            ..model()
+        },
+        Model {
+            focal: 2_000_000.0,
+            ..model()
+        },
     ] {
         assert!(broken.encode().is_none(), "{broken:?}");
     }
@@ -175,7 +249,10 @@ fn mask_round_trips_through_runs() {
     assert_eq!(&wire[MASK_HEADER_BYTES..MASK_HEADER_BYTES + 3], &[0, 5, 65]);
     assert_eq!(Mask::decode(&wire), Some(mask.clone()));
     assert_eq!(mask.count(), 16);
-    let empty = Mask { generation: 4, ..Mask::default() };
+    let empty = Mask {
+        generation: 4,
+        ..Mask::default()
+    };
     let wire = empty.encode().unwrap();
     assert_eq!(wire.len(), MASK_HEADER_BYTES);
     assert_eq!(Mask::decode(&wire), Some(empty));
@@ -237,4 +314,58 @@ fn a_full_size_checkerboard_does_not_fit_and_its_halves_do() {
         smaller = smaller.halved();
     }
     assert!(smaller.width <= 960);
+}
+
+#[test]
+fn stick_curve_handles_non_finite_parameters_cleanly() {
+    let clean = stick_curve(16384, 0, f32::NAN, f32::NAN);
+    assert!(clean[0].is_finite() && clean[1].is_finite());
+    assert!((clean[0] - 0.5).abs() < 1e-3, "{clean:?}");
+    let inf = stick_curve(16384, -8192, f32::INFINITY, f32::NEG_INFINITY);
+    assert!(inf[0].is_finite() && inf[1].is_finite());
+}
+
+#[test]
+fn word_level_mask_encode_decode_and_halved_match_bit_semantics() {
+    for &(w, h) in &[
+        (1u16, 1u16),
+        (31, 3),
+        (32, 4),
+        (33, 5),
+        (64, 2),
+        (97, 13),
+        (128, 7),
+    ] {
+        let mut mask = Mask::new(11, w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let on = ((u32::from(x).wrapping_mul(37) ^ u32::from(y).wrapping_mul(17)) % 7) < 2;
+                mask.set(x, y, on);
+            }
+        }
+        let wire = mask.encode().expect("encodes");
+        assert_eq!(Mask::decode(&wire), Some(mask.clone()), "{w}x{h}");
+        let half = mask.halved();
+        assert_eq!((half.width, half.height), (w.div_ceil(2), h.div_ceil(2)));
+        for hy in 0..half.height {
+            for hx in 0..half.width {
+                let expected = mask.get(hx * 2, hy * 2)
+                    || mask.get(hx * 2 + 1, hy * 2)
+                    || mask.get(hx * 2, hy * 2 + 1)
+                    || mask.get(hx * 2 + 1, hy * 2 + 1);
+                assert_eq!(half.get(hx, hy), expected, "{w}x{h} at ({hx},{hy})");
+            }
+        }
+    }
+}
+
+#[test]
+fn truncated_max_edge_mask_is_rejected_before_bitmap_allocation() {
+    // 8-byte header advertising 2048x2048 MASK_RUNS with zero run bytes.
+    let truncated = [1u8, 1, 0, 0, 0x00, 0x08, 0x00, 0x08];
+    assert_eq!(Mask::decode(&truncated), None);
+    // Just below minimum 2 bytes/row for width=128, height=10.
+    let mut short_128 = alloc::vec![1u8, 1, 0, 0, 128, 0, 10, 0];
+    short_128.resize(MASK_HEADER_BYTES + 19, 0);
+    assert_eq!(Mask::decode(&short_128), None);
 }

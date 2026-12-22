@@ -177,6 +177,34 @@ fn strip_n<const N: usize, S: AsMut<[u8]> + AsRef<[u8]>>(
     )
 }
 
+/// [`pair`] with both slices checked to cover `len` bytes from this borrow.
+fn pair_len<S: AsMut<[u8]> + AsRef<[u8]>>(
+    shards: &mut [S],
+    to: usize,
+    from: usize,
+    len: usize,
+) -> Result<(&mut [u8], &[u8]), FecError> {
+    let (to, from) = pair(shards, to, from);
+    let to = to.get_mut(..len).ok_or(FecError::BadShards)?;
+    let from = from.get(..len).ok_or(FecError::BadShards)?;
+    Ok((to, from))
+}
+
+/// [`strip_n`] with every output and the input checked to cover `len` bytes from this borrow.
+fn strip_n_len<const N: usize, S: AsMut<[u8]> + AsRef<[u8]>>(
+    shards: &mut [S],
+    to: [usize; N],
+    from: usize,
+    len: usize,
+) -> Result<([&mut [u8]; N], &[u8]), FecError> {
+    let (outs, src) = strip_n(shards, to, from);
+    if outs.iter().any(|out| out.len() < len) {
+        return Err(FecError::BadShards);
+    }
+    let src = src.get(..len).ok_or(FecError::BadShards)?;
+    Ok((outs, src))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FecError {
     /// Fewer shards or a shorter shard than the code needs.
@@ -324,6 +352,18 @@ impl ReedSolomon {
         missing: &[bool],
         len: usize,
     ) -> Result<(), FecError> {
+        self.decode_with(Kernel::best(), shards, missing, len)
+    }
+
+    /// [`decode`](Self::decode) on the given unit, which the tests use to check every kernel
+    /// against the scalar tables.
+    fn decode_with<S: AsMut<[u8]> + AsRef<[u8]>>(
+        &self,
+        kernel: Kernel,
+        shards: &mut [S],
+        missing: &[bool],
+        len: usize,
+    ) -> Result<(), FecError> {
         let (ds, ts) = (self.data, self.data + self.parity);
         if len == 0
             || shards.len() < ts
@@ -367,14 +407,14 @@ impl ReedSolomon {
             rowperm[i].write((j - ds) as u8);
             // SAFETY: `erasures[i]` was initialized above for `i < gaps`.
             let erasure = unsafe { erasures[i].assume_init() } as usize;
-            let (to, from) = pair(shards, erasure, j);
-            to[..len].copy_from_slice(&from[..len]);
+            let (to, from) = pair_len(shards, erasure, j, len)?;
+            to.copy_from_slice(from);
             j += 1;
         }
         // SAFETY: `colperm[..ds]` and `rowperm[..gaps]` were initialized above.
         let colperm = unsafe { std::slice::from_raw_parts(colperm.as_ptr().cast::<u8>(), ds) };
         let rowperm = unsafe { std::slice::from_raw_parts(rowperm.as_ptr().cast::<u8>(), gaps) };
-        self.invert(Kernel::best(), shards, ds - gaps, len, colperm, rowperm);
+        self.invert(kernel, shards, ds - gaps, len, colperm, rowperm)?;
         Ok(())
     }
 
@@ -387,17 +427,82 @@ impl ReedSolomon {
         known: &[u8],
         erased: &[u8],
         rows: &[u8],
-    ) {
+    ) -> Result<(), FecError> {
         let k = self.data;
         let src = &self.matrix;
         let to: [usize; N] = std::array::from_fn(|r| erased[r] as usize);
         let drs: [usize; N] = std::array::from_fn(|r| rows[r] as usize * k);
+        #[cfg(target_arch = "x86_64")]
+        if kernel.tiled_strip() {
+            // The GFNI kernels keep the destination in registers across every known column.
+            // Capture all output and source pointers from ONE `dst.iter_mut()` pass so
+            // inline shard types (such as `[u8; 128]`) never reborrow the whole slice after
+            // earlier pointers were taken, and check every borrowed slice against `len`.
+            let mut coeffs = [[0u8; N]; MAX_SHARDS];
+            let mut out_pos = [u8::MAX; MAX_SHARDS];
+            for (r, &idx) in to.iter().enumerate() {
+                if idx >= dst.len() || idx >= MAX_SHARDS || out_pos[idx] != u8::MAX {
+                    return Err(FecError::BadShards);
+                }
+                out_pos[idx] = r as u8;
+            }
+            let mut known_pos = [u16::MAX; MAX_SHARDS];
+            for (c, &col) in known.iter().enumerate() {
+                let idx = col as usize;
+                if idx >= dst.len()
+                    || idx >= MAX_SHARDS
+                    || out_pos[idx] != u8::MAX
+                    || known_pos[idx] != u16::MAX
+                {
+                    return Err(FecError::BadShards);
+                }
+                known_pos[idx] = c as u16;
+                for r in 0..N {
+                    coeffs[c][r] = src[drs[r] + idx];
+                }
+            }
+            let mut outs = [std::ptr::null_mut::<u8>(); N];
+            let mut sources = [std::ptr::null::<u8>(); MAX_SHARDS];
+            for (idx, shard) in dst.iter_mut().enumerate().take(MAX_SHARDS) {
+                let r = out_pos[idx];
+                if r != u8::MAX {
+                    outs[r as usize] = shard
+                        .as_mut()
+                        .get_mut(..len)
+                        .ok_or(FecError::BadShards)?
+                        .as_mut_ptr();
+                } else {
+                    let c = known_pos[idx];
+                    if c != u16::MAX {
+                        sources[c as usize] = shard
+                            .as_ref()
+                            .get(..len)
+                            .ok_or(FecError::BadShards)?
+                            .as_ptr();
+                    }
+                }
+            }
+            // SAFETY: `to` and `known` were verified in-bounds and mutually disjoint above,
+            // every pointer was taken from a distinct element of one `dst.iter_mut()` pass,
+            // and every borrowed slice had at least `len` bytes.
+            unsafe {
+                simd::eliminate_strip(
+                    kernel,
+                    &sources[..known.len()],
+                    &outs,
+                    len,
+                    &coeffs[..known.len()],
+                );
+            }
+            return Ok(());
+        }
         for &col in known {
             let col = col as usize;
             let coeffs: [u8; N] = std::array::from_fn(|r| src[drs[r] + col]);
-            let (mut outs, from) = strip_n(dst, to, col);
-            axpy_n(kernel, &mut outs, &from[..len], coeffs);
+            let (mut outs, from) = strip_n_len(dst, to, col, len)?;
+            axpy_n(kernel, &mut outs, from, coeffs);
         }
+        Ok(())
     }
 
     /// nanors' `invert_mat`: eliminates the known columns from the copied parity rows, then
@@ -410,12 +515,12 @@ impl ReedSolomon {
         len: usize,
         c: &[u8],
         d: &[u8],
-    ) {
+    ) -> Result<(), FecError> {
         let k = self.data;
         let src = &self.matrix;
         let w = k - v0;
         if w == 0 {
-            return;
+            return Ok(());
         }
         // Each erasure took a parity shard, so `w` is at most the smaller shard count.
         debug_assert!(w <= MAX_ERASURES);
@@ -431,42 +536,90 @@ impl ReedSolomon {
         let (known, erased) = c.split_at(v0);
         let mut e = 0;
         while e + 4 <= w {
-            self.eliminate_strip::<4, _>(kernel, dst, len, known, &erased[e..], &d[e..]);
+            self.eliminate_strip::<4, _>(kernel, dst, len, known, &erased[e..], &d[e..])?;
             e += 4;
         }
         match w - e {
-            3 => self.eliminate_strip::<3, _>(kernel, dst, len, known, &erased[e..], &d[e..]),
-            2 => self.eliminate_strip::<2, _>(kernel, dst, len, known, &erased[e..], &d[e..]),
-            1 => {
-                let to = erased[e] as usize;
-                let dr = d[e] as usize * k;
-                for &col in known {
-                    let col = col as usize;
-                    let (out, from) = pair(dst, to, col);
-                    axpy(kernel, &mut out[..len], &from[..len], src[dr + col]);
-                }
-            }
+            3 => self.eliminate_strip::<3, _>(kernel, dst, len, known, &erased[e..], &d[e..])?,
+            2 => self.eliminate_strip::<2, _>(kernel, dst, len, known, &erased[e..], &d[e..])?,
+            // The commonest case (one erasure): the tiled kernels load and store the single
+            // destination once per tile across every known column, too.
+            1 => self.eliminate_strip::<1, _>(kernel, dst, len, known, &erased[e..], &d[e..])?,
             _ => {}
         }
+        // Four rows at a time share the pivot row: `axpy_n` then reads it once per strip, and
+        // each strip's work-matrix and shard updates stay disjoint. Pivot order, the `w x w`
+        // updates and the shard permutations are nanors' own.
         for x in 0..w {
             let u = INV[wrk[x * w + x] as usize];
             scal(kernel, &mut wrk[x * w + x..x * w + w], u);
-            scal(kernel, &mut dst[c[v0 + x] as usize].as_mut()[..len], u);
-            for row in x + 1..w {
+            let pivot = c[v0 + x] as usize;
+            let shard = dst
+                .get_mut(pivot)
+                .ok_or(FecError::BadShards)?
+                .as_mut()
+                .get_mut(..len)
+                .ok_or(FecError::BadShards)?;
+            scal(kernel, shard, u);
+            let mut row = x + 1;
+            while row + 4 <= w {
+                let coeffs: [u8; 4] = std::array::from_fn(|i| wrk[(row + i) * w + x]);
+                {
+                    let (head, rest) = wrk.split_at_mut(row * w);
+                    let source = &head[x * w..x * w + w];
+                    let (r0, rest) = rest.split_at_mut(w);
+                    let (r1, rest) = rest.split_at_mut(w);
+                    let (r2, rest) = rest.split_at_mut(w);
+                    axpy_n(kernel, &mut [r0, r1, r2, &mut rest[..w]], source, coeffs);
+                }
+                let (mut outs, from) = strip_n_len(
+                    dst,
+                    [
+                        c[v0 + row] as usize,
+                        c[v0 + row + 1] as usize,
+                        c[v0 + row + 2] as usize,
+                        c[v0 + row + 3] as usize,
+                    ],
+                    pivot,
+                    len,
+                )?;
+                axpy_n(kernel, &mut outs, from, coeffs);
+                row += 4;
+            }
+            for row in row..w {
                 let u = wrk[row * w + x];
-                let (pivot, rest) = wrk.split_at_mut(row * w);
-                axpy(kernel, &mut rest[..w], &pivot[x * w..x * w + w], u);
-                let (to, from) = pair(dst, c[v0 + row] as usize, c[v0 + x] as usize);
-                axpy(kernel, &mut to[..len], &from[..len], u);
+                let (pivot_row, rest) = wrk.split_at_mut(row * w);
+                axpy(kernel, &mut rest[..w], &pivot_row[x * w..x * w + w], u);
+                let (to, from) = pair_len(dst, c[v0 + row] as usize, pivot, len)?;
+                axpy(kernel, to, from, u);
             }
         }
         for x in (0..w).rev() {
-            for row in 0..x {
+            let pivot = c[v0 + x] as usize;
+            let mut row = 0;
+            while row + 4 <= x {
+                let coeffs: [u8; 4] = std::array::from_fn(|i| wrk[(row + i) * w + x]);
+                let (mut outs, from) = strip_n_len(
+                    dst,
+                    [
+                        c[v0 + row] as usize,
+                        c[v0 + row + 1] as usize,
+                        c[v0 + row + 2] as usize,
+                        c[v0 + row + 3] as usize,
+                    ],
+                    pivot,
+                    len,
+                )?;
+                axpy_n(kernel, &mut outs, from, coeffs);
+                row += 4;
+            }
+            for row in row..x {
                 let u = wrk[row * w + x];
-                let (to, from) = pair(dst, c[v0 + row] as usize, c[v0 + x] as usize);
-                axpy(kernel, &mut to[..len], &from[..len], u);
+                let (to, from) = pair_len(dst, c[v0 + row] as usize, pivot, len)?;
+                axpy(kernel, to, from, u);
             }
         }
+        Ok(())
     }
 }
 
@@ -511,6 +664,13 @@ mod tests {
                 if is_x86_feature_detected!("gfni") {
                     kernels.push(Kernel::Avx2Gfni);
                 }
+            }
+            if is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("gfni")
+            {
+                kernels.push(Kernel::Avx512Gfni);
             }
             kernels
         }
@@ -619,22 +779,35 @@ mod tests {
     /// Microseconds per recovery of video-sized shards (1392 bytes, 20 % parity). Run in release:
     /// `cargo test --release -p nightjar-core --lib fec::tests::bench_recovery -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "benchmark; run in release with --ignored --nocapture"]
     fn bench_recovery() {
-        const LEN: usize = 1392;
-        for (data, erasures) in [(100, 5), (100, 20), (200, 5), (200, 20)] {
+        // Small erasure counts are the common case and the one an inversion restructure could
+        // regress without moving the large-count numbers; 8160 bytes is a jumbo shard.
+        for (data, erasures, len) in [
+            (100, 1, 1392),
+            (100, 2, 1392),
+            (100, 3, 1392),
+            (100, 5, 1392),
+            (100, 20, 1392),
+            (200, 1, 1392),
+            (200, 2, 1392),
+            (200, 3, 1392),
+            (200, 5, 1392),
+            (200, 20, 1392),
+            (200, 20, 8160),
+        ] {
             let parity = data / 5;
             let code = ReedSolomon::new(data, parity).unwrap();
-            let mut set = shards(data + parity, LEN, data as u32);
+            let mut set = shards(data + parity, len, data as u32);
             let mut refs: Vec<&mut [u8]> = set.iter_mut().map(|s| &mut s[..]).collect();
-            code.encode(&mut refs, LEN).unwrap();
+            code.encode(&mut refs, len).unwrap();
             let encoded = set.clone();
             let mut missing = vec![false; data + parity];
             for i in 0..erasures {
                 missing[i * data / erasures] = true;
             }
             let lost: Vec<usize> = (0..data).filter(|&i| missing[i]).collect();
-            let iterations = 4_000_000 / (data * erasures);
+            let iterations = (4_000_000 / (data * erasures)).max(1);
             let mut best = f64::MAX;
             for _ in 0..5 {
                 let start = std::time::Instant::now();
@@ -642,13 +815,15 @@ mod tests {
                     for &i in &lost {
                         set[i].fill(0);
                     }
-                    code.decode(&mut set, &missing, LEN).unwrap();
+                    code.decode(&mut set, &missing, len).unwrap();
                 }
                 let us = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
                 best = best.min(us);
                 assert_eq!(set, encoded);
             }
-            println!("data {data:3} erasures {erasures:2}: {best:8.1} us per recovery");
+            println!(
+                "data {data:3} erasures {erasures:2} shard {len:4}: {best:8.1} us per recovery"
+            );
         }
     }
 
@@ -710,6 +885,244 @@ mod tests {
                     assert_eq!(got, want, "{kernel:?} axpy4 len {len} coeffs {coeffs:?}");
                 }
             }
+        }
+    }
+
+    /// Every coefficient of the field, as a 16 x 16 parity matrix: `matrix[i] == i`, so a strip
+    /// over these rows and columns multiplies by every element `0..=255`, zero and one included.
+    fn every_coefficient_code() -> ReedSolomon {
+        let matrix: Vec<u8> = (0..=255).collect();
+        ReedSolomon::with_parity_matrix(16, 16, &matrix).unwrap()
+    }
+
+    /// Runs [`ReedSolomon::eliminate_strip`] with `kernel` and with the scalar tables on the same
+    /// shards, and compares every shard's bytes.
+    fn assert_strip_matches_scalar<const N: usize>(
+        code: &ReedSolomon,
+        kernel: Kernel,
+        shards: &[Vec<u8>],
+        len: usize,
+        known: &[u8],
+        erased: [u8; N],
+        rows: [u8; N],
+    ) {
+        let (mut want, mut got) = (shards.to_vec(), shards.to_vec());
+        code.eliminate_strip::<N, _>(Kernel::Scalar, &mut want, len, known, &erased, &rows)
+            .unwrap();
+        code.eliminate_strip::<N, _>(kernel, &mut got, len, known, &erased, &rows)
+            .unwrap();
+        assert_eq!(
+            got, want,
+            "{kernel:?} strip N {N} len {len} known {known:?} erased {erased:?} rows {rows:?}"
+        );
+    }
+
+    #[test]
+    fn tiled_eliminate_strip_matches_scalar_for_every_kernel_coefficient_and_length() {
+        let code = every_coefficient_code();
+        let lengths = [
+            0, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 49, 63, 64, 65, 127, 128, 129, 191,
+            192, 193, 255, 256, 257, 1392, 8160,
+        ];
+        let set = shards(32, *lengths.last().unwrap(), 61);
+        // Every data column of the matrix, and a sparse mix of them.
+        let all: Vec<u8> = (0..16).collect();
+        let sparse = [0u8, 5, 10, 15, 3, 7, 11];
+        for kernel in simd_kernels() {
+            for len in lengths {
+                // Each parity row of the matrix in its turn, so every (row, column) pair of the
+                // matrix multiplies once: its entries are 0..=255, zero and one included.
+                for (erased, rows) in [
+                    ([16u8, 17, 18, 19], [0u8, 1, 2, 3]),
+                    ([20, 21, 22, 23], [4, 5, 6, 7]),
+                    ([24, 25, 26, 27], [8, 9, 10, 11]),
+                    ([31, 30, 29, 28], [15, 14, 13, 12]),
+                ] {
+                    assert_strip_matches_scalar::<4>(&code, kernel, &set, len, &all, erased, rows);
+                    assert_strip_matches_scalar::<3>(
+                        &code,
+                        kernel,
+                        &set,
+                        len,
+                        &all,
+                        [erased[0], erased[1], erased[2]],
+                        [rows[0], rows[1], rows[2]],
+                    );
+                    assert_strip_matches_scalar::<2>(
+                        &code,
+                        kernel,
+                        &set,
+                        len,
+                        &all,
+                        [erased[0], erased[1]],
+                        [rows[0], rows[1]],
+                    );
+                    assert_strip_matches_scalar::<1>(
+                        &code,
+                        kernel,
+                        &set,
+                        len,
+                        &all,
+                        [erased[0]],
+                        [rows[0]],
+                    );
+                }
+                // A sparse strip, and no known column at all: the destinations keep their bytes.
+                let erased = [16u8, 17, 18, 19];
+                let rows = [0u8, 1, 2, 3];
+                assert_strip_matches_scalar::<4>(&code, kernel, &set, len, &sparse, erased, rows);
+                assert_strip_matches_scalar::<4>(&code, kernel, &set, len, &[], erased, rows);
+            }
+        }
+    }
+
+    #[test]
+    fn batched_inversion_matches_scalar_for_every_kernel_and_erasure_count() {
+        for (data, parity) in [(1, 1), (4, 2), (10, 3), (31, 4), (40, 8)] {
+            let code = ReedSolomon::new(data, parity).unwrap();
+            for len in [1, 7, 15, 17, 37, 1392] {
+                for erasures in 1..=parity {
+                    let mut set = shards(data + parity, len, (data * 131 + erasures) as u32);
+                    let mut refs: Vec<&mut [u8]> = set.iter_mut().map(|s| &mut s[..]).collect();
+                    code.encode(&mut refs, len).unwrap();
+                    let encoded = set.clone();
+                    let mut missing = vec![false; data + parity];
+                    for i in 0..erasures {
+                        missing[i * data / erasures] = true;
+                    }
+                    // Up to two parity shards lost as well, so the copied rows are not the
+                    // first ones and missing parity needs no shard of its own.
+                    for j in 0..(parity - erasures).min(2) {
+                        missing[data + parity - 1 - j] = true;
+                    }
+                    let mut want = set.clone();
+                    code.decode_with(Kernel::Scalar, &mut want, &missing, len)
+                        .unwrap();
+                    assert_eq!(want[..data], encoded[..data], "scalar recovery");
+                    for kernel in simd_kernels() {
+                        let mut got = set.clone();
+                        code.decode_with(kernel, &mut got, &missing, len).unwrap();
+                        assert_eq!(
+                            got, want,
+                            "{kernel:?} data {data} parity {parity} erasures {erasures} len {len}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A shard whose `AsRef`/`AsMut` returns its bytes on the first borrow and an empty slice
+    /// on every later borrow, catching code that trusts a length from an earlier borrow.
+    struct ShrinkingShard {
+        bytes: Vec<u8>,
+        borrowed: std::cell::Cell<bool>,
+    }
+
+    impl ShrinkingShard {
+        fn new(bytes: Vec<u8>) -> Self {
+            Self {
+                bytes,
+                borrowed: std::cell::Cell::new(false),
+            }
+        }
+
+        fn first_borrow(&self) -> bool {
+            !self.borrowed.replace(true)
+        }
+    }
+
+    impl AsRef<[u8]> for ShrinkingShard {
+        fn as_ref(&self) -> &[u8] {
+            if self.first_borrow() {
+                &self.bytes
+            } else {
+                &[]
+            }
+        }
+    }
+
+    impl AsMut<[u8]> for ShrinkingShard {
+        fn as_mut(&mut self) -> &mut [u8] {
+            if self.first_borrow() {
+                &mut self.bytes
+            } else {
+                &mut []
+            }
+        }
+    }
+
+    #[test]
+    fn decode_rejects_shards_that_shrink_after_their_first_borrow() {
+        let code = ReedSolomon::new(4, 2).unwrap();
+        let len = 8;
+        let mut set = shards(6, len, 77);
+        let mut refs: Vec<&mut [u8]> = set.iter_mut().map(|s| &mut s[..]).collect();
+        code.encode(&mut refs, len).unwrap();
+        let mut wrapped: Vec<ShrinkingShard> =
+            set.into_iter().map(ShrinkingShard::new).collect();
+        let missing = [true, false, false, false, false, false];
+        assert_eq!(
+            code.decode(&mut wrapped, &missing, len),
+            Err(FecError::BadShards)
+        );
+    }
+
+    #[test]
+    fn elimination_rejects_shards_that_shrink_after_the_first_borrow() {
+        let code = every_coefficient_code();
+        let mut kernels = vec![Kernel::Scalar];
+        kernels.extend(simd_kernels());
+        for kernel in kernels {
+            for len in [1usize, 8, 17, 1392] {
+                let set = shards(32, len, 5);
+                let mut wrapped: Vec<ShrinkingShard> = set
+                    .into_iter()
+                    .map(|bytes| {
+                        let shard = ShrinkingShard::new(bytes);
+                        // Spend the one full borrow so elimination's own borrow is empty.
+                        let _ = shard.as_ref();
+                        shard
+                    })
+                    .collect();
+                let result = code.eliminate_strip::<1, _>(
+                    kernel,
+                    &mut wrapped,
+                    len,
+                    &[0, 1, 2, 3],
+                    &[16],
+                    &[0],
+                );
+                assert_eq!(result, Err(FecError::BadShards), "{kernel:?} len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn inline_array_shards_recover_two_erasures_across_all_kernels() {
+        let code = ReedSolomon::new(8, 4).unwrap();
+        let len = 128;
+        let mut expected = [[0u8; 128]; 12];
+        for (i, shard) in expected.iter_mut().take(8).enumerate() {
+            for (j, byte) in shard.iter_mut().enumerate() {
+                *byte = ((i * 37 + j * 13 + 7) & 0xff) as u8;
+            }
+        }
+        let mut refs: Vec<&mut [u8]> = expected.iter_mut().map(|s| s.as_mut_slice()).collect();
+        code.encode(&mut refs, len).unwrap();
+
+        let mut kernels = vec![Kernel::Scalar];
+        kernels.extend(simd_kernels());
+        for kernel in kernels {
+            let mut inline_shards = expected;
+            let mut missing = [false; 12];
+            missing[1] = true;
+            missing[5] = true;
+            inline_shards[1].fill(0x55);
+            inline_shards[5].fill(0xAA);
+            code.decode_with(kernel, &mut inline_shards, &missing, len)
+                .unwrap();
+            assert_eq!(inline_shards[..8], expected[..8], "{kernel:?}");
         }
     }
 

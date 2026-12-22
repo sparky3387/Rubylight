@@ -5,6 +5,12 @@ use super::*;
 /// The settings page's own state between frames.
 #[derive(Default)]
 pub(in crate::ui) struct SettingsView {
+    /// Consecutive frames can request focus again after a dialog or a controller action.
+    pub(super) last_main_frame: Option<u64>,
+    /// The optional PC, game and profile choices below Essentials.
+    pub(super) customize: bool,
+    /// The edited profile and the main settings search that led to Profiles.
+    pub(super) profile_editor: Option<(u64, String)>,
     /// The section shown while not searching; empty for the first.
     pub(in crate::ui) section: &'static str,
     /// The search, as typed.
@@ -13,7 +19,9 @@ pub(in crate::ui) struct SettingsView {
     pub(super) shown_query: String,
     /// The rows the search found last frame, per section.
     pub(in crate::ui) found: [usize; SECTION_COUNT],
-    /// Each section's fold is open (its "More … settings" chosen), until Nightjar closes.
+    /// Each section's fold is open (its "More … settings" chosen), persisted in
+    /// `settings.json` (`settings_more_sections`, `nightjar#422`) just like Android remembers each
+    /// section's fold across visits.
     pub(in crate::ui) more: [bool; SECTION_COUNT],
     /// The list's own fold is open ("More settings" chosen): Profiles and the sections of detail
     /// show under the simple ones. Only the user's own choice sets it, and it is kept in
@@ -28,6 +36,10 @@ pub(in crate::ui) struct SettingsView {
     pub(in crate::ui) to_top: bool,
     /// Reset all (or Clear all on a PC's, game's or profile's settings) waits for its confirmation.
     pub(in crate::ui) confirm_reset: bool,
+    /// Escape dismissed the inline confirmation. Return focus to the button that asked.
+    pub(super) focus_reset: bool,
+    /// Adding or removing an override can move the focused control on the next layout.
+    pub(super) reveal_after_edit: Option<Id>,
     /// The search field had focus last frame, so Escape leaves it before it leaves the page.
     pub(super) search_focused: bool,
     /// The first row drawn takes focus next frame (the search field was left); with none drawn,
@@ -46,12 +58,35 @@ pub(in crate::ui) struct SettingsView {
     pub(in crate::ui) test_pc: Option<u64>,
     /// The display's HDR state was read for this visit to the Recommended section.
     pub(in crate::ui) hdr_probed: bool,
+    /// Previewable rows whose visual details diagram is currently expanded.
+    pub(in crate::ui) open_previews: Vec<&'static str>,
 }
 
 impl SettingsView {
-    /// The page's state at start: the fold as the user last left it.
-    pub(in crate::ui) fn remembered(rail_more: bool) -> Self {
-        Self { rail_more, ..Self::default() }
+    /// The page's state at start: the rail and per-section folds as the user last left them.
+    pub(in crate::ui) fn remembered(rail_more: bool, more_sections: &[String]) -> Self {
+        let mut more = [false; SECTION_COUNT];
+        for name in more_sections {
+            if let Some(idx) = SETTINGS_SECTIONS.iter().position(|s| *s == name.as_str()) {
+                more[idx] = true;
+            }
+        }
+        Self {
+            rail_more,
+            more,
+            ..Self::default()
+        }
+    }
+
+    /// Names of sections whose "More … settings" fold is currently open, for persistence in
+    /// `settings.json` (`settings_more_sections`).
+    pub(super) fn remembered_sections(&self) -> Vec<String> {
+        SETTINGS_SECTIONS
+            .iter()
+            .enumerate()
+            .filter(|&(idx, _)| self.more[idx])
+            .map(|(_, &name)| name.to_owned())
+            .collect()
     }
 
     pub(super) fn searching(&self) -> bool {
@@ -61,6 +96,7 @@ impl SettingsView {
     pub(super) fn open(&mut self, section: &'static str) {
         if self.section != section || self.searching() {
             self.to_top = true;
+            self.open_previews.clear();
         }
         if section == en("Recommended") {
             self.hdr_probed = false;
@@ -83,7 +119,9 @@ pub(super) fn search_words(query: &str) -> Vec<String> {
 
 pub(super) fn found(words: &[String], texts: &[&str]) -> bool {
     let texts: Vec<String> = texts.iter().map(|t| t.to_lowercase()).collect();
-    words.iter().all(|w| texts.iter().any(|t| t.contains(w.as_str())))
+    words
+        .iter()
+        .all(|w| texts.iter().any(|t| t.contains(w.as_str())))
 }
 
 impl SettingsView {
@@ -99,7 +137,7 @@ impl SettingsView {
         if self.rail_open() {
             self.rail_more = false;
             if rail_folded(self.section) {
-                self.open(RAIL_MAIN[0]);
+                self.open(ESSENTIALS);
             }
         } else {
             self.rail_more = true;
@@ -108,7 +146,10 @@ impl SettingsView {
 }
 
 pub(super) fn section_index(name: &str) -> usize {
-    SETTINGS_SECTIONS.iter().position(|s| *s == name).unwrap_or(0)
+    SETTINGS_SECTIONS
+        .iter()
+        .position(|s| *s == name)
+        .unwrap_or(0)
 }
 
 pub(in crate::ui) fn simple_smoothness_name(value: simple::Smoothness) -> &'static str {
@@ -146,17 +187,30 @@ pub(crate) fn simple_caps(display: &Display, hdr_display: bool, vrr: bool) -> si
             vrr,
         },
         // The stream negotiates its codec and HDR with the PC, and its rate is the screen's own.
-        decoder: simple::Decoder { h264: true, hevc: true, av1: true, hdr: true },
+        decoder: simple::Decoder {
+            h264: true,
+            hevc: true,
+            av1: true,
+            hdr: true,
+        },
         host: simple::Host::default(),
     }
 }
 
 /// The stream's current settings, as the simple layer compares them. `vrr_offered` gates a saved VRR
 /// on a machine whose swap chain cannot tear, as the Variable refresh rate row does.
-pub(crate) fn simple_current(s: &Settings, display: &Display, _caps: &simple::Capabilities, vrr_offered: bool)
-                             -> simple::Current {
-    let (_, _, _, default_kbps) = stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, *display);
-    let fps = if s.fps == 0 || s.fps == display.refresh_hz.round() as u32 { None } else { Some(s.fps) };
+pub(crate) fn simple_current(
+    s: &Settings,
+    display: &Display,
+    _caps: &simple::Capabilities,
+    vrr_offered: bool,
+) -> simple::Current {
+    let default_kbps = stream_mode_default_bitrate(s, *display);
+    let fps = if s.fps == 0 || s.fps == display.refresh_hz.round() as u32 {
+        None
+    } else {
+        Some(s.fps)
+    };
     let pacing = match s.frame_pacing {
         FramePacing::Latency => Some(simple::Pacing::Latency),
         FramePacing::Balanced => Some(simple::Pacing::Balanced),
@@ -180,7 +234,9 @@ pub(crate) fn simple_current(s: &Settings, display: &Display, _caps: &simple::Ca
     // never set leaves the stream SDR, so the row reads Off through the mapping (simple_hdr's
     // Auto is only a choice once HDR is actually asked for).
     simple::Current {
-        native_resolution: s.width == 0 && s.height == 0 && crate::stream_types::normalize_native_scale(s.native_scale) == 100,
+        native_resolution: s.width == 0
+            && s.height == 0
+            && crate::stream_types::normalize_native_scale(s.native_scale) == 100,
         fps,
         pacing,
         vrr: s.vrr && vrr_offered,
@@ -189,7 +245,7 @@ pub(crate) fn simple_current(s: &Settings, display: &Display, _caps: &simple::Ca
         latency_switches: true,
         drop_late_frames: true,
         host_frame_times: false,
-        real_vrr: s.vrr,
+        real_vrr: s.vrr && (!vrr_tear_free_applies() || s.vrr_tear_free),
         reduce_refresh: false,
         content_rate: false,
         bitrate_milli,
@@ -233,7 +289,11 @@ pub(crate) fn simple_apply_row(
                 simple::Pacing::Balanced => FramePacing::Balanced,
                 simple::Pacing::Smoothest => FramePacing::Smoothness,
             };
-            s.vrr = values.vrr;
+            if values.vrr {
+                set_vrr_choice(s, VrrChoice::On);
+            } else {
+                s.vrr = false;
+            }
             s.vsync = values.vsync;
             s.fractional_vsync = values.fractional_vsync;
         }
@@ -247,10 +307,12 @@ pub(crate) fn simple_apply_row(
                 simple::Codec::Hevc => CodecPreference::Hevc,
                 simple::Codec::Av1 => CodecPreference::Av1,
             };
-            let (_, _, _, default_kbps) = stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, *display);
+            let default_kbps = stream_mode_default_bitrate(s, *display);
             s.bitrate_kbps = match values.bitrate {
                 simple::Bitrate::Default => 0,
-                simple::Bitrate::Factor(milli) => (u64::from(default_kbps) * u64::from(milli) / 1000) as u32,
+                simple::Bitrate::Factor(milli) => {
+                    (u64::from(default_kbps) * u64::from(milli) / 1000) as u32
+                }
             };
             if values.adaptive_bitrate {
                 s.lower_bitrate = LowerBitrate::WhenFramesLost;
@@ -272,9 +334,15 @@ pub(crate) fn simple_apply_row(
 }
 
 /// Writes a simple profile's values into this computer's settings.
-pub(crate) fn simple_apply(s: &mut Settings, display: &Display, caps: &simple::Capabilities, choices: simple::Choices) {
+pub(crate) fn simple_apply(
+    s: &mut Settings,
+    display: &Display,
+    caps: &simple::Capabilities,
+    choices: simple::Choices,
+) {
     let values = simple::values(choices, caps);
-    (s.simple_smoothness, s.simple_picture, s.simple_hdr) = (choices.smoothness, choices.picture, choices.hdr);
+    (s.simple_smoothness, s.simple_picture, s.simple_hdr) =
+        (choices.smoothness, choices.picture, choices.hdr);
     // The simple layer streams at this screen's own size and refresh rate.
     (s.width, s.height, s.native_scale) = (0, 0, 100);
     s.fps = values.fps.unwrap_or(0);
@@ -283,7 +351,11 @@ pub(crate) fn simple_apply(s: &mut Settings, display: &Display, caps: &simple::C
         simple::Pacing::Balanced => FramePacing::Balanced,
         simple::Pacing::Smoothest => FramePacing::Smoothness,
     };
-    s.vrr = values.vrr;
+    if values.vrr {
+        set_vrr_choice(s, VrrChoice::On);
+    } else {
+        s.vrr = false;
+    }
     s.vsync = values.vsync;
     s.fractional_vsync = values.fractional_vsync;
     // Set the codec first: PyroWave's own bitrate is not the conventional codec's, and "Best" would
@@ -294,10 +366,12 @@ pub(crate) fn simple_apply(s: &mut Settings, display: &Display, caps: &simple::C
         simple::Codec::Hevc => CodecPreference::Hevc,
         simple::Codec::Av1 => CodecPreference::Av1,
     };
-    let (_, _, _, default_kbps) = stream_mode(&Settings { bitrate_kbps: 0, ..s.clone() }, *display);
+    let default_kbps = stream_mode_default_bitrate(s, *display);
     s.bitrate_kbps = match values.bitrate {
         simple::Bitrate::Default => 0,
-        simple::Bitrate::Factor(milli) => (u64::from(default_kbps) * u64::from(milli) / 1000) as u32,
+        simple::Bitrate::Factor(milli) => {
+            (u64::from(default_kbps) * u64::from(milli) / 1000) as u32
+        }
     };
     // Save data turns Nightjar's own lowering on, over an earlier Never; leaving it takes back that
     // lowering. Any other choice leaves Lower bitrate as it was; the page does not show that row.
@@ -321,17 +395,35 @@ pub(crate) fn simple_apply(s: &mut Settings, display: &Display, caps: &simple::C
 /// switch is on (the stream asks for HDR), Off while it is off. A pick in one row carries this so it
 /// never turns HDR back on after the player turned it off under Video.
 pub(crate) fn simple_effective_hdr(s: &Settings) -> simple::Hdr {
-    if s.hdr { simple::Hdr::Auto } else { simple::Hdr::Off }
+    if s.hdr {
+        simple::Hdr::Auto
+    } else {
+        simple::Hdr::Off
+    }
 }
 
 /// The simple layer's choices from the current settings, or the stored ones while they are Custom.
 /// A Custom HDR choice still reads the stream's own switch, so picking another row keeps HDR as it is.
-pub(crate) fn simple_state(s: &Settings, display: &Display, caps: &simple::Capabilities, vrr_offered: bool)
-                           -> (simple::Choices, bool) {
-    let stored = simple::Choices { smoothness: s.simple_smoothness, picture: s.simple_picture, hdr: s.simple_hdr };
+pub(crate) fn simple_state(
+    s: &Settings,
+    display: &Display,
+    caps: &simple::Capabilities,
+    vrr_offered: bool,
+) -> (simple::Choices, bool) {
+    let stored = simple::Choices {
+        smoothness: s.simple_smoothness,
+        picture: s.simple_picture,
+        hdr: s.simple_hdr,
+    };
     match simple::chosen(&simple_current(s, display, caps, vrr_offered), caps) {
         Some(choices) => (choices, false),
-        None => (simple::Choices { hdr: simple_effective_hdr(s), ..stored }, true),
+        None => (
+            simple::Choices {
+                hdr: simple_effective_hdr(s),
+                ..stored
+            },
+            true,
+        ),
     }
 }
 

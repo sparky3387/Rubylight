@@ -55,7 +55,6 @@
     <string name="connection_test_failed">速度未測定: テストに失敗しました</string>
     <string name="pair_connection_fix">同じネットワークを使用し、PC のストリーミングアプリを起動してください。\nファイアウォールを確認してから再試行してください。</string>
     <string name="pair_try_again">再試行</string>
-    <string name="discovery_add">PC を手動で追加</string>
     <string name="discovery_help">ペアリングのヘルプ</string>
     <string name="wol_help_title">Wake-on-LAN を設定</string>
     <string name="wol_help_text">このデバイスからスリープ中の PC をウェイクします。PC で Wake-on-LAN を有効にして有線で接続し、このデバイスが PC の起動中に一度接続している必要があります。</string>

@@ -8,6 +8,24 @@ const DEMAND: u64 = 50_000_000;
 const SEED: u64 = 80_000_000;
 const PING: [u8; 8] = [4, 0, 0, 0, 0, 0, 0, 0];
 
+#[test]
+fn live_confirmation_preserves_a_tighter_probe_ceiling_and_fences_old_feedback() {
+    let mut pacing = AdaptivePacing::remembered(None);
+    pacing
+        .post_loss
+        .as_mut()
+        .unwrap()
+        .on_probe_loss(150_000_000, false);
+    assert!(pacing.confirm_remembered_loss(Some(6114), Some(FAST)));
+    assert_eq!(pacing.rate(FAST, DEMAND, 40_000), SEED);
+    assert_eq!(pacing.ceiling, 150_000_000);
+    assert!(!pacing.confirm_remembered_loss(Some(6120), Some(SEED)));
+    for frame in [6108, 6114, 6115] {
+        pacing.on_block(frame, 6115, Duration::from_millis(16), Block::Unrecoverable);
+    }
+    assert_eq!(pacing.failed_frames, 1);
+}
+
 struct Stream {
     pacing: AdaptivePacing,
     now: Instant,

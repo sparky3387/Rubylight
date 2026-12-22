@@ -1,23 +1,67 @@
-//! The tray's HICONs: the brand icon loaded at the size Windows asks for and one
-//! badged copy per status, composited by [`super::status`] through GDI.
+//! The tray's HICONs: the brand icon loaded at the current monitor/taskbar DPI
+//! small-icon size (16/24/32/48 px) and one badged copy per status, composited
+//! by [`super::status`] through GDI.
 use super::status::{Status, composite};
 use std::mem::size_of;
 use windows::{
     Win32::{
-        Foundation::{HINSTANCE, TRUE},
+        Foundation::{HINSTANCE, HWND, TRUE},
         Graphics::Gdi::{
             BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, DIB_RGB_COLORS,
             DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
         UI::WindowsAndMessaging::{
-            CreateIconIndirect, DestroyIcon, GetIconInfo, GetSystemMetrics, HICON, ICONINFO,
-            IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_LOADFROMFILE, LoadIconW, LoadImageW,
-            SM_CXSMICON, SM_CYSMICON,
+            CreateIconIndirect, DestroyIcon, FindWindowW, GetIconInfo, GetSystemMetrics, HICON,
+            ICONINFO, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LR_LOADFROMFILE, LoadIconW,
+            LoadImageW, SM_CXSMICON, SM_CYSMICON, SYSTEM_METRICS_INDEX,
         },
     },
-    core::PCWSTR,
+    core::{PCWSTR, s, w},
 };
+
+/// Current DPI of the Windows taskbar window (`Shell_TrayWnd`), when Windows
+/// 10 1607+ `GetDpiForWindow` is available.
+fn taskbar_dpi() -> Option<u32> {
+    type GetDpiForWindow = unsafe extern "system" fn(HWND) -> u32;
+    // SAFETY: `user32.dll` is loaded for the lifetime of any GUI process;
+    // `FindWindowW` takes static NUL-terminated class name and returns either
+    // the taskbar HWND or an error.
+    unsafe {
+        let user32 = GetModuleHandleW(w!("user32.dll")).ok()?;
+        let proc = GetProcAddress(user32, s!("GetDpiForWindow"))?;
+        let get_dpi =
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, GetDpiForWindow>(proc);
+        let taskbar = FindWindowW(w!("Shell_TrayWnd"), PCWSTR::null()).ok()?;
+        let dpi = get_dpi(taskbar);
+        (dpi > 0).then_some(dpi)
+    }
+}
+
+/// Small-icon pixel dimensions at `dpi` (e.g. 16×16 at 96 DPI / 100%, 24×24 at
+/// 144 DPI / 150%, 32×32 at 192 DPI / 200%). Uses `GetSystemMetricsForDpi` on
+/// Windows 10 1607+ with a clean scaled fallback.
+pub(super) fn small_icon_size_for_dpi(dpi: u32) -> (i32, i32) {
+    let dpi = dpi.max(96);
+    type GetMetricsForDpi = unsafe extern "system" fn(SYSTEM_METRICS_INDEX, u32) -> i32;
+    // SAFETY: `user32.dll` stays loaded; `GetSystemMetricsForDpi` takes plain
+    // integer metric index and DPI value.
+    unsafe {
+        if let Ok(user32) = GetModuleHandleW(w!("user32.dll"))
+            && let Some(proc) = GetProcAddress(user32, s!("GetSystemMetricsForDpi"))
+        {
+            let get_metric =
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, GetMetricsForDpi>(proc);
+            let w = get_metric(SM_CXSMICON, dpi);
+            let h = get_metric(SM_CYSMICON, dpi);
+            if w > 0 && h > 0 {
+                return (w, h);
+            }
+        }
+    }
+    let scaled = ((16 * dpi + 48) / 96).max(16) as i32;
+    (scaled, scaled)
+}
 
 /// The brand icon and its badged copies, one per [`Status`], owned by the tray thread.
 pub(super) struct Icons {
@@ -28,11 +72,22 @@ pub(super) struct Icons {
 
 impl Icons {
     /// The executable's own icon (resource 1, see host/build.rs), else the icon file,
-    /// else the generic application icon, at the small-icon size Windows uses now.
+    /// else the generic application icon, at the taskbar's current DPI small-icon size.
     pub(super) fn load(file: &std::path::Path) -> windows::core::Result<Self> {
-        // SAFETY: plain metric queries.
-        let (width, height) =
-            unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) };
+        Self::load_for_dpi(file, taskbar_dpi())
+    }
+
+    /// Loads and badges the icon set for `dpi` (or the taskbar / system small-icon
+    /// size when `None`), so `WM_DPICHANGED` reloads sharp native 16/24/32/48 px art.
+    pub(super) fn load_for_dpi(
+        file: &std::path::Path,
+        dpi: Option<u32>,
+    ) -> windows::core::Result<Self> {
+        let (width, height) = match dpi.or_else(taskbar_dpi) {
+            Some(dpi) => small_icon_size_for_dpi(dpi),
+            // SAFETY: plain metric queries when DPI-specific APIs are absent.
+            None => unsafe { (GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON)) },
+        };
         // SAFETY: the module handle of this process stays valid while it runs.
         let module = unsafe { GetModuleHandleW(None)? };
         // SAFETY: resource 1 of this module is read synchronously at the given size.

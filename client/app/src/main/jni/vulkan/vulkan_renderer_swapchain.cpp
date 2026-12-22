@@ -15,14 +15,22 @@ bool VulkanRenderer::ensureSwapchain() {
     if (!surface_) {
         return false;
     }
-    if (!createSwapchain()) {
-        return false;
+    bool triedShared = false;
+    if (!createSwapchain(triedShared)) {
+        // A driver can advertise the mode but reject the swapchain, its image,
+        // the render pass or views. Retry once with ordinary presentation.
+        if (!triedShared || wedged_ || deviceLost_ || quit_) {
+            return false;
+        }
+        ALOGW("Front buffer setup failed, using normal presentation");
+        hasSharedPresentExt_ = false;
+        if (!createSwapchain(triedShared)) return false;
     }
     swapchainDirty_ = false;
     return true;
 }
 
-bool VulkanRenderer::createSwapchain() {
+bool VulkanRenderer::createSwapchain(bool& triedShared) {
     // Only a window found empty below keeps failures from counting; any other failure does
     const bool wasEmpty = outputWindowEmpty_;
     outputWindowEmpty_ = false;
@@ -93,9 +101,17 @@ bool VulkanRenderer::createSwapchain() {
         ALOGW("Front buffer asked for, but the surface has no shared present mode");
     }
 
+    const bool wantPresentAhead = PresentScheduler::shouldPresentAhead(
+            hasDisplayTimingExt_, frontBufferAligned_, shared, pacer_.mode() == PacingMode::HostTimed);
+    if (wantPresentAhead != presentAhead_.load(std::memory_order_relaxed)) {
+        presentAhead_.store(wantPresentAhead, std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lock(mutex_);
+        pacer_.setPresentAhead(wantPresentAhead);
+    }
+
     // Frames presented ahead wait in the swapchain until their vsync: up to the jitter buffer
     // plus the present delay's worth of them at once. A shared image is the only one.
-    uint32_t imageCount = std::max(caps.minImageCount, presentAhead_ ? 6u : 3u);
+    uint32_t imageCount = std::max(caps.minImageCount, wantPresentAhead ? 6u : 3u);
     if (caps.maxImageCount != 0) {
         imageCount = std::min(imageCount, caps.maxImageCount);
     }
@@ -127,26 +143,59 @@ bool VulkanRenderer::createSwapchain() {
     info.clipped = VK_TRUE;
     info.oldSwapchain = swapchain_;
 
-    // Nothing may still use the old swapchain's images when we destroy them
-    waitIdle();
+    // Only a rebuild has old images or a render pass still in use.
+    if (swapchain_) waitIdle();
     if (wedged_ || deviceLost_ || quit_) {
         return false;
     }
 
+    triedShared = shared;
     VkSwapchainKHR swapchain = VK_NULL_HANDLE;
-    VkResult result = vk_.vkCreateSwapchainKHR(device_, &info, nullptr, &swapchain);
-    destroySwapchain();
-    if (result != VK_SUCCESS && shared) {
-        // The driver offered the mode but refused it: the normal swapchain from now on
-        ALOGW("Front buffer swapchain refused (%d); using the normal swapchain", result);
-        hasSharedPresentExt_ = false;
-        return createSwapchain();
-    }
+    const auto& compression = deviceSetup_.compression;
+    const char* request = compression.enabled ? "disable" : "control unavailable";
+    const auto create = [&](const VkSwapchainCreateInfoKHR& attempt) {
+        swapchain = VK_NULL_HANDLE;
+        const VkResult result = vk_.vkCreateSwapchainKHR(device_, &attempt, nullptr, &swapchain);
+        if (attempt.oldSwapchain) destroySwapchain();
+        return result;
+    };
+    const VkResult result = compression.create(info, create, [&](VkResult error) {
+        ALOGW("Uncompressed front buffer refused (%d), retrying shared presentation with default compression", error);
+        request = "refused, retried with default";
+    });
     if (result != VK_SUCCESS) {
         ALOGE("vkCreateSwapchainKHR failed: %d", result);
+        if (result == VK_ERROR_DEVICE_LOST) noteFailure("creating the swapchain", result, kFatalFailures);
         return false;
     }
     swapchain_ = swapchain;
+    uint32_t count = 0;
+    if (vk_.vkGetSwapchainImagesKHR(device_, swapchain_, &count, nullptr) != VK_SUCCESS || count == 0) {
+        return false;
+    }
+    std::vector<VkImage> images(count);
+    if (vk_.vkGetSwapchainImagesKHR(device_, swapchain_, &count, images.data()) != VK_SUCCESS) {
+        return false;
+    }
+    FrontBufferCompression::Report compressionReport;
+    if (shared) {
+        if (count != 1) {
+            ALOGW("Shared swapchain returned %u images", count);
+            return false;
+        }
+        sharedImage_ = images.front();
+        compressionReport = compression.report(vk_.vkGetImageSubresourceLayout2EXT, device_, sharedImage_);
+        ALOGI("Front buffer compression request: %s, driver reports: %s", request, compressionReport.label);
+        if (compression.enabled && compressionReport.state == FrontBufferCompression::State::ConfirmedActive) {
+            ALOGW("Driver kept framebuffer compression active (%s) on the shared front buffer despite disable request; "
+                  "compressed-tile tear artifacts (e.g. UBWC blocks) may occur on this driver unless Vulkan front "
+                  "buffer is turned off", compressionReport.label);
+        } else if (compression.enabled && compressionReport.state == FrontBufferCompression::State::DefaultOrUnknown) {
+            ALOGW("Driver did not confirm disabled framebuffer compression on the shared front buffer (reported %s); "
+                  "compression may still be active and compressed-tile tear artifacts (e.g. UBWC blocks) may occur "
+                  "unless Vulkan front buffer is turned off", compressionReport.label);
+        }
+    }
     surfaceFormat_ = chosen;
     presentMode_ = presentMode;
     extent_ = extent;
@@ -162,9 +211,16 @@ bool VulkanRenderer::createSwapchain() {
     hdr10PlusDirty_ = true;
     outputDataspace_ = outputHdr_ ? choice.dataspaceOverride : 0;
     hdrToneMapped_ = hdrActive_ && !outputHdr_;
+    const bool prevOutputHdr = outputHdrAtomic_.exchange(outputHdr_, std::memory_order_release);
+    if (prevOutputHdr != outputHdr_ || outputDomainEpoch_.load(std::memory_order_relaxed) == 0) {
+        outputDomainEpoch_.fetch_add(1, std::memory_order_release);
+    }
     outputBits_ = chosen.format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ? 10 : 8;
     frontBuffer_ = shared;
     frontBufferUnavailable_ = frontBufferRequested_ && !shared;
+    frontBufferCompressionUnconfirmed_.store(
+            compression.compressionUnconfirmed(shared, compressionReport),
+            std::memory_order_release);
     frontBufferPaced_ = shared && frontBufferAligned_ && presentAhead_;
     presentOnArrival_ = presentMode == VK_PRESENT_MODE_MAILBOX_KHR || (shared && !frontBufferPaced_);
     presentScheduler_.onSwapchainCreated();
@@ -189,10 +245,13 @@ bool VulkanRenderer::createSwapchain() {
         color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         color.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         color.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        color.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        // The first draw transitions the shared image explicitly. From then on
+        // even the subpass must leave it in SHARED_PRESENT while it is displayed.
+        color.initialLayout = shared ? VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR : VK_IMAGE_LAYOUT_UNDEFINED;
         color.finalLayout = finalLayout;
 
-        VkAttachmentReference ref {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        VkAttachmentReference ref {0, shared ? VK_IMAGE_LAYOUT_SHARED_PRESENT_KHR :
+                                              VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         VkSubpassDescription subpass {};
         subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         subpass.colorAttachmentCount = 1;
@@ -224,10 +283,6 @@ bool VulkanRenderer::createSwapchain() {
         renderPassFinalLayout_ = finalLayout;
     }
 
-    uint32_t count = 0;
-    vk_.vkGetSwapchainImagesKHR(device_, swapchain_, &count, nullptr);
-    std::vector<VkImage> images(count);
-    vk_.vkGetSwapchainImagesKHR(device_, swapchain_, &count, images.data());
     // A driver may cap the swapchain below the images asked for: no longer delay than it holds
     const int delayCap =
             PresentScheduler::maxDelayFor(imageCount, count, caps.minImageCount, deviceApiLevel(), presentAhead_);
@@ -306,11 +361,20 @@ bool VulkanRenderer::createSwapchain() {
             if (refused.empty()) refused = "the surface took no HDR output";
         }
         const std::string state = refused.empty() ? description : description + std::string(" (") + refused + ")";
-        char swapchain[320];
-        snprintf(swapchain, sizeof(swapchain), "%s%s, format %d, color space %d, %u images (min %u), %s, delay cap %d",
+        const char* compressionTag = "";
+        if (shared && compression.enabled) {
+            if (compressionReport.state == FrontBufferCompression::State::ConfirmedActive) {
+                compressionTag = " (compression active)";
+            } else if (compressionReport.state == FrontBufferCompression::State::DefaultOrUnknown) {
+                compressionTag = " (compression unconfirmed)";
+            }
+        }
+        char swapchain[352];
+        snprintf(swapchain, sizeof(swapchain), "%s%s, format %d, color space %d, %u images (min %u), %s%s, delay cap %d",
                  state.c_str(), outputDataspace_ != 0 ? " (window dataspace)" : "", chosen.format, chosen.colorSpace,
                  count, caps.minImageCount,
-                 shared ? "front buffer" : presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "FIFO", delayCap);
+                 shared ? "front buffer" : presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : "FIFO",
+                 compressionTag, delayCap);
         swapchainDescription_ = swapchain;
     }
 
@@ -320,6 +384,8 @@ bool VulkanRenderer::createSwapchain() {
 }
 
 void VulkanRenderer::destroySwapchain() {
+    sharedImage_ = VK_NULL_HANDLE;
+    sharedImagePresented_ = false;
     for (VkFramebuffer fb : framebuffers_) {
         vk_.vkDestroyFramebuffer(device_, fb, nullptr);
     }
@@ -388,9 +454,10 @@ void VulkanRenderer::applyHdrMetadata() {
     }
 }
 
-void VulkanRenderer::passHdr10Plus(const VideoFrame& frame) {
-    // HDR10+ describes PQ pictures only
-    const bool pq = outputHdr_ && config_.hdrTransfer == kHdrTransferPq;
+void VulkanRenderer::passHdr10Plus(const VideoFrame& frame, bool useLut) {
+    // HDR10+ describes uncalibrated PQ pictures only; omit dynamic metadata while a 3D LUT is
+    // actually applied to this frame so the display does not misinterpret the altered PQ signal.
+    const bool pq = outputHdr_ && config_.hdrTransfer == kHdrTransferPq && !useLut;
     const std::shared_ptr<const std::vector<uint8_t>> wanted = pq ? frame.hdr10Plus : nullptr;
     if (hdr10PlusWindow_.refused() || (wanted == hdr10PlusShown_ && !hdr10PlusDirty_)) {
         return;
@@ -405,15 +472,13 @@ void VulkanRenderer::passHdr10Plus(const VideoFrame& frame) {
             return;
         case Hdr10PlusResult::kSet:
         case Hdr10PlusResult::kCleared:
-            if (hdr10PlusCalls_++ == 0) {
+            if (result == Hdr10PlusResult::kSet && hdr10PlusCalls_++ == 0) {
                 ALOGI("HDR10+ metadata passed to the output window (%zu bytes, %.1f us)", wanted ? wanted->size() : 0,
                       callNs / 1e3);
             }
             hdr10PlusCallNs_ += callNs;
             hdr10PlusMaxCallNs_ = std::max(hdr10PlusMaxCallNs_, callNs);
-            if (result == Hdr10PlusResult::kSet) {
-                hdr10PlusState_ = kHdr10PlusPassed;
-            }
+            hdr10PlusState_ = result == Hdr10PlusResult::kSet ? kHdr10PlusPassed : kHdr10PlusNone;
             return;
         case Hdr10PlusResult::kUnsupported:
             ALOGE("HDR10+ not passed on: the output window is not the ANativeWindow this build knows (magic 0x%x, "
@@ -530,12 +595,16 @@ void VulkanRenderer::destroyConversion() {
     }
     imports_.clear();
 
+    if (lutPipeline_) vk_.vkDestroyPipeline(device_, lutPipeline_, nullptr);
+    if (lutPipelineLayout_) vk_.vkDestroyPipelineLayout(device_, lutPipelineLayout_, nullptr);
     if (pipeline_) vk_.vkDestroyPipeline(device_, pipeline_, nullptr);
     if (pipelineLayout_) vk_.vkDestroyPipelineLayout(device_, pipelineLayout_, nullptr);
     if (descriptorPool_) vk_.vkDestroyDescriptorPool(device_, descriptorPool_, nullptr);
     if (setLayout_) vk_.vkDestroyDescriptorSetLayout(device_, setLayout_, nullptr);
     if (sampler_) vk_.vkDestroySampler(device_, sampler_, nullptr);
     if (conversion_) vk_.vkDestroySamplerYcbcrConversion(device_, conversion_, nullptr);
+    lutPipeline_ = VK_NULL_HANDLE;
+    lutPipelineLayout_ = VK_NULL_HANDLE;
     pipeline_ = VK_NULL_HANDLE;
     pipelineLayout_ = VK_NULL_HANDLE;
     descriptorPool_ = VK_NULL_HANDLE;

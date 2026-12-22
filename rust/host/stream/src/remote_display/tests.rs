@@ -91,3 +91,91 @@ fn disconnecting_published_monitor_removes_entry_for_post_publish_check() {
             .is_some_and(|m| Arc::ptr_eq(m, &lease))
     );
 }
+
+mod device_config_tests {
+    use super::super::*;
+
+    #[test]
+    fn remote_monitor_render_config_honors_per_device_adapter_overrides() {
+        let f = crate::state::test_support::Fixture::new();
+        {
+            let mut global = f.host.config.write().unwrap();
+            global
+                .values
+                .insert("adapter_name".into(), "Global GPU".into());
+            global
+                .values
+                .insert("adapter_pnp_id".into(), "PCI\\GLOBAL".into());
+        }
+        let mut client = f.client(u32::MAX);
+        client.extra.insert(
+            "config_overrides".into(),
+            serde_json::json!({
+                "adapter_name": "Device GPU",
+                "adapter_pnp_id": "PCI\\DEVICE",
+            }),
+        );
+
+        let effective = device_render_config(&f.host, Some(&client));
+        assert_eq!(effective.get("adapter_name", ""), "Device GPU");
+        assert_eq!(effective.get("adapter_pnp_id", ""), "PCI\\DEVICE");
+
+        let fallback = device_render_config(&f.host, None);
+        assert_eq!(fallback.get("adapter_name", ""), "Global GPU");
+        assert_eq!(fallback.get("adapter_pnp_id", ""), "PCI\\GLOBAL");
+    }
+
+    #[test]
+    fn upsert_inferred_placement_clears_primary_on_offline_client_so_layout_stays_valid() {
+        use butterpollo_media_policy::topology::{Alignment, Edge, Placement};
+        let mut layout = Layout::default();
+        layout.placements.insert(
+            "offline-client".into(),
+            Placement {
+                anchor_kind: Kind::Physical,
+                anchor_id: "mon1".into(),
+                edge: Edge::Right,
+                alignment: Alignment::Start,
+                gap_px: 0,
+                primary: true,
+                offset_px: Some(0),
+            },
+        );
+        let active_primary = Placement {
+            anchor_kind: Kind::Physical,
+            anchor_id: "mon1".into(),
+            edge: Edge::Left,
+            alignment: Alignment::Start,
+            gap_px: 0,
+            primary: true,
+            offset_px: Some(0),
+        };
+        assert!(upsert_inferred_placement(
+            &mut layout,
+            "active-client",
+            active_primary
+        ));
+        assert!(!layout.placements["offline-client"].primary);
+        assert!(layout.placements["active-client"].primary);
+        layout
+            .validate(
+                &["offline-client".into(), "active-client".into()],
+                &["mon1".into()],
+            )
+            .expect("layout must remain valid with exactly one primary client");
+    }
+
+    #[test]
+    fn disconnect_without_removed_monitors_skips_display_topology_reapply() {
+        let f = crate::state::test_support::Fixture::new();
+        let mut called = false;
+        disconnect_with(&f.host, Some("regular-client"), |_| {
+            called = true;
+            Ok(())
+        });
+        assert!(
+            !called,
+            "disconnecting a client with no active remote monitor must not reapply display layout"
+        );
+    }
+}

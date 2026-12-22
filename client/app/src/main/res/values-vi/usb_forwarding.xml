@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">máy này không mở được thiết bị</string>
     <string name="usb_forwarding_code_invalid">không gửi được tên hoặc địa chỉ của thiết bị</string>
     <string name="usb_forwarding_code_host">không kết nối được với PC</string>
+    <string name="usb_forwarding_hidden_button">Thiết bị đã ẩn</string>
+    <string name="usb_forwarding_hidden_title">Ẩn khỏi chuyển tiếp USB</string>
+    <string name="usb_forwarding_all_hidden">Tất cả thiết bị USB đang cắm đều đã bị ẩn. Mở Thiết bị đã ẩn để hiện lại.</string>
 </resources>

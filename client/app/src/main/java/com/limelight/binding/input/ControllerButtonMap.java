@@ -77,6 +77,81 @@ public final class ControllerButtonMap {
     private final TreeMap<Integer, Integer> mappings = new TreeMap<>();
     private byte connectAs = CONNECT_AS_AUTOMATIC;
 
+    // Primitive lookup tables kept in sync with mappings so hot input loops allocate zero boxed Integers.
+    private static final int[] FLAG_SOURCE_BITS = new int[FLAG_SOURCES.length];
+    private static final int FLAG_SOURCES_CLEAR_MASK;
+
+    static {
+        int clear = 0;
+        for (int i = 0; i < FLAG_SOURCES.length; i++) {
+            int bit = buttonFlag(FLAG_SOURCES[i]);
+            FLAG_SOURCE_BITS[i] = bit;
+            clear |= bit;
+        }
+        FLAG_SOURCES_CLEAR_MASK = clear;
+    }
+
+    private static final class FastTables {
+        final int[] keys;
+        final int[] values;
+        final int[] flagTargetsNormal;
+        final int[] flagTargetsFlipped;
+
+        FastTables(int[] keys, int[] values, int[] flagTargetsNormal, int[] flagTargetsFlipped) {
+            this.keys = keys;
+            this.values = values;
+            this.flagTargetsNormal = flagTargetsNormal;
+            this.flagTargetsFlipped = flagTargetsFlipped;
+        }
+    }
+
+    private volatile FastTables fastTables;
+
+    public ControllerButtonMap() {
+        rebuildFastTables();
+    }
+
+    private void rebuildFastTables() {
+        int n = mappings.size();
+        int[] keys = n == 0 ? new int[0] : new int[n];
+        int[] vals = n == 0 ? new int[0] : new int[n];
+        int idx = 0;
+        for (Map.Entry<Integer, Integer> entry : mappings.entrySet()) {
+            keys[idx] = entry.getKey();
+            vals[idx] = entry.getValue();
+            idx++;
+        }
+        int[] normal = new int[FLAG_SOURCES.length];
+        int[] flippedTargets = new int[FLAG_SOURCES.length];
+        for (int i = 0; i < FLAG_SOURCES.length; i++) {
+            int source = FLAG_SOURCES[i];
+            int target = mapFast(source, keys, vals);
+            if (target == UNMAPPED) {
+                normal[i] = buttonFlag(source);
+                int flipped = source;
+                if (source == BUTTON_A) flipped = BUTTON_B;
+                else if (source == BUTTON_B) flipped = BUTTON_A;
+                else if (source == BUTTON_X) flipped = BUTTON_Y;
+                else if (source == BUTTON_Y) flipped = BUTTON_X;
+                flippedTargets[i] = buttonFlag(flipped);
+            } else {
+                int flag = buttonFlag(target);
+                normal[i] = flag;
+                flippedTargets[i] = flag;
+            }
+        }
+        fastTables = new FastTables(keys, vals, normal, flippedTargets);
+    }
+
+    private static int mapFast(int keyCode, int[] keys, int[] vals) {
+        for (int i = 0; i < keys.length; i++) {
+            if (keys[i] == keyCode) {
+                return vals[i];
+            }
+        }
+        return UNMAPPED;
+    }
+
     /**
      * Digital buttons only. D-pad and trigger keys are left alone because their
      * hat/axis events would still arrive alongside a remapped key event. Extra buttons such as
@@ -133,8 +208,8 @@ public final class ControllerButtonMap {
     }
 
     public int map(int keyCode) {
-        Integer target = mappings.get(keyCode);
-        return target == null ? UNMAPPED : target;
+        FastTables tables = fastTables;
+        return mapFast(keyCode, tables.keys, tables.values);
     }
 
     public int mapEvent(int keyCode, int scanCode) {
@@ -142,22 +217,16 @@ public final class ControllerButtonMap {
     }
 
     public int mapButtonFlags(int flags, boolean flipFaceButtons) {
-        int result = flags;
-        for (int source : FLAG_SOURCES) result &= ~buttonFlag(source);
-        for (int source : FLAG_SOURCES) {
-            if ((flags & buttonFlag(source)) == 0) continue;
-            int target = map(source);
-            if (target == UNMAPPED) {
-                target = source;
-                if (flipFaceButtons) {
-                    if (source == BUTTON_A) target = BUTTON_B;
-                    else if (source == BUTTON_B) target = BUTTON_A;
-                    else if (source == BUTTON_X) target = BUTTON_Y;
-                    else if (source == BUTTON_Y) target = BUTTON_X;
-                }
+        FastTables tables = fastTables;
+        if (tables.keys.length == 0 && !flipFaceButtons) {
+            return flags;
+        }
+        int result = flags & ~FLAG_SOURCES_CLEAR_MASK;
+        int[] targets = flipFaceButtons ? tables.flagTargetsFlipped : tables.flagTargetsNormal;
+        for (int i = 0; i < FLAG_SOURCE_BITS.length; i++) {
+            if ((flags & FLAG_SOURCE_BITS[i]) != 0) {
+                result |= targets[i];
             }
-            // Map the original report once; chained and many-to-one bindings must not release held targets.
-            result |= buttonFlag(target);
         }
         return result;
     }
@@ -207,10 +276,13 @@ public final class ControllerButtonMap {
         } else {
             mappings.put(source, target);
         }
+        rebuildFastTables();
     }
 
     public void remove(int source) {
-        mappings.remove(source);
+        if (mappings.remove(source) != null) {
+            rebuildFastTables();
+        }
     }
 
     /** The pinned controller type, or {@link #CONNECT_AS_AUTOMATIC}. */

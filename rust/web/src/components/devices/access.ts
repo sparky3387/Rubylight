@@ -24,7 +24,7 @@ export const ACCESS_CHOICES: { id: Access; label: string; hint: string }[] = [
   {
     id: 'all',
     label: 'Everything',
-    hint: 'Play games, plus the clipboard (copy and paste between the device and this PC) and PC commands. Only for devices you trust. Host control, Sleep PC, USB, File transfer, Restart/Shutdown and (for later devices) Approve new devices are granted on their own.',
+    hint: 'Play games, share the clipboard and run PC commands. Only for devices you trust. Work access requires separate permission in Workstations. Host control, Sleep PC, USB, File transfer, Restart/Shutdown and (for later devices) Approve new devices are granted on their own.',
   },
 ];
 
@@ -68,4 +68,15 @@ export function accessLabel(perm: number): string {
   if (access === 'none') return 'No access';
   if (access === 'custom') return 'Custom';
   return ACCESS_CHOICES.find((choice) => choice.id === access)!.label;
+}
+
+/** Summarize the saved game preset. Other permissions stay in the exact list. */
+export function accessSummary(perm: number): string {
+  switch (accessOf(perm)) {
+    case 'view': return 'Can watch streams, but cannot start games or use controls.';
+    case 'play': return 'Can start games and use the controls.';
+    case 'all': return 'Can play games, share the clipboard and run PC commands.';
+    case 'custom': return perm & PERM.LAUNCH_APPS ? 'Can start games.' : 'Cannot start games.';
+    case 'none': return 'Cannot start games or watch streams.';
+  }
 }

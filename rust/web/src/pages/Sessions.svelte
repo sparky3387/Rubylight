@@ -8,10 +8,11 @@
   import SuspendedGameBanner from '../components/session/SuspendedGameBanner.svelte';
   import LoadState from '../components/LoadState.svelte';
   import PageHeader from '../components/PageHeader.svelte';
+  import { errorMessage as reason } from '../lib/errors';
   import Panel from '../components/Panel.svelte';
   import Table from '../components/Table.svelte';
-  import { api, CODEC_NAMES, type App, type QuickSuspendStatus, type SessionHistoryEntry, type SessionStatus, type StreamSession } from '../lib/api';
-  import { confirm, failed, notify } from '../lib/feedback.svelte';
+  import { api, CODEC_NAMES, type App, type PrivacyCurtainStatus, type QuickSuspendStatus, type SessionHistoryEntry, type SessionStatus, type StreamSession } from '../lib/api';
+  import { confirm, failed } from '../lib/feedback.svelte';
   import { ago, duration, marked, poll, when } from '../lib/format';
   import { isSuspended } from '../lib/quick-suspend';
   import { fetchSessionStatus } from '../lib/session.svelte';
@@ -33,6 +34,7 @@
   let streamsError = $state('');
   let status = $state<SessionStatus | null>(null);
   let quick = $state<QuickSuspendStatus | null>(null);
+  let curtain = $state<PrivacyCurtainStatus | null>(null);
   let apps = $state<App[] | null>(null);
   let history = $state<SessionHistoryEntry[] | null>(null);
   let historyError = $state('');
@@ -62,7 +64,6 @@
     disconnecting = target.uuid;
     try {
       await api.clients.disconnect(target.uuid);
-      notify(`Disconnected ${name}.`, 'ok');
       await refreshStreams();
     } catch (failure) {
       failed(`Disconnecting ${name} failed`, failure);
@@ -71,26 +72,38 @@
     }
   }
 
-  function reason(value: unknown) {
-    return value instanceof Error ? value.message : String(value);
-  }
+
+  let alive = true;
+  let latestHistory = 0;
 
   async function loadHistory() {
+    const id = ++latestHistory;
     try {
       const reply = await api.sessions.history();
+      if (!alive || id !== latestHistory) return;
       history = reply.sessions;
       caps = { limit: reply.limit, days: reply.days };
       historyError = '';
     } catch (failure) {
+      if (!alive || id !== latestHistory) return;
       historyError = reason(failure);
     }
   }
 
+  /** Why the games list could not be read; without it the live game's name silently went missing. */
+  let gamesError = $state('');
+  let latestGames = 0;
   async function loadGames() {
+    const id = ++latestGames;
     try {
-      apps = (await api.apps.list()).apps;
-    } catch {
+      const next = (await api.apps.list()).apps;
+      if (!alive || id !== latestGames) return;
+      apps = next;
+      gamesError = '';
+    } catch (failure) {
+      if (!alive || id !== latestGames) return;
       apps = null;
+      gamesError = reason(failure);
     }
   }
 
@@ -98,14 +111,16 @@
   let latest = 0;
   async function refreshStreams() {
     const id = ++latest;
-    const [reply, current, paused] = await Promise.allSettled([
+    const [reply, current, paused, curtainReply] = await Promise.allSettled([
       api.sessions.streams(),
       fetchSessionStatus(),
       api.sessions.suspendStatus(),
+      api.privacyCurtain.status(),
     ]);
     if (id !== latest) return;
     if (current.status === 'fulfilled') status = current.value;
     quick = paused.status === 'fulfilled' ? paused.value : null;
+    curtain = curtainReply.status === 'fulfilled' ? curtainReply.value : null;
     if (reply.status === 'fulfilled') {
       const next = reply.value.sessions ?? [];
       const ended = aStreamEnded(streams, next);
@@ -126,6 +141,7 @@
     const stopHistory = poll(loadHistory, 15_000);
     const stopStreams = poll(refreshStreams, 2000);
     return () => {
+      alive = false;
       stopHistory();
       stopStreams();
     };
@@ -140,12 +156,14 @@
       : 'Every stream this PC ran, with how it went, newest first.'}
   />
 
+  {#if gamesError}<p class="notice warn" role="status">Couldn't refresh the games list ({gamesError}); the live game's name may be out of date.</p>{/if}
   {#if staged.length}
     <LiveCommandStage label="Live now"
       streams={staged}
       {game}
       {status}
       {quick}
+      {curtain}
       stale={Boolean(streamsError)}
       {disconnecting}
       ondisconnect={disconnect}
@@ -233,7 +251,7 @@
         <tbody>
           {#each shown as entry (entry.id)}
             <tr>
-              <td class="when" data-label="Ended"><span title={when(entry.ended_unix_ms / 1000)}>{ago(entry.ended_unix_ms / 1000)}</span></td>
+              <td class="when" data-label="Ended"><span class="when-relative">{ago(entry.ended_unix_ms / 1000)}</span><span class="when-full muted">{when(entry.ended_unix_ms / 1000)}</span></td>
               <td class="session" data-label="Session">
                 <span class="device">{entry.device_name || 'Unknown device'}</span>
                 <span class="game">{entry.app || 'No game'}</span>
@@ -365,6 +383,10 @@
   }
   .when {
     min-width: 11ch;
+  }
+  .when-relative,
+  .when-full {
+    display: block;
   }
   /* A row stays one line where it can: on a phone the table scrolls sideways
      rather than stacking a codec name one syllable per line. */

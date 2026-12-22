@@ -1,5 +1,6 @@
 package com.limelight.ui;
 
+import android.app.Activity;
 import android.app.Application;
 import android.content.Context;
 import android.widget.Toast;
@@ -8,6 +9,7 @@ import com.limelight.computers.HostNotices;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.RuntimeEnvironment;
 import org.robolectric.annotation.Config;
@@ -71,7 +73,31 @@ public class StreamMessagesTest {
         messages.notice("pc", HostNotices.Notice.CODEC_UNAVAILABLE, "No AV1.");
         assertEquals(3, ShadowToast.shownToastCount());
         messages.alert("The PC blocks input from this device.", Toast.LENGTH_SHORT);
-        assertEquals("After its time a message may show again", 4, ShadowToast.shownToastCount());
+        assertEquals("The same alert stays quiet through its cooldown after expiring", 3, ShadowToast.shownToastCount());
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofMillis(StreamMessages.ALERT_COOLDOWN_MS));
+        messages.alert("The PC blocks input from this device.", Toast.LENGTH_SHORT);
+        assertEquals("After the cooldown a message may show again", 4, ShadowToast.shownToastCount());
+    }
+
+    @Test
+    public void theSameAlertIsNotRepeatedEveryFewSecondsButADifferentOneShows() {
+        StreamMessages messages = new StreamMessages(context);
+        messages.alert("The bitrate is busy.", Toast.LENGTH_SHORT);
+        assertEquals(1, ShadowToast.shownToastCount());
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofMillis(StreamMessages.SHORT_MS + 1));
+        assertFalse(messages.showing());
+        // A retry a few seconds later: same text, no new toast.
+        messages.alert("The bitrate is busy.", Toast.LENGTH_SHORT);
+        assertEquals("Same text in the cooldown does not re-toast", 1, ShadowToast.shownToastCount());
+        // A different text is unaffected by the first one's cooldown.
+        messages.alert("The PC could not set the bitrate.", Toast.LENGTH_LONG);
+        assertEquals(2, ShadowToast.shownToastCount());
+        assertEquals("The PC could not set the bitrate.", ShadowToast.getTextOfLatestToast());
+        // Once the first text's cooldown passes it may show again.
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofMillis(StreamMessages.ALERT_COOLDOWN_MS));
+        messages.alert("The bitrate is busy.", Toast.LENGTH_SHORT);
+        assertEquals(3, ShadowToast.shownToastCount());
+        assertEquals("The bitrate is busy.", ShadowToast.getTextOfLatestToast());
     }
 
     /** Why input does nothing shows even while another message does: after it, not instead of it. */
@@ -163,6 +189,41 @@ public class StreamMessagesTest {
         assertEquals("After dropping it, it can be handed again", 3, ShadowToast.shownToastCount());
     }
 
+    /** A stream-ending alert forced past the cooldown shows even when the same text showed moments before. */
+    @Test
+    public void aForcedAlertShowsInsideTheCooldown() {
+        StreamMessages messages = new StreamMessages(context);
+        messages.alert("Connection lost.", Toast.LENGTH_SHORT);
+        assertEquals(1, ShadowToast.shownToastCount());
+        shadowOf(android.os.Looper.getMainLooper()).idleFor(Duration.ofMillis(StreamMessages.SHORT_MS + 1));
+        assertFalse(messages.showing());
+        messages.alert("Connection lost.", Toast.LENGTH_SHORT);
+        assertEquals("The routine alert stays quiet in the cooldown", 1, ShadowToast.shownToastCount());
+        messages.alertForce("Connection lost.", Toast.LENGTH_LONG);
+        assertEquals("A forced alert bypasses the cooldown", 2, ShadowToast.shownToastCount());
+        assertEquals("Connection lost.", ShadowToast.getTextOfLatestToast());
+    }
+
+    /** Two streams up at once (dual screen): each activity resolves to its own stream's messages. */
+    @Test
+    public void activeForKeysByActivityNotJustTheApp() {
+        Activity firstActivity = Robolectric.buildActivity(Activity.class).create().get();
+        Activity secondActivity = Robolectric.buildActivity(Activity.class).create().get();
+        StreamMessages first = new StreamMessages(firstActivity);
+        StreamMessages second = new StreamMessages(secondActivity);
+        try {
+            assertSame(first, StreamMessages.activeFor(firstActivity));
+            assertSame(second, StreamMessages.activeFor(secondActivity));
+            first.dropWaiting();
+            assertNotSame("A dropped stream no longer resolves by its activity",
+                    first, StreamMessages.activeFor(firstActivity));
+            assertSame(second, StreamMessages.activeFor(secondActivity));
+        } finally {
+            first.dropWaiting();
+            second.dropWaiting();
+        }
+    }
+
     @Test
     public void factsAppearOnceInTheStatusLine() {
         StreamMessages messages = new StreamMessages(context);
@@ -191,5 +252,22 @@ public class StreamMessagesTest {
         assertFalse("Clearing what is not shown is no change", messages.status("refresh", ""));
         assertTrue(messages.status("hdr", ""));
         assertEquals(Arrays.asList("External display: frames are shown as soon as they arrive."), messages.notes());
+    }
+
+    @Test
+    public void suppressedNoticesStayInStatusLineWithoutToastingOrClaimingHostNotices() {
+        ShadowToast.reset();
+        StreamMessages messages = new StreamMessages(context, () -> true);
+        messages.notice("pc-suppressed", HostNotices.Notice.HDR_UNAVAILABLE, "No HDR.");
+        messages.countedNotice("Profile applied.");
+        assertEquals("non-fatal notices never toast while suppressed", 0, ShadowToast.shownToastCount());
+        assertEquals(Arrays.asList("No HDR.", "Profile applied."), messages.notes());
+        assertTrue("HostNotices is not burned while suppressed",
+                HostNotices.claim(context, "pc-suppressed", HostNotices.Notice.HDR_UNAVAILABLE));
+
+        // Fatal/blocking alerts still show even while automatic notices are suppressed.
+        messages.alertForce("Connection lost.", Toast.LENGTH_LONG);
+        assertEquals(1, ShadowToast.shownToastCount());
+        assertEquals("Connection lost.", ShadowToast.getTextOfLatestToast());
     }
 }

@@ -36,11 +36,16 @@ pub fn wants_vsync(
 }
 
 /// `holding`: whether a device that holds the forced Vertical sync is still there.
-fn gone_from(session: &str, present: &BTreeSet<String>, holding: bool) -> bool {
+fn gone_from(
+    session: &str,
+    present: &BTreeSet<String>,
+    launching: &BTreeSet<String>,
+    holding: bool,
+) -> bool {
     if session == VSYNC_SESSION {
         !holding
     } else {
-        !present.contains(session)
+        !present.contains(session) && !launching.contains(session)
     }
 }
 
@@ -250,10 +255,10 @@ impl Inner {
         present: impl FnOnce() -> Option<BTreeSet<String>>,
     ) {
         let mut written = locked(&self.written);
-        if written.is_empty() {
+        let mut holders = locked(&self.vsync_holders);
+        if written.is_empty() && holders.is_empty() {
             return;
         }
-        let mut holders = locked(&self.vsync_holders);
         // Pending first: a launch that connects in between is then in `present`.
         let launching = launching();
         let Some(present) = present() else {
@@ -262,7 +267,7 @@ impl Inner {
         holders.retain(|device| present.contains(device) || launching.contains(device));
         let ended: Vec<String> = written
             .iter()
-            .filter(|device| gone_from(device, &present, !holders.is_empty()))
+            .filter(|device| gone_from(device, &present, &launching, !holders.is_empty()))
             .cloned()
             .collect();
         for device in ended {
@@ -291,7 +296,7 @@ impl Inner {
             holders.retain(|device| present.contains(device) || launching.contains(device));
             let gone: Vec<String> = written
                 .iter()
-                .filter(|device| gone_from(device, &present, !holders.is_empty()))
+                .filter(|device| gone_from(device, &present, &launching, !holders.is_empty()))
                 .cloned()
                 .collect();
             for device in gone {
@@ -319,6 +324,7 @@ impl Inner {
     /// Every device's settings go back, whatever its session is doing (unpair all, shutdown).
     pub fn release_all(&self) {
         locked(&self.vsync_holders).clear();
+        locked(&self.profile_queue).clear_all();
         let devices: Vec<String> = std::mem::take(&mut *locked(&self.written))
             .into_iter()
             .collect();

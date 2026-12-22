@@ -639,3 +639,51 @@ fn same_frame_lift_and_new_down_never_reuses_lifted_slot_or_drops_fifth_contact(
     assert!(pad.interrupt(ENDPOINT).is_some());
     assert!(!pad.interrupt_queued(ENDPOINT));
 }
+
+#[test]
+fn precision_touchpad_scan_time_advances_monotonically_across_bursts_pauses_and_wraps() {
+    let (mut pad, epoch) = active(100, 50);
+    // In Precision Touchpad report, scan time (u16 LE) sits immediately after the 5 finger
+    // slots and before the trailing contact_count + buttons bytes: [len - 4 .. len - 2] or [len - 3 .. len - 1].
+    let scan_time = |report: &[u8]| {
+        let len = report.len();
+        u16::from_le_bytes([report[len - 4], report[len - 3]])
+    };
+
+    // 5 reports within the same 100 us tick must increment strictly by 1 without stepping back.
+    let mut prev: Option<u16> = None;
+    for seq in 0..5u64 {
+        let now = epoch + Duration::from_micros(10_000 + seq * 10);
+        pad.apply(&[contact(1, 0, 0.5, 0.5)], 0, now);
+        let report = pad.interrupt(ENDPOINT).expect("contact report");
+        let scan = scan_time(&report);
+        if let Some(last) = prev {
+            assert_eq!(scan, last.wrapping_add(1), "burst report {seq}");
+        } else {
+            assert_eq!(scan, 100);
+        }
+        prev = Some(scan);
+    }
+
+    // Long pause > 3.28 s (> i16::MAX ticks) must advance cleanly instead of pinning at last + 1.
+    pad.apply(
+        &[contact(1, 0, 0.6, 0.5)],
+        0,
+        epoch + Duration::from_millis(3_500),
+    );
+    let after_pause = scan_time(&pad.interrupt(ENDPOINT).expect("post-pause report"));
+    assert_eq!(after_pause, 35_000);
+
+    // Burst right across u16::MAX (65_535 -> 0 -> 1) wraps cleanly without repeating.
+    let near_wrap = epoch + Duration::from_micros(6_553_500);
+    let mut scans = Vec::new();
+    for seq in 0..4u64 {
+        pad.apply(
+            &[contact(1, 0, 0.7, 0.5)],
+            0,
+            near_wrap + Duration::from_micros(seq * 10),
+        );
+        scans.push(scan_time(&pad.interrupt(ENDPOINT).expect("wrap report")));
+    }
+    assert_eq!(scans, vec![65_535, 0, 1, 2]);
+}

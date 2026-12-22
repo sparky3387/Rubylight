@@ -55,7 +55,6 @@
     <string name="connection_test_failed">未測量速度：測試失敗</string>
     <string name="pair_connection_fix">請使用同一個網路並啟動電腦的串流應用程式。\n檢查其防火牆，然後重試。</string>
     <string name="pair_try_again">再試一次</string>
-    <string name="discovery_add">手動新增電腦</string>
     <string name="discovery_help">配對說明</string>
     <string name="wol_help_title">設定 Wake-on-LAN</string>
     <string name="wol_help_text">從這部裝置喚醒睡眠中的電腦。電腦需要開啟 Wake-on-LAN 並使用有線網路連線，且這部裝置必須曾在電腦喚醒時連線過一次。</string>

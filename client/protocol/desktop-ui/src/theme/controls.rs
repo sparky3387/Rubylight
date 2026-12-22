@@ -9,10 +9,7 @@ const BIRD: &str = "M 51.75,41.24 C 53.31,40.96 54.50,41.92 54.89,43.31 C 55.16,
 /// The bird outline flattened to a polygon in icon units.
 pub(super) fn bird_polygon() -> Vec<(f32, f32)> {
     let mut points = Vec::new();
-    let mut tokens = BIRD
-        .split([' ', ','])
-        .filter(|t| !t.is_empty())
-        .peekable();
+    let mut tokens = BIRD.split([' ', ',']).filter(|t| !t.is_empty()).peekable();
     let mut current = (0.0f32, 0.0f32);
     let mut command = 'M';
     let number = |tokens: &mut std::iter::Peekable<_>| -> f32 {
@@ -40,8 +37,14 @@ pub(super) fn bird_polygon() -> Vec<(f32, f32)> {
                 for step in 1..=12 {
                     let t = step as f32 / 12.0;
                     let u = 1.0 - t;
-                    let x = u * u * u * current.0 + 3.0 * u * u * t * c1.0 + 3.0 * u * t * t * c2.0 + t * t * t * end.0;
-                    let y = u * u * u * current.1 + 3.0 * u * u * t * c1.1 + 3.0 * u * t * t * c2.1 + t * t * t * end.1;
+                    let x = u * u * u * current.0
+                        + 3.0 * u * u * t * c1.0
+                        + 3.0 * u * t * t * c2.0
+                        + t * t * t * end.0;
+                    let y = u * u * u * current.1
+                        + 3.0 * u * u * t * c1.1
+                        + 3.0 * u * t * t * c2.1
+                        + t * t * t * end.1;
                     points.push((x, y));
                 }
                 current = end;
@@ -102,21 +105,34 @@ pub fn step_value<N: egui::emath::Numeric>(
             crate::ui::numpad::open(ui.ctx(), id, value.to_f64(), low, high, step, allow_decimal);
         }
         let typed = ui.data(|d| d.get_temp::<bool>(typing).unwrap_or(false))
-            || ui.input(|i| i.events.iter().any(|e| match e {
-                egui::Event::Text(_) | egui::Event::Paste(_) => true,
-                egui::Event::Key { key, pressed: true, .. } => matches!(key, egui::Key::Backspace | egui::Key::Delete),
-                _ => false,
-            }));
-        if typed { ui.data_mut(|d| d.insert_temp(typing, true)); }
+            || ui.input(|i| {
+                i.events.iter().any(|e| match e {
+                    egui::Event::Text(_) | egui::Event::Paste(_) => true,
+                    egui::Event::Key {
+                        key, pressed: true, ..
+                    } => matches!(key, egui::Key::Backspace | egui::Key::Delete),
+                    _ => false,
+                })
+            });
+        if typed {
+            ui.data_mut(|d| d.insert_temp(typing, true));
+        }
         let (steps, coarse_steps) = ui.input_mut(|i| {
             // Focus has already moved on these (egui reads them before the frame); the field must not step too.
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp);
             i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown);
-            let coarse = i.count_and_consume_key(egui::Modifiers::NONE, crate::ui::numpad::KEY_TRIGGER_RIGHT) as i64
+            let coarse = i
+                .count_and_consume_key(egui::Modifiers::NONE, crate::ui::numpad::KEY_TRIGGER_RIGHT)
+                as i64
                 + i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::PageUp) as i64
-                - i.count_and_consume_key(egui::Modifiers::NONE, crate::ui::numpad::KEY_TRIGGER_LEFT) as i64
+                - i.count_and_consume_key(
+                    egui::Modifiers::NONE,
+                    crate::ui::numpad::KEY_TRIGGER_LEFT,
+                ) as i64
                 - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::PageDown) as i64;
-            if typed { return (0, coarse); }
+            if typed {
+                return (0, coarse);
+            }
             let fine = i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as i64
                 - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as i64;
             (fine, coarse)
@@ -134,10 +150,15 @@ pub fn step_value<N: egui::emath::Numeric>(
     let mut response = ui.add(style(egui::DragValue::new(value).range(range)));
     // The value changed before the DragValue saw it, so the response would not say so; callers that
     // write the value back on `changed()` (the stream menu's fps) must hear about the step.
-    if stepped { response.mark_changed(); }
+    if stepped {
+        response.mark_changed();
+    }
     if ui.is_enabled() && response.has_focus() {
         // Its text field has just locked every arrow key to the caret; give Up and Down back to focus.
-        let filter = egui::EventFilter { horizontal_arrows: true, ..Default::default() };
+        let filter = egui::EventFilter {
+            horizontal_arrows: true,
+            ..Default::default()
+        };
         ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
     }
     response
@@ -209,7 +230,10 @@ pub(super) fn value_rect(thumb: egui::Pos2, label: egui::Vec2, screen: egui::Rec
 
 /// The value over the thumb, in Android's slider label: the inverse surface, on top of everything.
 fn paint_value(ui: &egui::Ui, thumb: egui::Pos2, shown: String) {
-    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, ui.scope_id().with("slider-value")));
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        ui.scope_id().with("slider-value"),
+    ));
     let galley = painter.layout_no_wrap(shown, FontId::proportional(text::LABEL), *SURFACE);
     let rect = value_rect(thumb, galley.size(), ui.ctx().content_rect());
     painter.rect_filled(rect, egui::CornerRadius::same(radius::SMALL), *ON_SURFACE);
@@ -223,7 +247,11 @@ pub(super) fn rail_position(value: f64, low: f64, high: f64, ratios: bool) -> f3
     } else {
         (value - low) / (high - low)
     };
-    if along.is_finite() { along.clamp(0.0, 1.0) as f32 } else { 0.0 }
+    if along.is_finite() {
+        along.clamp(0.0, 1.0) as f32
+    } else {
+        0.0
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // the slider's value, range, step and look, passed as egui takes them
@@ -239,28 +267,42 @@ fn slider_along<N: egui::emath::Numeric>(
 ) -> egui::Response {
     ui.horizontal(|ui| {
         let (low, high) = (range.start().to_f64(), range.end().to_f64());
-        // A rail of 150, or what a narrow row leaves beside the field (the Control Center's slider
-        // card), so the field never runs past the row's end.
-        let rail_width = (ui.available_width() - FIELD_ROOM).clamp(48.0, 150.0);
+        // Fill the available width up to 240 pt (e.g. Control Center Bitrate card), while
+        // shrinking cleanly in narrow rows so the typed field never overflows the row's right edge.
+        let rail_width = (ui.available_width() - FIELD_ROOM).clamp(48.0, 240.0);
         // egui's slider keeps the input; the rail and thumb are ours, a moon fill and a paper
         // thumb, which egui's one colour for rail and thumb cannot draw.
-        let slid = ui.scope(|ui| {
-            ui.spacing_mut().slider_width = rail_width;
-            let v = ui.visuals_mut();
-            v.selection.bg_fill = Color32::TRANSPARENT;
-            for look in [&mut v.widgets.noninteractive, &mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-                look.bg_fill = Color32::TRANSPARENT;
-                look.fg_stroke = Stroke::NONE;
-                look.bg_stroke = Stroke::NONE;
-            }
-            ui.add(rail(egui::Slider::new(value, range.clone()).show_value(false)))
-        }).inner;
+        let slid = ui
+            .scope(|ui| {
+                ui.spacing_mut().slider_width = rail_width;
+                let v = ui.visuals_mut();
+                v.selection.bg_fill = Color32::TRANSPARENT;
+                for look in [
+                    &mut v.widgets.noninteractive,
+                    &mut v.widgets.inactive,
+                    &mut v.widgets.hovered,
+                    &mut v.widgets.active,
+                    &mut v.widgets.open,
+                ] {
+                    look.bg_fill = Color32::TRANSPARENT;
+                    look.fg_stroke = Stroke::NONE;
+                    look.bg_stroke = Stroke::NONE;
+                }
+                ui.add(rail(
+                    egui::Slider::new(value, range.clone()).show_value(false),
+                ))
+            })
+            .inner;
         let mut slid = slid;
         if ui.is_enabled() && slid.has_focus() && !crate::ui::numpad::is_open(ui.ctx()) {
             let coarse_steps = ui.input_mut(|i| {
-                i.count_and_consume_key(egui::Modifiers::NONE, crate::ui::numpad::KEY_TRIGGER_RIGHT) as i64
+                i.count_and_consume_key(egui::Modifiers::NONE, crate::ui::numpad::KEY_TRIGGER_RIGHT)
+                    as i64
                     + i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::PageUp) as i64
-                    - i.count_and_consume_key(egui::Modifiers::NONE, crate::ui::numpad::KEY_TRIGGER_LEFT) as i64
+                    - i.count_and_consume_key(
+                        egui::Modifiers::NONE,
+                        crate::ui::numpad::KEY_TRIGGER_LEFT,
+                    ) as i64
                     - i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::PageDown) as i64
             });
             if coarse_steps != 0 {
@@ -277,7 +319,15 @@ fn slider_along<N: egui::emath::Numeric>(
                     || (pad_active && i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
             });
             if open_keypad {
-                crate::ui::numpad::open(ui.ctx(), slid.id, value.to_f64(), low, high, step, !N::INTEGRAL);
+                crate::ui::numpad::open(
+                    ui.ctx(),
+                    slid.id,
+                    value.to_f64(),
+                    low,
+                    high,
+                    step,
+                    !N::INTEGRAL,
+                );
             }
         }
         if let Some(committed) = crate::ui::numpad::take_committed(ui.ctx(), slid.id) {
@@ -295,11 +345,15 @@ fn slider_along<N: egui::emath::Numeric>(
         if (slid.changed() || typed.changed()) && slid.has_focus() && !slid.dragged() {
             ui.data_mut(|d| d.insert_temp(stepped_at, now));
         }
-        let since_step = ui.data(|d| d.get_temp::<f64>(stepped_at)).map(|at| now - at);
+        let since_step = ui
+            .data(|d| d.get_temp::<f64>(stepped_at))
+            .map(|at| now - at);
         if value_floats(slid.dragged(), slid.has_focus(), since_step) {
             paint_value(ui, thumb, shown(value.to_f64()));
             if !slid.dragged() {
-                ui.ctx().request_repaint_after_secs((VALUE_AFTER_KEY - since_step.unwrap_or(0.0)) as f32);
+                ui.ctx().request_repaint_after_secs(
+                    (VALUE_AFTER_KEY - since_step.unwrap_or(0.0)) as f32,
+                );
             }
         }
         slid | typed
@@ -315,19 +369,50 @@ fn paint_rail(ui: &egui::Ui, slid: &egui::Response, along: f32) -> egui::Pos2 {
     let reach = (rect.height() / 2.5).round();
     let thumb_x = egui::lerp(rect.left() + reach..=rect.right() - reach, along);
     let middle = rect.center().y;
-    let bar = egui::Rect::from_min_max(egui::pos2(rect.left(), middle - t::SIZE_SLIDER_TRACK / 2.0), egui::pos2(rect.right(), middle + t::SIZE_SLIDER_TRACK / 2.0));
+    let bar = egui::Rect::from_min_max(
+        egui::pos2(rect.left(), middle - t::SIZE_SLIDER_TRACK / 2.0),
+        egui::pos2(rect.right(), middle + t::SIZE_SLIDER_TRACK / 2.0),
+    );
     let round = egui::CornerRadius::same((t::SIZE_SLIDER_TRACK / 2.0) as u8);
     let high = high_contrast();
     let painter = ui.painter();
-    painter.rect_filled(bar, round, if high { *SURFACE_HIGHEST } else { shade::TINT_TRACK_FILL.get() });
+    painter.rect_filled(
+        bar,
+        round,
+        if high {
+            *SURFACE_HIGHEST
+        } else {
+            shade::TINT_TRACK_FILL.get()
+        },
+    );
     if high {
-        painter.rect_stroke(bar, round, Stroke::new(1.0, t::HC_COLOR_RIM), egui::StrokeKind::Outside);
+        painter.rect_stroke(
+            bar,
+            round,
+            Stroke::new(1.0, t::HC_COLOR_RIM),
+            egui::StrokeKind::Outside,
+        );
     }
     let filled = egui::Rect::from_min_max(bar.min, egui::pos2(thumb_x, bar.bottom()));
     painter.rect_filled(filled, round, *MOON);
     let center = egui::pos2(thumb_x, middle);
-    painter.circle_filled(center + egui::vec2(0.0, 1.0), t::SIZE_SLIDER_THUMB / 2.0, Color32::from_black_alpha(70));
-    painter.circle_filled(center, t::SIZE_SLIDER_THUMB / 2.0, knob());
+    let thumb_r = t::SIZE_SLIDER_THUMB / 2.0;
+    if !high {
+        painter.circle_filled(
+            center + egui::vec2(0.0, 1.0),
+            thumb_r,
+            Color32::from_black_alpha(70),
+        );
+    }
+    painter.circle_filled(center, thumb_r, knob());
+    let thumb_rim = if high {
+        Color32::BLACK
+    } else if look() == Look::Day {
+        Color32::from_rgba_unmultiplied(17, 19, 24, 54)
+    } else {
+        Color32::from_rgba_unmultiplied(0, 0, 0, 48)
+    };
+    painter.circle_stroke(center, thumb_r - 0.5, Stroke::new(1.0, thumb_rim));
     if slid.has_focus() {
         let spot = egui::Rect::from_center_size(center, egui::Vec2::splat(t::SIZE_SLIDER_THUMB));
         crate::ui::focus_ring_around(ui, spot, (t::SIZE_SLIDER_THUMB / 2.0) as u8);
@@ -377,6 +462,35 @@ pub fn logo_rgba(size: usize) -> Vec<u8> {
     out
 }
 
+/// The launcher header caches this texture at four times its display size.
+/// The tray and the OS window icon continue to use the round logo above.
 pub fn logo_image(size: usize) -> egui::ColorImage {
-    egui::ColorImage::from_rgba_unmultiplied([size, size], &logo_rgba(size))
+    let mut image = egui::ColorImage::filled([size, size], Color32::TRANSPARENT);
+    let scale = 64.0 / size as f32;
+    for y in 0..size {
+        for x in 0..size {
+            let px = (x as f32 + 0.5) * scale;
+            let py = (y as f32 + 0.5) * scale;
+            if let Some((colour, _)) = t::NIGHTJAR
+                .iter()
+                .rev()
+                .find(|(_, face)| inside(face, px, py))
+            {
+                image[(x, y)] = *colour;
+            }
+        }
+    }
+    image
+}
+
+#[test]
+fn folded_mark_keeps_the_wing_beak_and_tail_on_a_clear_canvas() {
+    let mark = logo_image(128);
+    for (x, y) in [(7, 9), (57, 23), (12, 55), (34, 30)] {
+        assert_eq!(mark[(2 * x, 2 * y)].a(), 255);
+    }
+    for (x, y) in [(1, 1), (12, 36), (61, 43), (63, 63)] {
+        assert_eq!(mark[(2 * x, 2 * y)], Color32::TRANSPARENT);
+    }
+    assert_ne!(mark[(68, 60)], mark[(92, 54)]);
 }

@@ -19,13 +19,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 
-/**
- * A hero's views for its game. On a portrait phone the upper viewport showcases unobstructed sharp full-bleed hero art
- * melting directly into the 3-across Recently Played row where the active card reveals its bold title and circular
- * Rubylight Ruby quick-play button; on a landscape handheld the hero art fills the viewport behind the left-anchored
- * title, Play/Favourite actions, and bottom horizontal cover strip. The active game hangs on the item as a tag, where
- * {@link HomeHeroStage} finds whose art to show.
- */
+/** Binds the active recent game and its actions to the phone carousel or landscape preview. */
 abstract class HomeHeroViews {
     final MaterialButton play;
     final ConsoleHomeAdapter.Listener listener;
@@ -43,9 +37,6 @@ abstract class HomeHeroViews {
         this.listener = listener;
         this.context = root.getContext();
         if (play != null) {
-            play.setOnClickListener(v -> {
-                if (game != null) listener.onHeroPlay(game);
-            });
             play.setOnLongClickListener(v -> {
                 if (game != null) listener.onGameMenu(game);
                 return game != null;
@@ -88,6 +79,17 @@ abstract class HomeHeroViews {
             return PlayedWhen.of(context, card.lastPlayed * 1000L, now);
         }
         return ShelfAdapter.CardHolder.whereOf(context, card);
+    }
+
+    /** The store is already on the card as a glyph. Name the PC alongside the last session. */
+    static CharSequence cardLineOf(Context context, HomeModel.GameCard card, long now) {
+        CharSequence availability = ShelfAdapter.CardHolder.availabilityOf(context, card);
+        if (availability != null) return availability;
+        if (card.badge == HomeModel.Badge.RUNNING || card.badge == HomeModel.Badge.SUSPENDED) return card.hostName;
+        CharSequence when = lineOf(context, card, now);
+        if (card.lastPlayed == null || card.lastPlayed <= 0) return when;
+        String pc = card.hostCount > 1 ? ShelfAdapter.CardHolder.whereOf(context, card) : card.hostName;
+        return when + " · " + pc;
     }
 
     /** Concise single-line metadata for wide hero: store · last played (or host), avoiding floating chip clutter. */
@@ -152,13 +154,20 @@ abstract class HomeHeroViews {
             if (!active.key.equals(prevKey)) {
                 updateActiveOverlay(prevKey, active.key);
             }
-            if (!animate && before != null && !before.key.equals(active.key)) {
+            if (!animate && (before == null || !before.key.equals(active.key))) {
                 listener.onHeroShown(active);
             }
             if (animate) {
                 View target = layout.findViewByPosition(position);
                 if (target == null) {
                     layout.scrollToPositionWithOffset(position, 0);
+                } else if (!cards.isComputingLayout() && !target.isFocused()) {
+                    // A tap on the glimpse of the next cover should bring its actions under the finger.
+                    int left = target.getLeft() - cards.getPaddingLeft();
+                    int right = target.getRight() - cards.getWidth() + cards.getPaddingRight();
+                    int distance = left < 0 ? left : Math.max(0, right);
+                    if (!Motion.canAnimate(context)) cards.scrollBy(distance, 0);
+                    else cards.smoothScrollBy(distance, 0);
                 }
             }
         }
@@ -224,7 +233,7 @@ abstract class HomeHeroViews {
     private static final class Wide extends HomeHeroViews {
         private final CoverCard cover;
         private final ImageView image;
-        private final TextView imageText;
+        private final ResumePlaceholder imageText;
         private final TextView stateChip;
         private final TextView storeChip;
         private final TextView title;
@@ -250,8 +259,7 @@ abstract class HomeHeroViews {
             quit = root.findViewById(R.id.hero_quit);
             panel = root.findViewById(R.id.hero_panel);
             rows = root.findViewById(R.id.shelf_cards);
-            float density = context.getResources().getDisplayMetrics().density;
-            cover.setShadow(32 * density, 12 * density);
+            cover.setFocusScale(1.015f);
             cover.setOnClickListener(v -> {
                 if (game != null) listener.onGame(game);
             });
@@ -293,18 +301,20 @@ abstract class HomeHeroViews {
             if (loaders != null) {
                 loaders.bind(CoverLoaders.coverHost(host, card.source), CoverLoaders.appOf(card.title, card.appId, card.source), image, imageText);
             }
-            cover.setContentDescription(ShelfAdapter.CardHolder.describe(context, card, ShelfAdapter.CardHolder.whereOf(context, card),
-                    ShelfAdapter.CardHolder.stateOf(context, card)));
+            ResumeImageView wide = cover.findViewById(R.id.continue_wide_art);
+            wide.bindWide(loaders, host, card, imageText, title);
             name(card, false);
             boolean away = OfflineLook.allAway(card.hostUuids, hosts);
-            CharSequence state = away ? context.getString(R.string.console_badge_asleep) : ShelfAdapter.CardHolder.stateOf(context, card);
+            CharSequence state = away ? context.getString(R.string.console_host_offline) : ShelfAdapter.CardHolder.stateOf(context, card);
+            cover.setContentDescription(ShelfAdapter.CardHolder.describe(context, card, ShelfAdapter.CardHolder.whereOf(context, card), state));
             if (state == null) state = ShelfAdapter.CardHolder.availabilityOf(context, card);
             stateChip.setText(state);
             stateChip.setVisibility(state == null ? View.GONE : View.VISIBLE);
-            stateChip.setCompoundDrawablesRelativeWithIntrinsicBounds(!away && card.badge == HomeModel.Badge.RUNNING ? R.drawable.ic_live_dot : 0, 0, 0, 0);
+            cover.findViewById(R.id.continue_bookmark).setVisibility(!away && card.badge == HomeModel.Badge.RUNNING
+                    ? View.VISIBLE : View.GONE);
             // Store name lives cleanly inside hero_line ("Steam · Today") so no boxed pill floats above the title.
             storeChip.setVisibility(View.GONE);
-            play.setText(HomeHero.playLabel(card));
+            HomeHero.bindAction(play, listener, card, host, away);
             if (play.isFocused()) listener.onHeroFocus("");
             favourite.setVisibility(card.notAdded() ? View.GONE : View.VISIBLE);
             favourite.setIconResource(card.favourite ? R.drawable.ic_star_filled : R.drawable.ic_glass_star);
@@ -321,11 +331,13 @@ abstract class HomeHeroViews {
         }
 
         private void enter() {
-            if (Motion.reduced(context)) return;
+            boolean animate = Motion.canAnimate(context);
             for (View part : new View[] {cover, title, stateChip}) {
                 part.animate().cancel();
-                part.setAlpha(0f);
-                part.animate().alpha(1f).setDuration(140).start();
+                part.setAlpha(animate ? 0.84f : 1f);
+                if (!animate) continue;
+                part.animate().alpha(1f).setDuration(180)
+                        .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
             }
         }
     }

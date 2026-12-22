@@ -58,7 +58,7 @@ static IPV6: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?:[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){0,6}::[0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){0,6}|(?:[0-9a-fA-F]{1,4}:){4,7}[0-9a-fA-F]{1,4})(?:%[A-Za-z0-9_]+)?").unwrap()
 });
 static SECRET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)\b(pin|otp|password|passphrase|passcode|secret|client_secret|token|access_token|refresh_token|api_token)(\s*[=:]\s*"?)[^\s",;}]+"#).unwrap()
+    Regex::new(r#"(?i)\b(pin|otp|password|passphrase|passcode|secret|client_?secret|token|access_?token|refresh_?token|api_?token|(?:[a-z0-9_]+_)?api_?key|rikey)("\s*:\s*|\s*[=:]\s*)("(?:\\.|[^"\\\r\n])+"|'(?:\\.|[^'\\\r\n])+'|"[^"\r\n]+$|[^\s",;}]+)"#).unwrap()
 });
 static BEARER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9+/=._~-]{8,}").unwrap());
@@ -458,7 +458,20 @@ impl Redactor {
         let mut text = Cow::Borrowed(line);
         text = apply_cow(text, |s| EMAIL.replace_all(s, "[email]"));
         text = apply_cow(text, |s| BEARER.replace_all(s, "$1 [redacted]"));
-        text = apply_cow(text, |s| SECRET.replace_all(s, "$1$2[redacted]"));
+        text = apply_cow(text, |s| {
+            SECRET.replace_all(s, |c: &regex::Captures| {
+                let val = &c[3];
+                if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+                    format!("{}{}\"[redacted]\"", &c[1], &c[2])
+                } else if val.len() >= 2 && val.starts_with('\'') && val.ends_with('\'') {
+                    format!("{}{}'[redacted]'", &c[1], &c[2])
+                } else if val.starts_with('"') {
+                    format!("{}{}\"[redacted]", &c[1], &c[2])
+                } else {
+                    format!("{}{}[redacted]", &c[1], &c[2])
+                }
+            })
+        });
         if let Some(compiled) = self.compiled_names() {
             text = compiled.redact(text);
         }
@@ -479,7 +492,7 @@ impl Redactor {
         text = apply_cow(text, |s| {
             replace_checked(s, &IPV4, |found, before, after| {
                 // Part of a longer dotted number, such as a version: not an address.
-                if word(before) || before == Some('.') || word(after) {
+                if word(before) || before == Some('.') || word(after) || after == Some('.') {
                     return None;
                 }
                 address_mark(IpAddr::V4(found.parse().ok()?))
@@ -766,5 +779,33 @@ mod tests {
             replace_fallback_name("user=ALİ user=ALI", &ali),
             "user=ALİ user=[user]"
         );
+    }
+
+    #[test]
+    fn json_secrets_multiword_passphrases_api_keys_and_five_part_oids_redact_safely() {
+        let r = redactor();
+        let input = r#"{"token": "my multi word token", "steamgriddb_api_key":"sgdb-999", "rikey": "deadbeef0123", "clientSecret":"s e c", "accessToken": "tok-1"} passphrase='hello world' password="unclosed secret"#;
+        let out = r.line(input);
+        for leaked in [
+            "my multi word token",
+            "sgdb-999",
+            "deadbeef0123",
+            "s e c",
+            "tok-1",
+            "hello world",
+            "unclosed secret",
+        ] {
+            assert!(!out.contains(leaked), "{leaked} leaked in {out}");
+        }
+        assert!(out.contains(r#""token": "[redacted]""#), "{out}");
+        assert!(
+            out.contains(r#""steamgriddb_api_key":"[redacted]""#),
+            "{out}"
+        );
+        assert!(out.contains(r#"passphrase='[redacted]'"#), "{out}");
+        assert!(out.contains(r#"password="[redacted]"#), "{out}");
+        // Five-segment OIDs and versions must stay untouched.
+        assert_eq!(r.line("oid=1.2.840.113549.1"), "oid=1.2.840.113549.1");
+        assert_eq!(r.line("version 1.2.3.4.5 ok"), "version 1.2.3.4.5 ok");
     }
 }

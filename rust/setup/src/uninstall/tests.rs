@@ -15,11 +15,12 @@ fn only_rubylights_own_service_is_stopped_or_deleted() {
         (true, true)
     );
     let beside = Path::new(r"C:\Program Files\Rubylight 2\butterpollo-service.exe");
-    assert_eq!(service_steps(Some(beside), install), (true, false));
-    // Rubylight's program in another folder is stopped, as before, and
-    // stays registered.
+    assert_eq!(service_steps(Some(beside), install), (true, true));
+    // Rubylight's program in another folder than the Apps entry's is
+    // stopped and deleted all the same: leaving it registered would keep
+    // a zombie service pointing at the removed folder.
     let elsewhere = Path::new(r"D:\Other\butterpollo-service.exe");
-    assert_eq!(service_steps(Some(elsewhere), install), (true, false));
+    assert_eq!(service_steps(Some(elsewhere), install), (true, true));
     // Another host's ApolloService is neither, wherever it is.
     let theirs = Path::new(r"C:\Program Files\Vibepollo\tools\sunshinesvc.exe");
     assert_eq!(service_steps(Some(theirs), install), (false, false));
@@ -39,6 +40,13 @@ fn side_by_side_removing_drivers_keeps_what_another_host_may_use() {
     assert!(code.contains(
         "} else if options.remove_drivers {\n        progress.set(\"Removing the virtual drivers…\");"
     ));
+    // Rubylight's own drivers go only when removal was asked for (and the
+    // install folder passed trust verification), as the dialog and the docs
+    // promise ("drivers stay" by default).
+    assert!(code.contains(
+        "if options.remove_drivers && drivers_trusted {\n        for (script_rel, progress_label, name, device_id) in ["
+    ));
+    assert!(code.contains("the virtual display and gamepad drivers stay installed; run uninstall with --remove-drivers"));
     // The record goes with the rest of the registration, or a later
     // normal installation would look side by side.
     assert!(code.contains("detect::forget_service();"));
@@ -113,5 +121,31 @@ fn failed_driver_removals_become_notes() {
             Ok((0, "done\n".into()))
         ),
         None
+    );
+    // Removed but Windows must restart: no failure note, and the restart
+    // is reported so setup exits 3010 instead of 0.
+    assert_eq!(
+        removal_outcome(
+            "Rubylight display",
+            "It may still be installed",
+            Ok((3010, "RESTART_REQUIRED\n".into())),
+        ),
+        (None, true)
+    );
+    assert_eq!(
+        removal_outcome(
+            "Rubylight display",
+            "It may still be installed",
+            Ok((0, "RESTART_REQUIRED\n".into())),
+        ),
+        (None, true)
+    );
+    assert_eq!(
+        removal_outcome(
+            "Rubylight display",
+            "It may still be installed",
+            Ok((0, "done\n".into())),
+        ),
+        (None, false)
     );
 }

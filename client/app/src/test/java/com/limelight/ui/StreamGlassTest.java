@@ -482,4 +482,38 @@ public class StreamGlassTest {
             assertTrue("dock invalidated when content scrolled/invalidated", org.robolectric.Shadows.shadowOf(dock).wasInvalidated());
         }
     }
+
+    /** AAU-18: MenuBlurWindow avoids per-VSync ValueAnimator frames and closes cleanly if its owner destroys or dialog dismisses. */
+    @Test
+    @Config(sdk = 34)
+    public void blurWindowUsesDiscreteRiseAndClosesWhenOwnerDestroys() {
+        MenuBlurWindow.enabledForTest = true;
+        GlassSpec.menuWindowBlurForTest = 40f;
+        try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
+            Activity owner = controller.get();
+            owner.setTheme(R.style.StreamTheme);
+            GlassTier.force(owner, GlassTier.LIVE);
+            final MenuBlurWindow[] opened = new MenuBlurWindow[1];
+            try {
+                AlertDialog dialog = new NavigationDialogBuilder(owner).setTitle("Menu").create();
+                StreamGlass.show(dialog, blur -> opened[0] = blur);
+            } finally {
+                GlassTier.force(owner, null);
+            }
+            assertNotNull(opened[0]);
+            assertTrue(opened[0].isShowing());
+
+            // Steps rise on cover via Handler posts, reaching full radius cleanly without ValueAnimator.
+            opened[0].cover(10, 10, 200, 200);
+            assertEquals("stays at initial 1px blur immediately on cover", 1, opened[0].shownRadius());
+            org.robolectric.shadows.ShadowLooper.idleMainLooper(300, java.util.concurrent.TimeUnit.MILLISECONDS);
+            assertTrue("rose to target radius", opened[0].shownRadius() > 1);
+
+            // Destroying the owner closes the blur window automatically without leaking listeners.
+            controller.destroy();
+            assertFalse("owner destruction closes MenuBlurWindow", opened[0].isShowing());
+        } finally {
+            MenuBlurWindow.enabledForTest = null;
+        }
+    }
 }

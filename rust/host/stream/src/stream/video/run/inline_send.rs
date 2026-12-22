@@ -20,6 +20,13 @@ pub(super) struct SendContext<'a> {
     pub(super) stream_period: Duration,
 }
 
+/// Route selection, bitrate pace, and refresh timestamp for inline sends.
+pub(super) struct RoutePace {
+    route: butterpollo_win_io::net::Link,
+    pace: crate::video_send::recovery::Pace,
+    link_time: Duration,
+}
+
 /// Inline video send path and its lazy handoff into `crate::video_send::Sender`.
 pub(in super::super) struct InlineSender {
     pub(super) packetizer: VideoPacketizer,
@@ -50,12 +57,70 @@ pub(in super::super) struct InlineSender {
     pub(super) slice_route: slices::Route,
     pub(super) streaming: Option<slices::Streaming>,
     pub(super) slice_spare: Vec<Vec<u8>>,
+    pub(super) streaming_presentation: Option<Instant>,
+    pub(super) streaming_overflow: Vec<Vec<u8>>,
+    /// A partial sliced/joined frame was discarded by the router before reaching DVR.
+    pub(super) pending_dvr_discontinuity: bool,
     pub(super) send_drop: Option<butterpollo_media_policy::stream_policy::SendDrop>,
     pub(super) batch_kb: usize,
     pub(super) pacing_config: crate::video_send::recovery::PacingConfig,
+    /// Wakes a paced wait early once a stop has been observed, as the
+    /// sender thread's slot signal does; `None` when the event could not
+    /// be created (the wait then polls the stop flags between slices).
+    pub(super) stop_signal: Option<butterpollo_win_graphics::timing::Signal>,
+    /// Unreached tail packets in the aborted block of the current streamed frame.
+    pub(super) abandoned_in_block: usize,
 }
 
+/// How long one paced wait runs before the stop flags are checked again:
+/// a session stop noticed only at the pacer's deadline would hold the
+/// send (and the teardown joining it) for the whole remaining wait.
+const PACING_SLICE: Duration = Duration::from_millis(2);
+
 impl InlineSender {
+    /// Wait for the pacer's `due`, in slices, so a stop is honoured
+    /// within [`PACING_SLICE`] instead of at the deadline: true when the
+    /// session is stopping (the signal is set for any later wait, as the
+    /// sender thread's slot does on stop). The final slice lands on
+    /// `due`, so the paced rate is unchanged. Takes the stop signal field
+    /// instead of `&self`, so callers holding disjoint field borrows (the
+    /// packetizer borrowed by a block builder, a streamed frame) can wait
+    /// without borrowing the whole sender.
+    pub(super) fn wait_paced(
+        ctx: &SendContext<'_>,
+        stop_signal: &Option<butterpollo_win_graphics::timing::Signal>,
+        due: Instant,
+    ) -> Result<bool> {
+        Self::wait_paced_with(ctx.s, ctx.h, ctx.timer, stop_signal, due)
+    }
+
+    pub(super) fn wait_paced_with(
+        s: &Session,
+        h: &Shared,
+        timer: &butterpollo_win_graphics::timing::Timer,
+        stop_signal: &Option<butterpollo_win_graphics::timing::Signal>,
+        due: Instant,
+    ) -> Result<bool> {
+        loop {
+            if s.stopping() || h.stop.load(Ordering::Acquire) {
+                if let Some(signal) = stop_signal {
+                    let _ = signal.set();
+                }
+                return Ok(true);
+            }
+            let now = Instant::now();
+            if due <= now {
+                return Ok(false);
+            }
+            let wake = due.min(now + PACING_SLICE);
+            match stop_signal {
+                Some(signal) => {
+                    timer.until_paced_or_signal(wake, signal)?;
+                }
+                None => timer.until_paced(wake),
+            }
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         s: &Session,
@@ -106,6 +171,13 @@ impl InlineSender {
             slice_blocks = delivery.blocks(),
             "video slice delivery"
         );
+        let stop_signal = match butterpollo_win_graphics::timing::Signal::new() {
+            Ok(signal) => Some(signal),
+            Err(error) => {
+                tracing::warn!(%error, "the inline pacer's stop signal is unavailable; pacing polls the stop flags instead");
+                None
+            }
+        };
         Self {
             packetizer,
             next_wire_frame,
@@ -135,10 +207,89 @@ impl InlineSender {
             slice_route: slices::Route::default(),
             streaming: None,
             slice_spare: Vec::new(),
+            streaming_presentation: None,
+            streaming_overflow: Vec::new(),
+            pending_dvr_discontinuity: false,
             send_drop: butterpollo_media_policy::stream_policy::SendDrop::from_env(),
             batch_kb: 64,
             pacing_config: crate::video_send::recovery::PacingConfig::from_config(c, false),
+            stop_signal,
+            abandoned_in_block: 0,
         }
+    }
+
+    /// Updates route/link state on roams, computes the current pacing budget,
+    /// emits link/pacing diagnostics, and returns `(bps, link_lookup_duration)`.
+    pub(super) fn select_route_and_pace(
+        &mut self,
+        ctx: &SendContext<'_>,
+        peer: SocketAddr,
+        wire_frame: u32,
+        idr: bool,
+        recovery_frame: bool,
+        precomputed: Option<RoutePace>,
+    ) -> (u64, Duration) {
+        // A client that roamed takes another route.
+        if crate::video_send::recovery::new_route(&mut self.routed, peer) {
+            self.link = None;
+        }
+        let first_link = self.link.is_none();
+        let RoutePace {
+            route,
+            pace,
+            link_time,
+        } = match precomputed {
+            Some(cached) => cached,
+            None => {
+                let link_started = Instant::now();
+                let route = self.link_watch.get(peer);
+                let link_time = link_started.elapsed();
+                let pace = crate::video_send::recovery::pace_with(
+                    ctx.s,
+                    self.pacing_config,
+                    &self.packetizer,
+                    ctx.stream_period,
+                    peer,
+                    route,
+                );
+                RoutePace {
+                    route,
+                    pace,
+                    link_time,
+                }
+            }
+        };
+        let crate::video_send::recovery::Pace { bps, needed, safe } = if recovery_frame {
+            crate::video_send::recovery::recovery_pace_with(
+                ctx.s,
+                self.pacing_config,
+                &self.packetizer,
+                ctx.stream_period,
+                peer,
+                route,
+            )
+        } else {
+            pace
+        };
+        self.link = Some(route);
+        if first_link {
+            crate::video_send::recovery::warn_if_client_link_below_stream(ctx.s, route);
+        }
+        let configured_kbps = self.pacing_config.manual_pacing_kbps;
+        let bps = ctx.s.keyframe_loss_bps(bps, safe, wire_frame, idr);
+        if Instant::now() >= self.pacing_report_due {
+            self.pacing_report_due = Instant::now() + Duration::from_secs(2);
+            crate::video_send::recovery::report_selected_pacing(
+                ctx.s,
+                route,
+                bps,
+                needed,
+                configured_kbps,
+                &mut self.reported_pacing,
+            );
+        }
+        self.inline_paced |= butterpollo_media_policy::network_pacing::paced(bps, needed);
+        (bps, link_time)
     }
 
     pub(super) fn send_frames(
@@ -155,8 +306,8 @@ impl InlineSender {
             ctx.s.launch.warnings.clear("encoder_recovery");
             source.device_recovered(&source.warnings);
         }
-        crate::stream::dvr::tap_video(ctx.s, &output);
         if let Some(sender) = ctx.pyrowave_sender {
+            crate::stream::dvr::tap_video(ctx.s, &output);
             return sender.submit(
                 output,
                 peer,
@@ -166,6 +317,7 @@ impl InlineSender {
             );
         }
         if let Some(sender) = ctx.webrtc_sender {
+            crate::stream::dvr::tap_video(ctx.s, &output);
             return sender.submit(
                 ctx.s,
                 output,
@@ -174,10 +326,10 @@ impl InlineSender {
                 &mut ctx.claims.borrow_mut(),
             );
         }
-        self.maybe_handoff(ctx, &output, peer)?;
-        let output = self.route_slices(ctx, output);
+        let mut cached_pace = self.maybe_handoff(ctx, &output, peer)?;
+        let output = self.route_slices(ctx.s, output);
         if let Some(sender) = self.video_sender.get() {
-            return sender.submit_tick(
+            return sender.submit_tick_marked(
                 output,
                 peer,
                 call_latency,
@@ -186,11 +338,30 @@ impl InlineSender {
             );
         }
         let polled = Instant::now();
-        for frame in output {
+        for (frame, discontinuity_before) in output {
+            if discontinuity_before && (!frame.idr || frame.bytes.is_empty()) {
+                crate::stream::dvr::signal_discontinuity(ctx.s);
+            }
             if frame.unit != butterpollo_win_graphics::encoder::Unit::Whole {
-                self.send_sliced_unit(ctx, frame, peer, call_latency, processing_started, polled)?;
+                self.send_sliced_unit(
+                    ctx,
+                    frame,
+                    peer,
+                    call_latency,
+                    processing_started,
+                    polled,
+                    &mut cached_pace,
+                )?;
             } else {
-                self.send_whole_frame(ctx, frame, peer, call_latency, processing_started, polled)?;
+                self.send_whole_frame(
+                    ctx,
+                    frame,
+                    peer,
+                    call_latency,
+                    processing_started,
+                    polled,
+                    cached_pace.take(),
+                )?;
             }
         }
         Ok(())
@@ -201,13 +372,17 @@ impl InlineSender {
         ctx: &SendContext<'_>,
         output: &[butterpollo_win_graphics::encoder::Encoded],
         peer: SocketAddr,
-    ) -> Result<()> {
+    ) -> Result<Option<RoutePace>> {
         // A large picture or feedback can make even a fast
         // route block capture. Hand off before that frame sends.
         let automatic_pacing = ctx.s.automatic_pacing_enabled();
+        let wifi_keepawake = ctx.s.wifi_keepawake_ms() > 0;
         let loss_paced =
             self.send_thread && self.video_sender.get().is_none() && ctx.s.keyframe_loss_active();
         // A streamed frame stays on this path until its last unit.
+        // Note: `video_send_thread = false` keeps sends on the stream thread and does
+        // not hand off to `video_send::Sender` (so live `RLKA` GapKeepAwake requires
+        // `video_send_thread = true`, the default).
         if !(self.send_thread
             && self.video_sender.get().is_none()
             && !slices::open(&self.slice_route, &self.streaming)
@@ -215,46 +390,62 @@ impl InlineSender {
                 || !output.is_empty()
                 || self.inline_paced
                 || loss_paced
-                || automatic_pacing))
+                || automatic_pacing
+                || wifi_keepawake))
         {
-            return Ok(());
+            return Ok(None);
         }
         let mid_stream = self.sender_decided;
         self.sender_decided = true;
+        let link_started = Instant::now();
         let route = self.link_watch.get(peer);
-        self.link = Some(route);
+        let link_time = link_started.elapsed();
         self.packetizer.fec_percent = ctx.s.fec_percent();
         let bitrate = ctx.s.bitrate.load(Ordering::Relaxed);
-        let crate::video_send::recovery::Pace { bps, needed, .. } =
-            crate::video_send::recovery::pace_with(
-                ctx.s,
-                self.pacing_config,
-                &self.packetizer,
-                ctx.stream_period,
-                peer,
-                route,
-            );
-        let mut frame_packetizer = self.packetizer.clone();
+        let pace = crate::video_send::recovery::pace_with(
+            ctx.s,
+            self.pacing_config,
+            &self.packetizer,
+            ctx.stream_period,
+            peer,
+            route,
+        );
+        let crate::video_send::recovery::Pace { bps, needed, .. } = pace;
+        let steady_fec = self.packetizer.fec_percent;
+        let outer_ipv6 = crate::video_send::peer_is_ipv6(peer.ip());
+        let tunnel_overhead = if crate::network::tunnelled_ip(peer.ip()) {
+            crate::video_send::TUNNEL_OVERHEAD
+        } else {
+            0
+        };
         let large_frame = output.iter().any(|frame| {
-            frame_packetizer.fec_percent = ctx
+            self.packetizer.fec_percent = ctx
                 .s
                 .video_fec_percent(frame.idr || frame.after_invalidation, frame.bytes.len());
-            let wire = butterpollo_media_policy::network_pacing::video_frame_wire_rate_bps(
-                &frame_packetizer,
-                frame.bytes.len(),
-                ctx.stream_period,
-                peer.ip().to_canonical().is_ipv6(),
-                ctx.s.config.fec_gf16,
-            );
+            let wire =
+                butterpollo_media_policy::network_pacing::video_frame_wire_rate_bps_for_header(
+                    &self.packetizer,
+                    frame.bytes.len(),
+                    ctx.stream_period,
+                    outer_ipv6,
+                    ctx.s.config.fec_gf16,
+                    tunnel_overhead,
+                    butterpollo_media_policy::pyrowave::frame_header_bytes(
+                        ctx.s.config.capture_timing,
+                    ),
+                );
             butterpollo_media_policy::network_pacing::paced(bps, wire)
         });
+        self.packetizer.fec_percent = steady_fec;
         if std::mem::take(&mut self.inline_paced)
             || loss_paced
             || large_frame
             || automatic_pacing
             || self.send_jitter_set
+            || wifi_keepawake
             || butterpollo_media_policy::network_pacing::paced(bps, needed)
         {
+            self.link = Some(route);
             // The sender continues the inline sends' frame,
             // packet and IV numbering; nothing sends inline
             // after this.
@@ -288,31 +479,42 @@ impl InlineSender {
                 wire_frame = self.packetizer.frame,
                 "video frames are sent on their own thread for current or adaptive pacing"
             );
+            return Ok(None);
         }
-        Ok(())
+        Ok(Some(RoutePace {
+            route,
+            pace,
+            link_time,
+        }))
     }
 
     fn route_slices(
         &mut self,
-        ctx: &SendContext<'_>,
+        s: &Session,
         output: Vec<butterpollo_win_graphics::encoder::Encoded>,
-    ) -> Vec<butterpollo_win_graphics::encoder::Encoded> {
+    ) -> Vec<(butterpollo_win_graphics::encoder::Encoded, bool)> {
         // Units of a sliced frame: stream them here, or join them
         // into the whole frame the other paths send.
         if !output
             .iter()
             .any(|frame| frame.unit != butterpollo_win_graphics::encoder::Unit::Whole)
-            && !self.slice_route.streaming()
+            && !self.slice_route.active()
         {
-            return output;
+            return output
+                .into_iter()
+                .map(|frame| {
+                    let disc = std::mem::take(&mut self.pending_dvr_discontinuity);
+                    (frame, disc)
+                })
+                .collect();
         }
         let threaded = self.video_sender.get().is_some();
-        self.delivery.sync(&ctx.s.stats);
-        self.packetizer.fec_percent = ctx.s.frame_fec_percent(false);
+        self.delivery.sync(&s.stats);
+        self.packetizer.fec_percent = s.frame_fec_percent(false);
         let mut routed = Vec::with_capacity(output.len());
         for frame in output {
             let header_bytes =
-                butterpollo_media_policy::pyrowave::frame_header_bytes(ctx.s.config.capture_timing);
+                butterpollo_media_policy::pyrowave::frame_header_bytes(s.config.capture_timing);
             let result = self.slice_route.route(frame, |first| {
                 self.delivery.streams()
                     && first.frame_cap_bytes.is_some_and(|cap| {
@@ -331,7 +533,7 @@ impl InlineSender {
                     if st.sent.packets > 0 {
                         let frame_drops = self.batch.drops_since(st.sent.drops_at_start);
                         crate::video_send::recovery::abandon_incomplete_streamed(
-                            ctx.s,
+                            s,
                             &mut self.send_loss,
                             st.wire_frame,
                             st.sent.lost.unrecoverable(),
@@ -340,20 +542,31 @@ impl InlineSender {
                         );
                     }
                 }
+                for buf in self.streaming_overflow.drain(..) {
+                    butterpollo_win_graphics::frame_pool::give(buf);
+                }
+                self.streaming_presentation = None;
                 let next = slices::drop_frame(
                     &mut self.streaming,
                     &mut self.packetizer,
                     &mut self.slice_spare,
                 );
-                ctx.s.launch.warnings.event(
+                s.launch.warnings.event(
                     "network_frame",
                     "A streamed video frame lost its last slice; requesting a recovery frame.",
                     butterpollo_session::session::EVENT_PERIOD,
                 );
-                ctx.s.request_host_keyframe();
+                s.request_host_keyframe();
                 self.next_wire_frame.set(u64::from(next));
+                self.pending_dvr_discontinuity = true;
             }
-            routed.extend(result.frame);
+            if result.discarded {
+                self.pending_dvr_discontinuity = true;
+            }
+            if let Some(frame) = result.frame {
+                let disc = std::mem::take(&mut self.pending_dvr_discontinuity);
+                routed.push((frame, disc));
+            }
         }
         routed
     }
@@ -361,14 +574,33 @@ impl InlineSender {
 
 /// Returns `(frame_bytes, wire_bytes)` for the `sent_packets` actually
 /// attempted (excluding unreached abandoned blocks), matching `sliced` and `whole`.
+/// Wire bytes count each datagram's headers for this peer, tunnel sealing
+/// included ([`crate::video_send::peer_wire_overhead`]).
 pub(super) fn attempted_wire_bytes(
     sent_packets: usize,
     packet_bytes: usize,
-    ipv6: bool,
+    peer: SocketAddr,
 ) -> (u64, u64) {
     let frame_bytes = (sent_packets * packet_bytes) as u64;
-    let overhead = (sent_packets * butterpollo_media_policy::network_pacing::overhead(ipv6)) as u64;
-    (frame_bytes, frame_bytes.saturating_add(overhead))
+    let overhead = peer_wire_overhead(peer);
+    let wire = frame_bytes.saturating_add((sent_packets as u64).saturating_mul(overhead as u64));
+    (frame_bytes, wire)
+}
+
+/// Per-datagram header bytes for `peer` on the outer wire.
+fn peer_wire_overhead(peer: SocketAddr) -> usize {
+    crate::video_send::peer_wire_overhead(crate::video_send::peer_is_ipv6(peer.ip()), peer)
+}
+
+/// What of a frame reached the socket for link-rate accounting, with this
+/// peer's wire overhead (tunnel sealing included) per packet.
+pub(super) fn link_sent(
+    peer: SocketAddr,
+    offered: usize,
+    refused: u64,
+    bytes: usize,
+) -> (usize, u64) {
+    crate::video_send::reached_socket(offered, refused, bytes, peer)
 }
 
 /// Records only the packets that actually reached the socket (identified by
@@ -381,21 +613,28 @@ pub(super) fn record_inline_sent(
     pacer: &mut butterpollo_media_policy::network_pacing::Pacer,
     packets: &[Vec<u8>],
     (sent_bytes, sent_count, sent_mask): (usize, usize, u64),
-    ipv6: bool,
+    peer: SocketAddr,
     bps: u64,
     send_at: Instant,
     finished: Instant,
 ) {
     let sent = sent_count.min(packets.len());
-    if sent_mask != 0 && session.transport_sent.live() {
-        session.transport_sent.record_mask(
-            packets,
-            sent_mask,
-            butterpollo_media_policy::network_pacing::overhead(ipv6),
-            send_at,
-        );
+    let ipv6 = crate::video_send::peer_is_ipv6(peer.ip());
+    let wire_overhead = crate::video_send::peer_wire_overhead(ipv6, peer);
+    if sent_mask != 0
+        && let Some(ledger) = session.transport_ledger_for(peer)
+    {
+        ledger.record_mask(packets, sent_mask, wire_overhead, send_at);
     }
-    pacer.sent(finished, sent_bytes, sent, ipv6, bps);
+    let extra =
+        wire_overhead.saturating_sub(butterpollo_media_policy::network_pacing::overhead(ipv6));
+    pacer.sent(
+        finished,
+        sent_bytes.saturating_add(sent.saturating_mul(extra)),
+        sent,
+        ipv6,
+        bps,
+    );
 }
 
 #[cfg(test)]
@@ -420,6 +659,7 @@ mod tests {
                 p
             })
             .collect();
+        let peer = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 47998);
         // Simulate an interior drop where packets 0 and 2 left the socket (mask 0b0101),
         // while packets 1 and 3 were dropped.
         record_inline_sent(
@@ -427,7 +667,7 @@ mod tests {
             &mut pacer,
             &packets,
             (2048, 2, 0b0101),
-            false,
+            peer,
             80_000_000,
             now,
             now,
@@ -453,7 +693,7 @@ mod tests {
             &mut pacer,
             &packets,
             (0, 0, 0),
-            false,
+            peer,
             80_000_000,
             now,
             now,
@@ -462,10 +702,209 @@ mod tests {
     }
 
     #[test]
+    fn record_inline_sent_counts_tunnel_overhead_for_ledger_and_pacer() {
+        let f = Fixture::new();
+        let session = f.session(f.client(u32::MAX), Role::Stream);
+        session.transport_sent.enable(false);
+        let now = Instant::now();
+        let mut pacer = butterpollo_media_policy::network_pacing::Pacer::new(now);
+        let packets: Vec<Vec<u8>> = (1u16..=2)
+            .map(|seq| {
+                let mut p = vec![0u8; 1024];
+                p[0] = 0x80;
+                p[2..4].copy_from_slice(&seq.to_be_bytes());
+                p
+            })
+            .collect();
+        let tunnel_peer: SocketAddr = "127.77.1.2:47998".parse().unwrap();
+        record_inline_sent(
+            &session,
+            &mut pacer,
+            &packets,
+            (2048, 2, 0b11),
+            tunnel_peer,
+            80_000_000,
+            now,
+            now,
+        );
+        let now_us = session.transport_sent.micros(now);
+        let entry = session.transport_sent.lookup(1, now_us).unwrap();
+        let expected_packet_wire = 1024
+            + butterpollo_media_policy::network_pacing::overhead(false)
+            + crate::video_send::TUNNEL_OVERHEAD;
+        assert_eq!(entry.1, expected_packet_wire as u32);
+        let expected_wire = 2 * expected_packet_wire;
+        let expected_ns = (expected_wire as f64 * 8.0 / 80_000_000.0 * 1e9) as u64;
+        let actual_ns = pacer.due().saturating_duration_since(now).as_nanos() as u64;
+        assert!(
+            actual_ns.abs_diff(expected_ns) <= 2_000,
+            "expected ~{expected_ns} ns with tunnel overhead, got {actual_ns} ns"
+        );
+    }
+
+    #[test]
     fn attempted_wire_bytes_excludes_abandoned_tail_packets() {
-        let overhead_v4 = butterpollo_media_policy::network_pacing::overhead(false) as u64;
-        let (frame_bytes, wire_bytes) = attempted_wire_bytes(3, 1040, false);
+        let peer = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+        let overhead_v4 = peer_wire_overhead(peer) as u64;
+        let (frame_bytes, wire_bytes) = attempted_wire_bytes(3, 1040, peer);
         assert_eq!(frame_bytes, 3 * 1040);
         assert_eq!(wire_bytes, 3 * (1040 + overhead_v4));
+    }
+
+    #[test]
+    fn route_slices_marks_dvr_discontinuity_on_interrupted_join_and_orphan_slices() {
+        use butterpollo_win_graphics::encoder::{Encoded, Unit};
+
+        let encoded = |unit: Unit, bytes: &[u8]| Encoded {
+            framing: None,
+            bytes: bytes.to_vec(),
+            unit,
+            idr: false,
+            after_invalidation: false,
+            ltr_marked: false,
+            frame_cap_bytes: Some(1000),
+            reencoded: false,
+            frame_cap_target: None,
+            latency: None,
+            ready_at: None,
+            presentation: None,
+        };
+
+        let f = Fixture::new();
+        let session = f.session(f.client(u32::MAX), Role::Stream);
+        let workers = Workers::new(&session);
+        let packetizer = VideoPacketizer {
+            sequence: 1,
+            iv_counter: 0,
+            frame: 1,
+            packet_size: 1024,
+            fec_percent: 20,
+            min_fec: 2,
+            key: None,
+        };
+        let mut sender = InlineSender::new(
+            &session,
+            &Config::default(),
+            &None,
+            &workers,
+            false,
+            packetizer.clone(),
+            std::cell::Cell::new(1),
+            Instant::now(),
+            None,
+            false,
+        );
+
+        // 1. Inline Mode::Join interrupted by a Whole frame (even when no slice is in `output`):
+        // fast-path must NOT bypass `slice_route`, and the Whole frame gets `discontinuity = true`.
+        assert!(
+            sender
+                .route_slices(&session, vec![encoded(Unit::Slice { index: 0 }, b"part")])
+                .is_empty()
+        );
+        let out = sender.route_slices(&session, vec![encoded(Unit::Whole, b"next")]);
+        assert_eq!(out.len(), 1);
+        assert!(
+            out[0].1,
+            "interrupted joined frame must mark discontinuity on next frame"
+        );
+
+        // 2. Orphan slice in idle mode defers discontinuity onto the following frame.
+        assert!(
+            sender
+                .route_slices(&session, vec![encoded(Unit::Slice { index: 2 }, b"orphan")])
+                .is_empty()
+        );
+        let out = sender.route_slices(&session, vec![encoded(Unit::Whole, b"after")]);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1);
+
+        // 3. Threaded mode (`video_sender.is_some()`): an interrupted Mode::Join still flags the
+        // following frame for packetizer-ordered discontinuity, and `submit_tick_marked` emits it
+        // in DVR order.
+        let dvr_rx = session.dvr.arm().unwrap();
+        let socket = Arc::new(
+            butterpollo_win_io::net::ReplySocket::new(
+                std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            )
+            .unwrap(),
+        );
+        let handoff = crate::video_send::Handoff {
+            packetizer,
+            present_stamper: None,
+            last_stamp: Instant::now(),
+            pacing_due: Instant::now(),
+            send_loss: Default::default(),
+            slice_blocks: 0,
+            slices: 2,
+            send_jitter: None,
+            link: Default::default(),
+        };
+        let _ = sender.video_sender.set(
+            crate::video_send::Sender::new(
+                socket,
+                session.clone(),
+                Config::default(),
+                f.host.clone(),
+                Instant::now(),
+                handoff,
+            )
+            .unwrap(),
+        );
+        assert!(
+            sender
+                .route_slices(&session, vec![encoded(Unit::Slice { index: 0 }, b"join")])
+                .is_empty()
+        );
+        let out = sender.route_slices(&session, vec![encoded(Unit::Whole, b"p-after-join")]);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].1);
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = receiver.local_addr().unwrap();
+        sender
+            .video_sender
+            .get()
+            .unwrap()
+            .submit_tick_marked(
+                out,
+                peer,
+                Duration::ZERO,
+                &mut butterpollo_media_policy::performance::Claims::default(),
+                Instant::now(),
+            )
+            .unwrap();
+        // Wait until packetizer processes the submitted frame and emits both the discontinuity
+        // marker and the frame into DVR.
+        assert_eq!(
+            sender
+                .video_sender
+                .get()
+                .unwrap()
+                .next_wire_frame()
+                .unwrap(),
+            2
+        );
+        let items: Vec<_> = dvr_rx.try_iter().collect();
+        assert_eq!(
+            items.len(),
+            2,
+            "expected discontinuity marker + frame: {items:?}"
+        );
+        assert!(matches!(
+            items[0],
+            butterpollo_session::session::dvr_tap::TapItem::Video {
+                seq: 0,
+                unit: butterpollo_session::session::dvr_tap::TapUnit::Slice(u32::MAX),
+                ..
+            }
+        ));
+        assert!(matches!(
+            items[1],
+            butterpollo_session::session::dvr_tap::TapItem::Video {
+                seq: 1,
+                unit: butterpollo_session::session::dvr_tap::TapUnit::Whole,
+                ..
+            }
+        ));
     }
 }

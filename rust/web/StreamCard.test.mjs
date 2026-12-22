@@ -24,6 +24,9 @@ test('stream card renders the backend and actionable warnings as escaped text', 
   ] });
   assert.match(result, /Encoder: AMD AMF/);
   assert.match(html({ encoder: 'nvenc' }), /Encoder: NVIDIA NVENC/);
+  assert.match(html({ encoder: 'qsv' }), /Encoder: Intel Quick Sync/);
+  assert.match(html({ chroma: 'packed_444', bit_depth: 8 }), /<li[^>]*>Packed 4:4:4 8-bit<\/li>/);
+  assert.doesNotMatch(result, /4:[24]:[04]/);
   assert.match(result, /role="status"[^>]*>Capturing with Desktop Duplication/);
   assert.match(result, /&lt;script/);
   assert.doesNotMatch(result, /<script>alert/);

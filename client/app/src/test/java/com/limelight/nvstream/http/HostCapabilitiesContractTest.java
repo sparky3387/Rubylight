@@ -1,7 +1,5 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import com.limelight.nvstream.http.HostCapabilities.Availability;
 import com.limelight.nvstream.http.HostCapabilities.Family;
 import com.limelight.nvstream.http.HostCapabilities.Feature;
@@ -9,9 +7,6 @@ import com.limelight.nvstream.http.HostCapabilities.Reason;
 
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.net.URL;
@@ -33,8 +28,6 @@ import static org.junit.Assert.*;
  * API's GET /capabilities body) applies it after serverinfo, as a client does once that API answered: the file
  * transfer features come from there.
  */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class HostCapabilitiesContractTest {
     private static final String SERVERINFO = "-serverinfo.xml";
     private static final String CONTRACT = "-serverinfo.json";
@@ -90,10 +83,11 @@ public class HostCapabilitiesContractTest {
             case IMAGE_CLIPBOARD: return "image_clipboard";
             case SHARED_FOLDERS: return "shared_folders";
             case COOP: return "coop";
-            case NEURAL_FRAME_GENERATION: return "neural_frame_generation";
             case MIC_ONLY: return "mic_only";
+            case CONTINUE_HERE: return "continue_here";
             case PC_RESTART: return "pc_restart";
             case PC_SHUTDOWN: return "pc_shutdown";
+            case PC_HIBERNATE: return "pc_hibernate";
             case HOST_UPDATE: return "host_update";
             case PAIRING_APPROVE: return "pairing_approve";
             case QUICK_SUSPEND: return "quick_suspend";
@@ -112,6 +106,14 @@ public class HostCapabilitiesContractTest {
             case ACKED_LTR: return "acked_ltr";
             case HDR_CALIBRATION: return "hdr_calibration";
             case GAMEPAD_OVERRIDE: return "gamepad_override";
+            case WORKSTATION_WORKSPACES: return "workstation_workspaces";
+            case WORKSTATION_CONTROL: return "workstation_control";
+            case PAIRING_GUIDE: return "pairing_guide";
+            case WIFI_KEEP_AWAKE: return "wifi_keep_awake";
+            case PRIVACY_CURTAIN: return "privacy_curtain";
+            case MONITOR_SWITCH: return "monitor_switch";
+            case DVR_DOWNLOAD: return "dvr_download";
+            case WORKSTATION_AGENT: return "workstation_agent";
             default: return null;
         }
     }

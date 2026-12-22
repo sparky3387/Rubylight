@@ -59,6 +59,7 @@ public final class Springs {
 
     /** Lands any running scale spring at its target now. */
     public static void finish(View view) {
+        if (view instanceof CoverCard) ((CoverCard) view).finishFeedback();
         land(view, DynamicAnimation.SCALE_X, R.id.spring_scale_x);
         land(view, DynamicAnimation.SCALE_Y, R.id.spring_scale_y);
     }
@@ -74,7 +75,7 @@ public final class Springs {
     private static void to(View view, DynamicAnimation.ViewProperty property, int tag, float target,
             float reducedFallback, Kind kind) {
         SpringAnimation spring = (SpringAnimation) view.getTag(tag);
-        if (Motion.reduced(view.getContext())) {
+        if (!Motion.canAnimate(view.getContext())) {
             if (spring != null) spring.cancel();
             property.setValue(view, reducedFallback);
             return;

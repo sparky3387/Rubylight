@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn an_expired_link_or_the_setting_off_stops_before_any_network() {
-        let identity = Arc::new(ClientIdentity::generate().unwrap());
+        let identity = Arc::new(crate::http::identity::tests::fixture());
         let error = redeem(&link(), identity.clone(), "Phone", 2_000_000_000).unwrap_err();
         assert_eq!(error, EXPIRED);
         // The setting is off until an app turns it on; no test here turns it on.

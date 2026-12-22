@@ -546,10 +546,9 @@ Everything is gated by native features, never by host brand.
 
 General rules for every brief:
 
-- Read the repo's `CLAUDE.md` first.
-- Work in your own worktree under `C:\src`, with your own target directory.
-- Never use `git stash`.
-- Keep LF line endings and use the Edit tool.
+- Follow `AGENTS.md`. Check legacy paths and commands against the [code map](code-map.md) and [build guide](building.md#faster-local-builds).
+- Use the assigned worktree and the shared build pool.
+- Keep LF line endings and never use `git stash`.
 - Write commit messages to a file (`git commit -F`), in the repo's commit style.
 - Every fix gets a regression test.
 - Failures are loud.

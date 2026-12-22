@@ -79,7 +79,11 @@ pub fn push_container(data: &[u8], mut push: impl FnMut(&[u8]) -> bool) -> bool 
                 return false;
             }
             let word = le32(data, offset + at);
-            let block = if word & HEADER_BIT != 0 { 8 } else { ((word >> 16) & 0xfff) as usize * 4 };
+            let block = if word & HEADER_BIT != 0 {
+                8
+            } else {
+                ((word >> 16) & 0xfff) as usize * 4
+            };
             if word == PADDING || block < 8 || block > size - at {
                 return false;
             }
@@ -166,9 +170,17 @@ impl Records {
     /// The negotiated geometry lets even the first frame survive a lost sequence-header packet.
     pub fn with_geometry(width: u32, height: u32, chroma444: bool) -> Self {
         let mut previous_header = [0; 8];
-        write_le32(&mut previous_header, 0, HEADER_BIT | width.wrapping_sub(1) | (height.wrapping_sub(1) << 14));
+        write_le32(
+            &mut previous_header,
+            0,
+            HEADER_BIT | width.wrapping_sub(1) | (height.wrapping_sub(1) << 14),
+        );
         write_le32(&mut previous_header, 4, u32::from(chroma444) << 26);
-        Self { have_previous: true, previous_header, ..Self::default() }
+        Self {
+            have_previous: true,
+            previous_header,
+            ..Self::default()
+        }
     }
 
     /// Feeds one frame's packets to `push`: the sequence header, received records by index,
@@ -193,7 +205,11 @@ impl Records {
         self.loss_percent = 100.0;
         self.incoming.bytes.clear();
         self.incoming.records.clear();
-        self.scan = Scan { sequence: u32::MAX, active: true, ..Scan::default() };
+        self.scan = Scan {
+            sequence: u32::MAX,
+            active: true,
+            ..Scan::default()
+        };
     }
 
     /// Feeds whole envelope packets (length, flags, payload; the container's leading zero word
@@ -208,7 +224,8 @@ impl Records {
             let size = le32(data, offset) as usize;
             let flags = le32(data, offset + 4);
             offset += 8;
-            if size > data.len() - offset || !self.feed_packet(flags, &data[offset..offset + size]) {
+            if size > data.len() - offset || !self.feed_packet(flags, &data[offset..offset + size])
+            {
                 return false;
             }
             offset += size;
@@ -220,9 +237,14 @@ impl Records {
     pub fn feed_packet(&mut self, flags: u32, payload: &[u8]) -> bool {
         let scan = &mut self.scan;
         let mut size = payload.len();
-        scan.envelope_bytes += 8 + size;
-        if !scan.active || scan.ended || 4 + scan.envelope_bytes > MAX_FRAME_BYTES
-            || size == 0 || size > MAX_PACKET_BYTES || flags & !15 != 0 {
+        if !scan.active || scan.ended || size == 0 || size > MAX_PACKET_BYTES || flags & !15 != 0 {
+            return false;
+        }
+        let Some(next_envelope) = scan.envelope_bytes.checked_add(8 + size) else {
+            return false;
+        };
+        scan.envelope_bytes = next_envelope;
+        if 4 + scan.envelope_bytes > MAX_FRAME_BYTES {
             return false;
         }
         let mut start = 0;
@@ -276,7 +298,9 @@ impl Records {
             size -= 16;
         }
         if scan.collecting {
-            self.incoming.bytes.extend_from_slice(&payload[start..start + size]);
+            self.incoming
+                .bytes
+                .extend_from_slice(&payload[start..start + size]);
         }
         self.scan_run(true)
     }
@@ -287,7 +311,10 @@ impl Records {
     /// is safe; when it fails the frame is dropped whole. Call before `finish_frame`.
     pub fn drain_new(&mut self, mut f: impl FnMut(u32, &[u8])) {
         for record in &self.incoming.records[self.scan.reported..] {
-            f(record.index, &self.incoming.bytes[record.offset..record.offset + record.size]);
+            f(
+                record.index,
+                &self.incoming.bytes[record.offset..record.offset + record.size],
+            );
         }
         self.scan.reported = self.incoming.records.len();
     }
@@ -296,8 +323,16 @@ impl Records {
     /// the end waits for more bytes while `interrupted`, else it makes the frame unusable.
     fn scan_run(&mut self, interrupted: bool) -> bool {
         let scan = &mut self.scan;
-        let Some(used) = parse_run(&self.incoming.bytes[scan.scanned..], scan.scanned, interrupted,
-            scan.has_header, &mut scan.sequence, &mut self.incoming.records) else { return false };
+        let Some(used) = parse_run(
+            &self.incoming.bytes[scan.scanned..],
+            scan.scanned,
+            interrupted,
+            scan.has_header,
+            &mut scan.sequence,
+            &mut self.incoming.records,
+        ) else {
+            return false;
+        };
         scan.scanned += used;
         true
     }
@@ -309,14 +344,27 @@ impl Records {
             return false;
         }
         self.scan.active = false;
-        let Scan { has_header, mut partial, ended, mut header, .. } = self.scan;
+        let Scan {
+            has_header,
+            mut partial,
+            ended,
+            mut header,
+            ..
+        } = self.scan;
         partial |= !ended || !has_header;
         if !self.scan_run(!ended) || self.scan.sequence == u32::MAX {
             return false;
         }
         let sequence = self.scan.sequence;
-        self.incoming.records.sort_unstable_by_key(|record| record.index);
-        if self.incoming.records.windows(2).any(|pair| pair[0].index == pair[1].index) {
+        self.incoming
+            .records
+            .sort_unstable_by_key(|record| record.index);
+        if self
+            .incoming
+            .records
+            .windows(2)
+            .any(|pair| pair[0].index == pair[1].index)
+        {
             return false;
         }
         let received_count = self.incoming.records.len();
@@ -350,21 +398,35 @@ impl Records {
         if retain {
             // Both lists are sorted. Append missing records after the received records to
             // preserve callback order, without changing the cache before all pushes succeed.
+            // Cap retained bytes and records to the frame and 24-bit wire count limits so
+            // repeated partial frames with fresh indices cannot grow memory without bound.
             let mut received_at = 0;
             for previous in &self.previous.records {
                 while received_at < received_count
-                    && self.incoming.records[received_at].index < previous.index {
+                    && self.incoming.records[received_at].index < previous.index
+                {
                     received_at += 1;
                 }
                 if received_at < received_count
-                    && self.incoming.records[received_at].index == previous.index {
+                    && self.incoming.records[received_at].index == previous.index
+                {
                     continue;
+                }
+                if self.incoming.bytes.len().saturating_add(previous.size) > MAX_FRAME_BYTES
+                    || self.incoming.records.len() >= 0x00ff_ffff
+                {
+                    break;
                 }
                 let offset = self.incoming.bytes.len();
                 self.incoming.bytes.extend_from_slice(
-                    &self.previous.bytes[previous.offset..previous.offset + previous.size]);
-                self.incoming.bytes[offset + 3] = with_sequence(self.incoming.bytes[offset + 3], sequence);
-                self.incoming.records.push(RecordRange { offset, ..*previous });
+                    &self.previous.bytes[previous.offset..previous.offset + previous.size],
+                );
+                self.incoming.bytes[offset + 3] =
+                    with_sequence(self.incoming.bytes[offset + 3], sequence);
+                self.incoming.records.push(RecordRange {
+                    offset,
+                    ..*previous
+                });
             }
         }
         // The SDK zeros absent coefficients; replay cached records with this frame's sequence.
@@ -381,7 +443,9 @@ impl Records {
         }
         if self.incoming.records.len() != received_count {
             // Keep the committed cache sorted for the next frame's linear recovery merge.
-            self.incoming.records.sort_unstable_by_key(|record| record.index);
+            self.incoming
+                .records
+                .sort_unstable_by_key(|record| record.index);
         }
         core::mem::swap(&mut self.previous, &mut self.incoming);
         self.previous_header = original_header;
@@ -431,7 +495,11 @@ fn parse_run(
             *sequence = block;
             let index = le32(run, at + 4) >> 8;
             // Duplicate indices across all runs are rejected together before any callback.
-            received.push(RecordRange { index, offset: run_start + at, size });
+            received.push(RecordRange {
+                index,
+                offset: run_start + at,
+                size,
+            });
         }
         at += size;
     }

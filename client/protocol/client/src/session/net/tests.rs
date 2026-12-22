@@ -24,6 +24,20 @@ fn private_ranges_match_the_c() {
     }
 }
 
+/// A global IPv6 host in the local /64 is on-link; another /64, a loopback
+/// local address and non-IPv6 remotes never are (the private-only fallback).
+#[test]
+fn on_link_is_the_shared_slash64() {
+    let local: Ipv6Addr = "2001:db8:1:2::10".parse().unwrap();
+    assert!(on_link_64(local, "2001:db8:1:2::99".parse().unwrap()));
+    assert!(!on_link_64(local, "2001:db8:1:3::99".parse().unwrap()));
+    assert!(!on_link_64("::1".parse().unwrap(), "::1".parse().unwrap()));
+    // No socket is opened for these: the family and loopback guards answer first.
+    assert!(!is_on_link("192.168.1.5".parse().unwrap()));
+    assert!(!is_on_link("::1".parse().unwrap()));
+    assert!(!is_on_link("::".parse().unwrap()));
+}
+
 #[test]
 fn nat64_prefixes_are_recognized() {
     let well_known: Ipv6Addr = "64:ff9b::c000:aa".parse().unwrap();
@@ -153,6 +167,144 @@ fn ping_now_sends_immediately_without_waiting_out_the_interval() {
     assert_eq!(from, client.local_addr().unwrap());
     assert_eq!(&buffer[..n], ping_datagram(payload, 2));
     pinger.stop();
+}
+
+#[test]
+fn uplink_keepawake_emits_rlka_between_pings_and_stops_cleanly() {
+    use rubylight_protocol::wifi_keepawake::{UPLINK_DATAGRAM, UPLINK_INTERVAL_MS};
+
+    let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+    host.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let payload = Some(*b"0123456789abcdef");
+    let interval = Duration::from_millis(u64::from(UPLINK_INTERVAL_MS));
+    let mut pinger = Pinger::start_with_keepawake(
+        "TestKeepAwake",
+        &client,
+        host.local_addr().unwrap(),
+        payload,
+        Some(interval),
+    )
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut sequence = 0;
+    let mut receive = || {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for ping or Wi-Fi return"
+        );
+        let mut buffer = [0u8; 128];
+        let (n, from) = host.recv_from(&mut buffer).unwrap();
+        let keepawake = buffer[..n] == UPLINK_DATAGRAM;
+        if !keepawake {
+            sequence += 1;
+            assert_eq!(buffer[..n], ping_datagram(payload, sequence));
+        }
+        (from, keepawake)
+    };
+    let original = client.local_addr().unwrap();
+    assert_eq!(receive(), (original, false));
+    let mut packet = receive();
+    while packet == (original, false) {
+        packet = receive();
+    }
+    assert_eq!(packet, (original, true));
+    // A new port distinguishes packets sent after disabling keep-awake from any
+    // already queued. Ordinary pings must continue with the same sequence.
+    let handle = pinger.handle();
+    handle.set_keepawake(None);
+    let rebound = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let current = rebound.local_addr().unwrap();
+    handle.rebind(rebound);
+    packet = receive();
+    while packet.0 == original {
+        packet = receive();
+    }
+    assert_eq!(packet, (current, false));
+    assert_eq!(receive(), (current, false));
+    handle.set_keepawake(Some(interval));
+    packet = receive();
+    while packet == (current, false) {
+        packet = receive();
+    }
+    assert_eq!(packet, (current, true));
+    let stopping = Instant::now();
+    pinger.stop();
+    assert!(stopping.elapsed() < PING_INTERVAL);
+}
+
+#[test]
+fn a_roam_wakes_an_idle_media_read_and_drains_the_new_burst() {
+    for batched in [true, false] {
+        let next = Arc::new(NextSocket::default());
+        let old = media_socket();
+        let new = media_socket();
+        let host = UdpSocket::bind("127.0.0.1:0").unwrap();
+        old.connect(host.local_addr().unwrap()).unwrap();
+        new.connect(host.local_addr().unwrap()).unwrap();
+        new.set_nonblocking(true).unwrap();
+        next.prepare(&old).unwrap();
+        let target = new.local_addr().unwrap();
+        let (ready, waiting) = std::sync::mpsc::channel();
+        let reader = next.clone();
+        let thread = std::thread::spawn(move || {
+            let mut batch = if batched {
+                BatchReceiver::new(&old, 1400, true)
+            } else {
+                BatchReceiver::unbatched(&old, 1400)
+            };
+            ready.send(()).unwrap();
+            let timeout = Duration::from_secs(2);
+            assert_eq!(reader.receive(&mut batch, &old, timeout).unwrap(), 0);
+            let moved = reader.take().unwrap();
+            let woke = Instant::now();
+            let mut received = 0u16;
+            while received < 160 {
+                let count = reader.receive(&mut batch, &moved, timeout).unwrap();
+                assert_ne!(count, 0, "missing burst after {received}");
+                for i in 0..count {
+                    assert_eq!(batch.datagram(i)[..2], received.to_be_bytes());
+                    received += 1;
+                }
+            }
+            woke
+        });
+        waiting.recv().unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let installed = Instant::now();
+        next.set(new);
+        let mut bytes = [0; 1280];
+        for i in 0..160u16 {
+            bytes[..2].copy_from_slice(&i.to_be_bytes());
+            host.send_to(&bytes, target).unwrap();
+        }
+        let delay = thread.join().unwrap().duration_since(installed);
+        assert!(delay < UDP_RECV_POLL_TIMEOUT, "handoff took {delay:?}");
+    }
+}
+
+#[test]
+fn a_pending_move_takes_priority_over_a_busy_old_media_socket() {
+    let next = NextSocket::default();
+    let old = media_socket();
+    next.prepare(&old).unwrap();
+    let mut batch = BatchReceiver::unbatched(&old, 1400);
+    send_numbered(&old, 2, 128, 128);
+    assert_eq!(
+        next.receive(&mut batch, &old, UDP_RECV_POLL_TIMEOUT)
+            .unwrap(),
+        1
+    );
+    next.set(media_socket());
+    let latest = media_socket();
+    let target = latest.local_addr().unwrap();
+    next.set(latest);
+    assert_eq!(
+        next.receive(&mut batch, &old, UDP_RECV_POLL_TIMEOUT)
+            .unwrap(),
+        0
+    );
+    assert_eq!(next.take().unwrap().local_addr().unwrap(), target);
 }
 
 #[test]

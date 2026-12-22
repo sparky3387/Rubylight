@@ -6,7 +6,11 @@ use super::unconfirmed_mode_toast;
 /// The picture size a decoded frame's setup gives where the frame itself does not tell it (PyroWave,
 /// packed 4:4:4): the logical size, which a packed frame's coded size is twice as wide as.
 pub(super) fn setup_size(setup: &session::VideoSetup) -> (i32, i32) {
-    if setup.logical_width > 0 && setup.logical_height > 0 { (setup.logical_width, setup.logical_height) } else { (setup.width, setup.height) }
+    if setup.logical_width > 0 && setup.logical_height > 0 {
+        (setup.logical_width, setup.logical_height)
+    } else {
+        (setup.width, setup.height)
+    }
 }
 
 /// One refresh of a display refreshing `refresh_hz` times a second, in microseconds.
@@ -32,34 +36,62 @@ pub(in crate::stream) struct StreamSizes {
 }
 
 impl StreamSizes {
-    pub(in crate::stream) fn new(size: (i32, i32)) -> Self { Self { asked: size, current: size, previous: None } }
+    pub(in crate::stream) fn new(size: (i32, i32)) -> Self {
+        Self {
+            asked: size,
+            current: size,
+            previous: None,
+        }
+    }
 
     /// A size sent to the PC.
-    pub(in crate::stream) fn ask(&mut self, size: (i32, i32)) { self.asked = size; }
+    pub(in crate::stream) fn ask(&mut self, size: (i32, i32)) {
+        self.asked = size;
+    }
 
     /// The stream's part of a picture of `coded` size arriving at `now`, and whether it confirms
     /// `pending`, the size asked for and when, not confirmed yet.
     #[cfg(test)]
-    pub(in crate::stream) fn arrive(&mut self, coded: (i32, i32), pending: Option<((i32, i32), Instant)>, now: Instant) -> ((i32, i32), bool) {
+    pub(in crate::stream) fn arrive(
+        &mut self,
+        coded: (i32, i32),
+        pending: Option<((i32, i32), Instant)>,
+        now: Instant,
+    ) -> ((i32, i32), bool) {
         let (visible, confirmed, _) = self.arrive_mode(coded, pending, now);
         (visible, confirmed)
     }
 
     /// [`arrive`](Self::arrive), also saying whether the size is one the PC applied after the
     /// timeout dropped its pending request: no confirmation, but the asked mode is applied with it.
-    pub(in crate::stream) fn arrive_mode(&mut self, coded: (i32, i32), pending: Option<((i32, i32), Instant)>, now: Instant) -> ((i32, i32), bool, bool) {
+    pub(in crate::stream) fn arrive_mode(
+        &mut self,
+        coded: (i32, i32),
+        pending: Option<((i32, i32), Instant)>,
+        now: Instant,
+    ) -> ((i32, i32), bool, bool) {
         use nightjar_core::video::crop::visible_size;
-        if self.previous.is_some_and(|(_, at)| now.saturating_duration_since(at) >= SWITCH_GRACE) { self.previous = None; }
+        if self
+            .previous
+            .is_some_and(|(_, at)| now.saturating_duration_since(at) >= SWITCH_GRACE)
+        {
+            self.previous = None;
+        }
         let sizes = [self.asked, self.current];
         let exact = sizes.contains(&coded) || self.previous.is_some_and(|(size, _)| size == coded);
         // A pending size asked for SWITCH_GRACE ago takes a picture that fits its padding, so the
         // new stream's pictures confirm it.
-        let settled = pending.filter(|&(_, at)| !exact && now.saturating_duration_since(at) >= SWITCH_GRACE)
-            .map(|(size, _)| visible_size(coded, &[size])).filter(|&visible| visible != coded);
+        let settled = pending
+            .filter(|&(_, at)| !exact && now.saturating_duration_since(at) >= SWITCH_GRACE)
+            .map(|(size, _)| visible_size(coded, &[size]))
+            .filter(|&visible| visible != coded);
         let visible = settled.unwrap_or_else(|| {
             let visible = visible_size(coded, &sizes);
             // Pictures still queued from before a change, only when no current size fits them.
-            match self.previous { Some((size, _)) if visible == coded => visible_size(coded, &[size]), _ => visible }
+            match self.previous {
+                Some((size, _)) if visible == coded => visible_size(coded, &[size]),
+                _ => visible,
+            }
         });
         let confirmed = pending.is_some_and(|(size, _)| size == visible);
         // A size the PC applied after the timeout dropped it from pending is the stream's too.
@@ -81,7 +113,12 @@ pub(super) enum ModeApply {
     Whole(Reconfigure),
 }
 
-pub(super) fn mode_to_apply(confirmed: bool, late: bool, pending: Option<Reconfigure>, late_mode: Option<Reconfigure>) -> Option<ModeApply> {
+pub(super) fn mode_to_apply(
+    confirmed: bool,
+    late: bool,
+    pending: Option<Reconfigure>,
+    late_mode: Option<Reconfigure>,
+) -> Option<ModeApply> {
     if confirmed {
         pending.map(ModeApply::Rate)
     } else if late {
@@ -111,14 +148,18 @@ pub(in crate::stream) struct Unshown {
 
 impl Unshown {
     /// A picture was shown.
-    pub(in crate::stream) fn shown(&mut self) { self.count = 0; }
+    pub(in crate::stream) fn shown(&mut self) {
+        self.count = 0;
+    }
 
     /// A picture ready at `ready_us` could not be shown: Some(the time to hand the decoder,
     /// never 0) once `UNSHOWN_BEFORE_FALLBACK` did in a row; the next decoder's pictures count
     /// anew.
     pub(in crate::stream) fn failed(&mut self, ready_us: u64) -> Option<u64> {
         self.count += 1;
-        if self.count < UNSHOWN_BEFORE_FALLBACK { return None; }
+        if self.count < UNSHOWN_BEFORE_FALLBACK {
+            return None;
+        }
         self.count = 0;
         Some(ready_us.max(1))
     }
@@ -131,8 +172,15 @@ impl Unshown {
 /// compositor (gamescope's Vulkan layer takes about 1.15 ms a present on an Iris Plus 655,
 /// rust/PERFORMANCE.md, November 12), and a GPU that is behind, whoever loaded it. The overlay's
 /// Render counts the first only; the second has its own line, Present wait.
-pub(in crate::stream) fn frame_shares(begin_us: u64, issued_us: u64, returned_us: u64) -> (u64, u64) {
-    (issued_us.saturating_sub(begin_us), returned_us.saturating_sub(issued_us))
+pub(in crate::stream) fn frame_shares(
+    begin_us: u64,
+    issued_us: u64,
+    returned_us: u64,
+) -> (u64, u64) {
+    (
+        issued_us.saturating_sub(begin_us),
+        returned_us.saturating_sub(issued_us),
+    )
 }
 
 /// Whether the renderer's window is in exclusive fullscreen, where nothing composes its pictures.
@@ -140,7 +188,8 @@ pub(super) fn exclusive_fullscreen(renderer: *mut SDL_Renderer) -> bool {
     // SAFETY: a live renderer and its window.
     unsafe {
         let window = SDL_GetRenderWindow(renderer);
-        SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN != 0 && !SDL_GetWindowFullscreenMode(window).is_null()
+        SDL_GetWindowFlags(window) & SDL_WINDOW_FULLSCREEN != 0
+            && !SDL_GetWindowFullscreenMode(window).is_null()
     }
 }
 
@@ -151,7 +200,11 @@ impl Streaming {
         shared: &pipeline::Shared,
         session: &mut Session,
     ) -> (Option<crate::usb::Panel>, Option<&'static str>) {
-        let usb_refused = if settings.usb_forwarding { crate::usb::refusal(avail) } else { None };
+        let usb_refused = if settings.usb_forwarding {
+            crate::usb::refusal(avail)
+        } else {
+            None
+        };
         if let Some(why) = usb_refused {
             eprintln!("nightjar: USB forwarding is on, but no USB devices are offered: {why}");
         }
@@ -160,8 +213,19 @@ impl Streaming {
         } else {
             None
         }
-        .map(|host| crate::usb::Panel::new(session.usb_forwarder(host, || {}), settings.usb_auto.clone()));
+        .map(|host| {
+            crate::usb::Panel::new(
+                session.usb_forwarder(host, || {}),
+                settings.usb_auto.clone(),
+                settings.usb_ignored.clone(),
+            )
+        });
         (usb, usb_refused)
+    }
+
+    /// Lifetime counter for correlating replacements with main-loop stalls.
+    pub fn replaced_pictures(&self) -> u64 {
+        self.shared.counters.replaced.load(Ordering::Relaxed)
     }
 
     /// Moves decoded pictures into the pacer; sends a clock sync probe when due.
@@ -173,16 +237,26 @@ impl Streaming {
             self.needs_redraw = true;
         }
         self.release_shortcut_when_due(now_instant);
-        if take_due_overlay_redraw(self.overlay_visible, now_instant, &mut self.overlay_redraw_at) {
+        if take_due_overlay_redraw(
+            self.overlay_visible,
+            now_instant,
+            &mut self.overlay_redraw_at,
+        ) {
             self.needs_redraw = true;
         }
-        if self.shared.usb_pending.load(std::sync::atomic::Ordering::Acquire)
+        if self
+            .shared
+            .usb_pending
+            .load(std::sync::atomic::Ordering::Acquire)
             && let Some(native) = lock(&self.shared.usb_native).take()
         {
-            self.shared.usb_pending.store(false, std::sync::atomic::Ordering::Release);
+            self.shared
+                .usb_pending
+                .store(false, std::sync::atomic::Ordering::Release);
             let avail = crate::usb::availability(&self.plan.info.capabilities, Some(native));
             self.facts.usb = avail;
-            let (usb, usb_refused) = Self::init_usb(avail, &self.settings, &self.shared, &mut self.session);
+            let (usb, usb_refused) =
+                Self::init_usb(avail, &self.settings, &self.shared, &mut self.session);
             self.usb = usb;
             self.usb_refused = usb_refused;
             self.needs_redraw = true;
@@ -193,24 +267,44 @@ impl Streaming {
         if let Some(microphone) = &self.microphone {
             while let Ok(packet) = microphone.packets.try_recv() {
                 if let Err(error) = self.session.send_microphone(&packet) {
-                    self.shared.notify(Notice::MicrophoneFailed(format!("Microphone forwarding stopped: {error}")));
+                    self.shared.notify(Notice::MicrophoneFailed(format!(
+                        "Microphone forwarding stopped: {error}"
+                    )));
                     break;
                 }
             }
         }
         let mut frames = std::mem::take(&mut self.taken_frames);
         std::mem::swap(&mut *lock(&self.shared.frames), &mut frames);
+        if !frames.is_empty()
+            && (self.pacer.mode == PacingMode::HostTimes || self.pacer.host_grid())
+        {
+            // Observe the live compressed decode queue once for the whole drained batch so a
+            // render-thread stall draining several ready pictures does not count one sample
+            // multiple times and falsely trip `decoder_behind`.
+            self.pacer
+                .observe_decode_queue(self.session.decode_queue_len());
+        }
         for mut decoded in frames.drain(..) {
-            let coded = decoded
-                .picture
-                .coded_size()
-                .filter(|_| decoded.setup.chroma_packing == 0 && decoded.setup.format & VIDEO_FORMAT_MASK_PYROWAVE == 0);
+            let coded = decoded.picture.coded_size().filter(|_| {
+                decoded.setup.chroma_packing == 0
+                    && decoded.setup.format & VIDEO_FORMAT_MASK_PYROWAVE == 0
+            });
             if let Some(coded) = coded {
                 // The size without an encoder's alignment padding, worked out once on arrival: the
                 // presenter shows that part of this picture whatever was asked for since.
-                let pending = self.pending_mode.map(|(mode, at)| ((i32::from(mode.width), i32::from(mode.height)), at));
-                let ((width, height), confirmed, late) = self.stream_sizes.arrive_mode(coded, pending, Instant::now());
+                let pending = self
+                    .pending_mode
+                    .map(|(mode, at)| ((i32::from(mode.width), i32::from(mode.height)), at));
+                let ((width, height), confirmed, late) =
+                    self.stream_sizes
+                        .arrive_mode(coded, pending, Instant::now());
                 decoded.visible = Some((width, height));
+                if (self.facts.width, self.facts.height) != (width, height)
+                    && crate::ios_bridge::known_foldable()
+                {
+                    eprintln!("nightjar: the picture is now {width}x{height}");
+                }
                 self.facts.width = width;
                 self.facts.height = height;
                 if confirmed || late {
@@ -221,7 +315,7 @@ impl Streaming {
                         Some(ModeApply::Rate(mode)) => {
                             self.pending_mode = None;
                             self.late_mode = None;
-                            self.stream_rate_changed(mode.fps_millihz.div_ceil(1000));
+                            self.stream_rate_changed(mode.fps_millihz);
                         }
                         // The timeout already put the old mode back: apply the whole asked mode.
                         Some(ModeApply::Whole(mode)) => {
@@ -231,7 +325,9 @@ impl Streaming {
                         None => {}
                     }
                 }
-            } else if decoded.setup.chroma_packing != 0 || decoded.setup.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
+            } else if decoded.setup.chroma_packing != 0
+                || decoded.setup.format & VIDEO_FORMAT_MASK_PYROWAVE != 0
+            {
                 // The menu's header and the session page name the stream's size: PyroWave and packed
                 // 4:4:4 tell it in their setup, a reconfigure's new setup included.
                 (self.facts.width, self.facts.height) = setup_size(&decoded.setup);
@@ -239,43 +335,64 @@ impl Streaming {
             if let Some((rtp, received)) = self.last_arrival {
                 let ticks = decoded.rtp.wrapping_sub(rtp) as i32;
                 if ticks > 0 && decoded.receive_us >= received {
-                    let delta = ((decoded.receive_us - received) as f64 / 1000.0 - f64::from(ticks) / 90.0).abs();
-                    self.jitter_ms = if self.jitter_ms < 0.0 { delta } else { self.jitter_ms + (delta - self.jitter_ms) / 16.0 };
+                    let delta = ((decoded.receive_us - received) as f64 / 1000.0
+                        - f64::from(ticks) / 90.0)
+                        .abs();
+                    self.jitter_ms = if self.jitter_ms < 0.0 {
+                        delta
+                    } else {
+                        self.jitter_ms + (delta - self.jitter_ms) / 16.0
+                    };
                 }
                 self.fps_evidence_step(ticks);
             }
             self.last_arrival = Some((decoded.rtp, decoded.receive_us));
-            self.doctor.arrived(decoded.number, decoded.rtp, decoded.host_latency, decoded.receive_us, self.facts.fps.max(0) as u32);
-            // Frames still waiting to be decoded: a queue that stays non-empty makes this
-            // picture's lateness the backlog's.
-            if self.pacer.mode == PacingMode::HostTimes || self.pacer.host_grid() {
-                self.pacer.set_decode_queue(self.session.decode_queue_len());
-            }
+            self.doctor.arrived(
+                decoded.number,
+                decoded.rtp,
+                decoded.host_latency,
+                decoded.receive_us,
+                self.facts.fps.max(0) as u32,
+            );
             self.pacer.accept(decoded);
         }
         self.taken_frames = frames;
-        if self.pending_mode.is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(5)) {
+        if self
+            .pending_mode
+            .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(5))
+        {
             // Kept for a picture of its size that arrives late: the PC may apply it after all.
             self.late_mode = self.pending_mode.take().map(|(mode, _)| mode);
             self.fps_evidence = 0;
             // The host applied nothing: rate, size, settings, the request in flight, the bitrate
             // policy and the menu's rate go back together, so no field keeps the asked mode.
             if let Some(before) = self.mode_before.take() {
-                before.restore(&mut self.facts.fps, &self.shared.fps_millihz, &mut self.settings, &mut self.requested_mode);
+                before.restore(
+                    &mut self.facts.fps,
+                    &self.shared.fps_millihz,
+                    &mut self.settings,
+                    &mut self.requested_mode,
+                );
                 self.plan.settings = self.settings.clone();
                 self.decode_generation += 1;
                 self.decode_window_us = session::now_us();
                 *lock(&self.shared.decode_window) = pipeline::DecodeWindow::default();
                 if let Some(rate) = &mut self.bitrate_policy {
-                    rate.set_mode(u32::from(before.requested.width), u32::from(before.requested.height), before.requested.fps_millihz.div_ceil(1000));
+                    rate.set_mode(
+                        u32::from(before.requested.width),
+                        u32::from(before.requested.height),
+                        before.requested.fps_millihz.div_ceil(1000),
+                    );
                 }
-                if let Some(rates) = &mut self.rate_change { rates.fps_set(before.fps_millihz); }
+                if let Some(rates) = &mut self.rate_change {
+                    rates.fps_set(before.fps_millihz);
+                }
                 self.sync_hint_floor(
                     u32::from(before.requested.width),
                     u32::from(before.requested.height),
                     before.requested.fps_millihz.div_ceil(1000),
                 );
-                self.stream_rate_changed(before.fps_millihz.div_ceil(1000).max(1));
+                self.stream_rate_changed(before.fps_millihz);
             }
             let quality_on = self.quality_mode != QualityMode::Off;
             self.quality_policy = None;
@@ -295,57 +412,134 @@ impl Streaming {
 
     /// How long the loop may sleep before the next picture is due.
     pub fn wait(&self) -> Wait {
-        if needs_immediate_redraw(self.needs_redraw, self.skipped_picture.is_some(), self.skipped.due_us()) {
+        let now_us = session::now_us();
+        #[cfg(target_os = "linux")]
+        let late_commit = self.kms_late_commit_at_us(now_us);
+        #[cfg(not(target_os = "linux"))]
+        let late_commit: Option<u64> = None;
+        if late_commit.is_none()
+            && needs_immediate_redraw(
+                self.needs_redraw,
+                self.skipped_picture.is_some(),
+                self.skipped.due_us(),
+            )
+        {
             return Wait::Now;
         }
         let due = match (self.pacer.next_due(), self.skipped.due_us()) {
             (Some(due), Some(skipped)) => Some(due.min(skipped)),
             (due, skipped) => due.or(skipped),
         };
+        let due = match (due, late_commit) {
+            (Some(due), Some(commit_at)) => Some(due.max(commit_at)),
+            (None, Some(commit_at)) => Some(commit_at),
+            (due, None) => due,
+        };
         // Frame Warp's next look at whether the held picture goes out again with a new shift.
-        let repeat = self.frame_warp.as_ref()
-            .and_then(|warp| warp.repeat_due_us(refresh_period_us(self.plan.display.refresh_hz)));
+        let repeat = self
+            .frame_warp
+            .as_ref()
+            .and_then(|warp| warp.repeat_due_us(refresh_period_us(self.active_refresh_hz())));
         let due = match (due, repeat) {
             (Some(due), Some(repeat)) => Some(due.min(repeat)),
             (due, repeat) => due.or(repeat),
         };
         // The held picture again, before a VRR panel refreshes by itself.
-        let keep = self.keeper.as_ref().filter(|_| self.keeper_on && self.keeper_repeats).and_then(|keeper| keeper.due_us(self.next_picture_us()));
+        let keep = self
+            .keeper
+            .as_ref()
+            .filter(|_| self.keeper_on && self.keeper_repeats)
+            .and_then(|keeper| keeper.due_us(self.next_picture_us()));
         let due = match (due, keep) {
             (Some(due), Some(keep)) => Some(due.min(keep)),
             (due, keep) => due.or(keep),
         };
         let wait = match due {
             Some(due) => {
-                let now = session::now_us();
-                if due <= now {
+                if due <= now_us {
                     Wait::Now
                 } else {
-                    Wait::For(Duration::from_micros(due - now))
+                    Wait::For(Duration::from_micros(due - now_us))
                 }
             }
-            None => Wait::For(Duration::from_millis(if self.controller_mouse_active || self.guide_waiting || self.audio_status.0.iter().any(|flags| *flags != 0) { 20 } else if self.overlay_visible { 250 } else { 500 })),
+            None => Wait::For(Duration::from_millis(
+                if self.guide_waiting || self.audio_status.0.iter().any(|flags| *flags != 0) {
+                    20
+                } else if self.overlay_visible {
+                    250
+                } else {
+                    500
+                },
+            )),
         };
         // A hide from the PC waiting out its delay, a held shortcut's release, the launch
-        // curtain's quiet watch, an idle overlay fallback and the end of automatic mouse mode's
-        // recentring window wake the loop when due.
+        // curtain's quiet watch, an idle overlay fallback, the 250 Hz controller-mouse tick,
+        // and the end of automatic mouse mode's recentring window wake the loop when due.
         let now = Instant::now();
         let overlay_wake = self
             .overlay_redraw_at
-            .filter(|_| self.overlay_visible)
+            .filter(|_| self.overlay_visible && late_commit.is_none())
             .map(|due| due.saturating_duration_since(now));
-        let wake = [self.cursor.hide_in(now), self.shortcut_release_in(now), self.curtain_wake_in(now), overlay_wake, self.mouse_update_in()]
-            .into_iter()
-            .flatten()
-            .min();
+        let controller_mouse_wake = self.controller_mouse_active.then(|| {
+            self.controller_mouse_next_tick
+                .map_or(crate::controller_mouse::TICK_PERIOD, |due| {
+                    due.saturating_duration_since(now)
+                })
+        });
+        let wake = [
+            self.cursor.hide_in(now),
+            self.shortcut_release_in(now),
+            self.curtain_wake_in(now),
+            overlay_wake,
+            controller_mouse_wake,
+            self.mouse_update_in(),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
         match (wait, wake) {
             (Wait::For(wait), Some(wake)) => Wait::For(wait.min(wake)),
             (wait, _) => wait,
         }
     }
 
+    /// When a due KMS picture should wait before committing (fixed-refresh blocking flips only,
+    /// nightjar#412). Returns `None` while the menu is open, fractional V-Sync holds frames, no
+    /// picture is due, or KMS can flip asynchronously / with VRR.
+    #[cfg(target_os = "linux")]
+    pub(super) fn kms_late_commit_at_us(&self, now_us: u64) -> Option<u64> {
+        if self.menu_visible || self.vrr.held(self.pacer.mode) > 1 {
+            return None;
+        }
+        if !self.pacer.next_due().is_some_and(|due| due <= now_us) {
+            return None;
+        }
+        self.kms
+            .as_ref()
+            .and_then(|kms| kms.late_commit_at_us(now_us))
+    }
+
+    /// Stateful counterpart of [`Self::kms_late_commit_at_us`] for [`Streaming::present`].
+    #[cfg(target_os = "linux")]
+    pub(super) fn should_defer_kms_commit(&mut self, now_us: u64) -> bool {
+        let eligible = !self.menu_visible
+            && self.vrr.held(self.pacer.mode) <= 1
+            && self.pacer.next_due().is_some_and(|due| due <= now_us);
+        let Some(kms) = self.kms.as_mut() else {
+            return false;
+        };
+        if !eligible {
+            kms.clear_late_commit_held();
+            return false;
+        }
+        kms.should_defer_commit(now_us)
+    }
+
     /// Whether a display plane may still take the pictures (`kms_scanout`).
     pub(super) fn kms_usable(&self) -> bool {
+        if lut::gates_direct_paths(self.lut.is_active()) {
+            return false;
+        }
         #[cfg(target_os = "linux")]
         return self.kms.as_ref().is_some_and(kms_scanout::Scanout::usable);
         #[cfg(not(target_os = "linux"))]
@@ -356,7 +550,12 @@ impl Streaming {
     /// renderer, as before, with a notice the first time the planes give up.
     #[cfg(target_os = "linux")]
     pub(super) fn scan_out(&mut self, decoded: &pipeline::Decoded) -> bool {
-        let Some(kms) = self.kms.as_mut().filter(|kms| kms.usable()) else { return false };
+        if lut::gates_direct_paths(self.lut.is_active()) {
+            return false;
+        }
+        let Some(kms) = self.kms.as_mut().filter(|kms| kms.usable()) else {
+            return false;
+        };
         let (scaling, top) = (self.settings.video_scaling, self.settings.align_video_top);
         let result = match self.texture.scanout_hdr(decoded) {
             Ok(hdr) => kms.prepare(decoded, hdr, |picture, area| {
@@ -382,7 +581,11 @@ impl Streaming {
     }
 }
 
-fn needs_immediate_redraw(needs_redraw: bool, has_skipped_picture: bool, skipped_due: Option<u64>) -> bool {
+fn needs_immediate_redraw(
+    needs_redraw: bool,
+    has_skipped_picture: bool,
+    skipped_due: Option<u64>,
+) -> bool {
     needs_redraw && !has_skipped_picture && skipped_due.is_none()
 }
 

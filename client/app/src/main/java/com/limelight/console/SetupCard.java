@@ -12,6 +12,11 @@ import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.preferences.PreferenceConfiguration;
 import com.limelight.preferences.SimpleProfile;
 
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+
 /**
  * Home's set-up card: after the first pairing it says what the automatic settings will use for this device and that
  * PC (resolution, frame rate, bitrate, HDR and the codec), so "is it set up right?" has an answer without opening
@@ -40,6 +45,15 @@ public final class SetupCard {
         }
     }
 
+    private static final Object LOCK = new Object();
+    private static final Object START_LOCK = new Object();
+    private static final ExecutorService START_EXECUTOR = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "SetupCard-init");
+        t.setDaemon(true);
+        return t;
+    });
+    private static Future<?> pendingStart;
+
     private SetupCard() {
     }
 
@@ -49,13 +63,24 @@ public final class SetupCard {
 
     /** A pairing succeeded. The first one this device ever makes offers the card; with another PC already paired it is not the first. */
     public static void offer(Context context, ComputerDetails computer) {
-        if (computer == null || computer.uuid == null || state(context).getBoolean(SEEN, false)) return;
-        int others = otherPairedPcs(context, computer.uuid);
-        if (others != UNREAD) offer(context, computer.uuid, others);
+        if (computer == null || computer.uuid == null) return;
+        awaitPendingStart();
+        synchronized (LOCK) {
+            if (state(context).getBoolean(SEEN, false)) return;
+            int others = otherPairedPcs(context, computer.uuid);
+            if (others != UNREAD) offerLocked(context, computer.uuid, others);
+        }
     }
 
     @VisibleForTesting
     static void offer(Context context, String uuid, int otherPairedPcs) {
+        awaitPendingStart();
+        synchronized (LOCK) {
+            offerLocked(context, uuid, otherPairedPcs);
+        }
+    }
+
+    private static void offerLocked(Context context, String uuid, int otherPairedPcs) {
         SharedPreferences state = state(context);
         if (state.getBoolean(SEEN, false)) return;
         SharedPreferences.Editor edit = state.edit().putBoolean(SEEN, true);
@@ -63,13 +88,43 @@ public final class SetupCard {
         edit.apply();
     }
 
+    /** Runs {@link #atStart(Context)} on a background executor so application startup does no SQLite or SharedPreferences I/O on the UI thread. */
+    public static void atStartAsync(Context context) {
+        if (context == null) return;
+        Context app = context.getApplicationContext();
+        Context target = app != null ? app : context;
+        synchronized (START_LOCK) {
+            pendingStart = START_EXECUTOR.submit(() -> atStart(target));
+        }
+    }
+
+    @VisibleForTesting
+    public static void awaitStartForTest() {
+        awaitPendingStart();
+    }
+
+    private static void awaitPendingStart() {
+        Future<?> pending;
+        synchronized (START_LOCK) {
+            pending = pendingStart;
+        }
+        if (pending == null) return;
+        try {
+            pending.get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (ExecutionException ignored) { }
+    }
+
     /**
      * The app starts. A device with a PC paired and no pairing seen came from a version before the card: its first
      * pairing is long done, so no later one (the same PC paired again, say) offers it.
      */
     public static void atStart(Context context) {
-        if (state(context).getBoolean(SEEN, false)) return;
-        if (otherPairedPcs(context, "") > 0) state(context).edit().putBoolean(SEEN, true).apply();
+        synchronized (LOCK) {
+            if (state(context).getBoolean(SEEN, false)) return;
+            if (otherPairedPcs(context, "") > 0) state(context).edit().putBoolean(SEEN, true).apply();
+        }
     }
 
     /** For the debug build's demo and its captures: the card as the first pairing with this PC leaves it. */

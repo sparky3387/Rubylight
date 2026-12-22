@@ -13,6 +13,9 @@ impl Injector {
         }
         Ok(())
     }
+    fn send_with_route(&self, inputs: &[INPUT], route: MouseRoute) -> Result<()> {
+        self.with_forced_route(route, || self.send(inputs))
+    }
     /// Send the pass's keyboard and mouse input, and record the presses
     /// Windows took. A refused press is not held.
     pub(super) fn flush_locked(&mut self, _order: &std::sync::MutexGuard<'_, ()>) {
@@ -62,12 +65,37 @@ impl Injector {
         if let Some(modifiers) = press.repeat
             && let Some(delay) = self.policy.repeat_delay
         {
+            // A second held key takes over repeating; the key it displaces
+            // stays held underneath and resumes when this one is released
+            // instead of repeat stopping for good.
+            self.repeat_stack.retain(|(key, ..)| *key != press.id);
+            if let Some(active) = self.repeat.take()
+                && active.0 != press.id
+            {
+                self.repeat_stack.push(active);
+            }
             self.repeat = Some((
                 press.id,
                 press.flags,
                 modifiers,
                 std::time::Instant::now() + delay,
             ));
+        }
+    }
+    /// A held key went away: forget it as a repeater, and when it was the
+    /// active one promote the most recently displaced held key, due one
+    /// repeat period from now (its own delay elapsed while it waited).
+    pub(super) fn repeat_released(&mut self, key: u32) {
+        self.repeat_stack.retain(|(held, ..)| *held != key);
+        if self.repeat.is_some_and(|(active, ..)| active == key) {
+            self.repeat = self.repeat_stack.pop().map(|(key, flags, modifiers, _)| {
+                (
+                    key,
+                    flags,
+                    modifiers,
+                    std::time::Instant::now() + self.policy.repeat_period,
+                )
+            });
         }
     }
     /// Whether a key (or button) press of the pass is still unsent: what
@@ -213,19 +241,32 @@ impl Injector {
         {
             self.repeat = Some((key, flags, modifiers, now + self.policy.repeat_period));
             let _order = SEND_ORDER.lock().unwrap();
-            let inputs = {
+            let (inputs, force_sendinput) = {
                 let held = HELD.lock().unwrap();
-                Self::repeat_inputs(
+                let mods = unheld_modifiers(key, modifiers, &self.keys, &held);
+                let target = Self::keyboard_input(
                     key,
+                    true,
                     flags,
-                    modifiers,
-                    &self.keys,
-                    &held,
                     self.policy.always_send_scancodes,
                     self.layout.as_ref(),
+                );
+                // SAFETY: `target` was built by `Self::keyboard_input` as `INPUT_KEYBOARD`.
+                let target_vhf = virtual_route::vhf_keyboard_event(unsafe { &target.Anonymous.ki })
+                    .is_some_and(|(hid_key, _)| {
+                        HELD_KEY_ROUTES.lock().unwrap().get(&hid_key) != Some(&false)
+                    });
+                (
+                    Self::with_modifiers(target, mods, self.policy.always_send_scancodes),
+                    mods != 0 && !target_vhf,
                 )
             };
-            if let Err(error) = self.send(&inputs) {
+            let result = if force_sendinput {
+                self.send_with_route(&inputs, MouseRoute::Injection)
+            } else {
+                self.send(&inputs)
+            };
+            if let Err(error) = result {
                 first.get_or_insert(error);
             }
         }
@@ -241,7 +282,13 @@ impl Injector {
                 .iter()
                 .any(|entry| !is_modifier(entry.key))
             {
-                return self.deferred_key_releases.back().map(|entry| entry.due);
+                // Anchor trailing modifiers to the latest pending deadline so an out-of-order
+                // earlier tap never releases a wrapped modifier prematurely.
+                return self
+                    .deferred_key_releases
+                    .iter()
+                    .map(|entry| entry.due)
+                    .max();
             }
             return None;
         }
@@ -254,44 +301,70 @@ impl Injector {
         let now = std::time::Instant::now();
         if !self
             .deferred_key_releases
-            .front()
-            .is_some_and(|entry| now >= entry.due)
+            .iter()
+            .any(|entry| now >= entry.due)
         {
             return Ok(());
         }
         let order = SEND_ORDER.lock().unwrap();
+        self.flush_and_sync_locked(&order);
         let mut first = None;
-        while self
-            .deferred_key_releases
-            .front()
-            .is_some_and(|entry| now >= entry.due)
-        {
-            let entry = self.deferred_key_releases.pop_front().unwrap();
-            if let Err(error) = self.release_deferred_key_locked(&order, entry) {
-                first.get_or_insert(error);
+        let mut index = 0;
+        while index < self.deferred_key_releases.len() {
+            if now >= self.deferred_key_releases[index].due {
+                let entry = self.deferred_key_releases.remove(index).unwrap();
+                if let Err(error) = self.release_deferred_key_locked(&order, entry) {
+                    first.get_or_insert(error);
+                }
+            } else {
+                index += 1;
             }
         }
         first.map_or(Ok(()), Err)
     }
-    /// Flushes deferred releases in FIFO order up through `target` before a rapid
-    /// repeat press of `target` arrives, so double-taps never get dropped or reordered.
-    pub(super) fn flush_deferred_keys_through_locked(
-        &mut self,
-        order: &std::sync::MutexGuard<'_, ()>,
-        target: u32,
-    ) {
-        let Some(pos) = self
-            .deferred_key_releases
-            .iter()
-            .position(|entry| entry.key == target)
-        else {
-            return;
-        };
+    fn flush_deferred_through_locked(&mut self, order: &std::sync::MutexGuard<'_, ()>, pos: usize) {
+        // Drain any already-staged inputs (moves, non-deferred releases) before emitting
+        // deferred releases directly via `self.send`.
+        self.flush_and_sync_locked(order);
         for _ in 0..=pos {
             let entry = self.deferred_key_releases.pop_front().unwrap();
             if let Err(error) = self.release_deferred_key_locked(order, entry) {
                 self.pending.errors.push(error);
             }
+        }
+    }
+    /// Flushes deferred releases in arrival order up through the latest entry required
+    /// before injecting a new key-down for `target`: `target` itself (for rapid double-taps)
+    /// and any deferred modifier release (so finished Shift/Ctrl/Alt/Win taps never leak).
+    pub(super) fn flush_deferred_keys_for_down_locked(
+        &mut self,
+        order: &std::sync::MutexGuard<'_, ()>,
+        target: u32,
+    ) {
+        let target_pos = self
+            .deferred_key_releases
+            .iter()
+            .position(|entry| entry.key == target);
+        let modifier_pos = self
+            .deferred_key_releases
+            .iter()
+            .rposition(|entry| is_modifier(entry.key));
+        if let Some(pos) = target_pos.max(modifier_pos) {
+            self.flush_deferred_through_locked(order, pos);
+        }
+    }
+    /// Flushes any deferred modifier releases (and preceding wrapped taps) before a
+    /// subsequent click, text, touch, or pen event so finished modifier taps never leak.
+    pub(super) fn flush_deferred_modifiers_locked(
+        &mut self,
+        order: &std::sync::MutexGuard<'_, ()>,
+    ) {
+        if let Some(pos) = self
+            .deferred_key_releases
+            .iter()
+            .rposition(|entry| is_modifier(entry.key))
+        {
+            self.flush_deferred_through_locked(order, pos);
         }
     }
     fn release_deferred_key_locked(
@@ -305,6 +378,7 @@ impl Injector {
         if !owned {
             return Ok(());
         }
+        self.repeat_released(entry.key);
         let input = self.key_scan(entry.key, false, entry.flags);
         self.held_locked(order, true, entry.key, false, true, input)
     }
@@ -359,6 +433,7 @@ impl Injector {
     /// One repeat of a held key. The modifiers pressed around it at key-down
     /// are pressed again only while still no client holds them: the repeat
     /// must not release a Shift the user pressed since.
+    #[cfg(test)]
     fn repeat_inputs(
         key: u32,
         flags: u8,
@@ -548,7 +623,7 @@ pub(super) fn keyboard_identity(key: u16, modifiers: u8) -> u32 {
             0
         }
 }
-const MODIFIER_SHIFT: u8 = 0x01;
+pub(super) const MODIFIER_SHIFT: u8 = 0x01;
 const MODIFIER_CTRL: u8 = 0x02;
 const MODIFIER_ALT: u8 = 0x04;
 pub(super) fn is_modifier(key: u32) -> bool {

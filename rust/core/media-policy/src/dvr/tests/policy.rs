@@ -205,10 +205,17 @@ fn quota_plan_evicts_the_oldest_replays_only() {
 #[test]
 fn quota_plan_keeps_the_disk_floor() {
     const GIB: u64 = 1 << 30;
+    let manual = [clip("manual-a", 2 * GIB, 1, ClipKind::Manual, false)];
+    assert_eq!(
+        plan(&manual, GIB, 100 * GIB, Some(GIB), GIB),
+        Err(Refusal::DiskFull),
+        "manual clips are never evicted to make disk floor"
+    );
     let clips = [clip("replay-a", 2 * GIB, 1, ClipKind::Replay, false)];
+    // Even within the quota limit, evictable replay clips are deleted to satisfy the disk floor.
     assert_eq!(
         plan(&clips, GIB, 100 * GIB, Some(GIB), GIB),
-        Err(Refusal::DiskFull)
+        Ok(vec!["replay-a".to_string()])
     );
     assert_eq!(plan(&clips, GIB, 100 * GIB, Some(2 * GIB), GIB), Ok(vec![]));
     // Evicting for the quota frees disk space too.
@@ -223,10 +230,76 @@ fn quota_plan_keeps_the_disk_floor() {
 }
 
 #[test]
+fn quota_plan_counts_synthetic_open_in_flight_entries() {
+    const GIB: u64 = 1 << 30;
+    // A recording still being written is invisible to the on-disk listing (its bytes are in a
+    // `.tmp` file), so the caller adds it as a synthetic open entry. Without it 4 GiB stored +
+    // 4 GiB incoming would fit a 10 GiB limit and nothing would be evicted; with the 6 GiB
+    // in flight the oldest replay must go, and the open entry itself is never evicted.
+    let clips = [
+        clip("replay-a", 4 * GIB, 1, ClipKind::Replay, false),
+        clip("manual-in-flight", 6 * GIB, 0, ClipKind::Manual, true),
+    ];
+    assert_eq!(
+        plan(&clips, 4 * GIB, 10 * GIB, None, GIB),
+        Ok(vec!["replay-a".to_string()])
+    );
+    // In flight alone can also exhaust the quota: nothing evictable remains.
+    assert_eq!(
+        plan(&clips, 5 * GIB, 10 * GIB, None, GIB),
+        Err(Refusal::QuotaExceeded)
+    );
+}
+
+#[test]
 fn codecs_map_from_the_negotiated_value() {
     assert_eq!(VideoCodec::from_negotiated(0), Some(VideoCodec::H264));
     assert_eq!(VideoCodec::from_negotiated(1), Some(VideoCodec::Hevc));
     assert_eq!(VideoCodec::from_negotiated(2), Some(VideoCodec::Av1));
     assert_eq!(VideoCodec::from_negotiated(3), None, "PyroWave");
     assert_eq!(VideoCodec::from_negotiated(9), None);
+}
+
+#[test]
+fn quota_plan_evicts_multiple_replay_clips_to_keep_disk_floor() {
+    let entries = vec![
+        StoredClip {
+            id: "oldest".into(),
+            kind: ClipKind::Replay,
+            bytes: 500,
+            created_unix_ms: 100,
+            open: false,
+        },
+        StoredClip {
+            id: "older".into(),
+            kind: ClipKind::Replay,
+            bytes: 500,
+            created_unix_ms: 200,
+            open: false,
+        },
+        StoredClip {
+            id: "newest".into(),
+            kind: ClipKind::Replay,
+            bytes: 500,
+            created_unix_ms: 300,
+            open: false,
+        },
+        StoredClip {
+            id: "pinned".into(),
+            kind: ClipKind::Manual,
+            bytes: 900,
+            created_unix_ms: 50,
+            open: false,
+        },
+    ];
+    let evicted = plan(&entries, 1_500, 10_000, Some(2_000), 1_400)
+        .expect("evicting two older replay clips restores disk floor");
+    assert_eq!(evicted, vec!["oldest".to_owned(), "older".to_owned()]);
+
+    // Even after evicting all three replay clips (2_000 + 1_500 < 1_500 + 2_200),
+    // remaining manual clip cannot be evicted.
+    assert_eq!(
+        plan(&entries, 1_500, 10_000, Some(2_000), 2_200),
+        Err(Refusal::DiskFull)
+    );
 }

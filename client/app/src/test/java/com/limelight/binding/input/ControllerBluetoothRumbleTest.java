@@ -284,4 +284,57 @@ public class ControllerBluetoothRumbleTest {
         String fallback = ControllerDeviceClassifier.formatVibratorDiagnostics(0x2dc8, 0x310a, true, null, "none");
         assertEquals("vid=0x2dc8 pid=0x310a external=true route=none", fallback);
     }
+
+    @Test
+    public void cachedVibrationAttrsFieldIsObjectAndMixedBinderUsbSlotRecoversAfterRateLimit() throws Exception {
+        java.lang.reflect.Field field = ControllerRumbleRouter.class.getDeclaredField("cachedVibrationAttrs");
+        assertEquals("Field must stay Object to avoid API 30 NewApi class reflection failures on minSdk 25",
+                Object.class, field.getType());
+
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            NvConnection connection = new NvConnection(null,
+                    new ComputerDetails.AddressTuple("127.0.0.1", 47989), 47984, "test",
+                    new StreamConfiguration.Builder().build(), null, null);
+            ControllerHandler handler = new ControllerHandler(activity.get(), connection, null, new PreferenceConfiguration());
+            try {
+                VibratorManager binderVm = manager(true, true);
+                ControllerHandler.InputDeviceContext binderCtx = handler.new InputDeviceContext();
+                binderCtx.assignedControllerNumber = true;
+                binderCtx.controllerNumber = 0;
+                binderCtx.vibratorManager = binderVm;
+                handler.inputDeviceContexts.put(999, binderCtx);
+
+                java.util.List<short[]> usbRumbles = new java.util.ArrayList<>();
+                com.limelight.binding.input.driver.AbstractController fakeUsbPad =
+                        new com.limelight.binding.input.driver.AbstractController(77, null, 0, 0) {
+                    @Override public boolean start() { return true; }
+                    @Override public void stop() { }
+                    @Override public void rumble(short low, short high) { usbRumbles.add(new short[] {low, high}); }
+                    @Override public void rumbleTriggers(short left, short right) { }
+                };
+                ControllerHandler.UsbDeviceContext usbCtx = handler.new UsbDeviceContext();
+                usbCtx.assignedControllerNumber = true;
+                usbCtx.controllerNumber = 0;
+                usbCtx.device = fakeUsbPad;
+                handler.usbDeviceContexts.put(77, usbCtx);
+
+                // First update at t=100ms drives both Binder VibratorManager and USB pad.
+                handler.rumble.submitAudioHapticsRumble((short) 10000, (short) 5000, 100L);
+                assertEquals(1, stateOf(binderVm).vibrateCount);
+                assertEquals(1, usbRumbles.size());
+
+                // Second update 10ms later (<33ms) skips Binder rate-limit but updates USB pad.
+                handler.rumble.submitAudioHapticsRumble((short) 20000, (short) 8000, 110L);
+                assertEquals(1, stateOf(binderVm).vibrateCount);
+                assertEquals(2, usbRumbles.size());
+
+                // Third update after 33ms with identical levels catches up Binder VibratorManager without duplicating USB.
+                handler.rumble.submitAudioHapticsRumble((short) 20000, (short) 8000, 150L);
+                assertEquals("Binder motor must catch up once rate-limit expires", 2, stateOf(binderVm).vibrateCount);
+                assertEquals("USB pad already received identical level", 2, usbRumbles.size());
+            } finally {
+                handler.destroy();
+            }
+        }
+    }
 }

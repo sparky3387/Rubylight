@@ -62,6 +62,7 @@ public final class ContinueHereGate {
                 LimeLog.warning("Could not read who plays the game; starting the stream: " + e.getMessage());
             }
         }, "Continue here read");
+        reading.setDaemon(true);
         reading.start();
         try {
             reading.join(waitMs);
@@ -70,6 +71,7 @@ public final class ContinueHereGate {
         }
         if (reading.isAlive()) {
             LimeLog.warning("Could not read who plays the game in time; starting the stream");
+            reading.interrupt();
         }
         return answer.get();
     }
@@ -119,25 +121,35 @@ public final class ContinueHereGate {
         Context appContext = parent.getApplicationContext();
         new Thread(() -> {
             StreamMove read = readWithin(client::streamMove, SELECT_READ_WAIT_MS);
-            parent.runOnUiThread(() -> {
-                if (parent.isFinishing() && !parent.isChangingConfigurations()) {
-                    return;
-                }
-                boolean ask = read != null && asks(true, true, read, app);
-                if (parent.isFinishing() || parent.isDestroyed()) {
-                    // Activity was destroyed by configuration change before answer arrived: still start cleanly
-                    // with application context instead of silently dropping the user's launch.
-                    start.accept(appContext, false);
-                    return;
-                }
-                if (ask) {
-                    prompt(parent, computer, client, read, start).show();
-                } else {
-                    start.accept(parent, false);
-                }
-            });
+            parent.runOnUiThread(() -> completeHandle(parent, app, computer, client, read, start));
         }, "Continue here select").start();
         return true;
+    }
+
+    @VisibleForTesting
+    static void completeHandle(Activity parent, NvApp app, ComputerDetails computer,
+                               NativeApiClient client, StreamMove read, BiConsumer<Context, Boolean> start) {
+        if (parent.isFinishing() && !parent.isChangingConfigurations()) {
+            return;
+        }
+        boolean ask = read != null && asks(true, true, read, app);
+        if (parent.isFinishing() || parent.isDestroyed()) {
+            if (ask) {
+                // Configuration change destroyed parent while another device is playing: do not
+                // bypass the "Continue here" prompt or PIN lock by starting directly.
+                LimeLog.info("Continue here prompt deferred across configuration change; launch cancelled");
+                return;
+            }
+            // Activity was destroyed by configuration change before answer arrived: still start cleanly
+            // with application context instead of silently dropping the user's launch.
+            start.accept(parent.getApplicationContext(), false);
+            return;
+        }
+        if (ask) {
+            UiHelper.showDialog(parent, prompt(parent, computer, client, read, start));
+        } else {
+            start.accept(parent, false);
+        }
     }
 
     @VisibleForTesting
@@ -206,11 +218,11 @@ public final class ContinueHereGate {
                     Toast.makeText(application, application.getString(R.string.continue_here_failed) + "\n" + why,
                             Toast.LENGTH_LONG).show();
                 } else {
-                    new NavigationDialogBuilder(parent)
+                    UiHelper.showDialog(parent, new NavigationDialogBuilder(parent)
                             .setTitle(R.string.continue_here_failed)
                             .setMessage(why)
                             .setPositiveButton(android.R.string.ok, null)
-                            .show();
+                            .create());
                 }
             });
         }, "Continue here").start();

@@ -1,0 +1,3 @@
+• Workstation Mode: stream approved Windows apps or an isolated desktop with pen input, app audio, mic forwarding, dynamic resize, clipboard sync and resumable file transfers.
+• Refreshed flat UI with quiet defaults, Virtual Keyboard, Controller Studio and per-PC/per-game overrides.
+• Frame Warp & 120 Hz pacing polish, uncompressed Vulkan front buffers with driver warnings, TV PIN quick-entry, GameSir G7 Pro 8K USB support and Unlocked FPS frame-time pacing on Android TVs.

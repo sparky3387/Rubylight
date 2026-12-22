@@ -9,7 +9,7 @@ license.workspace = true
 aes = "0.8"
 anyhow.workspace = true
 hex = "0.4"
-pem = "3.0"
+pem = "4.0"
 rand = "0.8"
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }
 regex = "1.12"

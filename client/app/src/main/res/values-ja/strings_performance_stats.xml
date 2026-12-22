@@ -14,6 +14,7 @@
     <string name="hardware_title">PC のハードウェア（全 GPU）</string>
     <string name="hardware_cpu">PC の CPU: %1$s%%</string>
     <string name="hardware_gpu_summary">PC の GPU %1$d: %2$s%% · %3$s °C · %4$s W</string>
+    <string name="hardware_gpu_summary_named">%1$s: %2$s%% · %3$s °C · %4$s W</string>
     <string name="hardware_sample">PC のサンプル: Unix エポックから %1$d ms · 間隔: %2$d ms</string>
     <string name="hardware_gpu_name">GPU %1$d · %2$s</string>
     <string name="hardware_gpu_unnamed">名前のない GPU</string>
@@ -26,4 +27,6 @@
     <string name="hardware_gpu_encoder">ビデオエンコーダー: %1$s%%</string>
     <string name="stats_capture_to_display">遅延: %1$s ms (±%2$s ms) キャプチャから表示</string>
     <string name="stats_capture_to_submit">遅延: %1$s ms (±%2$s ms) キャプチャから送信</string>
+    <string name="stats_capture_to_display_short">表示まで %1$.1f ms</string>
+    <string name="stats_capture_to_submit_short">送信まで %1$.1f ms</string>
 </resources>

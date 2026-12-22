@@ -94,7 +94,8 @@ impl<T> DerefMut for ListGuard<'_, T> {
 
 impl<T> Drop for ListGuard<'_, T> {
     fn drop(&mut self) {
-        self.non_empty.store(!self.guard.is_empty(), Ordering::Release);
+        self.non_empty
+            .store(!self.guard.is_empty(), Ordering::Release);
     }
 }
 

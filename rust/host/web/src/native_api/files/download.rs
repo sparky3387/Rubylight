@@ -1,20 +1,51 @@
 //! Streaming file downloads for Native API `/files/content` and `/folders/{id}/content`.
-use super::{CHUNK, DownloadSlot, PACE_CHECK, QUEUE, Recheck, paced_blocking};
+use super::{CHUNK, DownloadSlot, PACE_CHECK, QUEUE, Recheck};
 use crate::native_api::Failure;
 use axum::{
-    body::{Body, Bytes},
+    body::{Body, Bytes, HttpBody},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use butterpollo_stream::state::Shared;
+use hyper::body::Frame;
 use std::{
     fs::File,
     io::{self, Read},
     pin::Pin,
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
+
+async fn pace_wait(
+    wait: Duration,
+    recheck: &mut Recheck,
+    tx: &mpsc::Sender<Bytes>,
+) -> io::Result<bool> {
+    let refused =
+        |refusal: Failure| io::Error::new(io::ErrorKind::PermissionDenied, refusal.message);
+    if tx.is_closed() {
+        return Ok(false);
+    }
+    if wait.is_zero() {
+        recheck.check().map_err(refused)?;
+        return Ok(true);
+    }
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        recheck.check().map_err(refused)?;
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return Ok(true);
+        }
+        let step = (until - now).min(PACE_CHECK);
+        tokio::select! {
+            biased;
+            () = tx.closed() => return Ok(false),
+            () = tokio::time::sleep(step) => {}
+        }
+    }
+}
 
 /// Answers with the `length` bytes of `file`, read on a blocking thread
 /// through the pacer while `recheck` holds. The slot frees once the file is
@@ -38,7 +69,9 @@ pub(in crate::native_api) fn send_file(
             |refusal: Failure| io::Error::new(io::ErrorKind::PermissionDenied, refusal.message);
         let sent = read_exactly(&mut file, length, |chunk| {
             let wait = h.file_transfers.pace(&h, chunk.len() as u64);
-            paced_blocking(wait, &mut recheck).map_err(refused)?;
+            if !runtime.block_on(pace_wait(wait, &mut recheck, &tx))? {
+                return Ok(false);
+            }
             let stalled = Instant::now() + idle;
             let permit = loop {
                 match runtime.block_on(tokio::time::timeout(PACE_CHECK, tx.reserve())) {
@@ -59,19 +92,16 @@ pub(in crate::native_api) fn send_file(
         });
         if let Err(error) = sent {
             tracing::warn!("File transfer stopped a download: {error}");
-            // Sent before the queue closes, so the body ends with it after
-            // the chunks queued.
+            // Sent before `tx` drops, so the body ends with it after the queued chunks.
             let _ = fail.send(error);
         }
+        drop(tx);
     });
-    let body = Body::from_stream(tokio_util::io::ReaderStream::with_capacity(
-        Chunks {
-            rx,
-            failed,
-            current: Bytes::new(),
-        },
-        CHUNK,
-    ));
+    let body = Body::new(Chunks {
+        rx,
+        failed,
+        done: false,
+    });
     (
         StatusCode::OK,
         [
@@ -132,33 +162,97 @@ pub(super) fn read_exactly(
     }
 }
 
-/// The download's chunks as a reader. A download that failed ends the body
-/// with its error once the chunks queued are read.
+/// The download's chunks as a direct HTTP body. A download that failed ends the
+/// body with its error once the chunks queued are read.
 struct Chunks {
     rx: mpsc::Receiver<Bytes>,
     failed: oneshot::Receiver<io::Error>,
-    current: Bytes,
+    done: bool,
 }
-impl tokio::io::AsyncRead for Chunks {
-    fn poll_read(
+
+impl HttpBody for Chunks {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        while this.current.is_empty() {
-            match std::task::ready!(this.rx.poll_recv(cx)) {
-                Some(chunk) => this.current = chunk,
-                None => {
-                    return Poll::Ready(match this.failed.try_recv() {
-                        Ok(error) => Err(error),
-                        Err(_) => Ok(()),
-                    });
+        if this.done {
+            return Poll::Ready(None);
+        }
+        match std::task::ready!(this.rx.poll_recv(cx)) {
+            Some(chunk) => Poll::Ready(Some(Ok(Frame::data(chunk)))),
+            None => {
+                this.done = true;
+                match this.failed.try_recv() {
+                    Ok(error) => Poll::Ready(Some(Err(error))),
+                    Err(_) => Poll::Ready(None),
                 }
             }
         }
-        let n = buf.remaining().min(this.current.len());
-        buf.put_slice(&this.current.split_to(n));
-        Poll::Ready(Ok(()))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::future::poll_fn;
+
+    #[tokio::test]
+    async fn chunks_stream_bytes_zero_copy_and_deliver_trailing_error() {
+        let (tx, rx) = mpsc::channel(4);
+        let (fail, failed) = oneshot::channel();
+        let chunk = Bytes::from_static(b"hello-download");
+        let ptr = chunk.as_ptr();
+        tx.send(chunk).await.unwrap();
+        fail.send(io::Error::new(io::ErrorKind::TimedOut, "stalled"))
+            .unwrap();
+        drop(tx);
+
+        let mut body = Chunks {
+            rx,
+            failed,
+            done: false,
+        };
+        let first = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap()
+            .unwrap();
+        let data = first.into_data().unwrap();
+        assert_eq!(&data[..], b"hello-download");
+        assert_eq!(data.as_ptr(), ptr);
+
+        let second = poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+            .await
+            .unwrap();
+        assert_eq!(second.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(body.is_end_stream());
+        assert!(
+            poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                .await
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn pace_wait_returns_false_immediately_when_client_disconnects() {
+        let (tx, rx) = mpsc::channel(1);
+        let mut recheck = Recheck::with(|| Ok(()));
+        let handle =
+            tokio::spawn(async move { pace_wait(Duration::from_secs(5), &mut recheck, &tx).await });
+        tokio::task::yield_now().await;
+        drop(rx);
+        let result = tokio::time::timeout(Duration::from_millis(250), handle)
+            .await
+            .expect("pace_wait must wake immediately when rx drops")
+            .unwrap()
+            .unwrap();
+        assert!(!result);
     }
 }

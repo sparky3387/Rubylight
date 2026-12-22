@@ -363,6 +363,13 @@ impl Input {
         // the copy writes `width * 2` bytes by `rows` rows within the `pitch` allocation made in
         // `new`, ordered on `stream` (which matches NVENC's IO stream).
         unsafe {
+            if self.mapped {
+                check(
+                    (self.context.api.unmap)(1, &mut self.resource, stream),
+                    "unmap previously mapped D3D11 input",
+                )?;
+                self.mapped = false;
+            }
             check(
                 (self.context.api.map)(1, &mut self.resource, stream),
                 "map D3D11 input",

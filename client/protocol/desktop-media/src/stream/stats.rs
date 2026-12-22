@@ -5,20 +5,33 @@ use super::*;
 /// The overlay's early decode line: frames per second decoded ahead, and the fallbacks of the
 /// last interval and in all (`now` and `last` are the early frame and fallback totals).
 pub(super) fn early_line(now: (u64, u64), last: (u64, u64), secs: f64) -> String {
-    trf("{} early/s, {} whole in the last second, {} fallbacks in all",
-        &[&format!("{:.0}", now.0.saturating_sub(last.0) as f64 / secs), &now.1.saturating_sub(last.1), &now.1])
+    trf(
+        "{} early/s, {} whole in the last second, {} fallbacks in all",
+        &[
+            &format!("{:.0}", now.0.saturating_sub(last.0) as f64 / secs),
+            &now.1.saturating_sub(last.1),
+            &now.1,
+        ],
+    )
 }
 
 /// The overlay's line while the host holds the bitrate down for the network: whole Mbps from 10,
 /// one decimal below, as Nightjar Android says it.
 pub(super) fn link_notice_line(notice: &LinkNotice) -> String {
-    trf("PC lowered the bitrate to {} Mbps: network", &[&link_mbps(notice)])
+    trf(
+        "PC lowered the bitrate to {} Mbps: network",
+        &[&link_mbps(notice)],
+    )
 }
 
 /// The notice's rate in Mbps as the overlay says it.
 fn link_mbps(notice: &LinkNotice) -> String {
     let mbps = f64::from(notice.current_kbps) / 1000.0;
-    if mbps >= 10.0 { format!("{mbps:.0}") } else { format!("{mbps:.1}") }
+    if mbps >= 10.0 {
+        format!("{mbps:.0}")
+    } else {
+        format!("{mbps:.1}")
+    }
 }
 
 /// The in-stream notice, once per stream, that the PC lowered the bitrate: what happened, the
@@ -26,65 +39,126 @@ fn link_mbps(notice: &LinkNotice) -> String {
 /// that stops it. Elsewhere no remedy would work, so it only says what happened.
 pub(super) fn link_lowered_toast(notice: &LinkNotice, can_keep: bool) -> String {
     if can_keep {
-        trf("The PC lowered the bitrate to {} Mbps. To keep your bitrate, open the Control Center and turn on Keep my bitrate.", &[&link_mbps(notice)])
+        trf(
+            "The PC lowered the bitrate to {} Mbps. To keep your bitrate, open the Control Center and turn on Keep my bitrate.",
+            &[&link_mbps(notice)],
+        )
     } else {
-        trf("The PC lowered the bitrate to {} Mbps for the network.", &[&link_mbps(notice)])
+        trf(
+            "The PC lowered the bitrate to {} Mbps for the network.",
+            &[&link_mbps(notice)],
+        )
     }
 }
 
 /// The notice for a PC's report that it holds the bitrate down, when it is to be told now. `kept`
 /// is the stream menu's Keep my bitrate (`None` on a PC that takes no rate changes, where Never
 /// alone keeps it quiet): a takeover the PC refused or never answered no longer counts.
-pub(super) fn link_notice_toast(notice: &LinkNotice, told: bool, overlay_visible: bool, keep_chosen: bool, kept: Option<bool>) -> Option<String> {
-    tell_link_lowered(notice.state, told, overlay_visible, kept.unwrap_or(keep_chosen)).then(|| link_lowered_toast(notice, kept.is_some()))
+/// Suppressed when `hide_warnings` (`Settings::hide_connection_warnings`) is enabled.
+pub(super) fn link_notice_toast(
+    notice: &LinkNotice,
+    told: bool,
+    overlay_visible: bool,
+    keep_chosen: bool,
+    kept: Option<bool>,
+    hide_warnings: bool,
+) -> Option<String> {
+    (!hide_warnings
+        && tell_link_lowered(
+            notice.state,
+            told,
+            overlay_visible,
+            kept.unwrap_or(keep_chosen),
+        ))
+    .then(|| link_lowered_toast(notice, kept.is_some()))
 }
 
 /// Whether a PC's report that it holds the bitrate down is told to the player now: the first
 /// time in the stream, with the overlay (which has its own line) hidden, and not with "Never".
-pub(super) fn tell_link_lowered(state: LinkState, told: bool, overlay_visible: bool, keep_bitrate: bool) -> bool {
+pub(super) fn tell_link_lowered(
+    state: LinkState,
+    told: bool,
+    overlay_visible: bool,
+    keep_bitrate: bool,
+) -> bool {
     state != LinkState::Full && !told && !overlay_visible && !keep_bitrate
 }
 
 /// The overlay's host pipeline line: the frames per second each host stage handled over the
 /// host's last window (0x553D), "-" for a stage the host can't count.
 pub(super) fn pipeline_rates_line(report: &PipelineRatesReport) -> String {
-    let fps = |mhz: u32| if mhz == UNKNOWN { "-".to_owned() } else { format!("{:.1}", f64::from(mhz) / 1000.0) };
-    trf("{} source, {} captured, {} encoded, {} sent, {} repeated fps", &[
-        &fps(report.source_mhz),
-        &fps(report.capture_mhz),
-        &fps(report.submit_mhz),
-        &fps(report.output_mhz),
-        &fps(report.repeat_mhz),
-    ])
+    let fps = |mhz: u32| {
+        if mhz == UNKNOWN {
+            "-".to_owned()
+        } else {
+            format!("{:.1}", f64::from(mhz) / 1000.0)
+        }
+    };
+    trf(
+        "{} source, {} captured, {} encoded, {} sent, {} repeated fps",
+        &[
+            &fps(report.source_mhz),
+            &fps(report.capture_mhz),
+            &fps(report.submit_mhz),
+            &fps(report.output_mhz),
+            &fps(report.repeat_mhz),
+        ],
+    )
 }
 
 /// The line logged when any session ends: what the decoder was given, and the frames lost
 /// before the picture (skipped because the decoder had newer ones waiting, over the decoder
 /// queue, or replaced by a newer one before they were due).
-pub(super) fn video_summary(submitted: u64, skipped: u64, queue_overflows: u64, replaced: u64) -> String {
-    format!("nightjar: video: {submitted} frames to the decoder, {skipped} skipped for a newer frame, \
-        {queue_overflows} dropped over the decoder queue, {replaced} replaced before they were shown")
+pub(super) fn video_summary(
+    submitted: u64,
+    skipped: u64,
+    queue_overflows: u64,
+    replaced: u64,
+) -> String {
+    format!(
+        "nightjar: video: {submitted} frames to the decoder, {skipped} skipped for a newer frame, \
+        {queue_overflows} dropped over the decoder queue, {replaced} replaced before they were shown"
+    )
 }
 
 /// The line logged when an early decode session ends: the three counters of the decoder and
 /// the chunks the queue dropped.
-pub(super) fn early_summary(early_frames: u64, fallbacks: u64, chunk_us: u64, chunks_dropped: u64) -> String {
-    format!("nightjar: early decode: {early_frames} frames decoded ahead, {fallbacks} fell back to the whole frame, \
-        {chunks_dropped} chunks dropped, {:.1} ms of decoding done while frames arrived", chunk_us as f64 / 1000.0)
+pub(super) fn early_summary(
+    early_frames: u64,
+    fallbacks: u64,
+    chunk_us: u64,
+    chunks_dropped: u64,
+) -> String {
+    format!(
+        "nightjar: early decode: {early_frames} frames decoded ahead, {fallbacks} fell back to the whole frame, \
+        {chunks_dropped} chunks dropped, {:.1} ms of decoding done while frames arrived",
+        chunk_us as f64 / 1000.0
+    )
 }
 
 /// Whether a stream runs the display check for VRR: every VRR stream (`vrr`: the setting is on and
 /// the swap chain tears) that presents with tearing and would pace otherwise without VRR
 /// (`fallback`), unless `NIGHTJAR_VRR_CHECK` (`forced`) says off. The VRR setting is on by default,
 /// and without the check a fixed refresh display tears.
-pub(super) fn checks_display_for_vrr(vrr: bool, pacing: PacingMode, fallback: PacingMode, forced: Option<bool>) -> bool {
+pub(super) fn checks_display_for_vrr(
+    vrr: bool,
+    pacing: PacingMode,
+    fallback: PacingMode,
+    forced: Option<bool>,
+) -> bool {
     vrr && pacing != PacingMode::Vsync && fallback != pacing && forced != Some(false)
 }
 
 /// Whether a tearing VRR stream whose pacing the check would not change (V-Sync off) still reads
 /// the display, for its present mode alone: one that keeps MAILBOX for VRR (`keeps_mailbox`, a
 /// Wayland compositor, `present::prefers_immediate`) has to tear on a fixed refresh display.
-pub(super) fn checks_display_for_present_mode(vrr: bool, pacing: PacingMode, pacing_check: bool, keeps_mailbox: bool, forced: Option<bool>) -> bool {
+pub(super) fn checks_display_for_present_mode(
+    vrr: bool,
+    pacing: PacingMode,
+    pacing_check: bool,
+    keeps_mailbox: bool,
+    forced: Option<bool>,
+) -> bool {
     vrr && pacing != PacingMode::Vsync && !pacing_check && keeps_mailbox && forced != Some(false)
 }
 
@@ -92,7 +166,11 @@ pub(super) fn checks_display_for_present_mode(vrr: bool, pacing: PacingMode, pac
 /// for the VRR display check, for `NIGHTJAR_VRR_SYNC=scan`, which waits on the beam, and for the
 /// repeats of a VRR stream (`lfc`). None for every other stream.
 pub(super) fn display_probe(vrr: &present::VrrPacing) -> Option<&'static str> {
-    if vrr.check || vrr.present_check || matches!(vrr.sync, present::VrrSync::Scan | present::VrrSync::Blank) || vrr.lfc {
+    if vrr.check
+        || vrr.present_check
+        || matches!(vrr.sync, present::VrrSync::Scan | present::VrrSync::Blank)
+        || vrr.lfc
+    {
         Some("display check")
     } else {
         None
@@ -120,7 +198,10 @@ pub(super) fn host_lines(w: &Window) -> Vec<(String, String)> {
     if w.host_latency_n > 0 {
         lines.push((
             "Host processing".into(),
-            format!("{:.1} ms", avg(w.host_latency as f64, w.host_latency_n) / 10.0),
+            format!(
+                "{:.1} ms",
+                avg(w.host_latency as f64, w.host_latency_n) / 10.0
+            ),
         ));
     }
     if w.timing_n > 0 {
@@ -141,10 +222,61 @@ pub(super) fn host_lines(w: &Window) -> Vec<(String, String)> {
 pub(super) fn hardware_answer(result: &Result<HardwareMetrics, HostApiError>) -> HardwareAnswer {
     use nightjar_core::http::Error;
     match result {
-        Ok(m) => HardwareAnswer::Sample { sampled_at_unix_ms: m.sampled_at_unix_ms, interval_ms: m.interval_ms },
-        Err(HostApiError::Unavailable { .. } | HostApiError::UnsupportedVersion) => HardwareAnswer::Unavailable,
-        Err(HostApiError::Host(Error::NotFound(_) | Error::Status { code: 403 | 404 | 409, .. } | Error::Api { status: 403 | 404 | 409, .. })) => HardwareAnswer::Unavailable,
+        Ok(m) => HardwareAnswer::Sample {
+            sampled_at_unix_ms: m.sampled_at_unix_ms,
+            interval_ms: m.interval_ms,
+        },
+        Err(HostApiError::Unavailable { .. } | HostApiError::UnsupportedVersion) => {
+            HardwareAnswer::Unavailable
+        }
+        Err(HostApiError::Host(
+            Error::NotFound(_)
+            | Error::Status {
+                code: 403 | 404 | 409,
+                ..
+            }
+            | Error::Api {
+                status: 403 | 404 | 409,
+                ..
+            },
+        )) => HardwareAnswer::Unavailable,
         Err(_) => HardwareAnswer::Failed,
+    }
+}
+
+/// Heuristic classifying a decoder description string as software decoding.
+fn is_software_decoder_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("software") || lower.contains("dav1d") || lower.contains("libaom") {
+        return true;
+    }
+    lower.contains("ffmpeg")
+        && ![
+            "d3d",
+            "dxva",
+            "vaapi",
+            "nvdec",
+            "cuda",
+            "vulkan",
+            "videotoolbox",
+            "qsv",
+            "v4l2",
+            "hw",
+            "hardware",
+        ]
+        .iter()
+        .any(|hw| lower.contains(hw))
+}
+
+/// Local enqueue-to-input wait is useful decoder telemetry. Desktop has
+/// no measurement of network queueing above a recent minimum.
+fn decoder_stats(timing: &pipeline::DecodeWindow, decode_ms: Option<f32>) -> Stats {
+    Stats {
+        decode_ms,
+        decoder_queue_ms: (timing.samples > 0)
+            .then(|| (timing.decoder_queue_us as f64 / f64::from(timing.samples) / 1000.0) as f32),
+        queue_ms: None,
+        ..Default::default()
     }
 }
 
@@ -156,16 +288,21 @@ impl Streaming {
         if elapsed < Duration::from_secs(1) {
             return false;
         }
+        #[cfg(windows)]
+        if let Some(wlan) = self.wlan.as_ref() {
+            self.doctor.wlan_status = wlan.status();
+        }
         let secs = elapsed.as_secs_f64();
         let stats = self.session.stats();
         // Its own handle: the counters are read on after a toast below borrows the stream.
         let shared = Arc::clone(&self.shared);
         let c = &shared.counters;
+        let (decode_us_total, now_samples) = c.decode_totals();
         let now = (
             // The frames that arrived for the decoder: the ones it skipped for a newer frame too.
             stats.frames_submitted + stats.frames_skipped,
             c.decoded.load(Ordering::Relaxed),
-            c.decode_us_total.load(Ordering::Relaxed),
+            decode_us_total,
             c.decode_errors.load(Ordering::Relaxed),
             c.audio_dropped.load(Ordering::Relaxed),
             c.audio_underruns.load(Ordering::Relaxed),
@@ -173,16 +310,25 @@ impl Streaming {
         );
         let last = self.last_counters;
         self.last_counters = now;
+        let decode_samples = now_samples.saturating_sub(self.last_decode_samples);
+        self.last_decode_samples = now_samples;
         let received = now.0 - last.0;
         let decoded = now.1 - last.1;
-        let decode_ms = if decoded > 0 {
-            (now.2 - last.2) as f64 / decoded as f64 / 1000.0
+        // Every decoder path records `(us, 1)` atomically via `Counters::record_decode_us`,
+        // keeping average decode time exact across decoder transitions and AV1 multi-picture AUs
+        // without affecting `decoded_fps`.
+        let decode_ms = if decode_samples > 0 {
+            now.2.saturating_sub(last.2) as f64 / decode_samples as f64 / 1000.0
         } else {
             0.0
         };
         // Loss counts the network's drops only: frames dropped over a full decode queue are this
         // device's, shown on their own line, and so are the frames a decoder that fell behind skipped.
-        let video = (stats.video.frames_completed, stats.video.frame_drops, stats.video.decoder_drops + stats.frames_skipped);
+        let video = (
+            stats.video.frames_completed,
+            stats.video.frame_drops,
+            stats.video.decoder_drops + stats.frames_skipped,
+        );
         let (completed, drops) = (video.0 - self.last_video.0, video.1 - self.last_video.1);
         let decoder_drops = video.2 - self.last_video.2;
         self.last_video = video;
@@ -190,8 +336,12 @@ impl Streaming {
         let skipped = stats.frames_skipped - self.last_skipped;
         self.last_skipped = stats.frames_skipped;
         if fell_behind(&mut self.behind, skipped, received) {
-            eprintln!("nightjar: PyroWave decoding fell behind: {skipped} of {received} frames skipped in the last second, for {BEHIND_SECONDS} seconds in a row");
-            self.add_toast(tr("PyroWave decoding can’t keep up on this device, so frames are being skipped. Lower the resolution, frame rate or bitrate, or choose HEVC."));
+            eprintln!(
+                "nightjar: PyroWave decoding fell behind: {skipped} of {received} frames skipped in the last second, for {BEHIND_SECONDS} seconds in a row"
+            );
+            if !self.settings.hide_connection_warnings {
+                self.add_toast(tr("PyroWave decoding can’t keep up on this device, so frames are being skipped. Lower the resolution, frame rate or bitrate, or choose HEVC."));
+            }
         }
         let loss = if completed + drops > 0 {
             drops as f64 * 100.0 / (completed + drops) as f64
@@ -200,26 +350,54 @@ impl Streaming {
         };
         let mut w = std::mem::take(&mut self.window);
         (w.host_latency, w.host_latency_n) = self.host_average.update(
-            c.host_latency_total.load(Ordering::Relaxed), c.host_latency_frames.load(Ordering::Relaxed));
+            c.host_latency_total.load(Ordering::Relaxed),
+            c.host_latency_frames.load(Ordering::Relaxed),
+        );
         let avg = |sum: f64, n: u32| if n > 0 { sum / f64::from(n) } else { 0.0 };
-        let measured = |sum: f64, n: u32| if n > 0 { format!("{:.3}", sum / f64::from(n) / 1000.0) } else { String::new() };
-        self.statistics.push_back(format!("{},{:.3},{:.3},{:.3},{loss:.3},{},{decode_ms:.3},{},{},{},{}\n",
-            self.started.elapsed().as_millis(), received as f64 / secs, decoded as f64 / secs, f64::from(w.shown) / secs,
-            stats.rtt.map_or_else(String::new, |(rtt, _)| format!("{:.3}", rtt.as_secs_f64() * 1000.0)),
-            measured(w.render_us as f64, w.shown), measured(w.timing_host_us as f64, w.timing_n),
-            measured(w.latency_us as f64, w.latency_n), self.facts.bitrate_kbps));
-        if self.statistics.len() > 3600 { self.statistics.pop_front(); }
+        let measured = |sum: f64, n: u32| {
+            if n > 0 {
+                format!("{:.3}", sum / f64::from(n) / 1000.0)
+            } else {
+                String::new()
+            }
+        };
+        self.statistics.push_back(format!(
+            "{},{:.3},{:.3},{:.3},{loss:.3},{},{decode_ms:.3},{},{},{},{}\n",
+            self.started.elapsed().as_millis(),
+            received as f64 / secs,
+            decoded as f64 / secs,
+            f64::from(w.shown) / secs,
+            stats.rtt.map_or_else(String::new, |(rtt, _)| format!(
+                "{:.3}",
+                rtt.as_secs_f64() * 1000.0
+            )),
+            measured(w.render_us as f64, w.shown),
+            measured(w.timing_host_us as f64, w.timing_n),
+            measured(w.latency_us as f64, w.latency_n),
+            self.facts.bitrate_kbps
+        ));
+        if self.statistics.len() > 3600 {
+            self.statistics.pop_front();
+        }
         let mut lines = Vec::new();
         let f = &self.facts;
         lines.push((
             "Stream".into(),
-            format!("{}x{} {} fps, {}", f.width, f.height, f.fps, codec_name(f.format)),
+            format!(
+                "{}x{} {} fps, {}",
+                f.width,
+                f.height,
+                f.fps,
+                codec_name(f.format)
+            ),
         ));
         lines.push(("Decoder".into(), lock(&self.shared.decoder_name).clone()));
         if self.settings.upscaling != config::Upscaling::Bilinear {
             lines.push(("Upscaling".into(), self.upscaling_line()));
         }
-        if self.quality_mode != QualityMode::Off { lines.push(("Quality".into(), self.quality_mode.label().into())); }
+        if self.quality_mode != QualityMode::Off {
+            lines.push(("Quality".into(), self.quality_mode.label().into()));
+        }
         lines.push((
             "Frames".into(),
             format!(
@@ -244,21 +422,36 @@ impl Streaming {
         if w.network_n > 0 && w.network_us / u64::from(w.network_n) >= 50 {
             lines.push((
                 "Receive".into(),
-                format!("{:.1} ms first packet to frame", avg(w.network_us as f64, w.network_n) / 1000.0),
+                format!(
+                    "{:.1} ms first packet to frame",
+                    avg(w.network_us as f64, w.network_n) / 1000.0
+                ),
             ));
         }
         lines.push((
             "Decode".into(),
-            format!("{decode_ms:.2} ms{}", if now.3 > last.3 { ", errors" } else { "" }),
+            format!(
+                "{decode_ms:.2} ms{}",
+                if now.3 > last.3 { ", errors" } else { "" }
+            ),
         ));
         if decoder_drops > 0 {
-            lines.push(("Decoder drops".into(), overlay::decoder_drops_line(decoder_drops)));
+            lines.push((
+                "Decoder drops".into(),
+                overlay::decoder_drops_line(decoder_drops),
+            ));
         }
         if self.facts.early_without_records {
-            lines.push(("Early decode".into(), "off, the host sent no PyroWave records".into()));
+            lines.push((
+                "Early decode".into(),
+                "off, the host sent no PyroWave records".into(),
+            ));
         }
         if self.facts.early_decode {
-            let early = (c.early_frames.load(Ordering::Relaxed), c.early_fallbacks.load(Ordering::Relaxed));
+            let early = (
+                c.early_frames.load(Ordering::Relaxed),
+                c.early_fallbacks.load(Ordering::Relaxed),
+            );
             let last_early = std::mem::replace(&mut self.last_early, early);
             lines.push(("Early decode".into(), early_line(early, last_early, secs)));
         }
@@ -269,7 +462,10 @@ impl Streaming {
         // The present call apart: the wait for the GPU, the display and the compositor is not Nightjar's drawing.
         lines.push((
             "Present wait".into(),
-            format!("{:.2} ms (GPU, display, compositor)", avg(w.present_us as f64, w.shown) / 1000.0),
+            format!(
+                "{:.2} ms (GPU, display, compositor)",
+                avg(w.present_us as f64, w.shown) / 1000.0
+            ),
         ));
         let mut pacing = pacing_label(self.pacer.mode, self.vrr.fell_back).to_owned();
         if self.pacer.host_grid() {
@@ -278,33 +474,57 @@ impl Streaming {
         if self.vrr.sync != present::VrrSync::Off && self.pacer.mode != PacingMode::Vsync {
             match self.vrr.sync {
                 present::VrrSync::Scan => pacing.push_str(", tear-free"),
-                present::VrrSync::Present1 if self.vrr.distrusted => pacing.push_str(", tear-free with V-Sync"),
+                present::VrrSync::Present1 if self.vrr.distrusted => {
+                    pacing.push_str(", tear-free with V-Sync")
+                }
                 sync => pacing.push_str(&format!(", VRR sync {}", sync.label())),
             }
             if self.scan_waits.0 > 0 {
-                pacing.push_str(&format!(" ({} waits, {:.2} ms each)", self.scan_waits.0, self.scan_waits.1 as f64 / f64::from(self.scan_waits.0) / 1e6));
+                pacing.push_str(&format!(
+                    " ({} waits, {:.2} ms each)",
+                    self.scan_waits.0,
+                    self.scan_waits.1 as f64 / f64::from(self.scan_waits.0) / 1e6
+                ));
             }
         }
-        if let Some(keeper) = self.keeper.as_ref().filter(|keeper| keeper.repeats > 0 || self.scan_waits.0 > 0) {
-            pacing.push_str(&format!(", {} repeats, {} waited for a scan", keeper.repeats, self.scan_waits.0));
+        if let Some(keeper) = self
+            .keeper
+            .as_ref()
+            .filter(|keeper| keeper.repeats > 0 || self.scan_waits.0 > 0)
+        {
+            pacing.push_str(&format!(
+                ", {} repeats, {} waited for a scan",
+                keeper.repeats, self.scan_waits.0
+            ));
         }
         if (self.pacer.mode == PacingMode::HostTimes || self.pacer.host_grid())
-            && let Some(delay) = self.pacer.clock.delay_us() {
-                pacing.push_str(&format!(
-                    ", hold {:.1} ms, {} late",
-                    avg(w.hold_us as f64, w.shown) / 1000.0,
-                    w.late
-                ));
-                let _ = delay;
-            }
+            && let Some(delay) = self.pacer.clock.delay_us()
+        {
+            pacing.push_str(&format!(
+                ", hold {:.1} ms, {} late",
+                avg(w.hold_us as f64, w.shown) / 1000.0,
+                w.late
+            ));
+            let _ = delay;
+        }
         if w.dropped_pacing > 0 {
             pacing.push_str(&format!(", {} replaced", w.dropped_pacing));
         }
         lines.push(("Pacing".into(), pacing));
-        if self.facts.phase_lock && self.pacer.mode == PacingMode::Vsync {
+        if self.phase_lock_enabled() {
             // The phase lock, named as Android's overlay names it.
-            lines.push(("Timed to your screen".into(), self.phase.lead_us.map_or_else(|| "Waiting for display timing".into(),
-                |lead| format!("ready {:.2} ms before its refresh", f64::from(lead) / 1000.0))));
+            lines.push((
+                "Timed to your screen".into(),
+                self.phase.lead_us.map_or_else(
+                    || "Waiting for display timing".into(),
+                    |lead| {
+                        format!(
+                            "ready {:.2} ms before its refresh",
+                            f64::from(lead) / 1000.0
+                        )
+                    },
+                ),
+            ));
         }
         // With the setting on: what the PC's model learnt and the shift, or that the PC refused it.
         let frame_warp_line = match &self.frame_warp {
@@ -325,7 +545,7 @@ impl Streaming {
             .capture_latency
             .stats(now_us, self.capture_clock.active_generation(now_us));
         if let Some(latency) = capture_latency {
-            lines.push((latency.label().into(), latency.format_hud(true)));
+            lines.push(overlay::debug_capture_latency(latency));
         } else if w.latency_n > 0 {
             lines.push((
                 "Latency".into(),
@@ -353,8 +573,18 @@ impl Streaming {
             now.6.saturating_sub(last.6),
         );
         lines.push(("Audio".into(), audio));
-        lines.push(("Bitrate".into(), format!("{:.1} Mbps{}", f64::from(self.facts.bitrate_kbps) / 1000.0,
-            if self.adaptive_bitrate || self.client_hint_active() { ", automatic" } else { "" })));
+        lines.push((
+            "Bitrate".into(),
+            format!(
+                "{:.1} Mbps{}",
+                f64::from(self.facts.bitrate_kbps) / 1000.0,
+                if self.adaptive_bitrate || self.client_hint_active() {
+                    ", automatic"
+                } else {
+                    ""
+                }
+            ),
+        ));
         if let Some(report) = &self.pipeline_rates {
             lines.push(("Host pipeline".into(), pipeline_rates_line(report)));
         }
@@ -363,24 +593,60 @@ impl Streaming {
         }
         let video_bytes = c.video_bytes.load(Ordering::Relaxed);
         let wire_bytes = self.session.wire_bytes();
+        let decoder_name = lock(&self.shared.decoder_name).clone();
+        let decoder_sw = (!decoder_name.is_empty()).then(|| {
+            self.decoder_fallback_notice.is_some() || is_software_decoder_name(&decoder_name)
+        });
+        let capture_ms = self
+            .doctor_v2
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.host_stages.as_ref())
+            .filter(|stages| stages.pictures > 0 && stages.lost_us.capture > 0)
+            .map(|stages| (stages.lost_us.capture as f64 / stages.pictures as f64 / 1000.0) as f32);
+        let chroma = (f.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_YUV444 != 0)
+            .then_some("4:4:4")
+            .or(Some("4:2:0"));
+        let bit_depth = Some(
+            if f.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_10BIT != 0 {
+                10
+            } else {
+                8
+            },
+        );
         let measures = overlay::Measures {
             rendered_fps: (w.shown > 0 || received > 0).then(|| (f64::from(w.shown) / secs) as f32),
             received_fps: (received > 0).then(|| (received as f64 / secs) as f32),
             refresh_hz: self.plan.display.reported_refresh_hz(),
-            video_mbps: (received > 0).then(|| overlay::video_mbps(video_bytes.saturating_sub(self.last_video_bytes), secs)).flatten(),
+            video_mbps: (received > 0)
+                .then(|| {
+                    overlay::video_mbps(video_bytes.saturating_sub(self.last_video_bytes), secs)
+                })
+                .flatten(),
             wire_mbps: (wire_bytes > self.last_wire_bytes)
                 .then(|| overlay::video_mbps(wire_bytes - self.last_wire_bytes, secs))
                 .flatten(),
             loss_percent: (completed + drops > 0).then_some(loss as f32),
-            network_ms: stats.rtt.map(|(rtt, _)| (rtt.as_secs_f64() * 1000.0) as f32),
-            variance_ms: stats.rtt.map(|(_, var)| (var.as_secs_f64() * 1000.0) as f32),
-            host_ms: (w.host_latency_n > 0).then(|| (avg(w.host_latency as f64, w.host_latency_n) / 10.0) as f32),
-            host_to_network_ms: (w.timing_n > 0).then(|| (avg(w.timing_host_us as f64, w.timing_n) / 1000.0) as f32),
-            decode_ms: (decoded > 0).then_some(decode_ms as f32),
+            network_ms: stats
+                .rtt
+                .map(|(rtt, _)| (rtt.as_secs_f64() * 1000.0) as f32),
+            variance_ms: stats
+                .rtt
+                .map(|(_, var)| (var.as_secs_f64() * 1000.0) as f32),
+            host_ms: (w.host_latency_n > 0)
+                .then(|| (avg(w.host_latency as f64, w.host_latency_n) / 10.0) as f32),
+            host_to_network_ms: (w.timing_n > 0)
+                .then(|| (avg(w.timing_host_us as f64, w.timing_n) / 1000.0) as f32),
+            decode_ms: (decode_samples > 0).then_some(decode_ms as f32),
             render_ms: (w.shown > 0).then(|| (avg(w.render_us as f64, w.shown) / 1000.0) as f32),
             decoder_drops: (decoder_drops > 0).then_some(decoder_drops),
-            capture_latency,
+            codec: Some(codec_name(f.format)),
+            chroma,
+            bit_depth,
+            capture_ms,
+            decoder_sw,
         };
+        self.last_measures = measures;
         self.last_video_bytes = video_bytes;
         self.last_wire_bytes = wire_bytes;
         lines.extend(overlay::wire(&measures));
@@ -388,7 +654,9 @@ impl Streaming {
         statistics.extend(frame_warp_line.map(|line| ("Frame Warp".to_owned(), line)));
         statistics.extend(mouse_line.map(|line| ("Mouse".to_owned(), line.to_owned())));
         let now_ms = self.started.elapsed().as_millis() as u64;
-        let wanted = self.overlay_visible && !self.overlay_mode.one_line() && self.facts.role != AppRole::InputOnly;
+        let wanted = self.overlay_visible
+            && !self.overlay_mode.one_line()
+            && self.facts.role != AppRole::InputOnly;
         if let Some(generation) = self.hardware_poll.due(now_ms, wanted) {
             self.request_hardware(generation);
         }
@@ -409,35 +677,63 @@ impl Streaming {
         let timing = std::mem::take(&mut *lock(&self.shared.decode_window));
         let now_us = session::now_us();
         // The window since the last tick, or since the last requested mode, which reset it.
-        let decode_timing = quality::decode_timing(self.decode_generation, self.decode_window_us, now_us, self.facts.fps.max(0) as u32, &timing);
+        let decode_timing = quality::decode_timing(
+            self.decode_generation,
+            self.decode_window_us,
+            now_us,
+            self.facts.fps.max(0) as u32,
+            &timing,
+        );
         self.decode_window_us = now_us;
         let mut tick = Stats {
             now_ms: self.started.elapsed().as_millis() as u64,
-            recent_video: decoded > 0 && self.last_arrival.is_some_and(|(_, at)| now_us.saturating_sub(at) < 500_000),
-            poor_connection: stats.connection_status == Some(nightjar_core::control::ConnectionStatus::Poor),
+            recent_video: (decoded > 0
+                && self
+                    .last_arrival
+                    .is_some_and(|(_, at)| now_us.saturating_sub(at) < 500_000))
+                || (drops > 0
+                    && self
+                        .last_arrival
+                        .is_some_and(|(_, at)| now_us.saturating_sub(at) < 2_500_000)),
+            poor_connection: stats.connection_status
+                == Some(nightjar_core::control::ConnectionStatus::Poor),
             fps: self.facts.fps.max(0) as u32,
             loss_percent: (completed + drops > 0).then_some(loss as f32),
-            decode_ms: (decoded > 0).then_some(decode_ms as f32),
             jitter_ms: (self.jitter_ms >= 0.0).then_some(self.jitter_ms as f32),
-            queue_ms: (timing.samples > 0).then(|| (timing.queue_us as f64 / f64::from(timing.samples) / 1000.0) as f32),
             received_fps: Some((received as f64 / secs) as f32),
             released_fps: Some((decoded as f64 / secs) as f32),
             shown_fps: Some((f64::from(w.shown) / secs) as f32),
-            ..Default::default()
+            ..decoder_stats(&timing, (decode_samples > 0).then_some(decode_ms as f32))
         };
         self.doctor.timings(&mut tick, now_us);
-        let client = self.host_abr.is_some().then(|| lock(&self.shared.host_client).clone()).flatten();
+        let client = self
+            .host_abr
+            .is_some()
+            .then(|| lock(&self.shared.host_client).clone())
+            .flatten();
         if let (Some(abr), Some(client)) = (&mut self.host_abr, client) {
             abr.add(completed, drops, decoded);
             let rtt_ms = stats.rtt.map(|(rtt, _)| rtt.as_secs_f64() * 1000.0);
             if let Some(feedback) = abr.due(tick.now_ms, rtt_ms) {
                 let shared = self.shared.clone();
-                if let Err(error) = std::thread::Builder::new().name("host-abr".into()).spawn(move || {
-                    let action = client.abr_feedback(&feedback)
-                        .map_err(|e| eprintln!("nightjar: the PC's automatic bitrate report failed: {e}")).ok();
-                    shared.notify(Notice::HostAbrAction(action));
-                }) {
-                    eprintln!("nightjar: could not spawn automatic bitrate feedback thread: {error}");
+                if let Err(error) =
+                    std::thread::Builder::new()
+                        .name("host-abr".into())
+                        .spawn(move || {
+                            let action = client
+                                .abr_feedback(&feedback)
+                                .map_err(|e| {
+                                    eprintln!(
+                                        "nightjar: the PC's automatic bitrate report failed: {e}"
+                                    )
+                                })
+                                .ok();
+                            shared.notify(Notice::HostAbrAction(action));
+                        })
+                {
+                    eprintln!(
+                        "nightjar: could not spawn automatic bitrate feedback thread: {error}"
+                    );
                     self.shared.notify(Notice::HostAbrAction(None));
                 }
             }
@@ -453,77 +749,130 @@ impl Streaming {
                 if let Some(hint) = doctor::packed_hint(&report, from_memory) {
                     eprintln!("nightjar: {hint}");
                     self.packed_hint_shown = true;
-                    self.show_toast(hint);
+                    if !self.settings.hide_connection_warnings {
+                        self.show_toast(hint);
+                    }
                 }
             }
         }
         let host_link_room = self.quality_policy.is_some() && self.host_link_has_room();
         let quality_target = if let Some(policy) = &mut self.quality_policy {
-            if self.menu_visible || !self.focused || self.pending_mode.is_some() { policy.suspend(); None }
-            else {
-                let has_room = self.bitrate_busy || self.bitrate_policy.as_ref().is_some_and(|p| p.has_room())
-                    || self.rate_change.as_ref().is_some_and(|rates| rates.hint_has_room())
+            if self.menu_visible || !self.focused || self.pending_mode.is_some() {
+                policy.suspend();
+                None
+            } else {
+                let has_room = self.bitrate_busy
+                    || self.bitrate_policy.as_ref().is_some_and(|p| p.has_room())
+                    || self
+                        .rate_change
+                        .as_ref()
+                        .is_some_and(|rates| rates.hint_has_room())
                     || host_link_room;
                 policy.sample(&tick, has_room, decode_timing.as_ref())
             }
-        } else { None };
+        } else {
+            None
+        };
         if let Some(target) = quality_target {
             let applied = if self.request_mode(target) {
-                self.quality_policy.as_mut().expect("active quality policy").applied(target, tick.now_ms)
-                    .map_err(|error| eprintln!("nightjar: automatic quality: {target:?} not applied: {error}")).is_ok()
-            } else { false };
-            if !applied { self.quality_policy = None; self.quality_mode = QualityMode::Off; }
+                self.quality_policy
+                    .as_mut()
+                    .expect("active quality policy")
+                    .applied(target, tick.now_ms)
+                    .map_err(|error| {
+                        eprintln!("nightjar: automatic quality: {target:?} not applied: {error}")
+                    })
+                    .is_ok()
+            } else {
+                false
+            };
+            if !applied {
+                self.quality_policy = None;
+                self.quality_mode = QualityMode::Off;
+            }
         }
         if !self.bitrate_busy
-            && let Some(policy) = &mut self.bitrate_policy {
-                if self.menu_visible || !self.focused {
-                    policy.suspend();
+            && let Some(policy) = &mut self.bitrate_policy
+        {
+            if self.menu_visible || !self.focused {
+                policy.suspend();
+            } else {
+                let target = if self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
+                    // PyroWave also loses frames that are recovered without their records.
+                    let record_loss = (timing.record_samples > 0).then(|| {
+                        (timing.record_loss_milli as f64
+                            / f64::from(timing.record_samples)
+                            / 1000.0) as f32
+                    });
+                    let loss_percent = match (tick.loss_percent, record_loss) {
+                        (Some(a), Some(b)) => Some(a.max(b)),
+                        (a, b) => a.or(b),
+                    };
+                    policy.sample(&Stats {
+                        loss_percent,
+                        ..tick
+                    })
                 } else {
-                    let target = if self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
-                        // PyroWave also loses frames that are recovered without their records.
-                        let record_loss = (timing.record_samples > 0)
-                            .then(|| (timing.record_loss_milli as f64 / f64::from(timing.record_samples) / 1000.0) as f32);
-                        let loss_percent = match (tick.loss_percent, record_loss) {
-                            (Some(a), Some(b)) => Some(a.max(b)),
-                            (a, b) => a.or(b),
-                        };
-                        policy.sample(&Stats { loss_percent, ..tick })
-                    } else { policy.sample(&tick) };
-                    if let Some(target) = target {
-                        self.bitrate_kbps = target;
-                        self.set_bitrate();
-                    }
+                    policy.sample(&tick)
+                };
+                if let Some(target) = target {
+                    self.bitrate_kbps = target;
+                    self.set_bitrate();
                 }
             }
-        if let Some(request) = self.rate_change.as_mut().and_then(|rates| rates.query_again(self.started.elapsed().as_millis() as u64)) {
+        }
+        if let Some(request) = self
+            .rate_change
+            .as_mut()
+            .and_then(|rates| rates.query_again(self.started.elapsed().as_millis() as u64))
+        {
             self.send_rate_query(request);
         }
-        if let Some(toast) = self.rate_change.as_mut().and_then(|rates| rates.expire(self.started.elapsed().as_millis() as u64)) {
+        if let Some(toast) = self
+            .rate_change
+            .as_mut()
+            .and_then(|rates| rates.expire(self.started.elapsed().as_millis() as u64))
+        {
             self.show_toast(toast);
-        }        // "Never: keep my bitrate": once, as soon as video arrives, whatever has focus.
+        } // "Never: keep my bitrate": once, as soon as video arrives, whatever has focus.
         {
             let now = self.started.elapsed().as_millis() as u64;
-            if let Some(request) = self.rate_change.as_mut().and_then(|rates| rates.takeover_on_tick(tick.recent_video, now)) {
+            if let Some(request) = self
+                .rate_change
+                .as_mut()
+                .and_then(|rates| rates.takeover_on_tick(tick.recent_video, now))
+            {
                 self.send_rate_change(request);
             }
         }
-        if !self.menu_visible && self.focused
-            && let Some(rates) = &mut self.rate_change {
-                // PyroWave also loses records within frames, as for the PC's adaptive bitrate.
-                let record_loss = (self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0 && timing.record_samples > 0)
-                    .then(|| (timing.record_loss_milli as f64 / f64::from(timing.record_samples) / 1000.0) as f32);
-                let loss_percent = match (tick.loss_percent, record_loss) { (Some(a), Some(b)) => Some(a.max(b)), (a, b) => a.or(b) };
-                let request = rates.tick(&Stats {
-                    now_ms: tick.now_ms,
-                    recent_video: tick.recent_video,
-                    poor_connection: tick.poor_connection,
-                    loss_percent,
-                    queue_ms: tick.queue_ms,
-                    thermal_level: tick.thermal_level,
-                    ..Default::default()
+        if !self.menu_visible
+            && self.focused
+            && let Some(rates) = &mut self.rate_change
+        {
+            // PyroWave also loses records within frames, as for the PC's adaptive bitrate.
+            let record_loss = (self.facts.format & VIDEO_FORMAT_MASK_PYROWAVE != 0
+                && timing.record_samples > 0)
+                .then(|| {
+                    (timing.record_loss_milli as f64 / f64::from(timing.record_samples) / 1000.0)
+                        as f32
                 });
-                if let Some(request) = request { self.send_rate_change(request); }
+            let loss_percent = match (tick.loss_percent, record_loss) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            let request = rates.tick(&Stats {
+                now_ms: tick.now_ms,
+                recent_video: tick.recent_video,
+                poor_connection: tick.poor_connection,
+                loss_percent,
+                queue_ms: tick.queue_ms,
+                thermal_level: tick.thermal_level,
+                ..Default::default()
+            });
+            if let Some(request) = request {
+                self.send_rate_change(request);
             }
+        }
         self.window.started = Some(Instant::now());
         true
     }
@@ -545,12 +894,68 @@ pub(super) struct Behind {
 /// Counts one second's skipped and arrived frames; true once a stream, when the decoder has been
 /// behind for [`BEHIND_SECONDS`] in a row.
 pub(super) fn fell_behind(behind: &mut Behind, skipped: u64, received: u64) -> bool {
-    behind.seconds = if skipped >= 3 && skipped * 10 >= received { behind.seconds + 1 } else { 0 };
+    behind.seconds = if skipped >= 3 && skipped * 10 >= received {
+        behind.seconds + 1
+    } else {
+        0
+    };
     if behind.seconds >= BEHIND_SECONDS && !behind.said {
         behind.said = true;
         return true;
     }
     false
+}
+
+#[test]
+fn decoder_backlog_neither_cuts_bitrate_nor_holds_a_clean_links_recovery() {
+    use nightjar_policy::{bitrate::AdaptiveBitrateController, client_hint::Bitrate};
+    for (fps, wait) in [(120, 21), (60, 35)] {
+        let timing = pipeline::DecodeWindow {
+            decoder_queue_us: u64::from(fps) * wait * 1000,
+            samples: fps,
+            ..Default::default()
+        };
+        let local = decoder_stats(&timing, Some(2.0));
+        assert_eq!(local.decoder_queue_ms, Some(wait as f32));
+        assert_eq!(local.queue_ms, None);
+        let clean = |second: u64| Stats {
+            now_ms: second * 1000,
+            fps,
+            recent_video: true,
+            loss_percent: Some(0.0),
+            jitter_ms: Some(1.0),
+            ..local
+        };
+        let congested = |second| Stats {
+            queue_ms: Some(wait as f32),
+            ..clean(second)
+        };
+        let mut rate = AdaptiveBitrateController::new(100_000, 100_000, fps, 0);
+        for second in 1..=10 {
+            assert_eq!(rate.sample(&clean(second)), None);
+        }
+        assert_eq!(
+            (11..=15).find_map(|s| rate.sample(&congested(s))),
+            Some(80_000)
+        );
+
+        let mut hint = Bitrate::new(100_000, 0, 0);
+        let cut = hint
+            .sample(&Stats {
+                loss_percent: Some(8.0),
+                ..clean(3)
+            })
+            .unwrap();
+        hint.applied(cut, 3000);
+        for second in 5..=10 {
+            assert_eq!(hint.sample(&congested(second)), None);
+        }
+        assert!(
+            (11..=15)
+                .find_map(|s| hint.sample(&clean(s)))
+                .is_some_and(|kbps| kbps > cut)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -562,33 +967,88 @@ mod link_lowered_tests {
         // (state, told, overlay, keep)
         assert!(tell_link_lowered(LinkState::Limited, false, false, false));
         assert!(tell_link_lowered(LinkState::Floor, false, false, false));
-        assert!(!tell_link_lowered(LinkState::Full, false, false, false), "at the full rate there is nothing to tell");
-        assert!(!tell_link_lowered(LinkState::Limited, true, false, false), "once per stream");
-        assert!(!tell_link_lowered(LinkState::Limited, false, true, false), "the overlay has its own line");
-        assert!(!tell_link_lowered(LinkState::Limited, false, false, true), "not with Never");
+        assert!(
+            !tell_link_lowered(LinkState::Full, false, false, false),
+            "at the full rate there is nothing to tell"
+        );
+        assert!(
+            !tell_link_lowered(LinkState::Limited, true, false, false),
+            "once per stream"
+        );
+        assert!(
+            !tell_link_lowered(LinkState::Limited, false, true, false),
+            "the overlay has its own line"
+        );
+        assert!(
+            !tell_link_lowered(LinkState::Limited, false, false, true),
+            "not with Never"
+        );
     }
 
     #[test]
     fn the_link_notice_event_shows_the_notice_as_the_switch_and_never_say() {
-        let notice = LinkNotice { state: LinkState::Limited, reason: rubylight_protocol::control::LinkReason::Network, ceiling_kbps: 50_000, current_kbps: 18_400 };
-        // (told, overlay, Never chosen, the switch)
-        assert!(link_notice_toast(&notice, false, false, false, Some(false)).is_some_and(|t| t.contains("Keep my bitrate")));
-        assert!(link_notice_toast(&notice, false, false, true, Some(true)).is_none(), "the PC keeps it");
-        assert!(link_notice_toast(&notice, false, false, true, Some(false)).is_some(), "a refused takeover: Never alone does not keep it quiet");
-        assert!(link_notice_toast(&notice, false, false, true, None).is_none(), "no rate changes: Never keeps it quiet");
-        assert!(link_notice_toast(&notice, false, false, false, None).is_some_and(|t| !t.contains("Keep")));
-        assert!(link_notice_toast(&notice, false, true, false, Some(false)).is_none(), "the overlay shows it");
-        assert!(link_notice_toast(&notice, true, false, false, Some(false)).is_none(), "once");
+        let notice = LinkNotice {
+            state: LinkState::Limited,
+            reason: rubylight_protocol::control::LinkReason::Network,
+            ceiling_kbps: 50_000,
+            current_kbps: 18_400,
+        };
+        // (told, overlay, Never chosen, the switch, hide_warnings)
+        assert!(
+            link_notice_toast(&notice, false, false, false, Some(false), true).is_none(),
+            "suppressed by default when hide_connection_warnings is on"
+        );
+        assert!(
+            link_notice_toast(&notice, false, false, false, Some(false), false)
+                .is_some_and(|t| t.contains("Keep my bitrate"))
+        );
+        assert!(
+            link_notice_toast(&notice, false, false, true, Some(true), false).is_none(),
+            "the PC keeps it"
+        );
+        assert!(
+            link_notice_toast(&notice, false, false, true, Some(false), false).is_some(),
+            "a refused takeover: Never alone does not keep it quiet"
+        );
+        assert!(
+            link_notice_toast(&notice, false, false, true, None, false).is_none(),
+            "no rate changes: Never keeps it quiet"
+        );
+        assert!(
+            link_notice_toast(&notice, false, false, false, None, false)
+                .is_some_and(|t| !t.contains("Keep"))
+        );
+        assert!(
+            link_notice_toast(&notice, false, true, false, Some(false), false).is_none(),
+            "the overlay shows it"
+        );
+        assert!(
+            link_notice_toast(&notice, true, false, false, Some(false), false).is_none(),
+            "once"
+        );
     }
 
     #[test]
     fn the_notice_says_what_happened_the_rate_and_the_switch_only_where_it_works() {
-        let notice = LinkNotice { state: LinkState::Limited, reason: rubylight_protocol::control::LinkReason::Network, ceiling_kbps: 50_000, current_kbps: 18_400 };
+        let notice = LinkNotice {
+            state: LinkState::Limited,
+            reason: rubylight_protocol::control::LinkReason::Network,
+            ceiling_kbps: 50_000,
+            current_kbps: 18_400,
+        };
         let text = link_lowered_toast(&notice, true);
-        assert!(text.contains("18 Mbps") && text.contains("Control Center") && text.contains("Keep my bitrate"), "{text}");
+        assert!(
+            text.contains("18 Mbps")
+                && text.contains("Control Center")
+                && text.contains("Keep my bitrate"),
+            "{text}"
+        );
         // A PC that takes no rate changes: no remedy that would not work.
         let text = link_lowered_toast(&notice, false);
-        assert!(text.contains("18 Mbps") && !text.contains("Keep") && !text.contains("Settings"), "{text}");
+        assert!(
+            text.contains("18 Mbps") && !text.contains("Keep") && !text.contains("Settings"),
+            "{text}"
+        );
     }
 }
 
@@ -606,12 +1066,23 @@ mod behind_tests {
         // Skips under one in ten, or fewer than three, or a good second between, never add up.
         let mut catching_up = Behind::default();
         for second in 0..60 {
-            let (skipped, received) = match second % 3 { 0 => (11, 120), 1 => (2, 10), _ => (12, 120) };
-            assert!(!fell_behind(&mut catching_up, skipped, received), "second {second}");
+            let (skipped, received) = match second % 3 {
+                0 => (11, 120),
+                1 => (2, 10),
+                _ => (12, 120),
+            };
+            assert!(
+                !fell_behind(&mut catching_up, skipped, received),
+                "second {second}"
+            );
         }
         let mut gap = Behind::default();
         for second in 0..20 {
-            let skipped = if second % BEHIND_SECONDS == BEHIND_SECONDS - 1 { 0 } else { 30 };
+            let skipped = if second % BEHIND_SECONDS == BEHIND_SECONDS - 1 {
+                0
+            } else {
+                30
+            };
             assert!(!fell_behind(&mut gap, skipped, 120), "second {second}");
         }
     }
@@ -633,25 +1104,56 @@ mod host_line_tests {
         // A window without frames carrying a header value leaves the previous one standing.
         assert_eq!(average.update(1200, 180), (300, 60));
         assert_eq!(average.update(1200, 180), (0, 0));
-        let w = Window { host_latency: 900, host_latency_n: 120, ..Default::default() };
-        assert_eq!(host_lines(&w), vec![("Host processing".to_owned(), "0.8 ms".to_owned())]);
+        let w = Window {
+            host_latency: 900,
+            host_latency_n: 120,
+            ..Default::default()
+        };
+        assert_eq!(
+            host_lines(&w),
+            vec![("Host processing".to_owned(), "0.8 ms".to_owned())]
+        );
     }
 
     #[test]
     fn host_processing_is_the_header_average_and_a_host_report_never_changes_it() {
         // Header values are in 100 us units: 3 frames of 5, 5 and 5 are 0.5 ms.
-        let header = Window { host_latency: 15, host_latency_n: 3, ..Default::default() };
+        let header = Window {
+            host_latency: 15,
+            host_latency_n: 3,
+            ..Default::default()
+        };
         let lines = host_lines(&header);
-        assert_eq!(lines, vec![("Host processing".to_owned(), "0.5 ms".to_owned())]);
+        assert_eq!(
+            lines,
+            vec![("Host processing".to_owned(), "0.5 ms".to_owned())]
+        );
         // Reports say 5.0 ms present to send: a separate line, the processing line is unchanged.
-        let both = Window { timing_host_us: 15_000, timing_encode_us: 1_200, timing_n: 3, ..header };
+        let both = Window {
+            timing_host_us: 15_000,
+            timing_encode_us: 1_200,
+            timing_n: 3,
+            ..header
+        };
         let lines = host_lines(&both);
-        assert_eq!(lines[0], ("Host processing".to_owned(), "0.5 ms".to_owned()));
+        assert_eq!(
+            lines[0],
+            ("Host processing".to_owned(), "0.5 ms".to_owned())
+        );
         assert_eq!(lines[1].0, "Host to network");
         assert_eq!(lines[1].1, "5.0 ms present to send, 0.4 ms encode");
         // Reports alone never produce a "Host processing" line.
-        let reports = Window { timing_host_us: 15_000, timing_encode_us: 1_200, timing_n: 3, ..Default::default() };
-        assert!(host_lines(&reports).iter().all(|(label, _)| label != "Host processing"));
+        let reports = Window {
+            timing_host_us: 15_000,
+            timing_encode_us: 1_200,
+            timing_n: 3,
+            ..Default::default()
+        };
+        assert!(
+            host_lines(&reports)
+                .iter()
+                .all(|(label, _)| label != "Host processing")
+        );
     }
 }
 
@@ -661,13 +1163,26 @@ mod early_tests {
 
     #[test]
     fn the_overlay_line_and_the_session_summary_carry_the_counters() {
-        assert_eq!(early_line((130, 3), (70, 2), 2.0), "30 early/s, 1 whole in the last second, 3 fallbacks in all");
+        assert_eq!(
+            early_line((130, 3), (70, 2), 2.0),
+            "30 early/s, 1 whole in the last second, 3 fallbacks in all"
+        );
         let summary = early_summary(1200, 4, 8_500, 7);
-        for part in ["1200 frames decoded ahead", "4 fell back", "7 chunks dropped", "8.5 ms"] {
+        for part in [
+            "1200 frames decoded ahead",
+            "4 fell back",
+            "7 chunks dropped",
+            "8.5 ms",
+        ] {
             assert!(summary.contains(part), "{summary}");
         }
         let video = video_summary(3600, 40, 12, 5);
-        for part in ["3600 frames to the decoder", "40 skipped for a newer frame", "12 dropped over the decoder queue", "5 replaced"] {
+        for part in [
+            "3600 frames to the decoder",
+            "40 skipped for a newer frame",
+            "12 dropped over the decoder queue",
+            "5 replaced",
+        ] {
             assert!(video.contains(part), "{video}");
         }
     }
@@ -753,7 +1268,10 @@ pub fn format_diagnostics_report(
 ) -> String {
     let mut out = String::new();
     out.push_str("Client\n");
-    out.push_str(&format!("  Nightjar: {} ({} {})\n", client.version, client.os, client.arch));
+    out.push_str(&format!(
+        "  Nightjar: {} ({} {})\n",
+        client.version, client.os, client.arch
+    ));
     if !client.renderer.is_empty() {
         out.push_str(&format!("  Renderer: {}\n", client.renderer));
     }
@@ -843,10 +1361,16 @@ mod audio_and_diagnostics_tests {
     #[test]
     fn audio_line_surfaces_codec_bitrate_channels_sample_rate_and_bit_depth() {
         let opus = format_audio_line(CODEC_OPUS, Some(128), 2, 48_000, 32, 20_000, 0, 0, 0);
-        assert_eq!(opus, "Opus · 128 kbps · stereo · 48 kHz · 32-bit float, 20 ms buffered");
+        assert_eq!(
+            opus,
+            "Opus · 128 kbps · stereo · 48 kHz · 32-bit float, 20 ms buffered"
+        );
 
         let pcm = format_audio_line(CODEC_PCM, Some(1536), 6, 48_000, 16, 15_000, 2, 1, 3);
-        assert!(pcm.contains("PCM · 1536 kbps · 5.1 · 48 kHz · 16-bit, 15 ms buffered"), "{pcm}");
+        assert!(
+            pcm.contains("PCM · 1536 kbps · 5.1 · 48 kHz · 16-bit, 15 ms buffered"),
+            "{pcm}"
+        );
         assert!(pcm.contains("2 packets dropped to stay in sync"), "{pcm}");
         assert!(pcm.contains("1 underruns"), "{pcm}");
         assert!(pcm.contains("3 packets concealed"), "{pcm}");
@@ -874,7 +1398,10 @@ mod audio_and_diagnostics_tests {
         };
         let lines = vec![
             ("Stream".into(), "2560×1440 · 120 FPS · HEVC".into()),
-            ("Audio".into(), "Opus · 128 kbps · stereo · 48 kHz · 32-bit float, 18 ms buffered".into()),
+            (
+                "Audio".into(),
+                "Opus · 128 kbps · stereo · 48 kHz · 32-bit float, 18 ms buffered".into(),
+            ),
         ];
         let full = format_diagnostics_report(&client, "Hades II", "Desk PC", &full_host, &lines);
         for expected in [
@@ -896,7 +1423,8 @@ mod audio_and_diagnostics_tests {
             version: Some("7.1.431.-1".into()),
             ..Default::default()
         };
-        let legacy = format_diagnostics_report(&client, "Desktop", "Legacy PC", &legacy_host, &lines);
+        let legacy =
+            format_diagnostics_report(&client, "Desktop", "Legacy PC", &legacy_host, &lines);
         assert!(legacy.contains("Version: 7.1.431.-1"), "{legacy}");
         assert!(!legacy.contains("OS:"), "{legacy}");
         assert!(!legacy.contains("GPU:"), "{legacy}");

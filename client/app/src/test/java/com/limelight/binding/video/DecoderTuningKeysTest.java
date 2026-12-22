@@ -5,6 +5,9 @@ import android.media.MediaCodecInfo;
 import android.media.MediaCodecInfo.CodecCapabilities;
 import android.media.MediaCodecInfo.CodecProfileLevel;
 import android.media.MediaFormat;
+import android.os.Build;
+
+import com.limelight.preferences.PreferenceConfiguration;
 
 import org.junit.Before;
 import org.junit.Test;
@@ -31,6 +34,7 @@ import static org.junit.Assert.*;
 @Config(sdk = 28, application = Application.class)
 public class DecoderTuningKeysTest {
     private static final String HEVC = "video/hevc";
+    private static final String DOLBY_DECODER = "c2.dolby.vision.decoder";
     private static final String[] QTI_KEYS = {
             "vendor.qti-ext-dec-low-latency.enable", "vendor.qti-ext-dec-picture-order.enable",
             "vendor.qti-ext-output-sw-fence-enable.value", "vendor.qti-ext-output-fence.enable",
@@ -430,19 +434,114 @@ public class DecoderTuningKeysTest {
         assertAbsent("undeclared", format, QTI_EXTRAS);
     }
 
+    private static MediaFormat dolbyFormat() {
+        return MediaFormat.createVideoFormat(HdrFormatPolicy.MIME_DOLBY_VISION, 1920, 1200);
+    }
+
+    @Test
+    @Config(sdk = 31)
+    public void genericDolbyVisionOnQtiUsesTheSnapdragonFallbacks() {
+        ReflectionHelpers.setStaticField(Build.class, "SOC_MANUFACTURER", "QTI");
+        MediaCodecInfo decoder = decoder(DOLBY_DECODER, QTI_KEYS[0], QTI_EXTRAS[1]);
+        for (int attempt = 0; attempt <= 5; attempt++) {
+            MediaFormat format = dolbyFormat();
+            String label = "try " + attempt;
+            assertEquals(label, attempt < 5, MediaCodecHelper.setDecoderLowLatencyOptions(
+                    format, decoder, attempt, true, true, true, false));
+            assertEquals(label, attempt == 0, format.containsKey(MediaFormat.KEY_LOW_LATENCY));
+            assertEquals(label, attempt == 0, format.containsKey(QTI_EXTRAS[1]));
+            assertAbsent(label, format, QTI_EXTRAS[0], QTI_EXTRAS[2], MediaFormat.KEY_PRIORITY);
+            assertEquals(label, attempt < 5, format.containsKey(QTI_KEYS[0]));
+            if (attempt < 3) {
+                assertEquals(label, Short.MAX_VALUE, format.getInteger(MediaFormat.KEY_OPERATING_RATE));
+                for (String key : QTI_KEYS) assertEquals(label + " " + key, 1, format.getInteger(key));
+            } else {
+                assertAbsent(label, format, MediaFormat.KEY_OPERATING_RATE);
+                assertAbsent(label, format, Arrays.copyOfRange(QTI_KEYS, 1, QTI_KEYS.length));
+            }
+        }
+    }
+
     @Test
     @Config(sdk = 33)
-    public void dolbyVisionDecodersNeverGetTheSnapdragonExtras() {
+    public void genericDolbyVisionHonorsHangQuarantineAndRateSafeguards() {
+        ReflectionHelpers.setStaticField(Build.class, "SOC_MANUFACTURER", "  qUaLcOmM  ");
+        MediaCodecInfo decoder = decoder("C2.Dolby.Vision.Decoder");
+        MediaFormat first = dolbyFormat();
+        MediaCodecHelper.setDecoderLowLatencyOptions(first, decoder, 0, true, true, true, false);
+        assertKeys("no declared parameters", first, QTI_KEYS);
+        assertAbsent("no declared parameters", first, QTI_EXTRAS);
+        List<String> added = MediaCodecHelper.vendorAddedKeys(MediaCodecHelper.requestedTuningKeys(first, null),
+                dolbyFormat(), decoder, 0, true, true, PreferenceConfiguration.HEVC_LOW_LATENCY_AUTO, null);
+        assertTrue(added.contains("operating-rate=32767"));
+        assertFalse(added.contains("low-latency=1"));
+
+        MediaFormat quarantined = dolbyFormat();
+        MediaCodecHelper.setDecoderLowLatencyOptions(quarantined, decoder, 0, true, false, true, false);
+        assertAbsent("quarantined", quarantined, QTI_KEYS);
+        assertFalse(quarantined.containsKey(MediaFormat.KEY_OPERATING_RATE));
+        assertEquals(0, quarantined.getInteger(MediaFormat.KEY_PRIORITY));
+        assertEquals(1, quarantined.getInteger(MediaFormat.KEY_LOW_LATENCY));
+
+        MediaFormat noHints = dolbyFormat();
+        MediaCodecHelper.setDecoderLowLatencyOptions(noHints, decoder, 0, true, true, false, false);
+        assertAbsent("hints off", noHints, MediaFormat.KEY_PRIORITY, MediaFormat.KEY_OPERATING_RATE);
+        assertKeys("hints off", noHints, QTI_KEYS);
+        MediaCodecHelper.setAdreno620(true);
+        try {
+            MediaFormat guarded = dolbyFormat();
+            MediaCodecHelper.setDecoderLowLatencyOptions(guarded, decoder, 0, true, true, true, false);
+            assertFalse(guarded.containsKey(MediaFormat.KEY_OPERATING_RATE));
+        } finally {
+            MediaCodecHelper.setAdreno620(false);
+        }
+    }
+
+    @Test
+    @Config(sdk = 30)
+    public void genericDolbyVisionBeforeAndroidTwelveKeepsTheStandardHints() {
+        MediaFormat format = dolbyFormat();
+        MediaCodecHelper.setDecoderLowLatencyOptions(format, decoder(DOLBY_DECODER), 0, true, true, true, false);
+        assertAbsent("Android 11", format, QTI_KEYS);
+        assertFalse(format.containsKey(MediaFormat.KEY_OPERATING_RATE));
+        assertEquals(0, format.getInteger(MediaFormat.KEY_PRIORITY));
+    }
+
+    @Test
+    @Config(sdk = 33)
+    public void genericDolbyVisionRequiresConfirmedSocAndDolbyVisionMime() {
+        MediaCodecInfo decoder = decoder(DOLBY_DECODER, QTI_KEYS);
+        for (String manufacturer : new String[] {null, "", "unknown", "MediaTek", "not Qualcomm", "QTI-other"}) {
+            ReflectionHelpers.setStaticField(Build.class, "SOC_MANUFACTURER", manufacturer);
+            MediaFormat format = dolbyFormat();
+            MediaCodecHelper.setDecoderLowLatencyOptions(format, decoder, 0, true, true, true, false);
+            assertAbsent(manufacturer, format, QTI_KEYS);
+            assertFalse(manufacturer, format.containsKey(MediaFormat.KEY_OPERATING_RATE));
+        }
+        ReflectionHelpers.setStaticField(Build.class, "SOC_MANUFACTURER", "Qualcomm Technologies, Inc.");
+        MediaFormat format = dolbyFormat();
+        MediaCodecHelper.setDecoderLowLatencyOptions(format, decoder, 0, true, true, true, false);
+        assertKeys("Qualcomm", format, QTI_KEYS);
+        MediaFormat hevc = MediaFormat.createVideoFormat(HEVC, 1920, 1200);
+        MediaCodecHelper.setDecoderLowLatencyOptions(hevc, decoder, 0, true, true, true, false);
+        assertAbsent("HEVC", hevc, QTI_KEYS);
+        assertFalse(hevc.containsKey(MediaFormat.KEY_OPERATING_RATE));
+    }
+
+    @Test
+    @Config(sdk = 33)
+    public void otherDolbyVisionDecodersNeverGetTheSnapdragonExtrasEvenOnQti() {
+        ReflectionHelpers.setStaticField(Build.class, "SOC_MANUFACTURER", "QTI");
         String[] declared = Arrays.copyOf(QTI_KEYS, QTI_KEYS.length + QTI_EXTRAS.length);
         System.arraycopy(QTI_EXTRAS, 0, declared, QTI_KEYS.length, QTI_EXTRAS.length);
         for (String name : new String[] {"c2.dolby.decoder.hevc", "c2.dolby.decoder.dvhe"}) {
-            MediaFormat format = MediaFormat.createVideoFormat("video/dolby-vision", 1920, 1200);
+            MediaFormat format = dolbyFormat();
             MediaCodecHelper.setDecoderLowLatencyOptions(format, decoder(name, declared), 0, true, true, true, false);
             // Dolby's decoder declares the Snapdragon extension keys on the Lenovo Legion Tab Y700
             // but does not implement them; setting them broke the picture (issue 129).
             assertAbsent(name, format, QTI_KEYS);
             assertAbsent(name, format, QTI_EXTRAS);
-            assertAbsent(name, format, "vendor.qti-ext-dec-frame-drop.enable");
+            assertAbsent(name, format, "vendor.qti-ext-dec-frame-drop.enable", MediaFormat.KEY_OPERATING_RATE);
             assertEquals(name, 1, format.getInteger(MediaFormat.KEY_LOW_LATENCY));
         }
     }

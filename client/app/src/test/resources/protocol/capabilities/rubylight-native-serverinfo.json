@@ -14,7 +14,7 @@
     "host_display_modes": "unsupported:virtual_display_driver",
     "display_scale": "unsupported:update_host",
     "fractional_refresh": "supported",
-    "host_vrr": "supported",
+    "host_vrr": "unsupported",
     "runtime_bitrate": "supported",
     "pyrowave": "supported",
     "pyrowave_records": "supported",
@@ -51,11 +51,11 @@
     "image_clipboard": "unknown",
     "shared_folders": "unknown",
     "coop": "unknown",
-    "neural_frame_generation": "unknown",
     "mic_only": "unknown",
-    "continue_here": {"only": "rust", "availability": "unknown", "comment": "Android reads the native list itself: NativeCapabilities.offersContinueHere"},
+    "continue_here": "unknown",
     "pc_restart": "unknown",
     "pc_shutdown": "unknown",
+    "pc_hibernate": "unknown",
     "host_update": "unknown",
     "pairing_approve": "unknown",
     "quick_suspend": "unsupported",
@@ -73,6 +73,14 @@
     "aead_audio": "unsupported",
     "acked_ltr": "unsupported",
     "hdr_calibration": "unsupported",
-    "gamepad_override": "unsupported"
+    "gamepad_override": "unsupported",
+    "workstation_workspaces": "unknown",
+    "workstation_control": "unknown",
+    "pairing_guide": "unsupported",
+    "wifi_keep_awake": "unsupported",
+    "privacy_curtain": "unknown",
+    "monitor_switch": "unknown",
+    "dvr_download": "unknown",
+    "workstation_agent": "unknown"
   }
 }

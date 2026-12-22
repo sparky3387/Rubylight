@@ -65,11 +65,24 @@ public final class GyroAxisTransformer {
 
     /** Writes the mapped values into {@code out} (length 3), which may be reused across calls. */
     public void transform(float x, float y, float z, float[] out) {
-        NightjarInputJni.transformGyro(
-                x, y, z,
-                sourceAxes[0], sourceAxes[1], sourceAxes[2],
-                signs[0], signs[1], signs[2],
-                horizontalSensitivity, verticalSensitivity, out);
+        if (identity) {
+            out[0] = x * verticalSensitivity;
+            out[1] = y * horizontalSensitivity;
+            out[2] = z;
+            return;
+        }
+        float vx = axisValue(sourceAxes[0], x, y, z);
+        float vy = axisValue(sourceAxes[1], x, y, z);
+        float vz = axisValue(sourceAxes[2], x, y, z);
+        out[0] = vx * signs[0] * verticalSensitivity;
+        out[1] = vy * signs[1] * horizontalSensitivity;
+        out[2] = vz * signs[2];
+    }
+
+    private static float axisValue(int axis, float x, float y, float z) {
+        if (axis == 0) return x;
+        if (axis == 1) return y;
+        return z;
     }
 
     float[] transform(float x, float y, float z) {

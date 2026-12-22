@@ -2,13 +2,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { createTestServer } from './test-server.mjs';
+import { WebIdlGamepad } from './test-gamepad.mjs';
 
 // The play page (docs/webrtc.md, "Play in a TV browser"): its sign-in, saved device and navigation.
 globalThis.location = new URL('https://192.168.4.69:47991/play/');
 globalThis.window = new EventTarget();
 const server = await createTestServer();
 const play = await server.ssrLoadModule('/src/lib/webrtc/play.ts');
-const { default: Play } = await server.ssrLoadModule('/src/play/Play.svelte');
+const playMod = await server.ssrLoadModule('/src/play/Play.svelte');
+const Play = playMod.default;
 const { render } = await server.ssrLoadModule('svelte/server');
 // Rubylight 7.0: the play page's parts.
 const source = await server.ssrLoadModule('/src/play/play-input-source.ts');
@@ -46,6 +48,48 @@ test('the proof is the TV protocol’s HMAC of the nonce, and the socket is the 
   await assert.rejects(play.proof(SECRET, NONCE, null), /https:\/\//);
   assert.equal(play.playSignalUrl(location), 'wss://192.168.4.69:47991/play/signal');
   assert.equal(play.PLAY_PROTOCOL, 'rubylight.play.v2');
+});
+
+test('the sealed pairing reply opens only for this attempt’s ephemeral key', async () => {
+  // The host side, acted out with WebCrypto directly: its own ephemeral
+  // keypair, HKDF-SHA256 and AES-256-GCM (the butterpollo_crypto::pairing_seal
+  // parameters play.ts mirrors). A drift in either copy fails here.
+  const subtle = crypto.subtle;
+  const encoder = new TextEncoder();
+  const bytesOf = (text) => Uint8Array.from(text.match(/../g), (pair) => parseInt(pair, 16));
+  const hexOf = (bytes) => [...new Uint8Array(bytes)].map((b) => b.toString(16).padStart(2, '0')).join('');
+  const sealFor = async (clientPublicHex) => {
+    const host = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+    const clientPublic = await subtle.importKey('raw', bytesOf(clientPublicHex), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+    const shared = await subtle.deriveBits({ name: 'ECDH', public: clientPublic }, host.privateKey, 256);
+    const base = await subtle.importKey('raw', shared, { name: 'HKDF' }, false, ['deriveBits']);
+    const keyBytes = await subtle.deriveBits(
+      { name: 'HKDF', hash: 'SHA-256', salt: encoder.encode('moonlight-webrtc-tv-pairing-seal-salt-v1'), info: encoder.encode('moonlight-webrtc-tv-pairing-seal-v1') },
+      base,
+      256,
+    );
+    const aes = await subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['encrypt']);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = new Uint8Array(await subtle.encrypt(
+      { name: 'AES-GCM', iv, additionalData: encoder.encode(`moonlight-webrtc-tv-pairing-sealed-v1:${ID}:${NONCE}`) },
+      aes,
+      encoder.encode(JSON.stringify({ clientId: ID, clientSecret: SECRET })),
+    ));
+    const hostPublic = new Uint8Array(await subtle.exportKey('raw', host.publicKey));
+    return hexOf(Buffer.concat([hostPublic, iv, ciphertext]));
+  };
+  const client = await play.pairingEphemeral();
+  assert.ok(client, 'WebCrypto is available');
+  assert.equal(client.publicKeyHex.length, 130);
+  assert.ok(client.publicKeyHex.startsWith('04'));
+  const blob = await sealFor(client.publicKeyHex);
+  assert.ok(!blob.includes(SECRET));
+  assert.deepEqual(await client.unseal(ID, NONCE, blob), { clientId: ID, secret: SECRET });
+  const other = await play.pairingEphemeral();
+  await assert.rejects(other.unseal(ID, NONCE, blob), (error) => error.code === 'pairing-sealed');
+  await assert.rejects(client.unseal(ID, '00'.repeat(32), blob), (error) => error.code === 'pairing-sealed');
+  await assert.rejects(client.unseal(ID, NONCE, 'garbage'), (error) => error.code === 'pairing-sealed');
+  assert.equal(await play.pairingEphemeral(null), null, 'without WebCrypto there is no key to send');
 });
 
 test('a PIN is four digits from the random source', () => {
@@ -255,7 +299,20 @@ test('the capsule’s numbers come from two looks at the browser’s own count',
   ]);
   // The first look has no rate yet.
   const first = statsLib.readStats(report(1_000_000, 100), null, 10_000);
-  assert.deepEqual(first.stats, { fps: null, mbps: null, rttMs: 4, codec: 'H265', width: 1920, height: 1080 });
+  assert.deepEqual(first.stats, {
+    fps: null,
+    mbps: null,
+    rttMs: 4,
+    codec: 'H265',
+    width: 1920,
+    height: 1080,
+    lossPercent: null,
+    jitterMs: null,
+    decodeMs: null,
+    framesDropped: null,
+    chroma: null,
+    refreshHz: null,
+  });
   // One second later: 60 frames and 2.5 MB more are 60 fps and 20 Mbit/s.
   const second = statsLib.readStats(report(3_500_000, 160), first.look, 11_000);
   assert.equal(second.stats.fps, 60);
@@ -286,7 +343,7 @@ test('the dock holds every stream control, each one reachable by remote, and one
   const props = { title: 'Portal 2', picture: 'HEVC · 1080p60', muted: false, stats: true, fullscreen: false, canFullscreen: true, source: 'xbox',
     onresume() {}, onfullscreen() {}, onmute() {}, onstats() {}, ondisconnect() {}, onquit() {} };
   let body = render(Dock, { props }).body;
-  assert.match(body, /role="dialog" aria-modal="true" aria-label="Stream menu"/);
+  assert.match(body, /<dialog[^>]*aria-label="Stream menu"/);
   assert.match(body, /Portal 2/);
   assert.match(body, /HEVC · 1080p60/);
   const controls = body.match(/<button class="control[^"]*"[^>]*>/g) ?? [];
@@ -335,7 +392,9 @@ test('nothing blurs over the picture, and the capsule is this browser’s choice
   assert.match(page, /localStorage\.setItem\(STATS_KEY/);
   // The handle is the pointer's way in; it never takes the focus from the game.
   assert.match(page, /<button class="handle"[^>]*tabindex="-1"[^>]*aria-label="Stream menu"[^>]*onclick=\{openMenu\}/);
-  assert.match(page, /\{#if hint\}<PlayGlyphBar \{source\} context="stream" floating \/>\{\/if\}/);
+  // Stream start does not auto-flash a floating PlayGlyphBar hint; the autoplay-muted safety banner stays intact.
+  assert.doesNotMatch(page, /<PlayGlyphBar\b[^>]*context="stream"[^>]*floating/);
+  assert.match(page, /\{#if showAutoplayBanner\}/);
   // Library refreshes carry a generation token and quit() guards against re-entry and closed streams.
   assert.match(page, /const run = \+\+libraryRun;/);
   assert.match(page, /if \(quitting \|\| !from \|\| from\.closed\) return;/);
@@ -420,7 +479,7 @@ test('Play suppresses both cursors while pointer-locked and exits pointer lock o
 
   // Opening the dock (including 1s Escape hold in fullscreen) always releases pointer lock before focusing the dock.
   const openMenu = page.slice(page.indexOf('async function openMenu()'), page.indexOf('function closeMenu()'));
-  assert.match(openMenu, /exitPointerLock\(\);[\s\S]*?stream\?\.releaseAll\(\);[\s\S]*?buttons = 0;/);
+  assert.match(openMenu, /exitPointerLock\(\);[\s\S]*?stream\?\.releaseAll\(\);[\s\S]*?surfaceInput\.resetButtons\(\);/);
 
   // Disconnect, quit, ended, blurred, Ctrl+Alt+Shift+Z, and destroy all exit pointer lock.
   const disconnect = page.slice(page.indexOf('function disconnect()'), page.indexOf('async function quit()'));
@@ -434,4 +493,154 @@ test('Play suppresses both cursors while pointer-locked and exits pointer lock o
   const surface = page.slice(page.indexOf('class="surface"'), page.indexOf('</video>'));
   assert.doesNotMatch(surface, /Mouse lock is on/);
   assert.match(page, /pointerLockPref && !pointerLocked && source === 'mouse'[\s\S]*?Mouse lock is on/);
+});
+
+test('released() and PlayStream.pollPads preserve prototype-getter WebIDL Gamepad attributes on idle/menu/blur', () => {
+  const actuator = { playEffect() {}, reset() {} };
+  const live = new WebIdlGamepad({
+    index: 2,
+    id: 'DualSense Wireless Controller (STANDARD GAMEPAD Vendor: 054c Product: 0ce6)',
+    pressed: [0, 8, 12],
+    axes: [0.75, -0.5, 0.25, 1],
+    vibrationActuator: actuator,
+  });
+  assert.deepEqual(Object.keys(live), [], 'WebIDL Gamepad exposes no own enumerable properties');
+
+  // released() copies prototype getters explicitly instead of dropping them via `{ ...pad }`.
+  const idle = play.released(live);
+  assert.equal(idle.index, 2);
+  assert.equal(idle.id, live.id);
+  assert.equal(idle.mapping, 'standard');
+  assert.equal(idle.vibrationActuator, actuator);
+  assert.equal(idle.buttons.length, 17);
+  assert.ok(idle.buttons.every((b) => !b.pressed && b.value === 0));
+  assert.deepEqual(idle.axes, [0, 0, 0, 0]);
+
+  // Active poll followed by idle poll (menu open / tab hidden / blur) keeps controller identity and neutralizes state.
+  const makeChannel = () => ({ readyState: 'open', sent: [], send(data) { this.sent.push(JSON.parse(data)); } });
+  const stream = new play.PlayStream({ onclose: null, closeReason: '' });
+  const [control, gamepads] = [makeChannel(), makeChannel()];
+  Object.assign(stream, { control, pad: gamepads });
+
+  stream.pollPads([live], 0, false);
+  assert.equal(control.sent.length, 1);
+  assert.equal(control.sent[0].type, 'gamepad-connected');
+  assert.equal(control.sent[0].controllerId, 2);
+  assert.equal(control.sent[0].id, live.id);
+  assert.equal(control.sent[0].dualRumble, true);
+  assert.equal(gamepads.sent.length, 1);
+  assert.notEqual(gamepads.sent[0].buttons, 0);
+
+  stream.pollPads([live], 16, true);
+  assert.equal(control.sent.length, 1, 'no disconnect/reconnect churn on idle poll');
+  assert.equal(gamepads.sent.length, 2);
+  assert.equal(gamepads.sent[1].controllerId, 2);
+  assert.equal(gamepads.sent[1].buttons, 0);
+  assert.equal(gamepads.sent[1].leftStickX, 0);
+  assert.equal(gamepads.sent[1].leftStickY, 0);
+  assert.equal(gamepads.sent[1].rightStickX, 0);
+  assert.equal(gamepads.sent[1].rightStickY, 0);
+
+  // First-ever poll being idle (e.g., blurred/menu before any active poll) must also announce cleanly without throwing.
+  const cold = new play.PlayStream({ onclose: null, closeReason: '' });
+  const [coldControl, coldPads] = [makeChannel(), makeChannel()];
+  Object.assign(cold, { control: coldControl, pad: coldPads });
+  cold.pollPads([new WebIdlGamepad({ index: 1, pressed: [0], vibrationActuator: null })], 0, true);
+  assert.equal(coldControl.sent.length, 1);
+  assert.equal(coldControl.sent[0].controllerId, 1);
+  assert.equal(coldControl.sent[0].dualRumble, false);
+  assert.equal(coldPads.sent.length, 1);
+  assert.equal(coldPads.sent[0].buttons, 0);
+});
+
+test('Play.svelte schedules rAF before poll logic with error isolation and clears state in blurred()', () => {
+  const page = readFileSync(new URL('./src/play/Play.svelte', import.meta.url), 'utf8');
+  const loopBody = page.slice(page.indexOf('function loop('), page.indexOf('$effect(() => {\n    if (video && choice)'));
+  assert.ok(
+    loopBody.indexOf('frame = requestAnimationFrame(loop);') >= 0 &&
+      loopBody.indexOf('frame = requestAnimationFrame(loop);') < loopBody.indexOf('navigator.getGamepads'),
+    loopBody,
+  );
+  assert.match(loopBody, /try\s*\{[\s\S]*?pollPads[\s\S]*?\}\s*catch/);
+
+  const blurredBody = page.slice(page.indexOf('function blurred()'), page.indexOf('function pointed('));
+  assert.ok(
+    blurredBody.indexOf('surfaceInput.resetButtons();') >= 0 &&
+      blurredBody.indexOf('backKey = false;') >= 0 &&
+      blurredBody.indexOf('surfaceInput.resetButtons();') < blurredBody.indexOf('pollPads') &&
+      blurredBody.indexOf('backKey = false;') < blurredBody.indexOf('pollPads'),
+    blurredBody,
+  );
+  assert.match(blurredBody, /try\s*\{[\s\S]*?pollPads[\s\S]*?\}\s*catch/);
+});
+
+test('Play.svelte keeps gamepad input neutral while window is unfocused-but-visible until refocused', () => {
+  // Pure focus/visibility gating predicates exported from Play.svelte.
+  assert.equal(playMod.isPlayGamepadPaused(false, true), false);
+  assert.equal(playMod.isPlayGamepadPaused(false, false), true, 'unfocused-but-visible must pause gamepad');
+  assert.equal(playMod.isPlayGamepadPaused(true, true), true, 'hidden tab must pause gamepad');
+  assert.equal(playMod.shouldResumePlayGamepadLoop(1, false, false, false), false);
+  assert.equal(playMod.shouldResumePlayGamepadLoop(0, true, false, false), false);
+  assert.equal(playMod.shouldResumePlayGamepadLoop(1, false, false, true), true);
+
+  // Runtime lifecycle: focused -> live input -> window blur (document.hidden === false) ->
+  // unfocused poll & disconnect stay neutral -> refocus resumes live input.
+  const makeChannel = () => {
+    const sent = [];
+    return { sent, readyState: 'open', send: (text) => sent.push(JSON.parse(text)) };
+  };
+  const makePad = (index, pressed) => ({
+    index,
+    connected: true,
+    id: 'Xbox Wireless Controller',
+    buttons: Array.from({ length: 17 }, (_, i) => ({ pressed: pressed.includes(i), value: pressed.includes(i) ? 1 : 0 })),
+    axes: [0.6, 0, 0, 0],
+    vibrationActuator: null,
+  });
+  const [control, gamepads] = [makeChannel(), makeChannel()];
+  const stream = new play.PlayStream({ onclose: null, closeReason: '' });
+  Object.assign(stream, { control, pad: gamepads });
+  const pad0 = makePad(0, [0]);
+  const pad1 = makePad(1, [1]);
+
+  // 1. Focused & visible: sends live pressed state.
+  let hidden = false;
+  let windowFocused = true;
+  stream.pollPads([pad0, pad1], 0, playMod.isPlayGamepadPaused(hidden, windowFocused));
+  assert.equal(gamepads.sent.length, 2);
+  assert.notEqual(gamepads.sent[0].buttons, 0);
+
+  // 2. Window loses focus while staying visible (`hidden === false`, `windowFocused === false`).
+  windowFocused = false;
+  assert.equal(playMod.shouldResumePlayGamepadLoop(2, false, hidden, windowFocused), false);
+  stream.pollPads([pad0, pad1], 16, true); // blurred() sends neutral
+  assert.equal(gamepads.sent.length, 4);
+  assert.equal(gamepads.sent[2].buttons, 0);
+  assert.equal(gamepads.sent[3].buttons, 0);
+
+  // 3. Unfocused rAF tick or gamepad disconnect MUST NOT resume live input on remaining pad.
+  stream.pollPads([pad0], 32, playMod.isPlayGamepadPaused(hidden, windowFocused));
+  assert.equal(
+    gamepads.sent.slice(4).some((msg) => msg.buttons !== 0 || msg.leftStickX !== 0),
+    false,
+    'unfocused-but-visible window must never send live gamepad state',
+  );
+
+  // 4. Window regains focus: rAF resumes and live input flows again.
+  windowFocused = true;
+  assert.equal(playMod.shouldResumePlayGamepadLoop(1, false, hidden, windowFocused), true);
+  stream.pollPads([pad0], 48, playMod.isPlayGamepadPaused(hidden, windowFocused));
+  const resumed = gamepads.sent.at(-1);
+  assert.notEqual(resumed.buttons, 0);
+
+  // Source guards: Play.svelte tracks windowFocused on window blur/focus and gates loop + disconnect.
+  const page = readFileSync(new URL('./src/play/Play.svelte', import.meta.url), 'utf8');
+  assert.match(page, /<svelte:window[^>]*onblur=\{blurred\}[^>]*onfocus=\{focused\}/);
+  const blurredBody = page.slice(page.indexOf('function blurred()'), page.indexOf('function pointed('));
+  assert.match(blurredBody, /windowFocused = false;/);
+  const loopBody = page.slice(page.indexOf('function loop('), page.indexOf('$effect(() => {\n    if (video && choice)'));
+  assert.match(loopBody, /const paused = isPlayGamepadPaused\(document\.hidden, windowFocused\);/);
+  assert.match(loopBody, /if \(paused\) return;/);
+  const disconnectBody = page.slice(page.indexOf('function onGamepadDisconnected()'), page.indexOf('function loop('));
+  assert.match(disconnectBody, /isPlayGamepadPaused\(document\.hidden, windowFocused\)/);
 });

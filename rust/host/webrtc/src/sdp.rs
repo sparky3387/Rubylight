@@ -47,6 +47,47 @@ pub enum VideoCodec {
 }
 
 impl VideoCodec {
+    /// The name pages show for this codec.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "HEVC",
+            Self::Av1 => "AV1",
+        }
+    }
+
+    /// The codec's id on the wire (`h264`, `hevc`, `av1`).
+    pub fn wire_id(self) -> &'static str {
+        match self {
+            Self::H264 => "h264",
+            Self::Hevc => "hevc",
+            Self::Av1 => "av1",
+        }
+    }
+
+    /// Name plus profile/level this mode is offered at, for a refusal a guest can act on.
+    pub fn profile_label(self, mode: &VideoMode) -> String {
+        match self {
+            Self::H264 => match h264_params(mode) {
+                Ok(profile) => format!("H.264 profile-level-id {profile:06x}"),
+                Err(_) => "H.264".into(),
+            },
+            Self::Hevc => match hevc_params(mode) {
+                Ok((level, _)) => {
+                    format!(
+                        "HEVC profile-id {}, level-id {level}",
+                        mode.hevc_profile_id()
+                    )
+                }
+                Err(_) => "HEVC".into(),
+            },
+            Self::Av1 => match av1_params(mode) {
+                Ok((level, tier)) => format!("AV1 profile 0, level-idx {level}, tier {tier}"),
+                Err(_) => "AV1".into(),
+            },
+        }
+    }
+
     fn rtpmap_name(self) -> &'static str {
         match self {
             Self::H264 => "H264/90000",

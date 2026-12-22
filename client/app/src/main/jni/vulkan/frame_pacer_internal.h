@@ -37,9 +37,8 @@ inline constexpr size_t kSlotDeltaWindow = 63;
 // Vsyncs the period is measured over
 inline constexpr size_t kVsyncWindow = 480;
 inline constexpr size_t kMinVsyncsForPeriod = 60;
-// The period is refitted this often at most, unless a vsync comes off its place. One new
-// sample in the window moves the fit by little, and the renderer refines the period on every
-// callback in between.
+// One sample moves the long fit by little. Refit immediately after a missed or
+// displaced callback and share the fitted period with the renderer in between.
 inline constexpr size_t kRefitEveryVsyncs = 8;
 
 // Presets chosen by replaying Wi-Fi sessions at 72/144 fps (tools/pacer-trace.sh): Balanced

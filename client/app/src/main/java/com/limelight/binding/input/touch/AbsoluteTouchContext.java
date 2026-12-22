@@ -9,6 +9,10 @@ import com.limelight.nvstream.input.MouseButtonPacket;
 
 import java.util.function.DoubleSupplier;
 
+/**
+ * Direct-touch {@link TouchContext} translating screen-space taps, drags, and long presses into
+ * absolute mouse coordinates and button clicks.
+ */
 public class AbsoluteTouchContext implements TouchContext {
     private int lastTouchDownX = 0;
     private int lastTouchDownY = 0;

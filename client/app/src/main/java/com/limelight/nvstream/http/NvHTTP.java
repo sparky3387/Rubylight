@@ -38,7 +38,6 @@ public class NvHTTP implements AutoCloseable {
     public static final String SECOND_SCREEN_PARAMETER = "rlSecondScreen";
     public static final int LINK_PROBE_BYTES = 4 * 1024 * 1024;
     public static final int LAUNCH_READ_TIMEOUT_SECONDS = 120;
-    public static final String USER_AGENT = "Nightjar/" + BuildConfig.VERSION_NAME;
     static final int MAX_XML_RESPONSE_BYTES = 256 * 1024;
     static final int MAX_APP_LIST_BYTES = 16 * 1024 * 1024;
 
@@ -66,6 +65,8 @@ public class NvHTTP implements AutoCloseable {
     private final int httpPort;
     private X509Certificate serverCert;
     private volatile boolean serverInfoFromAnotherCertificate;
+    private String hostKey;
+    private String expectedServerId;
     private HostCapabilities hostCaps = HostCapabilities.UNKNOWN;
     private final SnapshotParser snapshotParser;
     private volatile ParsedSnapshotCache parsedSnapshotCache;
@@ -151,26 +152,46 @@ public class NvHTTP implements AutoCloseable {
         reaper.close();
     }
 
-    public String getServerInfo(boolean likelyOnline) throws IOException, XmlPullParserException {
+    /** Bind the stream client before its first request, including later launch and session refreshes. */
+    public void expectPairedHost(String key, String serverId) {
+        hostKey = key;
+        expectedServerId = serverId != null ? serverId : key;
+    }
+
+    private void verifyServerId(String id) throws IOException {
+        if (hostKey != null && (expectedServerId.isEmpty() || !expectedServerId.equals(id))) {
+            throw new IOException("Host identity changed");
+        }
+    }
+
+    private Json.Obj fetchServerInfo(boolean likelyOnline) throws IOException, XmlPullParserException {
         serverInfoFromAnotherCertificate = false;
         Json.Obj ok = unwrapOkObj(NightjarHttpJni.getServerInfo(handle, likelyOnline), true);
-        serverInfoFromAnotherCertificate = "cert_mismatch".equals(ok.optString("path"));
+        String path = ok.optString("path");
+        serverInfoFromAnotherCertificate = "cert_mismatch".equals(path);
+        // Discovery may fall back to HTTP. A stream must use the selected PC's pinned certificate.
+        if (hostKey != null && !"pinned".equals(path)) {
+            throw new IOException("Host certificate could not be verified");
+        }
         try {
-            return ok.getObject("info").getString("raw");
+            return ok.getObject("info");
+        } catch (Json.SyntaxException e) {
+            throw new XmlPullParserException(e.getMessage());
+        }
+    }
+
+    public String getServerInfo(boolean likelyOnline) throws IOException, XmlPullParserException {
+        try {
+            Json.Obj info = fetchServerInfo(likelyOnline);
+            verifyServerId(info.optString("unique_id"));
+            return info.getString("raw");
         } catch (Json.SyntaxException e) {
             throw new XmlPullParserException(e.getMessage());
         }
     }
 
     public ComputerDetails getComputerDetails(boolean likelyOnline) throws IOException, XmlPullParserException {
-        serverInfoFromAnotherCertificate = false;
-        Json.Obj ok = unwrapOkObj(NightjarHttpJni.getServerInfo(handle, likelyOnline), true);
-        serverInfoFromAnotherCertificate = "cert_mismatch".equals(ok.optString("path"));
-        try {
-            return detailsFromSnapshot(ok.getObject("info"));
-        } catch (Json.SyntaxException e) {
-            throw new XmlPullParserException(e.getMessage());
-        }
+        return detailsFromSnapshot(fetchServerInfo(likelyOnline));
     }
 
     public ComputerDetails getComputerDetails(String serverInfo) throws IOException, XmlPullParserException {
@@ -194,18 +215,23 @@ public class NvHTTP implements AutoCloseable {
         }
     }
 
-    private ComputerDetails detailsFromSnapshot(Json.Obj snap) throws XmlPullParserException {
+    private ComputerDetails detailsFromSnapshot(Json.Obj snap) throws IOException, XmlPullParserException {
         ComputerDetails details = NvHttpJson.detailsFromSnapshot(snap, httpPort);
+        if (hostKey != null) {
+            verifyServerId(details.uuid);
+            details.serverId = details.uuid;
+            details.uuid = hostKey;
+        }
         hostCaps = details.caps;
         return details;
     }
 
     /**
-     * Populates session, LAN/WAN endpoints, capabilities, and host family flags from a
-     * Rust {@code server_info_json} object produced by {@code HostManager}.
+     * Adds the live session and capability fields to a Rust HostManager snapshot.
+     * Its top-level fields already contain the selected endpoints and last usable MAC.
      */
-    public static void applyServerInfoSnapshot(ComputerDetails target, Json.Obj snap, int httpPort) {
-        NvHttpJson.applyServerInfoSnapshot(target, snap, httpPort);
+    public static void applyServerInfoSnapshot(ComputerDetails target, Json.Obj snap) {
+        NvHttpJson.applyServerInfoSnapshot(target, snap);
     }
 
     private Json.Obj parseSnapshot(String serverInfo) throws XmlPullParserException, IOException {

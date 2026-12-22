@@ -21,8 +21,6 @@
     <string name="hdr_calibration_reset_step">重設此步驟</string>
     <string name="hdr_calibration_clear_saved">清除已儲存</string>
     <string name="hdr_calibration_controls_hint">左/右：微調 · 長按、L1/R1 或 −−/++：大步調整 · OK/A：下一步 · 返回/B：上一步</string>
-    <string name="hdr_calibration_saved_toast">已儲存 HDR 校準：%1$s</string>
-    <string name="hdr_calibration_cleared_toast">已清除已儲存的 HDR 校準</string>
     <string name="hdr_calibration_coarse_down_cd">大幅降低</string>
     <string name="hdr_calibration_fine_down_cd">降低</string>
     <string name="hdr_calibration_fine_up_cd">提高</string>

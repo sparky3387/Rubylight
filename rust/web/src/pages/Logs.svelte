@@ -9,7 +9,7 @@
   import { countMatches, parse, passes, searchPattern, type LevelFilter, type LogLine } from '../components/logs/logtext';
   import { api, type LogChunk } from '../lib/api';
   import { copyText } from '../lib/clipboard';
-  import { failed, notify } from '../lib/feedback.svelte';
+  import { failed } from '../lib/feedback.svelte';
   import { poll } from '../lib/format';
 
   const TAIL_BYTES = 512 * 1024;
@@ -25,34 +25,45 @@
   let filter = $state<LevelFilter>('all');
   let query = $state('');
   let current = $state<{ id: number; n: number } | null>(null);
+  let copied = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => () => clearTimeout(copyTimer));
 
   // Read position in the file, header fingerprint, and an unfinished last line.
   let offset = -1;
   let head = '';
   let carry = '';
+  let alive = true;
+  let requestId = 0;
 
   const visible = $derived(filter === 'all' ? lines : lines.filter((line) => passes(line, filter)));
   const pattern = $derived(searchPattern(query));
   const hits = $derived.by(() => {
     const list: { id: number; first: number; count: number }[] = [];
+    const matched = new Set<number>();
+    const byId = new Map<number, { id: number; first: number; count: number }>();
     let total = 0;
     if (pattern) {
-      for (const line of visible) {
+      for (let i = 0; i < visible.length; i++) {
+        const line = visible[i]!;
         const count = countMatches(line.text, pattern);
         if (count) {
-          list.push({ id: line.id, first: total, count });
+          const entry = { id: line.id, first: total, count };
+          list.push(entry);
+          matched.add(line.id);
+          byId.set(line.id, entry);
           total += count;
         }
       }
     }
-    return { list, total };
+    return { list, matched, byId, total };
   });
-  const matched = $derived(new Set(hits.list.map((hit) => hit.id)));
+  const matched = $derived(hits.matched);
   /** 1-based position of the current match, or 0. */
   const position = $derived.by(() => {
     const at = current;
     if (!at) return 0;
-    const entry = hits.list.find((hit) => hit.id === at.id);
+    const entry = hits.byId.get(at.id);
     return entry && at.n < entry.count ? entry.first + at.n + 1 : 0;
   });
   const matchLabel = $derived(
@@ -85,17 +96,22 @@
   }
 
   async function read() {
-    if (paused) return;
+    if (paused || !alive) return;
+    const req = ++requestId;
     const fresh = offset < 0;
     try {
       const chunk = fresh ? await api.logs.read(-1, TAIL_BYTES) : await api.logs.read(offset, 256 * 1024, head);
+      if (!alive || req !== requestId || paused) return;
       let text = chunk.text;
       let base = lines;
       if (fresh || chunk.reset) {
         base = [];
         carry = '';
         head = chunk.head ?? '';
-        if (startsMidFile(chunk)) text = text.slice(text.indexOf('\n') + 1);
+        if (startsMidFile(chunk)) {
+          const nl = text.indexOf('\n');
+          text = nl >= 0 ? text.slice(nl + 1) : '';
+        }
       } else if (chunk.head) {
         head = chunk.head;
       }
@@ -113,6 +129,7 @@
       error = '';
       loaded = true;
     } catch (failure) {
+      if (!alive || req !== requestId || paused) return;
       error = failure instanceof Error ? failure.message : String(failure);
     }
   }
@@ -121,7 +138,20 @@
     const total = hits.total;
     if (!total) return;
     const index = position ? (position - 1 + step + total) % total : step > 0 ? 0 : total - 1;
-    const entry = hits.list.find((hit) => index >= hit.first && index < hit.first + hit.count);
+    const list = hits.list;
+    let lo = 0;
+    let hi = list.length - 1;
+    let entry: { id: number; first: number; count: number } | undefined;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const item = list[mid]!;
+      if (index < item.first) hi = mid - 1;
+      else if (index >= item.first + item.count) lo = mid + 1;
+      else {
+        entry = item;
+        break;
+      }
+    }
     if (!entry) return;
     follow = false;
     current = { id: entry.id, n: index - entry.first };
@@ -140,13 +170,21 @@
   async function copy() {
     try {
       await copyText(visible.map((line) => line.text).join('\n'));
-      notify(`Copied ${visible.length} ${visible.length === 1 ? 'line' : 'lines'}.`, 'ok');
+      copied = true;
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => (copied = false), 1500);
     } catch (failure) {
       failed('Copying failed', failure);
     }
   }
 
-  onMount(() => poll(read, 1000));
+  onMount(() => {
+    const stop = poll(read, 1000);
+    return () => {
+      alive = false;
+      stop();
+    };
+  });
 </script>
 
 <div class="page">
@@ -176,10 +214,10 @@
       </div>
       <span class="count num" aria-live="polite">{matchLabel}</span>
       <div class="steps">
-        <button class="step" aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!hits.total} onclick={() => go(-1)}>
+        <button class="step" aria-label="Previous match" aria-keyshortcuts="Shift+Enter" title="Previous match (Shift+Enter)" disabled={!hits.total} onclick={() => go(-1)}>
           <span class="up"><Icon name="chevron" size={15} /></span>
         </button>
-        <button class="step" aria-label="Next match" title="Next match (Enter)" disabled={!hits.total} onclick={() => go(1)}>
+        <button class="step" aria-label="Next match" aria-keyshortcuts="Enter" title="Next match (Enter)" disabled={!hits.total} onclick={() => go(1)}>
           <span class="down"><Icon name="chevron" size={15} /></span>
         </button>
       </div>
@@ -204,7 +242,7 @@
     </div>
     <div class="controls">
       <Button size="sm" icon={paused ? 'play' : 'pause'} onclick={() => (paused = !paused)}>{paused ? 'Resume' : 'Pause'}</Button>
-      <Button size="sm" icon="copy" disabled={!visible.length} onclick={copy}><span>Copy<span class="extra">{" "}visible lines</span></span></Button>
+      <Button size="sm" icon={copied ? 'check' : 'copy'} disabled={!visible.length} onclick={copy}>{#if copied}<span>Copied</span>{:else}<span>Copy<span class="extra">{" "}visible lines</span></span>{/if}</Button>
     </div>
   </div>
 
@@ -242,7 +280,7 @@
     max-width: 440px;
   }
   .live {
-    margin-left: auto;
+    margin-inline-start: auto;
     gap: var(--space-3);
   }
   .search {

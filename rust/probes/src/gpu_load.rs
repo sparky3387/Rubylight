@@ -180,11 +180,18 @@ float4 picture(float4 p : SV_Position) : SV_Target {
         }
         gpu_ms.sort_by(f64::total_cmp);
         let elapsed = start.elapsed().as_secs_f64();
+        let fps_out = if elapsed > 0.0 {
+            f64::from(frame) / elapsed
+        } else {
+            0.0
+        };
+        let (p50, p95) = if gpu_ms.is_empty() {
+            (0.0, 0.0)
+        } else {
+            (gpu_ms[gpu_ms.len() / 2], gpu_ms[gpu_ms.len() * 95 / 100])
+        };
         println!(
-            "{{\"frames\":{frame},\"fps\":{:.1},\"frame_ms_p50\":{:.3},\"frame_ms_p95\":{:.3}}}",
-            f64::from(frame) / elapsed,
-            gpu_ms[gpu_ms.len() / 2],
-            gpu_ms[gpu_ms.len() * 95 / 100]
+            "{{\"frames\":{frame},\"fps\":{fps_out:.1},\"frame_ms_p50\":{p50:.3},\"frame_ms_p95\":{p95:.3}}}"
         );
     }
     Ok(())

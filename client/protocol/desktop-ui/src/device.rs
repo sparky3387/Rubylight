@@ -1,0 +1,16 @@
+//! What the device Nightjar runs on lacks, for the parts of the interface that would offer it.
+//! An Apple TV has no files to pick or share, no pasteboard, no microphone, and is driven by a
+//! remote or a controller rather than a keyboard. Links still show: they fall back to the address,
+//! to open on another device (`sdl::open_url`).
+
+/// Files can be picked, saved, shared or browsed (transfers, shared folders, logs, import/export).
+pub const HAS_FILES: bool = !cfg!(target_os = "tvos");
+/// A system clipboard to read and write.
+pub const HAS_CLIPBOARD: bool = !cfg!(target_os = "tvos");
+/// A microphone to forward to the PC.
+pub const HAS_MICROPHONE: bool = !cfg!(target_os = "tvos");
+/// Whether a web page can open here: an Apple TV has no browser, so its guides are the Help page
+/// and a PC's web UI is an address to open elsewhere.
+pub const HAS_BROWSER: bool = !cfg!(target_os = "tvos");
+/// Driven from a keyboard often enough that its shortcuts are worth listing.
+pub const KEYBOARD_FIRST: bool = !cfg!(target_os = "tvos");

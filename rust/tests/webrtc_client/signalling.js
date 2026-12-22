@@ -14,6 +14,57 @@
     return hex(await crypto.subtle.sign('HMAC', key, encoder.encode('moonlight-webrtc-tv-auth-v1:' + nonce)));
   }
 
+  // The sealed pairing reply's parameters, mirroring butterpollo_crypto::pairing_seal
+  // and rust/web/src/lib/webrtc/play.ts: keep all three in step. The host seals
+  // {clientId, clientSecret} to this attempt's ephemeral P-256 key (HKDF-SHA256 +
+  // AES-256-GCM); the blob is hostPublicKey(65) || nonce(12) || ciphertext+tag, hex,
+  // and the AAD is `label:clientId:connectionNonce`.
+  const PAIRING_SEAL_SALT = 'moonlight-webrtc-tv-pairing-seal-salt-v1';
+  const PAIRING_SEAL_INFO = 'moonlight-webrtc-tv-pairing-seal-v1';
+  const PAIRING_SEAL_AAD_LABEL = 'moonlight-webrtc-tv-pairing-sealed-v1';
+
+  function hexBytes(text) {
+    if (typeof text !== 'string' || text.length % 2 || !/^[0-9a-f]*$/i.test(text)) return null;
+    return Uint8Array.from(text.match(/../g) || [], pair => parseInt(pair, 16));
+  }
+
+  // This attempt's ephemeral P-256 keypair, or null where WebCrypto is unavailable.
+  // unseal rejects with code 'pairing-sealed' on any mismatch (wrong key, client,
+  // connection nonce, or a tampered blob).
+  async function pairingEphemeral() {
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle?.generateKey) return null;
+    try {
+      const keys = await subtle.generateKey({name: 'ECDH', namedCurve: 'P-256'}, false, ['deriveBits']);
+      const raw = new Uint8Array(await subtle.exportKey('raw', keys.publicKey));
+      if (raw.length !== 65) return null;
+      return {
+        publicKeyHex: hex(raw),
+        async unseal(clientId, nonce, sealedHex) {
+          const fail = () => { throw Object.assign(new Error('pairing-sealed: the host sealed pairing reply could not be opened'), {code: 'pairing-sealed'}); };
+          try {
+            const blob = hexBytes(sealedHex);
+            if (!blob || blob.length <= 65 + 12 + 16) fail();
+            const hostPublic = await subtle.importKey('raw', blob.slice(0, 65), {name: 'ECDH', namedCurve: 'P-256'}, false, []);
+            const shared = await subtle.deriveBits({name: 'ECDH', public: hostPublic}, keys.privateKey, 256);
+            const base = await subtle.importKey('raw', shared, {name: 'HKDF'}, false, ['deriveBits']);
+            const keyBytes = await subtle.deriveBits({name: 'HKDF', hash: 'SHA-256', salt: encoder.encode(PAIRING_SEAL_SALT), info: encoder.encode(PAIRING_SEAL_INFO)}, base, 256);
+            const aes = await subtle.importKey('raw', keyBytes, {name: 'AES-GCM'}, false, ['decrypt']);
+            const plain = await subtle.decrypt({name: 'AES-GCM', iv: blob.slice(65, 77), additionalData: encoder.encode(`${PAIRING_SEAL_AAD_LABEL}:${clientId}:${nonce}`)}, aes, blob.slice(77));
+            const value = JSON.parse(new TextDecoder().decode(plain));
+            if (value.clientId !== clientId || !/^[0-9a-f]{64}$/.test(value.clientSecret || '')) fail();
+            return {clientId, secret: value.clientSecret};
+          } catch (error) {
+            if (error?.code === 'pairing-sealed') throw error;
+            fail();
+          }
+        },
+      };
+    } catch {
+      return null;
+    }
+  }
+
   class Signalling {
     constructor(url) { this.url = url; this.queue = []; this.waiters = []; this.log = []; this.closed = false; this.listeners = []; }
 
@@ -68,18 +119,33 @@
       return {gateway, capabilities};
     }
     // Asks to pair with `pin`; resolves with the `paired` message once the
-    // console approves it. `approve` runs after the request is sent.
+    // console approves it. `approve` runs after the request is sent. The
+    // request carries an ephemeral public key when WebCrypto is available and
+    // the reply's secret then arrives sealed: it is unsealed here and put back
+    // on the message as `clientSecret`, so callers read the same fields either
+    // way. A reply that will not open rejects with code 'pairing-sealed'; it
+    // never falls back to a plain secret.
     async pair(pin, clientName, approve) {
       await this.authRequired();
-      this.send('request-pairing', {pin, clientName});
+      const ephemeral = await pairingEphemeral();
+      this.send('request-pairing', {pin, clientName, ...(ephemeral ? {pairingPublicKey: ephemeral.publicKeyHex} : {})});
       const outcome = this.expect('paired', 30000);
       if (approve) await approve();
-      return outcome;
+      const paired = await outcome;
+      if (ephemeral) {
+        if (typeof paired.pairedSealed !== 'string') throw Object.assign(new Error('pairing-sealed: the host did not seal the pairing reply'), {code: 'pairing-sealed'});
+        const credentials = await ephemeral.unseal(paired.clientId, this.nonce, paired.pairedSealed);
+        paired.clientId = credentials.clientId;
+        paired.clientSecret = credentials.secret;
+      } else if (typeof paired.pairedSealed === 'string') {
+        throw Object.assign(new Error('pairing-sealed: the host sealed the pairing reply but this client has no ephemeral key'), {code: 'pairing-sealed'});
+      }
+      return paired;
     }
     async apps() { this.send('get-apps'); return (await this.expect('apps')).apps; }
     async artwork(appId) { this.send('get-app-artwork', {appId}); return this.expect('app-artwork'); }
   }
 
-  const api = {Signalling, proof, hex};
+  const api = {Signalling, proof, hex, pairingEphemeral};
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.RlSignalling = api;
 })(typeof globalThis !== 'undefined' ? globalThis : this);

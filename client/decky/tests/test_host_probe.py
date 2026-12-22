@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -385,6 +386,68 @@ class HostProbeTests(unittest.TestCase):
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=2.0)
+
+    def test_concurrent_candidates_return_early_on_fast_ip_and_skip_timed_out_http(self) -> None:
+        pem = (
+            "-----BEGIN CERTIFICATE-----\n"
+            + base64.b64encode(b"\x30\x82\x01\x0a").decode("ascii")
+            + "\n-----END CERTIFICATE-----\n"
+        )
+        host = PairedHost(
+            unique_id="host-multi",
+            name="Multi IP PC",
+            alias=None,
+            address="192.168.1.50",
+            http_port=47989,
+            https_port=47984,
+            candidate_addresses=("192.168.1.50", "100.64.0.10", "192.168.1.50"),
+            server_certificate=pem,
+            paired=True,
+        )
+        dummy_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+        def fake_https_fast_win(address: str, _port: int, path: str, **_kwargs: object) -> bytes:
+            if address == "192.168.1.50":
+                time.sleep(0.35)
+                raise TimeoutError("timed out")
+            if path.startswith("/serverinfo"):
+                return SERVERINFO_BUSY_XML
+            return APPLIST_XML
+
+        start = time.monotonic()
+        with (
+            mock.patch("nightjar_decky.host_probe._fetch_https", side_effect=fake_https_fast_win),
+            mock.patch("nightjar_decky.host_probe._fetch_http") as mock_http,
+        ):
+            res = probe_host(host, identity=None, timeout=0.5, ssl_ctx=dummy_ctx)
+        elapsed = time.monotonic() - start
+        self.assertTrue(res.online)
+        self.assertEqual(res.active_address, "100.64.0.10")
+        self.assertEqual(res.transport, "https")
+        self.assertLess(elapsed, 0.25, f"should return without waiting on slow candidate ({elapsed:.3f}s)")
+        mock_http.assert_not_called()
+
+        # Timed-out HTTPS candidates are not re-probed over HTTP; connection-refused candidate still tries HTTP.
+        http_calls: list[str] = []
+
+        def fake_https_mixed(address: str, _port: int, _path: str, **_kwargs: object) -> bytes:
+            if address == "192.168.1.50":
+                raise TimeoutError("connect timed out")
+            raise ConnectionRefusedError("https disabled")
+
+        def fake_http_ok(address: str, _port: int, _path: str, **_kwargs: object) -> bytes:
+            http_calls.append(address)
+            return SERVERINFO_BUSY_XML
+
+        with (
+            mock.patch("nightjar_decky.host_probe._fetch_https", side_effect=fake_https_mixed),
+            mock.patch("nightjar_decky.host_probe._fetch_http", side_effect=fake_http_ok),
+        ):
+            res2 = probe_host(host, identity=None, timeout=0.5, ssl_ctx=dummy_ctx)
+        self.assertTrue(res2.online)
+        self.assertEqual(res2.transport, "http")
+        self.assertEqual(res2.active_address, "100.64.0.10")
+        self.assertEqual(http_calls, ["100.64.0.10"])
 
 
 if __name__ == "__main__":

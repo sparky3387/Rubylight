@@ -77,6 +77,20 @@ public class PcRow extends FrameLayout {
     }
 
     @Override
+    protected void onMeasure(int widthSpec, int heightSpec) {
+        // The adapter reparents these buttons as a PC starts or stops streaming.
+        // Keep a full touch target in both the horizontal and stacked layouts.
+        int target = getResources().getDimensionPixelSize(R.dimen.home_destination_height);
+        View primary = findViewById(R.id.grid_resume);
+        View action = findViewById(R.id.grid_action);
+        View more = findViewById(R.id.grid_more);
+        if (primary != null) primary.getLayoutParams().height = target;
+        if (action != null) action.getLayoutParams().height = target;
+        if (more != null) more.getLayoutParams().width = target;
+        super.onMeasure(widthSpec, heightSpec);
+    }
+
+    @Override
     protected void onFinishInflate() {
         super.onFinishInflate();
         View cover = findViewById(R.id.grid_cover_frame);

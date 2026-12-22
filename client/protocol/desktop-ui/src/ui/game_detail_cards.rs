@@ -27,7 +27,7 @@ pub(super) struct DetailCardData<'a> {
     pub spec_rows: Vec<(String, String)>,
 }
 
-const CARD_RADIUS: f32 = 20.0;
+const CARD_RADIUS: f32 = 10.0;
 const CARD_PAD: f32 = 18.0;
 const CARD_GAP: f32 = 14.0;
 /// Compact 38 pt hollow circular arc ring matching editorial horizontal rating rows.
@@ -130,7 +130,12 @@ fn paint_card_box(ui: &Ui, rect: Rect) {
         let rim_grad = glass::gradient(
             rect,
             180.0,
-            &[(0.0, top_catch), (0.32, mid_rim), (0.85, mid_rim), (1.0, bot_rim)],
+            &[
+                (0.0, top_catch),
+                (0.32, mid_rim),
+                (0.85, mid_rim),
+                (1.0, bot_rim),
+            ],
         );
         glass::rim(&mut out, ctx, rect, CARD_RADIUS, 1.0, &rim_grad);
     }
@@ -149,11 +154,11 @@ pub(super) fn rating_ring_shapes(
     let clamped = score.min(100);
     let radius = (diameter - stroke_w) / 2.0;
     let track = if high_contrast() {
-        t::HC_COLOR_RIM.gamma_multiply(0.35)
+        t::HC_COLOR_RIM.gamma_multiply(0.45)
     } else if look() == Look::Day {
         t::DAY_RATING_RING_TRACK
     } else {
-        t::RATING_RING_TRACK
+        Color32::from_rgba_unmultiplied(255, 255, 255, 42)
     };
     out.push(Shape::circle_stroke(
         center,
@@ -242,22 +247,29 @@ fn paint_ratings_card(
     let title = ui
         .painter()
         .layout_no_wrap(data.rating_title.to_owned(), bold(15.5), *ON_SURFACE);
-    let source = ui
-        .painter()
-        .layout_no_wrap("IGDB.com".to_owned(), regular(12.0), *ON_SURFACE_VARIANT);
+    let source =
+        ui.painter()
+            .layout_no_wrap("IGDB.com".to_owned(), regular(12.0), *ON_SURFACE_VARIANT);
 
     let mut rows: Vec<(u8, String, Option<String>)> = Vec::new();
     if let Some(score) = facts.rating {
-        rows.push((score, data.member_label.to_owned(), data.member_count.clone()));
+        rows.push((
+            score,
+            data.member_label.to_owned(),
+            data.member_count.clone(),
+        ));
     }
     if let Some(score) = facts.aggregated_rating {
-        rows.push((score, data.critic_label.to_owned(), data.critic_count.clone()));
+        rows.push((
+            score,
+            data.critic_label.to_owned(),
+            data.critic_count.clone(),
+        ));
     }
 
     let header_h = title.size().y.max(source.size().y);
     let row_gap = 12.0;
-    let rows_h = rows.len() as f32 * RATING_ROW_H
-        + rows.len().saturating_sub(1) as f32 * row_gap;
+    let rows_h = rows.len() as f32 * RATING_ROW_H + rows.len().saturating_sub(1) as f32 * row_gap;
     let card_h = CARD_PAD + header_h + 14.0 + rows_h + CARD_PAD;
     let rect = Rect::from_min_size(pos2(left, top), vec2(width, card_h));
     paint_card_box(ui, rect);
@@ -348,9 +360,11 @@ fn paint_specs_card(
 
     // Publisher editorial header if available.
     let pub_header = publisher_name.map(|name| {
-        let cap = ui
-            .painter()
-            .layout_no_wrap(publisher_label.to_owned(), semibold(12.0), *ON_SURFACE_VARIANT);
+        let cap = ui.painter().layout_no_wrap(
+            publisher_label.to_owned(),
+            semibold(12.0),
+            *ON_SURFACE_VARIANT,
+        );
         let val = ui
             .painter()
             .layout(name.to_owned(), bold(18.0), *ON_SURFACE, inner_w);
@@ -420,10 +434,16 @@ fn paint_specs_card(
     if let Some((cap, val)) = pub_header {
         let cap_h = cap.size().y;
         let val_h = val.size().y;
-        ui.painter()
-            .galley(pos2(rect.left() + CARD_PAD, cur_y), cap, *ON_SURFACE_VARIANT);
-        ui.painter()
-            .galley(pos2(rect.left() + CARD_PAD, cur_y + cap_h + 3.0), val, *ON_SURFACE);
+        ui.painter().galley(
+            pos2(rect.left() + CARD_PAD, cur_y),
+            cap,
+            *ON_SURFACE_VARIANT,
+        );
+        ui.painter().galley(
+            pos2(rect.left() + CARD_PAD, cur_y + cap_h + 3.0),
+            val,
+            *ON_SURFACE,
+        );
         cur_y += cap_h + 3.0 + val_h;
         if !bands.is_empty() {
             ui.painter().hline(
@@ -503,7 +523,8 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(shapes.len() >= 4, "track, end caps, and arc line");
-        let box_rect = Rect::from_center_size(center, vec2(RING_DIAMETER, RING_DIAMETER)).expand(2.0);
+        let box_rect =
+            Rect::from_center_size(center, vec2(RING_DIAMETER, RING_DIAMETER)).expand(2.0);
         for shape in shapes {
             let b = shape.visual_bounding_rect();
             assert!(

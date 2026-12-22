@@ -41,6 +41,9 @@ pub enum HostStage {
 pub enum RemedyId {
     /// The live encoder bitrate a fifth lower, not below [`TRIAL_FLOOR_KBPS`].
     BitrateStepdown,
+    /// Fill idle video-socket gaps with tiny 4-byte keep-awake datagrams so aggressive
+    /// Wi-Fi power saving does not batch the stream into choppy bursts.
+    WifiKeepAwake,
     /// A remedy from a newer host; a request naming it is refused.
     #[serde(other)]
     Unknown,

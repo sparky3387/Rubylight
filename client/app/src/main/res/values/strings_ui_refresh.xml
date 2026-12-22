@@ -3,4 +3,5 @@
     <string name="add_pc_connecting">Connecting…</string>
     <string name="add_pc_service_unavailable">PC discovery could not start. Close this screen and try again.</string>
     <string name="sheet_close">Close menu</string>
+    <string name="add_pc_port_error">Use a port from 1 to 65535, or remove the port to use the default.</string>
 </resources>

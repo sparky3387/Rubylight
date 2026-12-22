@@ -9,7 +9,11 @@ use nightjar_core::control::clipboard_sync::{ClipboardItem, Received, Refused};
 use nightjar_core::control::{ConnectionStatus, ControlEvent, haptics};
 use nightjar_core::roaming::RoamEvent;
 use nightjar_core::session::{Listener, Stage};
-use rubylight_protocol::control::{HostTiming, HostTimingExtra, LinkNotice, LinkState};
+use rubylight_protocol::control::{
+    HOST_TIMING_EXTENDED_MAX_RECORDS, HOST_TIMING_EXTRA_BYTES, HOST_TIMING_HEADER_BYTES,
+    HOST_TIMING_MAX_RECORDS, HOST_TIMING_RECORD_BYTES, HostTiming, HostTimingExtra, LinkNotice,
+    LinkState,
+};
 use rubylight_protocol::rate_change::RateChangeResult;
 use rubylight_protocol::steam_controller::SteamSettings;
 use rubylight_protocol::text_input::{InputType, NoticeKind, TextInputNotice};
@@ -98,6 +102,83 @@ impl ScratchByteArray {
     }
 }
 
+#[derive(Default)]
+struct HostTimingScratch {
+    payload: Vec<u8>,
+    array: ScratchByteArray,
+}
+
+#[derive(Default)]
+struct SpeakerScratch {
+    payload: Vec<u8>,
+    array: ScratchByteArray,
+}
+
+/// Encodes a 0x5533 controller speaker PCM block in place into `out` without steady-state
+/// heap allocation, matching `nightjar_core::control::haptics::encode` byte for byte.
+fn encode_speaker_pcm_into(
+    controller: u16,
+    sequence: u32,
+    samples: &[u8],
+    out: &mut Vec<u8>,
+) -> bool {
+    let frames = samples.len() / haptics::FRAME_BYTES;
+    if controller >= 16
+        || !samples.len().is_multiple_of(haptics::FRAME_BYTES)
+        || !(1..=haptics::MAX_FRAMES).contains(&frames)
+    {
+        return false;
+    }
+    let needed = haptics::HEADER_BYTES + samples.len();
+    out.clear();
+    if out.capacity() < needed {
+        out.reserve(needed);
+    }
+    let ctrl = controller.to_le_bytes();
+    let seq = sequence.to_le_bytes();
+    let frame_count = (frames as u16).to_le_bytes();
+    out.extend_from_slice(&[
+        1,
+        1,
+        ctrl[0],
+        ctrl[1],
+        seq[0],
+        seq[1],
+        seq[2],
+        seq[3],
+        frame_count[0],
+        frame_count[1],
+        0,
+        0,
+    ]);
+    out.extend_from_slice(samples);
+    true
+}
+
+const MAX_SCRATCH_LEAD: usize = 3;
+
+fn call_with_lead(
+    bridge: &Bridge,
+    env: &mut jni::JNIEnv,
+    method: jni::objects::JStaticMethodID,
+    lead: &[jni::sys::jvalue],
+    tail: jni::sys::jvalue,
+) {
+    if lead.len() <= MAX_SCRATCH_LEAD {
+        let mut stack = [jni::sys::jvalue {
+            l: std::ptr::null_mut(),
+        }; MAX_SCRATCH_LEAD + 1];
+        stack[..lead.len()].copy_from_slice(lead);
+        stack[lead.len()] = tail;
+        bridge.void(env, method, &stack[..=lead.len()]);
+    } else {
+        let mut args = Vec::with_capacity(lead.len() + 1);
+        args.extend_from_slice(lead);
+        args.push(tail);
+        bridge.void(env, method, &args);
+    }
+}
+
 pub struct Events {
     bridge: Arc<Bridge>,
     session_id: u64,
@@ -110,8 +191,9 @@ pub struct Events {
     /// Reusable `byte[]` buffers for high-rate (200-250 Hz / per-frame) control callbacks whose
     /// Java receivers copy or parse synchronously before returning.
     haptics_scratch: Mutex<ScratchByteArray>,
-    speaker_scratch: Mutex<ScratchByteArray>,
-    host_timing_scratch: Mutex<ScratchByteArray>,
+    speaker_scratch: Mutex<SpeakerScratch>,
+    steam_haptic_scratch: Mutex<ScratchByteArray>,
+    host_timing_scratch: Mutex<HostTimingScratch>,
 }
 
 impl Events {
@@ -122,8 +204,9 @@ impl Events {
             started: AtomicBool::new(false),
             termination: Mutex::new(TerminationGate::new()),
             haptics_scratch: Mutex::new(ScratchByteArray::default()),
-            speaker_scratch: Mutex::new(ScratchByteArray::default()),
-            host_timing_scratch: Mutex::new(ScratchByteArray::default()),
+            speaker_scratch: Mutex::new(SpeakerScratch::default()),
+            steam_haptic_scratch: Mutex::new(ScratchByteArray::default()),
+            host_timing_scratch: Mutex::new(HostTimingScratch::default()),
         }
     }
 
@@ -152,10 +235,11 @@ impl Events {
         let b = &self.bridge;
         b.with_env(|env| {
             let array = env.byte_array_from_slice(bytes)?;
-            let mut args = Vec::with_capacity(2);
-            args.extend(lead);
-            args.push(bridge::object(&array));
-            b.void(env, method, &args);
+            let tail = bridge::object(&array);
+            match lead {
+                Some(first) => b.void(env, method, &[first, tail]),
+                None => b.void(env, method, &[tail]),
+            }
             Ok(())
         });
     }
@@ -172,10 +256,43 @@ impl Events {
         let mut guard = scratch.lock().unwrap_or_else(|e| e.into_inner());
         b.with_env(|env| {
             let array = guard.fill(env, bytes, exact)?;
-            let mut args = Vec::with_capacity(lead.len() + 1);
-            args.extend_from_slice(lead);
-            args.push(bridge::object(array.as_obj()));
-            b.void(env, method, &args);
+            call_with_lead(b, env, method, lead, bridge::object(array.as_obj()));
+            Ok(())
+        });
+    }
+
+    fn host_timing_callback(&self, records: &[(HostTiming, Option<HostTimingExtra>)]) {
+        let b = &self.bridge;
+        let mut guard = self
+            .host_timing_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let HostTimingScratch { payload, array } = &mut *guard;
+        encode_host_timing_payload_into(records, payload);
+        b.with_env(|env| {
+            let arr = array.fill(env, payload, false)?;
+            b.void(env, b.m.host_timing, &[bridge::object(arr.as_obj())]);
+            Ok(())
+        });
+    }
+
+    fn speaker_callback(&self, controller: u16, sequence: u32, samples: &[u8]) {
+        let b = &self.bridge;
+        let mut guard = self
+            .speaker_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let SpeakerScratch { payload, array } = &mut *guard;
+        if !encode_speaker_pcm_into(controller, sequence, samples, payload) {
+            return;
+        }
+        b.with_env(|env| {
+            let arr = array.fill(env, payload, true)?;
+            b.void(
+                env,
+                b.m.controller_audio,
+                &[bridge::int(0x5533), bridge::object(arr.as_obj())],
+            );
             Ok(())
         });
     }
@@ -224,11 +341,11 @@ fn clipboard_refused_code(refused: &Refused) -> i32 {
     }
 }
 
-/// The arguments of `bridgeClTextInput(kind, inputType, flags, element)`, as the wire has them:
-/// kind 0 lower, 1 raise, 2 update; the input type in `InputType` order (0 text to 8
-/// multiline); flags 1 sensitive, 2 no autocorrect, 4 no autocapitalize, 8 enter submits; the
-/// element id's bits, 0 when the host sent none.
-fn text_input_args(notice: &TextInputNotice) -> (i32, i32, i32, i32) {
+/// The arguments of `bridgeClTextInput(kind, inputType, flags, element, left, top, right, bottom)`:
+/// kind 0 lower, 1 raise, 2 update; the input type in `InputType` order (0 text to 8 multiline);
+/// flags 1 sensitive, 2 no autocorrect, 4 no autocapitalize, 8 enter submits; element id's bits
+/// (0 when absent); normalized stream rect coordinates in `0..=65535`, or `-1` when absent.
+fn text_input_args(notice: &TextInputNotice) -> [i32; 8] {
     let kind = match notice.kind {
         NoticeKind::Lower => 0,
         NoticeKind::Raise => 1,
@@ -255,7 +372,25 @@ fn text_input_args(notice: &TextInputNotice) -> (i32, i32, i32, i32) {
     .enumerate()
     .filter(|(_, set)| **set)
     .fold(0, |flags, (bit, _)| flags | 1 << bit);
-    (kind, input_type, flags, notice.element as i32)
+    let (left, top, right, bottom) = match notice.rect {
+        Some(r) => (
+            i32::from(r.left),
+            i32::from(r.top),
+            i32::from(r.right),
+            i32::from(r.bottom),
+        ),
+        None => (-1, -1, -1, -1),
+    };
+    [
+        kind,
+        input_type,
+        flags,
+        notice.element as i32,
+        left,
+        top,
+        right,
+        bottom,
+    ]
 }
 
 /// An extension no record can fit (`capture_us + convert_us` above any `queue_us`), which Java
@@ -266,20 +401,59 @@ const UNUSABLE_EXTRA: HostTimingExtra = HostTimingExtra {
     convert_us: u32::MAX,
 };
 
-/// The 0x5536 payload `bridgeClHostTiming` hands to Java, which reads it per record exactly as
-/// `decode_report_with` does. Records keep their own extension; one without sends an unusable
-/// one in its place. Without any extension the base records go out alone, as a v1 report.
-fn host_timing_payload(records: &[(HostTiming, Option<HostTimingExtra>)]) -> Vec<u8> {
+const HOST_TIMING_WIRE_VERSION: u8 = 1;
+
+/// The 0x5536 payload `bridgeClHostTiming` hands to Java, encoded in place into `out` without
+/// intermediate heap allocations in steady state.
+fn encode_host_timing_payload_into(
+    records: &[(HostTiming, Option<HostTimingExtra>)],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
     if records.iter().any(|(_, extra)| extra.is_some()) {
-        let extended: Vec<(HostTiming, HostTimingExtra)> = records
-            .iter()
-            .map(|(timing, extra)| (*timing, extra.unwrap_or(UNUSABLE_EXTRA)))
-            .collect();
-        HostTiming::encode_report_with(&extended)
+        let slice = &records[..records.len().min(HOST_TIMING_EXTENDED_MAX_RECORDS)];
+        let needed = HOST_TIMING_HEADER_BYTES
+            + slice.len() * (HOST_TIMING_RECORD_BYTES + HOST_TIMING_EXTRA_BYTES);
+        if out.capacity() < needed {
+            out.reserve(needed - out.len());
+        }
+        out.extend_from_slice(&[
+            HOST_TIMING_WIRE_VERSION,
+            slice.len() as u8,
+            HOST_TIMING_EXTRA_BYTES as u8,
+            0,
+        ]);
+        for (r, _) in slice {
+            for word in [r.frame, r.host_us, r.queue_us, r.encode_us, r.send_us] {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
+        for (_, extra) in slice {
+            let x = extra.unwrap_or(UNUSABLE_EXTRA);
+            out.extend_from_slice(&x.presented_at_us.to_le_bytes());
+            out.extend_from_slice(&x.capture_us.to_le_bytes());
+            out.extend_from_slice(&x.convert_us.to_le_bytes());
+        }
     } else {
-        let base: Vec<HostTiming> = records.iter().map(|(timing, _)| *timing).collect();
-        HostTiming::encode_report(&base)
+        let slice = &records[..records.len().min(HOST_TIMING_MAX_RECORDS)];
+        let needed = HOST_TIMING_HEADER_BYTES + slice.len() * HOST_TIMING_RECORD_BYTES;
+        if out.capacity() < needed {
+            out.reserve(needed - out.len());
+        }
+        out.extend_from_slice(&[HOST_TIMING_WIRE_VERSION, slice.len() as u8, 0, 0]);
+        for (r, _) in slice {
+            for word in [r.frame, r.host_us, r.queue_us, r.encode_us, r.send_us] {
+                out.extend_from_slice(&word.to_le_bytes());
+            }
+        }
     }
+}
+
+#[cfg(test)]
+fn host_timing_payload(records: &[(HostTiming, Option<HostTimingExtra>)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    encode_host_timing_payload_into(records, &mut out);
+    out
 }
 
 impl Listener for Events {
@@ -452,28 +626,13 @@ impl Listener for Events {
                 );
             }
             ControlEvent::ControllerSpeaker(pcm) => {
-                if let Some(payload) = haptics::encode(pcm.controller, pcm.sequence, &pcm.samples) {
-                    self.scratch_bytes_callback(
-                        &self.speaker_scratch,
-                        true,
-                        m.controller_audio,
-                        &[bridge::int(0x5533)],
-                        &payload,
-                    );
-                }
+                self.speaker_callback(pcm.controller, pcm.sequence, &pcm.samples);
             }
             ControlEvent::ControllerAudioControl(payload) => {
                 self.bytes_callback(m.controller_audio, Some(bridge::int(0x5535)), &payload);
             }
             ControlEvent::HostTiming(records) => {
-                let payload = host_timing_payload(&records);
-                self.scratch_bytes_callback(
-                    &self.host_timing_scratch,
-                    false,
-                    m.host_timing,
-                    &[],
-                    &payload,
-                );
+                self.host_timing_callback(&records);
             }
             ControlEvent::LinkNotice(notice) => {
                 let (state, ceiling_kbps, current_kbps) = link_notice_args(&notice);
@@ -540,9 +699,11 @@ impl Listener for Events {
                 platform::info(&crate::frame_warp::model_line(&model));
             }
             ControlEvent::SteamHaptic(haptic) => {
-                self.bytes_callback(
+                self.scratch_bytes_callback(
+                    &self.steam_haptic_scratch,
+                    true,
                     m.steam_haptic,
-                    Some(bridge::short(haptic.controller)),
+                    &[bridge::short(haptic.controller)],
                     haptic.report(),
                 );
             }
@@ -581,14 +742,18 @@ impl Listener for Events {
             }
             ControlEvent::Roam(event) => platform::info(&event.to_string()),
             ControlEvent::TextInput(notice) => {
-                let (kind, input_type, flags, element) = text_input_args(&notice);
+                let args = text_input_args(&notice);
                 b.post(
                     m.text_input,
                     &[
-                        bridge::int(kind),
-                        bridge::int(input_type),
-                        bridge::int(flags),
-                        bridge::int(element),
+                        bridge::int(args[0]),
+                        bridge::int(args[1]),
+                        bridge::int(args[2]),
+                        bridge::int(args[3]),
+                        bridge::int(args[4]),
+                        bridge::int(args[5]),
+                        bridge::int(args[6]),
+                        bridge::int(args[7]),
                     ],
                 );
             }
@@ -688,20 +853,38 @@ impl Listener for Events {
             }
             ControlEvent::QuickSuspend(state) => {
                 let (ints, since_ms) = extras::quick_suspend_args(&state);
-                let mut args: Vec<_> = ints.into_iter().map(bridge::int).collect();
-                args.push(bridge::long(since_ms));
+                let args = [
+                    bridge::int(ints[0]),
+                    bridge::int(ints[1]),
+                    bridge::int(ints[2]),
+                    bridge::int(ints[3]),
+                    bridge::long(since_ms),
+                ];
                 b.post(m.quick_suspend, &args);
             }
             ControlEvent::StreamDvrState(state) => {
                 let (ints, longs) = extras::dvr_state_args(&state);
-                let mut args: Vec<_> = ints.into_iter().map(bridge::int).collect();
-                args.extend(longs.into_iter().map(bridge::long));
+                let args = [
+                    bridge::int(ints[0]),
+                    bridge::int(ints[1]),
+                    bridge::int(ints[2]),
+                    bridge::int(ints[3]),
+                    bridge::int(ints[4]),
+                    bridge::int(ints[5]),
+                    bridge::long(longs[0]),
+                    bridge::long(longs[1]),
+                ];
                 b.post(m.dvr_state, &args);
             }
             ControlEvent::StreamDvrClip(clip) => {
                 let (ints, bytes) = extras::dvr_clip_args(&clip);
-                let mut args: Vec<_> = ints.into_iter().map(bridge::int).collect();
-                args.push(bridge::long(bytes));
+                let args = [
+                    bridge::int(ints[0]),
+                    bridge::int(ints[1]),
+                    bridge::int(ints[2]),
+                    bridge::int(ints[3]),
+                    bridge::long(bytes),
+                ];
                 b.post(m.dvr_clip, &args);
             }
             // The curtain's rules run here (launch_curtain.rs); Java reads the result.
@@ -830,14 +1013,36 @@ mod tests {
             selection_end: 0,
             text: String::new(),
             element: 0,
+            rect: None,
         };
-        assert_eq!(text_input_args(&raise), (1, 6, 1 | 4 | 8, 0));
-        // The element id's bits, the top one too.
+        assert_eq!(
+            text_input_args(&raise),
+            [1, 6, 1 | 4 | 8, 0, -1, -1, -1, -1]
+        );
+        // The element id's bits, the top one too, plus normalized field rect when present.
         let high = TextInputNotice {
             element: 0x8000_0001,
+            rect: Some(rubylight_protocol::text_input::FieldRect {
+                left: 1000,
+                top: 2000,
+                right: 30000,
+                bottom: 50000,
+            }),
             ..raise.clone()
         };
-        assert_eq!(text_input_args(&high).3, 0x8000_0001_u32 as i32);
+        assert_eq!(
+            text_input_args(&high),
+            [
+                1,
+                6,
+                1 | 4 | 8,
+                0x8000_0001_u32 as i32,
+                1000,
+                2000,
+                30000,
+                50000
+            ]
+        );
         let kinds = [NoticeKind::Lower, NoticeKind::Raise, NoticeKind::Update];
         let types = [
             InputType::Text,
@@ -864,12 +1069,16 @@ mod tests {
                     };
                     // Java reads what the host wrote: kind, type and flags bytes.
                     let wire = notice.encode().unwrap();
-                    let expected = (
+                    let expected = [
                         i32::from(wire[1]),
                         i32::from(wire[2]),
                         i32::from(wire[3]),
                         0,
-                    );
+                        -1,
+                        -1,
+                        -1,
+                        -1,
+                    ];
                     assert_eq!(text_input_args(&notice), expected, "{notice:?}");
                 }
             }
@@ -939,5 +1148,56 @@ mod tests {
         assert_eq!(scratch_alloc_size(40, 40, true, false), None);
         assert_eq!(scratch_alloc_size(44, 40, true, false), Some(60));
         assert_eq!(scratch_alloc_size(200, 60, true, false), Some(200));
+    }
+
+    #[test]
+    fn host_timing_payload_into_reuses_capacity_and_matches_protocol_encoders() {
+        let base_only = vec![(timing(1), None), (timing(2), None)];
+        let extended = vec![(timing(1), Some(EXTRA)), (timing(2), Some(EXTRA))];
+        let mut buf = Vec::with_capacity(1024);
+        let ptr_before = buf.as_ptr();
+        let cap_before = buf.capacity();
+
+        encode_host_timing_payload_into(&base_only, &mut buf);
+        assert_eq!(buf, HostTiming::encode_report(&[timing(1), timing(2)]));
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.capacity(), cap_before);
+
+        encode_host_timing_payload_into(&extended, &mut buf);
+        assert_eq!(
+            buf,
+            HostTiming::encode_report_with(&[(timing(1), EXTRA), (timing(2), EXTRA)])
+        );
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.capacity(), cap_before);
+    }
+
+    #[test]
+    fn encode_speaker_pcm_into_matches_haptics_encode_and_reuses_capacity() {
+        let samples = vec![0x3Au8; haptics::MAX_FRAMES * haptics::FRAME_BYTES];
+        let mut buf = Vec::with_capacity(haptics::MAX_PAYLOAD);
+        let ptr_before = buf.as_ptr();
+        let cap_before = buf.capacity();
+
+        assert!(encode_speaker_pcm_into(3, 98_765, &samples, &mut buf));
+        assert_eq!(buf, haptics::encode(3, 98_765, &samples).unwrap());
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.capacity(), cap_before);
+
+        assert!(encode_speaker_pcm_into(0, 1, &[1, 2, 3, 4], &mut buf));
+        assert_eq!(buf, haptics::encode(0, 1, &[1, 2, 3, 4]).unwrap());
+        assert_eq!(buf.as_ptr(), ptr_before);
+        assert_eq!(buf.capacity(), cap_before);
+
+        // Invalid inputs match haptics::encode rejection.
+        assert!(!encode_speaker_pcm_into(16, 0, &[0; 4], &mut buf));
+        assert!(!encode_speaker_pcm_into(0, 0, &[], &mut buf));
+        assert!(!encode_speaker_pcm_into(0, 0, &[0; 5], &mut buf));
+        assert!(!encode_speaker_pcm_into(
+            0,
+            0,
+            &vec![0u8; (haptics::MAX_FRAMES + 1) * haptics::FRAME_BYTES],
+            &mut buf
+        ));
     }
 }

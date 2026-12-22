@@ -431,7 +431,7 @@ fn subnormal_input_leaves_no_subnormal_output() {
 
 /// `cargo test --release ... audio_dsp -- --ignored --nocapture bench`
 #[test]
-#[ignore]
+#[ignore = "benchmark; run in release with --ignored --nocapture"]
 fn bench() {
     let packets = 4000;
     let mut report = Vec::new();

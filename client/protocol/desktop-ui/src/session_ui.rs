@@ -8,10 +8,10 @@ use egui::RichText;
 use rubylight_native_api::radeon::{Kind, Value};
 use rubylight_native_api::session::State as SessionState;
 
-use crate::radeon::{Mode, Row};
-use crate::session_page::{exit_failure_text, ExitState, HostExit, Hints, Page, State};
 use crate::glyphs::Icon;
 use crate::menu_style;
+use crate::radeon::{Mode, Row};
+use crate::session_page::{ExitState, Hints, HostExit, Page, State, exit_failure_text};
 use crate::theme;
 
 /// What the page asks the stream to do.
@@ -45,7 +45,11 @@ pub fn session_text(state: &State) -> String {
         SessionState::Suspended => tr("Suspended"),
         SessionState::Stopping => tr("Ending"),
     };
-    if session.game_running { trf("{}. The game is running.", &[&phase]) } else { format!("{phase}.") }
+    if session.game_running {
+        trf("{}. The game is running.", &[&phase])
+    } else {
+        format!("{phase}.")
+    }
 }
 
 fn describe(exit: HostExit) -> &'static str {
@@ -57,7 +61,12 @@ fn describe(exit: HostExit) -> &'static str {
 }
 
 /// The page under its header (the caller's, with the game's line).
-pub fn show(ui: &mut egui::Ui, page: &mut Page, lines: &[(&'static str, String)], hints: Hints) -> Outcome {
+pub fn show(
+    ui: &mut egui::Ui,
+    page: &mut Page,
+    lines: &[(&'static str, String)],
+    hints: Hints,
+) -> Outcome {
     let ctx = ui.ctx().clone();
     let state = page.state_shared();
     let mut outcome = Outcome::Stay;
@@ -66,9 +75,17 @@ pub fn show(ui: &mut egui::Ui, page: &mut Page, lines: &[(&'static str, String)]
         return Outcome::Leave;
     }
 
-    ui.label(RichText::new(session_text(&state)).font(theme::regular(theme::text::LABEL)).color(theme::ON_SURFACE_VARIANT));
+    ui.label(
+        RichText::new(session_text(&state))
+            .font(theme::regular(theme::text::LABEL))
+            .color(theme::ON_SURFACE_VARIANT),
+    );
     if let Some(error) = &state.setup_error {
-        ui.label(RichText::new(error).font(theme::regular(theme::text::LABEL)).color(theme::ERROR));
+        ui.label(
+            RichText::new(error)
+                .font(theme::regular(theme::text::LABEL))
+                .color(theme::ERROR),
+        );
     }
     ui.add_space(theme::space::L);
 
@@ -76,20 +93,28 @@ pub fn show(ui: &mut egui::Ui, page: &mut Page, lines: &[(&'static str, String)]
         menu_style::text_block(ui, tr(exit.confirm()));
         ui.add_space(theme::space::S);
         ui.horizontal(|ui| {
-            let cancel = ui.add_enabled_ui(!working, |ui| menu_style::button(ui, tr("Cancel"))).inner;
+            let cancel = ui
+                .add_enabled_ui(!working, |ui| menu_style::button(ui, tr("Cancel")))
+                .inner;
             if ctx.memory(|m| m.focused().is_none()) {
                 cancel.request_focus();
             }
             if cancel.clicked() {
                 page.confirming = None;
             }
-            if ui.add_enabled_ui(!working, |ui| menu_style::button(ui, tr(exit.label()))).inner.clicked() {
+            if ui
+                .add_enabled_ui(!working, |ui| menu_style::button(ui, tr(exit.label())))
+                .inner
+                .clicked()
+            {
                 page.confirming = None;
                 page.exit(exit);
             }
         });
     } else {
-        let resume = ui.add_enabled_ui(!working, |ui| menu_style::primary(ui, tr("Resume"), None)).inner;
+        let resume = ui
+            .add_enabled_ui(!working, |ui| menu_style::primary(ui, tr("Resume"), None))
+            .inner;
         if ctx.memory(|m| m.focused().is_none()) {
             resume.request_focus();
         }
@@ -115,7 +140,13 @@ pub fn show(ui: &mut egui::Ui, page: &mut Page, lines: &[(&'static str, String)]
         }
         for entry in actions {
             let enabled = !working && entry.blocked.is_none();
-            if ui.add_enabled_ui(enabled, |ui| menu_style::danger(ui, Icon::Power, tr(entry.exit.label()), None)).inner.clicked() {
+            if ui
+                .add_enabled_ui(enabled, |ui| {
+                    menu_style::danger(ui, Icon::Power, tr(entry.exit.label()), None)
+                })
+                .inner
+                .clicked()
+            {
                 page.confirming = Some(entry.exit);
             }
             let note = entry.blocked.unwrap_or_else(|| describe(entry.exit));
@@ -127,21 +158,38 @@ pub fn show(ui: &mut egui::Ui, page: &mut Page, lines: &[(&'static str, String)]
             menu_style::note(ui, &format!("{}…", tr(exit.label())));
         }
         ExitState::Failed(_, failure) => {
-            ui.label(RichText::new(exit_failure_text(failure)).font(theme::regular(theme::text::LABEL)).color(theme::ERROR));
+            ui.label(
+                RichText::new(exit_failure_text(failure))
+                    .font(theme::regular(theme::text::LABEL))
+                    .color(theme::ERROR),
+            );
         }
         ExitState::Idle | ExitState::Done(_) => {}
     }
 
     menu_style::caption(ui, tr("Connection"));
-    egui::Frame::new().inner_margin(egui::Margin::symmetric(menu_style::PAD as i8, 0)).show(ui, |ui| {
-        egui::Grid::new("session-facts").num_columns(2).spacing([14.0, 4.0]).show(ui, |ui| {
-            for (key, value) in lines {
-                ui.label(RichText::new(tr(key)).font(theme::regular(theme::text::LABEL)).color(theme::ON_SURFACE_VARIANT));
-                ui.label(RichText::new(value).font(theme::regular(theme::text::LABEL)).color(theme::ON_SURFACE));
-                ui.end_row();
-            }
+    egui::Frame::new()
+        .inner_margin(egui::Margin::symmetric(menu_style::PAD as i8, 0))
+        .show(ui, |ui| {
+            egui::Grid::new("session-facts")
+                .num_columns(2)
+                .spacing([14.0, 4.0])
+                .show(ui, |ui| {
+                    for (key, value) in lines {
+                        ui.label(
+                            RichText::new(tr(key))
+                                .font(theme::regular(theme::text::LABEL))
+                                .color(theme::ON_SURFACE_VARIANT),
+                        );
+                        ui.label(
+                            RichText::new(value)
+                                .font(theme::regular(theme::text::LABEL))
+                                .color(theme::ON_SURFACE),
+                        );
+                        ui.end_row();
+                    }
+                });
         });
-    });
 
     if !state.radeon.hidden {
         radeon_panel(ui, page, &state);
@@ -149,7 +197,14 @@ pub fn show(ui: &mut egui::Ui, page: &mut Page, lines: &[(&'static str, String)]
 
     menu_style::divider(ui);
     // Escape or B on this page goes back to the controls (`menu_step` in app/session.rs), so the key sits here.
-    let back = ui.add_enabled_ui(!working, |ui| menu_style::action_keys(ui, Icon::Sliders, tr("Back to Control Center"), Some(crate::shortcuts::Key::Escape.cap().as_ref())));
+    let back = ui.add_enabled_ui(!working, |ui| {
+        menu_style::action_keys(
+            ui,
+            Icon::Sliders,
+            tr("Back to Control Center"),
+            Some(crate::shortcuts::Key::Escape.cap().as_ref()),
+        )
+    });
     if back.inner.clicked() && outcome == Outcome::Stay {
         outcome = Outcome::Back;
     }
@@ -181,41 +236,59 @@ fn radeon_panel(ui: &mut egui::Ui, page: &Page, state: &State) {
             continue;
         }
         if panel.gpus.len() > 1 || !gpu.name.is_empty() {
-            let name = if gpu.driver.is_empty() { gpu.name.clone() } else { trf("{} (driver {})", &[&gpu.name, &gpu.driver]) };
+            let name = if gpu.driver.is_empty() {
+                gpu.name.clone()
+            } else {
+                trf("{} (driver {})", &[&gpu.name, &gpu.driver])
+            };
             ui.label(RichText::new(name).color(theme::OUTLINE));
         }
         for row in &gpu.rows {
             draw_row(ui, page, state, row);
-            if let Some(failure) = failure
-                .filter(|f| f.setting.as_deref() == Some(row.id.as_str()) && f.gpu.is_none_or(|g| g == row.gpu))
-            {
+            if let Some(failure) = failure.filter(|f| {
+                f.setting.as_deref() == Some(row.id.as_str()) && f.gpu.is_none_or(|g| g == row.gpu)
+            }) {
                 ui.colored_label(theme::ERROR, failure.text());
             }
         }
     }
     // A failure for a setting this panel does not list still has to be seen.
-    if let Some(failure) = failure.filter(|f| f.setting.as_deref().is_none_or(|id| panel.find_on(f.gpu, id).is_none())) {
+    if let Some(failure) = failure.filter(|f| {
+        f.setting
+            .as_deref()
+            .is_none_or(|id| panel.find_on(f.gpu, id).is_none())
+    }) {
         ui.colored_label(theme::ERROR, failure.text());
     }
 }
 
 fn draw_row(ui: &mut egui::Ui, page: &Page, state: &State, row: &Row) {
-    let pending = state.radeon.pending.as_ref().is_some_and(|(gpu, id)| *gpu == row.gpu && id == row.id.as_str());
+    let pending = state
+        .radeon
+        .pending
+        .as_ref()
+        .is_some_and(|(gpu, id)| *gpu == row.gpu && id == row.id.as_str());
     ui.horizontal(|ui| {
         ui.label(row.title());
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match row.mode {
-            Mode::Edit => edit(ui, page, state, row, pending),
-            Mode::Value => {
-                ui.label(RichText::new(row.value_text()).color(theme::ON_SURFACE_VARIANT));
-            }
-            Mode::ExternalSetup | Mode::Unsupported | Mode::Unavailable => {
-                ui.label(RichText::new(match row.mode {
-                    Mode::ExternalSetup => tr("Needs setup"),
-                    Mode::Unsupported => tr("Not supported"),
-                    _ => tr("Unavailable"),
-                }).color(theme::OUTLINE));
-            }
-        });
+        ui.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| match row.mode {
+                Mode::Edit => edit(ui, page, state, row, pending),
+                Mode::Value => {
+                    ui.label(RichText::new(row.value_text()).color(theme::ON_SURFACE_VARIANT));
+                }
+                Mode::ExternalSetup | Mode::Unsupported | Mode::Unavailable => {
+                    ui.label(
+                        RichText::new(match row.mode {
+                            Mode::ExternalSetup => tr("Needs setup"),
+                            Mode::Unsupported => tr("Not supported"),
+                            _ => tr("Unavailable"),
+                        })
+                        .color(theme::OUTLINE),
+                    );
+                }
+            },
+        );
     });
     if let Some(note) = row.state_note() {
         ui.label(RichText::new(note).color(theme::OUTLINE));
@@ -240,20 +313,35 @@ fn edit(ui: &mut egui::Ui, page: &Page, state: &State, row: &Row, pending: bool)
         Kind::Integer => {
             // Screen readers would say only "plus" and "minus": these name the setting.
             let raise = ui.add_enabled(enabled, egui::Button::new("+"));
-            raise.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, trf("Raise {}", &[&row.title()])));
+            raise.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    enabled,
+                    trf("Raise {}", &[&row.title()]),
+                )
+            });
             if raise.clicked() {
                 send(row.step(1));
             }
             ui.label(row.value_text());
             let lower = ui.add_enabled(enabled, egui::Button::new("−"));
-            lower.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, trf("Lower {}", &[&row.title()])));
+            lower.widget_info(|| {
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    enabled,
+                    trf("Lower {}", &[&row.title()]),
+                )
+            });
             if lower.clicked() {
                 send(row.step(-1));
             }
         }
         // A toggle flips and a choice cycles to the next option, as on Android.
         _ => {
-            if ui.add_enabled(enabled, egui::Button::new(row.value_text())).clicked() {
+            if ui
+                .add_enabled(enabled, egui::Button::new(row.value_text()))
+                .clicked()
+            {
                 send(row.step(1));
             }
         }

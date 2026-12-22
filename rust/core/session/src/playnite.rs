@@ -6,7 +6,7 @@
 //! Playnite's games and adds the recently played, chosen category, chosen
 //! plugin or all installed games as apps marked `playnite-managed: "auto"`
 //! and stamped `synced-by: playnite`; only those are the sync's to change.
-use crate::library;
+use crate::library::{self, AppEdit};
 use butterpollo_config::config::Config;
 use serde_json::{Value, json};
 use std::{
@@ -247,51 +247,59 @@ pub fn app_uuid(id: &str) -> String {
 }
 /// Converted cover and icon files for a game, by lower-case id.
 pub type Artwork = HashMap<String, (Option<PathBuf>, Option<PathBuf>)>;
-fn apply_game(app: &mut Value, game: &Game, artwork: &Artwork) {
-    if !app.is_object() {
-        *app = json!({});
+/// The app field holding the name the sync gave the game when its app was made: the
+/// baseline the sync renames from only while the app still carries it, as the launcher
+/// sync's `launcher-name` does. An owned app whose name no longer matches it was edited
+/// outside the console and is handed over, never renamed back.
+pub const PLAYNITE_NAME: &str = "playnite-name";
+
+fn apply_game(
+    app: &mut Value,
+    game: &Game,
+    artwork: &Artwork,
+    source: Option<u8>,
+    new: bool,
+) -> bool {
+    // An app without a name baseline may have been renamed by the user.
+    // Keep its name and leave the baseline absent on every refresh.
+    let track_name = new || !field(app, PLAYNITE_NAME).is_empty();
+    let fill_name = track_name || field(app, "name").is_empty();
+    let dropped_timeout = app.as_object_mut().is_some_and(drop_written_exit_timeout);
+    let mut edit = AppEdit::new(app);
+    if !game.name.is_empty() && fill_name {
+        edit.set("name", game.name.as_str());
     }
-    let fields = app.as_object_mut().unwrap();
-    if !game.name.is_empty() {
-        fields.insert("name".into(), json!(game.name));
+    if !track_name {
+        edit.remove(PLAYNITE_NAME);
+    } else if !game.name.is_empty() {
+        edit.set(PLAYNITE_NAME, game.name.as_str());
     }
-    fields.insert("playnite-id".into(), json!(game.id));
+    edit.set("playnite-id", game.id.as_str());
     // Playnite starts the game; the app has no command of its own.
-    fields.remove("cmd");
-    fields.remove("working-dir");
-    for (name, value) in [
-        ("playnite-plugin-id", &game.plugin_id),
-        ("playnite-plugin-name", &game.plugin_name),
-    ] {
-        if value.is_empty() {
-            fields.remove(name);
-        } else {
-            fields.insert(name.into(), json!(value));
-        }
+    edit.remove("cmd");
+    edit.remove("working-dir");
+    edit.optional_text("playnite-plugin-id", Some(&game.plugin_id));
+    edit.optional_text("playnite-plugin-name", Some(&game.plugin_name));
+    let art = artwork.get(&key(&game.id));
+    if let Some((Some(cover), _)) = art {
+        edit.set("image-path", cover.to_string_lossy().replace('\\', "/"));
     }
-    let (cover, icon) = artwork.get(&key(&game.id)).cloned().unwrap_or_default();
-    if let Some(cover) = cover {
-        fields.insert(
-            "image-path".into(),
-            json!(cover.to_string_lossy().replace('\\', "/")),
+    if let Some((_, Some(icon))) = art {
+        edit.set(
+            "playnite-icon-path",
+            icon.to_string_lossy().replace('\\', "/"),
         );
+    } else {
+        edit.remove("playnite-icon-path");
     }
-    match icon {
-        Some(icon) => {
-            fields.insert(
-                "playnite-icon-path".into(),
-                json!(icon.to_string_lossy().replace('\\', "/")),
-            );
-        }
-        None => {
-            fields.remove("playnite-icon-path");
-        }
+    edit.set("uuid", app_uuid(&game.id));
+    if let Some(source) = source {
+        edit.set("playnite-source", source_label(source));
+        edit.set("playnite-managed", "auto");
     }
-    fields.insert("uuid".into(), json!(app_uuid(&game.id)));
-    // Earlier syncs wrote the 10 s exit timeout into every game; without it the game follows
-    // the host's `exit_timeout`, 10 s unless changed. An app the user saved is not the sync's.
-    drop_written_exit_timeout(fields);
+    dropped_timeout || edit.changed()
 }
+
 /// Remove the `exit-timeout` of 10 that syncs before the host-wide default wrote into the apps
 /// they own, so they follow `exit_timeout`. True when one was removed.
 fn drop_written_exit_timeout(fields: &mut serde_json::Map<String, Value>) -> bool {
@@ -307,12 +315,15 @@ fn excluded(
     categories: &HashSet<String>,
     plugins: &HashSet<String>,
 ) -> bool {
-    ids.contains(&key(&game.id))
-        || game
-            .categories
-            .iter()
-            .any(|c| categories.contains(&c.to_lowercase()))
-        || (!game.plugin_id.is_empty() && plugins.contains(&key(&game.plugin_id)))
+    (!ids.is_empty() && ids.contains(&key(&game.id)))
+        || (!categories.is_empty()
+            && game
+                .categories
+                .iter()
+                .any(|c| categories.contains(&c.to_lowercase())))
+        || (!plugins.is_empty()
+            && !game.plugin_id.is_empty()
+            && plugins.contains(&key(&game.plugin_id)))
 }
 /// Bring the library in line with Playnite's games. With `manage` (auto
 /// sync) the selection adds and removes the apps this sync owns; without it
@@ -329,7 +340,7 @@ pub fn reconcile(
     manage: bool,
     dismissed: &[String],
 ) -> bool {
-    let before = apps.clone();
+    let original_len = apps.len();
     if manage {
         let mut seen = HashSet::new();
         apps.retain(|app| {
@@ -337,6 +348,7 @@ pub fn reconcile(
             !owned(app) || id.is_empty() || seen.insert(key(id))
         });
     }
+    let mut changed = apps.len() != original_len;
     let installed: Vec<&Game> = games.iter().filter(|g| g.installed).collect();
     let uninstalled: HashSet<String> = games
         .iter()
@@ -354,12 +366,12 @@ pub fn reconcile(
         lower(&settings.exclude_categories),
         lower(&settings.exclude_plugins),
     );
-    ids.extend(
-        games
-            .iter()
-            .filter(|game| dismissed.contains(&library::playnite_dismissed_key(&game.id)))
-            .map(|game| key(&game.id)),
-    );
+    // Dismissals already carry the same lower-case ID used by the exclusion set.
+    ids.extend(dismissed.iter().filter_map(|entry| {
+        entry
+            .strip_prefix(library::PLAYNITE_PREFIX)
+            .map(str::to_owned)
+    }));
     let mut flags: HashMap<String, u8> = HashMap::new();
     let mut selected: Vec<&Game> = vec![];
     fn pick<'a>(
@@ -400,14 +412,18 @@ pub fn reconcile(
             if excluded(game, &ids, &categories, &plugins) {
                 continue;
             }
-            if game
-                .categories
-                .iter()
-                .any(|c| wanted.contains(&c.to_lowercase()))
+            if !wanted.is_empty()
+                && game
+                    .categories
+                    .iter()
+                    .any(|c| wanted.contains(&c.to_lowercase()))
             {
                 pick(game, CATEGORY, &mut flags, &mut selected);
             }
-            if !game.plugin_id.is_empty() && wanted_plugins.contains(&key(&game.plugin_id)) {
+            if !wanted_plugins.is_empty()
+                && !game.plugin_id.is_empty()
+                && wanted_plugins.contains(&key(&game.plugin_id))
+            {
                 pick(game, PLUGIN, &mut flags, &mut selected);
             }
             if settings.sync_all_installed {
@@ -436,13 +452,22 @@ pub fn reconcile(
                 .or_insert(Some(*game));
         }
     }
+    // Hand over any owned app renamed outside the console before uninstalled/recent pruning
+    // drops it.
+    for app in apps.iter_mut() {
+        let name_baseline = field(app, PLAYNITE_NAME);
+        if owned(app) && !name_baseline.is_empty() && field(app, "name") != name_baseline {
+            library::hand_over(app, "playnite");
+            changed = true;
+        }
+    }
     let mut matched = HashSet::new();
     for app in apps.iter_mut() {
-        let id = field(app, "playnite-id").to_owned();
-        if owned(app) && !id.is_empty() && uninstalled.contains(&key(&id)) {
+        let id = field(app, "playnite-id");
+        if owned(app) && !id.is_empty() && uninstalled.contains(&key(id)) {
             continue;
         }
-        let game = Some(id.as_str())
+        let game = Some(id)
             .filter(|id| !id.is_empty())
             .and_then(|id| by_id.get(&key(id)).copied())
             .or_else(|| {
@@ -470,21 +495,17 @@ pub fn reconcile(
             if (field(app, "image-path").is_empty() || crate::steamgriddb::fetched_cover(app))
                 && let Some((Some(cover), _)) = artwork.get(&key(&game.id))
             {
-                app["image-path"] = json!(cover.to_string_lossy().replace('\\', "/"));
-                if let Some(fields) = app.as_object_mut() {
-                    fields.remove(crate::steamgriddb::COVER_FIELD);
-                }
+                let mut edit = AppEdit::new(app);
+                edit.set("image-path", cover.to_string_lossy().replace('\\', "/"));
+                edit.remove(crate::steamgriddb::COVER_FIELD);
+                changed |= edit.changed();
             }
             continue;
         }
-        apply_game(app, game, artwork);
-        if let Some(source) = flags.get(&key(&game.id)) {
-            app["playnite-source"] = json!(source_label(*source));
-            app["playnite-managed"] = json!("auto");
-        }
+        let source = flags.get(&key(&game.id)).copied();
+        changed |= apply_game(app, game, artwork, source, false);
     }
     if manage {
-        let selected_ids: HashSet<String> = selected.iter().map(|g| key(&g.id)).collect();
         let current: HashSet<String> = apps
             .iter()
             .filter(|app| owned(app))
@@ -492,7 +513,7 @@ pub fn reconcile(
             .filter(|id| !id.is_empty())
             .chain(matched.iter().cloned())
             .collect();
-        let mut replacements = selected_ids.difference(&current).count();
+        let mut replacements = flags.keys().filter(|id| !current.contains(*id)).count();
         let last_played: HashMap<String, i64> = installed
             .iter()
             .filter_map(|g| g.last_played.map(|at| (key(&g.id), at)))
@@ -504,11 +525,11 @@ pub fn reconcile(
             }
             let added = parse_time(field(app, "playnite-added-at")).unwrap_or(now);
             let expired = settings.delete_after_days > 0
-                && !selected_ids.contains(&id)
+                && !flags.contains_key(&id)
                 && now >= added.saturating_add(settings.delete_after_days.saturating_mul(86400))
                 && last_played.get(&id).is_none_or(|played| *played < added);
             let mut remove = (settings.remove_uninstalled && uninstalled.contains(&id)) || expired;
-            if !remove && !selected_ids.contains(&id) {
+            if !remove && !flags.contains_key(&id) {
                 if !settings.sync_all_installed && field(app, "playnite-source") == "installed" {
                     remove = true;
                 } else if settings.recent_games > 0
@@ -519,6 +540,7 @@ pub fn reconcile(
                     remove = true;
                 }
             }
+            changed |= remove;
             !remove
         });
         for game in &selected {
@@ -526,15 +548,14 @@ pub fn reconcile(
                 continue;
             }
             let mut app = json!({});
-            apply_game(&mut app, game, artwork);
-            app["playnite-source"] = json!(source_label(flags[&key(&game.id)]));
-            app["playnite-managed"] = json!("auto");
+            apply_game(&mut app, game, artwork, Some(flags[&key(&game.id)]), true);
             app[library::SYNCED_BY] = json!("playnite");
             app["playnite-added-at"] = json!(format_time(now));
             apps.push(app);
+            changed = true;
         }
     }
-    *apps != before
+    changed
 }
 /// Whether [`fullscreen_entry`] would change anything, answered without building the JSON
 /// document it works on: the housekeeping tick asks every 30 seconds, and only a `true` is

@@ -5,6 +5,10 @@ import android.content.Context;
 import android.view.PointerIcon;
 import android.view.View;
 
+/**
+ * Pointer capture provider that hides and restores the system cursor over the stream view using
+ * Android {@link PointerIcon}.
+ */
 public class AndroidPointerIconCaptureProvider extends InputCaptureProvider {
     private final View targetView;
     private final Context context;

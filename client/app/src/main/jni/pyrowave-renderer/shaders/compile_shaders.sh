@@ -28,6 +28,10 @@ spv() {
     spv sgsr_frag_spv sgsr.frag
     spv planar_csc_warp_frag_spv -DFRAME_WARP planar_csc.frag
     spv sgsr_warp_frag_spv -DFRAME_WARP sgsr.frag
+    spv planar_csc_lut_frag_spv -DLUT3D planar_csc.frag
+    spv sgsr_lut_frag_spv -DLUT3D sgsr.frag
+    spv planar_csc_warp_lut_frag_spv -DFRAME_WARP -DLUT3D -DLUT3D_SET2 planar_csc.frag
+    spv sgsr_warp_lut_frag_spv -DFRAME_WARP -DLUT3D -DLUT3D_SET2 sgsr.frag
 } | tr -d '\r' > "$TMP"
 
 mv -f "$TMP" "$OUT"

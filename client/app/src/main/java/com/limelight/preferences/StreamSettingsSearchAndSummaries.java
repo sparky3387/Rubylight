@@ -41,9 +41,13 @@ final class StreamSettingsSearchAndSummaries {
         StreamSettings activity = (StreamSettings) fragment.getActivity();
         PreferenceScreen screen = fragment.getPreferenceManager().createPreferenceScreen(activity);
         String query = activity.searchQuery;
+        if (!query.isEmpty()) {
+            fragment.prepareSearchSummaries();
+        }
         String section = StreamSettings.normalizeSection(
                 fragment.getArguments() == null ? null : fragment.getArguments().getString(StreamSettingsFragment.ARG_SECTION));
-        String[] categories = section == null ? null : StreamSettings.SECTIONS.get(section);
+        boolean essentials = SettingsEssentials.showing(activity);
+        String[] categories = essentials ? SettingsEssentials.GROUPS : StreamSettings.SECTIONS.get(section);
         int resultCount = 0;
         if (!query.isEmpty() && SettingsSearch.matches(query, fragment.getString(R.string.stream_presets),
                 fragment.getString(R.string.stream_presets_help),
@@ -59,7 +63,7 @@ final class StreamSettingsSearchAndSummaries {
         }
         // Profiles live on the overview too, outside every section's rows: their result opens them.
         if (!query.isEmpty() && SettingsSearch.matches(query, fragment.getString(R.string.profiles_title),
-                profilesSummary(activity), null)) {
+                profilesSummary(activity), fragment.getString(R.string.settings_overrides))) {
             Preference profiles = new Preference(activity);
             profiles.setKey("search_result_" + StreamSettings.PROFILES_KEY);
             profiles.setTitle(R.string.profiles_title);
@@ -118,6 +122,7 @@ final class StreamSettingsSearchAndSummaries {
             }
             if (results.getPreferenceCount() == 0) screen.removePreference(results);
         }
+        if (essentials) SettingsEssentials.navigation(fragment, screen);
         if (screen.getPreferenceCount() == 0) {
             Preference empty = new Preference(activity);
             empty.setTitle(R.string.settings_search_empty);
@@ -126,7 +131,11 @@ final class StreamSettingsSearchAndSummaries {
             empty.setLayoutResource(R.layout.settings_preference);
             screen.addPreference(empty);
         }
-        StreamSettingsChrome.stylePreferences(screen, activity);
+        if (!query.isEmpty()) {
+            StreamSettingsChrome.stylePreferences(screen, activity);
+        }
+        // Attach/detach header views (Controller Studio card) before binding the new PreferenceScreen adapter.
+        fragment.syncStudioCard();
         fragment.setPreferenceScreen(screen);
         fragment.displayedResultCount = resultCount;
         TextView label = activity.contextLabel;
@@ -139,13 +148,18 @@ final class StreamSettingsSearchAndSummaries {
     /**
      * A row of SettingRules.WHEN_ROWS in the list while it can do nothing (it holds a changed value, or a search result
      * opened it) says why: a switch in its summary, a list or slider after its value, as unusedReason's rows do.
+     * When {@code scope} is non-null, only rows present in {@code scope} are updated so off-screen sections whose
+     * base summaries were not reset do not accumulate duplicate reason suffixes.
      */
-    static void showWhenReasons(StreamSettingsFragment fragment, SharedPreferences prefs) {
+    static void showWhenReasons(StreamSettingsFragment fragment, SharedPreferences prefs, PreferenceGroup scope) {
         StreamSettings activity = (StreamSettings) fragment.getActivity();
         if (activity == null) return;
         List<String> rows = new ArrayList<>(SettingRules.WHEN_ROWS);
         rows.addAll(SettingRules.NOTE_ROWS);
         for (String key : rows) {
+            if (scope != null && scope.findPreference(key) == null) {
+                continue;
+            }
             Preference pref = fragment.allPreferences.get(key);
             if (pref == null || SettingRules.TAGGED_SWITCHES.contains(key) || fragment.hidden.contains(key)
                     || fragment.idle.contains(key) || fragment.folded.contains(key)) {
@@ -248,6 +262,12 @@ final class StreamSettingsSearchAndSummaries {
                 value = calibrated == null
                         ? fragment.getString(R.string.hdr_calibration_not_calibrated)
                         : calibrated.summary();
+            } else if (StreamSettings.COLOR_LUT_KEY.equals(pref.getKey())) {
+                value = com.limelight.utils.ColorLutStore.summaryForCurrentDisplay(activity);
+            } else if (StreamSettings.RESET_VENDOR_KEY_HANGS_KEY.equals(pref.getKey())) {
+                java.util.List<String> decoders = com.limelight.binding.video.VendorKeyHangs.recordedDecoders(activity);
+                if (decoders.isEmpty()) continue;
+                value = fragment.getString(R.string.summary_reset_vendor_key_hangs, String.join(", ", decoders));
             } else {
                 continue;
             }
@@ -275,8 +295,7 @@ final class StreamSettingsSearchAndSummaries {
             if (value != null && PreferenceConfiguration.BITRATE_PREF_STRING.equals(pref.getKey())) {
                 // A chosen bitrate below PyroWave's minimum stays; the value line says what it costs.
                 // Measured at the size the stream gets, also when the resolution follows the screen.
-                PreferenceConfiguration config = PreferenceConfiguration.readPreferences(activity);
-                String warning = PreferenceConfiguration.pyroWaveBelowMinimumWarning(activity, config);
+                String warning = pyroWaveBelowMinimumWarning(activity, prefs);
                 if (warning != null) value = value + "\n" + warning;
             }
             if (value != null && SettingRules.micEffectMissing(pref.getKey(), prefs, fragment.micEffects())) {
@@ -287,6 +306,32 @@ final class StreamSettingsSearchAndSummaries {
                 setSummaryIfChanged(pref, nextSummary);
             }
         }
+    }
+
+    private static String pyroWaveBelowMinimumWarning(Context context, SharedPreferences prefs) {
+        if (!"forcepyrowave".equals(PreferenceResolution.safeString(
+                prefs, PreferenceConfiguration.VIDEO_FORMAT_PREF_STRING, PreferenceConfiguration.DEFAULT_VIDEO_FORMAT))) {
+            return null;
+        }
+        if (!PreferenceResolution.isBitrateUserSet(prefs)) {
+            return null;
+        }
+        String res = PreferenceResolution.streamResolution(context, prefs);
+        int width = PreferenceConfiguration.getWidthFromResolutionString(res);
+        int height = PreferenceConfiguration.getHeightFromResolutionString(res);
+        int fps = PreferenceResolution.parseFps(PreferenceResolution.safeString(
+                prefs, PreferenceConfiguration.FPS_PREF_STRING, PreferenceConfiguration.DEFAULT_FPS));
+        int bitrate = prefs.getInt(PreferenceConfiguration.BITRATE_PREF_STRING,
+                prefs.getInt(PreferenceConfiguration.BITRATE_PREF_OLD_STRING, 0) * 1000);
+        if (bitrate == 0) {
+            return null;
+        }
+        int minimum = com.limelight.nvstream.PyroWaveBitrateFloor.minimumKbps(width, height, fps);
+        if (bitrate >= minimum) {
+            return null;
+        }
+        return context.getString(R.string.summary_bitrate_pyrowave_below_minimum,
+                (minimum + 999) / 1000, width, height, fps);
     }
 
     private static void setSummaryIfChanged(Preference pref, CharSequence summary) {

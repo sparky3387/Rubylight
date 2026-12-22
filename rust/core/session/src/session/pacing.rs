@@ -117,6 +117,7 @@ impl<P, A> Session<P, A> {
         self.ltr_acks.lock().unwrap().on_loss(Instant::now());
         let mut pending = self.invalidation.lock().unwrap();
         *pending = Some(pending.map_or((first, last), |(a, b)| (a.min(first), b.max(last))));
+        self.invalidation_pending.store(true, Ordering::Release);
         drop(pending);
         self.wake_recovery();
     }
@@ -130,7 +131,10 @@ impl<P, A> Session<P, A> {
             tracing::trace!(bytes = payload.len(), "long-term reference ack ignored");
         }
     }
-    fn wake_recovery(&self) {
+    /// Wakes a video loop parked on a static desktop so pending keyframe, invalidation,
+    /// or client-cursor transitions take effect immediately instead of waiting for the
+    /// next capture or static repeat.
+    pub fn wake_recovery(&self) {
         if let Some(wake) = self.recovery_wake.lock().unwrap().as_ref() {
             wake();
         }
@@ -142,7 +146,7 @@ impl<P, A> Session<P, A> {
         self.remote_unknown_link.load(Ordering::Acquire)
     }
     pub(super) fn wireless_unknown_link(&self) -> bool {
-        (self.config.client_wireless || self.remote_unknown_link.load(Ordering::Acquire))
+        (self.client_wireless() || self.remote_unknown_link.load(Ordering::Acquire))
             && self.client_link_mbps() == 0
     }
 
@@ -160,7 +164,7 @@ impl<P, A> Session<P, A> {
     pub fn configure_adaptive_pacing_on_loss(&self, enabled: bool) {
         let allow = enabled
             && self.config.codec <= 2
-            && !self.config.client_wireless
+            && !self.client_wireless()
             && (self.config.moonlight_features
                 & butterpollo_media_policy::rtsp::FEC_STATUS_FEATURE
                 != 0);
@@ -172,12 +176,11 @@ impl<P, A> Session<P, A> {
     fn activate_adaptive_pacing_locked(
         &self,
         pacing: &mut butterpollo_media_policy::adaptive_pacing::AdaptivePacing,
+        remembered: bool,
     ) -> bool {
+        use butterpollo_media_policy::adaptive_pacing::AdaptivePacing;
         if !self.adaptive_pacing_on_loss.load(Ordering::Acquire) {
             return false;
-        }
-        if pacing.enabled() {
-            return true;
         }
         let last_sent = self
             .stats
@@ -185,16 +188,21 @@ impl<P, A> Session<P, A> {
             .load(Ordering::Acquire)
             .checked_sub(1)
             .map(|v| v as u32);
-        let mut next = butterpollo_media_policy::adaptive_pacing::AdaptivePacing::new_after_loss(
-            last_sent,
-            match self.last_fast_bps.load(Ordering::Acquire) {
-                0 => None,
-                bps => Some(bps),
-            },
-        );
-        next.set_fec_percent(self.fec_percent());
-        next.set_wireless_unknown_link(self.wireless_unknown_link());
-        *pacing = next;
+        let sent_bps = match self.last_pace_bps.load(Ordering::Acquire) {
+            0 => None,
+            bps => Some(bps),
+        };
+        if pacing.enabled() {
+            if remembered || !pacing.confirm_remembered_loss(last_sent, sent_bps) {
+                return false;
+            }
+        } else if remembered {
+            *pacing = AdaptivePacing::remembered(last_sent);
+        } else {
+            *pacing = AdaptivePacing::new_after_loss(last_sent, sent_bps);
+        }
+        pacing.set_fec_percent(self.fec_percent());
+        pacing.set_wireless_unknown_link(self.wireless_unknown_link());
         self.automatic_pacing_seeded.store(false, Ordering::Release);
         self.automatic_pacing_on.store(true, Ordering::Release);
         true
@@ -205,7 +213,7 @@ impl<P, A> Session<P, A> {
     /// the base stays the host route's, so the controller starts conservatively
     /// at its own seed and can probe up toward the real ceiling.
     pub fn client_wireless_sets_route_pacing(&self) -> bool {
-        self.config.client_wireless && !self.automatic_pacing_enabled()
+        self.client_wireless() && !self.automatic_pacing_enabled()
     }
     /// Read per frame, so it is the flag set at stream start or on loss handoff, not the mutex.
     pub fn automatic_pacing_enabled(&self) -> bool {
@@ -266,12 +274,15 @@ impl<P, A> Session<P, A> {
             *guard = loss;
             path_epoch
         };
-        let mut pacing = self.automatic_pacing.lock().unwrap();
-        if self.path_epoch.load(Ordering::Acquire) != path_epoch {
-            return;
-        }
-        if remembered {
-            if self.activate_adaptive_pacing_locked(&mut pacing) {
+        let adaptive_started = {
+            let mut pacing = self.automatic_pacing.lock().unwrap();
+            if self.path_epoch.load(Ordering::Acquire) != path_epoch {
+                return;
+            }
+            remembered.then(|| self.activate_adaptive_pacing_locked(&mut pacing, true))
+        };
+        if let Some(started) = adaptive_started {
+            if started {
                 tracing::info!(stream_id = %self.launch.id, "starting adaptive packet pacing from the first frame: remembered from the previous session");
                 self.launch.warnings.set("network_keyframe_loss", "This device lost video frames in a previous stream at this address. Video starts at the Wi-Fi pacing rate and probes up as the link stays clean to limit packet bursts without reducing the encoder bitrate. This memory expires after 24 hours and the host periodically tests the fast rate. Reset it in Devices after changing the network.");
             } else {
@@ -347,15 +358,24 @@ impl<P, A> Session<P, A> {
                     !confirmed,
                 );
             }
-            let mut pacing = self.automatic_pacing.lock().unwrap();
+            let (adaptive, adaptive_active, was_active) = {
+                let mut pacing = self.automatic_pacing.lock().unwrap();
+                if self.path_epoch.load(Ordering::Acquire) != path_epoch {
+                    return;
+                }
+                let was_active = pacing.enabled();
+                let adaptive = kind == LatchKind::Sustained
+                    && !host_only
+                    && self.activate_adaptive_pacing_locked(&mut pacing, false);
+                (adaptive, pacing.enabled(), was_active)
+            };
             if self.path_epoch.load(Ordering::Acquire) != path_epoch {
                 return;
             }
-            let adaptive = kind == LatchKind::Sustained
-                && !host_only
-                && self.activate_adaptive_pacing_locked(&mut pacing);
-            let adaptive_active = pacing.enabled();
-            if adaptive {
+            if adaptive && was_active {
+                tracing::warn!(stream_id = %self.launch.id, reason, detail, "live loss confirmed on a remembered route; restarting adaptive packet pacing with a failed-rate ceiling");
+                self.launch.warnings.set("network_keyframe_loss", format!("This device lost video frames again ({reason}). Adaptive packet pacing has restarted with a lower limit on packet bursts."));
+            } else if adaptive {
                 if confirmed && matches!(from, Some(LatchKind::Send | LatchKind::Sustained)) {
                     tracing::warn!(stream_id = %self.launch.id, reason, detail, "the client reported video loss after the host's send loss; handing packet pacing over to adaptive pacing");
                 } else if confirmed {
@@ -364,6 +384,9 @@ impl<P, A> Session<P, A> {
                     tracing::warn!(stream_id = %self.launch.id, reason, detail, "video frames are not arriving; handing packet pacing over to adaptive pacing");
                 }
                 self.launch.warnings.set("network_keyframe_loss", format!("Video frames were lost on the way to this device ({reason}), so adaptive packet pacing is now active starting from twice the bitrate and probing up as the link stays clean without reducing the encoder bitrate. Check the network path if loss continues."));
+            } else if adaptive_active && !host_only {
+                tracing::warn!(stream_id = %self.launch.id, reason, detail, "video loss while adaptive packet pacing is already active");
+                self.launch.warnings.set("network_keyframe_loss", format!("Video frames were lost on the way to this device ({reason}). Adaptive packet pacing remains active."));
             } else if host_only && adaptive_active {
                 tracing::warn!(stream_id = %self.launch.id, reason, detail, "the host's socket refused video packets while adaptive packet pacing is active; keeping adaptive packet pacing");
                 self.launch.warnings.set("network_keyframe_loss", format!("The PC could not send video packets fast enough ({reason}; its CPU or network adapter fell behind). Adaptive packet pacing remains active without reducing the encoder bitrate. The device reported no loss; close other work on the PC, or check the network adapter and its driver, if this continues."));
@@ -486,8 +509,10 @@ impl<P, A> Session<P, A> {
             } else {
                 loss.bps(base, safe)
             };
-            if !loss.latched() && !automatic {
-                self.last_fast_bps
+            if automatic && self.adaptive_pacing_on_loss.load(Ordering::Acquire) {
+                self.last_pace_bps.store(bps, Ordering::Release);
+            } else if !loss.latched() && !automatic {
+                self.last_pace_bps
                     .store(if bps > safe { bps } else { 0 }, Ordering::Release);
             }
             (bps, loss.take_lifted())
@@ -547,5 +572,59 @@ impl<P, A> Session<P, A> {
             self.bitrate.load(Ordering::Acquire),
             rtt,
         )
+    }
+}
+
+#[cfg(test)]
+mod invalidation_pending_tests {
+    use super::*;
+
+    fn test_launch() -> Launch {
+        Launch {
+            id: "inv-flag".into(),
+            client: crate::state::Client {
+                name: "fixture".into(),
+                cert: String::new(),
+                uuid: "client".into(),
+                perm: u32::MAX,
+                enabled: true,
+                extra: Default::default(),
+            },
+            peer: "127.0.0.1".parse().unwrap(),
+            app_id: 1,
+            background: None,
+            key: [0; 16],
+            key_id: 1,
+            ping: "ping".into(),
+            connect_data: 1,
+            role: Role::Stream,
+            created: Instant::now(),
+            rtsp_encrypted: true,
+            rtsp_counter: Arc::new(AtomicU32::new(1)),
+            rtsp_received: Default::default(),
+            preparation: Default::default(),
+            limiter_policy: Default::default(),
+            vrr_requested: false,
+            host_audio: false,
+            requested_rate: 0,
+            options: Default::default(),
+            audio_preparation: Default::default(),
+            preparing: Default::default(),
+            transport: Default::default(),
+            roaming_offered: Default::default(),
+            claimed_until: None,
+            nucleus: None,
+            held: None,
+            warnings: Default::default(),
+        }
+    }
+
+    #[test]
+    fn request_invalidation_sets_atomic_pending_flag() {
+        let s = Session::new(test_launch(), Negotiated::default());
+        assert!(!s.invalidation_pending.load(Ordering::Acquire));
+        s.request_invalidation(2, 5);
+        assert!(s.invalidation_pending.load(Ordering::Acquire));
+        assert_eq!(*s.invalidation.lock().unwrap(), Some((2, 5)));
     }
 }

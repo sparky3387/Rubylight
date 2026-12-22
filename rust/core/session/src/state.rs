@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     path::Path,
+    sync::{Arc, RwLock},
 };
 
 mod client;
@@ -144,14 +145,31 @@ fn empty_containers(root: &mut Value) {
         }
     }
 }
-#[derive(Clone)]
+type CertCache = RwLock<Vec<(String, Option<Vec<u8>>)>>;
+
 pub struct PairedState {
     pub document: Value,
     pub clients: Vec<Client>,
     pub unique_id: String,
     skipped_clients: Vec<Value>,
     /// Orders the writes of this state and its clones (`snapshot`).
-    saves: std::sync::Arc<SaveOrder>,
+    saves: Arc<SaveOrder>,
+    /// Cached decoded DER certificates matching `clients` to avoid per-request PEM parsing.
+    certs: CertCache,
+}
+
+impl Clone for PairedState {
+    fn clone(&self) -> Self {
+        let cached = self.certs.read().unwrap().clone();
+        Self {
+            document: self.document.clone(),
+            clients: self.clients.clone(),
+            unique_id: self.unique_id.clone(),
+            skipped_clients: self.skipped_clients.clone(),
+            saves: Arc::clone(&self.saves),
+            certs: RwLock::new(cached),
+        }
+    }
 }
 /// The revisions of a paired state handed out for saving, and the newest one written.
 #[derive(Default)]
@@ -172,12 +190,111 @@ impl PairedSnapshot {
         self.state.write_in_order(path, self.revision)
     }
 }
+fn quarantine_corrupt_file(
+    path: &Path,
+    backup: &Path,
+    default: &Value,
+    mut move_file: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Result<()> {
+    if move_file(path, backup).is_err() {
+        std::fs::copy(path, backup).with_context(|| {
+            format!(
+                "paired state {} is corrupt and could not be kept as {}",
+                path.display(),
+                backup.display()
+            )
+        })?;
+        // Overwrite `path` so future PairedState::write calls never read back corrupt JSON.
+        let bytes = serde_json::to_vec_pretty(default)?;
+        if write_json(path, default).is_err() {
+            std::fs::write(path, &bytes).with_context(|| {
+                format!(
+                    "paired state {} is corrupt and could not be replaced after backing up to {}",
+                    path.display(),
+                    backup.display()
+                )
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn cache_entry(client: &Client) -> (String, Option<Vec<u8>>) {
+    let der = if client.cert.trim().is_empty() {
+        None
+    } else {
+        client.der().ok()
+    };
+    (client.cert.clone(), der)
+}
+
+fn build_cert_cache(clients: &[Client]) -> CertCache {
+    RwLock::new(clients.iter().map(cache_entry).collect())
+}
+/// The paired-state document at `path`, recovering from a corrupt one the
+/// way the desktop store recovers (`config/store.rs`): a file that is not
+/// JSON at all (a hand edit or a truncation; atomic writes cannot tear one)
+/// is renamed to `<path>.bad.<unix-seconds>`, a loud startup error names the
+/// file and its backup, and the host starts with no paired devices instead
+/// of not starting. The backup keeps every pairing for manual recovery.
+/// Unreadable files and parseable-but-wrong documents stay errors, as do
+/// credentials (`Credentials::load` keeps `load_json` strict: silently
+/// resetting the console sign-in would lock its owner out).
+fn load_paired_document(path: &Path, default: Value) -> Result<Value> {
+    match load_json(path, default.clone()) {
+        Ok(document) => Ok(document),
+        Err(error) => {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("reading paired state {}", path.display()))?;
+            let Some(json) = json_bytes(&bytes) else {
+                return Ok(default);
+            };
+            if serde_json::from_slice::<Value>(json).is_ok() {
+                return Err(error);
+            }
+            let millis = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            // Millisecond stamp plus a counter suffix: two corruptions inside one second
+            // must never overwrite the earlier backup.
+            let mut backup = path.with_file_name(format!("{name}.bad.{millis}"));
+            let mut suffix = 0;
+            while backup.exists() {
+                suffix += 1;
+                backup = path.with_file_name(format!("{name}.bad.{millis}.{suffix}"));
+            }
+            quarantine_corrupt_file(path, &backup, &default, |from, to| {
+                std::fs::rename(from, to)
+            })?;
+            tracing::error!(
+                path = %path.display(),
+                backup = %backup.display(),
+                error = %format!("{error:#}"),
+                "paired state is corrupt: moved aside, starting with no paired devices; restore the backup file or re-pair devices"
+            );
+            Ok(default)
+        }
+    }
+}
+
 impl PairedState {
+    fn default_document() -> Value {
+        json!({"root":{"uniqueid":uuid::Uuid::new_v4().to_string(),"named_devices":[]}})
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
-        let mut document = load_json(
-            path,
-            json!({"root":{"uniqueid":uuid::Uuid::new_v4().to_string(),"named_devices":[]}}),
-        )?;
+        Self::from_document(load_paired_document(path, Self::default_document())?)
+    }
+
+    /// Read-only load that never renames or modifies a corrupt file in place.
+    /// Used when inspecting another host's profile during migration.
+    pub fn load_strict(path: &Path) -> Result<Self> {
+        Self::from_document(load_json(path, Self::default_document())?)
+    }
+
+    fn from_document(mut document: Value) -> Result<Self> {
         if !document.is_object() {
             bail!("paired state must be an object");
         }
@@ -351,22 +468,44 @@ impl PairedState {
         if version < STATE_VERSION {
             root["rubylight_state_version"] = json!(STATE_VERSION);
         }
+        let certs = build_cert_cache(&clients);
         Ok(Self {
             document,
             clients,
             unique_id,
             skipped_clients: skipped,
             saves: Default::default(),
+            certs,
         })
     }
     pub fn client_by_certificate(&self, der: &[u8]) -> Option<&Client> {
-        let mut found = None;
-        for c in &self.clients {
-            // An empty certificate (a WebRTC device) never matches a peer.
-            if c.cert.trim().is_empty() {
-                continue;
+        let mut cache = self.certs.read().unwrap();
+        let valid = cache.len() == self.clients.len()
+            && cache
+                .iter()
+                .zip(&self.clients)
+                .all(|((pem, _), c)| pem == &c.cert);
+        if !valid {
+            drop(cache);
+            let mut write = self.certs.write().unwrap();
+            let still_invalid = write.len() != self.clients.len()
+                || write
+                    .iter()
+                    .zip(&self.clients)
+                    .any(|((pem, _), c)| pem != &c.cert);
+            if still_invalid {
+                *write = self.clients.iter().map(cache_entry).collect();
             }
-            if c.enabled && c.perm != 0 && c.der().is_ok_and(|b| crypto::equal(&b, der)) {
+            drop(write);
+            cache = self.certs.read().unwrap();
+        }
+        let mut found = None;
+        for (c, (_, cached_der)) in self.clients.iter().zip(cache.iter()) {
+            // An empty certificate (a WebRTC device) never matches a peer.
+            if c.enabled
+                && c.perm != 0
+                && cached_der.as_deref().is_some_and(|b| crypto::equal(b, der))
+            {
                 if found.is_some() {
                     return None;
                 }
@@ -451,6 +590,7 @@ impl PairedState {
             }
             next.clients.push(client);
         }
+        next.certs = build_cert_cache(&next.clients);
         next.save(path)?;
         *self = next;
         Ok(())
@@ -543,6 +683,7 @@ impl PairedState {
         if next.clients.len() > 256 {
             bail!("paired client limit reached");
         }
+        next.certs = build_cert_cache(&next.clients);
         next.save(path)?;
         *self = next;
         Ok(surplus)
@@ -552,6 +693,7 @@ impl PairedState {
         next.clients.retain(|c| c.uuid != id);
         next.skipped_clients
             .retain(|record| record["uuid"].as_str() != Some(id));
+        next.certs = build_cert_cache(&next.clients);
         next.save(path)?;
         *self = next;
         Ok(())
@@ -559,6 +701,7 @@ impl PairedState {
     pub fn clear(&mut self) {
         self.clients.clear();
         self.skipped_clients.clear();
+        self.certs = RwLock::default();
     }
 }
 

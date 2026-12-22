@@ -213,6 +213,7 @@ impl Encoder {
         self.session.startup_only()?;
         let stream = self.session.stream.clone();
         let metadata = std::mem::take(&mut self.session.metadata);
+        let hdr_metadata = self.session.hdr_metadata;
         let last_submitted = self.last_submitted.take();
         self.close_session();
         let probed = self.probe_session(&stream, &tuning);
@@ -221,10 +222,19 @@ impl Encoder {
         self.session = self
             .open_session(&stream, &tuning)
             .context("NVENC could not open the stream session again after the focus probe")?;
-        self.session.metadata = metadata;
-        if self.dynamic.is_some() {
-            self.session.dynamic_headroom = DYNAMIC_HEADROOM;
+        if let Err(error) = self.session.start_output_thread() {
+            tracing::warn!(
+                %error,
+                "NVENC output thread unavailable after focus probe; collecting async bitstreams on the stream thread"
+            );
         }
+        self.session.metadata = metadata;
+        self.session.hdr_metadata = hdr_metadata;
+        self.session.dynamic_headroom = if self.dynamic.is_some() {
+            DYNAMIC_HEADROOM
+        } else {
+            super::encoder::static_hdr_headroom(&stream)
+        };
         // The new session's first picture is a keyframe the stream asks for.
         self.session.force_idr = true;
         self.last_submitted = last_submitted;

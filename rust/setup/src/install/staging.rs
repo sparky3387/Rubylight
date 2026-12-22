@@ -13,11 +13,26 @@ use std::{
 };
 use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
-/// Create `install` if needed and give it the service folder's permissions,
-/// before setup stages anything in it. Returns whether it was created.
+/// Create `install` (and any missing intermediate directories) with the
+/// service folder's restricted permissions from the start, before setup stages
+/// anything in it. Returns whether `install` itself was created.
 pub(super) fn create_install(install: &Path) -> Result<bool> {
     let created = std::fs::symlink_metadata(install).is_err();
-    std::fs::create_dir_all(install)?;
+    let mut missing = Vec::new();
+    let mut cur = install;
+    while std::fs::symlink_metadata(cur)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        missing.push(cur.to_path_buf());
+        match cur.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+            _ => break,
+        }
+    }
+    for dir in missing.into_iter().rev() {
+        system::create_restricted(&dir, true)
+            .with_context(|| format!("creating {}", dir.display()))?;
+    }
     secure_install(install)?;
     Ok(created)
 }
@@ -121,7 +136,17 @@ pub(super) fn unpack(
 /// never followed.
 pub(crate) fn remove_legacy_staging(program_data: &Path) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
-    let folder = program_data.join("Butterpollo").join("setup");
+    let root = program_data.join("Butterpollo");
+    match std::fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(error)
+                .with_context(|| format!("inspecting legacy staging parent {}", root.display()));
+        }
+        Ok(meta) if meta.file_attributes() & 0x400 != 0 || !meta.is_dir() => return Ok(()),
+        Ok(_) => {}
+    }
+    let folder = root.join("setup");
     let removed = match std::fs::symlink_metadata(&folder) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => Err(error),
@@ -222,11 +247,31 @@ pub(super) fn copy_tree(source: &Path, target: &Path) -> Result<()> {
 }
 
 pub(super) fn remove_legacy(product: &crate::detect::Product) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
     if product.root == windows::Win32::System::Registry::HKEY_CURRENT_USER {
         bail!("per-user uninstall commands cannot run while elevated");
     }
     let (command, in_place) = legacy_uninstall(product, is_nsis).context("no uninstall command")?;
-    let (code, _) = system::run_cmd(&command, Duration::from_secs(300))?;
+    let (program, raw_args) =
+        system::split_command_line(&command).context("invalid uninstall command")?;
+    let program_path = Path::new(&program);
+    let local_disk = matches!(
+        program_path.components().next(),
+        Some(std::path::Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)
+            )
+    );
+    if !program_path.is_absolute() || !local_disk {
+        bail!("refusing non-local uninstall executable {program}");
+    }
+    let meta = std::fs::symlink_metadata(program_path)
+        .with_context(|| format!("inspecting uninstaller {program}"))?;
+    if meta.file_attributes() & 0x400 != 0 || !meta.is_file() {
+        bail!("refusing untrusted uninstaller path {program}");
+    }
+    let (code, _) = system::run_raw(&program, raw_args, Duration::from_secs(300))?;
     if code != 0 {
         bail!("its uninstaller exited with {code}");
     }

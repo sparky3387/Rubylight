@@ -73,9 +73,11 @@ public class PyroWaveRealVrrTest {
         int setup = decoder.indexOf("pyroWaveRenderer.setup(renderTarget, candidate, width, height, fps, displayRefreshRate,\n"
                 + "                    topRefreshRate, pyroWavePacing, prefs.fullRange, prefs.stretchVideo,");
         assertTrue(adaptive > 0 && mode > adaptive && top > mode && setup > top);
-        // MediaCodec's clock still reads the same two where it did.
-        assertTrue(decoder.contains("hostFrameTimes = prefs.vrr;"));
-        assertTrue(decoder.contains("hostAnnouncesClockSync(), trackContentRate || hostFrameTimes, hostFrameTimes && adaptive);"));
+        // MediaCodec's clock still reads VRR and adaptive refresh via DisplayFrameRatePolicy (plus
+        // unlocked FPS streams exceeding Android's reported display refresh, nightjar#379).
+        assertTrue(decoder.contains("hostFrameTimes = DisplayFrameRatePolicy.usesHostFrameTimes("));
+        assertTrue(decoder.contains("boolean hostClockAdaptive = DisplayFrameRatePolicy.hostClockAdaptive("));
+        assertTrue(decoder.contains("clockSync, trackContentRate || hostFrameTimes, hostFrameTimes && hostClockAdaptive);"));
 
         String java = read(JAVA);
         assertTrue(java.contains("nativeCreate(surface, width, height, fps, displayRefreshRate, topRefreshRate, pacingMode,"));

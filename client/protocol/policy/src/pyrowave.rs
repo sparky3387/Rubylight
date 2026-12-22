@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-use crate::stats::{known, Stats};
+use crate::stats::{Stats, known};
 use crate::trace::{Args, Subject};
 
 /// The highest bitrate a runtime request may ask for for PyroWave (8 Gbps).
@@ -102,11 +102,13 @@ impl BitrateController {
             }
         } else {
             self.congested_samples = 0;
-            // Unknown measurements are not healthy.
+            // Desktop omits the network queue estimate. Android supplies a
+            // value even when invalid, which must break the healthy streak.
             let healthy = s.thermal_level == 0
                 && s.loss_percent.is_some_and(|loss| loss < 0.1)
-                && s.queue_ms
-                    .is_some_and(|queue| queue < 4f32.max(frame_ms / 2.0))
+                && (stats.queue_ms.is_none()
+                    || s.queue_ms
+                        .is_some_and(|queue| queue < 4f32.max(frame_ms / 2.0)))
                 && s.decode_ms.is_some_and(|decode| decode < frame_ms * 0.75)
                 && s.jitter_ms
                     .is_some_and(|jitter| jitter < 5f32.max(frame_ms * 0.25));
@@ -116,7 +118,9 @@ impl BitrateController {
                 Some(since) => {
                     if now_ms.saturating_sub(since) >= 20_000 && since_change >= 20_000 {
                         let step = 250.max(self.current_kbps / 50);
-                        let target = self.ceiling_kbps.min(self.current_kbps.saturating_add(step));
+                        let target = self
+                            .ceiling_kbps
+                            .min(self.current_kbps.saturating_add(step));
                         return (target > self.current_kbps).then_some(target);
                     }
                 }
@@ -374,7 +378,10 @@ mod tests {
         assert!(minimum_kbps(3840, 2160, 1_000_000) > MAX_RUNTIME_KBPS);
         assert_eq!(default_kbps(3840, 2160, u32::MAX, 0), MAX_RUNTIME_KBPS);
         assert_eq!(default_kbps(3840, 2160, 360, u32::MAX), MAX_RUNTIME_KBPS);
-        assert_eq!(start_kbps(20_000, true, 3840, 2160, u32::MAX, 0), MAX_RUNTIME_KBPS);
+        assert_eq!(
+            start_kbps(20_000, true, 3840, 2160, u32::MAX, 0),
+            MAX_RUNTIME_KBPS
+        );
     }
 
     // The host's own figures (rust/core/src/pyrowave.rs, quality_bitrates_scale_with_pixels_and_frame_rate),
@@ -389,8 +396,16 @@ mod tests {
         assert_eq!(default_kbps(1280, 720, 60, 0), 276_480);
         assert_eq!(default_kbps(1920, 1080, 60, 0), 398_132);
         assert_eq!(default_kbps(1920, 1080, 120, 0), 796_263);
-        for (w, h, fps) in [(1280, 720, 60), (1920, 1080, 60), (2560, 1440, 120), (3840, 2160, 60)] {
-            assert!(default_kbps(w, h, fps, 0) > minimum_kbps(w, h, fps), "{w}x{h}@{fps}");
+        for (w, h, fps) in [
+            (1280, 720, 60),
+            (1920, 1080, 60),
+            (2560, 1440, 120),
+            (3840, 2160, 60),
+        ] {
+            assert!(
+                default_kbps(w, h, fps, 0) > minimum_kbps(w, h, fps),
+                "{w}x{h}@{fps}"
+            );
         }
     }
 
@@ -430,8 +445,14 @@ mod tests {
         assert_eq!(start_kbps(20_000, false, 3840, 2160, 240, 0), 20_000);
         assert_eq!(start_kbps(200_000, false, 1920, 1080, 60, 0), 200_000);
         assert_eq!(start_kbps(900_000, false, 1920, 1080, 60, 0), 900_000);
-        assert_eq!(start_kbps(1_500_000, false, 3840, 2160, 60, 1000), 1_500_000);
-        assert_eq!(start_kbps(MAX_RUNTIME_KBPS, false, 3840, 2160, 60, 0), MAX_RUNTIME_KBPS);
+        assert_eq!(
+            start_kbps(1_500_000, false, 3840, 2160, 60, 1000),
+            1_500_000
+        );
+        assert_eq!(
+            start_kbps(MAX_RUNTIME_KBPS, false, 3840, 2160, 60, 0),
+            MAX_RUNTIME_KBPS
+        );
     }
 
     #[test]
@@ -439,7 +460,10 @@ mod tests {
         // 4K120's floor alone is above the 900 Mbps an unknown (wireless) route is assumed to
         // carry: the automatic start does not fit, and lowering the bitrate cannot help.
         let notice = link_notice(3840, 2160, 120, 0, 0).expect("4K120 on an unknown link");
-        assert_eq!((notice.asked_kbps, notice.minimum_kbps, notice.cap_kbps), (1_492_992, 1_492_992, 900_000));
+        assert_eq!(
+            (notice.asked_kbps, notice.minimum_kbps, notice.cap_kbps),
+            (1_492_992, 1_492_992, 900_000)
+        );
         // 4K60 and 1440p120 start at the cap and fit; 1080p120 is under it.
         assert_eq!(link_notice(3840, 2160, 60, 0, 0), None);
         assert_eq!(link_notice(2560, 1440, 120, 0, 0), None);
@@ -449,13 +473,22 @@ mod tests {
         let chosen = link_notice(1920, 1080, 60, 0, 1_500_000).expect("a chosen 1.5 Gbps");
         assert_eq!(chosen.asked_kbps, 1_500_000);
         let floor = link_notice(3840, 2160, 120, 0, 800_000).expect("a chosen 800 Mbps");
-        assert_eq!(floor.asked_kbps, 1_492_992, "the floor is what this mode needs");
+        assert_eq!(
+            floor.asked_kbps, 1_492_992,
+            "the floor is what this mode needs"
+        );
         assert_eq!(floor.cap_kbps, 900_000);
         // A known wired link uses 90% of it: 2.5 GbE carries 4K120, gigabit and 100 Mbps do not
         // carry what their modes start at.
         assert_eq!(link_notice(3840, 2160, 120, 2_500, 0), None);
-        assert_eq!(link_notice(3840, 2160, 120, 1_000, 0).map(|n| n.cap_kbps), Some(900_000));
-        assert_eq!(link_notice(1920, 1080, 60, 100, 0).map(|n| n.cap_kbps), Some(90_000));
+        assert_eq!(
+            link_notice(3840, 2160, 120, 1_000, 0).map(|n| n.cap_kbps),
+            Some(900_000)
+        );
+        assert_eq!(
+            link_notice(1920, 1080, 60, 100, 0).map(|n| n.cap_kbps),
+            Some(90_000)
+        );
     }
 
     #[test]
@@ -474,12 +507,55 @@ mod tests {
     }
 
     #[test]
+    fn recovery_after_a_cut_allows_unknown_network_queue_but_honours_a_measured_delay() {
+        let mut controller = BitrateController::new(40_000, 40_000, 60, 0);
+        let loss = |second| Stats {
+            loss_percent: Some(5.0),
+            ..tick(second)
+        };
+        assert_eq!(controller.sample(&loss(2)), None);
+        let cut = controller.sample(&loss(3)).unwrap();
+        assert_eq!(cut, 34_000);
+        controller.applied(cut, cut, 3_000);
+
+        for (queue_ms, expected) in [
+            (None, Some(34_680)),
+            (Some(0.0), Some(34_680)),
+            (Some(12.0), None),
+            (Some(-1.0), None),
+            (Some(f32::NAN), None),
+        ] {
+            let mut recovering = controller.clone();
+            let change = (4..=123).find_map(|second| {
+                recovering.sample(&Stats {
+                    loss_percent: Some(0.0),
+                    queue_ms,
+                    decoder_queue_ms: Some(40.0),
+                    decode_ms: Some(2.0),
+                    jitter_ms: Some(1.0),
+                    ..tick(second)
+                })
+            });
+            assert_eq!(change, expected, "network queue {queue_ms:?}");
+        }
+    }
+
+    #[test]
     fn high_bitrate_controller_operates_at_5_to_8_gbps_without_overflow() {
         let mut controller = BitrateController::new(8_000_000, 8_000_000, 240, 0);
         // Two congested samples past 3 s cooldown cut by 15% without u32 multiplication overflow.
-        assert_eq!(controller.sample(&Stats { loss_percent: Some(5.0), ..tick(2) }), None);
+        assert_eq!(
+            controller.sample(&Stats {
+                loss_percent: Some(5.0),
+                ..tick(2)
+            }),
+            None
+        );
         let cut = controller
-            .sample(&Stats { loss_percent: Some(5.0), ..tick(3) })
+            .sample(&Stats {
+                loss_percent: Some(5.0),
+                ..tick(3)
+            })
             .expect("8 Gbps cut");
         assert_eq!(cut, 6_800_000);
         controller.applied(cut, cut, 3_000);

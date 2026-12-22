@@ -205,8 +205,8 @@
     flex: none;
     display: grid;
     place-items: center;
-    width: 30px;
-    height: 30px;
+    width: var(--control-height);
+    height: var(--control-height);
     border: 1px solid transparent;
     border-radius: var(--radius);
     background: none;

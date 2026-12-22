@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- PCs on a handheld and a TV: fixed-size cards (pc_grid_card, dimen tile_cell), no stretching and no gap, since each card pads
-     itself with its glow. Each card draws its own ring, so the grid's selector is empty. The row starts at the page's margin, under the title. -->
+<!-- Handheld cards have a fixed width. On TV, AdaptiveGridView shares the row among the available PCs.
+     Each card reserves space for its glow and draws its own ring, so the grid's selector is empty. -->
 <com.limelight.ui.AdaptiveGridView xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/fragmentView" android:layout_width="match_parent" android:layout_height="match_parent"
     android:accessibilityTraversalAfter="@id/manuallyAddPc"

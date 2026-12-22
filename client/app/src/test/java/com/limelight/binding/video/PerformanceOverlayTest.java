@@ -555,10 +555,42 @@ public class PerformanceOverlayTest {
                 "{\"id\":11520,\"name\":\"AMD Radeon\",\"metrics\":{\"gpu_usage_percent\":50,\"gpu_temperature_c\":47,\"gpu_power_w\":28}}," +
                 "{\"id\":7,\"name\":\"\",\"metrics\":{\"gpu_usage_percent\":0}}]}");
         String text = PerformanceOverlay.withHardwareMetrics(context(Locale.US), "Stream stats", metrics, false).toString();
-        assertEquals("Stream stats\nPC CPU: 41.6%\nPC GPU 11520: 50.0% · 47.0 °C · 28.0 W\n" +
-                "PC GPU 7: 0.0% · — °C · — W", text);
+        assertEquals("Stream stats\nPC CPU: 41.6%\nAMD Radeon: 50.0% · 47.0 °C · 28.0 W\n" +
+                "PC GPU 2: 0.0% · — °C · — W", text);
+        assertFalse(text.contains("11520"));
+        assertFalse(text.contains("PC GPU 7"));
         assertFalse(text.contains("Encoder GPU"));
     }
+
+    @Test
+    public void hardwareStatisticsUseShortGpuNamesAndNeverShowRawHostIds() throws Exception {
+        HardwareMetrics metrics = HardwareMetrics.parse("{\"version\":1,\"sampled_at_unix_ms\":1000,\"interval_ms\":1000," +
+                "\"cpu\":{\"cpu_usage_percent\":24.5},\"gpus\":[" +
+                "{\"id\":25856,\"name\":\"AMD Radeon(TM) 780M Graphics\",\"metrics\":{\"gpu_usage_percent\":0,\"gpu_temperature_c\":73,\"gpu_power_w\":35,\"gpu_encoder_percent\":0}}," +
+                "{\"id\":-2147388038,\"name\":\"NVIDIA GeForce RTX 4070 Laptop GPU\",\"metrics\":{\"gpu_usage_percent\":74.9,\"gpu_encoder_percent\":16.1}}]}");
+        String text = PerformanceOverlay.withHardwareMetrics(context(Locale.US), "Stream stats", metrics, false).toString();
+        assertEquals("Stream stats\nPC CPU: 24.5%\n" +
+                "Radeon 780M: 0.0% · 73.0 °C · 35.0 W · Encoder 0.0%\n" +
+                "RTX 4070 Laptop GPU: 74.9% · — °C · — W · Encoder 16.1%", text);
+        assertFalse(text.contains("25856"));
+        assertFalse(text.contains("-2147388038"));
+
+        // Duplicate GPU names get 1-based suffixes so identical dual cards stay distinguishable.
+        HardwareMetrics dual = HardwareMetrics.parse("{\"version\":1,\"sampled_at_unix_ms\":1000,\"interval_ms\":1000," +
+                "\"cpu\":{},\"gpus\":[" +
+                "{\"id\":101,\"name\":\"NVIDIA GeForce RTX 4090\",\"metrics\":{\"gpu_usage_percent\":10}}," +
+                "{\"id\":202,\"name\":\"NVIDIA GeForce RTX 4090\",\"metrics\":{\"gpu_usage_percent\":80}}]}");
+        String dualText = PerformanceOverlay.withHardwareMetrics(context(Locale.US), "S", dual, false).toString();
+        assertTrue(dualText, dualText.contains("RTX 4090 #1: 10.0%"));
+        assertTrue(dualText, dualText.contains("RTX 4090 #2: 80.0%"));
+
+        // Localized named GPU lines keep each locale's punctuation and units.
+        String de = PerformanceOverlay.withHardwareMetrics(context(Locale.GERMANY), "S", metrics, false).toString();
+        assertTrue(de, de.contains("Radeon 780M: 0,0% · 73,0 °C · 35,0 W"));
+        String fr = PerformanceOverlay.withHardwareMetrics(context(Locale.FRANCE), "S", metrics, false).toString();
+        assertTrue(fr, fr.contains("RTX 4070 Laptop GPU : 74,9 % · — °C · — W"));
+    }
+
 
     @Test
     public void hardwareDebugSeparatesGpuAndBoardPowerAndIncludesEveryReading() throws Exception {
@@ -585,7 +617,7 @@ public class PerformanceOverlayTest {
         HardwareMetrics metrics = HardwareMetrics.parse("{\"version\":1,\"sampled_at_unix_ms\":1,\"interval_ms\":1000," +
                 "\"cpu\":{},\"gpus\":[{\"id\":-5,\"name\":\"NVIDIA\",\"metrics\":{\"gpu_usage_percent\":60,\"gpu_encoder_percent\":22.5}}]}");
         String compact = PerformanceOverlay.withHardwareMetrics(context(Locale.US), "S", metrics, false).toString();
-        assertTrue(compact, compact.endsWith("PC GPU -5: 60.0% · — °C · — W · Encoder 22.5%"));
+        assertTrue(compact, compact.endsWith("NVIDIA: 60.0% · — °C · — W · Encoder 22.5%"));
         String debug = PerformanceOverlay.withHardwareMetrics(context(Locale.US), "S", metrics, true).toString();
         assertTrue(debug, debug.contains("Video encoder: 22.5%"));
     }
@@ -673,7 +705,7 @@ public class PerformanceOverlayTest {
     }
 
     @Test
-    public void captureLatencyLineShowsConservativeUncertaintyAndAttachesToOverlay() {
+    public void captureLatencyLineShowsConservativeUncertaintyAndIdentifiesTheEndpoint() {
         Context us = context(Locale.US);
         assertEquals("Latency: 14.2 ms (±1.4 ms) capture to display",
                 PerformanceOverlay.captureLatencyLine(us, true, 14_240L, 18_610L, 1_320L, false));
@@ -684,16 +716,10 @@ public class PerformanceOverlayTest {
                 PerformanceOverlay.captureLatencyLine(us, false, 9_050L, 11_400L, 410L, false));
 
         String de = PerformanceOverlay.captureLatencyLine(context(Locale.GERMANY), true, 14_240L, 18_610L, 1_320L, false);
-        assertTrue("localized German Statistics latency line: " + de,
+        assertTrue("localized German HUD latency line: " + de,
                 de.contains("14,2 ms") && de.contains("±1,4 ms"));
 
         assertNull(PerformanceOverlay.captureLatencyLine(us, true, -1L, 12_000L, 1_000L, false));
         assertNull(PerformanceOverlay.captureLatencyLine(us, true, 10_000L, 12_000L, -1L, false));
-
-        String base = "Rendered: 60.0 FPS";
-        String line = PerformanceOverlay.captureLatencyLine(us, true, 14_240L, 18_610L, 1_320L, false);
-        assertEquals("Rendered: 60.0 FPS\nLatency: 14.2 ms (±1.4 ms) capture to display",
-                PerformanceOverlay.withCaptureLatency(base, line).toString());
-        assertEquals(base, PerformanceOverlay.withCaptureLatency(base, null).toString());
     }
 }

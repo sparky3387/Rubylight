@@ -14,7 +14,9 @@
 // SHOT_CONFIG='{"amd_usage":"auto"}' adds saved settings to the fixture's configuration.
 // SHOT_HOME sets Home's state: fresh (nothing paired), fresh-off (and pairing off), warning (paired, audio and
 // wake need a look), ready, streaming, or paired-now (a device pairs a few seconds in; with SHOT_WAIT=7000).
-// Each gives Portal 2 a last-played time and the home art as its cover. SHOT_WAIT=ms waits before each shot.
+// Each gives Skybound a last-played time and the home art as its cover. SHOT_WAIT=ms waits before each shot.
+// For matched live sessions, SHOT_COVER=/path/to/local.png overrides the fixture's cover.
+// SHOT_GAME, SHOT_DEVICE and SHOT_HOST set the game, streaming device and PC names.
 // SHOT_STREAM shows the play and guest pages (SHOT_PAGES=/play/ or /guest/#<32 hex digits>) against a fake
 // host (scripts/fake-stream.cjs lists the states); SHOT_PAD=xbox, playstation or nintendo holds that pad,
 // and SHOT_HOLD=Escape holds a key for the second that opens the play dock, after the clicks.
@@ -30,6 +32,10 @@ const fakeStream = require('./fake-stream.cjs');
 
 const out = path.resolve(process.argv[2] || 'shots');
 const label = process.argv[3] || 'shot';
+const cover = process.env.SHOT_COVER ? path.resolve(process.env.SHOT_COVER) : path.join(__dirname, '..', 'src', 'assets', 'home-landscape.webp');
+if (process.env.SHOT_COVER && (!/\.(?:jpe?g|png|webp)$/i.test(cover) || !fs.existsSync(cover))) {
+  throw new Error('SHOT_COVER must point to a local JPEG, PNG or WebP file.');
+}
 const auth = process.env.SHOT_AUTH || '';
 if (auth && !['signed-out', 'setup'].includes(auth)) throw new Error(`SHOT_AUTH is signed-out or setup, not ${auth}`);
 const pages = (process.env.SHOT_PAGES || { 'signed-out': '/login', setup: '/setup' }[auth] || '/,/devices,/settings,/help').split(',');
@@ -65,6 +71,23 @@ const replies = {
     { uuid: 'tv', name: 'Living room TV', enabled: true, connected: false, perm: 0x071f1f00, output_name_override: '{d1}',
       config_overrides: { max_bitrate: 40000, dd_hdr_option: 'force_off' } },
   ] },
+  '/api/workstations': {
+    enabled: false,
+    background_mode: 'workstation',
+    checks: [
+      { id: 'os', state: 'pass', title: 'Windows edition', detail: 'Windows 11 Pro detected.' },
+      { id: 'audio', state: 'blocked', title: 'Audio isolation', detail: 'Separate audio for each desktop could not be verified.' },
+      { id: 'input', state: 'pending', title: 'Controller isolation', detail: 'Waiting for an isolated controller.' },
+    ],
+    access: {
+      revision: 1, profile: 'balanced', activity: [],
+      devices: [{ id: 'a'.repeat(64), name: 'Work laptop', enabled: true, grant: {
+        view: false, control: false, wan: false, terminal: false, clipboard_read: false, clipboard_write: false,
+        files_read: false, files_write: false, playback: false, microphone: false, webcam: false, printer: false,
+        usb: false, tablet: false, notifications: false, require_approval: false,
+      } }],
+    },
+  },
   '/api/clients/hdr-profiles': { profiles: [] },
   // Three displays as Windows would arrange them: a portrait monitor left of the primary, a virtual display right of it.
   '/api/display-devices': [
@@ -136,6 +159,7 @@ const replies = {
   '/api/session/console': { status: true, recovery: { session_id: 1, console_session_id: 1, can_reattach: false,
     reason: 'Rubylight already runs on the physical console.' } },
   '/api/display/golden_status': { status: true, exists: true, comparison_available: true, current_mismatch_reason: '' },
+  '/api/privacy-curtain': { status: true, mode: 'off', active: false, emergency_dismissed: false, can_toggle: false, monitors_covered: 0 },
   '/api/frame-limiter/status': { enabled: false, configured_provider: 'none', active_provider: 'none', resolved_path: '' },
   '/api/power': power(),
 };
@@ -155,12 +179,12 @@ function liveStream() {
     host_processing_mean_ms: 3.2 + 0.3 * Math.sin(second / 4) + (second % 17 === 0 ? 0.6 : 0), host_processing_max_ms: 4.4, frame_age_mean_ms: 0.8,
     rtt_ms: 3.4 + 0.45 * Math.sin(second / 5) + (second % 19 === 0 ? 0.9 : 0), jitter_ms: 0.55 + 0.15 * Math.cos(second / 6) }));
   const timed = (mean_ms) => ({ mean_ms, p95_ms: mean_ms * 1.3, p99_ms: mean_ms * 1.6 });
-  const stages = { frames: 1190, window_seconds: 10, capture: timed(0.42), hold: timed(0.08), claim: timed(0.05), convert: timed(0.31),
-    encode: timed(1.84), queue: timed(0.06), packetize: timed(0.12), send_queue: timed(0.09), send: timed(0.23),
+  const stages = { frames: 1190, window_seconds: 10, delivery: timed(0.12), capture: timed(0.30), hold: timed(0.08), claim: timed(0.05), convert: timed(0.31),
+    encode_hw: timed(1.6), collect: timed(0.24), queue: timed(0.06), packetize: timed(0.12), send_queue: timed(0.09), send: timed(0.23),
     present_to_sent: timed(3.2), moonlight_host: timed(2.9) };
   return {
     uuid: 'phone', device_name: 'Pixel 9', role: 'stream', state: 'RUNNING', width: 2400, height: 1080, fps: 120,
-    video_format: 1, hdr: false, vrr: false, encoder: 'amf', capture_backend: 'idd-push', rtt_ms: 3.8, jitter_ms: 0.6,
+    video_format: 1, hdr: false, vrr: false, chroma: '420', bit_depth: 8, encoder: 'amf', capture_backend: 'idd-push', rtt_ms: 3.8, jitter_ms: 0.6,
     encoder_bitrate_kbps: 50_000, pyrowave_minimum_kbps: null,
     pyrowave_recommended_kbps: null, audio_channels: 2, frames_sent: 10_800, bytes_sent: 0, idr_requests: 1,
     uptime_seconds: 754, warnings: [],
@@ -240,6 +264,13 @@ if (home === 'streaming') {
   replies['/api/session/status'] = { activeSessions: 1, appRunning: true, appName: 'Skybound', paused: false, running: true,
     app: { name: 'Skybound', id: 3, uuid: 'steam-620' } };
   replies['/api/rtsp/sessions'] = { status: true, sessions: [liveStream()] };
+  replies['/api/privacy-curtain'] = { status: true, mode: 'blank', active: true, emergency_dismissed: false, can_toggle: true, monitors_covered: 1 };
+}
+if (replies['/api/config'].mcp_computer_use_enabled) {
+  replies['/api/workstations'].agent = {
+    active: false, paused: false, awaiting_approval: false, killed: false,
+    hotkey: 'Ctrl+Alt+Esc', takeover_hotkey_registered: true, cooldown_remaining_ms: 0, recent_actions: [],
+  };
 }
 // SHOT_DOCTOR=late (with SHOT_HOME=streaming): the last 30 seconds had late pictures, as Stream Doctor reports them.
 if (process.env.SHOT_DOCTOR === 'late') {
@@ -266,8 +297,14 @@ if (pair) {
   replies['/api/config'].enable_pairing = true;
 }
 if (pair === 'pin') {
-  replies['/api/clients/pending'] = { requests: [{ uniqueid: 'deck', name: 'Steam Deck', address: '192.168.4.31', age_seconds: 12 }] };
+  replies['/api/clients/pending'] = { requests: [{
+    uniqueid: 'deck', request_id: 'db87018a-e058-444e-b279-dd98dd2eb900',
+    name: stress === 'de' ? 'Wohnzimmer-Fernseher (Bildschirmeinstellungen)' : stress === 'cjk' ? 'リビング有機ELテレビ4K' : 'Steam Deck',
+    address: '192.0.2.31', age_seconds: 12,
+  }] };
 }
+replies['/api/session-guests'] = { guests: [], waiting: [], policy: 'ask', default_permission: 'controller',
+  owner: null, owner_name: null, max_guests: 4, version: 1, keyboard_mouse: null };
 // Home's invites: one link not used yet and one friend's device paired from a link (Unix seconds).
 replies['/api/session-guests/invites'] = {
   links: [{ id: 1, permission: 'controller', created: Math.floor(Date.now() / 1000) - 3600, expires: Math.floor(Date.now() / 1000) + 23 * 3600 }],
@@ -325,8 +362,8 @@ function power(ready = false) {
 if (stress === 'de') {
   metadata.host_name = 'Wohnzimmer-Streamingrechner';
   replies['/api/config'].sunshine_name = metadata.host_name;
-  replies['/api/clients/list'].clients[0].name = 'Tragbares Handheld-Gerät';
-  replies['/api/clients/list'].clients[1].name = 'Wohnzimmer-Fernseher (Bildschirmeinstellungen)';
+  if (replies['/api/clients/list'].clients[0]) replies['/api/clients/list'].clients[0].name = 'Tragbares Handheld-Gerät';
+  if (replies['/api/clients/list'].clients[1]) replies['/api/clients/list'].clients[1].name = 'Wohnzimmer-Fernseher (Bildschirmeinstellungen)';
   replies['/api/apps'].apps[2].name = 'Himmelsstürmer: Überarbeitete Gesamtausgabe';
   replies['/api/apps'].apps[3].name = 'Schattenkrone-Chroniken';
   replies['/api/apps'].apps[7].name = 'Sternenfall-Vorhut';
@@ -343,8 +380,8 @@ if (stress === 'de') {
 } else if (stress === 'cjk') {
   metadata.host_name = 'リビングゲーム配信サーバー';
   replies['/api/config'].sunshine_name = metadata.host_name;
-  replies['/api/clients/list'].clients[0].name = '携帯ゲーム端末・黒';
-  replies['/api/clients/list'].clients[1].name = 'リビング有機ELテレビ4K';
+  if (replies['/api/clients/list'].clients[0]) replies['/api/clients/list'].clients[0].name = '携帯ゲーム端末・黒';
+  if (replies['/api/clients/list'].clients[1]) replies['/api/clients/list'].clients[1].name = 'リビング有機ELテレビ4K';
   replies['/api/apps'].apps[2].name = '蒼穹の境界：完全版エディション';
   replies['/api/apps'].apps[3].name = '灰燼の王冠・特別収録版';
   replies['/api/apps'].apps[7].name = '星降る前衛戦記';
@@ -358,6 +395,22 @@ if (stress === 'de') {
   clipFixture[1].app_title = '翡翠回路リマスター';
   clipFixture[2].app_title = '星降る前衛戦記';
   clipFixture[3].app_title = '灰燼の王冠・特別収録版';
+}
+
+// Match the live session to its local library entry and device after stress strings
+// and diagnostic cases have been applied. Overrides affect fixtures only.
+if (process.env.SHOT_HOST) {
+  metadata.host_name = process.env.SHOT_HOST;
+  replies['/api/config'].sunshine_name = process.env.SHOT_HOST;
+}
+const featured = replies['/api/apps'].apps.find(app => app.uuid === 'steam-620');
+if (process.env.SHOT_GAME) featured.name = process.env.SHOT_GAME;
+const current = replies['/api/session/status'];
+if (current.app?.uuid === featured.uuid) current.appName = current.app.name = featured.name;
+const phone = replies['/api/clients/list'].clients.find(client => client.uuid === 'phone') || pixel;
+if (process.env.SHOT_DEVICE) phone.name = process.env.SHOT_DEVICE;
+for (const stream of replies['/api/rtsp/sessions'].sessions) {
+  if (stream.uuid === phone.uuid) stream.device_name = phone.name;
 }
 
 (async () => {
@@ -384,7 +437,7 @@ if (stress === 'de') {
           }
           if (route.request().method() !== 'GET') return route.fulfill({ json: { status: true } });
           if ((home || sessionsState === 'live') && url.pathname === '/api/apps/steam-620/cover') {
-            return route.fulfill({ path: path.join(__dirname, '..', 'src', 'assets', 'home-landscape.webp'), contentType: 'image/webp' });
+            return route.fulfill({ path: cover });
           }
           return route.fulfill({ json: dynamic(url.pathname) ?? replies[url.pathname] ?? { status: true, available: false, enabled: false } });
         });

@@ -20,7 +20,7 @@
 
 use std::io::Write;
 use std::panic::PanicHookInfo;
-use std::sync::mpsc::{channel, sync_channel, Receiver};
+use std::sync::mpsc::{Receiver, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -56,7 +56,9 @@ fn say(text: &str) {
 pub fn start(continuing: bool) {
     // First: with fd 2 closed (a service, a launcher) the pipe or the file would take its number.
     sys::prepare();
-    let log = match logfile::logs_dir().and_then(|dir| LogFile::open_with(&dir, logfile::CAP, continuing)) {
+    let log = match logfile::logs_dir()
+        .and_then(|dir| LogFile::open_with(&dir, logfile::CAP, continuing))
+    {
         Ok(log) => log,
         Err(e) => return say(&format!("no log file: {e}")),
     };
@@ -78,31 +80,52 @@ pub fn start(continuing: bool) {
         Ok(writer) => writer,
         Err(e) => {
             redirect.restore();
-            return say(&format!("no log file: could not start the file thread: {e}"));
+            return say(&format!(
+                "no log file: could not start the file thread: {e}"
+            ));
         }
     };
-    let reader = std::thread::Builder::new().name(READER.into()).spawn(move || {
-        logfile::pump_reader(|buffer| reader.read(buffer), |bytes| forward.write(bytes), files, &backlog);
-        // Still registered: nobody asked for this, the pipe failed. Give stderr back before this
-        // thread goes, or the next `eprintln!` would fail on a pipe nobody reads and panic.
-        if let Some(active) = take_active() {
-            active.redirect.restore();
-            say("log pipe failed, logging to the file has stopped");
-        }
-    });
+    let reader = std::thread::Builder::new()
+        .name(READER.into())
+        .spawn(move || {
+            logfile::pump_reader(
+                |buffer| reader.read(buffer),
+                |bytes| forward.write(bytes),
+                files,
+                &backlog,
+            );
+            // Still registered: nobody asked for this, the pipe failed. Give stderr back before this
+            // thread goes, or the next `eprintln!` would fail on a pipe nobody reads and panic.
+            if let Some(active) = take_active() {
+                active.redirect.restore();
+                say("log pipe failed, logging to the file has stopped");
+            }
+        });
     let reader = match reader {
         Ok(reader) => reader,
         Err(e) => {
             // The closure, and with it the channel's sender, went with the failed spawn: the
             // writer ends by itself.
             redirect.restore();
-            return say(&format!("no log file: could not start the logger thread: {e}"));
+            return say(&format!(
+                "no log file: could not start the logger thread: {e}"
+            ));
         }
     };
-    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active { redirect, reader, writer, done });
+    *ACTIVE.lock().unwrap_or_else(|e| e.into_inner()) = Some(Active {
+        redirect,
+        reader,
+        writer,
+        done,
+    });
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| panic_hook(&*previous, info)));
-    say(&format!("{} {} log started, pid {}", crate::VERSION, std::env::consts::OS, std::process::id()));
+    say(&format!(
+        "{} {} log started, pid {}",
+        crate::VERSION,
+        std::env::consts::OS,
+        std::process::id()
+    ));
 }
 
 fn panic_hook(previous: &(dyn Fn(&PanicHookInfo<'_>) + Sync + Send), info: &PanicHookInfo<'_>) {
@@ -149,6 +172,7 @@ impl Drop for Guard {
     }
 }
 
+// Linux and macOS (POSIX/unix): stderr pipe and dup2 redirection backend.
 #[cfg(unix)]
 mod sys {
     use std::io;
@@ -215,18 +239,22 @@ mod sys {
         let mut fds = [0 as libc::c_int; 2];
         // SAFETY: plain syscalls on descriptors made here.
         unsafe {
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             {
-                if libc::pipe(fds.as_mut_ptr()) != 0 { return Err(io::Error::last_os_error()); }
+                if libc::pipe(fds.as_mut_ptr()) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
                 for fd in fds {
                     if libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) < 0 {
                         let error = io::Error::last_os_error();
-                        for fd in fds { libc::close(fd); }
+                        for fd in fds {
+                            libc::close(fd);
+                        }
                         return Err(error);
                     }
                 }
             }
-            #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+            #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
             if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -244,7 +272,11 @@ mod sys {
             };
             // Above fd 2 so they can never be the pipe's own.
             let saved = libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 3);
-            let forward = if saved >= 0 { libc::fcntl(saved, libc::F_DUPFD_CLOEXEC, 3) } else { -1 };
+            let forward = if saved >= 0 {
+                libc::fcntl(saved, libc::F_DUPFD_CLOEXEC, 3)
+            } else {
+                -1
+            };
             if saved < 0 || forward < 0 || libc::dup2(write, 2) < 0 {
                 let error = io::Error::last_os_error();
                 for fd in [read, write, saved, forward] {
@@ -354,13 +386,19 @@ mod sys {
                 }
                 let mut status = 0;
                 assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
-                if libc::WIFEXITED(status) { libc::WEXITSTATUS(status) } else { 100 + libc::WTERMSIG(status) }
+                if libc::WIFEXITED(status) {
+                    libc::WEXITSTATUS(status)
+                } else {
+                    100 + libc::WTERMSIG(status)
+                }
             }
         }
 
         /// `install` the way `start` does, then write to stderr and read it back from the pipe.
         fn install_and_loop_back() -> i32 {
-            let Ok((redirect, reader, forward)) = install() else { return 1 };
+            let Ok((redirect, reader, forward)) = install() else {
+                return 1;
+            };
             // Both ends of the pipe and the saved stderr must stay clear of 0, 1 and 2.
             if reader.0 < 3 || forward.0 < 3 {
                 return 2;
@@ -428,9 +466,13 @@ mod sys {
     use std::io;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use windows::Win32::Foundation::{CloseHandle, DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE};
+    use windows::Win32::Foundation::{
+        CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, INVALID_HANDLE_VALUE,
+    };
     use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile};
-    use windows::Win32::System::Console::{GetConsoleMode, GetStdHandle, SetStdHandle, WriteConsoleW, CONSOLE_MODE, STD_ERROR_HANDLE};
+    use windows::Win32::System::Console::{
+        CONSOLE_MODE, GetConsoleMode, GetStdHandle, STD_ERROR_HANDLE, SetStdHandle, WriteConsoleW,
+    };
     use windows::Win32::System::Pipes::{CreatePipe, PeekNamedPipe};
     use windows::Win32::System::Threading::GetCurrentProcess;
 
@@ -488,14 +530,27 @@ mod sys {
     fn duplicate(handle: HANDLE) -> Option<HANDLE> {
         let mut copy = HANDLE::default();
         // SAFETY: duplicating a handle of this process into this process.
-        unsafe { DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(), &mut copy, 0, false, DUPLICATE_SAME_ACCESS) }.ok()?;
+        unsafe {
+            DuplicateHandle(
+                GetCurrentProcess(),
+                handle,
+                GetCurrentProcess(),
+                &mut copy,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
+        }
+        .ok()?;
         Some(copy)
     }
 
     /// Make the C runtime's fd 2 write to `handle` (a copy is used; `handle` stays ours).
     /// Returns false if the runtime refused.
     fn set_crt_stderr(handle: HANDLE) -> bool {
-        let Some(copy) = duplicate(handle) else { return false };
+        let Some(copy) = duplicate(handle) else {
+            return false;
+        };
         // SAFETY: on success the runtime owns `copy` through the descriptor.
         unsafe {
             let fd = _open_osfhandle(copy.0 as isize, O_TEXT | O_NOINHERIT);
@@ -516,7 +571,9 @@ mod sys {
         // SAFETY: handles made and used here.
         unsafe {
             CreatePipe(&mut read, &mut write, None, 64 * 1024).map_err(io::Error::other)?;
-            let original = GetStdHandle(STD_ERROR_HANDLE).ok().filter(|h| !h.is_invalid() && *h != INVALID_HANDLE_VALUE && !h.0.is_null());
+            let original = GetStdHandle(STD_ERROR_HANDLE)
+                .ok()
+                .filter(|h| !h.is_invalid() && *h != INVALID_HANDLE_VALUE && !h.0.is_null());
             // Our own copy: the C runtime closes the handle it had on fd 2 when it is redirected.
             let saved = original.and_then(duplicate).map(Raw);
             if let Err(e) = SetStdHandle(STD_ERROR_HANDLE, write) {
@@ -534,7 +591,18 @@ mod sys {
                 let mut mode = CONSOLE_MODE(0);
                 GetConsoleMode(saved.0, &mut mode).is_ok()
             });
-            Ok((Redirect { saved, pipe: Raw(write) }, Reader(Raw(read)), Forward { handle: saved, console, carry: Utf8Carry::default() }))
+            Ok((
+                Redirect {
+                    saved,
+                    pipe: Raw(write),
+                },
+                Reader(Raw(read)),
+                Forward {
+                    handle: saved,
+                    console,
+                    carry: Utf8Carry::default(),
+                },
+            ))
         }
     }
 
@@ -566,15 +634,19 @@ mod sys {
             // caller: it is written from a thread of its own, which is left behind if it does.
             SENTINEL_SENT.store(true, Ordering::SeqCst);
             let pipe = self.pipe;
-            let _ = std::thread::Builder::new().name("log-wake".into()).spawn(move || {
-                // The whole `Raw`, which is `Send`, not just its handle field.
-                let pipe = pipe;
-                let mut count = 0u32;
-                // SAFETY: the handle is never closed.
-                if unsafe { WriteFile(pipe.0, Some(&[SENTINEL]), Some(&mut count), None) }.is_err() {
-                    SENTINEL_SENT.store(false, Ordering::SeqCst);
-                }
-            });
+            let _ = std::thread::Builder::new()
+                .name("log-wake".into())
+                .spawn(move || {
+                    // The whole `Raw`, which is `Send`, not just its handle field.
+                    let pipe = pipe;
+                    let mut count = 0u32;
+                    // SAFETY: the handle is never closed.
+                    if unsafe { WriteFile(pipe.0, Some(&[SENTINEL]), Some(&mut count), None) }
+                        .is_err()
+                    {
+                        SENTINEL_SENT.store(false, Ordering::SeqCst);
+                    }
+                });
             // `saved` stays open too: the logger thread may still be writing to it. It ends with
             // the process.
         }
@@ -582,7 +654,11 @@ mod sys {
 
     /// `count` bytes were read: leave out the wake-up byte if it is the last of them.
     fn without_sentinel(buffer: &[u8], count: usize) -> usize {
-        if count > 0 && STOP.load(Ordering::SeqCst) && buffer[count - 1] == SENTINEL && SENTINEL_SENT.swap(false, Ordering::SeqCst) {
+        if count > 0
+            && STOP.load(Ordering::SeqCst)
+            && buffer[count - 1] == SENTINEL
+            && SENTINEL_SENT.swap(false, Ordering::SeqCst)
+        {
             count - 1
         } else {
             count
@@ -608,7 +684,7 @@ mod sys {
                 }
                 let mut count = 0u32;
                 // SAFETY: the buffer is valid for its length.
-                let ok = unsafe { ReadFile(self.0 .0, Some(buffer), Some(&mut count), None) };
+                let ok = unsafe { ReadFile(self.0.0, Some(buffer), Some(&mut count), None) };
                 match ok {
                     Ok(()) => {
                         let count = without_sentinel(buffer, count as usize);
@@ -625,13 +701,17 @@ mod sys {
         fn read_available(&self, buffer: &mut [u8]) -> usize {
             let mut available = 0u32;
             // SAFETY: valid out pointer; the pipe handle is ours.
-            if unsafe { PeekNamedPipe(self.0 .0, None, 0, None, Some(&mut available), None) }.is_err() || available == 0 {
+            if unsafe { PeekNamedPipe(self.0.0, None, 0, None, Some(&mut available), None) }
+                .is_err()
+                || available == 0
+            {
                 return 0;
             }
             let want = buffer.len().min(available as usize);
             let mut count = 0u32;
             // SAFETY: the buffer is valid for `want` bytes, and that much is waiting.
-            let ok = unsafe { ReadFile(self.0 .0, Some(&mut buffer[..want]), Some(&mut count), None) };
+            let ok =
+                unsafe { ReadFile(self.0.0, Some(&mut buffer[..want]), Some(&mut count), None) };
             if ok.is_err() { 0 } else { count as usize }
         }
     }
@@ -670,8 +750,8 @@ mod sys {
     #[cfg(test)]
     mod tests {
         use super::*;
-        use std::sync::mpsc::channel;
         use std::sync::Mutex;
+        use std::sync::mpsc::channel;
         use std::time::Duration;
 
         /// The tests share `STOP` and `SENTINEL_SENT`.
@@ -735,7 +815,9 @@ mod sys {
             STOP.store(true, Ordering::SeqCst);
             SENTINEL_SENT.store(true, Ordering::SeqCst);
             put(write, &[SENTINEL]);
-            let got = finished.recv_timeout(Duration::from_secs(5)).expect("the reader did not end");
+            let got = finished
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the reader did not end");
             STOP.store(false, Ordering::SeqCst);
             assert_eq!(got, b"line\n");
         }
@@ -756,7 +838,12 @@ mod sys {
             unsafe { WriteFile(write, Some(&[]), Some(&mut count), None).unwrap() };
             std::thread::sleep(Duration::from_millis(100));
             put(write, b"x");
-            assert_eq!(finished.recv_timeout(Duration::from_secs(5)).expect("the reader ended"), b"x");
+            assert_eq!(
+                finished
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("the reader ended"),
+                b"x"
+            );
         }
     }
 }

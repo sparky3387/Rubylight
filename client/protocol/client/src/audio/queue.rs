@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 
 use super::AudioStats;
-use crate::fec::{ReedSolomon, AUDIO_PARITY_MATRIX};
+use crate::fec::{AUDIO_PARITY_MATRIX, ReedSolomon};
 
 /// How long to wait for out-of-sequence shards after a block should have arrived.
 const RTPQ_OOS_WAIT_TIME_MS: u64 = 10;
@@ -35,8 +35,10 @@ pub(super) enum AddResult {
 
 /// A packet released by the queue.
 pub(super) enum Queued {
-    /// The next packet, with this sequence number.
+    /// The next packet, with this sequence number (unencrypted, CBC, or FEC-recovered AEAD).
     Packet { seq: u16 },
+    /// The next packet's plaintext, already authenticated on arrival before queueing.
+    Plain,
     /// The next packet was lost and could not be recovered.
     Lost,
 }
@@ -64,6 +66,10 @@ struct FecBlock {
     /// Four data packets (header and payload) then two parity shards, kept in a `Vec` so
     /// cached blocks resize in place when audio packet sizes change.
     storage: Vec<u8>,
+    /// Pre-decrypted AEAD payloads for out-of-order data packets authenticated on arrival while
+    /// `storage` keeps the wire ciphertext+tag for RS-FEC recovery of missing siblings.
+    plain: [Vec<u8>; DATA_SHARDS],
+    has_plain: [bool; DATA_SHARDS],
     marks: [bool; TOTAL_SHARDS],
     payload_type: u8,
     base_seq: u16,
@@ -124,6 +130,11 @@ fn is_before16(x: u16, y: u16) -> bool {
 
 pub(super) const INCOMPATIBLE_STREAK: u32 = 8;
 pub(super) const MAX_FEC_BLOCKS: usize = 64;
+/// Under AEAD, cap unauthenticated FEC-only blocks so spoofed parity cannot fill the queue.
+pub(super) const MAX_AEAD_FEC_ONLY_BLOCKS: usize = 4;
+/// Under AEAD, reject unauthenticated FEC packets beyond one queue window ahead of `oldest`
+/// so spoofed far-future parity cannot pin `MAX_AEAD_FEC_ONLY_BLOCKS` for minutes.
+pub(super) const MAX_AEAD_FEC_LOOKAHEAD_SEQS: u16 = (MAX_FEC_BLOCKS * DATA_SHARDS) as u16;
 
 pub(super) struct AudioQueue {
     /// Blocks in sequence order.
@@ -137,11 +148,12 @@ pub(super) struct AudioQueue {
     synchronizing: bool,
     incompatible_server: bool,
     incompatible_streak: u32,
-    packet_duration: u32,
+    authenticated_aead: bool,
+    packet_duration_us: u64,
     /// RTP timestamp increment per audio packet (`packet_duration_ms` for Opus/PCM16/Dolby,
-    /// or `frames_per_packet` for Hi-Res PCM). Separated from `packet_duration` so RS-FEC
+    /// or `frames_per_packet` for Hi-Res PCM). Separated from `packet_duration_us` so RS-FEC
     /// recovery reconstructs the exact wire RTP timestamp needed for AEAD AAD verification
-    /// while wall-clock jitter timeouts keep using milliseconds.
+    /// while wall-clock jitter timeouts use true packet microseconds.
     timestamp_step: u32,
     /// AC3 and E-AC3 streams: a frame's chunks go out together, not one per packet duration.
     chunked: bool,
@@ -162,11 +174,18 @@ impl AudioQueue {
             synchronizing: true,
             incompatible_server: false,
             incompatible_streak: 0,
-            packet_duration: packet_duration_ms,
+            authenticated_aead: false,
+            packet_duration_us: u64::from(packet_duration_ms) * 1000,
             timestamp_step: packet_duration_ms,
             chunked: false,
             stats: AudioStats::default(),
         }
+    }
+
+    /// Sets the true packet duration in microseconds when it differs from `packet_duration_ms`
+    /// (e.g. Hi-Res PCM packets shorter than 5 ms or at 44.1/88.2/176.4 kHz).
+    pub(super) fn set_packet_duration_us(&mut self, duration_us: u32) {
+        self.packet_duration_us = u64::from(duration_us.max(1));
     }
 
     /// Sets the RTP timestamp step per packet when it differs from `packet_duration_ms`
@@ -175,10 +194,25 @@ impl AudioQueue {
         self.timestamp_step = step.max(1);
     }
 
+    /// The stream uses authenticated AEAD on audio data packets, so unauthenticated FEC parity
+    /// packets must neither initialize queue synchronization nor latch `incompatible_server`.
+    pub(super) fn set_authenticated_aead(&mut self, enabled: bool) {
+        self.authenticated_aead = enabled;
+        if enabled {
+            self.incompatible_server = false;
+            self.incompatible_streak = 0;
+        }
+    }
+
     /// The stream sends each 32 ms frame as a burst of chunks, so a block's packets arrive over
     /// less time than four packet durations, often in one burst.
     pub(super) fn frames_in_chunks(&mut self) {
         self.chunked = true;
+    }
+
+    #[cfg(test)]
+    pub(super) fn blocks_len(&self) -> usize {
+        self.blocks.len()
     }
 
     fn allocate_block(&mut self, block_size: u16) -> FecBlock {
@@ -186,11 +220,14 @@ impl AudioQueue {
             DATA_SHARDS * (RTP_HEADER + block_size as usize) + FEC_SHARDS * block_size as usize;
         if let Some(mut block) = self.free_blocks.pop() {
             block.storage.resize(size, 0);
+            block.has_plain = [false; DATA_SHARDS];
             block.block_size = block_size;
             return block;
         }
         FecBlock {
             storage: vec![0; size],
+            plain: std::array::from_fn(|_| Vec::new()),
+            has_plain: [false; DATA_SHARDS],
             marks: [true; TOTAL_SHARDS],
             payload_type: 0,
             base_seq: 0,
@@ -264,18 +301,25 @@ impl AudioQueue {
             base_timestamp = u32::from_be_bytes([fec[4], fec[5], fec[6], fec[7]]);
             ssrc = u32::from_be_bytes([fec[8], fec[9], fec[10], fec[11]]);
 
-            if fec[0] as usize >= FEC_SHARDS {
+            if fec[0] as usize >= FEC_SHARDS || payload_type != RTP_PAYLOAD_TYPE_AUDIO {
                 self.stats.packet_count_fec_invalid += 1;
                 return None;
             }
             if base_seq % DATA_SHARDS as u16 != 0 {
                 // Blocks must start on a 4-packet boundary (not so on GFE 3.13). Require a
                 // consecutive streak before latching so a stray malformed packet cannot shut FEC off.
+                // AEAD hosts never run legacy GFE 3.13, so unauthenticated FEC cannot disable FEC.
                 self.stats.packet_count_fec_invalid += 1;
-                self.incompatible_streak = self.incompatible_streak.saturating_add(1);
-                if self.incompatible_streak >= INCOMPATIBLE_STREAK {
-                    self.incompatible_server = true;
+                if !self.authenticated_aead {
+                    self.incompatible_streak = self.incompatible_streak.saturating_add(1);
+                    if self.incompatible_streak >= INCOMPATIBLE_STREAK {
+                        self.incompatible_server = true;
+                    }
                 }
+                return None;
+            }
+            if self.authenticated_aead && self.oldest_rtp_base_seq.is_none() {
+                // Wait for an authenticated data packet before establishing queue sync.
                 return None;
             }
             block_size = (length - RTP_HEADER - FEC_HEADER) as u16;
@@ -300,15 +344,62 @@ impl AudioQueue {
         }
 
         let mut position = self.blocks.len();
-        for (index, block) in self.blocks.iter().enumerate() {
+        for (index, block) in self.blocks.iter_mut().enumerate() {
             if block.base_seq == base_seq {
+                if self.authenticated_aead
+                    && header.packet_type == RTP_PAYLOAD_TYPE_AUDIO
+                    && block.data_received == 0
+                    && block.next_data_index == 0
+                {
+                    if block.block_size != block_size
+                        || block.ssrc != ssrc
+                        || (!self.chunked && block.base_timestamp != base_timestamp)
+                    {
+                        // An unauthenticated FEC packet pre-allocated this slot with
+                        // mismatched metadata; overwrite it with the authenticated audio
+                        // packet's metadata and discard its unauthenticated FEC shards.
+                        self.stats.packet_count_fec_invalid += 1;
+                        let size = DATA_SHARDS * (RTP_HEADER + block_size as usize)
+                            + FEC_SHARDS * block_size as usize;
+                        block.storage.clear();
+                        block.storage.resize(size, 0);
+                        block.has_plain = [false; DATA_SHARDS];
+                        block.marks = [true; TOTAL_SHARDS];
+                        block.payload_type = payload_type;
+                        block.base_timestamp = base_timestamp;
+                        block.ssrc = ssrc;
+                        block.queue_time_us = now_us;
+                        block.data_received = 0;
+                        block.fec_received = 0;
+                        block.fully_reassembled = false;
+                        block.next_data_index = 0;
+                        block.allow_discontinuity = false;
+                        block.block_size = block_size;
+                        self.incompatible_streak = 0;
+                        return Some(index);
+                    }
+                    // Anchor wait timeouts to the first authenticated data packet rather
+                    // than an earlier unauthenticated FEC packet.
+                    block.queue_time_us = now_us;
+                }
                 if block.block_size != block_size {
                     // Hosts with variable packet sizes cannot use this FEC scheme.
                     self.stats.packet_count_fec_invalid += 1;
-                    self.incompatible_streak = self.incompatible_streak.saturating_add(1);
-                    if self.incompatible_streak >= INCOMPATIBLE_STREAK {
-                        self.incompatible_server = true;
+                    if !self.authenticated_aead {
+                        self.incompatible_streak = self.incompatible_streak.saturating_add(1);
+                        if self.incompatible_streak >= INCOMPATIBLE_STREAK {
+                            self.incompatible_server = true;
+                        }
                     }
+                    return None;
+                }
+                if self.authenticated_aead
+                    && (block.ssrc != ssrc
+                        || (header.packet_type == RTP_PAYLOAD_TYPE_FEC
+                            && !self.chunked
+                            && block.base_timestamp != base_timestamp))
+                {
+                    self.stats.packet_count_fec_invalid += 1;
                     return None;
                 }
                 self.incompatible_streak = 0;
@@ -324,6 +415,17 @@ impl AudioQueue {
         }
 
         self.incompatible_streak = 0;
+        if self.authenticated_aead && header.packet_type == RTP_PAYLOAD_TYPE_FEC {
+            if base_seq.wrapping_sub(oldest) > MAX_AEAD_FEC_LOOKAHEAD_SEQS {
+                self.stats.packet_count_fec_invalid += 1;
+                return None;
+            }
+            if self.blocks.iter().filter(|b| b.data_received == 0).count()
+                >= MAX_AEAD_FEC_ONLY_BLOCKS
+            {
+                return None;
+            }
+        }
         if self.blocks.len() >= MAX_FEC_BLOCKS {
             return None;
         }
@@ -397,6 +499,43 @@ impl AudioQueue {
         let Some(head) = self.blocks.front() else {
             return;
         };
+        if self.authenticated_aead {
+            // Under AEAD, unauthenticated FEC-only blocks must never advance
+            // `next_rtp_seq` / `oldest_rtp_base_seq` or abandon an in-flight block.
+            let Some(first_auth) = self.blocks.iter().position(|b| b.data_received > 0) else {
+                return;
+            };
+            if is_before16(self.next_rtp_seq, head.base_seq) {
+                for _ in 0..first_auth {
+                    let dropped = self.blocks.pop_front().expect("leading FEC-only block");
+                    if self.free_blocks.len() < CACHED_FEC_BLOCK_LIMIT {
+                        self.free_blocks.push(dropped);
+                    }
+                }
+                let auth_head = self.blocks.front().expect("authenticated head exists");
+                self.next_rtp_seq = auth_head.base_seq;
+                self.oldest_rtp_base_seq = Some(auth_head.base_seq);
+                if self.has_packet_ready() {
+                    return;
+                }
+            }
+            // Wait for a subsequent authenticated block before giving up on the head.
+            let Some(next_auth) = self.blocks.iter().skip(1).find(|b| b.data_received > 0) else {
+                return;
+            };
+            let head = self.blocks.front().expect("head exists");
+            let mut wait_us =
+                self.packet_duration_us * DATA_SHARDS as u64 + RTPQ_OOS_WAIT_TIME_MS * 1000;
+            if self.chunked {
+                let span = next_auth.queue_time_us.saturating_sub(head.queue_time_us);
+                wait_us = wait_us.min(span + RTPQ_OOS_WAIT_TIME_MS * 1000);
+            }
+            if !self.received_oos_data || now_us.wrapping_sub(head.queue_time_us) > wait_us {
+                self.stats.packet_count_fec_failed += 1;
+                self.blocks[0].allow_discontinuity = true;
+            }
+            return;
+        }
         // A whole block before the oldest one we have was lost: resynchronize on it.
         if is_before16(self.next_rtp_seq, head.base_seq) {
             self.next_rtp_seq = head.base_seq;
@@ -407,8 +546,9 @@ impl AudioQueue {
         if self.blocks.len() == 1 {
             return;
         }
-        let mut wait_us = u64::from(self.packet_duration) * DATA_SHARDS as u64 * 1000
-            + RTPQ_OOS_WAIT_TIME_MS * 1000;
+        let head = self.blocks.front().expect("head exists");
+        let mut wait_us =
+            self.packet_duration_us * DATA_SHARDS as u64 + RTPQ_OOS_WAIT_TIME_MS * 1000;
         if self.chunked {
             // Four packet durations would be four 32 ms frames, a stall of about 138 ms and
             // then a burst: the head block was due when the next one started arriving.
@@ -425,10 +565,14 @@ impl AudioQueue {
 
     /// `RtpaAddPacket`: `packet` is the whole datagram (at most `MAX_PACKET_SIZE` bytes, or
     /// `MAX_UNCHUNKED_PACKET_SIZE` for unchunked AC3 and E-AC3; blocks size to their packets).
+    /// When `plain` is `Some`, the data packet was already AEAD-authenticated and decrypted
+    /// before queueing; if buffered out of order, `plain` is cached alongside the wire ciphertext
+    /// so RS-FEC operates on encrypted shards without re-running AEAD replay checks on drain.
     pub(super) fn add_packet(
         &mut self,
         header: &RtpHeader,
         packet: &[u8],
+        plain: Option<&[u8]>,
         now_us: u64,
     ) -> AddResult {
         if self.incompatible_server {
@@ -440,7 +584,27 @@ impl AudioQueue {
         }
 
         let Some(index) = self.block_for_packet(header, packet, now_us) else {
-            return AddResult::Queued;
+            if self.blocks.len() >= MAX_FEC_BLOCKS
+                && !self.has_packet_ready()
+                && (!self.authenticated_aead || header.packet_type == RTP_PAYLOAD_TYPE_AUDIO)
+            {
+                self.handle_missing_packets(now_us);
+                let max_wait_us =
+                    self.packet_duration_us * DATA_SHARDS as u64 + RTPQ_OOS_WAIT_TIME_MS * 1000;
+                if self.blocks.len() >= MAX_FEC_BLOCKS
+                    && !self.has_packet_ready()
+                    && (self.authenticated_aead
+                        || now_us.wrapping_sub(self.blocks[0].queue_time_us) > max_wait_us)
+                {
+                    self.stats.packet_count_fec_failed += 1;
+                    self.blocks[0].allow_discontinuity = true;
+                }
+            }
+            return if self.has_packet_ready() {
+                AddResult::Ready
+            } else {
+                AddResult::Queued
+            };
         };
 
         if header.packet_type == RTP_PAYLOAD_TYPE_AUDIO {
@@ -456,6 +620,11 @@ impl AudioQueue {
             // The 4th in-order head packet plays straight from `datagram` and frees the block.
             if !finishes_block {
                 block.data_packet_mut(pos).copy_from_slice(packet);
+                if !in_order && let Some(plain_bytes) = plain {
+                    block.plain[pos].clear();
+                    block.plain[pos].extend_from_slice(plain_bytes);
+                    block.has_plain[pos] = true;
+                }
             }
             block.marks[pos] = false;
             block.data_received += 1;
@@ -469,6 +638,10 @@ impl AudioQueue {
                 block.next_data_index += 1;
                 if finishes_block {
                     self.free_block_head();
+                } else if block.fec_received != 0 && self.complete_fec_block(index) {
+                    // A late data packet (including a repeat) can be the fourth shard.
+                    // Drain its repaired siblings in this same call.
+                    self.blocks[index].fully_reassembled = true;
                 }
                 return if self.has_packet_ready() {
                     AddResult::HandleNowAndDrain
@@ -530,16 +703,24 @@ impl AudioQueue {
         if self.has_packet_ready() {
             let head = &mut self.blocks[0];
             let index = head.next_data_index as usize;
-            out.clear();
-            out.extend_from_slice(head.data_packet(index));
+            let queued = if head.has_plain[index] {
+                head.has_plain[index] = false;
+                std::mem::swap(out, &mut head.plain[index]);
+                Queued::Plain
+            } else {
+                out.clear();
+                out.extend_from_slice(head.data_packet(index));
+                Queued::Packet {
+                    seq: head.base_seq.wrapping_add(index as u16),
+                }
+            };
             head.next_data_index += 1;
-            let seq = head.base_seq.wrapping_add(index as u16);
             let done = usize::from(head.next_data_index) == DATA_SHARDS;
             self.next_rtp_seq = self.next_rtp_seq.wrapping_add(1);
             if done {
                 self.free_block_head();
             }
-            return Some(Queued::Packet { seq });
+            return Some(queued);
         }
         None
     }

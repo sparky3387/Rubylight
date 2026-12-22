@@ -9,7 +9,7 @@ pub struct Decoder {
     raw: *mut ffi::OpusMSDecoder,
 }
 
-// libopus state is plain memory, used by one thread at a time.
+// SAFETY: libopus decoder state is plain memory accessed exclusively through `&mut self`.
 unsafe impl Send for Decoder {}
 
 /// A mono VoIP encoder (`OpusEncoder`).
@@ -18,6 +18,7 @@ pub struct Encoder {
     raw: *mut ffi::OpusEncoder,
 }
 
+// SAFETY: libopus encoder state is plain memory accessed exclusively through `&mut self`.
 unsafe impl Send for Encoder {}
 
 #[cfg(target_os = "android")]
@@ -87,6 +88,8 @@ impl Decoder {
         mapping: &[u8; 12],
     ) -> Result<Self, i32> {
         let mut error = 0;
+        // SAFETY: `mapping` holds 12 bytes (up to 12 channels) and `&mut error` is a valid
+        // writable out-pointer for the duration of the FFI call.
         let raw = unsafe {
             ffi::opus_multistream_decoder_create(
                 sample_rate as i32,
@@ -114,6 +117,8 @@ impl Decoder {
     #[cfg(target_os = "android")]
     pub fn decode(&mut self, packet: Option<&[u8]>, pcm: &mut [i16], frame_size: usize) -> i32 {
         let (data, len) = packet.map_or((std::ptr::null(), 0), |p| (p.as_ptr(), p.len() as i32));
+        // SAFETY: `self.raw` is a live `OpusMSDecoder`; `data` is null (PLC) or valid for `len`
+        // bytes, and `pcm` is sized by the caller for `frame_size` samples per channel.
         unsafe {
             ffi::opus_multistream_decode(
                 self.raw,
@@ -135,6 +140,7 @@ impl Decoder {
 #[cfg(target_os = "android")]
 impl Drop for Decoder {
     fn drop(&mut self) {
+        // SAFETY: `self.raw` was allocated by `opus_multistream_decoder_create` and is freed once.
         unsafe { ffi::opus_multistream_decoder_destroy(self.raw) }
     }
 }
@@ -144,14 +150,18 @@ impl Encoder {
     #[cfg(target_os = "android")]
     pub fn new_microphone() -> Result<Self, i32> {
         let mut error = 0;
+        // SAFETY: `&mut error` is a valid writable out-pointer for the duration of the FFI call.
         let raw =
             unsafe { ffi::opus_encoder_create(48_000, 1, ffi::OPUS_APPLICATION_VOIP, &mut error) };
         if raw.is_null() || error != 0 {
             if !raw.is_null() {
+                // SAFETY: `raw` is non-null and was allocated by `opus_encoder_create` above.
                 unsafe { ffi::opus_encoder_destroy(raw) };
             }
             return Err(if error != 0 { error } else { -1 });
         }
+        // SAFETY: `raw` is a live `OpusEncoder` and every `OPUS_SET_*` ctl takes one `i32`
+        // (`opus_int32`) variadic argument matching libopus's ABI.
         unsafe {
             ffi::opus_encoder_ctl(raw, ffi::OPUS_SET_BITRATE_REQUEST, MIC_BITRATE);
             ffi::opus_encoder_ctl(raw, ffi::OPUS_SET_SIGNAL_REQUEST, ffi::OPUS_SIGNAL_VOICE);
@@ -174,6 +184,7 @@ impl Encoder {
     /// Starts afresh, as after a gap in the capture.
     #[cfg(target_os = "android")]
     pub fn reset(&mut self) {
+        // SAFETY: `self.raw` is a live `OpusEncoder` and `OPUS_RESET_STATE` takes no extra args.
         unsafe { ffi::opus_encoder_ctl(self.raw, ffi::OPUS_RESET_STATE) };
     }
 
@@ -183,6 +194,8 @@ impl Encoder {
     /// Encodes one frame into `out`; returns the packet length or a libopus error.
     #[cfg(target_os = "android")]
     pub fn encode(&mut self, pcm: &[i16], out: &mut [u8]) -> i32 {
+        // SAFETY: `self.raw` is a live mono `OpusEncoder`; `pcm` and `out` are valid buffers for
+        // their passed lengths.
         unsafe {
             ffi::opus_encode(
                 self.raw,
@@ -203,6 +216,7 @@ impl Encoder {
 #[cfg(target_os = "android")]
 impl Drop for Encoder {
     fn drop(&mut self) {
+        // SAFETY: `self.raw` was allocated by `opus_encoder_create` and is freed once on drop.
         unsafe { ffi::opus_encoder_destroy(self.raw) }
     }
 }

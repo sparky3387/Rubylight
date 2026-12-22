@@ -8,7 +8,7 @@ use rubylight_protocol::capture_latency::CaptureClockRequest;
 use rubylight_protocol::control::ClockSyncRequest;
 
 use super::events::{self, ConnectionStatus, ControlEvent, HdrMetadata};
-use super::messages::{ClientMessage, FrameFecStatus};
+use super::messages::ClientMessage;
 use super::negotiation::HostCapabilities;
 use super::wire::{Delivery, OpenError, Opener, Sealer, channel, ptype};
 use crate::crypto::Key;
@@ -101,12 +101,12 @@ pub struct ControlSession {
 
     idr_requested: bool,
     reference_frames: VecDeque<ReferenceFrameControl>,
-    fec_statuses: VecDeque<FrameFecStatus>,
+    fec_statuses: fec::FecStatuses,
     fec_reports: FecReports,
     fec_summaries: FecSummaries,
     next_ping: Option<Instant>,
 
-    last_good_frame: u32,
+    last_good_frame: Option<u32>,
     last_seen_frame: u32,
     first_frame_at: Option<Instant>,
     interval_start: Option<Instant>,
@@ -152,11 +152,11 @@ impl ControlSession {
             events: Vec::new(),
             idr_requested: false,
             reference_frames: VecDeque::new(),
-            fec_statuses: VecDeque::new(),
+            fec_statuses: fec::FecStatuses::default(),
             fec_reports: FecReports::default(),
             fec_summaries: FecSummaries::default(),
             next_ping: None,
-            last_good_frame: 0,
+            last_good_frame: None,
             last_seen_frame: 0,
             first_frame_at: None,
             interval_start: None,
@@ -252,10 +252,7 @@ impl ControlSession {
             want_state,
         } = &mut message
         {
-            let (enabled, want_position) = (*enabled, *want_position);
-            // A host before CursorShapeVersion 3 sends positions, not state: ask it for those.
-            *want_state &= enabled && want_position && self.caps.cursor_state;
-            let want_state = *want_state;
+            let (enabled, want_position, requested_state) = (*enabled, *want_position, *want_state);
             if enabled
                 && want_position
                 && !self
@@ -264,13 +261,22 @@ impl ControlSession {
             {
                 return Err(SendError::Unsupported);
             }
+            // Automatic mouse mode needs CursorState (0x5542 v2, CursorShapeVersion 3) to
+            // render its local cursor; fail closed instead of silently stripping `want_state`
+            // while still sending 0x5540, which would make `idd-push` omit the host cursor
+            // while the client stays stuck in Fallback (#222).
+            if enabled && requested_state && (!want_position || !self.caps.cursor_state) {
+                return Err(SendError::Unsupported);
+            }
+            let want_state_out = enabled && want_position && requested_state;
+            *want_state = want_state_out;
             // Shapes and positions are accepted from just before an enable goes out, so the
             // host's first answer is not dropped, and refused from just before a disable.
             // Keep `cursor_position_seq` monotonic across toggles so stale in-flight 0x5542
             // packets from before a disable/re-enable cannot overwrite newer host positions.
             self.cursor_shapes = enabled;
             self.cursor_positions = enabled && want_position;
-            self.cursor_states = want_state;
+            self.cursor_states = want_state_out;
         }
         if let ClientMessage::FrameWarpRequest(request) = message {
             // As for cursor shapes: accepted from just before an enable goes out.
@@ -398,7 +404,7 @@ impl ControlSession {
     }
 
     pub fn last_good_frame(&self) -> u32 {
-        self.last_good_frame
+        self.last_good_frame.unwrap_or(0)
     }
 
     pub fn hdr_enabled(&self) -> bool {
@@ -462,12 +468,11 @@ impl ControlSession {
             *next_ping = now + PERIODIC_PING_INTERVAL;
             // V+ sends its summary ahead of the per-frame statuses.
             self.flush_fec_summary(now);
-            while let Some(status) = self.fec_statuses.pop_front() {
-                self.queue(&ClientMessage::FrameFecStatus(status));
-            }
+            self.flush_fec_statuses(true);
             self.flush_fec_report(now, true);
             self.queue(&ClientMessage::PeriodicPing);
         } else {
+            self.flush_fec_statuses(false);
             self.flush_fec_report(now, false);
         }
         match (self.next_ping, self.lost_report_due(now)) {

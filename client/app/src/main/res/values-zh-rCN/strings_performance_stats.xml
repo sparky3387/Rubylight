@@ -14,6 +14,7 @@
     <string name="hardware_title">电脑硬件（所有 GPU）</string>
     <string name="hardware_cpu">电脑 CPU：%1$s%%</string>
     <string name="hardware_gpu_summary">电脑 GPU %1$d：%2$s%% · %3$s °C · %4$s W</string>
+    <string name="hardware_gpu_summary_named">%1$s：%2$s%% · %3$s °C · %4$s W</string>
     <string name="hardware_sample">电脑采样：Unix 纪元后 %1$d ms · 间隔：%2$d ms</string>
     <string name="hardware_gpu_name">GPU %1$d · %2$s</string>
     <string name="hardware_gpu_unnamed">未命名 GPU</string>
@@ -26,4 +27,6 @@
     <string name="hardware_gpu_encoder">视频编码器：%1$s%%</string>
     <string name="stats_capture_to_display">延迟：%1$s ms (±%2$s ms) 采集到显示</string>
     <string name="stats_capture_to_submit">延迟：%1$s ms (±%2$s ms) 采集到提交</string>
+    <string name="stats_capture_to_display_short">显示用时 %1$.1f ms</string>
+    <string name="stats_capture_to_submit_short">提交用时 %1$.1f ms</string>
 </resources>

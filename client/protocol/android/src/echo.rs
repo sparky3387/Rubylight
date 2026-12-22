@@ -15,10 +15,11 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI64, Ordering};
 
-use jni::objects::{JClass, JShortArray};
-use jni::sys::{jboolean, jint, jintArray, jlong, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
+use jni::objects::{JClass, JShortArray};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jintArray, jlong};
 use sonora::config::{EchoCanceller, HighPassFilter, MaxProcessingRate, Pipeline};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
@@ -98,15 +99,58 @@ impl Canceller {
         if channels == 0 {
             return;
         }
-        let mut reference = lock(&self.reference);
-        for frame in pcm.chunks_exact(channels) {
-            let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
-            reference.queued.push_back((sum / channels as i32) as i16);
+        let total_frames = pcm.len() / channels;
+        if total_frames == 0 {
+            lock(&self.reference).output_ms = output_ms.max(0);
+            return;
         }
-        let excess = reference.queued.len().saturating_sub(MAX_QUEUED);
-        reference.queued.drain(..excess);
-        reference.output_ms = output_ms.max(0);
-        reference.heard |= pcm.len() >= channels;
+        // Any prefix beyond MAX_QUEUED would be drained immediately; skip downmixing it.
+        let keep_frames = total_frames.min(MAX_QUEUED);
+        let skip_frames = total_frames - keep_frames;
+        let active_pcm = &pcm[skip_frames * channels..(skip_frames + keep_frames) * channels];
+
+        if channels == 1 {
+            let mut reference = lock(&self.reference);
+            if keep_frames == MAX_QUEUED {
+                reference.queued.clear();
+            }
+            reference.queued.extend(active_pcm);
+            let excess = reference.queued.len().saturating_sub(MAX_QUEUED);
+            if excess > 0 {
+                reference.queued.drain(..excess);
+            }
+            reference.output_ms = output_ms.max(0);
+            reference.heard = true;
+            return;
+        }
+
+        // Downmix outside the reference mutex in stack chunks (960 frames = 20 ms @ 48 kHz)
+        // using constant-divisor specializations to avoid runtime integer division.
+        const CHUNK_FRAMES: usize = 960;
+        let mut stack = [0i16; CHUNK_FRAMES];
+        let mut remaining = active_pcm;
+        let mut first_chunk = true;
+        while !remaining.is_empty() {
+            let chunk_frames = (remaining.len() / channels).min(CHUNK_FRAMES);
+            let chunk_samples = chunk_frames * channels;
+            let (head, tail) = remaining.split_at(chunk_samples);
+            remaining = tail;
+            let mono = &mut stack[..chunk_frames];
+            downmix_to_mono(head, channels, mono);
+
+            let mut reference = lock(&self.reference);
+            if first_chunk && keep_frames == MAX_QUEUED {
+                reference.queued.clear();
+            }
+            first_chunk = false;
+            reference.queued.extend(&*mono);
+            let excess = reference.queued.len().saturating_sub(MAX_QUEUED);
+            if excess > 0 {
+                reference.queued.drain(..excess);
+            }
+            reference.output_ms = output_ms.max(0);
+            reference.heard = true;
+        }
     }
 
     /// Drops the queued sound: the microphone starts reading again after a pause, and what
@@ -159,7 +203,63 @@ impl Canceller {
     }
 }
 
+fn downmix_to_mono(pcm: &[i16], channels: usize, out: &mut [i16]) {
+    match channels {
+        2 => {
+            for (dst, frame) in out.iter_mut().zip(pcm.as_chunks::<2>().0) {
+                *dst = ((i32::from(frame[0]) + i32::from(frame[1])) / 2) as i16;
+            }
+        }
+        6 => {
+            for (dst, frame) in out.iter_mut().zip(pcm.as_chunks::<6>().0) {
+                let sum = i32::from(frame[0])
+                    + i32::from(frame[1])
+                    + i32::from(frame[2])
+                    + i32::from(frame[3])
+                    + i32::from(frame[4])
+                    + i32::from(frame[5]);
+                *dst = (sum / 6) as i16;
+            }
+        }
+        8 => {
+            for (dst, frame) in out.iter_mut().zip(pcm.as_chunks::<8>().0) {
+                let sum = i32::from(frame[0])
+                    + i32::from(frame[1])
+                    + i32::from(frame[2])
+                    + i32::from(frame[3])
+                    + i32::from(frame[4])
+                    + i32::from(frame[5])
+                    + i32::from(frame[6])
+                    + i32::from(frame[7]);
+                *dst = (sum / 8) as i16;
+            }
+        }
+        _ => {
+            let ch = channels as i32;
+            for (dst, frame) in out.iter_mut().zip(pcm.chunks_exact(channels)) {
+                let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
+                *dst = (sum / ch) as i16;
+            }
+        }
+    }
+}
+
 static CANCELLERS: Slab<Canceller> = Slab::new();
+static ACTIVE_CANCELLER: AtomicI64 = AtomicI64::new(0);
+
+/// Feeds decoded host playback directly into the active canceller without copying through Java.
+pub(crate) fn tap_reference(pcm: &[i16], channels: usize, sample_rate: u32, output_ms: i32) {
+    if sample_rate != RATE as u32 || channels == 0 || pcm.is_empty() {
+        return;
+    }
+    let handle = ACTIVE_CANCELLER.load(Ordering::Acquire);
+    if handle <= 0 {
+        return;
+    }
+    if let Some(canceller) = CANCELLERS.get(handle) {
+        canceller.reference(pcm, channels, output_ms);
+    }
+}
 
 thread_local! {
     static SCRATCH: RefCell<Vec<i16>> = const { RefCell::new(Vec::new()) };
@@ -170,7 +270,11 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoCreate(
     _: JNIEnv,
     _: JClass,
 ) -> jlong {
-    CANCELLERS.insert(Canceller::new())
+    let handle = CANCELLERS.insert(Canceller::new());
+    if handle > 0 {
+        ACTIVE_CANCELLER.store(handle, Ordering::Release);
+    }
+    handle
 }
 
 #[unsafe(no_mangle)]
@@ -186,10 +290,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoReference
     let Some(canceller) = CANCELLERS.get(handle) else {
         return;
     };
-    if pcm.is_null()
-        || length <= 0
+    if length <= 0
         || channels <= 0
-        || env.get_array_length(&pcm).unwrap_or(0) < length
+        || !crate::bridge::array_len(&env, &pcm).is_some_and(|n| n >= length as usize)
     {
         return;
     }
@@ -198,10 +301,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoReference
             return;
         };
         samples.resize(length as usize, 0);
-        if env
-            .get_short_array_region(&pcm, 0, samples.as_mut_slice())
-            .is_ok()
-        {
+        if crate::bridge::read_shorts_unchecked(&env, &pcm, samples.as_mut_slice()) {
             canceller.reference(samples.as_slice(), channels as usize, output_ms);
         }
     });
@@ -218,7 +318,8 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoProcess(
     let Some(canceller) = CANCELLERS.get(handle) else {
         return JNI_FALSE;
     };
-    if pcm.is_null() || samples <= 0 || env.get_array_length(&pcm).unwrap_or(0) < samples {
+    if samples <= 0 || !crate::bridge::array_len(&env, &pcm).is_some_and(|n| n >= samples as usize)
+    {
         return JNI_FALSE;
     }
     SCRATCH.with(|cell| {
@@ -226,18 +327,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoProcess(
             return JNI_FALSE;
         };
         frame.resize(samples as usize, 0);
-        let done = env
-            .get_short_array_region(&pcm, 0, frame.as_mut_slice())
-            .is_ok()
+        let done = crate::bridge::read_shorts_unchecked(&env, &pcm, frame.as_mut_slice())
             && canceller.process(frame.as_mut_slice())
-            && env
-                .set_short_array_region(&pcm, 0, frame.as_slice())
-                .is_ok();
-        if done {
-            JNI_TRUE
-        } else {
-            JNI_FALSE
-        }
+            && crate::bridge::write_shorts_unchecked(&env, &pcm, frame.as_slice());
+        if done { JNI_TRUE } else { JNI_FALSE }
     })
 }
 
@@ -259,8 +352,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoStats(
     _: JClass,
     handle: jlong,
 ) -> jintArray {
-    let (erle, delay, heard) =
-        CANCELLERS.get(handle).map_or((None, None, false), |c| c.stats());
+    let (erle, delay, heard) = CANCELLERS
+        .get(handle)
+        .map_or((None, None, false), |c| c.stats());
     // {ERLE measured, ERLE in tenths of a dB (negative when it added echo), delay or -1, heard}.
     let erle = erle.filter(|value| value.is_finite());
     let values = [
@@ -269,13 +363,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoStats(
         delay.unwrap_or(-1),
         jint::from(heard),
     ];
-    match env.new_int_array(values.len() as jint) {
-        Ok(array) => {
-            let _ = env.set_int_array_region(&array, 0, &values);
-            array.into_raw()
-        }
-        Err(_) => std::ptr::null_mut(),
-    }
+    crate::bridge::new_int_array(&env, &values)
 }
 
 #[unsafe(no_mangle)]
@@ -284,6 +372,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_echoDestroy(
     _: JClass,
     handle: jlong,
 ) {
+    let _ = ACTIVE_CANCELLER.compare_exchange(handle, 0, Ordering::AcqRel, Ordering::Acquire);
     CANCELLERS.remove(handle);
 }
 
@@ -465,6 +554,31 @@ mod tests {
     }
 
     #[test]
+    fn downmix_specializations_match_scalar_division_across_channel_counts() {
+        for channels in [1usize, 2, 4, 6, 8, 12] {
+            let frames = 240;
+            let pcm: Vec<i16> = (0..frames * channels)
+                .map(|i| ((i as i32 * 997) % 65_535 - 32_767) as i16)
+                .collect();
+            let canceller = Canceller::new();
+            canceller.reference(&pcm, channels, 15);
+            let actual: Vec<i16> = canceller
+                .reference
+                .lock()
+                .unwrap()
+                .queued
+                .iter()
+                .copied()
+                .collect();
+            let expected: Vec<i16> = pcm
+                .chunks_exact(channels)
+                .map(|f| (f.iter().map(|&s| i32::from(s)).sum::<i32>() / channels as i32) as i16)
+                .collect();
+            assert_eq!(actual, expected, "channels={channels}");
+        }
+    }
+
+    #[test]
     fn slab_handles_create_lookup_remove_and_reject_invalid_handles() {
         let handle = CANCELLERS.insert(Canceller::new());
         assert!(handle > 0);
@@ -476,6 +590,37 @@ mod tests {
         assert!(CANCELLERS.get(-1).is_none());
         assert!(!CANCELLERS.remove(0));
         assert!(!CANCELLERS.remove(-1));
+    }
+
+    #[test]
+    fn active_canceller_tap_reference_feeds_canceller_without_jni_and_honors_lifecycle() {
+        let h1 = CANCELLERS.insert(Canceller::new());
+        assert!(h1 > 0);
+        ACTIVE_CANCELLER.store(h1, Ordering::Release);
+
+        // Mismatched sample rate or zero channels must be ignored harmlessly.
+        tap_reference(&[1000, -1000], 2, 44_100, 10);
+        tap_reference(&[1000, -1000], 0, RATE as u32, 10);
+
+        // Feeding 10ms at 48kHz stereo populates the canceller's reference queue directly.
+        let stereo_frame = vec![4000i16; FRAME * 2];
+        tap_reference(&stereo_frame, 2, RATE as u32, 12);
+        {
+            let c = CANCELLERS.get(h1).expect("active canceller");
+            let r = lock(&c.reference);
+            assert_eq!(r.queued.len(), FRAME);
+        }
+
+        // Removing an older handle must never clobber a newer active canceller.
+        let h2 = CANCELLERS.insert(Canceller::new());
+        ACTIVE_CANCELLER.store(h2, Ordering::Release);
+        let _ = ACTIVE_CANCELLER.compare_exchange(h1, 0, Ordering::AcqRel, Ordering::Acquire);
+        CANCELLERS.remove(h1);
+        assert_eq!(ACTIVE_CANCELLER.load(Ordering::Acquire), h2);
+
+        let _ = ACTIVE_CANCELLER.compare_exchange(h2, 0, Ordering::AcqRel, Ordering::Acquire);
+        CANCELLERS.remove(h2);
+        assert_eq!(ACTIVE_CANCELLER.load(Ordering::Acquire), 0);
     }
 
     #[test]

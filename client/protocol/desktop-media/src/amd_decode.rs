@@ -49,10 +49,8 @@ pub fn request() {
         get("R600_DEBUG").as_deref(),
         get("RADV_PERFTEST").as_deref(),
     ) else {
-        eprintln!("nightjar: AMD low-latency decode not asked for (NIGHTJAR_AMD_LOW_LATENCY_DECODE=0)");
         return;
     };
-    eprintln!("nightjar: AMD low-latency decode asked for: AMD_DEBUG={amd} RADV_PERFTEST={radv} (Mesa drivers with lowlatencydec use it)");
     let _ = ORIGINALS.set(["AMD_DEBUG", "RADV_PERFTEST"].map(|name| (name, std::env::var_os(name))));
     // SAFETY: called once from `main` before worker threads spawn and before Mesa loads.
     unsafe {

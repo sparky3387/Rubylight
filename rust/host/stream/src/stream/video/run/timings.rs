@@ -15,6 +15,7 @@ pub(super) struct TimingsWindow {
     display_refresh_mhz: Option<u32>,
     stutter_totals: butterpollo_media_policy::stutter_report::Totals,
     claim_ages: Vec<(u64, u64)>,
+    cursor_only_claims: usize,
     wgc_stamp_ages: Vec<f64>,
     sort_scratch: Vec<u64>,
     timings_logged: bool,
@@ -48,6 +49,7 @@ impl TimingsWindow {
             warned_virtual_display: false,
             display_refresh_mhz: None,
             stutter_totals: butterpollo_media_policy::stutter_report::Totals::default(),
+            cursor_only_claims: 0,
             claim_ages: if timings_logged {
                 Vec::with_capacity(512)
             } else {
@@ -259,7 +261,12 @@ impl TimingsWindow {
                 "encoder focus"
             );
         }
+        self.reset_claim_samples();
+    }
+
+    fn reset_claim_samples(&mut self) {
         self.claim_ages.clear();
+        self.cursor_only_claims = 0;
         self.wgc_stamp_ages.clear();
         self.timings_logged = tracing::enabled!(tracing::Level::INFO);
     }
@@ -359,11 +366,13 @@ impl TimingsWindow {
             present_to_send_mean_ms = ms("present_to_send_mean_ms"),
             present_to_send_p99_ms = ms("present_to_send_p99_ms"),
             present_to_sent_ms = %stage("present_to_sent"),
+            stage_delivery_ms = %stage("delivery"),
             stage_capture_ms = %stage("capture"),
             stage_hold_ms = %stage("hold"),
             stage_claim_ms = %stage("claim"),
             stage_convert_ms = %stage("convert"),
-            stage_encode_ms = %stage("encode"),
+            stage_encode_hw_ms = %stage("encode_hw"),
+            stage_collect_ms = %stage("collect"),
             stage_queue_ms = %stage("queue"),
             stage_packetize_ms = %stage("packetize"),
             stage_send_queue_ms = %stage("send_queue"),
@@ -376,6 +385,10 @@ impl TimingsWindow {
             detect_p95_ms,
             claim_wait_mean_ms,
             claim_wait_p95_ms,
+            // Compare like samples. Stage timings cover sent frames and a missing
+            // capture timestamp alone does not identify a cursor-only update.
+            fresh_claims = self.claim_ages.len(),
+            cursor_only_claims = self.cursor_only_claims,
             wgc_stamp_to_host_mean_ms,
             wgc_stamp_to_host_p95_ms,
             wgc_stamp_frames,
@@ -465,18 +478,46 @@ impl TimingsWindow {
         }
     }
 
-    pub(super) fn record_claim_age(&mut self, fresh: bool, image: &GpuImage, begin: Instant) {
+    pub(super) fn record_claim_age(
+        &mut self,
+        fresh: bool,
+        desktop_updated: bool,
+        image: &GpuImage,
+        begin: Instant,
+    ) {
+        self.record_claim_times(
+            fresh,
+            desktop_updated,
+            image.captured,
+            image.acquired,
+            image.wgc_stamp,
+            begin,
+        );
+    }
+
+    // These samples measure an attempt to take a fresh capture, before encoder
+    // submission. The encoder can subsequently refuse it or drop it.
+    fn record_claim_times(
+        &mut self,
+        fresh: bool,
+        desktop_updated: bool,
+        captured: Instant,
+        acquired: Instant,
+        wgc_stamp: Option<Instant>,
+        begin: Instant,
+    ) {
         if self.timings_logged && fresh && self.claim_ages.len() < 4096 {
             let micros = |d: Duration| d.as_micros().min(u128::from(u64::MAX)) as u64;
+            self.cursor_only_claims += usize::from(!desktop_updated);
             self.claim_ages.push((
-                micros(image.acquired.saturating_duration_since(image.captured)),
-                micros(begin.saturating_duration_since(image.acquired)),
+                micros(acquired.saturating_duration_since(captured)),
+                micros(begin.saturating_duration_since(acquired)),
             ));
-            if let Some(stamp) = image.wgc_stamp {
-                let age = if image.acquired >= stamp {
-                    image.acquired.duration_since(stamp).as_secs_f64()
+            if let Some(stamp) = wgc_stamp {
+                let age = if acquired >= stamp {
+                    acquired.duration_since(stamp).as_secs_f64()
                 } else {
-                    -stamp.duration_since(image.acquired).as_secs_f64()
+                    -stamp.duration_since(acquired).as_secs_f64()
                 };
                 self.wgc_stamp_ages.push(age * 1000.);
             }
@@ -614,6 +655,33 @@ mod tests {
     use butterpollo_session::session::Role;
 
     #[test]
+    fn cursor_only_claims_are_a_subset_of_fresh_samples_in_one_window() {
+        let f = Fixture::new();
+        let s = f.session(f.client(u32::MAX), Role::Stream);
+        let mut timings = TimingsWindow::new(&s, Duration::from_micros(16_667), String::new());
+        let at = Instant::now();
+        timings.timings_logged = false;
+        timings.record_claim_times(true, false, at, at, None, at);
+        timings.timings_logged = true;
+        timings.record_claim_times(false, false, at, at, None, at);
+        assert!(timings.claim_ages.is_empty());
+        assert_eq!(timings.cursor_only_claims, 0);
+        // Missing capture timestamps also occur on real desktop frames.
+        timings.record_claim_times(true, true, at, at, None, at);
+        timings.record_claim_times(true, false, at, at, None, at);
+        assert_eq!(timings.claim_ages.len(), 2);
+        assert_eq!(timings.cursor_only_claims, 1);
+        for _ in 2..4100 {
+            timings.record_claim_times(true, false, at, at, None, at);
+        }
+        assert_eq!(timings.claim_ages.len(), 4096);
+        assert_eq!(timings.cursor_only_claims, 4095);
+        timings.reset_claim_samples();
+        assert!(timings.claim_ages.is_empty());
+        assert_eq!(timings.cursor_only_claims, 0);
+    }
+
+    #[test]
     fn dropping_timings_window_flushes_final_partial_stutter_window() {
         let f = Fixture::new();
         let s = f.session(f.client(u32::MAX), Role::Stream);
@@ -623,10 +691,12 @@ mod tests {
         let stamps = Claim {
             key: at(0),
             presented: at(0),
+            detected: at(0),
             acquired: at(100),
             published: at(150),
             claimed: at(200),
             submitted: at(700),
+            ready: at(700),
         }
         .sent(at(1000), at(1100), at(1500), at(2000));
         {

@@ -102,11 +102,17 @@ public class RendererGateTest {
             other.start();
             Thread.interrupted();
             assertTrue(held.await(1, TimeUnit.SECONDS));
+            Thread mainThread = Thread.currentThread();
             Thread.currentThread().interrupt();
             new Thread(() -> {
-                try {
-                    Thread.sleep(100);
-                } catch (InterruptedException ignored) {
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(1);
+                while (mainThread.getState() != Thread.State.TIMED_WAITING && System.nanoTime() < deadline) {
+                    try {
+                        Thread.sleep(1);
+                    } catch (InterruptedException ignored) {
+                        Thread.currentThread().interrupt();
+                        break;
+                    }
                 }
                 release.countDown();
             }).start();

@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">Igualar à zona</string>
     <string name="pad_zone_indicator_match_value">Igual (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">Opacidade do analógico</string>
+    <string name="pad_preset_overwrite">Sobrescrever</string>
+    <string name="pad_preset_overwrite_title">Sobrescrever predefinição</string>
+    <string name="pad_preset_overwrite_confirm">Substituir \"%1$s\" pelo layout atual? A versão anterior permanece no histórico.</string>
+    <string name="pad_preset_overwrite_exists">Já existe uma predefinição chamada \"%1$s\". Substituí-la pelo layout atual? A versão anterior permanece no histórico.</string>
+    <string name="pad_preset_save_as_new">Salvar como novo</string>
+    <string name="pad_preset_history">Histórico (%1$d)</string>
+    <string name="pad_preset_history_title">Restaurar versão anterior</string>
+    <string name="pad_preset_history_item">Versão %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">Paisagem</string>
+    <string name="pad_preset_history_portrait">Retrato</string>
+    <string name="pad_preset_undo_delete">Desfazer exclusão de \"%1$s\"</string>
 </resources>

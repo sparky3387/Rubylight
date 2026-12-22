@@ -30,7 +30,7 @@ use butterpollo_input_policy::input::{Input, required_permission};
 use butterpollo_session::{
     session::EVENT_PERIOD,
     webrtc::{
-        gamepad::{Action, Control, Gamepads},
+        gamepad::{self, Action, Control, GamepadMessage, Gamepads},
         input::InputChannel,
     },
 };
@@ -86,6 +86,20 @@ const CURSOR_CACHE_ENTRIES: usize = 32;
 const STOP_POLL: Duration = Duration::from_millis(100);
 /// A failed injector is made again no sooner than this.
 const RETRY: Duration = Duration::from_millis(500);
+/// Silence on one channel after which what it holds may be let go: the browser pages send
+/// gamepad state every 250 ms (`KEEPALIVE_MS` in `gamepad.ts`) and input on every event, so
+/// a second without a channel's own messages means that channel stalled. It is necessary but
+/// not sufficient on its own (see [`OVERALL_STALE_AFTER`]): a stationary mouse hold or aim
+/// generates no `input` events while the gamepad keepalives on the other channel prove the
+/// page alive.
+const STALE_AFTER: Duration = Duration::from_millis(1000);
+/// Silence on every channel of one page after which what it holds is let go: the watchdog
+/// releases held keys and neutralizes pads only when the page's newest message on either
+/// channel is this old, so a page with live gamepad keepalives (250 ms) never has a
+/// stationary mouse hold released under it, while a page wedged on every channel still has
+/// its holds released (freeze protection) through the same paths a channel close uses; the
+/// next real message resumes control.
+const OVERALL_STALE_AFTER: Duration = Duration::from_millis(2000);
 
 /// Wraps a `rubylight_protocol::cursor_shape` payload with its 2-byte little-endian message type
 /// (`0x5541` shape or `0x5542` position) for binary transmission on the WebRTC `control` channel.
@@ -216,6 +230,10 @@ struct Core {
     received: Option<Instant>,
     warned_invalid: bool,
     was_suspended: bool,
+    /// When the owner's gamepad and input channels last carried a message, for the staleness
+    /// watchdog ([`STALE_AFTER`]).
+    last_owner_gamepad: Option<Instant>,
+    last_owner_input: Option<Instant>,
     /// The stream's guests by id, whose pads share `pads`.
     guests: BTreeMap<u64, Guest>,
 }
@@ -249,6 +267,8 @@ impl Core {
             received: None,
             warned_invalid: false,
             was_suspended: false,
+            last_owner_gamepad: None,
+            last_owner_input: None,
             guests: BTreeMap::new(),
         };
         // Made before input comes, as the GameStream control loop does: making it with the
@@ -305,12 +325,37 @@ impl Core {
             return;
         }
         self.received = Some(now);
-        match self.pads.handle_message(text, now) {
-            Ok(outcome) => {
+        match gamepad::parse(text) {
+            Ok(message) => {
+                let state_controller = match &message {
+                    GamepadMessage::State(state) => Some(state.controller_id),
+                    _ => None,
+                };
+                let record_activity = state_controller.is_some();
+                let outcome = match message {
+                    GamepadMessage::Connected(connected) => self.pads.connect(&connected),
+                    GamepadMessage::Disconnected { controller_id } => {
+                        self.pads.disconnect(controller_id)
+                    }
+                    GamepadMessage::State(state) => self.pads.state(&state, now),
+                };
+                self.last_owner_gamepad = Some(now);
                 if !outcome.accepted && outcome.actions.is_empty() {
                     self.summary.gamepad_ignored += 1;
                 }
-                self.actions(outcome.actions, now);
+                self.actions(outcome.actions, now, record_activity);
+                if outcome.accepted
+                    && let Some(cid) = state_controller
+                    && self.pads.mouse_moving(cid)
+                    && self
+                        .session
+                        .launch
+                        .client
+                        .allows(required_permission(&Input::Relative { x: 0, y: 0 }))
+                {
+                    self.session
+                        .note_input(&Input::Relative { x: 0, y: 0 }, now);
+                }
             }
             Err(error) => self.invalid("gamepad", &error),
         }
@@ -323,8 +368,9 @@ impl Core {
         self.received = Some(now);
         match butterpollo_session::webrtc::input::parse(text) {
             Ok(message) => {
+                self.last_owner_input = Some(now);
                 let events = self.channel.translate(message);
-                self.dispatch(events, now);
+                self.dispatch(events, now, true);
             }
             Err(error) => self.invalid("input", &error),
         }
@@ -358,7 +404,7 @@ impl Core {
     }
 
     /// What the gamepad state machine decided: events for the injector and messages for the client.
-    fn actions(&mut self, actions: Vec<Action>, now: Instant) {
+    fn actions(&mut self, actions: Vec<Action>, now: Instant, record_activity: bool) {
         let mut events = Vec::new();
         for action in actions {
             match action {
@@ -366,7 +412,7 @@ impl Core {
                 Action::Control(control) => self.send(&control),
             }
         }
-        self.dispatch(events, now);
+        self.dispatch(events, now, record_activity);
     }
 
     fn send(&mut self, control: &Control) {
@@ -405,12 +451,20 @@ impl Core {
 
     /// Check each event against the device's permissions, as the GameStream control loop does,
     /// remember what it holds, and hand the rest to the injector.
-    fn dispatch(&mut self, events: Vec<Input>, now: Instant) {
+    fn dispatch(&mut self, events: Vec<Input>, now: Instant, record_activity: bool) {
         let mut allowed = Vec::with_capacity(events.len());
         for event in events {
             if !self.allowed(&event) {
                 self.summary.dropped += 1;
                 continue;
+            }
+            if record_activity {
+                self.session.note_input(&event, now);
+            } else if let Input::Controller { id, .. } = &event {
+                // Host-synthesized disconnect/release/watchdog neutralizes the slot without
+                // advancing `last_input_ms_ago`, so a newly connected idle pad reusing this slot
+                // will not falsely report controller activity.
+                self.session.clear_controller_active(*id);
             }
             self.channel.observe(&event);
             allowed.push(event);
@@ -436,14 +490,16 @@ impl Core {
             self.refresh_at = now + REFRESH;
             let started = Instant::now();
             if let Err(error) = sink.refresh() {
-                session.launch.warnings.event("input_pointer", format!("Pointer refresh failed ({error:#}); pointer updates may be missing. Unlock the desktop or reconnect."), EVENT_PERIOD);
+                tracing::warn!(error = %format!("{error:#}"), "pointer refresh failed");
+                session.launch.warnings.event("input_pointer", "Pointer refresh failed; pointer updates may be missing. Unlock the desktop or reconnect.", EVENT_PERIOD);
             }
             refreshed = started.elapsed();
         }
         self.summary.injected += events.len() as u64;
         let started = Instant::now();
         for error in sink.apply(&events) {
-            session.launch.warnings.event("input_injection", format!("Input injection failed ({error:#}); keyboard, mouse or controller actions may be missing. Unlock the desktop and check Windows input permissions."), EVENT_PERIOD);
+            tracing::warn!(error = %format!("{error:#}"), "input injection failed");
+            session.launch.warnings.event("input_injection", "Input injection failed; keyboard, mouse or controller actions may be missing. Unlock the desktop and check Windows input permissions.", EVENT_PERIOD);
         }
         let done = Instant::now();
         if done.saturating_duration_since(started) >= SLOW_APPLY {
@@ -475,17 +531,21 @@ impl Core {
         if self.session.stopping() {
             return false;
         }
+        // Synthetic 50 ms mouse-mode ticks replay cached stick state without new client messages,
+        // so they must not refresh `last_input_ms_ago`.
         let actions = self.pads.tick(now);
-        self.actions(actions, now);
+        self.actions(actions, now, false);
+        self.stale_watchdog(now);
         if let Some(sink) = &mut self.sink {
             for error in sink.follow_controllers(&self.session, now) {
-                self.session.launch.warnings.event("input_injection", format!("Input injection failed ({error:#}); keyboard, mouse or controller actions may be missing. Unlock the desktop and check Windows input permissions."), EVENT_PERIOD);
+                tracing::warn!(error = %format!("{error:#}"), "input injection failed");
+                self.session.launch.warnings.event("input_injection", "Input injection failed; keyboard, mouse or controller actions may be missing. Unlock the desktop and check Windows input permissions.", EVENT_PERIOD);
             }
         }
         let suspended = self.sink.as_ref().is_some_and(|sink| sink.game_suspended());
         if suspended && !self.was_suspended {
             let pad_actions = self.pads.release_all();
-            self.actions(pad_actions, now);
+            self.actions(pad_actions, now, false);
             self.release_held(now);
             let guests: Vec<u64> = self.guests.keys().copied().collect();
             for id in guests {
@@ -510,12 +570,14 @@ impl Core {
         if let Some(sink) = &mut self.sink {
             if suspended {
                 if let Err(error) = sink.flush_suspended() {
-                    self.session.launch.warnings.event("input_repeat", format!("Input release failed ({error:#}); held controls may not update. Unlock the desktop or reconnect."), EVENT_PERIOD);
+                    tracing::warn!(error = %format!("{error:#}"), "input release or repeat failed");
+                    self.session.launch.warnings.event("input_repeat", "Input release failed; held controls may not update. Unlock the desktop or reconnect.", EVENT_PERIOD);
                 }
             } else if sink.next_due().is_some_and(|due| now >= due)
                 && let Err(error) = sink.due()
             {
-                self.session.launch.warnings.event("input_repeat", format!("Input release or repeat failed ({error:#}); held controls may not update. Unlock the desktop or reconnect."), EVENT_PERIOD);
+                tracing::warn!(error = %format!("{error:#}"), "input release or repeat failed");
+                self.session.launch.warnings.event("input_repeat", "Input release or repeat failed; held controls may not update. Unlock the desktop or reconnect.", EVENT_PERIOD);
             }
         }
         if self.pads.active_mask() != 0 && now >= self.feedback_at {
@@ -551,6 +613,7 @@ impl Core {
                 want_position,
                 "WebRTC client-drawn cursor"
             );
+            self.session.wake_recovery();
             if !active {
                 self.cursor_images.clear();
                 self.last_cursor_shape = None;
@@ -694,6 +757,71 @@ impl Core {
         }
     }
 
+    fn owner_has_pads(&self) -> bool {
+        self.pads.active_mask() != 0
+            && self
+                .pads
+                .controller_ids()
+                .into_iter()
+                .any(|c| guest_of(c).is_none())
+    }
+
+    fn guest_has_pads(&self, tag: u16) -> bool {
+        self.pads.active_mask() != 0
+            && self
+                .pads
+                .controller_ids()
+                .into_iter()
+                .any(|c| guest_of(c).is_some_and(|(t, _)| t == tag))
+    }
+
+    /// Earliest instant at which the staleness watchdog can fire for one actor's channel, or
+    /// `None` when that channel currently holds nothing or has no timestamp to expire.
+    fn watchdog_due(
+        has_state: bool,
+        channel_at: Option<Instant>,
+        other_at: Option<Instant>,
+    ) -> Option<Instant> {
+        if !has_state {
+            return None;
+        }
+        let at = channel_at?;
+        let latest = other_at.map_or(at, |other| at.max(other));
+        Some((at + STALE_AFTER).max(latest + OVERALL_STALE_AFTER))
+    }
+
+    /// Earliest instant at which [`Self::stale_watchdog`] can fire for the owner or any guest.
+    fn stale_due(&self) -> Option<Instant> {
+        let owner_input = Self::watchdog_due(
+            !self.channel.held().is_empty(),
+            self.last_owner_input,
+            self.last_owner_gamepad,
+        );
+        let owner_gamepad = Self::watchdog_due(
+            self.owner_has_pads(),
+            self.last_owner_gamepad,
+            self.last_owner_input,
+        );
+        [owner_input, owner_gamepad]
+            .into_iter()
+            .chain(self.guests.values().flat_map(|g| {
+                [
+                    Self::watchdog_due(
+                        !g.channel.held().is_empty(),
+                        g.last_input_at,
+                        g.last_gamepad_at,
+                    ),
+                    Self::watchdog_due(
+                        self.guest_has_pads(g.tag),
+                        g.last_gamepad_at,
+                        g.last_input_at,
+                    ),
+                ]
+            }))
+            .flatten()
+            .min()
+    }
+
     /// How long the worker may sleep: None to wait for the next message.
     fn wait(&self, now: Instant) -> Option<Duration> {
         // An injector, a plugged pad or a held key is something to give up when the session
@@ -719,18 +847,102 @@ impl Core {
         } else {
             None
         };
+        // The staleness watchdog's deadlines: armed only for channels that currently hold state
+        // (held keys/buttons or active pads owned by that actor), at the exact instant both the
+        // channel window ([`STALE_AFTER`]) and the page's overall window ([`OVERALL_STALE_AFTER`])
+        // expire so `wait` never wakes before `stale_watchdog` can fire and clear the timestamp.
         let deadlines = [
             self.pads.next_tick(),
             self.sink.as_ref().and_then(|sink| sink.next_due()),
             (self.pads.active_mask() != 0).then_some(self.feedback_at),
             cursor_due,
             busy.then_some(now + STOP_POLL),
+            self.stale_due(),
         ];
         deadlines
             .into_iter()
             .flatten()
             .min()
             .map(|at| at.saturating_duration_since(now))
+    }
+
+    /// Let go of what a silent page still holds ([`STALE_AFTER`] on its own channel and
+    /// [`OVERALL_STALE_AFTER`] on every channel): held keys and buttons are released as on an
+    /// `input` channel close, and pads are neutralized (not unplugged, so the next state
+    /// message resumes them) through the gamepad machine's own release. A stationary mouse
+    /// hold generates no `input` events, so one channel's silence alone never releases while
+    /// the page's gamepad keepalives (250 ms) prove it alive; a page wedged on every channel
+    /// still has its holds released, slightly later. The shared pad release momentarily
+    /// neutralizes the other side's pads too; their next keepalive (250 ms) restores them,
+    /// while a key left held forever is the worse failure.
+    fn stale_watchdog(&mut self, now: Instant) {
+        fn stale(at: Option<Instant>, now: Instant) -> bool {
+            at.is_some_and(|at| now.saturating_duration_since(at) >= STALE_AFTER)
+        }
+        fn overall_stale(a: Option<Instant>, b: Option<Instant>, now: Instant) -> bool {
+            a.max(b)
+                .is_some_and(|at| now.saturating_duration_since(at) >= OVERALL_STALE_AFTER)
+        }
+        if !self.channel.held().is_empty()
+            && stale(self.last_owner_input, now)
+            && overall_stale(self.last_owner_input, self.last_owner_gamepad, now)
+        {
+            tracing::warn!(
+                "WebRTC input: no input or gamepad message for over two seconds; releasing held keys and buttons"
+            );
+            self.last_owner_input = None;
+            self.release_held(now);
+        }
+        let mut neutralize_pads = false;
+        if self.owner_has_pads()
+            && stale(self.last_owner_gamepad, now)
+            && overall_stale(self.last_owner_gamepad, self.last_owner_input, now)
+        {
+            tracing::warn!(
+                "WebRTC input: no gamepad or input message for over two seconds; neutralizing held pads"
+            );
+            self.last_owner_gamepad = None;
+            neutralize_pads = true;
+        }
+        let guest_ids: Vec<u64> = self.guests.keys().copied().collect();
+        for id in guest_ids {
+            let (tag, input_stale, gamepad_stale) = match self.guests.get(&id) {
+                Some(guest) => (
+                    guest.tag,
+                    !guest.channel.held().is_empty()
+                        && stale(guest.last_input_at, now)
+                        && overall_stale(guest.last_input_at, guest.last_gamepad_at, now),
+                    stale(guest.last_gamepad_at, now)
+                        && overall_stale(guest.last_gamepad_at, guest.last_input_at, now),
+                ),
+                None => continue,
+            };
+            if input_stale {
+                tracing::warn!(
+                    guest = id,
+                    "WebRTC input: a guest sent no input or gamepad message for over two seconds; releasing what it holds"
+                );
+                if let Some(guest) = self.guests.get_mut(&id) {
+                    guest.last_input_at = None;
+                }
+                self.guest_release(id, now);
+            }
+            let has_pads = self.guest_has_pads(tag);
+            if gamepad_stale && has_pads {
+                tracing::warn!(
+                    guest = id,
+                    "WebRTC input: a guest sent no gamepad or input message for over two seconds; neutralizing its pads"
+                );
+                if let Some(guest) = self.guests.get_mut(&id) {
+                    guest.last_gamepad_at = None;
+                }
+                neutralize_pads = true;
+            }
+        }
+        if neutralize_pads {
+            let actions = self.pads.release_all();
+            self.actions(actions, now, false);
+        }
     }
 
     /// The `input` channel closed: let go of every key and button the client holds.
@@ -751,7 +963,7 @@ impl Core {
         let ids = self.pads.controller_ids();
         if !ids.iter().any(|&id| guest_of(id).is_some()) {
             let actions = self.pads.close();
-            self.actions(actions, now);
+            self.actions(actions, now, false);
             return;
         }
         self.disconnect(ids.into_iter().filter(|&id| guest_of(id).is_none()), now);
@@ -762,14 +974,16 @@ impl Core {
         for id in ids {
             actions.extend(self.pads.disconnect(id).actions);
         }
-        self.actions(actions, now);
+        self.actions(actions, now, false);
     }
 
     /// Release everything and report. Safe to call twice.
     fn finish(&mut self, now: Instant) {
-        self.session.client_cursor.end(WEBRTC_CURSOR_OWNER);
+        if self.session.client_cursor.end(WEBRTC_CURSOR_OWNER) {
+            self.session.wake_recovery();
+        }
         let actions = self.pads.close();
-        self.actions(actions, now);
+        self.actions(actions, now, false);
         let guests: Vec<u64> = self.guests.keys().copied().collect();
         for id in guests {
             self.guest_release(id, now);
@@ -814,7 +1028,7 @@ pub fn spawn(h: Shared) -> Result<InputHandle> {
             return CoopSink::create(&h, session);
         }
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(fixture) = &h.reconnect_fixture {
+        if let Some(fixture) = h.reconnect_fixture() {
             let recorder = Recorder::for_fixture(fixture);
             return recorder.make();
         }

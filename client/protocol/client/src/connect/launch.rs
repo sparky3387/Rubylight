@@ -51,10 +51,6 @@ impl LaunchTarget {
     pub fn is_control_action(&self) -> bool {
         self.control != AppControl::None
     }
-
-    pub fn is_initialized(&self) -> bool {
-        self.app_id > 0 || !self.app_uuid.is_empty()
-    }
 }
 
 /// Transport abstraction allowing shared launch orchestration over either a direct

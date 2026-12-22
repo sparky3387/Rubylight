@@ -115,6 +115,69 @@ public class SettingsStructureTest {
         DisplayFrameRatePolicy.vrrOfferedOverride = null;
     }
 
+    @Test
+    public void essentialsEditTheExistingDefaultsAndCustomizationIsSeparate() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            settle(screen);
+            assertEquals("essentials", screen.section);
+            assertEquals(screen.getString(R.string.settings_defaults_scope), screen.contextLabel.getText());
+            StreamSettings.SettingsFragment landing = (StreamSettings.SettingsFragment) shown(screen);
+            PreferenceScreen page = landing.getPreferenceScreen();
+            assertNotNull(page.findPreference("list_resolution"));
+            assertNotNull(page.findPreference("list_fps"));
+            assertNotNull(page.findPreference("automatic_bitrate"));
+            assertNotNull(page.findPreference("controllers"));
+            assertNotNull(page.findPreference("list_audio_config"));
+            assertNotNull(page.findPreference("video_format"));
+            assertNotNull(page.findPreference("lower_bitrate"));
+            assertNotNull(page.findPreference("frame_pacing"));
+            assertNull(page.findPreference("list_mobile_bitrate_kbps"));
+            assertNull(page.findPreference("checkbox_vrr"));
+            assertNull(page.findPreference("stream_profiles"));
+            FoldPreference customize = (FoldPreference) page.findPreference("customize");
+            for (int i = 0; i < 2; i++) {
+                customize.getOnPreferenceClickListener().onPreferenceClick(customize);
+                assertNotNull(page.findPreference("custom_pc"));
+                assertNotNull(page.findPreference("custom_game"));
+                assertNotNull(page.findPreference("stream_profiles"));
+                customize.getOnPreferenceClickListener().onPreferenceClick(customize);
+                assertNull(page.findPreference("stream_profiles"));
+            }
+            Preference automatic = page.findPreference("automatic_bitrate");
+            assertNull(page.findPreference("seekbar_bitrate_kbps"));
+            assertTrue(automatic.getOnPreferenceChangeListener().onPreferenceChange(automatic, false));
+            settle(screen);
+            assertNotNull(landing.getPreferenceScreen().findPreference("seekbar_bitrate_kbps"));
+            assertTrue(automatic.getOnPreferenceChangeListener().onPreferenceChange(automatic, true));
+            settle(screen);
+            assertNull(landing.getPreferenceScreen().findPreference("seekbar_bitrate_kbps"));
+            ListPreference audio = (ListPreference) page.findPreference("list_audio_config");
+            String value = audio.getEntryValues()[1].toString();
+            audio.setValue(value);
+            settle(screen);
+            assertEquals(value, prefs().getString("list_audio_config", null));
+            assertEquals(value, ((ListPreference) open(screen, "audio").findPreference("list_audio_config")).getValue());
+        }
+    }
+
+    @Test
+    public void searchingEssentialsFindsTheOriginalRowOnceAndClearingReturnsToDefaults() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            settle(screen);
+            PreferenceScreen results = search(screen, "resolution").getPreferenceScreen();
+            int matches = 0;
+            for (int i = 0; i < results.getPreferenceCount(); i++) {
+                Preference item = results.getPreference(i);
+                if (item instanceof PreferenceGroup && ((PreferenceGroup) item).findPreference("search_result_list_resolution") != null) matches++;
+            }
+            assertEquals(1, matches);
+            assertNotNull(search(screen, "").getPreferenceScreen().findPreference("customize"));
+            assertEquals("essentials", screen.section);
+        }
+    }
+
     /** Video bitrate and Touch mode wrote their value under the title, the only rows that did. */
     @Test
     public void aRowHoldingOneValueSaysItAtItsEnd() {
@@ -136,6 +199,7 @@ public class SettingsStructureTest {
     public void overviewListsTheSectionsInOrder() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
+            screen.showSection(null);
             settle(screen);
             PreferenceScreen root = ((StreamSettings.RootFragment) shown(screen)).getPreferenceScreen();
             // Debug only on request (Show debug settings) or while one of its settings is changed.
@@ -156,6 +220,7 @@ public class SettingsStructureTest {
     public void profilesSitUnderThePresetsAndOpenTheirScreen() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
+            screen.showSection(null);
             settle(screen);
             PreferenceScreen root = ((StreamSettings.RootFragment) shown(screen)).getPreferenceScreen();
             Preference profiles = root.findPreference("stream_profiles");
@@ -235,13 +300,16 @@ public class SettingsStructureTest {
             assertEquals("keyboard_shortcuts_editor", keys(keyboard).get(keys(keyboard).size() - 1));
             PreferenceGroup usb = (PreferenceGroup) open(screen, "controller").findPreference("category_usb_controllers");
             assertEquals(Arrays.asList("checkbox_usb_driver", "checkbox_usb_bind_all", "checkbox_usb_dualsense",
-                    "checkbox_waveform_rumble_fallback", "checkbox_usb_switch_pro", "checkbox_usb_forwarding"), keys(usb));
+                    "checkbox_usb_switch_pro", "checkbox_usb_forwarding"), keys(usb));
             // DualSense haptics shows under the DualSense switch while that is on.
             prefs().edit().putBoolean("checkbox_usb_dualsense", true).commit();
             usb = (PreferenceGroup) open(screen, "controller").findPreference("category_usb_controllers");
             assertEquals(Arrays.asList("checkbox_usb_driver", "checkbox_usb_bind_all", "checkbox_usb_dualsense",
-                    "checkbox_usb_dualsense_haptics", "checkbox_waveform_rumble_fallback", "checkbox_usb_switch_pro",
+                    "checkbox_usb_dualsense_haptics", "checkbox_usb_switch_pro",
                     "checkbox_usb_forwarding"), keys(usb));
+            // The waveform-to-rumble fallback sits with audio-to-haptics, whose output it outranks (#339).
+            PreferenceGroup audio = (PreferenceGroup) open(screen, "audio").findPreference("category_audio_settings");
+            assertEquals("checkbox_waveform_rumble_fallback", keys(audio).get(keys(audio).size() - 1));
             // Sharper colored text is Video's one row for 4:4:4, native or packed.
             PreferenceGroup video = (PreferenceGroup) open(screen, "video").findPreference("category_basic_settings");
             assertTrue(keys(video).contains(StreamSettings.SHARP_COLOR_KEY));
@@ -401,6 +469,9 @@ public class SettingsStructureTest {
             vrr.setChecked(true);
             assertNull(display.findPreference("frame_pacing"));
             assertNull(display.findPreference("checkbox_reduce_refresh_rate"));
+            assertNull(open(controller.get(), "essentials").getPreferenceScreen().findPreference("frame_pacing"));
+            display = open(controller.get(), "display").getPreferenceScreen();
+            vrr = (SwitchPreference) display.findPreference("checkbox_vrr");
             vrr.setChecked(false);
             assertNotNull(display.findPreference("frame_pacing"));
             assertNotNull(display.findPreference("checkbox_reduce_refresh_rate"));

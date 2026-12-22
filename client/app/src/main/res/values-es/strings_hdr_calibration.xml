@@ -21,8 +21,6 @@
     <string name="hdr_calibration_reset_step">Restablecer paso</string>
     <string name="hdr_calibration_clear_saved">Borrar guardada</string>
     <string name="hdr_calibration_controls_hint">Izq./Der.: fino · Mantener, L1/R1 o −−/++: grueso · OK/A: siguiente · Atrás/B: anterior</string>
-    <string name="hdr_calibration_saved_toast">Calibración HDR guardada: %1$s</string>
-    <string name="hdr_calibration_cleared_toast">Calibración HDR guardada borrada</string>
     <string name="hdr_calibration_coarse_down_cd">Reducir mucho</string>
     <string name="hdr_calibration_fine_down_cd">Reducir</string>
     <string name="hdr_calibration_fine_up_cd">Aumentar</string>

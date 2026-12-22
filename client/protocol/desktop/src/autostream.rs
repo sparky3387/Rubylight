@@ -61,22 +61,36 @@ pub enum Step {
 
 impl Autostream {
     pub fn from_env() -> Option<Self> {
-        let target = std::env::var("NIGHTJAR_AUTOSTREAM").ok().filter(|v| !v.trim().is_empty())?;
+        let target = std::env::var("NIGHTJAR_AUTOSTREAM")
+            .ok()
+            .filter(|v| !v.trim().is_empty())?;
         let (address, port) = split_address(target.trim());
         Some(Self {
             address,
             port,
-            app: std::env::var("NIGHTJAR_AUTOSTREAM_APP").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "Desktop".into()),
-            seconds: std::env::var("NIGHTJAR_AUTOSTREAM_SECONDS").ok().and_then(|v| v.parse().ok()).filter(|s| *s > 0).unwrap_or(60),
-            pin: std::env::var("NIGHTJAR_AUTOSTREAM_PIN").ok().filter(|v| !v.is_empty()).unwrap_or_else(|| "1234".into()),
+            app: std::env::var("NIGHTJAR_AUTOSTREAM_APP")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "Desktop".into()),
+            seconds: std::env::var("NIGHTJAR_AUTOSTREAM_SECONDS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .filter(|s| *s > 0)
+                .unwrap_or(60),
+            pin: std::env::var("NIGHTJAR_AUTOSTREAM_PIN")
+                .ok()
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "1234".into()),
             host: None,
             paired_asked: false,
             apps_asked: false,
             launched: false,
             streaming: false,
             started: Instant::now(),
-            start_limit: std::env::var("NIGHTJAR_AUTOSTREAM_START_SECONDS").ok()
-                .and_then(|s| s.parse().ok()).filter(|&seconds| seconds > 0)
+            start_limit: std::env::var("NIGHTJAR_AUTOSTREAM_START_SECONDS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|&seconds| seconds > 0)
                 .map_or(START_LIMIT, Duration::from_secs),
             began: None,
             failed: false,
@@ -87,11 +101,14 @@ impl Autostream {
         use crate::hosts::Apps;
         // Discovery may merge the manual address into an existing PC after serverinfo
         // supplies its UUID. Follow that same address to the surviving record.
-        let host = hosts.get(self.host?).or_else(|| hosts.list.iter().find(|h| {
-            self.port.is_none_or(|p| h.record.http_port == p)
-                && std::iter::once(&h.record.address).chain(&h.record.other_addresses)
-                    .any(|a| a.eq_ignore_ascii_case(&self.address))
-        }))?;
+        let host = hosts.get(self.host?).or_else(|| {
+            hosts.list.iter().find(|h| {
+                self.port.is_none_or(|p| h.record.http_port == p)
+                    && std::iter::once(&h.record.address)
+                        .chain(&h.record.other_addresses)
+                        .any(|a| a.eq_ignore_ascii_case(&self.address))
+            })
+        })?;
         self.host = Some(host.id);
         Some(HostSeen {
             id: host.id,
@@ -100,7 +117,9 @@ impl Autostream {
             apps: match &host.apps {
                 Apps::NotLoaded => AppsSeen::NotLoaded,
                 Apps::Loading => AppsSeen::Loading,
-                Apps::Loaded(apps) => AppsSeen::Loaded(apps.iter().map(|app| (app.id, app.name.clone())).collect()),
+                Apps::Loaded(apps) => {
+                    AppsSeen::Loaded(apps.iter().map(|app| (app.id, app.name.clone())).collect())
+                }
                 Apps::Failed(e) => AppsSeen::Failed(e.clone()),
             },
         })
@@ -121,7 +140,8 @@ impl Autostream {
 
     /// Whether the stream, reconnects included, has run its time since it first began.
     pub fn ran_its_time(&self) -> bool {
-        self.began.is_some_and(|began| began.elapsed() >= self.length())
+        self.began
+            .is_some_and(|began| began.elapsed() >= self.length())
     }
 
     /// The stream ended, `planned` when it ran its time; whether the run goes on. Any other end
@@ -144,13 +164,24 @@ impl Autostream {
             return Step::Wait;
         }
         if self.started.elapsed() > self.start_limit {
-            return Step::Fail(if self.launched { "the stream did not start in time" } else { "no paired PC with the app in time" }.into());
+            return Step::Fail(
+                if self.launched {
+                    "the stream did not start in time"
+                } else {
+                    "no paired PC with the app in time"
+                }
+                .into(),
+            );
         }
         if self.launched {
             return Step::Wait;
         }
         let Some(host) = seen.host.as_ref().filter(|h| Some(h.id) == self.host) else {
-            return if self.host.is_none() { Step::AddHost } else { Step::Wait };
+            return if self.host.is_none() {
+                Step::AddHost
+            } else {
+                Step::Wait
+            };
         };
         if !host.answered || !seen.identity {
             return Step::Wait;
@@ -172,7 +203,10 @@ impl Autostream {
             }
             AppsSeen::NotLoaded | AppsSeen::Loading => Step::Wait,
             AppsSeen::Failed(e) => Step::Fail(format!("could not load the apps: {e}")),
-            AppsSeen::Loaded(apps) => match apps.iter().find(|(_, name)| name.eq_ignore_ascii_case(&self.app)) {
+            AppsSeen::Loaded(apps) => match apps
+                .iter()
+                .find(|(_, name)| name.eq_ignore_ascii_case(&self.app))
+            {
                 Some((id, _)) => {
                     self.launched = true;
                     self.started = Instant::now();
@@ -205,19 +239,42 @@ mod tests {
 
     fn auto() -> Autostream {
         Autostream {
-            address: "127.0.0.1".into(), port: Some(48123), app: "Desktop".into(), seconds: 60, pin: "1234".into(),
-            host: None, paired_asked: false, apps_asked: false, launched: false, streaming: false,
-            started: Instant::now(), start_limit: START_LIMIT, began: None, failed: false,
+            address: "127.0.0.1".into(),
+            port: Some(48123),
+            app: "Desktop".into(),
+            seconds: 60,
+            pin: "1234".into(),
+            host: None,
+            paired_asked: false,
+            apps_asked: false,
+            launched: false,
+            streaming: false,
+            started: Instant::now(),
+            start_limit: START_LIMIT,
+            began: None,
+            failed: false,
         }
     }
 
     fn seen(paired: bool, apps: AppsSeen) -> Seen {
-        Seen { identity: true, host: Some(HostSeen { id: 7, answered: true, paired, apps }), pair_error: false }
+        Seen {
+            identity: true,
+            host: Some(HostSeen {
+                id: 7,
+                answered: true,
+                paired,
+                apps,
+            }),
+            pair_error: false,
+        }
     }
 
     #[test]
     fn addresses_split_into_host_and_port() {
-        assert_eq!(split_address("127.0.0.1:48123"), ("127.0.0.1".into(), Some(48123)));
+        assert_eq!(
+            split_address("127.0.0.1:48123"),
+            ("127.0.0.1".into(), Some(48123))
+        );
         assert_eq!(split_address("pc.local"), ("pc.local".into(), None));
         assert_eq!(split_address("::1"), ("::1".into(), None));
     }
@@ -251,7 +308,14 @@ mod tests {
     #[test]
     fn it_adds_pairs_loads_and_launches_each_step_once() {
         let mut a = auto();
-        assert_eq!(a.next(&Seen { identity: true, host: None, pair_error: false }), Step::AddHost);
+        assert_eq!(
+            a.next(&Seen {
+                identity: true,
+                host: None,
+                pair_error: false
+            }),
+            Step::AddHost
+        );
         a.host_added(7);
         assert_eq!(a.next(&seen(false, AppsSeen::NotLoaded)), Step::Pair(7));
         assert_eq!(a.next(&seen(false, AppsSeen::NotLoaded)), Step::Wait);
@@ -266,7 +330,10 @@ mod tests {
     fn it_fails_loudly_on_a_missing_app_a_failed_pairing_or_a_slow_start() {
         let mut a = auto();
         a.host_added(7);
-        assert!(matches!(a.next(&seen(true, AppsSeen::Loaded(vec![(1, "Steam".into())]))), Step::Fail(_)));
+        assert!(matches!(
+            a.next(&seen(true, AppsSeen::Loaded(vec![(1, "Steam".into())]))),
+            Step::Fail(_)
+        ));
         let mut a = auto();
         a.host_added(7);
         let mut broken = seen(false, AppsSeen::NotLoaded);
@@ -276,7 +343,10 @@ mod tests {
         a.host_added(7);
         a.launched = true;
         a.started = Instant::now() - START_LIMIT - Duration::from_secs(1);
-        assert!(matches!(a.next(&seen(true, AppsSeen::NotLoaded)), Step::Fail(_)));
+        assert!(matches!(
+            a.next(&seen(true, AppsSeen::NotLoaded)),
+            Step::Fail(_)
+        ));
         a.streaming_began();
         assert_eq!(a.next(&seen(true, AppsSeen::NotLoaded)), Step::Wait);
     }
@@ -287,7 +357,10 @@ mod tests {
         let mut a = auto();
         a.streaming_began();
         assert!(!a.ran_its_time());
-        assert!(a.stream_ended(false, true), "a reconnect on its way keeps the run going");
+        assert!(
+            a.stream_ended(false, true),
+            "a reconnect on its way keeps the run going"
+        );
         assert!(!a.failed);
         let first = Instant::now() - Duration::from_secs(50);
         a.began = Some(first);

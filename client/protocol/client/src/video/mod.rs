@@ -4,7 +4,7 @@
 //! Ported from moonlight-common-c (GPL-3.0, Cameron Gutman and contributors):
 //! `VideoStream.c` (receive and decryption), `RtpVideoQueue.c` and `VideoDepacketizer.c`, with
 //! Nightjar's patches and its `android_rtp_video.c` and `android_depacketizer.c` wrappers
-//! (PyroWave records). The behaviour matches that C exactly; `protocol/difftest` checks it.
+//! (PyroWave records). Golden tests track the intentional recovery differences.
 //!
 //! [`VideoReceiver`] has no sockets or threads. Feed it each datagram with its receive time;
 //! it hands completed frames and control-stream signals to a [`VideoSink`].
@@ -135,6 +135,9 @@ pub struct Frame {
     /// True when the frame header marked type `5` (first frame after reference invalidation /
     /// acked LTR repair anchor).
     pub after_invalidation: bool,
+    /// True when the wire packet header marked this frame as a long-term reference (`0x01`)
+    /// awaiting decoder confirmation (`0x0350` `SS_LTR_FRAME_ACK`).
+    pub ltr: bool,
     /// Host processing latency in 1/10 ms; zero when the host does not report it.
     pub host_processing_latency: u16,
     /// Receive time of the frame's first FEC block, in the caller's microsecond clock.
@@ -175,7 +178,9 @@ impl Frame {
     /// Each buffer's type and bytes, in order.
     pub fn buffer_slices(&self) -> impl Iterator<Item = (BufferType, &[u8])> {
         let data = self.data.as_slice();
-        self.buffers.iter().map(move |b| (b.kind, &data[b.range.clone()]))
+        self.buffers
+            .iter()
+            .map(move |b| (b.kind, &data[b.range.clone()]))
     }
 }
 
@@ -427,11 +432,7 @@ impl Packet {
 }
 
 fn rtp_data_offset(header: u8) -> usize {
-    if header & FLAG_EXTENSION != 0 {
-        16
-    } else {
-        12
-    }
+    if header & FLAG_EXTENSION != 0 { 16 } else { 12 }
 }
 
 const FLAG_EXTENSION: u8 = 0x10;
@@ -452,7 +453,7 @@ fn is_before24(x: u32, y: u32) -> bool {
     (x.wrapping_sub(y) & 0xFF_FFFF) > 0x7F_FFFF
 }
 
-fn is_before32(x: u32, y: u32) -> bool {
+pub(crate) fn is_before32(x: u32, y: u32) -> bool {
     x.wrapping_sub(y) > 0x7FFF_FFFF
 }
 
@@ -511,6 +512,10 @@ struct Io<'a, S: VideoSink> {
 /// turning into false `NOT_RECEIVED` (`0xFFFF`) entries.
 const ENCRYPTED_FEEDBACK_TRAILING_FRAMES: u32 = 16;
 
+/// One ordinary socket batch at most, with a fixed deadline across short reads.
+const LOOKAHEAD_PACKETS: usize = 64;
+const REORDER_GRACE_US: u64 = 1_000;
+
 /// Per-stream GF(2^16) reassembly state when `x-rl-video.fecGf16:1` was negotiated.
 #[derive(Default)]
 struct Gf16Receive {
@@ -521,9 +526,18 @@ struct Gf16Receive {
     rtp_timestamp: u32,
     extra_flags: u8,
     blocks_seen: u64,
+    block_count: u8,
     data_shards: u32,
     parity_shards: u32,
+    received_data_shards: u32,
+    received_parity_shards: u32,
     arrived_shards: u32,
+    fec_percentage: u8,
+    highest_seq: u16,
+    next_contiguous_seq: u16,
+    missing_before_highest: u32,
+    has_seq: bool,
+    fast_seq_path: bool,
 }
 
 /// The video receive path of one stream.
@@ -533,6 +547,14 @@ pub struct VideoReceiver {
     depacketizer: Depacketizer,
     decryptor: Option<decrypt::Decryptor>,
     gf16: Option<Gf16Receive>,
+    /// Authenticated packets that would retire an unfinished block or frame, kept sorted in
+    /// descending `(frame, block)` order (with earlier arrivals closer to the back) so popping
+    /// the next packet to feed is O(1) with exact FIFO tie-breaking.
+    /// Count and tally each only on arrival, never again when draining it.
+    lookahead: Vec<Packet>,
+    /// Earliest `receive_time_us` currently in `lookahead`, and how many packets share it.
+    lookahead_oldest_us: Option<u64>,
+    lookahead_oldest_count: usize,
     pools: Pools,
     stats: VideoStats,
     /// Arrival feedback (0x5547) while the host takes it.
@@ -546,6 +568,9 @@ impl VideoReceiver {
             depacketizer: Depacketizer::new(&config),
             decryptor: config.encryption_key.as_ref().map(decrypt::Decryptor::new),
             gf16: None,
+            lookahead: Vec::with_capacity(LOOKAHEAD_PACKETS),
+            lookahead_oldest_us: None,
+            lookahead_oldest_count: 0,
             pools: Pools {
                 packet_size: config.packet_size,
                 packets: Vec::new(),
@@ -560,7 +585,13 @@ impl VideoReceiver {
     /// Enables GF(2^16) Leopard-RS reassembly for a stream that negotiated `x-rl-video.fecGf16:1`.
     pub fn enable_gf16(&mut self) {
         let gf16 = self.gf16.get_or_insert_with(Gf16Receive::default);
-        gf16.assembler.set_capture_timing(self.config.capture_timing);
+        gf16.assembler
+            .set_capture_timing(self.config.capture_timing);
+        if self.config.pyrowave_records {
+            gf16.assembler.set_pyrowave_records(usize::from(
+                rubylight_protocol::video_packet::MAX_VIDEO_PACKET,
+            ));
+        }
         self.depacketizer.enable_gf16();
     }
 
@@ -594,8 +625,164 @@ impl VideoReceiver {
     }
 
     /// Processes one datagram from the video socket received at `now_us` (any monotonic
-    /// microsecond clock; it also stamps completed frames).
+    /// microsecond clock that also stamps completed frames). If the socket goes idle,
+    /// call [`Self::expire_reorder`] at [`Self::reorder_deadline_us`].
     pub fn receive(&mut self, datagram: &[u8], now_us: u64, sink: &mut impl VideoSink) {
+        self.receive_in_batch(datagram, now_us, true, sink);
+    }
+
+    /// One packet from a socket read. Check for speculative loss only after all the
+    /// queued packets, including when a duplicate ends the read.
+    pub(crate) fn receive_in_batch(
+        &mut self,
+        datagram: &[u8],
+        now_us: u64,
+        last: bool,
+        sink: &mut impl VideoSink,
+    ) {
+        let mut packet = Some(datagram);
+        while self.receive_step(packet.take(), now_us, last, false, sink) {}
+    }
+
+    /// The next deadline on the receive clock, if any. An idle desktop must still
+    /// release a held recovery frame and report a persistent gap promptly.
+    pub fn reorder_deadline_us(&self) -> Option<u64> {
+        self.lookahead_oldest_us
+            .map(|t| t.saturating_add(REORDER_GRACE_US))
+            .into_iter()
+            .chain(self.queue.recovery_deadline_us())
+            .min()
+    }
+
+    /// Process any outstanding reorder timeout when the socket goes idle.
+    pub fn expire_reorder(&mut self, now_us: u64, sink: &mut impl VideoSink) {
+        while self.receive_step(None, now_us, true, true, sink) {}
+    }
+
+    fn would_retire(&self, pkt: &[u8]) -> bool {
+        if let Some(gf16) = &self.gf16
+            && Self::is_gf16_packet(pkt)
+        {
+            return gf16.assembler.would_retire_frame(le32(pkt, 20));
+        }
+        self.queue.would_retire_block(pkt)
+    }
+
+    /// Old packets sort first for recycling, even at frame-number wrap. The
+    /// GF16 assembler accepts all blocks of the same frame in arrival order.
+    fn packet_order(packet: &Packet, current_frame: u32, is_gf16: bool) -> (i32, u8) {
+        let pkt = &packet.buf[..packet.len];
+        let (frame, block) = if is_gf16 && Self::is_gf16_packet(pkt) {
+            (le32(pkt, 20), 0)
+        } else {
+            let offset = packet.data_offset();
+            (le32(pkt, offset + 4), (pkt[offset + 11] >> 4) & 3)
+        };
+        (frame.wrapping_sub(current_frame) as i32, block)
+    }
+
+    fn push_lookahead(&mut self, packet: Packet) {
+        let current = self.current_frame_number();
+        let is_gf16 = self.gf16.is_some();
+        let order = Self::packet_order(&packet, current, is_gf16);
+        let recv_us = packet.receive_time_us;
+        // Descending order: equal keys insert to the left of older arrivals so `pop()`
+        // returns the earliest `(frame, block)` and preserves FIFO order within each.
+        let pos = self
+            .lookahead
+            .partition_point(|p| Self::packet_order(p, current, is_gf16) > order);
+        self.lookahead.insert(pos, packet);
+        match self.lookahead_oldest_us {
+            Some(old) if recv_us < old => {
+                self.lookahead_oldest_us = Some(recv_us);
+                self.lookahead_oldest_count = 1;
+            }
+            Some(old) if recv_us == old => {
+                self.lookahead_oldest_count += 1;
+            }
+            None => {
+                self.lookahead_oldest_us = Some(recv_us);
+                self.lookahead_oldest_count = 1;
+            }
+            _ => {}
+        }
+    }
+
+    fn pop_lookahead(&mut self) -> Option<Packet> {
+        let packet = self.lookahead.pop()?;
+        if self.lookahead.is_empty() {
+            self.lookahead_oldest_us = None;
+            self.lookahead_oldest_count = 0;
+        } else if self.lookahead_oldest_us == Some(packet.receive_time_us) {
+            self.lookahead_oldest_count -= 1;
+            if self.lookahead_oldest_count == 0 {
+                let mut oldest = u64::MAX;
+                let mut count = 0usize;
+                for p in &self.lookahead {
+                    if p.receive_time_us < oldest {
+                        oldest = p.receive_time_us;
+                        count = 1;
+                    } else if p.receive_time_us == oldest {
+                        count += 1;
+                    }
+                }
+                self.lookahead_oldest_us = Some(oldest);
+                self.lookahead_oldest_count = count;
+            }
+        }
+        Some(packet)
+    }
+
+    /// Pause at a frame boundary so the session can apply decoder feedback before
+    /// processing another buffered frame. Resume with no datagram and the same clock.
+    pub(crate) fn receive_step(
+        &mut self,
+        datagram: Option<&[u8]>,
+        now_us: u64,
+        last: bool,
+        idle: bool,
+        sink: &mut impl VideoSink,
+    ) -> bool {
+        let completed = self.stats.frames_completed;
+        if let Some(datagram) = datagram {
+            self.receive_packet(datagram, now_us, sink);
+        }
+        while let Some(oldest_us) = self.lookahead_oldest_us {
+            if self.stats.frames_completed != completed {
+                return true;
+            }
+            let packet = self.lookahead.last().expect("non-empty with oldest_us");
+            if self.lookahead.len() < LOOKAHEAD_PACKETS
+                && (!last || now_us.saturating_sub(oldest_us) < REORDER_GRACE_US)
+                && self.would_retire(&packet.buf[..packet.len])
+            {
+                break;
+            }
+            let packet = self.pop_lookahead().expect("checked non-empty");
+            self.submit_packet(packet, now_us, sink);
+        }
+        if last {
+            // Give datagrams stamped exactly at the deadline priority over the timer.
+            self.predict_loss(now_us, REORDER_GRACE_US + u64::from(!idle), sink);
+        }
+        false
+    }
+
+    fn predict_loss(&mut self, now_us: u64, grace_us: u64, sink: &mut impl VideoSink) {
+        let mut io = Io {
+            sink,
+            pools: &mut self.pools,
+            stats: &mut self.stats,
+            now_us,
+        };
+        self.queue
+            .predict_loss(&mut self.depacketizer, &mut io, grace_us);
+    }
+
+    fn receive_packet(&mut self, datagram: &[u8], now_us: u64, sink: &mut impl VideoSink) {
+        if rubylight_protocol::wifi_keepawake::is_datagram(datagram) {
+            return;
+        }
         self.stats.packets_received += 1;
         let datagram = &datagram[..datagram.len().min(self.max_datagram_size())];
         let header = if self.decryptor.is_some() {
@@ -615,8 +802,9 @@ impl VideoReceiver {
                     sink.signal(VideoSignal::TransportFeedback(report));
                 }
             }
-            if self.gf16.is_some() && Self::is_gf16_packet(datagram) {
-                self.receive_gf16(datagram, now_us, sink);
+            if self.gf16.is_some() && Self::is_gf16_packet(datagram) && !self.would_retire(datagram)
+            {
+                self.receive_gf16(datagram, now_us, now_us, sink);
                 return;
             }
             if self.gf16.is_none() && self.queue.rejects_datagram(datagram) {
@@ -627,27 +815,28 @@ impl VideoReceiver {
             // decryption whenever arrival feedback does not need to authenticate and tally them.
             let clear_frame = le32(datagram, 12);
             if let Some(gf16) = self.gf16.as_ref() {
-                if self.feedback.is_none()
-                    && clear_frame != 0
-                    && gf16.assembler.rejects_frame(clear_frame)
-                {
-                    return;
+                if clear_frame != 0 {
+                    let drop_pre_decrypt = if self.feedback.is_none() {
+                        gf16.assembler.rejects_frame(clear_frame)
+                    } else {
+                        gf16.assembler.current_frame().is_some_and(|current| {
+                            is_before32(clear_frame, current)
+                                && current.wrapping_sub(clear_frame)
+                                    > ENCRYPTED_FEEDBACK_TRAILING_FRAMES
+                        })
+                    };
+                    if drop_pre_decrypt {
+                        return;
+                    }
                 }
             } else if clear_frame != 0
                 && is_before32(clear_frame, self.queue.current_frame_number())
                 && (self.feedback.is_none()
-                    || self
-                        .queue
-                        .current_frame_number()
-                        .wrapping_sub(clear_frame)
+                    || self.queue.current_frame_number().wrapping_sub(clear_frame)
                         > ENCRYPTED_FEEDBACK_TRAILING_FRAMES)
             {
                 return;
             }
-        }
-        if self.decryptor.is_none() && self.gf16.is_some() && Self::is_gf16_packet(datagram) {
-            self.receive_gf16(datagram, now_us, sink);
-            return;
         }
         let mut buf = self.pools.packet();
         let len = if let Some(decryptor) = &self.decryptor {
@@ -659,12 +848,20 @@ impl VideoReceiver {
                             sink.signal(VideoSignal::TransportFeedback(report));
                         }
                     }
-                    let clear_frame = le32(datagram, 12);
-                    let drop_after_tally = if let Some(gf16) = self.gf16.as_ref() {
-                        clear_frame != 0 && gf16.assembler.rejects_frame(clear_frame)
+                    // Authenticate the frame index from the decrypted RTP payload rather than the
+                    // unauthenticated cleartext `datagram[12..16]` header so tampering cannot cause
+                    // a live packet to be acknowledged by TransportFeedback and then silently dropped.
+                    let auth_frame = if len > 0 {
+                        let off = rtp_data_offset(buf[0]) + 4;
+                        if len >= off + 4 { le32(&buf, off) } else { 0 }
                     } else {
-                        clear_frame != 0
-                            && is_before32(clear_frame, self.queue.current_frame_number())
+                        0
+                    };
+                    let drop_after_tally = if let Some(gf16) = self.gf16.as_ref() {
+                        auth_frame != 0 && gf16.assembler.rejects_frame(auth_frame)
+                    } else {
+                        auth_frame != 0
+                            && is_before32(auth_frame, self.queue.current_frame_number())
                     };
                     if drop_after_tally {
                         self.pools.recycle_packet(buf);
@@ -682,21 +879,30 @@ impl VideoReceiver {
             buf[..datagram.len()].copy_from_slice(datagram);
             datagram.len()
         };
-        if self.gf16.is_some() && Self::is_gf16_packet(&buf[..len]) {
-            self.receive_gf16(&buf[..len], now_us, sink);
-            self.pools.recycle_packet(buf);
-            return;
-        }
         let packet = Packet {
             seq: u16::from_be_bytes([buf[2], buf[3]]),
             timestamp: u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]),
             buf,
             len,
-            receive_time_us: 0,
+            receive_time_us: now_us,
             presentation_time_us: 0,
             rtp_timestamp: 0,
             is_parity: false,
         };
+        if self.would_retire(&packet.buf[..len]) {
+            self.push_lookahead(packet);
+        } else {
+            self.submit_packet(packet, now_us, sink);
+        }
+    }
+
+    fn submit_packet(&mut self, packet: Packet, now_us: u64, sink: &mut impl VideoSink) {
+        let pkt = &packet.buf[..packet.len];
+        if self.gf16.is_some() && Self::is_gf16_packet(pkt) {
+            self.receive_gf16(pkt, packet.receive_time_us, now_us, sink);
+            self.pools.recycle_packet(packet.buf);
+            return;
+        }
         let mut io = Io {
             sink,
             pools: &mut self.pools,
@@ -718,50 +924,217 @@ impl VideoReceiver {
                 != 0
     }
 
-    fn receive_gf16(&mut self, pkt: &[u8], now_us: u64, sink: &mut impl VideoSink) {
+    #[allow(clippy::too_many_arguments)]
+    fn build_gf16_fec_status(
+        frame_index: u32,
+        mut data_shards: u32,
+        parity_shards: u32,
+        mut received_data: u32,
+        mut received_parity: u32,
+        blocks_seen: u64,
+        block_count: u8,
+        missing_before_highest: u32,
+        highest_seq: u16,
+        next_contiguous_seq: u16,
+        fec_percentage: u8,
+        recovered: usize,
+        unrecovered: bool,
+    ) -> FecStatus {
+        if unrecovered {
+            let seen_blocks = blocks_seen.count_ones();
+            let total_blocks = u32::from(block_count.max(1));
+            if seen_blocks < total_blocks {
+                let unseen = total_blocks - seen_blocks;
+                let avg_block_data = (data_shards / seen_blocks.max(1)).max(1);
+                data_shards = data_shards.saturating_add(unseen.saturating_mul(avg_block_data));
+            }
+        }
+        let total_data = data_shards.clamp(1, u32::from(u16::MAX));
+        let total_parity = parity_shards.min(u32::from(u16::MAX));
+        if data_shards > u32::from(u16::MAX) {
+            received_data = ((u64::from(received_data) * u64::from(total_data))
+                / u64::from(data_shards)) as u32;
+            if parity_shards > u32::from(u16::MAX) {
+                received_parity = ((u64::from(received_parity) * u64::from(total_parity))
+                    / u64::from(parity_shards)) as u32;
+            }
+        }
+        received_data = received_data.min(total_data);
+        received_parity = received_parity.min(total_parity);
+        if unrecovered && received_data.saturating_add(received_parity) >= total_data {
+            let max_received = total_data - 1;
+            if received_data > max_received {
+                received_data = max_received;
+                received_parity = 0;
+            } else {
+                received_parity = max_received - received_data;
+            }
+        } else if recovered > 0 {
+            if received_data >= total_data {
+                received_data = total_data - 1;
+            }
+            if received_data.saturating_add(received_parity) < total_data {
+                let need = total_data - received_data;
+                received_parity = need.min(total_parity);
+                if received_data.saturating_add(received_parity) < total_data {
+                    received_data = total_data - received_parity;
+                }
+            }
+        }
+        let total = total_data + total_parity;
+        let received = received_data + received_parity;
+        let mut missing = missing_before_highest;
+        if recovered > 0 && missing == 0 {
+            missing = total_data - received_data;
+        }
+        let missing = missing
+            .min(total.saturating_sub(received))
+            .min(u32::from(u16::MAX)) as u16;
+        let max_span = total.min(u32::from(u16::MAX));
+        let span = u32::from(
+            highest_seq
+                .wrapping_add(1)
+                .wrapping_sub(next_contiguous_seq),
+        );
+        let next_contiguous = if span <= max_span {
+            next_contiguous_seq
+        } else {
+            highest_seq.wrapping_add(1).wrapping_sub(max_span as u16)
+        };
+        FecStatus {
+            frame_index,
+            highest_received_sequence: highest_seq,
+            next_contiguous_sequence: next_contiguous,
+            missing_before_highest: missing,
+            total_data_packets: total_data as u16,
+            total_parity_packets: total_parity as u16,
+            received_data_packets: received_data as u16,
+            received_parity_packets: received_parity as u16,
+            fec_percentage,
+            block_index: 0,
+            block_count: 1,
+        }
+    }
+
+    fn receive_gf16(
+        &mut self,
+        pkt: &[u8],
+        arrival_us: u64,
+        now_us: u64,
+        sink: &mut impl VideoSink,
+    ) {
         let Some(gf16) = self.gf16.as_mut() else {
             return;
         };
         let prev_frame = gf16.current_frame;
         let prev_dropped = gf16.assembler.frames_dropped;
+        let prev_block_count = gf16.block_count;
+        let prev_blocks_seen = gf16.blocks_seen;
         let prev_data = gf16.data_shards;
         let prev_parity = gf16.parity_shards;
+        let prev_received_data = gf16.received_data_shards;
+        let prev_received_parity = gf16.received_parity_shards;
         let prev_arrived = gf16.arrived_shards;
+        let prev_fec_percentage = gf16.fec_percentage;
+        let prev_highest_seq = gf16.highest_seq;
+        let prev_next_contiguous = gf16.next_contiguous_seq;
+        let prev_missing = gf16.missing_before_highest;
         let parsed_header = rubylight_protocol::fec_gf16::parse_packet(pkt).map(|(h, _)| h);
         // Validate and ingest the shard BEFORE mutating `Gf16Receive` metadata so a malformed
         // or bogus-frame packet cannot poison `current_frame`, timestamps, or `extra_flags`.
         let pushed = gf16.assembler.push_into(pkt, &mut gf16.frame_buf);
+        let assembler_frame = gf16.assembler.current_frame();
+        if pushed.is_err() && assembler_frame == prev_frame {
+            return;
+        }
         let mut io = Io {
             sink,
             pools: &mut self.pools,
             stats: &mut self.stats,
             now_us,
         };
-        if let Ok(completed) = pushed {
-            let frame_index = le32(pkt, 20);
-            if prev_frame.is_none_or(|cur| is_before32(cur, frame_index)) {
-                gf16.current_frame = Some(frame_index);
-                gf16.first_receive_us = now_us;
-                gf16.rtp_timestamp = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
-                gf16.extra_flags = 0;
-                gf16.blocks_seen = 0;
-                gf16.data_shards = 0;
-                gf16.parity_shards = 0;
-                gf16.arrived_shards = 0;
-                io.sink.signal(VideoSignal::FrameSeen { frame: frame_index });
+        let frame_index = le32(pkt, 20);
+        if assembler_frame == Some(frame_index)
+            && prev_frame.is_none_or(|cur| is_before32(cur, frame_index))
+        {
+            if gf16.assembler.frames_dropped > prev_dropped {
+                if let Some(dropped_frame) = prev_frame {
+                    if prev_data > 0 {
+                        io.sink
+                            .signal(VideoSignal::FecStatus(Self::build_gf16_fec_status(
+                                dropped_frame,
+                                prev_data,
+                                prev_parity,
+                                prev_received_data,
+                                prev_received_parity,
+                                prev_blocks_seen,
+                                prev_block_count,
+                                prev_missing,
+                                prev_highest_seq,
+                                prev_next_contiguous,
+                                prev_fec_percentage,
+                                0,
+                                true,
+                            )));
+                    }
+                    let total = prev_data.saturating_add(prev_parity);
+                    io.sink.signal(VideoSignal::FecBlock(FecBlock {
+                        frame: dropped_frame,
+                        block_index: 0,
+                        block_count: 1,
+                        data_shards: prev_data,
+                        parity_shards: prev_parity,
+                        arrived_shards: prev_arrived,
+                        missing_shards: total.saturating_sub(prev_arrived),
+                        unrecovered: true,
+                    }));
+                    self.depacketizer.notify_frame_lost(
+                        frame_index.wrapping_sub(1),
+                        false,
+                        &mut io,
+                    );
+                }
+            } else if let Some(prev) = prev_frame
+                && frame_index != prev.wrapping_add(1)
+            {
+                self.depacketizer
+                    .notify_frame_lost(frame_index.wrapping_sub(1), false, &mut io);
             }
-            if gf16.current_frame == Some(frame_index) {
+            gf16.current_frame = Some(frame_index);
+            gf16.first_receive_us = arrival_us;
+            gf16.rtp_timestamp = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+            gf16.extra_flags = 0;
+            gf16.blocks_seen = 0;
+            gf16.block_count = parsed_header.map_or(1, |h| h.block_count);
+            gf16.data_shards = 0;
+            gf16.parity_shards = 0;
+            gf16.received_data_shards = 0;
+            gf16.received_parity_shards = 0;
+            gf16.arrived_shards = 0;
+            gf16.fec_percentage = ((le32(pkt, 28) >> 4) & 0xFF) as u8;
+            gf16.highest_seq = 0;
+            gf16.next_contiguous_seq = 0;
+            gf16.missing_before_highest = 0;
+            gf16.has_seq = false;
+            gf16.fast_seq_path = false;
+            io.sink
+                .signal(VideoSignal::FrameSeen { frame: frame_index });
+        }
+        if gf16.current_frame == Some(frame_index) {
+            let (data_shards, parity_shards, recv_data, recv_parity) =
+                gf16.assembler.shard_counts();
+            let arrived = recv_data.saturating_add(recv_parity);
+            if arrived > gf16.arrived_shards {
                 gf16.extra_flags |= pkt[25];
-                gf16.arrived_shards = gf16.arrived_shards.saturating_add(1);
+                gf16.data_shards = data_shards;
+                gf16.parity_shards = parity_shards;
+                gf16.received_data_shards = recv_data;
+                gf16.received_parity_shards = recv_parity;
+                gf16.arrived_shards = arrived;
                 if let Some(header) = parsed_header {
                     let bit = 1u64.checked_shl(u32::from(header.block_index)).unwrap_or(0);
                     if bit != 0 && gf16.blocks_seen & bit == 0 {
                         gf16.blocks_seen |= bit;
-                        gf16.data_shards =
-                            gf16.data_shards.saturating_add(u32::from(header.data_shards));
-                        gf16.parity_shards = gf16
-                            .parity_shards
-                            .saturating_add(u32::from(header.parity_shards));
                         io.stats.packet_count_video = io
                             .stats
                             .packet_count_video
@@ -772,46 +1145,80 @@ impl VideoReceiver {
                             .wrapping_add(u32::from(header.parity_shards));
                     }
                 }
+                let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+                if !gf16.has_seq {
+                    let shard_offset = parsed_header.map_or(0, |h| h.shard_index);
+                    let block_lowest = seq.wrapping_sub(shard_offset);
+                    gf16.highest_seq = seq;
+                    if parsed_header.is_some_and(|h| h.block_index == 0) {
+                        gf16.next_contiguous_seq = if shard_offset == 0 {
+                            seq.wrapping_add(1)
+                        } else {
+                            block_lowest
+                        };
+                        gf16.fast_seq_path = shard_offset == 0;
+                    } else {
+                        gf16.next_contiguous_seq = block_lowest;
+                        gf16.fast_seq_path = false;
+                    }
+                    gf16.missing_before_highest = u32::from(shard_offset);
+                    gf16.has_seq = true;
+                } else if gf16.fast_seq_path && seq == gf16.next_contiguous_seq {
+                    gf16.next_contiguous_seq = seq.wrapping_add(1);
+                    gf16.highest_seq = seq;
+                } else {
+                    gf16.fast_seq_path = false;
+                    if is_before16(gf16.highest_seq.into(), seq.into()) {
+                        let gap = u32::from(seq.wrapping_sub(gf16.highest_seq).wrapping_sub(1));
+                        gf16.missing_before_highest =
+                            gf16.missing_before_highest.saturating_add(gap);
+                        gf16.highest_seq = seq;
+                    } else {
+                        gf16.missing_before_highest = gf16.missing_before_highest.saturating_sub(1);
+                    }
+                }
             }
-            if gf16.assembler.frames_dropped > prev_dropped
-                && let Some(dropped_frame) = prev_frame
-            {
-                let total = prev_data.saturating_add(prev_parity);
-                io.sink.signal(VideoSignal::FecBlock(FecBlock {
-                    frame: dropped_frame,
-                    block_index: 0,
-                    block_count: 1,
-                    data_shards: prev_data,
-                    parity_shards: prev_parity,
-                    arrived_shards: prev_arrived,
-                    missing_shards: total.saturating_sub(prev_arrived),
-                    unrecovered: true,
-                }));
-                self.depacketizer
-                    .notify_frame_lost(dropped_frame, false, &mut io);
+        }
+        if let Ok(Some(mut gf_frame)) = pushed {
+            io.stats.packets_recovered += gf_frame.recovered as u64;
+            if (gf_frame.recovered > 0 || gf16.missing_before_highest > 0) && gf16.data_shards > 0 {
+                io.sink
+                    .signal(VideoSignal::FecStatus(Self::build_gf16_fec_status(
+                        gf_frame.frame_index,
+                        gf16.data_shards,
+                        gf16.parity_shards,
+                        gf16.received_data_shards,
+                        gf16.received_parity_shards,
+                        gf16.blocks_seen,
+                        gf16.block_count,
+                        gf16.missing_before_highest,
+                        gf16.highest_seq,
+                        gf16.next_contiguous_seq,
+                        gf16.fec_percentage,
+                        gf_frame.recovered,
+                        false,
+                    )));
             }
-            if let Some(mut gf_frame) = completed {
-                io.stats.packets_recovered += gf_frame.recovered as u64;
-                io.sink.signal(VideoSignal::FecBlock(FecBlock {
-                    frame: gf_frame.frame_index,
-                    block_index: 0,
-                    block_count: 1,
-                    data_shards: gf16.data_shards,
-                    parity_shards: gf16.parity_shards,
-                    arrived_shards: gf16.arrived_shards,
-                    missing_shards: gf_frame.recovered as u32,
-                    unrecovered: false,
-                }));
-                self.depacketizer.process_gf16_frame(
-                    &mut gf_frame,
-                    gf16.extra_flags,
-                    gf16.first_receive_us,
-                    gf16.rtp_timestamp,
-                    &mut io,
-                );
-                gf16.frame_buf = gf_frame.data;
-                gf16.frame_buf.clear();
-            }
+            io.sink.signal(VideoSignal::FecBlock(FecBlock {
+                frame: gf_frame.frame_index,
+                block_index: 0,
+                block_count: 1,
+                data_shards: gf16.data_shards,
+                parity_shards: gf16.parity_shards,
+                arrived_shards: gf16.arrived_shards,
+                missing_shards: gf_frame.recovered as u32,
+                unrecovered: false,
+            }));
+            self.depacketizer.process_gf16_frame_with_envelope(
+                &mut gf_frame,
+                gf16.extra_flags,
+                gf16.first_receive_us,
+                gf16.rtp_timestamp,
+                gf16.assembler.last_frame_enveloped(),
+                &mut io,
+            );
+            gf16.frame_buf = gf_frame.data;
+            gf16.frame_buf.clear();
         }
     }
 
@@ -859,6 +1266,13 @@ impl VideoReceiver {
             .as_ref()
             .and_then(|g| g.current_frame)
             .unwrap_or_else(|| self.queue.current_frame_number())
+    }
+
+    /// The first lost/unconfirmed frame number recorded when `stats.frame_drops` last incremented.
+    /// Every intact frame already handed to the decode queue before that loss is strictly before
+    /// this number (under [`is_before32`]).
+    pub(crate) fn last_drop_boundary(&self) -> Option<u32> {
+        self.depacketizer.last_drop_boundary()
     }
 
     pub fn stats(&self) -> VideoStats {

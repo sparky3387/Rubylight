@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -47,6 +49,17 @@ class GenWebosRepoTest(unittest.TestCase):
             text=True,
         )
         return out_dir / f"com.butterpollo.nightjar_{version}_arm.ipk"
+
+    def test_package_has_reproducible_catalog_paths(self):
+        ipk = self.build_sample_ipk().read_bytes()
+        self.assertEqual(self.build_sample_ipk().read_bytes(), ipk)
+        # Catalog readers look up these exact names without normalizing "./".
+        app = "usr/palm/applications/com.butterpollo.nightjar"
+        for member, path in (("control.tar.gz", "control"), ("data.tar.gz", f"{app}/appinfo.json")):
+            archive = gen_webos_repo.extract_ar_member(ipk, member)
+            with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+                self.assertTrue(tar.getmember(path).isfile())
+                self.assertFalse(any(name == "." or name.startswith("./") for name in tar.getnames()))
 
     def test_generates_repo_manifest_and_icon_from_packaged_ipk(self):
         ipk = self.build_sample_ipk("7.2.0")

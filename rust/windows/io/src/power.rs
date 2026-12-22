@@ -29,13 +29,20 @@ use windows::{
     core::{HRESULT, w},
 };
 
+/// `SYSTEM_POWER_CAPABILITIES.HiberFileType` for a full hibernation file
+/// (`HIBERFILE_TYPE_FULL` in `winnt.h`). `HIBERFILE_TYPE_REDUCED` (`1`) is Fast
+/// Startup only and does not support full hibernation.
+const HIBERFILE_TYPE_FULL: u8 = 2;
+
 fn states(caps: &SYSTEM_POWER_CAPABILITIES) -> SleepStates {
     SleepStates {
         s1: caps.SystemS1,
         s2: caps.SystemS2,
         s3: caps.SystemS3,
         modern_standby: caps.AoAc,
-        hibernate: caps.SystemS4 && caps.HiberFilePresent,
+        hibernate: caps.SystemS4
+            && caps.HiberFilePresent
+            && caps.HiberFileType == HIBERFILE_TYPE_FULL,
     }
 }
 
@@ -163,6 +170,28 @@ pub fn suspend() -> Result<()> {
     if !unsafe { SetSuspendState(false, false, false) } {
         bail!(
             "Windows refused to sleep: {}",
+            windows::core::Error::from_thread()
+        );
+    }
+    Ok(())
+}
+
+/// Ask Windows to hibernate (S4 with a full hibernation file). Wake events are
+/// kept enabled; Windows may still refuse, and the call returns after resume.
+pub fn hibernate() -> Result<()> {
+    let states = sleep_states()?;
+    if let Some(reason) = states.hibernate_unavailable() {
+        bail!(
+            "Hibernate PC is unavailable: {reason} ({})",
+            states.describe()
+        );
+    }
+    let _privilege = shutdown_privilege()?;
+    tracing::warn!("Hibernate PC suspending to disk: {}", states.describe());
+    // SAFETY: plain call; hibernate asked for, not forced, wake events kept.
+    if !unsafe { SetSuspendState(true, false, false) } {
+        bail!(
+            "Windows refused to hibernate: {}",
             windows::core::Error::from_thread()
         );
     }
@@ -365,22 +394,29 @@ mod tests {
 
     #[test]
     fn windows_capabilities_become_sleep_states() {
-        let caps = |s3, aoac, s4, file| SYSTEM_POWER_CAPABILITIES {
+        let caps = |s3, aoac, s4, file, hiber_type| SYSTEM_POWER_CAPABILITIES {
             SystemS3: s3,
             AoAc: aoac,
             SystemS4: s4,
             HiberFilePresent: file,
+            HiberFileType: hiber_type,
             ..Default::default()
         };
-        let desktop = states(&caps(true, false, true, true));
+        let desktop = states(&caps(true, false, true, true, HIBERFILE_TYPE_FULL));
         assert_eq!(desktop.describe(), "S3 available, hibernate on");
         assert_eq!(desktop.unavailable(), None);
-        // The 780M laptop: Modern Standby only, hibernate on.
-        let laptop = states(&caps(false, true, true, true));
+        assert_eq!(desktop.hibernate_unavailable(), None);
+        // The 780M laptop: Modern Standby only, full hibernate on.
+        let laptop = states(&caps(false, true, true, true, HIBERFILE_TYPE_FULL));
         assert_eq!(laptop.describe(), "Modern Standby available, hibernate on");
         assert!(laptop.unavailable().is_some());
+        assert_eq!(laptop.hibernate_unavailable(), None);
+        // Reduced hiberfile (Fast Startup only, HIBERFILE_TYPE_REDUCED == 1) cannot hibernate.
+        let fast_startup_only = states(&caps(true, false, true, true, 1));
+        assert!(!fast_startup_only.hibernate);
+        assert!(fast_startup_only.hibernate_unavailable().is_some());
         // Hibernate needs its file.
-        let standby = states(&caps(false, true, true, false));
+        let standby = states(&caps(false, true, true, false, 0));
         assert_eq!(
             standby.describe(),
             "Modern Standby available, hibernate off"
@@ -389,7 +425,7 @@ mod tests {
         let all = SYSTEM_POWER_CAPABILITIES {
             SystemS1: true,
             SystemS2: true,
-            ..caps(true, true, true, true)
+            ..caps(true, true, true, true, HIBERFILE_TYPE_FULL)
         };
         assert_eq!(
             states(&all),

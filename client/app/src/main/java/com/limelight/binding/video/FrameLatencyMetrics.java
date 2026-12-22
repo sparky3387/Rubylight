@@ -157,6 +157,15 @@ final class FrameLatencyMetrics {
         renderCallbacksAvailable = false;
     }
 
+    void discardPresentationTimes() {
+        markRenderCallbacksUnavailable();
+        latestPresentedNs = 0;
+        Arrays.fill(frameTimes[FrameLatencyStats.PRESENTED_STAGE], 0);
+        counts[FrameLatencyStats.SCREEN_STAGE] = positions[FrameLatencyStats.SCREEN_STAGE] = 0;
+        scanoutFrames = 0;
+        scanoutTotalNs = scanoutMaxNs = 0;
+    }
+
     void onDiscardPending() {
         decodeTimeTotalNs = 0;
         decodeTimeSamples = 0;

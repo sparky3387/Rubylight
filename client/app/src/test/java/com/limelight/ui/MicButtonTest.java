@@ -156,4 +156,38 @@ public class MicButtonTest {
             event.recycle();
         }
     }
+
+    /** AAU-28: 1 Hz poll stops whenever the mic button is hidden, suppressed, or detached and resumes when visible. */
+    @Test public void pollPausesWhenHiddenOrDetachedAndResumesWhenVisible() {
+        assertEquals(View.VISIBLE, button.getVisibility());
+        assertTrue((boolean) org.robolectric.util.ReflectionHelpers.getField(button, "pollScheduled"));
+
+        host.offered = false;
+        button.refresh();
+        assertEquals(View.GONE, button.getVisibility());
+        assertFalse("poll stops when host does not offer mic",
+                (boolean) org.robolectric.util.ReflectionHelpers.getField(button, "pollScheduled"));
+
+        // Even after several seconds elapse while hidden, poll stays off.
+        host.offered = true;
+        host.muted = true;
+        ShadowLooper.idleMainLooper(3000, java.util.concurrent.TimeUnit.MILLISECONDS);
+        assertEquals("poll does not run while GONE", View.GONE, button.getVisibility());
+
+        // Calling refresh() resumes visibility and re-arms the 1 Hz poll.
+        button.refresh();
+        assertEquals(View.VISIBLE, button.getVisibility());
+        assertTrue((boolean) org.robolectric.util.ReflectionHelpers.getField(button, "pollScheduled"));
+
+        button.setSuppressed(true);
+        assertEquals(View.GONE, button.getVisibility());
+        assertFalse("poll stops when suppressed",
+                (boolean) org.robolectric.util.ReflectionHelpers.getField(button, "pollScheduled"));
+
+        button.setSuppressed(false);
+        assertTrue((boolean) org.robolectric.util.ReflectionHelpers.getField(button, "pollScheduled"));
+        frame.removeView(button);
+        assertFalse("poll stops on detach",
+                (boolean) org.robolectric.util.ReflectionHelpers.getField(button, "pollScheduled"));
+    }
 }

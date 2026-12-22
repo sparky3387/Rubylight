@@ -322,6 +322,22 @@ fn a_copy_with_a_file_the_user_cant_change_is_set_aside_and_made_again() {
     assert!(handler.is_file());
     assert_eq!(names(&folder), [key.as_str()]);
 
+    // Read-only `Settings.ini.rubylight` (the active Settings.ini replacement temp file)
+    // is also cleared so `stuck` covers the current temp filename.
+    let settings_tmp = copy.join("Settings.ini.rubylight");
+    std::fs::write(&settings_tmp, b"[Misc]\r\n").unwrap();
+    let mut permissions = std::fs::metadata(&settings_tmp).unwrap().permissions();
+    permissions.set_readonly(true);
+    std::fs::set_permissions(&settings_tmp, permissions).unwrap();
+    assert_eq!(stuck(&copy), None);
+    assert!(
+        !std::fs::metadata(&settings_tmp)
+            .unwrap()
+            .permissions()
+            .readonly()
+    );
+    std::fs::remove_file(&settings_tmp).unwrap();
+
     // Windows refuses the user the profile, and to remove it from its
     // folder: the copy goes aside, and all of it but that file goes.
     icacls(&profile, &["/deny", "*S-1-1-0:(W,D)"]);
@@ -582,4 +598,12 @@ fn only_the_hosts_and_the_users_own_folders_are_used() {
     let typed = ["ACE type 5".to_string()];
     let entry = verdict(path, 0x10, "S-1-5-18", (&typed, &none), &[SID]).unwrap_err();
     assert!(entry.to_string().contains("ACE type 5"), "{entry}");
+    // AppContainer package and capability SIDs do not grant rights on their own.
+    let cap = [
+        "S-1-5-18".to_string(),
+        "S-1-15-3-65536-1888954469-739942743-1668119174-2468466756-4239452838-1296943325-355587736-700089176".to_string(),
+        "S-1-15-2-1".to_string(),
+    ];
+    assert!(verdict(path, 0x10, "S-1-5-18", (&cap, &cap), &[SID]).is_ok());
+    assert!(verdict(path, 0x10, &cap[1], (&none, &none), &[SID]).is_err());
 }

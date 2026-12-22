@@ -26,6 +26,14 @@ trap 'rm -f "$TMP"' EXIT HUP INT TERM
     echo "static const uint32_t kVideoWarpFragSpv[] ="
     "$GLSLC" -O --target-env=vulkan1.1 -mfmt=c -o - video_warp.frag
     echo ";"
+    echo
+    echo "static const uint32_t kVideoLutFragSpv[] ="
+    "$GLSLC" -O --target-env=vulkan1.1 -DLUT3D -mfmt=c -o - video.frag
+    echo ";"
+    echo
+    echo "static const uint32_t kVideoWarpLutFragSpv[] ="
+    "$GLSLC" -O --target-env=vulkan1.1 -DLUT3D -DLUT3D_SET2 -mfmt=c -o - video_warp.frag
+    echo ";"
 } | tr -d '\r' > "$TMP"
 
 mv -f "$TMP" "$OUT"

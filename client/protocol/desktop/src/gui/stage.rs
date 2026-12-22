@@ -6,8 +6,8 @@ use std::time::Duration;
 use egui::{Rect, TextureId};
 use sdl3_sys::everything::*;
 
-use super::{premultiplied_blend, Gui};
-use crate::live_glass::{Chain, Stage, LIVE_BACKDROP};
+use super::{Gui, premultiplied_blend};
+use crate::live_glass::{Chain, LIVE_BACKDROP, Stage};
 
 impl Gui {
     pub(super) fn paint_tessellated(
@@ -78,6 +78,10 @@ impl Gui {
                         h as i32,
                     );
                     if texture.is_null() {
+                        eprintln!(
+                            "nightjar: SDL_CreateTexture failed for {id:?} ({w}x{h}): {}",
+                            crate::sdl::error()
+                        );
                         return;
                     }
                     SDL_SetTextureBlendMode(texture, premultiplied_blend());
@@ -136,7 +140,9 @@ impl Stage for SdlStage<'_> {
             None if mesh.texture_id == LIVE_BACKDROP => {
                 let Some(output) = self.chain.output() else {
                     if !std::mem::replace(self.no_output_said, true) {
-                        eprintln!("nightjar: glass sampled the live backdrop with no chain output: a surface without a boundary, or a chain that failed");
+                        eprintln!(
+                            "nightjar: glass sampled the live backdrop with no chain output: a surface without a boundary, or a chain that failed"
+                        );
                     }
                     return;
                 };
@@ -175,7 +181,11 @@ impl Stage for SdlStage<'_> {
         // array with the vertex stride; indices are u32.
         unsafe {
             // Glass's own targets keep SDL's draw; only the window's target takes the state.
-            let state = if SDL_GetRenderTarget(self.renderer).is_null() { self.window_state } else { std::ptr::null_mut() };
+            let state = if SDL_GetRenderTarget(self.renderer).is_null() {
+                self.window_state
+            } else {
+                std::ptr::null_mut()
+            };
             if !state.is_null() {
                 SDL_SetGPURenderState(self.renderer, state);
             }

@@ -1,11 +1,14 @@
 //! Writing Stream DVR's files: a replay clip on a `dvr-write` thread of its own at below-normal
 //! priority (the replay buffer's frames are shared, so the worker keeps taking the stream while
 //! it runs), and a recording streamed fragment by fragment on a dedicated `dvr-rec-write` thread
-//! so slow disk I/O or quota scans never stall `dvr-mux`.
+//! so slow disk I/O or quota scans never stall `dvr-mux`. Making room (a full folder scan) and
+//! the writability check happen on these writer threads, never on `dvr-mux`.
 //!
 //! Every file is written as `<id>.mp4.tmp`, synced, given its sidecar and renamed to
-//! `<id>.mp4` (`crate::dvr_store`); a failed write deletes its `.tmp`.
-use super::Reply;
+//! `<id>.mp4` (`crate::dvr_store`); a failed write deletes its `.tmp`. A replay clip writes a
+//! draft sidecar before it muxes, like a recording does, so a stop mid-write salvages it under
+//! its game and time instead of as an unknown epoch-0 clip.
+use super::{Reply, Shared as DvrShared};
 use crate::dvr_store;
 use crate::state::Shared as HostShared;
 use butterpollo_media_policy::dvr::{
@@ -24,7 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BUFFER: usize = 1 << 20;
 /// Bounded fragment queue between `dvr-mux` and `dvr-rec-write` (~16 s of 2 s fragments).
@@ -71,29 +74,49 @@ fn io_reason(error: &io::Error) -> Reason {
     }
 }
 
+/// The bytes `clip`'s frames and packets take, as the quota plan sees them before the muxer
+/// adds its containers.
+pub(super) fn clip_bytes(clip: &Clip) -> u64 {
+    clip.video.iter().map(|f| f.data.len() as u64).sum::<u64>()
+        + clip.audio.iter().map(|p| p.data.len() as u64).sum::<u64>()
+}
+
 /// A replay clip being written.
 pub(super) struct ReplayJob {
     handle: JoinHandle<Result<ClipSummary, Reason>>,
     reply: Reply,
+    /// `clip`'s bytes, so another writer's quota plan can count this job while it runs.
+    bytes: u64,
 }
 
 impl ReplayJob {
-    /// Starts writing `clip` as `id` in `dir`. Returns `reply` on spawn failure so the caller
-    /// can answer it instead of dropping it.
+    /// Starts writing `clip` as `id` in `dir`, making room on the writer thread. `in_flight`
+    /// holds synthetic open entries for bytes already being written elsewhere (a running
+    /// recording). Returns `reply` on spawn failure so the caller can answer it instead of
+    /// dropping it.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn spawn(
+        h: HostShared,
         dir: PathBuf,
         id: String,
         title: String,
         clip: Clip,
+        limit: u64,
+        in_flight: Vec<quota::StoredClip>,
         reply: Reply,
     ) -> Result<Self, (Reply, io::Error)> {
+        let bytes = clip_bytes(&clip);
         match std::thread::Builder::new()
             .name("dvr-write".into())
             .spawn(move || {
                 butterpollo_win_io::background_write::lower_current_thread();
-                write_replay(&dir, &id, &title, &clip)
+                write_replay_planned(&h, &dir, &id, &title, &clip, limit, &in_flight)
             }) {
-            Ok(handle) => Ok(Self { handle, reply }),
+            Ok(handle) => Ok(Self {
+                handle,
+                reply,
+                bytes,
+            }),
             Err(error) => Err((reply, error)),
         }
     }
@@ -102,10 +125,35 @@ impl ReplayJob {
         self.handle.is_finished()
     }
 
-    /// The written clip, once [`Self::is_finished`]; waits otherwise.
-    pub(super) fn join(self) -> (Reply, Result<ClipSummary, Reason>) {
-        let result = self.handle.join().unwrap_or(Err(Reason::Unknown));
-        (self.reply, result)
+    /// This job's estimated bytes, for other writers' quota plans.
+    pub(super) fn estimated_bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// The written clip: waits unbounded with no deadline, or until `deadline` and then gives
+    /// the reply back with `None` (the writer thread keeps writing, detached, and its clip is
+    /// left for the next recovery to resolve).
+    pub(super) fn join_at(
+        self,
+        deadline: Option<Instant>,
+    ) -> (Reply, Option<Result<ClipSummary, Reason>>) {
+        let Self {
+            handle,
+            reply,
+            bytes: _,
+        } = self;
+        let result = match deadline {
+            None => Some(handle.join().unwrap_or(Err(Reason::Unknown))),
+            Some(at) => {
+                while !handle.is_finished() && Instant::now() < at {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                handle
+                    .is_finished()
+                    .then(|| handle.join().unwrap_or(Err(Reason::Unknown)))
+            }
+        };
+        (reply, result)
     }
 }
 
@@ -121,9 +169,25 @@ pub(super) fn write_replay(
     }
     let started = Instant::now();
     let temp = dvr_store::temp_path(dir, id);
+    // The draft a crash salvage reads the game and time from (see the module documentation).
+    let draft = ClipSummary {
+        id: id.to_owned(),
+        app_title: title.to_owned(),
+        created_unix_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+        codec: codec_name(clip.info.codec).into(),
+        hdr: clip.info.hdr.is_some(),
+        container: "mp4".into(),
+        kind: ClipKind::Replay,
+        ..Default::default()
+    };
     let written = (|| -> Result<ClipInfo, Reason> {
         // A new profile has no clips folder until something makes it; the first save does.
         std::fs::create_dir_all(dir).map_err(|e| io_reason(&e))?;
+        if let Err(error) = dvr_store::write_draft(dir, &draft) {
+            tracing::warn!(%error, "stream dvr: the clip's draft sidecar was not written");
+        }
         let file = File::create(&temp).map_err(|e| io_reason(&e))?;
         let mut out = BufWriter::with_capacity(BUFFER, file);
         let info = write_clip(&mut out, clip).map_err(|error| {
@@ -151,6 +215,7 @@ pub(super) fn write_replay(
         ),
         Err(reason) => {
             let _ = std::fs::remove_file(&temp);
+            let _ = std::fs::remove_file(dvr_store::draft_path(dir, id));
             tracing::warn!(
                 clip = id,
                 reason = reason.as_str(),
@@ -161,6 +226,31 @@ pub(super) fn write_replay(
     result
 }
 
+/// [`write_replay`] planned on the writer thread: the folder is made writable-checked and
+/// room for the clip is made there (a full folder scan), counting `in_flight` bytes that are
+/// being written elsewhere, so `dvr-mux` never stalls on either.
+fn write_replay_planned(
+    h: &HostShared,
+    dir: &Path,
+    id: &str,
+    title: &str,
+    clip: &Clip,
+    limit: u64,
+    in_flight: &[quota::StoredClip],
+) -> Result<ClipSummary, Reason> {
+    if !dvr_store::writable(dir) {
+        return Err(Reason::IoError);
+    }
+    let bytes = clip_bytes(clip);
+    h.dvr
+        .make_room_with_in_flight(dir, bytes, bytes, limit, &[], in_flight)
+        .map_err(|refusal| match refusal {
+            quota::Refusal::DiskFull => Reason::DiskFull,
+            _ => Reason::QuotaExceeded,
+        })?;
+    write_replay(dir, id, title, clip)
+}
+
 /// What a recording asks of the worker after a picture.
 pub(super) enum RecordingStep {
     Continue,
@@ -169,6 +259,13 @@ pub(super) enum RecordingStep {
     Restart(VideoFrame),
     /// Pictures wait for the next keyframe: ask the encoder for one.
     AwaitKeyframe,
+}
+
+/// How finishing a recording ended: `summary` is the file that was saved (the salvaged
+/// complete fragments when `error` is also set), `error` says the save was not clean.
+pub(super) struct RecordingFinish {
+    pub(super) summary: Option<ClipSummary>,
+    pub(super) error: Option<Reason>,
 }
 
 /// Message sent from `dvr-mux` to the dedicated `dvr-rec-write` thread.
@@ -228,6 +325,7 @@ impl Recording {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start(
         h: HostShared,
+        dvr: Arc<DvrShared>,
         dir: &Path,
         base: &str,
         part: u32,
@@ -291,6 +389,7 @@ impl Recording {
             .spawn(move || {
                 run_recording_writer(
                     h,
+                    dvr,
                     writer_dir,
                     writer_id,
                     writer_title,
@@ -394,16 +493,21 @@ impl Recording {
         self.recorder.discontinuity();
     }
 
-    /// Finishes the file: flushes queued fragments and the tail on `dvr-rec-write`, patches
-    /// `mehd`, syncs, writes the sidecar and renames to `.mp4`, then joins the writer thread.
-    /// After a fragment that was refused or failed to write, the file is cut back to the last
-    /// written fragment and finished without a tail.
-    pub(super) fn finish(self) -> Result<ClipSummary, Reason> {
+    /// Finishes the file and joins the writer thread without a deadline.
+    pub(super) fn finish(self) -> RecordingFinish {
+        self.finish_at(None)
+    }
+
+    /// [`Self::finish`] waiting at most until `deadline` for the writer thread: a writer
+    /// still busy then keeps writing detached (its `.tmp` is left for the next recovery) and
+    /// the finish reports an error with no summary instead of blocking its caller forever.
+    pub(super) fn finish_at(self, deadline: Option<Instant>) -> RecordingFinish {
         let Self {
             recorder,
             tx,
             handle,
             shared,
+            id,
             ..
         } = self;
         if shared.abort.load(Ordering::Acquire) || shared.has_error.load(Ordering::Acquire) {
@@ -413,20 +517,86 @@ impl Recording {
             drop(tx);
         } else {
             let finished = recorder.finish_fragment();
-            let _ = tx.send(WriteMsg::Finish {
+            let message = WriteMsg::Finish {
                 tail: finished.tail,
                 checkpoint: finished.info,
                 mehd_at: finished.mehd_at,
-            });
+            };
+            let sent = match deadline {
+                None => tx.send(message).is_ok(),
+                Some(at) => {
+                    // `SyncSender` has no stable timed send: poll `try_send`
+                    // (as `video` above does) until the deadline, so a writer
+                    // stuck on disk still cannot hold the finish forever.
+                    let mut pending = message;
+                    loop {
+                        match tx.try_send(pending) {
+                            Ok(()) => break true,
+                            Err(TrySendError::Disconnected(_)) => break false,
+                            Err(TrySendError::Full(returned)) => {
+                                pending = returned;
+                                let remaining = at.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    break false;
+                                }
+                                std::thread::sleep(remaining.min(Duration::from_millis(5)));
+                            }
+                        }
+                    }
+                }
+            };
             drop(tx);
+            if !sent {
+                shared.abort.store(true, Ordering::Release);
+                tracing::warn!(clip = %id, "stream dvr: the recording writer did not take the finish");
+            }
         }
-        handle.join().unwrap_or(Err(Reason::Unknown))
+        let joined = match deadline {
+            None => Some(handle.join().unwrap_or(Err(Reason::Unknown))),
+            Some(at) => {
+                while !handle.is_finished() && Instant::now() < at {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                if handle.is_finished() {
+                    Some(handle.join().unwrap_or(Err(Reason::Unknown)))
+                } else {
+                    // Dropping the handle detaches the thread; it finalizes (or is recovered)
+                    // on its own, so no summary can be reported here.
+                    tracing::warn!(clip = %id, "stream dvr: the recording writer is still finishing past the deadline; its clip is left for recovery");
+                    None
+                }
+            }
+        };
+        // A writer that cut the file back to its last good fragment still returns the salvaged
+        // summary; the shared error/abort is what says it was not a clean save, and the caller
+        // must answer Failed with that summary rather than Saved.
+        let shared_error = shared.error().or_else(|| {
+            shared
+                .abort
+                .load(Ordering::Acquire)
+                .then_some(Reason::IoError)
+        });
+        match joined {
+            Some(Ok(summary)) => RecordingFinish {
+                summary: Some(summary),
+                error: shared_error,
+            },
+            Some(Err(reason)) => RecordingFinish {
+                summary: None,
+                error: Some(shared_error.unwrap_or(reason)),
+            },
+            None => RecordingFinish {
+                summary: None,
+                error: Some(shared_error.unwrap_or(Reason::IoError)),
+            },
+        }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_recording_writer(
     h: HostShared,
+    dvr: Arc<DvrShared>,
     dir: PathBuf,
     id: String,
     title: String,
@@ -450,12 +620,26 @@ fn run_recording_writer(
                     continue;
                 }
                 let fragment_bytes = fragment.byte_len();
-                if let Err(refusal) = h.dvr.make_room(
+                // `incoming` already counts this recording's own bytes; a replay clip being
+                // written beside it is the in-flight bytes the plan must also count.
+                let replay_bytes = dvr.live().replay_in_flight_bytes;
+                let in_flight: Vec<quota::StoredClip> = (replay_bytes > 0)
+                    .then(|| quota::StoredClip {
+                        id: format!("{id}-replay-in-flight"),
+                        bytes: replay_bytes,
+                        created_unix_ms: 0,
+                        kind: quota::ClipKind::Manual,
+                        open: true,
+                    })
+                    .into_iter()
+                    .collect();
+                if let Err(refusal) = h.dvr.make_room_with_in_flight(
                     &dir,
                     last_good.bytes + fragment_bytes,
                     fragment_bytes,
                     limit,
                     std::slice::from_ref(&id),
+                    &in_flight,
                 ) {
                     let reason = match refusal {
                         quota::Refusal::DiskFull => Reason::DiskFull,

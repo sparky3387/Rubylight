@@ -412,3 +412,51 @@ fn gpu_sdr_tone_map_scales_in_linear_light_before_mapping() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires a D3D11 GPU with native P010 render views and D3D12 compute"]
+fn gpu_fp16_sdr_bt709_resize_interpolates_linear_light() -> Result<()> {
+    let _com = ComGuard::new()?;
+    let gpu = Device::new("")?;
+    // Alternating 0.0 and 1.0 linear columns (80-nit SDR white), halved to 2x2:
+    // linear-light average is 0.5 -> sRGB gamma(0.5) = 0.73536 -> 10-bit limited luma 708.
+    // Averaging after sRGB gamma would produce 0.5 -> luma 502 (over 200 codes too dark).
+    let image = make_image(&[[0.; 3], [1.; 3], [0.; 3], [1.; 3]], 1, 4);
+    let source = (image.width, image.height, image.pixel);
+    let mut uploaded = GpuImage::upload_settled(&gpu, &image)?;
+    uploaded.gpu.forget_color();
+    let config = butterpollo_media_policy::rtsp::Negotiated {
+        width: 2,
+        height: 2,
+        codec: 1,
+        sdr_10bit: true,
+        csc_mode: 2,
+        sdr_tone_map: false,
+        ..Default::default()
+    };
+    let mut d3d11 = Converter::new(&gpu, &config, source)?;
+    d3d11.set_luminance([80., 1.]);
+    let d3d11_out = readback(&gpu, d3d11.convert(&uploaded)?.as_ref())?;
+    let queue = crate::compute::Compute::for_device(&gpu.device)?;
+    let mut d3d12 = crate::compute::Converter::new(queue.clone(), 2, 2, true)?;
+    d3d12.values = constants(&config, source, [80., 1.], None);
+    let opened = queue.open(&uploaded.texture)?;
+    let converted = d3d12.convert(
+        &opened,
+        crate::compute::format(image.pixel),
+        None,
+        &uploaded,
+    )?;
+    converted.wait()?;
+    let d3d12_out = readback_compute(&queue, &converted.texture)?;
+    let expected = (64. + 876. * (1.055 * 0.5_f64.powf(1. / 2.4) - 0.055)).round() as u16;
+    for (path, out) in [("D3D11", d3d11_out), ("D3D12", d3d12_out)] {
+        for &y in &out[..4] {
+            assert!(
+                y.abs_diff(expected) <= 2,
+                "{path} FP16->BT.709 SDR linear resize: {y} != {expected}"
+            );
+        }
+    }
+    Ok(())
+}

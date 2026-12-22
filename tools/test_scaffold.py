@@ -24,10 +24,15 @@ EXPECTED_SKILLS = (
     'add-control-message',
     'add-native-endpoint',
     'check-nvenc',
-    'isolated-e2e',
-    'release-prep',
-    'issue-triage',
     'device-checks',
+    'isolated-e2e',
+    'issue-triage',
+    'mcp-e2e',
+    'merge-pr',
+    'nightjar-parity',
+    'release-prep',
+    'rubylight-feature-spec',
+    'visual-ux-review',
 )
 
 
@@ -342,7 +347,7 @@ class ScaffoldTests(unittest.TestCase):
             'reconnect': 'tests/host/tests/reconnect_tests/my_reconnect.rs',
             'native': 'tests/host/tests/nvhttp_parity/native_tests/my_native.rs',
             'config': 'rust/core/config/src/config/tests/my_config.rs',
-            'interop': 'tests/interop/tests/my_interop.rs',
+            'interop': 'tests/interop/tests/stream_interop/my_interop.rs',
         }
         for suite, rel in suites.items():
             name = pathlib.PurePosixPath(rel).stem
@@ -367,6 +372,8 @@ def expand_braces(ref):
 class SkillsIntegrityTests(unittest.TestCase):
     def test_all_skills_exist_with_valid_frontmatter_lf_and_grounded_paths(self):
         skills_dir = ROOT / '.agents/skills'
+        actual_skills = {p.name for p in skills_dir.iterdir() if p.is_dir()}
+        self.assertEqual(actual_skills, set(EXPECTED_SKILLS), 'update EXPECTED_SKILLS when adding/removing skills')
         path_re = re.compile(r'`((?:rust|client|docs|tools|tests|\.agents)/[\w./{},-]+)`')
         for name in EXPECTED_SKILLS:
             path = skills_dir / name / 'SKILL.md'

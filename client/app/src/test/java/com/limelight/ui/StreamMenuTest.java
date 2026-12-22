@@ -1,14 +1,17 @@
 package com.limelight.ui;
 
+import android.app.Activity;
 import android.app.Application;
 
 import com.limelight.R;
 import com.limelight.nativeapi.NativeApiFixtures;
+import com.limelight.nativeapi.NativePrivacyCurtain;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 
 import org.junit.Test;
 import org.junit.runner.RunWith;
+import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
 import org.robolectric.annotation.Config;
 
@@ -31,6 +34,78 @@ import static org.junit.Assert.*;
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 29, application = Application.class)
 public class StreamMenuTest {
+    @Test public void curtainShowsExplicitFailedStateUntilAtLeastOneMonitorIsCovered() throws Exception {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            String off = activity.getString(R.string.stream_privacy_curtain_off);
+            String blank = activity.getString(R.string.stream_privacy_curtain_blank);
+            String poster = activity.getString(R.string.stream_privacy_curtain_poster);
+            String failed = activity.getString(R.string.ws_files_state_failed);
+
+            StreamMenu.Options state = ControlCenterTest.everything(NvApp.Role.STREAM);
+            state.privacyCurtainOffered = true;
+            // Confirmed Off displays plain Off (never Failed) and unchecked.
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.OFF, false, false, true, 0);
+            StreamMenu menu = ControlCenterTest.open(activity, state, new ArrayList<>(), null);
+            ControlCenterTest.layOut(activity, menu);
+            var tile = menu.reveal(PRIVACY_CURTAIN);
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + off));
+            assertFalse(tile.getText().toString().contains(failed));
+
+            // Failed Blank (active=false, monitorsCovered=0) displays explicit Blank · Failed (never plain Off).
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.BLANK, false, false, true, 0);
+            menu.refresh();
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + blank + " · " + failed));
+
+            // Uncovered Blank (active=true, monitorsCovered=0) also displays Blank · Failed.
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.BLANK, true, false, true, 0);
+            menu.refresh();
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + blank + " · " + failed));
+
+            // Confirmed Blank (active=true, monitorsCovered=1) is checked and displays Blank.
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.BLANK, true, false, true, 1);
+            menu.refresh();
+            assertTrue(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + blank));
+
+            // Confirmed Poster (active=true, monitorsCovered=1) is checked and displays Poster.
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.POSTER, true, false, true, 1);
+            menu.refresh();
+            assertTrue(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + poster));
+
+            // Failed Poster (active=false or monitorsCovered=0) displays explicit Poster · Failed (never plain Off).
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.POSTER, false, false, true, 0);
+            menu.refresh();
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + poster + " · " + failed));
+
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.POSTER, true, false, true, 0);
+            menu.refresh();
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + poster + " · " + failed));
+
+            // Inconsistent active Off never masquerades as plain Off or checked active.
+            state.privacyCurtainStatus = new NativePrivacyCurtain.Status(
+                    NativePrivacyCurtain.Mode.OFF, true, false, true, 1);
+            menu.refresh();
+            assertFalse(tile.isChecked());
+            assertTrue(tile.getText().toString().endsWith("\n" + off + " · " + failed));
+
+            menu.sheet().dismiss();
+        }
+    }
+
     @Test
     public void theFloatingMenuButtonIsASwitchOnTheMorePage() {
         StreamMenu.Options options = options("rubylight-serverinfo.xml", NvApp.Role.STREAM);
@@ -458,6 +533,7 @@ public class StreamMenuTest {
             options.microphoneOffered = options.micButtonAvailable = options.mouseConnected = options.onscreenControls = options.gameControls = true;
             options.controllerMouseAvailable = options.menuButtonAvailable = true;
             options.scalingAvailable = options.zoomEnabled = options.pictureInPicture = options.externalDisplays = true;
+            options.colorLutAvailable = true;
             options.picturePositionAvailable = options.flipAvailable = true;
             options.audioHapticsAvailable = options.micInputSwitcherAvailable = options.waveformHapticsAvailable = true;
             reachable.addAll(items(StreamMenu.mainPage(options)));
@@ -465,9 +541,12 @@ public class StreamMenuTest {
             options.rateChange = true;
             reachable.addAll(items(StreamMenu.mainPage(options)));
         }
-        // The menu adds the Shortcuts card, Return to stream, and the Quick host-update banner itself
-        // (see the grid test and HostUpdateUxTest), and asks before Disconnect run from a controller button.
-        reachable.addAll(EnumSet.of(SHORTCUTS, CLOSE, StreamMenu.Item.CONFIRM_DISCONNECT, StreamMenu.Item.UPDATE_HOST));
+        // The menu adds the Shortcuts card, Return to stream, the Quick host-update banner, and the 8.0
+        // module-level controls (see the grid test, HostUpdateUxTest, and ControlCenter80FeaturesTest),
+        // and asks before Disconnect run from a controller button.
+        reachable.addAll(EnumSet.of(SHORTCUTS, CLOSE, StreamMenu.Item.CONFIRM_DISCONNECT,
+                StreamMenu.Item.UPDATE_HOST, StreamMenu.Item.PRIVACY_CURTAIN,
+                StreamMenu.Item.STREAM_MUTE, StreamMenu.Item.SWITCH_DISPLAY, StreamMenu.Item.SCREENSHOT));
         assertEquals(EnumSet.allOf(StreamMenu.Item.class), reachable);
     }
 

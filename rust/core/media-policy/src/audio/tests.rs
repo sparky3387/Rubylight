@@ -245,6 +245,29 @@ fn the_hundred_millisecond_cap_reports_the_frames_it_drops() {
     }
 }
 #[test]
+fn the_cap_fades_in_at_the_trim_boundary_like_bound() {
+    let mut r = Resampler::new(48000, 2).unwrap();
+    let cap = 4800usize;
+    // Push 600 frames of -1.0 (which the cap trims) followed by cap frames of +1.0.
+    let mut batch = vec![-1.0f32; 600 * 2];
+    batch.extend(std::iter::repeat_n(1.0f32, cap * 2));
+    assert_eq!(r.push_slice_clamped(&batch), 600);
+    let out = r.read(200).unwrap();
+    // The cap dropped 600 frames and crossfaded from the last discarded frame (-1.0) to +1.0 over 2 ms.
+    assert_eq!(out[0], -1.0);
+    assert!(
+        out[2] > -1.0 && out[2] < 1.0,
+        "second frame crossfaded smoothly: {}",
+        out[2]
+    );
+    assert_eq!(
+        out[2 * 96],
+        1.0,
+        "past the 2 ms crossfade the level is whole"
+    );
+    assert!(out[2..2 * 96].iter().all(|&v| (-1.0..=1.0).contains(&v)));
+}
+#[test]
 fn host_audio_loss_counts_only_skips_a_late_read_explains() {
     let ms = Duration::from_millis;
     let buffer = ms(22);
@@ -682,17 +705,20 @@ fn surround_71_normal_couples_back_and_side_pairs_and_matches_stock_moonlight_ro
 #[test]
 fn resampler_bound_applies_two_ms_linear_fade_in_at_trim_boundary() {
     let mut r = Resampler::new(48_000, 2).unwrap();
-    // Push 60 ms of constant DC 1.0, then trim to 20 ms when over 40 ms.
-    for _ in 0..48 * 60 {
+    // Push 40 ms of -1.0 (discarded by bound) followed by 20 ms of +1.0 (kept).
+    for _ in 0..48 * 40 {
+        r.push(&[-1.0, -1.0]);
+    }
+    for _ in 0..48 * 20 {
         r.push(&[1.0, 1.0]);
     }
     let dropped = r.bound(40, 20);
     assert_eq!(dropped, 48 * 40);
     let out = r.read(48 * 20).unwrap();
     let fade = 48_000 / 500; // 96 frames (2 ms)
-    assert_eq!(out[0], 0.0);
-    assert_eq!(out[1], 0.0);
-    assert!((out[(fade / 2) * 2] - 0.5).abs() < 0.02);
+    assert_eq!(out[0], -1.0);
+    assert_eq!(out[1], -1.0);
+    assert!(out[(fade / 2) * 2].abs() < 0.04);
     assert_eq!(out[fade * 2], 1.0);
     assert_eq!(out[fade * 2 + 1], 1.0);
 }

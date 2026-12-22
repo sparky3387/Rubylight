@@ -7,6 +7,7 @@ import android.widget.Toast;
 import com.limelight.computers.HostNotices;
 
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -22,10 +23,31 @@ public final class StreamMessages {
     // How long Android keeps a toast up.
     static final long LONG_MS = 3500;
     static final long SHORT_MS = 2000;
+    // After an alert's own time, the same text stays quiet this long: a caller that retries every
+    // few seconds (a busy bitrate change, an unavailable display) must not re-toast it forever.
+    // A different text is unaffected, and the same text may show again once the window passes.
+    static final long ALERT_COOLDOWN_MS = 30_000;
+
+    // The running streams' messages, keyed by the context each was built with, for binding code
+    // that holds only a context (the video and input layers cannot reach Game's package-private
+    // field). Game builds its messages with its activity, so a lookup by that activity lands on
+    // that stream's screen even while a second (dual-screen) Game activity runs; keying by the
+    // application context alone would route the second screen's alerts to the first. Set at
+    // construction, cleared when the stream's screen goes (dropWaiting), so nothing routes into
+    // a dead stream. Guarded by the map itself.
+    private static final Map<Context, StreamMessages> activeByContext = new HashMap<>();
+
+    /** Returns {@code true} while automatic non-fatal stream notices should stay in the status line only. */
+    public interface NoticeSuppressor {
+        boolean suppress();
+    }
 
     private final Context context;
+    private final NoticeSuppressor suppressNotices;
     private final Set<String> notes = new LinkedHashSet<>();
     private final Map<String, String> statuses = new LinkedHashMap<>();
+    // When an alerted text may show again (its showing time plus ALERT_COOLDOWN_MS), keyed by text.
+    private final Map<String, Long> alertCoolingUntil = new HashMap<>();
     // The messages handed to Android, in the order it shows them; the last is the newest.
     private final List<Message> shown = new ArrayList<>();
 
@@ -48,26 +70,91 @@ public final class StreamMessages {
     }
 
     public StreamMessages(Context context) {
-        this.context = context;
+        this(context, () -> false);
     }
 
-    /** Something to act on, or a failure: shown now in place of what shows, unless it already shows. */
+    public StreamMessages(Context context, NoticeSuppressor suppressNotices) {
+        this.context = context;
+        this.suppressNotices = suppressNotices != null ? suppressNotices : () -> false;
+        synchronized (activeByContext) {
+            activeByContext.put(context, this);
+        }
+    }
+
+    /**
+     * The running stream's messages for {@code context}, or null when no stream is up. The exact
+     * context wins (Game's activity, as the binding layers hold it), then the application
+     * context (a stream built with it, or a caller holding only it). A caller holding some other
+     * context of the app (UsbDriverService's service context) resolves to the sole running
+     * stream; with several streams up that lookup is ambiguous and returns null rather than
+     * landing on the wrong screen, and the caller falls back to its own toast.
+     */
+    public static StreamMessages activeFor(Context context) {
+        synchronized (activeByContext) {
+            if (context == null) {
+                return activeByContext.size() == 1 ? activeByContext.values().iterator().next() : null;
+            }
+            StreamMessages messages = activeByContext.get(context);
+            if (messages != null) return messages;
+            Context app = context.getApplicationContext();
+            if (app != null && app != context) {
+                messages = activeByContext.get(app);
+                if (messages != null) return messages;
+            }
+            return activeByContext.size() == 1 ? activeByContext.values().iterator().next() : null;
+        }
+    }
+
+    /**
+     * Something to act on, or a failure: shown now in place of what shows, unless it already shows
+     * or the same text was shown within the cooldown after its time ran out.
+     */
     public void alert(CharSequence text, int duration) {
+        alert(text, duration, false);
+    }
+
+    /**
+     * {@link #alert(CharSequence, int)} without the cooldown: for a stream-ending or
+     * failure-dialog message, which must show even when the same text was shown moments earlier
+     * (a lost-connection retry alert, say) — that text is the stream's last word, and dropping
+     * it would leave the ending silent. Routine alerts keep the cooldown.
+     */
+    public void alertForce(CharSequence text, int duration) {
+        alert(text, duration, true);
+    }
+
+    private void alert(CharSequence text, int duration, boolean force) {
         if (text == null || text.length() == 0) return;
         if (showing() && text.toString().contentEquals(newest().text)) return;
+        long now = SystemClock.uptimeMillis();
+        if (!force) {
+            Long coolingUntil = alertCoolingUntil.get(text.toString());
+            if (coolingUntil != null) {
+                if (coolingUntil > now) return;
+                alertCoolingUntil.remove(text.toString());
+            }
+        }
         show(text, duration);
+        alertCoolingUntil.put(text.toString(),
+                now + (duration == Toast.LENGTH_LONG ? LONG_MS : SHORT_MS) + ALERT_COOLDOWN_MS);
     }
 
     public void alert(int text, int duration) {
         alert(context.getString(text), duration);
     }
 
+    public void alertForce(int text, int duration) {
+        alertForce(context.getString(text), duration);
+    }
+
     /**
      * A fact that stays true for this PC. It joins the status line, and shows once per PC when nothing
      * else shows; while something does, the PC is not marked, so a later stream says it instead.
+     * When automatic warnings/notices are suppressed, it records the status line only without toasting.
      */
     public void notice(String pcUuid, HostNotices.Notice notice, CharSequence text) {
         note(text);
+        if (suppressNotices.suppress()) return;
         if (!showing() && HostNotices.claim(context, pcUuid, notice)) {
             show(text, Toast.LENGTH_LONG);
         }
@@ -76,6 +163,7 @@ public final class StreamMessages {
     /** A fact the connection already counted once for this PC: it shows only when nothing else does. */
     public void countedNotice(CharSequence text) {
         note(text);
+        if (suppressNotices.suppress()) return;
         if (!showing()) show(text, Toast.LENGTH_LONG);
     }
 
@@ -101,6 +189,9 @@ public final class StreamMessages {
      * over the screen after it. One showing keeps its time, as a stream's last word may be in it.
      */
     public void dropWaiting() {
+        synchronized (activeByContext) {
+            if (activeByContext.get(context) == this) activeByContext.remove(context);
+        }
         long now = SystemClock.uptimeMillis();
         for (int i = shown.size() - 1; i >= 0; i--) {
             if (shown.get(i).from > now) shown.remove(i).toast.cancel();

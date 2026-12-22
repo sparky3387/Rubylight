@@ -1,9 +1,9 @@
 //! The host's `/applist`, and which entries are control tiles rather than games
 //! (NvHTTP.getAppListByReader and NvApp.java).
 
+use super::Error;
 use super::capabilities::{Family, Feature, HostCapabilities};
 use super::xml;
-use super::Error;
 
 /// What starting a session for this app does to the stream's role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -179,7 +179,7 @@ pub fn parse_app_list(text: &str, caps: &HostCapabilities) -> Result<Vec<App>, E
 
 #[cfg(test)]
 mod tests {
-    use super::super::serverinfo::{tests::RUBYLIGHT, ServerInfo};
+    use super::super::serverinfo::{ServerInfo, tests::RUBYLIGHT};
     use super::*;
 
     #[test]
@@ -227,8 +227,7 @@ mod tests {
 
     #[test]
     fn reserved_ids_are_ordinary_on_sunshine() {
-        let sunshine =
-            "<root status_code=\"200\"><appversion>7.1.431.-1</appversion><uniqueid>a</uniqueid>\
+        let sunshine = "<root status_code=\"200\"><appversion>7.1.431.-1</appversion><uniqueid>a</uniqueid>\
             <PairStatus>1</PairStatus><state>SUNSHINE_SERVER_FREE</state></root>";
         let caps = ServerInfo::parse(sunshine, 1).unwrap().capabilities;
         assert_eq!(app_control(2_147_483_502, "", &caps), AppControl::None);

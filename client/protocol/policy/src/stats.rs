@@ -27,6 +27,8 @@ pub struct Stats {
     pub loss_percent: Option<f32>,
     pub decode_ms: Option<f32>,
     pub jitter_ms: Option<f32>,
+    /// Local wait from enqueue to decoder input. Independent of network congestion.
+    pub decoder_queue_ms: Option<f32>,
     /// Network queueing delay above its recent minimum.
     pub queue_ms: Option<f32>,
     pub host_p95_ms: Option<f32>,
@@ -370,7 +372,14 @@ mod tests {
         let mut late = LateFrames::default();
         // 60 fps: 1500 ticks of 90 kHz apart. Arrivals on time, then a 40 ms hold and two frames
         // back to back behind it.
-        let frames = [(0u32, 0u64), (1500, 16_700), (3000, 33_300), (4500, 73_300), (6000, 73_900), (7500, 74_500)];
+        let frames = [
+            (0u32, 0u64),
+            (1500, 16_700),
+            (3000, 33_300),
+            (4500, 73_300),
+            (6000, 73_900),
+            (7500, 74_500),
+        ];
         for (rtp, at) in frames {
             late.push(0, rtp, 0, at, 60);
         }
@@ -386,7 +395,11 @@ mod tests {
         late.push(0, 1_000_000, 0, 200_000, 60);
         late.push(0, 1_000_000 + 1500, 0, 400_000, 60);
         late.push(0, 1_000_000 + 900_000, 0, 900_000, 60);
-        assert_eq!(late.tick(None), 1, "only the 183 ms hold of one frame interval");
+        assert_eq!(
+            late.tick(None),
+            1,
+            "only the 183 ms hold of one frame interval"
+        );
         assert_eq!(late_threshold_us(60), 12_500);
         assert_eq!(late_threshold_us(120), 8_000);
         assert_eq!(late_threshold_us(0), u64::MAX);
@@ -408,7 +421,11 @@ mod tests {
         for (rtp, processing, at) in frames {
             late.push(0, rtp, processing, at, 60);
         }
-        assert_eq!(late.tick(None), 0, "the host's processing spike alone is no late frame");
+        assert_eq!(
+            late.tick(None),
+            0,
+            "the host's processing spike alone is no late frame"
+        );
         // The same arrivals without a processing time are judged by the timestamps alone.
         late.clear();
         for (rtp, _, at) in frames {

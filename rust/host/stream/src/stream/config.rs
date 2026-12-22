@@ -131,6 +131,20 @@ pub fn plays_host_audio(config: &Config, launch: &Launch) -> bool {
         && (launch.host_audio || config.boolean("play_audio_on_pc", false))
 }
 
+/// The configured video FEC percentage (`fec_percentage`, default 20), before any
+/// codec ceiling: conventional codecs cap it at 80 and PyroWave keeps its own share.
+pub fn fec_percentage(config: &Config) -> i64 {
+    config.integer("fec_percentage", 20)
+}
+
+/// Whether any layer (host, device or app — preset filling covers neither
+/// key) set `key`: a present, non-empty value. An unset key reads as its
+/// catalog default, so this tells an explicit choice from the default a
+/// stream would otherwise inherit.
+pub(super) fn setting_explicit(config: &Config, key: &str) -> bool {
+    config.values.get(key).is_some_and(|v| !v.trim().is_empty())
+}
+
 /// Tracks the pre-launch effective `(rtx_hdr, rtx_video)` values for launches that
 /// supplied client launch parameters (`rlRtxHdr` / `rlRtxVideo`), so a live host/app/device
 /// toggle made in the console during the stream wins over the stale launch-time parameter
@@ -249,6 +263,26 @@ fn apply_launch_gamepad(launch: &Launch, config: &mut Config) {
     }
 }
 
+/// A game started in the console has no client or prepared controllers.
+/// An explicit On in the host or app settings still covers a later connection.
+pub(crate) fn console_sdl_gamepad(
+    config: &Config,
+    app: &butterpollo_session::state::App,
+) -> Result<bool> {
+    let mut config = std::borrow::Cow::Borrowed(config);
+    if let Some(overrides) = app
+        .extra
+        .get("config-overrides")
+        .and_then(serde_json::Value::as_object)
+        .filter(|values| {
+            values.contains_key("controller") || values.contains_key("sdl_gamepad_compatibility")
+        })
+    {
+        apply_overrides(config.to_mut(), overrides)?;
+    }
+    Ok(butterpollo_input_policy::input_policy::sdl_gamepad_compatibility(&config, 0))
+}
+
 /// The stream's settings: host, then device, then app, then the app's block for the device.
 pub fn effective_config(h: &Shared, launch: &Launch) -> Result<Config> {
     let mut config = h.config.read().unwrap().clone();
@@ -257,6 +291,8 @@ pub fn effective_config(h: &Shared, launch: &Launch) -> Result<Config> {
     if let Some(app) = &app {
         for (source, target) in [
             ("gamepad", "gamepad"),
+            ("back-button-timeout", "back_button_timeout"),
+            ("guide-button-chord", "guide_button_chord"),
             ("guide-button-hotkey", "guide_button_hotkey"),
             ("dd-configuration-option", "dd_configuration_option"),
             ("prefer-10bit-sdr", "prefer_sdr_10bit"),
@@ -391,14 +427,16 @@ pub fn effective_config(h: &Shared, launch: &Launch) -> Result<Config> {
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
     {
-        match butterpollo_win_display::hdr_profile::peak_luminance(selection) {
+        match butterpollo_win_display::hdr_profile::cached_peak_luminance(selection) {
             Ok(Some(peak)) => {
                 config.values.insert(
                     "hdr_peak_brightness".into(),
                     peak.clamp(400, 2000).to_string(),
                 );
             }
-            Ok(None) => tracing::debug!(%selection, "HDR calibration has no MHC2 peak"),
+            Ok(None) => {
+                tracing::debug!(%selection, "HDR calibration peak not cached yet or absent")
+            }
             Err(error) => {
                 tracing::debug!(%error, %selection, "HDR calibration peak unavailable")
             }
@@ -599,8 +637,57 @@ pub(super) fn audio_capture_mode_is_game(config: &Config) -> bool {
     config.get("audio_capture_mode", "system") == "game"
 }
 
+/// The `audio_capture_mode` setting itself.
+pub(super) fn audio_capture_mode_setting(config: &Config) -> &str {
+    config.get("audio_capture_mode", "system")
+}
+
+/// Whether the stream carries sound at all (`stream_audio`).
+pub(super) fn audio_stream_enabled(config: &Config) -> bool {
+    config.boolean("stream_audio", true)
+}
+
+/// Whether a remote monitor session is muted (`remote_monitor_mute_audio`).
+pub(super) fn remote_monitor_audio_muted(config: &Config) -> bool {
+    config.boolean("remote_monitor_mute_audio", false)
+}
+
+/// Whether the capture/send cadence trace is on (`audio_cadence_trace`).
+pub(super) fn audio_cadence_trace_enabled(config: &Config) -> bool {
+    config.boolean("audio_cadence_trace", false)
+}
+
 pub(super) fn capture_setting(config: &Config) -> &str {
     config.get("capture", "")
+}
+
+/// The `output_name` chosen for a stream: a per-client `output_name_override` wins when non-empty.
+pub(super) fn effective_output_name<'a>(launch: &'a Launch, config: &'a Config) -> &'a str {
+    launch
+        .client
+        .extra
+        .get("output_name_override")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| output_name(config))
+}
+
+/// The `encoder` setting (`"auto"`, `"amf"`, `"nvenc"`, ...).
+pub(super) fn encoder_setting(config: &Config) -> &str {
+    config.get("encoder", "auto")
+}
+
+/// Whether per-second encoder-focus QP feedback is enabled (`encoder_focus_verify`).
+pub(super) fn encoder_focus_verify(config: &Config) -> bool {
+    config.boolean("encoder_focus_verify", false)
+}
+
+/// The user's `max_bitrate` clamped to the codec's protocol ceiling.
+pub(super) fn max_bitrate_kbps(codec: u8, config: &Config) -> u32 {
+    config.integer("max_bitrate", 0).clamp(
+        0,
+        i64::from(butterpollo_media_policy::rtsp::max_bitrate_kbps_for(codec)),
+    ) as u32
 }
 
 pub(super) fn adapter_name(config: &Config) -> &str {
@@ -637,6 +724,14 @@ pub(super) fn wgc_helper_streaming_scope(config: &Config) -> bool {
 
 pub(super) fn idd_hardware_cursor(config: &Config) -> bool {
     butterpollo_media_policy::capture_policy::idd_hardware_cursor(config)
+}
+
+pub(super) fn idd_push_zero_copy(config: &Config) -> bool {
+    config.boolean("idd_push_zero_copy", true)
+}
+
+pub(super) fn wgc_helper_zero_copy(config: &Config) -> bool {
+    config.boolean("wgc_helper_zero_copy", true)
 }
 
 pub(super) fn minimum_fps_target(config: &Config) -> &str {
@@ -775,6 +870,48 @@ mod tests {
         let eff = effective_config(&f.host, &f.launch(client, Role::Stream)).unwrap();
         assert!(!eff.boolean("stream_audio", true));
         assert_eq!(eff.get("audio_sink", ""), "HDMI AVR");
+    }
+
+    #[test]
+    fn back_button_timeout_overrides_per_device_and_app_reach_input_policy() {
+        let f = crate::state::test_support::Fixture::new();
+        *f.host.config.write().unwrap() = Config::parse("back_button_timeout = 800\n").unwrap();
+        let mut client = f.client(u32::MAX);
+        let eff = effective_config(&f.host, &f.launch(client.clone(), Role::Stream)).unwrap();
+        assert_eq!(
+            butterpollo_input_policy::input_policy::Policy::resolve(&eff)
+                .unwrap()
+                .back_button_timeout,
+            Some(std::time::Duration::from_millis(800))
+        );
+
+        client.extra.insert(
+            "config_overrides".into(),
+            serde_json::json!({"back_button_timeout": 400, "guide_button_chord": "lb+rb+start+select"}),
+        );
+        let eff = effective_config(&f.host, &f.launch(client.clone(), Role::Stream)).unwrap();
+        let policy = butterpollo_input_policy::input_policy::Policy::resolve(&eff).unwrap();
+        assert_eq!(
+            policy.back_button_timeout,
+            Some(std::time::Duration::from_millis(400))
+        );
+        assert_eq!(
+            policy.guide_button_chord,
+            butterpollo_input_policy::input_policy::GuideButtonChord::parse("lb+rb+start+select")
+                .unwrap()
+        );
+
+        f.host.apps.write().unwrap()[0].extra.insert(
+            "config-overrides".into(),
+            serde_json::json!({"back_button_timeout": -1, "guide_button_chord": "l3+r3"}),
+        );
+        let eff = effective_config(&f.host, &f.launch(client, Role::Stream)).unwrap();
+        let policy = butterpollo_input_policy::input_policy::Policy::resolve(&eff).unwrap();
+        assert_eq!(policy.back_button_timeout, None);
+        assert_eq!(
+            policy.guide_button_chord,
+            butterpollo_input_policy::input_policy::GuideButtonChord::parse("l3+r3").unwrap()
+        );
     }
 
     #[test]
@@ -1141,5 +1278,21 @@ mod tests {
             gamepad_setting(&effective_config(&f.host, &app_launch).unwrap()),
             "vhf_switch"
         );
+    }
+
+    #[test]
+    fn effective_config_hdr_profile_lookup_never_blocks_on_cold_cache() {
+        let f = crate::state::test_support::Fixture::new();
+        let mut client = f.client(u32::MAX);
+        client.extra.insert(
+            "hdr_profile".into(),
+            serde_json::json!("nonexistent-cold-profile.icm"),
+        );
+        let launch = f.launch(client, Role::Stream);
+        let started = std::time::Instant::now();
+        let cfg = effective_config(&f.host, &launch).unwrap();
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        // Uncached/absent profile leaves default hdr_peak_brightness untouched.
+        assert_eq!(cfg.integer("hdr_peak_brightness", 1000), 1000);
     }
 }

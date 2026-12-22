@@ -417,6 +417,57 @@ fn unapplied_display_modes_are_visible_and_recovery_clears_them() {
         116_000,
     );
     assert_eq!(warnings.snapshot()[0].code, "display_refresh");
+    // Explicit fractional requests must warn when the display stays on integer 60/120 Hz,
+    // and clear once the exact fractional rate is applied.
+    super::report_mode(
+        &warnings,
+        (Some((3840, 2160)), Some(59_940), None),
+        (3840, 2160, 60_000, false),
+        59_940,
+    );
+    assert_eq!(warnings.snapshot()[0].code, "display_refresh");
+    super::report_mode(
+        &warnings,
+        (Some((3840, 2160)), Some(59_940), None),
+        (3840, 2160, 59_940, false),
+        59_940,
+    );
+    assert!(warnings.snapshot().is_empty());
+    // Integer 60 Hz requests still tolerate a physical 59.94 Hz panel.
+    super::report_mode(
+        &warnings,
+        (Some((3840, 2160)), Some(60_000), None),
+        (3840, 2160, 59_940, false),
+        60_000,
+    );
+    assert!(warnings.snapshot().is_empty());
+}
+
+#[test]
+fn refresh_matching_distinguishes_fractional_ntsc_from_integer_neighbors() {
+    for (fractional, integer) in [
+        (23_976, 24_000),
+        (23_980, 24_000),
+        (29_970, 30_000),
+        (59_940, 60_000),
+        (119_880, 120_000),
+        (143_980, 144_000),
+        (239_760, 240_000),
+    ] {
+        // Explicit fractional request rejects integer neighbor.
+        assert!(!super::refresh_matches(fractional, integer));
+        // Exact symmetric comparison rejects both directions (for restoration).
+        assert!(!super::refresh_matches_exact(fractional, integer));
+        assert!(!super::refresh_matches_exact(integer, fractional));
+        // Integer request tolerates nominal fractional physical panel.
+        assert!(super::refresh_matches(integer, fractional));
+        // Exact match succeeds within 5 mHz.
+        assert!(super::refresh_matches(fractional, fractional));
+        assert!(super::refresh_matches_exact(fractional, fractional));
+    }
+    // 23.980 from clientRefreshRateX100:2398 matches true 24000/1001 = 23_976 (4 mHz).
+    assert!(super::refresh_matches(23_980, 23_976));
+    assert!(super::refresh_matches_exact(23_980, 23_976));
 }
 
 #[test]
@@ -562,6 +613,21 @@ fn unsupported_physical_resolutions_keep_the_current_mode_and_rate() {
     assert_eq!(
         physical_mode(&odyssey, (None, Some(119_880)), current),
         (5120, 1440, 119_880)
+    );
+    // A display that only exposes Windows GDI's truncated NTSC label (59/119/23)
+    // still admits the fractional request and retains its fractional current rate.
+    let ntsc_tv = [(3840, 2160, 23), (3840, 2160, 59), (3840, 2160, 119)];
+    assert_eq!(
+        physical_mode(&ntsc_tv, (None, Some(59_940)), (3840, 2160, 119_880)),
+        (3840, 2160, 59_940)
+    );
+    assert_eq!(
+        physical_mode(&ntsc_tv, (None, Some(23_976)), (3840, 2160, 59_940)),
+        (3840, 2160, 23_976)
+    );
+    assert_eq!(
+        physical_mode(&ntsc_tv, (None, Some(144_000)), (3840, 2160, 59_940)),
+        (3840, 2160, 59_940)
     );
     // A resolution that only lacks the current refresh takes its highest.
     assert_eq!(

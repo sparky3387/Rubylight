@@ -85,7 +85,14 @@ impl OpHeader {
 /// An `OP_REQ_IMPORT` for `busid`; None when it does not fit.
 pub fn import_request(busid: &str) -> Option<[u8; IMPORT_REQUEST_BYTES]> {
     let mut out = [0; IMPORT_REQUEST_BYTES];
-    out[..OP_HEADER_BYTES].copy_from_slice(&OpHeader { version: VERSION, code: OP_REQ_IMPORT, status: 0 }.encode());
+    out[..OP_HEADER_BYTES].copy_from_slice(
+        &OpHeader {
+            version: VERSION,
+            code: OP_REQ_IMPORT,
+            status: 0,
+        }
+        .encode(),
+    );
     put_text(&mut out[OP_HEADER_BYTES..], busid)?;
     Some(out)
 }
@@ -101,7 +108,12 @@ pub fn decode_import_request(data: &[u8; IMPORT_REQUEST_BYTES]) -> Option<String
 
 /// The op header of an `OP_REP_IMPORT`; a [`Device`] follows when `status` is 0.
 pub fn import_reply(status: u32) -> [u8; OP_HEADER_BYTES] {
-    OpHeader { version: VERSION, code: OP_REP_IMPORT, status }.encode()
+    OpHeader {
+        version: VERSION,
+        code: OP_REP_IMPORT,
+        status,
+    }
+    .encode()
 }
 
 /// `usbip_usb_device`: the device as the import reply describes it.
@@ -231,14 +243,35 @@ impl Header {
     pub fn encode(&self) -> [u8; HEADER_BYTES] {
         let mut out = [0; HEADER_BYTES];
         let (command, base, words): (u32, Base, [u32; 5]) = match *self {
-            Self::Submit { base, flags, length, start_frame, packets, interval, setup } => {
+            Self::Submit {
+                base,
+                flags,
+                length,
+                start_frame,
+                packets,
+                interval,
+                setup,
+            } => {
                 out[40..48].copy_from_slice(&setup);
-                (CMD_SUBMIT, base, [flags, length, start_frame as u32, packets, interval])
+                (
+                    CMD_SUBMIT,
+                    base,
+                    [flags, length, start_frame as u32, packets, interval],
+                )
             }
             Self::Unlink { base, unlink } => (CMD_UNLINK, base, [unlink, 0, 0, 0, 0]),
-            Self::RetSubmit { base, status, length, start_frame, packets, errors } => {
-                (RET_SUBMIT, base, [status as u32, length, start_frame as u32, packets, errors])
-            }
+            Self::RetSubmit {
+                base,
+                status,
+                length,
+                start_frame,
+                packets,
+                errors,
+            } => (
+                RET_SUBMIT,
+                base,
+                [status as u32, length, start_frame as u32, packets, errors],
+            ),
             Self::RetUnlink { base, status } => (RET_UNLINK, base, [status as u32, 0, 0, 0, 0]),
         };
         for (at, value) in [command, base.seqnum, base.devid, base.direction, base.ep]
@@ -254,7 +287,12 @@ impl Header {
     /// None for an unknown command.
     pub fn decode(data: &[u8; HEADER_BYTES]) -> Option<Self> {
         let word = |index: usize| be32(data, index * 4);
-        let base = Base { seqnum: word(1), devid: word(2), direction: word(3), ep: word(4) };
+        let base = Base {
+            seqnum: word(1),
+            devid: word(2),
+            direction: word(3),
+            ep: word(4),
+        };
         Some(match word(0) {
             CMD_SUBMIT => Self::Submit {
                 base,
@@ -265,7 +303,10 @@ impl Header {
                 interval: word(9),
                 setup: data[40..48].try_into().ok()?,
             },
-            CMD_UNLINK => Self::Unlink { base, unlink: word(5) },
+            CMD_UNLINK => Self::Unlink {
+                base,
+                unlink: word(5),
+            },
             RET_SUBMIT => Self::RetSubmit {
                 base,
                 status: word(5) as i32,
@@ -274,7 +315,10 @@ impl Header {
                 packets: word(8),
                 errors: word(9),
             },
-            RET_UNLINK => Self::RetUnlink { base, status: word(5) as i32 },
+            RET_UNLINK => Self::RetUnlink {
+                base,
+                status: word(5) as i32,
+            },
             _ => return None,
         })
     }
@@ -292,20 +336,41 @@ pub fn submit_payload(direction: u32, length: u32, packets: u32) -> Option<usize
     if length > MAX_TRANSFER || packets > MAX_ISO_PACKETS {
         return None;
     }
-    let data = if direction == DIR_OUT { length as usize } else { 0 };
+    let data = if direction == DIR_OUT {
+        length as usize
+    } else {
+        0
+    };
     Some(data + packets as usize * ISO_PACKET_BYTES)
 }
 
 /// How many bytes follow a `RET_SUBMIT` for a submit of `direction`: the IN data and the packet
 /// descriptors. None when the reply does not fit the submit: more data than it asked for, or
 /// other packets (the driver reads as many descriptors as it sent).
-pub fn reply_payload(direction: u32, asked: u32, asked_packets: u32, length: u32, packets: u32) -> Option<usize> {
+pub fn reply_payload(
+    direction: u32,
+    asked: u32,
+    asked_packets: u32,
+    length: u32,
+    packets: u32,
+) -> Option<usize> {
     let (asked_packets, packets) = (iso_packets(asked_packets), iso_packets(packets));
-    if length > asked || packets != asked_packets {
+    if asked > MAX_TRANSFER
+        || length > asked
+        || packets != asked_packets
+        || packets > MAX_ISO_PACKETS
+    {
         return None;
     }
-    let data = if direction == DIR_IN { length as usize } else { 0 };
-    Some(data + packets as usize * ISO_PACKET_BYTES)
+    let data = if direction == DIR_IN {
+        usize::try_from(length).ok()?
+    } else {
+        0
+    };
+    let descriptors = usize::try_from(packets)
+        .ok()?
+        .checked_mul(ISO_PACKET_BYTES)?;
+    data.checked_add(descriptors)
 }
 
 /// One isochronous packet descriptor.
@@ -320,7 +385,15 @@ pub struct IsoPacket {
 impl IsoPacket {
     pub fn encode(&self) -> [u8; ISO_PACKET_BYTES] {
         let mut out = [0; ISO_PACKET_BYTES];
-        for (at, value) in [self.offset, self.length, self.actual_length, self.status as u32].into_iter().enumerate() {
+        for (at, value) in [
+            self.offset,
+            self.length,
+            self.actual_length,
+            self.status as u32,
+        ]
+        .into_iter()
+        .enumerate()
+        {
             out[at * 4..at * 4 + 4].copy_from_slice(&value.to_be_bytes());
         }
         out
@@ -338,8 +411,14 @@ impl IsoPacket {
 
 /// The packet descriptors that end a payload carrying `packets` of them; none for the "not
 /// isochronous" marker. None when the payload is too short to hold them.
-pub fn iso_descriptors(payload: &[u8], packets: u32) -> Option<impl Iterator<Item = IsoPacket> + '_> {
-    let start = payload.len().checked_sub(iso_packets(packets) as usize * ISO_PACKET_BYTES)?;
+pub fn iso_descriptors(
+    payload: &[u8],
+    packets: u32,
+) -> Option<impl Iterator<Item = IsoPacket> + '_> {
+    let bytes = usize::try_from(iso_packets(packets))
+        .ok()?
+        .checked_mul(ISO_PACKET_BYTES)?;
+    let start = payload.len().checked_sub(bytes)?;
     let (chunks, _) = payload[start..].as_chunks::<ISO_PACKET_BYTES>();
     Some(chunks.iter().map(IsoPacket::decode))
 }
@@ -347,13 +426,20 @@ pub fn iso_descriptors(payload: &[u8], packets: u32) -> Option<impl Iterator<Ite
 /// Whether a `RET_SUBMIT`'s packets fit the submit's: as many, the same offsets and lengths, no
 /// packet longer than its slot, and actual lengths that add up to the reply's `length` (IN data
 /// comes packed; Linux checks the sum both ways).
-pub fn iso_reply_fits(asked: &[IsoPacket], replied: impl Iterator<Item = IsoPacket>, length: u32) -> bool {
+pub fn iso_reply_fits(
+    asked: &[IsoPacket],
+    replied: impl Iterator<Item = IsoPacket>,
+    length: u32,
+) -> bool {
     let (mut count, mut total) = (0, 0u64);
     for replied in replied {
         let Some(asked) = asked.get(count) else {
             return false;
         };
-        if replied.offset != asked.offset || replied.length != asked.length || replied.actual_length > asked.length {
+        if replied.offset != asked.offset
+            || replied.length != asked.length
+            || replied.actual_length > asked.length
+        {
             return false;
         }
         total += u64::from(replied.actual_length);
@@ -367,7 +453,9 @@ pub fn iso_reply_fits(asked: &[IsoPacket], replied: impl Iterator<Item = IsoPack
 pub fn valid_busid(busid: &str) -> bool {
     (1..BUSID_BYTES).contains(&busid.len())
         && !busid.starts_with('-')
-        && busid.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':' | b'_'))
+        && busid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':' | b'_'))
 }
 
 fn be32(data: &[u8], at: usize) -> u32 {
@@ -433,7 +521,12 @@ mod tests {
 
     #[test]
     fn headers_round_trip_in_kernel_order() {
-        let base = Base { seqnum: 7, devid: 0x0001_0002, direction: DIR_IN, ep: 1 };
+        let base = Base {
+            seqnum: 7,
+            devid: 0x0001_0002,
+            direction: DIR_IN,
+            ep: 1,
+        };
         let submit = Header::Submit {
             base,
             flags: 0x200,
@@ -451,8 +544,24 @@ mod tests {
         assert_eq!(Header::decode(&bytes), Some(submit));
         for header in [
             Header::Unlink { base, unlink: 6 },
-            Header::RetSubmit { base: Base { seqnum: 7, ..Base::default() }, status: EPIPE, length: 0, start_frame: 0, packets: 0, errors: 0 },
-            Header::RetUnlink { base: Base { seqnum: 8, ..Base::default() }, status: ECONNRESET },
+            Header::RetSubmit {
+                base: Base {
+                    seqnum: 7,
+                    ..Base::default()
+                },
+                status: EPIPE,
+                length: 0,
+                start_frame: 0,
+                packets: 0,
+                errors: 0,
+            },
+            Header::RetUnlink {
+                base: Base {
+                    seqnum: 8,
+                    ..Base::default()
+                },
+                status: ECONNRESET,
+            },
         ] {
             assert_eq!(Header::decode(&header.encode()), Some(header));
         }
@@ -471,47 +580,126 @@ mod tests {
         assert_eq!(reply_payload(DIR_IN, 512, 0, 18, 0), Some(18));
         assert_eq!(reply_payload(DIR_OUT, 512, 0, 512, 0), Some(0));
         assert_eq!(reply_payload(DIR_IN, 192, 3, 150, 3), Some(150 + 48));
-        assert_eq!(reply_payload(DIR_IN, 512, 0, 513, 0), None, "more than asked for");
+        assert_eq!(
+            reply_payload(DIR_IN, 512, 0, 513, 0),
+            None,
+            "more than asked for"
+        );
         assert_eq!(reply_payload(DIR_IN, 192, 3, 0, 4), None, "other packets");
         assert_eq!(reply_payload(DIR_IN, 192, 3, 0, 0), None, "no packets");
     }
 
     #[test]
     fn iso_packets_round_trip() {
-        let packet = IsoPacket { offset: 64, length: 64, actual_length: 60, status: EOVERFLOW };
+        let packet = IsoPacket {
+            offset: 64,
+            length: 64,
+            actual_length: 60,
+            status: EOVERFLOW,
+        };
         assert_eq!(IsoPacket::decode(&packet.encode()), packet);
     }
 
     #[test]
     fn iso_descriptors_come_from_the_payload_tail() {
         let packets = [
-            IsoPacket { offset: 0, length: 64, actual_length: 60, status: 0 },
-            IsoPacket { offset: 64, length: 64, actual_length: 64, status: 0 },
+            IsoPacket {
+                offset: 0,
+                length: 64,
+                actual_length: 60,
+                status: 0,
+            },
+            IsoPacket {
+                offset: 64,
+                length: 64,
+                actual_length: 64,
+                status: 0,
+            },
         ];
         let mut payload = alloc::vec![0xaa; 124];
         payload.extend(packets.iter().flat_map(|packet| packet.encode()));
         assert!(iso_descriptors(&payload, 2).unwrap().eq(packets));
         assert_eq!(iso_descriptors(&payload, NOT_ISO).unwrap().count(), 0);
         assert!(iso_descriptors(&payload[..20], 2).is_none());
+        // Must never wrap `0x1000_0000 * 16 == 0` on 32-bit targets.
+        assert!(iso_descriptors(&payload, 0x1000_0000).is_none());
+        assert!(iso_descriptors(&payload, u32::MAX - 1).is_none());
     }
 
     #[test]
     fn iso_replies_keep_the_submitted_layout_and_add_up() {
         let asked = [
-            IsoPacket { offset: 0, length: 64, actual_length: 0, status: 0 },
-            IsoPacket { offset: 64, length: 64, actual_length: 0, status: 0 },
+            IsoPacket {
+                offset: 0,
+                length: 64,
+                actual_length: 0,
+                status: 0,
+            },
+            IsoPacket {
+                offset: 64,
+                length: 64,
+                actual_length: 0,
+                status: 0,
+            },
         ];
         let reply = |first: IsoPacket, second: IsoPacket| [first, second].into_iter();
-        let good = IsoPacket { actual_length: 60, ..asked[0] };
-        let full = IsoPacket { actual_length: 64, ..asked[1] };
+        let good = IsoPacket {
+            actual_length: 60,
+            ..asked[0]
+        };
+        let full = IsoPacket {
+            actual_length: 64,
+            ..asked[1]
+        };
         assert!(iso_reply_fits(&asked, reply(good, full), 124));
-        assert!(!iso_reply_fits(&asked, reply(good, full), 128), "the sum differs from the length");
-        assert!(!iso_reply_fits(&asked, reply(IsoPacket { offset: 4, ..good }, full), 124), "moved");
-        assert!(!iso_reply_fits(&asked, reply(IsoPacket { length: 128, ..good }, full), 124), "resized");
-        let long = IsoPacket { actual_length: 65, ..full };
-        assert!(!iso_reply_fits(&asked, reply(IsoPacket { actual_length: 59, ..good }, long), 124), "longer than its slot");
-        assert!(!iso_reply_fits(&asked, [good].into_iter(), 60), "fewer packets");
-        assert!(!iso_reply_fits(&asked[..1], reply(good, full), 124), "more packets");
+        assert!(
+            !iso_reply_fits(&asked, reply(good, full), 128),
+            "the sum differs from the length"
+        );
+        assert!(
+            !iso_reply_fits(&asked, reply(IsoPacket { offset: 4, ..good }, full), 124),
+            "moved"
+        );
+        assert!(
+            !iso_reply_fits(
+                &asked,
+                reply(
+                    IsoPacket {
+                        length: 128,
+                        ..good
+                    },
+                    full
+                ),
+                124
+            ),
+            "resized"
+        );
+        let long = IsoPacket {
+            actual_length: 65,
+            ..full
+        };
+        assert!(
+            !iso_reply_fits(
+                &asked,
+                reply(
+                    IsoPacket {
+                        actual_length: 59,
+                        ..good
+                    },
+                    long
+                ),
+                124
+            ),
+            "longer than its slot"
+        );
+        assert!(
+            !iso_reply_fits(&asked, [good].into_iter(), 60),
+            "fewer packets"
+        );
+        assert!(
+            !iso_reply_fits(&asked[..1], reply(good, full), 124),
+            "more packets"
+        );
     }
 
     #[test]
@@ -522,5 +710,21 @@ mod tests {
         assert!(!valid_busid("-1"));
         assert!(!valid_busid("1 1"));
         assert!(!valid_busid(&"1".repeat(32)));
+    }
+
+    #[test]
+    fn reply_payload_enforces_transfer_and_iso_packet_caps_without_overflow() {
+        assert_eq!(reply_payload(DIR_IN, 64, NOT_ISO, 64, NOT_ISO), Some(64));
+        assert_eq!(
+            reply_payload(DIR_OUT, 64, 2, 64, 2),
+            Some(2 * ISO_PACKET_BYTES)
+        );
+        assert_eq!(reply_payload(DIR_IN, MAX_TRANSFER + 1, 0, 0, 0), None);
+        assert_eq!(
+            reply_payload(DIR_IN, 0, MAX_ISO_PACKETS + 1, 0, MAX_ISO_PACKETS + 1),
+            None
+        );
+        assert_eq!(reply_payload(DIR_IN, 0, 0x1000_0000, 0, 0x1000_0000), None);
+        assert_eq!(reply_payload(DIR_IN, u32::MAX, 1, u32::MAX, 1), None);
     }
 }

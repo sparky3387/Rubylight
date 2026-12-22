@@ -62,6 +62,8 @@ public class HostWebUiActivity extends NightjarActivity {
     public static final String EXTRA_HOST_UUID = "com.limelight.HostWebUi.HOST_UUID";
 
     private WebView webView;
+    private View errorPanel;
+    private boolean loadFailed;
     private ProgressBar progressBar;
     private TextView titleView;
     private String initialUrl;
@@ -421,6 +423,19 @@ public class HostWebUiActivity extends NightjarActivity {
         TextView subtitleView = findViewById(R.id.webui_subtitle);
         progressBar = findViewById(R.id.webui_progress);
         webView = findViewById(R.id.webui_webview);
+        errorPanel = findViewById(R.id.webui_error_panel);
+        findViewById(R.id.webui_error_retry).setOnClickListener(v -> {
+            showWebView();
+            webView.loadUrl(initialUrl);
+        });
+        findViewById(R.id.webui_error_back).setOnClickListener(v -> {
+            if (webView.canGoBack()) {
+                showWebView();
+                webView.goBack();
+            } else {
+                finish();
+            }
+        });
 
         String hostTitle = getIntent().getStringExtra(EXTRA_TITLE);
         titleView.setText(hostTitle != null && !hostTitle.isEmpty()
@@ -429,6 +444,7 @@ public class HostWebUiActivity extends NightjarActivity {
 
         findViewById(R.id.webui_back).setOnClickListener(v -> {
             if (webView.canGoBack()) {
+                showWebView();
                 webView.goBack();
             } else {
                 finish();
@@ -440,7 +456,12 @@ public class HostWebUiActivity extends NightjarActivity {
                 return;
             }
             certMismatchAlertShown = false;
-            webView.reload();
+            showWebView();
+            if (webView.getUrl() != null) {
+                webView.reload();
+            } else {
+                webView.loadUrl(initialUrl);
+            }
         });
         findViewById(R.id.webui_open_browser).setOnClickListener(v -> openInExternalBrowser());
 
@@ -502,13 +523,27 @@ public class HostWebUiActivity extends NightjarActivity {
             }
 
             @Override
+            public void onReceivedError(WebView view, android.webkit.WebResourceRequest request,
+                                        android.webkit.WebResourceError error) {
+                if (request != null && request.isForMainFrame()) {
+                    loadFailed = true;
+                    LimeLog.warning("HostWebUiActivity: page failed to load: "
+                            + (error != null ? error.getDescription() : "unknown error"));
+                    showLoadError();
+                }
+            }
+
+            @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                loadFailed = false;
                 progressBar.setVisibility(View.VISIBLE);
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 progressBar.setVisibility(View.GONE);
+                // A failed load still finishes: the error panel, not a blank page, is the outcome.
+                if (loadFailed) showLoadError();
             }
         });
 
@@ -532,6 +567,19 @@ public class HostWebUiActivity extends NightjarActivity {
             webView.loadUrl(initialUrl);
         }
         UiHelper.notifyNewRootView(this);
+    }
+
+    private void showWebView() {
+        loadFailed = false;
+        errorPanel.setVisibility(View.GONE);
+        webView.setVisibility(View.VISIBLE);
+    }
+
+    /** A localized panel over the blank failed page: retry the load, or leave. */
+    private void showLoadError() {
+        progressBar.setVisibility(View.GONE);
+        webView.setVisibility(View.GONE);
+        errorPanel.setVisibility(View.VISIBLE);
     }
 
     private boolean hasAnyCertificatePin() {
@@ -560,7 +608,7 @@ public class HostWebUiActivity extends NightjarActivity {
         int msgRes = !hasAnyCertificatePin()
                 ? R.string.webui_ssl_no_pinned_cert
                 : R.string.webui_ssl_mismatch_blocked;
-        new NavigationDialogBuilder(this)
+        UiHelper.showDialog(this, new NavigationDialogBuilder(this)
                 .setTitle(R.string.webui_ssl_blocked_title)
                 .setMessage(msgRes)
                 .setPositiveButton(R.string.webui_open_in_browser, (d, w) -> {
@@ -569,7 +617,7 @@ public class HostWebUiActivity extends NightjarActivity {
                     }
                 })
                 .setNegativeButton(android.R.string.cancel, (d, w) -> finish())
-                .show();
+                .create());
     }
 
     private void promptHttpAuth(HttpAuthHandler handler, String host, String realm) {
@@ -592,14 +640,14 @@ public class HostWebUiActivity extends NightjarActivity {
         passEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         box.addView(passEdit);
 
-        new NavigationDialogBuilder(this)
+        UiHelper.showDialog(this, new NavigationDialogBuilder(this)
                 .setTitle(getString(R.string.webui_auth_title, host != null ? host : ""))
                 .setView(box)
                 .setPositiveButton(android.R.string.ok, (d, w) ->
                         handler.proceed(userEdit.getText().toString(), passEdit.getText().toString()))
                 .setNegativeButton(android.R.string.cancel, (d, w) -> handler.cancel())
                 .setOnCancelListener(d -> handler.cancel())
-                .show();
+                .create());
     }
 
     private boolean openInExternalBrowser() {

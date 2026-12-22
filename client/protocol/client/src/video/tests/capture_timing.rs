@@ -98,6 +98,64 @@ fn capture_timing_strips_8_bytes_from_pyrowave_records_envelope() {
 }
 
 #[test]
+fn wifi_keepawake_datagrams_are_ignored_without_disturbing_video() {
+    use aes_gcm::aead::generic_array::GenericArray;
+    use aes_gcm::aead::{AeadInPlace, KeyInit};
+    use rubylight_protocol::wifi_keepawake::DATAGRAM;
+
+    // Unencrypted and encrypted receivers both ignore 4-byte b"RLKA" keep-awake datagrams
+    // before packet counting, decryption, or frame reassembly.
+    let key = [0x42u8; 16];
+    let cipher = aes_gcm::Aes128Gcm::new(GenericArray::from_slice(&key));
+    for encrypted in [false, true] {
+        let mut host = Host::new();
+        let mut cfg = config(0x1);
+        if encrypted {
+            cfg.encryption_key = Some(key);
+        }
+        let mut rx = VideoReceiver::new(cfg);
+        let mut events = Vec::new();
+
+        // Keep-awake datagrams before any video frame do not count or emit events.
+        for t in 0..5 {
+            rx.receive(&DATAGRAM, t * 2, &mut events);
+        }
+        assert!(events.is_empty(), "encrypted={encrypted}");
+        assert_eq!(rx.stats().packets_received, 0, "encrypted={encrypted}");
+
+        // Interleaved keep-awake datagrams around a real video frame leave decoding intact.
+        let idr = h264_idr();
+        let mut packets = host.frame(&idr, 2);
+        if encrypted {
+            for (n, pkt) in packets.iter_mut().enumerate() {
+                let mut iv = [0u8; 12];
+                iv[..8].copy_from_slice(&(n as u64).to_le_bytes());
+                let tag = cipher
+                    .encrypt_in_place_detached(GenericArray::from_slice(&iv), &[], pkt)
+                    .unwrap();
+                let mut datagram = iv.to_vec();
+                datagram.extend_from_slice(&1u32.to_le_bytes());
+                datagram.extend_from_slice(&tag);
+                datagram.extend_from_slice(pkt);
+                *pkt = datagram;
+            }
+        }
+        let expected_packets = packets.len() as u64;
+        for (i, pkt) in packets.iter().enumerate() {
+            rx.receive(&DATAGRAM, 100 + i as u64 * 2, &mut events);
+            rx.receive(pkt, 101 + i as u64 * 2, &mut events);
+        }
+        rx.receive(&DATAGRAM, 200, &mut events);
+        assert_eq!(frames(&events).len(), 1, "encrypted={encrypted}");
+        assert_eq!(
+            rx.stats().packets_received,
+            expected_packets,
+            "encrypted={encrypted}"
+        );
+    }
+}
+
+#[test]
 fn capture_timing_preserves_pyrowave_timestamp_when_packet_1_arrives_before_packet_0() {
     let mut host = Host::new();
     host.fec_percent = 0;

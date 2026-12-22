@@ -15,6 +15,8 @@ import org.xmlpull.v1.XmlPullParserException;
 
 import java.io.IOException;
 import java.io.StringReader;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -34,6 +36,7 @@ final class AppViewReconciler {
         view.loadAppsBlocking();
         Context app = view.getApplicationContext();
         String uuid = view.uuidString;
+        com.limelight.grid.AppGridAdapter adapter = view.appGridAdapter;
         Thread reader = new Thread(() -> {
             String raw = null;
             List<NvApp> parsed = null;
@@ -52,11 +55,11 @@ final class AppViewReconciler {
             List<NvApp> apps = parsed;
             if (apps == null) return;
             view.runOnUiThread(() -> {
-                if (view.isFinishing() || view.isDestroyed() || view.appGridAdapter == null) return;
+                if (view.isFinishing() || view.isDestroyed() || view.appGridAdapter != adapter || adapter == null) return;
                 // A poll may have brought the host's own list while the cache was read: it is newer.
                 if (view.lastRawApplist != null) return;
                 view.lastRawApplist = rawList;
-                view.updateUiWithAppList(apps);
+                updateUiWithAppList(view, apps, true);
                 LimeLog.info("Loaded applist from cache");
             });
         }, "applist-cache");
@@ -122,11 +125,15 @@ final class AppViewReconciler {
                 view.appGridAdapter.notifyDataSetChanged();
                 view.updateLibraryState();
             }
-            view.viewChrome.showPcState(details.state != ComputerDetails.State.OFFLINE);
+            view.viewChrome.showPcState(details.state == ComputerDetails.State.ONLINE);
         });
     }
 
     static void updateUiWithAppList(AppView view, final List<NvApp> appList) {
+        updateUiWithAppList(view, appList, false);
+    }
+
+    private static void updateUiWithAppList(AppView view, List<NvApp> appList, boolean cached) {
         view.runOnUiThread(() -> {
             if (view.isFinishing() || view.isDestroyed()) {
                 return;
@@ -134,11 +141,10 @@ final class AppViewReconciler {
             view.lastAppListEmpty = appList.isEmpty();
             // The first saved list of a PC without the native API makes Home available.
             ShellBar.refresh(view);
-            view.showAppListStatus(!view.computer.hasPermission(ComputerDetails.PERMISSION_LIST) ?
-                    R.string.applist_permission_required : appList.isEmpty() ? R.string.library_no_apps : 0);
             boolean updated = false;
             List<AppView.AppObject> removedApps = view.appGridAdapter.getAllApps();
             Map<NvApp, AppView.AppObject> matches = matchApps(appList, removedApps);
+            List<AppView.AppObject> addedApps = new ArrayList<>();
             HashSet<Integer> remappedIds = new HashSet<>();
             HashSet<Integer> remappedHiddenIds = new HashSet<>();
 
@@ -163,7 +169,7 @@ final class AppViewReconciler {
                     }
                 } else {
                     // This app must be new
-                    view.appGridAdapter.addApp(new AppView.AppObject(app));
+                    addedApps.add(new AppView.AppObject(app));
 
                     // We could have a leftover shortcut from last time this PC was paired
                     // or if this app was removed then added again. Enable those shortcuts
@@ -175,52 +181,100 @@ final class AppViewReconciler {
             }
 
             // Next handle app removals
-            for (AppView.AppObject existingApp : removedApps) {
+            if (!removedApps.isEmpty()) {
+                Map<Integer, String> nonEmptyUuidById = new HashMap<>(appList.size());
                 for (NvApp app : appList) {
-                    if (existingApp.app.getAppId() == app.getAppId() &&
-                            !existingApp.app.getAppUuid().isEmpty() && !app.getAppUuid().isEmpty() &&
-                            !existingApp.app.getAppUuid().equals(app.getAppUuid())) {
-                        // A different known game owns this number now; it must not inherit hiding.
-                        remappedIds.add(existingApp.app.getAppId());
-                        break;
+                    if (!app.getAppUuid().isEmpty()) {
+                        String prev = nonEmptyUuidById.get(app.getAppId());
+                        if (prev == null) nonEmptyUuidById.put(app.getAppId(), app.getAppUuid());
+                        else if (!prev.equals(app.getAppUuid())) nonEmptyUuidById.put(app.getAppId(), "");
                     }
                 }
-                view.shortcutHelper.disableAppShortcut(view.computer, existingApp.app, "App removed from PC");
-                view.appGridAdapter.removeApp(existingApp);
-                updated = true;
+                for (AppView.AppObject existingApp : removedApps) {
+                    if (!existingApp.app.getAppUuid().isEmpty()) {
+                        String replacementUuid = nonEmptyUuidById.get(existingApp.app.getAppId());
+                        if (replacementUuid != null && !replacementUuid.equals(existingApp.app.getAppUuid())) {
+                            // A different known game owns this number now; it must not inherit hiding.
+                            remappedIds.add(existingApp.app.getAppId());
+                        }
+                    }
+                    view.shortcutHelper.disableAppShortcut(view.computer, existingApp.app, "App removed from PC");
+                    updated = true;
+                }
             }
+
+            view.appGridAdapter.applyAppChanges(addedApps, removedApps, remappedIds.isEmpty() && updated);
 
             if (!remappedIds.isEmpty()) {
                 // Apply all ID moves together so hosts swapping IDs cannot lose a hidden choice.
                 view.hiddenAppIds.removeAll(remappedIds);
                 view.hiddenAppIds.addAll(remappedHiddenIds);
                 view.updateHiddenApps(true);
-            } else if (updated) {
-                view.appGridAdapter.notifyDataSetChanged();
             }
-            view.updateLibraryState();
+            // A disk read can finish after the network already reported a failure or disconnection.
+            if (cached && view.libraryStatus == R.string.applist_load_failed) {
+                view.updateLibraryState();
+            } else {
+                view.showAppListStatus(view.computer.state == ComputerDetails.State.OFFLINE ? R.string.library_offline
+                        : !view.computer.hasPermission(ComputerDetails.PERMISSION_LIST) ? R.string.applist_permission_required
+                        : appList.isEmpty() ? R.string.library_no_apps : 0);
+            }
         });
     }
 
     private static Map<NvApp, AppView.AppObject> matchApps(List<NvApp> apps, List<AppView.AppObject> unmatched) {
-        Map<NvApp, AppView.AppObject> matches = new HashMap<>();
-        // Resolve UUIDs before legacy numbers, using the original catalogue throughout. Otherwise
-        // an ID move can make a legacy item consume a known game's identity later in the same poll.
-        for (int pass = 0; pass < 2; pass++) {
-            for (NvApp app : apps) {
-                if (matches.containsKey(app)) continue;
-                for (int i = 0; i < unmatched.size(); i++) {
-                    NvApp previous = unmatched.get(i).app;
-                    boolean bothHaveUuid = !previous.getAppUuid().isEmpty() && !app.getAppUuid().isEmpty();
-                    boolean match = pass == 0 ? bothHaveUuid && previous.getAppUuid().equals(app.getAppUuid()) :
-                            !bothHaveUuid && previous.getAppId() == app.getAppId();
-                    if (match) {
-                        matches.put(app, unmatched.remove(i));
-                        break;
-                    }
-                }
+        Map<NvApp, AppView.AppObject> matches = new HashMap<>(apps.size());
+        if (unmatched.isEmpty() || apps.isEmpty()) return matches;
+        boolean[] taken = new boolean[unmatched.size()];
+        Map<String, ArrayDeque<Integer>> byUuid = new HashMap<>(unmatched.size());
+        for (int i = 0; i < unmatched.size(); i++) {
+            String uuid = unmatched.get(i).app.getAppUuid();
+            if (!uuid.isEmpty()) {
+                byUuid.computeIfAbsent(uuid, k -> new ArrayDeque<>(1)).addLast(i);
             }
         }
+        // Resolve UUIDs before legacy numbers, using the original catalogue throughout. Otherwise
+        // an ID move can make a legacy item consume a known game's identity later in the same poll.
+        for (NvApp app : apps) {
+            String uuid = app.getAppUuid();
+            if (uuid.isEmpty()) continue;
+            ArrayDeque<Integer> q = byUuid.get(uuid);
+            if (q != null && !q.isEmpty()) {
+                int idx = q.pollFirst();
+                taken[idx] = true;
+                matches.put(app, unmatched.get(idx));
+            }
+        }
+        Map<Integer, ArrayDeque<Integer>> byId = new HashMap<>(unmatched.size());
+        Map<Integer, ArrayDeque<Integer>> legacyById = new HashMap<>();
+        for (int i = 0; i < unmatched.size(); i++) {
+            if (taken[i]) continue;
+            NvApp previous = unmatched.get(i).app;
+            int id = previous.getAppId();
+            byId.computeIfAbsent(id, k -> new ArrayDeque<>(1)).addLast(i);
+            if (previous.getAppUuid().isEmpty()) {
+                legacyById.computeIfAbsent(id, k -> new ArrayDeque<>(1)).addLast(i);
+            }
+        }
+        for (NvApp app : apps) {
+            if (matches.containsKey(app)) continue;
+            ArrayDeque<Integer> q = app.getAppUuid().isEmpty()
+                    ? byId.get(app.getAppId())
+                    : legacyById.get(app.getAppId());
+            if (q == null) continue;
+            while (!q.isEmpty() && taken[q.peekFirst()]) q.pollFirst();
+            if (!q.isEmpty()) {
+                int idx = q.pollFirst();
+                taken[idx] = true;
+                matches.put(app, unmatched.get(idx));
+            }
+        }
+        List<AppView.AppObject> remaining = new ArrayList<>();
+        for (int i = 0; i < unmatched.size(); i++) {
+            if (!taken[i]) remaining.add(unmatched.get(i));
+        }
+        unmatched.clear();
+        unmatched.addAll(remaining);
         return matches;
     }
 }

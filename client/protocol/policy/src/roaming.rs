@@ -2,6 +2,13 @@
 //! about. Pure state machine (no I/O or clock), matching Android's `RoamingNetworkWatch`.
 
 pub const RECHECK_MS: u64 = crate::recovery::PEER_TIMEOUT_MS as u64;
+/// The most a return's recheck may be re-armed, counted absolutely from the return itself:
+/// a route toward the host can appear a few seconds late (a slow 802.1X authentication plus
+/// DHCP), so a settling network's hints push the deadline out — but hints also keep arriving
+/// all session on a busy network, and without an absolute cap every such hint would re-arm
+/// the recheck forever and it would never expire. 120 s covers a slow authentication and
+/// DHCP round-trip with margin while still letting the recheck end.
+pub const MAX_REARM_TOTAL_MS: u64 = 120_000;
 pub const NETWORK_CARRIES_ON: i32 = 0;
 pub const NETWORK_ROAMED: i32 = 1;
 pub const NETWORK_CANNOT_CONTINUE: i32 = 2;
@@ -25,7 +32,9 @@ pub struct RoamingTracker {
     stopped: bool,
     recheck: Option<u64>,
     recheck_metered: bool,
-    recheck_until: u64,
+    /// The absolute end of rechecking: the return the recheck belongs to, plus
+    /// [`MAX_REARM_TOTAL_MS`]. Zero when no recheck is armed.
+    recheck_cap_until: u64,
     recheck_addresses: Option<String>,
     recheck_nat64: bool,
 }
@@ -38,7 +47,7 @@ impl RoamingTracker {
             stopped: false,
             recheck: None,
             recheck_metered: false,
-            recheck_until: 0,
+            recheck_cap_until: 0,
             recheck_addresses: None,
             recheck_nat64: false,
         }
@@ -63,7 +72,7 @@ impl RoamingTracker {
         let metered = !not_metered;
         self.current = Some(network);
         self.lost = false;
-        self.recheck = None;
+        self.clear_recheck();
         CapabilitiesStep::Ask { metered, returned }
     }
 
@@ -79,14 +88,37 @@ impl RoamingTracker {
             return None;
         }
         if change == NETWORK_CARRIES_ON {
-            // The same address back, or no route yet: ask again when its addresses change.
+            // The same address back, or no route yet: ask again when its addresses change,
+            // up to the absolute cap anchored at this return (`MAX_REARM_TOTAL_MS`).
             self.recheck = Some(network);
             self.recheck_metered = metered;
-            self.recheck_until = now_ms.saturating_add(RECHECK_MS);
+            self.recheck_cap_until = now_ms.saturating_add(MAX_REARM_TOTAL_MS);
             self.recheck_addresses = None;
             self.recheck_nat64 = false;
         }
         Some((change, metered))
+    }
+
+    /// Ends any armed recheck and its absolute cap.
+    fn clear_recheck(&mut self) {
+        self.recheck = None;
+        self.recheck_cap_until = 0;
+    }
+
+    /// Whether the recheck's absolute cap has passed at `now_ms`: re-arming ends there,
+    /// however many hints arrive.
+    fn past_cap(&self, now_ms: u64) -> bool {
+        self.recheck_cap_until != 0 && now_ms > self.recheck_cap_until
+    }
+
+    /// Retires an armed recheck once `now_ms` has passed [`MAX_REARM_TOTAL_MS`].
+    fn expire_if_past_cap(&mut self, network: u64, now_ms: u64) {
+        if self.stopped || self.current != Some(network) || self.recheck != Some(network) {
+            return;
+        }
+        if self.past_cap(now_ms) {
+            self.clear_recheck();
+        }
     }
 
     pub fn capabilities(
@@ -97,7 +129,10 @@ impl RoamingTracker {
         ask_engine: impl FnOnce(bool) -> i32,
     ) -> Option<(i32, bool)> {
         match self.begin_capabilities(network, not_metered) {
-            CapabilitiesStep::Ignore => None,
+            CapabilitiesStep::Ignore => {
+                self.expire_if_past_cap(network, now_ms);
+                None
+            }
             CapabilitiesStep::Ask { metered, returned } => {
                 let change = ask_engine(metered);
                 self.finish_capabilities(network, metered, returned, change, now_ms)
@@ -115,8 +150,10 @@ impl RoamingTracker {
         if self.stopped || self.lost || self.recheck != Some(network) {
             return AddressesStep::Ignore;
         }
-        if now_ms > self.recheck_until {
-            self.recheck = None;
+        // Past the absolute cap counted from the return, the recheck has expired:
+        // late addresses no longer ask, however they arrive.
+        if self.past_cap(now_ms) {
+            self.clear_recheck();
             return AddressesStep::Ignore;
         }
         // A prefix found after the addresses is news too.
@@ -135,7 +172,7 @@ impl RoamingTracker {
         if self.stopped || change == NETWORK_CARRIES_ON {
             return None;
         }
-        self.recheck = None;
+        self.clear_recheck();
         Some((change, self.recheck_metered))
     }
 
@@ -161,7 +198,7 @@ impl RoamingTracker {
             return false;
         }
         self.lost = true;
-        self.recheck = None;
+        self.clear_recheck();
         true
     }
 
@@ -370,7 +407,7 @@ mod tests {
     }
 
     #[test]
-    fn a_return_is_asked_again_only_until_the_connections_own_timeout() {
+    fn a_return_is_reasked_when_its_addresses_arrive_past_the_first_deadline() {
         let mut events = Events::new();
         let mut now = 1000;
         let mut tracker = RoamingTracker::new(Some(WIFI));
@@ -381,10 +418,76 @@ mod tests {
         events.drive_cap(&mut tracker, OTHER_WIFI, false, now);
         events.drive_addr(&mut tracker, OTHER_WIFI, "fe80::1", false, now);
         assert_eq!(events.seen, vec!["changed metered"]);
+        // Past the first deadline, new addresses arriving are still news: the
+        // hint re-arms the recheck instead of being dropped with it.
         now += RECHECK_MS + 1;
         events.answer = NETWORK_CANNOT_CONTINUE;
         events.drive_addr(&mut tracker, OTHER_WIFI, "fe80::1 192.168.1.21", false, now);
-        assert_eq!(events.seen, vec!["changed metered"]);
+        assert_eq!(
+            events.seen,
+            vec!["changed metered", "changed metered", "returned 2 metered"]
+        );
+        // A capability hint for the rechecked network re-arms it too: after a
+        // fresh return, a hint just before the deadline keeps later addresses
+        // askable past it.
+        events.seen.clear();
+        events.answer = NETWORK_CARRIES_ON;
+        now = 1000;
+        let mut tracker = RoamingTracker::new(Some(WIFI));
+        events.drive_lost(&mut tracker, WIFI);
+        events.drive_cap(&mut tracker, OTHER_WIFI, true, now);
+        events.seen.clear();
+        now += RECHECK_MS - 1;
+        events.drive_cap(&mut tracker, OTHER_WIFI, true, now);
+        now += RECHECK_MS - 1;
+        events.answer = NETWORK_CANNOT_CONTINUE;
+        events.drive_addr(&mut tracker, OTHER_WIFI, "192.168.1.22", false, now);
+        assert_eq!(events.seen, vec!["changed", "returned 2"]);
+    }
+
+    #[test]
+    fn rearming_ends_at_the_absolute_cap_from_the_return() {
+        let mut events = Events::new();
+        let returned_at = 1000;
+        let mut tracker = RoamingTracker::new(Some(WIFI));
+        events.drive_lost(&mut tracker, WIFI);
+        events.drive_cap(&mut tracker, OTHER_WIFI, true, returned_at);
+        events.seen.clear();
+        // Within the absolute cap, hints keep re-arming: addresses arriving
+        // late still ask the engine.
+        events.drive_addr(
+            &mut tracker,
+            OTHER_WIFI,
+            "fe80::1",
+            false,
+            returned_at + MAX_REARM_TOTAL_MS - 1,
+        );
+        assert_eq!(events.seen, vec!["changed"]);
+        // A capability hint just before the cap does not buy past it, and past
+        // the cap the recheck has expired: late addresses are ignored, and stay
+        // ignored however often they arrive.
+        events.drive_cap(
+            &mut tracker,
+            OTHER_WIFI,
+            true,
+            returned_at + MAX_REARM_TOTAL_MS - 1,
+        );
+        events.answer = NETWORK_CANNOT_CONTINUE;
+        events.drive_addr(
+            &mut tracker,
+            OTHER_WIFI,
+            "fe80::1 192.168.1.21",
+            false,
+            returned_at + MAX_REARM_TOTAL_MS + 1,
+        );
+        events.drive_addr(
+            &mut tracker,
+            OTHER_WIFI,
+            "fe80::1 192.168.1.22",
+            false,
+            returned_at + MAX_REARM_TOTAL_MS + 2,
+        );
+        assert_eq!(events.seen, vec!["changed"]);
     }
 
     #[test]

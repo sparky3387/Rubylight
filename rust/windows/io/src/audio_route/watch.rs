@@ -11,9 +11,9 @@
 
 use super::{
     has_pending_playback, hooks,
-    microphone::{microphone_pending, recover_microphone_quiet},
-    notify::{EndpointWatch, NotifyFilter},
-    recover_quiet,
+    microphone::{microphone_pending, recover_microphone_quiet_report},
+    notify::EndpointWatch,
+    recover_quiet_report,
 };
 use anyhow::Result;
 use std::{
@@ -44,15 +44,29 @@ const SETTLE_SCHEDULE: &[Duration] = &[
 /// Safety-net poll while a restore is pending in case Windows missed an endpoint
 /// event or a stream was active when the endpoint returned.
 const SAFETY_POLL: Duration = Duration::from_secs(30);
-/// Notification filter for [`PendingRestoreWatch`]: ignore property-value
-/// changes (format/volume tweaks) and only wake on endpoint arrivals, device
-/// state changes, or default-device switches.
-const RESTORE_NOTIFY_FILTER: NotifyFilter = NotifyFilter::EndpointChanges;
+/// Ignore `OnDefaultDeviceChanged` echoes shortly after a failed recovery pass
+/// that invoked `IPolicyConfig::SetDefaultEndpoint`, so Windows' own asynchronous
+/// default-change notifications cannot cancel `SETTLE_SCHEDULE` backoff and
+/// retrigger a 250 ms retry loop (#259).
+const SELF_ECHO_COOLDOWN: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoverOutcome {
+    /// No pending playback or microphone restore remains.
+    Resolved,
+    /// Still pending; this pass did not invoke `SetDefaultEndpoint`.
+    PendingNoSwitch,
+    /// Still pending; this pass invoked `SetDefaultEndpoint`, which causes
+    /// Windows to emit asynchronous `OnDefaultDeviceChanged` notifications.
+    PendingAttemptedSwitch,
+}
 
 struct WatchSignal {
     pending: AtomicBool,
     transition_fired: AtomicBool,
     event_fired: AtomicBool,
+    default_event_fired: AtomicBool,
+    ignore_default_until: Mutex<Option<Instant>>,
     resolved_fired: AtomicBool,
     stop: AtomicBool,
     thread: Mutex<Option<Thread>>,
@@ -64,6 +78,8 @@ impl WatchSignal {
             pending: AtomicBool::new(initially_pending),
             transition_fired: AtomicBool::new(initially_pending),
             event_fired: AtomicBool::new(false),
+            default_event_fired: AtomicBool::new(false),
+            ignore_default_until: Mutex::new(None),
             resolved_fired: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             thread: Mutex::new(None),
@@ -90,6 +106,44 @@ impl WatchSignal {
     fn notify_endpoint_event(&self) {
         self.event_fired.store(true, Ordering::Release);
         self.unpark();
+    }
+
+    fn notify_default_event(&self) {
+        let suppressed = self
+            .ignore_default_until
+            .lock()
+            .unwrap()
+            .is_some_and(|until| Instant::now() < until);
+        if suppressed {
+            return;
+        }
+        self.default_event_fired.store(true, Ordering::Release);
+        self.unpark();
+    }
+
+    fn has_wake_event(&self) -> bool {
+        self.event_fired.load(Ordering::Acquire) || self.default_event_fired.load(Ordering::Acquire)
+    }
+
+    fn take_wake_event(&self) -> bool {
+        let topology = self.event_fired.swap(false, Ordering::AcqRel);
+        let default = self.default_event_fired.swap(false, Ordering::AcqRel);
+        topology || default
+    }
+
+    fn suppress_self_default_echo(&self, cooldown: Duration) {
+        // Set the deadline BEFORE clearing `default_event_fired` so callbacks
+        // that fired during `try_recover()` are cleared and callbacks arriving
+        // asynchronously right afterward are suppressed on entry.
+        if !cooldown.is_zero() {
+            *self.ignore_default_until.lock().unwrap() = Some(Instant::now() + cooldown);
+        }
+        self.default_event_fired.store(false, Ordering::Release);
+    }
+
+    fn clear_self_default_echo(&self) {
+        *self.ignore_default_until.lock().unwrap() = None;
+        self.default_event_fired.store(false, Ordering::Release);
     }
 
     fn stop(&self) {
@@ -124,9 +178,12 @@ fn has_pending_restore(directory: &Path) -> bool {
             .unwrap_or(false)
 }
 
-fn try_recover_once(directory: &Path) -> bool {
+fn try_recover_once(directory: &Path) -> RecoverOutcome {
+    let mut attempted_switch = false;
     if has_pending_playback(directory) {
-        match recover_quiet(directory) {
+        let (result, switched) = recover_quiet_report(directory);
+        attempted_switch |= switched;
+        match result {
             Ok(()) => {
                 let _ = hooks::mark_audio(false);
             }
@@ -142,7 +199,9 @@ fn try_recover_once(directory: &Path) -> bool {
         .map(|pending| pending.is_some())
         .unwrap_or(false);
     if mic_pending {
-        match recover_microphone_quiet(directory) {
+        let (result, switched) = recover_microphone_quiet_report(directory);
+        attempted_switch |= switched;
+        match result {
             Ok(()) => {
                 let _ = hooks::mark_microphone(false);
             }
@@ -154,13 +213,20 @@ fn try_recover_once(directory: &Path) -> bool {
             }
         }
     }
-    !has_pending_restore(directory)
+    if !has_pending_restore(directory) {
+        RecoverOutcome::Resolved
+    } else if attempted_switch {
+        RecoverOutcome::PendingAttemptedSwitch
+    } else {
+        RecoverOutcome::PendingNoSwitch
+    }
 }
 
 struct WatchTimings {
     debounce: Duration,
     settle_schedule: &'static [Duration],
     safety_poll: Duration,
+    self_echo_cooldown: Duration,
 }
 
 impl Default for WatchTimings {
@@ -169,6 +235,7 @@ impl Default for WatchTimings {
             debounce: DEBOUNCE,
             settle_schedule: SETTLE_SCHEDULE,
             safety_poll: SAFETY_POLL,
+            self_echo_cooldown: SELF_ECHO_COOLDOWN,
         }
     }
 }
@@ -208,7 +275,7 @@ impl PendingRestoreWatch {
                     WatchTimings::default(),
                     || has_pending_restore(&directory),
                     || try_recover_once(&directory),
-                    |wake| EndpointWatch::new_filtered(wake, RESTORE_NOTIFY_FILTER),
+                    EndpointWatch::new_restore_watch,
                 );
             });
         let join = match join {
@@ -276,7 +343,7 @@ fn debounce_events(signal: &WatchSignal, debounce: Duration) {
         if now >= debounce_cap {
             return;
         }
-        if signal.event_fired.swap(false, Ordering::AcqRel) {
+        if signal.take_wake_event() {
             quiet_deadline = (now + debounce).min(debounce_cap);
         }
         if now >= quiet_deadline {
@@ -290,8 +357,8 @@ fn run_watch_loop<W>(
     signal: &Arc<WatchSignal>,
     timings: WatchTimings,
     mut is_pending: impl FnMut() -> bool,
-    mut try_recover: impl FnMut() -> bool,
-    mut register: impl FnMut(super::notify::Wake) -> Result<W>,
+    mut try_recover: impl FnMut() -> RecoverOutcome,
+    mut register: impl FnMut(super::notify::Wake, super::notify::Wake) -> Result<W>,
 ) {
     let mut registration: Option<W> = None;
     let mut settle_index: usize = 0;
@@ -305,6 +372,7 @@ fn run_watch_loop<W>(
             was_pending = false;
             signal.transition_fired.store(false, Ordering::Release);
             signal.event_fired.store(false, Ordering::Release);
+            signal.clear_self_default_echo();
             signal.resolved_fired.store(false, Ordering::Release);
             if !signal.pending.load(Ordering::Acquire) && !signal.stop.load(Ordering::Acquire) {
                 thread::park();
@@ -318,8 +386,12 @@ fn run_watch_loop<W>(
         }
 
         if registration.is_none() {
-            let wake_signal = signal.clone();
-            match register(Arc::new(move || wake_signal.notify_endpoint_event())) {
+            let topology_signal = signal.clone();
+            let default_signal = signal.clone();
+            match register(
+                Arc::new(move || topology_signal.notify_endpoint_event()),
+                Arc::new(move || default_signal.notify_default_event()),
+            ) {
                 Ok(watch) => {
                     registration = Some(watch);
                 }
@@ -336,11 +408,12 @@ fn run_watch_loop<W>(
 
         if signal.transition_fired.swap(false, Ordering::AcqRel) {
             settle_index = 0;
+            *signal.ignore_default_until.lock().unwrap() = None;
         }
 
-        if signal.event_fired.swap(false, Ordering::AcqRel) {
+        if signal.take_wake_event() {
             // Coalesce bursty HDMI/driver endpoint events before calling Policy.
-            // Do NOT blindly overwrite `event_fired` past `debounce_cap`: if a
+            // Do NOT blindly overwrite event flags past `debounce_cap`: if a
             // new event arrives late in the coalesce window or past the cap, it
             // stays armed for the next pass instead of being dropped.
             debounce_events(signal, timings.debounce);
@@ -350,15 +423,26 @@ fn run_watch_loop<W>(
             settle_index = 0;
         }
 
-        if try_recover() {
-            tracing::info!("deferred audio default restore completed");
-            signal.pending.store(false, Ordering::Release);
-            signal.transition_fired.store(false, Ordering::Release);
-            signal.resolved_fired.store(false, Ordering::Release);
-            registration = None;
-            settle_index = 0;
-            was_pending = false;
-            continue;
+        match try_recover() {
+            RecoverOutcome::Resolved => {
+                tracing::info!("deferred audio default restore completed");
+                signal.pending.store(false, Ordering::Release);
+                signal.transition_fired.store(false, Ordering::Release);
+                signal.resolved_fired.store(false, Ordering::Release);
+                signal.clear_self_default_echo();
+                registration = None;
+                settle_index = 0;
+                was_pending = false;
+                continue;
+            }
+            RecoverOutcome::PendingAttemptedSwitch => {
+                // `SetDefaultEndpoint` causes Windows to emit `OnDefaultDeviceChanged`
+                // asynchronously even when the switch is ignored. Suppress our own
+                // default-change echoes so the watcher follows `SETTLE_SCHEDULE` and
+                // `SAFETY_POLL` instead of retriggering itself every 250 ms (#259).
+                signal.suppress_self_default_echo(timings.self_echo_cooldown);
+            }
+            RecoverOutcome::PendingNoSwitch => {}
         }
 
         let delay = if let Some(&delay) = timings.settle_schedule.get(settle_index) {
@@ -369,7 +453,7 @@ fn run_watch_loop<W>(
         };
         let wait_deadline = Instant::now() + delay;
         park_until(wait_deadline, || {
-            signal.event_fired.load(Ordering::Acquire)
+            signal.has_wake_event()
                 || signal.transition_fired.load(Ordering::Acquire)
                 || signal.resolved_fired.load(Ordering::Acquire)
                 || signal.stop.load(Ordering::Acquire)
@@ -420,6 +504,7 @@ mod tests {
                     debounce: Duration::from_millis(10),
                     settle_schedule: SCHEDULE,
                     safety_poll: Duration::from_secs(5),
+                    self_echo_cooldown: Duration::from_millis(50),
                 },
                 move || p_check.load(Ordering::Acquire),
                 move || {
@@ -427,10 +512,12 @@ mod tests {
                     let ok = t_allow.load(Ordering::Acquire);
                     if ok {
                         pending_flag.store(false, Ordering::Release);
+                        RecoverOutcome::Resolved
+                    } else {
+                        RecoverOutcome::PendingNoSwitch
                     }
-                    ok
                 },
-                move |wake| {
+                move |wake, _default_wake| {
                     t_reg_count.fetch_add(1, Ordering::AcqRel);
                     t_registered.store(true, Ordering::Release);
                     *t_wake.lock().unwrap() = Some(wake);
@@ -514,6 +601,7 @@ mod tests {
                     debounce: Duration::from_millis(10),
                     settle_schedule: SCHEDULE,
                     safety_poll: Duration::from_secs(30),
+                    self_echo_cooldown: Duration::from_millis(50),
                 },
                 move || p_check.load(Ordering::Acquire),
                 move || {
@@ -523,10 +611,12 @@ mod tests {
                     let ok = attempt >= 4;
                     if ok {
                         pending_flag.store(false, Ordering::Release);
+                        RecoverOutcome::Resolved
+                    } else {
+                        RecoverOutcome::PendingAttemptedSwitch
                     }
-                    ok
                 },
-                move |_wake| {
+                move |_wake, _default_wake| {
                     t_registered.store(true, Ordering::Release);
                     Ok(FakeRegistration {
                         active: t_registered.clone(),
@@ -578,6 +668,7 @@ mod tests {
                     debounce: Duration::from_millis(25),
                     settle_schedule: SCHEDULE,
                     safety_poll: Duration::from_secs(30),
+                    self_echo_cooldown: Duration::from_millis(50),
                 },
                 move || p_check.load(Ordering::Acquire),
                 move || {
@@ -585,10 +676,12 @@ mod tests {
                     let ok = t_allow.load(Ordering::Acquire);
                     if ok {
                         pending_flag.store(false, Ordering::Release);
+                        RecoverOutcome::Resolved
+                    } else {
+                        RecoverOutcome::PendingNoSwitch
                     }
-                    ok
                 },
-                move |wake| {
+                move |wake, _default_wake| {
                     t_registered.store(true, Ordering::Release);
                     *t_wake.lock().unwrap() = Some(wake);
                     Ok(FakeRegistration {
@@ -675,6 +768,7 @@ mod tests {
                     debounce: Duration::from_millis(10),
                     settle_schedule: SCHEDULE,
                     safety_poll: Duration::from_secs(30),
+                    self_echo_cooldown: Duration::from_millis(50),
                 },
                 move || p_check.load(Ordering::Acquire),
                 move || {
@@ -682,27 +776,29 @@ mod tests {
                     let ok = t_allow.load(Ordering::Acquire);
                     if ok {
                         pending_flag.store(false, Ordering::Release);
+                        RecoverOutcome::Resolved
+                    } else {
+                        RecoverOutcome::PendingNoSwitch
                     }
-                    ok
                 },
-                move |wake| {
-                    let _ = wake_tx.send(wake);
+                move |wake, default_wake| {
+                    let _ = wake_tx.send((wake, default_wake));
                     Ok(())
                 },
             );
         });
 
         signal.arm();
-        let wake = wake_rx
+        let (wake, default_wake) = wake_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("watcher did not register EndpointWatch");
         let held = Rc::new(RefCell::new(None));
-        let watch = EndpointWatch::register_filtered(
+        let watch = EndpointWatch::register_restore_watch(
             Box::new(LocalEvents {
                 client: held.clone(),
             }),
             wake,
-            RESTORE_NOTIFY_FILTER,
+            default_wake,
         )
         .unwrap();
         let client = held.borrow().clone().unwrap();
@@ -781,6 +877,7 @@ mod tests {
                     debounce,
                     settle_schedule: SCHEDULE,
                     safety_poll: Duration::from_secs(30),
+                    self_echo_cooldown: Duration::from_millis(50),
                 },
                 || true,
                 move || {
@@ -793,9 +890,9 @@ mod tests {
                     {
                         wake();
                     }
-                    false
+                    RecoverOutcome::PendingNoSwitch
                 },
-                move |wake| {
+                move |wake, _default_wake| {
                     *t_wake.lock().unwrap() = Some(wake);
                     Ok(())
                 },
@@ -855,5 +952,99 @@ mod tests {
                 "second settle wait was cut short to {gap_3_to_4:?}"
             );
         }
+    }
+
+    #[test]
+    fn self_default_change_echo_after_attempted_switch_respects_backoff_while_external_events_wake()
+    {
+        let signal = Arc::new(WatchSignal::new(false));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let allow_success = Arc::new(AtomicBool::new(false));
+        let topology_slot: Arc<Mutex<Option<super::super::notify::Wake>>> =
+            Arc::new(Mutex::new(None));
+        let default_slot: Arc<Mutex<Option<super::super::notify::Wake>>> =
+            Arc::new(Mutex::new(None));
+
+        let t_signal = signal.clone();
+        let t_attempts = attempts.clone();
+        let t_allow = allow_success.clone();
+        let t_topology = topology_slot.clone();
+        let t_default = default_slot.clone();
+
+        let join = thread::spawn(move || {
+            const SCHEDULE: &[Duration] = &[Duration::from_secs(10)];
+            *t_signal.thread.lock().unwrap() = Some(thread::current());
+            let pending_flag = Arc::new(AtomicBool::new(true));
+            let p_check = pending_flag.clone();
+            let default_echo = t_default.clone();
+            run_watch_loop(
+                &t_signal,
+                WatchTimings {
+                    debounce: Duration::from_millis(15),
+                    settle_schedule: SCHEDULE,
+                    safety_poll: Duration::from_secs(30),
+                    self_echo_cooldown: Duration::from_millis(80),
+                },
+                move || p_check.load(Ordering::Acquire),
+                move || {
+                    t_attempts.fetch_add(1, Ordering::AcqRel);
+                    if t_allow.load(Ordering::Acquire) {
+                        pending_flag.store(false, Ordering::Release);
+                        return RecoverOutcome::Resolved;
+                    }
+                    // Simulate Windows emitting OnDefaultDeviceChanged during our own
+                    // SetDefaultEndpoint call (issue #259).
+                    if let Some(wake) = default_echo.lock().unwrap().clone() {
+                        wake();
+                    }
+                    RecoverOutcome::PendingAttemptedSwitch
+                },
+                move |on_topology, on_default| {
+                    *t_topology.lock().unwrap() = Some(on_topology);
+                    *t_default.lock().unwrap() = Some(on_default);
+                    Ok(())
+                },
+            );
+        });
+
+        signal.arm();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while attempts.load(Ordering::Acquire) < 1 || default_slot.lock().unwrap().is_none() {
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Fire delayed async OnDefaultDeviceChanged echoes within the 80 ms cooldown:
+        // neither the in-call echo nor these delayed echoes may retrigger recovery.
+        let on_default = default_slot.lock().unwrap().clone().unwrap();
+        thread::sleep(Duration::from_millis(15));
+        on_default();
+        thread::sleep(Duration::from_millis(15));
+        on_default();
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            attempts.load(Ordering::Acquire),
+            1,
+            "self-triggered OnDefaultDeviceChanged echoes must not bypass backoff (#259)"
+        );
+
+        // Once the self-echo cooldown expires, a manual user default switch DOES wake
+        // and resolve the pending restore promptly without waiting for the 10 s settle.
+        thread::sleep(Duration::from_millis(45));
+        allow_success.store(true, Ordering::Release);
+        on_default();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while signal.pending.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "external OnDefaultDeviceChanged after cooldown did not wake watcher"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(attempts.load(Ordering::Acquire), 2);
+        assert!(topology_slot.lock().unwrap().is_some());
+
+        signal.stop();
+        join.join().unwrap();
     }
 }

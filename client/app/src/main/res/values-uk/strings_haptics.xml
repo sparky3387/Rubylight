@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">Контролер</string>
     <string name="audio_haptics_target_both">Обидва</string>
     <string name="title_seekbar_audio_haptics_intensity">Сила аудіо-вібрації</string>
-    <string name="summary_seekbar_audio_haptics_intensity">Регулює силу вібрації від 10% до 200%.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">Регулює силу вібрації від 10% до 200%.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">Поріг шуму аудіо-вібрації</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">Ігнорує тихий фоновий звук нижче цього порога, щоб діалоги й оточення не спричиняли вібрацію.</string>
     <string name="stream_audio_haptics_menu">Аудіо-вібрація</string>

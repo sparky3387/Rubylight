@@ -178,7 +178,7 @@ impl SessionEndWatch {
                     let _ = DestroyWindow(hwnd);
                 }
             })?;
-        match started.recv() {
+        match started.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(Ok(thread)) => Ok(Self {
                 thread,
                 worker: Some(worker),
@@ -187,7 +187,35 @@ impl SessionEndWatch {
                 let _ = worker.join();
                 Err(error)
             }
-            Err(_) => {
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // The window thread never reported in. It may only be slow,
+                // in which case its hidden window would still appear with
+                // no handle left to close it. A watchdog therefore owns
+                // the report channel and the thread: when the report
+                // arrives carrying the thread id (just before the thread
+                // enters its message loop), the watchdog posts WM_QUIT
+                // and reaps the thread.
+                let watcher = thread::Builder::new()
+                    .name("session-end-watchdog".into())
+                    .spawn(move || {
+                        if let Ok(Ok(thread)) = started.recv() {
+                            // SAFETY: As in `Drop`: only the worker's thread id and plain
+                            // values; a stale id fails.
+                            unsafe {
+                                let _ = PostThreadMessageW(thread, WM_QUIT, WPARAM(0), LPARAM(0));
+                            }
+                        }
+                        let _ = worker.join();
+                    });
+                if let Err(error) = watcher {
+                    tracing::warn!(
+                        %error,
+                        "session-end watchdog did not start; the slow window thread is left detached"
+                    );
+                }
+                bail!("the session-end window thread did not start within 10 s")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                 let _ = worker.join();
                 bail!("the session-end window thread stopped")
             }

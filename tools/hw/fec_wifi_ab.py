@@ -140,8 +140,10 @@ def setup_store(args):
     hosts = [h for h in hosts if h.get('name') != args.computer] + [entry]
     with tempfile.NamedTemporaryFile('w', newline='\n', suffix='.json', delete=False) as t:
         t.write(json.dumps(hosts, indent=2))
-    adb('push', t.name, '/data/local/tmp/nj-fec-hosts.json')
-    os.unlink(t.name)
+    try:
+        adb('push', t.name, '/data/local/tmp/nj-fec-hosts.json')
+    finally:
+        os.unlink(t.name)
     run_as('cp /data/local/tmp/nj-fec-hosts.json files/hosts.json')
     sh('rm -f /data/local/tmp/nj-fec-hosts.json')
     log(f'profile {PROFILE} paired as {host_uuid} ({args.computer}) in the app\'s hosts.json')
@@ -275,13 +277,26 @@ def start_host(tag, settle=6):
     conf.write_text(re.sub(r'(?m)^output_name = .*$', lambda _: output, conf.read_text()))
     env = dict(os.environ, RUST_LOG='info,butterpollo=debug', NO_PROXY='*')
     OUT.mkdir(parents=True, exist_ok=True)
-    p = subprocess.Popen([str(HOST_DIR / 'butterpollo.exe'), '--config-dir', str(PROFILE), '--port', str(PORT),
-                          '--bind', BIND], env=env, stdout=open(OUT / f'{tag}-host.out', 'w'),
-                         stderr=subprocess.STDOUT, creationflags=0x08000000)
+    with open(OUT / f'{tag}-host.out', 'w') as host_out:
+        p = subprocess.Popen([str(HOST_DIR / 'butterpollo.exe'), '--config-dir', str(PROFILE), '--port', str(PORT),
+                              '--bind', BIND], env=env, stdout=host_out,
+                             stderr=subprocess.STDOUT, creationflags=0x08000000)
     time.sleep(settle)
     if p.poll() is not None:
         raise SystemExit(f'host exited {p.returncode}')
     return p
+
+
+def stop_process(proc, timeout=5):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        proc.terminate()
+    try:
+        proc.wait(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=timeout)
 
 
 def stop_host(p):
@@ -302,7 +317,8 @@ def close_stream():
                                          urllib.request.ProxyHandler({}))
     post = lambda path, body, headers={}: opener.open(urllib.request.Request(
         web + path, method='POST', data=json.dumps(body).encode(), headers={'Content-Type': 'application/json', **headers}), timeout=10)
-    token = json.loads(post('/api/auth/login', {'username': 'test', 'password': 'rust-smoke-only'}).read())['csrf_token']
+    anon = json.loads(opener.open(urllib.request.Request(web + '/api/csrf-token'), timeout=10).read())['csrf_token']
+    token = json.loads(post('/api/auth/login', {'username': 'test', 'password': 'rust-smoke-only'}, {'X-CSRF-Token': anon}).read())['csrf_token']
     post('/api/apps/close', {}, {'X-CSRF-Token': token})
 
 
@@ -327,8 +343,10 @@ def set_prefs(arm, kbps):
         prefs = pset(prefs, key, kind, value)
     with tempfile.NamedTemporaryFile('w', newline='\n', suffix='.xml', delete=False) as f:
         f.write(prefs)
-    adb('push', f.name, '/data/local/tmp/nj-fec-prefs.xml')
-    os.unlink(f.name)
+    try:
+        adb('push', f.name, '/data/local/tmp/nj-fec-prefs.xml')
+    finally:
+        os.unlink(f.name)
     run_as(f'cp /data/local/tmp/nj-fec-prefs.xml {path}')
     sh('rm -f /data/local/tmp/nj-fec-prefs.xml')
     got = run_as(f'cat {path}')
@@ -363,11 +381,12 @@ def run(args):
             # The test-owned moving desktop (rust/probes/src/motion_probe.rs): a timestamp strip and, above it,
             # fresh noise every frame, so the encoder fills the bitrate as a busy game does. It covers the monitor.
             strip = [str(args.motion), 'noise'] if args.motion > 128 else ['128']
-            motion = subprocess.Popen([str(MOTION_PROBE), primary_monitor()['display_name'], str(args.seconds + 40),
-                                       str(OUT / f'{tag}-motion.json'), '60', *strip],
-                                      stdout=open(OUT / f'{tag}-motion.log', 'w'), stderr=subprocess.STDOUT,
-                                      creationflags=0x08000000,
-                                      env=dict(os.environ, PATH=r'C:\msys64\ucrt64\bin;' + os.environ['PATH']))
+            with open(OUT / f'{tag}-motion.log', 'w') as motion_log:
+                motion = subprocess.Popen([str(MOTION_PROBE), primary_monitor()['display_name'], str(args.seconds + 40),
+                                           str(OUT / f'{tag}-motion.json'), '60', *strip],
+                                          stdout=motion_log, stderr=subprocess.STDOUT,
+                                          creationflags=0x08000000,
+                                          env=dict(os.environ, PATH=r'C:\msys64\ucrt64\bin;' + os.environ['PATH']))
             time.sleep(1.5)
             if motion.poll() is not None:
                 raise SystemExit(f'motion probe exited {motion.returncode}')
@@ -386,16 +405,14 @@ def run(args):
         sh(f'am force-stop {PACKAGE}')
         time.sleep(2)
         stop_host(host); host = None
-        if motion is not None:
-            motion.terminate(); motion = None
+        stop_process(motion); motion = None
         csv_text = run_as('cat files/butterpollo-latency.csv', check=False)
         if 'frame_number' not in csv_text:
             csv_text = run_as('cat files/butterpollo-latency.csv.tmp', check=False)
         (OUT / f'{tag}-latency.csv').write_text(csv_text.replace('\r\n', '\n'))
         shutil.copy(PROFILE / 'logs' / 'butterpollo.log', OUT / f'{tag}-host.log')
     finally:
-        if motion is not None:
-            motion.terminate()
+        stop_process(motion)
         if host is not None:
             stop_host(host)
         release_locks()

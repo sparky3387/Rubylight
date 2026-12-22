@@ -18,7 +18,7 @@ impl PromotionPacer {
 }
 
 /// Native Apple FFI wrappers backed by `src/stream/macos_metal_present.m`.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 pub mod native {
     use std::ffi::c_void;
 

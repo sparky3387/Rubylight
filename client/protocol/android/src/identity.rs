@@ -43,11 +43,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHostsJni_identity
     };
     let legacy_uid = jstr(&mut env, &legacy_unique_id);
     let legacy_cert = jstr(&mut env, &legacy_cert_pem);
-    let legacy_key = if legacy_key_pkcs8.is_null() {
-        None
-    } else {
-        env.convert_byte_array(&legacy_key_pkcs8).ok()
-    };
+    let legacy_key = crate::bridge::byte_array_vec(&env, &legacy_key_pkcs8);
 
     let store = IdentityStore::open(dir);
     let reply = match store.load_or_create(
@@ -84,7 +80,9 @@ mod tests {
                 .as_nanos()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        let loaded = IdentityStore::open(&dir).load_or_create(None, None, None).unwrap();
+        let loaded = IdentityStore::open(&dir)
+            .load_or_create(None, None, None)
+            .unwrap();
         assert!(loaded.persisted);
         let dto = IdentityDto {
             unique_id: loaded.unique_id.clone(),

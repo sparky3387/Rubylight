@@ -13,7 +13,7 @@
     <string name="library_no_matches">Ningún juego coincide con tu búsqueda.</string>
     <string name="library_clear_search">Borrar búsqueda</string>
     <string name="library_all_hidden">Todos los juegos están ocultos</string>
-    <string name="library_no_apps">No hay aplicaciones en este PC</string>
+    <string name="library_no_apps">Aún no se han compartido aplicaciones</string>
     <string name="library_offline">Este PC no está conectado. Tu biblioteca guardada sigue aquí. Vuelve a conectarte para jugar.</string>
     <string name="library_hidden_notice">Juego ocultado de tu biblioteca</string>
     <string name="library_undo">Deshacer</string>
@@ -27,4 +27,5 @@
         <item quantity="many">%1$d juegos · incluidos los ocultos</item>
         <item quantity="other">%1$d juegos · incluidos los ocultos</item>
     </plurals>
+    <string name="library_empty_hint">Añade un juego o una aplicación en la app de streaming del PC y luego actualiza aquí la lista.</string>
 </resources>

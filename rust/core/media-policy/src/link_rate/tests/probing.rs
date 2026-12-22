@@ -58,6 +58,53 @@ fn a_step_sent_just_before_the_picture_goes_static_is_not_confirmed_by_the_still
     assert_eq!(rig.cuts(), 1, "not another cut");
 }
 
+fn final_probe() -> Rig {
+    let mut rig = Rig::new(100_000);
+    rig.clean(3_000);
+    rig.lose_three();
+    rig.until_probe();
+    while rig.kbps < 100_000 {
+        rig.until_probe();
+    }
+    let probe_at = rig.changes.last().unwrap().0;
+    rig.clean(probe_at + 1_040 - rig.ms);
+    rig
+}
+
+#[test]
+fn a_cap_between_evaluations_restarts_the_entire_confirmation_window() {
+    let mut rig = final_probe();
+    let good = rig.lr.good;
+    // The cap lasts one feedback tick, between two 100 ms evaluations.
+    rig.lr.set_probe_capped(true);
+    rig.kbps = 68_217;
+    rig.clean(8);
+    rig.lr.set_probe_capped(false);
+    rig.clean(1_992);
+    assert_eq!(rig.lr.good, good);
+    assert_eq!(rig.lr.state(), State::Limited);
+    rig.clean(300);
+    assert_eq!(rig.lr.good, rig.lr.current);
+    rig.clean(10_000);
+    assert_eq!(rig.lr.state(), State::Full);
+}
+
+#[test]
+fn an_uncovered_invalidation_restarts_ordinary_probe_confirmation() {
+    let mut rig = final_probe();
+    let good = rig.lr.good;
+    let frame = u64::from(rig.frame);
+    rig.lr.on_invalidation(frame, frame, true, rig.now());
+    // Two seconds of evidence must be followed by two uninterrupted clean seconds.
+    rig.clean(3_992);
+    assert_eq!(rig.lr.good, good);
+    assert_eq!(rig.lr.state(), State::Limited);
+    rig.clean(300);
+    assert_eq!(rig.lr.good, rig.lr.current);
+    rig.clean(10_000);
+    assert_eq!(rig.lr.state(), State::Full);
+}
+
 #[test]
 fn a_quiet_stream_never_probes() {
     let mut rig = Rig::new(40_000);

@@ -167,7 +167,7 @@ pub struct Gpu {
     pub preference: Option<(u32, u32)>,
 }
 impl Gpu {
-    fn ranked(&self) -> encoder_gpu::Ranked {
+    pub(super) fn ranked(&self) -> encoder_gpu::Ranked {
         encoder_gpu::Ranked {
             vendor: self.vendor,
             dedicated_memory: self.dedicated_memory,
@@ -249,7 +249,7 @@ pub(super) fn headless_candidate(candidates: &[DXGI_ADAPTER_DESC1], orders: &[Ra
         .collect();
     encoder_gpu::headless(&adapters)
 }
-pub(super) fn adapter_pnp_id(luid: windows::Win32::Foundation::LUID) -> Option<String> {
+pub(crate) fn adapter_pnp_id(luid: windows::Win32::Foundation::LUID) -> Option<String> {
     use windows::Win32::Devices::Display::*;
     let mut info = DISPLAYCONFIG_ADAPTER_NAME::default();
     info.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME;
@@ -338,11 +338,14 @@ pub fn gpu_adapters(gpus: &[Gpu]) -> Vec<encoder_gpu::Adapter> {
         .collect()
 }
 /// The GPU choice a stream that encodes on the capture device opens it with.
-/// A chosen GPU always stays. With none chosen on a PC with several GPUs it is
-/// the one [`encoder_gpu::pinned`] ranks first (discrete over integrated, then
-/// the most video memory), unless the display is already on an AMD or NVIDIA
-/// GPU (`display_vendor`), so that WGC captures and AMF or NVENC encodes there
-/// whichever GPU drives the monitor, as the probe already assumes.
+/// A chosen GPU always stays (including an explicit Intel adapter on a hybrid
+/// PC). With none chosen on a PC with several GPUs it is the one
+/// [`encoder_gpu::pinned`] ranks first (AMD or NVIDIA before Intel, discrete
+/// over integrated, then the most video memory), unless the display is already
+/// on an AMD or NVIDIA GPU (`display_vendor`), so that WGC captures and AMF,
+/// NVENC or Quick Sync encodes there whichever GPU drives the monitor, as the
+/// probe already assumes. Automatic still prefers AMD or NVIDIA on a hybrid
+/// PC whose display runs on Intel whenever either is available.
 pub(super) fn pinned_choice(
     gpus: &[Gpu],
     display_vendor: Option<u32>,
@@ -381,8 +384,8 @@ pub fn automatic_switch() -> Option<String> {
 /// [`automatic_switch`] after a stream's choice: a GPU chosen under Graphics
 /// card (`automatic` false), a PC left with one GPU or Automatic pinning the
 /// first GPU ends it, a pin to another GPU names that one, and a stream
-/// Automatic left to Windows, as on a display already on an AMD or NVIDIA
-/// GPU, keeps it.
+/// Automatic left to Windows, as on a display already on an AMD, NVIDIA or
+/// Intel GPU, keeps it.
 pub(super) fn next_switch(
     current: Option<String>,
     gpus: &[Gpu],
@@ -405,7 +408,7 @@ fn log_automatic_choice(gpu: &Gpu, count: usize) {
             gpu = %gpu.name,
             gpus = count,
             windows_rank = ?gpu.preference,
-            "Graphics card is Automatic: streaming on the AMD or NVIDIA GPU Windows ranks first for performance (then the one with the most video memory); choose another under Graphics card to override"
+            "Graphics card is Automatic: streaming on the AMD, NVIDIA or Intel GPU Windows ranks first for performance (preferring AMD or NVIDIA over Intel, then the one with the most video memory); choose another under Graphics card to override"
         );
     }
 }
@@ -457,6 +460,11 @@ pub fn stream_gpu(display: &str, adapter_name: &str, pnp_id: &str) -> Result<(St
 pub fn stream_gpu_vendor(config: &butterpollo_config::config::Config) -> Option<u32> {
     let [display, adapter_name, pnp_id] =
         ["output_name", "adapter_name", "adapter_pnp_id"].map(|key| config.get(key, ""));
+    if encoder_gpu::display_bound(config.get("capture", ""))
+        && let Some(vendor) = display_vendor(display)
+    {
+        return Some(vendor);
+    }
     let (_, luid) = stream_gpu(display, adapter_name, pnp_id)
         .inspect_err(|error| tracing::debug!(%error, "the stream's GPU is unknown"))
         .ok()?;
@@ -476,8 +484,8 @@ pub fn panel_driver(config: &butterpollo_config::config::Config) -> crate::radeo
 }
 /// The GPU a stream encodes on while no display is connected, as on a
 /// headless host or one whose monitor is off: the GPU
-/// [`encoder_gpu::pinned`] chooses, else the only AMD or NVIDIA GPU. With
-/// none at all, nothing streams.
+/// [`encoder_gpu::pinned`] chooses, else the only AMD, NVIDIA or Intel GPU.
+/// With none at all, nothing streams.
 pub(super) fn headless_gpu(gpus: &[Gpu]) -> Result<&Gpu> {
     let adapters: Vec<encoder_gpu::Ranked> = gpus.iter().map(Gpu::ranked).collect();
     if let Some(index) = encoder_gpu::pinned(&adapters, None) {
@@ -487,9 +495,9 @@ pub(super) fn headless_gpu(gpus: &[Gpu]) -> Result<&Gpu> {
     match (encoding.next(), encoding.next()) {
         (Some(gpu), None) => Ok(gpu),
         (Some(_), Some(_)) => bail!(
-            "no display is connected, and of this PC's AMD and NVIDIA GPUs none is chosen: choose one in the Graphics card setting"
+            "no display is connected, and of this PC's AMD, NVIDIA and Intel GPUs none is chosen: choose one in the Graphics card setting"
         ),
-        (None, _) => bail!("no display is connected, and this PC has no AMD or NVIDIA GPU"),
+        (None, _) => bail!("no display is connected, and this PC has no AMD, NVIDIA or Intel GPU"),
     }
 }
 /// The PCI vendor of the GPU that drives `name` (the primary if it is gone).
@@ -511,14 +519,6 @@ pub(super) fn display_vendor(name: &str) -> Option<u32> {
                 .VendorId,
         )
     }
-}
-/// Whether the probe's device skips the display's adapter for an encoding
-/// one: no GPU is chosen, the display is on an adapter that is neither AMD nor
-/// NVIDIA, and an AMD or NVIDIA one exists.
-pub(super) fn probe_skips_display(display_vendor: u32, chosen: bool, vendors: &[u32]) -> bool {
-    !chosen
-        && !encoder_gpu::encodes(display_vendor)
-        && vendors.iter().any(|v| encoder_gpu::encodes(*v))
 }
 /// Whether capture on `gpu` can be encoded, for Desktop Duplication, which can
 /// capture a display only on the GPU that drives it: the refusal otherwise.
@@ -561,6 +561,9 @@ impl Default for Priority {
 }
 
 impl Priority {
+    /// MMCSS Games registration, then a thread-priority raise that cancels
+    /// the boost (14 instead of 18). Prefer [`Self::input`] for
+    /// latency-critical threads whose boost must survive.
     pub fn new() -> Self {
         let priority = Self::games();
         // SAFETY: SetThreadPriority acts on the current thread's pseudo-handle and takes no
@@ -585,10 +588,11 @@ impl Priority {
         priority.restore = (previous != 0x7fff_ffff).then_some(previous);
         priority
     }
-    /// For the input thread: the MMCSS boost alone. The thread priority that
-    /// new() sets afterwards cancels the boost (14 instead of 18), and input
-    /// then waited milliseconds, not microseconds, behind busy time-critical
-    /// threads. Without MMCSS the thread is raised as new() raises it.
+    /// For latency-critical threads (input first): the MMCSS boost alone. The
+    /// thread priority that new() sets afterwards cancels the boost (14
+    /// instead of 18), and input then waited milliseconds, not microseconds,
+    /// behind busy time-critical threads. Without MMCSS the thread is raised
+    /// as new() raises it.
     pub fn input() -> Self {
         let priority = Self::games();
         if priority.handle.is_invalid() {

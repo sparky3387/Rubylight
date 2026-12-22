@@ -98,19 +98,39 @@ impl Look {
             SDL_GetRenderColorScale(renderer, &mut color_scale);
             Self {
                 // SDL leaves a texture's headroom out when it is 0, its default for the linear format.
-                texture_headroom: SDL_GetFloatProperty(SDL_GetTextureProperties(texture), SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT, 0.0),
-                output_headroom: SDL_GetFloatProperty(props, SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT, 0.0),
-                sdr_white: SDL_GetFloatProperty(props, SDL_PROP_RENDERER_SDR_WHITE_POINT_FLOAT, 1.0),
+                texture_headroom: SDL_GetFloatProperty(
+                    SDL_GetTextureProperties(texture),
+                    SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT,
+                    0.0,
+                ),
+                output_headroom: SDL_GetFloatProperty(
+                    props,
+                    SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT,
+                    0.0,
+                ),
+                sdr_white: SDL_GetFloatProperty(
+                    props,
+                    SDL_PROP_RENDERER_SDR_WHITE_POINT_FLOAT,
+                    1.0,
+                ),
                 color_scale,
-                linear_output: SDL_GetNumberProperty(props, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, i64::from(SDL_COLORSPACE_SRGB.0)) == i64::from(SDL_COLORSPACE_SRGB_LINEAR.0),
+                linear_output: SDL_GetNumberProperty(
+                    props,
+                    SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER,
+                    i64::from(SDL_COLORSPACE_SRGB.0),
+                ) == i64::from(SDL_COLORSPACE_SRGB_LINEAR.0),
             }
         }
     }
 
     /// SDL's TONEMAP_CHROME factors (`CalculateAdvancedShaderConstants`), None without a tone map.
     pub fn tonemap(&self) -> Option<(f32, f32)> {
-        (self.texture_headroom > self.output_headroom && self.output_headroom > 0.0)
-            .then(|| (self.output_headroom / (self.texture_headroom * self.texture_headroom), 1.0 / self.output_headroom))
+        (self.texture_headroom > self.output_headroom && self.output_headroom > 0.0).then(|| {
+            (
+                self.output_headroom / (self.texture_headroom * self.texture_headroom),
+                1.0 / self.output_headroom,
+            )
+        })
     }
 }
 
@@ -119,7 +139,12 @@ impl Look {
 pub fn constants(destination: &SDL_FRect, visible: (i32, i32), look: Look) -> Constants {
     let (tonemap1, tonemap2) = look.tonemap().unwrap_or((0.0, 0.0));
     Constants {
-        destination: [destination.x, destination.y, destination.w.max(1.0), destination.h.max(1.0)],
+        destination: [
+            destination.x,
+            destination.y,
+            destination.w.max(1.0),
+            destination.h.max(1.0),
+        ],
         picture: [visible.0 as f32, visible.1 as f32, 0.0, 0.0],
         output_scale: look.sdr_white * look.color_scale,
         tonemap: [tonemap1, tonemap2],
@@ -134,7 +159,13 @@ pub fn constants(destination: &SDL_FRect, visible: (i32, i32), look: Look) -> Co
 mod tests {
     use super::*;
 
-    const SDR: Look = Look { texture_headroom: 0.0, output_headroom: 1.0, sdr_white: 1.0, color_scale: 1.0, linear_output: false };
+    const SDR: Look = Look {
+        texture_headroom: 0.0,
+        output_headroom: 1.0,
+        sdr_white: 1.0,
+        color_scale: 1.0,
+        linear_output: false,
+    };
 
     #[test]
     fn the_constants_fill_the_shaders_cbuffer_exactly() {
@@ -149,22 +180,67 @@ mod tests {
         assert_eq!(std::mem::offset_of!(Constants, warp_lens), 64);
         assert_eq!(std::mem::offset_of!(Constants, warp_v2), 80);
         let shader = include_str!("../planes_direct.hlsl");
-        assert!(shader.contains("float outputScale; float tonemap1; float tonemap2;"), "the shader's row 3 is scale, tonemap1, tonemap2, flags");
+        assert!(
+            shader.contains("float outputScale; float tonemap1; float tonemap2;"),
+            "the shader's row 3 is scale, tonemap1, tonemap2, flags"
+        );
         let flags = shader.find("uint directFlags;").expect("the flags");
         let warp = shader.find("float4 warp;").expect("the warp row");
-        assert!(flags < warp && !shader[flags + "uint directFlags;".len()..warp].contains(';'), "the warp row follows the flags");
-        assert!(crate::stream::frame_warp_v2::rows_end_block(&shader[warp..]), "the lens row and Frame Warp 2's row follow it and end the block");
+        assert!(
+            flags < warp && !shader[flags + "uint directFlags;".len()..warp].contains(';'),
+            "the warp row follows the flags"
+        );
+        assert!(
+            crate::stream::frame_warp_v2::rows_end_block(&shader[warp..]),
+            "the lens row and Frame Warp 2's row follow it and end the block"
+        );
         assert!(shader.contains("Texture2D<float> hudMask : register(t6);"));
-        assert_eq!(constants(&SDL_FRect { x: 0.0, y: 0.0, w: 8.0, h: 8.0 }, (8, 8), SDR).warp, [0.0; 4], "no shift unless Frame Warp sets one");
+        assert_eq!(
+            constants(
+                &SDL_FRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 8.0,
+                    h: 8.0
+                },
+                (8, 8),
+                SDR
+            )
+            .warp,
+            [0.0; 4],
+            "no shift unless Frame Warp sets one"
+        );
     }
 
     #[test]
     fn eligibility_needs_the_switch_and_a_swap_chain() {
-        let all = Conditions { switch: true, failed: false, swap_chain: true };
+        let all = Conditions {
+            switch: true,
+            failed: false,
+            swap_chain: true,
+        };
         assert!(goes_direct(all));
-        assert!(!goes_direct(Conditions { switch: false, ..all }), "NIGHTJAR_DIRECT_PLANES=0 keeps the texture");
-        assert!(!goes_direct(Conditions { failed: true, ..all }), "a failed draw keeps the texture for the stream");
-        assert!(!goes_direct(Conditions { swap_chain: false, ..all }), "no Direct3D 11 swap chain, no direct draw");
+        assert!(
+            !goes_direct(Conditions {
+                switch: false,
+                ..all
+            }),
+            "NIGHTJAR_DIRECT_PLANES=0 keeps the texture"
+        );
+        assert!(
+            !goes_direct(Conditions {
+                failed: true,
+                ..all
+            }),
+            "a failed draw keeps the texture for the stream"
+        );
+        assert!(
+            !goes_direct(Conditions {
+                swap_chain: false,
+                ..all
+            }),
+            "no Direct3D 11 swap chain, no direct draw"
+        );
     }
 
     /// Issue 120: a PyroWave stream at another size than the display came out dark or bright,
@@ -176,21 +252,36 @@ mod tests {
         let at = |x: f32, y: f32, w: f32, h: f32| SDL_FRect { x, y, w, h };
         // The stream fills the display at its own size: SDL's draw and the pass are texel for pixel.
         assert!(draws_one_to_one(&at(0.0, 0.0, 1920.0, 1080.0), picture));
-        assert!(draws_one_to_one(&at(0.0, 180.0, 1920.0, 1080.0), picture), "a whole-pixel offset places the picture and filters nothing");
-        assert!(draws_one_to_one(&at(-0.0, 0.0, 1920.0, 1080.0), picture), "minus zero is no offset");
+        assert!(
+            draws_one_to_one(&at(0.0, 180.0, 1920.0, 1080.0), picture),
+            "a whole-pixel offset places the picture and filters nothing"
+        );
+        assert!(
+            draws_one_to_one(&at(-0.0, 0.0, 1920.0, 1080.0), picture),
+            "minus zero is no offset"
+        );
         // Scaled: Fit of a 1440p stream on a 4500x3000 display, the report's Surface Studio, and the
         // same stream filling a 1280x720 window.
-        assert!(!draws_one_to_one(&at(0.0, 234.375, 4500.0, 2531.25), picture));
+        assert!(!draws_one_to_one(
+            &at(0.0, 234.375, 4500.0, 2531.25),
+            picture
+        ));
         assert!(!draws_one_to_one(&at(0.0, 0.0, 1280.0, 720.0), picture));
         assert!(!draws_one_to_one(&at(0.0, 0.0, 3840.0, 2160.0), picture));
         // One axis scaled and the other not still filters.
         assert!(!draws_one_to_one(&at(0.0, 0.0, 1920.0, 1080.5), picture));
         // A half-pixel placement samples between the texels, as scaling does.
         assert!(!draws_one_to_one(&at(0.5, 0.0, 1920.0, 1080.0), picture));
-        assert!(!draws_one_to_one(&at(f32::NAN, 0.0, 1920.0, 1080.0), picture));
+        assert!(!draws_one_to_one(
+            &at(f32::NAN, 0.0, 1920.0, 1080.0),
+            picture
+        ));
         // A padded picture (AMD's AV1 codes 2184x1968 as 2240x1968) fills its part of the output
         // whole: the pass reads only that part of the planes, one texel to one pixel.
-        assert!(draws_one_to_one(&at(0.0, 0.0, 2184.0, 1968.0), (2184, 1968)));
+        assert!(draws_one_to_one(
+            &at(0.0, 0.0, 2184.0, 1968.0),
+            (2184, 1968)
+        ));
     }
 
     /// Frame Warp's shift at the stream's own size goes in whole pixels, so the taps stay on texel
@@ -198,11 +289,34 @@ mod tests {
     #[test]
     fn a_whole_pixel_draw_shifts_in_whole_pixels() {
         let picture = (1920, 1080);
-        let close = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
-        assert!(close(whole_pixel_shift([3.0 / 1920.0, -2.0 / 1080.0], picture), [3.0 / 1920.0, -2.0 / 1080.0]), "whole pixels stay");
-        assert!(close(whole_pixel_shift([3.4 / 1920.0, 0.0], picture), [3.0 / 1920.0, 0.0]), "a third of a pixel rounds down");
-        assert!(close(whole_pixel_shift([3.6 / 1920.0, -0.6 / 1080.0], picture), [4.0 / 1920.0, -1.0 / 1080.0]), "and three fifths up");
-        assert_eq!(whole_pixel_shift([0.4 / 1920.0, 0.0], picture), [0.0, 0.0], "under half a pixel nothing moves");
+        let close =
+            |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+        assert!(
+            close(
+                whole_pixel_shift([3.0 / 1920.0, -2.0 / 1080.0], picture),
+                [3.0 / 1920.0, -2.0 / 1080.0]
+            ),
+            "whole pixels stay"
+        );
+        assert!(
+            close(
+                whole_pixel_shift([3.4 / 1920.0, 0.0], picture),
+                [3.0 / 1920.0, 0.0]
+            ),
+            "a third of a pixel rounds down"
+        );
+        assert!(
+            close(
+                whole_pixel_shift([3.6 / 1920.0, -0.6 / 1080.0], picture),
+                [4.0 / 1920.0, -1.0 / 1080.0]
+            ),
+            "and three fifths up"
+        );
+        assert_eq!(
+            whole_pixel_shift([0.4 / 1920.0, 0.0], picture),
+            [0.0, 0.0],
+            "under half a pixel nothing moves"
+        );
         // Nothing to round against, or nothing finite: no shift.
         for bad in [f32::NAN, f32::INFINITY] {
             assert_eq!(whole_pixel_shift([bad, 1.0], picture), [0.0, 0.0]);
@@ -221,24 +335,73 @@ mod tests {
 
     #[test]
     fn an_sdr_srgb_output_encodes_and_an_scrgb_one_scales() {
-        let rect = SDL_FRect { x: 10.0, y: 20.0, w: 1920.0, h: 1080.0 };
+        let rect = SDL_FRect {
+            x: 10.0,
+            y: 20.0,
+            w: 1920.0,
+            h: 1080.0,
+        };
         let srgb = constants(&rect, (1920, 1080), SDR);
         assert_eq!(srgb.flags, 1);
         assert_eq!(srgb.destination, [10.0, 20.0, 1920.0, 1080.0]);
         assert_eq!(srgb.picture[..2], [1920.0, 1080.0]);
         assert_eq!(srgb.tonemap, [0.0, 0.0]);
-        let scrgb = constants(&rect, (1920, 1080), Look { linear_output: true, sdr_white: 2.5, color_scale: 0.5, ..SDR });
+        let scrgb = constants(
+            &rect,
+            (1920, 1080),
+            Look {
+                linear_output: true,
+                sdr_white: 2.5,
+                color_scale: 0.5,
+                ..SDR
+            },
+        );
         assert_eq!(scrgb.flags, 0);
         assert_eq!(scrgb.output_scale, 1.25);
     }
 
     #[test]
     fn the_tone_map_is_sdls() {
-        let hdr = Look { texture_headroom: 12.0, output_headroom: 4.0, linear_output: true, ..SDR };
+        let hdr = Look {
+            texture_headroom: 12.0,
+            output_headroom: 4.0,
+            linear_output: true,
+            ..SDR
+        };
         assert_eq!(hdr.tonemap(), Some((4.0 / 144.0, 0.25)));
-        assert_eq!(Look { output_headroom: 12.0, ..hdr }.tonemap(), None, "equal headroom needs no tone map");
-        assert_eq!(Look { output_headroom: 0.0, ..hdr }.tonemap(), None, "SDL skips the tone map without an output headroom");
-        assert_eq!(constants(&SDL_FRect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, (2, 2), hdr).destination[2..], [1.0, 1.0], "an empty rectangle is one pixel");
+        assert_eq!(
+            Look {
+                output_headroom: 12.0,
+                ..hdr
+            }
+            .tonemap(),
+            None,
+            "equal headroom needs no tone map"
+        );
+        assert_eq!(
+            Look {
+                output_headroom: 0.0,
+                ..hdr
+            }
+            .tonemap(),
+            None,
+            "SDL skips the tone map without an output headroom"
+        );
+        assert_eq!(
+            constants(
+                &SDL_FRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.0,
+                    h: 0.0
+                },
+                (2, 2),
+                hdr
+            )
+            .destination[2..],
+            [1.0, 1.0],
+            "an empty rectangle is one pixel"
+        );
     }
 
     #[test]

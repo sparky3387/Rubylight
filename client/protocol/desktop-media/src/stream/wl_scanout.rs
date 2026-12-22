@@ -56,15 +56,23 @@ pub enum Brightness {
 
 impl Brightness {
     pub fn of_setting(follows_desktop: bool) -> Self {
-        if follows_desktop { Brightness::Desktop } else { Brightness::Absolute }
+        if follows_desktop {
+            Brightness::Desktop
+        } else {
+            Brightness::Absolute
+        }
     }
 }
 
-static DESKTOP_BRIGHTNESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static DESKTOP_BRIGHTNESS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// The coming stream's brightness (from its settings); an installed description follows it.
 pub fn set_brightness(brightness: Brightness) {
-    DESKTOP_BRIGHTNESS.store(brightness == Brightness::Desktop, std::sync::atomic::Ordering::Relaxed);
+    DESKTOP_BRIGHTNESS.store(
+        brightness == Brightness::Desktop,
+        std::sync::atomic::Ordering::Relaxed,
+    );
 }
 
 pub fn brightness() -> Brightness {
@@ -76,7 +84,9 @@ pub fn brightness() -> Brightness {
 static CONTENT_PEAK: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 pub fn set_content_peak(nits: Option<f32>) {
-    let nits = nits.filter(|nits| nits.is_finite() && *nits >= 1.0).map_or(0, |nits| nits.round() as u32);
+    let nits = nits
+        .filter(|nits| nits.is_finite() && *nits >= 1.0)
+        .map_or(0, |nits| nits.round() as u32);
     CONTENT_PEAK.store(nits, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -117,7 +127,9 @@ impl Encoding {
     /// reference.
     #[cfg(test)]
     pub fn gamma22_code(nits: f32, min_nits: f32, max_nits: f32) -> f32 {
-        ((nits - min_nits) / (max_nits - min_nits)).clamp(0.0, 1.0).powf(1.0 / 2.2)
+        ((nits - min_nits) / (max_nits - min_nits))
+            .clamp(0.0, 1.0)
+            .powf(1.0 / 2.2)
     }
 }
 
@@ -144,12 +156,19 @@ pub fn env_on(name: &'static str) -> bool {
 /// Whether an HDR WSI layer (`VK_hdr_layer`, turned on with `ENABLE_HDR_WSI`) sits between SDL and
 /// the driver: it describes the surface itself.
 pub fn hdr_wsi_layer(value: Option<&str>) -> bool {
-    value.is_some_and(|value| !value.trim().is_empty() && super::connect::flag_value(value) != Some(false))
+    value.is_some_and(|value| {
+        !value.trim().is_empty() && super::connect::flag_value(value) != Some(false)
+    })
 }
 
 /// Why an HDR10 swapchain's colour description stays the driver's, before the compositor is asked
 /// anything; None: Nightjar describes it where the compositor allows ([`hdr_label`]).
-pub fn description_refused(wayland: bool, gamescope: bool, switched_on: bool, hdr_wsi_layer: bool) -> Option<&'static str> {
+pub fn description_refused(
+    wayland: bool,
+    gamescope: bool,
+    switched_on: bool,
+    hdr_wsi_layer: bool,
+) -> Option<&'static str> {
     if !wayland {
         Some("the window is not a Wayland one")
     } else if gamescope {
@@ -223,7 +242,9 @@ pub struct DescriptionInfo {
 }
 
 /// BT.2020's primaries and D65, as the protocol carries them.
-const BT2020_XY: [i32; 8] = [708_000, 292_000, 170_000, 797_000, 131_000, 46_000, 312_700, 329_000];
+const BT2020_XY: [i32; 8] = [
+    708_000, 292_000, 170_000, 797_000, 131_000, 46_000, 312_700, 329_000,
+];
 
 pub fn tf_name(tf: u32) -> &'static str {
     match tf {
@@ -253,7 +274,11 @@ fn primaries_name(primaries: u32) -> &'static str {
 impl DescriptionInfo {
     fn bt2020(&self) -> bool {
         self.primaries_named == Some(PRIMARIES_BT2020)
-            || self.primaries.is_some_and(|xy| xy.iter().zip(BT2020_XY).all(|(have, want)| (have - want).abs() <= 1_000))
+            || self.primaries.is_some_and(|xy| {
+                xy.iter()
+                    .zip(BT2020_XY)
+                    .all(|(have, want)| (have - want).abs() <= 1_000)
+            })
     }
 
     /// PQ with BT.2020 primaries: what the PQ present writes.
@@ -274,7 +299,12 @@ impl DescriptionInfo {
             .map(|(_, max)| max)
             .filter(|&max| max > 0)
             .or(self.target_max_cll.filter(|&max| max > 0))
-            .or_else(|| self.luminances.filter(|_| self.tf_named != Some(TF_ST2084_PQ)).map(|(_, max, _)| max).filter(|&max| max > 0))
+            .or_else(|| {
+                self.luminances
+                    .filter(|_| self.tf_named != Some(TF_ST2084_PQ))
+                    .map(|(_, max, _)| max)
+                    .filter(|&max| max > 0)
+            })
     }
 
     /// "gamma 2.2 BT.2020, reference 203 nits, peak 700 nits, minimum 0.0050 nits".
@@ -325,7 +355,11 @@ pub enum HdrLabel {
     /// in BT.2020 (KWin 6.5 and later on an HDR output), drawn in it: the surface needs no
     /// conversion, so the compositor can scan it out without a plane colour pipeline. The
     /// luminances are the preferred ones: minimum (× 10 000), peak and reference white.
-    Blending { min_lum: u32, max: u32, reference: u32 },
+    Blending {
+        min_lum: u32,
+        max: u32,
+        reference: u32,
+    },
     /// The compositor's preferred description itself, where that already is PQ BT.2020 (KWin 6.4
     /// prefers the output's own): a pipeline to the output with nothing to do.
     Preferred,
@@ -341,7 +375,10 @@ pub enum HdrLabel {
 impl HdrLabel {
     pub fn encoding(self) -> Encoding {
         match self {
-            HdrLabel::Blending { min_lum, max, .. } => Encoding::Gamma22 { min_nits: min_lum as f32 / 10_000.0, max_nits: max as f32 },
+            HdrLabel::Blending { min_lum, max, .. } => Encoding::Gamma22 {
+                min_nits: min_lum as f32 / 10_000.0,
+                max_nits: max as f32,
+            },
             _ => Encoding::Pq,
         }
     }
@@ -350,7 +387,11 @@ impl HdrLabel {
     pub fn reference(self, preferred: &DescriptionInfo) -> u32 {
         match self {
             HdrLabel::Blending { reference, .. } => reference,
-            HdrLabel::Preferred => preferred.luminances.map_or(PQ_DEFAULT_REFERENCE_NITS as u32, |(_, _, reference)| reference),
+            HdrLabel::Preferred => preferred
+                .luminances
+                .map_or(PQ_DEFAULT_REFERENCE_NITS as u32, |(_, _, reference)| {
+                    reference
+                }),
             HdrLabel::Parametric(p) | HdrLabel::Desktop(p) => p.reference,
         }
     }
@@ -362,7 +403,13 @@ impl HdrLabel {
 /// compositor reports, not by its name. `content_peak`: the host's MaxCLL as the swapchain has it.
 /// Checks what would end the connection first: a request the compositor does not offer,
 /// luminances not above the minimum.
-pub fn hdr_label(support: &ColorSupport, preferred: &DescriptionInfo, brightness: Brightness, gamma22: bool, content_peak: Option<u32>) -> Result<HdrLabel, String> {
+pub fn hdr_label(
+    support: &ColorSupport,
+    preferred: &DescriptionInfo,
+    brightness: Brightness,
+    gamma22: bool,
+    content_peak: Option<u32>,
+) -> Result<HdrLabel, String> {
     if !ColorSupport::has(support.intents, INTENT_PERCEPTUAL) {
         return Err("the compositor does not offer the perceptual intent".into());
     }
@@ -370,15 +417,25 @@ pub fn hdr_label(support: &ColorSupport, preferred: &DescriptionInfo, brightness
         return Err("the compositor's preferred description is an ICC profile".into());
     }
     if brightness == Brightness::Absolute {
-        if let (true, true, Some((min_lum, max, reference))) = (gamma22, preferred.blending_bt2020(), preferred.luminances)
-            && u64::from(max) * 10_000 > u64::from(min_lum) && u64::from(reference) * 10_000 > u64::from(min_lum) {
-                return Ok(HdrLabel::Blending { min_lum, max, reference });
-            }
+        if let (true, true, Some((min_lum, max, reference))) =
+            (gamma22, preferred.blending_bt2020(), preferred.luminances)
+            && u64::from(max) * 10_000 > u64::from(min_lum)
+            && u64::from(reference) * 10_000 > u64::from(min_lum)
+        {
+            return Ok(HdrLabel::Blending {
+                min_lum,
+                max,
+                reference,
+            });
+        }
         if preferred.pq_bt2020() {
             return Ok(HdrLabel::Preferred);
         }
     }
-    for (feature, what) in [(FEATURE_PARAMETRIC, "parametric descriptions"), (FEATURE_SET_LUMINANCES, "set_luminances")] {
+    for (feature, what) in [
+        (FEATURE_PARAMETRIC, "parametric descriptions"),
+        (FEATURE_SET_LUMINANCES, "set_luminances"),
+    ] {
         if !ColorSupport::has(support.features, feature) {
             return Err(format!("the compositor does not offer {what}"));
         }
@@ -392,7 +449,12 @@ pub fn hdr_label(support: &ColorSupport, preferred: &DescriptionInfo, brightness
     if brightness == Brightness::Desktop {
         // The driver's description: the protocol's PQ defaults (minimum 0.005 nits, reference 203).
         let min_lum = 50;
-        return Ok(HdrLabel::Desktop(PqParams { min_lum, max_lum: 10_001, reference: PQ_DEFAULT_REFERENCE_NITS as u32, max_cll: content_peak.unwrap_or(0) }));
+        return Ok(HdrLabel::Desktop(PqParams {
+            min_lum,
+            max_lum: 10_001,
+            reference: PQ_DEFAULT_REFERENCE_NITS as u32,
+            max_cll: content_peak.unwrap_or(0),
+        }));
     }
     let Some((min_lum, _, reference)) = preferred.luminances else {
         return Err("the compositor's preferred description has no luminances".into());
@@ -400,20 +462,45 @@ pub fn hdr_label(support: &ColorSupport, preferred: &DescriptionInfo, brightness
     let Some(peak) = preferred.peak() else {
         return Err("the compositor's preferred description has no peak".into());
     };
-    if u64::from(reference) * 10_000 <= u64::from(min_lum) || u64::from(peak) * 10_000 <= u64::from(min_lum) {
-        return Err(format!("the compositor's preferred luminances are not above their minimum ({})", preferred.describe()));
+    if u64::from(reference) * 10_000 <= u64::from(min_lum)
+        || u64::from(peak) * 10_000 <= u64::from(min_lum)
+    {
+        return Err(format!(
+            "the compositor's preferred luminances are not above their minimum ({})",
+            preferred.describe()
+        ));
     }
-    Ok(HdrLabel::Parametric(PqParams { min_lum, max_lum: 10_000 + min_lum.div_ceil(10_000), reference, max_cll: peak }))
+    Ok(HdrLabel::Parametric(PqParams {
+        min_lum,
+        max_lum: 10_000 + min_lum.div_ceil(10_000),
+        reference,
+        max_cll: peak,
+    }))
 }
 
 /// The log's words for Nightjar's description.
 pub fn describe_label(label: HdrLabel, preferred: &DescriptionInfo) -> String {
     match label {
-        HdrLabel::Preferred => format!("Nightjar's, the compositor's preferred one ({})", preferred.describe()),
-        HdrLabel::Parametric(p) => format!("Nightjar's, PQ BT.2020 at the output's reference {} nits and peak {} nits", p.reference, p.max_cll),
-        HdrLabel::Blending { .. } => format!("Nightjar's, the compositor's blending space drawn in gamma 2.2 ({})", preferred.describe()),
-        HdrLabel::Desktop(p) if p.max_cll > 0 => format!("Nightjar's, PQ BT.2020 at the default reference {} nits with MaxCLL {} nits (brightness follows the desktop)", p.reference, p.max_cll),
-        HdrLabel::Desktop(p) => format!("Nightjar's, PQ BT.2020 at the default reference {} nits (brightness follows the desktop)", p.reference),
+        HdrLabel::Preferred => format!(
+            "Nightjar's, the compositor's preferred one ({})",
+            preferred.describe()
+        ),
+        HdrLabel::Parametric(p) => format!(
+            "Nightjar's, PQ BT.2020 at the output's reference {} nits and peak {} nits",
+            p.reference, p.max_cll
+        ),
+        HdrLabel::Blending { .. } => format!(
+            "Nightjar's, the compositor's blending space drawn in gamma 2.2 ({})",
+            preferred.describe()
+        ),
+        HdrLabel::Desktop(p) if p.max_cll > 0 => format!(
+            "Nightjar's, PQ BT.2020 at the default reference {} nits with MaxCLL {} nits (brightness follows the desktop)",
+            p.reference, p.max_cll
+        ),
+        HdrLabel::Desktop(p) => format!(
+            "Nightjar's, PQ BT.2020 at the default reference {} nits (brightness follows the desktop)",
+            p.reference
+        ),
     }
 }
 
@@ -422,7 +509,11 @@ pub fn describe_label(label: HdrLabel, preferred: &DescriptionInfo) -> String {
 pub enum Label {
     /// Nightjar, on a pass-through swapchain ([`describe_label`]): drawn in the compositor's
     /// blending space or not, and the reference white it declares (nits).
-    Ours { text: String, blending: bool, reference: u32 },
+    Ours {
+        text: String,
+        blending: bool,
+        reference: u32,
+    },
     /// The driver (Mesa: PQ BT.2020 with the protocol's default reference, 203 nits), and why.
     Driver(String),
 }
@@ -452,12 +543,23 @@ pub const PQ_DEFAULT_REFERENCE_NITS: f32 = 203.0;
 /// reference, which the compositor shows as its own; where Nightjar's description declares the
 /// output's own reference that is 1.0. The stream keeps 1.0 and looks as its description says.
 /// Gamescope sets its levels itself. 1.0 for an unknown white, at most a factor of 10 either way.
-pub fn launcher_color_scale(pq_output: bool, gamescope: bool, described_reference: f32, launcher: bool, switched_on: bool, renderer_white: f32) -> f32 {
+pub fn launcher_color_scale(
+    pq_output: bool,
+    gamescope: bool,
+    described_reference: f32,
+    launcher: bool,
+    switched_on: bool,
+    renderer_white: f32,
+) -> f32 {
     if !(pq_output && !gamescope && launcher && switched_on) {
         return 1.0;
     }
     let drawn = renderer_white * 80.0;
-    if !(drawn.is_finite() && drawn > 0.0 && described_reference.is_finite() && described_reference > 0.0) {
+    if !(drawn.is_finite()
+        && drawn > 0.0
+        && described_reference.is_finite()
+        && described_reference > 0.0)
+    {
         return 1.0;
     }
     (described_reference / drawn).clamp(0.1, 10.0)
@@ -479,7 +581,14 @@ pub fn tearing_state(present_mode: Option<i64>, offered: bool) -> String {
     match present_mode {
         Some(1) if offered => "on (Immediate, the driver's async hint)".into(),
         Some(1) => "Immediate, but the compositor offers no tearing control".into(),
-        Some(2) => format!("off (Mailbox){}", if offered { "" } else { "; the compositor offers no tearing control" }),
+        Some(2) => format!(
+            "off (Mailbox){}",
+            if offered {
+                ""
+            } else {
+                "; the compositor offers no tearing control"
+            }
+        ),
         Some(0) => "off (V-Sync)".into(),
         _ => "unknown".into(),
     }
@@ -514,7 +623,18 @@ pub fn drm_fourcc(format: SwapFormat, opaque: bool) -> u32 {
 }
 
 pub fn fourcc_name(code: u32) -> String {
-    code.to_le_bytes().iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' }).collect::<String>().trim_end().to_owned()
+    code.to_le_bytes()
+        .iter()
+        .map(|&b| {
+            if b.is_ascii_graphic() || b == b' ' {
+                b as char
+            } else {
+                '?'
+            }
+        })
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 /// The Wayland globals that bear on scanout, tearing and present timing.
@@ -547,13 +667,23 @@ impl Globals {
 
     /// "offers color-manager v1, tearing-control, dmabuf v5; not fifo, commit-timing".
     pub fn describe(&self) -> String {
-        let versioned = |name: &str, version: u32| (version > 0).then(|| format!("{name} v{version}"));
+        let versioned =
+            |name: &str, version: u32| (version > 0).then(|| format!("{name} v{version}"));
         let flag = |name: &str, on: bool| on.then(|| name.to_owned());
         let all = [
-            ("color-manager", versioned("color-manager", self.color_manager)),
-            ("xx-color-manager", versioned("xx-color-manager", self.xx_color_manager)),
+            (
+                "color-manager",
+                versioned("color-manager", self.color_manager),
+            ),
+            (
+                "xx-color-manager",
+                versioned("xx-color-manager", self.xx_color_manager),
+            ),
             ("frog-color", flag("frog-color", self.frog_color)),
-            ("tearing-control", flag("tearing-control", self.tearing_control)),
+            (
+                "tearing-control",
+                flag("tearing-control", self.tearing_control),
+            ),
             ("fifo", flag("fifo", self.fifo)),
             ("commit-timing", flag("commit-timing", self.commit_timing)),
             ("dmabuf", versioned("dmabuf", self.dmabuf)),
@@ -561,9 +691,23 @@ impl Globals {
         ];
         let offered: Vec<String> = all.iter().filter_map(|(_, have)| have.clone()).collect();
         // The older colour protocols are only worth naming when they are there.
-        let missing: Vec<&str> = all.iter().filter(|(name, have)| have.is_none() && !matches!(*name, "xx-color-manager" | "frog-color")).map(|(name, _)| *name).collect();
-        let offered = if offered.is_empty() { "offers none of the protocols looked for".to_owned() } else { format!("offers {}", offered.join(", ")) };
-        if missing.is_empty() { offered } else { format!("{offered}; not {}", missing.join(", ")) }
+        let missing: Vec<&str> = all
+            .iter()
+            .filter(|(name, have)| {
+                have.is_none() && !matches!(*name, "xx-color-manager" | "frog-color")
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        let offered = if offered.is_empty() {
+            "offers none of the protocols looked for".to_owned()
+        } else {
+            format!("offers {}", offered.join(", "))
+        };
+        if missing.is_empty() {
+            offered
+        } else {
+            format!("{offered}; not {}", missing.join(", "))
+        }
     }
 }
 
@@ -584,7 +728,11 @@ impl DmabufLog {
     /// One feedback set: its tranches, each with its scanout flag and formats.
     pub fn add(&mut self, tranches: &[(bool, Vec<(u32, u64)>)]) {
         self.feedbacks += 1;
-        let scanout: Vec<(u32, u64)> = tranches.iter().filter(|(scanout, _)| *scanout).flat_map(|(_, formats)| formats.iter().copied()).collect();
+        let scanout: Vec<(u32, u64)> = tranches
+            .iter()
+            .filter(|(scanout, _)| *scanout)
+            .flat_map(|(_, formats)| formats.iter().copied())
+            .collect();
         self.scanout_now = !scanout.is_empty();
         if self.scanout_now {
             self.with_scanout += 1;
@@ -594,7 +742,8 @@ impl DmabufLog {
 
     /// A scanout tranche came and the swapchain's format is not in it.
     pub fn format_missing(&self, fourcc: Option<u32>) -> bool {
-        self.with_scanout > 0 && fourcc.is_some_and(|format| !self.scanout.iter().any(|(have, _)| *have == format))
+        self.with_scanout > 0
+            && fourcc.is_some_and(|format| !self.scanout.iter().any(|(have, _)| *have == format))
     }
 
     pub fn describe(&self, fourcc: Option<u32>) -> String {
@@ -602,16 +751,36 @@ impl DmabufLog {
             return "none received".into();
         }
         if self.with_scanout == 0 {
-            return format!("no scanout tranche in {} sets (a compositor sends one when only the buffer's format or modifier stands in the way)", self.feedbacks);
+            return format!(
+                "no scanout tranche in {} sets (a compositor sends one when only the buffer's format or modifier stands in the way)",
+                self.feedbacks
+            );
         }
         let format = match fourcc {
             Some(format) => {
-                let modifiers = self.scanout.iter().filter(|(have, _)| *have == format).count();
-                if modifiers > 0 { format!("{} in it with {modifiers} modifiers", fourcc_name(format)) } else { format!("{} not in it", fourcc_name(format)) }
+                let modifiers = self
+                    .scanout
+                    .iter()
+                    .filter(|(have, _)| *have == format)
+                    .count();
+                if modifiers > 0 {
+                    format!("{} in it with {modifiers} modifiers", fourcc_name(format))
+                } else {
+                    format!("{} not in it", fourcc_name(format))
+                }
             }
             None => "the swapchain's format unknown".into(),
         };
-        format!("a scanout tranche in {} of {} sets ({} at the end), {format}", self.with_scanout, self.feedbacks, if self.scanout_now { "still there" } else { "withdrawn" })
+        format!(
+            "a scanout tranche in {} of {} sets ({} at the end), {format}",
+            self.with_scanout,
+            self.feedbacks,
+            if self.scanout_now {
+                "still there"
+            } else {
+                "withdrawn"
+            }
+        )
     }
 }
 
@@ -625,7 +794,11 @@ pub struct Seen {
 
 impl Default for Seen {
     fn default() -> Self {
-        Self { globals: Globals::default(), preferred: Err("not asked".into()), dmabuf: DmabufLog::default() }
+        Self {
+            globals: Globals::default(),
+            preferred: Err("not asked".into()),
+            dmabuf: DmabufLog::default(),
+        }
     }
 }
 
@@ -658,10 +831,15 @@ impl Report<'_> {
         };
         let description = match self.label {
             Some(Label::Ours { text, .. }) => text.clone(),
-            Some(Label::Driver(why)) => format!("the driver's, PQ BT.2020 at the default reference {PQ_DEFAULT_REFERENCE_NITS:.0} nits ({why})"),
+            Some(Label::Driver(why)) => format!(
+                "the driver's, PQ BT.2020 at the default reference {PQ_DEFAULT_REFERENCE_NITS:.0} nits ({why})"
+            ),
             None => "not PQ (the driver's, if any)".into(),
         };
-        let mut format = self.facts.fourcc.map_or_else(|| "unknown".to_owned(), fourcc_name);
+        let mut format = self
+            .facts
+            .fourcc
+            .map_or_else(|| "unknown".to_owned(), fourcc_name);
         if self.facts.pass_through {
             format += " (HDR10 pass-through)";
         }
@@ -680,36 +858,63 @@ impl Report<'_> {
         let mut hints = Vec::new();
         // The surface is PQ unless Nightjar draws it in the compositor's blending space.
         let (pq, described) = match self.label {
-            Some(Label::Driver(_)) => (true, Some(("the driver's", PQ_DEFAULT_REFERENCE_NITS as u32))),
-            Some(Label::Ours { blending, reference, .. }) => (!blending, Some(("Nightjar's", *reference))),
+            Some(Label::Driver(_)) => (
+                true,
+                Some(("the driver's", PQ_DEFAULT_REFERENCE_NITS as u32)),
+            ),
+            Some(Label::Ours {
+                blending,
+                reference,
+                ..
+            }) => (!blending, Some(("Nightjar's", *reference))),
             None => (false, None),
         };
         if let Ok(preferred) = &self.seen.preferred {
             if let (true, Some(tf)) = (pq, preferred.tf_named.filter(|&tf| tf != TF_ST2084_PQ)) {
-                let kwin = if self.kde { " (KWin 6.6 and later: KWIN_DRM_USE_COLOR_PIPELINE=1, with a kernel that has plane colour pipelines)" } else { "" };
-                let gamma22 = if tf == TF_GAMMA22 && !env_on(GAMMA22_PRESENT_ENV) { "; NIGHTJAR_WAYLAND_GAMMA22_PRESENT is 0" } else { "" };
+                let kwin = if self.kde {
+                    " (KWin 6.6 and later: KWIN_DRM_USE_COLOR_PIPELINE=1, with a kernel that has plane colour pipelines)"
+                } else {
+                    ""
+                };
+                let gamma22 = if tf == TF_GAMMA22 && !env_on(GAMMA22_PRESENT_ENV) {
+                    "; NIGHTJAR_WAYLAND_GAMMA22_PRESENT is 0"
+                } else {
+                    ""
+                };
                 hints.push(format!("the surface is PQ and the compositor blends in {}, so it converts each frame unless the display engine does{kwin}{gamma22}", tf_name(tf)));
             }
-            if let (Some((whose, described)), Some((_, _, reference))) = (described, preferred.luminances)
-                && reference != described {
-                    hints.push(format!("{whose} description puts reference white at {described} nits and the output's is {reference}, so the compositor scales each frame"));
-                }
+            if let (Some((whose, described)), Some((_, _, reference))) =
+                (described, preferred.luminances)
+                && reference != described
+            {
+                hints.push(format!("{whose} description puts reference white at {described} nits and the output's is {reference}, so the compositor scales each frame"));
+            }
         }
         if self.seen.dmabuf.format_missing(self.facts.fourcc) {
             hints.push("the swapchain's format is not in the scanout tranche".into());
         }
-        if self.facts.fourcc.is_some_and(|f| f == fourcc(*b"XB4H") || f == fourcc(*b"AB4H")) {
+        if self
+            .facts
+            .fourcc
+            .is_some_and(|f| f == fourcc(*b"XB4H") || f == fourcc(*b"AB4H"))
+        {
             hints.push("an fp16 swapchain is converted for the display".into());
         }
         if self.kde && !self.zero_copy_seen {
-            hints.push("KWin reports zero-copy only from Plasma 6.8, so 0% says nothing before it".into());
+            hints.push(
+                "KWin reports zero-copy only from Plasma 6.8, so 0% says nothing before it".into(),
+            );
         }
-        if hints.is_empty() { "nothing seen against direct scanout".into() } else { format!("against direct scanout: {}", hints.join("; ")) }
+        if hints.is_empty() {
+            "nothing seen against direct scanout".into()
+        } else {
+            format!("against direct scanout: {}", hints.join("; "))
+        }
     }
 }
 
 #[cfg(target_os = "linux")]
-pub use wayland::{install, installed_reference, pump_installed, uninstall, HdrDescription, Probe};
+pub use wayland::{HdrDescription, Probe, install, installed_reference, pump_installed, uninstall};
 
 /// Nightjar's own HDR description of the window: [`HdrDescription::prepare`] reads the compositor's
 /// preferred description and makes the matching one before the PQ renderer, whose swapchain is

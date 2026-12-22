@@ -1,5 +1,10 @@
+//! Paced UDP packet transmission loop and route/MTU monitoring for PyroWave video frames.
+
 use super::*;
-use butterpollo_media_policy::network_pacing::{self, ClientPath, Pacer};
+use butterpollo_media_policy::{
+    network_pacing::{self, ClientPath, Pacer},
+    wifi_keepawake::GapKeepAwake,
+};
 use butterpollo_win_graphics::timing::Timer;
 use butterpollo_win_io::net::{Batch, BatchDropDelta, Link};
 
@@ -17,29 +22,72 @@ pub(super) fn run(
     let timer = Timer::new()?;
     let mut batch = Batch::default();
     batch.dont_fragment = crate::stream::video_refuses_fragmentation();
+    batch.waits = Some(Default::default());
     let mut pacer = Pacer::new(Instant::now());
     let mut route_check = RouteCheck::new(Instant::now());
     let mut send_buffer = SendBuffer::default();
     // The route lookup runs on its own thread, not between frames here.
     let link_watch = crate::video_send::link_watch::LinkWatch::default();
+    let mut keepawake = GapKeepAwake::default();
     while !shared.stop.load(Ordering::Acquire)
         && !current.stopping()
         && !host.stop.load(Ordering::Acquire)
     {
         let frame = {
             let mut ready = shared.ready.lock().unwrap();
-            if ready.frame.is_none() {
-                ready = shared
-                    .ready_changed
-                    .wait_timeout(ready, IDLE_WAIT)
-                    .unwrap()
-                    .0;
+            if ready.frame.is_none()
+                && !std::mem::take(&mut ready.wake_idle)
+                && !shared.stop.load(Ordering::Acquire)
+                && !current.stopping()
+                && !host.stop.load(Ordering::Acquire)
+            {
+                let target = keepawake
+                    .last_peer()
+                    .and_then(|fb| current.active_video_peer(fb));
+                if let Some(due) = keepawake.next_due(current.wifi_keepawake_ms(), target) {
+                    if Instant::now() < due {
+                        let _ = shared.ready_signal.reset();
+                        drop(ready);
+                        let _ = timer.until_or_signals(
+                            due.min(Instant::now() + shared.idle_wait),
+                            &shared.ready_signal,
+                            Some(&shared.stop_signal),
+                        );
+                        ready = shared.ready.lock().unwrap();
+                        ready.wake_idle = false;
+                    }
+                } else {
+                    ready = shared
+                        .ready_changed
+                        .wait_timeout(ready, shared.idle_wait)
+                        .unwrap()
+                        .0;
+                    ready.wake_idle = false;
+                }
+            }
+            if shared.stop.load(Ordering::Acquire)
+                || current.stopping()
+                || host.stop.load(Ordering::Acquire)
+            {
+                break;
             }
             let frame = ready.frame.take();
             ready.sending |= frame.is_some();
             frame
         };
-        let Some(mut frame) = frame else { continue };
+        let Some(mut frame) = frame else {
+            let interval_ms = current.wifi_keepawake_ms();
+            if interval_ms > 0 {
+                let target = keepawake
+                    .last_peer()
+                    .and_then(|fb| current.active_video_peer(fb));
+                if let Some(peer) = keepawake.due(Instant::now(), interval_ms, target) {
+                    let _ = socket.send_to(&rubylight_protocol::wifi_keepawake::DATAGRAM, peer);
+                }
+            }
+            continue;
+        };
+        let dequeued = Instant::now();
         // One frame's send may wait about a picture period for room in a full
         // socket (a busy CPU keeps it full for tens of milliseconds); then the
         // rest of this picture is abandoned rather than spreading its holes.
@@ -49,12 +97,25 @@ pub(super) fn run(
         let report = route_check.due(Instant::now(), frame.peer);
         let route = link_watch.get(frame.peer);
         let client = client_path(&current);
-        let bps = pace_with(&current, pacing_config, frame.kbps, frame.wire_frame, route);
-        send_buffer.fit(&socket, bps);
+        let bps = pace_with(
+            &current,
+            pacing_config,
+            frame.kbps,
+            frame.wire_frame,
+            frame.packet_size,
+            route,
+        );
+        let pipeline_slots = if bps >= 1_500_000_000 { 2 } else { 1 };
+        send_buffer.fit_for_frame(
+            &socket,
+            bps,
+            planned_frame_wire_bytes(frame.demand, current.config.fps_millihz()),
+            pipeline_slots,
+        );
         if report {
             crate::video_send::check_route_mtu(
                 &current,
-                current.config.packet_size,
+                frame.packet_size,
                 link_watch.mtu(frame.peer),
             );
             network_pacing::report_rate(
@@ -75,8 +136,15 @@ pub(super) fn run(
         let mut sent = 0;
         let mut sent_packets = 0;
         let mut first_sent = None;
+        let mut pacing_wait = Duration::ZERO;
+        let mut send_time = Duration::ZERO;
+        let mut batches = 0usize;
         let drops_before = batch.drops();
-        let ipv6 = frame.peer.ip().to_canonical().is_ipv6();
+        let waits_before = batch.waits.expect("pacing waits are enabled");
+        let system_calls_before = batch.system_calls;
+        let ipv6 = crate::video_send::peer_is_ipv6(frame.peer.ip());
+        let wire_overhead = crate::video_send::peer_wire_overhead(ipv6, frame.peer);
+        let tunnelled = crate::network::tunnelled_ip(frame.peer.ip());
         current
             .stats
             .video_frame
@@ -99,7 +167,7 @@ pub(super) fn run(
             let stride = block.slab.stride();
             let total_in_block = block.slab.len();
             let mut offset = 0;
-            let limit = batch_limit(bps, stride, ipv6);
+            let limit = batch_limit(bps, stride, wire_overhead);
             while offset < total_in_block {
                 if shared.stop.load(Ordering::Acquire)
                     || current.stopping()
@@ -116,7 +184,9 @@ pub(super) fn run(
                     {
                         return Ok(());
                     }
-                    send_at = Instant::now();
+                    let after_wait = Instant::now();
+                    pacing_wait += after_wait.saturating_duration_since(send_at);
+                    send_at = after_wait;
                 }
                 let count = Batch::slab_count(total_in_block - offset, stride, limit);
                 let chunk = block.slab.range_bytes(offset, count);
@@ -124,21 +194,39 @@ pub(super) fn run(
                 let bytes = batch.send_slab(&socket, chunk, stride, count, frame.peer)?;
                 let left = batch.sent_packets();
                 let sent_mask = batch.last_sent_mask();
-                if sent_mask != 0 {
-                    current.transport_sent.record_slab_mask(
+                if sent_mask != 0
+                    && let Some(ledger) = current.transport_ledger_for(frame.peer)
+                {
+                    ledger.record_slab_mask(
                         chunk,
                         stride,
                         count,
                         sent_mask,
-                        network_pacing::overhead(ipv6),
+                        wire_overhead,
                         send_at,
                     );
                 }
                 let finished = Instant::now();
+                if left > 0 {
+                    keepawake.note_send(finished, frame.peer);
+                }
+                send_time += finished.saturating_duration_since(send_at);
+                batches += 1;
                 first_sent.get_or_insert(finished);
                 sent += bytes;
                 sent_packets += left;
-                pacer.sent(finished, bytes, left, ipv6, bps);
+                pacer.sent(
+                    finished,
+                    bytes
+                        + if tunnelled {
+                            left * crate::video_send::TUNNEL_OVERHEAD
+                        } else {
+                            0
+                        },
+                    left,
+                    ipv6,
+                    bps,
+                );
                 current
                     .stats
                     .packets
@@ -167,23 +255,33 @@ pub(super) fn run(
             discard_rest(shared, handed, frame.streamed);
         }
         batch.end_frame();
+        let sent_at = Instant::now();
+        let frame_drops = batch.drops_since(drops_before);
+        let wire_bytes = (sent + sent_packets * wire_overhead) as u64;
+        let after = batch.waits.expect("pacing waits are enabled");
+        tracing::trace!(target: "pacing", frame=frame.wire_frame, packets=sent_packets,
+            batches, wire_bytes, pacing_bps=bps,
+            packetizer_queue_us=micros(frame.packetized.saturating_duration_since(frame.polled)),
+            queue_wait_us=micros(dequeued.saturating_duration_since(frame.prepared)),
+            pacing_wait_us=micros(pacing_wait), send_us=micros(send_time),
+            first_send_us=micros(first_sent.unwrap_or(sent_at).saturating_duration_since(start)),
+            last_send_us=micros(sent_at.saturating_duration_since(start)),
+            system_calls=batch.system_calls-system_calls_before,
+            writable_waits=after.count-waits_before.count,
+            writable_wait_us=micros(after.elapsed-waits_before.elapsed),
+            dropped=frame_drops.dropped, stream_id=%current.launch.id, "send");
         // The next frame's blocks may leave as they are built.
         let abandoned = {
             let mut ready = shared.ready.lock().unwrap();
             ready.sending = false;
             std::mem::take(&mut ready.abandoned) || stalled
         };
-        let frame_drops = batch.drops_since(drops_before);
         if frame_drops.any() {
             host_dropped(&current, frame.wire_frame, sent_packets, frame_drops);
         }
         // What left for the client, which the link-rate controller weighs the
         // client's loss reports against.
-        current.record_link_sent(
-            frame.wire_frame,
-            sent_packets,
-            (sent + sent_packets * network_pacing::overhead(ipv6)) as u64,
-        );
+        current.record_link_sent(frame.wire_frame, sent_packets, wire_bytes);
         // The packetizer dropped the rest of it (and counted it dropped): no
         // frame was sent.
         if abandoned {
@@ -194,7 +292,6 @@ pub(super) fn run(
             .latency_us
             .store(frame.latency, Ordering::Relaxed);
         current.stats.frames.fetch_add(1, Ordering::Relaxed);
-        let sent_at = Instant::now();
         let period = current.stream_mode().period();
         // A frame with packets dropped on send never had its last packet sent.
         let stamps = frame
@@ -269,9 +366,16 @@ pub(super) fn discard_rest(shared: &Slot, handed: impl Iterator<Item = SentBlock
     }
 }
 
+/// Serializes the slow read-compare-resize path across every sender sharing the
+/// process-wide video socket, so two concurrent resizes cannot leave one sender
+/// caching a larger size than the kernel actually retained.
+static SEND_BUFFER_LOCK: Mutex<()> = Mutex::new(());
+
 /// The video socket's send buffer, sized to the pace
-/// ([`network_pacing::paced_send_buffer`]). Set again only when the size
-/// changes, which the whole-MiB steps keep rare.
+/// ([`network_pacing::paced_send_buffer`]). The socket is shared by every
+/// session and each sender thread owns one of these, so the size only ever
+/// grows: a falling pace, or a second session at a lower pace, never shrinks
+/// the shared socket under a session another thread already sized it for.
 pub(crate) struct SendBuffer {
     /// The size last asked for; the socket starts at the floor.
     size: usize,
@@ -290,28 +394,105 @@ impl Default for SendBuffer {
     }
 }
 
+/// Wire bytes of the whole frame the packetizer planned, recovered from its
+/// whole-frame wire demand at `fps_millihz`. The plan is whole even when the
+/// frame is handed over block by block.
+fn planned_frame_wire_bytes(demand_bps: u64, fps_millihz: u32) -> usize {
+    let fps_millihz = u64::from(fps_millihz.max(1));
+    let bytes = (demand_bps / 8).saturating_mul(1000).div_ceil(fps_millihz);
+    usize::try_from(bytes).unwrap_or(usize::MAX)
+}
+
 impl SendBuffer {
-    /// The size the socket needs at `bps`, if it differs from the last one.
-    /// Never shrinks the process-wide shared video socket below `SEND_BUFFER_DEFAULT`
-    /// (4 MiB), so subsequent stock Moonlight sessions keep full burst headroom.
+    /// The size the socket needs at `bps`, if it grows past the last one
+    /// asked for. Never shrinks the process-wide shared video socket below
+    /// `SEND_BUFFER_DEFAULT` (4 MiB), so subsequent stock Moonlight sessions
+    /// keep full burst headroom; and never shrinks it at all mid-flight: the
+    /// kernel size is the max over every active session's pace.
     fn wanted(&self, bps: u64) -> Option<usize> {
         let size = network_pacing::paced_send_buffer(bps)
             .max(butterpollo_win_io::net::SEND_BUFFER_DEFAULT);
-        (size != self.size).then_some(size)
+        (size > self.size).then_some(size)
+    }
+
+    /// [`Self::wanted`] plus room for the whole frame with `pipeline_slots`
+    /// frames in flight beside it, clamped to [`network_pacing::SEND_BUFFER_CEILING`].
+    fn wanted_for_frame(
+        &self,
+        bps: u64,
+        frame_wire_bytes: usize,
+        pipeline_slots: usize,
+    ) -> Option<usize> {
+        let size = network_pacing::paced_send_buffer(bps)
+            .max(
+                pipeline_slots
+                    .saturating_add(1)
+                    .saturating_mul(frame_wire_bytes),
+            )
+            .clamp(
+                butterpollo_win_io::net::SEND_BUFFER_DEFAULT,
+                network_pacing::SEND_BUFFER_CEILING,
+            );
+        (size > self.size).then_some(size)
     }
 
     pub(crate) fn fit(&mut self, socket: &std::net::UdpSocket, bps: u64) {
-        let Some(size) = self.wanted(bps) else {
-            return;
-        };
-        self.size = size;
-        match socket2::SockRef::from(socket).set_send_buffer_size(size) {
-            Ok(()) if !self.logged => {
-                self.logged = true;
-                tracing::info!(bytes = size, pacing_bps = bps, "video send buffer sized");
+        if let Some(size) = self.wanted(bps) {
+            self.apply(socket, bps, size);
+        }
+    }
+
+    pub(crate) fn fit_for_frame(
+        &mut self,
+        socket: &std::net::UdpSocket,
+        bps: u64,
+        frame_wire_bytes: usize,
+        pipeline_slots: usize,
+    ) {
+        if let Some(size) = self.wanted_for_frame(bps, frame_wire_bytes, pipeline_slots) {
+            self.apply(socket, bps, size);
+        }
+    }
+
+    fn apply(&mut self, socket: &std::net::UdpSocket, bps: u64, size: usize) {
+        let _resize = SEND_BUFFER_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let socket = socket2::SockRef::from(socket);
+        // Re-read the kernel size under the process-wide lock: another sender may
+        // have already raised this shared socket to (or past) `size`. Grow-only
+        // means adopt that actual size here instead of setting a smaller one back
+        // under it, and never resize if the current kernel size cannot be read.
+        let kernel = match socket.send_buffer_size() {
+            Ok(kernel) => kernel,
+            Err(error) => {
+                if !self.refused {
+                    self.refused = true;
+                    tracing::warn!(bytes = size, %error, "video send buffer size unreadable");
+                }
+                return;
             }
+        };
+        if kernel >= size {
+            self.size = kernel;
+            return;
+        }
+        // Record the size only once the kernel took it and read-back confirms the
+        // resulting size: recording first or on read-back error would mask a partial
+        // or failed resize and prevent retrying.
+        match socket.set_send_buffer_size(size) {
             Ok(()) => {
-                tracing::debug!(bytes = size, pacing_bps = bps, "video send buffer sized");
+                if let Ok(actual) = socket.send_buffer_size() {
+                    self.size = actual;
+                }
+                if !self.logged {
+                    self.logged = true;
+                    tracing::info!(
+                        bytes = self.size.max(size),
+                        pacing_bps = bps,
+                        "video send buffer sized"
+                    );
+                }
             }
             Err(error) if !self.refused => {
                 self.refused = true;
@@ -367,6 +548,7 @@ fn pace(current: &Session, config: &Config, kbps: u32, wire_frame: u32, route: L
         crate::video_send::recovery::PacingConfig::from_config(config, true),
         kbps,
         wire_frame,
+        current.config.packet_size,
         route,
     )
 }
@@ -377,16 +559,18 @@ fn pace_with(
     pacing: crate::video_send::recovery::PacingConfig,
     kbps: u32,
     wire_frame: u32,
+    packet_size: usize,
     route: Link,
 ) -> u64 {
     let client = client_path(current);
     // Use a stable budget so different scene sizes cannot continually
     // reset the controller's feedback window. Warn on actual wire demand.
-    let needed = network_pacing::pyrowave_wire_rate_bps(
+    let needed = network_pacing::pyrowave_wire_rate_bps_for_header(
         current.bitrate.load(Ordering::Acquire),
-        current.config.packet_size,
+        packet_size,
         current.config.pyrowave_records,
         current.stream_mode().period(),
+        butterpollo_media_policy::pyrowave::frame_header_bytes(current.config.capture_timing),
     );
     let base = network_pacing::pyrowave_route_rate_bps_following_client(
         pacing.manual_pacing_kbps,
@@ -469,7 +653,8 @@ mod tests {
     }
 
     /// The video socket's buffer follows the pace in whole MiB steps above the
-    /// shared video socket's 4 MiB default, and never shrinks below that default.
+    /// shared video socket's 4 MiB default, grows only, and never shrinks
+    /// below that default or back under a size another session raised it to.
     #[test]
     fn the_send_buffer_follows_the_pace_and_is_set_only_on_a_change() {
         let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -482,14 +667,134 @@ mod tests {
         );
         assert_eq!(buffer.wanted(3_600_000_000), Some(5 << 20));
         buffer.fit(&socket, 3_600_000_000);
-        assert_eq!(buffer.size, 5 << 20);
         let kernel = socket2::SockRef::from(&socket).send_buffer_size().unwrap();
         assert!(kernel >= 5 << 20, "{kernel}");
+        assert_eq!(
+            buffer.size, kernel,
+            "cached size is the kernel's actual size"
+        );
         assert_eq!(buffer.wanted(3_800_000_000), None, "the same step");
         assert_eq!(buffer.wanted(4_500_000_000), Some(6 << 20));
-        // The pace falls back (a send loss): returns to the 4 MiB shared default, never 1 MiB.
+        // The pace falls back (a send loss): grow-only, so the size this
+        // session already raised the socket to stays; it never returns to
+        // (or below) the 4 MiB shared default mid-session.
         buffer.fit(&socket, 500_000_000);
-        assert_eq!(buffer.size, butterpollo_win_io::net::SEND_BUFFER_DEFAULT);
+        assert_eq!(buffer.size, kernel);
+        // A second session's sender on the same shared socket: its lower pace
+        // must not shrink the kernel size the first session raised, and its
+        // own record adopts the shared size instead of fighting over it.
+        let mut other = SendBuffer::default();
+        other.fit(&socket, 500_000_000);
+        let kernel = socket2::SockRef::from(&socket).send_buffer_size().unwrap();
+        assert!(kernel >= 5 << 20, "{kernel}: the lower pace shrank nothing");
+        // A pace wanting the size already there adopts the kernel size
+        // instead of setting it again.
+        other.fit(&socket, 3_600_000_000);
+        assert_eq!(other.size, kernel);
+        assert_eq!(other.wanted(500_000_000), None);
+
+        // Frame-aware sizing reserves the planned whole frame for every
+        // pipeline slot above the pace's buffer, grows only, saturates
+        // instead of overflowing, and clamps to the 32 MiB ceiling.
+        let framed_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let frame_wire = 8 << 20;
+        let mut framed = SendBuffer::default();
+        assert_eq!(
+            framed.wanted_for_frame(400_000_000, frame_wire, 0),
+            Some(8 << 20),
+            "one frame with no pipeline slot"
+        );
+        assert_eq!(
+            framed.wanted_for_frame(400_000_000, frame_wire, 1),
+            Some(16 << 20),
+            "two frames at the floor pace"
+        );
+        assert_eq!(
+            framed.wanted_for_frame(400_000_000, frame_wire, 2),
+            Some(24 << 20),
+            "two pipeline slots"
+        );
+        framed.fit_for_frame(&framed_socket, 500_000_000, frame_wire, 1);
+        let kernel = socket2::SockRef::from(&framed_socket)
+            .send_buffer_size()
+            .unwrap();
+        assert!(kernel >= 16 << 20, "{kernel}");
+        assert_eq!(framed.size, kernel);
+        framed.fit_for_frame(&framed_socket, 400_000_000, frame_wire, 2);
+        assert!(framed.size >= 24 << 20, "{}", framed.size);
+        // A lower frame need does not shrink the shared socket.
+        let grown = framed.size;
+        framed.fit_for_frame(&framed_socket, 400_000_000, 1 << 20, 1);
+        assert_eq!(framed.size, grown);
+        // Arithmetic saturates at the format ceiling instead of overflowing.
+        let fresh = SendBuffer::default();
+        let ceiling = network_pacing::SEND_BUFFER_CEILING;
+        assert_eq!(
+            fresh.wanted_for_frame(400_000_000, usize::MAX, 2),
+            Some(ceiling)
+        );
+        assert_eq!(
+            fresh.wanted_for_frame(400_000_000, usize::MAX, usize::MAX),
+            Some(ceiling)
+        );
+        // The pace's own buffer still wins when it is the larger term.
+        assert_eq!(
+            fresh.wanted_for_frame(3_600_000_000, 1024, 1),
+            Some(5 << 20)
+        );
+    }
+
+    /// Concurrent senders sharing one socket must serialize their resize so a
+    /// smaller pace cannot overwrite a larger size and leave the larger sender
+    /// caching more than the kernel retained.
+    #[test]
+    fn concurrent_send_buffer_fits_never_shrink_the_shared_socket() {
+        let high = 24 << 20;
+        let low = 16 << 20;
+        for _ in 0..8 {
+            let socket = Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let high_socket = socket.clone();
+            let low_socket = socket.clone();
+            let high_barrier = barrier.clone();
+            let low_barrier = barrier.clone();
+            let high_thread = thread::spawn(move || {
+                let mut buffer = SendBuffer::default();
+                high_barrier.wait();
+                buffer.fit_for_frame(&high_socket, 500_000_000, 8 << 20, 2);
+                buffer.size
+            });
+            let low_thread = thread::spawn(move || {
+                let mut buffer = SendBuffer::default();
+                low_barrier.wait();
+                buffer.fit_for_frame(&low_socket, 500_000_000, 8 << 20, 1);
+                buffer.size
+            });
+            let high_size = high_thread.join().unwrap();
+            let low_size = low_thread.join().unwrap();
+            let kernel = socket2::SockRef::from(socket.as_ref())
+                .send_buffer_size()
+                .unwrap();
+            assert!(
+                kernel >= high,
+                "kernel {kernel} must keep the larger growth, high cached {high_size}"
+            );
+            assert!(
+                high_size <= kernel && low_size <= kernel,
+                "cached sizes {high_size}/{low_size} must not exceed kernel {kernel}"
+            );
+            assert!(high_size >= high, "high sender cached {high_size}");
+            assert!(low_size >= low, "low sender cached {low_size}");
+        }
+    }
+
+    #[test]
+    fn planned_frame_wire_bytes_recovers_the_whole_frame_from_demand() {
+        for (packets, fps) in [(1usize, 60_000u32), (64, 120_000), (600, 60_000)] {
+            let wire_bytes = packets * (1392 + 16 + 32 + 42);
+            let demand = super::super::demand_bps(packets, 1392, true, 42, fps);
+            assert_eq!(planned_frame_wire_bytes(demand, fps), wire_bytes);
+        }
     }
 
     /// A client's link and pace hints pace a PyroWave stream until the client roams:
@@ -748,5 +1053,52 @@ mod tests {
             .values
             .insert("pacing_follow_client_link".into(), "false".into());
         assert_eq!(pace(&session, &config, 400_000, 2, route), 950_000_000);
+    }
+
+    #[test]
+    fn pace_with_uses_capped_packet_size_rather_than_raw_config_packet_size() {
+        let fixture = crate::state::test_support::Fixture::new();
+        let negotiated = butterpollo_media_policy::rtsp::Negotiated {
+            codec: 3,
+            pyrowave_records: false,
+            bitrate_kbps: 700_000,
+            packet_size: 1392,
+            ..Default::default()
+        };
+        let session = Session::new(fixture.launch(fixture.client(0), Role::Stream), negotiated);
+        session.bitrate.store(700_000, Ordering::Release);
+        session.configure_keyframe_loss(true);
+
+        let route = Link {
+            bps: 2_500_000_000,
+            ..Default::default()
+        };
+        let pacing =
+            crate::video_send::recovery::PacingConfig::from_config(&Config::default(), true);
+        let uncapped = pace_with(&session, pacing, 700_000, 1, 1392, route);
+        let capped = pace_with(&session, pacing, 700_000, 1, 1024, route);
+        let expected_needed = network_pacing::pyrowave_wire_rate_bps(
+            700_000,
+            1024,
+            false,
+            session.stream_mode().period(),
+        );
+        assert_eq!(
+            capped,
+            network_pacing::pyrowave_route_rate_bps_following_client(
+                pacing.manual_pacing_kbps,
+                700_000,
+                route.bps,
+                false,
+                expected_needed,
+                client_path(&session),
+                pacing.follow_client_link,
+            )
+        );
+        // Smaller packet size carries higher packet-header overhead per Mbps of payload.
+        assert!(
+            capped > uncapped,
+            "capped={capped} must reflect 1024-byte header overhead over uncapped={uncapped}"
+        );
     }
 }

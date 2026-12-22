@@ -53,5 +53,5 @@ test('confirm dialogs dismiss on Cancel, Confirm, and superseding calls under Sv
 test('ConfirmHost prevents native cancel drift and handles close events', () => {
   const host = readFileSync(new URL('./src/components/ConfirmHost.svelte', import.meta.url), 'utf8');
   assert.match(host, /oncancel=\{[\s\S]*preventDefault\(\)[\s\S]*dialog\.current\?\.resolve\(false\)/);
-  assert.match(host, /onclose=\{\(\) => dialog\.current\?\.resolve\(false\)\}/);
+  assert.match(host, /onclose=\{[\s\S]*if \(!event\.currentTarget\.open\) dialog\.current\?\.resolve\(false\)/);
 });

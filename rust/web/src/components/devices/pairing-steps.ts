@@ -8,6 +8,8 @@ export interface PairingFacts {
   welcome?: string | null;
   /** Names of the devices whose PIN request waits. */
   pending?: string[];
+  /** A submitted PIN is still awaiting a result from the device. */
+  sent?: boolean;
   /** Pairing is turned off on this PC. */
   off?: boolean;
   /** A QR code shows (Nightjar scans it). */
@@ -15,9 +17,9 @@ export interface PairingFacts {
 }
 
 /** Where the flow stands. */
-export function pairingStage({ welcome, pending = [], off = false }: PairingFacts): PairingStage {
+export function pairingStage({ welcome, pending = [], sent = false, off = false }: PairingFacts): PairingStage {
   if (welcome) return 'ready';
-  return !off && pending.length > 0 ? 'confirm' : 'code';
+  return !off && (pending.length > 0 || sent) ? 'confirm' : 'code';
 }
 
 export interface PairingStep {
@@ -26,7 +28,7 @@ export interface PairingStep {
   state: 'done' | 'now' | 'next';
 }
 
-const TITLES: [PairingStage, string][] = [['code', 'Show the code'], ['confirm', 'Confirm the device'], ['ready', 'Ready to play']];
+const TITLES: [PairingStage, string][] = [['code', 'Start pairing'], ['confirm', 'Confirm device'], ['ready', 'Paired']];
 
 /**
  * The rail: every step before the current one is done. Once a device is ready, all are. While
@@ -44,15 +46,17 @@ export function pairingSteps(stage: PairingStage, off = false): PairingStep[] {
 /** One plain sentence for the current step. */
 export function pairingLead(facts: PairingFacts): string {
   const stage = pairingStage(facts);
-  if (stage === 'ready') return `${facts.welcome} is paired and can play from this PC now.`;
+  if (stage === 'ready') return `${facts.welcome} is paired.`;
   if (stage === 'confirm') {
     const pending = facts.pending ?? [];
+    if (!pending.length) return 'Check the result on your device. It will appear here once it pairs.';
+    // Keep device-supplied names with their source addresses in the requests.
     return pending.length === 1
-      ? `${pending[0]} asks to pair. Type the PIN it shows, if it is the device you expect.`
-      : `${pending.length} devices ask to pair. Type each PIN, if it is a device you expect.`;
+      ? 'Check the request below. Enter the four-digit PIN only if you recognize the device.'
+      : `${pending.length} devices are waiting. Enter a PIN only for a device you recognize.`;
   }
   if (facts.off) return 'Pairing is off, so no new device can join. Devices already paired keep working.';
   return facts.qr
-    ? 'Scan the code with Nightjar. Moonlight and other apps show a PIN instead, which you type here.'
-    : 'Add this PC in Moonlight or another app. It shows a PIN, which you type here.';
+    ? 'In Nightjar, scan the QR code or choose this PC to get a PIN. Moonlight and Artemis also use a PIN.'
+    : 'Choose this PC in Nightjar, Moonlight or Artemis to get a PIN.';
 }

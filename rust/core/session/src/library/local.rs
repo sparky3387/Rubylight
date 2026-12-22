@@ -1,5 +1,6 @@
 //! Local game folder executable heuristics and final library scan deduplication.
-use super::{Game, Launch, Source, folder_key, name_key, within};
+use super::{Game, Launch, Source, containing_folders, file_name_of, folder_key, name_key};
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
 /// A program below a game folder: its path relative to the folder, and its size.
@@ -118,7 +119,9 @@ fn helper_program(file: &str) -> bool {
 /// nearest the top wins, then one named like the folder, then the largest. The game is
 /// known by its folder, so a newer program does not make it a new game.
 pub fn local(folder: &Path, programs: &[Program]) -> Option<Game> {
-    let name = folder.file_name()?.to_string_lossy().trim().to_owned();
+    let name = file_name_of(&folder.file_name()?.to_string_lossy())
+        .trim()
+        .to_owned();
     let title = name_key(&name);
     let program = programs
         .iter()
@@ -171,19 +174,23 @@ pub fn local(folder: &Path, programs: &[Program]) -> Option<Game> {
 /// launcher's games (a library, not a game). A launcher's folder that holds game folders
 /// (a record pointing at `D:\Games`) hides none of them.
 pub fn finish(mut games: Vec<Game>) -> Vec<Game> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = HashSet::with_capacity(games.len());
     games.retain(|game| seen.insert((game.source, game.id.clone())));
-    let launcher_folders: Vec<String> = games
-        .iter()
-        .filter(|game| game.source != Source::Local)
-        .map(|game| game.install_dir.clone())
-        .collect();
-    games.retain(|game| {
-        game.source != Source::Local
-            || !launcher_folders
-                .iter()
-                .any(|folder| within(folder, &game.install_dir))
-    });
+    if games.iter().any(|game| game.source == Source::Local) {
+        let mut launcher_folders = HashSet::new();
+        for game in games.iter().filter(|game| game.source != Source::Local) {
+            let path = folder_key(&game.install_dir);
+            for folder in containing_folders(&path) {
+                if !launcher_folders.contains(folder) {
+                    launcher_folders.insert(folder.to_owned());
+                }
+            }
+        }
+        games.retain(|game| {
+            game.source != Source::Local
+                || !launcher_folders.contains(&folder_key(&game.install_dir))
+        });
+    }
     games.sort_by_cached_key(|game| (game.name.to_lowercase(), game.source, game.id.clone()));
     games
 }

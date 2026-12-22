@@ -20,8 +20,15 @@ use rubylight_protocol::party_audio::{
 use super::Streaming;
 use super::pipeline::{Notice, lock};
 
+/// Background Native API reply for Couch Party Audio, tagged with the issuing request sequence
+/// so out-of-order HTTP responses cannot revert newer edits.
+pub struct PartyAudioAnswer {
+    pub seq: u64,
+    pub is_write: bool,
+    pub result: Result<ApiState, String>,
+}
+
 /// Per-stream Couch Party Audio state owned by [`Streaming`].
-#[derive(Default)]
 pub struct PartyAudio {
     pub enabled: bool,
     pub control_offered: bool,
@@ -29,6 +36,16 @@ pub struct PartyAudio {
     pub loading: bool,
     pub error: Option<String>,
     throttle: PartyAudioThrottle,
+    next_seq: u64,
+    min_accept_seq: u64,
+    write_in_flight: bool,
+    pending_write: Option<PartyAudioWrite>,
+}
+
+impl Default for PartyAudio {
+    fn default() -> Self {
+        Self::new(false, false)
+    }
 }
 
 impl PartyAudio {
@@ -40,13 +57,67 @@ impl PartyAudio {
             loading: false,
             error: None,
             throttle: PartyAudioThrottle::default(),
+            next_seq: 1,
+            min_accept_seq: 0,
+            write_in_flight: false,
+            pending_write: None,
         }
+    }
+
+    fn bump_seq(&mut self) -> u64 {
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        seq
+    }
+
+    fn note_local_edit(&mut self) {
+        self.min_accept_seq = self.next_seq;
+    }
+
+    fn apply_answer(&mut self, answer: PartyAudioAnswer) -> Option<PartyAudioWrite> {
+        if !answer.is_write {
+            self.loading = false;
+        } else {
+            self.write_in_flight = false;
+        }
+        let next_write = if answer.is_write {
+            self.pending_write.take()
+        } else {
+            None
+        };
+        let has_pending_write = self.write_in_flight || next_write.is_some();
+        match answer.result {
+            Ok(state) => {
+                let stale_rev = self
+                    .state
+                    .as_ref()
+                    .is_some_and(|cur| state.revision < cur.revision);
+                let superseded_by_edit = answer.seq < self.min_accept_seq || has_pending_write;
+                if !stale_rev && !superseded_by_edit {
+                    self.state = Some(state);
+                    self.error = None;
+                }
+            }
+            Err(error) => {
+                if answer.seq >= self.min_accept_seq {
+                    self.error = Some(error);
+                }
+            }
+        }
+        next_write
     }
 
     /// Merges an authoritative `0x554C StateSync` into the cached rich state.
     /// Returns `true` when an unknown participant slot appeared and a Native API refresh should
     /// fetch its device name.
     pub fn apply_wire(&mut self, wire: &WireState) -> bool {
+        if self
+            .state
+            .as_ref()
+            .is_some_and(|cur| u64::from(wire.revision) < cur.revision)
+        {
+            return false;
+        }
         let mut needs_names = false;
         let state = self.state.get_or_insert_with(|| {
             needs_names = true;
@@ -126,13 +197,23 @@ impl Streaming {
             return;
         };
         self.party_audio.loading = true;
+        let seq = self.party_audio.bump_seq();
         let shared = self.shared.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("party-audio-read".into())
             .spawn(move || {
                 let result = client.party_audio().map_err(|e| e.to_string());
-                shared.notify(Notice::PartyAudio(result));
-            });
+                shared.notify(Notice::PartyAudio(PartyAudioAnswer {
+                    seq,
+                    is_write: false,
+                    result,
+                }));
+            })
+        {
+            self.party_audio.loading = false;
+            self.party_audio.error = Some(err.to_string());
+            self.needs_redraw = true;
+        }
     }
 
     /// Applies an own-mix update (20 Hz throttled over `0x554C` when dragging sliders).
@@ -155,6 +236,7 @@ impl Streaming {
         } else {
             0
         };
+        self.party_audio.note_local_edit();
         let (duck_depth_q15, ducking_enabled) = ducking_to_wire(ducking);
         let cmd = own_mix_command(
             rev,
@@ -214,6 +296,7 @@ impl Streaming {
         } else {
             0
         };
+        self.party_audio.note_local_edit();
         let cmd = guest_slot_command(
             rev,
             slot_id,
@@ -300,31 +383,65 @@ impl Streaming {
     }
 
     /// Handles the background Native API read/write reply.
-    pub(super) fn party_audio_answered(&mut self, result: Result<ApiState, String>) {
-        self.party_audio.loading = false;
-        match result {
-            Ok(state) => {
-                self.party_audio.state = Some(state);
-                self.party_audio.error = None;
-            }
-            Err(error) => {
-                self.party_audio.error = Some(error);
-            }
+    pub(super) fn party_audio_answered(&mut self, answer: PartyAudioAnswer) {
+        if let Some(pending) = self.party_audio.apply_answer(answer) {
+            self.post_party_audio_write(pending);
         }
         self.needs_redraw = true;
     }
 
     fn post_party_audio_write(&mut self, write: PartyAudioWrite) {
+        if self.party_audio.write_in_flight {
+            merge_party_audio_write(
+                self.party_audio
+                    .pending_write
+                    .get_or_insert_with(Default::default),
+                write,
+            );
+            return;
+        }
         let Some(client) = lock(&self.shared.host_client).clone() else {
             return;
         };
+        let seq = self.party_audio.bump_seq();
+        self.party_audio.min_accept_seq = self.party_audio.min_accept_seq.max(seq);
+        self.party_audio.write_in_flight = true;
         let shared = self.shared.clone();
-        let _ = std::thread::Builder::new()
+        if let Err(err) = std::thread::Builder::new()
             .name("party-audio-write".into())
             .spawn(move || {
                 let result = client.write_party_audio(&write).map_err(|e| e.to_string());
-                shared.notify(Notice::PartyAudio(result));
-            });
+                shared.notify(Notice::PartyAudio(PartyAudioAnswer {
+                    seq,
+                    is_write: true,
+                    result,
+                }));
+            })
+        {
+            self.party_audio.write_in_flight = false;
+            self.party_audio.error = Some(err.to_string());
+            self.needs_redraw = true;
+        }
+    }
+}
+
+fn merge_party_audio_write(target: &mut PartyAudioWrite, incoming: PartyAudioWrite) {
+    if incoming.own_mix.is_some() {
+        target.own_mix = incoming.own_mix;
+    }
+    if incoming.host_output_mode.is_some() {
+        target.host_output_mode = incoming.host_output_mode;
+    }
+    for update in incoming.slot_updates {
+        if let Some(existing) = target
+            .slot_updates
+            .iter_mut()
+            .find(|s| s.slot_id == update.slot_id)
+        {
+            *existing = update;
+        } else {
+            target.slot_updates.push(update);
+        }
     }
 }
 
@@ -382,5 +499,128 @@ mod tests {
             assert_eq!(state.slots[0].volume_pct, slot_vol);
             assert_eq!(state.slots[0].pan, pan);
         }
+    }
+
+    #[test]
+    fn out_of_order_answers_and_stale_revisions_are_rejected_and_writes_coalesce() {
+        let mut party = PartyAudio::new(true, false);
+        party.loading = true;
+        let read_seq = party.bump_seq();
+        let mut initial = ApiState {
+            revision: 5,
+            ..ApiState::default()
+        };
+        initial.own_mix.muted = false;
+        assert!(
+            party
+                .apply_answer(PartyAudioAnswer {
+                    seq: read_seq,
+                    is_write: false,
+                    result: Ok(initial),
+                })
+                .is_none()
+        );
+        assert!(!party.loading);
+        assert_eq!(party.state.as_ref().unwrap().revision, 5);
+
+        // Start a refresh (seq=2), then perform a local optimistic edit (bumps min_accept_seq=3).
+        party.loading = true;
+        let stale_read_seq = party.bump_seq();
+        party.state.as_mut().unwrap().own_mix.muted = true;
+        party.note_local_edit();
+        let write_seq = party.bump_seq();
+        party.write_in_flight = true;
+        party.min_accept_seq = party.min_accept_seq.max(write_seq);
+
+        // Stale read (seq=2, same revision=5, muted=false) must NOT revert optimistic muted=true.
+        let mut stale_read = ApiState {
+            revision: 5,
+            ..ApiState::default()
+        };
+        stale_read.own_mix.muted = false;
+        assert!(
+            party
+                .apply_answer(PartyAudioAnswer {
+                    seq: stale_read_seq,
+                    is_write: false,
+                    result: Ok(stale_read),
+                })
+                .is_none()
+        );
+        assert!(!party.loading);
+        assert!(party.state.as_ref().unwrap().own_mix.muted);
+
+        // Newer write reply (seq=3, revision=6) succeeds.
+        let mut committed = ApiState {
+            revision: 6,
+            ..ApiState::default()
+        };
+        committed.own_mix.muted = true;
+        assert!(
+            party
+                .apply_answer(PartyAudioAnswer {
+                    seq: write_seq,
+                    is_write: true,
+                    result: Ok(committed),
+                })
+                .is_none()
+        );
+        assert_eq!(party.state.as_ref().unwrap().revision, 6);
+
+        // Lower-revision reply (even with a newer seq) is rejected.
+        let newer_seq = party.bump_seq();
+        let mut regressed = ApiState {
+            revision: 5,
+            ..ApiState::default()
+        };
+        regressed.own_mix.muted = false;
+        assert!(
+            party
+                .apply_answer(PartyAudioAnswer {
+                    seq: newer_seq,
+                    is_write: false,
+                    result: Ok(regressed),
+                })
+                .is_none()
+        );
+        assert_eq!(party.state.as_ref().unwrap().revision, 6);
+        assert!(party.state.as_ref().unwrap().own_mix.muted);
+
+        // Pending write coalescing merges own_mix, host_output_mode, and per-slot updates.
+        let mut pending = PartyAudioWrite::default();
+        merge_party_audio_write(
+            &mut pending,
+            PartyAudioWrite {
+                own_mix: Some(OwnMixWrite {
+                    game_volume_pct: Some(50),
+                    ..Default::default()
+                }),
+                slot_updates: vec![SlotUpdate {
+                    slot_id: 2,
+                    volume_pct: Some(100),
+                    ..Default::default()
+                }],
+                host_output_mode: Some(HostOutputMode::CouchMirror),
+            },
+        );
+        merge_party_audio_write(
+            &mut pending,
+            PartyAudioWrite {
+                own_mix: Some(OwnMixWrite {
+                    game_volume_pct: Some(80),
+                    ..Default::default()
+                }),
+                slot_updates: vec![SlotUpdate {
+                    slot_id: 2,
+                    volume_pct: Some(125),
+                    ..Default::default()
+                }],
+                host_output_mode: None,
+            },
+        );
+        assert_eq!(pending.own_mix.unwrap().game_volume_pct, Some(80));
+        assert_eq!(pending.host_output_mode, Some(HostOutputMode::CouchMirror));
+        assert_eq!(pending.slot_updates.len(), 1);
+        assert_eq!(pending.slot_updates[0].volume_pct, Some(125));
     }
 }

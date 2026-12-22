@@ -2,6 +2,7 @@
 //! 5 ms audio packets.
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use butterpollo_media_policy::audio_dsp::party::{
@@ -12,12 +13,19 @@ use rubylight_protocol::party_audio::{DUCK_SUBTLE_Q15, UNITY_GAIN_Q15};
 struct CountingAlloc;
 
 static ALLOC_COUNT: AtomicUsize = AtomicUsize::new(0);
-static COUNTING: AtomicUsize = AtomicUsize::new(0);
+static COUNTING_ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
-// SAFETY: delegates directly to `System` and only increments an atomic counter.
+thread_local! {
+    static THREAD_COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
+// SAFETY: delegates directly to `System` and only increments an atomic counter for the
+// actively measured test thread (avoiding background `libtest` harness allocations).
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) != 0 {
+        if COUNTING_ACTIVE.load(Ordering::Relaxed) != 0
+            && THREAD_COUNTING.try_with(Cell::get).unwrap_or(false)
+        {
             ALLOC_COUNT.fetch_add(1, Ordering::Relaxed);
         }
         unsafe { System.alloc(layout) }
@@ -54,14 +62,16 @@ fn party_mixer_performs_zero_heap_allocations_over_10000_packets() {
     mixer.process(&mut packet, 2, &controls, &bus);
 
     ALLOC_COUNT.store(0, Ordering::SeqCst);
-    COUNTING.store(1, Ordering::SeqCst);
+    THREAD_COUNTING.with(|c| c.set(true));
+    COUNTING_ACTIVE.store(1, Ordering::SeqCst);
     for _ in 0..10_000 {
         bus.slot(1).unwrap().push_mono(&voice_a);
         bus.slot(2).unwrap().push_mono(&voice_b);
         packet.fill(0.25);
         assert!(mixer.process(&mut packet, 2, &controls, &bus));
     }
-    COUNTING.store(0, Ordering::SeqCst);
+    COUNTING_ACTIVE.store(0, Ordering::SeqCst);
+    THREAD_COUNTING.with(|c| c.set(false));
 
     let allocs = ALLOC_COUNT.load(Ordering::SeqCst);
     assert_eq!(

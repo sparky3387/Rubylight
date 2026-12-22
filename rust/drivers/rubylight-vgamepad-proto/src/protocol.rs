@@ -124,6 +124,9 @@ pub enum Profile {
     SwitchPro = 7,
     GenericPid = 8,
     SteamController = 9,
+    // 10..=13 are reserved for host-side pseudo-profiles (VHF_AUTO, USB/IP, ViGEm DS4).
+    SwitchJoyConLeft = 14,
+    SwitchJoyConRight = 15,
 }
 
 impl Profile {
@@ -138,6 +141,8 @@ impl Profile {
             7 => Some(Self::SwitchPro),
             8 => Some(Self::GenericPid),
             9 => Some(Self::SteamController),
+            14 => Some(Self::SwitchJoyConLeft),
+            15 => Some(Self::SwitchJoyConRight),
             _ => None,
         }
     }

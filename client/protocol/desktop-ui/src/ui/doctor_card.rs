@@ -32,6 +32,8 @@ pub struct View<'a> {
     pub busy: bool,
     /// A bitrate step-down of the doctor's is in force and may be undone.
     pub undo_bitrate: bool,
+    /// A Wi-Fi keep-awake trial of the doctor's is in force and may be undone.
+    pub undo_wifi_keepawake: bool,
     /// A resolution step-down of the doctor's is in force and may be undone.
     pub undo_resolution: bool,
     /// The bitrate step-down can no longer be undone: something else changed the bitrate since.
@@ -47,6 +49,7 @@ pub struct View<'a> {
 pub enum Action {
     Apply(Remedy),
     UndoBitrate,
+    UndoWifiKeepAwake,
     UndoResolution,
     /// Copy [`report`] to the clipboard.
     Copy,
@@ -192,7 +195,8 @@ pub fn show(ui: &mut Ui, view: &View<'_>) -> Option<Action> {
             .color(ink),
     );
     let remedies = offered(view);
-    if !remedies.is_empty() || view.undo_bitrate || view.undo_resolution {
+    if !remedies.is_empty() || view.undo_wifi_keepawake || view.undo_bitrate || view.undo_resolution
+    {
         ui.add_space(space::S);
         ui.add_enabled_ui(!view.busy, |ui| {
             for remedy in remedies {
@@ -201,8 +205,21 @@ pub fn show(ui: &mut Ui, view: &View<'_>) -> Option<Action> {
                 }
                 ui.add_space(space::XS);
             }
-            if view.undo_bitrate && button(ui, tr("Undo bitrate trial")).clicked() {
-                action = Some(Action::UndoBitrate);
+            if view.undo_wifi_keepawake {
+                if button(ui, tr("Undo keep Wi-Fi awake")).clicked() {
+                    action = Some(Action::UndoWifiKeepAwake);
+                }
+                if view.undo_bitrate || view.undo_resolution {
+                    ui.add_space(space::XS);
+                }
+            }
+            if view.undo_bitrate {
+                if button(ui, tr("Undo bitrate trial")).clicked() {
+                    action = Some(Action::UndoBitrate);
+                }
+                if view.undo_resolution {
+                    ui.add_space(space::XS);
+                }
             }
             if view.undo_resolution && button(ui, tr("Undo resolution change")).clicked() {
                 action = Some(Action::UndoResolution);
@@ -262,3 +279,17 @@ pub fn show(ui: &mut Ui, view: &View<'_>) -> Option<Action> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod recovery_copy_tests {
+    use super::*;
+
+    #[test]
+    fn new_recovery_remedies_have_clear_user_facing_labels() {
+        assert!(!copy::remedy(&Remedy::FallbackToHevc).is_empty());
+        assert!(!copy::remedy(&Remedy::RetryHardwareDecode).is_empty());
+        assert!(!copy::remedy(&Remedy::ResetVirtualDisplay).is_empty());
+        assert!(!copy::remedy(&Remedy::RetryConnection).is_empty());
+        assert!(copy::remedy(&Remedy::FallbackToHevc).contains("HEVC"));
+    }
+}

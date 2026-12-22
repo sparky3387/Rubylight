@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nightjar_core::http::native_api::library::Library;
@@ -12,13 +12,13 @@ use nightjar_core::http::{
     Feature, HostUpdate, NativeCapabilities, NativeLibrary, PairingRequest, ServerInfo,
 };
 
-use crate::config::HostRecord;
-use super::{
-    internet_reply, replaces, Apps, Art, Native, Reach, PAIR_IN_GAME, PAIR_OFFLINE, POLL_INTERVAL,
-    RECHECK_INTERVAL, RECHECK_LIBRARY_INTERVAL,
-};
 #[cfg(test)]
 use super::SLEEP_NOT_ALLOWED;
+use super::{
+    Apps, Art, Native, PAIR_IN_GAME, PAIR_OFFLINE, POLL_INTERVAL, RECHECK_INTERVAL,
+    RECHECK_LIBRARY_INTERVAL, Reach, internet_reply, replaces,
+};
+use crate::config::HostRecord;
 
 /// One successful native read.
 pub struct NativeRead {
@@ -35,6 +35,9 @@ pub struct NativeRead {
     pub(super) update: Option<HostUpdate>,
     /// `GET /pairing/requests` where this device may approve; empty otherwise, or when the read failed.
     pub(super) pairing_requests: Vec<PairingRequest>,
+    /// `GET /workstation/status` where the PC lists `workstation.control.v1`; `None` when not offered.
+    pub(super) workstation_status:
+        Option<Result<nightjar_core::http::native_api::workstation::Status, String>>,
 }
 
 pub struct Host {
@@ -73,10 +76,12 @@ pub struct Host {
     /// earlier run), and the same as a library with the running app marked ([`Host::library`]).
     pub classic_apps: Option<Arc<crate::config::ClassicApps>>,
     pub classic: Option<Arc<Library>>,
-    /// Bumped when the PC is unpaired, so a native read that started before is dropped.
+    /// Unpairing or changing PCs invalidates both native reads and app lists in flight.
     pub(super) native_epoch: u64,
     /// Counts native reads and actions, in the order they started or landed.
     pub(super) native_seq: u64,
+    /// Reads started through this number belong to a connection the PC has since lost.
+    pub(super) interrupted_native_seq: u64,
     /// `native_seq` when the last session action landed: older reads carry an older session.
     pub(super) action_seq: u64,
     /// The newest read whose session was taken in.
@@ -97,6 +102,9 @@ pub struct Host {
     /// starts once it answers instead of queueing behind it.
     pub(super) asked_poll: Option<u64>,
     pub(super) asked_again: bool,
+    /// Latest matching mDNS announcement. Its addresses are only hints until
+    /// serverinfo confirms this PC, and are never saved as a group.
+    pub(super) announced: Vec<String>,
     /// Until then the PC is polled every second (see `RECHECK_WINDOW`).
     pub(super) recheck_until: Option<Instant>,
     /// A plain HTTP answer for this paired PC was taken in for its address only: ask it again over
@@ -158,7 +166,8 @@ impl Host {
     pub fn bandwidth_test(&self) -> bool {
         self.info.as_ref().is_some_and(|i| {
             i.capabilities.has(Feature::PyroWaveBandwidthProbe)
-                || (crate::network_test::has_foundation_probe(i) && self.foundation_probe == Some(true))
+                || (crate::network_test::has_foundation_probe(i)
+                    && self.foundation_probe == Some(true))
         })
     }
 
@@ -181,22 +190,28 @@ impl Host {
     /// In the recheck window and the library was not read for `RECHECK_LIBRARY_INTERVAL`.
     pub(super) fn library_recheck_due(&self, now: Instant) -> bool {
         self.recheck_until.is_some_and(|until| now < until)
-            && self.native.full_at.is_none_or(|t| now.saturating_duration_since(t) >= RECHECK_LIBRARY_INTERVAL)
+            && self
+                .native
+                .full_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= RECHECK_LIBRARY_INTERVAL)
     }
 
     pub fn paired(&self) -> bool {
-        self.record.server_certificate.is_some()
-            && self.info.as_ref().is_none_or(|i| i.paired)
+        self.record.server_certificate.is_some() && self.info.as_ref().is_none_or(|i| i.paired)
     }
 
     /// Whether the PC asks the player itself before a start replaces the running app.
     pub fn confirms_replacement(&self) -> bool {
-        self.info.as_ref().is_some_and(|i| i.capabilities.has(Feature::HostConfirmsReplacement))
+        self.info
+            .as_ref()
+            .is_some_and(|i| i.capabilities.has(Feature::HostConfirmsReplacement))
     }
 
     /// The PC speaks the native API now, or did when its library was saved.
     pub fn native_api(&self) -> bool {
-        self.info.as_ref().is_some_and(|i| i.capabilities.has(Feature::NativeApi))
+        self.info
+            .as_ref()
+            .is_some_and(|i| i.capabilities.has(Feature::NativeApi))
             || (self.info.is_none() && self.native.library.is_some())
     }
 
@@ -223,24 +238,37 @@ impl Host {
             .as_ref()
             .filter(|_| self.reach == Reach::Online)
             .map(|i| (i.current_game, i.current_game_uuid.as_deref()));
-        self.classic = self.classic_apps.as_deref().map(|apps| Arc::new(crate::console::classic_library(apps, running)));
+        self.classic = self
+            .classic_apps
+            .as_deref()
+            .map(|apps| Arc::new(crate::console::classic_library(apps, running)));
     }
 
     pub fn session_reads(&self) -> crate::open_play::SessionReads {
-        crate::open_play::SessionReads { asked: self.native_seq, answered: self.session_seq }
+        crate::open_play::SessionReads {
+            asked: self.native_seq,
+            answered: self.session_seq,
+        }
     }
 
     /// Whether the cover of `app` at `version` has not been asked for yet.
     #[cfg(test)]
     pub fn art_wanted(&self, app: i32, version: &str) -> bool {
-        !self.has_art(app) || self.art_versions.get(&app).is_none_or(|known| replaces(known, version))
+        !self.has_art(app)
+            || self
+                .art_versions
+                .get(&app)
+                .is_none_or(|known| replaces(known, version))
     }
 
     /// Whether the cover of `app` is here or on its way. One given up for room is neither, nor is
     /// one whose download failed once its wait is over.
     pub(super) fn has_art(&self, app: i32) -> bool {
         match self.art.get(&app) {
-            Some(Art::Missing) => self.art_retry.get(&app).is_none_or(|&at| Instant::now() < at),
+            Some(Art::Missing) => self
+                .art_retry
+                .get(&app)
+                .is_none_or(|&at| Instant::now() < at),
             art => matches!(art, Some(Art::Loading | Art::Ready(_))),
         }
     }
@@ -309,10 +337,15 @@ impl Host {
     /// asked with versions of their own had each other's covers fetched again.
     #[cfg(test)]
     pub fn cover_version(&self, app: i32) -> &str {
-        let listed = self.library().and_then(|l| l.games.iter().find(|g| g.app_id == app as u32));
+        let listed = self
+            .library()
+            .and_then(|l| l.games.iter().find(|g| g.app_id == app as u32));
         match (listed, &self.apps) {
             (Some(game), _) => &game.artwork.version,
-            (None, Apps::Loaded(apps)) => apps.iter().find(|a| a.id == app).map_or("", |a| &a.art_version),
+            (None, Apps::Loaded(apps)) => apps
+                .iter()
+                .find(|a| a.id == app)
+                .map_or("", |a| &a.art_version),
             (None, _) => "",
         }
     }
@@ -357,18 +390,30 @@ impl Host {
             self.info.as_ref().map(|i| &i.capabilities),
         ) {
             nightjar_policy::hosts::SleepOfferState::Offered => Some(Ok(())),
-            nightjar_policy::hosts::SleepOfferState::PermissionDenied => Some(Err(SLEEP_NOT_ALLOWED)),
+            nightjar_policy::hosts::SleepOfferState::PermissionDenied => {
+                Some(Err(SLEEP_NOT_ALLOWED))
+            }
             nightjar_policy::hosts::SleepOfferState::Hidden => None,
         }
     }
 }
 
-fn to_policy_path(path: nightjar_core::internet::InternetPath) -> nightjar_policy::internet_path::InternetPath {
+fn to_policy_path(
+    path: nightjar_core::internet::InternetPath,
+) -> nightjar_policy::internet_path::InternetPath {
     match path {
-        nightjar_core::internet::InternetPath::Lan => nightjar_policy::internet_path::InternetPath::Lan,
-        nightjar_core::internet::InternetPath::Ipv6 => nightjar_policy::internet_path::InternetPath::Ipv6,
-        nightjar_core::internet::InternetPath::MappedIpv4 => nightjar_policy::internet_path::InternetPath::MappedIpv4,
-        nightjar_core::internet::InternetPath::Punched => nightjar_policy::internet_path::InternetPath::Punched,
+        nightjar_core::internet::InternetPath::Lan => {
+            nightjar_policy::internet_path::InternetPath::Lan
+        }
+        nightjar_core::internet::InternetPath::Ipv6 => {
+            nightjar_policy::internet_path::InternetPath::Ipv6
+        }
+        nightjar_core::internet::InternetPath::MappedIpv4 => {
+            nightjar_policy::internet_path::InternetPath::MappedIpv4
+        }
+        nightjar_core::internet::InternetPath::Punched => {
+            nightjar_policy::internet_path::InternetPath::Punched
+        }
     }
 }
 
@@ -382,6 +427,7 @@ impl Host {
             info: self.info.clone(),
             apps: self.apps.clone(),
             art: Arc::clone(&self.art),
+            offline_covers: self.paired() && !self.record.unique_id.is_empty(),
             hero_art: Arc::clone(&self.hero_art),
             ambient: Arc::clone(&self.ambient),
             ambient_glow: Arc::clone(&self.ambient_glow),

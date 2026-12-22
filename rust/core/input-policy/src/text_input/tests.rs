@@ -76,6 +76,38 @@ fn fields_are_classified_from_uia() {
         }),
         Some(InputType::Text)
     );
+    // An editable `<input role="combobox">` (Chromium/Edge exposes COMBO_BOX with
+    // TextPattern and no ValuePattern, so `read_only` is `None`, #308).
+    assert_eq!(
+        kind(&FocusedElement {
+            control_type: control_type::COMBO_BOX,
+            aria_role: "combobox".into(),
+            read_only: None,
+            text_pattern: true,
+            ..edit("Search")
+        }),
+        Some(InputType::Search)
+    );
+    assert_eq!(
+        kind(&FocusedElement {
+            control_type: control_type::COMBO_BOX,
+            aria_role: "combobox".into(),
+            read_only: None,
+            text_pattern: true,
+            ..edit("Filter")
+        }),
+        Some(InputType::Text)
+    );
+    // A Win32 editable combo box with ValuePattern (`read_only == Some(false)`) and no TextPattern.
+    assert_eq!(
+        kind(&FocusedElement {
+            control_type: control_type::COMBO_BOX,
+            read_only: Some(false),
+            text_pattern: false,
+            ..edit("Address")
+        }),
+        Some(InputType::Text)
+    );
 }
 
 #[test]
@@ -104,6 +136,30 @@ fn elements_that_take_no_text_are_none() {
             control_type: control_type::DOCUMENT,
             read_only: None,
             ..edit("Page")
+        },
+        // Read-only combo box stays rejected even when it exposes TextPattern (#308).
+        FocusedElement {
+            control_type: control_type::COMBO_BOX,
+            aria_role: "combobox".into(),
+            read_only: Some(true),
+            text_pattern: true,
+            ..edit("Search")
+        },
+        // Pure `<select>` dropdown (no ValuePattern and no TextPattern) stays rejected (#308).
+        FocusedElement {
+            control_type: control_type::COMBO_BOX,
+            aria_role: "combobox".into(),
+            read_only: None,
+            text_pattern: false,
+            ..edit("Country")
+        },
+        // Disabled editable combobox stays rejected.
+        FocusedElement {
+            control_type: control_type::COMBO_BOX,
+            enabled: false,
+            read_only: None,
+            text_pattern: true,
+            ..edit("Search")
         },
         FocusedElement {
             control_type: 50008,
@@ -215,6 +271,7 @@ fn request(surrounding_text: bool, max_text: u16) -> [u8; 4] {
         notices: true,
         surrounding_text,
         element_ids: false,
+        field_rect: false,
         max_text,
     }
     .encode()
@@ -229,6 +286,16 @@ fn request_ids() -> [u8; 4] {
     .encode()
 }
 
+fn request_rect(element_ids: bool) -> [u8; 4] {
+    TextInputRequest {
+        notices: true,
+        element_ids,
+        field_rect: true,
+        ..TextInputRequest::default()
+    }
+    .encode()
+}
+
 fn focused(name: &str, text: &str) -> Option<Focused> {
     in_element(name, text, 1)
 }
@@ -238,6 +305,8 @@ fn in_element(name: &str, text: &str, element: u32) -> Option<Focused> {
         field: classify(&edit(name)).unwrap(),
         element,
         surrounding: Some(around(text, Some((text.len(), text.len())))),
+        bounds: None,
+        rect: None,
     })
 }
 
@@ -375,6 +444,8 @@ fn surrounding_text_needs_the_client_the_setting_and_a_public_field() {
             .unwrap(),
             element: 2,
             surrounding: Some(around("hunter2", Some((7, 7)))),
+            bounds: None,
+            rect: None,
         }),
         later,
     );
@@ -498,4 +569,95 @@ fn element_ids_go_only_to_a_client_that_asked() {
         rubylight_protocol::text_input::TEXT_INPUT_NOTICE_HEADER_BYTES
     );
     assert_eq!(TextInputNotice::decode(&wire).unwrap().element, 0);
+}
+
+#[test]
+fn normalize_field_rect_clips_to_streamed_monitor_and_rejects_offscreen() {
+    // Primary 1920x1080 monitor: Run dialog input near bottom-left.
+    let mon = [0, 0, 1920, 1080];
+    let rect = normalize_field_rect([96, 810, 480, 864], mon).expect("valid field rect");
+    assert!(rect.is_valid());
+    // 864 / 1080 = 0.80 -> 0.80 * 65535 = 52428.
+    assert_eq!(rect.bottom, 52428);
+    assert!((rect.bottom_fraction() - 0.80).abs() < 0.001);
+
+    // Secondary monitor at negative X coordinates (left of primary).
+    let left_mon = [-2560, 0, 0, 1440];
+    let sec = normalize_field_rect([-1280, 720, -640, 1080], left_mon).expect("secondary monitor");
+    assert_eq!(sec.left, 32768);
+    assert_eq!(sec.top, 32768);
+    assert_eq!(sec.right, 49151);
+    assert_eq!(sec.bottom, 49151);
+
+    // Partially offscreen field clips cleanly inside [0, 65535].
+    let clipped = normalize_field_rect([-100, 1000, 200, 1200], mon).expect("clipped");
+    assert_eq!(clipped.left, 0);
+    assert_eq!(clipped.bottom, FieldRect::MAX);
+    assert!(clipped.is_valid());
+
+    // Completely off the streamed monitor returns None.
+    assert_eq!(normalize_field_rect([2000, 100, 2400, 140], mon), None);
+    // Degenerate / inverted inputs return None.
+    assert_eq!(normalize_field_rect([100, 100, 100, 140], mon), None);
+    assert_eq!(
+        normalize_field_rect([100, 100, 200, 140], [0, 0, 0, 1080]),
+        None
+    );
+}
+
+#[test]
+fn field_rect_goes_only_to_a_client_that_asked() {
+    let now = Instant::now();
+    let sample_rect = FieldRect {
+        left: 3277,
+        top: 45875,
+        right: 19661,
+        bottom: 52428,
+    };
+    let mut item = in_element("Run", "", 77).unwrap();
+    item.rect = Some(sample_rect);
+
+    // Opt-in with element_ids + field_rect -> version 3 carrying both.
+    let inputs = TextInputs::default();
+    assert!(!inputs.wants_field_rect());
+    inputs.on_request(&request_rect(true), true, false);
+    assert!(inputs.wants_field_rect());
+    inputs.note(Some(item.clone()), now);
+    let wire = inputs.take(now).expect("v3 raise");
+    assert_eq!(wire[0], 3);
+    let raise = TextInputNotice::decode(&wire).unwrap();
+    assert_eq!(raise.element, 77);
+    assert_eq!(raise.rect, Some(sample_rect));
+
+    // Moving the same field emits an Update with the new rect.
+    let moved_rect = FieldRect {
+        left: 3277,
+        top: 10000,
+        right: 19661,
+        bottom: 16000,
+    };
+    let mut moved = item.clone();
+    moved.rect = Some(moved_rect);
+    let later = now + INTERVAL;
+    inputs.note(Some(moved), later);
+    let update = notice(inputs.take(later));
+    assert_eq!(update.kind, NoticeKind::Update);
+    assert_eq!(update.rect, Some(moved_rect));
+
+    // Client that asked for element_ids ONLY (no field_rect) gets v2 byte-for-byte and ignores rect changes.
+    let v2_inputs = TextInputs::default();
+    v2_inputs.on_request(&request_ids(), true, false);
+    assert!(!v2_inputs.wants_field_rect());
+    v2_inputs.note(Some(item), now);
+    let wire = v2_inputs.take(now).expect("v2 raise");
+    assert_eq!(wire[0], 2);
+    assert_eq!(TextInputNotice::decode(&wire).unwrap().rect, None);
+    let mut moved_only = in_element("Run", "", 77).unwrap();
+    moved_only.rect = Some(moved_rect);
+    v2_inputs.note(Some(moved_only), later);
+    assert_eq!(
+        v2_inputs.take(later),
+        None,
+        "rect-only change must not spam a v2 client"
+    );
 }

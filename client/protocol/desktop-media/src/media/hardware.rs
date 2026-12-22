@@ -181,7 +181,7 @@ pub enum Hardware {
     /// device), and on Windows without a Direct3D 11 renderer.
     Auto(*mut c_void, Option<u32>),
     Vaapi,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     VideoToolbox,
     /// FFmpeg's Vulkan video on the GPU renderer's own Vulkan device, this SDL GPU device (or
     /// null, which does not open), its pictures drawn without a copy to memory. Linux only.
@@ -189,7 +189,10 @@ pub enum Hardware {
     Vulkan(*mut c_void),
     /// NVDEC, with CUDA frames copied into the GPU renderer's Vulkan images (`map_to_vulkan`), else
     /// to memory for the presenter.
-    #[cfg_attr(any(target_os = "macos", target_os = "ios"), allow(dead_code))]
+    #[cfg_attr(
+        any(target_os = "macos", target_os = "ios", target_os = "tvos"),
+        allow(dead_code)
+    )]
     Cuda,
     /// The V4L2 memory-to-memory decoders of ARM handhelds and boards (H.264 and HEVC).
     V4l2m2m,
@@ -242,9 +245,14 @@ impl Hardware {
                 order
             }
             // Vulkan video is Linux's; Apple platforms decode with VideoToolbox.
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Self::Auto(..) => vec![Self::VideoToolbox],
-            #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+            #[cfg(not(any(
+                target_os = "linux",
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "tvos"
+            )))]
             Self::Auto(..) => vec![Self::Vaapi, Self::V4l2m2m, Self::Cuda],
             other => vec![other],
         }
@@ -288,7 +296,7 @@ impl Hardware {
             Self::D3d11(_) => "D3D11VA",
             Self::Auto(..) => "hardware",
             Self::Vaapi => "VAAPI",
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             Self::VideoToolbox => "VideoToolbox",
             Self::Vulkan(_) => "Vulkan",
             Self::Cuda => "NVDEC",

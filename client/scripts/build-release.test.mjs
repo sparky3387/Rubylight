@@ -1,8 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -21,9 +21,15 @@ mkdir -p app/build/outputs/apk/release app/build/outputs/bundle/release
 printf apk > app/build/outputs/apk/release/app-release.apk
 printf bundle > app/build/outputs/bundle/release/app-release.aab
 `);
-    const result = spawnSync('bash', [join(directory, 'scripts/build-release.sh')], {
+    // On Windows, System32's bash.exe launches WSL. Run the same script in
+    // Git Bash and pass a relative POSIX path from outside the fixture.
+    const gitBash = join(process.env.ProgramFiles || 'C:\\Program Files', 'Git', 'bin', 'bash.exe');
+    const shell = process.platform === 'win32' && existsSync(gitBash) ? gitBash : 'bash';
+    const result = spawnSync(shell, [basename(directory) + '/scripts/build-release.sh'], {
       cwd: tmpdir(), encoding: 'utf8', env: { ...process.env, VALIDATION_EXIT: '0', ...environment },
     });
+    if (result.error) throw result.error;
+    assert.ok(existsSync(join(directory, 'invocations')), result.stderr);
     return { ...result, invocations: readFileSync(join(directory, 'invocations'), 'utf8').trim().split('\n') };
   } finally {
     rmSync(directory, { recursive: true, force: true });

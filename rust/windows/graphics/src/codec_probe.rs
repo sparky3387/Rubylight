@@ -36,8 +36,9 @@ fn receive_json<T: DeserializeOwned>(pipe: &dyn HelperPipe) -> Result<Option<T>>
 
 const PIPE_PREFIX: &str = r"\\.\pipe\Butterpollo.CodecProbe.";
 const TIMEOUT: Duration = Duration::from_secs(15);
-/// A packed probe takes about 0.4 s per mode; an AMF call over 2 s has hung.
-/// PyroWave's Vulkan probe takes about 2 s when healthy and is not judged.
+/// A packed probe takes about 0.4 s per mode; a hardware encoder call over 2 s
+/// has hung. PyroWave's Vulkan probe takes about 2 s when healthy and is not
+/// judged.
 const HANG: Duration = Duration::from_secs(2);
 const FLAGS: u32 = 0x0780_0000;
 const STATUS_DLL_INIT_FAILED: u32 = 0xC000_0142;
@@ -122,8 +123,8 @@ fn ended(worker: &dyn UserChild, error: anyhow::Error) -> anyhow::Error {
 }
 /// `requested` is when the worker got a packed request, None for PyroWave
 /// or before the request. A worker still running [`HANG`] after it when a
-/// stream stops it may hold an AMF call that hung, and the stream opens the
-/// encoder at once: that is warned about.
+/// stream stops it may hold an encoder call that hung, and the stream opens
+/// the encoder at once: that is warned about.
 fn hang_watch(packed: Option<&Negotiated>) -> Option<Instant> {
     packed.map(|_| Instant::now())
 }
@@ -162,6 +163,8 @@ struct Request {
     /// The encoding GPU the settings name, as the stream will use it.
     adapter_name: String,
     adapter_pnp_id: String,
+    #[serde(default)]
+    capture: String,
     #[serde(default)]
     packed: Option<Negotiated>,
     #[serde(default)]
@@ -256,6 +259,7 @@ fn run(
             output: config.get("output_name", "").into(),
             adapter_name: config.get("adapter_name", "").into(),
             adapter_pnp_id: config.get("adapter_pnp_id", "").into(),
+            capture: config.get("capture", "auto").into(),
             packed: packed.cloned(),
             encoder_options: if packed.is_some() {
                 encoder_options(config)
@@ -307,7 +311,7 @@ fn run(
 }
 
 /// The settings the packed probe's encoder reads: the encoder choice and
-/// the AMF or NVENC tuning, so it tests what a stream would open.
+/// the native AMF and NVENC tuning. Legacy FFmpeg QSV keys stay retired.
 fn encoder_options(config: &Config) -> BTreeMap<String, String> {
     config
         .values
@@ -337,6 +341,7 @@ fn probe(request: &Request, open: &mut Vec<Encoder>) -> Result<Reply> {
     for (key, value) in [
         ("adapter_name", &request.adapter_name),
         ("adapter_pnp_id", &request.adapter_pnp_id),
+        ("capture", &request.capture),
     ] {
         if !value.is_empty() {
             gpu.values.insert(key.into(), value.clone());

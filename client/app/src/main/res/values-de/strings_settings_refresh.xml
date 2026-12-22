@@ -1,6 +1,4 @@
 <resources>
-    <string name="settings_global_context">Standardwerte für alle PCs. Jeder PC kann eigene Stream-Einstellungen verwenden.</string>
-    <string name="settings_changes_saved">Änderungen werden automatisch gespeichert</string>
     <string name="settings_search_results">Suchergebnisse</string>
     <string name="settings_back_to_search">Zurück zu den Suchergebnissen</string>
     <string name="settings_back_to_overview">Zurück zu den Einstellungen</string>

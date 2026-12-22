@@ -86,7 +86,7 @@ public class ProfileScreensTest {
             assertTrue(summary(fragment, "bitrate").endsWith(app.getString(R.string.layers_from_pc)));
             assertTrue(summary(fragment, "hdr").endsWith(app.getString(R.string.layers_from_profile, "Travel")));
             assertTrue(summary(fragment, "pacing").startsWith(app.getString(R.string.pacing_balanced)));
-            assertTrue(summary(fragment, "codec").endsWith(app.getString(R.string.layers_from_main)));
+            assertTrue(summary(fragment, "codec").endsWith(app.getString(R.string.settings_from_main)));
             // Only stream values: no connection or host rows for a game.
             assertFalse(groups(fragment).contains(app.getString(R.string.pc_settings_connection)));
             assertNull(fragment.findPreference("host_display"));
@@ -112,7 +112,7 @@ public class ProfileScreensTest {
             assertEquals("Hotel", ((MaterialToolbar) screen.findViewById(R.id.host_profile_toolbar)).getTitle().toString());
             assertEquals("8 Mbps", summary(fragment, "bitrate"));
             assertTrue(summary(fragment, "hdr").startsWith(app.getString(R.string.host_profile_off)));
-            assertTrue(summary(fragment, "hdr").endsWith(app.getString(R.string.layers_from_main)));
+            assertTrue(summary(fragment, "hdr").endsWith(app.getString(R.string.settings_from_main)));
             assertNull(fragment.findPreference("virtual"));
             assertFalse(groups(fragment).contains(app.getString(R.string.pc_settings_host)));
         } finally {

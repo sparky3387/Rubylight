@@ -13,7 +13,7 @@
     <string name="library_no_matches">Aucun jeu ne correspond à votre recherche.</string>
     <string name="library_clear_search">Effacer la recherche</string>
     <string name="library_all_hidden">Tous les jeux sont masqués</string>
-    <string name="library_no_apps">Aucune application sur ce PC</string>
+    <string name="library_no_apps">Aucune application partagée</string>
     <string name="library_offline">Ce PC est hors ligne. Votre bibliothèque enregistrée reste disponible. Reconnectez-vous pour jouer.</string>
     <string name="library_hidden_notice">Jeu masqué de votre bibliothèque</string>
     <string name="library_undo">Annuler</string>
@@ -27,4 +27,5 @@
         <item quantity="many">%1$d de jeux · masqués inclus</item>
         <item quantity="other">%1$d jeux · masqués inclus</item>
     </plurals>
+    <string name="library_empty_hint">Sur le PC, ajoutez un jeu ou une application dans l’application de streaming, puis actualisez la liste ici.</string>
 </resources>

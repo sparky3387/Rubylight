@@ -3,7 +3,7 @@
 use butterpollo_session::game_settings::Watched;
 use butterpollo_session::playnite::{self, Message};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     path::Path,
     time::{Duration, Instant},
 };
@@ -126,6 +126,7 @@ pub(super) struct LaunchState {
     pub(super) missing_since: Option<Instant>,
     pub(super) fullscreen: bool,
     pub(super) fullscreen_seen: bool,
+    pub(super) fullscreen_missing_since: Option<Instant>,
     pub(super) game_id: String,
     /// A game started, or the fullscreen menu appeared or came back: bring
     /// it to the front (`playnite_focus_*`).
@@ -143,6 +144,10 @@ pub(super) struct LaunchState {
     pub(super) watch: Option<GameWatch>,
     /// The game's processes found since [`Launch::take_game_processes`].
     pub(super) game_processes: Vec<Watched>,
+    /// Running game PIDs tracked off-lock by the launch worker so `audio_processes()`
+    /// avoids `OpenProcess` / `QueryFullProcessImageNameW` syscalls under `current_app`.
+    pub(super) tracked_audio: BTreeMap<u32, u64>,
+    pub(super) tracked_audio_ready: bool,
 }
 impl LaunchState {
     pub(super) fn status(&mut self, id: &str, message: Message) {
@@ -168,6 +173,8 @@ impl LaunchState {
                     self.saw_process = false;
                     self.install_dir.clear();
                     self.exe.clear();
+                    self.tracked_audio.clear();
+                    self.tracked_audio_ready = false;
                 }
                 self.game_id = game.to_owned();
                 self.phase = Phase::Running;
@@ -277,10 +284,28 @@ impl LaunchState {
             self.game_ended = true;
         }
     }
+    #[cfg(test)]
     pub(super) fn poll_fullscreen(&mut self, running: bool) {
-        if !self.fullscreen || !running {
+        self.poll_fullscreen_at(running, Instant::now());
+    }
+    pub(super) fn poll_fullscreen_at(&mut self, running: bool, at: Instant) {
+        if !self.fullscreen {
             return;
         }
+        if !running {
+            // If Playnite Fullscreen was already seen and exits/crashes without sending
+            // `playniteExiting` while no game is running, transition to `Exited` after the
+            // exit grace instead of hanging the stream indefinitely.
+            if self.fullscreen_seen && matches!(self.phase, Phase::Starting | Phase::Untracked) {
+                let missing = at.duration_since(*self.fullscreen_missing_since.get_or_insert(at));
+                if missing >= self.exit_grace.0 {
+                    tracing::info!("Playnite fullscreen exited without notice; ending the stream");
+                    self.phase = Phase::Exited;
+                }
+            }
+            return;
+        }
+        self.fullscreen_missing_since = None;
         if !self.fullscreen_seen {
             self.focus_menu = true;
         }
@@ -319,6 +344,9 @@ impl LaunchState {
         self.stopped = false;
         self.saw_process = false;
         self.missing_since = None;
+        self.fullscreen_missing_since = None;
         self.game_ended = false;
+        self.tracked_audio.clear();
+        self.tracked_audio_ready = false;
     }
 }

@@ -253,12 +253,12 @@ host_adaptive_pacing=true",
             Some("always"),
         ),
         (
-            serde_json::json!({"host_adaptive_pacing": false, "wireless_adaptive_pacing": "false"}),
+            serde_json::json!({"pacing_max_bitrate_kbps": 0, "host_adaptive_pacing": false, "wireless_adaptive_pacing": "false"}),
             Some("off"),
         ),
         (
-            serde_json::json!({"host_adaptive_pacing": false, "wireless_adaptive_pacing": true}),
-            None,
+            serde_json::json!({"pacing_max_bitrate_kbps": 0, "host_adaptive_pacing": false, "wireless_adaptive_pacing": true}),
+            Some("auto"),
         ),
         (
             serde_json::json!({"host_adaptive_pacing": true, "packet_pacing": "off"}),
@@ -276,6 +276,48 @@ host_adaptive_pacing=true",
         assert!(!layer.contains_key("host_adaptive_pacing"));
         assert!(!layer.contains_key("wireless_adaptive_pacing"));
         assert!(!layer.contains_key("pacing_max_bitrate_kbps"));
+    }
+    // Without pacing_max_bitrate_kbps, false/false and false/true cannot override or
+    // preserve a host fixed rate at migration; they stay until fold_layer knows the host.
+    for (host, layer, expected) in [
+        (
+            "pacing_max_bitrate_kbps=90000",
+            serde_json::json!({"host_adaptive_pacing": false, "wireless_adaptive_pacing": false}),
+            "90000",
+        ),
+        (
+            "",
+            serde_json::json!({"host_adaptive_pacing": false, "wireless_adaptive_pacing": false}),
+            "off",
+        ),
+        (
+            "host_adaptive_pacing=true",
+            serde_json::json!({"host_adaptive_pacing": false, "wireless_adaptive_pacing": true}),
+            "auto",
+        ),
+        (
+            "wireless_adaptive_pacing=false",
+            serde_json::json!({"host_adaptive_pacing": false, "wireless_adaptive_pacing": true}),
+            "auto",
+        ),
+        (
+            "pacing_max_bitrate_kbps=90000",
+            serde_json::json!({"host_adaptive_pacing": false, "wireless_adaptive_pacing": true}),
+            "90000",
+        ),
+    ] {
+        let raw = layer.as_object().unwrap().clone();
+        let mut migrated = raw.clone();
+        assert!(!migrate_overrides(&mut migrated), "{raw:?}");
+        assert_eq!(migrated, raw);
+        let config = Config::parse(host).unwrap();
+        let mut folded = migrated.clone();
+        config.fold_layer(&mut folded);
+        assert_eq!(
+            folded.get("packet_pacing").and_then(|v| v.as_str()),
+            Some(expected),
+            "{host:?} {raw:?}"
+        );
     }
 }
 

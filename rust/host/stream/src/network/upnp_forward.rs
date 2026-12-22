@@ -21,15 +21,43 @@ pub(super) fn upnp_answered(error: &igd_next::RequestError) -> bool {
 pub(super) async fn entries<P: Provider>(
     gateway: &Gateway<P>,
 ) -> (Vec<igd_next::PortMappingEntry>, bool, bool) {
+    entries_within(gateway, Duration::from_secs(6)).await
+}
+
+/// Bounded variant of [`entries`]: enforces an overall wall-clock budget and stops early if
+/// a buggy router wraps or repeats the same `(protocol, external_port)` entry.
+async fn entries_within<P: Provider>(
+    gateway: &Gateway<P>,
+    budget: Duration,
+) -> (Vec<igd_next::PortMappingEntry>, bool, bool) {
+    let deadline = Instant::now() + budget;
     let mut entries = Vec::new();
+    let mut seen = std::collections::HashSet::new();
     for index in 0..4096 {
-        match tokio::time::timeout(
-            Duration::from_secs(3),
-            gateway.get_generic_port_mapping_entry(index),
-        )
-        .await
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            tracing::debug!(
+                index,
+                "UPnP router mapping table read reached its time budget"
+            );
+            let answered = !entries.is_empty();
+            return (entries, false, answered);
+        }
+        let step_timeout = Duration::from_secs(3).min(remaining);
+        match tokio::time::timeout(step_timeout, gateway.get_generic_port_mapping_entry(index))
+            .await
         {
-            Ok(Ok(entry)) => entries.push(entry),
+            Ok(Ok(entry)) => {
+                if !seen.insert((entry.protocol, entry.external_port)) {
+                    tracing::debug!(
+                        index,
+                        port = entry.external_port,
+                        "UPnP router repeated a mapping table entry; stopping scan"
+                    );
+                    return (entries, false, true);
+                }
+                entries.push(entry);
+            }
             Ok(Err(igd_next::GetGenericPortMappingEntryError::SpecifiedArrayIndexInvalid)) => {
                 return (entries, true, true);
             }
@@ -661,7 +689,9 @@ pub(super) async fn remove<P: Provider>(
     applied: &[Mapping],
     description: &str,
 ) -> Vec<Mapping> {
-    let (entries, complete, _) = entries(gateway).await;
+    // Shutdown gives the port-forward task 10 seconds total; cap table enumeration so
+    // `remove_port` calls always have time to execute.
+    let (entries, complete, _) = entries_within(gateway, Duration::from_secs(2)).await;
     let mut gone = Vec::new();
     for mapping in applied {
         // A mapping this host added that an unreadable table cannot show is

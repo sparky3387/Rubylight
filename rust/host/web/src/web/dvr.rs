@@ -48,17 +48,17 @@ pub(super) async fn handle(
         ("GET", "/clips") => {
             let (limit, cursor) = page_query(query);
             blocking(move || {
-                let config = h
-                    .config
-                    .read()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .clone();
-                let list = dvr_store::page(
+                // The effective folder and quota while a stream has the buffer (a folder
+                // changed mid-stream applies to the next stream), and the live quota used,
+                // which counts bytes being written right now.
+                let status = dvr::status(&h);
+                let mut list = dvr_store::page(
                     dvr_store::list(&clips_dir(&h)),
                     limit,
                     cursor.as_deref(),
-                    dvr_store::quota_bytes(&config),
+                    status.quota_limit_bytes,
                 );
+                list.quota_used_bytes = status.quota_used_bytes;
                 Json(list).into_response()
             })
             .await
@@ -113,8 +113,8 @@ fn clip_route(rest: &str) -> Option<(&str, &str)> {
 }
 
 fn clips_dir(h: &Shared) -> PathBuf {
-    let config = h.config.read().unwrap_or_else(PoisonError::into_inner);
-    dvr_store::clips_dir(&h.config_path, &config)
+    // Where this stream's clips actually are: the arm-time folder while the buffer runs.
+    dvr::effective_clips_dir(h)
 }
 
 fn page_query(query: Option<&str>) -> (Option<usize>, Option<String>) {
@@ -192,41 +192,39 @@ pub(super) fn byte_range(value: Option<&str>, len: u64) -> Option<Result<(u64, u
     Some(range.ok_or(()))
 }
 
-async fn video(h: &Shared, id: &str, headers: &HeaderMap, download: bool) -> Response {
-    let dir = clips_dir(h);
-    if dvr_store::refused(&dir) {
-        return error(StatusCode::NOT_FOUND, "There is no such clip.");
-    }
-    let path = dvr_store::video_path(&dir, id);
-    let mut file = match tokio::fs::File::open(&path).await {
-        Ok(file) => file,
-        Err(_) => return error(StatusCode::NOT_FOUND, "There is no such clip."),
-    };
-    let len = match file.metadata().await {
-        Ok(meta) => meta.len(),
-        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
-    };
-    let range = if download {
-        None
-    } else {
+/// Streams an open clip `file` of `len` bytes with optional RFC-9110 single byte-range support
+/// (`200 OK`, `206 Partial Content`, or `416 Range Not Satisfiable`), `Accept-Ranges: bytes`,
+/// `Cache-Control: no-store`, and `Content-Disposition`. Shared by the web console (`/api/dvr`)
+/// and the paired-client native API (`/api/native/v1/dvr/clips/{id}/content`).
+pub(crate) async fn stream_clip_file(
+    mut file: tokio::fs::File,
+    len: u64,
+    id: &str,
+    headers: &HeaderMap,
+    allow_range: bool,
+    disposition: &str,
+) -> std::io::Result<Response> {
+    let range = if allow_range {
         byte_range(
             headers.get(header::RANGE).and_then(|v| v.to_str().ok()),
             len,
         )
+    } else {
+        None
     };
-    let disposition = if download { "attachment" } else { "inline" };
     let mut response = match range {
         Some(Err(())) => {
             let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            let headers = response.headers_mut();
             if let Ok(value) = HeaderValue::from_str(&format!("bytes */{len}")) {
-                response.headers_mut().insert(header::CONTENT_RANGE, value);
+                headers.insert(header::CONTENT_RANGE, value);
             }
-            return response;
+            headers.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            return Ok(response);
         }
         Some(Ok((start, end))) => {
-            if let Err(e) = file.seek(SeekFrom::Start(start)).await {
-                return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
-            }
+            file.seek(SeekFrom::Start(start)).await?;
             let body = Body::from_stream(tokio_util::io::ReaderStream::new(
                 file.take(end - start + 1),
             ));
@@ -255,7 +253,28 @@ async fn video(h: &Shared, id: &str, headers: &HeaderMap, download: bool) -> Res
     if let Ok(value) = HeaderValue::from_str(&format!("{disposition}; filename=\"{id}.mp4\"")) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
-    response
+    Ok(response)
+}
+
+async fn video(h: &Shared, id: &str, headers: &HeaderMap, download: bool) -> Response {
+    let dir = clips_dir(h);
+    if dvr_store::refused(&dir) {
+        return error(StatusCode::NOT_FOUND, "There is no such clip.");
+    }
+    let path = dvr_store::video_path(&dir, id);
+    let file = match tokio::fs::File::open(&path).await {
+        Ok(file) => file,
+        Err(_) => return error(StatusCode::NOT_FOUND, "There is no such clip."),
+    };
+    let len = match file.metadata().await {
+        Ok(meta) => meta.len(),
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let disposition = if download { "attachment" } else { "inline" };
+    match stream_clip_file(file, len, id, headers, !download, disposition).await {
+        Ok(response) => response,
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 #[cfg(test)]

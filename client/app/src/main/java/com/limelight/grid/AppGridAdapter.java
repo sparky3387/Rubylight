@@ -5,6 +5,7 @@ import android.graphics.Bitmap;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.ImageView;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -12,7 +13,10 @@ import android.widget.TextView;
 import com.limelight.AppView;
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.google.android.material.color.MaterialColors;
+import com.limelight.computers.GameAction;
 import com.limelight.console.HomeView;
+import com.limelight.ui.GlassForm;
 import com.limelight.console.LibraryOrder;
 import com.limelight.grid.assets.CachedAppAssetLoader;
 import com.limelight.grid.assets.DiskAssetLoader;
@@ -23,20 +27,31 @@ import com.limelight.nvstream.http.NvApp;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.text.Normalizer;
 import java.util.Set;
+import java.util.regex.Pattern;
 
+/**
+ * Grid adapter rendering a host's app library with search filtering, hidden-app toggling,
+ * sorting, playtime metadata, and cached box-art loading.
+ */
 @SuppressWarnings("unchecked")
 public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     private static final int ART_WIDTH_PX = 300;
     private static final int SMALL_WIDTH_DP = 104;
     private static final int LARGE_WIDTH_DP = 160;
     private static final float HIDDEN_ALPHA = 0.45f;
+    private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
+    private static final Comparator<AppView.AppObject> HOST_COMPARATOR =
+            Comparator.comparing((AppView.AppObject app) -> !app.isRunning)
+                    .thenComparing((lhs, rhs) -> lhs.app.compareForDisplay(rhs.app));
     /** The covers that step back while one has the selection. */
     private final com.limelight.ui.CoverCard.Group coverGroup = new com.limelight.ui.CoverCard.Group();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
@@ -52,6 +67,7 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     private java.util.function.Consumer<NvApp> artListener;
     private Set<Integer> hiddenAppIds = new HashSet<>();
     private ArrayList<AppView.AppObject> allApps = new ArrayList<>();
+    private boolean hostSorted = true;
     private final java.util.Map<String, String> normalizedTitles = new java.util.HashMap<>();
     /** The sort chosen for Home, which this PC's list follows; by title A to Z the list stays in the PC's order. */
     private HomeView.Sort sort = HomeView.Sort.TITLE;
@@ -102,8 +118,9 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     }
 
     private static String normalizeSearch(String value) {
-        return Normalizer.normalize(value == null ? "" : value, Normalizer.Form.NFD)
-                .replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT).trim();
+        String raw = value == null ? "" : value;
+        return COMBINING_MARKS.matcher(Normalizer.normalize(raw, Normalizer.Form.NFD))
+                .replaceAll("").toLowerCase(Locale.ROOT).trim();
     }
 
     private String normalizedTitle(String name) {
@@ -173,8 +190,8 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
     private void rebuildLoader() {
         if (loader != null) {
-            // Cancel operations on the old loader
-            cancelQueuedOperations();
+            // Shut down the replaced loader's thread pools without wiping shared memory cache.
+            loader.shutdown();
         }
 
         this.loader = new CachedAppAssetLoader(computer, scalingDivisor,
@@ -204,9 +221,17 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
     }
 
     public void cancelQueuedOperations() {
+        if (loader == null) return;
         loader.cancelForegroundLoads();
         loader.cancelBackgroundLoads();
-        loader.freeCacheMemory();
+    }
+
+    /** Tears down worker pools owned by this adapter when its Activity is destroyed. */
+    public void destroy() {
+        artListener = null;
+        if (loader != null) {
+            loader.shutdown();
+        }
     }
 
     /** The sort chosen for Home ({@link HomeView}); the list is put in it at once. */
@@ -235,8 +260,19 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
     /** The running game first, then the host's order. */
     private static void sortByHost(List<AppView.AppObject> list) {
-        Collections.sort(list, Comparator.comparing((AppView.AppObject app) -> !app.isRunning)
-                .thenComparing((lhs, rhs) -> lhs.app.compareForDisplay(rhs.app)));
+        Collections.sort(list, HOST_COMPARATOR);
+    }
+
+    private static void insertSortedByHost(List<AppView.AppObject> list, AppView.AppObject app) {
+        int pos = Collections.binarySearch(list, app, HOST_COMPARATOR);
+        if (pos < 0) {
+            pos = -pos - 1;
+        } else {
+            while (pos < list.size() && HOST_COMPARATOR.compare(list.get(pos), app) == 0) {
+                pos++;
+            }
+        }
+        list.add(pos, app);
     }
 
     /**
@@ -245,14 +281,20 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
      */
     private void sortList(List<AppView.AppObject> list) {
         sortByHost(list);
-        if ((sort == HomeView.Sort.TITLE || sort == HomeView.Sort.HOST_ORDER) && order == HomeView.Order.ASCENDING) return;
+        if ((sort == HomeView.Sort.TITLE || sort == HomeView.Sort.HOST_ORDER) && order == HomeView.Order.ASCENDING) {
+            hostSorted = true;
+            return;
+        }
         List<LibraryOrder.Facts> facts = new ArrayList<>(list.size());
         for (AppView.AppObject app : list) {
             int id = app.app.getAppId();
             facts.add(new LibraryOrder.Facts(app.app.getAppName(), lastPlayed.get(id), playtimeMinutes.get(id)));
         }
         int[] places = LibraryOrder.ofPc(facts, sort, order);
-        if (places == null) return;
+        if (places == null) {
+            hostSorted = true;
+            return;
+        }
         List<AppView.AppObject> sorted = new ArrayList<>(list.size());
         for (int at : places) {
             if (list.get(at).isRunning) sorted.add(list.get(at));
@@ -262,6 +304,44 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         }
         list.clear();
         list.addAll(sorted);
+        hostSorted = false;
+    }
+
+    private void stageAddedApps(Collection<AppView.AppObject> apps) {
+        for (AppView.AppObject app : apps) {
+            app.isHidden = hiddenAppIds.contains(app.app.getAppId());
+            allApps.add(app);
+            if (isVisible(app)) {
+                loader.queueCacheLoad(app.app);
+            }
+        }
+    }
+
+    /** Adds a batch of apps, sorting and notifying observers once. */
+    public void addApps(Collection<AppView.AppObject> apps) {
+        if (apps == null || apps.isEmpty()) return;
+        stageAddedApps(apps);
+        notifyDataSetChanged();
+    }
+
+    /** Removes a batch of apps in linear time without notifying observers until the caller flushes. */
+    public void removeApps(Collection<AppView.AppObject> apps) {
+        if (apps == null || apps.isEmpty()) return;
+        Set<AppView.AppObject> toRemove = Collections.newSetFromMap(new IdentityHashMap<>(apps.size()));
+        toRemove.addAll(apps);
+        allApps.removeAll(toRemove);
+        itemList.removeAll(toRemove);
+    }
+
+    /** Applies batched additions and removals, sorting and notifying at most once when {@code notify} is true. */
+    public void applyAppChanges(Collection<AppView.AppObject> added, Collection<AppView.AppObject> removed, boolean notify) {
+        removeApps(removed);
+        if (added != null && !added.isEmpty()) {
+            stageAddedApps(added);
+        }
+        if (notify) {
+            notifyDataSetChanged();
+        }
     }
 
     public void addApp(AppView.AppObject app) {
@@ -270,8 +350,12 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
 
         // Always add the app to the all apps list
         // The host's order while apps arrive one by one; the chosen sort follows in notifyDataSetChanged.
-        allApps.add(app);
-        sortByHost(allApps);
+        if (hostSorted) {
+            insertSortedByHost(allApps, app);
+        } else {
+            allApps.add(app);
+            sortByHost(allApps);
+        }
 
         // Add the app to the adapter data if it's not hidden
         if (isVisible(app)) {
@@ -279,14 +363,14 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
             loader.queueCacheLoad(app.app);
 
             // Add the app to our sorted list
-            itemList.add(app);
-            sortByHost(itemList);
+            if (hostSorted) {
+                insertSortedByHost(itemList, app);
+            } else {
+                itemList.add(app);
+                sortByHost(itemList);
+            }
         }
-    }
-
-    public void removeApp(AppView.AppObject app) {
-        itemList.remove(app);
-        allApps.remove(app);
+        hostSorted = true;
     }
 
     /** A snapshot of the full catalogue, including apps omitted from the visible grid. */
@@ -313,6 +397,89 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         super.clear();
         allApps.clear();
         normalizedTitles.clear();
+        hostSorted = true;
+    }
+
+    /** A search must not turn a poster wall into a list under the pointer. Use the original
+     * library size, and give large text a full row regardless of the number of games. */
+    public boolean showsRows() {
+        if (context.getResources().getConfiguration().fontScale > 1.3f) return true;
+        if (searchQuery.isEmpty()) return getCount() <= 6;
+        // Avoid walking a whole catalogue while binding each search result.
+        if (showHiddenApps || hiddenAppIds.isEmpty()) return allApps.size() <= 6;
+        int visible = 0;
+        for (AppView.AppObject app : allApps) if (!app.isHidden && ++visible > 6) return false;
+        return true;
+    }
+
+    public int rowColumns(float widthDp) {
+        float fontScale = Math.max(1f, context.getResources().getConfiguration().fontScale);
+        int target = GlassForm.of(context) == GlassForm.TELEVISION ? 380 : 320;
+        int columns = Math.max(1, (int) (widthDp / (target * fontScale)));
+        return Math.min(columns, Math.max(2, searchQuery.isEmpty() ? getCount() : getLibraryCount()));
+    }
+
+    @Override int itemLayout() {
+        return showsRows() ? R.layout.app_grid_item_row : super.itemLayout();
+    }
+
+    // GridView holds on to scrap when a poll crosses the row/poster threshold.
+    @Override public int getViewTypeCount() { return 2; }
+    @Override public int getItemViewType(int position) { return showsRows() ? 1 : 0; }
+
+    /** The loader supplies the full title whenever an image is unavailable. The row already
+     * names the item beside it, so the cover shows just its initial, including combining marks. */
+    private static final android.text.method.TransformationMethod INITIAL =
+            new android.text.method.SingleLineTransformationMethod() {
+        @Override public CharSequence getTransformation(CharSequence source, View view) {
+            String name = source == null ? "" : source.toString().trim();
+            if (name.isEmpty()) return "";
+            java.text.BreakIterator letters = java.text.BreakIterator.getCharacterInstance();
+            letters.setText(name);
+            return name.substring(0, letters.next());
+        }
+    };
+
+    private void bindRow(View card, TextView label, TextView title, AppView.AppObject obj, int roleLabel) {
+        if (label.getTransformationMethod() != INITIAL) label.setTransformationMethod(INITIAL);
+        title.setText(obj.app.getAppName());
+        boolean tv = GlassForm.of(context) == GlassForm.TELEVISION;
+        float dp = context.getResources().getDisplayMetrics().density;
+        boolean largeType = context.getResources().getConfiguration().fontScale > 1.3f;
+        int art = tv ? 96 : largeType ? 56 : smallCards ? 72 : 88;
+        View thumbnail = card.findViewById(R.id.library_thumbnail);
+        ViewGroup.LayoutParams media = thumbnail.getLayoutParams();
+        media.width = Math.round(art * dp);
+        media.height = Math.round(art * 1.5f * dp);
+        ViewGroup.LayoutParams more = card.findViewById(R.id.grid_more).getLayoutParams();
+        more.width = more.height = Math.round((tv ? 72 : 48) * dp);
+
+        TextView state = card.findViewById(R.id.library_item_state);
+        int word = stateWord(obj);
+        boolean playable = word == 0 && roleLabel == 0 && obj.app.getControl() == NvApp.Control.NONE
+                && GameAction.accessProblem(computer, true) == 0
+                && computer.hasPermission(ComputerDetails.PERMISSION_LIST) && !computer.hasRunningGame();
+        if (playable) word = R.string.library_play;
+        state.setVisibility(word == 0 ? View.GONE : View.VISIBLE);
+        if (word != 0) {
+            state.setText(word);
+            int color = MaterialColors.getColor(state, playable ? androidx.appcompat.R.attr.colorPrimary
+                    : com.google.android.material.R.attr.colorOnSurfaceVariant);
+            state.setTextColor(color);
+            setIcon(state, playable ? R.drawable.ic_glass_play : 0, 16);
+            state.setCompoundDrawableTintList(android.content.res.ColorStateList.valueOf(color));
+        }
+    }
+
+    private void setIcon(TextView line, int resource, int dp) {
+        android.graphics.drawable.Drawable icon = resource == 0 ? null
+                : androidx.core.content.ContextCompat.getDrawable(context, resource);
+        if (icon != null) {
+            int size = Math.round(dp * context.getResources().getDisplayMetrics().density);
+            icon = icon.mutate();
+            icon.setBounds(0, 0, size, size);
+        }
+        line.setCompoundDrawablesRelative(icon, null, null, null);
     }
 
     @Override
@@ -331,19 +498,18 @@ public class AppGridAdapter extends GenericGridAdapter<AppView.AppObject> {
         txtView.setAlpha(art);
 
         TextView roleView = parentView.findViewById(R.id.grid_role);
+        TextView title = parentView.findViewById(R.id.library_item_title);
         NvApp.Role role = obj.app.getRole();
         int roleLabel = roleLabel(obj.app);
+        if (title != null) {
+            bindRow(parentView, txtView, title, obj, roleLabel);
+            roleView.setCompoundDrawableTintList(roleView.getTextColors());
+        }
         roleView.setVisibility(roleLabel == 0 ? View.GONE : View.VISIBLE);
         if (roleLabel != 0) {
             roleView.setText(roleLabel);
-            android.graphics.drawable.Drawable roleIcon = androidx.core.content.ContextCompat.getDrawable(
-                    context, role == NvApp.Role.REMOTE_MONITOR ? R.drawable.ic_remote_monitor : R.drawable.ic_input_only);
-            if (roleIcon != null) {
-                int size = Math.round((smallCards ? 10 : 12) * context.getResources().getDisplayMetrics().density);
-                roleIcon = roleIcon.mutate();
-                roleIcon.setBounds(0, 0, size, size);
-            }
-            roleView.setCompoundDrawablesRelative(roleIcon, null, null, null);
+            setIcon(roleView, role == NvApp.Role.REMOTE_MONITOR ? R.drawable.ic_remote_monitor : R.drawable.ic_input_only,
+                    title != null ? 16 : smallCards ? 10 : 12);
         }
 
         parentView.setActivated(obj.isRunning);

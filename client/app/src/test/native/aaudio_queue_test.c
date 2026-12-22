@@ -51,18 +51,41 @@ static void underrunRebuildsTheReserve(void) {
 
 static void ringAndFrameCountersWrapWithoutChangingPcm(void) {
     AudioQueue queue;
-    int16_t ring[16 * 2], input[12 * 2], output[12 * 2];
-    for (int i = 0; i < 12 * 2; i++) input[i] = (int16_t)(i - 12);
+    int16_t ring[16 * 2], input[16 * 2], output[16 * 2];
+    for (int i = 0; i < 16 * 2; i++) input[i] = (int16_t)(i - 16);
     audioQueueInit(&queue, ring, 16, 12);
     atomic_store(&queue.readFrames, UINT32_MAX - 3);
     atomic_store(&queue.writtenFrames, UINT32_MAX - 3);
-    assert(audioQueueWrite(&queue, input, 12) == 12);
+    assert(audioQueueWrite(&queue, input, 16) == 16);
     assert(audioQueueWrite(&queue, input, 1) == 0);
-    audioQueueRead(&queue, output, 12);
+    audioQueueRead(&queue, output, 16);
     assert(memcmp(output, input, sizeof(input)) == 0);
-    assert(atomic_load(&queue.readFrames) == 8);
-    assert(atomic_load(&queue.writtenFrames) == 8);
+    assert(atomic_load(&queue.readFrames) == 12);
+    assert(atomic_load(&queue.writtenFrames) == 12);
     assert(atomic_load(&queue.underruns) == 0);
+}
+
+static void writerUsesCapacityPastTargetWhileReaderWaitsForReserve(void) {
+    AudioQueue queue;
+    int16_t ring[1024 * 2], input[480 * 2], output[192 * 2];
+    for (int i = 0; i < 480 * 2; i++) input[i] = (int16_t)(i + 1);
+    // Simulate a 96-frame HAL where target = 192 is smaller than a 240-frame Opus packet.
+    audioQueueInit(&queue, ring, 1024, 192);
+    assert(audioQueueWrite(&queue, input, 240) == 240);
+    assert(audioQueueWrite(&queue, input + 240 * 2, 240) == 240);
+    audioQueueRead(&queue, output, 192);
+    assert(memcmp(output, input, sizeof(output)) == 0);
+
+    // Reader still waits for a larger target even though writer accepts up to capacity.
+    atomic_store(&queue.targetFrames, 600);
+    queue.primed = false;
+    assert(audioQueueWrite(&queue, input, 100) == 100);
+    // 288 + 100 = 388 < 600 -> reader stays unprimed, writer keeps accepting.
+    audioQueueRead(&queue, output, 192);
+    assertSilence(output, 192);
+    assert(audioQueueWrite(&queue, input + 100 * 2, 240) == 240);
+    audioQueueRead(&queue, output, 192);
+    assert(atomic_load(&queue.readFrames) == 384);
 }
 
 static void partialUnderrunWaitsForTheNewTarget(void) {
@@ -141,6 +164,7 @@ int main(void) {
     partialUnderrunWaitsForTheNewTarget();
     differentPacketAndCallbackCadencesRemainContinuous();
     surroundFramesKeepTheirChannelsAcrossTheRingSeam();
+    writerUsesCapacityPastTargetWhileReaderWaitsForReserve();
     puts("AAudio queue tests passed");
     return 0;
 }

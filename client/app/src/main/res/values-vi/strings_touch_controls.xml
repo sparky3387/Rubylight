@@ -41,6 +41,5 @@
     <string name="library_import_controls_note">Bố cục Nightjar, hoặc bố cục bàn phím và tệp Phím tùy chỉnh của Artemis</string>
     <string name="library_import_controls_title">Điều khiển cho %1$s</string>
     <string name="library_import_controls_replace">Thay thế điều khiển trên màn hình của trò chơi này trên PC này?</string>
-    <string name="library_import_controls_saved">Đã lưu điều khiển. Chúng sẽ xuất hiện trong lần phát tiếp theo của trò chơi này.</string>
     <string name="library_import_controls_error">Không đọc được tệp.</string>
 </resources>

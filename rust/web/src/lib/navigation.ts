@@ -16,6 +16,12 @@ export interface NavItem {
 export const primary: NavItem[] = [
   { path: '/', label: 'Home', icon: 'overview', keywords: 'overview status streaming now' },
   { path: '/library', label: 'Games', icon: 'library', keywords: 'library apps covers' },
+  {
+    path: '/workstations',
+    label: 'Workstations',
+    icon: 'monitor',
+    keywords: 'work desktop background independent workspace isolation access permissions',
+  },
   { path: '/devices', label: 'Devices', icon: 'devices', keywords: 'clients phones tablets tv paired' },
   { path: '/settings', label: 'Settings', icon: 'settings', match: (path) => path === '/settings', keywords: 'preferences options' },
   { path: '/help', label: 'Help', icon: 'help', keywords: 'connect address log analysis findings support bundle problem' },

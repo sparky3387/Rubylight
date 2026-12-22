@@ -14,7 +14,6 @@ import com.limelight.LimeLog;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayDeque;
-import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -37,6 +36,8 @@ import java.util.function.Consumer;
 @TargetApi(26)
 public final class KishiUsbHapticsSink implements WaveformHapticsSink {
     private static final int MAX_QUEUED_PACKETS = 10; // ~30 ms at 3 ms/packet
+    private static final int MAX_QUEUED_CHUNKS = 10;
+    private static final int MAX_PCM_BYTES = 960;
     private static final long STALE_PACKET_NS = 30_000_000L;
     private static final long IDLE_DISABLE_NS = 30_000_000L;
     private static final long USB_WAIT_TIMEOUT_MS = 100L;
@@ -48,13 +49,14 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
     private static final int TEST_GAP_MS = 100;
 
     private static final class QueuedPacket {
-        final byte[] data;
-        final long queuedAtNs;
+        final byte[] data = new byte[KishiPcmEncoder.PACKET_BYTES];
+        long queuedAtNs;
+    }
 
-        QueuedPacket(byte[] data, long queuedAtNs) {
-            this.data = data;
-            this.queuedAtNs = queuedAtNs;
-        }
+    private static final class PcmChunk {
+        final byte[] pcm = new byte[MAX_PCM_BYTES];
+        int length;
+        long queuedAtNs;
     }
 
     private final UsbDeviceConnection connection;
@@ -63,10 +65,14 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
     private final KishiPcmEncoder encoder = new KishiPcmEncoder();
     private final Object queueLock = new Object();
     private final ArrayDeque<QueuedPacket> queue = new ArrayDeque<>();
+    private final ArrayDeque<QueuedPacket> freePackets = new ArrayDeque<>(MAX_QUEUED_PACKETS + 2);
+    private final ArrayDeque<PcmChunk> pcmQueue = new ArrayDeque<>();
+    private final ArrayDeque<PcmChunk> freePcmChunks = new ArrayDeque<>(MAX_QUEUED_CHUNKS + 2);
     private final byte[] silence = KishiPcmEncoder.silencePacket();
 
     private boolean haveSequence;
     private int lastSequence;
+    private long queueEpoch;
     private volatile boolean operational = true;
     private volatile boolean stopped;
     private volatile boolean playbackActive;
@@ -78,7 +84,9 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
 
     private final Thread worker;
     private final CountDownLatch shutdownLatch = new CountDownLatch(1);
+    private final Object testLock = new Object();
     private Thread testThread;
+    private volatile Thread stoppingTestThread;
 
     private KishiUsbHapticsSink(
             UsbDeviceConnection connection,
@@ -87,6 +95,12 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
         this.connection = connection;
         this.hapticsInterface = hapticsInterface;
         this.usbRequest = usbRequest;
+        for (int i = 0; i < MAX_QUEUED_PACKETS + 2; i++) {
+            freePackets.add(new QueuedPacket());
+        }
+        for (int i = 0; i < MAX_QUEUED_CHUNKS + 2; i++) {
+            freePcmChunks.add(new PcmChunk());
+        }
         this.worker = new Thread(this::runOutput, "Kishi waveform output");
         this.worker.setDaemon(true);
         this.worker.start();
@@ -186,7 +200,7 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
 
     @Override
     public void offer(int sequence, byte[] pcm) {
-        if (!isOperational() || pcm == null || pcm.length == 0 || pcm.length > 960 || (pcm.length & 3) != 0) {
+        if (!isOperational() || pcm == null || pcm.length == 0 || pcm.length > MAX_PCM_BYTES || (pcm.length & 3) != 0) {
             return;
         }
         long nowNs = System.nanoTime();
@@ -198,23 +212,51 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
                 return;
             }
             if (haveSequence && sequence != lastSequence + 1) {
-                queue.clear();
-                encoder.reset();
+                clearQueuesLocked();
+                queueEpoch++;
             }
             haveSequence = true;
             lastSequence = sequence;
 
-            List<byte[]> encoded = encoder.encode(pcm);
-            for (byte[] pkt : encoded) {
-                while (queue.size() >= MAX_QUEUED_PACKETS) {
-                    queue.pollFirst();
+            PcmChunk chunk;
+            if (pcmQueue.size() >= MAX_QUEUED_CHUNKS) {
+                chunk = pcmQueue.pollFirst();
+            } else {
+                chunk = freePcmChunks.pollFirst();
+                if (chunk == null) {
+                    chunk = new PcmChunk();
                 }
-                queue.addLast(new QueuedPacket(pkt, nowNs));
             }
-            if (!encoded.isEmpty()) {
-                queueLock.notifyAll();
+            System.arraycopy(pcm, 0, chunk.pcm, 0, pcm.length);
+            chunk.length = pcm.length;
+            chunk.queuedAtNs = nowNs;
+            pcmQueue.addLast(chunk);
+            queueLock.notifyAll();
+        }
+    }
+
+    private void clearQueuesLocked() {
+        while (!queue.isEmpty()) {
+            freePackets.addLast(queue.pollFirst());
+        }
+        while (!pcmQueue.isEmpty()) {
+            freePcmChunks.addLast(pcmQueue.pollFirst());
+        }
+    }
+
+    private void enqueuePacketLocked(byte[] pkt, long queuedAtNs) {
+        QueuedPacket slot;
+        if (queue.size() >= MAX_QUEUED_PACKETS) {
+            slot = queue.pollFirst();
+        } else {
+            slot = freePackets.pollFirst();
+            if (slot == null) {
+                slot = new QueuedPacket();
             }
         }
+        System.arraycopy(pkt, 0, slot.data, 0, KishiPcmEncoder.PACKET_BYTES);
+        slot.queuedAtNs = queuedAtNs;
+        queue.addLast(slot);
     }
 
     @Override
@@ -228,30 +270,61 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
     }
 
     @Override
-    public synchronized void testChannels() {
+    public void testChannels() {
         if (!isOperational()) {
             return;
         }
         cancelTest();
-        testCancelRequested = false;
-        updateTesting(true);
-        Thread t = new Thread(this::runChannelTest, "Kishi waveform test");
-        t.setDaemon(true);
-        testThread = t;
-        t.start();
+        synchronized (testLock) {
+            if (!isOperational()) {
+                return;
+            }
+            testCancelRequested = false;
+            updateTesting(true);
+            Thread t = new Thread(this::runChannelTest, "Kishi waveform test");
+            t.setDaemon(true);
+            testThread = t;
+            t.start();
+        }
+    }
+
+    /** Signals any running channel test to stop without blocking the caller thread. */
+    public void cancelTestAsync() {
+        Thread t;
+        synchronized (testLock) {
+            testCancelRequested = true;
+            t = testThread;
+            testThread = null;
+            if (t != null && t != Thread.currentThread()) {
+                stoppingTestThread = t;
+            }
+        }
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+        }
+        updateTesting(false);
     }
 
     @Override
-    public synchronized void cancelTest() {
-        testCancelRequested = true;
-        Thread t = testThread;
-        testThread = null;
+    public void cancelTest() {
+        Thread t;
+        synchronized (testLock) {
+            testCancelRequested = true;
+            t = testThread;
+            testThread = null;
+            if (t == null) {
+                t = stoppingTestThread;
+            }
+        }
         if (t != null && t != Thread.currentThread()) {
             t.interrupt();
             try {
                 t.join(150);
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
+            }
+            if (!t.isAlive() && stoppingTestThread == t) {
+                stoppingTestThread = null;
             }
         }
         updateTesting(false);
@@ -296,16 +369,10 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
                 buf[off + 2] = (byte) (r & 0xFF);
                 buf[off + 3] = (byte) ((r >>> 8) & 0xFF);
             }
-            List<byte[]> packets = testEncoder.encode(buf);
             long nowNs = System.nanoTime();
             synchronized (queueLock) {
-                for (byte[] pkt : packets) {
-                    while (queue.size() >= MAX_QUEUED_PACKETS) {
-                        queue.pollFirst();
-                    }
-                    queue.addLast(new QueuedPacket(pkt, nowNs));
-                }
-                if (!packets.isEmpty()) {
+                int produced = testEncoder.encodeInto(buf, 0, buf.length, pkt -> enqueuePacketLocked(pkt, nowNs));
+                if (produced > 0) {
                     queueLock.notifyAll();
                 }
             }
@@ -316,15 +383,25 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
 
     private void runOutput() {
         ByteBuffer txBuf = ByteBuffer.allocateDirect(KishiPcmEncoder.PACKET_BYTES);
+        byte[] encodeScratch = new byte[MAX_PCM_BYTES];
+        byte[] outScratch = new byte[KishiPcmEncoder.PACKET_BYTES];
+        ArrayDeque<QueuedPacket> writerPackets = new ArrayDeque<>(MAX_QUEUED_PACKETS);
+        ArrayDeque<QueuedPacket> writerFree = new ArrayDeque<>(MAX_QUEUED_PACKETS);
+        for (int i = 0; i < MAX_QUEUED_PACKETS; i++) {
+            writerFree.add(new QueuedPacket());
+        }
+        long writerEpoch = 0L;
         boolean motorsEnabled = false;
         boolean failed = false;
         long lastPacketSentNs = 0L;
         long nextDeadlineNs = 0L;
         try {
             while (!stopped) {
-                QueuedPacket next = null;
+                boolean haveOutPacket = false;
+                int chunkLength = 0;
+                long chunkQueuedAtNs = 0L;
                 synchronized (queueLock) {
-                    while (!stopped && queue.isEmpty()) {
+                    while (!stopped && queue.isEmpty() && pcmQueue.isEmpty() && writerPackets.isEmpty()) {
                         if (motorsEnabled) {
                             long elapsedNs = System.nanoTime() - lastPacketSentNs;
                             long remainingMs = (IDLE_DISABLE_NS - elapsedNs + 999_999L) / 1_000_000L;
@@ -347,17 +424,73 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
                     if (stopped) {
                         break;
                     }
+                    if (writerEpoch != queueEpoch) {
+                        writerEpoch = queueEpoch;
+                        while (!writerPackets.isEmpty()) {
+                            writerFree.addLast(writerPackets.pollFirst());
+                        }
+                        encoder.reset();
+                    }
                     long nowNs = System.nanoTime();
                     while (!queue.isEmpty()) {
                         QueuedPacket candidate = queue.pollFirst();
                         if (nowNs - candidate.queuedAtNs <= STALE_PACKET_NS) {
-                            next = candidate;
+                            System.arraycopy(candidate.data, 0, outScratch, 0, KishiPcmEncoder.PACKET_BYTES);
+                            freePackets.addLast(candidate);
+                            haveOutPacket = true;
                             break;
+                        }
+                        freePackets.addLast(candidate);
+                    }
+                    if (!haveOutPacket) {
+                        while (!writerPackets.isEmpty()) {
+                            QueuedPacket candidate = writerPackets.pollFirst();
+                            if (nowNs - candidate.queuedAtNs <= STALE_PACKET_NS) {
+                                System.arraycopy(candidate.data, 0, outScratch, 0, KishiPcmEncoder.PACKET_BYTES);
+                                writerFree.addLast(candidate);
+                                haveOutPacket = true;
+                                break;
+                            }
+                            writerFree.addLast(candidate);
+                        }
+                    }
+                    if (!haveOutPacket) {
+                        while (!pcmQueue.isEmpty()) {
+                            PcmChunk candidate = pcmQueue.pollFirst();
+                            if (nowNs - candidate.queuedAtNs <= STALE_PACKET_NS) {
+                                chunkLength = candidate.length;
+                                chunkQueuedAtNs = candidate.queuedAtNs;
+                                System.arraycopy(candidate.pcm, 0, encodeScratch, 0, chunkLength);
+                                freePcmChunks.addLast(candidate);
+                                break;
+                            }
+                            freePcmChunks.addLast(candidate);
                         }
                     }
                 }
 
-                if (next == null) {
+                if (!haveOutPacket && chunkLength > 0) {
+                    final long ts = chunkQueuedAtNs;
+                    encoder.encodeInto(encodeScratch, 0, chunkLength, pkt -> {
+                        QueuedPacket slot = writerPackets.size() >= MAX_QUEUED_PACKETS
+                                ? writerPackets.pollFirst()
+                                : writerFree.pollFirst();
+                        if (slot == null) {
+                            slot = new QueuedPacket();
+                        }
+                        System.arraycopy(pkt, 0, slot.data, 0, KishiPcmEncoder.PACKET_BYTES);
+                        slot.queuedAtNs = ts;
+                        writerPackets.addLast(slot);
+                    });
+                    if (!writerPackets.isEmpty()) {
+                        QueuedPacket next = writerPackets.pollFirst();
+                        System.arraycopy(next.data, 0, outScratch, 0, KishiPcmEncoder.PACKET_BYTES);
+                        writerFree.addLast(next);
+                        haveOutPacket = true;
+                    }
+                }
+
+                if (!haveOutPacket) {
                     nextDeadlineNs = 0L;
                     if (motorsEnabled && (System.nanoTime() - lastPacketSentNs) >= IDLE_DISABLE_NS) {
                         if (!sendPacket(usbRequest, txBuf, silence)
@@ -396,7 +529,7 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
                     break;
                 }
 
-                if (!sendPacket(usbRequest, txBuf, next.data)) {
+                if (!sendPacket(usbRequest, txBuf, outScratch)) {
                     operational = false;
                     failed = true;
                     break;
@@ -514,14 +647,15 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
 
     /** Signals the output worker to shut down and release interface 3 without blocking the caller. */
     public void stopAsync() {
-        cancelTest();
+        cancelTestAsync();
         synchronized (queueLock) {
             if (stopped) {
                 return;
             }
             stopped = true;
             operational = false;
-            queue.clear();
+            clearQueuesLocked();
+            queueEpoch++;
             queueLock.notifyAll();
         }
         worker.interrupt();
@@ -533,8 +667,20 @@ public final class KishiUsbHapticsSink implements WaveformHapticsSink {
         if (Thread.currentThread() == worker) {
             return shutdownLatch.getCount() == 0;
         }
+        long deadlineNs = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(Math.max(0L, timeoutMs));
         try {
-            return shutdownLatch.await(Math.max(0L, timeoutMs), TimeUnit.MILLISECONDS);
+            Thread test = stoppingTestThread;
+            if (test != null && test != Thread.currentThread()) {
+                long remainingMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, deadlineNs - System.nanoTime()));
+                if (remainingMs > 0L) {
+                    test.join(remainingMs);
+                }
+                if (!test.isAlive()) {
+                    stoppingTestThread = null;
+                }
+            }
+            long remainingMs = TimeUnit.NANOSECONDS.toMillis(Math.max(0L, deadlineNs - System.nanoTime()));
+            return shutdownLatch.await(remainingMs, TimeUnit.MILLISECONDS);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             return shutdownLatch.getCount() == 0;

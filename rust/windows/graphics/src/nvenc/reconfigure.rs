@@ -139,11 +139,28 @@ impl Session {
         let _ = self.apply_bitrate(bitrate, false)?;
         Ok(())
     }
-    pub(super) fn apply_bitrate(
-        &mut self,
-        bitrate: u32,
-        with_cap: bool,
-    ) -> Result<Result<(), anyhow::Error>> {
+    /// The frame cap alone, for a bitrate call that must not reconfigure:
+    /// the rate already applied, a refused rate not asked for again, or a
+    /// small increase coalesced into a later one.
+    fn frame_cap_only(&mut self, with_cap: bool) -> Result<()> {
+        match (with_cap, self.frame_cap_target) {
+            (true, Some(bytes)) => self
+                .set_frame_cap_toward(bytes, self.frame_cap_floor)
+                .map(|_| ()),
+            _ => Ok(()),
+        }
+    }
+    /// The outcome of a call that does not reconfigure the bitrate: the
+    /// frame cap alone was applied, and its failure is a cap failure, never
+    /// a bitrate refusal.
+    fn deferred(&mut self, with_cap: bool, applied: bool) -> BitrateOutcome {
+        match self.frame_cap_only(with_cap) {
+            Ok(()) if applied => BitrateOutcome::Applied,
+            Ok(()) => BitrateOutcome::Deferred,
+            Err(error) => BitrateOutcome::CapFailed(error),
+        }
+    }
+    pub(super) fn apply_bitrate(&mut self, bitrate: u32, with_cap: bool) -> Result<BitrateOutcome> {
         if bitrate == 0 {
             bail!("NVENC bitrate out of range");
         }
@@ -157,15 +174,56 @@ impl Session {
             );
         }
         if bitrate == self.stream.bitrate_kbps {
-            return Ok(match (with_cap, self.frame_cap_target) {
-                (true, Some(bytes)) => self
-                    .set_frame_cap_toward(bytes, self.frame_cap_floor)
-                    .map(|_| ()),
-                _ => Ok(()),
-            });
+            return Ok(self.deferred(with_cap, true));
         }
+        if self.raw.is_null() {
+            bail!("the NVENC session is closed");
+        }
+        // A rate the driver refused is not asked for again each frame: that
+        // reconfigured (and off the dynamic path, drained and reset) every
+        // tick. Another requested bitrate gets its own attempt.
+        if self.bitrate_requested == Some(bitrate) {
+            return Ok(self.deferred(with_cap, false));
+        }
+        // AIMD recovery grows the wanted rate a little per tick, and every
+        // ask is a reconfigure. Coalesce small increases: one lands at 5%
+        // over the applied rate or 250 ms after the last applied change.
+        // Decreases always go through at once on the in-place path below. A
+        // deferred increase is not latched, so a later frame applies it once
+        // it is due.
+        if bitrate > self.stream.bitrate_kbps
+            && !butterpollo_media_policy::encoder_backlog::bitrate_increase_due(
+                self.stream.bitrate_kbps,
+                bitrate,
+                self.bitrate_changed_at.map_or(Duration::MAX, |at| {
+                    Instant::now().saturating_duration_since(at)
+                }),
+            )
+        {
+            return Ok(self.deferred(with_cap, false));
+        }
+        let reset = !self.dynamic_bitrate;
+        // Without in-place dynamic bitrate every change drains the encoder
+        // and forces an IDR, so coalesce small decreases symmetrically: a
+        // drop of 20% or one 250 ms after the last applied change lands at
+        // once; a smaller drop inside that window waits for a later frame.
+        if bitrate < self.stream.bitrate_kbps
+            && !butterpollo_media_policy::encoder_backlog::bitrate_decrease_due(
+                self.stream.bitrate_kbps,
+                bitrate,
+                self.bitrate_changed_at.map_or(Duration::MAX, |at| {
+                    Instant::now().saturating_duration_since(at)
+                }),
+                reset,
+            )
+        {
+            return Ok(self.deferred(with_cap, false));
+        }
+        self.bitrate_requested = Some(bitrate);
         if self.functions.nvEncReconfigureEncoder.is_none() {
-            bail!("NVENC driver cannot change bitrate in this session");
+            return Ok(BitrateOutcome::Refused(anyhow::anyhow!(
+                "NVENC driver cannot change bitrate in this session"
+            )));
         }
         let before = self.config.rcParams.averageBitRate;
         let after = bitrate * 1000;
@@ -198,7 +256,6 @@ impl Session {
             })
             .flatten();
         let capped_vbv = planned_cap.map(|(_, _, vbv)| vbv);
-        let reset = !self.dynamic_bitrate;
         let mut cap_result = Ok(());
         let mut applied_cap = capped_vbv.is_some();
         if let Err(error) = self.reconfigure(
@@ -208,20 +265,34 @@ impl Session {
             "change bitrate",
         ) {
             if reset {
-                return Err(error);
+                // Refused outright: keep the old rate (the latch above stops
+                // this exact value being asked for again every frame).
+                tracing::warn!(error = %format!("{error:#}"), bitrate, applied = self.stream.bitrate_kbps, "NVENC refused a bitrate change; continuing at the previous bitrate");
+                return Ok(BitrateOutcome::Refused(error));
             }
             if capped_vbv.is_some_and(|vbv| vbv != scaled_vbv) {
                 if let Err(err) = self.reconfigure(after, scaled_vbv, false, "change bitrate") {
                     tracing::warn!(error = %format!("{err:#}"), bitrate, "NVENC refused a bitrate change in place; resetting the encoder with a keyframe");
-                    self.reconfigure(after, scaled_vbv, true, "change bitrate with a reset")?;
+                    if let Err(error) =
+                        self.reconfigure(after, scaled_vbv, true, "change bitrate with a reset")
+                    {
+                        tracing::warn!(error = %format!("{error:#}"), bitrate, applied = self.stream.bitrate_kbps, "NVENC refused a bitrate change; continuing at the previous bitrate");
+                        return Ok(BitrateOutcome::Refused(error));
+                    }
                 }
                 cap_result = Err(error);
             } else {
                 tracing::warn!(error = %format!("{error:#}"), bitrate, "NVENC refused a bitrate change in place; resetting the encoder with a keyframe");
-                self.reconfigure(after, scaled_vbv, true, "change bitrate with a reset")?;
+                if let Err(error) =
+                    self.reconfigure(after, scaled_vbv, true, "change bitrate with a reset")
+                {
+                    tracing::warn!(error = %format!("{error:#}"), bitrate, applied = self.stream.bitrate_kbps, "NVENC refused a bitrate change; continuing at the previous bitrate");
+                    return Ok(BitrateOutcome::Refused(error));
+                }
                 applied_cap = false;
             }
         }
+        self.bitrate_changed_at = Some(Instant::now());
         self.vbv_ceiling = ceiling;
         if let Some((scaled, eff_scale, _)) = planned_cap {
             self.frame_cap_scaled = Some(scaled);
@@ -235,7 +306,10 @@ impl Session {
         }
         self.cap_refused = cap_result.is_err();
         self.stream.bitrate_kbps = bitrate;
-        Ok(cap_result)
+        Ok(match cap_result {
+            Ok(()) => BitrateOutcome::Applied,
+            Err(error) => BitrateOutcome::CapFailed(error),
+        })
     }
     /// Reconfigure the rate control to `bitrate` bits per second and a VBV of
     /// `vbv` bits. With `reset` the encoder resets and forces a keyframe,

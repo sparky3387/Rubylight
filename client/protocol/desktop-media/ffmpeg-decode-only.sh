@@ -3,9 +3,10 @@
 #
 #   protocol/desktop-media/ffmpeg-decode-only.sh <ffmpeg source dir> <prefix>
 #
-# Windows: run it in an MSYS2 UCRT64 shell (gcc, make, nasm, pkgconf, mingw-w64-ucrt-x86_64-dav1d), or
+# Windows: run it in an MSYS2 UCRT64 shell (gcc, g++, make, nasm, cmake, curl, pkgconf,
+# mingw-w64-ucrt-x86_64-dav1d), or
 # for ARM64 in a CLANGARM64 one (clang, make, pkgconf, mingw-w64-clang-aarch64-dav1d).
-# Linux: gcc, make, nasm, pkg-config, libdav1d-dev, libva-dev, libdrm-dev, libffmpeg-nvenc-dev and
+# Linux: gcc, g++, make, nasm, cmake, curl, pkg-config, libdav1d-dev, libva-dev, libdrm-dev, libffmpeg-nvenc-dev and
 # libvulkan-dev 1.3.277 or newer (Debian and Ubuntu names; nv-codec-headers and vulkan-headers
 # elsewhere). Where dav1d or the NVIDIA or Vulkan headers are older than FFmpeg 9 accepts
 # (Ubuntu 22.04), ffmpeg-deps-linux.sh builds or installs them into a prefix: put its
@@ -133,6 +134,33 @@ Source: https://ffmpeg.org/releases/ffmpeg-$ffmpeg_release.tar.xz
 SHA-256: ${FFMPEG_SHA256:-not recorded}
 Built $built by protocol/desktop-media/ffmpeg-decode-only.sh of the Nightjar repository
 (https://github.com/RamazanKara/nightjar), which has the configure options.
+EOF
+
+# libde265 (LGPLv3+, linked statically): Nightjar's HEVC software floor (media/sw_hevc.rs)
+# links it from this prefix, so the packages carry no libde265 runtime piece. Pinned like the
+# other deps (macos-deps.sh, ios-deps.sh, ffmpeg-deps-linux.sh, build.rs's vendored fallback);
+# its licence and source note go to licenses-libde265/, as FFmpeg's do above.
+de265_version=1.1.3
+de265_sha256=554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905
+curl -sSLf --retry 5 --retry-all-errors -o "$build/libde265-$de265_version.tar.gz" \
+  "https://github.com/strukturag/libde265/releases/download/v$de265_version/libde265-$de265_version.tar.gz"
+printf '%s  %s\n' "$de265_sha256" "$build/libde265-$de265_version.tar.gz" | sha256sum -c -
+tar -xf "$build/libde265-$de265_version.tar.gz" -C "$build"
+cmake -S "$build/libde265-$de265_version" -B "$build/libde265-build" -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_INSTALL_PREFIX="$prefix" -DCMAKE_INSTALL_LIBDIR=lib \
+  -DBUILD_SHARED_LIBS=OFF -DENABLE_SDL=OFF -DENABLE_ENCODER=OFF -DENABLE_SHERLOCK265=OFF
+cmake --build "$build/libde265-build" --parallel "$jobs"
+cmake --install "$build/libde265-build"
+mkdir -p "$prefix/licenses-libde265"
+cp "$build/libde265-$de265_version/COPYING" "$prefix/licenses-libde265/"
+cat >"$prefix/licenses-libde265/SOURCE.txt" <<EOF
+libde265 $de265_version, LGPL v3 or later, linked statically into the Nightjar executable
+(the HEVC software floor, media/sw_hevc.rs).
+Source: https://github.com/strukturag/libde265/releases/download/v$de265_version/libde265-$de265_version.tar.gz
+SHA-256: $de265_sha256
+Built by protocol/desktop-media/ffmpeg-decode-only.sh of the Nightjar repository
+(https://github.com/RamazanKara/nightjar). To relink against a modified libde265, rebuild
+Nightjar with that build in this prefix (or in NIGHTJAR_LIBDE265_DIR).
 EOF
 
 if [[ -n $linux ]]; then

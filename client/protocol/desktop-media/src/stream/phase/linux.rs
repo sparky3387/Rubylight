@@ -53,7 +53,11 @@ const MAX_PERIOD_NS: i64 = 41_700_000;
 /// Age (`now - ust`, in µs) of a `CLOCK_MONOTONIC` UST timestamp returned by EGL or GLX sync
 /// control within `max_past_us` of `now_ns`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(crate) fn monotonic_ust_age_within_us(now_ns: i128, ust: u64, max_past_us: i128) -> Option<i64> {
+pub(crate) fn monotonic_ust_age_within_us(
+    now_ns: i128,
+    ust: u64,
+    max_past_us: i128,
+) -> Option<i64> {
     if ust == 0 {
         return None;
     }
@@ -209,7 +213,9 @@ impl SourceHysteresis {
 /// Exact whitespace-delimited extension token check (matching `dmabuf.rs`).
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(crate) fn has_extension(extensions: &str, name: &str) -> bool {
-    extensions.split_ascii_whitespace().any(|token| token == name)
+    extensions
+        .split_ascii_whitespace()
+        .any(|token| token == name)
 }
 
 /// Phase-lock latch and period from a recent Wayland `wp_presentation` or KMS flip timestamp on the
@@ -252,7 +258,10 @@ pub(crate) struct EglSwapTracker {
 impl EglSwapTracker {
     pub(crate) fn bind(&mut self, surface: usize) {
         if self.surface != surface {
-            *self = Self { surface, ..Default::default() };
+            *self = Self {
+                surface,
+                ..Default::default()
+            };
         }
     }
 
@@ -291,7 +300,10 @@ impl EglSwapTracker {
         if !self.verified {
             self.unverified_presents = self.unverified_presents.saturating_add(1);
         }
-        self.submitted_sbc = self.submitted_sbc.max(completed_sbc_before).saturating_add(1);
+        self.submitted_sbc = self
+            .submitted_sbc
+            .max(completed_sbc_before)
+            .saturating_add(1);
     }
 
     /// Clears the expected-submitted watermark after an external `SDL_RenderPresent` (e.g. a
@@ -308,16 +320,16 @@ impl EglSwapTracker {
 #[cfg(target_os = "linux")]
 mod os {
     use std::cell::RefCell;
-    use std::ffi::{c_char, c_int, c_void, CStr};
+    use std::ffi::{CStr, c_char, c_int, c_void};
     use std::fs::File;
     use std::os::fd::AsRawFd;
 
     use sdl3_sys::everything::*;
 
     use super::{
-        choose_period_ns, drm_period_ns, has_extension, monotonic_ns_age_us, monotonic_ust_age_us,
-        monotonic_ust_age_within_us, rate_period_ns, EglSwapTracker, SourceHysteresis,
-        TimingSource, EGL_STALE_GRACE_US,
+        EGL_STALE_GRACE_US, EglSwapTracker, SourceHysteresis, TimingSource, choose_period_ns,
+        drm_period_ns, has_extension, monotonic_ns_age_us, monotonic_ust_age_us,
+        monotonic_ust_age_within_us, rate_period_ns,
     };
 
     const EGL_EXTENSIONS: c_int = 0x3055;
@@ -325,8 +337,7 @@ mod os {
     type EglQueryString = unsafe extern "C" fn(*mut c_void, c_int) -> *const c_char;
     type EglGetSyncValues =
         unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u64, *mut u64, *mut u64) -> u32;
-    type EglGetMscRate =
-        unsafe extern "C" fn(*mut c_void, *mut c_void, *mut i32, *mut i32) -> u32;
+    type EglGetMscRate = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut i32, *mut i32) -> u32;
     type GlxGetSyncValues =
         unsafe extern "C" fn(*mut c_void, libc::c_ulong, *mut i64, *mut i64, *mut i64) -> i32;
     type GlxGetMscRate =
@@ -398,7 +409,10 @@ mod os {
     }
 
     fn clock_monotonic_ns() -> Option<i128> {
-        let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
         // SAFETY: `now` is a valid out pointer.
         if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
             return None;
@@ -437,14 +451,18 @@ mod os {
                         c"eglGetSyncValuesCHROMIUM".as_ptr(),
                     ))
                     .map(|get_sync_values| {
-                        let get_msc_rate = has_extension(&extensions, "EGL_ANGLE_sync_control_rate")
-                            .then(|| {
-                                fn_ptr::<EglGetMscRate>(SDL_EGL_GetProcAddress(
-                                    c"eglGetMscRateANGLE".as_ptr(),
-                                ))
-                            })
-                            .flatten();
-                        EglProcs { get_sync_values, get_msc_rate }
+                        let get_msc_rate =
+                            has_extension(&extensions, "EGL_ANGLE_sync_control_rate")
+                                .then(|| {
+                                    fn_ptr::<EglGetMscRate>(SDL_EGL_GetProcAddress(
+                                        c"eglGetMscRateANGLE".as_ptr(),
+                                    ))
+                                })
+                                .flatten();
+                        EglProcs {
+                            get_sync_values,
+                            get_msc_rate,
+                        }
                     })
                 }
             };
@@ -486,7 +504,13 @@ mod os {
             });
             let period_ns = choose_period_ns(measured_period, refresh_hz);
             let ust_session_us = nightjar_core::session::now_us() as i64 - age_us;
-            let sample = EglSyncSample { surface: surface as usize, ust_session_us, msc, sbc, period_ns };
+            let sample = EglSyncSample {
+                surface: surface as usize,
+                ust_session_us,
+                msc,
+                sbc,
+                period_ns,
+            };
             FRAME_EGL_SYNC.with(|cached| *cached.borrow_mut() = Some(sample));
             Some(sample)
         }
@@ -527,8 +551,11 @@ mod os {
                 return None;
             }
             let props = SDL_GetWindowProperties(SDL_GetRenderWindow(renderer));
-            let display =
-                SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, std::ptr::null_mut());
+            let display = SDL_GetPointerProperty(
+                props,
+                SDL_PROP_WINDOW_X11_DISPLAY_POINTER,
+                std::ptr::null_mut(),
+            );
             let drawable =
                 SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_WINDOW_NUMBER, 0) as libc::c_ulong;
             if display.is_null() || drawable == 0 {
@@ -571,8 +598,11 @@ mod os {
     }
 
     fn query_crtc_sequence(file: &File, crtc_id: u32) -> std::io::Result<CrtcGetSequence> {
-        let mut req = CrtcGetSequence { crtc_id, ..Default::default() };
-        loop {
+        let mut req = CrtcGetSequence {
+            crtc_id,
+            ..Default::default()
+        };
+        for _ in 0..8 {
             // SAFETY: `CRTC_GET_SEQUENCE` matches `CrtcGetSequence` (24 bytes, `DRM_IOWR(0x3b)`).
             if unsafe { libc::ioctl(file.as_raw_fd(), CRTC_GET_SEQUENCE as _, &mut req) } == 0 {
                 return Ok(req);
@@ -582,6 +612,7 @@ mod os {
                 return Err(err);
             }
         }
+        Err(std::io::Error::last_os_error())
     }
 
     fn drm_timing(renderer: *mut SDL_Renderer, refresh_hz: f32) -> Option<(i64, i64)> {
@@ -603,20 +634,23 @@ mod os {
             let mut cache = cache.borrow_mut();
             if cache.key != Some(key) {
                 cache.key = Some(key);
-                cache.vblank = super::super::super::drm_vrr::outputs().ok().and_then(|outputs| {
-                    let output = super::super::super::drm_vrr::select_for_vblank(
-                        &outputs,
-                        &display,
-                        crate::handheld::gamescope(),
-                    )
-                    .ok()?;
-                    let file = super::super::super::drm_vrr::open_card_non_master(&output.card).ok()?;
-                    Some(DrmVblank {
-                        file,
-                        crtc_id: output.crtc_id,
-                        refresh_hz: output.refresh_hz,
-                    })
-                });
+                cache.vblank = super::super::super::drm_vrr::outputs()
+                    .ok()
+                    .and_then(|outputs| {
+                        let output = super::super::super::drm_vrr::select_for_vblank(
+                            &outputs,
+                            &display,
+                            crate::handheld::gamescope(),
+                        )
+                        .ok()?;
+                        let file = super::super::super::drm_vrr::open_card_non_master(&output.card)
+                            .ok()?;
+                        Some(DrmVblank {
+                            file,
+                            crtc_id: output.crtc_id,
+                            refresh_hz: output.refresh_hz,
+                        })
+                    });
             }
             let vblank = cache.vblank.as_ref()?;
             let seq = match query_crtc_sequence(&vblank.file, vblank.crtc_id) {
@@ -642,7 +676,10 @@ mod os {
         refresh_hz: f32,
     ) -> Option<((i64, i64), TimingSource)> {
         let preferred = egl_sync_sample(renderer, refresh_hz)
-            .and_then(|s| s.period_ns.map(|p| ((s.ust_session_us, p), TimingSource::EglSync)))
+            .and_then(|s| {
+                s.period_ns
+                    .map(|p| ((s.ust_session_us, p), TimingSource::EglSync))
+            })
             .or_else(|| glx_timing(renderer, refresh_hz).map(|t| (t, TimingSource::GlxSync)));
         SOURCE_HYSTERESIS.with(|h| {
             let mut h = h.borrow_mut();

@@ -2,47 +2,52 @@
 
 [Nightjar docs](index.md) › [Get started](index.md#get-started)
 
-This page takes you from installation to a running stream. The defaults are chosen for the device, so no tuning is needed for the first stream.
+Start with both devices on the same local network. Connect the PC by Ethernet if possible. After a successful local stream, follow [Play away from home](remote-setup.md).
 
-You need:
-
-- A PC running a Moonlight-compatible host, such as [Sunshine](https://github.com/LizardByte/Sunshine), [Apollo](https://github.com/ClassicOldSong/Apollo), [Vibepollo](https://github.com/Nonary/Vibepollo) or [Rubylight](https://github.com/RamazanKara/Rubylight).
-- A device for Nightjar: Android 7.1 or newer (phone, tablet, handheld, Android TV or Fire TV), macOS 13 or newer, Windows 10 or 11, x86-64 Linux with glibc 2.35 or newer, or Linux on ARM64 handhelds and boards.
-- A network between them. Start on the same local network, with the PC on Ethernet where possible. To play elsewhere, see [Play away from home](remote-setup.md).
+- **On the PC**, use a Moonlight-compatible host such as [Sunshine](https://github.com/LizardByte/Sunshine), [Apollo](https://github.com/ClassicOldSong/Apollo), [Vibepollo](https://github.com/Nonary/Vibepollo) or [Rubylight](https://github.com/RamazanKara/Rubylight).
+- **On the device you play from**, check [Nightjar's requirements](../README.md#requirements). There are builds for Android, iPhone, iPad, Windows, Linux, macOS and [supported TVs](index.md#get-started).
 
 ## Five steps to your first stream
 
 1. **Prepare the PC.** Start the host, open its web UI and check that the game is in its app list.
-2. **Install Nightjar.** Download it from the [latest release](../README.md#install). On macOS, open `nightjar-desktop-<version>-macos-universal.dmg`, drag `Nightjar.app` to Applications and [allow it to open](../protocol/desktop/README.md#install) the first time. On Android, open the APK and allow installation from the app that opened it. On Windows, run the setup. On Linux, install the `.deb` or `.rpm`, or run the `.AppImage`; on a Steam Deck or another handheld, use the [Flatpak](steam-deck.md).
-3. **Find the PC.** Open Nightjar and select the PC it found. If the PC is not listed, choose **Add PC** and enter its local IP address or host name. Use the PC's own address; `127.0.0.1` refers to this device.
-4. **Pair.** Enter the PIN that Nightjar shows in the host's web UI. On a Rubylight PC you can instead choose **Add PC → Scan QR code** on Android, or **Paste link** on the desktop, with the code on the host's **Devices** page. If the host grants permissions per device, allow this device to list, view and launch apps, and the input types you use. [Pairing and permissions](pairing.md) covers each method.
-5. **Play.** Select a game on Home or in the PC's library. Use a controller, a mouse and keyboard, or on Android turn on **Settings → Controls → Show on-screen controls**.
+2. **Install Nightjar.** Choose the [package for your device](../README.md#install). On macOS, drag Nightjar to Applications and [allow it to open](../protocol/desktop/README.md#install). See the [Steam Deck guide](steam-deck.md) for Game Mode and Flatpak.
+3. **Find the PC.** Select the PC in Nightjar. If it is missing, choose **Add PC** and enter its local IP address or host name. Use the address of the PC running the host. The address `127.0.0.1` always refers to the device you are using.
+4. **Pair.** Enter Nightjar’s PIN in the host’s pairing page on the PC. With Rubylight, you can also use **Add PC → Scan QR code** on Android or **Paste link** on desktop. The code and link are on Rubylight’s **Devices** page. Check [pairing and permissions](pairing.md) for other methods.
+5. **Play.** Select a game on Home or in the PC library. If the host offers **Desktop**, try it first to check the picture, sound and input. For a refused launch, check that the host allows your device to list, view and launch apps and use the controls you need.
 
-A new installation streams at the device's native resolution and highest refresh rate, with a bitrate calculated for both and the codec chosen automatically. The first stream at these values shows what the network and the decoder sustain; the [performance overlay](video-and-latency.md#performance-overlay) shows whether the stream keeps up. Values set for a PC, a game or a profile take precedence over the main settings; see [which value a stream uses](settings.md#which-value-a-stream-uses).
+Start with the recommended settings. If the picture stutters, try 1080p at 60 fps with HDR off and check the [performance overlay](video-and-latency.md#performance-overlay). Raise one setting at a time. If a change seems to have no effect, check [which value the stream uses](settings.md#which-value-a-stream-uses).
 
 The pairing guide shown on first launch can be skipped and reopened from **Pairing help** on the empty PC list. The **?** button opens the built-in help, which works offline.
 
+## Use a lower bitrate on Wi-Fi
+
+Keep the wired bitrate in your main settings or active profile. Under **Settings → Profiles**, create a profile with just a lower **Bitrate**. Turn on **Choose by network** on Android or **Choose automatically** on desktop and assign it to **Other Wi-Fi**. If you have saved home networks, assign it to **Home Wi-Fi** too.
+
+Nightjar picks a profile when you start a stream. Ethernet uses the active profile or main settings. Metered Wi-Fi follows the mobile rule on both clients, as does metered Ethernet on desktop. If the bitrate stays the same, check for a [display, PC or game override](settings.md#which-value-a-stream-uses).
+
 ## Your PC library
 
-Each PC shows a single status line. Selecting it opens the library, starts pairing or wakes the PC, depending on its state. Long-press a PC or game, use its options button, or press **X** or **Y** on a controller for its actions; everything else about a PC is under **PC settings…**. Once a paired PC has sent its games, **Home** gathers them from every PC; see [Home](console.md#home).
+Select a PC to open its library, pair it or wake it. Use the options button or long-press for **PC settings…**. [Home](console.md#home) gathers games from paired PCs. A running game appears first in its PC's library. See [app navigation](controls.md#app-navigation) for shortcuts.
 
-The library shows cover art, lists the running game first and otherwise follows the host's app order. Layouts adapt to tablets, foldables, TVs and desktop windows: wide windows show more columns, short landscape windows use shorter artwork, and content stays clear of hinges, system bars and display cutouts. See [app navigation](controls.md#app-navigation) for keys and shortcuts.
+[Games and Work](console.md#games-and-work) appear together when a Rubylight 8.0+ PC offers Workstation Mode. Nightjar remembers your selection for each PC and waits for you to start a session. On Windows, **Desktop** under **Games** still streams the existing local session.
 
 ## During a stream
 
-Open the Control Center with:
+Open the **Control Center** without leaving your game.
 
-| Client | Touch or keyboard | Controller |
+| Client | Touch, keyboard or remote | Controller |
 | --- | --- | --- |
 | Android | **Back** (or the back gesture), or **Ctrl+Alt+Shift+Tab** | **Start+Back+LB+RB**, or hold **Guide** for a second |
 | Windows and Linux | **Ctrl+Alt+Shift+Tab** | **Start+Back**, or hold **Guide** for a second |
 | macOS | **Control+Option+Shift+Tab** | **Start+Back**, or hold **Guide** for a second |
+| [Apple TV](tvos.md) | Press **Play/Pause** on the remote. | See [Apple TV controls](tvos.md#controls). |
+| [LG webOS](webos.md) | Hold **BACK** on the remote. | **Start+Back** |
 
-It has a rail of modules (Quick, Picture, Audio, Clips, PC, Controller, Guests and Power), each a page of cards: the keyboards, the mouse, the overlay and your shortcuts on Quick, the bitrate and the picture on Picture, the microphone on Audio, and so on. A controller's triggers step through the modules. [The Control Center](controls.md#the-control-center) describes every item. Which modules and cards appear depends on the host and the device's permissions.
+On Android and desktop, **Quick**, **Picture**, **Audio** and **Controls & PC** show the actions available to this device. Choose **Picture** to adjust bitrate where supported. See [the Control Center](controls.md#the-control-center) for every action.
 
-- **Disconnect** ends this device's connection and leaves the game running on the PC. Select the same game to resume.
-- **Reconnect stream** on the Power page (desktop: **Reconnect**) restarts the connection to the running game.
-- **Quit game**, beside Disconnect under every page, asks the host to end the game. It needs the corresponding permission and a confirmation.
+- **Disconnect** ends this connection. The game stays open unless the host is set to close it when the last device leaves. Select the same game to resume.
+- **Reconnect stream** (desktop **Reconnect**) restarts the connection to the running game.
+- **Quit game** asks the host to close the game. Save progress first. The host must allow it and Nightjar asks you to confirm.
 
 Hosts such as Apollo, Vibepollo and Rubylight also accept clipboard text and commands configured on the host, both from the Control Center. A PC whose host supports sharing adds clipboard sync, images, files, shared folders and USB devices; see [sharing](sharing.md).
 

@@ -5,6 +5,10 @@ import android.app.Activity;
 import com.limelight.LimeLog;
 import com.limelight.R;
 
+/**
+ * Factory selecting the best supported {@link InputCaptureProvider} for the current Android
+ * device and OS version.
+ */
 public class InputCaptureManager {
     public static InputCaptureProvider getInputCaptureProvider(Activity activity) {
         if (AndroidNativePointerCaptureProvider.isCaptureProviderSupported()) {

@@ -113,7 +113,7 @@ impl Session {
                 split = budget.split,
                 split_reason,
                 over_at_floor = budget.over_at_floor,
-                "NVENC frame budget guard lowered the preset so encoding keeps up with the frame rate. Turn off nvenc_frame_budget_guard to keep the configured preset"
+                "NVENC frame budget guard lowered the preset so encoding keeps up with the frame rate. Lower the resolution or frame rate to allow a slower preset"
             );
         }
         self.budget = Some(budget);
@@ -161,11 +161,14 @@ impl Session {
         *self.config = preset.presetCfg;
         self.config.version = self.api.config();
         let applied_rc = rate_control::configure_rate_control(self, tuning, budget);
+        // Filler is a CBR option (nvEncodeAPI.h, enableFillerDataInsertion).
+        // Padding VBR would defeat its bandwidth savings on simple frames.
+        let filler = u32::from(tuning.filler && applied_rc.rate_control == RateControl::Cbr);
         let intra_refresh = recovery_tuning::resolve_intra_refresh(self);
         let ten = self.stream.ten_bit();
         let depth = if ten { 10 } else { 8 };
         let chroma = if self.stream.yuv444 { 3 } else { 1 };
-        let metadata = self.stream.hdr && self.api >= ApiVersion(13, 0);
+        let metadata = self.stream.hdr && !self.stream.hlg() && self.api >= ApiVersion(13, 0);
         let cabac = !tuning.cavlc && self.optional_cap(_NV_ENC_CAPS_NV_ENC_CAPS_SUPPORT_CABAC);
         let slice_mode = self.subframe || tuning.slice_mode(self.stream.slices, self.api, split);
         let slices = if self.subframe {
@@ -173,7 +176,7 @@ impl Session {
         } else {
             self.stream.slices.max(1)
         };
-        if self.stream.hdr && !metadata {
+        if self.stream.hdr && !self.stream.hlg() && !metadata {
             tracing::warn!(
                 "NVENC driver API cannot embed HDR mastering metadata; only control-channel metadata is available. Update the NVIDIA driver if HDR tone mapping is wrong"
             );
@@ -202,7 +205,7 @@ impl Session {
                     codec.sliceModeData = slices;
                 }
                 codec.chromaFormatIDC = chroma;
-                codec.set_enableFillerDataInsertion(u32::from(tuning.filler));
+                codec.set_enableFillerDataInsertion(filler);
                 codec.entropyCodingMode = if cabac {
                     _NV_ENC_H264_ENTROPY_CODING_MODE_NV_ENC_H264_ENTROPY_CODING_MODE_CABAC
                 } else {
@@ -235,7 +238,7 @@ impl Session {
                     codec.sliceModeData = slices;
                 }
                 codec.set_chromaFormatIDC(chroma);
-                codec.set_enableFillerDataInsertion(u32::from(tuning.filler));
+                codec.set_enableFillerDataInsertion(filler);
                 codec.maxNumRefFramesInDPB = self.retained;
                 codec.numRefL0 = 1;
                 if self.api.modern_depth() {
@@ -259,7 +262,7 @@ impl Session {
                 codec.set_repeatSeqHdr(1);
                 codec.idrPeriod = u32::MAX;
                 codec.set_chromaFormatIDC(chroma);
-                codec.set_enableBitstreamPadding(u32::from(tuning.filler));
+                codec.set_enableBitstreamPadding(filler);
                 codec.maxNumRefFramesInDPB = self.retained;
                 codec.numFwdRefs = 1;
                 if self.api.modern_depth() {

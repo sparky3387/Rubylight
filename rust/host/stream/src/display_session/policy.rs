@@ -98,6 +98,8 @@ pub(super) struct JoinAsk<'a> {
     /// A press of Continue here is under way: the game's display goes with the
     /// previous owner, and the device that pressed has none yet.
     pub(super) claim_live: bool,
+    /// Whether this stream joined as a guest of the device playing.
+    pub(super) guest: bool,
 }
 
 /// The identity of the display a stream shares because it asked for the running game.
@@ -112,6 +114,7 @@ pub(super) fn joined_display(ask: &JoinAsk<'_>, game: Option<JoinedGame<'_>>) ->
         identity: ask.identity,
         claim_live: ask.claim_live,
         second_screen: is_second_screen(ask.client),
+        guest: ask.guest,
     };
     machine::joined_display(&pure_ask, game)
 }
@@ -170,6 +173,7 @@ pub(super) fn asked_game_display(
         display_mode,
         identity,
         claim_live: h.claim_live(),
+        guest: launch.guest().is_some(),
     };
     joined_display(
         &ask,
@@ -208,8 +212,11 @@ pub(super) fn joining_physical_game(
 
 /// The display a launch resumes, if `serves` says it still does for the stream. A
 /// launch that asked for the running game does not take its own empty display over
-/// the game's, while that is `live`: only a new setup can join it. Handed back as by
-/// [`crate::state::take_retained`], for the caller to drop outside the lock.
+/// the game's, while that is `live`: only a new setup can join it. Likewise, a
+/// non-guest launch expecting its own virtual display does not reuse a retained
+/// lease that points at another device's display (for example after an earlier
+/// guest session). Handed back as by [`crate::state::take_retained`], for the
+/// caller to drop outside the lock.
 pub(crate) fn take_retained_display(
     h: &Shared,
     launch: &Launch,
@@ -218,18 +225,70 @@ pub(crate) fn take_retained_display(
     serves: impl FnOnce(&Ready) -> bool,
     live: impl FnOnce(&str) -> bool,
 ) -> std::result::Result<Arc<Ready>, Option<Arc<Ready>>> {
+    let background = butterpollo_session::background::enabled(config);
+    let joining_physical =
+        launch.is_guest_room() || joining_physical_game(h, launch, app, background);
     let mode = virtual_display_mode(
         config,
         &launch.client,
         app,
         butterpollo_win_display::display::virtual_display_os(),
     );
+    let output_override = super::virtual_dd::display_output_override(launch, app);
+    let virtual_requested = !joining_physical
+        && super::virtual_dd::virtual_display_request(
+            launch,
+            app,
+            config,
+            client_display(launch),
+            background,
+            mode,
+            output_override,
+        )
+        .requested();
+    let held_headless_fallback = !joining_physical
+        && !virtual_requested
+        && h.app_display
+            .lock()
+            .unwrap()
+            .get(&launch.client.uuid)
+            .is_some_and(|(lease, _)| lease.is_headless_fallback());
+    let virtual_target = virtual_requested || held_headless_fallback;
     let identity = virtual_display_identity(config, launch, app);
-    let game = asked_game_display(h, launch, app, true, mode, &identity).filter(|id| live(id));
+    let game = if virtual_target {
+        asked_game_display(h, launch, app, true, mode, &identity).filter(|id| live(id))
+    } else {
+        None
+    };
+    let joining_game = game.is_some();
+    let expected = if !virtual_target {
+        None
+    } else if game.is_some() {
+        game
+    } else if mode == "shared" {
+        h.paired.read().unwrap().document["root"]["shared_virtual_display_guid"]
+            .as_str()
+            .filter(|value| uuid::Uuid::parse_str(value).is_ok())
+            .map(str::to_owned)
+    } else {
+        Some(identity)
+    };
     crate::state::take_retained(
         &mut h.app_display.lock().unwrap(),
         &launch.client.uuid,
-        |lease| serves(lease) && lease.shows(game.as_deref()),
+        |lease| {
+            let wants_virtual =
+                !joining_physical && (virtual_requested || lease.is_headless_fallback());
+            serves(lease)
+                && machine::retained_display_matches(
+                    lease.display_identity(),
+                    lease.is_joined(),
+                    joining_physical,
+                    wants_virtual,
+                    joining_game,
+                    expected.as_deref(),
+                )
+        },
     )
 }
 
@@ -603,19 +662,12 @@ pub(super) fn frame_policy(
         virtual_mode,
         stream.vrr_low_latency || launch.vrr_requested,
     );
-    if let Some(limit) = app
+    if let Some(rate_millihz) = app
         .as_ref()
         .and_then(|a| serde_json::to_value(a).ok())
-        .and_then(|a| {
-            butterpollo_media_policy::lossless::options(
-                &a,
-                config,
-                f64::from(stream.fps_millihz()) / 1000.,
-            )
-        })
-        .and_then(|options| options.frame_limit)
+        .and_then(|a| lossless_rate_millihz(&a, config, stream.fps_millihz(), stream.hdr))
     {
-        framegen.rate = Rate(limit.saturating_mul(1000).min(1_000_000));
+        framegen.rate = Rate(rate_millihz.min(1_000_000));
         framegen.enabled = true;
         framegen.follows_display = false;
     }
@@ -631,6 +683,42 @@ pub(super) fn frame_policy(
         framegen = framegen.for_gpu(streams_on_nvidia(config));
     }
     Ok((framegen, device_mode))
+}
+
+/// Compute the Lossless Scaling frame limiter rate in millihertz. When both
+/// `lossless-scaling-rtss-limit` and `lossless-scaling-target-fps` are omitted
+/// (or invalid/non-finite), halve `fps_millihz` directly in integer millihertz
+/// so fractional NTSC rates like 119.88 Hz become 59.94 Hz instead of rounding
+/// to 60.00 Hz and causing a pacing beat.
+fn lossless_rate_millihz(
+    app: &serde_json::Value,
+    config: &Config,
+    fps_millihz: u32,
+    stream_hdr: bool,
+) -> Option<u32> {
+    let parse_finite_positive = |key: &str| {
+        app.get(key)
+            .and_then(|v| match v {
+                serde_json::Value::Number(n) => n.as_f64(),
+                serde_json::Value::String(s) => s.trim().parse().ok(),
+                _ => None,
+            })
+            .filter(|v| v.is_finite() && *v > 0. && *v <= f64::from(u32::MAX))
+    };
+    let options = butterpollo_media_policy::lossless::options_with_hdr(
+        app,
+        config,
+        f64::from(fps_millihz) / 1000.,
+        stream_hdr,
+    )?;
+    let limit = options.frame_limit?;
+    let has_explicit_rtss = parse_finite_positive("lossless-scaling-rtss-limit").is_some();
+    let has_explicit_target = parse_finite_positive("lossless-scaling-target-fps").is_some();
+    if !has_explicit_rtss && !has_explicit_target {
+        Some((fps_millihz / 2).max(1))
+    } else {
+        Some(limit.saturating_mul(1000))
+    }
 }
 
 /// Whether the GPU this host streams with is NVIDIA's, for RTSS's Reflex mode.

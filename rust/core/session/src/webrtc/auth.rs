@@ -4,8 +4,10 @@
 //! A paired TV or browser holds a 128-bit `clientId` and a 256-bit secret. On
 //! every connection the host sends a single-use 256-bit nonce, and the client
 //! answers with `HMAC-SHA256(secret, "moonlight-webrtc-tv-auth-v1:" + nonce_hex)`.
-//! Auth stops other LAN devices from using the stream; it does not make
-//! anything confidential (the WebSocket is plain `ws://`).
+//! Auth stops other LAN devices from using the stream. The secret itself
+//! crosses a plain `ws://` pairing only inside the sealed reply
+//! (`butterpollo_crypto::pairing_seal`) a client that sent an ephemeral
+//! public key receives; a plain pairing from the network is refused.
 use super::protocol::ErrorCode;
 use rand::RngCore;
 use ring::hmac;
@@ -439,28 +441,3 @@ impl ConnectionTable {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod prune_tests {
-    use super::*;
-    use rand::rngs::OsRng;
-
-    #[test]
-    fn prune_returns_expired_entries() {
-        let mut pins = PendingPins::new();
-        let old = PendingPin::new(&mut OsRng, "1111", "Old TV", Duration::from_secs(0));
-        let old_id = old.request_id().to_owned();
-        let fresh = PendingPin::new(&mut OsRng, "2222", "New TV", Duration::from_secs(200));
-        let fresh_id = fresh.request_id().to_owned();
-        pins.add(old);
-        pins.add(fresh);
-        let pruned = pins.prune(Duration::from_secs(301));
-        assert_eq!(pruned.len(), 1);
-        assert_eq!(pruned[0].request_id(), old_id);
-        let remaining: Vec<_> = pins
-            .waiting(Duration::from_secs(301))
-            .map(PendingPin::request_id)
-            .collect();
-        assert_eq!(remaining, vec![fresh_id.as_str()]);
-    }
-}

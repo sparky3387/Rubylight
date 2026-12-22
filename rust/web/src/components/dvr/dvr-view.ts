@@ -5,6 +5,7 @@
  */
 import type { Status } from '../StatusPill.svelte';
 import { ApiError, type ClipSummary, type ConsoleDvrStatus, type DvrReason, type DvrStatus } from '../../lib/api';
+import { errorMessage } from '../../lib/errors';
 
 /** Where the Instant replay setting lives: the Settings page opens it and scrolls to the row. */
 export const DVR_SETTING_HREF = '/settings/picture?setting=dvr_enabled';
@@ -38,7 +39,7 @@ export function refusalText(failure: unknown): string {
   if (failure instanceof ApiError && failure.reason && failure.reason !== 'none' && failure.reason in REASONS) {
     return reasonText(failure.reason);
   }
-  return failure instanceof Error ? failure.message : String(failure);
+  return errorMessage(failure);
 }
 
 /** The live panel's status pill: a word, never colour alone. */

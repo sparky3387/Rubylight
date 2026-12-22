@@ -6,7 +6,7 @@
   import LoadState from '../LoadState.svelte';
   import Toggle from '../Toggle.svelte';
   import { api, type CrashStatus } from '../../lib/api';
-  import { failed, notify } from '../../lib/feedback.svelte';
+  import { failed } from '../../lib/feedback.svelte';
   import { bytes, duration } from '../../lib/format';
   import { localTime, reason } from './util';
 
@@ -34,7 +34,6 @@
     busy = true;
     try {
       await api.health.dismissCrash(crash.filename, crash.captured_at);
-      notify('Crash report dismissed.', 'ok');
       await load();
     } catch (error) {
       failed('Dismissing the crash report failed', error);

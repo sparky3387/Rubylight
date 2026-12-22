@@ -11,7 +11,7 @@ import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarJni;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 import com.limelight.utils.LaunchSource;
-import com.limelight.ui.NavigationDialogBuilder;
+import com.limelight.ui.ConnectingScreen;
 import android.content.ComponentName;
 import android.content.Intent;
 import android.os.SystemClock;
@@ -176,7 +176,8 @@ final class GameRecovery {
     }
 
     private void reconnectFromPrompt() {
-        if (reconnectResumesOnly) {
+        // A retry must not turn a join or a resume into permission to launch or replace a game.
+        if (reconnectResumesOnly || isResumeOnlyStream() || joinedRunning) {
             reconnectStream(com.limelight.pin.PinGate.needsPinForStream(game, game.getIntent().getStringExtra(Game.EXTRA_PC_UUID)), true);
         } else {
             reconnectStream();
@@ -201,6 +202,8 @@ final class GameRecovery {
             game.finish();
             return;
         }
+        // A pause during teardown replaces this hand-off with a manual prompt.
+        reconnectResumesOnly = resumeOnly;
         game.displayedFailureDialog = true;
         game.touchInput.setInputGrabState(false);
         game.streamConnection.stopConnection();
@@ -229,7 +232,7 @@ final class GameRecovery {
                         // Never overlap the native global connection with a previous stop.
                         LimeLog.warning("The previous connection did not end within " + stopWait + " ms; not starting over it");
                         if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
-                        showReconnectDialog(R.string.conn_error_title, game.getString(R.string.stream_stop_timeout));
+                        showFailure(R.string.conn_error_title, game.getString(R.string.stream_stop_timeout), Actions.RETRY);
                         return;
                     }
                     handOff(behindPin ? com.limelight.pin.PinLockActivity.forResume(game, retry, game.pcName) : retry);
@@ -280,6 +283,12 @@ final class GameRecovery {
     boolean isRecoveryAttempt() {
         return NightjarPolicyJni.recoveryIsAttempt(
                 game.getIntent().getIntExtra(EXTRA_RECOVERY_ATTEMPTS, 0), isTripResume());
+    }
+
+    String attemptText(boolean tripResume) {
+        return tripResume ? game.getString(R.string.stream_reconnecting) :
+                game.getString(R.string.stream_recovery_attempt, game.recoveryAttempts,
+                        NightjarPolicyJni.RECOVERY_MAX_ATTEMPTS);
     }
 
     boolean isResumeOnlyStream() {
@@ -429,7 +438,8 @@ final class GameRecovery {
         if (PackedFallback.onFailure(unpacked, canReconnect) != PackedFallback.Action.RECONNECT_WITHOUT_PACKED) return false;
         LimeLog.warning(logLine);
         if (!tryAutomaticRecovery(true)) return false;
-        Toast.makeText(game.getApplicationContext(), toast, Toast.LENGTH_LONG).show();
+        if (game.prefConfig != null && game.prefConfig.disableWarnings) game.messages.note(toast);
+        else game.messages.alert(toast, Toast.LENGTH_LONG);
         return true;
     }
 
@@ -453,7 +463,8 @@ final class GameRecovery {
         // Read and cleared when this start was configured; the same press still stands.
         if (joinedRunning) again.putExtra(EXTRA_JOIN_RUNNING, true);
         startReconnect(false, again, false, game.getString(R.string.conn_establishing_msg));
-        Toast.makeText(game.getApplicationContext(), toast, Toast.LENGTH_LONG).show();
+        if (game.prefConfig != null && game.prefConfig.disableWarnings) game.messages.note(toast);
+        else game.messages.alert(toast, Toast.LENGTH_LONG);
         return true;
     }
 
@@ -662,14 +673,17 @@ final class GameRecovery {
         final long windowMs = NightjarPolicyJni.RECOVERY_WINDOW_MS;
         final String routeHost = game.getIntent().getStringExtra(Game.EXTRA_HOST);
         final int routePort = game.getIntent().getIntExtra(Game.EXTRA_PORT, NvHTTP.DEFAULT_HTTP_PORT);
+        // A restart for a media error, full chroma or a trip away says nothing about reachability.
+        boolean dropped = game.connected && !tripResume && !ignoreAutoReconnectSetting
+                && !retry.getBooleanExtra(Game.EXTRA_RECOVERY_MEDIA_FAILURE, false);
 
+        // Even the first queued recovery is a resume, before the next activity has its attempt extras.
+        reconnectResumesOnly = true;
         game.displayedFailureDialog = true;
         game.touchInput.setInputGrabState(false);
         game.streamConnection.stopConnection();
-        if (game.spinner != null) game.spinner.dismiss();
-        game.spinner = game.streamConnection.showConnecting(tripResume ?
-                game.getString(R.string.stream_reconnecting) :
-                game.getString(R.string.stream_recovery_attempt, game.recoveryAttempts, NightjarPolicyJni.RECOVERY_MAX_ATTEMPTS));
+        game.spinner = game.streamConnection.showConnecting(
+                game.getString(dropped ? R.string.lost_connection : R.string.conn_stage_finding), attemptText(tripResume));
         retry.putExtra(Game.EXTRA_MICROPHONE_MUTED, game.getIntent().getBooleanExtra(Game.EXTRA_MICROPHONE_MUTED, false));
         pendingRecoveryIntent = retry;
         final int generation = game.foregroundGeneration;
@@ -692,12 +706,16 @@ final class GameRecovery {
                 }
                 game.runOnUiThread(() -> {
                     if (!game.foreground || generation != game.foregroundGeneration || recovery != recoveryGeneration || game.isFinishing() || game.isDestroyed()) return;
-                    if ((stopping != null && stopping.isAlive()) ||
-                            SystemClock.elapsedRealtime() - deadlineFrom >= windowMs) {
+                    boolean stopTimedOut = stopping != null && stopping.isAlive();
+                    if (stopTimedOut || SystemClock.elapsedRealtime() - deadlineFrom >= windowMs) {
                         game.recoveryHandoffInProgress = false;
                         if (game.spinner != null) { game.spinner.dismiss(); game.spinner = null; }
-                        showReconnectDialog(R.string.conn_terminated_title,
-                                gaveUpText(game.getString(R.string.stream_recovery_unreachable)));
+                        if (stopTimedOut) {
+                            showFailure(R.string.conn_terminated_title, game.getString(R.string.stream_stop_timeout), Actions.RETRY);
+                        } else {
+                            showReconnectDialog(R.string.conn_terminated_title,
+                                    gaveUpText(game.getString(R.string.stream_recovery_unreachable)));
+                        }
                         return;
                     }
                     game.recoveryHandoffInProgress = false;
@@ -717,8 +735,20 @@ final class GameRecovery {
         if (host == null) return;
         NightjarJni.ensureLibraryLoaded();
         NightjarJni.routeWait(host, port, deadline, new NightjarJni.RouteWaitCallback() {
+            private boolean waiting;
             @Override public long nowMs() { return SystemClock.elapsedRealtime(); }
-            @Override public String probe(String h, int p) { return routeProbe.problem(h, p); }
+            @Override public String probe(String h, int p) {
+                String problem = routeProbe.problem(h, p);
+                if (!waiting && problem != null) {
+                    waiting = true;
+                    game.runOnUiThread(() -> {
+                        if (!isCancelled() && game.recoveryHandoffInProgress && game.spinner != null) {
+                            game.spinner.setWord(game.getString(R.string.open_play_waiting_network));
+                        }
+                    });
+                }
+                return problem;
+            }
             @Override public boolean isCancelled() {
                 return recovery != recoveryGeneration || game.isFinishing() || game.isDestroyed();
             }
@@ -754,27 +784,60 @@ final class GameRecovery {
         return NightjarPolicyJni.recoveryGaveUpText(cause, stopped);
     }
 
+    private enum Actions { BACK, SETTINGS, RETRY, ALL }
+
+    /** A changed session needs a fresh choice in the library. Repeating the old launch can target a different game. */
+    private static Actions startupActions(int reason, boolean decoderFailed) {
+        if (reason == R.string.startup_not_paired || reason == R.string.startup_app_missing
+                || reason == R.string.startup_resume_missing || reason == R.string.stream_recovery_session_changed
+                || reason == R.string.startup_confirmation_rejected || reason == R.string.startup_confirmation_timed_out
+                || reason == R.string.startup_launch_cancelled || reason == R.string.input_only_other_game) return Actions.BACK;
+        if (decoderFailed || reason == R.string.startup_host_resolution_unsupported
+                || reason == R.string.startup_device_resolution_unsupported) return Actions.SETTINGS;
+        if (reason == R.string.startup_invalid_host || reason == R.string.startup_permission_denied
+                || reason == R.string.continue_here_browser_stream || reason == R.string.stream_stop_timeout
+                || reason == R.string.startup_resume_failed || reason == R.string.startup_launch_failed
+                || reason == R.string.startup_session_owner || reason == R.string.startup_app_minimized
+                || reason == R.string.startup_quit_failed) return Actions.RETRY;
+        return Actions.ALL;
+    }
+
+    void showUnavailableStart(int reason) {
+        showFailure(R.string.conn_error_title, game.getString(reason), Actions.BACK);
+    }
+
+    void showStartupFailure(String message, boolean decoderFailed, boolean exhausted) {
+        int reason = game.conn == null ? 0 : game.conn.getStartupFailureMessage();
+        showFailure(exhausted ? R.string.conn_terminated_title : R.string.conn_error_title,
+                message, startupActions(reason, decoderFailed));
+    }
+
     void showReconnectDialog(int title, String message) {
-        if (title != R.string.conn_error_title) {
-            // A stream that was running and ended: its message speaks of Reconnect, and this is no failed start.
-            game.menuActions.showTerminalDialog(new NavigationDialogBuilder(game).setTitle(title).setMessage(message)
-                    .setCancelable(false)
-                    .setNegativeButton(R.string.stream_disconnect, (dialog, which) -> game.finish())
-                    .setPositiveButton(R.string.stream_reconnect, (dialog, which) -> reconnectFromPrompt()).create());
-            return;
-        }
-        android.content.Intent intent = game.getIntent();
-        com.limelight.ui.ConnectingScreen screen = com.limelight.ui.ConnectingScreen.failure(game, intent.getStringExtra(Game.EXTRA_APP_NAME),
+        showFailure(title, message, Actions.ALL);
+    }
+
+    private void showFailure(int title, String message, Actions actions) {
+        Intent intent = game.getIntent();
+        ConnectingScreen screen = ConnectingScreen.failure(game, intent.getStringExtra(Game.EXTRA_APP_NAME),
                 intent.getStringExtra(Game.EXTRA_PC_NAME), game.streamConnection.connectingCover(), game.getString(title), message,
-                new com.limelight.ui.ConnectingScreen.Failure() {
+                new ConnectingScreen.Failure() {
+                    @Override public int retryLabel() {
+                        if (actions != Actions.ALL && actions != Actions.RETRY) return 0;
+                        return title == R.string.conn_terminated_title ? R.string.stream_reconnect : R.string.pair_try_again;
+                    }
+
                     @Override public void onTryAgain() {
                         reconnectFromPrompt();
                     }
 
+                    @Override public boolean offerNetworkTest() {
+                        return actions == Actions.ALL;
+                    }
+
                     @Override public CharSequence testNetwork() {
-                        int result = com.limelight.nvstream.jni.MoonBridge.testClientConnectivity(com.limelight.utils.ServerHelper.CONNECTION_TEST_SERVER, 443,
-                                com.limelight.nvstream.jni.MoonBridge.ML_PORT_FLAG_ALL);
-                        return game.getString(result == com.limelight.nvstream.jni.MoonBridge.ML_TEST_RESULT_INCONCLUSIVE ? R.string.nettest_text_unknown
+                        int result = MoonBridge.testClientConnectivity(com.limelight.utils.ServerHelper.CONNECTION_TEST_SERVER,
+                                443, MoonBridge.ML_PORT_FLAG_ALL);
+                        return game.getString(result == MoonBridge.ML_TEST_RESULT_INCONCLUSIVE ? R.string.nettest_text_unknown
                                 : result == 0 ? R.string.nettest_text_clear : R.string.nettest_text_blocked);
                     }
 
@@ -783,7 +846,8 @@ final class GameRecovery {
                     }
 
                     @Override public CharSequence streamSettings() {
-                        return com.limelight.ui.ConnectingScreen.settingsLine(game, game.prefConfig.width, game.prefConfig.height,
+                        if ((actions != Actions.ALL && actions != Actions.SETTINGS) || game.prefConfig == null) return null;
+                        return ConnectingScreen.settingsLine(game, game.prefConfig.width, game.prefConfig.height,
                                 game.prefConfig.fps, game.prefConfig.bitrate);
                     }
 
@@ -794,6 +858,7 @@ final class GameRecovery {
                         game.finish();
                     }
                 });
+        if (screen == null) return;
         // After the stream ran only the menu's small copy is held: the panel reads the cover at its own size again.
         game.streamConnection.readCoverInto(screen);
         game.menuActions.showTerminalDialog(screen.dialog());

@@ -33,6 +33,30 @@ public class UnusedSettingTagsTest {
         return SettingRules.unusedReason(RuntimeEnvironment.getApplication(), key, prefs);
     }
 
+    @Test @Config(sdk = 30)
+    public void frontBufferNamesTheSettingThatPreventsDirectDrawing() {
+        com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = true;
+        try {
+            String key = PreferenceConfiguration.VULKAN_FRONT_BUFFER_PREF_STRING;
+            assertEquals("Not used without Render through Vulkan", reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, true).commit();
+            assertNull(reason(key));
+            prefs.edit().putString("frame_pacing", "balanced").commit();
+            assertEquals("Not used without Lowest latency", reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
+            assertEquals("Not used with Variable refresh rate", reason(key));
+            prefs.edit().putString("video_format", "forcepyrowave")
+                    .putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false).commit();
+            assertEquals("Not used with Variable refresh rate", reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, false).commit();
+            assertEquals("Not used without Lowest latency", reason(key));
+            prefs.edit().remove("frame_pacing").commit();
+            assertNull(reason(key));
+        } finally {
+            com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = null;
+        }
+    }
+
     @Test
     public void thermalProtectionNamesTheTwoItActsThrough() {
         assertEquals("Not used without Adaptive bitrate or Adaptive quality",
@@ -170,6 +194,32 @@ public class UnusedSettingTagsTest {
 
     @Test
     @Config(sdk = 29)
+    public void phaseLockSaysWhyWhereUnusedAndDisablingItMarksFractionalVsync() {
+        String key = SettingRules.PHASE_LOCK;
+        screenAt(120f);
+        assertNull(reason(key));
+        prefs.edit().putString("upscaling_mode", "fsr1").commit();
+        assertTrue(reason(key).startsWith("Not used with "));
+        prefs.edit().putString("upscaling_mode", "off")
+                .putString("video_format", "forcepyrowave").commit();
+        assertEquals("Not used with PyroWave", reason(key));
+        prefs.edit().putString("video_format", "auto")
+                .putBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, true).commit();
+        assertEquals("Not used with Frame Warp", reason(key));
+        prefs.edit().putBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, false)
+                .putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, true).commit();
+        assertTrue(reason(key).startsWith("Not used with "));
+        prefs.edit().putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false)
+                .putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
+        if (SettingRules.vrrOn(RuntimeEnvironment.getApplication(), prefs)) {
+            assertEquals("Not used with Variable refresh rate", reason(key));
+        }
+        prefs.edit().clear().putBoolean(SettingRules.PHASE_LOCK, false).commit();
+        assertEquals("Not used without Display phase lock", reason(SettingRules.FRACTIONAL_VSYNC));
+    }
+
+    @Test
+    @Config(sdk = 29)
     public void upscalingIsUnusedWithFrameWarpAsWellAsVulkan() {
         assertTrue(SettingRules.upscalingApplies(prefs));
         prefs.edit().putBoolean(PreferenceConfiguration.FRAME_WARP_PREF_STRING, true).commit();
@@ -196,5 +246,111 @@ public class UnusedSettingTagsTest {
             Preference row = SettingsStructureTest.open(screen, "video").findPreference("adaptive_quality_mode");
             assertTrue(String.valueOf(row.getSummary()), String.valueOf(row.getSummary()).endsWith("Not used with PyroWave"));
         }
+    }
+
+    @Test
+    @Config(sdk = 29)
+    public void lowLatencyReleaseModeReportsEligibilityAndUpdatesFractionalVsyncAndPhaseLock() {
+        com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = true;
+        try {
+            String key = SettingRules.LOW_LATENCY_RELEASE_MODE;
+            screenAt(120f);
+            prefs.edit().putString(PreferenceConfiguration.FPS_PREF_STRING, "60").commit();
+
+            // Standard is always valid.
+            assertNull(reason(key));
+
+            // Follow PC frame timing is active on Lowest latency direct output, supersedes
+            // Fractional V-Sync, and keeps Display phase lock active.
+            prefs.edit().putString(key, "host_timing").commit();
+            assertNull(reason(key));
+            assertEquals("Not used with Follow PC frame timing", reason(SettingRules.FRACTIONAL_VSYNC));
+            assertNull("Follow PC frame timing keeps Display phase lock active", reason(SettingRules.PHASE_LOCK));
+
+            // Fast V-Sync needs matching stream & display rate (60 vs 120 Hz -> mismatch), so it
+            // reports its reason inline and does not mark Fractional V-Sync / Phase Lock unused.
+            prefs.edit().putString(key, "fast_vsync").commit();
+            assertEquals("Needs matching stream and display rate", reason(key));
+            assertNull(reason(SettingRules.FRACTIONAL_VSYNC));
+            assertNull(reason(SettingRules.PHASE_LOCK));
+
+            // At 1:1 (60 fps on 60 Hz), Fast V-Sync is active and disables Phase Lock.
+            screenAt(60f);
+            assertNull(reason(key));
+            assertEquals("Not used with Fast V-Sync", reason(SettingRules.PHASE_LOCK));
+
+            // Immediate is active on direct Lowest latency and disables Phase Lock + Fractional V-Sync.
+            screenAt(120f);
+            prefs.edit().putString(key, "immediate").commit();
+            assertNull(reason(key));
+            assertEquals("Not used with Immediate", reason(SettingRules.FRACTIONAL_VSYNC));
+            assertEquals("Not used with Immediate", reason(SettingRules.PHASE_LOCK));
+
+            // Unlocked FPS above reported display refresh forces HostFrameClock, bypassing Immediate/Fast V-Sync.
+            screenAt(60f);
+            prefs.edit()
+                    .putBoolean(PreferenceConfiguration.UNLOCK_FPS_STRING, true)
+                    .putString(PreferenceConfiguration.FPS_PREF_STRING, "120")
+                    .commit();
+            assertEquals("Not used with Show all frame rates", reason(key));
+            prefs.edit().putString(key, "fast_vsync").commit();
+            assertEquals("Not used with Show all frame rates", reason(key));
+            prefs.edit().putString(key, "host_timing").commit();
+            assertNull("Follow PC frame timing stays active with unlocked FPS", reason(key));
+            prefs.edit()
+                    .putBoolean(PreferenceConfiguration.UNLOCK_FPS_STRING, false)
+                    .putString(PreferenceConfiguration.FPS_PREF_STRING, "60")
+                    .putString(key, "immediate")
+                    .commit();
+            screenAt(120f);
+
+            // Ineligible modes report the exact blocking setting while keeping the saved selection.
+            prefs.edit().putString("frame_pacing", "balanced").commit();
+            assertEquals("Not used without Lowest latency", reason(key));
+            prefs.edit().putString("frame_pacing", "latency")
+                    .putString("upscaling_mode", "fsr1").commit();
+            assertTrue(reason(key).startsWith("Not used with "));
+            prefs.edit().putString("upscaling_mode", "off")
+                    .putString("video_format", "forcepyrowave").commit();
+            assertEquals("Not used with PyroWave", reason(key));
+            prefs.edit().putString("video_format", "auto")
+                    .putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, true).commit();
+            assertEquals("Not used with Render through Vulkan", reason(key));
+            prefs.edit().putBoolean(PreferenceConfiguration.VULKAN_RENDER_PREF_STRING, false)
+                    .putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
+            assertEquals("Not used with Variable refresh rate", reason(key));
+        } finally {
+            com.limelight.binding.video.DisplayFrameRatePolicy.vrrOfferedOverride = null;
+        }
+    }
+
+    @Test
+    public void legacyImmediateAndFastVsyncBooleansMigrateIntoReleaseModeEnum() {
+        // Both enabled -> Immediate wins (preserving prior precedence), legacy keys retired.
+        prefs.edit()
+                .putBoolean("checkbox_immediate_release", true)
+                .putBoolean("checkbox_fast_vsync", true)
+                .commit();
+        PreferenceConfiguration both = PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication());
+        assertEquals(PreferenceConfiguration.LOW_LATENCY_RELEASE_IMMEDIATE, both.lowLatencyReleaseMode);
+        assertEquals("immediate", prefs.getString(SettingRules.LOW_LATENCY_RELEASE_MODE, null));
+        assertFalse(prefs.contains("checkbox_immediate_release"));
+        assertFalse(prefs.contains("checkbox_fast_vsync"));
+
+        // Only Fast V-Sync enabled -> fast_vsync.
+        prefs.edit().clear().putBoolean("checkbox_fast_vsync", true).commit();
+        PreferenceConfiguration fast = PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication());
+        assertEquals(PreferenceConfiguration.LOW_LATENCY_RELEASE_FAST_VSYNC, fast.lowLatencyReleaseMode);
+        assertEquals("fast_vsync", prefs.getString(SettingRules.LOW_LATENCY_RELEASE_MODE, null));
+        assertFalse(prefs.contains("checkbox_fast_vsync"));
+
+        // Explicit new enum value is never overwritten by a leftover legacy boolean.
+        prefs.edit().clear()
+                .putString(SettingRules.LOW_LATENCY_RELEASE_MODE, "host_timing")
+                .putBoolean("checkbox_immediate_release", true)
+                .commit();
+        PreferenceConfiguration explicit = PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication());
+        assertEquals(PreferenceConfiguration.LOW_LATENCY_RELEASE_HOST_TIMING, explicit.lowLatencyReleaseMode);
+        assertFalse(prefs.contains("checkbox_immediate_release"));
     }
 }

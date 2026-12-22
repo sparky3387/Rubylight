@@ -19,7 +19,7 @@ import java.util.function.Function;
  * the player how it went. One PC at a time (tapping another moves the wait to it); the wait ends when the screen is
  * left, since the feed stops polling then. While it lasts a dialog says which PC is waited for, with Cancel.
  */
-final class HomeWake {
+public final class HomeWake {
     private final Activity activity;
     private final Function<String, ComputerDetails> hosts;
     private final Runnable onWoke;
@@ -30,7 +30,7 @@ final class HomeWake {
     /** The wait on screen, null when none shows. */
     private AlertDialog progress;
 
-    HomeWake(Activity activity, Handler handler, Function<String, ComputerDetails> hosts, HostWaker.Sender sender,
+    public HomeWake(Activity activity, Handler handler, Function<String, ComputerDetails> hosts, HostWaker.Sender sender,
              Runnable onWoke) {
         this(activity, handler, hosts, sender, onWoke, null);
     }
@@ -81,7 +81,7 @@ final class HomeWake {
      * @return false when this PC cannot be woken from here (unknown, online, or no MAC address); the caller then
      *         falls back to the list of PCs, which explains how to set Wake-on-LAN up
      */
-    boolean wake(String hostUuid) {
+    public boolean wake(String hostUuid) {
         ComputerDetails host = hosts.apply(hostUuid);
         if (!HostWaker.canWake(activity, host)) {
             return false;
@@ -107,7 +107,7 @@ final class HomeWake {
         return waker.isWaiting();
     }
 
-    void cancel() {
+    public void cancel() {
         boolean wasWaiting = waker.isWaiting();
         waker.cancel();
         hideProgress();

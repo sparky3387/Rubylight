@@ -25,7 +25,7 @@ bool Renderer::enableFrameWarp(const FrameWarpApi *api) {
 }
 
 bool Renderer::warpRedraws() const {
-    return displayTimingSupported || presentMode.load(std::memory_order_relaxed) == VK_PRESENT_MODE_MAILBOX_KHR;
+    return pyroCanRedraw(displayTimingSupported, presentMode.load(std::memory_order_relaxed));
 }
 
 // Frame Warp, present thread: whether to wake at the next vsync for a redraw rather than sleep
@@ -89,8 +89,8 @@ void Renderer::warpShown(int index, const float *out, int32_t code, uint32_t seq
 // now when it moved by kFrameWarpRedrawPx or more since it was drawn. Nothing is drawn when a
 // present was queued since this vsync, before the vsync a paced present asked for, while the
 // slot's last draw is still on the GPU, or with no swapchain image free now; the next vsync
-// tries again. Stamped with the time it is presented, so a new picture due at the same vsync
-// replaces it. It is no new frame: no release event, statistics or pacing feedback. Each costs
+// tries again. A new picture can replace a timed or mailbox redraw or overwrite a shared
+// image in place. A redraw has no release event, statistics or pacing feedback. Each costs
 // one draw, only while the view turns. Present thread; false when the renderer failed.
 bool Renderer::redrawSlot(int index, int64_t vsyncNs) {
     const FrameWarpApi *warp = warpApi.load(std::memory_order_acquire);
@@ -112,17 +112,20 @@ bool Renderer::redrawSlot(int index, int64_t vsyncNs) {
     if (!frameWarpMoved(warpDrawn.px[0], warpDrawn.px[1], warpDrawn.cross[0], warpDrawn.cross[1],
                         active ? peeked[2] : 0.0f, active ? peeked[3] : 0.0f,
                         active ? peeked[10] : 0.0f, active ? peeked[11] : 0.0f)) {
+        if (!active && warpDrawn.px[0] == 0.0f && warpDrawn.px[1] == 0.0f &&
+            warpDrawn.cross[0] == 0.0f && warpDrawn.cross[1] == 0.0f) {
+            warpDrawn.active = false;
+        }
         return true;
     }
     if (!applyPendingHdr()) return false;
+    applyPendingLut();
     if (surfaceEmpty) {
         if (surfaceSizeChanged(nowUs()) && !recreateSwapchain()) return false;
         if (surfaceEmpty) return true;
     }
     uint32_t imageIndex = 0;
-    const PyroAcquire acquired = imageHold.take(&imageIndex,
-            [this](uint32_t *image) { return acquireImage(image, 0); },
-            [this] { return settleAcquireFence(); });
+    const PyroAcquire acquired = takeDrawImage(&imageIndex, 0);
     if (acquired == PyroAcquire::OUT_OF_DATE) return recreateSwapchain();
     if (acquired == PyroAcquire::NOT_READY) return true;
     if (acquired != PyroAcquire::READY) return false;
@@ -134,50 +137,12 @@ bool Renderer::redrawSlot(int index, int64_t vsyncNs) {
     uint32_t warpSeq = 0;
     const int32_t warpCode = setWarpShift(index, warp, warpMask, warpOut, &warpSeq);
 
-    VkCommandBuffer cmd = slot.drawCommandBuffer;
-    // As presentSlot(): the decode it waits for is long done
-    VkTimelineSemaphoreSubmitInfo timelineInfo = {VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
-    timelineInfo.waitSemaphoreValueCount = 1;
-    timelineInfo.pWaitSemaphoreValues = &slot.decodeValue;
-    const uint64_t binarySignalValue = 0;
-    timelineInfo.signalSemaphoreValueCount = 1;
-    timelineInfo.pSignalSemaphoreValues = &binarySignalValue;
-    const VkPipelineStageFlags waitStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    VkSubmitInfo submitInfo = {VK_STRUCTURE_TYPE_SUBMIT_INFO};
-    if (!legacySync) {
-        submitInfo.pNext = &timelineInfo;
-        submitInfo.waitSemaphoreCount = 1;
-        submitInfo.pWaitSemaphores = &decodeTimeline;
-        submitInfo.pWaitDstStageMask = &waitStage;
-    }
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &cmd;
-    submitInfo.signalSemaphoreCount = 1;
-    submitInfo.pSignalSemaphores = &renderDone[imageIndex];
-    if (!check(vk.ResetFences(device, 1, &slot.drawFence), "reset draw fence")) return false;
-    VkPresentInfoKHR presentInfo = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    presentInfo.waitSemaphoreCount = 1;
-    presentInfo.pWaitSemaphores = &renderDone[imageIndex];
-    presentInfo.swapchainCount = 1;
-    presentInfo.pSwapchains = &swapchain;
-    presentInfo.pImageIndices = &imageIndex;
     VkPresentTimeGOOGLE presentTime = {0, 0};
-    VkPresentTimesInfoGOOGLE presentTimes = {VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE};
-    if (displayTimingSupported) {
-        if (++nextPresentId == 0) ++nextPresentId;
-        presentTime.presentID = nextPresentId;
-        // A mailbox replaces it anyway
-        presentTime.desiredPresentTime = presentMode.load(std::memory_order_relaxed) == VK_PRESENT_MODE_MAILBOX_KHR ? 0 : uint64_t(nowNs());
-        presentTimes.swapchainCount = 1;
-        presentTimes.pTimes = &presentTime;
-        presentInfo.pNext = &presentTimes;
+    if (displayTimingSupported && presentMode.load(std::memory_order_relaxed) != VK_PRESENT_MODE_MAILBOX_KHR) {
+        presentTime.desiredPresentTime = uint64_t(nowNs());
     }
-    VkResult presented = VK_SUCCESS;
-    {
-        std::lock_guard<std::mutex> lock(queueCount == 2 ? renderQueueMutex : decodeQueueMutex);
-        if (!check(vk.QueueSubmit(queue, 1, &submitInfo, slot.drawFence), "vkQueueSubmit(Frame Warp)")) return false;
-        presented = vk.QueuePresentKHR(queue, &presentInfo);
-    }
+    VkResult presented;
+    if (!submitDraw(slot, imageIndex, presentTime, presented)) return false;
     warpSlots[index].generation = warpSlots[index].writing;
     const bool shown = presented == VK_SUCCESS || presented == VK_SUBOPTIMAL_KHR;
     if (shown) warpShown(index, warpOut, warpCode, warpSeq, 0, false);

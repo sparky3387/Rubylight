@@ -3,9 +3,9 @@
 //! nightjar-policy, the same code desktop Nightjar draws its stream menu from. One call takes a
 //! JSON request and answers JSON (`nightjar_policy::stream_menu::json`).
 
+use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
-use jni::JNIEnv;
 
 use crate::native_api;
 
@@ -55,7 +55,8 @@ mod tests {
     /// file, so a change on either side of the JNI call fails one of the two.
     #[test]
     fn answers_each_request_of_the_shared_contract_exactly() {
-        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("stream_menu_contract.json")).unwrap();
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_str(include_str!("stream_menu_contract.json")).unwrap();
         assert!(cases.len() >= 12);
         for case in cases {
             let request = case["request"].to_string();

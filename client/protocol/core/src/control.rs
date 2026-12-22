@@ -185,8 +185,9 @@ impl DisplayCaps {
         let plausible = (!known(caps.max_centinits)
             || (100..=1_000_000).contains(&caps.max_centinits))
             && (!known(caps.max_average_centinits)
-                || !known(caps.max_centinits)
-                || caps.max_average_centinits <= caps.max_centinits)
+                || ((100..=1_000_000).contains(&caps.max_average_centinits)
+                    && (!known(caps.max_centinits)
+                        || caps.max_average_centinits <= caps.max_centinits)))
             && caps.min_decimillinits < 10_000;
         plausible.then_some(caps)
     }

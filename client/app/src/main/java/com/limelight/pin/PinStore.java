@@ -18,6 +18,7 @@ import java.io.Closeable;
 import java.io.File;
 import java.util.HashSet;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class PinStore implements Closeable {
     public static final String FILE = "pin_lock";
@@ -115,6 +116,8 @@ public final class PinStore implements Closeable {
     private static volatile boolean legacyMigrationDone;
 
     private final long handle;
+    private final HandleReaper.Token reaper;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Clock clock;
     private final Verifier verifier;
 
@@ -134,7 +137,7 @@ public final class PinStore implements Closeable {
         this.clock = clock;
         this.verifier = verifier;
         this.handle = NightjarPinJni.storeOpen(dir.getAbsolutePath(), cached);
-        HandleReaper.register(this, handle, NightjarPinJni::storeDestroy);
+        this.reaper = HandleReaper.register(this, handle, NightjarPinJni::storeDestroy);
     }
 
     private static Context resolveApp(Context context) {
@@ -362,7 +365,9 @@ public final class PinStore implements Closeable {
     }
 
     @Override public void close() {
-        NightjarPinJni.storeFlush(handle);
-        NightjarPinJni.storeDestroy(handle);
+        if (closed.compareAndSet(false, true)) {
+            NightjarPinJni.storeFlush(handle);
+            reaper.close();
+        }
     }
 }

@@ -1,6 +1,9 @@
 //! Automatic bitrate: nightjar-policy's controllers, Android's, picked by the stream's codec.
 
-use nightjar_core::sdp::{VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H264, VIDEO_FORMAT_MASK_H265, VIDEO_FORMAT_MASK_PYROWAVE};
+use nightjar_core::sdp::{
+    VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H264, VIDEO_FORMAT_MASK_H265,
+    VIDEO_FORMAT_MASK_PYROWAVE,
+};
 use nightjar_policy::bitrate::{AdaptiveBitrateController, Codec};
 use nightjar_policy::pyrowave::BitrateController;
 use nightjar_policy::stats::Stats;
@@ -25,11 +28,26 @@ fn codec(format: u32) -> Option<Codec> {
 
 impl Bitrate {
     /// Time is session-relative milliseconds, as in every [`Stats`] tick.
-    pub fn new(format: u32, ceiling: u32, current: u32, fps: u32, (width, height): (u32, u32), now_ms: u64) -> Self {
+    pub fn new(
+        format: u32,
+        ceiling: u32,
+        current: u32,
+        fps: u32,
+        (width, height): (u32, u32),
+        now_ms: u64,
+    ) -> Self {
         if format & VIDEO_FORMAT_MASK_PYROWAVE != 0 {
             Self::PyroWave(BitrateController::new(ceiling, current, fps, now_ms))
         } else {
-            Self::Codec(AdaptiveBitrateController::with_stream(ceiling, current, fps, now_ms, width, height, codec(format)))
+            Self::Codec(AdaptiveBitrateController::with_stream(
+                ceiling,
+                current,
+                fps,
+                now_ms,
+                width,
+                height,
+                codec(format),
+            ))
         }
     }
 
@@ -100,16 +118,32 @@ mod tests {
         rate.applied(16_000, 15_000, 3000);
         assert!(rate.has_room());
         rate.suspend();
-        assert_eq!(rate.sample(&Stats { now_ms: 4000, ..Default::default() }), None);
+        assert_eq!(
+            rate.sample(&Stats {
+                now_ms: 4000,
+                ..Default::default()
+            }),
+            None
+        );
         // The host capped the rate at 15 Mbps: recovery never asks above it.
         for now in 5..60 {
-            assert!(rate.sample(&tick(now * 1000, 0.0, 2.0, 1.0)).is_none_or(|kbps| kbps <= 15_000));
+            assert!(
+                rate.sample(&tick(now * 1000, 0.0, 2.0, 1.0))
+                    .is_none_or(|kbps| kbps <= 15_000)
+            );
         }
     }
 
     #[test]
     fn pyrowave_reacts_to_rising_loss_and_leaves_room_to_the_ladder() {
-        let mut rate = Bitrate::new(VIDEO_FORMAT_MASK_PYROWAVE, 40_000, 40_000, 60, (1920, 1080), 0);
+        let mut rate = Bitrate::new(
+            VIDEO_FORMAT_MASK_PYROWAVE,
+            40_000,
+            40_000,
+            60,
+            (1920, 1080),
+            0,
+        );
         assert!(matches!(rate, Bitrate::PyroWave(_)));
         assert!(!rate.has_room());
         assert_eq!(rate.sample(&tick(1000, 0.0, 2.0, 1.0)), None);

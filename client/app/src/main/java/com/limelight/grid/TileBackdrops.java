@@ -14,19 +14,21 @@ import com.limelight.R;
 import com.limelight.grid.assets.DiskAssetLoader;
 import com.limelight.grid.assets.PlaceholderArt;
 import com.limelight.nvstream.http.NvApp;
+import com.limelight.ui.PcScreen;
 
 import java.io.File;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Executor;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 
 /**
- * The running game's cover on a PC: cropped once on a worker to the monitor's face (or whole, for a phone's running row), and
- * shown when it arrives. A PC with nothing to show, or one whose cover is not on disk yet, shows what lies under the view: its
- * own gradient and disc. A refresh of the grid costs a cache lookup.
+ * The running game's cover, decoded on a worker. A handheld crops to the monitor face.
+ * TV and phone use the whole image. A refresh of the grid costs a cache lookup.
  */
 final class TileBackdrops {
     /** What the cover is cut to. */
@@ -54,10 +56,19 @@ final class TileBackdrops {
     static final long RETRY_MS = 5000;
     private static Executor executor = WORKER;
 
+    private static final class Miss {
+        final long at;
+        Miss(long at) {
+            this.at = at;
+        }
+    }
+
     private final Context context;
     private final Handler main = new Handler(Looper.getMainLooper());
-    /** Covers that were not on disk, and when: per grid, so a new PCs screen always looks again. */
-    private final Map<String, Long> missing = new HashMap<>();
+    /** Covers that were not on disk yet, and when: eligible for one delayed retry after {@link #RETRY_MS}. */
+    private final Map<String, Miss> missing = new HashMap<>();
+    /** Keys whose cover is definitively absent or a host placeholder, cleared only when artKey/game changes. */
+    private final Set<String> settledNoArt = new HashSet<>();
 
     TileBackdrops(Context context) {
         this.context = context.getApplicationContext();
@@ -81,49 +92,73 @@ final class TileBackdrops {
         String key = state == PcGridAdapter.RowState.RUNNING ? key(hostUuid, running, cut) : null;
         Object shown = view.getTag(R.id.grid_backdrop);
         if (key == null) {
-            view.setTag(R.id.grid_backdrop, null);
-            view.setImageDrawable(null);
+            cover(view, null, null);
             return;
         }
         Bitmap cached = CACHE.get(key);
         if (cached != null) {
+            missing.remove(key);
+            settledNoArt.remove(key);
             cover(view, key, cached);
             return;
         }
-        Long missedAt = missing.get(key);
-        boolean retry = missedAt != null && SystemClock.uptimeMillis() - missedAt >= RETRY_MS;
-        if (!retry && (key.equals(shown) || missedAt != null)) {
-            // Already on its way to this view, or not on disk a moment ago.
-            if (!key.equals(shown)) view.setImageDrawable(null);
-            view.setTag(R.id.grid_backdrop, key);
+        if (settledNoArt.contains(key)) {
+            cover(view, key, null);
             return;
         }
+        Miss missedEntry = missing.get(key);
+        boolean retry = missedEntry != null && SystemClock.uptimeMillis() - missedEntry.at >= RETRY_MS;
+        if (!retry && (key.equals(shown) || missedEntry != null)) {
+            // Already on its way to this view, or not on disk a moment ago.
+            if (!key.equals(shown)) cover(view, key, null);
+            return;
+        }
+        final boolean wasRetry = retry;
         missing.remove(key);
-        view.setTag(R.id.grid_backdrop, key);
-        view.setImageDrawable(null);
+        cover(view, key, null);
         File file = new DiskAssetLoader(context).getFile(hostUuid, running.getAssetCacheKey());
         executor.execute(() -> {
-            Bitmap tile = decode(file, cut);
+            boolean isPlaceholder = file.isFile() && PlaceholderArt.matches(file);
+            Bitmap tile = isPlaceholder ? null : decode(file, cut);
             main.post(() -> {
                 if (tile == null) {
-                    missing.put(key, SystemClock.uptimeMillis());
+                    if (isPlaceholder || wasRetry) {
+                        missing.remove(key);
+                        settledNoArt.add(key);
+                    } else {
+                        missing.put(key, new Miss(SystemClock.uptimeMillis()));
+                    }
                     return;
                 }
+                missing.remove(key);
+                settledNoArt.remove(key);
                 CACHE.put(key, tile);
                 if (key.equals(view.getTag(R.id.grid_backdrop))) cover(view, key, tile);
             });
         });
     }
 
-    /** The running game's cover was not on disk when a row last looked; a later bind looks again. */
+    /** True when a running game's missing cover is due for its delayed disk check. */
     boolean missed(String hostUuid, NvApp running) {
-        return missing.containsKey(key(hostUuid, running, Cut.SCREEN))
-                || missing.containsKey(key(hostUuid, running, Cut.COVER));
+        long now = SystemClock.uptimeMillis();
+        return retryDue(key(hostUuid, running, Cut.SCREEN), now)
+                || retryDue(key(hostUuid, running, Cut.COVER), now);
+    }
+
+    private boolean retryDue(String key, long now) {
+        Miss m = missing.get(key);
+        return m != null && now - m.at >= RETRY_MS;
     }
 
     private static void cover(ImageView view, String key, Bitmap tile) {
         view.setTag(R.id.grid_backdrop, key);
-        view.setImageBitmap(tile);
+        boolean hadArt = view.getDrawable() != null;
+        if (tile == null) view.setImageDrawable(null);
+        else view.setImageBitmap(tile);
+        // The TV's monitor is drawn by the parent. Its hardware display list must change with the image.
+        if (hadArt != (tile != null) && view.getParent() instanceof PcScreen) {
+            ((PcScreen) view.getParent()).invalidate();
+        }
     }
 
     private static Bitmap decode(File file, Cut cut) {

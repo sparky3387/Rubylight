@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">영역 불투명도에 맞춤</string>
     <string name="pad_zone_indicator_match_value">동일 (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">스틱 불투명도</string>
+    <string name="pad_preset_overwrite">덮어쓰기</string>
+    <string name="pad_preset_overwrite_title">프리셋 덮어쓰기</string>
+    <string name="pad_preset_overwrite_confirm">\"%1$s\"을(를) 현재 레이아웃으로 바꿀까요? 이전 버전은 기록에 남습니다.</string>
+    <string name="pad_preset_overwrite_exists">\"%1$s\" 프리셋이 이미 있습니다. 현재 레이아웃으로 바꿀까요? 이전 버전은 기록에 남습니다.</string>
+    <string name="pad_preset_save_as_new">새로 저장</string>
+    <string name="pad_preset_history">기록 (%1$d)</string>
+    <string name="pad_preset_history_title">이전 버전 복원</string>
+    <string name="pad_preset_history_item">버전 %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">가로</string>
+    <string name="pad_preset_history_portrait">세로</string>
+    <string name="pad_preset_undo_delete">\"%1$s\" 삭제 실행 취소</string>
 </resources>

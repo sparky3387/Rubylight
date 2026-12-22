@@ -1,3 +1,5 @@
+//! GameStream/Moonlight HTTP and HTTPS API routing, pairing, serverinfo, and app launch handlers.
+
 use crate::{
     state::{AppStop, Launch, PendingPin, Session, Sessions, Shared},
     tls::Connection,
@@ -451,7 +453,10 @@ async fn applist(
     h.request_codec_probe();
     h.wait_for_startup_codecs(STARTUP_CODEC_WAIT).await;
     // ApolloSync or MoonDeckBuddy may have changed apps.json since the last list.
-    h.reload_apps();
+    let reloading = h.clone();
+    if let Err(error) = tokio::task::spawn_blocking(move || reloading.reload_apps()).await {
+        tracing::warn!(%error, "reloading the app library failed");
+    }
     let apps = h.apps.read().unwrap().clone();
     let config = h.config.read().unwrap().clone();
     // The co-op entries follow the user's apps; reading Nucleus Co-op's
@@ -544,7 +549,7 @@ async fn appasset(
             .find(|a| a.id() == id || a.aliases.contains(&id))
             .cloned()
     });
-    let assets = h.assets.parent().unwrap_or(&h.assets);
+    let assets = h.assets.parent().unwrap_or(&h.assets).to_path_buf();
     let control_art = requested_id
         .and_then(|id| butterpollo_session::remote::identify(id, ""))
         .and_then(|control| match control {
@@ -560,63 +565,75 @@ async fn appasset(
             butterpollo_session::remote::Control::Input => Some("remote-input.png"),
             _ => None,
         });
-    let app = match app {
-        Some(app) => Some(app),
-        None if control_art.is_none() => match requested_id {
-            Some(id) => {
-                let h = h.clone();
-                tokio::task::spawn_blocking(move || {
-                    let apps = h.apps.read().unwrap().clone();
-                    let configured = crate::nucleus::configured(&h.config.read().unwrap());
-                    h.nucleus
-                        .resolve(&apps, &configured, id)
-                        .map(|coop| coop.app)
-                })
-                .await
-                .ok()
-                .flatten()
-            }
-            None => None,
-        },
-        None => None,
-    };
     let asset_type = args
         .get("AssetType")
         .and_then(|v| v.parse::<u32>().ok())
         .unwrap_or(2);
-    let path = if matches!(asset_type, 1 | 3) {
-        let Some(hero) = app
-            .as_ref()
-            .and_then(|a| butterpollo_session::catalog::hero_artwork(a, assets))
-        else {
-            return StatusCode::NOT_FOUND.into_response();
-        };
-        hero
-    } else {
-        control_art
-            .map(|name| assets.join("remote-session").join(name))
-            .or_else(|| app.map(|a| butterpollo_session::catalog::artwork(&a, assets)))
-            .unwrap_or_else(|| assets.join("box.png"))
-    };
-    if !tokio::fs::metadata(&path)
+    // Resolve co-op entries and inspect artwork headers off the async runtime.
+    let path = {
+        let h = h.clone();
+        match tokio::task::spawn_blocking(move || {
+            let app = match app {
+                Some(app) => Some(app),
+                None if control_art.is_none() => match requested_id {
+                    Some(id) => {
+                        let apps = h.apps.read().unwrap().clone();
+                        let configured = crate::nucleus::configured(&h.config.read().unwrap());
+                        h.nucleus
+                            .resolve(&apps, &configured, id)
+                            .map(|coop| coop.app)
+                    }
+                    None => None,
+                },
+                None => None,
+            };
+            if matches!(asset_type, 1 | 3) {
+                app.as_ref()
+                    .and_then(|a| butterpollo_session::catalog::hero_artwork(a, &assets))
+            } else {
+                Some(
+                    control_art
+                        .map(|name| assets.join("remote-session").join(name))
+                        .or_else(|| app.map(|a| butterpollo_session::catalog::artwork(&a, &assets)))
+                        .unwrap_or_else(|| assets.join("box.png")),
+                )
+            }
+        })
         .await
-        .is_ok_and(|m| m.len() <= 16 * 1024 * 1024)
+        {
+            Ok(Some(path)) => path,
+            _ => return StatusCode::NOT_FOUND.into_response(),
+        }
+    };
+    const MAX_APPASSET_BYTES: u64 = 16 * 1024 * 1024;
+    use tokio::io::AsyncReadExt;
+    let Ok(file) = tokio::fs::File::open(&path).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(meta) = file.metadata().await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !meta.is_file() || meta.len() > MAX_APPASSET_BYTES {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(1024 * 1024));
+    if file
+        .take(MAX_APPASSET_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .is_err()
+        || bytes.len() as u64 > MAX_APPASSET_BYTES
     {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match tokio::fs::read(&path).await {
-        Ok(bytes) if bytes.len() <= 16 * 1024 * 1024 => {
-            let mime = if bytes.starts_with(b"\x89PNG") {
-                "image/png"
-            } else if bytes.starts_with(b"\xff\xd8") {
-                "image/jpeg"
-            } else {
-                return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
-            };
-            ([(header::CONTENT_TYPE, mime)], bytes).into_response()
-        }
-        _ => StatusCode::NOT_FOUND.into_response(),
-    }
+    let mime = if bytes.starts_with(b"\x89PNG") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8") {
+        "image/jpeg"
+    } else {
+        return StatusCode::UNSUPPORTED_MEDIA_TYPE.into_response();
+    };
+    ([(header::CONTENT_TYPE, mime)], bytes).into_response()
 }
 async fn bitrate(
     State(h): State<Shared>,
@@ -637,21 +654,33 @@ async fn bitrate(
     else {
         return failed(400, "Missing or invalid bitrate parameter");
     };
-    let cfg = h.config.read().unwrap().clone();
-    let sessions = h.sessions.lock().unwrap();
+    let matching: Vec<std::sync::Arc<Session>> = {
+        let sessions = h.sessions.lock().unwrap();
+        sessions
+            .active
+            .values()
+            .filter(|s| {
+                !s.stopping()
+                    && s.launch.role != Role::InputOnly
+                    && s.launch.client.uuid == client.uuid
+            })
+            .cloned()
+            .collect()
+    };
+    let fallback_cfg = h.config.read().unwrap().clone();
     let mut count = 0;
     let mut applied = 0;
-    for s in sessions.active.values() {
-        if s.launch.client.uuid == client.uuid {
-            let session_applied = butterpollo_media_policy::stream_policy::runtime_bitrate_kbps_for(
-                &cfg,
-                s.config.codec,
-                requested,
-            );
-            set_client_bitrate(s, requested, session_applied);
-            applied = session_applied;
-            count += 1;
-        }
+    for s in &matching {
+        let cfg =
+            crate::stream::effective_config(&h, &s.launch).unwrap_or_else(|_| fallback_cfg.clone());
+        let session_applied = butterpollo_media_policy::stream_policy::runtime_bitrate_kbps_for(
+            &cfg,
+            s.config.codec,
+            requested,
+        );
+        set_client_bitrate(s, requested, session_applied);
+        applied = session_applied;
+        count += 1;
     }
     if count == 0 {
         return failed(404, "No active session for this client");
@@ -718,16 +747,3 @@ async fn abr(State(h): State<Shared>, Extension(c): Extension<Connection>) -> Re
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod xml_escape_tests {
-    use super::*;
-
-    #[test]
-    fn escape_strips_xml10_illegal_control_chars_and_keeps_valid_whitespace() {
-        assert_eq!(
-            escape("A\x00B\x07C\x08D\tE\nF\rG\x0BH\x0CI\x1FJ\u{FFFE}K<&>\"'"),
-            "ABCD\tE\nF\rGHIJK&lt;&amp;&gt;&quot;&apos;"
-        );
-    }
-}

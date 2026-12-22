@@ -415,7 +415,7 @@ fn above(folder: &Path, checks: &Checks) -> Result<()> {
         }
         if let Some(other) = movers
             .iter()
-            .find(|sid| grants_alone(sid) && !checks.trusts(path, sid))
+            .find(|sid| butterpollo_session::acl::grants_alone(sid) && !checks.trusts(path, sid))
         {
             return Err(refused(format!(
                 "{} can be moved or renamed by {other}",
@@ -561,11 +561,7 @@ fn walk(folder: &Path, checks: &Checks) -> Result<()> {
 
 /// SYSTEM's, the Administrators group's and TrustedInstaller's (what Program
 /// Files holds).
-pub(super) const TRUSTED: [&str; 3] = [
-    "S-1-5-18",
-    "S-1-5-32-544",
-    "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
-];
+pub(super) const TRUSTED: [&str; 3] = butterpollo_session::acl::ADMINISTRATORS;
 
 /// Whether those `trusts` trusts own the file or folder at `path` (`owner`)
 /// and alone may change it (`others`).
@@ -581,19 +577,13 @@ fn verdict(
             path.display()
         );
     }
-    if let Some(other) = others.iter().find(|sid| grants_alone(sid) && !trusts(sid)) {
+    if let Some(other) = others
+        .iter()
+        .find(|sid| butterpollo_session::acl::grants_alone(sid) && !trusts(sid))
+    {
         bail!("{} can be changed by {other}", path.display());
     }
     Ok(())
-}
-
-/// Whether an entry for `sid` lets anyone do what it allows. One for an app
-/// package or a capability (`S-1-15-2-…`, `S-1-15-3-…`) never does by
-/// itself: Windows grants a process in an app container only what its
-/// user's own SIDs are allowed too, and a process outside one holds no such
-/// SID. Windows 11 puts a capability's entry on `C:\`.
-fn grants_alone(sid: &str) -> bool {
-    !(sid.starts_with("S-1-15-2-") || sid.starts_with("S-1-15-3-"))
 }
 
 #[cfg(test)]

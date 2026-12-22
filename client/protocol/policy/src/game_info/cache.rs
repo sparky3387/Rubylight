@@ -77,7 +77,10 @@ impl Facts {
             && self.rating.is_none()
             && self.aggregated_rating.is_none()
             && self.release_year.is_none()
-            && self.publisher.as_deref().is_none_or(|s| s.trim().is_empty())
+            && self
+                .publisher
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
             && self.hastily.is_none()
             && self.normally.is_none()
             && self.completely.is_none()
@@ -146,25 +149,45 @@ impl Record {
     /// lookup passes `art: false`, so a record without art holds for it.
     pub fn fresh(&self, now: u64, available: Available) -> bool {
         let age = |at: Option<u64>| now.saturating_sub(at.unwrap_or(self.fetched_at));
-        [(self.art, available.art, age(self.art_at)), (self.info, available.info, age(self.info_at))]
-            .into_iter()
-            .all(|(outcome, available, age)| holds_for(outcome, available).is_some_and(|limit| age < limit))
+        [
+            (self.art, available.art, age(self.art_at)),
+            (self.info, available.info, age(self.info_at)),
+        ]
+        .into_iter()
+        .all(|(outcome, available, age)| {
+            holds_for(outcome, available).is_some_and(|limit| age < limit)
+        })
     }
 
     /// [`Self::fresh`] for a lookup with `keys`: besides, a part wanted that failed with other keys
     /// than these is asked again now (a key corrected after a refusal).
     pub fn fresh_with(&self, now: u64, available: Available, keys: &super::job::Keys) -> bool {
-        let failed_elsewhere = |outcome: Outcome, available: bool, asked_with: Option<u64>, now_with: u64| available && outcome == Outcome::Failed && asked_with != Some(now_with);
+        let failed_elsewhere =
+            |outcome: Outcome, available: bool, asked_with: Option<u64>, now_with: u64| {
+                available && outcome == Outcome::Failed && asked_with != Some(now_with)
+            };
         self.fresh(now, available)
-            && !failed_elsewhere(self.art, available.art, self.art_keys, keys.art_fingerprint())
-            && !failed_elsewhere(self.info, available.info, self.info_keys, keys.info_fingerprint())
+            && !failed_elsewhere(
+                self.art,
+                available.art,
+                self.art_keys,
+                keys.art_fingerprint(),
+            )
+            && !failed_elsewhere(
+                self.info,
+                available.info,
+                self.info_keys,
+                keys.info_fingerprint(),
+            )
     }
 
     /// `self`, a new lookup's record, with the parts it did not ask ([`Outcome::Skipped`]) taken
     /// from `older`, the record kept before, with their own times. A facts-only lookup so keeps
     /// the art found before, and the reverse.
     pub fn merged(mut self, older: Option<&Record>) -> Record {
-        let Some(older) = older.filter(|o| o.key == self.key) else { return self };
+        let Some(older) = older.filter(|o| o.key == self.key) else {
+            return self;
+        };
         if self.art == Outcome::Skipped && older.art != Outcome::Skipped {
             self.art = older.art;
             self.art_at = Some(older.art_at.unwrap_or(older.fetched_at));
@@ -183,7 +206,11 @@ impl Record {
         if self.info == Outcome::Failed && self.facts.is_none() {
             self.facts = older.facts.clone();
         }
-        if self.art == Outcome::Failed && self.cover.is_none() && self.hero.is_none() && self.logo.is_none() {
+        if self.art == Outcome::Failed
+            && self.cover.is_none()
+            && self.hero.is_none()
+            && self.logo.is_none()
+        {
             self.cover = older.cover.clone();
             self.hero = older.hero.clone();
             self.logo = older.logo.clone();
@@ -210,7 +237,11 @@ pub fn image_file(url: &str) -> String {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    let extension = url.rsplit('.').next().map(str::to_ascii_lowercase).filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg"));
+    let extension = url
+        .rsplit('.')
+        .next()
+        .map(str::to_ascii_lowercase)
+        .filter(|e| matches!(e.as_str(), "png" | "jpg" | "jpeg"));
     match extension {
         Some(extension) => format!("{hash:016x}.{extension}"),
         None => format!("{hash:016x}.img"),

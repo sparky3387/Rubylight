@@ -5,18 +5,11 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-import android.app.Application;
-
 import com.limelight.nvstream.jni.Json;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 /** What GET /session says about Continue here, and which hosts offer it. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NativeStreamMoveTest {
     private static String capabilities(String features, boolean view, boolean launch) {
         return "{\"api_version\":1,\"features\":[" + features + "],\"permissions\":{\"view\":" + view

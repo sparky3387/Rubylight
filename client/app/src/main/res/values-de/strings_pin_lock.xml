@@ -21,13 +21,14 @@
     <string name="pin_pcs_empty">Es wurden noch keine PCs hinzugefügt.</string>
     <string name="pin_grace_title">Erneut fragen nach</string>
     <string name="pin_grace_always">Bei jedem Verlassen von Nightjar</string>
-    <string name="pin_grace_minutes">%d Minuten</string>
+    <plurals name="pin_grace_minutes">
+        <item quantity="one">%d Minute</item>
+        <item quantity="other">%d Minuten</item>
+    </plurals>
     <string name="pin_grace_hour">1 Stunde</string>
     <string name="pin_remove_title">PIN entfernen?</string>
     <string name="pin_remove_message">Nightjar fragt dann nicht mehr nach einer PIN.</string>
     <string name="pin_footer">Wenn du die PIN vergisst, kannst du sie nur zurücksetzen, indem du die App-Daten von Nightjar in den Android-Einstellungen löschst. Dadurch werden auch deine gekoppelten PCs entfernt und du musst sie erneut koppeln.</string>
-    <string name="pin_saved">PIN gespeichert</string>
-    <string name="pin_removed">PIN entfernt</string>
     <string name="pin_title_app">Nightjar ist gesperrt</string>
     <string name="pin_title_enter">PIN eingeben</string>
     <string name="pin_title_choose">PIN wählen</string>
@@ -51,4 +52,9 @@
     <string name="pin_dots_description">%1$d von %2$d Ziffern eingegeben</string>
     <string name="pin_pcs_none_off">Keine PCs ausgewählt; Sperre ausgeschaltet.</string>
     <string name="pin_save_failed">Die PIN konnte nicht gespeichert werden. Versuche es erneut.</string>
+    <string name="pin_hint">Hoch und Runter wählen eine Reihe. Links, OK und Rechts drücken deren Tasten.</string>
+    <string name="pin_row_1">Reihe 1: 1, 2, 3</string>
+    <string name="pin_row_2">Reihe 2: 4, 5, 6</string>
+    <string name="pin_row_3">Reihe 3: 7, 8, 9</string>
+    <string name="pin_row_4">Reihe 4: Löschen, 0, Bestätigen</string>
 </resources>

@@ -130,8 +130,9 @@ public final class ActionSheet extends BottomSheetDialog {
         context = getContext();
         television = (context.getResources().getConfiguration().uiMode &
                 android.content.res.Configuration.UI_MODE_TYPE_MASK) == android.content.res.Configuration.UI_MODE_TYPE_TELEVISION;
-        // The sheet's slide from the bottom edge does not fit a panel docked at the side: it fades in as on a TV.
-        if ((television || panel) && !Motion.reduced(context)) getWindow().setWindowAnimations(R.style.TvSheetAnimation);
+        if (!Motion.canAnimate(context)) getWindow().setWindowAnimations(0);
+        else if (!StreamGlass.overStream(context)) getWindow().setWindowAnimations(R.style.TvSheetAnimation);
+        else if (television || panel) getWindow().setWindowAnimations(R.style.NightjarStreamSheetAnimation);
         spacing = Math.round(8 * context.getResources().getDisplayMetrics().density);
         // A panel lines its title, tiles and footer up on one edge, as desktop Nightjar's menu does.
         edge = panel ? context.getResources().getDimensionPixelSize(R.dimen.stream_menu_edge) : spacing * 3;
@@ -257,11 +258,15 @@ public final class ActionSheet extends BottomSheetDialog {
         // A panel over a page samples nothing live: its surface stays the near-opaque one, over the page's dim.
         if (panel && anchor == null && blur == null && !isShowing() && owner != null) {
             int radius = GlassSpec.menuWindowBlurPx(getContext());
-            blur = MenuBlurWindow.openIfAllowed(owner, radius, on -> menuGlass.setOverBlur(on));
+            blur = MenuBlurWindow.openIfAllowed(owner, radius, on -> {
+                if (menuGlass != null) menuGlass.setOverBlur(on);
+                if (!on) closeBlur();
+            });
             menuGlass.setOverBlur(blur != null);
             if (blur != null) {
                 body.removeOnLayoutChangeListener(blurLayoutListener);
                 body.addOnLayoutChangeListener(blurLayoutListener);
+                attachBlurPreDraw();
             }
         }
         try {
@@ -329,13 +334,7 @@ public final class ActionSheet extends BottomSheetDialog {
         if (footer != null) footer.removeAllViews();
         firstAction = null;
         scroll.scrollTo(0, 0);
-        if (television && isShowing()) {
-            content.animate().cancel();
-            content.setAlpha(0);
-            content.setTranslationY(spacing);
-            content.animate().alpha(1).translationY(0).setDuration(180)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
-        }
+        if (isShowing() && (television || !StreamGlass.overStream(getContext()))) Motion.arrive(content);
     }
 
     /**
@@ -472,6 +471,68 @@ public final class ActionSheet extends BottomSheetDialog {
     /** An action that opens another page of this sheet, marked with a chevron at its end. */
     public MaterialButton addPageAction(int icon, CharSequence label) {
         return ActionSheetRows.wrapPageAction(content, getContext(), addAction(icon, label), spacing, television);
+    }
+
+    /** Give a page of full-width actions and its header 1.5 times the touch target on a TV. */
+    public void sizeActionsForTelevision() {
+        if (!television) return;
+        int target = getContext().getResources().getDimensionPixelSize(R.dimen.nj_size_touch_min) * 3 / 2;
+        for (int id : new int[]{R.id.action_sheet_back, R.id.action_sheet_close}) {
+            android.view.View button = body.findViewById(id);
+            button.getLayoutParams().width = target;
+            button.getLayoutParams().height = target;
+            int inset = (target - spacing * 4) / 2;
+            button.setPadding(inset, inset, inset, inset);
+        }
+        sizeActionRows(content, target);
+    }
+
+    private static void sizeActionRows(android.view.ViewGroup group, int target) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            android.view.View row = group.getChildAt(i);
+            if (row instanceof MaterialButton) {
+                MaterialButton action = (MaterialButton) row;
+                action.setMinHeight(Math.max(target, action.getMinHeight()));
+            } else if (row instanceof android.view.ViewGroup) {
+                // Includes the chevron wrapper of a page action.
+                sizeActionRows((android.view.ViewGroup) row, target);
+            }
+        }
+    }
+
+    /**
+     * Opens a page of actions in place. Keep the parent title for context and put the original rows back
+     * on Back, including their listeners, scroll position and the keyboard or controller's place.
+     */
+    public void showActionPage(android.view.View opener, CharSequence title, Runnable fill) {
+        if (!isShowing() || !opener.isShown()) return;
+        CharSequence parentTitle = heading.getText();
+        CharSequence parentSubtitle = subtitle.getText();
+        Runnable parentBack = backHandler;
+        android.view.View parentFirst = firstAction;
+        int position = scroll.getScrollY();
+        android.view.View[] rows = new android.view.View[content.getChildCount()];
+        for (int i = 0; i < rows.length; i++) rows[i] = content.getChildAt(i);
+        content.removeAllViews();
+        setFirstAction(null);
+        scroll.scrollTo(0, 0);
+        setHeading(title);
+        setSubtitle(parentTitle);
+        setBackHandler(() -> {
+            content.removeAllViews();
+            setBackHandler(parentBack);
+            setHeading(parentTitle);
+            setSubtitle(parentSubtitle);
+            for (android.view.View row : rows) content.addView(row);
+            setFirstAction(parentFirst);
+            if (!content.isInTouchMode()) opener.requestFocus();
+            // Until the restored rows are measured, the shorter page would clamp the old position.
+            androidx.core.view.OneShotPreDrawListener.add(content, () -> {
+                if (opener.isAttachedToWindow() && isShowing()) scroll.scrollTo(0, position);
+            });
+        });
+        fill.run();
+        focusFirstAction();
     }
 
     private void claimFirstAction(MaterialButton button) {
@@ -687,13 +748,38 @@ public final class ActionSheet extends BottomSheetDialog {
         this.onClosed = onClosed;
     }
 
+    private boolean trackingBlurPreDraw;
+    private final android.view.ViewTreeObserver.OnPreDrawListener blurPreDrawListener = () -> {
+        placeBlur();
+        return true;
+    };
+
+    private void attachBlurPreDraw() {
+        if (trackingBlurPreDraw) return;
+        android.view.ViewTreeObserver vto = body.getViewTreeObserver();
+        if (vto.isAlive()) {
+            vto.addOnPreDrawListener(blurPreDrawListener);
+            trackingBlurPreDraw = true;
+        }
+    }
+
+    private void detachBlurPreDraw() {
+        if (!trackingBlurPreDraw) return;
+        trackingBlurPreDraw = false;
+        android.view.ViewTreeObserver vto = body.getViewTreeObserver();
+        if (vto.isAlive()) vto.removeOnPreDrawListener(blurPreDrawListener);
+    }
+
     /** Removes the blur under the panel, if this sheet opened one, and returns the glass to its opaque surface. */
     private void closeBlur() {
+        body.removeOnLayoutChangeListener(blurLayoutListener);
+        detachBlurPreDraw();
         if (blur == null) return;
+        // Opaque surface first, then remove blur window: never flash transparent glass over a sharp stream (#61).
+        if (menuGlass != null) menuGlass.setOverBlur(false);
         MenuBlurWindow open = blur;
         blur = null;
         open.close();
-        if (menuGlass != null) menuGlass.setOverBlur(false);
     }
 
     @Override

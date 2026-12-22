@@ -193,7 +193,8 @@ impl PadLayout {
             entry.cy = cy;
             *entry = entry.snapped(snap);
             let placed = *entry;
-            if mirror && let Some(other) = id.mirror()
+            if mirror
+                && let Some(other) = id.mirror()
                 && let Some(other_entry) = self.controls.get_mut(&other)
             {
                 other_entry.cx = 1.0 - placed.cx;
@@ -209,7 +210,8 @@ impl PadLayout {
         if let Some(entry) = self.controls.get_mut(&id) {
             entry.scale = clamped;
         }
-        if mirror && let Some(other) = id.mirror()
+        if mirror
+            && let Some(other) = id.mirror()
             && let Some(other_entry) = self.controls.get_mut(&other)
         {
             other_entry.scale = clamped;
@@ -543,11 +545,7 @@ fn face_mask(dx: f32, dy: f32, deadzone: f32, swap_face: bool) -> u32 {
         return 0;
     }
     let raw = if dx.abs() >= dy.abs() {
-        if dx > 0.0 {
-            btn::B
-        } else {
-            btn::X
-        }
+        if dx > 0.0 { btn::B } else { btn::X }
     } else if dy > 0.0 {
         btn::A
     } else {
@@ -581,8 +579,11 @@ mod tests {
         let layout = PadLayout::default_landscape();
         let mut rt = OnScreenPadRuntime::new();
 
-        let (ls_x, ls_y, ls_w, _) =
-            BOUNDS.control_rect(ControlId::LeftStick, layout.controls[&ControlId::LeftStick], 1.0);
+        let (ls_x, ls_y, ls_w, _) = BOUNDS.control_rect(
+            ControlId::LeftStick,
+            layout.controls[&ControlId::LeftStick],
+            1.0,
+        );
         let (fc_x, fc_y, fc_w, _) = BOUNDS.control_rect(
             ControlId::FaceCluster,
             layout.controls[&ControlId::FaceCluster],
@@ -593,7 +594,18 @@ mod tests {
 
         // Finger 1 lands on LeftStick and pushes full right.
         assert_eq!(
-            rt.touch_down(1, ls_x, ls_y, BOUNDS, &layout, 1.0, false, OscStickMode::Fixed, 8, false),
+            rt.touch_down(
+                1,
+                ls_x,
+                ls_y,
+                BOUNDS,
+                &layout,
+                1.0,
+                false,
+                OscStickMode::Fixed,
+                8,
+                false
+            ),
             (true, true)
         );
         assert!(rt.touch_move(
@@ -624,7 +636,18 @@ mod tests {
         );
         // Finger 3 pulls RT trigger.
         assert_eq!(
-            rt.touch_down(3, rt_x, rt_y, BOUNDS, &layout, 1.0, false, OscStickMode::Fixed, 8, false),
+            rt.touch_down(
+                3,
+                rt_x,
+                rt_y,
+                BOUNDS,
+                &layout,
+                1.0,
+                false,
+                OscStickMode::Fixed,
+                8,
+                false
+            ),
             (true, true)
         );
 
@@ -664,16 +687,41 @@ mod tests {
 
         let layout = PadLayout::default_landscape();
         let mut rt = OnScreenPadRuntime::new();
-        let (ls_x, ls_y, _, _) =
-            BOUNDS.control_rect(ControlId::LeftStick, layout.controls[&ControlId::LeftStick], 1.0);
+        let (ls_x, ls_y, _, _) = BOUNDS.control_rect(
+            ControlId::LeftStick,
+            layout.controls[&ControlId::LeftStick],
+            1.0,
+        );
         let (l3_x, l3_y, _, _) =
             BOUNDS.control_rect(ControlId::L3, layout.controls[&ControlId::L3], 1.0);
         assert_eq!(
-            rt.touch_down(1, ls_x, ls_y, BOUNDS, &layout, 1.0, true, OscStickMode::Fixed, 8, false),
+            rt.touch_down(
+                1,
+                ls_x,
+                ls_y,
+                BOUNDS,
+                &layout,
+                1.0,
+                true,
+                OscStickMode::Fixed,
+                8,
+                false
+            ),
             (false, false)
         );
         assert_eq!(
-            rt.touch_down(2, l3_x, l3_y, BOUNDS, &layout, 1.0, true, OscStickMode::Fixed, 8, false),
+            rt.touch_down(
+                2,
+                l3_x,
+                l3_y,
+                BOUNDS,
+                &layout,
+                1.0,
+                true,
+                OscStickMode::Fixed,
+                8,
+                false
+            ),
             (true, true)
         );
         assert_eq!(rt.state.buttons & btn::LS_CLK, btn::LS_CLK);

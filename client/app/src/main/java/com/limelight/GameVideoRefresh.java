@@ -42,18 +42,26 @@ final class GameVideoRefresh {
     private RefreshSwitchMonitor refreshSwitchMonitor;
     // Fallback recovery for pinned phone displays (e.g. OriginOS/ColorOS AMOLED LTPO) that drop
     // back to 60 Hz after UI views go idle (#168): stage 1 re-applies the pinned mode and frame
-    // rate vote; stage 2 starts a UI compositor heartbeat if the display stays dropped or drops again.
+    // rate vote; stage 2 starts a UI compositor heartbeat if the display stays dropped or drops again;
+    // stage 3 pauses after an ineffective heartbeat and re-arms after REFRESH_RECOVERY_COOLDOWN_MS.
+    private static final long REFRESH_RECOVERY_COOLDOWN_MS = 18_000L;
     private int refreshRecoveryStage;
     private float refreshRecoveryVoteHz;
     private long refreshRecoveryAtMs;
     private boolean refreshRecoveredAfterReapply;
     CompositorHeartbeat refreshHeartbeat;
+    private String callbackProbeTarget;
+    private boolean rememberedProbe;
+    private long startupDeadlineMs;
     // One GPU composition of the Vulkan renderer's HDR picture each time it starts or the stream comes back to the front,
     // as opening the stream menu gives it: some screens show it as SDR until then (HdrRecomposition).
     private final HdrRecomposition hdrRecomposition = new HdrRecomposition();
     private boolean hdrRecompositionUnavailableLogged;
     private Boolean sdr10LastHostHdr;
     private HdrPolicy.Status lastHdrStatus = HdrPolicy.Status.QUIET;
+    private int cachedHdrDisplayId = Display.INVALID_DISPLAY;
+    private int[] cachedDisplayHdrTypes;
+    private boolean hasCachedDisplayHdrTypes;
 
     GameVideoRefresh(Game game, GameVideoOutput output) {
         this.game = game;
@@ -64,7 +72,7 @@ final class GameVideoRefresh {
         Display display = output.getVideoDisplay();
         boolean television = output.isTelevision();
         float displayRefreshRate;
-        boolean arrSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && display.hasArrSupport();
+        boolean arrSupported = DisplayFrameRatePolicy.arrDisplay(display);
         game.useArr = DisplayFrameRatePolicy.useAdaptiveRefreshRate(
                 Build.VERSION.SDK_INT, game.prefConfig.vrr, arrSupported);
         game.vrrRefreshRate = DisplayFrameRatePolicy.vrrRefreshRate(game.prefConfig.vrr, game.useArr,
@@ -77,8 +85,10 @@ final class GameVideoRefresh {
         }
 
         if (game.useArr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA) {
-            // Leave refresh-rate selection and touch boost to Android's automatic ARR policy.
-            DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, true);
+            // Leave refresh-rate selection to Android's automatic ARR policy, but disable
+            // power-savings frame-rate balancing so One UI / Android 16 ARR does not throttle
+            // an active controller-only stream down after ~5 s.
+            DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, false);
             displayRefreshRate = game.vrrRefreshRate;
         } else {
             Display.Mode currentMode = display.getMode();
@@ -127,8 +137,7 @@ final class GameVideoRefresh {
     }
 
     void logDisplayRefreshPolicy(Display display) {
-        logDisplayRefreshPolicy(display,
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA && display.hasArrSupport());
+        logDisplayRefreshPolicy(display, DisplayFrameRatePolicy.arrDisplay(display));
     }
 
     void logDisplayRefreshPolicy(Display display, boolean arrSupported) {
@@ -155,7 +164,7 @@ final class GameVideoRefresh {
             int exactRate = game.decoderRenderer == null ? 0 : game.decoderRenderer.getStreamFrameRateMilliHz();
             float vote = DisplayFrameRatePolicy.arrVote(
                     exactRate > 0 ? exactRate / 1000f : game.prefConfig.fps, game.panelMaxRefreshRate);
-            DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, true);
+            DisplayFrameRatePolicy.applyWindowDisplayMode(output.getVideoWindow(), 0, 0f, false);
             stopRefreshHeartbeat();
             resetRefreshRecovery();
             applyRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_DEFAULT);
@@ -260,17 +269,35 @@ final class GameVideoRefresh {
             // Re-apply the surface frame-rate vote after Vulkan/PyroWave swapchain creation binds the ANativeWindow (nightjar#168).
             voteSurfaceFrameRate(game.videoSurface);
         }
+        // Adding a new composition layer several seconds into playback can interrupt the picture.
+        // Only retry at startup after this exact output has already recovered in two streams.
+        // Exclude recoveries that follow a later mode switch or judder episode.
+        startupDeadlineMs = SystemClock.uptimeMillis() + 15_000;
+        if ("auto".equals(output.compositorDebugMode())) {
+            String target = tvCompositorTarget();
+            if (target != null && TvCompositorHistory.proven(game.tombstonePrefs, target, System.currentTimeMillis())
+                    && game.decoderRenderer.startRememberedCompositorProbe()) {
+                callbackProbeTarget = target;
+                rememberedProbe = true;
+                output.setAutoCompositorKeepalive(true);
+            }
+        } else {
+            output.updateCompositorHeartbeat();
+        }
         game.bitrateHandler.removeCallbacks(output.pollRefreshSwitch);
         game.bitrateHandler.postDelayed(output.pollRefreshSwitch, 1000);
     }
 
     void stopRefreshSwitchPolling() {
+        callbackProbeTarget = null;
+        rememberedProbe = false;
         game.bitrateHandler.removeCallbacks(output.pollRefreshSwitch);
         output.clearAutoCompositorKeepalive();
         stopRefreshHeartbeat();
         resetRefreshRecovery();
         if (refreshSwitchMonitor != null) refreshSwitchMonitor.poll(0, null, null, false);
         output.arrHalfRate.reset();
+        invalidateHdrCapabilitiesCache(Display.INVALID_DISPLAY);
         game.messages.status("refresh", null);
         game.messages.status("arr", null);
         game.messages.status("hdr", null);
@@ -340,7 +367,13 @@ final class GameVideoRefresh {
             resetRefreshRecovery();
         }
         if (refreshRecoveryStage == 3) {
-            return;
+            if (nowMs - refreshRecoveryAtMs < REFRESH_RECOVERY_COOLDOWN_MS) {
+                return;
+            }
+            refreshRecoveryStage = 0;
+            refreshRecoveryAtMs = 0L;
+            refreshRecoveredAfterReapply = false;
+            LimeLog.info("Refresh drop recovery: cooldown elapsed, re-arming recovery for " + voteHz + " Hz");
         }
         if (settled == null) {
             if (refreshRecoveryStage == 1 && display != null &&
@@ -364,10 +397,12 @@ final class GameVideoRefresh {
         } else if (refreshRecoveryStage == 2 && refreshHeartbeat != null &&
                 nowMs - refreshRecoveryAtMs >= RefreshSwitchDiagnosis.Watcher.SETTLE_MS) {
             // The system policy ignored or overrode even the active Choreographer heartbeat (e.g.
-            // OriginOS LTPO 60 Hz lock without touch, nightjar#168): stop fighting it.
+            // OriginOS LTPO 60 Hz lock without touch, nightjar#168): pause and retry after cooldown
+            // instead of either spinning constantly or giving up for the entire session.
             stopRefreshHeartbeat();
             refreshRecoveryStage = 3;
-            LimeLog.info("Refresh drop recovery: stopping UI compositor heartbeat after the display remained at " +
+            refreshRecoveryAtMs = nowMs;
+            LimeLog.info("Refresh drop recovery: pausing UI compositor heartbeat after the display remained at " +
                     settled.activeHz + " Hz (vote " + voteHz + " Hz)");
         }
     }
@@ -465,6 +500,31 @@ final class GameVideoRefresh {
         }
     }
 
+    private String tvCompositorTarget() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q || game.tombstonePrefs == null
+                || game.decoderRenderer == null || game.renderView == null || !game.surfaceCreated
+                || !game.connected || !game.foreground || game.isInPictureInPictureMode()
+                || game.externalPresentation != null || game.app == null || game.app.getRole() != NvApp.Role.STREAM
+                || refreshHeartbeat != null || (game.overlays != null && game.overlays.isPerformanceOverlayVisible())
+                || !output.isTelevision() || game.tombstonePrefs.getInt("CrashCount", 0) != 0) return null;
+        android.view.SurfaceView surface = game.renderView.getSurfaceView();
+        android.view.SurfaceControl control = surface == null ? null : surface.getSurfaceControl();
+        if (control == null || !control.isValid()) return null;
+        String decoder = game.decoderRenderer.directCompositorTarget();
+        Display display = output.getVideoDisplay();
+        if (decoder == null || display == null || !display.isValid()
+                || display.getDisplayId() != Display.DEFAULT_DISPLAY) return null;
+        Display.Mode mode = display.getMode();
+        return BuildConfig.VERSION_CODE + "|" + Build.FINGERPRINT + "|" + mode.getModeId() + "|"
+                + mode.getPhysicalWidth() + "x" + mode.getPhysicalHeight() + "@" + mode.getRefreshRate()
+                + "|" + decoder;
+    }
+
+    private boolean transparentLayerRunning() {
+        CompositorHeartbeat layer = output.compositorHeartbeat;
+        return layer != null && layer.running() && layer.usesSurfaceControl();
+    }
+
     private void checkCompositorWatch() {
         if (game.decoderRenderer == null || !game.connected || game.isDestroyed()
                 || (game.app != null && game.app.getRole() == NvApp.Role.INPUT_ONLY)) {
@@ -482,6 +542,18 @@ final class GameVideoRefresh {
         }
         boolean overlayVisible = (game.overlays != null && game.overlays.isPerformanceOverlayVisible())
                 || refreshHeartbeat != null;
+        if (!"auto".equals(output.compositorDebugMode())) {
+            game.decoderRenderer.pollCompositorKeepaliveAction(overlayVisible, true);
+            output.updateCompositorHeartbeat();
+            return;
+        }
+        if (rememberedProbe && (!transparentLayerRunning() || !callbackProbeTarget.equals(tvCompositorTarget()))) {
+            if (!transparentLayerRunning()) TvCompositorHistory.forget(game.tombstonePrefs, callbackProbeTarget);
+            game.decoderRenderer.resetCompositorWatchWindow();
+            output.clearAutoCompositorKeepalive();
+            rememberedProbe = false;
+            callbackProbeTarget = null;
+        }
         int action = game.decoderRenderer.pollCompositorKeepaliveAction(overlayVisible, false);
         String event;
         while ((event = game.decoderRenderer.takeCompositorWatchEvent()) != null) {
@@ -490,13 +562,26 @@ final class GameVideoRefresh {
         if (action == com.limelight.binding.video.CompositorWatch.ACTION_PULSE) {
             output.pulseCompositorKeepalive(500L);
         } else if (action == com.limelight.binding.video.CompositorWatch.ACTION_KEEP_ON) {
+            if (!output.surfaceControlKeepaliveTried && SystemClock.uptimeMillis() < startupDeadlineMs) {
+                callbackProbeTarget = tvCompositorTarget();
+            }
             output.setAutoCompositorKeepalive(true);
         } else if (action == com.limelight.binding.video.CompositorWatch.ACTION_STOP) {
-            if (overlayVisible) {
+            if (rememberedProbe) TvCompositorHistory.forget(game.tombstonePrefs, callbackProbeTarget);
+            if (overlayVisible || rememberedProbe) {
                 output.clearAutoCompositorKeepalive();
             } else {
                 output.setAutoCompositorKeepalive(false);
             }
+            callbackProbeTarget = null;
+            rememberedProbe = false;
+        } else if (callbackProbeTarget != null && game.decoderRenderer.isCompositorKeepaliveLockedOn()) {
+            if (!rememberedProbe && game.decoderRenderer.isCallbackRecoveryLocked()
+                    && transparentLayerRunning() && callbackProbeTarget.equals(tvCompositorTarget())) {
+                TvCompositorHistory.recordRecovery(game.tombstonePrefs, callbackProbeTarget, System.currentTimeMillis());
+            }
+            callbackProbeTarget = null;
+            rememberedProbe = false;
         }
     }
 
@@ -518,6 +603,27 @@ final class GameVideoRefresh {
         }
     }
 
+    void invalidateHdrCapabilitiesCache(int displayId) {
+        if (displayId == Display.INVALID_DISPLAY || displayId == cachedHdrDisplayId) {
+            cachedHdrDisplayId = Display.INVALID_DISPLAY;
+            cachedDisplayHdrTypes = null;
+            hasCachedDisplayHdrTypes = false;
+        }
+    }
+
+    private int[] displayHdrTypes(Display display) {
+        if (display == null) return null;
+        int displayId = display.getDisplayId();
+        if (hasCachedDisplayHdrTypes && displayId == cachedHdrDisplayId) {
+            return cachedDisplayHdrTypes;
+        }
+        int[] types = HdrPolicy.displayHdrTypes(display);
+        cachedHdrDisplayId = displayId;
+        cachedDisplayHdrTypes = types;
+        hasCachedDisplayHdrTypes = true;
+        return types;
+    }
+
     // HDR was granted and then not delivered: say so on the status line for as long as it lasts,
     // and log it. A refusal before the stream is already noted by refuseHdr, not repeated here.
     void checkHdrStatus() {
@@ -527,7 +633,7 @@ final class GameVideoRefresh {
             HdrPolicy.Status status = format == 0 ? HdrPolicy.Status.WAITING : HdrPolicy.drawnStatus(HdrPolicy.status(true,
                     (format & MoonBridge.VIDEO_FORMAT_MASK_10BIT) != 0, game.decoderRenderer.getHostHdrReport(),
                     game.decoderRenderer.getHdrMetadataState(), game.decoderRenderer.getDecodedTransfer(),
-                    game.decoderRenderer.getStreamTransfer(), HdrPolicy.hlgOnly(HdrPolicy.displayHdrTypes(output.getVideoDisplay()))),
+                    game.decoderRenderer.getStreamTransfer(), HdrPolicy.hlgOnly(displayHdrTypes(output.getVideoDisplay()))),
                     game.decoderRenderer.isVulkanHdrToneMapped());
             int res = Game.hdrStatusText(status, game.decoderRenderer.isPyroWaveHlgNeedingHostUpdate(),
                     game.decoderRenderer.isPyroWaveHlgRefusedByDisplay());

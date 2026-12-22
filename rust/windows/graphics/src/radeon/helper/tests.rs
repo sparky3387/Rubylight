@@ -75,16 +75,51 @@ fn stub_helper() {
     assert_eq!(run_with(&mut Stub::default(), || Ok(())), 0);
 }
 
+/// Where the leaky helper leaves its survivor's pid for the parent test to reap.
+const SURVIVOR_PID_FILE: &str = "RADEON_HELPER_TEST_SURVIVOR_PID_FILE";
+
+/// Reaps the survivor the leaky helper leaves holding the pipes: by the pid the helper
+/// recorded, since the parent never held its handle. Runs on drop, panic paths included,
+/// so no process outlives the test.
+struct SurvivorReaper(PathBuf);
+impl Drop for SurvivorReaper {
+    fn drop(&mut self) {
+        // SAFETY: as at the set_var in the test; the variable is that test's alone.
+        unsafe { std::env::remove_var(SURVIVOR_PID_FILE) };
+        let pid = std::fs::read_to_string(&self.0)
+            .ok()
+            .and_then(|text| text.trim().parse::<u32>().ok())
+            .filter(|&pid| pid != std::process::id());
+        let _ = std::fs::remove_file(&self.0);
+        let Some(pid) = pid else { return };
+        let text = pid.to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", text.as_str(), "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline
+            && matches!(crate::radeon::owner::identity(pid), Ok(Some(_)))
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
 /// A helper whose stdin and stdout ends were inherited by a process that outlives it: the
 /// survivor holds a second copy of both open, so the pipes do not close when the helper exits.
 #[test]
 #[ignore = "child of the helper process tests"]
 #[allow(clippy::zombie_processes)] // the survivor is meant to outlive this process
 fn leaky_stub_helper() {
-    let _survivor = Command::new("ping")
+    let survivor = Command::new("ping")
         .args(["-n", "12", "127.0.0.1"])
         .spawn()
         .unwrap();
+    if let Ok(path) = std::env::var(SURVIVOR_PID_FILE) {
+        let _ = std::fs::write(path, survivor.id().to_string());
+    }
     assert_eq!(run_with(&mut Stub::default(), || Ok(())), 0);
 }
 
@@ -132,6 +167,12 @@ fn a_helper_answers_after_one_line_though_its_stdin_never_closes() {
 /// call still takes the answer line and completes.
 #[test]
 fn a_call_completes_though_a_survivor_holds_the_pipes_open() {
+    let pid_file =
+        std::env::temp_dir().join(format!("radeon-helper-survivor-{}.txt", std::process::id()));
+    // SAFETY: Windows' environment block is locked per call, and the variable is this
+    // test's alone: no other test spawns the leaky helper.
+    unsafe { std::env::set_var(SURVIVOR_PID_FILE, &pid_file) };
+    let _survivor = SurvivorReaper(pid_file);
     let mut backend = HelperBackend::with_command(
         std::env::current_exe().unwrap(),
         stub_args("radeon::helper::tests::leaky_stub_helper"),

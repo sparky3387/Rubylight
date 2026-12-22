@@ -123,7 +123,7 @@ public final class PartyAudioSheet {
     private final LinearLayout root;
     private final Callbacks callbacks;
     private State state;
-    private boolean classicBtA2dpGuardActive;
+    private final boolean classicBtA2dpGuardActive;
     private String errorMessage;
     private boolean loading = true;
     private int activeDrags;
@@ -161,13 +161,6 @@ public final class PartyAudioSheet {
         this.loading = false;
         this.errorMessage = message;
         if (activeDrags == 0) updateUi();
-    }
-
-    public void setClassicBtA2dpGuardActive(boolean active) {
-        if (this.classicBtA2dpGuardActive != active) {
-            this.classicBtA2dpGuardActive = active;
-            if (activeDrags == 0) updateUi();
-        }
     }
 
     /** Whether {@code host} offers Couch Party Audio via {@link HostCapabilities.Feature#PARTY_AUDIO}. */

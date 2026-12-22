@@ -27,12 +27,19 @@ impl Connection {
     /// "Ping 63 ms · Jitter 41 ms · Loss 0.0 %", Android's `connection_test_stats`.
     pub fn delay_line(&self) -> String {
         let ms = |value| {
-            plan::milliseconds(value)
-                .map_or_else(|| plan::UNAVAILABLE.to_owned(), |n| trf("{} ms", &[&local(n)]))
+            plan::milliseconds(value).map_or_else(
+                || plan::UNAVAILABLE.to_owned(),
+                |n| trf("{} ms", &[&local(n)]),
+            )
         };
-        let loss = plan::percent(self.loss_percent)
-            .map_or_else(|| plan::UNAVAILABLE.to_owned(), |n| trf("{} %", &[&local(n)]));
-        trf("Ping {} · Jitter {} · Loss {}", &[&ms(self.latency_ms), &ms(self.jitter_ms), &loss])
+        let loss = plan::percent(self.loss_percent).map_or_else(
+            || plan::UNAVAILABLE.to_owned(),
+            |n| trf("{} %", &[&local(n)]),
+        );
+        trf(
+            "Ping {} · Jitter {} · Loss {}",
+            &[&ms(self.latency_ms), &ms(self.jitter_ms), &loss],
+        )
     }
 
     /// The second line: the speed and the PC's link, or why the speed was not measured.
@@ -60,20 +67,26 @@ impl Connection {
         if finite(self.latency_ms).is_none() || loss.is_some_and(|l| l >= 100.0) {
             return Verdict {
                 title: en("Can’t connect to this PC"),
-                step: Some(en("Check that the PC is on and on this network, then try again.")),
+                step: Some(en(
+                    "Check that the PC is on and on this network, then try again.",
+                )),
             };
         }
         let stutters = en("Streaming will stutter");
         if loss.is_some_and(|l| l > LOSS_STUTTERS) {
             return Verdict {
                 title: stutters,
-                step: Some(en("The network loses data. Connect this device or the PC by cable, or move closer to the router.")),
+                step: Some(en(
+                    "The network loses data. Connect this device or the PC by cable, or move closer to the router.",
+                )),
             };
         }
         if finite(self.jitter_ms).is_some_and(|j| j > JITTER_STUTTERS) {
             return Verdict {
                 title: stutters,
-                step: Some(en("The delay keeps changing. Connect by cable, or pause other downloads on this network.")),
+                step: Some(en(
+                    "The delay keeps changing. Connect by cable, or pause other downloads on this network.",
+                )),
             };
         }
         if let Some(Speed::Measured { mbps, .. }) = self.speed
@@ -81,10 +94,15 @@ impl Connection {
         {
             return Verdict {
                 title: stutters,
-                step: Some(en("The connection is slower than the stream needs. Lower the bitrate in Settings.")),
+                step: Some(en(
+                    "The connection is slower than the stream needs. Lower the bitrate in Settings.",
+                )),
             };
         }
-        Verdict { title: en("Good for streaming"), step: None }
+        Verdict {
+            title: en("Good for streaming"),
+            step: None,
+        }
     }
 }
 

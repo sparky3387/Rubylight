@@ -1,6 +1,7 @@
 <script lang="ts">
   import Field from '../Field.svelte';
   import Toggle from '../Toggle.svelte';
+  import DisplayLayoutPreview from '../settings/DisplayLayoutPreview.svelte';
   import ChoiceField, { type Choice } from './ChoiceField.svelte';
   import NumberField from './NumberField.svelte';
   import { ALWAYS, type AppDraft, type FlagKey } from './draft.svelte';
@@ -158,6 +159,14 @@
       hint="How physical monitors behave while this app streams on a virtual display."
       options={LAYOUTS}
     />
+    {#if layoutSet}
+      <div class="layout-preview">
+        <DisplayLayoutPreview
+          value={draft.text('virtual-display-layout').trim()}
+          onchange={(next) => draft.setText('virtual-display-layout', next)}
+        />
+      </div>
+    {/if}
     <Field
       label="Display"
       id="{uid}-output"
@@ -245,5 +254,9 @@
     display: grid;
     grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
     gap: var(--space-4) var(--space-5);
+  }
+  .layout-preview {
+    grid-column: 1 / -1;
+    max-width: 520px;
   }
 </style>

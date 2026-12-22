@@ -1,15 +1,15 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import StatusPill from '../StatusPill.svelte';
   import Button from '../Button.svelte';
   import Panel from '../Panel.svelte';
   import LoadState from '../LoadState.svelte';
   import DisplayTopologyCanvas from '../devices/DisplayTopologyCanvas.svelte';
-  import { api, type ArrangeDisplayItem, type DisplayDevice, type GoldenStatus } from '../../lib/api';
+  import { api, type ArrangeDisplayItem, type DisplayDevice, type GoldenStatus, type PrivacyCurtainStatus } from '../../lib/api';
   import { confirm, failed, notify } from '../../lib/feedback.svelte';
   import { reason } from './util';
 
-  type Action = 'save' | 'restore' | 'delete' | 'disconnect' | 'reset';
+  type Action = 'save' | 'restore' | 'delete' | 'disconnect' | 'reset' | 'dismissCurtain';
 
   let golden = $state<GoldenStatus | null>(null);
   let loadError = $state('');
@@ -17,12 +17,33 @@
   /** The displays as they are now, for the map: read apart from the saved layout, so one failing leaves the other. */
   let displays = $state<DisplayDevice[] | null>(null);
   let displaysError = $state('');
+  /** Physical monitor privacy curtain status, when reported by the host. */
+  let curtain = $state<PrivacyCurtainStatus | null>(null);
+
+  let alive = true;
+  let latestGolden = 0;
+  let latestDisplays = 0;
+  let latestCurtain = 0;
+
+  async function loadPrivacyCurtain() {
+    const id = ++latestCurtain;
+    try {
+      const next = await api.privacyCurtain.status();
+      if (alive && id === latestCurtain) curtain = next;
+    } catch {
+      if (alive && id === latestCurtain) curtain = null;
+    }
+  }
 
   async function loadDisplays() {
+    const id = ++latestDisplays;
     try {
-      displays = await api.displays.devices();
+      const next = await api.displays.devices();
+      if (!alive || id !== latestDisplays) return;
+      displays = next;
       displaysError = '';
     } catch (error) {
+      if (!alive || id !== latestDisplays) return;
       displaysError = reason(error);
     }
   }
@@ -30,42 +51,65 @@
   async function applyArrangement(arranged: ArrangeDisplayItem[]) {
     try {
       const result = await api.displays.arrange(arranged);
+      if (!alive) return;
       if (Array.isArray(result.displays) && result.displays.length > 0) {
+        latestDisplays++;
         displays = result.displays;
       } else {
         await loadDisplays();
       }
       await load();
-      notify('Display arrangement applied.', 'ok');
     } catch (error) {
-      failed('Applying the display arrangement failed', error);
+      if (alive) failed('Applying the display arrangement failed', error, 'danger');
       throw error;
     }
   }
 
   async function load() {
+    const id = ++latestGolden;
     try {
-      golden = await api.displays.goldenStatus();
+      const next = await api.displays.goldenStatus();
+      if (!alive || id !== latestGolden) return;
+      golden = next;
       loadError = '';
     } catch (error) {
+      if (!alive || id !== latestGolden) return;
       loadError = reason(error);
     }
   }
 
-  async function run(action: Action, task: () => Promise<unknown>, done: string, failure: string) {
+  async function run(action: Action, task: () => Promise<unknown>, failure: string) {
+    if (running !== null) return;
     running = action;
     try {
       await task();
-      notify(done, 'ok');
     } catch (error) {
-      failed(failure, error);
+      if (alive) failed(failure, error);
     } finally {
-      running = null;
+      if (alive) running = null;
     }
-    await Promise.all([load(), loadDisplays()]);
+    if (alive) await Promise.all([load(), loadDisplays(), loadPrivacyCurtain()]);
+  }
+
+  async function dismissCurtain() {
+    if (running !== null) return;
+    running = 'dismissCurtain';
+    try {
+      const next = await api.privacyCurtain.dismiss();
+      if (!alive) return;
+      latestCurtain++;
+      curtain = next;
+      notify('Privacy curtain dismissed.', 'ok');
+    } catch (error) {
+      if (alive) failed('Dismissing the privacy curtain failed', error);
+    } finally {
+      if (alive) running = null;
+    }
+    if (alive) await Promise.all([load(), loadDisplays(), loadPrivacyCurtain()]);
   }
 
   async function save() {
+    if (running !== null) return;
     if (
       golden?.exists &&
       !(await confirm({
@@ -75,46 +119,53 @@
       }))
     )
       return;
-    await run('save', api.displays.exportGolden, 'Display layout saved.', 'Saving the layout failed');
+    if (alive) await run('save', api.displays.exportGolden, 'Saving the layout failed');
   }
 
   const restore = () =>
-    run('restore', api.displays.restoreGolden, 'Saved layout restored.', 'Restoring the layout failed');
+    run('restore', api.displays.restoreGolden, 'Restoring the layout failed');
   async function reset() {
+    if (running !== null) return;
     const ok = await confirm({
       title: 'Reset display settings memory?',
       message: 'Rubylight forgets the display changes it would undo after a stream. Displays stay as they are now.',
       confirm: 'Reset',
       danger: true,
     });
-    if (ok)
-      await run('reset', api.displays.resetPersistence, 'Display settings memory reset.', 'Resetting display settings failed');
+    if (ok && alive)
+      await run('reset', api.displays.resetPersistence, 'Resetting display settings failed');
   }
 
   async function remove() {
+    if (running !== null) return;
     const ok = await confirm({
       title: 'Delete the saved layout?',
       message: 'Removes the saved layout so it can no longer be restored manually from here. Automatic display restore after streams is unchanged.',
       confirm: 'Delete',
       danger: true,
     });
-    if (ok) await run('delete', api.displays.deleteGolden, 'Saved layout deleted.', 'Deleting the layout failed');
+    if (ok && alive) await run('delete', api.displays.deleteGolden, 'Deleting the layout failed');
   }
 
   async function disconnect() {
+    if (running !== null) return;
     const ok = await confirm({
       title: 'Disconnect virtual displays?',
       message: 'This stops every stream and removes the virtual displays Rubylight created.',
       confirm: 'Disconnect',
       danger: true,
     });
-    if (ok)
-      await run('disconnect', api.displays.disconnectVirtual, 'Virtual displays disconnected.', 'Disconnecting failed');
+    if (ok && alive)
+      await run('disconnect', api.displays.disconnectVirtual, 'Disconnecting failed');
   }
 
   onMount(() => {
     void load();
     void loadDisplays();
+    void loadPrivacyCurtain();
+  });
+  onDestroy(() => {
+    alive = false;
   });
 </script>
 
@@ -167,6 +218,30 @@
         </div>
         <div class="group recovery">
           <h4>Recovery</h4>
+          {#if curtain}
+            <div class="action">
+              <div>
+                <p class="text">Dismiss privacy curtain</p>
+                <p class="muted hint">
+                  {#if curtain.active}
+                    Covering {curtain.monitors_covered} physical {curtain.monitors_covered === 1 ? 'display' : 'displays'} ({curtain.mode}). Dismiss immediately to uncover your monitors.
+                  {:else if curtain.emergency_dismissed}
+                    Privacy curtain was dismissed for the active stream. Physical monitors are uncovered.
+                  {:else}
+                    Emergency recovery that immediately uncovers physical monitors if a privacy curtain stays up.
+                  {/if}
+                </p>
+              </div>
+              <Button
+                variant={curtain.active ? 'danger' : 'secondary'}
+                disabled={running !== null}
+                busy={running === 'dismissCurtain'}
+                onclick={dismissCurtain}
+              >
+                Dismiss privacy curtain
+              </Button>
+            </div>
+          {/if}
           <div class="action">
             <div>
               <p class="text">Disconnect virtual displays</p>

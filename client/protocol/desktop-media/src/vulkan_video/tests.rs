@@ -16,7 +16,8 @@ fn the_environment_puts_vulkan_video_first_or_off_and_anything_else_leaves_it_af
 #[test]
 fn video_extensions_decode_a_codec_only_with_both_queue_extensions() {
     let all = Extensions::among(EXTENSIONS);
-    assert_eq!(all, Extensions(0b1_1111_1111));
+    assert_eq!(all, Extensions(0b11_1111_1111));
+    assert!(all.has_foreign_queue());
     assert_eq!(all.usable(), Extensions(0b1_1111), "the import extensions are not video ones");
     assert!([Codec::H264, Codec::Hevc, Codec::Av1]
         .into_iter()
@@ -78,7 +79,11 @@ fn vaapi_pictures_are_mapped_only_with_the_import_extensions_on_the_renderers_gp
     // The switch and what the renderer asks for.
     assert!(map_switched_on(None) && map_switched_on(Some("1".as_ref())) && !map_switched_on(Some("0".as_ref())));
     assert_eq!(Extensions::wanted(true, true), Extensions::among(EXTENSIONS));
-    assert_eq!(Extensions::wanted(false, true), Extensions(import.0 | 1 << 8), "and the semaphore export for CUDA");
+    assert_eq!(
+        Extensions::wanted(false, true),
+        Extensions(import.0 | (1 << 8) | (1 << 9)),
+        "import + CUDA semaphore export + optional foreign-queue extension"
+    );
     assert_eq!(Extensions::wanted(true, false).mapping(), Extensions(0));
     // The render node VAAPI opens on.
     assert_eq!(render_node_minor(true, 129), Ok(129));
@@ -224,11 +229,12 @@ fn the_shipped_ffmpeg_is_built_with_libdrm_for_the_mapping() {
 }
 
 /// An imported image is FFmpeg's `VK_QUEUE_FAMILY_EXTERNAL` in UNDEFINED layout: the copy
-/// acquires it from outside Vulkan without dropping its contents; decoder images move no family.
+/// acquires it from outside Vulkan in the layout it is actually in (UNDEFINED for a fresh
+/// import, as FFmpeg stores it); decoder images move no family.
 #[test]
 fn an_imported_picture_is_acquired_from_outside_vulkan_and_a_decoded_one_is_not() {
     let (layout, from, to) = acquire(vk::QUEUE_FAMILY_EXTERNAL, vk::ImageLayout::UNDEFINED, 0);
-    assert_eq!((layout.as_raw(), from, to), (vk::ImageLayout::GENERAL.as_raw(), vk::QUEUE_FAMILY_EXTERNAL, 0));
+    assert_eq!((layout.as_raw(), from, to), (vk::ImageLayout::UNDEFINED.as_raw(), vk::QUEUE_FAMILY_EXTERNAL, 0));
     let (layout, from, to) = acquire(vk::QUEUE_FAMILY_IGNORED, vk::ImageLayout::VIDEO_DECODE_DPB_KHR, 0);
     assert_eq!((layout.as_raw(), from, to), (vk::ImageLayout::VIDEO_DECODE_DPB_KHR.as_raw(), vk::QUEUE_FAMILY_IGNORED, vk::QUEUE_FAMILY_IGNORED));
     assert_eq!(acquire(2, vk::ImageLayout::GENERAL, 2).1, vk::QUEUE_FAMILY_IGNORED);
@@ -240,7 +246,7 @@ fn an_imported_picture_is_acquired_from_outside_vulkan_and_a_decoded_one_is_not(
 #[test]
 fn an_imported_picture_is_released_back_to_vaapi_after_its_copy() {
     let image = vk::Image::from_raw(0x51);
-    let barrier = release(image, 3);
+    let barrier = release(image, 3, vk::QUEUE_FAMILY_EXTERNAL);
     assert_eq!((barrier.src_queue_family_index, barrier.dst_queue_family_index), (3, vk::QUEUE_FAMILY_EXTERNAL));
     assert!((barrier.old_layout, barrier.new_layout) == (vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::GENERAL));
     assert!((barrier.src_stage_mask, barrier.src_access_mask) == (vk::PipelineStageFlags2::COPY, vk::AccessFlags2::TRANSFER_READ), "after the copy's reads");
@@ -356,7 +362,7 @@ fn a_kept_import_is_handed_out_owned_by_vaapi_with_its_semaphore_values() {
             assert!(frame.access.get(index) == vk::AccessFlags2::TRANSFER_READ, "{layout:?}");
         }
         frame.layout[0] = vk::ImageLayout::UNDEFINED;
-        ready_for_reuse(&mut frame);
+        ready_for_reuse(&mut frame, vk::QUEUE_FAMILY_EXTERNAL);
         // SAFETY: As above; the view is no longer used.
         let frame = unsafe { layout.read(raw) };
         for index in 0..2 {

@@ -217,6 +217,8 @@ pub struct StreamConfig {
     pub prefer_chacha20: Option<bool>,
     /// Opt into authenticated AEAD encryption for audio and microphone packets when offered.
     pub audio_aead: bool,
+    /// Opt into host Wi-Fi radio keep-awake gap-fill datagrams when offered on wireless links.
+    pub wifi_keepawake: bool,
 }
 
 impl Default for StreamConfig {
@@ -260,6 +262,7 @@ impl Default for StreamConfig {
             audio_redundancy: true,
             prefer_chacha20: None,
             audio_aead: true,
+            wifi_keepawake: false,
         }
     }
 }
@@ -326,6 +329,8 @@ pub struct SdpParams<'a> {
     pub host_feature_flags: u32,
     /// The DESCRIBE answer offered `a=x-rl-video.fecGf16:1`.
     pub fec_gf16_offered: bool,
+    /// The DESCRIBE answer offered `a=x-rl-video.wifiKeepAwake:1`.
+    pub wifi_keepawake_offered: bool,
     /// The DESCRIBE answer offered `a=x-rl-audio.pcmFormats:<hz>,<bits>` (and redundancy).
     pub hires_pcm_offered: Option<rubylight_protocol::audio_ext::PcmFormat>,
     /// The DESCRIBE answer offered `a=x-rl-cipher:<mask>`.
@@ -410,6 +415,8 @@ pub struct Sdp {
     pub mic_single_pkcs7: bool,
     /// The description selected GF(2^16) Leopard-RS video FEC (`x-rl-video[0].fecGf16:1`).
     pub fec_gf16: bool,
+    /// The description requested Wi-Fi radio keep-awake (`x-rl-video[0].wifiKeepAwake`), in ms.
+    pub wifi_keepawake_ms: u16,
     /// The description selected Hi-Res PCM (`x-rl-audio.pcmFormat`).
     pub audio_pcm_format: Option<rubylight_protocol::audio_ext::PcmFormat>,
     /// The description opted into loss-gated audio redundancy (`x-rl-audio.redundancy:1`).
@@ -671,6 +678,13 @@ pub fn generate(p: &SdpParams<'_>) -> Sdp {
     if fec_gf16 {
         a.add(rubylight_protocol::fec_gf16::ANNOUNCE_ATTRIBUTE, 1);
     }
+    let wifi_keepawake_ms = if sunshine && p.wifi_keepawake_offered && c.wifi_keepawake {
+        let interval = rubylight_protocol::wifi_keepawake::DEFAULT_INTERVAL_MS;
+        a.add(rubylight_protocol::wifi_keepawake::ANNOUNCE_ATTRIBUTE, interval);
+        interval
+    } else {
+        0
+    };
     let audio_pcm_format = c
         .audio_pcm_format
         .filter(|fmt| {
@@ -800,6 +814,7 @@ pub fn generate(p: &SdpParams<'_>) -> Sdp {
         ps_speaker_pcm,
         mic_single_pkcs7,
         fec_gf16,
+        wifi_keepawake_ms,
         audio_pcm_format,
         audio_redundancy,
         cipher_choice,

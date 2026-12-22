@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">휴대용</string>
     <string name="title_control_center_scale">제어 센터 크기</string>
     <string name="summary_control_center_scale">게임 영상을 확대·축소하지 않고 스트림 내 제어 센터 크기만 조절합니다. 자동은 인터페이스 배율을 따릅니다.</string>
+    <string name="host_menu_hibernate">PC 최대 절전 모드</string>
+    <string name="host_hibernate_title">%1$s을(를) 최대 절전 모드로 전환할까요?</string>
+    <string name="host_hibernate_message">PC가 세션을 디스크에 저장하고 전원을 끕니다.</string>
+    <string name="host_hibernate_action">최대 절전 모드</string>
+    <string name="host_hibernate_accepted">%1$s이(가) 최대 절전 모드로 전환 중입니다</string>
+    <string name="host_hibernate_refused_title">%1$s을(를) 최대 절전 모드로 전환할 수 없습니다</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s이(가) 최대 절전 모드로 전환될 수 있습니다</string>
+    <string name="title_home_artwork">홈 아트워크</string>
+    <string name="summary_home_artwork">홈 뒤에 추천 게임 아트워크를 표시합니다. 끄면 단색 배경이 되며, 타일 커버와 게임 페이지는 그대로 유지됩니다.</string>
+    <string name="host_menu_manage">PC 관리</string>
 </resources>

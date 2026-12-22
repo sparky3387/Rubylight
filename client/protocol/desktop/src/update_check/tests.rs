@@ -12,28 +12,77 @@ fn setup() -> String {
 const DIGEST: &str = "sha256:AB12000000000000000000000000000000000000000000000000000000000000";
 
 fn answer(tag: &str, draft: bool, pre: bool, assets: &str) -> String {
-    format!(r#"{{"tag_name":"{tag}","draft":{draft},"prerelease":{pre},"html_url":"https://github.com/RamazanKara/nightjar/releases/tag/{tag}","assets":[{assets}]}}"#)
+    format!(
+        r#"{{"tag_name":"{tag}","draft":{draft},"prerelease":{pre},"html_url":"https://github.com/RamazanKara/nightjar/releases/tag/{tag}","assets":[{assets}]}}"#
+    )
 }
 
 fn setup_asset(url: &str, digest: &str) -> String {
-    format!(r#"{{"name":"{}","size":1000,"browser_download_url":"{url}"{digest}}}"#, setup())
+    format!(
+        r#"{{"name":"{}","size":1000,"browser_download_url":"{url}"{digest}}}"#,
+        setup()
+    )
 }
 
 fn github_url() -> String {
-    format!("https://github.com/RamazanKara/nightjar/releases/download/v4.1.0/{}", setup())
+    format!(
+        "https://github.com/RamazanKara/nightjar/releases/download/v4.1.0/{}",
+        setup()
+    )
 }
 
 #[test]
 fn desktop_release_offer_and_asset_mapping_smoke() {
-    assert!(newer_stable("v4.0.1", "4.0.0") && !newer_stable("v4.1.0-rc.1", "4.0.0") && !newer_stable("v9.9.9+a/b", "4.0.0"));
-    assert_eq!(offer(&answer("v4.1.0", true, false, ""), "4.0.0", &CopyKind::Portable), Ok(None));
-    assert!(offer(r#"{"tag_name":"v9.0.0","html_url":"https://evil.example/"}"#, "4.0.0", &CopyKind::Portable).is_err());
-    let read = |assets: &str| offer(&answer("v4.1.0", false, false, assets), "4.0.0", &CopyKind::Installed).unwrap().unwrap().asset;
+    assert!(
+        newer_stable("v4.0.1", "4.0.0")
+            && !newer_stable("v4.1.0-rc.1", "4.0.0")
+            && !newer_stable("v9.9.9+a/b", "4.0.0")
+    );
+    assert_eq!(
+        offer(
+            &answer("v4.1.0", true, false, ""),
+            "4.0.0",
+            &CopyKind::Portable
+        ),
+        Ok(None)
+    );
+    assert!(
+        offer(
+            r#"{"tag_name":"v9.0.0","html_url":"https://evil.example/"}"#,
+            "4.0.0",
+            &CopyKind::Portable
+        )
+        .is_err()
+    );
+    let read = |assets: &str| {
+        offer(
+            &answer("v4.1.0", false, false, assets),
+            "4.0.0",
+            &CopyKind::Installed,
+        )
+        .unwrap()
+        .unwrap()
+        .asset
+    };
     let d = format!(r#","digest":"{DIGEST}""#);
-    assert_eq!(read(&setup_asset(&github_url(), &d)), Ok(Asset { name: setup(), url: github_url(), digest: DIGEST[7..].to_ascii_lowercase(), size: 1000 }));
+    assert_eq!(
+        read(&setup_asset(&github_url(), &d)),
+        Ok(Asset {
+            name: setup(),
+            url: github_url(),
+            digest: DIGEST[7..].to_ascii_lowercase(),
+            size: 1000
+        })
+    );
     assert_eq!(read(""), Err(Failure::NoInstaller));
-    assert_eq!(read(&setup_asset(&github_url(), "")), Err(Failure::NoDigest));
-    let bad = format!("https://evil.example/RamazanKara/nightjar/releases/download/v4.1.0/{}", setup());
+    assert_eq!(
+        read(&setup_asset(&github_url(), "")),
+        Err(Failure::NoDigest)
+    );
+    let bad = format!(
+        "https://evil.example/RamazanKara/nightjar/releases/download/v4.1.0/{}",
+        setup()
+    );
     assert_eq!(read(&setup_asset(&bad, &d)), Err(Failure::Address(bad)));
 }
 
@@ -42,10 +91,24 @@ fn desktop_release_offer_and_asset_mapping_smoke() {
 #[ignore = "asks GitHub over the network"]
 fn asks_github() {
     let net = Native::new("Nightjar/test".into());
-    let json = check(&net, &CopyKind::Installed, "0.0.1", || true).unwrap().unwrap();
-    assert!(json.url.starts_with("https://github.com/RamazanKara/nightjar/"), "{json:?}");
-    assert!(json.asset.as_ref().is_ok_and(|a| a.size > 0 && a.digest.len() == 64), "{json:?}");
-    assert_eq!(check(&net, &CopyKind::Installed, "999.0.0", || true).unwrap(), None);
+    let json = check(&net, &CopyKind::Installed, "0.0.1", || true)
+        .unwrap()
+        .unwrap();
+    assert!(
+        json.url
+            .starts_with("https://github.com/RamazanKara/nightjar/"),
+        "{json:?}"
+    );
+    assert!(
+        json.asset
+            .as_ref()
+            .is_ok_and(|a| a.size > 0 && a.digest.len() == 64),
+        "{json:?}"
+    );
+    assert_eq!(
+        check(&net, &CopyKind::Installed, "999.0.0", || true).unwrap(),
+        None
+    );
 }
 
 /// The real download, through GitHub's real redirect, without running anything:
@@ -54,9 +117,17 @@ fn asks_github() {
 #[ignore = "downloads from GitHub over the network"]
 fn downloads_the_real_setup() {
     let net = Native::new("Nightjar/test".into());
-    let asset = check(&net, &CopyKind::Installed, "0.0.1", || true).unwrap().unwrap().asset.unwrap();
+    let asset = check(&net, &CopyKind::Installed, "0.0.1", || true)
+        .unwrap()
+        .unwrap()
+        .asset
+        .unwrap();
     let part = folder("real").join("setup.part");
-    let progress = Progress { cancel: AtomicBool::new(false), received: AtomicU64::new(0), wake: Arc::new(|| {}) };
+    let progress = Progress {
+        cancel: AtomicBool::new(false),
+        received: AtomicU64::new(0),
+        wake: Arc::new(|| {}),
+    };
     self_update::download(&net, self_update::download_host, &asset, &part, &progress).unwrap();
     assert_eq!(std::fs::metadata(&part).unwrap().len(), asset.size);
     std::fs::remove_file(&part).unwrap();
@@ -64,7 +135,11 @@ fn downloads_the_real_setup() {
 
 #[test]
 fn off_is_off_and_no_request_is_made() {
-    let updates = Updates::start(false, Arc::new(|| {}), folder("start").join("update-skipped.txt"));
+    let updates = Updates::start(
+        false,
+        Arc::new(|| {}),
+        folder("start").join("update-skipped.txt"),
+    );
     assert!(updates.pending.is_none() && updates.found.is_none());
 }
 
@@ -73,10 +148,23 @@ fn with_the_check_off_leftovers_still_go_and_nothing_is_asked() {
     let installer = Installer::new("off-leftovers");
     let part = installer.dir.join(".nightjar-update-1-2.part");
     std::fs::write(&part, b"x").unwrap();
-    std::fs::File::options().write(true).open(&part).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(7200)).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&part)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+        .unwrap();
     let count = Arc::new(Counting::default());
     let net: Arc<dyn Transport> = count.clone();
-    let updates = Updates::begin(false, CopyKind::Installed, net.clone(), Some(installer.steps(net, local)), "4.0.0", || true, Arc::new(|| {}));
+    let updates = Updates::begin(
+        false,
+        CopyKind::Installed,
+        net.clone(),
+        Some(installer.steps(net, local)),
+        "4.0.0",
+        || true,
+        Arc::new(|| {}),
+    );
     wait_until("the leftover stays", || !part.exists());
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(count.gets.load(Ordering::Relaxed), 0, "no request");
@@ -88,38 +176,75 @@ fn check_now_asks_once_when_chosen_with_the_setting_off() {
     let installer = Installer::new("check-now");
     let count = Arc::new(Counting::default());
     let digest = format!(r#","digest":"{DIGEST}""#);
-    *count.answer.lock().unwrap() = answer("v4.1.0", false, false, &setup_asset(&github_url(), &digest));
+    *count.answer.lock().unwrap() =
+        answer("v4.1.0", false, false, &setup_asset(&github_url(), &digest));
     let net: Arc<dyn Transport> = count.clone();
-    let mut updates = Updates::begin(false, CopyKind::Installed, net.clone(), Some(installer.steps(net, local)), "4.0.0", || true, Arc::new(|| {}));
+    let mut updates = Updates::begin(
+        false,
+        CopyKind::Installed,
+        net.clone(),
+        Some(installer.steps(net, local)),
+        "4.0.0",
+        || true,
+        Arc::new(|| {}),
+    );
     std::thread::sleep(Duration::from_millis(50));
-    assert_eq!(count.gets.load(Ordering::Relaxed), 0, "nothing until it is chosen");
+    assert_eq!(
+        count.gets.load(Ordering::Relaxed),
+        0,
+        "nothing until it is chosen"
+    );
     assert!(updates.check_now());
     assert!(!updates.check_now(), "one check at a time");
-    wait_until("no answer", || { updates.step(); !updates.checking() });
+    wait_until("no answer", || {
+        updates.step();
+        !updates.checking()
+    });
     assert_eq!(updates.answer(), Some(Answer::Found));
     assert_eq!(updates.answer(), None, "the answer comes once");
-    assert!(updates.found.as_ref().unwrap().asset.is_ok(), "the notice offers Update now");
+    assert!(
+        updates.found.as_ref().unwrap().asset.is_ok(),
+        "the notice offers Update now"
+    );
     assert_eq!(count.gets.load(Ordering::Relaxed), 1);
-    assert!(installer.ran().is_empty(), "nothing installs without the click");
+    assert!(
+        installer.ran().is_empty(),
+        "nothing installs without the click"
+    );
 
     // Dismissed, the notice comes back with the next check; this version is up to date.
     updates.found = None;
     assert!(updates.check_now());
-    wait_until("no second answer", || { updates.step(); !updates.checking() });
+    wait_until("no second answer", || {
+        updates.step();
+        !updates.checking()
+    });
     assert_eq!(updates.answer(), Some(Answer::Found));
     assert!(updates.found.is_some());
     *count.answer.lock().unwrap() = answer("v4.0.0", false, false, "");
     assert!(updates.check_now());
-    wait_until("no third answer", || { updates.step(); !updates.checking() });
+    wait_until("no third answer", || {
+        updates.step();
+        !updates.checking()
+    });
     assert_eq!(updates.answer(), Some(Answer::UpToDate));
-    assert_eq!(Answer::UpToDate.toast(), Some("You have the latest version"));
+    assert_eq!(
+        Answer::UpToDate.toast(),
+        Some("You have the latest version")
+    );
     *count.answer.lock().unwrap() = "<html>".into();
     assert!(updates.check_now());
-    wait_until("no fourth answer", || { updates.step(); !updates.checking() });
+    wait_until("no fourth answer", || {
+        updates.step();
+        !updates.checking()
+    });
     assert_eq!(updates.answer(), Some(Answer::Failed));
     assert_eq!(Answer::Failed.toast(), Some("Couldn’t check for updates"));
     assert_eq!(Answer::Found.toast(), None, "the notice says it");
-    assert!(matches!(updates.ui_status(), crate::ui::UpdateCheckStatus::Failed(_)));
+    assert!(matches!(
+        updates.ui_status(),
+        crate::ui::UpdateCheckStatus::Failed(_)
+    ));
 }
 
 #[test]
@@ -127,7 +252,8 @@ fn ui_status_tracks_checking_available_up_to_date_and_failure() {
     let installer = Installer::new("ui-status");
     let count = Arc::new(Counting::default());
     let digest = format!(r#","digest":"{DIGEST}""#);
-    *count.answer.lock().unwrap() = answer("v5.2.0", false, false, &setup_asset(&github_url(), &digest));
+    *count.answer.lock().unwrap() =
+        answer("v5.2.0", false, false, &setup_asset(&github_url(), &digest));
     let net: Arc<dyn Transport> = count.clone();
     let mut updates = Updates::begin(
         false,
@@ -168,10 +294,10 @@ fn a_managed_copy_has_no_check_now() {
 }
 
 #[test]
-fn user_agent_names_macos_windows_and_linux_correctly() {
-    assert_eq!(user_agent("7.0.0", "macos"), "Nightjar/7.0.0 (macOS)");
-    assert_eq!(user_agent("7.0.0", "windows"), "Nightjar/7.0.0 (Windows)");
-    assert_eq!(user_agent("7.0.0", "linux"), "Nightjar/7.0.0 (Linux)");
+fn user_agent_is_plain_nightjar_for_every_os() {
+    assert_eq!(user_agent("7.0.0", "macos"), "Nightjar");
+    assert_eq!(user_agent("7.0.0", "windows"), "Nightjar");
+    assert_eq!(user_agent("7.0.0", "linux"), "Nightjar");
 }
 
 // A local server stands in for GitHub; the real WinHTTP or ureq talks to it.
@@ -217,29 +343,56 @@ impl Fixture {
     }
 }
 
-fn serve(mut connection: std::net::TcpStream, seen: &Mutex<Vec<String>>, route: &(dyn Fn(&str, u16) -> Reply + Send + Sync), port: u16) {
+fn serve(
+    mut connection: std::net::TcpStream,
+    seen: &Mutex<Vec<String>>,
+    route: &(dyn Fn(&str, u16) -> Reply + Send + Sync),
+    port: u16,
+) {
     let mut request = Vec::new();
     let mut byte = [0u8];
     while !request.ends_with(b"\r\n\r\n") {
-        if connection.read(&mut byte).unwrap_or(0) == 0 { return; }
+        if connection.read(&mut byte).unwrap_or(0) == 0 {
+            return;
+        }
         request.push(byte[0]);
     }
     let text = String::from_utf8_lossy(&request);
     let path = text.split_whitespace().nth(1).unwrap_or("").to_owned();
     seen.lock().unwrap().push(path.clone());
     let _ = match route(&path, port) {
-        Reply::Body(body) => write!(connection, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).and_then(|()| connection.write_all(&body)),
-        Reply::Short(declared, body) => write!(connection, "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n").and_then(|()| connection.write_all(&body)),
-        Reply::Unsized(body) => write!(connection, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").and_then(|()| connection.write_all(&body)),
-        Reply::Redirect(to) => write!(connection, "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+        Reply::Body(body) => write!(
+            connection,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .and_then(|()| connection.write_all(&body)),
+        Reply::Short(declared, body) => write!(
+            connection,
+            "HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\nConnection: close\r\n\r\n"
+        )
+        .and_then(|()| connection.write_all(&body)),
+        Reply::Unsized(body) => write!(connection, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+            .and_then(|()| connection.write_all(&body)),
+        Reply::Redirect(to) => write!(
+            connection,
+            "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
         Reply::Hold(first, rest, release) => {
             let length = first.len() + rest.len();
             let receiver = release.lock().unwrap().take();
-            write!(connection, "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n")
-                .and_then(|()| connection.write_all(&first))
-                .and_then(|()| connection.flush())
-                .map(|()| { if let Some(r) = receiver { let _ = r.recv_timeout(Duration::from_secs(20)); } })
-                .and_then(|()| connection.write_all(&rest))
+            write!(
+                connection,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            )
+            .and_then(|()| connection.write_all(&first))
+            .and_then(|()| connection.flush())
+            .map(|()| {
+                if let Some(r) = receiver {
+                    let _ = r.recv_timeout(Duration::from_secs(20));
+                }
+            })
+            .and_then(|()| connection.write_all(&rest))
         }
     };
 }
@@ -250,7 +403,11 @@ fn local(url: &Url) -> bool {
 
 fn folder(name: &str) -> PathBuf {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!("nj-update-check-{}-{}-{name}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    let dir = std::env::temp_dir().join(format!(
+        "nj-update-check-{}-{}-{name}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
     // Windows reuses process ids: an earlier run's folder of the same name may still be there.
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -269,7 +426,10 @@ struct Installer {
 
 impl Installer {
     fn new(name: &str) -> Self {
-        Self { dir: folder(name), ran: Arc::default() }
+        Self {
+            dir: folder(name),
+            ran: Arc::default(),
+        }
     }
 
     fn steps(&self, net: Arc<dyn Transport>, allow: fn(&Url) -> bool) -> Steps {
@@ -302,7 +462,11 @@ impl Installer {
 
     /// No unfinished file stays behind.
     fn parts(&self) -> usize {
-        std::fs::read_dir(&self.dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".part")).count()
+        std::fs::read_dir(&self.dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".part"))
+            .count()
     }
 }
 
@@ -312,14 +476,23 @@ fn native() -> Arc<dyn Transport> {
 
 fn notice(asset: Result<Asset, Failure>, steps: Option<Steps>) -> Updates {
     Updates {
-        found: Some(Release { version: "4.1.0".into(), url: "https://github.com/RamazanKara/nightjar/releases/tag/v4.1.0".into(), asset }),
+        found: Some(Release {
+            version: "4.1.0".into(),
+            url: "https://github.com/RamazanKara/nightjar/releases/tag/v4.1.0".into(),
+            asset,
+        }),
         steps,
         ..Updates::default()
     }
 }
 
 fn asset_at(url: String, body: &[u8]) -> Asset {
-    Asset { name: setup(), url, digest: sha256(body), size: body.len() as u64 }
+    Asset {
+        name: setup(),
+        url,
+        digest: sha256(body),
+        size: body.len() as u64,
+    }
 }
 
 /// Steps until the download is over. Whether Nightjar should exit.
@@ -327,7 +500,9 @@ fn finish(updates: &mut Updates) -> bool {
     let deadline = Instant::now() + Duration::from_secs(30);
     while updates.job.is_some() {
         assert!(Instant::now() < deadline, "the download never ended");
-        if let Some(part) = updates.step() { return updates.hand_over(&part); }
+        if let Some(part) = updates.step() {
+            return updates.hand_over(&part);
+        }
         std::thread::sleep(Duration::from_millis(2));
     }
     false
@@ -346,7 +521,10 @@ fn update_now_downloads_checks_hands_over_and_exits() {
         _ => Reply::Body(served.clone()),
     });
     let installer = Installer::new("good");
-    let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(installer.steps(native(), local)));
+    let mut updates = notice(
+        Ok(asset_at(fixture.url("/setup"), &bytes)),
+        Some(installer.steps(native(), local)),
+    );
     updates.update_now();
     assert!(finish(&mut updates), "Nightjar exits for the installer");
     assert_eq!(installer.ran(), [bytes]);
@@ -373,16 +551,28 @@ fn a_tampered_download_never_runs() {
     let bytes = body();
     let mut tampered = bytes.clone();
     tampered[1000] ^= 1;
-    assert_eq!(refused(Reply::Body(tampered), |f| asset_at(f.url("/setup"), &bytes)), Failure::Digest);
+    assert_eq!(
+        refused(Reply::Body(tampered), |f| asset_at(f.url("/setup"), &bytes)),
+        Failure::Digest
+    );
 }
 
 #[test]
 fn a_truncated_download_never_runs() {
     let bytes = body();
     let half = bytes[..bytes.len() / 2].to_vec();
-    let failure = refused(Reply::Short(bytes.len() as u64, half.clone()), |f| asset_at(f.url("/setup"), &bytes));
-    assert!(matches!(failure, Failure::Size | Failure::Network(_)), "the connection ended early: {failure:?}");
-    assert_eq!(refused(Reply::Unsized(half), |f| asset_at(f.url("/setup"), &bytes)), Failure::Size, "no length to go by");
+    let failure = refused(Reply::Short(bytes.len() as u64, half.clone()), |f| {
+        asset_at(f.url("/setup"), &bytes)
+    });
+    assert!(
+        matches!(failure, Failure::Size | Failure::Network(_)),
+        "the connection ended early: {failure:?}"
+    );
+    assert_eq!(
+        refused(Reply::Unsized(half), |f| asset_at(f.url("/setup"), &bytes)),
+        Failure::Size,
+        "no length to go by"
+    );
 }
 
 #[test]
@@ -390,23 +580,48 @@ fn a_download_of_another_size_never_runs() {
     let bytes = body();
     let mut longer = bytes.clone();
     longer.push(0);
-    assert_eq!(refused(Reply::Body(longer.clone()), |f| asset_at(f.url("/setup"), &bytes)), Failure::Size, "the length says so");
-    assert_eq!(refused(Reply::Unsized(longer), |f| asset_at(f.url("/setup"), &bytes)), Failure::Size, "the bytes say so");
+    assert_eq!(
+        refused(Reply::Body(longer.clone()), |f| asset_at(
+            f.url("/setup"),
+            &bytes
+        )),
+        Failure::Size,
+        "the length says so"
+    );
+    assert_eq!(
+        refused(Reply::Unsized(longer), |f| asset_at(
+            f.url("/setup"),
+            &bytes
+        )),
+        Failure::Size,
+        "the bytes say so"
+    );
 }
 
 #[test]
 fn a_redirect_to_another_host_is_refused_unvisited() {
     let bytes = body();
-    for target in ["http://localhost:{port}/evil", "https://evil.example/evil", "https://127.0.0.1:{port}/evil"] {
+    for target in [
+        "http://localhost:{port}/evil",
+        "https://evil.example/evil",
+        "https://127.0.0.1:{port}/evil",
+    ] {
         let fixture = Fixture::start(move |path, port| match path {
             "/setup" => Reply::Redirect(target.replace("{port}", &port.to_string())),
             _ => Reply::Body(Vec::new()),
         });
         let installer = Installer::new("redirect");
-        let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(installer.steps(native(), local)));
+        let mut updates = notice(
+            Ok(asset_at(fixture.url("/setup"), &bytes)),
+            Some(installer.steps(native(), local)),
+        );
         updates.update_now();
         assert!(!finish(&mut updates));
-        assert!(matches!(updates.failure, Some(Failure::Address(_))), "{target}: {:?}", updates.failure);
+        assert!(
+            matches!(updates.failure, Some(Failure::Address(_))),
+            "{target}: {:?}",
+            updates.failure
+        );
         assert_eq!(fixture.hits(), ["/setup"], "{target}");
         assert!(installer.ran().is_empty());
     }
@@ -418,7 +633,10 @@ fn a_wrong_host_is_refused_before_connecting() {
     let fixture = Fixture::start(|_, _| Reply::Body(Vec::new()));
     let installer = Installer::new("host");
     // With the real rule, the fixture's plain local address is itself a wrong host.
-    let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(installer.steps(native(), self_update::download_host)));
+    let mut updates = notice(
+        Ok(asset_at(fixture.url("/setup"), &bytes)),
+        Some(installer.steps(native(), self_update::download_host)),
+    );
     updates.update_now();
     assert!(!finish(&mut updates));
     assert_eq!(updates.failure, Some(Failure::Address("127.0.0.1".into())));
@@ -430,7 +648,10 @@ fn a_wrong_host_is_refused_before_connecting() {
 fn a_missing_digest_refuses_on_click_and_the_link_stays() {
     let installer = Installer::new("no-digest");
     let count = Arc::new(Counting::default());
-    let mut updates = notice(Err(Failure::NoDigest), Some(installer.steps(count.clone(), local)));
+    let mut updates = notice(
+        Err(Failure::NoDigest),
+        Some(installer.steps(count.clone(), local)),
+    );
     updates.update_now();
     assert_eq!(updates.failure, Some(Failure::NoDigest));
     assert!(updates.job.is_none() && updates.step().is_none() && installer.ran().is_empty());
@@ -443,7 +664,14 @@ fn a_missing_digest_refuses_on_click_and_the_link_stays() {
 fn held_reply(bytes: &[u8]) -> (Reply, std::sync::mpsc::Sender<()>) {
     let (release, wait) = channel();
     let (first, rest) = bytes.split_at(bytes.len() / 3);
-    (Reply::Hold(first.to_vec(), rest.to_vec(), Arc::new(Mutex::new(Some(wait)))), release)
+    (
+        Reply::Hold(
+            first.to_vec(),
+            rest.to_vec(),
+            Arc::new(Mutex::new(Some(wait))),
+        ),
+        release,
+    )
 }
 
 fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -461,11 +689,21 @@ fn a_server_that_goes_silent_fails_the_download() {
     let (reply, _release) = held_reply(&bytes);
     let fixture = Fixture::start(move |_, _| reply.clone());
     let installer = Installer::new("silent");
-    let net: Arc<dyn Transport> = Arc::new(Native { agent: "Nightjar/test".into(), read_timeout: Duration::from_millis(300) });
-    let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(installer.steps(net, local)));
+    let net: Arc<dyn Transport> = Arc::new(Native::with_read_timeout(
+        "Nightjar/test".into(),
+        Duration::from_millis(300),
+    ));
+    let mut updates = notice(
+        Ok(asset_at(fixture.url("/setup"), &bytes)),
+        Some(installer.steps(net, local)),
+    );
     updates.update_now();
     assert!(!finish(&mut updates), "Nightjar stays open");
-    assert!(matches!(updates.failure, Some(Failure::Network(_))), "{:?}", updates.failure);
+    assert!(
+        matches!(updates.failure, Some(Failure::Network(_))),
+        "{:?}",
+        updates.failure
+    );
     assert_eq!(installer.parts(), 0);
     assert!(installer.ran().is_empty());
 }
@@ -476,12 +714,20 @@ fn cancel_stops_the_download_and_runs_nothing() {
     let (reply, release) = held_reply(&bytes);
     let fixture = Fixture::start(move |_, _| reply.clone());
     let installer = Installer::new("cancel");
-    let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(installer.steps(native(), local)));
+    let mut updates = notice(
+        Ok(asset_at(fixture.url("/setup"), &bytes)),
+        Some(installer.steps(native(), local)),
+    );
     updates.update_now();
     let progress = updates.job.as_ref().unwrap().progress.clone();
-    wait_until("no progress", || progress.received.load(Ordering::Relaxed) > 0);
+    wait_until("no progress", || {
+        progress.received.load(Ordering::Relaxed) > 0
+    });
     updates.cancel();
-    assert!(updates.job.is_none() && updates.failure.is_none(), "cancelling isn't a failure");
+    assert!(
+        updates.job.is_none() && updates.failure.is_none(),
+        "cancelling isn't a failure"
+    );
     let _ = release.send(());
     wait_until("the file stays", || installer.parts() == 0);
     for _ in 0..50 {
@@ -501,10 +747,15 @@ fn a_stream_starting_stops_the_download_and_nothing_runs() {
     let (reply, release) = held_reply(&bytes);
     let fixture = Fixture::start(move |_, _| reply.clone());
     let installer = Installer::new("stream");
-    let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(installer.steps(native(), local)));
+    let mut updates = notice(
+        Ok(asset_at(fixture.url("/setup"), &bytes)),
+        Some(installer.steps(native(), local)),
+    );
     updates.update_now();
     let progress = updates.job.as_ref().unwrap().progress.clone();
-    wait_until("no progress", || progress.received.load(Ordering::Relaxed) > 0);
+    wait_until("no progress", || {
+        progress.received.load(Ordering::Relaxed) > 0
+    });
     updates.hold(true);
     assert!(updates.job.is_none(), "no download next to a stream");
     let _ = release.send(());
@@ -518,7 +769,10 @@ fn update_now_does_nothing_during_a_stream() {
     let bytes = body();
     let count = Arc::new(Counting::default());
     let installer = Installer::new("streaming");
-    let mut updates = notice(Ok(asset_at("http://127.0.0.1:1/setup".into(), &bytes)), Some(installer.steps(count.clone(), local)));
+    let mut updates = notice(
+        Ok(asset_at("http://127.0.0.1:1/setup".into(), &bytes)),
+        Some(installer.steps(count.clone(), local)),
+    );
     updates.hold(true);
     updates.update_now();
     assert!(updates.job.is_none());
@@ -536,12 +790,17 @@ fn a_finished_download_is_never_handed_over_once_a_stream_started() {
     let served = bytes.clone();
     let fixture = Fixture::start(move |_, _| Reply::Body(served.clone()));
     let installer = Installer::new("finished");
-    let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(installer.steps(native(), local)));
+    let mut updates = notice(
+        Ok(asset_at(fixture.url("/setup"), &bytes)),
+        Some(installer.steps(native(), local)),
+    );
     updates.update_now();
     // The download may end before the stream's first pass of the main loop; step isn't called
     // until after that pass. The thread is done when only the job and this test hold this.
     let progress = updates.job.as_ref().unwrap().progress.clone();
-    wait_until("the download never ended", || Arc::strong_count(&progress) == 2);
+    wait_until("the download never ended", || {
+        Arc::strong_count(&progress) == 2
+    });
     updates.hold(true);
     assert!(updates.step().is_none());
     wait_until("the file stays", || installer.parts() == 0);
@@ -559,14 +818,26 @@ fn a_stream_in_another_process_stops_the_update() {
     steps.stream_elsewhere = || STREAMING.load(Ordering::SeqCst);
     let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(steps));
     updates.update_now();
-    assert_eq!(updates.failure, Some(Failure::StreamElsewhere), "it says why");
-    assert!(updates.job.is_none() && fixture.hits().is_empty(), "nothing is fetched");
-    assert!(!Failure::StreamElsewhere.is_final(), "Update now stays for after that stream");
+    assert_eq!(
+        updates.failure,
+        Some(Failure::StreamElsewhere),
+        "it says why"
+    );
+    assert!(
+        updates.job.is_none() && fixture.hits().is_empty(),
+        "nothing is fetched"
+    );
+    assert!(
+        !Failure::StreamElsewhere.is_final(),
+        "Update now stays for after that stream"
+    );
     // It starts during the download: the file goes and nothing runs.
     STREAMING.store(false, Ordering::SeqCst);
     updates.update_now();
     let progress = updates.job.as_ref().unwrap().progress.clone();
-    wait_until("the download never ended", || Arc::strong_count(&progress) == 2);
+    wait_until("the download never ended", || {
+        Arc::strong_count(&progress) == 2
+    });
     STREAMING.store(true, Ordering::SeqCst);
     assert!(updates.step().is_none(), "Nightjar stays open");
     assert_eq!(updates.failure, Some(Failure::StreamElsewhere));
@@ -585,9 +856,19 @@ fn a_setup_already_running_stops_the_hand_over() {
     let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(steps));
     updates.update_now();
     assert!(!finish(&mut updates), "Nightjar stays open");
-    assert!(matches!(updates.failure, Some(Failure::Apply(_))), "it says why: {:?}", updates.failure);
-    assert!(!updates.failure.as_ref().unwrap().is_final(), "Update now stays for afterwards");
-    assert!(installer.ran().is_empty() && !installer.marker().exists(), "no second setup, no false alarm");
+    assert!(
+        matches!(updates.failure, Some(Failure::Apply(_))),
+        "it says why: {:?}",
+        updates.failure
+    );
+    assert!(
+        !updates.failure.as_ref().unwrap().is_final(),
+        "Update now stays for afterwards"
+    );
+    assert!(
+        installer.ran().is_empty() && !installer.marker().exists(),
+        "no second setup, no false alarm"
+    );
     assert_eq!(installer.parts(), 0);
 }
 
@@ -598,23 +879,37 @@ fn nothing_runs_before_the_caller_has_saved() {
     let served = bytes.clone();
     let fixture = Fixture::start(move |_, _| Reply::Body(served.clone()));
     let installer = Installer::new("saves-first");
-    let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(installer.steps(native(), local)));
+    let mut updates = notice(
+        Ok(asset_at(fixture.url("/setup"), &bytes)),
+        Some(installer.steps(native(), local)),
+    );
     updates.update_now();
     let deadline = Instant::now() + Duration::from_secs(30);
     let part = loop {
         assert!(Instant::now() < deadline, "the download never ended");
-        if let Some(part) = updates.step() { break part; }
+        if let Some(part) = updates.step() {
+            break part;
+        }
         std::thread::sleep(Duration::from_millis(2));
     };
-    assert!(installer.ran().is_empty() && !installer.marker().exists(), "the caller's turn to save");
+    assert!(
+        installer.ran().is_empty() && !installer.marker().exists(),
+        "the caller's turn to save"
+    );
     assert_eq!(std::fs::read(&part).unwrap(), bytes);
     assert!(updates.hand_over(&part));
     assert_eq!(installer.ran(), [bytes]);
     assert!(installer.marker().exists());
 
     let launcher = include_str!("../app/launcher.rs");
-    let frame = launcher.split("self.updates.step()").nth(1).expect("the main loop steps the update");
-    let (saved, handed) = (frame.find("self.save_for_next_run()").unwrap(), frame.find("self.updates.hand_over(").unwrap());
+    let frame = launcher
+        .split("self.updates.step()")
+        .nth(1)
+        .expect("the main loop steps the update");
+    let (saved, handed) = (
+        frame.find("self.save_for_next_run()").unwrap(),
+        frame.find("self.updates.hand_over(").unwrap(),
+    );
     assert!(saved < handed, "the main loop saves first");
 }
 
@@ -655,12 +950,19 @@ impl Transport for Counting {
     fn get(&self, _: &Url, _: bool) -> Result<Response, String> {
         self.gets.fetch_add(1, Ordering::Relaxed);
         let body = self.answer.lock().unwrap().clone().into_bytes();
-        Ok(Response { status: 200, location: None, length: None, body: Box::new(std::io::Cursor::new(body)) })
+        Ok(Response {
+            status: 200,
+            location: None,
+            length: None,
+            body: Box::new(std::io::Cursor::new(body)),
+        })
     }
 }
 
 fn frame(updates: &mut Updates, ctx: &egui::Context) {
-    ctx.run_ui(egui::RawInput::default(), |ui| updates.show(ui.ctx())).textures_delta.clear();
+    ctx.run_ui(egui::RawInput::default(), |ui| updates.show(ui.ctx()))
+        .textures_delta
+        .clear();
 }
 
 #[test]
@@ -669,10 +971,15 @@ fn drawing_the_notice_never_takes_the_answer_to_exit() {
     let served = bytes.clone();
     let fixture = Fixture::start(move |_, _| Reply::Body(served.clone()));
     let installer = Installer::new("two-passes");
-    let mut updates = notice(Ok(asset_at(fixture.url("/setup"), &bytes)), Some(installer.steps(native(), local)));
+    let mut updates = notice(
+        Ok(asset_at(fixture.url("/setup"), &bytes)),
+        Some(installer.steps(native(), local)),
+    );
     updates.update_now();
     let progress = updates.job.as_ref().unwrap().progress.clone();
-    wait_until("the download never ended", || Arc::strong_count(&progress) == 2);
+    wait_until("the download never ended", || {
+        Arc::strong_count(&progress) == 2
+    });
     // egui runs a frame's closure a second time after request_discard.
     let ctx = egui::Context::default();
     frame(&mut updates, &ctx);
@@ -681,14 +988,21 @@ fn drawing_the_notice_never_takes_the_answer_to_exit() {
     assert!(updates.step().is_some(), "the main loop gets the answer");
 }
 
-fn checked(copy: CopyKind, steps: impl FnOnce(Arc<dyn Transport>) -> Option<Steps>) -> (Updates, Arc<Counting>) {
+fn checked(
+    copy: CopyKind,
+    steps: impl FnOnce(Arc<dyn Transport>) -> Option<Steps>,
+) -> (Updates, Arc<Counting>) {
     let count = Arc::new(Counting::default());
     let digest = format!(r#","digest":"{DIGEST}""#);
-    *count.answer.lock().unwrap() = answer("v4.1.0", false, false, &setup_asset(&github_url(), &digest));
+    *count.answer.lock().unwrap() =
+        answer("v4.1.0", false, false, &setup_asset(&github_url(), &digest));
     let net: Arc<dyn Transport> = count.clone();
     let steps = steps(net.clone());
     let mut updates = Updates::begin(true, copy, net, steps, "4.0.0", || true, Arc::new(|| {}));
-    wait_until("no answer", || { updates.step(); updates.found.is_some() });
+    wait_until("no answer", || {
+        updates.step();
+        updates.found.is_some()
+    });
     (updates, count)
 }
 
@@ -696,14 +1010,19 @@ fn checked(copy: CopyKind, steps: impl FnOnce(Arc<dyn Transport>) -> Option<Step
 fn the_notice_starts_nothing_without_the_click() {
     let installer = Installer::new("no-click");
     let ctx = egui::Context::default();
-    let (mut updates, count) = checked(CopyKind::Installed, |net| Some(installer.steps(net, local)));
+    let (mut updates, count) =
+        checked(CopyKind::Installed, |net| Some(installer.steps(net, local)));
     for _ in 0..20 {
         frame(&mut updates, &ctx);
         assert!(updates.step().is_none());
     }
     assert!(updates.job.is_none());
     assert!(updates.found.as_ref().unwrap().asset.is_ok());
-    assert_eq!(count.gets.load(Ordering::Relaxed), 1, "only the release question");
+    assert_eq!(
+        count.gets.load(Ordering::Relaxed),
+        1,
+        "only the release question"
+    );
     assert!(installer.ran().is_empty());
 }
 
@@ -711,7 +1030,10 @@ fn the_notice_starts_nothing_without_the_click() {
 fn a_portable_copy_only_has_the_link() {
     let ctx = egui::Context::default();
     let (mut updates, count) = checked(CopyKind::Portable, |_| None);
-    assert_eq!(updates.found.as_ref().unwrap().asset, Err(Failure::NoInstaller));
+    assert_eq!(
+        updates.found.as_ref().unwrap().asset,
+        Err(Failure::NoInstaller)
+    );
     updates.update_now();
     for _ in 0..5 {
         frame(&mut updates, &ctx);
@@ -724,15 +1046,33 @@ fn a_portable_copy_only_has_the_link() {
 #[test]
 fn a_setup_that_did_not_install_says_so_on_the_next_launch() {
     let installer = Installer::new("failed-setup");
-    let attempt = Attempt { version: "4.1.0".into(), url: "https://github.com/RamazanKara/nightjar/releases/tag/v4.1.0".into() };
+    let attempt = Attempt {
+        version: "4.1.0".into(),
+        url: "https://github.com/RamazanKara/nightjar/releases/tag/v4.1.0".into(),
+    };
     self_update::write_attempt(&installer.marker(), &attempt).unwrap();
     let count: Arc<dyn Transport> = Arc::new(Counting::default());
-    let mut updates = Updates::begin(true, CopyKind::Installed, count.clone(), Some(installer.steps(count, local)), "4.0.0", || false, Arc::new(|| {}));
+    let mut updates = Updates::begin(
+        true,
+        CopyKind::Installed,
+        count.clone(),
+        Some(installer.steps(count, local)),
+        "4.0.0",
+        || false,
+        Arc::new(|| {}),
+    );
     assert_eq!(updates.failure, Some(Failure::NotInstalled));
-    assert_eq!(updates.found.as_ref().unwrap().url, attempt.url, "the link is there");
+    assert_eq!(
+        updates.found.as_ref().unwrap().url,
+        attempt.url,
+        "the link is there"
+    );
     assert!(!installer.marker().exists(), "it says so once");
     updates.update_now();
-    assert!(updates.job.is_none(), "nothing to download until the check answers");
+    assert!(
+        updates.job.is_none(),
+        "nothing to download until the check answers"
+    );
     frame(&mut updates, &egui::Context::default());
 }
 
@@ -740,9 +1080,16 @@ fn a_setup_that_did_not_install_says_so_on_the_next_launch() {
 fn a_setup_that_did_install_says_nothing() {
     for running in ["4.1.0", "4.2.0"] {
         let installer = Installer::new("good-setup");
-        let attempt = Attempt { version: "4.1.0".into(), url: "https://github.com/RamazanKara/nightjar/releases/tag/v4.1.0".into() };
+        let attempt = Attempt {
+            version: "4.1.0".into(),
+            url: "https://github.com/RamazanKara/nightjar/releases/tag/v4.1.0".into(),
+        };
         self_update::write_attempt(&installer.marker(), &attempt).unwrap();
-        assert_eq!(failed_attempt(&installer.marker(), running), None, "{running}");
+        assert_eq!(
+            failed_attempt(&installer.marker(), running),
+            None,
+            "{running}"
+        );
         assert!(!installer.marker().exists());
     }
 }
@@ -778,7 +1125,11 @@ fn the_appimage_flow_replaces_the_file_with_the_verified_download() {
     assert!(finish(&mut updates));
     assert_eq!(std::fs::read(&target).unwrap(), bytes);
     assert!(started.load(Ordering::Relaxed));
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "only the new AppImage");
+    assert_eq!(
+        std::fs::read_dir(&dir).unwrap().count(),
+        1,
+        "only the new AppImage"
+    );
 }
 
 /// A Mac's copy out of the disk image takes seconds, so the download's thread makes it.
@@ -793,13 +1144,21 @@ fn what_would_hold_the_launcher_up_is_done_before_it_gets_the_download() {
     let mut steps = installer.steps(native(), local);
     steps.prepare = Some(Arc::new(move |part, asset, cancel| {
         let thread = std::thread::current().name().map(str::to_owned);
-        seen.lock().unwrap().push((thread, std::fs::read(part).unwrap().len() as u64 == asset.size, cancel.load(Ordering::SeqCst)));
+        seen.lock().unwrap().push((
+            thread,
+            std::fs::read(part).unwrap().len() as u64 == asset.size,
+            cancel.load(Ordering::SeqCst),
+        ));
         Ok(())
     }));
     let mut updates = notice(Ok(asset_at(fixture.url("/image"), &bytes)), Some(steps));
     updates.update_now();
     assert!(finish(&mut updates));
-    assert_eq!(*prepared.lock().unwrap(), [(Some("update-download".to_owned()), true, false)], "once, off the launcher's thread, with the whole file");
+    assert_eq!(
+        *prepared.lock().unwrap(),
+        [(Some("update-download".to_owned()), true, false)],
+        "once, off the launcher's thread, with the whole file"
+    );
     assert_eq!(installer.ran(), [bytes], "and then it is handed over");
 }
 
@@ -836,12 +1195,26 @@ fn a_failed_hand_over_stays_open_and_says_why() {
     updates.update_now();
     assert!(!finish(&mut updates));
     assert_eq!(updates.failure, Some(Failure::Apply("no".into())));
-    assert!(!installer.marker().exists(), "no false alarm on the next launch");
+    assert!(
+        !installer.marker().exists(),
+        "no false alarm on the next launch"
+    );
 }
 
 #[test]
 fn every_failure_has_words() {
-    for failure in [Failure::NoInstaller, Failure::NoDigest, Failure::Digest, Failure::Size, Failure::Address("x".into()), Failure::Network("x".into()), Failure::Apply("x".into()), Failure::Restart("x".into()), Failure::NotInstalled, Failure::StreamElsewhere] {
+    for failure in [
+        Failure::NoInstaller,
+        Failure::NoDigest,
+        Failure::Digest,
+        Failure::Size,
+        Failure::Address("x".into()),
+        Failure::Network("x".into()),
+        Failure::Apply("x".into()),
+        Failure::Restart("x".into()),
+        Failure::NotInstalled,
+        Failure::StreamElsewhere,
+    ] {
         assert!(!failure_text(&failure, "4.1.0").is_empty(), "{failure:?}");
     }
 }
@@ -856,32 +1229,174 @@ fn a_skipped_version_is_not_offered_again_and_a_newer_one_is() {
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "4.1.0");
     // The next launch finds the same release and keeps quiet about it.
     let count = Arc::new(Counting::default());
-    *count.answer.lock().unwrap() = answer("v4.1.0", false, false, &setup_asset(&github_url(), &format!(r#","digest":"{DIGEST}""#)));
+    *count.answer.lock().unwrap() = answer(
+        "v4.1.0",
+        false,
+        false,
+        &setup_asset(&github_url(), &format!(r#","digest":"{DIGEST}""#)),
+    );
     let net: Arc<dyn Transport> = count.clone();
-    let mut again = Updates::begin(true, CopyKind::Portable, net, None, "4.0.0", || true, Arc::new(|| {})).with_skip_file(file.clone());
-    wait_until("no answer", || { again.step(); again.pending.is_none() });
+    let mut again = Updates::begin(
+        true,
+        CopyKind::Portable,
+        net,
+        None,
+        "4.0.0",
+        || true,
+        Arc::new(|| {}),
+    )
+    .with_skip_file(file.clone());
+    wait_until("no answer", || {
+        again.step();
+        again.pending.is_none()
+    });
     assert!(again.found.is_none(), "a skipped version is not offered");
     // A newer one is.
     let count = Arc::new(Counting::default());
-    *count.answer.lock().unwrap() = answer("v4.2.0", false, false, &setup_asset(&github_url(), &format!(r#","digest":"{DIGEST}""#)));
+    *count.answer.lock().unwrap() = answer(
+        "v4.2.0",
+        false,
+        false,
+        &setup_asset(&github_url(), &format!(r#","digest":"{DIGEST}""#)),
+    );
     let net: Arc<dyn Transport> = count.clone();
-    let mut newer = Updates::begin(true, CopyKind::Portable, net, None, "4.0.0", || true, Arc::new(|| {})).with_skip_file(file);
-    wait_until("no answer", || { newer.step(); newer.found.is_some() });
+    let mut newer = Updates::begin(
+        true,
+        CopyKind::Portable,
+        net,
+        None,
+        "4.0.0",
+        || true,
+        Arc::new(|| {}),
+    )
+    .with_skip_file(file);
+    wait_until("no answer", || {
+        newer.step();
+        newer.found.is_some()
+    });
     assert_eq!(newer.found.as_ref().unwrap().version, "4.2.0");
 }
 
 static ONLINE: AtomicBool = AtomicBool::new(false);
 
 #[test]
-fn a_launch_before_the_network_is_up_checks_once_it_is() {
+fn a_launch_before_the_network_is_up_makes_one_attempt_and_leaves_it_to_the_next_launch() {
     let count = Arc::new(Counting::default());
-    *count.answer.lock().unwrap() = answer("v4.1.0", false, false, &setup_asset(&github_url(), &format!(r#","digest":"{DIGEST}""#)));
+    *count.answer.lock().unwrap() = answer(
+        "v4.1.0",
+        false,
+        false,
+        &setup_asset(&github_url(), &format!(r#","digest":"{DIGEST}""#)),
+    );
     let net: Arc<dyn Transport> = count.clone();
-    let mut updates = Updates::begin(true, CopyKind::Portable, net, None, "4.0.0", || ONLINE.load(Ordering::SeqCst), Arc::new(|| {}));
-    std::thread::sleep(OFFLINE_RETRY * 5);
+    ONLINE.store(false, Ordering::SeqCst);
+    let mut updates = Updates::begin(
+        true,
+        CopyKind::Portable,
+        net,
+        None,
+        "4.0.0",
+        || ONLINE.load(Ordering::SeqCst),
+        Arc::new(|| {}),
+    );
+    // No busy-wait for the network: the one attempt is skipped offline, nothing is asked.
+    std::thread::sleep(Duration::from_millis(200));
     assert!(updates.step().is_none() && updates.found.is_none());
-    assert_eq!(count.gets.load(Ordering::Relaxed), 0, "nothing asked while offline");
+    assert_eq!(
+        count.gets.load(Ordering::Relaxed),
+        0,
+        "nothing asked while offline"
+    );
     ONLINE.store(true, Ordering::SeqCst);
-    wait_until("no check once online", || { updates.step(); updates.found.is_some() });
+}
+
+#[test]
+fn an_automatic_check_inside_twelve_hours_asks_nothing_and_a_due_one_records_its_time() {
+    let file = folder("last-check").join("update-last-check.txt");
+    let now = now_ms();
+    std::fs::write(&file, now.to_string()).unwrap();
+    let count = Arc::new(Counting::default());
+    *count.answer.lock().unwrap() = answer(
+        "v4.1.0",
+        false,
+        false,
+        &setup_asset(&github_url(), &format!(r#","digest":"{DIGEST}""#)),
+    );
+    let net: Arc<dyn Transport> = count.clone();
+    let mut updates = Updates::begin_inner(
+        true,
+        CopyKind::Portable,
+        net.clone(),
+        None,
+        "4.0.0",
+        || true,
+        Arc::new(|| {}),
+        Some(file.clone()),
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(updates.step().is_none() && updates.found.is_none());
+    assert_eq!(
+        count.gets.load(Ordering::Relaxed),
+        0,
+        "checked just now: nothing asked"
+    );
+    assert_eq!(read_last_check(&file), now, "the recorded time stands");
+
+    // Older than the interval: the check runs and records its own time.
+    let old = now - nightjar_policy::update::CHECK_INTERVAL_MS - 1;
+    std::fs::write(&file, old.to_string()).unwrap();
+    let mut due = Updates::begin_inner(
+        true,
+        CopyKind::Portable,
+        net,
+        None,
+        "4.0.0",
+        || true,
+        Arc::new(|| {}),
+        Some(file.clone()),
+    );
+    wait_until("no due check", || {
+        due.step();
+        due.found.is_some()
+    });
     assert_eq!(count.gets.load(Ordering::Relaxed), 1);
+    assert!(
+        read_last_check(&file) > old,
+        "the due check recorded its time"
+    );
+}
+
+#[test]
+fn probe_tries_later_addresses_and_interleaves_families_when_first_fails() {
+    use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let live_addr = live.local_addr().unwrap();
+
+    // Bind and immediately drop a TCP listener so its port refuses connections quickly.
+    let closed_v4 = {
+        let sock = TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap()
+    };
+    let unreach_v6_a = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 1);
+    let unreach_v6_b = SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 2);
+
+    // First address(es) unreachable, live IPv4 address comes later: probe must still succeed,
+    // and ordering interleaves IPv4 ahead of a second unreachable IPv6.
+    let ordered = super::order_probe_addresses([unreach_v6_a, unreach_v6_b, closed_v4, live_addr]);
+    assert_eq!(
+        ordered,
+        vec![unreach_v6_a, closed_v4, unreach_v6_b, live_addr]
+    );
+    assert!(super::any_address_reachable(
+        [unreach_v6_a, unreach_v6_b, live_addr],
+        Duration::from_millis(200),
+    ));
+
+    // When every address refuses, returns false.
+    let all_closed = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), closed_v4.port());
+    assert!(!super::any_address_reachable(
+        [unreach_v6_a, all_closed],
+        Duration::from_millis(100),
+    ));
 }

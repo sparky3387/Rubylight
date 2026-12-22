@@ -1,5 +1,5 @@
 Adapted from MoreOrLessSoftware/moonlight-android (app/src/main/jni/vulkan and
-VulkanRendererBridge.java) at 3e6665e7d192ac5e7f639f8f8172cda04701924e.
+VulkanRendererBridge.java) at 3e6665e7d192ac5e7f639f8f8172cda04701924e (GPL-3.0).
 
 Differences from the fork, so a later sync is a diff against it rather than a copy:
 - Left out: pyrowave_decoder, pyrowave_bitstream, gpu_keep_busy, the planar and keep-busy
@@ -9,6 +9,8 @@ Differences from the fork, so a later sync is a diff against it rather than a co
   moonlight-common-c branch, upstream lacks LiGetHostTimeOnLocalClock, so li_compat stubs it.
 - frame_pacer, present_scheduler and the pacing parts of vulkan_renderer are the fork's own
   and are meant to be replaced by Nightjar's present scheduler later.
+- Nightjar's continuous-refresh front buffer acquires and presents the shared image once,
+  keeps its layout for subsequent draws and reports GPU submission without a scanout time.
 - output_format.h and shaders/hlg.glsl are Nightjar's: the swapchain choice with the window
   dataspace route for HDR10 and HLG, and HLG tone mapping, tested on the host.
 - hdr10plus_window.h is Nightjar's: HDR10+ metadata on the output window, tested on the host.

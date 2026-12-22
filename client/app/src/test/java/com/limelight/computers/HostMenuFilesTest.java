@@ -3,21 +3,14 @@ package com.limelight.computers;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 
-import android.app.Application;
-
 import com.limelight.grid.PcGridAdapter;
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.TestHosts;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 /** When a PC's menu offers Files: a paired PC that is on and whose host speaks the native API. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class HostMenuFilesTest {
     @Test
     public void aReadyOrRunningNativeHostOffersFiles() {

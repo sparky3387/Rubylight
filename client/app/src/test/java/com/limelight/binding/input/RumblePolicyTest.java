@@ -517,4 +517,20 @@ public class RumblePolicyTest {
         @Override public void rumbleTriggers(short left, short right) { calls++; }
         @Override public void controllerHaptics(int sequence, byte[] pcm) { calls++; }
     }
+
+    @Test
+    public void pureJavaRumblePolicyZeroAllocOverloadMatchesAndHasNoJniDependency() {
+        long[] out = new long[2];
+        for (RumblePolicy.Feel feel : RumblePolicy.Feel.values()) {
+            long[] expected = RumblePolicy.pwmTimings(128, feel);
+            RumblePolicy.pwmTimings(128, feel, out);
+            assertArrayEquals("pwmTimings zero-alloc mismatch for " + feel, expected, out);
+        }
+        assertEquals(RumblePolicy.Feel.STRONG, RumblePolicy.Feel.fromKey("strong"));
+        assertEquals(RumblePolicy.Feel.SUBTLE, RumblePolicy.Feel.fromKey("subtle"));
+        assertEquals(RumblePolicy.Feel.STANDARD, RumblePolicy.Feel.fromKey(null));
+        assertEquals(0, RumblePolicy.singleMotorAmplitude((short) 0, (short) 0, RumblePolicy.Feel.STANDARD, 100));
+        assertEquals(255, RumblePolicy.singleMotorAmplitude(
+                (short) 0xffff, (short) 0xffff, RumblePolicy.Feel.STANDARD, 100));
+    }
 }

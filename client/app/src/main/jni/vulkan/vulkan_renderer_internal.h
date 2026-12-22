@@ -44,8 +44,10 @@ namespace vkr {
 __attribute__((format(printf, 2, 3)))
 void recordError(int priority, const char* format, ...);
 
-// Accessor for kVideoWarpFragSpv so shaders_spv.h is compiled into a single TU.
+// Accessors for fragment SPIR-V variants so shaders_spv.h is compiled into a single TU.
 const uint32_t* warpFragShaderCode(size_t* sizeBytes);
+const uint32_t* lutFragShaderCode(size_t* sizeBytes);
+const uint32_t* warpLutFragShaderCode(size_t* sizeBytes);
 
 namespace renderer_detail {
 
@@ -134,6 +136,7 @@ inline constexpr uint32_t kWakeFrame = 1;
 inline constexpr uint32_t kWakeHdr = 2;
 inline constexpr uint32_t kWakeQuit = 4;
 inline constexpr uint32_t kWakeVsync = 8;
+inline constexpr uint32_t kWakeLut = 16;
 
 inline constexpr int kLooperIdWake = 1;
 inline constexpr int kLooperIdAlignedTimer = 2;

@@ -204,6 +204,7 @@ public class MotionSensorThreadTest {
             SensorEventListener gyro = pad.context.gyroListener;
             SensorEventListener accel = pad.context.accelListener;
             assertTrue(pad.recorded.hasListener(gyro));
+            assertFalse(pad.handler.motion.forwardingDeviceGyro());
             assertTrue(pad.recorded.hasListener(accel));
 
             Handler handler = pad.recorded.handlers.get(gyro);
@@ -465,6 +466,10 @@ public class MotionSensorThreadTest {
             assertNotNull(ctx.gyroListener);
             assertTrue("accel registered on controller SensorManager", padShadow.hasListener(ctx.accelListener));
             assertTrue("gyro registered on device SensorManager", deviceShadow.hasListener(ctx.gyroListener));
+            assertTrue(handler.motion.forwardingDeviceGyro());
+            handler.handleSetMotionEventState(ctx.controllerNumber, MoonBridge.LI_MOTION_TYPE_GYRO, (short) 0);
+            assertFalse(handler.motion.forwardingDeviceGyro());
+            assertTrue(padShadow.hasListener(ctx.accelListener));
 
             String diag = ControllerMotionBridge.formatMotionDiagnostics(
                     0x054c, 0x0ce6, true, true, true, ctx.sensorManager, ctx.gyroSensorManager, deviceSensors);

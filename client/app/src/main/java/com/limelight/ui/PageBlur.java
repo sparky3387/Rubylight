@@ -47,6 +47,7 @@ final class PageBlur {
 
     /** For a test: forces whether the user turned window blurs off in the developer options. */
     static Boolean blursOffForTest;
+    static Integer radiusForTest;
 
     // How many open windows blur each page in the app: a sheet's dialog over a sheet must not end the sheet's blur.
     private static final Map<View, Integer> pageHolds = new WeakHashMap<>();
@@ -86,6 +87,7 @@ final class PageBlur {
         if (window == null || owner == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return null;
         if (StreamGlass.overStream(owner)) return null;
         PageBlur blur = new PageBlur(window, owner);
+        if (blur.radius <= 0) return null;
         blur.refresh();
         blur.follow(window.getDecorView());
         return blur;
@@ -95,7 +97,8 @@ final class PageBlur {
         this.window = window;
         this.owner = owner;
         // The panel material's own radius: the page reads as behind the panel, at the depth its glass is drawn for.
-        radius = Math.round(GlassSpec.of(owner, "panel", GlassTier.LIVE, false).blur);
+        radius = radiusForTest != null ? radiusForTest
+                : Math.round(GlassSpec.of(owner, "panel", GlassTier.LIVE, false).blur);
     }
 
     /** Reads the tier and the system's switch again: a sheet shown a second time may find battery saver on. */

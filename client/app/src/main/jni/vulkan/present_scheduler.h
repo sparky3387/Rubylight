@@ -5,6 +5,32 @@
 
 namespace vkr {
 
+// VK_GOOGLE_display_timing gives us the low 32 bits. Pending presents span only
+// a few hundred IDs, so a backwards report is stale. Zero is always untagged,
+// including at wrap, and cannot retire earlier presents as missed.
+inline uint64_t resolvePresentId(uint32_t reported, uint64_t oldest) {
+    const uint32_t distance = reported - static_cast<uint32_t>(oldest);
+    return reported != 0 && distance < (1u << 31) ? oldest + distance : 0;
+}
+
+// Acquisition and presentation are paired. A continuous-refresh image remains
+// acquired after its first successful present. Further draws only wait for the
+// decoder, never for a new WSI signal, and have no present to consume a signal.
+// The submit arrays contain [image acquired, decoder ready], in that order.
+struct SwapchainDraw {
+    bool inPlace;
+    bool transitionToShared;
+    uint32_t firstWait;
+    uint32_t waitCount;
+    uint32_t signalCount;
+
+    static SwapchainDraw plan(bool shared, bool presented, bool decoderWait) {
+        const bool update = shared && presented;
+        const uint32_t wsi = update ? 0u : 1u;
+        return {update, shared && !presented, update ? 1u : 0u, wsi + (decoderWait ? 1u : 0u), wsi};
+    }
+};
+
 // Decides how many vsyncs after a present its image should reach the screen.
 //
 // The compositor takes a presented image at its next deadline, which on some devices falls only
@@ -64,6 +90,14 @@ public:
             delay--;
         }
         return static_cast<int>(std::clamp<int64_t>(delay, kMinDelay, kMaxDelay));
+    }
+
+    // Presenting ahead requires either VK_GOOGLE_display_timing or an active aligned shared
+    // (front-buffer) swapchain; a plain FIFO/Mailbox fallback without display timing must drop
+    // to normal pacing so it allocates 3 swapchain images instead of 6.
+    static bool shouldPresentAhead(bool hasDisplayTimingExt, bool frontBufferAligned,
+                                   bool sharedPresentActive, bool hostTimed) {
+        return (hasDisplayTimingExt || (frontBufferAligned && sharedPresentActive)) && hostTimed;
     }
 
     // Holds the delay (in vsyncs) or the guard (in ns) at a value rather than learning it, for
@@ -135,6 +169,33 @@ public:
     void onSwapchainCreated() {
         settling_ = kSettlingPresents;
         hwPhaseLocked_ = false;
+    }
+
+    // A confirmed display refresh-rate transition invalidates learned hardware scanout phase,
+    // miss/lowering windows, and guard history so pre-switch presents never skew the new mode.
+    // Restores any adaptive lowering and resets the adaptive guard to fit the new period while
+    // preserving explicit user overrides (`delayFixed_`, `guardFixed_`).
+    void onRefreshRateChanged(int64_t newPeriodNs = 0) {
+        if (loweredLast_ && !delayFixed_) {
+            undoLowering();
+        }
+        if (!guardFixed_) {
+            guardNs_ = newPeriodNs > 0
+                ? std::min(kInitialGuardNs, std::max(kMinGuardNs, newPeriodNs / 2))
+                : kInitialGuardNs;
+        }
+        settling_ = kSettlingPresents;
+        aheadSeen_ = false;
+        hwPhaseLocked_ = false;
+        hwOffsetNs_ = 0;
+        hwPhasePeriodNs_ = 0;
+        loweredLast_ = false;
+        guardBeforeLower_ = 0;
+        loweredGuardCapNs_ = 0;
+        lastReportVsyncNs_ = 0;
+        resumingPresents_ = 0;
+        resetWindows();
+        resetGuardHistory();
     }
 
     // How long before its vsync a frame presented ahead must be presented. With less time than
@@ -222,7 +283,7 @@ private:
     // frames could have made it with a guard that costs less than the vsync saved
     void considerLowering(int64_t vsyncNs, int64_t periodNs);
 
-    int delay_ = 2;
+    int delay_ = 1;
     int maxDelay_ = kMaxDelay;
     bool delayFixed_ = false;
     bool guardFixed_ = false;

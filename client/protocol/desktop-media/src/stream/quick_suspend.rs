@@ -127,14 +127,16 @@ fn say(words: Words) -> &'static str {
         }
         "refused_busy" => tr("The game is starting or stopping. Try again in a moment."),
         "refused_nothing" => tr("There is no game the PC can pause right now."),
-        _ => tr("The PC couldn’t pause or resume the game. It resumes what it paused as soon as it can."),
+        _ => tr(
+            "The PC couldn’t pause or resume the game. It resumes what it paused as soon as it can.",
+        ),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strings::{with_lang, Lang};
+    use crate::strings::{Lang, with_lang};
     use rubylight_protocol::quick_suspend::Reason;
 
     fn report(request_id: u32, state: State, reason: Reason) -> HostState {

@@ -364,7 +364,7 @@ fn the_driver_record_is_written_and_read_back_whole() {
 fn the_unattended_repair_needs_a_positive_idle_answer() {
     let idle = |counts: [&str; 3]| {
         Ok(format!(
-            "<RustHostSessionCount>{}</RustHostSessionCount><RustHostPendingSessionCount>{}</RustHostPendingSessionCount><RustHostApplicationActive>{}</RustHostApplicationActive>",
+            "<RustHostVersion>7.9.0</RustHostVersion><RustHostSessionCount>{}</RustHostSessionCount><RustHostPendingSessionCount>{}</RustHostPendingSessionCount><RustHostApplicationActive>{}</RustHostApplicationActive>",
             counts[0], counts[1], counts[2]
         ))
     };
@@ -386,17 +386,79 @@ fn the_unattended_repair_needs_a_positive_idle_answer() {
     assert!(refused(silent(), true));
     assert!(!refused(silent(), false));
     // --now refuses the same streams and a host that runs but is silent,
-    // but takes blank counts (a LAN bind_address blanks them for this
-    // PC too), which would otherwise leave that host unrepairable.
+    // but takes blank counts on a real Rust host (a LAN bind_address blanks
+    // them for this PC too), which would otherwise leave that host unrepairable.
     let by_hand = |answer: std::io::Result<String>, running| {
         ensure_idle_positive(&answer, || running, true).is_err()
     };
     assert!(by_hand(idle(["1", "0", "0"]), true));
+    assert!(by_hand(idle(["0", "1", "0"]), true));
     assert!(by_hand(idle(["0", "0", "1"]), true));
+    assert!(by_hand(idle(["1", "", ""]), true));
     assert!(by_hand(silent(), true));
     assert!(!by_hand(silent(), false));
     assert!(!by_hand(idle(["0", "0", "0"]), true));
     assert!(!by_hand(idle(["", "", ""]), true));
+    assert!(!by_hand(idle(["0", "0", ""]), true));
+    // Install/update safety (`check_idle`) still treats blank Rust host counts as busy.
+    assert!(check_idle(idle(["", "", ""]).as_deref().unwrap()).is_err());
+}
+
+#[test]
+fn repair_drivers_now_accepts_lan_bound_rust_host_with_blank_counts() -> Result<()> {
+    use std::io::{Read, Write};
+
+    let profile = tempfile::tempdir()?;
+    std::fs::write(
+        profile.path().join("sunshine.conf"),
+        "bind_address = 192.168.1.50\nport = 47989\n",
+    )?;
+    assert_eq!(
+        probe(profile.path()),
+        "192.168.1.50:47989"
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+    );
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let address = listener.local_addr()?;
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        let bodies = [
+            "HTTP/1.1 200 OK\r\n\r\n<root><RustHostVersion>7.9.0</RustHostVersion><RustHostSessionCount></RustHostSessionCount><RustHostPendingSessionCount></RustHostPendingSessionCount><RustHostApplicationActive></RustHostApplicationActive></root>",
+            "HTTP/1.1 200 OK\r\n\r\n<root><RustHostVersion>7.9.0</RustHostVersion><RustHostSessionCount>1</RustHostSessionCount><RustHostPendingSessionCount></RustHostPendingSessionCount><RustHostApplicationActive></RustHostApplicationActive></root>",
+        ];
+        for body in bodies {
+            let (mut socket, _) = listener.accept()?;
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte)?;
+                request.push(byte[0]);
+            }
+            socket.write_all(body.as_bytes())?;
+        }
+        Ok(())
+    });
+
+    let lan_blank = serverinfo(address);
+    assert!(ensure_idle_positive(&lan_blank, || true, RepairRun::Service.by_hand()).is_err());
+    ensure_idle_positive(&lan_blank, || true, RepairRun::ByHand.by_hand())?;
+    ensure_idle_positive(&lan_blank, || true, RepairRun::Repair.by_hand())?;
+
+    let lan_busy = serverinfo(address);
+    assert!(ensure_idle_positive(&lan_busy, || true, RepairRun::ByHand.by_hand()).is_err());
+
+    server.join().unwrap()?;
+    Ok(())
+}
+#[test]
+fn only_sharing_violations_count_as_driver_lock_contention() {
+    // ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33) mean a live holder.
+    assert!(lock_contended(&std::io::Error::from_raw_os_error(32)));
+    assert!(lock_contended(&std::io::Error::from_raw_os_error(33)));
+    // Anything else (missing folder, permissions) must fail at once, not spin.
+    assert!(!lock_contended(&std::io::Error::from_raw_os_error(3)));
+    assert!(!lock_contended(&std::io::Error::from_raw_os_error(5)));
 }
 #[test]
 fn a_repair_that_finds_the_driver_lock_taken_does_not_report_success() {
@@ -428,7 +490,39 @@ fn only_a_drivers_own_notes_fail_the_repair() {
 #[test]
 fn a_person_is_told_which_drivers_were_set_up_again() {
     use Driver::*;
-    let told = |repaired: Vec<Driver>, restart| DriverRepair { restart, repaired }.text();
+    let told = |repaired: Vec<Driver>, restart| {
+        DriverRepair {
+            restart,
+            repaired,
+            skipped: Vec::new(),
+        }
+        .text()
+    };
+    let skipped = DriverRepair {
+        restart: false,
+        repaired: Vec::new(),
+        skipped: vec![Display],
+    }
+    .text();
+    assert_eq!(
+        skipped,
+        "No driver was set up again. The virtual display driver was skipped: Windows does not support it, so streams use a physical display."
+    );
+    assert!(
+        !skipped.contains("The virtual display driver was set up again"),
+        "{skipped}"
+    );
+    assert!(!skipped.contains("drivers were set up again"), "{skipped}");
+    // One driver repaired and the other skipped as unsupported: both are told.
+    assert_eq!(
+        DriverRepair {
+            restart: false,
+            repaired: vec![Gamepad],
+            skipped: vec![Display],
+        }
+        .text(),
+        "The virtual gamepad driver was set up again. The virtual display driver was skipped: Windows does not support it, so streams use a physical display."
+    );
     assert_eq!(
         told(vec![Display], false),
         "The virtual display driver was set up again."
@@ -539,18 +633,25 @@ fn virtual_display_driver_is_gated_on_windows_11_23h2_build_22631() {
     let temp = tempfile::tempdir().unwrap();
     let mut notes = Vec::new();
     crate::ui::progress("test", "test", true, move |progress| {
+        // Below 23H2 the step is a reported skip now, not a silent one:
+        // one note carrying the install script's own words.
         assert_eq!(
             display_step_for_build(temp.path(), &progress, &mut notes, Some(19045)),
-            (false, 0)
+            (false, 1)
         );
-        assert!(notes.is_empty());
+        assert_eq!(notes.len(), 1);
+        assert!(
+            notes[0].contains("requires Windows 11 23H2 or later (IddCx 1.10, build 22631; this PC is on build 19045), so streams use a physical display."),
+            "{}",
+            notes[0]
+        );
         assert!(!rubylight_display_driver_for_build(
             temp.path(),
             &progress,
             &mut notes,
             Some(22621)
         ));
-        assert!(notes.is_empty());
+        assert_eq!(notes.len(), 2, "{notes:?}");
     });
 }
 #[test]
@@ -631,6 +732,7 @@ fn repair_record_is_written_only_for_executed_driver_steps() -> Result<()> {
                 restart: false,
                 own_notes: 1,
                 executed: false,
+                unsupported: false,
             }
         },
     )
@@ -653,6 +755,7 @@ fn repair_record_is_written_only_for_executed_driver_steps() -> Result<()> {
             restart: false,
             own_notes: 0,
             executed: true,
+            unsupported: false,
         },
     )?;
     assert_eq!(repair.repaired, vec![Driver::Gamepad]);
@@ -668,4 +771,281 @@ fn repair_record_is_written_only_for_executed_driver_steps() -> Result<()> {
         Some("this version already tried today")
     );
     Ok(())
+}
+#[test]
+fn an_unsupported_display_driver_is_a_reported_skip_not_a_repair() -> Result<()> {
+    // Below IddCx 1.10 no script executes: the step must not count as
+    // repaired, must not start the daily cooldown, and must say it was
+    // skipped rather than reporting success.
+    let temp = tempfile::tempdir()?;
+    let record_path = temp.path().join(REPAIR_RECORD);
+    let repair = run_repair_steps(
+        &record_path,
+        &[Driver::Display],
+        serde_json::Value::default(),
+        "1.0.0",
+        1_700_000_000,
+        |_, notes| {
+            notes.push(
+                "The virtual display driver was not installed: requires Windows 11 23H2".to_owned(),
+            );
+            DriverStepOutcome {
+                restart: false,
+                own_notes: 1,
+                executed: false,
+                unsupported: true,
+            }
+        },
+    )?;
+    assert!(repair.repaired.is_empty(), "{repair:?}");
+    assert_eq!(repair.skipped, vec![Driver::Display]);
+    let text = repair.text();
+    assert_eq!(
+        text,
+        "No driver was set up again. The virtual display driver was skipped: Windows does not support it, so streams use a physical display."
+    );
+    assert!(
+        !text.contains("The virtual display driver was set up again"),
+        "{text}"
+    );
+    assert!(!record_path.exists(), "a skip writes no repair record");
+    Ok(())
+}
+
+#[test]
+fn gamepad_post_install_restarts_and_settles_when_driver_package_changed_in_place() {
+    use std::collections::VecDeque;
+
+    let before = GamepadDeviceSnapshot {
+        instance_id: r"ROOT\SYSTEM\0002".into(),
+        driver_key: Some(r"{4d36e97d-e325-11ce-bfc1-08002be10318}\0010".into()),
+        started: true,
+        disabled: false,
+        restart_required: false,
+        interface_present: true,
+    };
+    let after_upgrade = GamepadDeviceSnapshot {
+        instance_id: r"ROOT\SYSTEM\0002".into(),
+        driver_key: Some(r"{4d36e97d-e325-11ce-bfc1-08002be10318}\0011".into()),
+        started: true,
+        disabled: false,
+        restart_required: false,
+        interface_present: true,
+    };
+    assert_eq!(
+        gamepad_post_install_action(Some(&before), Some(&after_upgrade)),
+        GamepadPostInstallAction::RestartAndSettle(r"ROOT\SYSTEM\0002".into())
+    );
+
+    let mut snapshots = VecDeque::from([
+        Some(after_upgrade.clone()),
+        Some(GamepadDeviceSnapshot {
+            started: false,
+            interface_present: false,
+            ..after_upgrade.clone()
+        }),
+        Some(GamepadDeviceSnapshot {
+            started: true,
+            interface_present: false,
+            ..after_upgrade.clone()
+        }),
+        Some(after_upgrade),
+    ]);
+    let mut restarted = Vec::new();
+    let mut sleeps = 0usize;
+    let outcome = settle_gamepad_device_with(
+        Some(&before),
+        || snapshots.pop_front().flatten(),
+        |id| {
+            restarted.push(id.to_owned());
+            Ok(0)
+        },
+        |_| sleeps += 1,
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+    );
+    assert_eq!(outcome, SettleOutcome::Ready);
+    assert_eq!(restarted, vec![r"ROOT\SYSTEM\0002".to_owned()]);
+    assert_eq!(sleeps, 2);
+}
+
+#[test]
+fn gamepad_post_install_propagates_pending_restart_from_devnode_or_pnputil_3010() {
+    let before = GamepadDeviceSnapshot {
+        instance_id: r"ROOT\SYSTEM\0002".into(),
+        driver_key: Some(r"{4d36e97d-e325-11ce-bfc1-08002be10318}\0010".into()),
+        started: true,
+        disabled: false,
+        restart_required: false,
+        interface_present: true,
+    };
+    let pending_reboot = GamepadDeviceSnapshot {
+        restart_required: true,
+        ..before.clone()
+    };
+    assert_eq!(
+        gamepad_post_install_action(Some(&before), Some(&pending_reboot)),
+        GamepadPostInstallAction::RestartRequired
+    );
+    let mut restarted = false;
+    assert_eq!(
+        settle_gamepad_device_with(
+            Some(&before),
+            || Some(pending_reboot.clone()),
+            |_| {
+                restarted = true;
+                Ok(0)
+            },
+            |_| {},
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        ),
+        SettleOutcome::RestartRequired
+    );
+    assert!(!restarted);
+
+    let upgraded = GamepadDeviceSnapshot {
+        driver_key: Some(r"{4d36e97d-e325-11ce-bfc1-08002be10318}\0011".into()),
+        ..before.clone()
+    };
+    assert_eq!(
+        settle_gamepad_device_with(
+            Some(&before),
+            || Some(upgraded.clone()),
+            |_| Ok(3010),
+            |_| {},
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        ),
+        SettleOutcome::RestartRequired
+    );
+}
+
+#[test]
+fn gamepad_post_install_skips_restart_when_unchanged_and_already_settled_or_disabled() {
+    let settled = GamepadDeviceSnapshot {
+        instance_id: r"ROOT\SYSTEM\0002".into(),
+        driver_key: Some(r"{4d36e97d-e325-11ce-bfc1-08002be10318}\0010".into()),
+        started: true,
+        disabled: false,
+        restart_required: false,
+        interface_present: true,
+    };
+    assert_eq!(
+        gamepad_post_install_action(Some(&settled), Some(&settled)),
+        GamepadPostInstallAction::Ready
+    );
+    let disabled = GamepadDeviceSnapshot {
+        started: false,
+        disabled: true,
+        interface_present: false,
+        ..settled.clone()
+    };
+    assert_eq!(
+        gamepad_post_install_action(Some(&settled), Some(&disabled)),
+        GamepadPostInstallAction::None
+    );
+    let mut restarted = false;
+    assert_eq!(
+        settle_gamepad_device_with(
+            Some(&settled),
+            || Some(settled.clone()),
+            |_| {
+                restarted = true;
+                Ok(0)
+            },
+            |_| {},
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        ),
+        SettleOutcome::Ready
+    );
+    assert!(!restarted);
+    assert_eq!(
+        settle_gamepad_device_with(
+            Some(&settled),
+            || Some(disabled.clone()),
+            |_| {
+                restarted = true;
+                Ok(0)
+            },
+            |_| {},
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+        ),
+        SettleOutcome::Unconfirmed
+    );
+    assert!(!restarted);
+}
+
+#[test]
+fn gamepad_settle_returns_unconfirmed_on_timeout_or_missing_devnode_and_gates_legacy_removal() {
+    let before = GamepadDeviceSnapshot {
+        instance_id: r"ROOT\SYSTEM\0002".into(),
+        driver_key: Some(r"{4d36e97d-e325-11ce-bfc1-08002be10318}\0010".into()),
+        started: true,
+        disabled: false,
+        restart_required: false,
+        interface_present: true,
+    };
+
+    // 1. Missing post-install devnode -> Unconfirmed (NOT Ready).
+    assert_eq!(
+        settle_gamepad_device_with(
+            Some(&before),
+            || None,
+            |_| unreachable!("must not restart a missing devnode"),
+            |_| {},
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+        ),
+        SettleOutcome::Unconfirmed
+    );
+
+    // 2. Settle timeout while interface never becomes present -> Unconfirmed (NOT Ready).
+    let unsettled = GamepadDeviceSnapshot {
+        interface_present: false,
+        ..before.clone()
+    };
+    let mut sleeps = 0usize;
+    assert_eq!(
+        settle_gamepad_device_with(
+            Some(&before),
+            || Some(unsettled.clone()),
+            |_| unreachable!("WaitToSettle should not restart"),
+            |_| sleeps += 1,
+            Duration::from_secs(1),
+            Duration::from_millis(500),
+        ),
+        SettleOutcome::Unconfirmed
+    );
+    assert_eq!(sleeps, 2);
+
+    // 3. Legacy gamepad removal policy across all 3 tri-state outcomes:
+    //    only Ready removes legacy; Unconfirmed and RestartRequired preserve it.
+    assert!(should_remove_legacy_gamepad(
+        false,
+        false,
+        SettleOutcome::Ready
+    ));
+    assert!(!should_remove_legacy_gamepad(
+        false,
+        false,
+        SettleOutcome::Unconfirmed
+    ));
+    assert!(!should_remove_legacy_gamepad(
+        false,
+        false,
+        SettleOutcome::RestartRequired
+    ));
+    assert!(!should_remove_legacy_gamepad(
+        true,
+        false,
+        SettleOutcome::Ready
+    ));
+    assert!(!should_remove_legacy_gamepad(
+        false,
+        true,
+        SettleOutcome::Ready
+    ));
 }

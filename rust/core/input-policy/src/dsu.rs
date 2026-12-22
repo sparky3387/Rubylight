@@ -377,14 +377,15 @@ impl Pad {
                     let t = self.touches[i].as_mut().unwrap();
                     (t.x, t.y) = (x, y);
                 } else if let Some(i) = self.touches.iter().position(Option::is_none) {
-                    // A new contact gets a new id, as a DualShock 4's does.
-                    self.touches[i] = Some(Touch {
-                        pointer,
-                        id: self.next_touch_id,
-                        x,
-                        y,
-                    });
-                    self.next_touch_id = self.next_touch_id.wrapping_add(1);
+                    // A new contact gets a new id, as a DualShock 4's does, skipping
+                    // the ids of contacts still held: the counter wraps after 256
+                    // contacts and would otherwise reissue a held contact's id.
+                    let mut id = self.next_touch_id;
+                    while self.touches.iter().flatten().any(|held| held.id == id) {
+                        id = id.wrapping_add(1);
+                    }
+                    self.touches[i] = Some(Touch { pointer, id, x, y });
+                    self.next_touch_id = id.wrapping_add(1);
                 }
             }
             _ => {}
@@ -466,48 +467,76 @@ impl Slots {
             .position(|o| o.as_ref().is_some_and(|(s, i)| s == session && *i == id))
     }
 
-    /// Applies an input of `session`; returns the slot that changed. A
-    /// controller takes the first free slot when it arrives or first sends
-    /// state, and leaves its slot when its client drops it from the active
-    /// mask; one beyond the four gets none.
-    pub fn apply(&mut self, session: &str, input: &Input, motion_us: u64) -> Option<u8> {
+    /// Applies an input of `session` and returns the bitmask of slots that
+    /// changed (`1 << slot`). Every slot owned by `session` whose bit is
+    /// cleared in `active` is released, and a newly active controller takes the
+    /// first free slot; one beyond the four gets none.
+    pub fn apply_mask(&mut self, session: &str, input: &Input, motion_us: u64) -> u8 {
         let id = match *input {
             Input::Controller { id, active, .. } => {
-                let id = u8::try_from(id).ok()?;
-                if id >= 16 || active & (1 << id) == 0 {
-                    let slot = self.find(session, id)?;
-                    self.owners[slot] = None;
-                    self.pads[slot] = Pad::default();
-                    return Some(slot as u8);
+                let mut changed = 0u8;
+                for (slot, owner) in self.owners.iter_mut().enumerate() {
+                    if let Some((owner_session, cid)) = owner
+                        && owner_session == session
+                        && (*cid >= 16 || active & (1 << *cid) == 0)
+                    {
+                        *owner = None;
+                        self.pads[slot] = Pad::default();
+                        changed |= 1 << slot;
+                    }
                 }
-                id
+                let Ok(id) = u8::try_from(id) else {
+                    return changed;
+                };
+                if id >= 16 || active & (1 << id) == 0 {
+                    return changed;
+                }
+                return changed | self.apply_active_slot(session, id, input, motion_us);
             }
             Input::Arrival { id, .. } => id,
             Input::ControllerTouch { id, .. }
             | Input::Motion { id, .. }
             | Input::Battery { id, .. } => {
-                let slot = self.find(session, id)?;
-                return self.pads[slot]
-                    .apply(input, motion_us)
-                    .then_some(slot as u8);
+                let Some(slot) = self.find(session, id) else {
+                    return 0;
+                };
+                return if self.pads[slot].apply(input, motion_us) {
+                    1 << slot
+                } else {
+                    0
+                };
             }
-            _ => return None,
+            _ => return 0,
         };
-        let slot = match self.find(session, id) {
-            Some(slot) => slot,
-            None => {
-                let slot = self.owners.iter().position(Option::is_none)?;
-                self.owners[slot] = Some((session.to_owned(), id));
-                self.pads[slot] = Pad::default();
-                if !matches!(input, Input::Arrival { .. }) {
-                    self.pads[slot].apply(input, motion_us);
-                }
-                return Some(slot as u8);
+        self.apply_active_slot(session, id, input, motion_us)
+    }
+
+    fn apply_active_slot(&mut self, session: &str, id: u8, input: &Input, motion_us: u64) -> u8 {
+        let Some(slot) = self.find(session, id) else {
+            let Some(slot) = self.owners.iter().position(Option::is_none) else {
+                return 0;
+            };
+            self.owners[slot] = Some((session.to_owned(), id));
+            self.pads[slot] = Pad::default();
+            if !matches!(input, Input::Arrival { .. }) {
+                self.pads[slot].apply(input, motion_us);
             }
+            return 1 << slot;
         };
-        self.pads[slot]
-            .apply(input, motion_us)
-            .then_some(slot as u8)
+        if self.pads[slot].apply(input, motion_us) {
+            1 << slot
+        } else {
+            0
+        }
+    }
+
+    /// Applies an input of `session`; returns a slot that changed, if any. A
+    /// controller takes the first free slot when it arrives or first sends
+    /// state, and leaves its slot when its client drops it from the active
+    /// mask; one beyond the four gets none.
+    pub fn apply(&mut self, session: &str, input: &Input, motion_us: u64) -> Option<u8> {
+        let mask = self.apply_mask(session, input, motion_us);
+        (mask != 0).then(|| mask.trailing_zeros() as u8)
     }
 
     /// Frees every slot of a session that ended; returns them.
@@ -583,8 +612,9 @@ impl Clients {
 
     /// The clients that want `slot`'s pad data; drops those that stopped asking.
     pub fn subscribers(&mut self, slot: u8, now: Instant) -> Vec<SocketAddr> {
-        let fresh =
-            |at: &Option<Instant>| at.is_some_and(|at| now.duration_since(at) < CLIENT_TIMEOUT);
+        let fresh = |at: &Option<Instant>| {
+            at.is_some_and(|at| now.saturating_duration_since(at) < CLIENT_TIMEOUT)
+        };
         self.prune(now);
         let address = mac(slot);
         self.clients
@@ -602,7 +632,7 @@ impl Clients {
 
     /// Drops clients whose every registration timed out.
     pub fn prune(&mut self, now: Instant) {
-        let fresh = |at: &Instant| now.duration_since(*at) < CLIENT_TIMEOUT;
+        let fresh = |at: &Instant| now.saturating_duration_since(*at) < CLIENT_TIMEOUT;
         self.clients.retain(|_, c| {
             c.macs.retain(|(_, at)| fresh(at));
             c.all.as_ref().is_some_and(fresh)

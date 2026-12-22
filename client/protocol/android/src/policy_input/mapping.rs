@@ -5,12 +5,11 @@ use jni::objects::{JClass, JIntArray};
 use jni::sys::{JNI_FALSE, jboolean, jbyte, jint, jlong};
 use nightjar_policy::controller::mapping::{
     apply_emulated_combos_on_down, apply_emulated_combos_on_up, apply_usb_clickpad,
-    button_down_step, button_up_step, flip_face_buttons, held_buttons, is_handled_gamepad_key,
-    normalize_mapped_target, remap_key_event,
+    button_down_step, button_up_step, flip_face_buttons, held_buttons, normalize_mapped_target,
+    remap_key_event,
 };
 
 use super::write_ints;
-use crate::policy::jbool;
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
@@ -60,21 +59,6 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_normaliz
     target: jint,
 ) -> jint {
     normalize_mapped_target(target).unwrap_or(0)
-}
-
-#[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_isHandledGamepadKey(
-    _: JNIEnv,
-    _: JClass,
-    key_code: jint,
-    scan_code: jint,
-    has_paddles: jboolean,
-) -> jboolean {
-    jbool(is_handled_gamepad_key(
-        key_code,
-        scan_code,
-        has_paddles != JNI_FALSE,
-    ))
 }
 
 #[unsafe(no_mangle)]

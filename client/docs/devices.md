@@ -98,31 +98,35 @@ Still to measure:
 
 ## HEVC low-latency compatibility
 
-If HEVC video stutters or freezes, set **Settings → Advanced → Low-latency decoding → Customize → HEVC low-latency flags** to **Off**. The setting has three values:
+If HEVC video looks like a slideshow from the start, open **Settings → Advanced**, expand **More settings** and find **HEVC low-latency flags** under **Compatibility**. If Nightjar already tells you it turned off the flags automatically, leave **Auto** selected. Otherwise try **Off** and reconnect.
+
+If video freezes after several minutes of smooth playback, save a problem report and note the time of the freeze before changing settings.
 
 | Value | Effect |
 | --- | --- |
-| **Auto** (default) | Uses the flags on every HEVC decoder except the newer Amlogic decoders (`c2.amlogic`) outside Fire TV, which configure normally and then show about one frame per second. Also disables HEVC reference-frame invalidation there and notifies once on stream start. Older `omx.amlogic` decoders and every Fire TV keep the flags. |
-| **On** | Uses the flags on every HEVC decoder, for firmware that has fixed the problem. |
+| **Auto** (default) | On non-Fire TV Amlogic Codec2 decoders (`c2.amlogic`), skips the optional HEVC low-latency flags and disables HEVC reference-frame invalidation (RFI). Nightjar shows a notice when this applies. Fire TV and older `omx.amlogic` decoders keep their usual low-latency settings. |
+| **On** | Requests low-latency flags even on affected Amlogic decoders. This can also re-enable HEVC RFI where supported. |
 | **Off** | Omits Android's and the vendors' optional low-latency flags for HEVC, in streams and in the decoder benchmark, and disables HEVC reference-frame invalidation. |
 
-The setting affects HEVC only; H.264 and AV1 are unchanged. Decoder performance hints have their own setting and fall back automatically when a decoder rejects them. While HEVC flags are off, the **Low-latency decoding** switch shows **Partly off**. Fire TV 3 (AFTN) on Fire OS 6 keeps the `vdec-lowlatency` compatibility flag in every case, because its Amlogic OMX decoder otherwise produces no HEVC frames; the Debug overlay shows that flag, while other decoders report their low-latency options as off.
+On an affected `c2.amlogic` decoder outside Fire TV, **Auto** and **Off** already have the same effect. Check the decoder name, **Tuning keys applied** and the RFI status in the problem report. A line showing only `priority=0` means Nightjar requested real-time scheduling without the optional low-latency flags. Nightjar retries without that hint if the decoder rejects it. The separate **Phone performance hints** switch affects CPU scheduling.
 
-Changing the setting discards earlier decoder benchmark results; return to the home screen after a stream to measure again. If **Off** does not improve playback, set it back to **Auto**.
+The HEVC setting leaves H.264 and AV1 unchanged. Fire TV 3 (AFTN) on Fire OS 6 always keeps `vdec-lowlatency` because its Amlogic OMX decoder otherwise returns no HEVC frames.
 
-Two third-party reports describe the same problem. The [Moonlight HEVC fix](https://github.com/Viktsolovevwork278/moonlight-android-hevc-fix/releases/tag/v1.0.0) reports slideshow-like playback with normal FPS statistics on the Xiaomi TV Stick MiTV-AYFR0 (Android TV 14, `c2.amlogic.hevc.decoder`), fixed for 1920×1080 at 60 FPS by omitting the options. A [Homatics S905X5M report](https://github.com/sven253/artemis-moonlight-android-hevc-fix#hevc-low-latency-options) identifies Android's low-latency flag as the cause on that firmware. Neither establishes a fix for every Amlogic chip, which is why measurements from more devices matter.
+Changing the HEVC setting discards earlier decoder benchmark results. Return to the home screen after a stream to measure again. If **Off** does not improve playback, restore **Auto**.
+
+Two reports describe slideshow-like playback from the start. The [Moonlight HEVC fix](https://github.com/Viktsolovevwork278/moonlight-android-hevc-fix/releases/tag/v1.0.0) reports a normal frame rate in the overlay despite the slideshow on the Xiaomi TV Stick MiTV-AYFR0 (Android TV 14, `c2.amlogic.hevc.decoder`). Omitting the options restored smooth 1080p60 playback in that test. A [Homatics S905X5M report](https://github.com/sven253/artemis-moonlight-android-hevc-fix#hevc-low-latency-options) identifies Android's low-latency flag as the cause on that firmware. Neither establishes a fix for every Amlogic chip, which is why measurements from more devices matter.
 
 ## Candidate per-chip changes
 
-Nightjar sets Android's standard low-latency flag and every vendor low-latency key a decoder declares (Qualcomm, Exynos and Tensor, Kirin, Amlogic, MediaTek Codec2 and NVIDIA keys), plus the MediaTek and Amazon `vdec-lowlatency` option on their older OMX decoders, subject to the [HEVC setting](#hevc-low-latency-compatibility) and the other decoder settings. With **Decoder performance hints** on (the default), Snapdragon decoders (except on Adreno 620 devices), NVIDIA Tegra and MediaTek decoders get the maximum operating rate, and other decoders the realtime priority hint. The decoder benchmark applies the same settings.
+Nightjar selects [decoder options](decoder-flags.md) automatically. The [HEVC setting](#hevc-low-latency-compatibility) controls the low-latency flags. The decoder can still receive a scheduling hint such as a requested operating rate or real-time priority. Check the applied keys in the problem report to see which options the decoder accepted.
 
-**Settings → Advanced → Compatibility → Chipset tuning**, off by default, adds two options on the first configure attempt only: `vdec-lowlatency` on MediaTek `c2.mtk` decoders, and on Exynos decoders the operating rate the decoder declares for the stream size, together with the realtime priority hint. The ideas below need measurements before any further tuning ships:
+On the first configuration attempt, Nightjar can try `vdec-lowlatency` on MediaTek Codec2 AVC and HEVC decoders and an operating rate based on the stream size on Exynos. To compare these options, use test builds that differ only in the option being measured.
 
 | Chip family | What to measure | How to tell |
 | --- | --- | --- |
-| MediaTek Dimensity (Codec2 decoders) | Decode time with and without **Chipset tuning**; whether the CPU boost key changes decode time on a cool and on a warm device. | Decode time from a stream's statistics with and without, several runs each; the decoder benchmark (`medianDecodeMs`) always runs without it. |
-| Samsung Exynos and Google Tensor | Whether **Chipset tuning**'s declared operating rate behaves better than the realtime priority hint alone on Exynos; Tensor's `c2.google` decoders get their declared rate without it. A maximum operating rate has crashed decoders on other chips, so it stays opt-in. | The Debug overlay decode timing during a 120 FPS stream, with and without; the decoder benchmark runs without it. |
-| Amlogic TV boxes | Whether the HEVC reference-frame and low-latency workarounds that apply to Fire TV also suit Google TV and Xiaomi boxes. | `medianDecodeMs` for HEVC and AV1; whether the stream shows frames at all. |
+| MediaTek Dimensity (Codec2 decoders) | Whether the CPU boost key changes decode time on a cool and on a warm device. | Compare several streams at the same resolution and frame rate with and without the key. |
+| Samsung Exynos and Google Tensor | Whether a requested operating rate improves on the real-time priority hint alone. | Compare the Debug overlay decode timing during the same 120 FPS stream on each build. |
+| Amlogic TV boxes | Whether HEVC starts smoothly and keeps producing pictures over a longer session. | Record the model, decoder, applied keys, RFI status and timestamps of any warnings about inputs with zero outputs. |
 | MediaTek Pentonic TVs | Whether a different frame pacing mode stops the compositor from dropping frames. This is a display problem, not a decoder one. | `frameIntervalMs` in the latency test and estimated display drops in the Debug overlay. |
 | Android TV audio | Audio delay on Android TV 14, which these tools do not measure. | A camera or an audio-video sync test against the host. |
 

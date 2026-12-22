@@ -2,5 +2,6 @@
 
 mod heartbeat;
 mod live;
+mod offered_mode;
 mod routing;
 mod sharing;

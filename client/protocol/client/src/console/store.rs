@@ -4,10 +4,11 @@
 
 use crate::hosts::io::{dir_lock, file_lock, GuardedJsonFile, write_atomic};
 use nightjar_policy::console::{
-    parse_favourites, set_hidden_strict, toggle_favourite, Favourite, Recent, ANDROID_RECENT_LIMIT,
+    hidden::install_key, parse_favourites, reconcile_starred, set_hidden_strict, toggle_favourite,
+    Favourite, Recent, Source, ANDROID_RECENT_LIMIT,
 };
 use nightjar_policy::http::NativeLibrary;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -91,11 +92,13 @@ impl LibraryCacheStore {
             return Ok(());
         }
         let _guard = self.lock.lock().map_err(|_| "lock poisoned".to_owned())?;
-        let envelope = serde_json::json!({
-            "fetched_ms": fetched_ms,
-            "library": lib,
-            "features": features,
-        });
+        #[derive(serde::Serialize)]
+        struct Envelope<'a> {
+            features: &'a [String],
+            fetched_ms: u64,
+            library: &'a NativeLibrary,
+        }
+        let envelope = Envelope { features, fetched_ms, library: lib };
         let json = serde_json::to_vec(&envelope).map_err(|e| e.to_string())?;
         atomic_write(&self.path_for(host_id), &json)
     }
@@ -144,7 +147,7 @@ fn parse_cached_entry(text: &str) -> Option<(NativeLibrary, u64, Vec<String>)> {
     let mut val: serde_json::Value = serde_json::from_str(text).ok()?;
     if let Some(inner) = val.get_mut("library") {
         ensure_library_revision(inner);
-        let lib = serde_json::from_value::<NativeLibrary>(inner.clone()).ok()?;
+        let lib = NativeLibrary::from_json(inner.take()).ok()?;
         let fetched_ms = val.get("fetched_ms").and_then(|v| v.as_u64()).unwrap_or(0);
         let features = val
             .get("features")
@@ -158,7 +161,7 @@ fn parse_cached_entry(text: &str) -> Option<(NativeLibrary, u64, Vec<String>)> {
         Some((lib, fetched_ms, features))
     } else {
         ensure_library_revision(&mut val);
-        let lib = serde_json::from_value::<NativeLibrary>(val).ok()?;
+        let lib = NativeLibrary::from_json(val).ok()?;
         Some((lib, 0, Vec::new()))
     }
 }
@@ -302,6 +305,18 @@ impl FavouritesStore {
         self.read_locked()
     }
 
+    /// Keep a concurrent toggle from being overwritten by a stale repair.
+    pub(super) fn for_sources(&self, sources: &[Source<'_>]) -> Vec<Favourite> {
+        let Ok(_guard) = self.file.try_lock() else { return self.list() };
+        let list = self.read_locked();
+        if let Some(repaired) = reconcile_starred(&list, sources) {
+            let _ = self.write_locked(&repaired);
+            repaired
+        } else {
+            list
+        }
+    }
+
     pub fn toggle(&self, entry: Favourite) -> Result<bool, String> {
         let _guard = self.file.try_lock()?;
         let mut list = self.read_locked();
@@ -408,8 +423,7 @@ fn read_favourites_guarded(file: &GuardedJsonFile, bak_path: Option<&Path>) -> V
             bak_ok = fs::write(bak, text.as_bytes()).is_ok();
         }
     }
-    if let Err(e) = serde_json::from_str::<serde_json::Value>(&text)
-        && !bak_ok
+    if damaged && !bak_ok && let Err(e) = serde_json::from_str::<serde_json::Value>(&text)
     {
         file.mark_unreadable(&e);
         return Vec::new();
@@ -599,6 +613,39 @@ impl HiddenStore {
         Ok(())
     }
 
+    /// Read and repair all hosts under one file lock. A snapshot only needs the
+    /// resulting keys, not a second file read and a set of app numbers per PC.
+    pub(super) fn for_sources(&self, sources: &[Source<'_>]) -> Vec<Favourite> {
+        let Ok(_guard) = self.file.try_lock() else { return self.list() };
+        let mut list = self.read_locked();
+        let mut changed = false;
+        for source in sources {
+            let host = source.unique_id;
+            if !source.paired || host.is_empty() || !list.iter().any(|item| item.host == host) {
+                continue;
+            }
+            let Some(library) = source.library else { continue };
+            // Only unique IDs with nonzero app numbers can repair a hidden key.
+            let mut unique = HashMap::with_capacity(library.games.len());
+            for game in &library.games {
+                if !game.install_id.is_empty() && game.app_id != 0 {
+                    unique.entry(install_key(&game.install_id))
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(game));
+                }
+            }
+            let lookup = |id: &str| {
+                unique.get(install_key(id).as_ref()).copied().flatten().map(|g| g.app_id)
+            };
+            let games = unique.values().flatten().map(|g| (g.install_id.as_str(), g.app_id));
+            changed |= follow_ids(&mut list, host, lookup, games);
+        }
+        if changed && self.write_locked(&list).is_err() {
+            return self.read_locked();
+        }
+        list
+    }
+
     pub fn following(
         &self,
         host_id: &str,
@@ -606,48 +653,24 @@ impl HiddenStore {
     ) -> Result<BTreeSet<u32>, String> {
         let _guard = self.file.try_lock()?;
         let mut list = self.read_locked();
-        let mut changed = false;
 
-        let lookup = |stable_id: &str| -> Option<u32> {
+        // Preserve exact matches first, then the first case-insensitive match in
+        // map order. Most hosts never need the second index.
+        let folded = std::cell::OnceCell::new();
+        let lookup = |stable_id: &str| {
             games.get(stable_id).copied().or_else(|| {
-                games
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(stable_id))
-                    .map(|(_, &v)| v)
+                folded.get_or_init(|| {
+                    let mut ids = HashMap::with_capacity(games.len());
+                    for (id, &app) in games {
+                        ids.entry(install_key(id)).or_insert(app);
+                    }
+                    ids
+                }).get(install_key(stable_id).as_ref()).copied()
             })
         };
 
-        for entry in &mut list {
-            if entry.host != host_id || entry.install_id.is_empty() {
-                continue;
-            }
-            if let Some(now) = lookup(&entry.install_id)
-                && now != 0
-                && entry.app_id != now
-            {
-                entry.app_id = now;
-                changed = true;
-            }
-        }
-
-        for (stable_id, &app_id) in games {
-            if stable_id.is_empty() || app_id == 0 {
-                continue;
-            }
-            let already_known = list.iter().any(|f| {
-                f.host == host_id && f.install_id.eq_ignore_ascii_case(stable_id)
-            });
-            if !already_known
-                && let Some(bare) = list
-                    .iter_mut()
-                    .find(|f| f.host == host_id && f.install_id.is_empty() && f.app_id == app_id)
-            {
-                bare.install_id = stable_id.clone();
-                changed = true;
-            }
-        }
-
-        if changed {
+        let games = games.iter().map(|(id, &app)| (id.as_str(), app));
+        if follow_ids(&mut list, host_id, lookup, games) {
             self.write_locked(&list)?;
         }
 
@@ -668,13 +691,13 @@ impl HiddenStore {
         let _guard = self.file.try_lock()?;
         let mut list = self.read_locked();
         let before = list.len();
+        let shown: HashSet<_> = shown.iter().copied().collect();
         list.retain(|f| !(f.host == host_id && shown.contains(&f.app_id)));
         let mut changed = list.len() != before;
+        let mut ids: BTreeSet<_> = list.iter().filter(|f| f.host == host_id && f.app_id > 0)
+            .map(|f| f.app_id).collect();
         for &app_id in hidden {
-            if app_id == 0 {
-                continue;
-            }
-            if !list.iter().any(|f| f.host == host_id && f.app_id == app_id) {
+            if app_id != 0 && ids.insert(app_id) {
                 list.push(Favourite {
                     host: host_id.to_owned(),
                     install_id: String::new(),
@@ -687,12 +710,52 @@ impl HiddenStore {
         if changed {
             self.write_locked(&list)?;
         }
-        Ok(list
-            .into_iter()
-            .filter(|f| f.host == host_id && f.app_id > 0)
-            .map(|f| f.app_id)
-            .collect())
+        Ok(ids)
     }
+}
+
+/// Match saved install IDs first, then upgrade legacy app numbers in saved order.
+/// Only bare keys need the candidates sorted by their original ID spelling.
+fn follow_ids<'a>(
+    list: &mut [Favourite],
+    host: &str,
+    lookup: impl Fn(&str) -> Option<u32>,
+    games: impl Iterator<Item = (&'a str, u32)>,
+) -> bool {
+    let mut changed = false;
+    let mut bare: HashMap<u32, Vec<usize>> = HashMap::new();
+    for (index, entry) in list.iter_mut().enumerate().rev() {
+        if entry.host != host {
+            continue;
+        }
+        if entry.install_id.is_empty() {
+            bare.entry(entry.app_id).or_default().push(index);
+        } else if let Some(now) = lookup(&entry.install_id)
+            && now != 0 && entry.app_id != now
+        {
+            entry.app_id = now;
+            changed = true;
+        }
+    }
+    if bare.is_empty() {
+        return changed;
+    }
+
+    let mut known: HashSet<_> = list.iter().filter(|f| f.host == host)
+        .map(|f| f.install_id.to_ascii_lowercase()).collect();
+    let mut candidates: Vec<_> = games.filter(|(id, app)| {
+        *app != 0 && !id.is_empty() && bare.contains_key(app)
+    }).collect();
+    candidates.sort_unstable();
+    for (id, app) in candidates {
+        let key = id.to_ascii_lowercase();
+        if !known.contains(&key) && let Some(index) = bare.get_mut(&app).and_then(Vec::pop) {
+            known.insert(key);
+            list[index].install_id = id.to_owned();
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Removes all persisted console records (cached library, recents, favourites, hidden) for `host_id`.

@@ -6,6 +6,10 @@ import java.util.List;
 import java.util.Objects;
 
 
+/**
+ * Persistent and transient state for a paired or discovered streaming host, including addresses,
+ * pinned certificate, capabilities, permissions, and running session metadata.
+ */
 public class ComputerDetails {
     public static final int PERMISSION_CONTROLLER = 1 << 8;
     public static final int PERMISSION_INPUT = 0x00001F00;
@@ -73,7 +77,15 @@ public class ComputerDetails {
     }
 
     // Persistent attributes
+    /** Local registry key, including any port the host manager assigned. */
     public String uuid;
+    /** Exact serverinfo uniqueid supplied by the registry. Never derive it from a key's spelling. */
+    public String serverId;
+
+    public String serverId() {
+        return serverId != null ? serverId : uuid;
+    }
+
     public String name;
     /**
      * The name this device shows instead of {@link #name}, set by the user and kept in HostNames. It is
@@ -193,8 +205,8 @@ public class ComputerDetails {
         if (!canRunServerCommand(index)) {
             throw new IllegalArgumentException("Server command unavailable or permission denied");
         }
-        // Rubylight accepts one byte; Apollo/Artemis uses three reserved trailing bytes.
-        return caps.family() == HostCapabilities.Family.RUBYLIGHT ? new byte[] {(byte) index} :
+        // Hosts with one-byte server commands accept a single index byte; Apollo/Artemis uses three trailing zero bytes.
+        return caps.oneByteServerCommands() ? new byte[] {(byte) index} :
                 new byte[] {(byte) index, 0, 0, 0};
     }
 
@@ -243,6 +255,7 @@ public class ComputerDetails {
         this.anotherCertificate = details.anotherCertificate;
         this.name = details.name;
         this.uuid = details.uuid;
+        this.serverId = details.serverId;
         if (details.activeAddress != null) {
             this.activeAddress = details.activeAddress;
         }
@@ -312,7 +325,7 @@ public class ComputerDetails {
      */
     public Object[] fields() {
         return new Object[] {
-                uuid, name, alias, localAddress, remoteAddress, manualAddress, ipv6Address, pinnedAddress,
+                uuid, serverId, name, alias, localAddress, remoteAddress, manualAddress, ipv6Address, pinnedAddress,
                 macAddress, serverCert, state, activeAddress, httpsPort, externalPort, pairState, runningGameId,
                 sessionIdle, runningGameUuid, rawAppList, nvidiaServer, permission, caps, encoderBitrateSupported,
                 encoderBitrateKbps, initialEncoderBitrateKbps, new ArrayList<>(serverCommands), frameLimiterEnabled,

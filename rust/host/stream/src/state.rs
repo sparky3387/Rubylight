@@ -34,6 +34,7 @@ use codec_probe::{
 };
 use library_file::{load_library, normalize_library};
 pub(crate) use lifecycle::drop_displays_then_audio;
+pub(crate) use lifecycle::{AppIdentity, app_identity};
 pub use lifecycle::{AppStop, RetainedDisplay, take_retained};
 #[cfg(test)]
 use packed_probe::{PACKED_SESSION_TRIES, packed_mode_names};
@@ -71,7 +72,7 @@ pub type Sessions = butterpollo_session::session::Sessions<
 
 pub struct Host {
     #[cfg(any(test, feature = "test-support"))]
-    pub reconnect_fixture: Option<Arc<crate::stream::reconnect_harness::Fixture>>,
+    reconnect_fixture: std::sync::OnceLock<Arc<crate::stream::reconnect_harness::Fixture>>,
     pub directory: PathBuf,
     pub config_path: PathBuf,
     pub paired_path: PathBuf,
@@ -240,7 +241,7 @@ pub struct Host {
     /// Why each paired device's latest stream failed, by device UUID, for its
     /// `/serverinfo` (`RustHostLastFailure`). Its next launch clears it. Not saved.
     pub last_failures: Mutex<BTreeMap<String, LastFailure>>,
-    /// The encoder family the capability probe selected for H.264.
+    /// The encoder family selected by the current probe's first 4:2:0 mode.
     pub probed_encoder: Mutex<&'static str>,
     /// Why each codec the last probe pass did not advertise is missing.
     pub codec_missing: Mutex<Vec<butterpollo_media_policy::codec_support::Unavailable>>,
@@ -257,13 +258,21 @@ pub struct Host {
     pub webhooks: crate::webhooks::Webhooks,
     /// Nucleus Co-op: its install, the co-op entries and the session it runs.
     pub nucleus: crate::nucleus::Registry,
-    /// Neural Rendering: the GPU check, and each app's install or removal.
-    pub neural: crate::neural::Neural,
     /// The NVIDIA component's download, removal and last failure.
     pub nvidia_component: crate::nvidia_component::NvidiaComponent,
     pub assets: PathBuf,
     /// Persistent Host Hub Sync store (`hub-sync.json`) and lazy SHA-256 cover cache.
     pub hub: Arc<crate::hub_store::HubStore>,
+    /// Separate, explicitly configured Work permissions. Pairing alone grants none.
+    pub work_access: butterpollo_session::workstation::access::AccessStore,
+    /// Installed only by an isolated provider. Normal game sessions never set this.
+    pub workspaces: WorkSlot<butterpollo_session::workstation::catalog::Endpoint>,
+    /// Published last, after verified isolation, recovery and listener setup.
+    pub work_runtime: WorkSlot<crate::workstation::WorkstationRuntime>,
+    pub(crate) work_setup: crate::workstation::services::Setup,
+    /// Separate from workspace sync. A background game needs verified
+    /// game-only media and controller routes on the isolated provider.
+    pub background_games: WorkSlot<dyn crate::workstation::games::BackgroundGames>,
     /// Couch Party Audio coordinator: per-stream voice slots, mix controls, and PC speaker mirror.
     pub party_audio: Arc<crate::stream::party_audio::PartyHub>,
 }
@@ -310,11 +319,44 @@ impl Host {
         self.maintain_wake.notify_one();
     }
 
+    /// Whether Windows Work is active, starting, detached, running startup
+    /// measurement/configuration, or waiting on pending recovery cleanup.
+    pub fn workstation_busy(&self) -> bool {
+        self.work_setup.is_busy()
+            || crate::workstation::services::cleanup_pending_at(&self.directory)
+            || self
+                .work_runtime
+                .get()
+                .is_some_and(|runtime| runtime.is_busy())
+    }
+
+    pub(crate) fn workstation_busy_with_admission_held(&self) -> bool {
+        self.work_setup.is_busy()
+            || crate::workstation::services::cleanup_pending_at(&self.directory)
+            || self
+                .work_runtime
+                .get()
+                .is_some_and(|runtime| runtime.is_busy_with_admission_held())
+    }
+
     /// Probe whether the installed Rubylight virtual display driver advertises
     /// `CAP_HARDWARE_CURSOR` and publish the result for protocol offers.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reconnect_fixture(&self) -> Option<&Arc<crate::stream::reconnect_harness::Fixture>> {
+        self.reconnect_fixture.get()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_reconnect_fixture(&self, fixture: Arc<crate::stream::reconnect_harness::Fixture>) {
+        assert!(
+            self.reconnect_fixture.set(fixture).is_ok(),
+            "reconnect_fixture already set on host"
+        );
+    }
+
     pub fn refresh_vdisplay_hardware_cursor(&self) {
         #[cfg(any(test, feature = "test-support"))]
-        if self.reconnect_fixture.is_some() {
+        if self.reconnect_fixture().is_some() {
             return;
         }
         let supported =
@@ -456,3 +498,29 @@ impl Host {
 
 #[cfg(test)]
 mod tests;
+
+/// Removal withdraws discovery immediately. Existing calls keep their original
+/// instance until they exit. No provider work happens under the slot lock.
+pub struct WorkSlot<T: ?Sized>(RwLock<Option<Arc<T>>>);
+impl<T: ?Sized> Default for WorkSlot<T> {
+    fn default() -> Self {
+        Self(RwLock::new(None))
+    }
+}
+impl<T: ?Sized> WorkSlot<T> {
+    pub fn get(&self) -> Option<Arc<T>> {
+        self.0.read().ok()?.clone()
+    }
+    pub fn set(&self, value: impl Into<Arc<T>>) -> std::result::Result<(), Arc<T>> {
+        let value = value.into();
+        let mut slot = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return Err(value);
+        }
+        *slot = Some(value);
+        Ok(())
+    }
+    pub(crate) fn take(&self) -> Option<Arc<T>> {
+        self.0.write().unwrap_or_else(|e| e.into_inner()).take()
+    }
+}

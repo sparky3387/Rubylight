@@ -610,6 +610,12 @@ public class HomeShellNavigationTest extends HomeShellCase {
             assertTrue(homeTab.requestFocus());
             assertTrue(home.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN)));
             assertSame("D-pad Down from handheld top row lands on hero Play", play, home.getWindow().getDecorView().findFocus());
+            View next = play.focusSearch(View.FOCUS_DOWN);
+            assertNotNull(next);
+            assertTrue("without a strip, Down reaches the shelf below", isInside(
+                    list(home).getLayoutManager().findViewByPosition(1), next));
+            assertTrue(next.requestFocus());
+            assertSame(play, next.focusSearch(View.FOCUS_UP));
         } finally {
             controller.pause().stop().destroy();
         }

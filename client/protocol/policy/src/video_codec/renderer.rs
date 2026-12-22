@@ -54,7 +54,16 @@ pub enum FrameWarpReason {
     FullChroma = 2,
 }
 
-/// Result of [`choose`] / [`choose_resolved`].
+/// Why an enabled 3D color LUT is not drawn by the selected renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ColorLutReason {
+    None = 0,
+    /// HDR or 10-bit video without Vulkan: GLES calibrates SDR and packed 4:4:4 only.
+    UnsupportedHdr = 1,
+}
+
+/// Result of [`choose`] / [`choose_resolved`] / [`choose_with_lut`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoRendererDecision {
     pub renderer: Renderer,
@@ -62,16 +71,22 @@ pub struct VideoRendererDecision {
     pub upscaling_overridden: bool,
     pub frame_warp: bool,
     pub frame_warp_reason: FrameWarpReason,
+    pub color_lut: bool,
+    pub color_lut_reason: ColorLutReason,
 }
 
 impl VideoRendererDecision {
-    /// Packs the decision into 9 bits of an `i32` for zero-allocation JNI return.
+    /// Packs the decision into 12 bits of an `i32` for zero-allocation JNI return.
+    ///
+    /// Bits `0..9` match the legacy layout when `color_lut` is false.
     pub const fn pack(self) -> i32 {
         (self.renderer as i32)
             | ((self.reason as i32) << 2)
             | ((self.upscaling_overridden as i32) << 5)
             | ((self.frame_warp as i32) << 6)
             | ((self.frame_warp_reason as i32) << 7)
+            | ((self.color_lut as i32) << 9)
+            | ((self.color_lut_reason as i32) << 10)
     }
 }
 
@@ -130,7 +145,34 @@ pub const fn needs_vulkan_probe(
     packed444: bool,
     frame_warp: bool,
 ) -> bool {
-    !pyro_wave && !packed444 && sdk_int >= MIN_SDK && (vulkan_preferred || frame_warp)
+    needs_vulkan_probe_with_lut(
+        vulkan_preferred,
+        pyro_wave,
+        sdk_int,
+        packed444,
+        frame_warp,
+        false,
+        false,
+        false,
+    )
+}
+
+/// Whether `choose_with_lut` needs to probe Vulkan support (at most once across all options).
+#[allow(clippy::too_many_arguments)]
+pub const fn needs_vulkan_probe_with_lut(
+    vulkan_preferred: bool,
+    pyro_wave: bool,
+    sdk_int: i32,
+    packed444: bool,
+    frame_warp: bool,
+    upscaling_on: bool,
+    hdr_or_ten_bit: bool,
+    color_lut: bool,
+) -> bool {
+    !pyro_wave
+        && !packed444
+        && sdk_int >= MIN_SDK
+        && (vulkan_preferred || frame_warp || (color_lut && (!upscaling_on || hdr_or_ten_bit)))
 }
 
 /// Unified renderer decision given an already-probed (when [`needs_vulkan_probe`] is true)
@@ -145,6 +187,32 @@ pub const fn choose_resolved(
     upscaling_on: bool,
     frame_warp: bool,
     hdr_or_ten_bit: bool,
+) -> VideoRendererDecision {
+    choose_resolved_with_lut(
+        vulkan_preferred,
+        pyro_wave,
+        sdk_int,
+        vulkan_supported,
+        packed444,
+        upscaling_on,
+        frame_warp,
+        hdr_or_ten_bit,
+        false,
+    )
+}
+
+/// Unified renderer decision including optional client-side 3D color LUT routing.
+#[allow(clippy::too_many_arguments)]
+pub const fn choose_resolved_with_lut(
+    vulkan_preferred: bool,
+    pyro_wave: bool,
+    sdk_int: i32,
+    vulkan_supported: bool,
+    packed444: bool,
+    upscaling_on: bool,
+    frame_warp: bool,
+    hdr_or_ten_bit: bool,
+    color_lut: bool,
 ) -> VideoRendererDecision {
     let without = if pyro_wave {
         Renderer::Direct
@@ -161,6 +229,8 @@ pub const fn choose_resolved(
             upscaling_overridden: false,
             frame_warp: false,
             frame_warp_reason: FrameWarpReason::None,
+            color_lut: false,
+            color_lut_reason: ColorLutReason::None,
         }
     } else if pyro_wave {
         VideoRendererDecision {
@@ -169,6 +239,8 @@ pub const fn choose_resolved(
             upscaling_overridden: false,
             frame_warp: false,
             frame_warp_reason: FrameWarpReason::None,
+            color_lut: false,
+            color_lut_reason: ColorLutReason::None,
         }
     } else if packed444 {
         VideoRendererDecision {
@@ -177,6 +249,8 @@ pub const fn choose_resolved(
             upscaling_overridden: false,
             frame_warp: false,
             frame_warp_reason: FrameWarpReason::None,
+            color_lut: false,
+            color_lut_reason: ColorLutReason::None,
         }
     } else if sdk_int < MIN_SDK {
         VideoRendererDecision {
@@ -185,6 +259,8 @@ pub const fn choose_resolved(
             upscaling_overridden: false,
             frame_warp: false,
             frame_warp_reason: FrameWarpReason::None,
+            color_lut: false,
+            color_lut_reason: ColorLutReason::None,
         }
     } else if !vulkan_supported {
         VideoRendererDecision {
@@ -193,6 +269,8 @@ pub const fn choose_resolved(
             upscaling_overridden: false,
             frame_warp: false,
             frame_warp_reason: FrameWarpReason::None,
+            color_lut: false,
+            color_lut_reason: ColorLutReason::None,
         }
     } else {
         VideoRendererDecision {
@@ -201,10 +279,12 @@ pub const fn choose_resolved(
             upscaling_overridden: upscaling_on,
             frame_warp: false,
             frame_warp_reason: FrameWarpReason::None,
+            color_lut: false,
+            color_lut_reason: ColorLutReason::None,
         }
     };
 
-    if !frame_warp {
+    let base = if !frame_warp {
         plain
     } else if pyro_wave {
         VideoRendererDecision {
@@ -227,6 +307,8 @@ pub const fn choose_resolved(
             upscaling_overridden: upscaling_on,
             frame_warp: true,
             frame_warp_reason: FrameWarpReason::None,
+            color_lut: false,
+            color_lut_reason: ColorLutReason::None,
         }
     } else if hdr_or_ten_bit {
         VideoRendererDecision {
@@ -241,7 +323,49 @@ pub const fn choose_resolved(
             upscaling_overridden: upscaling_on,
             frame_warp: true,
             frame_warp_reason: FrameWarpReason::None,
+            color_lut: false,
+            color_lut_reason: ColorLutReason::None,
         }
+    };
+
+    if !color_lut {
+        return base;
+    }
+    if pyro_wave || packed444 || matches!(base.renderer, Renderer::Vulkan) {
+        return VideoRendererDecision {
+            color_lut: true,
+            color_lut_reason: ColorLutReason::None,
+            ..base
+        };
+    }
+    if matches!(base.renderer, Renderer::Gles) && !hdr_or_ten_bit {
+        return VideoRendererDecision {
+            color_lut: true,
+            color_lut_reason: ColorLutReason::None,
+            ..base
+        };
+    }
+    if sdk_int >= MIN_SDK && vulkan_supported {
+        return VideoRendererDecision {
+            renderer: Renderer::Vulkan,
+            upscaling_overridden: upscaling_on,
+            color_lut: true,
+            color_lut_reason: ColorLutReason::None,
+            ..base
+        };
+    }
+    if !hdr_or_ten_bit {
+        return VideoRendererDecision {
+            renderer: Renderer::Gles,
+            color_lut: true,
+            color_lut_reason: ColorLutReason::None,
+            ..base
+        };
+    }
+    VideoRendererDecision {
+        color_lut: false,
+        color_lut_reason: ColorLutReason::UnsupportedHdr,
+        ..base
     }
 }
 
@@ -257,13 +381,47 @@ pub fn choose(
     frame_warp: bool,
     hdr_or_ten_bit: bool,
 ) -> VideoRendererDecision {
-    let supported =
-        if needs_vulkan_probe(vulkan_preferred, pyro_wave, sdk_int, packed444, frame_warp) {
-            vulkan_supported()
-        } else {
-            false
-        };
-    choose_resolved(
+    choose_with_lut(
+        vulkan_preferred,
+        pyro_wave,
+        sdk_int,
+        vulkan_supported,
+        packed444,
+        upscaling_on,
+        frame_warp,
+        hdr_or_ten_bit,
+        false,
+    )
+}
+
+/// Unified renderer decision probing `vulkan_supported` lazily at most once, with optional 3D LUT.
+#[allow(clippy::too_many_arguments)]
+pub fn choose_with_lut(
+    vulkan_preferred: bool,
+    pyro_wave: bool,
+    sdk_int: i32,
+    vulkan_supported: impl FnOnce() -> bool,
+    packed444: bool,
+    upscaling_on: bool,
+    frame_warp: bool,
+    hdr_or_ten_bit: bool,
+    color_lut: bool,
+) -> VideoRendererDecision {
+    let supported = if needs_vulkan_probe_with_lut(
+        vulkan_preferred,
+        pyro_wave,
+        sdk_int,
+        packed444,
+        frame_warp,
+        upscaling_on,
+        hdr_or_ten_bit,
+        color_lut,
+    ) {
+        vulkan_supported()
+    } else {
+        false
+    };
+    choose_resolved_with_lut(
         vulkan_preferred,
         pyro_wave,
         sdk_int,
@@ -272,6 +430,7 @@ pub fn choose(
         upscaling_on,
         frame_warp,
         hdr_or_ten_bit,
+        color_lut,
     )
 }
 
@@ -289,7 +448,29 @@ pub fn vulkan_presents(
     frame_warp_pref: bool,
     frame_warp_listed: bool,
 ) -> bool {
-    let decision = choose(
+    vulkan_presents_with_lut(
+        vulkan_preferred,
+        sdk_int,
+        vulkan_supported,
+        upscaling_on,
+        frame_warp_pref,
+        frame_warp_listed,
+        false,
+    )
+}
+
+/// Whether Vulkan will present a HEVC/AV1 HDR10 PQ stream that is not packed, accounting for an
+/// active HDR10 3D LUT when `color_lut` is true.
+pub fn vulkan_presents_with_lut(
+    vulkan_preferred: bool,
+    sdk_int: i32,
+    vulkan_supported: impl FnOnce() -> bool,
+    upscaling_on: bool,
+    frame_warp_pref: bool,
+    frame_warp_listed: bool,
+    color_lut: bool,
+) -> bool {
+    let decision = choose_with_lut(
         vulkan_preferred,
         false,
         sdk_int,
@@ -298,6 +479,7 @@ pub fn vulkan_presents(
         upscaling_on,
         frame_warp_asked(frame_warp_pref, frame_warp_listed),
         true,
+        color_lut,
     );
     matches!(decision.renderer, Renderer::Vulkan)
 }

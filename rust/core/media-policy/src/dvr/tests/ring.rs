@@ -328,3 +328,51 @@ fn shrinking_limits_evict_at_once() {
     });
     assert_eq!(ring.snapshot(u64::MAX).unwrap().video[0].pts_us, 3 * SECOND);
 }
+
+#[test]
+fn recycling_push_set_limits_and_clear_return_unwrapped_buffers() {
+    let info = info(VideoCodec::H264);
+    let mut ring = ring(60 * SECOND, usize::MAX);
+    let mut recycled = Vec::new();
+
+    // A P-frame rejected before the first keyframe is returned in `recycled`.
+    let orphan = h264_frame(0, false);
+    let orphan_ptr = orphan.data.as_ptr();
+    assert_eq!(
+        ring.push_video_recycling(&info, orphan, &mut recycled),
+        Pushed::AwaitingKeyframe
+    );
+    assert_eq!(recycled.len(), 1);
+    assert_eq!(recycled[0].as_ptr(), orphan_ptr);
+    recycled.clear();
+
+    // Feed 5 one-second GOPs and take a snapshot of the oldest GOP so its Arc refcount > 1.
+    for frame in h264_gops(0, 5 * SECOND) {
+        assert_eq!(
+            ring.push_video_recycling(&info, frame, &mut recycled),
+            Pushed::Stored
+        );
+    }
+    let clip = ring.snapshot(60 * SECOND).unwrap();
+
+    // Shrinking limits evicts the oldest GOP while `clip` still holds a shared Arc to its frames.
+    ring.set_limits_recycling(
+        Limits {
+            max_us: SECOND,
+            max_bytes: usize::MAX,
+        },
+        &mut recycled,
+    );
+    assert!(
+        recycled.is_empty(),
+        "shared Arc frames held by a live clip must not be unwrapped prematurely"
+    );
+    drop(clip);
+
+    // Clearing the remaining unshared GOPs returns every unshared frame buffer to `recycled`.
+    ring.clear_recycling(&mut recycled);
+    assert!(
+        !recycled.is_empty(),
+        "unshared evicted/cleared frame buffers must be returned for pooling"
+    );
+}

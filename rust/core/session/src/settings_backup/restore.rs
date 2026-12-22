@@ -2,14 +2,17 @@
 use super::{
     ALIASES, APPS, Archive, BACKUPS, CERTIFICATE, CONFIG, COVERS, CREDENTIALS_DIR,
     CREDENTIALS_FILE, Change, DEVICES, GAME_SETTINGS, KEY, LEGACY_WAKE_RELAY_FILE, LOCATION_KEYS,
-    Manifest, PAIRED, STAGED, Summary, WAKE_RELAY_FILE, device_identity_key, keeping_sessions,
-    named_devices, read, read_optional, secret_key,
+    MAX_ENTRY, Manifest, PAIRED, STAGED, Summary, WAKE_RELAY_FILE, WorkBindings, backup_paths,
+    device_identity_key, inspect, keeping_sessions, named_devices, paired_bytes, profile_document,
+    read_optional, same_path, secret_key,
 };
 use crate::state::ProfileFiles;
 use anyhow::{Context, Result, bail};
 use butterpollo_config::config::Config;
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 fn current_config(directory: &Path) -> Config {
@@ -60,9 +63,23 @@ fn existing_webhook_secrets(config: &Config, directory: &Path) -> BTreeMap<Strin
     secrets
 }
 
-fn archived_webhook_secrets(archive: &Archive) -> BTreeMap<String, String> {
-    let mut secrets = archive
-        .json(crate::webhook::SECRETS_FILE)
+fn metadata_config(files: &BTreeMap<String, Vec<u8>>) -> Config {
+    files
+        .get(CONFIG)
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| Config::parse(text).ok())
+        .unwrap_or_default()
+}
+
+fn metadata_json(files: &BTreeMap<String, Vec<u8>>, name: &str) -> Option<Value> {
+    serde_json::from_slice(files.get(name)?).ok()
+}
+
+fn archived_webhook_secrets(
+    files: &BTreeMap<String, Vec<u8>>,
+    archived_cfg: &Config,
+) -> BTreeMap<String, String> {
+    let mut secrets = metadata_json(files, crate::webhook::SECRETS_FILE)
         .and_then(|v| v.get("secrets")?.as_object().cloned())
         .map(|map| {
             map.into_iter()
@@ -71,7 +88,7 @@ fn archived_webhook_secrets(archive: &Archive) -> BTreeMap<String, String> {
                 .collect::<BTreeMap<String, String>>()
         })
         .unwrap_or_default();
-    if let Some(raw) = archive.config().values.get("webhooks")
+    if let Some(raw) = archived_cfg.values.get("webhooks")
         && let Some((_, inline)) = crate::webhook::split_json_secrets(raw)
     {
         for (url, secret) in inline {
@@ -204,9 +221,15 @@ pub(super) fn summarize_parts(
                 here.len()
             ),
         });
+        let mut detail = String::from(
+            "This PC's pairing certificate is replaced. Devices paired since the backup must pair again.",
+        );
+        if devices > 0 && crate::workstation::access::path(directory).exists() {
+            detail.push_str(" Restored devices need new approval for Work access.");
+        }
         changes.push(Change {
             item: "pairing",
-            detail: "This PC's pairing certificate is replaced: devices paired since the backup must pair again.".into(),
+            detail,
         });
         changes.push(Change {
             item: "credentials",
@@ -266,13 +289,7 @@ pub(super) fn summarize_parts(
     }
 }
 
-/// The restored configuration: the archive's, preserving this PC's `LOCATION_KEYS`, keeping its
-/// secret keys when `!archive.manifest.secrets`, and always keeping webhook inline secrets out of
-/// `sunshine.conf`.
-fn merged_config(archive: &Archive, current: &Config) -> Config {
-    merged_config_from(archive.config(), archive.manifest.secrets, current)
-}
-
+/// Config with `LOCATION_KEYS` preserved from `current` and secret keys stripped when `!secrets`.
 fn merged_config_from(mut config: Config, secrets: bool, current: &Config) -> Config {
     // Where this PC keeps its files stays this PC's: a backup from another
     // PC, or a crafted one, never moves them or makes the restore write
@@ -284,6 +301,9 @@ fn merged_config_from(mut config: Config, secrets: bool, current: &Config) -> Co
         };
     }
     if !secrets {
+        // Strip every secret key in the archive first so a non-secret restore cannot inject
+        // new secret keys absent from `current`.
+        config.values.retain(|key, _| !secret_key(key));
         for (key, value) in &current.values {
             if secret_key(key) {
                 config.values.insert(key.clone(), value.clone());
@@ -345,25 +365,100 @@ fn folder_target(directory: &Path, name: &str) -> PathBuf {
         .fold(directory.to_path_buf(), |path, part| path.join(part))
 }
 
-/// Records the original file bytes before each mutation so a mid-restore error rolls back cleanly.
+/// Records the original files on disk before each mutation so a mid-restore error rolls back
+/// cleanly without duplicating archive payloads in RAM.
 pub(super) struct TxWriter {
-    originals: BTreeMap<PathBuf, Option<Vec<u8>>>,
-    latest: BTreeMap<PathBuf, Option<Vec<u8>>>,
+    staging_dir: PathBuf,
+    next_id: u64,
+    originals: BTreeMap<PathBuf, Option<PathBuf>>,
+}
+
+impl Drop for TxWriter {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.staging_dir);
+    }
+}
+
+fn publish_temp(tmp: &Path, dst: &Path) -> Result<()> {
+    #[cfg(windows)]
+    crate::update_files::publish(tmp, dst)?;
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp, dst)?;
+        if let Some(parent) = dst.parent() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_file_atomic(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst.parent().context("path has no parent")?;
+    std::fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        dst.file_name().unwrap_or_default().to_string_lossy(),
+        uuid::Uuid::new_v4()
+    ));
+    let res = (|| -> Result<()> {
+        let mut input = std::fs::File::open(src)?;
+        let mut output = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp)?;
+        std::io::copy(&mut input, &mut output)?;
+        output.sync_all()?;
+        drop(output);
+        publish_temp(&tmp, dst)?;
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 impl TxWriter {
+    #[cfg(test)]
     pub(super) fn new() -> Self {
+        Self::with_staging_dir(std::env::temp_dir().join(format!("rl-tx-{}", uuid::Uuid::new_v4())))
+    }
+
+    pub(super) fn for_directory(directory: &Path) -> Self {
+        Self::with_staging_dir(
+            directory
+                .join(BACKUPS)
+                .join(format!(".tx-{}", uuid::Uuid::new_v4())),
+        )
+    }
+
+    fn with_staging_dir(staging_dir: PathBuf) -> Self {
         Self {
+            staging_dir,
+            next_id: 0,
             originals: BTreeMap::new(),
-            latest: BTreeMap::new(),
         }
     }
 
     fn snapshot(&mut self, path: &Path) -> Result<()> {
-        if !self.originals.contains_key(path) {
-            let original = read_optional(path)?;
-            self.latest.insert(path.to_path_buf(), original.clone());
-            self.originals.insert(path.to_path_buf(), original);
+        if self.originals.contains_key(path) {
+            return Ok(());
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => {
+                std::fs::create_dir_all(&self.staging_dir)?;
+                let backup = self.staging_dir.join(format!("{}.bak", self.next_id));
+                self.next_id += 1;
+                std::fs::copy(path, &backup)
+                    .with_context(|| format!("staging rollback backup for {}", path.display()))?;
+                self.originals.insert(path.to_path_buf(), Some(backup));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.originals.insert(path.to_path_buf(), None);
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("reading {}", path.display()));
+            }
         }
         Ok(())
     }
@@ -371,8 +466,59 @@ impl TxWriter {
     pub(super) fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<()> {
         self.snapshot(path)?;
         crate::state::atomic_write(path, bytes)?;
-        self.latest.insert(path.to_path_buf(), Some(bytes.to_vec()));
         Ok(())
+    }
+
+    fn write_streamed(
+        &mut self,
+        path: &Path,
+        reader: &mut impl Read,
+        expected_size: u64,
+        expected_sha256: &str,
+        entry_name: &str,
+    ) -> Result<()> {
+        use std::io::Write;
+        self.snapshot(path)?;
+        let parent = path.parent().context("path has no parent")?;
+        std::fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(
+            ".{}.{}.tmp",
+            path.file_name().unwrap_or_default().to_string_lossy(),
+            uuid::Uuid::new_v4()
+        ));
+        let res = (|| -> Result<()> {
+            let mut output = std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&tmp)?;
+            let mut hasher = Sha256::new();
+            let mut size = 0u64;
+            let mut buf = [0u8; 64 * 1024];
+            let mut limited = reader.take(MAX_ENTRY + 1);
+            loop {
+                let n = limited.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                size = size.saturating_add(n as u64);
+                if size > MAX_ENTRY {
+                    bail!("{entry_name} in the archive is too large");
+                }
+                hasher.update(&buf[..n]);
+                output.write_all(&buf[..n])?;
+            }
+            if size != expected_size || hex::encode(hasher.finalize()) != expected_sha256 {
+                bail!("{entry_name} in the archive was changed or damaged");
+            }
+            output.sync_all()?;
+            drop(output);
+            publish_temp(&tmp, path)?;
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        res
     }
 
     fn remove(&mut self, path: &Path) -> Result<()> {
@@ -384,23 +530,19 @@ impl TxWriter {
                 return Err(error).with_context(|| format!("removing {}", path.display()));
             }
         }
-        self.latest.insert(path.to_path_buf(), None);
         Ok(())
     }
 
     fn read(&self, path: &Path) -> Result<Option<Vec<u8>>> {
-        if let Some(cached) = self.latest.get(path) {
-            return Ok(cached.clone());
-        }
         read_optional(path)
     }
 
-    pub(super) fn rollback(self) -> Result<()> {
+    pub(super) fn rollback(mut self) -> Result<()> {
         let mut errors = Vec::new();
-        for (path, original) in self.originals.into_iter().rev() {
+        for (path, original) in std::mem::take(&mut self.originals).into_iter().rev() {
             match original {
-                Some(bytes) => {
-                    if let Err(error) = crate::state::atomic_write(&path, &bytes) {
+                Some(backup) => {
+                    if let Err(error) = copy_file_atomic(&backup, &path) {
                         errors.push(format!("rolling back {}: {error:#}", path.display()));
                     }
                 }
@@ -424,8 +566,24 @@ impl TxWriter {
 /// `directory`. Files that only this PC has (covers, game settings files)
 /// stay. Any write failure rolls back all changes made so far.
 pub fn apply(archive: &Archive, directory: &Path, fresh: impl FnMut() -> String) -> Result<()> {
-    let mut tx = TxWriter::new();
-    match apply_inner(&mut tx, archive, directory, fresh) {
+    let mut tx = TxWriter::for_directory(directory);
+    let result = apply_inner(
+        &mut tx,
+        &archive.files,
+        archive.manifest.secrets,
+        directory,
+        fresh,
+    )
+    .and_then(|files| {
+        for (name, bytes) in archive.under(COVERS).chain(archive.under(GAME_SETTINGS)) {
+            let target = folder_target(directory, name);
+            if !profile_document(&target, &files) {
+                tx.write(&target, bytes)?;
+            }
+        }
+        Ok(())
+    });
+    match result {
         Ok(()) => Ok(()),
         Err(error) => match tx.rollback() {
             Ok(()) => Err(error),
@@ -436,38 +594,39 @@ pub fn apply(archive: &Archive, directory: &Path, fresh: impl FnMut() -> String)
     }
 }
 
+/// Return the active paths so older archives with a second copy of a custom
+/// paired file cannot overwrite the refreshed bindings during folder restore.
 fn apply_inner(
     tx: &mut TxWriter,
-    archive: &Archive,
+    files_map: &BTreeMap<String, Vec<u8>>,
+    secrets: bool,
     directory: &Path,
     mut fresh: impl FnMut() -> String,
-) -> Result<()> {
+) -> Result<ProfileFiles> {
     let current = current_config(directory);
-    let config = merged_config(archive, &current);
+    let archived_cfg = metadata_config(files_map);
+    let config = merged_config_from(archived_cfg.clone(), secrets, &current);
+    let files = backup_paths(&config, directory)?;
     tx.write(&directory.join(CONFIG), config.text().as_bytes())?;
-    let files = ProfileFiles::new(&config, directory);
-    if let Some(bytes) = archive.files.get(APPS) {
+    if let Some(bytes) = files_map.get(APPS) {
         tx.write(&files.apps, bytes)?;
     }
-    if let Some(bytes) = archive.files.get(ALIASES) {
+    if let Some(bytes) = files_map.get(ALIASES) {
         // The target's console sign-in sessions (and API tokens when restoring without secrets)
         // stay as they are.
         let current = tx.read(&files.aliases)?;
         tx.write(
             &files.aliases,
-            &keeping_sessions(bytes, current.as_deref(), archive.manifest.secrets)?,
+            &keeping_sessions(bytes, current.as_deref(), secrets)?,
         )?;
     }
-    for (name, bytes) in archive.under(COVERS).chain(archive.under(GAME_SETTINGS)) {
-        tx.write(&folder_target(directory, name), bytes)?;
-    }
     let hooks_secrets_file = crate::webhook::secrets_path(directory);
-    if archive.manifest.secrets {
-        if let Some(bytes) = archive.files.get(PAIRED) {
-            tx.write(&files.paired, bytes)?;
+    if secrets {
+        if let Some(bytes) = files_map.get(PAIRED) {
+            tx.write(&files.paired, &paired_bytes(bytes, WorkBindings::Renew)?)?;
         }
-        if let Some(bytes) = archive.files.get(CREDENTIALS_FILE) {
-            if files.credentials == files.paired {
+        if let Some(bytes) = files_map.get(CREDENTIALS_FILE) {
+            if same_path(&files.credentials, &files.paired) {
                 // `credentials_file` matches the paired-state file (or no separate credentials
                 // file exists): merge sign-in fields into `files.paired` so they are read.
                 let creds: Value = serde_json::from_slice(bytes)
@@ -488,15 +647,18 @@ fn apply_inner(
                 }
                 tx.write(&files.paired, &serde_json::to_vec_pretty(&doc)?)?;
             } else {
-                tx.write(&files.credentials, bytes)?;
+                tx.write(
+                    &files.credentials,
+                    &paired_bytes(bytes, WorkBindings::Strip)?,
+                )?;
             }
-        } else if archive.files.contains_key(PAIRED) && files.credentials != files.paired {
+        } else if files_map.contains_key(PAIRED) && !same_path(&files.credentials, &files.paired) {
             // The backup keeps console sign-in credentials inside sunshine_state.json;
             // a stale separate credentials file on this PC would otherwise shadow them
             // when ProfileFiles::new loads after restart.
             if config.values.contains_key("credentials_file") {
                 let mut creds = serde_json::Map::new();
-                if let Some(paired) = archive.json(PAIRED) {
+                if let Some(paired) = metadata_json(files_map, PAIRED) {
                     for key in ["username", "password", "salt"] {
                         if let Some(value) = paired.get(key) {
                             creds.insert(key.into(), value.clone());
@@ -508,29 +670,34 @@ fn apply_inner(
                 tx.remove(&files.credentials)?;
             }
         }
-        for (name, bytes) in archive.under(CREDENTIALS_DIR) {
-            tx.write(&folder_target(directory, name), bytes)?;
+        for (name, bytes) in files_map.iter().filter(|(name, _)| {
+            name.strip_prefix(CREDENTIALS_DIR)
+                .is_some_and(|r| r.starts_with('/'))
+        }) {
+            let target = folder_target(directory, name);
+            if !profile_document(&target, &files) {
+                tx.write(&target, bytes)?;
+            }
         }
         // Restore a legacy root `wake-relay.json` entry into `credentials/wake-relay.json`
         // and clear any stale root file so non-administrators cannot read relay secrets.
-        if !archive.files.contains_key(WAKE_RELAY_FILE)
-            && let Some(bytes) = archive.files.get(LEGACY_WAKE_RELAY_FILE)
+        if !files_map.contains_key(WAKE_RELAY_FILE)
+            && let Some(bytes) = files_map.get(LEGACY_WAKE_RELAY_FILE)
         {
             tx.write(&folder_target(directory, WAKE_RELAY_FILE), bytes)?;
         }
-        if archive.files.contains_key(WAKE_RELAY_FILE)
-            || archive.files.contains_key(LEGACY_WAKE_RELAY_FILE)
+        if files_map.contains_key(WAKE_RELAY_FILE) || files_map.contains_key(LEGACY_WAKE_RELAY_FILE)
         {
             tx.remove(&directory.join(LEGACY_WAKE_RELAY_FILE))?;
         }
         for (name, path) in [(CERTIFICATE, &files.certificate), (KEY, &files.key)] {
-            if let Some(bytes) = archive.files.get(name)
+            if let Some(bytes) = files_map.get(name)
                 && *path != folder_target(directory, name)
             {
                 tx.write(path, bytes)?;
             }
         }
-        let archived = archived_webhook_secrets(archive);
+        let archived = archived_webhook_secrets(files_map, &archived_cfg);
         if !archived.is_empty() {
             tx.write(
                 &hooks_secrets_file,
@@ -538,7 +705,7 @@ fn apply_inner(
             )?;
         }
     } else {
-        if let Some(backup) = archive.json(DEVICES)
+        if let Some(backup) = metadata_json(files_map, DEVICES)
             && let Some(bytes) = tx.read(&files.paired)?
         {
             let mut paired: Value =
@@ -565,7 +732,56 @@ fn apply_inner(
             }
         }
     }
-    Ok(())
+    Ok(files)
+}
+
+fn apply_staged_zip(path: &Path, directory: &Path, fresh: impl FnMut() -> String) -> Result<()> {
+    let file = std::fs::File::open(path).context("the staged restore could not be opened")?;
+    let inspected = inspect::scan_archive(std::io::BufReader::new(file))?;
+    let file = std::fs::File::open(path).context("the staged restore could not be opened")?;
+    let mut zip =
+        zip::ZipArchive::new(std::io::BufReader::new(file)).context("this is not a ZIP archive")?;
+    let mut tx = TxWriter::for_directory(directory);
+    let result = apply_inner(
+        &mut tx,
+        &inspected.metadata,
+        inspected.manifest.secrets,
+        directory,
+        fresh,
+    )
+    .and_then(|files| {
+        for entry in inspected.manifest.files.iter().filter(|e| {
+            e.path
+                .strip_prefix(COVERS)
+                .is_some_and(|r| r.starts_with('/'))
+                || e.path
+                    .strip_prefix(GAME_SETTINGS)
+                    .is_some_and(|r| r.starts_with('/'))
+        }) {
+            let target = folder_target(directory, &entry.path);
+            if profile_document(&target, &files) {
+                continue;
+            }
+            let mut zip_entry = zip.by_name(&entry.path)?;
+            tx.write_streamed(
+                &target,
+                &mut zip_entry,
+                entry.size,
+                &entry.sha256,
+                &entry.path,
+            )?;
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) => match tx.rollback() {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(error.context(format!(
+                "restoring files after error failed: {rollback_error:#}"
+            ))),
+        },
+    }
 }
 
 /// Applies a restore the console staged, if there is one, before the host
@@ -583,10 +799,7 @@ pub fn apply_staged(directory: &Path, fresh: impl FnMut() -> String) -> Result<b
             return Err(error).context("the staged restore could not be claimed");
         }
     }
-    let result = std::fs::File::open(&applying)
-        .context("the staged restore could not be opened")
-        .and_then(|file| read(std::io::BufReader::new(file)))
-        .and_then(|archive| apply(&archive, directory, fresh));
+    let result = apply_staged_zip(&applying, directory, fresh);
     match result {
         Ok(()) => {
             if let Err(error) = std::fs::remove_file(&applying) {

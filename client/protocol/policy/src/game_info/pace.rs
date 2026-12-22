@@ -46,7 +46,9 @@ impl Pace {
             return 0;
         }
         let lane = &self.lanes[lane(service)];
-        let spaced = lane.last_ms.map_or(0, |last| last.saturating_add(SPACING_MS));
+        let spaced = lane
+            .last_ms
+            .map_or(0, |last| last.saturating_add(SPACING_MS));
         spaced.max(lane.paused_until_ms).saturating_sub(now_ms)
     }
 
@@ -57,7 +59,13 @@ impl Pace {
 
     /// Pauses `service` after its `tries`th 429 (1 for the first) at `now_ms`, for its
     /// `retry_after` seconds when it gave them, else [`backoff_ms`]. Returns the pause.
-    pub fn too_many(&mut self, service: Service, now_ms: u64, retry_after: Option<u64>, tries: u32) -> u64 {
+    pub fn too_many(
+        &mut self,
+        service: Service,
+        now_ms: u64,
+        retry_after: Option<u64>,
+        tries: u32,
+    ) -> u64 {
         let pause = match retry_after {
             Some(seconds) => seconds.saturating_mul(1_000).min(MAX_BACKOFF_MS),
             None => backoff_ms(tries),

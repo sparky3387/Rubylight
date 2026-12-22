@@ -621,3 +621,19 @@ fn readback_ayuv(gpu: &Device, texture: &ID3D11Texture2D) -> Result<Vec<[u8; 4]>
         Ok(pixels)
     }
 }
+
+mod pointer_mode_tests {
+    use super::super::pack_pointer_mode;
+
+    #[test]
+    fn pack_pointer_mode_encodes_mode_and_clamped_hdr_white_nits() {
+        assert_eq!(pack_pointer_mode(false, None), 1);
+        assert_eq!(pack_pointer_mode(true, None), 2);
+        assert_eq!(pack_pointer_mode(false, Some(240.0)), 1 | (240 << 16));
+        assert_eq!(pack_pointer_mode(true, Some(300.4)), 2 | (300 << 16));
+        assert_eq!(pack_pointer_mode(false, Some(40.0)), 1 | (80 << 16));
+        assert_eq!(pack_pointer_mode(false, Some(2500.0)), 1 | (1000 << 16));
+        assert_eq!(pack_pointer_mode(false, Some(0.0)), 1);
+        assert_eq!(pack_pointer_mode(false, Some(f32::NAN)), 1);
+    }
+}

@@ -39,6 +39,7 @@ const ALL_ON: Offered = Offered {
     ltr_ack: true,
     hdr_calibration: true,
     gamepad_override: true,
+    wifi_keepawake: true,
 };
 
 #[test]
@@ -69,7 +70,7 @@ fn everything_offered_gives_the_exact_fields_and_lines() {
             ("BandwidthProbeVersion", "1"),
             ("AudioCodecs", "15"),
             ("AudioLayouts", "15"),
-            ("TextInputVersion", "2"),
+            ("TextInputVersion", "3"),
             ("KeyboardLayoutVersion", "1"),
             ("PenBarrelRollVersion", "1"),
             ("CursorShapeVersion", "3"),
@@ -92,6 +93,7 @@ fn everything_offered_gives_the_exact_fields_and_lines() {
             ("LtrAckVersion", "1"),
             ("HdrCalibrationVersion", "1"),
             ("GamepadOverrideVersion", "1"),
+            ("WifiKeepAwakeVersion", "1"),
         ]
     );
     assert_eq!(
@@ -105,6 +107,7 @@ fn everything_offered_gives_the_exact_fields_and_lines() {
              a=fmtp:97 surround-params=12,12,0,0,1,2,3,4,5,6,7,8,9,10,11\r\n\
              a=x-ss-general.penBarrelRoll:1\r\n\
              a=x-rl-video.fecGf16:1\r\n\
+             a=x-rl-video.wifiKeepAwake:1\r\n\
              a=x-rl-audio.pcmFormats:176400,24\r\n\
              a=x-rl-cipher:7\r\n\
              a=x-rl-control:0x5508,0x5539,0x553a,0x553b,0x553c,0x553d,0x553e,0x5540,0x5542,0x5543,\

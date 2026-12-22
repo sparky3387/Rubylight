@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">Контроллер</string>
     <string name="audio_haptics_target_both">Оба</string>
     <string name="title_seekbar_audio_haptics_intensity">Сила аудио-вибрации</string>
-    <string name="summary_seekbar_audio_haptics_intensity">Регулирует силу вибрации от 10% до 200%.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">Регулирует силу вибрации от 10% до 200%.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">Порог шума аудио-вибрации</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">Игнорирует тихий фоновый звук ниже этого порога, чтобы диалоги и окружение не вызывали вибрацию.</string>
     <string name="stream_audio_haptics_menu">Аудио-вибрация</string>

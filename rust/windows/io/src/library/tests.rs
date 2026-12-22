@@ -930,6 +930,53 @@ fn epic_v2_folder_scan_deduplicates_legacy_attaches_covers_and_reports_errors() 
 }
 
 #[test]
+fn epic_v2_scan_deduplicates_a_legacy_game_whose_app_name_differs_from_the_artifact() {
+    // The legacy `.item` id ends in the game's AppName, the v2 id in its artifactId:
+    // different thirds, same `namespace:item`, one game.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("ManifoldGarden");
+    std::fs::create_dir_all(&dir).unwrap();
+    let eglv2_dir = temp.path().join("com.epicgames.eglv2");
+    std::fs::create_dir_all(&eglv2_dir).unwrap();
+    let jsonl = serde_json::json!({
+        "installationId": "V2-1",
+        "complete": true,
+        "dir": dir,
+        "platform": "Windows",
+        "namespace": "ns-1",
+        "itemId": "item-2",
+        "artifactId": "artifact-x",
+        "launchExecutable": "Garden.exe",
+    })
+    .to_string();
+    std::fs::write(eglv2_dir.join("installations.jsonl"), jsonl).unwrap();
+    let mut games = vec![Game::new(
+        Source::Epic,
+        "ns-1:item-2:LegacyAppName".into(),
+        "Legacy Garden".into(),
+        &dir,
+        None,
+    )];
+    let mut errors = vec![];
+    let found = launchers::scan_epic_v2_folders(
+        [eglv2_dir],
+        &[],
+        &std::collections::HashMap::new(),
+        true,
+        &mut games,
+        &mut errors,
+    );
+    assert!(found);
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(
+        games.len(),
+        1,
+        "the v2 reading of the legacy game is a duplicate"
+    );
+    assert_eq!(games[0].id, "ns-1:item-2:LegacyAppName");
+}
+
+#[test]
 fn epic_signed_out_protects_eglv2_games_even_when_legacy_items_exist() {
     // Upgraded install at Windows sign-in screen: legacy .item exists, eglv2 unreadable.
     let mut errors = vec![];

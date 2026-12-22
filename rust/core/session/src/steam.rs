@@ -243,10 +243,15 @@ pub fn discover_checked_with(roots: &[PathBuf], include_shortcuts: bool) -> Disc
             discovery.incomplete = true;
         }
     }
+    let mut artwork_index = artwork::ArtworkIndex::new(
+        &local_roots,
+        games.values().map(|g| g.library_path.as_path()),
+    );
     for game in games.values_mut() {
-        let (portrait, header, icon) = artwork(game.appid, &game.library_path, &local_roots);
+        let (portrait, hero, header, icon) =
+            artwork_index.resolve(game.appid, &game.library_path, &local_roots);
         game.portrait_path = portrait;
-        game.hero_path = hero_artwork(game.appid, &game.library_path, &local_roots);
+        game.hero_path = hero;
         game.header_path = header;
         if let Some(icon) = icon {
             game.icon_path = Some(icon);
@@ -264,15 +269,35 @@ type AppNamesKey = (PathBuf, u64, std::time::SystemTime, BTreeSet<u32>);
 static APP_NAMES: std::sync::Mutex<Option<(AppNamesKey, AppNames)>> = std::sync::Mutex::new(None);
 /// The names and types of `wanted` in the app cache at `path`, `None` when it cannot be read. The
 /// file is read again only when its size, its time or `wanted` changed since the last read.
-const MAX_APPINFO_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_APPINFO_BYTES: u64 = 256 * 1024 * 1024;
 
-fn app_names(path: &Path, wanted: &BTreeSet<u32>) -> Option<AppNames> {
-    let stamp = std::fs::metadata(path)
-        .ok()
-        .and_then(|m| Some((m.len(), m.modified().ok()?)));
-    if stamp.is_some_and(|(size, _)| size > MAX_APPINFO_BYTES) {
+pub(super) fn read_appinfo_capped(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if shortcuts::is_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_APPINFO_BYTES {
         return None;
     }
+    let mut data = Vec::with_capacity((meta.len() as usize).min(4 * 1024 * 1024));
+    file.take(MAX_APPINFO_BYTES + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    (data.len() as u64 <= MAX_APPINFO_BYTES).then_some(data)
+}
+
+fn app_names(path: &Path, wanted: &BTreeSet<u32>) -> Option<AppNames> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if shortcuts::is_reparse_point(&meta) || !meta.is_file() || meta.len() > MAX_APPINFO_BYTES {
+        return None;
+    }
+    let stamp = meta.modified().ok().map(|modified| (meta.len(), modified));
     let key = stamp.map(|(size, modified)| (path.to_owned(), size, modified, wanted.clone()));
     if let Some(key) = &key
         && let Some((last, found)) = &*APP_NAMES.lock().unwrap_or_else(|e| e.into_inner())
@@ -280,7 +305,7 @@ fn app_names(path: &Path, wanted: &BTreeSet<u32>) -> Option<AppNames> {
     {
         return Some(found.clone());
     }
-    let found = appinfo(&std::fs::read(path).ok()?, wanted);
+    let found = appinfo(&read_appinfo_capped(path)?, wanted);
     if let Some(key) = key {
         *APP_NAMES.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, found.clone()));
     }
@@ -360,7 +385,14 @@ pub fn library_stamp(roots: &[PathBuf]) -> u64 {
 /// opening a network share would hand it the PC's account, so a library on
 /// a share is skipped before anything opens it.
 fn on_this_pc(path: &Path) -> bool {
-    crate::nucleus::generic::on_this_pc(&path.to_string_lossy()).is_some()
+    local_path(&path.to_string_lossy()).is_some()
+}
+
+fn local_path(path: &str) -> Option<String> {
+    if crate::network_path::posix_absolute(path) {
+        return Some(path.replace('\\', "/"));
+    }
+    crate::nucleus::generic::on_this_pc(path)
 }
 
 /// The roots on this PC's drives ([`on_this_pc`]).

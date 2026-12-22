@@ -449,10 +449,23 @@ fn pipeline_depth_scales_only_for_high_throughput_or_high_refresh_streams() {
         width: 3840,
         height: 2160,
         fps: 120,
-        ..base
+        ..base.clone()
     };
     assert_eq!(pipeline_depth(&uhd120, false, true), MAX_DEPTH);
     assert_eq!(pipeline_depth(&uhd120, true, true), 1);
+
+    // The overlapping depth starts at 4K60: 4K59 stays single-frame.
+    let uhd60 = Negotiated {
+        width: 3840,
+        height: 2160,
+        fps: 60,
+        ..base.clone()
+    };
+    assert_eq!(pipeline_depth(&uhd60, false, true), MAX_DEPTH);
+    assert_eq!(pipeline_depth(&uhd60, true, true), 1);
+    assert_eq!(pipeline_depth(&uhd60, false, false), 1);
+    let uhd59 = Negotiated { fps: 59, ..uhd60 };
+    assert_eq!(pipeline_depth(&uhd59, false, true), 1);
 }
 
 #[test]
@@ -483,4 +496,24 @@ fn pyrowave_queue_realtime_is_amd_opt_in_only() {
             );
         }
     }
+}
+
+#[test]
+fn interval_collapses_on_instant_retry_and_recovers_after_a_period() {
+    // The frame budget is bought with the interval `Interval::next`
+    // returns, and each call re-stamps its timers: a picture retried at the
+    // same instant (a budget drop mistaken for a queue-full refusal) buys
+    // nothing, forever. Pacing-advanced attempts a period apart recover
+    // the full nominal interval -- which is why a drop must be consumed
+    // (host pacing advances), never instantly retried.
+    let nominal = Duration::from_millis(16);
+    let mut interval = pyrowave::Interval::new(nominal, true);
+    let start = Instant::now();
+    assert_eq!(interval.next(start, false), nominal);
+    assert!(interval.next(start, false) < nominal);
+    assert_eq!(
+        interval.next(start + nominal, false),
+        nominal,
+        "one period later the budget interval is whole again"
+    );
 }

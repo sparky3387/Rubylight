@@ -24,10 +24,32 @@ pub fn retained_display(host: &Shared, config: &Config) -> Arc<Ready> {
     Ready::prepare((prepared, limiter)).unwrap().display.clone()
 }
 
-/// A retained display initialized with an explicit `output` name, for tests.
-pub fn retained_output(host: &Shared, config: &Config, output: &str) -> Arc<Ready> {
+/// An active stream preparation initialized with an explicit `output` name, for tests
+/// that exercise live ownership (such as mid-stream monitor switching).
+pub fn active_output(host: &Shared, config: &Config, output: &str) -> StreamPreparation {
     let mut prepared = test_prepared(host);
     prepared.output = output.to_owned();
+    prepared.display_hdr = butterpollo_media_policy::display_policy::requested_display_hdr(
+        config,
+        prepared.mode.3,
+        prepared.virtual_mode,
+    );
+    let limiter = limiter::Lease::acquire(&host.directory, config, &prepared.framegen).unwrap();
+    Ready::prepare((prepared, limiter)).unwrap()
+}
+
+/// A retained display initialized with an explicit `output` name, for tests.
+pub fn retained_output(host: &Shared, config: &Config, output: &str) -> Arc<Ready> {
+    active_output(host, config, output).display.clone()
+}
+
+/// A kept physical display (`identity = None`, `virtual_mode = false`), joined as a
+/// guest or owned by a physical stream.
+pub fn retained_physical(host: &Shared, config: &Config, joined: bool) -> Arc<Ready> {
+    let mut prepared = test_prepared(host);
+    prepared.identity = None;
+    prepared.joined = joined;
+    prepared.virtual_mode = false;
     prepared.display_hdr = butterpollo_media_policy::display_policy::requested_display_hdr(
         config,
         prepared.mode.3,
@@ -42,6 +64,29 @@ pub fn retained_on(host: &Shared, config: &Config, identity: &str, joined: bool)
     let mut prepared = test_prepared(host);
     prepared.identity = Some(identity.into());
     prepared.joined = joined;
+    prepared.virtual_mode = true;
+    prepared.display_hdr = butterpollo_media_policy::display_policy::requested_display_hdr(
+        config,
+        prepared.mode.3,
+        prepared.virtual_mode,
+    );
+    let limiter = limiter::Lease::acquire(&host.directory, config, &prepared.framegen).unwrap();
+    Ready::prepare((prepared, limiter)).unwrap().display.clone()
+}
+
+/// A kept virtual display created via headless fallback (no active displays despite
+/// `virtual_display_mode = disabled` or `hostDisplay = physical`).
+pub fn retained_headless(
+    host: &Shared,
+    config: &Config,
+    identity: &str,
+    joined: bool,
+) -> Arc<Ready> {
+    let mut prepared = test_prepared(host);
+    prepared.identity = Some(identity.into());
+    prepared.joined = joined;
+    prepared.virtual_mode = true;
+    prepared.headless_fallback = true;
     prepared.display_hdr = butterpollo_media_policy::display_policy::requested_display_hdr(
         config,
         prepared.mode.3,
@@ -107,6 +152,7 @@ pub(crate) fn test_prepared(host: &Shared) -> Prepared {
         recovery_dimensions: (640, 480),
         recovery_profile: None,
         virtual_mode: false,
+        headless_fallback: false,
         profile_choice: None,
         host: Arc::downgrade(host),
     }

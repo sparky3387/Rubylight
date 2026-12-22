@@ -81,6 +81,22 @@ pub(super) fn send_pad_feedback(
         _ => PadSends::default(),
     };
     stop_messages.append(&mut sends.messages);
+    // A couch-menu tick, asked for through the session's menu state: one
+    // short low rumble on the first pad, through the same feedback gate
+    // the game's own rumble passes. Held repeats only extend it.
+    if s.couch_menu.take_tick() {
+        let allowed = match (&p.injector, &p.coop) {
+            (Some(i), _) => !suspended && i.feedback_allowed(RUMBLE_DATA),
+            (None, Some(player)) if poll_feedback => {
+                !suspended && player.feedback_allowed(RUMBLE_DATA)
+            }
+            _ => false,
+        };
+        if allowed {
+            stop_messages.extend(p.rumble.tick(0));
+        }
+    }
+    stop_messages.extend(p.rumble.tick_due(Instant::now()));
     for (kind, payload) in sends.waveforms {
         p.send_waveform(host, peer_id, s, kind, &payload);
     }
@@ -237,7 +253,16 @@ pub(in crate::stream) fn haptics_negotiated(
 #[derive(Default)]
 pub(in crate::stream) struct RumbleForwarded {
     running: [[bool; 2]; 16],
+    /// Until when a tick (a short low rumble burst the couch menu asked
+    /// for) still holds each controller's main motor, if it is ticking.
+    tick_until: [Option<Instant>; 16],
 }
+
+/// How long a tick holds its low rumble: long enough to feel, short enough
+/// to read as a click beside the game's own feedback.
+const TICK_HOLD: std::time::Duration = std::time::Duration::from_millis(70);
+/// A tick's main-motor strength: a low rumble, well under a game's.
+const TICK_STRENGTH: u8 = 28;
 
 impl RumbleForwarded {
     /// Whether a feedback packet goes out, given whether the injector allows
@@ -251,6 +276,13 @@ impl RumbleForwarded {
             _ => return allowed,
         };
         let id = usize::from(u16::from_le_bytes([id[0], id[1]]));
+        // The game's own rumble takes the main motor back from a tick.
+        if allowed
+            && motor == 0
+            && let Some(until) = self.tick_until.get_mut(id)
+        {
+            *until = None;
+        }
         let Some(running) = self.running.get_mut(id).map(|motors| &mut motors[motor]) else {
             return allowed;
         };
@@ -266,9 +298,57 @@ impl RumbleForwarded {
         }
     }
 
+    /// One tick on controller `id`: a short low rumble on its main motor,
+    /// stopped by [`RumbleForwarded::tick_due`] once the hold runs out.
+    /// While a tick already holds the motor a new one only extends it, and
+    /// while the game's own rumble runs there is nothing to add. The caller
+    /// has already checked that rumble feedback is allowed: a tick is sent
+    /// like any other packet here, never around that check.
+    pub(in crate::stream) fn tick(&mut self, id: u16) -> Vec<(u16, Vec<u8>)> {
+        let index = usize::from(id);
+        let Some(until) = self.tick_until.get_mut(index) else {
+            return Vec::new();
+        };
+        let end = Instant::now() + TICK_HOLD;
+        if until.is_some() {
+            *until = Some(end);
+            return Vec::new();
+        }
+        if self.running[index][0] {
+            return Vec::new();
+        }
+        *until = Some(end);
+        self.running[index][0] = true;
+        let mut payload = RUMBLE_MARKER.to_le_bytes().to_vec();
+        payload.extend_from_slice(&id.to_le_bytes());
+        payload.extend_from_slice(&[TICK_STRENGTH, 0, 0, 0]);
+        vec![(RUMBLE_DATA, payload)]
+    }
+
+    /// The zero packet for each tick whose hold ran out, clearing it: called
+    /// on every feedback pass, so a tick stops itself without another ask.
+    /// A tick the game took over in [`RumbleForwarded::forward`] is already
+    /// cleared there and sends nothing.
+    pub(in crate::stream) fn tick_due(&mut self, now: Instant) -> Vec<(u16, Vec<u8>)> {
+        let mut stops = Vec::new();
+        for (index, until) in self.tick_until.iter_mut().enumerate() {
+            if until.is_some_and(|end| now >= end) {
+                *until = None;
+                if std::mem::replace(&mut self.running[index][0], false) {
+                    let mut payload = RUMBLE_MARKER.to_le_bytes().to_vec();
+                    payload.extend_from_slice(&(index as u16).to_le_bytes());
+                    payload.extend_from_slice(&[0; 4]);
+                    stops.push((RUMBLE_DATA, payload));
+                }
+            }
+        }
+        stops
+    }
+
     /// Zero-strength packets for every controller whose main or trigger motors
     /// this client was last told to run, clearing their running state.
     pub(in crate::stream) fn stop_all(&mut self) -> Vec<(u16, Vec<u8>)> {
+        self.tick_until = [None; 16];
         let mut stops = Vec::new();
         for (id, motors) in self.running.iter_mut().enumerate() {
             let id_bytes = (id as u16).to_le_bytes();
@@ -359,5 +439,39 @@ mod tests {
         assert_eq!(&stops[0].1[4..], &[2, 0, 0, 0, 0, 0]);
         assert_eq!(stops[1], (RUMBLE_TRIGGER_DATA, vec![2, 0, 0, 0, 0, 0]));
         assert!(rumble.stop_all().is_empty());
+    }
+
+    #[test]
+    fn a_tick_rumbles_low_once_and_stops_after_its_hold() {
+        let mut rumble = RumbleForwarded::default();
+        let now = Instant::now();
+        let tick = rumble.tick(1);
+        assert_eq!(tick.len(), 1);
+        assert_eq!(tick[0].0, RUMBLE_DATA);
+        assert_eq!(&tick[0].1[4..6], &[1, 0]);
+        assert_eq!(&tick[0].1[6..], &[TICK_STRENGTH, 0, 0, 0]);
+        // A repeat while it holds sends nothing (the caller extends it).
+        assert!(rumble.tick(1).is_empty());
+        assert!(rumble.tick_due(now).is_empty(), "not due yet");
+        let due = rumble.tick_due(now + TICK_HOLD * 2);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, RUMBLE_DATA);
+        assert_eq!(&due[0].1[4..], &[1, 0, 0, 0, 0, 0]);
+        assert!(
+            rumble.tick_due(now + TICK_HOLD * 4).is_empty(),
+            "stopped once"
+        );
+        // A tick while the game's motor runs adds nothing, and the game's
+        // next packet takes a ticking motor back without a stop of ours.
+        let main = feedback_packets(1, RUMBLE_DATA, &[9, 0, 0, 0]).remove(0).1;
+        assert!(rumble.forward(true, RUMBLE_DATA, &main));
+        assert!(rumble.tick(1).is_empty(), "the game already rumbles");
+        rumble.stop_all();
+        assert_eq!(rumble.tick(1).len(), 1);
+        assert!(rumble.forward(true, RUMBLE_DATA, &main));
+        assert!(
+            rumble.tick_due(now + TICK_HOLD * 8).is_empty(),
+            "the game took over"
+        );
     }
 }

@@ -263,7 +263,7 @@ public class AppViewGridUiTest {
     }
 
     @Test
-    public void onAPhoneTheRunningGameHasACapsuleAndTheOneSearchSitsBesideTheTabs() {
+    public void onAPhoneResumeStaysReachableAndSearchSitsBesideThePc() {
         ActivityController<Library> controller = runningLibrary();
         try {
             Library screen = controller.get();
@@ -274,7 +274,7 @@ public class AppViewGridUiTest {
             assertEquals(View.VISIBLE, screen.findViewById(R.id.library_resume).getVisibility());
             assertEquals("Racing Game", ((TextView) screen.findViewById(R.id.library_resume_name)).getText().toString());
             assertEquals(screen.getString(R.string.applist_menu_resume), ((TextView) screen.findViewById(R.id.library_resume_button)).getText().toString());
-            assertSame(screen.findViewById(R.id.library_bottom_row), screen.findViewById(R.id.library_search_button).getParent());
+            assertSame(screen.findViewById(R.id.library_top_row), screen.findViewById(R.id.library_search_button).getParent());
             assertEquals(View.VISIBLE, screen.findViewById(R.id.library_back).getVisibility());
             assertEquals("no hero on a phone", View.GONE, screen.findViewById(R.id.library_focus_title).getVisibility());
         } finally {
@@ -483,6 +483,33 @@ public class AppViewGridUiTest {
                     + 3 * screen.getResources().getDimensionPixelSize(R.dimen.space_m);
             assertTrue("grid bottom padding (" + grid.getPaddingBottom() + ") >= " + minFoot,
                     grid.getPaddingBottom() >= minFoot);
+        } finally {
+            controller.pause().stop().destroy();
+        }
+    }
+
+    /** With nothing running, the phone's hint line floats alone over the foot: the grid keeps its whole height free. */
+    @Test
+    @Config(qualifiers = "w411dp-h891dp-port-xxhdpi")
+    public void onAPhoneWithNothingRunningTheGridKeepsTheHintLinesHeightFree() {
+        Intent intent = new Intent(RuntimeEnvironment.getApplication(), Library.class)
+                .putExtra(AppView.NAME_EXTRA, "Tower").putExtra(AppView.UUID_EXTRA, "uuid");
+        ActivityController<Library> controller = Robolectric.buildActivity(Library.class, intent).setup().visible();
+        try {
+            Library screen = controller.get();
+            android.widget.GridView grid = libraryWithRunningGame(screen, "sunshine-serverinfo.xml", 0);
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+            View root = screen.getWindow().getDecorView();
+            int w = screen.getResources().getDisplayMetrics().widthPixels;
+            int h = screen.getResources().getDisplayMetrics().heightPixels;
+            root.measure(View.MeasureSpec.makeMeasureSpec(w, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(h, View.MeasureSpec.EXACTLY));
+            root.layout(0, 0, w, h);
+            View line = screen.findViewById(R.id.library_focus_status);
+            int lineBottom = ((android.widget.FrameLayout.LayoutParams) line.getLayoutParams()).bottomMargin;
+            int lineTop = lineBottom + Math.max(line.getHeight(), line.getMinimumHeight());
+            assertTrue("the hint line's top (" + lineTop + ") sits above the grid's foot ("
+                    + grid.getPaddingBottom() + ")", grid.getPaddingBottom() >= lineTop);
         } finally {
             controller.pause().stop().destroy();
         }

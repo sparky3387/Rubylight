@@ -222,4 +222,26 @@ public class ModernControllerPointerPadTest extends ModernControllerHarness {
         assertFalse("then it is gone", state.trailShows(now + PadPainter.TRAIL_MS));
         controller.destroy();
     }
+
+    @Test
+    public void cameraTouchpadBatchCoalescesHistoricalSamplesToSingleCameraStickUpdate() {
+        reports.clear();
+        ModernController controller = pointerController(true);
+        PadControlView pad = controller.view(PadLayout.Control.POINTER_PAD);
+        float x = pad.getWidth() / 2f;
+        float y = pad.getHeight() / 2f;
+        pad.down(0, x, y, 1000);
+        reports.clear();
+
+        MotionEvent drag = MotionEvent.obtain(1000, 1005, MotionEvent.ACTION_MOVE, x + 20, y, 0);
+        drag.addBatch(1010, x + 40, y, 1f, 1f, 0);
+        assertEquals(1, drag.getHistorySize());
+        pad.onTouchEvent(drag);
+        drag.recycle();
+
+        assertEquals("Historical camera sample must coalesce with final sample into one stick update",
+                1, reports.size());
+        pad.up(0, 1020);
+        controller.destroy();
+    }
 }

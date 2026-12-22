@@ -82,8 +82,8 @@ final class GameStreamDoctor implements StreamDoctorController.Host {
         return client().streamDoctor();
     }
 
-    @Override public NativeStreamDoctor apply(boolean undo, String trialId) throws NativeApiException {
-        return client().streamDoctorApply(undo, trialId);
+    @Override public NativeStreamDoctor apply(String remedy, boolean undo, String trialId) throws NativeApiException {
+        return client().streamDoctorApply(remedy, undo, trialId);
     }
 
     @Override public boolean background(Runnable task) {
@@ -139,6 +139,8 @@ final class GameStreamDoctor implements StreamDoctorController.Host {
         f.classicUndoKbps = game.healthOriginalBitrate > 0 && game.currentBitrate == game.healthTrialBitrate && f.bitrateManual
                 ? game.healthOriginalBitrate : 0;
         f.resize = canResize(f.pyrowave);
+        f.wireless = game.conn.isWifiRoute();
+        f.wifiKeepAwakeActive = MoonBridge.isWifiKeepAwakeActive();
         StringBuilder technical = new StringBuilder(
                 Game.healthText(game, f.report, hostActions.wifiText(f.report.stallPeriodMs)).toString());
         if (game.videoOutput != null && game.videoOutput.refresh != null) {
@@ -147,6 +149,10 @@ final class GameStreamDoctor implements StreamDoctorController.Host {
             if (signal != null && signal.hasWarning()) {
                 technical.append('\n').append(signal.technicalSummary());
             }
+        }
+        String decoderSummary = game.decoderRenderer.diagnosticSummary();
+        if (!decoderSummary.isEmpty()) {
+            technical.append('\n').append(decoderSummary);
         }
         f.technical = technical.toString();
         return f;
@@ -186,6 +192,10 @@ final class GameStreamDoctor implements StreamDoctorController.Host {
         game.currentBitrate = kbps;
         // The host's trial owns the bitrate now: the classic one is over.
         game.healthOriginalBitrate = game.healthTrialBitrate = 0;
+    }
+
+    @Override public void hostWifiKeepAwakeApplied(boolean enabled) {
+        MoonBridge.setWifiKeepAwakeUplink(enabled);
     }
 
     @Override public String describe(NativeApiException error) {

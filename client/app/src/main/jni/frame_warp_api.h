@@ -32,17 +32,17 @@ typedef struct FrameWarpApi {
     int64_t (*frame_for_pts)(int64_t ptsUs);
     // The shift for picture `frame` (-1 when unknown) drawn now. out gets FRAME_WARP_FLOATS floats:
     // the shift of the picture's centre as fractions of its width and height (0, 1), then in
-    // picture pixels (2, 3), then the lens terms k.x, k.y (4, 5) and n.x, n.y (6, 7) the rest of
-    // the picture is turned through; x right, y down. A point p of the picture (0 to 1) is sampled
-    // at
-    //   0.5 + ((p - 0.5) * n - shift) / max(1 + dot(p - 0.5, k), 0.25)
-    // which for a flat picture (k = 0, n = 1) is its position less the shift. Floats 8 to 11 are
-    // the shader row (vulkan/frame_warp_v2_pc.h): how strongly the edge fill darkens past the
-    // picture's edge, 0 to 1; how many HUD mask cells a pixel whose shifted position lands on the
-    // HUD looks back along the shift for the scene, 0 to 8; the confidence and the host's flags, for
-    // information only (the confidence is already in the shift). Returns the HUD mask generation to
-    // keep unshifted, FRAME_WARP_NO_MASK, or FRAME_WARP_INACTIVE to draw the picture as it is (no
-    // shift, a flat picture's terms and a row of zeros written).
+    // picture pixels (2, 3), then the lens terms k.x, k.y (4, 5) and h00, h11 (6, 7) the rest of
+    // the picture is turned through; x right, y down. Floats 8 to 11 are the shader row
+    // (vulkan/frame_warp_v2_pc.h): how strongly the edge fill darkens past the picture's edge,
+    // 0 to 1 (8); how many HUD mask cells a pixel whose shifted position lands on the HUD looks
+    // back along the shift for the scene, 0 to 8 (9); and the off-diagonal 3x3 rotational
+    // homography cross terms h01, h10 (10, 11). A point p of the picture (0 to 1), with q = p - 0.5,
+    // is sampled at
+    //   0.5 + (vec2(q.x * h00 + q.y * h01, q.x * h10 + q.y * h11) - shift) / max(1 + dot(q, k), 0.25)
+    // which for a flat picture (k = 0, h00 = h11 = 1, h01 = h10 = 0) is its position less the shift.
+    // Returns the HUD mask generation to keep unshifted, FRAME_WARP_NO_MASK, or FRAME_WARP_INACTIVE
+    // to draw the picture as it is (no shift, a flat picture's terms and a row of zeros written).
     int32_t (*warp)(int64_t frame, float* out);
     // The HUD mask when its generation is not `known` (-1 for none held): writes its width and
     // height and, given room, one byte per cell (255 where the HUD stays put, 0 elsewhere; rows

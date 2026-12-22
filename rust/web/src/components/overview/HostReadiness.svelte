@@ -1,6 +1,8 @@
 <script lang="ts">
   import { hostChecks, isProblem, problems, type Check } from '../../lib/host-readiness';
-  import { applyFix, dismissWarning, fixes } from '../../lib/host-fixes.svelte';
+  import { dismissWarning, fixes } from '../../lib/host-fixes.svelte';
+  import { checkLink } from './game-readiness';
+  import ReviewFix from './ReviewFix.svelte';
   import Badge from '../Badge.svelte';
   import Button from '../Button.svelte';
   import Panel from '../Panel.svelte';
@@ -15,6 +17,7 @@
     onrecheck,
     onfixed,
     skip,
+    compact = false,
   }: {
     metadata: Metadata | null;
     /** The wake status, for whether devices can wake this PC; null leaves that check out. */
@@ -26,6 +29,7 @@
     onfixed?: (power: PowerStatus | null) => void;
     /** A problem the page already shows with its fix (Home's top), left out here. */
     skip?: string;
+    compact?: boolean;
   } = $props();
 
   const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`;
@@ -36,7 +40,7 @@
   const rest = $derived(fine.filter((check) => check.tone !== 'ok').map((check) => `${check.title} ${check.state.toLowerCase()}`));
   const fineLabel = $derived(`${plural(ready, 'check', 'checks')} ready${rest.length ? ` · ${rest.join(', ')}` : ''}`);
   const summary = $derived(
-    !metadata || found.length ? undefined : metadata.encoder_status.state === 'checking' ? 'Checking this PC…' : 'Ready to stream.',
+    error || !metadata || found.length ? undefined : metadata.encoder_status.state === 'checking' ? 'Checking this PC…' : 'This PC passed its streaming checks.',
   );
 </script>
 
@@ -58,50 +62,74 @@
     {#if check.fix || check.warning || check.href}
       <div class="row-actions">
         {#if check.fix}
-          <Button size="sm" busy={fixes.running === check.id} disabled={Boolean(fixes.running)} onclick={() => applyFix(check, onfixed)}>
-            {check.fix.label}<span class="visually-hidden">: {check.title}</span>
-          </Button>
+          <ReviewFix {check} {onfixed} {onrecheck} />
         {/if}
         {#if check.warning}
           <Button size="sm" variant="ghost" busy={fixes.running === check.id} disabled={Boolean(fixes.running)} onclick={() => dismissWarning(check, onrecheck)}>
             Dismiss<span class="visually-hidden"> {check.title}</span>
           </Button>
         {/if}
-        {#if check.href}<a href={check.href} use:link>{check.settings}</a>{/if}
+        {#if check.href}<a href={checkLink(check)} use:link>{check.settings}</a>{/if}
       </div>
     {/if}
   </li>
 {/snippet}
 
 <!-- Home's checks: only what needs a look, with the way to Help; a ready PC's checks on request. -->
-<Panel title={found.length ? 'Needs attention' : 'Checks'} description={summary} flush>
-  {#snippet actions()}
-    {#if found.length}<Button size="sm" variant="ghost" icon="help" href="/help">Help</Button>{/if}
-    <Button size="sm" variant="ghost" icon="refresh" busy={checking} onclick={onrecheck}>Recheck</Button>
-  {/snippet}
-  {#if error}
-    <p class="notice danger error" role="alert">This PC's details didn't load: {error}</p>
-  {/if}
-  {#if !metadata}
-    {#if !error}<p class="placeholder muted">Checking this PC…</p>{/if}
-  {:else}
-    <ul>
-      {#each found as check (check.id)}{@render row(check, true)}{/each}
-      {#if found.length && fine.length}
-        <li class="fine">
-          <details>
-            <summary><span class="ok-dot" aria-hidden="true"></span>{fineLabel}</summary>
-            <ul>{#each fine as check (check.id)}{@render row(check, false)}{/each}</ul>
-          </details>
-        </li>
-      {:else}
-        {#each fine as check (check.id)}{@render row(check, false)}{/each}
-      {/if}
-    </ul>
-  {/if}
-</Panel>
+{#if compact && !error && found.length}
+  <section class="limits" aria-label="Streaming checks">
+    <div class="head">
+      <h2>{found.every((check) => check.id === 'audio' || check.id === 'wake') ? 'Streaming limits' : 'Needs attention'}</h2>
+      <Button size="sm" variant="ghost" icon="refresh" busy={checking} onclick={onrecheck}>Recheck</Button>
+    </div>
+    <ul>{#each found as check (check.id)}{@render row(check, false)}{/each}</ul>
+  </section>
+{:else}
+  <Panel title={found.length ? 'Needs attention' : 'Checks'} description={summary} flush>
+    {#snippet actions()}
+      {#if found.length}<Button size="sm" variant="ghost" icon="help" href="/help">Help</Button>{/if}
+      <Button size="sm" variant="ghost" icon="refresh" busy={checking} onclick={onrecheck}>Recheck</Button>
+    {/snippet}
+    {#if error}
+      <p class="notice danger error" role="alert">This PC's details didn't load: {error}</p>
+    {/if}
+    {#if !metadata || error}
+      {#if !error}<p class="placeholder muted">Checking this PC…</p>{/if}
+    {:else}
+      <ul>
+        {#each found as check (check.id)}{@render row(check, true)}{/each}
+        {#if found.length && fine.length}
+          <li class="fine">
+            <details>
+              <summary><span class="ok-dot" aria-hidden="true"></span>{fineLabel}</summary>
+              <ul>{#each fine as check (check.id)}{@render row(check, false)}{/each}</ul>
+            </details>
+          </li>
+        {:else}
+          {#each fine as check (check.id)}{@render row(check, false)}{/each}
+        {/if}
+      </ul>
+    {/if}
+  </Panel>
+{/if}
 
 <style>
+  .limits { border-top: 1px solid var(--line); padding-block-start: var(--space-2); }
+  .limits h2 { font-size: var(--text-md); }
+  .limits .head { flex-wrap: wrap; }
+  .limits li { padding-inline: 0; }
+  @media (min-width: 980px) {
+    .limits li {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      column-gap: var(--space-4);
+      align-items: center;
+    }
+    .limits li > :not(.row-actions) { grid-column: 1; }
+    .limits .head { justify-content: flex-start; }
+    .limits > .head { justify-content: space-between; }
+    .limits .row-actions { grid-column: 2; grid-row: 1 / span 2; margin-top: 0; }
+  }
   ul {
     margin: 0;
     padding: 0;
@@ -110,7 +138,7 @@
   li {
     display: grid;
     gap: 2px;
-    padding: var(--space-3) var(--space-5);
+    padding: var(--space-3) var(--space-4);
     font-size: var(--text-sm);
   }
   li + li {
@@ -160,7 +188,10 @@
   }
   a {
     color: var(--muted);
-    font-size: var(--text-xs);
+    display: inline-flex;
+    align-items: center;
+    min-height: var(--control-height);
+    font-size: var(--text-sm);
   }
   a:hover {
     color: var(--ink);
@@ -193,21 +224,10 @@
     border-top: 1px solid var(--line);
   }
   .placeholder {
-    padding: var(--space-4) var(--space-5);
+    padding: var(--space-4) var(--space-4);
     font-size: var(--text-sm);
   }
   .error {
-    margin: var(--space-3) var(--space-5);
-  }
-  @media (max-width: 520px) {
-    li {
-      padding: var(--space-3) var(--space-4);
-    }
-    .placeholder {
-      padding: var(--space-4);
-    }
-    .error {
-      margin: var(--space-3) var(--space-4);
-    }
+    margin: var(--space-3) var(--space-4);
   }
 </style>

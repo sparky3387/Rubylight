@@ -10,6 +10,10 @@ import com.limelight.nvstream.http.NvHTTP;
 
 import java.util.List;
 
+/**
+ * Offline demo {@link ComputerManagerService} serving scripted {@link DemoFixtures} hosts
+ * without network discovery or database persistence.
+ */
 public final class DemoComputerManagerService extends ComputerManagerService {
     /**
      * The PC settings screen binds with this action. It sees Living-room PC online at a documentation

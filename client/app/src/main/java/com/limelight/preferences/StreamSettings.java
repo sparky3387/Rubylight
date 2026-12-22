@@ -56,7 +56,7 @@ public class StreamSettings extends NightjarActivity {
     static final int EXPORT_LATENCY_REQUEST = 1;
     private static final String STATE_SECTION = "section";
     private static final String STATE_MORE_OPEN = "more_open";
-    /** Opens this section of {@link #SECTIONS} instead of the list; an unknown name opens the list. */
+    /** Opens this section of {@link #SECTIONS} instead of Essentials. Unknown sections also open Essentials. */
     public static final String EXTRA_SECTION = "com.limelight.preferences.SECTION";
     /** The key of the setting to scroll to and select once the section shows; see {@link #open}. */
     public static final String EXTRA_FOCUS_KEY = "com.limelight.preferences.FOCUS_KEY";
@@ -72,8 +72,12 @@ public class StreamSettings extends NightjarActivity {
     static final String HOST_DISPLAY_KEY = "host_display_location";
     /** A saved PC's PyroWave frame pace, opened from Debug › Diagnostics. */
     static final String PACE_CALIBRATION_KEY = "pace_calibration";
+    /** Clears persisted VendorKeyHangs records when at least one decoder dropped vendor keys after a hang. */
+    static final String RESET_VENDOR_KEY_HANGS_KEY = "reset_vendor_key_hangs";
     /** Opens the interactive 3-step HDR display calibration screen. */
     static final String HDR_CALIBRATION_KEY = "hdr_calibration";
+    /** Opens the per-display client-side 3D color LUT manager. */
+    static final String COLOR_LUT_KEY = "color_lut";
     /** The Automatic bitrate switch: stores nothing itself, it shows and sets whether the bitrate is the user's. */
     static final String AUTOMATIC_BITRATE_KEY = "automatic_bitrate";
     // Top-level screen keys (preferences_root.xml) and the preference categories each one shows. The last one
@@ -152,6 +156,8 @@ public class StreamSettings extends NightjarActivity {
     boolean anyRtxVideoPc;
     /** A saved PC advertises per-game emulated controller overrides (GamepadOverrideVersion). */
     boolean anyGamepadOverridePc;
+    /** This device exposes a MediaTek hardware video decoder (probed off the UI thread). */
+    boolean hasMediaTekDecoder;
     MaterialToolbar toolbar;
     String searchQuery = "";
     SearchView searchView;
@@ -181,6 +187,7 @@ public class StreamSettings extends NightjarActivity {
     static List<String> mainKeys(Context context, String section) {
         int tier;
         switch (section) {
+            case SettingsEssentials.SECTION: return SettingsEssentials.KEYS;
             case "simple": tier = R.array.settings_tier_simple; break;
             case "video": tier = R.array.settings_tier_video; break;
             case "display": tier = R.array.settings_tier_display; break;
@@ -346,11 +353,12 @@ public class StreamSettings extends NightjarActivity {
     static String normalizeSection(String section) {
         // Restore navigation saved by versions that placed these controls in a separate section.
         if ("developer".equals(section)) return "advanced";
-        return section != null && SECTIONS.containsKey(section) ? section : null;
+        return section != null && (SettingsEssentials.SECTION.equals(section) || SECTIONS.containsKey(section)) ? section : null;
     }
 
     static int sectionTitle(String section) {
         switch (section) {
+            case SettingsEssentials.SECTION: return R.string.settings_essentials;
             case "simple": return R.string.settings_section_simple;
             case "video": return R.string.settings_section_video;
             case "display": return R.string.settings_section_display;
@@ -416,6 +424,7 @@ public class StreamSettings extends NightjarActivity {
             else if (named != null && normalizeSection(named) == null) LimeLog.warning("Settings link to an unknown section: " + named);
             // A deep link names the setting to land on; it only makes sense inside a section.
             if (section != null) searchResultKey = focusKey;
+            else section = SettingsEssentials.SECTION;
             if (SettingRules.WHEN_ROWS.contains(focusKey)) revealed.add(focusKey);
             nav.unfoldFor(keySection, focusKey);
             nav.enterPane = focusRow = searchResultKey != null;
@@ -540,8 +549,24 @@ public class StreamSettings extends NightjarActivity {
         nav.navigateBack();
     }
 
+    private com.limelight.ui.ControllerStudioCardView visibleStudio() {
+        android.app.Fragment page = getFragmentManager().findFragmentById(R.id.stream_settings);
+        return page instanceof StreamSettingsFragment ? ((StreamSettingsFragment) page).visibleStudio() : null;
+    }
+
+    @Override
+    public boolean dispatchGenericMotionEvent(android.view.MotionEvent event) {
+        if (event.isFromSource(android.view.InputDevice.SOURCE_JOYSTICK)) {
+            com.limelight.ui.ControllerStudioCardView card = visibleStudio();
+            if (card != null) card.observe(event);
+        }
+        return super.dispatchGenericMotionEvent(event);
+    }
+
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent event) {
+        com.limelight.ui.ControllerStudioCardView card = visibleStudio();
+        if (card != null) card.observe(event);
         if (nav.handlePaneKeyBeforeSuper(event)) return true;
         if (super.dispatchKeyEvent(event)) return true;
         return nav.handlePaneKeyAfterSuper(event);

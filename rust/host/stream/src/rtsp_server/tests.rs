@@ -85,18 +85,57 @@ fn the_floor_uses_the_whole_frame_rate_not_the_fractional_one() {
     assert!(warnings.snapshot().is_empty());
 }
 
+/// A `Media` on free loopback ports for this test process.
+///
+/// `Media::new` binds the video/audio ports synchronously, tries the microphone
+/// port (a failure there only costs the microphone) and spawns a control worker
+/// on the control port: a running installed host or a parallel test process
+/// holding any of them, or a Windows excluded-port range (Hyper-V/WinNAT)
+/// covering them, fails or cripples the bind before the behavior under test
+/// runs. Probe a pid-staggered port slot instead — every UDP port `Media::new`
+/// binds (video, control, audio, mic), plus the spare claim port held until
+/// `Media::new` returns, as `stream::hdr::media_fixture` does — then point the
+/// host config at it. `extra` is any further config lines for the slot.
+fn media_fixture(
+    f: &crate::state::test_support::Fixture,
+    extra: &str,
+) -> Arc<crate::stream::Media> {
+    static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    const SLOTS: u16 = (40000 - 22000) / 32;
+    let bind: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let start = (std::process::id() % u32::from(SLOTS)) as u16;
+    let mut chosen = None;
+    for _ in 0..SLOTS {
+        let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let base = 22000 + (start.wrapping_add(index) % SLOTS) * 32;
+        let ports = butterpollo_config::config::Ports::from_base(base);
+        let Ok(claim) = std::net::UdpSocket::bind((bind, base + 22)) else {
+            continue;
+        };
+        let free = [ports.video, ports.control, ports.audio, ports.mic]
+            .into_iter()
+            .all(|port| std::net::UdpSocket::bind((bind, port)).is_ok());
+        if !free {
+            continue;
+        }
+        chosen = Some((base, ports, claim));
+        break;
+    }
+    let (base, ports, _claim) =
+        chosen.expect("media fixture: no free loopback UDP port slot in 22000..40000");
+    *f.host.config.write().unwrap() =
+        butterpollo_config::config::Config::parse(&format!("port = {base}\n{extra}")).unwrap();
+    let attempted = format!(
+        "media fixture bind {bind}:{} (video), {bind}:{} (audio) from port setting {base}",
+        ports.video, ports.audio
+    );
+    crate::stream::Media::new(f.host.clone(), bind).expect(&attempted)
+}
+
 #[tokio::test]
 async fn rejected_rtsp_requests_sanitize_wire_errors_and_ignore_unoffered_mic_setup() {
     let f = crate::state::test_support::Fixture::new();
     let h = f.host.clone();
-    let base_port = (25000u16..55000)
-        .step_by(20)
-        .find(|&base| std::net::UdpSocket::bind(("127.0.0.1", base)).is_ok())
-        .unwrap();
-    *h.config.write().unwrap() = butterpollo_config::config::Config::parse(&format!(
-        "port = {base_port}\nstream_mic = false\n"
-    ))
-    .unwrap();
     let mut launch = f.launch(f.client(0), butterpollo_session::session::Role::Stream);
     launch.peer = "127.0.0.1".parse().unwrap();
     launch.rtsp_encrypted = false;
@@ -104,7 +143,7 @@ async fn rejected_rtsp_requests_sanitize_wire_errors_and_ignore_unoffered_mic_se
     let client_uuid = launch.client.uuid.clone();
     h.sessions.lock().unwrap().queue(launch).unwrap();
 
-    let media = crate::stream::Media::new(h.clone(), "127.0.0.1".parse().unwrap()).unwrap();
+    let media = media_fixture(&f, "stream_mic = false\n");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (socket, peer) = tokio::join!(tokio::net::TcpStream::connect(addr), async {
@@ -185,12 +224,6 @@ async fn packed_444_announce_refusal_uses_packed_status_reason_for_client_fallba
     h.codecs.store(0x200, std::sync::atomic::Ordering::Release);
     h.packed_modes
         .store(0, std::sync::atomic::Ordering::Release);
-    let base_port = (25000u16..55000)
-        .step_by(20)
-        .find(|&base| std::net::UdpSocket::bind(("127.0.0.1", base)).is_ok())
-        .unwrap();
-    *h.config.write().unwrap() =
-        butterpollo_config::config::Config::parse(&format!("port = {base_port}\n")).unwrap();
     let mut launch = f.launch(f.client(0), butterpollo_session::session::Role::Stream);
     launch.peer = "127.0.0.1".parse().unwrap();
     launch.rtsp_encrypted = false;
@@ -198,7 +231,7 @@ async fn packed_444_announce_refusal_uses_packed_status_reason_for_client_fallba
     let client_uuid = launch.client.uuid.clone();
     h.sessions.lock().unwrap().queue(launch).unwrap();
 
-    let media = crate::stream::Media::new(h.clone(), "127.0.0.1".parse().unwrap()).unwrap();
+    let media = media_fixture(&f, "");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (socket, peer) = tokio::join!(tokio::net::TcpStream::connect(addr), async {
@@ -252,5 +285,217 @@ async fn packed_444_announce_refusal_uses_packed_status_reason_for_client_fallba
 
     drop(client);
     let _ = server_task.await;
+    let _ = h.sessions.lock().unwrap().pending.remove(&launch_id);
+}
+
+#[test]
+fn per_peer_rtsp_connection_cap_isolates_peers_and_releases_on_drop() {
+    let counts = Arc::new(Mutex::new(HashMap::new()));
+    let peer_a: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+    let peer_a_mapped =
+        std::net::IpAddr::V6(std::net::Ipv4Addr::new(192, 168, 1, 10).to_ipv6_mapped());
+    let peer_b: std::net::IpAddr = "192.168.1.11".parse().unwrap();
+
+    let mut held = Vec::new();
+    for _ in 0..MAX_CONNECTIONS_PER_PEER {
+        held.push(acquire_peer_permit(&counts, peer_a).expect("within per-peer cap"));
+    }
+    assert!(
+        acquire_peer_permit(&counts, peer_a).is_none(),
+        "same peer must be refused at cap"
+    );
+    assert!(
+        acquire_peer_permit(&counts, peer_a_mapped).is_none(),
+        "IPv4-mapped IPv6 form shares canonical peer cap"
+    );
+    let b_permit = acquire_peer_permit(&counts, peer_b).expect("other peer is unaffected");
+    drop(held.pop());
+    let reacquired = acquire_peer_permit(&counts, peer_a).expect("slot freed on drop");
+    drop(reacquired);
+    drop(held);
+    drop(b_permit);
+    assert!(
+        counts.lock().unwrap().is_empty(),
+        "peer table cleans up once all permits drop"
+    );
+}
+
+#[test]
+fn superseded_launch_detection_distinguishes_replaced_from_expired() {
+    let f = crate::state::test_support::Fixture::new();
+    let h = f.host.clone();
+    let client = f.client(0);
+    let first = f.launch(client.clone(), butterpollo_session::session::Role::Stream);
+    let second = f.launch(client, butterpollo_session::session::Role::Stream);
+
+    // While first is pending, it is not superseded.
+    h.sessions.lock().unwrap().queue(first.clone()).unwrap();
+    assert!(!is_superseded(&h, &first));
+
+    // When first expires with no replacement, it is not superseded (expiry still reports).
+    let _ = h.sessions.lock().unwrap().pending.remove(&first.id);
+    assert!(!is_superseded(&h, &first));
+
+    // When replaced by a newer pending launch of the same client and role, it is superseded.
+    h.sessions.lock().unwrap().queue(second.clone()).unwrap();
+    assert!(is_superseded(&h, &first));
+    assert!(!is_superseded(&h, &second));
+
+    let _ = h.sessions.lock().unwrap().pending.remove(&second.id);
+}
+
+#[tokio::test]
+async fn announce_refuses_plaintext_rtsp_when_encryption_is_required() {
+    let f = crate::state::test_support::Fixture::new();
+    let h = f.host.clone();
+    h.codecs.store(0x100, std::sync::atomic::Ordering::Release);
+    let mut launch = f.launch(f.client(0), butterpollo_session::session::Role::Stream);
+    launch.peer = "127.0.0.1".parse().unwrap();
+    launch.rtsp_encrypted = false;
+    let launch_id = launch.id.clone();
+    h.sessions.lock().unwrap().queue(launch).unwrap();
+
+    let media = media_fixture(&f, "lan_encryption_mode = 2\n");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (socket, peer) = tokio::join!(tokio::net::TcpStream::connect(addr), async {
+        listener.accept().await.unwrap()
+    });
+    let mut client = socket.unwrap();
+    let (server_sock, peer) = peer;
+    let configs = Arc::new(Mutex::new(HashMap::new()));
+    let mics = Arc::new(Mutex::new(HashSet::new()));
+
+    let server_task = tokio::spawn(connection(
+        server_sock,
+        peer,
+        tokio::time::Instant::now(),
+        h.clone(),
+        media,
+        configs.clone(),
+        mics,
+    ));
+
+    let sdp = "a=x-nv-video[0].clientViewportWd:1920\r\n\
+               a=x-nv-video[0].clientViewportHt:1080\r\n\
+               a=x-nv-video[0].maxFPS:60\r\n\
+               a=x-nv-vqos[0].bitStreamFormat:1\r\n\
+               a=x-ss-general.encryptionEnabled:7\r\n";
+    let req = format!(
+        "ANNOUNCE rtsp://127.0.0.1:{}/streamid=control/13/0 RTSP/1.0\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}",
+        addr.port(),
+        sdp.len(),
+        sdp
+    );
+    client.write_all(req.as_bytes()).await.unwrap();
+
+    let mut reply = vec![0u8; 1024];
+    let n = client.read(&mut reply).await.unwrap();
+    let text = String::from_utf8_lossy(&reply[..n]);
+    assert!(
+        text.starts_with("RTSP/1.0 403 "),
+        "plaintext RTSP must be refused with 403 when encryption is required: {text}"
+    );
+    assert!(configs.lock().unwrap().is_empty());
+
+    drop(client);
+    let _ = server_task.await;
+    let _ = h.sessions.lock().unwrap().pending.remove(&launch_id);
+}
+
+#[tokio::test]
+async fn announce_retains_mic_setup_until_play_and_clears_stale_config_on_refusal() {
+    let f = crate::state::test_support::Fixture::new();
+    let h = f.host.clone();
+    h.codecs.store(0x100, std::sync::atomic::Ordering::Release);
+    let mut launch = f.launch(f.client(0), butterpollo_session::session::Role::Stream);
+    launch.peer = "127.0.0.1".parse().unwrap();
+    launch.rtsp_encrypted = false;
+    let launch_id = launch.id.clone();
+    h.sessions.lock().unwrap().queue(launch).unwrap();
+
+    let media = media_fixture(&f, "");
+    let configs = Arc::new(Mutex::new(HashMap::new()));
+    let mics = Arc::new(Mutex::new(HashSet::from([launch_id.clone()])));
+
+    let send_announce = |sdp: &str,
+                         h: Shared,
+                         media: Arc<crate::stream::Media>,
+                         configs: Arc<Mutex<HashMap<String, Negotiated>>>,
+                         mics: Arc<Mutex<HashSet<String>>>| {
+        let sdp = sdp.to_owned();
+        async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (socket, peer) = tokio::join!(tokio::net::TcpStream::connect(addr), async {
+                listener.accept().await.unwrap()
+            });
+            let mut client = socket.unwrap();
+            let (server_sock, peer) = peer;
+            let task = tokio::spawn(connection(
+                server_sock,
+                peer,
+                tokio::time::Instant::now(),
+                h,
+                media,
+                configs,
+                mics,
+            ));
+            let req = format!(
+                "ANNOUNCE rtsp://127.0.0.1:{}/streamid=control/13/0 RTSP/1.0\r\nCSeq: 1\r\nContent-Type: application/sdp\r\nContent-Length: {}\r\n\r\n{}",
+                addr.port(),
+                sdp.len(),
+                sdp
+            );
+            client.write_all(req.as_bytes()).await.unwrap();
+            let mut reply = vec![0u8; 1024];
+            let n = client.read(&mut reply).await.unwrap();
+            drop(client);
+            let _ = task.await;
+            String::from_utf8_lossy(&reply[..n]).into_owned()
+        }
+    };
+
+    let good_sdp = format!(
+        "a=x-nv-video[0].clientViewportWd:1920\r\n\
+         a=x-nv-video[0].clientViewportHt:1080\r\n\
+         a=x-nv-video[0].maxFPS:60\r\n\
+         a=x-nv-vqos[0].bitStreamFormat:1\r\n\
+         a=x-ss-general.encryptionEnabled:{}\r\n",
+        1 | butterpollo_session::mic::ENCRYPTION
+    );
+    let first = send_announce(
+        &good_sdp,
+        h.clone(),
+        media.clone(),
+        configs.clone(),
+        mics.clone(),
+    )
+    .await;
+    assert!(first.starts_with("RTSP/1.0 200 OK\r\n"), "{first}");
+    assert!(configs.lock().unwrap()[&launch_id].mic);
+    assert!(mics.lock().unwrap().contains(&launch_id));
+
+    // A second ANNOUNCE before PLAY still retains the SETUP microphone state.
+    let second = send_announce(
+        &good_sdp,
+        h.clone(),
+        media.clone(),
+        configs.clone(),
+        mics.clone(),
+    )
+    .await;
+    assert!(second.starts_with("RTSP/1.0 200 OK\r\n"), "{second}");
+    assert!(configs.lock().unwrap()[&launch_id].mic);
+
+    // A refused follow-up ANNOUNCE (unavailable AV1 codec) clears the stale config.
+    let bad_sdp = "a=x-nv-video[0].clientViewportWd:1920\r\n\
+                   a=x-nv-video[0].clientViewportHt:1080\r\n\
+                   a=x-nv-video[0].maxFPS:60\r\n\
+                   a=x-nv-vqos[0].bitStreamFormat:2\r\n";
+    let refused = send_announce(bad_sdp, h.clone(), media, configs.clone(), mics).await;
+    assert!(refused.starts_with("RTSP/1.0 406 "), "{refused}");
+    assert!(!configs.lock().unwrap().contains_key(&launch_id));
+
     let _ = h.sessions.lock().unwrap().pending.remove(&launch_id);
 }

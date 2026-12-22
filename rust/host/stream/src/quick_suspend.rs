@@ -44,6 +44,8 @@ struct Suspended {
     count: usize,
     /// The device (or the console) that suspended it.
     by: String,
+    /// Generation of the running app frozen by this entry.
+    generation: String,
 }
 
 impl Tracker {
@@ -70,6 +72,7 @@ impl Tracker {
             journal: Journal::new((1, 1), title, 1),
             count: 1,
             by: "test".into(),
+            generation: String::new(),
         });
         let _ = self.changed();
     }
@@ -346,31 +349,48 @@ pub(crate) fn suspend_with_revision(h: &Host, who: Who<'_>) -> (Status, u64) {
         if let Some(reason) = shared(h) {
             return Err(refusal(reason));
         }
+        if h.stop.load(Ordering::Acquire) {
+            return Err(refusal(Reason::SessionBusy));
+        }
         let mut slot = h.quick_suspend.lock();
         if let Some(suspended) = slot.as_ref() {
             return Ok((suspended_status(suspended), h.quick_suspend.revision()));
         }
+        let check_post_freeze_stop = |generation: &str| {
+            let stopping = h.with_session(|machine, _, _| {
+                machine.state() == rubylight_native_api::session::State::Stopping
+            });
+            let app_gone_or_replaced = {
+                let current = h.current_app.lock().unwrap_or_else(PoisonError::into_inner);
+                current
+                    .as_ref()
+                    .is_none_or(|app| app.generation != generation)
+            };
+            h.stop.load(Ordering::Acquire) || stopping || app_gone_or_replaced
+        };
         let suspended = match freeze(h, by, &mut suspend::Thaw) {
             Ok(suspended) => suspended,
             Err((refused, Some(leftover))) => {
+                let generation = leftover.generation.clone();
                 *slot = Some(*leftover);
                 let _ = h.quick_suspend.changed();
+                drop(slot);
+                if check_post_freeze_stop(&generation) {
+                    thaw(h, "the session ends");
+                }
                 return Err(refused);
             }
             Err((refused, None)) => return Err(refused),
         };
+        let generation = suspended.generation.clone();
         let answer = suspended_status(&suspended);
         *slot = Some(suspended);
         let revision = h.quick_suspend.changed();
         drop(slot);
-        // A teardown the host starts on its own (the game's stop, the grace
-        // period) takes no transition: one that began before the game was
-        // suspended resumed nothing, so resume it here. One that begins from
-        // now on finds the game suspended and resumes it itself.
-        let stopping = h.with_session(|machine, _, _| {
-            machine.state() == rubylight_native_api::session::State::Stopping
-        });
-        if stopping {
+        // A teardown or host shutdown that runs without `launch_transition` may have
+        // entered Stopping (or already finished and cleared `current_app`) while we froze:
+        // thaw immediately so frozen PIDs are never orphaned on an idle or stopping host.
+        if check_post_freeze_stop(&generation) {
             thaw(h, "the session ends");
             return Err(refusal(Reason::SessionBusy));
         }
@@ -384,6 +404,16 @@ pub(crate) fn suspend_with_revision(h: &Host, who: Who<'_>) -> (Status, u64) {
         );
         (Status::refused(&refused, title), revision_before)
     })
+}
+
+fn filter_session_processes(
+    all: &[butterpollo_session::steam::Process],
+    mut same_session: impl FnMut(u32) -> bool,
+) -> Vec<butterpollo_session::steam::Process> {
+    all.iter()
+        .filter(|process| same_session(process.pid))
+        .cloned()
+        .collect()
 }
 
 /// Pick, journal and suspend the game's processes. What was suspended is
@@ -400,10 +430,13 @@ fn freeze(
         (refusal(Reason::IoOrOsError), None)
     };
     leftovers(h, thaw).map_err(|refused| (refused, None))?;
-    // Listed before `current_app` is locked, as every owner of that lock does.
-    let session = crate::process::session_processes().map_err(os)?;
+    // Listed once before `current_app` is locked, as every owner of that lock does.
+    let current_session = butterpollo_win_io::process::current_session().map_err(os)?;
     let all = butterpollo_win_io::process::processes().map_err(os)?;
-    let (roots, title) = {
+    let session = filter_session_processes(&all, |pid| {
+        butterpollo_win_io::process::process_session(pid).ok() == Some(current_session)
+    });
+    let (roots, title, generation) = {
         let app = h.current_app.lock().unwrap_or_else(PoisonError::into_inner);
         let app = app
             .as_ref()
@@ -411,7 +444,7 @@ fn freeze(
         let roots = app
             .suspend_roots(&session)
             .map_err(|_| (refusal(Reason::NoOwnedProcess), None))?;
-        (roots, app.name.clone())
+        (roots, app.name.clone(), app.generation.clone())
     };
     let plan = plan_for_roots(&roots, &all, std::process::id()).map_err(|r| (r, None))?;
     let mut journal = Journal::new(suspend_watch::me(), &title, now_ms());
@@ -457,6 +490,7 @@ fn freeze(
                         journal: remaining,
                         count,
                         by,
+                        generation,
                     }))
                 };
                 let reason = match error {
@@ -485,7 +519,12 @@ fn freeze(
         left_running = plan.left_running.join(", "),
         "Quick Suspend: the game is suspended"
     );
-    Ok(Suspended { journal, count, by })
+    Ok(Suspended {
+        journal,
+        count,
+        by,
+        generation,
+    })
 }
 
 /// Run [`policy::plan`] for `roots`, ensuring a live protected root (`started == 0`)

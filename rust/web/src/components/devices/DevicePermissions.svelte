@@ -4,9 +4,11 @@
   let {
     draft = $bindable(),
     sleepUnavailable = null,
+    hibernateUnavailable = null,
   }: {
     draft: Draft;
     sleepUnavailable?: string | null;
+    hibernateUnavailable?: string | null;
   } = $props();
 
   function setPermission(bit: number, granted: boolean) {
@@ -38,13 +40,22 @@
           <input type="checkbox" bind:checked={draft.pairing_approve} />
           Approve new devices: pair another device from this device
         </label>
-        {#if sleepUnavailable}
-          <p class="note">Sleep PC is unavailable: {sleepUnavailable}.</p>
+        {#if sleepUnavailable && hibernateUnavailable}
+          <p class="note">Sleep PC is unavailable: {sleepUnavailable}. Hibernate PC is unavailable: {hibernateUnavailable}.</p>
         {:else}
           <label class="check">
             <input type="checkbox" bind:checked={draft.allow_sleep} />
-            Sleep PC: put this PC to sleep from this device while nothing is running
+            {#if !sleepUnavailable && !hibernateUnavailable}
+              Sleep and hibernate PC: put this PC to sleep or hibernate it from this device while nothing is running
+            {:else if !sleepUnavailable}
+              Sleep PC: put this PC to sleep from this device while nothing is running
+            {:else}
+              Hibernate PC: hibernate this PC from this device while nothing is running
+            {/if}
           </label>
+          {#if sleepUnavailable}
+            <p class="note">Sleep PC is unavailable: {sleepUnavailable}.</p>
+          {/if}
         {/if}
         <label class="check">
           <input type="checkbox" bind:checked={draft.allow_restart_shutdown} />

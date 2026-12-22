@@ -91,7 +91,7 @@ fn generated_tables_match_settings_toml_counts_and_uniqueness() {
             toml_restarts.insert(key);
         }
     }
-    assert_eq!(toml_keys.len(), 235);
+    assert_eq!(toml_keys.len(), 290);
 
     let generated_overrides: BTreeSet<&str> = super::super::catalog_gen::OVERRIDE_ALLOWED
         .iter()
@@ -102,7 +102,7 @@ fn generated_tables_match_settings_toml_counts_and_uniqueness() {
         super::super::catalog_gen::OVERRIDE_ALLOWED.len()
     );
     assert_eq!(generated_overrides, toml_overrides);
-    assert_eq!(generated_overrides.len(), 106);
+    assert_eq!(generated_overrides.len(), 141);
     for key in &generated_overrides {
         assert!(override_allowed(key), "{key}");
         assert!(!retired_name(key), "{key} is retired yet overridable");
@@ -114,13 +114,13 @@ fn generated_tables_match_settings_toml_counts_and_uniqueness() {
     assert_eq!(generated_restarts.len(), 30);
 
     assert_eq!(HARDWARE_METRICS.len(), 15);
-    assert_eq!(SETTINGS_30.len(), 10);
+    assert_eq!(SETTINGS_30.len(), 11);
     assert_eq!(RETIRED_VALUES.len(), 3);
-    assert_eq!(RENAMED_KEYS.len(), 3);
-    assert_eq!(REMOVED_KEYS.len(), 108);
+    assert_eq!(RENAMED_KEYS.len(), 4);
+    assert_eq!(REMOVED_KEYS.len(), 72);
     assert_eq!(REMOVED_PREFIXES.len(), 2);
-    assert_eq!(FOLDED_KEYS.len(), 10);
-    assert_eq!(REMOVED_APP_KEYS.len(), 1);
+    assert_eq!(FOLDED_KEYS.len(), 11);
+    assert_eq!(REMOVED_APP_KEYS.len(), 3);
     assert_eq!(RENAMED_APP_SWITCHES.len(), 1);
 }
 
@@ -142,4 +142,38 @@ fn generated_restart_keys_match_host_web_config() {
         })
         .collect();
     assert_eq!(RESTART_KEYS, web_keys.as_slice());
+}
+
+#[test]
+fn mcp_guard_settings_default_fail_closed_and_clamp_custom_values() {
+    let defaults = Config::default().mcp_guard_settings();
+    assert!(!defaults.enabled);
+    assert!(defaults.require_session_approval);
+    assert_eq!(defaults.panic_hotkey, DEFAULT_MCP_PANIC_HOTKEY);
+    assert_eq!(defaults.human_takeover_cooldown_ms, 5_000);
+    assert_eq!(defaults.max_actions_per_sec, 10);
+    assert_eq!(defaults.stuck_key_timeout_ms, 5_000);
+    assert!(defaults.prefer_spectator_virtual_display);
+
+    let custom = Config::parse(
+        "mcp_computer_use_enabled = true\n\
+         mcp_require_session_approval = false\n\
+         mcp_panic_hotkey = \"Ctrl+Shift+Esc\"\n\
+         mcp_human_takeover_cooldown_ms = 100\n\
+         mcp_max_actions_per_sec = 999\n\
+         mcp_spectator_virtual_display = false\n",
+    )
+    .unwrap()
+    .mcp_guard_settings();
+    assert!(custom.enabled);
+    assert!(!custom.require_session_approval);
+    assert_eq!(custom.panic_hotkey, "Ctrl+Shift+Esc");
+    assert_eq!(custom.human_takeover_cooldown_ms, 500);
+    assert_eq!(custom.max_actions_per_sec, 60);
+    assert!(!custom.prefer_spectator_virtual_display);
+
+    let blank_hotkey = Config::parse("mcp_panic_hotkey = \"   \"\n")
+        .unwrap()
+        .mcp_guard_settings();
+    assert_eq!(blank_hotkey.panic_hotkey, DEFAULT_MCP_PANIC_HOTKEY);
 }

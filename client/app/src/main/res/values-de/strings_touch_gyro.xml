@@ -1,0 +1,12 @@
+<resources>
+    <string name="touch_gyro">Gyro-Zielen</string>
+    <string name="touch_gyro_off">Aus</string>
+    <string name="touch_gyro_always">Beim Spielen immer</string>
+    <string name="touch_gyro_hold">Solange eine ausgewählte Taste gedrückt ist</string>
+    <string name="touch_gyro_move">Gyro-Zielen in diese Zone verschieben?</string>
+    <string name="touch_gyro_add">Füge zuerst eine eigene Taste hinzu.</string>
+    <string name="touch_gyro_sensitivity">Gyro-Empfindlichkeit</string>
+    <string name="touch_gyro_accel">Gyro-Beschleunigung</string>
+    <string name="touch_gyro_forwarded">Gyro-Zielen pausiert. Das Gyroskop des Geräts wird bereits für die Controllerbewegung verwendet.</string>
+    <string name="touch_gyro_unavailable">Gyro-Zielen nicht verfügbar. Kein funktionierendes Gyroskop gefunden.</string>
+</resources>

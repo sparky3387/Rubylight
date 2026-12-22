@@ -243,7 +243,7 @@ export function measureStickyHeader(): number {
   return aside && getComputedStyle(aside).position === 'sticky' ? Math.round(aside.getBoundingClientRect().height) : 0;
 }
 
-/** The section at the top of the window, under the sticky bars. */
+/** Follow a visible, focused control after a search jump, otherwise the first section under the sticky bars. */
 export function activeSection(
   frame: HTMLElement | undefined,
   sections: string[],
@@ -252,9 +252,15 @@ export function activeSection(
 ): string | null {
   if (!frame) return null;
   const line = headerHeight + contentsHeight + 24;
+  const focused = document.activeElement;
+  const field = focused?.closest('[data-setting]') ? focused : null;
   let found = sections[0] ?? '';
   for (const name of sections) {
     const element = document.getElementById(groupAnchor(name));
+    if (field && element?.contains(field)) {
+      const box = field.getBoundingClientRect();
+      if (box.top >= headerHeight + contentsHeight && box.bottom <= window.innerHeight) return name;
+    }
     if (element && element.getBoundingClientRect().top <= line) found = name;
   }
   return found;
@@ -286,11 +292,13 @@ export function observeStickyHeader(onMeasure: () => void, onSpy: () => void): (
     onScroll();
   };
   window.addEventListener('scroll', onScroll, { passive: true });
+  window.addEventListener('focusin', onScroll);
   window.addEventListener('resize', onResize);
   return () => {
     cancelAnimationFrame(frameRequest);
     observer?.disconnect();
     window.removeEventListener('scroll', onScroll);
+    window.removeEventListener('focusin', onScroll);
     window.removeEventListener('resize', onResize);
   };
 }
@@ -326,7 +334,11 @@ export function focusSettingRow(key: string): boolean {
   const row = document.querySelector<HTMLElement>(`[data-setting="${CSS.escape(key)}"]`);
   if (!row) return false;
   row.scrollIntoView({ block: 'center' });
-  row.querySelector<HTMLElement>('input, select, textarea, button')?.focus({ preventScroll: true });
+  // The label may have an info button before its input. Land on the
+  // editable control first and keep a hardware explanation focusable too.
+  const control = row.querySelector<HTMLElement>('.control :is(input, select, textarea, button):enabled');
+  if (!control) row.tabIndex = -1;
+  (control ?? row).focus({ preventScroll: true });
   const mark = getComputedStyle(row).getPropertyValue('--accent-soft').trim();
   if (mark && !prefersReducedMotion()) {
     row.animate([{ backgroundColor: mark }, { backgroundColor: 'transparent' }], { duration: 1800, easing: 'ease-out' });

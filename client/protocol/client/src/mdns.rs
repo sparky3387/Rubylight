@@ -39,8 +39,16 @@ impl MdnsDiscoveryTracker {
         self.lock().begin_candidate(candidate, generation)
     }
 
-    pub fn mark_answered(&self, candidate: CandidateKey) {
-        self.lock().mark_answered(candidate);
+    pub fn finish_candidate(&self, candidate: CandidateKey, generation: u64, answered: bool) {
+        if answered {
+            self.lock().mark_answered(candidate, generation);
+        } else {
+            self.lock().mark_unreachable(&candidate, generation);
+        }
+    }
+
+    pub fn service_lost(&self, name: &str, generation: u64) {
+        self.lock().service_lost(name, generation);
     }
 
     pub fn forget_answered(&self) {
@@ -124,7 +132,7 @@ mod tests {
             tracker.begin_candidate(candidate.clone(), gen1),
             ProbeDecision::Probe
         );
-        tracker.mark_answered(candidate.clone());
+        tracker.finish_candidate(candidate.clone(), gen1, true);
         assert_eq!(tracker.computers().len(), 1);
         let gen2 = tracker.reset();
         assert_eq!(

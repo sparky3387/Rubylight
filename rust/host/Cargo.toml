@@ -9,7 +9,6 @@ license.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
-butterpollo-config = { path = "../core/config" }
 butterpollo-media-policy = { path = "../core/media-policy" }
 butterpollo-session = { path = "../core/session" }
 butterpollo-win-display = { path = "../windows/display" }
@@ -18,7 +17,7 @@ butterpollo-win-io = { path = "../windows/io" }
 butterpollo-stream = { path = "stream" }
 butterpollo-webrtc = { path = "webrtc" }
 butterpollo-web = { path = "web" }
-tokio = { version = "1.48", features = ["full"] }
+tokio = { version = "1.48", features = ["macros", "net", "rt-multi-thread", "signal", "time"] }
 clap = { version = "4.5", features = ["derive"] }
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 tracing-appender = "0.2"

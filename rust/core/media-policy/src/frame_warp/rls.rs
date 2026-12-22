@@ -130,6 +130,17 @@ impl Kind {
             Kind::Mouse | Kind::Gyro => &NO_CURVE,
         }
     }
+
+    /// Minimum per-chunk `|u|` on an axis to count as excited: below this, covariance and
+    /// faded statistics stay frozen so stillness or single-axis pans do not wind up `P`.
+    pub(super) fn excitation_deadband(self) -> f64 {
+        match self {
+            Kind::Mouse => 0.5,
+            Kind::Stick => 1e-4,
+            // BIAS_STILL_RATE (0.05 rad/s) * CHUNK_US (0.03 s).
+            Kind::Gyro => 1.5e-3,
+        }
+    }
 }
 
 /// One axis of one candidate.
@@ -145,6 +156,26 @@ struct Axis {
     chunks: f64,
 }
 
+/// Whether any candidate saw excitation in this chunk on this axis or only on the orthogonal axis.
+#[derive(Clone, Copy)]
+enum Excitation {
+    None,
+    ThisAxis,
+    OtherAxis,
+}
+
+impl Excitation {
+    fn for_axis(any_excited: [bool; 2], axis: usize) -> Self {
+        if any_excited[axis] {
+            Self::ThisAxis
+        } else if any_excited[1 - axis] {
+            Self::OtherAxis
+        } else {
+            Self::None
+        }
+    }
+}
+
 impl Axis {
     fn new(gain: f64, p: f64) -> Self {
         Self {
@@ -158,15 +189,60 @@ impl Axis {
         }
     }
 
-    fn update(&mut self, u: f64, m: f64, lambda: f64, p_cap: f64) {
-        let k = self.p * u / (lambda + self.p * u * u);
-        self.gain += k * (m - self.gain * u);
-        self.p = ((self.p - k * u * self.p) / lambda).min(p_cap);
-        self.uu = lambda * self.uu + u * u;
-        self.um = lambda * self.um + u * m;
-        self.mm = lambda * self.mm + m * m;
-        self.input = lambda * self.input + u.abs();
-        self.chunks = lambda * self.chunks + f64::from(u8::from(u != 0.0));
+    fn update(
+        &mut self,
+        u: f64,
+        m: f64,
+        lambda: f64,
+        p_cap: f64,
+        deadband: f64,
+        excitation: Excitation,
+    ) {
+        if !u.is_finite() || !m.is_finite() {
+            return;
+        }
+        if u.abs() > deadband {
+            let denom = lambda + self.p * u * u;
+            let k = self.p * u / denom;
+            self.gain += k * (m - self.gain * u);
+            self.p = (self.p / denom).min(p_cap);
+            self.uu = lambda * self.uu + u * u;
+            self.um = lambda * self.um + u * m;
+            self.mm = lambda * self.mm + m * m;
+            self.input = lambda * self.input + u.abs();
+            self.chunks = lambda * self.chunks + 1.0;
+        } else if m.abs() > NOISE {
+            match excitation {
+                Excitation::ThisAxis => {
+                    // Another lag or curve on this same axis is excited while this candidate sees
+                    // no excitation and non-trivial motion (e.g. wrong lag or wrong stick
+                    // deadzone): keep `(gain, p)` frozen against covariance windup, while
+                    // forgetting stale evidence and recording the unexplained `m²`.
+                    self.uu *= lambda;
+                    self.um *= lambda;
+                    self.mm = lambda * self.mm + m * m;
+                    self.input *= lambda;
+                    self.chunks *= lambda;
+                }
+                Excitation::OtherAxis => {
+                    // Only the orthogonal axis is excited while this axis has zero input
+                    // everywhere in this chunk and non-trivial motion (e.g. wrong gyro yaw axis,
+                    // or camera bob on an idle pitch axis during horizontal panning). Preserve any
+                    // already-learned regressor energy (`uu`, `um`, `input`, `chunks`) and forget
+                    // only the orthogonal residual subspace `R = mm - um²/uu`, preserving exact
+                    // PSD `residual(g) >= 0` while still accumulating `m²` so an uncalibrated
+                    // wrong-axis candidate loses explained share.
+                    let explained = if self.uu > 1e-18 {
+                        (self.um * self.um / self.uu).clamp(0.0, self.mm)
+                    } else {
+                        0.0
+                    };
+                    let residual = (self.mm - explained).max(0.0);
+                    self.mm = explained + lambda * residual + m * m;
+                }
+                Excitation::None => {}
+            }
+        }
     }
 
     /// What `gain` leaves of this axis's motion.
@@ -276,28 +352,54 @@ impl Rls {
     /// input was turning the camera then).
     pub fn update(&mut self, m: [f64; 2], input: impl Fn((f32, f32), u64) -> Option<[f64; 2]>) {
         let (lambda, hit) = self.check(m, &input);
-        self.lambda = lambda;
         let p_cap = P_COLD / self.kind.unit();
+        let deadband = self.kind.excitation_deadband();
         let mut fed = false;
+        let mut any_excited = [false; 2];
         for (curve, lags) in self.kind.curves().iter().zip(self.cells.iter_mut()) {
-            for (lag, axes) in lags.iter_mut().enumerate() {
+            let mut samples = [None; LAGS];
+            for (lag, slot) in samples.iter_mut().enumerate() {
                 let Some(u) = input(*curve, Self::lag_us(lag)) else {
                     continue;
                 };
                 fed = true;
                 for axis in 0..2 {
-                    axes[axis].update(u[axis], m[axis], lambda, p_cap);
+                    if u[axis].is_finite() && u[axis].abs() > deadband {
+                        any_excited[axis] = true;
+                    }
+                }
+                *slot = Some(u);
+            }
+            for (axes, sample) in lags.iter_mut().zip(samples) {
+                let Some(u) = sample else {
+                    continue;
+                };
+                for axis in 0..2 {
+                    axes[axis].update(
+                        u[axis],
+                        m[axis],
+                        lambda,
+                        p_cap,
+                        deadband,
+                        Excitation::for_axis(any_excited, axis),
+                    );
                 }
             }
         }
+        let excited = any_excited[0] || any_excited[1];
         if fed {
+            if excited || hit.is_some() {
+                self.lambda = lambda;
+            }
             match hit {
                 Some(true) => self.misses = 0,
                 Some(false) => self.misses = self.misses.saturating_add(1),
                 None => {}
             }
-            self.motion = lambda * self.motion + m[0].abs() + m[1].abs();
-            self.select();
+            if excited {
+                self.motion = lambda * self.motion + m[0].abs() + m[1].abs();
+                self.select();
+            }
             self.decide();
         }
     }
@@ -333,9 +435,12 @@ impl Rls {
     /// calibrator does.
     fn share(&self, place: Place) -> Option<(f64, [f64; 2])> {
         let axes = &self.cells[place.curve][place.lag];
-        let min = self.kind.min_input() * 0.25;
+        let full = self.kind.min_input();
+        let min = full * 0.25;
         let enough = |a: usize| {
-            axes[a].input >= min && axes[a].input * 4.0 >= axes[1 - a].input && axes[a].uu > 0.0
+            axes[a].uu > 0.0
+                && (axes[a].input >= full
+                    || axes[a].input >= min && axes[a].input * 4.0 >= axes[1 - a].input)
         };
         let mirror_axis = matches!(self.kind, Kind::Mouse);
         let gain = match (enough(0), enough(1)) {
@@ -368,6 +473,8 @@ impl Rls {
         }
         let Some((top, top_share)) = best else {
             self.best = None;
+            self.locked = false;
+            self.warm_locked = false;
             return;
         };
         if self.locked
@@ -396,11 +503,17 @@ impl Rls {
                     .map(|(share, gain)| (place, share, gain))
             });
         self.best = chosen.or_else(|| self.share(top).map(|(share, gain)| (top, share, gain)));
+        if self.best.is_none() {
+            self.locked = false;
+            self.warm_locked = false;
+        }
     }
 
     /// Locks, unlocks, or drops a prior that disagrees.
     fn decide(&mut self) {
         let Some((place, share, _)) = self.best else {
+            self.locked = false;
+            self.warm_locked = false;
             return;
         };
         let axes = &self.cells[place.curve][place.lag];
@@ -458,12 +571,12 @@ impl Rls {
     }
 
     pub fn locked(&self) -> bool {
-        self.locked
+        self.locked && self.best.is_some()
     }
 
     /// Whether the lock came from the saved prior, confirmed by this stream's turns.
     pub fn warm_locked(&self) -> bool {
-        self.locked && self.warm_locked
+        self.locked() && self.warm_locked
     }
 
     /// Whether the fit still runs from a saved prior.

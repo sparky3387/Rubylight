@@ -311,6 +311,188 @@ fn settings_backup_restore_with_secrets_replaces_pairing_identity() {
 }
 
 #[test]
+fn settings_backup_keeps_work_bindings_and_the_access_journal_local() {
+    use crate::workstation::access::{BINDING_KEY, FILE};
+
+    let source = profile();
+    let root = source.path();
+    let paired = root.join("credentials/pairs.json");
+    write(&root.join(CONFIG), "file_state = credentials/pairs.json\n");
+    let mut document = crate::state::load_json(&root.join(PAIRED), Value::Null).unwrap();
+    let binding = uuid::Uuid::new_v4().to_string();
+    document["root"]["named_devices"][0][BINDING_KEY] = json!(binding);
+    crate::state::write_json(&paired, &document).unwrap();
+    // The original file can still supply the console's sign-in credentials.
+    crate::state::write_json(&root.join(PAIRED), &document).unwrap();
+    write(&root.join(FILE), r#"{"grant_id":"local-grant"}"#);
+    for secrets in [false, true] {
+        let bytes = backup(root, secrets);
+        let archive = read(Cursor::new(&bytes)).unwrap();
+        assert!(!archive.files.contains_key(FILE));
+        assert!(!archive.files.contains_key("credentials/pairs.json"));
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains("local-grant"));
+        assert!(!text.contains(BINDING_KEY));
+        assert!(!text.contains(&binding));
+        let with_journal = tampered(
+            &bytes,
+            |files, _| {
+                files.insert(FILE.into(), b"{}".to_vec());
+            },
+            true,
+        );
+        assert!(read(Cursor::new(&with_journal)).is_err());
+        assert!(verify(Cursor::new(&with_journal)).is_err());
+    }
+    let archive = read(Cursor::new(backup(root, true))).unwrap();
+    write(&root.join(CONFIG), &format!("credentials_file = {FILE}\n"));
+    let mut buffer = Cursor::new(Vec::new());
+    assert!(export(root, true, "test", 0, &mut buffer).is_err());
+    assert!(buffer.into_inner().is_empty());
+    assert!(apply(&archive, root, String::new).is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.join(FILE)).unwrap(),
+        r#"{"grant_id":"local-grant"}"#
+    );
+}
+
+#[test]
+fn settings_backup_settings_only_never_replaces_or_drops_a_work_binding() {
+    use crate::workstation::access::BINDING_KEY;
+
+    let plain = backup(profile().path(), false);
+    let older = tampered(
+        &plain,
+        |files, _| {
+            let mut devices: Value = serde_json::from_slice(&files[DEVICES]).unwrap();
+            devices["devices"][0]["settings"][BINDING_KEY] =
+                json!(uuid::Uuid::new_v4().to_string());
+            files.insert(DEVICES.into(), serde_json::to_vec(&devices).unwrap());
+        },
+        true,
+    );
+    let target = profile();
+    let path = target.path().join(PAIRED);
+    let mut original = crate::state::load_json(&path, Value::Null).unwrap();
+    let binding = uuid::Uuid::new_v4().to_string();
+    original["root"]["named_devices"][0][BINDING_KEY] = json!(binding);
+    original["root"]["named_devices"][0]["display_mode"] = json!("1280x720x60");
+    for bytes in [plain, older] {
+        crate::state::write_json(&path, &original).unwrap();
+        apply(
+            &read(Cursor::new(bytes)).unwrap(),
+            target.path(),
+            String::new,
+        )
+        .unwrap();
+        let restored = crate::state::load_json(&path, Value::Null).unwrap();
+        let device = &restored["root"]["named_devices"][0];
+        assert_eq!(device[BINDING_KEY], binding);
+        assert_eq!(device["display_mode"], "1920x1080x60");
+    }
+}
+
+#[test]
+fn settings_backup_restored_pairings_need_fresh_work_approval_even_for_legacy_grants() {
+    use crate::state::{Client, PLAY_DEVICE_PERMISSION, PairedState};
+    use crate::workstation::{
+        AccessPath,
+        access::{self, AccessStore, Grant, Update},
+    };
+
+    let cert = crate::test_cert(0);
+    for legacy in [true, false] {
+        let host = profile();
+        let root = host.path();
+        let mut client = Client {
+            name: "Phone".into(),
+            cert: cert.clone(),
+            uuid: "d1".into(),
+            perm: PLAY_DEVICE_PERMISSION,
+            enabled: true,
+            extra: BTreeMap::new(),
+        };
+        if !legacy {
+            access::renew_binding(&mut client);
+        }
+        let paired = json!({"root":{"named_devices":[client]}});
+        let clients = std::slice::from_ref(&client);
+        let store = AccessStore::new(root);
+        let snapshot = store.snapshot(clients).unwrap();
+        store
+            .update(
+                clients,
+                Update::Grant {
+                    expected_revision: snapshot.revision,
+                    id: snapshot.devices[0].id.clone(),
+                    grant: Grant::view_only(),
+                },
+            )
+            .unwrap();
+        assert!(
+            store
+                .viewer_evidence(clients, &client, AccessPath::Lan)
+                .is_some()
+        );
+        let journal = std::fs::read(root.join(access::FILE)).unwrap();
+        // An older full backup can contain the previously approved identity.
+        // A disabled or removed client may still have an unpruned journal row.
+        let nested = if legacy {
+            "credentials/pairs.json"
+        } else {
+            "game-settings/pairs.json"
+        };
+        let bytes = tampered(
+            &backup(root, true),
+            |files, _| {
+                files.insert(PAIRED.into(), serde_json::to_vec(&paired).unwrap());
+                // Older backups could also store an unsanitized folder copy.
+                files.insert(nested.into(), serde_json::to_vec(&paired).unwrap());
+            },
+            true,
+        );
+        write(&root.join(CONFIG), &format!("file_state = {nested}\n"));
+        let path = root.join(nested);
+        write(&path, r#"{"root":{"named_devices":[]}}"#);
+        let preview = inspect_reader(Cursor::new(&bytes), root).unwrap();
+        assert!(
+            preview
+                .changes
+                .iter()
+                .any(|change| change.item == "pairing" && change.detail.contains("Work access"))
+        );
+        let mut previous = client.extra.get(access::BINDING_KEY).cloned();
+        for staged in [false, true] {
+            if staged {
+                std::fs::create_dir_all(root.join(BACKUPS)).unwrap();
+                std::fs::write(root.join(BACKUPS).join(STAGED), &bytes).unwrap();
+                assert!(apply_staged(root, String::new).unwrap());
+            } else {
+                apply(&read(Cursor::new(&bytes)).unwrap(), root, String::new).unwrap();
+            }
+            let loaded = PairedState::load_strict(&path).unwrap();
+            let restored = &loaded.clients[0];
+            assert_eq!(restored.uuid, client.uuid);
+            assert_eq!(restored.cert, client.cert);
+            assert!(restored.allows(PLAY_DEVICE_PERMISSION));
+            let current = restored.extra.get(access::BINDING_KEY).cloned();
+            assert_ne!(current, previous);
+            previous = current;
+            assert_eq!(
+                store.snapshot(&loaded.clients).unwrap().devices[0].grant,
+                Grant::default()
+            );
+            assert!(
+                store
+                    .viewer_evidence(&loaded.clients, restored, AccessPath::Lan)
+                    .is_none()
+            );
+            assert_eq!(std::fs::read(root.join(access::FILE)).unwrap(), journal);
+        }
+    }
+}
+
+#[test]
 fn settings_backup_a_staged_restore_applies_once_and_a_bad_one_is_set_aside() {
     let source = profile();
     write(&source.path().join(CONFIG), "sunshine_name = Studio\n");
@@ -746,4 +928,61 @@ fn streaming_inspect_reader_matches_summarize_and_rejects_tampered_cover() {
         inspect_reader(Cursor::new(&broken), target.path()).unwrap_err()
     );
     assert!(err.contains("changed or damaged"), "{err}");
+}
+
+#[test]
+fn non_secret_restore_strips_injected_secret_keys_and_apply_staged_streams_assets() {
+    let source = profile();
+    let target = profile();
+    write(&target.path().join(CONFIG), "encoder=nvenc\n");
+    let plain = backup(source.path(), false);
+    // Craft a `secrets: false` archive whose stored `sunshine.conf` actually injects a secret key.
+    let crafted = tampered(
+        &plain,
+        |files, _| {
+            files.insert(
+                CONFIG.into(),
+                b"encoder=amf\nsteamgriddb_api_key=injected-secret\n".to_vec(),
+            );
+        },
+        true,
+    );
+    assert!(
+        read(Cursor::new(&crafted))
+            .unwrap()
+            .config()
+            .values
+            .contains_key("steamgriddb_api_key")
+    );
+    let backups_dir = target.path().join(BACKUPS);
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    std::fs::write(backups_dir.join(STAGED), &crafted).unwrap();
+
+    assert!(apply_staged(target.path(), String::new).unwrap());
+    let restored = Config::load(&target.path().join(CONFIG)).unwrap();
+    assert_eq!(restored.get("encoder", ""), "amf");
+    assert!(!restored.values.contains_key("steamgriddb_api_key"));
+    assert_eq!(
+        std::fs::read(target.path().join("covers/u1.png")).unwrap(),
+        b"png"
+    );
+}
+
+#[test]
+fn apply_staged_with_secrets_restores_tls_credentials() {
+    let source = profile();
+    let target = profile();
+    write(&target.path().join(CERTIFICATE), "target-cert");
+    write(&target.path().join(KEY), "target-key");
+    let bytes = backup(source.path(), true);
+    let backups_dir = target.path().join(BACKUPS);
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    std::fs::write(backups_dir.join(STAGED), &bytes).unwrap();
+
+    assert!(apply_staged(target.path(), String::new).unwrap());
+    assert_eq!(
+        std::fs::read(target.path().join(CERTIFICATE)).unwrap(),
+        b"cert"
+    );
+    assert_eq!(std::fs::read(target.path().join(KEY)).unwrap(), b"key");
 }

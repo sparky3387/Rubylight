@@ -172,6 +172,7 @@ fn offer(h: &Shared, config: &Config, dolby: u8) -> Offered {
         ltr_ack: true,
         hdr_calibration: true,
         gamepad_override: true,
+        wifi_keepawake: true,
     }
 }
 
@@ -201,10 +202,11 @@ const ENCODER_WRITES_HLG: bool = true;
 /// `hdr::PYROWAVE_HLG`; its conversion takes the same HLG curve from
 /// `gpu_color::constants`.
 fn hdr_formats(h: &Shared, _config: &Config) -> u8 {
+    let backend = *h.probed_encoder.lock().unwrap();
     butterpollo_media_policy::extensions::hdr_offer(
         h.codecs.load(std::sync::atomic::Ordering::Acquire),
         ENCODER_WRITES_HLG,
-        true,
+        butterpollo_media_policy::encoder_policy::writes_dolby_vision(backend),
     )
 }
 
@@ -697,8 +699,11 @@ mod tests {
         }
     }
 
-    /// Arrival feedback is offered only while congestion control is on; a saved
-    /// `host_adaptive_bitrate`, which is retired, changes nothing.
+    /// Arrival feedback is offered only while congestion control is explicitly
+    /// on (`delay`; it applies nothing until a valid report arrives). The
+    /// default unset adaptive-bitrate setting does NOT arm it, pending the
+    /// A/B recorded in `docs/status.md`; an explicit `on` keeps it off, and a
+    /// saved `host_adaptive_bitrate`, which is retired, changes nothing.
     #[test]
     fn transport_feedback_follows_congestion_control() {
         for (text, offered) in [
@@ -718,6 +723,77 @@ mod tests {
         ] {
             let config = Config::parse(text).unwrap();
             assert_eq!(transport_feedback(&config), offered, "{text}");
+        }
+    }
+
+    /// The wired-LAN FEC default needs a measured wired hint: an unmeasured
+    /// client (no link hint, no wireless flag — stock Moonlight, or a tunnel
+    /// address that looks local) is unknown, not wired, and keeps the
+    /// configured share, as do wireless, PyroWave and explicitly configured
+    /// streams.
+    #[test]
+    fn wired_lan_fec_default_needs_a_measured_wired_hint() {
+        for ((codec, link_mbps, wireless, explicit), expected) in [
+            ((1, 1000, false, false), true),
+            ((0, 1000, false, false), true),
+            ((2, 1000, false, false), true),
+            ((1, 0, false, false), false),
+            ((1, 1000, true, false), false),
+            ((1, 1000, false, true), false),
+            ((3, 1000, false, false), false),
+        ] {
+            assert_eq!(
+                crate::stream::wired_lan_fec_default(
+                    codec,
+                    link_mbps,
+                    wireless,
+                    explicit,
+                    "192.168.1.9".parse().unwrap(),
+                    |_| true,
+                ),
+                expected,
+                "codec {codec}, link_mbps {link_mbps}, wireless {wireless}, explicit {explicit}"
+            );
+        }
+    }
+
+    #[test]
+    fn wired_client_speed_cannot_lower_fec_across_wan_tunnel_or_gateway() {
+        for addr in [
+            "127.77.1.2",
+            "::1",
+            "::ffff:127.78.3.4",
+            "203.0.113.5",
+            "2001:db8::5",
+            "100.64.1.1",
+        ] {
+            assert!(
+                !crate::stream::wired_lan_fec_default(
+                    1,
+                    1000,
+                    false,
+                    false,
+                    addr.parse().unwrap(),
+                    |_| panic!("unexpected route lookup"),
+                ),
+                "{addr}"
+            );
+        }
+        for addr in ["192.168.1.5", "fd01::5", "::ffff:10.1.1.3"] {
+            for direct in [true, false] {
+                assert_eq!(
+                    crate::stream::wired_lan_fec_default(
+                        1,
+                        1000,
+                        false,
+                        false,
+                        addr.parse().unwrap(),
+                        |_| direct,
+                    ),
+                    direct,
+                    "{addr}",
+                );
+            }
         }
     }
 

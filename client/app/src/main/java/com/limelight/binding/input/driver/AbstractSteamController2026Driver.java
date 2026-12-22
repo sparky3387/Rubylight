@@ -17,6 +17,8 @@ abstract class AbstractSteamController2026Driver extends AbstractController {
     protected volatile boolean imuActive;
     protected volatile boolean steamHapticActive;
 
+    private final Object touchLock = new Object();
+    private boolean touchesSuppressed;
     private final boolean[] padActive = new boolean[2];
     private final float[] lastPadX = new float[2];
     private final float[] lastPadY = new float[2];
@@ -104,16 +106,26 @@ abstract class AbstractSteamController2026Driver extends AbstractController {
         leftStickY = -SteamController2026Driver.stickToFloat(SteamController2026Driver.readLeShort(data, offset + 11));
         rightStickX = SteamController2026Driver.stickToFloat(SteamController2026Driver.readLeShort(data, offset + 13));
         rightStickY = -SteamController2026Driver.stickToFloat(SteamController2026Driver.readLeShort(data, offset + 15));
-        reportInput();
 
-        stepTrackpad((byte) 0, (rawButtons & SteamController2026Driver.SC26_BTN_LEFT_PAD_TOUCH) != 0,
-                SteamController2026Driver.readLeShort(data, offset + 17 + padShift),
-                SteamController2026Driver.readLeShort(data, offset + 19 + padShift),
-                SteamController2026Driver.readLeU16(data, offset + 21 + padShift));
-        stepTrackpad((byte) 1, (rawButtons & SteamController2026Driver.SC26_BTN_RIGHT_PAD_TOUCH) != 0,
-                SteamController2026Driver.readLeShort(data, offset + 23 + padShift),
-                SteamController2026Driver.readLeShort(data, offset + 25 + padShift),
-                SteamController2026Driver.readLeU16(data, offset + 27 + padShift));
+        // Emit active trackpad MOVE/UP before reportInput() so simultaneous stick/button
+        // updates never emit a stale-coordinate HID report ~50 us before the new touch
+        // sample or release (nightjar#395). Defer DOWN until after reportInput() without
+        // activating padActive beforehand, so a concurrent releaseTouches() during
+        // reportInput() cannot emit a spurious UP followed by a stale DOWN.
+        boolean leftTouched = (rawButtons & SteamController2026Driver.SC26_BTN_LEFT_PAD_TOUCH) != 0;
+        short leftX = SteamController2026Driver.readLeShort(data, offset + 17 + padShift);
+        short leftY = SteamController2026Driver.readLeShort(data, offset + 19 + padShift);
+        int leftP = SteamController2026Driver.readLeU16(data, offset + 21 + padShift);
+        boolean rightTouched = (rawButtons & SteamController2026Driver.SC26_BTN_RIGHT_PAD_TOUCH) != 0;
+        short rightX = SteamController2026Driver.readLeShort(data, offset + 23 + padShift);
+        short rightY = SteamController2026Driver.readLeShort(data, offset + 25 + padShift);
+        int rightP = SteamController2026Driver.readLeU16(data, offset + 27 + padShift);
+
+        stepActiveTrackpad((byte) 0, leftTouched, leftX, leftY, leftP);
+        stepActiveTrackpad((byte) 1, rightTouched, rightX, rightY, rightP);
+        reportInput();
+        stepTrackpadDown((byte) 0, leftTouched, leftX, leftY, leftP);
+        stepTrackpadDown((byte) 1, rightTouched, rightX, rightY, rightP);
 
         long aInt = accelIntervalNs;
         if (aInt != 0L && (lastAccelNs == 0L || nowNs - lastAccelNs >= aInt)) {
@@ -144,47 +156,69 @@ abstract class AbstractSteamController2026Driver extends AbstractController {
         }
     }
 
-    protected final void stepTrackpad(byte pad, boolean touched, short rawX, short rawY, int rawPressure) {
+    private void stepActiveTrackpad(byte pad, boolean touched, short rawX, short rawY, int rawPressure) {
         int idx = pad & 1;
-        if (touched) {
+        synchronized (touchLock) {
+            if (touchesSuppressed || !padActive[idx]) {
+                return;
+            }
+            if (touched) {
+                float x = SteamController2026Driver.clampUnit((rawX + 32768) / 65535.0f);
+                float y = SteamController2026Driver.clampUnit((32768 - rawY) / 65535.0f);
+                float p = SteamController2026Driver.clampUnit(Math.min(65535, rawPressure << 1) / 65535.0f);
+                if (lastPadX[idx] == x && lastPadY[idx] == y && lastPadP[idx] == p) {
+                    return;
+                }
+                lastPadX[idx] = x;
+                lastPadY[idx] = y;
+                lastPadP[idx] = p;
+                listener.reportControllerTouch(getControllerId(), MoonBridge.LI_TOUCH_EVENT_MOVE, pad, idx, x, y, p);
+            } else {
+                padActive[idx] = false;
+                lastPadP[idx] = 0.0f;
+                listener.reportControllerTouch(
+                        getControllerId(), MoonBridge.LI_TOUCH_EVENT_UP, pad, idx, lastPadX[idx], lastPadY[idx], 0.0f);
+            }
+        }
+    }
+
+    private void stepTrackpadDown(byte pad, boolean touched, short rawX, short rawY, int rawPressure) {
+        int idx = pad & 1;
+        synchronized (touchLock) {
+            if (touchesSuppressed || !touched || padActive[idx]) {
+                return;
+            }
             float x = SteamController2026Driver.clampUnit((rawX + 32768) / 65535.0f);
             float y = SteamController2026Driver.clampUnit((32768 - rawY) / 65535.0f);
             float p = SteamController2026Driver.clampUnit(Math.min(65535, rawPressure << 1) / 65535.0f);
-            byte event;
-            if (!padActive[idx]) {
-                padActive[idx] = true;
-                event = MoonBridge.LI_TOUCH_EVENT_DOWN;
-            } else if (lastPadX[idx] != x || lastPadY[idx] != y || lastPadP[idx] != p) {
-                event = MoonBridge.LI_TOUCH_EVENT_MOVE;
-            } else {
-                return;
-            }
+            padActive[idx] = true;
             lastPadX[idx] = x;
             lastPadY[idx] = y;
             lastPadP[idx] = p;
-            listener.reportControllerTouch(getControllerId(), event, pad, idx, x, y, p);
-        } else if (padActive[idx]) {
-            padActive[idx] = false;
-            lastPadP[idx] = 0.0f;
-            listener.reportControllerTouch(
-                    getControllerId(), MoonBridge.LI_TOUCH_EVENT_UP, pad, idx, lastPadX[idx], lastPadY[idx], 0.0f);
+            listener.reportControllerTouch(getControllerId(), MoonBridge.LI_TOUCH_EVENT_DOWN, pad, idx, x, y, p);
         }
     }
 
     protected final void releaseTouches() {
-        for (int idx = 0; idx < 2; idx++) {
-            if (padActive[idx]) {
-                padActive[idx] = false;
-                lastPadP[idx] = 0.0f;
-                listener.reportControllerTouch(
-                        getControllerId(), MoonBridge.LI_TOUCH_EVENT_UP, (byte) idx, idx, lastPadX[idx], lastPadY[idx], 0.0f);
+        synchronized (touchLock) {
+            touchesSuppressed = true;
+            for (int idx = 0; idx < 2; idx++) {
+                if (padActive[idx]) {
+                    padActive[idx] = false;
+                    lastPadP[idx] = 0.0f;
+                    listener.reportControllerTouch(
+                            getControllerId(), MoonBridge.LI_TOUCH_EVENT_UP, (byte) idx, idx, lastPadX[idx], lastPadY[idx], 0.0f);
+                }
             }
         }
     }
 
     protected final void forgetTouches() {
-        padActive[0] = false;
-        padActive[1] = false;
+        synchronized (touchLock) {
+            touchesSuppressed = false;
+            padActive[0] = false;
+            padActive[1] = false;
+        }
     }
 
     protected final void resetBatteryState() {

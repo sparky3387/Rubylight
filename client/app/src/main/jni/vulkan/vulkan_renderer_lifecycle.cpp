@@ -22,7 +22,20 @@ void VulkanRenderer::waitIdle() {
         return;
     }
     std::lock_guard<std::mutex> lock(queueMutex_);
-    vk_.vkDeviceWaitIdle(device_);
+    const VkResult idle = vk_.vkDeviceWaitIdle(device_);
+    if (idle == VK_ERROR_DEVICE_LOST) {
+        deviceLost_ = true;
+        if (!quit_) {
+            setFatal("the GPU was lost (waiting for idle)");
+        }
+    }
+    else if (idle != VK_SUCCESS) {
+        ALOGE("vkDeviceWaitIdle failed (%d); marking GPU wedged", idle);
+        wedged_ = true;
+        if (!quit_) {
+            setFatal("waiting for the GPU to go idle failed (" + std::to_string(idle) + ")");
+        }
+    }
 }
 
 bool VulkanRenderer::drainFences(uint64_t budgetNs) {
@@ -33,6 +46,21 @@ bool VulkanRenderer::drainFences(uint64_t budgetNs) {
         }
         const int64_t leftNs = std::max<int64_t>(deadlineNs - nowNs(), 0);
         const VkResult result = vk_.vkWaitForFences(device_, 1, &fences_[i], VK_TRUE, static_cast<uint64_t>(leftNs));
+        if (result == VK_ERROR_DEVICE_LOST) {
+            deviceLost_ = true;
+            return true;
+        }
+        if (result != VK_SUCCESS) {
+            return false;
+        }
+    }
+    for (const auto& abandoned : abandonedLutUploads_) {
+        if (!abandoned.fence) {
+            continue;
+        }
+        const int64_t leftNs = std::max<int64_t>(deadlineNs - nowNs(), 0);
+        const VkResult result =
+                vk_.vkWaitForFences(device_, 1, &abandoned.fence, VK_TRUE, static_cast<uint64_t>(leftNs));
         if (result == VK_ERROR_DEVICE_LOST) {
             deviceLost_ = true;
             return true;
@@ -204,6 +232,10 @@ VulkanRenderer::~VulkanRenderer() {
                 if (idle == VK_ERROR_DEVICE_LOST) {
                     deviceLost_ = true;
                 }
+                else if (idle != VK_SUCCESS) {
+                    ALOGE("vkDeviceWaitIdle failed (%d); leaking the device so in-flight GPU work is not freed", idle);
+                    leakDevice = true;
+                }
                 ALOGW("The GPU %s after %lld ms (%d)", idle == VK_SUCCESS ? "finished" : "gave up",
                       static_cast<long long>((nowNs() - startNs) / 1'000'000), idle);
             }
@@ -216,6 +248,10 @@ VulkanRenderer::~VulkanRenderer() {
         }
         else {
             waitIdle();
+            if (wedged_ && !deviceLost_) {
+                ALOGE("Device idle wait failed at teardown; leaking the device so in-flight GPU work is not freed");
+                leakDevice = true;
+            }
         }
     }
     current_.reset();
@@ -232,6 +268,7 @@ VulkanRenderer::~VulkanRenderer() {
         releaseOutput();
         destroyConversion();
         destroyWarpResources();
+        destroyLutResources();
         for (int i = 0; i < kFramesInFlight; i++) {
             if (fences_[i]) vk_.vkDestroyFence(device_, fences_[i], nullptr);
             if (imageAcquired_[i]) vk_.vkDestroySemaphore(device_, imageAcquired_[i], nullptr);
@@ -266,6 +303,11 @@ void VulkanRenderer::releaseOutput() {
         }
     }
     if (surface_) {
+        // A surviving SurfaceView can go straight back to MediaCodec. Restore
+        // its queue after retiring the image, while Vulkan still owns the window.
+        if (frontBuffer_ && outputWindow_ && !nwds::restoreBufferQueue(outputWindow_)) {
+            ALOGW("Could not restore the window queue after front-buffer rendering");
+        }
         vk_.vkDestroySurfaceKHR(instance_, surface_, nullptr);
         surface_ = VK_NULL_HANDLE;
     }
@@ -399,6 +441,11 @@ void VulkanRenderer::setJitterBuffer(JitterBuffer jitterBuffer) {
 void VulkanRenderer::setAdaptiveRefresh(bool adaptive) {
     std::lock_guard<std::mutex> lock(mutex_);
     pacer_.setAdaptiveRefresh(adaptive);
+}
+
+void VulkanRenderer::setStreamFrameRateMilliHz(int fpsMilliHz) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    pacer_.setStreamFrameRateMilliHz(fpsMilliHz);
 }
 
 std::string VulkanRenderer::rendererText() {

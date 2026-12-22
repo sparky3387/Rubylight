@@ -8,6 +8,7 @@
   import { onDestroy, onMount, tick } from 'svelte';
   import BrandMark from '../components/BrandMark.svelte';
   import PlayDock from './PlayDock.svelte';
+  import { errorMessage as errorText } from '../lib/errors';
   import PlayErrorCard from './PlayErrorCard.svelte';
   import PlayGlyphBar from './PlayGlyphBar.svelte';
   import PlayLaunchCurtain from './PlayLaunchCurtain.svelte';
@@ -15,18 +16,38 @@
   import PlayPairCard from './PlayPairCard.svelte';
   import PlayStatsCapsule from './PlayStatsCapsule.svelte';
   import { activePad, firstSource, hints, keySource, pointerSource, type HintContext, type InputSource } from './play-input-source';
+  import {
+    applyAutoplayUnmute,
+    applySetVolume,
+    applyToggleMute,
+    choicesEqual,
+    chooseRate,
+    chooseSize,
+    clearSavedChoice,
+    isEffectivelyMuted,
+    loadSavedChoice,
+    rateOptionsFor,
+    resolveStartAudioState,
+    saveChoice,
+    showAutoplayMutedBanner,
+    sizeId,
+    sizeOptionsFor,
+    stepVolume,
+    VOLUME_STEP,
+  } from './play-picture';
+  import { copyText } from '../lib/clipboard';
   import { CODECS, codecName, defaultChoice, fitChoice, hardwareCodecs, optionFor, receivableCodecs, streamOptions, type AppEntry, type Choice, type StreamOption } from '../lib/webrtc/client';
   import { CursorController, overlayPosition } from '../lib/webrtc/cursor';
-  import { buttonChanges, cropPadding, exitPointerLock, keyMessage, positionMessage, requestPointerLock, routePointer, shownSize, Wheel } from '../lib/webrtc/input';
+  import { countConnectedPads } from '../lib/webrtc/gamepad-loop';
+  import { CachedRect, cropPadding, exitPointerLock, requestPointerLock, shownSize } from '../lib/webrtc/input';
+  import { createSurfaceInput } from '../lib/webrtc/surface-input';
   import { deviceName, forgetCredentials, Hold, keyAction, loadCredentials, nearest, newPin, PadNavigator, PlayStream, saveCredentials, type Action, type Move } from '../lib/webrtc/play';
   import { RefusedError, SignallingError } from '../lib/webrtc/signalling';
-  import { readStats, type Look, type StreamStats } from '../lib/webrtc/stats';
+  import { formatStreamDiagnostics, readStats, type Look, type StreamStats } from '../lib/webrtc/stats';
 
   type Phase = 'connecting' | 'pair' | 'library' | 'starting' | 'stream' | 'error';
-  const CHOICE_KEY = 'rubylight.play.picture';
   /** Whether the stats capsule shows: this browser's choice, never a host setting. */
   const STATS_KEY = 'rubylight.play.stats';
-  const HINT_MS = 5000;
   const STATS_MS = 1000;
 
   let phase = $state<Phase>('connecting');
@@ -38,11 +59,15 @@
   let apps = $state.raw<AppEntry[]>([]);
   let covers = $state<Record<string, string>>({});
   let options = $state.raw<StreamOption[]>([]);
+  let preferredCodecs = $state.raw<Choice['codec'][]>([]);
+  let hasSavedChoice = $state(loadSavedChoice() !== null);
   let choice = $state.raw<Choice | null>(null);
   let status = $state('');
-  let hint = $state(false);
   let menu = $state(false);
-  let muted = $state(false);
+  let userMuted = $state(false);
+  let autoMuted = $state(false);
+  let volume = $state(1);
+  let lastNonZeroVolume = 1;
   let host = $state('');
   /** The game that plays, for the dock and live codec switch. */
   let playing = $state('');
@@ -72,27 +97,66 @@
   const padHold = new Hold();
   const keyHold = new Hold();
   let backKey = false;
+  let connectedPads = 0;
+  let windowFocused = initialWindowFocused();
   let context = '';
   let frame = 0;
-  let hintTimer: ReturnType<typeof setTimeout> | undefined;
   let gone = false;
   let libraryRun = 0;
   let quitting = false;
-  let buttons = 0;
-  let wheelInput = new Wheel();
   let cursorCss = $state('');
   let surfaceFocused = $state(false);
   let overlayCursor = $state.raw<{ url: string; width: number; height: number; x: number; y: number } | null>(null);
+  const videoRect = new CachedRect();
+  const surfaceRect = new CachedRect();
+  const surfaceInput = createSurfaceInput({
+    isActive: () => phase === 'stream' && !menu,
+    getSurface: () => surface,
+    getVideo: () => video,
+    getStream: () => stream,
+    getVideoRect: () => videoRect,
+    getTargetSize: () => choice,
+    getPointerLockPref: () => pointerLockPref,
+    setPointerLockPref: (v) => (pointerLockPref = v),
+    getPointerLocked: () => pointerLocked,
+    setPointerLocked: (v) => (pointerLocked = v),
+    onLocked: () => (pointerLockNotice = ''),
+    onKey: (event, down) => {
+      if (keyAction(event) === 'back' && !event.repeat) {
+        backKey = down;
+        if (!down) keyHold.update(false, performance.now());
+        syncLoop();
+      }
+      unmute();
+    },
+    onPointerDown: () => unmute(),
+  });
+  $effect(() => {
+    videoRect.setElement(video);
+    return () => videoRect.destroy();
+  });
+  $effect(() => {
+    surfaceRect.setElement(surface);
+    return () => surfaceRect.destroy();
+  });
 
-  function syncCursor() {
+  function syncCursor(event?: Event) {
+    if (event) {
+      videoRect.invalidate();
+      surfaceRect.invalidate();
+    }
     cursorCss = cursor.css;
     const ov = cursor.overlay;
     if (!ov || !video || !surface) {
       overlayCursor = null;
       return;
     }
-    const vRect = video.getBoundingClientRect();
-    const sRect = surface.getBoundingClientRect();
+    const vRect = videoRect.read();
+    const sRect = surfaceRect.read();
+    if (!vRect || !sRect) {
+      overlayCursor = null;
+      return;
+    }
     const size = { width: video.videoWidth, height: video.videoHeight };
     const shown = choice ? shownSize(size, choice) : size;
     const pos = overlayPosition(
@@ -109,8 +173,18 @@
   const cursor = new CursorController(syncCursor);
 
   const live = $derived(phase === 'stream' || phase === 'starting');
+  const muted = $derived(isEffectivelyMuted({ userMuted, autoMuted, volume }));
+  const showAutoplayBanner = $derived(showAutoplayMutedBanner({ userMuted, autoMuted, volume }));
   const codecs = $derived(CODECS.filter((c) => options.some((o) => o.codec === c.id)));
+  const sizeOptions = $derived(sizeOptionsFor(options, choice?.codec));
+  const rateOptions = $derived(rateOptionsFor(options, choice));
+  const activeSizeId = $derived(choice ? sizeId(choice.width, choice.height) : '');
   const picture = $derived(choice ? `${codecName(choice.codec)} · ${choice.height}p${choice.fps}` : '');
+  const recommendedChoice = $derived(defaultChoice(options, preferredCodecs));
+  const recommendedPicture = $derived(
+    recommendedChoice ? `${codecName(recommendedChoice.codec)} · ${recommendedChoice.height}p${recommendedChoice.fps}` : '',
+  );
+  const isRecommended = $derived(!hasSavedChoice && choicesEqual(choice, recommendedChoice));
   /** What a press does on the screen that shows, for the glyph bar; null where nothing can be pressed. */
   const hintContext = $derived<HintContext | null>(
     phase === 'library' ? (apps.length ? 'library' : null) : phase === 'error' ? 'error' : phase === 'pair' && pairError ? 'pair-failed' : null,
@@ -126,14 +200,9 @@
     Boolean(overlayCursor) && phase === 'stream' && !menu && !pointerLocked && !showCssCursor && source !== 'mouse',
   );
 
-  const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
   function savedChoice(): Choice | null {
-    try {
-      return JSON.parse(localStorage.getItem(CHOICE_KEY) ?? 'null') as Choice | null;
-    } catch {
-      return null;
-    }
+    return loadSavedChoice();
   }
 
   function savedStats(): boolean {
@@ -194,7 +263,9 @@
             ? 'The PIN ran out before the PC confirmed it.'
             : code === 'pairing-cancelled'
               ? 'The PC turned the request down.'
-              : errorText(error);
+              : code === 'pairing-sealed'
+                ? 'The PC’s encrypted pairing reply could not be opened. Try a new PIN.'
+                : errorText(error);
       console.error('Pairing failed:', error);
       await tick();
       focusFirst();
@@ -241,12 +312,20 @@
     host = opened.gatewayName;
     opened.onended = (reason, closed) => ended(opened, reason, closed);
     opened.oncursor = (data) => cursor.apply(data);
-    opened.onmuted = () => (muted = true);
+    opened.onmuted = () => {
+      if (!userMuted && volume > 0) {
+        autoMuted = true;
+        syncAudio();
+      }
+    };
     const receivable = receivableCodecs(RTCRtpReceiver.getCapabilities?.('video'));
     options = streamOptions(opened.capabilities, receivable);
     const preferred = await hardwareCodecs(receivable);
     if (gone || stream !== opened) return;
-    choice = defaultChoice(options, preferred, savedChoice());
+    preferredCodecs = preferred;
+    const saved = savedChoice();
+    hasSavedChoice = saved !== null;
+    choice = defaultChoice(options, preferred, saved);
     if (!choice) return failed(new Error('This browser cannot play any picture the PC sends.'));
     await library();
   }
@@ -288,7 +367,26 @@
     if (!choice) return;
     const wanted = { ...choice, codec };
     choice = optionFor(options, wanted) ? wanted : (fitChoice(options, wanted) ?? defaultChoice(options, [codec]));
-    try { localStorage.setItem(CHOICE_KEY, JSON.stringify(choice)); } catch { /* not remembered */ }
+    saveChoice(choice);
+    hasSavedChoice = true;
+  }
+
+  function setSize(width: number, height: number) {
+    if (!choice) return;
+    const next = chooseSize(options, choice, width, height);
+    if (!next) return;
+    choice = next;
+    saveChoice(choice);
+    hasSavedChoice = true;
+  }
+
+  function setRate(fps: number) {
+    if (!choice) return;
+    const next = chooseRate(options, choice, fps);
+    if (!next) return;
+    choice = next;
+    saveChoice(choice);
+    hasSavedChoice = true;
   }
 
   function nextPicture() {
@@ -297,15 +395,52 @@
     setCodec(codecs[(index + 1) % codecs.length]!.id);
   }
 
+  async function renegotiate() {
+    if (!stream || !playingApp) return;
+    const keepFullscreen = Boolean(document.fullscreenElement);
+    stream.disconnect();
+    await start(playingApp, keepFullscreen, true);
+  }
+
+  async function resetToRecommended() {
+    clearSavedChoice();
+    hasSavedChoice = false;
+    const startStream = stream;
+    const startApp = playingApp;
+    const startAttempt = attempt;
+    const startChoice = choice;
+    const receivable = receivableCodecs(RTCRtpReceiver.getCapabilities?.('video'));
+    const preferred = await hardwareCodecs(receivable);
+    if (gone || stream !== startStream) return;
+    preferredCodecs = preferred;
+    if (choice !== startChoice) return;
+    const next = defaultChoice(options, preferred);
+    if (!next) return;
+    const changed = !choicesEqual(choice, next);
+    choice = next;
+    if (changed && stream && playingApp === startApp && attempt === startAttempt && (phase === 'stream' || phase === 'starting')) {
+      await renegotiate();
+    }
+  }
+
   async function switchCodec(codecId: string) {
     const found = codecs.find((c) => c.id === codecId);
     if (!found || !choice || found.id === choice.codec) return;
     setCodec(found.id);
-    if (stream && playingApp) {
-      const keepFullscreen = Boolean(document.fullscreenElement);
-      stream.disconnect();
-      await start(playingApp, keepFullscreen, !muted);
-    }
+    await renegotiate();
+  }
+
+  async function switchSize(id: string) {
+    const found = sizeOptions.find((item) => item.id === id);
+    if (!found || !choice || (found.width === choice.width && found.height === choice.height)) return;
+    setSize(found.width, found.height);
+    await renegotiate();
+  }
+
+  async function switchRate(fps: number) {
+    if (!choice || fps === choice.fps || !rateOptions.some((item) => item.fps === fps)) return;
+    setRate(fps);
+    await renegotiate();
   }
 
   async function start(app: AppEntry, fullscreen = true, gesture = false) {
@@ -316,6 +451,7 @@
     status = 'Starting…';
     menu = false;
     backKey = false;
+    keyHold.update(false, performance.now());
     playing = app.title;
     playingApp = app;
     stats = null;
@@ -328,9 +464,18 @@
     }
     phase = 'starting';
     // Sound needs a key press or click on the page first; a pad press is none.
+    // Preserve explicit manual mute across renegotiate()/start() so quality switches never blast audio back on.
     const activation = (navigator as Navigator & { userActivation?: { hasBeenActive: boolean } }).userActivation;
-    muted = activation ? !activation.hasBeenActive : !gesture;
-    video.muted = muted;
+    const blockedByAutoplay = activation ? !activation.hasBeenActive : !gesture;
+    const nextAudio = resolveStartAudioState(
+      { userMuted, autoMuted, volume, lastNonZeroVolume },
+      blockedByAutoplay,
+    );
+    userMuted = nextAudio.userMuted;
+    autoMuted = nextAudio.autoMuted;
+    syncAudio();
+    connectedPads = countConnectedPads();
+    syncLoop();
     // Full screen needs that too; without it the picture still fills the page.
     if (fullscreen) enterFullscreen();
     try {
@@ -346,11 +491,7 @@
     if (attempt !== current) return;
     phase = 'stream';
     status = '';
-    buttons = 0;
-    wheelInput = new Wheel();
-    hint = true;
-    clearTimeout(hintTimer);
-    hintTimer = setTimeout(() => (hint = false), HINT_MS);
+    surfaceInput.reset();
     surface?.focus();
   }
 
@@ -368,17 +509,7 @@
 
   const toggleFullscreen = () => (document.fullscreenElement ? leaveFullscreen() : enterFullscreen());
 
-  function syncPointerLock() {
-    const wasLocked = pointerLocked;
-    pointerLocked = surface != null && document.pointerLockElement === surface;
-    if (pointerLocked) {
-      pointerLockNotice = '';
-      if (document.activeElement !== surface) surface?.focus();
-    } else if (wasLocked) {
-      stream?.releaseAll();
-      buttons = 0;
-    }
-  }
+  const syncPointerLock = () => surfaceInput.syncPointerLock();
 
   function onPointerLockError() {
     syncPointerLock();
@@ -393,9 +524,53 @@
     if (!pointerLockPref) exitPointerLock();
   }
 
+  function syncAudio() {
+    if (!video) return;
+    video.volume = volume;
+    video.muted = isEffectivelyMuted({ userMuted, autoMuted, volume });
+  }
+
+  function setVolume(next: number) {
+    const updated = applySetVolume({ userMuted, autoMuted, volume, lastNonZeroVolume }, next);
+    userMuted = updated.userMuted;
+    autoMuted = updated.autoMuted;
+    volume = updated.volume;
+    lastNonZeroVolume = updated.lastNonZeroVolume;
+    syncAudio();
+  }
+
   function toggleMute() {
     if (!video) return;
-    video.muted = muted = !muted;
+    const updated = applyToggleMute({ userMuted, autoMuted, volume, lastNonZeroVolume });
+    userMuted = updated.userMuted;
+    autoMuted = updated.autoMuted;
+    volume = updated.volume;
+    lastNonZeroVolume = updated.lastNonZeroVolume;
+    syncAudio();
+  }
+
+  async function copyDiagnostics(): Promise<boolean> {
+    let currentStats = stats;
+    if (!currentStats && stream) {
+      const report = await stream.stats().catch(() => null);
+      if (report) {
+        currentStats = readStats(report, null, performance.now()).stats;
+      }
+    }
+    const text = formatStreamDiagnostics({
+      stats: currentStats,
+      codec: choice ? codecName(choice.codec) : '',
+      width: choice?.width,
+      height: choice?.height,
+      fps: choice?.fps,
+      picture,
+    });
+    try {
+      await copyText(text);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function toggleStats() {
@@ -414,6 +589,11 @@
     let over = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const look = async () => {
+      if (document.hidden) {
+        last = null;
+        timer = setTimeout(look, STATS_MS);
+        return;
+      }
       const report = await stream?.stats().catch(() => null);
       if (over) return;
       if (report) {
@@ -427,8 +607,11 @@
     return () => ((over = true), clearTimeout(timer));
   });
 
+  let closeMenuTimer: ReturnType<typeof setTimeout> | undefined;
+
   function ended(from: PlayStream, reason: string, closed: boolean) {
     if (stream !== from || gone) return;
+    clearTimeout(closeMenuTimer);
     exitPointerLock();
     pointerLocked = false;
     pointerLockNotice = '';
@@ -438,6 +621,8 @@
     playingApp = null;
     menu = false;
     backKey = false;
+    keyHold.update(false, performance.now());
+    syncLoop();
     leaveFullscreen();
     if (closed && /another tab/i.test(from.closeReason)) return failed(new Error(reason));
     notice = reason;
@@ -447,11 +632,14 @@
   }
 
   async function openMenu() {
+    clearTimeout(closeMenuTimer);
     exitPointerLock();
     stream?.releaseAll();
-    buttons = 0;
+    surfaceInput.resetButtons();
     // The focus moves to the menu, so the picture never sees this key let go.
     backKey = false;
+    keyHold.update(false, performance.now());
+    syncLoop();
     menu = true;
     await tick();
     menuBox?.querySelector<HTMLElement>('[data-nav]')?.focus();
@@ -459,11 +647,17 @@
 
   function closeMenu() {
     menu = false;
-    surface?.focus();
-    if (pointerLockPref && source === 'mouse' && surface) void requestPointerLock(surface);
+    clearTimeout(closeMenuTimer);
+    // The dock is a modal dialog until it unmounts, so focus cannot move yet: hand it back next tick.
+    closeMenuTimer = setTimeout(() => {
+      if (gone || menu || phase !== 'stream') return;
+      surface?.focus();
+      if (pointerLockPref && source === 'mouse' && surface) void requestPointerLock(surface);
+    });
   }
 
   function disconnect() {
+    clearTimeout(closeMenuTimer);
     exitPointerLock();
     pointerLocked = false;
     pointerLockNotice = '';
@@ -474,6 +668,8 @@
     playingApp = null;
     menu = false;
     backKey = false;
+    keyHold.update(false, performance.now());
+    syncLoop();
     stream?.disconnect();
     leaveFullscreen();
     void library();
@@ -482,6 +678,7 @@
   async function quit() {
     const from = stream;
     if (quitting || !from || from.closed) return;
+    clearTimeout(closeMenuTimer);
     exitPointerLock();
     pointerLocked = false;
     pointerLockNotice = '';
@@ -493,6 +690,8 @@
     playingApp = null;
     menu = false;
     backKey = false;
+    keyHold.update(false, performance.now());
+    syncLoop();
     status = 'Quitting…';
     leaveFullscreen();
     try {
@@ -528,29 +727,74 @@
       if (menu) closeMenu();
       return;
     }
+    if (menu && (action === 'left' || action === 'right')) {
+      const focused = document.activeElement;
+      if (focused instanceof HTMLInputElement && focused.type === 'range') {
+        setVolume(stepVolume(muted ? 0 : volume, action === 'right' ? VOLUME_STEP : -VOLUME_STEP));
+        return;
+      }
+    }
     if (action === 'select') return (document.activeElement as HTMLElement | null)?.click();
     move(action);
   }
 
+  /** Starts or stops the rAF loop so idle keyboard/mouse sessions run zero frames per second. */
+  function syncLoop() {
+    if (!gone && shouldResumePlayGamepadLoop(connectedPads, backKey, document.hidden, windowFocused)) {
+      if (!frame) frame = requestAnimationFrame(loop);
+    } else if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+  }
+
+  function onGamepadConnected() {
+    connectedPads = Math.max(1, countConnectedPads());
+    syncLoop();
+  }
+
+  function onGamepadDisconnected() {
+    connectedPads = countConnectedPads();
+    try {
+      const now = performance.now();
+      const pads = navigator.getGamepads?.() ?? [];
+      const paused = isPlayGamepadPaused(document.hidden, windowFocused);
+      if (live && stream) stream.pollPads(pads, now, paused || menu);
+      if (!paused) pad.poll(pads, now);
+      padHold.update(false, now);
+    } catch (error) {
+      console.error('Gamepad disconnect release failed:', error);
+    }
+    syncLoop();
+  }
+
   /** Pads: to the host while a game plays, else they move the focus. */
   function loop(now: number) {
-    const pads = navigator.getGamepads?.() ?? [];
-    const family = activePad(pads);
-    if (family && family !== source) source = family;
-    const here = `${phase}${menu}`;
-    if (here !== context) {
-      // What was held when the screen changed acts only once let go.
-      context = here;
-      pad.poll(pads, now);
-    } else if (live && stream && !menu) {
-      if (phase === 'stream') stream.pollPads(pads, now, document.hidden);
-      const select = !document.hidden && pads.some((p) => p?.buttons[8]?.pressed);
-      if (padHold.update(select, now) || keyHold.update(backKey, now)) void openMenu();
-    } else {
-      if (live) stream?.pollPads(pads, now, true);
-      for (const action of pad.poll(pads, now)) act(action);
-    }
+    frame = 0;
+    if (gone || !shouldPollGamepadLoop(connectedPads, backKey)) return;
+    const paused = isPlayGamepadPaused(document.hidden, windowFocused);
+    if (paused) return;
     frame = requestAnimationFrame(loop);
+    try {
+      const pads = navigator.getGamepads?.() ?? [];
+      const family = activePad(pads);
+      if (family && family !== source) source = family;
+      const here = `${phase}${menu}`;
+      if (here !== context) {
+        // What was held when the screen changed acts only once let go.
+        context = here;
+        pad.poll(pads, now);
+      } else if (live && stream && !menu) {
+        if (phase === 'stream') stream.pollPads(pads, now, paused);
+        const select = !paused && pads.some((p) => p?.buttons[8]?.pressed);
+        if (padHold.update(select, now) || keyHold.update(backKey, now)) void openMenu();
+      } else {
+        if (live) stream?.pollPads(pads, now, true);
+        for (const action of pad.poll(pads, now)) act(action);
+      }
+    } catch (error) {
+      console.error('Gamepad poll failed:', error);
+    }
   }
 
   $effect(() => {
@@ -562,7 +806,10 @@
     if (from !== source) source = from;
     if (live && !menu) {
       if (keyAction(event) === 'back') {
-        if (!event.repeat) backKey = true;
+        if (!event.repeat) {
+          backKey = true;
+          syncLoop();
+        }
         if (phase === 'starting') event.preventDefault();
       }
       return;
@@ -576,80 +823,65 @@
   }
 
   function windowKeyUp(event: KeyboardEvent) {
-    if (keyAction(event) === 'back') backKey = false;
+    if (keyAction(event) === 'back') {
+      backKey = false;
+      keyHold.update(false, performance.now());
+      syncLoop();
+    }
   }
 
-  // Keys and the mouse go to the PC while the picture has the focus.
-  function key(event: KeyboardEvent, down: boolean) {
-    if (phase !== 'stream' || menu) return;
-    // Ctrl+Alt+Shift+Z gives the keyboard and mouse back to the page, as in Moonlight.
-    if (down && event.ctrlKey && event.altKey && event.shiftKey && event.code === 'KeyZ') {
-      event.preventDefault();
-      exitPointerLock();
-      surface?.blur();
-      return;
-    }
-    if (keyAction(event) === 'back' && !event.repeat) backKey = down;
-    event.preventDefault();
-    unmute();
-    stream?.send(keyMessage(event.code, down));
-  }
+  const key = (event: KeyboardEvent, down: boolean) => surfaceInput.key(event, down);
+  const pointer = (event: PointerEvent) => surfaceInput.pointer(event);
+  const pressed = (mask: number) => surfaceInput.pressed(mask);
+  const wheel = (event: WheelEvent) => surfaceInput.wheel(event);
 
   function unmute() {
-    if (!muted || !video) return;
-    video.muted = muted = false;
-  }
-
-  function pointer(event: PointerEvent) {
-    if (phase !== 'stream' || menu || !video) return;
-    if (event.type === 'pointerdown') {
-      event.preventDefault();
-      unmute();
-      surface?.focus();
-    } else if (document.activeElement !== surface) {
-      return;
-    }
-    const route = routePointer(event, buttons, { pointerLockPref, pointerLocked });
-    if (route.kind === 'request-lock') {
-      if (surface) void requestPointerLock(surface);
-      return;
-    }
-    if (route.kind === 'relative') {
-      stream?.send(route.move);
-      for (const change of route.buttons) stream?.send(change);
-      buttons = route.mask;
-      return;
-    }
-    if (route.capture) surface?.setPointerCapture(event.pointerId);
-    const size = { width: video.videoWidth, height: video.videoHeight };
-    const shown = choice ? shownSize(size, choice) : size;
-    stream?.send(positionMessage(event.clientX, event.clientY, video.getBoundingClientRect(), size, shown));
-    pressed(event.buttons);
-  }
-
-  function pressed(mask: number) {
-    for (const change of buttonChanges(buttons, mask)) stream?.send(change);
-    buttons = mask;
-  }
-
-  function wheel(event: WheelEvent) {
-    if (phase !== 'stream' || menu || document.activeElement !== surface) return;
-    event.preventDefault();
-    stream?.send(wheelInput.message(event.deltaX, event.deltaY, event.deltaMode));
+    if (!video) return;
+    const updated = applyAutoplayUnmute({ userMuted, autoMuted, volume, lastNonZeroVolume });
+    if (updated.autoMuted === autoMuted) return;
+    autoMuted = updated.autoMuted;
+    syncAudio();
   }
 
   function blurred() {
+    windowFocused = false;
     surfaceFocused = false;
-    exitPointerLock();
-    stream?.releaseAll();
-    if (phase === 'stream') stream?.pollPads(navigator.getGamepads?.() ?? [], performance.now(), true);
-    buttons = 0;
+    surfaceInput.resetButtons();
     backKey = false;
+    keyHold.update(false, performance.now());
+    syncLoop();
+    exitPointerLock();
+    try {
+      stream?.releaseAll();
+    } catch (error) {
+      console.error('Blur input release failed:', error);
+    }
+    try {
+      if (phase === 'stream') stream?.pollPads(navigator.getGamepads?.() ?? [], performance.now(), true);
+    } catch (error) {
+      console.error('Blur gamepad release failed:', error);
+    }
   }
 
   function pointed(event: PointerEvent) {
     const from = pointerSource(event.pointerType);
     if (from !== source) source = from;
+  }
+
+  function focused() {
+    windowFocused = !document.hidden;
+    syncLoop();
+  }
+
+  function surfaceBlurred() {
+    surfaceFocused = false;
+    surfaceInput.resetButtons();
+    exitPointerLock();
+    try {
+      stream?.releaseAll();
+    } catch (error) {
+      console.error('Surface blur input release failed:', error);
+    }
   }
 
   onMount(() => {
@@ -659,7 +891,9 @@
     canFullscreen = typeof document.documentElement.requestFullscreen === 'function';
     canPointerLock = typeof document.documentElement.requestPointerLock === 'function';
     source = firstSource(agent, matchMedia('(pointer: coarse)').matches);
-    frame = requestAnimationFrame(loop);
+    windowFocused = initialWindowFocused();
+    connectedPads = countConnectedPads();
+    syncLoop();
     void connect();
   });
 
@@ -668,23 +902,66 @@
     attempt = null;
     exitPointerLock();
     cursor.reset();
-    if (frame) cancelAnimationFrame(frame);
-    clearTimeout(hintTimer);
+    if (frame) {
+      cancelAnimationFrame(frame);
+      frame = 0;
+    }
+    clearTimeout(closeMenuTimer);
     cancelPairing?.();
     stream?.close();
   });
 </script>
 
-<svelte:window onkeydown={windowKey} onkeyup={windowKeyUp} onblur={blurred} onpointerdown={pointed} onpointermove={pointed} onresize={syncCursor} onpagehide={() => { exitPointerLock(); stream?.close(); }} />
+<script module lang="ts">
+  import { shouldPollGamepadLoop } from '../lib/webrtc/gamepad-loop';
+
+  export function initialWindowFocused(): boolean {
+    return typeof document !== 'undefined' && typeof document.hasFocus === 'function'
+      ? document.hasFocus()
+      : true;
+  }
+
+  export function isPlayGamepadPaused(hidden: boolean, windowFocused: boolean): boolean {
+    return hidden || !windowFocused;
+  }
+
+  export function shouldResumePlayGamepadLoop(
+    connectedPads: number,
+    backKey: boolean,
+    hidden: boolean,
+    windowFocused: boolean,
+  ): boolean {
+    return !isPlayGamepadPaused(hidden, windowFocused) && shouldPollGamepadLoop(connectedPads, backKey);
+  }
+</script>
+
+<svelte:window
+  onkeydown={windowKey}
+  onkeyup={windowKeyUp}
+  onblur={blurred}
+  onfocus={focused}
+  onpointerdown={pointed}
+  onpointermove={pointed}
+  onresize={syncCursor}
+  ongamepadconnected={onGamepadConnected}
+  ongamepaddisconnected={onGamepadDisconnected}
+  onpagehide={() => { exitPointerLock(); stream?.close(); }}
+/>
 <svelte:document
   onfullscreenchange={() => {
     fullscreen = !!document.fullscreenElement;
+    videoRect.invalidate();
+    surfaceRect.invalidate();
     syncCursor();
   }}
   onpointerlockchange={syncPointerLock}
   onpointerlockerror={onPointerLockError}
   onvisibilitychange={() => {
     if (document.hidden) blurred();
+    else {
+      windowFocused = initialWindowFocused();
+      syncLoop();
+    }
   }}
 />
 
@@ -729,7 +1006,7 @@
       bind:this={surface}
       tabindex="0"
       role="application"
-      aria-label="Game picture"
+      aria-label="Game picture. Keys and the mouse go to the PC while it has the focus; Ctrl+Alt+Shift+Z gives the keyboard back."
       style:cursor={pointerLocked ? 'none' : showCssCursor ? cursorCss : null}
       onfocus={() => (surfaceFocused = true)}
       onkeydown={(event) => key(event, true)}
@@ -740,7 +1017,7 @@
       onpointercancel={() => pressed(0)}
       onwheel={wheel}
       oncontextmenu={(event) => event.preventDefault()}
-      onblur={blurred}
+      onblur={surfaceBlurred}
     >
       <video id="play-video" bind:this={video} autoplay playsinline onresize={syncCursor}></video>
       {#if showOverlayCursor && overlayCursor}
@@ -755,52 +1032,83 @@
         />
       {/if}
     </div>
+    {#if surfaceFocused}<p class="escape-hint" role="status">Ctrl+Alt+Shift+Z gives the keyboard back to this page</p>{/if}
     {#if phase === 'starting' || status}
       <PlayLaunchCurtain title={playing} {host} {picture} {status} curtain={phase === 'starting'} />
     {/if}
     {#if phase === 'stream' && !menu}
       <!-- Nothing but the game shows once the first seconds have passed. -->
-      {#if muted}
+      {#if showAutoplayBanner}
         <p class="sound" role="status">Sound is off. Press a key or click to hear it.</p>
       {:else if pointerLockNotice}
         <p class="sound" role="status">{pointerLockNotice}</p>
       {:else if pointerLockPref && !pointerLocked && source === 'mouse'}
         <p class="sound" role="status">Mouse lock is on. Click the picture to lock; press Esc to release.</p>
       {/if}
-      {#if hint}<PlayGlyphBar {source} context="stream" floating />{/if}
-      {#if statsOn}<PlayStatsCapsule {stats} codec={picture} />{/if}
+      {#if statsOn}<PlayStatsCapsule {stats} codec={picture} oncopy={copyDiagnostics} />{/if}
     {/if}
     {#if live && !menu}
       <!-- The pointer's way to the dock (during launch too); a key or a pad holds Back or Select instead. -->
-      <button class="handle" class:peek={(phase === 'starting' || hint) && pointing && !pointerLocked} tabindex="-1" aria-label="Stream menu" onclick={openMenu}>
+      <button class="handle" class:peek={phase === 'starting' && pointing && !pointerLocked} tabindex="-1" aria-label="Stream menu" onclick={openMenu}>
         <span aria-hidden="true"></span>
       </button>
     {/if}
     {#if menu}
-      <PlayDock bind:box={menuBox} title={playing} {picture} {codecs} codec={choice?.codec ?? ''} {muted} stats={statsOn}
-        {fullscreen} {canFullscreen} pointerLock={pointerLockPref} {canPointerLock} {source} onresume={closeMenu} oncodec={switchCodec}
-        onfullscreen={toggleFullscreen} onpointerlock={togglePointerLock} onmute={toggleMute} onstats={toggleStats}
-        ondisconnect={disconnect} onquit={quit} />
+      <PlayDock
+        bind:box={menuBox}
+        title={playing}
+        {picture}
+        {codecs}
+        codec={choice?.codec ?? ''}
+        sizes={sizeOptions}
+        size={activeSizeId}
+        rates={rateOptions}
+        rate={choice?.fps ?? 0}
+        recommended={isRecommended}
+        {recommendedPicture}
+        {muted}
+        {volume}
+        stats={statsOn}
+        {fullscreen}
+        {canFullscreen}
+        pointerLock={pointerLockPref}
+        {canPointerLock}
+        {source}
+        onresume={closeMenu}
+        oncodec={switchCodec}
+        onsize={switchSize}
+        onrate={switchRate}
+        onrecommended={() => void resetToRecommended()}
+        oncopydiagnostics={copyDiagnostics}
+        onvolume={setVolume}
+        onfullscreen={toggleFullscreen}
+        onpointerlock={togglePointerLock}
+        onmute={toggleMute}
+        onstats={toggleStats}
+        ondisconnect={disconnect}
+        onquit={quit}
+      />
     {/if}
   </section>
 </main>
 
 <style>
   main {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    display: flex;
+    flex-direction: column;
     gap: 1.5em;
-    align-content: start;
     min-height: 100vh;
+    min-height: 100dvh;
     box-sizing: border-box;
     /* TVs crop the edges of the picture. */
     padding: 5vh 5vw;
-    background-image: var(--media-glow);
     background-repeat: no-repeat;
     font-size: clamp(18px, 1.5vw, 32px);
   }
-  main.hinted { padding-bottom: calc(5vh + 4em); }
-  main.live { padding: 0; }
+  main.hinted { padding-bottom: 0; }
+  main.live {
+    padding: 0;
+  }
   .top { display: flex; align-items: center; gap: 0.75em; font-weight: var(--weight-semibold); }
   .host {
     flex: 1;
@@ -824,9 +1132,17 @@
     border: 2px solid var(--media-line);
     border-radius: var(--radius-pill);
     background: var(--media-panel);
+    box-shadow: var(--media-edge);
     font-size: 0.8em;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+    transition:
+      border-color var(--duration-fast) var(--ease-standard),
+      background-color var(--duration-fast) var(--ease-standard);
+  }
+  button.chip:hover {
+    border-color: var(--media-line-strong);
+    background: var(--media-panel-raised);
   }
   .chip-label {
     color: var(--media-idle);
@@ -838,6 +1154,10 @@
     outline: 4px solid var(--media-focus);
     outline-offset: 4px;
   }
+  .screen {
+    flex: 1 0 auto;
+    min-width: 0;
+  }
   .screen.centred {
     display: grid;
     align-content: center;
@@ -847,7 +1167,7 @@
     margin: 0;
   }
   .notice {
-    justify-self: start;
+    align-self: flex-start;
     padding: 0.6em 1em;
     border: 1px solid color-mix(in srgb, var(--media-warn) 36%, var(--media-panel));
     border-radius: var(--radius);
@@ -871,17 +1191,38 @@
     animation: breathe var(--pulse-duration) var(--ease-standard) infinite alternate;
   }
   @keyframes breathe { to { opacity: 0.3; } }
+  /* In-flow footer: pinned to the bottom edge on 100dvh TV/desktop screens and
+     resting cleanly beneath the last game card on scrollable phone layouts. */
   footer {
-    position: fixed;
-    inset-inline: 0;
-    bottom: 0;
-    z-index: var(--z-bar);
-    padding: 1.2em 5vw max(3vh, env(safe-area-inset-bottom));
+    margin-top: auto;
+    margin-inline: -5vw;
+    padding: 0.9em 5vw max(2.4vh, env(safe-area-inset-bottom));
     border-top: 1px solid var(--media-line);
     background: var(--media-bg);
   }
   .player { position: fixed; inset: 0; background: var(--media-black); }
   .surface { position: absolute; inset: 0; overflow: hidden; outline: none; touch-action: none; }
+  /* The picture swallows the keyboard, so its focus ring sits inside the picture where it is seen. */
+  .surface:focus-visible { outline: none; box-shadow: var(--ring-media-focus); }
+  .escape-hint {
+    position: absolute;
+    bottom: max(3vh, env(safe-area-inset-bottom));
+    left: 50%;
+    z-index: var(--z-raised);
+    transform: translateX(-50%);
+    max-width: 90vw;
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0.5em 1em;
+    border: 1px solid var(--media-line);
+    border-radius: var(--radius-pill);
+    background: var(--media-panel);
+    box-shadow: var(--media-shadow);
+    color: var(--media-ink);
+    font-size: 0.8em;
+    text-align: center;
+    pointer-events: none;
+  }
   video { width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
   .remote-cursor { position: absolute; left: 0; top: 0; pointer-events: none; user-select: none; will-change: transform; }
   /* Over the picture: solid decks, never a blur. */

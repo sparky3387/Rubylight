@@ -23,6 +23,8 @@ public final class AppTheme {
     public static final String RETIRED_OLED_BLACK = "checkbox_oled_black";
     public static final String RETIRED_ALWAYS_DARK = "checkbox_always_dark";
     public static final String HIGH_CONTRAST = "checkbox_high_contrast";
+    /** Whether Home shows the featured game's hero wallpaper and ambient backdrop (default on). */
+    public static final String HOME_ARTWORK = "checkbox_home_artwork";
     /** The app's interface size in percent, stored as a string like the other list settings. */
     public static final String UI_SCALE = "list_ui_scale";
     public static final int DEFAULT_UI_SCALE = 100;
@@ -82,6 +84,11 @@ public final class AppTheme {
 
     public static boolean isHighContrast(Context context) {
         return PreferenceManager.getDefaultSharedPreferences(context).getBoolean(HIGH_CONTRAST, false);
+    }
+
+    /** Whether Home shows featured game hero/wallpaper artwork; tile covers and game pages are unaffected. */
+    public static boolean isHomeArtworkEnabled(Context context) {
+        return PreferenceManager.getDefaultSharedPreferences(context).getBoolean(HOME_ARTWORK, true);
     }
 
     /** The chosen interface size in percent; a value that is not one of the steps counts as the default. */
@@ -238,12 +245,13 @@ public final class AppTheme {
     static String appearance(Context context) {
         return theme(PreferenceManager.getDefaultSharedPreferences(context)) + "/" + isOledBlack(context) + "/" +
                 isDark(context) + "/" + isHighContrast(context) + "/" +
+                isHomeArtworkEnabled(context) + "/" +
                 uiScalePercent(context) + "/" + uiMode(context) + "/" + Motion.reduced(context);
     }
 
     static boolean affectsAppearance(String key) {
         return key == null || THEME.equals(key) || RETIRED_OLED_BLACK.equals(key) || RETIRED_ALWAYS_DARK.equals(key) ||
-                HIGH_CONTRAST.equals(key) ||
+                HIGH_CONTRAST.equals(key) || HOME_ARTWORK.equals(key) ||
                 UI_SCALE.equals(key) || UI_MODE.equals(key) || Motion.REDUCE_MOTION.equals(key);
     }
 

@@ -72,6 +72,14 @@ public class NativeTouchValuesTest {
             return 0;
         }
 
+        @Override public int sendTouchEvents(byte[] events, int[] ids, float[] xs, float[] ys, float[] pressures,
+                                             float[] majors, float[] minors, short[] rotations, int count) {
+            for (int i = 0; i < count; i++) {
+                sendTouchEvent(events[i], ids[i], xs[i], ys[i], pressures[i], majors[i], minors[i], rotations[i]);
+            }
+            return 0;
+        }
+
         @Override public int sendPenEvent(byte event, byte tool, byte buttons, float x, float y, float pressure,
                                           float major, float minor, short rotation, byte tilt) {
             packets.add(pen(event, tool, buttons, x, y, pressure, major, minor, rotation, tilt));

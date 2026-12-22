@@ -4,14 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f5f7fa" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#090a0d" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#fcfaf8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0c0c0e" media="(prefers-color-scheme: dark)">
   <title>Download · Nightjar</title>
-  <meta name="description" content="Lade Nightjar für Android, Android TV, Windows, Linux und macOS herunter. Prüfe die SHA-256-Prüfsumme und starte deinen ersten Stream.">
+  <meta name="description" content="Installiere Nightjar auf Android, iOS, iPadOS, Windows, Linux, macOS oder einem Fernseher. Finde Pakete, Anleitungen und Hinweise zur SHA-256-Prüfung.">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Nightjar">
   <meta property="og:title" content="Download · Nightjar">
-  <meta property="og:description" content="Lade Nightjar für Android, Android TV, Windows, Linux und macOS herunter. Prüfe die SHA-256-Prüfsumme und starte deinen ersten Stream.">
+  <meta property="og:description" content="Installiere Nightjar auf Android, iOS, iPadOS, Windows, Linux, macOS oder einem Fernseher. Finde Pakete, Anleitungen und Hinweise zur SHA-256-Prüfung.">
   <meta property="og:image" content="../assets/og.png">
   <meta property="og:image:alt" content="Nightjar — Streame deinen PC auf Android, Android TV, Windows, Linux und macOS.">
   <meta property="og:image:width" content="1200">
@@ -29,11 +29,11 @@
 <body>
   <a class="skip-link" href="#main">Zum Inhalt springen</a>
   <header class="site-header wrap">
-    <a class="brand" href="index.html" aria-label="Nightjar Startseite"><img src="../assets/launcher.png" alt="" width="32" height="32">NIGHTJAR</a>
+    <a class="brand" href="index.html" aria-label="Nightjar Startseite"><img src="../assets/nightjar.svg" alt="" width="38" height="38">Nightjar</a>
     <nav class="main-nav" aria-label="Hauptnavigation">
-      <a href="index.html#features">Funktionen</a>
       <a href="index.html#setup">Einrichtung</a>
-      <a href="../docs.html">Docs</a>
+      <a href="index.html#features">Funktionen</a>
+      <a href="../docs.html">Doku (EN)</a>
       <a href="download.html" aria-current="page">Download</a>
     </nav>
     <nav class="language-nav" aria-label="Sprache">
@@ -42,58 +42,60 @@
     </nav>
   </header>
   <main id="main" tabindex="-1">
-    <section class="page-heading wrap download-heading">
-      <img class="download-mark" src="../assets/launcher.png" alt="" width="80" height="80">
-      <h1>Dein nächster Stream<br><span>beginnt hier.</span></h1>
-      <p class="lead">Nightjar für Android, Android TV, Windows, Linux und macOS. Wähle unten deine Plattform.</p>
-      <a class="button" href="https://github.com/RamazanKara/nightjar/releases/latest"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg>Aktuellen Release öffnen</a> <a class="button" href="https://play.google.com/store/apps/details?id=com.butterpollo.client">Google Play</a> <a class="button" href="https://github.com/RamazanKara/nightjar/blob/main/docs/steam-deck.md">Flatpak / Steam Deck</a>
-      <p class="fine-print">Android-7.1+-APK · Windows-Installer (x64 &amp; ARM64) · .deb, .rpm, AppImage &amp; Flatpak für Linux · macOS-.zip · GPL-3.0</p>
+    <section class="page-heading wrap">
+      <h1>Nightjar herunterladen</h1>
+      <p class="lead">Wähle das Gerät, das den Stream empfängt. Auf GitHub findest du die verfügbaren Pakete für jede Version.</p>
+      <div class="actions">
+        <a class="button" href="https://github.com/RamazanKara/nightjar/releases/latest"><svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5"/></svg>Aktueller GitHub-Release</a>
+        <a class="text-link" href="https://play.google.com/store/apps/details?id=com.butterpollo.client">Google Play</a>
+      </div>
     </section>
     <div class="wrap reading-layout">
       <aside class="page-aside"><p class="small-heading">Loslegen</p><nav aria-label="Auf dieser Seite"><a href="#install">Plattformen</a><a href="#verify">SHA-256 prüfen</a><a href="index.html#setup">Mit dem PC verbinden</a></nav></aside>
       <div class="reading-content">
         <section id="install" aria-labelledby="install-title">
-          <h2 id="install-title">Wähle deine Plattform.</h2>
-          <p>Lade das passende Paket aus dem <a href="https://github.com/RamazanKara/nightjar/releases/latest">aktuellen GitHub-Release</a>, prüfe unten die Prüfsumme und verbinde dich mit <a href="https://github.com/RamazanKara/Rubylight">Rubylight</a>, <a href="https://github.com/ClassicOldSong/Apollo">Apollo</a>, <a href="https://github.com/LizardByte/Sunshine">Sunshine</a> oder <a href="https://github.com/Nonary/Vibepollo">Vibepollo</a>.</p>
-          <div class="platform-grid">
-            <article class="platform-card">
-              <span class="platform-tag">Android 7.1+</span>
-              <h3>Smartphone, Handheld &amp; TV</h3>
-              <p>Lade die universelle <code>.apk</code> (oder die kleinere <code>arm64-v8a</code>-APK) herunter, öffne sie auf Smartphone, Android-Handheld, Android TV oder Fire TV und erlaube die Installation.</p>
-            </article>
-            <article class="platform-card">
-              <span class="platform-tag">Windows 10 &amp; 11</span>
-              <h3>x64 &amp; ARM64 Desktop</h3>
-              <p>Starte <code>nightjar-desktop-&lt;version&gt;-windows-x86_64-setup.exe</code> (bzw. <code>…-windows-arm64-setup.exe</code> auf Snapdragon-X-Geräten). Installiert ohne Admin-Rechte im Benutzerkonto und behält gekoppelte PCs beim Update; portables <code>.zip</code> ebenfalls verfügbar.</p>
-            </article>
-            <article class="platform-card">
-              <span class="platform-tag">Linux &amp; Steam Deck</span>
-              <h3>Pakete, AppImage &amp; Flatpak</h3>
-              <p>Installiere das Offline-<code>.flatpak</code>-Paket (siehe <a href="https://github.com/RamazanKara/nightjar/blob/main/docs/steam-deck.md">Steam-Deck- &amp; Flatpak-Anleitung</a>), das <code>.deb</code> (Debian/Ubuntu), das <code>.rpm</code> (Fedora), das <code>.AppImage</code> oder das <code>.tar.gz</code>-Archiv.</p>
-            </article>
-            <article class="platform-card">
-              <span class="platform-tag">macOS 13+</span>
-              <h3>Apple Silicon &amp; Intel</h3>
-              <p>Öffne <code>nightjar-desktop-&lt;version&gt;-macos-universal.dmg</code> und ziehe <code>Nightjar.app</code> in den Ordner Programme. Da die App nicht von Apple notarisiert ist, bestätige sie einmal über <strong>Dennoch öffnen</strong> in Systemeinstellungen → Datenschutz &amp; Sicherheit (macOS 15+) bzw. Ctrl-Klick → <strong>Öffnen</strong> (macOS 13–14).</p>
-            </article>
-          </div>
+          <h2 id="install-title">Installation nach Plattform</h2>
+          <article id="android" class="package">
+            <div><h3>Android 7.1+</h3><small>Smartphones, Tablets und Handhelds</small></div>
+            <p>Installiere Nightjar über <a href="https://play.google.com/store/apps/details?id=com.butterpollo.client">Google Play</a> oder öffne die <a href="https://github.com/RamazanKara/nightjar/releases/latest/download/nightjar.apk">universelle APK</a> und erlaube die Installation. Für kompatible Geräte gibt es eine kleinere <code>arm64-v8a</code>-APK.</p>
+          </article>
+          <article id="ios" class="package">
+            <div><h3>iOS &amp; iPadOS 16+</h3><small>iPhone, iPad</small></div>
+            <p>Lade die iOS-Datei <code>.ipa</code> von <a href="https://github.com/RamazanKara/nightjar/releases/latest">GitHub</a> herunter und installiere sie mit AltStore, SideStore, Sideloadly oder Xcode. Siehe <a href="https://github.com/RamazanKara/nightjar/blob/main/docs/ios.md">Anleitung zum Sideloading (EN)</a>.</p>
+          </article>
+          <article id="windows" class="package">
+            <div><h3>Windows 10 und 11</h3><small>x64, ARM64</small></div>
+            <p>Starte den <a href="https://github.com/RamazanKara/nightjar/releases/latest">Windows-Installer</a> mit der Endung <code>x86_64-setup.exe</code> oder auf ARM-PCs <code>arm64-setup.exe</code>. Er installiert Nightjar für dein Konto und behält gekoppelte PCs bei Updates. Die <code>.zip</code> ist portabel.</p>
+          </article>
+          <article id="linux" class="package">
+            <div><h3>Linux</h3><small>Desktop und Steam Deck</small></div>
+            <p>Wähle das <a href="https://github.com/RamazanKara/nightjar/releases/latest">Linux-Paket</a> für dein System. Nutze <code>.deb</code> für Debian oder Ubuntu, <code>.rpm</code> für Fedora, das AppImage oder das <code>.tar.gz</code>-Archiv. Für Handhelds gibt es eine <a href="https://github.com/RamazanKara/nightjar/blob/main/docs/steam-deck.md">Anleitung für Steam Deck und Flatpak (EN)</a>.</p>
+          </article>
+          <article id="macos" class="package">
+            <div><h3>macOS 13+</h3><small>Apple Silicon, Intel</small></div>
+            <p>Öffne die <a href="https://github.com/RamazanKara/nightjar/releases/latest">universelle .dmg</a> und ziehe <code>Nightjar.app</code> in den Ordner Programme. Die <a href="https://github.com/RamazanKara/nightjar/blob/main/protocol/desktop/README.md#install">macOS-Anleitung (EN)</a> erklärt den ersten Start und die Signatur.</p>
+          </article>
+          <article id="tv" class="package">
+            <div><h3>Fernseher</h3><small>Android TV, Fire TV, Apple TV, LG webOS</small></div>
+            <p>Nutze <a href="https://play.google.com/store/apps/details?id=com.butterpollo.client">Google Play</a> auf Android TV oder die <a href="https://github.com/RamazanKara/nightjar/releases/latest/download/nightjar.apk">APK</a> auf Android TV und Fire TV (Android 7.1+). Eigene Anleitungen gibt es für <a href="https://github.com/RamazanKara/nightjar/blob/main/docs/tvos.md">Apple TV 4K (tvOS 17+, EN)</a> mit Sideloading und <a href="https://github.com/RamazanKara/nightjar/blob/main/docs/webos.md">LG webOS 5+ (EN)</a> im Entwicklermodus.</p>
+          </article>
         </section>
         <section id="verify" aria-labelledby="verify-title">
-          <h2 id="verify-title">Prüfe deinen Download.</h2>
-          <p>Öffne ein Terminal im Download-Ordner und berechne den SHA-256-Hash des heruntergeladenen Installers, Archivs oder der APK.</p>
-          <div class="command"><h3>Windows · PowerShell</h3><pre tabindex="0" aria-label="PowerShell-Prüfbefehl"><code>Get-FileHash .\nightjar* -Algorithm SHA256</code></pre></div>
-          <div class="command"><h3>Linux</h3><pre tabindex="0" aria-label="Linux-Prüfbefehl"><code>sha256sum ./nightjar* ./*.apk 2&gt;/dev/null</code></pre></div>
-          <div class="command"><h3>macOS</h3><pre tabindex="0" aria-label="macOS-Prüfbefehl"><code>shasum -a 256 ./nightjar* ./*.apk 2&gt;/dev/null</code></pre></div>
-          <p>Vergleiche den 64-stelligen Hex-Wert mit der Anzeige auf der GitHub-Release-Seite oder den <a href="https://api.github.com/repos/RamazanKara/nightjar/releases/latest">Release-Prüfsummen</a> unter <code>assets[].digest</code>. Groß- und Kleinschreibung spielen keine Rolle; lade die Datei bei einer Abweichung erneut herunter.</p>
+          <h2 id="verify-title">Download prüfen</h2>
+          <p>Führe im Download-Ordner den Befehl für dein System aus. Ersetze <code>nightjar.apk</code> durch den genauen Namen der heruntergeladenen Datei.</p>
+          <div class="command"><h3>Windows · PowerShell</h3><pre tabindex="0" aria-label="PowerShell-Prüfbefehl"><code>Get-FileHash ".\nightjar.apk" -Algorithm SHA256</code></pre></div>
+          <div class="command"><h3>Linux</h3><pre tabindex="0" aria-label="Linux-Prüfbefehl"><code>sha256sum "./nightjar.apk"</code></pre></div>
+          <div class="command"><h3>macOS</h3><pre tabindex="0" aria-label="macOS-Prüfbefehl"><code>shasum -a 256 "./nightjar.apk"</code></pre></div>
+          <p>Vergleiche den 64-stelligen Hex-Wert mit der Anzeige auf der GitHub-Release-Seite oder den <a href="https://api.github.com/repos/RamazanKara/nightjar/releases/latest">Release-Prüfsummen</a> unter <code>assets[].digest</code>. Groß- und Kleinschreibung spielen keine Rolle. Bei einer Abweichung verwirf die Datei und lade sie erneut von GitHub herunter.</p>
         </section>
-        <section class="inline-help"><h2>Bereit für den ersten Stream?</h2><p>Kopple dein Gerät per QR-Code oder PIN, wähle dein Spiel und starte.</p><a class="text-link" href="index.html#setup">Zur Einrichtung<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></a></section>
+        <section class="inline-help"><h2>Bereit für den ersten Stream?</h2><p>Kopple Nightjar mit einem Moonlight-kompatiblen Host wie <a href="https://github.com/RamazanKara/Rubylight">Rubylight</a>, <a href="https://github.com/ClassicOldSong/Apollo">Apollo</a>, <a href="https://github.com/LizardByte/Sunshine">Sunshine</a> oder <a href="https://github.com/Nonary/Vibepollo">Vibepollo</a>.</p><a class="text-link" href="index.html#setup">Zur Einrichtung<svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></a></section>
       </div>
     </div>
   </main>
   <footer class="site-footer wrap">
-    <div><a class="brand" href="index.html">NIGHTJAR</a><p>Dein PC. Dein Stream.</p></div>
-    <nav aria-label="Weitere Links"><a href="../docs.html">Dokumentation (EN)</a><a href="../devices.html">Geräteergebnisse (EN)</a><a href="../privacy.html">Datenschutz (EN)</a><a href="https://github.com/RamazanKara/nightjar">Quellcode</a><a href="https://ramazankara.github.io/Rubylight/">Rubylight-Host</a></nav>
-    <p class="footer-note">Für Android, Android TV, Windows, Linux und macOS. Frei und quelloffen.</p>
+    <div><a class="brand" href="index.html">Nightjar</a></div>
+    <nav aria-label="Weitere Links"><a href="../docs.html">Dokumentation (EN)</a><a href="../devices.html">Geräteergebnisse (EN)</a><a href="../privacy.html">Datenschutz (EN)</a><a href="https://github.com/RamazanKara/nightjar">Quellcode</a><a href="https://ramazankara.github.io/Rubylight/">Rubylight-Host</a><a href="https://buymeacoffee.com/RamazanKara">Entwicklung unterstützen</a></nav>
+    <a class="license" href="https://github.com/RamazanKara/nightjar/blob/main/LICENSE.txt">GPL-3.0</a>
   </footer>
 </body>
 </html>

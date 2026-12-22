@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_main_title">主要設定</string>
+    <string name="settings_using_main">正在使用主要設定</string>
+    <string name="settings_scope_game">此處的變更只會套用到這款遊戲。</string>
+    <string name="settings_scope_pc">此處的變更只會套用到這台電腦。</string>
+    <string name="settings_from_main">來自主要設定</string>
+    <string name="settings_show_details">顯示詳細資料</string>
+    <string name="settings_hide_details">隱藏詳細資料</string>
+    <string name="settings_essentials">基本設定</string>
+    <string name="settings_blanket_defaults">共用預設值</string>
+    <string name="settings_defaults_scope">套用至所有電腦和遊戲，除非另有設定</string>
+    <string name="settings_customize">為單一電腦或遊戲自訂</string>
+    <string name="settings_only_changes">只有在此變更的設定才會取代預設值。</string>
+    <string name="settings_overrides">個別設定與設定檔</string>
+    <string name="settings_reset_overrides">重設個別設定</string>
+    <string name="settings_categories">依類別瀏覽</string>
+    <string name="game_uses_defaults">使用共用預設值</string>
+    <string name="game_uses_overrides">此遊戲的專屬設定</string>
+    <string name="game_uses_pc">使用這部電腦的設定</string>
+</resources>

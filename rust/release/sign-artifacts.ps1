@@ -12,6 +12,7 @@ $binaries = @(
     'butterpollo.exe', 'butterpollo-service.exe', 'Start Rubylight.exe',
     'butterpollo-setup.exe', 'butterpollo-performance.exe',
     'butterpollo-protocol-performance.exe', 'butterpollo-video-packet-performance.exe',
+    'rubylight-mcp.exe',
     'vulkan-layer/butterpollo_vulkan_layer.dll'
 )
 # Rubylight's own display driver package (rust/build.ps1): an INF, its DLL

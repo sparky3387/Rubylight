@@ -141,7 +141,9 @@ impl Queue {
 pub(super) fn enqueue(events: &mut VecDeque<Event>, event: Event) -> bool {
     if !matches!(event, Event::Arrival { .. }) {
         for queued in events.iter_mut().rev() {
-            if matches!(queued, Event::Arrival { .. }) {
+            if matches!(queued, Event::Arrival { .. })
+                || Event::blocks_controller_reorder(queued, &event)
+            {
                 break;
             }
             let same_kind = std::mem::discriminant(&*queued) == std::mem::discriminant(&event);

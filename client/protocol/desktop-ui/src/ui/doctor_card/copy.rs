@@ -102,7 +102,12 @@ pub fn key_line(key: &KeyNumber) -> Option<String> {
     let ms = |value: f32| decimal(value, 1);
     Some(match *key {
         KeyNumber::None => return None,
-        KeyNumber::LossPercent { percent } => trf("{} % of frames lost", &[&decimal(percent, 1)]),
+        KeyNumber::LossPercent { percent } => {
+            if !percent.is_finite() || percent < 0.0 {
+                return None;
+            }
+            trf("{} % of frames lost", &[&decimal(percent, 1)])
+        }
         KeyNumber::LateSeconds { late, of } => trf(
             "Frames arrived bunched in {} of the last {} seconds",
             &[&late, &of],
@@ -142,24 +147,39 @@ pub fn key_line(key: &KeyNumber) -> Option<String> {
         KeyNumber::HostP95 {
             ms: took,
             budget_ms,
-        } => trf(
-            "The PC took up to {} ms per frame; a frame lasts {} ms",
-            &[&ms(took), &ms(budget_ms)],
-        ),
+        } => {
+            if !took.is_finite() || took < 0.0 || !budget_ms.is_finite() || budget_ms <= 0.0 {
+                return None;
+            }
+            trf(
+                "The PC took up to {} ms per frame; a frame lasts {} ms",
+                &[&ms(took), &ms(budget_ms)],
+            )
+        }
         KeyNumber::DecodeMs {
             ms: took,
             budget_ms,
-        } => trf(
-            "Decoding took up to {} ms; a frame lasts {} ms",
-            &[&ms(took), &ms(budget_ms)],
-        ),
+        } => {
+            if !took.is_finite() || took < 0.0 || !budget_ms.is_finite() || budget_ms <= 0.0 {
+                return None;
+            }
+            trf(
+                "Decoding took up to {} ms; a frame lasts {} ms",
+                &[&ms(took), &ms(budget_ms)],
+            )
+        }
         KeyNumber::DisplayP95 {
             ms: took,
             budget_ms,
-        } => trf(
-            "Frames waited up to {} ms to be shown; a frame lasts {} ms",
-            &[&ms(took), &ms(budget_ms)],
-        ),
+        } => {
+            if !took.is_finite() || took < 0.0 || !budget_ms.is_finite() || budget_ms <= 0.0 {
+                return None;
+            }
+            trf(
+                "Frames waited up to {} ms to be shown; a frame lasts {} ms",
+                &[&ms(took), &ms(budget_ms)],
+            )
+        }
         KeyNumber::ReceiveBuffer {
             granted_kib,
             asked_kib,
@@ -177,10 +197,15 @@ pub fn remedy(remedy: &Remedy) -> String {
             "Lower bitrate to {} Mbps (this stream)",
             &[&mbps(target_kbps)],
         ),
+        Remedy::WifiKeepAwake => tr("Keep Wi-Fi awake (this stream)").to_owned(),
         Remedy::ResolutionStepdown { width, height, .. } => trf(
             "Lower resolution to {}×{} (this stream)",
             &[&width, &height],
         ),
+        Remedy::FallbackToHevc => tr("Fallback to HEVC (next stream)").to_owned(),
+        Remedy::RetryHardwareDecode => tr("Retry hardware decode (next stream)").to_owned(),
+        Remedy::ResetVirtualDisplay => tr("Reset virtual display").to_owned(),
+        Remedy::RetryConnection => tr("Retry connection").to_owned(),
     }
 }
 
@@ -205,6 +230,10 @@ pub fn advice(advice: &Advice) -> String {
         Advice::WiredOrQuieterWifi => {
             tr("Use a cable, or a less busy 5 or 6 GHz Wi-Fi channel.").to_owned()
         }
+        Advice::WifiKeepAwake => tr(
+            "Turn on Keep Wi-Fi awake in Settings if Wi-Fi power saving keeps batching frames.",
+        )
+        .to_owned(),
         Advice::PeriodicScans { period_ms, stalls } => trf(
             "{} stalls came about every {}: background Wi-Fi scans on this device or the PC cause a rhythm like this.",
             &[&stalls, &period(period_ms)],

@@ -92,6 +92,7 @@ final class ConsoleHomeListAdapter extends RecyclerView.Adapter<RecyclerView.Vie
     private final ShelfAdapter.Env tv;
     /** The List layout: library games are lines instead of covers. */
     private boolean listLayout;
+    private boolean pcInFooter;
 
     ConsoleHomeListAdapter(Context context, CoverLoaders covers, Function<String, ComputerDetails> hosts, ConsoleHomeAdapter.Listener listener) {
         this(context, covers, hosts, listener, false);
@@ -114,6 +115,10 @@ final class ConsoleHomeListAdapter extends RecyclerView.Adapter<RecyclerView.Vie
             listLayout = lines;
             notifyDataSetChanged();
         }
+    }
+
+    void setPcInFooter(boolean pcInFooter) {
+        this.pcInFooter = pcInFooter;
     }
 
     /** The cover loaders exist once the app's client identity is known. */
@@ -195,7 +200,7 @@ final class ConsoleHomeListAdapter extends RecyclerView.Adapter<RecyclerView.Vie
                 rows.add(new Row(libraryType(), card.key, null, card, null));
             }
         }
-        if (!model.hosts.isEmpty()) {
+        if (!model.hosts.isEmpty() && (!pcInFooter || rows.isEmpty() || model.hosts.size() > 1)) {
             rows.add(new Row(HEADER, "header:hosts", context.getString(R.string.console_section_hosts), null, null));
             for (HomeModel.HostCard card : model.hosts) {
                 rows.add(new Row(HOST, "host:" + card.uuid, null, null, card));
@@ -581,11 +586,10 @@ final class ConsoleHomeListAdapter extends RecyclerView.Adapter<RecyclerView.Vie
                     MaterialColors.getColor(image, com.google.android.material.R.attr.colorOnSurfaceVariant)));
             image.setVisibility(View.VISIBLE);
             title.setText(card.name);
-            String line = hostLine(card);
+            String line = ShelfAdapter.CardHolder.hostLine(context, card);
             subtitle.setText(line);
             badge.setVisibility(View.GONE);
             itemView.setContentDescription(card.name + ", " + line);
-            itemView.setAlpha(card.online ? 1f : OfflineLook.DIMMED);
             itemView.setOnClickListener(v -> listener.onHost(card));
             itemView.setOnLongClickListener(v -> {
                 listener.onHostOptions(card);
@@ -691,17 +695,5 @@ final class ConsoleHomeListAdapter extends RecyclerView.Adapter<RecyclerView.Vie
             return true;
         }
 
-        private String hostLine(HomeModel.HostCard card) {
-            switch (card.line) {
-                case GAMES:
-                    return context.getString(R.string.console_host_games, card.gameCount);
-                case SAVED_GAMES:
-                    return context.getString(R.string.console_host_saved_games, card.gameCount);
-                case NO_LIBRARY:
-                    return context.getString(R.string.console_host_no_library);
-                default:
-                    return context.getString(R.string.console_host_offline);
-            }
-        }
     }
 }

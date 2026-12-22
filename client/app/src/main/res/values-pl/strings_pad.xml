@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">Dopasuj do strefy</string>
     <string name="pad_zone_indicator_match_value">Jak strefa (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">Przezroczystość drążka</string>
+    <string name="pad_preset_overwrite">Nadpisz</string>
+    <string name="pad_preset_overwrite_title">Nadpisz ustawienie</string>
+    <string name="pad_preset_overwrite_confirm">Zastąpić „%1$s” bieżącym układem? Poprzednia wersja pozostanie w historii.</string>
+    <string name="pad_preset_overwrite_exists">Ustawienie o nazwie „%1$s” już istnieje. Zastąpić je bieżącym układem? Poprzednia wersja pozostanie w historii.</string>
+    <string name="pad_preset_save_as_new">Zapisz jako nowe</string>
+    <string name="pad_preset_history">Historia (%1$d)</string>
+    <string name="pad_preset_history_title">Przywróć poprzednią wersję</string>
+    <string name="pad_preset_history_item">Wersja %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">Poziomo</string>
+    <string name="pad_preset_history_portrait">Pionowo</string>
+    <string name="pad_preset_undo_delete">Cofnij usunięcie „%1$s”</string>
 </resources>

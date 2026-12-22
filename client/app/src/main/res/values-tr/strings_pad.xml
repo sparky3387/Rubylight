@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">Bölge opaklığına eşitle</string>
     <string name="pad_zone_indicator_match_value">Eşit (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">Çubuk opaklığı</string>
+    <string name="pad_preset_overwrite">Üzerine yaz</string>
+    <string name="pad_preset_overwrite_title">Ön ayarın üzerine yaz</string>
+    <string name="pad_preset_overwrite_confirm">\"%1$s\" mevcut düzenle değiştirilsin mi? Önceki sürüm Geçmiş\'te kalır.</string>
+    <string name="pad_preset_overwrite_exists">\"%1$s\" adlı bir ön ayar zaten var. Mevcut düzenle değiştirilsin mi? Önceki sürüm Geçmiş\'te kalır.</string>
+    <string name="pad_preset_save_as_new">Yeni olarak kaydet</string>
+    <string name="pad_preset_history">Geçmiş (%1$d)</string>
+    <string name="pad_preset_history_title">Önceki sürümü geri yükle</string>
+    <string name="pad_preset_history_item">Sürüm %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">Yatay</string>
+    <string name="pad_preset_history_portrait">Dikey</string>
+    <string name="pad_preset_undo_delete">\"%1$s\" silme işlemini geri al</string>
 </resources>

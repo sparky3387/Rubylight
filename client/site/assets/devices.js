@@ -78,19 +78,21 @@ if (table) {
       const empty = body.insertRow().insertCell();
       empty.colSpan = headers.length;
       empty.className = 'results-empty';
-      empty.textContent = rows.length ? 'No results for this codec yet.' : 'No results yet. Measure your device and add it below.';
+      const message = document.createElement('span');
+      message.textContent = rows.length ? 'No results for this codec yet.' : 'No results yet. Measure your device and add it below.';
+      empty.append(message);
       return;
     }
     for (const item of shown) {
       const row = body.insertRow();
       const device = cell(row, item.device);
       if (item.model && item.model !== item.device) device.title = item.model;
+      cell(row, item.ms.toFixed(2) + ' ms', 'number');
+      cell(row, item.codec);
       const soc = cell(row, item.soc || '—');
       if (item.gpu && item.gpu !== item.soc) soc.title = item.gpu;
       cell(row, item.android || '—');
-      cell(row, item.codec);
       cell(row, item.decoder || '—', 'code');
-      cell(row, item.ms.toFixed(2) + ' ms', 'number');
       cell(row, item.lowLatency || '—');
       cell(row, item.app || '—');
       const source = row.insertCell();
@@ -127,6 +129,11 @@ if (table) {
       render();
     })
     .catch(() => {
-      status.textContent = 'The results could not be loaded. The raw data is in data/device-results.json.';
+      const message = document.createElement('span');
+      const link = document.createElement('a');
+      link.href = 'data/device-results.json';
+      link.textContent = 'Open the raw results';
+      message.append('The results could not be loaded. ', link);
+      status.replaceChildren(message);
     });
 }

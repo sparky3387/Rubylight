@@ -395,6 +395,18 @@ fn steam_apps_without_launcher_keys_use_steam_id() {
 }
 
 #[test]
+fn steam_app_id_handles_multibyte_utf8_without_panicking() {
+    let mid_boundary_36 = format!("a{}{}", "é".repeat(12), "x".repeat(11));
+    assert_eq!(mid_boundary_36.len(), 36);
+    assert!(!mid_boundary_36.is_char_boundary(24));
+    let non_ascii_steam_id = app(json!({"name": "NonAscii1", "uuid": "éééé", "steam-id": "éééé"}));
+    let non_ascii_uuid = app(json!({"name": "NonAscii2", "uuid": mid_boundary_36}));
+    let games = &library(&[non_ascii_steam_id, non_ascii_uuid], None, None).games;
+    assert_eq!(games[0].game_id, None);
+    assert_eq!(games[1].game_id, None);
+}
+
+#[test]
 fn running_marks_the_current_game_only() {
     let other = app(json!({"name": "Other", "uuid": "o"}));
     let current = dota().id();

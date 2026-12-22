@@ -282,7 +282,7 @@ pub(in super::super) fn activate_target(routes: &[Route]) -> Result<Option<bool>
 
 impl Topology {
     pub(in super::super) fn clone_groups(&self) -> Vec<Vec<String>> {
-        Self::clone_groups_of(&self.monitors())
+        Self::clone_groups_of(&self.basic_monitors())
     }
     /// [`Self::clone_groups`] for monitors already listed, which cost a DXGI enumeration.
     pub(in super::super) fn clone_groups_of(monitors: &[Monitor]) -> Vec<Vec<String>> {
@@ -303,7 +303,10 @@ impl Topology {
             .collect()
     }
     pub(in super::super) fn restore_clone_groups(&mut self, groups: &[Vec<String>]) -> Result<()> {
-        let monitors = self.monitors();
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let monitors = self.basic_monitors();
         let mut changed = false;
         let mut members = Vec::new();
         for group in groups {
@@ -475,8 +478,27 @@ impl Topology {
                 super::super::hotplug::referenced_modes(&staying, &topology.modes)?;
             let supplied_modes = (!staying_modes.is_empty()).then_some(staying_modes.as_slice());
             // SAFETY: The compacted staying paths and modes remain valid for the synchronous call.
-            check(unsafe { SetDisplayConfig(Some(&staying_paths), supplied_modes, flags) })
-                .context("cannot switch off the displays that change desktop source")?;
+            let staying_code =
+                unsafe { SetDisplayConfig(Some(&staying_paths), supplied_modes, flags) };
+            if staying_code != 0 {
+                if supplied_modes.is_some() {
+                    let mut loose_staying = staying;
+                    for path in &mut loose_staying {
+                        path.sourceInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                        path.targetInfo.Anonymous.modeInfoIdx = DISPLAYCONFIG_PATH_MODE_IDX_INVALID;
+                    }
+                    // SAFETY: The paths remain valid for the call and their invalid mode indices ask Windows to choose modes.
+                    check(unsafe { SetDisplayConfig(Some(&loose_staying), None, flags) })
+                        .with_context(|| {
+                            format!(
+                                "cannot switch off the displays that change desktop source (with modes: {staying_code})"
+                            )
+                        })?;
+                } else {
+                    check(staying_code)
+                        .context("cannot switch off the displays that change desktop source")?;
+                }
+            }
             super::super::end_trace::committed("switch off the displays that change source", false);
             return Self::set_active_once(
                 ids,

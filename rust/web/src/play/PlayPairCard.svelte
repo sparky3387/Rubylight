@@ -43,10 +43,8 @@
     box-sizing: border-box;
     padding: 2.5em;
     border: 1px solid var(--media-line);
-    border-radius: var(--radius-xl);
+    border-radius: var(--radius-sm);
     background-color: var(--media-panel);
-    background-image: var(--media-glow);
-    box-shadow: var(--media-edge), var(--media-shadow);
   }
   .eyebrow {
     margin: 0 0 0.6em;
@@ -121,7 +119,6 @@
     border: 1px solid var(--media-line-strong);
     border-radius: var(--radius);
     background: var(--media-bg);
-    box-shadow: var(--media-edge);
   }
   /* A PIN the PC turned down or that ran out. */
   .pin.spent span {
@@ -142,7 +139,6 @@
     height: 0.6em;
     border-radius: var(--radius-pill);
     background: var(--media-ok);
-    box-shadow: var(--media-halo-ok);
     animation: breathe var(--pulse-duration) var(--ease-standard) infinite alternate;
   }
   @keyframes breathe {

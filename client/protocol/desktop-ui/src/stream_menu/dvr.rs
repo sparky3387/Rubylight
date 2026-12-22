@@ -39,9 +39,18 @@ mod tests {
         crate::theme::apply(&ctx);
         let lines = [
             (Op::SaveClip, "Save clip", "Last 60 s ready", true, false),
-            (Op::StartRecord, "Start recording", "Clips cannot be saved.", false, true),
+            (
+                Op::StartRecord,
+                "Start recording",
+                "Clips cannot be saved.",
+                false,
+                true,
+            ),
         ];
-        let none = [(Op::SaveClip, "Save clip", "", true, false), (Op::StartRecord, "Start recording", "", true, false)];
+        let none = [
+            (Op::SaveClip, "Save clip", "", true, false),
+            (Op::StartRecord, "Start recording", "", true, false),
+        ];
         for entries in [lines, none] {
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 egui::CentralPanel::default().show(ui, |ui| notes(ui, &entries));

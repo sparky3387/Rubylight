@@ -41,15 +41,15 @@ pub fn columns(
     let mut stamps = [None; 6];
     if let Some((timing, Some(extra))) = report {
         let present = extra.presented_at_us;
-        let submitted = present + u64::from(timing.queue_us);
-        let last_sent = present + u64::from(timing.host_us);
+        let submitted = present.checked_add(u64::from(timing.queue_us));
+        let last_sent = present.checked_add(u64::from(timing.host_us));
         stamps = [
             Some(present),
-            Some(present + u64::from(extra.capture_us)),
-            Some(submitted),
-            Some(submitted + u64::from(timing.encode_us)),
-            Some(last_sent.saturating_sub(u64::from(timing.send_us))),
-            Some(last_sent),
+            present.checked_add(u64::from(extra.capture_us)),
+            submitted,
+            submitted.and_then(|s| s.checked_add(u64::from(timing.encode_us))),
+            last_sent.map(|s| s.saturating_sub(u64::from(timing.send_us))),
+            last_sent,
         ];
     }
     let mut out = field(Some(rtp_host_us(rtp_timestamp)));
@@ -220,5 +220,16 @@ mod tests {
         );
         // The report was consumed; a frame without one is written empty at the end.
         assert_eq!(record.take_due(u64::MAX), ["6,y,2000,,,,,,,,"]);
+    }
+
+    #[test]
+    fn overflowing_presented_at_us_leaves_overflowed_columns_empty() {
+        let extra = HostTimingExtra {
+            presented_at_us: u64::MAX,
+            capture_us: 10,
+            convert_us: 0,
+        };
+        let row = columns(90, Some(&(timing(1), Some(extra))), None);
+        assert_eq!(row, format!("1000,{},,,,,,,", u64::MAX));
     }
 }

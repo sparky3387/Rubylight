@@ -15,7 +15,7 @@ import java.util.Arrays;
 /**
  * Draws the modern controls as console hardware on glass, in the 7.0 material {@link PadSkin70}: a control at rest is a
  * matte, faintly dark body with a crisp light rim and a white glyph, the same for every controller family, so it reads
- * over bright and dark games alike. A press lights its body and rim amber at once, sinks it a little and spills a glow
+ * over bright and dark games alike. A press lights its body and rim ruby at once, sinks it a little and spills a glow
  * past its edge where a thumb leaves it in view ({@link #drawHalo}); let go, it eases back within {@link #RELEASE_MS}.
  * The stream view, the layout editor and its Add tiles share it, so the editor shows exactly what plays.
  *
@@ -102,8 +102,8 @@ final class PadPainter {
     static final float EDGE_DP = 3;
     /** A Steam trackpad's and the pointer touchpad's corner radius, as a share of their shorter side. */
     static final float PAD_CORNER = .2f, TOUCHPAD_CORNER = .18f;
-    /** A stick's cap is this much denser than a body, so it reads as a cap over its base; and how lit a held one is. */
-    private static final float CAP_DENSITY = 1.8f, CAP_HELD = .35f;
+    /** A held stick lights partway. Clicking it lights it fully. */
+    private static final float CAP_HELD = .62f;
 
     final PadSkin70 skin;
     final float density;
@@ -116,6 +116,7 @@ final class PadPainter {
     /** The stick geometry for the last size drawn, recomputed only when a stick's size changes. */
     private float stickSize = Float.NaN, stickBase, stickKnob;
     private final float[] knobAt = new float[2];
+    private final float[] grip = new float[18];
     /** The pointer touchpad's mode words in its chip ({@link #pointerLabel}). */
     private final String mouseWord, cameraWord;
     private final PadPainterHalo halo;
@@ -230,7 +231,7 @@ final class PadPainter {
 
     /**
      * The press cue past a control's edge, drawn under the controls by that control's {@link PadControlView.HaloLayer}:
-     * an amber glow around every held part that fades as it eases back, so a thumb covering a small button still shows
+     * a ruby glow around every held part that fades as it eases back, so a thumb covering a small button still shows
      * it answered. Every part a player presses has one: face buttons, the D-pad's arms, pills, round buttons, a stick's
      * click, each held key of the WASD stick on its side of the ring and a finger on a touchpad; pushing an analog
      * stick shows in its arc instead. It reaches {@link #haloReach} past the box at most.
@@ -246,9 +247,8 @@ final class PadPainter {
     }
 
     /**
-     * A stick's base: a sculpted double-ring dark metallic socket whose outer rim is the ring the cap travels to at
-     * full tilt, with a recessed dark well, concentric travel guide ring and 4 crisp compass ticks; while pushed, a
-     * Rubylight Ruby arc on the rim points where and grows with the push, and a click lights the rim. The WASD stick
+     * The cap reaches the outer rim at full tilt. Keep the travel area clear between the four
+     * compass marks. The arc on the rim points and grows with the push, and a click lights the rim. The WASD stick
      * shows its four keys instead of the ticks, a held one lit ruby.
      */
     void drawStickBase(Canvas canvas, PadLayout.Control control, float left, float top, float width, float height,
@@ -260,13 +260,9 @@ final class PadPainter {
         boolean wasd = control == PadLayout.Control.WASD;
         float rim = skin.rimWidth, ring = base - rim / 2;
         float click = wasd ? 0 : state.press[0];
-        skin.disc(canvas, cx, cy, base, base, skin.fill,
+        skin.disc(canvas, cx, cy, base, base, wasd ? skin.fill : skin.stickWell,
                 PadSkin70.blend(skin.rim, skin.pressedRim, click), 0);
-        // Sculpted recessed inner socket well & double-ring metallic bezel matching tactile console hardware.
         float wellRadius = base * .86f;
-        canvas.drawCircle(cx, cy, wellRadius, skin.fill(PadSkin70.SOCKET_WELL));
-        canvas.drawCircle(cx, cy, wellRadius, skin.line(
-                PadSkin70.blend(PadSkin70.alpha(skin.rim, .42f), skin.pressedRim, click * .6f), 1.2f * density));
         if (wasd) {
             // Subtle inner travel track + 8-way directional glow arcs & crisp sculpted WASD key caps (#294).
             canvas.drawCircle(cx, cy, base * .44f, skin.line(PadSkin70.alpha(skin.rim, .20f), density));
@@ -277,12 +273,13 @@ final class PadPainter {
             wasdKey(canvas, "A", cx - reach, cy, key, state.press[2]);
             wasdKey(canvas, "D", cx + reach, cy, key, state.press[3]);
         } else {
-            // Concentric mid travel track ring + 4 crisp compass ticks inside the double-ring bezel.
-            canvas.drawCircle(cx, cy, base * .62f, skin.line(PadSkin70.alpha(skin.rim, .22f), density));
-            Paint tick = skin.line(PadSkin70.alpha(skin.label, .65f), 1.65f * density);
-            for (int i = 0; i < 4; i++) {
-                int dx = i == 0 ? 1 : i == 2 ? -1 : 0, dy = i == 1 ? 1 : i == 3 ? -1 : 0;
-                canvas.drawLine(cx + dx * base * .73f, cy + dy * base * .73f, cx + dx * base * .85f, cy + dy * base * .85f, tick);
+            for (int pass = 0; pass < 2; pass++) {
+                Paint tick = skin.ink(pass, 2 * density, skin.rim);
+                for (int i = 0; i < 4; i++) {
+                    int dx = i == 0 ? 1 : i == 2 ? -1 : 0, dy = i == 1 ? 1 : i == 3 ? -1 : 0;
+                    canvas.drawLine(cx + dx * base * .78f, cy + dy * base * .78f,
+                            cx + dx * base * .90f, cy + dy * base * .90f, tick);
+                }
             }
         }
         float magnitude = (float) Math.min(1, Math.hypot(state.stickX, state.stickY));
@@ -292,9 +289,8 @@ final class PadPainter {
             rect.set(cx - ring, cy - ring, cx + ring, cy + ring);
             canvas.drawArc(rect, angle - sweep / 2, sweep, false,
                     skin.line(skin.pressedRim, rim + (1 + 2 * magnitude) * density));
-            rect.set(cx - wellRadius, cy - wellRadius, cx + wellRadius, cy + wellRadius);
-            canvas.drawArc(rect, angle - sweep * .42f, sweep * .84f, false,
-                    skin.line(PadSkin70.alpha(skin.pressedRim, .55f * magnitude), 1.5f * density));
+            // The arc stays visible around the thumb. Its short white centre mark points precisely.
+            canvas.drawArc(rect, angle - 5, 10, false, skin.line(skin.label, rim + density));
         }
     }
 
@@ -348,7 +344,7 @@ final class PadPainter {
 
     /**
      * A stick's cap for the control in the box ({@code left}, {@code top}, {@code width}, {@code height}): a denser
-     * matte disc with a thumb ring, its rim amber while a thumb holds it and the whole cap amber when clicked. Its
+     * matte disc with a textured grip, tinted ruby while held and fully lit when clicked. Its
      * centre travels to the base's rim at full tilt, so the canvas must reach {@link #knobOverhang} past the box on
      * every side. Under it, where the thumb landed, a small ring marks the deadzone the thumb leaves before the stick
      * answers; it comes into view as the cap moves away.
@@ -376,7 +372,7 @@ final class PadPainter {
         boolean wasd = control == PadLayout.Control.WASD;
         float click = wasd ? 0 : state.press[0];
         float active = Math.max(click, state.stickActive ? CAP_HELD : 0);
-        int body = PadSkin70.blend(PadSkin70.alpha(skin.fill, CAP_DENSITY), skin.pressedFill, active);
+        int body = PadSkin70.blend(skin.cap, skin.pressedCap, active);
         int rim = state.stickActive ? skin.pressedRim : PadSkin70.blend(skin.rim, skin.pressedRim, click);
         float sunk = skin.sink(click);
         skin.disc(canvas, kx, ky, knob, knob, body, rim, sunk);
@@ -384,14 +380,16 @@ final class PadPainter {
         if (!wasd && (state.flags & PadInput.buttonFlag(control)) != 0) {
             skin.text(canvas, control == PadLayout.Control.LEFT_STICK ? "L3" : "R3", kx, ky, capR * .7f);
         } else {
-            // Sculpted concave thumbstick dish: recessed dark core + double concentric grip rings + center tactile dot.
-            canvas.drawCircle(kx, ky, capR * .70f, skin.fill(PadSkin70.SOCKET_WELL));
-            int gripRim = state.stickActive || click > 0
-                    ? PadSkin70.blend(PadSkin70.alpha(skin.rim, .55f), skin.pressedRim, Math.max(click, .65f))
-                    : PadSkin70.alpha(skin.rim, .55f);
-            canvas.drawCircle(kx, ky, capR * .70f, skin.line(gripRim, 1.35f * density));
-            canvas.drawCircle(kx, ky, capR * .44f, skin.line(PadSkin70.alpha(skin.rim, .30f), density));
-            canvas.drawCircle(kx, ky, Math.max(2f * density, capR * .09f), skin.fill(gripRim));
+            // Draw the thumb grip as a single batch. The same buffer serves both sticks.
+            float pitch = capR * .32f;
+            int n = 0;
+            for (int y = -1; y <= 1; y++) {
+                for (int x = -1; x <= 1; x++) {
+                    grip[n++] = kx + x * pitch;
+                    grip[n++] = ky + y * pitch;
+                }
+            }
+            canvas.drawPoints(grip, skin.line(state.stickActive ? skin.label : skin.rim, pitch * .38f));
         }
     }
 

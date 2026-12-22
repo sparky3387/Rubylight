@@ -1,6 +1,6 @@
 /* A media plane for a whole page: the play and guest pages are stages for video, dark in both
    themes. The theme's own tokens point at the media palette here, so Button, Badge, Field and
-   Input inside draw for the plane without a variant, as on the console's live stage. */
+   Input inside draw for the plane without a variant. */
 .media-plane {
   --bg: var(--media-bg);
   --panel: var(--media-panel-raised);

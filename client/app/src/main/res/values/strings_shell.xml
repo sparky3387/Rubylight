@@ -92,4 +92,14 @@
     <string-array name="ui_mode_values" translatable="false"><item>auto</item><item>tv</item><item>handheld</item></string-array>
     <string name="title_control_center_scale">Control Center size</string>
     <string name="summary_control_center_scale">Adjusts the size of the in-stream Control Center without scaling the game video. Automatic follows Interface scale.</string>
+    <string name="host_menu_hibernate">Hibernate PC</string>
+    <string name="host_hibernate_title">Hibernate %1$s?</string>
+    <string name="host_hibernate_message">The PC saves its session to disk and powers off.</string>
+    <string name="host_hibernate_action">Hibernate</string>
+    <string name="host_hibernate_accepted">%1$s is hibernating</string>
+    <string name="host_hibernate_refused_title">Couldn’t hibernate %1$s</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s may still hibernate</string>
+    <string name="title_home_artwork">Home artwork</string>
+    <string name="summary_home_artwork">Show featured game artwork behind Home. Turn it off for a plain background; tile covers and game pages stay unchanged.</string>
+    <string name="host_menu_manage">Manage PC</string>
 </resources>

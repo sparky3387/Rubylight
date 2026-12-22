@@ -81,7 +81,14 @@ const REPORT_TIMEOUT_MS: u32 = 2_000;
 const CONTROL_TIMEOUT_MS: u32 = 5_000;
 const CANCEL_WAIT_MS: u32 = 200;
 
-struct PendingIo(OVERLAPPED, #[allow(dead_code)] Vec<u8>);
+struct PendingIo(
+    OVERLAPPED,
+    #[allow(
+        dead_code,
+        reason = "keeps async IOCTL buffer alive until kernel IRP completes"
+    )]
+    Vec<u8>,
+);
 // SAFETY: `PendingIo` is only moved to a reaper thread while the kernel still owns an abandoned
 // async IOCTL buffer after `CancelIoEx`; nothing accesses its fields until `WaitForSingleObject`
 // on the associated event finishes.
@@ -93,6 +100,45 @@ impl PendingIo {
     fn new() -> Box<Self> {
         Box::new(Self(OVERLAPPED::default(), Vec::with_capacity(72)))
     }
+}
+
+/// Hands an already-owned in-flight IO buffer and its event handle to a reaper thread;
+/// if spawning fails, retries `cancel_and_wait` synchronously and leaks any still-in-flight
+/// `pending`/`stale` rather than freeing memory or closing a handle the kernel IRP still owns.
+fn retire_abandoned_io<P: Send + 'static>(
+    pending: P,
+    stale: OwnedHandle,
+    cancel_and_wait: impl FnOnce(&P, HANDLE) -> bool,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+) {
+    let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((pending, stale))));
+    let worker_slot = slot.clone();
+    let spawned = spawn(Box::new(move || {
+        if let Some((pending, stale)) = worker_slot.lock().unwrap().take() {
+            // SAFETY: `stale` is owned by this thread until dropped below after completion.
+            let _ = unsafe { WaitForSingleObject(handle(&stale), INFINITE) };
+            drop(pending);
+            drop(stale);
+        }
+    }));
+    if let Err(error) = spawned
+        && let Some((pending, stale)) = slot.lock().unwrap().take()
+        && !cancel_and_wait(&pending, handle(&stale))
+    {
+        tracing::warn!(
+            %error,
+            "could not spawn ViGEm cancel thread; retaining in-flight IO buffer and event"
+        );
+        std::mem::forget(pending);
+        std::mem::forget(stale);
+    }
+}
+
+fn vigem_cancel_spawn(task: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("vigem-cancel".into())
+        .spawn(task)
+        .map(|_| ())
 }
 
 /// Hands an in-flight timed-out overlapped IO buffer and replaced event handle
@@ -107,27 +153,7 @@ fn abandon_io_with<P: Send + 'static>(
 ) {
     if let Ok(fresh) = self::event() {
         let stale = std::mem::replace(event, fresh);
-        let slot = std::sync::Arc::new(std::sync::Mutex::new(Some((pending, stale))));
-        let worker_slot = slot.clone();
-        let spawned = spawn(Box::new(move || {
-            if let Some((pending, stale)) = worker_slot.lock().unwrap().take() {
-                // SAFETY: `stale` is owned by this thread until dropped below after completion.
-                let _ = unsafe { WaitForSingleObject(handle(&stale), INFINITE) };
-                drop(pending);
-                drop(stale);
-            }
-        }));
-        if let Err(error) = spawned
-            && let Some((pending, stale)) = slot.lock().unwrap().take()
-            && !cancel_and_wait(&pending, handle(&stale))
-        {
-            tracing::warn!(
-                %error,
-                "could not spawn ViGEm cancel thread; retaining in-flight IO buffer and event"
-            );
-            std::mem::forget(pending);
-            std::mem::forget(stale);
-        }
+        retire_abandoned_io(pending, stale, cancel_and_wait, spawn);
     } else if !cancel_and_wait(&pending, handle(event)) {
         std::mem::forget(pending);
     }
@@ -170,6 +196,9 @@ fn control_reused(
             None,
             Some(&mut pending.0),
         );
+        if started.is_ok() {
+            return Ok(());
+        }
         if let Err(error) = started
             && error.code() != ERROR_IO_PENDING.to_hresult()
         {
@@ -191,12 +220,7 @@ fn control_reused(
                     let _ = CancelIoEx(bus, Some(&pending.0));
                     WaitForSingleObject(stale, CANCEL_WAIT_MS) == WAIT_OBJECT_0
                 },
-                |task| {
-                    std::thread::Builder::new()
-                        .name("vigem-cancel".into())
-                        .spawn(task)
-                        .map(|_| ())
-                },
+                vigem_cancel_spawn,
             );
             bail!("ViGEmBus request {code:#x} timed out");
         }
@@ -268,9 +292,17 @@ fn open_bus() -> Result<OwnedHandle> {
                         None,
                         None,
                     )?;
+                    let path_ptr = buffer
+                        .as_ptr()
+                        .cast::<u8>()
+                        .add(std::mem::offset_of!(
+                            SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+                            DevicePath
+                        ))
+                        .cast::<u16>();
                     let bus = OwnedHandle::from_raw_handle(
                         CreateFileW(
-                            PCWSTR((*detail).DevicePath.as_ptr()),
+                            PCWSTR(path_ptr),
                             GENERIC_READ.0 | GENERIC_WRITE.0,
                             FILE_SHARE_READ | FILE_SHARE_WRITE,
                             None,
@@ -303,11 +335,16 @@ struct Pending {
     overlapped: OVERLAPPED,
     data: [u8; 16],
 }
+// SAFETY: `Pending` is only moved to a reaper thread while the kernel still owns an abandoned
+// async IOCTL buffer after `CancelIoEx`; nothing accesses its fields until `WaitForSingleObject`
+// on the associated event finishes.
+unsafe impl Send for Pending {}
+
 struct Notification {
     bus: HANDLE,
-    event: OwnedHandle,
+    event: Option<OwnedHandle>,
     // Gamepads can move between polls; pending kernel pointers must not move.
-    pending: Box<Pending>,
+    pending: Option<Box<Pending>>,
     running: bool,
     kind: Kind,
     /// The DualShock 4 lightbar colour last forwarded.
@@ -324,8 +361,8 @@ impl Notification {
         pending.data[4..8].copy_from_slice(&serial.to_le_bytes());
         let mut notification = Self {
             bus,
-            event,
-            pending,
+            event: Some(event),
+            pending: Some(pending),
             running: false,
             kind,
             lightbar: None,
@@ -334,16 +371,21 @@ impl Notification {
         Ok(notification)
     }
     fn start(&mut self) -> Result<()> {
+        let event_handle = handle(self.event.as_ref().expect("notification event present"));
+        let pending = self
+            .pending
+            .as_deref_mut()
+            .expect("notification buffer present");
         // SAFETY: the boxed buffer and OVERLAPPED stay where they are until the
-        // request completes: `drop` cancels and waits for a running one.
+        // request completes or `drop` bounds-cancels and hands them to a reaper.
         unsafe {
-            ResetEvent(handle(&self.event))?;
-            self.pending.overlapped = OVERLAPPED {
-                hEvent: handle(&self.event),
+            ResetEvent(event_handle)?;
+            pending.overlapped = OVERLAPPED {
+                hEvent: event_handle,
                 ..Default::default()
             };
             let (code, size) = self.kind.notification();
-            let data = self.pending.data.as_mut_ptr();
+            let data = pending.data.as_mut_ptr();
             let result = DeviceIoControl(
                 self.bus,
                 code,
@@ -352,7 +394,7 @@ impl Notification {
                 Some(data.cast()),
                 size,
                 None,
-                Some(&mut self.pending.overlapped),
+                Some(&mut pending.overlapped),
             );
             if let Err(error) = result
                 && error.code() != ERROR_IO_PENDING.to_hresult()
@@ -365,14 +407,19 @@ impl Notification {
     }
     /// The event of the running request, which the gamepad thread waits on.
     fn wait_handle(&self) -> Option<HANDLE> {
-        self.running.then(|| handle(&self.event))
+        self.running
+            .then(|| self.event.as_ref().map(handle))
+            .flatten()
     }
     /// Whether the running request has completed, without a system call.
     fn completed(&self) -> bool {
+        let Some(pending) = self.pending.as_deref() else {
+            return false;
+        };
         // SAFETY: the OVERLAPPED is alive while the request runs; the
         // kernel writes its status, so it is read as HasOverlappedIoCompleted does.
         self.running
-            && unsafe { std::ptr::read_volatile(&self.pending.overlapped.Internal) }
+            && unsafe { std::ptr::read_volatile(&pending.overlapped.Internal) }
                 != STATUS_PENDING.0 as usize
     }
     fn poll(&mut self) -> Result<Option<(u16, Vec<u8>)>> {
@@ -380,11 +427,14 @@ impl Notification {
             self.start()?;
         }
         let mut transferred = 0;
+        let pending = self
+            .pending
+            .as_deref_mut()
+            .expect("notification buffer present");
         // SAFETY: the OVERLAPPED of the running request is alive; no wait, so
         // an unfinished request only reports ERROR_IO_INCOMPLETE.
-        let result = unsafe {
-            GetOverlappedResult(self.bus, &self.pending.overlapped, &mut transferred, false)
-        };
+        let result =
+            unsafe { GetOverlappedResult(self.bus, &pending.overlapped, &mut transferred, false) };
         if let Err(error) = &result
             && error.code() == ERROR_IO_INCOMPLETE.to_hresult()
         {
@@ -395,7 +445,7 @@ impl Notification {
         if transferred != self.kind.notification().1 {
             bail!("invalid ViGEmBus notification length");
         }
-        let report = feedback_report(self.kind, &self.pending.data, &mut self.lightbar);
+        let report = feedback_report(self.kind, &pending.data, &mut self.lightbar);
         // Re-armed at once: ViGEmBus holds what the game writes meanwhile
         // until the next request. A request that would not start keeps this
         // report; the next poll starts it again and returns its error.
@@ -404,17 +454,49 @@ impl Notification {
         }
         Ok(Some(report))
     }
+    fn cancel_running_with(
+        &mut self,
+        wait_ms: u32,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    ) {
+        if !self.running {
+            return;
+        }
+        self.running = false;
+        let Some(pending) = self.pending.take() else {
+            return;
+        };
+        let Some(event) = self.event.take() else {
+            return;
+        };
+        // SAFETY: `pending` and `event` stay pinned until either `WaitForSingleObject`
+        // observes completion here or `retire_abandoned_io` keeps them alive off-thread.
+        unsafe {
+            let _ = CancelIoEx(self.bus, Some(&pending.overlapped));
+            if WaitForSingleObject(handle(&event), wait_ms) == WAIT_OBJECT_0 {
+                let _ = GetOverlappedResult(self.bus, &pending.overlapped, &mut 0, false);
+                return;
+            }
+        }
+        tracing::warn!("ViGEmBus notification cancellation timed out; handing off buffer");
+        let bus = self.bus;
+        retire_abandoned_io(
+            pending,
+            event,
+            move |pending, stale| {
+                // SAFETY: `bus` outlives `Notification::drop`, and `pending`/`stale` stay alive across retry.
+                unsafe {
+                    let _ = CancelIoEx(bus, Some(&pending.overlapped));
+                    WaitForSingleObject(stale, wait_ms) == WAIT_OBJECT_0
+                }
+            },
+            spawn,
+        );
+    }
 }
 impl Drop for Notification {
     fn drop(&mut self) {
-        if self.running {
-            // SAFETY: the wait returns only once the kernel is done with the
-            // buffer and OVERLAPPED, which are freed after it.
-            unsafe {
-                let _ = CancelIoEx(self.bus, Some(&self.pending.overlapped));
-                let _ = GetOverlappedResult(self.bus, &self.pending.overlapped, &mut 0, true);
-            }
-        }
+        self.cancel_running_with(CANCEL_WAIT_MS, vigem_cancel_spawn);
     }
 }
 
@@ -549,6 +631,13 @@ impl Client {
             .get_mut(&slot)
             .with_context(|| format!("no ViGEmBus pad in slot {slot}"))?;
         Ok((target, &mut self.submitted, &mut self.submit_io))
+    }
+    pub(super) fn reset_feedback_state(&mut self) {
+        for target in self.targets.values_mut() {
+            if let Some(notification) = &mut target.notification {
+                notification.lightbar = None;
+            }
+        }
     }
     pub(super) fn plug(&mut self, slot: u32, profile: u16) -> Result<()> {
         // One pad per slot: try to take the old target out before the new one

@@ -89,9 +89,24 @@ public abstract class SettingsRootFragment extends PreferenceFragment {
     @Override
     public void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        // One order on every screen, starting on Recommended at the top of the rail.
+        // The landing page is a view of existing keys, separate from the catalog sections.
         addPreferencesFromResource(R.xml.preferences_root);
         StreamSettingsChrome.stylePreferences(getPreferenceScreen(), getActivity());
+        if (((StreamSettings) getActivity()).twoPane) {
+            Preference essentials = new Preference(getActivity());
+            essentials.setPersistent(false);
+            essentials.setKey(SettingsEssentials.SECTION);
+            essentials.setTitle(R.string.settings_essentials);
+            essentials.setIcon(SettingsRail.iconOf(SettingsEssentials.SECTION));
+            essentials.setLayoutResource(StreamSettingsChrome.sectionLayout(getActivity()));
+            essentials.setOrder(-1);
+            essentials.setOnPreferenceClickListener(row -> {
+                ListView list = getView().findViewById(android.R.id.list);
+                ((StreamSettings) getActivity()).activateSection(SettingsEssentials.SECTION, list.hasFocus());
+                return true;
+            });
+            getPreferenceScreen().addPreference(essentials);
+        }
         for (int i = 0; i < getPreferenceScreen().getPreferenceCount(); i++) {
             Preference row = getPreferenceScreen().getPreference(i);
             // A row taken out keeps its place for when it comes back.

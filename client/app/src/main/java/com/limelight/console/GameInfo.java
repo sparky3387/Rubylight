@@ -26,6 +26,8 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -149,7 +151,40 @@ public final class GameInfo {
     private final Object sessionLock = new Object();
     private JSONObject session;
     private String sessionKeys;
+    private final Object[] ioLocks = createLocks(64);
+    private final Object[] downloadLocks = createLocks(32);
+    private static final int MAX_PREFETCH_QUEUE = 2048;
+    private static final Object PREFETCH_MAIN_TOKEN = new Object();
+    private final Object prefetchLock = new Object();
+    private final LinkedHashMap<String, PrefetchRequest> pendingPrefetches = new LinkedHashMap<>();
+    private String activePrefetchId;
+    private boolean prefetchWorkerActive;
+    private int prefetchGeneration;
     private final AtomicInteger downloads = new AtomicInteger();
+
+    private static final class PrefetchRequest {
+        final Game game;
+        final Runnable changed;
+
+        PrefetchRequest(Game game, Runnable changed) {
+            this.game = game;
+            this.changed = changed;
+        }
+    }
+
+    private static Object[] createLocks(int count) {
+        Object[] locks = new Object[count];
+        for (int i = 0; i < count; i++) locks[i] = new Object();
+        return locks;
+    }
+
+    private Object ioLock(String key) {
+        return ioLocks[(key.hashCode() & 0x7fffffff) % ioLocks.length];
+    }
+
+    private Object downloadLock(File target) {
+        return downloadLocks[(target.getName().hashCode() & 0x7fffffff) % downloadLocks.length];
+    }
 
     @VisibleForTesting
     GameInfo(File dir, GameInfoModel.Transport transport, Supplier<GameInfoModel.Keys> keys, boolean background) {
@@ -187,15 +222,17 @@ public final class GameInfo {
      * Forgets what was memoised for the old keys (games asked, images that failed) when the keys changed: a failure
      * with other keys is stale, and the library asks again. Cheap; call on each public entry.
      */
-    private void noteKeys(GameInfoModel.Keys k) {
+    private boolean noteKeys(GameInfoModel.Keys k) {
         String signature = k.json(true, true).toString();
         synchronized (factsAsked) {
-            if (signature.equals(keysSeen)) return;
-            if (keysSeen != null) {
+            if (signature.equals(keysSeen)) return false;
+            boolean changed = keysSeen != null;
+            if (changed) {
                 factsAsked.clear();
                 imagesFailed.clear();
             }
             keysSeen = signature;
+            return changed;
         }
     }
 
@@ -281,28 +318,105 @@ public final class GameInfo {
     /**
      * Looks the facts of these games up in the background, asking {@code changed} on the main thread after each one
      * that found some. Failed lookups remain eligible on the next pass, and stale records refresh once expired.
+     * Deduplicates queued/in-flight games so repeated reloads do not flood the prefetch queue.
      */
     public void prefetchFacts(List<Game> games, Runnable changed) {
         GameInfoModel.Keys k = keys.get();
-        if (prefetchExecutor == null || !k.info()) return;
-        noteKeys(k);
-        for (Game game : games) {
-            prefetchExecutor.execute(() -> {
-                JSONObject cached = cachedRecord(game);
+        if (prefetchExecutor == null || !k.info() || games == null || games.isEmpty()) return;
+        boolean keysChanged = noteKeys(k);
+        int scheduledGen = -1;
+        synchronized (prefetchLock) {
+            if (keysChanged) {
+                prefetchGeneration++;
+                activePrefetchId = null;
+            }
+            for (Game game : games) {
+                if (game == null) continue;
+                String id = game.id();
+                if (id.equals(activePrefetchId)) continue;
+                if (pendingPrefetches.containsKey(id)) {
+                    pendingPrefetches.put(id, new PrefetchRequest(game, changed));
+                } else if (pendingPrefetches.size() < MAX_PREFETCH_QUEUE) {
+                    pendingPrefetches.put(id, new PrefetchRequest(game, changed));
+                }
+            }
+            if (!prefetchWorkerActive && !pendingPrefetches.isEmpty()) {
+                prefetchWorkerActive = true;
+                scheduledGen = prefetchGeneration;
+            }
+        }
+        if (scheduledGen >= 0) {
+            final int gen = scheduledGen;
+            try {
+                prefetchExecutor.execute(() -> drainPrefetch(gen));
+            } catch (RejectedExecutionException e) {
+                synchronized (prefetchLock) {
+                    prefetchWorkerActive = false;
+                }
+            }
+        }
+    }
+
+    /** Drops any queued background fact prefetches and pending UI change callbacks. */
+    public void cancelPrefetch() {
+        synchronized (prefetchLock) {
+            prefetchGeneration++;
+            pendingPrefetches.clear();
+            activePrefetchId = null;
+        }
+        main.removeCallbacksAndMessages(PREFETCH_MAIN_TOKEN);
+    }
+
+    private void drainPrefetch(int startedGen) {
+        while (true) {
+            String id;
+            PrefetchRequest req;
+            int activeGen;
+            synchronized (prefetchLock) {
+                if (pendingPrefetches.isEmpty()) {
+                    prefetchWorkerActive = false;
+                    activePrefetchId = null;
+                    return;
+                }
+                Iterator<Map.Entry<String, PrefetchRequest>> it = pendingPrefetches.entrySet().iterator();
+                Map.Entry<String, PrefetchRequest> next = it.next();
+                it.remove();
+                id = next.getKey();
+                req = next.getValue();
+                activePrefetchId = id;
+                activeGen = prefetchGeneration;
+            }
+            try {
+                GameInfoModel.Keys currentKeys = keys.get();
+                if (!currentKeys.info()) continue;
+                JSONObject cached = cachedRecord(req.game);
                 try {
-                    if (cached != null && GameInfoModel.fresh(cached, wallSecs(), k, false, true)
-                            && factsAsked.contains(game.id())) {
-                        return;
+                    if (cached != null && GameInfoModel.fresh(cached, wallSecs(), currentKeys, false, true)
+                            && factsAsked.contains(id)) {
+                        continue;
                     }
                 } catch (JSONException | RuntimeException e) {
                     // Corrupt record on disk: attempt a fresh lookup below.
                 }
-                Entry entry = resolve(game, false, true);
+                Entry entry = resolve(req.game, false, true);
                 if (entry != null) {
-                    factsAsked.add(game.id());
-                    if (entry.facts() != null) main.post(changed);
+                    factsAsked.add(id);
+                    if (entry.facts() != null && req.changed != null) {
+                        synchronized (prefetchLock) {
+                            if (activeGen != prefetchGeneration) continue;
+                        }
+                        main.postAtTime(req.changed, PREFETCH_MAIN_TOKEN, SystemClock.uptimeMillis());
+                    }
                 }
-            });
+            } catch (RuntimeException | LinkageError e) {
+                LimeLog.warning("Game info prefetch failed: " + e.getClass().getSimpleName());
+            } finally {
+                synchronized (prefetchLock) {
+                    if (id.equals(activePrefetchId)) {
+                        activePrefetchId = null;
+                    }
+                }
+            }
         }
     }
 
@@ -363,9 +477,13 @@ public final class GameInfo {
         File image = new File(new File(dir, "img"), GameInfoModel.files(key + "-hero", url)[1]);
         if (image.isFile() && image.length() > 0) return image;
         if (!fetch || imagesFailed.contains(url)) return null;
-        if (!download(url, image)) {
-            imagesFailed.add(url);
-            return null;
+        synchronized (downloadLock(image)) {
+            if (image.isFile() && image.length() > 0) return image;
+            if (imagesFailed.contains(url)) return null;
+            if (!download(url, image)) {
+                imagesFailed.add(url);
+                return null;
+            }
         }
         return image;
     }
@@ -392,35 +510,39 @@ public final class GameInfo {
         boolean info = wantFacts && k.info();
         if (!art && !info) return null;
         try {
-            // A token and a pace belong to one set of keys.
-            String signature = k.json(true, true).toString();
-            JSONObject currentSession;
-            synchronized (sessionLock) {
-                if (!signature.equals(sessionKeys)) {
-                    session = null;
-                    sessionKeys = signature;
-                }
-                currentSession = session;
-            }
             GameInfoModel.Cleaned c = GameInfoModel.clean(game.name, game.gameId, game.storeSource, game.storeId);
             File file = new File(dir, GameInfoModel.files(c.key, null)[0]);
             JSONObject record = read(c.key, file);
             if (record == null || !GameInfoModel.fresh(record, wallSecs(), k, art, info)) {
-                JSONObject lookedUp = new JSONObject().put("name", c.clean).put("steam", c.steam == null ? JSONObject.NULL : c.steam);
-                GameInfoModel.Finished finished = GameInfoModel.lookup(transport, sleeper, GameInfo::wallSecs,
-                        SystemClock::elapsedRealtime, lookedUp, k, art, info, currentSession);
-                if (finished == null) {
-                    return null;
-                }
+                // Serialize lookups so shared session state (IGDB token and pace) and per-game
+                // read-modify-write merges never race across worker threads.
+                String signature = k.json(true, true).toString();
                 synchronized (sessionLock) {
-                    if (signature.equals(sessionKeys)) {
-                        session = finished.session;
+                    if (!signature.equals(sessionKeys)) {
+                        session = null;
+                        sessionKeys = signature;
+                    }
+                    record = read(c.key, file);
+                    if (record == null || !GameInfoModel.fresh(record, wallSecs(), k, art, info)) {
+                        JSONObject lookedUp = new JSONObject().put("name", c.clean)
+                                .put("steam", c.steam == null ? JSONObject.NULL : c.steam);
+                        GameInfoModel.Finished finished = GameInfoModel.lookup(transport, sleeper, GameInfo::wallSecs,
+                                SystemClock::elapsedRealtime, lookedUp, k, art, info, session);
+                        if (finished == null) {
+                            return null;
+                        }
+                        if (signature.equals(sessionKeys)) {
+                            session = finished.session;
+                        }
+                        for (String line : finished.log) LimeLog.warning("Game info: " + line);
+                        synchronized (ioLock(c.key)) {
+                            JSONObject latest = readUnchecked(c.key, file);
+                            record = GameInfoModel.merge(finished.record, latest);
+                            write(file, record);
+                            records.put(c.key, record);
+                        }
                     }
                 }
-                for (String line : finished.log) LimeLog.warning("Game info: " + line);
-                record = GameInfoModel.merge(finished.record, record);
-                write(file, record);
-                records.put(c.key, record);
             }
             if (record == null) return null;
             return new Entry(record, art ? imageFile(c.key, record, true) : null);
@@ -432,7 +554,7 @@ public final class GameInfo {
 
     /**
      * The cover's image file; fetched first when it is not kept and {@code fetch} is set (lookups only; one fetch of a
-     * URL at a time, as the worker runs one lookup at a time). Null when the record has none or it cannot be had.
+     * URL at a time). Null when the record has none or it cannot be had.
      */
     private File imageFile(String key, JSONObject record, boolean fetch) throws JSONException {
         String url = record.isNull("cover") ? null : record.optString("cover", null);
@@ -440,9 +562,13 @@ public final class GameInfo {
         File image = new File(new File(dir, "img"), GameInfoModel.files(key, url)[1]);
         if (image.isFile() && image.length() > 0) return image;
         if (!fetch || imagesFailed.contains(url)) return null;
-        if (!download(url, image)) {
-            imagesFailed.add(url);
-            return null;
+        synchronized (downloadLock(image)) {
+            if (image.isFile() && image.length() > 0) return image;
+            if (imagesFailed.contains(url)) return null;
+            if (!download(url, image)) {
+                imagesFailed.add(url);
+                return null;
+            }
         }
         return image;
     }
@@ -467,6 +593,12 @@ public final class GameInfo {
     }
 
     private JSONObject read(String key, File file) {
+        synchronized (ioLock(key)) {
+            return readUnchecked(key, file);
+        }
+    }
+
+    private JSONObject readUnchecked(String key, File file) {
         JSONObject cached = records.get(key);
         if (cached != null) return cached;
         try {
@@ -531,6 +663,11 @@ public final class GameInfo {
      * 90 h"), each only when there is something to say. Empty when there is nothing.
      */
     public static List<String> describe(Context context, JSONObject facts) {
+        return describe(context, facts, null);
+    }
+
+    /** Same as {@link #describe(Context, JSONObject)}, reusing pre-parsed {@code precomputed} time-to-beat. */
+    public static List<String> describe(Context context, JSONObject facts, GameInfoModel.TimeToBeat precomputed) {
         List<String> lines = new ArrayList<>();
         if (facts == null) return lines;
         String genres = joined(facts, "genres");
@@ -538,7 +675,7 @@ public final class GameInfo {
         String themes = joined(facts, "themes");
         if (!themes.isEmpty()) lines.add(context.getString(com.limelight.R.string.game_info_themes) + ": " + themes);
         try {
-            GameInfoModel.TimeToBeat t = GameInfoModel.timeToBeat(facts);
+            GameInfoModel.TimeToBeat t = precomputed != null ? precomputed : GameInfoModel.timeToBeat(facts);
             StringBuilder time = new StringBuilder();
             String[] hours = {t.hastily, t.normally, t.completely};
             int[] labels = {com.limelight.R.string.game_info_story, com.limelight.R.string.game_info_extras,

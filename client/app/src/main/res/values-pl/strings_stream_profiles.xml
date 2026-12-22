@@ -31,7 +31,6 @@
     <string name="profiles_copy_name">%1$s – kopia</string>
     <string name="profiles_delete_title">Usunąć %1$s?</string>
     <string name="profiles_delete_message">Strumienie, które używały tego profilu, użyją zamiast niego głównych ustawień. Tej operacji nie można cofnąć.</string>
-    <string name="profiles_deleted">Profil usunięty</string>
     <string name="profiles_in_use">Profil w użyciu</string>
     <string name="profiles_none">Brak (główne ustawienia)</string>
     <string name="profiles_main_settings">główne ustawienia</string>
@@ -89,12 +88,10 @@
     <string name="layers_saved_context">Po zapisaniu zmiany obowiązują od następnego strumienia.</string>
     <string name="layers_unsaved_context">Niezapisane zmiany</string>
     <string name="layers_unsaved_message">Zmiany w tych ustawieniach strumienia nie zostały zapisane.</string>
-    <string name="layers_reset">Wyczyść wszystkie wartości</string>
     <string name="layers_reset_message">Każda wartość wraca do stanu „Nie ustawiono”. Zapisz, aby zastosować.</string>
     <string name="layers_status_empty">Nic tu nie ustawiono: każda wartość pochodzi z niższego poziomu.</string>
     <string name="layers_status_custom">Przywraca każdą wartość do stanu „Nie ustawiono”.</string>
     <string name="layers_footer">Zapisz przed wyjściem. Zmiany dotyczą następnego strumienia, nigdy już trwającego.</string>
-    <string name="layers_not_set_value">Nie ustawiono (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">z głównych ustawień</string>
     <string name="layers_from_profile">z profilu %1$s</string>

@@ -301,9 +301,33 @@ mod tests {
             assert_eq!(without_direction_controls(name), name);
         }
     }
+    fn test_host() -> crypto::Identity {
+        crypto::Identity::from_pem(
+            include_str!("../testdata/test-host.pem").into(),
+            include_str!("../testdata/test-host.key").into(),
+        )
+        .unwrap()
+    }
+
+    fn test_client() -> crypto::Identity {
+        crypto::Identity::from_pem(
+            include_str!("../testdata/test-client.pem").into(),
+            include_str!("../testdata/test-client.key").into(),
+        )
+        .unwrap()
+    }
+
+    fn test_other() -> crypto::Identity {
+        crypto::Identity::from_pem(
+            include_str!("../testdata/test-other.pem").into(),
+            include_str!("../testdata/test-other.key").into(),
+        )
+        .unwrap()
+    }
+
     #[test]
     fn an_invites_pin_is_long_and_never_a_typed_one() {
-        let client = crypto::Identity::generate().unwrap();
+        let client = test_client();
         let pin = "0123456789abcdef0123456789ABCDEF";
         let made = |pin: &str| {
             Pairing::for_invite(
@@ -344,8 +368,8 @@ mod tests {
     }
     #[test]
     fn pair_with_real_rsa_certificates_and_existing_wire_format() {
-        let server = crypto::Identity::generate().unwrap();
-        let client = crypto::Identity::generate().unwrap();
+        let server = test_host();
+        let client = test_client();
         let salt = [5; 16];
         let key = crypto::pin_key(&salt, "1234");
         let mut p = Pairing::new(
@@ -500,7 +524,13 @@ mod tests {
         pem::encode(&pem::Pem::new("CERTIFICATE", der.to_vec()))
     }
     fn run_full_handshake(client: &crypto::Identity) -> Result<()> {
-        let server = crypto::Identity::generate()?;
+        let host = test_host();
+        let server = if client.certificate == host.certificate {
+            test_other()
+        } else {
+            host
+        };
+        assert_ne!(server.certificate, client.certificate);
         let salt = [5; 16];
         let key = crypto::pin_key(&salt, "1234");
         let mut p = Pairing::new(
@@ -535,7 +565,6 @@ mod tests {
 
     #[test]
     fn real_rsa_client_and_host_certificates_verify_and_pair() {
-        use rsa::pkcs8::EncodePrivateKey;
         // webOS v2 (moonlight-tv X.509 v2 certificate).
         let webos = crypto::Identity::from_pem(
             include_str!("../testdata/moonlight-tv-client.pem").into(),
@@ -546,16 +575,14 @@ mod tests {
         run_full_handshake(&webos).unwrap();
 
         // Sunshine / Rubylight (X.509 v3, CN=Sunshine).
-        let sunshine = crypto::Identity::generate().unwrap();
+        let sunshine = test_host();
         crypto::verify_pairing_certificate(&sunshine.certificate).unwrap();
         run_full_handshake(&sunshine).unwrap();
 
         // Moonlight (X.509 v3, CN=NVIDIA GameStream Client) & GFE (X.509 v1, no version tag).
-        let rsa_key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
-        let priv_pem = rsa_key
-            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-            .unwrap()
-            .to_string();
+        use rsa::pkcs8::DecodePrivateKey;
+        let priv_pem = include_str!("../testdata/test-client.key").to_owned();
+        let rsa_key = rsa::RsaPrivateKey::from_pkcs8_pem(&priv_pem).unwrap();
         for (version, alg) in [
             (None, &OID_SHA256_WITH_RSA),
             (Some(2), &OID_SHA256_WITH_RSA),
@@ -571,13 +598,10 @@ mod tests {
 
     #[test]
     fn rejects_substituted_certificate_signature_and_tampered_fields() {
-        use rsa::pkcs8::EncodePrivateKey;
-        let victim = crypto::Identity::generate().unwrap();
-        let attacker_key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048).unwrap();
-        let attacker_priv = attacker_key
-            .to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
-            .unwrap()
-            .to_string();
+        use rsa::pkcs8::DecodePrivateKey;
+        let victim = test_client();
+        let attacker_priv = include_str!("../testdata/test-other.key").to_owned();
+        let attacker_key = rsa::RsaPrivateKey::from_pkcs8_pem(&attacker_priv).unwrap();
         let valid_der = build_self_signed_der(
             &attacker_key,
             "NVIDIA GameStream Client",
@@ -706,8 +730,11 @@ tlIPpiA6PX26O01CikeHOUL+G7n6+xKlk01mdzBj6ymrsoeOuaioOhlo
 
     #[test]
     fn pairing_accepts_rsa_3072_client_certificate_and_signature() {
-        let server = crypto::Identity::generate().unwrap();
-        let client_key = rsa::RsaPrivateKey::new(&mut rand::rngs::OsRng, 3072).unwrap();
+        use rsa::pkcs8::DecodePrivateKey;
+        let server = test_host();
+        let client_key =
+            rsa::RsaPrivateKey::from_pkcs8_pem(include_str!("../testdata/test-rsa3072.key"))
+                .unwrap();
         let client_der =
             build_self_signed_der(&client_key, "RSA3072Client", Some(2), &OID_SHA256_WITH_RSA);
         let client_pem = to_cert_pem(&client_der);

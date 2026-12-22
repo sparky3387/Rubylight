@@ -1,5 +1,9 @@
 package com.limelight.binding.video;
 
+/**
+ * Bounded FIFO correlating decoder-released frame timestamps, target presentation times, and PTS
+ * values across coalesced {@code SurfaceTexture} callbacks.
+ */
 final class UpscalingFrameQueue {
     private final long[] timestamps = new long[64];
     private final long[] targets = new long[64];

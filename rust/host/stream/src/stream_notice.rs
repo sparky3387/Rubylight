@@ -1,19 +1,13 @@
-//! A notice on the PC when a device starts a stream the person at the PC
+//! A log line on the PC when a device starts a stream the person at the PC
 //! can't see: a background stream or a seat in a Nucleus Co-op session. The
-//! main stream takes over the screen, so it needs none.
+//! main stream takes over the screen, so it needs none either. Stream starts
+//! are the user's own doing; they are logged, not ballooned.
 use butterpollo_session::session::Seat;
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::BTreeMap, sync::Mutex};
 
-/// The seat each device was last announced in, and whether a notice failed.
+/// The seat each device was last announced in.
 pub struct Notices {
     shown: Mutex<BTreeMap<String, Seat>>,
-    failed: AtomicBool,
 }
 static NOTICES: Notices = Notices::new();
 
@@ -21,7 +15,6 @@ impl Notices {
     const fn new() -> Self {
         Self {
             shown: Mutex::new(BTreeMap::new()),
-            failed: AtomicBool::new(false),
         }
     }
     /// Whether a launch of `device` in `seat` is announced: only a Nucleus
@@ -38,10 +31,6 @@ impl Notices {
         shown.insert(device.to_owned(), seat);
         true
     }
-    /// Whether this failure is the first, the one that is logged as a warning.
-    fn first_failure(&self) -> bool {
-        !self.failed.swap(true, Ordering::Relaxed)
-    }
 }
 
 /// The notice's title and text.
@@ -56,21 +45,14 @@ fn notice(background: bool, device: &str, app: &str) -> (&'static str, String) {
     )
 }
 
-/// Announce a launch that took a Nucleus Co-op seat (`seat`). A notice that
-/// can't be shown is logged, once as a warning, and never fails the launch.
+/// Log a launch that took a Nucleus Co-op seat (`seat`), once per seat. It
+/// never fails the launch.
 pub fn started(device_id: &str, device: &str, app: &str, background: bool, seat: Option<Seat>) {
     if !NOTICES.due(device_id, seat) {
         return;
     }
     let (title, text) = notice(background, device, app);
-    if let Err(error) = butterpollo_win_io::tray::try_notify(title, &text) {
-        let error = format!("{error:#}");
-        if NOTICES.first_failure() {
-            tracing::warn!(%error, client = %device, "the stream notice could not be shown on the PC");
-        } else {
-            tracing::debug!(%error, client = %device, "the stream notice could not be shown on the PC");
-        }
-    }
+    tracing::info!(title, %text, client = %device, app, "a device started a background or co-op stream");
 }
 
 #[cfg(test)]
@@ -96,13 +78,6 @@ mod tests {
         // A new session of the same device is a new start.
         assert!(notices.due("phone", seat(2, 0)));
         assert!(!notices.due("phone", seat(2, 0)));
-    }
-
-    #[test]
-    fn a_failed_notice_warns_once() {
-        let notices = Notices::new();
-        assert!(notices.first_failure());
-        assert!(!notices.first_failure());
     }
 
     #[test]

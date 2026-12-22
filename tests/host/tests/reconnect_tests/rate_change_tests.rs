@@ -64,6 +64,10 @@ async fn rate_changes_reach_only_a_client_that_launched_asking() -> Result<()> {
     let describe = h.rtsp(&launch, 10, "DESCRIBE", "").await?;
     assert!(!describe.contains("0x553c"), "{describe}");
     let (session, client) = h.play(&launch).await?;
+    // The fixture client's heartbeat IDR requests are loss evidence to the
+    // live link-rate controller; quiet them (plain pings, as a real client
+    // sends) so the bitrate read below is the launch's, undisturbed.
+    client.quiet_heartbeat().await;
     let before = session.bitrate.load(Ordering::Acquire);
     client.send_control(RATE_CHANGE_MESSAGE_TYPE, &ask(1, before + 1000, 0));
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -94,21 +98,21 @@ async fn rate_changes_reach_only_a_client_that_launched_asking() -> Result<()> {
 }
 
 /// A client that launched with the bitrate its user set (Nightjar: 20 Mbps, of which the
-/// encoder gets 15308 Kbps here) asks mid-stream in that unit. Its own number keeps the
+/// encoder gets 15404 Kbps here) asks mid-stream in that unit. Its own number keeps the
 /// encoder where the launch put it, which is what Nightjar's Keep my bitrate sends; a lower
 /// one lowers it; and every answer names the client's number. With a FEC share of the
-/// client's above the host's, the encoder's part is smaller (15308 × 100 / 80 × 100 / 150),
+/// client's above the host's, the encoder's part is smaller (15404 × 100 / 80 × 100 / 150),
 /// and stays as it was too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bitrate_is_in_the_unit_of_the_launch() -> Result<()> {
     let h = Harness::new(10_000, 1).await?;
     let sdp = "a=x-nv-vqos[0].bw.maximumBitrateKbps:16000\r\na=x-ml-video.configuredBitrateKbps:20000\r\n";
-    for (fec, started) in [(None, 15_308), (Some("50"), 12_756)] {
+    for (fec, started) in [(None, 15_404), (Some("50"), 12_836)] {
         let mut options = vec![("rlRateChange", "1")];
         options.extend(fec.map(|percent| ("rlFecPercentage", percent)));
         let launch = h.launch_with(0, false, None, &options).await?;
         let (session, client) = h.play_announcing(&launch, 0, sdp).await?;
-        assert_eq!(session.bitrate.load(Ordering::Acquire), 15_308, "{fec:?}");
+        assert_eq!(session.bitrate.load(Ordering::Acquire), 15_404, "{fec:?}");
         assert_eq!(session.encoder_bitrate(true), started, "{fec:?}");
 
         client.send_control(RATE_CHANGE_MESSAGE_TYPE, &ask(1, 20_000, 0));
@@ -127,7 +131,7 @@ async fn a_bitrate_is_in_the_unit_of_the_launch() -> Result<()> {
             (Outcome::APPLIED, 18_000),
             "{fec:?}"
         );
-        assert_eq!(session.bitrate.load(Ordering::Acquire), 13_708, "{fec:?}");
+        assert_eq!(session.bitrate.load(Ordering::Acquire), 13_804, "{fec:?}");
         assert!(session.encoder_bitrate(true) < started, "{fec:?}");
 
         // An answer that sets no bitrate names the stream's in the same unit.

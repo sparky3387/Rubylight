@@ -4,7 +4,7 @@
     "name": "VK_LAYER_BUTTERPOLLO_RUST_virtual_hdr",
     "type": "GLOBAL",
     "library_path": ".\\butterpollo_vulkan_layer.dll",
-    "api_version": "1.3.0",
+    "api_version": "1.4.0",
     "implementation_version": "1",
     "description": "Butterpollo Rust virtual display HDR surface formats",
     "disable_environment": { "DISABLE_SUNSHINE_VIRTUAL_HDR": "1" }

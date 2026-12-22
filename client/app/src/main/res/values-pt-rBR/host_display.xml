@@ -10,7 +10,6 @@
     <string name="host_display_extended_isolated">Estendido e separado — o PC continua principal</string>
     <string name="host_display_extended_primary_isolated">Estendido e separado — tela virtual principal</string>
     <string name="host_display_physical">Tela física (sem tela virtual)</string>
-    <string name="host_display_saved">Escolha de tela salva. Ela vale a partir da próxima transmissão.</string>
     <string name="host_display_save">Salvar modo de tela</string>
     <string name="host_display_explanation">Escolha um modo e toque em Salvar modo de tela; as alterações valem na próxima transmissão.\n\nUsar configuração do PC segue a configuração do host. Exclusivo desliga os monitores físicos durante a transmissão. Estender mantém os monitores físicos ligados; escolha se a tela virtual ou o monitor do PC é principal (onde os jogos abrem). Os modos separados colocam a tela virtual fora do alcance do cursor. Tela física transmite seu monitor diretamente.\n\nRequer suporte do host; em outros PCs, Tela virtual controla esse comportamento.</string>
     <string name="host_administration_menu">Abrir a interface web do PC</string>

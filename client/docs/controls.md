@@ -12,7 +12,9 @@ Hosts with per-device permissions must grant this device each input type it uses
 
 The Control Center opens over a running stream as a focused 4-tab drawer in Nightjar 7.0 (**Quick**, **Picture**, **Audio**, and **Controls & PC**). On Android, open it with **Back** (swipe back from the screen edge with gesture navigation), **Ctrl+Alt+Shift+Tab** on a keyboard, **Start+Back+LB+RB** on a controller, released together (USB-driver controllers too), or by holding the controller's **Guide** for a second (**Hold Guide to open the Control Center**; a short press still goes to the PC). The first stream shows a one-line hint naming the ways this device has; tap it to close it. On Windows and Linux, open it with **Ctrl+Alt+Shift+Tab**, **Start+Back** or a held **Guide**; on macOS the key is **Control+Option+Shift+Tab** (see [Nightjar for Windows and Linux](#nightjar-for-windows-and-linux)).
 
-It is the same across Android, Windows, Linux and macOS: a 4-pill tab bar (**Quick**, **Picture**, **Audio**, **Controls & PC**) under a live telemetry header showing the game title, stream mode (such as `1440p · 144 FPS · HEVC HDR`) and live bitrate controls. Each tab puts everyday actions in cards at the top and secondary rows underneath. Any tab or row that does not apply to this stream or PC is hidden; **Quick** is always shown. Under every tab stand **Return to stream** (B), **Disconnect** and **Quit game** so your way out is always in view.
+The menu has four tabs on Android, Windows, Linux and macOS. **Quick**, **Picture**, **Audio** and **Controls & PC** sit below the game title and stream details. Each tab puts common actions first and shows only the controls available for your stream. **Quick** is always available.
+
+**Return to stream**, **Disconnect** and **Quit game** stay at the bottom. On an Android phone held sideways, tap the round play button to return to the game. Switches show which features are on.
 
 On Windows, Linux and macOS it opens as a dock at the right edge of the window, or as a sheet from the bottom in a narrow window that is taller than wide. On Android it docks at the side of the screen, or rises as a sheet from the bottom on a phone held upright: drag the sheet down to close it, and swipe across a page for the next tab. A tap beside it closes it. Step between tabs by tapping, using D-pad left/right, pressing a controller's triggers (**LT**/**RT**), or on the desktop pressing **Ctrl+Tab** and **Ctrl+Shift+Tab**. It opens again on the tab and card where you left it.
 
@@ -38,13 +40,15 @@ On Android, **Diagnostics** opens **Overlay and diagnostics** in the same panel:
 
 ### The controller editor
 
-**Settings → Controller** (a top-level section beside **Touch & keyboard** on Android and **Mouse & keyboard** on desktop) holds every controller setting in one place: **Controllers**, **Controller buttons** and **Controller test**, **Stick dead zone**, **Trigger dead zone**, **Vibration** first, then **More settings** holding **Stick outer dead zone (0–50%)** (with a live saturation preview in Controller Studio), **Motion controls**, Nintendo button layout, controller mouse, gyroscope mapping, Control Center buttons, on-screen controls and USB controllers. A game's page and **Controller settings** on the Control Center's **Controls & PC** tab also open it; from a stream it asks first, since it leaves the stream while the game keeps running on the PC. Every setting kept its value when it moved there. Nightjar for Windows, Linux and macOS has the same section without the on-screen controls; a stream that closes Nightjar when it ends, such as one started from a Steam or Playnite shortcut, does not offer it in the Control Center.
+Open **Settings → Controller** to try a controller without starting a stream. Press buttons or move the sticks on a connected pad. You can also tap the diagram or drag a stick with a finger or mouse. Watch the response curve to see when the stick starts moving and when it reaches full travel.
+
+**More settings** includes **Stick outer dead zone**, motion controls and the Nintendo button layout. You can also reach this page from a game's details or **Controls & PC → Controller settings** during a stream. Nightjar asks before leaving the stream and keeps the game running on the PC. This shortcut is hidden if Nightjar closes at the end of the stream.
 
 ### Controllers and buttons
 
 Connect a Bluetooth controller in Android's Bluetooth settings or plug a USB controller into the device. **Settings → Controller → Controllers** is set to **A player each** by default, which gives each controller its own player (**One player** makes every controller player 1, **Off** sends none); the protocol provides up to 16 controller slots.
 
-Use **Controller buttons** to press a digital button and choose what it sends, including **Nothing**. Mappings are stored per controller model and apply on the next stream, including the USB drivers. **Reset this controller** restores its default mapping.
+Open **Button remapping** and select your controller. On Android, tap a button on the diagram or choose **Map a button** and press it on the controller. Tap a trigger to choose which physical trigger controls it. Choose what the button should send, including **Nothing** to disable it. Press it again and check which button lights up. For example, if you assign A to X, pressing A should light up X. Nightjar saves mappings by controller model and uses them on the next stream, including with USB drivers. **Reset this controller** restores the defaults for that model.
 
 **Connect as** on the same page sets the controller type the PC sees: **Automatic** (the default), **Xbox**, **PlayStation** or **Nintendo**. Automatic uses the type the controller reports, except that a non-PlayStation controller with motion, or with a button mapped to the touchpad click, connects as PlayStation so the PC gets a controller with those. Pick a type when a game shows the wrong buttons, for example a Razer Kishi that shows up as a PlayStation controller and whose Back button becomes Create. A chosen type always wins. **Xbox** leaves out motion and the touchpad, since an Xbox controller has neither and some hosts turn a controller that reports them into a DualSense. **PlayStation** and **Nintendo** keep motion. A controller set to PlayStation that has no touchpad click clicks it with Select+LB pressed together, also over the USB drivers; whichever of the two is pressed first reaches the game for a moment. Like mappings, the choice is stored per controller model, applies on the next stream and is cleared by **Reset this controller**.
 
@@ -52,7 +56,7 @@ Buttons can also send the **touchpad click**, **Share / Capture** and **paddles 
 
 Open **Sticks, triggers and D-pad** after selecting a controller. Each output stick axis can read either stick's horizontal or vertical axis, optionally inverted, or be disabled. Triggers can read either physical trigger or be disabled; their full analog range is preserved. Each D-pad direction can send another direction, a gamepad button, or nothing. These mappings apply to normalized Android and direct-USB reports, after deadzones, and also apply from the next stream. D-pad directions mapped to the same button stay held until every contributing source is released. Reset restores both digital and axis mappings. Axis mappings do not convert a stick into a trigger or emulate keyboard keys.
 
-**Nintendo button layout** swaps A/B and X/Y. Raise **Stick dead zone** if a stationary stick drifts, and raise **Stick outer dead zone** (0–50%, default 0%, with a live saturation preview in Controller Studio) if a stick falls short of full deflection at its physical rim. **Trigger dead zone** (2% by default, 0% sends every press) ignores light trigger presses; raise it if a resting trigger presses by itself. On desktop, **Stick dead zone**, **Stick outer dead zone** and **Trigger dead zone** (0% by default) apply to every controller, and each controller's **Controller buttons** page can set its own. **Vibrate device for rumble** gives you rumble on the phone or tablet when the controller has no motors. **Vibration** set to Off stops every vibration the host asks for: controller and trigger rumble (including the USB Switch Pro driver), USB DualSense waveform haptics and the device vibration above. It applies from the next stream.
+**Nintendo button layout** swaps A/B and X/Y. Raise **Stick dead zone** if a stationary stick drifts, and raise **Stick outer dead zone** (0–50%, default 0%, with a live saturation preview in Controller Studio) if a stick falls short of full deflection at its physical rim. **Trigger dead zone** (2% by default, 0% sends every press) ignores light trigger presses; raise it if a resting trigger presses by itself. On desktop, **Stick dead zone**, **Stick outer dead zone** and **Trigger dead zone** (0% by default) apply to every controller, and each controller's **Button remapping** page can set its own. **Vibrate device for rumble** gives you rumble on the phone or tablet when the controller has no motors. **Vibration** set to Off stops every vibration the host asks for: controller and trigger rumble (including the USB Switch Pro driver), USB DualSense waveform haptics and the device vibration above. It applies from the next stream.
 
 ### Gyroscope mapping
 
@@ -64,7 +68,14 @@ On desktop, each controller's **Controller buttons** page has the same axis choi
 
 ### Controller test
 
-Open **Settings → Controller → Controller test**, or **Test controller** on the Controller buttons page, to check a controller without a stream:
+Open **Settings → Controller → Controller test** to check inputs without navigating away.
+
+- **Android** — Choose **Test inputs** to pause menu navigation while you try the D-pad and face buttons. Select **End test**, press Back or hold B for one second to restore navigation.
+- **Desktop** — Choose **Test** to see how Nightjar maps your inputs. Select **Stop test** or hold the right face button for 1.2 seconds to restore navigation, even if you disabled that button in your map.
+
+On Android, choose **Tune dead zones** to preview stick and trigger changes. Move a stick and watch the curve while adjusting the sliders. **Cancel** restores your previous values. **Save** applies the new dead zones to all controllers.
+
+The Android test page also shows the following controls.
 
 - **Buttons** light up while held, and the line under them names them for screen readers. LT and RT count as pressed past half travel.
 - **Sticks and triggers** draw both sticks and both triggers and print their values, followed by every raw axis the controller reports.
@@ -100,6 +111,16 @@ For a GameSir G8+ MFi, green **Xbox mode** uses direct USB input and rumble (kee
 
 Nightjar 7.0 also includes direct HID support for the physical **Steam Controller (2026)** over USB (`28de:1302`) and its wireless puck (`28de:1304`) on both Android and desktop, forwarding dual capacitive trackpads, back grips, stick touch, gyro/accelerometer, firmware attributes, and host haptics and settings (`0x5504`, `0x5505`), while yielding cleanly when the controller or puck is forwarded over USB.
 
+On Linux, direct Steam Controller (2026) access needs read/write permission on the controller's `/dev/hidraw*` nodes (USB `28de:1302`, Bluetooth LE `28de:1303`, and wireless puck `28de:1304`). The `.deb` and `.rpm` packages install `/usr/lib/udev/rules.d/70-nightjar-steam-controller.rules` with `TAG+="uaccess"` for desktop sessions and `GROUP="input"`, `MODE="0660"` for headless `--kms` setups without a logind seat (add your user to the `input` group and log back in, then replug the controller). For the AppImage, tarball, or Flatpak (which cannot install host udev rules), save the rule to `/etc/udev/rules.d/70-nightjar-steam-controller.rules`:
+
+```udev
+KERNEL=="hidraw*", ATTRS{idVendor}=="28de", ATTRS{idProduct}=="1302", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*:28DE:1303.*", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="28de", ATTRS{idProduct}=="1304", MODE="0660", GROUP="input", TAG+="uaccess"
+```
+
+Then run `sudo udevadm control --reload-rules && sudo udevadm trigger --subsystem-match=hidraw --action=change` (or replug the controller or puck). Without access, Nightjar shows a notice naming the `/dev/hidraw*` device instead of silently leaving the controller in lizard mode.
+
 ### Switch Pro over USB
 
 Android reads a Switch Pro Controller through its own input path; what that path offers for motion, rumble and the Capture button depends on the device and Android version. Nightjar's USB driver provides all of them on every device:
@@ -112,9 +133,15 @@ The driver reads the factory or user stick calibration and motion calibration fr
 
 Unplugging the controller releases every button and stops motion on the host; ending the stream stops rumble, turns the motion sensors off and hands the controller back to Android. Joy-Con, the Joy-Con Charging Grip and third-party Switch controllers with other USB IDs stay on Android's input path. **Controller test** reads the controller through this driver when it is on, and turning the driver off returns the controller to Android.
 
+### Hold Start radial wheel
+
+Enable **Hold Start radial wheel** in Controller settings, then hold **Start** for about 0.4 seconds during a stream. Select an action and release **Start** to run it. A short press still goes to the game.
+
+The wheel has eight fixed actions. You can open Control Center, switch mouse mode, open the PC keyboard, change the performance overlay, take a screenshot, save a clip, mute or unmute the mic, or disconnect. To send a [saved keyboard shortcut](#custom-keyboard-shortcuts), choose **Control Center** on the wheel, then select the shortcut on **Quick** or open **Shortcuts** (LB by default).
+
 ### Controller mouse mode
 
-With **Controller mouse mode** enabled, hold **Start** to toggle it. By default the left stick moves the pointer, the right stick scrolls, **A** left-clicks and **B** right-clicks. **Stick for scrolling** can swap the sticks or make both move the pointer.
+With **Controller mouse mode** enabled, hold **Start** to toggle it or choose **Mouse** if the wheel is on. By default the left stick moves the pointer, the right stick scrolls, **A** left-clicks and **B** right-clicks. **Stick for scrolling** can swap the sticks or make both move the pointer.
 
 **Precise controller mouse** (off by default) helps with small targets: while you hold **X**, each stick push moves the pointer a fixed number of pixels in the stick's direction instead of speeding up with the push. Press **Y** to double the step, 1, 2, 4 and so on up to 128 pixels, then back to 1; a short message shows the new step.
 
@@ -281,6 +308,8 @@ Open your PC's menu → **PC settings… → Display on the PC → Display arran
 
 The host restores the display layout when the stream ends. These choices apply to normal streaming; Remote Monitor and Input-only retain their host-controlled behavior. Remote Monitor asks for a virtual display when the Virtual display value is on, which The PC's own setting turns off and Virtual display turns on. A saved choice is sent only to a host with display modes.
 
+On Android, long-press **Remote Monitor** in the PC’s app list and choose **Stream settings**. Turn on **Mute audio** to silence the tablet, and choose **Keep PC audio playing** if you want sound on the PC. Save your changes. The same settings apply when you resume Remote Monitor on this PC. Desktop and individual games keep their own settings.
+
 On every host except NVIDIA GameStream, **Open the PC's web UI** in an online PC's settings opens the host's web UI in your browser, at its default port six above the PC's HTTPS port. Manage applications, paired devices and host settings there. The web UI uses its own login; pairing does not sign you in. Remote access needs a reachable web UI port, which is separate from the streaming ports. The dialog's address can be selected and copied if no browser is available.
 
 ## On-screen controls
@@ -289,7 +318,13 @@ Turn on **Settings → Touch & keyboard → Show on-screen controls**, or use **
 
 The sculpted dark-metal on-screen controller features double-ring analog sockets, face buttons a thumb can press two at a time, sticks that follow your thumb (**Floating**, the default, centres a stick where your thumb lands; **Fixed** waits at the drawn stick) with their own deadzone (8 % by default), and a stick click by a tap, then touch. Its look stays readable over bright and dark scenes: a button lights ruby the moment you press it, and the sticks show their travel and deadzone.
 
+Select a control to see how far its **Touch area** extends beyond its visible edge. The toolbar moves out of the way if there is room. Drag the toolbar by its grip to keep it where you want it.
+
 During a stream, **Edit controller layout** on the Control Center's **Controls & PC** tab edits it in place: drag a control to move it, pinch it to resize it, or tap it to pick it and drag its round corner handle to set its width and height on their own. A control you move or resize snaps to a fine grid and lines up with the middle of the screen, with other controls and with its twin on the other side; a guide line shows what it lined up with. A small toolbar, which you drag anywhere by its grip, holds **Add** (the controls the layout leaves out, grouped as Gamepad, Keyboard & mouse and Extras, including mobile FPS touch zones for floating WASD with push-to-sprint, floating analog sticks, stealth camera look with tap clicks, and custom keyboard/mouse/scroll buttons with Hold, Toggle and Aim-while-holding modes), **Preset** (including Default, Minimal, Full, FPS Keyboard & mouse, FPS Gamepad and quick split-screen presets), the mirror lock (**Mirror left and right**: a control's left or right twin moves and sizes with it), **Undo**, **More** (every control's size and opacity, the button glyphs, and where **Done** keeps the layout), **Reset**, **Cancel** and **Done**. A picked control shows its own choices in the toolbar's tray: fade or hide it, its **Touch area**, and for the face buttons and the D-pad **Split**, which makes each button or direction a control of its own, and each of those offers **Join**. An earlier Nightjar version shows neither the face buttons nor the D-pad of a split layout; join them before going back to one. A hidden control returns to **Add**. The layout is kept for all games, for one game or for one controller.
+
+**Gyro aiming on Android.** In **Edit controller layout**, select a **Look (Mouse)** or **Look (Stick)** touch zone and choose **Gyro aiming**. It starts off. Choose **Always while playing** to aim without touching the screen, or **While holding any selected button** to aim only while touching a custom button you pick. Add a custom button first if the list is empty. Adjust **Gyro sensitivity** and turn on **Gyro acceleration** for faster turns. The zone’s Y inversion also applies to gyro aim.
+
+One Look zone at a time can use gyro aiming in each orientation. Aiming pauses if controller motion is already sending this device’s gyro to the PC. You can [move saved layouts to another Android device](sharing.md#move-saved-touch-presets-between-android-devices). Older versions can drop the gyro settings when you save a layout again.
 
 **Touch area** (100 % to 300 %, 100 % by default) lets a finger that lands around a stick, button or trackpad still work it, for controls you hit by feel. Where touch areas overlap, the finger works the control nearest to it. At 100 % a control takes only the touches on itself.
 
@@ -442,7 +477,7 @@ On Android, the earlier Ctrl+Alt+Shift+C (cursor) still works while that hotkey 
 | Shortcut | Action |
 | --- | --- |
 | Android Back | Open the Control Center. Back in a page one level down returns to its tab; Back again closes it. A keyboard's Back key sends Esc (**Send system keys**) or Win (**Keyboard Back sends Windows key**) instead. |
-| Hold Start on a controller | Toggle controller mouse mode when enabled. |
+| Hold Start on a controller | Open the [radial wheel](#hold-start-radial-wheel) if enabled. Otherwise toggle controller mouse mode if enabled. |
 | Hold X / press Y in controller mouse mode | Move in fixed steps / double the step, with **Precise controller mouse** on. |
 | Start+Back+LB+RB on a controller, USB-driver pads included | Open the Control Center once all four are released. The stream keeps running. |
 | Start+LB when the controller has no Select/Back button | Send Select/Back. |
@@ -466,11 +501,11 @@ The desktop client takes a keyboard, a mouse, a touchpad and controllers. It has
 | The controller menu combo | Open or close the Control Center, Start+Back by default (Start+Select+LB+RB on Android). **Buttons to show/hide the Control Center**, the first row of **Control Center** in Controller settings, chooses another in its place: Select+LB+RB+Y, Start+LB+RB+A, Start+LB+RB+B, LB+RB+X+Y, LB+RB+A+B, or the other platform's default (Start+Select+LB+RB on desktop, Start+Select on Android); on Android, Start+Select chosen there is no longer also Guide for a controller without a Guide button; **Unset** turns it off, and **Reset** sets the default back. Hold Guide and the Back button setting work either way. One combination can't do both: the one chosen to leave the stream isn't offered here, and the one chosen here isn't offered to leave. While another combination is chosen, a button of it pressed alone in the Control Center acts when let go rather than when pressed, and pressed together with another of its buttons does nothing there. |
 | The controller quit combo | Leave the stream. The combo is Start+Select+LB+RB by default, and **Buttons to leave the stream** offers five others. With **Back button** on **Control Center**, a combo with Select works as long as Select isn't the first of its buttons pressed. |
 | F12 | Save a screenshot of the window to the `screenshots` folder in the configuration folder. |
-| Hold Start for 750 ms on a controller | Toggle controller mouse mode: the stick moves the pointer, A and B click and the D-pad scrolls. |
+| Hold Start on a controller | Open the [radial wheel](#hold-start-radial-wheel) if enabled. Otherwise hold for 750 ms to toggle controller mouse mode. The stick moves the pointer, A and B click and the D-pad scrolls. |
 
 Outside a stream, **F1** opens **Help** from any page, and so does **?** when no text field has focus; Help is also in the top bar next to Settings. It lists every shortcut above and those of the launcher (arrow keys or Tab to move, Enter to select, Esc to go back, F2 or Shift+F10 for a PC's or game's options, Ctrl+N on the PCs page to add a PC, Ctrl+Plus and Ctrl+Minus to change the UI size and Ctrl+0 to put it back on Auto, F11 for full screen), the controller's buttons in the layout of the controller you use, how to share the clipboard, files, folders and USB devices, and fixes for the most common problems. The Control Center shows each action's shortcut at its right edge.
 
-- **Keyboard:** with **Send system keys** on, Alt+Tab, Alt+Esc, the Windows key and similar go to the PC while input is captured, and Alt+F4 goes to the game (the quit hotkey still ends the stream). **System keys only in full screen** keeps them on this computer while the stream is in a window. **Right Alt as Windows key** helps on keyboards without one. Saved key chords are sent from the Control Center, and import and export in the Android app's shortcut format.
+- **Keyboard:** with **Send system keys** on, Alt+Tab, Alt+Esc, the Windows key and similar go to the PC while input is captured, and Alt+F4 goes to the game (the quit hotkey still ends the stream). On a Mac, Command+Tab, Command+Space, Command+Q, Command+W, Mission Control, Spaces and the screenshot keys go to the PC too, Command as the Windows key a Mac PC reads as Command; they are this Mac's again once input is released, the Control Center opens or another window comes to the front, and a stream that stops responding for a second gives them back. Where a macOS version or environment does not permit overriding these global shortcuts, they stay with the Mac. **System keys only in full screen** keeps them on this computer while the stream is in a window. **Right Alt as Windows key** helps on keyboards without one. Saved key chords are sent from the Control Center, and import and export in the Android app's shortcut format.
 - **Mouse:** **Automatic** (the default) switches between the two modes below on its own ([mouse modes](#mouse-modes)). **Captured** sends relative motion for games and, on hosts advertising live cursor position sync (`0x5542`, Rubylight 7.0.1+), draws a zero-latency synced host cursor sprite overlay at your display's refresh rate whenever the host shows a pointer; **Desktop pointer** sends absolute positions for desktop work and, with **Local cursor** on, draws the PC's cursor shape locally on this computer from hosts that send it. High-resolution scrolling and the mouse's Back and Forward buttons are sent.
 - **Touchpad and pen:** **Touchpad gestures on the PC** sends the touchpad's fingers to a PC that takes touchpad fingers, so the PC's own gestures work: a precision touchpad on Windows, the touchpad's evdev device on Linux (your user needs the `input` group) and the trackpad on macOS. Your own computer may still act on gestures it handles itself, such as a desktop's three-finger swipe, so turn those off there while streaming. Native pen input is sent where the host supports it.
 - **Controllers:** every connected controller becomes a controller on the PC, with motion, rumble and trigger rumble. DualSense over USB adds waveform haptics and its speaker, headset and microphone with **USB DualSense audio and haptics**. **Controller touchpad as mouse** turns a DualSense or similar touchpad into a mouse. **Settings → Controller → Controller buttons** maps buttons and axes per controller model, with each controller's stick and trigger dead zones, and **Connect as** sets the type the PC sees (Automatic, Xbox, PlayStation or Nintendo) when a game shows the wrong buttons, as on Android: Xbox leaves out motion and the touchpad, and Select+LB clicks the touchpad of a controller set to PlayStation that has no touchpad click (the first of the two reaches the game for a moment).

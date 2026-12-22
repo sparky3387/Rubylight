@@ -19,6 +19,9 @@ use windows::{
     core::{PCWSTR, PWSTR},
 };
 
+mod workstation;
+pub(crate) use workstation::ApplicationJob;
+
 struct Environment(*mut std::ffi::c_void);
 impl Drop for Environment {
     fn drop(&mut self) {
@@ -32,11 +35,23 @@ impl Drop for Environment {
     }
 }
 
-/// An attribute list that restricts which handles a new process inherits.
+/// A single process creation attribute. Only the stdio attribute grants
+/// inherited handles. A job list assigns membership without inheritance.
 struct AttributeList(Vec<usize>);
 impl AttributeList {
     /// Make the list name exactly `handles`. The slice must outlive the process creation call.
     fn handle_list(&mut self, handles: &[HANDLE; 3]) -> Result<LPPROC_THREAD_ATTRIBUTE_LIST> {
+        self.initialize(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, handles)
+    }
+
+    fn initialize(
+        &mut self,
+        attribute: u32,
+        handles: &[HANDLE],
+    ) -> Result<LPPROC_THREAD_ATTRIBUTE_LIST> {
+        if !self.0.is_empty() || handles.is_empty() {
+            bail!("invalid process attribute list");
+        }
         // SAFETY: the buffer is sized by the first call and aligned as usize, as the API needs;
         // `handles` is read during the process creation call that the caller makes while it is
         // alive, and the list is deleted once on drop.
@@ -54,9 +69,9 @@ impl AttributeList {
             if let Err(e) = UpdateProcThreadAttribute(
                 list,
                 0,
-                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                attribute as usize,
                 Some(handles.as_ptr().cast()),
-                size_of::<[HANDLE; 3]>(),
+                std::mem::size_of_val(handles),
                 None,
                 None,
             ) {
@@ -71,7 +86,7 @@ impl AttributeList {
 impl Drop for AttributeList {
     fn drop(&mut self) {
         if !self.0.is_empty() {
-            // SAFETY: the buffer holds a list initialized by `handle_list`, deleted here once.
+            // SAFETY: the buffer holds an initialized list, deleted here once.
             unsafe {
                 DeleteProcThreadAttributeList(LPPROC_THREAD_ATTRIBUTE_LIST(
                     self.0.as_mut_ptr().cast(),
@@ -221,7 +236,66 @@ impl WindowMode {
     }
 }
 
+/// `program` and `args` as one command line, each quoted.
+fn command_line(program: &Path, args: &[OsString]) -> Result<String> {
+    let mut command = quote(program.as_os_str())?;
+    for arg in args {
+        command.push(' ');
+        command.push_str(&quote(arg)?);
+    }
+    Ok(command)
+}
+
+/// Validate `extras` and build a NUL-terminated UTF-16 environment block.
+fn environment_block(
+    mut environment: BTreeMap<String, String>,
+    extras: &BTreeMap<String, String>,
+) -> Result<Vec<u16>> {
+    for (key, value) in extras {
+        if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
+            bail!("invalid process environment variable");
+        }
+        environment.insert(key.to_uppercase(), value.clone());
+    }
+    let mut block: Vec<u16> = environment
+        .iter()
+        .flat_map(|(k, v)| format!("{k}={v}\0").encode_utf16().collect::<Vec<_>>())
+        .collect();
+    block.extend([0, 0]);
+    Ok(block)
+}
+
+/// A new job object with `limit_flags`.
+fn job_object(limit_flags: JOB_OBJECT_LIMIT) -> Result<OwnedHandle> {
+    // SAFETY: the limits are a live local of the size passed, and the new handle is owned once.
+    unsafe {
+        let job = owned(CreateJobObjectW(None, PCWSTR::null())?);
+        let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+            BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                LimitFlags: limit_flags,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        SetInformationJobObject(
+            raw(&job),
+            JobObjectExtendedLimitInformation,
+            (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )?;
+        Ok(job)
+    }
+}
+
 impl Process {
+    /// Launch this executable's fixed workstation helper in `target`'s verified
+    /// signed-in user session from the active SYSTEM console host.
+    pub(crate) fn spawn_workstation_helper(
+        target: &crate::workstation::supervisor::LaunchTarget,
+        pipe_id: &str,
+    ) -> Result<Self> {
+        workstation::spawn_helper(target, pipe_id)
+    }
     /// Keep the supervisor's unnamed stop event alive for the entire child.
     /// The child duplicates a wait-only handle; handle inheritance cannot cross
     /// Windows sessions, and session-local object names cannot reach the service.
@@ -246,19 +320,11 @@ impl Process {
         extras: &BTreeMap<String, String>,
         hidden: bool,
     ) -> Result<Self> {
-        let mut command = quote(program.as_os_str())?;
-        for arg in args {
-            command.push(' ');
-            command.push_str(&quote(arg)?);
-        }
+        let command = command_line(program, args)?;
         Self::spawn_command(program, &command, directory, target, extras, hidden, false)
     }
     pub fn spawn_detached(program: &Path, args: &[OsString], target: Target) -> Result<()> {
-        let mut command = quote(program.as_os_str())?;
-        for arg in args {
-            command.push(' ');
-            command.push_str(&quote(arg)?);
-        }
+        let command = command_line(program, args)?;
         Self::spawn_command_with(
             program,
             &command,
@@ -337,11 +403,7 @@ impl Process {
     /// It cannot start a program through the desktop shell's token (an elevated administrator host
     /// that is not SYSTEM), because that path cannot hand over pipes.
     pub fn spawn_piped(program: &Path, args: &[OsString], target: Target) -> Result<PipedChild> {
-        let mut command = quote(program.as_os_str())?;
-        for arg in args {
-            command.push(' ');
-            command.push_str(&quote(arg)?);
-        }
+        let command = command_line(program, args)?;
         let (stdin_read, stdin_write) = pipe_pair(PipeEnd::Read)?;
         let (stdout_write, stdout_read) = pipe_pair(PipeEnd::Write)?;
         let (stderr_write, stderr_read) = pipe_pair(PipeEnd::Write)?;
@@ -420,40 +482,18 @@ impl Process {
         let program = wide(program.as_os_str())?;
         let directory = directory.map(|p| wide(p.as_os_str())).transpose()?;
         let mut line = wide(std::ffi::OsStr::new(line))?;
-        let mut environment = environment(token.as_ref())?;
+        let env = environment_block(environment(token.as_ref())?, extras)?;
+        let job = job_object(
+            JOB_OBJECT_LIMIT_BREAKAWAY_OK
+                | if detached {
+                    JOB_OBJECT_LIMIT(0)
+                } else {
+                    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                },
+        )?;
         // SAFETY: the strings given to CreateProcess are NUL-terminated locals, and each new
         // handle is owned once.
         unsafe {
-            for (key, value) in extras {
-                if key.is_empty() || key.contains(['=', '\0']) || value.contains('\0') {
-                    bail!("invalid process environment variable");
-                }
-                environment.insert(key.to_uppercase(), value.clone());
-            }
-            let mut env: Vec<u16> = environment
-                .iter()
-                .flat_map(|(k, v)| format!("{k}={v}\0").encode_utf16().collect::<Vec<_>>())
-                .collect();
-            env.extend([0, 0]);
-            let job = owned(CreateJobObjectW(None, PCWSTR::null())?);
-            let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
-                BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
-                    LimitFlags: JOB_OBJECT_LIMIT_BREAKAWAY_OK
-                        | if detached {
-                            JOB_OBJECT_LIMIT(0)
-                        } else {
-                            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-                        },
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            SetInformationJobObject(
-                raw(&job),
-                JobObjectExtendedLimitInformation,
-                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-            )?;
             let mut desktop: Vec<u16> = "winsta0\\default\0".encode_utf16().collect();
             let mut startup = STARTUPINFOEXW {
                 StartupInfo: STARTUPINFOW {
@@ -514,6 +554,7 @@ impl Process {
                 Win32(windows::core::Error),
                 Impersonate(std::io::Error),
             }
+            let startup_ptr = (&raw const startup).cast::<STARTUPINFOW>();
             let mut create =
                 |flags: PROCESS_CREATION_FLAGS| -> std::result::Result<(), CreateError> {
                     if let Some(token) = &token
@@ -530,7 +571,7 @@ impl Process {
                             PROCESS_CREATION_FLAGS(flags.0 & !CREATE_BREAKAWAY_FROM_JOB.0),
                             Some(env.as_ptr().cast()),
                             current,
-                            &startup.StartupInfo,
+                            startup_ptr,
                             &mut info,
                         )
                         .map_err(CreateError::Win32)?;
@@ -551,7 +592,7 @@ impl Process {
                             flags,
                             Some(env.as_ptr().cast()),
                             current,
-                            &startup.StartupInfo,
+                            startup_ptr,
                             &mut info,
                         )
                         .map_err(CreateError::Win32)?;
@@ -565,7 +606,7 @@ impl Process {
                             flags,
                             Some(env.as_ptr().cast()),
                             current,
-                            &startup.StartupInfo,
+                            startup_ptr,
                             &mut info,
                         )
                         .map_err(CreateError::Win32)?;

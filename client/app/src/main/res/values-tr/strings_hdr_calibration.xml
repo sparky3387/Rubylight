@@ -21,8 +21,6 @@
     <string name="hdr_calibration_reset_step">Adımı sıfırla</string>
     <string name="hdr_calibration_clear_saved">Kaydedileni temizle</string>
     <string name="hdr_calibration_controls_hint">Sol/Sağ: ince · Basılı tut, L1/R1 veya −−/++: kaba · OK/A: ileri · Geri/B: önceki</string>
-    <string name="hdr_calibration_saved_toast">HDR kalibrasyonu kaydedildi: %1$s</string>
-    <string name="hdr_calibration_cleared_toast">Kaydedilen HDR kalibrasyonu temizlendi</string>
     <string name="hdr_calibration_coarse_down_cd">Büyük adım azalt</string>
     <string name="hdr_calibration_fine_down_cd">Azalt</string>
     <string name="hdr_calibration_fine_up_cd">Artır</string>

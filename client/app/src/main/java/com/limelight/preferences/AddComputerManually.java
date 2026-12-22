@@ -54,6 +54,10 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.core.content.ContextCompat;
 
+/**
+ * Activity for manually adding a host by IP/hostname or pairing via a scanned QR code or deep
+ * link.
+ */
 public class AddComputerManually extends NightjarActivity {
     private TextView hostText;
     private com.google.android.material.textfield.TextInputLayout hostInput;
@@ -62,6 +66,10 @@ public class AddComputerManually extends NightjarActivity {
     private final LinkedBlockingQueue<String> computersToAdd = new LinkedBlockingQueue<>();
     // Written on the UI thread; the add thread reads it to learn that Back replaced it.
     private volatile Thread addThread;
+    // The spinner an add thread shows, so coming back to the front can show it again (onStop
+    // dismisses it without cancelling; the attempt itself keeps running and is still cancellable).
+    private volatile String spinnerTitle;
+    private volatile String spinnerMessage;
     private boolean managerServiceBound;
     private boolean foreground;
     // Opened to pair a link the user confirmed in PairLinkActivity: the link stays in memory, and this mark in the
@@ -70,14 +78,11 @@ public class AddComputerManually extends NightjarActivity {
     /** Opens the camera at once: the + on the PCs page offers it. */
     public static final String EXTRA_SCAN = "com.limelight.preferences.SCAN_PAIRING_CODE";
     private boolean openedFromLink;
-    // Pairs a PC added from a QR pairing link (Experimental); a typed address only adds it.
+    // Pairs a PC added from a QR pairing link. A typed address only adds it.
     private final HostActions hostActions = new HostActions(this, new HostActions.Callbacks() {
         @Override public ComputerManagerService.ComputerManagerBinder binder() { return managerBinder; }
         @Override public boolean isForeground() { return foreground; }
-        @Override public void onPaired(ComputerDetails computer) {
-            Toast.makeText(AddComputerManually.this, R.string.addpc_qr_paired, Toast.LENGTH_LONG).show();
-            finish();
-        }
+        @Override public void onPaired(ComputerDetails computer) { finish(); }
         @Override public void onRemoved(ComputerDetails computer) { }
         @Override public void onRenamed(ComputerDetails computer) { }
         @Override public void onWakeSent(ComputerDetails computer) { }
@@ -205,6 +210,11 @@ public class AddComputerManually extends NightjarActivity {
         if (rawUserInput == null || rawUserInput.isEmpty()) {
             return null;
         }
+        // URI treats an empty port as if no port were supplied. Keep a
+        // trailing colon on a raw IPv6 address, where it belongs to the host.
+        if (rawUserInput.endsWith(":") && portSeparator(rawUserInput) >= 0) {
+            return null;
+        }
         URI uri = parseRawUserInputToUri(rawUserInput);
         if (uri != null) {
             return new HostPort(uri.getHost(), uri.getPort());
@@ -247,6 +257,23 @@ public class AddComputerManually extends NightjarActivity {
         }
     }
 
+    private static int portSeparator(String address) {
+        int colon = address.lastIndexOf(':');
+        if (colon <= 0) return -1;
+        if (address.startsWith("[")) return address.indexOf(']') == colon - 1 ? colon : -1;
+        return address.indexOf(':') == colon ? colon : -1;
+    }
+
+    /** Give a targeted correction only when removing the port leaves a usable address. */
+    static int addressError(String address) {
+        int colon = portSeparator(address);
+        if (colon > 0 && parseHostInput(address.substring(0, colon)) != null
+                && parsePortSuffix("", address.substring(colon + 1)) == null) {
+            return R.string.add_pc_port_error;
+        }
+        return R.string.add_pc_address_error;
+    }
+
     /**
      * Opens an invite to play over the internet: the PC is looked for through the link's rendezvous (up to about a
      * minute), this device pairs as a guest with the link's secret, and the PC is kept with its internet details.
@@ -255,8 +282,10 @@ public class AddComputerManually extends NightjarActivity {
         InviteLink invite = InviteLink.parse(text);
         String name = Invites.shownName(this, invite);
         final Thread attempt = Thread.currentThread();
-        SpinnerDialog dialog = SpinnerDialog.displayDialog(this, getString(R.string.invite_connecting, name),
-                getString(R.string.invite_connecting_hint), () -> cancelAdd(attempt));
+        spinnerTitle = getString(R.string.invite_connecting, name);
+        spinnerMessage = getString(R.string.invite_connecting_hint);
+        SpinnerDialog dialog = SpinnerDialog.displayDialog(this, spinnerTitle,
+                spinnerMessage, () -> cancelAdd(attempt));
         ComputerDetails added = null;
         String failure = null;
         try {
@@ -300,8 +329,10 @@ public class AddComputerManually extends NightjarActivity {
 
         // Back on the spinner stops this attempt and keeps the screen with the address, to be corrected.
         final Thread attempt = Thread.currentThread();
-        SpinnerDialog dialog = SpinnerDialog.displayDialog(this, getResources().getString(R.string.title_add_pc),
-            getResources().getString(R.string.msg_add_pc), () -> cancelAdd(attempt));
+        spinnerTitle = getResources().getString(R.string.title_add_pc);
+        spinnerMessage = getResources().getString(R.string.msg_add_pc);
+        SpinnerDialog dialog = SpinnerDialog.displayDialog(this, spinnerTitle,
+            spinnerMessage, () -> cancelAdd(attempt));
 
         try {
             // Check if we parsed a host address successfully
@@ -351,7 +382,8 @@ public class AddComputerManually extends NightjarActivity {
         }
 
         // Keep the SpinnerDialog open while testing connectivity
-        if (!success && !wrongSiteLocal && !invalidInput && !pinnedElsewhere) {
+        if (!success && !wrongSiteLocal && !invalidInput && !pinnedElsewhere
+                && PreferenceReader.conntestAuto(this)) {
             // Run the test before dismissing the spinner because it can take a few seconds.
             portTestResult = MoonBridge.testClientConnectivity(ServerHelper.CONNECTION_TEST_SERVER, 443,
                     MoonBridge.ML_PORT_FLAG_TCP_47984 | MoonBridge.ML_PORT_FLAG_TCP_47989);
@@ -473,6 +505,12 @@ public class AddComputerManually extends NightjarActivity {
     protected void onResume() {
         super.onResume();
         foreground = true;
+        // onStop dismissed the spinner without cancelling the attempt (the thread keeps running
+        // with the form disabled): show it again, still wired to the same cancel callback.
+        Thread attempt = addThread;
+        if (submitting && spinnerTitle != null && attempt != null && attempt.isAlive()) {
+            SpinnerDialog.displayDialog(this, spinnerTitle, spinnerMessage, () -> cancelAdd(attempt));
+        }
         hostActions.deliverPendingResult();
         // A screen an earlier link left open comes back rather than being created again, so this is not in onCreate.
         String confirmed = openedFromLink ? LinkGate.takeConfirmed() : null;
@@ -502,6 +540,7 @@ public class AddComputerManually extends NightjarActivity {
         LinkGate.release(this, this);
         hostActions.destroy();
         joinAddThread();
+        SpinnerDialog.closeDialogs(this);
         if (managerServiceBound) {
             unbindService(serviceConnection);
             managerServiceBound = false;
@@ -530,6 +569,8 @@ public class AddComputerManually extends NightjarActivity {
 
         this.hostText = content.findViewById(R.id.hostTextView);
         this.hostInput = content.findViewById(R.id.host_input);
+        // This field also accepts pairing and invite links. Only restore the address saved below.
+        hostText.setSaveEnabled(false);
         hostText.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
@@ -597,7 +638,8 @@ public class AddComputerManually extends NightjarActivity {
     @Override
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
-        state.putString("address", hostText.getText().toString());
+        String entered = hostText.getText().toString();
+        if (parseHostInput(entered.trim()) != null) state.putString("address", entered);
     }
 
     // Returns true if the event should be eaten
@@ -633,8 +675,8 @@ public class AddComputerManually extends NightjarActivity {
             hostInput.setError(getString(R.string.addpc_qr_invalid));
             return true;
         }
-        if (!isLink && parseRawUserInputToUri(hostAddress) == null) {
-            hostInput.setError(getString(R.string.add_pc_address_error));
+        if (!isLink && parseHostInput(hostAddress) == null) {
+            hostInput.setError(getString(addressError(hostAddress)));
             hostText.requestFocus();
             return true;
         }
@@ -653,6 +695,10 @@ public class AddComputerManually extends NightjarActivity {
 
     private void setSubmitting(boolean submitting) {
         this.submitting = submitting;
+        if (!submitting) {
+            spinnerTitle = null;
+            spinnerMessage = null;
+        }
         hostText.setEnabled(!submitting);
         TextView button = findViewById(R.id.addPcButton);
         button.setEnabled(!submitting);

@@ -4,12 +4,12 @@ import android.annotation.SuppressLint;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.RectF;
-import android.os.SystemClock;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.animation.AnimationUtils;
 
 import com.limelight.binding.input.LayoutGamepad;
+import com.limelight.binding.input.TouchGyroSensor;
 import com.limelight.ui.Haptics;
 
 /**
@@ -21,7 +21,6 @@ import com.limelight.ui.Haptics;
  */
 @SuppressLint("ViewConstructor")
 final class PadCustomButtonView extends View {
-    private static final int DECAY_TICK_MS = 16;
     /** Minimum press hold duration before a deferred {@code SWITCH_LAYOUT} fires so paired keystrokes never drop. */
     static final long MIN_SWITCH_PRESS_MS = 50L;
 
@@ -33,13 +32,13 @@ final class PadCustomButtonView extends View {
     final PadCustomButton button;
     private final PadSkin70 skin;
     private final PadHeldInputs heldInputs;
-    private final PadTouchZoneHandler.AimForwarder aimForwarder;
-    private final int aimToken;
+    private final PadDragAimHelper dragAim;
     private final float density;
     private final HaloLayer haloLayer;
     private final RectF shapeRect = new RectF();
 
     private ModernController.PointerSink pointerSink;
+    TouchGyroSensor gyro;
     private LayoutGamepad gamepad;
     private int gamepadSlot = -1;
     private int secondaryGamepadSlot = -1;
@@ -50,27 +49,13 @@ final class PadCustomButtonView extends View {
     private int activePointerId = MotionEvent.INVALID_POINTER_ID;
     private boolean pressed;
     private boolean latched;
-    private boolean aimingActive;
     private boolean pendingSwitch;
     private boolean pendingSwitchScheduled;
     private long downEventTimeMs;
     private float pressLevel;
     private long releasedAtMs;
-    private long decayTickNs;
 
     private final Runnable pendingSwitchCommit = this::commitPendingSwitch;
-
-    private final Runnable decayTick = new Runnable() {
-        @Override
-        public void run() {
-            long now = SystemClock.elapsedRealtimeNanos();
-            long elapsed = Math.max(1_000_000L, now - decayTickNs);
-            decayTickNs = now;
-            if (aimForwarder != null && aimForwarder.tickDecay(elapsed)) {
-                postDelayed(this, DECAY_TICK_MS);
-            }
-        }
-    };
 
     private final Runnable easeTick = new Runnable() {
         @Override
@@ -123,12 +108,15 @@ final class PadCustomButtonView extends View {
         this.button = button;
         this.skin = skin;
         this.heldInputs = heldInputs;
-        this.aimForwarder = aimForwarder;
-        this.aimToken = aimToken;
         this.density = context.getResources().getDisplayMetrics().density;
+        this.dragAim = new PadDragAimHelper(this, this.density, aimForwarder, aimToken);
         this.haloLayer = new HaloLayer(context, this);
         setFocusable(false);
         setHapticFeedbackEnabled(true);
+    }
+
+    void setPrepareAim(Runnable prepareAim) {
+        dragAim.setPrepareAim(prepareAim);
     }
 
     View haloLayer() {
@@ -173,14 +161,6 @@ final class PadCustomButtonView extends View {
         }
     }
 
-    boolean isLatched() {
-        return latched;
-    }
-
-    boolean isPressedState() {
-        return pressed;
-    }
-
     @Override
     public boolean hasOverlappingRendering() {
         return false;
@@ -207,17 +187,18 @@ final class PadCustomButtonView extends View {
             case MotionEvent.ACTION_MOVE: {
                 if (activePointerId == MotionEvent.INVALID_POINTER_ID) return false;
                 int index = event.findPointerIndex(activePointerId);
-                if (index < 0) return true;
-                if (button.dragAim && aimingActive && aimForwarder != null) {
+                if (index < 0) {
+                    if (gyro != null) gyro.contact(this, false);
+                    return true;
+                }
+                if (button.dragAim && dragAim.isAiming()) {
                     int history = event.getHistorySize();
                     for (int h = 0; h < history; h++) {
-                        float hx = getLeft() + event.getHistoricalX(index, h);
-                        float hy = getTop() + event.getHistoricalY(index, h);
-                        aimForwarder.move(aimToken, hx, hy, PadControlView.eventTimeNs(event, h), density);
+                        dragAim.move(event.getHistoricalX(index, h), event.getHistoricalY(index, h),
+                                PadControlView.eventTimeNs(event, h), true);
                     }
-                    float fx = getLeft() + event.getX(index);
-                    float fy = getTop() + event.getY(index);
-                    aimForwarder.move(aimToken, fx, fy, PadControlView.eventTimeNs(event, -1), density);
+                    dragAim.move(event.getX(index), event.getY(index),
+                            PadControlView.eventTimeNs(event, -1), false);
                 }
                 return true;
             }
@@ -256,9 +237,9 @@ final class PadCustomButtonView extends View {
             }
         }
         activePointerId = event.getPointerId(index);
+        if (gyro != null) gyro.contact(this, true);
         downEventTimeMs = event.getEventTime();
         removeCallbacks(easeTick);
-        removeCallbacks(decayTick);
         if (button.hasSwitchLayout()) {
             // Defer layout switch until ACTION_UP while holding paired non-switch actions cleanly (#294).
             pendingSwitch = true;
@@ -278,9 +259,8 @@ final class PadCustomButtonView extends View {
             pressLevel = 1f;
             applyAllNonSwitch(true);
         }
-        if (button.dragAim && aimForwarder != null) {
-            aimingActive = aimForwarder.begin(aimToken, getLeft() + event.getX(index),
-                    getTop() + event.getY(index));
+        if (button.dragAim) {
+            dragAim.begin(event.getX(index), event.getY(index));
         }
         if (hapticsEnabled) {
             if (button.haptic == null || button.haptic.isDefault()) {
@@ -293,16 +273,9 @@ final class PadCustomButtonView extends View {
     }
 
     private void handleUp(long eventTimeMs) {
+        if (gyro != null) gyro.contact(this, false);
         activePointerId = MotionEvent.INVALID_POINTER_ID;
-        if (aimingActive && aimForwarder != null) {
-            boolean decaying = aimForwarder.end(aimToken);
-            aimingActive = false;
-            if (decaying) {
-                decayTickNs = SystemClock.elapsedRealtimeNanos();
-                removeCallbacks(decayTick);
-                postDelayed(decayTick, DECAY_TICK_MS);
-            }
-        }
+        dragAim.end();
         if (pendingSwitch) {
             long heldMs = Math.max(0L, eventTimeMs - downEventTimeMs);
             long delayMs = hasHoldableNonSwitchAction() ? Math.max(0L, MIN_SWITCH_PRESS_MS - heldMs) : 0L;
@@ -464,16 +437,13 @@ final class PadCustomButtonView extends View {
     }
 
     void releaseInput() {
+        if (gyro != null) gyro.contact(this, false);
         activePointerId = MotionEvent.INVALID_POINTER_ID;
         removeCallbacks(easeTick);
-        removeCallbacks(decayTick);
         removeCallbacks(pendingSwitchCommit);
         pendingSwitch = false;
         pendingSwitchScheduled = false;
-        if (aimForwarder != null && (aimingActive || aimForwarder.isDecaying())) {
-            aimForwarder.cancel(aimToken);
-            aimingActive = false;
-        }
+        dragAim.cancel();
         if (pressed || latched) {
             pressed = false;
             latched = false;

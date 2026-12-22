@@ -3,7 +3,7 @@
   import Field from '../Field.svelte';
   import Panel from '../Panel.svelte';
   import { api } from '../../lib/api';
-  import { failed, notify } from '../../lib/feedback.svelte';
+  import { failed } from '../../lib/feedback.svelte';
   import { signedOut } from '../../lib/session.svelte';
 
   /** The signed-in username, once known, fills in both username fields. */
@@ -61,10 +61,9 @@
         newPassword,
         confirmNewPassword: confirmation,
       });
-      notify('Sign-in details changed. Sign in again with the new ones.', 'ok');
       signedOut();
     } catch (error) {
-      failed('Changing the sign-in details failed', error);
+      failed('Changing the sign-in details failed', error, 'danger');
     } finally {
       busy = false;
     }

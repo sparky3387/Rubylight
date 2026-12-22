@@ -97,7 +97,10 @@ pub(super) struct Cache<K, D> {
 
 impl<K, D> Cache<K, D> {
     pub const fn new() -> Self {
-        Self { parked: Mutex::new(None), drops: Mutex::new(Vec::new()) }
+        Self {
+            parked: Mutex::new(None),
+            drops: Mutex::new(Vec::new()),
+        }
     }
 
     /// Keeps `decoder` for the next stream, replacing one parked before (the tests' shorthand).
@@ -114,22 +117,40 @@ impl<K, D> Cache<K, D> {
         self.park_at(key, decoder, name, made_under, std::time::Instant::now());
     }
 
-    fn park_at(&self, key: K, decoder: D, name: Option<String>, made_under: u64, at: std::time::Instant) {
-        let mut parked = self.parked.lock().unwrap_or_else(|poison| poison.into_inner());
+    fn park_at(
+        &self,
+        key: K,
+        decoder: D,
+        name: Option<String>,
+        made_under: u64,
+        at: std::time::Instant,
+    ) {
+        let mut parked = self
+            .parked
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         // Every drop below runs under the lock, so a `clear` waits for a drop in progress. A
         // decoder's `Drop` never calls into the cache.
         if made_under != generation() {
             drop(decoder);
             return;
         }
-        let replaced = parked.replace(Parked { key, decoder, name, generation: made_under, at });
+        let replaced = parked.replace(Parked {
+            key,
+            decoder,
+            name,
+            generation: made_under,
+            at,
+        });
         drop(replaced);
     }
 
     /// A decoder that waited longer than [`KEEP_FOR`] before its stream, for the tests of that.
     #[cfg(test)]
     pub fn park_aged(&self, key: K, decoder: D, age: std::time::Duration) {
-        let at = std::time::Instant::now().checked_sub(age).unwrap_or_else(std::time::Instant::now);
+        let at = std::time::Instant::now()
+            .checked_sub(age)
+            .unwrap_or_else(std::time::Instant::now);
         self.park_at(key, decoder, None, generation(), at);
     }
 
@@ -142,21 +163,29 @@ impl<K, D> Cache<K, D> {
         D: Send,
     {
         let at = {
-            let parked = self.parked.lock().unwrap_or_else(|poison| poison.into_inner());
+            let parked = self
+                .parked
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             match parked.as_ref() {
                 Some(entry) => entry.at,
                 None => return,
             }
         };
-        let spawned = std::thread::Builder::new().name("decoder cache expiry".into()).spawn(move || {
-            std::thread::sleep(KEEP_FOR.saturating_sub(at.elapsed()));
-            let mut parked = self.parked.lock().unwrap_or_else(|poison| poison.into_inner());
-            if parked.as_ref().is_some_and(|entry| entry.at == at) {
-                // Dropped under the lock: a `clear` (before the renderer's device goes) waits for it.
-                let old = parked.take();
-                drop(old);
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("decoder cache expiry".into())
+            .spawn(move || {
+                std::thread::sleep(KEEP_FOR.saturating_sub(at.elapsed()));
+                let mut parked = self
+                    .parked
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                if parked.as_ref().is_some_and(|entry| entry.at == at) {
+                    // Dropped under the lock: a `clear` (before the renderer's device goes) waits for it.
+                    let old = parked.take();
+                    drop(old);
+                }
+            });
         if let Err(error) = spawned {
             eprintln!("nightjar: the decoder cache timer cannot start: {error}");
         }
@@ -165,13 +194,19 @@ impl<K, D> Cache<K, D> {
     /// Whether a decoder is parked (the tests of what is kept).
     #[cfg(test)]
     pub fn is_parked(&self) -> bool {
-        self.parked.lock().unwrap_or_else(|poison| poison.into_inner()).is_some()
+        self.parked
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_some()
     }
 
     /// The parked decoder when `usable` accepts what it was opened for. One that is not is left
     /// for the stream it serves; one parked longer than [`KEEP_FOR`] is dropped, used by no stream.
     pub fn take(&self, usable: impl FnOnce(&K) -> bool) -> Option<(D, Option<String>)> {
-        let mut parked = self.parked.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut parked = self
+            .parked
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let entry = parked.as_ref()?;
         if entry.at.elapsed() >= KEEP_FOR || entry.generation != generation() {
             let stale = parked.take();
@@ -192,7 +227,10 @@ impl<K, D> Cache<K, D> {
     /// Drops the parked decoder, if any, on the calling thread. A drop another thread has in
     /// progress (the timer's, a `take`'s) holds the lock, so this returns only once it is done.
     pub fn clear(&self) {
-        let mut parked = self.parked.lock().unwrap_or_else(|poison| poison.into_inner());
+        let mut parked = self
+            .parked
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let old = parked.take();
         drop(old);
     }
@@ -207,10 +245,18 @@ impl<K: Send + 'static, D: Send + 'static> Cache<K, D> {
         // The helper is registered in `drops` while the parked lock is still held, so a concurrent
         // `clear_until` that then gets the lock sees the drop.
         let spawn = |parked: &mut Option<Parked<K, D>>| -> bool {
-            let Some(old) = parked.take() else { return true };
-            match std::thread::Builder::new().name("decoder-clear".into()).spawn(move || drop(old)) {
+            let Some(old) = parked.take() else {
+                return true;
+            };
+            match std::thread::Builder::new()
+                .name("decoder-clear".into())
+                .spawn(move || drop(old))
+            {
                 Ok(handle) => {
-                    self.drops.lock().unwrap_or_else(|poison| poison.into_inner()).push(handle);
+                    self.drops
+                        .lock()
+                        .unwrap_or_else(|poison| poison.into_inner())
+                        .push(handle);
                     true
                 }
                 Err(_) => {
@@ -235,7 +281,9 @@ impl<K: Send + 'static, D: Send + 'static> Cache<K, D> {
                 }
                 Err(std::sync::TryLockError::WouldBlock) => {
                     if std::time::Instant::now() >= deadline {
-                        eprintln!("nightjar: a parked decoder is still being dropped at the deadline");
+                        eprintln!(
+                            "nightjar: a parked decoder is still being dropped at the deadline"
+                        );
                         return false;
                     }
                     std::thread::sleep(std::time::Duration::from_millis(2));
@@ -246,7 +294,10 @@ impl<K: Send + 'static, D: Send + 'static> Cache<K, D> {
         // meanwhile, but the decoder may still hold the renderer's device.
         loop {
             let running = {
-                let mut drops = self.drops.lock().unwrap_or_else(|poison| poison.into_inner());
+                let mut drops = self
+                    .drops
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
                 drops.retain(|handle| !handle.is_finished());
                 !drops.is_empty()
             };
@@ -305,7 +356,8 @@ fn with_pyrowave<R>(f: impl FnOnce(&Cache<PyroWaveKey, Pyrowave>) -> R) -> R {
 pub(super) static TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// The same for PyroWave (`a_reconnect_takes_the_pyrowave_decoder_the_stream_before_kept`).
 #[cfg(test)]
-pub(super) static PYROWAVE_TAKEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub(super) static PYROWAVE_TAKEN: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// Tests that park a decoder and count what the next stream takes run one at a time: the counters
 /// are the process's, as in the app, while each test thread has its own cache (`cfg(test)` above).
@@ -347,17 +399,25 @@ std::thread_local! {
 /// The current renderer generation.
 pub(super) fn generation() -> u64 {
     #[cfg(not(test))]
-    { GENERATION.load(std::sync::atomic::Ordering::SeqCst) }
+    {
+        GENERATION.load(std::sync::atomic::Ordering::SeqCst)
+    }
     #[cfg(test)]
-    { GENERATION.with(std::cell::Cell::get) }
+    {
+        GENERATION.with(std::cell::Cell::get)
+    }
 }
 
 /// The renderer's GPU device is going: no decoder made so far may be parked from now on.
 pub fn retire() {
     #[cfg(not(test))]
-    { GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst); }
+    {
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
     #[cfg(test)]
-    { GENERATION.with(|generation| generation.set(generation.get() + 1)); }
+    {
+        GENERATION.with(|generation| generation.set(generation.get() + 1));
+    }
 }
 
 /// Retires the generation and drops both parked decoders on a helper thread, within `deadline`.
@@ -387,7 +447,11 @@ pub(super) fn take_media(key: MediaKey, order: &[Hardware]) -> Option<VideoDecod
     let (decoder, _) = with_media(|cache| {
         cache.take(|parked| {
             parked.serves(&key)
-                && if key.requested == Hardware::None { parked.opened == Hardware::None } else { order.contains(&parked.opened) }
+                && if key.requested == Hardware::None {
+                    parked.opened == Hardware::None
+                } else {
+                    order.contains(&parked.opened)
+                }
         })
     })?;
     #[cfg(test)]
@@ -444,7 +508,16 @@ mod tests {
             width,
             height,
             chroma_packing: 0,
-            pictures: Pictures { ten_bit: true, chroma444: false, packed: false, waiting: 8, vaapi_node: VaapiNode::Default, width: 1920, height: 1080, probe_only: false },
+            pictures: Pictures {
+                ten_bit: true,
+                chroma444: false,
+                packed: false,
+                waiting: 8,
+                vaapi_node: VaapiNode::Default,
+                width: 1920,
+                height: 1080,
+                probe_only: false,
+            },
             threads: 4,
         }
     }
@@ -459,22 +532,43 @@ mod tests {
         let key = media(0x0100, 3840, 2160);
         cache.park(key, decoder());
         // Same codec, format, size, pictures and threads: reused.
-        assert!(cache.take(|parked| parked.serves(&key)).is_some(), "the same stream reuses the decoder");
+        assert!(
+            cache.take(|parked| parked.serves(&key)).is_some(),
+            "the same stream reuses the decoder"
+        );
         // Nothing is parked any more, so the next stream opens its own.
         assert!(cache.take(|parked| parked.serves(&key)).is_none());
         // A stream that differs in one parameter is not served by it.
         for changed in [
             media(0x0100, 1920, 1080),
             media(0x0200, 3840, 2160),
-            MediaKey { codec: Codec::H264, ..key },
-            MediaKey { chroma_packing: 1, ..key },
-            MediaKey { pictures: Pictures { ten_bit: false, ..key.pictures }, ..key },
+            MediaKey {
+                codec: Codec::H264,
+                ..key
+            },
+            MediaKey {
+                chroma_packing: 1,
+                ..key
+            },
+            MediaKey {
+                pictures: Pictures {
+                    ten_bit: false,
+                    ..key.pictures
+                },
+                ..key
+            },
             MediaKey { threads: 8, ..key },
-            MediaKey { requested: Hardware::D3d11(0x3000 as *mut std::ffi::c_void), ..key },
+            MediaKey {
+                requested: Hardware::D3d11(0x3000 as *mut std::ffi::c_void),
+                ..key
+            },
         ] {
             assert!(!key.serves(&changed));
             cache.park(key, decoder());
-            assert!(cache.take(|parked| parked.serves(&changed)).is_none(), "a changed stream does not reuse the decoder");
+            assert!(
+                cache.take(|parked| parked.serves(&changed)).is_none(),
+                "a changed stream does not reuse the decoder"
+            );
         }
     }
 
@@ -482,13 +576,25 @@ mod tests {
     fn a_backend_the_stream_no_longer_offers_is_not_reused() {
         let cache: Cache<MediaKey, VideoDecoder> = Cache::new();
         let vulkan = Hardware::Vulkan(0x1000 as *mut std::ffi::c_void);
-        let key = MediaKey { requested: Hardware::Auto(0x2000 as *mut std::ffi::c_void, None), opened: vulkan, ..media(0x0100, 3840, 2160) };
+        let key = MediaKey {
+            requested: Hardware::Auto(0x2000 as *mut std::ffi::c_void, None),
+            opened: vulkan,
+            ..media(0x0100, 3840, 2160)
+        };
         cache.park(key, decoder());
         // The stream still asks for the same order: Vulkan video serves it.
-        assert!(cache.take(|parked| parked.serves(&key) && [vulkan].contains(&parked.opened)).is_some());
+        assert!(
+            cache
+                .take(|parked| parked.serves(&key) && [vulkan].contains(&parked.opened))
+                .is_some()
+        );
         // Vulkan video was turned off between the streams: the VA-API order does not contain it.
         cache.park(key, decoder());
-        assert!(cache.take(|parked| parked.serves(&key) && [Hardware::Vaapi].contains(&parked.opened)).is_none());
+        assert!(
+            cache
+                .take(|parked| parked.serves(&key) && [Hardware::Vaapi].contains(&parked.opened))
+                .is_none()
+        );
     }
 
     #[test]
@@ -496,10 +602,19 @@ mod tests {
         let cache: Cache<MediaKey, VideoDecoder> = Cache::new();
         let key = media(0x0100, 2560, 1440);
         cache.park(key, decoder());
-        assert!(cache.take(|parked| parked.serves(&key)).is_some(), "a reconnect follows its stream at once");
+        assert!(
+            cache.take(|parked| parked.serves(&key)).is_some(),
+            "a reconnect follows its stream at once"
+        );
         cache.park_aged(key, decoder(), KEEP_FOR + std::time::Duration::from_secs(1));
-        assert!(cache.take(|parked| parked.serves(&key)).is_none(), "a decoder parked for longer is not reused");
-        assert!(cache.take(|parked| parked.serves(&key)).is_none(), "and is gone");
+        assert!(
+            cache.take(|parked| parked.serves(&key)).is_none(),
+            "a decoder parked for longer is not reused"
+        );
+        assert!(
+            cache.take(|parked| parked.serves(&key)).is_none(),
+            "and is gone"
+        );
     }
 
     /// No stream follows a reconnect that failed: the park starts a timer that releases the
@@ -514,15 +629,18 @@ mod tests {
         while cache.is_parked() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(!cache.is_parked(), "the timer drops the decoder the reconnect never took");
+        assert!(
+            !cache.is_parked(),
+            "the timer drops the decoder the reconnect never took"
+        );
     }
 
     /// A decoder the timer is dropping is still alive for the device it holds: `clear`, which runs
     /// before the renderer is destroyed, waits for that drop instead of finding the cache empty.
     #[test]
     fn clear_waits_for_a_decoder_the_timer_is_dropping() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
         struct Slow(Arc<AtomicBool>, Arc<AtomicBool>);
         impl Drop for Slow {
             fn drop(&mut self) {
@@ -531,26 +649,39 @@ mod tests {
                 self.1.store(true, Ordering::SeqCst);
             }
         }
-        let (started, done) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (started, done) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
         let cache: &'static Cache<u8, Slow> = Box::leak(Box::new(Cache::new()));
-        cache.park_aged(0, Slow(started.clone(), done.clone()), KEEP_FOR + std::time::Duration::from_secs(1));
+        cache.park_aged(
+            0,
+            Slow(started.clone(), done.clone()),
+            KEEP_FOR + std::time::Duration::from_secs(1),
+        );
         cache.expire_later();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !started.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        assert!(started.load(Ordering::SeqCst), "the timer starts dropping the decoder");
+        assert!(
+            started.load(Ordering::SeqCst),
+            "the timer starts dropping the decoder"
+        );
         assert!(!done.load(Ordering::SeqCst));
         assert!(cache.clear_until(std::time::Instant::now() + std::time::Duration::from_secs(5)));
-        assert!(done.load(Ordering::SeqCst), "clear returns only after the drop in progress finished");
+        assert!(
+            done.load(Ordering::SeqCst),
+            "clear returns only after the drop in progress finished"
+        );
     }
 
     /// A drop that does not end by the deadline is reported, whether the timer or `clear` itself
     /// is in it, and the decoder is gone once it does end.
     #[test]
     fn clear_reports_a_drop_that_misses_the_deadline() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
         struct Slow(Arc<AtomicBool>);
         impl Drop for Slow {
             fn drop(&mut self) {
@@ -565,20 +696,36 @@ mod tests {
         assert!(!cache.clear_until(short()), "a slow drop is reported");
         assert!(!done.load(Ordering::SeqCst), "and not waited for");
         assert!(!cache.is_parked(), "the cache is empty meanwhile");
-        assert!(!cache.clear_until(short()), "a second clear still sees the drop running");
+        assert!(
+            !cache.clear_until(short()),
+            "a second clear still sees the drop running"
+        );
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !done.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(done.load(Ordering::SeqCst), "the drop goes on in the helper");
-        assert!(cache.clear_until(std::time::Instant::now() + std::time::Duration::from_secs(5)), "true once the drop ended");
+        assert!(
+            done.load(Ordering::SeqCst),
+            "the drop goes on in the helper"
+        );
+        assert!(
+            cache.clear_until(std::time::Instant::now() + std::time::Duration::from_secs(5)),
+            "true once the drop ended"
+        );
         // A drop in progress under the lock is reported too.
         let cache: &'static Cache<u8, Slow> = Box::leak(Box::new(Cache::new()));
         let done = Arc::new(AtomicBool::new(false));
-        cache.park_aged(0, Slow(done.clone()), KEEP_FOR + std::time::Duration::from_secs(1));
+        cache.park_aged(
+            0,
+            Slow(done.clone()),
+            KEEP_FOR + std::time::Duration::from_secs(1),
+        );
         cache.expire_later();
         std::thread::sleep(std::time::Duration::from_millis(50));
-        assert!(!cache.clear_until(short()), "waiting for the timer's drop is bounded");
+        assert!(
+            !cache.clear_until(short()),
+            "waiting for the timer's drop is bounded"
+        );
         assert!(cache.clear_until(std::time::Instant::now() + std::time::Duration::from_secs(5)));
         assert!(done.load(Ordering::SeqCst));
     }
@@ -590,12 +737,21 @@ mod tests {
         let second = media(0x0100, 3840, 2160);
         cache.park(first, decoder());
         cache.park(second, decoder());
-        assert!(cache.take(|parked| parked.serves(&second)).is_some(), "the newer stream's decoder is the one kept");
+        assert!(
+            cache.take(|parked| parked.serves(&second)).is_some(),
+            "the newer stream's decoder is the one kept"
+        );
         // Only the older one parked: it does not serve the newer stream, and one session runs at
         // a time, so it serves no later stream either and is dropped, not kept beside the new one.
         cache.park(first, decoder());
-        assert!(cache.take(|parked| parked.serves(&second)).is_none(), "the older stream's decoder does not serve the newer stream");
-        assert!(!cache.is_parked(), "and is released at once, with its pool and device");
+        assert!(
+            cache.take(|parked| parked.serves(&second)).is_none(),
+            "the older stream's decoder does not serve the newer stream"
+        );
+        assert!(
+            !cache.is_parked(),
+            "and is released at once, with its pool and device"
+        );
         assert!(cache.take(|parked| parked.serves(&first)).is_none());
     }
 
@@ -603,19 +759,44 @@ mod tests {
     fn clear_empties_both_caches_and_a_stream_of_the_other_kind_drops_the_parked_one() {
         let _serial = serialize();
         park_media(media(0x0100, 640, 360), decoder(), generation());
-        park_pyrowave(pyro(64, 64, false, 8), Pyrowave::cpu(64, 64, false).unwrap(), "PyroWave".into(), generation());
+        park_pyrowave(
+            pyro(64, 64, false, 8),
+            Pyrowave::cpu(64, 64, false).unwrap(),
+            "PyroWave".into(),
+            generation(),
+        );
         assert!(media_parked() && any_parked());
-        assert!(clear(std::time::Instant::now() + std::time::Duration::from_secs(10)));
+        assert!(clear(
+            std::time::Instant::now() + std::time::Duration::from_secs(10)
+        ));
         assert!(!any_parked(), "nothing outlives the renderer's device");
         assert!(!media_parked());
         park_media(media(0x0100, 640, 360), decoder(), generation());
-        park_pyrowave(pyro(64, 64, false, 8), Pyrowave::cpu(64, 64, false).unwrap(), "PyroWave".into(), generation());
+        park_pyrowave(
+            pyro(64, 64, false, 8),
+            Pyrowave::cpu(64, 64, false).unwrap(),
+            "PyroWave".into(),
+            generation(),
+        );
         only_media();
-        assert!(media_parked() && !with_pyrowave(|cache| cache.is_parked()), "an FFmpeg stream drops the PyroWave decoder at once");
-        park_pyrowave(pyro(64, 64, false, 8), Pyrowave::cpu(64, 64, false).unwrap(), "PyroWave".into(), generation());
+        assert!(
+            media_parked() && !with_pyrowave(|cache| cache.is_parked()),
+            "an FFmpeg stream drops the PyroWave decoder at once"
+        );
+        park_pyrowave(
+            pyro(64, 64, false, 8),
+            Pyrowave::cpu(64, 64, false).unwrap(),
+            "PyroWave".into(),
+            generation(),
+        );
         only_pyrowave();
-        assert!(!media_parked() && with_pyrowave(|cache| cache.is_parked()), "a PyroWave stream drops the FFmpeg decoder at once");
-        assert!(clear(std::time::Instant::now() + std::time::Duration::from_secs(10)));
+        assert!(
+            !media_parked() && with_pyrowave(|cache| cache.is_parked()),
+            "a PyroWave stream drops the FFmpeg decoder at once"
+        );
+        assert!(clear(
+            std::time::Instant::now() + std::time::Duration::from_secs(10)
+        ));
     }
 
     /// A session that stops after its renderer was torn down parks nothing, and a decoder parked
@@ -627,36 +808,79 @@ mod tests {
         let made_under = generation();
         retire();
         cache.park_named(key, decoder(), None, made_under);
-        assert!(!cache.is_parked(), "refused: the renderer it was made for is gone");
+        assert!(
+            !cache.is_parked(),
+            "refused: the renderer it was made for is gone"
+        );
         cache.park_named(key, decoder(), None, generation());
-        assert!(cache.is_parked(), "a decoder of the current renderer is kept");
+        assert!(
+            cache.is_parked(),
+            "a decoder of the current renderer is kept"
+        );
         retire();
-        assert!(cache.take(|parked| parked.serves(&key)).is_none(), "and not served once its renderer is gone");
+        assert!(
+            cache.take(|parked| parked.serves(&key)).is_none(),
+            "and not served once its renderer is gone"
+        );
         assert!(!cache.is_parked(), "but dropped at once");
     }
 
     fn pyro(width: usize, height: usize, ten_bit: bool, slots: usize) -> PyroWaveKey {
-        PyroWaveKey { width, height, chroma444: false, ten_bit, gpu: false, device: 0, slots }
+        PyroWaveKey {
+            width,
+            height,
+            chroma444: false,
+            ten_bit,
+            gpu: false,
+            device: 0,
+            slots,
+        }
     }
 
     #[test]
     fn a_pyrowave_decoder_is_kept_only_for_the_same_picture_and_device() {
         let cache: Cache<PyroWaveKey, Pyrowave> = Cache::new();
         let key = pyro(3840, 2160, true, 8);
-        cache.park_named(key, Pyrowave::cpu(64, 64, false).expect("a small CPU decoder"), Some("PyroWave (Rust, GPU wavelets)".into()), generation());
+        cache.park_named(
+            key,
+            Pyrowave::cpu(64, 64, false).expect("a small CPU decoder"),
+            Some("PyroWave (Rust, GPU wavelets)".into()),
+            generation(),
+        );
         for changed in [
             pyro(1920, 1080, true, 8),
             pyro(3840, 2160, false, 8),
             pyro(3840, 2160, true, 6),
-            PyroWaveKey { gpu: true, device: 0x1000, ..key },
-            PyroWaveKey { chroma444: true, ..key },
+            PyroWaveKey {
+                gpu: true,
+                device: 0x1000,
+                ..key
+            },
+            PyroWaveKey {
+                chroma444: true,
+                ..key
+            },
         ] {
             assert_ne!(changed, key);
             cache.park(key, Pyrowave::cpu(64, 64, false).unwrap());
-            assert!(cache.take(|parked| *parked == changed).is_none(), "a changed picture or device does not reuse the decoder");
+            assert!(
+                cache.take(|parked| *parked == changed).is_none(),
+                "a changed picture or device does not reuse the decoder"
+            );
         }
-        cache.park_named(key, Pyrowave::cpu(64, 64, false).unwrap(), Some("named".into()), generation());
-        let (_, name) = cache.take(|parked| *parked == key).expect("the same stream reuses the decoder");
-        assert_eq!(name.as_deref(), Some("named"), "the decoder line keeps saying what it decoded with");
+        cache.park_named(
+            key,
+            Pyrowave::cpu(64, 64, false).unwrap(),
+            Some("named".into()),
+            generation(),
+        );
+        let (_, name) = cache
+            .take(|parked| *parked == key)
+            .expect("the same stream reuses the decoder");
+        assert_eq!(
+            name.as_deref(),
+            Some("named"),
+            "the decoder line keeps saying what it decoded with"
+        );
     }
 }

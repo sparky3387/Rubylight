@@ -14,10 +14,22 @@ use serde::{Deserialize, Serialize};
 use std::{
     ffi::OsString,
     io::{BufRead, Read, Write},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     process::{Command, Stdio},
     sync::{Arc, Mutex, PoisonError, mpsc},
     time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::HANDLE,
+        System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_BASIC_LIMIT_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+            JobObjectExtendedLimitInformation, SetInformationJobObject, TerminateJobObject,
+        },
+    },
+    core::PCWSTR,
 };
 
 /// The hidden command-line flag that makes the host exe act as the helper.
@@ -187,9 +199,52 @@ fn what_it_said(errors: &mpsc::Receiver<String>) -> String {
     format!("; it said: {shown}{cut}")
 }
 
+/// RAII Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
+/// so a direct Radeon helper process (and any descendants it spawns) terminates
+/// automatically when the helper stops or if the host exits abruptly.
+struct HelperJob(OwnedHandle);
+
+impl HelperJob {
+    fn assign(child: &std::process::Child) -> windows::core::Result<Self> {
+        // SAFETY: `CreateJobObjectW` returns a newly created job handle that we
+        // transfer exclusively into `OwnedHandle` before any later fallible call;
+        // `limits` is a live local matching the passed byte size; and `child`
+        // keeps its process handle open across `AssignProcessToJobObject`.
+        unsafe {
+            let job = OwnedHandle::from_raw_handle(CreateJobObjectW(None, PCWSTR::null())?.0);
+            let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION {
+                BasicLimitInformation: JOBOBJECT_BASIC_LIMIT_INFORMATION {
+                    LimitFlags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            SetInformationJobObject(
+                HANDLE(job.as_raw_handle()),
+                JobObjectExtendedLimitInformation,
+                (&limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            )?;
+            AssignProcessToJobObject(HANDLE(job.as_raw_handle()), HANDLE(child.as_raw_handle()))?;
+            Ok(Self(job))
+        }
+    }
+
+    fn terminate(&self) -> windows::core::Result<()> {
+        // SAFETY: `self.0` is a live owned job handle valid for `&self`.
+        unsafe { TerminateJobObject(HANDLE(self.0.as_raw_handle()), 1) }
+    }
+}
+
 /// A helper process: the host's own account, or the signed-in user for a SYSTEM host.
 enum Child {
     Own(std::process::Child),
+    /// Direct child assigned to a kill-on-close Job Object. Field order drops
+    /// `job` before `child` so closing the handle terminates any descendants.
+    OwnInJob {
+        job: HelperJob,
+        child: std::process::Child,
+    },
     User(Box<dyn UserChild>),
 }
 impl std::fmt::Debug for Child {
@@ -198,15 +253,35 @@ impl std::fmt::Debug for Child {
     }
 }
 impl Child {
+    /// Wrap a directly spawned helper in a kill-on-close Job Object, logging a
+    /// warning and continuing without job containment if the host runs inside a
+    /// restricted job that refuses nested assignment.
+    fn own(child: std::process::Child) -> Self {
+        match HelperJob::assign(&child) {
+            Ok(job) => Self::OwnInJob { job, child },
+            Err(error) => {
+                tracing::warn!(
+                    pid = child.id(),
+                    %error,
+                    "could not assign Radeon helper to a kill-on-close Job Object; continuing without job containment"
+                );
+                Self::Own(child)
+            }
+        }
+    }
     fn pid(&self) -> u32 {
         match self {
-            Self::Own(child) => child.id(),
+            Self::Own(child) | Self::OwnInJob { child, .. } => child.id(),
             Self::User(process) => process.pid(),
         }
     }
     fn kill(&mut self) {
         match self {
             Self::Own(child) => {
+                let _ = child.kill();
+            }
+            Self::OwnInJob { job, child } => {
+                let _ = job.terminate();
                 let _ = child.kill();
             }
             Self::User(process) => {
@@ -217,7 +292,7 @@ impl Child {
     /// How it ended, once it has.
     fn ended(&mut self) -> Result<Option<String>, String> {
         match self {
-            Self::Own(child) => child
+            Self::Own(child) | Self::OwnInJob { child, .. } => child
                 .try_wait()
                 .map(|status| status.map(|s| s.to_string()))
                 .map_err(|e| e.to_string()),
@@ -339,12 +414,18 @@ impl HelperBackend {
             command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         let mut child = command.spawn().map_err(|e| cannot("", e.to_string()))?;
-        if let Some(mut stdin) = child.stdin.take() {
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().expect("stdout is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        // Assign the child to a kill-on-close Job Object before writing the
+        // request so the helper is already contained before it begins work.
+        let child = Child::own(child);
+        if let Some(mut stdin) = stdin {
             let _ = stdin.write_all(line.as_bytes());
         }
-        let output = watch_for_answer(child.stdout.take().expect("stdout is piped"));
-        let errors = drain(child.stderr.take().expect("stderr is piped"));
-        Ok((Child::Own(child), output, errors))
+        let output = watch_for_answer(stdout);
+        let errors = drain(stderr);
+        Ok((child, output, errors))
     }
 
     fn call(&self, request: &Request) -> Result<Response, BackendError> {
@@ -423,7 +504,10 @@ impl HelperBackend {
 
 impl RadeonBackend for HelperBackend {
     fn gpu_identities(&mut self) -> Vec<crate::radeon::control::GpuIdentity> {
-        super::adlx::gpu_identities().unwrap_or_default()
+        super::adlx::gpu_identities().unwrap_or_else(|error| {
+            tracing::warn!(%error, "could not read ADLX GPU identities; multi-GPU selection may fall back to the first adapter");
+            Vec::new()
+        })
     }
     fn read(&mut self, gpu: i32) -> Result<Vec<Setting>, BackendError> {
         match self.call(&Request::Read { gpu })? {
@@ -447,6 +531,50 @@ impl RadeonBackend for HelperBackend {
                 "the Radeon helper answered a write with settings".into(),
             )),
         }
+    }
+}
+
+#[cfg(test)]
+mod job_tests {
+    use super::*;
+
+    #[test]
+    fn helper_job_closes_and_terminates_child_on_drop() {
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "60", "127.0.0.1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child = cmd.spawn().expect("spawn ping");
+        let job = match HelperJob::assign(&child) {
+            Ok(job) => job,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("expected HelperJob::assign to succeed on Windows 10+: {error}");
+            }
+        };
+        drop(job);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exited = loop {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(
+            exited,
+            "dropping HelperJob must terminate its assigned child via JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE"
+        );
     }
 }
 

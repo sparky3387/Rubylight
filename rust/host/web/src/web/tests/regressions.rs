@@ -10,7 +10,10 @@ async fn log_in(f: &Fixture) -> Value {
         f,
         "POST",
         "/api/auth/login",
-        &[],
+        &[
+            ("Cookie", "__Host-apollo_anon_csrf=anon-token"),
+            ("X-CSRF-Token", "anon-token"),
+        ],
         Some(json!({"username": "user", "password": "password1"})),
     )
     .await;
@@ -198,7 +201,10 @@ async fn credentials_reload_is_throttled_but_login_reloads_updated_credentials_i
         &f,
         "POST",
         "/api/auth/login",
-        &[],
+        &[
+            ("Cookie", "__Host-apollo_anon_csrf=anon-token"),
+            ("X-CSRF-Token", "anon-token"),
+        ],
         Some(json!({"username": "updated-user", "password": "new-password-2"})),
     )
     .await;
@@ -322,6 +328,7 @@ async fn pin_endpoint_and_fallback_devices_ignore_expired_pairing_requests() {
         pins.insert(
             "expired-id".into(),
             butterpollo_stream::state::PendingPin {
+                request_id: uuid::Uuid::new_v4(),
                 name: "Stale TV".into(),
                 certificate: String::new(),
                 address: "127.0.0.1".parse().unwrap(),
@@ -332,6 +339,7 @@ async fn pin_endpoint_and_fallback_devices_ignore_expired_pairing_requests() {
         pins.insert(
             "fresh-id".into(),
             butterpollo_stream::state::PendingPin {
+                request_id: uuid::Uuid::new_v4(),
                 name: "Fresh TV".into(),
                 certificate: String::new(),
                 address: "127.0.0.1".parse().unwrap(),
@@ -365,4 +373,158 @@ async fn pin_endpoint_and_fallback_devices_ignore_expired_pairing_requests() {
     assert_eq!(pin, "1234");
     assert_eq!(name, "Fresh TV");
     assert!(!f.host.pins.lock().unwrap().contains_key("expired-id"));
+}
+
+#[tokio::test]
+async fn console_pairing_decisions_apply_only_to_the_displayed_wait() {
+    use butterpollo_stream::state::PendingPin;
+    const DENY: &str = "/api/clients/pending/deny";
+    let f = Fixture::new();
+    signed_up(&f);
+    let offer = |device: &str, cert: &str, age| {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let mut p = PendingPin::new("TV".into(), cert.into(), [127, 0, 0, 1].into(), sender);
+        p.created = Instant::now() - Duration::from_secs(age);
+        let target = json!({"uniqueid":device, "request_id":p.request_id.to_string()});
+        f.host.pins.lock().unwrap().insert(device.to_owned(), p);
+        (target, receiver)
+    };
+    let (old, old_wait) = offer("same", "opaque cert", 0);
+    let (browser, mut browser_wait) = offer("browser", "", 0);
+    let (expired, _expired_wait) = offer("expired", "", 300);
+    let (closed, closed_wait) = offer("closed", "", 0);
+    drop(closed_wait);
+
+    assert!(!token_catalog().iter().any(|scope| scope.path == DENY));
+    let response = console_request(&f, "POST", DENY, &[], Some(old.clone())).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let login = log_in(&f).await;
+    let cookie = format!(
+        "__Host-apollo_session={}",
+        login["access_token"].as_str().unwrap()
+    );
+    let headers = [
+        ("Cookie", cookie.as_str()),
+        ("X-CSRF-Token", login["csrf_token"].as_str().unwrap()),
+    ];
+    let response = console_request(&f, "POST", DENY, &headers[..1], Some(old.clone())).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    for _ in 0..2 {
+        let pending = value(
+            console_request(&f, "GET", "/api/clients/pending", &headers, None).await,
+            StatusCode::OK,
+        )
+        .await;
+        assert_eq!(pending["requests"].as_array().unwrap().len(), 2);
+        assert_eq!(pending["requests"][0]["request_id"], browser["request_id"]);
+        assert_eq!(pending["requests"][1]["request_id"], old["request_id"]);
+        assert!(!pending.to_string().contains("opaque cert"));
+    }
+
+    let (current, mut live) = offer("same", "opaque cert", 0);
+    assert_ne!(old, current);
+    assert!(old_wait.await.is_err());
+    for target in [
+        old,
+        closed,
+        expired,
+        json!({"uniqueid":"same","request_id":browser["request_id"]}),
+        json!({"uniqueid":"same","request_id":null}),
+        json!({"uniqueid":"same","request_id":""}),
+        json!({"request_id":current["request_id"]}),
+    ] {
+        let response = console_request(&f, "POST", DENY, &headers, Some(target.clone())).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let mut submission = target;
+        submission["pin"] = json!("2184");
+        let response = console_request(&f, "POST", "/api/pin", &headers, Some(submission)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let missing = json!({"uniqueid":"same"});
+    let response = console_request(&f, "POST", DENY, &headers, Some(missing)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    use tokio::sync::oneshot::error::TryRecvError;
+    assert_eq!(live.try_recv(), Err(TryRecvError::Empty));
+    assert_eq!(browser_wait.try_recv(), Err(TryRecvError::Empty));
+    let response = console_request(&f, "POST", DENY, &headers, Some(browser.clone())).await;
+    assert_eq!(
+        value(response, StatusCode::OK).await,
+        json!({"status":true})
+    );
+    assert_eq!(browser_wait.try_recv(), Err(TryRecvError::Closed));
+    let response = console_request(&f, "POST", DENY, &headers, Some(browser)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let mut approve = current.clone();
+    approve["pin"] = json!("2184");
+    let response = console_request(&f, "POST", "/api/pin", &headers, Some(approve)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(live.await.unwrap().0, "2184");
+    let response = console_request(&f, "POST", DENY, &headers, Some(current)).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn workstation_setup_is_private_and_writes_need_csrf_and_current_revision() {
+    const ROUTE: &str = "/api/workstations";
+    let f = Fixture::new();
+    signed_up(&f);
+    let response = console_request(&f, "GET", ROUTE, &[], None).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(!token_catalog().iter().any(|scope| scope.path == ROUTE));
+    let login = log_in(&f).await;
+    let cookie = format!(
+        "__Host-apollo_session={}",
+        login["access_token"].as_str().unwrap()
+    );
+    let headers = [
+        ("Cookie", cookie.as_str()),
+        ("X-CSRF-Token", login["csrf_token"].as_str().unwrap()),
+    ];
+    let response = console_request(&f, "GET", ROUTE, &headers, None).await;
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let status = value(response, StatusCode::OK).await;
+    assert_eq!(status["enabled"], false);
+    assert_eq!(status["background_mode"], "workstation");
+    let checks = status["checks"].as_array().unwrap();
+    assert_eq!(
+        checks
+            .iter()
+            .map(|check| check["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        [
+            "windows",
+            "console",
+            "provider",
+            "encoder",
+            "playback",
+            "audio",
+            "controllers",
+            "isolation",
+            "clipboard",
+        ]
+    );
+    assert_eq!(status["access"]["activity"], json!([]));
+    let revision = status["access"]["revision"].as_u64().unwrap();
+    let update =
+        json!({"op":"profile","expected_revision":revision,"profile":"protect_local_gaming"});
+    for (auth, input) in [
+        (&headers[..1], update.clone()),
+        (
+            &headers[..],
+            json!({"op":"revoke_all","expected_revision":revision,"bogus":true}),
+        ),
+    ] {
+        let response = console_request(&f, "POST", ROUTE, auth, Some(input)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    let saved = value(
+        console_request(&f, "POST", ROUTE, &headers, Some(update.clone())).await,
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(saved["profile"], "protect_local_gaming");
+    assert_eq!(saved["revision"], revision + 1);
+    let stale = console_request(&f, "POST", ROUTE, &headers, Some(update)).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
 }

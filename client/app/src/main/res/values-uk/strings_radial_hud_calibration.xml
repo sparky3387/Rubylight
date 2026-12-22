@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="title_gamepad_radial_wheel">Кругове меню при утриманні Start</string>
-    <string name="summary_gamepad_radial_wheel">Утримуйте Start, щоб відкрити 8-секторне меню для Центру керування, миші, клавіатури, перемикання HUD, комбінацій клавіш, мікрофона/кліпу та скасовуваного відключення. Коротке натискання передається в гру без затримки, коли вимкнено.</string>
+    <string name="summary_gamepad_radial_wheel">Утримуйте Start, щоб відкрити 8-секторне меню для Центру керування, миші, клавіатури, перемикання HUD, знімка екрана, збереження кліпу, вимкнення мікрофона та скасовуваного відключення. Коротке натискання передається в гру без затримки, коли вимкнено.</string>
     <string name="radial_wheel_control_center">Центр\nкерування</string>
     <string name="radial_wheel_mouse">Миша</string>
     <string name="radial_wheel_keyboard">Клавіатура</string>
@@ -48,4 +48,6 @@
     <string name="stick_calibration_reset_done">Калібрування стіків скинуто</string>
     <string name="stick_calibration_left_stick">Лівий стік</string>
     <string name="stick_calibration_right_stick">Правий стік</string>
+    <string name="radial_wheel_screenshot">Знімок</string>
+    <string name="radial_wheel_unavailable">Недоступно</string>
 </resources>

@@ -5,7 +5,7 @@
 // on the host's `control` and `gamepad` channels. Navigation is pure here, so Play.test.mjs
 // tests it in Node.
 import { ConsoleStream, type Capabilities } from './client';
-import { Pads, rumble, type PadSnapshot } from './gamepad';
+import { Pads, releasedPad, rumble, type PadSnapshot } from './gamepad';
 import { Signalling, SignallingError } from './signalling';
 
 export const PLAY_PROTOCOL = 'rubylight.play.v2';
@@ -77,6 +77,80 @@ export async function proof(secret: string, nonce: string, subtle: SubtleCrypto 
   return [...new Uint8Array(signature)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
+// The sealed pairing reply's parameters, mirroring `butterpollo_crypto::pairing_seal`
+// (re-exported by the session protocol module): keep the three in step. The host
+// seals `{clientId, clientSecret}` to this page's ephemeral P-256 key with
+// HKDF-SHA256 + AES-256-GCM; the blob is hostPublicKey(65) || nonce(12) ||
+// ciphertext+tag, hex, and the AAD is `label:clientId:connectionNonce`.
+const PAIRING_SEAL_SALT = 'moonlight-webrtc-tv-pairing-seal-salt-v1';
+const PAIRING_SEAL_INFO = 'moonlight-webrtc-tv-pairing-seal-v1';
+const PAIRING_SEAL_AAD_LABEL = 'moonlight-webrtc-tv-pairing-sealed-v1';
+const PAIRING_PUBLIC_KEY_BYTES = 65;
+const PAIRING_SEAL_NONCE_BYTES = 12;
+const PAIRING_SEAL_TAG_BYTES = 16;
+
+export type PairingEphemeral = {
+  publicKeyHex: string;
+  /** Opens the host's sealed reply; rejects with code `pairing-sealed` on any mismatch. */
+  unseal: (clientId: string, nonce: string, sealedHex: string) => Promise<Credentials>;
+};
+
+function hexBytes(text: string): Uint8Array<ArrayBuffer> | null {
+  if (text.length % 2 || !/^[0-9a-f]*$/i.test(text)) return null;
+  return Uint8Array.from(text.match(/../g) ?? [], (pair) => parseInt(pair, 16));
+}
+
+/**
+ * This attempt's ephemeral P-256 keypair, or null where WebCrypto is
+ * unavailable (an insecure context): pairing then sends no key and the host
+ * decides — it refuses a plain reply from the network and allows loopback and
+ * HTTPS as before. When a key was sent its sealed reply is required: a reply
+ * that will not open is a pairing failure, never a fall back to the plain
+ * secret.
+ */
+export async function pairingEphemeral(subtle: SubtleCrypto | undefined = globalThis.crypto?.subtle): Promise<PairingEphemeral | null> {
+  if (!subtle?.generateKey) return null;
+  try {
+    const keys = await subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+    const raw = new Uint8Array(await subtle.exportKey('raw', keys.publicKey));
+    if (raw.length !== PAIRING_PUBLIC_KEY_BYTES) return null;
+    const publicKeyHex = [...raw].map((b) => b.toString(16).padStart(2, '0')).join('');
+    const unseal = async (clientId: string, nonce: string, sealedHex: string): Promise<Credentials> => {
+      try {
+        const blob = hexBytes(sealedHex);
+        if (!blob || blob.length <= PAIRING_PUBLIC_KEY_BYTES + PAIRING_SEAL_NONCE_BYTES + PAIRING_SEAL_TAG_BYTES) throw new Error('short');
+        const hostPublic = await subtle.importKey('raw', blob.slice(0, PAIRING_PUBLIC_KEY_BYTES), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+        const shared = await subtle.deriveBits({ name: 'ECDH', public: hostPublic }, keys.privateKey, 256);
+        const base = await subtle.importKey('raw', shared, { name: 'HKDF' }, false, ['deriveBits']);
+        const encoded = new TextEncoder();
+        const keyBytes = await subtle.deriveBits(
+          { name: 'HKDF', hash: 'SHA-256', salt: encoded.encode(PAIRING_SEAL_SALT), info: encoded.encode(PAIRING_SEAL_INFO) },
+          base,
+          256,
+        );
+        const aes = await subtle.importKey('raw', keyBytes, { name: 'AES-GCM' }, false, ['decrypt']);
+        const plain = await subtle.decrypt(
+          {
+            name: 'AES-GCM',
+            iv: blob.slice(PAIRING_PUBLIC_KEY_BYTES, PAIRING_PUBLIC_KEY_BYTES + PAIRING_SEAL_NONCE_BYTES),
+            additionalData: encoded.encode(`${PAIRING_SEAL_AAD_LABEL}:${clientId}:${nonce}`),
+          },
+          aes,
+          blob.slice(PAIRING_PUBLIC_KEY_BYTES + PAIRING_SEAL_NONCE_BYTES),
+        );
+        const value = JSON.parse(new TextDecoder().decode(plain)) as { clientId?: unknown; clientSecret?: unknown };
+        if (value.clientId !== clientId || !hex(value.clientSecret, 32)) throw new Error('sealed credentials do not match');
+        return { clientId, secret: value.clientSecret };
+      } catch {
+        throw new SignallingError('The host’s sealed pairing reply could not be opened. Pair again.', 'pairing-sealed');
+      }
+    };
+    return { publicKeyHex, unseal };
+  } catch {
+    return null;
+  }
+}
+
 /** The name the PC's Devices page shows for this browser. */
 export function deviceName(agent: string): string {
   if (/Xbox/i.test(agent)) return 'Xbox';
@@ -126,13 +200,26 @@ export class PlayStream extends ConsoleStream {
    * `pairing-expired`, ...). `cancel` closes the socket, which withdraws the request.
    */
   static async pairing(pin: string, name: string, url = playSignalUrl(location)): Promise<{ result: Promise<{ stream: PlayStream; credentials: Credentials }>; cancel: () => void }> {
-    const { sig } = await opened(url);
+    const { sig, nonce } = await opened(url);
+    const ephemeral = await pairingEphemeral();
+    const fields = ephemeral ? { pin, clientName: name, pairingPublicKey: ephemeral.publicKeyHex } : { pin, clientName: name };
     const result = sig
-      .request('request-pairing', { pin, clientName: name }, 'paired', PAIRING_TIMEOUT_MS)
-      .then(async (paired) => ({
-        stream: await PlayStream.ready(sig),
-        credentials: { clientId: String(paired.clientId), secret: String(paired.clientSecret) },
-      }))
+      .request('request-pairing', fields, 'paired', PAIRING_TIMEOUT_MS)
+      .then(async (paired) => {
+        const clientId = String(paired.clientId ?? '');
+        let credentials: Credentials;
+        if (ephemeral) {
+          if (typeof paired.pairedSealed !== 'string') {
+            throw new SignallingError('The host did not seal the pairing reply. Pair again.', 'pairing-sealed');
+          }
+          credentials = await ephemeral.unseal(clientId, nonce, paired.pairedSealed);
+        } else if (typeof paired.pairedSealed === 'string') {
+          throw new SignallingError('The host sealed the pairing reply, but this browser has no key to open it. Pair over HTTPS instead.', 'pairing-sealed');
+        } else {
+          credentials = { clientId, secret: String(paired.clientSecret) };
+        }
+        return { stream: await PlayStream.ready(sig), credentials };
+      })
       .catch((error: unknown) => {
         sig.close();
         throw error;
@@ -185,6 +272,11 @@ export class PlayStream extends ConsoleStream {
     if (channel.label === 'gamepad') this.pad = channel;
   }
 
+  protected override releaseExtra() {
+    if (this.control?.readyState !== 'open') return;
+    for (const message of this.pads.release()) this.control.send(JSON.stringify(message));
+  }
+
   /** Sends what changed on this browser's pads; `idle` sends them as let go, for the menu. */
   pollPads(pads: readonly (PadSnapshot | null)[], now: number, idle = false) {
     if (this.control?.readyState !== 'open' || this.pad?.readyState !== 'open') return;
@@ -196,7 +288,7 @@ export class PlayStream extends ConsoleStream {
 
 /** A pad with nothing pressed and its sticks centred. */
 export function released(pad: PadSnapshot): PadSnapshot {
-  return { ...pad, buttons: pad.buttons.map(() => ({ pressed: false, value: 0 })), axes: pad.axes.map(() => 0) };
+  return releasedPad(pad);
 }
 
 export type Move = 'up' | 'down' | 'left' | 'right';

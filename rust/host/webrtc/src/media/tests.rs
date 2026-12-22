@@ -22,6 +22,11 @@ mod transport;
 const HOST: &str = "192.168.1.10:8001";
 const CLIENT: &str = "192.168.1.20:50000";
 const PERIOD: Duration = Duration::from_micros(16_667);
+/// Past RFC 4960's 200 ms SCTP delayed-SACK interval (`sctp-proto` `ACK_INTERVAL`).
+/// `sctp-proto` 0.10.9 holds an outgoing SSN reset (RFC 6525) until every DATA chunk on that
+/// stream — including a lone DCEP OPEN/ACK — is cumulatively SACK'd by the peer, so a
+/// single-channel close observed on the peer needs > 200 ms of virtual time.
+const CHANNEL_CLOSE_WAIT: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Debug)]
 struct Rtp {
@@ -433,7 +438,9 @@ fn detached(
         pending_audio: AtomicUsize::new(0),
         pending_datagrams: AtomicUsize::new(0),
         stream_kbps: AtomicU32::new(30_000),
-        need_keyframe: AtomicBool::new(true),
+        drop_epoch: AtomicU64::new(1),
+        producer_epoch: AtomicU64::new(0),
+        worker_epoch: AtomicU64::new(0),
         last_idr_ms: AtomicU64::new(0),
         epoch: Instant::now(),
         counters: Counters::default(),

@@ -75,6 +75,12 @@ public class CoverCardTest {
 
     @Test
     public void aMoveBetweenCoversLeavesTheOthersAlone() {
+        // The standard look keeps the artwork at full brightness. Use a distinct alpha to exercise
+        // the optional dimming path and catch stale or flickering neighbours during traversal.
+        assertEquals(1f, (float) org.robolectric.util.ReflectionHelpers.getField(a, "dimAlpha"), 0f);
+        for (CoverCard card : new CoverCard[] {a, b, c}) {
+            org.robolectric.util.ReflectionHelpers.setField(card, "dimAlpha", .82f);
+        }
         assertTrue(a.requestFocus());
         ShadowLooper.idleMainLooper();
         float stepped = dim(c);

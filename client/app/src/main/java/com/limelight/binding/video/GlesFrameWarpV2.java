@@ -6,8 +6,8 @@ import android.opengl.GLES30;
  * Frame Warp's shader row for the OpenGL ES presenter (docs/frame-warp.md): the last four floats
  * MoonBridge.frameWarpForPts() writes, set as warp.frag's {@code uWarpV2}. x is the edge fill's strength (0 to 1), y how
  * many HUD mask cells a pixel whose shifted position lands on the HUD looks back along the shift (0 to 8), z and w the
- * confidence and the PC's flags, for information only. Kept apart so GlesUpscaler only hands the floats over; the native
- * renderers do the same in jni/vulkan/frame_warp_v2_pc.h. The GL thread's.
+ * off-diagonal 3x3 rotational homography cross terms [h01, h10]. Kept apart so GlesUpscaler only hands the floats over;
+ * the native renderers do the same in jni/vulkan/frame_warp_v2_pc.h. The GL thread's.
  */
 final class GlesFrameWarpV2 {
     /** Where the row starts among the floats (after the shift and the lens terms), and its length. */
@@ -30,6 +30,10 @@ final class GlesFrameWarpV2 {
 
     /** Float {@code i} of the row of a draw whose shift was {@code active}, from {@code warpOut}. */
     static float value(boolean active, float[] warpOut, int i) {
-        return active && warpOut.length >= FIRST + FLOATS ? warpOut[FIRST + i] : 0f;
+        if (!active || warpOut == null || warpOut.length < FIRST + FLOATS) {
+            return 0f;
+        }
+        float v = warpOut[FIRST + i];
+        return Float.isFinite(v) ? v : 0f;
     }
 }

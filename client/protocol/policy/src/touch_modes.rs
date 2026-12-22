@@ -5,7 +5,9 @@
 use serde::{Deserialize, Serialize};
 
 /// How single- and multi-finger screen touches map to host mouse or touch input.
-/// Mirrors Android's `TouchMode` (`touch_mode` in `settings.toml`).
+/// The shape mirrors Android's `TouchMode` (`touch_mode` in `settings.toml`), but the
+/// defaults intentionally diverge on desktop/iOS (pinch-to-zoom, the 3-/4-finger tap
+/// actions and on-screen-controls opacity start elsewhere).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TouchMode {
@@ -217,6 +219,8 @@ const MAX_ZOOM: f32 = 3.0;
 const PINCH_START_DELTA_PT: f32 = 16.0;
 const MOMENTUM_DECAY_PER_SEC: f32 = 8.0;
 const MOMENTUM_STOP_SPEED: f32 = 0.04;
+/// Maximum age of the latest pointer move on lift before flick momentum is treated as stale.
+const FLICK_FRESHNESS_MS: u64 = 80;
 
 /// Stateful mobile touch processor emitting [`TouchAction`] values for each finger event.
 #[derive(Clone, Debug)]
@@ -361,7 +365,14 @@ impl TouchStateMachine {
             });
         }
 
-        if !self.fingers.is_empty() || dt_ms == 0 {
+        if !self.fingers.is_empty() {
+            if now_ms.saturating_sub(self.last_move_ms) > FLICK_FRESHNESS_MS {
+                self.vel_x = 0.0;
+                self.vel_y = 0.0;
+            }
+            return;
+        }
+        if dt_ms == 0 {
             return;
         }
         let speed = (self.vel_x * self.vel_x + self.vel_y * self.vel_y).sqrt();
@@ -557,8 +568,8 @@ impl TouchStateMachine {
                     self.gesture_moved = true;
                 }
                 if self.pinch_engaged {
-                    let next_scale =
-                        (self.pinch_initial_scale * (cur_dist / init_dist)).clamp(MIN_ZOOM, MAX_ZOOM);
+                    let next_scale = (self.pinch_initial_scale * (cur_dist / init_dist))
+                        .clamp(MIN_ZOOM, MAX_ZOOM);
                     self.zoom_scale = next_scale;
                     let max_pan = ((self.zoom_scale - 1.0) / (2.0 * self.zoom_scale)).max(0.0);
                     if self.zoom_scale <= 1.01 {
@@ -587,7 +598,8 @@ impl TouchStateMachine {
         }
     }
 
-    /// Handles a finger-up or finger-canceled event.
+    /// Handles a finger-up or finger-canceled event. Returns true only for the
+    /// release that completes a single-finger tap in an enabled mode.
     #[allow(clippy::too_many_arguments)]
     pub fn finger_up(
         &mut self,
@@ -598,14 +610,14 @@ impl TouchStateMachine {
         canceled: bool,
         config: &TouchConfig,
         out: &mut Vec<TouchAction>,
-    ) {
+    ) -> bool {
         let removed = self
             .fingers
             .iter()
             .position(|f| f.id == id)
             .map(|i| self.fingers.remove(i));
         let Some(finger) = removed else {
-            return;
+            return false;
         };
 
         let mode = Self::effective_mode(config);
@@ -665,13 +677,20 @@ impl TouchStateMachine {
                     }
                     _ => {}
                 }
-            } else if canceled || now_ms.saturating_sub(finger.down_ms) > 400 && self.vel_x.abs() + self.vel_y.abs() < 0.15 {
+            } else if canceled
+                || now_ms.saturating_sub(self.last_move_ms) > FLICK_FRESHNESS_MS
+                || (now_ms.saturating_sub(finger.down_ms) > 400
+                    && self.vel_x.abs() + self.vel_y.abs() < 0.15)
+            {
                 self.vel_x = 0.0;
                 self.vel_y = 0.0;
             }
+            let single_tap = was_quick_tap && self.peak_fingers == 1 && mode != TouchMode::Off;
             self.peak_fingers = 0;
             self.gesture_moved = false;
+            return single_tap;
         }
+        false
     }
 
     fn emit_pointer_delta(
@@ -801,9 +820,10 @@ mod tests {
         );
         out.clear();
         sm.finger_move(2, 0.55, 0.5, 270, &cfg, vp, &mut out);
-        assert!(out
-            .iter()
-            .any(|a| matches!(a, TouchAction::RelativeMouse { dx, .. } if *dx > 0.0)));
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, TouchAction::RelativeMouse { dx, .. } if *dx > 0.0))
+        );
         out.clear();
         sm.finger_up(2, 0.55, 0.5, 320, false, &cfg, &mut out);
         assert_eq!(
@@ -823,19 +843,54 @@ mod tests {
         let mut out = Vec::new();
 
         for i in 1..=3 {
-            sm.finger_down(i, 0.3 + i as f32 * 0.1, 0.5, 100 + i * 5, &cfg, vp, &mut out);
+            sm.finger_down(
+                i,
+                0.3 + i as f32 * 0.1,
+                0.5,
+                100 + i * 5,
+                &cfg,
+                vp,
+                &mut out,
+            );
         }
         for i in 1..=3 {
-            sm.finger_up(i, 0.3 + i as f32 * 0.1, 0.5, 170 + i * 5, false, &cfg, &mut out);
+            sm.finger_up(
+                i,
+                0.3 + i as f32 * 0.1,
+                0.5,
+                170 + i * 5,
+                false,
+                &cfg,
+                &mut out,
+            );
         }
-        assert_eq!(out, vec![TouchAction::Gesture(FingerTapAction::ControlCenter)]);
+        assert_eq!(
+            out,
+            vec![TouchAction::Gesture(FingerTapAction::ControlCenter)]
+        );
 
         out.clear();
         for i in 1..=4 {
-            sm.finger_down(i, 0.2 + i as f32 * 0.1, 0.5, 500 + i * 5, &cfg, vp, &mut out);
+            sm.finger_down(
+                i,
+                0.2 + i as f32 * 0.1,
+                0.5,
+                500 + i * 5,
+                &cfg,
+                vp,
+                &mut out,
+            );
         }
         for i in 1..=4 {
-            sm.finger_up(i, 0.2 + i as f32 * 0.1, 0.5, 570 + i * 5, false, &cfg, &mut out);
+            sm.finger_up(
+                i,
+                0.2 + i as f32 * 0.1,
+                0.5,
+                570 + i * 5,
+                false,
+                &cfg,
+                &mut out,
+            );
         }
         assert_eq!(out, vec![TouchAction::Gesture(FingerTapAction::Keyboard)]);
     }
@@ -878,9 +933,10 @@ mod tests {
         sm.finger_move(1, 0.9, 0.9, 30, &cfg, vp, &mut out);
         let (cx, cy) = sm.local_cursor();
         assert!((0.0..=1.0).contains(&cx) && (0.0..=1.0).contains(&cy));
-        assert!(out
-            .iter()
-            .any(|a| matches!(a, TouchAction::AbsoluteMouse { .. })));
+        assert!(
+            out.iter()
+                .any(|a| matches!(a, TouchAction::AbsoluteMouse { .. }))
+        );
     }
 
     #[test]
@@ -894,7 +950,59 @@ mod tests {
         assert!(!TouchStateMachine::forwards_native_multi_touch(&cfg));
 
         cfg.host_supports_multi_touch = true;
-        assert_eq!(TouchStateMachine::effective_mode(&cfg), TouchMode::MultiTouch);
+        assert_eq!(
+            TouchStateMachine::effective_mode(&cfg),
+            TouchMode::MultiTouch
+        );
         assert!(TouchStateMachine::forwards_native_multi_touch(&cfg));
+    }
+
+    #[test]
+    fn stationary_pause_before_lift_clears_flick_momentum_while_quick_flick_keeps_it() {
+        let vp = VideoViewport::default();
+        for mode in [
+            TouchMode::Trackpad,
+            TouchMode::Touchpad,
+            TouchMode::LocalCursor,
+        ] {
+            let cfg = TouchConfig {
+                mode,
+                ..TouchConfig::default()
+            };
+            let mut sm = TouchStateMachine::new();
+            let mut out = Vec::new();
+            // Brisk drag then pause stationary for 500 ms before lifting.
+            sm.finger_down(1, 0.2, 0.5, 100, &cfg, vp, &mut out);
+            sm.finger_move(1, 0.5, 0.5, 120, &cfg, vp, &mut out);
+            sm.finger_move(1, 0.7, 0.5, 140, &cfg, vp, &mut out);
+            sm.tick(640, 16, &cfg, vp, &mut out);
+            out.clear();
+            sm.finger_up(1, 0.7, 0.5, 650, false, &cfg, &mut out);
+            sm.tick(666, 16, &cfg, vp, &mut out);
+            assert!(
+                !out.iter().any(|a| matches!(
+                    a,
+                    TouchAction::RelativeMouse { .. } | TouchAction::AbsoluteMouse { .. }
+                )),
+                "{mode:?}: stationary pause must not emit flick momentum: {out:?}"
+            );
+
+            // Quick flick (lift shortly after last move) retains momentum.
+            let mut sm_flick = TouchStateMachine::new();
+            let mut out_flick = Vec::new();
+            sm_flick.finger_down(1, 0.2, 0.5, 100, &cfg, vp, &mut out_flick);
+            sm_flick.finger_move(1, 0.5, 0.5, 120, &cfg, vp, &mut out_flick);
+            sm_flick.finger_move(1, 0.7, 0.5, 140, &cfg, vp, &mut out_flick);
+            sm_flick.finger_up(1, 0.7, 0.5, 155, false, &cfg, &mut out_flick);
+            out_flick.clear();
+            sm_flick.tick(171, 16, &cfg, vp, &mut out_flick);
+            assert!(
+                out_flick.iter().any(|a| matches!(
+                    a,
+                    TouchAction::RelativeMouse { .. } | TouchAction::AbsoluteMouse { .. }
+                )),
+                "{mode:?}: quick flick must emit momentum"
+            );
+        }
     }
 }

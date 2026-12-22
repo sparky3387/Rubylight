@@ -20,10 +20,23 @@ pub enum InputSource {
     #[default]
     None,
     Keyboard,
+    /// An Apple TV's Siri Remote: its presses come as keys of no keyboard of their own.
+    Remote,
     Pad(Style),
 }
 
 impl InputSource {
+    /// Whether hints name a keyboard's keys: after a key on a real keyboard, and where a keyboard
+    /// drives the app (`device::KEYBOARD_FIRST`) with nothing pressed yet or a controller in hand;
+    /// never for an Apple TV's remote.
+    pub fn names_keys(self) -> bool {
+        match self {
+            InputSource::Keyboard => true,
+            InputSource::Remote => false,
+            InputSource::None | InputSource::Pad(_) => crate::device::KEYBOARD_FIRST,
+        }
+    }
+
     /// The key or button that does what has focus.
     pub fn go(self, swap_face_buttons: bool) -> Vec<Piece> {
         self.pieces(Hint::Go, swap_face_buttons)
@@ -44,6 +57,7 @@ impl InputSource {
         match self {
             InputSource::None => shared::Source::Mouse,
             InputSource::Keyboard => shared::Source::Keyboard,
+            InputSource::Remote => shared::Source::Remote,
             InputSource::Pad(style) => shared::Source::Pad(style.0),
         }
     }
@@ -58,8 +72,19 @@ impl InputSource {
             Some(Glyph::Escape) => key(Key::Escape),
             Some(Glyph::Key("F")) => key(Key::F),
             Some(Glyph::Key(other)) => vec![Piece::Key(crate::strings::tr(other).to_owned())],
-            // The desktop has no TV remote.
-            Some(Glyph::RemoteOk | Glyph::RemoteHoldOk | Glyph::RemoteBack) => Vec::new(),
+            // An Apple TV's remote, in Apple's words: the clickpad's centre is Select (its OK, the
+            // name the shared table gives a TV remote, is not on a Siri Remote), held for More as a
+            // held controller button reads, and Back.
+            Some(Glyph::RemoteOk) => vec![Piece::Key(crate::strings::tr("Select").to_owned())],
+            Some(Glyph::RemoteHoldOk) => {
+                vec![
+                    Piece::Word(crate::strings::tr("Hold").to_owned()),
+                    Piece::Key(crate::strings::tr("Select").to_owned()),
+                ]
+            }
+            Some(Glyph::RemoteBack) => vec![Piece::Key(
+                crate::strings::tr(Glyph::RemoteBack.en()).to_owned(),
+            )],
         }
     }
 }
@@ -74,17 +99,30 @@ mod tests {
     fn shared_hints_match_the_launcher_bindings() {
         for swap in [false, true] {
             for style in [Style::Xbox, Style::PlayStation, Style::Nintendo] {
-                for (action, hint) in [(Action::Select, InputSource::Pad(style).go(swap)), (Action::Options, InputSource::Pad(style).more(swap))] {
+                for (action, hint) in [
+                    (Action::Select, InputSource::Pad(style).go(swap)),
+                    (Action::Options, InputSource::Pad(style).more(swap)),
+                ] {
                     let button = [Button::South, Button::East, Button::North, Button::West]
                         .into_iter()
                         .find(|button| shortcuts::pad_action(*button, swap) == Some(action))
                         .unwrap();
-                    assert_eq!(hint, vec![style.piece(button)], "{style:?} {action:?} swap={swap}");
+                    assert_eq!(
+                        hint,
+                        vec![style.piece(button)],
+                        "{style:?} {action:?} swap={swap}"
+                    );
                 }
             }
         }
         assert!(InputSource::None.go(false).is_empty() && InputSource::None.back(true).is_empty());
-        assert_eq!(InputSource::Keyboard.go(false), glyphs::chord(Chord::key(Key::Enter), false));
-        assert_eq!(InputSource::Keyboard.back(false), glyphs::chord(Chord::key(Key::Escape), false));
+        assert_eq!(
+            InputSource::Keyboard.go(false),
+            glyphs::chord(Chord::key(Key::Enter), false)
+        );
+        assert_eq!(
+            InputSource::Keyboard.back(false),
+            glyphs::chord(Chord::key(Key::Escape), false)
+        );
     }
 }

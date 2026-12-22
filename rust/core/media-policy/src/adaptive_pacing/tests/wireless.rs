@@ -430,3 +430,40 @@ fn wireless_unknown_link_preserves_hold_across_queue_and_stale_ping_transitions(
     assert_eq!(step.reason, PacingReason::QueueDelay);
     assert_eq!(step.new_bps, cap - cap / 8);
 }
+
+#[test]
+fn clean_wireless_recovery_revisits_proven_headroom_but_recurring_loss_holds() {
+    for recurring in [false, true] {
+        let mut stream = Stream::fresh(true);
+        stream.pacing.set_wireless_unknown_link(true);
+        let ceiling = 160_000_000;
+        for _ in 0..24 {
+            stream.pacing.rate(FAST, DEMAND, 40_000);
+            stream.healthy();
+        }
+        assert_eq!(stream.pacing.current(), ceiling);
+        for i in 0..64 {
+            if i < 2 || (recurring && i % 10 == 0) {
+                // 5% of 2,000 packets each half second.
+                for frame in stream.last + 1..=stream.last + 20 {
+                    stream.report(
+                        frame,
+                        stream.last + 30,
+                        Block::Recovered { lost: 5, data: 100 },
+                    );
+                }
+            }
+            let step = stream.healthy();
+            if i >= 2 && (recurring || i < 18) {
+                assert!(step.is_none());
+            }
+            if let Some((old, new)) = step {
+                assert!(new <= old + old / 20);
+            }
+        }
+        assert_eq!(
+            stream.pacing.current(),
+            if recurring { 62_500_000 } else { ceiling }
+        );
+    }
+}

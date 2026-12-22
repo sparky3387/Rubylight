@@ -9,6 +9,7 @@
     <string name="stream_presets_help_title">Info zu Vorgaben</string>
     <string name="settings_version">Version %1$s</string>
     <string name="settings_source">Quellcode und Lizenzen</string>
+    <string name="settings_support_development">Entwicklung unterstützen</string>
     <string name="settings_csv_summary">Exportiert die letzten Latenz-Benchmark-Ergebnisse als CSV-Datei.</string>
     <string name="host_profile_footer">Speichere die Stream-Einstellungen vor dem Verlassen. Den Displaymodus speicherst du separat mit Displaymodus speichern in seinem Dialog. Änderungen gelten ab dem nächsten Stream.</string>
     <string name="stream_overlay_menu">Leistungsanzeige</string>

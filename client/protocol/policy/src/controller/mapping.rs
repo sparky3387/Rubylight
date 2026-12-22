@@ -175,45 +175,6 @@ pub fn key_code_to_controller_flag(key_code: i32, scan_code: i32, has_paddles: b
     }
 }
 
-/// Whether `key_code` (or paddle scancode) is handled as a gamepad button up/down event.
-pub fn is_handled_gamepad_key(key_code: i32, scan_code: i32, has_paddles: bool) -> bool {
-    matches!(
-        key_code,
-        keycode::BUTTON_MODE
-            | keycode::BUTTON_START
-            | keycode::MENU
-            | keycode::BACK
-            | keycode::BUTTON_SELECT
-            | keycode::DPAD_LEFT
-            | keycode::DPAD_RIGHT
-            | keycode::DPAD_UP
-            | keycode::DPAD_DOWN
-            | keycode::DPAD_UP_LEFT
-            | keycode::DPAD_UP_RIGHT
-            | keycode::DPAD_DOWN_LEFT
-            | keycode::DPAD_DOWN_RIGHT
-            | keycode::BUTTON_B
-            | keycode::DPAD_CENTER
-            | keycode::BUTTON_A
-            | keycode::BUTTON_X
-            | keycode::BUTTON_Y
-            | keycode::BUTTON_L1
-            | keycode::BUTTON_R1
-            | keycode::BUTTON_THUMBL
-            | keycode::BUTTON_THUMBR
-            | keycode::MEDIA_RECORD
-            | keycode::BUTTON_1
-            | keycode::BUTTON_L2
-            | keycode::BUTTON_R2
-            | keycode::TARGET_TOUCHPAD
-            | keycode::TARGET_MISC
-            | keycode::TARGET_PADDLE1
-            | keycode::TARGET_PADDLE2
-            | keycode::TARGET_PADDLE3
-            | keycode::TARGET_PADDLE4
-    ) || (key_code == keycode::UNKNOWN && has_paddles && matches!(scan_code, 0x2c4..=0x2c7))
-}
-
 /// Swaps Nintendo/Xbox face buttons (`A<->B`, `X<->Y`).
 pub fn flip_face_buttons(key_code: i32) -> i32 {
     match key_code {

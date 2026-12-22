@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="settings_global_context">Padrões para todos os PCs. Cada PC pode usar suas próprias configurações de transmissão.</string>
-    <string name="settings_changes_saved">As alterações são salvas automaticamente</string>
     <string name="settings_search_results">Resultados da pesquisa</string>
     <string name="settings_back_to_search">Voltar aos resultados da pesquisa</string>
     <string name="settings_back_to_overview">Voltar às configurações</string>

@@ -5,6 +5,10 @@ import com.limelight.LimeLog;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 
+/**
+ * Host application entry parsed from {@code /applist} carrying display metadata, store IDs,
+ * box-art cache key, and stream or control-tile role.
+ */
 public class NvApp {
     public enum Role { STREAM, REMOTE_MONITOR, INPUT_ONLY }
     public enum Control { NONE, RESUME, DISCONNECT_MONITOR, DISCONNECT_INPUT, TERMINATE, MONITOR, INPUT, RUNNING_GAME }

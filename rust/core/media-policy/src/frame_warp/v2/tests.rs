@@ -479,3 +479,555 @@ fn a_version_1_prior_reads_and_a_version_2_one_round_trips() {
     });
     assert_eq!(host.prior_v2().unwrap().gyro_gain, None);
 }
+
+#[test]
+fn fifteen_seconds_of_stillness_preserves_v2_lock_and_avoids_twitch_gain_jump() {
+    let (gain, lag) = (-0.12, 48_000u64);
+    let turn_end = 1_500_000u64;
+    let still_end = 17_000_000u64;
+    let history = mouse_turns(turn_end);
+    let mut inputs = mouse_inputs(turn_end);
+    // Small single-count twitch after 15.5 seconds of complete stillness.
+    inputs.push((still_end + 10_000, Input::Mouse(2, 0)));
+    let mut stream = Stream::new(request(None, 0), inputs);
+
+    let offset = |t: u64| {
+        let clamped = t.saturating_sub(lag).min(turn_end);
+        let (x, y) = history.mouse_at(clamped);
+        let mut out = [gain * x as f64, gain * y as f64];
+        // Inject an opposite-sign noisy measurement right after the post-stillness twitch.
+        if t >= still_end + lag + 10_000 {
+            out[0] += 2.0;
+        }
+        out
+    };
+
+    // Lock over initial turns.
+    stream.run(turn_end, &offset, |_| None);
+    let locked_model = stream.model();
+    assert!(locked_model.mouse_locked, "{locked_model:?}");
+    assert!(near(locked_model.mouse_gain[0], gain * SCALE, 0.05));
+
+    // Stream 15.5 seconds of stillness + post-stillness noisy twitch.
+    stream.run(still_end + 200_000, &offset, |_| None);
+    let v2 = stream.host.v2().expect("v2 active");
+    assert!(v2.any_locked(), "lock dropped during stillness");
+    assert!(v2.locked_fits()[0].is_some(), "mouse lock dropped");
+    assert!(
+        stream.meta().confidence() > 0.9,
+        "confidence dropped during stillness: {:?}",
+        stream.meta()
+    );
+    let final_model = stream.model();
+    assert!(final_model.mouse_locked, "{final_model:?}");
+    assert!(
+        near(final_model.mouse_gain[0], gain * SCALE, 0.08),
+        "gain exploded after stillness twitch: {final_model:?}"
+    );
+}
+
+#[test]
+fn staged_chunks_and_lens_offload_matches_synchronous_learning_for_stick_and_gyro() {
+    let (stick_gain, stick_lag, curve) = (-55.0, 32_000u64, (0.15f32, 1.0f32));
+    let (gyro_gain, gyro_lag) = (-105.0, 44_000u64);
+    let end = 1_600_000u64;
+
+    let stick_hist = stick_flicks(end + 200_000);
+    let axes = GyroAxes {
+        yaw: YawSource::Auto,
+        ..GyroAxes::default()
+    };
+    let mut gyro_hist = GyroHistory::new(Some(0), axes);
+    gyro_turns(end + 200_000, false, &mut |n, k, xyz, t| {
+        gyro_hist.on_motion(n, k, xyz, t);
+    });
+
+    let mut inputs: Vec<(u64, Input)> = stick_states(end + 200_000)
+        .into_iter()
+        .map(|(t, s)| (t, Input::Stick(s)))
+        .collect();
+    inputs.extend(gyro_inputs(end + 200_000, false));
+    inputs.sort_by_key(|(t, _)| *t);
+
+    let offset = |t: u64| {
+        let s = stick_hist.stick_integral(0, t.saturating_sub(stick_lag), curve.0, curve.1);
+        let g = gyro_hist.angle(0, t.saturating_sub(gyro_lag), false);
+        [
+            stick_gain * s[0] + gyro_gain * g[0],
+            stick_gain * s[1] + gyro_gain * g[1],
+        ]
+    };
+
+    let mut sync_stream = Stream::new(request(Some(YawSource::Auto), 0), inputs.clone());
+    sync_stream.run(end, &offset, |_| None);
+
+    // Run identical inputs through `stage_measured` + `fit_job` + `publish_fit` (the production
+    // lock-free worker pattern).
+    let mut staged_host = FrameWarpHost::new(PICTURE);
+    assert_eq!(
+        staged_host.on_request(&request(Some(YawSource::Auto), 0).encode()),
+        Some(true)
+    );
+    let mut next = 0usize;
+    let mut last: Option<(u64, [f64; 2])> = None;
+    let mut t = FIRST_CAPTURE_US;
+    let mut jobs_run = 0usize;
+    while t < end {
+        while let Some(&(at, input)) = inputs.get(next).filter(|(at, _)| *at <= t) {
+            match input {
+                Input::Mouse(dx, dy) => staged_host.on_mouse(dx, dy, at),
+                Input::Stick(stick) => staged_host.on_controller(0, stick, at),
+                Input::Gyro(xyz) => staged_host.on_motion(0, GYRO_KIND, xyz, at),
+            }
+            next += 1;
+        }
+        let cur = offset(rendered(t));
+        if let Some((t0, before)) = last {
+            let moved = [cur[0] - before[0], cur[1] - before[1]];
+            let measured = Measured {
+                size: staged_host.thumbnail,
+                at_us: t,
+                shift: Some((t0, Motion::uniform(moved[0] as f32, moved[1] as f32, 0.9))),
+                resets: staged_host.resets.thumbnail,
+                scene: None,
+            };
+            let locked_before = staged_host.v2().unwrap().locked_fits();
+            assert!(staged_host.stage_measured(&measured, t));
+            // Staging alone never mutates the learners synchronously under the lock.
+            assert_eq!(staged_host.v2().unwrap().locked_fits(), locked_before);
+            if let Some(job) = staged_host.fit_job(t) {
+                let fitted = job.run();
+                staged_host.publish_fit(fitted);
+                jobs_run += 1;
+            }
+        }
+        last = Some((t, cur));
+        let _ = staged_host.take_model();
+        t += FRAME_US;
+    }
+
+    assert!(jobs_run > 0, "staged chunks must drive FitJob runs");
+    let sync_fits = sync_stream.host.v2().unwrap().locked_fits();
+    let staged_fits = staged_host.v2().unwrap().locked_fits();
+    assert!(
+        staged_fits[1].is_some(),
+        "stick failed to lock: {staged_fits:?}"
+    );
+    assert!(
+        staged_fits[2].is_some(),
+        "gyro failed to lock: {staged_fits:?}"
+    );
+    let (sync_s, staged_s) = (sync_fits[1].unwrap(), staged_fits[1].unwrap());
+    let (sync_g, staged_g) = (sync_fits[2].unwrap(), staged_fits[2].unwrap());
+    assert!(
+        (staged_s.gain[0] - sync_s.gain[0]).abs() < 1e-9,
+        "{staged_s:?} vs {sync_s:?}"
+    );
+    assert_eq!(staged_s.lag_us, sync_s.lag_us);
+    assert!(
+        (staged_g.gain[0] - sync_g.gain[0]).abs() < 1e-9,
+        "{staged_g:?} vs {sync_g:?}"
+    );
+    assert_eq!(staged_g.lag_us, sync_g.lag_us);
+}
+
+#[test]
+fn v2_rescale_scales_thumbnail_gains_by_thumbnail_ratio_not_picture_ratio() {
+    let req = RequestV2::new(FrameWarpRequest {
+        enabled: true,
+        controller: Some(0),
+        mask_max_width: 480,
+        lens: true,
+    });
+    let mut learners = V2Learners::new(&req, [1920.0, 1080.0], [256.0, 144.0]);
+    assert_eq!(learners.thumb, [256.0, 144.0]);
+
+    // Picture-only change (1080p -> 4K) preserves tracked thumbnail scale `[256, 144]`.
+    learners.rescale([3840.0, 2160.0], [256.0, 144.0]);
+    assert_eq!(learners.thumb, [256.0, 144.0]);
+
+    // Thumbnail change (256x144 -> 128x72) updates `thumb` independently of picture size.
+    learners.rescale([3840.0, 2160.0], [128.0, 72.0]);
+    assert_eq!(learners.thumb, [128.0, 72.0]);
+
+    // FrameWarpHost initializes v2_thumb dynamically on measured thumbnails and rescales cleanly.
+    let mut host = FrameWarpHost::new((1920, 1080));
+    host.set_prior(Prior {
+        mouse_gain: Some([1.0, 1.0]),
+        mouse_lag_us: Some(20_000),
+        focal: Some(960.0),
+        picture_width: 1920,
+        picture_height: 1080,
+        ..Prior::default()
+    });
+    assert_eq!(host.on_request(&req.encode()), Some(true));
+    assert!(host.take_model().is_some());
+    host.on_mouse(60, 0, 0);
+    assert!(host.on_measured(
+        &Measured {
+            size: (256, 144),
+            at_us: 16_667,
+            shift: Some((
+                0,
+                Motion {
+                    dx: 60.0 * 256.0 / 1920.0,
+                    dy: 0.0,
+                    confidence: 0.95,
+                    cells: [None; crate::frame_warp::motion::CELLS],
+                }
+            )),
+            resets: host.resets.thumbnail,
+            scene: None,
+        },
+        16_667
+    ));
+    assert_eq!(host.v2_thumb(), [256.0, 144.0]);
+    for i in 2..=12u64 {
+        let t = i * 16_667;
+        host.on_mouse(60, 0, t - 20_000);
+        assert!(host.on_measured(
+            &Measured {
+                size: (128, 72),
+                at_us: t,
+                shift: Some((
+                    t - 16_667,
+                    Motion {
+                        dx: 60.0 * 128.0 / 1920.0,
+                        dy: 0.0,
+                        confidence: 0.95,
+                        cells: [None; crate::frame_warp::motion::CELLS],
+                    }
+                )),
+                resets: host.resets.thumbnail,
+                scene: None,
+            },
+            t
+        ));
+    }
+    assert_eq!(host.v2_thumb(), [128.0, 72.0]);
+    if let Some(job) = host.fit_job(300_000) {
+        host.publish_fit(job.run());
+    }
+    let decoded = Model::decode(&host.take_model().expect("model after thumb resize"))
+        .expect("valid v2 model");
+    assert!(
+        (decoded.mouse_gain[0] - 1.0).abs() < 0.05,
+        "mouse_gain should stay ~1.0 after 256x144 -> 128x72 thumb rescale, got {:?}",
+        decoded.mouse_gain
+    );
+}
+
+#[test]
+fn prior_v2_rescales_and_saves_newly_locked_fits_across_resolution_change() {
+    let saved = PriorV2 {
+        base: Prior {
+            mouse_gain: Some([-0.12, -0.12]),
+            mouse_lag_us: Some(48_000),
+            focal: Some(960.0),
+            picture_width: 1920,
+            picture_height: 1080,
+            ..Prior::default()
+        },
+        gyro_gain: Some([-400.0, -400.0]),
+        gyro_lag_us: Some(40_000),
+        gyro_yaw_z: Some(true),
+        confident_at: None,
+    };
+    let inputs = stick_states(1_600_000)
+        .into_iter()
+        .map(|(t, s)| (t, Input::Stick(s)))
+        .collect();
+    let mut stream = Stream::new(request(None, 0), inputs);
+    stream.host.set_picture((3840, 2160), (0, 0, 3840, 2160));
+    stream.host.set_prior_v2(saved);
+
+    let stick_hist = stick_flicks(1_800_000);
+    let (stick_gain, stick_lag) = (-110.0, 36_000u64);
+    let offset = |t: u64| {
+        let s = stick_hist.stick_integral(0, t.saturating_sub(stick_lag), 0.15, 1.0);
+        [stick_gain * s[0], stick_gain * s[1]]
+    };
+    stream.run(1_500_000, &offset, |_| None);
+
+    assert!(
+        stream.host.v2().unwrap().locked_fits()[1].is_some(),
+        "v2 stick fit should lock"
+    );
+    let updated = stream.host.prior_v2().expect("prior_v2 present");
+    assert_eq!(
+        (updated.base.picture_width, updated.base.picture_height),
+        (3840, 2160)
+    );
+    assert!(
+        updated.base.stick_gain.is_some(),
+        "newly learned stick fit must not be discarded across resolution change"
+    );
+    assert!(
+        (updated.base.mouse_gain.unwrap()[0] - (-0.24)).abs() < 1e-4,
+        "saved mouse gain must rescale from 1080p to 4K: {:?}",
+        updated.base.mouse_gain
+    );
+    assert!(
+        (updated.base.focal.unwrap() - 1920.0).abs() < 1e-2,
+        "saved focal length must rescale from 1080p to 4K: {:?}",
+        updated.base.focal
+    );
+    assert!(
+        (updated.gyro_gain.unwrap()[0] - (-800.0)).abs() < 1e-2,
+        "saved gyro gain must rescale from 1080p to 4K: {:?}",
+        updated.gyro_gain
+    );
+}
+
+#[test]
+fn scene_cut_clears_omega_and_camera_moving_without_corrupting_locked_gain() {
+    let (gain, lag) = (-0.12, 48_000u64);
+    let (mut stream, offset) = mouse_stream(2_500_000, gain, lag);
+    stream.run(1_200_000, &offset, |_| None);
+    let before = stream.model();
+    assert!(before.mouse_locked);
+    assert!(stream.host.camera_moving(stream.next_capture()));
+    assert_ne!(stream.meta().omega_mrad_s, [0, 0]);
+
+    // Inject a massive bogus motion spike on a scene cut frame.
+    let cut_at = stream.next_capture();
+    let prev = stream.last.unwrap().1;
+    let cut = Scene {
+        histogram: 0.05,
+        correlation: 0.0,
+    };
+    stream.capture(cut_at, [prev[0] + 180.0, prev[1] - 90.0], Some(cut));
+
+    assert!(
+        !stream.host.camera_moving(cut_at),
+        "scene cut must clear camera_moving so GPU HUD pass does not compare across scenes"
+    );
+    assert_eq!(
+        stream.meta().omega_mrad_s,
+        [0, 0],
+        "scene cut must zero stale camera omega"
+    );
+    assert!(stream.meta().has(meta_flags::SCENE_CUT));
+    assert!(
+        stream.meta().confidence() < 0.1,
+        "scene cut drops confidence immediately"
+    );
+    // Locked gain must stay untouched by the bogus cross-scene motion.
+    let after = stream.model();
+    assert!(after.mouse_locked);
+    assert!(
+        (after.mouse_gain[0] - before.mouse_gain[0]).abs() < 1e-3,
+        "gain changed across scene cut: {before:?} -> {after:?}"
+    );
+}
+
+#[test]
+fn moving_mouse_in_cursor_visible_menu_preserves_locked_gain_and_resumes_cleanly() {
+    let (gain, lag) = (-0.12, 48_000u64);
+    let (mut stream, offset) = mouse_stream(4_000_000, gain, lag);
+    stream.run(1_200_000, &offset, |_| None);
+    let locked = stream.model();
+    assert!(locked.mouse_locked);
+    assert!(near(locked.mouse_gain[0], gain * SCALE, 0.05));
+
+    // Open a pause menu: OS pointer becomes visible and the player moves the mouse for 1.5 s
+    // while the 3D scene behind the menu stands completely still.
+    let menu_start = stream.next_capture();
+    let frozen = offset(rendered(menu_start));
+    stream.host.on_cursor(true);
+    stream.run(menu_start + 1_500_000, &|_| frozen, |_| None);
+
+    assert!(stream.meta().has(meta_flags::CURSOR_VISIBLE_PAUSE));
+    assert!(stream.meta().confidence() < 0.1);
+    assert!(
+        stream.host.v2().unwrap().locked_fits()[0].is_some(),
+        "locked mouse fit must stay frozen instead of being wiped by menu cursor motion"
+    );
+
+    // Close the pause menu: camera turns resume from the frozen world offset and confirm quickly.
+    let resume_at = stream.next_capture();
+    let resume_base = offset(rendered(resume_at));
+    stream.host.on_cursor(false);
+    stream.run(
+        resume_at + 400_000,
+        &|t| {
+            let cur = offset(t);
+            [
+                frozen[0] + (cur[0] - resume_base[0]),
+                frozen[1] + (cur[1] - resume_base[1]),
+            ]
+        },
+        |_| None,
+    );
+    assert!(
+        stream.meta().confidence() > 0.9,
+        "confidence must recover quickly after closing menu: {:?}",
+        stream.meta()
+    );
+    let resumed = stream.model();
+    assert!(resumed.mouse_locked);
+    assert!(
+        near(resumed.mouse_gain[0], gain * SCALE, 0.06),
+        "mouse gain drifted during menu visit: {resumed:?}"
+    );
+}
+
+#[test]
+fn portrait_stream_placement_respects_max_mask_edge_on_both_axes() {
+    let mut host = FrameWarpHost::new((1920, 3840));
+    let req = RequestV2::new(FrameWarpRequest {
+        enabled: true,
+        controller: None,
+        mask_max_width: 2048,
+        lens: true,
+    });
+    assert_eq!(host.on_request(&req.encode()), Some(true));
+    let placement = host.placement();
+    assert!(
+        placement.mask.0 <= rubylight_protocol::frame_warp::MAX_MASK_EDGE
+            && placement.mask.1 <= rubylight_protocol::frame_warp::MAX_MASK_EDGE,
+        "portrait mask exceeded protocol MAX_MASK_EDGE: {placement:?}"
+    );
+    assert_eq!(placement.mask, (960, 1920));
+}
+
+#[test]
+fn joint_stick_gyro_unlocks_on_zero_input_motion_and_discriminates_wrong_lags() {
+    let (stick_gain, gyro_gain, lag) = (-60.0, -110.0, 40_000u64);
+    let curve = (0.15f32, 1.0f32);
+    // Start with a 250 ms quiet lead-in before the simultaneous stick + gyro burst so wrong
+    // candidate lags (e.g. > 40 ms) genuinely see zero stick & gyro input while the true lag
+    // is excited — exercising `Excitation::ThisAxis` instead of returning `None`.
+    let burst_start = 250_000u64;
+    let active_end = 2_000_000u64;
+    let total_end = 3_500_000u64;
+
+    let mut inputs: Vec<(u64, Input)> = Vec::new();
+    let mut stick_hist = InputHistory::new(Some(0));
+    let axes = GyroAxes {
+        yaw: YawSource::Y,
+        ..GyroAxes::default()
+    };
+    let mut gyro_hist = GyroHistory::new(Some(0), axes);
+    inputs.push((0, Input::Stick((0, 0))));
+    inputs.push((0, Input::Gyro([0.0, 0.0, 0.0])));
+    stick_hist.on_controller(0, (0, 0), 0);
+    gyro_hist.on_motion(0, GYRO_KIND, [0.0, 0.0, 0.0], 0);
+    let mut t = burst_start;
+    while t <= active_end {
+        let sec = (t - burst_start) as f64 / 1e6;
+        // Independent frequencies keep stick and gyro non-collinear while both stay active.
+        // Gyro readings are in degrees per second (`GyroHistory::on_motion`).
+        let sx = (18_000.0 * (std::f64::consts::TAU * 1.3 * sec).sin() + 6_000.0) as i16;
+        let sy = (16_000.0 * (std::f64::consts::TAU * 0.9 * sec).cos()) as i16;
+        let pitch = (45.0 * (std::f64::consts::TAU * 1.7 * sec).sin()) as f32;
+        let yaw = (120.0 * (std::f64::consts::TAU * 2.1 * sec).cos() + 20.0) as f32;
+        inputs.push((t, Input::Stick((sx, sy))));
+        inputs.push((t, Input::Gyro([pitch, yaw, 0.0])));
+        stick_hist.on_controller(0, (sx, sy), t);
+        gyro_hist.on_motion(0, GYRO_KIND, [pitch, yaw, 0.0], t);
+        t += 4_000;
+    }
+    // Centre stick and zero gyro after `active_end`.
+    inputs.push((active_end + 4_000, Input::Stick((0, 0))));
+    inputs.push((active_end + 4_000, Input::Gyro([0.0, 0.0, 0.0])));
+    stick_hist.on_controller(0, (0, 0), active_end + 4_000);
+    gyro_hist.on_motion(0, GYRO_KIND, [0.0, 0.0, 0.0], active_end + 4_000);
+
+    // Total lag from input to capture is `lag` (feed `capture` directly with `t`, no extra
+    // render offset, so the true lag lands squarely on the 8 ms joint grid).
+    let active_offset = |t_us: u64| {
+        let s = stick_hist.stick_integral(0, t_us.saturating_sub(lag), curve.0, curve.1);
+        let g = gyro_hist.angle(0, t_us.saturating_sub(lag), false);
+        [
+            stick_gain * s[0] + gyro_gain * g[0],
+            stick_gain * s[1] + gyro_gain * g[1],
+        ]
+    };
+
+    let mut stream = Stream::new(request(Some(YawSource::Y), 0), inputs.clone());
+    let mut cap_t = FIRST_CAPTURE_US;
+    while cap_t < active_end {
+        stream.capture(cap_t, active_offset(cap_t), None);
+        cap_t += FRAME_US;
+    }
+
+    let v2 = stream.host.v2().expect("v2 active");
+    let joint = &v2.learners.as_ref().expect("learners present").joint_sg[0];
+    let s_fit = joint
+        .stick_locked_fit()
+        .expect("joint stick fit should lock during simultaneous stick+gyro motion");
+    let g_fit = joint
+        .gyro_locked_fit()
+        .expect("joint gyro fit should lock during simultaneous stick+gyro motion");
+    assert_eq!(s_fit.lag_us, lag, "joint stick lag mismatch: {s_fit:?}");
+    assert_eq!(g_fit.lag_us, lag, "joint gyro lag mismatch: {g_fit:?}");
+    assert!(
+        v2.stick_scratch.buffer_ptrs_and_caps().1 > 0,
+        "stick scratch buffers should be populated and retained across active chunks"
+    );
+
+    // Mouse interference guard: moving the mouse while stick & gyro are zero must still return
+    // `None` from the joint callback so mouse turns do not trigger false zero-input misses.
+    let mut mouse_guarded = Stream::new(request(Some(YawSource::Y), 0), inputs);
+    let mut mt = FIRST_CAPTURE_US;
+    while mt < active_end {
+        mouse_guarded.capture(mt, active_offset(mt), None);
+        mt += FRAME_US;
+    }
+    let guard_start = mouse_guarded.next_capture();
+    let guard_base = active_offset(guard_start);
+    let mut t_mouse = guard_start;
+    while t_mouse < guard_start + 500_000 {
+        mouse_guarded
+            .host
+            .on_mouse(30, 0, t_mouse.saturating_sub(lag));
+        let dt_s = (t_mouse - guard_start) as f64 / 1e6;
+        mouse_guarded.capture(t_mouse, [guard_base[0] + 180.0 * dt_s, guard_base[1]], None);
+        t_mouse += FRAME_US;
+    }
+    assert!(
+        mouse_guarded
+            .host
+            .v2()
+            .unwrap()
+            .learners
+            .as_ref()
+            .unwrap()
+            .joint_sg[0]
+            .stick_locked_fit()
+            .is_some(),
+        "mouse motion must remain guarded and must not unlock joint stick+gyro"
+    );
+
+    // Cutscene / camera-on-rails: stick and gyro are completely zero while the camera pans
+    // steadily. Passing `Some(([0.0; 2], [0.0; 2]))` lets `JointStickGyro::check` count
+    // `UNLOCK_MISSES` and unlock instead of staying stuck locked forever.
+    let rail_start = stream.next_capture() + 250_000;
+    let rail_base = active_offset(active_end);
+    let mut t_rail = stream.next_capture();
+    while t_rail < total_end {
+        let pos = if t_rail < rail_start {
+            rail_base
+        } else {
+            let dt_s = (t_rail - rail_start) as f64 / 1e6;
+            [rail_base[0] + 200.0 * dt_s, rail_base[1] + 90.0 * dt_s]
+        };
+        stream.capture(t_rail, pos, None);
+        t_rail += FRAME_US;
+    }
+    let joint_after = &stream
+        .host
+        .v2()
+        .unwrap()
+        .learners
+        .as_ref()
+        .unwrap()
+        .joint_sg[0];
+    assert!(
+        joint_after.stick_locked_fit().is_none() && joint_after.gyro_locked_fit().is_none(),
+        "joint stick+gyro must unlock during zero-input camera-on-rails motion: stick={:?} gyro={:?}",
+        joint_after.stick_locked_fit(),
+        joint_after.gyro_locked_fit()
+    );
+}

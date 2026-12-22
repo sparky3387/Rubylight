@@ -18,6 +18,7 @@ import android.preference.PreferenceScreen;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -49,13 +50,14 @@ import com.limelight.utils.ServerHelper;
 import com.limelight.utils.ShortcutHelper;
 import com.limelight.utils.UiHelper;
 
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Objects;
 
 /**
  * One PC's settings, titled with its name: its own stream values, its display, its connection
- * and its host. Each stream value is either this PC's own or "Same as all PCs", which follows the
- * main Stream settings and the profile in use, so a change there reaches every PC that doesn't set
- * it. Save keeps the stream values; the other rows act at once.
+ * and its host. A custom stream value belongs to this PC. Other values follow the profile in use
+ * or the main settings. Save keeps the stream values. The other rows act at once.
  *
  * The same stream rows edit a named profile's values and one game's values (see {@link Mode});
  * a value not set there comes from the layers below it ({@link StreamLayers}).
@@ -76,6 +78,8 @@ public class HostStreamSettings extends NightjarActivity {
     static final String EXTRA_FOCUS_KEY = "focus_key";
     /** The first of the network tests, as Settings' Network tests row opens them. */
     static final String NETWORK_TESTS_ROW = "connection_test";
+    private static final String STATE_DETAILS_OPEN = "details_open";
+    private static final String STATE_MORE_VIDEO = "more_video";
 
     /** Whose values this screen edits. */
     enum Mode { PC, PROFILE, GAME }
@@ -114,6 +118,8 @@ public class HostStreamSettings extends NightjarActivity {
     AlertDialog editorDialog;
     Bundle restoredEditor;
     String restoredEditorKey;
+    private boolean detailsOpen;
+    private boolean moreVideo;
 
     private final ServiceConnection managerConnection = new ServiceConnection() {
         @Override
@@ -219,9 +225,15 @@ public class HostStreamSettings extends NightjarActivity {
             restoredEditorKey = state.getString("editor_key");
             restoredEditor = state.getBundle("editor_state");
             frontendExporter.restoreState(state);
+        } else {
+            frontendExporter.bind();
+        }
+        if (state != null) {
+            detailsOpen = state.getBoolean(STATE_DETAILS_OPEN);
+            moreVideo = state.getBoolean(STATE_MORE_VIDEO);
         }
         setContentView(R.layout.activity_host_stream_settings);
-        com.limelight.ui.NightSkyView.behind(this);
+        StreamSettingsChrome.installPlainBackground(this);
         String title = mode == Mode.PROFILE ? profiles.name(profileId) : mode == Mode.GAME ? appName : computer.displayName();
         setTitle(title);
         MaterialToolbar toolbar = TopAppBar.configure(this, R.id.host_profile_toolbar, title, R.menu.host_profile);
@@ -235,14 +247,27 @@ public class HostStreamSettings extends NightjarActivity {
             }
         });
         toolbar.setOnMenuItemClickListener(item -> {
-            new NavigationDialogBuilder(this).setTitle(mode == Mode.PROFILE ? R.string.profiles_title :
+            String message;
+            if (mode == Mode.PROFILE) message = getString(R.string.profile_settings_explanation);
+            else if (mode == Mode.GAME) message = getString(R.string.game_settings_explanation);
+            else message = getString(R.string.settings_scope_pc) + "\n\n" + getString(R.string.profiles_order_no_mobile);
+            UiHelper.showDialog(this, new NavigationDialogBuilder(this).setTitle(mode == Mode.PROFILE ? R.string.profiles_title :
                             mode == Mode.GAME ? R.string.game_settings_title : R.string.pc_settings_title)
-                    .setMessage(mode == Mode.PROFILE ? R.string.profile_settings_explanation :
-                            mode == Mode.GAME ? R.string.game_settings_explanation : R.string.host_profile_explanation)
-                    .setPositiveButton(android.R.string.ok, null).show();
+                    .setMessage(message)
+                    .setPositiveButton(android.R.string.ok, null).create());
             return true;
         });
-        findViewById(R.id.host_profile_save).setOnClickListener(v -> {
+        View save = findViewById(R.id.host_profile_save);
+        if (getResources().getConfiguration().screenWidthDp >= 600) {
+            // A short landscape window should not lose a second row of settings when the draft appears.
+            LinearLayout footer = findViewById(R.id.host_profile_footer);
+            footer.setOrientation(LinearLayout.HORIZONTAL);
+            LinearLayout.LayoutParams status = (LinearLayout.LayoutParams) findViewById(R.id.host_profile_status).getLayoutParams();
+            status.width = 0;
+            status.weight = 1;
+            save.getLayoutParams().width = ViewGroup.LayoutParams.WRAP_CONTENT;
+        }
+        save.setOnClickListener(v -> {
             saveOwn();
             Toast.makeText(this, mode != Mode.PC ? R.string.layers_saved :
                     overrides.isEmpty() ? R.string.host_profile_reset_done : R.string.host_profile_saved,
@@ -363,6 +388,7 @@ public class HostStreamSettings extends NightjarActivity {
     @Override
     protected void onDestroy() {
         super.onDestroy();
+        frontendExporter.destroy();
         hostActions.destroy();
         stopPolling();
         if (managerBound) {
@@ -561,6 +587,8 @@ public class HostStreamSettings extends NightjarActivity {
     protected void onSaveInstanceState(Bundle state) {
         super.onSaveInstanceState(state);
         if (overrides != null) state.putString("draft", overrides.serialize());
+        state.putBoolean(STATE_DETAILS_OPEN, detailsOpen);
+        state.putBoolean(STATE_MORE_VIDEO, moreVideo);
         frontendExporter.saveState(state);
         if (editorDialog != null && editorDialog.isShowing()) {
             state.putString("editor_key", editorKey);
@@ -572,19 +600,44 @@ public class HostStreamSettings extends NightjarActivity {
         HostStreamSettings activity;
         private PreferenceCategory connection;
         private PreferenceCategory host;
+        private PreferenceCategory video;
+        private FoldPreference scope;
+        private FoldPreference more;
+        private final Map<String, HostStreamRow> advanced = new LinkedHashMap<>();
+
+        // Like the main settings screen, keep folded rows available to summary and capability updates.
+        @Override
+        public Preference findPreference(CharSequence key) {
+            Preference visible = super.findPreference(key);
+            return visible != null ? visible : advanced.get(key.toString());
+        }
+
+        HostStreamRow setting(String key) {
+            return (HostStreamRow) findPreference(key);
+        }
 
         @Override
         public void onActivityCreated(Bundle state) {
             super.onActivityCreated(state);
             activity = (HostStreamSettings) getActivity();
-            buildPreferenceScreen();
-            View root = getView();
-            View list = root == null ? null : root.findViewById(android.R.id.list);
             String focus = state == null ? activity.getIntent().getStringExtra(EXTRA_FOCUS_KEY) : null;
+            buildPreferenceScreen();
+            if (focus != null && advanced.containsKey(focus)) {
+                activity.moreVideo = true;
+                placeVideoRows();
+            }
+            View root = getView();
+            ListView list = root == null ? null : root.findViewById(android.R.id.list);
             if (list != null) list.post(() -> {
-                int position = focus != null && list instanceof ListView ?
-                        StreamSettings.RootFragment.positionOf((ListView) list, focus) : -1;
-                if (position >= 0) ((ListView) list).setSelection(position);
+                int position = StreamSettings.RootFragment.positionOf(list, focus);
+                if (position >= 0) list.setSelection(position);
+                else if (state == null && !list.isInTouchMode()) {
+                    // Start a remote on a setting. One Up still reaches the scope explanation.
+                    int first = StreamSettings.RootFragment.positionOf(list,
+                            activity.mode == Mode.GAME ? "preset" : "resolution");
+                    View row = list.getChildAt(first - list.getFirstVisiblePosition());
+                    if (first >= 0) list.setSelectionFromTop(first, row == null ? 0 : row.getTop());
+                }
                 if (!list.isInTouchMode() && !list.hasFocus()) list.requestFocus();
             });
         }
@@ -644,33 +697,64 @@ public class HostStreamSettings extends NightjarActivity {
             setPreferenceScreen(screen);
             connection = null;
             host = null;
-            PreferenceCategory stream = category(screen, R.string.settings_section_video);
+            advanced.clear();
+            scope = new FoldPreference(activity, null) {
+                @Override
+                protected void onBindView(View view) {
+                    super.onBindView(view);
+                    String action = getString(isExpanded() ? R.string.settings_hide_details : R.string.settings_show_details);
+                    view.setContentDescription(getTitle() + ", " + action + "\n" + getSummary());
+                }
+            };
+            scope.setKey("scope");
+            scope.setLayoutResource(R.layout.settings_host_fold);
+            scope.setOnPreferenceClickListener(row -> {
+                activity.detailsOpen = !activity.detailsOpen;
+                renderScope();
+                return true;
+            });
+            screen.addPreference(scope);
+            video = category(screen, R.string.settings_section_video);
             if (activity.mode == Mode.GAME) {
-                row(stream, "preset", R.string.game_preset_title, this::showPreset);
+                row(video, "preset", R.string.game_preset_title, this::showPreset);
             }
-            row(stream, "resolution", R.string.title_resolution_list, this::showResolution);
-            row(stream, "refresh", R.string.title_fps_list, () -> showNumber("refresh", R.string.host_profile_refresh));
-            row(stream, "bitrate", R.string.title_seekbar_bitrate, () -> showNumber("bitrate", R.string.host_profile_bitrate));
-            row(stream, "codec", R.string.title_video_format, this::showCodec);
-            row(stream, "upscaling", R.string.title_upscaling, this::showUpscaling);
-            row(stream, "sharpness", R.string.title_upscaling_sharpness, this::showSharpness);
-            row(stream, "hdr", R.string.title_enable_hdr, () -> showSwitch("hdr", R.string.title_enable_hdr));
+            row(video, "resolution", R.string.title_resolution_list, this::showResolution);
+            row(video, "refresh", R.string.title_fps_list, this::showRefresh);
+            row(video, "bitrate", R.string.title_seekbar_bitrate, () -> showNumber("bitrate", R.string.host_profile_bitrate));
+            row(video, "hdr", R.string.title_enable_hdr, () -> showSwitch("hdr", R.string.title_enable_hdr));
+
+            more = new FoldPreference(activity, null);
+            more.setKey(STATE_MORE_VIDEO);
+            more.setLayoutResource(R.layout.settings_host_fold);
+            more.setOnPreferenceClickListener(row -> {
+                activity.moreVideo = !activity.moreVideo;
+                placeVideoRows();
+                return true;
+            });
+            video.addPreference(more);
+            int start = video.getPreferenceCount();
+            row(video, "codec", R.string.title_video_format, this::showCodec);
+            row(video, "upscaling", R.string.title_upscaling, this::showUpscaling);
+            row(video, "sharpness", R.string.title_upscaling_sharpness, this::showSharpness);
             if (HdrPolicy.hasHdr10(HdrPolicy.displayHdrTypes(activity.getWindowManager().getDefaultDisplay()))) {
-                row(stream, "hdr_format", R.string.title_hdr_format, this::showHdrFormat);
+                row(video, "hdr_format", R.string.title_hdr_format, this::showHdrFormat);
             }
-            row(stream, "vrr", R.string.title_vrr, this::showVrr);
-            row(stream, "pacing", R.string.title_frame_pacing, this::showPacing);
-            row(stream, "yuv444", R.string.title_sharp_color, () -> showSwitch("yuv444", R.string.title_sharp_color));
-            row(stream, "full_range", R.string.title_full_range, () -> showSwitch("full_range", R.string.title_full_range));
+            if (DisplayFrameRatePolicy.vrrOffered(activity)) {
+                row(video, "vrr", R.string.title_vrr, this::showVrr);
+            }
+            row(video, "pacing", R.string.title_frame_pacing, this::showPacing);
+            row(video, "yuv444", R.string.title_sharp_color, () -> showSwitch("yuv444", R.string.title_sharp_color));
+            row(video, "full_range", R.string.title_full_range, () -> showSwitch("full_range", R.string.title_full_range));
+            row(video, "vulkan_render", R.string.title_vulkan_render, () -> showSwitch("vulkan_render", R.string.title_vulkan_render));
             if (activity.showsEnhancement(HostCapabilities.RTX_HDR)) {
-                row(stream, "rtx_hdr", R.string.title_rtx_hdr, () -> showEnhancement(HostStreamProfile.Field.RTX_HDR, R.string.title_rtx_hdr));
+                row(video, "rtx_hdr", R.string.title_rtx_hdr, () -> showEnhancement(HostStreamProfile.Field.RTX_HDR, R.string.title_rtx_hdr));
             }
             if (activity.showsEnhancement(HostCapabilities.RTX_VIDEO)) {
-                row(stream, "rtx_video", R.string.title_rtx_video, () -> showEnhancement(HostStreamProfile.Field.RTX_VIDEO, R.string.title_rtx_video));
+                row(video, "rtx_video", R.string.title_rtx_video, () -> showEnhancement(HostStreamProfile.Field.RTX_VIDEO, R.string.title_rtx_video));
             }
             boolean pc = activity.mode == Mode.PC;
-            int reset = pc ? R.string.host_profile_reset : R.string.layers_reset;
-            row(stream, "reset", reset, () -> UiHelper.showDialog(activity,
+            int reset = R.string.settings_reset_overrides;
+            row(video, "reset", reset, () -> UiHelper.showDialog(activity,
                     new NavigationDialogBuilder(activity).startOnCancel().setTitle(reset)
                             .setMessage(pc ? R.string.settings_profile_reset_message : R.string.layers_reset_message)
                             .setPositiveButton(reset, (dialog, which) -> {
@@ -678,6 +762,14 @@ public class HostStreamSettings extends NightjarActivity {
                                 updateSummaries();
                             }).setNegativeButton(android.R.string.cancel, null).create()));
 
+            for (int i = start; i < video.getPreferenceCount(); i++) {
+                HostStreamRow row = (HostStreamRow) video.getPreference(i);
+                advanced.put(row.getKey(), row);
+            }
+
+            // Keep Reset directly below the scope explanation when the draft has changes.
+            advanced.get("reset").setOrder(-1);
+            if (pc) connection = category(screen, R.string.pc_settings_connection);
             boolean displayModes = pc && HostStreamProfileSummary.gate(activity, HostCapabilities.Feature.HOST_DISPLAY_MODES).isVisible();
             boolean virtualDisplay = activity.mode != Mode.PROFILE
                     && HostStreamProfileSummary.gate(activity, HostCapabilities.Feature.VIRTUAL_DISPLAY).isVisible();
@@ -701,19 +793,57 @@ public class HostStreamSettings extends NightjarActivity {
             PreferenceCategory audio = category(screen, R.string.settings_section_audio);
             row(audio, "host_audio", R.string.title_checkbox_host_audio,
                     () -> showSwitch("host_audio", R.string.title_checkbox_host_audio));
+            row(audio, "mute_audio", R.string.title_checkbox_mute_audio,
+                    () -> showSwitch("mute_audio", R.string.title_checkbox_mute_audio));
             PreferenceCategory controller = category(screen, R.string.settings_section_controller);
             row(controller, "emulated_controller", R.string.title_list_emulated_controller, this::showEmulatedController);
             if (pc) {
-                connection = category(screen, R.string.pc_settings_connection);
                 host = category(screen, R.string.pc_settings_host);
                 showActions();
             }
-            Preference footer = new Preference(activity);
-            footer.setLayoutResource(R.layout.settings_preference);
-            footer.setSummary(pc ? R.string.host_profile_footer : R.string.layers_footer);
-            footer.setSelectable(false);
-            screen.addPreference(footer);
             updateSummaries();
+        }
+
+        /** The whole sentence unfolds the explanation. Both scroll with the list, even at large text sizes. */
+        private void renderScope() {
+            if (activity.mode == Mode.PROFILE) {
+                int count = activity.overrides.count();
+                scope.setTitle(count == 0 ? getString(R.string.settings_using_main)
+                        : getResources().getQuantityString(R.plurals.profiles_values_count, count, count));
+            } else {
+                scope.setTitle(activity.mode == Mode.PC ? R.string.settings_scope_pc : R.string.settings_scope_game);
+            }
+            scope.setExpanded(activity.detailsOpen);
+            scope.setSummary(getString(R.string.settings_only_changes) + (activity.detailsOpen
+                    ? "\n\n" + getString(R.string.profiles_order_no_mobile) + "\n\n"
+                    + getString(activity.mode == Mode.PC ? R.string.host_profile_footer : R.string.layers_footer) : ""));
+        }
+
+        /** Only values from main settings fold away. A profile, a PC and this draft all stay visible. */
+        private void placeVideoRows() {
+            int hidden = 0;
+            boolean foldColor = setting("yuv444").followsMain() && setting("full_range").followsMain();
+            boolean foldUpscaling = setting("upscaling").followsMain() && setting("sharpness").followsMain();
+            for (HostStreamRow row : advanced.values()) {
+                boolean optional;
+                switch (row.getKey()) {
+                    case "yuv444": case "full_range": optional = foldColor; break;
+                    case "upscaling": case "sharpness": optional = foldUpscaling; break;
+                    case "reset": optional = !row.isEnabled(); break;
+                    default: optional = row.followsMain(); break;
+                }
+                if (optional && !"reset".equals(row.getKey())) hidden++;
+                if (!optional || (activity.moreVideo && !"reset".equals(row.getKey()))) video.addPreference(row);
+                else video.removePreference(row);
+            }
+            if (hidden == 0) {
+                video.removePreference(more);
+            } else {
+                more.setExpanded(activity.moreVideo);
+                more.setTitle(activity.moreVideo ? getString(R.string.settings_fewer, video.getTitle())
+                        : getString(R.string.settings_more_count, video.getTitle(), hidden));
+                video.addPreference(more);
+            }
         }
 
         private PreferenceCategory category(PreferenceScreen screen, int title) {
@@ -725,11 +855,9 @@ public class HostStreamSettings extends NightjarActivity {
         }
 
         Preference row(PreferenceCategory category, String key, int title, Runnable onClick) {
-            Preference preference = new Preference(activity);
+            Preference preference = new HostStreamRow(activity, category.getTitle());
             preference.setKey(key);
             preference.setTitle(title);
-            preference.setLayoutResource(R.layout.settings_preference);
-            preference.setPersistent(false);
             preference.setOnPreferenceClickListener(pref -> {
                 onClick.run();
                 return true;
@@ -744,6 +872,8 @@ public class HostStreamSettings extends NightjarActivity {
 
         void updateSummaries() {
             HostStreamProfileSummary.updateSummaries(this, activity);
+            renderScope();
+            placeVideoRows();
         }
 
         void showEditor(String key, AlertDialog dialog) {
@@ -751,7 +881,11 @@ public class HostStreamSettings extends NightjarActivity {
             activity.editorDialog = dialog;
             UiHelper.showDialog(activity, dialog);
             if (key.equals(activity.restoredEditorKey) && activity.restoredEditor != null) {
-                dialog.onRestoreInstanceState(activity.restoredEditor);
+                // A folded phone may have a different set of screen sizes or rates. These two lists
+                // apply each tap immediately to the draft, so a saved row index must not replace it.
+                if (!"resolution".equals(key) && !"refresh".equals(key)) {
+                    dialog.onRestoreInstanceState(activity.restoredEditor);
+                }
                 activity.restoredEditor = null;
                 activity.restoredEditorKey = null;
             }
@@ -766,7 +900,9 @@ public class HostStreamSettings extends NightjarActivity {
                 case "display": showDisplay(); break;
                 case "resolution": showResolution(); break;
                 case "sharpness": showSharpness(); break;
-                case "refresh": showNumber(key, R.string.host_profile_refresh); break;
+                case "resolution_custom": HostStreamSettingDialogs.showCustomResolution(this, activity); break;
+                case "refresh": showRefresh(); break;
+                case "refresh_custom": showNumber(key, R.string.host_profile_refresh); break;
                 case "bitrate": showNumber(key, R.string.host_profile_bitrate); break;
                 case "scale": showNumber(key, R.string.host_profile_scale); break;
                 case "wake_macs": showWakeMacs(); break;
@@ -786,6 +922,7 @@ public class HostStreamSettings extends NightjarActivity {
         private void showUpscaling() { HostStreamSettingDialogs.showUpscaling(this, activity); }
         private void showDisplay() { HostStreamSettingDialogs.showDisplay(this, activity); }
         private void showSharpness() { HostStreamSettingDialogs.showSharpness(this, activity); }
+        private void showRefresh() { HostStreamSettingDialogs.showRefresh(this, activity); }
         private void showResolution() { HostStreamSettingDialogs.showResolution(this, activity); }
         private void showNumber(String key, int title) { HostStreamSettingDialogs.showNumber(this, activity, key, title); }
         void showWakeMacs() { HostStreamSettingDialogs.showWakeMacs(this, activity); }
@@ -795,8 +932,19 @@ public class HostStreamSettings extends NightjarActivity {
             View view = super.onCreateView(inflater, container, state);
             ListView list = GroupedListView.adopt(view);
             com.limelight.ui.UiNavigation.bindPreferencesWhenReady(list);
+            list.setNextFocusUpId(R.id.host_profile_back);
             list.setNextFocusDownId(R.id.host_profile_save);
+            // A remote need not cross every row to save one change. The opposite direction returns to the list.
+            View save = getActivity().findViewById(R.id.host_profile_save);
+            if (getResources().getConfiguration().getLayoutDirection() == View.LAYOUT_DIRECTION_RTL) {
+                list.setNextFocusLeftId(R.id.host_profile_save);
+                save.setNextFocusRightId(android.R.id.list);
+            } else {
+                list.setNextFocusRightId(R.id.host_profile_save);
+                save.setNextFocusLeftId(android.R.id.list);
+            }
             list.setDivider(null);
+            list.setFadingEdgeLength(getResources().getDimensionPixelSize(R.dimen.space_s));
             list.setSelector(R.drawable.settings_row_focus);
             list.setPadding(0, 0, 0, getResources().getDimensionPixelSize(R.dimen.space_s));
             return view;

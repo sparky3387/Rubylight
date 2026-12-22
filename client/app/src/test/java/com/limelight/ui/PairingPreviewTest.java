@@ -8,6 +8,8 @@ import android.widget.FrameLayout;
 
 import androidx.appcompat.app.AlertDialog;
 
+import com.limelight.R;
+
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
@@ -45,12 +47,12 @@ public class PairingPreviewTest {
     }
 
     private static AlertDialog pin(Activity screen) {
-        return PairingCinemaSheet.show(screen, "Living room PC", null, "0417", () -> { });
+        return PairingCinemaSheet.show(screen, "Living room PC", "0417", R.string.pair_guide_devices, "Nightjar Handheld", () -> { });
     }
 
     private static AlertDialog failure(Activity screen) {
-        return PairingCinemaSheet.showFailure(screen, screen.getString(com.limelight.R.string.pair_pairing_title),
-                screen.getString(com.limelight.R.string.pair_connection_fix), () -> { });
+        return PairingCinemaSheet.showFailure(screen, screen.getString(R.string.pair_pairing_title),
+                screen.getString(R.string.pair_connection_fix), () -> { });
     }
 
     @Test
@@ -80,6 +82,32 @@ public class PairingPreviewTest {
     }
 
     @Test
+    @Config(qualifiers = "de-w393dp-h851dp-port-night-xhdpi")
+    public void pinPhoneGermanLargeText() throws IOException {
+        RuntimeEnvironment.setFontScale(2f);
+        try {
+            picture("pin-phone-de-large-text", 786, 1702, PairingPreviewTest::pin);
+        } finally {
+            RuntimeEnvironment.setFontScale(1f);
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w640dp-h360dp-land-night-xhdpi")
+    public void pinPhoneLandscape() throws IOException {
+        picture("pin-phone-landscape", 1280, 720, PairingPreviewTest::pin);
+    }
+
+    @Test
+    @Config(qualifiers = "ja-" + HANDHELD + "-night-xhdpi")
+    public void pinHandheldJapaneseOled() throws IOException {
+        PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication()).edit()
+                .putString(AppTheme.THEME, AppTheme.THEME_OLED_BLACK)
+                .putString(Motion.REDUCE_MOTION, Motion.REDUCE).commit();
+        picture("pin-handheld-ja-oled", 1920, 1080, PairingPreviewTest::pin);
+    }
+
+    @Test
     @Config(qualifiers = HANDHELD + "-night-xhdpi")
     public void pinHandheld() throws IOException {
         picture("pin-handheld", 1920, 1080, PairingPreviewTest::pin);
@@ -94,7 +122,7 @@ public class PairingPreviewTest {
     @Test
     @Config(qualifiers = PHONE + "-night-xhdpi")
     public void waitingPhone() throws IOException {
-        picture("waiting-phone", 824, 1830, screen -> PairingCinemaSheet.show(screen, "Living room PC", "9041", "9041", () -> { }));
+        picture("waiting-phone", 824, 1830, screen -> PairingCinemaSheet.show(screen, "Living room PC", null, R.string.pair_guide_devices, null, () -> { }));
     }
 
     @Test

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="color_lut_title">Color calibration (3D LUT)</string>
+    <string name="color_lut_summary">Import per-display Adobe .cube 3D LUTs for SDR and HDR10 color calibration</string>
+    <string name="color_lut_off">Off</string>
+    <string name="color_lut_disabled">Disabled</string>
+    <string name="color_lut_summary_both" translatable="false">SDR + HDR10</string>
+    <string name="color_lut_summary_sdr" translatable="false">SDR (%1$s)</string>
+    <string name="color_lut_summary_hdr" translatable="false">HDR10 (%1$s)</string>
+    <string name="color_lut_display_header">Display: %1$s</string>
+    <string name="color_lut_explanation">Import separate Adobe .cube 3D LUT files (up to 65×65×65) for SDR and HDR10 on this display. Applied after tone mapping, scaling, and Frame Warp; overlays stay untouched.</string>
+    <string name="color_lut_inherited_note">Using the generic built-in display calibration until you import a LUT for this specific screen.</string>
+    <string name="color_lut_sdr_title">SDR color LUT</string>
+    <string name="color_lut_hdr_title">HDR10 color LUT</string>
+    <string name="color_lut_not_assigned">Not assigned</string>
+    <string name="color_lut_status_enabled">Enabled</string>
+    <string name="color_lut_status_disabled">Disabled</string>
+    <string name="color_lut_status_missing">File missing — re-import .cube</string>
+    <string name="color_lut_slot_detail" translatable="false">%1$s · %2$s · %3$s</string>
+    <string name="color_lut_enable_toggle">Enable for this display</string>
+    <string name="color_lut_import">Import .cube</string>
+    <string name="color_lut_remove">Remove</string>
+    <string name="color_lut_working">Validating LUT…</string>
+    <string name="color_lut_imported">Imported %1$s (%2$s)</string>
+    <string name="color_lut_import_failed">Could not import LUT: %1$s</string>
+    <string name="color_lut_removed">Removed color LUT</string>
+    <string name="color_lut_no_picker">No file picker available on this device</string>
+    <string name="color_lut_bypass_dolby_vision">3D LUT bypassed for Dolby Vision</string>
+    <string name="color_lut_bypass_hlg">3D LUT bypassed for HLG HDR</string>
+    <string name="color_lut_unavailable_hdr">HDR10 3D LUT requires the Vulkan renderer</string>
+    <string name="color_lut_missing_file_notice">Saved 3D LUT file is missing; re-import it in Settings</string>
+    <string name="color_lut_corrupt_notice">Saved 3D LUT file could not be loaded; re-import it in Settings</string>
+    <string name="color_lut_reconnect_required">Reconnect the stream to apply this display\'s 3D LUT</string>
+    <string name="stream_color_lut">Color LUT</string>
+    <string name="color_lut_gpu_failed_notice">3D LUT calibration could not be applied on this GPU</string>
+    <string name="color_lut_direct_fallback_notice">3D LUT calibration paused after switching to direct output</string>
+    <string name="color_lut_unknown_display">External display identity is unavailable; color LUT calibration is disabled on this screen.</string>
+    <string name="color_lut_save_failed">Could not save color LUT settings</string>
+</resources>

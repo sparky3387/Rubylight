@@ -310,6 +310,9 @@ fn a_file_that_cannot_be_cut_back_drops_lines_and_tries_again_per_mib() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("host.log");
     let mut log = RotatingFile::open(&path, LIMIT, KEEP).unwrap();
+    // Isolate the byte threshold even on a slow filesystem. The timed
+    // retry has its own test in dropped_lines_are_tried_again_after_the_check_interval.
+    log.every = Duration::MAX;
     for n in 0..2 {
         write_line(&mut log, n);
     }
@@ -321,8 +324,9 @@ fn a_file_that_cannot_be_cut_back_drops_lines_and_tries_again_per_mib() {
     }
     FAIL_OPEN.with(|fail| fail.replace(Vec::new()));
     FAIL_TRUNCATE.with(|fail| fail.set(false));
+    assert!(!path.exists());
     let mut n = 40;
-    while !path.exists() {
+    while log.dropping {
         write_line(&mut log, n);
         n += 1;
         assert!(

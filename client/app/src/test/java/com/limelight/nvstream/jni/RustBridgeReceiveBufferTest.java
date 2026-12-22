@@ -17,6 +17,7 @@ import static org.junit.Assert.assertEquals;
 public class RustBridgeReceiveBufferTest {
     @Test
     public void theReceiveBufferComesFromTheEngine() {
+        NightjarJni.ensureLoaded();
         assertEquals(NightjarJni.getVideoReceiveBufferInfo(), MoonBridge.getVideoReceiveBufferInfo());
     }
 

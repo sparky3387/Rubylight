@@ -25,6 +25,7 @@ const BITRATE: Remedy = Remedy::BitrateStepdown {
     target_kbps: 36_000,
     on_host: true,
 };
+const KEEP_AWAKE: Remedy = Remedy::WifiKeepAwake;
 const RESIZE: Remedy = Remedy::ResolutionStepdown {
     width: 2176,
     height: 1224,
@@ -80,6 +81,7 @@ fn keys() -> Vec<KeyNumber> {
 fn advices() -> Vec<Advice> {
     vec![
         Advice::WiredOrQuieterWifi,
+        Advice::WifiKeepAwake,
         Advice::PeriodicScans {
             period_ms: 10_000,
             stalls: 6,
@@ -160,7 +162,7 @@ fn every_text() -> Vec<String> {
             );
         }
     }
-    texts.extend([BITRATE, RESIZE].iter().map(copy::remedy));
+    texts.extend([BITRATE, KEEP_AWAKE, RESIZE].iter().map(copy::remedy));
     texts.push(copy::host_lines(&host()).expect("the host sent numbers"));
     texts
 }
@@ -241,6 +243,7 @@ fn numbers_are_written_as_the_language_writes_them() {
             copy::remedy(&BITRATE),
             "Lower bitrate to 36 Mbps (this stream)"
         );
+        assert_eq!(copy::remedy(&KEEP_AWAKE), "Keep Wi-Fi awake (this stream)");
         assert_eq!(
             copy::remedy(&RESIZE),
             "Lower resolution to 2176×1224 (this stream)"
@@ -379,6 +382,7 @@ fn view<'a>(diagnosis: &'a Diagnosis, host: Option<&'a DoctorSnapshot>) -> View<
         upscaler: ActiveUpscaler::Off,
         busy: false,
         undo_bitrate: false,
+        undo_wifi_keepawake: false,
         undo_resolution: false,
         replaced: false,
         technical: "Active samples: 30.",
@@ -516,7 +520,9 @@ fn platform_extra_advice_appears_in_card_and_report() {
     let ctx = context();
     let (_, texts) = with_lang(Lang::En, || frame(&ctx, &card, Vec::new()));
     assert!(
-        texts.iter().any(|(t, _)| t.contains("Steam Performance Overlay is off")),
+        texts
+            .iter()
+            .any(|(t, _)| t.contains("Steam Performance Overlay is off")),
         "extra advice bullet drawn: {texts:?}"
     );
     let rep = with_lang(Lang::En, || report(&card));
@@ -651,12 +657,43 @@ fn expanded_technical_drawer_renders_localized_measurements_without_english_fall
             card.technical = &technical;
             let (_, texts) = with_lang(lang, || frame(&ctx, &card, Vec::new()));
             let all: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
-            for english in ["Active samples:", "Largest observed values:", "Frame loss:", "Decode:"] {
+            for english in [
+                "Active samples:",
+                "Largest observed values:",
+                "Frame loss:",
+                "Decode:",
+            ] {
                 assert!(
                     !all.iter().any(|t| t.contains(english)),
                     "{lang:?}: unexpected English fallback {english:?} in {all:?}"
                 );
             }
         }
+    }
+}
+
+#[test]
+fn non_finite_or_negative_measurements_suppress_key_lines() {
+    for bad in [
+        KeyNumber::LossPercent { percent: -1.0 },
+        KeyNumber::LossPercent { percent: f32::NAN },
+        KeyNumber::HostP95 {
+            ms: -2.0,
+            budget_ms: 8.3,
+        },
+        KeyNumber::HostP95 {
+            ms: f32::INFINITY,
+            budget_ms: 8.3,
+        },
+        KeyNumber::DecodeMs {
+            ms: 5.0,
+            budget_ms: 0.0,
+        },
+        KeyNumber::DisplayP95 {
+            ms: -0.5,
+            budget_ms: -1.0,
+        },
+    ] {
+        assert_eq!(copy::key_line(&bad), None, "expected None for {bad:?}");
     }
 }

@@ -90,7 +90,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorMo
     width: jint,
     height: jint,
 ) -> jlong {
-    CURSOR_MODE_SLAB.insert(AutomaticMouse::new((width.max(0) as u32, height.max(0) as u32)))
+    CURSOR_MODE_SLAB.insert(AutomaticMouse::new((
+        width.max(0) as u32,
+        height.max(0) as u32,
+    )))
 }
 
 #[unsafe(no_mangle)]
@@ -110,7 +113,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorMo
     width: jint,
     height: jint,
 ) {
-    CURSOR_MODE_SLAB.with(handle, |m| m.set_picture((width.max(0) as u32, height.max(0) as u32)));
+    CURSOR_MODE_SLAB.with(handle, |m| {
+        m.set_picture((width.max(0) as u32, height.max(0) as u32))
+    });
 }
 
 /// The host's cursor session ended: the player's own mode until the next state.
@@ -151,9 +156,14 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorMo
 ) -> jlong {
     let state = host_state(flags, x, y, [clip_left, clip_top, clip_right, clip_bottom]);
     let local = (local_x >= 0 && local_y >= 0).then(|| (norm(local_x), norm(local_y)));
-    let tolerance = (norm((tolerance >> 16) as jint), norm((tolerance & 0xFFFF) as jint));
+    let tolerance = (
+        norm((tolerance >> 16) as jint),
+        norm((tolerance & 0xFFFF) as jint),
+    );
     CURSOR_MODE_SLAB
-        .with(handle, |m| pack_point(m.on_state(now(now_ms), state, local, tolerance)))
+        .with(handle, |m| {
+            pack_point(m.on_state(now(now_ms), state, local, tolerance))
+        })
         .unwrap_or(-1)
 }
 
@@ -285,7 +295,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarInputJni_cursorMo
     handle: jlong,
 ) -> jlong {
     CURSOR_MODE_SLAB
-        .with(handle, |m| m.decision().next_update_ms.map_or(-1, |at| at as jlong))
+        .with(handle, |m| {
+            m.decision().next_update_ms.map_or(-1, |at| at as jlong)
+        })
         .unwrap_or(-1)
 }
 
@@ -362,13 +374,19 @@ mod tests {
             source: Source::Automatic,
             next_update_ms: None,
         };
-        assert_eq!(pack_decision(automatic, true, false), 1 | (1 << 2) | DRAWS_LOCAL_CURSOR);
+        assert_eq!(
+            pack_decision(automatic, true, false),
+            1 | (1 << 2) | DRAWS_LOCAL_CURSOR
+        );
         let locked = Decision {
             mode: Mode::Relative,
             source: Source::Locked,
             next_update_ms: Some(5),
         };
-        assert_eq!(pack_decision(locked, false, true), 2 | (2 << 2) | DRAWS_SPRITE);
+        assert_eq!(
+            pack_decision(locked, false, true),
+            2 | (2 << 2) | DRAWS_SPRITE
+        );
         assert_eq!(pack_decision(Decision::FALLBACK, false, false), 0);
     }
 
@@ -389,7 +407,11 @@ mod tests {
         assert_eq!((s.x_norm, s.y_norm, s.clip), (10, 20, Some([1, 2, 3, 4])));
         let s = host_state(COMPOSITED, -5, 70000, clip);
         assert!(!s.visible && s.composited);
-        assert_eq!((s.x_norm, s.y_norm, s.clip), (0, 65535, None), "clamped, no clip");
+        assert_eq!(
+            (s.x_norm, s.y_norm, s.clip),
+            (0, 65535, None),
+            "clamped, no clip"
+        );
         assert_eq!(mode_from(mode_code(Mode::Relative)), Some(Mode::Relative));
         assert_eq!(mode_from(0), None);
     }

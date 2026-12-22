@@ -1,5 +1,5 @@
 //! The stream doctor: what the last 30 seconds of stats ticks show, the rhythm of network stalls
-//! over 20 minutes, and the reversible bitrate trial it may offer.
+//! over 35 minutes, and the reversible bitrate trial it may offer.
 //!
 //! [`StreamHealth`] and [`period_ms`] are Android's (`StreamHealth.java`, `PeriodicStalls.java`).
 //! [`BitrateTrial`] is the trial Android's `Game` runs (docs/stream-health.md). Platform facts such
@@ -12,8 +12,9 @@ use crate::stats::Stats;
 
 pub const HISTORY_MS: u64 = 30_000;
 const MAX_SAMPLES: usize = 30;
-/// Stall starts are kept longer than samples so a rhythm of several minutes can show.
-pub const STALL_HISTORY_MS: u64 = 20 * 60_000;
+/// Stall starts are kept longer than samples so rhythms up to [`MAX_PERIOD_MS`] (requiring
+/// [`MIN_HITS`] beats, i.e., three full 10-minute intervals plus jitter tolerance) can show.
+pub const STALL_HISTORY_MS: u64 = 35 * 60_000;
 const MAX_STALLS: usize = 64;
 /// A tick closer than this to the previous sample repeats it.
 const MIN_SAMPLE_GAP_MS: u64 = 900;
@@ -57,7 +58,11 @@ pub const BURST_LONG_RUN: u32 = 10;
 
 /// The [`Finding::Bursts`] votes of a run of `run` consecutive late samples.
 fn run_votes(run: u32) -> u32 {
-    if run > BURST_LONG_RUN { run } else { run.min(BURST_RUN_VOTES) }
+    if run > BURST_LONG_RUN {
+        run
+    } else {
+        run.min(BURST_RUN_VOTES)
+    }
 }
 
 impl Finding {
@@ -144,9 +149,10 @@ impl StreamHealth {
         }
         self.samples.push_back(*stats);
         if stats.recent_video && budget_ms(stats).is_finite() && network_evidence(stats) {
-            if self.last_stall_ms.is_none_or(|last| {
-                stats.now_ms.saturating_sub(last) > BURST_GAP_MS
-            }) {
+            if self
+                .last_stall_ms
+                .is_none_or(|last| stats.now_ms.saturating_sub(last) > BURST_GAP_MS)
+            {
                 if self.stall_starts.len() == MAX_STALLS {
                     self.stall_starts.remove(0);
                 }
@@ -336,11 +342,7 @@ pub fn period_ms(times: &[u64]) -> u64 {
             }
         }
     }
-    if best_hits >= MIN_HITS {
-        best
-    } else {
-        0
-    }
+    if best_hits >= MIN_HITS { best } else { 0 }
 }
 
 /// Follows the beat from `first`, tolerating one missed beat at a time and re-anchoring on each
@@ -388,7 +390,10 @@ fn chain(starts: &[u64], first: usize, period: u64) -> (usize, u64) {
     if hits * 3 < in_span * 2 {
         return (0, 0);
     }
-    (hits, last.saturating_sub(starts[first]) / (slots as u64 - 1))
+    (
+        hits,
+        last.saturating_sub(starts[first]) / (slots as u64 - 1),
+    )
 }
 
 /// What the doctor offers next to its report.

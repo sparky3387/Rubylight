@@ -239,11 +239,24 @@ fn ffmpeg_d3d11va_decodes_on_separate_device_and_renders_on_renderer_device() {
         );
         // Drop decoder BEFORE rendering to prove `Frame` / `SharedFrame` keeps bridge & textures alive.
         assert!(frame.raw.is_none(), "bridged D3D11 frame must be decoupled from AVFrame");
+        assert!(
+            frame.shared.is_some() && frame.exported.is_some(),
+            "bridged frame carries its pixels in the shared/exported state"
+        );
         assert_eq!(frame.format_name(), "d3d11");
         assert_eq!(decoder.frame_allocations(), (1, 0), "bridged decode reuses spare AVFrame without FramePool churn");
+        assert_eq!(decoder.frames.given_count(), 0, "bridged decode returns nothing to the pool");
         let held = frame.reference().expect("frame reference");
         assert!(held.raw.is_none(), "bridged frame reference must stay decoupled from AVFrame");
+        assert!(
+            held.shared.is_some() && held.exported.is_some(),
+            "bridged reference carries the shared/exported state"
+        );
+        assert_eq!(decoder.frame_allocations(), (1, 0), "referencing a bridged frame takes no AVFrame from the pool");
+        assert_eq!(decoder.frames.given_count(), 0, "referencing a bridged frame returns nothing to the pool");
         drop(frame);
+        assert_eq!(decoder.frame_allocations(), (1, 0), "dropping a bridged frame takes no AVFrame from the pool");
+        assert_eq!(decoder.frames.given_count(), 0, "dropping a bridged frame returns nothing to the pool");
         drop(decoder);
         held.wait_d3d11_ready().expect("wait_d3d11_ready");
         let pic = Picture {
@@ -262,7 +275,7 @@ fn ffmpeg_d3d11va_decodes_on_separate_device_and_renders_on_renderer_device() {
                     &rtv,
                     [0.0, 0.0, 256.0, 256.0],
                     &pic,
-                    Output { linear: false, color_scale: 1.0, headroom: 1.0 },
+                    Output { linear: false, dither_8bit: false, color_scale: 1.0, headroom: 1.0 },
                     Tone { white_nits: 80.0, ..Tone::default() },
                     |submit| held.with_decoder_lock(submit),
                 )
@@ -507,7 +520,7 @@ fn decode_bridge_handles_resolution_change_and_skips_drop_flush_after_present() 
     };
 
     // Frame 1 at 16x16: Present flushes the render context, so `mark_renderer_flushed()` avoids
-    // a redundant `Flush()` inside `SlotLease::drop()`.
+    // a redundant `Flush()` inside `SharedFrame::drop()`.
     let src16 = make_nv12(bridge.decode_device(), 16, 16, D3D11_USAGE_DEFAULT, 0, D3D11_BIND_SHADER_RESOURCE.0 as u32);
     let dst16 = make_nv12(&renderer, 16, 16, D3D11_USAGE_DEFAULT, 0, D3D11_BIND_SHADER_RESOURCE.0 as u32);
     unsafe {
@@ -645,7 +658,7 @@ fn decode_bridge_off_thread_drop_allocates_instead_of_stalling_and_removal_stops
     fake.data[0] = src_tex.as_raw().cast();
 
     // Queue a short-lived gate fence on `render_queue` so `signal_read_on_renderer()`'s reuse
-    // signal cannot complete on the GPU before the off-thread `SlotLease::drop` checks it.
+    // signal cannot complete on the GPU before the off-thread `SharedFrame::drop` checks it.
     let (gate_dec, gate_ren) = create_shared_fence_pair(
         &bridge.decode_device.cast::<ID3D11Device5>().unwrap(),
         &renderer.cast::<ID3D11Device5>().unwrap(),

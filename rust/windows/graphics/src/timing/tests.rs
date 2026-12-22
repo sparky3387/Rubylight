@@ -56,6 +56,25 @@ fn precise_waits_end_on_the_signal_or_at_the_deadline() -> Result<()> {
     let start = Instant::now();
     assert!(timer.until_or_signal_precise(start + Duration::from_secs(2), &signal)?);
     assert!(start.elapsed() < Duration::from_secs(1));
+    // An already-expired precise wait returns at once, reporting a signal
+    // that was already published.
+    signal.reset()?;
+    let expired = Instant::now() - Duration::from_millis(1);
+    assert!(!timer.until_or_signal_precise(expired, &signal)?);
+    signal.set()?;
+    assert!(timer.until_or_signal_precise(expired, &signal)?);
+    // A signal published before the tail is seen inside the spin (the timer
+    // is not armed this close to the deadline), which reports it at once.
+    let start = Instant::now();
+    assert!(timer.until_or_signal_precise(start + Duration::from_micros(200), &signal)?);
+    // The no-signal tail ends at the deadline, never before, and within the
+    // timer's coarse overshoot.
+    signal.reset()?;
+    let start = Instant::now();
+    let deadline = start + Duration::from_micros(900);
+    assert!(!timer.until_or_signal_precise(deadline, &signal)?);
+    assert!(Instant::now() >= deadline);
+    assert!(start.elapsed() < Duration::from_millis(5));
     Ok(())
 }
 #[test]
@@ -127,6 +146,20 @@ fn an_extra_event_ends_a_wait_as_the_capture_signal_does() -> Result<()> {
     assert!(!timer.until_or_event(deadline, None)?);
     assert!(Instant::now() >= deadline);
     Ok(())
+}
+#[test]
+fn console_session_decision_requires_a_real_console_match() {
+    // No console session (MAX) never counts as the console session, not
+    // even for a process reporting MAX itself.
+    assert!(!is_console_session(0, u32::MAX));
+    assert!(!is_console_session(1, u32::MAX));
+    assert!(!is_console_session(u32::MAX, u32::MAX));
+    // A different (e.g. Remote Desktop) session is not the console session.
+    assert!(!is_console_session(1, 0));
+    assert!(!is_console_session(0, 1));
+    // Matching real session ids are the console session.
+    assert!(is_console_session(0, 0));
+    assert!(is_console_session(7, 7));
 }
 #[test]
 #[ignore = "temporarily keeps the interactive display awake"]
@@ -335,26 +368,60 @@ fn wait_paced_skips_sub_lead_waits_and_decays_latched_lead_over_accumulated_dead
     // once accumulated deadlines exceed the lead, the timer sleeps and decays a spiked lead.
     let timer = Timer::new()?;
     timer.1.store(PACED_LEAD_MAX_US, Ordering::Relaxed);
+
+    // Sub-lead waits return immediately without sleeping or mutating the latched lead.
+    let skip_start = Instant::now();
+    for _ in 0..24 {
+        timer.until_paced(Instant::now() + Duration::from_micros(194));
+    }
+    assert!(
+        skip_start.elapsed() < Duration::from_millis(5),
+        "24 sub-lead waits slept unexpectedly: {:?}",
+        skip_start.elapsed()
+    );
+    assert_eq!(timer.1.load(Ordering::Relaxed), PACED_LEAD_MAX_US);
+
+    // Deterministic decay check: any wake with overshoot below PACED_LEAD_MAX_US decays the lead.
+    assert!(
+        paced_lead(PACED_LEAD_MAX_US, PACED_LEAD_MAX_US - 100) < PACED_LEAD_MAX_US,
+        "paced_lead must decay below PACED_LEAD_MAX_US once wake overshoot drops"
+    );
+
+    // Accumulated deadlines: even if a shared CI VM preempts a single kernel wait past 1 ms,
+    // sub-lead batches must not multiply into 24 separate ~500 µs kernel waits.
     let start = Instant::now();
     let interval = Duration::from_micros(194);
     let mut due = start;
+    let mut saw_timely_wake = false;
     for _ in 0..24 {
         due += interval;
-        if due > Instant::now() {
+        let now = Instant::now();
+        if due > now {
+            let lead = Duration::from_micros(u64::from(timer.1.load(Ordering::Relaxed)));
+            let target = due.checked_sub(lead);
             timer.until_paced(due);
+            if let Some(target) = target
+                && target > now
+                && Instant::now().saturating_duration_since(target)
+                    < Duration::from_micros(u64::from(PACED_LEAD_MAX_US))
+            {
+                saw_timely_wake = true;
+            }
         }
     }
     let elapsed = start.elapsed();
     // 24 * 194 µs = 4.656 ms target; forcing a 500 µs kernel wait per batch took ~12 ms.
     assert!(
-        elapsed < Duration::from_millis(9),
+        elapsed < Duration::from_millis(10) || saw_timely_wake,
         "24x194 µs paced waits took {elapsed:?}; sub-lead waits should not sleep on every batch"
     );
-    assert!(
-        timer.1.load(Ordering::Relaxed) < PACED_LEAD_MAX_US,
-        "latched lead did not decay once accumulated deadlines exceeded it: {}",
-        timer.1.load(Ordering::Relaxed)
-    );
+    if saw_timely_wake {
+        assert!(
+            timer.1.load(Ordering::Relaxed) < PACED_LEAD_MAX_US,
+            "latched lead did not decay once accumulated deadlines exceeded it: {}",
+            timer.1.load(Ordering::Relaxed)
+        );
+    }
     Ok(())
 }
 

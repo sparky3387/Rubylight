@@ -110,6 +110,47 @@ fn an_xbox_pc_game_starts_through_its_launch_helper_and_a_package_without_applic
 }
 
 #[test]
+fn the_first_pc_program_that_resolves_wins_not_the_first_program() {
+    // A helper listed first resolves to no manifest application; the game's own
+    // program second does.
+    let config = r#"<Game><Identity Name="Contoso.Racing" /><ExecutableList><Executable Name="Helper.exe" Id="Missing" TargetDeviceFamily="PC" /><Executable Name="Racing_Shipping.exe" Id="Game" TargetDeviceFamily="PC" /></ExecutableList></Game>"#;
+    let installed = manifest(
+        r#"<Application Id="Game" Executable="Racing_Shipping.exe" EntryPoint="Windows.FullTrustApplication" />"#,
+    );
+    let game = microsoft(
+        config,
+        Path::new("C:/g"),
+        Some(&StorePackage {
+            family: FAMILY,
+            display_name: "",
+            manifest: &installed,
+        }),
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        game.launch.unwrap().command(),
+        r"shell:AppsFolder\Contoso.Racing_8wekyb3d8bbwe!Game"
+    );
+    // None resolving is still an error, naming every program tried.
+    let other = manifest(r#"<Application Id="Other" Executable="Other.exe" />"#);
+    let error = microsoft(
+        config,
+        Path::new("C:/g"),
+        Some(&StorePackage {
+            family: FAMILY,
+            display_name: "",
+            manifest: &other,
+        }),
+    )
+    .err()
+    .unwrap()
+    .to_string();
+    assert!(error.contains("Helper.exe"), "{error}");
+    assert!(error.contains("Racing_Shipping.exe"), "{error}");
+}
+
+#[test]
 fn a_package_or_application_name_with_odd_characters_never_becomes_a_launch() {
     let hostile =
         manifest(r#"<Application Id="Game&amp;calc" Executable="Racing_Shipping.exe" />"#);
@@ -209,7 +250,7 @@ fn the_cover_is_the_config_logo_when_the_file_is_there() {
     std::fs::write(folder.path().join("Assets").join("Logo150.png"), b"png").unwrap();
     assert_eq!(
         with(folder.path()).cover,
-        Some(folder.path().join(r"Assets\Logo150.png"))
+        Some(folder.path().join("Assets").join("Logo150.png"))
     );
 }
 

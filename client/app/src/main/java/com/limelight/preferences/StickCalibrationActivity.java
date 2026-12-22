@@ -17,6 +17,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.InputDevice;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
@@ -49,9 +50,13 @@ public class StickCalibrationActivity extends NightjarActivity
 
     private static final int STEP_CENTER = 0;
     private static final int STEP_RANGE = 1;
+    private static final long RENDER_INTERVAL_MS = 16L;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final GamepadStickCalibration.Sampler sampler = new GamepadStickCalibration.Sampler();
+    private final Object usbPendingLock = new Object();
+    private final Runnable drainUsbSample = this::drainPendingUsbState;
+    private final Runnable deferredRender = this::runDeferredRender;
 
     private TextView deviceView;
     private TextView stepBadgeView;
@@ -72,6 +77,24 @@ public class StickCalibrationActivity extends NightjarActivity
     private int lastHat;
     private int lastUsbButtons;
     private boolean hasSignal;
+
+    private volatile int activeUsbControllerId = -1;
+    private boolean usbSamplePending;
+    private boolean usbDrainPosted;
+    private int pendingUsbControllerId = -1;
+    private int pendingUsbButtons;
+    private int pendingUsbPressedEdges;
+    private int lastSeenUsbButtons;
+    private float pendingUsbLx, pendingUsbLy, pendingUsbRx, pendingUsbRy;
+    private float pendingMinLx, pendingMaxLx, pendingMinLy, pendingMaxLy;
+    private float pendingMinRx, pendingMaxRx, pendingMinRy, pendingMaxRy;
+
+    private boolean renderScheduled;
+    private long lastRenderUptimeMs = -RENDER_INTERVAL_MS;
+    private String renderedDeviceLabel;
+    private int renderedStep = -1;
+    private Boolean renderedActive;
+    private String renderedReadout;
 
     private boolean usbBound;
     private UsbDriverService.UsbDriverBinder usbBinder;
@@ -181,6 +204,7 @@ public class StickCalibrationActivity extends NightjarActivity
             usbBound = false;
         }
         handler.removeCallbacksAndMessages(null);
+        activeUsbControllerId = -1;
         super.onDestroy();
     }
 
@@ -200,7 +224,9 @@ public class StickCalibrationActivity extends NightjarActivity
             return;
         }
         usbController = null;
+        activeUsbControllerId = -1;
         lastUsbButtons = 0;
+        clearPendingUsbState();
         device = dev;
         Set<Integer> axes = new TreeSet<>();
         for (InputDevice.MotionRange range : dev.getMotionRanges()) {
@@ -224,7 +250,9 @@ public class StickCalibrationActivity extends NightjarActivity
         }
         device = null;
         usbController = controller;
+        activeUsbControllerId = controller.getControllerId();
         lastUsbButtons = 0;
+        clearPendingUsbState();
         savedCalibration = GamepadStickCalibration.load(this, controller.getVendorId(),
                 controller.getProductId(), null, null);
         restartWizard();
@@ -297,6 +325,11 @@ public class StickCalibrationActivity extends NightjarActivity
     }
 
     private void recordSample(float lx, float ly, float rx, float ry) {
+        recordSample(lx, ly, rx, ry, true);
+    }
+
+    private void recordSample(float lx, float ly, float rx, float ry, boolean scheduleRender) {
+        boolean firstSignal = !hasSignal;
         rawLx = lx;
         rawLy = ly;
         rawRx = rx;
@@ -307,31 +340,72 @@ public class StickCalibrationActivity extends NightjarActivity
         } else {
             sampler.addRangeSample(lx, ly, rx, ry);
         }
-        render();
+        if (scheduleRender) {
+            if (firstSignal) {
+                render();
+            } else {
+                scheduleRender();
+            }
+        }
+    }
+
+    private void scheduleRender() {
+        long now = SystemClock.uptimeMillis();
+        long elapsed = now - lastRenderUptimeMs;
+        if (elapsed >= RENDER_INTERVAL_MS) {
+            render();
+            return;
+        }
+        if (!renderScheduled) {
+            renderScheduled = true;
+            handler.postAtTime(deferredRender, lastRenderUptimeMs + RENDER_INTERVAL_MS);
+        }
+    }
+
+    private void runDeferredRender() {
+        renderScheduled = false;
+        if (!isFinishing() && !isDestroyed()) {
+            render();
+        }
     }
 
     private void render() {
+        renderScheduled = false;
+        handler.removeCallbacks(deferredRender);
+        lastRenderUptimeMs = SystemClock.uptimeMillis();
+
+        String deviceLabel;
         if (usbController != null) {
-            deviceView.setText(String.format(Locale.US, "USB %04X:%04X",
-                    usbController.getVendorId(), usbController.getProductId()));
+            deviceLabel = String.format(Locale.US, "USB %04X:%04X",
+                    usbController.getVendorId(), usbController.getProductId());
         } else if (device != null) {
-            deviceView.setText(device.getName());
+            deviceLabel = device.getName();
         } else {
-            deviceView.setText(R.string.stick_calibration_waiting);
+            deviceLabel = getString(R.string.stick_calibration_waiting);
+        }
+        if (!deviceLabel.equals(renderedDeviceLabel)) {
+            renderedDeviceLabel = deviceLabel;
+            deviceView.setText(deviceLabel);
         }
 
         boolean active = hasController();
-        primaryButton.setEnabled(active);
-        resetButton.setEnabled(active);
+        if (renderedActive == null || renderedActive != active) {
+            renderedActive = active;
+            primaryButton.setEnabled(active);
+            resetButton.setEnabled(active);
+        }
 
-        if (currentStep == STEP_CENTER) {
-            stepBadgeView.setText(R.string.stick_calibration_step_center_badge);
-            stepHelpView.setText(R.string.stick_calibration_step_center_help);
-            primaryButton.setText(R.string.stick_calibration_capture_center);
-        } else {
-            stepBadgeView.setText(R.string.stick_calibration_step_range_badge);
-            stepHelpView.setText(R.string.stick_calibration_step_range_help);
-            primaryButton.setText(R.string.stick_calibration_save);
+        if (renderedStep != currentStep) {
+            renderedStep = currentStep;
+            if (currentStep == STEP_CENTER) {
+                stepBadgeView.setText(R.string.stick_calibration_step_center_badge);
+                stepHelpView.setText(R.string.stick_calibration_step_center_help);
+                primaryButton.setText(R.string.stick_calibration_capture_center);
+            } else {
+                stepBadgeView.setText(R.string.stick_calibration_step_range_badge);
+                stepHelpView.setText(R.string.stick_calibration_step_range_help);
+                primaryButton.setText(R.string.stick_calibration_save);
+            }
         }
 
         GamepadStickCalibration preview = currentStep == STEP_RANGE ? sampler.build() : savedCalibration;
@@ -362,17 +436,21 @@ public class StickCalibrationActivity extends NightjarActivity
                 cLx, cLy, cRx, cRy, minLx, maxLx, minLy, maxLy, minRx, maxRx, minRy, maxRy,
                 currentStep == STEP_RANGE || savedCalibration.isCalibrated());
 
+        String nextReadout;
         if (!hasSignal && !active) {
-            readoutView.setText(R.string.stick_calibration_waiting);
+            nextReadout = getString(R.string.stick_calibration_waiting);
         } else {
-            String summary = String.format(Locale.US,
+            nextReadout = String.format(Locale.US,
                     "LS raw (%+.3f, %+.3f) -> cal (%+.3f, %+.3f)\n"
                             + "   center (%+.3f, %+.3f)  X [%+.2f..%+.2f]  Y [%+.2f..%+.2f]\n"
                             + "RS raw (%+.3f, %+.3f) -> cal (%+.3f, %+.3f)\n"
                             + "   center (%+.3f, %+.3f)  X [%+.2f..%+.2f]  Y [%+.2f..%+.2f]",
                     rawLx, rawLy, calLx, calLy, cLx, cLy, minLx, maxLx, minLy, maxLy,
                     rawRx, rawRy, calRx, calRy, cRx, cRy, minRx, maxRx, minRy, maxRy);
-            readoutView.setText(summary);
+        }
+        if (!nextReadout.equals(renderedReadout)) {
+            renderedReadout = nextReadout;
+            readoutView.setText(nextReadout);
         }
     }
 
@@ -452,16 +530,98 @@ public class StickCalibrationActivity extends NightjarActivity
                                       float leftStickX, float leftStickY,
                                       float rightStickX, float rightStickY,
                                       float leftTrigger, float rightTrigger) {
-        handler.post(() -> {
-            if (isFinishing() || isDestroyed()) {
+        if (controllerId != activeUsbControllerId) {
+            return;
+        }
+        synchronized (usbPendingLock) {
+            pendingUsbControllerId = controllerId;
+            pendingUsbButtons = buttonFlags;
+            pendingUsbPressedEdges |= (buttonFlags & ~lastSeenUsbButtons);
+            lastSeenUsbButtons = buttonFlags;
+            pendingUsbLx = leftStickX;
+            pendingUsbLy = leftStickY;
+            pendingUsbRx = rightStickX;
+            pendingUsbRy = rightStickY;
+            if (!usbSamplePending) {
+                pendingMinLx = pendingMaxLx = leftStickX;
+                pendingMinLy = pendingMaxLy = leftStickY;
+                pendingMinRx = pendingMaxRx = rightStickX;
+                pendingMinRy = pendingMaxRy = rightStickY;
+                usbSamplePending = true;
+            } else {
+                pendingMinLx = Math.min(pendingMinLx, leftStickX);
+                pendingMaxLx = Math.max(pendingMaxLx, leftStickX);
+                pendingMinLy = Math.min(pendingMinLy, leftStickY);
+                pendingMaxLy = Math.max(pendingMaxLy, leftStickY);
+                pendingMinRx = Math.min(pendingMinRx, rightStickX);
+                pendingMaxRx = Math.max(pendingMaxRx, rightStickX);
+                pendingMinRy = Math.min(pendingMinRy, rightStickY);
+                pendingMaxRy = Math.max(pendingMaxRy, rightStickY);
+            }
+            if (!usbDrainPosted) {
+                usbDrainPosted = true;
+                handler.post(drainUsbSample);
+            }
+        }
+    }
+
+    private void clearPendingUsbState() {
+        handler.removeCallbacks(drainUsbSample);
+        synchronized (usbPendingLock) {
+            usbSamplePending = false;
+            usbDrainPosted = false;
+            pendingUsbPressedEdges = 0;
+            lastSeenUsbButtons = 0;
+            pendingUsbButtons = 0;
+        }
+    }
+
+    private void drainPendingUsbState() {
+        int controllerId;
+        int buttons;
+        int pressedEdges;
+        float lx, ly, rx, ry;
+        float minLx, maxLx, minLy, maxLy, minRx, maxRx, minRy, maxRy;
+        synchronized (usbPendingLock) {
+            usbDrainPosted = false;
+            if (!usbSamplePending) {
                 return;
             }
-            if (usbController == null || usbController.getControllerId() != controllerId) {
-                return;
-            }
-            recordSample(leftStickX, leftStickY, rightStickX, rightStickY);
-            handleUsbButtons(buttonFlags);
-        });
+            usbSamplePending = false;
+            controllerId = pendingUsbControllerId;
+            buttons = pendingUsbButtons;
+            pressedEdges = pendingUsbPressedEdges;
+            pendingUsbPressedEdges = 0;
+            lx = pendingUsbLx;
+            ly = pendingUsbLy;
+            rx = pendingUsbRx;
+            ry = pendingUsbRy;
+            minLx = pendingMinLx;
+            maxLx = pendingMaxLx;
+            minLy = pendingMinLy;
+            maxLy = pendingMaxLy;
+            minRx = pendingMinRx;
+            maxRx = pendingMaxRx;
+            minRy = pendingMinRy;
+            maxRy = pendingMaxRy;
+        }
+        if (isFinishing() || isDestroyed()) {
+            return;
+        }
+        if (usbController == null || usbController.getControllerId() != controllerId) {
+            return;
+        }
+        if (currentStep == STEP_RANGE) {
+            sampler.addRangeSample(minLx, minLy, minRx, minRy);
+            sampler.addRangeSample(maxLx, maxLy, maxRx, maxRy);
+        }
+        boolean stepChangedBeforeButtons = (pressedEdges != 0);
+        recordSample(lx, ly, rx, ry, !stepChangedBeforeButtons);
+        handleUsbButtons(buttons | pressedEdges);
+        lastUsbButtons = buttons;
+        if (stepChangedBeforeButtons && !isFinishing() && !isDestroyed()) {
+            scheduleRender();
+        }
     }
 
     /**
@@ -518,7 +678,9 @@ public class StickCalibrationActivity extends NightjarActivity
         handler.post(() -> {
             if (usbController == controller) {
                 usbController = null;
+                activeUsbControllerId = -1;
                 lastUsbButtons = 0;
+                clearPendingUsbState();
                 restartWizard();
                 selectInitialController();
             }

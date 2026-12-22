@@ -1,12 +1,15 @@
 //! A game's page: its cover glowing in its own ambient, the state and store over a large title, the
 //! PC's line, the one moon button with Favourite and Quit game, and a few rows on the art.
 
-use super::chrome::{capsule_width, control_capsule, danger_capsule, icon_capsule, info_chip, play_button, play_width};
+use super::chrome::{
+    capsule_width, control_capsule, danger_capsule, icon_capsule, info_chip, play_button,
+    play_width,
+};
 use super::design_tokens as t;
 use super::dialogs::hide_keys_of;
 use super::game_detail_cards;
 use super::hero_stage;
-use super::pcs::{pc_action, pc_line_of, PcAction, PcLine};
+use super::pcs::{PcAction, PcLine, pc_line_of};
 use super::store_badges::{self, StoreKind};
 use super::*;
 use super::{glass, spring};
@@ -24,10 +27,6 @@ pub(super) const COVER_MAX_W: f32 = crate::hosts::COVER_POINTS[0];
 const DETAIL_COVER_MAX_W: f32 = 248.0;
 #[cfg(test)]
 const COVER_FOOT: f32 = 40.0;
-/// The glow of the cover's colour and the dark shadow under it.
-const GLOW_BLUR: f32 = 90.0;
-const SHADOW_Y: f32 = 22.0;
-const SHADOW_BLUR: f32 = 54.0;
 /// Between cover and column, as a share of the page and at most.
 #[cfg(test)]
 const GAP_SHARE: f32 = 0.034;
@@ -114,12 +113,6 @@ enum RowAct {
     Profile {
         decided: bool,
     },
-    /// Frame generation in library app `game`: on, and whether the PC's notice was accepted.
-    Neural {
-        game: u32,
-        on: bool,
-        accepted: bool,
-    },
     /// Settings' Controller section, the controller editor every game shares.
     ControllerEditor,
     Nothing,
@@ -141,94 +134,15 @@ struct ArtRow {
 impl ArtRow {
     fn switch(&self) -> Option<bool> {
         match self.act {
-            RowAct::QuitOnLeave { on, .. }
-            | RowAct::Hide { on, .. }
-            | RowAct::Neural { on, .. } => Some(on),
+            RowAct::QuitOnLeave { on, .. } | RowAct::Hide { on, .. } => Some(on),
             _ => None,
         }
     }
 }
 
-/// The PC lists Neural Rendering's frame generation for this device.
-fn offers_neural(host: &Host) -> bool {
-    host.info.as_ref().is_some_and(|info| {
-        info.capabilities
-            .has(nightjar_policy::http::Feature::NeuralFrameGeneration)
-    })
-}
-
-impl Launcher {
-    /// The frame generation row: its switch, and the line that says why it can't change, what
-    /// the PC is doing, what turning it on replaces, or what it is for.
-    fn neural_row(&self, host: &Host, game: u32) -> ArtRow {
-        use crate::neural_page::{
-            configurable, installed_text, job_text, switch_text, with_gpu_note,
-        };
-        let open = self.neural.state_for(host.id, game);
-        let state = open.and_then(|open| open.state.as_ref());
-        let switch = state.and_then(|state| state.frame_generation());
-        let busy = open.is_some_and(|open| open.writing) || state.is_some_and(|s| s.working());
-        let failure = self.neural.failure_for(host.id, game).map(str::to_owned);
-        let (line, ink) = if let Some(error) =
-            failure.or_else(|| open.and_then(|o| o.error.clone()))
-        {
-            (error, *ERROR)
-        } else if let Some(job) = state.and_then(job_text) {
-            let failed = state
-                .and_then(|s| s.job.as_ref())
-                .is_some_and(|job| job.phase == nightjar_policy::http::NeuralPhase::Failed);
-            (job, if failed { *ERROR } else { *ON_SURFACE_VARIANT })
-        } else if let Some(switch) = switch.filter(|s| !configurable(s)) {
-            (switch_text(switch), *ON_SURFACE_VARIANT)
-        } else if let Some(installed) = state.and_then(installed_text) {
-            (with_gpu_note(state, installed), *ON_SURFACE_VARIANT)
-        } else if state.is_some_and(|s| s.replaces_earlier_upscaling)
-            && !switch.is_some_and(|s| s.on)
-        {
-            (
-                with_gpu_note(
-                    state,
-                    tr("Turning it on removes the earlier neural upscaling from the game’s folder first.").to_owned(),
-                ),
-                *ON_SURFACE_VARIANT,
-            )
-        } else if state.is_none() {
-            (tr("Loading…").to_owned(), *ON_SURFACE_VARIANT)
-        } else if switch.is_none() {
-            (
-                tr("The PC offers no frame generation for this game.").to_owned(),
-                *ON_SURFACE_VARIANT,
-            )
-        } else {
-            (
-                with_gpu_note(
-                    state,
-                    tr("Frame generation for games that offer DLSS frame generation, through a mod the PC puts in the game’s folder and takes out again: turn on DLSS frame generation in the game, and this takes its place. Leave it off for online games: one may treat a mod as cheating.").to_owned(),
-                ),
-                *ON_SURFACE_VARIANT,
-            )
-        };
-        ArtRow {
-            key: "neural".into(),
-            label: tr("Frame generation").to_owned(),
-            sub: Some((line, ink)),
-            said: None,
-            // What it is for and why it can't change are sentences a player reads whole.
-            wrap: true,
-            enabled: switch.is_some_and(configurable) && !busy,
-            act: match switch {
-                Some(switch) => RowAct::Neural {
-                    game,
-                    on: switch.on,
-                    accepted: state.is_some_and(|s| s.accepted),
-                },
-                None => RowAct::Nothing,
-            },
-        }
-    }
-}
-
-fn detail_card_data(facts: &nightjar_policy::game_info::cache::Facts) -> game_detail_cards::DetailCardData<'static> {
+fn detail_card_data(
+    facts: &nightjar_policy::game_info::cache::Facts,
+) -> game_detail_cards::DetailCardData<'static> {
     use nightjar_policy::game_info::library::hours;
     let member_count = facts
         .rating_count
@@ -260,7 +174,13 @@ fn detail_card_data(facts: &nightjar_policy::game_info::cache::Facts) -> game_de
         (en("Everything"), facts.completely),
     ]
     .into_iter()
-    .filter_map(|(label, seconds)| Some(format!("{} {}", tr(label), trf("{} h", &[&hours(seconds)?]))))
+    .filter_map(|(label, seconds)| {
+        Some(format!(
+            "{} {}",
+            tr(label),
+            trf("{} h", &[&hours(seconds)?])
+        ))
+    })
     .collect();
     if !times.is_empty() {
         spec_rows.push((tr("Time to beat").to_owned(), times.join(" · ")));
@@ -336,65 +256,28 @@ impl Launcher {
             return;
         };
         let state = self.play_state(host, source, game);
-        // Neural Rendering reads the PC while the page is open, if the PC offers it.
-        if offers_neural(host) && self.neural.wanted(host_id, app_id) {
-            commands.push(Command::Neural {
-                host: host_id,
-                game: app_id,
-                app: game.install_id.clone(),
-            });
-        }
         // Play starts from the PC's app list: read it while the player is here, not on the press.
         if state.detail.can_start && matches!(host.apps, Apps::NotLoaded) {
             commands.push(Command::LoadApps(host_id));
         }
         let has_cover = game.artwork.cover.is_some();
-        // Always check hero art (works offline from disk cache and via SteamGridDB when offered).
-        hero_stage::request_hero_art(view, host_id, app_id, commands);
-
         let ctx = ui.ctx().clone();
-        let window = ctx.content_rect();
         let width = ui.available_width();
         let origin = ui.cursor().min;
-
-        // Unobstructed full-bleed sharp hero art banner spanning the upper ~48% of the viewport
-        // with a silky obsidian bottom dissolve and zero horizontal seam.
         let art = shown_cover_art(view, host_id, app_id, has_cover);
-        let banner_tex = match host.hero_art.get(&(app_id as i32)) {
-            Some(Art::Ready(tex)) => {
-                crate::hosts::cover_used(&ctx, tex);
-                Some(tex)
-            }
-            _ => match art {
-                Some(Art::Ready(tex)) => {
-                    crate::hosts::cover_used(&ctx, tex);
-                    Some(tex)
-                }
-                _ => None,
-            },
+        let header = if safe_area::duo(&ctx).is_some() {
+            0.0
+        } else {
+            chrome::BACK_SIZE + space::L
         };
-        let page_top = (origin.y - chrome::PAGE_TOP - chrome::BACK_SIZE - space::L).min(window.top());
-        let banner_h = (window.height() * 0.48).clamp(280.0, 420.0);
-        if let Some(tex) = banner_tex {
-            let banner = Rect::from_min_max(
-                pos2(window.left(), page_top),
-                pos2(window.right(), page_top + banner_h),
-            );
-            let banner_shapes = hero_stage::hero_banner_shapes(
-                banner,
-                tex.id(),
-                tex.size_vec2(),
-                look(),
-                1.0,
-                true,
-            );
-            ui.painter()
-                .with_clip_rect(window)
-                .extend(banner_shapes);
-        }
+        let fold = safe_area::duo_fold_across(&ctx)
+            .map(|fold| fold.translate(vec2(0.0, origin.y - chrome::page_top(&ctx) - header)));
 
         // Lookup IGDB facts once so header metadata, open editorial synopsis, and More details cards share them.
-        let store_ref = game.store.as_ref().map(|s| (s.source.as_str(), s.id.as_str()));
+        let store_ref = game
+            .store
+            .as_ref()
+            .map(|s| (s.source.as_str(), s.id.as_str()));
         let looked_up = crate::hosts::game_of(&game.title, game.game_id.as_deref(), store_ref);
         let facts_key = nightjar_policy::game_info::names::key(&looked_up.name, looked_up.steam);
         if view.hosts.facts_offered() && !view.hosts.facts_asked(&facts_key) {
@@ -406,23 +289,31 @@ impl Launcher {
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
-        // Let the upper hero art breathe unobstructed while keeping Publisher & Time to beat above the 800p fold.
-        let hero_pad_top = if banner_tex.is_some() && window.height() >= 680.0 {
-            42.0
-        } else {
-            0.0
-        };
-        let header_origin = pos2(origin.x, origin.y + hero_pad_top);
+        let mut header_origin = origin;
+        // As tall as the title and the buttons were last time.
+        let head_h_id = Id::unique(("duo-game-head", host_id, app_id));
+        let head_h = fold.and_then(|_| ctx.data(|d| d.get_temp::<f32>(head_h_id)));
+        if let (Some(fold), Some(head_h)) = (fold, head_h) {
+            header_origin.y = header_origin.y.max(fold.top() - space::S - head_h);
+        }
         let cover_w = (width * 0.085).clamp(84.0, 98.0).floor();
         let cover_h = (cover_w * 1.5).floor();
-        let cover_radius = 12.0;
+        let cover_radius = design_tokens::RADIUS_COVER;
         let cover = Rect::from_min_size(header_origin, vec2(cover_w, cover_h));
         let gap = 20.0;
-        let beside = width - cover_w - gap;
+        // Keep Play and its settings in the same column. A wide window gives
+        // the synopsis and game facts a separate, non-interactive reading column.
+        let has_details = facts.is_some_and(game_detail_cards::has_detail_cards);
+        let split = has_details && width >= 840.0;
+        let split_gap = space::L;
+        let left_w = ((width - split_gap) * 0.48).floor();
+        let beside_title = split && width >= 1040.0 && summary.is_some() && fold.is_none();
+        let head_w = if beside_title { left_w } else { width };
+        let beside = head_w - cover_w - gap;
         let head_col = if beside >= 260.0 {
             Rect::from_min_max(
                 pos2(cover.right() + gap, cover.top()),
-                pos2(origin.x + width, f32::INFINITY),
+                pos2(origin.x + head_w, f32::INFINITY),
             )
         } else {
             Rect::from_min_max(
@@ -436,16 +327,6 @@ impl Launcher {
         cover_response
             .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, game.title.clone()));
         let mut out = Vec::new();
-        glass::cover_glow(
-            &mut out,
-            &ctx,
-            cover,
-            cover_radius,
-            self.ambient.glow(),
-            GLOW_BLUR * 0.55,
-            SHADOW_Y * 0.5,
-            SHADOW_BLUR * 0.55,
-        );
         cover_shapes(
             ui,
             &mut out,
@@ -459,7 +340,10 @@ impl Launcher {
         );
         let badge_sz = 22.0;
         let badge_rect = Rect::from_min_size(
-            pos2(cover.right() - 6.0 - badge_sz, cover.bottom() - 6.0 - badge_sz),
+            pos2(
+                cover.right() - 6.0 - badge_sz,
+                cover.bottom() - 6.0 - badge_sz,
+            ),
             Vec2::splat(badge_sz),
         );
         let store_key = game.store.as_ref().map(|s| s.source.as_str());
@@ -503,9 +387,13 @@ impl Launcher {
         }
         let title = title_galley(ui, &game.title, h_room);
         if look() != Look::Day && !high_contrast() {
-            let shadow = title_galley_color(ui, &game.title, h_room, Color32::from_black_alpha(132));
-            ui.painter()
-                .galley(pos2(h_left, hy + 2.0), shadow, Color32::from_black_alpha(132));
+            let shadow =
+                title_galley_color(ui, &game.title, h_room, Color32::from_black_alpha(132));
+            ui.painter().galley(
+                pos2(h_left, hy + 2.0),
+                shadow,
+                Color32::from_black_alpha(132),
+            );
         }
         ui.painter()
             .galley(pos2(h_left, hy), title.clone(), *ON_SURFACE);
@@ -543,17 +431,22 @@ impl Launcher {
             job.wrap = egui::text::TextWrapping::truncate_at_width((h_right - mx - 4.0).max(40.0));
             let g = ui.painter().layout_job(job);
             let w = g.size().x;
-            ui.painter()
-                .galley(pos2(mx, meta_mid - g.size().y / 2.0), g, *ON_SURFACE_VARIANT);
+            ui.painter().galley(
+                pos2(mx, meta_mid - g.size().y / 2.0),
+                g,
+                *ON_SURFACE_VARIANT,
+            );
             mx += w;
         }
         if let Some(score) = facts.and_then(|f| f.rating)
             && h_right - mx > 56.0
         {
             if !pre_star.is_empty() {
-                let sep = ui
-                    .painter()
-                    .layout_no_wrap(" · ".to_owned(), semibold(13.5), *ON_SURFACE_VARIANT);
+                let sep = ui.painter().layout_no_wrap(
+                    " · ".to_owned(),
+                    semibold(13.5),
+                    *ON_SURFACE_VARIANT,
+                );
                 let sw = sep.size().x;
                 ui.painter().galley(
                     pos2(mx, meta_mid - sep.size().y / 2.0),
@@ -570,12 +463,15 @@ impl Launcher {
             };
             icons::paint(ui.painter(), Icon::StarOn, star_rect, gold);
             mx += 17.0;
-            let score_g = ui
-                .painter()
-                .layout_no_wrap(score.to_string(), semibold(13.5), *ON_SURFACE);
+            let score_g =
+                ui.painter()
+                    .layout_no_wrap(score.to_string(), semibold(13.5), *ON_SURFACE);
             let sw = score_g.size().x;
-            ui.painter()
-                .galley(pos2(mx, meta_mid - score_g.size().y / 2.0), score_g, *ON_SURFACE);
+            ui.painter().galley(
+                pos2(mx, meta_mid - score_g.size().y / 2.0),
+                score_g,
+                *ON_SURFACE,
+            );
             mx += sw;
         }
         let playtime = source
@@ -628,8 +524,11 @@ impl Launcher {
         let band_bottom = if let Some(summary_text) = summary
             && width >= 760.0
         {
-            let col_gap = 34.0;
-            let action_w = ((width - col_gap) * 0.42).clamp(320.0, 480.0).floor();
+            let action_w = if split {
+                left_w
+            } else {
+                ((width - split_gap) * 0.42).max(320.0).floor()
+            };
             let mut ay = band_top;
             if let Some((words, ink)) = note {
                 let line = ui
@@ -650,14 +549,14 @@ impl Launcher {
                 ay,
                 commands,
             );
-            // Open editorial synopsis directly beside the Play + 50/50 glass pills (no box container!).
-            let syn_left = origin.x + action_w + col_gap;
-            let syn_w = (origin.x + width - syn_left).max(160.0);
-            let syn_ink = if look() == Look::Day {
-                *ON_SURFACE
+            let syn_left = origin.x + action_w + split_gap;
+            let syn_top = if beside_title {
+                header_origin.y + 8.0
             } else {
-                Color32::from_rgb(206, 212, 224)
+                band_top + 2.0
             };
+            let syn_w = (origin.x + width - syn_left).max(160.0);
+            let syn_ink = *ON_SURFACE_VARIANT;
             let syn_fmt = egui::TextFormat {
                 font_id: regular(15.0),
                 color: syn_ink,
@@ -675,8 +574,8 @@ impl Launcher {
             let syn_galley = ui.painter().layout_job(syn_job);
             let syn_h = syn_galley.size().y;
             ui.painter()
-                .galley(pos2(syn_left, band_top + 2.0), syn_galley, syn_ink);
-            actions_end.max(band_top + 2.0 + syn_h)
+                .galley(pos2(syn_left, syn_top), syn_galley, syn_ink);
+            actions_end.max(syn_top + syn_h)
         } else {
             let mut ay = band_top;
             if let Some((words, ink)) = note {
@@ -716,104 +615,85 @@ impl Launcher {
                 };
                 let g = ui.painter().layout_job(syn_job);
                 let h = g.size().y;
-                ui.painter().galley(pos2(origin.x, end), g, *ON_SURFACE_VARIANT);
+                ui.painter()
+                    .galley(pos2(origin.x, end), g, *ON_SURFACE_VARIANT);
                 end += h;
             }
             end
         };
 
-        let below_y = band_bottom + 20.0;
-        let has_details = facts.is_some_and(game_detail_cards::has_detail_cards);
+        let mut below_y = band_bottom + 20.0;
+        if let Some(fold) = fold {
+            below_y = below_y.max(fold.bottom());
+            let drawn = band_bottom - header_origin.y;
+            if head_h.is_none_or(|h| (h - drawn).abs() > 0.5) {
+                ctx.data_mut(|d| d.insert_temp(head_h_id, drawn));
+                ctx.request_repaint();
+            }
+        }
         let rows = self.game_rows(host, source, game, &state, &sources);
-
-        let bottom = if has_details && width >= 840.0 {
-            let facts = facts.expect("checked");
-            let card_data = detail_card_data(facts);
-            let split_gap = 24.0;
-            let left_w = ((width - split_gap) * 0.48).floor();
-            let details_end = game_detail_cards::paint_more_details(
-                ui,
-                facts,
-                &card_data,
-                origin.x,
-                origin.x + left_w,
-                below_y,
-            );
-            let rows_left = origin.x + left_w + split_gap;
-            let rows_heading = ui.painter().layout_no_wrap(
+        let rows_width = if split {
+            left_w
+        } else if has_details {
+            width
+        } else {
+            width.min(COLUMN_MOST)
+        };
+        let rows_right = origin.x + rows_width;
+        let mut rows_top = below_y;
+        if has_details {
+            let heading = ui.painter().layout_no_wrap(
                 tr("Stream & controls").to_owned(),
                 bold(t::TYPE_SECTION_SIZE),
                 *ON_SURFACE,
             );
             ui.painter()
-                .galley(pos2(rows_left, below_y), rows_heading.clone(), *ON_SURFACE);
-            let rows_top = below_y + rows_heading.size().y + 12.0;
-            let mut rows_end = self.paint_rows(
-                ui,
-                &rows,
-                Rect::from_min_max(pos2(rows_left, rows_top), pos2(origin.x + width, f32::INFINITY)),
-                host,
-                commands,
-            );
-            rows_end = crate::ui::hub_conflict::draw_override_notice(
-                ui,
-                &host.native.hub,
-                game.app_id,
-                rows_left,
-                origin.x + width,
-                rows_end,
-            );
-            details_end.max(rows_end)
-        } else if has_details {
-            let facts = facts.expect("checked");
-            let card_data = detail_card_data(facts);
-            let details_end = game_detail_cards::paint_more_details(
+                .galley(pos2(origin.x, rows_top), heading.clone(), *ON_SURFACE);
+            rows_top += heading.size().y + 12.0;
+        }
+        let rows_end = self.paint_rows(
+            ui,
+            &rows,
+            Rect::from_min_max(pos2(origin.x, rows_top), pos2(rows_right, f32::INFINITY)),
+            host,
+            commands,
+        );
+        let rows_end = crate::ui::hub_conflict::draw_override_notice(
+            ui,
+            &host.native.hub,
+            game.app_id,
+            origin.x,
+            rows_right,
+            rows_end,
+        );
+        let mut bottom = rows_end.max(cover.bottom());
+        if let Some(facts) = facts.filter(|_| has_details) {
+            let left = if split {
+                rows_right + split_gap
+            } else {
+                origin.x
+            };
+            let top = if beside_title {
+                band_top
+            } else if split {
+                below_y
+            } else {
+                rows_end + space::L
+            };
+            bottom = bottom.max(game_detail_cards::paint_more_details(
                 ui,
                 facts,
-                &card_data,
-                origin.x,
+                &detail_card_data(facts),
+                left,
                 origin.x + width,
-                below_y,
-            );
-            let rows_top = details_end + 8.0;
-            let mut rows_end = self.paint_rows(
-                ui,
-                &rows,
-                Rect::from_min_max(pos2(origin.x, rows_top), pos2(origin.x + width, f32::INFINITY)),
-                host,
-                commands,
-            );
-            rows_end = crate::ui::hub_conflict::draw_override_notice(
-                ui,
-                &host.native.hub,
-                game.app_id,
-                origin.x,
-                origin.x + width,
-                rows_end,
-            );
-            rows_end
-        } else {
-            let rows_left = origin.x;
-            let rows_right = (origin.x + width).min(origin.x + COLUMN_MOST);
-            let mut rows_end = self.paint_rows(
-                ui,
-                &rows,
-                Rect::from_min_max(pos2(rows_left, below_y), pos2(rows_right, f32::INFINITY)),
-                host,
-                commands,
-            );
-            rows_end = crate::ui::hub_conflict::draw_override_notice(
-                ui,
-                &host.native.hub,
-                game.app_id,
-                rows_left,
-                rows_right,
-                rows_end,
-            );
-            rows_end.max(cover.bottom())
-        };
+                top,
+            ));
+        }
 
-        ui.advance_cursor_after_rect(Rect::from_min_max(origin, pos2(origin.x + width, bottom + 24.0)));
+        ui.advance_cursor_after_rect(Rect::from_min_max(
+            origin,
+            pos2(origin.x + width, bottom + 24.0),
+        ));
     }
 
     /// The PC the game is on, and what keeps it from playing if something does. Returns its foot.
@@ -887,20 +767,37 @@ impl Launcher {
 
         let play_rect = Rect::from_min_size(pos2(left, top), vec2(col_w, PLAY_H));
         if away {
-            let action = pc_action(host);
-            let words = action.words();
+            let action = self.pc_action(host);
+            let checking = action.checking(host);
+            let words = if checking {
+                tr("Checking…")
+            } else {
+                action.words()
+            };
             let icon = match action {
                 PcAction::Pair => Icon::Lock,
                 other => other.icon().unwrap_or(Icon::Refresh),
             };
-            let r = play_button(ui, play_rect, Id::unique("game-play"), icon, words, true, false);
+            let r = play_button(
+                ui,
+                play_rect,
+                Id::unique("game-play"),
+                icon,
+                words,
+                !checking,
+                checking,
+            );
             self.focus_item(&r, "play", true);
             any_first = true;
-            if r.clicked() {
+            if game_action_clicked(&r, host, game, words, checking) {
                 commands.push(action.command(host.id));
             }
         } else {
-            let label = if state.resumes { tr("Resume") } else { tr("Play") };
+            let label = if state.resumes {
+                tr("Resume")
+            } else {
+                tr("Play")
+            };
             let working = self.playing_soon(host.id, game.app_id);
             let r = play_button(
                 ui,
@@ -913,10 +810,14 @@ impl Launcher {
             );
             self.focus_item(&r, "play", could_play);
             any_first |= could_play;
-            if r.clicked() {
+            if game_action_clicked(&r, host, game, label, working) {
                 self.press_play(host, game, state, commands);
             }
-            let go = if state.resumes { en("Resume") } else { en("Play") };
+            let go = if state.resumes {
+                en("Resume")
+            } else {
+                en("Play")
+            };
             if let Some(anchor) = menu_request_going(ui, &r, None, go) {
                 self.open_menu(
                     Dialog::GameMenu {
@@ -930,7 +831,7 @@ impl Launcher {
         }
 
         let sec_gap = 10.0;
-        let sec_h = 46.0;
+        let sec_h = 48.0;
         let half_w = ((col_w - sec_gap) / 2.0).floor();
         let mut row_y = play_rect.bottom() + sec_gap;
 
@@ -954,14 +855,20 @@ impl Launcher {
             let pair: &[(StackedAction, Rect)] = match *row {
                 StackedRow::Full(act) => {
                     slots = [
-                        (act, Rect::from_min_size(pos2(left, row_y), vec2(col_w, sec_h))),
+                        (
+                            act,
+                            Rect::from_min_size(pos2(left, row_y), vec2(col_w, sec_h)),
+                        ),
                         (act, Rect::NOTHING),
                     ];
                     &slots[..1]
                 }
                 StackedRow::Split(a, b) => {
                     slots = [
-                        (a, Rect::from_min_size(pos2(left, row_y), vec2(half_w, sec_h))),
+                        (
+                            a,
+                            Rect::from_min_size(pos2(left, row_y), vec2(half_w, sec_h)),
+                        ),
                         (
                             b,
                             Rect::from_min_size(
@@ -1019,9 +926,11 @@ impl Launcher {
                                 pos2(slot.left() + 20.0, slot.center().y - 9.5),
                                 Vec2::splat(19.0),
                             );
-                            ui.scope_builder(UiBuilder::new().max_rect(spin), |ui| spinner(ui, 9.0));
+                            ui.scope_builder(UiBuilder::new().max_rect(spin), |ui| {
+                                spinner(ui, 9.0)
+                            });
                         }
-                        if end.clicked() {
+                        if game_action_clicked(&end, host, game, words, closing) {
                             self.press_end(host, game, state);
                         }
                     }
@@ -1085,18 +994,31 @@ impl Launcher {
         let could_play = state.could_play(host);
         let mut any_first = false;
         if away {
-            let action = pc_action(host);
-            let words = action.words();
+            let action = self.pc_action(host);
+            let checking = action.checking(host);
+            let words = if checking {
+                tr("Checking…")
+            } else {
+                action.words()
+            };
             let w = play_width(ui, words).max(PLAY_LEAST_W);
             let rect = flow.place(w, PLAY_H);
             let icon = match action {
                 PcAction::Pair => Icon::Lock,
                 other => other.icon().unwrap_or(Icon::Refresh),
             };
-            let r = play_button(ui, rect, Id::unique("game-play"), icon, words, true, false);
+            let r = play_button(
+                ui,
+                rect,
+                Id::unique("game-play"),
+                icon,
+                words,
+                !checking,
+                checking,
+            );
             self.focus_item(&r, "play", true);
             any_first = true;
-            if r.clicked() {
+            if game_action_clicked(&r, host, game, words, checking) {
                 commands.push(action.command(host.id));
             }
         } else {
@@ -1119,10 +1041,14 @@ impl Launcher {
             );
             self.focus_item(&r, "play", could_play);
             any_first |= could_play;
-            if r.clicked() {
+            if game_action_clicked(&r, host, game, label, working) {
                 self.press_play(host, game, state, commands);
             }
-            let go = if state.resumes { en("Resume") } else { en("Play") };
+            let go = if state.resumes {
+                en("Resume")
+            } else {
+                en("Play")
+            };
             if let Some(anchor) = menu_request_going(ui, &r, None, go) {
                 self.open_menu(
                     Dialog::GameMenu {
@@ -1165,9 +1091,10 @@ impl Launcher {
             !any_first && state.detail.end == EndAction::None,
         );
         if r.clicked()
-            && let Some(star) = star {
-                commands.push(Command::ToggleFavourite(star));
-            }
+            && let Some(star) = star
+        {
+            commands.push(Command::ToggleFavourite(star));
+        }
         if state.detail.end != EndAction::None {
             let closing = host.native.acting;
             let words = tr("Quit game");
@@ -1189,17 +1116,27 @@ impl Launcher {
                 );
                 ui.scope_builder(UiBuilder::new().max_rect(spin), |ui| spinner(ui, 9.0));
             }
-            if r.clicked() {
+            if game_action_clicked(&r, host, game, words, closing) {
                 self.press_end(host, game, state);
             }
         }
         // Subtle round liquid-glass Options pill beside the primary/secondary actions.
         let opts_rect = flow.place(CAPSULE_H, CAPSULE_H);
-        let opts = icon_capsule(ui, opts_rect, Id::unique("game-options"), Icon::Dots, tr("Options"), true);
+        let opts = icon_capsule(
+            ui,
+            opts_rect,
+            Id::unique("game-options"),
+            Icon::Dots,
+            tr("Options"),
+            true,
+        );
         self.focus_item(&opts, "options", false);
         if opts.clicked() {
             self.open_menu(
-                Dialog::GameMenu { host: host.id, game: target },
+                Dialog::GameMenu {
+                    host: host.id,
+                    game: target,
+                },
                 Anchor::Below(opts.rect),
                 "options".into(),
             );
@@ -1249,18 +1186,24 @@ fn stacked_secondary_rows(list_problem: bool, has_end: bool) -> Vec<StackedRow> 
 /// A frosted liquid-glass pill displaying a vector store glyph and storefront name.
 fn store_info_chip(ui: &Ui, left: f32, center_y: f32, kind: StoreKind, label: &str) -> f32 {
     const H: f32 = 30.0;
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), semibold(t::TYPE_SUB_SIZE), *ON_SURFACE);
+    let galley =
+        ui.painter()
+            .layout_no_wrap(label.to_owned(), semibold(t::TYPE_SUB_SIZE), *ON_SURFACE);
     let w = 11.0 + 15.0 + 7.0 + galley.size().x + 12.0;
     let rect = Rect::from_min_size(pos2(left, center_y - H / 2.0), vec2(w, H));
     let mut out = Vec::new();
     glass::control(&mut out, ui.ctx(), rect, H / 2.0);
     ui.painter().extend(out);
-    let icon_rect = Rect::from_center_size(pos2(rect.left() + 11.0 + 7.5, rect.center().y), Vec2::splat(15.0));
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + 11.0 + 7.5, rect.center().y),
+        Vec2::splat(15.0),
+    );
     store_badges::paint_glyph(ui.painter(), icon_rect, kind, *ON_SURFACE);
     ui.painter().galley(
-        pos2(icon_rect.right() + 7.0, rect.center().y - galley.size().y / 2.0),
+        pos2(
+            icon_rect.right() + 7.0,
+            rect.center().y - galley.size().y / 2.0,
+        ),
         galley,
         *ON_SURFACE,
     );
@@ -1303,12 +1246,12 @@ mod tests {
     fn the_page_is_compact_at_1280_and_keeps_its_cover_in_a_short_window() {
         let at = pos2(48.0, 156.0);
         let wide = game_layout(at, 1184.0, 800.0);
-        assert_eq!(wide.cover.size(), vec2(DETAIL_COVER_MAX_W, (DETAIL_COVER_MAX_W * 1.5).floor()));
-        assert!(wide.column.left() - wide.cover.right() >= GAP_LEAST);
-        assert!(
-            wide.column.right() <= 48.0 + 1184.0 + 1.0,
-            "{wide:?}"
+        assert_eq!(
+            wide.cover.size(),
+            vec2(DETAIL_COVER_MAX_W, (DETAIL_COVER_MAX_W * 1.5).floor())
         );
+        assert!(wide.column.left() - wide.cover.right() >= GAP_LEAST);
+        assert!(wide.column.right() <= 48.0 + 1184.0 + 1.0, "{wide:?}");
         // A short window shrinks the cover, not its shape.
         let short = game_layout(at, 1184.0, 520.0);
         assert!(

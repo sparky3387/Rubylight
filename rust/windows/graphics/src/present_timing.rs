@@ -20,7 +20,6 @@ use windows::{
             Performance::QueryPerformanceCounter,
             Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
         },
-        UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId},
     },
     core::{GUID, PCWSTR, PWSTR},
 };
@@ -539,6 +538,20 @@ impl Default for Stamper {
     }
 }
 impl Stamper {
+    /// Refresh the foreground process id at ~4 Hz using `read_pid` (which
+    /// attaches to the input desktop and clears stale `pid` to `0` when no
+    /// foreground window exists).
+    fn poll_foreground_pid(
+        &mut self,
+        composition: i64,
+        frequency: i64,
+        read_pid: impl FnOnce() -> Option<u32>,
+    ) {
+        if composition >= self.next_poll {
+            self.next_poll = composition + frequency / 4;
+            self.pid = read_pid().unwrap_or(0);
+        }
+    }
     /// Whether present times come from the ETW session; without one `stamp` returns the
     /// capture time unchanged.
     pub fn tracks_presents(&self) -> bool {
@@ -575,13 +588,7 @@ impl Stamper {
             return captured;
         }
         let composition = counter - (age.as_secs_f64() * frequency as f64) as i64;
-        if composition >= self.next_poll {
-            self.next_poll = composition + frequency / 4;
-            // SAFETY: The call only writes the owner's id into `self.pid`; a null window yields 0.
-            unsafe {
-                GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut self.pid));
-            }
-        }
+        self.poll_foreground_pid(composition, frequency, crate::foreground::process);
         let source = self.tracker.as_ref().unwrap().presents(
             self.pid,
             composition,
@@ -784,5 +791,31 @@ mod tests {
         events.watch(5, 30);
         present(&events, 9, 40);
         assert_eq!(recorded(&events), [(9, 40)]);
+    }
+    #[test]
+    fn poll_foreground_pid_resets_stale_pid_when_foreground_is_absent() {
+        let mut stamper = Stamper {
+            tracker: None,
+            output: String::new(),
+            grid: 0,
+            next_mode: 0,
+            next_poll: 0,
+            pid: 0,
+            chain: 0,
+            presents: Vec::new(),
+            counts: Vec::new(),
+            refiner: Refiner::default(),
+        };
+        let frequency = 10_000_000;
+        stamper.poll_foreground_pid(100, frequency, || Some(4242));
+        assert_eq!(stamper.pid, 4242);
+        // Within the 250 ms poll interval, `read_pid` is not invoked.
+        stamper.poll_foreground_pid(100 + frequency / 8, frequency, || {
+            panic!("polled before interval elapsed")
+        });
+        assert_eq!(stamper.pid, 4242);
+        // Once due, a null foreground window (`None`) clears stale `pid` to `0`.
+        stamper.poll_foreground_pid(100 + frequency / 4, frequency, || None);
+        assert_eq!(stamper.pid, 0);
     }
 }

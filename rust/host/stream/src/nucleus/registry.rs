@@ -535,6 +535,15 @@ impl Registry {
         else {
             return own_status(self.pc().as_ref(), app).map_err(|no| no.missing);
         };
+        if let Some(status) = self
+            .own_statuses
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(exe)
+            .filter(|status| status.at.elapsed() < OWN_STATUS_TTL)
+        {
+            return status.status.clone();
+        }
         refuse_path(exe)?;
         let pc = self.pc();
         let modified = apps::probe_as_user(pc.as_ref(), || {
@@ -544,18 +553,6 @@ impl Registry {
         })
         .ok()
         .flatten();
-        let fresh = |status: &&OwnStatus| {
-            status.modified == modified && status.at.elapsed() < OWN_STATUS_TTL
-        };
-        if let Some(status) = self
-            .own_statuses
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(exe)
-            .filter(fresh)
-        {
-            return status.status.clone();
-        }
         let status = own_status(pc.as_ref(), app);
         let lasting = status.as_ref().err().is_none_or(|no| no.lasting);
         let status = status.map_err(|no| no.missing);
@@ -565,6 +562,12 @@ impl Registry {
             .unwrap_or_else(PoisonError::into_inner);
         statuses.retain(|_, status| status.at.elapsed() < OWN_STATUS_TTL);
         if lasting {
+            let changed = statuses
+                .get(exe)
+                .is_some_and(|prev| prev.modified != modified);
+            if changed {
+                tracing::debug!(exe, "Nucleus app executable changed; refreshed own status");
+            }
             statuses.insert(
                 exe.to_string(),
                 OwnStatus {

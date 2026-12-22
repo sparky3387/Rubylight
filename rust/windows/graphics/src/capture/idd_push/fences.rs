@@ -63,6 +63,10 @@ unsafe impl Send for Fences {}
 unsafe impl Sync for Fences {}
 
 impl Fences {
+    pub(super) fn mark_ordering_failed(&self) {
+        self.fail_ordering();
+    }
+
     fn fail_ordering(&self) {
         self.failed.store(true, Ordering::Release);
         if self.on_compute {
@@ -278,10 +282,15 @@ impl Drop for Fences {
                     self.signal_dead_driver(written_target);
                 } else {
                     let remote = remote.clone();
+                    let section = self.section.clone();
                     work.driver_waits.push((
                         self.written.clone(),
                         written_target,
-                        Box::new(move || remote.has_exited()),
+                        Box::new(move || {
+                            remote.has_exited()
+                                || section.header().status().0
+                                    == rubylight_vdisplay_proto::ring::STATUS_DEVICE_LOST
+                        }),
                     ));
                 }
             } else {

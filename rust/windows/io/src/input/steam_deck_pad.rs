@@ -52,6 +52,9 @@ impl DeckPad {
             export.changed();
         }
     }
+    pub(super) fn reset_feedback_state(&mut self) {
+        self.last_rumble = None;
+    }
     /// Rumble Steam set since the last call, as the VHF driver's Xbox
     /// feedback report: low and high motor speed, then trigger motors.
     pub(super) fn feedback(&mut self) -> Option<(u16, Vec<u8>)> {
@@ -59,10 +62,9 @@ impl DeckPad {
         if self.last_rumble.replace(rumble) == Some(rumble) {
             return None;
         }
-        let mut data = rumble.0.to_le_bytes().to_vec();
-        data.extend_from_slice(&rumble.1.to_le_bytes());
-        data.extend_from_slice(&[0; 4]);
-        Some((4, data))
+        let lo = rumble.0.to_le_bytes();
+        let hi = rumble.1.to_le_bytes();
+        Some((4, vec![lo[0], lo[1], hi[0], hi[1], 0, 0, 0, 0]))
     }
 }
 

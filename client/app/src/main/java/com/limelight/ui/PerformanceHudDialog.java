@@ -12,6 +12,7 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AlertDialog;
+import androidx.core.view.ViewCompat;
 
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.chip.Chip;
@@ -35,6 +36,9 @@ public final class PerformanceHudDialog {
         float density = activity.getResources().getDisplayMetrics().density;
         int pad = Math.round(20f * density);
         int gap = Math.round(10f * density);
+        int touchMin = activity.getResources().getDimensionPixelSize(R.dimen.nj_size_touch_min);
+        int rowPadH = Math.round(12f * density);
+        float rowRadius = activity.getResources().getDimension(R.dimen.nj_radius_control);
 
         ScrollView scroll = new ScrollView(activity);
         LinearLayout root = new LinearLayout(activity);
@@ -45,6 +49,7 @@ public final class PerformanceHudDialog {
         TextView styleHeading = new TextView(activity);
         styleHeading.setText(R.string.hud_style_heading);
         styleHeading.setTextAppearance(activity, R.style.TextAppearance_Nightjar_Label);
+        ViewCompat.setAccessibilityHeading(styleHeading, true);
         root.addView(styleHeading);
 
         ChipGroup styleGroup = new ChipGroup(activity);
@@ -64,6 +69,8 @@ public final class PerformanceHudDialog {
             chip.setId(View.generateViewId());
             chip.setText(styleLabels[i]);
             chip.setCheckable(true);
+            chip.setEnsureMinTouchTargetSize(true);
+            chip.setMinHeight(touchMin);
             chip.setChecked(state[0].style == style);
             chip.setOnClickListener(v -> {
                 state[0] = state[0].withStyle(style);
@@ -77,6 +84,7 @@ public final class PerformanceHudDialog {
         metricsHeading.setText(R.string.hud_metrics_heading);
         metricsHeading.setTextAppearance(activity, R.style.TextAppearance_Nightjar_Label);
         metricsHeading.setPadding(0, gap / 2, 0, gap / 2);
+        ViewCompat.setAccessibilityHeading(metricsHeading, true);
         root.addView(metricsHeading);
 
         int[] metricFlags = {
@@ -101,6 +109,10 @@ public final class PerformanceHudDialog {
             MaterialSwitch toggle = new MaterialSwitch(activity);
             toggle.setText(metricLabels[i]);
             toggle.setChecked(state[0].hasMetric(flag));
+            toggle.setMinHeight(touchMin);
+            toggle.setMinimumHeight(touchMin);
+            toggle.setPaddingRelative(rowPadH, gap / 2, rowPadH, gap / 2);
+            toggle.setBackground(new GlassControlDrawable(activity, GlassControlDrawable.Kind.ROW, rowRadius));
             toggle.setOnCheckedChangeListener((buttonView, isChecked) -> {
                 state[0] = state[0].withMetric(flag, isChecked);
                 // Keep UI synchronized if sanitizeMask re-enabled FPS as last active metric.
@@ -119,12 +131,18 @@ public final class PerformanceHudDialog {
         MaterialSwitch hdrSwitch = new MaterialSwitch(activity);
         hdrSwitch.setText(R.string.hud_hdr_contrast);
         hdrSwitch.setChecked(state[0].hdrContrast);
-        hdrSwitch.setPadding(0, gap, 0, gap / 2);
+        hdrSwitch.setMinHeight(touchMin);
+        hdrSwitch.setMinimumHeight(touchMin);
+        hdrSwitch.setPaddingRelative(rowPadH, gap / 2, rowPadH, gap / 2);
+        hdrSwitch.setBackground(new GlassControlDrawable(activity, GlassControlDrawable.Kind.ROW, rowRadius));
         hdrSwitch.setOnCheckedChangeListener((buttonView, isChecked) -> {
             state[0] = state[0].withHdrContrast(isChecked);
             if (listener != null) listener.onConfigChanged(state[0]);
         });
-        root.addView(hdrSwitch);
+        LinearLayout.LayoutParams hdrParams = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hdrParams.topMargin = gap / 2;
+        root.addView(hdrSwitch, hdrParams);
 
         TextView dragHint = new TextView(activity);
         dragHint.setText(R.string.hud_drag_hint);
@@ -134,6 +152,8 @@ public final class PerformanceHudDialog {
 
         MaterialButton resetPosButton = new MaterialButton(activity, null, R.attr.nightjarButtonTonalStyle);
         resetPosButton.setText(R.string.hud_reset_position);
+        resetPosButton.setMinHeight(touchMin);
+        resetPosButton.setMinimumHeight(touchMin);
         resetPosButton.setEnabled(state[0].customPositionEnabled);
         resetPosButton.setOnClickListener(v -> {
             state[0] = state[0].withoutCustomPosition();

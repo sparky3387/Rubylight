@@ -60,21 +60,40 @@ impl<B: super::RadeonBackend> super::Controller<B> {
         journal: &mut super::Journal,
         entry: &super::Entry,
         toggle: &str,
+        created_temps: &mut Vec<String>,
     ) -> (
         super::RestoreResult,
         Vec<super::Entry>,
         Vec<(super::Entry, String)>,
     ) {
         let group = toggle.strip_suffix(".enabled").unwrap_or(toggle);
-        let partners: Vec<String> = super::model::excluded_by(group)
-            .map(|other| format!("{other}.enabled"))
-            .filter(|id| {
-                matches!(
-                    self.backend.read_value(entry.gpu, id),
-                    Ok(super::Value::Bool(true))
-                )
-            })
-            .collect();
+        let excluded: Vec<&'static str> = super::model::excluded_by(group).collect();
+        let mut partners: Vec<String> = vec![];
+        if !excluded.is_empty() {
+            let settings = match self.backend.read(entry.gpu) {
+                Ok(settings) => settings,
+                Err(e) => return (super::RestoreResult::Failed(e.0), vec![], vec![]),
+            };
+            for other in excluded {
+                let id = format!("{other}.enabled");
+                let Some(partner) = super::find(&settings, &id) else {
+                    continue;
+                };
+                if partner.value == Some(super::Value::Bool(true)) {
+                    if partner.state != super::State::Configurable {
+                        return (
+                            super::RestoreResult::Failed(format!(
+                                "cannot restore {}: {} is on and cannot be turned off automatically",
+                                entry.id, id
+                            )),
+                            vec![],
+                            vec![],
+                        );
+                    }
+                    partners.push(id);
+                }
+            }
+        }
         let mut temporary: Vec<String> = vec![];
         // Existing journal entries whose `written` is temporarily updated to match the
         // driver state while the feature is toggled, so a failure or crash cannot make a
@@ -162,6 +181,7 @@ impl<B: super::RadeonBackend> super::Controller<B> {
                         );
                     }
                 }
+                created_temps.extend(temporary);
                 (super::RestoreResult::Failed(message), vec![], vec![])
             }
             Err((message, true)) => {

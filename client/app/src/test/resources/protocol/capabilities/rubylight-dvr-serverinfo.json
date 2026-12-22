@@ -5,7 +5,7 @@
   "nativeCapabilities": {
     "api_version": 1,
     "host": {"name": "Rubylight DVR fixture", "version": "7.0.0", "unique_id": "7d2e9b14-58c3-4f0a-b6e1-0c9a3f5d2e84"},
-    "features": ["library", "files.upload", "files.download", "usb", "clipboard.image", "folders", "folders.mount", "coop", "neural.frame_generation", "session.mic_only", "stream.dvr"],
+    "features": ["library", "files.upload", "files.download", "usb", "clipboard.image", "folders", "folders.mount", "coop", "session.mic_only", "stream.dvr"],
     "permissions": {"list": true, "view": true, "launch": true, "host_control": false, "file_upload": true, "file_download": true, "usb": true, "shared_folders": true}
   },
   "features": {
@@ -20,7 +20,7 @@
     "host_display_modes": "unsupported:virtual_display_driver",
     "display_scale": "unsupported:virtual_display_driver",
     "fractional_refresh": "supported",
-    "host_vrr": "supported",
+    "host_vrr": "unsupported",
     "runtime_bitrate": "supported",
     "pyrowave": "supported",
     "pyrowave_records": "supported",
@@ -57,11 +57,11 @@
     "image_clipboard": "supported",
     "shared_folders": "supported",
     "coop": "supported",
-    "neural_frame_generation": "supported",
     "mic_only": "supported",
-    "continue_here": {"only": "rust", "availability": "unsupported", "comment": "Android reads the native list itself: NativeCapabilities.offersContinueHere"},
+    "continue_here": "unsupported",
     "pc_restart": "unsupported",
     "pc_shutdown": "unsupported",
+    "pc_hibernate": "unsupported",
     "host_update": "unsupported",
     "pairing_approve": "unsupported",
     "quick_suspend": "unsupported",
@@ -79,6 +79,14 @@
     "aead_audio": "unsupported",
     "acked_ltr": "unsupported",
     "hdr_calibration": "unsupported",
-    "gamepad_override": "unsupported"
+    "gamepad_override": "unsupported",
+    "workstation_workspaces": "unsupported",
+    "workstation_control": "unsupported",
+    "pairing_guide": "unsupported",
+    "wifi_keep_awake": "unsupported",
+    "privacy_curtain": "unsupported",
+    "monitor_switch": "unsupported",
+    "dvr_download": "unsupported",
+    "workstation_agent": "unsupported"
   }
 }

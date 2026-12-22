@@ -32,6 +32,113 @@ export function buttonMessage(button: number, down: boolean): InputMessage | nul
   return Number.isInteger(button) && button >= 0 && button <= 4 ? { v: 1, type: 'mouse-button', button, down } : null;
 }
 
+/**
+ * Buffered `input` bytes past which motion waits for the channel to drain. The host's input
+ * channel is ordered and reliable, so every pointermove used to queue behind every earlier
+ * one: under load the pointer fell seconds behind the hand. Motion is now coalesced to the
+ * latest sample per frame and held while more than this much is buffered; keys and buttons
+ * always go at once (and flush the pending motion first, preserving their order).
+ */
+export const MAX_BUFFERED_AMOUNT = 128 * 1024;
+
+const nextFrame = (callback: () => void): unknown =>
+  typeof requestAnimationFrame === 'function' ? requestAnimationFrame(() => callback()) : setTimeout(callback, 16);
+
+type MotionMessage = Extract<InputMessage, { type: 'mouse-move' | 'mouse-position' }>;
+
+/**
+ * Per-frame motion sender: one coalesced motion message per animation frame (summing relative
+ * `mouse-move` deltas and keeping only the latest absolute `mouse-position`), and none while the
+ * channel's buffered amount is past [`MAX_BUFFERED_AMOUNT`]. Non-motion messages flush pending
+ * motion first—even under backpressure—so a button press or key event never precedes a move
+ * sampled before it.
+ */
+export class MoveQueue {
+  private pending: MotionMessage[] = [];
+  private scheduled = false;
+
+  constructor(
+    private emit: (message: InputMessage) => void,
+    private buffered: () => number,
+    private frame: (callback: () => void) => unknown = nextFrame,
+  ) {}
+
+  push(message: InputMessage) {
+    if (message.type === 'mouse-move') {
+      if (!Number.isFinite(message.dx) || !Number.isFinite(message.dy)) return;
+      const dx = message.dx || 0;
+      const dy = message.dy || 0;
+      const len = this.pending.length;
+      const last = len > 0 ? this.pending[len - 1] : undefined;
+      if (last && last.type === 'mouse-move') {
+        const sumX = last.dx + dx;
+        const sumY = last.dy + dy;
+        if (sumX === 0 && sumY === 0) {
+          this.pending.pop();
+        } else {
+          last.dx = sumX || 0;
+          last.dy = sumY || 0;
+        }
+      } else if (dx !== 0 || dy !== 0) {
+        this.pending.push({ v: 1, type: 'mouse-move', dx, dy });
+      }
+      if (this.pending.length > 0) this.schedule();
+      return;
+    }
+    if (message.type === 'mouse-position') {
+      const len = this.pending.length;
+      const last = len > 0 ? this.pending[len - 1] : undefined;
+      if (last && last.type === 'mouse-position') {
+        this.pending[len - 1] = message;
+      } else {
+        this.pending.push(message);
+      }
+      this.schedule();
+      return;
+    }
+    this.flushNow();
+    this.emit(message);
+  }
+
+  flush() {
+    if (this.pending.length === 0) return;
+    if (this.buffered() > MAX_BUFFERED_AMOUNT) {
+      this.schedule();
+      return;
+    }
+    this.flushNow();
+  }
+
+  /** Forgets the pending motion (the channel is closing or was replaced). */
+  clear() {
+    this.pending.length = 0;
+    this.scheduled = false;
+  }
+
+  private flushNow() {
+    const len = this.pending.length;
+    if (len === 0) return;
+    if (len === 1) {
+      const msg = this.pending[0]!;
+      this.pending.length = 0;
+      this.emit(msg);
+      return;
+    }
+    const batch = this.pending;
+    this.pending = [];
+    for (let i = 0; i < batch.length; i++) this.emit(batch[i]!);
+  }
+
+  private schedule() {
+    if (this.scheduled) return;
+    this.scheduled = true;
+    this.frame(() => {
+      this.scheduled = false;
+      this.flush();
+    });
+  }
+}
+
 /** Relative mouse delta while pointer-locked; drops zero and non-finite values. */
 export function moveMessage(dx: number, dy: number): InputMessage | null {
   if (!Number.isFinite(dx) || !Number.isFinite(dy) || (dx === 0 && dy === 0)) return null;
@@ -79,6 +186,67 @@ export function exitPointerLock(doc: Document | undefined = typeof document === 
 const clamp = (value: number) => Math.min(1, Math.max(0, value));
 
 type Size = { width: number; height: number };
+export type RectBox = { left: number; top: number; width: number; height: number };
+
+/**
+ * Caches an element's `getBoundingClientRect()` across high-frequency `pointermove` and
+ * cursor-position updates, invalidating on resize, scroll, fullscreen, or style changes.
+ */
+export class CachedRect {
+  private el: Element | null = null;
+  private cached: RectBox | null = null;
+  private stopObs: (() => void) | null = null;
+
+  setElement(el: Element | undefined | null) {
+    if (el === this.el) return;
+    this.disconnect();
+    this.el = el ?? null;
+    this.cached = null;
+    if (!el || typeof window === 'undefined') return;
+    const invalidate = () => {
+      this.cached = null;
+    };
+    window.addEventListener('resize', invalidate, { passive: true });
+    window.addEventListener('scroll', invalidate, { passive: true, capture: true });
+    const doc = typeof document === 'undefined' ? null : document;
+    doc?.addEventListener('fullscreenchange', invalidate);
+    const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(invalidate) : null;
+    ro?.observe(el);
+    const mo = typeof MutationObserver === 'function' ? new MutationObserver(invalidate) : null;
+    mo?.observe(el, { attributes: true, attributeFilter: ['style', 'class'] });
+    this.stopObs = () => {
+      window.removeEventListener('resize', invalidate);
+      window.removeEventListener('scroll', invalidate, { capture: true });
+      doc?.removeEventListener('fullscreenchange', invalidate);
+      ro?.disconnect();
+      mo?.disconnect();
+    };
+  }
+
+  invalidate() {
+    this.cached = null;
+  }
+
+  read(): RectBox | null {
+    if (!this.el) return null;
+    if (this.cached) return this.cached;
+    const rect = this.el.getBoundingClientRect();
+    const box = { left: rect.left, top: rect.top, width: rect.width, height: rect.height };
+    if (box.width > 0 && box.height > 0) this.cached = box;
+    return box;
+  }
+
+  destroy() {
+    this.disconnect();
+    this.el = null;
+    this.cached = null;
+  }
+
+  private disconnect() {
+    this.stopObs?.();
+    this.stopObs = null;
+  }
+}
 
 /**
  * The part of the video that is the picture. AMD encodes AV1 at sizes like 1920×1080 padded (as
@@ -166,10 +334,13 @@ const BUTTON_BITS = [1, 4, 2, 8, 16];
  * the mask on every pointer event instead of `pointerdown` and `pointerup`.
  */
 export function buttonChanges(previous: number, current: number): InputMessage[] {
+  const diff = previous ^ current;
+  if (diff === 0) return [];
   const out: InputMessage[] = [];
-  BUTTON_BITS.forEach((bit, button) => {
-    if ((previous & bit) !== (current & bit)) out.push({ v: 1, type: 'mouse-button', button, down: (current & bit) !== 0 });
-  });
+  for (let button = 0; button < BUTTON_BITS.length; button++) {
+    const bit = BUTTON_BITS[button]!;
+    if (diff & bit) out.push({ v: 1, type: 'mouse-button', button, down: (current & bit) !== 0 });
+  }
   return out;
 }
 

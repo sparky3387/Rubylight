@@ -6,19 +6,66 @@
 //! again. The prompt never comes back by itself.
 //!
 //! macOS's helper for a device one of its drivers keeps
-//! ([`usb_macos_root`](crate::usb_macos_root)) is behind a password prompt too, and nothing lets
-//! it run without one, so there the automatic attach brings the prompt up: once each time the
-//! device is plugged in, and never again by itself after an attach that failed behind it
-//! ([`note_password_asked`]). Giving such a device back to macOS looks like unplugging it and
-//! plugging it in again, which the thread waits out ([`list_in_flux`]), and a device that is
-//! attached has had its attach for this plug-in, whoever started it
-//! ([`attached_have_been_tried`]). One that is unplugged while the helper has it is forgotten at
-//! once, should it be back before the next look.
+//! ([`usb_macos_root`](crate::usb_macos_root)) takes a device an administrator allowed it
+//! without a prompt. The password that allows it one is asked for once, and there the automatic
+//! attach brings the prompt up: for a device that has had none, and never again by itself after
+//! an attach that failed behind it ([`note_password_asked`]). Giving such a device back to
+//! macOS looks like unplugging it and plugging it in again, which the thread waits out
+//! ([`list_in_flux`]), and a device that is attached has had its attach for this plug-in,
+//! whoever started it ([`attached_have_been_tried`]). One that is unplugged while the helper
+//! has it is forgotten at once, should it be back before the next look.
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
+
+#[derive(Default)]
+pub(super) struct AutoWakeState {
+    stop: bool,
+    wake: bool,
+}
+
+/// Drops with [`Panel`] to signal `usb-auto` to exit, and wakes a parked thread when the user
+/// adds an automatic entry after the list had emptied.
+pub(super) struct AutoHandle {
+    state: Arc<(Mutex<AutoWakeState>, Condvar)>,
+}
+
+impl AutoHandle {
+    pub(super) fn pair() -> (Self, Arc<(Mutex<AutoWakeState>, Condvar)>) {
+        let state = Arc::new((Mutex::new(AutoWakeState::default()), Condvar::new()));
+        (Self { state: Arc::clone(&state) }, state)
+    }
+
+    pub(super) fn wake(&self) {
+        let (lock, cv) = &*self.state;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).wake = true;
+        cv.notify_one();
+    }
+
+    /// Parks indefinitely until either woken by [`wake`] (`true`) or dropped (`false`).
+    pub(super) fn park_until_woken_or_stopped(state: &(Mutex<AutoWakeState>, Condvar)) -> bool {
+        let (lock, cv) = state;
+        let guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = cv
+            .wait_while(guard, |st| !st.stop && !st.wake)
+            .unwrap_or_else(PoisonError::into_inner);
+        if guard.stop {
+            return false;
+        }
+        guard.wake = false;
+        true
+    }
+}
+
+impl Drop for AutoHandle {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        lock.lock().unwrap_or_else(PoisonError::into_inner).stop = true;
+        cv.notify_one();
+    }
+}
 
 use super::{attach_tracked, list_with, Local, Panel, Route};
 use crate::strings::trf;
@@ -46,9 +93,9 @@ pub(crate) fn note_password_failed() {
     PASSWORD_FAILED.with(|failed| failed.set(failed.get() + 1));
 }
 
-/// Counts a password prompt an open on this thread brings up (macOS's helper, which asks every
-/// time and for the automatic attach too). An attach that fails after it, however far it got,
-/// leaves the device alone like one whose password did not go through
+/// Counts a password prompt an open on this thread brings up (macOS's helper, which asks once
+/// for a device, and for the automatic attach too). An attach that fails after it, however far
+/// it got, leaves the device alone like one whose password did not go through
 /// ([`hushed_on_password_failure`]), so that no retry brings the prompt back.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(crate) fn note_password_asked() {
@@ -81,7 +128,7 @@ pub(super) fn hushed_on_password_failure<T>(quiet: &Mutex<Vec<String>>, local: &
 /// Whether the list of devices is in flux: macOS is bringing a device back up that its helper
 /// gave back ([`usb_macos_root`](crate::usb_macos_root)), which unplugs it for a moment. The
 /// automatic attach waits that out, or it would take the device for one that was plugged in
-/// again and ask for its password by itself right after it was detached.
+/// again and attach it by itself right after it was detached.
 fn list_in_flux() -> bool {
     #[cfg(target_os = "macos")]
     {
@@ -93,10 +140,11 @@ fn list_in_flux() -> bool {
     }
 }
 
-/// macOS: attaching a device may ask for the password, so one of `local` that is `attached`
-/// has had its attach for this plug-in, whoever started it. Detaching it then, also after the
-/// automatic attach failed and the user attached it by hand, does not bring the prompt up by
-/// itself: only plugging it in again does.
+/// macOS: giving a device back looks like plugging it in, and attaching one may ask for the
+/// password, so one of `local` that is `attached` has had its attach for this plug-in, whoever
+/// started it. Detaching it then, also after the automatic attach failed and the user attached
+/// it by hand, does not attach it again or bring the prompt up by itself: only plugging it in
+/// again does.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
 pub(super) fn attached_have_been_tried(local: &[Local], attached: impl Fn(&str) -> bool, tried: &mut HashMap<String, Option<Instant>>) {
     for device in local {
@@ -115,13 +163,14 @@ pub(super) fn auto_route(device: &Local) -> Option<Route> {
     }
 }
 
-/// Whether `local` has any Windows non-WinUSB device on `auto` (not hushed, busy, or cooling
+/// Whether `local` has any Windows non-WinUSB device on `auto` (not ignored, hushed, busy, or cooling
 /// down) that needs `offer_usbipd` (`usbipd state`) before deciding whether it can attach
 /// automatically.
 #[cfg(any(windows, test))]
 pub(super) fn needs_usbipd_probe(
     local: &[Local],
     auto: &[String],
+    ignored: &[String],
     quiet: &[String],
     busy: impl Fn(&str) -> bool,
     tried: &HashMap<String, Option<Instant>>,
@@ -130,7 +179,7 @@ pub(super) fn needs_usbipd_probe(
     local.iter().any(|device| {
         if !matches!(device.blocked, Some(super::Blocked::NoWinUsb(_))) { return false; }
         let key = auto_key(device.vid, device.pid);
-        if !auto.contains(&key) || quiet.contains(&key) || busy(&device.busid) { return false; }
+        if !auto.contains(&key) || ignored.contains(&key) || quiet.contains(&key) || busy(&device.busid) { return false; }
         match tried.get(&device.busid) {
             Some(None) => false,
             Some(Some(retry_at)) if now < *retry_at => false,
@@ -140,13 +189,14 @@ pub(super) fn needs_usbipd_probe(
 }
 
 /// The devices of `local` to attach automatically now, with their route: on the list and not on
-/// `quiet`, forwardable (directly or through usbipd-win), not attached or being opened, and either
+/// `ignored` or `quiet`, forwardable (directly or through usbipd-win), not attached or being opened, and either
 /// unseen since plug-in (`tried` has no entry) or past their failed retry cooldown
 /// (`Some(retry_at) <= now`). `tried` forgets unplugged devices and backs off blocked devices
 /// usbipd-win does not offer so Windows does not re-probe `usbipd state` on every poll tick.
 pub(super) fn auto_due(
     local: &[Local],
     auto: &[String],
+    ignored: &[String],
     quiet: &[String],
     busy: impl Fn(&str) -> bool,
     tried: &mut HashMap<String, Option<Instant>>,
@@ -156,7 +206,7 @@ pub(super) fn auto_due(
     let mut due = Vec::new();
     for device in local {
         let key = auto_key(device.vid, device.pid);
-        if !auto.contains(&key) || quiet.contains(&key) { continue; }
+        if !auto.contains(&key) || ignored.contains(&key) || quiet.contains(&key) { continue; }
         if busy(&device.busid) { continue; }
         match tried.get(&device.busid) {
             Some(None) => continue,
@@ -178,28 +228,86 @@ impl Panel {
         self.auto.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    fn ignored(&self) -> MutexGuard<'_, Vec<String>> {
+        self.ignored.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Lets the automatic attach try `local` again: the user acted on it.
     pub(super) fn unhush(&self, local: &Local) {
         let key = auto_key(local.vid, local.pid);
         self.quiet.lock().unwrap_or_else(PoisonError::into_inner).retain(|k| *k != key);
     }
 
+    /// Whether `local` is hidden from forwarding (never offered or auto-attached).
+    pub fn is_ignored(&self, local: &Local) -> bool {
+        self.ignored().contains(&auto_key(local.vid, local.pid))
+    }
+
     /// Whether `local` is attached automatically when it is plugged in.
     pub fn is_auto(&self, local: &Local) -> bool {
-        self.auto().contains(&auto_key(local.vid, local.pid))
+        let key = auto_key(local.vid, local.pid);
+        !self.ignored().contains(&key) && self.auto().contains(&key)
     }
 
     /// Adds `local` to the automatic list or takes it off; the thread attaches an added one.
+    /// Enabling Automatic clears any ignore entry for the same `vid:pid`.
     pub fn set_auto(&mut self, local: &Local, on: bool) {
         let key = auto_key(local.vid, local.pid);
-        if on { self.unhush(local); }
+        if on {
+            self.unhush(local);
+            let removed = {
+                let mut ignored = self.ignored();
+                let before = ignored.len();
+                ignored.retain(|k| *k != key);
+                ignored.len() != before
+            };
+            if removed {
+                self.ignored_changed = true;
+            }
+        }
         {
             let mut auto = self.auto();
             if on == auto.contains(&key) { return; }
             if on { auto.push(key); } else { auto.retain(|k| *k != key); }
         }
         self.auto_changed = true;
-        if on { self.start_auto(); }
+        if on {
+            if let Some(handle) = &self.auto_thread {
+                handle.wake();
+            } else {
+                self.start_auto();
+            }
+        }
+    }
+
+    /// Adds `local` to the ignore list ("Never offer") or restores it. Ignoring removes it from
+    /// Automatic forwarding and detaches every active attachment matching its `vid:pid`.
+    pub fn set_ignored(&mut self, local: &Local, on: bool) {
+        let key = auto_key(local.vid, local.pid);
+        {
+            let mut ignored = self.ignored();
+            if on == ignored.contains(&key) { return; }
+            if on { ignored.push(key.clone()); } else { ignored.retain(|k| *k != key); }
+        }
+        self.ignored_changed = true;
+        if on {
+            let removed = {
+                let mut auto = self.auto();
+                let before = auto.len();
+                auto.retain(|k| *k != key);
+                auto.len() != before
+            };
+            if removed {
+                self.auto_changed = true;
+            }
+            for active in self
+                .attachments()
+                .into_iter()
+                .filter(|a| a.is_active() && auto_key(a.vid, a.pid) == key)
+            {
+                self.detach(active.request_id);
+            }
+        }
     }
 
     /// The automatic list after the user changed it, once, for saving.
@@ -207,16 +315,39 @@ impl Panel {
         std::mem::take(&mut self.auto_changed).then(|| self.auto().clone())
     }
 
+    /// The ignore list after the user changed it, once, for saving.
+    pub fn take_ignored_change(&mut self) -> Option<Vec<String>> {
+        std::mem::take(&mut self.ignored_changed).then(|| self.ignored().clone())
+    }
+
     /// Starts the thread that attaches the automatic list's devices, while the list has any.
     pub(super) fn start_auto(&mut self) {
         if self.auto_thread.is_some() || self.auto().is_empty() { return; }
-        let (stop, stopped) = std::sync::mpsc::channel::<()>();
-        let (forwarder, opening, auto, quiet, owner) = (self.forwarder.clone(), self.opening.clone(), self.auto.clone(), self.quiet.clone(), self.owner);
+        let (stop, wake_state) = AutoHandle::pair();
+        let (forwarder, opening, auto, ignored, quiet, owner) = (
+            self.forwarder.clone(),
+            self.opening.clone(),
+            self.auto.clone(),
+            self.ignored.clone(),
+            self.quiet.clone(),
+            self.owner,
+        );
         let spawned = std::thread::Builder::new().name("usb-auto".into()).spawn(move || {
             let mut tried = HashMap::new();
             let mut context: Option<rusb::Context> = None;
+            let is_stopped = || wake_state.0.lock().unwrap_or_else(PoisonError::into_inner).stop;
             loop {
+                if is_stopped() || forwarder.is_ended() {
+                    return;
+                }
                 let wanted = auto.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                if wanted.is_empty() {
+                    if !AutoHandle::park_until_woken_or_stopped(&wake_state) {
+                        return;
+                    }
+                    continue;
+                }
+                let hidden = ignored.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 let hushed = quiet.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 if context.is_none() {
                     match rusb::Context::new() {
@@ -232,10 +363,7 @@ impl Panel {
                             let busy = |busid: &str| {
                                 opening.lock().unwrap_or_else(PoisonError::into_inner).busids.iter().any(|b| b == busid) || attached(busid)
                             };
-                            let stream_ended = || {
-                                !matches!(stopped.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
-                                    || forwarder.is_ended()
-                            };
+                            let stream_ended = || is_stopped() || forwarder.is_ended();
                             if stream_ended() {
                                 return;
                             }
@@ -250,15 +378,19 @@ impl Panel {
                                 attached_have_been_tried(&local, attached, &mut tried);
                             }
                             #[cfg(windows)]
-                            if needs_usbipd_probe(&local, &wanted, &hushed, busy, &tried, now) {
+                            if needs_usbipd_probe(&local, &wanted, &hidden, &hushed, busy, &tried, now) {
                                 super::offer_usbipd(&mut local);
                                 if stream_ended() {
                                     return;
                                 }
                             }
-                            for (device, route) in auto_due(&local, &wanted, &hushed, busy, &mut tried, now) {
+                            for (device, route) in auto_due(&local, &wanted, &hidden, &hushed, busy, &mut tried, now) {
                                 if stream_ended() {
                                     return;
+                                }
+                                let key = auto_key(device.vid, device.pid);
+                                if ignored.lock().unwrap_or_else(PoisonError::into_inner).contains(&key) {
+                                    continue;
                                 }
                                 if !opening.lock().unwrap_or_else(PoisonError::into_inner).try_start(&device.busid) {
                                     continue;
@@ -266,6 +398,15 @@ impl Panel {
                                 eprintln!("nightjar: USB {}: attaching {} automatically", device.busid, device.name);
                                 if !attach_tracked(&forwarder, owner, (route, false), &opening, &quiet, &device) {
                                     tried.insert(device.busid, Some(Instant::now() + AUTO_RETRY_COOLDOWN));
+                                } else if ignored.lock().unwrap_or_else(PoisonError::into_inner).contains(&key) {
+                                    // User hid this model while open/attach was in flight: detach it immediately.
+                                    for active in forwarder
+                                        .list()
+                                        .into_iter()
+                                        .filter(|a| a.is_active() && auto_key(a.vid, a.pid) == key)
+                                    {
+                                        let _ = forwarder.detach(active.request_id);
+                                    }
                                 }
                             }
                         }
@@ -275,8 +416,18 @@ impl Panel {
                         }
                     }
                 }
-                // The channel closes with the panel: the stream ended.
-                if !matches!(stopped.recv_timeout(AUTO_POLL), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) { return; }
+                let (lock, cv) = &*wake_state;
+                let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                if !guard.stop && !guard.wake {
+                    let (g, _) = cv
+                        .wait_timeout(guard, AUTO_POLL)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    guard = g;
+                }
+                if guard.stop {
+                    return;
+                }
+                guard.wake = false;
             }
         });
         match spawned {

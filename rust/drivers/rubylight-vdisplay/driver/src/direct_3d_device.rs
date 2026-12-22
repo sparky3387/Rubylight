@@ -6,8 +6,10 @@
 //!
 //! Dual-mode:
 //! - Default (Windows 11 23H2 / IddCx 1.10, Windows 11 24H2+ without opt-in, or
-//!   `RLVD_FORCE_D3D11=1`): creates a pooled `ID3D11Device` with `SetGPUThreadPriority(7)`,
-//!   `SetMaximumFrameLatency(1)`, and multithread protection.
+//!   `RLVD_FORCE_D3D11=1`): creates a pooled `ID3D11Device` with realtime GPU thread
+//!   priority on AMD adapters only (`SetGPUThreadPriority(7)`; on NVIDIA the top priority
+//!   immediate context starves the scheduler, #249/#263), `SetMaximumFrameLatency(1)`, and
+//!   multithread protection.
 //! - Opt-in on Windows 11 24H2/25H2+ with IddCx 1.11 (`ADD_FLAG_D3D12` or `RLVD_FORCE_D3D12=1`,
 //!   resolved per monitor by `crate::entry::resolve_d3d12`): creates a pooled free-threaded
 //!   `ID3D12Device` so each swap-chain worker runs on its own hardware DMA Copy Engine queue
@@ -71,8 +73,12 @@ pub struct Direct3DDevice {
     vendor_id: u32,
     /// Minted per successful `init`, so a TDR recreate on the same LUID is a new epoch.
     epoch: u32,
-    /// Set once any worker saw this device removed; the pool then recreates.
-    removed: AtomicBool,
+    /// Set only after confirmed hardware removal (`GetDeviceRemovedReason() != S_OK`).
+    hw_removed: AtomicBool,
+    /// Set on software retirement (`retire_pool` or worker drain failure) as well as hardware
+    /// removal; tells workers to exit and the pool to recreate without falsely claiming the
+    /// underlying GPU device is gone.
+    retired: AtomicBool,
 }
 
 impl Direct3DDevice {
@@ -88,12 +94,27 @@ impl Direct3DDevice {
         self.vendor_id
     }
 
-    pub fn is_removed(&self) -> bool {
-        self.removed.load(Ordering::Acquire)
+    /// Whether this device has been retired (either by software retirement such as
+    /// sleep/stop/drain timeout or by confirmed hardware removal).
+    pub fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire) || self.hw_removed.load(Ordering::Acquire)
     }
 
+    /// Software retirement: stops workers and forces the pool to recreate without marking
+    /// the GPU hardware device as removed.
+    pub fn retire(&self) {
+        if !self.retired.swap(true, Ordering::AcqRel) && !self.hw_removed.load(Ordering::Acquire) {
+            dbglog!(
+                "[rlvd] D3D device epoch {} retired; workers stop, the pool recreates",
+                self.epoch
+            );
+        }
+    }
+
+    /// Record confirmed hardware device removal (`GetDeviceRemovedReason() != S_OK`).
     pub fn mark_removed(&self) {
-        if !self.removed.swap(true, Ordering::AcqRel) {
+        self.retired.store(true, Ordering::Release);
+        if !self.hw_removed.swap(true, Ordering::AcqRel) {
             dbglog!(
                 "[rlvd] D3D device epoch {} removed; workers stop, the pool recreates",
                 self.epoch
@@ -101,43 +122,52 @@ impl Direct3DDevice {
         }
     }
 
-    /// Whether the underlying D3D12 or D3D11 device is still healthy (not removed).
-    pub fn is_alive(&self) -> bool {
-        if self.is_removed() {
-            return false;
+    /// Whether the underlying D3D12 or D3D11 device is confirmed hardware-removed
+    /// (`GetDeviceRemovedReason() != S_OK`), caching any newly observed removal.
+    pub fn is_hardware_removed(&self) -> bool {
+        if self.hw_removed.load(Ordering::Acquire) {
+            return true;
         }
-        match &self.backend {
+        let removed = match &self.backend {
             DeviceBackend::D3d12(d) => {
                 // SAFETY: plain status query on the live D3D12 device.
-                unsafe { d.GetDeviceRemovedReason() }.is_ok()
+                unsafe { d.GetDeviceRemovedReason() }.is_err()
             }
             DeviceBackend::D3d11 { device, .. } => {
                 // SAFETY: plain status query on the live D3D11 device.
-                unsafe { device.GetDeviceRemovedReason() }.is_ok()
+                unsafe { device.GetDeviceRemovedReason() }.is_err()
             }
+        };
+        if removed {
+            self.mark_removed();
         }
+        removed
+    }
+
+    /// Whether the device is still active and usable by workers (neither retired nor
+    /// hardware-removed).
+    pub fn is_alive(&self) -> bool {
+        if self.is_retired() {
+            return false;
+        }
+        !self.is_hardware_removed()
     }
 
     /// Flush the D3D11 immediate context and wait (bounded) for a `D3D11_QUERY_EVENT` query to
-    /// complete on the GPU before releasing shared ring textures or fences. No-op on D3D12
-    /// (where `Copier::drain_gpu` drains the worker's copy queue fence directly).
-    pub fn drain_d3d11_gpu(&self, cached_query: &mut Option<ID3D11Query>) {
+    /// complete on the GPU before releasing shared ring textures or fences. Returns `true`
+    /// when GPU work finished or the device was removed, and `false` on timeout/query failure.
+    /// No-op on D3D12 (where `Copier::drain_gpu` drains the worker's copy queue fence directly).
+    pub fn drain_d3d11_gpu(&self, cached_query: &mut Option<ID3D11Query>) -> bool {
         let DeviceBackend::D3d11 {
             device,
             context: device_context,
         } = &self.backend
         else {
-            return;
+            return true;
         };
-        if self.is_removed() {
+        if self.is_hardware_removed() {
             *cached_query = None;
-            return;
-        }
-        // SAFETY: a plain status query on the live device.
-        if unsafe { device.GetDeviceRemovedReason() }.is_err() {
-            self.mark_removed();
-            *cached_query = None;
-            return;
+            return true;
         }
         if cached_query.is_none() {
             let desc = D3D11_QUERY_DESC {
@@ -153,18 +183,18 @@ impl Direct3DDevice {
                     // SAFETY: a plain status query on the live device.
                     if unsafe { device.GetDeviceRemovedReason() }.is_err() {
                         self.mark_removed();
-                    } else {
-                        // SAFETY: plain flush of the multithread-protected immediate context.
-                        unsafe { device_context.Flush() };
+                        return true;
                     }
-                    return;
+                    // SAFETY: plain flush of the multithread-protected immediate context.
+                    unsafe { device_context.Flush() };
+                    return false;
                 }
             }
         }
         let Some(query) = cached_query.as_ref() else {
             // SAFETY: plain flush of the multithread-protected immediate context.
             unsafe { device_context.Flush() };
-            return;
+            return false;
         };
         // SAFETY: `query` belongs to `device`, and `device_context` is multithread-protected;
         // `End` + `Flush` submits all prior work and the event query.
@@ -187,7 +217,7 @@ impl Direct3DDevice {
                 )
             };
             match res {
-                Ok(()) if done.as_bool() => return,
+                Ok(()) if done.as_bool() => return true,
                 Ok(()) => {}
                 Err(e) => {
                     dbglog!("[rlvd] D3D11 GetData(EVENT) failed: {e:?}");
@@ -195,13 +225,14 @@ impl Direct3DDevice {
                     if unsafe { device.GetDeviceRemovedReason() }.is_err() {
                         self.mark_removed();
                         *cached_query = None;
+                        return true;
                     }
-                    return;
+                    return false;
                 }
             }
-            if self.is_removed() {
+            if self.hw_removed.load(Ordering::Acquire) {
                 *cached_query = None;
-                return;
+                return true;
             }
             if started.elapsed() >= GPU_DRAIN_BUDGET {
                 dbglog!(
@@ -209,7 +240,7 @@ impl Direct3DDevice {
                     started.elapsed().as_millis(),
                     self.epoch
                 );
-                return;
+                return false;
             }
             if spins < 8 {
                 spins += 1;
@@ -219,7 +250,7 @@ impl Direct3DDevice {
                 if unsafe { device.GetDeviceRemovedReason() }.is_err() {
                     self.mark_removed();
                     *cached_query = None;
-                    return;
+                    return true;
                 }
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -233,7 +264,10 @@ impl Direct3DDevice {
         device.ok_or_else(|| Error::new(E_FAIL, "ID3D12Device not found"))
     }
 
-    fn init_d3d11(adapter: &IDXGIAdapter1) -> Result<(ID3D11Device, ID3D11DeviceContext), Error> {
+    fn init_d3d11(
+        adapter: &IDXGIAdapter1,
+        vendor_id: u32,
+    ) -> Result<(ID3D11Device, ID3D11DeviceContext), Error> {
         let mut device = None;
         let mut device_context = None;
         // Drop unused VIDEO_SUPPORT (in-driver encode was retired) to avoid extra video-engine
@@ -259,7 +293,13 @@ impl Direct3DDevice {
         let device = device.ok_or_else(|| Error::new(E_FAIL, "ID3D11Device not found"))?;
         let device_context =
             device_context.ok_or_else(|| Error::new(E_FAIL, "ID3D11DeviceContext not found"))?;
-        if let Ok(dxgi) = device.cast::<IDXGIDevice>() {
+        // Realtime GPU thread priority stays AMD-only, as `swap_chain_processor::use_rt_gpu`
+        // already gates the IddCx realtime priority: at priority 7 the immediate context's
+        // per-frame copies starve an NVIDIA scheduler under HAGS (#249), and on the D3D11
+        // path that missed this gate the adapter was removed outright (#263).
+        if vendor_id == VENDOR_AMD
+            && let Ok(dxgi) = device.cast::<IDXGIDevice>()
+        {
             // SAFETY: plain priority setter on the live DXGI device.
             let _ = unsafe { dxgi.SetGPUThreadPriority(7) };
         }
@@ -294,7 +334,7 @@ impl Direct3DDevice {
         let backend = if use_d3d12 {
             DeviceBackend::D3d12(Self::init_d3d12(&adapter)?)
         } else {
-            let (device, context) = Self::init_d3d11(&adapter)?;
+            let (device, context) = Self::init_d3d11(&adapter, vendor_id)?;
             DeviceBackend::D3d11 { device, context }
         };
         let epoch = DEVICE_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
@@ -310,7 +350,8 @@ impl Direct3DDevice {
             luid: adapter_luid,
             vendor_id,
             epoch,
-            removed: AtomicBool::new(false),
+            hw_removed: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
         })
     }
 }
@@ -324,15 +365,17 @@ const DEVICE_POOL_CAP: usize = 4;
 static DEVICE_EPOCH: AtomicU32 = AtomicU32::new(0);
 
 /// Sleep/stop ends the render-device epoch even when DXGI has not reported removal.
-/// Mark devices before releasing the pool: a racing assignment cannot reuse one.
+/// Retire devices before releasing the pool: a racing assignment cannot reuse one, while
+/// teardown still drains live GPU work unless hardware removal is actually confirmed.
 pub fn retire_pool() {
     let retired = {
         let mut pool = crate::registry::lock(&DEVICE_POOL);
         for (_, device) in pool.iter() {
-            device.mark_removed();
+            device.retire();
         }
         core::mem::take(&mut *pool)
     };
+    crate::copier::shutdown_deferred_reaper();
     drop(retired);
 }
 
@@ -341,9 +384,10 @@ pub fn luid_key(luid: LUID) -> i64 {
     (i64::from(luid.HighPart) << 32) | i64::from(luid.LowPart)
 }
 
-/// Get or create the pooled device for `(luid, use_d3d12)`, recreating one that was removed.
-/// Switching between D3D11 and D3D12 on the same adapter evicts the opposite-mode entry only while
-/// no worker holds it, without marking it removed, so any worker still holding its `Arc` finishes cleanly.
+/// Get or create the pooled device for `(luid, use_d3d12)`, recreating one that was retired
+/// or removed. Switching between D3D11 and D3D12 on the same adapter evicts the opposite-mode
+/// entry only while no worker holds it, without retiring it, so any worker still holding its
+/// `Arc` finishes cleanly.
 pub fn pooled_device(luid: LUID, use_d3d12: bool) -> Option<Arc<Direct3DDevice>> {
     let key = (luid_key(luid), use_d3d12);
     let mut pool = crate::registry::lock(&DEVICE_POOL);
@@ -355,7 +399,7 @@ pub fn pooled_device(luid: LUID, use_d3d12: bool) -> Option<Arc<Direct3DDevice>>
         if dev.is_alive() {
             return Some(dev.clone());
         }
-        dev.mark_removed();
+        dev.retire();
         pool.remove(pos);
     }
     // Release the opposite-mode device on the same adapter when switching modes, but only when

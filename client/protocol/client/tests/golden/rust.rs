@@ -107,7 +107,16 @@ impl RustVideo {
     }
 
     pub fn receive(&mut self, datagram: &[u8], now_us: u64) {
+        self.expire_before(now_us);
         self.receiver.receive(datagram, now_us, &mut self.sink);
+    }
+
+    pub fn expire_before(&mut self, now_us: u64) {
+        while let Some(due) = self.receiver.reorder_deadline_us()
+            && due < now_us
+        {
+            self.receiver.expire_reorder(due, &mut self.sink);
+        }
     }
 
     /// Completes queued frames like the decoder thread: decoded, or needing a key frame.

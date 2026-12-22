@@ -44,20 +44,37 @@ public class NativeDecodeSwitchesTest {
         assertTrue(after, after.contains("if (strcmp(syncFdWait, \"0\") != 0) {"));
     }
 
+    // The host C++ test exercises the driver calls. Pin the Android device negotiation here too.
+    @Test
+    public void vulkanTriesSharedPresentationWithoutCompressionControlBeforeGivingItUp() throws Exception {
+        String source = read("src/main/jni/vulkan/vulkan_renderer.cpp").replaceAll("\\s+", " ");
+        assertTrue(source.contains("if (hasSharedPresentExt_ && " +
+                "hasExtension(extensions, VK_EXT_IMAGE_COMPRESSION_CONTROL_EXTENSION_NAME) && " +
+                "hasExtension(extensions, VK_EXT_IMAGE_COMPRESSION_CONTROL_SWAPCHAIN_EXTENSION_NAME)) { " +
+                "deviceSetup_.compression.query("));
+        int disable = source.indexOf("deviceSetup_.compression.enabled = false;");
+        int retry = source.indexOf("result = createWithPriority();", disable);
+        int dropShared = source.indexOf("hasSharedPresentExt_ = false;", disable);
+        assertTrue(disable > 0 && retry > disable && dropShared > retry);
+    }
+
     // PyroWave early screen image was retired as a UI setting; the renderer receives false by
     // default while the debug.nightjar.pyro_preacquire system property can still override it.
     @Test
     public void thePyroWavePreacquireSettingIsRetiredAndThePropertyStillOverridesIt() throws Exception {
         String renderer = read("src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java");
-        assertTrue(renderer.contains("prefs.upscalingMode, prefs.upscalingSharpness, context, false,\n" +
-                "                    false)"));
+        assertTrue(renderer.replaceAll("\\s+", " ").contains(
+                "prefs.upscalingMode, prefs.upscalingSharpness, context, false, false, " +
+                "MediaCodecVulkanHelper.wantsFrontBuffer(prefs, true)"));
         String pyroWave = read("src/main/java/com/limelight/binding/video/PyroWaveDecoderRenderer.java");
-        assertTrue(pyroWave.contains("Context context, boolean maxClocks, boolean preacquire) {"));
-        assertTrue(pyroWave.contains("SgsrConstants.edgeSharpness(sharpness), preacquire,"));
-        assertTrue(pyroWave.contains("float edgeSharpness, boolean preacquire,"));
+        assertTrue(pyroWave.contains("Context context, boolean maxClocks, boolean preacquire, boolean frontBuffer) {"));
+        assertTrue(pyroWave.contains("SgsrConstants.edgeSharpness(sharpness), preacquire, frontBuffer,"));
+        assertTrue(pyroWave.contains("float edgeSharpness, boolean preacquire, boolean frontBuffer,"));
         String nativeSource = readSources("src/main/jni/pyrowave-renderer", "pyrowave_");
-        assertTrue(nativeSource.contains("jfloat edgeSharpness, jboolean preacquire,"));
-        assertTrue(nativeSource.contains("upscale, edgeSharpness, preacquire)) {"));
+        assertTrue(nativeSource.contains("jfloat edgeSharpness, jboolean preacquire, jboolean frontBuffer,"));
+        assertTrue(nativeSource.contains("upscale, edgeSharpness, preacquire, frontBuffer)"));
+        assertTrue(nativeSource.contains("frontBuffer = requestFrontBuffer && pacingMode == 0;"));
+        assertTrue(nativeSource.contains("preacquireImages = requested && framePacingMode == 0 && !frontBuffer;"));
         assertTrue(nativeSource.contains("configurePreacquire(preacquireSetting);"));
         assertTrue(nativeSource.contains("__system_property_get(\"debug.nightjar.pyro_preacquire\", value);"));
         assertTrue(nativeSource.contains(

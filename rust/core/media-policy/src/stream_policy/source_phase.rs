@@ -2,6 +2,38 @@
 
 use std::time::{Duration, Instant};
 
+/// Exact fast invariant unsigned division/remainder by `d >= 2` using a 64-bit reciprocal.
+#[derive(Clone, Copy)]
+struct FastDivU64 {
+    d: u64,
+    recip: u64,
+}
+
+impl FastDivU64 {
+    #[inline]
+    fn new(d: u64) -> Self {
+        debug_assert!(d >= 2);
+        Self {
+            d,
+            recip: ((1u128 << 64) / u128::from(d)) as u64,
+        }
+    }
+
+    #[inline]
+    fn div(self, n: u64) -> u64 {
+        let q = ((u128::from(n) * u128::from(self.recip)) >> 64) as u64;
+        let rem = n - q * self.d;
+        q + u64::from(rem >= self.d)
+    }
+
+    #[inline]
+    fn rem(self, n: u64) -> u64 {
+        let q = ((u128::from(n) * u128::from(self.recip)) >> 64) as u64;
+        let rem = n - q * self.d;
+        if rem >= self.d { rem - self.d } else { rem }
+    }
+}
+
 /// Rolling phase of a stable source close to the requested stream rate, or
 /// close to a whole multiple of it.
 /// Capture can publish extra compositions between real source updates. Those
@@ -54,8 +86,13 @@ impl SourcePhase {
     pub(super) fn fold(&mut self, multiple: u64) {
         self.multiple = multiple;
         let cycle = self.cycle_ns();
+        if cycle <= 1 {
+            self.samples[..self.count].fill(0);
+            return;
+        }
+        let div = FastDivU64::new(cycle);
         for index in 0..self.count {
-            self.samples[index] = self.elapsed_ns[index] % cycle;
+            self.samples[index] = div.rem(self.elapsed_ns[index]);
         }
     }
     /// A source updating 2 to 4 times a stream period (a 120 Hz game at
@@ -135,21 +172,37 @@ impl SourcePhase {
     pub(super) fn peak(&self) -> (u64, usize) {
         let cycle = self.cycle_ns();
         let mut bins = [0usize; 64];
-        for &sample in &self.samples[..self.count] {
-            bins[(u128::from(sample) * 64 / u128::from(cycle)) as usize] += 1;
+        if (2..=u64::MAX / 64).contains(&cycle) {
+            let div = FastDivU64::new(cycle);
+            for &sample in &self.samples[..self.count] {
+                bins[div.div(sample << 6) as usize] += 1;
+            }
+        } else {
+            for &sample in &self.samples[..self.count] {
+                bins[(u128::from(sample) * 64 / u128::from(cycle)) as usize] += 1;
+            }
         }
         // The bins within the radius on either side: 4 of 64 at a multiple
         // of 1.
         let half = (u128::from(self.radius_ns()) * 64 / u128::from(cycle)) as usize;
-        let population = |bin: usize| {
-            (0..=2 * half)
-                .map(|offset| bins[(bin + offset + 64 - half) % 64])
-                .sum::<usize>()
-        };
-        let peak = (0..64).max_by_key(|&bin| population(bin)).unwrap();
+        let mut window: usize = (0..=2 * half)
+            .map(|offset| bins[(offset + 64 - half) & 63])
+            .sum();
+        let mut best_bin = 0usize;
+        let mut best_pop = window;
+        for bin in 1..64usize {
+            let add_idx = (bin + half) & 63;
+            let sub_idx = (bin + 64 - half - 1) & 63;
+            window = window + bins[add_idx] - bins[sub_idx];
+            // Tie-break to the largest bin index, matching Iterator::max_by_key.
+            if window >= best_pop {
+                best_pop = window;
+                best_bin = bin;
+            }
+        }
         (
-            ((peak as u128 * 2 + 1) * u128::from(cycle) / 128) as u64,
-            population(peak),
+            ((best_bin as u128 * 2 + 1) * u128::from(cycle) / 128) as u64,
+            best_pop,
         )
     }
     pub(super) fn offset(&self, at: Instant) -> u64 {
@@ -200,34 +253,63 @@ impl SourcePhase {
             0
         };
         let newest = (self.next + self.samples.len() - 1) % self.samples.len();
-        let period = u128::from(self.cycle_ns());
-        let cycle = |elapsed: u64| {
-            (u128::from(elapsed) + period - u128::from(center) + period / 2) / period
-        };
-        let first = cycle(self.elapsed_ns[oldest]);
-        let last = cycle(self.elapsed_ns[newest]);
-        let complete = last.saturating_sub(first + 1);
-        let updates = u128::from(self.multiple.clamp(1, 4));
+        let cycle_ns = self.cycle_ns();
+        let radius = self.radius_ns();
+        let updates = self.multiple.clamp(1, 4);
         let mut matched = [0u128; 4];
-        let mut previous = None;
-        for offset in 0..self.count {
-            let index = (oldest + offset) % self.samples.len();
-            let cycle = cycle(self.elapsed_ns[index]);
-            if cycle > first
-                && cycle < last
-                && previous != Some(cycle)
-                && self.distance(self.samples[index], center) <= self.radius_ns()
-            {
-                matched[(cycle % updates) as usize] += 1;
-                previous = Some(cycle);
-            }
-        }
+
+        // Fast 64-bit reciprocal path when `elapsed + bias` cannot overflow u64
+        // (holds for ~584 years of continuous stream uptime).
+        let bias = cycle_ns.saturating_sub(center).saturating_add(cycle_ns / 2);
+        let max_elapsed = self.elapsed_ns[newest];
+        let (first, last): (u128, u128) =
+            if cycle_ns >= 2 && center <= cycle_ns && max_elapsed.checked_add(bias).is_some() {
+                let div = FastDivU64::new(cycle_ns);
+                let first64 = div.div(self.elapsed_ns[oldest] + bias);
+                let last64 = div.div(max_elapsed + bias);
+                let mut previous = None;
+                for offset in 0..self.count {
+                    let index = (oldest + offset) & 63;
+                    if self.distance(self.samples[index], center) <= radius {
+                        let c = div.div(self.elapsed_ns[index] + bias);
+                        if c > first64 && c < last64 && previous != Some(c) {
+                            matched[(c % updates) as usize] += 1;
+                            previous = Some(c);
+                        }
+                    }
+                }
+                (u128::from(first64), u128::from(last64))
+            } else {
+                let period = u128::from(cycle_ns);
+                let cycle = |elapsed: u64| {
+                    (u128::from(elapsed) + period - u128::from(center) + period / 2) / period
+                };
+                let first = cycle(self.elapsed_ns[oldest]);
+                let last = cycle(max_elapsed);
+                let updates128 = u128::from(updates);
+                let mut previous = None;
+                for offset in 0..self.count {
+                    let index = (oldest + offset) & 63;
+                    if self.distance(self.samples[index], center) <= radius {
+                        let c = cycle(self.elapsed_ns[index]);
+                        if c > first && c < last && previous != Some(c) {
+                            matched[(c % updates128) as usize] += 1;
+                            previous = Some(c);
+                        }
+                    }
+                }
+                (first, last)
+            };
+
+        let complete = last.saturating_sub(first + 1);
+        let updates128 = u128::from(updates);
         // The complete cycles first + 1 ..= last - 1 of each update.
-        let start = (first + 1) % updates;
-        (0..updates)
+        let start = (first + 1) % updates128;
+        (0..updates128)
             .map(|update| {
-                let extra = u128::from((update + updates - start) % updates < complete % updates);
-                (matched[update as usize], complete / updates + extra)
+                let extra =
+                    u128::from((update + updates128 - start) % updates128 < complete % updates128);
+                (matched[update as usize], complete / updates128 + extra)
             })
             .min_by(|a, b| (a.0 * b.1).cmp(&(b.0 * a.1)).then(a.1.cmp(&b.1)))
             .unwrap_or((0, 0))
@@ -317,12 +399,16 @@ impl SourcePhase {
         let center = match (self.multiple_from(least), retained) {
             (Some(center), _) => center,
             (None, Some(center)) => {
-                self.fold(multiple);
+                if self.multiple != multiple {
+                    self.fold(multiple);
+                }
                 center
             }
             (None, None) => {
                 // The phase over the whole period, as before.
-                self.fold(1);
+                if self.multiple != 1 {
+                    self.fold(1);
+                }
                 let (center, population) = self.peak();
                 if population * 100 < self.count * 65 {
                     return;
@@ -331,27 +417,52 @@ impl SourcePhase {
             }
         };
         let cycle = self.cycle_ns();
-        let half = i128::from(cycle / 2);
-        let period = i128::from(cycle);
-        let radius = i128::from(self.radius_ns());
+        let radius = self.radius_ns();
         let mut sum = 0i128;
         let mut count = 0i128;
-        for &sample in &self.samples[..self.count] {
-            let delta = (i128::from(sample) - i128::from(center) + half).rem_euclid(period) - half;
-            if delta.abs() <= radius {
-                sum += delta;
-                count += 1;
+        if cycle <= i64::MAX as u64 {
+            let cycle_i = cycle as i64;
+            let half_i = (cycle / 2) as i64;
+            let center_i = center as i64;
+            let radius_i = radius as i64;
+            for &sample in &self.samples[..self.count] {
+                let mut delta = sample as i64 - center_i;
+                let shifted = delta + half_i;
+                if shifted >= cycle_i {
+                    delta -= cycle_i;
+                } else if shifted < 0 {
+                    delta += cycle_i;
+                }
+                if delta.abs() <= radius_i {
+                    sum += i128::from(delta);
+                    count += 1;
+                }
+            }
+        } else {
+            let half = i128::from(cycle / 2);
+            let period = i128::from(cycle);
+            let radius_i = i128::from(radius);
+            for &sample in &self.samples[..self.count] {
+                let delta =
+                    (i128::from(sample) - i128::from(center) + half).rem_euclid(period) - half;
+                if delta.abs() <= radius_i {
+                    sum += delta;
+                    count += 1;
+                }
             }
         }
         if count > 0 {
+            let period = i128::from(cycle);
             let center = (i128::from(center) + sum / count).rem_euclid(period) as u64;
             self.center = Some(center);
-            self.last_phase = self.samples[..self.count]
-                .iter()
-                .zip(&self.elapsed_ns[..self.count])
-                .filter(|&(sample, _)| self.distance(*sample, center) <= self.radius_ns())
-                .map(|(_, &elapsed)| self.origin.unwrap() + Duration::from_nanos(elapsed))
-                .max();
+            let mut max_elapsed: Option<u64> = None;
+            for i in 0..self.count {
+                if self.distance(self.samples[i], center) <= radius {
+                    let e = self.elapsed_ns[i];
+                    max_elapsed = Some(max_elapsed.map_or(e, |m| m.max(e)));
+                }
+            }
+            self.last_phase = max_elapsed.map(|e| self.origin.unwrap() + Duration::from_nanos(e));
         }
     }
 }

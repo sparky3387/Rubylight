@@ -12,16 +12,19 @@ pub mod meta;
 pub mod pairing;
 pub mod poll;
 pub mod power;
+mod siblings;
 pub mod store;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod tests_regressions;
+#[cfg(test)]
+mod tests_siblings;
 
 pub use identity::{IdentityStore, LoadedIdentity};
 pub use meta::{HostMetaEntry, HostMetaStore};
 pub use nightjar_policy::hosts::{
-    ALL_PACKED_MODES, ALIAS_MAX_CHARS, EndpointSlot, HostCapabilitiesSnapshot, HostNames,
+    ALIAS_MAX_CHARS, ALL_PACKED_MODES, EndpointSlot, HostCapabilitiesSnapshot, HostNames,
     HostNotice, HostNoticesState, HostPackedEntry, HostPackedModesState, IdentityFile,
     NOTICE_FRAME_WARP_UNAVAILABLE, NOTICE_PACKED_UNAVAILABLE, NOTICE_PYROWAVE_FALLBACK,
     PinnedAddress, SharedHostFields, keep_readable_hosts,

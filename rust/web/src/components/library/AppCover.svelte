@@ -1,3 +1,58 @@
+<script module lang="ts">
+  import type { CoverTheme } from './cover-generator';
+
+  // One theme watch for every cover on the page: a grid of covers used to install a
+  // MutationObserver and a media listener per tile. Subscribers share the single watch,
+  // which is torn down when the last cover goes away.
+  type ThemeListener = (theme: CoverTheme) => void;
+  const listeners = new Set<ThemeListener>();
+  let observer: MutationObserver | undefined;
+  let watch: MediaQueryList | undefined;
+
+  function readActiveTheme(): CoverTheme {
+    if (typeof document === 'undefined') return 'dark';
+    const explicit = document.documentElement.dataset.theme;
+    if (explicit === 'light') return 'light';
+    if (explicit === 'dark') return 'dark';
+    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+      return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+    }
+    return 'dark';
+  }
+
+  function broadcast() {
+    const theme = readActiveTheme();
+    for (const listener of listeners) listener(theme);
+  }
+
+  function ensureWatch() {
+    if (observer || typeof document === 'undefined') return;
+    observer = new MutationObserver(broadcast);
+    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
+    watch =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia('(prefers-color-scheme: light)')
+        : undefined;
+    watch?.addEventListener?.('change', broadcast);
+  }
+
+  /** Follow the console's light/dark theme until the returned function is called. */
+  export function subscribeCoverTheme(listener: ThemeListener): () => void {
+    ensureWatch();
+    listeners.add(listener);
+    listener(readActiveTheme());
+    return () => {
+      listeners.delete(listener);
+      if (!listeners.size) {
+        observer?.disconnect();
+        watch?.removeEventListener?.('change', broadcast);
+        observer = undefined;
+        watch = undefined;
+      }
+    };
+  }
+</script>
+
 <script lang="ts">
   import { api } from '../../lib/api';
   import { coverVersion } from './app';
@@ -6,7 +61,6 @@
     resolveCoverStyle,
     type CoverOrientation,
     type CoverStyle,
-    type CoverTheme,
   } from './cover-generator';
 
   let {
@@ -36,35 +90,9 @@
 
   let detectedTheme = $state<CoverTheme>('dark');
 
-  function readActiveTheme(): CoverTheme {
-    if (typeof document === 'undefined') return 'dark';
-    const explicit = document.documentElement.dataset.theme;
-    if (explicit === 'light') return 'light';
-    if (explicit === 'dark') return 'dark';
-    if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
-      return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
-    }
-    return 'dark';
-  }
-
   $effect(() => {
     if (theme !== 'auto' || typeof document === 'undefined') return;
-    detectedTheme = readActiveTheme();
-    const observer = new MutationObserver(() => {
-      detectedTheme = readActiveTheme();
-    });
-    observer.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme'] });
-    const mq = typeof window !== 'undefined' && typeof window.matchMedia === 'function'
-      ? window.matchMedia('(prefers-color-scheme: light)')
-      : null;
-    const onMedia = () => {
-      detectedTheme = readActiveTheme();
-    };
-    mq?.addEventListener?.('change', onMedia);
-    return () => {
-      observer.disconnect();
-      mq?.removeEventListener?.('change', onMedia);
-    };
+    return subscribeCoverTheme((next) => (detectedTheme = next));
   });
 
   const activeTheme = $derived<CoverTheme>(theme === 'auto' ? detectedTheme : theme);
@@ -110,18 +138,9 @@
     background: var(--sunken);
     display: grid;
     place-items: center;
-    transition:
-      transform var(--duration-fast) var(--ease-standard),
-      box-shadow var(--duration-fast) var(--ease-standard);
   }
   .cover.landscape {
     aspect-ratio: 16 / 9;
-  }
-  /* The one hover of a cover that opens its game, on Home's shelf as on the Games grid (whose
-     cover sits in a frame with its badges, so the grid lifts that frame the same way): it rises. */
-  :global(a:is(:hover, :focus-visible)) > .cover {
-    transform: translateY(-2px);
-    box-shadow: var(--shadow-raised);
   }
   img {
     width: 100%;

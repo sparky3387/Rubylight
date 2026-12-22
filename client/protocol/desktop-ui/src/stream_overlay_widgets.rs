@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use egui::Ui;
 use nightjar_policy::http::{
-    GuestAction, InviteCreated, SessionGuest, SessionGuests, GUEST_CONTROLLER,
-    GUEST_KEYBOARD_MOUSE, GUEST_VIEW,
+    GUEST_CONTROLLER, GUEST_KEYBOARD_MOUSE, GUEST_VIEW, GuestAction, InviteCreated, SessionGuest,
+    SessionGuests,
 };
 
 use crate::strings::{en, tr, trf};
@@ -39,6 +39,21 @@ const PYROWAVE_SEGMENTS: [(u32, u32); 10] = [
     (4_000_000, 250_000),
     (8_000_000, 500_000),
 ];
+/// iPhone Duo: where the bitrate sliders end, see [`slider_ceiling`].
+const DUO_MAX_KBPS: u32 = 300_000;
+
+/// The bitrate a slider ends at, for a codec that takes up to `codec_max`. On iPhone Duo that is
+/// 300 Mbps, well past what Wi-Fi carries steadily: the rail is 150 points short, and at its end a
+/// slip of the finger asked for the codec's 2 Gbps. A higher bitrate already set stays until it is
+/// moved, and PyroWave, which needs such rates, keeps its own end.
+pub fn slider_ceiling(ctx: &egui::Context, codec_max: u32, set_kbps: u32) -> u32 {
+    if crate::ui::safe_area::duo(ctx).is_some() && codec_max <= MAX_KBPS {
+        codec_max.min(DUO_MAX_KBPS.max(set_kbps))
+    } else {
+        codec_max
+    }
+}
+
 /// The idle time after the last keyboard or gamepad step before the bitrate is sent.
 pub const COMMIT_DELAY: Duration = Duration::from_millis(450);
 
@@ -143,7 +158,12 @@ pub fn parse_bitrate_for(text: &str, max_kbps: u32) -> Option<u32> {
     } else {
         (text.strip_suffix("mbps").unwrap_or(&text), 1000.0)
     };
-    let value = number.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0)? * scale;
+    let value = number
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite() && *v > 0.0)?
+        * scale;
     Some((value.round() as u32).clamp(MIN_KBPS, ceiling))
 }
 
@@ -160,7 +180,11 @@ impl Scrub {
         if changed {
             self.changed_at = Some(now);
         }
-        let due = released || (!dragging && self.changed_at.is_some_and(|at| now.duration_since(at) >= COMMIT_DELAY));
+        let due = released
+            || (!dragging
+                && self
+                    .changed_at
+                    .is_some_and(|at| now.duration_since(at) >= COMMIT_DELAY));
         due && self.changed_at.take().is_some()
     }
 }
@@ -177,11 +201,22 @@ pub fn bitrate_slider_bar(ui: &mut egui::Ui, value: &mut u32, enabled: bool) -> 
 }
 
 /// [`bitrate_slider_bar`] with an explicit codec ceiling (e.g. 2 Gbps standard, 8 Gbps PyroWave).
-pub fn bitrate_slider_bar_for(ui: &mut egui::Ui, value: &mut u32, max_kbps: u32, enabled: bool) -> bool {
+pub fn bitrate_slider_bar_for(
+    ui: &mut egui::Ui,
+    value: &mut u32,
+    max_kbps: u32,
+    enabled: bool,
+) -> bool {
     bitrate_slider_inner(ui, value, max_kbps, enabled, false)
 }
 
-fn bitrate_slider_inner(ui: &mut egui::Ui, value: &mut u32, max_kbps: u32, enabled: bool, show_label: bool) -> bool {
+fn bitrate_slider_inner(
+    ui: &mut egui::Ui,
+    value: &mut u32,
+    max_kbps: u32,
+    enabled: bool,
+    show_label: bool,
+) -> bool {
     let ceiling = ceiling_for(max_kbps);
     let mut at = position_for(*value, ceiling);
     let before = at;
@@ -203,7 +238,9 @@ fn bitrate_slider_inner(ui: &mut egui::Ui, value: &mut u32, max_kbps: u32, enabl
                         field
                             .speed(0.25)
                             .custom_formatter(move |at, _| bitrate_label(kbps_for(at, ceiling)))
-                            .custom_parser(move |text| parse_bitrate_for(text, ceiling).map(|k| position_for(k, ceiling)))
+                            .custom_parser(move |text| {
+                                parse_bitrate_for(text, ceiling).map(|k| position_for(k, ceiling))
+                            })
                     },
                 )
             })
@@ -213,8 +250,15 @@ fn bitrate_slider_inner(ui: &mut egui::Ui, value: &mut u32, max_kbps: u32, enabl
     if at != before {
         *value = kbps_for(at, ceiling);
     }
-    let mut scrub = ui.data(|d| d.get_temp::<Scrub>(scrub_id())).unwrap_or_default();
-    let send = scrub.step(at != before, response.dragged(), response.drag_stopped(), Instant::now());
+    let mut scrub = ui
+        .data(|d| d.get_temp::<Scrub>(scrub_id()))
+        .unwrap_or_default();
+    let send = scrub.step(
+        at != before,
+        response.dragged(),
+        response.drag_stopped(),
+        Instant::now(),
+    );
     if scrub.changed_at.is_some() {
         ui.ctx().request_repaint_after(COMMIT_DELAY);
     }
@@ -230,7 +274,8 @@ fn scrub_id() -> egui::Id {
 
 /// Whether a slider change was still waiting for [`COMMIT_DELAY`]; it no longer waits after this.
 pub fn take_pending_bitrate_slider(ctx: &egui::Context) -> bool {
-    ctx.data_mut(|d| d.remove_temp::<Scrub>(scrub_id())).is_some_and(|scrub| scrub.changed_at.is_some())
+    ctx.data_mut(|d| d.remove_temp::<Scrub>(scrub_id()))
+        .is_some_and(|scrub| scrub.changed_at.is_some())
 }
 
 /// What a permission string means for the user.
@@ -291,7 +336,10 @@ pub fn show_guests(
                 let_in.request_focus();
             }
             if let_in.clicked() {
-                actions.push(GuestUiAction::Guest(GuestAction::Approve { id: request.id, permission: None }));
+                actions.push(GuestUiAction::Guest(GuestAction::Approve {
+                    id: request.id,
+                    permission: None,
+                }));
             }
             if ui.button(tr("Deny")).clicked() {
                 actions.push(GuestUiAction::Guest(GuestAction::Deny(request.id)));
@@ -299,14 +347,18 @@ pub fn show_guests(
         });
     }
     if read.guests.is_empty() && read.waiting.is_empty() {
-        ui.add(egui::Label::new(egui::RichText::new(tr("Nobody has joined your game")).weak()).wrap());
+        ui.add(
+            egui::Label::new(egui::RichText::new(tr("Nobody has joined your game")).weak()).wrap(),
+        );
     }
     for guest in &read.guests {
         ui.separator();
         ui.add(egui::Label::new(guest_line(read, guest)).wrap());
         ui.horizontal_wrapped(|ui| {
             for permission in [GUEST_VIEW, GUEST_CONTROLLER, GUEST_KEYBOARD_MOUSE] {
-                if permission != guest.permission && ui.button(permission_label(permission)).clicked() {
+                if permission != guest.permission
+                    && ui.button(permission_label(permission)).clicked()
+                {
                     actions.push(GuestUiAction::Guest(GuestAction::Permission {
                         id: guest.id,
                         permission: permission.to_owned(),
@@ -319,7 +371,9 @@ pub fn show_guests(
                         actions.push(GuestUiAction::Guest(GuestAction::KeyboardMouse(None)));
                     }
                 } else if ui.button(tr("Give keyboard")).clicked() {
-                    actions.push(GuestUiAction::Guest(GuestAction::KeyboardMouse(Some(guest.id))));
+                    actions.push(GuestUiAction::Guest(GuestAction::KeyboardMouse(Some(
+                        guest.id,
+                    ))));
                 }
             }
             if ui.button(tr("Kick")).clicked() {
@@ -339,7 +393,9 @@ pub fn show_guests(
                 }
             }
             GuestsInviteView::Making => {
-                ui.add(egui::Label::new(egui::RichText::new(tr("Making an invite…")).weak()).wrap());
+                ui.add(
+                    egui::Label::new(egui::RichText::new(tr("Making an invite…")).weak()).wrap(),
+                );
             }
             GuestsInviteView::Made(made) => {
                 ui.add(egui::Label::new(tr("Send this invite to one person. It pairs their Nightjar as a guest once, and works for a day.")).wrap());
@@ -374,6 +430,7 @@ pub struct UsbDeviceView {
     pub usbipd: bool,
     pub can_auto: bool,
     pub auto_on: bool,
+    pub ignored: bool,
     pub opening: bool,
     pub active: Option<(u32, String)>,
 }
@@ -395,6 +452,10 @@ pub struct UsbPanelView {
     /// The shares Nightjar left in usbipd-win when it stopped, and whether they are being given back.
     pub usbipd_left: usize,
     pub usbipd_giving_back: bool,
+    /// macOS: Nightjar's USB helper is installed, which takes the devices the user allowed it
+    /// without a password, and whether it is being removed.
+    pub helper_installed: bool,
+    pub helper_removing: bool,
 }
 
 /// Action triggered by the stream menu's USB section.
@@ -406,8 +467,12 @@ pub enum UsbUiAction {
     AttachUsbipd(String),
     Detach(u32),
     SetAuto(String, bool),
+    SetIgnored(String, bool),
     /// Give back what Nightjar left shared in usbipd-win (Windows asks for administrator rights).
     GiveBackUsbipd,
+    /// Remove Nightjar's USB helper and the devices it was allowed (macOS asks for an
+    /// administrator's password).
+    RemoveHelper,
 }
 
 /// The stream controls' USB section when the setting is on but the PC offers nothing: why.
@@ -422,12 +487,24 @@ pub fn usb_leftover_notice(ui: &mut egui::Ui, left: usize, giving_back: bool) ->
     if left == 0 {
         return false;
     }
-    crate::ui::control_center_cards::notice_row(ui, &trf("Still shared through usbipd-win since Nightjar closed: {}", &[&left]));
+    crate::ui::control_center_cards::notice_row(
+        ui,
+        &trf(
+            "Still shared through usbipd-win since Nightjar closed: {}",
+            &[&left],
+        ),
+    );
     if giving_back {
         crate::menu_style::note(ui, tr("Giving back…"));
         return false;
     }
-    crate::menu_style::action(ui, crate::glyphs::Icon::Usb, tr("Give back to Windows"), None).clicked()
+    crate::menu_style::action(
+        ui,
+        crate::glyphs::Icon::Usb,
+        tr("Give back to Windows"),
+        None,
+    )
+    .clicked()
 }
 
 /// The stream controls' USB section rendered from a pure `UsbPanelView`.
@@ -436,12 +513,30 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
     if ui.button(tr("Refresh")).clicked() {
         actions.push(UsbUiAction::Refresh);
     }
+    let visible: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| !d.ignored).collect();
+    let hidden: Vec<&UsbDeviceView> = view.devices.iter().filter(|d| d.ignored).collect();
     if view.devices.is_empty() {
-        ui.add(egui::Label::new(egui::RichText::new(tr("No USB devices are plugged in here.")).weak()).wrap());
+        ui.add(
+            egui::Label::new(egui::RichText::new(tr("No USB devices are plugged in here.")).weak())
+                .wrap(),
+        );
+    } else if visible.is_empty() {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(tr("All plugged-in USB devices are hidden.")).weak(),
+            )
+            .wrap(),
+        );
     }
-    for device in &view.devices {
+    for device in visible {
         ui.add_space(6.0);
-        ui.add(egui::Label::new(format!("{} ({:04x}:{:04x}, {})", device.name, device.vid, device.pid, device.busid)).wrap());
+        ui.add(
+            egui::Label::new(format!(
+                "{} ({:04x}:{:04x}, {})",
+                device.name, device.vid, device.pid, device.busid
+            ))
+            .wrap(),
+        );
         ui.horizontal_wrapped(|ui| {
             if device.can_auto {
                 let mut on = device.auto_on;
@@ -482,6 +577,13 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
                     }
                 }
             }
+            if ui
+                .button(tr("Hide"))
+                .on_hover_text(tr("Never offer this USB device model for forwarding."))
+                .clicked()
+            {
+                actions.push(UsbUiAction::SetIgnored(device.busid.clone(), true));
+            }
         });
         if let Some(blocked) = &device.blocked_message {
             ui.add(
@@ -493,6 +595,28 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
                 .wrap(),
             );
         }
+    }
+    if !hidden.is_empty() {
+        ui.add_space(8.0);
+        ui.collapsing(trf("Hidden devices ({})", &[&hidden.len()]), |ui| {
+            for device in hidden {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "{} ({:04x}:{:04x})",
+                                device.name, device.vid, device.pid
+                            ))
+                            .weak(),
+                        )
+                        .wrap(),
+                    );
+                    if ui.button(tr("Show")).clicked() {
+                        actions.push(UsbUiAction::SetIgnored(device.busid.clone(), false));
+                    }
+                });
+            }
+        });
     }
     if usb_leftover_notice(ui, view.usbipd_left, view.usbipd_giving_back) {
         actions.push(UsbUiAction::GiveBackUsbipd);
@@ -517,6 +641,18 @@ pub fn usb_show(ui: &mut egui::Ui, view: &UsbPanelView) -> Vec<UsbUiAction> {
             .wrap(),
         );
     }
+    if view.helper_installed {
+        ui.add_space(6.0);
+        if view.helper_removing {
+            ui.add(egui::Label::new(egui::RichText::new(tr("Waiting for your password")).weak()).wrap());
+        } else if ui
+            .add(egui::Button::new(tr("Remove the USB helper")).wrap())
+            .on_hover_text(tr("Nightjar’s USB helper takes the devices you allowed from macOS without asking for your password. Removing it forgets them, and takes your password."))
+            .clicked()
+        {
+            actions.push(UsbUiAction::RemoveHelper);
+        }
+    }
     actions
 }
 
@@ -540,8 +676,16 @@ mod tests {
             assert_eq!(position(k), f64::from(at), "{k} kbps");
             previous = k;
         }
-        assert_eq!(position(1_500_000).fract(), 0.0, "1.5 Gbps sits on an exact slider step");
-        assert_eq!(position(2_500_000), f64::from(positions()), "a bitrate above the ceiling sits at the end");
+        assert_eq!(
+            position(1_500_000).fract(),
+            0.0,
+            "1.5 Gbps sits on an exact slider step"
+        );
+        assert_eq!(
+            position(2_500_000),
+            f64::from(positions()),
+            "a bitrate above the ceiling sits at the end"
+        );
         assert_eq!(position(5_500), 9.5, "between steps");
         assert_eq!(kbps(9.5), 5_500, "a typed value off the steps is kept");
     }
@@ -564,7 +708,11 @@ mod tests {
         assert_eq!(parse_bitrate_for("2830 Mbps", pyro_max), Some(2_830_000));
         assert_eq!(parse_bitrate_for("8000", pyro_max), Some(8_000_000));
         assert_eq!(parse_bitrate_for("12000", pyro_max), Some(8_000_000));
-        assert_eq!(parse_bitrate("5000"), Some(2_000_000), "standard codecs stay capped at 2 Gbps");
+        assert_eq!(
+            parse_bitrate("5000"),
+            Some(2_000_000),
+            "standard codecs stay capped at 2 Gbps"
+        );
         let mut prev = 0;
         for at in 0..=positions_for(pyro_max) {
             let k = kbps_for(f64::from(at), pyro_max);
@@ -580,25 +728,77 @@ mod tests {
         let now = Instant::now();
         let mut scrub = Scrub::default();
         assert!(!scrub.step(true, true, false, now), "not while dragging");
-        assert!(!scrub.step(false, true, false, now + Duration::from_secs(2)), "nor while held still");
-        assert!(scrub.step(false, false, true, now + Duration::from_secs(2)), "on release");
-        assert!(!scrub.step(false, false, true, now), "a release without a change sends nothing");
+        assert!(
+            !scrub.step(false, true, false, now + Duration::from_secs(2)),
+            "nor while held still"
+        );
+        assert!(
+            scrub.step(false, false, true, now + Duration::from_secs(2)),
+            "on release"
+        );
+        assert!(
+            !scrub.step(false, false, true, now),
+            "a release without a change sends nothing"
+        );
 
         assert!(!scrub.step(true, false, false, now), "a key step waits");
         assert!(!scrub.step(true, false, false, now + Duration::from_millis(300)));
-        assert!(!scrub.step(false, false, false, now + Duration::from_millis(700)), "450 ms after the last step only");
+        assert!(
+            !scrub.step(false, false, false, now + Duration::from_millis(700)),
+            "450 ms after the last step only"
+        );
         assert!(scrub.step(false, false, false, now + Duration::from_millis(750)));
-        assert!(!scrub.step(false, false, false, now + Duration::from_secs(5)), "once");
+        assert!(
+            !scrub.step(false, false, false, now + Duration::from_secs(5)),
+            "once"
+        );
+    }
+
+    #[test]
+    fn only_an_iphone_duos_bitrate_slider_ends_at_300_mbps() {
+        use crate::ui::safe_area::{Duo, MobileContext, set_mobile_context};
+        let ctx = egui::Context::default();
+        assert_eq!(slider_ceiling(&ctx, MAX_KBPS, 80_000), MAX_KBPS);
+        set_mobile_context(
+            &ctx,
+            MobileContext {
+                duo: Some(Duo::default()),
+                ..MobileContext::default()
+            },
+        );
+        assert_eq!(slider_ceiling(&ctx, MAX_KBPS, 80_000), 300_000);
+        assert_eq!(
+            slider_ceiling(&ctx, MAX_KBPS, MAX_KBPS),
+            MAX_KBPS,
+            "a bitrate already set is not lowered by looking at it"
+        );
+        assert_eq!(
+            slider_ceiling(&ctx, PYROWAVE_MAX_KBPS, 80_000),
+            PYROWAVE_MAX_KBPS
+        );
     }
 
     #[test]
     fn a_step_still_waiting_when_the_menu_closes_is_found_once() {
         let ctx = egui::Context::default();
-        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Default::default(),
+        };
         let (mut value, mut sent) = (20_000, false);
         for events in [vec![key(egui::Key::Tab)], vec![key(egui::Key::ArrowRight)]] {
-            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| sent |= bitrate_slider(ui, &mut value, true))
-                .textures_delta.clear();
+            ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| sent |= bitrate_slider(ui, &mut value, true),
+            )
+            .textures_delta
+            .clear();
         }
         assert_eq!(value, 22_000, "one step up");
         assert!(!sent, "a key step waits");
@@ -616,7 +816,10 @@ mod tests {
         let mut frame = |events: Vec<egui::Event>, value: &mut u32| {
             time += 0.1;
             let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
                 time: Some(time),
                 events,
                 ..Default::default()
@@ -639,8 +842,20 @@ mod tests {
         assert_eq!(ctx.memory(|m| m.focused()), Some(ids[1]));
         let tap = |key| {
             vec![
-                egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() },
-                egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Default::default() },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
+                egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Default::default(),
+                },
             ]
         };
         let mut press = |key, value: &mut u32| {
@@ -649,23 +864,40 @@ mod tests {
             ctx.memory(|m| m.focused())
         };
         let on_row = press(egui::Key::ArrowUp, &mut value);
-        assert!(on_row.is_some_and(|id| !ids.contains(&id)), "Up from below reaches the bitrate row: {on_row:?} {ids:?}");
+        assert!(
+            on_row.is_some_and(|id| !ids.contains(&id)),
+            "Up from below reaches the bitrate row: {on_row:?} {ids:?}"
+        );
         assert_eq!(value, 20_000, "reaching it changes nothing");
-        assert_eq!(press(egui::Key::ArrowRight, &mut value), on_row, "Right steps in place");
+        assert_eq!(
+            press(egui::Key::ArrowRight, &mut value),
+            on_row,
+            "Right steps in place"
+        );
         assert_ne!(value, 20_000, "Right steps the bitrate");
         let stepped = value;
         let up = press(egui::Key::ArrowUp, &mut value);
-        assert!(up == Some(ids[0]) || up.is_some_and(|id| id != on_row.unwrap() && id != ids[1]), "Up leaves the box: {up:?}");
+        assert!(
+            up == Some(ids[0]) || up.is_some_and(|id| id != on_row.unwrap() && id != ids[1]),
+            "Up leaves the box: {up:?}"
+        );
         assert_eq!(value, stepped, "Up does not step");
         // Up again ends above the row, wherever the row's two stops are.
-        let top = if up == Some(ids[0]) { up } else { press(egui::Key::ArrowUp, &mut value) };
+        let top = if up == Some(ids[0]) {
+            up
+        } else {
+            press(egui::Key::ArrowUp, &mut value)
+        };
         assert_eq!(top, Some(ids[0]), "never stuck on the row");
         assert_eq!(value, stepped);
     }
 
     #[test]
     fn guest_line_names_the_keyboard_and_away() {
-        let mut list = SessionGuests { manage: true, ..Default::default() };
+        let mut list = SessionGuests {
+            manage: true,
+            ..Default::default()
+        };
         list.keyboard_mouse = Some(2);
         let guest = SessionGuest {
             id: 2,
@@ -675,7 +907,10 @@ mod tests {
             since: 0,
             expires: None,
         };
-        assert_eq!(guest_line(&list, &guest), "Phone · Controller, keyboard and mouse · has the keyboard · away");
+        assert_eq!(
+            guest_line(&list, &guest),
+            "Phone · Controller, keyboard and mouse · has the keyboard · away"
+        );
     }
 
     /// Long USB device names, controls, and Spanish/German/Japanese errors wrap cleanly inside a
@@ -683,7 +918,7 @@ mod tests {
     /// (issue #217).
     #[test]
     fn usb_devices_wrap_inside_narrow_fold_without_horizontal_overflow() {
-        use crate::strings::{with_lang, Lang};
+        use crate::strings::{Lang, with_lang};
         crate::theme::own_palette();
         let panel = UsbPanelView {
             devices: vec![
@@ -699,6 +934,7 @@ mod tests {
                     usbipd: false,
                     can_auto: true,
                     auto_on: false,
+                    ignored: false,
                     opening: false,
                     active: None,
                 },
@@ -711,6 +947,7 @@ mod tests {
                     usbipd: true,
                     can_auto: true,
                     auto_on: true,
+                    ignored: false,
                     opening: false,
                     active: None,
                 },
@@ -723,10 +960,13 @@ mod tests {
                     usbipd: false,
                     can_auto: true,
                     auto_on: false,
+                    ignored: false,
                     opening: false,
                     active: Some((7, "Attached".into())),
                 },
             ],
+            // macOS's row that removes the USB helper wraps with the rest.
+            helper_installed: true,
             ..Default::default()
         };
         let drawer_w = 312.0f32;
@@ -738,7 +978,10 @@ mod tests {
                 let mut shapes = Vec::new();
                 for _ in 0..3 {
                     let input = egui::RawInput {
-                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(360.0, 900.0))),
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(360.0, 900.0),
+                        )),
                         ..Default::default()
                     };
                     let mut output = ctx.run_ui(input, |ui| {
@@ -788,7 +1031,10 @@ mod tests {
                         );
                     }
                 }
-                assert!(text_count >= 8, "{lang:?}: expected USB devices, controls and note to render ({text_count})");
+                assert!(
+                    text_count >= 8,
+                    "{lang:?}: expected USB devices, controls and note to render ({text_count})"
+                );
             });
         }
     }

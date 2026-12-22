@@ -53,6 +53,36 @@ final class GameFingerTouchHandler {
     private boolean nativeTouchUnsupported;
     private final java.util.Set<Integer> nativeTouchPointers = new java.util.HashSet<>();
 
+    // Single reusable motion-scale buffer refreshed when view/stream dimensions or speed change.
+    private final float[] motionScaleCache = new float[2];
+    private boolean motionScaleValid;
+    private int cachedRefWidth, cachedRefHeight, cachedViewWidth, cachedViewHeight;
+    private float cachedTrackpadSpeed;
+    private boolean cachedIsotropic;
+
+    private float[] cachedMotionScale(boolean isotropic) {
+        int rw = game.prefConfig.width;
+        int rh = game.prefConfig.height;
+        int vw = game.streamView.getWidth();
+        int vh = game.streamView.getHeight();
+        float speed = game.prefConfig.trackpadSpeed / 100f;
+        if (!motionScaleValid || rw != cachedRefWidth || rh != cachedRefHeight
+                || vw != cachedViewWidth || vh != cachedViewHeight
+                || speed != cachedTrackpadSpeed || isotropic != cachedIsotropic) {
+            float[] scale = RelativeTouchContext.motionScale(rw, rh, vw, vh, speed, isotropic);
+            motionScaleCache[0] = scale[0];
+            motionScaleCache[1] = scale[1];
+            cachedRefWidth = rw;
+            cachedRefHeight = rh;
+            cachedViewWidth = vw;
+            cachedViewHeight = vh;
+            cachedTrackpadSpeed = speed;
+            cachedIsotropic = isotropic;
+            motionScaleValid = true;
+        }
+        return motionScaleCache;
+    }
+
     GameFingerTouchHandler(Game game, FingerTapGesture fingerTap) {
         this.game = game;
         this.fingerTap = fingerTap;
@@ -100,14 +130,10 @@ final class GameFingerTouchHandler {
                 TrackpadContext gestures = new TrackpadContext(game.conn, i, game.prefConfig.absoluteMouseMode && !inputOnly,
                         game.prefConfig.width, game.prefConfig.height, new TrackpadContext.MoveScale() {
                             @Override public float x() {
-                                return RelativeTouchContext.motionScale(game.prefConfig.width, game.prefConfig.height,
-                                        game.streamView.getWidth(), game.streamView.getHeight(),
-                                        game.prefConfig.trackpadSpeed / 100f, inputOnly)[0];
+                                return cachedMotionScale(inputOnly)[0];
                             }
                             @Override public float y() {
-                                return RelativeTouchContext.motionScale(game.prefConfig.width, game.prefConfig.height,
-                                        game.streamView.getWidth(), game.streamView.getHeight(),
-                                        game.prefConfig.trackpadSpeed / 100f, inputOnly)[1];
+                                return cachedMotionScale(inputOnly)[1];
                             }
                         });
                 gestures.setScrollSpeed(game.prefConfig.trackpadScrollSpeed);
@@ -131,11 +157,15 @@ final class GameFingerTouchHandler {
     }
 
     boolean isInTrackpadArea(View view, MotionEvent event) {
+        float x = event.getX(0) + (view != null ? view.getX() : 0);
+        float y = event.getY(0) + (view != null ? view.getY() : 0);
+        return isInTrackpadArea(x, y);
+    }
+
+    private boolean isInTrackpadArea(float x, float y) {
         if (trackpadArea == null || trackpadArea.isFull()) return true;
         View parent = (View) game.streamView.getParent();
         if (parent == null) return true;
-        float x = event.getX(0) + (view != null ? view.getX() : 0);
-        float y = event.getY(0) + (view != null ? view.getY() : 0);
         return trackpadArea.contains(x, y, parent.getWidth(), parent.getHeight());
     }
 
@@ -200,7 +230,7 @@ final class GameFingerTouchHandler {
     }
 
     /** Own the whole multi-finger sequence so lifting in any order cannot leak mouse events. */
-    private boolean handleFingerTapGesture(MotionEvent event) {
+    private boolean handleFingerTapGesture(MotionEvent event, float coordScale, float coordOffsetX, float coordOffsetY) {
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) fingerTap.reset();
         if (!fingerTap.isStarted() && action == MotionEvent.ACTION_POINTER_DOWN &&
@@ -209,7 +239,9 @@ final class GameFingerTouchHandler {
                 event.getEventTime() - event.getDownTime() < FingerTapGesture.TIME_LIMIT_MS &&
                 (!FingerTapGesture.NONE.equals(game.prefConfig.threeFingerTap) ||
                         !FingerTapGesture.NONE.equals(game.prefConfig.fourFingerTap))) {
-            fingerTap.start(event.getEventTime(), event.getPointerId(0), event.getX(0), event.getY(0));
+            fingerTap.start(event.getEventTime(), event.getPointerId(0),
+                    event.getX(0) * coordScale + coordOffsetX,
+                    event.getY(0) * coordScale + coordOffsetY);
             for (TouchContext context : touchContextMap) {
                 if (context != null) {
                     context.cancelTouch();
@@ -224,9 +256,11 @@ final class GameFingerTouchHandler {
         int tracked = event.findPointerIndex(fingerTap.pointerId());
         if (tracked >= 0) {
             for (int i = 0; i < event.getHistorySize(); i++) {
-                fingerTap.move(event.getHistoricalX(tracked, i), event.getHistoricalY(tracked, i));
+                fingerTap.move(event.getHistoricalX(tracked, i) * coordScale + coordOffsetX,
+                        event.getHistoricalY(tracked, i) * coordScale + coordOffsetY);
             }
-            fingerTap.move(event.getX(tracked), event.getY(tracked));
+            fingerTap.move(event.getX(tracked) * coordScale + coordOffsetX,
+                    event.getY(tracked) * coordScale + coordOffsetY);
         }
         if (action == MotionEvent.ACTION_CANCEL) {
             // Some devices (seen on ColorOS) cancel the touches ~40 ms after the third finger lands, even
@@ -268,14 +302,22 @@ final class GameFingerTouchHandler {
     }
 
     boolean handleFingerEvent(View view, MotionEvent event, int mode, boolean usesTrackpadGestures) {
+        return handleFingerEvent(view, event, mode, usesTrackpadGestures, false, 1f, 0f, 0f);
+    }
+
+    boolean handleFingerEvent(View view, MotionEvent event, int mode, boolean usesTrackpadGestures,
+                              boolean transformed, float coordScale, float coordOffsetX, float coordOffsetY) {
         if (game.modernController != null && game.modernController.isEditing()) {
             // Ignore presses while the on-screen controller's layout is being edited
             return true;
         }
 
         if (event.getActionMasked() == MotionEvent.ACTION_DOWN) {
-            touchGestureIgnored = mode == TouchMode.OFF ||
-                    (TouchMode.isRelative(mode) && !isInTrackpadArea(view, event));
+            boolean outsideTrackpad = TouchMode.isRelative(mode) && (transformed
+                    ? !isInTrackpadArea(event.getX(0) * coordScale + coordOffsetX + game.streamView.getX(),
+                            event.getY(0) * coordScale + coordOffsetY + game.streamView.getY())
+                    : !isInTrackpadArea(view, event));
+            touchGestureIgnored = mode == TouchMode.OFF || outsideTrackpad;
         }
         if (touchGestureIgnored) {
             if (event.getActionMasked() == MotionEvent.ACTION_UP ||
@@ -284,6 +326,11 @@ final class GameFingerTouchHandler {
             }
             return true;
         }
+
+        float nativeOffsetX = transformed ? coordOffsetX : GameNativeTouchSender.getStreamViewOffsetX(game, view);
+        float nativeOffsetY = transformed ? coordOffsetY : GameNativeTouchSender.getStreamViewOffsetY(game, view);
+        float gestureOffsetX = transformed ? coordOffsetX : 0f;
+        float gestureOffsetY = transformed ? coordOffsetY : 0f;
 
         if (game.nativeTouchEnabled && !nativeTouchUnsupported) {
             int action = event.getActionMasked();
@@ -295,7 +342,7 @@ final class GameFingerTouchHandler {
             }
             if (game.prefConfig.multiTouchFingerTaps) {
                 boolean tapBefore = fingerTap.isStarted();
-                if (handleFingerTapGesture(event)) {
+                if (handleFingerTapGesture(event, coordScale, gestureOffsetX, gestureOffsetY)) {
                     // The third finger starts a tap: the PC lets go of the two it already has,
                     // and the rest of the sequence stays here.
                     if (!tapBefore) {
@@ -309,7 +356,7 @@ final class GameFingerTouchHandler {
                     return true;
                 }
             }
-            if (GameNativeTouchSender.trySendTouchEvent(game, view, event)) {
+            if (GameNativeTouchSender.trySendTouchEvent(game, event, coordScale, nativeOffsetX, nativeOffsetY)) {
                 if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
                     nativeTouchPointers.remove(event.getPointerId(event.getActionIndex()));
                 } else if (action == MotionEvent.ACTION_CANCEL) {
@@ -325,12 +372,16 @@ final class GameFingerTouchHandler {
         // The touchpad gestures right-click on a two-finger tap themselves.
         boolean rightTap = game.prefConfig.touchscreenTrackpad && !usesTrackpadGestures &&
                 twoFingerTap.onTouch(event, game.getResources().getDisplayMetrics().density);
-        if (handleFingerTapGesture(event)) return true;
+        if (handleFingerTapGesture(event, coordScale, gestureOffsetX, gestureOffsetY)) return true;
 
         // If this is the parent view, we'll offset our coordinates to appear as if they
         // are relative to the StreamView like our StreamView touch events are.
         float xOffset, yOffset;
-        if (view != game.streamView && !game.prefConfig.touchscreenTrackpad) {
+        if (transformed) {
+            xOffset = coordOffsetX;
+            yOffset = coordOffsetY;
+        }
+        else if (view != game.streamView && !game.prefConfig.touchscreenTrackpad) {
             xOffset = GameNativeTouchSender.getStreamViewOffsetX(game, view);
             yOffset = GameNativeTouchSender.getStreamViewOffsetY(game, view);
         }
@@ -341,8 +392,8 @@ final class GameFingerTouchHandler {
 
         int actionIndex = event.getActionIndex();
 
-        int eventX = (int)(event.getX(actionIndex) + xOffset);
-        int eventY = (int)(event.getY(actionIndex) + yOffset);
+        int eventX = (int)(event.getX(actionIndex) * coordScale + xOffset);
+        int eventY = (int)(event.getY(actionIndex) * coordScale + yOffset);
 
         TouchContext context = getTouchContext(actionIndex);
 
@@ -378,8 +429,8 @@ final class GameFingerTouchHandler {
             if (actionIndex == 0 && event.getPointerCount() > 1 && !context.isCancelled()) {
                 // The original secondary touch now becomes primary
                 context.touchDownEvent(
-                        (int)(event.getX(1) + xOffset),
-                        (int)(event.getY(1) + yOffset),
+                        (int)(event.getX(1) * coordScale + xOffset),
+                        (int)(event.getY(1) * coordScale + yOffset),
                         event.getEventTime(), false);
             }
             break;
@@ -392,8 +443,8 @@ final class GameFingerTouchHandler {
                     if (aTouchContextMap.getActionIndex() < event.getPointerCount())
                     {
                         aTouchContextMap.touchMoveEvent(
-                                (int)(event.getHistoricalX(aTouchContextMap.getActionIndex(), i) + xOffset),
-                                (int)(event.getHistoricalY(aTouchContextMap.getActionIndex(), i) + yOffset),
+                                (int)(event.getHistoricalX(aTouchContextMap.getActionIndex(), i) * coordScale + xOffset),
+                                (int)(event.getHistoricalY(aTouchContextMap.getActionIndex(), i) * coordScale + yOffset),
                                 event.getHistoricalEventTime(i));
                     }
                 }
@@ -404,8 +455,8 @@ final class GameFingerTouchHandler {
                 if (aTouchContextMap.getActionIndex() < event.getPointerCount())
                 {
                     aTouchContextMap.touchMoveEvent(
-                            (int)(event.getX(aTouchContextMap.getActionIndex()) + xOffset),
-                            (int)(event.getY(aTouchContextMap.getActionIndex()) + yOffset),
+                            (int)(event.getX(aTouchContextMap.getActionIndex()) * coordScale + xOffset),
+                            (int)(event.getY(aTouchContextMap.getActionIndex()) * coordScale + yOffset),
                             event.getEventTime());
                 }
             }

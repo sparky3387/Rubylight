@@ -169,6 +169,10 @@ pub struct Negotiated {
     /// Client opted into AEAD authentication for audio and microphone datagrams (`x-rl-audio.aead:1`).
     #[serde(default)]
     pub audio_aead: bool,
+    /// Opt-in Wi-Fi radio keep-awake gap-fill interval in ms (`x-rl-video[0].wifiKeepAwake`);
+    /// 0 disables it, nonzero is clamped to `2..=10` ms.
+    #[serde(default)]
+    pub wifi_keepawake_ms: u16,
 }
 /// `fec_percentage`'s default.
 fn default_launch_fec() -> u8 {
@@ -228,6 +232,7 @@ impl Default for Negotiated {
             audio_redundancy: false,
             cipher_choice: 0,
             audio_aead: false,
+            wifi_keepawake_ms: 0,
         }
     }
 }
@@ -276,6 +281,7 @@ impl Negotiated {
             fps,
             bitrate_kbps: video.clamp(1, u64::from(u32::MAX)) as u32,
             configured_bitrate_kbps: bitrate_kbps,
+            launch_fec: 0,
             codec: match codec {
                 WebRtcCodec::H264 => 0,
                 WebRtcCodec::Hevc => 1,
@@ -344,6 +350,21 @@ impl Negotiated {
     }
     pub fn ten_bit(&self) -> bool {
         self.hdr || self.sdr_10bit
+    }
+    /// The stream's chroma format as the console names it: `packed_444`
+    /// (4:4:4 carried in a 4:2:0 picture), `444` (native YUV 4:4:4) or `420`.
+    pub fn chroma(&self) -> &'static str {
+        if self.chroma_packing != 0 {
+            "packed_444"
+        } else if self.yuv444 {
+            "444"
+        } else {
+            "420"
+        }
+    }
+    /// Bits per sample the stream is coded at: 10 for HDR and 10-bit SDR, else 8.
+    pub fn bit_depth(&self) -> u8 {
+        if self.ten_bit() { 10 } else { 8 }
     }
     /// An HDR stream with the HLG transfer (ARIB STD-B67) instead of PQ: HLG,
     /// and Dolby Vision 8.4, whose base layer is HLG.
@@ -459,6 +480,10 @@ impl Negotiated {
         n.pyrowave_client_link_mbps = get("x-ss-video[0].pyrowaveLinkMbps", 0)?;
         n.client_wireless = get("x-rl-video[0].clientWireless", 0)? == 1;
         n.client_recv_buf_kib = get(rubylight_protocol::video_packet::RECV_BUF_KIB_ATTRIBUTE, 0)?;
+        n.wifi_keepawake_ms = rubylight_protocol::wifi_keepawake::clamp_interval_ms(get(
+            rubylight_protocol::wifi_keepawake::ANNOUNCE_ATTRIBUTE,
+            0,
+        )?);
         n.pyrowave_client_pace_mbps = get("x-ss-video[0].pyrowavePaceMbps", 0)?;
         // Read whether or not there is record framing, so a bad value fails either way.
         let row_order = get("x-ss-video[0].pyrowaveRowOrder", 0)?;

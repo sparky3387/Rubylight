@@ -79,7 +79,11 @@ mod tests {
         assert_eq!(Controllers::from_saved(false, true), Controllers::Off);
         assert_eq!(Controllers::from_saved(false, false), Controllers::Off);
         assert_eq!(Controllers::from_saved(true, false), Controllers::OnePlayer);
-        assert_eq!(Controllers::from_saved(true, true), Controllers::PlayerEach, "both defaults");
+        assert_eq!(
+            Controllers::from_saved(true, true),
+            Controllers::PlayerEach,
+            "both defaults"
+        );
     }
 
     #[test]
@@ -91,7 +95,11 @@ mod tests {
                 assert_eq!(Controllers::from_key(choice.key()), Some(choice));
             }
         }
-        assert_eq!(Controllers::Off.to_saved(false), (false, false), "Off keeps the player switch");
+        assert_eq!(
+            Controllers::Off.to_saved(false),
+            (false, false),
+            "Off keeps the player switch"
+        );
         assert_eq!(Controllers::Off.to_saved(true), (false, true));
         assert_eq!(Controllers::from_key("everyone"), None);
     }
@@ -107,10 +115,16 @@ mod tests {
     fn only_off_with_a_controller_connected_leaves_it_here() {
         assert!(Controllers::Off.leaves_connected_here(1));
         assert!(Controllers::Off.leaves_connected_here(3));
-        assert!(!Controllers::Off.leaves_connected_here(0), "nothing to leave out");
+        assert!(
+            !Controllers::Off.leaves_connected_here(0),
+            "nothing to leave out"
+        );
         for choice in [Controllers::OnePlayer, Controllers::PlayerEach] {
             for connected in [0, 1, 4] {
-                assert!(!choice.leaves_connected_here(connected), "{choice:?} sends every controller");
+                assert!(
+                    !choice.leaves_connected_here(connected),
+                    "{choice:?} sends every controller"
+                );
             }
         }
     }

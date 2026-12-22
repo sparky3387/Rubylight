@@ -93,14 +93,16 @@ public final class FrontendExporter {
 
     /** Fetches covers the app grid never loaded from the PC while exporting. */
     public void downloadMissingCovers(final String uniqueId) {
+        final NetworkAssetLoader networkLoader = new NetworkAssetLoader(context, uniqueId);
+        final DiskAssetLoader diskLoader = new DiskAssetLoader(context);
         covers = new CoverSource() {
             @Override
             public File cover(NvApp app) {
                 File cached = cachedCover(app);
                 if (cached.isFile()) return cached;
                 CachedAppAssetLoader.LoaderTuple tuple = new CachedAppAssetLoader.LoaderTuple(computer, app);
-                try (InputStream in = new NetworkAssetLoader(context, uniqueId).getBitmapStream(tuple)) {
-                    if (in != null) new DiskAssetLoader(context).populateCacheWithStream(tuple, in);
+                try (InputStream in = networkLoader.getBitmapStream(tuple)) {
+                    if (in != null) diskLoader.populateCacheWithStream(tuple, in);
                 } catch (IOException | RuntimeException e) {
                     // An offline PC only costs this export the cover; a later export fetches it.
                     LimeLog.warning("Unable to fetch cover for " + app.getAppName() + ": " + e.getMessage());

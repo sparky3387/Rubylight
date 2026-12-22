@@ -1,5 +1,9 @@
 package com.limelight.utils;
 
+/**
+ * Accumulator computing average round-trip latency, inter-probe jitter, and probe loss percent
+ * for host connection tests.
+ */
 public final class ConnectionTestStats {
     private int attempts, received, differences;
     private double totalMs, totalDifferenceMs;

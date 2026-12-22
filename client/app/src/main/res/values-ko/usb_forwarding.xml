@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">이 기기에서 열 수 없습니다</string>
     <string name="usb_forwarding_code_invalid">이름이나 주소를 보낼 수 없습니다</string>
     <string name="usb_forwarding_code_host">PC에 연결할 수 없습니다</string>
+    <string name="usb_forwarding_hidden_button">숨긴 기기</string>
+    <string name="usb_forwarding_hidden_title">USB 전달에서 숨기기</string>
+    <string name="usb_forwarding_all_hidden">연결된 모든 USB 기기가 숨겨져 있습니다. 숨긴 기기를 열어 다시 표시하세요.</string>
 </resources>

@@ -25,8 +25,9 @@
   /** The request in flight, so only its own button spins. */
   let acting = $state<Action | null>(null);
   let reconnecting = $state(false);
-  let timer: ReturnType<typeof setTimeout>;
+  let timer: ReturnType<typeof setTimeout> | undefined;
   let alive = true;
+  let requestId = 0;
   onDestroy(() => { alive = false; clearTimeout(timer); });
   const installed = $derived(session.metadata?.version ?? '');
   const latest = $derived(updates?.releases.find((release) => release.tag_name === updates?.latest_version) ?? updates?.releases[0] ?? null);
@@ -39,19 +40,24 @@
 
   async function load() {
     clearTimeout(timer);
+    const id = ++requestId;
     if (!alive || document.hidden) return;
     try {
       const previous = updates?.phase;
-      updates = await api.updates.state();
+      const next = await api.updates.state();
+      if (!alive || id !== requestId) return;
+      updates = next;
       loadError = '';
       reconnecting = false;
       // Back from an install: the sidebar should show the new version. A failure here is not an update error.
       if (previous === 'installing' && updates.phase !== 'installing') refreshMetadata().catch(() => {});
     } catch (error) {
+      if (!alive || id !== requestId) return;
       if (updates?.phase === 'installing') reconnecting = true;
       else loadError = reason(error);
     } finally {
-      if (alive && !document.hidden) {
+      if (alive && id === requestId && !document.hidden) {
+        clearTimeout(timer);
         const active = updates?.checking || queued || updates?.last_install?.phase === 'installing';
         // A poll, not someone at the console (sleep after idle).
         timer = setTimeout(() => marked(load), active ? 2000 : 30000);
@@ -74,7 +80,8 @@
   onMount(() => {
     const visibility = () => {
       clearTimeout(timer);
-      if (!document.hidden) void load();
+      if (document.hidden) requestId++;
+      else void load();
     };
     document.addEventListener('visibilitychange', visibility);
     void load();
@@ -161,13 +168,8 @@
 <style>
   /* Setting rows reach the panel's edges, above the status. */
   .settings {
-    margin: calc(-1 * var(--space-5)) calc(-1 * var(--space-5)) var(--space-4);
+    margin: calc(-1 * var(--space-4)) calc(-1 * var(--space-4)) var(--space-4);
     border-bottom: 1px solid var(--line);
-  }
-  @media (max-width: 520px) {
-    .settings {
-      margin: calc(-1 * var(--space-4)) calc(-1 * var(--space-4)) var(--space-4);
-    }
   }
   .links {
     display: grid;

@@ -266,6 +266,20 @@
         <item>usbip_switch2</item>
         <item>vigem_ds4</item>
     </string-array>
+    <string-array name="decoder_cpu_warmup_names">
+        <item>@string/decoder_cpu_warmup_off</item>
+        <item>@string/decoder_cpu_warmup_light</item>
+        <item>@string/decoder_cpu_warmup_balanced</item>
+        <item>@string/decoder_cpu_warmup_strong</item>
+        <item>@string/decoder_cpu_warmup_sustained</item>
+    </string-array>
+    <string-array name="decoder_cpu_warmup_values" translatable="false">
+        <item>off</item>
+        <item>light</item>
+        <item>balanced</item>
+        <item>strong</item>
+        <item>sustained</item>
+    </string-array>
     <string-array name="hevc_low_latency_mode_names">
         <item>@string/hevc_low_latency_auto</item>
         <item>@string/hevc_low_latency_on</item>
@@ -275,5 +289,37 @@
         <item>auto</item>
         <item>on</item>
         <item>off</item>
+    </string-array>
+    <string-array name="mtk_low_latency_mode_names">
+        <item>@string/mtk_low_latency_auto</item>
+        <item>@string/mtk_low_latency_boost</item>
+        <item>@string/mtk_low_latency_off</item>
+    </string-array>
+    <string-array name="mtk_low_latency_mode_values" translatable="false">
+        <item>auto</item>
+        <item>boost</item>
+        <item>off</item>
+    </string-array>
+    <string-array name="low_latency_release_mode_names">
+        <item>@string/low_latency_release_standard</item>
+        <item>@string/low_latency_release_host_timing</item>
+        <item>@string/low_latency_release_fast_vsync</item>
+        <item>@string/low_latency_release_immediate</item>
+    </string-array>
+    <string-array name="low_latency_release_mode_values" translatable="false">
+        <item>standard</item>
+        <item>host_timing</item>
+        <item>fast_vsync</item>
+        <item>immediate</item>
+    </string-array>
+    <string-array name="work_shortcut_mode_names">
+        <item>@string/work_shortcut_mode_smart</item>
+        <item>@string/work_shortcut_mode_local</item>
+        <item>@string/work_shortcut_mode_remote</item>
+    </string-array>
+    <string-array name="work_shortcut_mode_values" translatable="false">
+        <item>smart</item>
+        <item>local</item>
+        <item>remote</item>
     </string-array>
 </resources>

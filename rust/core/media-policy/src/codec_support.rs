@@ -1,6 +1,6 @@
 //! Why a codec is not advertised on an AMD GPU.
 //!
-//! The host decides which codecs it advertises by opening a real AMF encoder
+//! The host decides which codecs it advertises by opening a real hardware encoder
 //! for each one and encoding a frame (`probe_codecs_once`). That stays the only
 //! source of truth: nothing here gates a codec by GPU name. This module words
 //! the outcome. When a codec is missing it names the cause (a setting, or the
@@ -261,6 +261,9 @@ pub struct Unavailable {
 
 fn encoder_driver_label(backend: &str, adapter: &str, driver: &str) -> &'static str {
     let backend_lower = backend.trim().to_ascii_lowercase();
+    if matches!(backend_lower.as_str(), "qsv" | "quicksync") {
+        return "Intel Quick Sync driver";
+    }
     if backend_lower == "nvenc" {
         return "NVENC driver";
     }
@@ -269,6 +272,12 @@ fn encoder_driver_label(backend: &str, adapter: &str, driver: &str) -> &'static 
     }
     let adapter_upper = adapter.to_ascii_uppercase();
     let driver_upper = driver.to_ascii_uppercase();
+    if adapter_upper.contains("INTEL")
+        || driver_upper.contains("QUICK SYNC")
+        || driver_upper.contains("MFX_ERR_")
+    {
+        return "Intel Quick Sync driver";
+    }
     if adapter_upper.contains("NVIDIA")
         || adapter_upper.contains("GEFORCE")
         || driver_upper.contains("NVENC")
@@ -291,7 +300,7 @@ pub fn explain(adapter: &str, codec: Codec, outcome: &Outcome) -> Option<Unavail
     explain_with_backend(adapter, "", codec, outcome)
 }
 
-/// [`explain`] with the active encoder backend (`"amf"`, `"nvenc"`, or `""`)
+/// [`explain`] with the active encoder backend (`"amf"`, `"nvenc"`, `"qsv"`, or `""`)
 /// so driver refusal wording names the actual encoder backend instead of
 /// misreporting NVENC refusals as AMF.
 pub fn explain_with_backend(
@@ -316,13 +325,13 @@ pub fn explain_with_backend(
             format!("{} is not available: {}", codec.label(), error.trim()),
         ),
         Outcome::Failed(error) => {
-            let engine = if backend.trim().eq_ignore_ascii_case("nvenc") {
-                Engine::Unknown
-            } else {
-                engine(adapter)
-            };
             let driver = error.trim();
             let driver_label = encoder_driver_label(backend, adapter, driver);
+            let engine = if driver_label == "AMF driver" {
+                engine(adapter)
+            } else {
+                Engine::Unknown
+            };
             let text = match expected(engine, codec) {
                 Some(false) => format!(
                     "{} encoding is not available on this GPU: {} has no {} encoder in AMD's multimedia table. Driver: {driver}",
@@ -364,7 +373,7 @@ pub fn explain_all(adapter: &str, outcomes: &[(Codec, Outcome)]) -> Vec<Unavaila
     explain_all_with_backend(adapter, "", outcomes)
 }
 
-/// [`explain_all`] with the probed encoder backend (`"amf"`, `"nvenc"`, or `""`).
+/// [`explain_all`] with the probed encoder backend (`"amf"`, `"nvenc"`, `"qsv"`, or `""`).
 pub fn explain_all_with_backend(
     adapter: &str,
     backend: &str,

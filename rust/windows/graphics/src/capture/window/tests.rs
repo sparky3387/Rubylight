@@ -259,7 +259,9 @@ fn a_window_on_another_display_than_named_is_refused() -> Result<()> {
     let handle = window.0 as usize;
     let result = (|| -> Result<()> {
         let shown_on = display_of(handle)?;
-        assert!(shown_on.starts_with(r"\\.\"), "{shown_on}");
+        // GetMonitorInfoW can also return WinDisc on a disconnected desktop.
+        // The target must match the device Windows actually reported.
+        assert!(!shown_on.trim().is_empty());
         crate::capture::check_window(&WindowTarget::new(handle as u64, &shown_on))?;
         let error =
             crate::capture::check_window(&WindowTarget::new(handle as u64, r"\\.\DISPLAY99"))

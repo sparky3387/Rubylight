@@ -6,8 +6,13 @@
 3. An odd launch size (1279x719) is accepted.
 4. /launch on the Resume tile answers <gamesession>, not <resume>.
 
-usage: protocol.py --package DIR --work DIR
-Writes WORK/protocol/result.json.
+5. With --workstations, pairing a device for games gives it no Work permissions.
+   Turning the device off and back on invalidates the old edit even if the
+   journal has never been written. A fresh view-only grant can be revoked.
+
+usage: protocol.py --package DIR --work DIR [--workstations] [--pairing-only]
+Writes WORK/protocol/result.json. The display-independent pairing check writes
+WORK/pairing-only/result.json and can never stand in for launch verification.
 """
 import argparse, concurrent.futures, hashlib, json, os, pathlib, shutil, subprocess, sys, time
 import xml.etree.ElementTree as ET
@@ -18,9 +23,67 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.x509.oid import NameOID
+from e2e_result import protocol_passed
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
+def check_workstations(console, web, device, checks):
+    """Only the disposable device and profile created by this probe."""
+    url = web + '/api/workstations'
+
+    def status():
+        response = console.get(url, timeout=20)
+        response.raise_for_status()
+        assert response.headers.get('Cache-Control') == 'no-store', 'Work setup response may be cached'
+        return response.json()
+
+    def row(access):
+        [current] = access['devices']
+        assert current['name'] == device['name'], 'Work device does not match the paired fixture'
+        return current
+
+    def enable(value):
+        console.post(web + '/api/clients/update', json={'uuid': device['uuid'], 'enabled': value},
+                     timeout=10).raise_for_status()
+
+    first = status()
+    initial = first['access']
+    original = row(initial)
+    denied = original['grant']
+    checks['gaming permissions leave Work off'] = (
+        first['enabled'] is False and first['background_mode'] == 'workstation'
+        and original['enabled'] is True and bool(denied) and all(v is False for v in denied.values()))
+    view = dict(denied, view=True, require_approval=True)
+    request = dict(op='grant', expected_revision=initial['revision'], id=original['id'], grant=view)
+    enable(False)
+    disabled = console.post(url, json=request, timeout=10)
+    enable(True)
+    replaced = console.post(url, json=request, timeout=10)
+    current = status()['access']
+    fresh = row(current)
+    checks['first Work edit refreshes on device disable and replacement'] = (
+        disabled.status_code == replaced.status_code == 409 and fresh['id'] != original['id']
+        and fresh['enabled'] is True and fresh['grant'] == denied and current['activity'] == initial['activity'])
+    request.update(expected_revision=current['revision'], id=fresh['id'])
+    saved = console.post(url, json=request, timeout=10)
+    saved.raise_for_status()
+    stale = console.post(url, json=request, timeout=10)
+    active = status()['access']
+    checks['view-only Work permission requires the current revision'] = (
+        row(saved.json())['grant'] == row(active)['grant'] == view
+        and active['revision'] == current['revision'] + 1 and stale.status_code == 409
+        and [entry['kind'] for entry in active['activity']] == ['access_saved'])
+    revoke = dict(op='revoke_all', expected_revision=active['revision'])
+    console.post(url, json=revoke, timeout=10).raise_for_status()
+    cleared = status()['access']
+    checks['Work revocation leaves ordinary gaming available'] = (
+        row(cleared)['grant'] == denied and row(cleared)['enabled'] is True
+        and cleared['revision'] == active['revision'] + 1
+        and [entry['kind'] for entry in cleared['activity']] == ['revoked_all', 'access_saved'])
+
+
 parser = argparse.ArgumentParser()
+parser.add_argument('--workstations', action='store_true', help='also check Workstation setup and grant lifetime')
+parser.add_argument('--pairing-only', action='store_true', help='check pairing and the app list without a display or launch')
 parser.add_argument('--package', required=True, type=pathlib.Path)
 parser.add_argument('--work', required=True, type=pathlib.Path)
 args = parser.parse_args()
@@ -30,15 +93,18 @@ from e2e_host import installed_idle
 installed_idle()
 plain = requests.Session(); plain.trust_env = False
 
-case = args.work / 'protocol'
+case = args.work / ('pairing-only' if args.pairing_only else 'protocol')
 if case.exists():
     shutil.rmtree(case)
 profile = case / 'config'; (profile / 'logs').mkdir(parents=True)
 env = os.environ.copy(); env.update(PATH=str(build) + ';' + env['PATH'], RUST_LOG='info', NO_PROXY='*')
-diag = json.loads(subprocess.check_output([str(build / 'butterpollo.exe'), '--diagnostics'], env=env, text=True))
-monitor = next(m for m in diag['monitors'] if m['primary'])
+output = []
+if not args.pairing_only:
+    diag = json.loads(subprocess.check_output([str(build / 'butterpollo.exe'), '--diagnostics'], env=env, text=True))
+    monitor = next(m for m in diag['monitors'] if m['primary'])
+    output.append(f"output_name = {monitor['device_id']}")
 (profile / 'sunshine.conf').write_text('\n'.join([
-    'port = 48523', 'encoder = amf', 'capture = wgc', f"output_name = {monitor['device_id']}",
+    'port = 48523', 'encoder = amf', 'capture = wgc', *output,
     'virtual_display_mode = disabled', 'dd_configuration_option = disabled', 'dd_resolution_option = disabled',
     'dd_refresh_rate_option = disabled', 'dd_hdr_option = disabled', 'dd_always_restore_from_golden = false',
     'frame_limiter_enable = false', 'stream_audio = false', 'upnp = false', 'enable_discovery = false',
@@ -53,13 +119,17 @@ host = subprocess.Popen([str(build / 'butterpollo.exe'), '--config-dir', str(pro
                         stdout=log_file, stderr=subprocess.STDOUT, env=env, cwd=case, creationflags=subprocess.CREATE_NO_WINDOW)
 http, https, web = 'http://127.0.0.1:48523', 'https://127.0.0.1:48518', 'https://127.0.0.1:48524'
 checks = {}
+completed = False
 try:
     log = profile / 'logs' / 'butterpollo.log'
     deadline = time.monotonic() + 60
-    while not (log.exists() and 'encoder capability probe completed' in log.read_text(errors='replace')):
+    ready = 'Butterpollo Rust host started' if args.pairing_only else 'encoder capability probe completed'
+    while not (log.exists() and ready in log.read_text(errors='replace')):
         assert host.poll() is None and time.monotonic() < deadline, 'host not ready'
         time.sleep(.2)
     session = requests.Session(); session.verify = False; session.trust_env = False
+    anon = session.get(web + '/api/csrf-token', timeout=10); anon.raise_for_status()
+    session.headers['X-CSRF-Token'] = anon.json()['csrf_token']
     login = session.post(web + '/api/auth/login', json={'username': 'test', 'password': 'rust-smoke-only'}, timeout=10)
     login.raise_for_status(); session.headers['X-CSRF-Token'] = login.json()['csrf_token']
 
@@ -82,7 +152,7 @@ try:
         def step(params):
             r = plain.get(http + '/pair', params={'uniqueid': uid, **params}, timeout=20)
             root = ET.fromstring(r.text)
-            assert root.attrib.get('status_code') == '200' and root.findtext('paired') == '1', r.text
+            assert root.attrib.get('status_code') == '200' and root.findtext('paired') == '1', 'host declined fixture pairing'
             return root
         with concurrent.futures.ThreadPoolExecutor() as ex:
             future = ex.submit(step, {'phrase': 'getservercert', 'salt': salt.hex(), 'clientcert': cert_pem.hex(), 'devicename': device})
@@ -118,24 +188,37 @@ try:
     checks['re-pairing keeps one renamed entry'] = [c['name'] for c in devices] == ['Phone again']
     paired = devices[0]
     session.post(web + '/api/clients/update', json={'uuid': paired['uuid'], 'perm': 0x071f1f00}, timeout=10).raise_for_status()
+    if args.workstations:
+        check_workstations(session, web, paired, checks)
 
     client = requests.Session(); client.verify = False; client.trust_env = False
     client.cert = (str(case / 'client.pem'), str(case / 'client-key.pem'))
     apps = ET.fromstring(client.get(https + '/applist', timeout=10).text)
     desktop = next(a.findtext('ID') for a in apps.findall('App') if a.findtext('AppTitle').endswith('Desktop'))
-    common = {'rikey': bytes(range(16)).hex(), 'rikeyid': '123', 'corever': '1'}
-    first = ET.fromstring(client.get(https + '/launch', params={'appid': desktop, 'mode': '1279x719x60', **common}, timeout=20).text)
-    checks['odd size launch accepted'] = first.attrib.get('status_code') == '200' and first.findtext('gamesession') == '1'
-    resumed = ET.fromstring(client.get(https + '/launch', params={'appid': '2147483501', **common}, timeout=20).text)
-    checks['/launch on the Resume tile replies gamesession'] = resumed.find('gamesession') is not None and resumed.find('resume') is None
-    client.get(https + '/cancel', timeout=10)
-    session.post(web + '/api/clients/unpair', json={'uuid': paired['uuid']}, timeout=10)
+    if args.pairing_only:
+        checks['paired client can read the app list'] = bool(desktop) and apps.attrib.get('status_code') == '200'
+    else:
+        # Windows counts connecting the host's virtual input devices as activity. Mark only
+        # the launch through teardown so later stream checks retain the user's idle time.
+        import user_idle
+        user_idle.mark_this_process()
+        common = {'rikey': bytes(range(16)).hex(), 'rikeyid': '123', 'corever': '1'}
+        first = ET.fromstring(client.get(https + '/launch', params={'appid': desktop, 'mode': '1279x719x60', **common}, timeout=20).text)
+        checks['odd size launch accepted'] = first.attrib.get('status_code') == '200' and first.findtext('gamesession') == '1'
+        resumed = ET.fromstring(client.get(https + '/launch', params={'appid': '2147483501', **common}, timeout=20).text)
+        checks['/launch on the Resume tile replies gamesession'] = resumed.find('gamesession') is not None and resumed.find('resume') is None
+        client.get(https + '/cancel', timeout=10).raise_for_status()
+    session.post(web + '/api/clients/unpair', json={'uuid': paired['uuid']}, timeout=10).raise_for_status()
+    completed = True
 finally:
     host.terminate()
     try: host.wait(timeout=10)
     except subprocess.TimeoutExpired: host.kill(); host.wait()
     log_file.close()
-    (case / 'result.json').write_text(json.dumps(dict(passed=bool(checks) and all(checks.values()), checks=checks), indent=2))
+    passed = protocol_passed(checks, completed=completed, workstations=args.workstations, pairing_only=args.pairing_only)
+    result = dict(passed=passed, checks=checks, pairing_only=args.pairing_only,
+                  host_sha256=hashlib.sha256((build / 'butterpollo.exe').read_bytes()).hexdigest())
+    (case / 'result.json').write_text(json.dumps(result, indent=2))
 for k, v in checks.items():
     print(('PASS ' if v else 'FAIL ') + k)
-sys.exit(0 if checks and all(checks.values()) else 1)
+sys.exit(0 if passed else 1)

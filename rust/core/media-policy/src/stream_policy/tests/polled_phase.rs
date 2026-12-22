@@ -575,3 +575,1100 @@ fn missed_f16_on_120hz_source_at_60fps_keeps_claim_cadence_within_4ms_budget() {
         deadline.duration_since(last_claim) - period_dur
     );
 }
+
+#[test]
+fn wgc_early_wake_during_phase_lock_step_waits_for_next_picture_instead_of_claiming_stale_in_phase()
+{
+    // Regression: when Phase Lock requests a discrete picture step on 2x (120 Hz -> 60 fps: +1
+    // picture = 25 ms) or 3x (180 Hz -> 60 fps: +1 picture = 22.22 ms or +2 pictures = 27.78 ms),
+    // early or repeated encoder wakes on an earlier in-phase picture must wait for the intended
+    // stepped source slot instead of inflating self.notices and claiming early, while still
+    // falling back cleanly once the bounded wait deadline passes.
+    let period_dur = Duration::from_secs_f64(1. / 60.);
+
+    // 1) 2x source (120 Hz -> 60 fps), +1 picture step (25 ms): repeated wakes at +19, +22,
+    // +22.1, +24.5 ms all wait for the +25 ms picture; once past deadline, fallback claims.
+    for extra_credit_ms in [0u64, 15] {
+        let start = Instant::now();
+        let half = period_dur / 2;
+        let mut pacer = Pacer::new(start, period_dur)
+            .with_source_phase(true)
+            .with_spacing(0.75);
+        for slot in 0..64u32 {
+            let at = start + half * slot;
+            pacer.observe_source(at);
+            if slot % 2 == 0 {
+                let _ = pacer.decide(at, at, Some(half));
+                pacer.claimed(at);
+            }
+        }
+        let last_claim = pacer.last_claim.unwrap();
+        let stepped = period_dur + half;
+        pacer.set_phase_locked(last_claim, true);
+        pacer.set_period(last_claim, stepped);
+        // Optionally give extra credit beforehand so `allowed` sits at `0.75 * stepped = 18.75 ms`.
+        if extra_credit_ms > 0 {
+            pacer.set_period(last_claim + Duration::from_millis(extra_credit_ms), stepped);
+        }
+        let older_pic = last_claim + period_dur;
+        pacer.observe_source(older_pic);
+        let mut last_deadline = None;
+        for wake_us in [19_000u64, 22_000, 22_100, 24_500, 25_100] {
+            let wake = last_claim + Duration::from_micros(wake_us);
+            let decision = pacer.decide(wake, older_pic, Some(half));
+            match decision {
+                Pace::WaitUntil(dl) => {
+                    assert!(dl > wake, "deadline must stay ahead of wake {wake_us} us");
+                    if let Some(prev_dl) = last_deadline {
+                        assert_eq!(
+                            dl, prev_dl,
+                            "stepped wait deadline must stay fixed across repeated wakes"
+                        );
+                    }
+                    last_deadline = Some(dl);
+                }
+                Pace::Claim => panic!(
+                    "2x step (extra_credit={extra_credit_ms}ms) claimed older picture at +{wake_us} us"
+                ),
+            }
+        }
+        // Early wakes on the older picture must not inflate the notice allowance.
+        assert!(
+            pacer.notice() <= Duration::from_millis(2),
+            "2x step early wakes inflated notice allowance to {:?}",
+            pacer.notice()
+        );
+        // When the stepped picture arrives at +25 ms, it matches the stepped slot and claims immediately.
+        let stepped_pic = last_claim + stepped;
+        pacer.observe_source(stepped_pic);
+        assert!(
+            matches!(
+                pacer.decide(stepped_pic, stepped_pic, Some(half)),
+                Pace::Claim
+            ),
+            "2x intended +25 ms stepped picture must claim immediately"
+        );
+        // If the stepped picture never arrived, polling at or past the bounded deadline falls back.
+        let deadline = last_deadline.unwrap();
+        assert!(
+            matches!(pacer.decide(deadline, older_pic, Some(half)), Pace::Claim),
+            "bounded fallback must claim once deadline is reached"
+        );
+    }
+
+    // 2) 3x source (180 Hz -> 60 fps), +1 step (22.22 ms) and +2 step (27.78 ms).
+    for step_pics in [1u32, 2] {
+        let start = Instant::now();
+        let third = period_dur / 3;
+        let mut pacer = Pacer::new(start, period_dur)
+            .with_source_phase(true)
+            .with_spacing(0.75);
+        for slot in 0..96u32 {
+            let at = start + third * slot;
+            pacer.observe_source(at);
+            if slot % 3 == 0 {
+                let _ = pacer.decide(at, at, Some(third));
+                pacer.claimed(at);
+            }
+        }
+        let last_claim = pacer.last_claim.unwrap();
+        let stepped = period_dur + third * step_pics;
+        pacer.set_phase_locked(last_claim, true);
+        pacer.set_period(last_claim, stepped);
+        // Earlier in-phase picture one cycle before the stepped target.
+        let older_pic = last_claim + stepped - third;
+        pacer.observe_source(older_pic);
+        for delta_us in [100u64, 1_500, 3_000] {
+            let wake = older_pic + Duration::from_micros(delta_us);
+            assert!(
+                matches!(
+                    pacer.decide(wake, older_pic, Some(third)),
+                    Pace::WaitUntil(_)
+                ),
+                "3x +{step_pics} step claimed older picture {delta_us} us after older_pic"
+            );
+        }
+        let stepped_pic = last_claim + stepped;
+        pacer.observe_source(stepped_pic);
+        assert!(
+            matches!(
+                pacer.decide(stepped_pic, stepped_pic, Some(third)),
+                Pace::Claim
+            ),
+            "3x +{step_pics} intended stepped picture must claim immediately"
+        );
+    }
+
+    // 3) 2x source with 1.25 ms early source jitter on the previous-cycle picture (15.417 ms)
+    // and 300 us normal notice latency: early-radius tightening must not shorten the stepped
+    // deadline and claim the stale picture at 19.1 ms or 25.1 ms.
+    let start = Instant::now();
+    let half = period_dur / 2;
+    let notice = Duration::from_micros(300);
+    let mut pacer = Pacer::new(start, period_dur)
+        .with_source_phase(true)
+        .with_spacing(0.75);
+    for slot in 0..64u32 {
+        let at = start + half * slot;
+        pacer.observe_source(at);
+        if slot % 2 == 0 {
+            let _ = pacer.decide(at + notice, at, Some(half));
+            pacer.claimed(at + notice);
+        }
+    }
+    let last_presented = start + half * 62;
+    let stepped = period_dur + half;
+    pacer.set_phase_locked(last_presented + notice, true);
+    pacer.set_period(last_presented + notice, stepped);
+    pacer.set_period(last_presented + Duration::from_millis(15), stepped);
+    let jittery_older = last_presented + period_dur - Duration::from_micros(1_250);
+    pacer.observe_source(jittery_older);
+    let mut fixed_dl = None;
+    for wake_us in [19_100u64, 22_000, 25_100] {
+        let wake = last_presented + Duration::from_micros(wake_us);
+        match pacer.decide(wake, jittery_older, Some(half)) {
+            Pace::WaitUntil(dl) => {
+                assert!(dl > wake);
+                if let Some(prev) = fixed_dl {
+                    assert_eq!(dl, prev, "jittery older picture deadline must stay fixed");
+                }
+                fixed_dl = Some(dl);
+            }
+            Pace::Claim => panic!(
+                "jittery earlier picture (1.25 ms early) claimed prematurely at +{wake_us} us"
+            ),
+        }
+    }
+    let stepped_pic = last_presented + stepped;
+    pacer.observe_source(stepped_pic);
+    assert!(matches!(
+        pacer.decide(stepped_pic + notice, stepped_pic, Some(half)),
+        Pace::Claim
+    ));
+    assert!(matches!(
+        pacer.decide(fixed_dl.unwrap(), jittery_older, Some(half)),
+        Pace::Claim
+    ));
+
+    // 4) Source-phase recovery (`reset_source_phase` 100 ms before a 25 ms discrete step, 300 us
+    // notice): even before SourcePhase re-learns a center (count < 32), the earlier +16.667 ms
+    // picture must still wait for the intended +25 ms stepped slot instead of claiming at +19.1 ms.
+    let start = Instant::now();
+    let mut pacer = Pacer::new(start, period_dur)
+        .with_source_phase(true)
+        .with_spacing(0.75);
+    for slot in 0..64u32 {
+        let at = start + half * slot;
+        pacer.observe_source(at);
+        if slot % 2 == 0 {
+            let _ = pacer.decide(at + notice, at, Some(half));
+            pacer.claimed(at + notice);
+        }
+    }
+    pacer.reset_source_phase();
+    // Run 100 ms (12 source pictures < 32 observations) so SourcePhase still has no learned center.
+    for slot in 64..76u32 {
+        let at = start + half * slot;
+        pacer.observe_source(at);
+        if slot % 2 == 0 {
+            let _ = pacer.decide(at + notice, at, Some(half));
+            pacer.claimed(at + notice);
+        }
+    }
+    let last_presented = start + half * 74;
+    let stepped = period_dur + half;
+    pacer.set_phase_locked(last_presented + notice, true);
+    pacer.set_period(last_presented + notice, stepped);
+    pacer.set_period(last_presented + Duration::from_millis(15), stepped);
+    let older_pic = last_presented + period_dur;
+    pacer.observe_source(older_pic);
+    let mut recovery_dl = None;
+    for wake_us in [19_100u64, 22_000, 24_500, 25_100] {
+        let wake = last_presented + Duration::from_micros(wake_us);
+        match pacer.decide(wake, older_pic, Some(half)) {
+            Pace::WaitUntil(dl) => {
+                assert!(dl > wake);
+                if let Some(prev) = recovery_dl {
+                    assert_eq!(dl, prev, "recovery stepped deadline must stay fixed");
+                }
+                recovery_dl = Some(dl);
+            }
+            Pace::Claim => {
+                panic!("source-phase recovery claimed older picture prematurely at +{wake_us} us")
+            }
+        }
+    }
+    let stepped_pic = last_presented + stepped;
+    pacer.observe_source(stepped_pic);
+    assert!(matches!(
+        pacer.decide(stepped_pic + notice, stepped_pic, Some(half)),
+        Pace::Claim
+    ));
+    assert!(matches!(
+        pacer.decide(recovery_dl.unwrap(), older_pic, Some(half)),
+        Pace::Claim
+    ));
+
+    // 5) Bypassed pacing claim (IDR or encoder rebuild): picture A waits, then newer picture B
+    // bypasses `decide_capture` and claims via `claimed_at(now, pic_b)`. The subsequent 25 ms step
+    // must anchor to B (not stale A) so `B + 16.667 ms` waits at `B + 19.1 ms`.
+    let start = Instant::now();
+    let mut pacer = Pacer::new(start, period_dur)
+        .with_source_phase(true)
+        .with_spacing(0.75);
+    for slot in 0..64u32 {
+        let at = start + half * slot;
+        pacer.observe_source(at);
+        if slot % 2 == 0 {
+            let _ = pacer.decide(at + notice, at, Some(half));
+            pacer.claimed_at(at + notice, at);
+        }
+    }
+    let pic_a = start + half * 63; // waiting mid-interval picture
+    pacer.observe_source(pic_a);
+    assert!(matches!(
+        pacer.decide(pic_a + notice, pic_a, Some(half)),
+        Pace::WaitUntil(_)
+    ));
+    // Newer picture B arrives and bypasses `decide_capture` (IDR/rebuild).
+    let pic_b = start + half * 64;
+    pacer.observe_source(pic_b);
+    pacer.claimed_at(pic_b + notice, pic_b);
+    let stepped = period_dur + half;
+    pacer.set_phase_locked(pic_b + notice, true);
+    pacer.set_period(pic_b + notice, stepped);
+    pacer.set_period(pic_b + Duration::from_millis(15), stepped);
+    let next_unstepped = pic_b + period_dur;
+    pacer.observe_source(next_unstepped);
+    assert!(
+        matches!(
+            pacer.decide(
+                pic_b + Duration::from_micros(19_100),
+                next_unstepped,
+                Some(half)
+            ),
+            Pace::WaitUntil(_)
+        ),
+        "IDR/rebuild bypass must anchor step to picture B, not stale waiting picture A"
+    );
+
+    // 6) Active single-rate learned phase (`multiple == 1`, `center.is_some()`, `has_surplus()`)
+    // alongside a real 8.333 ms source interval must not defeat the unified stepped-target wait
+    // at +19.1 ms or +25.1 ms.
+    let start = Instant::now();
+    let mut pacer = Pacer::new(start, period_dur)
+        .with_source_phase(true)
+        .with_spacing(0.75);
+    // Feed 32 frames at 60 Hz each with a +500 us second WGC composition (64 observations in 32
+    // periods): SourcePhase learns a single-rate center with `has_surplus() == true` and
+    // `multiple == 1`.
+    for i in 0..32u32 {
+        let at = start + period_dur * i;
+        pacer.observe_source(at);
+        pacer.observe_source(at + Duration::from_micros(500));
+    }
+    let anchor = start + period_dur * 32;
+    pacer.observe_source(anchor);
+    let _ = pacer.decide(anchor + notice, anchor, Some(period_dur));
+    pacer.claimed_at(anchor + notice, anchor);
+    let phase = pacer.source_phase.as_ref().unwrap();
+    assert!(phase.center.is_some());
+    assert!(phase.has_surplus());
+    assert_eq!(phase.multiple, 1);
+    let stepped = period_dur + half;
+    pacer.set_phase_locked(anchor + notice, true);
+    pacer.set_period(anchor + notice, stepped);
+    pacer.set_period(anchor + Duration::from_millis(15), stepped);
+    let older_pic = anchor + period_dur;
+    for wake_us in [19_100u64, 25_100] {
+        assert!(
+            matches!(
+                pacer.decide(
+                    anchor + Duration::from_micros(wake_us),
+                    older_pic,
+                    Some(half)
+                ),
+                Pace::WaitUntil(_)
+            ),
+            "active multiple==1 phase must still wait at +{wake_us} us during 25 ms step"
+        );
+    }
+    // When the intended stepped picture arrives, single-rate prediction must stay bypassed
+    // throughout the discrete step so the intended picture claims immediately instead of
+    // deferring to the following source update (full-period skip).
+    let intended_pic = anchor + stepped;
+    pacer.observe_source(intended_pic);
+    assert!(
+        matches!(
+            pacer.decide(intended_pic + notice, intended_pic, Some(half)),
+            Pace::Claim
+        ),
+        "active multiple==1 phase must claim the intended stepped picture immediately"
+    );
+    // Also verify 180 Hz -> 60 Hz dupes -> 180 Hz +2 step (27.778 ms): 4th picture waits, 5th
+    // (intended) claims immediately instead of skipping to the 6th.
+    let third = period_dur / 3;
+    let stepped_3x = period_dur + third * 2;
+    pacer.set_phase_step(Some(third));
+    pacer.set_period(anchor + notice, stepped_3x);
+    pacer.set_period(anchor + Duration::from_millis(20), stepped_3x);
+    let fourth_pic = anchor + period_dur + third;
+    pacer.observe_source(fourth_pic);
+    assert!(matches!(
+        pacer.decide(fourth_pic + notice, fourth_pic, Some(third)),
+        Pace::WaitUntil(_)
+    ));
+    let fifth_pic = anchor + stepped_3x;
+    pacer.observe_source(fifth_pic);
+    assert!(
+        matches!(
+            pacer.decide(fifth_pic + notice, fifth_pic, Some(third)),
+            Pace::Claim
+        ),
+        "active multiple==1 phase must claim the intended 5th picture on a 3x +2 step"
+    );
+
+    // 7) 3x source (180 Hz -> 60 fps) taking a +2 picture step (27.778 ms) after recovery with
+    // `source_interval = None` OR a temporarily inflated stale median (`Some(11.111 ms)` = 90 Hz)
+    // and +0.5 ms jitter on the +22.222 ms picture (+22.722 ms, woken at +23.022 ms): both
+    // `set_phase_step` and the >0.55-period cap keep single-picture tolerance (~2.78 ms), so it
+    // waits for +27.778 ms and claims +27.778 ms immediately.
+    for (with_phase_step, stale_interval) in [
+        (true, None),
+        (false, None),
+        (true, Some(Duration::from_micros(11_111))),
+        (false, Some(Duration::from_micros(11_111))),
+    ] {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(start, period_dur)
+            .with_source_phase(true)
+            .with_spacing(0.75);
+        for slot in 0..96u32 {
+            let at = start + third * slot;
+            pacer.observe_source(at);
+            if slot % 3 == 0 {
+                let _ = pacer.decide(at + notice, at, Some(third));
+                pacer.claimed_at(at + notice, at);
+            }
+        }
+        pacer.reset_source_phase();
+        let anchor = start + third * 93;
+        let stepped_2 = period_dur + third * 2;
+        pacer.set_phase_locked(anchor + notice, true);
+        if with_phase_step {
+            pacer.set_phase_step(Some(third));
+        }
+        pacer.set_period(anchor + notice, stepped_2);
+        pacer.set_period(anchor + Duration::from_millis(20), stepped_2);
+        let jittery_prev = anchor + period_dur + third + Duration::from_micros(500); // +22.722 ms
+        let wake = jittery_prev + notice; // +23.022 ms
+        assert!(
+            matches!(
+                pacer.decide(wake, jittery_prev, stale_interval),
+                Pace::WaitUntil(_)
+            ),
+            "3x +2 step recovery (phase_step={with_phase_step}, interval={stale_interval:?}) must wait for +27.778 ms target"
+        );
+        let fifth_pic = anchor + stepped_2;
+        assert!(
+            matches!(
+                pacer.decide(fifth_pic + notice, fifth_pic, stale_interval),
+                Pace::Claim
+            ),
+            "3x +2 step recovery (phase_step={with_phase_step}, interval={stale_interval:?}) must claim +27.778 ms target"
+        );
+    }
+
+    // 8) Credit-constrained intended stepped picture (+1 and +2 on 180 Hz -> 60 fps, with
+    // source_phase both enabled and disabled): if the intended picture arrives slightly before
+    // pacing credit refills (`now < allowed`), wait only until `allowed` instead of letting
+    // prediction extend past the following source picture.
+    for source_phase in [true, false] {
+        for step_pics in [1u32, 2] {
+            let start = Instant::now();
+            let mut pacer = Pacer::new(start, period_dur)
+                .with_source_phase(source_phase)
+                .with_spacing(0.75);
+            for slot in 0..96u32 {
+                let at = start + third * slot;
+                pacer.observe_source(at);
+                if slot % 3 == 0 {
+                    let _ = pacer.decide(at + notice, at, Some(third));
+                    pacer.claimed_at(at + notice, at);
+                }
+            }
+            // Simulate a fresh IDR bypass 1 source slot (+5.56 ms) after slot 93, draining credit
+            // slightly negative (-0.17) so `allowed` sits ~1 ms past `intended + notice`.
+            let anchor = start + third * 94;
+            pacer.observe_source(anchor);
+            pacer.claimed_at(anchor + notice, anchor);
+            let stepped = period_dur + third * step_pics;
+            pacer.set_phase_locked(anchor + notice, true);
+            pacer.set_phase_step(Some(third));
+            pacer.set_period(anchor + notice, stepped);
+            let intended = anchor + stepped;
+            pacer.observe_source(intended);
+            let arrival = intended + notice;
+            let allowed = pacer.allowed_at(arrival);
+            assert!(
+                allowed > arrival,
+                "fixture must be credit-constrained (allowed={allowed:?}, arrival={arrival:?})"
+            );
+            let decision = pacer.decide(arrival, intended, Some(third));
+            assert_eq!(
+                decision,
+                Pace::WaitUntil(allowed),
+                "source_phase={source_phase}, +{step_pics} step must wait only until allowed, not skip to next picture"
+            );
+            assert_eq!(
+                pacer.decide(allowed, intended, Some(third)),
+                Pace::Claim,
+                "source_phase={source_phase}, +{step_pics} step must claim intended picture once credit is ready"
+            );
+        }
+    }
+
+    // 9) Learned 120 Hz -> 60 fps +1 step (25 ms) with 300 us notice, a +1.25 ms late anchor,
+    // nominal intervening capture (+16.667 ms -> 15.417 ms after anchor), and +1.25 ms late
+    // intended picture (+25.000 ms after anchor, noticed at +25.300 ms): the earlier-cycle
+    // notice cap must preserve `step_target + notice` so wake at +24.800 ms still waits and
+    // does not prematurely claim the 9.38 ms old predecessor.
+    let start = Instant::now();
+    let mut pacer = Pacer::new(start, period_dur)
+        .with_source_phase(true)
+        .with_spacing(0.75);
+    for slot in 0..64u32 {
+        let at = start + half * slot;
+        pacer.observe_source(at);
+        if slot % 2 == 0 {
+            let _ = pacer.decide(at + notice, at, Some(half));
+            pacer.claimed_at(at + notice, at);
+        }
+    }
+    let jitter = Duration::from_micros(1_250);
+    let late_anchor = start + half * 64 + jitter;
+    pacer.observe_source(late_anchor);
+    assert_eq!(
+        pacer.decide(late_anchor + notice, late_anchor, Some(half)),
+        Pace::Claim
+    );
+    pacer.claimed_at(late_anchor + notice, late_anchor);
+    let stepped = period_dur + half;
+    pacer.set_phase_locked(late_anchor + notice, true);
+    pacer.set_phase_step(Some(half));
+    pacer.set_period(late_anchor + notice, stepped);
+    pacer.set_period(late_anchor + Duration::from_millis(15), stepped);
+    // Nominal intervening picture (on learned phase, 15.417 ms after late_anchor).
+    let nominal_prev = start + half * 66;
+    pacer.observe_source(nominal_prev);
+    let late_wake = late_anchor + Duration::from_micros(24_800);
+    assert!(
+        matches!(
+            pacer.decide(late_wake, nominal_prev, Some(half)),
+            Pace::WaitUntil(_)
+        ),
+        "late anchor must keep waiting at +24.800 ms instead of claiming nominal predecessor"
+    );
+    // Intended stepped picture arrives +1.25 ms late (+25.000 ms after late_anchor), noticed +300 us later.
+    let intended_late = late_anchor + stepped;
+    pacer.observe_source(intended_late);
+    assert_eq!(
+        pacer.decide(intended_late + notice, intended_late, Some(half)),
+        Pace::Claim,
+        "intended +1.25 ms late stepped picture must claim immediately at +25.300 ms"
+    );
+
+    // 10) Nominal anchor with a +1.25 ms late intended stepped picture (+26.250 ms, noticed
+    // +26.550 ms): waking at +25.400 ms must keep waiting inside the stepped half-cycle window
+    // instead of expiring at target + notice (+25.300 ms), both with learned phase and in recovery.
+    for reset_phase in [false, true] {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(start, period_dur)
+            .with_source_phase(true)
+            .with_spacing(0.75);
+        for slot in 0..64u32 {
+            let at = start + half * slot;
+            pacer.observe_source(at);
+            if slot % 2 == 0 {
+                let _ = pacer.decide(at + notice, at, Some(half));
+                pacer.claimed_at(at + notice, at);
+            }
+        }
+        if reset_phase {
+            pacer.reset_source_phase();
+        }
+        let anchor = start + half * 62;
+        let stepped = period_dur + half;
+        pacer.set_phase_locked(anchor + notice, true);
+        pacer.set_phase_step(Some(half));
+        pacer.set_period(anchor + notice, stepped);
+        pacer.set_period(anchor + Duration::from_millis(15), stepped);
+        let prev_pic = anchor + period_dur;
+        pacer.observe_source(prev_pic);
+        let mid_wake = anchor + Duration::from_micros(25_400);
+        assert!(
+            matches!(
+                pacer.decide(mid_wake, prev_pic, Some(half)),
+                Pace::WaitUntil(_)
+            ),
+            "reset_phase={reset_phase} must keep waiting at +25.400 ms for +1.25 ms late intended picture"
+        );
+        let late_intended = anchor + stepped + jitter;
+        pacer.observe_source(late_intended);
+        assert_eq!(
+            pacer.decide(late_intended + notice, late_intended, Some(half)),
+            Pace::Claim,
+            "reset_phase={reset_phase} must claim +1.25 ms late intended picture at +26.550 ms"
+        );
+    }
+
+    // 11) Unrelated window update extending an earlier focus picture (`observe_extension(true)`
+    // while `picture_start` remains at +16.667 ms) during a 120 Hz -> 60 fps +1 step (25 ms):
+    // extensions at +21.000 ms and +24.800 ms (within radius of +25 ms) must keep waiting in both
+    // learned-phase and recovery modes, then the intended +25 ms focus picture claims immediately.
+    for reset_phase in [false, true] {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(start, period_dur)
+            .with_source_phase(true)
+            .with_spacing(0.75);
+        for slot in 0..64u32 {
+            let at = start + half * slot;
+            pacer.observe_source(at);
+            pacer.observe_picture(Some(at), Some(half));
+            pacer.observe_extension(false);
+            if slot % 2 == 0 {
+                let _ = pacer.decide(at + notice, at, Some(half));
+                pacer.claimed_at(at + notice, at);
+            }
+        }
+        let anchor = start + half * 62;
+        let stepped = period_dur + half;
+        pacer.set_phase_locked(anchor + notice, true);
+        pacer.set_phase_step(Some(half));
+        pacer.set_period(anchor + notice, stepped);
+        pacer.set_period(anchor + Duration::from_millis(15), stepped);
+        if reset_phase {
+            pacer.reset_source_phase();
+        }
+        let focus_prev = anchor + period_dur;
+        pacer.observe_source(focus_prev);
+        pacer.observe_picture(Some(focus_prev), Some(half));
+        pacer.observe_extension(false);
+        assert!(matches!(
+            pacer.decide(focus_prev + notice, focus_prev, Some(half)),
+            Pace::WaitUntil(_)
+        ));
+        for ext_us in [21_000u64, 24_800] {
+            let ext_at = anchor + Duration::from_micros(ext_us);
+            pacer.observe_picture(Some(focus_prev), Some(half));
+            pacer.observe_extension(true);
+            match pacer.decide(ext_at + notice, ext_at, Some(half)) {
+                Pace::WaitUntil(dl) => {
+                    assert!(
+                        dl >= anchor + stepped + notice,
+                        "reset_phase={reset_phase} ext={ext_us}us deadline {dl:?} expired before intended picture"
+                    );
+                }
+                Pace::Claim => panic!(
+                    "reset_phase={reset_phase} unrelated window extension at +{ext_us} us prematurely claimed earlier focus picture"
+                ),
+            }
+        }
+        let intended = anchor + stepped;
+        pacer.observe_source(intended);
+        pacer.observe_picture(Some(intended), Some(half));
+        pacer.observe_extension(false);
+        assert_eq!(
+            pacer.decide(intended + notice, intended, Some(half)),
+            Pace::Claim,
+            "reset_phase={reset_phase} must claim intended focus picture at +25.300 ms"
+        );
+    }
+
+    // 12) 240 Hz -> 120 fps +1 step (12.500 ms) with 2.000 ms observed capture delay (learned
+    // notice allowance = 2.750 ms) and +1.250 ms intended-picture jitter (arriving at +15.750 ms):
+    // waking at +15.600 ms must keep waiting in both learned-phase and recovery modes instead of
+    // expiring at the fixed 1 ms `PREDICTED_NOTICE` cutoff (+15.583 ms).
+    let period_120 = Duration::from_secs_f64(1. / 120.);
+    let half_120 = period_120 / 2;
+    let delay_2ms = Duration::from_millis(2);
+    for reset_phase in [false, true] {
+        let start = Instant::now();
+        let mut pacer = Pacer::new(start, period_120)
+            .with_source_phase(true)
+            .with_spacing(0.75);
+        for slot in 0..=240u32 {
+            let at = start + half_120 * slot;
+            pacer.observe_source(at);
+            pacer.observe_picture(Some(at), Some(half_120));
+            pacer.observe_extension(false);
+            if slot % 2 == 0 {
+                let _ = pacer.decide(at + delay_2ms, at, Some(half_120));
+                pacer.claimed_at(at + delay_2ms, at);
+            }
+        }
+        let anchor = start + half_120 * 240;
+        let stepped_120 = period_120 + half_120;
+        pacer.set_phase_locked(anchor + delay_2ms, true);
+        pacer.set_phase_step(Some(half_120));
+        pacer.set_period(anchor + delay_2ms, stepped_120);
+        if reset_phase {
+            pacer.reset_source_phase();
+        }
+        let prev_pic = anchor + period_120;
+        pacer.observe_source(prev_pic);
+        pacer.observe_picture(Some(prev_pic), Some(half_120));
+        pacer.observe_extension(false);
+        assert!(matches!(
+            pacer.decide(prev_pic + delay_2ms, prev_pic, Some(half_120)),
+            Pace::WaitUntil(_)
+        ));
+        let wake = anchor + Duration::from_micros(15_600);
+        let intended = anchor + stepped_120 + jitter;
+        match pacer.decide(wake, prev_pic, Some(half_120)) {
+            Pace::WaitUntil(dl) => {
+                assert!(
+                    dl >= intended + delay_2ms,
+                    "reset_phase={reset_phase} deadline {:?} expired before intended picture {:?}",
+                    dl - anchor,
+                    intended + delay_2ms - anchor
+                );
+            }
+            Pace::Claim => panic!(
+                "reset_phase={reset_phase} 240->120 fps step expired at +15.600 ms before 2 ms notice window"
+            ),
+        }
+        pacer.observe_source(intended);
+        pacer.observe_picture(Some(intended), Some(half_120));
+        pacer.observe_extension(false);
+        assert_eq!(
+            pacer.decide(intended + delay_2ms, intended, Some(half_120)),
+            Pace::Claim,
+            "reset_phase={reset_phase} must claim +1.25 ms jittered 240->120 intended picture at +15.750 ms"
+        );
+    }
+
+    // 13) Duplicate WGC composition (`!new_source_picture() && !extends_picture()`) within
+    // Freshness::PICTURE_GAP during a 240 Hz -> 120 fps +1 step (12.500 ms) with 300 us delay:
+    // predecessor at +9.083 ms followed by duplicate at +10.483 ms must stay anchored to the
+    // +9.083 ms picture start and keep waiting for the +12.500 ms intended picture in both
+    // learned-phase and recovery modes, with and without focus labels.
+    for reset_phase in [false, true] {
+        for focus in [Some(true), None] {
+            let start = Instant::now();
+            let mut pacer = Pacer::new(start, period_120)
+                .with_source_phase(true)
+                .with_spacing(0.75);
+            let mut freshness = crate::capture_policy::Freshness::default();
+            let take = |pacer: &mut Pacer,
+                        freshness: &mut crate::capture_policy::Freshness,
+                        t: Instant| {
+                freshness.observe_capture(
+                    (t - start).as_nanos() as u64,
+                    notice.as_nanos() as u64,
+                    focus,
+                    true,
+                );
+                if !freshness.extends_picture() {
+                    pacer.observe_source(t);
+                }
+                pacer.observe_source_rate(freshness.mean_interval().map(Duration::from_nanos));
+                pacer.observe_picture(
+                    freshness
+                        .picture_start()
+                        .map(|ns| start + Duration::from_nanos(ns)),
+                    freshness.late_picture_interval().map(Duration::from_nanos),
+                );
+                pacer.observe_extension(freshness.extends_picture());
+                pacer.decide_capture(
+                    t + notice,
+                    t,
+                    freshness.picture_interval().map(Duration::from_nanos),
+                    true,
+                )
+            };
+            for slot in 0..=240u32 {
+                let at = start + half_120 * slot;
+                let decision = take(&mut pacer, &mut freshness, at);
+                if matches!(decision, Pace::Claim) {
+                    pacer.claimed_at(at + notice, at);
+                }
+            }
+            let anchor = start + half_120 * 240;
+            let stepped_120 = period_120 + half_120;
+            pacer.set_phase_locked(anchor + notice, true);
+            pacer.set_phase_step(Some(half_120));
+            pacer.set_period(anchor + notice, stepped_120);
+            if reset_phase {
+                pacer.reset_source_phase();
+            }
+            assert!(matches!(
+                take(&mut pacer, &mut freshness, anchor + half_120),
+                Pace::WaitUntil(_)
+            ));
+            let prev = anchor + half_120 * 2 + Duration::from_micros(750);
+            assert!(matches!(
+                take(&mut pacer, &mut freshness, prev),
+                Pace::WaitUntil(_)
+            ));
+            let duplicate = prev + Duration::from_micros(1_400);
+            let dup_decision = take(&mut pacer, &mut freshness, duplicate);
+            assert!(!freshness.new_source_picture() && !freshness.extends_picture());
+            match dup_decision {
+                Pace::WaitUntil(dl) => {
+                    assert!(
+                        dl >= anchor + stepped_120 + notice,
+                        "reset={reset_phase} focus={focus:?} duplicate deadline {:?} expired before intended picture",
+                        dl - anchor
+                    );
+                }
+                Pace::Claim => panic!(
+                    "reset={reset_phase} focus={focus:?} duplicate composition prematurely claimed predecessor"
+                ),
+            }
+            assert_eq!(
+                take(&mut pacer, &mut freshness, anchor + stepped_120),
+                Pace::Claim,
+                "reset={reset_phase} focus={focus:?} intended +12.500 ms picture must claim immediately"
+            );
+        }
+    }
+
+    // 14) Encoder rebuild starting on an unrelated window extension and completing three source
+    // pictures later: refreshing `observe_source_rate` / `observe_picture` / `observe_extension`
+    // for the replacement image B before `claimed_at(B)` anchors the next discrete step to B
+    // (not the pre-rebuild focus picture) so the intended +25 ms stepped picture claims cleanly.
+    let start = Instant::now();
+    let mut pacer = Pacer::new(start, period_dur)
+        .with_source_phase(true)
+        .with_spacing(0.75);
+    let mut freshness = crate::capture_policy::Freshness::default();
+    let apply_snapshot = |pacer: &mut Pacer, freshness: &crate::capture_policy::Freshness| {
+        pacer.observe_source_rate(freshness.mean_interval().map(Duration::from_nanos));
+        pacer.observe_picture(
+            freshness
+                .picture_start()
+                .map(|ns| start + Duration::from_nanos(ns)),
+            freshness.late_picture_interval().map(Duration::from_nanos),
+        );
+        pacer.observe_extension(freshness.extends_picture());
+    };
+    for slot in 0..=240u32 {
+        let at = start + half * slot;
+        freshness.observe_capture(
+            (at - start).as_nanos() as u64,
+            notice.as_nanos() as u64,
+            Some(true),
+            true,
+        );
+        pacer.observe_source(at);
+        apply_snapshot(&mut pacer, &freshness);
+        if matches!(
+            pacer.decide_capture(
+                at + notice,
+                at,
+                freshness.picture_interval().map(Duration::from_nanos),
+                true,
+            ),
+            Pace::Claim
+        ) {
+            pacer.claimed_at(at + notice, at);
+        }
+    }
+    let old = start + half * 240;
+    let ext = old + Duration::from_millis(4);
+    freshness.observe_capture(
+        (ext - start).as_nanos() as u64,
+        notice.as_nanos() as u64,
+        Some(false),
+        true,
+    );
+    assert!(freshness.extends_picture());
+    pacer.reset_source_phase();
+    apply_snapshot(&mut pacer, &freshness);
+    // Three new source pictures arrive during rebuild; B is the replacement image.
+    for i in 1..=3u32 {
+        let at = old + half * i;
+        freshness.observe_capture(
+            (at - start).as_nanos() as u64,
+            notice.as_nanos() as u64,
+            Some(true),
+            true,
+        );
+    }
+    let b = old + half * 3;
+    assert!(!freshness.extends_picture());
+    pacer.observe_source(b);
+    apply_snapshot(&mut pacer, &freshness);
+    pacer.claimed_at(b + notice, b);
+    let stepped = period_dur + half;
+    pacer.set_phase_locked(b + notice, true);
+    pacer.set_phase_step(Some(half));
+    pacer.set_period(b + notice, stepped);
+    let mut prev_dl = None;
+    for i in 1..=2u32 {
+        let t = b + half * i;
+        freshness.observe_capture(
+            (t - start).as_nanos() as u64,
+            notice.as_nanos() as u64,
+            Some(true),
+            true,
+        );
+        pacer.observe_source(t);
+        apply_snapshot(&mut pacer, &freshness);
+        match pacer.decide_capture(
+            t + notice,
+            t,
+            freshness.picture_interval().map(Duration::from_nanos),
+            true,
+        ) {
+            Pace::WaitUntil(dl) => prev_dl = Some(dl),
+            Pace::Claim => panic!("post-rebuild step prematurely claimed picture +{i}"),
+        }
+    }
+    assert!(
+        prev_dl.unwrap() >= b + stepped + notice,
+        "post-rebuild stepped deadline expired before intended +25 ms picture"
+    );
+    let intended = b + stepped;
+    freshness.observe_capture(
+        (intended - start).as_nanos() as u64,
+        notice.as_nanos() as u64,
+        Some(true),
+        true,
+    );
+    pacer.observe_source(intended);
+    apply_snapshot(&mut pacer, &freshness);
+    assert_eq!(
+        pacer.decide_capture(
+            intended + notice,
+            intended,
+            freshness.picture_interval().map(Duration::from_nanos),
+            true,
+        ),
+        Pace::Claim,
+        "post-rebuild step must claim intended +25 ms picture immediately"
+    );
+
+    // 15) Pointer-only DDX claim (`desktop_updated == false`, 5 ms after desktop picture) on
+    // 120 Hz -> 60 fps +1 step (25 ms): both `claimed_capture(now, cursor, false)` and
+    // `claimed(now)` after `decide_capture(..., false)` must anchor the next step to the
+    // underlying desktop picture so the next claim lands after 3 source cycles (not 4).
+    for use_claimed_capture in [true, false] {
+        for focus in [None, Some(true)] {
+            let start = Instant::now();
+            let mut pacer = Pacer::new(start, period_dur)
+                .with_source_phase(false)
+                .with_spacing(0.75);
+            let mut freshness = crate::capture_policy::Freshness::default();
+            let mut sync = crate::phase_sync::PhaseSync::default();
+            let feed = |pacer: &mut Pacer,
+                        freshness: &mut crate::capture_policy::Freshness,
+                        t: Instant,
+                        desktop_updated: bool| {
+                freshness.observe_capture(
+                    (t - start).as_nanos() as u64,
+                    notice.as_nanos() as u64,
+                    focus,
+                    desktop_updated,
+                );
+                if !freshness.extends_picture() {
+                    pacer.observe_source(t);
+                }
+                pacer.observe_source_rate(freshness.mean_interval().map(Duration::from_nanos));
+                pacer.observe_picture(
+                    freshness
+                        .picture_start()
+                        .map(|ns| start + Duration::from_nanos(ns)),
+                    freshness.late_picture_interval().map(Duration::from_nanos),
+                );
+                pacer.observe_extension(freshness.extends_picture());
+                pacer.decide_capture(
+                    t + notice,
+                    t,
+                    freshness.picture_interval().map(Duration::from_nanos),
+                    desktop_updated,
+                )
+            };
+            for slot in 0..=240u32 {
+                let t = start + half * slot;
+                if slot == 180 {
+                    sync.on_payload(
+                        t,
+                        &rubylight_protocol::phase_lock::Report {
+                            frames: 30,
+                            period_ns: period_dur.as_nanos() as u32,
+                            lead_ns: 1_500_000,
+                            spread_ns: 200_000,
+                        }
+                        .encode(),
+                    )
+                    .unwrap();
+                }
+                if feed(&mut pacer, &mut freshness, t, true) == Pace::Claim {
+                    pacer.claimed_capture(t + notice, t, true);
+                    sync.set_source(
+                        freshness.picture_interval().map(Duration::from_nanos),
+                        freshness.picture_mean_interval().map(Duration::from_nanos),
+                        period_dur,
+                    );
+                    if let Some(interval) = sync.interval(t + notice, period_dur) {
+                        pacer.set_phase_locked(t + notice, true);
+                        pacer.set_phase_step(sync.step_interval());
+                        pacer.set_period(t + notice, interval);
+                    }
+                }
+            }
+            let anchor = start + half * 240;
+            let source = anchor + half;
+            assert!(matches!(
+                feed(&mut pacer, &mut freshness, source, true),
+                Pace::WaitUntil(_)
+            ));
+            let cursor = source + Duration::from_millis(5);
+            sync.on_payload(
+                cursor,
+                &rubylight_protocol::phase_lock::Report {
+                    frames: 30,
+                    period_ns: period_dur.as_nanos() as u32,
+                    lead_ns: 0,
+                    spread_ns: 200_000,
+                }
+                .encode(),
+            )
+            .unwrap();
+            assert_eq!(feed(&mut pacer, &mut freshness, cursor, false), Pace::Claim);
+            if use_claimed_capture {
+                pacer.claimed_capture(cursor + notice, cursor, false);
+            } else {
+                pacer.claimed(cursor + notice);
+            }
+            sync.set_source(
+                freshness.picture_interval().map(Duration::from_nanos),
+                freshness.picture_mean_interval().map(Duration::from_nanos),
+                period_dur,
+            );
+            let step = sync.interval(cursor + notice, period_dur).unwrap();
+            assert_eq!(step, period_dur + half);
+            pacer.set_phase_locked(cursor + notice, true);
+            pacer.set_phase_step(sync.step_interval());
+            pacer.set_period(cursor + notice, step);
+            let mut claimed_after = None;
+            for i in 2..=6u32 {
+                let t = anchor + half * i;
+                if feed(&mut pacer, &mut freshness, t, true) == Pace::Claim {
+                    claimed_after = Some(i - 1);
+                    break;
+                }
+            }
+            assert_eq!(
+                claimed_after,
+                Some(3),
+                "pointer-only claim (claimed_capture={use_claimed_capture}, focus={focus:?}) must advance 3 source cycles, not 4"
+            );
+        }
+    }
+}
+
+#[test]
+fn learned_two_picture_phase_must_not_waive_the_three_picture_step() {
+    use crate::capture_policy::Freshness;
+    use crate::phase_sync::PhaseSync;
+    use rubylight_protocol::phase_lock::Report;
+
+    let start = Instant::now();
+    let ns = Duration::from_nanos;
+    let period = 11_111_111u64; // 90 fps
+    let cycle = period / 3;
+    let delay = ns(300_000);
+    let mut pacer = Pacer::new(start, ns(period))
+        .with_source_phase(true)
+        .with_spacing(0.75);
+    let mut sync = PhaseSync::default();
+    let mut freshness = Freshness::default();
+
+    // Start at 270 Hz, run at 180 Hz for 22 stream periods, then resume 270 Hz.
+    let low = 120 * period;
+    let base = low + 22 * period;
+    let anchor = base - 400_000;
+    let mut times = (0..360).map(|i| i * cycle).collect::<Vec<_>>();
+    times.extend((0..44).map(|i| low + i * (period / 2)));
+    times.push(anchor);
+    times.extend((1..=5).map(|i| base + i * cycle + if i == 4 { 1_100_000 } else { 0 }));
+
+    let mut stepped = false;
+    let mut wait = None;
+    let mut previous = start;
+    for t in times {
+        let captured = start + ns(t);
+        let now = captured + delay;
+        while let Some(due) = wait.filter(|&due| due < now) {
+            let pic = freshness.picture_interval().map(ns);
+            match pacer.decide_capture(due, previous, pic, true) {
+                Pace::WaitUntil(wake) => {
+                    assert!(wake > due);
+                    wait = Some(wake);
+                }
+                Pace::Claim => {
+                    assert!(!stepped, "claim on timeout before fifth picture");
+                    pacer.claimed_capture(due, previous, true);
+                    sync.set_source(pic, freshness.picture_mean_interval().map(ns), ns(period));
+                    assert_eq!(sync.interval(due, ns(period)), None);
+                    wait = None;
+                }
+            }
+        }
+        previous = captured;
+        freshness.observe_capture(t, delay.as_nanos() as u64, None, true);
+        if !freshness.extends_picture() {
+            pacer.observe_source(captured);
+        }
+        pacer.observe_source_rate(freshness.mean_interval().map(ns));
+        pacer.observe_picture(
+            freshness.picture_start().map(|t| start + ns(t)),
+            freshness.late_picture_interval().map(ns),
+        );
+        pacer.observe_extension(freshness.extends_picture());
+        let pic = freshness.picture_interval().map(ns);
+        if t == anchor {
+            let report = Report {
+                frames: 45,
+                period_ns: period as u32,
+                lead_ns: 0,
+                spread_ns: 200_000,
+            };
+            sync.on_payload(now, &report.encode()).unwrap();
+        }
+        let decision = pacer.decide_capture(now, captured, pic, true);
+        if t > anchor {
+            assert!(stepped);
+            if t == base + 5 * cycle {
+                assert_eq!(decision, Pace::Claim, "the fifth picture is the target");
+                return;
+            }
+            assert!(
+                matches!(decision, Pace::WaitUntil(_)),
+                "premature claim at {:?} relative to the rate transition",
+                now - (start + ns(base))
+            );
+        }
+        wait = match decision {
+            Pace::Claim => {
+                pacer.claimed_capture(now, captured, true);
+                sync.set_source(pic, freshness.picture_mean_interval().map(ns), ns(period));
+                if let Some(interval) = sync.interval(now, ns(period)) {
+                    assert_eq!(t, anchor);
+                    assert_eq!(interval, ns(period + 2 * cycle));
+                    assert_eq!(sync.step_interval(), Some(ns(cycle)));
+                    pacer.set_phase_locked(now, true);
+                    pacer.set_phase_step(sync.step_interval());
+                    pacer.set_period(now, interval);
+                    stepped = true;
+                }
+                None
+            }
+            Pace::WaitUntil(due) => Some(due),
+        };
+    }
+    panic!("missing fifth picture");
+}

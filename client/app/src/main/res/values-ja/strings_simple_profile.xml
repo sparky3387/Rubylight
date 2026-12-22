@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="simple_reset_title">ストリーミング設定をリセットしますか？</string>
+    <string name="simple_reset_message">解像度、フレームレート、ビットレート、コーデック、HDR、滑らかさ、画質のカスタム設定が上書きされます。PC ごとの自動ビットレート設定も消去されます。コンソールモードは変わりません。</string>
+</resources>

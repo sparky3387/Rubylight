@@ -90,6 +90,34 @@ public class PollSavesOnlyChangesTest {
     }
 
     @Test
+    public void pollsKeepWorkingWakeAndLanAddressesWhenServerInfoChanges() throws Exception {
+        try (LoopbackServer server = new LoopbackServer()) {
+            ServiceController<ComputerManagerLifecycleTest.Manager> controller =
+                    Robolectric.buildService(ComputerManagerLifecycleTest.Manager.class).create();
+            try {
+                ComputerManagerService service = controller.get();
+                ComputerDetails pc = new ComputerDetails();
+                pc.uuid = UUID;
+                ComputerDetails.AddressTuple lan = new ComputerDetails.AddressTuple("127.0.0.1", server.port);
+                pc.localAddress = lan;
+                assertTrue(service.pollComputer(pc));
+                assertEquals("AA:BB:CC:DD:EE:01", pc.macAddress);
+                server.body = () -> "<root status_code=\"200\"><hostname>PC</hostname><uniqueid>" + UUID
+                        + "</uniqueid><state>MJ_SERVER_FREE</state><PairStatus>0</PairStatus>"
+                        + "<mac>00:00:00:00:00:00</mac><LocalIP>192.0.2.77</LocalIP></root>";
+                for (int i = 0; i < 3; i++) {
+                    assertTrue(service.pollComputer(pc));
+                    assertEquals("AA:BB:CC:DD:EE:01", pc.macAddress);
+                    assertEquals(lan, pc.localAddress);
+                    assertEquals(lan, pc.activeAddress);
+                }
+            } finally {
+                controller.destroy();
+            }
+        }
+    }
+
+    @Test
     public void identicalPollsNeverRewriteHostsJsonAndChangesPersistOnce() throws Exception {
         Context context = RuntimeEnvironment.getApplication();
         try (LoopbackServer server = new LoopbackServer()) {
@@ -128,7 +156,7 @@ public class PollSavesOnlyChangesTest {
                 int before = server.hits.get();
                 long deadline = System.currentTimeMillis() + 5000;
                 while (server.hits.get() < before + 2 && System.currentTimeMillis() < deadline) {
-                    Thread.sleep(50);
+                    Thread.sleep(5);
                 }
                 assertTrue(server.hits.get() >= before + 1);
                 assertEquals("identical polls must not rewrite hosts.json", unchangedStamp, hostsFile.lastModified());

@@ -103,6 +103,7 @@ fn devices_read_the_same_state_on_the_wire_and_from_the_native_api() {
         journal,
         count: 1,
         by: "Phone".into(),
+        generation: String::new(),
     });
     let native = suspended.native();
     assert_eq!(native.state, SuspendState::Suspended);
@@ -146,6 +147,7 @@ fn a_process_that_stays_suspended_stays_in_the_journal_and_blocks_a_new_suspend(
         journal: paused.clone(),
         count: 1,
         by: "Phone".into(),
+        generation: String::new(),
     });
     // The resume fails: the answer names the process, and the journal keeps it.
     let failed = resume_with(&f.host, Who::Console, &mut Fake { fails: true });
@@ -176,6 +178,7 @@ fn a_process_that_stays_suspended_stays_in_the_journal_and_blocks_a_new_suspend(
         journal: paused,
         count: 1,
         by: "Phone".into(),
+        generation: String::new(),
     });
     let resumed = resume_with(&f.host, Who::Console, &mut Fake { fails: false });
     assert_ne!(resumed.state, State::Refused);
@@ -185,14 +188,36 @@ fn a_process_that_stays_suspended_stays_in_the_journal_and_blocks_a_new_suspend(
 #[test]
 fn every_way_a_session_ends_resumes_the_game_first() {
     // The teardown points every stop passes, the next stream of the game, a
-    // clean shutdown and the housekeeping tick.
+    // clean shutdown, the wedged-teardown reaper and the housekeeping tick.
     let control = include_str!("../session_control.rs");
     assert_eq!(control.matches("quick_suspend::resume_for(self").count(), 3);
     assert!(control.contains("crate::quick_suspend::tick(self);"));
+    // The reaper stops a wedged teardown's app through `stop_app`, whose
+    // game teardown resumes before the guard it returns is dropped, and
+    // `stop_app` itself ends the app only after that teardown is entered.
+    assert!(control.contains("AppStop::TeardownWedged"));
+    let teardown = &control[control.find("pub fn session_teardown(").unwrap()..];
+    let teardown = &teardown[..teardown.find("pub fn session_begin(").unwrap()];
+    assert!(
+        teardown
+            .find("crate::quick_suspend::resume_for(self")
+            .unwrap()
+            < teardown.find("Teardown {").unwrap()
+    );
+    let lifecycle = include_str!("../state/lifecycle.rs").replace("\r\n", "\n");
+    let stop_app = &lifecycle[lifecycle.find("pub fn stop_app(").unwrap()
+        ..lifecycle.find("pub(super) fn release_audio_by(").unwrap()];
+    assert!(
+        stop_app.find("self.session_teardown(").unwrap() < stop_app.find("self.end_app(").unwrap()
+    );
     // A checkout may turn the file's line ends into CRLF.
     let launch = include_str!("../nvhttp/launch_steps.rs").replace("\r\n", "\n");
-    let resume = launch.find("quick_suspend::resume_for(h,").unwrap();
-    let start = launch.find("crate::process::launch(h,").unwrap();
+    // Within `prepare_launch_app`: a stream of the game runs it again before
+    // the app starts. The launch call may span lines, so anchor on its head.
+    let prepare = &launch[launch.find("pub(super) fn prepare_launch_app(").unwrap()..];
+    let prepare = &prepare[..prepare.find("pub(super) fn retain_launch_app(").unwrap()];
+    let resume = prepare.find("quick_suspend::resume_for(h,").unwrap();
+    let start = prepare.find("crate::process::launch(").unwrap();
     assert!(resume < start);
     // Another app closes it only after it runs again, and a stream of it
     // runs it again before its display is prepared.
@@ -408,6 +433,7 @@ fn resume_with_rev_rejects_unauthorized_caller_concurrent_with_suspend() {
         journal: paused,
         count: 1,
         by: owner.name.clone(),
+        generation: String::new(),
     });
     let _ = f.host.quick_suspend.changed();
     drop(slot);
@@ -438,4 +464,26 @@ fn resume_with_rev_rejects_unauthorized_caller_concurrent_with_suspend() {
     let resumed = resume_with(&f.host, Who::Device(&owner), &mut Fake { fails: false });
     assert_ne!(resumed.state, State::Refused);
     assert!(!f.host.quick_suspend.suspended());
+}
+
+#[test]
+fn filter_session_processes_keeps_only_matching_session_pids_from_single_snapshot() {
+    use butterpollo_session::steam::Process;
+    let all = vec![
+        Process {
+            pid: 100,
+            parent: 1,
+            started: 10,
+            name: "game.exe".into(),
+        },
+        Process {
+            pid: 200,
+            parent: 1,
+            started: 20,
+            name: "other-session.exe".into(),
+        },
+    ];
+    let filtered = filter_session_processes(&all, |pid| pid == 100);
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].pid, 100);
 }

@@ -6,7 +6,11 @@ const HEIGHT: u32 = 32;
 
 fn header(sequence: u32, count: u32) -> [u8; 8] {
     let mut bytes = [0; 8];
-    write_le32(&mut bytes, 0, HEADER_BIT | (sequence << 28) | (WIDTH - 1) | ((HEIGHT - 1) << 14));
+    write_le32(
+        &mut bytes,
+        0,
+        HEADER_BIT | (sequence << 28) | (WIDTH - 1) | ((HEIGHT - 1) << 14),
+    );
     write_le32(&mut bytes, 4, count);
     bytes
 }
@@ -83,10 +87,12 @@ fn container(packets: &[Packet], lost: &[usize]) -> Vec<u8> {
 
 fn decode(records: &mut Records, data: &[u8]) -> Option<Vec<Vec<u8>>> {
     let mut pushed = Vec::new();
-    records.push_frame(data, |packet| {
-        pushed.push(packet.to_vec());
-        true
-    }).then_some(pushed)
+    records
+        .push_frame(data, |packet| {
+            pushed.push(packet.to_vec());
+            true
+        })
+        .then_some(pushed)
 }
 
 fn count_of(header: &[u8]) -> u32 {
@@ -95,7 +101,12 @@ fn count_of(header: &[u8]) -> u32 {
 
 #[test]
 fn complete_frame_pushes_header_then_records_in_index_order() {
-    let body = [record(1, 2, 4, 0xa2), record(1, 0, 3, 0xa0), record(1, 1, 2, 0xa1)].concat();
+    let body = [
+        record(1, 2, 4, 0xa2),
+        record(1, 0, 3, 0xa0),
+        record(1, 1, 2, 0xa1),
+    ]
+    .concat();
     let data = container(&packets(header(1, 3), &body, 1400), &[]);
     let mut records = Records::with_geometry(WIDTH, HEIGHT, false);
     let pushed = decode(&mut records, &data).unwrap();
@@ -109,7 +120,13 @@ fn complete_frame_pushes_header_then_records_in_index_order() {
 
 #[test]
 fn records_spanning_packets_and_padding_reassemble() {
-    let body = [record(2, 0, 10, 1), padding(3), record(2, 1, 12, 2), record(2, 2, 7, 3)].concat();
+    let body = [
+        record(2, 0, 10, 1),
+        padding(3),
+        record(2, 1, 12, 2),
+        record(2, 2, 7, 3),
+    ]
+    .concat();
     let data = container(&packets(header(2, 3), &body, 24), &[]);
     let pushed = decode(&mut Records::default(), &data).unwrap();
     assert_eq!(pushed.len(), 4);
@@ -120,15 +137,29 @@ fn records_spanning_packets_and_padding_reassemble() {
 fn lost_record_is_replayed_from_the_previous_frame_with_the_new_sequence() {
     let mut records = Records::with_geometry(WIDTH, HEIGHT, false);
     let first = [record(1, 0, 6, 1), record(1, 1, 6, 2), record(1, 2, 6, 3)].concat();
-    assert!(decode(&mut records, &container(&packets(header(1, 3), &first, 24), &[])).is_some());
+    assert!(
+        decode(
+            &mut records,
+            &container(&packets(header(1, 3), &first, 24), &[])
+        )
+        .is_some()
+    );
 
     // 24-byte packets carry one record each; packet 1 (record 1) is lost.
     let second = [record(2, 0, 6, 4), record(2, 1, 6, 5), record(2, 2, 6, 6)].concat();
-    let pushed = decode(&mut records, &container(&packets(header(2, 3), &second, 24), &[1])).unwrap();
+    let pushed = decode(
+        &mut records,
+        &container(&packets(header(2, 3), &second, 24), &[1]),
+    )
+    .unwrap();
     assert_eq!(count_of(&pushed[0]), 3);
     assert_eq!(pushed[1], record(2, 0, 6, 4));
     assert_eq!(pushed[2], record(2, 2, 6, 6));
-    assert_eq!(pushed[3], record(2, 1, 6, 2), "record 1 comes from frame 1, renumbered to sequence 2");
+    assert_eq!(
+        pushed[3],
+        record(2, 1, 6, 2),
+        "record 1 comes from frame 1, renumbered to sequence 2"
+    );
     assert!((records.loss_percent - 100.0 / 3.0).abs() < 0.01);
 }
 
@@ -139,8 +170,15 @@ fn lost_header_packet_uses_the_negotiated_geometry() {
     let data = container(&all, &[0]);
     let mut records = Records::with_geometry(WIDTH, HEIGHT, true);
     let pushed = decode(&mut records, &data).unwrap();
-    assert_eq!(le32(&pushed[0], 0), HEADER_BIT | (3 << 28) | (WIDTH - 1) | ((HEIGHT - 1) << 14));
-    assert_eq!(le32(&pushed[0], 4) >> 26 & 1, 1, "4:4:4 from the negotiated format");
+    assert_eq!(
+        le32(&pushed[0], 0),
+        HEADER_BIT | (3 << 28) | (WIDTH - 1) | ((HEIGHT - 1) << 14)
+    );
+    assert_eq!(
+        le32(&pushed[0], 4) >> 26 & 1,
+        1,
+        "4:4:4 from the negotiated format"
+    );
     assert_eq!(records.loss_percent, -1.0);
 
     // Without negotiated geometry the first frame can't be rebuilt.
@@ -151,10 +189,20 @@ fn lost_header_packet_uses_the_negotiated_geometry() {
 fn lost_header_does_not_report_cached_record_count_as_current_loss() {
     let mut records = Records::with_geometry(WIDTH, HEIGHT, false);
     let first = [record(1, 0, 8, 1), record(1, 1, 8, 2)].concat();
-    assert!(decode(&mut records, &container(&packets(header(1, 2), &first, 32), &[])).is_some());
+    assert!(
+        decode(
+            &mut records,
+            &container(&packets(header(1, 2), &first, 32), &[])
+        )
+        .is_some()
+    );
 
     let second = [record(2, 0, 8, 3), record(2, 1, 8, 4), record(2, 2, 8, 5)].concat();
-    let pushed = decode(&mut records, &container(&packets(header(2, 3), &second, 32), &[0])).unwrap();
+    let pushed = decode(
+        &mut records,
+        &container(&packets(header(2, 3), &second, 32), &[0]),
+    )
+    .unwrap();
     assert_eq!(count_of(&pushed[0]), 3);
     assert_eq!(records.loss_percent, -1.0);
 }
@@ -163,12 +211,22 @@ fn lost_header_does_not_report_cached_record_count_as_current_loss() {
 fn format_change_drops_the_cached_records() {
     let mut records = Records::with_geometry(WIDTH, HEIGHT, false);
     let first = [record(1, 0, 6, 1), record(1, 1, 6, 2)].concat();
-    assert!(decode(&mut records, &container(&packets(header(1, 2), &first, 1400), &[])).is_some());
+    assert!(
+        decode(
+            &mut records,
+            &container(&packets(header(1, 2), &first, 1400), &[])
+        )
+        .is_some()
+    );
     let mut other = header(2, 2);
     other[7] |= 0x04; // A different format byte.
     let second = [record(2, 0, 6, 3), record(2, 1, 6, 4)].concat();
     let pushed = decode(&mut records, &container(&packets(other, &second, 24), &[1])).unwrap();
-    assert_eq!(count_of(&pushed[0]), 1, "nothing replayed across a format change");
+    assert_eq!(
+        count_of(&pushed[0]),
+        1,
+        "nothing replayed across a format change"
+    );
 }
 
 #[test]
@@ -189,7 +247,11 @@ fn jumbo_packets_build_frames_above_stocks_five_point_seven_megabytes() {
         pushed += packet.len();
         true
     }));
-    assert_eq!(pushed, body.len() + 8, "the sequence header and the records");
+    assert_eq!(
+        pushed,
+        body.len() + 8,
+        "the sequence header and the records"
+    );
 }
 
 #[test]
@@ -209,15 +271,42 @@ fn malformed_frames_are_rejected() {
 
     // Duplicate record index, and records from two sequences in one frame.
     let duplicate = [record(1, 0, 4, 1), record(1, 0, 4, 2)].concat();
-    assert!(decode(&mut records.clone(), &container(&packets(header(1, 2), &duplicate, 1400), &[])).is_none());
+    assert!(
+        decode(
+            &mut records.clone(),
+            &container(&packets(header(1, 2), &duplicate, 1400), &[])
+        )
+        .is_none()
+    );
     let mixed = [record(1, 0, 4, 1), record(2, 1, 4, 2)].concat();
-    assert!(decode(&mut records.clone(), &container(&packets(header(1, 2), &mixed, 1400), &[])).is_none());
+    assert!(
+        decode(
+            &mut records.clone(),
+            &container(&packets(header(1, 2), &mixed, 1400), &[])
+        )
+        .is_none()
+    );
 
     // More records than the header announces, or fewer in a complete frame.
     let extra = [record(1, 0, 4, 1), record(1, 1, 4, 2)].concat();
-    assert!(decode(&mut records.clone(), &container(&packets(header(1, 1), &extra, 1400), &[])).is_none());
-    assert!(decode(&mut records.clone(), &container(&packets(header(1, 3), &extra, 1400), &[])).is_none());
-    assert_eq!(records.loss_percent, 0.0, "clones above leave the original untouched");
+    assert!(
+        decode(
+            &mut records.clone(),
+            &container(&packets(header(1, 1), &extra, 1400), &[])
+        )
+        .is_none()
+    );
+    assert!(
+        decode(
+            &mut records.clone(),
+            &container(&packets(header(1, 3), &extra, 1400), &[])
+        )
+        .is_none()
+    );
+    assert_eq!(
+        records.loss_percent, 0.0,
+        "clones above leave the original untouched"
+    );
     assert!(decode(&mut records, &ordinary).is_none());
     assert_eq!(records.loss_percent, 100.0);
 }
@@ -232,19 +321,60 @@ fn a_refused_push_fails_the_frame() {
 fn consecutive_losses_retain_the_latest_record_and_callback_order() {
     let mut records = Records::default();
     // Sparse indices also exercise recovery without allocating an index-sized table.
-    let first = [record(1, 0xff_ffff, 6, 1), record(1, 7, 6, 2), record(1, 200, 6, 3)].concat();
-    decode(&mut records, &container(&packets(header(1, 3), &first, 24), &[])).unwrap();
+    let first = [
+        record(1, 0xff_ffff, 6, 1),
+        record(1, 7, 6, 2),
+        record(1, 200, 6, 3),
+    ]
+    .concat();
+    decode(
+        &mut records,
+        &container(&packets(header(1, 3), &first, 24), &[]),
+    )
+    .unwrap();
 
-    let second = [record(2, 0xff_ffff, 6, 4), record(2, 7, 6, 5), record(2, 200, 6, 6)].concat();
-    let pushed = decode(&mut records, &container(&packets(header(2, 3), &second, 24), &[1])).unwrap();
-    assert_eq!(pushed, vec![header(2, 3).to_vec(), record(2, 200, 6, 6),
-        record(2, 0xff_ffff, 6, 4), record(2, 7, 6, 2)]);
+    let second = [
+        record(2, 0xff_ffff, 6, 4),
+        record(2, 7, 6, 5),
+        record(2, 200, 6, 6),
+    ]
+    .concat();
+    let pushed = decode(
+        &mut records,
+        &container(&packets(header(2, 3), &second, 24), &[1]),
+    )
+    .unwrap();
+    assert_eq!(
+        pushed,
+        vec![
+            header(2, 3).to_vec(),
+            record(2, 200, 6, 6),
+            record(2, 0xff_ffff, 6, 4),
+            record(2, 7, 6, 2)
+        ]
+    );
 
     // Lose the header and the last packet: new record 7, then cached 200 and maximum index.
-    let third = [record(3, 0xff_ffff, 6, 7), record(3, 7, 6, 8), record(3, 200, 6, 9)].concat();
-    let pushed = decode(&mut records, &container(&packets(header(3, 3), &third, 24), &[0, 2])).unwrap();
-    assert_eq!(pushed, vec![header(3, 3).to_vec(), record(3, 7, 6, 8),
-        record(3, 200, 6, 6), record(3, 0xff_ffff, 6, 4)]);
+    let third = [
+        record(3, 0xff_ffff, 6, 7),
+        record(3, 7, 6, 8),
+        record(3, 200, 6, 9),
+    ]
+    .concat();
+    let pushed = decode(
+        &mut records,
+        &container(&packets(header(3, 3), &third, 24), &[0, 2]),
+    )
+    .unwrap();
+    assert_eq!(
+        pushed,
+        vec![
+            header(3, 3).to_vec(),
+            record(3, 7, 6, 8),
+            record(3, 200, 6, 6),
+            record(3, 0xff_ffff, 6, 4)
+        ]
+    );
     assert_eq!(records.loss_percent, -1.0);
 }
 
@@ -252,33 +382,65 @@ fn consecutive_losses_retain_the_latest_record_and_callback_order() {
 fn truncated_record_at_a_gap_is_recovered_without_joining_unrelated_runs() {
     let mut records = Records::default();
     let first = [record(1, 0, 3, 1), record(1, 1, 6, 2), record(1, 2, 3, 3)].concat();
-    decode(&mut records, &container(&packets(header(1, 3), &first, 48), &[])).unwrap();
+    decode(
+        &mut records,
+        &container(&packets(header(1, 3), &first, 48), &[]),
+    )
+    .unwrap();
     let second = [record(2, 0, 3, 4), record(2, 1, 6, 5), record(2, 2, 3, 6)].concat();
     let mut all = packets(header(2, 3), &second, 12);
     all[2].flags &= !PACKET_RECORD_START; // This payload continues record 1.
     let pushed = decode(&mut records, &container(&all, &[2])).unwrap();
-    assert_eq!(pushed, vec![header(2, 3).to_vec(), record(2, 0, 3, 4),
-        record(2, 2, 3, 6), record(2, 1, 6, 2)]);
+    assert_eq!(
+        pushed,
+        vec![
+            header(2, 3).to_vec(),
+            record(2, 0, 3, 4),
+            record(2, 2, 3, 6),
+            record(2, 1, 6, 2)
+        ]
+    );
 }
 
 #[test]
 fn duplicate_indices_across_gaps_and_malformed_tails_do_not_change_the_cache() {
     let first = [record(1, 0, 6, 1), record(1, 1, 6, 2), record(1, 2, 6, 3)].concat();
     let mut original = Records::default();
-    decode(&mut original, &container(&packets(header(1, 3), &first, 24), &[])).unwrap();
+    decode(
+        &mut original,
+        &container(&packets(header(1, 3), &first, 24), &[]),
+    )
+    .unwrap();
     let duplicate = [record(2, 0, 6, 4), record(2, 1, 6, 5), record(2, 0, 6, 6)].concat();
     let mut malformed = container(&packets(header(2, 1), &record(2, 0, 6, 9), 24), &[]);
     malformed.push(0); // A valid record must not be emitted before discovering this tail.
-    for rejected in [container(&packets(header(2, 3), &duplicate, 24), &[1]), malformed] {
+    for rejected in [
+        container(&packets(header(2, 3), &duplicate, 24), &[1]),
+        malformed,
+    ] {
         let mut records = original.clone();
         let mut calls = 0;
-        assert!(!records.push_frame(&rejected, |_| { calls += 1; true }));
+        assert!(!records.push_frame(&rejected, |_| {
+            calls += 1;
+            true
+        }));
         assert_eq!(calls, 0);
         assert_eq!(records.loss_percent, 100.0);
         let next = [record(3, 0, 6, 7), record(3, 1, 6, 8), record(3, 2, 6, 9)].concat();
-        let pushed = decode(&mut records, &container(&packets(header(3, 3), &next, 24), &[0, 2])).unwrap();
-        assert_eq!(pushed, vec![header(3, 3).to_vec(), record(3, 1, 6, 8),
-            record(3, 0, 6, 1), record(3, 2, 6, 3)]);
+        let pushed = decode(
+            &mut records,
+            &container(&packets(header(3, 3), &next, 24), &[0, 2]),
+        )
+        .unwrap();
+        assert_eq!(
+            pushed,
+            vec![
+                header(3, 3).to_vec(),
+                record(3, 1, 6, 8),
+                record(3, 0, 6, 1),
+                record(3, 2, 6, 3)
+            ]
+        );
     }
 }
 
@@ -286,7 +448,11 @@ fn duplicate_indices_across_gaps_and_malformed_tails_do_not_change_the_cache() {
 fn refusal_at_header_received_or_recovered_record_keeps_the_previous_cache() {
     let first = [record(1, 0, 6, 1), record(1, 1, 6, 2), record(1, 2, 6, 3)].concat();
     let mut original = Records::default();
-    decode(&mut original, &container(&packets(header(1, 3), &first, 24), &[])).unwrap();
+    decode(
+        &mut original,
+        &container(&packets(header(1, 3), &first, 24), &[]),
+    )
+    .unwrap();
     let second = [record(2, 0, 6, 4), record(2, 1, 6, 5), record(2, 2, 6, 6)].concat();
     let rejected = container(&packets(header(2, 3), &second, 24), &[1]);
     for refuse_at in 0..4 {
@@ -302,21 +468,49 @@ fn refusal_at_header_received_or_recovered_record_keeps_the_previous_cache() {
 
         // A distinct record makes every original record missing in this next partial frame.
         let next = [record(3, 8, 6, 7), record(3, 9, 6, 8)].concat();
-        let pushed = decode(&mut records, &container(&packets(header(3, 2), &next, 24), &[1])).unwrap();
-        assert_eq!(pushed, vec![header(3, 4).to_vec(), record(3, 8, 6, 7),
-            record(3, 0, 6, 1), record(3, 1, 6, 2), record(3, 2, 6, 3)]);
+        let pushed = decode(
+            &mut records,
+            &container(&packets(header(3, 2), &next, 24), &[1]),
+        )
+        .unwrap();
+        assert_eq!(
+            pushed,
+            vec![
+                header(3, 4).to_vec(),
+                record(3, 8, 6, 7),
+                record(3, 0, 6, 1),
+                record(3, 1, 6, 2),
+                record(3, 2, 6, 3)
+            ]
+        );
     }
 }
 
 #[test]
 fn empty_complete_frame_retires_cached_records() {
     let mut records = Records::default();
-    decode(&mut records, &container(&packets(header(1, 1), &record(1, 5, 6, 1), 24), &[])).unwrap();
-    assert_eq!(decode(&mut records, &container(&packets(header(2, 0), &[], 24), &[])).unwrap(),
-        vec![header(2, 0).to_vec()]);
+    decode(
+        &mut records,
+        &container(&packets(header(1, 1), &record(1, 5, 6, 1), 24), &[]),
+    )
+    .unwrap();
+    assert_eq!(
+        decode(
+            &mut records,
+            &container(&packets(header(2, 0), &[], 24), &[])
+        )
+        .unwrap(),
+        vec![header(2, 0).to_vec()]
+    );
     let next = [record(3, 0, 6, 2), record(3, 1, 6, 3)].concat();
-    assert_eq!(decode(&mut records, &container(&packets(header(3, 2), &next, 24), &[1])).unwrap(),
-        vec![header(3, 1).to_vec(), record(3, 0, 6, 2)]);
+    assert_eq!(
+        decode(
+            &mut records,
+            &container(&packets(header(3, 2), &next, 24), &[1])
+        )
+        .unwrap(),
+        vec![header(3, 1).to_vec(), record(3, 0, 6, 2)]
+    );
 }
 
 #[test]
@@ -378,29 +572,46 @@ fn incremental(records: &mut Records, data: &[u8], per_feed: usize) -> Option<Pu
         offset = end;
     }
     let mut pushed = Vec::new();
-    records.finish_frame(|packet| { pushed.push(packet.to_vec()); true }).then_some((pushed, early))
+    records
+        .finish_frame(|packet| {
+            pushed.push(packet.to_vec());
+            true
+        })
+        .then_some((pushed, early))
 }
 
 #[test]
 fn feeding_packets_as_they_arrive_matches_the_whole_frame_and_gives_records_early() {
-    let frames: Vec<Vec<u8>> = (1..=4u32).map(|n| {
-        (0..9).flat_map(|i| record(n, i, 3 + (i * 5 + n) % 9, (n * 16 + i) as u8)).collect()
-    }).collect();
+    let frames: Vec<Vec<u8>> = (1..=4u32)
+        .map(|n| {
+            (0..9)
+                .flat_map(|i| record(n, i, 3 + (i * 5 + n) % 9, (n * 16 + i) as u8))
+                .collect()
+        })
+        .collect();
     // Losses per frame, including the header packet, a record's middle and the last packet.
     let lost: [&[usize]; 4] = [&[], &[2, 7], &[0, 5], &[9, 3]];
     for per_feed in [1, 2, 5, 100] {
-        let (mut whole, mut stream) = (Records::with_geometry(WIDTH, HEIGHT, false), Records::with_geometry(WIDTH, HEIGHT, false));
+        let (mut whole, mut stream) = (
+            Records::with_geometry(WIDTH, HEIGHT, false),
+            Records::with_geometry(WIDTH, HEIGHT, false),
+        );
         for (n, body) in frames.iter().enumerate() {
             let sequence = n as u32 + 1;
             let mut all = packets(header(sequence, 9), body, 24);
             // Only packets that begin a record say so; the others continue a longer one.
             let mut starts = vec![0];
-            for i in 0..9 { starts.push(starts[i] + ((3 + (i as u32 * 5 + sequence) % 9) * 4) as usize); }
+            for i in 0..9 {
+                starts.push(starts[i] + ((3 + (i as u32 * 5 + sequence) % 9) * 4) as usize);
+            }
             for (i, packet) in all.iter_mut().enumerate().skip(1) {
-                if !starts.contains(&(i * 24)) { packet.flags &= !PACKET_RECORD_START; }
+                if !starts.contains(&(i * 24)) {
+                    packet.flags &= !PACKET_RECORD_START;
+                }
             }
             let data = container(&all, lost[n]);
-            let expected = decode(&mut whole, &data).unwrap_or_else(|| panic!("whole frame {n} rejected; {} packets", all.len()));
+            let expected = decode(&mut whole, &data)
+                .unwrap_or_else(|| panic!("whole frame {n} rejected; {} packets", all.len()));
             let (pushed, early) = incremental(&mut stream, &data, per_feed).unwrap();
             assert_eq!(pushed, expected, "frame {n}, {per_feed} packets per feed");
             assert_eq!(stream.loss_percent, whole.loss_percent);
@@ -410,7 +621,11 @@ fn feeding_packets_as_they_arrive_matches_the_whole_frame_and_gives_records_earl
                 assert_eq!(le32(bytes, 4) >> 8, *index);
             }
             if lost[n].is_empty() {
-                assert_eq!(early.len(), 9, "no loss: every record is out before the frame ends");
+                assert_eq!(
+                    early.len(),
+                    9,
+                    "no loss: every record is out before the frame ends"
+                );
             }
         }
     }
@@ -441,7 +656,11 @@ fn early_records_arrive_before_the_last_packet() {
 fn a_frame_malformed_part_way_is_rejected_as_a_whole_frame_and_keeps_the_cache() {
     let first: Vec<u8> = (0..3).flat_map(|i| record(1, i, 6, i as u8 + 1)).collect();
     let mut records = Records::default();
-    decode(&mut records, &container(&packets(header(1, 3), &first, 24), &[])).unwrap();
+    decode(
+        &mut records,
+        &container(&packets(header(1, 3), &first, 24), &[]),
+    )
+    .unwrap();
     let mut bad = packets(header(2, 3), &first, 24);
     bad[2].payload[3] = 0x30; // Sequence 3 in the middle of sequence 2.
     for per_feed in [1, 3] {
@@ -450,7 +669,10 @@ fn a_frame_malformed_part_way_is_rejected_as_a_whole_frame_and_keeps_the_cache()
         stream.loss_percent = 100.0;
         let next: Vec<u8> = (0..3).flat_map(|i| record(3, i, 6, i as u8 + 7)).collect();
         let data = container(&packets(header(3, 3), &next, 24), &[0, 1]);
-        assert_eq!(incremental(&mut stream, &data, per_feed).unwrap().0, decode(&mut records.clone(), &data).unwrap());
+        assert_eq!(
+            incremental(&mut stream, &data, per_feed).unwrap().0,
+            decode(&mut records.clone(), &data).unwrap()
+        );
     }
     // Feeding after FRAME_END, or finishing a frame that was never begun, fails.
     let mut ended = Records::default();
@@ -469,21 +691,34 @@ fn random_losses_and_feed_sizes_never_differ_from_the_whole_frame() {
         state ^= state << 17;
         state % bound
     };
-    let (mut whole, mut stream) = (Records::with_geometry(WIDTH, HEIGHT, false), Records::with_geometry(WIDTH, HEIGHT, false));
+    let (mut whole, mut stream) = (
+        Records::with_geometry(WIDTH, HEIGHT, false),
+        Records::with_geometry(WIDTH, HEIGHT, false),
+    );
     let mut rejected = 0;
     for frame in 0..400u32 {
         let sequence = frame % 8;
         let count = 1 + next(30) as u32;
         let sizes: Vec<u32> = (0..count).map(|_| 2 + next(14) as u32).collect();
-        let body: Vec<u8> = sizes.iter().enumerate().flat_map(|(i, &w)| record(sequence, i as u32, w, frame as u8 ^ i as u8)).collect();
+        let body: Vec<u8> = sizes
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &w)| record(sequence, i as u32, w, frame as u8 ^ i as u8))
+            .collect();
         let packet_size = 8 * (1 + next(8) as usize);
         let mut all = packets(header(sequence, count), &body, packet_size);
         let mut boundaries = vec![0usize];
-        for &w in &sizes { boundaries.push(boundaries.last().unwrap() + w as usize * 4); }
-        for (i, packet) in all.iter_mut().enumerate().skip(1) {
-            if !boundaries.contains(&(i * packet_size)) { packet.flags &= !PACKET_RECORD_START; }
+        for &w in &sizes {
+            boundaries.push(boundaries.last().unwrap() + w as usize * 4);
         }
-        let lost: Vec<usize> = (0..all.len()).filter(|_| next(100) < [0, 5, 20][frame as usize % 3]).collect();
+        for (i, packet) in all.iter_mut().enumerate().skip(1) {
+            if !boundaries.contains(&(i * packet_size)) {
+                packet.flags &= !PACKET_RECORD_START;
+            }
+        }
+        let lost: Vec<usize> = (0..all.len())
+            .filter(|_| next(100) < [0, 5, 20][frame as usize % 3])
+            .collect();
         let data = container(&all, &lost);
         let expected = decode(&mut whole, &data);
         let got = incremental(&mut stream, &data, 1 + next(4) as usize);
@@ -493,11 +728,18 @@ fn random_losses_and_feed_sizes_never_differ_from_the_whole_frame() {
                 assert!(early.iter().all(|(_, bytes)| pushed[1..].contains(bytes)));
             }
             (None, None) => rejected += 1,
-            (expected, got) => panic!("frame {frame}: whole {:?}, streamed {:?}", expected.is_some(), got.is_some()),
+            (expected, got) => panic!(
+                "frame {frame}: whole {:?}, streamed {:?}",
+                expected.is_some(),
+                got.is_some()
+            ),
         }
         assert_eq!(stream.loss_percent, whole.loss_percent);
     }
-    assert!(rejected < 100, "the generator makes some usable frames ({rejected} rejected)");
+    assert!(
+        rejected < 100,
+        "the generator makes some usable frames ({rejected} rejected)"
+    );
 }
 
 /// Sends `data` (a container) to `early` the way the session's early chunks reach a decoder, in
@@ -712,4 +954,80 @@ fn a_frame_that_never_finished_does_not_leak_into_the_next() {
         |_| true,
     );
     assert_eq!(early.finish(&mut records, &one, |_| true), Finish::Fallback);
+}
+
+#[test]
+fn early_push_sparse_max_index_does_not_allocate_megabytes() {
+    use super::early::{EarlyPush, Finish};
+    let body = [record(1, 0xff_ffff, 4, 0x42), record(1, 7, 4, 0x43)].concat();
+    let data = container(&packets(header(1, 2), &body, 1400), &[]);
+    let mut records = Records::with_geometry(WIDTH, HEIGHT, false);
+    let mut early = EarlyPush::default();
+
+    early.chunks(&mut records, &data[4..], true, |_| true);
+    assert!(
+        early.pushed_capacity() <= 64,
+        "sparse 24-bit index must not allocate a 2 MiB dense bitset (cap={})",
+        early.pushed_capacity()
+    );
+    let mut final_pushes = Vec::new();
+    assert_eq!(
+        early.finish(&mut records, &data, |p| {
+            final_pushes.push(p.to_vec());
+            true
+        }),
+        Finish::Done
+    );
+    assert_eq!(final_pushes, vec![header(1, 2).to_vec()]);
+}
+
+#[test]
+fn partial_frame_recovery_cache_is_bounded_by_max_frame_bytes() {
+    let mut records = Records::with_geometry(WIDTH, HEIGHT, false);
+    // Each partial frame (missing PACKET_FRAME_END) brings 16 records of 8 KiB (128 KiB/frame)
+    // under fresh 24-bit indices; across 280 frames (35 MiB > MAX_FRAME_BYTES), the retained
+    // recovery cache must stay <= MAX_FRAME_BYTES and the 24-bit wire count must never overflow.
+    let words = 2000u32; // 8000 bytes per record (fits 12-bit words field)
+    let per_frame = 16u32;
+    let mut next_index = 0u32;
+    let mut last_total_bytes = 0usize;
+    let mut last_count = 0u32;
+    for frame in 0..280u32 {
+        let seq = frame & 7;
+        let h = header(seq, per_frame);
+        let mut body = Vec::with_capacity(per_frame as usize * words as usize * 4);
+        for _ in 0..per_frame {
+            body.extend_from_slice(&record(seq, next_index, words, (frame & 0xff) as u8));
+            next_index += 1;
+        }
+        records.begin_frame();
+        // Pack header + body into packets WITHOUT PACKET_FRAME_END (partial frame).
+        let mut first_pkt = Vec::with_capacity(MAX_PACKET_BYTES);
+        first_pkt.extend_from_slice(&[1, 0, 0, 0, 0x00, 0x01, 0, 0]);
+        first_pkt.extend_from_slice(&h);
+        let chunk0 = body.len().min(MAX_PACKET_BYTES - 16);
+        first_pkt.extend_from_slice(&body[..chunk0]);
+        assert!(records.feed_packet(PACKET_FRAME_START, &first_pkt));
+        for chunk in body[chunk0..].chunks(MAX_PACKET_BYTES) {
+            assert!(records.feed_packet(PACKET_CONTIGUOUS, chunk));
+        }
+        let mut total_bytes = 0usize;
+        let mut emitted_header = [0u8; 8];
+        assert!(records.finish_frame(|slice| {
+            if total_bytes == 0 && slice.len() == 8 {
+                emitted_header.copy_from_slice(slice);
+            } else {
+                total_bytes += slice.len();
+            }
+            true
+        }));
+        last_total_bytes = total_bytes;
+        last_count = le32(&emitted_header, 4) & 0x00ff_ffff;
+        assert!(
+            total_bytes <= MAX_FRAME_BYTES,
+            "retained recovery cache exceeded MAX_FRAME_BYTES at frame {frame}: {total_bytes}"
+        );
+    }
+    assert!(last_total_bytes <= MAX_FRAME_BYTES);
+    assert!(last_count > 100 && last_count <= 0x00ff_ffff);
 }

@@ -645,3 +645,24 @@ fn eight_bit_rec2020_and_over_sixteen_video_slices_are_accepted() {
         Negotiated::from_sdp(b"a=x-nv-video[0].videoEncoderSlicesPerFrame:255\r\n").unwrap();
     assert_eq!(max_u8.slices, 16);
 }
+
+#[test]
+fn chroma_and_bit_depth_name_the_coded_picture_for_the_console() {
+    let mut n = Negotiated::default();
+    assert_eq!((n.chroma(), n.bit_depth()), ("420", 8));
+    n.yuv444 = true;
+    n.sdr_10bit = true;
+    assert_eq!((n.chroma(), n.bit_depth()), ("444", 10));
+    n.yuv444 = false;
+    n.sdr_10bit = false;
+    n.chroma_packing = 1;
+    n.hdr = true;
+    assert_eq!((n.chroma(), n.bit_depth()), ("packed_444", 10));
+}
+
+#[test]
+fn webrtc_negotiated_sets_launch_fec_to_zero() {
+    let n = Negotiated::webrtc(1920, 1080, 60, WebRtcCodec::Hevc, false, 25_000, 2);
+    assert_eq!(n.min_fec, 0);
+    assert_eq!(n.launch_fec, 0);
+}

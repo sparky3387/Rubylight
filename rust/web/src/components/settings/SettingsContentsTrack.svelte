@@ -10,7 +10,7 @@
   }: {
     sections: string[];
     current: string;
-    onjump: (event: MouseEvent, name: string) => void;
+    onjump: (name: string, event?: MouseEvent) => void;
   } = $props();
 
   let track = $state<HTMLElement>();
@@ -23,10 +23,13 @@
     more = { start: at > 1, end: at < hidden - 1 };
   }
 
-  function scrollForward() {
+  function scrollByPage(direction: number) {
     if (!track) return;
+    // Both arrows take the same step, even when the first move reveals
+    // the back arrow and changes the width of the scrollable track.
+    const width = track.parentElement?.clientWidth ?? track.clientWidth;
     track.scrollBy({
-      left: Math.max(120, Math.round(track.clientWidth * 0.65)),
+      left: direction * Math.max(120, Math.round(width * 0.65)),
       behavior: prefersReducedMotion() ? 'auto' : 'smooth',
     });
   }
@@ -51,7 +54,21 @@
   });
 </script>
 
+<label class="jump">
+  <span>Jump to</span>
+  <select class="select" aria-label="Jump to section" onchange={(event) => onjump(event.currentTarget.value)}>
+    {#each sections as name (name)}
+      <option value={name} selected={current === name}>{name}</option>
+    {/each}
+  </select>
+</label>
+
 <div class="track-wrap">
+  {#if more.start}
+    <button type="button" class="scroll-cue back" aria-label="Scroll sections left" onclick={() => scrollByPage(-1)}>
+      <Icon name="chevron" size={16} />
+    </button>
+  {/if}
   <div
     class="track"
     class:more-start={more.start}
@@ -64,7 +81,7 @@
         href="#{groupAnchor(name)}"
         data-section={name}
         aria-current={current === name ? 'location' : undefined}
-        onclick={(event) => onjump(event, name)}
+        onclick={(event) => onjump(name, event)}
       >{name}</a>
     {/each}
   </div>
@@ -73,7 +90,7 @@
       type="button"
       class="scroll-cue"
       aria-label="Scroll sections right"
-      onclick={scrollForward}
+      onclick={() => scrollByPage(1)}
     >
       <Icon name="chevron" size={16} />
     </button>
@@ -81,16 +98,30 @@
 </div>
 
 <style>
+  .jump { display: none; }
   .track-wrap {
     display: flex;
     align-items: center;
     gap: var(--space-1);
     min-width: 0;
   }
+  @container (max-width: 620px) {
+    .jump {
+      display: grid;
+      grid-template-columns: auto minmax(0, 1fr);
+      gap: var(--space-3);
+      align-items: center;
+      color: var(--ink-2);
+      font-weight: var(--weight-medium);
+    }
+    .track-wrap { display: none; }
+  }
   .track {
     display: flex;
     flex: 1 1 auto;
-    flex-wrap: wrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    scroll-padding-inline: var(--space-6);
     gap: 2px var(--space-1);
     min-width: 0;
   }
@@ -102,9 +133,8 @@
     align-items: center;
     flex: none;
     min-height: var(--control-height);
-    padding: 0 calc(var(--space-4) - 2px);
-    border: 1px solid transparent;
-    border-radius: var(--radius-pill);
+    padding: 0 var(--space-3);
+    border-radius: var(--radius-sm);
     color: var(--ink-2);
     font-size: var(--text-sm);
     font-weight: var(--weight-medium);
@@ -117,10 +147,12 @@
     color: var(--ink);
   }
   .track a[aria-current='location'] {
-    border-color: var(--line-strong);
-    background: var(--panel);
-    color: var(--ink);
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: var(--weight-semibold);
   }
+  .track a:focus-visible { outline-offset: -2px; }
+  .back :global(svg) { transform: rotate(180deg); }
   .scroll-cue {
     flex: none;
     display: inline-flex;
@@ -144,14 +176,8 @@
     outline: var(--focus-width) solid var(--focus);
     outline-offset: calc(var(--focus-width) * -1);
   }
-  @container (max-width: 720px) {
-    /* Only edges that overflow fade out, with a chevron cue when more sections wait ahead. */
-    .track {
-      flex-wrap: nowrap;
-      overflow-x: auto;
-      scrollbar-width: none;
-      scroll-padding-inline: var(--space-6);
-    }
+  @media (forced-colors: none) {
+    /* Fade only the edge where additional sections can be reached. */
     .track.more-end {
       mask-image: linear-gradient(to left, transparent, var(--mask-solid) var(--space-7));
     }

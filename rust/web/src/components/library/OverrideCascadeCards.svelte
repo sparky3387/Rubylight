@@ -31,6 +31,7 @@
     id,
     layers,
     onset,
+    compact = false,
     groups = CASCADE_GROUPS,
     skip = [],
     hostError = '',
@@ -43,6 +44,8 @@
     layers: readonly Layer[];
     /** Set the first layer's value; `undefined` clears it, so the next layer decides. */
     onset: (key: string, value: string | number | boolean | undefined) => void;
+    /** The game-wide editor shows one row per setting and the host fallback. */
+    compact?: boolean;
     groups?: readonly CascadeGroup[];
     /** Keys the page already offers with a field of their own. */
     skip?: readonly string[];
@@ -104,7 +107,7 @@
   }
 </script>
 
-<div class="cascade">
+<div class="cascade" class:compact>
   {#if hostError}
     <Banner tone="warn" title="The host’s settings could not be read">
       Inherited values are not shown. Overrides can still be set. {hostError}
@@ -117,7 +120,7 @@
     <Disclosure
       variant="inline"
       title={fold.title}
-      meta={fold.own ? `${fold.settings.length} settings, ${fold.own} set here` : `${fold.settings.length} settings`}
+      meta={`${fold.settings.length} ${fold.settings.length === 1 ? 'setting' : 'settings'}${fold.own ? `, ${fold.own} set here` : ''}`}
       open={opened[fold.id] ?? fold.own > 0}
       ontoggle={(open) => (opened[fold.id] = open)}
     >
@@ -132,29 +135,35 @@
           <article class="card" class:own={isSet(own)} aria-labelledby="{field}-label">
             <header>
               <h4 id="{field}-label">{setting.label}</h4>
-              <Badge tone={resolved.owner === top?.id ? 'accent' : 'neutral'}>{OWNER_TAG[resolved.owner]}</Badge>
+              {#if compact}
+                {#if isSet(own)}<span class="muted">{inherit(setting)}</span>{/if}
+              {:else}
+                <Badge tone={resolved.owner === top?.id ? 'accent' : 'neutral'}>{OWNER_TAG[resolved.owner]}</Badge>
+              {/if}
             </header>
-            <p class="value" class:unread={resolved.unknown}>
-              {resolved.unknown ? (hostError ? 'Not read' : 'Reading…') : shown(setting, resolved.value)}
-            </p>
-            <ol class="chain" aria-label="Where it comes from, the deciding one first">
-              {#each resolved.steps as step (step.layer.id)}
-                <li class:wins={step.wins} class:over={step.set && !step.wins}>
-                  <span class="dot" aria-hidden="true"></span>
-                  <span class="layer" title={step.layer.name}>{step.layer.name}</span>
-                  <span class="at">
-                    {#if !step.set}
-                      Not set
-                    {:else if step.layer.id === 'host' && hostUnread}
-                      {hostError ? 'Not read' : 'Reading…'}
-                    {:else}
-                      {shown(setting, step.value)}
-                    {/if}
-                  </span>
-                  {#if step.wins}<span class="visually-hidden">, decides</span>{/if}
-                </li>
-              {/each}
-            </ol>
+            {#if !compact}
+              <p class="value" class:unread={resolved.unknown}>
+                {resolved.unknown ? (hostError ? 'Not read' : 'Reading…') : shown(setting, resolved.value)}
+              </p>
+              <ol class="chain" aria-label="Where it comes from, the deciding one first">
+                {#each resolved.steps as step (step.layer.id)}
+                  <li class:wins={step.wins} class:over={step.set && !step.wins}>
+                    <span class="dot" aria-hidden="true"></span>
+                    <span class="layer" title={step.layer.name}>{step.layer.name}</span>
+                    <span class="at">
+                      {#if !step.set}
+                        Not set
+                      {:else if step.layer.id === 'host' && hostUnread}
+                        {hostError ? 'Not read' : 'Reading…'}
+                      {:else}
+                        {shown(setting, step.value)}
+                      {/if}
+                    </span>
+                    {#if step.wins}<span class="visually-hidden">, decides</span>{/if}
+                  </li>
+                {/each}
+              </ol>
+            {/if}
             <div class="edit">
               <label class="visually-hidden" for={field}>{setting.label} for {top?.name}</label>
               {#if control.kind === 'toggle' || control.kind === 'select'}
@@ -194,7 +203,7 @@
                     oninput={(event) => type(setting, event.currentTarget.value)}
                     onblur={() => finishTyping(setting)}
                   />
-                  {#if control.kind === 'number' && control.unit}<span class="unit">{control.unit}</span>{/if}
+                  {#if control.kind === 'number' && control.unit && (!compact || text)}<span class="unit">{control.unit}</span>{/if}
                   {#if control.kind === 'text' && control.presets}
                     <datalist id="{field}-presets">
                       {#each control.presets as preset (preset.value)}
@@ -205,7 +214,11 @@
                 </span>
               {/if}
               {#if isSet(own)}
-                <button type="button" class="reset" onclick={() => { delete typing[setting.key]; onset(setting.key, undefined); }}>
+                <button type="button" class="reset" onclick={() => {
+                  document.getElementById(field)?.focus({ preventScroll: true });
+                  delete typing[setting.key];
+                  onset(setting.key, undefined);
+                }}>
                   Reset to inherited
                 </button>
               {/if}
@@ -238,12 +251,37 @@
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
     background: var(--panel);
-    box-shadow: var(--edge);
     min-width: 0;
     transition: border-color var(--duration-fast) var(--ease-standard);
   }
   .card.own {
     border-color: var(--accent-line);
+  }
+  .compact { container-type: inline-size; gap: 0; }
+  .compact :global(.disclosure.inline > summary) {
+    display: flex;
+    width: 100%;
+    margin: 0;
+    padding-block: var(--space-3);
+    font-weight: var(--weight-semibold);
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+  }
+  .compact :global(summary .meta) { margin-inline-start: auto; }
+  .compact .cards { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .compact .card {
+    grid-template-columns: minmax(0, 1fr) min(60%, 29rem);
+    padding: var(--space-3) 0;
+    align-items: center;
+    border: 0;
+    border-top: 1px solid var(--line);
+    border-radius: 0;
+  }
+  .compact header { display: grid; }
+  .compact h4 { color: var(--ink); }
+  .compact .error { grid-column: 1 / -1; }
+  @container (max-width: 580px) {
+    .compact .card { grid-template-columns: minmax(0, 1fr); gap: var(--space-2); }
   }
   header {
     display: flex;

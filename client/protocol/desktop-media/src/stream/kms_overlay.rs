@@ -18,13 +18,8 @@ pub struct DirtyRect {
 impl DirtyRect {
     /// Clamps `[x0, y0, x1, y1]` to `0..width` and `0..height`, returning `None` when empty.
     pub fn clamped(bounds: [i32; 4], width: u32, height: u32) -> Option<Self> {
-        let clamp_u32 = |v: i32, limit: u32| -> u32 {
-            if v <= 0 {
-                0
-            } else {
-                (v as u32).min(limit)
-            }
-        };
+        let clamp_u32 =
+            |v: i32, limit: u32| -> u32 { if v <= 0 { 0 } else { (v as u32).min(limit) } };
         let x0 = clamp_u32(bounds[0], width);
         let y0 = clamp_u32(bounds[1], height);
         let x1 = clamp_u32(bounds[2], width);
@@ -88,7 +83,9 @@ pub unsafe fn clear_rect_bytes(
     height: u32,
     rect: DirtyRect,
 ) {
-    let Some(r) = clamp_rect(rect, width, height) else { return };
+    let Some(r) = clamp_rect(rect, width, height) else {
+        return;
+    };
     let start_byte = (r.x0 as usize) * 4;
     let len_bytes = ((r.x1 - r.x0) as usize) * 4;
     for row in r.y0 as usize..r.y1 as usize {
@@ -111,7 +108,42 @@ pub unsafe fn sync_overlay_rect(
     prev_dst: Option<DirtyRect>,
     next_src: Option<DirtyRect>,
 ) {
-    let OverlayBuffers { src, src_pitch, dst, dst_pitch, width, height } = buffers;
+    // SAFETY: caller guarantees full-surface `src` and `dst` cover `width` x `height` and do not overlap.
+    unsafe { sync_overlay_impl(buffers, prev_dst, next_src, false) };
+}
+
+/// Like [`sync_overlay_rect`], except `buffers.src` is a tightly cropped ARGB8888 surface whose
+/// origin `(0, 0)` corresponds to `(next_src.x0, next_src.y0)` (for example, a dirty-rect GPU
+/// readback from `SDL_RenderReadPixels`).
+///
+/// # Safety
+/// `buffers.dst` must be valid for `buffers.height` rows of `buffers.width * 4` bytes at
+/// `buffers.dst_pitch`. When `next_src` clamps to a non-empty rect `r`, `buffers.src` must be
+/// valid for `(r.y1 - r.y0)` rows of `(r.x1 - r.x0) * 4` bytes at `buffers.src_pitch`, and must
+/// not overlap `buffers.dst`.
+pub unsafe fn sync_overlay_cropped_rect(
+    buffers: OverlayBuffers,
+    prev_dst: Option<DirtyRect>,
+    next_src: Option<DirtyRect>,
+) {
+    // SAFETY: caller guarantees cropped `src` covers `next_src` and `dst` covers `width` x `height`.
+    unsafe { sync_overlay_impl(buffers, prev_dst, next_src, true) };
+}
+
+unsafe fn sync_overlay_impl(
+    buffers: OverlayBuffers,
+    prev_dst: Option<DirtyRect>,
+    next_src: Option<DirtyRect>,
+    src_cropped: bool,
+) {
+    let OverlayBuffers {
+        src,
+        src_pitch,
+        dst,
+        dst_pitch,
+        width,
+        height,
+    } = buffers;
     let old = prev_dst.and_then(|r| clamp_rect(r, width, height));
     let new = next_src.and_then(|r| clamp_rect(r, width, height));
     match (old, new) {
@@ -121,14 +153,16 @@ pub unsafe fn sync_overlay_rect(
             unsafe { clear_rect_bytes(dst, dst_pitch, width, height, old) };
         }
         (None, Some(new)) => {
-            let start = (new.x0 as usize) * 4;
+            let dst_start = (new.x0 as usize) * 4;
+            let src_x = if src_cropped { 0 } else { dst_start };
+            let src_y0 = if src_cropped { new.y0 as usize } else { 0 };
             let bytes = ((new.x1 - new.x0) as usize) * 4;
             for row in new.y0 as usize..new.y1 as usize {
                 // SAFETY: `new` is clamped to `width` x `height`; `src` and `dst` do not overlap.
                 unsafe {
                     std::ptr::copy_nonoverlapping(
-                        src.add(row * src_pitch + start),
-                        dst.add(row * dst_pitch + start),
+                        src.add((row - src_y0) * src_pitch + src_x),
+                        dst.add(row * dst_pitch + dst_start),
                         bytes,
                     );
                 }
@@ -140,18 +174,30 @@ pub unsafe fn sync_overlay_rect(
                     let start = (x0 as usize) * 4;
                     let bytes = ((x1 - x0) as usize) * 4;
                     // SAFETY: `x0..x1 <= width` and `row < height`.
-                    unsafe { std::ptr::write_bytes(dst.add(row as usize * dst_pitch + start), 0, bytes) };
+                    unsafe {
+                        std::ptr::write_bytes(dst.add(row as usize * dst_pitch + start), 0, bytes)
+                    };
                 }
             };
             let copy_span = |row: u32, x0: u32, x1: u32| {
                 if x0 < x1 {
-                    let start = (x0 as usize) * 4;
+                    let dst_start = (x0 as usize) * 4;
+                    let src_start = if src_cropped {
+                        ((x0 - new.x0) as usize) * 4
+                    } else {
+                        dst_start
+                    };
+                    let src_row = if src_cropped {
+                        (row - new.y0) as usize
+                    } else {
+                        row as usize
+                    };
                     let bytes = ((x1 - x0) as usize) * 4;
                     // SAFETY: `x0..x1 <= width` and `row < height`; `src` and `dst` do not overlap.
                     unsafe {
                         std::ptr::copy_nonoverlapping(
-                            src.add(row as usize * src_pitch + start),
-                            dst.add(row as usize * dst_pitch + start),
+                            src.add(src_row * src_pitch + src_start),
+                            dst.add(row as usize * dst_pitch + dst_start),
                             bytes,
                         );
                     }
@@ -188,10 +234,19 @@ mod tests {
     fn commit_mode_flips_fb_only_when_already_shown_and_uses_full_plane_on_edges() {
         assert_eq!(overlay_commit_mode(false, None), OverlayCommit::None);
         assert_eq!(overlay_commit_mode(true, None), OverlayCommit::None);
-        assert_eq!(overlay_commit_mode(false, Some(true)), OverlayCommit::FullPlane { show: true });
+        assert_eq!(
+            overlay_commit_mode(false, Some(true)),
+            OverlayCommit::FullPlane { show: true }
+        );
         assert_eq!(overlay_commit_mode(true, Some(true)), OverlayCommit::FlipFb);
-        assert_eq!(overlay_commit_mode(true, Some(false)), OverlayCommit::FullPlane { show: false });
-        assert_eq!(overlay_commit_mode(false, Some(false)), OverlayCommit::FullPlane { show: false });
+        assert_eq!(
+            overlay_commit_mode(true, Some(false)),
+            OverlayCommit::FullPlane { show: false }
+        );
+        assert_eq!(
+            overlay_commit_mode(false, Some(false)),
+            OverlayCommit::FullPlane { show: false }
+        );
 
         assert!(overlay_keeps_frame(true, true, None));
         assert!(!overlay_keeps_frame(false, true, None));
@@ -218,13 +273,24 @@ mod tests {
         }
         unsafe {
             sync_overlay_rect(
-                OverlayBuffers { src: canvas.as_ptr(), src_pitch: pitch, dst: buf_b.as_mut_ptr(), dst_pitch: pitch, width: w, height: h },
+                OverlayBuffers {
+                    src: canvas.as_ptr(),
+                    src_pitch: pitch,
+                    dst: buf_b.as_mut_ptr(),
+                    dst_pitch: pitch,
+                    width: w,
+                    height: h,
+                },
                 None,
                 Some(top_left),
             );
         }
         assert_eq!(&buf_b[0..4], &[1, 2, 3, 255]);
-        assert_eq!(&buf_b[3 * pitch + 3 * 4..3 * pitch + 3 * 4 + 4], &[0xAA; 4], "middle stays untouched");
+        assert_eq!(
+            &buf_b[3 * pitch + 3 * 4..3 * pitch + 3 * 4 + 4],
+            &[0xAA; 4],
+            "middle stays untouched"
+        );
 
         // Clear top-left on canvas, paint bottom-right, sync into buf_a (prev = None), then into buf_b (prev = top_left).
         unsafe { clear_rect_bytes(canvas.as_mut_ptr(), pitch, w, h, top_left) };
@@ -235,12 +301,26 @@ mod tests {
         }
         unsafe {
             sync_overlay_rect(
-                OverlayBuffers { src: canvas.as_ptr(), src_pitch: pitch, dst: buf_a.as_mut_ptr(), dst_pitch: pitch, width: w, height: h },
+                OverlayBuffers {
+                    src: canvas.as_ptr(),
+                    src_pitch: pitch,
+                    dst: buf_a.as_mut_ptr(),
+                    dst_pitch: pitch,
+                    width: w,
+                    height: h,
+                },
                 None,
                 Some(bottom_right),
             );
             sync_overlay_rect(
-                OverlayBuffers { src: canvas.as_ptr(), src_pitch: pitch, dst: buf_b.as_mut_ptr(), dst_pitch: pitch, width: w, height: h },
+                OverlayBuffers {
+                    src: canvas.as_ptr(),
+                    src_pitch: pitch,
+                    dst: buf_b.as_mut_ptr(),
+                    dst_pitch: pitch,
+                    width: w,
+                    height: h,
+                },
                 Some(top_left),
                 Some(bottom_right),
             );
@@ -248,15 +328,25 @@ mod tests {
         // Top-left in buf_b was zeroed; bottom-right has the new pixels; middle row 3 still has 0xAA!
         for y in 0..2usize {
             for x in 0..2usize {
-                assert_eq!(&buf_b[y * pitch + x * 4..y * pitch + x * 4 + 4], &[0, 0, 0, 0]);
+                assert_eq!(
+                    &buf_b[y * pitch + x * 4..y * pitch + x * 4 + 4],
+                    &[0, 0, 0, 0]
+                );
             }
         }
         for y in 6..8usize {
             for x in 6..8usize {
-                assert_eq!(&buf_b[y * pitch + x * 4..y * pitch + x * 4 + 4], &[9, 8, 7, 255]);
+                assert_eq!(
+                    &buf_b[y * pitch + x * 4..y * pitch + x * 4 + 4],
+                    &[9, 8, 7, 255]
+                );
             }
         }
-        assert_eq!(&buf_b[3 * pitch..4 * pitch], &vec![0xAAu8; pitch], "rows between disjoint corners are never written");
+        assert_eq!(
+            &buf_b[3 * pitch..4 * pitch],
+            &vec![0xAAu8; pitch],
+            "rows between disjoint corners are never written"
+        );
     }
 
     #[test]
@@ -278,7 +368,8 @@ mod tests {
                 if let Some(r) = old {
                     for y in r.y0 as usize..r.y1 as usize {
                         for x in r.x0 as usize..r.x1 as usize {
-                            dst[y * pitch + x * 4..y * pitch + x * 4 + 4].copy_from_slice(&[0xCC; 4]);
+                            dst[y * pitch + x * 4..y * pitch + x * 4 + 4]
+                                .copy_from_slice(&[0xCC; 4]);
                         }
                     }
                 }
@@ -293,12 +384,86 @@ mod tests {
                 }
                 unsafe {
                     sync_overlay_rect(
-                        OverlayBuffers { src: src.as_ptr(), src_pitch: pitch, dst: dst.as_mut_ptr(), dst_pitch: pitch, width: w, height: h },
+                        OverlayBuffers {
+                            src: src.as_ptr(),
+                            src_pitch: pitch,
+                            dst: dst.as_mut_ptr(),
+                            dst_pitch: pitch,
+                            width: w,
+                            height: h,
+                        },
                         old,
                         new,
                     );
                 }
                 assert_eq!(dst, src, "mismatch for old={old:?}, new={new:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn sync_overlay_cropped_rect_matches_full_surface_reference_for_all_relative_positions() {
+        let (w, h) = (6u32, 5u32);
+        let dst_pitch = (w as usize) * 4;
+        let rects = [
+            None,
+            DirtyRect::clamped([0, 0, 2, 2], w, h),
+            DirtyRect::clamped([1, 1, 4, 3], w, h),
+            DirtyRect::clamped([2, 0, 6, 5], w, h),
+            DirtyRect::clamped([4, 3, 6, 5], w, h),
+            DirtyRect::clamped([0, 2, 6, 4], w, h),
+            DirtyRect::clamped([2, 1, 3, 4], w, h),
+        ];
+        for &old in &rects {
+            for &new in &rects {
+                let mut dst = vec![0u8; dst_pitch * h as usize];
+                if let Some(r) = old {
+                    for y in r.y0 as usize..r.y1 as usize {
+                        for x in r.x0 as usize..r.x1 as usize {
+                            dst[y * dst_pitch + x * 4..y * dst_pitch + x * 4 + 4]
+                                .copy_from_slice(&[0xCC; 4]);
+                        }
+                    }
+                }
+                let mut expected = vec![0u8; dst_pitch * h as usize];
+                let (cropped, cropped_pitch) = if let Some(r) = new {
+                    let cw = (r.x1 - r.x0) as usize;
+                    let ch = (r.y1 - r.y0) as usize;
+                    // Add extra padding bytes per row to exercise non-tight src_pitch.
+                    let pitch = cw * 4 + 8;
+                    let mut buf = vec![0x77u8; pitch * ch];
+                    for y in r.y0 as usize..r.y1 as usize {
+                        for x in r.x0 as usize..r.x1 as usize {
+                            let px = [(x as u8) + 3, (y as u8) + 20, 0x99, 0xFF];
+                            expected[y * dst_pitch + x * 4..y * dst_pitch + x * 4 + 4]
+                                .copy_from_slice(&px);
+                            let cy = y - r.y0 as usize;
+                            let cx = x - r.x0 as usize;
+                            buf[cy * pitch + cx * 4..cy * pitch + cx * 4 + 4].copy_from_slice(&px);
+                        }
+                    }
+                    (buf, pitch)
+                } else {
+                    (Vec::new(), 0)
+                };
+                unsafe {
+                    sync_overlay_cropped_rect(
+                        OverlayBuffers {
+                            src: cropped.as_ptr(),
+                            src_pitch: cropped_pitch,
+                            dst: dst.as_mut_ptr(),
+                            dst_pitch,
+                            width: w,
+                            height: h,
+                        },
+                        old,
+                        new,
+                    );
+                }
+                assert_eq!(
+                    dst, expected,
+                    "cropped mismatch for old={old:?}, new={new:?}"
+                );
             }
         }
     }

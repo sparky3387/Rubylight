@@ -354,15 +354,24 @@ impl ControlEvent {
 /// the same kind for the same controller, as the C's async callback thread does with a
 /// backlog. Everything else passes in order.
 pub fn coalesce(events: &mut Vec<ControlEvent>) {
-    let mut index = 0;
-    while index + 1 < events.len() {
-        match events[index].coalesce_key() {
-            Some(key) if events[index + 1].coalesce_key() == Some(key) => {
-                events.remove(index);
+    let len = events.len();
+    if len < 2 {
+        return;
+    }
+    let mut write = 0;
+    for read in 0..len {
+        let superseded = read + 1 < len
+            && events[read]
+                .coalesce_key()
+                .is_some_and(|key| events[read + 1].coalesce_key() == Some(key));
+        if !superseded {
+            if write != read {
+                events.swap(write, read);
             }
-            _ => index += 1,
+            write += 1;
         }
     }
+    events.truncate(write);
 }
 
 /// The termination code for a 0x0109 payload: a big-endian HRESULT when it has four bytes,

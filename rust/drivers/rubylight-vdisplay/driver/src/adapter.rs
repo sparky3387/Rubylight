@@ -8,7 +8,9 @@
 //! `EvtIddCxAdapterInitFinished` ([`finish_init`]). The FP16 cap plus the `*2`, gamma and
 //! HDR-metadata callbacks registered in `entry.rs` make the monitors HDR-capable.
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use rubylight_vdisplay_proto::modes::MAX_MONITORS;
 use wdk_sys::{NTSTATUS, WDFDEVICE, iddcx};
@@ -18,19 +20,64 @@ use crate::STATUS_SUCCESS;
 use crate::lifecycle::Lifecycle;
 
 static LIFECYCLE: Mutex<Lifecycle> = Mutex::new(Lifecycle::new());
+/// Lock-free `SeqCst` mirror of `LIFECYCLE.powered`, paired with `ASSIGN_INFLIGHT` so
+/// `assign_swap_chain` drains cleanly before `EvtDeviceD0Exit` / `ReleaseHardware` / cleanup
+/// without taking `POWER_GATE` (avoiding re-entry deadlocks during `IddCxMonitorArrival`).
+static POWERED: AtomicBool = AtomicBool::new(false);
+static ASSIGN_INFLIGHT: AtomicU32 = AtomicU32::new(0);
+const ASSIGN_DRAIN_BUDGET: Duration = Duration::from_secs(2);
+
 /// Drain control requests before suspending/removing capture resources. IddCx's mode
 /// callbacks do not take this gate, so reentrant monitor creation remains safe.
 pub static POWER_GATE: RwLock<()> = RwLock::new(());
 
+/// Tracks one active `assign_swap_chain` callback so power-down/removal waits for it.
+pub struct AssignGuard;
+
+impl Drop for AssignGuard {
+    fn drop(&mut self) {
+        ASSIGN_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Admit an `assign_swap_chain` callback while powered. Dekker `SeqCst` ordering guarantees
+/// either `drain_assigns` waits for this guard or this call observes `POWERED == false`.
+pub fn enter_assign() -> Option<AssignGuard> {
+    ASSIGN_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+    if !POWERED.load(Ordering::SeqCst) {
+        ASSIGN_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+        return None;
+    }
+    Some(AssignGuard)
+}
+
+/// Wait (bounded) for in-flight `assign_swap_chain` callbacks to finish after `suspend()`.
+pub fn drain_assigns() {
+    let started = Instant::now();
+    while ASSIGN_INFLIGHT.load(Ordering::SeqCst) != 0 {
+        if started.elapsed() > ASSIGN_DRAIN_BUDGET {
+            dbglog!(
+                "[rlvd] adapter: {} assign_swap_chain callback(s) still in flight after {} ms",
+                ASSIGN_INFLIGHT.load(Ordering::SeqCst),
+                ASSIGN_DRAIN_BUDGET.as_millis()
+            );
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 pub fn powered() -> bool {
-    crate::registry::lock(&LIFECYCLE).powered
+    POWERED.load(Ordering::SeqCst)
 }
 
 pub fn enter(device: WDFDEVICE) {
     crate::registry::lock(&LIFECYCLE).enter(device as usize);
+    POWERED.store(true, Ordering::SeqCst);
 }
 
 pub fn suspend() {
+    POWERED.store(false, Ordering::SeqCst);
     crate::registry::lock(&LIFECYCLE).suspend();
 }
 
@@ -119,6 +166,7 @@ pub unsafe fn init_adapter(device: WDFDEVICE) -> NTSTATUS {
 /// Only a PnP stop invalidates the adapter. Sleep does not destroy IddCx objects:
 /// https://learn.microsoft.com/windows-hardware/drivers/display/iddcx-objects
 pub fn stop() {
+    POWERED.store(false, Ordering::SeqCst);
     crate::registry::lock(&LIFECYCLE).stop();
     *crate::registry::lock(&RENDER_PIN) = None;
 }
@@ -143,7 +191,11 @@ pub fn set_render_adapter(owner: u32, luid_low: u32, luid_high: i32) -> NTSTATUS
         return crate::STATUS_DEVICE_BUSY;
     };
     let packed = (i64::from(luid_high) << 32) | i64::from(luid_low);
-    let pin = *crate::registry::lock(&RENDER_PIN);
+    // Serialize check, DDI and record under the pin lock (held across the
+    // quick VOID DDI call) so two owners cannot record out of order versus
+    // the pin the OS actually took.
+    let mut held_pin = crate::registry::lock(&RENDER_PIN);
+    let pin = *held_pin;
     if let Some((held, by)) = pin
         && held != packed
         && by != owner
@@ -154,15 +206,17 @@ pub fn set_render_adapter(owner: u32, luid_low: u32, luid_high: i32) -> NTSTATUS
         );
         return crate::STATUS_ACCESS_DENIED;
     }
-    *crate::registry::lock(&RENDER_PIN) = Some((packed, owner));
     let in_args = iddcx::IDARG_IN_ADAPTERSETRENDERADAPTER {
         PreferredRenderAdapter: wdk_sys::LUID {
             LowPart: luid_low,
             HighPart: luid_high,
         },
     };
-    dbglog!("[rlvd] set_render_adapter -> {luid_high:08x}:{luid_low:08x}");
     // SAFETY: `adapter` is the stashed adapter; `in_args` is a local read synchronously.
+    // The DDI returns VOID (PFN_IDDCXADAPTERSETRENDERADAPTER in the IddCx 1.10 header):
+    // there is no status to propagate, so a pin the OS ignored surfaces later at capture
+    // (`capture_luid`), not here. Record the pin we just asked for.
     unsafe { wdk_iddcx::IddCxAdapterSetRenderAdapter(adapter, &in_args) };
-    STATUS_SUCCESS
+    *held_pin = Some((packed, owner));
+    crate::STATUS_SUCCESS
 }

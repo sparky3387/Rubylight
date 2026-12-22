@@ -30,8 +30,11 @@ import com.limelight.nvstream.jni.MoonBridge;
 
 import java.util.Arrays;
 
-// Switch Pro Controller over USB. Joy-Con (0x2006/0x2007) and the Charging Grip (0x200E) are not
-// claimed: they report per half and need pairing logic this driver does not have.
+/**
+ * USB HID report layouts, SPI stick/IMU calibration, and HD rumble encoding for the Nintendo
+ * Switch Pro Controller. Joy-Con (0x2006/0x2007) and the Charging Grip (0x200E) are not claimed
+ * because they report per half and require pairing logic this driver does not implement.
+ */
 final class SwitchProReport {
     static final int VENDOR_ID = 0x057E;
     static final int PRO_CONTROLLER = 0x2009;

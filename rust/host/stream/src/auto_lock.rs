@@ -17,14 +17,15 @@ use std::{
 const LOCK: &str = "rundll32.exe user32.dll,LockWorkStation";
 
 /// Whether any device streams, is launching, is ending its stream, plays in a
-/// browser or holds a controller session: the PC is in use from afar.
+/// browser, holds a controller session, or uses an active Work session: the PC is
+/// in use from afar.
 pub(crate) fn devices_connected(h: &Host) -> bool {
     let sessions = h.sessions.lock().unwrap();
     let streams = !sessions.active.is_empty()
         || !sessions.pending.is_empty()
         || !sessions.teardown.is_empty();
     drop(sessions);
-    streams || !h.webrtc_links.is_empty() || h.controller_sessions.in_use()
+    streams || !h.webrtc_links.is_empty() || h.controller_sessions.in_use() || h.workstation_busy()
 }
 
 /// The maintenance loop's watch, looked at on every pass.
@@ -32,6 +33,14 @@ pub(crate) fn devices_connected(h: &Host) -> bool {
 pub(crate) struct Watch {
     state: AutoLock,
     locking: Arc<AtomicBool>,
+}
+
+struct LockingGuard(Arc<AtomicBool>);
+
+impl Drop for LockingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl Watch {
@@ -44,10 +53,10 @@ impl Watch {
             return;
         }
         let h = h.clone();
-        let locking = self.locking.clone();
+        let guard = LockingGuard(self.locking.clone());
         tokio::task::spawn_blocking(move || {
+            let _guard = guard;
             lock(&h);
-            locking.store(false, Ordering::Release);
         });
     }
     /// When the loop must look again, so an idle loop wakes for the lock.
@@ -130,5 +139,17 @@ mod tests {
         watch.poll(&f.host);
         assert_eq!(watch.due(), None);
         assert!(!watch.locking.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn locking_guard_resets_flag_when_unwinding() {
+        let flag = Arc::new(AtomicBool::new(true));
+        let guard = LockingGuard(flag.clone());
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _guard = guard;
+            panic!("simulated lock panic");
+        }));
+        assert!(outcome.is_err());
+        assert!(!flag.load(Ordering::Acquire));
     }
 }

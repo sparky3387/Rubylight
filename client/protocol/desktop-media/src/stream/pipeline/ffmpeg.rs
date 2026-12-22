@@ -4,11 +4,14 @@
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 
-use nightjar_core::sdp::{VIDEO_FORMAT_MASK_10BIT, VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H265, VIDEO_FORMAT_MASK_YUV444};
+use super::{Decoded, Decoder, GpuDevice, lock, say_cuda_fallback};
+use crate::media::{self, Codec, D3d11Removal, Hardware, Picture, Received};
+use nightjar_core::sdp::{
+    VIDEO_FORMAT_MASK_10BIT, VIDEO_FORMAT_MASK_AV1, VIDEO_FORMAT_MASK_H265,
+    VIDEO_FORMAT_MASK_YUV444,
+};
 use nightjar_core::session::{self, DecodeStatus, VideoSetup};
 use nightjar_core::video::Frame;
-use crate::media::{self, Codec, D3d11Removal, Hardware, Picture, Received};
-use super::{lock, say_cuda_fallback, Decoded, Decoder, GpuDevice};
 
 /// The times of a frame sent to the FFmpeg decoder, for its picture.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -71,6 +74,54 @@ impl PictureDecoder for media::VideoDecoder {
     }
     fn d3d11_device_removed(&self) -> D3d11Removal {
         media::VideoDecoder::d3d11_device_removed(self)
+    }
+}
+
+/// The rav1d software AV1 floor (`media::SwAv1`) behind the same seam, so what feeds a
+/// `VideoDecoder` feeds it unchanged; in the stream it stands inside one (the AV1 software
+/// rung, `media::VideoDecoder::open_for`), never in place of the FFmpeg rung order.
+impl PictureDecoder for media::SwAv1 {
+    type Picture = media::Frame;
+    fn send(&mut self, data: &[u8], pts: i64) -> i32 {
+        media::SwAv1::send(self, data, pts)
+    }
+    fn receive(&mut self) -> Received {
+        media::SwAv1::receive(self)
+    }
+    fn asynchronous(&self) -> bool {
+        media::SwAv1::asynchronous(self)
+    }
+}
+
+/// The libde265 software HEVC floor (`media::SwHevc`) behind the same seam, so what feeds a
+/// `VideoDecoder` feeds it unchanged; in the stream it stands inside one (the HEVC software
+/// rung, `media::VideoDecoder::open_for`), never in place of the FFmpeg rung order.
+impl PictureDecoder for media::SwHevc {
+    type Picture = media::Frame;
+    fn send(&mut self, data: &[u8], pts: i64) -> i32 {
+        media::SwHevc::send(self, data, pts)
+    }
+    fn receive(&mut self) -> Received {
+        media::SwHevc::receive(self)
+    }
+    fn asynchronous(&self) -> bool {
+        media::SwHevc::asynchronous(self)
+    }
+}
+
+/// The openh264 software H.264 floor (`media::SwH264`) behind the same seam, so what feeds a
+/// `VideoDecoder` feeds it unchanged; in the stream it stands inside one (the H.264 software
+/// rung, `media::VideoDecoder::open_for`), never in place of the FFmpeg rung order.
+impl PictureDecoder for media::SwH264 {
+    type Picture = media::Frame;
+    fn send(&mut self, data: &[u8], pts: i64) -> i32 {
+        media::SwH264::send(self, data, pts)
+    }
+    fn receive(&mut self) -> Received {
+        media::SwH264::receive(self)
+    }
+    fn asynchronous(&self) -> bool {
+        media::SwH264::asynchronous(self)
     }
 }
 
@@ -212,6 +263,48 @@ pub(super) fn stood_in_for_vaapi(refused: Hardware, stands_in: Option<u32>, form
     matches!(refused, Hardware::Vulkan(_)) && stands_in == Some(format)
 }
 
+/// Pi's HEVC request decoder runs immediately before V4L2 M2M. Keep that
+/// distinction until a picture arrives, since either can open and fail later.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::stream) enum Attempt {
+    Prime,
+    Backend(Hardware),
+}
+
+impl Attempt {
+    pub(in crate::stream) fn of(decoder: &media::VideoDecoder) -> Self {
+        if decoder.is_prime() {
+            Self::Prime
+        } else {
+            Self::Backend(decoder.hardware)
+        }
+    }
+
+    pub(in crate::stream) fn backend(self) -> Hardware {
+        match self {
+            Self::Prime => Hardware::V4l2m2m,
+            Self::Backend(backend) => backend,
+        }
+    }
+
+    pub(in crate::stream) fn label(self) -> &'static str {
+        match self {
+            Self::Prime => "HEVC DRM PRIME",
+            Self::Backend(backend) => backend.label(),
+        }
+    }
+
+    pub(in crate::stream) fn after(self, order: Vec<Hardware>) -> Vec<Hardware> {
+        match self {
+            Self::Prime => order
+                .into_iter()
+                .skip_while(|&hw| hw != Hardware::V4l2m2m)
+                .collect(),
+            Self::Backend(backend) => backends_after(order, backend),
+        }
+    }
+}
+
 /// The backends of `order` after `refused`, which FFmpeg took to software: none when it is not
 /// in the order.
 pub(in crate::stream) fn backends_after(order: Vec<Hardware>, refused: Hardware) -> Vec<Hardware> {
@@ -247,12 +340,21 @@ pub(super) struct Unmapped {
 /// device, so nothing is copied; it asks for a key frame where VAAPI invalidates reference frames,
 /// unless "Vulkan video recovery" is on. `NIGHTJAR_VAAPI_VULKAN_MAP=0` alone asks for memory.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn vulkan_for_unmapped(now: Unmapped, order: Vec<Hardware>, refused: impl Fn(Hardware) -> bool) -> Option<Hardware> {
-    let asked_for_memory = now.switch == Some(false) || (!now.map_switched_on && now.switch != Some(true));
+pub(super) fn vulkan_for_unmapped(
+    now: Unmapped,
+    order: Vec<Hardware>,
+    refused: impl Fn(Hardware) -> bool,
+) -> Option<Hardware> {
+    let asked_for_memory =
+        now.switch == Some(false) || (!now.map_switched_on && now.switch != Some(true));
     if !now.vaapi || now.zero_copy || now.packed || asked_for_memory {
         return None;
     }
-    backends_after(order, Hardware::Vaapi).into_iter().find(|&backend| matches!(backend, Hardware::Vulkan(gpu) if !gpu.is_null()) && !refused(backend))
+    backends_after(order, Hardware::Vaapi)
+        .into_iter()
+        .find(|&backend| {
+            matches!(backend, Hardware::Vulkan(gpu) if !gpu.is_null()) && !refused(backend)
+        })
 }
 
 /// How long frames may fail with no picture between before the decoder is taken for broken.
@@ -296,7 +398,12 @@ impl Failing {
         *self = Self::default();
     }
 
-    pub(super) fn failed(&mut self, now_us: u64, reopenable: bool, rebuildable: bool) -> Escalation {
+    pub(super) fn failed(
+        &mut self,
+        now_us: u64,
+        reopenable: bool,
+        rebuildable: bool,
+    ) -> Escalation {
         if self.given_up {
             return Escalation::Wait;
         }
@@ -306,11 +413,18 @@ impl Failing {
             return Escalation::Wait;
         }
         if reopenable && !self.reopened {
-            *self = Self { reopened: true, ..Self::default() };
+            *self = Self {
+                reopened: true,
+                ..Self::default()
+            };
             return Escalation::Reopen;
         }
         if reopenable && rebuildable && !self.rebuilt {
-            *self = Self { reopened: true, rebuilt: true, ..Self::default() };
+            *self = Self {
+                reopened: true,
+                rebuilt: true,
+                ..Self::default()
+            };
             return Escalation::Rebuild;
         }
         self.given_up = true;
@@ -329,7 +443,9 @@ pub(super) fn pool_waiting(host_times: bool, queue_limit: usize, fps: u32) -> us
         return usual;
     }
     let frame_us = (1_000_000 / i64::from(fps.max(1))).max(1);
-    let max_hold_us = rubylight_protocol::present_clock::Settings::default().max_hold_us.max(0);
+    let max_hold_us = rubylight_protocol::present_clock::Settings::default()
+        .max_hold_us
+        .max(0);
     let held = (max_hold_us + frame_us - 1) / frame_us + 1;
     (held as usize + queue_limit).max(usual)
 }
@@ -340,7 +456,11 @@ pub(super) const PYROWAVE_DUMP_FRAMES: u32 = 120;
 /// Whether a stream's VAAPI pictures go to the presenter as DMA-BUFs: it imports them, and they
 /// are what its import takes (SDL's NV12 texture: 8-bit 4:2:0, not packed). A display plane
 /// (`kms_planes`) takes them as they are, P010 included.
-pub(super) fn exports_dmabuf(presenter_imports: bool, kms_planes: bool, setup: &VideoSetup) -> bool {
+pub(super) fn exports_dmabuf(
+    presenter_imports: bool,
+    kms_planes: bool,
+    setup: &VideoSetup,
+) -> bool {
     let ten_bit = setup.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_10BIT != 0;
     (presenter_imports || kms_planes)
         && (kms_planes || !ten_bit)
@@ -359,13 +479,24 @@ pub(super) fn packed_from_memory(setup: &VideoSetup, on_gpu: bool) -> Option<(i3
 
 /// The coded size a packed stream's pictures go through memory at once a picture's Vulkan import
 /// failed: the decoder dropped the map it had at install (`was_mapped`, not `still_mapped`).
-pub(super) fn packed_map_dropped(setup: &VideoSetup, was_mapped: bool, still_mapped: bool) -> Option<(i32, i32)> {
-    if was_mapped && !still_mapped { packed_from_memory(setup, false) } else { None }
+pub(super) fn packed_map_dropped(
+    setup: &VideoSetup,
+    was_mapped: bool,
+    still_mapped: bool,
+) -> Option<(i32, i32)> {
+    if was_mapped && !still_mapped {
+        packed_from_memory(setup, false)
+    } else {
+        None
+    }
 }
 
 /// Maps `decoder`'s VAAPI pictures into the GPU renderer's Vulkan images when it draws with SDL's
 /// GPU API (`media::VideoDecoder::map_to_vulkan`); whether they are.
-pub(in crate::stream) fn map_to_vulkan(hardware: Hardware, decoder: &mut media::VideoDecoder) -> bool {
+pub(in crate::stream) fn map_to_vulkan(
+    hardware: Hardware,
+    decoder: &mut media::VideoDecoder,
+) -> bool {
     #[cfg(target_os = "linux")]
     if let Hardware::Auto(gpu, _) = hardware {
         return !gpu.is_null() && decoder.map_to_vulkan(gpu);
@@ -386,7 +517,10 @@ pub(super) fn codec_of(setup: &VideoSetup) -> Codec {
 
 /// Each backend that does not open is logged as the next one is tried.
 pub(super) fn log_unavailable(backend: Hardware, error: &str) {
-    eprintln!("nightjar: {} decoding is unavailable: {error}", backend.label());
+    eprintln!(
+        "nightjar: {} decoding is unavailable: {error}",
+        backend.label()
+    );
 }
 
 /// The name the CPU decoder takes on a Mac whose GPU decoder did not start for this stream.
@@ -395,50 +529,88 @@ pub const MAC_CPU_INSTEAD: &str = "PyroWave (Rust, GPU wavelets; the GPU decoder
 /// macOS: the CPU decoder in place of a GPU decoder that did not start (the bundled driver or the
 /// SDK refused this stream's picture), said in the log; elsewhere none, and the stream ends with
 /// the GPU decoder's error as before.
-pub(super) fn mac_cpu_instead(error: &str, width: usize, height: usize, chroma444: bool) -> Option<(super::super::pyrowave::Pyrowave, &'static str)> {
+pub(super) fn mac_cpu_instead(
+    error: &str,
+    width: usize,
+    height: usize,
+    chroma444: bool,
+) -> Option<(super::super::pyrowave::Pyrowave, &'static str)> {
     if !cfg!(target_os = "macos") {
         return None;
     }
-    eprintln!("nightjar: PyroWave GPU decoding did not start ({error}); the processor decodes this stream");
-    super::super::pyrowave::Pyrowave::cpu(width, height, chroma444).ok().map(|decoder| (decoder, MAC_CPU_INSTEAD))
+    eprintln!(
+        "nightjar: PyroWave GPU decoding did not start ({error}); the processor decodes this stream"
+    );
+    super::super::pyrowave::Pyrowave::cpu(width, height, chroma444)
+        .ok()
+        .map(|decoder| (decoder, MAC_CPU_INSTEAD))
 }
 
 /// The SDK's decoder (on the renderer's adapter on Windows), with a plane set per picture that can be waiting.
-pub(super) fn gpu_pyrowave(device: GpuDevice, setup: &VideoSetup, slots: usize) -> Result<super::super::pyrowave::Pyrowave, String> {
+pub(super) fn gpu_pyrowave(
+    device: GpuDevice,
+    setup: &VideoSetup,
+    slots: usize,
+) -> Result<super::super::pyrowave::Pyrowave, String> {
     #[cfg(windows)]
     {
         use windows::core::Interface;
         // SAFETY: The renderer owns the device for the whole stream; this only borrows it to AddRef.
-        let device = unsafe { windows::Win32::Graphics::Direct3D11::ID3D11Device::from_raw_borrowed(&device.0) }
-            .ok_or("the renderer has no Direct3D 11 device")?;
+        let device = unsafe {
+            windows::Win32::Graphics::Direct3D11::ID3D11Device::from_raw_borrowed(&device.0)
+        }
+        .ok_or("the renderer has no Direct3D 11 device")?;
         let ten_bit = setup.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_10BIT != 0;
         let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
-        super::super::pyrowave::GpuStream::new(device, setup.width as usize, setup.height as usize, chroma444, ten_bit, slots)
-            .map(|stream| super::super::pyrowave::Pyrowave::Gpu(Box::new(stream)))
+        super::super::pyrowave::GpuStream::new(
+            device,
+            setup.width as usize,
+            setup.height as usize,
+            chroma444,
+            ten_bit,
+            slots,
+        )
+        .map(|stream| super::super::pyrowave::Pyrowave::Gpu(Box::new(stream)))
     }
     // The SDK decodes on a Vulkan device of its own on the bundled driver and reads its planes back
     // for the Metal renderer (`GpuStream::new`); the renderer's device is not Vulkan.
-    #[cfg(target_os = "macos")]
+    #[cfg(all(target_os = "macos", not(pyrowave_metal)))]
     {
         let _ = device;
         let ten_bit = setup.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_10BIT != 0;
         let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
-        super::super::pyrowave::GpuStream::new(setup.width as usize, setup.height as usize, chroma444, ten_bit, slots)
-            .map(|stream| super::super::pyrowave::Pyrowave::Gpu(Box::new(stream)))
+        super::super::pyrowave::GpuStream::new(
+            setup.width as usize,
+            setup.height as usize,
+            chroma444,
+            ten_bit,
+            slots,
+        )
+        .map(|stream| super::super::pyrowave::Pyrowave::Gpu(Box::new(stream)))
     }
-    #[cfg(target_os = "ios")]
+    #[cfg(any(target_os = "ios", target_os = "tvos"))]
     {
         let _ = (device, setup, slots);
-        Err("PyroWave GPU SDK is not available on iOS; use CPU decode with Metal GPU wavelets.".into())
+        Err(
+            "PyroWave GPU SDK is not available on iOS; use CPU decode with Metal GPU wavelets."
+                .into(),
+        )
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", pyrowave_metal))]
     {
-        // The SDK decodes on the renderer's Vulkan device where it can share it, else on its own
-        // with the planes crossing through CPU memory (`GpuDecoder::for_renderer`).
+        // Metal uses the renderer's queue. On Linux the SDK can fall back to a Vulkan device
+        // of its own with the planes crossing through CPU memory (`GpuDecoder::for_renderer`).
         let ten_bit = setup.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_10BIT != 0;
         let chroma444 = setup.format & VIDEO_FORMAT_MASK_YUV444 != 0;
-        super::super::pyrowave::GpuStream::new(device.0, setup.width as usize, setup.height as usize, chroma444, ten_bit, slots)
-            .map(|stream| super::super::pyrowave::Pyrowave::Gpu(Box::new(stream)))
+        super::super::pyrowave::GpuStream::new(
+            device.0,
+            setup.width as usize,
+            setup.height as usize,
+            chroma444,
+            ten_bit,
+            slots,
+        )
+        .map(|stream| super::super::pyrowave::Pyrowave::Gpu(Box::new(stream)))
     }
 }
 
@@ -446,15 +618,32 @@ impl Decoder {
     /// Writes a PyroWave envelope as `frame-<w>x<h>-<420|444>-<n>.bin`, which
     /// `cpu_costs_of_a_pyrowave_frame` reads back through `NIGHTJAR_PYROWAVE_FRAMES`.
     fn dump_envelope(&mut self, setup: &VideoSetup, data: &[u8]) {
-        let Some((dir, written)) = &mut self.dump else { return };
-        if *written >= PYROWAVE_DUMP_FRAMES { return; }
-        let path = dir.join(super::super::pyrowave::dump_name(setup.width as usize, setup.height as usize, setup.format & VIDEO_FORMAT_MASK_YUV444 != 0, *written));
+        let Some((dir, written)) = &mut self.dump else {
+            return;
+        };
+        if *written >= PYROWAVE_DUMP_FRAMES {
+            return;
+        }
+        let path = dir.join(super::super::pyrowave::dump_name(
+            setup.width as usize,
+            setup.height as usize,
+            setup.format & VIDEO_FORMAT_MASK_YUV444 != 0,
+            *written,
+        ));
         let result = std::fs::create_dir_all(&*dir).and_then(|_| std::fs::write(&path, data));
         match result {
             Ok(()) => *written += 1,
-            Err(e) => { eprintln!("nightjar: PyroWave dump to {} failed: {e}", path.display()); *written = PYROWAVE_DUMP_FRAMES; }
+            Err(e) => {
+                eprintln!("nightjar: PyroWave dump to {} failed: {e}", path.display());
+                *written = PYROWAVE_DUMP_FRAMES;
+            }
         }
-        if *written == PYROWAVE_DUMP_FRAMES { eprintln!("nightjar: PyroWave dump: {PYROWAVE_DUMP_FRAMES} envelopes in {}", dir.display()); }
+        if *written == PYROWAVE_DUMP_FRAMES {
+            eprintln!(
+                "nightjar: PyroWave dump: {PYROWAVE_DUMP_FRAMES} envelopes in {}",
+                dir.display()
+            );
+        }
     }
 
     pub(super) fn pictures(&self, setup: &VideoSetup) -> media::Pictures {
@@ -475,27 +664,47 @@ impl Decoder {
     /// renderer's Vulkan images (`vulkan_for_unmapped`), or None: VAAPI keeps the stream then, its
     /// pictures through memory. `zero_copy`: they reach the presenter without crossing memory.
     #[cfg(target_os = "linux")]
-    fn vulkan_instead(&mut self, vaapi: bool, zero_copy: bool, setup: &VideoSetup) -> Option<media::VideoDecoder> {
+    fn vulkan_instead(
+        &mut self,
+        vaapi: bool,
+        zero_copy: bool,
+        setup: &VideoSetup,
+    ) -> Option<media::VideoDecoder> {
         // The order is asked for only where it can matter: it reads the VA driver's name again.
-        if !vaapi || zero_copy || !matches!(self.hardware, Hardware::Auto(gpu, _) if !gpu.is_null()) {
+        if !vaapi || zero_copy || !matches!(self.hardware, Hardware::Auto(gpu, _) if !gpu.is_null())
+        {
             return None;
         }
         let now = Unmapped {
             vaapi,
             zero_copy,
             packed: setup.chroma_packing != 0,
-            map_switched_on: crate::vulkan_video::map_switched_on(std::env::var_os(crate::vulkan_video::MAP_ENVIRONMENT).as_deref()),
+            map_switched_on: crate::vulkan_video::map_switched_on(
+                std::env::var_os(crate::vulkan_video::MAP_ENVIRONMENT).as_deref(),
+            ),
             switch: super::super::env_flag(crate::vulkan_video::UNMAPPED_ENVIRONMENT),
         };
-        let vulkan = vulkan_for_unmapped(now, self.hardware.order(), |backend| self.refused.contains(&(backend, setup.format)))?;
-        match media::VideoDecoder::open_any(codec_of(setup), self.pictures(setup), vec![vulkan], false, log_unavailable) {
+        let vulkan = vulkan_for_unmapped(now, self.hardware.order(), |backend| {
+            self.refused.contains(&(backend, setup.format))
+        })?;
+        match media::VideoDecoder::open_any(
+            codec_of(setup),
+            self.pictures(setup),
+            vec![vulkan],
+            false,
+            log_unavailable,
+        ) {
             Ok(decoder) => {
-                eprintln!("nightjar: VAAPI pictures cannot be mapped into the renderer's Vulkan images: Vulkan video decodes the stream on the renderer's device instead, so no picture is copied through memory");
+                eprintln!(
+                    "nightjar: VAAPI pictures cannot be mapped into the renderer's Vulkan images: Vulkan video decodes the stream on the renderer's device instead, so no picture is copied through memory"
+                );
                 self.stands_in = Some(setup.format);
                 Some(decoder)
             }
             Err(_) => {
-                eprintln!("nightjar: Vulkan video does not decode this stream either: VAAPI keeps it, each picture copied through memory");
+                eprintln!(
+                    "nightjar: Vulkan video does not decode this stream either: VAAPI keeps it, each picture copied through memory"
+                );
                 None
             }
         }
@@ -503,20 +712,32 @@ impl Decoder {
 
     /// Only Linux maps VAAPI pictures and decodes with Vulkan video.
     #[cfg(not(target_os = "linux"))]
-    fn vulkan_instead(&mut self, _vaapi: bool, _zero_copy: bool, _setup: &VideoSetup) -> Option<media::VideoDecoder> {
+    fn vulkan_instead(
+        &mut self,
+        _vaapi: bool,
+        _zero_copy: bool,
+        _setup: &VideoSetup,
+    ) -> Option<media::VideoDecoder> {
         None
     }
 
     /// Makes `decoder` the stream's FFmpeg decoder.
     pub(super) fn install(&mut self, mut decoder: media::VideoDecoder, setup: &VideoSetup) {
-        let exported = exports_dmabuf(self.dmabuf, self.kms_planes, setup) && decoder.export_dmabuf();
+        let exported =
+            exports_dmabuf(self.dmabuf, self.kms_planes, setup) && decoder.export_dmabuf();
         let mut mapped = if exported {
-            eprintln!("nightjar: VAAPI pictures go to the renderer as DMA-BUFs");
+            if decoder.hardware == Hardware::Vaapi {
+                eprintln!("nightjar: VAAPI pictures go to the renderer as DMA-BUFs");
+            }
             false
         } else {
             map_to_vulkan(self.hardware, &mut decoder)
         };
-        if let Some(vulkan) = self.vulkan_instead(decoder.hardware == Hardware::Vaapi, exported || mapped, setup) {
+        if let Some(vulkan) = self.vulkan_instead(
+            decoder.hardware == Hardware::Vaapi,
+            exported || mapped,
+            setup,
+        ) {
             decoder = vulkan;
             mapped = false;
         }
@@ -525,13 +746,22 @@ impl Decoder {
         // The overlay's decoder name, in the log for runs nobody watches.
         eprintln!("nightjar: video decoder {}", decoder.name);
         #[cfg(target_os = "linux")]
-        eprintln!("nightjar: video path: {}, pictures {}", decoder.hardware.label(), decoder.route());
+        eprintln!(
+            "nightjar: video path: {}, pictures {}",
+            decoder.hardware.label(),
+            decoder.route()
+        );
         *lock(&self.shared.decoder_name) = decoder.name.clone();
-        let from_memory = packed_from_memory(setup, mapped || matches!(decoder.hardware, Hardware::Vulkan(_)));
+        let on_gpu = mapped || matches!(decoder.hardware, Hardware::Vulkan(_));
+        let from_memory = packed_from_memory(setup, on_gpu);
         if let Some((width, height)) = from_memory {
-            eprintln!("nightjar: full chroma (packed 4:4:4): each {width}x{height} picture is copied through memory and rebuilt on the GPU");
-        } else if setup.chroma_packing != 0 {
-            eprintln!("nightjar: full chroma (packed 4:4:4): pictures are rebuilt on the GPU from its Vulkan images");
+            eprintln!(
+                "nightjar: full chroma (packed 4:4:4): each {width}x{height} picture is copied through memory and rebuilt on the GPU"
+            );
+        } else if setup.chroma_packing != 0 && on_gpu {
+            eprintln!(
+                "nightjar: full chroma (packed 4:4:4): pictures are rebuilt on the GPU from its Vulkan images"
+            );
         }
         *lock(&self.shared.packed_from_memory) = from_memory;
         self.packed_mapped = setup.chroma_packing != 0 && mapped;
@@ -543,13 +773,22 @@ impl Decoder {
 
     /// Decodes `frame`, PyroWave or FFmpeg, and queues its picture for the presenter.
     pub(super) fn decode_frame(&mut self, frame: &Frame) -> DecodeStatus {
-        self.shared.counters.count_host_latency(frame.host_processing_latency);
-        self.shared.counters.video_bytes.fetch_add(frame.data().len() as u64, Ordering::Relaxed);
+        self.shared
+            .counters
+            .count_host_latency(frame.host_processing_latency);
+        self.shared
+            .counters
+            .video_bytes
+            .fetch_add(frame.data().len() as u64, Ordering::Relaxed);
         if self.pyrowave.is_some() {
             let start = session::now_us();
             let setup = self.setup.expect("decoder setup precedes frames");
-            if self.dump.is_some() { self.dump_envelope(&setup, frame.data()); }
-            let Some(decoder) = self.pyrowave.as_mut() else { return DecodeStatus::Ok };
+            if self.dump.is_some() {
+                self.dump_envelope(&setup, frame.data());
+            }
+            let Some(decoder) = self.pyrowave.as_mut() else {
+                return DecodeStatus::Ok;
+            };
             let shared = &self.shared;
             // The presenter's queue and the pacer hold plane sets: when none is free the oldest picture goes.
             let mut evict = || shared.evict_oldest();
@@ -563,25 +802,35 @@ impl Decoder {
             let ready_us = session::now_us();
             let counters = &self.shared.counters;
             counters.decoded.fetch_add(1, Ordering::Relaxed);
-            counters.decode_us_total.fetch_add(ready_us - start, Ordering::Relaxed);
+            counters.record_decode_us(ready_us - start);
             let mut timing = lock(&self.shared.decode_window);
             timing.samples += 1;
-            timing.queue_us += start.saturating_sub(frame.enqueue_time_us);
+            timing.decoder_queue_us += start.saturating_sub(frame.enqueue_time_us);
             if output.loss_percent >= 0.0 {
                 timing.record_loss_milli += (output.loss_percent * 1000.0) as u64;
                 timing.record_samples += 1;
             }
             drop(timing);
-            let decoded = Decoded { picture: output.picture, setup, rtp: frame.rtp_timestamp, number: frame.number,
+            let decoded = Decoded {
+                picture: output.picture,
+                setup,
+                rtp: frame.rtp_timestamp,
+                number: frame.number,
                 receive_us: frame.receive_time_us,
-                enqueue_us: frame.enqueue_time_us, input_us: start, ready_us, host_latency: frame.host_processing_latency,
+                enqueue_us: frame.enqueue_time_us,
+                input_us: start,
+                ready_us,
+                host_latency: frame.host_processing_latency,
                 capture_start_host_us: frame.capture_start_host_us,
-                early, first_block_us: output.first_block_us, visible: None };
+                early,
+                first_block_us: output.first_block_us,
+                visible: None,
+            };
             self.shared.queue(decoded);
             return DecodeStatus::Ok;
         }
         // Direct Apple VideoToolbox hardware decode path (bypasses FFmpeg's synchronous wrapper).
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         if self.vt_direct.is_some() {
             let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
             if ready_us != 0 && ready_us >= self.installed_us {
@@ -601,8 +850,106 @@ impl Decoder {
                 }
             };
         }
+        // Native Vulkan Video H.264 path (bypasses FFmpeg's synchronous wrapper; default off,
+        // and the rung refuses at setup until the presenter can sample its pictures).
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
+        if self.vk_direct.is_some() {
+            let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
+            if ready_us != 0 && ready_us >= self.installed_us {
+                self.fallback_from_vk_direct("its pictures cannot be shown");
+                return DecodeStatus::NeedIdr;
+            }
+            let result = self
+                .vk_direct
+                .as_mut()
+                .expect("checked above")
+                .submit_frame(frame);
+            return match result {
+                Ok(status) => status,
+                Err(super::vk_direct::VkDirectError::DeviceLost(reason)) => {
+                    eprintln!(
+                        "nightjar: native Vulkan decode lost the shared render device ({reason}); stopping decoder for renderer recovery"
+                    );
+                    // Publish loss BEFORE dropping `self.vk_direct` so renderer recovery observes
+                    // it even if destroying the dead Vulkan session blocks or runs during teardown.
+                    self.shared
+                        .render_device_lost
+                        .store(true, Ordering::Release);
+                    self.shared.notify(crate::stream::Notice::RenderDeviceLost(
+                        crate::strings::tr(crate::render_device::lost_reason()).to_owned(),
+                    ));
+                    self.vk_direct = None;
+                    self.decoder = None;
+                    self.in_flight.clear();
+                    self.failing.given_up = true;
+                    DecodeStatus::Ok
+                }
+                Err(super::vk_direct::VkDirectError::Fallback(reason)) => {
+                    self.fallback_from_vk_direct(&reason);
+                    DecodeStatus::NeedIdr
+                }
+            };
+        }
+        // Native D3D12VA H.264 path (bypasses FFmpeg's synchronous wrapper; default off,
+        // and the rung refuses at setup until the presenter can show its pictures).
+        #[cfg(windows)]
+        if self.d3d12_direct.is_some() {
+            let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
+            if ready_us != 0 && ready_us >= self.installed_us {
+                self.fallback_from_d3d12_direct("its pictures cannot be shown");
+                return DecodeStatus::NeedIdr;
+            }
+            let result = self
+                .d3d12_direct
+                .as_mut()
+                .expect("checked above")
+                .submit_frame(frame);
+            return match result {
+                Ok(status) => status,
+                Err(reason) => {
+                    self.fallback_from_d3d12_direct(&reason);
+                    DecodeStatus::NeedIdr
+                }
+            };
+        }
+        // Native V4L2 M2M path (bypasses FFmpeg's synchronous wrapper; default off,
+        // and the rung refuses at setup until the presenter can import its pictures).
+        #[cfg(target_os = "linux")]
+        if self.v4l2_direct.is_some() {
+            let ready_us = self.shared.present_refused.swap(0, Ordering::Relaxed);
+            if ready_us != 0 && ready_us >= self.installed_us {
+                self.fallback_from_v4l2_direct("its pictures cannot be shown");
+                return DecodeStatus::NeedIdr;
+            }
+            let result = self
+                .v4l2_direct
+                .as_mut()
+                .expect("checked above")
+                .submit_frame(frame);
+            return match result {
+                Ok(status) => status,
+                Err(reason) => {
+                    self.fallback_from_v4l2_direct(&reason);
+                    DecodeStatus::NeedIdr
+                }
+            };
+        }
         // The next decoder starts from a key frame.
-        if self.presenter_refused() { return DecodeStatus::NeedIdr; }
+        if self.presenter_refused() {
+            return DecodeStatus::NeedIdr;
+        }
+        // A native VA-API session replaces the FFmpeg decoder. Submit even its first
+        // picture here, before the empty-FFmpeg-slot early return below.
+        #[cfg(target_os = "linux")]
+        if let Some(vaapi) = self.vaapi_direct.as_mut() {
+            return match vaapi.submit_frame(frame) {
+                Ok(status) => status,
+                Err(reason) => {
+                    self.fallback_from_vaapi_direct(&reason);
+                    DecodeStatus::NeedIdr
+                }
+            };
+        }
         let Some(decoder) = self.decoder.as_mut() else {
             return DecodeStatus::Ok;
         };
@@ -626,12 +973,17 @@ impl Decoder {
         // and goes to the queue's pool limit too, which only evicts sooner.
         let pooled = decoder.pooled();
         let fps_millihz = self.shared.fps_millihz.load(Ordering::Relaxed).max(1);
-        let (shared, in_flight, pool_waiting) = (&self.shared, &mut self.in_flight, self.pool_waiting);
+        let (shared, in_flight, pool_waiting) =
+            (&self.shared, &mut self.in_flight, self.pool_waiting);
         let sent_at = std::time::Instant::now();
         // FFmpeg takes the frame's bytes by reference, not copied; ours goes back after the frame,
         // so they return to the receiver's pool once FFmpeg lets go too.
         decoder.lend(Some(frame.shared_data()));
-        let fed = feed(decoder, frame.data(), pts, async_wait_us(fps_millihz),
+        let fed = feed(
+            decoder,
+            frame.data(),
+            pts,
+            async_wait_us(fps_millihz),
             || sent_at.elapsed().as_micros() as u64,
             || std::thread::sleep(std::time::Duration::from_micros(ASYNC_POLL_US)),
             |picture| {
@@ -641,12 +993,14 @@ impl Decoder {
                 let own = take_in_flight(in_flight, (pts >> 32) as u32).unwrap_or(sent);
                 let counters = &shared.counters;
                 counters.decoded.fetch_add(1, Ordering::Relaxed);
-                counters.decode_us_total.fetch_add(ready.saturating_sub(own.input_us), Ordering::Relaxed);
+                counters.record_decode_us(ready.saturating_sub(own.input_us));
                 let mut timing = lock(&shared.decode_window);
-                if timing.samples == 0 { timing.first_us = ready; }
+                if timing.samples == 0 {
+                    timing.first_us = ready;
+                }
                 timing.last_us = ready;
                 timing.samples += 1;
-                timing.queue_us += own.input_us.saturating_sub(own.enqueue_us);
+                timing.decoder_queue_us += own.input_us.saturating_sub(own.enqueue_us);
                 let budget_us = 2_000_000_000 / u64::from(fps_millihz);
                 timing.late += u32::from(ready.saturating_sub(own.enqueue_us) >= budget_us);
                 drop(timing);
@@ -665,12 +1019,21 @@ impl Decoder {
                     first_block_us: 0,
                     visible: None,
                 };
-                if pooled { shared.queue_pooled(decoded, pool_waiting) } else { shared.queue(decoded) }
-            });
+                if pooled {
+                    shared.queue_pooled(decoded, pool_waiting)
+                } else {
+                    shared.queue(decoded)
+                }
+            },
+        );
         decoder.lend(None);
         say_cuda_fallback(&self.shared, decoder);
-        if let Some((width, height)) = packed_map_dropped(&setup, self.packed_mapped, decoder.vulkan_mapped()) {
-            eprintln!("nightjar: full chroma (packed 4:4:4): the Vulkan map failed, so each {width}x{height} picture is copied through memory from now on");
+        if let Some((width, height)) =
+            packed_map_dropped(&setup, self.packed_mapped, decoder.vulkan_mapped())
+        {
+            eprintln!(
+                "nightjar: full chroma (packed 4:4:4): the Vulkan map failed, so each {width}x{height} picture is copied through memory from now on"
+            );
             *lock(&self.shared.packed_from_memory) = Some((width, height));
             self.packed_mapped = false;
         }
@@ -684,16 +1047,26 @@ impl Decoder {
         if status == DecodeStatus::NeedIdr
             && fed.device_removed == D3d11Removal::None
             && !asynchronous
-            && flushes_on_decode_error(&setup, decoder.hardware)
+            && (decoder.is_prime() || flushes_on_decode_error(&setup, decoder.hardware))
         {
             decoder.flush_buffers();
             self.in_flight.clear();
         }
         if status == DecodeStatus::NeedIdr {
-            self.shared.counters.decode_errors.fetch_add(1, Ordering::Relaxed);
+            self.shared
+                .counters
+                .decode_errors
+                .fetch_add(1, Ordering::Relaxed);
             if !(fed.refused || fed.failed) {
-                eprintln!("nightjar: frame {} {}; asking for a key frame", frame.number,
-                    if fed.corrupt > 0 { "decoded damaged" } else { "made no picture" });
+                eprintln!(
+                    "nightjar: frame {} {}; asking for a key frame",
+                    frame.number,
+                    if fed.corrupt > 0 {
+                        "decoded damaged"
+                    } else {
+                        "made no picture"
+                    }
+                );
             }
         }
         // FFmpeg took a hardware decoder to software: said, and the next decoder opened, which

@@ -512,7 +512,7 @@ R3XKEKmQeDg1ZT+T17u3nzoavwyJYV0BQTTeGPS4o7Oz8g0=\n\
         let victim = fixture();
         let victim_parts = der::parse_certificate(victim.certificate_der()).unwrap();
 
-        let attacker = ClientIdentity::generate().unwrap();
+        let attacker = crate::http::identity::tests::fixture_other();
         let attacker_spki = spki_from_cert(attacker.certificate_der());
         let name = der::sequence(&[&der::element(
             der::TAG_SET,
@@ -552,7 +552,7 @@ R3XKEKmQeDg1ZT+T17u3nzoavwyJYV0BQTTeGPS4o7Oz8g0=\n\
     #[test]
     fn tampered_tbs_and_bad_exponent_and_wrong_sig_alg_are_rejected() {
         let client = fixture();
-        let real = ClientIdentity::generate().unwrap();
+        let real = crate::http::identity::tests::fixture_other();
 
         // 1) Modify a byte in TBSCertificate while keeping the signature intact.
         let mut tampered_der = real.certificate_der().to_vec();
@@ -637,7 +637,7 @@ R3XKEKmQeDg1ZT+T17u3nzoavwyJYV0BQTTeGPS4o7Oz8g0=\n\
         assert!(crypto::verify_self_signature(&moonlight_parts).unwrap());
 
         // Sunshine-style X.509 v3 certificate with BasicConstraints extension.
-        let sunshine = ClientIdentity::generate().unwrap();
+        let sunshine = crate::http::identity::tests::fixture_host();
         let sunshine_spki = spki_from_cert(sunshine.certificate_der());
         let bc_ext = der::sequence(&[&der::sequence(&[
             &der::element(der::TAG_OID, &[0x55, 0x1d, 0x13]),
@@ -661,7 +661,7 @@ R3XKEKmQeDg1ZT+T17u3nzoavwyJYV0BQTTeGPS4o7Oz8g0=\n\
         ));
 
         // GFE-style X.509 v3 certificate.
-        let gfe = ClientIdentity::generate().unwrap();
+        let gfe = crate::http::identity::tests::fixture_other();
         let gfe_spki = spki_from_cert(gfe.certificate_der());
         let gfe_der = build_self_signed_cert(
             "NVIDIA GameStream Server",

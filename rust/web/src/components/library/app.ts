@@ -1,6 +1,6 @@
 // Helpers shared by the library grid and the app editor.
 import { api, type App, type SessionStatus } from '../../lib/api';
-import { confirm, failed, notify } from '../../lib/feedback.svelte';
+import { confirm, failed } from '../../lib/feedback.svelte';
 import { initials } from '../../lib/initials';
 import { isCoverStyle, type CoverStyle } from './cover-generator';
 
@@ -61,7 +61,6 @@ export async function launchApp(app: App): Promise<boolean> {
   if (!app.uuid) return false;
   try {
     await api.apps.launch(app.uuid);
-    notify(`Started ${app.name}.`, 'ok');
     return true;
   } catch (error) {
     failed('Launching the app failed', error);
@@ -82,7 +81,6 @@ export function confirmClose(name: string): Promise<boolean> {
 export async function closeApp(name: string): Promise<boolean> {
   try {
     await api.apps.close();
-    notify(`Quit ${name}.`, 'ok');
     return true;
   } catch (error) {
     failed('Quitting the game failed', error);

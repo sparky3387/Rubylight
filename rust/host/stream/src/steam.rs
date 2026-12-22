@@ -9,6 +9,7 @@ use butterpollo_session::{
 };
 use serde_json::{Value, json};
 use std::{
+    cell::Cell,
     collections::{BTreeSet, HashMap},
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
@@ -56,11 +57,6 @@ impl IncompleteWarnState {
 
 static INCOMPLETE_WARN: LazyLock<Mutex<IncompleteWarnState>> = LazyLock::new(Default::default);
 
-/// A file's parse, keyed by path, with the size and time it was read at.
-type StampCache<T> = Mutex<HashMap<PathBuf, ((u64, SystemTime), T)>>;
-/// A folder's listing, keyed by path, with the time it was read at.
-type TimeCache<T> = Mutex<HashMap<PathBuf, (SystemTime, T)>>;
-
 pub struct Outcome {
     pub changed: bool,
     pub games: usize,
@@ -85,6 +81,10 @@ pub fn catalog(settings: &Settings) -> Result<(Vec<PathBuf>, steam::Discovery)> 
 }
 /// Sync the managed Steam apps now.
 pub fn sync(h: &Shared) -> Result<Outcome> {
+    let _sync = SYNC.lock().unwrap_or_else(PoisonError::into_inner);
+    sync_inner(h)
+}
+fn sync_inner(h: &Shared) -> Result<Outcome> {
     let settings = Settings::from_config(&h.config.read().unwrap());
     let (_, discovery) = butterpollo_win_io::library::in_background(|| catalog(&settings))?;
     sync_beside(
@@ -121,9 +121,23 @@ fn sync_beside(
 fn sync_catalog(h: &Shared, settings: &Settings, discovery: &steam::Discovery) -> Result<Outcome> {
     let games = &discovery.games;
     let selected = steam::select(games, settings, now());
+    // Covers are prepared up to the pass's download cap and deadline; the rest get
+    // none this pass and are retried on the next (see [`CoverBudget`]).
+    let budget = CoverBudget::new(COVER_DOWNLOADS_PER_PASS, COVER_PASS_BUDGET);
     let covers: HashMap<u32, PathBuf> = selected
         .iter()
-        .filter_map(|game| cover(h, game).map(|path| (game.appid, path)))
+        .filter_map(|game| {
+            let path = if budget.expired() {
+                let png = h
+                    .directory
+                    .join("covers")
+                    .join(format!("steam_{}.png", game.appid));
+                png.is_file().then_some(png)
+            } else {
+                cover(h, game, &budget)
+            };
+            path.map(|path| (game.appid, path))
+        })
         .collect();
     let warn_incomplete = {
         let mut state = INCOMPLETE_WARN
@@ -183,105 +197,215 @@ pub fn update_library(
 ) -> Result<bool> {
     // A sync changes the library as it is on disk, not one another program has since replaced.
     h.reload_apps();
-    let dropped = {
-        let mut apps = h.apps.write().unwrap();
-        let mut document = h.app_document.read().unwrap().clone();
-        let mut values = match serde_json::to_value(&*apps)? {
-            Value::Array(values) => values,
-            _ => vec![],
-        };
-        if !change(&mut values, &mut document) {
-            return Ok(false);
-        }
-        let mut next: Vec<App> = serde_json::from_value(Value::Array(values))?;
-        h.assign_apps(&mut next)?;
-        document["apps"] = serde_json::to_value(&next)?;
-        let dropped = crate::neural::dropped(&apps, &next);
-        // Persist while `apps` is write-locked (honoring `Host::save_apps`'s locking contract)
-        // and before swapping in-memory state so a save failure leaves memory untouched.
-        h.save_apps(&document)?;
-        *apps = next;
-        *h.app_document.write().unwrap() = document;
-        h.config_version
-            .fetch_add(1, std::sync::atomic::Ordering::Release);
-        dropped
+    let mut apps = h.apps.write().unwrap();
+    let mut document = h.app_document.read().unwrap().clone();
+    let mut values = match serde_json::to_value(&*apps)? {
+        Value::Array(values) => values,
+        _ => vec![],
     };
-    // An uninstalled game the sync dropped loses the mod as a deleted one
-    // does, after the apps are unlocked: the removal runs a helper process.
-    crate::neural::remove_dropped(h, &dropped);
+    if !change(&mut values, &mut document) {
+        return Ok(false);
+    }
+    let mut next: Vec<App> = serde_json::from_value(Value::Array(values))?;
+    h.assign_apps(&mut next)?;
+    document["apps"] = serde_json::to_value(&next)?;
+    // Persist while `apps` is write-locked (honoring `Host::save_apps`'s locking contract)
+    // and before swapping in-memory state so a save failure leaves memory untouched.
+    h.save_apps(&document)?;
+    *apps = next;
+    *h.app_document.write().unwrap() = document;
+    h.config_version
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
     Ok(true)
+}
+/// Artwork downloads one sync pass may still make, and the moment the pass stops
+/// preparing covers: a pass of many games must not hold the sync (and its lock) for
+/// two ten-second downloads per game. A cover deferred by the budget is retried on
+/// the next pass, with no failure marker written for a download never tried.
+pub(crate) struct CoverBudget {
+    downloads: Cell<usize>,
+    deadline: Instant,
+}
+/// Downloads one cover pass may make, as SteamGridDB's per-pass cap.
+pub(crate) const COVER_DOWNLOADS_PER_PASS: usize = 8;
+/// How long one cover pass may spend preparing covers before the rest wait.
+pub(crate) const COVER_PASS_BUDGET: Duration = Duration::from_secs(90);
+impl CoverBudget {
+    pub(crate) fn new(downloads: usize, within: Duration) -> Self {
+        Self {
+            downloads: Cell::new(downloads),
+            deadline: Instant::now() + within,
+        }
+    }
+    /// One on-demand cover (the games endpoint): its two store-portrait tries.
+    fn single() -> Self {
+        Self::new(2, Duration::from_secs(30))
+    }
+    pub(crate) fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+    }
+    /// Whether a download may go ahead now, spending one of the pass's downloads.
+    pub(crate) fn allow_download(&self) -> bool {
+        if self.expired() || self.downloads.get() == 0 {
+            return false;
+        }
+        self.downloads.set(self.downloads.get() - 1);
+        true
+    }
 }
 /// The game's cover as a PNG in the profile's covers folder. A missing or
 /// small local portrait is replaced by Steam's 600x900 store image.
 /// User-controlled Steam artwork/icon/grid files are inspected and read while
 /// impersonating the active session user when running as SYSTEM so SYSTEM never
 /// discloses admin/SYSTEM-only files to unprivileged users.
-fn cover(h: &Shared, game: &Game) -> Option<PathBuf> {
-    let folder = h.directory.join("covers");
-    let png = folder.join(format!("steam_{}.png", game.appid));
-    let mut source = game.artwork().map(Path::to_owned);
-    let mut user_sourced = source.is_some();
-    if !game.shortcut {
-        let small = source.as_deref().is_none_or(|path| {
-            let Some(bytes) = butterpollo_win_io::steam::read_user_artwork(
+fn file_stat(path: &Path) -> Option<(u64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_secs());
+    Some((meta.len(), modified))
+}
+
+fn cover(h: &Shared, game: &Game, budget: &CoverBudget) -> Option<PathBuf> {
+    cover_with(
+        h,
+        game,
+        budget,
+        |path| {
+            butterpollo_win_io::steam::stat_user_artwork(
                 path,
                 butterpollo_win_graphics::image::MAX_SOURCE_BYTES,
-            ) else {
-                return false;
-            };
-            let Ok((w, h)) = butterpollo_win_graphics::image::dimensions_bytes(&bytes) else {
-                return false;
-            };
-            w < 600 || h < 900
-        });
-        if small && let Some(download) = store_portrait(&folder, game.appid, source.as_deref()) {
+            )
+        },
+        |path| {
+            butterpollo_win_io::steam::read_user_artwork(
+                path,
+                butterpollo_win_graphics::image::MAX_SOURCE_BYTES,
+            )
+        },
+        |bytes| butterpollo_win_graphics::image::dimensions_bytes(bytes).ok(),
+        store_portrait,
+        |bytes, png| butterpollo_win_graphics::image::to_png_bytes(bytes, png).map(|_| ()),
+        |src, png| butterpollo_win_graphics::image::to_png(src, png).map(|_| ()),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cover_with(
+    h: &Shared,
+    game: &Game,
+    budget: &CoverBudget,
+    stat_user: impl Fn(&Path) -> Option<(u64, u64)>,
+    read_user: impl Fn(&Path) -> Option<Vec<u8>>,
+    dim_bytes: impl Fn(&[u8]) -> Option<(u32, u32)>,
+    portrait: impl Fn(&Path, u32, Option<&Path>, &CoverBudget) -> Option<PathBuf>,
+    to_png_bytes: impl FnOnce(&[u8], &Path) -> Result<()>,
+    to_png: impl FnOnce(&Path, &Path) -> Result<()>,
+) -> Option<PathBuf> {
+    let folder = h.directory.join("covers");
+    let png = folder.join(format!("steam_{}.png", game.appid));
+    let meta = folder.join(format!("steam_{}.png.meta", game.appid));
+    let local = game.artwork().map(Path::to_owned);
+    let local_stat = local.as_deref().and_then(&stat_user);
+    let local_tag = match (local.as_deref(), local_stat) {
+        (Some(path), Some((size, modified))) => {
+            format!("local={}|{}|{}\n", path.display(), size, modified)
+        }
+        (Some(path), None) => format!("local={}|missing\n", path.display()),
+        (None, _) => "local=none\n".to_owned(),
+    };
+    let saved_meta = png
+        .is_file()
+        .then(|| std::fs::read_to_string(&meta).ok())
+        .flatten();
+    if let (Some(saved), Some(local_path), Some((size, modified))) =
+        (saved_meta.as_deref(), local.as_deref(), local_stat)
+    {
+        let stamp = format!(
+            "version=2\npath={}\nsize={size}\nmtime={modified}\n{local_tag}portrait=ok\n",
+            local_path.display(),
+        );
+        if saved == stamp {
+            return Some(png);
+        }
+    }
+    if !game.shortcut
+        && let Some(saved) = saved_meta.as_deref()
+    {
+        let cached_portrait = folder.join(format!("steam_{}_600x900_2x.jpg", game.appid));
+        let cached_portrait_meta = folder.join(format!("steam_{}_600x900_2x.jpg.meta", game.appid));
+        if cached_portrait.is_file()
+            && let Some((psz, pmt)) = file_stat(&cached_portrait)
+        {
+            let portrait_stamp = format!("version=1\nsize={psz}\nmtime={pmt}\n");
+            let expected = format!(
+                "version=2\npath={}\nsize={psz}\nmtime={pmt}\n{local_tag}portrait=ok\n",
+                cached_portrait.display(),
+            );
+            if saved == expected
+                && std::fs::read_to_string(&cached_portrait_meta).is_ok_and(|s| s == portrait_stamp)
+            {
+                return Some(png);
+            }
+        }
+    }
+
+    let mut source = local.clone();
+    let mut user_sourced = source.is_some();
+    let mut local_bytes: Option<Vec<u8>> = None;
+    let small = if !game.shortcut {
+        let small = match local.as_deref() {
+            None => true,
+            Some(path) => {
+                local_bytes = read_user(path);
+                local_bytes
+                    .as_deref()
+                    .and_then(&dim_bytes)
+                    .is_some_and(|(w, h)| w < 600 || h < 900)
+            }
+        };
+        if small && let Some(download) = portrait(&folder, game.appid, source.as_deref(), budget) {
             source = Some(download);
             user_sourced = false;
         }
-    }
+        small
+    } else {
+        false
+    };
     let Some(source) = source else {
         return png.is_file().then_some(png);
     };
-    let meta = folder.join(format!("steam_{}.png.meta", game.appid));
-    let (size, modified) = if user_sourced {
-        match butterpollo_win_io::steam::stat_user_artwork(
-            &source,
-            butterpollo_win_graphics::image::MAX_SOURCE_BYTES,
-        ) {
-            Some(stat) => stat,
-            None => return png.is_file().then_some(png),
-        }
+    let Some((size, modified)) = (if user_sourced {
+        local_stat
     } else {
-        let Ok(m) = std::fs::metadata(&source) else {
-            return png.is_file().then_some(png);
-        };
-        let modified = m
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        (m.len(), modified)
+        file_stat(&source)
+    }) else {
+        return png.is_file().then_some(png);
+    };
+    let portrait_state = if game.shortcut || !user_sourced || !small {
+        "ok"
+    } else {
+        "pending"
     };
     let stamp = format!(
-        "version=1\npath={}\nsize={size}\nmtime={modified}\n",
+        "version=2\npath={}\nsize={size}\nmtime={modified}\n{local_tag}portrait={portrait_state}\n",
         source.display(),
     );
-    if png.is_file() && std::fs::read_to_string(&meta).is_ok_and(|saved| saved == stamp) {
+    if saved_meta.as_deref() == Some(stamp.as_str()) {
         return Some(png);
     }
     let converted = if user_sourced {
-        let Some(bytes) = butterpollo_win_io::steam::read_user_artwork(
-            &source,
-            butterpollo_win_graphics::image::MAX_SOURCE_BYTES,
-        ) else {
+        let Some(bytes) = local_bytes.or_else(|| read_user(&source)) else {
             return png.is_file().then_some(png);
         };
-        butterpollo_win_graphics::image::to_png_bytes(&bytes, &png)
+        to_png_bytes(&bytes, &png)
     } else {
-        butterpollo_win_graphics::image::to_png(&source, &png)
+        to_png(&source, &png)
     };
     match converted {
-        Ok(_) => {
+        Ok(()) => {
             let _ = butterpollo_session::state::atomic_write(&meta, stamp.as_bytes());
             Some(png)
         }
@@ -329,27 +453,62 @@ pub(crate) fn download_artwork(url: &str) -> Result<Vec<u8>> {
     let runtime = tokio::runtime::Handle::try_current()
         .map_err(|_| anyhow::anyhow!("artwork downloads need the host's runtime"))?;
     runtime.block_on(async {
-        let response = client.get(url).send().await?.error_for_status()?;
+        let mut response = client.get(url).send().await?.error_for_status()?;
         if response.content_length().is_some_and(|n| n > 16 << 20) {
             bail!("The artwork is too large");
         }
-        let bytes = response.bytes().await?;
-        if bytes.len() > 16 << 20 {
-            bail!("The artwork is too large");
+        // Read chunk by chunk: an answer without a length stops at the limit too,
+        // instead of being read in full first.
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response.chunk().await? {
+            if (bytes.len() + chunk.len()) as u64 > 16 << 20 {
+                bail!("The artwork is too large");
+            }
+            bytes.extend_from_slice(&chunk);
         }
-        Ok(bytes.to_vec())
+        Ok(bytes)
     })
 }
 /// Steam's portrait store image, downloaded once into the covers folder. When
 /// the fixed CDN path fails, the hashed folder of the local cover is tried. A
 /// failed download is retried after [`portrait_retry_after`].
-fn store_portrait(folder: &Path, appid: u32, local: Option<&Path>) -> Option<PathBuf> {
-    let file = folder.join(format!("steam_{appid}_600x900_2x.jpg"));
-    let valid = |path: &Path| {
+fn store_portrait(
+    folder: &Path,
+    appid: u32,
+    local: Option<&Path>,
+    budget: &CoverBudget,
+) -> Option<PathBuf> {
+    store_portrait_with(folder, appid, local, budget, |path| {
         butterpollo_win_graphics::image::dimensions(path).is_ok_and(|(w, h)| w >= 600 && h >= 900)
+    })
+}
+
+fn store_portrait_with(
+    folder: &Path,
+    appid: u32,
+    local: Option<&Path>,
+    budget: &CoverBudget,
+    valid: impl Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let file = folder.join(format!("steam_{appid}_600x900_2x.jpg"));
+    let file_meta = folder.join(format!("steam_{appid}_600x900_2x.jpg.meta"));
+    let write_portrait_meta = |path: &Path| {
+        if let Some((size, modified)) = file_stat(path) {
+            let stamp = format!("version=1\nsize={size}\nmtime={modified}\n");
+            let _ = butterpollo_session::state::atomic_write(&file_meta, stamp.as_bytes());
+        }
     };
-    if file.is_file() && valid(&file) {
-        return Some(file);
+    if file.is_file() {
+        if let Some((size, modified)) = file_stat(&file) {
+            let stamp = format!("version=1\nsize={size}\nmtime={modified}\n");
+            if std::fs::read_to_string(&file_meta).is_ok_and(|saved| saved == stamp) {
+                return Some(file);
+            }
+        }
+        if valid(&file) {
+            write_portrait_meta(&file);
+            return Some(file);
+        }
     }
     let failed = folder.join(format!("steam_{appid}_600x900_2x.jpg.failed"));
     let failures = std::fs::read(&failed).map_or(0, |marker| portrait_failures(&marker));
@@ -361,6 +520,11 @@ fn store_portrait(folder: &Path, appid: u32, local: Option<&Path>) -> Option<Pat
                     .is_ok_and(|age| age < portrait_retry_after(failures))
             })
     {
+        return None;
+    }
+    // This pass's download budget spent: no try, and no failure marker for a
+    // download never made; the next pass retries it.
+    if !budget.allow_download() {
         return None;
     }
     let download = download_artwork;
@@ -380,6 +544,7 @@ fn store_portrait(folder: &Path, appid: u32, local: Option<&Path>) -> Option<Pat
     });
     match result {
         Ok(()) => {
+            write_portrait_meta(&file);
             let _ = std::fs::remove_file(&failed);
             Some(file)
         }
@@ -401,14 +566,18 @@ fn store_portrait(folder: &Path, appid: u32, local: Option<&Path>) -> Option<Pat
         }
     }
 }
-/// What the files a sync reads look like now: sizes and times of the
-/// library lists, manifests, play history, app cache and artwork folders. Each read a step
-/// would repeat is skipped when its input did not change since the last one: the check asks
-/// every 30 seconds, and Steam changes these files only when something was installed, removed
-/// or signed in.
+/// What the files a sync reads look like now, so a step repeats only when its input
+/// changed: the settings, the library stamp ([`steam::library_stamp`]: manifest names,
+/// each library's `common` folder time, the collections and the shortcuts), the library
+/// list and the app cache. A manifest's content is not stamped: a download rewrites it
+/// constantly, and reading it every few seconds started a full sync every 30 seconds
+/// for the whole download. An install, removal, shortcut edit or collection edit moves
+/// the stamp; play history and artwork contents are picked up by the five-minute sync
+/// the watch keeps regardless.
 fn fingerprint(settings: &Settings, roots: &[PathBuf]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     format!("{settings:?}").hash(&mut hasher);
+    steam::library_stamp(roots).hash(&mut hasher);
     let mut stamp = |path: &Path| {
         path.hash(&mut hasher);
         if let Ok(metadata) = std::fs::symlink_metadata(path) {
@@ -425,162 +594,63 @@ fn fingerprint(settings: &Settings, roots: &[PathBuf]) -> u64 {
             }
         }
     };
-    let mut libraries = vec![];
     for root in roots {
         let Some(apps) = steam::steamapps(root) else {
             continue;
         };
         stamp(&apps.join("libraryfolders.vdf"));
         stamp(&root.join("appcache").join("appinfo.vdf"));
-        stamp(&root.join("appcache").join("librarycache"));
-        for user in users_of(&root.join("userdata")) {
-            let config = user.join("config");
-            stamp(&config.join("localconfig.vdf"));
-            stamp(&config.join("shortcuts.vdf"));
-            stamp(&config.join("grid"));
-        }
-        libraries.push(apps.clone());
-        libraries.extend(vdf_libraries(&apps));
-    }
-    for library in libraries {
-        for manifest in manifests_of(&library) {
-            stamp(&manifest);
-        }
     }
     hasher.finish()
 }
-/// The library paths a `libraryfolders.vdf` listed, as text, with the file's size and time it
-/// was read. The file is parsed again only when that moved, which happens when a library folder
-/// comes or goes. Only the paths are cached: whether a folder is there is checked on every call,
-/// as a drive can appear after the file was read. A read that fails is not cached.
-static VDF_LIBRARIES: LazyLock<StampCache<Vec<String>>> = LazyLock::new(Default::default);
-fn vdf_libraries(apps: &Path) -> Vec<PathBuf> {
-    let file = apps.join("libraryfolders.vdf");
-    let stamp = std::fs::metadata(&file)
-        .ok()
-        .and_then(|metadata| Some((metadata.len(), metadata.modified().ok()?)));
-    let Some(stamp) = stamp else {
-        // No file to cache by: read it, as before.
-        return std::fs::read_to_string(&file)
-            .ok()
-            .map(|text| existing_libraries(&vdf_listed(&text)))
-            .unwrap_or_default();
-    };
-    let mut read = VDF_LIBRARIES.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((last, listed)) = read.get(apps)
-        && *last == stamp
-    {
-        return existing_libraries(listed);
-    }
-    let Some(text) = std::fs::read_to_string(&file).ok() else {
-        // Unreadable now, so not cached: the next check reads it again.
-        return vec![];
-    };
-    let listed = vdf_listed(&text);
-    let libraries = existing_libraries(&listed);
-    read.insert(apps.to_owned(), (stamp, listed));
-    libraries
-}
-/// The library paths the text of `libraryfolders.vdf` lists. Old files give the path as the
-/// value itself.
-fn vdf_listed(text: &str) -> Vec<String> {
-    let folders = steam::Vdf::parse(text);
-    let folders = folders.get("libraryfolders").unwrap_or(&folders);
-    folders
-        .entries()
-        .iter()
-        .filter_map(|(_, folder)| {
-            folder
-                .get("path")
-                .or(Some(folder))
-                .and_then(steam::Vdf::text)
-        })
-        .map(str::to_owned)
-        .collect()
-}
-/// The `steamapps` folders of the listed library paths that exist now.
-fn existing_libraries(paths: &[String]) -> Vec<PathBuf> {
-    paths
-        .iter()
-        .filter_map(|path| steam::steamapps(Path::new(path)))
-        .collect()
-}
-/// The user folders a Steam root's `userdata` holds, with the folder's time they were read.
-/// The folder's time moves when a user folder comes or goes, so they are read again only then.
-/// A folder whose time cannot be read is not cached.
-static USERS: LazyLock<TimeCache<Vec<PathBuf>>> = LazyLock::new(Default::default);
-fn users_of(userdata: &Path) -> Vec<PathBuf> {
-    let Some(modified) = std::fs::metadata(userdata)
-        .ok()
-        .and_then(|m| m.modified().ok())
-    else {
-        // No folder to cache by: read it, as before.
-        return user_paths(userdata).unwrap_or_default();
-    };
-    let mut read = USERS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((last, users)) = read.get(userdata)
-        && *last == modified
-    {
-        return users.clone();
-    }
-    let Some(users) = user_paths(userdata) else {
-        // Unreadable now, so not cached: the next check reads it again.
-        return vec![];
-    };
-    read.insert(userdata.to_owned(), (modified, users.clone()));
-    users
-}
-/// The folder's user folders, `None` when they cannot be read.
-fn user_paths(userdata: &Path) -> Option<Vec<PathBuf>> {
-    let users = std::fs::read_dir(userdata).ok()?;
-    Some(users.flatten().map(|entry| entry.path()).collect())
-}
-/// The manifest names of a library folder, with the folder's time they were read. The names
-/// are read again only when that moved, which happens when a manifest appears, is renamed or
-/// goes; their sizes and times, which the fingerprint stamps itself, are unaffected. A folder
-/// whose time cannot be read is not cached.
-static MANIFESTS: LazyLock<TimeCache<Vec<PathBuf>>> = LazyLock::new(Default::default);
-fn manifests_of(library: &Path) -> Vec<PathBuf> {
-    let Some(modified) = std::fs::metadata(library)
-        .ok()
-        .and_then(|m| m.modified().ok())
-    else {
-        // No folder to cache by: read it, as before.
-        return manifest_names(library).unwrap_or_default();
-    };
-    let mut read = MANIFESTS.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((last, names)) = read.get(library)
-        && *last == modified
-    {
-        return names.clone();
-    }
-    let Some(names) = manifest_names(library) else {
-        // Unreadable now, so not cached: the next check reads it again.
-        return vec![];
-    };
-    read.insert(library.to_owned(), (modified, names.clone()));
-    names
-}
-/// The folder's `.acf` files, in name order, `None` when they cannot be read.
-fn manifest_names(library: &Path) -> Option<Vec<PathBuf>> {
-    let entries = std::fs::read_dir(library).ok()?;
-    let mut manifests: Vec<_> = entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("acf")))
-        .collect();
-    manifests.sort();
-    Some(manifests)
-}
+const WATCH_ERROR_BACKOFF_BASE: Duration = Duration::from_secs(30);
+const WATCH_ERROR_BACKOFF_CAP: Duration = Duration::from_secs(300);
+
 struct Watch {
     fingerprint: u64,
     synced: Option<Instant>,
+    failed: Option<(u64, Instant, u32)>,
 }
+
+impl Watch {
+    fn is_due(&self, current: u64, now: Instant) -> bool {
+        if let Some((failed_fp, failed_at, failures)) = self.failed
+            && failed_fp == current
+        {
+            let shift = failures.saturating_sub(1).min(4);
+            let wait = WATCH_ERROR_BACKOFF_BASE
+                .saturating_mul(1u32 << shift)
+                .min(WATCH_ERROR_BACKOFF_CAP);
+            return now.saturating_duration_since(failed_at) >= wait;
+        }
+        self.fingerprint != current
+            || self
+                .synced
+                .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_secs(300))
+    }
+
+    fn record_ok(&mut self, current: u64, now: Instant) {
+        self.fingerprint = current;
+        self.synced = Some(now);
+        self.failed = None;
+    }
+
+    fn record_err(&mut self, current: u64, now: Instant) {
+        let failures = match self.failed {
+            Some((fp, _, count)) if fp == current => count.saturating_add(1),
+            _ => 1,
+        };
+        self.failed = Some((current, now, failures));
+    }
+}
+
 static WATCH: Mutex<Watch> = Mutex::new(Watch {
     fingerprint: 0,
     synced: None,
+    failed: None,
 });
 static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SYNC: Mutex<()> = Mutex::new(());
 
 /// Panic-safe RAII guard ensuring `RUNNING` clears even if a sync panics.
 struct RunningGuard(&'static std::sync::atomic::AtomicBool);
@@ -612,24 +682,20 @@ pub fn watch(h: &Shared, roots: &Roots) {
     let Some(_running) = RunningGuard::acquire(&RUNNING) else {
         return;
     };
-    let current = butterpollo_win_io::library::in_background(|| fingerprint(&settings, roots));
-    let due = {
-        let watch = WATCH.lock().unwrap();
-        watch.fingerprint != current
-            || watch
-                .synced
-                .is_none_or(|at| at.elapsed() >= Duration::from_secs(300))
+    let Ok(_sync) = SYNC.try_lock() else {
+        return;
     };
+    let current = butterpollo_win_io::library::in_background(|| fingerprint(&settings, roots));
+    let now = Instant::now();
+    let due = WATCH.lock().unwrap().is_due(current, now);
     if due {
-        match sync(h) {
+        match sync_inner(h) {
             Ok(_) => {
-                let mut watch = WATCH.lock().unwrap();
-                watch.fingerprint = current;
-                watch.synced = Some(Instant::now());
+                WATCH.lock().unwrap().record_ok(current, Instant::now());
             }
             Err(error) => {
                 tracing::debug!(error = %format!("{error:#}"), "Steam auto-sync skipped");
-                WATCH.lock().unwrap().synced = Some(Instant::now());
+                WATCH.lock().unwrap().record_err(current, Instant::now());
             }
         }
     }
@@ -695,7 +761,7 @@ pub fn games(h: &Shared, appid: Option<u32>) -> Result<Value> {
         .iter()
         .filter(|g| appid.is_none_or(|id| id == g.appid))
         .map(|game| {
-            let cover = appid.and_then(|_| cover(h, game));
+            let cover = appid.and_then(|_| cover(h, game, &CoverBudget::single()));
             let path = |p: &Option<PathBuf>| p.as_ref().map(|p| p.to_string_lossy().into_owned());
             let importable = (!game.shortcut || settings.include_shortcuts)
                 && steam::importable(game, settings.include_tools);
@@ -728,12 +794,13 @@ pub fn games(h: &Shared, appid: Option<u32>) -> Result<Value> {
 }
 /// `/api/steam/launch`: start an installed game on this PC through Steam.
 pub fn launch(h: &Shared, appid: u32) -> Result<Value> {
-    let _transition = h.launch_transition.lock().unwrap();
     if crate::updater::installing(h) {
         bail!("Rubylight is installing an update");
     }
+    // Scan the Steam catalog off-lock so a slow HDD/large library never stalls
+    // `launch_transition` for clients or housekeeping.
     let settings = Settings::from_config(&h.config.read().unwrap());
-    let (_, discovery) = catalog(&settings)?;
+    let (_, discovery) = butterpollo_win_io::library::in_background(|| catalog(&settings))?;
     let Some(game) = discovery
         .games
         .iter()
@@ -746,6 +813,10 @@ pub fn launch(h: &Shared, appid: u32) -> Result<Value> {
         || steam::is_excluded(game, &settings.exclusions)
     {
         bail!("Steam app {appid} is excluded");
+    }
+    let _transition = h.launch_transition.lock().unwrap();
+    if crate::updater::installing(h) {
+        bail!("Rubylight is installing an update");
     }
     let environment = butterpollo_win_io::process::user_environment()?;
     butterpollo_win_io::process::Process::shell_detached(

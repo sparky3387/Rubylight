@@ -12,9 +12,33 @@
 #include <elf.h>
 #include "elf_soname_patcher.h"
 
+#include <cerrno>
+
+namespace {
+struct MappedLibGuard {
+    uint8_t *ptr = nullptr;
+    size_t size = 0;
+    ~MappedLibGuard() {
+        if (ptr && ptr != MAP_FAILED && size > 0)
+            munmap(ptr, size);
+    }
+};
+
+struct FdGuard {
+    int fd = -1;
+    ~FdGuard() {
+        if (fd >= 0)
+            close(fd);
+    }
+};
+}  // namespace
+
 bool elf_soname_patch(const char *libPath, int targetFd, const char *sonamePatch) {
+    if (!libPath || targetFd < 0 || !sonamePatch)
+        return false;
+
     struct stat libStat{};
-    if (stat(libPath, &libStat))
+    if (stat(libPath, &libStat) || libStat.st_size <= 0)
         return false;
 
     if (ftruncate(targetFd, libStat.st_size) == -1)
@@ -22,19 +46,33 @@ bool elf_soname_patch(const char *libPath, int targetFd, const char *sonamePatch
 
     // Map the memory so we can read our elf into it
     auto mappedLib{reinterpret_cast<uint8_t *>(mmap(nullptr, libStat.st_size, PROT_READ | PROT_WRITE, MAP_SHARED, targetFd, 0))};
-    if (!mappedLib)
+    if (mappedLib == MAP_FAILED)
         return false;
+    MappedLibGuard mappedGuard{mappedLib, static_cast<size_t>(libStat.st_size)};
 
-    int libFd{open(libPath, O_RDONLY)};
-    if (libFd == false)
+    int libFd{open(libPath, O_RDONLY | O_CLOEXEC)};
+    if (libFd < 0)
         return false;
+    FdGuard fdGuard{libFd};
 
     // Read lib elf into target file
-    if (read(libFd, mappedLib, libStat.st_size) != libStat.st_size)
-        return false;
+    size_t totalRead{0};
+    const auto fileSize{static_cast<size_t>(libStat.st_size)};
+    while (totalRead < fileSize) {
+        ssize_t n{read(libFd, mappedLib + totalRead, fileSize - totalRead)};
+        if (n < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (n == 0)
+            return false;
+        totalRead += static_cast<size_t>(n);
+    }
 
     // No longer needed
     close(libFd);
+    fdGuard.fd = -1;
 
     auto eHdr{reinterpret_cast<ElfW(Ehdr) *>(mappedLib)};
     auto sHdrEntries{reinterpret_cast<ElfW(Shdr) *>(mappedLib + eHdr->e_shoff)};

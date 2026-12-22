@@ -208,7 +208,7 @@ fn resolve_packet_size_probes_jumbo_for_android_default_1392_on_lan() {
                 Ok(passing.clone())
             },
         );
-        assert_eq!(probed_sizes, vec![8160, 1392]);
+        assert_eq!(probed_sizes, vec![8160]);
         assert_eq!(res, [8192, 0]);
 
         let fail_res = resolve_packet_size_values(

@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="settings_global_context">Mặc định cho tất cả PC. Mỗi PC có thể dùng cài đặt stream riêng.</string>
-    <string name="settings_changes_saved">Thay đổi được lưu tự động</string>
     <string name="settings_search_results">Kết quả tìm kiếm</string>
     <string name="settings_back_to_search">Quay lại kết quả tìm kiếm</string>
     <string name="settings_back_to_overview">Quay lại cài đặt</string>

@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">Theo độ mờ vùng</string>
     <string name="pad_zone_indicator_match_value">Khớp (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">Độ mờ cần điều khiển</string>
+    <string name="pad_preset_overwrite">Ghi đè</string>
+    <string name="pad_preset_overwrite_title">Ghi đè cấu hình sẵn</string>
+    <string name="pad_preset_overwrite_confirm">Thay thế \"%1$s\" bằng bố cục hiện tại? Phiên bản trước vẫn được giữ trong Lịch sử.</string>
+    <string name="pad_preset_overwrite_exists">Đã có cấu hình sẵn tên \"%1$s\". Thay thế bằng bố cục hiện tại? Phiên bản trước vẫn được giữ trong Lịch sử.</string>
+    <string name="pad_preset_save_as_new">Lưu thành bản mới</string>
+    <string name="pad_preset_history">Lịch sử (%1$d)</string>
+    <string name="pad_preset_history_title">Khôi phục phiên bản trước</string>
+    <string name="pad_preset_history_item">Phiên bản %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">Ngang</string>
+    <string name="pad_preset_history_portrait">Dọc</string>
+    <string name="pad_preset_undo_delete">Hoàn tác xóa \"%1$s\"</string>
 </resources>

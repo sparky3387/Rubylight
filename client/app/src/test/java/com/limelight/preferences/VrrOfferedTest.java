@@ -31,8 +31,9 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /**
- * Variable refresh rate is offered from Android 6 on, with or without ARR; where it isn't offered
- * (vrrOfferedOverride stands in for an older Android) it is greyed and reads as off.
+ * Variable refresh rate is offered only on Android 16+ displays that report ARR support;
+ * elsewhere it is hidden (both main and per-PC settings), reads as off, and preserves any
+ * previously saved choice if an ARR display is used later.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 36, application = Application.class,
@@ -68,22 +69,30 @@ public class VrrOfferedTest {
     }
 
     @Test
-    public void aScreenWithoutArrOffersVrrAtItsTopRateAndTheSavedChoiceHolds() {
+    public void aScreenWithoutArrDoesNotOfferOrActivateVrr() {
+        ArrDisplay.supported = false;
         prefs().edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
-        assertTrue(DisplayFrameRatePolicy.vrrOffered(RuntimeEnvironment.getApplication()));
-        assertTrue(PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).vrr);
-        assertFalse("the stream runs at the top rate, not on ARR",
-                DisplayFrameRatePolicy.useAdaptiveRefreshRate(36, true, false));
+        assertFalse(DisplayFrameRatePolicy.vrrOffered(RuntimeEnvironment.getApplication()));
+        assertFalse(PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).vrr);
+        try (ActivityController<HostStreamSettings> pc = openPc("no-arr-pc")) {
+            HostStreamSettings.SettingsFragment fragment = (HostStreamSettings.SettingsFragment)
+                    pc.get().getFragmentManager().findFragmentById(R.id.host_profile_settings);
+            assertNull("per-PC settings hides VRR on non-ARR displays", fragment.findPreference("vrr"));
+        }
+        assertTrue("saved choice stays intact for an ARR display",
+                prefs().getBoolean(PreferenceConfiguration.VRR_PREF_STRING, false));
     }
 
     @Test
     @Config(sdk = 35)
-    public void androidBefore16OffersVrr() {
-        assertTrue(DisplayFrameRatePolicy.vrrOffered(RuntimeEnvironment.getApplication()));
+    public void androidBefore16DoesNotOfferVrr() {
+        ArrDisplay.supported = true;
+        assertFalse(DisplayFrameRatePolicy.vrrOffered(RuntimeEnvironment.getApplication()));
     }
 
     @Test
     public void whereNotOfferedTheSettingIsHiddenAndPacingShows() {
+        ArrDisplay.supported = true;
         DisplayFrameRatePolicy.vrrOfferedOverride = false;
         prefs().edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
@@ -111,6 +120,7 @@ public class VrrOfferedTest {
 
     @Test
     public void whereNotOfferedAPcOrGameLayerCantTurnVrrOn() {
+        ArrDisplay.supported = true;
         DisplayFrameRatePolicy.vrrOfferedOverride = false;
         prefs().edit().putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, "balanced")
                 .putBoolean("checkbox_reduce_refresh_rate", true).commit();
@@ -174,6 +184,7 @@ public class VrrOfferedTest {
 
     @Test
     public void whereNotOfferedTheStoredChoiceIsKeptAndReadsAsOff() {
+        ArrDisplay.supported = true;
         DisplayFrameRatePolicy.vrrOfferedOverride = false;
         prefs().edit().putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true).commit();
         assertFalse(PreferenceConfiguration.readPreferences(RuntimeEnvironment.getApplication()).vrr);
@@ -192,5 +203,60 @@ public class VrrOfferedTest {
             StreamSettings.SettingsFragment display = SettingsStructureTest.open(controller.get(), "display");
             assertTrue(display.findPreference(PreferenceConfiguration.VRR_PREF_STRING).isEnabled());
         }
+    }
+
+    @Test
+    public void resolveVrrForDisplayFollowsOutputDisplayInBothDirectionsAndOnFallback() {
+        Application app = RuntimeEnvironment.getApplication();
+        Display display = app.getSystemService(android.view.WindowManager.class).getDefaultDisplay();
+
+        // ARR handset -> fixed external output: must disable VRR and restore user's pacing,
+        // reduce-refresh-rate, FPS, and launchRefreshRateX100.
+        ArrDisplay.supported = true;
+        prefs().edit()
+                .putBoolean(PreferenceConfiguration.VRR_PREF_STRING, true)
+                .putString(PreferenceConfiguration.FRAME_PACING_PREF_STRING, "balanced")
+                .putBoolean(PreferenceConfiguration.REDUCE_REFRESH_RATE_PREF_STRING, true)
+                .putString(PreferenceConfiguration.FPS_PREF_STRING, "60")
+                .commit();
+        PreferenceConfiguration config = PreferenceConfiguration.readPreferences(app);
+        assertTrue(config.vrr);
+        assertEquals(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY, config.framePacing);
+        assertFalse(config.reduceRefreshRate);
+        int requestedFps = config.fps;
+        int baseLaunchX100 = config.baseLaunchRefreshRateX100;
+        // Simulate VRR launch override before resolving against a fixed-refresh external display.
+        config.fps = 120;
+        config.launchRefreshRateX100 = 12000;
+        ArrDisplay.supported = false;
+        config.resolveVrrForDisplay(display, requestedFps);
+        assertFalse("fixed external output disables VRR", config.vrr);
+        assertEquals("restores Balanced pacing", PreferenceConfiguration.FRAME_PACING_BALANCED, config.framePacing);
+        assertTrue("restores reduceRefreshRate", config.reduceRefreshRate);
+        assertEquals("restores requested FPS", requestedFps, config.fps);
+        assertEquals("restores launchRefreshRateX100", baseLaunchX100, config.launchRefreshRateX100);
+
+        // Fixed handset -> ARR external output (and fallback back to fixed handset): saved VRR
+        // activates on the ARR output and reverts cleanly if presentation falls back.
+        ArrDisplay.supported = false;
+        PreferenceConfiguration reverse = PreferenceConfiguration.readPreferences(app);
+        assertFalse("activity display has no ARR", reverse.vrr);
+        assertTrue("saved VRR choice is preserved for ARR output", reverse.vrrRequested);
+        assertEquals(PreferenceConfiguration.FRAME_PACING_BALANCED, reverse.framePacing);
+        int reverseFps = reverse.fps;
+        ArrDisplay.supported = true;
+        reverse.resolveVrrForDisplay(display, reverseFps);
+        assertTrue("ARR external output activates saved VRR", reverse.vrr);
+        assertEquals(PreferenceConfiguration.FRAME_PACING_MIN_LATENCY, reverse.framePacing);
+        assertFalse(reverse.reduceRefreshRate);
+        // Simulate presentation fallback back to the fixed handset display.
+        reverse.fps = 120;
+        reverse.launchRefreshRateX100 = 12000;
+        ArrDisplay.supported = false;
+        reverse.resolveVrrForDisplay(display, reverseFps);
+        assertFalse("fallback to fixed handset disables VRR again", reverse.vrr);
+        assertEquals(PreferenceConfiguration.FRAME_PACING_BALANCED, reverse.framePacing);
+        assertTrue(reverse.reduceRefreshRate);
+        assertEquals(reverseFps, reverse.fps);
     }
 }

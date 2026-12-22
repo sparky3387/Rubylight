@@ -17,13 +17,13 @@
     <string name="startup_app_minimized">應用程式已最小化。請在電腦上將其還原，或結束工作階段後重新啟動。</string>
     <string name="startup_quit_failed">無法結束先前的工作階段。請在電腦上結束後再試一次。</string>
     <string name="startup_launch_failed">無法啟動應用程式。請確認它能在電腦上開啟，然後再試一次。</string>
-    <string name="applist_permission_required">這部裝置無法列出應用程式。請在電腦的網頁 UI 中，允許這部裝置列出應用程式。遊戲庫會自動重新整理。</string>
-    <string name="applist_load_failed">無法載入電腦的應用程式。請在電腦的設定或網頁 UI 中檢查其串流應用程式及這部裝置的應用程式清單權限。正在自動重試。</string>
+    <string name="applist_permission_required">在電腦的串流應用程式中允許此裝置查看應用程式清單，然後在這裡重新整理。</string>
+    <string name="applist_load_failed">無法載入媒體庫。請檢查電腦的串流應用程式與網路連線，然後再試一次。</string>
     <string name="host_profile_unsaved_title">要儲存串流設定嗎？</string>
     <string name="host_profile_unsaved_message">你對這部電腦串流設定所做的變更尚未儲存。在顯示模式對話方塊中確認的顯示模式會另外儲存。</string>
     <string name="host_profile_discard">捨棄變更</string>
     <string name="preset_replace_settings">這會以此預設組合的值取代解析度、影格速率、位元速率、影格調步、升頻、VRR 和效能設定。轉碼器和 HDR 選擇會維持不變。</string>
-    <string name="pair_otp_incorrect_pin">PIN 碼遭拒。請在電腦的網頁 UI 中產生新的一次性 PIN 碼，並檢查通關密語。</string>
+    <string name="pair_otp_incorrect_pin">PIN 碼遭拒。請在這台電腦上取得新的一次性 PIN 碼，再和對應的通關密語一起輸入。</string>
     <string name="pc_accessibility_actions">電腦動作</string>
     <string name="app_details">名稱：%1$s\n支援 HDR：%2$s\n應用程式 ID：%3$d</string>
     <string name="app_hdr_unknown">不明</string>

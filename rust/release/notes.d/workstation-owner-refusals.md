@@ -1,0 +1,1 @@
+- **Clearer Workstation PC checks (#332).** When Windows refuses to open the private desktop, Setup now identifies the failed step and suggests what to check. The host log records a short reason code without account names or file paths.

@@ -190,7 +190,11 @@ final class GameStreamLoops {
 
     DisplayManager.DisplayListener inputDisplayListener() {
         return new DisplayManager.DisplayListener() {
-            @Override public void onDisplayAdded(int displayId) {}
+            @Override public void onDisplayAdded(int displayId) {
+                // Nothing to do here: a display appearing mid-stream is handled by
+                // GameVideoOutput's external display listener (it switches the video to
+                // an already-chosen external output), registered beside this one.
+            }
             @Override public void onDisplayRemoved(int displayId) {
                 Display video = game.videoOutput.getVideoDisplay();
                 if (video.getDisplayId() == displayId) game.streamConnection.noteVideoDisplay(video, true);
@@ -199,6 +203,8 @@ final class GameStreamLoops {
                 }
             }
             @Override public void onDisplayChanged(int displayId) {
+                if (game.modernController != null) game.modernController.refreshGyro();
+                game.videoOutput.invalidateHdrCapabilitiesCache(displayId);
                 Display display = game.videoOutput.getVideoDisplay();
                 if (display.getDisplayId() == displayId) game.streamConnection.noteVideoDisplay(display, false);
                 if (game.conn != null && display.getDisplayId() == displayId) {
@@ -206,6 +212,9 @@ final class GameStreamLoops {
                     // Also fires when a foldable moves the stream to its other screen.
                     game.videoOutput.reportDisplayCaps();
                     game.videoOutput.onDisplayModesChanged();
+                    if (game.decoderRenderer != null) {
+                        game.decoderRenderer.onOutputDisplayChanged(display);
+                    }
                 }
             }
         };

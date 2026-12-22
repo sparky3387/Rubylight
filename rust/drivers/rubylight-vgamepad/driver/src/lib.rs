@@ -29,6 +29,7 @@ pub const STATUS_BUFFER_TOO_SMALL: wdk_sys::NTSTATUS = 0xC000_0023u32 as i32;
 pub const STATUS_INSUFFICIENT_RESOURCES: wdk_sys::NTSTATUS = 0xC000_009Au32 as i32;
 pub const STATUS_DEVICE_NOT_READY: wdk_sys::NTSTATUS = 0xC000_00A3u32 as i32;
 pub const STATUS_NOT_SUPPORTED: wdk_sys::NTSTATUS = 0xC000_00BBu32 as i32;
+pub const STATUS_INVALID_BUFFER_SIZE: wdk_sys::NTSTATUS = 0xC000_0206u32 as i32;
 
 #[inline]
 pub const fn nt_success(status: wdk_sys::NTSTATUS) -> bool {

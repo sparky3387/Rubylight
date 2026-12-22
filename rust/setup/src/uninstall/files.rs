@@ -28,6 +28,36 @@ pub(super) fn profile_note(root: &Path, left: &[PathBuf]) -> Option<String> {
         paths.join(", ")
     ))
 }
+/// Whether `name` names a copy setup moved aside from `root_name` itself:
+/// `Butterpollo.untrusted-<seconds>` beside `Butterpollo`.
+pub(super) fn is_untrusted_sibling(root_name: &str, name: &str) -> bool {
+    name.strip_prefix(root_name)
+        .is_some_and(|rest| rest.starts_with(".untrusted-"))
+}
+/// The `.untrusted-*` sibling folders of `root` (real folders only, beside
+/// it). A factory reset deletes the whole data folder, these copies of it
+/// included; anything else beside `root` is not setup's to delete.
+pub(super) fn untrusted_siblings(root: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(root_name)) = (root.parent(), root.file_name()) else {
+        return Vec::new();
+    };
+    let root_name = root_name.to_string_lossy();
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut siblings: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .is_some_and(|name| is_untrusted_sibling(&root_name, &name.to_string_lossy()))
+                && std::fs::symlink_metadata(path)
+                    .is_ok_and(|meta| !is_reparse_point(&meta) && meta.is_dir())
+        })
+        .collect();
+    siblings.sort();
+    siblings
+}
 /// Delete `root` for a factory reset, all but `keep` (files inside it).
 /// Every step is tried; what is still there afterwards is returned.
 pub(super) fn remove_profile(root: &Path, keep: &[PathBuf]) -> Vec<PathBuf> {
@@ -43,6 +73,10 @@ pub(super) fn remove_profile(root: &Path, keep: &[PathBuf]) -> Vec<PathBuf> {
 /// One file that cannot be deleted (open in an indexer or antivirus) stops
 /// `remove_dir_all`; the rest of that folder is then deleted one by one.
 pub(super) fn remove_profile_entries(root: &Path, keep: &[&PathBuf]) {
+    if std::fs::symlink_metadata(root).is_ok_and(|meta| is_reparse_point(&meta)) {
+        remove_link(root);
+        return;
+    }
     if keep.is_empty() && std::fs::remove_dir_all(root).is_ok() {
         return;
     }
@@ -59,7 +93,9 @@ pub(super) fn remove_profile_entries(root: &Path, keep: &[&PathBuf]) {
             .copied()
             .filter(|keep| keep.starts_with(&path))
             .collect();
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if std::fs::symlink_metadata(&path)
+            .is_ok_and(|meta| !is_reparse_point(&meta) && meta.is_dir())
+        {
             remove_profile_entries(&path, &inside);
         } else {
             // A link to a folder goes with remove_dir on Windows.
@@ -75,7 +111,7 @@ pub(super) fn remove_profile_entries(root: &Path, keep: &[&PathBuf]) {
 pub(super) fn leftovers(root: &Path, keep: &[&PathBuf], left: &mut Vec<PathBuf>) {
     match root.symlink_metadata() {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
-        Ok(metadata) if metadata.is_dir() => {}
+        Ok(metadata) if !is_reparse_point(&metadata) && metadata.is_dir() => {}
         _ => {
             left.push(root.to_path_buf());
             return;
@@ -94,7 +130,9 @@ pub(super) fn leftovers(root: &Path, keep: &[&PathBuf], left: &mut Vec<PathBuf>)
         if keep.contains(&&path) {
             continue;
         }
-        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        if std::fs::symlink_metadata(&path)
+            .is_ok_and(|meta| !is_reparse_point(&meta) && meta.is_dir())
+        {
             leftovers(&path, keep, left);
         } else {
             left.push(path);
@@ -160,13 +198,18 @@ pub(crate) fn remove_earlier_folder(install: &Path) {
 /// empty; a folder holding any file stays, with the folders above it. Links
 /// are not followed: an empty folder elsewhere is not ours.
 pub(super) fn remove_empty_folders(folder: &Path) {
-    if !std::fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_dir()) {
+    if !std::fs::symlink_metadata(folder)
+        .is_ok_and(|meta| !is_reparse_point(&meta) && meta.is_dir())
+    {
         return;
     }
     if let Ok(entries) = std::fs::read_dir(folder) {
         for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                remove_empty_folders(&entry.path());
+            let path = entry.path();
+            if std::fs::symlink_metadata(&path)
+                .is_ok_and(|meta| !is_reparse_point(&meta) && meta.is_dir())
+            {
+                remove_empty_folders(&path);
             }
         }
     }
@@ -220,13 +263,21 @@ pub(super) fn remove_package_with(
         }
     }
     // Drivers carried over from Vibepollo are not in the manifest; only the
-    // installer's own driver folders go, recognised by their script.
-    for folder in ["drivers\\display", "drivers\\gamepad"] {
-        let folder = install.join(folder);
-        if folder.join("install.ps1").is_file()
-            && let Ok(files) = files_in(&folder)
-        {
-            files.into_iter().for_each(&mut remove);
+    // installer's own driver folders go, recognised by their script. Verify
+    // neither `drivers` nor the child folder is a reparse point before recursing.
+    let drivers_root = install.join("drivers");
+    if std::fs::symlink_metadata(&drivers_root)
+        .is_ok_and(|meta| !is_reparse_point(&meta) && meta.is_dir())
+    {
+        for folder in ["drivers\\display", "drivers\\gamepad"] {
+            let folder = install.join(folder);
+            if std::fs::symlink_metadata(&folder)
+                .is_ok_and(|meta| !is_reparse_point(&meta) && meta.is_dir())
+                && folder.join("install.ps1").is_file()
+                && let Ok(files) = files_in(&folder)
+            {
+                files.into_iter().for_each(&mut remove);
+            }
         }
     }
     remove(install.join("manifest.json"));
@@ -259,7 +310,8 @@ pub(super) fn remove_leftover_folders(install: &Path, touched: &BTreeSet<PathBuf
         let mut folder = install.to_path_buf();
         let real = Path::new(legacy).components().all(|part| {
             folder.push(part);
-            std::fs::symlink_metadata(&folder).is_ok_and(|meta| meta.is_dir())
+            std::fs::symlink_metadata(&folder)
+                .is_ok_and(|meta| !is_reparse_point(&meta) && meta.is_dir())
         });
         if real {
             let _ = std::fs::remove_dir_all(&folder);
@@ -285,9 +337,15 @@ pub(super) const STAGING: &str = ".staging";
 /// A link there is removed itself, never followed; a file of that name stays.
 /// What can't go now (a file in use) is handed to `later`, as the package's
 /// files are, and every failure is logged.
+/// Whether `meta` is any Windows reparse point (symbolic link OR NTFS directory
+/// junction). `file_type().is_symlink()` is false for NTFS junctions on Windows.
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0 || meta.file_type().is_symlink()
+}
 pub(super) fn remove_staging(staging: &Path, later: &mut dyn FnMut(&Path)) {
     match std::fs::symlink_metadata(staging) {
-        Ok(meta) if meta.file_type().is_symlink() => remove_link(staging),
+        Ok(meta) if is_reparse_point(&meta) => remove_link(staging),
         // remove_dir_all removes the links inside without following them.
         Ok(meta) if meta.is_dir() => {
             if let Err(error) = std::fs::remove_dir_all(staging) {
@@ -317,19 +375,30 @@ pub(super) fn remove_link(link: &Path) {
     }
 }
 /// Hand every file in `folder` to `later`, then each folder that isn't empty
-/// by then, deepest first. A link is removed now or left: deleting it at a
-/// restart might follow it.
+/// by then, deepest first. A link or junction is removed now or left: deleting
+/// it at a restart (`MOVEFILE_DELAY_UNTIL_REBOOT`) might follow it.
 pub(super) fn remove_tree_later(folder: &Path, later: &mut dyn FnMut(&Path)) {
     match std::fs::read_dir(folder) {
         Ok(entries) => {
             for entry in entries {
-                match entry.and_then(|entry| Ok((entry.path(), entry.file_type()?))) {
-                    Ok((path, kind)) if kind.is_symlink() => remove_link(&path),
-                    Ok((path, kind)) if kind.is_dir() => remove_tree_later(&path, later),
-                    Ok((path, _)) => later(&path),
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        line(format!(
+                            "warning: listing {} failed: {error}",
+                            folder.display()
+                        ));
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                match std::fs::symlink_metadata(&path) {
+                    Ok(meta) if is_reparse_point(&meta) => remove_link(&path),
+                    Ok(meta) if meta.is_dir() => remove_tree_later(&path, later),
+                    Ok(_) => later(&path),
                     Err(error) => line(format!(
-                        "warning: listing {} failed: {error}",
-                        folder.display()
+                        "warning: reading {} failed: {error}",
+                        path.display()
                     )),
                 }
             }
@@ -347,10 +416,15 @@ pub(super) fn files_in(folder: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(folder)? {
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
-            files.extend(files_in(&entry.path())?);
+        let path = entry.path();
+        let meta = std::fs::symlink_metadata(&path)?;
+        if is_reparse_point(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
+            files.extend(files_in(&path)?);
         } else {
-            files.push(entry.path());
+            files.push(path);
         }
     }
     Ok(files)

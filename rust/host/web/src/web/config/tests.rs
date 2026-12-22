@@ -316,6 +316,10 @@ fn only_a_save_with_a_restart_bound_setting_asks_for_a_restart() {
             .unwrap()
     };
     assert!(!restart(json!({"phase_lock": false})));
+    assert!(restart(json!({"nvenc_latency_over_power": false})));
+    assert!(!restart(
+        json!({"nvenc_rate_control": "vbr", "amd_ltr_frames": 0})
+    ));
     // HEVC support changes the codecs only the startup probe advertises.
     assert!(restart(json!({"hevc_mode": "1"})));
     assert!(restart(json!({"phase_lock": false, "av1_mode": "1"})));
@@ -523,16 +527,21 @@ fn the_stream_preset_round_trips_without_saving_the_values_it_fills() {
     assert_eq!(shown["stream_preset"], "reference");
     // The preset's values are not written to the file, so changing the
     // preset later changes them; only the name is saved.
-    assert!(shown.get("amd_quality").is_none());
+    for key in ["amd_quality", "amd_max_frame_size", "nvenc_vbv_increase"] {
+        assert!(shown.get(key).is_none(), "{key}");
+    }
     let saved = Config::load(&host.config_path).unwrap();
     assert_eq!(saved.get("stream_preset", ""), "reference");
-    assert!(!saved.values.contains_key("amd_quality"));
+    for key in ["amd_quality", "amd_max_frame_size", "nvenc_vbv_increase"] {
+        assert!(!saved.values.contains_key(key), "{key}");
+    }
     // A manual value saves next to it and stays after the preset changes.
     handle(
         host,
         "PATCH",
         "/api/config",
-        &json!({"amd_quality": "quality", "stream_preset": "lowest_latency"}),
+        &json!({"amd_quality": "quality", "stream_preset": "lowest_latency",
+            "amd_max_frame_size": "4", "nvenc_vbv_increase": 50}),
     )
     .unwrap();
     let saved = Config::load(&host.config_path).unwrap();
@@ -561,6 +570,40 @@ fn the_stream_preset_round_trips_without_saving_the_values_it_fills() {
     let saved = Config::load(&host.config_path).unwrap();
     assert!(!saved.values.contains_key("stream_preset"));
     assert_eq!(saved.get("amd_quality", ""), "quality");
+    assert_eq!(saved.get("amd_max_frame_size", ""), "4");
+    assert_eq!(saved.integer("nvenc_vbv_increase", 0), 50);
+}
+
+#[test]
+fn encoder_choices_survive_a_host_restart_and_migrate_older_nvenc_names() {
+    let fixture = Fixture::new();
+    handle(
+        &fixture.host,
+        "PATCH",
+        "/api/config",
+        &json!({
+            "amd_ltr_frames": 0, "amd_rc": "qvbr", "nvenc_rate_control": "vbr",
+            "nvenc_force_split_encode": "driver_decides", "nvenc_enable_min_qp": true,
+            "nvenc_min_qp_hevc": 30
+        }),
+    )
+    .unwrap();
+    let host = Host::load(
+        fixture.host.directory.clone(),
+        fixture.host.assets.clone(),
+        None,
+    )
+    .unwrap();
+    let shown = handle(&host, "GET", "/api/config", &Value::Null).unwrap();
+    assert_eq!(shown["amd_ltr_frames"], 0);
+    assert_eq!(shown["amd_rc"], "qvbr");
+    assert_eq!(shown["nvenc_rate_control"], "vbr");
+    assert_eq!(shown["nvenc_split_encode"], "driver_decides");
+    assert_eq!(shown["nvenc_min_qp_h264"], 19);
+    assert_eq!(shown["nvenc_min_qp_hevc"], 30);
+    assert_eq!(shown["nvenc_min_qp_av1"], 23);
+    assert!(shown.get("nvenc_force_split_encode").is_none());
+    assert!(shown.get("nvenc_enable_min_qp").is_none());
 }
 
 #[test]
@@ -624,7 +667,7 @@ fn the_console_gets_settings_saved_under_an_earlier_name_under_the_current_one()
 }
 
 #[test]
-fn the_permanent_virtual_display_settings_are_dropped_without_a_warning() {
+fn the_permanent_virtual_display_settings_are_dropped_with_a_warning() {
     let fixture = Fixture::new();
     std::fs::write(
         &fixture.host.config_path,
@@ -647,7 +690,20 @@ fn the_permanent_virtual_display_settings_are_dropped_without_a_warning() {
     }
     assert_eq!(shown["future_setting_extra"], "kept");
     let warnings = host.warnings.snapshot();
-    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].code, "settings_retired");
+    for fragment in [
+        "dd_vdd_static_monitor_count 2 was removed",
+        "dd_virtual_display_permanent_count 1 was removed",
+    ] {
+        assert!(warnings[0].message.contains(fragment), "{warnings:?}");
+    }
+    assert!(
+        warnings[0]
+            .message
+            .contains("the setting was removed in an earlier release and is no longer read"),
+        "{warnings:?}"
+    );
     // The next save leaves them out, also when the console still sends one.
     handle(
         &host,

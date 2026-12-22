@@ -3,6 +3,8 @@ package com.limelight.binding.input.pad;
 import android.view.View;
 import android.view.animation.AnimationUtils;
 
+import com.limelight.ui.Motion;
+
 import java.util.Arrays;
 
 /**
@@ -83,7 +85,7 @@ final class PadPressAnimator {
         int held = PadPainter.heldParts(view.control, state, painter.facesSwapped());
         if (held == heldParts) return;
         long now = AnimationUtils.currentAnimationTimeMillis();
-        boolean visible = restingAlpha > 0, letGo = false;
+        boolean visible = restingAlpha > 0 && !Motion.reduced(view.getContext()), letGo = false;
         for (int i = 0; i < PadPainter.PARTS; i++) {
             boolean on = (held & 1 << i) != 0, was = (heldParts & 1 << i) != 0;
             if (on) {
@@ -94,6 +96,7 @@ final class PadPressAnimator {
                 letGo = true;
             } else if (was) {
                 state.press[i] = 0;
+                releasedAt[i] = 0;
             }
         }
         heldParts = held;

@@ -330,3 +330,47 @@ fn flat_pictures_and_mismatched_sizes_give_nothing() {
     let b = scene(64, 40, 0.0, 0.0, 0);
     assert_eq!(estimate(&a, &b), None);
 }
+
+#[test]
+fn measure_matches_zero_and_fractional_shift_with_stack_cells() {
+    let sample = |gx: i32, gy: i32| -> f32 {
+        let mut h = (gx as u32).wrapping_mul(0x9e37_79b1) ^ (gy as u32).wrapping_mul(0x85eb_ca77);
+        h ^= h >> 13;
+        h = h.wrapping_mul(0xc2b2_ae3d);
+        h ^= h >> 16;
+        (h & 0xff) as f32
+    };
+    let textured = |dx: f32, dy: f32, at_us: u64| -> Thumbnail {
+        let width = 128usize;
+        let height = 72usize;
+        let mut luma = Vec::with_capacity(width * height);
+        for y in 0..height {
+            for x in 0..width {
+                let fx = (x as f32 - dx) / 3.0;
+                let fy = (y as f32 - dy) / 3.0;
+                let x0 = fx.floor() as i32;
+                let y0 = fy.floor() as i32;
+                let tx = fx - x0 as f32;
+                let ty = fy - y0 as f32;
+                let a = sample(x0, y0) * (1.0 - tx) + sample(x0 + 1, y0) * tx;
+                let b = sample(x0, y0 + 1) * (1.0 - tx) + sample(x0 + 1, y0 + 1) * tx;
+                let v = a * (1.0 - ty) + b * ty;
+                luma.push(v.clamp(0.0, 255.0).round() as u8);
+            }
+        }
+        Thumbnail {
+            width,
+            height,
+            luma,
+            at_us,
+        }
+    };
+    let base = textured(0.0, 0.0, 0);
+    let moved = textured(2.25, -1.5, 16_667);
+    let mut scratch = Scratch::default();
+    let motion = measure(&base, &moved, None, &mut scratch)
+        .expect("textured pan should produce valid motion");
+    assert!((motion.dx - 2.25).abs() < 0.75, "dx={}", motion.dx);
+    assert!((motion.dy - (-1.5)).abs() < 0.75, "dy={}", motion.dy);
+    assert!(motion.cells.iter().filter(|cell| cell.is_some()).count() >= 4);
+}

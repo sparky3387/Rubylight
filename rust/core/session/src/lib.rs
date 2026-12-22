@@ -5,6 +5,7 @@
     clippy::undocumented_unsafe_blocks
 )]
 
+pub mod acl;
 pub mod audio_dsp_api;
 pub mod audio_scope;
 pub mod auto_lock;
@@ -34,12 +35,12 @@ pub mod library;
 pub mod log_analysis;
 pub mod log_redact;
 pub mod logfile;
+pub mod mcp_bridge;
 pub mod mic;
 pub mod migration;
 pub mod multiclient;
 pub mod native;
 pub mod network_path;
-pub mod neural;
 pub mod nucleus;
 pub mod pairing_popup;
 pub mod paths;
@@ -67,3 +68,24 @@ pub mod version;
 pub mod wake;
 pub mod webhook;
 pub mod webrtc;
+pub mod workstation;
+
+#[cfg(test)]
+pub(crate) fn test_cert(index: usize) -> String {
+    const CERTS: [&str; 4] = [
+        include_str!("../../crypto/testdata/test-client.pem"),
+        include_str!("../../crypto/testdata/test-other.pem"),
+        include_str!("../../crypto/testdata/test-host.pem"),
+        include_str!("../../crypto/testdata/moonlight-tv-client.pem"),
+    ];
+    CERTS[index % CERTS.len()].to_owned()
+}
+
+#[cfg(test)]
+pub(crate) fn test_identity() -> butterpollo_crypto::crypto::Identity {
+    butterpollo_crypto::crypto::Identity::from_pem(
+        include_str!("../../crypto/testdata/test-client.pem").to_owned(),
+        include_str!("../../crypto/testdata/test-client.key").to_owned(),
+    )
+    .unwrap()
+}

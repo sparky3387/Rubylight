@@ -3,10 +3,8 @@
 
 use jni::JNIEnv;
 use jni::objects::{JClass, JString};
-use jni::sys::{jint, jintArray, jlong, jstring};
-use nightjar_core::mdns::{
-    CandidateKey, MdnsDiscoveryTracker, ProbeDecision, select_ipv6_strings,
-};
+use jni::sys::{JNI_TRUE, jboolean, jint, jintArray, jlong, jstring};
+use nightjar_core::mdns::{CandidateKey, MdnsDiscoveryTracker, ProbeDecision, select_ipv6_strings};
 
 use crate::http::new_jstring;
 use crate::slab::Slab;
@@ -78,13 +76,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_mdns
         best.map_or(-1, |i| i as jint),
         local.map_or(-1, |i| i as jint),
     ];
-    let Ok(arr) = env.new_int_array(2) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_int_array_region(&arr, 0, &out).is_err() {
-        return std::ptr::null_mut();
-    }
-    arr.into_raw()
+    crate::bridge::new_int_array(&env, &out)
 }
 
 #[unsafe(no_mangle)]
@@ -118,7 +110,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_mdns
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_mdnsMarkAnswered(
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_mdnsFinishCandidate(
     mut env: JNIEnv,
     _: JClass,
     handle: jlong,
@@ -126,6 +118,8 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_mdns
     port: jint,
     local_addr: JString,
     v6_addr: JString,
+    generation: jlong,
+    answered: jboolean,
 ) {
     let Some(tracker) = TRACKERS.get(handle) else {
         return;
@@ -139,7 +133,22 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_mdns
         local: jstr(&mut env, &local_addr),
         v6: jstr(&mut env, &v6_addr),
     };
-    tracker.mark_answered(candidate);
+    tracker.finish_candidate(candidate, generation.max(0) as u64, answered == JNI_TRUE);
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_mdnsServiceLost(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    name: JString,
+    generation: jlong,
+) {
+    if let Some(tracker) = TRACKERS.get(handle)
+        && let Some(name) = jstr(&mut env, &name)
+    {
+        tracker.service_lost(&name, generation.max(0) as u64);
+    }
 }
 
 #[unsafe(no_mangle)]

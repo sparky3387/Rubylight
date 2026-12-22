@@ -200,14 +200,39 @@ public class RecentStreamRowTest {
         renderer.cleanup();
         String section = RecentStreams.section();
         for (String part : new String[] {"out 10 rendered 4", "| pacing balanced (release passes as outputs came out 2700, " +
-                "outputs queued for vsync 3), PC frame times off, timed to your screen on, report batches 2650, ARR screen on, " +
+                "outputs queued for vsync 3), PC frame times off, client phase reporting on (host steering unconfirmed), report batches 2650, ARR screen on, " +
                 "VRR off, vsync ",
                 "| dropped catch_up 2, replaced 1, other 3 |"}) {
             assertTrue(part + " in " + section, section.contains(part));
         }
         String log = com.limelight.LimeLog.getRedactedLog();
         assertTrue(log, log.contains("Stream summary: "));
+        assertTrue(log, log.contains("client phase reporting on (host steering unconfirmed), report batches 2650"));
         assertTrue(log, log.contains("| dropped catch_up 2, replaced 1, other 3 |"));
+    }
+
+    @Test
+    public void adaptiveDisplayReleaseTakesPrecedenceOverEarlierReportBatches() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        renderer.prefs.phaseLock = true;
+        renderer.prefs.vrr = true;
+        renderer.outputHasArrSupport = true;
+        renderer.hostPhaseLock = true;
+        renderer.phaseReports = 42;
+        renderer.cleanup();
+        String section = RecentStreams.section();
+        assertTrue(section, section.contains("client phase reporting off (adaptive screen), report batches 42"));
+    }
+
+    @Test
+    public void theRowSaysWhenPhaseLockIsOffInSettings() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        PreferenceConfiguration prefs = ReflectionHelpers.getField(renderer, "prefs");
+        prefs.phaseLock = false;
+        ReflectionHelpers.setField(renderer, "hostPhaseLock", false);
+        renderer.cleanup();
+        String section = RecentStreams.section();
+        assertTrue(section, section.contains("client phase reporting off (off in settings), report batches 0"));
     }
 
     @Test
@@ -232,7 +257,7 @@ public class RecentStreamRowTest {
         ReflectionHelpers.setField(renderer, "numFramesOut", 0);
         renderer.cleanup();
         String section = RecentStreams.section();
-        assertTrue(section, section.contains("| pacing lowest latency, PC frame times off, timed to your screen off (other PC), report batches 0"));
+        assertTrue(section, section.contains("| pacing lowest latency, PC frame times off, client phase reporting off (other PC), report batches 0"));
         assertFalse("no Vulkan renderer", section.contains("Vulkan renderer"));
         assertTrue(section, section.contains("| dropped none |"));
     }
@@ -296,6 +321,172 @@ public class RecentStreamRowTest {
         String section = RecentStreams.section();
         assertTrue(section, section.contains("HDR off full range"));
         assertTrue(section, section.contains("output 2944x1840 color 2130708361 standard 1 transfer 3 range 2"));
+    }
+
+    @Test
+    public void theRowIncludesHostFrameTimeSummaryAfterStop() {
+        stream("AFTNE4E43F", "c2.mtk.hevc.decoder", 512);
+        ReflectionHelpers.setField(renderer, "hostFrameTimes", true);
+        HostFrameClock clock = new HostFrameClock(new HostFrameClock.Bridge() {
+            boolean running;
+            @Override public void start(int minIntervalUs, boolean adaptive) { running = true; }
+            @Override public void stop() { running = false; }
+            @Override public void reset() { }
+            @Override public boolean schedule(long hostUs, long readyNs, long[] out) {
+                out[0] = readyNs + 5_000_000L;
+                out[1] = 5_000;
+                out[2] = -1;
+                return true;
+            }
+            @Override public boolean stats(long[] out) {
+                if (!running) return false;
+                out[0] = 2;
+                out[1] = 1;
+                out[2] = -1;
+                return true;
+            }
+            @Override public boolean offset(long[] out) { return false; }
+            @Override public void probe() { }
+            @Override public boolean scheduleOnGrid(long hostUs, long readyNs, long anchorNs, long intervalNs,
+                    long leadNs, long slackNs, long[] out) {
+                out[0] = readyNs + 2_000_000L;
+                out[1] = anchorNs + intervalNs;
+                out[2] = 1;
+                out[3] = 1;
+                out[4] = 2_000;
+                out[5] = -1;
+                out[6] = 1_500;
+                return true;
+            }
+            @Override public void observe(long hostUs) { }
+            @Override public int contentRate() { return 0; }
+        }, 60_000);
+        clock.start(120, true, false);
+        clock.onQueued(1_000, 90_000_000L);
+        clock.onQueued(1_001, 90_011_111L);
+        clock.presentNs(1_000, 1_000_000_000L);
+        clock.presentOnGrid(1_001, 1_011_111_000L, 1_000_000_000L, 8_333_333L, 2_000_000L, 0L,
+                new HostFrameClock.GridPlan());
+        ReflectionHelpers.setField(renderer, "hostFrameClock", clock);
+        renderer.cleanup();
+        String section = RecentStreams.section();
+        assertTrue(section, section.contains("PC frame times on (avg hold 3.5 ms, late 1/2),"));
+    }
+
+    @Test
+    public void diagnosticSummaryAndVendorStatusReportRealState() {
+        stream("TCL-MT9689", "c2.mtk.hevc.decoder", 512);
+        // Healthy SDR limited BT.709 with listener active reports nothing.
+        MediaFormat good = MediaFormat.createVideoFormat("video/raw", 3840, 2160);
+        good.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_LIMITED);
+        good.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
+        good.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO);
+        ReflectionHelpers.setField(renderer, "outputFormat", good);
+        ReflectionHelpers.setField(renderer.session, "frameRenderedListenerSet", true);
+        assertEquals("", renderer.diagnosticSummary());
+        assertEquals("on", MediaCodecOverlayReport.describeVendor(renderer));
+
+        // Vulkan on MediaTek reports vendor off (vulkan), never falsely on, and beats a cached hang.
+        ReflectionHelpers.setField(renderer.session, "vendorLowLatencyOffReason", "vulkan");
+        ReflectionHelpers.setField(renderer, "fullRangeFallbackAttempted", true);
+        ReflectionHelpers.setField(renderer, "fullRangeVulkanPending", true);
+        assertEquals("off (vulkan)", MediaCodecOverlayReport.describeVendor(renderer));
+        assertFalse(renderer.diagnosticSummary().contains("Vulkan is drawing"));
+        assertFalse(renderer.diagnosticSummary().contains("full color range"));
+
+        ReflectionHelpers.setField(renderer.session, "vendorLowLatencyOffReason", "setting");
+        assertEquals("off (setting)", MediaCodecOverlayReport.describeVendor(renderer));
+        assertTrue(renderer.diagnosticSummary().contains("MediaTek decoder tuning = Off"));
+        assertFalse(renderer.diagnosticSummary().contains("debug.nightjar.mtk_preset"));
+
+        ReflectionHelpers.setField(renderer.session, "vendorLowLatencyOffReason", "override");
+        assertTrue(renderer.diagnosticSummary().contains("debug.nightjar.mtk_preset"));
+
+        ReflectionHelpers.setField(renderer.session, "vendorLowLatencyOffReason", "hevc_off");
+        assertTrue(renderer.diagnosticSummary().contains("HEVC low-latency flags disabled"));
+
+        ReflectionHelpers.setField(renderer.session, "vendorLowLatencyOffReason", "fallback");
+        assertTrue(renderer.diagnosticSummary().contains("configure fallback"));
+
+        // Unspecified color-standard (0) and transfer (0) are ignored, not flagged as mismatches.
+        ReflectionHelpers.setField(renderer.session, "vendorLowLatencyOffReason", null);
+        MediaFormat unspecified = MediaFormat.createVideoFormat("video/raw", 3840, 2160);
+        unspecified.setInteger(MediaFormat.KEY_COLOR_STANDARD, 0);
+        unspecified.setInteger(MediaFormat.KEY_COLOR_TRANSFER, 0);
+        ReflectionHelpers.setField(renderer, "outputFormat", unspecified);
+        assertEquals("", renderer.diagnosticSummary());
+
+        // HDR PQ vs HLG transfer mismatch, BT.2020 standard mismatch, and HDR range mismatch are surfaced;
+        // Dolby Vision stays separate.
+        ReflectionHelpers.setField(renderer, "currentHdrMode", Boolean.TRUE);
+        ReflectionHelpers.setField(renderer, "announcedHdrFormat", HdrFormatPolicy.PQ);
+        MediaFormat hlgMismatch = MediaFormat.createVideoFormat("video/raw", 3840, 2160);
+        hlgMismatch.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_HLG);
+        hlgMismatch.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709);
+        hlgMismatch.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL);
+        ReflectionHelpers.setField(renderer, "outputFormat", hlgMismatch);
+        String hdrSummary = renderer.diagnosticSummary();
+        assertTrue(hdrSummary, hdrSummary.contains("PQ (ST 2084)"));
+        assertTrue(hdrSummary, hdrSummary.contains("HLG"));
+        assertTrue(hdrSummary, hdrSummary.contains("HDR stream expects BT.2020"));
+        assertTrue(hdrSummary, hdrSummary.contains("requested HDR limited range"));
+        ReflectionHelpers.setField(renderer, "dolbyVisionActive", true);
+        assertEquals("", renderer.diagnosticSummary());
+        ReflectionHelpers.setField(renderer, "dolbyVisionActive", false);
+        ReflectionHelpers.setField(renderer, "currentHdrMode", Boolean.FALSE);
+
+        // Output mismatch + dead callback listener are both surfaced.
+        ReflectionHelpers.setField(renderer.session, "vendorLowLatencyOffReason", "vulkan");
+        MediaFormat mismatch = MediaFormat.createVideoFormat("video/raw", 3840, 2160);
+        mismatch.setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL);
+        mismatch.setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT601_NTSC);
+        mismatch.setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_ST2084);
+        ReflectionHelpers.setField(renderer, "outputFormat", mismatch);
+        ReflectionHelpers.setField(renderer.session, "frameRenderedListenerSet", false);
+        String summary = renderer.diagnosticSummary();
+        assertTrue(summary, summary.contains("full range"));
+        assertTrue(summary, summary.contains("BT.601 NTSC"));
+        assertTrue(summary, summary.contains("PQ (ST 2084)"));
+        assertTrue(summary, summary.contains("OnFrameRendered"));
+
+        renderer.cleanup();
+        assertTrue(RecentStreams.section(), RecentStreams.section().contains("vendor off (vulkan)"));
+    }
+
+    @Test
+    public void vendorStatusReflectsRealSessionConfigureOutcomes() {
+        // Software decoder with no applicable vendor keys succeeds on try 0 as "none", not "fallback".
+        stream("TCL-MT9689", "c2.android.hevc.decoder", 512);
+        MediaCodecInfo swInfo = MediaCodecInfoBuilder.newBuilder().setName("c2.android.hevc.decoder").build();
+        boolean swVendor = renderer.session.prepareVendorLowLatency(swInfo, "video/hevc");
+        MediaFormat swFmt = MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+        renderer.session.recordTryKeys(swFmt, swInfo, "video/hevc", 0, swVendor, null);
+        renderer.session.onConfigureTrySucceeded(swInfo, "video/hevc", swFmt, 0, false, false);
+        assertEquals("off (none)", MediaCodecOverlayReport.describeVendor(renderer));
+        assertFalse(renderer.diagnosticSummary().contains("configure fallback"));
+
+        // MediaTek decoder with Settings = Off reports "setting" (not "override" or "fallback").
+        renderer.prefs.mtkLowLatencyMode = PreferenceConfiguration.MTK_LOW_LATENCY_OFF;
+        MediaCodecInfo mtkInfo = MediaCodecInfoBuilder.newBuilder().setName("c2.mtk.hevc.decoder").build();
+        boolean mtkVendor = renderer.session.prepareVendorLowLatency(mtkInfo, "video/hevc");
+        MediaFormat mtkOffFmt = MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+        renderer.session.recordTryKeys(mtkOffFmt, mtkInfo, "video/hevc", 0, mtkVendor, null);
+        renderer.session.onConfigureTrySucceeded(mtkInfo, "video/hevc", mtkOffFmt, 0, false, false);
+        assertEquals("off (setting)", MediaCodecOverlayReport.describeVendor(renderer));
+        assertTrue(renderer.diagnosticSummary().contains("MediaTek decoder tuning = Off"));
+
+        // MediaTek decoder that asked for vendor keys on try 0 and succeeded without them on try 3 reports "fallback".
+        renderer.prefs.mtkLowLatencyMode = PreferenceConfiguration.MTK_LOW_LATENCY_AUTO;
+        boolean mtkVendorOn = renderer.session.prepareVendorLowLatency(mtkInfo, "video/hevc");
+        MediaFormat try0 = MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+        MediaCodecSession.lowLatencyOptions(try0, mtkInfo, 0, renderer.prefs, mtkVendorOn);
+        java.util.List<String> firstKeys = renderer.session.recordTryKeys(try0, mtkInfo, "video/hevc", 0, mtkVendorOn, null);
+        MediaFormat try3 = MediaFormat.createVideoFormat("video/hevc", 1920, 1080);
+        MediaCodecSession.lowLatencyOptions(try3, mtkInfo, 3, renderer.prefs, mtkVendorOn);
+        renderer.session.recordTryKeys(try3, mtkInfo, "video/hevc", 3, mtkVendorOn, firstKeys);
+        renderer.session.onConfigureTrySucceeded(mtkInfo, "video/hevc", try3, 3, false, false);
+        assertEquals("off (fallback)", MediaCodecOverlayReport.describeVendor(renderer));
+        assertTrue(renderer.diagnosticSummary().contains("configure fallback"));
     }
 
     @Test

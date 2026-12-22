@@ -36,7 +36,7 @@ controller to its own device. This enables two modes:
 
 ![A running co-op game on Home: Player 1 on Living room PC playing, Player 2 on Retroid Pocket 5 away and keeping the slot for 1:24, two free slots, and Let Bedroom TV join.](media/showcase/coop-home.png)
 
-Co-op and background streams need the host to run as the Windows service
+Co-op and helper-based background streams need the host to run as the Windows service
 (the installer's default), because Nucleus Co-op runs as the signed-in user;
 a portable host refuses these launches and says why. They accept controllers
 only. Co-op, hub handlers and games that need administrator rights also need
@@ -49,13 +49,19 @@ the [hardware matrix](hardware-matrix.md) records the tested configurations.
 
 ## Background streams
 
-Nucleus Co-op is the only background mode: there is nothing to choose. A
-device asks for a background stream as before: **Devices → (device) → Play in
-the background** (`background_stream`) or **Games → (game) → Behavior →
-Stream in the background** (`background-stream`). Either one runs the app as a
-Nucleus Co-op session of its own with one player, and the host log says once
-that background streams run through Nucleus Co-op. Only the device that
-started it can return to it; nobody else can join a background stream.
+The [default background game mode](configuration.md#background-streaming)
+is **Workstation**. It is unavailable in this build because Rubylight
+cannot verify that game audio and controllers stay separate. Rubylight
+explains the problem and leaves the game closed. It never switches modes
+automatically. [Workstations](everyday-use.md#workstations) describes the
+separate permissions and readiness checks.
+
+To use the helper described here, select **All settings → Games → Play together →
+Background game mode → Co-op helper** on the PC and save. Enable **Devices →
+(device) → Play in the background** (`background_stream`) or **Games → (game) →
+Behavior → Stream in the background** (`background-stream`). Either flag
+requests a private one-player session. Only the device that started it can
+return to it.
 
 The stream carries only the game's sound ([Game-only
 audio](configuration.md#game-only-audio)). The game plays on a virtual
@@ -245,16 +251,17 @@ administrator only into a separate account, which Rubylight never starts
 Nucleus Co-op as. **Open Nucleus Co-op on this PC** also needs an account
 Windows elevates; the panel says so before you press it, in the same words.
 
-A `background_mode` line that an earlier build wrote (`auto`,
-`child_session` or `virtual_display`) becomes `nucleus`, and the host log
-says so once. A value that is no mode at all refuses background launches and
-says why.
+Older versions sometimes wrote `background_mode = nucleus` automatically.
+Rubylight now reports the change once and moves that value, `auto`,
+`child_session` and `virtual_display` to `workstation`. To keep using the
+helper, select **Co-op helper** once after upgrading. Saving this choice
+writes `background_mode = coop_helper`. Unknown values block the launch
+and show a message.
 
-Background streaming in a Windows child session was removed: Windows signs a
-child session in only with a Windows password, and a Microsoft account that
-uses only Windows Hello has none. On a PC where a development build set it
-up, the host puts the Windows settings back at its start and deletes the
-password that build saved; if that fails, **Troubleshoot** (under **Advanced**
+The old child session setup stored a Windows password. Workstation never
+uses that password. On a PC where a development build set it up, Rubylight
+restores the original Windows settings at startup and deletes the saved
+password. If that fails, **Troubleshoot** (under **Advanced**
 in the console's sidebar) says why and offers **Restore again**.
 
 ## Installing Nucleus Co-op
@@ -302,8 +309,8 @@ session first.
 The panels show the state with the host's reason. Saving the folder under
 **Settings** checks it the same way and refuses the whole save with the
 reason. A `nucleus_path` written into `sunshine.conf` by hand is checked at
-each launch: while Nucleus Co-op isn't set up, or its folder is refused, co-op and
-background launches answer 503 and **Open Nucleus Co-op on this PC** is
+each launch. While Nucleus Co-op isn't set up, or its folder is refused, co-op and
+helper-based background launches answer 503 and **Open Nucleus Co-op on this PC** is
 refused, each with the reason. Sessions turn Nucleus Co-op's own folder check
 off, but the window **Open Nucleus Co-op on this PC** opens may warn about a
 folder under `C:\Program Files`; that warning doesn't apply here.

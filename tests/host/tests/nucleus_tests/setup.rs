@@ -46,12 +46,19 @@ pub(crate) fn background(
     client: &Client,
     config: &Config,
 ) -> Result<Seat, Refusal> {
+    // These are explicit helper tests. Leave any supplied mode, even
+    // an invalid/empty one, intact for the provider selection tests.
+    let mut helper = config.clone();
+    helper
+        .values
+        .entry("background_mode".into())
+        .or_insert_with(|| "coop_helper".into());
     registry.admit(Admission {
         launch,
         client,
         game: Game::Background(app),
         size: (1280, 720),
-        config,
+        config: &helper,
         warnings: Default::default(),
         release_parked: &|| Ok(()),
         instances: None,

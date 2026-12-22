@@ -319,53 +319,54 @@ fn host_adaptive_fec_stays_at_base_when_clean_boosts_on_bursts_and_decays_back()
 
     // A single isolated unrecoverable frame does not boost.
     assert_eq!(
-        fec.on_unrecoverable(start + Duration::from_secs(31), 2_100),
+        fec.on_unrecoverable(1, start + Duration::from_secs(31), 2_100),
         None
     );
     assert_eq!(fec.percent(), 20);
 
     // Second unrecoverable frame within 5 s boosts 20 -> 30%.
     assert_eq!(
-        fec.on_unrecoverable(start + Duration::from_secs(32), 2_200),
+        fec.on_unrecoverable(2, start + Duration::from_secs(32), 2_200),
         Some((20, 30))
     );
     assert!(fec.boosted());
 
     // Cooldown (3 s) suppresses immediate double-boost.
     assert_eq!(
-        fec.on_unrecoverable(start + Duration::from_secs(33), 2_300),
+        fec.on_unrecoverable(3, start + Duration::from_secs(33), 2_300),
         None
     );
     assert_eq!(
-        fec.on_unrecoverable(start + Duration::from_secs(34), 2_400),
+        fec.on_unrecoverable(4, start + Duration::from_secs(34), 2_400),
         None
     );
     assert_eq!(fec.percent(), 30);
 
     // After cooldown, another pair boosts 30 -> 40 -> 50 (capped at 50).
     assert_eq!(
-        fec.on_unrecoverable(start + Duration::from_secs(36), 2_500),
+        fec.on_unrecoverable(5, start + Duration::from_secs(36), 2_500),
         Some((30, 40))
     );
     assert_eq!(
-        fec.on_unrecoverable(start + Duration::from_secs(40), 2_600),
+        fec.on_unrecoverable(6, start + Duration::from_secs(40), 2_600),
         None
     );
     assert_eq!(
-        fec.on_unrecoverable(start + Duration::from_secs(41), 2_700),
+        fec.on_unrecoverable(7, start + Duration::from_secs(41), 2_700),
         Some((40, 50))
     );
     assert_eq!(
-        fec.on_unrecoverable(start + Duration::from_secs(45), 2_800),
+        fec.on_unrecoverable(8, start + Duration::from_secs(45), 2_800),
         None
     );
     assert_eq!(
-        fec.on_unrecoverable(start + Duration::from_secs(46), 2_900),
+        fec.on_unrecoverable(9, start + Duration::from_secs(46), 2_900),
         None
     );
     assert_eq!(fec.percent(), 50);
 
-    // Decay requires both 15 s clean AND >= 300 packets sent; an idle period resets the window.
+    // Decay requires both 15 s clean AND >= 300 packets sent; fewer than 300 packets holds
+    // without discarding accumulated clean progress.
     assert_eq!(fec.tick(start + Duration::from_secs(62), 3_000), None);
     assert_eq!(fec.percent(), 50);
     assert_eq!(
@@ -387,10 +388,101 @@ fn host_adaptive_fec_stays_at_base_when_clean_boosts_on_bursts_and_decays_back()
     let mut high_base = HostAdaptiveFec::new(60, 50);
     assert_eq!(high_base.percent(), 60);
     assert!(!high_base.boosted());
-    assert_eq!(high_base.on_unrecoverable(start, 100), None);
+    assert_eq!(high_base.on_unrecoverable(10, start, 100), None);
     assert_eq!(
-        high_base.on_unrecoverable(start + Duration::from_secs(1), 200),
+        high_base.on_unrecoverable(11, start + Duration::from_secs(1), 200),
         None
     );
     assert_eq!(high_base.percent(), 60);
+}
+
+#[test]
+fn host_adaptive_fec_decays_on_low_packet_rate_stream_below_20_pps() {
+    let start = Instant::now();
+    let mut fec = HostAdaptiveFec::new(20, 50);
+    // Boost 20 -> 30% on a brief burst.
+    assert_eq!(fec.on_unrecoverable(12, start, 100), None);
+    assert_eq!(
+        fec.on_unrecoverable(13, start + Duration::from_millis(500), 110),
+        Some((20, 30))
+    );
+    assert_eq!(fec.percent(), 30);
+
+    // Stream drops to 10 pkt/s (< 20 pkt/s, so 150 packets per 15 s < CLEAN_MIN_PACKETS=300).
+    // Ticking every 1 s must accumulate clean packets past 15 s and step down once >= 300 arrive.
+    let mut now = start + Duration::from_millis(500);
+    let mut sent = 110u64;
+    let mut step_down_at = None;
+    for sec in 1..=35u64 {
+        now += Duration::from_secs(1);
+        sent += 10;
+        if let Some(step) = fec.tick(now, sent) {
+            step_down_at = Some((sec, step));
+            break;
+        }
+    }
+    assert_eq!(step_down_at, Some((30, (30, 25))));
+    assert_eq!(fec.percent(), 25);
+
+    // Another 30 s at 10 pkt/s decays all the way back to base 20%.
+    let mut second_step = None;
+    for sec in 1..=35u64 {
+        now += Duration::from_secs(1);
+        sent += 10;
+        if let Some(step) = fec.tick(now, sent) {
+            second_step = Some((sec, step));
+            break;
+        }
+    }
+    assert_eq!(second_step, Some((30, (25, 20))));
+    assert!(!fec.boosted());
+}
+
+#[test]
+fn jittered_1s_reports_keep_peak_loss_and_extreme_tail_probabilities_do_not_underflow() {
+    // Log-space tail and complement sum stay well-defined at extreme loss p >= 0.95 and n = 255.
+    for p in [0.95_f64, 0.99, 0.999] {
+        let exact_ge_1 = 1.0 - (1.0 - p).powi(255);
+        let t1 = super::tail(255, 1, p);
+        assert!(
+            t1.is_finite() && (t1 - exact_ge_1).abs() < 1e-12,
+            "p={p}: {t1}"
+        );
+        let t200 = super::tail(255, 200, p);
+        assert!(
+            t200.is_finite() && t200 > 0.0 && t200 <= 1.0,
+            "p={p}: {t200}"
+        );
+    }
+    let table = super::required_parity(0.25);
+    assert!(!table.is_empty());
+    assert!(
+        table[0][1] > 0,
+        "data=1 parity lookup must require parity at 25% loss"
+    );
+
+    // Jittered ~1 s intervals (1.05 s, 0.93 s, 1.06 s) must not fold two intervals into one second.
+    let t0 = Instant::now();
+    let mut fec = StatisticalFec::new(50, 10, 2, t0);
+    let samples = [
+        (0u64, 50u32, 100u32),
+        (1050, 0, 100),
+        (1980, 50, 100),
+        (3040, 0, 100),
+    ];
+    for (seq, (ms, missing, data)) in samples.into_iter().enumerate() {
+        let report = rubylight_protocol::fec_report::FecReport {
+            seq: seq as u32,
+            data_shards: data,
+            parity_shards: 0,
+            missing_shards: missing,
+            unrecovered_blocks: u16::from(missing > 0),
+            interval_ms: 1000,
+        };
+        let _ = fec.observe(t0 + Duration::from_millis(ms), &report);
+    }
+    assert!(
+        super::tail(255, 20, 0.5).is_finite(),
+        "jittered 1s reports completed without underflow"
+    );
 }

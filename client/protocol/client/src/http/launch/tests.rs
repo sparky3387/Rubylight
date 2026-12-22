@@ -1,4 +1,4 @@
-use super::super::capabilities::{Availability, Reason};
+use super::super::capabilities::{Availability, Family, Reason};
 use super::super::serverinfo::{ServerInfo, tests::RUBYLIGHT};
 use super::*;
 
@@ -228,7 +228,10 @@ fn launch_curtain_is_asked_only_of_a_host_that_offers_it_for_a_picture() {
     );
     // Remote Input and Remote Monitor show no game's start.
     for role in [AppRole::InputOnly, AppRole::RemoteMonitor] {
-        let launch = LaunchRequest { role, ..asked.clone() };
+        let launch = LaunchRequest {
+            role,
+            ..asked.clone()
+        };
         assert!(!launch.query(&offered, false).contains("rlLaunchCurtain"));
     }
     // A host without the setting on, and every other host, get exactly today's query.
@@ -240,10 +243,7 @@ fn launch_curtain_is_asked_only_of_a_host_that_offers_it_for_a_picture() {
 
 #[test]
 fn party_audio_is_asked_when_serverinfo_advertises_version_even_without_native_caps() {
-    let xml = RUBYLIGHT.replace(
-        "</root>",
-        "<PartyAudioVersion>1</PartyAudioVersion></root>",
-    );
+    let xml = RUBYLIGHT.replace("</root>", "<PartyAudioVersion>1</PartyAudioVersion></root>");
     // XML-only capabilities (matching Android preflight before `/capabilities` merge):
     // `Feature::PartyAudio` is still Unknown until native `audio.party` is merged, yet
     // `rlPartyAudio=1` must go out on `/launch` so the host advertises `0x554C` in DESCRIBE.
@@ -261,7 +261,10 @@ fn party_audio_is_asked_when_serverinfo_advertises_version_even_without_native_c
             .replace("&corever=1", "&rlPartyAudio=1&corever=1")
     );
     for role in [AppRole::InputOnly, AppRole::RemoteMonitor] {
-        let launch = LaunchRequest { role, ..asked.clone() };
+        let launch = LaunchRequest {
+            role,
+            ..asked.clone()
+        };
         assert!(!launch.query(&offered, false).contains("rlPartyAudio"));
     }
     for caps in [rubylight(), HostCapabilities::UNKNOWN] {
@@ -560,13 +563,17 @@ fn psmap_lists_playstation_slots_within_the_sent_gamepads() {
         playstation_mask: 0x1_0007,
         ..LaunchRequest::default()
     };
-    assert!(request
-        .query(&HostCapabilities::UNKNOWN, false)
-        .contains("&gcmap=5&psmap=5&gcpersist=0"));
+    assert!(
+        request
+            .query(&HostCapabilities::UNKNOWN, false)
+            .contains("&gcmap=5&psmap=5&gcpersist=0")
+    );
     request.role = AppRole::RemoteMonitor;
-    assert!(request
-        .query(&HostCapabilities::UNKNOWN, false)
-        .contains("&gcmap=0&psmap=0&"));
+    assert!(
+        request
+            .query(&HostCapabilities::UNKNOWN, false)
+            .contains("&gcmap=0&psmap=0&")
+    );
 }
 
 #[test]
@@ -595,10 +602,7 @@ fn hdr10_only_asks_a_host_that_offers_it_to_leave_out_the_dynamic_metadata() {
         only.query(&rubylight(), false),
         hdr.query(&rubylight(), false)
     );
-    let sdr = LaunchRequest {
-        hdr: false,
-        ..only
-    };
+    let sdr = LaunchRequest { hdr: false, ..only };
     assert!(!sdr.query(&offering, false).contains("rlHdrDynamic"));
 }
 
@@ -634,7 +638,10 @@ fn hdr_calibration_parameters_are_capability_gated_for_stock_compatibility() {
     // Hosts without HdrCalibrationVersion (including stock Moonlight/GFE/older Rubylight)
     // receive zero rlHdr* calibration parameters.
     assert!(!req.query(&rubylight(), false).contains("rlHdrPeakNits"));
-    assert!(!req.query(&HostCapabilities::UNKNOWN, false).contains("rlHdrPeakNits"));
+    assert!(
+        !req.query(&HostCapabilities::UNKNOWN, false)
+            .contains("rlHdrPeakNits")
+    );
     let input_only = LaunchRequest {
         role: AppRole::InputOnly,
         ..req.clone()
@@ -649,9 +656,18 @@ fn hdr_calibration_parameters_are_capability_gated_for_stock_compatibility() {
             ..req.clone()
         };
         let sdr_query = sdr.query(&offering, false);
-        assert!(!sdr_query.contains("rlHdrPeakNits"), "{rtx_hdr:?}: {sdr_query}");
-        assert!(!sdr_query.contains("rlHdrMinMillinits"), "{rtx_hdr:?}: {sdr_query}");
-        assert!(!sdr_query.contains("rlHdrMaxFallNits"), "{rtx_hdr:?}: {sdr_query}");
+        assert!(
+            !sdr_query.contains("rlHdrPeakNits"),
+            "{rtx_hdr:?}: {sdr_query}"
+        );
+        assert!(
+            !sdr_query.contains("rlHdrMinMillinits"),
+            "{rtx_hdr:?}: {sdr_query}"
+        );
+        assert!(
+            !sdr_query.contains("rlHdrMaxFallNits"),
+            "{rtx_hdr:?}: {sdr_query}"
+        );
     }
 }
 
@@ -674,21 +690,33 @@ fn gamepad_override_parameter_is_capability_gated_and_validated() {
         gamepad: Some("vhf_steam".into()),
         ..request()
     };
-    assert!(steam.query(&offering, false).contains("&rlGamepad=vhf_steam&"));
+    assert!(
+        steam
+            .query(&offering, false)
+            .contains("&rlGamepad=vhf_steam&")
+    );
 
     // Canonical case/whitespace normalization succeeds; non-canonical/auto/invalid values omit it.
     let trimmed = LaunchRequest {
         gamepad: Some("  VHF_STEAM ".into()),
         ..request()
     };
-    assert!(trimmed.query(&offering, false).contains("&rlGamepad=vhf_steam&"));
+    assert!(
+        trimmed
+            .query(&offering, false)
+            .contains("&rlGamepad=vhf_steam&")
+    );
 
     // Input-only still carries gamepads; Remote Monitor has no controllers so it omits rlGamepad.
     let input_only = LaunchRequest {
         role: AppRole::InputOnly,
         ..steam.clone()
     };
-    assert!(input_only.query(&offering, false).contains("&rlGamepad=vhf_steam&"));
+    assert!(
+        input_only
+            .query(&offering, false)
+            .contains("&rlGamepad=vhf_steam&")
+    );
     let monitor = LaunchRequest {
         role: AppRole::RemoteMonitor,
         ..steam.clone()
@@ -697,8 +725,15 @@ fn gamepad_override_parameter_is_capability_gated_and_validated() {
 
     // Hosts without GamepadOverrideVersion never receive rlGamepad.
     assert!(!steam.query(&rubylight(), false).contains("rlGamepad"));
-    assert!(!steam.query(&HostCapabilities::UNKNOWN, false).contains("rlGamepad"));
-    assert_eq!(steam.query(&rubylight(), false), request().query(&rubylight(), false));
+    assert!(
+        !steam
+            .query(&HostCapabilities::UNKNOWN, false)
+            .contains("rlGamepad")
+    );
+    assert_eq!(
+        steam.query(&rubylight(), false),
+        request().query(&rubylight(), false)
+    );
 
     // None, "auto", non-canonical aliases, and unknown values are omitted.
     for value in [None, Some(""), Some("auto"), Some("steam"), Some("invalid")] {

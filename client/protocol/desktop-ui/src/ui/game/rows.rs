@@ -1,4 +1,4 @@
-//! Game detail page rows on the art: neural rendering, settings, facts, profiles, and switch painting.
+//! Game detail page rows on the art: settings, facts, profiles, and switch painting.
 
 use super::*;
 
@@ -80,12 +80,30 @@ impl Launcher {
             summary.push_str("  \u{b7}  ");
             summary.push_str(&from);
         }
+        let scope = if own.is_some_and(|values| !values.is_empty()) {
+            Some(tr("Custom overrides for this game"))
+        } else if host
+            .record
+            .settings
+            .as_ref()
+            .is_some_and(|values| !values.is_empty())
+        {
+            Some(tr("Uses settings for this PC"))
+        } else if self.profiles.profile(kind).is_none() {
+            Some(tr("Uses blanket defaults"))
+        } else {
+            // The profile name and individual sources are already in the summary.
+            None
+        };
+        if let Some(scope) = scope {
+            summary = format!("{scope}  ·  {summary}");
+        }
         let mut rows = vec![ArtRow {
             key: "settings".into(),
             label: tr("Stream settings").to_owned(),
             sub: Some((summary, *ON_SURFACE_VARIANT)),
             said: None,
-            wrap: false,
+            wrap: true,
             enabled: classic.is_some(),
             act: classic.map_or(RowAct::Nothing, |app| RowAct::Settings(app.clone())),
         }];
@@ -127,29 +145,30 @@ impl Launcher {
                 host.paired(),
                 policy_control(app.control),
                 policy_role(app.role(false)),
-            ) {
-                let on = host.record.quits_on_leave(&app.uuid, app.id);
-                rows.push(ArtRow {
-                    key: "quit-on-leave".into(),
-                    label: tr("Quit game when I leave").to_owned(),
-                    sub: None,
-                    said: Some(
-                        if on {
-                            tr("On: Disconnect also quits it on the PC")
-                        } else {
-                            tr("Off: Disconnect leaves it running on the PC")
-                        }
-                        .to_owned(),
-                    ),
-                    wrap: false,
-                    enabled: true,
-                    act: RowAct::QuitOnLeave {
-                        uuid: app.uuid.clone(),
-                        id: app.id,
-                        on,
-                    },
-                });
-            }
+            )
+        {
+            let on = host.record.quits_on_leave(&app.uuid, app.id);
+            rows.push(ArtRow {
+                key: "quit-on-leave".into(),
+                label: tr("Quit game when I leave").to_owned(),
+                sub: None,
+                said: Some(
+                    if on {
+                        tr("On · Unsaved progress may be lost when you leave.")
+                    } else {
+                        tr("Off · You can resume if the PC keeps the session open.")
+                    }
+                    .to_owned(),
+                ),
+                wrap: false,
+                enabled: true,
+                act: RowAct::QuitOnLeave {
+                    uuid: app.uuid.clone(),
+                    id: app.id,
+                    on,
+                },
+            });
+        }
         if !host.record.unique_id.is_empty() {
             let on = console::is_hidden(source, &game.install_id, game.app_id, &self.hidden_games);
             let target = GameTarget::Library {
@@ -172,34 +191,40 @@ impl Launcher {
         if let Some(app) = classic
             && let Some(blocker) =
                 small_stream_offer(host, app, state.resumes, self.settings.input_only_any_host)
-            {
-                let (note, ink) = match blocker {
-                    Some(InputOnlyBlocker::Pair) => (tr("Pair with this PC first").to_owned(), *ERROR),
-                    Some(InputOnlyBlocker::ViewPermission) => (tr("Allow viewing streams for this device on the PC").to_owned(), *ERROR),
-                    Some(InputOnlyBlocker::InputPermission) => (tr("Allow input for this device on the PC").to_owned(), *ERROR),
-                    None => (
-                        trf("Video still streams at the smallest size, about {} Mbit/s ({} MB an hour), but isn’t shown", &[
+        {
+            let (note, ink) = match blocker {
+                Some(InputOnlyBlocker::Pair) => (tr("Pair with this PC first").to_owned(), *ERROR),
+                Some(InputOnlyBlocker::ViewPermission) => (
+                    tr("Allow viewing streams for this device on the PC").to_owned(),
+                    *ERROR,
+                ),
+                Some(InputOnlyBlocker::InputPermission) => (
+                    tr("Allow input for this device on the PC").to_owned(),
+                    *ERROR,
+                ),
+                None => (
+                    trf(
+                        "Video still streams at the smallest size, about {} Mbit/s ({} MB an hour), but isn’t shown",
+                        &[
                             &format!("{:.1}", f64::from(launch::estimated_kbps()) / 1000.0),
                             &launch::estimated_megabytes_per_hour().to_string(),
-                        ]),
-                        *ON_SURFACE_VARIANT,
+                        ],
                     ),
-                };
-                rows.push(ArtRow {
-                    key: "input-only".into(),
-                    label: tr("Input-only").to_owned(),
-                    sub: Some((note, ink)),
-                    said: None,
-                    wrap: false,
-                    enabled: blocker.is_none() && state.can_play,
-                    act: RowAct::InputOnly {
-                        app: app.id,
-                        resume: state.resumes,
-                    },
-                });
-            }
-        if offers_neural(host) {
-            rows.push(self.neural_row(host, game.app_id));
+                    *ON_SURFACE_VARIANT,
+                ),
+            };
+            rows.push(ArtRow {
+                key: "input-only".into(),
+                label: tr("Input-only").to_owned(),
+                sub: Some((note, ink)),
+                said: None,
+                wrap: false,
+                enabled: blocker.is_none() && state.can_play,
+                act: RowAct::InputOnly {
+                    app: app.id,
+                    resume: state.resumes,
+                },
+            });
         }
         // Hidden or not: the other PCs' copies are named either way.
         let merged = self.library.get(sources, &self.hidden_games);
@@ -225,7 +250,10 @@ impl Launcher {
                 copy.store_name
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .or_else(|| (!copy.title.is_empty() && copy.title != game.title).then_some(copy.title.as_str()))
+                    .or_else(|| {
+                        (!copy.title.is_empty() && copy.title != game.title)
+                            .then_some(copy.title.as_str())
+                    })
                     .unwrap_or(copy.host_name.as_str())
                     .to_owned()
             } else {
@@ -237,7 +265,12 @@ impl Launcher {
             } else {
                 trf("{}, not installed", &[&where_name])
             };
-            let label = if same_pc { tr("Another copy") } else { tr("Also on") }.to_owned();
+            let label = if same_pc {
+                tr("Another copy")
+            } else {
+                tr("Also on")
+            }
+            .to_owned();
             rows.push(ArtRow {
                 key: format!("copy:{}:{}", copy.host, copy.app_id),
                 label,
@@ -255,7 +288,10 @@ impl Launcher {
         rows.push(ArtRow {
             key: "controller-editor".into(),
             label: tr("Controller").to_owned(),
-            sub: Some((tr("Sticks, triggers, motion, vibration and buttons").to_owned(), *ON_SURFACE_VARIANT)),
+            sub: Some((
+                tr("Sticks, triggers, motion, vibration and buttons").to_owned(),
+                *ON_SURFACE_VARIANT,
+            )),
             said: Some(format!(
                 "{} · {}",
                 tr("Applies to every game"),
@@ -381,14 +417,7 @@ impl Launcher {
             let inner = rect.shrink2(vec2(4.0, 3.0));
             let mut out = Vec::new();
             if row.enabled {
-                lift_shapes(
-                    &mut out,
-                    &ctx,
-                    inner,
-                    ROW_INNER_R,
-                    feel.hovered,
-                    feel.pressed,
-                );
+                paint_lift(&mut out, &ctx, inner, ROW_INNER_R, feel.lift);
             }
             if n > 0 {
                 out.push(Shape::hline(
@@ -442,7 +471,10 @@ impl Launcher {
                             *ON_SURFACE_VARIANT,
                         );
                         out.push(Shape::galley(
-                            pos2(tip.x - 14.0 - tag.size().x, rect.center().y - tag.size().y / 2.0),
+                            pos2(
+                                tip.x - 14.0 - tag.size().x,
+                                rect.center().y - tag.size().y / 2.0,
+                            ),
                             tag,
                             *ON_SURFACE_VARIANT,
                         ));
@@ -453,8 +485,8 @@ impl Launcher {
                     ));
                 }
             }
-            if feel.focused {
-                glass::focus(&mut out, &ctx, inner, ROW_INNER_R, false);
+            if let Some(bounds) = focus_bounds(&ctx, inner, &response) {
+                glass::focus(&mut out, &ctx, bounds, ROW_INNER_R, false);
             }
             ui.painter().extend(out);
             if cut {
@@ -465,7 +497,7 @@ impl Launcher {
             if response.clicked() {
                 use nightjar_policy::ui_feedback_contract::Event as FeedbackEvent;
                 match &row.act {
-                    RowAct::QuitOnLeave { .. } | RowAct::Hide { .. } | RowAct::Neural { .. } => {
+                    RowAct::QuitOnLeave { .. } | RowAct::Hide { .. } => {
                         super::feedback_hook::report(&ctx, FeedbackEvent::Toggle);
                     }
                     RowAct::InputOnly { .. } => {
@@ -507,18 +539,6 @@ impl Launcher {
                             self.open(Screen::Profiles);
                         }
                     }
-                    RowAct::Neural { game, on, accepted } => {
-                        if *on {
-                            self.neural.write(host.id, *game, false, false);
-                        } else if *accepted {
-                            self.neural.write(host.id, *game, true, false);
-                        } else {
-                            self.ask(Dialog::ConfirmNeural {
-                                host: host.id,
-                                game: *game,
-                            });
-                        }
-                    }
                     RowAct::ControllerEditor => self.open_settings_section(en("Controller")),
                     RowAct::Nothing => {}
                 }
@@ -545,10 +565,11 @@ impl Launcher {
                     }
                 });
                 if let Some(id) = picked
-                    && id != active {
-                        self.profiles.active = id;
-                        commands.push(Command::SaveProfiles);
-                    }
+                    && id != active
+                {
+                    self.profiles.active = id;
+                    commands.push(Command::SaveProfiles);
+                }
             }
             y += h;
         }

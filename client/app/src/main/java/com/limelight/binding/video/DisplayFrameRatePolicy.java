@@ -14,6 +14,10 @@ import com.limelight.nvstream.jni.NightjarPolicyJni;
 
 import java.util.List;
 
+/**
+ * Display refresh-rate, Android ARR/VRR eligibility, content-rate voting, and window display-mode
+ * selection policy backed by {@link NightjarPolicyJni}.
+ */
 public final class DisplayFrameRatePolicy {
     public static boolean useAdaptiveRefreshRate(int sdk, boolean vrr, boolean arrSupported) {
         return NightjarPolicyJni.displayIntGate(0, sdk, arrSupported ? 1 : 0, 0, 0, 0, 0, vrr, 0f) == 1;
@@ -26,20 +30,80 @@ public final class DisplayFrameRatePolicy {
     @VisibleForTesting
     public static Boolean arrScreenOverride;
 
+    public static boolean arrDisplay(Display display) {
+        if (arrScreenOverride != null) return arrScreenOverride;
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.BAKLAVA
+                && display != null && display.hasArrSupport();
+    }
+
     public static boolean arrScreen(Context context) {
         if (arrScreenOverride != null) return arrScreenOverride;
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.BAKLAVA) return false;
-        Display display = com.limelight.preferences.PreferenceConfiguration.defaultDisplay(context);
-        return display != null && display.hasArrSupport();
+        Display display = com.limelight.preferences.PreferenceConfiguration.activeDisplay(context);
+        if (display == null) {
+            display = com.limelight.preferences.PreferenceConfiguration.defaultDisplay(context);
+        }
+        return arrDisplay(display);
     }
 
     public static boolean adaptiveInUse(boolean arrSupported, boolean vrr, boolean arrFixedTiming) {
-        return NightjarPolicyJni.displayBoolGate(0, 0, arrSupported, vrr, arrFixedTiming, false, false, false);
+        return arrSupported && (vrr || !arrFixedTiming);
+    }
+
+    /**
+     * Whether {@code unlockFps} asks for a stream frame rate above Android's reported display
+     * refresh rate (e.g. an Android 14 TV reporting 60 Hz UI mode while streaming 90/120 fps,
+     * nightjar#379). Kept separate from {@link #vrrOffered} so pre-Android 16 / non-ARR devices
+     * never advertise broken OS VRR while still pacing unlocked streams free of a slower reported
+     * vsync grid.
+     */
+    public static boolean unlockedExceedsDisplayRefresh(boolean unlockFps, int streamFpsMilliHz,
+            float reportedDisplayMaxHz) {
+        if (!unlockFps || reportedDisplayMaxHz <= 0f
+                || streamFpsMilliHz < FramePacingPolicy.MIN_FPS_MILLI_HZ
+                || streamFpsMilliHz > FramePacingPolicy.MAX_FPS_MILLI_HZ) {
+            return false;
+        }
+        long displayIntervalNs = (long) (1_000_000_000.0 / reportedDisplayMaxHz);
+        return FramePacingPolicy.streamExceedsDisplayRefresh(streamFpsMilliHz, displayIntervalNs);
+    }
+
+    /**
+     * Whether {@link HostFrameClock} paces decoded frames: VRR is active,
+     * {@link #unlockedExceedsDisplayRefresh} applies, or the user explicitly selected
+     * Follow PC frame timing on eligible Lowest latency direct output.
+     */
+    public static boolean usesHostFrameTimes(boolean vrr, boolean unlockFps, int streamFpsMilliHz,
+            float reportedDisplayMaxHz) {
+        return usesHostFrameTimes(vrr, unlockFps, streamFpsMilliHz, reportedDisplayMaxHz, false);
+    }
+
+    public static boolean usesHostFrameTimes(boolean vrr, boolean unlockFps, int streamFpsMilliHz,
+            float reportedDisplayMaxHz, boolean followPcFrameTiming) {
+        return vrr || followPcFrameTiming
+                || unlockedExceedsDisplayRefresh(unlockFps, streamFpsMilliHz, reportedDisplayMaxHz);
+    }
+
+    /**
+     * Whether {@link HostFrameClock} should use adaptive jitter bounds ({@code PresentClock}
+     * adaptive knee/spread) instead of tight fixed-grid percentile bounds: true when Android ARR is
+     * active or when {@link #unlockedExceedsDisplayRefresh} paces frames free of Android's slower
+     * reported vsync grid (nightjar#379).
+     */
+    public static boolean hostClockAdaptive(boolean arrAdaptiveInUse, boolean unlockFps,
+            int streamFpsMilliHz, float reportedDisplayMaxHz) {
+        return arrAdaptiveInUse
+                || unlockedExceedsDisplayRefresh(unlockFps, streamFpsMilliHz, reportedDisplayMaxHz);
     }
 
     public static boolean vrrOffered(Context context) {
         if (vrrOfferedOverride != null) return vrrOfferedOverride;
-        return true;
+        return arrScreen(context);
+    }
+
+    /** Whether VRR can activate for the specific video output display (e.g. external presentation vs handset). */
+    public static boolean vrrOfferedForDisplay(Display display) {
+        if (vrrOfferedOverride != null) return vrrOfferedOverride;
+        return arrDisplay(display);
     }
 
     public enum ArrState {

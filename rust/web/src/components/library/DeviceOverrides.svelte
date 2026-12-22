@@ -4,13 +4,19 @@
   import Field from '../Field.svelte';
   import GameFiles from './GameFiles.svelte';
   import OverrideCascadeCards from './OverrideCascadeCards.svelte';
-  import { CASCADE_KEYS, isSet, type Layer } from './override-cascade';
+  import { gameLayer } from './game-overrides';
+  import { CASCADE_KEYS, type Layer } from './override-cascade';
   import { api, type Client } from '../../lib/api';
   import { presets } from '../../lib/stream-presets';
   import { profileOf, profiles } from './radeon';
   import { CAPTURE_WINDOW, CONFIG_KEY, FRAME_LIMIT, STREAM_PRESET, frameLimitError, type AppDraft } from './draft.svelte';
 
-  let { draft }: { draft: AppDraft } = $props();
+  let { draft, host = null, hostError = '', loadHost }: {
+    draft: AppDraft;
+    host?: Record<string, unknown> | null;
+    hostError?: string;
+    loadHost?: () => void;
+  } = $props();
 
   const uid = $props.id();
   /** The Radeon choice that leaves the app's profile in place. */
@@ -20,18 +26,7 @@
   let loading = $state(true);
   let readError = $state('');
   let adding = $state('');
-  /** The host's settings, the last layer of every card; null until they are read. */
-  let host = $state<Record<string, unknown> | null>(null);
-  let hostError = $state('');
-  function loadHost() {
-    hostError = '';
-    api.config
-      .get()
-      .then((config) => (host = config))
-      .catch((error: unknown) => (hostError = error instanceof Error ? error.message : String(error)));
-  }
   onMount(() => {
-    loadHost();
     api.clients
       .list()
       .then((list) => (clients = list.clients))
@@ -62,33 +57,10 @@
 
   const record = (value: unknown): Record<string, unknown> | undefined =>
     value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
-  /** Top-level app JSON keys that `effective_config` maps into cascade settings. */
-  const APP_CASCADE_KEYS: readonly (readonly [string, string])[] = [
-    ['play-audio-on-pc', 'play_audio_on_pc'],
-    ['phase-lock', 'phase_lock'],
-    ['rtx-hdr-peak-brightness', 'hdr_peak_brightness'],
-    ['rtx-hdr', 'rtx_hdr'],
-    ['rtx-hdr-sdr-brightness', 'rtx_hdr_sdr_brightness'],
-    ['rtx-hdr-contrast', 'rtx_hdr_contrast'],
-    ['rtx-hdr-saturation', 'rtx_hdr_saturation'],
-    ['rtx-hdr-middle-gray', 'rtx_hdr_middle_gray'],
-  ];
-  /** The app's overrides, including top-level app keys that map into cascade settings (`effective_config`). */
-  function appLayerValues(): Record<string, unknown> | undefined {
-    const config = record(draft.app[CONFIG_KEY]);
-    let merged: Record<string, unknown> | undefined;
-    for (const [source, target] of APP_CASCADE_KEYS) {
-      const value = draft.app[source];
-      if (!isSet(value) || isSet(config?.[target])) continue;
-      merged ??= { ...config };
-      merged[target] = value;
-    }
-    return merged ?? config;
-  }
   /** Who decides a setting for this game on `device`, the deciding layer first (override-cascade.ts). */
   function layersOf(device: string): Layer[] {
     const client = clients.find((known) => known.uuid === device);
-    const appValues = appLayerValues();
+    const appValues = gameLayer(draft.app);
     return [
       { id: 'pair', name: 'This game, this device', values: record(record(record(draft.app['device-overrides'])?.[device])?.[CONFIG_KEY]) },
       { id: 'app', name: 'This game', values: appValues },

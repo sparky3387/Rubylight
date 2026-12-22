@@ -23,6 +23,16 @@ const settings = new Map(schema.settings.map(setting => [
 ]));
 const categoryOf = setting => schema.categories.find(category => category.id === setting.category);
 
+test('AMF frame caps distinguish automatic, driver default and saved fixed limits', () => {
+  const setting = settings.get('amd_max_frame_size');
+  assert.equal(setting.default, 'auto');
+  assert(setting.control.options.some(option => option.value === 'auto'));
+  assert.equal(effective(setting, {}, {}), 'auto');
+  assert.equal(differsFromDefault(setting, {}, { amd_max_frame_size: 0 }), true);
+  assert.equal(differsFromDefault(setting, {}, { amd_max_frame_size: 2 }), true);
+  assert.equal(differsFromDefault(setting, {}, { amd_max_frame_size: 'auto' }), false);
+});
+
 test('disconnect behavior defaults to restore and the paused timeout shows when keeping', () => {
   assert.equal(settings.get('dd_disconnect_behavior').default, 'restore');
   assert.equal(settings.get('dd_config_revert_delay').visibleWhen, undefined);
@@ -74,7 +84,9 @@ test('search finds words that moved behind More, and configuration keys', () => 
   assert.equal(find('fec percentage', 'fec_percentage'), true);
   assert.equal(find('amd quality', 'amd_quality'), true);
   assert.equal(find('nvenc preset', 'nvenc_preset'), true);
+  assert.equal(find('nvenc high refresh', 'nvenc_high_refresh'), true);
   assert.equal(find('amd quality', 'nvenc_preset'), false);
+  assert.equal(find('amd quality', 'nvenc_min_qp_h264'), false);
 });
 
 test('the default is shown only when the saved value would differ from it', () => {
@@ -97,6 +109,15 @@ test('the default is shown only when the saved value would differ from it', () =
 test('spellings the host reads as an option show as that option', () => {
   const shown = (key, stored) => values.normalise(settings.get(key), stored);
   for (const [key, stored, option] of [
+    // encoder_policy.rs tristate; the fallback console writes true and false.
+    ['amd_vbaq', true, 'enabled'],
+    ['amd_vbaq', 'false', 'disabled'],
+    ['amd_vbaq', ' ON ', 'enabled'],
+    ['amd_vbaq', 0, 'disabled'],
+    ['amd_high_motion_quality_boost', false, 'disabled'],
+    ['amd_smart_access_video', 'off', 'disabled'],
+    ['amd_split_frame', 'Yes', 'enabled'],
+    ['amd_av1_screen_content', 1, 'enabled'],
     // framegen.rs reads letters and digits only.
     ['virtual_display_refresh', 'fixed-480hz', '480hz'],
     ['virtual_display_refresh', 'fixed-480-hz', '480hz'],
@@ -129,6 +150,12 @@ test('spellings the host reads as an option show as that option', () => {
     ['encoder', 'amdvce_legacy', 'amf'],
     ['encoder', 'nvenc_experimental', 'nvenc'],
     ['encoder', 'nvenc_legacy', 'nvenc'],
+    ['encoder', 'quicksync', 'qsv'],
+    // nvenc.rs; Vibepollo saved these as nvenc_force_split_encode.
+    ['nvenc_split_encode', 'forced', 'enabled'],
+    ['nvenc_split_encode', true, 'enabled'],
+    ['nvenc_split_encode', 'false', 'disabled'],
+    ['nvenc_split_encode', 'driver_decides', 'driver_decides'],
     ['capture', 'dxgi', 'ddx'],
     ['capture', 'DDX', 'ddx'],
     ['frame_pacing', 'fixed', 'grid'],
@@ -136,6 +163,8 @@ test('spellings the host reads as an option show as that option', () => {
     ['virtual_display_layout', 'ensure_only_display', 'exclusive'],
     ['gamepad', 'ds5', 'vhf_ds5'],
     ['gamepad', 'x360', 'vhf_xbox_one'],
+    ['amd_coder', 'vlc', 'cavlc'],
+    ['amd_coder', 'ac', 'cabac'],
     ['locale', 'pt-br', 'pt_BR'],
     ['locale', 'DE', 'de'],
   ]) {
@@ -144,12 +173,18 @@ test('spellings the host reads as an option show as that option', () => {
   // Where the host compares exactly, or does not read a spelling, it stays as saved.
   for (const [key, stored] of [
     ['encoder', 'AMDVCE'],
+    ['encoder', 'QUICKSYNC'],
+    ['nvenc_split_encode', 'Forced'],
+    ['amd_coder', 'CABAC'],
     ['gamepad', 'DS5'],
+    ['amd_vbaq', 'maybe'],
     ['min_log_level', '7'],
     ['virtual_display_refresh', '4x'],
+    ['amd_usage', 'ULTRALOWLATENCY'],
   ]) {
     assert.equal(shown(key, stored), stored, `${key} = ${stored}`);
   }
+  assert.equal(shown('amd_vbaq', ''), '');
 });
 
 test('every alias names one of its setting\'s options', () => {
@@ -165,51 +200,85 @@ test('every alias names one of its setting\'s options', () => {
 });
 
 test('a saved alias is written back only when the edit means something else', () => {
-  const encoder = settings.get('encoder');
-  // Choosing the option the alias already means sends nothing.
   assert.deepEqual(computeChanges(settings, { encoder: 'amf' }, { encoder: 'amdvce' }), {});
-  assert.deepEqual(computeChanges(settings, { min_log_level: 'info' }, { min_log_level: 2 }), {});
   assert.deepEqual(computeChanges(settings, { encoder: 'nvenc' }, { encoder: 'amdvce' }), { encoder: 'nvenc' });
   assert.deepEqual(computeChanges(settings, { encoder: null }, { encoder: 'amdvce' }), { encoder: null });
+  assert.equal(differsFromDefault(settings.get('encoder'), {}, { encoder: 'amdvce' }), true);
+  const vbaq = settings.get('amd_vbaq');
+  // Choosing the option the alias already means sends nothing.
+  assert.deepEqual(computeChanges(settings, { amd_vbaq: 'enabled' }, { amd_vbaq: 'true' }), {});
+  assert.deepEqual(computeChanges(settings, { min_log_level: 'info' }, { min_log_level: 2 }), {});
+  assert.deepEqual(computeChanges(settings, { amd_vbaq: 'disabled' }, { amd_vbaq: 'true' }), { amd_vbaq: 'disabled' });
+  assert.deepEqual(computeChanges(settings, { amd_vbaq: null }, { amd_vbaq: 'true' }), { amd_vbaq: null });
   // An alias of the default is the default.
   assert.equal(differsFromDefault(settings.get('virtual_display_refresh'), {}, { virtual_display_refresh: 'legacy' }), false);
   assert.equal(differsFromDefault(settings.get('virtual_display_refresh'), {}, { virtual_display_refresh: '2x' }), false);
   assert.equal(differsFromDefault(settings.get('virtual_display_refresh'), {}, { virtual_display_refresh: 'enabled' }), true);
   assert.equal(differsFromDefault(settings.get('virtual_display_refresh'), {}, { virtual_display_refresh: 'vrr' }), true);
   assert.equal(differsFromDefault(settings.get('min_log_level'), {}, { min_log_level: 2 }), false);
-  assert.equal(differsFromDefault(encoder, {}, { encoder: 'amdvce' }), true);
+  assert.equal(differsFromDefault(vbaq, {}, { amd_vbaq: 'true' }), true);
   // Visibility follows what the host reads.
-  const current = values.currentValues(schema.settings, {}, { encoder: 'amdvce' });
+  const current = values.currentValues(schema.settings, {}, { encoder: 'amdvce', amd_rc: 'qvbr' });
   assert.equal(current.encoder, 'amf');
   assert.equal(settings.get('amd_quality').visibleWhen(current), true);
+  assert.equal(settings.get('amd_qvbr_quality_level').visibleWhen(current), true);
 });
 
 test('each encoder group shows for its encoder, and Automatic shows the one for this PC\'s GPUs', () => {
   const { NATIVE_ENCODERS } = types;
   const groups = { amf: 'AMD AMF', nvenc: 'NVIDIA NVENC' };
+  const conditional = ['amd_qvbr_quality_level', 'nvenc_target_quality', 'nvenc_peak_bitrate_ratio'];
   for (const [backend, group] of Object.entries(groups)) {
     const members = [...settings.values()].filter(setting => setting.group === group);
-    assert(members.length >= 1, group);
+    assert(members.length > 10, group);
     for (const setting of members) {
       assert.match(setting.inactiveHint ?? '', backend === 'amf' ? /AMD AMF/ : /NVIDIA NVENC/, setting.key);
+      if (conditional.includes(setting.key)) continue;
       const shown = (values) => setting.visibleWhen(values);
       // Chosen by name, including Apollo's and Vibepollo's names, whatever the GPUs.
       for (const encoder of backend === 'amf' ? ['amf', 'amdvce', 'amdvce_legacy'] : ['nvenc', 'nvenc_experimental', 'nvenc_legacy']) {
         assert.equal(shown({ encoder, [NATIVE_ENCODERS]: ['amf', 'nvenc'] }), true, `${setting.key} with ${encoder}`);
         assert.equal(shown({ encoder, [NATIVE_ENCODERS]: [] }), true, `${setting.key} with ${encoder}`);
       }
-      // Naming the other vendor's encoder hides it.
-      assert.equal(shown({ encoder: backend === 'amf' ? 'nvenc' : 'amf', [NATIVE_ENCODERS]: ['amf', 'nvenc'] }), false, setting.key);
+      // Naming another vendor's encoder hides it.
+      for (const other of backend === 'amf' ? ['nvenc', 'qsv'] : ['amf', 'qsv']) {
+        assert.equal(shown({ encoder: other, [NATIVE_ENCODERS]: ['amf', 'nvenc', 'qsv'] }), false, `${setting.key} with ${other}`);
+      }
       // Automatic (and PyroWave, automatic for other codecs) follows the GPUs.
       for (const encoder of [undefined, 'auto', 'pyrowave']) {
         assert.equal(shown({ encoder, [NATIVE_ENCODERS]: [backend] }), true, `${setting.key} with ${encoder}`);
         assert.equal(shown({ encoder, [NATIVE_ENCODERS]: [backend === 'amf' ? 'nvenc' : 'amf'] }), false, `${setting.key} with ${encoder}`);
+        assert.equal(shown({ encoder, [NATIVE_ENCODERS]: ['qsv'] }), false, `${setting.key} with ${encoder}`);
         assert.equal(shown({ encoder, [NATIVE_ENCODERS]: ['amf', 'nvenc'] }), true, `${setting.key} with ${encoder}`);
       }
       // Before the GPUs are known, AMF shows as before and NVENC waits.
       assert.equal(shown({ encoder: 'auto' }), backend === 'amf', setting.key);
     }
   }
+  const nv = { encoder: 'auto', [NATIVE_ENCODERS]: ['nvenc'] };
+  assert.equal(settings.get('amd_qvbr_quality_level').visibleWhen({ encoder: 'pyrowave', amd_rc: 'qvbr' }), true);
+  assert.equal(settings.get('amd_qvbr_quality_level').visibleWhen({ encoder: 'amf', amd_rc: 'cbr' }), false);
+  assert.equal(settings.get('amd_qvbr_quality_level').visibleWhen({ ...nv, amd_rc: 'qvbr' }), false);
+  assert.equal(settings.get('nvenc_target_quality').visibleWhen({ ...nv, nvenc_rate_control: 'vbr' }), true);
+  assert.equal(settings.get('nvenc_target_quality').visibleWhen(nv), false);
+  assert.equal(settings.get('nvenc_insert_filler_data').visibleWhen({ ...nv, nvenc_rate_control: 'vbr' }), false);
+  assert.equal(settings.get('nvenc_target_quality').visibleWhen({ encoder: 'amf', nvenc_rate_control: 'vbr' }), false);
+  assert.equal(settings.get('nvenc_min_qp_hevc').visibleWhen(nv), true);
+  assert.equal(settings.get('nvenc_min_qp_hevc').visibleWhen({ encoder: 'amf' }), false);
+});
+
+test('encoder rules keep Intel Quick Sync distinct from Automatic, AMF and NVENC', async () => {
+  const rules = await server.ssrLoadModule('/src/lib/schema/rules.gen.ts');
+  const { NATIVE_ENCODERS } = types;
+  for (const encoder of ['qsv', 'quicksync']) {
+    assert.equal(rules.qsv({ encoder }), true, encoder);
+    assert.equal(rules.amf({ encoder }), false, encoder);
+    assert.equal(rules.nvenc({ encoder }), false, encoder);
+  }
+  assert.equal(rules.qsv({ encoder: 'auto', [NATIVE_ENCODERS]: ['qsv'] }), true);
+  assert.equal(rules.qsv({ encoder: 'auto', [NATIVE_ENCODERS]: ['amf'] }), false);
+  assert.equal(rules.qsv({ encoder: 'auto', [NATIVE_ENCODERS]: ['amf', 'nvenc'] }), false);
+  assert.equal(rules.qsv({ encoder: 'auto' }), false);
 });
 
 test('encoder focus shows in the Encoder group for AMF and for NVENC', () => {
@@ -223,25 +292,43 @@ test('encoder focus shows in the Encoder group for AMF and for NVENC', () => {
   for (const native of [['amf'], ['nvenc']]) {
     assert.equal(focus.visibleWhen({ encoder: 'auto', [NATIVE_ENCODERS]: native }), true, native[0]);
   }
+  for (const encoder of ['qsv', 'quicksync']) {
+    assert.equal(focus.visibleWhen({ encoder, [NATIVE_ENCODERS]: ['amf', 'nvenc', 'qsv'] }), false, encoder);
+  }
+  assert.equal(focus.visibleWhen({ encoder: 'auto', [NATIVE_ENCODERS]: ['qsv'] }), false, 'Intel-only Automatic hides AMF/NVENC focus');
 });
 
-test('Automatic uses AMF on AMD and NVENC on NVIDIA GPUs, or on the chosen graphics card', () => {
+test('Automatic uses AMF on AMD, NVENC on NVIDIA and QSV on Intel GPUs, on the chosen graphics card', () => {
   const gpu = (name, vendor, pnp_id = null) => ({ name, vendor, dedicated_memory: 0, luid: [1, 0], pnp_id });
   const radeon = gpu('AMD Radeon RX 7900 XT', 0x1002, 'PCI\\VEN_1002&DEV_744C\\1');
   const geforce = gpu('NVIDIA GeForce RTX 4090', 0x10de, 'PCI\\VEN_10DE&DEV_2684\\1');
-  // As encoder_gpu.rs: by vendor ID; Intel has no native encoder.
-  assert.deepEqual(values.nativeEncoders([radeon, gpu('Intel(R) Arc(TM) A770', 0x8086)], ''), ['amf']);
+  const arc = gpu('Intel(R) Arc(TM) A770', 0x8086, 'PCI\\VEN_8086&DEV_56A0\\1');
+  // As encoder_gpu.rs: by vendor ID; Automatic prefers AMD/NVIDIA over Intel on hybrid PCs.
+  assert.deepEqual(values.nativeEncoders([radeon, arc], ''), ['amf', 'qsv']);
+  assert.deepEqual(values.nativeEncoders([arc], ''), ['qsv']);
+  assert.deepEqual(values.nativeEncoders([radeon, geforce, arc], ''), ['amf', 'nvenc', 'qsv']);
   assert.deepEqual(values.nativeEncoders([radeon, geforce], ''), ['amf', 'nvenc']);
   assert.deepEqual(values.nativeEncoders([radeon, geforce], 'nvidia geforce rtx 4090'), ['nvenc']);
+  assert.deepEqual(values.nativeEncoders([radeon, arc], 'intel(r) arc(tm) a770'), ['qsv']);
   // The device ID wins over the name, as on the host.
   assert.deepEqual(values.nativeEncoders([radeon, geforce], 'NVIDIA GeForce RTX 4090', 'pci\\ven_1002&dev_744c\\1'), ['amf']);
+  assert.deepEqual(values.nativeEncoders([radeon, arc], '', 'pci\\ven_8086&dev_56a0\\1'), ['qsv']);
   assert.deepEqual(values.nativeEncoders([radeon], 'Unavailable GPU'), []);
   assert.deepEqual(values.nativeEncoders(null, ''), []);
 });
 
-test('the encoders offered are Automatic, AMD AMF, NVIDIA NVENC and PyroWave', () => {
-  assert.deepEqual(settings.get('encoder').control.options.map(option => option.value), ['auto', 'amf', 'nvenc', 'pyrowave']);
-  assert.deepEqual(Object.keys(settings.get('encoder').aliases.spellings).sort(), ['amdvce', 'amdvce_experimental', 'amdvce_ffmpeg', 'amdvce_legacy', 'nvenc_experimental', 'nvenc_legacy']);
+test('the encoders offered are Automatic, AMD AMF, NVIDIA NVENC, Intel Quick Sync and PyroWave', () => {
+  const encoder = settings.get('encoder');
+  assert.deepEqual(encoder.control.options.map(option => option.value), ['auto', 'amf', 'nvenc', 'qsv', 'pyrowave']);
+  assert.deepEqual(encoder.control.options.find(option => option.value === 'qsv'), { value: 'qsv', label: 'Intel Quick Sync' });
+  assert.deepEqual(Object.keys(encoder.aliases.spellings).sort(), ['amdvce', 'amdvce_experimental', 'amdvce_ffmpeg', 'amdvce_legacy', 'nvenc_experimental', 'nvenc_legacy', 'quicksync']);
+  assert.match(encoder.description, /Intel Quick Sync/);
+  assert.match(encoder.details, /native hardware/);
+  assert.match(encoder.details, /not FFmpeg/);
+  assert.match(encoder.details, /D3D11/);
+  assert.match(encoder.details, /4:2:0/);
+  assert.match(encoder.details, /GPU probe/);
+  assert.doesNotMatch(`${encoder.label} ${encoder.description} ${encoder.details}`, /experimental|beta|preview/i);
   assert.deepEqual(settings.get('rtss_frame_limit_type').control.options.map(option => option.value), ['auto', 'async', 'front edge sync', 'back edge sync', 'nvidia reflex']);
   for (const setting of schema.settings) assert.doesNotMatch(setting.key, /^(qsv_|sw_)|^(min_threads|frame_limiter_disable_vsync|dd_wa_dummy_plug_hdr10)$/, setting.key);
 });
@@ -255,7 +342,24 @@ test('the NVENC group holds exactly the settings the NVENC encoder reads, with i
   const shown = [...settings.values()].filter(setting => setting.key.startsWith('nvenc_'));
   assert.deepEqual(shown.map(setting => setting.key).sort(), read);
   assert(shown.every(setting => setting.group === 'NVIDIA NVENC' && setting.category === 'encoders'));
-  assert.equal(settings.get('nvenc_preset').default, '1');
+  const highRefresh = settings.get('nvenc_high_refresh');
+  assert.equal(highRefresh.default, false);
+  assert.equal(highRefresh.control.kind, 'toggle');
+  assert.equal(differsFromDefault(highRefresh, {}, { nvenc_high_refresh: true }), true);
+  const { OVERRIDE_ALLOWED } = await server.ssrLoadModule('/src/lib/schema/overrides.gen.ts');
+  assert(OVERRIDE_ALLOWED.includes(highRefresh.key));
+  // nvenc.rs Tuning::new defaults.
+  for (const [key, value] of [
+    ['nvenc_preset', '1'], ['nvenc_twopass', 'quarter_res'], ['nvenc_rate_control', 'cbr'], ['nvenc_target_quality', 0], ['nvenc_peak_bitrate_ratio', '1.5'],
+    ['nvenc_spatial_aq', true], ['nvenc_temporal_aq', false], ['nvenc_split_encode', 'auto'],
+    ['nvenc_latency_over_power', true],
+    ['nvenc_vbv_increase', 0], ['nvenc_weighted_prediction', false], ['nvenc_h264_cavlc', false], ['nvenc_insert_filler_data', false],
+    ['nvenc_min_qp_h264', 0], ['nvenc_min_qp_hevc', 0], ['nvenc_min_qp_av1', 0],
+  ]) {
+    assert.equal(settings.get(key).default, value, key);
+  }
+  assert.deepEqual(settings.get('nvenc_split_encode').control.options.map(option => option.value),
+    ['auto', 'driver_decides', 'enabled', 'disabled', 'two_strips', 'three_strips', 'four_strips']);
   for (const setting of shown) assert.doesNotMatch(`${setting.label} ${setting.description} ${setting.details ?? ''}`, /experimental|FFmpeg/i, setting.key);
 });
 
@@ -355,7 +459,11 @@ test('bitrate and pacing controllers say which one wins', () => {
 test('the still-picture resend rate is not named like a floor on game frame rate', () => {
   const setting = settings.get('minimum_fps_target');
   assert.equal(setting.label, 'Static screen refresh rate');
+  assert.equal(setting.default, '');
+  assert.equal(setting.defaultText, 'Automatic');
+  assert.match(setting.description, /Desktop.*48 fps.*games.*20 fps/);
   assert.match(setting.description, /unchanged screen/);
+  assert.match(setting.description, /client's stream rate/);
 });
 
 test('activating a virtual display is offered only where it changes the stream', () => {
@@ -559,13 +667,14 @@ const live = [
   'touch_mode',
   'touch_sensitivity',
   'touch_gestures',
+  'background_mode',
   // Nucleus Co-op.
   'nucleus_path',
   'nucleus_coop_players',
 ];
 
 test('settings still pending stay out of the console, and shipped ones are in it', () => {
-  assert.equal(pending.length, 10);
+  assert.equal(pending.length, 11);
   for (const setting of pending) {
     const shipped = live.includes(setting.key);
     assert.equal(setting.pending === true, !shipped, setting.key);
@@ -674,9 +783,15 @@ const costs = (config, native) =>
   handSetCautions(schema.settings, amfValues(schema.settings, config, native), {}, config).map(({ setting }) => setting.key);
 
 test('AMF values that cost the stream say so; the defaults and costless choices say nothing', () => {
+  const reported = {
+    amd_usage: 'auto', amd_quality: 'auto', amd_rc: 'auto', amd_max_frame_size: 0,
+    amd_enforce_hrd: 'enabled', amd_vbaq: 'auto', amd_av1_latency_mode: 'auto',
+  };
+  assert.deepEqual(costs(reported), ['amd_usage', 'amd_max_frame_size']);
+  assert.match(caution(settings.get('amd_usage'), amfValues(schema.settings, reported)), /transcoding profile/);
+  assert.match(caution(settings.get('amd_max_frame_size'), amfValues(schema.settings, reported)), /error correction/);
   assert.deepEqual(costs({}), []);
-  assert.deepEqual(costs({ amd_quality: 'quality' }), ['amd_quality']);
-  assert.match(caution(settings.get('amd_quality'), amfValues(schema.settings, { amd_quality: 'quality' })), /especially on AV1/);
+  assert.deepEqual(costs(reported, ['nvenc']), []);
   assert.deepEqual(costs({ amd_realtime_gpu_priority: 'enabled' }), ['amd_realtime_gpu_priority']);
   assert.match(
     caution(settings.get('amd_realtime_gpu_priority'), amfValues(schema.settings, { amd_realtime_gpu_priority: 'enabled' })),
@@ -690,14 +805,22 @@ test('AMF values that cost the stream say so; the defaults and costless choices 
   // AMF settings do not apply where Automatic uses NVENC.
   assert.deepEqual(costs({ amd_quality: 'quality' }, ['nvenc']), []);
   assert.deepEqual(costs({ amd_realtime_gpu_priority: 'enabled' }, ['nvenc']), []);
-  for (const config of [
-    { amd_quality: 'speed' },
-    { amd_quality: 'balanced' },
-    { amd_quality: 'auto' },
-    { amd_realtime_gpu_priority: 'disabled' },
+  for (const [config, key, text] of [
+    [{ amd_usage: 'transcoding' }, 'amd_usage', /queues frames/],
+    [{ amd_usage: 'lowlatency_high_quality' }, 'amd_usage', /0\.9 ms per AV1 frame/],
+    [{ amd_quality: 'quality' }, 'amd_quality', /especially on AV1/],
+    [{ amd_rc: 'qvbr' }, 'amd_rc', /pre-analysis/],
+    [{ amd_preanalysis: true }, 'amd_preanalysis', /~20 ms of latency/],
+    [{ amd_av1_latency_mode: 'none' }, 'amd_av1_latency_mode', /1\.3 ms per AV1 frame/],
   ]) {
-    assert.deepEqual(costs(config), [], JSON.stringify(config));
+    assert.deepEqual(costs(config), [key], JSON.stringify(config));
+    assert.match(caution(settings.get(key), amfValues(schema.settings, config)), text, key);
   }
+  for (const config of [
+    { amd_usage: 'ultralowlatency' }, { amd_usage: 'not-a-usage' }, { amd_usage: 'webcam' }, { amd_quality: 'balanced' },
+    { amd_rc: 'cbr' }, { amd_max_frame_size: 2 },
+    { amd_av1_latency_mode: 'lowest' }, { amd_enforce_hrd: 'enabled' },
+  ]) assert.deepEqual(costs(config), [], JSON.stringify(config));
 });
 
 test('a value that exposes the PC, loses progress or adds delay says so; the defaults say nothing', () => {
@@ -748,22 +871,31 @@ test('the DSU server is on this PC unless local-network access is turned on', ()
   assert.equal(lan.visibleWhen({ controller: false, enable_dsu_server: 'enabled' }), false);
 });
 
+test('a preset that removes the frame cap shows it on the row, not as a hand-set cost', () => {
+  const described = withPreset(schema.settings, 'reference');
+  const config = { stream_preset: 'reference' };
+  const current = amfValues(described, config);
+  const cap = described.find(setting => setting.key === 'amd_max_frame_size');
+  assert.match(caution(cap, current), /error correction/);
+  assert.deepEqual(handSetCautions(described, current, {}, config), []);
+});
+
 test('a dismissed caution stays dismissed when another listed one is fixed, and a new costly value shows again', () => {
   const { cautionPairs, cautionsPending, dismissCautions } = values;
-  const config = { amd_quality: 'quality', frame_pacing: 'grid' };
+  const config = { amd_usage: 'auto', amd_max_frame_size: 0 };
   const listed = handSetCautions(schema.settings, amfValues(schema.settings, config), {}, config);
   const pairs = cautionPairs(listed, amfValues(schema.settings, config));
-  assert.deepEqual(pairs, ['frame_pacing=grid', 'amd_quality=quality']);
+  assert.deepEqual(pairs, ['amd_usage=auto', 'amd_max_frame_size=0']);
   assert.equal(cautionsPending(pairs, []), true);
   const dismissed = dismissCautions(pairs, []);
   assert.equal(cautionsPending(pairs, dismissed), false);
-  // Quality fixed: the pacing caution the user already dismissed stays dismissed.
-  assert.equal(cautionsPending(['frame_pacing=grid'], dismissed), false);
+  // Usage fixed: the frame cap the user already dismissed stays dismissed.
+  assert.equal(cautionsPending(['amd_max_frame_size=0'], dismissed), false);
   // Another costly value, or a listed setting moved to another costly value, shows the banner again.
-  assert.equal(cautionsPending([...pairs, 'upnp=enabled'], dismissed), true);
-  assert.equal(cautionsPending(['amd_quality=quality', 'exit_timeout=0'], dismissed), true);
+  assert.equal(cautionsPending([...pairs, 'amd_preanalysis=true'], dismissed), true);
+  assert.equal(cautionsPending(['amd_usage=transcoding', 'amd_max_frame_size=0'], dismissed), true);
   assert.equal(cautionsPending([], dismissed), false);
-  assert.deepEqual(dismissCautions(['upnp=enabled'], dismissed), [...pairs, 'upnp=enabled']);
+  assert.deepEqual(dismissCautions(['amd_usage=transcoding'], dismissed), [...pairs, 'amd_usage=transcoding']);
 });
 
 test('retired PyroWave encode overlap and Playnite focus-exit-on-first settings are absent from the schema', () => {
@@ -988,9 +1120,13 @@ test('Updates is one choice with the check interval as a detail of the choices t
   assert.equal(settings.get('notify_pre_releases').visibleWhen, undefined);
 });
 
-test('the retired switches and minimum QPs have no row', () => {
-  for (const key of ['compute_queue_realtime', 'amd_input_queue_size', 'amd_lowlatency_mode', 'nvenc_enable_min_qp', 'nvenc_min_qp_h264', 'nvenc_min_qp_hevc', 'nvenc_min_qp_av1']) {
+test('the retired switches have no row, and the minimum QPs are off by default', () => {
+  for (const key of ['compute_queue_realtime', 'amd_input_queue_size', 'amd_lowlatency_mode', 'nvenc_enable_min_qp']) {
     assert.equal(settings.has(key), false, key);
+  }
+  for (const key of ['nvenc_min_qp_h264', 'nvenc_min_qp_hevc', 'nvenc_min_qp_av1']) {
+    assert.equal(settings.get(key).default, 0, key);
+    assert.match(settings.get(key).description, /0 to disable/, key);
   }
 });
 
@@ -1019,7 +1155,7 @@ test('the generated web schema matches the declarative TOML catalog in rust/core
     restartKeys.sort(),
     'restart flags must match settings.toml',
   );
-  assert.equal(parts.length, 230);
+  assert.equal(parts.length, 275);
 });
 
 test('D3D12 copy-queue virtual display defaults off, is advanced, overridable, and warns when enabled', () => {
@@ -1065,4 +1201,52 @@ test('Phase lock is a visible Picture / Frame pacing toggle that defaults on and
   assert.equal(ALWAYS_ON.includes('phase_lock'), false);
   assert.equal(differsFromDefault(setting, {}, {}), false);
   assert.equal(differsFromDefault(setting, {}, { phase_lock: false }), true);
+});
+
+test('SDL Xbox compatibility defaults to Automatic when controller input is enabled', () => {
+  const setting = shipped.get('sdl_gamepad_compatibility');
+  assert.deepEqual([setting.category, setting.group, setting.default], ['input', 'Controllers', 'auto']);
+  assert.equal(setting.control.kind, 'select');
+  assert.deepEqual(setting.control.options.map(option => option.value), ['auto', 'on', 'off']);
+  assert.equal(setting.visibleWhen({}), true);
+  assert.equal(setting.visibleWhen({ controller: false }), false);
+});
+
+test('controller Guide emulation lives under Controllers and the keyboard Guide shortcut lives under Keyboard', async () => {
+  const { OVERRIDE_ALLOWED } = await server.ssrLoadModule('/src/lib/schema/overrides.gen.ts');
+  const backGuide = settings.get('back_button_timeout');
+  assert.ok(backGuide);
+  assert.deepEqual([backGuide.category, backGuide.group, backGuide.default], ['input', 'Controllers', -1]);
+  assert.equal(backGuide.control.kind, 'number');
+  assert.equal(describeDefault(backGuide).text, 'Off');
+  assert.ok(OVERRIDE_ALLOWED.includes('back_button_timeout'));
+  assert.equal(backGuide.visibleWhen({}), true);
+  assert.equal(backGuide.visibleWhen({ controller: false }), false);
+  for (const ok of ['-1', '0', '500', '60000']) assert.equal(numberError(backGuide, ok), '', ok);
+  for (const bad of ['-2', '60001', '12.5']) assert.notEqual(numberError(backGuide, bad), '', bad);
+
+  const guideChord = settings.get('guide_button_chord');
+  assert.ok(guideChord);
+  assert.deepEqual([guideChord.category, guideChord.group, guideChord.default], ['input', 'Controllers', 'back']);
+  assert.equal(guideChord.control.kind, 'text');
+  assert.ok(OVERRIDE_ALLOWED.includes('guide_button_chord'));
+  assert.equal(guideChord.visibleWhen({}), true);
+  assert.equal(guideChord.visibleWhen({ controller: false }), false);
+
+  const keyGuide = settings.get('guide_button_hotkey');
+  assert.ok(keyGuide);
+  assert.deepEqual([keyGuide.category, keyGuide.group, keyGuide.default], ['input', 'Keyboard', '']);
+  assert.ok(OVERRIDE_ALLOWED.includes('guide_button_hotkey'));
+  assert.equal(keyGuide.visibleWhen({}), true);
+  assert.equal(keyGuide.visibleWhen({ keyboard: false }), false);
+  assert.equal(keyGuide.visibleWhen({ controller: false }), false);
+  assert.equal(keyGuide.visibleWhen({ keyboard: true, controller: true }), true);
+});
+
+test('background games default to Workstation and keep the helper an explicit host choice', () => {
+  const mode = settings.get('background_mode');
+  assert.equal(mode.default, 'workstation');
+  assert.deepEqual(mode.control.options.map(option => option.value), ['workstation', 'coop_helper']);
+  assert.ok(!mode.overrideAllowed);
+  assert.match(mode.description, /blocks the game/);
 });

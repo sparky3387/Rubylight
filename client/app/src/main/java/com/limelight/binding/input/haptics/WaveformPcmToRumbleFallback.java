@@ -1,7 +1,7 @@
 package com.limelight.binding.input.haptics;
 
-import java.util.HashMap;
-import java.util.Map;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Opt-in converter turning incoming authored 48 kHz stereo S16LE DualSense waveform PCM packets
@@ -31,8 +31,8 @@ public final class WaveformPcmToRumbleFallback {
 
     /** Resulting standard rumble motor values (unsigned 16-bit packed into Java {@code short}). */
     public static final class MotorLevel {
-        public final short low;
-        public final short high;
+        public short low;
+        public short high;
 
         public MotorLevel(short low, short high) {
             this.low = low;
@@ -40,12 +40,20 @@ public final class WaveformPcmToRumbleFallback {
         }
     }
 
+    private static final int FAST_SLOTS = 16;
+
     private static final class SlotState {
+        final short controllerNumber;
+        final MotorLevel scratch = new MotorLevel((short) 0, (short) 0);
         boolean haveSequence;
         int lastSequence;
         float lpState;
         float envLow;
         float envHigh;
+
+        SlotState(short controllerNumber) {
+            this.controllerNumber = controllerNumber;
+        }
 
         void resetFilters() {
             lpState = 0f;
@@ -54,21 +62,44 @@ public final class WaveformPcmToRumbleFallback {
         }
     }
 
-    private final Map<Short, SlotState> slots = new HashMap<>();
+    private final SlotState[] fastSlots = new SlotState[FAST_SLOTS];
+    private List<SlotState> extraSlots;
+
+    private SlotState getOrCreateSlot(short controllerNumber) {
+        if (controllerNumber >= 0 && controllerNumber < FAST_SLOTS) {
+            SlotState state = fastSlots[controllerNumber];
+            if (state == null) {
+                state = new SlotState(controllerNumber);
+                fastSlots[controllerNumber] = state;
+            }
+            return state;
+        }
+        if (extraSlots == null) {
+            extraSlots = new ArrayList<>(4);
+        }
+        for (int i = 0; i < extraSlots.size(); i++) {
+            SlotState state = extraSlots.get(i);
+            if (state.controllerNumber == controllerNumber) {
+                return state;
+            }
+        }
+        SlotState state = new SlotState(controllerNumber);
+        extraSlots.add(state);
+        return state;
+    }
 
     /**
      * Converts one authored waveform PCM packet for {@code controllerNumber} into smooth rumble
      * levels, or returns {@code null} if the packet is malformed, duplicate, or out of order.
+     *
+     * <p>Reuses a per-slot {@link MotorLevel} instance to avoid hot-path allocations; callers
+     * should read {@code low} and {@code high} immediately without retaining the reference.
      */
     public synchronized MotorLevel process(short controllerNumber, int sequence, byte[] pcm) {
         if (pcm == null || pcm.length < 4 || pcm.length > MAX_PACKET_BYTES || (pcm.length & 3) != 0) {
             return null;
         }
-        SlotState state = slots.get(controllerNumber);
-        if (state == null) {
-            state = new SlotState();
-            slots.put(controllerNumber, state);
-        }
+        SlotState state = getOrCreateSlot(controllerNumber);
         // Signed subtraction safely handles uint32 sequence wrap.
         if (state.haveSequence && (sequence - state.lastSequence) <= 0) {
             return null;
@@ -104,19 +135,35 @@ public final class WaveformPcmToRumbleFallback {
         state.envLow = smooth(state.envLow, lowTarget);
         state.envHigh = smooth(state.envHigh, highTarget);
 
-        short lowMotor = toMotor(state.envLow);
-        short highMotor = toMotor(state.envHigh);
-        return new MotorLevel(lowMotor, highMotor);
+        state.scratch.low = toMotor(state.envLow);
+        state.scratch.high = toMotor(state.envHigh);
+        return state.scratch;
     }
 
     /** Clears filter and sequence state for a controller slot (e.g. on detach or fallback expiry). */
     public synchronized void resetSlot(short controllerNumber) {
-        slots.remove(controllerNumber);
+        if (controllerNumber >= 0 && controllerNumber < FAST_SLOTS) {
+            fastSlots[controllerNumber] = null;
+            return;
+        }
+        if (extraSlots != null) {
+            for (int i = 0; i < extraSlots.size(); i++) {
+                if (extraSlots.get(i).controllerNumber == controllerNumber) {
+                    extraSlots.remove(i);
+                    return;
+                }
+            }
+        }
     }
 
     /** Clears all slot state (on stream stop or when fallback is toggled off). */
     public synchronized void clear() {
-        slots.clear();
+        for (int i = 0; i < FAST_SLOTS; i++) {
+            fastSlots[i] = null;
+        }
+        if (extraSlots != null) {
+            extraSlots.clear();
+        }
     }
 
     private static float smooth(float current, float target) {

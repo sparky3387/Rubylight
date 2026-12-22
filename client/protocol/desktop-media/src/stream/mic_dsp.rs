@@ -27,7 +27,10 @@
 //! after its echo cancellation; there the two settings turn those on and off (`voice_capture`) and
 //! this processor is not made, so a frame is never suppressed twice.
 
-use sonora::config::{AdaptiveDigital, GainController2, MaxProcessingRate, NoiseSuppression, NoiseSuppressionLevel, Pipeline};
+use sonora::config::{
+    AdaptiveDigital, GainController2, MaxProcessingRate, NoiseSuppression, NoiseSuppressionLevel,
+    Pipeline,
+};
 use sonora::{AudioProcessing, Config, StreamConfig};
 
 /// What the two settings ask of a microphone.
@@ -41,7 +44,10 @@ pub struct Choice {
 
 impl Choice {
     pub fn of(settings: &crate::config::Settings) -> Self {
-        Self { noise_suppression: settings.mic_noise_suppression, auto_gain: settings.mic_auto_gain }
+        Self {
+            noise_suppression: settings.mic_noise_suppression,
+            auto_gain: settings.mic_auto_gain,
+        }
     }
 
     /// Whether either is on: only then is there anything to run.
@@ -56,7 +62,11 @@ impl Choice {
 pub fn delay_samples(choice: Choice) -> usize {
     const FILTER_BANK: usize = 46;
     const OVERLAP: usize = 3 * 96;
-    if choice.noise_suppression { FILTER_BANK + OVERLAP } else { 0 }
+    if choice.noise_suppression {
+        FILTER_BANK + OVERLAP
+    } else {
+        0
+    }
 }
 
 /// Noise suppression, automatic gain or both, on one microphone's 10 ms frames.
@@ -70,7 +80,9 @@ pub struct MicDsp {
 
 impl std::fmt::Debug for MicDsp {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MicDsp").field("frame", &self.frame).finish_non_exhaustive()
+        f.debug_struct("MicDsp")
+            .field("frame", &self.frame)
+            .finish_non_exhaustive()
     }
 }
 
@@ -83,15 +95,31 @@ impl MicDsp {
         let config = Config {
             // The voice keeps its full band: at the default 32 kHz a 48 kHz microphone would be
             // resampled and cut at 16 kHz.
-            pipeline: Pipeline { maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz, ..Default::default() },
-            noise_suppression: choice.noise_suppression.then(|| NoiseSuppression { level: NoiseSuppressionLevel::Moderate, ..Default::default() }),
-            gain_controller2: choice.auto_gain.then(|| GainController2 { adaptive_digital: Some(AdaptiveDigital::default()), ..Default::default() }),
+            pipeline: Pipeline {
+                maximum_internal_processing_rate: MaxProcessingRate::Rate48kHz,
+                ..Default::default()
+            },
+            noise_suppression: choice.noise_suppression.then(|| NoiseSuppression {
+                level: NoiseSuppressionLevel::Moderate,
+                ..Default::default()
+            }),
+            gain_controller2: choice.auto_gain.then(|| GainController2 {
+                adaptive_digital: Some(AdaptiveDigital::default()),
+                ..Default::default()
+            }),
             ..Default::default()
         };
         let stream = StreamConfig::new(rate, 1);
-        let apm = AudioProcessing::builder().config(config).capture_config(stream).build();
+        let apm = AudioProcessing::builder()
+            .config(config)
+            .capture_config(stream)
+            .build();
         let frame = stream.num_frames();
-        Some(Self { apm, frame, input: vec![0.0; frame] })
+        Some(Self {
+            apm,
+            frame,
+            input: vec![0.0; frame],
+        })
     }
 
     /// Samples a frame.
@@ -104,7 +132,11 @@ impl MicDsp {
     /// bad sample cannot stay in the filters' memory.
     pub fn process(&mut self, samples: &mut [f32]) -> Result<(), String> {
         if samples.len() != self.frame {
-            return Err(format!("Microphone noise suppression takes {} samples, not {}.", self.frame, samples.len()));
+            return Err(format!(
+                "Microphone noise suppression takes {} samples, not {}.",
+                self.frame,
+                samples.len()
+            ));
         }
         for (kept, &sample) in self.input.iter_mut().zip(samples.iter()) {
             *kept = if sample.is_finite() { sample } else { 0.0 };
@@ -139,15 +171,24 @@ mod tests {
     }
 
     fn noise_suppression() -> Choice {
-        Choice { noise_suppression: true, auto_gain: false }
+        Choice {
+            noise_suppression: true,
+            auto_gain: false,
+        }
     }
 
     fn auto_gain() -> Choice {
-        Choice { noise_suppression: false, auto_gain: true }
+        Choice {
+            noise_suppression: false,
+            auto_gain: true,
+        }
     }
 
     fn both() -> Choice {
-        Choice { noise_suppression: true, auto_gain: true }
+        Choice {
+            noise_suppression: true,
+            auto_gain: true,
+        }
     }
 
     /// Runs `signal` through `dsp` frame by frame.
@@ -172,7 +213,11 @@ mod tests {
 
     #[test]
     fn the_settings_choose_it() {
-        let mut settings = crate::config::Settings { mic_noise_suppression: true, mic_auto_gain: false, ..Default::default() };
+        let mut settings = crate::config::Settings {
+            mic_noise_suppression: true,
+            mic_auto_gain: false,
+            ..Default::default()
+        };
         assert_eq!(Choice::of(&settings), noise_suppression());
         settings.mic_noise_suppression = false;
         settings.mic_auto_gain = true;
@@ -184,7 +229,10 @@ mod tests {
         assert_eq!(MicDsp::new(both(), 48_000).unwrap().frame(), 480);
         assert_eq!(MicDsp::new(both(), 16_000).unwrap().frame(), 160);
         let mut dsp = MicDsp::new(noise_suppression(), RATE).unwrap();
-        assert!(dsp.process(&mut [0.0; 160]).is_err(), "a frame of another length is refused, not cut");
+        assert!(
+            dsp.process(&mut [0.0; 160]).is_err(),
+            "a frame of another length is refused, not cut"
+        );
         assert!(dsp.process(&mut [0.0; FRAME]).is_ok());
     }
 
@@ -198,7 +246,14 @@ mod tests {
         // 300 ms of tone in each second, the rest noise alone.
         let tone_on = |i: usize| (300 * 48..600 * 48).contains(&(i % RATE as usize));
         let signal: Vec<f32> = (0..seconds * RATE as usize)
-            .map(|i| noise.sample() * 0.02 + if tone_on(i) { (TAU * tone_hz * i as f32 / RATE as f32).sin() * tone } else { 0.0 })
+            .map(|i| {
+                noise.sample() * 0.02
+                    + if tone_on(i) {
+                        (TAU * tone_hz * i as f32 / RATE as f32).sin() * tone
+                    } else {
+                        0.0
+                    }
+            })
             .collect();
         let out = run(&mut dsp, &signal);
         // The last three seconds: the noise floor in the pauses, skipping 50 ms around each edge.
@@ -210,7 +265,10 @@ mod tests {
             rms(&pause)
         };
         let (before, after) = (quiet(&signal[..]), quiet(&out[..]));
-        assert!(after < before * 0.5, "noise floor {before} became {after}: at least 6 dB lower (Moderate aims at 12)");
+        assert!(
+            after < before * 0.5,
+            "noise floor {before} became {after}: at least 6 dB lower (Moderate aims at 12)"
+        );
         // The tone's amplitude in its last burst, by projection (the delay only turns its phase).
         let burst = (5 * RATE as usize + 350 * 48)..(5 * RATE as usize + 550 * 48);
         let (mut sin, mut cos) = (0.0f64, 0.0f64);
@@ -220,7 +278,10 @@ mod tests {
             cos += out[i] as f64 * phase.cos();
         }
         let amplitude = 2.0 * (sin * sin + cos * cos).sqrt() / burst.len() as f64;
-        assert!(amplitude > tone as f64 * 0.5, "the tone came out at {amplitude}, put in at {tone}");
+        assert!(
+            amplitude > tone as f64 * 0.5,
+            "the tone came out at {amplitude}, put in at {tone}"
+        );
     }
 
     /// A quiet voice-like buzz (syllables of a 150 Hz buzz with overtones, about -45 dBFS) comes
@@ -231,21 +292,30 @@ mod tests {
         let buzz = |i: usize| -> f32 {
             let t = i as f32 / RATE as f32;
             let syllable = (TAU * 4.0 * t).sin().max(0.0);
-            (1..=12).map(|k| (TAU * 150.0 * k as f32 * t).sin() / k as f32).sum::<f32>() * 0.004 * syllable
+            (1..=12)
+                .map(|k| (TAU * 150.0 * k as f32 * t).sin() / k as f32)
+                .sum::<f32>()
+                * 0.004
+                * syllable
         };
         let signal: Vec<f32> = (0..RATE as usize).map(buzz).collect();
         let out = run(&mut dsp, &signal);
         // Frames 10 to 100: the first 100 ms aside.
         let window = 10 * FRAME..100 * FRAME;
         let (before, after) = (rms(&signal[window.clone()]), rms(&out[window]));
-        assert!(after > before * 2.0, "quiet speech at {before} came out at {after}: at least 6 dB louder");
+        assert!(
+            after > before * 2.0,
+            "quiet speech at {before} came out at {after}: at least 6 dB louder"
+        );
     }
 
     /// AGC2's limiter keeps a loud voice under full scale instead of boosting it into clipping.
     #[test]
     fn automatic_gain_never_pushes_a_loud_voice_past_full_scale() {
         let mut dsp = MicDsp::new(both(), RATE).unwrap();
-        let signal: Vec<f32> = (0..RATE as usize).map(|i| (TAU * 200.0 * i as f32 / RATE as f32).sin() * 0.9).collect();
+        let signal: Vec<f32> = (0..RATE as usize)
+            .map(|i| (TAU * 200.0 * i as f32 / RATE as f32).sin() * 0.9)
+            .collect();
         let out = run(&mut dsp, &signal);
         assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
     }
@@ -257,12 +327,23 @@ mod tests {
                 let mut dsp = MicDsp::new(choice, rate).unwrap();
                 let frame = dsp.frame();
                 let mut frames: Vec<Vec<f32>> = vec![vec![0.0; frame]; 50];
-                frames.extend((0..50).map(|n| (0..frame).map(|i| if (i / 8 + n) % 2 == 0 { 1.0 } else { -1.0 }).collect()));
-                frames.extend((0..10).map(|_| (0..frame).map(|i| [1.5, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 5]).collect()));
+                frames.extend((0..50).map(|n| {
+                    (0..frame)
+                        .map(|i| if (i / 8 + n) % 2 == 0 { 1.0 } else { -1.0 })
+                        .collect()
+                }));
+                frames.extend((0..10).map(|_| {
+                    (0..frame)
+                        .map(|i| [1.5, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY][i % 5])
+                        .collect()
+                }));
                 frames.extend((0..50).map(|_| vec![0.0; frame]));
                 for (n, mut samples) in frames.into_iter().enumerate() {
                     dsp.process(&mut samples).unwrap();
-                    assert!(samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0), "{choice:?} at {rate} Hz, frame {n}: {samples:?}");
+                    assert!(
+                        samples.iter().all(|s| s.is_finite() && s.abs() <= 1.0),
+                        "{choice:?} at {rate} Hz, frame {n}: {samples:?}"
+                    );
                 }
             }
         }
@@ -280,14 +361,31 @@ mod tests {
             let mut dsp = MicDsp::new(choice, RATE).unwrap();
             let mut noise = Noise(11);
             // 50 ms noise bursts, so the suppressor never takes them for the steady background.
-            let signal: Vec<f32> = (0..3 * RATE as usize).map(|i| if (i / 2400) % 2 == 0 { noise.sample() * 0.3 } else { 0.0 }).collect();
+            let signal: Vec<f32> = (0..3 * RATE as usize)
+                .map(|i| {
+                    if (i / 2400) % 2 == 0 {
+                        noise.sample() * 0.3
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
             let out = run(&mut dsp, &signal);
             let scores: Vec<f64> = (0..600)
-                .map(|lag| (RATE as usize..signal.len()).map(|i| out[i] as f64 * signal[i - lag] as f64).sum())
+                .map(|lag| {
+                    (RATE as usize..signal.len())
+                        .map(|i| out[i] as f64 * signal[i - lag] as f64)
+                        .sum()
+                })
                 .collect();
-            let lag = (0..scores.len()).max_by(|&a, &b| scores[a].total_cmp(&scores[b])).unwrap();
+            let lag = (0..scores.len())
+                .max_by(|&a, &b| scores[a].total_cmp(&scores[b]))
+                .unwrap();
             let expected = delay_samples(choice);
-            assert!(lag.abs_diff(expected) <= 1, "{choice:?}: the output lines up {lag} samples late, {expected} stated");
+            assert!(
+                lag.abs_diff(expected) <= 1,
+                "{choice:?}: the output lines up {lag} samples late, {expected} stated"
+            );
         }
     }
 }

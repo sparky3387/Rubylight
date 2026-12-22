@@ -54,7 +54,7 @@ final class MediaCodecOverlayReport {
                 " HDR " + onOff(Boolean.TRUE.equals(r.currentHdrMode)) +
                 (r.getPreferredColorRange() == MoonBridge.COLOR_RANGE_FULL ? " full range" : "") +
                 " | engine " + StreamEngine.label() +
-                " | low latency " + onOff(lowLatency) + ", vendor " + onOff(r.session.hungKeysOfConfigured() == null) +
+                " | low latency " + onOff(lowLatency) + ", vendor " + describeVendor(r) +
                 ", hints " + onOff(r.prefs.phonePerformanceHints) + ", RFI " + onOff(rfi) +
                 ", keyframe net " + onOff(safetyNet != null) +
                 " | frames in " + r.numFramesIn + " out " + r.numFramesOut + " rendered " + total.totalFramesRendered +
@@ -109,18 +109,30 @@ final class MediaCodecOverlayReport {
                 (r.vulkanOutputs > 0 ? ", Vulkan renderer " + r.vulkanOutputs + " outputs" : "") +
                 // Fractional V-Sync, or Smoothest and the FPS limit at a whole multiple (smoothDisplayNs).
                 (r.heldAnchorRefreshes > 1 ? ", each frame held " + r.heldAnchorRefreshes + " refreshes" : "") +
-                ", PC frame times " + onOff(r.hostFrameTimes) +
-                ", " + timedToScreen(r) +
+                describeLowLatencyReleaseMode(r) +
+                ", PC frame times " + describeHostFrameTimes(r) +
+                ", " + describePhaseReporting(r) +
                 ", ARR screen " + onOff(r.outputHasArrSupport) +
                 ", VRR " + onOff(r.prefs.vrr) +
                 ", vsync " + (refreshNs > 0 ? String.format(Locale.ROOT, "%.2f ms", refreshNs / 1e6) : "unknown");
     }
 
-    private static String timedToScreen(MediaCodecDecoderRenderer r) {
-        String off = !r.hostPhaseLock ? "other PC" : r.phaseReports > 0 ? null :
+    private static String describeLowLatencyReleaseMode(MediaCodecDecoderRenderer r) {
+        return r.framePresenter != null ? r.framePresenter.describeReleaseMethod() : "";
+    }
+
+    private static String describeHostFrameTimes(MediaCodecDecoderRenderer r) {
+        if (!r.hostFrameTimes) return "off";
+        String summary = r.hostFrameClock.summary();
+        return summary != null ? "on (" + summary + ")" : "on";
+    }
+
+    private static String describePhaseReporting(MediaCodecDecoderRenderer r) {
+        String off = !r.prefs.phaseLock ? "off in settings" : !r.hostPhaseLock ? "other PC" :
+                r.vsyncPacer.adaptiveInUse() ? "adaptive screen" : r.phaseReports > 0 ? null :
                 r.telemetry.phaseLockOff != null ? r.telemetry.phaseLockOff :
                 r.vulkanOutputs > 0 ? "Vulkan" : r.balancedOnVsync > 0 ? "Balanced queue" : "no reports";
-        return "timed to your screen " + (off == null ? "on" : "off (" + off + ")") + ", report batches " + r.phaseReports;
+        return "client phase reporting " + (off == null ? "on (host steering unconfirmed)" : "off (" + off + ")") + ", report batches " + r.phaseReports;
     }
 
     private static String thermalName(int level) {
@@ -321,14 +333,14 @@ final class MediaCodecOverlayReport {
         decode.append('\n').append(t.thermalStats());
         MoonBridge.tickCaptureClockProbe();
         long[] captureLatencyBuf = new long[4];
-        String captureLatencyStatsLine = null;
+        String captureLatencyHudLine = null;
         String captureLatencyShort = null;
         if (MoonBridge.captureLatencyStats(captureLatencyBuf)) {
             boolean displayConfirmed = captureLatencyBuf[0] != 0;
-            captureLatencyStatsLine = PerformanceOverlay.captureLatencyLine(
+            captureLatencyHudLine = PerformanceOverlay.captureLatencyLine(
                     r.context, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3], false);
             captureLatencyShort = PerformanceHudConfig.shortCaptureLatency(
-                    locale, captureLatencyBuf[1], captureLatencyBuf[3]);
+                    r.context, displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[3]);
             String captureLatencyDebugLine = PerformanceOverlay.captureLatencyLine(
                     displayConfirmed, captureLatencyBuf[1], captureLatencyBuf[2], captureLatencyBuf[3], true);
             if (captureLatencyDebugLine != null) {
@@ -344,7 +356,6 @@ final class MediaCodecOverlayReport {
                 networkMs, varianceMs, t.shownHostProcessingMs,
                 PerformanceOverlay.average(timings, FrameLatencyStats.HOST_SENT_STAGE), t.shownDecodeTimeMs,
                 PerformanceOverlay.average(timings, 2), !mediaCodec);
-        statsText = PerformanceOverlay.withCaptureLatency(statsText, captureLatencyStatsLine);
         statsText = PerformanceOverlay.withDecoderDrops(r.context, statsText, fps.decoderDrops);
         r.perfListener.onPerfSnapshot(new PerformanceHudConfig.Snapshot(
                 stream,
@@ -362,7 +373,7 @@ final class MediaCodecOverlayReport {
                 t.shownDecodeTimeMs,
                 PerformanceOverlay.average(timings, 2),
                 !mediaCodec,
-                captureLatencyStatsLine,
+                captureLatencyHudLine,
                 captureLatencyShort,
                 fps.decoderDrops));
         r.perfListener.onPerfUpdate(video.toString(), network, decode.toString(),
@@ -463,5 +474,156 @@ final class MediaCodecOverlayReport {
         } catch (IllegalArgumentException e) {
             return s + label + " achievable FPS range: UNSUPPORTED!" + delimiter;
         }
+    }
+
+    static String describeVendor(MediaCodecDecoderRenderer r) {
+        String offReason = r.session.vendorLowLatencyOffReason;
+        if (offReason == null && r.session.hungKeysOfConfigured() != null) {
+            offReason = "hang";
+        }
+        return offReason == null ? "on" : "off (" + offReason + ")";
+    }
+
+    /**
+     * Concise actionable diagnostics for Stream Doctor's technical section covering
+     * vendor-key quarantine, full-range Vulkan fallback, decoder color mismatches,
+     * and dead render callbacks. Empty when no anomaly is active.
+     */
+    static String diagnosticSummary(MediaCodecDecoderRenderer r) {
+        StringBuilder out = new StringBuilder();
+        String decoder = r.activeDecoderName != null ? r.activeDecoderName : "(none)";
+        String offReason = r.session.vendorLowLatencyOffReason;
+        MediaCodecDecoderRenderer.HungKeys hung = r.session.hungKeysOfConfigured();
+        if ("vulkan".equals(offReason)) {
+            if (r.vulkanRenderer != null) {
+                appendLine(out, "Vendor low-latency keys: off on " + decoder +
+                        " because Vulkan is drawing" +
+                        (r.fullRangeVulkanActive ? " (switched for full color range)" : ""));
+            } else if (r.wantVulkan) {
+                appendLine(out, "Vendor low-latency keys: off on " + decoder +
+                        " because Vulkan rendering is pending");
+            } else {
+                appendLine(out, "Vendor low-latency keys: off on " + decoder +
+                        " (configured for Vulkan rendering)");
+            }
+        } else if ("hang".equals(offReason) || (offReason == null && hung != null)) {
+            appendLine(out, "Vendor low-latency keys: off after an earlier hang on " + decoder +
+                    (hung != null ? " (" + MediaCodecTelemetry.describeKeys(hung.keys) + ")" : "") +
+                    " — reset in Settings > Advanced > Compatibility to retry");
+        } else if ("setting".equals(offReason)) {
+            appendLine(out, "Vendor low-latency keys: off in Settings (MediaTek decoder tuning = Off)");
+        } else if ("override".equals(offReason)) {
+            appendLine(out, "Vendor low-latency keys: off by debug.nightjar.mtk_preset override");
+        } else if ("hevc_off".equals(offReason)) {
+            appendLine(out, "Vendor low-latency keys: off (HEVC low-latency flags disabled)");
+        } else if ("fallback".equals(offReason)) {
+            appendLine(out, "Vendor low-latency keys: off on " + decoder +
+                    " (not applied after configure fallback)");
+        }
+        if (r.fullRangeVulkanActive && r.vulkanRenderer != null && !"vulkan".equals(offReason)) {
+            appendLine(out, "Full color range: decoder fell back to Vulkan rendering");
+        }
+        appendColorMismatch(out, r);
+        boolean direct = r.vulkanRenderer == null && r.upscaler == null && r.packing == null
+                && (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) == 0;
+        if (direct && r.activeDecoderName != null) {
+            if (r.compositorWatch.isCallbackRecoveryLocked()) {
+                appendLine(out, "Display callbacks: recovered with compositor keepalive");
+            } else if (!r.session.frameRenderedListenerSet) {
+                appendLine(out, "Display callbacks: OnFrameRendered listener unavailable");
+            }
+        }
+        return out.toString();
+    }
+
+    private static void appendColorMismatch(StringBuilder out, MediaCodecDecoderRenderer r) {
+        MediaFormat format = r.outputFormat;
+        if (format == null || r.dolbyVisionActive || r.packing != null
+                || (r.videoFormat & MoonBridge.VIDEO_FORMAT_MASK_PYROWAVE) != 0) {
+            return;
+        }
+        boolean hdr = r.currentHdrMode != null ? r.currentHdrMode : r.codecSelector.assumesHdr();
+        Integer range = format.containsKey(MediaFormat.KEY_COLOR_RANGE)
+                ? format.getInteger(MediaFormat.KEY_COLOR_RANGE) : null;
+        Integer standard = format.containsKey(MediaFormat.KEY_COLOR_STANDARD)
+                ? format.getInteger(MediaFormat.KEY_COLOR_STANDARD) : null;
+        Integer transfer = format.containsKey(MediaFormat.KEY_COLOR_TRANSFER)
+                ? format.getInteger(MediaFormat.KEY_COLOR_TRANSFER) : null;
+        int wantedRange = r.getPreferredColorRange();
+        if (!hdr) {
+            if (range != null && range != 0) {
+                if (wantedRange == MoonBridge.COLOR_RANGE_LIMITED && range == MediaFormat.COLOR_RANGE_FULL) {
+                    appendLine(out, "Color mismatch: requested SDR limited range, decoder reports full range");
+                } else if (wantedRange == MoonBridge.COLOR_RANGE_FULL && range == MediaFormat.COLOR_RANGE_LIMITED) {
+                    appendLine(out, "Color mismatch: requested SDR full range, decoder reports limited range");
+                }
+            }
+            int wantedSpace = r.getPreferredColorSpace();
+            int wantedStandard = wantedSpace == MoonBridge.COLORSPACE_REC_601
+                    ? MediaFormat.COLOR_STANDARD_BT601_NTSC
+                    : wantedSpace == MoonBridge.COLORSPACE_REC_2020
+                    ? MediaFormat.COLOR_STANDARD_BT2020
+                    : MediaFormat.COLOR_STANDARD_BT709;
+            if (standard != null && standard != 0 && standard != wantedStandard) {
+                appendLine(out, "Color mismatch: requested color-standard " + colorStandardName(wantedStandard)
+                        + ", decoder reports " + colorStandardName(standard));
+            }
+            if (transfer != null && transfer != 0 && (transfer == MediaFormat.COLOR_TRANSFER_ST2084
+                    || transfer == MediaFormat.COLOR_TRANSFER_HLG)) {
+                appendLine(out, "Color mismatch: SDR stream, decoder reports HDR transfer "
+                        + colorTransferName(transfer));
+            }
+        } else {
+            if (range != null && range != 0) {
+                if (wantedRange == MoonBridge.COLOR_RANGE_LIMITED && range == MediaFormat.COLOR_RANGE_FULL) {
+                    appendLine(out, "Color mismatch: requested HDR limited range, decoder reports full range");
+                } else if (wantedRange == MoonBridge.COLOR_RANGE_FULL && range == MediaFormat.COLOR_RANGE_LIMITED) {
+                    appendLine(out, "Color mismatch: requested HDR full range, decoder reports limited range");
+                }
+            }
+            if (standard != null && standard != 0 && standard != MediaFormat.COLOR_STANDARD_BT2020) {
+                appendLine(out, "Color mismatch: HDR stream expects BT.2020, decoder reports "
+                        + colorStandardName(standard));
+            }
+            if (transfer != null && transfer != 0) {
+                if (transfer == MediaFormat.COLOR_TRANSFER_SDR_VIDEO) {
+                    appendLine(out, "Color mismatch: HDR stream, decoder reports SDR transfer");
+                } else {
+                    int wantedTransfer = r.getStreamTransfer();
+                    if ((wantedTransfer == MediaFormat.COLOR_TRANSFER_ST2084
+                            || wantedTransfer == MediaFormat.COLOR_TRANSFER_HLG)
+                            && (transfer == MediaFormat.COLOR_TRANSFER_ST2084
+                            || transfer == MediaFormat.COLOR_TRANSFER_HLG)
+                            && transfer != wantedTransfer) {
+                        appendLine(out, "Color mismatch: requested HDR transfer " + colorTransferName(wantedTransfer)
+                                + ", decoder reports " + colorTransferName(transfer));
+                    }
+                }
+            }
+        }
+    }
+
+    private static String colorStandardName(int standard) {
+        switch (standard) {
+            case MediaFormat.COLOR_STANDARD_BT709: return "BT.709";
+            case MediaFormat.COLOR_STANDARD_BT601_NTSC: return "BT.601 NTSC";
+            case MediaFormat.COLOR_STANDARD_BT601_PAL: return "BT.601 PAL";
+            case MediaFormat.COLOR_STANDARD_BT2020: return "BT.2020";
+            default: return String.valueOf(standard);
+        }
+    }
+
+    private static String colorTransferName(int transfer) {
+        switch (transfer) {
+            case MediaFormat.COLOR_TRANSFER_SDR_VIDEO: return "SDR";
+            case MediaFormat.COLOR_TRANSFER_ST2084: return "PQ (ST 2084)";
+            case MediaFormat.COLOR_TRANSFER_HLG: return "HLG";
+            default: return String.valueOf(transfer);
+        }
+    }
+
+    private static void appendLine(StringBuilder out, String line) {
+        if (out.length() > 0) out.append('\n');
+        out.append(line);
     }
 }

@@ -1,4 +1,4 @@
-//! Windows capture, Direct3D colour conversion, AMF/NVENC/PyroWave encoding, and GPU telemetry.
+//! Windows capture, Direct3D colour conversion, AMF/NVENC/Quick Sync/PyroWave encoding, and GPU telemetry.
 #![cfg(windows)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 #![warn(clippy::print_stdout, clippy::print_stderr)]
@@ -28,6 +28,7 @@ pub mod overlay;
 pub mod present_timing;
 pub(crate) mod process_info;
 pub mod pyrowave;
+pub mod qsv;
 pub mod radeon;
 pub mod rtx_profiles;
 pub mod rtx_video;

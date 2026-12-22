@@ -32,14 +32,14 @@
     min-width: 0;
     padding-inline: var(--space-3) var(--space-4);
     border: 1px solid var(--line);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius);
     background: var(--panel);
-    box-shadow: var(--edge);
     color: var(--ink-2);
     font-size: var(--text-sm);
     font-weight: var(--weight-semibold);
     text-decoration: none;
-    transition: border-color var(--duration-fast);
+    transition: border-color var(--duration-fast), color var(--duration-fast), background-color var(--duration-fast);
+    animation: console-fade var(--duration-base) var(--ease-enter);
   }
   .live-badge:hover {
     border-color: var(--line-strong);

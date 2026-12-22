@@ -1,7 +1,7 @@
 package com.limelight.binding.input;
 
-import java.util.HashMap;
-import java.util.Map;
+import java.util.ArrayList;
+import java.util.List;
 
 /**
  * Pure per-slot rumble arbitration ensuring authored host rumble, hardware waveform haptics,
@@ -35,18 +35,21 @@ public final class RumblePriorityTracker {
     }
 
     public static final class ResolvedRumble {
-        public final short low;
-        public final short high;
-        public final Source source;
+        public short low;
+        public short high;
+        public Source source;
 
-        ResolvedRumble(short low, short high, Source source) {
+        public ResolvedRumble(short low, short high, Source source) {
             this.low = low;
             this.high = high;
             this.source = source;
         }
     }
 
+    private static final int FAST_SLOTS = 16;
+
     private static final class SlotState {
+        final short controllerNumber;
         short hostLow;
         short hostHigh;
         long lastHostActiveMs = Long.MIN_VALUE;
@@ -60,19 +63,47 @@ public final class RumblePriorityTracker {
         long authoredFallbackExpiresMs = Long.MIN_VALUE;
 
         boolean hardwareWaveformActive;
+
+        SlotState(short controllerNumber) {
+            this.controllerNumber = controllerNumber;
+        }
     }
 
-    private final Map<Short, SlotState> slots = new HashMap<>();
+    private final SlotState[] fastSlots = new SlotState[FAST_SLOTS];
+    private List<SlotState> extraSlots;
     private short audioLow;
     private short audioHigh;
     private boolean deviceHostActive;
     private long lastDeviceHostActiveMs = Long.MIN_VALUE;
 
+    private SlotState findSlot(short controllerNumber) {
+        if (controllerNumber >= 0 && controllerNumber < FAST_SLOTS) {
+            return fastSlots[controllerNumber];
+        }
+        if (extraSlots != null) {
+            for (int i = 0; i < extraSlots.size(); i++) {
+                SlotState s = extraSlots.get(i);
+                if (s.controllerNumber == controllerNumber) {
+                    return s;
+                }
+            }
+        }
+        return null;
+    }
+
     private SlotState slot(short controllerNumber) {
-        SlotState s = slots.get(controllerNumber);
-        if (s == null) {
-            s = new SlotState();
-            slots.put(controllerNumber, s);
+        SlotState s = findSlot(controllerNumber);
+        if (s != null) {
+            return s;
+        }
+        s = new SlotState(controllerNumber);
+        if (controllerNumber >= 0 && controllerNumber < FAST_SLOTS) {
+            fastSlots[controllerNumber] = s;
+        } else {
+            if (extraSlots == null) {
+                extraSlots = new ArrayList<>(4);
+            }
+            extraSlots.add(s);
         }
         return s;
     }
@@ -101,10 +132,21 @@ public final class RumblePriorityTracker {
 
     /** Clears synthesized Steam haptic state across all slots. */
     public void clearSteamHaptics() {
-        for (SlotState s : slots.values()) {
-            s.steamLow = 0;
-            s.steamHigh = 0;
-            s.lastSteamActiveMs = Long.MIN_VALUE;
+        for (int i = 0; i < FAST_SLOTS; i++) {
+            SlotState s = fastSlots[i];
+            if (s != null) {
+                s.steamLow = 0;
+                s.steamHigh = 0;
+                s.lastSteamActiveMs = Long.MIN_VALUE;
+            }
+        }
+        if (extraSlots != null) {
+            for (int i = 0; i < extraSlots.size(); i++) {
+                SlotState s = extraSlots.get(i);
+                s.steamLow = 0;
+                s.steamHigh = 0;
+                s.lastSteamActiveMs = Long.MIN_VALUE;
+            }
         }
     }
 
@@ -147,17 +189,32 @@ public final class RumblePriorityTracker {
     /** Clears authored fallback on any slot whose expiry deadline has elapsed, returning true if changed. */
     public boolean expireAuthoredFallbacks(long nowMs) {
         boolean expiredAny = false;
-        for (SlotState s : slots.values()) {
-            if ((s.authoredFallbackLow != 0 || s.authoredFallbackHigh != 0)
-                    && s.authoredFallbackExpiresMs != Long.MIN_VALUE
-                    && nowMs >= s.authoredFallbackExpiresMs) {
-                s.authoredFallbackLow = 0;
-                s.authoredFallbackHigh = 0;
-                s.authoredFallbackExpiresMs = Long.MIN_VALUE;
+        for (int i = 0; i < FAST_SLOTS; i++) {
+            if (expireSlotFallback(fastSlots[i], nowMs)) {
                 expiredAny = true;
             }
         }
+        if (extraSlots != null) {
+            for (int i = 0; i < extraSlots.size(); i++) {
+                if (expireSlotFallback(extraSlots.get(i), nowMs)) {
+                    expiredAny = true;
+                }
+            }
+        }
         return expiredAny;
+    }
+
+    private static boolean expireSlotFallback(SlotState s, long nowMs) {
+        if (s != null
+                && (s.authoredFallbackLow != 0 || s.authoredFallbackHigh != 0)
+                && s.authoredFallbackExpiresMs != Long.MIN_VALUE
+                && nowMs >= s.authoredFallbackExpiresMs) {
+            s.authoredFallbackLow = 0;
+            s.authoredFallbackHigh = 0;
+            s.authoredFallbackExpiresMs = Long.MIN_VALUE;
+            return true;
+        }
+        return false;
     }
 
     /** Updates the client-side audio-to-haptics motor request. */
@@ -168,31 +225,57 @@ public final class RumblePriorityTracker {
 
     /** Resolves the effective motor target and winning source for a controller slot at {@code nowMs}. */
     public ResolvedRumble resolve(short controllerNumber, long nowMs) {
-        SlotState s = slots.get(controllerNumber);
+        ResolvedRumble out = new ResolvedRumble((short) 0, (short) 0, Source.NONE);
+        resolveInto(controllerNumber, nowMs, out);
+        return out;
+    }
+
+    /** Zero-allocation resolution writing the winning target and source into {@code out}. */
+    public void resolveInto(short controllerNumber, long nowMs, ResolvedRumble out) {
+        SlotState s = findSlot(controllerNumber);
         if (s != null) {
             if (s.hostLow != 0 || s.hostHigh != 0) {
-                return new ResolvedRumble(s.hostLow, s.hostHigh, Source.HOST);
+                out.low = s.hostLow;
+                out.high = s.hostHigh;
+                out.source = Source.HOST;
+                return;
             }
             if (s.steamLow != 0 || s.steamHigh != 0) {
-                return new ResolvedRumble(s.steamLow, s.steamHigh, Source.STEAM_HAPTICS);
+                out.low = s.steamLow;
+                out.high = s.steamHigh;
+                out.source = Source.STEAM_HAPTICS;
+                return;
             }
             if (s.hardwareWaveformActive) {
-                return new ResolvedRumble((short) 0, (short) 0, Source.HARDWARE_WAVEFORM);
+                out.low = 0;
+                out.high = 0;
+                out.source = Source.HARDWARE_WAVEFORM;
+                return;
             }
             if ((s.authoredFallbackLow != 0 || s.authoredFallbackHigh != 0)
                     && s.authoredFallbackExpiresMs != Long.MIN_VALUE
                     && nowMs < s.authoredFallbackExpiresMs) {
-                return new ResolvedRumble(
-                        s.authoredFallbackLow, s.authoredFallbackHigh, Source.AUTHORED_FALLBACK);
+                out.low = s.authoredFallbackLow;
+                out.high = s.authoredFallbackHigh;
+                out.source = Source.AUTHORED_FALLBACK;
+                return;
             }
             if (inCooldown(s.lastHostActiveMs, nowMs) || inCooldown(s.lastSteamActiveMs, nowMs)) {
-                return new ResolvedRumble((short) 0, (short) 0, Source.COOLDOWN);
+                out.low = 0;
+                out.high = 0;
+                out.source = Source.COOLDOWN;
+                return;
             }
         }
         if (audioLow != 0 || audioHigh != 0) {
-            return new ResolvedRumble(audioLow, audioHigh, Source.AUDIO_HAPTICS);
+            out.low = audioLow;
+            out.high = audioHigh;
+            out.source = Source.AUDIO_HAPTICS;
+            return;
         }
-        return new ResolvedRumble((short) 0, (short) 0, Source.NONE);
+        out.low = 0;
+        out.high = 0;
+        out.source = Source.NONE;
     }
 
     private static boolean inCooldown(long lastActiveMs, long nowMs) {
@@ -205,28 +288,40 @@ public final class RumblePriorityTracker {
     public void clearSecondary() {
         audioLow = 0;
         audioHigh = 0;
-        for (SlotState s : slots.values()) {
-            s.steamLow = 0;
-            s.steamHigh = 0;
-            s.lastSteamActiveMs = Long.MIN_VALUE;
-            s.authoredFallbackLow = 0;
-            s.authoredFallbackHigh = 0;
-            s.authoredFallbackExpiresMs = Long.MIN_VALUE;
-            s.hardwareWaveformActive = false;
+        for (int i = 0; i < FAST_SLOTS; i++) {
+            clearSlotSecondary(fastSlots[i]);
         }
+        if (extraSlots != null) {
+            for (int i = 0; i < extraSlots.size(); i++) {
+                clearSlotSecondary(extraSlots.get(i));
+            }
+        }
+    }
+
+    private static void clearSlotSecondary(SlotState s) {
+        if (s == null) return;
+        s.steamLow = 0;
+        s.steamHigh = 0;
+        s.lastSteamActiveMs = Long.MIN_VALUE;
+        s.authoredFallbackLow = 0;
+        s.authoredFallbackHigh = 0;
+        s.authoredFallbackExpiresMs = Long.MIN_VALUE;
+        s.hardwareWaveformActive = false;
     }
 
     /** Clears host and secondary state for a single released controller slot. */
     public void resetSlot(short controllerNumber) {
-        slots.remove(controllerNumber);
-    }
-
-    /** Clears all host and secondary state across all slots. */
-    public void clearAll() {
-        slots.clear();
-        audioLow = 0;
-        audioHigh = 0;
-        deviceHostActive = false;
-        lastDeviceHostActiveMs = Long.MIN_VALUE;
+        if (controllerNumber >= 0 && controllerNumber < FAST_SLOTS) {
+            fastSlots[controllerNumber] = null;
+            return;
+        }
+        if (extraSlots != null) {
+            for (int i = 0; i < extraSlots.size(); i++) {
+                if (extraSlots.get(i).controllerNumber == controllerNumber) {
+                    extraSlots.remove(i);
+                    return;
+                }
+            }
+        }
     }
 }

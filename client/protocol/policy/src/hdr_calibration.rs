@@ -277,7 +277,9 @@ impl CalibrationSession {
     pub fn new(initial: Option<HdrCalibrationVolume>) -> Self {
         Self {
             step: CalibrationStep::MinLuminance,
-            volume: initial.unwrap_or(HdrCalibrationVolume::DEFAULT).normalized(),
+            volume: initial
+                .unwrap_or(HdrCalibrationVolume::DEFAULT)
+                .normalized(),
         }
     }
 
@@ -627,7 +629,9 @@ mod tests {
         assert!((nits_to_pq(1000.0) - 0.7518).abs() < 0.001);
         assert!((nits_to_pq(4000.0) - 0.9026).abs() < 0.001);
 
-        for nits in [0.001, 0.005, 0.05, 0.5, 10.0, 100.0, 203.0, 400.0, 1000.0, 2000.0, 4000.0] {
+        for nits in [
+            0.001, 0.005, 0.05, 0.5, 10.0, 100.0, 203.0, 400.0, 1000.0, 2000.0, 4000.0,
+        ] {
             let pq = nits_to_pq(nits);
             let recovered = pq_to_nits(pq);
             assert!(
@@ -660,7 +664,9 @@ mod tests {
         assert_eq!(p2.surround.nits, 0.0);
         assert_eq!(p2.outer_patch.nits, 1200.0);
         assert!(p2.inner_target.nits > 1200.0);
-        assert!((p2.inner_target.pq - p2.outer_patch.pq - CLIP_PATTERN_PQ_DELTA as f32).abs() < 1e-4);
+        assert!(
+            (p2.inner_target.pq - p2.outer_patch.pq - CLIP_PATTERN_PQ_DELTA as f32).abs() < 1e-4
+        );
 
         let p3 = pattern_for(CalibrationStep::MaxFullFrame, vol);
         assert!(p3.full_frame);

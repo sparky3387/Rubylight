@@ -3,6 +3,10 @@ package com.limelight.nvstream.mdns;
 import java.net.Inet6Address;
 import java.net.InetAddress;
 
+/**
+ * Value object representing a host discovered over mDNS with its service name, IPv4/IPv6
+ * addresses, and advertised port.
+ */
 public class MdnsComputer {
     private InetAddress localAddr;
     private Inet6Address v6Addr;

@@ -103,7 +103,7 @@ public class StreamDoctorControllerTest {
         assertTrue(last().busy);
         assertTrue("sent off the UI thread", host.applies.isEmpty());
         host.runWork();
-        assertEquals(Arrays.asList("apply null"), host.applies);
+        assertEquals(Arrays.asList("bitrate_stepdown apply null"), host.applies);
         assertEquals(Arrays.asList(36000), host.applied);
         assertTrue("never the classic trial too", host.classic.isEmpty());
         assertFalse(last().busy);
@@ -113,8 +113,38 @@ public class StreamDoctorControllerTest {
 
         controller.undoBitrate();
         host.runWork();
-        assertEquals(Arrays.asList("apply null", "undo t-3"), host.applies);
+        assertEquals(Arrays.asList("bitrate_stepdown apply null", "bitrate_stepdown undo t-3"), host.applies);
         assertEquals(Arrays.asList(36000, 45000), host.applied);
+    }
+
+    @Test
+    public void hostWifiKeepAwakeAppliesAndUndoesIndependentlyOfBitrate() {
+        String openKeepAwake = "{\"id\":\"wifi_keep_awake\",\"configurable\":true,\"target_kbps\":null,\"reason\":null,\"message\":null}";
+        String activeKeepAwake = "{\"id\":\"wifi_keep_awake\",\"configurable\":false,\"target_kbps\":null,\"reason\":\"already_active\",\"message\":null}";
+        String kaTrial = "[{\"trial_id\":\"t-ka-1\",\"remedy\":\"wifi_keep_awake\",\"applied_value\":2,\"previous_value\":0,\"can_undo\":true}]";
+        host.offered = true;
+        host.facts.wireless = true;
+        host.snapshot = snapshot(true, "[]", OPEN_REMEDY + "," + openKeepAwake);
+        host.diagnosis = verdict("network_jitter", "[{\"remedy\":\"wifi_keep_awake\"}]");
+        controller.open(view);
+        host.runWork();
+        assertTrue(abilities().optBoolean("wifi_keepawake"));
+        assertFalse(last().undoWifiKeepAwake);
+
+        host.answer = snapshot(true, kaTrial, OPEN_REMEDY + "," + activeKeepAwake);
+        controller.apply(last().verdict.remedy(StreamDoctorVerdict.WIFI_KEEP_AWAKE));
+        host.runWork();
+        assertEquals(Arrays.asList("wifi_keep_awake apply null"), host.applies);
+        assertTrue("bitrate callback stays untouched", host.applied.isEmpty());
+        assertTrue(last().undoWifiKeepAwake);
+        assertFalse(abilities().optBoolean("wifi_keepawake"));
+
+        host.answer = snapshot(true, "[]", OPEN_REMEDY + "," + openKeepAwake);
+        controller.undoWifiKeepAwake();
+        host.runWork();
+        assertEquals(Arrays.asList("wifi_keep_awake apply null", "wifi_keep_awake undo t-ka-1"), host.applies);
+        assertFalse(last().undoWifiKeepAwake);
+        assertTrue(abilities().optBoolean("wifi_keepawake"));
     }
 
     @Test
@@ -359,8 +389,8 @@ public class StreamDoctorControllerTest {
             fetches++;
             return NativeStreamDoctor.parse(Json.parseObject(snapshot));
         }
-        @Override public NativeStreamDoctor apply(boolean undo, String trialId) throws NativeApiException {
-            applies.add((undo ? "undo " : "apply ") + trialId);
+        @Override public NativeStreamDoctor apply(String remedy, boolean undo, String trialId) throws NativeApiException {
+            applies.add(remedy + (undo ? " undo " : " apply ") + trialId);
             if (refusal != null) throw refusal;
             return NativeStreamDoctor.parse(Json.parseObject(answer));
         }

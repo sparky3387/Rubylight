@@ -7,15 +7,15 @@ use std::sync::Arc;
 
 use egui::epaint::{Mesh, PaintCallback, Vertex, WHITE_UV};
 use egui::{
-    pos2, vec2, Color32, Context, Id, Painter, Pos2, Rect, Shape, TextureHandle, TextureId, Ui,
-    Vec2,
+    Color32, Context, Id, Painter, Pos2, Rect, Shape, TextureHandle, TextureId, Ui, Vec2, pos2,
+    vec2,
 };
 
-pub use crate::live_glass::{tier, Boundary, Tier, LIVE_BACKDROP};
+pub use crate::live_glass::{Boundary, LIVE_BACKDROP, Tier, tier};
 
 use super::design_tokens as t;
 use super::spring;
-use crate::theme::{high_contrast, look, obsidian_ruby as ob, shade, Look};
+use crate::theme::{Look, high_contrast, look, obsidian_ruby as ob, shade};
 
 /// A glass material of the spec.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,7 +58,9 @@ fn day_recipe(material: Material, tier: Tier) -> Recipe {
     let (brightness, fill, shadow_y, shadow_blur) = match (material, tier) {
         (Material::Chrome, Tier::Live) => (0.96, ob::GLASS_DAY_CHROME_LIVE_FILL, 6.0, 20.0),
         (Material::Chrome, _) => (0.96, ob::GLASS_DAY_CHROME_BAKED_FILL, 6.0, 20.0),
-        (Material::Panel | Material::Menu, Tier::Live) => (0.92, ob::GLASS_DAY_PANEL_LIVE_FILL, 12.0, 32.0),
+        (Material::Panel | Material::Menu, Tier::Live) => {
+            (0.92, ob::GLASS_DAY_PANEL_LIVE_FILL, 12.0, 32.0)
+        }
         (Material::Panel | Material::Menu, _) => (0.94, ob::GLASS_DAY_PANEL_BAKED_FILL, 12.0, 32.0),
         (Material::Chip, _) => (0.96, ob::GLASS_DAY_CHIP_FILL, 4.0, 14.0),
     };
@@ -94,13 +96,49 @@ fn night_recipe(material: Material, tier: Tier) -> Recipe {
         };
     }
     let (brightness, fill, sheen_top, shadow_y, shadow_blur) = match (material, tier) {
-        (Material::Chrome, Tier::Live) => (0.48, ob::GLASS_NIGHT_CHROME_LIVE_FILL, ob::GLASS_NIGHT_SHEEN_TOP, 9.0, 28.0),
-        (Material::Chrome, _) => (0.50, ob::GLASS_NIGHT_CHROME_BAKED_FILL, ob::GLASS_NIGHT_SHEEN_TOP, 9.0, 28.0),
-        (Material::Panel, Tier::Live) => (0.42, ob::GLASS_NIGHT_PANEL_LIVE_FILL, ob::GLASS_NIGHT_SHEEN_TOP, 14.0, 38.0),
-        (Material::Panel, _) => (0.45, ob::GLASS_NIGHT_PANEL_BAKED_FILL, ob::GLASS_NIGHT_SHEEN_TOP, 14.0, 38.0),
+        (Material::Chrome, Tier::Live) => (
+            0.48,
+            ob::GLASS_NIGHT_CHROME_LIVE_FILL,
+            ob::GLASS_NIGHT_SHEEN_TOP,
+            9.0,
+            28.0,
+        ),
+        (Material::Chrome, _) => (
+            0.50,
+            ob::GLASS_NIGHT_CHROME_BAKED_FILL,
+            ob::GLASS_NIGHT_SHEEN_TOP,
+            9.0,
+            28.0,
+        ),
+        (Material::Panel, Tier::Live) => (
+            0.42,
+            ob::GLASS_NIGHT_PANEL_LIVE_FILL,
+            ob::GLASS_NIGHT_SHEEN_TOP,
+            14.0,
+            38.0,
+        ),
+        (Material::Panel, _) => (
+            0.45,
+            ob::GLASS_NIGHT_PANEL_BAKED_FILL,
+            ob::GLASS_NIGHT_SHEEN_TOP,
+            14.0,
+            38.0,
+        ),
         // Stream-time menus stay zero-blur and zero-sheen.
-        (Material::Menu, _) => (0.0, ob::GLASS_NIGHT_MENU_FILL, Color32::TRANSPARENT, 14.0, 36.0),
-        (Material::Chip, _) => (0.48, ob::GLASS_NIGHT_CHIP_FILL, ob::GLASS_NIGHT_SHEEN_TOP, 6.0, 18.0),
+        (Material::Menu, _) => (
+            0.0,
+            ob::GLASS_NIGHT_MENU_FILL,
+            Color32::TRANSPARENT,
+            14.0,
+            36.0,
+        ),
+        (Material::Chip, _) => (
+            0.48,
+            ob::GLASS_NIGHT_CHIP_FILL,
+            ob::GLASS_NIGHT_SHEEN_TOP,
+            6.0,
+            18.0,
+        ),
     };
     Recipe {
         brightness,
@@ -238,6 +276,46 @@ fn backdrop(ctx: &Context) -> Backdrop {
     ctx.data(|d| d.get_temp(backdrop_id())).unwrap_or_default()
 }
 
+/// The screen's backdrop over `rect` again, nothing at its left and whole at its right: what a line
+/// that scrolls sideways there dissolves into.
+pub fn dissolve_right(ctx: &Context, rect: Rect) -> Vec<Shape> {
+    let over = |layer: Option<Layer>, color: Color32| {
+        let (texture, area) = layer.map_or((egui::TextureId::default(), None), |l| {
+            (l.texture, Some(l.area))
+        });
+        let mut mesh = egui::Mesh::with_texture(texture);
+        for (pos, whole) in [
+            (rect.left_top(), false),
+            (rect.right_top(), true),
+            (rect.left_bottom(), false),
+            (rect.right_bottom(), true),
+        ] {
+            let uv = area.map_or(egui::epaint::WHITE_UV, |a| {
+                ((pos - a.min) / a.size()).to_pos2()
+            });
+            mesh.vertices.push(egui::epaint::Vertex {
+                pos,
+                uv,
+                color: if whole { color } else { Color32::TRANSPARENT },
+            });
+        }
+        mesh.indices.extend([0, 1, 2, 1, 3, 2]);
+        Shape::mesh(mesh)
+    };
+    if crate::theme::high_contrast() {
+        return vec![over(None, *crate::theme::NIGHT)];
+    }
+    let behind = backdrop(ctx);
+    let layers: Vec<Layer> = [behind.base, behind.top].into_iter().flatten().collect();
+    if layers.is_empty() {
+        return vec![over(None, crate::theme::shade::COLOR_CANVAS.get())];
+    }
+    layers
+        .into_iter()
+        .map(|l| over(Some(l), Color32::WHITE.gamma_multiply(l.alpha)))
+        .collect()
+}
+
 /// The boundary between content and chrome, on the lens and live tiers: everything painted before
 /// it is what the chain blurs. No shape at all on the other tiers.
 pub fn boundary(painter: &Painter, regions: Vec<Rect>) {
@@ -261,9 +339,13 @@ type PageSlot = Option<(u64, egui::LayerId, egui::layers::ShapeIdx)>;
 /// blurred page a dialog asks for ([`page_behind`]). Only on the live tier; for this pass only.
 pub fn keep_page_slot(painter: &Painter) {
     let ctx = painter.ctx();
-    let slot: PageSlot = tier(ctx)
-        .probed()
-        .then(|| (ctx.cumulative_pass_nr(), painter.layer_id(), painter.add(Shape::Noop)));
+    let slot: PageSlot = tier(ctx).probed().then(|| {
+        (
+            ctx.cumulative_pass_nr(),
+            painter.layer_id(),
+            painter.add(Shape::Noop),
+        )
+    });
     ctx.data_mut(|d| d.insert_temp(page_slot_id(), slot));
 }
 
@@ -321,7 +403,11 @@ fn mix(a: Color32, b: Color32, along: f32) -> Color32 {
 }
 
 /// A CSS linear gradient over `rect`: `degrees` as CSS counts them, `stops` as (place, colour).
-pub fn gradient(rect: Rect, degrees: f32, stops: &[(f32, Color32)]) -> impl Fn(Pos2) -> Color32 + use<> {
+pub fn gradient(
+    rect: Rect,
+    degrees: f32,
+    stops: &[(f32, Color32)],
+) -> impl Fn(Pos2) -> Color32 + use<> {
     let (dx, dy) = (degrees.to_radians().sin(), -degrees.to_radians().cos());
     let span = (dx.abs() * rect.width() + dy.abs() * rect.height()).max(1e-3);
     let center = rect.center();
@@ -554,7 +640,10 @@ pub fn scaled_rect(rect: Rect, scale: f32) -> Rect {
 /// `rect` scaled up from the middle of its foot.
 pub fn risen_rect(rect: Rect, scale: f32) -> Rect {
     let size = rect.size() * scale;
-    Rect::from_min_size(pos2(rect.center().x - size.x / 2.0, rect.bottom() - size.y), size)
+    Rect::from_min_size(
+        pos2(rect.center().x - size.x / 2.0, rect.bottom() - size.y),
+        size,
+    )
 }
 
 /// A flat rounded fill.
@@ -615,15 +704,14 @@ pub fn rim(
 
 mod surfaces;
 
-pub use surfaces::{
-    control, cover_finish, cover_glow, defer, defer_focused, deferred, deferred_sig, feel,
-    flush_deferred, focus, forget_soft, group, on_play,
-    play, soft, soft_around, soft_textures, surface, tinted, with_halo_reach, without_backdrop,
-    Feel, SoftTextures,
-};
-use surfaces::uv_in;
 #[cfg(test)]
 pub use surfaces::take_deferred;
+use surfaces::uv_in;
+pub use surfaces::{
+    Feel, SoftTextures, control, cover_finish, defer, defer_focused, deferred, deferred_sig, feel,
+    flush_deferred, focus, forget_soft, group, on_play, play, soft, soft_around, soft_textures,
+    surface, tinted, with_halo_reach, without_backdrop,
+};
 #[cfg(test)]
 use surfaces::{bake_soft, deferred_id};
 

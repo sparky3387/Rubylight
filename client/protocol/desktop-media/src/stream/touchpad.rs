@@ -11,8 +11,8 @@
 use std::collections::BTreeMap;
 use std::time::Instant;
 
-pub use nightjar_core::input::touchpad::{Frame, RawContact, Tracker, Transport};
 use nightjar_core::input::packets::touchpad;
+pub use nightjar_core::input::touchpad::{Frame, RawContact, Tracker, Transport};
 use sdl3_sys::everything::*;
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -68,9 +68,12 @@ impl Assembler {
         }
         let pending_scan = self.pending.as_ref().and_then(|p| p.scan);
         let same_pending_scan = self.pending.is_some()
-            && (report.scan_time.is_none() || pending_scan.is_none() || report.scan_time == pending_scan);
-        let same_completed_scan =
-            self.pending.is_none() && report.scan_time.is_some() && report.scan_time == self.completed_scan;
+            && (report.scan_time.is_none()
+                || pending_scan.is_none()
+                || report.scan_time == pending_scan);
+        let same_completed_scan = self.pending.is_none()
+            && report.scan_time.is_some()
+            && report.scan_time == self.completed_scan;
         let zero_continuation = report.contact_count == Some(0) && same_pending_scan;
         // A report after the five-contact limit completed this scan; a real all-up frame has a
         // new scan time.
@@ -78,15 +81,24 @@ impl Assembler {
             return button_only;
         }
         let mut starts_new = self.pending.is_none() && report.contact_count.is_some();
-        if report.contact_count.is_some() && report.scan_time.is_some() && pending_scan.is_some()
+        if report.contact_count.is_some()
+            && report.scan_time.is_some()
+            && pending_scan.is_some()
             && report.scan_time != pending_scan
         {
             starts_new = true;
         }
         if starts_new {
-            self.pending = Some(Pending { count: report.contact_count.unwrap_or(0), scan: report.scan_time, contacts: BTreeMap::new() });
+            self.pending = Some(Pending {
+                count: report.contact_count.unwrap_or(0),
+                scan: report.scan_time,
+                contacts: BTreeMap::new(),
+            });
         } else if let (Some(count), false) = (report.contact_count, zero_continuation)
-            && let Some(p) = self.pending.as_mut() { p.count = count; }
+            && let Some(p) = self.pending.as_mut()
+        {
+            p.count = count;
+        }
         let pending = self.pending.as_mut()?;
         let expected = (pending.count as usize).min(MAX_CONTACTS);
         for contact in report.contacts {
@@ -95,14 +107,20 @@ impl Assembler {
             }
             // IDs are unique within a frame: an unused parallel-report slot (zeros, ID 0, tip
             // clear) must not replace the real first contact, which often has ID 0 too.
-            pending.contacts.entry(contact.pointer_id).or_insert(contact);
+            pending
+                .contacts
+                .entry(contact.pointer_id)
+                .or_insert(contact);
         }
         if expected != 0 && pending.contacts.len() < expected {
             return None;
         }
         let pending = self.pending.take()?;
         self.completed_scan = pending.scan;
-        Some((Some(pending.contacts.into_values().take(expected).collect()), self.button))
+        Some((
+            Some(pending.contacts.into_values().take(expected).collect()),
+            self.button,
+        ))
     }
 }
 
@@ -123,7 +141,7 @@ pub fn pointer_from_touchpad(which: SDL_MouseID) -> bool {
 type Source = raw::RawTouchpad;
 #[cfg(target_os = "linux")]
 type Source = evdev::Evdev;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 type Source = trackpad::Trackpad;
 
 /// The stream's touchpad passthrough: off until the first pump with the setting on.
@@ -131,51 +149,138 @@ type Source = trackpad::Trackpad;
 pub struct Touchpad {
     pub tracker: Tracker,
     transport: Option<Transport>,
+    #[cfg(target_os = "linux")]
+    pending_transport: Option<Transport>,
     started: bool,
-    #[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "ios"))]
+    #[cfg(any(
+        windows,
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    ))]
     source: Option<Source>,
+}
+
+/// Whether touchpad contacts are forwarded to the PC right now.
+fn touchpad_live(captured: bool, focused: bool, absolute: bool) -> bool {
+    captured && focused && !absolute
 }
 
 impl super::Streaming {
     /// Sends what the touchpad did since the last call; called after each round of events.
     pub fn pump_touchpad(&mut self, window: *mut SDL_Window) {
         if !self.settings.native_touchpad {
+            if let Some(transport) = self.touchpad.transport.take() {
+                let outs = self.touchpad.tracker.cancel();
+                if !outs.is_empty() {
+                    let _ = self.session.input(|q| transport.send(outs, q));
+                }
+            }
+            #[cfg(target_os = "linux")]
+            {
+                self.touchpad.pending_transport = None;
+            }
+            self.touchpad.source = None;
+            self.touchpad.started = false;
             return;
         }
-        #[cfg(any(windows, target_os = "linux", target_os = "macos", target_os = "ios"))]
+        #[cfg(any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        ))]
         {
             if !self.touchpad.started {
                 self.touchpad.started = true;
                 let transport = Transport::of(self.session.input(|q| q.feature_flags()));
                 match transport {
-                    None => eprintln!("nightjar: touchpad gestures stay a mouse: the PC takes no touchpad contacts"),
+                    None => eprintln!(
+                        "nightjar: touchpad gestures stay a mouse: the PC takes no touchpad contacts"
+                    ),
                     Some(transport) => match Source::install(window) {
                         Ok(source) => {
-                            eprintln!("nightjar: touchpad contacts go to the PC ({transport:?} packets)");
-                            self.touchpad.transport = Some(transport);
                             self.touchpad.source = Some(source);
-                            self.direct_motion.touchpad_contacts();
+                            #[cfg(target_os = "linux")]
+                            {
+                                self.touchpad.pending_transport = Some(transport);
+                            }
+                            #[cfg(not(target_os = "linux"))]
+                            {
+                                eprintln!(
+                                    "nightjar: touchpad contacts go to the PC ({transport:?} packets)"
+                                );
+                                self.touchpad.transport = Some(transport);
+                                self.direct_motion.touchpad_contacts();
+                            }
                         }
                         Err(e) => {
                             eprintln!("nightjar: touchpad gestures stay a mouse: {e}");
-                            self.show_toast(crate::strings::trf("The touchpad stays a mouse: {}", &[&e]));
+                            self.show_toast(crate::strings::trf(
+                                "The touchpad stays a mouse: {}",
+                                &[&e],
+                            ));
                         }
                     },
                 }
             }
-            let (Some(transport), Some(source)) = (self.touchpad.transport, self.touchpad.source.as_mut()) else { return };
+            let Some(source) = self.touchpad.source.as_mut() else {
+                return;
+            };
+            #[cfg(target_os = "linux")]
+            let (events, denied_notice) = {
+                let taken = source.take();
+                if let Some(outcome) = taken.scan_outcome {
+                    match outcome {
+                        Ok(()) => {
+                            if let Some(transport) = self.touchpad.pending_transport.take() {
+                                eprintln!(
+                                    "nightjar: touchpad contacts go to the PC ({transport:?} packets)"
+                                );
+                                self.touchpad.transport = Some(transport);
+                                self.direct_motion.touchpad_contacts();
+                            }
+                        }
+                        Err(e) => {
+                            self.touchpad.pending_transport = None;
+                            self.touchpad.source = None;
+                            eprintln!("nightjar: touchpad gestures stay a mouse: {e}");
+                            self.show_toast(crate::strings::trf(
+                                "The touchpad stays a mouse: {}",
+                                &[&e],
+                            ));
+                            return;
+                        }
+                    }
+                }
+                (taken.events, taken.denied_notice)
+            };
+            #[cfg(target_os = "linux")]
+            if let Some(copy) = denied_notice {
+                self.show_toast(crate::strings::tr(copy));
+            }
+            #[cfg(not(target_os = "linux"))]
             let events = source.take();
-            let live = self.captured && self.focused && !self.absolute;
+            let Some(transport) = self.touchpad.transport else {
+                return;
+            };
+            let live = touchpad_live(self.captured, self.focused, self.absolute);
             let now = Instant::now();
             let tracker = &mut self.touchpad.tracker;
             let mut outs = Vec::new();
             if !live {
+                #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+                source.clear();
                 outs = tracker.cancel();
             } else {
                 for event in events {
                     match event {
                         Event::Frame(frame) => outs.extend(tracker.frame(frame, now)),
-                        Event::Removed(device) if device == tracker.device() => outs.extend(tracker.cancel()),
+                        Event::Removed(device) if device == tracker.device() => {
+                            outs.extend(tracker.cancel())
+                        }
                         Event::Removed(_) => {}
                     }
                 }
@@ -184,7 +289,13 @@ impl super::Streaming {
                 let _ = self.session.input(|q| transport.send(outs, q));
             }
         }
-        #[cfg(not(any(windows, target_os = "linux", target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )))]
         {
             let _ = window;
             if !self.touchpad.started {
@@ -204,25 +315,43 @@ impl super::Streaming {
         // SAFETY: union members read by event type.
         unsafe {
             let kind = SDL_EventType(event.r#type);
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
+            #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
             if let Some(source) = self.touchpad.source.as_mut() {
-                if source.finger(event) {
-                    return true;
-                }
-                if matches!(kind, SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP)
-                    && i32::from(event.button.button) == SDL_BUTTON_LEFT
-                    && (self.touchpad.tracker.touching() || source.touching())
-                {
-                    // The trackpad's click comes as the mouse's: it rides on the frames.
-                    source.button(event.button.down);
+                if !touchpad_live(self.captured, self.focused, self.absolute) {
+                    source.clear();
+                } else {
+                    if source.finger(event) {
+                        return true;
+                    }
+                    if matches!(
+                        kind,
+                        SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP
+                    ) && i32::from(event.button.button) == SDL_BUTTON_LEFT
+                        && (self.touchpad.tracker.touching() || source.touching())
+                    {
+                        // The trackpad's click comes as the mouse's: it rides on the frames.
+                        source.button(event.button.down);
+                    }
                 }
             }
             match kind {
-                SDL_EVENT_MOUSE_MOTION => self.touchpad.tracker.swallows_motion(pointer_from_touchpad(event.motion.which), now),
-                SDL_EVENT_MOUSE_WHEEL => self.touchpad.tracker.swallows_motion(pointer_from_touchpad(event.wheel.which), now),
+                SDL_EVENT_MOUSE_MOTION => self
+                    .touchpad
+                    .tracker
+                    .swallows_motion(pointer_from_touchpad(event.motion.which), now),
+                SDL_EVENT_MOUSE_WHEEL => self
+                    .touchpad
+                    .tracker
+                    .swallows_motion(pointer_from_touchpad(event.wheel.which), now),
                 SDL_EVENT_MOUSE_BUTTON_DOWN | SDL_EVENT_MOUSE_BUTTON_UP => {
                     let b = event.button;
-                    self.touchpad.tracker.swallows_button(pointer_from_touchpad(b.which), b.button, b.down, self.captured, now)
+                    self.touchpad.tracker.swallows_button(
+                        pointer_from_touchpad(b.which),
+                        b.button,
+                        b.down,
+                        self.captured,
+                        now,
+                    )
                 }
                 _ => false,
             }
@@ -263,7 +392,7 @@ pub fn normalize(value: u32, min: i32, max: i32) -> f32 {
 
 #[cfg(target_os = "linux")]
 mod evdev;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(test, target_os = "macos", target_os = "ios", target_os = "tvos"))]
 mod trackpad;
 
 #[cfg(windows)]
@@ -271,15 +400,17 @@ mod raw {
     //! Raw Input from the touchpad's HID digitizer collection, read in SDL's message hook.
 
     use std::cell::RefCell;
-    use std::collections::{BTreeMap, HashMap};
+    use std::collections::HashMap;
 
     use sdl3_sys::everything::*;
     use windows::Win32::Devices::HumanInterfaceDevice::*;
     use windows::Win32::Foundation::{HANDLE, HWND};
     use windows::Win32::UI::Input::*;
-    use windows::Win32::UI::WindowsAndMessaging::{GIDC_REMOVAL, MSG, WM_INPUT, WM_INPUT_DEVICE_CHANGE};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GIDC_REMOVAL, MSG, WM_INPUT, WM_INPUT_DEVICE_CHANGE,
+    };
 
-    use super::{normalize, physical_mm, Assembler, Event, Frame, RawContact, Report};
+    use super::{Assembler, Event, Frame, RawContact, Report, normalize, physical_mm};
 
     const USAGE_CONTACT_IDENTIFIER: u16 = 0x51;
     const USAGE_CONTACT_COUNT: u16 = 0x54;
@@ -307,6 +438,9 @@ mod raw {
         /// Failures too, so a device that is not a touchpad is not queried on every report.
         devices: HashMap<usize, Option<Device>>,
         events: Vec<Event>,
+        raw_buf: Vec<u64>,
+        report_buf: Vec<u8>,
+        partials: Vec<(u16, Partial)>,
     }
 
     pub struct RawTouchpad {
@@ -314,25 +448,51 @@ mod raw {
     }
 
     fn device_spec(flags: RAWINPUTDEVICE_FLAGS, hwnd: HWND) -> RAWINPUTDEVICE {
-        RAWINPUTDEVICE { usUsagePage: HID_USAGE_PAGE_DIGITIZER, usUsage: HID_USAGE_DIGITIZER_TOUCH_PAD, dwFlags: flags, hwndTarget: hwnd }
+        RAWINPUTDEVICE {
+            usUsagePage: HID_USAGE_PAGE_DIGITIZER,
+            usUsage: HID_USAGE_DIGITIZER_TOUCH_PAD,
+            dwFlags: flags,
+            hwndTarget: hwnd,
+        }
     }
 
     impl RawTouchpad {
         pub fn install(window: *mut SDL_Window) -> Result<RawTouchpad, String> {
             // SAFETY: the window lives as long as the stream; SDL's property of it.
             let hwnd = unsafe {
-                SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, std::ptr::null_mut())
+                SDL_GetPointerProperty(
+                    SDL_GetWindowProperties(window),
+                    SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+                    std::ptr::null_mut(),
+                )
             };
             if hwnd.is_null() {
                 return Err("the window has no HWND".into());
             }
             let hwnd = HWND(hwnd);
             // SAFETY: a plain registration for this window.
-            unsafe { RegisterRawInputDevices(&[device_spec(RIDEV_DEVNOTIFY, hwnd)], size_of::<RAWINPUTDEVICE>() as u32) }
-                .map_err(|e| format!("touchpad Raw Input registration failed: {e}"))?;
-            let hook = Box::new(RefCell::new(Hook { hwnd, devices: HashMap::new(), events: Vec::new() }));
+            unsafe {
+                RegisterRawInputDevices(
+                    &[device_spec(RIDEV_DEVNOTIFY, hwnd)],
+                    size_of::<RAWINPUTDEVICE>() as u32,
+                )
+            }
+            .map_err(|e| format!("touchpad Raw Input registration failed: {e}"))?;
+            let hook = Box::new(RefCell::new(Hook {
+                hwnd,
+                devices: HashMap::new(),
+                events: Vec::new(),
+                raw_buf: Vec::new(),
+                report_buf: Vec::new(),
+                partials: Vec::new(),
+            }));
             // SAFETY: the box outlives the hook, which Drop removes first.
-            unsafe { SDL_SetWindowsMessageHook(Some(message_hook), &*hook as *const RefCell<Hook> as *mut _) };
+            unsafe {
+                SDL_SetWindowsMessageHook(
+                    Some(message_hook),
+                    &*hook as *const RefCell<Hook> as *mut _,
+                )
+            };
             Ok(RawTouchpad { hook })
         }
 
@@ -346,7 +506,10 @@ mod raw {
             // SAFETY: undoes install.
             unsafe {
                 SDL_SetWindowsMessageHook(None, std::ptr::null_mut());
-                if let Err(e) = RegisterRawInputDevices(&[device_spec(RIDEV_REMOVE, HWND::default())], size_of::<RAWINPUTDEVICE>() as u32) {
+                if let Err(e) = RegisterRawInputDevices(
+                    &[device_spec(RIDEV_REMOVE, HWND::default())],
+                    size_of::<RAWINPUTDEVICE>() as u32,
+                ) {
                     eprintln!("nightjar: touchpad Raw Input removal failed: {e}");
                 }
             }
@@ -355,11 +518,17 @@ mod raw {
 
     /// SDL calls this for every message it takes off the queue, on the main thread; returning
     /// true lets SDL handle the message as usual.
-    unsafe extern "C" fn message_hook(userdata: *mut std::ffi::c_void, msg: *mut sdl3_sys::everything::MSG) -> bool {
+    unsafe extern "C" fn message_hook(
+        userdata: *mut std::ffi::c_void,
+        msg: *mut sdl3_sys::everything::MSG,
+    ) -> bool {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             // SAFETY: install's box, alive while the hook is set; SDL's message.
-            let (hook, msg) = unsafe { (&*(userdata as *const RefCell<Hook>), &*(msg as *const MSG)) };
-            let Ok(mut hook) = hook.try_borrow_mut() else { return };
+            let (hook, msg) =
+                unsafe { (&*(userdata as *const RefCell<Hook>), &*(msg as *const MSG)) };
+            let Ok(mut hook) = hook.try_borrow_mut() else {
+                return;
+            };
             if msg.hwnd != hook.hwnd {
                 return;
             }
@@ -406,12 +575,19 @@ mod raw {
         // SAFETY: Raw Input queries into buffers of the sizes they report.
         unsafe {
             let mut size = 0u32;
-            if GetRawInputDeviceInfoW(Some(handle), RIDI_PREPARSEDDATA, None, &mut size) == u32::MAX || size == 0 {
+            if GetRawInputDeviceInfoW(Some(handle), RIDI_PREPARSEDDATA, None, &mut size) == u32::MAX
+                || size == 0
+            {
                 return None;
             }
             let mut preparsed = vec![0u8; size as usize];
             let mut copied_size = size;
-            let copied = GetRawInputDeviceInfoW(Some(handle), RIDI_PREPARSEDDATA, Some(preparsed.as_mut_ptr().cast()), &mut copied_size);
+            let copied = GetRawInputDeviceInfoW(
+                Some(handle),
+                RIDI_PREPARSEDDATA,
+                Some(preparsed.as_mut_ptr().cast()),
+                &mut copied_size,
+            );
             if copied == u32::MAX || copied == 0 || copied as usize > preparsed.len() {
                 return None;
             }
@@ -419,14 +595,18 @@ mod raw {
             let data = PHIDP_PREPARSED_DATA(preparsed.as_ptr() as isize);
             let mut caps = HIDP_CAPS::default();
             if HidP_GetCaps(data, &mut caps) != HIDP_STATUS_SUCCESS
-                || caps.UsagePage != HID_USAGE_PAGE_DIGITIZER || caps.Usage != HID_USAGE_DIGITIZER_TOUCH_PAD
+                || caps.UsagePage != HID_USAGE_PAGE_DIGITIZER
+                || caps.Usage != HID_USAGE_DIGITIZER_TOUCH_PAD
             {
                 return None;
             }
-            let mut buttons = vec![HIDP_BUTTON_CAPS::default(); usize::from(caps.NumberInputButtonCaps)];
+            let mut buttons =
+                vec![HIDP_BUTTON_CAPS::default(); usize::from(caps.NumberInputButtonCaps)];
             if !buttons.is_empty() {
                 let mut length = caps.NumberInputButtonCaps;
-                if HidP_GetButtonCaps(HidP_Input, buttons.as_mut_ptr(), &mut length, data) != HIDP_STATUS_SUCCESS {
+                if HidP_GetButtonCaps(HidP_Input, buttons.as_mut_ptr(), &mut length, data)
+                    != HIDP_STATUS_SUCCESS
+                {
                     return None;
                 }
                 buttons.truncate(usize::from(length));
@@ -436,20 +616,34 @@ mod raw {
                 return None;
             }
             let mut values = vec![HIDP_VALUE_CAPS::default(); usize::from(length)];
-            if HidP_GetValueCaps(HidP_Input, values.as_mut_ptr(), &mut length, data) != HIDP_STATUS_SUCCESS {
+            if HidP_GetValueCaps(HidP_Input, values.as_mut_ptr(), &mut length, data)
+                != HIDP_STATUS_SUCCESS
+            {
                 return None;
             }
             values.truncate(usize::from(length));
             let (mut width_mm, mut height_mm) = (0, 0);
-            for cap in values.iter().filter(|c| c.UsagePage == HID_USAGE_PAGE_GENERIC && c.LinkCollection != 0) {
+            for cap in values
+                .iter()
+                .filter(|c| c.UsagePage == HID_USAGE_PAGE_GENERIC && c.LinkCollection != 0)
+            {
                 if width_mm == 0 && value_has(cap, HID_USAGE_GENERIC_X) {
-                    width_mm = physical_mm(cap.PhysicalMin, cap.PhysicalMax, cap.Units, cap.UnitsExp);
+                    width_mm =
+                        physical_mm(cap.PhysicalMin, cap.PhysicalMax, cap.Units, cap.UnitsExp);
                 }
                 if height_mm == 0 && value_has(cap, HID_USAGE_GENERIC_Y) {
-                    height_mm = physical_mm(cap.PhysicalMin, cap.PhysicalMax, cap.Units, cap.UnitsExp);
+                    height_mm =
+                        physical_mm(cap.PhysicalMin, cap.PhysicalMax, cap.Units, cap.UnitsExp);
                 }
             }
-            Some(Device { preparsed, buttons, values, width_mm, height_mm, assembler: Assembler::default() })
+            Some(Device {
+                preparsed,
+                buttons,
+                values,
+                width_mm,
+                height_mm,
+                assembler: Assembler::default(),
+            })
         }
     }
 
@@ -463,25 +657,52 @@ mod raw {
         pressure: Option<f32>,
     }
 
-    fn parse(device: &Device, report: &mut [u8]) -> Option<Report> {
+    fn partial_mut(partials: &mut Vec<(u16, Partial)>, collection: u16) -> &mut Partial {
+        if let Some(index) = partials.iter().position(|(k, _)| *k == collection) {
+            return &mut partials[index].1;
+        }
+        partials.push((collection, Partial::default()));
+        &mut partials.last_mut().expect("pushed above").1
+    }
+
+    fn parse(
+        device: &Device,
+        report: &mut [u8],
+        partials: &mut Vec<(u16, Partial)>,
+    ) -> Option<Report> {
         let mut parsed = Report::default();
-        let mut partials: BTreeMap<u16, Partial> = BTreeMap::new();
+        partials.clear();
         let mut any = false;
         let report_id = report.first().copied();
         for cap in &device.buttons {
             if cap.ReportID != 0 && report_id != Some(cap.ReportID) {
                 continue;
             }
-            let is_button = cap.UsagePage == HID_USAGE_PAGE_BUTTON && button_has(cap, USAGE_BUTTON_1);
-            let is_tip = cap.UsagePage == HID_USAGE_PAGE_DIGITIZER && cap.LinkCollection != 0 && button_has(cap, HID_USAGE_DIGITIZER_TIP_SWITCH);
-            let is_confidence = cap.UsagePage == HID_USAGE_PAGE_DIGITIZER && cap.LinkCollection != 0 && button_has(cap, USAGE_CONFIDENCE);
+            let is_button =
+                cap.UsagePage == HID_USAGE_PAGE_BUTTON && button_has(cap, USAGE_BUTTON_1);
+            let is_tip = cap.UsagePage == HID_USAGE_PAGE_DIGITIZER
+                && cap.LinkCollection != 0
+                && button_has(cap, HID_USAGE_DIGITIZER_TIP_SWITCH);
+            let is_confidence = cap.UsagePage == HID_USAGE_PAGE_DIGITIZER
+                && cap.LinkCollection != 0
+                && button_has(cap, USAGE_CONFIDENCE);
             if !is_button && !is_tip && !is_confidence {
                 continue;
             }
             let mut usages = [0u16; 16];
             let mut count = usages.len() as u32;
             // SAFETY: the device's own preparsed data and report.
-            let status = unsafe { HidP_GetUsages(HidP_Input, cap.UsagePage, Some(cap.LinkCollection), usages.as_mut_ptr(), &mut count, device.preparsed(), report) };
+            let status = unsafe {
+                HidP_GetUsages(
+                    HidP_Input,
+                    cap.UsagePage,
+                    Some(cap.LinkCollection),
+                    usages.as_mut_ptr(),
+                    &mut count,
+                    device.preparsed(),
+                    report,
+                )
+            };
             if status != HIDP_STATUS_SUCCESS {
                 continue;
             }
@@ -491,10 +712,12 @@ mod raw {
                 parsed.button = Some(pressed(USAGE_BUTTON_1));
             }
             if is_tip {
-                partials.entry(cap.LinkCollection).or_default().tip = Some(pressed(HID_USAGE_DIGITIZER_TIP_SWITCH));
+                partial_mut(partials, cap.LinkCollection).tip =
+                    Some(pressed(HID_USAGE_DIGITIZER_TIP_SWITCH));
             }
             if is_confidence {
-                partials.entry(cap.LinkCollection).or_default().confidence = Some(pressed(USAGE_CONFIDENCE));
+                partial_mut(partials, cap.LinkCollection).confidence =
+                    Some(pressed(USAGE_CONFIDENCE));
             }
         }
         for cap in &device.values {
@@ -503,35 +726,66 @@ mod raw {
             }
             let usages: &[u16] = match (cap.UsagePage, cap.LinkCollection) {
                 (HID_USAGE_PAGE_DIGITIZER, 0) => &[USAGE_CONTACT_COUNT, USAGE_SCAN_TIME],
-                (HID_USAGE_PAGE_DIGITIZER, _) => &[USAGE_CONTACT_IDENTIFIER, HID_USAGE_DIGITIZER_TIP_PRESSURE],
-                (HID_USAGE_PAGE_GENERIC, lc) if lc != 0 => &[HID_USAGE_GENERIC_X, HID_USAGE_GENERIC_Y],
+                (HID_USAGE_PAGE_DIGITIZER, _) => {
+                    &[USAGE_CONTACT_IDENTIFIER, HID_USAGE_DIGITIZER_TIP_PRESSURE]
+                }
+                (HID_USAGE_PAGE_GENERIC, lc) if lc != 0 => {
+                    &[HID_USAGE_GENERIC_X, HID_USAGE_GENERIC_Y]
+                }
                 _ => &[],
             };
             for &usage in usages.iter().filter(|u| value_has(cap, **u)) {
                 let mut value = 0u32;
                 // SAFETY: the device's own preparsed data and report.
-                let status = unsafe { HidP_GetUsageValue(HidP_Input, cap.UsagePage, Some(cap.LinkCollection), usage, &mut value, device.preparsed(), report) };
+                let status = unsafe {
+                    HidP_GetUsageValue(
+                        HidP_Input,
+                        cap.UsagePage,
+                        Some(cap.LinkCollection),
+                        usage,
+                        &mut value,
+                        device.preparsed(),
+                        report,
+                    )
+                };
                 if status != HIDP_STATUS_SUCCESS {
                     continue;
                 }
                 any = true;
                 let unit = normalize(value, cap.LogicalMin, cap.LogicalMax);
                 match (cap.UsagePage, usage) {
-                    (HID_USAGE_PAGE_DIGITIZER, USAGE_CONTACT_COUNT) => parsed.contact_count = Some(value),
+                    (HID_USAGE_PAGE_DIGITIZER, USAGE_CONTACT_COUNT) => {
+                        parsed.contact_count = Some(value)
+                    }
                     (HID_USAGE_PAGE_DIGITIZER, USAGE_SCAN_TIME) => parsed.scan_time = Some(value),
-                    (HID_USAGE_PAGE_DIGITIZER, USAGE_CONTACT_IDENTIFIER) => partials.entry(cap.LinkCollection).or_default().id = Some(value),
-                    (HID_USAGE_PAGE_DIGITIZER, _) => partials.entry(cap.LinkCollection).or_default().pressure = Some(unit),
-                    (_, HID_USAGE_GENERIC_X) => partials.entry(cap.LinkCollection).or_default().x = Some(unit),
-                    _ => partials.entry(cap.LinkCollection).or_default().y = Some(unit),
+                    (HID_USAGE_PAGE_DIGITIZER, USAGE_CONTACT_IDENTIFIER) => {
+                        partial_mut(partials, cap.LinkCollection).id = Some(value)
+                    }
+                    (HID_USAGE_PAGE_DIGITIZER, _) => {
+                        partial_mut(partials, cap.LinkCollection).pressure = Some(unit)
+                    }
+                    (_, HID_USAGE_GENERIC_X) => {
+                        partial_mut(partials, cap.LinkCollection).x = Some(unit)
+                    }
+                    _ => partial_mut(partials, cap.LinkCollection).y = Some(unit),
                 }
             }
         }
-        for p in partials.into_values() {
-            let (Some(pointer_id), Some(x), Some(y)) = (p.id, p.x, p.y) else { continue };
+        partials.sort_unstable_by_key(|(collection, _)| *collection);
+        for (_, p) in &*partials {
+            let (Some(pointer_id), Some(x), Some(y)) = (p.id, p.x, p.y) else {
+                continue;
+            };
             // A contact without tip or confidence still counts towards the frame, so it is
             // sent lifted.
             let touching = p.tip.unwrap_or(true) && p.confidence.unwrap_or(true);
-            parsed.contacts.push(RawContact { pointer_id, x, y, pressure: p.pressure.unwrap_or(0.0), touching });
+            parsed.contacts.push(RawContact {
+                pointer_id,
+                x,
+                y,
+                pressure: p.pressure.unwrap_or(0.0),
+                touching,
+            });
         }
         any.then_some(parsed)
     }
@@ -543,39 +797,81 @@ mod raw {
                 let mut header = RAWINPUTHEADER::default();
                 let mut size = size_of::<RAWINPUTHEADER>() as u32;
                 let header_size = size;
-                if GetRawInputData(input, RID_HEADER, Some((&mut header as *mut RAWINPUTHEADER).cast()), &mut size, header_size) != header_size
+                if GetRawInputData(
+                    input,
+                    RID_HEADER,
+                    Some((&mut header as *mut RAWINPUTHEADER).cast()),
+                    &mut size,
+                    header_size,
+                ) != header_size
                     || header.dwType != RIM_TYPEHID.0
                 {
                     return;
                 }
                 let key = header.hDevice.0 as usize;
-                let device = self.devices.entry(key).or_insert_with(|| open(header.hDevice));
-                let Some(device) = device.as_mut() else { return };
+                let device = self
+                    .devices
+                    .entry(key)
+                    .or_insert_with(|| open(header.hDevice));
+                let Some(device) = device.as_mut() else {
+                    return;
+                };
                 let mut size = 0u32;
-                if GetRawInputData(input, RID_INPUT, None, &mut size, header_size) != 0 || size == 0 {
+                if GetRawInputData(input, RID_INPUT, None, &mut size, header_size) != 0 || size == 0
+                {
                     return;
                 }
-                let mut data = vec![0u64; (size as usize).div_ceil(8)];
+                let words = (size as usize).div_ceil(8);
+                if self.raw_buf.len() < words {
+                    self.raw_buf.resize(words, 0);
+                }
                 let mut copied_size = size;
-                let copied = GetRawInputData(input, RID_INPUT, Some(data.as_mut_ptr().cast()), &mut copied_size, header_size);
+                let copied = GetRawInputData(
+                    input,
+                    RID_INPUT,
+                    Some(self.raw_buf.as_mut_ptr().cast()),
+                    &mut copied_size,
+                    header_size,
+                );
                 if copied == u32::MAX || copied != copied_size {
                     return;
                 }
-                let offset = std::mem::offset_of!(RAWINPUT, data) + std::mem::offset_of!(RAWHID, bRawData);
+                let offset =
+                    std::mem::offset_of!(RAWINPUT, data) + std::mem::offset_of!(RAWHID, bRawData);
                 if (copied as usize) < offset {
                     return;
                 }
-                let raw = &*(data.as_ptr() as *const RAWINPUT);
-                let (report_size, count) = (raw.data.hid.dwSizeHid as usize, raw.data.hid.dwCount as usize);
-                if raw.header.dwType != RIM_TYPEHID.0 || report_size == 0 || count == 0 || count > (copied as usize - offset) / report_size {
+                let raw = &*(self.raw_buf.as_ptr() as *const RAWINPUT);
+                let (report_size, count) = (
+                    raw.data.hid.dwSizeHid as usize,
+                    raw.data.hid.dwCount as usize,
+                );
+                if raw.header.dwType != RIM_TYPEHID.0
+                    || report_size == 0
+                    || count == 0
+                    || count > (copied as usize - offset) / report_size
+                {
                     return;
                 }
-                let bytes = std::slice::from_raw_parts(data.as_ptr().cast::<u8>().add(offset), report_size * count);
+                let bytes = std::slice::from_raw_parts(
+                    self.raw_buf.as_ptr().cast::<u8>().add(offset),
+                    report_size * count,
+                );
                 for chunk in bytes.chunks_exact(report_size) {
-                    let mut report = chunk.to_vec();
-                    let Some(parsed) = parse(device, &mut report) else { continue };
+                    self.report_buf.clear();
+                    self.report_buf.extend_from_slice(chunk);
+                    let Some(parsed) = parse(device, &mut self.report_buf, &mut self.partials)
+                    else {
+                        continue;
+                    };
                     if let Some((contacts, button)) = device.assembler.consume(parsed) {
-                        self.events.push(Event::Frame(Frame { device: key, contacts, button, width_mm: device.width_mm, height_mm: device.height_mm }));
+                        self.events.push(Event::Frame(Frame {
+                            device: key,
+                            contacts,
+                            button,
+                            width_mm: device.width_mm,
+                            height_mm: device.height_mm,
+                        }));
                     }
                 }
             }
@@ -588,25 +884,59 @@ mod tests {
     use super::*;
 
     fn contact(id: u32, x: f32, touching: bool) -> RawContact {
-        RawContact { pointer_id: id, x, y: 0.5, pressure: 0.0, touching }
+        RawContact {
+            pointer_id: id,
+            x,
+            y: 0.5,
+            pressure: 0.0,
+            touching,
+        }
     }
 
     fn report(count: Option<u32>, scan: u32, contacts: Vec<RawContact>) -> Report {
-        Report { contact_count: count, scan_time: Some(scan), button: Some(false), contacts }
+        Report {
+            contact_count: count,
+            scan_time: Some(scan),
+            button: Some(false),
+            contacts,
+        }
     }
 
     #[test]
     fn hybrid_reports_gather_into_one_frame() {
         let mut a = Assembler::default();
         // Three fingers, two in the first report and one in the next of the same scan.
-        assert_eq!(a.consume(report(Some(3), 10, vec![contact(0, 0.1, true), contact(1, 0.2, true)])), None);
-        let (contacts, button) = a.consume(report(Some(0), 10, vec![contact(2, 0.3, true), contact(0, 0.9, false)])).unwrap();
-        assert_eq!(contacts.unwrap().iter().map(|c| (c.pointer_id, c.x)).collect::<Vec<_>>(), [(0, 0.1), (1, 0.2), (2, 0.3)]);
+        assert_eq!(
+            a.consume(report(
+                Some(3),
+                10,
+                vec![contact(0, 0.1, true), contact(1, 0.2, true)]
+            )),
+            None
+        );
+        let (contacts, button) = a
+            .consume(report(
+                Some(0),
+                10,
+                vec![contact(2, 0.3, true), contact(0, 0.9, false)],
+            ))
+            .unwrap();
+        assert_eq!(
+            contacts
+                .unwrap()
+                .iter()
+                .map(|c| (c.pointer_id, c.x))
+                .collect::<Vec<_>>(),
+            [(0, 0.1), (1, 0.2), (2, 0.3)]
+        );
         assert!(!button);
         // A late zero-count report of the completed scan is only the button.
         assert_eq!(a.consume(report(Some(0), 10, vec![])), Some((None, false)));
         // All fingers up is a frame of its own, with a new scan time.
-        assert_eq!(a.consume(report(Some(0), 11, vec![])), Some((Some(vec![]), false)));
+        assert_eq!(
+            a.consume(report(Some(0), 11, vec![])),
+            Some((Some(vec![]), false))
+        );
     }
 
     #[test]
@@ -631,5 +961,49 @@ mod tests {
         assert_eq!(normalize(50, 0, 100), 0.5);
         assert_eq!(normalize(500, 0, 100), 1.0);
         assert_eq!(normalize(5, 10, 10), 0.0);
+    }
+
+    #[test]
+    fn touchpad_live_gates_on_captured_focused_and_relative_mode() {
+        assert!(touchpad_live(true, true, false));
+        assert!(
+            !touchpad_live(false, true, false),
+            "ungrabbed / Control Center"
+        );
+        assert!(!touchpad_live(true, false, false), "unfocused");
+        assert!(!touchpad_live(true, true, true), "absolute mouse mode");
+        assert!(!touchpad_live(false, false, true));
+    }
+
+    #[test]
+    fn focus_loss_clears_trackpad_and_cancels_tracker_without_ghost_repress() {
+        let mut source = trackpad::Trackpad::default();
+        let mut tracker = Tracker::default();
+        let now = Instant::now();
+
+        // Simulate active finger + click while live.
+        source.button(true);
+        let events = source.take();
+        assert_eq!(events.len(), 1);
+        for event in events {
+            let Event::Frame(frame) = event else {
+                unreachable!()
+            };
+            let _ = tracker.frame(frame, now);
+        }
+        assert!(source.touching());
+        assert!(tracker.touching());
+
+        // Focus lost / Control Center opened (`!touchpad_live`): clear source and cancel tracker.
+        assert!(!touchpad_live(true, false, false));
+        source.clear();
+        let cancelled = tracker.cancel();
+        assert!(
+            !cancelled.is_empty(),
+            "tracker must cancel active host state"
+        );
+        assert!(!source.touching());
+        assert!(!tracker.touching());
+        assert!(source.take().is_empty());
     }
 }

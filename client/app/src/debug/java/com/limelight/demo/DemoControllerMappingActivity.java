@@ -6,6 +6,10 @@ import android.view.KeyEvent;
 import com.limelight.binding.input.ControllerButtonMap;
 import com.limelight.preferences.ControllerMappingActivity;
 
+/**
+ * Offline demo subclass of {@link ControllerMappingActivity} pre-populated with a virtual
+ * wireless controller button map.
+ */
 public final class DemoControllerMappingActivity extends ControllerMappingActivity {
     @Override protected void attachBaseContext(Context base) {
         super.attachBaseContext(new DemoContext(base));

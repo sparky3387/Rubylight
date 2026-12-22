@@ -1,10 +1,11 @@
 package com.limelight;
 
-// Decides when a running stream asks the host for a new size or frame rate. Window, display and
-// fold changes arrive in bursts, so a request waits until nothing has changed for SETTLE_MS, and
-// is only sent when what the phone offers has moved since the stream last matched it. A rotation
-// that leaves the native size unchanged, or a size that was never the stream's to begin with,
-// sends nothing.
+/**
+ * Decides when a running stream asks the host for a new size or frame rate. Window, display, and
+ * fold changes arrive in bursts, so a request waits until nothing has changed for
+ * {@link #SETTLE_MS} and is sent only when what the device offers has moved since the stream last
+ * matched it.
+ */
 final class StreamReconfigureRequester {
     static final long SETTLE_MS = 300;
 

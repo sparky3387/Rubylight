@@ -2,6 +2,14 @@
 import type { App, DiscoveredGame, LibrarySource } from '../../lib/api';
 
 export type Launcher = LibrarySource | 'playnite';
+export type LibraryFilter = 'all' | 'recent' | 'not-installed' | 'custom' | Launcher;
+export type LibrarySort = 'order' | 'recent' | 'name';
+
+export interface LibraryFilterOption {
+  id: LibraryFilter;
+  label: string;
+  count: number;
+}
 
 /** The launchers' names, as the host's launcher list shows them. */
 export const LAUNCHER_NAMES: Record<Launcher, string> = {
@@ -51,6 +59,79 @@ export function launcherCounts(apps: App[]): { launcher: Launcher; name: string;
     .sort((a, b) => a.name.localeCompare(b.name));
 }
 
+function lastPlayedAt(app: App): number {
+  const at = app['last-played'];
+  return typeof at === 'number' && Number.isFinite(at) && at > 0 ? at : 0;
+}
+
+/** Games the host or launchers saw played, newest first. */
+export function lastPlayedApps(apps: App[], limit = 4): App[] {
+  const recent = apps
+    .filter((app) => lastPlayedAt(app) > 0)
+    .sort((a, b) => lastPlayedAt(b) - lastPlayedAt(a));
+  return limit > 0 ? recent.slice(0, limit) : recent;
+}
+
+/** The uuid of the most recently played game, or null when no app carries a last-played timestamp. */
+export function mostRecentUuid(apps: App[]): string | null {
+  const latest = lastPlayedApps(apps, 1)[0];
+  return latest?.uuid ?? null;
+}
+
+/** Filter chips worth showing for this library; empty when every app sits in a single plain bucket. */
+export function availableFilters(apps: App[]): LibraryFilterOption[] {
+  if (apps.length < 2) return [];
+  const launchers = launcherCounts(apps);
+  const customCount = apps.filter((app) => launcherOf(app) === null).length;
+  const recentCount = apps.filter((app) => lastPlayedAt(app) > 0).length;
+  const missingCount = apps.filter((app) => app['not-installed'] === true).length;
+  const sourceBuckets = launchers.length + (customCount > 0 ? 1 : 0);
+  if (sourceBuckets < 2 && recentCount === 0 && missingCount === 0) return [];
+
+  const options: LibraryFilterOption[] = [{ id: 'all', label: 'All', count: apps.length }];
+  if (recentCount > 0) options.push({ id: 'recent', label: 'Recent', count: recentCount });
+  for (const entry of launchers) {
+    options.push({ id: entry.launcher, label: entry.name, count: entry.count });
+  }
+  if (customCount > 0 && launchers.length > 0) {
+    options.push({ id: 'custom', label: 'Added manually', count: customCount });
+  }
+  if (missingCount > 0) {
+    options.push({ id: 'not-installed', label: 'Not installed', count: missingCount });
+  }
+  return options;
+}
+
+/** Filters and sorts a library list without mutating the input array. */
+export function filterApps(
+  apps: App[],
+  options: { query?: string; filter?: LibraryFilter; sort?: LibrarySort } = {},
+): App[] {
+  const needle = (options.query ?? '').trim().toLowerCase();
+  const filter = options.filter ?? 'all';
+  const sort = options.sort ?? 'order';
+
+  let list = apps;
+  if (filter !== 'all') {
+    list = list.filter((app) => {
+      if (filter === 'recent') return lastPlayedAt(app) > 0;
+      if (filter === 'not-installed') return app['not-installed'] === true;
+      if (filter === 'custom') return launcherOf(app) === null;
+      return launcherOf(app) === filter;
+    });
+  }
+  if (needle) {
+    list = list.filter((app) => app.name.toLowerCase().includes(needle));
+  }
+  if (sort === 'name') {
+    return [...list].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+  }
+  if (sort === 'recent') {
+    return [...list].sort((a, b) => lastPlayedAt(b) - lastPlayedAt(a));
+  }
+  return list;
+}
+
 /** The selection with these apps added; apps without a uuid can't be removed and are left out. */
 export function selectApps(selected: ReadonlySet<string>, apps: App[]): Set<string> {
   const next = new Set(selected);
@@ -76,7 +157,7 @@ export function restoreMessage(restored: number, synced: boolean): { text: strin
   return { text: `Restored ${games}: the installed ones are back in your library.`, tone: 'ok' };
 }
 
-/** The host's answer to a bulk remove: apps kept because Neural Rendering stayed in their folder. */
+/** The host's answer to a bulk remove, including any apps kept by the host. */
 export interface Removal {
   deleted: number;
   kept?: { name: string; error: string }[];

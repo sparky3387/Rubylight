@@ -108,6 +108,37 @@ pub const fn slot_pixel_offset(slot: usize) -> usize {
     HEADER_BYTES + slot * SLOT_BYTES
 }
 
+/// Number of `AtomicU64` words backing one ping-pong pixel slot.
+pub const SLOT_DATA_WORDS: usize = SLOT_BYTES / 8;
+
+/// Copy `src` pixel bytes into an 8-byte-aligned ping-pong slot buffer using relaxed atomic
+/// stores so concurrent seqlock readers never race on non-atomic memory and the compiler
+/// cannot reorder pixel writes across [`Header::begin_shape_write`]'s `Release` fence.
+pub fn write_slot_atomic(words: &[AtomicU64], src: &[u8]) {
+    let (chunks, rem) = src.as_chunks::<8>();
+    for (i, chunk) in chunks.iter().enumerate() {
+        words[i].store(u64::from_le_bytes(*chunk), Ordering::Relaxed);
+    }
+    if !rem.is_empty() {
+        let mut tail = [0u8; 8];
+        tail[..rem.len()].copy_from_slice(rem);
+        words[chunks.len()].store(u64::from_le_bytes(tail), Ordering::Relaxed);
+    }
+}
+
+/// Copy `dst.len()` pixel bytes out of an 8-byte-aligned ping-pong slot buffer using relaxed
+/// atomic loads so concurrent seqlock writers never cause non-atomic data-race UB.
+pub fn read_slot_atomic(words: &[AtomicU64], dst: &mut [u8]) {
+    let (chunks, rem) = dst.as_chunks_mut::<8>();
+    for (i, chunk) in chunks.iter_mut().enumerate() {
+        *chunk = words[i].load(Ordering::Relaxed).to_le_bytes();
+    }
+    if !rem.is_empty() {
+        let tail = words[chunks.len()].load(Ordering::Relaxed).to_le_bytes();
+        rem.copy_from_slice(&tail[..rem.len()]);
+    }
+}
+
 /// Slot index (`0` or `1`) for a committed shape sequence `seq`.
 #[must_use]
 pub const fn slot_for_seq(seq: u64) -> usize {
@@ -678,5 +709,19 @@ mod tests {
         assert_eq!(slot_pixel_offset(1), HEADER_BYTES + SLOT_BYTES);
         assert_eq!(slot_pixel_offset(1) + SLOT_BYTES, SECTION_BYTES);
         let _ = vec![0u8; 1];
+    }
+
+    #[test]
+    fn atomic_slot_copy_round_trips_aligned_and_unaligned_lengths() {
+        let storage: alloc::vec::Vec<AtomicU64> = (0..16).map(|_| AtomicU64::new(0)).collect();
+        for len in [0usize, 1, 3, 7, 8, 9, 15, 16, 29, 64] {
+            let src: alloc::vec::Vec<u8> = (0..len)
+                .map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8)
+                .collect();
+            write_slot_atomic(&storage, &src);
+            let mut dst = alloc::vec![0x5Au8; len];
+            read_slot_atomic(&storage, &mut dst);
+            assert_eq!(dst, src, "mismatch for len={len}");
+        }
     }
 }

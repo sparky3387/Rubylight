@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">dieses Gerät konnte es nicht öffnen</string>
     <string name="usb_forwarding_code_invalid">sein Name oder seine Adresse kann nicht gesendet werden</string>
     <string name="usb_forwarding_code_host">der PC war nicht erreichbar</string>
+    <string name="usb_forwarding_hidden_button">Ausgeblendete Geräte</string>
+    <string name="usb_forwarding_hidden_title">Für USB-Weiterleitung ausblenden</string>
+    <string name="usb_forwarding_all_hidden">Alle angeschlossenen USB-Geräte sind ausgeblendet. Öffne „Ausgeblendete Geräte“, um sie wieder anzuzeigen.</string>
 </resources>

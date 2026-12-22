@@ -13,7 +13,7 @@
     <string name="library_no_matches">Нет игр, соответствующих запросу.</string>
     <string name="library_clear_search">Очистить поиск</string>
     <string name="library_all_hidden">Все игры скрыты</string>
-    <string name="library_no_apps">На этом ПК нет приложений</string>
+    <string name="library_no_apps">Пока нет доступных приложений</string>
     <string name="library_offline">Этот ПК не в сети. Сохранённая библиотека доступна. Подключитесь снова, чтобы играть.</string>
     <string name="library_hidden_notice">Игра скрыта из библиотеки</string>
     <string name="library_undo">Отменить</string>
@@ -29,4 +29,5 @@
         <item quantity="many">%1$d игр · включая скрытые</item>
         <item quantity="other">%1$d игры · включая скрытые</item>
     </plurals>
+    <string name="library_empty_hint">Добавьте игру или приложение в программе для трансляции на ПК, затем обновите список здесь.</string>
 </resources>

@@ -86,6 +86,8 @@ test('values the fallback console saves select the option the host reads them as
   for (const [key, saved, option] of [
     ['virtual_display_refresh', 'fixed-1000hz', 'vrr'],
     ['rtss_frame_limit_type', 'front-edge-sync', 'front edge sync'],
+    ['encoder', 'quicksync', 'qsv'],
+    ['amd_vbaq', 'true', 'enabled'],
     ['min_log_level', 3, 'warning'],
   ]) {
     const setting = schema.settings.find((setting) => setting.key === key);

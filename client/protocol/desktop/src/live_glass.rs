@@ -4,8 +4,7 @@
 use sdl3_sys::everything::*;
 
 pub use nightjar_desktop_ui::live_glass::{
-    forced_by, frame_differs, frame_print, level_size, set_tier, Glass, Stage, Tier, LEVELS,
-    LIVE_BACKDROP,
+    Glass, LEVELS, LIVE_BACKDROP, Stage, Tier, frame_differs, frame_print, level_size, set_tier,
 };
 #[cfg(test)]
 pub use nightjar_desktop_ui::live_glass::{find_boundary, tier};
@@ -97,7 +96,10 @@ impl Chain {
     pub fn check(renderer: *mut SDL_Renderer) -> Result<(), String> {
         let target = Self::make_target(renderer, (16, 16));
         if target.is_null() {
-            return Err(format!("a render target could not be made: {}", sdl::error()));
+            return Err(format!(
+                "a render target could not be made: {}",
+                sdl::error()
+            ));
         }
         // SAFETY: a target we just made on this live renderer; the frame's target comes back.
         unsafe {
@@ -192,14 +194,21 @@ impl Chain {
 /// # Safety
 /// Needs a live renderer.
 unsafe fn sync(renderer: *mut SDL_Renderer) -> Result<(), String> {
-    let one = SDL_Rect { x: 0, y: 0, w: 1, h: 1 };
+    let one = SDL_Rect {
+        x: 0,
+        y: 0,
+        w: 1,
+        h: 1,
+    };
     // SAFETY: as the function says; the surface is ours to free.
     unsafe {
         SDL_FlushRenderer(renderer);
         let surface = SDL_RenderReadPixels(renderer, &one);
         if surface.is_null() {
             let why = sdl::error();
-            eprintln!("nightjar: live glass: the chain could not be timed, its read-back failed: {why}");
+            eprintln!(
+                "nightjar: live glass: the chain could not be timed, its read-back failed: {why}"
+            );
             return Err(format!("the chain could not be timed: {why}"));
         }
         SDL_DestroySurface(surface);

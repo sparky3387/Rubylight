@@ -49,7 +49,8 @@ public class AdvancedOptionsTest {
     private static final String LEGACY_UNLOCK = "developer_options";
     /** The controls Advanced shows with its More row open. */
     private static final String[] ADVANCED_CONTROLS = {
-            "checkbox_phone_performance_hints", "list_hevc_low_latency_mode", "checkbox_vulkan_render"
+            "checkbox_phone_performance_hints", "list_hevc_low_latency_mode", "checkbox_vulkan_render",
+            "checkbox_vulkan_front_buffer", "list_low_latency_release_mode"
     };
 
     private static SharedPreferences prefs() {
@@ -112,6 +113,33 @@ public class AdvancedOptionsTest {
                 assertAdvancedControls(screen);
                 assertEquals(legacy, prefs().getBoolean(LEGACY_UNLOCK, !legacy));
             }
+        }
+    }
+
+    @Test
+    @Config(sdk = 34)
+    public void decoderWarmupStartsOffAndIsIndependentOfPerformanceHints() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            ListPreference warmup = (ListPreference) open(screen, "advanced").findPreference("list_decoder_cpu_warmup");
+            assertNotNull(warmup);
+            assertArrayEquals(new String[]{"off", "light", "balanced", "strong", "sustained"}, warmup.getEntryValues());
+            assertEquals(warmup.getEntryValues().length, warmup.getEntries().length);
+            assertEquals("off", PreferenceConfiguration.readPreferences(screen).decoderCpuWarmup);
+            prefs().edit().putBoolean("checkbox_phone_performance_hints", false).commit();
+            warmup.setValue("light");
+            PreferenceConfiguration config = PreferenceConfiguration.readPreferences(screen);
+            assertEquals("light", config.decoderCpuWarmup);
+            assertFalse(config.phonePerformanceHints);
+            warmup.setValue("sustained");
+            assertEquals("sustained", PreferenceConfiguration.readPreferences(screen).decoderCpuWarmup);
+        }
+    }
+
+    @Test
+    public void warmupIsHiddenWithoutThermalStatusSupport() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            assertNull(open(controller.get(), "advanced").findPreference("list_decoder_cpu_warmup"));
         }
     }
 

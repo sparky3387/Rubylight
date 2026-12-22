@@ -1,11 +1,6 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.ByteArrayOutputStream;
 import java.io.File;
@@ -22,8 +17,6 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 /** The host's image clipboard limits, checked on both sides of the transfer over nightjar-core JNI. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class ClipboardImageExceptionTest {
     /** A PNG signature and IHDR chunk of the given size; enough for the header checks. */
     static byte[] png(long width, long height) {

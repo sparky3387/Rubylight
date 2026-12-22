@@ -6,25 +6,18 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-import android.app.Application;
-
 import com.limelight.R;
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.TestHosts;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 /** The rows, the PC's folder list and the problems, as the Rust client (protocol/android files.rs) writes them. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class FileParsersTest {
     @Test
     public void aSnapshotReadsEveryStateWithItsFields() {

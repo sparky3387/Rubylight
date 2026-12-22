@@ -128,6 +128,7 @@ fn is_connect_pending(error: &io::Error) -> bool {
     {
         matches!(error.raw_os_error(), Some(10035..=10037))
     }
+    // POSIX/Unix (Linux, Android, macOS, iOS): non-blocking TCP connect pending errno codes.
     #[cfg(unix)]
     {
         matches!(
@@ -135,6 +136,7 @@ fn is_connect_pending(error: &io::Error) -> bool {
             Some(libc::EINPROGRESS | libc::EALREADY | libc::EINTR)
         )
     }
+    // Non-Windows, non-Unix targets rely solely on ErrorKind::WouldBlock above.
     #[cfg(not(any(windows, unix)))]
     false
 }
@@ -161,6 +163,7 @@ fn poll_writable(socket: &Socket, timeout: Duration) -> io::Result<bool> {
         }
         Ok(ready > 0 && fd.revents != 0)
     }
+    // POSIX/Unix (Linux, Android, macOS, iOS): poll(POLLOUT) waits for non-blocking RTSP connect.
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
@@ -180,6 +183,7 @@ fn poll_writable(socket: &Socket, timeout: Duration) -> io::Result<bool> {
         }
         Ok(ready > 0 && fd.revents != 0)
     }
+    // Other platforms without WSAPoll or POSIX poll sleep briefly between checks.
     #[cfg(not(any(windows, unix)))]
     {
         let _ = socket;

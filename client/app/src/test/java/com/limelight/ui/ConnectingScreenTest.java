@@ -7,7 +7,10 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Activity;
+import android.graphics.Rect;
+import android.view.KeyEvent;
 import android.view.View;
+import android.widget.ScrollView;
 import android.widget.TextView;
 
 import androidx.appcompat.app.AppCompatActivity;
@@ -18,8 +21,10 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.Robolectric;
 import org.robolectric.RobolectricTestRunner;
+import org.robolectric.RuntimeEnvironment;
 import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
+import org.robolectric.annotation.GraphicsMode;
 import org.robolectric.shadows.ShadowLooper;
 
 import java.util.concurrent.atomic.AtomicInteger;
@@ -162,6 +167,7 @@ public class ConnectingScreenTest {
         View test = dialog.findViewById(R.id.conn_test);
         test.performClick();
         assertTrue("the row keeps a remote's focus while it runs", test.isEnabled());
+        assertEquals(dialog.getContext().getString(R.string.pc_checking), text(dialog, R.id.conn_test_result));
         View working = dialog.findViewById(R.id.conn_test_working);
         for (int i = 0; i < 200 && working.getVisibility() == View.VISIBLE; i++) {
             Thread.sleep(5);
@@ -173,11 +179,69 @@ public class ConnectingScreenTest {
         assertNotNull(screen);
 
         dialog.findViewById(R.id.conn_retry).performClick();
+        dialog.findViewById(R.id.conn_retry).performClick();
         ShadowLooper.idleMainLooper();
         assertEquals(1, tried.get());
         assertEquals(0, back.get());
         assertFalse(dialog.isShowing());
         controller.pause().stop().destroy();
+    }
+
+    @Test
+    public void aFailedNetworkTestCanBeRunAgainAndNeverShowsAnExceptionAsAdvice() throws Exception {
+        var preferences = android.preference.PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication());
+        preferences.edit().putString(Motion.REDUCE_MOTION, Motion.REDUCE).commit();
+        try (ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup()) {
+            AtomicInteger tests = new AtomicInteger();
+            ConnectingScreen screen = ConnectingScreen.failure(controller.get(), "Game", "Desk", null,
+                    "Stream ended", "Lost connection", new ConnectingScreen.Failure() {
+                        @Override public void onTryAgain() { }
+                        @Override public void onBack() { }
+                        @Override public CharSequence testNetwork() {
+                            if (tests.incrementAndGet() == 1) throw new IllegalStateException("internal error");
+                            return null;
+                        }
+                    });
+            screen.showFailure();
+            android.app.Dialog dialog = screen.dialog();
+            for (int attempt = 1; attempt <= 2; attempt++) {
+                View test = dialog.findViewById(R.id.conn_test);
+                test.performClick();
+                test.performClick();
+                View working = dialog.findViewById(R.id.conn_test_working);
+                assertEquals("reduced motion uses the status alone", View.GONE, working.getVisibility());
+                String checking = controller.get().getString(R.string.pc_checking);
+                assertEquals(checking, text(dialog, R.id.conn_test_result));
+                for (int i = 0; i < 200 && checking.equals(text(dialog, R.id.conn_test_result)); i++) {
+                    Thread.sleep(5);
+                    ShadowLooper.idleMainLooper();
+                }
+                assertEquals(View.GONE, working.getVisibility());
+                assertEquals(attempt, tests.get());
+                assertEquals(controller.get().getString(R.string.nettest_text_unknown), text(dialog, R.id.conn_test_result));
+            }
+            screen.dismiss();
+        } finally {
+            preferences.edit().remove(Motion.REDUCE_MOTION).commit();
+        }
+    }
+
+    @Test
+    public void escapeAndControllerBackCancelImmediatelyAndOnlyOnce() {
+        for (int key : new int[]{android.view.KeyEvent.KEYCODE_ESCAPE, android.view.KeyEvent.KEYCODE_BUTTON_B}) {
+            try (ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup()) {
+                AtomicInteger cancelled = new AtomicInteger();
+                ConnectingScreen screen = ConnectingScreen.show(controller.get(), "Game", "Desk",
+                        "Connecting", null, cancelled::incrementAndGet);
+                screen.dialog().dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_DOWN, key));
+                assertEquals(0, cancelled.get());
+                screen.dialog().dispatchKeyEvent(new android.view.KeyEvent(android.view.KeyEvent.ACTION_UP, key));
+                assertTrue(screen.isDismissed());
+                assertEquals(1, cancelled.get());
+                screen.dialog().cancel();
+                assertEquals(1, cancelled.get());
+            }
+        }
     }
 
     /** The panel lets a failed start change what it asked for; a row that opens nothing is not offered. */
@@ -298,6 +362,136 @@ public class ConnectingScreenTest {
         }
     }
 
+    private static Rect visibleButton(View button) {
+        Rect bounds = new Rect();
+        assertTrue(button.getGlobalVisibleRect(bounds));
+        assertEquals(button.getWidth(), bounds.width());
+        assertEquals(button.getHeight(), bounds.height());
+        assertTrue(button.getHeight() >= button.getResources().getDimensionPixelSize(R.dimen.touch_target));
+        return bounds;
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "de-w360dp-h640dp-port-notnight-xhdpi")
+    public void narrowDayPhoneKeepsTranslatedActionsSeparateAndRecoveryInView() {
+        RuntimeEnvironment.setFontScale(2f);
+        InputSource.remember(InputSource.REMOTE);
+        try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
+            Activity activity = controller.get();
+            ConnectingScreen launch = ConnectingScreen.show(activity, "Racing Game", "Living room PC",
+                    activity.getString(R.string.launch_curtain_opening), null, () -> { });
+            launch.showCurtain(null, activity.getString(R.string.launch_curtain_sign_in_any), "Racing Game", () -> { });
+            ShadowLooper.idleMainLooper();
+            Rect show = visibleButton(launch.dialog().findViewById(R.id.conn_show_screen));
+            Rect cancel = visibleButton(launch.dialog().findViewById(R.id.conn_cancel));
+            assertTrue(show.bottom < cancel.top);
+            assertEquals(View.GONE, launch.dialog().findViewById(R.id.conn_attention_title).getVisibility());
+            launch.dismiss();
+
+            ConnectingScreen failed = ConnectingScreen.failure(activity, "Racing Game", "Living room PC", null,
+                    activity.getString(R.string.conn_terminated_title),
+                    activity.getString(R.string.lost_connection) + "\n\n" + activity.getString(R.string.stream_recovery_stopped),
+                    new ConnectingScreen.Failure() {
+                        @Override public int retryLabel() { return R.string.stream_reconnect; }
+                        @Override public void onTryAgain() { }
+                        @Override public void onBack() { }
+                        @Override public CharSequence testNetwork() { return null; }
+                    });
+            failed.showFailure();
+            ShadowLooper.idleMainLooper();
+            ScrollView scroll = failed.dialog().findViewById(R.id.conn_error_scroll);
+            assertEquals(AppTheme.Look.NIGHT, AppTheme.look(scroll.getContext()));
+            assertTrue(scroll.getClipToPadding());
+            assertEquals("the reason and the action are both visible from the top", 0, scroll.getScrollY());
+            View retry = failed.dialog().findViewById(R.id.conn_retry);
+            assertTrue("the remote starts on reconnect", retry.hasFocus());
+            visibleButton(retry);
+            failed.dismiss();
+        } finally {
+            RuntimeEnvironment.setFontScale(1f);
+            InputSource.remember(InputSource.NONE);
+        }
+    }
+
+    static ConnectingScreen blockedStart(Activity activity, boolean settings) {
+        return ConnectingScreen.failure(activity, "Racing Game", "Living room PC", null,
+                activity.getString(R.string.conn_error_title),
+                activity.getString(settings ? R.string.startup_device_resolution_unsupported : R.string.startup_not_paired),
+                new ConnectingScreen.Failure() {
+                    @Override public int retryLabel() { return 0; }
+                    @Override public boolean offerNetworkTest() { return false; }
+                    @Override public void onTryAgain() { throw new AssertionError(); }
+                    @Override public void onBack() { }
+                    @Override public CharSequence testNetwork() { throw new AssertionError(); }
+                    @Override public CharSequence streamSettings() {
+                        return settings ? ConnectingScreen.settingsLine(activity, 5120, 2880, 60, 20000) : null;
+                    }
+                });
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "de-w851dp-h393dp-land-night-xhdpi")
+    public void permanentBlockersKeepInstructionsAndTheirOnlyActionReachableWithAKeyboard() {
+        RuntimeEnvironment.setFontScale(2f);
+        InputSource.remember(InputSource.KEYBOARD);
+        try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
+            Activity activity = controller.get();
+            for (boolean settings : new boolean[] {false, true}) {
+                String reason = activity.getString(settings ? R.string.startup_device_resolution_unsupported : R.string.startup_not_paired);
+                ConnectingScreen failed = blockedStart(activity, settings);
+                failed.showFailure();
+                ShadowLooper.idleMainLooper();
+                View action = failed.dialog().findViewById(settings ? R.id.conn_settings : R.id.conn_back);
+                assertTrue(action.hasFocus());
+                visibleButton(action);
+                visibleButton(failed.dialog().findViewById(R.id.conn_back));
+                ScrollView scroll = failed.dialog().findViewById(R.id.conn_error_scroll);
+                assertEquals(settings ? "Stream settings" : "Back", 0, scroll.getScrollY());
+                assertEquals(reason, text(failed.dialog(), R.id.conn_error_message));
+                failed.dismiss();
+            }
+        } finally {
+            RuntimeEnvironment.setFontScale(1f);
+            InputSource.remember(InputSource.NONE);
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "de-w851dp-h393dp-land-night-xhdpi")
+    public void dpadScrollsLongInstructionsWithoutLosingTheFocusedAction() {
+        RuntimeEnvironment.setFontScale(2f);
+        InputSource.remember(InputSource.PAD);
+        try (var controller = Robolectric.buildActivity(Stream.class).setup().visible()) {
+            Activity activity = controller.get();
+            ConnectingScreen screen = ConnectingScreen.show(activity, "Racing Game", "PC",
+                    activity.getString(R.string.launch_curtain_opening), null, () -> { });
+            String attention = activity.getString(R.string.launch_curtain_sign_in_any);
+            screen.showCurtain(null, attention, "Login window\nAccount settings", () -> { });
+            ShadowLooper.idleMainLooper(650, java.util.concurrent.TimeUnit.MILLISECONDS);
+            View show = screen.dialog().findViewById(R.id.conn_show_screen);
+            View cancel = screen.dialog().findViewById(R.id.conn_cancel);
+            assertTrue(visibleButton(show).right < visibleButton(cancel).left);
+            assertTrue(show.hasFocus());
+            ScrollView text = screen.dialog().findViewById(R.id.conn_text_scroll);
+            text.setSmoothScrollingEnabled(false);
+            assertTrue(text.canScrollVertically(1));
+            screen.dialog().dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN));
+            assertTrue(text.getScrollY() > 0);
+            assertTrue(show.hasFocus());
+            assertTrue(cancel.requestFocus());
+            screen.showCurtain(null, attention, "Login window", () -> { });
+            ShadowLooper.idleMainLooper();
+            assertTrue("a changing window title must not take focus", cancel.hasFocus());
+            screen.dismiss();
+        } finally {
+            RuntimeEnvironment.setFontScale(1f);
+            InputSource.remember(InputSource.NONE);
+        }
+    }
+
     /** nightjar#7: Cancel button's focus ring/halo must not be clipped by its parent containers in portrait or TV landscape. */
     @Test
     @Config(qualifiers = "w411dp-h891dp-port-xxhdpi")
@@ -333,5 +527,30 @@ public class ConnectingScreenTest {
         } finally {
             controller.pause().stop().destroy();
         }
+    }
+
+    /** AAU-27: ConnectingScreen returns null on finishing activities and ignores async UI updates once dismissed or finishing. */
+    @Test
+    public void asyncUiUpdatesGuardAgainstDismissedAndFinishingActivity() {
+        ActivityController<Stream> controller = Robolectric.buildActivity(Stream.class).setup();
+        Stream activity = controller.get();
+        ConnectingScreen screen = ConnectingScreen.show(activity, "Racing Game", "PC", "Connecting", "Init", () -> { });
+        assertNotNull(screen);
+        screen.dismiss();
+        ShadowLooper.idleMainLooper();
+        screen.setWord("AfterDismiss");
+        screen.setDetail("AfterDismissDetail");
+        screen.showFailure();
+        ShadowLooper.idleMainLooper();
+        assertFalse(screen.dialog().isShowing());
+
+        activity.finish();
+        assertNull("failure returns null when activity is finishing", ConnectingScreen.failure(activity, "Game", "PC",
+                null, "Err", "Msg", new ConnectingScreen.Failure() {
+                    @Override public void onTryAgain() { }
+                    @Override public CharSequence testNetwork() { return ""; }
+                    @Override public void onBack() { }
+                }));
+        controller.pause().stop().destroy();
     }
 }

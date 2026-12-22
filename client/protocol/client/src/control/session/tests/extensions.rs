@@ -336,6 +336,7 @@ fn text_input_is_requested_and_heard_and_the_layout_reported() {
         notices: true,
         surrounding_text: false,
         element_ids: false,
+        field_rect: false,
         max_text: 0,
     };
     let layout = KeyboardLayout {
@@ -374,6 +375,7 @@ fn text_input_is_requested_and_heard_and_the_layout_reported() {
         selection_end: 0,
         text: String::new(),
         element: 0,
+        rect: None,
     };
     let lower = TextInputNotice {
         kind: NoticeKind::Lower,
@@ -868,4 +870,78 @@ fn cursor_position_needs_0x5542_and_drops_stale_sequences() {
     };
     feed(&mut v2_host, 0x5542, &pos8.encode());
     assert_eq!(v2_host.take_events(), [ControlEvent::CursorPosition(pos8)]);
+}
+
+#[test]
+fn cursor_state_request_fails_closed_when_host_lacks_cursor_state_capability() {
+    use rubylight_protocol::cursor_shape::CursorState;
+
+    // A host with CursorShapeVersion 2 (0x5540 + 0x5542) but without CursorShapeVersion 3
+    // (`cursor_state: false`) must reject a `want_state: true` request instead of silently
+    // downgrading it to v1 positions and leaving automatic mouse mode stuck in Fallback
+    // while `idd-push` strips the cursor from video (#222).
+    let mut v2_only = ControlSession::new(
+        HostCapabilities {
+            control_messages: vec![0x5540, 0x5542],
+            cursor_shape_large: true,
+            cursor_state: false,
+            ..rubylight()
+        },
+        &KEY,
+        SessionOptions::default(),
+    );
+    assert_eq!(
+        v2_only.send(ClientMessage::CursorShapeRequest {
+            enabled: true,
+            want_position: true,
+            want_state: true,
+        }),
+        Err(SendError::Unsupported)
+    );
+    assert!(
+        host_reads(&mut v2_only).is_empty(),
+        "rejected cursor-state request must not send 0x5540 to strip the host cursor"
+    );
+
+    // When the host advertises CursorShapeVersion 3 (`cursor_state: true`), the same
+    // request succeeds, asks for state on the wire, and delivers v2 CursorState events.
+    let mut v3 = ControlSession::new(
+        HostCapabilities {
+            control_messages: vec![0x5540, 0x5542],
+            cursor_shape_large: true,
+            cursor_state: true,
+            ..rubylight()
+        },
+        &KEY,
+        SessionOptions::default(),
+    );
+    v3.send(ClientMessage::CursorShapeRequest {
+        enabled: true,
+        want_position: true,
+        want_state: true,
+    })
+    .unwrap();
+    let sent = host_reads(&mut v3);
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].2, 0x5540);
+    assert_eq!(
+        rubylight_protocol::cursor_shape::CursorShapeRequest::decode(&sent[0].3),
+        Some(rubylight_protocol::cursor_shape::CursorShapeRequest {
+            enabled: true,
+            max_edge: 127,
+            want_position: true,
+            want_state: true,
+        })
+    );
+    let state = CursorState {
+        visible: true,
+        composited: false,
+        x_norm: 32000,
+        y_norm: 16000,
+        clip: None,
+        seq: 1,
+    };
+    v3.handle_datagram(Instant::now(), &from_host(1, 0x5542, &state.encode()))
+        .unwrap();
+    assert_eq!(v3.take_events(), [ControlEvent::CursorState(state)]);
 }

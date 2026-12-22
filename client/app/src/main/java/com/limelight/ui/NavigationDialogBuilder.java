@@ -66,6 +66,9 @@ public final class NavigationDialogBuilder extends MaterialAlertDialogBuilder {
         }
         boolean onStage = ownSurface && !overStream;
         if (dialog.getWindow() != null) {
+            if (!overStream) {
+                dialog.getWindow().setWindowAnimations(Motion.canAnimate(getContext()) ? R.style.TvSheetAnimation : 0);
+            }
             // Over a stream the game stays in view around the glass, as around the stream menu; on its own surface the stage
             // is all there is behind it, as around the PIN lock.
             if (overStream || onStage) dialog.getWindow().clearFlags(android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND);

@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">Tay cầm</string>
     <string name="audio_haptics_target_both">Cả hai</string>
     <string name="title_seekbar_audio_haptics_intensity">Cường độ rung theo âm thanh</string>
-    <string name="summary_seekbar_audio_haptics_intensity">Điều chỉnh độ mạnh của rung từ 10% đến 200%.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">Điều chỉnh độ mạnh của rung từ 10% đến 200%.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">Ngưỡng lọc nhiễu rung theo âm thanh</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">Bỏ qua âm nền nhỏ dưới ngưỡng này để hội thoại và âm thanh môi trường không gây rung.</string>
     <string name="stream_audio_haptics_menu">Rung theo âm thanh</string>

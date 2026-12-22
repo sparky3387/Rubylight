@@ -34,16 +34,20 @@
     if (!open && element.open) element.close();
   });
 
-  function closed() {
+  function dismiss() {
     if (!open) return;
     open = false;
+    element?.close();
     onclose?.();
   }
   function cancel(event: Event) {
-    if (!dismissible) event.preventDefault();
+    // Keep the bound state in step with Escape even if a keyboard shortcut
+    // reopens the dialog before the browser delivers its queued close event.
+    event.preventDefault();
+    if (dismissible) dismiss();
   }
   function backdrop(event: MouseEvent) {
-    if (dismissible && event.target === element) element?.close();
+    if (dismissible && event.target === element) dismiss();
   }
 </script>
 
@@ -53,7 +57,9 @@
   aria-labelledby="{id}-title"
   aria-describedby={description ? `${id}-description` : undefined}
   oncancel={cancel}
-  onclose={closed}
+  onclose={(event) => {
+    if (!event.currentTarget.open) dismiss();
+  }}
   onclick={backdrop}
 >
   {#if open}

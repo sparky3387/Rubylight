@@ -63,6 +63,12 @@ pub struct ProposedPosition {
     pub y: i32,
     #[serde(default)]
     pub primary: Option<bool>,
+    /// Keep this display cloned with the named display: they currently share
+    /// one desktop rectangle and must share the proposed one too. Additive;
+    /// older clients omit it and identical positions are still accepted for a
+    /// group that is already cloned today.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_of: Option<String>,
 }
 /// Axis-aligned desktop rectangle in physical pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +164,54 @@ pub fn validate_arrangement(current: &[Node], proposed: &[ProposedPosition]) -> 
             by_id.len()
         );
     }
+    // Clone groups in the current layout: active displays sharing one
+    // position and size today. Windows reports each clone target as its own
+    // node on the source rectangle, so a kept clone group legitimately
+    // overlaps itself and must be validated once, as one rectangle.
+    let clone_groups: Vec<Vec<String>> = {
+        let mut by_rect: BTreeMap<(i32, i32, u32, u32), Vec<String>> = BTreeMap::new();
+        for node in &active {
+            by_rect
+                .entry((
+                    node.desired_position.x,
+                    node.desired_position.y,
+                    node.mode.width,
+                    node.mode.height,
+                ))
+                .or_default()
+                .push(node.device_id.clone());
+        }
+        by_rect
+            .into_values()
+            .filter(|group| group.len() > 1)
+            .collect()
+    };
+    let same_clone_group = |a: &str, b: &str| {
+        clone_groups
+            .iter()
+            .any(|group| group.iter().any(|id| id == a) && group.iter().any(|id| id == b))
+    };
+    for item in proposed {
+        if let Some(target) = &item.clone_of {
+            if target == &item.device_id || !same_clone_group(&item.device_id, target) {
+                bail!(
+                    "display {} cannot keep a clone group with {}; they are not cloned today",
+                    item.device_id,
+                    target
+                );
+            }
+            let Some(other) = by_id.get(target.as_str()) else {
+                bail!("arrangement is missing cloned display {target}");
+            };
+            if (other.x, other.y) != (item.x, item.y) {
+                bail!(
+                    "cloned displays {} and {} must share one proposed position",
+                    item.device_id,
+                    target
+                );
+            }
+        }
+    }
     let mut updated = Vec::with_capacity(active.len());
     let mut explicit_primaries = 0usize;
     for node in &active {
@@ -202,9 +256,14 @@ pub fn validate_arrangement(current: &[Node], proposed: &[ProposedPosition]) -> 
         bail!("primary display must be positioned at (0, 0)");
     }
     let rects: Vec<Rect> = updated.iter().map(Rect::from_node).collect();
+    // A kept clone group shares its rectangle by design; every other pair
+    // must not overlap, so a new overlap is still rejected.
+    let kept_clone = |a: &Node, b: &Node| {
+        a.desired_position == b.desired_position && same_clone_group(&a.device_id, &b.device_id)
+    };
     for i in 0..rects.len() {
         for j in (i + 1)..rects.len() {
-            if rects[i].overlaps(rects[j]) {
+            if rects[i].overlaps(rects[j]) && !kept_clone(&updated[i], &updated[j]) {
                 bail!(
                     "displays {} and {} overlap",
                     updated[i].device_id,
@@ -213,7 +272,29 @@ pub fn validate_arrangement(current: &[Node], proposed: &[ProposedPosition]) -> 
             }
         }
     }
-    if !are_contiguous(&rects) {
+    // Contiguity is judged on group rectangles (a clone group counts once),
+    // and only when today's layout is contiguous: gaps Windows already has
+    // are grandfathered instead of making every arrangement unapplyable,
+    // while a layout that starts contiguous may not gain a gap.
+    let group_rects = |nodes: &[Node]| -> Vec<Rect> {
+        let mut seen_groups: Vec<usize> = Vec::new();
+        let mut grouped = Vec::new();
+        for node in nodes {
+            if let Some(group) = clone_groups
+                .iter()
+                .position(|group| group.iter().any(|id| id == &node.device_id))
+            {
+                if seen_groups.contains(&group) {
+                    continue;
+                }
+                seen_groups.push(group);
+            }
+            grouped.push(Rect::from_node(node));
+        }
+        grouped
+    };
+    let current_nodes: Vec<Node> = active.iter().map(|node| (*node).clone()).collect();
+    if are_contiguous(&group_rects(&current_nodes)) && !are_contiguous(&group_rects(&updated)) {
         bail!("displays must touch along an edge with no gaps between groups");
     }
     Ok(updated)
@@ -641,18 +722,21 @@ mod tests {
                     x: 0,
                     y: 0,
                     primary: Some(true),
+                    clone_of: None,
                 },
                 ProposedPosition {
                     device_id: "mon2".into(),
                     x: -1920,
                     y: 180,
                     primary: Some(false),
+                    clone_of: None,
                 },
                 ProposedPosition {
                     device_id: "vdd1".into(),
                     x: 320,
                     y: 1440,
                     primary: Some(false),
+                    clone_of: None,
                 },
             ],
         )
@@ -675,12 +759,14 @@ mod tests {
                     x: 0,
                     y: 0,
                     primary: Some(true),
+                    clone_of: None,
                 },
                 ProposedPosition {
                     device_id: "mon1".into(),
                     x: 1920,
                     y: 0,
                     primary: Some(false),
+                    clone_of: None,
                 },
             ],
         )
@@ -709,12 +795,14 @@ mod tests {
                     x: 100,
                     y: 0,
                     primary: Some(true),
+                    clone_of: None,
                 },
                 ProposedPosition {
                     device_id: "mon2".into(),
                     x: 2660,
                     y: 0,
                     primary: Some(false),
+                    clone_of: None,
                 },
             ],
         )
@@ -730,12 +818,14 @@ mod tests {
                     x: 0,
                     y: 0,
                     primary: Some(true),
+                    clone_of: None,
                 },
                 ProposedPosition {
                     device_id: "mon2".into(),
                     x: 2559,
                     y: 0,
                     primary: Some(false),
+                    clone_of: None,
                 },
             ],
         )
@@ -751,12 +841,14 @@ mod tests {
                     x: 0,
                     y: 0,
                     primary: Some(true),
+                    clone_of: None,
                 },
                 ProposedPosition {
                     device_id: "mon2".into(),
                     x: 2560,
                     y: 1440,
                     primary: Some(false),
+                    clone_of: None,
                 },
             ],
         )
@@ -772,12 +864,14 @@ mod tests {
                     x: 0,
                     y: 0,
                     primary: Some(true),
+                    clone_of: None,
                 },
                 ProposedPosition {
                     device_id: "mon2".into(),
                     x: 2600,
                     y: 0,
                     primary: Some(false),
+                    clone_of: None,
                 },
             ],
         )
@@ -793,6 +887,7 @@ mod tests {
                     x: 0,
                     y: 0,
                     primary: Some(true),
+                    clone_of: None,
                 }]
             )
             .is_err()
@@ -808,16 +903,88 @@ mod tests {
                         x: 0,
                         y: 0,
                         primary: Some(true),
+                        clone_of: None,
                     },
                     ProposedPosition {
                         device_id: "mon2".into(),
                         x: 2560,
                         y: 0,
                         primary: Some(true),
+                        clone_of: None,
                     },
                 ]
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn a_kept_clone_group_validates_once_and_preexisting_gaps_are_grandfathered() {
+        // mon1 and its clone share today's rectangle; mon2 sits beside them.
+        let mut m1 = node("mon1", Kind::Physical, 1920, 1080);
+        m1.primary = true;
+        let mut clone = node("montwin", Kind::Physical, 1920, 1080);
+        clone.primary = false;
+        let mut m2 = node("mon2", Kind::Physical, 1920, 1080);
+        m2.primary = false;
+        m2.desired_position = Position { x: 1920, y: 0 };
+        let proposed = |clone_of: Option<&str>| {
+            vec![
+                ProposedPosition {
+                    device_id: "mon1".into(),
+                    x: 0,
+                    y: 0,
+                    primary: Some(true),
+                    clone_of: None,
+                },
+                ProposedPosition {
+                    device_id: "montwin".into(),
+                    x: 0,
+                    y: 0,
+                    primary: Some(false),
+                    clone_of: clone_of.map(str::to_owned),
+                },
+                ProposedPosition {
+                    device_id: "mon2".into(),
+                    x: 1920,
+                    y: 0,
+                    primary: Some(false),
+                    clone_of: None,
+                },
+            ]
+        };
+        // A kept clone group is accepted, expressed or inferred from today.
+        assert!(
+            validate_arrangement(
+                &[m1.clone(), clone.clone(), m2.clone()],
+                &proposed(Some("mon1")),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_arrangement(&[m1.clone(), clone.clone(), m2.clone()], &proposed(None),)
+                .is_ok()
+        );
+        // Splitting the named clone to another position is not a kept group.
+        let mut split = proposed(Some("mon1"));
+        split[1].x = 3840;
+        let err =
+            validate_arrangement(&[m1.clone(), clone.clone(), m2.clone()], &split).unwrap_err();
+        assert!(
+            err.to_string().contains("share one proposed position"),
+            "{err}"
+        );
+        // A display that is not cloned today cannot claim a clone group.
+        let mut bogus = proposed(None);
+        bogus[2].clone_of = Some("mon1".into());
+        assert!(validate_arrangement(&[m1.clone(), clone.clone(), m2.clone()], &bogus).is_err());
+
+        // Today's layout already has a gap: the same gap stays acceptable,
+        // while a layout that starts contiguous may not gain one (covered by
+        // validate_arrangement_checks_primary_overlap_and_contiguity).
+        m2.desired_position = Position { x: 5000, y: 0 };
+        let mut gapped = proposed(None);
+        gapped[2].x = 5000;
+        assert!(validate_arrangement(&[m1, clone, m2], &gapped).is_ok());
     }
 }

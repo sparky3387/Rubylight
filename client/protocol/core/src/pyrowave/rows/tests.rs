@@ -28,18 +28,66 @@ fn the_steps_match_the_hosts_for_1080p_and_4k_in_420_and_444() {
     // Width, height, 4:4:4, step count, FNV-1a of the steps, blocks per step.
     type Case = (u32, u32, bool, usize, u64, &'static [usize]);
     let cases: [Case; 6] = [
-        (1920, 1080, false, 3261, 0x7f17_27e1_99d6_d3cd,
-         &[471, 225, 90, 297, 90, 225, 90, 333, 90, 225, 90, 297, 90, 225, 90, 333]),
-        (1920, 1080, true, 6321, 0x8e1e_9992_fe5f_d76d,
-         &[831, 405, 270, 477, 270, 405, 270, 513, 270, 405, 270, 477, 270, 405, 270, 513]),
-        (3840, 2160, false, 12429, 0x26f1_6256_100d_042d,
-         &[981, 450, 180, 585, 180, 450, 180, 657, 180, 450, 180, 585, 180, 450, 180, 657, 180, 450, 180, 585, 180, 450,
-           180, 657, 180, 450, 180, 585, 180, 450, 180, 657, 180]),
-        (3840, 2160, true, 24669, 0xf879_f910_4a8c_d42d,
-         &[1701, 810, 540, 945, 540, 810, 540, 1017, 540, 810, 540, 945, 540, 810, 540, 1017, 540, 810, 540, 945, 540,
-           810, 540, 1017, 540, 810, 540, 945, 540, 810, 540, 1017, 540]),
-        (1280, 720, false, 1473, 0xd061_5c10_113e_fbf6, &[306, 150, 60, 195, 60, 150, 60, 222, 60, 150, 60]),
-        (1000, 500, true, 1542, 0x74bc_cc4b_af3a_4f05, &[426, 216, 144, 252, 144, 216, 144]),
+        (
+            1920,
+            1080,
+            false,
+            3261,
+            0x7f17_27e1_99d6_d3cd,
+            &[
+                471, 225, 90, 297, 90, 225, 90, 333, 90, 225, 90, 297, 90, 225, 90, 333,
+            ],
+        ),
+        (
+            1920,
+            1080,
+            true,
+            6321,
+            0x8e1e_9992_fe5f_d76d,
+            &[
+                831, 405, 270, 477, 270, 405, 270, 513, 270, 405, 270, 477, 270, 405, 270, 513,
+            ],
+        ),
+        (
+            3840,
+            2160,
+            false,
+            12429,
+            0x26f1_6256_100d_042d,
+            &[
+                981, 450, 180, 585, 180, 450, 180, 657, 180, 450, 180, 585, 180, 450, 180, 657,
+                180, 450, 180, 585, 180, 450, 180, 657, 180, 450, 180, 585, 180, 450, 180, 657,
+                180,
+            ],
+        ),
+        (
+            3840,
+            2160,
+            true,
+            24669,
+            0xf879_f910_4a8c_d42d,
+            &[
+                1701, 810, 540, 945, 540, 810, 540, 1017, 540, 810, 540, 945, 540, 810, 540, 1017,
+                540, 810, 540, 945, 540, 810, 540, 1017, 540, 810, 540, 945, 540, 810, 540, 1017,
+                540,
+            ],
+        ),
+        (
+            1280,
+            720,
+            false,
+            1473,
+            0xd061_5c10_113e_fbf6,
+            &[306, 150, 60, 195, 60, 150, 60, 222, 60, 150, 60],
+        ),
+        (
+            1000,
+            500,
+            true,
+            1542,
+            0x74bc_cc4b_af3a_4f05,
+            &[426, 216, 144, 252, 144, 216, 144],
+        ),
     ];
     for (width, height, chroma444, len, hash, expected) in cases {
         let steps = row_steps(width, height, chroma444);
@@ -55,7 +103,11 @@ fn a_few_steps_are_spot_checked_by_hand() {
     let steps = row_steps(1920, 1080, false);
     assert_eq!(band_count(1080), 17);
     assert!(steps[..48].iter().all(|&s| s == 0));
-    assert_eq!(*steps.iter().max().unwrap(), 15, "the last band needs no block of its own");
+    assert_eq!(
+        *steps.iter().max().unwrap(),
+        15,
+        "the last band needs no block of its own"
+    );
     // The first block of every band of a level and component: row 0 is step 0, row r of level L is
     // step r * 2^L - 1.
     let level0_luma = steps.len() - 3 * 30 * 17; // level 0 luma is the tail: 3 bands of 30x17 blocks
@@ -64,7 +116,11 @@ fn a_few_steps_are_spot_checked_by_hand() {
     for band in 0..3 {
         for row in 0..17usize {
             let step = tail[band * 510 + row * 30];
-            assert_eq!(usize::from(step), row.saturating_sub(1).min(16), "level 0 row {row}");
+            assert_eq!(
+                usize::from(step),
+                row.saturating_sub(1).min(16),
+                "level 0 row {row}"
+            );
         }
     }
 }
@@ -104,7 +160,10 @@ fn a_row_ordered_frame_passes_and_an_index_ordered_frame_fails() {
         let steps = row_steps(1920, 1080, chroma444);
         feed(&mut tracker, &row_ordered(&steps), 12);
         let report = tracker.report();
-        assert_eq!((report.records as usize, report.violations), (steps.len(), 0));
+        assert_eq!(
+            (report.records as usize, report.violations),
+            (steps.len(), 0)
+        );
         assert!(report.ordered());
         let index_order: Vec<u32> = (0..steps.len() as u32).collect();
         feed(&mut tracker, &index_order, 12);
@@ -130,10 +189,17 @@ fn a_record_one_packet_late_passes_and_two_packets_late_is_a_violation() {
         order
     };
     feed(&mut tracker, &moved(1), 12);
-    assert_eq!(tracker.report().violations, 0, "one packet late is the host's packing");
+    assert_eq!(
+        tracker.report().violations,
+        0,
+        "one packet late is the host's packing"
+    );
     feed(&mut tracker, &moved(3), 12);
     assert_eq!(tracker.report().violations, 1);
-    assert!(tracker.report().ordered(), "one stray record does not make the frame unordered");
+    assert!(
+        tracker.report().ordered(),
+        "one stray record does not make the frame unordered"
+    );
     // Two strays do.
     let mut order = moved(3);
     let from = order.iter().position(|&i| steps[i as usize] == 3).unwrap();
@@ -161,13 +227,25 @@ fn bands_complete_when_a_later_step_has_come_and_a_packet_has_passed() {
         seen.push(complete);
         // Exactness: every record of a step below `complete` is in.
         let arrived = &order[..((n + 1) * 12).min(order.len())];
-        let got = arrived.iter().filter(|&&i| u32::from(steps[i as usize]) < complete).count();
+        let got = arrived
+            .iter()
+            .filter(|&&i| u32::from(steps[i as usize]) < complete)
+            .count();
         let all = steps.iter().filter(|&&s| u32::from(s) < complete).count();
-        assert_eq!(got, all, "{complete} bands complete but records of their steps are missing");
+        assert_eq!(
+            got, all,
+            "{complete} bands complete but records of their steps are missing"
+        );
     }
-    assert!(seen.windows(2).all(|w| w[0] <= w[1]), "bands never un-complete");
+    assert!(
+        seen.windows(2).all(|w| w[0] <= w[1]),
+        "bands never un-complete"
+    );
     assert!(seen[0] == 0 && *seen.last().unwrap() >= 14, "{seen:?}");
-    assert!(*seen.last().unwrap() < 17, "the last steps wait for the frame to end: {seen:?}");
+    assert!(
+        *seen.last().unwrap() < 17,
+        "the last steps wait for the frame to end: {seen:?}"
+    );
     tracker.finish();
     assert_eq!(tracker.complete_bands(), 17);
     // A new frame starts again.
@@ -194,7 +272,11 @@ fn records_pulled_far_forward_to_fill_packets_do_not_make_a_frame_unordered() {
     let order = row_ordered(&steps);
     let (mut main, mut late): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
     for (n, &index) in order.iter().enumerate() {
-        if steps[index as usize] >= 3 && n % 3 == 0 { late.push(index) } else { main.push(index) }
+        if steps[index as usize] >= 3 && n % 3 == 0 {
+            late.push(index)
+        } else {
+            main.push(index)
+        }
     }
     // Every packet of 12: ten records in order and two pulled forward from far ahead.
     let mut mixed = Vec::new();
@@ -207,7 +289,11 @@ fn records_pulled_far_forward_to_fill_packets_do_not_make_a_frame_unordered() {
     let mut tracker = RowTracker::new(1920, 1080, false);
     feed(&mut tracker, &mixed, 12);
     let report = tracker.report();
-    assert_eq!((report.records as usize, report.violations), (steps.len(), 0), "{report:?}");
+    assert_eq!(
+        (report.records as usize, report.violations),
+        (steps.len(), 0),
+        "{report:?}"
+    );
     assert!(report.ordered());
 }
 
@@ -223,7 +309,34 @@ fn a_gap_in_the_packets_makes_the_frame_unordered() {
     tracker.gap();
     tracker.record(order[0]);
     assert_eq!(tracker.report().gaps, 1);
-    assert!(!tracker.report().ordered(), "a lost packet is not row order");
+    assert!(
+        !tracker.report().ordered(),
+        "a lost packet is not row order"
+    );
     tracker.begin_frame();
     assert_eq!(tracker.report(), RowReport::default());
+}
+
+#[test]
+fn complete_bands_stops_advancing_after_a_packet_gap_until_finish() {
+    let steps = row_steps(1920, 1080, false);
+    let first_of = |step: u16| steps.iter().position(|&s| s == step).unwrap() as u32;
+    let mut tracker = RowTracker::new(1920, 1080, false);
+    tracker.begin_frame();
+    tracker.packet();
+    tracker.record(first_of(0));
+    assert_eq!(tracker.complete_bands(), 0);
+    // Packet carrying steps 1..4 is lost.
+    tracker.gap();
+    tracker.packet();
+    tracker.record(first_of(5));
+    tracker.packet();
+    tracker.record(first_of(6));
+    assert_eq!(
+        tracker.complete_bands(),
+        0,
+        "bands must not advance past a packet gap before finish()"
+    );
+    tracker.finish();
+    assert_eq!(tracker.complete_bands(), tracker.bands());
 }

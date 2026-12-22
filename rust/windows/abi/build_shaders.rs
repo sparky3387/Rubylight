@@ -216,6 +216,8 @@ fn d3d_compile(source: &str, entry: &str, target: &str) -> Vec<u8> {
     };
     let name = CString::new(entry).unwrap();
     let profile = CString::new(target).unwrap();
+    // SAFETY: `source`, `name`, and `profile` are valid for the duration of `D3DCompile`, and
+    // any returned `ID3DBlob` buffer pointer/size stays valid while the COM interface lives.
     unsafe {
         let mut code = None;
         let mut errors = None;

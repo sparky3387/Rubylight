@@ -18,9 +18,12 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.function.Consumer;
 
 /**
@@ -55,6 +58,17 @@ public final class ClipboardSync {
         String downloadBlob(String id, File dest) throws Exception;
     }
 
+    /** Single-read snapshot combining text and clip handle to avoid double Binder IPCs. */
+    public static final class ClipSnapshot {
+        public final String text;
+        public final ClipData clip;
+
+        public ClipSnapshot(String text, ClipData clip) {
+            this.text = text;
+            this.clip = clip;
+        }
+    }
+
     /** This device's clipboard; ClipboardManager outside tests. */
     public interface Clipboard {
         /**
@@ -64,6 +78,12 @@ public final class ClipboardSync {
         String read();
         /** Current primary clip for image URI inspection; null when unavailable. */
         default ClipData readClip() { return null; }
+        /** Reads text and optionally primary clip together (one IPC on AndroidClipboard). */
+        default ClipSnapshot readSnapshot(boolean needClip) {
+            String text = read();
+            ClipData clip = needClip ? readClip() : null;
+            return new ClipSnapshot(text, clip);
+        }
         /** false when the write failed. */
         boolean write(String text);
         /** Places an incoming PNG file on the clipboard via FileProvider; invokes {@code beforeSet} with the shared URI right before {@code setPrimaryClip} so synchronous listeners see it, returning the URI or null on failure. */
@@ -100,6 +120,8 @@ public final class ClipboardSync {
     private int told;
     private Uri lastSeenImageUri;
     private Uri lastWrittenImageUri;
+    private volatile File activeIncomingImage;
+    private final Set<File> stagedIncomingImages = ConcurrentHashMap.newKeySet();
 
     public ClipboardSync(Context context, Bridge bridge, Clipboard clipboard, Consumer<String> say) {
         this(context, bridge, clipboard, say, false, null, Runnable::run, Runnable::run);
@@ -180,12 +202,10 @@ public final class ClipboardSync {
         waiting = false;
         String current = null;
         try {
-            current = clipboard.read();
-            if (imagesEnabled) {
-                ClipData initialClip = clipboard.readClip();
-                if (initialClip != null && initialClip.getItemCount() > 0) {
-                    lastSeenImageUri = initialClip.getItemAt(0).getUri();
-                }
+            ClipSnapshot snap = clipboard.readSnapshot(imagesEnabled);
+            current = snap.text;
+            if (imagesEnabled && snap.clip != null && snap.clip.getItemCount() > 0) {
+                lastSeenImageUri = snap.clip.getItemAt(0).getUri();
             }
         } catch (SecurityException e) {
             LimeLog.warning("Clipboard sync: Android refused the read at the start: " + e.getMessage());
@@ -226,21 +246,14 @@ public final class ClipboardSync {
         return pushLocal(text) == MoonBridge.CLIPBOARD_COPY_SENT;
     }
 
-    /** Reads the local clipboard and pushes it immediately when clipboard sync is running. */
-    public boolean pushNow() {
-        if (!running) return false;
-        return send(false);
-    }
-
     /** Reads the clipboard and sends text and/or image unless the rules know it. */
     private boolean send(boolean noticed) {
         String text;
-        ClipData clip = null;
+        ClipData clip;
         try {
-            text = clipboard.read();
-            if (imagesEnabled) {
-                clip = clipboard.readClip();
-            }
+            ClipSnapshot snap = clipboard.readSnapshot(imagesEnabled);
+            text = snap.text;
+            clip = snap.clip;
         } catch (SecurityException e) {
             LimeLog.warning("Clipboard sync: Android refused the read: " + e.getMessage());
             tell(TOLD_READ, context.getString(R.string.clipboard_sync_read_refused));
@@ -331,6 +344,7 @@ public final class ClipboardSync {
             File incoming = null;
             try {
                 incoming = ClipboardImages.newIncoming(context);
+                stagedIncomingImages.add(incoming);
                 try (FileOutputStream out = new FileOutputStream(incoming)) {
                     out.write(png);
                 }
@@ -340,7 +354,10 @@ public final class ClipboardSync {
             } catch (Exception e) {
                 LimeLog.warning("Clipboard sync: could not stage incoming image: " + e.getMessage());
             } finally {
-                if (incoming != null) ClipboardImages.discard(incoming);
+                if (incoming != null) {
+                    stagedIncomingImages.remove(incoming);
+                    ClipboardImages.discard(incoming);
+                }
             }
         });
     }
@@ -353,8 +370,10 @@ public final class ClipboardSync {
             File incoming = null;
             try {
                 incoming = ClipboardImages.newIncoming(context);
+                stagedIncomingImages.add(incoming);
                 String gotMime = imageTransport.downloadBlob(id, incoming);
                 if (!MIME_PNG.equals(gotMime)) {
+                    stagedIncomingImages.remove(incoming);
                     ClipboardImages.discard(incoming);
                     incoming = null;
                     return;
@@ -366,32 +385,61 @@ public final class ClipboardSync {
             } catch (Exception e) {
                 LimeLog.warning("Clipboard sync: could not download image blob: " + e.getMessage());
             } finally {
-                if (incoming != null) ClipboardImages.discard(incoming);
+                if (incoming != null) {
+                    stagedIncomingImages.remove(incoming);
+                    ClipboardImages.discard(incoming);
+                }
             }
         });
     }
 
     private void placeIncomingImage(File file) {
         if (!running) {
+            stagedIncomingImages.remove(file);
             ClipboardImages.discard(file);
             return;
         }
+        File previousActive = activeIncomingImage;
         Uri previousWritten = lastWrittenImageUri;
         Uri previousSeen = lastSeenImageUri;
         Uri uri = clipboard.writeImage(file, sharedUri -> {
             // Set before setPrimaryClip so synchronous OnPrimaryClipChangedListener never echoes.
+            activeIncomingImage = file;
             lastWrittenImageUri = sharedUri;
             lastSeenImageUri = sharedUri;
         });
         if (uri != null) {
+            activeIncomingImage = file;
             lastWrittenImageUri = uri;
             lastSeenImageUri = uri;
-            ClipboardImages.keepOnly(context, file);
+            stagedIncomingImages.remove(file);
+            try {
+                worker.execute(this::cleanupStaleIncomingImages);
+            } catch (RejectedExecutionException ignored) {
+                // Sync stopped concurrently; next receive cleans stale cache files.
+            }
         } else {
+            activeIncomingImage = previousActive;
             lastWrittenImageUri = previousWritten;
             lastSeenImageUri = previousSeen;
+            stagedIncomingImages.remove(file);
             ClipboardImages.discard(file);
             tell(TOLD_WRITE, context.getString(R.string.clipboard_sync_write_failed));
+        }
+    }
+
+    private void cleanupStaleIncomingImages() {
+        File dir = new File(context.getCacheDir(), ClipboardImages.DIRECTORY);
+        File[] files = dir.listFiles();
+        if (files == null) {
+            return;
+        }
+        for (File candidate : files) {
+            // Inverse of placeIncomingImage's write order (activeIncomingImage = file, then staged.remove(file))
+            // so a racing UI placement can never fall through both checks and get deleted.
+            if (!stagedIncomingImages.contains(candidate) && !candidate.equals(activeIncomingImage)) {
+                ClipboardImages.discard(candidate);
+            }
         }
     }
 
@@ -471,19 +519,30 @@ public final class ClipboardSync {
 
         @Override
         public String read() {
-            ClipData clip = manager.getPrimaryClip();
-            if (clip == null) return null;
-            if (clip.getItemCount() == 0 || clip.getItemAt(0).getText() == null) return "";
-            return clip.getItemAt(0).getText().toString();
+            return readSnapshot(false).text;
         }
 
         @Override
         public ClipData readClip() {
-            return manager.getPrimaryClip();
+            return manager == null ? null : manager.getPrimaryClip();
+        }
+
+        @Override
+        public ClipSnapshot readSnapshot(boolean needClip) {
+            if (manager == null) return new ClipSnapshot(null, null);
+            ClipData clip = manager.getPrimaryClip();
+            if (clip == null) return new ClipSnapshot(null, null);
+            if (BrowserInviteClipboard.containsCode(clip.getDescription())) {
+                return new ClipSnapshot("", null);
+            }
+            String text = (clip.getItemCount() == 0 || clip.getItemAt(0).getText() == null)
+                    ? "" : clip.getItemAt(0).getText().toString();
+            return new ClipSnapshot(text, needClip ? clip : null);
         }
 
         @Override
         public boolean write(String text) {
+            if (manager == null) return false;
             ClipData clip = ClipData.newPlainText(BuildConfig.BRAND_NAME, text);
             PersistableBundle extras = new PersistableBundle();
             extras.putBoolean("android.content.extra.IS_SENSITIVE", true);
@@ -504,6 +563,7 @@ public final class ClipboardSync {
 
         @Override
         public Uri writeImage(File pngFile, Consumer<Uri> beforeSet) {
+            if (manager == null) return null;
             try {
                 Uri uri = ClipboardImages.share(context, pngFile);
                 ClipData clip = ClipData.newUri(context.getContentResolver(), BuildConfig.BRAND_NAME, uri);
@@ -522,6 +582,7 @@ public final class ClipboardSync {
         @Override
         public void listen(Runnable changed) {
             stopListening();
+            if (manager == null) return;
             listener = changed::run;
             manager.addPrimaryClipChangedListener(listener);
         }
@@ -529,7 +590,9 @@ public final class ClipboardSync {
         @Override
         public void stopListening() {
             if (listener != null) {
-                manager.removePrimaryClipChangedListener(listener);
+                if (manager != null) {
+                    manager.removePrimaryClipChangedListener(listener);
+                }
                 listener = null;
             }
         }

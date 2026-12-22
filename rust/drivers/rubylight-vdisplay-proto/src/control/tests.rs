@@ -483,6 +483,20 @@ fn hardware_cursor_requests_round_trip_and_validate() {
         ),
         (
             SetHardwareCursorRequest {
+                section: u64::MAX,
+                ..request
+            },
+            "handle",
+        ),
+        (
+            SetHardwareCursorRequest {
+                event: u64::MAX,
+                ..request
+            },
+            "handle",
+        ),
+        (
+            SetHardwareCursorRequest {
                 event: request.section,
                 ..request
             },

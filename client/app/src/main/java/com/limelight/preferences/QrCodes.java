@@ -14,6 +14,7 @@ import java.util.Map;
 
 /** Reads a QR code from a camera frame's luminance plane, with ZXing. */
 final class QrCodes {
+    private static final ThreadLocal<QRCodeReader> READER = ThreadLocal.withInitial(QRCodeReader::new);
     private static final Map<DecodeHintType, Object> HINTS = new EnumMap<>(DecodeHintType.class);
     static {
         HINTS.put(DecodeHintType.POSSIBLE_FORMATS, Collections.singletonList(BarcodeFormat.QR_CODE));
@@ -30,18 +31,28 @@ final class QrCodes {
      * camera planes end, is padded.
      */
     static String decode(byte[] luminance, int width, int height, int rowStride) {
-        if (width <= 0 || height <= 0 || rowStride < width) {
+        return decode(luminance, width, height, rowStride, READER.get());
+    }
+
+    static String decode(byte[] luminance, int width, int height, int rowStride, QRCodeReader reader) {
+        if (luminance == null || width <= 0 || height <= 0 || rowStride < width) {
             return null;
         }
+        long requiredLong = (long) rowStride * height;
+        if (requiredLong > Integer.MAX_VALUE) {
+            return null;
+        }
+        int required = (int) requiredLong;
         byte[] rows = luminance;
-        if (luminance.length < rowStride * height) {
-            rows = new byte[rowStride * height];
+        if (luminance.length < required) {
+            rows = new byte[required];
             System.arraycopy(luminance, 0, rows, 0, luminance.length);
         }
         PlanarYUVLuminanceSource source = new PlanarYUVLuminanceSource(rows, rowStride, height, 0, 0, width, height,
                 false);
         try {
-            return new QRCodeReader().decode(new BinaryBitmap(new HybridBinarizer(source)), HINTS).getText();
+            return (reader != null ? reader : READER.get())
+                    .decode(new BinaryBitmap(new HybridBinarizer(source)), HINTS).getText();
         } catch (ReaderException e) {
             return null;
         }

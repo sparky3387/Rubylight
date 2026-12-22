@@ -188,6 +188,9 @@ pub(super) fn media_loop(
         let mut batch = Batch::default();
         // Cache the last reported peer address locally so steady-state sends skip `shared.peer.lock()`.
         let mut last_peer: Option<SocketAddr> = None;
+        // Last ICE media destination classified as on-link or remote (WAN), so route probing
+        // runs only when the selected path changes.
+        let mut last_destination: Option<SocketAddr> = None;
         loop {
             if shared.stop.load(Ordering::Acquire) {
                 return Ok(());
@@ -200,7 +203,6 @@ pub(super) fn media_loop(
             }) {
                 return Ok(());
             }
-            sync_pacing_bitrate(&mut queue, &shared);
             let timeout = engine.advance(Instant::now())?;
             // The frame's size first: it sets the pace its own packets are sent at.
             let frame = engine.take_frame_wire_bytes();
@@ -210,6 +212,8 @@ pub(super) fn media_loop(
             for out in engine.drain_outgoing() {
                 queue.push(out);
             }
+            sync_pacing_bitrate(&mut queue, &shared);
+            sync_bwe_pacing(&mut queue, &engine, &shared, &mut last_destination);
             if enforce_backlog(&mut queue, &shared) {
                 engine.note_pacer_backlog(Instant::now());
             }
@@ -264,6 +268,46 @@ pub(super) fn sync_pacing_bitrate(queue: &mut SendQueue, shared: &Shared) {
     queue.set_stream_kbps(shared.stream_kbps.load(Ordering::Acquire));
 }
 
+/// Sync the pacer's BWE target and classify the selected ICE media destination as on-link or
+/// remote (WAN). Classification is keyed on the actual outbound primary-video destination, never
+/// the WebSocket signalling peer, and only reruns when that destination changes.
+pub(super) fn sync_bwe_pacing(
+    queue: &mut SendQueue,
+    engine: &Engine,
+    shared: &Shared,
+    last_destination: &mut Option<SocketAddr>,
+) {
+    queue.set_bwe_target_kbps(engine.bwe_target_kbps());
+    queue.set_bitrate_adaptation(shared.options.bitrate_adaptation);
+    sync_pacing_destination(
+        queue,
+        last_destination,
+        engine.media_destination(),
+        butterpollo_win_io::net::routed_same_link,
+    );
+}
+
+/// Apply a changed primary-video destination to the pacer. `None` clears the cached route
+/// classification (ICE handover/disconnect or before the first video RTP), so the next active
+/// path is classified from fresh traffic. The route classifier is injectable for deterministic
+/// tests.
+pub(super) fn sync_pacing_destination(
+    queue: &mut SendQueue,
+    last_destination: &mut Option<SocketAddr>,
+    destination: Option<SocketAddr>,
+    same_link: impl FnOnce(SocketAddr) -> bool,
+) {
+    if *last_destination == destination {
+        return;
+    }
+    *last_destination = destination;
+    let remote = match destination {
+        Some(address) => !same_link(address),
+        None => false,
+    };
+    queue.set_remote(remote);
+}
+
 /// The pacer fell further behind than it can ever catch up: what it holds is stale, so drop it
 /// and start over from a keyframe instead of delivering late. Returns `true` when packets dropped.
 pub(super) fn enforce_backlog(queue: &mut SendQueue, shared: &Shared) -> bool {
@@ -279,7 +323,7 @@ pub(super) fn enforce_backlog(queue: &mut SendQueue, shared: &Shared) -> bool {
     tracing::warn!(
         "webrtc: the pacer fell behind, dropped {dropped} packets ({total} so far), asking for a keyframe"
     );
-    shared.need_keyframe.store(true, Ordering::Release);
+    shared.mark_drop();
     shared.request_idr(IdrReason::PacerBacklog);
     true
 }
@@ -294,9 +338,12 @@ pub(super) fn handle_command(engine: &mut Engine, shared: &Shared, command: Comm
             engine.handle_datagram(at.min(now), from, &data);
             shared.datagram_pool.recycle(data);
         }
-        Command::Video(frame) => {
+        Command::Video(frame, epoch) => {
             shared.pending_video.fetch_sub(1, Ordering::AcqRel);
-            if shared.need_keyframe.load(Ordering::Acquire) && !frame.keyframe {
+            let drop_epoch = shared.drop_epoch.load(Ordering::Acquire);
+            if !frame.keyframe
+                && (epoch < drop_epoch || shared.worker_epoch.load(Ordering::Acquire) < drop_epoch)
+            {
                 // Queued before a drop: it references a frame that never left.
                 counters.video_dropped.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -307,19 +354,19 @@ pub(super) fn handle_command(engine: &mut Engine, shared: &Shared, command: Comm
                     counters.video_frames.fetch_add(1, Ordering::Relaxed);
                     counters.video_bytes.fetch_add(bytes, Ordering::Relaxed);
                     if keyframe {
-                        shared.need_keyframe.store(false, Ordering::Release);
+                        shared.worker_epoch.fetch_max(epoch, Ordering::AcqRel);
                     }
                 }
                 Ok(false) => {
                     // Not connected, or the path is down: this frame never left, so the next
                     // one needs a keyframe (`Connected` and `Reconnected` ask for it).
                     counters.video_dropped.fetch_add(1, Ordering::Relaxed);
-                    shared.need_keyframe.store(true, Ordering::Release);
+                    shared.mark_drop();
                 }
                 Err(e) => {
                     tracing::error!("webrtc: {e:#}");
                     counters.video_dropped.fetch_add(1, Ordering::Relaxed);
-                    shared.need_keyframe.store(true, Ordering::Release);
+                    shared.mark_drop();
                     shared.request_idr(IdrReason::WriteFailed);
                 }
             }
@@ -350,11 +397,19 @@ pub(super) fn handle_command(engine: &mut Engine, shared: &Shared, command: Comm
         Command::RemoteCandidate(candidate) => {
             engine.add_remote_candidate(&candidate);
         }
-        Command::IceRestartAnswer(sdp) => {
-            if let Err(error) = engine.accept_ice_restart_answer(&sdp) {
+        Command::IceRestartAnswer(sdp) => match engine.accept_ice_restart_answer(&sdp) {
+            Ok(true) => {}
+            Ok(false) => {
+                // No restart is pending: the answer was already accepted, or ICE recovered on
+                // its own and cleared the offer. Not an error worth a warning.
+                tracing::debug!(
+                    "webrtc: ICE restart answer with no pending restart ignored (already answered or recovered)"
+                );
+            }
+            Err(error) => {
                 tracing::warn!("webrtc: ignoring ICE restart answer: {error:#}");
             }
-        }
+        },
         Command::Stop => {}
     }
 }
@@ -397,11 +452,16 @@ pub(super) fn send_due(
     last_peer: &mut Option<SocketAddr>,
 ) {
     let mut now = Instant::now();
-    // The pacing timer wakes up to its learned lead early; that is on schedule.
-    while queue.due(now).is_some_and(|due| due <= now + EARLY_SEND) {
-        queue.fill_batch(now + EARLY_SEND, batch);
+    // The pacing timer wakes up to its learned lead early; that is on schedule for the first
+    // paced batch, after which follow-up batches wait until `due <= now`.
+    let mut early = EARLY_SEND;
+    while queue.due(now).is_some_and(|due| due <= now + early) {
+        queue.fill_batch(now, early, batch);
         if batch.packets.is_empty() {
             break;
+        }
+        if batch.paced_packets > 0 {
+            early = Duration::ZERO;
         }
         if let Some(last) = batch.packets.last()
             && *last_peer != Some(last.destination)

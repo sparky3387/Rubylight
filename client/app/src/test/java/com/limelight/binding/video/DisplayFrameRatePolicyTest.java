@@ -435,4 +435,34 @@ public class DisplayFrameRatePolicyTest {
         assertEquals(1, DisplayFrameRatePolicy.windowModeForVote(35, 59.94f, true, false, m12000, fractional).id);
         assertEquals(3, DisplayFrameRatePolicy.windowModeForVote(35, 59.94f, false, false, m12000, fractional).id);
     }
+
+    @Test
+    public void unlockedFpsAboveReportedDisplayRefreshEnablesAdaptiveHostFrameClock() {
+        // Android 14 TV reporting 60 Hz UI mode with Unlock FPS at 90/120 fps (nightjar#379).
+        assertTrue(DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(true, 90_000, 60f));
+        assertTrue(DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(true, 120_000, 60f));
+        assertTrue(DisplayFrameRatePolicy.usesHostFrameTimes(false, true, 90_000, 60f));
+        assertTrue(DisplayFrameRatePolicy.hostClockAdaptive(false, true, 90_000, 60f));
+
+        // Without Unlock FPS, or when stream FPS fits within the reported display refresh: unchanged.
+        assertFalse(DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(false, 90_000, 60f));
+        assertFalse(DisplayFrameRatePolicy.usesHostFrameTimes(false, false, 90_000, 60f));
+        assertFalse(DisplayFrameRatePolicy.hostClockAdaptive(false, false, 90_000, 60f));
+
+        assertFalse(DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(true, 60_000, 60f));
+        assertFalse(DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(true, 60_500, 60f));
+        assertFalse(DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(true, 120_000, 120f));
+        assertFalse(DisplayFrameRatePolicy.usesHostFrameTimes(false, true, 60_000, 60f));
+        assertFalse(DisplayFrameRatePolicy.usesHostFrameTimes(false, true, 120_000, 120f));
+        assertFalse(DisplayFrameRatePolicy.hostClockAdaptive(false, true, 60_000, 60f));
+
+        // Android 16 ARR + VRR stays unchanged.
+        assertTrue(DisplayFrameRatePolicy.usesHostFrameTimes(true, false, 60_000, 120f));
+        assertTrue(DisplayFrameRatePolicy.hostClockAdaptive(true, false, 60_000, 120f));
+        assertFalse(DisplayFrameRatePolicy.hostClockAdaptive(false, false, 60_000, 60f));
+
+        // Guard invalid display refresh / FPS inputs.
+        assertFalse(DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(true, 90_000, 0f));
+        assertFalse(DisplayFrameRatePolicy.unlockedExceedsDisplayRefresh(true, 0, 60f));
+    }
 }

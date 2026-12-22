@@ -4,6 +4,10 @@ package com.limelight.preferences;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+/**
+ * Persistent cache storing the probed OpenGL ES renderer string alongside the OS build
+ * fingerprint so codec heuristics know when to re-probe.
+ */
 public class GlPreferences {
     private static final String PREF_NAME = "GlPreferences";
 

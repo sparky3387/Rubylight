@@ -60,6 +60,7 @@ Useful options:
 | `-FetchDependencies` | Download, verify and build the pinned SDKs and driver packages missing from the dependency folder. |
 | `-Package` | Build the portable package and installer (needs the `Build` stage). |
 | `-DebugBuild` | Build debug executables for development. Use release builds for streaming measurements. |
+| `-ValidationBuild` | Use 16 codegen units for the host workspace in disposable CI builds. Dependencies, drivers and the service keep their normal settings. Pushes to `main` use the shipping profile because a tag can promote their artifacts. |
 | `-PyrowaveRoot` | Reuse an existing PyroWave SDK. Its identity must match the pinned revision and patches. |
 | `-FfmpegRoot` | Reuse an existing `rust/tools/build_ffmpeg.sh` build. Its `build-info.txt` must name the pinned source and the LGPL. |
 | `-DriverRoot <path>` | Take `nefconc.exe` and the Playnite plugin from a Vibepollo 2.0.0 tools folder instead of fetching the pinned release. |
@@ -78,7 +79,7 @@ RTX HDR and RTX Video enhancement call NVIDIA's proprietary NGX library, so no s
 .\rust\build.ps1 -FetchDependencies -Nvidia
 ```
 
-With `-Nvidia` the script builds the component and no host: it fetches the pinned NVIDIA RTX Video SDK 1.1.0 (SHA-256 `abf4f34e2b5a618e355b0d5a0365d8ecc3db4396e756e4c850a867e1ae2ed69e`) from NVIDIA's NGC, checks formatting, lints, tests and builds the adapter `rust/truehdr-runtime` (`butterpollo_truehdr.dll`, MSVC target, outside the workspace), checks that NVIDIA's `nvngx_truehdr.dll`, `nvngx_vsr.dll` and the SDK licence are exactly the files `rust/core/src/nvidia_component.rs` pins, and writes `rubylight-nvidia-component-<version>.zip` with the four files at its top level, then reads every file back from it. NVIDIA's files go out only beside the adapter, never on their own. CI's `nvidia` job builds it in a developer shell and `nvidia-assets` attaches it to the already published release with its own `SHA256SUMS-nvidia`. The release never waits on it: if it fails, or NVIDIA's download is down, only the component comes later, by running that job again. It is attached only while the repository variable `PUBLISH_NVIDIA_BUILD` is `true` (Settings, Secrets and variables, Actions, Variables); otherwise the `nvidia` job's archive stays a workflow artifact (`butterpollo-rust-windows-x64-nvidia`, kept 30 days).
+With `-Nvidia` the script builds the component and no host: it fetches the pinned NVIDIA RTX Video SDK 1.1.0 (SHA-256 `abf4f34e2b5a618e355b0d5a0365d8ecc3db4396e756e4c850a867e1ae2ed69e`) from NVIDIA's NGC, checks formatting, lints, tests and builds the adapter `rust/truehdr-runtime` (`butterpollo_truehdr.dll`, MSVC target, outside the workspace), checks that NVIDIA's `nvngx_truehdr.dll`, `nvngx_vsr.dll` and the SDK licence are exactly the files `rust/core/media-policy/src/nvidia_component.rs` pins, and writes `rubylight-nvidia-component-<version>.zip` with the four files at its top level, then reads every file back from it. NVIDIA's files go out only beside the adapter, never on their own. CI's `nvidia` job builds it in a developer shell and `nvidia-assets` attaches it to the already published release with its own `SHA256SUMS-nvidia`. The release never waits on it: if it fails, or NVIDIA's download is down, only the component comes later, by running that job again. It is attached only while the repository variable `PUBLISH_NVIDIA_BUILD` is `true` (Settings, Secrets and variables, Actions, Variables); otherwise the `nvidia` job's archive stays a workflow artifact (`butterpollo-rust-windows-x64-nvidia`, kept 30 days).
 
 To try an archive before a release, `BUTTERPOLLO_TEST_NVIDIA_COMPONENT=<zip> cargo test -p butterpollo -- --ignored the_built_archive` installs it through the host's own download code with the real pins.
 
@@ -98,9 +99,20 @@ Cargo alone cannot build the Windows crates: `butterpollo-win-abi`'s build scrip
 | `BUTTERPOLLO_MSVC_ROOT` | `rust/build.ps1` | Default for `-MsvcSdk`. |
 | `BUTTERPOLLO_TEST_FFMPEG_ROOT` | the ignored FFmpeg tests | The FFmpeg build's `bin` folder; `rust/build.ps1` sets it and runs them. |
 
-`butterpollo-core` needs none of them and builds and tests on any OS with plain `cargo test -p butterpollo-core`.
+The crates under `rust/core` build and test on any OS without the Windows SDKs. To run just the host library tests from the checkout root, use `python3 tools/dev.py cargo -- test -p butterpollo-session --locked --lib library::` (add `--incremental` when iterating tightly on a single crate).
 
 ## Development checks
+
+### Tiered workflow
+
+Development and release verification follow four tiers so fast cross-platform work stays local while Windows-only, GPU, and signing checks run on the appropriate machines:
+
+| Tier | Environment | What runs |
+| --- | --- | --- |
+| **Tier 0** | Linux / local dev host | `python3 tools/dev.py check --local` — `rust/core/*` crates, Nightjar `client/protocol/*`, single-ABI Android `android-dev` / JVM tests (when Android SDK is installed), web console (`rust/web`), and Python/doc/architecture gates (`i18n.py`, `arch_check.py`, `code_map.py`, `generated_docs.py`, `generate-settings.py`, `gen_design_tokens.py`). Uses the pinned `rust-toolchain.toml` (`1.98.1`, native host triple, no `cargo +stable` overrides) and an NVMe-backed user cache directory (`~/.cache/rubylight-build` and `~/.cache/rubylight-target-pool`, respecting `XDG_CACHE_HOME`, `RUBYLIGHT_LOCK_DIRECTORY`, and `RUBYLIGHT_TARGET_POOL` — never `/tmp` tmpfs). Windows-only host/driver/service crates are explicitly reported as `windows-only` on Linux. |
+| **Tier 1** | Remote Windows build worker | Incremental/dirty remote checks for Windows host, driver, and service crates (`rust/windows/*`, `rust/host/*`, `rust/service`, `rust/setup`, Windows-only `rust/release` tests), full pre-push `tools\dev.ps1 check`, and `rust\build.ps1`. Keep short `TEMP`/`TMP` (e.g. `D:\t`), run process-launching/GUI checks in an interactive desktop session (not SSH session 0), and prefer loopback (`127.0.0.1`/`[::1]`) listens to avoid Windows Defender Firewall prompts. |
+| **Tier 2** | Radeon / hardware workstation | Isolated end-to-end streaming (`rust/release/e2e.py`, `protocol.py`), `rust/release/check.ps1`, `tools/hw/laptop-host.ps1`, and attached device checks. Exit code 3 is an AMD encoder hang: stop immediately and investigate, never retry. |
+| **Tier 3** | CI & release | `python3 tools/release_prep.py <version>` (idempotent manifest-backed prep, `service_inputs.py`, `bump.py`, `client/app/build.gradle` bump, 3-tier changelog drafts + 500-char Play changelog, contributor/port-credit audits, `prev-tag..HEAD` review packet, static gates), `python3 tools/ci.py --json`, Nightjar `release.yml` stable tag build (with optional verified exact-SHA `dry_run=true` promotion), SignPath/Certum signing, `previous_service.py` reuse, and post-publish `check.ps1` + `smoke.ps1` remote asset verification (`VALIDATION.json` + `REAL-CLIENT.json`). |
 
 After the build script has configured the SDK paths in the same PowerShell session, the ordinary Rust checks are:
 
@@ -114,13 +126,38 @@ The service is a separate workspace: `rust/build.ps1` runs the same three comman
 
 ### Faster local builds
 
+From the repository root, preview the checks for your changes, run them, or focus on a few files and directories.
+
+```sh
+python3 tools/dev.py check --local --dry-run
+python3 tools/dev.py check --local
+python3 tools/dev.py check --local --paths rust/core/session/src/library client/protocol/policy/src/console
+```
+
+`--paths` replaces change detection. A directory includes tracked files and new files that Git does not ignore. You can also name a deleted file. Add `--dry-run` to see which crates get tests and which dependants get a compile check. Local host formatting covers the crates selected for testing. The full pre-push check still checks workspace formatting.
+
+On Linux, edits to Workstation policy, workspace contracts or the probe select a separate `workstation` check. Run it directly with `python3 tools/dev.py check --local --paths rust/probes/src/workstation.rs`. It runs the portable report and loopback tests in `workstation_probe` with simulated Windows sessions. The full `butterpollo-probes` package still appears under `host-windows` because other binaries require Windows.
+
+For Android, name a production class to select its tests or name a test file to run that class directly. For example, `python3 tools/dev.py check --local --paths client/app/src/main/java/com/limelight/AppView.java` selects AppView tests. Planning a folder reads each candidate test source at most once.
+
+Local Android checks keep generated classes, test results and lint reports in a separate directory for each checkout under the locked Gradle target. This keeps tests from another worktree out of the run. Look for `-PrubylightAppBuildDir` in the app log to find the directory (normally `gradle-rust/app-<checkout hash>` in the target pool). Android Studio, CI and standalone Gradle builds still use `client/app/build`.
+
+To measure library changes, run the two release benchmarks separately on an idle machine. Each reports the median of 11 runs and checks the result. The host imports 1,500 ROMs using one emulator. Nightjar merges 5,000 games and hides 500 of them. Both use synthetic, in-memory libraries, so the timings exclude disk scans, network requests and rendering.
+
+```sh
+python3 tools/dev.py cargo -- test --locked --release -p butterpollo-session --lib library_import_benchmark -- --ignored --nocapture
+python3 tools/dev.py cargo --client -- test --locked --release -p nightjar-policy --lib library_merge_benchmark -- --ignored --nocapture
+```
+
 Use `tools\dev.ps1 check -DryRun` to preview the checks selected for this
 worktree's changes, `tools\dev.ps1 check -Local` for fast inner-loop checks
-(checkout-pinned `CARGO_INCREMENTAL=1` target slot, `nextest --profile local`,
-tests on directly edited crates, `cargo check --tests` on transitive dependants),
+(shared warm target-pool slots with `sccache` and `CARGO_INCREMENTAL=0`,
+`nextest --profile local`, tests on directly edited crates, `cargo check --tests`
+on transitive dependants, and narrowed Python test suites for non-plumbing edits),
 and `tools\dev.ps1 check` for the full pre-push check. Hand-run Cargo commands
-can pass `--incremental` (`python tools/dev.py cargo --incremental -- ...`) to
-use the same pinned incremental slot instead of shared `sccache` slots. Changes are
+and `check` both accept `--incremental` (or `RUBYLIGHT_INCREMENTAL=1`) as an
+explicit opt-in for a checkout-pinned `CARGO_INCREMENTAL=1` target slot instead
+of shared `sccache` slots. Changes are
 compared against the merge base with `-Base` (default `origin/main`), plus
 uncommitted files; `-Base HEAD` checks only uncommitted changes. Each build
 stage takes its own lane (below), so stages of different worktrees run side by
@@ -133,10 +170,10 @@ selected paths, results and each stage's lock wait (`wait`). The Cargo stages bu
 target pool `C:\src\rl-target-pool` (`-Pool` chooses another; `-TargetDir` one folder instead). These are
 development results, not release approval; uncommitted changes may be included.
 
-For the workflow's own Python tests, install the small pinned test dependency
+For the workflow's own Python tests, install the test dependencies
 once with `python -m pip install -r tools/requirements-test.txt`. The
-`Developer workflow checks` CI runs these suites on Windows without an SDK,
-host installation or GPU work.
+`Developer workflow checks` CI and the `lint` job in `rust-windows.yml` run
+these suites on Windows without an SDK, host installation or GPU work.
 
 Local web checks reuse an npm install only after a successful `npm ci` with
 matching manifests, Node/npm versions, npm configuration and installed lock
@@ -151,17 +188,19 @@ So each stage takes its own lane (`tools/build_lock.py`) in the lock directory:
 | Stage | Lane |
 | --- | --- |
 | host, service, client-protocol, interop (Cargo) | one of the Cargo slots, and a warm target slot |
-| app (Gradle) | the Gradle lane `D:\CodexArtifacts\locks\gradle-lane`, the one manual Gradle runs take with `--lock-directory` |
+| app (Gradle) | the Gradle lane (`gradle-lane` in the lock directory, shared with manual Gradle runs using `--lock-directory`) |
 | web | the web lane |
 
 The Cargo slot count caps the Cargo stages at once: CPU threads per `-j 4`
 stage and memory above a 16 GB reserve per stage peak (7 GB of commit charge
-measured for a host stage on 2026-11-18), whichever is fewer. That is 4 on this
-PC (16 threads, 64 GB) and 2 on the laptop (16 threads, 31 GB);
+measured for a host stage on 2026-11-18), whichever is fewer (for example, 4 on
+a 16-thread / 64 GB desktop and 2 on a 16-thread / 32 GB laptop);
 `RUBYLIGHT_CARGO_SLOTS` overrides it. When fewer Cargo stages are active, Cargo
 scales `-j` up dynamically (up to 12; `RUBYLIGHT_CARGO_JOBS` overrides it).
-`dev.py` also auto-enables `sccache` when found on `PATH` (`RUBYLIGHT_NO_SCCACHE=1`
-disables it), defaults `CARGO_PROFILE_DEV_DEBUG=0` (matching CI), and reuses the
+`dev.py` also auto-enables `sccache` when found on `PATH` (starting its server
+detached with `SCCACHE_IDLE_TIMEOUT=3600`, plus `SCCACHE_CACHE_SIZE=40G` by
+default on Linux; `RUBYLIGHT_NO_SCCACHE=1` disables it), defaults
+`CARGO_PROFILE_DEV_DEBUG=0` (matching CI), and reuses the
 local Gradle daemon with scaled test forks (`RUBYLIGHT_GRADLE_NO_DAEMON=1` /
 `RUBYLIGHT_GRADLE_TEST_FORKS` override). A Cargo, target or web lane is a file
 held open without sharing: Windows closes it when its owner exits, so a crashed
@@ -192,8 +231,7 @@ python tools/build_lock.py --status
 ```
 
 A warm target slot remembers the checkout that last built in it
-(`.rubylight-checkout`, and the slot's `<n>.owner` that `C:\src\rl-quick.ps1`
-writes too). A stage prefers its own checkout's slot, then another checkout's
+(`.rubylight-checkout`, plus legacy `<n>.owner` markers). A stage prefers its own checkout's slot, then another checkout's
 least recently used one. When another checkout built there last, the
 fingerprints of this repository's own packages are removed first: Cargo judges
 a path package fresh when none of its files is newer than its last build and
@@ -202,8 +240,8 @@ whose files are older would get the other checkout's build (the
 `MAX_BITRATE_KBPS` failures of 2026-11-18 in the shared `C:\src\rl-target`).
 Registry and git dependencies stay built.
 
-The shared directory defaults to `C:\src\butterpollo-release` on Windows.
-Set `RUBYLIGHT_LOCK_DIRECTORY` consistently for all build callers when using
+The shared directory defaults to `C:\src\butterpollo-release` on Windows (and `$XDG_CACHE_HOME/rubylight-build` or `~/.cache/rubylight-build` on Linux/macOS, with target pool `~/.cache/rubylight-target-pool` so builds use NVMe storage rather than `/tmp` tmpfs).
+Set `RUBYLIGHT_LOCK_DIRECTORY` (and `RUBYLIGHT_TARGET_POOL` if needed) consistently for all build callers when using
 another machine directory; pass the same `-LockDirectory` to release checks.
 With a private lock directory (tests), the target pool and the Gradle lane
 move beside it too, so a test never touches the machine's slots.
@@ -217,7 +255,7 @@ start independent parallel builds inside a single lease.
 being deleted by an older waiter. If a runner is forcibly terminated, its file
 remains: check the named owner **and surviving child processes** before removing
 it manually. A timeout reports the holder and leaves it untouched. Use separate
-Orca worktrees for overlapping edits; one coordinator should integrate their
+Git worktrees for overlapping edits; one coordinator should integrate their
 changes and verify the combined commit before pushing main.
 
 #### Other lanes: GitHub CI and the laptop

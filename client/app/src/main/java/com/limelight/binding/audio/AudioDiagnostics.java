@@ -47,6 +47,21 @@ final class AudioDiagnostics {
                 + ", routed=" + inputRoute(routedType, attachedInputTypes);
     }
 
+    /** Whether an output device kind reaches the listener over Bluetooth (A2DP/SCO/LE Audio). */
+    static boolean isBluetoothType(int type) {
+        switch (type) {
+            case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP:
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+            case 23: // hearing-aid (LE Audio)
+            case 26: // ble-headset
+            case 27: // ble-speaker
+            case 30: // ble-broadcast
+                return true;
+            default:
+                return false;
+        }
+    }
+
     static String typeName(int type) {
         switch (type) {
             case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER: return "speaker";

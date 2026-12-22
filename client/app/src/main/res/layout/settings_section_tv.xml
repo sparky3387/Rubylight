@@ -9,6 +9,6 @@
         android:layout_marginEnd="@dimen/space_l" app:tint="@color/tv_rail_icon" android:duplicateParentState="true"
         android:importantForAccessibility="no" />
     <TextView android:id="@android:id/title" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-        android:maxLines="1" android:ellipsize="end" android:duplicateParentState="true"
+        android:duplicateParentState="true"
         android:textAppearance="@style/TextAppearance.Nightjar.Glass.TvRailRow" android:textColor="@color/tv_rail_title" />
 </LinearLayout>

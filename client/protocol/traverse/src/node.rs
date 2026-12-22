@@ -9,15 +9,15 @@
 use crate::{
     Millis,
     dht::{self, Id, Item, Lookup, Message, Newest, Tid},
-    stun,
+    stun, udp,
 };
 use std::{
     collections::HashMap,
     io,
-    net::{IpAddr, Ipv4Addr, SocketAddr, ToSocketAddrs, UdpSocket},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -32,6 +32,9 @@ pub type Handler = Box<dyn Fn(&mut [u8], SocketAddr) + Send + Sync>;
 pub const LOOKUP_DEADLINE: Millis = 20_000;
 /// How long STUN servers get to answer.
 pub const STUN_WAIT: Millis = 3_000;
+/// Once every query in one address family has answered, wait at most this long for the other
+/// family in case it is silently blackholed rather than failing immediately with unreachable.
+const STUN_FAMILY_GRACE: Duration = Duration::from_millis(400);
 /// How long a put waits for the nodes' confirmations after its lookup.
 pub const PUT_WAIT: Millis = 3_000;
 /// The responsive DHT nodes kept to start later lookups from.
@@ -41,11 +44,18 @@ const KEPT_NODES: usize = 64;
 const BOOTSTRAP_KEPT: Millis = 30 * 60_000;
 /// A resolution that found nothing (no DNS yet, or the name is gone) is tried again after this.
 const BOOTSTRAP_RETRY: Millis = 10_000;
-/// The receive buffer asked for every internet play socket: a single thread opens and forwards
-/// every channel's media, and the OS default (64 KiB on Windows) holds a few milliseconds of
-/// video. The OS may grant less; smaller sizes are tried down to [`RECEIVE_BUFFER_MIN`], as
-/// Nightjar's session sockets do.
+/// How long the receive thread waits in `poll`/`WSAPoll` before refreshing the handler and
+/// checking for stop: the same 250 ms wake the old socket read timeout provided.
+const NODE_POLL_TIMEOUT: Duration = Duration::from_millis(250);
+/// The receive buffer asked for the node's own internet play socket (STUN, DHT and the
+/// tunnel's datagrams share it). The OS may grant less; smaller sizes are tried down to
+/// [`RECEIVE_BUFFER_MIN`], as Nightjar's session sockets do.
 pub const RECEIVE_BUFFER: usize = 8 << 20;
+/// The receive buffer asked for each tunnel media end: a forwarder thread wakes on every
+/// datagram, so a bounded queue keeps tunnelled latency low where the node's 8 MiB would
+/// bank hundreds of milliseconds of 4K video. The OS may grant less, down to
+/// [`RECEIVE_BUFFER_MIN`].
+pub(crate) const MEDIA_RECEIVE_BUFFER: usize = 512 << 10;
 /// The send buffer asked for every internet play socket: prevents bursts of 4K video/FEC
 /// datagrams from overflowing the default Windows/macOS send buffer.
 pub const SEND_BUFFER: usize = 4 << 20;
@@ -133,17 +143,33 @@ fn disable_udp_connreset(socket: &socket2::Socket) {
 /// A UDP socket bound at `address`, with as much of [`RECEIVE_BUFFER`] and [`SEND_BUFFER`] as
 /// the OS grants.
 pub fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    bind_udp_sized(address, RECEIVE_BUFFER)
+}
+
+/// A UDP socket for a tunnel media end: the node's send buffer, but only
+/// [`MEDIA_RECEIVE_BUFFER`] of receive queue so a stalled forwarder cannot bank latency.
+pub(crate) fn bind_media_udp(address: SocketAddr) -> io::Result<UdpSocket> {
+    bind_udp_sized(address, MEDIA_RECEIVE_BUFFER)
+}
+
+fn bind_udp_sized(address: SocketAddr, receive_buffer: usize) -> io::Result<UdpSocket> {
     use socket2::{Domain, Protocol, Socket, Type};
     let socket = Socket::new(
         Domain::for_address(address),
         Type::DGRAM,
         Some(Protocol::UDP),
     )?;
+    if address.is_ipv6() {
+        // A dual-stack socket: one `::` socket carries both families where the platform
+        // allows it, so STUN and the DHT reach either. Where it refuses, the IPv6 side
+        // still works and IPv4 sends simply go nowhere.
+        let _ = socket.set_only_v6(false);
+    }
     #[cfg(windows)]
     disable_udp_connreset(&socket);
     set_buffer_stepped(
         |size| socket.set_recv_buffer_size(size),
-        RECEIVE_BUFFER,
+        receive_buffer,
         RECEIVE_BUFFER_MIN,
         RECEIVE_BUFFER_STEP,
     );
@@ -155,6 +181,26 @@ pub fn bind_udp(address: SocketAddr) -> io::Result<UdpSocket> {
     );
     socket.bind(&address.into())?;
     Ok(socket.into())
+}
+
+/// Raises the calling thread to `THREAD_PRIORITY_ABOVE_NORMAL`: the node's receive loop and
+/// each media forwarder must wake and drain their sockets ahead of ordinary client work, or
+/// a busy scheduler turns a received datagram into tunnel latency.
+#[cfg(windows)]
+pub(crate) fn raise_thread_priority() {
+    const THREAD_PRIORITY_ABOVE_NORMAL: i32 = 1;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    }
+
+    // SAFETY: `GetCurrentThread` returns a pseudo-handle valid on the calling thread, and
+    // the priority is a Win32 thread priority value. Failure leaves the default priority.
+    unsafe {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+    }
 }
 
 #[derive(Clone)]
@@ -174,6 +220,12 @@ impl NodeProbe {
 
 struct Shared {
     socket: UdpSocket,
+    /// The bound socket's family after any IPv4 fallback: an IPv6 socket takes an IPv4
+    /// destination only in its mapped form (`::ffff:a.b.c.d`, see [`outgoing`]).
+    ipv6: bool,
+    /// True when `socket` is an unspecified IPv6 socket with `IPV6_V6ONLY=false`: its name
+    /// resolution offers both families.
+    dual_stack: bool,
     clock: Instant,
     stop: AtomicBool,
     id: Id,
@@ -182,11 +234,19 @@ struct Shared {
     /// Counts [`Node::set_handler`] calls, so the receive thread takes `state`'s lock for the
     /// handler only when it changed.
     handler_version: AtomicU64,
+    /// Number of in-flight DHT queries in `state.dht`; when zero, unsolicited `b'd'` datagrams
+    /// are dropped on the receive thread without locking or bencode parsing.
+    dht_pending: AtomicUsize,
     /// The bootstrap names' addresses and when they were resolved ([`Node::seeds`]).
     resolved: Mutex<Option<(Millis, Vec<SocketAddr>)>>,
+    /// Outgoing datagrams dropped because the nonblocking send hit a full queue.
+    congestion_drops: AtomicU64,
     /// How many times the bootstrap names were resolved.
     #[cfg(test)]
     resolutions: AtomicU64,
+    /// How many poll waits the receive thread went through, for idle-spin tests.
+    #[cfg(test)]
+    receive_polls: AtomicU64,
 }
 
 type DhtAnswer = (Tid, SocketAddr, Message);
@@ -194,28 +254,61 @@ type DhtAnswer = (Tid, SocketAddr, Message);
 #[derive(Default)]
 struct State {
     stun: HashMap<[u8; 12], mpsc::Sender<([u8; 12], SocketAddr)>>,
-    dht: HashMap<Tid, mpsc::Sender<DhtAnswer>>,
+    dht: HashMap<(Tid, SocketAddr), mpsc::Sender<DhtAnswer>>,
     next_tid: u16,
     known: Vec<SocketAddr>,
     handler: Option<Arc<Handler>>,
 }
 
 impl Node {
-    /// Binds an IPv4 socket at `address` (port 0: any) and starts receiving.
+    /// Binds one socket at `address` (port 0: any) and starts receiving. An unspecified
+    /// IPv6 address ([`any_dual_stack`]) binds a dual-stack socket carrying both families;
+    /// on a machine without IPv6 it falls back to binding any IPv4 address, so a network
+    /// that only ever speaks IPv4 behaves exactly as before.
     pub fn bind(address: SocketAddr, bootstrap: Vec<String>) -> io::Result<Self> {
-        let socket = bind_udp(address)?;
-        socket.set_read_timeout(Some(Duration::from_millis(250)))?;
+        let socket = match bind_udp(address) {
+            Ok(socket) => socket,
+            Err(error) => {
+                if !(address.is_ipv6() && address.ip().is_unspecified()) {
+                    return Err(error);
+                }
+                match bind_udp(SocketAddr::new(
+                    IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    address.port(),
+                )) {
+                    Ok(socket) => socket,
+                    Err(_) => return Err(error),
+                }
+            }
+        };
+        socket.set_nonblocking(true)?;
+        let local = socket.local_addr()?;
+        let ipv6 = local.is_ipv6();
+        let dual_stack = ipv6
+            && local.ip().is_unspecified()
+            && socket2::SockRef::from(&socket)
+                .only_v6()
+                .is_ok_and(|only| !only);
         let shared = Arc::new(Shared {
             socket,
+            ipv6,
+            dual_stack,
             clock: Instant::now(),
             stop: AtomicBool::new(false),
             id: crate::crypto::random(),
             bootstrap,
-            state: Mutex::new(State::default()),
+            state: Mutex::new(State {
+                next_tid: u16::from_be_bytes(crate::crypto::random()),
+                ..State::default()
+            }),
             handler_version: AtomicU64::new(0),
+            dht_pending: AtomicUsize::new(0),
             resolved: Mutex::new(None),
+            congestion_drops: AtomicU64::new(0),
             #[cfg(test)]
             resolutions: AtomicU64::new(0),
+            #[cfg(test)]
+            receive_polls: AtomicU64::new(0),
         });
         let receiver = shared.clone();
         thread::Builder::new()
@@ -235,12 +328,58 @@ impl Node {
 
     pub fn send(&self, to: SocketAddr, datagram: &[u8]) {
         // A lost datagram is like one lost on the way; the protocols above resend.
-        let _ = self.shared.socket.send_to(datagram, to);
+        let _ = self.try_send(to, datagram);
+    }
+
+    /// Outgoing datagrams dropped because the nonblocking socket reported congestion
+    /// (`WouldBlock`/`ENOBUFS`) instead of stalling the caller.
+    pub fn congestion_drops(&self) -> u64 {
+        self.shared.congestion_drops.load(Ordering::Relaxed)
+    }
+
+    /// Maps IPv4 destinations to IPv4-mapped IPv6 on an IPv6 socket ([`outgoing`]).
+    fn map_destination(&self, to: SocketAddr) -> SocketAddr {
+        outgoing(self.shared.ipv6, to)
+    }
+
+    fn note_send_error(&self, error: &io::Error) {
+        if udp::is_congestion_send_error(error) {
+            self.shared.congestion_drops.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn try_send(&self, to: SocketAddr, datagram: &[u8]) -> io::Result<usize> {
+        let to = self.map_destination(to);
+        let result = self.shared.socket.send_to(datagram, to);
+        if let Err(error) = &result {
+            self.note_send_error(error);
+        }
+        result
+    }
+
+    /// Sends already-sealed datagrams nonblocking, batching with `sendmmsg` where available.
+    /// Congestion drops never wait for room or retry already-sent datagrams.
+    pub(crate) fn send_batch(&self, to: SocketAddr, datagrams: &[&[u8]]) {
+        if datagrams.is_empty() {
+            return;
+        }
+        let to = self.map_destination(to);
+        let stats = udp::send_batch(&self.shared.socket, to, datagrams);
+        if stats.congestion_dropped > 0 {
+            self.shared
+                .congestion_drops
+                .fetch_add(stats.congestion_dropped as u64, Ordering::Relaxed);
+        }
     }
 
     pub fn set_handler(&self, handler: Handler) {
         let old = {
             let mut state = self.shared.state.lock().unwrap();
+            // Check stop under `state` so a concurrent `Node::stop()` (which sets `stop = true`
+            // before taking `state` in `clear_handler`) cannot leave a leaked handler `Arc` cycle.
+            if self.shared.stop.load(Ordering::Acquire) {
+                return;
+            }
             let old = state.handler.replace(Arc::new(handler));
             self.shared.handler_version.fetch_add(1, Ordering::Release);
             old
@@ -275,14 +414,42 @@ impl Node {
     }
 
     fn resolve(&self, entry: &str) -> Vec<SocketAddr> {
-        let v4 = self.local_addr().map_or(true, |local| local.is_ipv4());
+        // A dual-stack socket is bound at the unspecified IPv6 address with `IPV6_V6ONLY=0`:
+        // it resolves both families (two per family, so one dead address never hides the other).
+        // Any other socket resolves only its own family, as before; an IPv4-mapped IPv6 bind
+        // resolves as IPv4.
+        let dual = self.shared.dual_stack;
+        let v4 = self
+            .local_addr()
+            .map_or(true, |local| unmap_ipv4(local).is_ipv4());
         entry
             .to_socket_addrs()
             .map(|addresses| {
-                addresses
-                    .filter(|address| address.is_ipv4() == v4)
-                    .take(2)
-                    .collect()
+                // Canonicalize IPv4-mapped IPv6 addresses before filtering and caching so mapped
+                // literals resolve on mapped binds and replies unmapped on receipt always match
+                // cached DHT peer addresses.
+                let mut normalized = Vec::new();
+                for address in addresses.map(unmap_ipv4) {
+                    if !normalized.contains(&address) {
+                        normalized.push(address);
+                    }
+                }
+                if dual {
+                    let mut out: Vec<SocketAddr> = normalized
+                        .iter()
+                        .filter(|a| a.is_ipv4())
+                        .take(2)
+                        .copied()
+                        .collect();
+                    out.extend(normalized.iter().filter(|a| a.is_ipv6()).take(2).copied());
+                    out
+                } else {
+                    normalized
+                        .into_iter()
+                        .filter(|address| address.is_ipv4() == v4)
+                        .take(2)
+                        .collect()
+                }
             })
             .unwrap_or_default()
     }
@@ -290,49 +457,102 @@ impl Node {
     /// The public address each STUN server reports for this socket, in the servers' order;
     /// servers that don't answer are left out.
     pub fn stun(&self, servers: &[String]) -> Vec<SocketAddr> {
+        self.stun_with(servers, |to, datagram| self.try_send(to, datagram))
+    }
+
+    fn stun_with(
+        &self,
+        servers: &[String],
+        mut send: impl FnMut(SocketAddr, &[u8]) -> io::Result<usize>,
+    ) -> Vec<SocketAddr> {
         let (sender, answers) = mpsc::channel();
         let mut asked = Vec::new();
+        let mut all_transactions = Vec::new();
         for server in servers {
-            let transaction: [u8; 12] = crate::crypto::random();
             let addresses = self.resolve(server);
-            if addresses.is_empty() {
-                continue;
+            // One transaction per family: on a dual-stack socket a server with both an A
+            // and an AAAA record is asked over each, and the answers are never mixed into
+            // one mapping judgement (see `stun::mapping`).
+            for family_is_v6 in [false, true] {
+                let group: Vec<SocketAddr> = addresses
+                    .iter()
+                    .filter(|address| address.is_ipv6() == family_is_v6)
+                    .copied()
+                    .collect();
+                if group.is_empty() {
+                    continue;
+                }
+                let transaction: [u8; 12] = crate::crypto::random();
+                self.shared
+                    .state
+                    .lock()
+                    .unwrap()
+                    .stun
+                    .insert(transaction, sender.clone());
+                all_transactions.push(transaction);
+                asked.push((transaction, family_is_v6, group));
             }
-            self.shared
-                .state
-                .lock()
-                .unwrap()
-                .stun
-                .insert(transaction, sender.clone());
-            asked.push((transaction, addresses));
         }
         drop(sender);
-        let deadline = Instant::now() + Duration::from_millis(STUN_WAIT);
+        let mut deadline = Instant::now() + Duration::from_millis(STUN_WAIT);
+        let mut grace_applied = false;
         let mut found: HashMap<[u8; 12], SocketAddr> = HashMap::new();
         let mut next_send = Instant::now();
         while Instant::now() < deadline && found.len() < asked.len() && !self.is_stopped() {
             if Instant::now() >= next_send {
-                for (transaction, addresses) in &asked {
+                for (transaction, _, addresses) in &mut asked {
                     if !found.contains_key(transaction) {
-                        for &address in addresses {
-                            self.send(address, &stun::binding_request(transaction));
-                        }
+                        let request = stun::binding_request(transaction);
+                        addresses.retain(|&address| {
+                            !matches!(
+                                send(address, &request),
+                                Err(error) if is_unreachable_send_error(&error)
+                            )
+                        });
                     }
+                }
+                asked.retain(|(transaction, _, addresses)| {
+                    found.contains_key(transaction) || !addresses.is_empty()
+                });
+                if found.len() >= asked.len() {
+                    break;
                 }
                 next_send = Instant::now() + Duration::from_millis(500);
             }
-            if let Ok((transaction, address)) = answers.recv_timeout(Duration::from_millis(100)) {
+            let wait = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(100));
+            if let Ok((transaction, address)) = answers.recv_timeout(wait) {
                 found.insert(transaction, address);
+                if !grace_applied && found.len() < asked.len() {
+                    let family_complete = |is_v6: bool| {
+                        let mut total = 0usize;
+                        let mut answered = 0usize;
+                        for (tx, tx_v6, _) in &asked {
+                            if *tx_v6 == is_v6 {
+                                total += 1;
+                                if found.contains_key(tx) {
+                                    answered += 1;
+                                }
+                            }
+                        }
+                        total > 0 && answered == total
+                    };
+                    if family_complete(false) || family_complete(true) {
+                        deadline = deadline.min(Instant::now() + STUN_FAMILY_GRACE);
+                        grace_applied = true;
+                    }
+                }
             }
         }
         let mut state = self.shared.state.lock().unwrap();
-        for (transaction, _) in &asked {
+        for transaction in &all_transactions {
             state.stun.remove(transaction);
         }
         drop(state);
         asked
             .iter()
-            .filter_map(|(transaction, _)| found.get(transaction).copied())
+            .filter_map(|(transaction, _, _)| found.get(transaction).copied())
             .collect()
     }
 
@@ -382,61 +602,85 @@ impl Node {
     }
 
     /// Runs one lookup towards `target`, sending `make(tid)` to each node, and hands every
-    /// reply to `on_reply`.
-    fn lookup(
+    /// reply to `on_reply`, stopping early if `should_stop` returns `true`.
+    fn lookup_until(
         &self,
         target: Id,
         make: impl Fn(Tid) -> Vec<u8>,
         mut on_reply: impl FnMut(&dht::Reply),
+        should_stop: impl Fn() -> bool,
     ) -> Lookup {
-        if self.is_stopped() {
+        if self.is_stopped() || should_stop() {
             return Lookup::new(target, &[], 0);
         }
         let (sender, answers) = mpsc::channel::<DhtAnswer>();
         let first = {
             let mut state = self.shared.state.lock().unwrap();
             let first = state.next_tid;
-            state.next_tid = state.next_tid.wrapping_add(1024);
+            state.next_tid = state.next_tid.wrapping_add(dht::MAX_LOOKUP_QUERIES as u16);
             first
         };
         let mut lookup = Lookup::new(target, &self.seeds(), first);
-        let mut registered: Vec<Tid> = Vec::new();
+        let mut registered: Vec<(Tid, SocketAddr)> = Vec::new();
         let start = self.now();
+        let mut cancelled = false;
         loop {
-            if self.is_stopped() {
+            if self.is_stopped() || should_stop() {
+                cancelled = true;
                 break;
             }
             let now = self.now();
             let queries = lookup.poll(now);
             if !queries.is_empty() {
                 let mut state = self.shared.state.lock().unwrap();
-                for (_, tid) in &queries {
-                    state.dht.insert(*tid, sender.clone());
-                    registered.push(*tid);
+                for (to, tid) in &queries {
+                    let key = (*tid, unmap_ipv4(*to));
+                    state.dht.insert(key, sender.clone());
+                    registered.push(key);
                 }
+                self.shared
+                    .dht_pending
+                    .store(state.dht.len(), Ordering::Release);
             }
             for (to, tid) in queries {
                 self.send(to, &make(tid));
             }
-            if lookup.done() || now - start > LOOKUP_DEADLINE || self.is_stopped() {
+            if lookup.done() || now - start > LOOKUP_DEADLINE {
+                break;
+            }
+            if self.is_stopped() || should_stop() {
+                cancelled = true;
                 break;
             }
             match answers.recv_timeout(Duration::from_millis(100)) {
-                Ok((tid, from, Message::Reply { reply, .. })) => {
-                    if lookup.on_reply(&tid, from, &reply) {
-                        on_reply(&reply);
-                    }
+                Ok((tid, from, Message::Reply { reply, .. }))
+                    if lookup.on_reply(&tid, from, &reply) =>
+                {
+                    let mut state = self.shared.state.lock().unwrap();
+                    state.dht.remove(&(tid, from));
+                    self.shared
+                        .dht_pending
+                        .store(state.dht.len(), Ordering::Release);
+                    drop(state);
+                    on_reply(&reply);
                 }
-                Ok((tid, from, Message::Error { .. })) => {
-                    lookup.on_error(&tid, from);
+                Ok((tid, from, Message::Error { .. })) if lookup.on_error(&tid, from) => {
+                    let mut state = self.shared.state.lock().unwrap();
+                    state.dht.remove(&(tid, from));
+                    self.shared
+                        .dht_pending
+                        .store(state.dht.len(), Ordering::Release);
                 }
                 _ => {}
             }
         }
         let mut state = self.shared.state.lock().unwrap();
-        for tid in registered {
-            state.dht.remove(&tid);
+        for key in registered {
+            state.dht.remove(&key);
         }
+        self.shared
+            .dht_pending
+            .store(state.dht.len(), Ordering::Release);
         let responsive = lookup.responsive();
         for &address in &responsive {
             if !state.known.contains(&address) {
@@ -446,7 +690,7 @@ impl Node {
         let excess = state.known.len().saturating_sub(KEPT_NODES);
         state.known.drain(..excess);
         drop(state);
-        if responsive.is_empty() {
+        if responsive.is_empty() && !cancelled && !self.is_stopped() && !should_stop() {
             // Nothing answered: the kept addresses may be stale, so the next lookup resolves
             // the names again.
             *self.shared.resolved.lock().unwrap() = None;
@@ -456,15 +700,99 @@ impl Node {
 
     /// The newest valid item of `key` and `salt` in the DHT, and the nodes a put should go to.
     pub fn get(&self, key: &[u8; 32], salt: &[u8]) -> (Option<Item>, Vec<(SocketAddr, Vec<u8>)>) {
+        self.get_until(key, salt, || false)
+    }
+
+    /// Like [`Self::get`], stopping early once `should_stop` returns `true`.
+    pub fn get_until(
+        &self,
+        key: &[u8; 32],
+        salt: &[u8],
+        should_stop: impl Fn() -> bool,
+    ) -> (Option<Item>, Vec<(SocketAddr, Vec<u8>)>) {
         let target = Item::target(key, salt);
         let id = self.shared.id;
         let mut newest = Newest::default();
-        let mut lookup = self.lookup(
+        let mut lookup = self.lookup_until(
             target,
             |tid| dht::get(tid, &id, &target, None),
             |reply| newest.offer(reply, salt, key),
+            should_stop,
         );
         (newest.item, lookup.writable())
+    }
+
+    /// Looks up multiple `(key, salt)` targets concurrently via [`Self::get_until`], cancelling
+    /// remaining lookups once `cancel` becomes `true` or `cancels_others(index, &value)` returns
+    /// `true`. Results are returned in the same slot order as `queries`.
+    pub(crate) fn get_concurrent<T: Send>(
+        &self,
+        queries: &[(&[u8; 32], &[u8])],
+        cancel: Option<&AtomicBool>,
+        parse: impl Fn(usize, Item) -> Option<T> + Sync,
+        cancels_others: impl Fn(usize, &T) -> bool + Sync,
+    ) -> Vec<Option<T>> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        let found_stop = AtomicBool::new(false);
+        let should_stop = || {
+            found_stop.load(Ordering::Acquire)
+                || cancel.is_some_and(|flag| flag.load(Ordering::Acquire))
+        };
+        let run_one = |index: usize, key: &[u8; 32], salt: &[u8]| -> Option<T> {
+            let (item, _) = self.get_until(key, salt, should_stop);
+            let parsed = item.and_then(|item| parse(index, item));
+            if let Some(value) = parsed.as_ref()
+                && cancels_others(index, value)
+            {
+                found_stop.store(true, Ordering::Release);
+            }
+            parsed
+        };
+        let mut results: Vec<Option<T>> = (0..queries.len()).map(|_| None).collect();
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(queries.len().saturating_sub(1));
+            let mut fallback = Vec::new();
+            for (index, &(key, salt)) in queries.iter().enumerate().skip(1) {
+                let run = &run_one;
+                match thread::Builder::new()
+                    .name("dht lookup".into())
+                    .spawn_scoped(scope, move || run(index, key, salt))
+                {
+                    Ok(handle) => handles.push((index, handle)),
+                    Err(_) => fallback.push(index),
+                }
+            }
+            results[0] = run_one(0, queries[0].0, queries[0].1);
+            for index in fallback {
+                if !should_stop() {
+                    results[index] = run_one(index, queries[index].0, queries[index].1);
+                }
+            }
+            for (index, handle) in handles {
+                if let Ok(value) = handle.join() {
+                    results[index] = value;
+                }
+            }
+        });
+        results
+    }
+
+    /// Publishes two items concurrently (for example bucketed + legacy dual-publish) and returns
+    /// `(first_confirmed, second_confirmed)`.
+    pub(crate) fn put_both(&self, first: &Item, second: &Item) -> (usize, usize) {
+        thread::scope(|scope| {
+            let second_put = thread::Builder::new()
+                .name("dht put".into())
+                .spawn_scoped(scope, || self.put(second));
+            let first_confirmed = self.put(first);
+            let second_confirmed = match second_put {
+                Ok(handle) => handle.join().unwrap_or(0),
+                Err(_) => self.put(second),
+            };
+            (first_confirmed, second_confirmed)
+        })
     }
 
     /// Stores `item` on the nodes closest to it; returns how many confirmed.
@@ -479,18 +807,29 @@ impl Node {
         let (sender, answers) = mpsc::channel::<DhtAnswer>();
         let mut expected: std::collections::HashMap<Tid, SocketAddr> =
             std::collections::HashMap::new();
-        let mut registered = Vec::new();
+        let mut registered: Vec<(Tid, SocketAddr)> = Vec::new();
         {
             let mut state = self.shared.state.lock().unwrap();
             for (address, _) in &writable {
-                let tid = state.next_tid.to_be_bytes();
+                let peer = unmap_ipv4(*address);
+                let mut tid = state.next_tid.to_be_bytes();
                 state.next_tid = state.next_tid.wrapping_add(1);
-                state.dht.insert(tid, sender.clone());
-                expected.insert(tid, *address);
-                registered.push(tid);
+                for _ in 0..64 {
+                    if !state.dht.contains_key(&(tid, peer)) {
+                        break;
+                    }
+                    tid = state.next_tid.to_be_bytes();
+                    state.next_tid = state.next_tid.wrapping_add(1);
+                }
+                state.dht.insert((tid, peer), sender.clone());
+                expected.insert(tid, peer);
+                registered.push((tid, peer));
             }
+            self.shared
+                .dht_pending
+                .store(state.dht.len(), Ordering::Release);
         }
-        for ((address, token), tid) in writable.iter().zip(&registered) {
+        for ((address, token), (tid, _)) in writable.iter().zip(&registered) {
             self.send(*address, &dht::put(*tid, &self.shared.id, token, item));
         }
         let deadline = Instant::now() + Duration::from_millis(PUT_WAIT);
@@ -499,6 +838,11 @@ impl Node {
             match answers.recv_timeout(Duration::from_millis(100)) {
                 Ok((tid, from, Message::Reply { .. })) if expected.get(&tid) == Some(&from) => {
                     expected.remove(&tid);
+                    let mut state = self.shared.state.lock().unwrap();
+                    state.dht.remove(&(tid, from));
+                    self.shared
+                        .dht_pending
+                        .store(state.dht.len(), Ordering::Release);
                     confirmed += 1;
                 }
                 Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -506,11 +850,67 @@ impl Node {
             }
         }
         let mut state = self.shared.state.lock().unwrap();
-        for tid in registered {
-            state.dht.remove(&tid);
+        for key in registered {
+            state.dht.remove(&key);
         }
+        self.shared
+            .dht_pending
+            .store(state.dht.len(), Ordering::Release);
         confirmed
     }
+}
+
+/// Whether a `send_to` error means the target address family or route is unusable right now
+/// (`ENETUNREACH`, `EHOSTUNREACH`, `EAFNOSUPPORT`, `EADDRNOTAVAIL`, `ENETDOWN`, `EINVAL`).
+fn is_unreachable_send_error(error: &io::Error) -> bool {
+    #[cfg(windows)]
+    const UNREACHABLE_OS_ERRORS: &[i32] = &[
+        10022, // WSAEINVAL
+        10047, // WSAEAFNOSUPPORT
+        10049, // WSAEADDRNOTAVAIL
+        10050, // WSAENETDOWN
+        10051, // WSAENETUNREACH
+        10065, // WSAEHOSTUNREACH
+    ];
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    const UNREACHABLE_OS_ERRORS: &[i32] = &[
+        22,  // EINVAL
+        97,  // EAFNOSUPPORT
+        99,  // EADDRNOTAVAIL
+        100, // ENETDOWN
+        101, // ENETUNREACH
+        113, // EHOSTUNREACH
+    ];
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+    const UNREACHABLE_OS_ERRORS: &[i32] = &[
+        22, // EINVAL
+        47, // EAFNOSUPPORT
+        49, // EADDRNOTAVAIL
+        50, // ENETDOWN
+        51, // ENETUNREACH
+        65, // EHOSTUNREACH
+    ];
+    #[cfg(not(any(
+        windows,
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos"
+    )))]
+    const UNREACHABLE_OS_ERRORS: &[i32] = &[];
+
+    matches!(
+        error.kind(),
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::AddrNotAvailable
+            | io::ErrorKind::Unsupported
+            | io::ErrorKind::InvalidInput
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| UNREACHABLE_OS_ERRORS.contains(&code))
 }
 
 /// Maximum consecutive non-timeout transient receive errors allowed without backing off.
@@ -544,7 +944,7 @@ pub(crate) fn is_transient_recv_error(error: &io::Error) -> bool {
         112, // EHOSTDOWN
         113, // EHOSTUNREACH
     ];
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
     const TRANSIENT_OS_ERRORS: &[i32] = &[
         40, // EMSGSIZE
         51, // ENETUNREACH
@@ -558,7 +958,8 @@ pub(crate) fn is_transient_recv_error(error: &io::Error) -> bool {
         target_os = "linux",
         target_os = "android",
         target_os = "macos",
-        target_os = "ios"
+        target_os = "ios",
+        target_os = "tvos"
     )))]
     const TRANSIENT_OS_ERRORS: &[i32] = &[];
 
@@ -601,13 +1002,40 @@ pub(crate) fn recv_error_backoff(
     Some(PERSISTENT_ERROR_BACKOFF)
 }
 
+/// Where `send_to` sends a datagram for `to`. An IPv6 socket takes an IPv4 destination only
+/// in its mapped form (`::ffff:a.b.c.d`): macOS refuses a plain one with EINVAL and Windows
+/// with WSAEFAULT, so an IPv6 node would send IPv4 nothing at all.
+fn outgoing(socket_ipv6: bool, to: SocketAddr) -> SocketAddr {
+    match to {
+        SocketAddr::V4(v4) if socket_ipv6 => {
+            SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
+        }
+        _ => to,
+    }
+}
+
+/// A sender as the DHT, STUN and the punched paths compare it: an IPv4 peer reached through an
+/// IPv6 socket arrives as `::ffff:a.b.c.d` and is named by its IPv4 address. Native IPv6
+/// addresses keep their scope ids.
+pub(crate) fn unmap_ipv4(address: SocketAddr) -> SocketAddr {
+    match address {
+        SocketAddr::V6(v6) => match v6.ip().to_ipv4_mapped() {
+            Some(v4) => SocketAddr::new(IpAddr::V4(v4), v6.port()),
+            None => SocketAddr::V6(v6),
+        },
+        SocketAddr::V4(_) => address,
+    }
+}
+
 fn receive(shared: Arc<Shared>) {
-    let mut buffer = vec![0u8; UDP_BUFFER_SIZE];
+    #[cfg(windows)]
+    raise_thread_priority();
+    let mut batch = udp::RecvBatch::new(udp::RECV_BATCH, UDP_BUFFER_SIZE);
     let mut handler: Option<Arc<Handler>> = None;
     let mut version = 0;
     let mut consecutive_errors: u32 = 0;
-    // Checked after every receive, timeouts included: a replaced handler (and the path it
-    // holds) goes within a read timeout, and one set during a wait takes what ended it.
+    // Checked after every poll wake, timeouts included: a replaced handler (and the path it
+    // holds) goes within the 250 ms wake, and one set during a wait takes what ended it.
     let mut refresh = |handler: &mut Option<Arc<Handler>>| {
         let current = shared.handler_version.load(Ordering::Acquire);
         if current != version {
@@ -616,50 +1044,80 @@ fn receive(shared: Arc<Shared>) {
         }
     };
     while !shared.stop.load(Ordering::Acquire) {
-        let received = shared.socket.recv_from(&mut buffer);
-        refresh(&mut handler);
-        let (length, from) = match received {
-            Ok(received) => {
+        #[cfg(test)]
+        shared.receive_polls.fetch_add(1, Ordering::Relaxed);
+        match udp::wait_readable(&shared.socket, NODE_POLL_TIMEOUT) {
+            Ok(false) => {
                 consecutive_errors = 0;
-                received
+                refresh(&mut handler);
+                continue;
             }
-            Err(e) => {
-                if let Some(delay) = recv_error_backoff(&e, &mut consecutive_errors) {
+            Ok(true) => {}
+            Err(error) => {
+                refresh(&mut handler);
+                if let Some(delay) = recv_error_backoff(&error, &mut consecutive_errors) {
+                    thread::sleep(delay);
+                }
+                continue;
+            }
+        }
+        refresh(&mut handler);
+        let count = match batch.recv(&shared.socket) {
+            Ok(count) => {
+                if count > 0 {
+                    consecutive_errors = 0;
+                }
+                count
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                // A datagram raced another reader or was consumed between poll readiness and
+                // the nonblocking drain: never spin or back off, just wait again.
+                consecutive_errors = 0;
+                continue;
+            }
+            Err(error) => {
+                if let Some(delay) = recv_error_backoff(&error, &mut consecutive_errors) {
                     thread::sleep(delay);
                 }
                 continue;
             }
         };
-        let datagram = &mut buffer[..length];
-        if crate::wire::is_wire(datagram) {
-            if let Some(handler) = &handler {
-                handler(datagram, from);
-            }
-        } else if stun::is_stun(datagram) {
-            let Some(transaction) = stun::transaction(datagram) else {
-                continue;
-            };
-            let Some(address) = stun::mapped_address(datagram, &transaction) else {
-                continue;
-            };
-            if let Some(sender) = shared.state.lock().unwrap().stun.remove(&transaction) {
-                let _ = sender.send((transaction, address));
-            }
-        } else if dht::is_krpc(datagram) {
-            let message = match dht::parse(datagram) {
-                Some(message @ (Message::Reply { .. } | Message::Error { .. })) => message,
-                _ => continue,
-            };
-            let tid = match &message {
-                Message::Reply { tid, .. } | Message::Error { tid, .. } => tid.clone(),
-                Message::Query => continue,
-            };
-            let Ok(tid) = <Tid>::try_from(tid.as_slice()) else {
-                continue;
-            };
-            let sender = shared.state.lock().unwrap().dht.get(&tid).cloned();
-            if let Some(sender) = sender {
-                let _ = sender.send((tid, from, message));
+        for index in 0..count {
+            let from = unmap_ipv4(batch.from(index));
+            let datagram = batch.datagram_mut(index);
+            if crate::wire::is_wire(datagram) {
+                if let Some(handler) = &handler {
+                    handler(datagram, from);
+                }
+            } else if stun::is_stun(datagram) {
+                let Some(transaction) = stun::transaction(datagram) else {
+                    continue;
+                };
+                let Some(address) = stun::mapped_address(datagram, &transaction) else {
+                    continue;
+                };
+                if let Some(sender) = shared.state.lock().unwrap().stun.remove(&transaction) {
+                    let _ = sender.send((transaction, address));
+                }
+            } else if dht::is_krpc(datagram) {
+                if shared.dht_pending.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
+                let message = match dht::parse(datagram) {
+                    Some(message @ (Message::Reply { .. } | Message::Error { .. })) => message,
+                    _ => continue,
+                };
+                let tid = match &message {
+                    Message::Reply { tid, .. } | Message::Error { tid, .. } => tid.clone(),
+                    Message::Query => continue,
+                };
+                let Ok(tid) = <Tid>::try_from(tid.as_slice()) else {
+                    continue;
+                };
+                let sender = shared.state.lock().unwrap().dht.get(&(tid, from)).cloned();
+                if let Some(sender) = sender {
+                    let _ = sender.send((tid, from, message));
+                }
             }
         }
     }
@@ -668,6 +1126,13 @@ fn receive(shared: Arc<Shared>) {
 /// The unspecified IPv4 address and any port: where a node binds by default.
 pub fn any_ipv4() -> SocketAddr {
     SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0)
+}
+
+/// The unspecified IPv6 address and any port: where a dual-stack node binds by default,
+/// carrying both families on one socket (with an IPv4 fallback where IPv6 is unavailable,
+/// at [`Node::bind`]).
+pub fn any_dual_stack() -> SocketAddr {
+    SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
 }
 
 /// Unix time in seconds.
@@ -685,12 +1150,10 @@ mod tests {
     fn sockets_get_a_larger_receive_buffer_than_the_default() {
         let plain = UdpSocket::bind("127.0.0.1:0").unwrap();
         let sized = bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
-        let recv_size = |socket: &UdpSocket| {
-            socket2::SockRef::from(socket).recv_buffer_size().unwrap()
-        };
-        let send_size = |socket: &UdpSocket| {
-            socket2::SockRef::from(socket).send_buffer_size().unwrap()
-        };
+        let recv_size =
+            |socket: &UdpSocket| socket2::SockRef::from(socket).recv_buffer_size().unwrap();
+        let send_size =
+            |socket: &UdpSocket| socket2::SockRef::from(socket).send_buffer_size().unwrap();
         assert!(
             recv_size(&sized) > recv_size(&plain),
             "{} <= {}",
@@ -714,6 +1177,26 @@ mod tests {
     }
 
     #[test]
+    fn media_ends_use_a_smaller_receive_queue_than_the_node() {
+        assert_eq!(MEDIA_RECEIVE_BUFFER, 512 << 10);
+        // The node socket keeps the 8 MiB target; each media end must not, or a stalled
+        // forwarder would bank hundreds of milliseconds of video instead of dropping it.
+        #[cfg(windows)]
+        {
+            let recv_size =
+                |socket: &UdpSocket| socket2::SockRef::from(socket).recv_buffer_size().unwrap();
+            let node = bind_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+            let media = bind_media_udp("127.0.0.1:0".parse().unwrap()).unwrap();
+            assert!(
+                recv_size(&media) < recv_size(&node),
+                "media SO_RCVBUF {} vs node {}",
+                recv_size(&media),
+                recv_size(&node)
+            );
+        }
+    }
+
+    #[test]
     fn buffer_binary_search_converges_near_cap_in_few_syscalls() {
         for cap in [SEND_BUFFER, 2_500_000, 212_992, RECEIVE_BUFFER_MIN] {
             let mut calls = 0usize;
@@ -732,10 +1215,7 @@ mod tests {
                 RECEIVE_BUFFER_MIN,
                 RECEIVE_BUFFER_STEP,
             );
-            assert!(
-                calls <= 18,
-                "cap {cap}: expected <= 18 calls, got {calls}"
-            );
+            assert!(calls <= 18, "cap {cap}: expected <= 18 calls, got {calls}");
             assert!(
                 granted <= cap && cap - granted <= RECEIVE_BUFFER_STEP,
                 "cap {cap}: granted {granted} outside 16 KiB tolerance"
@@ -762,7 +1242,10 @@ mod tests {
             "SIO_UDP_CONNRESET should suppress WSAECONNRESET: {err:?}"
         );
         assert!(
-            matches!(err.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock),
+            matches!(
+                err.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ),
             "expected read timeout, got {err:?}"
         );
     }
@@ -829,6 +1312,68 @@ mod tests {
             }
         });
         let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+        let answers = node.stun(&[server_address.to_string()]);
+        assert_eq!(answers, vec![node.local_addr().unwrap()]);
+        node.stop();
+    }
+
+    /// An unspecified IPv6 bind is dual-stack where the platform allows it: the socket is
+    /// IPv6 and its name resolution offers both families. Where IPv6 is unavailable the
+    /// bind falls back to IPv4 and this test has nothing dual-stack to check.
+    #[test]
+    fn unspecified_v6_bind_resolves_both_families_when_dual_stack() {
+        let node = Node::bind(any_dual_stack(), Vec::new()).unwrap();
+        let local = node.local_addr().unwrap();
+        if local.is_ipv6() {
+            assert!(
+                node.resolve("127.0.0.1:9")
+                    .iter()
+                    .any(|address| address.is_ipv4()),
+                "dual-stack socket resolves IPv4 names: {:?}",
+                node.resolve("127.0.0.1:9")
+            );
+            assert!(
+                node.resolve("[::1]:9")
+                    .iter()
+                    .any(|address| address.is_ipv6()),
+                "dual-stack socket resolves IPv6 names: {:?}",
+                node.resolve("[::1]:9")
+            );
+        }
+        node.stop();
+    }
+
+    /// A STUN server on IPv6 loopback answers a node bound there with the IPv6 address it
+    /// saw. Skipped where IPv6 loopback is unavailable.
+    #[test]
+    fn stun_over_ipv6_reports_the_address_a_server_sees() {
+        let Ok(server) = UdpSocket::bind("[::1]:0") else {
+            return;
+        };
+        let server_address = server.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 512];
+            for _ in 0..4 {
+                let Ok((length, from)) = server.recv_from(&mut buffer) else {
+                    return;
+                };
+                let transaction: [u8; 12] = buffer[8..20].try_into().unwrap();
+                let _ = length;
+                let mut reply = vec![0x01, 0x01, 0, 24];
+                reply.extend_from_slice(&stun::COOKIE.to_be_bytes());
+                reply.extend_from_slice(&transaction);
+                reply.extend_from_slice(&[0, 0x20, 0, 20, 0, 2]);
+                let SocketAddr::V6(from6) = from else { return };
+                reply.extend_from_slice(&(from6.port() ^ 0x2112).to_be_bytes());
+                let mut mask = stun::COOKIE.to_be_bytes().to_vec();
+                mask.extend_from_slice(&transaction);
+                reply.extend(from6.ip().octets().iter().zip(&mask).map(|(a, b)| a ^ b));
+                server.send_to(&reply, from).unwrap();
+            }
+        });
+        let Ok(node) = Node::bind("[::1]:0".parse().unwrap(), Vec::new()) else {
+            return;
+        };
         let answers = node.stun(&[server_address.to_string()]);
         assert_eq!(answers, vec![node.local_addr().unwrap()]);
         node.stop();
@@ -937,14 +1482,15 @@ mod tests {
         let transient_codes = [10040, 10051, 10052, 10055, 10065];
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let transient_codes = [90, 101, 102, 105, 113];
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let transient_codes = [40, 51, 52, 55, 65];
         #[cfg(not(any(
             windows,
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            target_os = "tvos"
         )))]
         let transient_codes: [i32; 0] = [];
 
@@ -961,9 +1507,10 @@ mod tests {
         assert!(is_transient_recv_error(&io::Error::from(
             io::ErrorKind::WouldBlock
         )));
-        assert!(
-            !is_transient_recv_error(&io::Error::new(io::ErrorKind::PermissionDenied, "fatal"))
-        );
+        assert!(!is_transient_recv_error(&io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "fatal"
+        )));
     }
 
     #[test]
@@ -972,14 +1519,15 @@ mod tests {
         let (netdown_code, enobufs_code) = (10050, 10055);
         #[cfg(any(target_os = "linux", target_os = "android"))]
         let (netdown_code, enobufs_code) = (100, 105);
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let (netdown_code, enobufs_code) = (50, 55);
         #[cfg(not(any(
             windows,
             target_os = "linux",
             target_os = "android",
             target_os = "macos",
-            target_os = "ios"
+            target_os = "ios",
+            target_os = "tvos"
         )))]
         let (netdown_code, enobufs_code) = (0, 0);
 
@@ -1056,5 +1604,795 @@ mod tests {
             !probe.is_alive(),
             "Node::stop() must clear handler so Node::shared drops without an Arc cycle"
         );
+    }
+
+    #[test]
+    fn unreachable_send_errors_classify_route_and_family_failures() {
+        for kind in [
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::AddrNotAvailable,
+            io::ErrorKind::Unsupported,
+            io::ErrorKind::InvalidInput,
+        ] {
+            assert!(
+                is_unreachable_send_error(&io::Error::from(kind)),
+                "{kind:?} must prune unreachable STUN target"
+            );
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        for code in [22, 97, 99, 100, 101, 113] {
+            assert!(is_unreachable_send_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        for code in [22, 47, 49, 50, 51, 65] {
+            assert!(is_unreachable_send_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        #[cfg(windows)]
+        for code in [10022, 10047, 10049, 10050, 10051, 10065] {
+            assert!(is_unreachable_send_error(&io::Error::from_raw_os_error(
+                code
+            )));
+        }
+        for kind in [
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::PermissionDenied,
+        ] {
+            assert!(
+                !is_unreachable_send_error(&io::Error::from(kind)),
+                "{kind:?} must not be pruned as permanent family unreachability"
+            );
+        }
+    }
+
+    fn spawn_v4_stun_server() -> SocketAddr {
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = server.local_addr().unwrap();
+        thread::spawn(move || {
+            let mut buffer = [0u8; 512];
+            for _ in 0..8 {
+                let Ok((length, from)) = server.recv_from(&mut buffer) else {
+                    return;
+                };
+                if length < 20 {
+                    continue;
+                }
+                let transaction: [u8; 12] = buffer[8..20].try_into().unwrap();
+                let mut reply = vec![0x01, 0x01, 0, 12];
+                reply.extend_from_slice(&stun::COOKIE.to_be_bytes());
+                reply.extend_from_slice(&transaction);
+                reply.extend_from_slice(&[0, 0x20, 0, 8, 0, 1]);
+                let ip4 = match from {
+                    SocketAddr::V4(v4) => v4,
+                    SocketAddr::V6(v6) => {
+                        let Some(mapped) = v6.ip().to_ipv4_mapped() else {
+                            return;
+                        };
+                        std::net::SocketAddrV4::new(mapped, v6.port())
+                    }
+                };
+                reply.extend_from_slice(&(ip4.port() ^ 0x2112).to_be_bytes());
+                let cookie = stun::COOKIE.to_be_bytes();
+                reply.extend(ip4.ip().octets().iter().zip(cookie).map(|(a, b)| a ^ b));
+                let _ = server.send_to(&reply, from);
+            }
+        });
+        addr
+    }
+
+    #[test]
+    fn stun_prunes_unreachable_family_and_caps_blackholed_family_wait() {
+        let v4_server = spawn_v4_stun_server();
+        let node = Node::bind(any_dual_stack(), Vec::new()).unwrap();
+        let local = node.local_addr().unwrap();
+
+        // All unreachable: exits immediately without waiting STUN_WAIT.
+        let started = Instant::now();
+        let none = node.stun_with(&[v4_server.to_string()], |_, _| {
+            Err(io::Error::from(io::ErrorKind::NetworkUnreachable))
+        });
+        assert!(none.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_millis(300),
+            "all-unreachable stun took {:?}",
+            started.elapsed()
+        );
+
+        if local.is_ipv6() {
+            // Dual-stack socket on IPv4-only network where IPv6 fails with ENETUNREACH:
+            // prunes IPv6 immediately and returns as soon as IPv4 answers.
+            let v6_dead: SocketAddr = "[::1]:9".parse().unwrap();
+            let started = Instant::now();
+            let answers = node.stun_with(
+                &[v4_server.to_string(), v6_dead.to_string()],
+                |to, bytes| {
+                    if to.is_ipv6() {
+                        Err(io::Error::from(io::ErrorKind::NetworkUnreachable))
+                    } else {
+                        node.try_send(to, bytes)
+                    }
+                },
+            );
+            let elapsed = started.elapsed();
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].port(), local.port());
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "ENETUNREACH IPv6 prune waited {elapsed:?}"
+            );
+
+            // Dual-stack socket where IPv6 is silently blackholed (no ENETUNREACH):
+            // once IPv4 completes, wait is capped to STUN_FAMILY_GRACE instead of 3,000 ms.
+            let started = Instant::now();
+            let answers = node.stun_with(
+                &[v4_server.to_string(), v6_dead.to_string()],
+                |to, bytes| {
+                    if to.is_ipv6() {
+                        Ok(bytes.len())
+                    } else {
+                        node.try_send(to, bytes)
+                    }
+                },
+            );
+            let elapsed = started.elapsed();
+            assert_eq!(answers.len(), 1);
+            assert_eq!(answers[0].port(), local.port());
+            assert!(
+                elapsed < Duration::from_millis(1_200),
+                "blackholed IPv6 waited {elapsed:?} instead of STUN_FAMILY_GRACE"
+            );
+
+            // Dual-stack socket where IPv6 answers slightly after IPv4 (within grace):
+            // both families' answers are preserved in server order.
+            if let Ok(v6_server) = UdpSocket::bind("[::1]:0") {
+                let v6_addr = v6_server.local_addr().unwrap();
+                thread::spawn(move || {
+                    let mut buffer = [0u8; 512];
+                    if let Ok((length, from)) = v6_server.recv_from(&mut buffer)
+                        && length >= 20
+                    {
+                        thread::sleep(Duration::from_millis(80));
+                        let transaction: [u8; 12] = buffer[8..20].try_into().unwrap();
+                        let mut reply = vec![0x01, 0x01, 0, 24];
+                        reply.extend_from_slice(&stun::COOKIE.to_be_bytes());
+                        reply.extend_from_slice(&transaction);
+                        reply.extend_from_slice(&[0, 0x20, 0, 20, 0, 2]);
+                        let SocketAddr::V6(from6) = from else { return };
+                        reply.extend_from_slice(&(from6.port() ^ 0x2112).to_be_bytes());
+                        let mut mask = stun::COOKIE.to_be_bytes().to_vec();
+                        mask.extend_from_slice(&transaction);
+                        reply.extend(from6.ip().octets().iter().zip(&mask).map(|(a, b)| a ^ b));
+                        let _ = v6_server.send_to(&reply, from);
+                    }
+                });
+                let answers = node.stun(&[v4_server.to_string(), v6_addr.to_string()]);
+                assert_eq!(
+                    answers.len(),
+                    2,
+                    "expected both IPv4 and IPv6 answers: {answers:?}"
+                );
+                assert!(answers[0].is_ipv4());
+                assert!(answers[1].is_ipv6());
+            }
+        }
+        node.stop();
+    }
+
+    #[test]
+    fn dual_stack_node_sends_ipv4_and_unmaps_received_peer_addresses() {
+        assert_eq!(
+            unmap_ipv4("[::ffff:192.0.2.1]:47989".parse().unwrap()),
+            "192.0.2.1:47989".parse().unwrap()
+        );
+        assert_eq!(
+            unmap_ipv4("[::1]:47989".parse().unwrap()),
+            "[::1]:47989".parse().unwrap()
+        );
+        assert_eq!(
+            unmap_ipv4("[2001:db8::1]:47989".parse().unwrap()),
+            "[2001:db8::1]:47989".parse().unwrap()
+        );
+        assert_eq!(
+            unmap_ipv4("192.0.2.1:47989".parse().unwrap()),
+            "192.0.2.1:47989".parse().unwrap()
+        );
+
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+
+        let node = Node::bind(any_dual_stack(), vec![peer_addr.to_string()]).unwrap();
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |datagram, from| {
+            let _ = tx.send((datagram.to_vec(), from));
+        }));
+
+        // Outbound IPv4 wire packet + inbound reply must work via dual-stack socket and report
+        // a canonical `SocketAddr::V4` source.
+        let mut wire_ping = vec![0u8; crate::wire::OVERHEAD];
+        wire_ping[..3].copy_from_slice(&crate::wire::MAGIC);
+        wire_ping[3] = crate::wire::VERSION;
+        node.try_send(peer_addr, &wire_ping).unwrap();
+
+        let mut buf = [0u8; 512];
+        let (len, seen_from) = peer.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], &wire_ping[..]);
+        assert!(seen_from.is_ipv4(), "expected IPv4 source, got {seen_from}");
+        peer.send_to(&wire_ping, seen_from).unwrap();
+
+        let (got_bytes, got_from) = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(got_bytes, wire_ping);
+        assert_eq!(got_from, peer_addr);
+
+        // IPv4 DHT `get` over a dual-stack socket must also match `candidate.address == from`.
+        let dht_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dht_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let dht_addr = dht_peer.local_addr().unwrap();
+        let dht_node = Node::bind(any_dual_stack(), vec![dht_addr.to_string()]).unwrap();
+        let item = Item::sign(&[9; 32], b"salt".to_vec(), 7, b"dual-stack-dht".to_vec());
+        let expected_item = item.clone();
+        let responder = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let (len, from) = dht_peer.recv_from(&mut buf).unwrap();
+            let msg = crate::bencode::decode(&buf[..len]).unwrap();
+            let tid = msg
+                .get(b"t")
+                .and_then(crate::bencode::Value::as_bytes)
+                .unwrap();
+            let reply = crate::bencode::Value::dict([
+                ("t", crate::bencode::Value::bytes(tid)),
+                ("y", crate::bencode::Value::bytes(*b"r")),
+                (
+                    "r",
+                    crate::bencode::Value::dict([
+                        ("id", crate::bencode::Value::bytes([3u8; 20])),
+                        ("token", crate::bencode::Value::bytes(*b"tok")),
+                        ("v", crate::bencode::Value::bytes(expected_item.value)),
+                        ("k", crate::bencode::Value::bytes(expected_item.key)),
+                        ("seq", crate::bencode::Value::Int(expected_item.seq)),
+                        ("sig", crate::bencode::Value::bytes(expected_item.signature)),
+                    ]),
+                ),
+            ])
+            .encode();
+            dht_peer.send_to(&reply, from).unwrap();
+        });
+        let (found_item, writable) = dht_node.get(&item.key, &item.salt);
+        responder.join().unwrap();
+        assert_eq!(found_item.as_ref().map(|i| &i.value), Some(&item.value));
+        assert_eq!(writable, vec![(dht_addr, b"tok".to_vec())]);
+
+        dht_node.stop();
+        node.stop();
+    }
+
+    #[test]
+    fn get_concurrent_cancels_slow_sibling_without_clearing_dns_and_put_both_overlaps() {
+        let dht_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dht_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let dht_addr = dht_peer.local_addr().unwrap();
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), vec![dht_addr.to_string()]).unwrap();
+        // Pre-populate DNS resolution cache and verify early cancellation leaves it intact.
+        *node.shared.resolved.lock().unwrap() = Some((node.now(), vec![dht_addr]));
+
+        let item_a_key = [11u8; 32];
+        let item_b = Item::sign(&[22u8; 32], b"salt-b".to_vec(), 9, b"fast-b".to_vec());
+        let target_b = Item::target(&item_b.key, &item_b.salt);
+        let expected_b = item_b.clone();
+
+        let responder = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut seen_queries = 0usize;
+            while seen_queries < 6 {
+                let Ok((len, from)) = dht_peer.recv_from(&mut buf) else {
+                    break;
+                };
+                let Some(msg) = crate::bencode::decode(&buf[..len]) else {
+                    continue;
+                };
+                let Some(tid) = msg.get(b"t").and_then(crate::bencode::Value::as_bytes) else {
+                    continue;
+                };
+                let Some(a) = msg.get(b"a") else {
+                    continue;
+                };
+                let Some(target) = a.get(b"target").and_then(crate::bencode::Value::as_bytes)
+                else {
+                    continue;
+                };
+                seen_queries += 1;
+                if target == target_b {
+                    let reply = crate::bencode::Value::dict([
+                        ("t", crate::bencode::Value::bytes(tid)),
+                        ("y", crate::bencode::Value::bytes(*b"r")),
+                        (
+                            "r",
+                            crate::bencode::Value::dict([
+                                ("id", crate::bencode::Value::bytes([4u8; 20])),
+                                ("token", crate::bencode::Value::bytes(*b"tok")),
+                                ("v", crate::bencode::Value::bytes(expected_b.value.clone())),
+                                ("k", crate::bencode::Value::bytes(expected_b.key)),
+                                ("seq", crate::bencode::Value::Int(expected_b.seq)),
+                                ("sig", crate::bencode::Value::bytes(expected_b.signature)),
+                            ]),
+                        ),
+                    ])
+                    .encode();
+                    let _ = dht_peer.send_to(&reply, from);
+                    break;
+                }
+                // Deliberately drop target A to simulate an unreachable/slow lookup.
+            }
+        });
+
+        let started = Instant::now();
+        let queries = [
+            (&item_a_key, b"salt-a".as_slice()),
+            (&item_b.key, item_b.salt.as_slice()),
+        ];
+        let results = node.get_concurrent(&queries, None, |_, item| Some(item), |idx, _| idx == 1);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "get_concurrent waited for cancelled sibling: {elapsed:?}"
+        );
+        assert!(results[0].is_none());
+        assert_eq!(results[1].as_ref().map(|i| &i.value), Some(&item_b.value));
+        assert!(
+            node.shared.resolved.lock().unwrap().is_some(),
+            "cancelled sibling lookup must not clear cached DNS seeds"
+        );
+        node.stop();
+        responder.join().unwrap();
+
+        // Verify put_both dispatches both items' lookups concurrently on the same Node.
+        let put_peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        put_peer
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let put_addr = put_peer.local_addr().unwrap();
+        let put_node =
+            Node::bind("127.0.0.1:0".parse().unwrap(), vec![put_addr.to_string()]).unwrap();
+        let first = Item::sign(&[31u8; 32], b"s1".to_vec(), 1, b"v1".to_vec());
+        let second = Item::sign(&[32u8; 32], b"s2".to_vec(), 1, b"v2".to_vec());
+        let responder = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let mut gets = Vec::new();
+            while gets.len() < 2 {
+                let (len, from) = put_peer.recv_from(&mut buf).unwrap();
+                let msg = crate::bencode::decode(&buf[..len]).unwrap();
+                if msg.get(b"q").and_then(crate::bencode::Value::as_bytes) == Some(b"get_peers") {
+                    continue;
+                }
+                let tid = msg
+                    .get(b"t")
+                    .and_then(crate::bencode::Value::as_bytes)
+                    .unwrap()
+                    .to_vec();
+                gets.push((tid, from));
+            }
+            for (tid, from) in gets {
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    (
+                        "r",
+                        crate::bencode::Value::dict([
+                            ("id", crate::bencode::Value::bytes([5u8; 20])),
+                            ("token", crate::bencode::Value::bytes(*b"tok")),
+                        ]),
+                    ),
+                ])
+                .encode();
+                put_peer.send_to(&reply, from).unwrap();
+            }
+            for _ in 0..2 {
+                let (len, from) = put_peer.recv_from(&mut buf).unwrap();
+                let msg = crate::bencode::decode(&buf[..len]).unwrap();
+                let tid = msg
+                    .get(b"t")
+                    .and_then(crate::bencode::Value::as_bytes)
+                    .unwrap();
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    (
+                        "r",
+                        crate::bencode::Value::dict([(
+                            "id",
+                            crate::bencode::Value::bytes([5u8; 20]),
+                        )]),
+                    ),
+                ])
+                .encode();
+                put_peer.send_to(&reply, from).unwrap();
+            }
+        });
+        let started = Instant::now();
+        let (c1, c2) = put_node.put_both(&first, &second);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!((c1, c2), (1, 1));
+        put_node.stop();
+        responder.join().unwrap();
+    }
+
+    #[test]
+    fn idle_node_waits_in_poll_without_spinning_on_would_block() {
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        let before = node.shared.receive_polls.load(Ordering::Relaxed);
+        thread::sleep(Duration::from_millis(700));
+        let polls = node.shared.receive_polls.load(Ordering::Relaxed) - before;
+        assert!(polls >= 1, "receive thread did not tick its 250 ms wake");
+        assert!(
+            polls <= 5,
+            "idle node polled {polls} times in 700 ms (WouldBlock spin)"
+        );
+
+        // WouldBlock resets a streak of errors and never asks for a backoff sleep.
+        let mut consecutive = MAX_IMMEDIATE_RECV_ERRORS;
+        assert_eq!(
+            recv_error_backoff(
+                &io::Error::from(io::ErrorKind::WouldBlock),
+                &mut consecutive
+            ),
+            None
+        );
+        assert_eq!(consecutive, 0);
+
+        // A handler installed while idle is refreshed on the next wake and sees traffic.
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |datagram, _from| {
+            let _ = tx.send(datagram.to_vec());
+        }));
+        let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut packet = vec![0u8; crate::wire::OVERHEAD];
+        packet[..3].copy_from_slice(&crate::wire::MAGIC);
+        packet[3] = crate::wire::VERSION;
+        sender.send_to(&packet, node.local_addr().unwrap()).unwrap();
+        let got = rx
+            .recv_timeout(Duration::from_millis(750))
+            .expect("handler refreshed and received the datagram");
+        assert_eq!(got, packet);
+        node.stop();
+    }
+
+    #[test]
+    fn nonblocking_send_to_unread_peer_is_bounded_and_counts_congestion_drops() {
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+        let _ = socket2::SockRef::from(&node.shared.socket).set_send_buffer_size(4096);
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let payload = vec![0x5a; 8192];
+        let started = Instant::now();
+        for _ in 0..2000 {
+            let _ = node.try_send(peer_addr, &payload);
+        }
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "nonblocking sends to an unread peer stalled for {elapsed:?}"
+        );
+
+        // Congestion errors increment the dedicated counter; route errors stay separate.
+        let before = node.congestion_drops();
+        node.note_send_error(&io::Error::from(io::ErrorKind::WouldBlock));
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let enobufs = 105;
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
+        let enobufs = 55;
+        #[cfg(windows)]
+        let enobufs = 10055;
+        #[cfg(not(any(
+            windows,
+            target_os = "linux",
+            target_os = "android",
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )))]
+        let enobufs = 0;
+        if enobufs != 0 {
+            node.note_send_error(&io::Error::from_raw_os_error(enobufs));
+        }
+        let after = node.congestion_drops();
+        assert!(
+            after >= before + if enobufs != 0 { 2 } else { 1 },
+            "congestion drops did not increment: {before} -> {after}"
+        );
+        node.note_send_error(&io::Error::from(io::ErrorKind::NetworkUnreachable));
+        assert_eq!(node.congestion_drops(), after);
+        drop(peer);
+        node.stop();
+    }
+
+    fn wire_datagram(fill: u8) -> Vec<u8> {
+        let mut datagram = vec![fill; crate::wire::OVERHEAD];
+        datagram[..3].copy_from_slice(&crate::wire::MAGIC);
+        datagram[3] = crate::wire::VERSION;
+        datagram
+    }
+
+    /// A node bound to IPv4 loopback in its IPv6 form (`[::ffff:127.0.0.1]`): an IPv6 socket
+    /// that carries IPv4, as [`any_dual_stack`] binds one, without a wildcard listen. None
+    /// where the platform will not bind it.
+    fn mapped_loopback_node(bootstrap: Vec<String>) -> Option<Node> {
+        let node = Node::bind("[::ffff:127.0.0.1]:0".parse().unwrap(), bootstrap).ok()?;
+        node.local_addr()
+            .is_ok_and(|local| local.is_ipv6())
+            .then_some(node)
+    }
+
+    #[test]
+    fn ipv4_destinations_are_mapped_only_on_an_ipv6_socket_and_unmapped_on_receipt() {
+        let v4: SocketAddr = "203.0.113.5:40000".parse().unwrap();
+        let mapped: SocketAddr = "[::ffff:203.0.113.5]:40000".parse().unwrap();
+        let v6: SocketAddr = "[2001:db8::5]:40000".parse().unwrap();
+        let link_local: SocketAddr = "[fe80::5%3]:40000".parse().unwrap();
+        assert_eq!(outgoing(true, v4), mapped);
+        assert_eq!(outgoing(false, v4), v4);
+        assert_eq!(outgoing(true, v6), v6);
+        assert_eq!(outgoing(false, v6), v6);
+        assert_eq!(outgoing(true, link_local), link_local);
+        assert_eq!(unmap_ipv4(mapped), v4);
+        assert_eq!(unmap_ipv4(v4), v4);
+        assert_eq!(unmap_ipv4(v6), v6);
+        assert_eq!(unmap_ipv4(link_local), link_local, "a scope id is kept");
+    }
+
+    /// macOS (EINVAL) and Windows (WSAEFAULT) refuse a plain IPv4 destination on an IPv6
+    /// socket: the node sends IPv4 peers their mapped address (scalar and batched), and names
+    /// a peer that answers from `::ffff:a.b.c.d` by its IPv4 address.
+    #[test]
+    fn dual_stack_node_reaches_ipv4_peers_and_names_them_by_ipv4() {
+        let Some(node) = mapped_loopback_node(Vec::new()) else {
+            return;
+        };
+        assert!(node.shared.ipv6, "a mapped bind is an IPv6 socket");
+        assert!(
+            !node.shared.dual_stack,
+            "a mapped loopback bind is not a wildcard dual-stack socket"
+        );
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |_datagram, from| {
+            let _ = tx.send(from);
+        }));
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let peer_address = peer.local_addr().unwrap();
+        assert!(peer_address.is_ipv4());
+
+        let first = wire_datagram(1);
+        node.send(peer_address, &first);
+        let mut buffer = [0u8; 64];
+        let (length, _) = peer
+            .recv_from(&mut buffer)
+            .expect("an IPv4 peer receives what a dual-stack node sends it");
+        assert_eq!(&buffer[..length], &first[..]);
+
+        let second = wire_datagram(2);
+        let third = wire_datagram(3);
+        node.send_batch(peer_address, &[&second, &third]);
+        let mut received = Vec::new();
+        for _ in 0..2 {
+            let (length, _) = peer
+                .recv_from(&mut buffer)
+                .expect("an IPv4 peer receives every datagram of a batch");
+            received.push(buffer[..length].to_vec());
+        }
+        let mut expected = vec![second.clone(), third.clone()];
+        received.sort();
+        expected.sort();
+        assert_eq!(received, expected);
+
+        let node_port = node.local_addr().unwrap().port();
+        let reply = wire_datagram(4);
+        peer.send_to(&reply, ("127.0.0.1", node_port)).unwrap();
+        let from = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the node receives the IPv4 peer");
+        assert_eq!(
+            from, peer_address,
+            "an IPv4 peer is named by its IPv4 address"
+        );
+        node.stop();
+    }
+
+    /// A put through a dual-stack node to an IPv4 DHT node is confirmed using the bootstrap
+    /// name alone: its literal IPv4 address is resolved for the mapped bind, and the answers
+    /// count although they arrive from `::ffff:127.0.0.1`.
+    #[test]
+    fn dual_stack_node_stores_an_item_on_an_ipv4_dht_node() {
+        let dht = UdpSocket::bind("127.0.0.1:0").unwrap();
+        dht.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let dht_address = dht.local_addr().unwrap();
+        let Some(node) = mapped_loopback_node(vec![dht_address.to_string()]) else {
+            return;
+        };
+        assert_eq!(
+            node.resolve(&dht_address.to_string()),
+            vec![dht_address],
+            "an IPv4-mapped IPv6 bind resolves IPv4 bootstrap addresses"
+        );
+        let server = thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            for _ in 0..8 {
+                let Ok((length, from)) = dht.recv_from(&mut buffer) else {
+                    return false;
+                };
+                let Some(message) = crate::bencode::decode(&buffer[..length]) else {
+                    continue;
+                };
+                let Some(tid) = message.get(b"t").and_then(crate::bencode::Value::as_bytes) else {
+                    continue;
+                };
+                let query = message.get(b"q").and_then(crate::bencode::Value::as_bytes);
+                let mut answer = vec![("id", crate::bencode::Value::bytes([7u8; 20]))];
+                if query == Some(&b"get"[..]) {
+                    answer.push(("token", crate::bencode::Value::bytes(*b"tok")));
+                }
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    ("r", crate::bencode::Value::dict(answer)),
+                ])
+                .encode();
+                let _ = dht.send_to(&reply, from);
+                if query == Some(&b"put"[..]) {
+                    return true;
+                }
+            }
+            false
+        });
+        let item = Item::sign(&[3; 32], b"salt".to_vec(), 1, b"value".to_vec());
+        let confirmed = node.put(&item);
+        assert!(server.join().unwrap(), "the IPv4 DHT node received the put");
+        assert_eq!(confirmed, 1, "the IPv4 DHT node's confirmation counts");
+        node.stop();
+    }
+
+    /// A native IPv6 bind is not dual-stack: it sends and receives IPv6 peers without mapping
+    /// and resolves only its own family.
+    #[test]
+    fn native_ipv6_socket_sends_and_receives_ipv6_without_mapping() {
+        let Ok(peer) = UdpSocket::bind("[::1]:0") else {
+            return;
+        };
+        let Ok(node) = Node::bind("[::1]:0".parse().unwrap(), Vec::new()) else {
+            return;
+        };
+        let local = node.local_addr().unwrap();
+        assert!(local.is_ipv6());
+        assert!(node.shared.ipv6);
+        assert!(!node.shared.dual_stack);
+        assert!(
+            node.resolve("127.0.0.1:9").is_empty(),
+            "a non-dual-stack IPv6 socket resolves only IPv6 names"
+        );
+        let peer_address = peer.local_addr().unwrap();
+        assert_eq!(node.resolve(&peer_address.to_string()), vec![peer_address]);
+
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (tx, rx) = mpsc::channel();
+        node.set_handler(Box::new(move |_datagram, from| {
+            let _ = tx.send(from);
+        }));
+        let datagram = wire_datagram(5);
+        node.send(peer_address, &datagram);
+        let mut buffer = [0u8; 64];
+        let (length, from) = peer
+            .recv_from(&mut buffer)
+            .expect("an IPv6 peer receives the datagram");
+        assert_eq!(&buffer[..length], &datagram[..]);
+        assert_eq!(from, local, "an IPv6 destination is not mapped");
+        peer.send_to(&datagram, local).unwrap();
+        let seen_from = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("the node receives the IPv6 peer");
+        assert_eq!(seen_from, peer_address);
+        node.stop();
+    }
+
+    /// Mapped IPv6 bootstrap literals normalize to IPv4 before filtering and caching on both
+    /// mapped IPv6 binds and dual-stack sockets, so DHT replies (which unmap on receipt) match.
+    #[test]
+    fn resolve_normalizes_mapped_ipv6_literals_on_mapped_and_dual_stack_sockets() {
+        let expected: SocketAddr = "203.0.113.5:40000".parse().unwrap();
+        if let Some(node) = mapped_loopback_node(Vec::new()) {
+            assert_eq!(node.resolve("[::ffff:203.0.113.5]:40000"), vec![expected]);
+            node.stop();
+        }
+        if let Ok(dual) = Node::bind(any_dual_stack(), Vec::new()) {
+            assert_eq!(dual.resolve("[::ffff:203.0.113.5]:40000"), vec![expected]);
+            dual.stop();
+        }
+    }
+
+    #[test]
+    fn set_handler_after_stop_does_not_leak_node() {
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+        let probe = node.alive_probe();
+        node.stop();
+        let cycle_clone = node.clone();
+        node.set_handler(Box::new(move |_, _| {
+            let _ = &cycle_clone;
+        }));
+        drop(node);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while probe.is_alive() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !probe.is_alive(),
+            "set_handler after stop() leaked a handler Arc cycle"
+        );
+    }
+
+    #[test]
+    fn unsolicited_dht_packets_skip_parse_and_dht_map_keys_by_tid_and_peer() {
+        let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+        let target = node.local_addr().unwrap();
+        assert_eq!(node.shared.dht_pending.load(Ordering::Acquire), 0);
+
+        // Send an unsolicited KRPC datagram while no DHT queries are pending; verify the node
+        // stays healthy and immediately delivers a subsequent wire datagram.
+        let (wire_tx, wire_rx) = mpsc::channel();
+        node.set_handler(Box::new(move |_, from| {
+            let _ = wire_tx.send(from);
+        }));
+        let peer_a = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_b = UdpSocket::bind("127.0.0.1:0").unwrap();
+        peer_a
+            .send_to(b"d1:t2:aa1:y1:r1:rd2:id20:01234567890123456789ee", target)
+            .unwrap();
+        peer_a.send_to(&wire_datagram(11), target).unwrap();
+        assert_eq!(
+            wire_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+            peer_a.local_addr().unwrap()
+        );
+        assert_eq!(node.shared.dht_pending.load(Ordering::Acquire), 0);
+
+        // Two distinct peers sharing the same 2-byte TID dispatch independently when pending.
+        let (tx_a, rx_a) = mpsc::channel();
+        let (tx_b, rx_b) = mpsc::channel();
+        let addr_a = peer_a.local_addr().unwrap();
+        let addr_b = peer_b.local_addr().unwrap();
+        let tid = *b"zz";
+        {
+            let mut state = node.shared.state.lock().unwrap();
+            state.dht.insert((tid, addr_a), tx_a);
+            state.dht.insert((tid, addr_b), tx_b);
+            node.shared
+                .dht_pending
+                .store(state.dht.len(), Ordering::Release);
+        }
+        let reply = crate::bencode::Value::dict([
+            ("t", crate::bencode::Value::bytes(tid)),
+            ("y", crate::bencode::Value::bytes(*b"r")),
+            (
+                "r",
+                crate::bencode::Value::dict([("id", crate::bencode::Value::bytes([1u8; 20]))]),
+            ),
+        ])
+        .encode();
+        peer_a.send_to(&reply, target).unwrap();
+        peer_b.send_to(&reply, target).unwrap();
+        let (_, from_a, _) = rx_a.recv_timeout(Duration::from_secs(2)).unwrap();
+        let (_, from_b, _) = rx_b.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(from_a, addr_a);
+        assert_eq!(from_b, addr_b);
+        node.stop();
     }
 }

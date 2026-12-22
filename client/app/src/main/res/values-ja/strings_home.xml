@@ -5,7 +5,10 @@
     <string name="pc_status_waking">ウェイク中…</string>
     <string name="discovery_connect_help">接続方法</string>
     <string name="pc_list_searching">このネットワーク上のほかの PC を探しています</string>
-    <string name="pc_menu_settings">PC の設定…</string>
+    <string name="pc_menu_settings">この PC 用にカスタマイズ</string>
     <string name="pc_menu_resume_game">%1$s を再開</string>
     <string name="pc_menu_quit_game">%1$s を終了</string>
+    <string name="discovery_still_looking">PC をまだ探しています。PC の電源が入っていて同じネットワーク上にあり、ストリーミングアプリが起動しているか確認してください。</string>
+    <string name="pc_settings_wake_needs_mac">PC の電源を入れて接続し、PC の Wake-on-LAN 設定を確認してください。</string>
+    <string name="host_wake_needs_mac">PC の電源を入れた状態で接続すると、Nightjar が起動用アドレスを取得できます。</string>
 </resources>

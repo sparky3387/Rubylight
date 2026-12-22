@@ -235,10 +235,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_checksu
     _: JClass,
     bytes: JByteArray,
 ) -> jstring {
-    if bytes.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Ok(raw) = env.convert_byte_array(&bytes) else {
+    let Some(raw) = crate::bridge::byte_array_vec(&env, &bytes) else {
         return std::ptr::null_mut();
     };
     new_jstring(&env, &ChecksumFile::hex(&raw))
@@ -406,7 +403,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHttpJni_gameInfoE
     } else if let Some(raw) = jstr(&mut env, &headers_json) {
         if let Ok(pairs) = serde_json::from_str::<Vec<[String; 2]>>(&raw) {
             pairs.into_iter().map(|[k, v]| (k, v)).collect()
-        } else if let Ok(map) = serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw) {
+        } else if let Ok(map) =
+            serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&raw)
+        {
             map.into_iter()
                 .filter_map(|(k, v)| v.as_str().map(|s| (k, s.to_owned())))
                 .collect()
@@ -416,12 +415,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHttpJni_gameInfoE
     } else {
         Vec::new()
     };
-    let body_bytes: Option<Vec<u8>> = if body.is_null() {
-        None
-    } else {
-        env.convert_byte_array(body).ok()
-    };
-    let net = WebPkiTransport::new(USER_AGENT.to_owned()).with_read_timeout(Duration::from_secs(15));
+    let body_bytes: Option<Vec<u8>> = crate::bridge::byte_array_vec(&env, &body);
+    let net =
+        WebPkiTransport::new(USER_AGENT.to_owned()).with_read_timeout(Duration::from_secs(15));
     let out = match net.exchange(
         &method,
         &url,
@@ -464,7 +460,8 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarHttpJni_gameInfoD
     let Some(url) = Url::parse(&url_str) else {
         return JNI_FALSE;
     };
-    let net = WebPkiTransport::new(USER_AGENT.to_owned()).with_read_timeout(Duration::from_secs(15));
+    let net =
+        WebPkiTransport::new(USER_AGENT.to_owned()).with_read_timeout(Duration::from_secs(15));
     match net.download_to_path(&url, Path::new(&dest_path), follow_redirects != JNI_FALSE) {
         Ok(status) if (200..=299).contains(&status) => JNI_TRUE,
         _ => JNI_FALSE,

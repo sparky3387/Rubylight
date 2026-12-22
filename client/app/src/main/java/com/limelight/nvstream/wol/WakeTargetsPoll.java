@@ -68,6 +68,9 @@ public final class WakeTargetsPoll implements AutoCloseable {
         if (uuid == null) {
             return;
         }
+        if (computer.state != ComputerDetails.State.ONLINE || !computer.caps.has(HostCapabilities.Feature.NATIVE_API)) {
+            KnownCapabilities.disconnected(uuid);
+        }
         long token = NightjarDiscoveryJni.wakePollReserve(
                 handle,
                 uuid,

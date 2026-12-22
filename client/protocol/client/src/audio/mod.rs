@@ -121,6 +121,7 @@ impl AudioReceiver {
         self.decryptor = Some(AudioDecryptor::Aead(Box::new(
             rubylight_wire::aead_media::AudioAeadOpener::new(suite, &key, key_id),
         )));
+        self.queue.set_authenticated_aead(true);
     }
 
     /// Sets the RTP timestamp step per audio packet when it differs from `packet_duration_ms`
@@ -128,6 +129,17 @@ impl AudioReceiver {
     /// RTP headers for AEAD AAD authentication.
     pub fn set_timestamp_step(&mut self, step: u32) {
         self.queue.set_timestamp_step(step);
+    }
+
+    /// Sets the true packet duration in microseconds (for Hi-Res PCM streams where packet
+    /// durations are sub-millisecond or non-integer ms) so FEC recovery wait budgets and the
+    /// initial backlog drop window match the stream's true cadence.
+    pub fn set_packet_duration_us(&mut self, duration_us: u32) {
+        let duration_us = duration_us.max(1);
+        self.queue.set_packet_duration_us(duration_us);
+        if !self.received_data {
+            self.packets_to_drop = (INITIAL_DROP_MS * 1000) / duration_us;
+        }
     }
 
     /// An AC3 or E-AC3 stream: `receive` hands on whole frames, put together from their
@@ -180,8 +192,27 @@ impl AudioReceiver {
         if datagram.len() < 12 {
             return;
         }
-        self.received_data = true;
         let header = RtpHeader::parse(datagram);
+        let pre_decrypted = if let Some(AudioDecryptor::Aead(opener)) = self.decryptor.as_mut()
+            && header.packet_type == RTP_PAYLOAD_TYPE_AUDIO
+        {
+            let seq64 = (u64::from(header.ssrc) << 16) | u64::from(header.seq);
+            if !opener.replay_window().would_accept(seq64) {
+                return;
+            }
+            if opener.open_rtp(datagram, &mut self.plain).is_err() {
+                self.queue.stats.decrypt_failures += 1;
+                return;
+            }
+            true
+        } else {
+            false
+        };
+
+        if pre_decrypted || self.decryptor.is_none() || header.packet_type == RTP_PAYLOAD_TYPE_AUDIO
+        {
+            self.received_data = true;
+        }
         if self.packets_to_drop > 0 {
             if header.packet_type == RTP_PAYLOAD_TYPE_AUDIO {
                 self.packets_to_drop -= 1;
@@ -189,24 +220,35 @@ impl AudioReceiver {
             return;
         }
 
-        match self.queue.add_packet(&header, datagram, now_us) {
-            AddResult::HandleNow => Self::play(
-                &mut self.decryptor,
-                &mut self.plain,
-                &mut self.queue.stats,
-                header.seq,
-                datagram,
-                out,
-            ),
+        let plain = pre_decrypted.then_some(self.plain.as_slice());
+        match self.queue.add_packet(&header, datagram, plain, now_us) {
+            AddResult::HandleNow => {
+                if pre_decrypted {
+                    out(AudioOutput::Packet(&self.plain));
+                } else {
+                    Self::play(
+                        &mut self.decryptor,
+                        &mut self.plain,
+                        &mut self.queue.stats,
+                        header.seq,
+                        datagram,
+                        out,
+                    );
+                }
+            }
             AddResult::HandleNowAndDrain => {
-                Self::play(
-                    &mut self.decryptor,
-                    &mut self.plain,
-                    &mut self.queue.stats,
-                    header.seq,
-                    datagram,
-                    out,
-                );
+                if pre_decrypted {
+                    out(AudioOutput::Packet(&self.plain));
+                } else {
+                    Self::play(
+                        &mut self.decryptor,
+                        &mut self.plain,
+                        &mut self.queue.stats,
+                        header.seq,
+                        datagram,
+                        out,
+                    );
+                }
                 self.drain_ready(out);
             }
             AddResult::Ready => self.drain_ready(out),
@@ -218,6 +260,7 @@ impl AudioReceiver {
         while let Some(next) = self.queue.next_packet(&mut self.packet) {
             match next {
                 Queued::Lost => out(AudioOutput::Lost),
+                Queued::Plain => out(AudioOutput::Packet(&self.packet)),
                 Queued::Packet { seq } => Self::play(
                     &mut self.decryptor,
                     &mut self.plain,
@@ -274,12 +317,18 @@ impl AudioReceiver {
                 let cipher = cbc::Decryptor::<&aes::Aes128>::inner_iv_init(cipher.as_ref(), &iv.into());
                 match cipher.decrypt_padded_mut::<Pkcs7>(plain) {
                     Ok(opus) => out(AudioOutput::Packet(opus)),
-                    Err(_) => stats.decrypt_failures += 1,
+                    Err(_) => {
+                        stats.decrypt_failures += 1;
+                        out(AudioOutput::Lost);
+                    }
                 }
             }
             AudioDecryptor::Aead(opener) => match opener.open_rtp(packet, plain) {
                 Ok((_, _, opus)) => out(AudioOutput::Packet(opus)),
-                Err(_) => stats.decrypt_failures += 1,
+                Err(_) => {
+                    stats.decrypt_failures += 1;
+                    out(AudioOutput::Lost);
+                }
             },
         }
     }

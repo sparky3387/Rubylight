@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">bu cihaz aygıtı açamadı</string>
     <string name="usb_forwarding_code_invalid">adı veya adresi gönderilemiyor</string>
     <string name="usb_forwarding_code_host">bilgisayara ulaşılamadı</string>
+    <string name="usb_forwarding_hidden_button">Gizlenen cihazlar</string>
+    <string name="usb_forwarding_hidden_title">USB yönlendirmeden gizle</string>
+    <string name="usb_forwarding_all_hidden">Bağlı tüm USB cihazları gizlendi. Yeniden göstermek için Gizlenen cihazlar bölümünü açın.</string>
 </resources>

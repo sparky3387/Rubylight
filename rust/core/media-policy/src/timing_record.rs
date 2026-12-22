@@ -70,7 +70,8 @@ pub struct Row {
     /// The RTP timestamp on the wire as the receiver reads it, `rtp * 1000 / 90`.
     pub rtp_us: u64,
     /// `Stamps`, in order: presented, acquired, published, claimed, submitted, encoded,
-    /// packetized, prepared, first sent, last sent.
+    /// packetized, prepared, first sent, last sent. The delivery point after presented is
+    /// not written, keeping the format's ten columns.
     pub points: [i64; 10],
     /// A streamed frame: when its first unit was in hand (the `encoded` point is its last),
     /// and the blocks sent before the last unit. Empty columns for any other frame.
@@ -182,10 +183,12 @@ mod tests {
         let us = |n: u64| at + Duration::from_micros(n);
         Stamps {
             presented: us(100),
+            detected: us(100),
             acquired: us(300),
             published: us(400),
             claimed: us(500),
             submitted: us(700),
+            ready: us(700),
             encoded: us(3_200),
             packetized: us(3_300),
             prepared: us(3_400),

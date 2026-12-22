@@ -14,6 +14,46 @@ fn one_frame_waits_about_its_own_period_for_a_full_socket() {
 }
 
 #[test]
+fn successful_batches_share_one_socket_wait_excluding_pacing() {
+    let us = Duration::from_micros;
+    let period = us(8333);
+    let mut budget = FrameRetryBudget::new(period, period);
+    let mut now = Instant::now();
+    for batch in 0..4 {
+        now += us(5000); // intentional pacing
+        let deadline = budget.deadline(now, batch % 2 == 0);
+        assert_eq!(deadline - now, us(8333 - batch * 2000));
+        assert_eq!(budget.deadline(now + us(1000), false), deadline);
+        now += us(2000);
+        budget.finish_wait(now);
+    }
+    assert!(!budget.spent());
+    assert_eq!(budget.deadline(now, true), now + us(333));
+    budget.finish_wait(now + us(333));
+    assert!(budget.spent());
+    now += us(10000);
+    assert_eq!(budget.deadline(now, false), now);
+    assert_eq!(budget.deadline(now, true), now);
+}
+
+#[test]
+fn only_startup_enobufs_can_use_the_wider_socket_wait() {
+    let period = Duration::from_micros(8333);
+    let mut budget = FrameRetryBudget::new(period, enobufs_frame_wait(1, period));
+    let start = Instant::now();
+    assert_eq!(budget.deadline(start, true), start + STARTUP_ENOBUFS_WAIT);
+    budget.finish_wait(start + period);
+    let later = start + Duration::from_secs(1);
+    assert_eq!(budget.deadline(later, false), later);
+    assert_eq!(
+        budget.deadline(later, true),
+        later + (STARTUP_ENOBUFS_WAIT - period)
+    );
+    budget.finish_wait(later + STARTUP_ENOBUFS_WAIT);
+    assert!(budget.spent());
+}
+
+#[test]
 fn two_frames_is_the_recovery_cap_floor() {
     // 64 FPS, a period f64 holds exactly: 857,421.875 B rounds up.
     let period = Duration::from_micros(15_625);
@@ -466,6 +506,97 @@ fn gf16_video_frame_wire_rate_tracks_full_parity_past_four_block_limit() {
 }
 
 #[test]
+fn wire_rate_extra_overhead_adds_exact_per_datagram_wire_bytes() {
+    let period = Duration::from_secs(1);
+    let extra = 40usize;
+    for ipv6 in [false, true] {
+        for key in [None, Some([7u8; 16])] {
+            let packetizer = crate::packet::VideoPacketizer {
+                sequence: 0,
+                iv_counter: 0,
+                frame: 1,
+                packet_size: 1392,
+                fec_percent: 20,
+                min_fec: 2,
+                key,
+            };
+
+            // Conventional GF(2^8) layout: exact per-datagram delta.
+            let payload = 100_000usize;
+            let packets: usize = packetizer
+                .conventional_plan(payload)
+                .layout
+                .iter()
+                .map(|(data, parity)| data + parity)
+                .sum();
+            let base = video_frame_wire_rate_bps(&packetizer, payload, period, ipv6, false);
+            let with_extra = video_frame_wire_rate_bps_with_extra(
+                &packetizer,
+                payload,
+                period,
+                ipv6,
+                false,
+                extra,
+            );
+            assert_eq!(with_extra, base + packets as u64 * extra as u64 * 8);
+
+            // GF(2^16) layout past the four-block conventional limit.
+            let gf16_payload = 3_100_000usize;
+            let gf16_packets = gf16_frame_packets(
+                &packetizer,
+                gf16_payload,
+                crate::pyrowave::BASE_FRAME_HEADER_BYTES,
+            )
+            .unwrap();
+            let base16 = video_frame_wire_rate_bps(&packetizer, gf16_payload, period, ipv6, true);
+            let with_extra16 = video_frame_wire_rate_bps_with_extra(
+                &packetizer,
+                gf16_payload,
+                period,
+                ipv6,
+                true,
+                extra,
+            );
+            assert_eq!(
+                with_extra16,
+                base16 + gf16_packets as u64 * extra as u64 * 8
+            );
+            // Zero extra overhead matches the unparameterized helpers.
+            assert_eq!(
+                video_frame_wire_rate_bps_with_extra(
+                    &packetizer,
+                    gf16_payload,
+                    period,
+                    ipv6,
+                    true,
+                    0,
+                ),
+                base16
+            );
+
+            // Stream-level helper delegates to the frame-level helper.
+            let kbps = 50_000u32;
+            let stream_payload = (f64::from(kbps) * 125. * period.as_secs_f64()).ceil() as usize;
+            assert_eq!(
+                video_wire_rate_bps_for(&packetizer, kbps, period, ipv6, false),
+                video_frame_wire_rate_bps(&packetizer, stream_payload, period, ipv6, false)
+            );
+            assert_eq!(
+                video_wire_rate_bps_with_extra(&packetizer, kbps, period, ipv6, false, extra),
+                video_frame_wire_rate_bps_with_extra(
+                    &packetizer,
+                    stream_payload,
+                    period,
+                    ipv6,
+                    false,
+                    extra,
+                )
+            );
+        }
+    }
+}
+
+#[test]
 fn pyrowave_demand_cannot_override_an_explicit_cap_or_link_limit() {
     let demand = 512_000 * 60 * 8;
     assert_eq!(
@@ -688,6 +819,28 @@ fn periodic_ping_matches_length_and_type_regardless_of_payload_bytes() {
     assert!(is_periodic_ping(&[4, 0, 0xaa, 0x55, 1, 2, 3, 4]));
     assert!(!is_periodic_ping(&[4, 0, 0, 0]));
     assert!(!is_periodic_ping(&[3, 0, 0, 0, 1, 2, 3, 4]));
+}
+
+#[test]
+fn zero_packet_size_and_zero_period_do_not_divide_by_zero() {
+    assert_eq!(
+        batch_payload_limit_with_overhead(100_000_000, 0, 0, 65_507),
+        0
+    );
+    let packetizer = crate::packet::VideoPacketizer {
+        sequence: 0,
+        iv_counter: 0,
+        frame: 1,
+        packet_size: 1392,
+        fec_percent: 20,
+        min_fec: 2,
+        key: None,
+    };
+    let clamped = video_frame_wire_rate_bps(&packetizer, 1024, Duration::ZERO, false, false);
+    let one_us =
+        video_frame_wire_rate_bps(&packetizer, 1024, Duration::from_micros(1), false, false);
+    assert_eq!(clamped, one_us);
+    assert!(clamped < u64::MAX);
 }
 
 mod high_hz;

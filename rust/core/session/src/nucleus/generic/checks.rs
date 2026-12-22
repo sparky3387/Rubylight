@@ -59,8 +59,8 @@ pub(super) fn anti_cheat_of(name: &str) -> Option<&'static str> {
 pub(super) fn shared_folder(folder: &str) -> bool {
     let name = file_name(folder);
     let is = |other: &str| name.eq_ignore_ascii_case(other);
-    folder.trim_end_matches('\\').len() <= 3
-        || !folder.contains('\\')
+    folder.trim_end_matches(['\\', '/']).len() <= 3
+        || !folder.contains(['\\', '/'])
         || [
             "Program Files",
             "Program Files (x86)",
@@ -74,41 +74,71 @@ pub(super) fn shared_folder(folder: &str) -> bool {
         || (is("common") && file_name(parent(folder)).eq_ignore_ascii_case("steamapps"))
 }
 
+fn has_drive_root(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == br":\"
+}
+
+/// Normalize a drive-rooted path (`X:\...`): collapse duplicate separators and resolve `.`/`..`
+/// segments without escaping the drive root.
+fn clean_drive_path(path: &str) -> String {
+    let mut parts = Vec::new();
+    for part in path[3..].split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            _ => parts.push(part),
+        }
+    }
+    format!("{}\\{}", &path[..2], parts.join("\\"))
+}
+
 /// Why Rubylight never writes its handler for `exe_path`, checked before
 /// anything opens the path: the host runs as SYSTEM, which must not reach
 /// out to a network share, and Windows' own programs (`windows`, the
 /// Windows folder) are no game. A folder in the user's profile is fine.
 pub fn refused_path(exe_path: &str, windows: &str) -> Option<String> {
+    let norm = normalized(exe_path);
+    if let Some(rest) = norm.strip_prefix(r"\\?\")
+        && rest.split('\\').any(|part| part == "..")
+    {
+        return Some(format!(
+            "{exe_path} uses '..' in a verbatim path, which is not allowed for a game"
+        ));
+    }
     let Some(local) = on_this_pc(exe_path) else {
         return Some(format!(
             "{exe_path} is on a network share: Rubylight starts only a game on this PC's own drives"
         ));
     };
-    below(&local, &normalized(windows))
-        .map(|_| format!("{exe_path} is part of Windows, not a game"))
+    let clean_windows = on_this_pc(windows).unwrap_or_else(|| normalized(windows));
+    below(&local, &clean_windows).map(|_| format!("{exe_path} is part of Windows, not a game"))
 }
 
 /// `path` as a plain drive path (`C:\...`) when it is on one of this PC's
 /// drives; None for `\\server\share`, `\\?\UNC\...`, `\\?\GLOBALROOT\...`,
-/// every other `\\?\` or `\\.\` path but `\\?\C:\...`, and every other path
-/// starting with `\`, such as NT's `\??\UNC\...`. The host runs as SYSTEM and
-/// must not reach out to a share.
+/// every other `\\?\` or `\\.\` path but `\\?\C:\...`, relative paths without
+/// `X:\`, and every other path starting with `\`, such as NT's `\??\UNC\...`.
+/// Duplicate separators and `.`/`..` segments are normalized within the drive root.
 pub fn on_this_pc(path: &str) -> Option<String> {
     let path = normalized(path);
-    let drive = |rest: &str| {
-        let bytes = rest.as_bytes();
-        bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == br":\"
-    };
     // Any other path from the root of a namespace (`\??\UNC\...`,
     // `\Device\...`) is no drive path either.
     let local = match path
         .strip_prefix(r"\\?\")
         .or_else(|| path.strip_prefix(r"\\.\"))
     {
-        Some(rest) => drive(rest).then_some(rest)?,
-        None => (!path.starts_with('\\')).then_some(path.as_str())?,
+        Some(rest) => has_drive_root(rest).then_some(rest)?,
+        None => {
+            if path.starts_with('\\') {
+                return None;
+            }
+            has_drive_root(&path).then_some(path.as_str())?
+        }
     };
-    Some(local.to_string())
+    Some(clean_drive_path(local))
 }
 
 /// What says which Epic game the game at `exe_path` is, from one of the Epic

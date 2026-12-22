@@ -5,6 +5,30 @@ use super::*;
 const ANOTHER_DEVICE_PAIRING_MSG: &str =
     "another device is pairing with this PC; finish or cancel that first";
 
+/// Whether a legacy `/pair` initiation may start from `peer` on `local`:
+/// from this PC or the local network only, judged as the console judges reach
+/// ([`crate::network::peer_reach`]). The legacy handshake derives its PIN key
+/// from the salt it sends in the clear, so a passive observer who captures a
+/// pairing started from the internet can recover the 4-digit PIN offline and
+/// finish it; a LAN-only start keeps that oracle off the internet. SPAKE2
+/// (`/access/v1/pake/*`) is untouched, and a stock LAN pairing is unaffected.
+///
+/// A shared-space (100.64/10) peer only counts as local when it reached a
+/// shared-space address of this PC too — the [`crate::network::play_refusal`]
+/// predicate: a CGNAT neighbour's address arrives on the LAN address (a
+/// forwarded guest port, or a router behind the ISP's NAT handing over its
+/// LAN address), and that peer is on the internet side of the NAT, not a
+/// Tailscale/LAN peer. Real Tailscale traffic arrives on the Tailscale
+/// address, so it is unaffected.
+pub(super) fn pairing_initiation_allowed(
+    peer: std::net::SocketAddr,
+    local: std::net::SocketAddr,
+) -> bool {
+    crate::network::peer_reach(peer) <= crate::network::Reach::Lan
+        && !(crate::network::shared_address_space(peer.ip())
+            && !crate::network::shared_address_space(local.ip()))
+}
+
 pub(super) async fn pair(
     State(h): State<Shared>,
     Extension(connection): Extension<Connection>,
@@ -18,7 +42,7 @@ pub(super) async fn pair(
             None,
         );
     }
-    match do_pair_peer(h, &args, connection.peer).await {
+    match do_pair_peer(h, &args, connection.peer, connection.local).await {
         Ok(fields) => xml(
             200,
             &fields
@@ -41,6 +65,88 @@ pub(super) async fn pair(
 pub(super) fn another_device_pairing(existing: Option<(&str, bool)>, certificate: &str) -> bool {
     existing.is_some_and(|(theirs, active)| active && theirs != certificate)
 }
+
+/// A device may try again while its old handler is still unwinding. The console,
+/// popup and cleanup all refer to the same single wait for both pairing methods.
+pub(super) struct PinGuard {
+    host: Shared,
+    device: String,
+    request_id: uuid::Uuid,
+}
+
+impl PinGuard {
+    pub(super) fn install(
+        h: &Shared,
+        id: &str,
+        pending: PendingPin,
+    ) -> Result<Self, (StatusCode, &'static str)> {
+        let mut pins = h.pins.lock().unwrap();
+        pins.retain(|_, p| p.created.elapsed() < Duration::from_secs(300));
+        // Recheck under the insertion lock: the earlier certificate check and
+        // removal of an unfinished handshake are separate from publication.
+        if another_device_pairing(
+            pins.get(id).map(|p| (p.certificate.as_str(), p.waiting())),
+            &pending.certificate,
+        ) {
+            return Err((StatusCode::CONFLICT, ANOTHER_DEVICE_PAIRING_MSG));
+        }
+        if pins.len() >= 32 && !pins.contains_key(id) {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "pairing request limit reached",
+            ));
+        }
+        if pins
+            .iter()
+            .filter(|(key, p)| key.as_str() != id && same_peer(p.address, pending.address))
+            .count()
+            >= 2
+        {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "pairing request limit reached for this address",
+            ));
+        }
+        let request_id = pending.request_id;
+        pins.insert(id.to_owned(), pending);
+        Ok(Self {
+            host: h.clone(),
+            device: id.to_owned(),
+            request_id,
+        })
+    }
+
+    pub(super) fn notify(&self, name: &str, peer: std::net::SocketAddr) {
+        if may_notify_peer(peer.ip(), Instant::now()) {
+            let (title, text) = crate::state::pairing_notice(name, peer.ip());
+            butterpollo_win_io::tray::notify_pairing(&self.device, &title, &text);
+        }
+        crate::state::maybe_show_pairing_popup(
+            &self.host,
+            &self.device,
+            self.request_id,
+            name,
+            peer,
+        );
+    }
+}
+
+impl Drop for PinGuard {
+    fn drop(&mut self) {
+        {
+            let mut pins = self.host.pins.lock().unwrap_or_else(|e| e.into_inner());
+            if pins
+                .get(&self.device)
+                .is_none_or(|p| p.request_id == self.request_id)
+            {
+                pins.remove(&self.device);
+                butterpollo_win_io::tray::pairing_request_ended(&self.device);
+            }
+        }
+        crate::state::dismiss_pairing_popup(Some(&self.request_id.to_string()));
+    }
+}
+
 /// How many tray pairing notices one peer (an IPv4 address or an IPv6 /64, which a whole home
 /// network may share) raises in [`NOTICE_WINDOW`]: enough for a request cancelled and tried again
 /// or a second device of the same network, few enough that a device asking again and again
@@ -95,13 +201,19 @@ pub async fn do_pair(
     args: &Args,
     peer: std::net::IpAddr,
 ) -> Result<Vec<(String, String)>> {
-    do_pair_peer(h, args, std::net::SocketAddr::new(peer, 0)).await
+    // Test support has no connection to take a local address from: the peer is
+    // taken to have arrived on one of this PC's addresses of its own kind, so
+    // the CGNAT-neighbour check is judged at the HTTP route, which passes the
+    // real `connection.local`.
+    let peer_addr = std::net::SocketAddr::new(peer, 0);
+    do_pair_peer(h, args, peer_addr, peer_addr).await
 }
 
 async fn do_pair_peer(
     h: Shared,
     args: &Args,
     peer_addr: std::net::SocketAddr,
+    local_addr: std::net::SocketAddr,
 ) -> Result<Vec<(String, String)>> {
     let peer = peer_addr.ip().to_canonical();
     let id = args.get("uniqueid").context("missing uniqueid")?.clone();
@@ -120,6 +232,9 @@ async fn do_pair_peer(
         bail!("pairing is disabled");
     }
     if args.get("phrase").is_some_and(|s| s == "getservercert") {
+        if !pairing_initiation_allowed(peer_addr, local_addr) {
+            bail!("pairing is only available from the local network");
+        }
         let text = args
             .get("clientcert")
             .context("missing client certificate")?;
@@ -140,12 +255,12 @@ async fn do_pair_peer(
         // Another device's request still waiting for its PIN, or in the
         // seconds of its handshake, is not replaced: the PIN typed for it
         // would reach this device instead.
-        let waiting = h.pins.lock().unwrap().get(&id).map(|p| {
-            (
-                p.certificate.clone(),
-                p.created.elapsed() < Duration::from_secs(300) && !p.sender.is_closed(),
-            )
-        });
+        let waiting = h
+            .pins
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|p| (p.certificate.clone(), p.waiting()));
         let handshaking = h.pairings.lock().unwrap().sessions.get(&id).map(|p| {
             (
                 p.certificate.clone(),
@@ -234,61 +349,14 @@ async fn do_pair_peer(
             ]);
         }
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let created = Instant::now();
-        {
-            let mut pins = h.pins.lock().unwrap();
-            pins.retain(|_, p| p.created.elapsed() < Duration::from_secs(300));
-            // Replacing an older request ends its wait for the PIN.
-            pins.remove(&id);
-            if pins.len() >= 32 {
-                bail!("pairing request limit reached");
-            }
-            if pins
-                .values()
-                .filter(|pending| same_peer(pending.address, peer))
-                .count()
-                >= 2
-            {
-                bail!("pairing request limit reached for this address");
-            }
-            pins.insert(
-                id.clone(),
-                PendingPin {
-                    name: name.clone(),
-                    certificate: certificate.clone(),
-                    address: peer,
-                    created,
-                    sender,
-                },
-            );
-        }
-        struct PinGuard {
-            h: Shared,
-            id: String,
-            created: Instant,
-        }
-        impl Drop for PinGuard {
-            fn drop(&mut self) {
-                // Only this request's entry: a newer request may have replaced it.
-                let mut pins = self.h.pins.lock().unwrap_or_else(|e| e.into_inner());
-                if pins.get(&self.id).is_none_or(|p| p.created == self.created) {
-                    pins.remove(&self.id);
-                    butterpollo_win_io::tray::pairing_request_ended(&self.id);
-                    crate::state::dismiss_pairing_popup(Some(&self.id));
-                }
-            }
-        }
-        let guard = PinGuard {
-            h: h.clone(),
-            id: id.clone(),
-            created,
-        };
+        let guard = PinGuard::install(
+            &h,
+            &id,
+            PendingPin::new(name.clone(), certificate.clone(), peer, sender),
+        )
+        .map_err(|(_, message)| anyhow::anyhow!(message))?;
         tracing::info!(client=%name,%peer,"Pairing PIN required in the web interface");
-        if may_notify(&mut NOTICES.lock().unwrap(), peer, Instant::now()) {
-            let (title, text) = crate::state::pairing_notice(&name, peer);
-            butterpollo_win_io::tray::notify_pairing(&id, &title, &text);
-        }
-        crate::state::maybe_show_pairing_popup(&h, &id, &name, peer_addr);
+        guard.notify(&name, peer_addr);
         let response = tokio::time::timeout(Duration::from_secs(300), receiver).await;
         drop(guard);
         let (pin, name, permission, approver) = response
@@ -336,101 +404,107 @@ async fn do_pair_peer(
     } else {
         bail!("unknown pairing phase")
     };
-    let mut pairings = h.pairings.lock().unwrap();
-    pairings.expire();
-    let p = pairings
-        .sessions
-        .get_mut(&id)
-        .context("no pending pairing")?;
-    if p.peer.is_some_and(|started| started != peer) {
-        bail!("this pairing was started from another address");
-    }
-    let result = (|| -> Result<Vec<(String, String)>> {
-        match &step {
-            Step::Challenge(challenge) => {
-                let response = p.client_challenge(&h.identity, challenge)?;
-                Ok(vec![
-                    ("paired".into(), "1".into()),
-                    ("challengeresponse".into(), hex::encode(response)),
-                ])
-            }
-            Step::Response(response) => {
-                let response = p.server_response(&h.identity, response)?;
-                Ok(vec![
-                    ("paired".into(), "1".into()),
-                    ("pairingsecret".into(), hex::encode(response)),
-                ])
-            }
-            Step::Secret(secret) if p.invite.is_some() => {
-                p.finish(secret)?;
-                finish_invite(&h, p, peer)
-            }
-            Step::Secret(secret) => {
-                p.finish(secret)?;
-                let mut state = h.paired.write().unwrap();
-                let perm = state.paired_device_permission(p.permission);
-                let extra = state.paired_device_extra(perm, p.permission);
-                let crate::pairing_approvals::Granted {
-                    perm,
-                    extra,
-                    approver,
-                } = crate::pairing_approvals::capped(&state, p.approver.as_deref(), perm, extra)?;
-                let uuid = uuid::Uuid::new_v4().to_string();
-                state
-                    .add(
-                        &h.paired_path,
-                        Client {
-                            name: p.name.clone(),
-                            cert: p.certificate.clone(),
-                            uuid: uuid.clone(),
-                            perm,
-                            enabled: true,
-                            extra,
-                        },
-                    )
-                    .map_err(|error| {
-                        // Moonlight hears only the generic words below.
-                        tracing::error!(error = %format!("{error:#}"), "a Moonlight device could not be saved");
-                        error.context(crate::pairing_approvals::NotSaved)
-                    })?;
-                drop(state);
-                tracing::info!(client=%p.name,"Client paired and saved");
-                let mut paired = serde_json::json!({"device": crate::webhooks::device(&uuid, &p.name), "transport": "moonlight"});
-                if let Some(approver) = &approver {
-                    crate::pairing_approvals::paired(&h, &id, approver, &p.name, peer);
-                    paired["approved_by"] = crate::webhooks::device(&approver.uuid, &approver.name);
-                } else {
-                    crate::pairing_approvals::paired_by_owner(&h, peer);
+    let result = tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>> {
+        let mut pairings = h.pairings.lock().unwrap();
+        pairings.expire();
+        let p = pairings
+            .sessions
+            .get_mut(&id)
+            .context("no pending pairing")?;
+        if p.peer.is_some_and(|started| started != peer) {
+            bail!("this pairing was started from another address");
+        }
+        let result = (|| -> Result<Vec<(String, String)>> {
+            match &step {
+                Step::Challenge(challenge) => {
+                    let response = p.client_challenge(&h.identity, challenge)?;
+                    Ok(vec![
+                        ("paired".into(), "1".into()),
+                        ("challengeresponse".into(), hex::encode(response)),
+                    ])
                 }
-                h.webhook("pairing.paired", paired);
-                let (title, text) = match &approver {
-                    Some(approver) => {
-                        crate::state::pairing_approved_notice(&approver.name, &p.name)
+                Step::Response(response) => {
+                    let response = p.server_response(&h.identity, response)?;
+                    Ok(vec![
+                        ("paired".into(), "1".into()),
+                        ("pairingsecret".into(), hex::encode(response)),
+                    ])
+                }
+                Step::Secret(secret) if p.invite.is_some() => {
+                    p.finish(secret)?;
+                    finish_invite(&h, p, peer)
+                }
+                Step::Secret(secret) => {
+                    p.finish(secret)?;
+                    let mut state = h.paired.write().unwrap();
+                    let perm = state.paired_device_permission(p.permission);
+                    let extra = state.paired_device_extra(perm, p.permission);
+                    let crate::pairing_approvals::Granted {
+                        perm,
+                        extra,
+                        approver,
+                    } = crate::pairing_approvals::capped(
+                        &state,
+                        p.approver.as_deref(),
+                        perm,
+                        extra,
+                    )?;
+                    let uuid = uuid::Uuid::new_v4().to_string();
+                    state
+                        .add(
+                            &h.paired_path,
+                            Client {
+                                name: p.name.clone(),
+                                cert: p.certificate.clone(),
+                                uuid: uuid.clone(),
+                                perm,
+                                enabled: true,
+                                extra,
+                            },
+                        )
+                        .map_err(|error| error.context(crate::pairing_approvals::NotSaved))?;
+                    drop(state);
+                    tracing::info!(client=%p.name,"Client paired and saved");
+                    let mut paired = serde_json::json!({"device": crate::webhooks::device(&uuid, &p.name), "transport": "moonlight"});
+                    if let Some(approver) = &approver {
+                        crate::pairing_approvals::paired(&h, &id, approver, &p.name, peer);
+                        paired["approved_by"] =
+                            crate::webhooks::device(&approver.uuid, &approver.name);
+                    } else {
+                        crate::pairing_approvals::paired_by_owner(&h, peer);
                     }
-                    None => (
-                        "Device paired".to_owned(),
-                        format!("{} can now stream from this PC.", p.name),
-                    ),
-                };
-                butterpollo_win_io::tray::notify(&title, &text);
-                Ok(vec![("paired".into(), "1".into())])
+                    h.webhook("pairing.paired", paired);
+                    Ok(vec![("paired".into(), "1".into())])
+                }
+            }
+        })();
+        if result.is_err() || matches!(step, Step::Secret(_)) {
+            pairings.sessions.remove(&id);
+        }
+        if let Err(error) = &result {
+            if let Some(revoked) = error.downcast_ref::<crate::pairing_approvals::ApproverRevoked>()
+            {
+                crate::pairing_approvals::approver_revoked(&h, &id, revoked.missing);
+            } else if error.is::<crate::pairing_approvals::NotSaved>() {
+                crate::pairing_approvals::not_saved(&h, &id);
+            } else {
+                // Any other step that fails still counts, malformed ones too: the PIN can
+                // be worked out from an earlier reply, so a device must not choose to fail
+                // in a way that costs it nothing.
+                crate::pairing_approvals::failed(&h, &id);
             }
         }
-    })();
-    if result.is_err() || matches!(step, Step::Secret(_)) {
-        pairings.sessions.remove(&id);
-    }
-    if let Err(error) = &result {
-        if let Some(revoked) = error.downcast_ref::<crate::pairing_approvals::ApproverRevoked>() {
-            crate::pairing_approvals::approver_revoked(&h, &id, revoked.missing);
-        } else if error.is::<crate::pairing_approvals::NotSaved>() {
-            crate::pairing_approvals::not_saved(&h, &id);
-        } else {
-            // Any other step that fails still counts, malformed ones too: the PIN can
-            // be worked out from an earlier reply, so a device must not choose to fail
-            // in a way that costs it nothing.
-            crate::pairing_approvals::failed(&h, &id);
-        }
+        result
+    })
+    .await
+    .context("pairing step stopped")?;
+    if let Err(error) = &result
+        && error.is::<crate::pairing_approvals::NotSaved>()
+    {
+        // Log on the async task (outside `spawn_blocking`) so both production and
+        // task-scoped test log subscribers record the underlying save error while
+        // Moonlight hears only the generic `NotSaved` wording.
+        tracing::error!(error = %format!("{error:#}"), "a Moonlight device could not be saved");
     }
     result
 }
@@ -455,9 +529,13 @@ pub(super) fn complete_invite_pairing(
     certificate: &str,
     peer: std::net::IpAddr,
 ) -> Result<()> {
+    let der = crypto::certificate_der(certificate)?;
     let mut state = h.paired.write().unwrap();
-    let same = |c: &&Client| c.cert.trim() == certificate.trim();
-    let existing = state.clients.iter().find(same).map(|c| c.uuid.clone());
+    let existing = state
+        .clients
+        .iter()
+        .find(|c| c.der().is_ok_and(|b| crypto::equal(&b, &der)))
+        .map(|c| c.uuid.clone());
     let uuid = existing
         .clone()
         .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -526,10 +604,6 @@ pub(super) fn complete_invite_pairing(
         "pairing.paired",
         serde_json::json!({"device": crate::webhooks::device(&uuid, name), "transport": "invite"}),
     );
-    butterpollo_win_io::tray::notify(
-        "Your invite was used",
-        &format!("{name} can join the game you play when you let it in."),
-    );
     Ok(())
 }
 
@@ -545,15 +619,20 @@ pub(super) async fn unpair(
         return xml(200, &[("unpaired", "0".into())], None);
     };
     // From either of its screens, the device goes, with both screens' streams.
-    let device = butterpollo_session::state::device_uuid(&client.uuid);
-    let removed = h.unpair_with_network_history(Some(device));
-    if let Err(e) = removed {
-        return xml(500, &[("unpaired", "0".into())], Some(e.to_string()));
+    let device = butterpollo_session::state::device_uuid(&client.uuid).to_owned();
+    let outcome = tokio::task::spawn_blocking(move || {
+        h.unpair_with_network_history(Some(&device))?;
+        end_device(&h, &device);
+        h.notify_webrtc_clients_changed();
+        release_device(&h, &device);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await;
+    match outcome {
+        Ok(Ok(())) => xml(200, &[("unpaired", "1".into())], None),
+        Ok(Err(e)) => xml(500, &[("unpaired", "0".into())], Some(e.to_string())),
+        Err(e) => xml(500, &[("unpaired", "0".into())], Some(e.to_string())),
     }
-    end_device(&h, device);
-    h.notify_webrtc_clients_changed();
-    release_device(&h, device);
-    xml(200, &[("unpaired", "1".into())], None)
 }
 
 #[cfg(test)]
@@ -592,11 +671,99 @@ mod notice_tests {
     }
 
     #[test]
+    fn legacy_pairing_initiation_is_local_network_only() {
+        use std::net::SocketAddr;
+        let addr = |text: &str| text.parse::<SocketAddr>().unwrap();
+        // This PC, a LAN address, carrier-grade NAT (Tailscale) reaching this
+        // PC's own shared-space address, and a unique-local IPv6 address may
+        // start a legacy pairing, as a stock LAN client does.
+        for (peer, local) in [
+            ("127.0.0.1:47984", "127.0.0.1:47984"),
+            ("192.168.4.20:5000", "192.168.4.69:47984"),
+            ("10.0.0.2:9", "10.0.0.1:47984"),
+            ("100.64.1.2:9", "100.64.1.1:47984"),
+            ("[::1]:9", "[::1]:47984"),
+            ("[fd00:1:2:3::1]:9", "[fd00::1]:47984"),
+        ] {
+            assert!(
+                pairing_initiation_allowed(addr(peer), addr(local)),
+                "{peer} on {local}"
+            );
+        }
+        // An internet peer may not: it would get the offline PIN oracle.
+        for (peer, local) in [
+            ("8.8.8.8:5000", "192.168.4.69:47984"),
+            ("203.0.113.9:47984", "192.168.4.69:47984"),
+            // A CGNAT neighbour is in the same 100.64/10 space by address, but
+            // arriving on this PC's LAN address puts it on the internet side
+            // of the NAT, not on the local network: refused like `/play`.
+            ("100.64.1.2:9", "192.168.4.69:47984"),
+            ("100.64.1.2:9", "127.0.0.1:47984"),
+        ] {
+            assert!(
+                !pairing_initiation_allowed(addr(peer), addr(local)),
+                "{peer} on {local}"
+            );
+        }
+    }
+
+    #[test]
     fn the_pairing_limits_count_an_ipv6_prefix_as_one_peer() {
         let ip = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
         assert!(same_peer(ip("fd00:1:2:3::1"), ip("fd00:1:2:3:ffff::2")));
         assert!(!same_peer(ip("fd00:1:2:3::1"), ip("fd00:1:2:4::1")));
         assert!(same_peer(ip("::ffff:10.0.0.2"), ip("10.0.0.2")));
         assert!(!same_peer(ip("10.0.0.2"), ip("10.0.0.3")));
+    }
+
+    #[test]
+    fn complete_invite_pairing_matches_existing_client_by_der_without_burning_invite() {
+        let f = crate::state::test_support::Fixture::new();
+        let identity = crypto::Identity::generate().unwrap();
+        let uuid = "paired-full-uuid";
+        f.host
+            .paired
+            .write()
+            .unwrap()
+            .add(
+                &f.host.paired_path,
+                Client {
+                    name: "Steam Deck".into(),
+                    cert: identity.certificate.clone(),
+                    uuid: uuid.into(),
+                    perm: u32::MAX,
+                    enabled: true,
+                    extra: Default::default(),
+                },
+            )
+            .unwrap();
+
+        let created = crate::invites::create(&f.host, None, None, None).unwrap();
+        let reformatted = format!(
+            "  {}\r\n",
+            identity.certificate.trim().replace('\n', "\r\n")
+        );
+        complete_invite_pairing(
+            &f.host,
+            created.id,
+            "Steam Deck Renamed",
+            &reformatted,
+            "127.0.0.1".parse().unwrap(),
+        )
+        .unwrap();
+
+        let paired = f.host.paired.read().unwrap();
+        assert_eq!(paired.clients.len(), 1);
+        assert_eq!(paired.clients[0].uuid, uuid);
+        assert_eq!(paired.clients[0].perm, u32::MAX);
+        assert!(
+            butterpollo_session::invites::invited_guest(&paired.clients[0]).is_none(),
+            "existing full client must not be marked as an invite guest"
+        );
+        drop(paired);
+        assert!(
+            crate::invites::revoke(&f.host, created.id),
+            "single-use invite must stay unspent when redeemed by an already-paired client"
+        );
     }
 }

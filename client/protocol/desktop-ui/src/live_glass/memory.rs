@@ -22,7 +22,9 @@ impl Stored {
     fn parse(text: &str) -> Stored {
         let mut stored = Stored::default();
         for line in text.lines() {
-            let Some((key, value)) = line.split_once('=') else { continue };
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
             match key.trim() {
                 "tier" => stored.tier = Tier::parse(value.trim()),
                 "probe_in_flight" => stored.guard.in_flight = value.trim() == "1",
@@ -54,24 +56,19 @@ pub struct Memory {
 }
 
 /// The file's name in the settings folder.
-pub const FILE: &str = "glass_probe.txt";
+#[cfg(test)]
+const FILE: &str = "glass_probe.txt";
 
 impl Memory {
-    /// The app's: `glass_probe.txt` in the settings folder.
-    pub fn in_config_dir() -> Memory {
-        match crate::config::config_dir() {
-            Ok(dir) => Memory::at(dir.join(FILE)),
-            Err(why) => {
-                eprintln!("nightjar: live glass remembers nothing between launches: {why}");
-                Memory::default()
-            }
-        }
-    }
-
     /// A file at `path`.
     pub fn at(path: PathBuf) -> Memory {
-        let stored = std::fs::read_to_string(&path).map(|text| Stored::parse(&text)).unwrap_or_default();
-        Memory { path: Some(path), stored }
+        let stored = std::fs::read_to_string(&path)
+            .map(|text| Stored::parse(&text))
+            .unwrap_or_default();
+        Memory {
+            path: Some(path),
+            stored,
+        }
     }
 
     /// Only in memory, starting from `stored`.
@@ -93,7 +90,10 @@ impl Memory {
         if let Some(path) = &self.path
             && let Err(why) = std::fs::write(path, self.stored.text())
         {
-            eprintln!("nightjar: live glass could not write {}: {why}", path.display());
+            eprintln!(
+                "nightjar: live glass could not write {}: {why}",
+                path.display()
+            );
         }
     }
 }
@@ -104,22 +104,37 @@ mod tests {
 
     #[test]
     fn the_state_reads_back_as_written() {
-        let stored = Stored { tier: Some(Tier::Live), guard: Guard::arm("7.0.0 windows direct3d11 10de:2c05 rev a1 driver 32.0.15.6614"), trips: 1 };
+        let stored = Stored {
+            tier: Some(Tier::Live),
+            guard: Guard::arm("7.0.0 windows direct3d11 10de:2c05 rev a1 driver 32.0.15.6614"),
+            trips: 1,
+        };
         assert_eq!(Stored::parse(&stored.text()), stored);
         // A file from before the trips were counted reads as none.
-        assert_eq!(Stored::parse("tier=\nprobe_in_flight=1\nfingerprint=fp\n").trips, 0);
+        assert_eq!(
+            Stored::parse("tier=\nprobe_in_flight=1\nfingerprint=fp\n").trips,
+            0
+        );
         assert_eq!(Stored::parse(""), Stored::default());
-        assert_eq!(Stored::parse("tier=nonsense\nprobe_in_flight=1\n").tier, None);
+        assert_eq!(
+            Stored::parse("tier=nonsense\nprobe_in_flight=1\n").tier,
+            None
+        );
     }
 
     #[test]
     fn a_file_keeps_the_guard_for_the_next_launch() {
-        let dir = std::env::temp_dir().join(format!("nightjar-glass-memory-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nightjar-glass-memory-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(FILE);
         let mut memory = Memory::at(path.clone());
         assert_eq!(memory.stored(), &Stored::default(), "no file yet");
-        memory.save(Stored { tier: None, guard: Guard::arm("fp"), trips: 0 });
+        memory.save(Stored {
+            tier: None,
+            guard: Guard::arm("fp"),
+            trips: 0,
+        });
         assert!(Memory::at(path.clone()).stored().guard.tripped("fp"));
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,8 +1,10 @@
 package com.limelight.binding.video;
 
-// Sizes for a stream that follows the phone's own resolution while it runs: a foldable opening
-// or closing, or a split-screen or desktop window being resized. A Rubylight 2.2 host changes
-// size on control message 0x5532 (protocol/core/src/control.rs) and answers with an IDR.
+/**
+ * Computes aligned stream dimensions, frame rates, crop boxes, and covering sizes for live
+ * stream resizes on foldables, split-screen, and desktop windows. A Rubylight host changes size
+ * on control message {@code 0x5532} ({@code protocol/core/src/control.rs}) and answers with an IDR.
+ */
 public final class StreamResizePolicy {
     // What the host accepts in 0x5532; it rejects anything else.
     public static final int MIN_DIMENSION = 256;

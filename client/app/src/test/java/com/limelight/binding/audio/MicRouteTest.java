@@ -223,4 +223,10 @@ public class MicRouteTest {
         org.junit.Assert.assertTrue(
                 com.limelight.mic.MicOnlyService.effectiveAllowBluetoothMic(MicRoute.InputMode.BUILTIN, true));
     }
+
+    @Test public void watchIsSynchronizedForConcurrentRegisterAndStop() throws Exception {
+        java.lang.reflect.Method watch = MicRoute.class.getDeclaredMethod("watch", Runnable.class);
+        org.junit.Assert.assertTrue("MicRoute.watch must be synchronized against stop()/releaseFailed()",
+                java.lang.reflect.Modifier.isSynchronized(watch.getModifiers()));
+    }
 }

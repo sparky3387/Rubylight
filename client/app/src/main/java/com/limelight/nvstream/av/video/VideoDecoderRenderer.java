@@ -3,6 +3,10 @@ package com.limelight.nvstream.av.video;
 import java.nio.Buffer;
 import java.nio.ByteBuffer;
 
+/**
+ * Abstract video decode and presentation contract bridging {@link MoonBridge} decode units,
+ * codec negotiation, HDR metadata, and host timing reports.
+ */
 public abstract class VideoDecoderRenderer {
     // The protocol setup callback carries whole FPS. Preserve a fractional launch rate separately
     // when the freshly discovered host supports it; renderers without pacing may ignore it.

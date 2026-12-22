@@ -1,0 +1,31 @@
+{
+  "available": true,
+  "state": "active",
+  "active": true,
+  "paused": false,
+  "awaiting_approval": false,
+  "killed": false,
+  "control_session_id": "spectator-1",
+  "agent_name": "MCP Computer Use",
+  "reason": "Inspecting desktop layout",
+  "actions_per_sec": 3,
+  "max_actions_per_sec": 10,
+  "panic_hotkey": "Ctrl+Alt+Esc",
+  "panic_hotkey_registered": true,
+  "spectator_isolated": true,
+  "cooldown_remaining_ms": 0,
+  "audit_tail": [
+    {
+      "timestamp_ms": 1795221890100,
+      "tool": "screen_capture",
+      "outcome": "allowed",
+      "summary": "1280x720 webp"
+    },
+    {
+      "timestamp_ms": 1795221890450,
+      "tool": "clipboard_set",
+      "outcome": "allowed",
+      "summary": "<redacted 18 bytes>"
+    }
+  ]
+}

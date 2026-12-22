@@ -114,7 +114,11 @@ fn each_remedy_goes_its_own_way() {
     };
     assert_eq!(
         doctor.step(Pick::Apply(on_host), MODE, TrialOffer::None),
-        Some(Step::HostApply)
+        Some(Step::HostApply(RemedyId::BitrateStepdown))
+    );
+    assert_eq!(
+        doctor.step(Pick::Apply(Remedy::WifiKeepAwake), MODE, TrialOffer::None),
+        Some(Step::HostApply(RemedyId::WifiKeepAwake))
     );
     assert_eq!(
         doctor.step(Pick::Apply(classic), MODE, TrialOffer::Try),
@@ -150,7 +154,7 @@ fn the_hosts_trial_is_undone_by_its_id_only_while_it_may_be() {
     };
     assert_eq!(
         doctor.step(Pick::UndoBitrate, MODE, TrialOffer::None),
-        Some(Step::HostUndo("t-3".into()))
+        Some(Step::HostUndo(RemedyId::BitrateStepdown, "t-3".into()))
     );
     assert!(!doctor.replaced());
     // The player changed the bitrate since: Undo would clobber it, so there is none.
@@ -158,6 +162,55 @@ fn the_hosts_trial_is_undone_by_its_id_only_while_it_may_be() {
     assert_eq!(doctor.host_trial(), None);
     assert!(doctor.replaced());
     assert_eq!(doctor.step(Pick::UndoBitrate, MODE, TrialOffer::None), None);
+}
+
+#[test]
+fn wifi_keepawake_trial_offers_apply_and_undo_independently_of_bitrate() {
+    let mut snap = snapshot(true, Vec::new());
+    snap.eligible_remedies.push(EligibleRemedy {
+        id: RemedyId::WifiKeepAwake,
+        configurable: true,
+        target_kbps: None,
+        reason: None,
+        message: None,
+    });
+    let mut doctor = DoctorV2 {
+        snapshot: Some(snap),
+        ..DoctorV2::default()
+    };
+    let can = doctor.abilities(TrialOffer::None, true, false, 40_000, false);
+    assert!(
+        can.wifi_keepawake && !can.bitrate,
+        "keep-awake stays offered even when automatic bitrate owns the bitrate"
+    );
+    let mut active_snap = snapshot(
+        true,
+        vec![ActiveTrial {
+            trial_id: "t-ka-1".into(),
+            remedy: RemedyId::WifiKeepAwake,
+            applied_value: 2,
+            previous_value: 0,
+            can_undo: true,
+        }],
+    );
+    active_snap.eligible_remedies.push(EligibleRemedy {
+        id: RemedyId::WifiKeepAwake,
+        configurable: false,
+        target_kbps: None,
+        reason: Some("already_active".into()),
+        message: None,
+    });
+    doctor.snapshot = Some(active_snap);
+    assert_eq!(doctor.host_keepawake_trial(), Some("t-ka-1"));
+    assert_eq!(
+        doctor.step(Pick::UndoWifiKeepAwake, MODE, TrialOffer::None),
+        Some(Step::HostUndo(RemedyId::WifiKeepAwake, "t-ka-1".into()))
+    );
+    assert!(
+        !doctor
+            .abilities(TrialOffer::None, false, false, 40_000, false)
+            .wifi_keepawake
+    );
 }
 
 #[test]
@@ -329,4 +382,45 @@ fn metalfx_is_judged_only_on_macos() {
         ActiveUpscaler::Sgsr1
     );
     assert_eq!(platform() == Platform::MacOs, cfg!(target_os = "macos"));
+}
+
+#[test]
+fn doctor_vrr_active_requires_effective_plan_vrr_without_fallback() {
+    use config::WindowMode;
+    assert!(doctor_vrr_active(
+        true,
+        false,
+        WindowMode::Fullscreen,
+        false,
+        false
+    ));
+    assert!(doctor_vrr_active(
+        true,
+        false,
+        WindowMode::Windowed,
+        true,
+        false
+    ));
+    assert!(doctor_vrr_active(
+        true,
+        false,
+        WindowMode::Windowed,
+        false,
+        true
+    ));
+    assert!(!doctor_vrr_active(
+        true,
+        false,
+        WindowMode::Windowed,
+        false,
+        false
+    ));
+    assert!(
+        !doctor_vrr_active(false, false, WindowMode::Fullscreen, true, false),
+        "fixed-refresh display with plan.vrr=false must not report VRR active in Stream Doctor"
+    );
+    assert!(
+        !doctor_vrr_active(true, true, WindowMode::Fullscreen, true, false),
+        "runtime VRR fallback must clear Stream Doctor VRR warnings"
+    );
 }

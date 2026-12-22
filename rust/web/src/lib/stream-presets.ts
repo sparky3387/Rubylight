@@ -1,5 +1,5 @@
-// The streaming presets: Lowest latency, Balanced and Reference quality. The
-// table is the host's own (rust/core/src/stream_presets.json). build.ps1 builds
+// Streaming presets come from the host table in
+// rust/core/media-policy/src/stream_presets.json. build.ps1 builds
 // a copy of rust/web, so the console keeps a byte-identical copy next to this
 // file, and a host test fails if they differ.
 import type { ConfigValue } from './api';

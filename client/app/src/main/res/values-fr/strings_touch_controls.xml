@@ -45,6 +45,5 @@
     <string name="library_import_controls_note">Disposition Nightjar, ou disposition de clavier et fichier de touches personnalisées Artemis</string>
     <string name="library_import_controls_title">Commandes pour %1$s</string>
     <string name="library_import_controls_replace">Remplacer les commandes à l’écran de ce jeu sur ce PC ?</string>
-    <string name="library_import_controls_saved">Commandes enregistrées. Elles s’afficheront lors du prochain streaming de ce jeu.</string>
     <string name="library_import_controls_error">Impossible de lire le fichier.</string>
 </resources>

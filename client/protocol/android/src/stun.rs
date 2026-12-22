@@ -14,18 +14,14 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_stun
     _: JClass,
     transaction: JByteArray,
 ) -> jbyteArray {
-    if transaction.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Ok(tx_bytes) = env.convert_byte_array(&transaction) else {
+    let Some(tx_bytes) = crate::bridge::byte_array_vec(&env, &transaction) else {
         return std::ptr::null_mut();
     };
     let Ok(tx): Result<[u8; 12], _> = tx_bytes.try_into() else {
         return std::ptr::null_mut();
     };
     let req = binding_request(&tx);
-    env.byte_array_from_slice(&req)
-        .map_or(std::ptr::null_mut(), |arr| arr.into_raw())
+    crate::bridge::new_byte_array(&env, &req)
 }
 
 #[unsafe(no_mangle)]
@@ -35,13 +31,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_stun
     response: JByteArray,
     transaction: JByteArray,
 ) -> jstring {
-    if response.is_null() || transaction.is_null() {
-        return std::ptr::null_mut();
-    }
-    let Ok(resp_bytes) = env.convert_byte_array(&response) else {
+    let Some(resp_bytes) = crate::bridge::byte_array_vec(&env, &response) else {
         return std::ptr::null_mut();
     };
-    let Ok(tx_bytes) = env.convert_byte_array(&transaction) else {
+    let Some(tx_bytes) = crate::bridge::byte_array_vec(&env, &transaction) else {
         return std::ptr::null_mut();
     };
     let Ok(tx): Result<[u8; 12], _> = tx_bytes.try_into() else {

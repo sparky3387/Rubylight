@@ -289,8 +289,14 @@ fn mouse_packet_and_tick_steps_match_java_semantics() {
 
     assert_eq!(MOUSE_EMULATION_REPORT_PERIOD_MS, 10);
     assert!((MOUSE_EMULATION_TIME_COMPENSATION - 0.2).abs() < 1e-6);
-    assert_eq!(clamp_mouse_sensitivity_percent(5), MIN_MOUSE_SENSITIVITY_PERCENT);
-    assert_eq!(clamp_mouse_sensitivity_percent(500), MAX_MOUSE_SENSITIVITY_PERCENT);
+    assert_eq!(
+        clamp_mouse_sensitivity_percent(5),
+        MIN_MOUSE_SENSITIVITY_PERCENT
+    );
+    assert_eq!(
+        clamp_mouse_sensitivity_percent(500),
+        MAX_MOUSE_SENSITIVITY_PERCENT
+    );
     assert_eq!(clamp_mouse_sensitivity_percent(135), 135);
 
     let t_right = mouse_tick_step(0x7FFE, 0, 0, -0x7FFE, ScrollStick::Right, 0, 100);
@@ -377,7 +383,8 @@ fn usb_steer_menu_steps_triggers_and_closes_on_guide_or_menu_combo() {
 
     // Opening the menu via Guide hold leaves SPECIAL still down on the first report: releasing it
     // does not immediately close the menu, and an already-held LT does not step.
-    let (clear, _, count) = states.steer_menu_with_triggers(2, button::SPECIAL, 0.8, 0.0, MENU_COMBO_MASK);
+    let (clear, _, count) =
+        states.steer_menu_with_triggers(2, button::SPECIAL, 0.8, 0.0, MENU_COMBO_MASK);
     assert!(clear);
     assert_eq!(count, 0);
     let (_, _, count) = states.steer_menu_with_triggers(2, 0, 0.1, 0.0, MENU_COMBO_MASK);
@@ -393,15 +400,18 @@ fn usb_steer_menu_steps_triggers_and_closes_on_guide_or_menu_combo() {
     assert_eq!(&keys[..count], &[keycode::BUTTON_L2]);
 
     // A fresh Guide press-and-release inside the menu emits BUTTON_MODE to close it.
-    let (_, _, count) = states.steer_menu_with_triggers(2, button::SPECIAL, 0.0, 0.0, MENU_COMBO_MASK);
+    let (_, _, count) =
+        states.steer_menu_with_triggers(2, button::SPECIAL, 0.0, 0.0, MENU_COMBO_MASK);
     assert_eq!(count, 0);
     let (_, keys, count) = states.steer_menu_with_triggers(2, 0, 0.0, 0.0, MENU_COMBO_MASK);
     assert_eq!(&keys[..count], &[keycode::BUTTON_MODE]);
 
     // Pressing MENU_COMBO_MASK suppresses LB/RB tile hotkeys and closes once released.
-    let (_, _, count) = states.steer_menu_with_triggers(2, button::PLAY | button::LB, 0.0, 0.0, MENU_COMBO_MASK);
+    let (_, _, count) =
+        states.steer_menu_with_triggers(2, button::PLAY | button::LB, 0.0, 0.0, MENU_COMBO_MASK);
     assert_eq!(count, 0, "LB in a Start chord does not fire a tile hotkey");
-    let (_, _, count) = states.steer_menu_with_triggers(2, MENU_COMBO_MASK, 0.0, 0.0, MENU_COMBO_MASK);
+    let (_, _, count) =
+        states.steer_menu_with_triggers(2, MENU_COMBO_MASK, 0.0, 0.0, MENU_COMBO_MASK);
     assert_eq!(count, 0);
     let (_, keys, count) = states.steer_menu_with_triggers(2, 0, 0.0, 0.0, MENU_COMBO_MASK);
     assert_eq!(&keys[..count], &[keycode::BUTTON_MODE]);
@@ -414,15 +424,41 @@ fn chosen_menu_combo_arms_and_closes_a_steered_menu() {
     let mask = menu_combo_mask("lb_rb_x_y", "off");
     assert_eq!(mask, button::LB | button::RB | button::X | button::Y);
     assert_eq!(menu_combo_mask("unset", "off"), 0, "Unset is no combo");
-    assert_eq!(menu_combo_mask("start_select_lb_rb", "off"), MENU_COMBO_MASK, "the default, as before the setting");
+    assert_eq!(
+        menu_combo_mask("start_select_lb_rb", "off"),
+        MENU_COMBO_MASK,
+        "the default, as before the setting"
+    );
     assert_eq!(menu_combo_mask("", "off"), MENU_COMBO_MASK);
-    assert_eq!(menu_combo_mask("start_select", "off"), button::PLAY | button::BACK);
-    assert_eq!(menu_combo_mask("lb_rb_a_b", "lb_rb_a_b"), 0, "the quit combo wins");
-    assert!(should_arm_menu_combo_with(mask, mask) && should_arm_menu_combo_with(MENU_COMBO_MASK, MENU_COMBO_MASK));
-    assert!(!should_arm_menu_combo_with(MENU_COMBO_MASK, mask), "the chosen combo replaces the default one");
-    assert!(should_arm_menu_combo_with(MENU_START_SELECT_MASK, MENU_START_SELECT_MASK));
-    assert!(!should_arm_menu_combo_with(MENU_COMBO_MASK, MENU_START_SELECT_MASK), "exactly the combo");
-    assert!(!should_arm_menu_combo_with(MENU_COMBO_MASK, 0), "Unset arms nothing");
+    assert_eq!(
+        menu_combo_mask("start_select", "off"),
+        button::PLAY | button::BACK
+    );
+    assert_eq!(
+        menu_combo_mask("lb_rb_a_b", "lb_rb_a_b"),
+        0,
+        "the quit combo wins"
+    );
+    assert!(
+        should_arm_menu_combo_with(mask, mask)
+            && should_arm_menu_combo_with(MENU_COMBO_MASK, MENU_COMBO_MASK)
+    );
+    assert!(
+        !should_arm_menu_combo_with(MENU_COMBO_MASK, mask),
+        "the chosen combo replaces the default one"
+    );
+    assert!(should_arm_menu_combo_with(
+        MENU_START_SELECT_MASK,
+        MENU_START_SELECT_MASK
+    ));
+    assert!(
+        !should_arm_menu_combo_with(MENU_COMBO_MASK, MENU_START_SELECT_MASK),
+        "exactly the combo"
+    );
+    assert!(
+        !should_arm_menu_combo_with(MENU_COMBO_MASK, 0),
+        "Unset arms nothing"
+    );
     assert!(!should_arm_menu_combo_with(button::LB | button::RB, mask));
 
     let mut states = UsbInputStates::default();
@@ -452,7 +488,11 @@ fn chosen_menu_combo_arms_and_closes_a_steered_menu() {
     let _ = states.steer_menu_with_triggers(6, 0, 0.0, 0.0, mask);
     let _ = states.steer_menu_with_triggers(6, MENU_COMBO_MASK, 0.0, 0.0, mask);
     let (_, keys, count) = states.steer_menu_with_triggers(6, 0, 0.0, 0.0, mask);
-    assert!(!keys[..count].contains(&keycode::BUTTON_MODE), "{:?}", &keys[..count]);
+    assert!(
+        !keys[..count].contains(&keycode::BUTTON_MODE),
+        "{:?}",
+        &keys[..count]
+    );
 }
 
 #[test]
@@ -475,7 +515,10 @@ fn android_menu_and_quit_combos_are_mutually_exclusive() {
     ];
 
     // Android defaults: Start+Select+LB+RB opens the Control Center and quit is off.
-    assert_eq!(menu_combo_mask("start_select_lb_rb", "off"), MENU_COMBO_MASK);
+    assert_eq!(
+        menu_combo_mask("start_select_lb_rb", "off"),
+        MENU_COMBO_MASK
+    );
     assert_eq!(quit_combo_mask("off"), 0);
 
     // Inactive/invalid quit strings never suppress the menu combo, even if both strings match.

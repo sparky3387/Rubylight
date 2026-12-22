@@ -254,6 +254,53 @@ fn client_area(window: usize) -> Option<(POINT, (i32, i32))> {
     ))
 }
 
+/// How often an unchanged WGC surface refreshes its client-area crop via DWM
+/// (`DwmGetWindowAttribute` ALPC RPC), catching menu/border/minimize changes
+/// without per-frame cross-process calls.
+const CLIENT_CROP_REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Caches a window's client-area crop keyed by WGC surface dimensions so
+/// steady-state frames avoid per-frame `DwmGetWindowAttribute` ALPC RPCs,
+/// refreshing immediately when surface dimensions change or after
+/// `CLIENT_CROP_REFRESH`.
+#[derive(Default)]
+pub(crate) struct ClientCropCache {
+    cached: Option<((u32, u32), Option<Crop>, std::time::Instant)>,
+}
+
+impl ClientCropCache {
+    pub(crate) fn clear(&mut self) {
+        self.cached = None;
+    }
+
+    pub(crate) fn get_or_update(&mut self, window: usize, surface: (u32, u32)) -> Option<Crop> {
+        self.get_or_update_with(
+            window,
+            surface,
+            std::time::Instant::now(),
+            window_client_box,
+        )
+    }
+
+    fn get_or_update_with(
+        &mut self,
+        window: usize,
+        surface: (u32, u32),
+        now: std::time::Instant,
+        measure: impl FnOnce(usize, (u32, u32)) -> Option<Crop>,
+    ) -> Option<Crop> {
+        if let Some((cached_surface, cached_crop, at)) = self.cached
+            && cached_surface == surface
+            && now.saturating_duration_since(at) < CLIENT_CROP_REFRESH
+        {
+            return cached_crop;
+        }
+        let crop = measure(window, surface);
+        self.cached = Some((surface, crop, now));
+        crop
+    }
+}
+
 /// The client area's box in a Windows Graphics Capture frame of window
 /// `window` and `surface` pixels. None when it cannot be read (a closed or
 /// minimised window) or is empty, so the whole frame is used.

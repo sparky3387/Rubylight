@@ -209,6 +209,12 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
     private static final long STOP_JOIN_TIMEOUT_MS = READ_TIMEOUT_MS + 500L;
     private static final long FAST_FAIL_THRESHOLD_MS = 500L;
     private static final int MAX_OUTPUT_QUEUE = 32;
+    private static final int HAPTIC_POOL_SIZE = 16;
+
+    private static final class HapticSlot {
+        final byte[] data = new byte[FEATURE_REPORT_SIZE];
+        int len;
+    }
 
     static final float ACCEL_SCALE = 9.807f / 16384.0f;
     static final float GYRO_SCALE = 1000.0f / 16384.0f;
@@ -219,6 +225,8 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
     private final Object usbWriteLock = new Object();
     private final Object outputLock = new Object();
     private final ArrayDeque<Runnable> outputQueue = new ArrayDeque<>();
+    private final ArrayDeque<HapticSlot> hapticQueue = new ArrayDeque<>(HAPTIC_POOL_SIZE);
+    private final ArrayDeque<HapticSlot> freeHapticSlots = new ArrayDeque<>(HAPTIC_POOL_SIZE);
     private final AtomicBoolean stopQueued = new AtomicBoolean(false);
     private final java.util.concurrent.CountDownLatch closeLatch = new java.util.concurrent.CountDownLatch(1);
 
@@ -248,6 +256,9 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
         this.device = device;
         this.connection = connection;
         this.linked = !isPuckDevice(device.getVendorId(), device.getProductId());
+        for (int i = 0; i < HAPTIC_POOL_SIZE; i++) {
+            freeHapticSlots.add(new HapticSlot());
+        }
     }
 
     public int getUsbDeviceId() {
@@ -912,13 +923,24 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
         }
     }
 
+    private void clearHapticQueueLocked() {
+        while (!hapticQueue.isEmpty()) {
+            HapticSlot slot = hapticQueue.pollFirst();
+            if (freeHapticSlots.size() < HAPTIC_POOL_SIZE) {
+                freeHapticSlots.addLast(slot);
+            }
+        }
+    }
+
     private void outputLoop() {
         long lastRumbleNs = 0L;
+        byte[] hapticScratch = new byte[FEATURE_REPORT_SIZE];
         while (!stopped && !Thread.currentThread().isInterrupted()) {
             Runnable next = null;
+            int hapticLen = 0;
             byte[] rumbleReport = null;
             synchronized (outputLock) {
-                while (!stopped && outputQueue.isEmpty() && !rumblePending) {
+                while (!stopped && outputQueue.isEmpty() && hapticQueue.isEmpty() && !rumblePending) {
                     boolean keepRumbling = linked && !steamHapticActive && (rumbleLow != 0 || rumbleHigh != 0);
                     if (keepRumbling) {
                         long refreshNs = Math.max(1L, rumbleRefreshMs) * 1_000_000L;
@@ -945,7 +967,14 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
                 if (stopped) {
                     return;
                 }
-                if (!outputQueue.isEmpty()) {
+                if (!hapticQueue.isEmpty()) {
+                    HapticSlot slot = hapticQueue.pollFirst();
+                    hapticLen = slot.len;
+                    System.arraycopy(slot.data, 0, hapticScratch, 0, hapticLen);
+                    if (freeHapticSlots.size() < HAPTIC_POOL_SIZE) {
+                        freeHapticSlots.addLast(slot);
+                    }
+                } else if (!outputQueue.isEmpty()) {
                     next = outputQueue.pollFirst();
                 } else if (rumblePending) {
                     rumblePending = false;
@@ -954,7 +983,11 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
                     }
                 }
             }
-            if (next != null) {
+            if (hapticLen > 0) {
+                if (linked) {
+                    sendHapticReport(hapticScratch, hapticLen, false);
+                }
+            } else if (next != null) {
                 if (linked) {
                     next.run();
                 }
@@ -965,19 +998,6 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
                 }
             }
         }
-    }
-
-    /** Re-queries hardware attributes synchronously (USB worker / tests only). */
-    byte[] refreshAttributesBlocking(byte controllerNumber) {
-        if (stopped) {
-            return null;
-        }
-        byte[] fresh = queryAttributes(controllerNumber);
-        if (hasValidAttributes(fresh)) {
-            cachedAttributes = fresh;
-            return fresh.clone();
-        }
-        return readSteamAttributesPacket(controllerNumber);
     }
 
     private byte[] queryAttributes(byte controllerNumber) {
@@ -1057,16 +1077,20 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
     }
 
     private void sendHapticSync(byte[] report) {
-        sendHapticReport(report, false);
+        sendHapticReport(report, report != null ? report.length : 0, false);
     }
 
     private void sendHapticReport(byte[] report, boolean allowWhileStopping) {
+        sendHapticReport(report, report != null ? report.length : 0, allowWhileStopping);
+    }
+
+    private void sendHapticReport(byte[] report, int reportLength, boolean allowWhileStopping) {
         synchronized (usbWriteLock) {
-            if ((!allowWhileStopping && stopped) || closed || hidInterface == null) {
+            if ((!allowWhileStopping && stopped) || closed || hidInterface == null || report == null || reportLength <= 0) {
                 return;
             }
             if (outEndpoint != null) {
-                connection.bulkTransfer(outEndpoint, report, report.length, USB_TIMEOUT_MS);
+                connection.bulkTransfer(outEndpoint, report, reportLength, USB_TIMEOUT_MS);
             } else {
                 connection.controlTransfer(
                         USB_REQ_TYPE_CLASS_IF_OUT,
@@ -1074,7 +1098,7 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
                         HID_RT_OUTPUT | (report[0] & 0xFF),
                         hidInterface.getId(),
                         report,
-                        report.length,
+                        reportLength,
                         USB_TIMEOUT_MS);
             }
         }
@@ -1086,7 +1110,7 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
             return;
         }
         int expected = hapticReportSize(report[0]);
-        if (expected == 0 || report.length != expected) {
+        if (expected == 0 || report.length != expected || report.length > FEATURE_REPORT_SIZE) {
             return;
         }
         synchronized (outputLock) {
@@ -1097,9 +1121,20 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
             rumbleLow = 0;
             rumbleHigh = 0;
             rumblePending = false;
+            HapticSlot slot;
+            if (hapticQueue.size() >= MAX_OUTPUT_QUEUE) {
+                slot = hapticQueue.pollFirst();
+            } else {
+                slot = freeHapticSlots.pollFirst();
+                if (slot == null) {
+                    slot = new HapticSlot();
+                }
+            }
+            System.arraycopy(report, 0, slot.data, 0, report.length);
+            slot.len = report.length;
+            hapticQueue.addLast(slot);
+            outputLock.notify();
         }
-        byte[] copy = report.clone();
-        enqueueOutput(() -> sendHapticSync(copy), true);
     }
 
     @Override
@@ -1259,6 +1294,7 @@ public class SteamController2026Driver extends AbstractSteamController2026Driver
             rumbleHigh = 0;
             rumblePending = false;
             outputQueue.clear();
+            clearHapticQueueLocked();
             outputLock.notify();
         }
         forgetTouches();

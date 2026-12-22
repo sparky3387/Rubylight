@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- A PC card on a TV: four 296dp cells (the 276dp card and its 10dp glow on each side) fill the 1184dp a TV leaves inside its
-         overscan; AdaptiveGridView and pc_grid_cards use the cell. -->
+    <!-- The PC grid's minimum cell width includes room for the focus ring on each side. -->
     <dimen name="tile_glow">10dp</dimen>
     <dimen name="tile_glow_back">-10dp</dimen>
     <dimen name="tile_height">272dp</dimen>
@@ -9,7 +8,9 @@
     <dimen name="tile_screen">204dp</dimen>
     <dimen name="tile_glyph">60dp</dimen>
     <dimen name="tile_pad_top">26dp</dimen>
+    <dimen name="tile_pad_bottom">0dp</dimen>
     <dimen name="tile_name_top">18dp</dimen>
+    <integer name="tile_name_lines">1</integer>
     <!-- The text stack (name, status and update lines) at font scale 1: a larger font scale grows the card by the stack's growth. -->
     <dimen name="tile_text_stack">80dp</dimen>
     <!-- The gap between groups in a phone's list of PCs. -->

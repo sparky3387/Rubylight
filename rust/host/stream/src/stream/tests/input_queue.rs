@@ -445,6 +445,38 @@ fn queue_input_coalesces_interleaved_mouse_imu_and_gamepad_without_reordering_cl
     assert_eq!(click_queue.len(), 3);
     assert_eq!(click_queue[0], input::Input::Relative { x: 5, y: 0 });
     assert_eq!(click_queue[2], input::Input::Relative { x: 7, y: 0 });
+
+    // Same-controller touch ordering remains strict: Controller must not coalesce across
+    // ControllerTouch for the same controller (nightjar#395), while other controllers stay independent.
+    let mut touch_queue = Vec::new();
+    let pad = |id, lx| input::Input::Controller {
+        id,
+        active: 0b11,
+        buttons: 0,
+        left_trigger: 0,
+        right_trigger: 0,
+        sticks: [lx, 0, 0, 0],
+    };
+    let touch_up = |id| input::Input::ControllerTouch {
+        id,
+        event: 2,
+        touchpad: 1,
+        pointer: 1,
+        x: 0.6,
+        y: 0.5,
+        pressure: 0.0,
+    };
+    assert!(queue_input(&mut touch_queue, pad(0, 4000)));
+    assert!(queue_input(&mut touch_queue, touch_up(0)));
+    assert!(queue_input(&mut touch_queue, pad(0, 6000)));
+    assert_eq!(touch_queue, vec![pad(0, 4000), touch_up(0), pad(0, 6000)]);
+
+    // A different controller's touch does not block controller 0 coalescing.
+    let mut other_pad_queue = Vec::new();
+    assert!(queue_input(&mut other_pad_queue, pad(0, 4000)));
+    assert!(queue_input(&mut other_pad_queue, touch_up(1)));
+    assert!(queue_input(&mut other_pad_queue, pad(0, 6000)));
+    assert_eq!(other_pad_queue, vec![pad(0, 6000), touch_up(1)]);
 }
 #[test]
 fn keyboard_and_mouse_go_on_while_the_controllers_wait_and_theirs_is_held() {
@@ -505,19 +537,19 @@ fn an_injector_without_controllers_retries_on_its_interval_and_replays_what_wait
     wait.hold(&mut inputs);
     assert_eq!(inputs, [moved]);
     let mut tries = 0;
-    let none = wait.retry(after(50), || {
+    let none = wait.retry(after(12), || {
         tries += 1;
         Ok(())
     });
     assert!(none.is_none());
     assert_eq!(tries, 0, "not before the interval");
-    let refused = wait.retry(after(100), || {
+    let refused = wait.retry(after(25), || {
         tries += 1;
         anyhow::bail!("the previous stream's controllers are closing")
     });
     assert!(refused.is_none());
-    assert_eq!(wait.retry_at(), Some(after(200)));
-    let held = wait.retry(after(200), || {
+    assert_eq!(wait.retry_at(), Some(after(50)));
+    let held = wait.retry(after(50), || {
         tries += 1;
         Ok(())
     });

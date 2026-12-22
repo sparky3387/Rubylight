@@ -226,6 +226,9 @@ struct Transfer {
 }
 #[derive(Default)]
 struct Link {
+    /// Monotonic client connection generation; incremented on each accepted client so
+    /// in-flight replies prepared for a previous client are never written to a newer one.
+    generation: u64,
     /// Whether the client imported the device and URBs flow.
     imported: bool,
     /// When the client first asked for an IN transfer on a non-control endpoint since it
@@ -256,9 +259,10 @@ impl Link {
 struct Shared<D> {
     device: Mutex<D>,
     link: Mutex<Link>,
-    /// The connected client's write socket, locked only for socket I/O after `device`
-    /// and `link` are dropped so a 1 s blocking TCP write never stalls device mutations.
-    writer: Mutex<Option<TcpStream>>,
+    /// The connected client's write socket and its [`Link::generation`], locked only for
+    /// socket I/O after `device` and `link` are dropped so a 1 s blocking TCP write never
+    /// stalls device mutations and stale replies never cross client generations.
+    writer: Mutex<Option<(u64, TcpStream)>>,
     wake: Condvar,
     stop: AtomicBool,
     period: Duration,
@@ -267,25 +271,30 @@ struct Shared<D> {
     late: Duration,
 }
 impl<D> Shared<D> {
-    fn send(&self, b: &[u8]) {
-        self.send_batch(std::slice::from_ref(&b));
+    fn send(&self, generation: u64, b: &[u8]) {
+        self.send_batch(generation, std::slice::from_ref(&b));
     }
-    fn send_batch<B: AsRef<[u8]>>(&self, replies: &[B]) {
+    fn send_batch<B: AsRef<[u8]>>(&self, generation: u64, replies: &[B]) {
         if replies.is_empty() {
             return;
         }
         let mut writer = self.writer.lock().unwrap();
-        let Some(stream) = writer.as_mut() else {
+        let Some((current, stream)) = writer.as_mut() else {
             return;
         };
+        if *current != generation {
+            return;
+        }
         for b in replies {
             if stream.write_all(b.as_ref()).is_err() {
                 let _ = stream.shutdown(Shutdown::Both);
                 *writer = None;
                 drop(writer);
                 let mut link = self.link.lock().unwrap();
-                link.imported = false;
-                link.polled = None;
+                if link.generation == generation {
+                    link.imported = false;
+                    link.polled = None;
+                }
                 return;
             }
         }
@@ -430,7 +439,7 @@ impl<D: Device> Drop for Export<D> {
             link.imported = false;
             link.polled = None;
         }
-        if let Some(stream) = self.shared.writer.lock().unwrap().take() {
+        if let Some((_, stream)) = self.shared.writer.lock().unwrap().take() {
             let _ = stream.shutdown(Shutdown::Both);
         }
         self.shared.wake.notify_all();

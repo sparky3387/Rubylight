@@ -27,8 +27,16 @@ pub fn open_interface(guid: GUID) -> Result<HANDLE> {
             let detail = data.as_mut_ptr() as *mut SP_DEVICE_INTERFACE_DETAIL_DATA_W;
             (*detail).cbSize = size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
             SetupDiGetDeviceInterfaceDetailW(set, &interface, Some(detail), size, None, None)?;
+            let path_ptr = data
+                .as_ptr()
+                .cast::<u8>()
+                .add(std::mem::offset_of!(
+                    SP_DEVICE_INTERFACE_DETAIL_DATA_W,
+                    DevicePath
+                ))
+                .cast::<u16>();
             Ok(CreateFileW(
-                PCWSTR((*detail).DevicePath.as_ptr()),
+                PCWSTR(path_ptr),
                 GENERIC_READ.0 | GENERIC_WRITE.0,
                 FILE_SHARE_READ | FILE_SHARE_WRITE,
                 None,
@@ -85,44 +93,85 @@ pub(in crate::input) struct Slot(u16);
 pub(super) static STRANDED: std::sync::Mutex<BTreeSet<u16>> =
     std::sync::Mutex::new(BTreeSet::new());
 
-/// Unplugs stranded slots until the driver refuses the handle, freeing any removed slots.
+/// Unplugs stranded slots without holding [`SLOTS`] or [`STRANDED`] across driver calls,
+/// stopping on the first refused handle and returning any still-stranded slots to [`STRANDED`].
 pub(super) fn reclaim_until_lost(
-    slots: &mut [bool; 16],
+    slots: &std::sync::Mutex<[bool; 16]>,
     mut unplug: impl FnMut(u32) -> Result<()>,
 ) -> Option<anyhow::Error> {
-    let mut lost = None;
-    STRANDED.lock().unwrap().retain(|&global| {
-        if lost.is_some() {
-            return true;
+    struct ReturnStranded<'a> {
+        pending: &'a mut BTreeSet<u16>,
+        reclaimed: Vec<u16>,
+    }
+    impl Drop for ReturnStranded<'_> {
+        fn drop(&mut self) {
+            for global in self.reclaimed.drain(..) {
+                self.pending.remove(&global);
+            }
+            if !self.pending.is_empty() {
+                STRANDED
+                    .lock()
+                    .unwrap()
+                    .extend(self.pending.iter().copied());
+            }
         }
+    }
+
+    let mut pending = std::mem::take(&mut *STRANDED.lock().unwrap());
+    if pending.is_empty() {
+        return None;
+    }
+    let snapshot: Vec<u16> = pending.iter().copied().collect();
+    let mut guard = ReturnStranded {
+        pending: &mut pending,
+        reclaimed: Vec::new(),
+    };
+    let mut lost = None;
+    for global in snapshot {
         match unplug(u32::from(global)) {
             Ok(()) => {
                 tracing::info!(
                     slot = global,
                     "a virtual controller left by an earlier session was removed"
                 );
-                slots[global as usize] = false;
-                false
+                slots.lock().unwrap()[global as usize] = false;
+                guard.reclaimed.push(global);
             }
             Err(error) => {
                 if gamepad_backend::driver_lost(&error) {
                     lost = Some(error);
-                } else {
+                    break;
+                }
+                // The VHF driver returns `STATUS_NOT_FOUND` (`ERROR_NOT_FOUND`) only when
+                // the slot is already `SlotState::Empty` (another live handle's slot returns
+                // `AccessDenied`), so the slot was already released when the previous handle closed.
+                let already_empty = error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<windows::core::Error>()
+                        .is_some_and(|e| e.code() == ERROR_NOT_FOUND.to_hresult())
+                });
+                if already_empty {
                     tracing::debug!(
                         slot = global,
-                        error = format!("{error:#}"),
-                        "a virtual controller left by an earlier session still will not unplug"
+                        "stranded virtual controller slot is already empty in driver; reclaiming"
                     );
+                    slots.lock().unwrap()[global as usize] = false;
+                    guard.reclaimed.push(global);
+                    continue;
                 }
-                true
+                tracing::debug!(
+                    slot = global,
+                    error = format!("{error:#}"),
+                    "a virtual controller left by an earlier session still will not unplug"
+                );
             }
         }
-    });
+    }
     lost
 }
 
 #[cfg(test)]
-pub(super) fn reclaim(slots: &mut [bool; 16], unplug: impl FnMut(u32) -> Result<()>) {
+pub(super) fn reclaim(slots: &std::sync::Mutex<[bool; 16]>, unplug: impl FnMut(u32) -> Result<()>) {
     let _ = reclaim_until_lost(slots, unplug);
 }
 
@@ -195,6 +244,7 @@ pub(super) fn device_removed(error: &anyhow::Error) -> bool {
 
 impl Drop for Gamepads {
     fn drop(&mut self) {
+        self.cancel_all_attaches();
         self.wait_detach(None);
         if self.lost {
             // Closing the refused handle releases its pads without stranding slots.

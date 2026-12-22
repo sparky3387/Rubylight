@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Settings' glass: inflated from the full-size context so that a TV's compact Settings keeps the tabs of the other pages.
-     PageChrome places the tabs for the form factor; search closes the top row, or stands beside a phone's tab bar. -->
+     PageChrome places the tabs for the form factor; search closes the top row, or stands beside a phone's tab bar.
+     The search action is a flat neutral capsule with a visible label on wide screens and an icon on phones. -->
 <merge xmlns:android="http://schemas.android.com/apk/res/android" xmlns:app="http://schemas.android.com/apk/res-auto">
     <LinearLayout android:id="@+id/settings_chrome" android:layout_width="match_parent" android:layout_height="wrap_content"
         android:orientation="vertical" android:clipToPadding="false" android:clipChildren="false"
@@ -9,11 +10,20 @@
         <LinearLayout android:id="@+id/settings_top_row" android:layout_width="match_parent" android:layout_height="wrap_content"
             android:orientation="horizontal" android:gravity="center_vertical" android:clipChildren="false" android:clipToPadding="false">
             <Space android:layout_width="0dp" android:layout_height="0dp" android:layout_weight="1" />
-            <com.limelight.ui.GlassSurface android:id="@+id/settings_search_button" android:layout_width="@dimen/glass_capsule" android:layout_height="@dimen/glass_capsule"
+            <com.limelight.ui.GlassSurface android:id="@+id/settings_search_button" android:layout_width="wrap_content" android:layout_height="@dimen/glass_capsule"
+                android:minWidth="@dimen/glass_capsule" android:paddingStart="14dp" android:paddingEnd="16dp"
+                android:background="@drawable/settings_search_button"
                 android:focusable="true" android:clickable="true" android:defaultFocusHighlightEnabled="false"
                 android:contentDescription="@string/settings_search_hint">
-                <ImageView android:layout_width="22dp" android:layout_height="22dp" android:layout_gravity="center"
-                    android:src="@drawable/ic_glass_search" android:importantForAccessibility="no" />
+                <LinearLayout android:layout_width="wrap_content" android:layout_height="match_parent"
+                    android:layout_gravity="center" android:gravity="center_vertical" android:orientation="horizontal">
+                    <ImageView android:layout_width="22dp" android:layout_height="22dp"
+                        android:src="@drawable/ic_glass_search" app:tint="?attr/colorOnSurface" android:importantForAccessibility="no" />
+                    <TextView android:id="@+id/settings_search_label" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                        android:layout_marginStart="@dimen/space_s" android:maxLines="1" android:ellipsize="end"
+                        android:text="@string/settings_search_hint" android:fontFamily="?attr/nightjarFaceStrong"
+                        android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurface" />
+                </LinearLayout>
             </com.limelight.ui.GlassSurface>
         </LinearLayout>
     </LinearLayout>

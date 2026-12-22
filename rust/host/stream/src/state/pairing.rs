@@ -131,6 +131,8 @@ impl OneTimePins {
 pub type PinEntry = (String, String, Option<u32>, Option<String>);
 
 pub struct PendingPin {
+    /// Per wait, even when the device retries with the same unique ID and certificate.
+    pub request_id: uuid::Uuid,
     pub name: String,
     /// The requesting device's certificate: Moonlight's apps share one
     /// unique ID, so this tells another device apart.
@@ -139,6 +141,28 @@ pub struct PendingPin {
     pub address: std::net::IpAddr,
     pub created: Instant,
     pub sender: tokio::sync::oneshot::Sender<PinEntry>,
+}
+
+impl PendingPin {
+    pub fn new(
+        name: String,
+        certificate: String,
+        address: std::net::IpAddr,
+        sender: tokio::sync::oneshot::Sender<PinEntry>,
+    ) -> Self {
+        Self {
+            request_id: uuid::Uuid::new_v4(),
+            name,
+            certificate,
+            address,
+            created: Instant::now(),
+            sender,
+        }
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.created.elapsed() < Duration::from_secs(300) && !self.sender.is_closed()
+    }
 }
 
 /// Where a pairing request came from, as the owner reads it: loopback is this PC, which for a
@@ -183,7 +207,8 @@ pub fn pairing_from_internet(address: std::net::IpAddr) -> bool {
 /// couch-readable prompt for `request_id` (LAN-only, opt-in, never during active streams).
 pub fn maybe_show_pairing_popup(
     h: &crate::state::Shared,
-    request_id: &str,
+    device_id: &str,
+    request_id: uuid::Uuid,
     device_name: &str,
     peer: std::net::SocketAddr,
 ) -> butterpollo_session::pairing_popup::PopupEligibility {
@@ -219,16 +244,16 @@ pub fn maybe_show_pairing_popup(
         return eligibility;
     }
     let host = h.clone();
-    let id = request_id.to_owned();
+    let id = device_id.to_owned();
     let shown_name = notice_name(device_name);
     let source = pairing_source(peer.ip());
     butterpollo_win_io::pairing_popup::show(
-        id.clone(),
+        request_id.to_string(),
         shown_name,
         source,
         butterpollo_session::pairing_popup::POPUP_TIMEOUT,
         move |outcome| {
-            apply_popup_outcome(&host, &id, outcome);
+            apply_popup_outcome(&host, &id, request_id, outcome);
         },
     );
     eligibility
@@ -237,35 +262,34 @@ pub fn maybe_show_pairing_popup(
 /// Apply the user's decision from the host full-screen pairing PIN prompt to `h.pins`.
 pub fn apply_popup_outcome(
     h: &crate::state::Shared,
-    request_id: &str,
+    device_id: &str,
+    request_id: uuid::Uuid,
     outcome: butterpollo_session::pairing_popup::PopupOutcome,
 ) {
     use butterpollo_session::pairing_popup::PopupOutcome;
-    match outcome {
-        PopupOutcome::Approved(pin) => {
-            let pending = h
-                .pins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(request_id);
-            if let Some(p) = pending {
-                let name = p.name.clone();
-                if p.sender.send((pin, name, None, None)).is_ok() {
-                    tracing::info!(request_id, "pairing PIN approved from host prompt");
-                }
-            }
+    let pin = match outcome {
+        PopupOutcome::Approved(pin) => Some(pin),
+        PopupOutcome::Denied => None,
+        PopupOutcome::TimedOut | PopupOutcome::Cancelled => return,
+    };
+    let pending = {
+        let mut pins = h.pins.lock().unwrap_or_else(|e| e.into_inner());
+        if !pins
+            .get(device_id)
+            .is_some_and(|p| p.request_id == request_id && p.waiting())
+        {
+            return;
         }
-        PopupOutcome::Denied => {
-            let removed = h
-                .pins
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(request_id);
-            if removed.is_some() {
-                tracing::info!(request_id, "pairing request denied from host prompt");
+        pins.remove(device_id)
+    };
+    if let Some(p) = pending {
+        if let Some(pin) = pin {
+            if p.sender.send((pin, p.name, None, None)).is_ok() {
+                tracing::info!("pairing PIN approved from host prompt");
             }
+        } else {
+            tracing::info!("pairing request denied from host prompt");
         }
-        PopupOutcome::TimedOut | PopupOutcome::Cancelled => {}
     }
 }
 
@@ -337,7 +361,7 @@ mod tests {
 
         // Off by default (opt-in).
         assert_eq!(
-            maybe_show_pairing_popup(&f.host, "req-lan", "TV", lan),
+            maybe_show_pairing_popup(&f.host, "req-lan", uuid::Uuid::new_v4(), "TV", lan),
             PopupEligibility::Disabled
         );
 
@@ -349,15 +373,17 @@ mod tests {
             .values
             .insert("pairing_pin_popup".into(), "true".into());
         assert_eq!(
-            maybe_show_pairing_popup(&f.host, "req-wan", "Remote", wan),
+            maybe_show_pairing_popup(&f.host, "req-wan", uuid::Uuid::new_v4(), "Remote", wan),
             PopupEligibility::BlockedWan
         );
 
+        let request_id = uuid::Uuid::new_v4();
         // Approved outcome delivers PIN to pending oneshot channel.
         let (tx, rx) = tokio::sync::oneshot::channel();
         f.host.pins.lock().unwrap().insert(
             "req-approve".into(),
             PendingPin {
+                request_id,
                 name: "Shield TV".into(),
                 certificate: "cert".into(),
                 address: lan.ip(),
@@ -368,6 +394,7 @@ mod tests {
         apply_popup_outcome(
             &f.host,
             "req-approve",
+            request_id,
             PopupOutcome::Approved("7391".into()),
         );
         let (pin, name, perm, approver) = rx.blocking_recv().unwrap();
@@ -381,6 +408,7 @@ mod tests {
         f.host.pins.lock().unwrap().insert(
             "req-deny".into(),
             PendingPin {
+                request_id,
                 name: "Phone".into(),
                 certificate: "cert".into(),
                 address: lan.ip(),
@@ -388,7 +416,13 @@ mod tests {
                 sender: tx2,
             },
         );
-        apply_popup_outcome(&f.host, "req-deny", PopupOutcome::Denied);
+        // Neither decision on an older popup can affect a new wait under the same device ID.
+        let stale = uuid::Uuid::new_v4();
+        for outcome in [PopupOutcome::Denied, PopupOutcome::Approved("9157".into())] {
+            apply_popup_outcome(&f.host, "req-deny", stale, outcome);
+            assert!(f.host.pins.lock().unwrap().contains_key("req-deny"));
+        }
+        apply_popup_outcome(&f.host, "req-deny", request_id, PopupOutcome::Denied);
         assert!(f.host.pins.lock().unwrap().get("req-deny").is_none());
         assert!(rx2.blocking_recv().is_err());
     }

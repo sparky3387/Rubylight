@@ -79,7 +79,8 @@ fn async_output_event_resets_on_reuse_and_avoids_lock_busy_spin() -> Result<()> 
     event.set()?;
     assert!(event.is_set());
     state(|d| d.lock_busy = 1);
-    encoder.collect()?;
+    assert!(encoder.poll()?.is_empty());
+    assert!(encoder.output_held);
     assert_eq!(encoder.pending.len(), 1);
     assert!(
         encoder.async_output_event().is_none(),
@@ -88,6 +89,7 @@ fn async_output_event_resets_on_reuse_and_avoids_lock_busy_spin() -> Result<()> 
 
     let frames = encoder.poll()?;
     assert_eq!(frames.len(), 1);
+    assert!(!encoder.output_held);
     assert!(encoder.async_output_event().is_none());
 
     // Reusing the same slot must reset its manual-reset event before encode.
@@ -163,7 +165,7 @@ fn vbv_initial_delay_matches_vbv_buffer_size_and_coalesces_rate_and_cap() -> Res
     state(|d| assert_eq!(d.reconfigure_count, 0));
 
     let cap_result = encoder.apply_bitrate(10_000, true)?;
-    assert!(cap_result.is_ok());
+    assert!(matches!(cap_result, BitrateOutcome::Applied));
     state(|d| {
         assert_eq!(
             d.reconfigure_count, 1,
@@ -177,7 +179,10 @@ fn vbv_initial_delay_matches_vbv_buffer_size_and_coalesces_rate_and_cap() -> Res
 
     // Repeating the same bitrate and cap produces zero further reconfigures.
     let _ = encoder.queue_frame_cap(new_cap, 0);
-    assert!(encoder.apply_bitrate(10_000, true)?.is_ok());
+    assert!(matches!(
+        encoder.apply_bitrate(10_000, true)?,
+        BitrateOutcome::Applied
+    ));
     state(|d| assert_eq!(d.reconfigure_count, 1));
 
     drop(encoder);
@@ -393,7 +398,7 @@ fn vbv_ceiling_recomputes_from_tuning_without_ratcheting_across_bitrate_dips() -
     let mut wide = session_with(
         &Negotiated::default(),
         ApiVersion(13, 0),
-        "stream_preset = reference\n",
+        "nvenc_vbv_increase = 400\n",
     )?;
     let wide_ceiling = wide.vbv_ceiling;
     wide.bitrate(200)?;
@@ -579,6 +584,46 @@ fn lowest_latency_disables_multipass_and_spatial_aq_while_balanced_keeps_them() 
 }
 
 #[test]
+fn high_refresh_selects_single_pass_without_disabling_spatial_aq() -> Result<()> {
+    use butterpollo_media_policy::nvenc::{MULTI_PASS_DISABLED, MULTI_PASS_QUARTER_RES};
+    // At 1080p the budget guard alone would leave two-pass enabled.
+    for (codec, rate_millihz, settings, expected) in [
+        (1, 120_000u32, "", MULTI_PASS_QUARTER_RES),
+        (
+            0,
+            120_000,
+            "nvenc_high_refresh = true",
+            MULTI_PASS_QUARTER_RES,
+        ),
+        (
+            1,
+            119_879,
+            "nvenc_high_refresh = true",
+            MULTI_PASS_QUARTER_RES,
+        ),
+        (1, 119_880, "nvenc_high_refresh = true", MULTI_PASS_DISABLED),
+        (2, 144_000, "nvenc_high_refresh = true", MULTI_PASS_DISABLED),
+    ] {
+        reset();
+        let stream = Negotiated {
+            width: 1920,
+            height: 1080,
+            codec,
+            fps: rate_millihz.div_ceil(1000),
+            rate_millihz,
+            ..Default::default()
+        };
+        let encoder = session_with(&stream, ApiVersion(13, 0), settings)?;
+        let (_, cfg) = initialized();
+        assert_eq!(cfg.rcParams.multiPass, expected);
+        assert_eq!(cfg.rcParams.enableAQ(), 1);
+        drop(encoder);
+        assert_clean();
+    }
+    Ok(())
+}
+
+#[test]
 fn auto_split_forces_multi_engine_above_500_mpix_per_sec_even_at_1440p_p1() -> Result<()> {
     // 1440p240 at P1 fits one engine's frame budget (2.58 ms <= 2.71 ms) and is below
     // NVIDIA's 2112-row implicit height, so pixel_rate (884.7 Mpix/s >= 500 Mpix/s)
@@ -606,6 +651,43 @@ fn auto_split_forces_multi_engine_above_500_mpix_per_sec_even_at_1440p_p1() -> R
     assert_eq!(initialized().0.splitEncodeMode(), 0);
     drop(encoder);
     assert_clean();
+    Ok(())
+}
+
+#[test]
+fn input_settings_follow_the_opened_api_and_are_reused_for_each_frame() -> Result<()> {
+    let stream = Negotiated {
+        codec: 2,
+        sdr_10bit: true,
+        ss_audio_codec_accept: Some("EAC3".into()),
+        ..Default::default()
+    };
+    for fallback in [false, true] {
+        reset();
+        if fallback {
+            state(|d| {
+                d.reject_open = Some(ApiVersion(13, 0));
+                d.reject_initialize = Some(ApiVersion(12, 2));
+            });
+        }
+        let encoder = session(&stream, ApiVersion(13, 0))?;
+        let input = encoder.conversion_config(&stream);
+        assert!(stream.ten_bit() && encoder.stream.ten_bit());
+        assert_eq!(input.ten_bit(), fallback);
+        assert_eq!(ptr::eq(input, &stream), fallback);
+        assert_eq!(
+            encoder.api,
+            if fallback {
+                ApiVersion(12, 1)
+            } else {
+                ApiVersion(13, 0)
+            }
+        );
+        assert_eq!(buffer_format(input), encoder.input_buffer_format());
+        assert!(ptr::eq(input, encoder.conversion_config(&stream)));
+        drop(encoder);
+        assert_clean();
+    }
     Ok(())
 }
 
@@ -639,6 +721,7 @@ fn av1_sdr_10bit_uses_hardware_8_to_10_bit_nv12_input_on_api_12_2_plus() -> Resu
         ..av1_sdr10.clone()
     };
     let encoder = session(&av1_hdr, ApiVersion(13, 0))?;
+    assert!(ptr::eq(encoder.conversion_config(&av1_hdr), &av1_hdr));
     // SAFETY: AV1 was configured.
     let av1 = unsafe { initialized().1.encodeCodecConfig.av1Config };
     assert_eq!(av1.inputBitDepth, 10);
@@ -653,6 +736,7 @@ fn av1_sdr_10bit_uses_hardware_8_to_10_bit_nv12_input_on_api_12_2_plus() -> Resu
         ..av1_sdr10
     };
     let encoder = session(&hevc_sdr10, ApiVersion(13, 0))?;
+    assert!(ptr::eq(encoder.conversion_config(&hevc_sdr10), &hevc_sdr10));
     // SAFETY: HEVC was configured.
     let hevc = unsafe { initialized().1.encodeCodecConfig.hevcConfig };
     assert_eq!(hevc.inputBitDepth, 10);
@@ -697,6 +781,7 @@ fn av1_sdr_10bit_uses_hardware_8_to_10_bit_nv12_input_on_api_12_2_plus() -> Resu
                 raw.chroma_packing,
                 &tuning,
             )?;
+            assert!(ptr::eq(encoder.conversion_config(&raw), &raw));
             let (init, cfg) = initialized();
             // SAFETY: AV1 was configured.
             let av1 = unsafe { cfg.encodeCodecConfig.av1Config };
@@ -776,6 +861,43 @@ fn dedicated_nvenc_output_thread_harvests_async_frames_and_stops_cleanly() -> Re
 }
 
 #[test]
+fn async_worker_rearms_only_after_the_last_output_is_collected() -> Result<()> {
+    reset();
+    state(|driver| {
+        driver.asynchronous = true;
+        driver.hold_event = true;
+    });
+    let mut encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
+    assert!(encoder.start_output_thread()?);
+    let slot = input(&mut encoder, 503)?;
+    for idr in [true, false, false] {
+        encoder.submit(slot, None, idr, Instant::now())?;
+        // Poll while the fake driver deliberately withholds completion.
+        for _ in 0..8 {
+            assert!(encoder.poll()?.is_empty());
+            assert!(!encoder.async_output_event().unwrap().is_set());
+        }
+        encoder.slots[slot].event.as_ref().unwrap().set()?;
+        encoder.wait_oldest(Duration::from_secs(2))?;
+        assert!(encoder.async_output_event().unwrap().is_set());
+        let frames = encoder.poll()?;
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].idr, idr);
+        assert!(
+            !encoder
+                .output_thread
+                .as_ref()
+                .unwrap()
+                .ready_signal()
+                .is_set()
+        );
+    }
+    drop(encoder);
+    assert_clean();
+    Ok(())
+}
+
+#[test]
 fn dedicated_nvenc_output_thread_drain_and_close_return_immediately_after_fatal_exit() -> Result<()>
 {
     reset();
@@ -797,6 +919,7 @@ fn dedicated_nvenc_output_thread_drain_and_close_return_immediately_after_fatal_
         format!("{err:#}").contains("lock completed output"),
         "{err:#}"
     );
+    assert!(encoder.async_output_event().unwrap().is_set());
 
     // Subsequent drain while pending frames remain must fail immediately instead
     // of stalling for DRAIN_TIMEOUT (100 ms) waiting on a dead worker's event.

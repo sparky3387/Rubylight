@@ -120,6 +120,14 @@ public class PadSkin70Test {
         }
     }
 
+    @Test public void aStickLeavesTheGameVisibleBetweenTheGripAndRim() {
+        Bitmap stick = drawn(PadLayout.Control.LEFT_STICK, 150, 150, 0, new PadPainter.State(), 1);
+        int middle = stick.getWidth() / 2;
+        int well = Color.alpha(stick.getPixel(middle * 3 / 2, middle / 2));
+        assertTrue("The well lets most of the game through", well > 0 && well < 100);
+        assertTrue("The grip stays distinct", Color.alpha(stick.getPixel(middle, middle)) > well * 2);
+    }
+
     /** A stick shows the deadzone it works with as a small ring where the thumb landed, in view once the cap leaves. */
     @Test public void aStickShowsItsDeadzoneWhereTheThumbLanded() {
         PadPainter.State state = new PadPainter.State();

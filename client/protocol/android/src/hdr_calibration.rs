@@ -17,9 +17,18 @@ use crate::native_api;
 
 fn volume_from(req: &Value) -> HdrCalibrationVolume {
     HdrCalibrationVolume {
-        min_millinits: req["min_millinits"].as_u64().unwrap_or(5).min(u16::MAX as u64) as u16,
-        peak_nits: req["peak_nits"].as_u64().unwrap_or(1000).min(u16::MAX as u64) as u16,
-        max_fall_nits: req["max_fall_nits"].as_u64().unwrap_or(400).min(u16::MAX as u64) as u16,
+        min_millinits: req["min_millinits"]
+            .as_u64()
+            .unwrap_or(5)
+            .min(u16::MAX as u64) as u16,
+        peak_nits: req["peak_nits"]
+            .as_u64()
+            .unwrap_or(1000)
+            .min(u16::MAX as u64) as u16,
+        max_fall_nits: req["max_fall_nits"]
+            .as_u64()
+            .unwrap_or(400)
+            .min(u16::MAX as u64) as u16,
     }
     .normalized()
 }

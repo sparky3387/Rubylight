@@ -15,11 +15,10 @@ pub const MAX_BROADCASTS: usize = 16;
 /// Minimum interval between background `/wake` + capability polls while a host stays online.
 pub const WAKE_POLL_INTERVAL_MS: u64 = 30_000;
 
-/// Constructs the 102-byte magic packet (`0xff` * 6 followed by `mac` * 16).
-pub fn magic_packet(mac: &str) -> Result<[u8; 102], String> {
+fn mac_octets(mac: &str) -> Option<[u8; 6]> {
     let bytes = mac.as_bytes();
     if bytes.len() != 17 || !matches!(bytes[2], b':' | b'-') {
-        return Err(NO_MAC.into());
+        return None;
     }
     let mut address = [0; 6];
     for (i, octet) in address.iter_mut().enumerate() {
@@ -27,10 +26,16 @@ pub fn magic_packet(mac: &str) -> Result<[u8; 102], String> {
         if !bytes[offset..offset + 2].iter().all(u8::is_ascii_hexdigit)
             || (i < 5 && bytes[offset + 2] != bytes[2])
         {
-            return Err(NO_MAC.into());
+            return None;
         }
         *octet = u8::from_str_radix(&mac[offset..offset + 2], 16).unwrap();
     }
+    Some(address)
+}
+
+/// Constructs the 102-byte magic packet (`0xff` * 6 followed by `mac` * 16).
+pub fn magic_packet(mac: &str) -> Result<[u8; 102], String> {
+    let address = mac_octets(mac).ok_or_else(|| NO_MAC.to_owned())?;
     let mut packet = [0xff; 102];
     for chunk in packet[6..].as_chunks_mut::<6>().0 {
         chunk.copy_from_slice(&address);
@@ -53,12 +58,32 @@ pub fn ports(http_port: u16) -> Vec<u16> {
     ports
 }
 
-/// `mac` lowercase and colon-separated, or None when it is not a MAC or is the zero MAC a host
-/// sends when it could not tell (it wakes nothing).
+/// The same eligibility check for saved PCs, wake buttons and packet plans.
+pub fn usable_mac(mac: &str) -> bool {
+    mac_octets(mac).is_some_and(|bytes| bytes != [0; 6])
+}
+
+/// Whether at least one of the PC's or the user's addresses can make a packet.
+pub fn can_wake(primary: Option<&str>, adapters: &[String], manual: &[String]) -> bool {
+    primary.is_some_and(usable_mac) || adapters.iter().chain(manual).any(|mac| usable_mac(mac))
+}
+
+/// A host may hide its MAC until paired, or temporarily have no route to report.
+/// Learn adapter changes, but never let a placeholder erase a working address.
+pub fn remember_mac(saved: &mut Option<String>, reported: Option<&str>) -> bool {
+    let next = reported
+        .filter(|mac| usable_mac(mac))
+        .or_else(|| saved.as_deref().filter(|mac| usable_mac(mac)));
+    if next == saved.as_deref() {
+        return false;
+    }
+    *saved = next.map(str::to_owned);
+    true
+}
+
+/// A usable MAC in lowercase, colon-separated form.
 pub fn normal_mac(mac: &str) -> Option<String> {
-    magic_packet(mac).ok()?;
-    let normal = mac.replace('-', ":").to_ascii_lowercase();
-    (normal != "00:00:00:00:00:00").then_some(normal)
+    usable_mac(mac).then(|| mac.replace('-', ":").to_ascii_lowercase())
 }
 
 /// The MACs typed into a PC's own wake addresses, separated by commas, spaces or lines, as
@@ -99,7 +124,11 @@ pub fn parse_ipv4_literal(literal: &str) -> Option<[u8; 4]> {
     let mut octets = [0u8; 4];
     let mut count = 0usize;
     for part in literal.split('.') {
-        if count >= 4 || part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        if count >= 4
+            || part.is_empty()
+            || part.len() > 3
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
             return None;
         }
         let value = part.parse::<u16>().ok()?;

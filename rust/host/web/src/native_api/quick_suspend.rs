@@ -25,7 +25,10 @@ use rubylight_native_api::{error::ErrorCode, quick_suspend::QuickSuspendRequest}
 pub async fn read(State(h): State<Shared>, Extension(c): Extension<Connection>) -> Reply {
     let client = caller(&h, &c)?;
     require_view_or_launch(&client)?;
-    answer(h, client, |h, _| quick_suspend::status(h)).await
+    let status = tokio::task::spawn_blocking(move || quick_suspend::status(&h))
+        .await
+        .map_err(|error| Failure::internal("run Quick Suspend", error))?;
+    Ok(json(StatusCode::OK, &status.native()))
 }
 
 /// `POST /session/suspend` with `{}`.
@@ -34,8 +37,8 @@ pub async fn suspend(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let client = acting(&h, &c, request).await?;
-    answer(h, client, |h, client| {
+    acting(&h, &c, request).await?;
+    answer(h, c, |h, client| {
         quick_suspend::suspend(h, Who::Device(client))
     })
     .await
@@ -47,17 +50,22 @@ pub async fn resume(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let client = acting(&h, &c, request).await?;
-    answer(h, client, |h, client| {
+    acting(&h, &c, request).await?;
+    answer(h, c, |h, client| {
         quick_suspend::resume(h, Who::Device(client))
     })
     .await
 }
 
-/// The caller of a POST, with Launch or Host control, and its empty body.
-async fn acting(h: &Shared, c: &Connection, request: Request) -> Result<Client, Failure> {
+fn require_acting(h: &Shared, c: &Connection) -> Result<Client, Failure> {
     let client = caller(h, c)?;
     require(&client, LAUNCH, "Launch applications").or_else(|_| require_host_control(&client))?;
+    Ok(client)
+}
+
+/// Validates that the caller has Launch or Host control and reads its empty body.
+async fn acting(h: &Shared, c: &Connection, request: Request) -> Result<(), Failure> {
+    require_acting(h, c)?;
     let bytes = read_body(request).await?;
     if !bytes.iter().all(u8::is_ascii_whitespace) {
         serde_json::from_slice::<QuickSuspendRequest>(&bytes).map_err(|error| {
@@ -67,17 +75,21 @@ async fn acting(h: &Shared, c: &Connection, request: Request) -> Result<Client, 
             )
         })?;
     }
-    Ok(client)
+    Ok(())
 }
 
-/// Runs `work` off the async task: a suspend lists processes and writes to disk.
+/// Runs `work` off the async task after rechecking live pairing and permissions:
+/// a suspend lists processes and writes to disk.
 async fn answer(
     h: Shared,
-    client: Client,
+    c: Connection,
     work: impl FnOnce(&Shared, &Client) -> Status + Send + 'static,
 ) -> Reply {
-    let status = tokio::task::spawn_blocking(move || work(&h, &client))
-        .await
-        .map_err(|error| Failure::internal("run Quick Suspend", error))?;
+    let status = tokio::task::spawn_blocking(move || -> Result<Status, Failure> {
+        let client = require_acting(&h, &c)?;
+        Ok(work(&h, &client))
+    })
+    .await
+    .map_err(|error| Failure::internal("run Quick Suspend", error))??;
     Ok(json(StatusCode::OK, &status.native()))
 }

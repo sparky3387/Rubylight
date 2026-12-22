@@ -49,33 +49,33 @@ public class HomeShellOfflineWakeTest extends HomeShellCase {
         showHosts(home, 2, true, nativeHost("tower", "Tower", false), nativeHost("laptop", "Laptop", true));
         View away = cardView(home, "game:host:tower:2");
         View awake = cardView(home, "game:host:laptop:2");
-        assertEquals(OfflineLook.DIMMED, away.getAlpha(), 0f);
+        assertEquals(1f, away.getAlpha(), 0f);
         assertEquals(1f, awake.getAlpha(), 0f);
         TextView line = away.findViewById(R.id.console_subtitle);
         if (line != null) {
-            assertEquals("says the PC is asleep", asleep(home, home.getString(R.string.console_card_on_host, "Tower")),
+            assertEquals("shows offline without guessing why", offline(home, home.getString(R.string.console_card_on_host, "Tower")),
                     line.getText().toString());
-            assertFalse(((TextView) awake.findViewById(R.id.console_subtitle)).getText().toString().contains("asleep"));
+            assertFalse(((TextView) awake.findViewById(R.id.console_subtitle)).getText().toString().contains("Offline"));
         } else {
             // A poster on a TV has no second line: its badge says it.
             TextView badge = away.findViewById(R.id.console_badge);
             assertEquals(View.VISIBLE, badge.getVisibility());
-            assertEquals(home.getString(R.string.console_badge_asleep), badge.getText().toString());
+            assertEquals(home.getString(R.string.console_host_offline), badge.getText().toString());
             assertEquals(View.GONE, awake.findViewById(R.id.console_badge).getVisibility());
         }
         assertTrue("and so does a screen reader: " + away.getContentDescription(),
-                away.getContentDescription().toString().endsWith(", PC asleep"));
+                away.getContentDescription().toString().endsWith(", Offline"));
         assertTrue("still focusable", away.isFocusable());
         assertTrue("still clickable", away.isClickable());
         assertTrue("and takes focus", away.requestFocus());
         View host = hostCard(home, "tower");
-        assertEquals(OfflineLook.DIMMED, host.getAlpha(), 0f);
+        assertEquals(1f, host.getAlpha(), 0f);
         assertTrue(host.isFocusable());
         assertEquals(1f, hostCard(home, "laptop").getAlpha(), 0f);
     }
 
     @Test
-    public void onAPhoneAPcThatIsAwayKeepsItsSavedGamesDimmedAndFocusable() throws Exception {
+    public void onAPhoneOfflineGamesKeepTheirContrastAndFocus() throws Exception {
         ActivityController<HomeShellTest.Home> controller = home();
         try {
             assertOfflineLook(controller.get());
@@ -86,12 +86,29 @@ public class HomeShellOfflineWakeTest extends HomeShellCase {
 
     @Test
     @Config(qualifiers = "television")
-    public void onTelevisionAPcThatIsAwayKeepsItsSavedGamesDimmedAndFocusable() throws Exception {
+    public void onTelevisionOfflineGamesKeepTheirContrastAndFocus() throws Exception {
         ActivityController<HomeShellTest.Home> controller = home();
         try {
             assertOfflineLook(controller.get());
         } finally {
             controller.pause().stop().destroy();
+        }
+    }
+
+    @Test
+    public void phoneGridLeavesTheOnlyPcInTheFooterWithSavedGamesOnlineOrOffline() throws Exception {
+        chooseGrid();
+        try (ActivityController<HomeShellTest.Home> controller = home()) {
+            HomeShellTest.Home home = controller.get();
+            ConsoleHomeListAdapter adapter = ReflectionHelpers.getField(home, "adapter");
+            for (boolean online : new boolean[]{true, false}) {
+                showHosts(home, 1, true, nativeHost("tower", "Tower", online));
+                assertTrue(adapter.firstCard() >= 0);
+                assertEquals(-1, adapter.positionOfKey("host:tower"));
+            }
+            showHosts(home, 1, true, nativeHost("tower", "Tower", false), nativeHost("loft", "Loft", false));
+            assertTrue(adapter.positionOfKey("host:tower") >= 0);
+            assertTrue(adapter.positionOfKey("host:loft") >= 0);
         }
     }
 
@@ -188,7 +205,7 @@ public class HomeShellOfflineWakeTest extends HomeShellCase {
             ListView choices = chooser.getListView();
             assertEquals(2, choices.getCount());
             assertEquals("The PC that answers comes first", "Tower", choices.getItemAtPosition(0).toString());
-            assertEquals("a PC that is away says so", asleep(home, "Laptop"), choices.getItemAtPosition(1).toString());
+            assertEquals("a PC that is away says so", offline(home, "Laptop"), choices.getItemAtPosition(1).toString());
             assertNull("nothing opens before the choice", nextStarted(home));
             choices.performItemClick(null, 1, choices.getItemIdAtPosition(1));
             Intent detail = nextStarted(home);
@@ -210,7 +227,7 @@ public class HomeShellOfflineWakeTest extends HomeShellCase {
             assertEquals("one PC answers: the shared game is playable", 1f,
                     cardView(home, "game:game:steam:400").getAlpha(), 0f);
             showHosts(home, 1, true, nativeHost("tower", "Tower", false), nativeHost("laptop", "Laptop", false));
-            assertEquals("both are away", OfflineLook.DIMMED, cardView(home, "game:game:steam:400").getAlpha(), 0f);
+            assertEquals("both are away", 1f, cardView(home, "game:game:steam:400").getAlpha(), 0f);
         } finally {
             controller.pause().stop().destroy();
         }

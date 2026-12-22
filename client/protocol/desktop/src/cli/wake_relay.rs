@@ -18,11 +18,11 @@ use std::time::Duration;
 #[cfg(test)]
 use std::net::Ipv4Addr;
 
+use nightjar_core::http::ClientIdentity;
 #[cfg(test)]
 use nightjar_core::http::Error;
 #[cfg(test)]
 use nightjar_core::http::native_api::error::ErrorCode;
-use nightjar_core::http::ClientIdentity;
 use nightjar_core::wake_relay::driver::{
     self, Driver, Nat, Note, RelayStatus, Status, UdpLan, WakeRelayPeer,
 };
@@ -333,7 +333,9 @@ fn leave(saved: &saved::Saved, identity: &Arc<ClientIdentity>, store: &Store) ->
     for step in &report.steps {
         match step {
             LeaveStep::Left { name } => say(&format!("{name}: left")),
-            LeaveStep::AlreadyGone { name } => say(&format!("{name}: this relay was not enrolled there any more")),
+            LeaveStep::AlreadyGone { name } => say(&format!(
+                "{name}: this relay was not enrolled there any more"
+            )),
             LeaveStep::NotPaired { name } => say(&format!(
                 "{name}: not paired here any more; remove this relay in the PC's console"
             )),
@@ -344,7 +346,10 @@ fn leave(saved: &saved::Saved, identity: &Arc<ClientIdentity>, store: &Store) ->
     }
     match &report.remove_error {
         None => say(&format!("{} deleted", saved::FILE_NAME)),
-        Some(e) => eprintln!("nightjar: wake-relay: {} cannot be deleted: {e}", saved::FILE_NAME),
+        Some(e) => eprintln!(
+            "nightjar: wake-relay: {} cannot be deleted: {e}",
+            saved::FILE_NAME
+        ),
     }
     i32::from(report.had_failures)
 }

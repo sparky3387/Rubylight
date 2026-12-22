@@ -14,6 +14,10 @@ import android.window.OnBackInvokedDispatcher;
 
 import com.limelight.utils.SpinnerDialog;
 
+/**
+ * In-app {@link WebView} activity for help documentation pages with predictive back navigation
+ * and external browser fallback.
+ */
 public class HelpActivity extends NightjarActivity {
 
     private SpinnerDialog loadingDialog;
@@ -32,7 +36,7 @@ public class HelpActivity extends NightjarActivity {
                 public void onBackInvoked() {
                     // We should always be able to go back because we unregister our callback
                     // when we can't go back. Nonetheless, we will still check anyway.
-                    if (webView.canGoBack()) {
+                    if (webView != null && webView.canGoBack()) {
                         webView.goBack();
                     }
                 }
@@ -41,7 +45,7 @@ public class HelpActivity extends NightjarActivity {
 
         FrameLayout page = TopAppBar.setUpPage(this, R.string.help, this::onBackPressed);
         try {
-            webView = new WebView(this);
+            webView = createWebView();
         } catch (android.util.AndroidRuntimeException | UnsatisfiedLinkError e) {
             android.net.Uri target = getIntent().getData();
             if (target != null) {
@@ -70,6 +74,9 @@ public class HelpActivity extends NightjarActivity {
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (isFinishing() || isDestroyed()) {
+                    return;
+                }
                 if (loadingDialog == null) {
                     loadingDialog = SpinnerDialog.displayDialog(HelpActivity.this,
                             getResources().getString(R.string.help_loading_title),
@@ -97,7 +104,14 @@ public class HelpActivity extends NightjarActivity {
         }
     }
 
+    WebView createWebView() {
+        return new WebView(this);
+    }
+
     private void refreshBackDispatchState() {
+        if (webView == null) {
+            return;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             if (webView.canGoBack() && !backCallbackRegistered) {
                 getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
@@ -113,14 +127,25 @@ public class HelpActivity extends NightjarActivity {
 
     @Override
     protected void onDestroy() {
+        if (loadingDialog != null) {
+            loadingDialog.dismiss();
+            loadingDialog = null;
+        }
         SpinnerDialog.closeDialogs(this);
-        webView.stopLoading();
-        webView.setWebViewClient(null);
-        ((FrameLayout) findViewById(R.id.page_content)).removeView(webView);
-        webView.destroy();
+        if (webView != null) {
+            webView.stopLoading();
+            webView.setWebViewClient(null);
+            FrameLayout pageContent = findViewById(R.id.page_content);
+            if (pageContent != null) {
+                pageContent.removeView(webView);
+            }
+            webView.destroy();
+            webView = null;
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (backCallbackRegistered) {
+            if (backCallbackRegistered && onBackInvokedCallback != null) {
                 getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(onBackInvokedCallback);
+                backCallbackRegistered = false;
             }
         }
 
@@ -132,7 +157,7 @@ public class HelpActivity extends NightjarActivity {
     public void onBackPressed() {
         // Back goes back through the WebView history
         // until no more history remains
-        if (webView.canGoBack()) {
+        if (webView != null && webView.canGoBack()) {
             webView.goBack();
         }
         else {

@@ -26,7 +26,7 @@ body:
     attributes:
       label: Nightjar version
       description: The exact number from **Settings → About**, not "latest".
-      placeholder: "0.7.11 (339)"
+      placeholder: "8.0.1"
     validations:
       required: true
   - type: dropdown
@@ -34,8 +34,15 @@ body:
     attributes:
       label: Build
       options:
-        - Release APK
-        - Root APK
+        - Android (Google Play)
+        - Android (release APK)
+        - Android (root APK)
+        - Windows
+        - Linux or SteamOS
+        - macOS
+        - iOS or iPadOS
+        - tvOS
+        - LG webOS
         - Debug or self-built
     validations:
       required: true
@@ -44,9 +51,11 @@ body:
     attributes:
       label: Where does the failure happen?
       options:
+        - Installation, updates or startup
         - Discovery or adding a PC
         - Pairing
         - Opening the library or launching an app
+        - Workstation Mode
         - Video or audio streaming
         - Controls, gamepads or clipboard
         - Settings or launcher export
@@ -73,22 +82,24 @@ body:
   - type: input
     id: device
     attributes:
-      label: Device and Android version
-      placeholder: Samsung Galaxy S23, Android 15
+      label: Client device and operating system
+      description: Include the OS version and package type, such as Flatpak, .deb, installer or portable ZIP.
+      placeholder: Steam Deck, SteamOS 3.9.8, Flatpak, Game Mode
     validations:
       required: true
   - type: input
     id: server-geforce
     attributes:
       label: Host software and version
-      description: The host name and its exact version, not "latest".
-      placeholder: Rubylight 2.5.5
+      description: Include the app name and exact version. Enter "Not applicable" if the problem occurs without a host.
+      placeholder: Rubylight 8.0.1
     validations:
       required: true
   - type: input
     id: server-driver
     attributes:
-      label: Host GPU, driver and Windows version
+      label: Host GPU, driver and operating system
+      description: Enter "Not applicable" if the problem occurs before connecting to a host.
       placeholder: RX 7900 XT, Adrenalin 26.9.1, Windows 11 24H2
     validations:
       required: true
@@ -126,10 +137,11 @@ body:
     attributes:
       label: Problem report
       description: |
-        Reproduce the problem, then open **Settings → App → Report a problem → Share** and drag
-        `nightjar-problem.txt` into this box. For stream problems also paste **Copy stats** from the
-        Control Center; for pairing problems, long-press the PC and use **View details → Copy debug info**.
-        The report is redacted; see the troubleshooting guide for what it contains.
+        Reproduce the problem, then open **Settings → App → Report a problem** and attach
+        `nightjar-problem.txt`. On Android choose **Share** or **Send to PC**. On desktop
+        the file is saved in the logs folder. If you cannot export a report, tell us where
+        it fails and include the exact error. For stream problems, add **Copy stats** from
+        the Control Center. Review attachments for private information before posting.
     validations:
       required: true
   - type: textarea

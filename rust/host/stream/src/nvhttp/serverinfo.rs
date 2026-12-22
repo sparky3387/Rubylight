@@ -358,7 +358,7 @@ pub fn serverinfo_response(
         (
             "RustHostApplicationActive",
             if local {
-                u8::from(game.is_some()).to_string()
+                u8::from(game.is_some() || h.workstation_busy()).to_string()
             } else {
                 String::new()
             },
@@ -424,6 +424,9 @@ pub fn serverinfo_response(
                     != 0)
                 .to_string(),
         ),
+        // The web console ships the Devices page and global pending banner, so Nightjar may use
+        // this host's pre-pairing guidance copy. Informational only, and sent unpaired too.
+        ("PairingGuide", "1".into()),
     ];
     // Sleep PC (`/power-actions/v1`), for paired HTTPS clients only, as in
     // Vibepollo. Stock Moonlight ignores these.
@@ -562,6 +565,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn serverinfo_advertises_exact_pairing_guide_for_unpaired_and_paired_devices() {
+        let f = crate::state::test_support::Fixture::new();
+        let plain = f.client(u32::MAX);
+        for (label, client) in [("unpaired", None), ("paired", Some(&plain))] {
+            let body = serverinfo_xml(&f.host, client).await;
+            assert_eq!(
+                body.matches("<PairingGuide>1</PairingGuide>").count(),
+                1,
+                "{label} serverinfo must advertise the exact PairingGuide 1: {body}"
+            );
+            assert_eq!(
+                body.matches("<PairingGuide").count(),
+                1,
+                "{label} serverinfo must advertise PairingGuide once: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn serverinfo_denies_local_trust_when_forwarded_or_foreign_origin_present() {
         let f = crate::state::test_support::Fixture::new();
         let mut clean = axum::http::HeaderMap::new();
@@ -607,5 +629,35 @@ mod tests {
             !portless_body.contains(&expected_tag),
             "portless Host must not leak profile id: {portless_body}"
         );
+    }
+
+    #[tokio::test]
+    async fn serverinfo_reports_workstation_busy_to_local_setup_without_breaking_moonlight() {
+        let f = crate::state::test_support::Fixture::new();
+        let idle_local = serverinfo_xml(&f.host, None).await;
+        assert!(idle_local.contains("<RustHostApplicationActive>0</RustHostApplicationActive>"));
+        assert!(idle_local.contains("<state>SUNSHINE_SERVER_FREE</state>"));
+
+        // While Work setup/session is busy, local setup receives RustHostApplicationActive=1
+        // while Moonlight's public state/currentgame stays unaffected.
+        f.host.work_setup.set_busy_for_test(true);
+        let busy_local = serverinfo_xml(&f.host, None).await;
+        assert!(
+            busy_local.contains("<RustHostApplicationActive>1</RustHostApplicationActive>"),
+            "local serverinfo must report active Work so setup does not stop the service: {busy_local}"
+        );
+        assert!(busy_local.contains("<state>SUNSHINE_SERVER_FREE</state>"));
+        assert!(busy_local.contains("<currentgame>0</currentgame>"));
+
+        // Non-local callers still get blank local maintenance fields.
+        let mut forwarded = axum::http::HeaderMap::new();
+        forwarded.insert(axum::http::header::HOST, "127.0.0.1:47984".parse().unwrap());
+        forwarded.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        let remote_body = serverinfo_xml_with_headers(&f.host, &forwarded, None).await;
+        assert!(remote_body.contains("<RustHostApplicationActive></RustHostApplicationActive>"));
+
+        f.host.work_setup.set_busy_for_test(false);
+        let cleared = serverinfo_xml(&f.host, None).await;
+        assert!(cleared.contains("<RustHostApplicationActive>0</RustHostApplicationActive>"));
     }
 }

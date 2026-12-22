@@ -1,21 +1,14 @@
 package com.limelight.nvstream;
 
-import android.app.Application;
-
 import com.limelight.binding.video.SharpColor;
 import com.limelight.nvstream.jni.MoonBridge;
 
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import static org.junit.Assert.*;
 
 /** What a start asks Sharper colored text, and the formats each pick leaves it to offer. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class SharpColorStartTest {
     private static final int HEVC_444 = MoonBridge.VIDEO_FORMAT_H264 | MoonBridge.VIDEO_FORMAT_H264_HIGH8_444 |
             MoonBridge.VIDEO_FORMAT_H265 | MoonBridge.VIDEO_FORMAT_H265_REXT8_444 | MoonBridge.VIDEO_FORMAT_PYROWAVE |

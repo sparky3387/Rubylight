@@ -86,30 +86,53 @@ impl OpenWith {
     /// (a hand-edited file) is logged and its default used.
     pub fn from_config(config: &Config) -> Self {
         let out = Self::read(config, &mut butterpollo_config::config::refused);
-        if let Some(warning) = out.select_conflict(crate::input_policy::back_button_timeout(config))
-        {
+        if let Some(warning) = out.guide_conflict(
+            crate::input_policy::back_button_timeout(config),
+            crate::input_policy::guide_button_chord(config),
+        ) {
             tracing::warn!("{warning}");
         }
         out
     }
-    /// Why the pad chord may press Guide before it opens the menu: with
-    /// `back_button_timeout` on, the host turns Select held that long into
-    /// Guide, which opens Xbox Game Bar. A chord with Select and a longer hold
-    /// gets there first.
+    /// Why the pad chord may press Guide before it opens the menu when the
+    /// default Back/Select trigger is active (`back_button_timeout`).
     pub fn select_conflict(&self, back_button_timeout: Option<Duration>) -> Option<String> {
+        self.guide_conflict(
+            back_button_timeout,
+            crate::input_policy::GuideButtonChord::default(),
+        )
+    }
+    /// Why the pad chord may press Guide before it opens the menu: with
+    /// `back_button_timeout` on, the host turns `guide_chord` held that long
+    /// into Guide, which opens Xbox Game Bar. A Couch Menu chord containing all
+    /// of `guide_chord`'s buttons with a longer hold gets hit by Guide first.
+    pub fn guide_conflict(
+        &self,
+        back_button_timeout: Option<Duration>,
+        guide_chord: crate::input_policy::GuideButtonChord,
+    ) -> Option<String> {
         let guide_after = back_button_timeout?;
-        (self.controller && self.pad_chord.0 & SELECT != 0 && guide_after < self.pad_hold).then(
-            || {
+        let mask = guide_chord.buttons();
+        (self.controller
+            && mask != 0
+            && self.pad_chord.0 & mask == mask
+            && guide_after < self.pad_hold)
+            .then(|| {
+                let trigger = if mask == SELECT {
+                    "Select".to_string()
+                } else {
+                    guide_chord.to_string()
+                };
                 format!(
-                    "couch_menu_controller_chord: {} holds Select for {} ms, but \
+                    "couch_menu_controller_chord: {} holds {} for {} ms, but \
                      back_button_timeout presses Guide (Xbox Game Bar) after {} ms, before the \
                      menu opens; set back_button_timeout to -1 or to at least couch_menu_hold_ms",
                     self.pad_chord,
+                    trigger,
                     self.pad_hold.as_millis(),
                     guide_after.as_millis()
                 )
-            },
-        )
+            })
     }
     /// [`OpenWith::from_config`], reporting each refused key and value to
     /// `refused`, with the reason.
@@ -460,6 +483,9 @@ enum PadState {
 #[derive(Debug)]
 pub struct PadChord {
     pads: [PadState; 16],
+    /// Bitmask of pad slots currently in `PadState::Armed(_)`, so steady-state
+    /// `fire`/`cancel`/`next_due` skip scanning all 16 slots.
+    armed_mask: u16,
     chord: u32,
     hold: Duration,
 }
@@ -474,6 +500,7 @@ impl PadChord {
     pub fn new(chord: PadButtons, hold: Duration) -> Self {
         Self {
             pads: [PadState::Idle; 16],
+            armed_mask: 0,
             chord: chord.buttons(),
             hold,
         }
@@ -484,19 +511,26 @@ impl PadChord {
         let Some(pad) = self.pads.get_mut(usize::from(id)) else {
             return;
         };
+        let bit = 1u16 << id;
         if buttons != self.chord {
             *pad = PadState::Idle;
+            self.armed_mask &= !bit;
         } else if *pad == PadState::Idle {
             *pad = PadState::Armed(now + self.hold);
+            self.armed_mask |= bit;
         }
     }
     /// Fires the first hold due at `now`; that pad then waits for a change.
     pub fn fire(&mut self, now: Instant) -> bool {
-        for pad in &mut self.pads {
-            if let PadState::Armed(deadline) = *pad
+        let mut mask = self.armed_mask;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let PadState::Armed(deadline) = self.pads[idx]
                 && deadline <= now
             {
-                *pad = PadState::Fired;
+                self.pads[idx] = PadState::Fired;
+                self.armed_mask &= !(1u16 << idx);
                 return true;
             }
         }
@@ -506,20 +540,28 @@ impl PadChord {
     /// button change like one that fired: going back to idle would re-arm it
     /// on its next report and fire again a second later.
     pub fn cancel(&mut self) {
-        for pad in &mut self.pads {
-            if matches!(pad, PadState::Armed(_)) {
-                *pad = PadState::Fired;
-            }
+        let mut mask = self.armed_mask;
+        self.armed_mask = 0;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            self.pads[idx] = PadState::Fired;
         }
     }
     pub fn next_due(&self) -> Option<Instant> {
-        self.pads
-            .iter()
-            .filter_map(|pad| match pad {
-                PadState::Armed(deadline) => Some(*deadline),
-                _ => None,
-            })
-            .min()
+        let mut mask = self.armed_mask;
+        let mut earliest: Option<Instant> = None;
+        while mask != 0 {
+            let idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            if let PadState::Armed(deadline) = self.pads[idx] {
+                earliest = Some(match earliest {
+                    Some(best) => best.min(deadline),
+                    None => deadline,
+                });
+            }
+        }
+        earliest
     }
 }
 
@@ -585,7 +627,6 @@ impl CornerHold {
         arm: bool,
         pointer: &mut dyn FnMut() -> Option<(f32, f32)>,
     ) {
-        let deadline = now + self.duration;
         match *event {
             Input::Absolute {
                 x,
@@ -630,10 +671,10 @@ impl CornerHold {
                     }
                 } else if arm && self.hold.is_none() {
                     self.hold = match self.last_absolute {
-                        Some(p) if self.inside(p) => Some((Source::Absolute, deadline)),
+                        Some(p) if self.inside(p) => Some((Source::Absolute, now + self.duration)),
                         Some(_) => None,
                         None if pointer().is_some_and(|p| self.inside(p)) => {
-                            Some((Source::Relative { moved: 0 }, deadline))
+                            Some((Source::Relative { moved: 0 }, now + self.duration))
                         }
                         None => None,
                     };
@@ -647,7 +688,7 @@ impl CornerHold {
                 ..
             } => match (touch, self.hold) {
                 (TOUCH_DOWN, None) if arm && self.inside((x, y)) => {
-                    self.hold = Some((Source::Touch(id), deadline));
+                    self.hold = Some((Source::Touch(id), now + self.duration));
                 }
                 // A second finger is a gesture, not a hold.
                 (TOUCH_DOWN, Some(_)) => self.hold = None,
@@ -666,7 +707,7 @@ impl CornerHold {
                 event: pen, x, y, ..
             } => match (pen, self.hold) {
                 (TOUCH_DOWN, None) if arm && self.inside((x, y)) => {
-                    self.hold = Some((Source::Pen, deadline));
+                    self.hold = Some((Source::Pen, now + self.duration));
                 }
                 (TOUCH_MOVE, Some((Source::Pen, _))) if !self.inside((x, y)) => {
                     self.hold = None;

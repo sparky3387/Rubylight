@@ -3,14 +3,16 @@
 use std::cell::RefCell;
 use std::ffi::c_void;
 
-use windows::core::{s, Interface};
 use windows::Win32::Foundation::E_INVALIDARG;
-use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D};
+use windows::Win32::Graphics::Direct3D::{
+    D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_SRV_DIMENSION_TEXTURE2D,
+};
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::core::{Interface, s};
 
+use super::{BackBuffer, compile, create_dynamic_cb, write_cb};
 use crate::media;
-use super::{compile, create_dynamic_cb, write_cb, BackBuffer};
 
 /// `packed444.hlsl`'s `Presentation` block: the destination, the output's colour, then Frame
 /// Warp's three rows.
@@ -28,7 +30,11 @@ struct PackedInput {
     copy_input: Option<CopyInput>,
     held: Option<(media::Frame, [Option<ID3D11ShaderResourceView>; 2])>,
     shared_bridge_id: Option<u64>,
-    shared_views: Vec<(usize, ID3D11Texture2D, [Option<ID3D11ShaderResourceView>; 2])>,
+    shared_views: Vec<(
+        usize,
+        ID3D11Texture2D,
+        [Option<ID3D11ShaderResourceView>; 2],
+    )>,
     #[cfg(test)]
     force_copy: bool,
 }
@@ -38,12 +44,22 @@ unsafe fn create_plane_views(
     texture: &ID3D11Texture2D,
     ten_bit: bool,
 ) -> windows::core::Result<[Option<ID3D11ShaderResourceView>; 2]> {
-    let formats = if ten_bit { [DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM] } else { [DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM] };
+    let formats = if ten_bit {
+        [DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM]
+    } else {
+        [DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM]
+    };
     let mut planes = [None, None];
     for (i, format) in formats.into_iter().enumerate() {
         let desc = D3D11_SHADER_RESOURCE_VIEW_DESC {
-            Format: format, ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } },
+            Format: format,
+            ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 1,
+                },
+            },
         };
         // SAFETY: caller guarantees `device` and `texture` are live D3D11 objects with `SHADER_RESOURCE`.
         unsafe { device.CreateShaderResourceView(texture, Some(&desc), Some(&mut planes[i]))? };
@@ -52,14 +68,34 @@ unsafe fn create_plane_views(
 }
 
 impl PackedInput {
-    fn ensure_copy_input(&mut self, device: &ID3D11Device, width: i32, height: i32, ten_bit: bool) -> Option<&CopyInput> {
+    fn ensure_copy_input(
+        &mut self,
+        device: &ID3D11Device,
+        width: i32,
+        height: i32,
+        ten_bit: bool,
+    ) -> Option<&CopyInput> {
         if self.copy_input.is_none() {
-            if width <= 0 || height <= 0 { return None; }
+            if width <= 0 || height <= 0 {
+                return None;
+            }
             let desc = D3D11_TEXTURE2D_DESC {
-                Width: width as u32, Height: height as u32, MipLevels: 1, ArraySize: 1,
-                Format: if ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 },
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default()
+                Width: width as u32,
+                Height: height as u32,
+                MipLevels: 1,
+                ArraySize: 1,
+                Format: if ten_bit {
+                    DXGI_FORMAT_P010
+                } else {
+                    DXGI_FORMAT_NV12
+                },
+                SampleDesc: DXGI_SAMPLE_DESC {
+                    Count: 1,
+                    Quality: 0,
+                },
+                Usage: D3D11_USAGE_DEFAULT,
+                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                ..Default::default()
             };
             let mut texture = None;
             // SAFETY: `device` is a live D3D11 device on the presenting thread.
@@ -118,7 +154,11 @@ impl Packed {
             if let Some(target) = target {
                 device.CreateRenderTargetView(target, None, Some(&mut render_target))?;
             }
-            let vertex_code = compile(include_bytes!("../../packed444.hlsl"), s!("vertex"), s!("vs_5_0"))?;
+            let vertex_code = compile(
+                include_bytes!("../../packed444.hlsl"),
+                s!("vertex"),
+                s!("vs_5_0"),
+            )?;
             let mut vertex = None;
             device.CreateVertexShader(
                 std::slice::from_raw_parts(
@@ -129,11 +169,23 @@ impl Packed {
                 Some(&mut vertex),
             )?;
             let fragment_code = if target.is_some() {
-                compile(include_bytes!("../../packed444.hlsl"), s!("fragment"), s!("ps_5_0"))?
+                compile(
+                    include_bytes!("../../packed444.hlsl"),
+                    s!("fragment"),
+                    s!("ps_5_0"),
+                )?
             } else if hdr {
-                compile(include_bytes!("../../packed444.hlsl"), s!("present"), s!("ps_5_0"))?
+                compile(
+                    include_bytes!("../../packed444.hlsl"),
+                    s!("present"),
+                    s!("ps_5_0"),
+                )?
             } else {
-                let source = [b"#define SDR_PRESENT 1\n".as_slice(), include_bytes!("../../packed444.hlsl")].concat();
+                let source = [
+                    b"#define SDR_PRESENT 1\n".as_slice(),
+                    include_bytes!("../../packed444.hlsl"),
+                ]
+                .concat();
                 compile(&source, s!("present"), s!("ps_5_0"))?
             };
             let mut fragment = None;
@@ -196,37 +248,65 @@ impl Packed {
         self.shared_views(&mut state, frame).is_some()
     }
 
-    fn shared_views(&self, state: &mut PackedInput, frame: &media::Frame) -> Option<[Option<ID3D11ShaderResourceView>; 2]> {
+    fn shared_views(
+        &self,
+        state: &mut PackedInput,
+        frame: &media::Frame,
+    ) -> Option<[Option<ID3D11ShaderResourceView>; 2]> {
         #[cfg(test)]
-        if state.force_copy { return None; }
-        if !frame.is_d3d11_bridge() || self.width <= 0 || self.height <= 0 { return None; }
+        if state.force_copy {
+            return None;
+        }
+        if !frame.is_d3d11_bridge() || self.width <= 0 || self.height <= 0 {
+            return None;
+        }
         let bridge_id = frame.d3d11_bridge_id()?;
         if state.shared_bridge_id != Some(bridge_id) {
             state.shared_views.clear();
             state.shared_bridge_id = Some(bridge_id);
         }
         let surface = frame.d3d11_surface()?;
-        if !surface.readable || surface.slice != 0 { return None; }
+        if !surface.readable || surface.slice != 0 {
+            return None;
+        }
         let key = surface.texture as usize;
-        if let Some((_, _, views)) = state.shared_views.iter().find(|(cached, _, _)| *cached == key) {
+        if let Some((_, _, views)) = state
+            .shared_views
+            .iter()
+            .find(|(cached, _, _)| *cached == key)
+        {
             return Some(views.clone());
         }
         // SAFETY: `surface.texture` is a live `ID3D11Texture2D` kept alive by `frame`.
         let source = unsafe { ID3D11Texture2D::from_raw_borrowed(&surface.texture) }?;
         // SAFETY: `source` is a live `ID3D11Texture2D`.
-        if unsafe { source.GetDevice() }.ok()?.as_raw() != self.device.as_raw() { return None; }
+        if unsafe { source.GetDevice() }.ok()?.as_raw() != self.device.as_raw() {
+            return None;
+        }
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         // SAFETY: `source` is a live `ID3D11Texture2D`.
         unsafe { source.GetDesc(&mut desc) };
-        let expected = if self.ten_bit { DXGI_FORMAT_P010 } else { DXGI_FORMAT_NV12 };
-        if desc.ArraySize != 1 || desc.Format != expected || desc.Width < self.width as u32
-            || desc.Height < self.height as u32 || desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0 {
+        let expected = if self.ten_bit {
+            DXGI_FORMAT_P010
+        } else {
+            DXGI_FORMAT_NV12
+        };
+        if desc.ArraySize != 1
+            || desc.Format != expected
+            || desc.Width < self.width as u32
+            || desc.Height < self.height as u32
+            || desc.BindFlags & D3D11_BIND_SHADER_RESOURCE.0 as u32 == 0
+        {
             return None;
         }
         // SAFETY: `source` belongs to `self.device` and passed format, geometry, and bind checks.
         let views = unsafe { create_plane_views(&self.device, source, self.ten_bit) }.ok()?;
-        if state.shared_views.len() >= MAX_SHARED_VIEWS { state.shared_views.remove(0); }
-        state.shared_views.push((key, source.clone(), views.clone()));
+        if state.shared_views.len() >= MAX_SHARED_VIEWS {
+            state.shared_views.remove(0);
+        }
+        state
+            .shared_views
+            .push((key, source.clone(), views.clone()));
         Some(views)
     }
 
@@ -276,7 +356,9 @@ impl Packed {
                 return true;
             }
             state.held = None;
-            let Some(copy) = state.ensure_copy_input(&self.device, self.width, self.height, self.ten_bit) else {
+            let Some(copy) =
+                state.ensure_copy_input(&self.device, self.width, self.height, self.ten_bit)
+            else {
                 return false;
             };
             copy.texture.as_raw()
@@ -292,45 +374,126 @@ impl Packed {
     /// # Safety
     /// `swapchain` must be the live `IDXGISwapChain` on this thread.
     #[allow(clippy::too_many_arguments)] // the presentation's own values, passed as they are
-    pub unsafe fn present(&self, swapchain: *mut c_void, output: (i32, i32), parameters: &[u32; 12], destination: &[f32; 4], linear: bool, scale: f32,
-        warp: &super::super::frame_warp::WarpDraw) -> bool {
+    pub unsafe fn present(
+        &self,
+        swapchain: *mut c_void,
+        output: (i32, i32),
+        parameters: &[u32; 12],
+        destination: &[f32; 4],
+        linear: bool,
+        scale: f32,
+        warp: &super::super::frame_warp::WarpDraw,
+    ) -> bool {
         // SAFETY: caller guarantees `swapchain` is the live swap chain on this thread.
-        let Ok(target) = (unsafe { self.back_buffer.borrow_mut().view(swapchain, output) }) else { return false; };
-        self.present_target(&target, output, parameters, destination, linear, scale, warp)
+        let Ok(target) = (unsafe { self.back_buffer.borrow_mut().view(swapchain, output) }) else {
+            return false;
+        };
+        self.present_target(
+            &target,
+            output,
+            parameters,
+            destination,
+            linear,
+            scale,
+            warp,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn present_target(&self, target: &ID3D11RenderTargetView, output: (i32, i32), parameters: &[u32; 12], destination: &[f32; 4], linear: bool, scale: f32,
-        warp: &super::super::frame_warp::WarpDraw) -> bool {
+    pub(super) fn present_target(
+        &self,
+        target: &ID3D11RenderTargetView,
+        output: (i32, i32),
+        parameters: &[u32; 12],
+        destination: &[f32; 4],
+        linear: bool,
+        scale: f32,
+        warp: &super::super::frame_warp::WarpDraw,
+    ) -> bool {
         if output.0 <= 0 || output.1 <= 0 {
             return false;
         }
         let x = destination[0].max(0.0);
         let y = destination[1].max(0.0);
-        let clipped = [x, y, (destination[0] + destination[2]).min(output.0 as f32) - x,
-            (destination[1] + destination[3]).min(output.1 as f32) - y];
-        if !clipped[2].is_finite() || !clipped[3].is_finite() || clipped[2] <= 0.0 || clipped[3] <= 0.0 {
+        let clipped = [
+            x,
+            y,
+            (destination[0] + destination[2]).min(output.0 as f32) - x,
+            (destination[1] + destination[3]).min(output.1 as f32) - y,
+        ];
+        if !clipped[2].is_finite()
+            || !clipped[3].is_finite()
+            || clipped[2] <= 0.0
+            || clipped[3] <= 0.0
+        {
             return false;
         }
         // SAFETY: `self.device` is live on this thread.
         let mask = unsafe { self.mask.borrow_mut().view(&self.device, warp) };
         let (row, lens, v2) = (warp.row(mask.is_some()), warp.lens_row(), warp.v2_row());
-        let presentation = [destination[0], destination[1], destination[2], destination[3], u32::from(linear) as f32, scale, 0.0, 0.0,
-            row[0], row[1], row[2], row[3], lens[0], lens[1], lens[2], lens[3], v2[0], v2[1], v2[2], v2[3]];
+        let presentation = [
+            destination[0],
+            destination[1],
+            destination[2],
+            destination[3],
+            u32::from(linear) as f32,
+            scale,
+            0.0,
+            0.0,
+            row[0],
+            row[1],
+            row[2],
+            row[3],
+            lens[0],
+            lens[1],
+            lens[2],
+            lens[3],
+            v2[0],
+            v2[1],
+            v2[2],
+            v2[3],
+        ];
         let state = self.input.borrow();
         if let Some((frame, views)) = &state.held {
-            self.render(&[Some(target.clone())], parameters, &clipped, Some((&presentation, mask)), views, Some(frame))
+            self.render(
+                &[Some(target.clone())],
+                parameters,
+                &clipped,
+                Some((&presentation, mask)),
+                views,
+                Some(frame),
+            )
         } else if let Some(copy) = &state.copy_input {
-            self.render(&[Some(target.clone())], parameters, &clipped, Some((&presentation, mask)), &copy.planes, None)
+            self.render(
+                &[Some(target.clone())],
+                parameters,
+                &clipped,
+                Some((&presentation, mask)),
+                &copy.planes,
+                None,
+            )
         } else {
             false
         }
     }
 
-    fn render(&self, target: &[Option<ID3D11RenderTargetView>; 1], parameters: &[u32; 12], destination: &[f32; 4],
-        presentation: Option<(&[f32; PRESENTATION_FLOATS], Option<ID3D11ShaderResourceView>)>,
-        planes: &[Option<ID3D11ShaderResourceView>; 2], lock_frame: Option<&media::Frame>) -> bool {
-        if !destination[2].is_finite() || !destination[3].is_finite() || destination[2] <= 0.0 || destination[3] <= 0.0 {
+    fn render(
+        &self,
+        target: &[Option<ID3D11RenderTargetView>; 1],
+        parameters: &[u32; 12],
+        destination: &[f32; 4],
+        presentation: Option<(
+            &[f32; PRESENTATION_FLOATS],
+            Option<ID3D11ShaderResourceView>,
+        )>,
+        planes: &[Option<ID3D11ShaderResourceView>; 2],
+        lock_frame: Option<&media::Frame>,
+    ) -> bool {
+        if !destination[2].is_finite()
+            || !destination[3].is_finite()
+            || destination[2] <= 0.0
+            || destination[3] <= 0.0
+        {
             return false;
         }
         if let Some(frame) = lock_frame
@@ -366,7 +529,9 @@ impl Packed {
                     return false;
                 }
                 c.PSSetConstantBuffers(1, Some(&self.presentation));
-                if mask.is_some() { c.PSSetShaderResources(2, Some(&[mask])); }
+                if mask.is_some() {
+                    c.PSSetShaderResources(2, Some(&[mask]));
+                }
             }
             c.Draw(3, 0);
             let mut commands = None;

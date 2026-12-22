@@ -270,9 +270,17 @@ def cmd_encode(args):
                 cmd = [str(args.amf_quality), '--codec', args.codec, '--width', str(width), '--height', str(height),
                        '--fps', '60', '--bitrate', str(bitrate), '--frames', str(count), '--packing', str(packing),
                        '--csc-mode', '2', '--out', str(stream)] + (['--ten-bit', '1'] if args.ten_bit else [])
-                done = subprocess.run(cmd, stdin=source.stdout, capture_output=True, text=True)
-                source.stdout.close()
-                source.wait()
+                try:
+                    done = subprocess.run(cmd, stdin=source.stdout, capture_output=True, text=True)
+                finally:
+                    source.stdout.close()
+                    if source.poll() is None:
+                        source.terminate()
+                    try:
+                        source.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        source.kill()
+                        source.wait()
                 if done.returncode:
                     print(f'{name}: amf_quality exit {done.returncode}: {done.stderr[-600:]}', file=sys.stderr)
                     return done.returncode

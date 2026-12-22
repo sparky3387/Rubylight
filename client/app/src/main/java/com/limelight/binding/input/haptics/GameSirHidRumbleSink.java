@@ -205,6 +205,7 @@ public final class GameSirHidRumbleSink implements UsbRumbleSink {
         List<UsbInterface> pass2Candidates = null;
         StringBuilder probeDiagnostics = null;
         boolean multiInterface = device.getInterfaceCount() > 1;
+        int minHidIfaceId = Integer.MAX_VALUE;
 
         // Pass 1: Non-destructive probe via unclaimed GET_DESCRIPTOR, preserving existing behavior
         // when the kernel allows unclaimed reads (including vendor interfaces without Interrupt OUT).
@@ -212,6 +213,9 @@ public final class GameSirHidRumbleSink implements UsbRumbleSink {
             UsbInterface iface = device.getInterface(i);
             if (!isHidAltZero(iface)) {
                 continue;
+            }
+            if (iface.getId() < minHidIfaceId) {
+                minHidIfaceId = iface.getId();
             }
             int len;
             try {
@@ -230,11 +234,13 @@ public final class GameSirHidRumbleSink implements UsbRumbleSink {
             }
             probeDiagnostics = appendDiagnostic(probeDiagnostics,
                     "iface " + iface.getId() + " unclaimed GET_DESCRIPTOR=" + len);
-            // Only non-primary HID interfaces carrying an Interrupt OUT endpoint may be claimed in
-            // Pass 2. Never claim interface 0 on multi-interface devices (even if it carries an
-            // Interrupt OUT endpoint) or any IN-only HID interface, because Android's
+            // Only secondary HID interfaces carrying an Interrupt OUT endpoint may be claimed in
+            // Pass 2. Never claim interface 0 or the primary (lowest-ID) HID interface on
+            // multi-interface devices (e.g. G8+ MFi with USB audio on interfaces 0-2 and gamepad
+            // HID on interface 3) or any IN-only HID interface, because Android's
             // releaseInterface() does not reattach kernel usbhid to the gamepad input interface.
-            if (findInterruptOutEndpoint(iface) != null && !(multiInterface && iface.getId() == 0)) {
+            if (findInterruptOutEndpoint(iface) != null
+                    && !(multiInterface && (iface.getId() == 0 || iface.getId() == minHidIfaceId))) {
                 if (pass2Candidates == null) {
                     pass2Candidates = new ArrayList<>();
                 }
@@ -247,7 +253,7 @@ public final class GameSirHidRumbleSink implements UsbRumbleSink {
         // whose Pass 1 read failed, verify the 0xFF7A descriptor, and release any non-match.
         if (pass2Candidates != null) {
             for (UsbInterface iface : pass2Candidates) {
-                if (multiInterface && iface.getId() == 0) {
+                if (multiInterface && (iface.getId() == 0 || iface.getId() == minHidIfaceId)) {
                     continue;
                 }
                 boolean claimed;

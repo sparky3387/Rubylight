@@ -43,11 +43,11 @@ fn host_control_reads_only_true_and_the_string_true() {
 fn imported_vibepollo_state_starts_without_host_control() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("state.json");
-    let identity = crypto::Identity::generate().unwrap();
+    let cert = crate::test_cert(0);
     write_json(
         &p,
         &json!({"root":{"named_devices":[
-            {"name":"Old","uuid":"old","cert":identity.certificate,"perm":u32::MAX,
+            {"name":"Old","uuid":"old","cert":cert,"perm":u32::MAX,
              "allow_client_commands":true}
         ]}}),
     )
@@ -204,14 +204,14 @@ fn a_hand_edited_folder_id_the_console_refuses_grants_nothing() {
 fn imported_vibepollo_sleep_opt_in_is_honoured() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("state.json");
-    let identity = crypto::Identity::generate().unwrap();
-    let other = crypto::Identity::generate().unwrap();
+    let cert = crate::test_cert(0);
+    let other_cert = crate::test_cert(1);
     write_json(
         &p,
         &json!({"root":{"named_devices":[
-            {"name":"Opted in","uuid":"in","cert":identity.certificate,"perm":u32::MAX,
+            {"name":"Opted in","uuid":"in","cert":cert,"perm":u32::MAX,
              "allow_sleep":true},
-            {"name":"Not","uuid":"out","cert":other.certificate,"perm":u32::MAX,
+            {"name":"Not","uuid":"out","cert":other_cert,"perm":u32::MAX,
              "allow_sleep":"true"}
         ]}}),
     )
@@ -235,11 +235,14 @@ fn webrtc_client(n: u8, name: &str) -> Client {
     .unwrap()
 }
 fn phone(name: &str) -> Client {
-    let identity = crypto::Identity::generate().unwrap();
+    let cert = match name {
+        "Other" => crate::test_cert(1),
+        _ => crate::test_cert(0),
+    };
     serde_json::from_value(
-            json!({"name":name,"uuid":format!("phone-{name}"),"cert":identity.certificate,"perm":FIRST_DEVICE_PERMISSION}),
-        )
-        .unwrap()
+        json!({"name":name,"uuid":format!("phone-{name}"),"cert":cert,"perm":FIRST_DEVICE_PERMISSION}),
+    )
+    .unwrap()
 }
 fn perm_of(s: &PairedState, name: &str) -> u32 {
     s.clients.iter().find(|c| c.name == name).unwrap().perm
@@ -324,6 +327,21 @@ fn existing_credentials_format() {
     assert!(c.verifies("User", "password"));
     assert!(!c.verifies("other", "password"));
     assert!(!c.verifies("user", "wrong"));
+    // A correct username against a malformed PBKDF2 record never verifies (and
+    // pays the dummy KDF on the way out, like every other failure here).
+    for record in [
+        "pbkdf2-sha256$600000",
+        "pbkdf2-sha256$notanumber$abcd",
+        "pbkdf2-sha256$99999999$abababababababababababababababababababababababababababababababab",
+        "pbkdf2-sha256$600000$zz",
+        "pbkdf2-sha256$600000$aabb",
+    ] {
+        let malformed = Credentials {
+            password: record.into(),
+            ..c.clone()
+        };
+        assert!(!malformed.verifies("user", "password"), "{record}");
+    }
     // Independent SHA-256/password+salt vector in C++ util::hex byte order.
     let mut previous = Credentials {
         password: "F88D961F52F30D505CC0CBB98D01B38D0D789C075812B3C38748CEEAFFB73367".into(),
@@ -477,13 +495,13 @@ fn an_app_written_with_nulls_by_another_tool_loads_with_empty_fields() {
 fn a_device_s_overrides_take_the_current_setting_names() {
     let d = tempfile::tempdir().unwrap();
     let p = d.path().join("state.json");
-    let identity = crypto::Identity::generate().unwrap();
+    let cert = crate::test_cert(0);
     let mut s = PairedState::load(&p).unwrap();
     s.add(
         &p,
         Client {
             name: "Phone".into(),
-            cert: identity.certificate.clone(),
+            cert,
             uuid: "a".into(),
             perm: 0x071f_1f00,
             enabled: true,

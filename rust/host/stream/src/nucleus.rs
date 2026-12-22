@@ -2,8 +2,8 @@
 //! handlers and games it offers as co-op library entries, and the one
 //! session Nucleus runs at a time.
 //!
-//! A launch of a co-op entry, or of an app a device streams in the
-//! background, is admitted here ([`Registry::admit`], [`Game`]) and
+//! A launch of a co-op entry, or a background game explicitly set to use the helper,
+//! is admitted here ([`Registry::admit`], [`Game`]) and
 //! carries its [`Seat`] (`Launch::nucleus`) and its [`Held`] slot
 //! (`Launch::held`). Its stream reaches the session's [`Instance`] through
 //! [`Registry::instance`]; the launch's last copy gives the slot back with

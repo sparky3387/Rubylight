@@ -14,6 +14,15 @@ windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Graphics_
 [build-dependencies]
 embed-resource = "3.0.12"
 
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unimplemented = "warn"
+undocumented_unsafe_blocks = "warn"
+
 [profile.release]
 panic = "abort"
 lto = "thin"

@@ -7,6 +7,13 @@ use std::time::{Duration, Instant};
 /// flapping encoder configuration or client HDR mode (`0x010e`).
 pub const HDR_FALLBACK_GRACE: Duration = Duration::from_secs(2);
 
+/// How long a fallen-back stream must continuously observe HDR again before
+/// restoring HDR. Half the fallback grace: returning to HDR rebuilds the
+/// encoder and resets tone mapping, so a brief HDR blink during a display
+/// mode switch must not flap the stream back and forth, but a user who
+/// turned HDR back on should not wait the full fallback grace either.
+pub const HDR_RESTORE_DEBOUNCE: Duration = Duration::from_secs(1);
+
 /// Mid-stream HDR/SDR transition decided by [`HdrFallback`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HdrTransition {
@@ -30,10 +37,13 @@ pub fn restore_hdr(stream: &mut crate::rtsp::Negotiated, negotiated: &crate::rts
 }
 
 /// Tracks mid-stream HDR-to-SDR fallback debounce and automatic HDR recovery
-/// for non-WebRTC streams that negotiated HDR.
+/// for streams that negotiated HDR. WebRTC tracks the same sustained-SDR
+/// window; its caller ends the session (instead of falling back to SDR)
+/// once the window elapses, which [`Self::sustained_sdr`] reports.
 #[derive(Default, Debug)]
 pub struct HdrFallback {
     sdr_since: Option<Instant>,
+    hdr_since: Option<Instant>,
     seen_hdr: bool,
     last_rtx_hdr: bool,
 }
@@ -49,6 +59,29 @@ impl HdrFallback {
     /// succeeded in HDR before entering the main frame loop).
     pub fn note_hdr_active(&mut self) {
         self.seen_hdr = true;
+    }
+
+    /// Whether the display has now been continuously in SDR for
+    /// [`HDR_FALLBACK_GRACE`], sharing the window [`Self::observe_for_encoder`]
+    /// tracks. A transient SDR frame (exclusive-fullscreen or mode switch)
+    /// starts the window; any other reading resets it. Used by the WebRTC
+    /// gate, which must hold back transient SDR frames and only end the
+    /// session once SDR is sustained, as a user turning HDR off is.
+    pub fn sustained_sdr(&mut self, display_in_hdr: Option<bool>, now: Instant) -> bool {
+        if display_in_hdr == Some(true) {
+            self.seen_hdr = true;
+        }
+        if display_in_hdr != Some(false) {
+            self.sdr_since = None;
+            return false;
+        }
+        let since = *self.sdr_since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= HDR_FALLBACK_GRACE {
+            self.sdr_since = None;
+            true
+        } else {
+            false
+        }
     }
 
     /// Whether a stream must fall back to ten-bit SDR immediately at startup
@@ -73,9 +106,10 @@ impl HdrFallback {
     ///   back immediately when RTX HDR turns off mid-stream on a non-HDR
     ///   display (`display_in_hdr != Some(true)`).
     /// - While fallen back to ten-bit SDR on an originally negotiated HDR
-    ///   stream, returns to HDR immediately once RTX HDR turns on or capture
-    ///   delivers a non-BGRA8 surface with Windows reporting the output back
-    ///   in HDR (`Some(true)`).
+    ///   stream, returns to HDR only once RTX HDR turns on or capture
+    ///   delivers a non-BGRA8 surface with Windows reporting the output in
+    ///   HDR (`Some(true)`) continuously for [`HDR_RESTORE_DEBOUNCE`], so a
+    ///   brief HDR blink does not rebuild the encoder back and forth.
     #[allow(clippy::too_many_arguments)]
     pub fn observe(
         &mut self,
@@ -118,14 +152,17 @@ impl HdrFallback {
         encoder_missing: bool,
         now: Instant,
     ) -> HdrTransition {
-        if webrtc || !negotiated_hdr {
+        let _ = webrtc;
+        if !negotiated_hdr {
             self.sdr_since = None;
+            self.hdr_since = None;
             self.last_rtx_hdr = false;
             return HdrTransition::None;
         }
         let rtx_hdr_turned_off = self.last_rtx_hdr && !rtx_hdr_active;
         self.last_rtx_hdr = rtx_hdr_active;
         if stream_hdr {
+            self.hdr_since = None;
             if rtx_hdr_turned_off && display_in_hdr != Some(true) {
                 self.sdr_since = None;
                 return HdrTransition::FallbackToSdr;
@@ -151,8 +188,15 @@ impl HdrFallback {
             self.sdr_since = None;
             if rtx_hdr_active || (!source_is_bgra8 && display_in_hdr == Some(true)) {
                 self.seen_hdr = true;
-                HdrTransition::RestoreHdr
+                let since = *self.hdr_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= HDR_RESTORE_DEBOUNCE {
+                    self.hdr_since = None;
+                    HdrTransition::RestoreHdr
+                } else {
+                    HdrTransition::None
+                }
             } else {
+                self.hdr_since = None;
                 HdrTransition::None
             }
         }
@@ -408,15 +452,36 @@ mod tests {
             HdrTransition::None
         );
 
-        // Once capture delivers FP16/PQ10 with display HDR active, HDR restores immediately.
+        // Once capture delivers FP16/PQ10 with display HDR active, HDR
+        // restores only after a sustained HDR debounce, not on the first frame.
         assert_eq!(
             tracker.observe(false, true, false, false, Some(true), false, after),
+            HdrTransition::None
+        );
+        assert_eq!(
+            tracker.observe(
+                false,
+                true,
+                false,
+                false,
+                Some(true),
+                false,
+                after + HDR_RESTORE_DEBOUNCE,
+            ),
             HdrTransition::RestoreHdr
         );
 
-        // Originally SDR (including hdrMode=0 / prefer_sdr_10bit) and WebRTC never transition here.
+        // Originally SDR (including hdrMode=0 / prefer_sdr_10bit) never transitions here.
         assert_eq!(
             tracker.observe(false, false, false, false, Some(true), false, after),
+            HdrTransition::None
+        );
+        // WebRTC tracks the same sustained-SDR window: transient SDR is held
+        // inside the grace, sustained SDR reports the fallback the WebRTC
+        // gate ends the session on (instead of dropping to SDR).
+        let webrtc_sdr = after + HDR_FALLBACK_GRACE * 2;
+        assert_eq!(
+            tracker.observe(true, true, true, true, Some(false), false, webrtc_sdr),
             HdrTransition::None
         );
         assert_eq!(
@@ -427,9 +492,9 @@ mod tests {
                 true,
                 Some(false),
                 false,
-                after + HDR_FALLBACK_GRACE * 2,
+                webrtc_sdr + HDR_FALLBACK_GRACE,
             ),
-            HdrTransition::None
+            HdrTransition::FallbackToSdr
         );
         // Active RTX HDR on BGRA8 never falls back.
         assert_eq!(
@@ -660,7 +725,8 @@ mod tests {
                 ),
                 HdrTransition::FallbackToSdr
             );
-            // Toggling RTX HDR back on while fallen back to SDR restores HDR on BGRA8.
+            // Toggling RTX HDR back on while fallen back to SDR restores HDR
+            // on BGRA8 only after the sustained-HDR debounce.
             assert_eq!(
                 tracker.observe(
                     false,
@@ -671,8 +737,82 @@ mod tests {
                     true,
                     now + Duration::from_millis(32),
                 ),
+                HdrTransition::None
+            );
+            assert_eq!(
+                tracker.observe(
+                    false,
+                    true,
+                    false,
+                    true,
+                    display_in_hdr,
+                    true,
+                    now + Duration::from_millis(32) + HDR_RESTORE_DEBOUNCE,
+                ),
                 HdrTransition::RestoreHdr
             );
         }
+    }
+
+    #[test]
+    fn sustained_sdr_holds_transients_and_only_reports_after_the_grace() {
+        let now = Instant::now();
+        let mut tracker = HdrFallback::default();
+        // Transient SDR frames inside the grace are held, not sustained.
+        assert!(!tracker.sustained_sdr(Some(false), now));
+        assert!(!tracker.sustained_sdr(
+            Some(false),
+            now + HDR_FALLBACK_GRACE - Duration::from_millis(1)
+        ));
+        // An HDR (or unreadable) reading resets the continuous-SDR window.
+        assert!(!tracker.sustained_sdr(Some(true), now + HDR_FALLBACK_GRACE));
+        assert!(tracker.ever_hdr());
+        let restarted = now + HDR_FALLBACK_GRACE + Duration::from_millis(100);
+        assert!(!tracker.sustained_sdr(Some(false), restarted));
+        assert!(!tracker.sustained_sdr(None, restarted + Duration::from_secs(3)));
+        let second = restarted + Duration::from_secs(4);
+        assert!(!tracker.sustained_sdr(Some(false), second));
+        assert!(tracker.sustained_sdr(Some(false), second + HDR_FALLBACK_GRACE));
+    }
+
+    #[test]
+    fn a_brief_hdr_blink_does_not_restore_after_fallback() {
+        let now = Instant::now();
+        let mut tracker = HdrFallback::default();
+        // Fallen back to SDR, then a single HDR frame and SDR again:
+        // the restore debounce window restarts, so no encoder rebuild flaps.
+        assert_eq!(
+            tracker.observe(false, true, false, false, Some(true), false, now),
+            HdrTransition::None
+        );
+        assert_eq!(
+            tracker.observe(
+                false,
+                true,
+                false,
+                false,
+                Some(false),
+                false,
+                now + Duration::from_millis(100),
+            ),
+            HdrTransition::None
+        );
+        let restarted = now + Duration::from_secs(1);
+        assert_eq!(
+            tracker.observe(false, true, false, false, Some(true), false, restarted),
+            HdrTransition::None
+        );
+        assert_eq!(
+            tracker.observe(
+                false,
+                true,
+                false,
+                false,
+                Some(true),
+                false,
+                restarted + HDR_RESTORE_DEBOUNCE,
+            ),
+            HdrTransition::RestoreHdr
+        );
     }
 }

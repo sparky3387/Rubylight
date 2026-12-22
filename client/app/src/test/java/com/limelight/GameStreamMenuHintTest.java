@@ -29,11 +29,13 @@ import static org.robolectric.Shadows.shadowOf;
         shadows = PcViewLifecycleTest.NoNativeMoonBridge.class,
         instrumentedPackages = "com.limelight.nvstream.jni")
 public class GameStreamMenuHintTest {
-    private static Game streamingGame() {
+    private static Game streamingGame(boolean disableWarnings) {
         Game game = Robolectric.buildActivity(Game.class).get();
         game.setTheme(R.style.StreamTheme);
         game.setContentView(R.layout.activity_game);
-        ReflectionHelpers.setField(game, "prefConfig", new PreferenceConfiguration());
+        PreferenceConfiguration prefs = new PreferenceConfiguration();
+        prefs.disableWarnings = disableWarnings;
+        ReflectionHelpers.setField(game, "prefConfig", prefs);
         NvApp app = new NvApp("Game", 73, false);
         ReflectionHelpers.setField(game, "app", app);
         ReflectionHelpers.setField(game, "foreground", true);
@@ -50,12 +52,25 @@ public class GameStreamMenuHintTest {
         return game;
     }
 
+    private static Game streamingGame() {
+        return streamingGame(false);
+    }
+
     private static TextView hint(Game game) {
         return game.findViewById(R.id.streamMenuHint);
     }
 
     private static void show(Game game) {
         ReflectionHelpers.callInstanceMethod(game.overlays, "showStreamMenuHint");
+    }
+
+    @Test
+    public void defaultSettingsSuppressFirstStreamMenuHint() {
+        Game game = streamingGame(new PreferenceConfiguration().disableWarnings);
+        assertTrue(game.prefConfig.disableWarnings);
+        show(game);
+        assertEquals(View.GONE, hint(game).getVisibility());
+        assertFalse(StreamMenuHint.seen(game));
     }
 
     @Test

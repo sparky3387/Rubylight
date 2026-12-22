@@ -411,4 +411,143 @@ mod tests {
         q.drain(std::time::Instant::now(), false, &mut enet);
         assert_eq!(enet.len(), 3, "arrival + neutral controller + motion all ordered in ENet");
     }
+
+    #[test]
+    fn direct_udp_and_unreliable_entries_do_not_stall_behind_unrelated_reliable_or_full_window() {
+        let key: Key = [0x33; 16];
+        let receiver = UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver
+            .set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let remote = receiver.local_addr().unwrap();
+        let sender_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sender = Arc::new(DirectInputSender::new(
+            key,
+            sender_sock,
+            remote,
+            Arc::new(AtomicBool::new(false)),
+        ));
+        let caps = HostCapabilities {
+            app_version: [7, 1, 431, -1],
+            feature_flags: feature::CONTROLLER_TOUCH_EVENTS | feature::PEN_TOUCH_EVENTS,
+            encryption_enabled: encryption::CONTROL_V2,
+            control_messages: Vec::new(),
+            client_roaming: false,
+            direct_input: true,
+            cursor_shape_large: false,
+            cursor_state: false,
+        };
+        let mut q = InputQueue::new(&caps);
+        q.set_unbatched(true);
+        let mut init = Vec::new();
+        let now = std::time::Instant::now();
+        q.drain(now, false, &mut init);
+        q.set_direct_input(Some(sender));
+
+        // Put a reliable keyboard press and reliable controller button press in `entries`
+        // (simulating reliable entries held in queue while ENet window is full).
+        q.send_keyboard(0x41, true, 0, 0).unwrap();
+        q.send_controller(0, 1, 0x1000, 0, 0, (0, 0), (0, 0))
+            .unwrap();
+        assert_eq!(q.len(), 2);
+
+        // 1. Direct-UDP mouse move, absolute mouse, gyro, and controller touchpad MOVE must
+        //    NOT be blocked by unrelated Keyboard/Controller entries in `self.entries`.
+        q.send_mouse_move(11, -4).unwrap();
+        let mut buf = [0u8; MAX_DATAGRAM_BYTES];
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        let (hdr, _) = open_wire(&key, &buf[..n]);
+        assert_eq!(hdr.flags, FLAG_ADDITIVE);
+
+        q.send_mouse_position(400, 300, 1920, 1080).unwrap();
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        let (hdr, _) = open_wire(&key, &buf[..n]);
+        assert_eq!(hdr.flags, 0);
+
+        q.send_controller_motion(0, motion_type::GYRO, 0.5, 1.0, -0.5)
+            .unwrap();
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        let _ = open_wire(&key, &buf[..n]);
+
+        q.send_controller_touch(0, touch_event::MOVE, 0, 1, 0.25, 0.75, 1.0)
+            .unwrap();
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        let _ = open_wire(&key, &buf[..n]);
+        assert_eq!(q.len(), 2, "only the 2 held reliable entries remain queued");
+
+        // 2. When ENet's reliable window is full (`hold_reliable = true`), `poll_batch_with_window`
+        //    holds reliable entries (Keyboard, Controller, MouseButton, Touch::DOWN, gyro park)
+        //    while still draining unreliable entries (Touch::MOVE on non-conflicting channel) and
+        //    coalesced Direct-UDP RelativeMouse!
+        q.send_touch(touch_event::MOVE, 1, 0.5, 0.5, 1.0, 0.0, 0.0, 0)
+            .unwrap();
+        q.set_unbatched(false);
+        q.set_motion_batching_interval(Duration::from_millis(20));
+        // Coalesce a relative move behind the held reliable entries.
+        q.send_mouse_move(3, 5).unwrap();
+        // Force it into `entries` (since `due` is false right after the previous mouse move).
+        assert_eq!(q.len(), 4);
+
+        let mut batch = crate::input::queue::InputBatch::default();
+        let (wake, waited) = q.poll_batch_with_window(now, false, true, &mut batch);
+        assert!(waited, "Keyboard + Controller remain held for ENet window");
+        assert!(wake.is_some(), "mouse batching timer armed while window is full");
+        // Touch::MOVE (unreliable) drained even while reliable entries waited!
+        let mut drained_magics = Vec::new();
+        batch.for_each(|data, _ch, del| {
+            drained_magics.push((u32::from_le_bytes(data[4..8].try_into().unwrap()), del));
+        });
+        assert_eq!(
+            drained_magics,
+            [(crate::input::packets::magic::TOUCH, crate::control::wire::Delivery::Unreliable)]
+        );
+        // Once the mouse batching timer fires, RelativeMouse drains over Direct UDP while
+        // Keyboard + Controller stay queued waiting for the ENet reliable window!
+        batch.clear();
+        let (wake2, waited2) =
+            q.poll_batch_with_window(wake.unwrap(), false, true, &mut batch);
+        assert!(waited2);
+        assert!(wake2.is_none());
+        let mut second_magics = Vec::new();
+        batch.for_each(|data, _, _| second_magics.push(data.len()));
+        assert!(second_magics.is_empty(), "mouse flushed over Direct UDP, not ENet");
+        let (n, _) = receiver.recv_from(&mut buf).unwrap();
+        let (hdr, plain) = open_wire(&key, &buf[..n]);
+        assert_eq!(hdr.flags, FLAG_ADDITIVE);
+        assert_eq!(i16::from_be_bytes([plain[8], plain[9]]), 3);
+        assert_eq!(i16::from_be_bytes([plain[10], plain[11]]), 5);
+        assert_eq!(q.len(), 2, "Keyboard and Controller still held cleanly");
+
+        // 3. A conflicting ordered mouse button in `entries` DOES still fence Direct-UDP mouse.
+        q.send_mouse_button(1, true).unwrap();
+        q.set_unbatched(true);
+        q.send_mouse_move(9, 9).unwrap();
+        assert!(
+            receiver.recv_from(&mut buf).is_err(),
+            "MouseButton in entries must block Direct-UDP mouse bypass"
+        );
+        // With `hold_reliable = true`, MouseMove also stays behind the held MouseButton.
+        batch.clear();
+        let (_, waited3) = q.poll_batch_with_window(
+            now + Duration::from_millis(50),
+            false,
+            true,
+            &mut batch,
+        );
+        assert!(waited3);
+        let mut count = 0;
+        batch.for_each(|_, _, _| count += 1);
+        assert_eq!(count, 0, "MouseMove must stay behind held MouseButton");
+
+        // Once the reliable window opens (`hold_reliable = false`), everything drains in order.
+        batch.clear();
+        let (_, waited4) = q.poll_batch_with_window(
+            now + Duration::from_millis(50),
+            false,
+            false,
+            &mut batch,
+        );
+        assert!(!waited4);
+        assert!(q.is_empty());
+    }
 }

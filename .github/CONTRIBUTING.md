@@ -37,7 +37,7 @@ Before sending a change, run the checks CI runs, in the same shell. Both stages 
 .\rust\build.ps1 -FetchDependencies -Stage Lint
 ```
 
-For console changes, also run `npm ci`, `npm run check` and `node --test "*.test.mjs"` in `rust/web`. Changes confined to `rust/core` can be checked anywhere with `cargo test -p butterpollo-core`.
+For console changes, also run `npm ci`, `npm run check` and `node --test "*.test.mjs"` in `rust/web`. Changes confined to `rust/core` can be checked anywhere with the subcrate that owns them, for example `cargo test -p butterpollo-media-policy` (the others are `butterpollo-config`, `butterpollo-session`, `butterpollo-input-policy` and `butterpollo-crypto`).
 
 ## Expectations for a change
 

@@ -66,20 +66,12 @@ fn after_user_trip_values(
 }
 
 pub(crate) fn long_array(env: &mut JNIEnv, values: &[i64]) -> jlongArray {
-    let Ok(arr) = env.new_long_array(values.len() as i32) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_long_array_region(&arr, 0, values).is_err() {
-        return std::ptr::null_mut();
-    }
-    arr.into_raw()
+    crate::bridge::new_long_array(env, values)
 }
 
 pub(crate) fn new_jstring(env: &JNIEnv, text: &str) -> jstring {
-    match env.new_string(text) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
+    crate::bridge::clear_err(env, env.new_string(text))
+        .map_or(std::ptr::null_mut(), |s| s.into_raw())
 }
 
 fn connected_opt(ms: jlong) -> Option<u64> {

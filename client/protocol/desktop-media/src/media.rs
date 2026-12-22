@@ -30,6 +30,13 @@ mod decoder;
 mod decoder_io;
 mod frame;
 mod hardware;
+mod sw_av1;
+#[cfg(not(target_os = "tvos"))]
+mod sw_h264;
+#[cfg(target_os = "tvos")]
+#[path = "media/sw_h264_tvos.rs"]
+mod sw_h264;
+mod sw_hevc;
 pub(crate) mod wavelet_pool;
 
 pub use audio::{pcm_s16le, OpusDecoder};
@@ -41,14 +48,19 @@ pub(crate) use d3d11::DecodeBridge;
 pub use decoder::v4l2_pts_round_trip;
 pub use decoder::{packet_timebase, D3d11Removal, Received, VideoDecoder, AGAIN};
 #[cfg(windows)]
-pub use frame::{D3d11Surface, DolbyVision};
-pub use frame::{Frame, Picture};
+pub use frame::{D3d11Surface, D3d12Meta, DolbyVision};
+pub use frame::{Frame, Picture, VkMeta};
+#[cfg(target_os = "linux")]
+pub use frame::V4l2Meta;
 #[cfg(target_os = "linux")]
 pub use hardware::vaapi_device;
 pub use hardware::{
     pool_extra, vaapi_node, Codec, DeviceRef, Hardware, Pictures, ProbeHardware, VaapiNode,
     EXTRA_HW_FRAMES, HELD_BEYOND_WAITING,
 };
+pub(crate) use sw_av1::SwAv1;
+pub(crate) use sw_h264::SwH264;
+pub(crate) use sw_hevc::SwHevc;
 
 #[cfg(all(test, target_os = "linux"))]
 use crate::stream::stage_times::Stages;

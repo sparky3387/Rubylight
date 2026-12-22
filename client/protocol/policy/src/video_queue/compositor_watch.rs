@@ -6,7 +6,8 @@
 //! 1. **Trigger 1 (dead render callbacks):** if callbacks expect delivery but fall below 15% for
 //!    3 consecutive seconds after warmup, hold a 5-second keepalive probe (`KeepOn`). Lock ON if
 //!    callbacks recover to >=50%, or stop and give up Trigger 1 on this stream if the HAL never
-//!    delivers them.
+//!    delivers them. A previously observed recovery can start one probe at connection time.
+//!    It needs fresh callback evidence and leaves the ordinary retry budget intact.
 //! 2. **Trigger 2 (late-onset post-handoff judder):** when callbacks are live and upstream decoder
 //!    release cadence is steady (<5% abnormal gaps) while displayed `render_ns` intervals diverge
 //!    from that cadence by >max(5 ms, 35% of frame period) on >=20% of frames for 4 consecutive
@@ -44,6 +45,7 @@ const STAGE2_PROBE_NS: u64 = 8_000_000_000;
 const STAGE2_GOOD_STREAK_SECS: u8 = 3;
 const STAGE2_COOLDOWN_NS: u64 = 300_000_000_000; // 5 min
 const STAGE2_MAX_FAILURES: u8 = 2;
+const POST_LOCK_LOG_COOLDOWN_NS: u64 = 60_000_000_000; // 60 s
 
 const MIN_CADENCE_NS: u64 = 1_000_000; // 1000 Hz upper bound
 const MAX_CADENCE_NS: u64 = 100_000_000; // 10 Hz lower bound
@@ -88,6 +90,7 @@ enum State {
     },
     ProbingTrigger1 {
         started_ns: u64,
+        remembered: bool,
     },
     Stage1Settling {
         pulse_ns: u64,
@@ -119,6 +122,7 @@ struct CadenceStats {
 /// when needed.
 pub struct CompositorWatch {
     state: State,
+    started: bool,
     warmup_start_ns: Option<u64>,
     bucket_start_ns: Option<u64>,
     prev_release_ns: Option<u64>,
@@ -129,6 +133,9 @@ pub struct CompositorWatch {
     keep_on_active: bool,
     recent_pulses_ns: VecDeque<u64>,
     stage2_failures: u8,
+    post_lock_judder_streak: u8,
+    post_lock_judder_last_log_ns: u64,
+    post_lock_dead_cb_last_log_ns: u64,
     events: VecDeque<String>,
 }
 
@@ -146,6 +153,7 @@ impl CompositorWatch {
                 judder_streak: 0,
                 cooldown_until_ns: 0,
             },
+            started: false,
             warmup_start_ns: None,
             bucket_start_ns: None,
             prev_release_ns: None,
@@ -156,7 +164,41 @@ impl CompositorWatch {
             keep_on_active: false,
             recent_pulses_ns: VecDeque::new(),
             stage2_failures: 0,
+            post_lock_judder_streak: 0,
+            post_lock_judder_last_log_ns: 0,
+            post_lock_dead_cb_last_log_ns: 0,
             events: VecDeque::new(),
+        }
+    }
+
+    /// Arms a single startup probe before the first poll. A true result tells the caller to
+    /// start the keepalive now. A window reset cannot reopen this opportunity.
+    pub fn start_remembered_probe(&mut self, now_ns: u64) -> bool {
+        if self.started {
+            return false;
+        }
+        self.started = true;
+        self.bucket.clear();
+        self.warmup_start_ns = Some(now_ns);
+        self.bucket_start_ns = Some(now_ns);
+        self.state = State::ProbingTrigger1 {
+            started_ns: now_ns,
+            remembered: true,
+        };
+        self.keep_on_active = true;
+        self.push_event("CompositorWatch: checking remembered callback recovery at startup".into());
+        true
+    }
+
+    // Video can start before the connection callback arms the probe. MediaCodec can deliver
+    // those earlier frames in a batch afterwards, even though we cleared the sample bucket.
+    fn remembered_probe_start(&self) -> Option<u64> {
+        match self.state {
+            State::ProbingTrigger1 {
+                started_ns,
+                remembered: true,
+            } => Some(started_ns),
+            _ => None,
         }
     }
 
@@ -167,6 +209,7 @@ impl CompositorWatch {
         self.bucket_start_ns = None;
         self.prev_release_ns = None;
         self.prev_render_ns = None;
+        self.post_lock_judder_streak = 0;
         self.bucket.clear();
         if !self.is_locked_on() {
             let cooldown = match self.state {
@@ -185,6 +228,11 @@ impl CompositorWatch {
 
     /// Records a codec output buffer released for presentation (`render == true`).
     pub fn on_released(&mut self, release_ns: u64, expects_render_callback: bool) {
+        if let Some(start) = self.remembered_probe_start()
+            && release_ns < start
+        {
+            return;
+        }
         self.bucket.released = self.bucket.released.saturating_add(1);
         if expects_render_callback {
             self.bucket.expected_cb = self.bucket.expected_cb.saturating_add(1);
@@ -202,8 +250,27 @@ impl CompositorWatch {
         }
     }
 
+    /// A codec echoed the requested timestamp. The callback proves liveness only.
+    pub fn on_untimed_callback(&mut self, release_ns: u64) {
+        if release_ns == 0
+            || self
+                .remembered_probe_start()
+                .is_some_and(|start| release_ns < start)
+        {
+            return;
+        }
+        self.bucket.rendered = self.bucket.rendered.saturating_add(1);
+        self.prev_render_ns = None;
+        self.bucket.render_gaps_ns.clear();
+    }
+
     /// Records a delivered `OnFrameRendered` callback (`render_ns` presentation timestamp).
     pub fn on_rendered(&mut self, handoff_ns: u64, render_ns: u64, _now_ns: u64) {
+        if let Some(start) = self.remembered_probe_start()
+            && (render_ns < start || (handoff_ns != 0 && handoff_ns < start))
+        {
+            return;
+        }
         if render_ns == 0
             || render_ns >= MAX_SENTINEL_NS
             || (handoff_ns != 0
@@ -229,6 +296,11 @@ impl CompositorWatch {
         matches!(self.state, State::LockedOn { .. })
     }
 
+    /// Only dead callback recovery is eligible for a future startup probe.
+    pub fn is_callback_recovery_locked(&self) -> bool {
+        matches!(self.state, State::LockedOn { trigger: 1 })
+    }
+
     pub fn take_event(&mut self) -> Option<String> {
         self.events.pop_front()
     }
@@ -240,6 +312,7 @@ impl CompositorWatch {
         overlay_visible: bool,
         manual_keepalive_on: bool,
     ) -> CompositorAction {
+        self.started = true;
         let warmup_start = *self.warmup_start_ns.get_or_insert(now_ns);
         let bucket_start = *self.bucket_start_ns.get_or_insert(now_ns);
         let needs_keep_on = matches!(
@@ -253,20 +326,23 @@ impl CompositorWatch {
             return CompositorAction::Stop;
         }
 
-        if overlay_visible || manual_keepalive_on {
+        // Check the deadline even on an empty or partial bucket. A stale record must not
+        // consume an ordinary retry or promote the next probe to the opaque fallback.
+        let remembered = self.remembered_probe_start().is_some();
+        let elapsed = now_ns.saturating_sub(warmup_start);
+        let expired = remembered && elapsed >= TRIGGER1_PROBE_NS;
+        if expired {
+            self.push_event("CompositorWatch: remembered callback recovery timed out".into());
+        }
+        if overlay_visible || manual_keepalive_on || expired {
             self.bucket.clear();
             self.bucket_start_ns = Some(now_ns);
+            self.post_lock_judder_streak = 0;
             let act = self.suppress_transient_state();
             return self.finish_action(act);
         }
 
-        if now_ns.saturating_sub(warmup_start) < WARMUP_NS {
-            self.bucket.clear();
-            self.bucket_start_ns = Some(now_ns);
-            return CompositorAction::None;
-        }
-
-        if matches!(self.state, State::LockedOn { .. }) {
+        if !remembered && elapsed < WARMUP_NS {
             self.bucket.clear();
             self.bucket_start_ns = Some(now_ns);
             return CompositorAction::None;
@@ -334,7 +410,43 @@ impl CompositorWatch {
         self.bucket.clear();
 
         match self.state {
-            State::LockedOn { .. } => CompositorAction::None,
+            State::LockedOn { trigger } => {
+                // Keep sampling after lock-on so recovered callbacks do not hide persistent
+                // post-handoff judder (or a later callback dropout) in stream diagnostics.
+                if callbacks_dead {
+                    self.post_lock_judder_streak = 0;
+                    if self.post_lock_dead_cb_last_log_ns == 0
+                        || now_ns.saturating_sub(self.post_lock_dead_cb_last_log_ns)
+                            >= POST_LOCK_LOG_COOLDOWN_NS
+                    {
+                        self.post_lock_dead_cb_last_log_ns = now_ns;
+                        self.push_event(format!(
+                            "CompositorWatch: render callbacks dropped again while locked ON (trigger={trigger}, rendered={rendered}/{expected_cb}, released={released})"
+                        ));
+                    }
+                } else if let Some(s) = stats {
+                    if s.upstream_steady && s.ren_bad_pct >= 20 {
+                        self.post_lock_judder_streak =
+                            self.post_lock_judder_streak.saturating_add(1);
+                        if self.post_lock_judder_streak >= TRIGGER2_JUDDER_STREAK_SECS
+                            && (self.post_lock_judder_last_log_ns == 0
+                                || now_ns.saturating_sub(self.post_lock_judder_last_log_ns)
+                                    >= POST_LOCK_LOG_COOLDOWN_NS)
+                        {
+                            self.post_lock_judder_last_log_ns = now_ns;
+                            self.push_event(format!(
+                                "CompositorWatch: post-lock judder persists with keepalive active (trigger={trigger}, bad={}%, rendered={rendered}/{expected_cb})",
+                                s.ren_bad_pct
+                            ));
+                        }
+                    } else if !s.upstream_steady || s.ren_bad_pct < 10 {
+                        self.post_lock_judder_streak = 0;
+                    }
+                } else {
+                    self.post_lock_judder_streak = 0;
+                }
+                CompositorAction::None
+            }
             State::Watching {
                 mut dead_cb_streak,
                 mut judder_streak,
@@ -344,7 +456,10 @@ impl CompositorWatch {
                     dead_cb_streak = dead_cb_streak.saturating_add(1);
                     judder_streak = 0;
                     if dead_cb_streak >= TRIGGER1_DEAD_STREAK_SECS {
-                        self.state = State::ProbingTrigger1 { started_ns: now_ns };
+                        self.state = State::ProbingTrigger1 {
+                            started_ns: now_ns,
+                            remembered: false,
+                        };
                         self.push_event(format!(
                             "CompositorWatch: dead onFrameRendered callbacks (rendered={rendered}/{expected_cb}); starting 5s keepalive probe"
                         ));
@@ -382,7 +497,7 @@ impl CompositorWatch {
                 };
                 CompositorAction::None
             }
-            State::ProbingTrigger1 { started_ns } => {
+            State::ProbingTrigger1 { started_ns, .. } => {
                 if callbacks_recovered {
                     self.state = State::LockedOn { trigger: 1 };
                     self.push_event(format!(
@@ -534,7 +649,10 @@ impl CompositorWatch {
             bad_streak = 0;
             good_streak = 0;
             if dead_cb_streak >= TRIGGER1_DEAD_STREAK_SECS {
-                self.state = State::ProbingTrigger1 { started_ns: now_ns };
+                self.state = State::ProbingTrigger1 {
+                    started_ns: now_ns,
+                    remembered: false,
+                };
                 self.push_event(
                     "CompositorWatch: callbacks went dead during post-pulse watch; starting keepalive probe"
                         .to_string(),

@@ -11,6 +11,37 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 public class AudioPassthroughTest {
+    @Test public void explicitDolbyOnlyNarrowsDirectPlaybackForStereoOrFivePointOne() {
+        for (int channels : new int[] {2, 4, 6, 8, 12}) {
+            boolean dolbyLayout = channels == 2 || channels == 6;
+            for (int bits = 0; bits <= 14; bits += 2) {
+                for (String automatic : new String[] {null, "auto", "unknown"}) {
+                    assertEquals(bits, AudioPassthrough.requestedCodecs(bits,
+                            AudioPassthrough.selectedCodec(automatic), channels));
+                }
+                assertEquals(dolbyLayout ? bits & AudioPassthrough.CODEC_AC3 : 0,
+                        AudioPassthrough.requestedCodecs(bits, AudioPassthrough.selectedCodec("ac3"), channels));
+                assertEquals(dolbyLayout ? bits & AudioPassthrough.CODEC_EAC3 : 0,
+                        AudioPassthrough.requestedCodecs(bits, AudioPassthrough.selectedCodec("eac3"), channels));
+            }
+        }
+        int preAndroid10 = AudioPassthrough.playableCodecs(28, 6, (encoding, mask) -> true);
+        assertEquals(0, AudioPassthrough.requestedCodecs(preAndroid10, AudioPassthrough.CODEC_AC3, 6));
+    }
+
+    @Test public void preferredOutputMustAdvertiseTheRequestedDolbyFormat() {
+        int[] any = {};
+        int[] ac3 = {AudioFormat.ENCODING_AC3};
+        int[] pcm = {AudioFormat.ENCODING_PCM_16BIT};
+        assertFalse(AudioPassthrough.supportsOutput(AudioPassthrough.CODEC_AC3, 6, pcm, any, any));
+        assertFalse(AudioPassthrough.supportsOutput(AudioPassthrough.CODEC_AC3, 6, any, any, any));
+        assertFalse(AudioPassthrough.supportsOutput(AudioPassthrough.CODEC_EAC3, 6, ac3, any, any));
+        assertFalse(AudioPassthrough.supportsOutput(AudioPassthrough.CODEC_AC3, 6, ac3, new int[] {44100}, any));
+        assertFalse(AudioPassthrough.supportsOutput(AudioPassthrough.CODEC_AC3, 6, ac3, any, new int[] {2}));
+        assertTrue(AudioPassthrough.supportsOutput(AudioPassthrough.CODEC_AC3, 6, ac3, any, any));
+        assertTrue(AudioPassthrough.supportsOutput(AudioPassthrough.CODEC_AC3, 6, ac3, new int[] {48000}, new int[] {2, 6}));
+    }
+
     @Test public void aSoundbarThatDecodesDolbyButNotSurroundPcmGetsOnlyDolby() {
         List<Integer> masks = new ArrayList<>();
         int codecs = AudioPassthrough.playableCodecs(29, 6, (encoding, mask) -> {

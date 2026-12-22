@@ -14,6 +14,10 @@ import com.limelight.nvstream.jni.MoonBridge;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 
+/**
+ * Shared USB interface claiming, endpoint discovery, and input polling loop for userspace Xbox
+ * 360 and Xbox One controller drivers.
+ */
 public abstract class AbstractXboxController extends AbstractController {
     protected final UsbDevice device;
     protected final UsbDeviceConnection connection;

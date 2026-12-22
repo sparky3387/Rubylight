@@ -17,13 +17,13 @@
     <string name="startup_app_minimized">Uygulama simge durumunda. Bilgisayarda geri yükleyin veya oturumdan çıkıp yeniden başlatın.</string>
     <string name="startup_quit_failed">Önceki oturumdan çıkılamadı. Oturumu bilgisayarda sonlandırıp tekrar deneyin.</string>
     <string name="startup_launch_failed">Uygulama başlatılamadı. Bilgisayarda açıldığını kontrol edip tekrar deneyin.</string>
-    <string name="applist_permission_required">Bu cihaz uygulamaları listeleyemiyor. Bilgisayarın web arayüzünde bu cihaz için uygulama listelemeye izin verin. Kitaplık otomatik olarak yenilenir.</string>
-    <string name="applist_load_failed">Bilgisayarın uygulamaları yüklenemedi. Yayın uygulamasını ve bilgisayarın ayarlarında veya web arayüzünde bu cihazın uygulama listeleme iznini kontrol edin. Otomatik olarak yeniden deneniyor.</string>
+    <string name="applist_permission_required">Bilgisayardaki yayın uygulamasında bu cihazın uygulamaları listelemesine izin verin, ardından listeyi buradan yenileyin.</string>
+    <string name="applist_load_failed">Kitaplık yüklenemedi. Bilgisayarın yayın uygulamasını ve bağlantısını kontrol edip yeniden deneyin.</string>
     <string name="host_profile_unsaved_title">Yayın ayarları kaydedilsin mi?</string>
     <string name="host_profile_unsaved_message">Bu bilgisayarın yayın ayarlarında yaptığınız değişiklikler kaydedilmedi. Kendi iletişim kutusunda onaylanan ekran modu ayrıca kaydedilir.</string>
     <string name="host_profile_discard">Değişiklikleri sil</string>
     <string name="preset_replace_settings">Bu işlem çözünürlük, kare hızı, bit hızı, kare zamanlama, ölçeklendirme, VRR ve performans ayarlarını bu hazır ayarın değerleriyle değiştirir. Codec ve HDR seçimleri olduğu gibi kalır.</string>
-    <string name="pair_otp_incorrect_pin">PIN reddedildi. Bilgisayarın web arayüzünde yeni bir tek kullanımlık PIN oluşturun ve parolayı kontrol edin.</string>
+    <string name="pair_otp_incorrect_pin">PIN reddedildi. Bu bilgisayardan tek kullanımlık yeni bir PIN alın ve ilgili parola ile birlikte girin.</string>
     <string name="pc_accessibility_actions">Bilgisayar işlemleri</string>
     <string name="app_details">Ad: %1$s\nHDR desteği: %2$s\nUygulama kimliği: %3$d</string>
     <string name="app_hdr_unknown">Bilinmiyor</string>

@@ -113,6 +113,41 @@ public class GameTvDisplayCompatibilityTest {
     }
 
     @Test
+    public void cpuWarmupFollowsVisiblePlaybackIndependentlyOfCompositorPulses() {
+        org.junit.Assume.assumeTrue(Runtime.getRuntime().availableProcessors() >= 2);
+        Game game = connecting();
+        // On Android 10 ContextCompat uses the signature permission in the merged manifest.
+        shadowOf(game.getApplication()).grantPermissions(
+                game.getPackageName() + ".DYNAMIC_RECEIVER_NOT_EXPORTED_PERMISSION");
+        game.prefConfig.decoderCpuWarmup = "light";
+        try {
+            start(game);
+            Object warmup = ReflectionHelpers.getField(game.videoOutput, "decoderWarmup");
+            Object session = ReflectionHelpers.getField(warmup, "session");
+            assertFalse("waiting for video", ReflectionHelpers.getField(session, "active"));
+            game.surfaceCreated = true;
+            game.videoOutput.updatePlaybackState();
+            assertTrue("visible stream", ReflectionHelpers.getField(session, "active"));
+            game.lifecycle.onScreenOff();
+            game.videoOutput.pulseCompositorKeepalive(100);
+            assertFalse("screen off", ReflectionHelpers.getField(session, "active"));
+            game.lifecycle.onUserPresent();
+            assertTrue("unlocked", ReflectionHelpers.getField(session, "active"));
+            game.onPause();
+            assertFalse("paused", ReflectionHelpers.getField(session, "active"));
+            game.onResume();
+            assertTrue("resumed", ReflectionHelpers.getField(session, "active"));
+            game.enterPictureInPictureMode(new android.app.PictureInPictureParams.Builder().build());
+            game.videoOutput.updatePlaybackState();
+            assertFalse("picture in picture", ReflectionHelpers.getField(session, "active"));
+            game.streamConnection.stopConnection();
+            assertNull(ReflectionHelpers.getField(game.videoOutput, "decoderWarmup"));
+        } finally {
+            game.videoOutput.stopDecoderWarmup();
+        }
+    }
+
+    @Test
     public void onTheDotShowsOverTheVideoAndAlternatesEvery100Ms() {
         Game game = streaming(true);
         View dot = dot(game);
@@ -302,6 +337,50 @@ public class GameTvDisplayCompatibilityTest {
     }
 
     @Test
+    public void rememberedTargetRequiresADirectCallbackListenerAndMatchesTheStream() {
+        Game game = connecting();
+        MediaCodecDecoderRenderer renderer = game.decoderRenderer;
+        ReflectionHelpers.setField(renderer, "activeDecoderName", "c2.test.hevc");
+        assertNull(renderer.directCompositorTarget());
+        Object session = ReflectionHelpers.getField(renderer, "session");
+        ReflectionHelpers.setField(session, "frameRenderedListenerSet", true);
+        String hevc = renderer.directCompositorTarget();
+        assertNotNull(hevc);
+        ReflectionHelpers.setField(renderer, "initialWidth", 1920);
+        assertNotEquals(hevc, renderer.directCompositorTarget());
+        String fullHd = renderer.directCompositorTarget();
+        ReflectionHelpers.setField(renderer, "activeDecoderName", "c2.test.avc");
+        assertNotEquals(fullHd, renderer.directCompositorTarget());
+        ReflectionHelpers.setField(renderer, "streamFrameRateMilliHz", 120000);
+        ReflectionHelpers.setField(renderer, "vsyncIntervalNs", 16_666_667L);
+        assertNull("above display refresh", renderer.directCompositorTarget());
+    }
+
+    @Test
+    public void failedRememberedLayerClearsItsRecordAndLeavesTheNormalFirstAttemptAvailable() {
+        Game game = connecting();
+        game.streamView.initializeSurface(false);
+        game.surfaceCreated = true;
+        game.tombstonePrefs = game.getSharedPreferences("DecoderTombstone", 0);
+        start(game);
+        long now = System.currentTimeMillis();
+        TvCompositorHistory.recordRecovery(game.tombstonePrefs, "target", now - 2);
+        TvCompositorHistory.recordRecovery(game.tombstonePrefs, "target", now - 1);
+        assertTrue(TvCompositorHistory.proven(game.tombstonePrefs, "target", now));
+        // An unattached SurfaceView cannot sustain a transparent child layer.
+        game.videoOutput.setAutoCompositorKeepalive(true);
+        GameVideoRefresh refresh = game.videoOutput.refresh;
+        ReflectionHelpers.setField(refresh, "callbackProbeTarget", "target");
+        ReflectionHelpers.setField(refresh, "rememberedProbe", true);
+        ReflectionHelpers.callInstanceMethod(refresh, "checkCompositorWatch");
+        assertFalse(TvCompositorHistory.proven(game.tombstonePrefs, "target", now));
+        assertNull(game.videoOutput.compositorHeartbeat);
+        game.videoOutput.setAutoCompositorKeepalive(true);
+        assertFalse(game.videoOutput.autoCompositorViewFallback);
+        game.videoOutput.clearAutoCompositorKeepalive();
+    }
+
+    @Test
     @SuppressWarnings({"unchecked", "rawtypes"})
     public void stopThenSecondKeepOnEscalatesFromSurfaceControlTo100MsViewBlack() throws Exception {
         Game game = connecting();
@@ -356,5 +435,37 @@ public class GameTvDisplayCompatibilityTest {
         assertNull(game.videoOutput.compositorHeartbeat);
         assertFalse(game.videoOutput.surfaceControlKeepaliveTried);
         assertFalse(game.videoOutput.autoCompositorViewFallback);
+    }
+
+    @Test
+    public void debugCompositorPropertyForcesOffSc10AndView10() {
+        try {
+            org.robolectric.shadows.ShadowSystemProperties.override("debug.nightjar.compositor", "off");
+            Game offGame = streaming(false);
+            offGame.videoOutput.setAutoCompositorKeepalive(true);
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("off", offGame.videoOutput.compositorDebugMode());
+            assertNull("debug.nightjar.compositor=off must suppress keepalive",
+                    offGame.videoOutput.compositorHeartbeat);
+
+            org.robolectric.shadows.ShadowSystemProperties.override("debug.nightjar.compositor", "sc10");
+            Game sc10Game = streaming(false);
+            sc10Game.videoOutput.updateCompositorHeartbeat();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("sc10", sc10Game.videoOutput.compositorDebugMode());
+            assertNotNull(sc10Game.videoOutput.compositorHeartbeat);
+            assertTrue(sc10Game.videoOutput.compositorHeartbeat.describe().contains("100 ms"));
+
+            org.robolectric.shadows.ShadowSystemProperties.override("debug.nightjar.compositor", "view10");
+            Game view10Game = streaming(false);
+            view10Game.videoOutput.updateCompositorHeartbeat();
+            shadowOf(Looper.getMainLooper()).idle();
+            assertEquals("view10", view10Game.videoOutput.compositorDebugMode());
+            assertNotNull(view10Game.videoOutput.compositorHeartbeat);
+            assertTrue(view10Game.videoOutput.compositorHeartbeat.describe().startsWith("view_black"));
+            assertTrue(view10Game.videoOutput.compositorHeartbeat.describe().contains("100 ms"));
+        } finally {
+            org.robolectric.shadows.ShadowSystemProperties.reset();
+        }
     }
 }

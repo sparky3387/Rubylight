@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <dimen name="home_continue_art_height">202dp</dimen>
+    <dimen name="home_continue_title_gap">18dp</dimen>
+    <dimen name="home_continue_action_gap">20dp</dimen>
+    <dimen name="home_continue_action_height">54dp</dimen>
+    <dimen name="home_continue_shelf_gap">16dp</dimen>
+</resources>

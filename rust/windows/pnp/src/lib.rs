@@ -5,7 +5,10 @@
 use anyhow::Result;
 use std::mem::size_of;
 use windows::{
-    Win32::{Devices::DeviceAndDriverInstallation::*, Foundation::ERROR_NO_MORE_ITEMS},
+    Win32::{
+        Devices::DeviceAndDriverInstallation::*,
+        Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_NO_MORE_ITEMS},
+    },
     core::{GUID, PCWSTR},
 };
 
@@ -60,24 +63,56 @@ pub fn registry_strings(
     device: &SP_DEVINFO_DATA,
     property: SETUP_DI_REGISTRY_PROPERTY,
 ) -> Result<Vec<String>> {
-    let mut bytes = vec![0u8; 8192];
-    let mut size = 0;
+    const MAX_PROPERTY_BYTES: usize = 65_536;
+    let mut stack_buf = [0u8; 512];
+    let mut size = 0u32;
+    let mut heap_buf: Vec<u8>;
     // SAFETY: device belongs to the live set; the writable buffer has the passed size.
-    unsafe {
+    let raw: &[u8] = match unsafe {
         SetupDiGetDeviceRegistryPropertyW(
             set,
             device,
             property,
             None,
-            Some(&mut bytes),
+            Some(&mut stack_buf),
             Some(&mut size),
-        )?;
-    }
-    anyhow::ensure!(
-        size as usize <= bytes.len() && size.is_multiple_of(2),
-        "invalid device identity property"
-    );
-    let words: Vec<u16> = bytes[..size as usize]
+        )
+    } {
+        Ok(()) => {
+            anyhow::ensure!(
+                size as usize <= stack_buf.len() && size.is_multiple_of(2),
+                "invalid device identity property"
+            );
+            &stack_buf[..size as usize]
+        }
+        Err(error) if error.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+            let needed = size as usize;
+            anyhow::ensure!(
+                needed > 0 && needed <= MAX_PROPERTY_BYTES && needed.is_multiple_of(2),
+                "invalid device identity property size"
+            );
+            heap_buf = vec![0u8; needed];
+            size = 0;
+            // SAFETY: device belongs to the live set; `heap_buf` holds `needed` writable bytes.
+            unsafe {
+                SetupDiGetDeviceRegistryPropertyW(
+                    set,
+                    device,
+                    property,
+                    None,
+                    Some(&mut heap_buf),
+                    Some(&mut size),
+                )?;
+            }
+            anyhow::ensure!(
+                size as usize <= heap_buf.len() && size.is_multiple_of(2),
+                "invalid device identity property"
+            );
+            &heap_buf[..size as usize]
+        }
+        Err(error) => return Err(error.into()),
+    };
+    let words: Vec<u16> = raw
         .as_chunks::<2>()
         .0
         .iter()
@@ -196,7 +231,6 @@ pub fn restart_verified_devnode(
         Scope: DICS_FLAG_CONFIGSPECIFIC,
         HwProfile: 0,
     };
-    *attempted = true;
     // SAFETY: parameters describe a restart of this one verified failed devnode. No
     // disable/enable, device installation, physical hardware operation or reboot is requested.
     unsafe {
@@ -206,7 +240,10 @@ pub fn restart_verified_devnode(
             Some(&change.ClassInstallHeader),
             size_of::<SP_PROPCHANGE_PARAMS>() as u32,
         )?;
-        SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, Some(device))?;
+        *attempted = true;
+        let call_result = SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, set, Some(device));
+        let _ = SetupDiSetClassInstallParamsW(set, Some(device), None, 0);
+        call_result?;
     }
     let post_flags = install_flags(set, device)?;
     if post_flags & (DI_NEEDREBOOT | DI_NEEDRESTART).0 != 0 {

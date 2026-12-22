@@ -12,6 +12,11 @@ pub enum Arrangement {
     PrimaryIsolated,
 }
 impl Arrangement {
+    /// Horizontal dead-zone gap (in virtual desktop pixels) separating
+    /// additional isolated virtual displays so cursors and windows cannot cross
+    /// between them.
+    pub const ISOLATED_GAP_PX: i32 = 8192;
+
     /// The `virtual_display_layout` value that selects this arrangement.
     pub const fn name(self) -> &'static str {
         match self {
@@ -36,12 +41,14 @@ impl Arrangement {
     }
     /// The layout a remote monitor's stream applies. A remote monitor is an extra
     /// screen beside the PC's monitors, so Exclusive keeps the PC's monitors on
-    /// at the remote monitor's saved placement; only explicit primary layouts
-    /// move the main desktop onto it.
+    /// at the remote monitor's saved placement; Isolated keeps the remote monitor
+    /// in the isolated dead-zone; only explicit primary layouts move the main
+    /// desktop onto it.
     pub const fn for_remote_monitor(self) -> Option<Self> {
         match self {
             Self::Primary | Self::PrimaryIsolated => Some(Self::Primary),
-            Self::Exclusive | Self::Extended | Self::Isolated => None,
+            Self::Isolated => Some(Self::Isolated),
+            Self::Exclusive | Self::Extended => None,
         }
     }
     /// Apply the first stream's virtual-display layout after hotplug. Windows
@@ -197,7 +204,8 @@ impl Arrangement {
     /// One layout for several streams. The first target is laid out as for a
     /// single stream; each later target stays active and is placed to the right
     /// of the streamed displays, so no two of them overlap. An isolated layout
-    /// keeps the streamed displays next to each other, away from the others.
+    /// separates each additional streamed display with [`Self::ISOLATED_GAP_PX`]
+    /// so cursors and windows cannot bleed across isolated displays.
     pub fn compose_all(
         self,
         nodes: &[Node],
@@ -230,20 +238,33 @@ impl Arrangement {
                             !rest.contains(&n.device_id) || placed.contains(&n.device_id)
                         }
                 })
-                .map(|n| {
+                .map(|n| -> Result<i32> {
+                    let width = i32::try_from(n.mode.width)
+                        .map_err(|_| anyhow::anyhow!("display position overflow"))?;
                     n.desired_position
                         .x
-                        .saturating_add(i32::try_from(n.mode.width).unwrap_or(i32::MAX))
+                        .checked_add(width)
+                        .ok_or_else(|| anyhow::anyhow!("display position overflow"))
                 })
-                .max()
+                .try_fold(None::<i32>, |acc, item| -> Result<Option<i32>> {
+                    let v = item?;
+                    Ok(Some(acc.map_or(v, |prev| prev.max(v))))
+                })?
                 .unwrap_or(0);
+            let x = if isolated {
+                right
+                    .checked_add(Self::ISOLATED_GAP_PX)
+                    .ok_or_else(|| anyhow::anyhow!("display position overflow"))?
+            } else {
+                right
+            };
             let node = result
                 .iter_mut()
                 .find(|n| n.device_id == *target)
                 .expect("checked above");
             node.active = true;
             node.primary = false;
-            node.desired_position = Position { x: right, y };
+            node.desired_position = Position { x, y };
             placed.push(target.clone());
         }
         Ok(result)

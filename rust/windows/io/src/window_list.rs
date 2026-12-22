@@ -88,3 +88,82 @@ pub fn visible() -> Vec<TopWindow> {
     }
     scan.found
 }
+
+/// Front-to-back application windows for opt-in per-display audio. Keep
+/// minimized and cloaked windows for the cross-display ambiguity check.
+/// Never read or log window titles for audio.
+pub fn audio_windows() -> anyhow::Result<Vec<butterpollo_session::audio_scope::DisplayWindow>> {
+    use butterpollo_session::audio_scope::DisplayWindow;
+    use windows::Win32::{
+        Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+        },
+        UI::WindowsAndMessaging::{GetShellWindow, WS_EX_NOACTIVATE},
+    };
+    unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> windows::core::BOOL {
+        // SAFETY: EnumWindows runs synchronously. All output pointers refer to live locals.
+        unsafe {
+            let windows = &mut *(data.0 as *mut Vec<DisplayWindow>);
+            if !IsWindowVisible(window).as_bool() || window == GetShellWindow() {
+                return true.into();
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            let style = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32;
+            if pid == 0
+                || style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0) != 0
+                || GetWindow(window, GW_OWNER).is_ok_and(|owner| !owner.is_invalid())
+            {
+                return true.into();
+            }
+            let monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+            let mut info = MONITORINFOEXW {
+                monitorInfo: MONITORINFO {
+                    cbSize: size_of::<MONITORINFOEXW>() as u32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let output =
+                if GetMonitorInfoW(monitor, (&mut info as *mut MONITORINFOEXW).cast()).as_bool() {
+                    crate::text::from_wide(&info.szDevice)
+                } else {
+                    String::new()
+                };
+            let mut cloaked = 0u32;
+            // Skip untitled utility windows (including the taskbar) when choosing
+            // an app. Retain them when checking for ambiguous process trees.
+            let selectable = GetWindowTextLengthW(window) > 0
+                && !IsIconic(window).as_bool()
+                && DwmGetWindowAttribute(
+                    window,
+                    DWMWA_CLOAKED,
+                    (&mut cloaked as *mut u32).cast(),
+                    4,
+                )
+                .is_ok()
+                && cloaked == 0;
+            windows.push(DisplayWindow {
+                pid,
+                output,
+                selectable,
+            });
+            true.into()
+        }
+    }
+    anyhow::ensure!(
+        crate::input::follow_input_desktop()
+            && crate::input::input_desktop_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("Default")),
+        "waiting for the signed-in desktop"
+    );
+    let mut found = Vec::new();
+    // SAFETY: found lives for the entire synchronous call to visit.
+    unsafe {
+        EnumWindows(
+            Some(visit),
+            LPARAM((&mut found as *mut Vec<DisplayWindow>) as isize),
+        )?
+    };
+    Ok(found)
+}

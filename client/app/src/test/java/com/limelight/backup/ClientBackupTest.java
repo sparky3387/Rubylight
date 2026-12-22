@@ -13,6 +13,7 @@ import android.preference.PreferenceManager;
 
 import com.limelight.binding.input.GamepadStickCalibration;
 
+import org.json.JSONException;
 import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Before;
@@ -275,6 +276,45 @@ public class ClientBackupTest {
     }
 
     @Test
+    public void incompleteSectionsCannotClearSettings() throws Exception {
+        char[] password = "pass".toCharArray();
+        String full = manager.exportEncrypted(password, false, FAST_TEST_ITERATIONS);
+        JSONObject root = new JSONObject(new String(BackupCrypto.decrypt(full, password), StandardCharsets.UTF_8));
+        JSONObject sections = root.getJSONObject("sections");
+        SharedPreferences defaults = PreferenceManager.getDefaultSharedPreferences(context);
+        defaults.edit().putString("video_format", "hevc").commit();
+        for (String section : new String[]{"defaultPreferences", "profileStores", "touchLayoutStores"}) {
+            Object value = sections.remove(section);
+            String file = BackupCrypto.encrypt(root.toString().getBytes(StandardCharsets.UTF_8),
+                    password, FAST_TEST_ITERATIONS);
+            assertThrows(BackupCrypto.InvalidBackupFormatException.class,
+                    () -> manager.restoreEncrypted(file, password, false));
+            assertEquals("hevc", defaults.getString("video_format", null));
+            sections.put(section, value);
+        }
+    }
+
+    @Test
+    public void oversizedEncryptedBackupCannotReplaceFileOrFolderBackup() throws Exception {
+        // The plaintext fits, but the encoded envelope exceeds the restore limit.
+        context.getSharedPreferences("osc_modern", 0).edit().putString("layout",
+                "x".repeat(ClientBackupManager.MAX_BACKUP_FILE_BYTES * 3 / 4)).commit();
+        char[] password = "pass".toCharArray();
+        File file = new File(context.getCacheDir(), "existing.njbackup");
+        Files.writeString(file.toPath(), "existing");
+        assertThrows(JSONException.class, () -> manager.writeEncryptedToUri(Uri.fromFile(file), password, false));
+        assertEquals("existing", Files.readString(file.toPath()));
+
+        ClientBackupManager sync = new ClientBackupManager(context, null, (uri, encrypted) -> {
+            throw new AssertionError("Folder writer must not run");
+        }, FAST_TEST_ITERATIONS);
+        sync.saveBackupFolder(Uri.parse("content://com.android.externalstorage.documents/tree/primary%3ABackup"));
+        assertThrows(JSONException.class, () -> sync.syncBackupToConfiguredFolder(password, false));
+        assertNotNull(sync.getFolderSyncState().lastSyncError);
+        assertEquals(0, sync.getFolderSyncState().lastSyncAtMs);
+    }
+
+    @Test
     public void malformedPairingIdentityRejectedWithoutCorruptingExistingIdentityOrPrefs() throws Exception {
         File identityFile = new File(context.getFilesDir(), "identity.json");
         byte[] original = "{\"uid\":\"existing-valid\"}".getBytes(StandardCharsets.UTF_8);
@@ -288,6 +328,8 @@ public class ClientBackupTest {
                 .put("appVersionName", "test")
                 .put("exportedAtMs", 1L)
                 .put("sections", new JSONObject()
+                        .put("profileStores", new JSONObject())
+                        .put("touchLayoutStores", new JSONObject())
                         .put("defaultPreferences", new JSONObject()
                                 .put("video_format", new JSONObject().put("t", "s").put("v", "av1")))
                         .put("pairingIdentityB64", "!!!not-valid-base64!!!"));
@@ -309,6 +351,8 @@ public class ClientBackupTest {
                 .put("appVersionName", "test")
                 .put("exportedAtMs", 1L)
                 .put("sections", new JSONObject()
+                        .put("profileStores", new JSONObject())
+                        .put("touchLayoutStores", new JSONObject())
                         .put("defaultPreferences", new JSONObject()
                                 .put("video_format", new JSONObject().put("t", "s").put("v", "av1")))
                         .put("pairingIdentityB64", Base64.getEncoder().encodeToString("not json".getBytes(StandardCharsets.UTF_8))));

@@ -70,7 +70,10 @@ enum Loss {
 
 /// Aborts the run if a test hangs, until dropped. Dropping the guard (on any
 /// exit, including `?`) disconnects the channel and the thread ends quietly.
-struct Watchdog(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
+struct Watchdog(
+    #[allow(dead_code, reason = "RAII drop guard disconnects watchdog channel")]
+    std::sync::mpsc::Sender<()>,
+);
 impl Watchdog {
     fn start(limit: std::time::Duration, name: &'static str) -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();

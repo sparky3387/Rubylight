@@ -17,30 +17,53 @@ const lumaText = (text, luma) => { const l = lum(text); const [x, y] = [l, luma]
 
 let bad = 0;
 const line = (text, values, min = 4.5) => {
-  const fail = values.some((v) => v < min);
+  const fail = values.some((v) => !Number.isFinite(v) || v < min);
   if (fail) bad++;
   console.log(`${text.padEnd(40)} ${values.map((v) => v.toFixed(2)).join(' ')} ${fail ? `FAIL (needs ${min})` : ''}`);
 };
 
-// label, secondary, then each at the sheen's peak. Chrome and chip keep secondary text below the sheen's end.
-function glass(prefix, material, tier, backdrop, label, secondary) {
-  const g = (k) => t[`${prefix}glass.${material}.${tier}.${k}`];
-  if (g('fill') === undefined) return;
-  const base = over(hex(g('fill')), backdrop.map((c) => Math.min(255, c * g('brightness'))));
-  const peak = over(hex(g('sheenTop')), base);
-  const values = [contrast(label, base), contrast(secondary, base), contrast(label, peak)];
-  if (['panel', 'menu'].includes(material)) values.push(contrast(secondary, peak));
-  line(`${prefix || 'night.'}${material}.${tier}`, values);
+function requireToken(condition, key) {
+  if (!condition) { bad++; console.error(`FAIL: ${key}`); }
 }
+
+// Historical recipe keys are still read by name. A tier change must never enable effects.
+function glass(prefix, material, tier, backdrop, label, secondary) {
+  const name = `${prefix}glass.${material}.${tier}`;
+  const g = (key) => t[`${name}.${key}`];
+  requireToken(g('blur') === 0 && g('saturate') === 1 && g('brightness') === 1, name + ' filters');
+  requireToken(hex(g('sheenTop'))[3] === 0 && hex(g('shadowColor'))[3] === 0 && g('shadowBlur') === 0, name + ' lighting');
+  requireToken(g('rimTop') === g('rimMid') && g('rimMid') === g('rimBottom'), name + ' uniform divider');
+  if (tier !== 'hud') requireToken(hex(g('fill'))[3] === 255, name + ' opaque surface');
+  const base = over(hex(g('fill')), backdrop);
+  line(name, [contrast(label, base), contrast(secondary, base)], tier === 'solid' ? 7 : 4.5);
+}
+for (const key of ['focus.haloColor', 'day.focus.haloColor', 'hc.focus.haloColor', 'play.glow', 'day.play.glow',
+  'sky.glow', 'day.sky.glow', 'cover.sheenTop', 'cover.shadow', 'day.cover.shadow', 'popover.shadow']) {
+  requireToken(hex(t[key])[3] === 0, key);
+}
+requireToken(t['play.fillTop'] === t['color.moon'] && t['play.fillBottom'] === t['color.moon'], 'solid ruby action');
+requireToken(t['size.touchMin'] >= 48 && t['layout.touchMin'] >= 48 && t['layout.tvScaleFactor'] >= 1.5, 'hit targets');
 const WHITE = [255, 255, 255]; const BLACK = [0, 0, 0];
 const night = [hex(t['color.label']), hex(t['color.labelSecondary'])];
 const day = [hex(t['day.color.label']), hex(t['day.color.labelSecondary'])];
 for (const m of ['chrome', 'panel', 'menu', 'chip']) {
   for (const tier of ['live', 'baked']) glass('', m, tier, WHITE, ...night);
   glass('', m, 'solid', WHITE, hex(t['hc.color.label']), hex(t['hc.color.labelSecondary']));
-  for (const tier of ['live', 'baked']) glass('day.', m, tier, BLACK, ...day);
+  if (m !== 'menu') for (const tier of ['live', 'baked']) glass('day.', m, tier, BLACK, ...day);
 }
 glass('', 'menu', 'window', WHITE, ...night);
+glass('', 'menu', 'hud', WHITE, ...night);
+for (const prefix of ['', 'day.', 'oled.']) {
+  const c = (key) => hex(t[prefix + key] ?? t[key]);
+  for (const key of ['color.canvas', 'color.canvasTv', 'tint.group.fill', 'tint.control.fill']) {
+    const fill = c(key);
+    line(`${prefix || 'night.'}${key}`, ['color.label', 'color.labelSecondary', 'color.moonInk', 'color.offline'].map((role) => contrast(c(role), fill)));
+  }
+}
+line('ruby hover and pressed ink', ['color.moonHi', 'color.moonLo'].map((key) => contrast(hex(t['color.onMoon']), hex(t[key]))));
+line('HC danger', [contrast(hex(t['hc.color.dangerText']), hex(t['color.dangerSoftFill']))], 7);
+line('HC action', [contrast(hex(t['hc.color.onMoon']), hex(t['hc.color.moon']))], 7);
+line('HC labels on panels', ['solid.group.fill', 'solid.control.fill'].map((key) => contrast(hex(t['hc.color.label']), hex(t[key]))), 7);
 line('stats on a white frame, label', [contrast(night[0], over(hex(t['stats.fill']), WHITE))]);
 
 // Console Control Center (surface.controlCenter.*): sheet, baked, solid, and quick-toggle cards over worst-case white stream frame.
@@ -70,8 +93,8 @@ const padDark = over(hex(t['pad.skin.fill']), BLACK);
 const padMid = over(hex(t['pad.skin.fill']), MID);
 const padWhite = over(hex(t['pad.skin.fill']), WHITE);
 line('pad.skin.label on dark & mid game', [contrast(over(hex(t['pad.skin.label']), padDark), padDark), contrast(over(hex(t['pad.skin.label']), padMid), padMid)]);
-line('pad.skin.label & rims UI 3:1', [
-  contrast(over(hex(t['pad.skin.label']), padWhite), padWhite),
+line('pad.skin.label on white', [contrast(over(hex(t['pad.skin.label']), padWhite), padWhite)]);
+line('pad.skin rims UI 3:1', [
   contrast(over(hex(t['pad.skin.rim']), BLACK), BLACK),
   contrast(hex(t['pad.skin.pressed.rim']), over(hex(t['pad.skin.pressed.fill']), BLACK)),
 ], 3);
@@ -93,8 +116,9 @@ line('zero stream-time blur', [t['surface.hud.blur'] === 0 && t['surface.control
 line('no retired lens tokens', [Object.keys(t).some((k) => k.includes('.lens.') || /lens(Width|Blur|Saturate|Brightness)$/.test(k)) ? 0 : 10], 1);
 
 // Focus: a ring has to stand off its gap, 3:1 for non-text.
-line('focus ring on gap, night', [contrast(hex(t['focus.ringColor']), over(hex(t['focus.gapColor']), BLACK))], 3);
-line('focus ring on gap, day', [contrast(hex(t['day.focus.ringColor']), hex(t['day.focus.gapColor']))], 3);
+line('focus ring on gap, night', [contrast(hex(t['focus.ringColor']), over(hex(t['focus.gapColor']), WHITE))], 3);
+line('focus ring on gap, day', [contrast(hex(t['day.focus.ringColor']), over(hex(t['day.focus.gapColor']), BLACK))], 3);
+line('focus ring on gap, HC', [contrast(hex(t['hc.focus.ringColor']), over(hex(t['focus.gapColor']), WHITE))], 3);
 
 // Inverted crisp popovers (filter & sort menus): ink >= 4.5:1, HC >= 7:1.
 line('popover night ink', [contrast(hex(t['popover.ink']), hex(t['popover.fill'])), contrast(hex(t['popover.inkSecondary']), hex(t['popover.fill'])), contrast(hex(t['popover.selectedInk']), hex(t['popover.selectedFill']))]);

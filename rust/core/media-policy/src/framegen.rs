@@ -371,6 +371,10 @@ impl Policy {
             if matches!(config.get("capture", "auto"), "" | "auto") {
                 self.capture = "wgc".into();
             }
+        } else if requested && !virtual_display {
+            tracing::warn!(
+                "VRR low latency was requested for a physical display stream, but the 1000 Hz virtual display it needs does not exist here; the stream keeps the physical display's rate"
+            );
         }
         self
     }
@@ -389,80 +393,3 @@ impl Policy {
 }
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod queue_clamp_tests {
-    use super::*;
-
-    #[test]
-    fn engages_at_high_gpu_load_when_rendered_fps_dips_below_nominal() {
-        let nominal = Rate(120_000);
-        // Exactly at 97% GPU busy and at/below 96% of nominal engages at 97% of rendered FPS.
-        assert_eq!(
-            queue_clamp_rate(nominal, 115_200, Some(97)),
-            Some(Rate(111_744))
-        );
-        assert_eq!(
-            queue_clamp_rate(nominal, 90_000, Some(99)),
-            Some(Rate(87_300))
-        );
-        // Floor clamp at 30_000 millihz even when 97% of rendered FPS would be lower.
-        assert_eq!(
-            queue_clamp_rate(nominal, 30_500, Some(98)),
-            Some(Rate(30_000))
-        );
-        assert_eq!(
-            queue_clamp_rate(nominal, 30_000, Some(97)),
-            Some(Rate(30_000))
-        );
-    }
-
-    #[test]
-    fn returns_none_without_gpu_saturation_or_sustainable_dip() {
-        let nominal = Rate(120_000);
-        assert_eq!(queue_clamp_rate(nominal, 90_000, None), None);
-        assert_eq!(queue_clamp_rate(nominal, 90_000, Some(96)), None);
-        assert_eq!(queue_clamp_rate(nominal, 90_000, Some(92)), None);
-        // Above 96% of nominal or at/above 97% headroom threshold stays unclamped.
-        assert_eq!(queue_clamp_rate(nominal, 115_201, Some(99)), None);
-        assert_eq!(queue_clamp_rate(nominal, 116_400, Some(99)), None);
-        // Below 30 fps (e.g. menu/loading screen) does not clamp.
-        assert_eq!(queue_clamp_rate(nominal, 29_999, Some(100)), None);
-        // Nominal <= 30 fps leaves no room above the 30 fps floor.
-        assert_eq!(queue_clamp_rate(Rate(30_000), 30_000, Some(100)), None);
-    }
-
-    #[test]
-    fn step_holds_across_hysteresis_band_and_restores_nominal_when_headroom_returns() {
-        let nominal = Rate(120_000);
-        // Engage from unclamped state.
-        let clamped = queue_clamp_step(nominal, None, 90_000, Some(98)).unwrap();
-        assert_eq!(clamped, Rate(87_300));
-        // Holding at our own cap with GPU busy in 93..=96% or >=97% does not spiral or flap.
-        assert_eq!(
-            queue_clamp_step(nominal, Some(clamped), 87_300, Some(95)),
-            Some(clamped)
-        );
-        assert_eq!(
-            queue_clamp_step(nominal, Some(clamped), 87_300, Some(98)),
-            Some(clamped)
-        );
-        // Further sustainable GPU-bound drop tightens the cap.
-        let tighter = queue_clamp_step(nominal, Some(clamped), 70_000, Some(99)).unwrap();
-        assert_eq!(tighter, Rate(67_900));
-        // Headroom returns via GPU busy < 93, missing telemetry, or rendered >= 97% of nominal.
-        assert_eq!(
-            queue_clamp_step(nominal, Some(tighter), 68_000, Some(92)),
-            None
-        );
-        assert_eq!(queue_clamp_step(nominal, Some(tighter), 68_000, None), None);
-        assert_eq!(
-            queue_clamp_step(nominal, Some(tighter), 116_400, Some(96)),
-            None
-        );
-        assert_eq!(
-            queue_clamp_step(nominal, Some(tighter), 20_000, Some(99)),
-            None
-        );
-    }
-}

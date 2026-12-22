@@ -1,11 +1,12 @@
 //! Packets of the Rubylight host's `video_slice_delivery`: a P-frame leaves in
 //! FEC blocks while the encoder is still producing it. The packets are the
-//! host's own (`rust/tests/fixtures/slice-delivery-*.bin` in the Rubylight
-//! repository, written by its `streamed_frames_match_the_wire_fixtures...` test),
+//! host's own (`client/protocol/client/tests/fixtures/slice-delivery-*.bin` in
+//! the Rubylight repository, written by its
+//! `streamed_frames_match_the_wire_fixtures...` test),
 //! and the stock receive path must reassemble them unchanged.
 //!
 //! To refresh the copies in `tests/fixtures`, run that host test with
-//! `UPDATE_SLICE_FIXTURES=1` and copy the two files here.
+//! `UPDATE_SLICE_FIXTURES=1` and check the updated files here.
 
 use super::*;
 
@@ -225,6 +226,7 @@ fn a_streamed_frame_cut_off_after_an_early_block_is_dropped_and_the_next_is_not_
         for packet in &fixture.frames[2].packets {
             rx.receive(packet, at(2), &mut events);
         }
+        rx.expire_reorder(at(2) + 1_000, &mut events);
         let received = frames(&events);
         assert_eq!(
             received.len(),

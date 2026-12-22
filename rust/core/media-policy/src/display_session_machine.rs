@@ -68,6 +68,9 @@ pub struct JoinAsk<'a> {
     pub claim_live: bool,
     /// Whether `client` is a device's second screen (Dual screen mode).
     pub second_screen: bool,
+    /// Whether this stream joined as a guest of the device playing (`guest_join`
+    /// or an invite link). Guests mirror the owner's display even for Desktop.
+    pub guest: bool,
 }
 
 /// What deciding on a join needs of the running game ([`joined_display`]).
@@ -83,12 +86,15 @@ pub struct JoinedGame<'a> {
 
 /// The identity of the display a stream shares because it asked for the running
 /// game: that game's, where it is. Asked for means `/resume`, a guest join, or a
-/// launch joining the same running app (including Desktop): a plain non-resuming
-/// stream has a display of its own. A device coming back to the display a game is
-/// on needs no asking: its display can only be live if others stream it. Only under
-/// `per_client` with the device's own identity: elsewhere its identity already says
-/// which display it shares. Never for a device's second screen (Dual screen mode): it
-/// resumes the game its first screen plays, and is there to show a second display.
+/// launch joining the same running game: a plain non-resuming stream has a display
+/// of its own. For Desktop under `per_client`, only guest joins share the owner's
+/// virtual display; another paired device gets its own virtual display at its own
+/// mode (use `virtual_display_mode = shared` to mirror Desktop across own devices).
+/// A device coming back to the display a game is on needs no asking: its display
+/// can only be live if others stream it. Only under `per_client` with the device's
+/// own identity: elsewhere its identity already says which display it shares. Never
+/// for a device's second screen (Dual screen mode): it resumes the game its first
+/// screen plays, and is there to show a second display.
 pub fn joined_display(ask: &JoinAsk<'_>, game: Option<JoinedGame<'_>>) -> Option<String> {
     if ask.role != SessionRole::Stream
         || !ask.virtual_mode
@@ -102,7 +108,7 @@ pub fn joined_display(ask: &JoinAsk<'_>, game: Option<JoinedGame<'_>>) -> Option
     let game = game?;
     let display = game.display?;
     (!game.background
-        && (!game.desktop || ask.resumes)
+        && (!game.desktop || ask.guest)
         && ask.launched == Some(game.id)
         && (ask.resumes || display == ask.identity))
         .then(|| display.to_owned())
@@ -356,19 +362,60 @@ pub fn display_serves(
         && held_virtual_layout.is_none_or(|old| old == layout)
 }
 
-/// Whether a retained display shows `game`, the display a launch asking for the running
-/// game would join.
-pub fn display_shows_game(held_identity: Option<&str>, game: Option<&str>) -> bool {
-    game.is_none_or(|game| held_identity.is_none_or(|own| own == game))
+/// Whether a retained display matches `target`, the virtual display identity a launch
+/// expects (either the running game's joined display, or this launch's own virtual
+/// identity when not joining another display).
+pub fn display_shows_game(held_identity: Option<&str>, target: Option<&str>) -> bool {
+    target.is_none_or(|target| held_identity.is_none_or(|own| own == target))
+}
+
+/// Whether a retained display lease can be reused for a new launch, taking physical vs
+/// virtual selection, joined-guest state, and virtual display identity into account.
+///
+/// - `held_identity`: `Some(id)` when the retained lease is a virtual display with that
+///   identity, `None` when it is a physical display.
+/// - `held_joined`: whether the retained lease joined another stream's display (a running
+///   game's virtual display, a physical game/Desktop as a guest, or a guest room).
+/// - `joining_physical`: whether this launch joins a physical display as a guest or guest room.
+/// - `wants_virtual`: whether this launch requests a virtual display.
+/// - `joining_game`: whether this launch is joining a live running game's virtual display.
+/// - `expected_identity`: the virtual display identity this launch expects (`Some(id)` for a
+///   joined live game, per-client/app identity, or existing shared GUID; `None` when `shared`
+///   has not allocated a GUID yet or when not requesting a virtual display).
+pub fn retained_display_matches(
+    held_identity: Option<&str>,
+    held_joined: bool,
+    joining_physical: bool,
+    wants_virtual: bool,
+    joining_game: bool,
+    expected_identity: Option<&str>,
+) -> bool {
+    if joining_physical {
+        return held_identity.is_none() && held_joined;
+    }
+    if !wants_virtual {
+        return held_identity.is_none() && !held_joined;
+    }
+    if held_joined && !joining_game {
+        return false;
+    }
+    match (held_identity, expected_identity) {
+        (Some(own), Some(expected)) => own == expected,
+        _ => false,
+    }
 }
 
 /// A display recovery's steps after the heartbeat brought the display back.
-/// The layout and HDR profile are retried each second until they apply. The
+/// Failed steps are retried each second. Once the layout succeeds, only
+/// the HDR profile can still need a retry. The
 /// stream's mode is set once per recovery, after the layout: a mode Windows
 /// refuses is reported on the stream card, not retried against Windows.
 #[derive(Clone, Debug)]
 pub struct RecoveryState {
     pub pending: bool,
+    /// Only a live virtual display's first successful layout can hide monitor
+    /// returns. Remember it across scale/layout retries, never across resume.
+    pub live_layout: bool,
     due: Instant,
     mode: bool,
 }
@@ -381,6 +428,7 @@ impl RecoveryState {
     pub fn at(now: Instant) -> Self {
         Self {
             pending: false,
+            live_layout: false,
             due: now,
             mode: false,
         }
@@ -388,6 +436,7 @@ impl RecoveryState {
 
     pub fn start(&mut self, now: Instant) {
         self.pending = true;
+        self.live_layout = false;
         self.due = now;
         self.mode = true;
     }
@@ -401,12 +450,19 @@ impl RecoveryState {
         false
     }
 
+    /// Scale and layout precede the once-only mode request.
+    pub fn layout_pending(&self) -> bool {
+        self.pending && self.mode
+    }
+
     pub fn take_mode(&mut self) -> bool {
+        self.live_layout = false;
         std::mem::take(&mut self.mode)
     }
 
     pub fn finish(&mut self) {
         self.pending = false;
+        self.live_layout = false;
     }
 }
 
@@ -651,6 +707,12 @@ impl DisplaySessionMachine {
         self.phase = SessionPhase::Restored;
     }
 
+    /// Once the recovery layout is in place, new topology changes need the
+    /// usual maintenance even if an unavailable HDR profile is still pending.
+    pub fn layout_check_due(&mut self, now: Instant) -> bool {
+        !self.recovery.layout_pending() && self.layout_watch.due(now)
+    }
+
     /// Observe whether another stream's display departed since last check.
     pub fn notice_departure(&mut self, departures: u64, now: Instant) -> bool {
         notice_departure(
@@ -685,10 +747,10 @@ impl DisplaySessionMachine {
             .console_session
             .replace(console_session)
             .is_some_and(|last| last != console_session);
-        if secure || session_changed {
+        let returned_from_secure = std::mem::replace(&mut self.secure_desktop, secure) && !secure;
+        if secure || returned_from_secure || session_changed {
             self.layout_watch.excuse(now);
         }
-        let returned_from_secure = std::mem::replace(&mut self.secure_desktop, secure) && !secure;
         if departed || woke {
             Some(PrimaryChange::Display)
         } else if returned_from_secure {

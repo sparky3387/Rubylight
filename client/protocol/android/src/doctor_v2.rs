@@ -76,6 +76,10 @@ struct DeviceJson {
     upscaler: UpscalerJson,
     #[serde(default)]
     receive_buffer: Option<[u32; 2]>,
+    #[serde(default)]
+    wireless: bool,
+    #[serde(default)]
+    wifi_keepawake_active: bool,
 }
 
 /// A phone, handheld or TV: the lighter upscaler.
@@ -89,6 +93,8 @@ struct AbilitiesJson {
     bitrate: bool,
     live_kbps: u32,
     resize: bool,
+    #[serde(default)]
+    wifi_keepawake: bool,
 }
 
 #[derive(Deserialize)]
@@ -154,11 +160,14 @@ fn verdict(request: &str) -> Result<Diagnosis, String> {
             .device
             .receive_buffer
             .map(|[granted, asked]| (granted, asked)),
+        wireless: r.device.wireless,
+        wifi_keepawake_active: r.device.wifi_keepawake_active,
     };
     let can = Abilities {
         bitrate: r.abilities.bitrate,
         live_kbps: r.abilities.live_kbps,
         resize: r.abilities.resize,
+        wifi_keepawake: r.abilities.wifi_keepawake,
     };
     Ok(diagnose(&report, r.host.as_ref(), &stream, &device, &can))
 }

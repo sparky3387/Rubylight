@@ -126,9 +126,27 @@ fn display_caps_round_trip_and_reject_nonsense() {
             min_decimillinits: 20_000,
             ..caps
         },
+        // Known max_average_centinits must still stay within 1..=10_000 nits when max_centinits == 0.
+        DisplayCaps {
+            max_centinits: 0,
+            max_average_centinits: u32::MAX,
+            ..caps
+        },
+        DisplayCaps {
+            max_centinits: 0,
+            max_average_centinits: 1,
+            ..caps
+        },
     ] {
         assert_eq!(DisplayCaps::decode(&wild.encode()), None, "{wild:?}");
     }
+    let avg_only = DisplayCaps {
+        hdr: true,
+        max_centinits: 0,
+        max_average_centinits: 50_000,
+        min_decimillinits: 5,
+    };
+    assert_eq!(DisplayCaps::decode(&avg_only.encode()), Some(avg_only));
 }
 
 #[test]
@@ -191,7 +209,11 @@ fn clock_sync_round_trips_and_rejects_nonsense() {
     assert_eq!(ClockSyncReply::decode(&bytes), Some(reply));
     let mut longer = bytes.to_vec();
     longer.extend_from_slice(&[0xff; 8]);
-    assert_eq!(ClockSyncReply::decode(&longer), Some(reply), "newer hosts may append");
+    assert_eq!(
+        ClockSyncReply::decode(&longer),
+        Some(reply),
+        "newer hosts may append"
+    );
     assert_eq!(ClockSyncReply::decode(&bytes[..31]), None);
     let backwards = ClockSyncReply {
         host_send_us: 4_999_999,

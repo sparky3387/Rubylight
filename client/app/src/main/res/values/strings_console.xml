@@ -27,7 +27,10 @@
     <string name="console_host_no_library">Games not loaded yet</string>
     <string name="console_empty_title">No PCs yet</string>
     <string name="console_empty_body">Pair Nightjar with a PC to see its games here.</string>
-    <string name="console_empty_open_hosts">Open PCs</string>
+    <string name="console_empty_open_hosts">Go to PCs</string>
+    <string name="console_pc_off_title">PC unreachable</string>
+    <string name="console_pc_off_body">Check that the PC is awake, connected and running its streaming app.</string>
+    <string name="console_empty_wake_pc">Wake up</string>
     <string name="console_detail_profile">Stream settings</string>
     <string name="console_detail_replaces">%1$s is running. Playing this game closes it.</string>
     <string name="console_profile_values">%1$d × %2$d, %3$d FPS, %4$s Mbps</string>
@@ -61,17 +64,15 @@
     </plurals>
     <!-- tv-redesign-5 -->
     <string name="console_detail_installed">Installed</string>
-    <!-- On a PC that is away the card is dimmed and says so. %1$s is the card's second line, e.g. "On Tower". -->
-    <string name="console_card_asleep">%1$s, PC asleep</string>
     <string name="console_wake_and_play">Wake up the PC and play</string>
     <string name="console_wake_waiting">Waiting for %1$s to wake up…</string>
     <string name="console_wake_timeout">%1$s did not wake up in time. Check that Wake-on-LAN is set up, then try again.</string>
     <string name="console_choose_pc">Play on which PC?</string>
-    <string name="console_badge_asleep">PC asleep</string>
     <string name="pc_status_online">Online</string>
     <string name="pc_status_not_paired">Not paired</string>
     <string name="pc_action_wake">Wake up</string>
     <!-- Home's PC capsule: its options show one PC's games or every PC's again. -->
-    <string name="console_filter_only_pc">Show only this PC’s games</string>
-    <string name="console_filter_all_pcs">Show all PCs’ games</string>
+    <string name="console_filter_only_pc">Show only this PC on Home</string>
+    <string name="console_filter_all_pcs">Show all PCs on Home</string>
+    <string name="console_host_cached_games">Saved games: %1$d</string>
 </resources>

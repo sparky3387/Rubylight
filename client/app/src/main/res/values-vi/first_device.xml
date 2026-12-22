@@ -55,7 +55,6 @@
     <string name="connection_test_failed">Chưa đo tốc độ: bài kiểm tra thất bại</string>
     <string name="pair_connection_fix">Hãy dùng cùng một mạng và khởi động ứng dụng stream của PC.\nKiểm tra tường lửa rồi thử lại.</string>
     <string name="pair_try_again">Thử lại</string>
-    <string name="discovery_add">Thêm PC thủ công</string>
     <string name="discovery_help">Trợ giúp ghép đôi</string>
     <string name="wol_help_title">Thiết lập Wake-on-LAN</string>
     <string name="wol_help_text">Đánh thức PC đang ngủ từ thiết bị này. PC cần bật Wake-on-LAN và có kết nối mạng có dây, và thiết bị này phải từng kết nối với PC một lần khi PC đang thức.</string>

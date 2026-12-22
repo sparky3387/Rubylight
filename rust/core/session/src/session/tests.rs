@@ -147,6 +147,7 @@ fn launch(id: &str, role: Role) -> Launch {
         rtsp_counter: Arc::new(AtomicU32::new(1)),
         rtsp_received: Default::default(),
         preparation: Default::default(),
+        limiter_policy: Default::default(),
         vrr_requested: false,
         host_audio: false,
         requested_rate: 0,

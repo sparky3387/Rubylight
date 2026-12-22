@@ -18,6 +18,7 @@ import androidx.recyclerview.widget.RecyclerView;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.binding.PlatformBinding;
 import com.limelight.binding.video.DecoderBenchmark;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.computers.HostActions;
@@ -26,8 +27,15 @@ import com.limelight.computers.PairingWatch;
 import com.limelight.files.RunningTransfers;
 import com.limelight.nativeapi.ConsoleRepository;
 import com.limelight.nativeapi.ConsoleSnapshot;
+import com.limelight.nativeapi.HostEndpoint;
+import com.limelight.nativeapi.JniNativeApiTransport;
+import com.limelight.nativeapi.KnownCapabilities;
+import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.HostCapabilities;
 import com.limelight.nvstream.http.NvApp;
+import com.limelight.nvstream.http.PairingManager;
+import com.limelight.nvstream.jni.NightjarJni;
 import com.limelight.nvstream.wol.WakeOnLanSender;
 import com.limelight.ui.GlassForm;
 import com.limelight.ui.InputSource;
@@ -38,6 +46,11 @@ import com.limelight.ui.TopAppBar;
 import com.limelight.update.UpdateFlow;
 import com.limelight.utils.ServerHelper;
 import com.limelight.utils.UiHelper;
+import com.limelight.workstation.JniWorkSessionBridge;
+import com.limelight.workstation.WorkSessionBridge;
+import com.limelight.workstation.WorkSessionController;
+
+import org.json.JSONException;
 
 import java.io.IOException;
 import java.lang.ref.WeakReference;
@@ -60,8 +73,6 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
     private static final long DEBOUNCE_MS = 250;
     /** Follow-up refresh after returning from another screen so host session teardown is reflected on Home. */
     private static final long RESUME_REFRESH_MS = 1500;
-    /** How long Home waits for saved PCs to answer before it shows them offline: a poll that gets no answer is done by then. */
-    private static final long WAIT_LIMIT_MS = 10_000;
     private static final int COVER_WIDTH_DP = 140;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -94,13 +105,16 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
     private CoverLoaders covers;
     private RecyclerView list;
     private HomeAmbience ambience;
+    public static final String EXTRA_OPEN_GAMES = "open_games";
     private HomeChrome chrome;
+    private HomeDestinations destinations;
     private HomeHints hints;
     private HostCapsule capsule;
     private HomeSearch search;
     private ShelfAdapter.Env searchEnv;
     private View loading;
     private View empty;
+    private LibraryRecovery recovery;
     private volatile ConsoleRepository repository;
     private int generation;
     private String refreshedSignature;
@@ -281,11 +295,7 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
 
         loading = findViewById(R.id.console_loading);
         empty = findViewById(R.id.console_empty);
-        findViewById(R.id.console_empty_hosts).setOnClickListener(v -> openHosts());
-        View emptyAdd = findViewById(R.id.console_empty_add);
-        if (emptyAdd != null) {
-            emptyAdd.setOnClickListener(v -> startActivity(new Intent(this, com.limelight.preferences.AddComputerManually.class)));
-        }
+        recovery = findViewById(R.id.library_recovery);
 
         list = findViewById(R.id.console_list);
         // A RecyclerView makes itself focusable in touch mode whatever its layout says. A finger that ends key navigation then
@@ -301,7 +311,7 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
             SetupCard.dismiss(this);
             showSetupCard();
             // A pad or a remote was on the button that just went: focus goes back to the games.
-            if (focused) list.requestFocus();
+            if (focused) (empty.isShown() ? recovery.firstAction() : list).requestFocus();
         });
         pairingWatch = new PairingWatch(hostActions.pairingReader(), HostMenu::mayApprovePairing,
                 task -> new Thread(task, "Devices waiting to pair").start(), handler::post, this::showWaitingToPair);
@@ -312,7 +322,37 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
         } else {
             focus.setUpGrid(listener);
         }
-        chrome = new HomeChrome(this, list, view.layout == HomeView.Layout.ROWS);
+        destinations = new HomeDestinations(this, this::activeHost, this::destinationChanged, new HomeDestinations.Actions() {
+            @Override public boolean canOpenDetails(ComputerDetails pc) {
+                return pc != null && feed != null && feed.host(pc.uuid) != null;
+            }
+            @Override public void openDetails(ComputerDetails pc) {
+                if (capsule != null && pc != null) capsule.showOptionsFor(pc.uuid);
+            }
+            @Override public void recheck(ComputerDetails pc) {
+                if (feed != null && pc != null) {
+                    ComputerManagerService.ComputerManagerBinder binder = feed.binder();
+                    if (binder != null) binder.invalidateStateForComputer(pc.uuid);
+                }
+                refreshedSignature = null;
+                scheduleReload();
+            }
+            @Override public boolean canSwitchPc() {
+                return countKnownHosts() > 1;
+            }
+            @Override public boolean canOpenPcs() {
+                return true;
+            }
+            @Override public void openPcs(ComputerDetails pc) {
+                if (capsule != null && countKnownHosts() > 1) {
+                    capsule.showWorkSwitcher(pc == null ? null : pc.uuid);
+                } else {
+                    openHosts();
+                }
+            }
+        });
+        destinations.setSessionFactory(this::createWorkSessionController);
+        chrome = new HomeChrome(this, list, view.layout == HomeView.Layout.ROWS, destinations);
         capsule = new HostCapsule(this, findViewById(R.id.glass_host), findViewById(R.id.home_pc), new HostCapsule.Screen() {
             @Override public HomeModel model() { return model; }
             @Override public ComputerDetails host(String uuid) { return feed.host(uuid); }
@@ -320,13 +360,53 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
             @Override public HostActions actions() { return hostActions; }
             @Override public void setHostFilter(String uuid) {
                 HomeHostFilter.set(ConsoleHomeActivity.this, uuid);
+                destinations.refresh();
                 scheduleReload();
+            }
+            @Override public List<ComputerDetails> allHosts() {
+                return feed == null ? Collections.emptyList() : feed.hosts();
             }
         });
         focus.setUpAmbience();
         HomeViewSheet.setUpButton(this, () -> viewSheet.show(() -> view, next -> view = next, model, isTelevision()));
         setUpSearch(listener);
         feed.bind();
+    }
+
+    private int countKnownHosts() {
+        Set<String> seen = new HashSet<>();
+        for (HomeModel.HostCard card : model.hosts) seen.add(card.uuid);
+        if (feed != null) {
+            for (ComputerDetails host : feed.hosts()) {
+                if (host != null && host.uuid != null) seen.add(host.uuid);
+            }
+        }
+        return seen.size();
+    }
+
+    /** Work belongs to the PC actually named in the selector, never another PC in the merged library. */
+    private ComputerDetails activeHost() {
+        HomeModel.HostCard selected = HostCapsule.shownHost(model);
+        String filter = HomeHostFilter.chosen(this);
+        if (selected == null || !selected.online || feed.binder() == null
+                || filter != null && feed.host(filter) != null && !filter.equals(selected.uuid)) return null;
+        return feed.host(selected.uuid);
+    }
+
+    private void destinationChanged() {
+        boolean work = destinations.showingWork();
+        findViewById(R.id.home_content).setVisibility(work ? View.INVISIBLE : View.VISIBLE);
+        findViewById(R.id.console_view).setVisibility(work ? View.GONE : View.VISIBLE);
+        if (chrome.form() != GlassForm.PHONE) {
+            if (work) ShellBar.linkTopRow(this, R.id.home_pc, R.id.home_search);
+            else ShellBar.linkTopRow(this, R.id.home_pc, R.id.console_view, R.id.home_search);
+        }
+        if (work) {
+            focusPending = false;
+            if (hints != null) hints.onFocus(null, null);
+        }
+        showSetupCard();
+        chrome.placeDestinations();
     }
 
     private ConsoleHomeAdapter.Listener cardListener() {
@@ -341,6 +421,13 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
                         .putExtra(AllGamesActivity.EXTRA_FILTER, filter));
             }
             @Override public void onHeroPlay(HomeModel.GameCard card) { playHero(card); }
+            @Override public boolean checking(String uuid) { return feed.checking(uuid) || feed.rechecking(uuid); }
+            @Override public void onCheckAgain(ComputerDetails pc) {
+                if (!shown || destinations.showingWork()) return;
+                String filter = HomeHostFilter.chosen(ConsoleHomeActivity.this);
+                if (filter != null && feed.host(filter) != null && !filter.equals(pc.uuid)) return;
+                feed.checkAgain(pc);
+            }
             @Override public void onHeroQuit(HomeModel.GameCard card) { gameActions.quitHero(card); }
             @Override public void onHeroShown(HomeModel.GameCard card) {
                 if (ambience != null) ambience.heroShown(card);
@@ -364,7 +451,7 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
     /** Search on the page where the layout has the field; a TV's opens All games. */
     private void setUpSearch(ConsoleHomeAdapter.Listener listener) {
         searchEnv = new ShelfAdapter.Env(this, covers, feed::host, listener);
-        search = focus.setUpSearch(this, searchEnv, () -> model, () -> startActivity(new Intent(this, allGamesActivity())));
+        search = focus.setUpSearch(this, searchEnv, () -> model, destinations, () -> startActivity(new Intent(this, allGamesActivity())));
     }
 
     /** By the window's type; every layout has the backdrop now. */
@@ -424,10 +511,13 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
             if (InputSource.isDpad(event.getKeyCode())) focusPending = false;
             onInput(InputSource.of(event), InputSource.vendorOf(event));
         }
+        if (destinations != null && destinations.downFromHeader(event, findViewById(R.id.home_top_row))) return true;
         if (upToSetupCard(event)) return true;
         // Up from the top of the list goes to the current tab of the shell bar, whatever the focus search would pick
         // (View, at the bar's end, included).
         // On a phone the tabs are at the foot: Up from the top card stays in the top row.
+        if (chrome != null && chrome.form() != GlassForm.PHONE
+                && ShellFocus.upToCurrentTab(this, event, recovery, findViewById(R.id.home_top_row))) return true;
         if (chrome != null && chrome.form() != GlassForm.PHONE
                 && ShellFocus.upToCurrentTab(this, event, list,
                         findViewById(R.id.home_top_row), findViewById(R.id.console_view))) {
@@ -437,8 +527,8 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
                 && event.getKeyCode() == KeyEvent.KEYCODE_DPAD_DOWN
                 && chrome != null && chrome.form() != GlassForm.PHONE) {
             View topRow = findViewById(R.id.home_top_row);
-            if (topRow != null && topRow.hasFocus()
-                    && focus.focusDownFromTopRow(pairingBanner, setupCard, empty)) {
+            if (topRow != null && (topRow.hasFocus() || destinations.tabs().hasFocus())
+                    && !destinations.showingWork() && focus.focusDownFromTopRow(pairingBanner, setupCard, empty)) {
                 return true;
             }
         }
@@ -458,12 +548,16 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
         View close = setupCard.findViewById(R.id.home_setup_dismiss);
         if (event.getKeyCode() == KeyEvent.KEYCODE_DPAD_DOWN) {
             if (!close.isFocused()) return false;
+            if (empty.isShown()) return recovery.firstAction().requestFocus();
             View back = setupCardCameFrom == null ? null : setupCardCameFrom.get();
             setupCardCameFrom = null;
             // The card it left may be gone since (a reload, a scroll): then the list finds its own.
             return (back != null && back.isAttachedToWindow() && inList(back) && back.requestFocus()) || list.requestFocus();
         }
         if (event.getKeyCode() != KeyEvent.KEYCODE_DPAD_UP) return false;
+        if (empty.hasFocus() && recovery.firstAction().isFocused() && !recovery.canScrollVertically(-1)) {
+            return close.requestFocus();
+        }
         if (close.isFocused()) {
             // On a phone the tabs are at the foot: Up from the button stays where the focus search leaves it.
             return chrome != null && chrome.form() != GlassForm.PHONE
@@ -494,6 +588,8 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
         ShellBar.refresh(this);
         feed.prune();
         feed.resume();
+        destinations.resume(getIntent().getBooleanExtra(EXTRA_OPEN_GAMES, false) || search != null && search.isOpen());
+        getIntent().removeExtra(EXTRA_OPEN_GAMES);
         // A game may have started or ended while another screen was in front.
         refreshedSignature = null;
         handler.removeCallbacks(followUpRefresh);
@@ -504,7 +600,7 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
         handler.postDelayed(settle, SETTLE_MS);
         handler.removeCallbacks(stopWaiting);
         if (feed.waiting()) {
-            handler.postDelayed(stopWaiting, WAIT_LIMIT_MS);
+            handler.postDelayed(stopWaiting, HostFeed.WAIT_LIMIT_MS);
         }
         scheduleReload();
         // However Home was opened: after pairing or from a task brought back, no PC list is under it to ask.
@@ -519,10 +615,19 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
     }
 
     @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (destinations != null) {
+            destinations.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        }
+    }
+
+    @Override
     protected void onPause() {
         shown = false;
         pausedOnce = true;
         if (transfersButton != null) { transfersButton.run(); transfersButton = null; }
+        destinations.pause();
         pairingWatch.pause();
         wake.cancel();
         feed.pause();
@@ -535,8 +640,12 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
 
     @Override
     protected void onDestroy() {
+        viewSheet.dismiss();
+        if (capsule != null) capsule.dismiss();
         com.limelight.utils.Dialog.closeDialogs(this);
         handler.removeCallbacksAndMessages(null);
+        if (transfersButton != null) { transfersButton.run(); transfersButton = null; }
+        if (destinations != null) destinations.destroy();
         if (pairingWatch != null) pairingWatch.close();
         hostActions.destroy();
         feed.unbind();
@@ -549,6 +658,18 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (destinations != null) {
+            WorkSessionController active = destinations.sessionController();
+            if (active != null) {
+                if (hasFocus) active.onFocusGained();
+                else active.onFocusLost();
+            }
+        }
+    }
+
+    @Override
     public void onConfigurationChanged(Configuration newConfig) {
         super.onConfigurationChanged(newConfig);
         if (recreatingForForm()) return;
@@ -557,9 +678,17 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
     }
 
     @Override
+    public void onCheckChanged() {
+        if (shelves != null && shelves.heroItem() != null) shelves.notifyItemChanged(0);
+        if (feed.rechecking()) loading.setVisibility(View.VISIBLE);
+        else scheduleReload();
+    }
+
+    @Override
     public void onHostsChanged() {
+        destinations.refresh();
         // Every poll reports its PC, changed or not; only news is worth reading the library and binding the cards for.
-        if (drawn.changed(feed.hosts(), feed.waiting())) {
+        if (feed.binder() == null || drawn.changed(feed.hosts(), feed.waiting())) {
             scheduleReload();
         }
         // The card waits for its PC to be among the hosts and goes when that PC is unpaired or removed. A poll works it
@@ -582,7 +711,7 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
         String uuid = SetupCard.host(this);
         ComputerDetails host = uuid == null ? null : feed.host(uuid);
         setupCardHostThere = host != null;
-        SetupCard.Text text = host == null || !waitingToPair.isEmpty() ? null : SetupCard.text(this, host);
+        SetupCard.Text text = host == null || !waitingToPair.isEmpty() || destinations.showingWork() ? null : SetupCard.text(this, host);
         setupCard.setVisibility(text == null ? View.GONE : View.VISIBLE);
         if (chrome != null) chrome.fitSetupCard();
         if (text == null) return;
@@ -596,6 +725,7 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
         waitingToPair = waiting;
         showSetupCard();
         pairingBanner.setVisibility(waiting.isEmpty() ? View.GONE : View.VISIBLE);
+        chrome.placeRecovery();
         if (waiting.size() == 1) {
             pairingBanner.setText(getString(R.string.pairing_wants_to_pair, waiting.get(0).shownName()));
         } else if (!waiting.isEmpty()) {
@@ -615,7 +745,8 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
             sb.append(host.uuid).append('|').append(host.displayName()).append('|').append(host.state).append('|')
                     .append(host.activeAddress == null ? "" : host.activeAddress.address + ":" + host.activeAddress.port)
                     .append('|').append(host.runningGameId).append('|').append(host.runningGameUuid)
-                    .append('|').append(host.sessionIdle).append(';');
+                    .append('|').append(host.sessionIdle).append('|').append(host.permission)
+                    .append('|').append(host.caps.has(HostCapabilities.Feature.NATIVE_API)).append(';');
         }
         return sb.toString();
     }
@@ -626,8 +757,10 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
         }
         String uniqueId = feed.uniqueId();
         if (uniqueId == null) {
-            // No manager to read the PCs from; once Home stops waiting for it, it says there are none.
+            // A manager that never reported its PCs cannot tell us whether any were paired.
             if (!feed.waiting() && feed.binder() == null) {
+                drawn.forget();
+                refreshedSignature = null;
                 show(++generation, ConsoleSnapshot.empty(), HomeModel.empty(), true, true);
             }
             return;
@@ -696,41 +829,131 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
 
     private void show(int mine, ConsoleSnapshot snapshot, HomeModel model, boolean noHosts, boolean done) {
         runOnUiThread(() -> {
-            if (mine != generation || isFinishing() || isDestroyed()) {
+            if (mine != generation || !shown || isFinishing() || isDestroyed()) {
                 return;
             }
             shownSnapshot = snapshot;
             this.model = model;
             if (capsule != null) capsule.show(model);
+            destinations.refresh();
             focus.submitKeepingFocus(model);
             if (search != null) search.onModel();
             // Keep loading visible while Home is empty and still waiting for hosts or settling, so it never flashes blank black,
             // or while background reachability checks for saved paired PCs are still in flight (with cached greyed apps already rendered).
             boolean waitingEmpty = model.isEmpty() && ((noHosts && feed.waiting()) || !settled);
-            if (waitingEmpty || feed.waiting()) {
+            if (waitingEmpty || feed.waiting() || feed.rechecking()) {
                 loading.setVisibility(View.VISIBLE);
             } else if (done) {
                 loading.setVisibility(View.GONE);
             }
-            // Show the empty state whenever Home settles with nothing to display, including when paired hosts are offline/unreachable without cached games.
-            boolean showEmpty = model.isEmpty() && settled && !waitingEmpty;
-            if (showEmpty) {
-                TextView emptyTitle = empty.findViewById(R.id.console_empty_title);
-                TextView emptyBody = empty.findViewById(R.id.console_empty_body);
-                if (emptyTitle != null && emptyBody != null) {
-                    if (noHosts) {
-                        emptyTitle.setText(R.string.console_empty_title);
-                        emptyBody.setText(R.string.console_empty_body);
-                    } else {
-                        emptyTitle.setText(R.string.library_no_apps);
-                        emptyBody.setText(R.string.pc_list_searching);
-                    }
-                }
+            boolean hadFocus = list.hasFocus() || empty.hasFocus();
+            boolean searching = search != null && search.isOpen();
+            boolean showEmpty = !waitingEmpty && bindRecovery(noHosts, done);
+            boolean stateChanged = (empty.getVisibility() == View.VISIBLE) != showEmpty;
+            empty.setVisibility(showEmpty ? (searching ? View.INVISIBLE : View.VISIBLE) : View.GONE);
+            list.setVisibility(showEmpty || searching ? View.INVISIBLE : View.VISIBLE);
+            if (stateChanged && !searching && !destinations.showingWork()) {
+                com.limelight.ui.Motion.arrive(showEmpty ? empty : list);
             }
-            empty.setVisibility(showEmpty ? View.VISIBLE : View.GONE);
-            if (search == null || !search.isOpen()) list.setVisibility(showEmpty ? View.INVISIBLE : View.VISIBLE);
-            focusFirstCard(showEmpty);
+            if (showEmpty) {
+                if (ambience != null) ambience.clear();
+                if (hints != null) hints.onFocus(null, null);
+            }
+            if (hadFocus && !list.hasFocus() && !empty.hasFocus()) focusPending = true;
+            if (!searching && !destinations.showingWork() && !destinations.tabs().hasFocus()
+                    && !empty.hasFocus()) focusFirstCard(showEmpty);
         });
+    }
+
+    /** A single empty PC gets a way forward. Multiple PCs and cached games keep their own cards. */
+    private boolean bindRecovery(boolean noHosts, boolean done) {
+        View.OnClickListener pcs = v -> openHosts();
+        if (model.isEmpty()) {
+            if (feed.binder() == null) {
+                recovery.bind(null, R.string.error_manager_not_running, R.string.library_retry, v -> {
+                    if (!shown) return;
+                    feed.retryBinding();
+                    handler.removeCallbacks(stopWaiting);
+                    if (feed.waiting()) handler.postDelayed(stopWaiting, HostFeed.WAIT_LIMIT_MS);
+                    loading.setVisibility(View.VISIBLE);
+                    scheduleReload();
+                }, pcs, null);
+            } else if (noHosts) {
+                recovery.bind(null, R.string.console_empty_body, 0, null, pcs,
+                        v -> startActivity(new Intent(this, com.limelight.preferences.AddComputerManually.class)));
+            } else {
+                recovery.bind(null, R.string.applist_load_failed, R.string.library_retry, v -> refreshGames(), pcs, null);
+            }
+            return true;
+        }
+        if (model.hosts.size() != 1 || !model.library.isEmpty() || !model.continuePlaying.isEmpty()
+                || !model.favourites.isEmpty() || !model.rows.isEmpty()) return false;
+        String uuid = model.hosts.get(0).uuid;
+        ComputerDetails pc = feed.host(uuid);
+        ConsoleSnapshot.Host host = shownSnapshot.host(uuid);
+        if (pc == null || host == null || !host.sources.isEmpty() || feed.checking(uuid)) return false;
+
+        int message;
+        int action;
+        if (pc.state != ComputerDetails.State.ONLINE) {
+            message = R.string.console_pc_off_body;
+            action = pc.state == ComputerDetails.State.OFFLINE && pc.serverCert != null && HostWaker.canWake(this, pc)
+                    ? R.string.console_empty_wake_pc : pc.state == ComputerDetails.State.OFFLINE
+                    ? R.string.files_refresh : R.string.library_retry;
+        } else if (!pc.hasPermission(ComputerDetails.PERMISSION_LIST)) {
+            message = R.string.applist_permission_required;
+            action = R.string.library_refresh;
+        } else if (!pc.caps.has(HostCapabilities.Feature.NATIVE_API)) {
+            // Home only reads a classic PC's disk cache. Its app list is polled inside AppView.
+            message = R.string.console_host_no_library;
+            action = R.string.library_open;
+        } else if (!done) {
+            message = R.string.library_loading;
+            action = 0;
+        } else if (host.error != null || host.status == ConsoleSnapshot.Status.UNAVAILABLE) {
+            message = R.string.applist_load_failed;
+            action = R.string.library_retry;
+        } else {
+            message = R.string.library_no_apps;
+            action = R.string.library_refresh;
+        }
+        recovery.bind(pc.displayName(), message, action, v -> recoverLibrary(pc, action), pcs, null);
+        if (action == R.string.console_empty_wake_pc) {
+            recovery.offerCheck(v -> recoverLibrary(pc, R.string.files_refresh));
+        }
+        return true;
+    }
+
+    private void recoverLibrary(ComputerDetails expected, int action) {
+        if (!shown || !empty.isShown() || destinations.showingWork()) return;
+        ComputerDetails pc = feed.host(expected.uuid);
+        ComputerManagerService.ComputerManagerBinder binder = feed.binder();
+        String filter = HomeHostFilter.chosen(this);
+        if (binder == null || pc == null || pc.pairState != PairingManager.PairState.PAIRED
+                || !java.util.Objects.equals(expected.serverCert, pc.serverCert)
+                || filter != null && feed.host(filter) != null && !filter.equals(pc.uuid)) {
+            scheduleReload();
+            return;
+        }
+        if (action == R.string.console_empty_wake_pc && pc.state == ComputerDetails.State.OFFLINE
+                && wake.wake(pc.uuid)) return;
+        if (action == R.string.files_refresh) {
+            feed.checkAgain(expected);
+            return;
+        }
+        if (action == R.string.library_open && pc.state == ComputerDetails.State.ONLINE
+                && pc.hasPermission(ComputerDetails.PERMISSION_LIST) && !pc.caps.has(HostCapabilities.Feature.NATIVE_API)) {
+            openLibrary(pc.uuid, pc.displayName());
+            return;
+        }
+        binder.invalidateStateForComputer(pc.uuid);
+        refreshGames();
+    }
+
+    private void refreshGames() {
+        refreshedSignature = null;
+        handler.removeCallbacks(reload);
+        reloadNow();
     }
 
     private void focusFirstCard(boolean emptyShown) {
@@ -783,6 +1006,68 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
         WakeOnLanSender.sendWolPacket(this, computer);
     }
 
+    /**
+     * Creates the live Work session controller for Home's active PC. It binds the typed native
+     * API client and the pending native TLS Work session bridge; the controller itself gates on
+     * the host's {@code workstation.control.v1} feature and never starts on restore or refresh.
+     * The debug demo and tests may override this.
+     */
+    protected WorkSessionController createWorkSessionController(Activity activity, ComputerDetails pc,
+                                                                WorkSessionController.Host host) {
+        if (activity == null || pc == null || pc.serverCert == null || feed == null) return null;
+        ComputerManagerService.ComputerManagerBinder binder = feed.binder();
+        if (binder == null) return null;
+        HostEndpoint endpoint;
+        try {
+            endpoint = HostEndpoint.of(pc, binder.getUniqueId(),
+                    PlatformBinding.getCryptoProvider(activity));
+        } catch (RuntimeException e) {
+            LimeLog.warning("Work session endpoint unavailable: " + e);
+            return null;
+        }
+        if (endpoint == null) return null;
+        byte[] certDer;
+        try {
+            certDer = pc.serverCert.getEncoded();
+        } catch (Exception e) {
+            LimeLog.warning("Work session certificate unavailable: " + e);
+            return null;
+        }
+        NativeApiClient client = new NativeApiClient(new JniNativeApiTransport(), endpoint);
+        WorkSessionBridge sessionBridge = createWorkSessionBridge(pc, endpoint);
+        if (sessionBridge instanceof JniWorkSessionBridge) {
+            JniWorkSessionBridge jniBridge = (JniWorkSessionBridge) sessionBridge;
+            String uuid = pc.uuid;
+            jniBridge.setWorkspaceListener(handle -> handler.post(() -> {
+                if (destinations != null && uuid != null) {
+                    destinations.workspaceChanged(uuid, handle);
+                }
+            }));
+        }
+        return new WorkSessionController(client, sessionBridge, certDer, host);
+    }
+
+    /**
+     * Binds the native JNI Work session when {@code nightjar_core} is loaded and the host offers
+     * {@code workstation.control.v1}; otherwise keeps the unbound placeholder (JVM tests or a
+     * build without the native library).
+     */
+    private WorkSessionBridge createWorkSessionBridge(ComputerDetails pc, HostEndpoint endpoint) {
+        if (!NightjarJni.isAvailable() || pc.caps == null) return WorkSessionBridge.UNBOUND;
+        HostCapabilities caps;
+        try {
+            String listing = KnownCapabilities.current(pc.uuid);
+            caps = listing == null ? pc.caps : pc.caps.withNativeCapabilities(listing);
+        } catch (JSONException | RuntimeException unavailable) {
+            caps = pc.caps;
+        }
+        if (caps == null || !caps.has(HostCapabilities.Feature.WORKSTATION_CONTROL)) {
+            return WorkSessionBridge.UNBOUND;
+        }
+        return new JniWorkSessionBridge(endpoint,
+                caps.has(HostCapabilities.Feature.WORKSTATION_WORKSPACES));
+    }
+
     /** The screen a game opens; the debug demo returns its own. */
     protected Class<? extends GameDetailActivity> detailActivity() {
         return GameDetailActivity.class;
@@ -794,8 +1079,14 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
     }
 
     private void openHost(HomeModel.HostCard card) {
+        ComputerDetails pc = feed.host(card.uuid);
+        if (!shown || feed.binder() == null || pc == null || pc.pairState != PairingManager.PairState.PAIRED
+                || card.online != (pc.state == ComputerDetails.State.ONLINE)) {
+            scheduleReload();
+            return;
+        }
         if (!card.online) {
-            if (!WakeOnLanSender.isEnabled(this)) {
+            if (pc.state != ComputerDetails.State.OFFLINE || !WakeOnLanSender.isEnabled(this)) {
                 openHosts();
                 return;
             }
@@ -805,7 +1096,7 @@ public class ConsoleHomeActivity extends NightjarActivity implements HostFeed.Li
             }
             return;
         }
-        openLibrary(card.uuid, card.name);
+        openLibrary(pc.uuid, pc.displayName());
     }
 
     private void openLibrary(String uuid, String name) {

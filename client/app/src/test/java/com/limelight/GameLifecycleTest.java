@@ -671,4 +671,104 @@ public class GameLifecycleTest {
             controller.destroy();
         }
     }
+
+    /** AAU-16: onCreate skips redundant warmUpAsync background thread right before synchronous MediaCodecHelper.initialize. */
+    @Test
+    @Config(shadows = PcViewLifecycleTest.NoNativeMoonBridge.class, instrumentedPackages = "com.limelight.nvstream.jni")
+    public void onCreateInitializesMediaCodecHelperWithoutRedundantWarmUpThread() {
+        boolean prevInitialized = ReflectionHelpers.getStaticField(com.limelight.binding.video.MediaCodecHelper.class, "initialized");
+        java.util.concurrent.atomic.AtomicBoolean warmingUp =
+                ReflectionHelpers.getStaticField(com.limelight.binding.video.MediaCodecHelper.class, "warmingUp");
+        boolean prevWarming = warmingUp.get();
+        ReflectionHelpers.setStaticField(com.limelight.binding.video.MediaCodecHelper.class, "initialized", false);
+        warmingUp.set(false);
+        ActivityController<Game> controller = null;
+        try {
+            Intent intent = new Intent(org.robolectric.RuntimeEnvironment.getApplication(), Game.class)
+                    .putExtra(Game.EXTRA_HOST, "192.0.2.1")
+                    .putExtra(Game.EXTRA_UNIQUEID, "device")
+                    .putExtra(Game.EXTRA_PC_UUID, "pc")
+                    .putExtra(Game.EXTRA_APP_ID, 7);
+            controller = Robolectric.buildActivity(Game.class, intent).create();
+            assertTrue("initialize ran synchronously during setup",
+                    ReflectionHelpers.getStaticField(com.limelight.binding.video.MediaCodecHelper.class, "initialized"));
+            assertFalse("warmUpAsync must not race initialize inside onCreate", warmingUp.get());
+        } finally {
+            if (controller != null) controller.destroy();
+            ReflectionHelpers.setStaticField(com.limelight.binding.video.MediaCodecHelper.class, "initialized", prevInitialized);
+            warmingUp.set(prevWarming);
+        }
+    }
+
+    /** AAU-21: onDestroy clears call mic tracking without unmuting the microphone after stopConnection(). */
+    @Test
+    public void destroyStopsCallAudioWatchWithoutUnmutingMicrophone() {
+        ActivityController<Game> controller = Robolectric.buildActivity(Game.class).create();
+        Game activity = controller.get();
+        final int[] unmuteCalls = {0};
+        com.limelight.nvstream.NvConnection conn = new com.limelight.nvstream.NvConnection(null,
+                new com.limelight.nvstream.http.ComputerDetails.AddressTuple("127.0.0.1", 47989), 47984, "test",
+                new com.limelight.nvstream.StreamConfiguration.Builder().build(), null, null) {
+            @Override public void stop() {}
+            @Override public boolean isMicrophoneMuted() { return true; }
+            @Override public void setMicrophoneMuted(boolean muted) { if (!muted) unmuteCalls[0]++; }
+        };
+        ReflectionHelpers.setField(activity, "conn", conn);
+        ReflectionHelpers.setField(activity, "connected", true);
+        ReflectionHelpers.setField(activity.lifecycle, "mutedMicForCall", true);
+        try {
+            controller.destroy();
+            assertEquals("onDestroy must not unmute mic after stopping stream", 0, unmuteCalls[0]);
+            assertFalse(ReflectionHelpers.getField(activity.lifecycle, "mutedMicForCall"));
+        } finally {
+            ReflectionHelpers.setField(activity, "conn", null);
+        }
+    }
+
+    /** AAU-25: overlay touch passthrough on concrete Game preserves stream offsets without cloning MotionEvents. */
+    @Test
+    public void concreteGameOverlayTouchRoutesRelativeToStreamView() {
+        ActivityController<Game> controller = Robolectric.buildActivity(Game.class).create();
+        Game activity = controller.get();
+        PreferenceConfiguration prefs = new PreferenceConfiguration();
+        prefs.touchscreenTrackpad = false;
+        ReflectionHelpers.setField(activity, "prefConfig", prefs);
+        ReflectionHelpers.setField(activity, "grabbedInput", true);
+        ReflectionHelpers.setField(activity, "connected", true);
+        ReflectionHelpers.setField(activity, "foreground", true);
+        final int[] downCoords = { -1, -1 };
+        com.limelight.nvstream.NvConnection conn = new com.limelight.nvstream.NvConnection(null,
+                new com.limelight.nvstream.http.ComputerDetails.AddressTuple("127.0.0.1", 47989), 47984, "test",
+                new com.limelight.nvstream.StreamConfiguration.Builder().build(), null, null) {
+            @Override public boolean canSendInput() { return true; }
+            @Override public void sendMousePosition(short x, short y, short refWidth, short refHeight) {
+                downCoords[0] = x;
+                downCoords[1] = y;
+            }
+            @Override public void sendMouseButtonDown(byte mouseButton) {}
+        };
+        ReflectionHelpers.setField(activity, "conn", conn);
+        com.limelight.ui.StreamView stream = new com.limelight.ui.StreamView(activity);
+        stream.layout(100, 50, 900, 550);
+        View overlay = new View(activity);
+        overlay.layout(0, 0, 1000, 600);
+        ReflectionHelpers.setField(activity, "streamView", stream);
+        ReflectionHelpers.callInstanceMethod(activity.touchInput, "initializeTouchContexts");
+        android.view.MotionEvent down = android.view.MotionEvent.obtain(0, 10, android.view.MotionEvent.ACTION_DOWN, 250f, 150f, 0);
+        android.view.MotionEvent up = android.view.MotionEvent.obtain(0, 20, android.view.MotionEvent.ACTION_UP, 250f, 150f, 0);
+        down.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+        up.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+        try {
+            activity.touchInput.onOverlayTouch(overlay, down);
+            activity.touchInput.onOverlayTouch(overlay, up);
+            assertEquals(150, downCoords[0]);
+            assertEquals(100, downCoords[1]);
+            assertEquals(250f, down.getX(), 0f);
+            assertEquals(150f, down.getY(), 0f);
+        } finally {
+            down.recycle();
+            up.recycle();
+            controller.destroy();
+        }
+    }
 }

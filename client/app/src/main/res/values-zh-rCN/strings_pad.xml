@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">跟随区域不透明度</string>
     <string name="pad_zone_indicator_match_value">跟随 (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">摇杆不透明度</string>
+    <string name="pad_preset_overwrite">覆盖</string>
+    <string name="pad_preset_overwrite_title">覆盖预设</string>
+    <string name="pad_preset_overwrite_confirm">用当前布局替换“%1$s”吗？之前的版本会保留在历史记录中。</string>
+    <string name="pad_preset_overwrite_exists">名为“%1$s”的预设已存在。用当前布局替换吗？之前的版本会保留在历史记录中。</string>
+    <string name="pad_preset_save_as_new">另存为新预设</string>
+    <string name="pad_preset_history">历史 (%1$d)</string>
+    <string name="pad_preset_history_title">恢复之前的版本</string>
+    <string name="pad_preset_history_item">版本 %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">横屏</string>
+    <string name="pad_preset_history_portrait">竖屏</string>
+    <string name="pad_preset_undo_delete">撤销删除“%1$s”</string>
 </resources>

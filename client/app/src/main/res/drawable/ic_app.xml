@@ -1,4 +1,4 @@
-<!-- App: a rounded square with a bar, as desktop Nightjar's Icon::App draws it (Settings' App section). -->
+<!-- App: a 2x2 rounded app-grid mark with equal line weight (Settings' App section). -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
-    <path android:fillColor="@android:color/transparent" android:strokeColor="?attr/colorOnSurface" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M8.6,3.6h6.8a5,5 0,0 1,5 5v6.8a5,5 0,0 1,-5 5H8.6a5,5 0,0 1,-5 -5V8.6a5,5 0,0 1,5 -5z M8,12h8" />
+    <path android:fillColor="@android:color/transparent" android:strokeColor="?attr/colorOnSurface" android:strokeWidth="1.8" android:strokeLineCap="round" android:strokeLineJoin="round" android:pathData="M5.3,3.5h3.2a1.8,1.8 0,0 1,1.8 1.8v3.2a1.8,1.8 0,0 1,-1.8 1.8H5.3a1.8,1.8 0,0 1,-1.8 -1.8V5.3a1.8,1.8 0,0 1,1.8 -1.8z M15.5,3.5h3.2a1.8,1.8 0,0 1,1.8 1.8v3.2a1.8,1.8 0,0 1,-1.8 1.8h-3.2a1.8,1.8 0,0 1,-1.8 -1.8V5.3a1.8,1.8 0,0 1,1.8 -1.8z M5.3,13.7h3.2a1.8,1.8 0,0 1,1.8 1.8v3.2a1.8,1.8 0,0 1,-1.8 1.8H5.3a1.8,1.8 0,0 1,-1.8 -1.8v-3.2a1.8,1.8 0,0 1,1.8 -1.8z M15.5,13.7h3.2a1.8,1.8 0,0 1,1.8 1.8v3.2a1.8,1.8 0,0 1,-1.8 1.8h-3.2a1.8,1.8 0,0 1,-1.8 -1.8v-3.2a1.8,1.8 0,0 1,1.8 -1.8z" />
 </vector>

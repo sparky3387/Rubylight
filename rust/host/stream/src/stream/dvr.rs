@@ -15,7 +15,7 @@ use rubylight_native_api::dvr::{ClipSummary, DvrReason, DvrState, DvrStatus};
 use rubylight_protocol::stream_dvr::{Reason, State};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -64,6 +64,9 @@ pub(crate) struct Live {
     pub buffered_secs: u16,
     pub recording_since: Option<Instant>,
     pub quota_used_bytes: u64,
+    /// Bytes of a replay clip being written on `dvr-write` right now, counted in
+    /// `quota_used_bytes` and in other writers' quota plans.
+    pub replay_in_flight_bytes: u64,
 }
 
 /// One stream's DVR, shared by its worker, the host's [`crate::dvr_store::DvrStore`], the
@@ -71,9 +74,13 @@ pub(crate) struct Live {
 pub struct Shared {
     pub(crate) session_id: String,
     pub(crate) app_title: String,
-    pub(crate) capacity_secs: u16,
+    /// The effective replay-buffer length and clips quota: snapshotted at arm, then kept in
+    /// step with the settings by the worker (which applies them live), so what status reports
+    /// is what this stream actually uses. The clips folder cannot move under a live worker
+    /// and stays the arm-time `clips_dir` until the next stream.
+    capacity_secs: AtomicU16,
     pub(crate) clips_dir: PathBuf,
-    pub(crate) quota_limit: u64,
+    quota_limit: AtomicU64,
     /// Requests for the worker, and whether it still takes them (`false` once it finishes).
     commands: Mutex<(VecDeque<Command>, bool)>,
     commands_pending: AtomicBool,
@@ -97,9 +104,9 @@ impl Shared {
         Arc::new(Self {
             session_id: session_id.to_owned(),
             app_title,
-            capacity_secs,
+            capacity_secs: AtomicU16::new(capacity_secs),
             clips_dir,
-            quota_limit,
+            quota_limit: AtomicU64::new(quota_limit),
             commands: Mutex::new((VecDeque::new(), true)),
             commands_pending: AtomicBool::new(false),
             stop: AtomicBool::new(false),
@@ -110,6 +117,7 @@ impl Shared {
                 buffered_secs: 0,
                 recording_since: None,
                 quota_used_bytes: 0,
+                replay_in_flight_bytes: 0,
             }),
             worker: Mutex::default(),
             recording_id: Mutex::default(),
@@ -160,6 +168,22 @@ impl Shared {
     pub(crate) fn stopping(&self) -> bool {
         self.stop.load(Ordering::Acquire)
     }
+
+    /// The effective replay-buffer length this stream runs with.
+    pub(crate) fn capacity_secs(&self) -> u16 {
+        self.capacity_secs.load(Ordering::Relaxed)
+    }
+
+    /// The effective clips quota this stream runs with.
+    pub(crate) fn quota_limit(&self) -> u64 {
+        self.quota_limit.load(Ordering::Relaxed)
+    }
+
+    /// Applies new live limits (the worker calls this when the settings change mid-stream).
+    pub(crate) fn set_live_limits(&self, capacity_secs: u16, quota_limit: u64) {
+        self.capacity_secs.store(capacity_secs, Ordering::Relaxed);
+        self.quota_limit.store(quota_limit, Ordering::Relaxed);
+    }
 }
 
 /// Why `s` cannot have a replay buffer, if it cannot.
@@ -209,6 +233,9 @@ pub(crate) fn start(h: &HostShared, s: &Arc<Session>, c: &Config) -> Option<Arc<
 /// in this stream (the setting was turned off and on again) or the worker did not start.
 fn arm(h: &HostShared, s: &Arc<Session>, c: &Config) -> Option<Arc<Shared>> {
     let clips_dir = crate::dvr_store::clips_dir(&h.config_path, c);
+    // Resolve what an earlier writer left behind (orphans, a stale `.tmp`) before this worker
+    // plans quota against the folder; this stream's own files are newer than the sweep cutoff.
+    crate::dvr_store::sweep_at_arm(&clips_dir);
     let capacity_secs = c.dvr_ring_seconds();
     let shared = Shared::new(
         &s.launch.id,
@@ -296,7 +323,14 @@ pub(crate) fn end(h: &HostShared, s: &Session) {
         if handle.is_finished() {
             let _ = handle.join();
         } else {
-            tracing::warn!("stream dvr: the worker is still finishing after the stream ended");
+            // The worker's own finish path is bounded the same way and unregisters itself (and
+            // arms the next stream) when it gets there. Staying registered until then keeps a
+            // second worker out of the same clips folder while the first is still writing;
+            // dropping the handle here only detaches its thread.
+            tracing::warn!(
+                "stream dvr: the worker is still finishing after the stream ended; the replay buffer stays registered until it unregisters itself"
+            );
+            return;
         }
     }
     h.dvr.unregister(&s.launch.id, &shared);
@@ -323,7 +357,20 @@ pub fn arm_owner(h: &HostShared) {
     }
 }
 
-/// Copies a frame's encoded pictures to the DVR worker while armed; one relaxed load when not.
+pub(crate) fn tap_unit(
+    unit: butterpollo_win_graphics::encoder::Unit,
+) -> butterpollo_session::session::dvr_tap::TapUnit {
+    use butterpollo_session::session::dvr_tap::TapUnit;
+    use butterpollo_win_graphics::encoder::Unit;
+    match unit {
+        Unit::Whole => TapUnit::Whole,
+        Unit::Slice { index } => TapUnit::Slice(index),
+        Unit::Last { index } => TapUnit::Last(index),
+    }
+}
+
+/// Copies a frame's encoded pictures to the DVR worker while armed (used for
+/// PyroWave/WebRTC paths that still own or share the payload elsewhere); one relaxed load when not.
 #[inline]
 pub(crate) fn tap_video(s: &Session, output: &[butterpollo_win_graphics::encoder::Encoded]) {
     if !s.dvr.is_armed() {
@@ -334,18 +381,12 @@ pub(crate) fn tap_video(s: &Session, output: &[butterpollo_win_graphics::encoder
 
 #[cold]
 fn tap_video_armed(s: &Session, output: &[butterpollo_win_graphics::encoder::Encoded]) {
-    use butterpollo_session::session::dvr_tap::TapUnit;
-    use butterpollo_win_graphics::encoder::Unit;
     let hdr = s.hdr_active.load(Ordering::Relaxed);
     let now = Instant::now();
     for frame in output {
-        s.dvr.video(
+        let _ = s.dvr.video(
             frame.bytes.clone(),
-            match frame.unit {
-                Unit::Whole => TapUnit::Whole,
-                Unit::Slice { index } => TapUnit::Slice(index),
-                Unit::Last { index } => TapUnit::Last(index),
-            },
+            tap_unit(frame.unit),
             frame.idr,
             frame.presentation.unwrap_or(now),
             hdr,
@@ -353,31 +394,178 @@ fn tap_video_armed(s: &Session, output: &[butterpollo_win_graphics::encoder::Enc
     }
 }
 
-/// The host's DVR state for the native API and the console.
+/// Moves `bytes` from an already-packetized video frame (or slice) into the DVR
+/// worker while armed, or returns unused buffers to the encoder frame pool.
+#[inline]
+pub(crate) fn tap_frame_owned(
+    s: &Session,
+    bytes: Vec<u8>,
+    unit: butterpollo_session::session::dvr_tap::TapUnit,
+    idr: bool,
+    presentation: Option<Instant>,
+) {
+    if !s.dvr.is_armed() {
+        butterpollo_win_graphics::frame_pool::give(bytes);
+        return;
+    }
+    tap_frame_owned_armed(s, bytes, unit, idr, presentation);
+}
+
+/// Tells the armed DVR worker in-band that encoded video data was dropped before
+/// reaching the tap so it waits for the next keyframe rather than splicing later
+/// P-frames onto the wrong reference picture.
+#[inline]
+pub(crate) fn signal_discontinuity(s: &Session) {
+    if !s.dvr.is_armed() {
+        return;
+    }
+    signal_discontinuity_armed(s);
+}
+
+#[cold]
+fn signal_discontinuity_armed(s: &Session) {
+    // An empty non-zero slice index instructs `Reassembler` to drop any partial
+    // frame and raise its discontinuity flag (or opens a `seq` gap if the tap
+    // channel is already full), without touching the encoder frame pool.
+    let _ = s.dvr.video(
+        Vec::new(),
+        butterpollo_session::session::dvr_tap::TapUnit::Slice(u32::MAX),
+        false,
+        Instant::now(),
+        false,
+    );
+}
+
+/// Moves `frame.bytes` from an already-packetized whole frame into the DVR
+/// worker while armed (leaving an empty `Vec` so `Encoded::drop` is a no-op).
+#[inline]
+pub(crate) fn tap_encoded_owned(
+    s: &Session,
+    frame: &mut butterpollo_win_graphics::encoder::Encoded,
+) {
+    if !s.dvr.is_armed() {
+        return;
+    }
+    let bytes = std::mem::take(&mut frame.bytes);
+    tap_frame_owned_armed(
+        s,
+        bytes,
+        tap_unit(frame.unit),
+        frame.idr,
+        frame.presentation,
+    );
+}
+
+/// Moves a streamed frame's piece buffers into the DVR worker in slice order
+/// while armed (with zero copy), or hands them back to `frame_pool::give`.
+/// Returns the emptied outer `Vec<Vec<u8>>` allocation for `StreamedFrame` reuse.
+pub(crate) fn tap_streamed_pieces_or_recycle(
+    s: &Session,
+    streamed: butterpollo_media_policy::packet::StreamedFrame,
+    mut overflow: Vec<Vec<u8>>,
+    presentation: Option<Instant>,
+) -> Vec<Vec<u8>> {
+    let mut pieces = streamed.take_pieces();
+    if !s.dvr.is_armed() {
+        for buf in pieces.drain(..).chain(overflow.drain(..)) {
+            butterpollo_win_graphics::frame_pool::give(buf);
+        }
+        return pieces;
+    }
+    tap_streamed_pieces_armed(s, &mut pieces, &mut overflow, presentation);
+    pieces
+}
+
+#[cold]
+fn tap_frame_owned_armed(
+    s: &Session,
+    bytes: Vec<u8>,
+    unit: butterpollo_session::session::dvr_tap::TapUnit,
+    idr: bool,
+    presentation: Option<Instant>,
+) {
+    let hdr = s.hdr_active.load(Ordering::Relaxed);
+    if let Some(unused) = s.dvr.video(
+        bytes,
+        unit,
+        idr,
+        presentation.unwrap_or_else(Instant::now),
+        hdr,
+    ) {
+        butterpollo_win_graphics::frame_pool::give(unused);
+    }
+}
+
+#[cold]
+fn tap_streamed_pieces_armed(
+    s: &Session,
+    pieces: &mut Vec<Vec<u8>>,
+    overflow: &mut Vec<Vec<u8>>,
+    presentation: Option<Instant>,
+) {
+    use butterpollo_session::session::dvr_tap::TapUnit;
+    let total = pieces.len() + overflow.len();
+    let at = presentation.unwrap_or_else(Instant::now);
+    for (index, buf) in pieces.drain(..).chain(overflow.drain(..)).enumerate() {
+        let unit = if index + 1 == total {
+            TapUnit::Last(index as u32)
+        } else {
+            TapUnit::Slice(index as u32)
+        };
+        tap_frame_owned_armed(s, buf, unit, false, Some(at));
+    }
+}
+
+/// The clips folder the running replay buffer actually writes to: the arm-time folder while a
+/// stream has the buffer (a settings change to the folder applies to the next stream), and the
+/// configured folder otherwise.
+pub fn effective_clips_dir(h: &HostShared) -> PathBuf {
+    match h.dvr.active() {
+        Some(shared) => shared.clips_dir.clone(),
+        None => crate::dvr_store::clips_dir(&h.config_path, &h.config_snapshot()),
+    }
+}
+
+/// The host's DVR state for the native API and the console. While a stream has the replay
+/// buffer every number is the effective one that stream runs with (the worker applies ring
+/// and quota settings live; the folder is the arm-time one, named in `settings_note` when the
+/// configured folder has since changed) and the quota used counts what is being written right
+/// now, not only completed clips.
 pub fn status(h: &HostShared) -> DvrStatus {
     let config = h.config_snapshot();
-    let dir = crate::dvr_store::clips_dir(&h.config_path, &config);
-    let used = crate::dvr_store::used_bytes_fast(&dir);
+    let configured_dir = crate::dvr_store::clips_dir(&h.config_path, &config);
+    if let Some(shared) = h.dvr.active() {
+        let live = shared.live();
+        let dir = &shared.clips_dir;
+        return DvrStatus {
+            state: api_state(live.state),
+            reason: api_reason(live.reason),
+            ring_buffered_secs: u32::from(live.buffered_secs),
+            ring_capacity_secs: u32::from(shared.capacity_secs()),
+            recording: live.recording_since.is_some(),
+            recording_elapsed_secs: live
+                .recording_since
+                .map_or(0, |since| since.elapsed().as_secs() as u32),
+            quota_used_bytes: live.quota_used_bytes,
+            quota_limit_bytes: shared.quota_limit(),
+            clips_dir_available: crate::dvr_store::available(dir),
+            container: "mp4".into(),
+            settings_note: if *dir != configured_dir {
+                "Clips folder changes apply to the next stream; this stream keeps saving to the folder it started in.".into()
+            } else {
+                String::new()
+            },
+        };
+    }
+    let used = crate::dvr_store::used_bytes_fast(&configured_dir);
     let mut status = DvrStatus {
         ring_capacity_secs: u32::from(config.dvr_ring_seconds()),
         quota_used_bytes: used,
         quota_limit_bytes: crate::dvr_store::quota_bytes(&config),
-        clips_dir_available: crate::dvr_store::available(&dir),
+        clips_dir_available: crate::dvr_store::available(&configured_dir),
         container: "mp4".into(),
         ..Default::default()
     };
-    if let Some(shared) = h.dvr.active() {
-        let live = shared.live();
-        status.state = api_state(live.state);
-        status.reason = api_reason(live.reason);
-        status.ring_buffered_secs = u32::from(live.buffered_secs);
-        status.ring_capacity_secs = u32::from(shared.capacity_secs);
-        status.recording = live.recording_since.is_some();
-        status.recording_elapsed_secs = live
-            .recording_since
-            .map_or(0, |since| since.elapsed().as_secs() as u32);
-        return status;
-    }
     let (state, reason) = idle(h, &config);
     status.state = api_state(state);
     status.reason = api_reason(reason);
@@ -417,9 +605,35 @@ fn owner_stream(h: &HostShared) -> Option<Arc<Session>> {
         .cloned()
 }
 
+/// The exact stream session owned by a client device that holds, or would arm,
+/// the host's replay buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnerSession {
+    session_id: String,
+    device: String,
+}
+
+impl OwnerSession {
+    /// The pinned stream session identifier.
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+}
+
+/// Returns the exact stream session owned by `device` that has, or would get, the replay
+/// buffer. Passing the returned [`OwnerSession`] to [`save_clip_for`] or [`record_for`]
+/// binds command execution exclusively to that session's replay buffer.
+pub fn owner_session(h: &HostShared, device: &str) -> Option<OwnerSession> {
+    let session = owner_stream(h)?;
+    crate::nvhttp::same_device(&session.launch.client.uuid, device).then(|| OwnerSession {
+        session_id: session.launch.id.clone(),
+        device: session.launch.client.uuid.clone(),
+    })
+}
+
 /// Whether `device` streams the stream that has, or would get, the replay buffer.
 pub fn owned_by(h: &HostShared, device: &str) -> bool {
-    owner_stream(h).is_some_and(|s| crate::nvhttp::same_device(&s.launch.client.uuid, device))
+    owner_session(h, device).is_some()
 }
 
 /// The running replay buffer, arming the owner's stream first when the feature was turned on
@@ -441,8 +655,58 @@ fn running(h: &HostShared) -> Result<Arc<Shared>, Reason> {
     Err(idle(h, &config).1)
 }
 
-fn ask(h: &HostShared, command: impl FnOnce(Reply) -> Command) -> Result<Answer, Reason> {
-    let shared = running(h)?;
+/// Resolves the replay buffer exclusively for `owner`'s exact stream session.
+/// Fails with [`Reason::PermissionDenied`] if stream ownership changed or `owner`'s
+/// session no longer owns (or cannot claim) the replay buffer.
+fn running_for_owner(h: &HostShared, owner: &OwnerSession) -> Result<Arc<Shared>, Reason> {
+    let session = h
+        .sessions
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .active
+        .values()
+        .find(|s| {
+            !s.stopping()
+                && s.launch.id == owner.session_id
+                && s.launch.guest().is_none()
+                && s.launch.plain_stream()
+                && crate::nvhttp::same_device(&s.launch.client.uuid, &owner.device)
+        })
+        .cloned();
+    let Some(session) = session else {
+        return Err(Reason::PermissionDenied);
+    };
+    if let Some(shared) = h.dvr.active_for(&owner.session_id) {
+        return Ok(shared);
+    }
+    if h.dvr.active().is_some() {
+        return Err(Reason::PermissionDenied);
+    }
+    let config = h
+        .config
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if !config.dvr_enabled() {
+        return Err(Reason::Disabled);
+    }
+    eligibility(&session)?;
+    if let Some(shared) = start(h, &session, &config) {
+        return Ok(shared);
+    }
+    if h.dvr
+        .active()
+        .is_some_and(|active| active.session_id != owner.session_id)
+    {
+        return Err(Reason::PermissionDenied);
+    }
+    Err(Reason::Unknown)
+}
+
+fn ask_shared(
+    shared: &Arc<Shared>,
+    command: impl FnOnce(Reply) -> Command,
+) -> Result<Answer, Reason> {
     let (reply, answer) = sync_channel(1);
     if shared.push(command(Reply::Api(reply))).is_err() {
         // The worker is finishing with its stream.
@@ -453,6 +717,20 @@ fn ask(h: &HostShared, command: impl FnOnce(Reply) -> Command) -> Result<Answer,
         Err(RecvTimeoutError::Timeout) => Err(Reason::Busy),
         Err(RecvTimeoutError::Disconnected) => Err(Reason::NotStreaming),
     }
+}
+
+fn ask(h: &HostShared, command: impl FnOnce(Reply) -> Command) -> Result<Answer, Reason> {
+    let shared = running(h)?;
+    ask_shared(&shared, command)
+}
+
+fn ask_for(
+    h: &HostShared,
+    owner: &OwnerSession,
+    command: impl FnOnce(Reply) -> Command,
+) -> Result<Answer, Reason> {
+    let shared = running_for_owner(h, owner)?;
+    ask_shared(&shared, command)
 }
 
 /// Saves the replay buffer's last `secs` (all of it when `None`); blocks until written.
@@ -467,9 +745,47 @@ pub fn save_clip(h: &HostShared, secs: Option<u16>) -> Result<ClipSummary, Reaso
     }
 }
 
+/// Saves the replay buffer's last `secs` (all of it when `None`) exclusively on `owner`'s
+/// exact stream session; blocks until written.
+pub fn save_clip_for(
+    h: &HostShared,
+    owner: &OwnerSession,
+    secs: Option<u16>,
+) -> Result<ClipSummary, Reason> {
+    match ask_for(h, owner, |reply| Command::SaveClip {
+        secs: secs.unwrap_or(0),
+        reply,
+    })? {
+        Answer::Saved(clip) => Ok(clip),
+        Answer::Refused(reason) | Answer::Failed(reason) => Err(reason),
+        Answer::Started => Err(Reason::Unknown),
+    }
+}
+
 /// Starts (`true`) or stops a recording; a stop blocks until the file is finished.
 pub fn record(h: &HostShared, begin: bool) -> Result<Option<ClipSummary>, Reason> {
     let answer = ask(h, |reply| {
+        if begin {
+            Command::StartRecord { reply }
+        } else {
+            Command::StopRecord { reply }
+        }
+    })?;
+    match answer {
+        Answer::Started => Ok(None),
+        Answer::Saved(clip) => Ok(Some(clip)),
+        Answer::Refused(reason) | Answer::Failed(reason) => Err(reason),
+    }
+}
+
+/// Starts (`true`) or stops a recording exclusively on `owner`'s exact stream session;
+/// a stop blocks until the file is finished.
+pub fn record_for(
+    h: &HostShared,
+    owner: &OwnerSession,
+    begin: bool,
+) -> Result<Option<ClipSummary>, Reason> {
+    let answer = ask_for(h, owner, |reply| {
         if begin {
             Command::StartRecord { reply }
         } else {
@@ -545,3 +861,84 @@ pub fn reason_text(reason: Reason) -> &'static str {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod ownership_tests {
+    use super::*;
+    use butterpollo_session::session::Role;
+
+    #[test]
+    fn owner_session_rejects_save_and_record_after_stream_ownership_changes() {
+        let f = crate::state::test_support::Fixture::new();
+        let h = &f.host;
+        let root =
+            std::env::temp_dir().join(format!("rubylight-dvr-ownership-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let mut config = h.config.write().unwrap();
+            config.values.insert("dvr_enabled".into(), "true".into());
+            config
+                .values
+                .insert("dvr_directory".into(), root.display().to_string());
+        }
+
+        let client_a = f.client(u32::MAX);
+        let mut client_b = client_a.clone();
+        client_b.name = "Other device".into();
+        client_b.uuid = "other-device".into();
+
+        // Stream A starts and arms the replay buffer.
+        let session_a = f.session(client_a.clone(), Role::Stream);
+        arm_owner(h);
+        assert!(h.dvr.active_for(&session_a.launch.id).is_some());
+
+        // Caller authorizes on Stream A and receives A's pinned OwnerSession.
+        let owner_a = owner_session(h, &client_a.uuid).expect("client A owns replay buffer");
+        assert_eq!(owner_a.session_id(), session_a.launch.id);
+
+        // Stream B joins, then Stream A ends so ownership transfers to Stream B.
+        let session_b = f.session(client_b.clone(), Role::Stream);
+        session_a.stop();
+        end(h, &session_a);
+        assert!(
+            h.dvr.active_for(&session_b.launch.id).is_some(),
+            "Stream B must now hold the active replay buffer"
+        );
+
+        // Commands authorized for Stream A must be rejected instead of executing on Stream B.
+        assert_eq!(
+            save_clip_for(h, &owner_a, Some(10)).unwrap_err(),
+            Reason::PermissionDenied
+        );
+        assert_eq!(
+            record_for(h, &owner_a, true).unwrap_err(),
+            Reason::PermissionDenied
+        );
+        assert!(
+            !status(h).recording,
+            "Stream B's replay buffer must remain untouched"
+        );
+
+        // Even if an old session is still present in `h.sessions` (not yet stopped) while
+        // `h.dvr` already belongs to Stream B, `running_for_owner` must still refuse it.
+        let session_a_live = f.session(client_a.clone(), Role::Stream);
+        let stale_owner = OwnerSession {
+            session_id: session_a_live.launch.id.clone(),
+            device: client_a.uuid.clone(),
+        };
+        assert_eq!(
+            save_clip_for(h, &stale_owner, Some(10)).unwrap_err(),
+            Reason::PermissionDenied
+        );
+        assert_eq!(
+            record_for(h, &stale_owner, true).unwrap_err(),
+            Reason::PermissionDenied
+        );
+        assert!(!status(h).recording);
+
+        session_a_live.stop();
+        session_b.stop();
+        end(h, &session_b);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

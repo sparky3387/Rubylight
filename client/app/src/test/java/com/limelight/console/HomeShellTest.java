@@ -32,6 +32,7 @@ import com.limelight.R;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.computers.HostActions;
+import com.limelight.computers.HostMenuFixture;
 import com.limelight.files.FileTransferActivity;
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -68,7 +69,7 @@ public class HomeShellTest extends HomeShellCase {
         return TV_CAPSULE;
     }
 
-    private static final String TV_CAPSULE = "at 96,54 height 80 text 26.0 gap 0";
+    private static final String TV_CAPSULE = "at 96,54 height 144 text 26.0 gap 0";
 
     /** Home without the computer manager service: tests report hosts themselves. */
     public static class Home extends ConsoleHomeActivity {
@@ -110,8 +111,11 @@ public class HomeShellTest extends HomeShellCase {
                 if (item.getVisibility() == View.VISIBLE) shown.add(item.getId());
                 if (item.isSelected()) selected.add(item.getId());
             }
-            assertEquals(Arrays.asList(R.id.shell_home, R.id.shell_pcs, R.id.shell_settings), shown);
-            assertEquals(Collections.singletonList(R.id.shell_home), selected);
+            View mark = controller.get().findViewById(R.id.shell_home);
+            assertTrue(mark.isShown() && mark.isSelected());
+            assertEquals(controller.get().findViewById(R.id.home_top_row), mark.getParent());
+            assertEquals(Arrays.asList(R.id.shell_pcs, R.id.shell_settings), shown);
+            assertTrue(selected.isEmpty());
             MaterialToolbar toolbar = controller.get().findViewById(R.id.console_toolbar);
             assertEquals("Hosts and Settings left the toolbar for the bar", 0, toolbar.getMenu().size());
             assertEquals("the selected tab names the page, no heading over it", View.GONE, toolbar.getVisibility());
@@ -373,31 +377,29 @@ public class HomeShellTest extends HomeShellCase {
         ActivityController<Home> controller = home();
         try {
             Home screen = controller.get();
-            showHosts(screen, nativeHost("tower", "Tower", true));
-            // The PCs page's list, with Home's own games filter after Open library.
-            List<String> expected = expected(screen, R.string.library_open, R.string.console_filter_only_pc,
-                    R.string.folders_title, R.string.files_menu, R.string.host_administration_menu,
-                    R.string.pc_menu_settings, R.string.host_menu_rename, R.string.pcview_menu_unpair_pc,
-                    R.string.pcview_menu_delete_pc);
+            showHosts(screen, nativeHost("tower", "Tower", true), nativeHost("loft", "Loft", false));
+            // Home adds its games filter alongside the primary actions.
+            List<String> expected = expected(screen, R.string.library_open, R.string.pc_menu_settings,
+                    R.string.console_filter_only_pc, R.string.files_menu, R.string.host_menu_manage);
 
             View card = hostCard(screen, "tower");
             card.findViewById(R.id.console_more).performClick();
             ActionSheet sheet = openSheet();
             assertNotNull("the three dots", sheet);
-            assertEquals(expected, labels(sheet));
+            assertEquals(expected, HostMenuFixture.titles(labels(sheet)));
             closeSheet(sheet);
 
             assertTrue(card.performLongClick());
             sheet = openSheet();
             assertNotNull("a long press", sheet);
-            assertEquals(expected, labels(sheet));
+            assertEquals(expected, HostMenuFixture.titles(labels(sheet)));
             closeSheet(sheet);
 
             for (int key : new int[]{KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_BUTTON_X}) {
                 assertTrue(press(card, key));
                 sheet = openSheet();
                 assertNotNull("key " + key, sheet);
-                assertEquals(expected, labels(sheet));
+                assertEquals(expected, HostMenuFixture.titles(labels(sheet)));
                 closeSheet(sheet);
             }
 
@@ -415,10 +417,12 @@ public class HomeShellTest extends HomeShellCase {
         ActivityController<Home> controller = home();
         try {
             Home screen = controller.get();
-            showHosts(screen, nativeHost("tower", "Tower", true));
+            showHosts(screen, nativeHost("tower", "Tower", true), nativeHost("loft", "Loft", false));
             hostCard(screen, "tower").findViewById(R.id.console_more).performClick();
             ActionSheet sheet = openSheet();
-            MaterialButton files = button(sheet.findViewById(android.R.id.content), screen.getString(R.string.files_menu));
+            HostMenuFixture.open(sheet, R.string.files_menu);
+            assertEquals(expected(screen, R.string.files_transfers, R.string.folders_title), labels(sheet));
+            MaterialButton files = HostMenuFixture.button(sheet, R.string.files_transfers);
             assertNotNull(files);
             files.performClick();
             shadowOf(Looper.getMainLooper()).idle();
@@ -428,20 +432,6 @@ public class HomeShellTest extends HomeShellCase {
         } finally {
             controller.pause().stop().destroy();
         }
-    }
-
-    private static MaterialButton button(View view, String label) {
-        if (view instanceof MaterialButton && label.equals(((MaterialButton) view).getText().toString())) {
-            return (MaterialButton) view;
-        }
-        if (view instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) view;
-            for (int i = 0; i < group.getChildCount(); i++) {
-                MaterialButton found = button(group.getChildAt(i), label);
-                if (found != null) return found;
-            }
-        }
-        return null;
     }
 
     @Test
@@ -455,13 +445,15 @@ public class HomeShellTest extends HomeShellCase {
             hostCard(screen, "attic").findViewById(R.id.console_more).performClick();
             ActionSheet sheet = openSheet();
             // Home offers its games filter on every PC, with no Open library row on an offline one.
-            assertEquals(expected(screen, R.string.console_filter_only_pc, R.string.pcview_menu_send_wol,
-                    R.string.pc_menu_settings, R.string.host_menu_rename, R.string.pcview_menu_delete_pc), labels(sheet));
+            assertEquals(expected(screen, R.string.pcview_menu_send_wol, R.string.pc_menu_settings,
+                    R.string.console_filter_only_pc, R.string.host_menu_manage), HostMenuFixture.titles(labels(sheet)));
+            HostMenuFixture.open(sheet, R.string.host_menu_manage);
+            assertEquals(expected(screen, R.string.host_menu_rename, R.string.pcview_menu_delete_pc), labels(sheet));
             closeSheet(sheet);
             hostCard(screen, "loft").findViewById(R.id.console_more).performClick();
             sheet = openSheet();
-            assertEquals(expected(screen, R.string.console_filter_only_pc, R.string.pc_menu_settings,
-                    R.string.host_menu_rename, R.string.pcview_menu_delete_pc), labels(sheet));
+            assertEquals(expected(screen, R.string.pc_menu_settings, R.string.console_filter_only_pc,
+                    R.string.host_menu_manage), HostMenuFixture.titles(labels(sheet)));
             closeSheet(sheet);
         } finally {
             controller.pause().stop().destroy();
@@ -473,7 +465,8 @@ public class HomeShellTest extends HomeShellCase {
         ActivityController<Home> controller = home();
         try {
             Home screen = controller.get();
-            showHosts(screen, nativeHost("tower", "Tower", true));
+            // Before the PC lists any games its card is the only one, so Right marks its dots.
+            showHosts(screen, 0, nativeHost("tower", "Tower", true));
             View card = hostCard(screen, "tower");
             View more = card.findViewById(R.id.console_more);
             assertFalse("never a focus stop of its own", more.isFocusable());
@@ -509,12 +502,13 @@ public class HomeShellTest extends HomeShellCase {
         try {
             Home screen = controller.get();
             ComputerDetails tower = nativeHost("tower", "Tower", true);
-            showHosts(screen, tower);
+            showHosts(screen, tower, nativeHost("loft", "Loft", false));
             HostFeed feed = ReflectionHelpers.getField(screen, "feed");
 
             hostCard(screen, "tower").findViewById(R.id.console_more).performClick();
             ActionSheet sheet = openSheet();
-            findButton(sheet, screen.getString(R.string.host_menu_rename)).performClick();
+            HostMenuFixture.open(sheet, R.string.host_menu_manage);
+            HostMenuFixture.button(sheet, R.string.host_menu_rename).performClick();
             shadowOf(Looper.getMainLooper()).idle();
             AlertDialog dialog = (AlertDialog) ShadowDialog.getLatestDialog();
             EditText field = dialog.findViewById(R.id.rename_name);
@@ -526,7 +520,8 @@ public class HomeShellTest extends HomeShellCase {
 
             hostCard(screen, "tower").findViewById(R.id.console_more).performClick();
             sheet = openSheet();
-            findButton(sheet, screen.getString(R.string.pcview_menu_delete_pc)).performClick();
+            HostMenuFixture.open(sheet, R.string.host_menu_manage);
+            HostMenuFixture.button(sheet, R.string.pcview_menu_delete_pc).performClick();
             shadowOf(Looper.getMainLooper()).idle();
             ((AlertDialog) ShadowDialog.getLatestDialog()).getButton(AlertDialog.BUTTON_POSITIVE).performClick();
             shadowOf(Looper.getMainLooper()).idle();
@@ -537,19 +532,4 @@ public class HomeShellTest extends HomeShellCase {
         }
     }
 
-    private static MaterialButton findButton(ActionSheet sheet, String text) {
-        MaterialButton[] found = new MaterialButton[1];
-        find(sheet.findViewById(android.R.id.content), text, found);
-        assertNotNull("a button " + text, found[0]);
-        return found[0];
-    }
-
-    private static void find(View view, String text, MaterialButton[] found) {
-        if (view instanceof MaterialButton && ((MaterialButton) view).getText().toString().equals(text)) {
-            found[0] = (MaterialButton) view;
-        } else if (view instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) view;
-            for (int i = 0; i < group.getChildCount(); i++) find(group.getChildAt(i), text, found);
-        }
-    }
 }

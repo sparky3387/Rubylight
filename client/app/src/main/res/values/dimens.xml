@@ -26,8 +26,8 @@
     <dimen name="grid_padding_bottom">16dp</dimen>
     <dimen name="settings_section_padding">8dp</dimen>
     <!-- Compact 7.0 Obsidian Ruby row density while preserving >= 48dp touch targets across forms. -->
-    <dimen name="settings_row_min_height">52dp</dimen>
-    <dimen name="settings_row_padding">6dp</dimen>
+    <dimen name="settings_row_min_height">60dp</dimen>
+    <dimen name="settings_row_padding">10dp</dimen>
     <dimen name="settings_section_min_height">56dp</dimen>
     <!-- Phones show a summary whole; the television layouts cap it until the row is selected. -->
     <integer name="settings_section_summary_lines">2147483647</integer>

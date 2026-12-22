@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Centre the focus ring on the dots, which sit 20dp from the corner of the larger hit area. -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:gravity="top|end" android:width="40dp" android:height="40dp" android:drawable="@drawable/pc_more_quiet" />
+</layer-list>

@@ -7,6 +7,10 @@ import com.limelight.LimeLog;
 import java.lang.ref.SoftReference;
 import java.util.concurrent.ConcurrentHashMap;
 
+/**
+ * In-memory {@link LruCache} with soft-reference eviction backing for decoded app box-art
+ * bitmaps and memory-pressure trimming.
+ */
 public class MemoryAssetLoader {
     // Covers decode at 300x450, an eighth larger than the old 300x400, so the budget is an eighth larger too.
     private static final int maxMemory = (int) (Runtime.getRuntime().maxMemory() / 1024);
@@ -71,5 +75,16 @@ public class MemoryAssetLoader {
         // We must evict first because that will push all items into the eviction cache
         memoryCache.evictAll();
         evictionCache.clear();
+    }
+
+    /** Clears soft-referenced evicted bitmaps, and optionally trims or evicts the live LRU cache. */
+    public static void trimMemory(boolean evictAll) {
+        if (evictAll) {
+            memoryCache.evictAll();
+            evictionCache.clear();
+        } else {
+            evictionCache.values().removeIf(ref -> ref.get() == null);
+            memoryCache.trimToSize(Math.max(1, memoryCache.maxSize() / 2));
+        }
     }
 }

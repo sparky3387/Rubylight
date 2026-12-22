@@ -8,7 +8,7 @@
 -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
-    android:layout_width="496dp"
+    android:layout_width="480dp"
     android:layout_height="wrap_content"
     android:background="@drawable/bg_pad_studio_inspector"
     android:orientation="vertical"
@@ -31,17 +31,16 @@
             <!-- The grip: drag it to move the dock anywhere on the screen (PadEditorPanel). -->
             <FrameLayout
                 android:id="@+id/pad_editor_grip"
-                android:layout_width="28dp"
+                android:layout_width="48dp"
                 android:layout_height="match_parent"
                 android:contentDescription="@string/pad_edit_move_panel"
                 android:importantForAccessibility="yes">
 
                 <View
-                    android:layout_width="4dp"
+                    android:layout_width="24dp"
                     android:layout_height="24dp"
                     android:layout_gravity="center"
-                    android:alpha="0.6"
-                    android:background="@drawable/bg_pad_editor_grip"
+                    android:background="@drawable/ic_touch_design_grip"
                     android:importantForAccessibility="no" />
             </FrameLayout>
 
@@ -133,6 +132,9 @@
                 style="@style/Widget.Nightjar.Button"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
+                android:minWidth="64dp"
+                android:paddingStart="12dp"
+                android:paddingEnd="12dp"
                 android:layout_marginStart="@dimen/space_xs"
                 android:text="@string/pad_edit_done" />
         </LinearLayout>
@@ -301,18 +303,17 @@
                 android:layout_height="wrap_content"
                 android:orientation="vertical">
 
-                <LinearLayout
+                <view class="com.limelight.binding.input.pad.PadEditorPanel$TileFlow"
                     android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal">
+                    android:layout_height="wrap_content">
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/pad_editor_split"
                         style="@style/Widget.Nightjar.Button.Tonal"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginEnd="@dimen/space_s"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
                         android:text="@string/pad_edit_split"
                         android:visibility="gone" />
 
@@ -321,7 +322,8 @@
                         style="@style/Widget.Nightjar.Button.Tonal"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginEnd="@dimen/space_s"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
                         android:text="@string/pad_edit_join"
                         android:visibility="gone" />
 
@@ -330,7 +332,8 @@
                         style="@style/Widget.Nightjar.Button.Tonal"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:layout_marginEnd="@dimen/space_s"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
                         android:text="@string/pad_edit_hide"
                         app:icon="@drawable/ic_visibility_off" />
 
@@ -339,8 +342,20 @@
                         style="@style/Widget.Nightjar.Button.Tonal"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
+                        android:paddingStart="12dp"
+                        android:paddingEnd="12dp"
                         android:text="@string/pad_haptic_title" />
-                </LinearLayout>
+                </view>
+
+                <com.google.android.material.materialswitch.MaterialSwitch
+                    android:id="@+id/pad_editor_drag_aim"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:minHeight="48dp"
+                    android:visibility="gone"
+                    android:text="@string/pad_kbm_drag_aim"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Body"
+                    android:textColor="@color/night_on_surface" />
 
                 <LinearLayout
                     android:id="@+id/pad_editor_pointer_mode"

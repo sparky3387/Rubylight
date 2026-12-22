@@ -32,7 +32,7 @@ impl Widget {
                 max: range.max,
             },
             Control::Choice { .. } => Self::Choice,
-            Control::Text(_) => Self::Text,
+            Control::Action(_) | Control::Text(_) => Self::Text,
         }
     }
 }
@@ -48,7 +48,7 @@ pub(super) fn shown(s: &Strings, control: &Control) -> String {
             Some(unit) => format!("{value} {unit}"),
             None => value.to_string(),
         },
-        Control::Text(text) => text.clone(),
+        Control::Action(text) | Control::Text(text) => text.clone(),
     }
 }
 
@@ -64,6 +64,55 @@ pub(crate) fn fit(text: &str, width: usize) -> String {
     let mut cut: String = text.chars().take(width - 3).collect();
     cut.push_str("...");
     cut
+}
+
+/// `text` wrapped to at most two lines of `width` characters, word by
+/// word; a word longer than a line is hard-split, and what still does not
+/// fit is cut with "..." on the second line.
+pub(super) fn wrap2(text: &str, width: usize) -> Vec<String> {
+    if width == 0 {
+        return vec![String::new()];
+    }
+    // Words, hard-split so no piece is longer than a line.
+    let mut pieces: Vec<String> = Vec::new();
+    for word in text.split_whitespace() {
+        let mut rest = word;
+        while rest.chars().count() > width {
+            let cut: String = rest.chars().take(width).collect();
+            let used = cut.chars().count();
+            let at = rest
+                .char_indices()
+                .nth(used)
+                .map_or(rest.len(), |(at, _)| at);
+            pieces.push(cut);
+            rest = &rest[at..];
+        }
+        if !rest.is_empty() {
+            pieces.push(rest.to_owned());
+        }
+    }
+    if pieces.is_empty() {
+        return vec![String::new()];
+    }
+    let mut lines = vec![String::new()];
+    for (at, piece) in pieces.iter().enumerate() {
+        let current = lines.last_mut().expect("one line");
+        let needed = piece.chars().count() + usize::from(!current.is_empty());
+        if current.chars().count() + needed <= width {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(piece);
+        } else if lines.len() == 1 {
+            lines.push(piece.clone());
+        } else {
+            // Past two lines: the rest joins the second line, cut to fit.
+            let rest = pieces[at..].join(" ");
+            lines[1] = fit(&format!("{} {rest}", lines[1]), width);
+            return lines;
+        }
+    }
+    lines
 }
 
 /// The label characters a row keeps beside a value too wide for both.

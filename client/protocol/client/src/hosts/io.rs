@@ -12,6 +12,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 static DIR_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
 static FILE_LOCKS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+type BackupOnSave = fn(&Path, &[u8]) -> io::Result<()>;
+static BACKUP_ON_SAVE: OnceLock<BackupOnSave> = OnceLock::new();
+
+/// Installs the app's backup hook for stores on purgeable volumes (tvOS). The hook sees the
+/// exact bytes committed under the store lock, and must not re-enter the store.
+pub fn set_backup_on_save(backup: BackupOnSave) {
+    let _ = BACKUP_ON_SAVE.set(backup);
+}
+
 static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
 const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
 
@@ -101,6 +110,7 @@ fn cleanup_stale_tmps(dir: &Path, target_name: &str) {
 
 /// Writes `bytes` to `path` atomically (unique temp file, `sync_all`, rename). When `private` is
 /// true, Unix permissions are restricted to `0o600`.
+// Non-Unix platforms (Windows) ignore POSIX file-mode `private` parameter.
 #[cfg_attr(not(unix), allow(unused_variables))]
 pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> {
     use std::io::Write as _;
@@ -124,8 +134,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> 
     let written = (|| {
         let mut options = fs::OpenOptions::new();
         options.write(true).create_new(true);
+        // POSIX/Unix (Linux, Android, macOS, iOS): restrict sensitive host/identity files to owner (0600).
         #[cfg(unix)]
-        // OS intent: restrict sensitive host/identity files to owner (0600) on Unix/Android/macOS.
         if private {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
@@ -134,8 +144,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> 
             options.mode(0o644);
         }
         let mut file = options.open(&temporary)?;
+        // POSIX/Unix (Linux, Android, macOS, iOS): bypass umask so private files stay strictly 0600.
         #[cfg(unix)]
-        // OS intent: bypass umask so private files stay strictly 0600 on Unix/Android/macOS.
         if private {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(PermissionsExt::from_mode(0o600))?;
@@ -147,6 +157,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> io::Result<()> 
     })();
     if written.is_err() {
         let _ = fs::remove_file(&temporary);
+    } else if let Some(backup) = BACKUP_ON_SAVE.get() {
+        backup(path, bytes)?;
     }
     written
 }

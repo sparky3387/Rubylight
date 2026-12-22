@@ -262,7 +262,7 @@ fn a_channel_closed_by_the_client_is_reported_and_stops_sends() {
             link.client_channel(label)
         };
         link.client.direct_api().close_data_channel(id);
-        link.run(Duration::from_millis(60));
+        link.run(CHANNEL_CLOSE_WAIT);
         assert!(
             link.host_events.contains(&TransportEvent::ChannelClosed {
                 label: label.into()
@@ -352,22 +352,106 @@ fn stale_deltas_after_a_drop_are_discarded_by_the_thread() {
     let (handle, _rx, _idr) = detached(TransportOptions::default());
     let shared = &handle.shared;
     shared.pending_video.store(3, Ordering::Release);
-    let command = |keyframe| Command::Video(frame_of(h264_frame(keyframe, 800), keyframe));
-    handle_command(&mut link.host, shared, command(false));
+    let command =
+        |keyframe, epoch| Command::Video(frame_of(h264_frame(keyframe, 800), keyframe), epoch);
+    handle_command(&mut link.host, shared, command(false, 1));
     let stats = handle.stats();
     assert_eq!((stats.video_frames, stats.video_dropped), (0, 1));
-    handle_command(&mut link.host, shared, command(true));
-    assert!(!shared.need_keyframe.load(Ordering::Acquire));
-    handle_command(&mut link.host, shared, command(false));
+    handle_command(&mut link.host, shared, command(true, 1));
+    assert!(!shared.need_keyframe());
+    handle_command(&mut link.host, shared, command(false, 1));
     let stats = handle.stats();
     assert_eq!((stats.video_frames, stats.video_dropped), (2, 1));
+}
+
+#[test]
+fn stale_pframes_ahead_of_recovery_keyframe_are_dropped_after_drop() {
+    let mut link = Link::connected(spec(VideoCodec::H264, false));
+    let (handle, rx, _idr) = detached(TransportOptions {
+        video_queue: 4,
+        ..TransportOptions::default()
+    });
+    let shared = &handle.shared;
+    let video = |keyframe| frame_of(h264_frame(keyframe, 800), keyframe);
+
+    // Stream starts cleanly with K0 processed by the worker.
+    assert_eq!(handle.submit_video(video(true)), Submit::Queued);
+    handle_command(&mut link.host, shared, rx.try_recv().unwrap());
+    assert_eq!(handle.stats().video_frames, 1);
+
+    // P1 is queued in the channel, then a drop occurs before P1 is consumed by the worker.
+    assert_eq!(handle.submit_video(video(false)), Submit::Queued);
+    shared.mark_drop();
+
+    // Recovery K2 and a post-recovery P3 are queued while stale P1 is still ahead of K2 in `rx`.
+    assert_eq!(handle.submit_video(video(true)), Submit::Queued);
+    assert_eq!(handle.submit_video(video(false)), Submit::Queued);
+
+    // Draining `rx` must drop stale P1 on the worker while sending K2 and P3.
+    while let Ok(cmd) = rx.try_recv() {
+        handle_command(&mut link.host, shared, cmd);
+    }
+    let stats = handle.stats();
+    assert_eq!(
+        (stats.video_frames, stats.video_dropped),
+        (3, 1),
+        "stale P1 must be dropped instead of emitted ahead of K2"
+    );
+    assert!(!shared.need_keyframe());
+    assert!(!shared.producer_needs_keyframe());
+
+    // Now test QueueFull drop with a stale P-frame still sitting in the channel.
+    let (handle, rx, _idr) = detached(TransportOptions {
+        video_queue: 3,
+        ..TransportOptions::default()
+    });
+    let shared = &handle.shared;
+    assert_eq!(handle.submit_video(video(true)), Submit::Queued);
+    handle_command(&mut link.host, shared, rx.try_recv().unwrap());
+    assert_eq!(handle.submit_video(video(false)), Submit::Queued); // P1
+    assert_eq!(handle.submit_video(video(false)), Submit::Queued); // P2
+    assert_eq!(handle.submit_video(video(false)), Submit::Queued); // P3 (pending_video == 3)
+    assert_eq!(handle.submit_video(video(false)), Submit::Dropped); // overflows -> QueueFull
+    // Pop P1 and P2 so room frees while stale P3 remains ahead of K4 in `rx`.
+    handle_command(&mut link.host, shared, rx.try_recv().unwrap());
+    handle_command(&mut link.host, shared, rx.try_recv().unwrap());
+    assert_eq!(handle.submit_video(video(true)), Submit::Queued); // K4
+    assert_eq!(handle.submit_video(video(false)), Submit::Queued); // P5
+    while let Ok(cmd) = rx.try_recv() {
+        handle_command(&mut link.host, shared, cmd);
+    }
+    // K0, K4, P5 sent (3); QueueFull drop + P1 + P2 + stale P3 dropped (4).
+    let stats = handle.stats();
+    assert_eq!((stats.video_frames, stats.video_dropped), (3, 4));
+}
+
+#[test]
+fn rejected_recovery_keyframe_gates_queued_follow_up_pframes() {
+    let mut link = Link::connected(spec(VideoCodec::H264, false));
+    let (handle, rx, _idr) = detached(TransportOptions::default());
+    let shared = &handle.shared;
+    let video = |keyframe| frame_of(h264_frame(keyframe, 800), keyframe);
+
+    // Simulate ICE outage so `write_video` returns `Ok(false)`.
+    ice(&mut link, IceConnectionState::Disconnected);
+    assert_eq!(handle.submit_video(video(true)), Submit::Queued);
+    assert_eq!(handle.submit_video(video(false)), Submit::Queued);
+
+    while let Ok(cmd) = rx.try_recv() {
+        handle_command(&mut link.host, shared, cmd);
+    }
+    let stats = handle.stats();
+    assert_eq!((stats.video_frames, stats.video_dropped), (0, 2));
+    assert!(shared.need_keyframe());
+    assert!(shared.producer_needs_keyframe());
+    assert_eq!(handle.submit_video(video(false)), Submit::Dropped);
 }
 
 #[test]
 fn a_pacer_pile_up_drops_the_backlog_and_asks_for_a_keyframe() {
     let (handle, _rx, idr) = detached(TransportOptions::default());
     let shared = &handle.shared;
-    shared.need_keyframe.store(false, Ordering::Release);
+    shared.clear_keyframe_for_test();
     let now = Instant::now();
     let mut queue = SendQueue::new(capped(8_000), 5_000, PERIOD, false, now);
     queue.note_frame(10_000);
@@ -381,7 +465,8 @@ fn a_pacer_pile_up_drops_the_backlog_and_asks_for_a_keyframe() {
     }
     enforce_backlog(&mut queue, shared);
     assert_eq!(idr.lock().unwrap().as_slice(), [IdrReason::PacerBacklog]);
-    assert!(shared.need_keyframe.load(Ordering::Acquire));
+    assert!(shared.need_keyframe());
+    assert!(shared.producer_needs_keyframe());
     assert_eq!(handle.stats().paced_dropped, 330);
     assert!(queue.is_empty());
 }
@@ -479,22 +564,26 @@ fn a_keyframe_cannot_overwrite_the_threads_demand_for_the_next_one() {
         let (shared, processed) = (shared.clone(), processed.clone());
         std::thread::spawn(move || {
             // The media thread, discarding every keyframe at once.
-            while let Ok(Command::Video(_)) = rx.recv() {
+            while let Ok(Command::Video(..)) = rx.recv() {
                 shared.pending_video.fetch_sub(1, Ordering::AcqRel);
-                shared.need_keyframe.store(true, Ordering::Release);
+                shared.mark_drop();
                 processed.fetch_add(1, Ordering::Release);
             }
         })
     };
     for i in 1..=20_000 {
-        shared.need_keyframe.store(true, Ordering::Release);
+        shared.mark_drop();
         assert_eq!(handle.submit_video(frame(true)), Submit::Queued);
         while processed.load(Ordering::Acquire) < i {
             std::hint::spin_loop();
         }
         assert!(
-            shared.need_keyframe.load(Ordering::Acquire),
+            shared.need_keyframe(),
             "round {i}: the clear overwrote the thread's demand"
+        );
+        assert!(
+            shared.producer_needs_keyframe(),
+            "round {i}: the producer thought the rejected keyframe cleared demand"
         );
     }
     drop(handle);
@@ -604,6 +693,103 @@ fn twcc_feedback_adapts_bitrate_on_loss_and_accepts_trickle_candidates() {
         "expected TWCC loss feedback to emit a lower BitrateEstimate (< {initial_kbps}), events={:?}",
         link.host_events
     );
+}
+
+#[test]
+fn ice_control_transmits_do_not_reclassify_the_video_pacing_path() {
+    let video_dest: SocketAddr = CLIENT.parse().unwrap();
+    let stun_dest: SocketAddr = "203.0.113.9:4444".parse().unwrap();
+    for (video_on_link, stun_on_link, expected_remote) in [
+        // WAN video then an on-link STUN check must keep WAN pacing.
+        (false, true, true),
+        // On-link video then a remote STUN check must keep LAN pacing.
+        (true, false, false),
+    ] {
+        let mut link = Link::connected(spec(VideoCodec::H264, false));
+        link.video(h264_frame(true, 4_000), 0, true);
+        let mut emitted_video = false;
+        for ms in 0..50 {
+            link.host
+                .advance(link.now + Duration::from_millis(ms))
+                .unwrap();
+            for out in link.host.take_outgoing() {
+                if out.paced && is_media_rtp(&out.data) && out.data[1] & 0x7f == VIDEO_PT {
+                    emitted_video = true;
+                    assert_eq!(out.destination, video_dest);
+                }
+            }
+            if emitted_video {
+                break;
+            }
+        }
+        assert!(emitted_video, "primary video RTP should have been emitted");
+        assert_eq!(link.host.media_destination(), Some(video_dest));
+
+        let mut queue = SendQueue::new(Pacing::DEFAULT, 20_000, PERIOD, false, link.now);
+        let mut last_destination = None;
+        sync_pacing_destination(
+            &mut queue,
+            &mut last_destination,
+            link.host.media_destination(),
+            |addr| {
+                if addr == video_dest {
+                    video_on_link
+                } else {
+                    stun_on_link
+                }
+            },
+        );
+        assert_eq!(last_destination, Some(video_dest));
+        assert_eq!(queue.remote(), expected_remote);
+
+        // A connected ICE STUN check aimed at another candidate must not replace the video
+        // destination or flip the pacing classification.
+        link.host
+            .inject_transmit(stun_dest, forged_stun("peer:remote"));
+        assert_eq!(
+            link.host.media_destination(),
+            Some(video_dest),
+            "control transmit must not reclassify the active video path"
+        );
+        sync_pacing_destination(
+            &mut queue,
+            &mut last_destination,
+            link.host.media_destination(),
+            |addr| {
+                if addr == video_dest {
+                    video_on_link
+                } else {
+                    stun_on_link
+                }
+            },
+        );
+        assert_eq!(
+            queue.remote(),
+            expected_remote,
+            "pacing must keep the video path's classification after a STUN check"
+        );
+
+        // ICE handover/disconnect invalidates the cached destination and pacing classification.
+        ice(&mut link, IceConnectionState::Checking);
+        assert_eq!(link.host.media_destination(), None);
+        sync_pacing_destination(
+            &mut queue,
+            &mut last_destination,
+            link.host.media_destination(),
+            |addr| {
+                if addr == video_dest {
+                    video_on_link
+                } else {
+                    stun_on_link
+                }
+            },
+        );
+        assert_eq!(last_destination, None);
+        assert!(
+            !queue.remote(),
+            "a handover clears the cached remote classification"
+        );
+    }
 }
 
 #[test]

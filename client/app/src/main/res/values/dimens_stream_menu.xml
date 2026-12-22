@@ -19,7 +19,7 @@
     <dimen name="stream_menu_margin">12dp</dimen>
     <dimen name="stream_menu_cover_width">36dp</dimen>
     <dimen name="stream_menu_cover_height">54dp</dimen>
-    <dimen name="stream_menu_row_height">44dp</dimen>
+    <dimen name="stream_menu_row_height">48dp</dimen>
     <dimen name="stream_menu_row_value">13sp</dimen>
     <dimen name="stream_menu_group_gap">10dp</dimen>
     <dimen name="stream_menu_title">18sp</dimen>

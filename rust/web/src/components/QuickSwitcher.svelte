@@ -35,10 +35,13 @@
   let query = $state('');
   let apps = $state<App[] | null>(null);
   let clients = $state<Client[] | null>(null);
+  /** Why the last refresh of games/devices failed, shown instead of silently listing less. */
+  let loadError = $state('');
   let recentIds = $state<string[]>(readRecent());
   let active = $state(0);
   let input = $state<HTMLInputElement>();
   let list = $state<HTMLElement>();
+  let moreBelow = $state(false);
 
   const groups = $derived(
     palette(
@@ -50,32 +53,97 @@
   const entries = $derived(groups.flatMap((group) => group.entries));
   const optionId = (at: number) => `${id}-option-${at}`;
 
+  function measureOverflow() {
+    if (!list) {
+      moreBelow = false;
+      return;
+    }
+    moreBelow = list.scrollHeight - list.scrollTop - list.clientHeight > 6;
+  }
+
+  /** Split a label into plain and highlighted segments for the active query tokens. */
+  function highlight(label: string, rawQuery: string): { text: string; hit: boolean }[] {
+    const terms = rawQuery.trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return [{ text: label, hit: false }];
+    const lower = label.toLowerCase();
+    const mask = new Uint8Array(label.length);
+    for (const term of terms) {
+      let from = 0;
+      while (from < lower.length) {
+        const idx = lower.indexOf(term, from);
+        if (idx < 0) break;
+        for (let i = idx; i < idx + term.length; i++) mask[i] = 1;
+        from = idx + term.length;
+      }
+    }
+    const parts: { text: string; hit: boolean }[] = [];
+    let start = 0;
+    while (start < label.length) {
+      const hit = mask[start] === 1;
+      let end = start + 1;
+      while (end < label.length && (mask[end] === 1) === hit) end++;
+      parts.push({ text: label.slice(start, end), hit });
+      start = end;
+    }
+    return parts;
+  }
+
+  $effect(() => {
+    void entries;
+    void open;
+    void tick().then(measureOverflow);
+  });
+
   // Each time it opens: an empty field, the first result marked, and fresh games and devices.
+  // Keep `aria-activedescendant` unset until arrow navigation moves the highlight, so Chromium's
+  // UI Automation fires FocusChanged on `<input role="combobox">` instead of `<div role="option">`
+  // (Rubylight#308).
+  let navigated = $state(false);
   $effect(() => {
     if (!open) return;
     untrack(() => {
       query = '';
       active = 0;
+      navigated = false;
       recentIds = readRecent();
       void load();
       void tick().then(() => input?.focus());
     });
   });
 
+  let alive = true;
+  let latestLoad = 0;
+
   async function load() {
+    const id = ++latestLoad;
+    const failures: string[] = [];
+    let nextApps: App[] | null = null;
+    let nextClients: Client[] | null = null;
     await Promise.all([
-      api.apps.list().then((library) => (apps = library.apps ?? []), () => {}),
-      api.clients.list().then((found) => (clients = found.clients ?? []), () => {}),
+      api.apps.list().then(
+        (library) => (nextApps = library.apps ?? []),
+        (error: unknown) => failures.push(`games: ${error instanceof Error ? error.message : String(error)}`),
+      ),
+      api.clients.list().then(
+        (found) => (nextClients = found.clients ?? []),
+        (error: unknown) => failures.push(`devices: ${error instanceof Error ? error.message : String(error)}`),
+      ),
     ]);
+    if (!alive || id !== latestLoad) return;
+    if (nextApps !== null) apps = nextApps;
+    if (nextClients !== null) clients = nextClients;
+    loadError = failures.length ? `Couldn't refresh ${failures.join('; ')}` : '';
   }
 
   function typed() {
     active = 0;
+    navigated = false;
     if (list) list.scrollTop = 0;
   }
 
   function move(to: number) {
     if (!entries.length) return;
+    navigated = true;
     active = (to + entries.length) % entries.length;
     void tick().then(() => document.getElementById(optionId(active))?.scrollIntoView({ block: 'nearest' }));
   }
@@ -131,8 +199,7 @@
         return;
       }
       notify('Rubylight is restarting.');
-      if (await backAfterRestart()) notify('Rubylight restarted.', 'ok');
-      else notify('Rubylight is taking longer than usual to restart. Refresh if it does not come back.', 'danger');
+      if (!(await backAfterRestart())) notify('Rubylight is taking longer than usual to restart. Refresh if it does not come back.', 'danger');
     } else if (action === 'sync') {
       await sync();
     } else if (action === 'stop') {
@@ -169,7 +236,6 @@
     if (!ok) return;
     const failures = (await Promise.allSettled(streams.map((stream) => api.clients.disconnect(stream.uuid)))).filter((result) => result.status === 'rejected');
     if (failures.length) failed('Disconnecting failed', (failures[0] as PromiseRejectedResult).reason);
-    else notify(streams.length === 1 ? `Disconnected ${names}.` : `Disconnected ${streams.length} devices.`, 'ok');
     await refreshLive();
   }
 
@@ -216,6 +282,9 @@
   // it, so a stale search cannot take focus seconds later.
   let revealTimer: ReturnType<typeof setTimeout> | undefined;
   onDestroy(() => clearTimeout(revealTimer));
+  onDestroy(() => {
+    alive = false;
+  });
   function reveal(name: string) {
     clearTimeout(revealTimer);
     const until = Date.now() + 3000;
@@ -254,7 +323,7 @@
         aria-expanded={entries.length > 0}
         aria-controls="{id}-results"
         aria-autocomplete="list"
-        aria-activedescendant={entries.length ? optionId(active) : undefined}
+        aria-activedescendant={navigated && entries.length ? optionId(active) : undefined}
         placeholder="Games, devices, settings"
         autocomplete="off"
         spellcheck="false"
@@ -262,8 +331,23 @@
         oninput={typed}
         onkeydown={keydown}
       />
+      {#if query}
+        <button
+          type="button"
+          class="clear"
+          aria-label="Clear search"
+          onclick={() => {
+            query = '';
+            typed();
+            input?.focus();
+          }}
+        >
+          <Icon name="x" size={16} />
+        </button>
+      {/if}
     </div>
-    <div class="results" bind:this={list}>
+    <div class="results" class:more-below={moreBelow} bind:this={list} onscroll={measureOverflow}>
+      {#if loadError}<p class="load-error" role="alert">{loadError}. Page and action results are still shown.</p>{/if}
       {#if entries.length}
         <div id="{id}-results" role="listbox" aria-label="Results">
           {#each groups as group (group.id)}
@@ -291,7 +375,9 @@
                     {/if}
                   </span>
                   <span class="text">
-                    <span class="label">{entry.label}</span>
+                    <span class="label">
+                      {#each highlight(entry.label, query) as part, idx (idx)}{#if part.hit}<mark class="match">{part.text}</mark>{:else}{part.text}{/if}{/each}
+                    </span>
                     {#if entry.detail}<span class="detail">{#if entry.status}<span class="dot {entry.status}" aria-hidden="true"></span>{/if}{entry.detail}</span>{/if}
                   </span>
                   {#if at === active}<kbd class="enter" aria-hidden="true">Enter</kbd>{/if}
@@ -334,14 +420,38 @@
   }
   .field .input {
     padding-inline-start: calc(var(--space-6) + var(--space-2));
+    padding-inline-end: calc(var(--control-height) + var(--space-1));
   }
-  /* A steady height: the dialog doesn't jump as the results change. */
+  .clear {
+    position: absolute;
+    inset-inline-end: 0;
+    top: 50%;
+    transform: translateY(-50%);
+    display: grid;
+    place-items: center;
+    width: var(--control-height);
+    height: var(--control-height);
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius);
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+    transition: color var(--duration-fast) var(--ease-standard);
+  }
+  .clear:hover {
+    color: var(--ink);
+  }
+  /* A steady height: the dialog doesn't jump as the results change. Fade the bottom edge when scrollable. */
   .results {
     height: min(380px, 52dvh);
     overflow-y: auto;
     overscroll-behavior: contain;
     margin: 0 calc(var(--space-2) * -1);
-    padding: 0 var(--space-2);
+    padding: 0 var(--space-2) var(--space-4);
+  }
+  .results.more-below {
+    mask-image: linear-gradient(to bottom, var(--mask-solid) calc(100% - var(--space-6)), transparent);
   }
   .group + .group {
     margin-top: var(--space-2);
@@ -359,15 +469,24 @@
     align-items: center;
     gap: var(--space-3);
     min-height: var(--control-height);
-    padding: var(--space-1) var(--space-3);
+    padding: var(--space-1-5) var(--space-3);
     border-radius: var(--radius);
     color: var(--ink-2);
     cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard);
   }
   /* One mark for the pointer and the arrows, the sidebar's current-page look. */
   .option.active {
     background: var(--accent-soft);
+    box-shadow: var(--mark-accent);
     color: var(--ink);
+  }
+  .match {
+    background: none;
+    color: var(--accent-text);
+    font-weight: var(--weight-bold);
   }
   .lead {
     flex: none;
@@ -445,6 +564,11 @@
     padding: var(--space-4) var(--space-3);
     font-size: var(--text-sm);
     color: var(--muted);
+  }
+  .load-error {
+    padding: var(--space-3);
+    font-size: var(--text-sm);
+    color: var(--danger);
   }
   .keys {
     display: flex;

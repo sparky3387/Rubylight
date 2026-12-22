@@ -3,10 +3,10 @@
 use std::cell::Cell;
 use std::time::Duration;
 
-use windows::core::PCWSTR;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Direct3D11::ID3D11Fence;
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows::core::PCWSTR;
 
 struct CachedEvent(Cell<HANDLE>);
 
@@ -46,7 +46,11 @@ thread_local! {
 /// Waits on `fence` to reach `value` within `deadline` using a thread-local cached auto-reset
 /// event handle. Events that time out or fail are closed rather than reused so a late signal
 /// can never spuriously wake a subsequent wait.
-pub(super) fn wait_fence_within(fence: &ID3D11Fence, value: u64, deadline: Duration) -> Result<(), String> {
+pub(super) fn wait_fence_within(
+    fence: &ID3D11Fence,
+    value: u64,
+    deadline: Duration,
+) -> Result<(), String> {
     // SAFETY: Plain fence calls; event handle is either returned clean after `WAIT_OBJECT_0` or closed.
     unsafe {
         let mut completed = fence.GetCompletedValue();
@@ -57,9 +61,12 @@ pub(super) fn wait_fence_within(fence: &ID3D11Fence, value: u64, deadline: Durat
                     .map_err(|e| format!("cannot wait for the PyroWave decode: {e}"))?,
             };
             let armed = fence.SetEventOnCompletion(value, event);
-            let waited = armed
-                .is_ok()
-                .then(|| WaitForSingleObject(event, deadline.as_millis().min(u128::from(u32::MAX - 1)) as u32));
+            let waited = armed.is_ok().then(|| {
+                WaitForSingleObject(
+                    event,
+                    deadline.as_millis().min(u128::from(u32::MAX - 1)) as u32,
+                )
+            });
             if waited == Some(WAIT_OBJECT_0) {
                 // Auto-reset event already returned to unsignaled after its signal fired.
                 FENCE_EVENT.with(|slot| slot.put(event));
@@ -75,7 +82,9 @@ pub(super) fn wait_fence_within(fence: &ID3D11Fence, value: u64, deadline: Durat
             }
         }
         if completed == u64::MAX {
-            return Err(format!("the D3D11 device holding the PyroWave fence was removed while waiting for value {value}"));
+            return Err(format!(
+                "the D3D11 device holding the PyroWave fence was removed while waiting for value {value}"
+            ));
         }
     }
     Ok(())

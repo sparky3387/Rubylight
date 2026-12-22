@@ -136,7 +136,11 @@ impl Policy {
         if self.reports.len() == RECENT_REPORTS {
             self.reports.pop_front();
         }
-        self.reports.push_back(Move { at_ms: now_ms, x, y });
+        self.reports.push_back(Move {
+            at_ms: now_ms,
+            x,
+            y,
+        });
     }
 
     /// Local mouse motion. True when [`Self::update`] must run before the motion is sent: the
@@ -211,7 +215,11 @@ impl Policy {
             // Leaving fallback (the first host state, availability returning) there is no
             // absolute input in progress to keep, so take the host's state as it is.
             Mode::Fallback => {
-                self.mode = if relative { Mode::Relative } else { Mode::Absolute };
+                self.mode = if relative {
+                    Mode::Relative
+                } else {
+                    Mode::Absolute
+                };
             }
             Mode::Absolute if relative && self.moved => self.mode = Mode::Relative,
             Mode::Relative if !relative && !self.buttons_held => self.mode = Mode::Absolute,
@@ -231,32 +239,35 @@ impl Policy {
         let Some((width, height)) = self.clip else {
             return false;
         };
-        let limit = |extent: i64| {
-            TIGHT_CLIP_MIN_PIXELS.max((extent as f64 * TIGHT_CLIP_FRACTION) as i64)
-        };
+        let limit =
+            |extent: i64| TIGHT_CLIP_MIN_PIXELS.max((extent as f64 * TIGHT_CLIP_FRACTION) as i64);
         width < limit(self.picture.0) && height < limit(self.picture.1)
     }
 
     /// Whether at least [`RECENTRE_REPORTS`] recent reports land on one spot, and when that
     /// stops being true without new reports.
     fn recentring(&self, now_ms: u64) -> Option<u64> {
-        let tolerance = RECENTRE_TOLERANCE_MIN_PIXELS.max(
-            (self.picture.0.max(self.picture.1) as f64 * RECENTRE_TOLERANCE_FRACTION) as i64,
-        );
+        let tolerance = RECENTRE_TOLERANCE_MIN_PIXELS
+            .max((self.picture.0.max(self.picture.1) as f64 * RECENTRE_TOLERANCE_FRACTION) as i64);
         let recent = |r: &&Move| now_ms.saturating_sub(r.at_ms) <= RECENTRE_WINDOW_MS;
         let mut expiry: Option<u64> = None;
+        let mut ages = [0u64; RECENT_REPORTS];
         for anchor in self.reports.iter().filter(recent) {
-            let mut ages: Vec<u64> = self
-                .reports
-                .iter()
-                .filter(recent)
-                .filter(|r| (r.x - anchor.x).abs() <= tolerance && (r.y - anchor.y).abs() <= tolerance)
-                .map(|r| now_ms.saturating_sub(r.at_ms))
-                .collect();
-            if ages.len() >= RECENTRE_REPORTS {
+            let mut len = 0usize;
+            for r in self.reports.iter().filter(recent) {
+                if (r.x - anchor.x).abs() <= tolerance
+                    && (r.y - anchor.y).abs() <= tolerance
+                    && len < ages.len()
+                {
+                    ages[len] = now_ms.saturating_sub(r.at_ms);
+                    len += 1;
+                }
+            }
+            if len >= RECENTRE_REPORTS {
                 // True until the RECENTRE_REPORTS-th newest of these reports ages out.
-                ages.sort_unstable();
-                let candidate = now_ms + (RECENTRE_WINDOW_MS - ages[RECENTRE_REPORTS - 1]) + 1;
+                let slice = &mut ages[..len];
+                slice.sort_unstable();
+                let candidate = now_ms + (RECENTRE_WINDOW_MS - slice[RECENTRE_REPORTS - 1]) + 1;
                 expiry = Some(expiry.map_or(candidate, |e| e.max(candidate)));
             }
         }
@@ -345,6 +356,49 @@ impl Echoes {
             Classified::HostMove
         }
     }
+
+    /// Evaluates whether `report` is a delayed physical-mouse echo that should suppress controller
+    /// cursor following:
+    /// - Finds the closest sent physical position within `echo_tol`.
+    /// - Drains acknowledged entries through that match so stale echoes do not linger.
+    /// - If the closest match is the *latest* sent physical position AND `local` is already within
+    ///   `follow_tol` of it, the physical pointer already reached its destination, so returns
+    ///   `false` to allow any coalesced 1 px controller nudge away from `local` to be followed
+    ///   rather than swallowed.
+    /// - Otherwise returns `true` to suppress a lagging physical-mouse ACK that would warp the
+    ///   pointer backward.
+    pub fn suppresses_controller_follow(
+        &mut self,
+        report: (u16, u16),
+        local: Option<(u16, u16)>,
+        echo_tol: (u16, u16),
+        follow_tol: (u16, u16),
+    ) -> bool {
+        let best = self
+            .sent
+            .iter()
+            .enumerate()
+            .filter(|&(_, &sent)| {
+                sent.0.abs_diff(report.0) <= echo_tol.0 && sent.1.abs_diff(report.1) <= echo_tol.1
+            })
+            .min_by_key(|&(_, &sent)| {
+                u32::from(sent.0.abs_diff(report.0)) + u32::from(sent.1.abs_diff(report.1))
+            })
+            .map(|(idx, &sent)| (idx, sent));
+        let Some((at, sent)) = best else {
+            return false;
+        };
+        let is_latest = at + 1 == self.sent.len();
+        self.sent.drain(..=at);
+        if is_latest
+            && local.is_some_and(|l| {
+                l.0.abs_diff(sent.0) <= follow_tol.0 && l.1.abs_diff(sent.1) <= follow_tol.1
+            })
+        {
+            return false;
+        }
+        true
+    }
 }
 
 /// The echo tolerance per axis in normalized units: the largest of 3 stream pixels, 0.25 % of
@@ -359,6 +413,17 @@ pub fn echo_tolerance(picture: (u32, u32), stream_pixels_per_window_unit: f64) -
     let axis = |extent: u32| {
         let span = extent.saturating_sub(1).max(1) as f64;
         (pixels * 65535.0 / span).ceil().min(65535.0) as u16
+    };
+    (axis(picture.0), axis(picture.1))
+}
+
+/// Follow tolerance for host cursor moves driven by controller mouse emulation: less than one
+/// stream pixel per axis so slow 1 px controller nudges advance the local cursor smoothly instead
+/// of waiting for [`echo_tolerance`] (~10 px at 4K) to accumulate.
+pub fn controller_follow_tolerance(picture: (u32, u32)) -> (u16, u16) {
+    let axis = |extent: u32| {
+        let span = extent.saturating_sub(1).max(1) as f64;
+        (0.5 * 65535.0 / span).floor().min(65535.0) as u16
     };
     (axis(picture.0), axis(picture.1))
 }
@@ -453,6 +518,50 @@ impl AutomaticMouse {
         let follow = follow.filter(|_| self.decision.mode == Mode::Absolute);
         if follow.is_some() {
             // The local cursor goes where the host put its own: what it sent before is behind.
+            self.echoes.clear();
+        }
+        follow
+    }
+
+    /// Variant of [`Self::on_state`] while controller mouse emulation is driving the host cursor:
+    /// drains any pending physical-mouse echoes with `echo_tol`, skips host-recentring detection
+    /// (slow controller movement is user input, not a game locking the pointer), and follows host
+    /// cursor steps as fine as `follow_tol` (1 stream pixel) so slow controller movement stays smooth.
+    pub fn on_controller_mouse_state(
+        &mut self,
+        now_ms: u64,
+        state: HostState,
+        local: Option<(u16, u16)>,
+        echo_tol: (u16, u16),
+        follow_tol: (u16, u16),
+    ) -> Option<(u16, u16)> {
+        self.state = Some(state);
+        self.apply_state();
+        let mut follow = None;
+        if state.visible && !state.composited {
+            let position = (state.x_norm, state.y_norm);
+            // Suppress delayed physical-mouse echoes before checking the fine 1 px controller
+            // follow tolerance so a lagging physical-mouse ACK never warps the pointer backward,
+            // while allowing coalesced 1 px controller nudges once local already reached the
+            // latest sent physical position.
+            if !self
+                .echoes
+                .suppresses_controller_follow(position, local, echo_tol, follow_tol)
+            {
+                let moved = local.is_none_or(|local| {
+                    local.0.abs_diff(position.0) > follow_tol.0
+                        || local.1.abs_diff(position.1) > follow_tol.1
+                });
+                if moved {
+                    follow = (self.decision.mode == Mode::Absolute
+                        && !self.policy.awaiting_relative(now_ms))
+                    .then_some(position);
+                }
+            }
+        }
+        self.update(now_ms);
+        let follow = follow.filter(|_| self.decision.mode == Mode::Absolute);
+        if follow.is_some() {
             self.echoes.clear();
         }
         follow
@@ -590,7 +699,8 @@ impl AutomaticMouse {
                         to_pixels(bottom, self.picture.1) - to_pixels(top, self.picture.1) + 1,
                     )
                 });
-                self.policy.set_host_state(true, state.visible, clip, picture);
+                self.policy
+                    .set_host_state(true, state.visible, clip, picture);
             }
             None => self.policy.set_host_state(false, false, None, picture),
         }

@@ -7,31 +7,60 @@ fn display_arrangement_holds_virtual_display_and_a_pick_writes_both_keys() {
     use crate::config::HostDisplay;
     let row = "PC display mode";
     // A pair the old rows could leave: shown as it streams, and left as it is until a pick.
-    let saved = Settings { host_display: HostDisplay::Physical, virtual_display: true, ..Settings::default() };
+    let saved = Settings {
+        host_display: HostDisplay::Physical,
+        virtual_display: true,
+        ..Settings::default()
+    };
     let mut f = settings_with(saved.clone());
     f.l.settings_view.section = "Display & image";
     f.l.settings_view.more = [true; crate::ui::settings::SECTION_COUNT];
     f.settle();
-    assert_eq!(row_words(&f, row), ["Physical display", "Reset"], "Reset puts both keys back");
-    assert!(!shows(&f, "PC render resolution"), "Physical display has no virtual display: {:?}", f.drawn);
+    assert_eq!(
+        row_words(&f, row),
+        ["Physical display", "Reset"],
+        "Reset puts both keys back"
+    );
+    assert!(
+        !shows(&f, "PC render resolution"),
+        "Physical display has no virtual display: {:?}",
+        f.drawn
+    );
     assert_eq!(f.l.settings, saved, "drawing it changes nothing");
     click_value(&mut f, row, "Physical display");
     for choice in DISPLAY_CHOICES {
-        assert!(shows(&f, display_choice_name(choice)), "{choice:?} is offered: {:?}", f.drawn);
+        assert!(
+            shows(&f, display_choice_name(choice)),
+            "{choice:?} is offered: {:?}",
+            f.drawn
+        );
     }
     click_last(&mut f, "Virtual display");
     f.settle();
-    assert_eq!((f.l.settings.host_display, f.l.settings.virtual_display), (HostDisplay::HostDefault, true));
+    assert_eq!(
+        (f.l.settings.host_display, f.l.settings.virtual_display),
+        (HostDisplay::HostDefault, true)
+    );
     assert!(shows(&f, "PC render resolution"));
     click_value(&mut f, row, "Virtual display");
     click_last(&mut f, "Virtual display only");
     f.settle();
-    assert_eq!((f.l.settings.host_display, f.l.settings.virtual_display), (HostDisplay::Exclusive, true));
+    assert_eq!(
+        (f.l.settings.host_display, f.l.settings.virtual_display),
+        (HostDisplay::Exclusive, true)
+    );
     click_value(&mut f, row, "Virtual display only");
     click_last(&mut f, "Use PC setting");
     f.settle();
-    assert_eq!((f.l.settings.host_display, f.l.settings.virtual_display), (HostDisplay::HostDefault, false));
-    assert!(!shows(&f, "Virtual display"), "no row of its own: {:?}", f.drawn);
+    assert_eq!(
+        (f.l.settings.host_display, f.l.settings.virtual_display),
+        (HostDisplay::HostDefault, false)
+    );
+    assert!(
+        !shows(&f, "Virtual display"),
+        "no row of its own: {:?}",
+        f.drawn
+    );
 }
 
 #[test]
@@ -40,9 +69,18 @@ fn a_pc_without_display_modes_offers_only_the_virtual_display_switch() {
     let xml = "<?xml version=\"1.0\" encoding=\"utf-8\"?><root status_code=\"200\"><hostname>PC</hostname><uniqueid>uid</uniqueid><HttpsPort>47984</HttpsPort><ExternalPort>47989</ExternalPort><PairStatus>1</PairStatus><currentgame>0</currentgame><state>SUNSHINE_SERVER_FREE</state><Permission>1</Permission></root>";
     let info = nightjar_policy::http::ServerInfo::parse(xml, 47989).expect("the answer parses");
     // Settings ask for Exclusive, which this PC never receives: its page shows what it streams.
-    let mut f = Frames::with(record("PC", true, false), Reach::Online, Some(info), Vec::new());
+    let mut f = Frames::with(
+        record("PC", true, false),
+        Reach::Online,
+        Some(info),
+        Vec::new(),
+    );
     f.size = vec2(1280.0, 12000.0);
-    f.l.settings = Settings { host_display: HostDisplay::Exclusive, virtual_display: false, ..Settings::default() };
+    f.l.settings = Settings {
+        host_display: HostDisplay::Exclusive,
+        virtual_display: false,
+        ..Settings::default()
+    };
     f.l.settings_view.section = "Display & image";
     f.l.settings_view.more = [true; crate::ui::settings::SECTION_COUNT];
     let id = f.hosts.list[0].id;
@@ -50,13 +88,29 @@ fn a_pc_without_display_modes_offers_only_the_virtual_display_switch() {
     f.settle();
     let row = "PC display mode";
     let note = "This PC doesn’t take display arrangements: it streams as shown here, not as Virtual display only";
-    assert_eq!(row_words(&f, row), ["Use PC setting"]);
+    assert_eq!(row_words(&f, row), ["Use PC setting", "Keep this value"]);
     assert!(shows(&f, note), "the row says why: {:?}", f.drawn);
+    click_value(&mut f, row, "Keep this value");
+    let kept = f.l.edit_overrides.apply(&Settings {
+        virtual_display: true,
+        ..f.l.settings.clone()
+    });
+    assert_eq!(
+        (kept.host_display, kept.virtual_display),
+        (HostDisplay::HostDefault, false)
+    );
+    assert_eq!(row_words(&f, row), ["Use PC setting", "Reset"]);
+    click_value(&mut f, row, "Reset");
+    assert_eq!(f.l.edit_settings.host_display, HostDisplay::Exclusive);
     click_value(&mut f, row, "Use PC setting");
-    assert!(shows(&f, "Virtual display") && !shows(&f, "Virtual display only"), "two choices: {:?}", f.drawn);
+    assert!(
+        shows(&f, "Virtual display") && !shows(&f, "Virtual display only"),
+        "two choices: {:?}",
+        f.drawn
+    );
     click_last(&mut f, "Virtual display");
     f.settle();
-    assert_eq!(row_words(&f, row), ["Virtual display"]);
+    assert_eq!(row_words(&f, row), ["Virtual display", "Reset"]);
     assert!(!shows(&f, note), "a choice made here clears it");
 }
 
@@ -68,7 +122,10 @@ fn a_layer_holding_one_key_of_a_row_keeps_it_alone_until_a_value_is_chosen() {
     pc.settings = Some(serde_json::from_str(r#"{"virtual_display":true}"#).unwrap());
     let mut f = Frames::new(pc, Reach::Online);
     f.size = vec2(1280.0, 12000.0);
-    f.l.settings = Settings { host_display: HostDisplay::Exclusive, ..Settings::default() };
+    f.l.settings = Settings {
+        host_display: HostDisplay::Exclusive,
+        ..Settings::default()
+    };
     f.l.settings_view.section = "Display & image";
     f.l.settings_view.more = [true; crate::ui::settings::SECTION_COUNT];
     let id = f.hosts.list[0].id;
@@ -76,17 +133,31 @@ fn a_layer_holding_one_key_of_a_row_keeps_it_alone_until_a_value_is_chosen() {
     f.settle();
     f.settle();
     let row = "PC display mode";
-    assert!(row_words(&f, row).contains(&"Virtual display only"), "it streams the inherited arrangement: {:?}", row_words(&f, row));
-    assert!(!f.l.edit_overrides.has(&["host_display"]), "drawing the page adds nothing to the PC's layer");
+    assert!(
+        row_words(&f, row).contains(&"Virtual display only"),
+        "it streams the inherited arrangement: {:?}",
+        row_words(&f, row)
+    );
+    assert!(
+        !f.l.edit_overrides.has(&["host_display"]),
+        "drawing the page adds nothing to the PC's layer"
+    );
     assert!(f.l.edit_overrides.has(&["virtual_display"]));
     // A pick writes both keys into the PC's layer.
     click_value(&mut f, row, "Virtual display only");
     click_last(&mut f, "Virtual display");
     f.settle();
-    assert!(f.l.edit_overrides.has(&["host_display"]) && f.l.edit_overrides.has(&["virtual_display"]));
-    assert_eq!((f.l.edit_settings.host_display, f.l.edit_settings.virtual_display), (HostDisplay::HostDefault, true));
+    assert!(
+        f.l.edit_overrides.has(&["host_display"]) && f.l.edit_overrides.has(&["virtual_display"])
+    );
+    assert_eq!(
+        (
+            f.l.edit_settings.host_display,
+            f.l.edit_settings.virtual_display
+        ),
+        (HostDisplay::HostDefault, true)
+    );
 }
-
 
 #[test]
 fn an_arrangement_picked_on_a_pcs_page_leaves_its_virtual_display_switch_to_the_settings() {
@@ -106,23 +177,43 @@ fn an_arrangement_picked_on_a_pcs_page_leaves_its_virtual_display_switch_to_the_
     f.settle();
     assert_eq!(f.l.edit_settings.host_display, HostDisplay::Extended);
     assert!(f.l.edit_overrides.has(&["host_display"]));
-    assert!(!f.l.edit_overrides.has(&["virtual_display"]), "the switch stays the main settings'");
+    assert!(
+        !f.l.edit_overrides.has(&["virtual_display"]),
+        "the switch stays the main settings'"
+    );
     // Virtual display and the PC's own setting set the switch too, as on Android.
     click_value(&mut f, row, "Extend");
     click_last(&mut f, "Virtual display");
     f.settle();
-    assert!(f.l.edit_overrides.has(&["host_display"]) && f.l.edit_overrides.has(&["virtual_display"]));
-    assert_eq!((f.l.edit_settings.host_display, f.l.edit_settings.virtual_display), (HostDisplay::HostDefault, true));
+    assert!(
+        f.l.edit_overrides.has(&["host_display"]) && f.l.edit_overrides.has(&["virtual_display"])
+    );
+    assert_eq!(
+        (
+            f.l.edit_settings.host_display,
+            f.l.edit_settings.virtual_display
+        ),
+        (HostDisplay::HostDefault, true)
+    );
 }
 
 #[test]
 fn the_simple_layer_writes_and_reads_the_settings_it_stands_for() {
-    let display = Display { width: 2560, height: 1440, refresh_hz: 120.0, refresh_reported: true };
+    let display = Display {
+        width: 2560,
+        height: 1440,
+        refresh_hz: 120.0,
+        refresh_reported: true,
+    };
     let caps = simple_caps(&display, false, true);
     let mut s = Settings::default();
     let recommended = simple::recommended(&caps);
     simple_apply(&mut s, &display, &caps, recommended);
-    assert_eq!((s.width, s.height, s.fps), (0, 0, 0), "the screen's own size and rate");
+    assert_eq!(
+        (s.width, s.height, s.fps),
+        (0, 0, 0),
+        "the screen's own size and rate"
+    );
     assert_eq!(s.frame_pacing, FramePacing::Latency);
     assert!(s.vrr);
     assert_eq!(s.bitrate_kbps, 0, "the bitrate for the size and rate");
@@ -135,24 +226,55 @@ fn the_simple_layer_writes_and_reads_the_settings_it_stands_for() {
     assert!(simple_state(&s, &display, &caps, true).1);
     // Save data lowers the bitrate and lets it fall when the link struggles, whatever "Never" was.
     s.lower_bitrate = LowerBitrate::Keep;
-    simple_apply(&mut s, &display, &caps, simple::Choices { picture: simple::Picture::SaveData, ..recommended });
-    assert!(s.lower_bitrate == LowerBitrate::WhenFramesLost && s.adaptive_quality == crate::config::QualityMode::Battery,
-        "Save data is never overridden by an old Never");
+    simple_apply(
+        &mut s,
+        &display,
+        &caps,
+        simple::Choices {
+            picture: simple::Picture::SaveData,
+            ..recommended
+        },
+    );
+    assert!(
+        s.lower_bitrate == LowerBitrate::WhenFramesLost
+            && s.adaptive_quality == crate::config::QualityMode::Battery,
+        "Save data is never overridden by an old Never"
+    );
     assert!(s.bitrate_kbps > 0 && s.bitrate_kbps < stream_mode(&Settings::default(), display).3);
     let (choices, custom) = simple_state(&s, &display, &caps, true);
     assert!(!custom && choices.picture == simple::Picture::SaveData);
     // A saved PyroWave codec does not make Best store PyroWave's own bitrate.
-    let mut pyro = Settings { codec: CodecPreference::PyroWave, ..Settings::default() };
-    simple_apply(&mut pyro, &display, &caps, simple::Choices { picture: simple::Picture::Best, ..recommended });
+    let mut pyro = Settings {
+        codec: CodecPreference::PyroWave,
+        ..Settings::default()
+    };
+    simple_apply(
+        &mut pyro,
+        &display,
+        &caps,
+        simple::Choices {
+            picture: simple::Picture::Best,
+            ..recommended
+        },
+    );
     assert_eq!(pyro.codec, CodecPreference::Auto);
-    assert!(pyro.bitrate_kbps < 100_000, "Best uses the conventional codec's bitrate, not PyroWave's {}", pyro.bitrate_kbps);
+    assert!(
+        pyro.bitrate_kbps < 100_000,
+        "Best uses the conventional codec's bitrate, not PyroWave's {}",
+        pyro.bitrate_kbps
+    );
     assert!(!simple_state(&pyro, &display, &caps, true).1);
 }
 
 #[test]
 fn changing_one_recommended_row_never_wipes_manual_bitrate_or_mode() {
-    use crate::ui::settings::{simple_apply_row, SimpleRow};
-    let display = Display { width: 2560, height: 1440, refresh_hz: 165.0, refresh_reported: true };
+    use crate::ui::settings::{SimpleRow, simple_apply_row};
+    let display = Display {
+        width: 2560,
+        height: 1440,
+        refresh_hz: 165.0,
+        refresh_reported: true,
+    };
     let caps = simple_caps(&display, true, true);
     let mut s = Settings {
         width: 2560,
@@ -164,117 +286,314 @@ fn changing_one_recommended_row_never_wipes_manual_bitrate_or_mode() {
     };
     let (choices, _) = simple_state(&s, &display, &caps, true);
     // Toggling HDR must keep manual bitrate, resolution, FPS, and codec intact (Rubylight #184).
-    simple_apply_row(&mut s, &display, &caps, simple::Choices { hdr: simple::Hdr::Auto, ..choices }, SimpleRow::Hdr);
+    simple_apply_row(
+        &mut s,
+        &display,
+        &caps,
+        simple::Choices {
+            hdr: simple::Hdr::Auto,
+            ..choices
+        },
+        SimpleRow::Hdr,
+    );
     assert!(s.hdr);
-    assert_eq!((s.width, s.height, s.fps, s.bitrate_kbps, s.codec), (2560, 1440, 165, 150_000, CodecPreference::Hevc));
+    assert_eq!(
+        (s.width, s.height, s.fps, s.bitrate_kbps, s.codec),
+        (2560, 1440, 165, 150_000, CodecPreference::Hevc)
+    );
     // Changing Stream smoothness must also keep manual bitrate, resolution, FPS, codec, and HDR intact,
     // while turning VRR off for Balanced and turning V-Sync + fractional V-Sync off for Lowest delay.
-    simple_apply_row(&mut s, &display, &caps, simple::Choices { smoothness: simple::Smoothness::Balanced, ..choices }, SimpleRow::Smoothness);
-    assert_eq!((s.frame_pacing, s.vrr, s.vsync, s.fractional_vsync), (FramePacing::Balanced, false, true, true));
-    assert_eq!((s.width, s.height, s.fps, s.bitrate_kbps, s.codec, s.hdr), (2560, 1440, 165, 150_000, CodecPreference::Hevc, true));
-    simple_apply_row(&mut s, &display, &caps, simple::Choices { smoothness: simple::Smoothness::LowestDelay, ..choices }, SimpleRow::Smoothness);
-    assert_eq!((s.frame_pacing, s.vrr, s.vsync, s.fractional_vsync), (FramePacing::Latency, false, false, false));
-    assert_eq!((s.width, s.height, s.fps, s.bitrate_kbps, s.codec, s.hdr), (2560, 1440, 165, 150_000, CodecPreference::Hevc, true));
+    simple_apply_row(
+        &mut s,
+        &display,
+        &caps,
+        simple::Choices {
+            smoothness: simple::Smoothness::Balanced,
+            ..choices
+        },
+        SimpleRow::Smoothness,
+    );
+    assert_eq!(
+        (s.frame_pacing, s.vrr, s.vsync, s.fractional_vsync),
+        (FramePacing::Balanced, false, true, true)
+    );
+    assert_eq!(
+        (s.width, s.height, s.fps, s.bitrate_kbps, s.codec, s.hdr),
+        (2560, 1440, 165, 150_000, CodecPreference::Hevc, true)
+    );
+    simple_apply_row(
+        &mut s,
+        &display,
+        &caps,
+        simple::Choices {
+            smoothness: simple::Smoothness::LowestDelay,
+            ..choices
+        },
+        SimpleRow::Smoothness,
+    );
+    assert_eq!(
+        (s.frame_pacing, s.vrr, s.vsync, s.fractional_vsync),
+        (FramePacing::Latency, false, false, false)
+    );
+    assert_eq!(
+        (s.width, s.height, s.fps, s.bitrate_kbps, s.codec, s.hdr),
+        (2560, 1440, 165, 150_000, CodecPreference::Hevc, true)
+    );
 }
 
 #[test]
-fn recommended_rows_and_preview_strip_show_per_row_state_with_manual_bitrate() {
-    use crate::ui::settings::{simple_row_custom, SimpleRow};
-    let mut f = settings_with(Settings { bitrate_kbps: 150_000, ..Settings::default() });
+fn recommended_rows_remove_static_preview_strip_and_contextualize_details_on_interaction() {
+    use crate::ui::settings::{SimpleRow, simple_row_custom};
+    let mut f = settings_with(Settings {
+        bitrate_kbps: 150_000,
+        ..Settings::default()
+    });
     f.l.tearing_supported = true;
     f.l.hdr_display = true;
     f.l.settings_view.hdr_probed = true;
     f.l.settings_view.section = "Recommended";
     f.settle();
 
-    let caps = simple_caps(&f.l.display, true, true);
-    // Manual bitrate makes Picture quality Custom, while Smoothness and HDR stay non-Custom.
-    assert!(!simple_row_custom(&f.l.settings, &f.l.display, &caps, true, SimpleRow::Smoothness));
-    assert!(simple_row_custom(&f.l.settings, &f.l.display, &caps, true, SimpleRow::Picture));
-    assert!(!simple_row_custom(&f.l.settings, &f.l.display, &caps, true, SimpleRow::Hdr));
-    assert!(row_words(&f, "Picture quality").contains(&"Custom"), "{:?}", row_words(&f, "Picture quality"));
-    assert!(row_words(&f, "Stream smoothness").contains(&"Auto (recommended)"), "{:?}", row_words(&f, "Stream smoothness"));
-    assert!(row_words(&f, "HDR").contains(&"Off"), "{:?}", row_words(&f, "HDR"));
+    // No static top preview strip duplicating Pacing / Video fit / HDR above the controls.
     assert!(
-        f.placed.iter().any(|(t, ..)| t == "Auto (recommended)"),
-        "preview strip should not snap Smoothness to Custom"
+        !shows(&f, "Pacing") && !shows(&f, "Video fit"),
+        "no duplicate static strip: {:?}",
+        f.drawn
+    );
+    assert!(
+        shows(&f, "Show details"),
+        "previewable Recommended rows offer contextual details: {:?}",
+        f.drawn
+    );
+    assert!(
+        !shows(&f, "Frames shown") && !shows(&f, "What the game draws"),
+        "diagrams stay collapsed until interaction: {:?}",
+        f.drawn
     );
 
-    // Picking Stream smoothness -> Smoothest updates both the dropdown and the top Pacing chip.
+    let caps = simple_caps(&f.l.display, true, true);
+    // Manual bitrate makes Picture quality Custom, while Smoothness and HDR stay non-Custom.
+    assert!(!simple_row_custom(
+        &f.l.settings,
+        &f.l.display,
+        &caps,
+        true,
+        SimpleRow::Smoothness
+    ));
+    assert!(simple_row_custom(
+        &f.l.settings,
+        &f.l.display,
+        &caps,
+        true,
+        SimpleRow::Picture
+    ));
+    assert!(!simple_row_custom(
+        &f.l.settings,
+        &f.l.display,
+        &caps,
+        true,
+        SimpleRow::Hdr
+    ));
+    assert!(
+        row_words(&f, "Picture quality").contains(&"Custom"),
+        "{:?}",
+        row_words(&f, "Picture quality")
+    );
+    assert!(
+        row_words(&f, "Stream smoothness").contains(&"Auto (recommended)"),
+        "{:?}",
+        row_words(&f, "Stream smoothness")
+    );
+    assert!(
+        row_words(&f, "HDR").contains(&"Off"),
+        "{:?}",
+        row_words(&f, "HDR")
+    );
+
+    // Picking Stream smoothness -> Smoothest reveals its contextual pacing diagram with the new value.
     click_value(&mut f, "Stream smoothness", "Auto (recommended)");
     click_last(&mut f, "Smoothest");
     f.settle();
     assert_eq!(f.l.settings.bitrate_kbps, 150_000);
-    assert!(!simple_row_custom(&f.l.settings, &f.l.display, &caps, true, SimpleRow::Smoothness));
-    assert!(simple_row_custom(&f.l.settings, &f.l.display, &caps, true, SimpleRow::Picture));
-    assert!(row_words(&f, "Stream smoothness").contains(&"Smoothest"), "{:?}", row_words(&f, "Stream smoothness"));
-    assert!(row_words(&f, "Picture quality").contains(&"Custom"), "{:?}", row_words(&f, "Picture quality"));
-    let smoothest_count = f.placed.iter().filter(|(t, ..)| t == "Smoothest").count();
-    assert!(smoothest_count >= 2, "expected Smoothest in both preview strip and dropdown, got {smoothest_count}");
+    assert!(!simple_row_custom(
+        &f.l.settings,
+        &f.l.display,
+        &caps,
+        true,
+        SimpleRow::Smoothness
+    ));
+    assert!(simple_row_custom(
+        &f.l.settings,
+        &f.l.display,
+        &caps,
+        true,
+        SimpleRow::Picture
+    ));
+    assert!(
+        row_words(&f, "Stream smoothness").contains(&"Smoothest"),
+        "{:?}",
+        row_words(&f, "Stream smoothness")
+    );
+    assert!(
+        row_words(&f, "Picture quality").contains(&"Custom"),
+        "{:?}",
+        row_words(&f, "Picture quality")
+    );
+    assert!(
+        shows(&f, "Frames shown") && shows(&f, "Hide details"),
+        "changing smoothness contextualizes pacing diagram: {:?}",
+        f.drawn
+    );
 
-    // Picking HDR -> Auto (recommended) and back to Off updates both the dropdown and top HDR chip.
+    // Picking HDR -> Auto (recommended) reveals its contextual tone ramp diagram, and Off updates it live.
     click_value(&mut f, "HDR", "Off");
     click_last(&mut f, "Auto (recommended)");
     f.settle();
     assert!(f.l.settings.hdr);
     assert_eq!(f.l.settings.bitrate_kbps, 150_000);
-    assert!(row_words(&f, "HDR").contains(&"Auto (recommended)"), "{:?}", row_words(&f, "HDR"));
-    let hdr_auto_count = f.placed.iter().filter(|(t, ..)| t == "Auto (recommended)").count();
-    assert!(hdr_auto_count >= 2, "expected Auto (recommended) in both HDR preview chip and dropdown, got {hdr_auto_count}");
+    assert!(
+        row_words(&f, "HDR").contains(&"Auto (recommended)"),
+        "{:?}",
+        row_words(&f, "HDR")
+    );
+    assert!(
+        shows(&f, "What the game draws"),
+        "changing HDR contextualizes tone ramp diagram: {:?}",
+        f.drawn
+    );
 
     click_value(&mut f, "HDR", "Auto (recommended)");
     click_last(&mut f, "Off");
     f.settle();
     assert!(!f.l.settings.hdr);
     assert_eq!(f.l.settings.bitrate_kbps, 150_000);
-    assert!(row_words(&f, "HDR").contains(&"Off"), "{:?}", row_words(&f, "HDR"));
-    let hdr_off_count = f.placed.iter().filter(|(t, ..)| t == "Off").count();
-    assert!(hdr_off_count >= 2, "expected Off in both HDR preview chip and dropdown, got {hdr_off_count}");
+    assert!(
+        row_words(&f, "HDR").contains(&"Off"),
+        "{:?}",
+        row_words(&f, "HDR")
+    );
+
+    // Screen's Details action jumps straight into Video without persisting More settings.
+    f.l.settings_view.rail_more = false;
+    f.l.settings.settings_more_open = false;
+    click_value(&mut f, "Screen", "Details");
+    assert_eq!(f.l.settings_view.section, "Video");
+    assert!(
+        shows(&f, "Resolution") && !f.l.settings.settings_more_open,
+        "{:?}",
+        f.drawn
+    );
 }
 
 #[test]
 fn a_non_vrr_first_launch_reads_auto_not_custom() {
-    let display = Display { width: 1920, height: 1080, refresh_hz: 60.0, refresh_reported: true };
+    let display = Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 60.0,
+        refresh_reported: true,
+    };
     let caps = simple_caps(&display, false, false);
     let s = Settings::default();
     let (choices, custom) = simple_state(&s, &display, &caps, false);
-    assert!(!custom, "a saved VRR the swap chain cannot tear is not Custom");
+    assert!(
+        !custom,
+        "a saved VRR the swap chain cannot tear is not Custom"
+    );
     assert_eq!(choices.smoothness, simple::Smoothness::Auto);
 }
 
 #[test]
 fn the_hdr_row_value_reads_off_until_the_switch_is_on() {
-    let display = Display { width: 1920, height: 1080, refresh_hz: 120.0, refresh_reported: true };
+    let display = Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 120.0,
+        refresh_reported: true,
+    };
     let value = |s: &Settings| value_text("simple_hdr", s, &display, crate::glyphs::Style::Xbox);
-    assert_eq!(value(&Settings::default()), "Off", "a fresh install streams SDR");
-    assert_eq!(value(&Settings { hdr: true, ..Settings::default() }), "Auto (recommended)");
     assert_eq!(
-        value(&Settings { simple_hdr: simple::Hdr::Auto, ..Settings::default() }),
+        value(&Settings::default()),
+        "Off",
+        "a fresh install streams SDR"
+    );
+    assert_eq!(
+        value(&Settings {
+            hdr: true,
+            ..Settings::default()
+        }),
+        "Auto (recommended)"
+    );
+    assert_eq!(
+        value(&Settings {
+            simple_hdr: simple::Hdr::Auto,
+            ..Settings::default()
+        }),
         "Off",
         "the stored Auto does not make the row claim HDR while the switch is off"
     );
 }
 
 #[test]
-fn a_fresh_hdr_screen_reads_hdr_off_like_the_stream() {    let display = Display { width: 1920, height: 1080, refresh_hz: 120.0, refresh_reported: true };
+fn a_fresh_hdr_screen_reads_hdr_off_like_the_stream() {
+    let display = Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 120.0,
+        refresh_reported: true,
+    };
     let caps = simple_caps(&display, true, true);
     let s = Settings::default();
-    assert!(!s.hdr, "the stream stays SDR: the HDR switch is at its app default");
+    assert!(
+        !s.hdr,
+        "the stream stays SDR: the HDR switch is at its app default"
+    );
     let (choices, custom) = simple_state(&s, &display, &caps, true);
     assert!(!custom, "the row shows what the stream does, not Custom");
-    assert_eq!(choices.hdr, simple::Hdr::Off, "a fresh install streams SDR, so the row reads Off");
+    assert_eq!(
+        choices.hdr,
+        simple::Hdr::Off,
+        "a fresh install streams SDR, so the row reads Off"
+    );
     // A pick in another row keeps HDR off (it writes the whole profile from the rows).
     let mut picked = s.clone();
-    simple_apply(&mut picked, &display, &caps, simple::Choices { smoothness: simple::Smoothness::Balanced, ..choices });
+    simple_apply(
+        &mut picked,
+        &display,
+        &caps,
+        simple::Choices {
+            smoothness: simple::Smoothness::Balanced,
+            ..choices
+        },
+    );
     assert!(!picked.hdr, "a pick in another row must not turn HDR on");
-    assert_eq!(simple_state(&picked, &display, &caps, true).0.hdr, simple::Hdr::Off);
+    assert_eq!(
+        simple_state(&picked, &display, &caps, true).0.hdr,
+        simple::Hdr::Off
+    );
     // The HDR row's own Auto turns it on, and a later pick elsewhere leaves it on.
-    simple_apply(&mut picked, &display, &caps, simple::Choices { hdr: simple::Hdr::Auto, ..choices });
+    simple_apply(
+        &mut picked,
+        &display,
+        &caps,
+        simple::Choices {
+            hdr: simple::Hdr::Auto,
+            ..choices
+        },
+    );
     assert!(picked.hdr);
     let (after, custom) = simple_state(&picked, &display, &caps, true);
     assert!(!custom);
     assert_eq!(after.hdr, simple::Hdr::Auto);
-    simple_apply(&mut picked, &display, &caps, simple::Choices { picture: simple::Picture::Best, ..after });
+    simple_apply(
+        &mut picked,
+        &display,
+        &caps,
+        simple::Choices {
+            picture: simple::Picture::Best,
+            ..after
+        },
+    );
     assert!(picked.hdr, "a pick in another row must not turn HDR off");
 }
 
@@ -282,25 +601,58 @@ fn a_fresh_hdr_screen_reads_hdr_off_like_the_stream() {    let display = Display
 fn a_custom_row_elsewhere_still_carries_the_streams_own_hdr() {
     // The rest of the settings match no profile, so the rows read Custom; their choices still carry
     // the stream's HDR state, so a pick in one row cannot flip it.
-    let display = Display { width: 1920, height: 1080, refresh_hz: 120.0, refresh_reported: true };
+    let display = Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 120.0,
+        refresh_reported: true,
+    };
     let caps = simple_caps(&display, true, true);
-    let mut off = Settings { frame_pacing: FramePacing::CapFps, ..Settings::default() };
+    let mut off = Settings {
+        frame_pacing: FramePacing::CapFps,
+        ..Settings::default()
+    };
     let (choices, custom) = simple_state(&off, &display, &caps, true);
     assert!(custom);
     assert_eq!(choices.hdr, simple::Hdr::Off);
-    simple_apply(&mut off, &display, &caps, simple::Choices { picture: simple::Picture::Best, ..choices });
+    simple_apply(
+        &mut off,
+        &display,
+        &caps,
+        simple::Choices {
+            picture: simple::Picture::Best,
+            ..choices
+        },
+    );
     assert!(!off.hdr, "a pick in another row must not turn HDR on");
-    let mut on = Settings { frame_pacing: FramePacing::CapFps, hdr: true, ..Settings::default() };
+    let mut on = Settings {
+        frame_pacing: FramePacing::CapFps,
+        hdr: true,
+        ..Settings::default()
+    };
     let (choices, custom) = simple_state(&on, &display, &caps, true);
     assert!(custom);
     assert_eq!(choices.hdr, simple::Hdr::Auto);
-    simple_apply(&mut on, &display, &caps, simple::Choices { picture: simple::Picture::Best, ..choices });
+    simple_apply(
+        &mut on,
+        &display,
+        &caps,
+        simple::Choices {
+            picture: simple::Picture::Best,
+            ..choices
+        },
+    );
     assert!(on.hdr, "a pick in another row must not turn HDR off");
 }
 
 #[test]
 fn a_hand_change_that_equals_another_profile_reads_as_custom() {
-    let display = Display { width: 1920, height: 1080, refresh_hz: 120.0, refresh_reported: true };
+    let display = Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: 120.0,
+        refresh_reported: true,
+    };
     let caps = simple_caps(&display, false, true);
     let mut s = Settings::default();
     simple_apply(&mut s, &display, &caps, simple::recommended(&caps));
@@ -308,7 +660,10 @@ fn a_hand_change_that_equals_another_profile_reads_as_custom() {
     // Balanced profile, but the stored choice is still Auto, so the rows must not claim Balanced.
     s.frame_pacing = FramePacing::Balanced;
     s.vrr = false;
-    assert!(simple_state(&s, &display, &caps, true).1, "a hand change equal to another profile is Custom");
+    assert!(
+        simple_state(&s, &display, &caps, true).1,
+        "a hand change equal to another profile is Custom"
+    );
 }
 
 #[test]
@@ -317,14 +672,37 @@ fn the_setup_section_shows_the_simple_layer_and_back_applies_it() {
     f.l.tearing_supported = true;
     f.l.settings_view.section = "Recommended";
     f.settle();
-    for row in ["Stream smoothness", "Picture quality", "Screen", "HDR", "Console mode", "Back to recommended"] {
+    for row in [
+        "Stream smoothness",
+        "Picture quality",
+        "Screen",
+        "HDR",
+        "Console mode",
+        "Reset stream settings",
+    ] {
         assert!(shows(&f, row), "{row} is not drawn: {:?}", f.drawn);
     }
-    assert!(!row_words(&f, "Stream smoothness").contains(&"Custom"), "{:?}", row_words(&f, "Stream smoothness"));
+    assert!(
+        !row_words(&f, "Stream smoothness").contains(&"Custom"),
+        "{:?}",
+        row_words(&f, "Stream smoothness")
+    );
     f.l.settings.frame_pacing = FramePacing::CapFps;
-    assert!(simple_state(&f.l.settings, &f.l.display, &simple_caps(&f.l.display, false, true), true).1);
+    assert!(
+        simple_state(
+            &f.l.settings,
+            &f.l.display,
+            &simple_caps(&f.l.display, false, true),
+            true
+        )
+        .1
+    );
     f.settle();
-    assert!(row_words(&f, "Stream smoothness").contains(&"Custom"), "{:?}", row_words(&f, "Stream smoothness"));
+    assert!(
+        row_words(&f, "Stream smoothness").contains(&"Custom"),
+        "{:?}",
+        row_words(&f, "Stream smoothness")
+    );
     // Picking the stored choice while Custom applies the profile (it is what the row shows).
     let _ = click_value(&mut f, "Stream smoothness", "Custom");
     let _ = click_last(&mut f, "Auto (recommended)");
@@ -332,10 +710,59 @@ fn the_setup_section_shows_the_simple_layer_and_back_applies_it() {
     assert_eq!(FramePacing::Latency, f.l.settings.frame_pacing);
     f.l.settings.frame_pacing = FramePacing::CapFps;
     f.settle();
-    let _ = click_value(&mut f, "Back to recommended", "Reset");
+    let before = f.l.settings.clone();
+    let _ = click_value(&mut f, "Reset stream settings", "Reset");
+    f.settle();
+    assert!(
+        matches!(f.l.dialog, Dialog::ConfirmStreamReset) && shows(&f, "Reset stream settings?")
+    );
+    assert!(f.l.settings == before);
+    let cancelled = f.press(Key::Enter);
+    f.settle();
+    assert!(
+        matches!(f.l.dialog, Dialog::None) && f.l.settings == before,
+        "Cancel must have initial focus"
+    );
+    assert!(!cancelled.iter().any(|c| matches!(c, Command::SaveSettings)));
+    assert_eq!(
+        f.l.focused_key.as_deref(),
+        Some(settings::STREAM_RESET_LINK)
+    );
+    let _ = click_value(&mut f, "Reset stream settings", "Reset");
+    f.settle();
+    let saved = click_last(&mut f, "Reset");
+    assert!(saved.iter().any(|c| matches!(c, Command::SaveSettings)));
     f.settle();
     assert_eq!(f.l.settings.frame_pacing, FramePacing::Latency);
-    assert!(!row_words(&f, "Stream smoothness").contains(&"Custom"), "{:?}", row_words(&f, "Stream smoothness"));
+    assert!(
+        !row_words(&f, "Stream smoothness").contains(&"Custom"),
+        "{:?}",
+        row_words(&f, "Stream smoothness")
+    );
+}
+
+#[test]
+fn cancelling_stream_reset_keeps_settings_search_and_returns_to_the_action() {
+    let mut f = settings_with(Settings::default());
+    f.l.settings_view.query = "Reset stream settings".into();
+    f.settle();
+    assert!(shows(&f, "Reset stream settings"));
+    assert!(
+        !shows(&f, "Search"),
+        "the game library search should not compete with settings search"
+    );
+    let before = f.l.settings.clone();
+    let _ = click_value(&mut f, "Reset stream settings", "Reset");
+    f.settle();
+    assert!(matches!(f.l.dialog, Dialog::ConfirmStreamReset));
+    let _ = f.press(Key::Escape);
+    f.settle();
+    assert!(matches!(f.l.dialog, Dialog::None) && f.l.settings == before);
+    assert_eq!(f.l.settings_view.query, "Reset stream settings");
+    assert_eq!(
+        f.l.focused_key.as_deref(),
+        Some(settings::STREAM_RESET_LINK)
+    );
 }
 
 #[test]
@@ -352,37 +779,67 @@ fn recommended_row_reset_reapplies_simple_profile_without_corrupting_to_custom()
     click_last(&mut f, "Smoothest");
     f.settle();
     assert_eq!(f.l.settings.frame_pacing, FramePacing::Smoothness);
-    assert!(row_words(&f, "Stream smoothness").contains(&"Reset"), "{:?}", row_words(&f, "Stream smoothness"));
+    assert!(
+        row_words(&f, "Stream smoothness").contains(&"Reset"),
+        "{:?}",
+        row_words(&f, "Stream smoothness")
+    );
     click_value(&mut f, "Stream smoothness", "Reset");
     f.settle();
     assert_eq!(f.l.settings.simple_smoothness, simple::Smoothness::Auto);
     assert_eq!(f.l.settings.frame_pacing, FramePacing::Latency);
-    assert!(!row_words(&f, "Stream smoothness").contains(&"Custom"), "{:?}", row_words(&f, "Stream smoothness"));
-    assert!(!row_words(&f, "Stream smoothness").contains(&"Reset"), "{:?}", row_words(&f, "Stream smoothness"));
+    assert!(
+        !row_words(&f, "Stream smoothness").contains(&"Custom"),
+        "{:?}",
+        row_words(&f, "Stream smoothness")
+    );
+    assert!(
+        !row_words(&f, "Stream smoothness").contains(&"Reset"),
+        "{:?}",
+        row_words(&f, "Stream smoothness")
+    );
 
     // Pick Save data, then click per-row Reset on Picture quality.
     click_value(&mut f, "Picture quality", "Auto (recommended)");
     click_last(&mut f, "Save data");
     f.settle();
-    assert_eq!(f.l.settings.adaptive_quality, crate::config::QualityMode::Battery);
+    assert_eq!(
+        f.l.settings.adaptive_quality,
+        crate::config::QualityMode::Battery
+    );
     click_value(&mut f, "Picture quality", "Reset");
     f.settle();
     assert_eq!(f.l.settings.simple_picture, simple::Picture::Auto);
     assert_eq!(f.l.settings.bitrate_kbps, 0);
-    assert_eq!(f.l.settings.adaptive_quality, crate::config::QualityMode::Off);
-    assert!(!row_words(&f, "Picture quality").contains(&"Custom"), "{:?}", row_words(&f, "Picture quality"));
+    assert_eq!(
+        f.l.settings.adaptive_quality,
+        crate::config::QualityMode::Off
+    );
+    assert!(
+        !row_words(&f, "Picture quality").contains(&"Custom"),
+        "{:?}",
+        row_words(&f, "Picture quality")
+    );
 
     // Enable HDR via Recommended, then click per-row Reset on HDR.
     click_value(&mut f, "HDR", "Off");
     click_last(&mut f, "Auto (recommended)");
     f.settle();
     assert!(f.l.settings.hdr);
-    assert!(row_words(&f, "HDR").contains(&"Reset"), "{:?}", row_words(&f, "HDR"));
+    assert!(
+        row_words(&f, "HDR").contains(&"Reset"),
+        "{:?}",
+        row_words(&f, "HDR")
+    );
     click_value(&mut f, "HDR", "Reset");
     f.settle();
     assert!(!f.l.settings.hdr, "HDR per-row Reset must turn HDR off");
     assert_eq!(f.l.settings.simple_hdr, simple::Hdr::Off);
-    assert!(!row_words(&f, "HDR").contains(&"Reset"), "{:?}", row_words(&f, "HDR"));
+    assert!(
+        !row_words(&f, "HDR").contains(&"Reset"),
+        "{:?}",
+        row_words(&f, "HDR")
+    );
 }
 
 #[test]
@@ -391,22 +848,39 @@ fn settings_search_finds_recommended_rows_from_any_section_only_on_main_settings
     f.l.settings_view.section = "Video";
     f.l.settings_view.query = "smoothness".into();
     f.settle();
-    assert!(shows(&f, "Stream smoothness"), "search from Video finds Recommended rows: {:?}", f.drawn);
-    assert!(f.l.settings_view.found[0] > 0, "Recommended section reports search matches: {:?}", f.l.settings_view.found);
+    assert!(
+        shows(&f, "Stream smoothness"),
+        "search from Video finds Recommended rows: {:?}",
+        f.drawn
+    );
+    assert!(
+        f.l.settings_view.found[0] > 0,
+        "Recommended section reports search matches: {:?}",
+        f.l.settings_view.found
+    );
 
     // Layered settings (PC/game/profile) have no Recommended section and must not leak its rows in search.
     let id = f.hosts.list[0].id;
     f.l.open_host_settings(id, &f.hosts.list[0]);
     f.l.settings_view.query = "console mode".into();
     f.settle();
-    assert!(!shows(&f, "Console mode"), "layered search must not leak Recommended rows: {:?}", f.drawn);
+    assert!(
+        !shows(&f, "Console mode"),
+        "layered search must not leak Recommended rows: {:?}",
+        f.drawn
+    );
     assert_eq!(f.l.settings_view.found[0], 0);
 }
 
 #[test]
 fn resolution_offers_native_aspect_scales_and_windowed_launcher_saves_live() {
     let mut f = settings_read_with(Settings::default());
-    f.l.display = Display { width: 3024, height: 1964, refresh_hz: 120.0, refresh_reported: true };
+    f.l.display = Display {
+        width: 3024,
+        height: 1964,
+        refresh_hz: 120.0,
+        refresh_reported: true,
+    };
     f.l.settings_view.section = "Video";
     f.settle();
     click_value(&mut f, "Resolution", "Native (3024x1964)");
@@ -414,9 +888,32 @@ fn resolution_offers_native_aspect_scales_and_windowed_launcher_saves_live() {
     assert!(shows(&f, "Native 50% (1512x982)"), "{:?}", f.drawn);
     click_last(&mut f, "Native 75% (2268x1474)");
     f.settle();
-    assert_eq!((f.l.settings.width, f.l.settings.height, f.l.settings.native_scale), (0, 0, 75));
-    assert_eq!(value_text("width", &f.l.settings, &f.l.display, crate::glyphs::Style::Xbox), "Native 75% (2268x1474)");
-    assert!(simple_state(&f.l.settings, &f.l.display, &simple_caps(&f.l.display, false, true), true).1);
+    assert_eq!(
+        (
+            f.l.settings.width,
+            f.l.settings.height,
+            f.l.settings.native_scale
+        ),
+        (0, 0, 75)
+    );
+    assert_eq!(
+        value_text(
+            "width",
+            &f.l.settings,
+            &f.l.display,
+            crate::glyphs::Style::Xbox
+        ),
+        "Native 75% (2268x1474)"
+    );
+    assert!(
+        simple_state(
+            &f.l.settings,
+            &f.l.display,
+            &simple_caps(&f.l.display, false, true),
+            true
+        )
+        .1
+    );
 
     // Windowed launcher lives in App (behind More App settings) and saves immediately when toggled.
     f.l.settings_view.section = "App";
@@ -424,14 +921,26 @@ fn resolution_offers_native_aspect_scales_and_windowed_launcher_saves_live() {
     f.settle();
     assert!(shows(&f, "Windowed launcher"), "{:?}", f.drawn);
     let before = f.l.settings.windowed_launcher;
-    let bounds = f.access.as_ref().expect("AccessKit is on").nodes.iter()
+    let bounds = f
+        .access
+        .as_ref()
+        .expect("AccessKit is on")
+        .nodes
+        .iter()
         .find(|(_, n)| n.label() == Some("Windowed launcher") && n.toggled().is_some())
         .map(|(_, n)| n.bounds().expect("laid out"))
         .expect("the Windowed launcher switch");
-    let at = Pos2::new(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+    let at = Pos2::new(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    );
     let commands = f.click_at(at, egui::PointerButton::Primary);
     assert_eq!(f.l.settings.windowed_launcher, !before);
-    assert!(commands.iter().any(|c| matches!(c, Command::SaveSettings)), "toggling Windowed launcher saves live ({} commands)", commands.len());
+    assert!(
+        commands.iter().any(|c| matches!(c, Command::SaveSettings)),
+        "toggling Windowed launcher saves live ({} commands)",
+        commands.len()
+    );
 }
 
 /// How many rows the main settings show at their defaults with every fold open, per section listed
@@ -452,7 +961,14 @@ fn row_counts_at_defaults() {
         in_section(&mut f, section);
         let rows = f.l.settings_view.drawn.len();
         total += rows;
-        println!("{section:18} {rows:3} {:?}", f.l.settings_view.drawn.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        println!(
+            "{section:18} {rows:3} {:?}",
+            f.l.settings_view
+                .drawn
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>()
+        );
     }
     println!("total {total}");
     assert_eq!(total, ROWS_AT_DEFAULTS, "rows shown at the defaults");
@@ -462,11 +978,11 @@ fn row_counts_at_defaults() {
 /// Each platform lists only the rows its build can use, so the number is its own: macOS has none of
 /// Linux' renderer and display output rows; Windows has rows of its own in their place.
 const ROWS_AT_DEFAULTS: usize = if cfg!(windows) {
-    114
+    126
 } else if cfg!(target_os = "macos") {
-    113
+    125
 } else {
-    115
+    127
 };
 
 /// Debug is listed only with "Show debug settings", while one of its settings is changed, while it
@@ -474,21 +990,36 @@ const ROWS_AT_DEFAULTS: usize = if cfg!(windows) {
 #[test]
 fn debug_is_listed_on_request_or_while_a_debug_setting_is_changed() {
     let mut f = settings_with(Settings::default());
-    assert!(!rail_entries(&f).contains(&"Debug"), "not by default: {:?}", rail_entries(&f));
+    assert!(
+        !rail_entries(&f).contains(&"Debug"),
+        "not by default: {:?}",
+        rail_entries(&f)
+    );
     f.l.settings.show_debug_settings = true;
     f.settle();
-    assert_eq!(rail_entries(&f).last(), Some(&"Debug"), "with the switch, last");
+    assert_eq!(
+        rail_entries(&f).last(),
+        Some(&"Debug"),
+        "with the switch, last"
+    );
     f.l.settings.show_debug_settings = false;
     f.l.settings.cursor_shapes = false;
     f.settle();
-    assert!(rail_entries(&f).contains(&"Debug"), "a changed Debug setting keeps it in sight");
+    assert!(
+        rail_entries(&f).contains(&"Debug"),
+        "a changed Debug setting keeps it in sight"
+    );
     f.l.settings.cursor_shapes = true;
     f.settle();
     assert!(!rail_entries(&f).contains(&"Debug"));
     // A search looks everywhere, Debug included.
     f.l.settings_view.query = "error correction".into();
     f.settle();
-    assert!(shows(&f, "Error correction (FEC)") && rail_entries(&f).contains(&"Debug"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Error correction (FEC)") && rail_entries(&f).contains(&"Debug"),
+        "{:?}",
+        f.drawn
+    );
     // A link that leads into it keeps it listed while it shows.
     f.l.settings_view.query.clear();
     f.l.settings_view.section = "Debug";
@@ -504,10 +1035,18 @@ fn a_pcs_settings_list_debug_by_the_same_rule() {
     let id = f.hosts.list[0].id;
     f.l.open_host_settings(id, &f.hosts.list[0]);
     f.settle();
-    assert!(!rail_entries(&f).contains(&"Debug"), "{:?}", rail_entries(&f));
+    assert!(
+        !rail_entries(&f).contains(&"Debug"),
+        "{:?}",
+        rail_entries(&f)
+    );
     f.l.edit_overrides = serde_json::from_str(r#"{"cursor_shapes":false}"#).unwrap();
     f.settle();
-    assert!(rail_entries(&f).contains(&"Debug"), "the PC sets one: {:?}", rail_entries(&f));
+    assert!(
+        rail_entries(&f).contains(&"Debug"),
+        "the PC sets one: {:?}",
+        rail_entries(&f)
+    );
 }
 
 /// "Show debug settings" is an App row behind its fold, off by default, and its value is kept in
@@ -516,11 +1055,18 @@ fn a_pcs_settings_list_debug_by_the_same_rule() {
 fn show_debug_settings_is_an_app_row_and_its_value_is_kept() {
     assert!(!Settings::default().show_debug_settings);
     assert!(!main_row("show_debug_settings"), "behind App's fold");
-    let saved = serde_json::to_string(&Settings { show_debug_settings: true, ..Settings::default() }).unwrap();
+    let saved = serde_json::to_string(&Settings {
+        show_debug_settings: true,
+        ..Settings::default()
+    })
+    .unwrap();
     let read: Settings = serde_json::from_str(&saved).unwrap();
     assert!(read.show_debug_settings, "read back");
     let older: Settings = serde_json::from_str("{}").unwrap();
-    assert!(!older.show_debug_settings, "off for settings saved before it");
+    assert!(
+        !older.show_debug_settings,
+        "off for settings saved before it"
+    );
     let mut f = settings_with(Settings::default());
     open_folds(&mut f);
     in_section(&mut f, "App");
@@ -534,21 +1080,58 @@ fn show_debug_settings_is_an_app_row_and_its_value_is_kept() {
 fn rows_another_layer_can_make_act_stay_with_their_reason() {
     type Change = fn(&mut Settings);
     let rows: [(&str, &str, &str, Change); 5] = [
-        ("Video", "Minimum resolution", "Not used without Adaptive quality", |s| s.adaptive_quality = crate::config::QualityMode::Motion),
-        ("Video", "Minimum frame rate", "Not used without Adaptive quality", |s| s.adaptive_quality = crate::config::QualityMode::Motion),
-        ("Display & image", "Upscaling sharpness", "Not used with Bilinear", |s| s.upscaling = crate::config::Upscaling::Fsr1),
-        ("Streaming", "Overlay position", "Not used without Performance overlay", |s| s.overlay = true),
-        ("Streaming", "Second screen resolution", "Not used without Dual screen mode", |s| s.dual_screen = true),
+        (
+            "Video",
+            "Minimum resolution",
+            "Not used without Adaptive quality",
+            |s| s.adaptive_quality = crate::config::QualityMode::Motion,
+        ),
+        (
+            "Video",
+            "Minimum frame rate",
+            "Not used without Adaptive quality",
+            |s| s.adaptive_quality = crate::config::QualityMode::Motion,
+        ),
+        (
+            "Display & image",
+            "Upscaling sharpness",
+            "Not used with Bilinear",
+            |s| s.upscaling = crate::config::Upscaling::Fsr1,
+        ),
+        (
+            "Streaming",
+            "Overlay position",
+            "Not used without Performance overlay",
+            |s| s.overlay = true,
+        ),
+        (
+            "Streaming",
+            "Second screen resolution",
+            "Not used without Dual screen mode",
+            |s| s.dual_screen = true,
+        ),
     ];
     for (section, label, reason, on) in rows {
-        let base = Settings { upscaling: crate::config::Upscaling::Bilinear, disable_rumble: true, ..Settings::default() };
+        let base = Settings {
+            upscaling: crate::config::Upscaling::Bilinear,
+            disable_rumble: true,
+            ..Settings::default()
+        };
         let mut f = settings_with(base);
         open_folds(&mut f);
         in_section(&mut f, section);
-        assert!(shows(&f, label) && shows(&f, reason), "{label} stays, saying why: {:?}", f.drawn);
+        assert!(
+            shows(&f, label) && shows(&f, reason),
+            "{label} stays, saying why: {:?}",
+            f.drawn
+        );
         on(&mut f.l.settings);
         f.settle();
-        assert!(shows(&f, label) && !shows(&f, reason), "{label} acts now: {:?}", f.drawn);
+        assert!(
+            shows(&f, label) && !shows(&f, reason),
+            "{label} acts now: {:?}",
+            f.drawn
+        );
     }
 }
 
@@ -572,7 +1155,11 @@ fn the_igdb_secret_is_left_out_until_the_client_id_is_set() {
     let mut f = settings_with(Settings::default());
     f.l.settings_view.query = label.to_lowercase();
     f.settle();
-    assert!(shows(&f, label) && shows(&f, reason), "search finds it: {:?}", f.drawn);
+    assert!(
+        shows(&f, label) && shows(&f, reason),
+        "search finds it: {:?}",
+        f.drawn
+    );
 }
 
 /// A row shown only because it holds a value stays while its own control is in use: clearing the
@@ -587,18 +1174,37 @@ fn a_row_set_back_to_its_default_stays_while_its_field_has_focus() {
     open_folds(&mut f);
     in_section(&mut f, "Advanced");
     assert!(shows(&f, label), "held by its secret: {:?}", f.drawn);
-    let field = f.access.as_ref().expect("AccessKit is on").nodes.iter()
+    let field = f
+        .access
+        .as_ref()
+        .expect("AccessKit is on")
+        .nodes
+        .iter()
         .find(|(_, n)| n.role() == Role::TextInput && n.label() == Some(label))
         .map(|(_, n)| n.bounds().expect("laid out"))
         .expect("the secret's field");
-    f.click_at(Pos2::new(((field.x0 + field.x1) / 2.0) as f32, ((field.y0 + field.y1) / 2.0) as f32), egui::PointerButton::Primary);
+    f.click_at(
+        Pos2::new(
+            ((field.x0 + field.x1) / 2.0) as f32,
+            ((field.y0 + field.y1) / 2.0) as f32,
+        ),
+        egui::PointerButton::Primary,
+    );
     assert!(f.ctx.text_edit_focused(), "the field has focus");
     // Cleared while it keeps focus: the row stays, the caret with it.
     for _ in 0..12 {
         f.press(egui::Key::Backspace);
     }
-    assert!(f.l.game_info_keys.igdb_client_secret.is_empty(), "{:?}", f.l.game_info_keys.igdb_client_secret);
-    assert!(f.ctx.text_edit_focused() && shows(&f, label), "kept while in use: {:?}", f.drawn);
+    assert!(
+        f.l.game_info_keys.igdb_client_secret.is_empty(),
+        "{:?}",
+        f.l.game_info_keys.igdb_client_secret
+    );
+    assert!(
+        f.ctx.text_edit_focused() && shows(&f, label),
+        "kept while in use: {:?}",
+        f.drawn
+    );
     // Focus leaves: the row does nothing without the client ID and holds nothing, so it goes.
     f.press(egui::Key::Escape);
     f.settle();
@@ -614,39 +1220,70 @@ fn vibration_is_one_choice_over_the_two_stored_fields() {
     set_vibration_choice(&mut s, Vibration::Feel(RumbleFeel::Strong));
     assert!(!s.disable_rumble && s.rumble_feel == RumbleFeel::Strong);
     set_vibration_choice(&mut s, Vibration::Off);
-    assert!(s.disable_rumble && s.rumble_feel == RumbleFeel::Strong, "Off keeps the feel");
+    assert!(
+        s.disable_rumble && s.rumble_feel == RumbleFeel::Strong,
+        "Off keeps the feel"
+    );
     assert_eq!(vibration_choice(&s), Vibration::Off);
     // A settings file that had vibration off with any feel reads Off; on, the feel.
-    let old: Settings = serde_json::from_str(r#"{"disable_rumble":true,"rumble_feel":"subtle"}"#).unwrap();
+    let old: Settings =
+        serde_json::from_str(r#"{"disable_rumble":true,"rumble_feel":"subtle"}"#).unwrap();
     assert_eq!(vibration_choice(&old), Vibration::Off);
     set_vibration_choice(&mut s, Vibration::Feel(RumbleFeel::Subtle));
     assert!(!s.disable_rumble);
-    assert_eq!(VIBRATION_CHOICES.map(vibration_name), ["Off", "Subtle", "Standard", "Strong"]);
+    assert_eq!(
+        VIBRATION_CHOICES.map(vibration_name),
+        ["Off", "Subtle", "Standard", "Strong"]
+    );
     // One row for both keys, in the controller editor, and the old rows are gone.
     let mut f = settings_with(Settings::default());
     open_folds(&mut f);
     in_section(&mut f, "Controller");
-    assert!(shows(&f, "Vibration") && !shows(&f, "Turn off vibration") && !shows(&f, "Rumble feel"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Vibration") && !shows(&f, "Turn off vibration") && !shows(&f, "Rumble feel"),
+        "{:?}",
+        f.drawn
+    );
 }
 
 #[test]
 fn reset_all_disables_sign_in_when_signed_in_enabled() {
-    let mut f = settings_with(Settings { fps: 120, ..Settings::default() });
+    let mut f = settings_with(Settings {
+        fps: 120,
+        ..Settings::default()
+    });
     f.l.sign_in = Some(true);
     open_folds(&mut f);
     in_section(&mut f, "App");
     click_text(&mut f, "Reset all…");
     let commands = click_text(&mut f, "Reset all");
-    assert!(commands.iter().any(|c| matches!(c, Command::SetSignIn(false))), "Reset all must also reset sign-in");
+    assert!(
+        commands
+            .iter()
+            .any(|c| matches!(c, Command::SetSignIn(false))),
+        "Reset all must also reset sign-in"
+    );
 }
 
 #[test]
 fn displayed_refresh_rate_matches_stream_mode_for_every_preset_and_high_refresh_panel() {
     for hz in [60.0_f32, 120.0, 240.0, 360.0, 480.0] {
-        let display = Display { width: 1920, height: 1080, refresh_hz: hz, refresh_reported: true };
-        let s = Settings { fps: 0, ..Settings::default() };
+        let display = Display {
+            width: 1920,
+            height: 1080,
+            refresh_hz: hz,
+            refresh_reported: true,
+        };
+        let s = Settings {
+            fps: 0,
+            ..Settings::default()
+        };
         let (_, _, fps, _) = crate::stream_types::stream_mode(&s, display);
-        assert_eq!(fps, hz.round() as u32, "Display({hz}) asks for matching rate");
+        assert_eq!(
+            fps,
+            hz.round() as u32,
+            "Display({hz}) asks for matching rate"
+        );
         assert!(
             value_text("fps", &s, &display, crate::glyphs::Style::Xbox).contains(&format!("{fps}")),
             "Settings value label reflects {fps} Hz"

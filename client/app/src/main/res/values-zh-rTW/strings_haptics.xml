@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">控制器</string>
     <string name="audio_haptics_target_both">兩者同時</string>
     <string name="title_seekbar_audio_haptics_intensity">音訊轉觸覺強度</string>
-    <string name="summary_seekbar_audio_haptics_intensity">在 10% 至 200% 之間調整振動強度。</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">在 10% 至 200% 之間調整振動強度。</string>
     <string name="title_seekbar_audio_haptics_noise_gate">音訊轉觸覺雜訊門檻</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">忽略低於此門檻的輕柔背景音，避免對話和環境音持續觸發振動。</string>
     <string name="stream_audio_haptics_menu">音訊轉觸覺振動</string>

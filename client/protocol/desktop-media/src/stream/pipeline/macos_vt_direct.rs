@@ -3,24 +3,24 @@
 //! set tracking, and stall/error fallback signaling.
 
 use std::collections::VecDeque;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use nightjar_core::sdp::{COLOR_RANGE_FULL, VIDEO_FORMAT_MASK_10BIT};
+use nightjar_core::sdp::{COLOR_RANGE_FULL, VIDEO_FORMAT_MASK_10BIT, VIDEO_FORMAT_MASK_YUV444};
 use nightjar_core::session::{self, DecodeStatus, VideoSetup};
 use nightjar_core::video::{Frame, FrameType};
 
 use super::super::macos_vt::native::{RetainedPixelBuffer, VtSession};
 use super::super::macos_vt::{
-    VtCodec, VtFrameMeta, is_vt_session_invalidated, parameter_set_key, select_pixel_format,
+    VtCodec, VtDolbyVision, VtFrameMeta, VtPixelFormat, is_vt_session_invalidated,
+    parameter_set_key, select_pixel_format, vt_actual_format_matches,
 };
 use super::ffmpeg::IN_FLIGHT_LIMIT;
-use super::{Decoded, Shared, lock};
+use super::native_common::{
+    arm_stall_since, check_stall, frame_pts, note_decoded_progress, record_decode_window,
+};
+use super::{Decoded, Shared};
 use crate::media::Picture;
-
-/// Maximum time without any decoded output while frames are being submitted before declaring
-/// direct VideoToolbox stalled and falling back to FFmpeg.
-const SILENT_STALL_US: u64 = 1_500_000;
 
 #[derive(Clone, Copy)]
 struct VtInFlight {
@@ -31,51 +31,76 @@ struct VtInFlight {
     input_us: u64,
     host_latency: u16,
     capture_start_host_us: u64,
+    hdr10_plus_peak: Option<f32>,
+    dolby_vision: Option<VtDolbyVision>,
 }
 
 /// Live direct VideoToolbox decoder state owned by [`super::Decoder`] on macOS.
 pub(super) struct VtDirect {
     codec: VtCodec,
     setup: VideoSetup,
+    /// The CVPixelBuffer format every session is created with (420 or native 444, 8- or
+    /// 10-bit, from the negotiated setup): carried into each frame's meta by the sink.
+    pixel_format: VtPixelFormat,
     shared: Arc<Shared>,
     session: Option<VtSession>,
     param_key: Vec<u8>,
     in_flight: Arc<Mutex<VecDeque<(u64, VtInFlight)>>>,
     next_seq: u64,
     last_decoded_count: u64,
-    last_dropped_count: u64,
     stall_since_us: Option<u64>,
+    /// Cleared immediately before dropping a `VtSession` so any concurrent or late
+    /// VideoToolbox callback cannot push frames after teardown/reset clears queues.
+    sink_active: Option<Arc<AtomicBool>>,
+    /// Set by the sink when a decoded buffer's actual pixel format differs from the
+    /// session-requested one: the next [`Self::submit_frame`] refuses visibly (the
+    /// caller's FFmpeg fallback) instead of ever presenting that buffer.
+    format_mismatch: Arc<AtomicBool>,
 }
 
 impl VtDirect {
     pub(super) fn new(codec: VtCodec, setup: VideoSetup, shared: Arc<Shared>) -> Self {
         let last_decoded_count = shared.counters.decoded.load(Ordering::Relaxed);
+        let pixel_format = select_pixel_format(
+            setup.format & VIDEO_FORMAT_MASK_10BIT != 0,
+            setup.format & VIDEO_FORMAT_MASK_YUV444 != 0,
+            setup.color_range == COLOR_RANGE_FULL,
+        );
         Self {
             codec,
             setup,
+            pixel_format,
             shared,
             session: None,
             param_key: Vec::new(),
             in_flight: Arc::new(Mutex::new(VecDeque::with_capacity(IN_FLIGHT_LIMIT))),
             next_seq: 0,
             last_decoded_count,
-            last_dropped_count: 0,
             stall_since_us: None,
+            sink_active: None,
+            format_mismatch: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn invalidate_and_drop_session(&mut self) {
+        if let Some(active) = self.sink_active.take() {
+            active.store(false, Ordering::Release);
+        }
+        self.session = None;
+        super::bump_decoder_generation();
+        self.in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Drops the active `VTDecompressionSession` (draining async callbacks) so the next keyframe
     /// recreates it cleanly.
     pub(super) fn reset_session(&mut self) {
-        self.session = None;
-        super::bump_decoder_generation();
+        self.invalidate_and_drop_session();
         self.param_key.clear();
-        self.in_flight
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.last_dropped_count = 0;
         self.stall_since_us = None;
+        self.format_mismatch.store(false, Ordering::Relaxed);
     }
 
     /// Submits one access unit to VideoToolbox. Returns `Err(reason)` when the direct hardware
@@ -83,16 +108,18 @@ impl VtDirect {
     pub(super) fn submit_frame(&mut self, frame: &Frame) -> Result<DecodeStatus, String> {
         let now_us = session::now_us();
         let decoded_now = self.shared.counters.decoded.load(Ordering::Relaxed);
-        if decoded_now != self.last_decoded_count {
-            self.last_decoded_count = decoded_now;
-            self.stall_since_us = None;
-        }
-        if let Some(session) = &self.session {
-            let dropped_now = session.dropped_frames();
-            if dropped_now != self.last_dropped_count {
-                self.last_dropped_count = dropped_now;
-                self.stall_since_us = None;
-            }
+        note_decoded_progress(
+            &mut self.last_decoded_count,
+            &mut self.stall_since_us,
+            decoded_now,
+        );
+        if self.format_mismatch.load(Ordering::Relaxed) {
+            return Err(
+                "direct VideoToolbox produced a CVPixelBuffer whose actual pixel format \
+                 does not match the session-requested format; refusing to present it, \
+                 falling back to FFmpeg"
+                    .into(),
+            );
         }
 
         // Skip full Annex-B / OBU parameter-set scanning on steady-state non-keyframe P-frames
@@ -149,16 +176,12 @@ impl VtDirect {
                 return Ok(DecodeStatus::NeedIdr);
             };
             // Drain and invalidate any prior session before creating the replacement.
-            self.session = None;
-            super::bump_decoder_generation();
-            self.in_flight
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
+            self.invalidate_and_drop_session();
 
-            let ten_bit = self.setup.format & VIDEO_FORMAT_MASK_10BIT != 0;
-            let full_range = self.setup.color_range == COLOR_RANGE_FULL;
-            let pixel_format = select_pixel_format(ten_bit, false, full_range);
+            // The negotiated format, 4:4:4 included: if VideoToolbox refuses it, creation
+            // errors out through `?` and the caller's fallback ladder engages visibly
+            // (fallback_from_vt_direct logs the reason) — never a silent 4:2:0 downconvert.
+            let pixel_format = self.pixel_format;
             let sink = self.make_sink();
             let session = VtSession::from_keyframe_with_sink(
                 self.codec,
@@ -174,11 +197,7 @@ impl VtDirect {
             self.stall_since_us = Some(now_us);
         }
 
-        if let Some(since) = self.stall_since_us
-            && now_us.saturating_sub(since) >= SILENT_STALL_US
-        {
-            return Err("direct VideoToolbox produced no decoded frames within 1.5 s".into());
-        }
+        check_stall(self.stall_since_us, now_us, "direct VideoToolbox")?;
 
         let Some(session) = self.session.as_mut() else {
             return Ok(DecodeStatus::NeedIdr);
@@ -186,7 +205,9 @@ impl VtDirect {
         self.next_seq = self.next_seq.saturating_add(1).max(1);
         let seq = self.next_seq;
         let started = session::now_us();
-        {
+        // Register only samples that reach the bridge, and release the lock
+        // before any synchronous or asynchronous output callback can run.
+        let result = session.decode_with_metadata(frame.data(), seq, |dynamic| {
             let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
             if flight.len() >= IN_FLIGHT_LIMIT {
                 flight.pop_front();
@@ -201,23 +222,16 @@ impl VtDirect {
                     input_us: started,
                     host_latency: frame.host_processing_latency,
                     capture_start_host_us: frame.capture_start_host_us,
+                    hdr10_plus_peak: dynamic.hdr10_plus_peak,
+                    dolby_vision: dynamic.dolby_vision,
                 },
             ));
-        }
-        match session.decode(frame.data(), seq) {
-            Ok(true) => {
-                if self.stall_since_us.is_none() {
-                    self.stall_since_us = Some(started);
-                }
-                Ok(DecodeStatus::Ok)
-            }
-            Ok(false) => {
-                // Parameter-set-only AU (or temporal delimiter only): remove the placeholder
-                // in-flight entry and continue cleanly without requesting an IDR.
-                let mut flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                if flight.back().is_some_and(|&(s, _)| s == seq) {
-                    flight.pop_back();
-                }
+        });
+        match result {
+            Ok(_) => {
+                // Parameter-set-only and delimiter-only units still arm the
+                // stall clock so a pictureless stream cannot freeze forever.
+                arm_stall_since(&mut self.stall_since_us, started);
                 Ok(DecodeStatus::Ok)
             }
             Err(err) => {
@@ -246,22 +260,36 @@ impl VtDirect {
         }
     }
 
-    fn make_sink(&self) -> Box<dyn Fn(u64, RetainedPixelBuffer) + Send + Sync> {
+    fn make_sink(&mut self) -> Box<dyn Fn(u64, RetainedPixelBuffer) + Send + Sync> {
+        let active = Arc::new(AtomicBool::new(true));
+        if let Some(prev) = self.sink_active.replace(Arc::clone(&active)) {
+            prev.store(false, Ordering::Release);
+        }
         let shared = Arc::clone(&self.shared);
         let in_flight = Arc::clone(&self.in_flight);
         let setup = self.setup;
+        let pixel_format = self.pixel_format;
+        let format_mismatch = Arc::clone(&self.format_mismatch);
         Box::new(move |seq, buffer| {
+            if !active.load(Ordering::Acquire) {
+                return;
+            }
             let ready = session::now_us();
             let own = {
+                const IN_FLIGHT_EXPIRE_US: u64 = 2_000_000;
                 let mut queue = in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                let mut found = None;
+                let pos = queue.iter().position(|&(s, _)| s == seq);
+                let found = pos
+                    .and_then(|idx| queue.remove(idx))
+                    .map(|(_, entry)| entry);
+                // Keep earlier uncompleted entries alive for out-of-order callbacks; expire only
+                // past the reorder distance, age, or in-flight limit.
                 while let Some(&(front_seq, entry)) = queue.front() {
-                    if front_seq > seq {
-                        break;
-                    }
-                    queue.pop_front();
-                    if front_seq == seq {
-                        found = Some(entry);
+                    let too_old = ready.saturating_sub(entry.input_us) > IN_FLIGHT_EXPIRE_US;
+                    let too_far = seq.saturating_sub(front_seq) > IN_FLIGHT_LIMIT as u64;
+                    if too_old || too_far || queue.len() > IN_FLIGHT_LIMIT {
+                        queue.pop_front();
+                    } else {
                         break;
                     }
                 }
@@ -270,28 +298,36 @@ impl VtDirect {
             let Some(own) = own else {
                 return;
             };
+            // The buffer's actual format must be the one the session was created with:
+            // a mismatch is dropped here and refused visibly on the next submit, never
+            // presented under the requested format's interpretation.
+            let color = buffer.color_info();
+            if !vt_actual_format_matches(pixel_format, color.pixel_format) {
+                shared
+                    .counters
+                    .decode_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                eprintln!(
+                    "nightjar: direct VideoToolbox CVPixelBuffer actual format {:#010x} differs from session-requested {:#010x}; dropping the picture and falling back to FFmpeg",
+                    color.pixel_format,
+                    pixel_format.fourcc()
+                );
+                format_mismatch.store(true, Ordering::Relaxed);
+                return;
+            }
             let counters = &shared.counters;
             counters.decoded.fetch_add(1, Ordering::Relaxed);
-            counters
-                .decode_us_total
-                .fetch_add(ready.saturating_sub(own.input_us), Ordering::Relaxed);
-            let fps_millihz = shared.fps_millihz.load(Ordering::Relaxed).max(1);
-            let mut timing = lock(&shared.decode_window);
-            if timing.samples == 0 {
-                timing.first_us = ready;
-            }
-            timing.last_us = ready;
-            timing.samples += 1;
-            timing.queue_us += own.input_us.saturating_sub(own.enqueue_us);
-            let budget_us = 2_000_000_000 / u64::from(fps_millihz);
-            timing.late += u32::from(ready.saturating_sub(own.enqueue_us) >= budget_us);
-            drop(timing);
+            counters.record_decode_us(ready.saturating_sub(own.input_us));
+            record_decode_window(&shared, own.enqueue_us, own.input_us, ready);
             let (raw_w, raw_h) = buffer.size();
             let width = if raw_w > 0 { raw_w } else { setup.width };
             let height = if raw_h > 0 { raw_h } else { setup.height };
-            let pts = (i64::from(own.number) << 32) | i64::from(own.rtp);
-            let color = buffer.color_info();
-            let meta = VtFrameMeta::from_buffer_or_setup(width, height, color, &setup, pts);
+            let pts = frame_pts(own.number, own.rtp);
+            let mut meta = VtFrameMeta::from_buffer_or_setup(width, height, color, &setup, pts);
+            // Stamp the buffer's actual format (verified equal to the requested one above).
+            meta.pixel_format = color.pixel_format;
+            meta.hdr10_plus_peak = own.hdr10_plus_peak;
+            meta.dolby_vision = own.dolby_vision;
             let visible = buffer
                 .clean_size()
                 .filter(|&(cw, ch)| cw < width || ch < height);
@@ -310,7 +346,54 @@ impl VtDirect {
                 first_block_us: 0,
                 visible,
             };
+            if !active.load(Ordering::Acquire) {
+                return;
+            }
             shared.queue(decoded);
         })
+    }
+}
+
+impl Drop for VtDirect {
+    fn drop(&mut self) {
+        self.invalidate_and_drop_session();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::native_common::SILENT_STALL_US;
+    use super::*;
+
+    #[test]
+    fn stall_clock_is_cleared_only_on_decoded_frame_progress() {
+        let mut last_decoded = 10;
+        let mut stall_since_us = Some(1_000_000);
+        // Dropped frames keep decoded count unchanged, so the stall clock must stay armed.
+        note_decoded_progress(&mut last_decoded, &mut stall_since_us, 10);
+        assert_eq!((last_decoded, stall_since_us), (10, Some(1_000_000)));
+        // Once a frame finishes decoding, the stall clock clears and watermark advances.
+        note_decoded_progress(&mut last_decoded, &mut stall_since_us, 11);
+        assert_eq!((last_decoded, stall_since_us), (11, None));
+    }
+
+    #[test]
+    fn stall_arming_starts_once_and_never_restarts() {
+        let mut stall_since_us = None;
+        arm_stall_since(&mut stall_since_us, 100);
+        assert_eq!(stall_since_us, Some(100), "first pictureless submit arms");
+        arm_stall_since(&mut stall_since_us, 5_000);
+        assert_eq!(
+            stall_since_us,
+            Some(100),
+            "a later pictureless submit must not restart the 1.5 s bound"
+        );
+        arm_stall_since(&mut stall_since_us, 9_000);
+        assert_eq!(stall_since_us, Some(100));
+    }
+
+    #[test]
+    fn stall_bound_is_the_shared_one_and_a_half_seconds() {
+        assert_eq!(SILENT_STALL_US, 1_500_000);
     }
 }

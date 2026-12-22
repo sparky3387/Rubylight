@@ -7,6 +7,371 @@ use super::*;
 
 pub(crate) type AudioDeviceEntry = (SDL_AudioDeviceID, String);
 
+/// Cycles the host physical monitor privacy curtain: `Off -> Blank -> Poster -> Off`.
+pub(crate) fn next_privacy_curtain_mode(
+    mode: nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainMode,
+) -> nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainMode {
+    use nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainMode;
+    match mode {
+        PrivacyCurtainMode::Off | PrivacyCurtainMode::Unknown => PrivacyCurtainMode::Blank,
+        PrivacyCurtainMode::Blank => PrivacyCurtainMode::Poster,
+        PrivacyCurtainMode::Poster => PrivacyCurtainMode::Off,
+    }
+}
+
+/// Localized short label for a privacy curtain mode.
+pub(crate) fn privacy_curtain_mode_label(
+    mode: nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainMode,
+) -> &'static str {
+    use nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainMode;
+    match mode {
+        PrivacyCurtainMode::Off => tr("Off"),
+        PrivacyCurtainMode::Blank => tr(strings::en("Blank")),
+        PrivacyCurtainMode::Poster => tr(strings::en("Poster")),
+        PrivacyCurtainMode::Unknown => tr("Unknown"),
+    }
+}
+
+enum PrivacyCurtainReply {
+    Status(
+        u64,
+        Result<nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainStatus, String>,
+    ),
+    Set(
+        u64,
+        nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainMode,
+        Result<nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainStatus, String>,
+    ),
+}
+
+/// Async in-stream state for live Privacy Curtain control (`Feature::PrivacyCurtain`).
+#[derive(Default)]
+pub(crate) struct PrivacyCurtainControl {
+    pub(crate) status:
+        Option<nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainStatus>,
+    pub(crate) loading: bool,
+    pub(crate) toggling: bool,
+    pub(crate) error: Option<String>,
+    generation: u64,
+    rx: Option<std::sync::mpsc::Receiver<PrivacyCurtainReply>>,
+    tx: Option<std::sync::mpsc::Sender<PrivacyCurtainReply>>,
+}
+
+impl PrivacyCurtainControl {
+    fn channel(&mut self) -> std::sync::mpsc::Sender<PrivacyCurtainReply> {
+        if let Some(tx) = &self.tx {
+            return tx.clone();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx = Some(tx.clone());
+        self.rx = Some(rx);
+        tx
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.status = None;
+        self.loading = false;
+        self.toggling = false;
+        self.error = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.rx = None;
+        self.tx = None;
+    }
+
+    /// True only once a successful current status read has completed and the host allows toggling.
+    pub(crate) fn can_write(&self) -> bool {
+        !self.toggling && self.status.as_ref().is_some_and(|s| s.can_toggle)
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        client: std::sync::Arc<nightjar_core::http::HostClient>,
+        waker: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if self.loading || self.toggling {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.loading = true;
+        self.error = None;
+        let tx = self.channel();
+        if let Err(err) = std::thread::Builder::new()
+            .name("privacy-curtain-read".into())
+            .spawn(move || {
+                let res = client.privacy_curtain().map_err(|e| e.to_string());
+                let _ = tx.send(PrivacyCurtainReply::Status(generation, res));
+                waker();
+            })
+        {
+            self.loading = false;
+            self.error = Some(err.to_string());
+        }
+    }
+
+    pub(crate) fn cycle(
+        &mut self,
+        client: std::sync::Arc<nightjar_core::http::HostClient>,
+        waker: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) {
+        // Require a successful current status read before issuing any write.
+        if !self.can_write() {
+            return;
+        }
+        let Some(status) = self.status.as_ref() else {
+            return;
+        };
+        let next = next_privacy_curtain_mode(status.mode);
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        // Explicitly clear `loading` whenever a write supersedes an in-flight read so refresh can
+        // never wedge after the older generation's Status reply is dropped.
+        self.loading = false;
+        self.toggling = true;
+        self.error = None;
+        let tx = self.channel();
+        if let Err(err) = std::thread::Builder::new()
+            .name("privacy-curtain-set".into())
+            .spawn(move || {
+                let res = client.set_privacy_curtain(next).map_err(|e| e.to_string());
+                let _ = tx.send(PrivacyCurtainReply::Set(generation, next, res));
+                waker();
+            })
+        {
+            self.toggling = false;
+            self.error = Some(err.to_string());
+        }
+    }
+
+    /// Drains finished privacy curtain replies without blocking; returns an optional toast.
+    pub(crate) fn poll(&mut self) -> Option<String> {
+        let rx = self.rx.as_ref()?;
+        let mut toast = None;
+        while let Ok(reply) = rx.try_recv() {
+            match reply {
+                PrivacyCurtainReply::Status(generation, res) => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.loading = false;
+                    match res {
+                        Ok(status) => {
+                            self.status = Some(status);
+                            self.error = None;
+                        }
+                        Err(e) => {
+                            self.error = Some(e);
+                        }
+                    }
+                }
+                PrivacyCurtainReply::Set(generation, requested, res) => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.loading = false;
+                    self.toggling = false;
+                    match res {
+                        Ok(status) => {
+                            let label = privacy_curtain_mode_label(status.mode);
+                            self.status = Some(status);
+                            self.error = None;
+                            toast = Some(trf(strings::en("Privacy curtain: {}"), &[&label]));
+                        }
+                        Err(e) => {
+                            let label = privacy_curtain_mode_label(requested);
+                            self.error = Some(e.clone());
+                            toast = Some(trf(
+                                strings::en("Could not set privacy curtain to {}: {}"),
+                                &[&label, &e],
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        toast
+    }
+}
+
+/// Formats one selectable host display label (`Friendly Name · 2560×1440`).
+pub(crate) fn format_display_label(
+    d: &nightjar_core::http::native_api::monitor_switch::StreamDisplayInfo,
+) -> String {
+    let base = d.friendly_name.trim();
+    let title = if base.is_empty() {
+        trf("Display {}", &[&d.index.max(1)])
+    } else {
+        base.to_owned()
+    };
+    if d.width > 0 && d.height > 0 {
+        format!("{title} · {}×{}", d.width, d.height)
+    } else {
+        title
+    }
+}
+
+enum MonitorSwitchReply {
+    List(
+        u64,
+        Result<nightjar_core::http::native_api::monitor_switch::StreamDisplaysResponse, String>,
+    ),
+    Switched(
+        u64,
+        String,
+        Result<nightjar_core::http::native_api::monitor_switch::StreamDisplaysResponse, String>,
+    ),
+}
+
+/// Async in-stream state for live mid-stream monitor switching (`Feature::MonitorSwitch`).
+#[derive(Default)]
+pub(crate) struct MonitorSwitchControl {
+    pub(crate) snapshot:
+        Option<nightjar_core::http::native_api::monitor_switch::StreamDisplaysResponse>,
+    pub(crate) loading: bool,
+    pub(crate) switching_to: Option<String>,
+    pub(crate) error: Option<String>,
+    generation: u64,
+    rx: Option<std::sync::mpsc::Receiver<MonitorSwitchReply>>,
+    tx: Option<std::sync::mpsc::Sender<MonitorSwitchReply>>,
+}
+
+impl MonitorSwitchControl {
+    fn channel(&mut self) -> std::sync::mpsc::Sender<MonitorSwitchReply> {
+        if let Some(tx) = &self.tx {
+            return tx.clone();
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.tx = Some(tx.clone());
+        self.rx = Some(rx);
+        tx
+    }
+
+    pub(crate) fn reset(&mut self) {
+        self.snapshot = None;
+        self.loading = false;
+        self.switching_to = None;
+        self.error = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.rx = None;
+        self.tx = None;
+    }
+
+    /// True ONLY when the stream is eligible to switch AND at least two displays are active.
+    pub(crate) fn can_show(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|s| s.eligible && s.displays.len() >= 2)
+    }
+
+    pub(crate) fn refresh(
+        &mut self,
+        client: std::sync::Arc<nightjar_core::http::HostClient>,
+        waker: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) {
+        if self.loading || self.switching_to.is_some() {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        self.loading = true;
+        self.error = None;
+        let tx = self.channel();
+        if let Err(err) = std::thread::Builder::new()
+            .name("monitor-switch-read".into())
+            .spawn(move || {
+                let res = client.session_displays().map_err(|e| e.to_string());
+                let _ = tx.send(MonitorSwitchReply::List(generation, res));
+                waker();
+            })
+        {
+            self.loading = false;
+            self.error = Some(err.to_string());
+        }
+    }
+
+    pub(crate) fn switch(
+        &mut self,
+        display_name: String,
+        friendly_label: String,
+        client: std::sync::Arc<nightjar_core::http::HostClient>,
+        waker: std::sync::Arc<dyn Fn() + Send + Sync>,
+    ) {
+        // Require a successful eligible current snapshot before issuing a monitor switch write.
+        if self.switching_to.is_some() || !self.can_show() {
+            return;
+        }
+        self.generation = self.generation.wrapping_add(1);
+        let generation = self.generation;
+        // Explicitly clear `loading` whenever a write supersedes an in-flight read so refresh
+        // cannot wedge forever when the older generation's List reply is dropped.
+        self.loading = false;
+        self.switching_to = Some(display_name.clone());
+        self.error = None;
+        let tx = self.channel();
+        if let Err(err) = std::thread::Builder::new()
+            .name("monitor-switch-set".into())
+            .spawn(move || {
+                let res = client
+                    .switch_session_display(&display_name)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(MonitorSwitchReply::Switched(
+                    generation,
+                    friendly_label,
+                    res,
+                ));
+                waker();
+            })
+        {
+            self.switching_to = None;
+            self.error = Some(err.to_string());
+        }
+    }
+
+    /// Drains finished display-list or switch replies without blocking; returns an optional toast.
+    pub(crate) fn poll(&mut self) -> Option<String> {
+        let rx = self.rx.as_ref()?;
+        let mut toast = None;
+        while let Ok(reply) = rx.try_recv() {
+            match reply {
+                MonitorSwitchReply::List(generation, res) => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.loading = false;
+                    match res {
+                        Ok(snapshot) => {
+                            self.snapshot = Some(snapshot);
+                            self.error = None;
+                        }
+                        Err(e) => {
+                            self.error = Some(e);
+                        }
+                    }
+                }
+                MonitorSwitchReply::Switched(generation, label, res) => {
+                    if generation != self.generation {
+                        continue;
+                    }
+                    self.loading = false;
+                    self.switching_to = None;
+                    match res {
+                        Ok(snapshot) => {
+                            self.snapshot = Some(snapshot);
+                            self.error = None;
+                            toast = Some(trf(strings::en("Switched monitor to {}"), &[&label]));
+                        }
+                        Err(e) => {
+                            self.error = Some(e.clone());
+                            toast = Some(trf(strings::en("Could not switch monitor: {}"), &[&e]));
+                        }
+                    }
+                }
+            }
+        }
+        toast
+    }
+}
+
 /// Cached DualSense USB audio device lists for the Control Center fold so expanding it never
 /// enumerates OS audio endpoints on every rendered video frame.
 pub(crate) struct ControllerAudioCache {
@@ -61,7 +426,11 @@ impl ControllerAudioCache {
 
 /// Resets cached host covers and launcher textures (`hosts` covers/ambients and `launcher`
 /// logo/backdrop) after the GUI released or changed renderers.
-pub(crate) fn reset_launcher_textures(hosts: &mut Hosts, launcher: &mut Launcher, ctx: &egui::Context) {
+pub(crate) fn reset_launcher_textures(
+    hosts: &mut Hosts,
+    launcher: &mut Launcher,
+    ctx: &egui::Context,
+) {
     hosts.renderer_changed();
     launcher.renderer_changed(ctx);
     #[cfg(feature = "demo-library")]
@@ -81,7 +450,11 @@ pub(crate) fn switch_overlay_target(
     gui: &mut Gui,
     overlay: &mut StreamOverlay,
 ) -> bool {
-    let target = if renderer == main_renderer { std::ptr::null_mut() } else { renderer };
+    let target = if renderer == main_renderer {
+        std::ptr::null_mut()
+    } else {
+        renderer
+    };
     if target == *gui_overlay {
         return false;
     }
@@ -110,26 +483,32 @@ pub(crate) fn overlay_back_to_main(
     true
 }
 
+/// Cached compact overlay line with battery & local clock appended.
+struct CachedCompactDevice {
+    revision: u64,
+    battery_pct: Option<u8>,
+    clock: Option<[u8; 5]>,
+    compact: stream::overlay::Compact,
+}
+
 /// UI-owned in-stream menu/overlay state lifted off [`stream::Streaming`].
 #[derive(Default)]
 pub(crate) struct StreamOverlay {
-    /// The Control Center's module and focus, kept while the stream runs.
-    pub(crate) center: nightjar_desktop_ui::ui::control_center::State,
+    pub(crate) menu: control_center::Navigation,
     /// What was in the hand last while the Control Center was open: its hints name that device.
     pub(crate) input: input_source::InputSource,
-    pub(crate) triggers: control_center::Triggers,
     pub(crate) controller_audio: ControllerAudioCache,
-    pub(crate) menu_focus: Option<egui::Id>,
+    /// Row to restore when returning from a PC command confirmation.
+    pub(crate) command_focus: Option<egui::Id>,
     pub(crate) session_page: Option<session_page::Page>,
     pub(crate) session_link: String,
     pub(crate) session_page_requested: bool,
     pub(crate) pending_exit: Option<session_page::HostExit>,
     pub(crate) hints: session_page::Hints,
-    pub(crate) menu_page: stream_menu::Page,
-    pub(crate) menu_hotkey: Option<nightjar_policy::stream_menu::Hotkey>,
+    /// The launch option for this game, including CLI and secondary display policy.
+    pub(crate) disconnect_quits: bool,
     /// The held buttons while the menu is open, for its show/hide combo (`menu_combo::Gate`).
     pub(crate) menu_gate: nightjar_policy::controller::menu_combo::Gate,
-    pub(crate) menu_hotkeys: Vec<nightjar_policy::stream_menu::Hotkey>,
     /// The game's cover from the launcher's PC, while the launch curtain is down.
     pub(crate) curtain_art: Option<nightjar_desktop_ui::hosts::Art>,
     /// Whether the previous overlay pass had the Control Center open, so closing it flushes
@@ -148,6 +527,15 @@ pub(crate) struct StreamOverlay {
     pub(crate) floating_orb_finger: Option<SDL_FingerID>,
     /// Per-frame cached iOS display metrics populated in `App::stream_frame`.
     pub(crate) cached_ios_info: Option<ios_bridge::DisplayInfo>,
+    /// Cached display mode for the stream window, populated in `begin_stream` and invalidated on
+    /// SDL window/display/mode events so `stream_frame` avoids querying SDL every frame.
+    pub(crate) cached_display: Option<Display>,
+    /// Monotonic revision bumped whenever `Streaming::update_overlay()` refreshes stats (~1 Hz),
+    /// hashed in `overlay_digest` instead of re-hashing every stats string at 240 Hz.
+    pub(crate) overlay_revision: u64,
+    /// Cached compact overlay line with battery & local clock appended, rebuilt only when
+    /// `(overlay_revision, battery_percent, clock_bytes)` changes.
+    cached_compact_device: Option<CachedCompactDevice>,
     /// Interactive in-stream On-Screen Controls Layout Editor state.
     pub(crate) osc_editor: ui::onscreen_pad::EditorState,
     /// Translucent On-Screen PC Keyboard overlay state.
@@ -156,11 +544,266 @@ pub(crate) struct StreamOverlay {
     pub(crate) open_soft_keyboard: bool,
     /// Set when the player edits or resets the on-screen virtual gamepad layout.
     pub(crate) osc_layout_dirty: bool,
+    /// Debounced async disk writer for problem reports, stream settings, and OSC layouts.
+    pub(crate) disk_io: super::session::StreamDiskIo,
+    /// Cached formatted `"app · host"` title so visible HUD frames avoid allocating every frame.
+    cached_title: Option<(String, String, String)>,
+    /// Cached UTF-8 script scan for `(app_name, host_name)` so `ensure_overlay_fonts` avoids
+    /// rescanning session titles on every frame.
+    title_scripts: Option<(String, String, theme::ScriptSet)>,
+    /// Interface language whose overlay fallback fonts are already settled in `egui::Context`.
+    fonts_settled: Option<(strings::Lang, theme::ScriptSet)>,
+    /// Cached `(menu_visible, ui_zoom, control_center_scale)` for `follow_overlay_zoom`.
+    zoom_key: Option<(bool, u32, u32)>,
+    /// Set when an SDL window/display/scale event invalidates the cached overlay zoom.
+    pub(crate) zoom_dirty: bool,
+    /// Cached zoom factor from the last `follow_overlay_zoom` evaluation.
+    cached_zoom_factor: Option<f32>,
+    /// Last `MobileContext` stored in `egui::Context`, avoiding redundant non-iOS write locks.
+    mobile_context_set: Option<ui::safe_area::MobileContext>,
+    /// Latest agent safety HUD snapshot published by `McpBridge` (None when disabled).
+    pub(crate) agent_hud: Option<nightjar_core::http::native_api::mcp_ipc::AgentHudSnapshot>,
+    /// Whether the AI agent banner's last-5 actions mini-feed is currently expanded.
+    pub(crate) agent_feed_open: bool,
+    /// Exact rendered screen-space rect of the interactive MCP agent banner (excluding the
+    /// non-interactable 2 px perimeter border), retained for local pointer hit-testing.
+    pub(crate) agent_banner_rect: Option<egui::Rect>,
+    /// True while a mouse button press sequence initiated inside `agent_banner_rect` is active,
+    /// consuming the full press-to-release sequence locally without reaching the remote stream.
+    pub(crate) agent_banner_pointer_active: bool,
+    /// Mouse buttons with a locally captured press.
+    agent_banner_pointer_buttons: Vec<u8>,
+    /// True while egui last observed pointer hover inside `agent_banner_rect`.
+    agent_banner_hovered: bool,
+    /// Active direct-touch finger IDs whose `SDL_EVENT_FINGER_DOWN` started inside
+    /// `agent_banner_rect`; every subsequent event for these fingers is consumed locally.
+    agent_banner_fingers: Vec<u64>,
+    /// Primary banner-owned touch finger currently driving egui primary pointer press/release.
+    agent_banner_primary_finger: Option<u64>,
+    /// True while a synthetic SDL touch-mouse press (`SDL_TOUCH_MOUSEID`) initiated on the banner
+    /// is held, so duplicate mouse events are swallowed without reaching egui or the remote PC.
+    agent_banner_synth_touch_mouse: bool,
+    /// Active native SDL3 stylus/pen IDs whose `SDL_EVENT_PEN_DOWN` started inside
+    /// `agent_banner_rect`; the entire stroke is consumed locally and never reaches the remote PC.
+    agent_banner_pens: Vec<u32>,
+    /// Primary banner-owned pen ID currently driving egui primary pointer press/release.
+    agent_banner_primary_pen: Option<u32>,
+    /// Active `(pen_id, button)` barrel buttons pressed inside `agent_banner_rect` or mid-stroke.
+    agent_banner_pen_buttons: Vec<(u32, u8)>,
+    /// True while a native stylus hover last landed inside `agent_banner_rect`.
+    agent_banner_pen_hovered: bool,
+    /// True while a synthetic SDL pen-mouse press (`SDL_PEN_MOUSEID`) initiated on the banner
+    /// is held, so duplicate mouse events are swallowed without reaching egui or the remote PC.
+    agent_banner_synth_pen_mouse: bool,
+    /// Pending action clicked on the AI agent HUD banner, consumed by `poll_mcp_bridge_streaming`.
+    pub(crate) pending_agent_action: Option<ui::stream_hud::AgentBannerAction>,
+    /// Async in-stream live Privacy Curtain state (`Feature::PrivacyCurtain`).
+    pub(crate) privacy_curtain: PrivacyCurtainControl,
+    /// Async in-stream live Monitor Switcher state (`Feature::MonitorSwitch`).
+    pub(crate) monitor_switch: MonitorSwitchControl,
+    /// Armed when Screenshot is requested from Control Center or Radial Quick Wheel so capture
+    /// runs on the next clean video frame after the overlay closes.
+    pub(crate) screenshot_after_menu: bool,
+    /// Hold-Start 8-sector Radial Quick Wheel state machine (`nightjar_policy::radial_wheel`).
+    pub(crate) radial_wheel: nightjar_policy::radial_wheel::RadialWheelState,
+    /// Monotonic clock origin for converting `Instant::now()` to millisecond timestamps for the wheel.
+    pub(crate) radial_wheel_origin: Option<Instant>,
+    /// Controller brand style of the pad currently holding Start on the radial wheel.
+    pub(crate) radial_wheel_pad_style: Option<nightjar_policy::input_glyphs::Style>,
+    /// Pointer interaction from `ui::radial_wheel::draw`, consumed right after `present()`.
+    pub(crate) pending_radial_action: Option<ui::radial_wheel::Action>,
+    /// Deferred synthetic Start release after a short tap when Hold-Start radial wheel is enabled.
+    pub(crate) pending_radial_start_tap: Option<(SDL_JoystickID, Instant)>,
+}
+
+/// Classification of a stream-window mouse event for [`StreamOverlay::route_agent_banner_mouse`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentBannerMouseEvent {
+    Motion { pos: egui::Pos2, buttons_down: bool },
+    ButtonDown { pos: egui::Pos2, button: u8 },
+    ButtonUp { pos: egui::Pos2, button: u8 },
+    Wheel { pos: egui::Pos2 },
+}
+
+/// Classification of a direct-touch finger event for [`StreamOverlay::route_agent_banner_touch`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AgentBannerTouchEvent {
+    Down { finger_id: u64, pos: egui::Pos2 },
+    Motion { finger_id: u64, pos: egui::Pos2 },
+    Up { finger_id: u64, pos: egui::Pos2 },
+    Canceled { finger_id: u64 },
+}
+
+/// Classification of a native SDL3 stylus/pen event for [`StreamOverlay::route_agent_banner_pen`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AgentBannerPenEvent {
+    ProximityIn {
+        pen_id: u32,
+    },
+    ProximityOut {
+        pen_id: u32,
+    },
+    Motion {
+        pen_id: u32,
+        pos: egui::Pos2,
+        tip_down: bool,
+    },
+    Down {
+        pen_id: u32,
+        pos: egui::Pos2,
+    },
+    Up {
+        pen_id: u32,
+        pos: egui::Pos2,
+    },
+    Axis {
+        pen_id: u32,
+        pos: egui::Pos2,
+        tip_down: bool,
+    },
+    ButtonDown {
+        pen_id: u32,
+        pos: egui::Pos2,
+        button: u8,
+    },
+    ButtonUp {
+        pen_id: u32,
+        pos: egui::Pos2,
+        button: u8,
+    },
+}
+
+/// Local egui pointer side effect emitted when the MCP agent banner consumes a touch/pen event.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AgentBannerLocalPointer {
+    /// Swallow event locally without synthesizing an egui pointer change.
+    SwallowOnly,
+    /// Move egui pointer to `pos`.
+    Move(egui::Pos2),
+    /// Move egui pointer to `pos` and press the primary button.
+    Press(egui::Pos2),
+    /// Move egui pointer to `pos`, release the primary button, and optionally clear hover.
+    Release { pos: egui::Pos2, pointer_gone: bool },
+    /// Clear egui pointer hover/press state.
+    PointerGone,
+}
+
+/// How the stream event loop routes a touch or pen event while the MCP agent banner is visible.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum AgentBannerContactRouting {
+    PassToStream,
+    PassToStreamAndClearHover,
+    ConsumeLocally(AgentBannerLocalPointer),
+}
+
+/// How the stream event loop routes a pointer event while the MCP agent banner is visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AgentBannerPointerRouting {
+    /// Forward the event straight to the floating orb, curtain, and remote stream.
+    PassToStream,
+    /// Inject `egui::Event::PointerGone` + redraw to clear banner hover, then forward.
+    PassToStreamAndClearHover,
+    /// Route the event locally to egui and consume it (never reach orb/curtain/remote stream).
+    ConsumeLocally,
 }
 
 impl StreamOverlay {
+    /// Monotonic millisecond timestamp for [`nightjar_policy::radial_wheel::RadialWheelState`].
+    pub(crate) fn radial_now_ms(&mut self) -> u64 {
+        let origin = *self.radial_wheel_origin.get_or_insert_with(Instant::now);
+        origin.elapsed().as_millis().min(u64::MAX as u128) as u64
+    }
+
+    pub(crate) fn formatted_title(&mut self, app_name: &str, host_name: &str) -> &str {
+        let stale = self
+            .cached_title
+            .as_ref()
+            .is_none_or(|(app, host, _)| app != app_name || host != host_name);
+        if stale {
+            let formatted = format!("{app_name} · {host_name}");
+            self.cached_title = Some((app_name.to_owned(), host_name.to_owned(), formatted));
+        }
+        &self.cached_title.as_ref().expect("populated above").2
+    }
+
+    fn cached_title_str(&self) -> &str {
+        self.cached_title
+            .as_ref()
+            .map_or("", |(_, _, title)| title.as_str())
+    }
+
+    fn compact_with_device_info_cached(
+        &mut self,
+        base: &stream::overlay::Compact,
+        battery: Option<u8>,
+        clock: Option<[u8; 5]>,
+    ) -> &stream::overlay::Compact {
+        let rev = self.overlay_revision;
+        let stale = self.cached_compact_device.as_ref().is_none_or(|cached| {
+            cached.revision != rev || cached.battery_pct != battery || cached.clock != clock
+        });
+        if stale {
+            let clock_str = clock
+                .as_ref()
+                .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            let built = base.with_device_info(battery, clock_str);
+            self.cached_compact_device = Some(CachedCompactDevice {
+                revision: rev,
+                battery_pct: battery,
+                clock,
+                compact: built,
+            });
+        }
+        &self
+            .cached_compact_device
+            .as_ref()
+            .expect("populated above")
+            .compact
+    }
+
+    /// Ensures overlay fallback fonts for `lang` and the session's `app_name`/`host_name` without
+    /// rescanning immutable title strings or locking `ctx` once fonts have settled.
+    pub(crate) fn ensure_fonts(
+        &mut self,
+        ctx: &egui::Context,
+        lang: strings::Lang,
+        app_name: &str,
+        host_name: &str,
+    ) {
+        let title_scripts = match &self.title_scripts {
+            Some((app, host, scripts)) if app == app_name && host == host_name => *scripts,
+            _ => {
+                let mut scripts = theme::ScriptSet::from_text(app_name);
+                scripts.merge(theme::ScriptSet::from_text(host_name));
+                self.title_scripts = Some((app_name.to_owned(), host_name.to_owned(), scripts));
+                self.fonts_settled = None;
+                scripts
+            }
+        };
+        if self
+            .fonts_settled
+            .is_some_and(|(settled_lang, _)| settled_lang == lang)
+        {
+            return;
+        }
+        self.fonts_settled = None;
+        let mut scripts = theme::ScriptSet::current(ctx);
+        scripts.merge(title_scripts);
+        theme::fonts_for_scripts(ctx, lang, scripts);
+        let wanted = scripts.without_primary(lang);
+        let settled = ctx.data(|d| d.get_temp::<strings::Lang>(theme::fonts_key()) == Some(lang))
+            && theme::ScriptSet::current(ctx) == wanted;
+        if settled {
+            self.fonts_settled = Some((lang, wanted));
+        }
+    }
+
     pub(crate) fn close_session_page(&mut self, streaming: &mut Streaming) {
-        if self.session_page.as_ref().is_some_and(session_page::Page::busy) {
+        if self
+            .session_page
+            .as_ref()
+            .is_some_and(session_page::Page::busy)
+        {
             return;
         }
         self.session_page = None;
@@ -174,16 +817,580 @@ impl StreamOverlay {
             self.session_page = None;
             self.pending_exit = None;
             self.session_page_requested = false;
-            self.menu_page = stream_menu::Page::Grid;
-            self.menu_hotkey = None;
             self.menu_gate = Default::default();
             streaming.pending_command = None;
+            self.command_focus = None;
             self.controller_audio.on_fold_closed();
             // Closed: the next frame the Control Center draws is an opening, back where it was left.
-            self.center.closed();
+            self.menu.closed();
         }
         streaming.session_page_open = self.session_page.is_some();
-        streaming.session_page_busy = self.session_page.as_ref().is_some_and(session_page::Page::busy);
+        streaming.session_page_busy = self
+            .session_page
+            .as_ref()
+            .is_some_and(session_page::Page::busy);
+    }
+
+    /// Whether the MCP AI agent safety/approval/killed banner is visible on this frame.
+    pub(crate) fn agent_banner_visible(&self) -> bool {
+        self.agent_hud.as_ref().is_some_and(|hud| {
+            hud.active
+                || hud.paused
+                || matches!(
+                    hud.state,
+                    nightjar_core::http::native_api::mcp_ipc::AgentState::AwaitingApproval
+                        | nightjar_core::http::native_api::mcp_ipc::AgentState::Killed
+                )
+        })
+    }
+
+    /// Whether the MCP agent banner currently requires direct local pointer interaction
+    /// (`AwaitingApproval`, where Approve/Deny are pointer-only decisions).
+    pub(crate) fn agent_banner_requires_local_pointer(&self) -> bool {
+        self.agent_hud.as_ref().is_some_and(|hud| {
+            hud.state == nightjar_core::http::native_api::mcp_ipc::AgentState::AwaitingApproval
+        })
+    }
+
+    /// Whether any mouse, touch, or pen sequence started inside `agent_banner_rect` is still active.
+    pub(crate) fn agent_banner_any_pointer_active(&self) -> bool {
+        self.agent_banner_pointer_active
+            || !self.agent_banner_fingers.is_empty()
+            || !self.agent_banner_pens.is_empty()
+            || !self.agent_banner_pen_buttons.is_empty()
+            || self.agent_banner_synth_touch_mouse
+            || self.agent_banner_synth_pen_mouse
+    }
+
+    /// Resets transient mouse pointer-capture / hover state for the MCP agent banner.
+    /// Returns `true` if egui should receive `PointerGone` to clear hover/press state.
+    pub(crate) fn reset_agent_banner_pointer(&mut self) -> bool {
+        let had = self.agent_banner_pointer_active
+            || !self.agent_banner_pointer_buttons.is_empty()
+            || self.agent_banner_hovered;
+        self.agent_banner_pointer_active = false;
+        self.agent_banner_pointer_buttons.clear();
+        self.agent_banner_hovered = false;
+        had
+    }
+
+    /// Clears transient banner hover state when the banner hides while preserving any in-flight
+    /// held mouse/touch/pen contacts so their trailing release events are still swallowed locally.
+    pub(crate) fn clear_agent_banner_hover(&mut self) -> bool {
+        let had = self.agent_banner_hovered || self.agent_banner_pen_hovered;
+        self.agent_banner_hovered = false;
+        self.agent_banner_pen_hovered = false;
+        had && !self.agent_banner_any_pointer_active()
+    }
+
+    /// Resets all mouse, touch, and pen banner tracking (e.g. on focus loss or stream end).
+    /// Returns `true` if egui should receive `PointerGone` to clear hover/press state.
+    pub(crate) fn reset_agent_banner_all(&mut self) -> bool {
+        let had = self.reset_agent_banner_pointer()
+            || !self.agent_banner_fingers.is_empty()
+            || self.agent_banner_primary_finger.is_some()
+            || self.agent_banner_synth_touch_mouse
+            || !self.agent_banner_pens.is_empty()
+            || self.agent_banner_primary_pen.is_some()
+            || !self.agent_banner_pen_buttons.is_empty()
+            || self.agent_banner_pen_hovered
+            || self.agent_banner_synth_pen_mouse;
+        self.agent_banner_fingers.clear();
+        self.agent_banner_primary_finger = None;
+        self.agent_banner_synth_touch_mouse = false;
+        self.agent_banner_pens.clear();
+        self.agent_banner_primary_pen = None;
+        self.agent_banner_pen_buttons.clear();
+        self.agent_banner_pen_hovered = false;
+        self.agent_banner_synth_pen_mouse = false;
+        had
+    }
+
+    /// Swallows SDL3's synthesized touch-mouse (`SDL_TOUCH_MOUSEID`) or pen-mouse
+    /// (`SDL_PEN_MOUSEID`) events targeting `agent_banner_rect` or belonging to an active
+    /// banner-owned touch/pen sequence so native touch/pen handlers drive egui cleanly once
+    /// without double-clicks or leaking synthetic clicks to the remote stream.
+    pub(crate) fn route_agent_banner_synthetic_mouse(
+        &mut self,
+        is_pen: bool,
+        event: AgentBannerMouseEvent,
+    ) -> bool {
+        let rect = self.agent_banner_rect;
+        let has_native_active = if is_pen {
+            !self.agent_banner_pens.is_empty()
+                || !self.agent_banner_pen_buttons.is_empty()
+                || self.agent_banner_pen_hovered
+        } else {
+            !self.agent_banner_fingers.is_empty()
+        };
+        let synth_active = if is_pen {
+            &mut self.agent_banner_synth_pen_mouse
+        } else {
+            &mut self.agent_banner_synth_touch_mouse
+        };
+        match event {
+            AgentBannerMouseEvent::ButtonDown { pos, .. } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                if inside || *synth_active || has_native_active {
+                    *synth_active = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            AgentBannerMouseEvent::ButtonUp { .. } => {
+                if *synth_active || has_native_active {
+                    *synth_active = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            AgentBannerMouseEvent::Motion { pos, buttons_down } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                if *synth_active {
+                    if !buttons_down {
+                        *synth_active = false;
+                    }
+                    true
+                } else if has_native_active {
+                    true
+                } else {
+                    !buttons_down && inside
+                }
+            }
+            AgentBannerMouseEvent::Wheel { pos } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                inside || *synth_active || has_native_active
+            }
+        }
+    }
+
+    /// Pure touch-routing decision for direct-touch `SDL_EVENT_FINGER_*` events. Any touch
+    /// sequence starting inside `agent_banner_rect` is tracked by finger ID and consumed locally
+    /// through lift/cancel so it never reaches `input.rs` or the remote PC, while touches starting
+    /// outside the banner pass straight to the stream.
+    pub(crate) fn route_agent_banner_touch(
+        &mut self,
+        event: AgentBannerTouchEvent,
+    ) -> AgentBannerContactRouting {
+        let rect = self.agent_banner_rect;
+        match event {
+            AgentBannerTouchEvent::Down { finger_id, pos } => {
+                if rect.is_some_and(|r| r.contains(pos)) {
+                    if !self.agent_banner_fingers.contains(&finger_id) {
+                        self.agent_banner_fingers.push(finger_id);
+                    }
+                    if self.agent_banner_primary_finger.is_none() {
+                        self.agent_banner_primary_finger = Some(finger_id);
+                        AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::Press(
+                            pos,
+                        ))
+                    } else {
+                        AgentBannerContactRouting::ConsumeLocally(
+                            AgentBannerLocalPointer::SwallowOnly,
+                        )
+                    }
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+            AgentBannerTouchEvent::Motion { finger_id, pos } => {
+                if self.agent_banner_fingers.contains(&finger_id) {
+                    if self.agent_banner_primary_finger == Some(finger_id) {
+                        AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::Move(
+                            pos,
+                        ))
+                    } else {
+                        AgentBannerContactRouting::ConsumeLocally(
+                            AgentBannerLocalPointer::SwallowOnly,
+                        )
+                    }
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+            AgentBannerTouchEvent::Up { finger_id, pos } => {
+                if let Some(idx) = self
+                    .agent_banner_fingers
+                    .iter()
+                    .position(|&id| id == finger_id)
+                {
+                    self.agent_banner_fingers.swap_remove(idx);
+                    if self.agent_banner_primary_finger == Some(finger_id) {
+                        self.agent_banner_primary_finger = None;
+                        AgentBannerContactRouting::ConsumeLocally(
+                            AgentBannerLocalPointer::Release {
+                                pos,
+                                pointer_gone: true,
+                            },
+                        )
+                    } else {
+                        AgentBannerContactRouting::ConsumeLocally(
+                            AgentBannerLocalPointer::SwallowOnly,
+                        )
+                    }
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+            AgentBannerTouchEvent::Canceled { finger_id } => {
+                if let Some(idx) = self
+                    .agent_banner_fingers
+                    .iter()
+                    .position(|&id| id == finger_id)
+                {
+                    self.agent_banner_fingers.swap_remove(idx);
+                    if self.agent_banner_primary_finger == Some(finger_id) {
+                        self.agent_banner_primary_finger = None;
+                        AgentBannerContactRouting::ConsumeLocally(
+                            AgentBannerLocalPointer::PointerGone,
+                        )
+                    } else {
+                        AgentBannerContactRouting::ConsumeLocally(
+                            AgentBannerLocalPointer::SwallowOnly,
+                        )
+                    }
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+        }
+    }
+
+    fn has_banner_pen_button(&self, pen_id: u32) -> bool {
+        self.agent_banner_pen_buttons
+            .iter()
+            .any(|&(id, _)| id == pen_id)
+    }
+
+    /// Bitmask of `SDL_PenInputFlags` owned locally by the MCP agent banner for `pen_id`
+    /// (locally held barrel buttons and any locally owned tip press).
+    pub(crate) fn agent_banner_pen_local_mask(&self, pen_id: u32) -> u32 {
+        let mut mask = 0u32;
+        if self.agent_banner_pens.contains(&pen_id) {
+            mask |= SDL_PEN_INPUT_DOWN.0;
+        }
+        for &(id, button) in &self.agent_banner_pen_buttons {
+            if id == pen_id && (1..=29).contains(&button) {
+                mask |= 1u32 << button;
+            }
+        }
+        mask
+    }
+
+    /// Returns `event` with any banner-owned pen button/tip flags masked out of `pen_state`
+    /// before forwarding to `streaming.handle` / `touch.rs`, so mixed remote+local pen sequences
+    /// never leak locally owned barrel buttons to the remote PC.
+    pub(crate) fn mask_forwarded_pen_event(&self, event: &SDL_Event) -> SDL_Event {
+        // SAFETY: `event.r#type` is the common leading field of `SDL_Event`.
+        let kind = SDL_EventType(unsafe { event.r#type });
+        if !matches!(
+            kind,
+            SDL_EVENT_PEN_MOTION
+                | SDL_EVENT_PEN_DOWN
+                | SDL_EVENT_PEN_UP
+                | SDL_EVENT_PEN_AXIS
+                | SDL_EVENT_PEN_BUTTON_DOWN
+                | SDL_EVENT_PEN_BUTTON_UP
+        ) {
+            return *event;
+        }
+        let mut masked = *event;
+        // SAFETY: each branch accesses only the union member matching `kind`.
+        unsafe {
+            match kind {
+                SDL_EVENT_PEN_MOTION => {
+                    let mask = self.agent_banner_pen_local_mask(masked.pmotion.which.0);
+                    masked.pmotion.pen_state =
+                        SDL_PenInputFlags(masked.pmotion.pen_state.0 & !mask);
+                }
+                SDL_EVENT_PEN_DOWN | SDL_EVENT_PEN_UP => {
+                    let mask = self.agent_banner_pen_local_mask(masked.ptouch.which.0);
+                    masked.ptouch.pen_state = SDL_PenInputFlags(masked.ptouch.pen_state.0 & !mask);
+                }
+                SDL_EVENT_PEN_AXIS => {
+                    let mask = self.agent_banner_pen_local_mask(masked.paxis.which.0);
+                    masked.paxis.pen_state = SDL_PenInputFlags(masked.paxis.pen_state.0 & !mask);
+                }
+                SDL_EVENT_PEN_BUTTON_DOWN | SDL_EVENT_PEN_BUTTON_UP => {
+                    let mask = self.agent_banner_pen_local_mask(masked.pbutton.which.0);
+                    masked.pbutton.pen_state =
+                        SDL_PenInputFlags(masked.pbutton.pen_state.0 & !mask);
+                }
+                _ => {}
+            }
+        }
+        masked
+    }
+
+    /// Pure stylus-routing decision for native SDL3 pen events (`SDL_EVENT_PEN_*`). Tracks
+    /// banner-owned pen strokes and barrel buttons starting inside `agent_banner_rect` and
+    /// consumes hover/press/motion/axis/button/release locally so stylus input on the banner
+    /// never reaches `input.rs` or the remote PC, while preserving remote proximity-out cleanup.
+    pub(crate) fn route_agent_banner_pen(
+        &mut self,
+        event: AgentBannerPenEvent,
+    ) -> AgentBannerContactRouting {
+        let rect = self.agent_banner_rect;
+        match event {
+            AgentBannerPenEvent::ProximityIn { .. } => AgentBannerContactRouting::PassToStream,
+            AgentBannerPenEvent::ProximityOut { pen_id } => {
+                let mut cleared_local = false;
+                if let Some(idx) = self.agent_banner_pens.iter().position(|&id| id == pen_id) {
+                    self.agent_banner_pens.swap_remove(idx);
+                    cleared_local = true;
+                }
+                let before_btns = self.agent_banner_pen_buttons.len();
+                self.agent_banner_pen_buttons
+                    .retain(|&(id, _)| id != pen_id);
+                if self.agent_banner_pen_buttons.len() != before_btns {
+                    cleared_local = true;
+                }
+                if self.agent_banner_primary_pen == Some(pen_id) {
+                    self.agent_banner_primary_pen = None;
+                    cleared_local = true;
+                }
+                // Always forward `ProximityOut` after clearing local banner tracking: `touch.rs`
+                // ignores proximity-out for purely banner-only pens it never saw, while any pen
+                // with remote hover, tip, or barrel-button state cleanly cancels remote proximity.
+                if self.agent_banner_primary_pen.is_none()
+                    && (std::mem::take(&mut self.agent_banner_pen_hovered) || cleared_local)
+                {
+                    AgentBannerContactRouting::PassToStreamAndClearHover
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+            AgentBannerPenEvent::Down { pen_id, pos } => {
+                if rect.is_some_and(|r| r.contains(pos)) {
+                    if !self.agent_banner_pens.contains(&pen_id) {
+                        self.agent_banner_pens.push(pen_id);
+                    }
+                    self.agent_banner_pen_hovered = true;
+                    if self.agent_banner_primary_pen.is_none() {
+                        self.agent_banner_primary_pen = Some(pen_id);
+                        AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::Press(
+                            pos,
+                        ))
+                    } else {
+                        AgentBannerContactRouting::ConsumeLocally(
+                            AgentBannerLocalPointer::SwallowOnly,
+                        )
+                    }
+                } else if self.has_banner_pen_button(pen_id) {
+                    if !self.agent_banner_pens.contains(&pen_id) {
+                        self.agent_banner_pens.push(pen_id);
+                    }
+                    AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::SwallowOnly)
+                } else if std::mem::take(&mut self.agent_banner_pen_hovered) {
+                    AgentBannerContactRouting::PassToStreamAndClearHover
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+            AgentBannerPenEvent::Up { pen_id, pos } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                if let Some(idx) = self.agent_banner_pens.iter().position(|&id| id == pen_id) {
+                    self.agent_banner_pens.swap_remove(idx);
+                    self.agent_banner_pen_hovered = inside;
+                    if self.agent_banner_primary_pen == Some(pen_id) {
+                        self.agent_banner_primary_pen = None;
+                        AgentBannerContactRouting::ConsumeLocally(
+                            AgentBannerLocalPointer::Release {
+                                pos,
+                                pointer_gone: !inside,
+                            },
+                        )
+                    } else {
+                        AgentBannerContactRouting::ConsumeLocally(
+                            AgentBannerLocalPointer::SwallowOnly,
+                        )
+                    }
+                } else if std::mem::take(&mut self.agent_banner_pen_hovered) {
+                    AgentBannerContactRouting::PassToStreamAndClearHover
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+            AgentBannerPenEvent::Motion {
+                pen_id,
+                pos,
+                tip_down,
+            } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                if self.agent_banner_pens.contains(&pen_id) {
+                    self.agent_banner_pen_hovered = inside;
+                    if self.agent_banner_primary_pen == Some(pen_id) {
+                        AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::Move(
+                            pos,
+                        ))
+                    } else {
+                        AgentBannerContactRouting::ConsumeLocally(
+                            AgentBannerLocalPointer::SwallowOnly,
+                        )
+                    }
+                } else if tip_down {
+                    // External remote stroke started outside the banner: never steal mid-stroke
+                    // even if a barrel button was pressed on the banner (local button bits are
+                    // masked out on the forwarded event).
+                    if std::mem::take(&mut self.agent_banner_pen_hovered) {
+                        AgentBannerContactRouting::PassToStreamAndClearHover
+                    } else {
+                        AgentBannerContactRouting::PassToStream
+                    }
+                } else if self.has_banner_pen_button(pen_id) {
+                    self.agent_banner_pen_hovered = inside;
+                    AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::SwallowOnly)
+                } else if inside {
+                    self.agent_banner_pen_hovered = true;
+                    AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::Move(pos))
+                } else if std::mem::take(&mut self.agent_banner_pen_hovered) {
+                    AgentBannerContactRouting::PassToStreamAndClearHover
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+            AgentBannerPenEvent::Axis {
+                pen_id,
+                pos,
+                tip_down,
+            } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                if self.agent_banner_pens.contains(&pen_id) {
+                    AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::SwallowOnly)
+                } else if tip_down {
+                    AgentBannerContactRouting::PassToStream
+                } else if self.has_banner_pen_button(pen_id) || inside {
+                    AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::SwallowOnly)
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+            AgentBannerPenEvent::ButtonDown {
+                pen_id,
+                pos,
+                button,
+            } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                if inside
+                    || self.agent_banner_pens.contains(&pen_id)
+                    || self.has_banner_pen_button(pen_id)
+                {
+                    if !self.agent_banner_pen_buttons.contains(&(pen_id, button)) {
+                        self.agent_banner_pen_buttons.push((pen_id, button));
+                    }
+                    AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::SwallowOnly)
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+            AgentBannerPenEvent::ButtonUp { pen_id, button, .. } => {
+                if let Some(idx) = self
+                    .agent_banner_pen_buttons
+                    .iter()
+                    .position(|&b| b == (pen_id, button))
+                {
+                    self.agent_banner_pen_buttons.swap_remove(idx);
+                    AgentBannerContactRouting::ConsumeLocally(AgentBannerLocalPointer::SwallowOnly)
+                } else {
+                    AgentBannerContactRouting::PassToStream
+                }
+            }
+        }
+    }
+
+    /// Pure pointer-routing decision for stream mouse events while the MCP agent banner is
+    /// visible. Consumes hover, wheel, and the entire press-to-release sequence initiated inside
+    /// `agent_banner_rect` locally without leaking clicks to the floating orb, curtain, or stream.
+    pub(crate) fn route_agent_banner_mouse(
+        &mut self,
+        event: AgentBannerMouseEvent,
+    ) -> AgentBannerPointerRouting {
+        let rect = self.agent_banner_rect;
+        match event {
+            AgentBannerMouseEvent::ButtonDown { pos, button } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                if inside || self.agent_banner_pointer_active {
+                    if !self.agent_banner_pointer_buttons.contains(&button) {
+                        self.agent_banner_pointer_buttons.push(button);
+                    }
+                    self.agent_banner_pointer_active = true;
+                    self.agent_banner_hovered = inside;
+                    AgentBannerPointerRouting::ConsumeLocally
+                } else if std::mem::take(&mut self.agent_banner_hovered) {
+                    AgentBannerPointerRouting::PassToStreamAndClearHover
+                } else {
+                    AgentBannerPointerRouting::PassToStream
+                }
+            }
+            AgentBannerMouseEvent::ButtonUp { pos, button } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                if let Some(idx) = self
+                    .agent_banner_pointer_buttons
+                    .iter()
+                    .position(|&held| held == button)
+                {
+                    self.agent_banner_pointer_buttons.swap_remove(idx);
+                    self.agent_banner_pointer_active =
+                        !self.agent_banner_pointer_buttons.is_empty();
+                    self.agent_banner_hovered = inside;
+                    AgentBannerPointerRouting::ConsumeLocally
+                } else if !self.agent_banner_pointer_active
+                    && std::mem::take(&mut self.agent_banner_hovered)
+                {
+                    AgentBannerPointerRouting::PassToStreamAndClearHover
+                } else {
+                    // A different local button must not steal a remote release.
+                    AgentBannerPointerRouting::PassToStream
+                }
+            }
+            AgentBannerMouseEvent::Motion { pos, buttons_down } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                if self.agent_banner_pointer_active {
+                    if !buttons_down {
+                        self.agent_banner_pointer_buttons.clear();
+                        self.agent_banner_pointer_active = false;
+                        if inside {
+                            self.agent_banner_hovered = true;
+                            AgentBannerPointerRouting::ConsumeLocally
+                        } else {
+                            self.agent_banner_hovered = false;
+                            AgentBannerPointerRouting::PassToStreamAndClearHover
+                        }
+                    } else {
+                        self.agent_banner_hovered = inside;
+                        AgentBannerPointerRouting::ConsumeLocally
+                    }
+                } else if buttons_down {
+                    // External drag started on the remote stream crossing over the banner:
+                    // never steal it mid-drag so the remote game never gets stuck buttons.
+                    if std::mem::take(&mut self.agent_banner_hovered) {
+                        AgentBannerPointerRouting::PassToStreamAndClearHover
+                    } else {
+                        AgentBannerPointerRouting::PassToStream
+                    }
+                } else if inside {
+                    self.agent_banner_hovered = true;
+                    AgentBannerPointerRouting::ConsumeLocally
+                } else if std::mem::take(&mut self.agent_banner_hovered) {
+                    AgentBannerPointerRouting::PassToStreamAndClearHover
+                } else {
+                    AgentBannerPointerRouting::PassToStream
+                }
+            }
+            AgentBannerMouseEvent::Wheel { pos } => {
+                let inside = rect.is_some_and(|r| r.contains(pos));
+                if inside || self.agent_banner_pointer_active {
+                    self.agent_banner_hovered = inside;
+                    AgentBannerPointerRouting::ConsumeLocally
+                } else if std::mem::take(&mut self.agent_banner_hovered) {
+                    AgentBannerPointerRouting::PassToStreamAndClearHover
+                } else {
+                    AgentBannerPointerRouting::PassToStream
+                }
+            }
+        }
     }
 }
 
@@ -219,32 +1426,44 @@ pub(crate) fn kms_display_hdr(_window: *mut SDL_Window) -> bool {
 /// Loads stream-overlay fonts while preserving every non-Latin fallback script already active in
 /// `ctx` (from the launcher) and unioning any scripts present in `app_name` / `host_name` so
 /// entering or leaving a stream never wipes fallback fonts or rebuilds the font atlas.
-pub(crate) fn ensure_overlay_fonts(ctx: &egui::Context, lang: strings::Lang, app_name: &str, host_name: &str) {
+#[cfg(test)]
+pub(crate) fn ensure_overlay_fonts(
+    ctx: &egui::Context,
+    lang: strings::Lang,
+    app_name: &str,
+    host_name: &str,
+) {
     let mut scripts = theme::ScriptSet::current(ctx);
     scripts.merge(theme::ScriptSet::from_text(app_name));
     scripts.merge(theme::ScriptSet::from_text(host_name));
     theme::fonts_for_scripts(ctx, lang, scripts);
 }
 
-pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mut SDL_Renderer, s: &mut Streaming, overlay: &mut StreamOverlay, pads: &mut Gamepads, shortcuts: &mut shortcuts::Shortcuts) -> bool {
+pub(crate) fn draw_overlay(
+    gui: &mut Gui,
+    window: *mut SDL_Window,
+    renderer: *mut SDL_Renderer,
+    s: &mut Streaming,
+    overlay: &mut StreamOverlay,
+    pads: &mut Gamepads,
+    shortcuts: &mut shortcuts::Shortcuts,
+) -> bool {
     // Glass holds nothing while a stream plays, and draws no live blur over its video.
     gui.set_over_video(true);
-    // A stream started from the command line never drew the launcher, which loads these too.
-    ensure_overlay_fonts(&gui.ctx, strings::current(), &s.facts.app_name, &s.facts.host_name);
-    gui.follow_overlay_zoom(window, s.menu_visible, overlay.ui_zoom, overlay.control_center_scale);
-    s.mobile.ui_zoom_factor = gui.ctx.zoom_factor().max(0.1);
-    ui::safe_area::set_mobile_context(
-        &gui.ctx,
-        startup::mobile_context_with_info(window, gui.ctx.zoom_factor(), overlay.cached_ios_info),
-    );
     let mut shortcuts_changed = false;
     // While the game is paused on the PC, its line shows where a toast does.
-    let toast = s.toast.as_ref().map(|(t, _)| t.clone()).or_else(|| s.quick_suspend.banner().map(str::to_owned));
+    let toast = s
+        .toast
+        .as_ref()
+        .map(|(t, _)| t.clone())
+        .or_else(|| s.quick_suspend.banner().map(str::to_owned));
     let input_only = s.facts.role == nightjar_core::http::AppRole::InputOnly;
     let small_stream = s.small_stream_input_only();
     let mic_only = s.mic_only();
-    if !s.menu_visible {
-        s.settle_bitrate_slider(nightjar_desktop_ui::stream_overlay_widgets::take_pending_bitrate_slider(&gui.ctx));
+    if !s.menu_visible && overlay.menu_was_visible {
+        s.settle_bitrate_slider(
+            nightjar_desktop_ui::stream_overlay_widgets::take_pending_bitrate_slider(&gui.ctx),
+        );
     }
     if s.menu_visible || !s.is_focused() {
         let mut released = Vec::new();
@@ -259,22 +1478,18 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
     }
     let curtain = s.curtain_view();
     let osc_visible = cfg!(target_os = "ios")
-        && nightjar_policy::onscreen_pad::should_show_onscreen_pad(
-            s.settings.show_onscreen_controls,
-            s.settings.osc_auto_hide,
-            s.settings.osc_only_l3_r3,
-            pads.connected_count() > 0,
-        )
-        && s.sends_controllers()
+        && s.onscreen_pad_shown(pads)
         && !s.menu_visible
         && curtain.is_none()
         && !mic_only
-        && !overlay.osc_editor.active;
+        && !overlay.osc_editor.active
+        && !overlay.pc_keyboard.visible;
     if s.mobile.osc_was_active && !osc_visible {
         s.release_virtual_pad(pads);
     }
     s.mobile.osc_was_active = osc_visible;
     let floating_orb_shown = !overlay.osc_editor.active
+        && !overlay.pc_keyboard.visible
         && ui::stream_hud::floating_button_visible_for(
             cfg!(target_os = "ios"),
             s.floating_button_enabled(),
@@ -289,13 +1504,35 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         overlay.floating_orb.last_rect = None;
         overlay.floating_orb_finger = None;
     }
-    if !s.overlay_visible && toast.is_none() && !input_only && !s.menu_visible
+    let agent_banner_shown = overlay.agent_banner_visible();
+    if !agent_banner_shown {
+        overlay.agent_banner_rect = None;
+        if overlay.clear_agent_banner_hover() {
+            gui.pointer_gone();
+        }
+    }
+    let radial_visible =
+        overlay.radial_wheel.is_overlay_visible() && !s.menu_visible && curtain.is_none();
+    let audio_muted_badge = !s.menu_visible && s.local_audio_available() && s.stream_muted();
+    s.set_interactive_hud_visible(
+        overlay.pc_keyboard.visible || radial_visible,
+        agent_banner_shown,
+    );
+    let has_sw_fallback = s.decoder_fallback_notice().is_some();
+    if !s.overlay_visible
+        && toast.is_none()
+        && !has_sw_fallback
+        && !input_only
+        && !s.menu_visible
         && curtain.is_none()
         && !mic_only
         && !floating_orb_shown
         && !osc_visible
         && !overlay.osc_editor.active
         && !overlay.pc_keyboard.visible
+        && !agent_banner_shown
+        && !radial_visible
+        && !audio_muted_badge
     {
         if std::mem::take(&mut overlay.menu_was_visible) {
             gui.platform(window, &egui::PlatformOutput::default());
@@ -306,12 +1543,71 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         s.kms_overlay_hidden();
         return false;
     }
+    if s.menu_visible {
+        // The Control Center's rows name their keys only with a keyboard in hand, as the launcher's.
+        nightjar_desktop_ui::menu_style::set_keys_named(&gui.ctx, overlay.input.names_keys());
+        // The tiles' buttons as the controllers in hand label them, none without one.
+        nightjar_desktop_ui::stream_menu::set_pad_style(
+            &gui.ctx,
+            (pads.connected_count() > 0)
+                .then(|| glyphs::Style::of_brands(pads.pads.iter().map(gamepad::Pad::brand))),
+        );
+    }
+    // A stream started from the command line never drew the launcher, which loads these too.
+    overlay.ensure_fonts(
+        &gui.ctx,
+        strings::current(),
+        &s.facts.app_name,
+        &s.facts.host_name,
+    );
+    let zoom_key = (
+        s.menu_visible,
+        overlay.ui_zoom,
+        overlay.control_center_scale,
+    );
+    if std::mem::take(&mut overlay.zoom_dirty) || overlay.zoom_key != Some(zoom_key) {
+        let zoom = gui.follow_overlay_zoom(
+            window,
+            s.menu_visible,
+            overlay.ui_zoom,
+            overlay.control_center_scale,
+        );
+        overlay.zoom_key = Some(zoom_key);
+        overlay.cached_zoom_factor = Some(zoom);
+        s.mobile.ui_zoom_factor = zoom.max(0.1);
+    } else if let Some(zoom) = overlay.cached_zoom_factor {
+        s.mobile.ui_zoom_factor = zoom.max(0.1);
+    }
+    let mobile_ctx = if cfg!(any(target_os = "ios", target_os = "tvos")) {
+        let zoom = overlay
+            .cached_zoom_factor
+            .unwrap_or_else(|| gui.ctx.zoom_factor());
+        startup::mobile_context_with_info(window, zoom, overlay.cached_ios_info)
+    } else {
+        ui::safe_area::MobileContext::default()
+    };
+    // iPhone Duo: folding changes the screen's insets a moment after its size, and takes the focus
+    // for a moment, which hides the orb and forgets its place. Neither shows in the digest: without
+    // a pass of its own the orb was painted again from before, and its taps went to the PC.
+    let duo_moved = mobile_ctx.duo.is_some()
+        && (overlay.mobile_context_set != Some(mobile_ctx)
+            || overlay.floating_orb.lost_its_place(floating_orb_shown));
+    if overlay.mobile_context_set != Some(mobile_ctx) {
+        ui::safe_area::set_mobile_context(&gui.ctx, mobile_ctx);
+        overlay.mobile_context_set = Some(mobile_ctx);
+    }
     let mode = s.overlay_mode;
-    let (anchor, offset) = overlay_anchor(s.overlay_corner);
+    // iPhone Duo's outer screen has its camera in a corner; other devices keep the overlay's place.
+    let clear_of = if ios_bridge::known_foldable() {
+        mobile_ctx.safe
+    } else {
+        ui::safe_area::SafeAreaInsets::ZERO
+    };
+    let (anchor, offset) = overlay_anchor(s.overlay_corner, clear_of);
     let visible = s.overlay_visible;
-    let title = format!("{} · {}", s.facts.app_name, s.facts.host_name);
-    // Screen readers get the menu and the Remote Input screen, not every frame of the overlay.
-    gui.set_readable(s.menu_visible || input_only);
+    let _ = overlay.formatted_title(&s.facts.app_name, &s.facts.host_name);
+    // Screen readers get the menu, PC keyboard, Radial Wheel, and Remote Input screen, not every stats frame.
+    gui.set_readable(s.menu_visible || input_only || overlay.pc_keyboard.visible || radial_visible);
     // The menu and the screens that take input always run egui. The overlay repaints the shapes it
     // drew while what it shows is unchanged: its lines change once a second, not every present.
     let live = s.menu_visible
@@ -320,25 +1616,42 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         || curtain.is_some()
         || overlay.floating_orb.dragging
         || overlay.osc_editor.active
-        || overlay.pc_keyboard.visible;
-    let compact_device_line = (s.overlay_visible
+        || overlay.pc_keyboard.visible
+        || agent_banner_shown
+        || radial_visible;
+    let compact_device_key = (s.overlay_visible
         && mode == config::OverlayMode::Compact
         && s.compact_overlay_device_info()
         && !s.overlay.compact.text.is_empty())
-    .then(|| compact_with_device_info(s));
+    .then(|| {
+        (
+            stream::overlay::battery_percent(),
+            crate::startup::local_clock_hh_mm().map(|(_, bytes)| bytes),
+        )
+    });
     let digest = overlay_digest(
         s,
         mode,
         live,
-        &title,
+        overlay.overlay_revision,
+        overlay.cached_title_str(),
         toast.as_deref(),
         gui.surface(window, renderer),
-        compact_device_line.as_ref(),
+        compact_device_key,
         floating_orb_shown,
         (overlay.floating_orb.norm_x, overlay.floating_orb.norm_y),
         osc_visible,
+        overlay.agent_hud.as_ref(),
+        overlay.agent_feed_open,
+        audio_muted_badge,
     );
-    if !gui::overlay_must_run(gui.overlay_shown(), digest, live, gui.input_pending(), gui.animating()) {
+    if !gui::overlay_must_run(
+        gui.overlay_shown(),
+        digest,
+        live || duo_moved,
+        gui.input_pending(),
+        gui.animating(),
+    ) {
         if std::mem::take(&mut overlay.menu_was_visible) {
             gui.platform(window, &egui::PlatformOutput::default());
         }
@@ -349,6 +1662,12 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         }
         return false;
     }
+    let compact_device_line = compact_device_key.map(|(battery, clock)| {
+        overlay
+            .compact_with_device_info_cached(&s.overlay.compact, battery, clock)
+            .clone()
+    });
+    let title = overlay.cached_title_str().to_owned();
     let output = gui.run(window, renderer, |ui| {
         let ctx = ui.ctx().clone();
         // The curtain in the root layer, opaque over the picture; the menu and the toasts draw over it.
@@ -374,11 +1693,22 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         // The prompts of a stream without a picture stand on the HUD's surface, as the statistics do.
         if mic_only {
             ui::stream_hud::prompt(&ctx, "mic-only", |ui| {
-                ui::stream_hud::heading(ui, tr(mic_only_title(s.microphone_muted, s.microphone_unavailable, s.microphone_busy())));
+                ui::stream_hud::heading(
+                    ui,
+                    tr(mic_only_title(
+                        s.microphone_muted,
+                        s.microphone_unavailable,
+                        s.microphone_busy(),
+                    )),
+                );
                 ui::stream_hud::line(ui, &s.facts.host_name);
                 ui.horizontal(|ui| {
                     // Unmuting also tries an unavailable microphone again.
-                    let mute = if s.microphone_muted { tr("Unmute") } else { tr("Mute") };
+                    let mute = if s.microphone_muted {
+                        tr("Unmute")
+                    } else {
+                        tr("Mute")
+                    };
                     if ui.button(mute).clicked() {
                         let muted = !s.microphone_muted;
                         s.mute_microphone(muted, pads);
@@ -398,8 +1728,17 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
                     ui::stream_hud::line(ui, &trf("{} disconnects", &[&keys.text()]));
                 }
                 if small_stream {
-                    let mbps = format!("{:.1}", f64::from(nightjar_policy::launch::estimated_kbps()) / 1000.0);
-                    ui::stream_hud::line(ui, &trf("The PC still streams small video (about {} Mbit/s); it isn’t shown.", &[&mbps]));
+                    let mbps = format!(
+                        "{:.1}",
+                        f64::from(nightjar_policy::launch::estimated_kbps()) / 1000.0
+                    );
+                    ui::stream_hud::line(
+                        ui,
+                        &trf(
+                            "The PC still streams small video (about {} Mbit/s); it isn’t shown.",
+                            &[&mbps],
+                        ),
+                    );
                 }
             });
         }
@@ -409,9 +1748,18 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
             let hints = overlay.hints;
             let mut outcome = session_ui::Outcome::Stay;
             if let Some(mut page) = overlay.session_page.take() {
-                control_center::show_page(&ctx, s, overlay, pads, shortcuts.data.len(), tr("Session and graphics"), &title, |ui| {
-                    outcome = session_ui::show(ui, &mut page, &lines, hints);
-                });
+                control_center::show_page(
+                    &ctx,
+                    s,
+                    overlay,
+                    pads,
+                    shortcuts.data.len(),
+                    tr("Session and graphics"),
+                    &title,
+                    |ui| {
+                        outcome = session_ui::show(ui, &mut page, &lines, hints);
+                    },
+                );
                 overlay.session_page = Some(page);
             }
             match outcome {
@@ -421,60 +1769,133 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
                 session_ui::Outcome::Back => {
                     overlay.close_session_page(s);
                     // Back on the module's page, the card that opened this one has the focus again.
-                    overlay.center.restore_focus(&ctx);
+                    overlay.menu.center.restore_focus(&ctx);
                 }
-                session_ui::Outcome::Disconnect | session_ui::Outcome::Leave => s.exit = Some(Exit::User),
+                session_ui::Outcome::Disconnect | session_ui::Outcome::Leave => {
+                    s.exit = Some(Exit::User)
+                }
             }
         }
         if s.menu_visible && overlay.session_page.is_none() && s.shortcut_sheet.is_some() {
             let from_menu = s.shortcut_sheet == Some(stream::Sheet::FromMenu);
             let style = glyphs::Style::of_brands(pads.pads.iter().map(gamepad::Pad::brand));
             let offered = s.controller_mouse_offered(pads);
-            let (quit, menu, back_opens) = (pads.quit_combo(), pads.menu_combo(), pads.back_opens_menu());
+            let (quit, menu, back_opens) =
+                (pads.quit_combo(), pads.menu_combo(), pads.back_opens_menu());
             let mut back = false;
-            control_center::show_page(&ctx, s, overlay, pads, shortcuts.data.len(), tr("Shortcuts & help"), &title, |ui| {
-                back = menu_style::sheet(ui, style, quit, menu, back_opens, offered, from_menu);
-            });
+            control_center::show_page(
+                &ctx,
+                s,
+                overlay,
+                pads,
+                shortcuts.data.len(),
+                tr("Shortcuts & help"),
+                &title,
+                |ui| {
+                    back = menu_style::sheet(ui, style, quit, menu, back_opens, offered, from_menu);
+                },
+            );
             if back {
                 s.close_shortcut_sheet(window, pads);
                 if from_menu {
-                    overlay.center.restore_focus(&ctx);
+                    overlay.menu.center.restore_focus(&ctx);
                 }
             }
         } else if s.menu_visible && overlay.session_page.is_none() {
             let renderer_name = sdl::renderer_name(renderer);
-            shortcuts_changed |= control_center::show(&ctx, window, &renderer_name, s, overlay, pads, shortcuts, &title);
-        } else {
-            s.settle_bitrate_slider(nightjar_desktop_ui::stream_overlay_widgets::take_pending_bitrate_slider(&ctx));
+            shortcuts_changed |= control_center::show(
+                &ctx,
+                window,
+                &renderer_name,
+                s,
+                overlay,
+                pads,
+                shortcuts,
+                &title,
+            );
+        } else if overlay.menu_was_visible {
+            s.settle_bitrate_slider(
+                nightjar_desktop_ui::stream_overlay_widgets::take_pending_bitrate_slider(&ctx),
+            );
         }
         // The HUD: shapes on `SURFACE_HUD_*`, no blur and no shadow, under the Control Center.
         if visible {
             let stats = if mode == config::OverlayMode::Micro {
                 let line = &s.overlay.micro;
-                ui::stream_hud::Stats::Micro { mark: line.health.glyph(), health: stream::overlay::health_rgb(line.health), text: &line.text, notice: s.overlay.notice.as_deref() }
+                ui::stream_hud::Stats::Micro {
+                    mark: line.health.glyph(),
+                    health: stream::overlay::health_rgb(line.health),
+                    text: &line.text,
+                    notice: s.overlay.notice.as_deref(),
+                }
             } else if mode == config::OverlayMode::Compact {
                 let line = compact_device_line.as_ref().unwrap_or(&s.overlay.compact);
-                ui::stream_hud::Stats::Compact { mark: line.health.glyph(), health: stream::overlay::health_rgb(line.health), text: &line.text, notice: s.overlay.notice.as_deref() }
+                ui::stream_hud::Stats::Compact {
+                    mark: line.health.glyph(),
+                    health: stream::overlay::health_rgb(line.health),
+                    text: &line.text,
+                    notice: s.overlay.notice.as_deref(),
+                }
             } else {
-                ui::stream_hud::Stats::Lines { title: &title, lines: s.overlay.lines(mode) }
+                ui::stream_hud::Stats::Lines {
+                    title: &title,
+                    lines: s.overlay.lines(mode),
+                }
             };
-            let (panel, text) = (nightjar_policy::overlay::panel_alpha(s.overlay_opacity), nightjar_policy::overlay::text_alpha(s.overlay_opacity));
+            let (panel, text) = (
+                nightjar_policy::overlay::panel_alpha(s.overlay_opacity),
+                nightjar_policy::overlay::text_alpha(s.overlay_opacity),
+            );
+            // iPhone Duo standing half open: off the picture too, in the middle under the menu button.
+            let pane = ui::safe_area::duo(&ctx).and_then(|duo| duo.lower_pane(ctx.content_rect()));
+            let (anchor, offset) = pane.map_or((anchor, offset), |pane| {
+                (
+                    egui::Align2::CENTER_TOP,
+                    egui::vec2(0.0, pane.top() + ui::stream_hud::LOWER_PANE_STATS),
+                )
+            });
             ui::stream_hud::stats_at(&ctx, anchor, offset, stats, panel, text);
         }
         if let Some(text) = &toast {
             ui::stream_hud::toast(&ctx, text);
         }
+        if !s.menu_visible
+            && let Some(notice) = s.decoder_fallback_notice()
+        {
+            ui::stream_hud::sw_decode_badge(&ctx, notice);
+        }
+        if audio_muted_badge {
+            stream_muted_badge(&ctx, if has_sw_fallback { -54.0 } else { -16.0 });
+        }
+        if let Some(hud) = &overlay.agent_hud {
+            let (action, rect) = ui::stream_hud::agent_banner_with_rect(
+                &ctx,
+                hud,
+                &mut overlay.agent_feed_open,
+                12.0,
+            );
+            overlay.agent_banner_rect = rect;
+            if let Some(action) = action {
+                overlay.pending_agent_action = Some(action);
+            }
+        } else {
+            overlay.agent_banner_rect = None;
+        }
         if osc_visible || overlay.osc_editor.active {
             let screen = ctx.content_rect();
             let safe = ui::safe_area::safe_area(&ctx);
+            // iPhone Duo standing half open: below the fold, off the picture, where touches look
+            // for them too (`MobileRuntime::controls_pane`).
+            let pane = ui::safe_area::duo(&ctx).and_then(|duo| duo.lower_pane(screen));
             let usable = safe.inset_rect(screen);
+            let usable = pane.map_or(usable, |pane| usable.intersect(pane));
             let bounds = nightjar_policy::onscreen_pad::PadBounds {
                 x: usable.left(),
                 y: usable.top(),
                 w: usable.width().max(1.0),
                 h: usable.height().max(1.0),
             };
-            let portrait = screen.height() > screen.width();
+            let portrait = screen.height() > screen.width() && pane.is_none();
             let global_scale = (s.settings.osc_scale.clamp(60, 160) as f32) / 100.0;
             let face_style = match s.settings.emulated_controller.as_str() {
                 "ps4" | "ps5" | "playstation" => ui::onscreen_pad::FaceGlyphStyle::PlayStation,
@@ -512,6 +1933,9 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
                 }
             } else {
                 let layout = s.mobile.active_layout(portrait);
+                if let Some(pane) = pane {
+                    ui::onscreen_pad::draw_deck(&ctx, pane);
+                }
                 ui::onscreen_pad::draw_overlay(
                     &ctx,
                     bounds,
@@ -525,7 +1949,12 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
                 );
             }
         }
-        if overlay.pc_keyboard.visible {
+        if overlay.pc_keyboard.visible && !s.menu_visible && curtain.is_none() {
+            overlay.pc_keyboard.pad_style = match overlay.input {
+                input_source::InputSource::Pad(style) => Some(style),
+                _ => None,
+            };
+            overlay.pc_keyboard.swap_face_buttons = pads.swap_face_buttons;
             let events = ui::pc_keyboard::draw(&ctx, &mut overlay.pc_keyboard);
             if !events.is_empty() {
                 let keys: Vec<(u16, bool, u8, u8)> = events
@@ -533,6 +1962,28 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
                     .map(|ev| (ev.vk, ev.down, ev.modifiers, ev.flags))
                     .collect();
                 s.send_pc_keys(&keys);
+            }
+        }
+        if radial_visible {
+            let now_ms = overlay.radial_now_ms();
+            let view = ui::radial_wheel::View {
+                state: overlay.radial_wheel,
+                now_ms,
+                toggles: ui::radial_wheel::WheelToggles {
+                    controller_mouse_active: pads.mouse_active(),
+                    virtual_keyboard_visible: overlay.pc_keyboard.visible,
+                    stats_overlay_visible: s.overlay_visible,
+                    dvr_available: s.dvr_menu().is_some_and(|entries| entries[0].enabled),
+                    mic_available: s.microphone_available(),
+                    mic_muted: s.microphone_muted,
+                },
+                input: overlay.input,
+                pad_style: overlay.radial_wheel_pad_style,
+                swap_face_buttons: pads.swap_face_buttons,
+            };
+            let radial_action = ui::radial_wheel::draw(&ctx, &view);
+            if radial_action != ui::radial_wheel::Action::None {
+                overlay.pending_radial_action = Some(radial_action);
             }
         }
         if floating_orb_shown
@@ -549,7 +2000,7 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         gui.pointer_gone();
         s.needs_redraw = true;
     }
-    if s.menu_visible || overlay.menu_was_visible {
+    if s.menu_visible || overlay.menu_was_visible || overlay.pc_keyboard.visible || radial_visible {
         gui.platform(window, &output.platform_output);
     }
     if std::mem::take(&mut overlay.open_soft_keyboard) {
@@ -560,7 +2011,9 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
         // egui ran (input, layout and the pointer stay live), but the software canvas repaints
         // only when the shapes changed: an open, untouched menu keeps the plane's buffer.
         let keeps = s.kms_overlay_keeps_frame();
-        if gui.overlay_paint_unchanged(renderer, output, digest, keeps, || s.kms_clear_overlay_canvas()) {
+        if gui.overlay_paint_unchanged(renderer, output, digest, keeps, || {
+            s.kms_clear_overlay_canvas()
+        }) {
             s.kms_overlay_drawn(gui.overlay_bounds());
         }
     } else {
@@ -571,33 +2024,32 @@ pub(crate) fn draw_overlay(gui: &mut Gui, window: *mut SDL_Window, renderer: *mu
     shortcuts_changed
 }
 
-fn compact_with_device_info(s: &Streaming) -> stream::overlay::Compact {
-    let clock = crate::startup::local_clock_hh_mm();
-    s.overlay.compact.with_device_info(
-        stream::overlay::battery_percent(),
-        (!clock.is_empty()).then_some(clock.as_str()),
-    )
-}
-
-/// Digests what the overlay pass draws: the stream's overlay state, the title and toast, the
-/// language, the size and scale it draws at (`surface`) and whether a live screen is up. Equal
-/// digests draw the same shapes, so `gui::overlay_must_run` can repaint them.
+/// Digests what the overlay pass draws: the stream's monotonic overlay revision, the title and
+/// toast, the language, the size and scale it draws at (`surface`) and whether a live screen is
+/// up. Equal digests draw the same shapes, so `gui::overlay_must_run` can repaint them without
+/// re-hashing every stats string on every frame.
 #[allow(clippy::too_many_arguments)]
 fn overlay_digest(
     s: &Streaming,
     mode: config::OverlayMode,
     live: bool,
+    overlay_revision: u64,
     title: &str,
     toast: Option<&str>,
     surface: ((i32, i32), f32),
-    compact_line: Option<&stream::overlay::Compact>,
+    compact_device_key: Option<(Option<u8>, Option<[u8; 5]>)>,
     floating_orb_shown: bool,
     floating_orb_pos: (f32, f32),
     osc_visible: bool,
+    agent_hud: Option<&nightjar_core::http::native_api::mcp_ipc::AgentHudSnapshot>,
+    agent_feed_open: bool,
+    audio_muted_badge: bool,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     live.hash(&mut hasher);
+    audio_muted_badge.hash(&mut hasher);
+    s.mobile.controls_pane.is_some().hash(&mut hasher);
     osc_visible.hash(&mut hasher);
     if osc_visible {
         let st = s.mobile.pad_runtime.state;
@@ -625,28 +2077,40 @@ fn overlay_digest(
     surface.1.to_bits().hash(&mut hasher);
     title.hash(&mut hasher);
     toast.hash(&mut hasher);
-    for (key, value) in s.overlay.lines(mode) {
-        key.hash(&mut hasher);
-        value.hash(&mut hasher);
-    }
-    let compact = compact_line.unwrap_or(&s.overlay.compact);
-    compact.text.hash(&mut hasher);
-    std::mem::discriminant(&compact.health).hash(&mut hasher);
-    s.overlay.micro.text.hash(&mut hasher);
-    std::mem::discriminant(&s.overlay.micro.health).hash(&mut hasher);
+    overlay_revision.hash(&mut hasher);
+    compact_device_key.hash(&mut hasher);
     s.overlay_opacity.hash(&mut hasher);
-    s.overlay.notice.hash(&mut hasher);
+    s.decoder_fallback_notice().hash(&mut hasher);
+    agent_feed_open.hash(&mut hasher);
+    if let Some(hud) = agent_hud {
+        hud.active.hash(&mut hasher);
+        hud.paused.hash(&mut hasher);
+        std::mem::discriminant(&hud.state).hash(&mut hasher);
+        hud.takeover_hotkey.hash(&mut hasher);
+        (hud.cooldown_remaining_ms / 100).hash(&mut hasher);
+        hud.recent_actions.len().hash(&mut hasher);
+        if let Some(last) = hud.recent_actions.last() {
+            last.timestamp_ms.hash(&mut hasher);
+            std::mem::discriminant(&last.outcome).hash(&mut hasher);
+        }
+    }
     hasher.finish()
 }
 
-/// Where the overlay sits: its corner, 16 points in from both edges.
-pub(crate) fn overlay_anchor(corner: config::OverlayCorner) -> (egui::Align2, egui::Vec2) {
+/// Where the overlay sits: its corner, 16 points in from both edges and clear of a notch or a
+/// corner camera (`safe`).
+pub(crate) fn overlay_anchor(
+    corner: config::OverlayCorner,
+    safe: ui::safe_area::SafeAreaInsets,
+) -> (egui::Align2, egui::Vec2) {
     use config::OverlayCorner;
+    let (left, right) = (16.0 + safe.left, -16.0 - safe.right);
+    let (top, bottom) = (16.0 + safe.top, -16.0 - safe.bottom);
     match corner {
-        OverlayCorner::TopLeft => (egui::Align2::LEFT_TOP, egui::vec2(16.0, 16.0)),
-        OverlayCorner::TopRight => (egui::Align2::RIGHT_TOP, egui::vec2(-16.0, 16.0)),
-        OverlayCorner::BottomLeft => (egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, -16.0)),
-        OverlayCorner::BottomRight => (egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -16.0)),
+        OverlayCorner::TopLeft => (egui::Align2::LEFT_TOP, egui::vec2(left, top)),
+        OverlayCorner::TopRight => (egui::Align2::RIGHT_TOP, egui::vec2(right, top)),
+        OverlayCorner::BottomLeft => (egui::Align2::LEFT_BOTTOM, egui::vec2(left, bottom)),
+        OverlayCorner::BottomRight => (egui::Align2::RIGHT_BOTTOM, egui::vec2(right, bottom)),
     }
 }
 
@@ -665,10 +2129,37 @@ pub(crate) enum MenuStep {
     CloseMenu,
 }
 
+/// Escape, the pad's Back button, or the face button assigned to Back.
+pub(super) fn menu_back(event: &SDL_Event, swap: bool) -> bool {
+    // SAFETY: union members read by event type.
+    unsafe {
+        match SDL_EventType(event.r#type) {
+            SDL_EVENT_KEY_DOWN => event.key.scancode == SDL_SCANCODE_ESCAPE,
+            SDL_EVENT_GAMEPAD_BUTTON_DOWN => {
+                let back = if swap {
+                    SDL_GAMEPAD_BUTTON_SOUTH
+                } else {
+                    SDL_GAMEPAD_BUTTON_EAST
+                };
+                let button = SDL_GamepadButton(i32::from(event.gbutton.button));
+                button == back || button == SDL_GAMEPAD_BUTTON_BACK
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The step for a stream chord (`action`), Escape or B (`back`), with the menu's pages. Back acts
 /// on what is drawn: the Session page first (the sheet never draws over it), then the sheet, then
 /// a page a tile opened (`page`).
-pub(crate) fn menu_step(action: Option<Action>, back: bool, repeat: bool, sheet: bool, session_page: bool, page: bool) -> MenuStep {
+pub(crate) fn menu_step(
+    action: Option<Action>,
+    back: bool,
+    repeat: bool,
+    sheet: bool,
+    session_page: bool,
+    page: bool,
+) -> MenuStep {
     let controls = action == Some(Action::StreamControls);
     if action != Some(Action::StreamShortcuts) && !back && !controls {
         return MenuStep::Pass;
@@ -689,12 +2180,254 @@ pub(crate) fn menu_step(action: Option<Action>, back: bool, repeat: bool, sheet:
     }
 }
 
+/// Subtle zero-blur HUD badge shown while local stream audio is quick-muted and Control Center is
+/// closed so silence is never confusing.
+fn stream_muted_badge(ctx: &egui::Context, bottom_offset_y: f32) {
+    use theme::obsidian_ruby as ob;
+    let hc = theme::high_contrast();
+    let (fill, rim, ink, accent, stroke_w) = if hc {
+        (
+            egui::Color32::BLACK,
+            egui::Color32::WHITE,
+            egui::Color32::WHITE,
+            ob::HC_RUBY_TEXT,
+            2.0,
+        )
+    } else {
+        (
+            ob::SURFACE_HUD_FILL,
+            ob::SURFACE_HUD_RIM,
+            ob::SURFACE_HUD_LABEL,
+            ob::RUBY_TEXT,
+            1.0,
+        )
+    };
+    egui::Area::new(egui::Id::unique("stream-audio-muted-badge"))
+        .order(egui::Order::Foreground)
+        .interactable(false)
+        .fade_in(false)
+        .anchor(egui::Align2::LEFT_BOTTOM, egui::vec2(16.0, bottom_offset_y))
+        .show(ctx, |ui| {
+            let place = ui.painter().add(egui::Shape::Noop);
+            let frame = egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(11, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(15.0, 15.0), egui::Sense::hover());
+                        glyphs::icon(ui.painter(), icon_rect, glyphs::Icon::Speaker, accent);
+                        ui.label(
+                            egui::RichText::new(tr(strings::en("Stream audio muted")))
+                                .font(theme::semibold(theme::text::CAPTION))
+                                .color(ink),
+                        );
+                    });
+                });
+            ui.painter().set(
+                place,
+                egui::Shape::Vec(vec![
+                    egui::Shape::rect_filled(frame.response.rect, 10, fill),
+                    egui::Shape::rect_stroke(
+                        frame.response.rect,
+                        10,
+                        egui::Stroke::new(stroke_w, rim),
+                        egui::StrokeKind::Inside,
+                    ),
+                ]),
+            );
+        });
+}
+
+#[cfg(test)]
+mod banner_tests {
+    use super::*;
+
+    #[test]
+    fn mixed_mouse_releases_follow_each_press_even_when_hidden() {
+        use AgentBannerMouseEvent::{ButtonDown, ButtonUp};
+        use AgentBannerPointerRouting::{ConsumeLocally, PassToStream};
+        for hide in [false, true] {
+            let mut overlay = StreamOverlay::default();
+            let rect = egui::Rect::from_min_size(egui::pos2(10., 10.), egui::vec2(80., 30.));
+            overlay.agent_banner_rect = Some(rect);
+            let pos = rect.center();
+            assert_eq!(
+                overlay.route_agent_banner_mouse(ButtonDown {
+                    pos: egui::Pos2::ZERO,
+                    button: 1
+                }),
+                PassToStream
+            );
+            assert_eq!(
+                overlay.route_agent_banner_mouse(ButtonDown { pos, button: 2 }),
+                ConsumeLocally
+            );
+            if hide {
+                overlay.agent_banner_rect = None;
+            }
+            assert_eq!(
+                overlay.route_agent_banner_mouse(ButtonUp { pos, button: 1 }),
+                PassToStream
+            );
+            assert!(overlay.agent_banner_pointer_active);
+            assert_eq!(
+                overlay.route_agent_banner_mouse(ButtonUp { pos, button: 2 }),
+                ConsumeLocally
+            );
+            assert!(!overlay.agent_banner_pointer_active);
+        }
+    }
+
+    #[test]
+    fn mixed_pen_tip_and_barrel_releases_follow_each_press() {
+        use AgentBannerContactRouting::{ConsumeLocally, PassToStream};
+        use AgentBannerPenEvent::{ButtonDown, ButtonUp, Down, Up};
+        let mut overlay = StreamOverlay::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(10., 10.), egui::vec2(80., 30.));
+        overlay.agent_banner_rect = Some(rect);
+        let pos = rect.center();
+        let outside = egui::Pos2::ZERO;
+        let pen_id = 7;
+        assert_eq!(
+            overlay.route_agent_banner_pen(Down {
+                pen_id,
+                pos: outside
+            }),
+            PassToStream
+        );
+        assert_eq!(
+            overlay.route_agent_banner_pen(ButtonDown {
+                pen_id,
+                pos: outside,
+                button: 1
+            }),
+            PassToStream
+        );
+        assert!(matches!(
+            overlay.route_agent_banner_pen(ButtonDown {
+                pen_id,
+                pos,
+                button: 2
+            }),
+            ConsumeLocally(_)
+        ));
+        assert_eq!(
+            overlay.route_agent_banner_pen(Up { pen_id, pos }),
+            PassToStream
+        );
+        assert!(matches!(
+            overlay.route_agent_banner_pen(Down { pen_id, pos }),
+            ConsumeLocally(_)
+        ));
+        assert_eq!(
+            overlay.route_agent_banner_pen(ButtonUp {
+                pen_id,
+                pos,
+                button: 1
+            }),
+            PassToStream
+        );
+        assert!(matches!(
+            overlay.route_agent_banner_pen(ButtonUp {
+                pen_id,
+                pos,
+                button: 2
+            }),
+            ConsumeLocally(_)
+        ));
+        assert!(matches!(
+            overlay.route_agent_banner_pen(Up { pen_id, pos }),
+            ConsumeLocally(AgentBannerLocalPointer::Release { .. })
+        ));
+        assert!(!overlay.agent_banner_any_pointer_active());
+    }
+
+    #[test]
+    fn mixed_pen_local_mask_and_proximity_out_preserve_remote_cleanup() {
+        use AgentBannerContactRouting::{ConsumeLocally, PassToStream, PassToStreamAndClearHover};
+        use AgentBannerPenEvent::{Axis, ButtonDown, ButtonUp, Down, Motion, ProximityOut};
+
+        let mut overlay = StreamOverlay::default();
+        let rect = egui::Rect::from_min_size(egui::pos2(10., 10.), egui::vec2(80., 30.));
+        overlay.agent_banner_rect = Some(rect);
+        let inside = rect.center();
+        let outside = egui::Pos2::ZERO;
+        let pen_id = 7;
+
+        // Remote tip + remote barrel button 1 outside, then local barrel button 2 on banner.
+        assert_eq!(
+            overlay.route_agent_banner_pen(Down {
+                pen_id,
+                pos: outside,
+            }),
+            PassToStream
+        );
+        assert_eq!(
+            overlay.route_agent_banner_pen(ButtonDown {
+                pen_id,
+                pos: outside,
+                button: 1,
+            }),
+            PassToStream
+        );
+        assert!(matches!(
+            overlay.route_agent_banner_pen(ButtonDown {
+                pen_id,
+                pos: inside,
+                button: 2,
+            }),
+            ConsumeLocally(_)
+        ));
+        assert_eq!(
+            overlay.agent_banner_pen_local_mask(pen_id),
+            SDL_PEN_INPUT_BUTTON_2.0
+        );
+
+        // Remote drag motion & pressure axis still pass to stream while local button 2 is masked.
+        assert_eq!(
+            overlay.route_agent_banner_pen(Motion {
+                pen_id,
+                pos: inside,
+                tip_down: true,
+            }),
+            PassToStream
+        );
+        assert_eq!(
+            overlay.route_agent_banner_pen(Axis {
+                pen_id,
+                pos: inside,
+                tip_down: true,
+            }),
+            PassToStream
+        );
+        assert_eq!(
+            overlay.route_agent_banner_pen(ButtonUp {
+                pen_id,
+                pos: inside,
+                button: 1,
+            }),
+            PassToStream
+        );
+
+        // ProximityOut clears local banner tracking AND forwards to cancel remote proximity.
+        assert_eq!(
+            overlay.route_agent_banner_pen(ProximityOut { pen_id }),
+            PassToStreamAndClearHover
+        );
+        assert!(!overlay.agent_banner_any_pointer_active());
+        assert_eq!(overlay.agent_banner_pen_local_mask(pen_id), 0);
+    }
+}
+
 #[cfg(test)]
 mod overlay_font_tests {
     use super::*;
 
     fn wait_for_scripts(ctx: &egui::Context, expected: theme::ScriptSet, mut poll: impl FnMut()) {
-        let deadline = Instant::now() + Duration::from_secs(2);
+        // Real OS font loading (`fc-match` + CJK/Cyrillic TTF reads) can run if another test
+        // thread registered platform hooks concurrently; allow enough headroom beyond 2 s.
+        let deadline = Instant::now() + Duration::from_secs(15);
         loop {
             poll();
             if theme::ScriptSet::current(ctx) == expected {
@@ -731,9 +2464,312 @@ mod overlay_font_tests {
         // Entering a stream whose title introduces another script unions it without dropping prior scripts.
         let mut expected = initial;
         expected.merge(theme::ScriptSet::from_text("Ведьмак"));
+        let mut overlay = StreamOverlay::default();
         wait_for_scripts(&ctx, expected, || {
-            ensure_overlay_fonts(&ctx, strings::Lang::En, "Ведьмак", "PC");
+            overlay.ensure_fonts(&ctx, strings::Lang::En, "Ведьмак", "PC");
         });
         assert_eq!(theme::ScriptSet::current(&ctx), expected);
+
+        // Once settled, repeat steady frames hit `fonts_settled` without touching `ctx`, while a
+        // language switch invalidates `fonts_settled`.
+        assert_eq!(overlay.fonts_settled, Some((strings::Lang::En, expected)));
+        ctx.data_mut(|d| d.remove::<strings::Lang>(theme::fonts_key()));
+        overlay.ensure_fonts(&ctx, strings::Lang::En, "Ведьмак", "PC");
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<strings::Lang>(theme::fonts_key())),
+            None,
+            "settled cache hit must skip ctx font lookup/writes"
+        );
+        // Switching language invalidates the prior `(En, expected)` cache entry (entering the slow
+        // path, updating `ctx` once loaded or leaving `fonts_settled` at `None` while pending).
+        overlay.ensure_fonts(&ctx, strings::Lang::De, "Ведьмак", "PC");
+        assert_ne!(
+            overlay.fonts_settled,
+            Some((strings::Lang::En, expected)),
+            "switching language must invalidate previous settled-font cache"
+        );
+    }
+
+    #[test]
+    fn stream_overlay_caches_formatted_title() {
+        let mut overlay = StreamOverlay::default();
+        assert_eq!(overlay.formatted_title("Doom", "DeskPC"), "Doom · DeskPC");
+        assert_eq!(overlay.formatted_title("Doom", "DeskPC"), "Doom · DeskPC");
+        assert_eq!(overlay.formatted_title("Hades", "DeskPC"), "Hades · DeskPC");
+        assert_eq!(
+            overlay.formatted_title("Hades", "CouchPC"),
+            "Hades · CouchPC"
+        );
+    }
+
+    #[test]
+    fn stream_overlay_caches_compact_device_line_by_revision_battery_and_clock() {
+        let mut overlay = StreamOverlay::default();
+        let base1 = stream::overlay::Compact {
+            health: nightjar_policy::overlay::Health::Good,
+            text: "120.0 FPS · 5 ms RTT".to_owned(),
+        };
+        let first = overlay
+            .compact_with_device_info_cached(&base1, Some(88), Some(*b"12:34"))
+            .text
+            .clone();
+        assert_eq!(first, "120.0 FPS · 5 ms RTT · 88% · 12:34");
+
+        // Same revision + battery + clock reuses cached text even if base isn't re-evaluated.
+        let base_different = stream::overlay::Compact {
+            health: nightjar_policy::overlay::Health::Good,
+            text: "99.0 FPS".to_owned(),
+        };
+        assert_eq!(
+            overlay
+                .compact_with_device_info_cached(&base_different, Some(88), Some(*b"12:34"))
+                .text,
+            first
+        );
+
+        // Bumping overlay_revision rebuilds from the new base.
+        overlay.overlay_revision += 1;
+        assert_eq!(
+            overlay
+                .compact_with_device_info_cached(&base_different, Some(88), Some(*b"12:34"))
+                .text,
+            "99.0 FPS · 88% · 12:34"
+        );
+
+        // Changing clock minute or battery percent also refreshes the cached line.
+        assert_eq!(
+            overlay
+                .compact_with_device_info_cached(&base_different, Some(87), Some(*b"12:35"))
+                .text,
+            "99.0 FPS · 87% · 12:35"
+        );
+    }
+
+    #[test]
+    fn privacy_curtain_cycles_off_blank_poster_cleanly() {
+        use nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainMode;
+        assert_eq!(
+            next_privacy_curtain_mode(PrivacyCurtainMode::Off),
+            PrivacyCurtainMode::Blank
+        );
+        assert_eq!(
+            next_privacy_curtain_mode(PrivacyCurtainMode::Blank),
+            PrivacyCurtainMode::Poster
+        );
+        assert_eq!(
+            next_privacy_curtain_mode(PrivacyCurtainMode::Poster),
+            PrivacyCurtainMode::Off
+        );
+        assert_eq!(
+            next_privacy_curtain_mode(PrivacyCurtainMode::Unknown),
+            PrivacyCurtainMode::Blank
+        );
+    }
+
+    #[test]
+    fn monitor_switch_hides_on_ineligible_or_single_display_and_formats_labels() {
+        use nightjar_core::http::native_api::monitor_switch::{
+            StreamDisplayInfo, StreamDisplaysResponse,
+        };
+        let d1 = StreamDisplayInfo {
+            index: 1,
+            name: r"\\.\DISPLAY1".into(),
+            friendly_name: "LG UltraGear".into(),
+            width: 2560,
+            height: 1440,
+            x: 0,
+            y: 0,
+            primary: true,
+            current: true,
+        };
+        let d2 = StreamDisplayInfo {
+            index: 2,
+            name: r"\\.\DISPLAY2".into(),
+            friendly_name: String::new(),
+            width: 3840,
+            height: 2160,
+            x: 2560,
+            y: 0,
+            primary: false,
+            current: false,
+        };
+        assert_eq!(format_display_label(&d1), "LG UltraGear · 2560×1440");
+        assert_eq!(format_display_label(&d2), "Display 2 · 3840×2160");
+
+        let mut ctl = MonitorSwitchControl::default();
+        assert!(!ctl.can_show(), "hidden before host answers");
+        ctl.snapshot = Some(StreamDisplaysResponse {
+            eligible: true,
+            current_display: Some(d1.name.clone()),
+            prepared_display: Some(d1.name.clone()),
+            displays: vec![d1.clone()],
+        });
+        assert!(!ctl.can_show(), "auto-hidden on single monitor");
+        ctl.snapshot = Some(StreamDisplaysResponse {
+            eligible: false,
+            current_display: Some(d1.name.clone()),
+            prepared_display: Some(d1.name.clone()),
+            displays: vec![d1.clone(), d2.clone()],
+        });
+        assert!(
+            !ctl.can_show(),
+            "auto-hidden when ineligible (virtual-exclusive)"
+        );
+        ctl.snapshot = Some(StreamDisplaysResponse {
+            eligible: true,
+            current_display: Some(d1.name.clone()),
+            prepared_display: Some(d1.name.clone()),
+            displays: vec![d1, d2],
+        });
+        assert!(ctl.can_show(), "shown when eligible and >= 2 displays");
+    }
+
+    #[test]
+    fn privacy_curtain_requires_read_before_write_and_superseding_write_clears_loading() {
+        use nightjar_core::http::native_api::privacy_curtain::{
+            PrivacyCurtainMode, PrivacyCurtainStatus,
+        };
+
+        let mut ctl = PrivacyCurtainControl::default();
+        assert!(
+            !ctl.can_write(),
+            "writes must stay disabled before an initial status read succeeds"
+        );
+
+        // Simulate a failed initial status read: records error, clears loading, keeps writes off.
+        let tx = ctl.channel();
+        ctl.generation = 1;
+        ctl.loading = true;
+        tx.send(PrivacyCurtainReply::Status(
+            1,
+            Err("host unreachable".into()),
+        ))
+        .unwrap();
+        assert_eq!(ctl.poll(), None);
+        assert!(!ctl.loading);
+        assert_eq!(ctl.error.as_deref(), Some("host unreachable"));
+        assert!(!ctl.can_write());
+
+        // Successful retry read populates status and enables writes.
+        ctl.generation = 2;
+        ctl.loading = true;
+        let ok_status = PrivacyCurtainStatus {
+            mode: PrivacyCurtainMode::Off,
+            active: false,
+            emergency_dismissed: false,
+            can_toggle: true,
+            monitors_covered: 1,
+        };
+        tx.send(PrivacyCurtainReply::Status(2, Ok(ok_status.clone())))
+            .unwrap();
+        assert_eq!(ctl.poll(), None);
+        assert!(!ctl.loading);
+        assert!(ctl.error.is_none());
+        assert!(ctl.can_write());
+
+        // Simulate a write superseding an in-flight refresh read (generation 3 -> 4):
+        // clearing `loading` immediately prevents the dropped gen-3 Status reply from wedging refresh.
+        ctl.generation = 3;
+        ctl.loading = true;
+        ctl.generation = 4;
+        ctl.loading = false;
+        ctl.toggling = true;
+        // Stale gen-3 read reply arrives first and is ignored.
+        tx.send(PrivacyCurtainReply::Status(3, Ok(ok_status)))
+            .unwrap();
+        // Current gen-4 write reply lands cleanly.
+        tx.send(PrivacyCurtainReply::Set(
+            4,
+            PrivacyCurtainMode::Blank,
+            Ok(PrivacyCurtainStatus {
+                mode: PrivacyCurtainMode::Blank,
+                active: true,
+                emergency_dismissed: false,
+                can_toggle: true,
+                monitors_covered: 1,
+            }),
+        ))
+        .unwrap();
+        assert!(ctl.poll().is_some());
+        assert!(
+            !ctl.loading,
+            "loading must never wedge after superseded read"
+        );
+        assert!(!ctl.toggling);
+        assert_eq!(ctl.status.as_ref().unwrap().mode, PrivacyCurtainMode::Blank);
+    }
+
+    #[test]
+    fn monitor_switch_superseding_write_never_wedges_loading_and_records_read_error() {
+        use nightjar_core::http::native_api::monitor_switch::{
+            StreamDisplayInfo, StreamDisplaysResponse,
+        };
+
+        let mut ctl = MonitorSwitchControl::default();
+        let tx = ctl.channel();
+
+        // Failed initial read records retryable error and clears loading.
+        ctl.generation = 1;
+        ctl.loading = true;
+        tx.send(MonitorSwitchReply::List(1, Err("timeout".into())))
+            .unwrap();
+        assert_eq!(ctl.poll(), None);
+        assert!(!ctl.loading);
+        assert_eq!(ctl.error.as_deref(), Some("timeout"));
+        assert!(!ctl.can_show());
+
+        let snapshot = StreamDisplaysResponse {
+            eligible: true,
+            current_display: Some("D1".into()),
+            prepared_display: Some("D1".into()),
+            displays: vec![
+                StreamDisplayInfo {
+                    index: 1,
+                    name: "D1".into(),
+                    friendly_name: "One".into(),
+                    width: 1920,
+                    height: 1080,
+                    x: 0,
+                    y: 0,
+                    primary: true,
+                    current: true,
+                },
+                StreamDisplayInfo {
+                    index: 2,
+                    name: "D2".into(),
+                    friendly_name: "Two".into(),
+                    width: 2560,
+                    height: 1440,
+                    x: 1920,
+                    y: 0,
+                    primary: false,
+                    current: false,
+                },
+            ],
+        };
+        ctl.generation = 2;
+        ctl.loading = true;
+        tx.send(MonitorSwitchReply::List(2, Ok(snapshot.clone())))
+            .unwrap();
+        assert_eq!(ctl.poll(), None);
+        assert!(!ctl.loading);
+        assert!(ctl.can_show());
+
+        // Supersede an in-flight gen-3 refresh with a gen-4 switch write.
+        ctl.generation = 3;
+        ctl.loading = true;
+        ctl.generation = 4;
+        ctl.loading = false;
+        ctl.switching_to = Some("D2".into());
+        tx.send(MonitorSwitchReply::List(3, Ok(snapshot.clone())))
+            .unwrap();
+        tx.send(MonitorSwitchReply::Switched(4, "Two".into(), Ok(snapshot)))
+            .unwrap();
+        assert!(ctl.poll().is_some());
+        assert!(
+            !ctl.loading,
+            "loading must stay false after superseded List"
+        );
+        assert!(ctl.switching_to.is_none());
     }
 }

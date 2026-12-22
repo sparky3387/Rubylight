@@ -60,6 +60,21 @@ fn png_round_trips_with_and_without_alpha() {
 }
 
 #[test]
+fn opaque_png_streams_as_rgb_without_alpha_channel() {
+    for (w, h) in [(1, 1), (3, 7), (129, 65)] {
+        let picture = opaque(image(w, h));
+        let encoded = encode_png(&picture).unwrap();
+        assert_eq!(png_extent(&encoded), Some(encoded.len()));
+        let reader = png::Decoder::new(std::io::Cursor::new(&encoded))
+            .read_info()
+            .unwrap();
+        assert_eq!(reader.info().color_type, png::ColorType::Rgb);
+        assert_eq!(reader.info().bit_depth, png::BitDepth::Eight);
+        assert_eq!(decode_png(&encoded).unwrap(), picture);
+    }
+}
+
+#[test]
 fn every_png_color_type_decodes_in_its_one_rgba_buffer() {
     // A 3 x 2 image of each color type, its samples numbered.
     let encode = |color, depth, samples: &[u8], palette: Option<&[u8]>| {

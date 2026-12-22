@@ -22,6 +22,7 @@ import com.limelight.LimeLog;
 import com.limelight.R;
 import com.limelight.binding.usb.UsbForwarding;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.ui.StreamMessages;
 
 import java.io.File;
 import java.util.Collections;
@@ -32,6 +33,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CopyOnWriteArraySet;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
+/**
+ * Bound Android {@link Service} discovering, requesting USB permission for, and managing userspace
+ * USB controller drivers and forwarding holds.
+ */
 public class UsbDriverService extends Service implements UsbDriverListener {
 
     private static final String ACTION_USB_PERMISSION =
@@ -255,14 +260,32 @@ public class UsbDriverService extends Service implements UsbDriverListener {
                 }
                 else if (DualSenseController.canClaimDevice(device)) {
                     LimeLog.info("USB permission denied");
-                    Toast.makeText(context, R.string.usb_dualsense_denied, Toast.LENGTH_LONG).show();
+                    showDenied(R.string.usb_dualsense_denied);
                 }
                 else if (SwitchProController.canClaimDevice(device)) {
                     LimeLog.info("USB permission denied");
-                    Toast.makeText(context, R.string.usb_switch_pro_denied, Toast.LENGTH_LONG).show();
+                    showDenied(R.string.usb_switch_pro_denied);
                 }
             }
         }
+    }
+
+    private void showDenied(int resId) {
+        showDenied(getString(resId));
+    }
+
+    /** A permission refusal: the stream's messages when a stream is up (warnings off keeps it on
+     * the status line), else a plain toast, as this service also runs outside one. */
+    private void showDenied(String text) {
+        handler.post(() -> {
+            StreamMessages messages = StreamMessages.activeFor(this);
+            if (messages != null) {
+                if (prefConfig != null && prefConfig.disableWarnings) messages.note(text);
+                else messages.alert(text, Toast.LENGTH_LONG);
+            } else {
+                Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+            }
+        });
     }
 
     public class UsbDriverBinder extends Binder {
@@ -424,6 +447,8 @@ public class UsbDriverService extends Service implements UsbDriverListener {
     private static boolean isControllerForDevice(AbstractController controller, UsbDevice device) {
         return (controller instanceof SteamController2026Driver &&
                 ((SteamController2026Driver)controller).getUsbDeviceId() == device.getDeviceId()) ||
+                (controller instanceof GameSirHidController &&
+                ((GameSirHidController)controller).getUsbDeviceId() == device.getDeviceId()) ||
                 (controller instanceof DualSenseController &&
                 ((DualSenseController)controller).getUsbDeviceId() == device.getDeviceId()) ||
                 (controller instanceof SwitchProController &&
@@ -480,7 +505,7 @@ public class UsbDriverService extends Service implements UsbDriverListener {
                             device.getDeviceId(), i, intentFlags));
                 } catch (SecurityException e) {
                     pendingPermissions.remove(device.getDeviceId());
-                    Toast.makeText(this, this.getText(R.string.error_usb_prohibited), Toast.LENGTH_LONG).show();
+                    showDenied(this.getText(R.string.error_usb_prohibited).toString());
                     if (stateListener != null) {
                         stateListener.onUsbPermissionPromptCompleted();
                     }
@@ -508,6 +533,9 @@ public class UsbDriverService extends Service implements UsbDriverListener {
 
             if (SteamController2026Driver.canClaimDevice(device)) {
                 controller = new SteamController2026Driver(device, connection, nextDeviceId++, this);
+            }
+            else if (GameSirHidController.canClaimDevice(device)) {
+                controller = new GameSirHidController(device, connection, nextDeviceId++, this);
             }
             else if (DualSenseController.canClaimDevice(device)) {
                 boolean enableWaveform = waveformOverride
@@ -626,6 +654,10 @@ public class UsbDriverService extends Service implements UsbDriverListener {
         // Physical Steam Controller (2026) USB (28de:1302) and wireless puck (28de:1304) are plug-and-play.
         if (SteamController2026Driver.canClaimDevice(device)) {
             return true;
+        }
+        // GameSir G7 Pro 8K yellow HID mode (3537:10b8) is opt-in only.
+        if (GameSirHidController.canClaimDevice(device)) {
+            return config.usbDriver && config.bindAllUsb;
         }
         // Android's InputDevice API cannot apply DualSense adaptive trigger effects.
         if (DualSenseController.canClaimDevice(device)) {

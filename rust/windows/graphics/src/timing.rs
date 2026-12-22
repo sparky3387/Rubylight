@@ -1,6 +1,11 @@
+//! Windows high-resolution waitable timers, event signals, and console display-awake guards.
+
 use anyhow::Result;
 use std::{
-    sync::atomic::{AtomicU32, Ordering},
+    sync::{
+        Mutex, PoisonError,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
     time::{Duration, Instant},
 };
 use windows::{
@@ -20,16 +25,56 @@ const PACED_LEAD_MAX_US: u32 = 1000;
 pub struct Timer(HANDLE, AtomicU32);
 /// Each capture consumer owns a separate unnamed event. Resetting it cannot
 /// consume another client's notification, and publishing before a wait is safe.
-pub struct Signal(HANDLE);
+pub struct Signal {
+    handle: HANDLE,
+    state: Mutex<()>,
+    signaled: AtomicBool,
+    external: AtomicBool,
+}
 /// Keep capture's display awake, as the C++ host does. The request belongs to
 /// this thread and must be restored on the same thread, after capture ends.
 pub struct DisplayAwake {
     previous: EXECUTION_STATE,
     _thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
+/// Pure console-session decision: the process is in the console session only
+/// when its session id equals the active console session id. `u32::MAX`
+/// means there is no console session and never matches, not even a process
+/// reporting `u32::MAX`.
+fn is_console_session(process_session: u32, console_session: u32) -> bool {
+    console_session != u32::MAX && console_session == process_session
+}
+/// Whether this process runs in the active physical console session. A display-required
+/// request from a Remote Desktop session would hold the console user's monitor on for the
+/// whole stream (#265), so capture only asks for it in the console session. Query failure
+/// fails open (the request behaves as before).
+fn in_console_session() -> bool {
+    // SAFETY: plain queries by value, no pointers to borrowed data beyond the out-param.
+    unsafe {
+        let mut session = 0u32;
+        if windows::Win32::System::RemoteDesktop::ProcessIdToSessionId(
+            GetCurrentProcessId(),
+            &mut session,
+        )
+        .is_err()
+        {
+            return true;
+        }
+        is_console_session(
+            session,
+            windows::Win32::System::RemoteDesktop::WTSGetActiveConsoleSessionId(),
+        )
+    }
+}
+
 impl DisplayAwake {
     pub fn enter() -> Result<Self> {
-        let required = ES_CONTINUOUS | ES_DISPLAY_REQUIRED;
+        let required = ES_CONTINUOUS
+            | if in_console_session() {
+                ES_DISPLAY_REQUIRED
+            } else {
+                EXECUTION_STATE(0)
+            };
         // SAFETY: SetThreadExecutionState takes only flags by value and affects only this thread.
         let previous = unsafe { SetThreadExecutionState(required) };
         anyhow::ensure!(
@@ -71,41 +116,54 @@ impl Signal {
     pub fn new() -> Result<Self> {
         // SAFETY: Null attributes and name create a new unnamed event; Signal owns the handle and
         // closes it only in Drop.
-        Ok(Self(unsafe {
-            CreateEventW(None, true, false, PCWSTR::null())?
-        }))
+        let handle = unsafe { CreateEventW(None, true, false, PCWSTR::null())? };
+        Ok(Self {
+            handle,
+            state: Mutex::new(()),
+            signaled: AtomicBool::new(false),
+            external: AtomicBool::new(false),
+        })
     }
     pub fn set(&self) -> Result<()> {
-        // SAFETY: `self.0` is the event this Signal owns, open until Drop.
+        let _guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: `self.handle` is the event this Signal owns, open until Drop.
         unsafe {
-            SetEvent(self.0)?;
+            SetEvent(self.handle)?;
         }
+        self.signaled.store(true, Ordering::Release);
         Ok(())
     }
-    /// The event, to hand to another process.
+    /// The event, to hand to another process or external Win32/GPU API.
+    /// Once shared, [`Self::is_set`] falls back to querying the kernel event directly.
     pub(crate) fn raw(&self) -> HANDLE {
-        self.0
+        self.external.store(true, Ordering::Release);
+        self.handle
     }
     /// Whether the event is set, without waiting.
     pub(crate) fn is_set(&self) -> bool {
-        // SAFETY: `self.0` is the event this Signal owns, open until Drop; a
+        if !self.external.load(Ordering::Acquire) {
+            return self.signaled.load(Ordering::Acquire);
+        }
+        // SAFETY: `self.handle` is the event this Signal owns, open until Drop; a
         // zero timeout only reads its state.
-        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+        unsafe { WaitForSingleObject(self.handle, 0) == WAIT_OBJECT_0 }
     }
     /// Reset while holding the protected capture-image lock, before waiting.
     pub fn reset(&self) -> Result<()> {
-        // SAFETY: `self.0` is the event this Signal owns, open until Drop.
+        let _guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: `self.handle` is the event this Signal owns, open until Drop.
         unsafe {
-            ResetEvent(self.0)?;
+            ResetEvent(self.handle)?;
         }
+        self.signaled.store(false, Ordering::Release);
         Ok(())
     }
 }
 impl Drop for Signal {
     fn drop(&mut self) {
-        // SAFETY: `self.0` is owned by this Signal and closed exactly once, here.
+        // SAFETY: `self.handle` is owned by this Signal and closed exactly once, here.
         unsafe {
-            let _ = CloseHandle(self.0);
+            let _ = CloseHandle(self.handle);
         }
     }
 }
@@ -181,9 +239,25 @@ impl Timer {
         self.1.store(paced_lead(lead_us, late), Ordering::Relaxed);
         Ok(false)
     }
-    /// Frame claims remain interruptible throughout their timer wait.
+    /// Frame claims remain interruptible throughout their timer wait, and the
+    /// last 400 µs spin on the monotonic QPC clock until `deadline` instead of
+    /// waiting out Windows' 500–1000 µs timer overshoot. A signal arriving in
+    /// the tail still ends the claim.
     pub fn until_or_signal_precise(&self, deadline: Instant, signal: &Signal) -> Result<bool> {
-        self.until_or_signal(deadline, signal)
+        const SPIN_LEAD: Duration = Duration::from_micros(400);
+        if let Some(wake) = deadline.checked_sub(SPIN_LEAD)
+            && Instant::now() < wake
+            && self.until_or_signal(wake, signal)?
+        {
+            return Ok(true);
+        }
+        while Instant::now() < deadline {
+            if signal.is_set() {
+                return Ok(true);
+            }
+            std::hint::spin_loop();
+        }
+        Ok(signal.is_set())
     }
     /// Wait for capture or the precise encoder/static-frame deadline, without
     /// a coarse condition-variable timeout or a polling/spinning thread.
@@ -223,7 +297,7 @@ impl Timer {
     ) -> Result<bool> {
         let mut handles = [HANDLE::default(); 3];
         for (handle, signal) in handles.iter_mut().zip(signals) {
-            *handle = signal.0;
+            *handle = signal.handle;
         }
         anyhow::ensure!(signals.len() < handles.len(), "too many wait signals");
         let count = signals.len();
@@ -273,6 +347,20 @@ impl Timer {
         }
     }
 }
+/// Sub-millisecond-safe wait on the calling thread using a high-resolution
+/// waitable timer. Workstation polling loops use this instead of
+/// `std::thread::sleep`, which rounds short waits to the coarse system timer
+/// tick whenever the process has not raised its timer resolution.
+pub fn wait(duration: Duration) {
+    thread_local! {
+        static TIMER: Option<Timer> = Timer::new().ok();
+    }
+    TIMER.with(|timer| match timer {
+        Some(timer) => timer.until(Instant::now() + duration),
+        None => std::thread::sleep(duration),
+    });
+}
+
 /// One-eighth exponential average of measured lateness. A single long stall
 /// moves the lead by at most 1/8 of the cap.
 fn paced_lead(lead: u32, late_us: u32) -> u32 {
@@ -603,3 +691,88 @@ impl Drop for StreamingScope {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod signal_tests {
+    use super::*;
+
+    #[test]
+    fn signal_is_set_uses_atomic_fast_path_and_falls_back_after_raw() -> Result<()> {
+        let signal = Signal::new()?;
+        assert!(!signal.external.load(Ordering::Acquire));
+        assert!(!signal.is_set());
+
+        signal.set()?;
+        assert!(signal.is_set());
+        assert!(!signal.external.load(Ordering::Acquire));
+
+        signal.reset()?;
+        assert!(!signal.is_set());
+
+        // Handing out the raw handle enables the kernel WaitForSingleObject fallback so
+        // external Win32/GPU setters and resetters are observed accurately.
+        let handle = signal.raw();
+        assert!(signal.external.load(Ordering::Acquire));
+        assert!(!signal.is_set());
+
+        // SAFETY: `handle` is owned by `signal`, which remains alive for this test.
+        unsafe {
+            SetEvent(handle)?;
+        }
+        assert!(
+            !signal.signaled.load(Ordering::Acquire),
+            "atomic mirror was not touched by external SetEvent"
+        );
+        assert!(
+            signal.is_set(),
+            "is_set must observe external SetEvent via WaitForSingleObject fallback"
+        );
+
+        // SAFETY: `handle` is owned by `signal`, which remains alive for this test.
+        unsafe {
+            ResetEvent(handle)?;
+        }
+        assert!(
+            !signal.is_set(),
+            "is_set must observe external ResetEvent via WaitForSingleObject fallback"
+        );
+
+        // Rust set()/reset() remain consistent with the fallback path after raw().
+        signal.set()?;
+        assert!(signal.is_set());
+        signal.reset()?;
+        assert!(!signal.is_set());
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_set_and_reset_never_desync_atomic_mirror_from_kernel_event() -> Result<()> {
+        let signal = std::sync::Arc::new(Signal::new()?);
+        for _ in 0..64 {
+            let s1 = signal.clone();
+            let s2 = signal.clone();
+            let t1 = std::thread::spawn(move || -> Result<()> {
+                for _ in 0..200 {
+                    s1.set()?;
+                }
+                Ok(())
+            });
+            let t2 = std::thread::spawn(move || -> Result<()> {
+                for _ in 0..200 {
+                    s2.reset()?;
+                }
+                Ok(())
+            });
+            t1.join().unwrap()?;
+            t2.join().unwrap()?;
+            // SAFETY: `signal.handle` is owned by `signal`, which remains alive for this test.
+            let kernel_set = unsafe { WaitForSingleObject(signal.handle, 0) == WAIT_OBJECT_0 };
+            assert_eq!(
+                signal.is_set(),
+                kernel_set,
+                "lock-free atomic mirror must match the kernel event after concurrent set/reset"
+            );
+        }
+        Ok(())
+    }
+}

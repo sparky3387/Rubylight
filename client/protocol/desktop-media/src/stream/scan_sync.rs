@@ -60,20 +60,31 @@ static KEPT_IN: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::n
 /// Entries older versions kept by GDI output name (`\.\DISPLAY1`) are dropped: an output is not a
 /// monitor, and another monitor on it must not inherit Windows V-Sync.
 pub fn restore(displays: &[String]) {
-    let kept: Vec<String> = displays.iter().filter(|display| !legacy_output_name(display)).cloned().collect();
+    let kept: Vec<String> = displays
+        .iter()
+        .filter(|display| !legacy_output_name(display))
+        .cloned()
+        .collect();
     let dropped = kept.len() != displays.len();
-    let mut untrusted = UNTRUSTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut untrusted = UNTRUSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     for display in kept {
-        if !untrusted.iter().any(|name| name == &display) { untrusted.push(display); }
+        if !untrusted.iter().any(|name| name == &display) {
+            untrusted.push(display);
+        }
     }
-    if dropped { save(&untrusted); }
+    if dropped {
+        save(&untrusted);
+    }
 }
 
 /// Whether `id` is a GDI device name of the kind Nightjar up to 5.4.0 saved (`\.\DISPLAY1`), the
 /// shape of `Scanline::device_name`: an output, not a monitor.
 fn legacy_output_name(id: &str) -> bool {
     let name = id.trim_start_matches(['\\', '.']);
-    name.get(..7).is_some_and(|head| head.eq_ignore_ascii_case("DISPLAY"))
+    name.get(..7)
+        .is_some_and(|head| head.eq_ignore_ascii_case("DISPLAY"))
         && name.len() > 7
         && name[7..].bytes().all(|byte| byte.is_ascii_digit())
 }
@@ -90,7 +101,10 @@ pub fn keep_in(dir: &std::path::Path) {
 /// turns.
 pub fn distrusts(missed: u32, marked: bool, scan: bool, forced: bool) -> Distrust {
     let seen = missed >= UNTRUSTED_MISSES;
-    Distrust { turn: scan && !forced && (seen || marked), remember: seen }
+    Distrust {
+        turn: scan && !forced && (seen || marked),
+        remember: seen,
+    }
 }
 
 /// `distrusts`'s answer.
@@ -103,8 +117,12 @@ pub struct Distrust {
 /// Remembers that `display`'s presents did not start their scans (`UNTRUSTED`), and keeps it in
 /// the desktop config for the next start when `main` named the folder (`keep_in`).
 pub fn remember_untrusted(display: &str) {
-    let mut untrusted = UNTRUSTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if untrusted.iter().any(|name| name == display) { return; }
+    let mut untrusted = UNTRUSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if untrusted.iter().any(|name| name == display) {
+        return;
+    }
     untrusted.push(display.to_owned());
     save(&untrusted);
 }
@@ -114,38 +132,64 @@ pub fn remember_untrusted(display: &str) {
 /// check's switch to Windows V-Sync. (A wait that would cost the next picture its turn presents
 /// with sync interval 1, `scan_wait`, but that is the wait's own budget, not this switch.)
 pub fn clear_untrusted(display: &str) {
-    let mut untrusted = UNTRUSTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut untrusted = UNTRUSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let before = untrusted.len();
     untrusted.retain(|name| name != display);
-    if untrusted.len() != before { save(&untrusted); }
+    if untrusted.len() != before {
+        save(&untrusted);
+    }
 }
 
 /// Forgets every display found not starting its scans, in this run and in the desktop config:
 /// Whole frames under VRR was set to Nightjar's wait, which does not take the display check's
 /// switch to Windows V-Sync.
 pub fn clear_all() {
-    let mut untrusted = UNTRUSTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if untrusted.is_empty() && KEPT_IN.get().is_none() { return; }
+    let mut untrusted = UNTRUSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if untrusted.is_empty() && KEPT_IN.get().is_none() {
+        return;
+    }
     untrusted.clear();
     let Some(dir) = KEPT_IN.get() else { return };
-    if let Err(e) = crate::config::Store::at(dir.clone()).and_then(|store| store.clear_scan_untrusted(None)) {
-        eprintln!("nightjar: could not clear {}: {e}", dir.join("scan_untrusted.json").display());
+    if let Err(e) =
+        crate::config::Store::at(dir.clone()).and_then(|store| store.clear_scan_untrusted(None))
+    {
+        eprintln!(
+            "nightjar: could not clear {}: {e}",
+            dir.join("scan_untrusted.json").display()
+        );
     }
 }
 
 /// Writes `untrusted` to the desktop config, when `main` named the folder (`keep_in`).
 fn save(untrusted: &[String]) {
     let Some(dir) = KEPT_IN.get() else { return };
-    let saved = crate::config::Store::at(dir.clone())
-        .and_then(|store| store.save_scan_untrusted(&crate::config::ScanUntrusted { displays: untrusted.to_vec() }));
+    let saved = crate::config::Store::at(dir.clone()).and_then(|store| {
+        store.save_scan_untrusted(&crate::config::ScanUntrusted {
+            displays: untrusted.to_vec(),
+        })
+    });
     if let Err(e) = saved {
-        eprintln!("nightjar: could not keep {} in {}: {e}", untrusted.last().map_or("the untrusted displays", String::as_str), dir.join("scan_untrusted.json").display());
+        eprintln!(
+            "nightjar: could not keep {} in {}: {e}",
+            untrusted
+                .last()
+                .map_or("the untrusted displays", String::as_str),
+            dir.join("scan_untrusted.json").display()
+        );
     }
 }
 
 /// Whether a stream of this run found `display`'s presents not starting their scans.
 pub fn untrusted(display: &str) -> bool {
-    UNTRUSTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().any(|name| name == display)
+    UNTRUSTED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .any(|name| name == display)
 }
 
 /// How long the drawing of a picture is waited for (ns) before its present goes out regardless:
@@ -199,10 +243,20 @@ pub enum ScanStep {
 /// Nightjar 5.4.1 capped this wait at 2 ms, which let a picture that met a scan under way on a
 /// 120 Hz panel (8 ms a scan) go out into it and tear (Nightjar issue 111).
 pub fn scan_step(left_ns: Option<u64>, read: bool, waited_ns: u64, limit_ns: u64) -> ScanStep {
-    if !read { return ScanStep::CutShort; }
-    let Some(left) = left_ns else { return ScanStep::Go };
-    if waited_ns >= limit_ns { return ScanStep::CutShort; }
-    if left > SLEEP_FROM_NS { ScanStep::Sleep((left - SPIN_LAST_NS).min(limit_ns - waited_ns)) } else { ScanStep::Spin }
+    if !read {
+        return ScanStep::CutShort;
+    }
+    let Some(left) = left_ns else {
+        return ScanStep::Go;
+    };
+    if waited_ns >= limit_ns {
+        return ScanStep::CutShort;
+    }
+    if left > SLEEP_FROM_NS {
+        ScanStep::Sleep((left - SPIN_LAST_NS).min(limit_ns - waited_ns))
+    } else {
+        ScanStep::Spin
+    }
 }
 
 /// What a present that meets a scan under way does about it (`scan_wait`).
@@ -229,13 +283,20 @@ pub enum ScanWait {
 /// returns there rather than a landing later. A scan that ends after the next picture is due
 /// leaves no present able to keep it, and the latch still ends no later than the wait would.
 pub fn scan_wait(left_ns: u64, budget_ns: u64, landing_ns: u64) -> ScanWait {
-    if left_ns.saturating_add(landing_ns) <= budget_ns { ScanWait::Wait } else { ScanWait::Latch }
+    if left_ns.saturating_add(landing_ns) <= budget_ns {
+        ScanWait::Wait
+    } else {
+        ScanWait::Latch
+    }
 }
 
 /// How long a present has before the next picture is taken to be due (ns): this picture's
 /// `due_us` plus one frame (`frame_us`), less `now_us`, converted from µs. 0 once it is late.
 pub fn wait_budget_ns(due_us: u64, frame_us: u64, now_us: u64) -> u64 {
-    due_us.saturating_add(frame_us).saturating_sub(now_us).saturating_mul(1000)
+    due_us
+        .saturating_add(frame_us)
+        .saturating_sub(now_us)
+        .saturating_mul(1000)
 }
 
 /// How long `VrrSync::Scan` may wait inside [`finish_drawing`] (ns) before presenting anyway.
@@ -261,7 +322,9 @@ pub fn drawing_limit_ns(
     {
         return 0;
     }
-    let Some(wait_cap) = left_ns.or(flip_wait_ns) else { return 0 };
+    let Some(wait_cap) = left_ns.or(flip_wait_ns) else {
+        return 0;
+    };
     let budget_cap = budget_ns.map_or(DRAWING_LIMIT_NS, |budget| budget.saturating_sub(landing_ns));
     wait_cap.min(budget_cap).min(DRAWING_LIMIT_NS)
 }
@@ -282,15 +345,33 @@ pub struct Waited {
 /// the time since the wait began (ns), so tests run it on a simulated beam. None when `first` is
 /// past the last row already. A counter that goes back has begun the next scan without reading
 /// past the last row (a display that scans back to back): the scan waited for has ended.
-pub fn wait_out(beam: &super::scanline::Beam, first: super::scanline::Sample, mut read: impl FnMut() -> Option<super::scanline::Sample>,
-    mut sleep: impl FnMut(u64), mut elapsed: impl FnMut() -> u64) -> Option<Waited> {
+pub fn wait_out(
+    beam: &super::scanline::Beam,
+    first: super::scanline::Sample,
+    mut read: impl FnMut() -> Option<super::scanline::Sample>,
+    mut sleep: impl FnMut(u64),
+    mut elapsed: impl FnMut() -> u64,
+) -> Option<Waited> {
     let first_left = beam.scan_left_ns(&first)?;
     let limit = first_left + SCAN_WAIT_SLACK_NS;
-    let (mut left, mut read_ok, mut line, mut wrapped) = (Some(first_left), true, first.line, false);
+    let (mut left, mut read_ok, mut line, mut wrapped) =
+        (Some(first_left), true, first.line, false);
     loop {
         match scan_step(left, read_ok, elapsed(), limit) {
-            ScanStep::Go => return Some(Waited { ns: elapsed(), cut_short: false, wrapped }),
-            ScanStep::CutShort => return Some(Waited { ns: elapsed(), cut_short: true, wrapped: false }),
+            ScanStep::Go => {
+                return Some(Waited {
+                    ns: elapsed(),
+                    cut_short: false,
+                    wrapped,
+                });
+            }
+            ScanStep::CutShort => {
+                return Some(Waited {
+                    ns: elapsed(),
+                    cut_short: true,
+                    wrapped: false,
+                });
+            }
             ScanStep::Sleep(ns) => sleep(ns),
             ScanStep::Spin => {
                 // ~2.5 us pause burst cuts kernel D3DKMTGetScanLine syscall rate ~8x at 240 Hz
@@ -305,7 +386,11 @@ pub fn wait_out(beam: &super::scanline::Beam, first: super::scanline::Sample, mu
         left = reading.and_then(|reading| {
             wrapped = reading.line < line;
             line = reading.line;
-            if wrapped { None } else { beam.scan_left_ns(&reading) }
+            if wrapped {
+                None
+            } else {
+                beam.scan_left_ns(&reading)
+            }
         });
     }
 }
@@ -325,10 +410,14 @@ pub fn wait_landing(
     let landed = loop {
         if let Some(reading) = read() {
             last = reading;
-            if beam.scan_left_ns(&last).is_some() { break true; }
+            if beam.scan_left_ns(&last).is_some() {
+                break true;
+            }
         }
         let remaining = limit.saturating_sub(begun.elapsed());
-        if remaining.is_zero() { break false; }
+        if remaining.is_zero() {
+            break false;
+        }
         sleep(remaining.as_nanos().min(250_000) as u64);
     };
     (last, begun.elapsed().as_nanos() as u64, landed)
@@ -360,7 +449,12 @@ pub struct Times {
 }
 
 impl Default for Times {
-    fn default() -> Self { Self { steps: [0; Self::STEPS], count: 0 } }
+    fn default() -> Self {
+        Self {
+            steps: [0; Self::STEPS],
+            count: 0,
+        }
+    }
 }
 
 impl Times {
@@ -373,7 +467,9 @@ impl Times {
         self.count += 1;
     }
 
-    pub fn count(&self) -> u32 { self.count }
+    pub fn count(&self) -> u32 {
+        self.count
+    }
 
     /// The median time (ns), None before the first. The step's upper edge, as `within_ms`.
     pub fn median_ns(&self) -> Option<u64> {
@@ -383,18 +479,26 @@ impl Times {
     /// The time `share` of them stayed within (ms), to the step: the step's upper edge, so a time
     /// is never shown shorter than it was. 0 when there are none.
     pub fn within_ms(&self, share: f64) -> f64 {
-        if self.count == 0 { return 0.0; }
+        if self.count == 0 {
+            return 0.0;
+        }
         let wanted = (f64::from(self.count) * share).ceil().max(1.0) as u32;
         let mut seen = 0;
         for (step, count) in self.steps.iter().enumerate() {
             seen += count;
-            if seen >= wanted { return (step + 1) as f64 * Self::STEP_NS as f64 / 1e6; }
+            if seen >= wanted {
+                return (step + 1) as f64 * Self::STEP_NS as f64 / 1e6;
+            }
         }
         Self::STEPS as f64 * Self::STEP_NS as f64 / 1e6
     }
 
     fn line(&self) -> String {
-        format!("{:.1} ms at the median, 19 of 20 within {:.1} ms", self.within_ms(0.5), self.within_ms(0.95))
+        format!(
+            "{:.1} ms at the median, 19 of 20 within {:.1} ms",
+            self.within_ms(0.5),
+            self.within_ms(0.95)
+        )
     }
 }
 
@@ -431,7 +535,9 @@ impl Tally {
     /// Whether this present waits for the one before it: not while the wait rests. Counts the
     /// present off the rest.
     pub fn waits(&mut self) -> bool {
-        if self.rest == 0 { return true; }
+        if self.rest == 0 {
+            return true;
+        }
         self.rest -= 1;
         false
     }
@@ -447,7 +553,9 @@ impl Tally {
         }
         self.gave_up += 1;
         self.row += 1;
-        if self.row < GIVE_UPS_IN_A_ROW { return false; }
+        if self.row < GIVE_UPS_IN_A_ROW {
+            return false;
+        }
         self.row = 0;
         self.rest = REST_PRESENTS;
         self.rests += 1;
@@ -455,18 +563,24 @@ impl Tally {
     }
 
     /// A present found the one before it on the screen: the give-ups were not in a row.
-    pub fn found_landed(&mut self) { self.row = 0; }
+    pub fn found_landed(&mut self) {
+        self.row = 0;
+    }
 
     /// Records how long a present took to start its scan, unless that present went out with sync
     /// interval 1: its scan starts at the next refresh, so the time is the latch's own, not a
     /// tearing present's landing (`landing_ns`).
     pub fn landing_measured(&mut self, took_ns: Option<u64>, latched: bool) {
-        if let Some(took) = took_ns.filter(|_| !latched) { self.landing.push(took); }
+        if let Some(took) = took_ns.filter(|_| !latched) {
+            self.landing.push(took);
+        }
     }
 
     /// Forgets the measured landings: they belong to the display, so a stream moved to another
     /// monitor measures afresh before the wait's budget uses them (`Streaming::display_changed`).
-    pub fn forget_landing(&mut self) { self.landing = Times::default(); }
+    pub fn forget_landing(&mut self) {
+        self.landing = Times::default();
+    }
 
     /// The log's lines at the stream's end, none for a stream that never got this far.
     pub fn lines(&self) -> Vec<String> {
@@ -484,13 +598,24 @@ impl Tally {
             lines.push(format!("VRR: a picture's drawing was finished before its present, after {} ({} not waited for)",
                 self.drawing.line(), self.undrawn));
         } else if self.undrawn > 0 {
-            lines.push(format!("VRR: the drawing of {} pictures could not be waited for before their presents", self.undrawn));
+            lines.push(format!(
+                "VRR: the drawing of {} pictures could not be waited for before their presents",
+                self.undrawn
+            ));
         }
         if self.landing.count() > 0 {
-            lines.push(format!("VRR: a present started its scan after {} ({} timed)", self.landing.line(), self.landing.count()));
+            lines.push(format!(
+                "VRR: a present started its scan after {} ({} timed)",
+                self.landing.line(),
+                self.landing.count()
+            ));
         }
         if self.behind > 0 {
-            let each = if self.waited.0 > 0 { self.waited.1 as f64 / f64::from(self.waited.0) / 1e6 } else { 0.0 };
+            let each = if self.waited.0 > 0 {
+                self.waited.1 as f64 / f64::from(self.waited.0) / 1e6
+            } else {
+                0.0
+            };
             lines.push(format!(
                 "VRR: {} presents found the one before still on its way to the screen; {} waited for it, {each:.2} ms each, {} of them for nothing ({} rests of {REST_PRESENTS} presents)",
                 self.behind, self.waited.0, self.gave_up, self.rests));
@@ -530,23 +655,46 @@ impl DrawQuery {
 /// # Safety
 /// `renderer` is the live renderer of this thread.
 #[cfg(windows)]
-pub unsafe fn finish_drawing(renderer: *mut sdl3_sys::everything::SDL_Renderer, limit: std::time::Duration, cache: &mut DrawQuery) -> Option<std::time::Duration> {
-    use sdl3_sys::everything::{SDL_DelayNS, SDL_FlushRenderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER};
-    use windows::core::Interface;
-    use windows::Win32::Graphics::Direct3D11::{
-        ID3D11Device, D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_QUERY_DESC, D3D11_QUERY_EVENT,
+pub unsafe fn finish_drawing(
+    renderer: *mut sdl3_sys::everything::SDL_Renderer,
+    limit: std::time::Duration,
+    cache: &mut DrawQuery,
+) -> Option<std::time::Duration> {
+    use sdl3_sys::everything::{
+        SDL_DelayNS, SDL_FlushRenderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER,
     };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_QUERY_DESC, D3D11_QUERY_EVENT, ID3D11Device,
+    };
+    use windows::core::Interface;
     // SAFETY: caller guarantees `renderer` is a live D3D11 renderer on the calling thread.
     unsafe {
-        let device_ptr = crate::render_device::live_renderer_pointer(renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
+        let device_ptr = crate::render_device::live_renderer_pointer(
+            renderer,
+            SDL_PROP_RENDERER_D3D11_DEVICE_POINTER,
+        );
         let device = ID3D11Device::from_raw_borrowed(&device_ptr)?;
         // SDL's own draws reach the context first.
-        if !SDL_FlushRenderer(renderer) { return None; }
+        if !SDL_FlushRenderer(renderer) {
+            return None;
+        }
         let key = device_ptr as usize;
-        if !cache.0.as_ref().is_some_and(|(cached_dev, _)| *cached_dev == key) {
+        if !cache
+            .0
+            .as_ref()
+            .is_some_and(|(cached_dev, _)| *cached_dev == key)
+        {
             cache.0 = None;
             let mut created = None;
-            device.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut created)).ok()?;
+            device
+                .CreateQuery(
+                    &D3D11_QUERY_DESC {
+                        Query: D3D11_QUERY_EVENT,
+                        MiscFlags: 0,
+                    },
+                    Some(&mut created),
+                )
+                .ok()?;
             cache.0 = Some((key, created?));
         }
         let query = cache.0.as_ref()?.1.clone();
@@ -560,18 +708,25 @@ pub unsafe fn finish_drawing(renderer: *mut sdl3_sys::everything::SDL_Renderer, 
         let mut done = 0i32;
         let mut polls = 0u32;
         loop {
-            if context.GetData(
-                &query,
-                Some(std::ptr::from_mut(&mut done).cast()),
-                std::mem::size_of::<i32>() as u32,
-                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
-            ).is_err() {
+            if context
+                .GetData(
+                    &query,
+                    Some(std::ptr::from_mut(&mut done).cast()),
+                    std::mem::size_of::<i32>() as u32,
+                    D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32,
+                )
+                .is_err()
+            {
                 cache.0 = None;
                 return None;
             }
-            if done != 0 { return Some(begun.elapsed()); }
+            if done != 0 {
+                return Some(begun.elapsed());
+            }
             let elapsed = begun.elapsed();
-            if elapsed >= limit { return None; }
+            if elapsed >= limit {
+                return None;
+            }
             polls += 1;
             if polls < 4 {
                 std::thread::yield_now();
@@ -590,7 +745,13 @@ pub unsafe fn finish_drawing(renderer: *mut sdl3_sys::everything::SDL_Renderer, 
 /// # Safety
 /// Nothing to uphold here; the signature is the Windows one's.
 #[cfg(not(windows))]
-pub unsafe fn finish_drawing(_renderer: *mut sdl3_sys::everything::SDL_Renderer, _limit: std::time::Duration, _cache: &mut DrawQuery) -> Option<std::time::Duration> { None }
+pub unsafe fn finish_drawing(
+    _renderer: *mut sdl3_sys::everything::SDL_Renderer,
+    _limit: std::time::Duration,
+    _cache: &mut DrawQuery,
+) -> Option<std::time::Duration> {
+    None
+}
 
 #[cfg(test)]
 mod tests;

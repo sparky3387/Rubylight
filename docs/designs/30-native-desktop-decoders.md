@@ -1,6 +1,20 @@
 # Item 30: Native FFmpeg-Free Desktop Decoders (Windows & Linux) and Hot-Path Optimizations
 
-Status: engineering design (Track A hot-path optimizations + Track B phased FFmpeg exit), rebased onto `main` after [`21-desktop-perf-and-nvenc.md`](21-desktop-perf-and-nvenc.md).
+Status: implemented and setting-gated (the desktop `native_decoders` setting, off by default; `NIGHTJAR_NATIVE_DECODER=1`/`=0` still overrides): Track A landed (`c2d8028aaf`); macOS VT-direct was already wired and gained HDR10+/DV extraction (its decode-side 4:4:4 code stays internally, but direct 4:4:4 pictures are refused in `direct_eligible` until a Metal presenter exists, with FFmpeg handling them); Phase 1 bitstream layer (`native_decode/`, cros-codecs H.264/HEVC/AV1 parsers + POC + 0-reorder DPB + HDR extraction); Phase 2 native Vulkan Video sessions (H.264/HEVC/AV1, shared SDL device pool, Linux in-place plane sampling presenter, 8/10-bit 4:2:0) behind the native-decoders switch (setting plus env override) with sticky FFmpeg fallback; Windows D3D12VA sessions (H.264/HEVC/AV1 at 8/10-bit: HEVC Main/Main10, AV1 Profile 0, via matched NV12/P010 presenter formats) + shared-handle presenter copy branch; Linux V4L2 session + dmabuf/EGL presenter rung; Linux native VA-API session (`native_decode/vaapi_decode.rs`, hand-FFI over dlopen'ed `libva.so.2`, no link-time libva/X11 dep) + pipeline rung after Vulkan (H.264/HEVC 8-bit NV12 only, HLG refused per AU, leases exported via the shared dmabuf sync+export helper).
+
+## Hardware verification on 13 December 2026
+
+Keep the native decoders opt-in and retain FFmpeg fallback. Run the hardware checks on additional adapters before removing it.
+
+| Client | Evidence |
+| --- | --- |
+| Radeon 780M, D3D12 Video | Windows driver 32.0.32029.2010 passed first-picture readback for H.264, HEVC and AV1 in NV12 plus HEVC Main10 and AV1 Profile 0 in P010. Both planes of each presentation texture matched the decoded source byte for byte. The HEVC fixture also completed five passes of 24 pictures. These checks cover decode and copy. They exclude presentation at display refresh. |
+| Radeon 780M, Vulkan Video | On 11 December the Windows laptop matched FFmpeg luma hashes for the H.264, HEVC and AV1 clips with validation enabled. |
+| Intel NUC, VA-API | Both H.264 and HEVC passed one-minute headless streams with DMA-BUF export, EGL import and zero presentation drops. These runs exclude physical scanout. |
+
+The initial Windows RX 7900 XT test crashed before the Vulkan fixes. Keep native GPU decode tests off that workstation. The fixes cover the session profile list on picture images, DPB format and usage, image-view usage, frame field flags, inactive setup bindings, a transient AV1 setup image for pictures without refreshed slots, and HEVC reference handling. The Radeon 780M results do not establish the crash cause on the RX 7900 XT. Windows NVIDIA and Intel adapters, Linux Vulkan Video and macOS require independent verification.
+
+The D3D12 readback test must examine chroma separately. The single subresource copy in 7.8.8 copied only luma. On the 780M the NV12 presentation texture had an empty colour plane. Copying each plane by subresource index preserved both. The decode and copy queues wait on the previous signal whenever execution switches queues, keeping a single shared fence ordered.
 
 ## 1. Motivation & Audit Findings
 
@@ -18,7 +32,7 @@ Keeping FFmpeg in the video decode hot path imposes five concrete costs across W
    - Sharing SDL's Vulkan device with FFmpeg requires hand-maintained ABI structs (`DeviceContext60` / `DeviceContext61`, `FramesContext`, `VkFrame`) that break across distro FFmpeg major upgrades (e.g. Arch FFmpeg 9 / `libavutil` 61).
    - `dmabuf::export` / `SurfaceImports::map` calls `vaSyncSurface()` synchronously on the CPU decoder thread instead of chaining DMA-BUF `sync_file` / Vulkan timeline semaphores on the GPU.
 3. **Unwired native stubs from Item 21:**
-   - `stream/macos_vt.rs`, `stream/win_d3d12_decode.rs`, and `stream/v4l2_m2m.rs` currently hold framing/policy logic only and are not wired into `stream/pipeline.rs` because `pipeline.rs` and `present/upload.rs` still assume `media::Frame` wraps `NonNull<AVFrame>`.
+   - Resolved since: `stream/macos_vt.rs` is wired end-to-end (direct `VTDecompressionSession` via `stream/pipeline/macos_vt_direct.rs`, presenting through `media::Picture::VtPixelBuffer` zero-copy); `stream/win_d3d12_decode.rs` and `stream/v4l2_m2m.rs` were pruned rather than wired.
 4. **Distribution & build footprint:**
    - Windows ships ~21+ MB of FFmpeg DLLs (`avcodec-62.dll` 19.5 MB + `avutil-60.dll` 1.2 MB + transitive codec DLLs) and requires MSYS2 `clang` + `bindgen` at build time. Linux AppImage/Flatpak bundles FFmpeg `.so`s or fights distro `libavutil` ABI drift.
 5. **Reference architecture (Punktfunk):**
@@ -39,7 +53,7 @@ Keeping FFmpeg in the video decode hot path imposes five concrete costs across W
     - `ash` (MIT/Apache-2.0, already in `desktop-media`), `windows` (MIT/Apache-2.0, already in `desktop-media`), `libloading` (ISC, already in `desktop-media`).
   - Avoid `rav1d-safe` (**AGPL-3.0-only** — incompatible with Rubylight's `GPL-3.0-only` unless relicensed).
 - **Hardware honesty (`AGENTS.md`):**
-  - Windows native Vulkan Video and D3D11VA/D3D12VA paths MUST be benchmarked (ABBA release builds) on local AMD Radeon RX 7900 XT (`HOMEPC`) and Radeon 780M (laptop).
+  - Benchmark Windows native Vulkan Video and D3D11VA/D3D12VA paths on the Radeon 780M laptop using ABBA release builds. Defer native decoder checks on the RX 7900 XT until the crash investigation clears that workstation.
   - Linux native VA-API and Vulkan Video paths MUST be benchmarked on local Intel Iris Plus 655 (`ssh nuc`).
   - NVIDIA Windows/Linux, Intel Windows, Qualcomm ARM64, and Apple Silicon paths must be verified via unit/parser/header tests + CI only and never claimed locally hardware-benchmarked.
 
@@ -109,9 +123,9 @@ Zero-risk wins that improve current Windows/Linux streaming latency and establis
   - Option 1 (lowest latency on D3D11 presenter): allocate distinct decode output images with `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT` (`VK_KHR_external_memory_win32`) and sync with `VK_KHR_external_semaphore_win32` (`ID3D11Fence`) directly into `stream/direct.rs` — **zero cross-device copy on `DecodeBridge`!**
   - Option 2 (unified presenter): allow SDL3 GPU Vulkan renderer on Windows when Vulkan Video is active.
 - **Codec rollout order inside Phase 2:**
-  1. H.264 (simplest `StdVideoDecodeH264PictureInfo` + SPS/PPS session parameters) — verify pixel-exact output against `H264_CLIP` on RX 7900 XT (Windows) + NUC (`ANV_DEBUG=video-decode`, Linux).
+  1. H.264 (simplest `StdVideoDecodeH264PictureInfo` + SPS/PPS session parameters) — verify pixel-exact output against `H264_CLIP` on the Radeon 780M (Windows) + NUC (`ANV_DEBUG=video-decode`, Linux).
   2. HEVC 8-bit + Main10 HDR (`StdVideoDecodeH265PictureInfo`) — verify against `HEVC_CLIP` + 10-bit PQ fixture.
-  3. AV1 Main 8-bit + 10-bit (`StdVideoDecodeAV1PictureInfo`) — verify against `AV1_CLIP` on RX 7900 XT (which advertises `VK_KHR_video_decode_av1` rev 1).
+  3. AV1 Main 8-bit + 10-bit (`StdVideoDecodeAV1PictureInfo`) — verify against `AV1_CLIP` on the Radeon 780M.
 
 #### Phase 3 — Native Windows Fallback (`ID3D11VideoDecoder` / `ID3D12VideoDecoder`)
 - Reuses the **exact same** Phase 1 `nightjar-bitstream` parser + DPB to populate:
@@ -122,8 +136,8 @@ Zero-risk wins that improve current Windows/Linux streaming latency and establis
 - **Native VA-API (`libloading` `libva.so.2`, already loaded in `dmabuf/linux.rs`):**
   - Reuses Phase 1 `nightjar-bitstream` parser + DPB -> `VAPictureParameterBuffer*` / `VASliceParameterBuffer*` -> `vaBeginPicture`/`vaRenderPicture`/`vaEndPicture`.
   - **Key Linux win over FFmpeg VA-API:** Replace CPU-blocking `vaSyncSurface()` with `DMA_BUF_IOCTL_EXPORT_SYNC_FILE` -> `vkImportSemaphoreFdKHR` (async GPU-to-GPU sync between VA-API decode and Vulkan/Wayland scanout, with safe fallback to `vaSyncSurface` on kernels `< 5.20` or drivers lacking implicit fence export).
-- **Wire existing `stream/v4l2_m2m.rs` (Linux ARM/SBC) and `stream/macos_vt.rs` (macOS):**
-  - Both emit `media::Frame` (`raw: None`) directly into `stream/pipeline.rs`!
+  - **Landed (NV12 subset):** `native_decode/vaapi_decode.rs` + `stream/pipeline/vaapi_direct.rs` as the pipeline rung after Vulkan Video, before the FFmpeg ladder — same native-decoders switch, sticky fallback, lazy open on the first AU, surface-pool leases exported through the existing dmabuf importer (`upload_vaapi`). H.264 + HEVC 8-bit 4:2:0 only; AV1, 10-bit, interlaced/separate-colour and HEVC tile-entry-point streams refuse visibly, and HLG refuses per access unit. The fence-export win above is *not* in this wave (sync+export is the `vaSyncSurface` path). The Intel NUC completed headless H.264 and HEVC streams through EGL import. Physical scanout remains unverified.
+- **macOS VideoToolbox is already wired** (`stream/macos_vt.rs` + `stream/pipeline/macos_vt_direct.rs` emit `media::Picture::VtPixelBuffer` directly, no `media::Frame`). **The Linux V4L2 rung has landed** as `stream/pipeline/v4l2_direct.rs` (decode session in `native_decode/v4l2_decode.rs`), replacing the pruned `stream/v4l2_m2m.rs`; it is setting-gated behind the same native-decoders switch (the `native_decoders` setting, off by default, with `NIGHTJAR_NATIVE_DECODER` as override) with sticky FFmpeg fallback on refusal. V4L2 remains unverified on hardware. See the table above for the Windows and Linux paths checked so far.
 - **Software floor & FFmpeg retirement:**
   - Wire `rav1d` (AV1) + `openh264` (H.264) for headless/VM/CI fallback, then move FFmpeg behind an opt-in Cargo feature (`--features ffmpeg-fallback`, default OFF once H.264/HEVC/AV1 pass full hardware + soak matrices), eliminating `avcodec`/`avutil` DLL/SO bundling and `bindgen` from default Nightjar Desktop builds!
 
@@ -148,5 +162,5 @@ Zero-risk wins that improve current Windows/Linux streaming latency and establis
    - `python tools/arch_check.py`, `python tools/code_map.py check`, `cargo clippy --manifest-path client/protocol/Cargo.toml -p nightjar-desktop-media --all-targets -- -D warnings`.
 2. **Track B (Per Phase):**
    - Phase 1: Cross-platform bitstream/DPB/SEI unit tests on `H264_CLIP`, `HEVC_CLIP`, `AV1_CLIP` + Rubylight LTR loss vectors.
-   - Phase 2: Real-GPU Vulkan Video decode + hash/PSNR verification + ABBA release-build latency runs on `HOMEPC` (RX 7900 XT) and `nuc` (Iris Plus 655).
-   - Phase 3–4: Real-GPU D3D11VA/D3D12VA (`HOMEPC` + laptop 780M) and VA-API (`nuc`) ABBA runs recorded in `rust/PERFORMANCE.md`.
+   - Phase 2 — Run Vulkan Video hash and PSNR checks and ABBA release-build latency measurements on the Radeon 780M and supported Linux hardware.
+   - Phases 3–4 — Record ABBA runs in `rust/PERFORMANCE.md` for D3D11VA/D3D12VA on the 780M and VA-API on `nuc`.

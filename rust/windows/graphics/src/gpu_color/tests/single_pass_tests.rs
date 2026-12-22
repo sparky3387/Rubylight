@@ -49,8 +49,11 @@ fn gpu_420_video_plane_uavs_are_disjoint() -> Result<()> {
             };
             let mut converter = Converter::new(&gpu, &config, (64, 64, Pixel::Bgra8))?;
             let index = converter.target()?;
-            let (y, uv) = &converter.targets[index].unordered;
-            let views = [y, uv.as_ref().context("native chroma UAV unavailable")?];
+            let [y, uv] = &converter.targets[index].unordered;
+            let views = [
+                y.as_ref().context("native luma UAV unavailable")?,
+                uv.as_ref().context("native chroma UAV unavailable")?,
+            ];
             messages.ClearStoredMessages();
             let bound_in = views.map(|v| Some(v.clone()));
             gpu.context

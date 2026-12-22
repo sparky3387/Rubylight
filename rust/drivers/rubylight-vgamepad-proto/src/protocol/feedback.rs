@@ -246,17 +246,13 @@ impl FeedbackEvent {
     pub const WIRE_SIZE: usize = 48;
 
     pub fn new(controller_id: u32, feedback_type: FeedbackType, payload: &[u8]) -> Self {
+        let copy_len = payload.len().min(32);
         let mut out = Self {
             header: RequestHeader::new(Self::WIRE_SIZE as u32),
             controller_id,
             feedback_type: feedback_type as u16,
-            payload_size: payload.len() as u16,
+            payload_size: copy_len as u16,
             payload: [0; 32],
-        };
-        let copy_len = if payload.len() <= 32 {
-            payload.len()
-        } else {
-            32
         };
         out.payload[..copy_len].copy_from_slice(&payload[..copy_len]);
         out

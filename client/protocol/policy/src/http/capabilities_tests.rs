@@ -301,7 +301,6 @@ fn the_30_extensions_follow_their_serverinfo_bits() {
         Feature::ImageClipboard,
         Feature::SharedFolders,
         Feature::Coop,
-        Feature::NeuralFrameGeneration,
         Feature::MicOnly,
         Feature::ContinueHere,
         Feature::PcRestart,
@@ -342,6 +341,14 @@ fn reading_the_native_capabilities_again_drops_what_the_host_stopped_offering() 
             Availability::Unsupported(None)
         );
     }
+    // Older 7.9.x hosts advertising retired or unknown features are ignored cleanly.
+    let mut legacy_caps: serde_json::Value = serde_json::from_str(fields[2]).unwrap();
+    legacy_caps["features"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::Value::String("neural.frame_generation".into()));
+    let merged = caps.with_native(&serde_json::from_value(legacy_caps).unwrap());
+    assert!(merged.has(Feature::FileUpload) && merged.has(Feature::FileDownload));
 }
 
 #[test]
@@ -352,6 +359,17 @@ fn versioned_json_round_trip_and_validation() {
     let json = caps.to_versioned_json().unwrap();
     let restored = HostCapabilities::from_versioned_json(&json);
     assert_eq!(caps, restored);
+
+    // Cached JSON written by older Nightjar builds may carry retired boolean flags; ignore them cleanly.
+    let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .insert("neuralOffered".into(), serde_json::Value::Bool(true));
+    assert_eq!(
+        HostCapabilities::from_versioned_json(&legacy.to_string()),
+        caps
+    );
 
     assert_eq!(HostCapabilities::UNKNOWN.to_versioned_json(), None);
     for damaged in [
@@ -430,8 +448,14 @@ fn frame_warp_needs_frame_warp_protocol_2() {
     let absent = caps("").availability(Feature::FrameWarp);
     assert!(!absent.is_supported());
     for (field, expected) in [
-        ("<FrameWarpProtocol>2</FrameWarpProtocol>", Availability::Supported),
-        ("<FrameWarpProtocol>3</FrameWarpProtocol>", Availability::Supported),
+        (
+            "<FrameWarpProtocol>2</FrameWarpProtocol>",
+            Availability::Supported,
+        ),
+        (
+            "<FrameWarpProtocol>3</FrameWarpProtocol>",
+            Availability::Supported,
+        ),
         // A 7.0 host that also lists the old field for some reason still runs Frame Warp 2.
         (
             "<FrameWarpVersion>1</FrameWarpVersion><FrameWarpProtocol>2</FrameWarpProtocol>",
@@ -444,7 +468,11 @@ fn frame_warp_needs_frame_warp_protocol_2() {
         ("<FrameWarpProtocol>bad</FrameWarpProtocol>", absent),
         ("<FrameWarpVersion>bad</FrameWarpVersion>", absent),
     ] {
-        assert_eq!(caps(field).availability(Feature::FrameWarp), expected, "{field}");
+        assert_eq!(
+            caps(field).availability(Feature::FrameWarp),
+            expected,
+            "{field}"
+        );
     }
     // Stored capabilities keep both fields.
     let stored = caps("<FrameWarpVersion>1</FrameWarpVersion>");
@@ -471,18 +499,36 @@ fn quick_suspend_needs_the_serverinfo_field_the_native_feature_and_launch_or_hos
         Availability::Unsupported(None)
     );
     let listed = r#""session.quick_suspend""#;
-    assert!(!off.with_native(&native(listed, true, false)).has(Feature::QuickSuspend));
+    assert!(
+        !off.with_native(&native(listed, true, false))
+            .has(Feature::QuickSuspend)
+    );
     // On: known once the native capabilities answer.
-    let on_xml = xml.replace("</root>", "<QuickSuspendVersion>1</QuickSuspendVersion></root>");
+    let on_xml = xml.replace(
+        "</root>",
+        "<QuickSuspendVersion>1</QuickSuspendVersion></root>",
+    );
     let on = HostCapabilities::from_server_info_xml(&on_xml).unwrap();
     assert_eq!(
         on.availability(Feature::QuickSuspend),
         Availability::Unknown
     );
-    assert!(on.with_native(&native(listed, true, false)).has(Feature::QuickSuspend));
-    assert!(on.with_native(&native(listed, false, true)).has(Feature::QuickSuspend));
-    assert!(!on.with_native(&native(listed, false, false)).has(Feature::QuickSuspend));
-    assert!(!on.with_native(&native("", true, true)).has(Feature::QuickSuspend));
+    assert!(
+        on.with_native(&native(listed, true, false))
+            .has(Feature::QuickSuspend)
+    );
+    assert!(
+        on.with_native(&native(listed, false, true))
+            .has(Feature::QuickSuspend)
+    );
+    assert!(
+        !on.with_native(&native(listed, false, false))
+            .has(Feature::QuickSuspend)
+    );
+    assert!(
+        !on.with_native(&native("", true, true))
+            .has(Feature::QuickSuspend)
+    );
     // The cache keeps it.
     let cached = on.with_native(&native(listed, true, false));
     let json = cached.to_versioned_json().unwrap();
@@ -515,10 +561,17 @@ fn stream_dvr_needs_the_serverinfo_field_and_the_native_feature() {
     let offered = dvr.with_native(&native(r#""stream.dvr""#));
     assert!(offered.has(Feature::StreamDvr));
     let not_listed = dvr.with_native(&native(r#""library""#));
-    assert_eq!(not_listed.availability(Feature::StreamDvr), Availability::NEVER);
+    assert_eq!(
+        not_listed.availability(Feature::StreamDvr),
+        Availability::NEVER
+    );
     let zero = xml.replace("</root>", "<StreamDvrVersion>0</StreamDvrVersion></root>");
     let zero = HostCapabilities::from_server_info_xml(&zero).unwrap();
-    assert!(!zero.with_native(&native(r#""stream.dvr""#)).has(Feature::StreamDvr));
+    assert!(
+        !zero
+            .with_native(&native(r#""stream.dvr""#))
+            .has(Feature::StreamDvr)
+    );
     // Stored capabilities keep both halves.
     let back = HostCapabilities::from_versioned_json(&offered.to_versioned_json().unwrap());
     assert!(back.has(Feature::StreamDvr));
@@ -542,12 +595,14 @@ fn away_wake_relay_needs_the_serverinfo_field_and_the_native_feature() {
         Availability::Unknown
     );
     let listed = r#""wake.relay""#;
-    assert!(base
-        .with_native(&native(listed, true, false))
-        .has(Feature::AwayWakeRelay));
-    assert!(base
-        .with_native(&native(listed, false, true))
-        .has(Feature::AwayWakeRelay));
+    assert!(
+        base.with_native(&native(listed, true, false))
+            .has(Feature::AwayWakeRelay)
+    );
+    assert!(
+        base.with_native(&native(listed, false, true))
+            .has(Feature::AwayWakeRelay)
+    );
     // Without either permission the host refuses the bundle, so it is not offered.
     assert_eq!(
         base.with_native(&native(listed, false, false))
@@ -562,9 +617,10 @@ fn away_wake_relay_needs_the_serverinfo_field_and_the_native_feature() {
     // A host without the serverinfo field (or with the setting off) never offers it, whatever
     // its native API lists.
     let old = HostCapabilities::from_server_info_xml(off).unwrap();
-    assert!(!old
-        .with_native(&native(listed, true, true))
-        .has(Feature::AwayWakeRelay));
+    assert!(
+        !old.with_native(&native(listed, true, true))
+            .has(Feature::AwayWakeRelay)
+    );
     let wakes = base.with_native(&native(listed, true, false));
     let restored = HostCapabilities::from_versioned_json(&wakes.to_versioned_json().unwrap());
     assert!(restored.has(Feature::AwayWakeRelay));
@@ -640,7 +696,8 @@ fn launch_curtain_needs_the_serverinfo_field_or_the_native_feature() {
 
 #[test]
 fn party_audio_needs_the_serverinfo_field_and_the_native_feature() {
-    let xml = include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
     let native = |features: &str| -> NativeCapabilities {
         serde_json::from_str(&format!(
             r#"{{"api_version":1,"host":{{"name":"RL","version":"7.0.0","unique_id":"rl"}},"features":[{features}],"permissions":{{"list":true,"view":true,"launch":true,"host_control":false}}}}"#
@@ -649,17 +706,33 @@ fn party_audio_needs_the_serverinfo_field_and_the_native_feature() {
     };
     let older = HostCapabilities::from_server_info_xml(xml).unwrap();
     assert_eq!(older.availability(Feature::PartyAudio), Availability::NEVER);
-    assert!(!older.with_native(&native(r#""audio.party""#)).has(Feature::PartyAudio));
+    assert!(
+        !older
+            .with_native(&native(r#""audio.party""#))
+            .has(Feature::PartyAudio)
+    );
 
     let with_field = xml.replace("</root>", "<PartyAudioVersion>1</PartyAudioVersion></root>");
     let party = HostCapabilities::from_server_info_xml(&with_field).unwrap();
-    assert_eq!(party.availability(Feature::PartyAudio), Availability::Unknown);
+    assert_eq!(
+        party.availability(Feature::PartyAudio),
+        Availability::Unknown
+    );
     let offered = party.with_native(&native(r#""audio.party""#));
     assert!(offered.has(Feature::PartyAudio));
-    assert_eq!(party.with_native(&native(r#""library""#)).availability(Feature::PartyAudio), Availability::NEVER);
+    assert_eq!(
+        party
+            .with_native(&native(r#""library""#))
+            .availability(Feature::PartyAudio),
+        Availability::NEVER
+    );
     let zero = xml.replace("</root>", "<PartyAudioVersion>0</PartyAudioVersion></root>");
     let zero = HostCapabilities::from_server_info_xml(&zero).unwrap();
-    assert!(!zero.with_native(&native(r#""audio.party""#)).has(Feature::PartyAudio));
+    assert!(
+        !zero
+            .with_native(&native(r#""audio.party""#))
+            .has(Feature::PartyAudio)
+    );
     let restored = HostCapabilities::from_versioned_json(&offered.to_versioned_json().unwrap());
     assert!(restored.has(Feature::PartyAudio));
 }
@@ -700,6 +773,65 @@ fn one_byte_server_commands_match_rubylight_hosts() {
 }
 
 #[test]
+fn protocol_extension_capability_predicates_match_host_evidence() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let rl = HostCapabilities::from_server_info_xml(xml).unwrap();
+    assert!(rl.supports_client_wireless_hint());
+    assert!(!rl.may_probe_foundation_abr());
+    assert!(rl.uses_legacy_vrr_query());
+    assert!(rl.receives_display_caps_in_stream());
+    assert!(rl.supports_confirm_replace_query());
+    assert!(rl.supports_clipboard_sync_query());
+
+    let sunshine = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.-1</appversion></root>",
+    )
+    .unwrap();
+    let apollo = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.-1</appversion><Permission>255</Permission><ServerCommand>Sleep</ServerCommand></root>",
+    )
+    .unwrap();
+    let vibepollo = HostCapabilities::from_server_info_xml(include_str!(
+        "../../../../app/src/test/resources/protocol/vibepollo-serverinfo.xml"
+    ))
+    .unwrap();
+    let gamestream = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.0</appversion><state>MJOLNIR_STATE_SERVER_FREE</state></root>",
+    )
+    .unwrap();
+    // Mixed evidence: GameStream (`MJOLNIR`) wins over a stray `RustHostVersion` tag,
+    // matching `Evidence::family()`'s precedence.
+    let mixed_gamestream = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.0</appversion><state>MJOLNIR_STATE_SERVER_FREE</state><RustHostVersion>7.0.0</RustHostVersion></root>",
+    )
+    .unwrap();
+    assert_eq!(sunshine.family(), Family::Sunshine);
+    assert_eq!(apollo.family(), Family::Apollo);
+    assert_eq!(vibepollo.family(), Family::Vibepollo);
+    assert!(vibepollo.has(Feature::RuntimeBitrate));
+    assert_eq!(gamestream.family(), Family::GameStream);
+    assert_eq!(mixed_gamestream.family(), Family::GameStream);
+
+    for (label, caps, expect_abr) in [
+        ("sunshine", &sunshine, true),
+        ("apollo", &apollo, true),
+        ("vibepollo", &vibepollo, false),
+        ("gamestream", &gamestream, true),
+        ("mixed_gamestream", &mixed_gamestream, true),
+    ] {
+        assert!(!caps.one_byte_server_commands(), "{label}");
+        assert!(!caps.supports_client_wireless_hint(), "{label}");
+        assert_eq!(caps.may_probe_foundation_abr(), expect_abr, "{label}");
+        assert!(!caps.uses_legacy_vrr_query(), "{label}");
+        assert!(!caps.receives_display_caps_in_stream(), "{label}");
+        assert!(!caps.supports_confirm_replace_query(), "{label}");
+        assert!(!caps.supports_clipboard_sync_query(), "{label}");
+    }
+    assert!(HostCapabilities::UNKNOWN.may_probe_foundation_abr());
+}
+
+#[test]
 fn automatic_mouse_needs_cursor_shape_version_3() {
     let xml =
         include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
@@ -712,7 +844,106 @@ fn automatic_mouse_needs_cursor_shape_version_3() {
     assert!(v3.cursor_state() && v3.cursor_shape_large());
     assert_eq!(v3.native_features() & 0b1100, 0b1100);
     let restored = HostCapabilities::from_versioned_json(&v3.to_versioned_json().unwrap());
-    assert!(restored.has(Feature::AutomaticMouse), "kept with the PC's stored capabilities");
+    assert!(
+        restored.has(Feature::AutomaticMouse),
+        "kept with the PC's stored capabilities"
+    );
+}
+
+#[test]
+fn workstation_workspaces_needs_the_current_native_listing_and_live_view_permission() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let native = |features: &str, view: bool, launch: bool, host_control: bool| {
+        serde_json::from_str::<NativeCapabilities>(&format!(
+            r#"{{"api_version":1,"host":{{"name":"RL","version":"8.0.0","unique_id":"rl"}},"features":[{features}],"permissions":{{"list":true,"view":{view},"launch":{launch},"host_control":{host_control}}}}}"#
+        ))
+        .unwrap()
+    };
+    let listed = r#""workstation.workspaces.v1""#;
+    let base = HostCapabilities::from_server_info_xml(xml).unwrap();
+    assert_eq!(
+        base.availability(Feature::WorkstationWorkspaces),
+        Availability::Unknown,
+        "known only once the paired native capabilities answered"
+    );
+
+    // Advertised: the exact current native listing plus View streams.
+    let advertised = native(listed, true, false, false);
+    assert!(advertised.offers_workstation_workspaces());
+    let offered = base.with_native(&advertised);
+    assert!(offered.has(Feature::WorkstationWorkspaces));
+    let restored = HostCapabilities::from_versioned_json(&offered.to_versioned_json().unwrap());
+    assert!(!restored.has(Feature::WorkstationWorkspaces));
+    let mut stale: serde_json::Value =
+        serde_json::from_str(&offered.to_versioned_json().unwrap()).unwrap();
+    assert!(stale.get("workstationWorkspacesOffered").is_none());
+    stale["workstationWorkspacesOffered"] = true.into();
+    assert!(
+        !HostCapabilities::from_versioned_json(&stale.to_string())
+            .has(Feature::WorkstationWorkspaces)
+    );
+    let mut wrong_version = native(listed, true, true, true);
+    wrong_version.capabilities.api_version = 0;
+    assert!(!wrong_version.offers_workstation_workspaces());
+    assert!(
+        !base
+            .with_native(&wrong_version)
+            .has(Feature::WorkstationWorkspaces)
+    );
+
+    // Unsupported: gaming grants alone never enable it without the current listing.
+    assert_eq!(
+        base.with_native(&native("", true, true, true))
+            .availability(Feature::WorkstationWorkspaces),
+        Availability::Unsupported(None)
+    );
+    // A non-Rubylight host that really serves the paired native v1 API and lists it still gates
+    // only on the listing and View, never on the host's brand.
+    let other_host = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.-1</appversion><uniqueid>u</uniqueid>\
+         <PairStatus>1</PairStatus><Permission>4294967295</Permission>\
+         <NativeApiVersion>1</NativeApiVersion></root>",
+    )
+    .unwrap();
+    assert!(
+        other_host
+            .with_native(&native(listed, true, false, false))
+            .has(Feature::WorkstationWorkspaces)
+    );
+    assert_eq!(
+        HostCapabilities::UNKNOWN.availability(Feature::WorkstationWorkspaces),
+        Availability::Unknown
+    );
+    let no_native_api = HostCapabilities::from_server_info_xml(include_str!(
+        "../../../../app/src/test/resources/protocol/sunshine-serverinfo.xml"
+    ))
+    .unwrap();
+    assert_eq!(
+        no_native_api
+            .with_native(&native(listed, true, true, true))
+            .availability(Feature::WorkstationWorkspaces),
+        Availability::Unsupported(None)
+    );
+
+    // Permission lost: the feature stays listed but live View is withdrawn; Launch and Host
+    // control do not substitute for it.
+    let no_view = native(listed, false, true, true);
+    assert!(!no_view.offers_workstation_workspaces());
+    let lost_view = base.with_native(&no_view);
+    assert_eq!(
+        lost_view.availability(Feature::WorkstationWorkspaces),
+        Availability::Unsupported(Some(Reason::ViewPermission))
+    );
+    assert!(!lost_view.has(Feature::WorkstationWorkspaces));
+    // A refreshed listing that withdraws the feature also disables it.
+    let withdrawn_caps = native("", true, true, true);
+    assert!(!withdrawn_caps.offers_workstation_workspaces());
+    let withdrawn = offered.with_native(&withdrawn_caps);
+    assert_eq!(
+        withdrawn.availability(Feature::WorkstationWorkspaces),
+        Availability::Unsupported(None)
+    );
 }
 
 #[test]
@@ -748,9 +979,10 @@ fn gamepad_override_version_round_trips_and_is_capability_gated() {
         );
     }
     // Unrecognized hosts stay Unknown; HostCapabilities::UNKNOWN stays Unknown.
-    let unknown_host =
-        HostCapabilities::from_server_info_xml("<root status_code=\"200\"><appversion>7.1.431.0</appversion></root>")
-            .unwrap();
+    let unknown_host = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.0</appversion></root>",
+    )
+    .unwrap();
     assert_eq!(
         unknown_host.availability(Feature::GamepadOverride),
         Availability::Unknown
@@ -770,5 +1002,261 @@ fn gamepad_override_version_round_trips_and_is_capability_gated() {
     assert_eq!(
         older.availability(Feature::GamepadOverride),
         Availability::Unsupported(None)
+    );
+}
+
+#[test]
+fn pairing_guide_is_available_unpaired_only_from_the_known_serverinfo_version() {
+    let parse = |fields: &str| {
+        HostCapabilities::from_server_info_xml(&format!(
+            "<root status_code=\"200\">{fields}</root>"
+        ))
+        .unwrap()
+    };
+    // Unpaired without permissions still reads the exact known version as informational copy.
+    for host in [
+        "<PairingGuide>1</PairingGuide>",
+        "<PairStatus>0</PairStatus><Permission>0</Permission><RustHostVersion>3.1.0</RustHostVersion><PairingGuide>1</PairingGuide>",
+        "<appversion>7.1.431.-1</appversion><PairingGuide>1</PairingGuide>",
+    ] {
+        let caps = parse(host);
+        assert_eq!(
+            caps.availability(Feature::PairingGuide),
+            Availability::Supported,
+            "{host}"
+        );
+        assert!(caps.has(Feature::PairingGuide), "{host}");
+        let stored = caps.to_versioned_json().unwrap();
+        assert_eq!(
+            HostCapabilities::from_versioned_json(&stored).availability(Feature::PairingGuide),
+            Availability::Supported,
+            "{host}"
+        );
+    }
+    // Absent, malformed and zero versions stay generic rather than claiming guidance.
+    let host = "<RustHostVersion>3.1.0</RustHostVersion>";
+    for bad in [
+        "",
+        "<PairingGuide>0</PairingGuide>",
+        "<PairingGuide>-1</PairingGuide>",
+        "<PairingGuide>bad</PairingGuide>",
+        "<PairingGuide>+1</PairingGuide>",
+        "<PairingGuide>01</PairingGuide>",
+        "<PairingGuide>1<Version/></PairingGuide>",
+        "<PairingGuide>0</PairingGuide><PairingGuide>1</PairingGuide>",
+        "<PairingGuide>1</PairingGuide><PairingGuide>1</PairingGuide>",
+        "<PairingGuide>1</PairingGuide><PairingGuide>0</PairingGuide>",
+        "<PairingGuide></PairingGuide>",
+        "<PairingGuide>65536</PairingGuide>",
+    ] {
+        let caps = parse(&format!("{host}{bad}"));
+        assert_eq!(
+            caps.availability(Feature::PairingGuide),
+            Availability::Unsupported(None),
+            "{bad}"
+        );
+        assert!(!caps.has(Feature::PairingGuide), "{bad}");
+    }
+    // A newer version is never inferred as supported by this client.
+    let newer = parse(&format!("{host}<PairingGuide>2</PairingGuide>"));
+    assert_eq!(
+        newer.availability(Feature::PairingGuide),
+        Availability::Unsupported(None)
+    );
+    assert!(!newer.has(Feature::PairingGuide));
+    assert_eq!(
+        parse("<appversion>7.1.431.0</appversion>").availability(Feature::PairingGuide),
+        Availability::Unknown
+    );
+    assert_eq!(
+        HostCapabilities::UNKNOWN.availability(Feature::PairingGuide),
+        Availability::Unknown
+    );
+    // Stored JSON from before pairingGuideVersion existed still loads as generic.
+    let offered = parse(&format!("{host}<PairingGuide>1</PairingGuide>"))
+        .to_versioned_json()
+        .unwrap();
+    let older = offered
+        .replace(",\"pairingGuideVersion\":1", "")
+        .replace("\"pairingGuideVersion\":1,", "");
+    assert!(!older.contains("pairingGuideVersion"));
+    assert_eq!(
+        HostCapabilities::from_versioned_json(&older).availability(Feature::PairingGuide),
+        Availability::Unsupported(None)
+    );
+}
+
+#[test]
+fn wifi_keepawake_version_round_trips_and_is_capability_gated() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let absent = HostCapabilities::from_server_info_xml(xml).unwrap();
+    assert_eq!(
+        absent.availability(Feature::WifiKeepAwake),
+        Availability::Unsupported(None)
+    );
+    for version in ["1", "2"] {
+        let with_field = xml.replace(
+            "</root>",
+            &format!("<WifiKeepAwakeVersion>{version}</WifiKeepAwakeVersion></root>"),
+        );
+        let offered = HostCapabilities::from_server_info_xml(&with_field).unwrap();
+        assert!(offered.has(Feature::WifiKeepAwake), "{version}");
+        let restored = HostCapabilities::from_versioned_json(&offered.to_versioned_json().unwrap());
+        assert_eq!(restored, offered);
+        assert!(restored.has(Feature::WifiKeepAwake), "{version}");
+    }
+    for bad in ["0", "-1", "bad", "", "65536"] {
+        let with_bad = xml.replace(
+            "</root>",
+            &format!("<WifiKeepAwakeVersion>{bad}</WifiKeepAwakeVersion></root>"),
+        );
+        let caps = HostCapabilities::from_server_info_xml(&with_bad).unwrap();
+        assert_eq!(
+            caps.availability(Feature::WifiKeepAwake),
+            Availability::Unsupported(None),
+            "{bad}"
+        );
+    }
+    let unknown_host = HostCapabilities::from_server_info_xml(
+        "<root status_code=\"200\"><appversion>7.1.431.0</appversion></root>",
+    )
+    .unwrap();
+    assert_eq!(
+        unknown_host.availability(Feature::WifiKeepAwake),
+        Availability::Unknown
+    );
+    assert_eq!(
+        HostCapabilities::UNKNOWN.availability(Feature::WifiKeepAwake),
+        Availability::Unknown
+    );
+    let older_json = absent
+        .to_versioned_json()
+        .unwrap()
+        .replace(",\"wifiKeepAwakeVersion\":-1", "")
+        .replace("\"wifiKeepAwakeVersion\":-1,", "");
+    assert!(!older_json.contains("wifiKeepAwakeVersion"));
+    let older = HostCapabilities::from_versioned_json(&older_json);
+    assert_eq!(
+        older.availability(Feature::WifiKeepAwake),
+        Availability::Unsupported(None)
+    );
+}
+
+#[test]
+fn privacy_curtain_monitor_switch_and_dvr_download_are_capability_gated_with_view_or_launch() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let native = |features: &str, view: bool, launch: bool| -> NativeCapabilities {
+        serde_json::from_str(&format!(
+            r#"{{"api_version":1,"host":{{"name":"RL","version":"8.0.0","unique_id":"rl"}},"features":[{features}],"permissions":{{"list":true,"view":{view},"launch":{launch},"host_control":false}}}}"#
+        ))
+        .unwrap()
+    };
+    let host = HostCapabilities::from_server_info_xml(xml).unwrap();
+
+    for (feature, wire_name) in [
+        (Feature::PrivacyCurtain, r#""session.privacy_curtain""#),
+        (Feature::MonitorSwitch, r#""session.monitor_switch""#),
+        (Feature::DvrDownload, r#""stream.dvr.download""#),
+    ] {
+        // Before GET /capabilities answers, native features stay Unknown (never Supported).
+        assert_eq!(
+            host.availability(feature),
+            Availability::Unknown,
+            "{feature:?}"
+        );
+        assert!(!host.has(feature), "{feature:?}");
+
+        // Listed with View or Launch -> Supported and survives versioned JSON cache round-trip.
+        let view_only = host.with_native(&native(wire_name, true, false));
+        assert!(view_only.has(feature), "{feature:?} with view");
+        let launch_only = host.with_native(&native(wire_name, false, true));
+        assert!(launch_only.has(feature), "{feature:?} with launch");
+        let cached = HostCapabilities::from_versioned_json(&view_only.to_versioned_json().unwrap());
+        assert_eq!(cached, view_only, "{feature:?} json round-trip");
+        assert!(cached.has(feature), "{feature:?} restored");
+
+        // Listed without View or Launch -> NEVER.
+        assert_eq!(
+            host.with_native(&native(wire_name, false, false))
+                .availability(feature),
+            Availability::NEVER,
+            "{feature:?} list-only"
+        );
+        // Not listed -> NEVER even with View + Launch.
+        assert_eq!(
+            host.with_native(&native(r#""library""#, true, true))
+                .availability(feature),
+            Availability::NEVER,
+            "{feature:?} omitted"
+        );
+    }
+
+    // Non-native hosts (Sunshine, Apollo, GameStream) never offer these features.
+    for non_native in [
+        "<root status_code=\"200\"><appversion>7.1.431.-1</appversion></root>",
+        "<root status_code=\"200\"><appversion>7.1.431.-1</appversion><Permission>255</Permission><ServerCommand>Sleep</ServerCommand></root>",
+        "<root status_code=\"200\"><appversion>7.1.431.0</appversion><state>MJOLNIR_STATE_SERVER_FREE</state></root>",
+    ] {
+        let other = HostCapabilities::from_server_info_xml(non_native).unwrap();
+        for feature in [
+            Feature::PrivacyCurtain,
+            Feature::MonitorSwitch,
+            Feature::DvrDownload,
+            Feature::WorkstationAgent,
+        ] {
+            assert_eq!(other.availability(feature), Availability::NEVER);
+        }
+    }
+}
+
+#[test]
+fn workstation_agent_is_capability_gated_with_view_launch_or_host_control() {
+    let xml =
+        include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+    let native = |features: &str,
+                  view: bool,
+                  launch: bool,
+                  host_control: bool|
+     -> NativeCapabilities {
+        serde_json::from_str(&format!(
+            r#"{{"api_version":1,"host":{{"name":"RL","version":"8.0.0","unique_id":"rl"}},"features":[{features}],"permissions":{{"list":true,"view":{view},"launch":{launch},"host_control":{host_control}}}}}"#
+        ))
+        .unwrap()
+    };
+    let host = HostCapabilities::from_server_info_xml(xml).unwrap();
+    assert_eq!(
+        host.availability(Feature::WorkstationAgent),
+        Availability::Unknown
+    );
+    assert!(!host.has(Feature::WorkstationAgent));
+
+    for (view, launch, host_control) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+    ] {
+        let caps = host.with_native(&native(
+            r#""workstation_agent""#,
+            view,
+            launch,
+            host_control,
+        ));
+        assert!(caps.has(Feature::WorkstationAgent));
+        let cached = HostCapabilities::from_versioned_json(&caps.to_versioned_json().unwrap());
+        assert_eq!(cached, caps);
+        assert!(cached.has(Feature::WorkstationAgent));
+    }
+
+    assert_eq!(
+        host.with_native(&native(r#""workstation_agent""#, false, false, false))
+            .availability(Feature::WorkstationAgent),
+        Availability::NEVER
+    );
+    assert_eq!(
+        host.with_native(&native(r#""library""#, true, true, true))
+            .availability(Feature::WorkstationAgent),
+        Availability::NEVER
     );
 }

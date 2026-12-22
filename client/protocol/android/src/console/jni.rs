@@ -9,16 +9,16 @@ use jni::objects::{GlobalRef, JByteArray, JClass, JObject, JString, JValue};
 use jni::sys::{JNI_FALSE, jboolean, jint, jlong, jstring};
 use jni::{JNIEnv, JavaVM};
 use nightjar_core::console::{
-    has_any_library, ConsoleRepository, ConsoleSnapshot, Favourite, HostClientTransport,
-    HostDescriptor, NativeTransport, Recent,
+    ConsoleRepository, ConsoleSnapshot, Favourite, HostClientTransport, HostDescriptor,
+    NativeTransport, Recent, has_any_library,
 };
 use nightjar_core::http::{AddedGame, ClientIdentity, NativeCapabilities, NativeLibrary};
 use nightjar_policy::console::{
-    detail, HomeFilterKey, HomeOrder, HomeSort, LibraryFilter, Sort, Source,
+    HomeFilterKey, HomeOrder, HomeSort, LibraryFilter, Sort, Source, detail,
 };
 use nightjar_policy::http::native_api::session::Session;
-use nightjar_policy::http::{guest_ended, parse_added, CoopProblem};
-use serde_json::{json, Value};
+use nightjar_policy::http::{CoopProblem, guest_ended, parse_added};
+use serde_json::{Value, json};
 
 use crate::http::{jbool, new_jstring, ok_json};
 use crate::slab::Slab;
@@ -33,14 +33,12 @@ pub(super) fn jstr(env: &mut JNIEnv, value: &JString) -> Option<String> {
     if value.is_null() {
         return None;
     }
-    env.get_string(value).ok().map(|s| s.to_string_lossy().into_owned())
+    let res = env.get_string(value);
+    crate::bridge::clear_err(env, res).map(|s| s.to_string_lossy().into_owned())
 }
 
 fn jbytes(env: &mut JNIEnv, value: &JByteArray) -> Option<Vec<u8>> {
-    if value.is_null() {
-        return None;
-    }
-    env.convert_byte_array(value).ok()
+    crate::bridge::byte_array_vec(env, value)
 }
 
 fn err_envelope(msg: &str) -> String {
@@ -93,7 +91,7 @@ impl JniNativeTransport {
                 }
             }
         };
-        let envelope: Value =
+        let mut envelope: Value =
             serde_json::from_str(&text).map_err(|e| format!("malformed callback JSON: {e}"))?;
         if let Some(err) = envelope.get("error") {
             let kind = err
@@ -107,8 +105,8 @@ impl JniNativeTransport {
             return Err(format!("__nj_kind:{kind}__{msg}"));
         }
         envelope
-            .get("ok")
-            .cloned()
+            .get_mut("ok")
+            .map(Value::take)
             .ok_or_else(|| "missing ok field in transport reply".to_owned())
     }
 }
@@ -124,10 +122,13 @@ impl NativeTransport for JniNativeTransport {
         host: &HostDescriptor,
         include_unadded: bool,
     ) -> Result<NativeLibrary, String> {
-        let arg = if include_unadded { "include=unadded" } else { "" };
+        let arg = if include_unadded {
+            "include=unadded"
+        } else {
+            ""
+        };
         let ok = self.invoke(&host.uuid, "library", arg)?;
-        serde_json::from_value::<NativeLibrary>(ok)
-            .map_err(|e| format!("malformed library: {e}"))
+        NativeLibrary::from_json(ok).map_err(|e| format!("malformed library: {e}"))
     }
 
     fn session(&self, host: &HostDescriptor) -> Result<Session, String> {
@@ -220,7 +221,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoIm
     hidden_entries_json: JString,
 ) -> jstring {
     let Some(entry) = REPOS.get(handle) else {
-        return new_jstring(&env, r#"{"recents":false,"favourites":false,"hidden":false}"#);
+        return new_jstring(
+            &env,
+            r#"{"recents":false,"favourites":false,"hidden":false}"#,
+        );
     };
     let recents = jstr(&mut env, &recents_json)
         .and_then(|s| entry.repo.recents_store().import_legacy_json(&s).ok())
@@ -246,13 +250,19 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoCa
     hosts_json: JString,
 ) -> jstring {
     let Some(entry) = REPOS.get(handle) else {
-        return new_jstring(&env, &serde_json::to_string(&ConsoleSnapshot::default()).unwrap());
+        return new_jstring(
+            &env,
+            &serde_json::to_string(&ConsoleSnapshot::default()).unwrap(),
+        );
     };
     let hosts: Vec<HostDescriptor> = jstr(&mut env, &hosts_json)
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
     let snap = entry.repo.cached(&hosts);
-    new_jstring(&env, &serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()))
+    new_jstring(
+        &env,
+        &serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -268,7 +278,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoRe
     callback: JObject,
 ) -> jstring {
     let Some(entry) = REPOS.get(handle) else {
-        return new_jstring(&env, &serde_json::to_string(&ConsoleSnapshot::default()).unwrap());
+        return new_jstring(
+            &env,
+            &serde_json::to_string(&ConsoleSnapshot::default()).unwrap(),
+        );
     };
     let hosts: Vec<HostDescriptor> = jstr(&mut env, &hosts_json)
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -278,11 +291,16 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoRe
         Err(msg) => return new_jstring(&env, &err_envelope(&msg)),
     };
     let snap = if now_ms > 0 {
-        entry.repo.refresh_at(&hosts, transport.as_ref(), now_ms as u64)
+        entry
+            .repo
+            .refresh_at(&hosts, transport.as_ref(), now_ms as u64)
     } else {
         entry.repo.refresh(&hosts, transport.as_ref())
     };
-    new_jstring(&env, &serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()))
+    new_jstring(
+        &env,
+        &serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into()),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -300,7 +318,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoAd
     let Some(entry) = REPOS.get(handle) else {
         return new_jstring(&env, &err_envelope("repository handle missing"));
     };
-    let Some(host) = jstr(&mut env, &host_json).and_then(|s| serde_json::from_str::<HostDescriptor>(&s).ok()) else {
+    let Some(host) =
+        jstr(&mut env, &host_json).and_then(|s| serde_json::from_str::<HostDescriptor>(&s).ok())
+    else {
         return new_jstring(&env, &err_envelope("invalid host descriptor"));
     };
     let Some(gid) = jstr(&mut env, &game_id) else {
@@ -329,10 +349,17 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoSe
     let Some(entry) = REPOS.get(handle) else {
         return JNI_FALSE;
     };
-    let Some(keys) = jstr(&mut env, &keys_json).and_then(|s| serde_json::from_str::<Vec<Favourite>>(&s).ok()) else {
+    let Some(keys) =
+        jstr(&mut env, &keys_json).and_then(|s| serde_json::from_str::<Vec<Favourite>>(&s).ok())
+    else {
         return JNI_FALSE;
     };
-    jbool(entry.repo.set_hidden(keys, hidden != JNI_FALSE).unwrap_or(false))
+    jbool(
+        entry
+            .repo
+            .set_hidden(keys, hidden != JNI_FALSE)
+            .unwrap_or(false),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -348,7 +375,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoRe
         && let Ok(recent) = serde_json::from_value::<Recent>(val.clone())
     {
         let host_name = val.get("host_name").and_then(Value::as_str).unwrap_or("");
-        let _ = entry.repo.recents_store().record_with_host_name(recent, host_name);
+        let _ = entry
+            .repo
+            .recents_store()
+            .record_with_host_name(recent, host_name);
     }
 }
 
@@ -401,10 +431,14 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoPr
     let q = jstr(&mut env, &query).unwrap_or_default();
     let sort = Sort {
         by: jstr(&mut env, &sort_by).map_or(HomeSort::Title, |s| HomeSort::from_wire(&s)),
-        order: jstr(&mut env, &sort_order).map_or(HomeOrder::Ascending, |s| HomeOrder::from_wire(&s)),
+        order: jstr(&mut env, &sort_order)
+            .map_or(HomeOrder::Ascending, |s| HomeOrder::from_wire(&s)),
     };
     let proj = entry.repo.project_home(&hosts, &filter, &q, sort);
-    new_jstring(&env, &serde_json::to_string(&proj).unwrap_or_else(|_| "{}".into()))
+    new_jstring(
+        &env,
+        &serde_json::to_string(&proj).unwrap_or_else(|_| "{}".into()),
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -418,7 +452,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoGa
     native_api: jboolean,
 ) -> jstring {
     let Some(entry) = REPOS.get(handle) else {
-        return new_jstring(&env, r#"{"state":"idle","can_start":false,"installed":true,"end":"none","other_running":null,"held_by_other":false,"resumes":false}"#);
+        return new_jstring(
+            &env,
+            r#"{"state":"idle","can_start":false,"installed":true,"end":"none","other_running":null,"held_by_other":false,"resumes":false}"#,
+        );
     };
     let hosts: Vec<HostDescriptor> = jstr(&mut env, &hosts_json)
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -426,14 +463,21 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoGa
     let hid = jstr(&mut env, &host_id).unwrap_or_default();
     let snap = entry.repo.cached(&hosts);
     let host_desc = hosts.iter().find(|h| h.uuid == hid);
-    let lib = entry.repo.library_store().load(&hid).map(|nl| nl.library).or_else(|| {
-        host_desc.and_then(|h| {
-            h.classic_apps.as_ref().map(|ca| {
-                let running = h.running_app_id.map(|id| (id, h.running_app_uuid.as_deref()));
-                nightjar_core::console::classic_library(ca, running)
+    let lib = entry
+        .repo
+        .library_store()
+        .load(&hid)
+        .map(|nl| nl.library)
+        .or_else(|| {
+            host_desc.and_then(|h| {
+                h.classic_apps.as_ref().map(|ca| {
+                    let running = h
+                        .running_app_id
+                        .map(|id| (id, h.running_app_uuid.as_deref()));
+                    nightjar_core::console::classic_library(ca, running)
+                })
             })
-        })
-    });
+        });
     let sess = snap.sessions.get(&hid);
     let src = Source {
         id: 1,
@@ -449,7 +493,11 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_repoGa
         session: sess,
         host_control: entry.repo.host_control_for(&hid),
     };
-    let d = detail(&src, u32::try_from(app_id).unwrap_or(0), native_api != JNI_FALSE);
+    let d = detail(
+        &src,
+        u32::try_from(app_id).unwrap_or(0),
+        native_api != JNI_FALSE,
+    );
     let out = json!({
         "state": match d.state {
             nightjar_policy::console::GameState::Idle => "idle",
@@ -544,7 +592,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarConsoleJni_coopPr
         .unwrap_or(nightjar_core::http::native_api::error::ErrorCode::Unknown);
     let err = nightjar_core::http::Error::Api {
         status: u16::try_from(status).unwrap_or(500),
-        error: Box::new(nightjar_core::http::native_api::error::ApiError::new(parsed_code, msg)),
+        error: Box::new(nightjar_core::http::native_api::error::ApiError::new(
+            parsed_code,
+            msg,
+        )),
     };
     new_jstring(&env, CoopProblem::of(&err).kind())
 }

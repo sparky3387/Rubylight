@@ -14,10 +14,12 @@ pub(crate) use drivers::{
     install_drivers,
 };
 pub(crate) use profile::{
-    prepare_install, prepare_profile, trust_console_or_warn, unrepairable, untrust_console,
-    updates_in_place,
+    prepare_install, prepare_profile, trust_console, trust_console_or_warn, unrepairable,
+    untrust_console, updates_in_place,
 };
-pub(crate) use side_by_side::{SIDE_BY_SIDE_MARK, ensure_idle, probe, streaming, wait_ready};
+pub(crate) use side_by_side::{
+    SIDE_BY_SIDE_MARK, ensure_idle, probe, rust_host_version, streaming, wait_ready,
+};
 pub use side_by_side::{pc_address, side_by_side_result, web_port};
 pub(crate) use staging::{
     prepare_staging_root, register, remove_legacy_staging, replace_file, secure_install,
@@ -26,9 +28,9 @@ pub(crate) use staging::{
 
 use driver_repair::remember_driver_choice;
 use profile::{
-    Target, import_error, migration_source, nvprefs_undo_pending, outside_other_hosts,
-    refuse_foreign_service, secure_profile, stop_running, target, trust_console,
-    undo_profile_on_error,
+    Target, begin_import, clear_import_marker, import_error, migration_source,
+    nvprefs_undo_pending, outside_other_hosts, recover_interrupted_import, refuse_foreign_service,
+    secure_profile, stop_running, target, undo_profile_on_error,
 };
 use side_by_side::{earlier_settings_moved, pc_name, port_free, prepare_side_by_side_profile};
 use staging::{SwitchFailure, copy_package, create_install, remove_legacy, switch_service, unpack};
@@ -65,20 +67,74 @@ pub struct Outcome {
     pub side_by_side: bool,
     pub restart_needed: bool,
     pub notes: Vec<String>,
+    /// Prominent warnings beside the notes (rendered by `main.rs`'s finished
+    /// dialog after the notes): a security-relevant failure the cosmetic
+    /// notes must not bury, currently only an unrestrictible profile folder.
+    pub warnings: Vec<String>,
+}
+/// The prominent warning for a profile folder whose permissions could not be
+/// restricted (credentials and pairing data live there).
+fn secure_profile_warning(profile: &Path, error: &anyhow::Error) -> String {
+    format!(
+        "Security warning: the permissions of {} could not be restricted to Administrators and the service account, even after retrying: {error:#}. Other local accounts may be able to read the credentials and pairing data stored there. Restrict that folder in its Properties > Security tab, or run setup again.",
+        profile.display()
+    )
+}
+/// Restrict the profile, retrying once (a folder the just-started host is
+/// still creating can refuse the first attempt); a second failure becomes a
+/// prominent [`Outcome::warnings`] entry, not a cosmetic note.
+fn secure_profile_retried(profile: &Path, warnings: &mut Vec<String>) {
+    secure_profile_retry_with(profile, warnings, secure_profile);
+}
+fn secure_profile_retry_with(
+    profile: &Path,
+    warnings: &mut Vec<String>,
+    mut secure: impl FnMut(&Path) -> Result<()>,
+) {
+    if let Err(first) = secure(profile) {
+        match secure(profile) {
+            Ok(()) => line(format!(
+                "note: the permissions of {} were restricted on retry (first attempt: {first:#})",
+                profile.display()
+            )),
+            Err(error) => {
+                let warning = secure_profile_warning(profile, &error);
+                line(format!("warning: {warning} (first attempt: {first:#})"));
+                warnings.push(warning);
+            }
+        }
+    }
+}
+/// The one retry of an earlier [`secure_profile`] failure, run after the
+/// service started (the host may have created the folders since).
+fn secure_profile_deferred_retry(profile: &Path, first: anyhow::Error, warnings: &mut Vec<String>) {
+    match secure_profile(profile) {
+        Ok(()) => line(format!(
+            "note: the permissions of {} were restricted after the service started (first attempt: {first:#})",
+            profile.display()
+        )),
+        Err(error) => {
+            let warning = secure_profile_warning(profile, &error);
+            line(format!("warning: {warning} (first attempt: {first:#})"));
+            warnings.push(warning);
+        }
+    }
 }
 /// Rubylight's own processes.
-pub const OWN_PROCESSES: [&str; 4] = [
+pub const OWN_PROCESSES: [&str; 5] = [
     "butterpollo.exe",
     "butterpollo-service.exe",
     "Start Rubylight.exe",
     "Start Butterpollo.exe",
+    "rubylight-mcp.exe",
 ];
 /// Processes of Rubylight and of the hosts it replaces.
-pub const HOST_PROCESSES: [&str; 10] = [
+pub const HOST_PROCESSES: [&str; 11] = [
     "butterpollo.exe",
     "butterpollo-service.exe",
     "Start Rubylight.exe",
     "Start Butterpollo.exe",
+    "rubylight-mcp.exe",
     "sunshine.exe",
     "sunshinesvc.exe",
     "sunshine_wgc_capture.exe",
@@ -189,6 +245,29 @@ fn moved_aside(error: anyhow::Error, aside: &Path) -> anyhow::Error {
         aside.display()
     )
 }
+/// Exclusive handle on `update.lock`, retrying brief `ERROR_SHARING_VIOLATION`
+/// windows matching `update::open_lock`.
+fn open_update_lock(profile: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::time::{Duration, Instant};
+    let path = profile.join("update.lock");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+        {
+            Ok(file) => return Ok(file),
+            Err(error) if error.raw_os_error() == Some(32) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
 fn install_with(
     options: &Options,
     progress: &Progress,
@@ -226,6 +305,7 @@ fn install_with(
     // folder is gone and setup installs in full.
     *set_aside = prepare_profile(&profile, found.service_install.is_some())?;
     let mut notes = Vec::new();
+    let mut warnings = Vec::new();
     if let Some(aside) = set_aside {
         notes.push(format!(
             "An earlier Rubylight settings folder could be changed by accounts other than Administrators, so setup moved it to {} and Rubylight starts with new settings. You can delete that folder.",
@@ -238,6 +318,12 @@ fn install_with(
     let mut restart_needed = false;
 
     if updating {
+        std::fs::create_dir_all(&profile)?;
+        // Hold `update.lock` before mutating SCM or pending file renames so a
+        // concurrent setup cannot race with this in-place update. Drop it right
+        // before `update::run`, which re-acquires `update.lock` exclusively.
+        let update_lock =
+            open_update_lock(&profile).context("Another update is already running")?;
         // Before changing the service; update::run checks again before stopping.
         ensure_idle(probe(&profile), options.end_streams)?;
         // The launcher and the scripts read the record, should it be lost.
@@ -251,6 +337,7 @@ fn install_with(
             &install.join("butterpollo-service.exe"),
         )?;
         system::prune_pending_renames(&install);
+        drop(update_lock);
         crate::update::run(
             &install,
             options.start,
@@ -281,12 +368,9 @@ fn install_with(
                 install.display()
             ));
         }
-        if let Err(error) = secure_profile(&profile) {
-            notes.push(format!(
-                "The permissions of {} could not be restricted: {error:#}",
-                profile.display()
-            ));
-        }
+        // The update already started the service; a failure retries once,
+        // then warns prominently rather than as a cosmetic note.
+        secure_profile_retried(&profile, &mut warnings);
         refresh_entries(&install, &mut notes);
         return Ok(Outcome {
             web_port: web_port(&profile),
@@ -294,6 +378,7 @@ fn install_with(
             install,
             restart_needed,
             notes,
+            warnings,
         });
     }
     if let Target::Move(old) = &target {
@@ -306,6 +391,7 @@ fn install_with(
             &mut payload,
             progress,
             notes,
+            warnings,
         );
     }
 
@@ -313,6 +399,10 @@ fn install_with(
     let previous = if side_by_side {
         None
     } else {
+        // A setup that died mid-import left a partial profile that
+        // `migration_source` would refuse forever; journal recovery wipes
+        // it only when nothing of Rubylight's exists yet (see profile.rs).
+        recover_interrupted_import(&found, &profile)?;
         migration_source(&found, &profile, &install)?
     };
     let created = create_install(&install)?;
@@ -341,7 +431,7 @@ fn install_with(
     system::kill(plan.end);
     // An update that did not finish is rolled back first; its record would
     // otherwise make the service put that backup over this installation.
-    crate::update::recover(&profile)?;
+    crate::update::recover_for(&profile, &install)?;
 
     if let Some(root) = &previous {
         line(format!("previous installation: {}", root.display()));
@@ -378,6 +468,7 @@ fn install_with(
                 } else {
                     root.clone()
                 };
+                begin_import(&profile, &source)?;
                 let (code, output) = system::run(
                     &staging.path().join("butterpollo.exe").display().to_string(),
                     &[
@@ -412,7 +503,8 @@ fn install_with(
                 payload::packaged_stub(staging.path(), &entries)?.as_deref(),
             )
         },
-    )?;
+    )
+    .inspect_err(|_| clear_import_marker(&profile))?;
     if let Some(aside) = earlier {
         notes.push(earlier_settings_moved(aside));
     }
@@ -438,11 +530,25 @@ fn install_with(
         SERVICE_DESCRIPTION,
         &install.join("butterpollo-service.exe"),
     )?;
-    system::firewall_allow(FIREWALL_RULE, &install.join("butterpollo.exe"))?;
+    // The import committed once Rubylight's service runs from the new
+    // installation: a later run must never wipe this profile as a partial
+    // import again.
+    clear_import_marker(&profile);
+    // From here the installation stands (files copied, previous host
+    // removed, service registered), so a cosmetic step that fails is a
+    // note, not an error rolling the finished dialog back.
+    if let Err(error) = system::firewall_allow(FIREWALL_RULE, &install.join("butterpollo.exe")) {
+        notes.push(format!(
+            "The Windows Firewall rule could not be created: {error:#}"
+        ));
+    }
     for rule in plan.firewall_rules {
         system::firewall_remove(rule);
     }
-    secure_profile(&profile)?;
+    // Security-relevant, unlike the firewall/register notes around it: a
+    // failure retries once after the service starts (below); still failing
+    // then warns prominently instead of sitting among the cosmetic notes.
+    let mut profile_permissions = secure_profile(&profile).err();
 
     remember_driver_choice(&profile, options.display_driver, options.gamepad_driver);
     restart_needed |= install_drivers(
@@ -486,22 +592,35 @@ fn install_with(
         crate::uninstall::remove_stale_layers();
     }
     crate::uninstall::remove_earlier_folder(&install);
-    register(&install, &entries)?;
+    if let Err(error) = register(&install, &entries) {
+        notes.push(format!("Rubylight could not be listed in Apps: {error:#}"));
+    }
 
     let web_port = web_port(&profile);
     if options.start {
         progress.set("Starting Rubylight…");
-        if system::start_service_unless_disabled(service)? {
-            wait_ready(probe(&profile), Some(env!("CARGO_PKG_VERSION")))?;
-            // The host made the console's certificate as it started.
-            if let Err(error) = trust_console(&profile) {
-                notes.push(format!(
-                    "Browsers will warn about the console's certificate: its root could not be trusted: {error:#}"
-                ));
-            }
-        } else {
-            notes.push(crate::update::DISABLED_WARNING.into());
+        match system::start_service_unless_disabled(service) {
+            Ok(true) => match wait_ready(probe(&profile), Some(env!("CARGO_PKG_VERSION"))) {
+                Ok(()) => {
+                    // The host made the console's certificate as it started.
+                    if let Err(error) = trust_console(&profile) {
+                        notes.push(format!(
+                            "Browsers will warn about the console's certificate: its root could not be trusted: {error:#}"
+                        ));
+                    }
+                }
+                Err(error) => notes.push(format!(
+                    "Rubylight is installed but did not answer when started: {error:#}. Start the {service} service in Services, or run setup again; the setup log has the details."
+                )),
+            },
+            Ok(false) => notes.push(crate::update::DISABLED_WARNING.into()),
+            Err(error) => notes.push(format!(
+                "Rubylight is installed but its service could not be started: {error:#}. Start the {service} service in Services; the setup log has the details."
+            )),
         }
+    }
+    if let Some(first) = profile_permissions.take() {
+        secure_profile_deferred_retry(&profile, first, &mut warnings);
     }
     restart.services.clear();
     crate::update::record_installed(&profile);
@@ -512,6 +631,7 @@ fn install_with(
         side_by_side,
         restart_needed,
         notes,
+        warnings,
     })
 }
 /// Uninstall the hosts `found` lists. A failure to remove one is a note; only
@@ -640,6 +760,7 @@ fn move_install(
     payload: &mut Payload,
     progress: &Progress,
     mut notes: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> Result<Outcome> {
     line(format!(
         "moving Rubylight from {} to {}",
@@ -660,7 +781,9 @@ fn move_install(
         system::stop_service,
         system::start_service,
     )?;
-    crate::update::recover(profile)?;
+    // Never restore files into the untrusted `old` folder; supersede any
+    // pending recovery record instead before installing into `install`.
+    crate::update::supersede_pending(profile)?;
     progress.set("Installing files…");
     system::prune_pending_renames(install);
     copy_package(staging.path(), install, &entries)?;
@@ -729,12 +852,9 @@ fn move_install(
     if let Err(error) = register(install, &entries) {
         notes.push(format!("Rubylight could not be listed in Apps: {error:#}"));
     }
-    if let Err(error) = secure_profile(profile) {
-        notes.push(format!(
-            "The permissions of {} could not be restricted: {error:#}",
-            profile.display()
-        ));
-    }
+    // The service started from the new folder above; retry once, then warn
+    // prominently rather than as a cosmetic note.
+    secure_profile_retried(profile, &mut warnings);
     refresh_entries(install, &mut notes);
     remember_driver_choice(profile, options.display_driver, options.gamepad_driver);
     if let Err(error) = crate::usbip::remember(profile, options.usbip_driver) {
@@ -754,6 +874,7 @@ fn move_install(
         side_by_side: service == host_service::SIDE_BY_SIDE,
         restart_needed,
         notes,
+        warnings,
     })
 }
 
@@ -774,3 +895,42 @@ use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod secure_profile_retry_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn a_profile_restriction_failure_retries_once_and_then_warns_prominently() {
+        let profile = Path::new("profile");
+        // Fails first, succeeds on the retry: no warning.
+        let attempts = Cell::new(0);
+        let mut warnings = Vec::new();
+        secure_profile_retry_with(profile, &mut warnings, |_| {
+            attempts.set(attempts.get() + 1);
+            if attempts.get() == 1 {
+                Err(anyhow!("denied"))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(attempts.get(), 2);
+        assert!(warnings.is_empty(), "{warnings:?}");
+
+        // Fails both attempts: one prominent security warning naming the folder.
+        let attempts = Cell::new(0);
+        secure_profile_retry_with(profile, &mut warnings, |_| {
+            attempts.set(attempts.get() + 1);
+            Err(anyhow!("denied"))
+        });
+        assert_eq!(attempts.get(), 2);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].starts_with("Security warning:"),
+            "{}",
+            warnings[0]
+        );
+        assert!(warnings[0].contains("profile"), "{}", warnings[0]);
+    }
+}

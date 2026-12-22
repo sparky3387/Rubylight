@@ -4,4 +4,5 @@
     <string name="add_pc_connecting">正在连接…</string>
     <string name="add_pc_service_unavailable">无法启动电脑发现功能。请关闭此界面后重试。</string>
     <string name="sheet_close">关闭菜单</string>
+    <string name="add_pc_port_error">请输入 1 到 65535 之间的端口号，或省略端口以使用默认值。</string>
 </resources>

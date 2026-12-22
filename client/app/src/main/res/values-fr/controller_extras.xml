@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">Souris manette pas à pas</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">En mode souris à la manette, maintenez X pour déplacer le curseur par pas fixes en pixels sur les petits éléments. Appuyez sur Y pour changer le pas (1–128 px).</string>
-    <string name="stream_mouse_step">Pas de la souris : %1$d px</string>
     <string name="title_checkbox_capture_system_keys">Envoyer les touches système</string>
     <string name="title_checkbox_back_as_meta">Retour du clavier en touche Windows</string>
     <string name="summary_checkbox_back_as_meta">Associe la touche Retour d’un clavier physique à la touche Windows au lieu d’Esc. Le geste Retour d’Android et le raccourci du Centre de contrôle restent actifs.</string>

@@ -24,7 +24,9 @@ use butterpollo_stream::{
     tls::Connection,
 };
 use rubylight_native_api::{
-    doctor::{DoctorAction, DoctorApplyRequest, DoctorSnapshot, EncoderFacts, WINDOW_SECONDS},
+    doctor::{
+        DoctorAction, DoctorApplyRequest, DoctorSnapshot, EncoderFacts, RemedyId, WINDOW_SECONDS,
+    },
     error::ErrorCode,
 };
 use std::{
@@ -61,9 +63,14 @@ pub async fn apply(
                 format!("The body is not a Stream Doctor request: {error}."),
             )
         })?;
-    let snapshot = tokio::task::spawn_blocking(move || run(&h, &client, &request))
-        .await
-        .map_err(|error| Failure::internal("apply the stream doctor's remedy", error))??;
+    let snapshot = tokio::task::spawn_blocking(move || {
+        // Recheck live pairing and Launch permission right before applying a remedy.
+        let client = caller(&h, &c)?;
+        require(&client, LAUNCH, "Launch applications")?;
+        run(&h, &client, &request)
+    })
+    .await
+    .map_err(|error| Failure::internal("apply the stream doctor's remedy", error))??;
     Ok(json(StatusCode::OK, &snapshot))
 }
 
@@ -80,41 +87,69 @@ fn run(
     let owner = owns(&s);
     let ceiling = ceiling_kbps(h, &s);
     let mut trials = s.doctor.lock().unwrap_or_else(PoisonError::into_inner);
-    // The bitrate with the launch's FEC share inside it: the step keeps the share,
-    // so the encoder's rate moves by the same fifth and an undo gives back the same.
-    let (live, share) = s.client_bitrate();
     let undo = request.action == DoctorAction::Undo;
-    let (kbps, launch_share) = if undo {
-        trials.begin_undo(
-            owner,
-            request.remedy,
-            request.trial_id.as_deref(),
-            live,
-            ceiling,
-        )
-    } else {
-        trials
-            .check_apply(owner, request.remedy, live, ceiling)
-            .map(|target| (target, share))
+    match request.remedy {
+        RemedyId::BitrateStepdown => {
+            // The bitrate with the launch's FEC share inside it: the step keeps the share,
+            // so the encoder's rate moves by the same fifth and an undo gives back the same.
+            let (live, share) = s.client_bitrate();
+            let (kbps, launch_share) = if undo {
+                trials.begin_undo(
+                    owner,
+                    request.remedy,
+                    request.trial_id.as_deref(),
+                    live,
+                    ceiling,
+                )
+            } else {
+                trials
+                    .check_apply(owner, request.remedy, live, ceiling)
+                    .map(|target| (target, share))
+            }
+            .map_err(refused)?;
+            if !s.set_client_bitrate_from(live, kbps, launch_share) {
+                return Err(refused(Refusal::Moved));
+            }
+            nvhttp::client_bitrate_set(&s, kbps, kbps);
+            if undo {
+                trials.undone();
+            } else {
+                trials.applied(live, share, kbps);
+            }
+            tracing::info!(
+                client = %client.name,
+                undo,
+                from_kbps = live,
+                to_kbps = kbps,
+                "stream doctor: bitrate step-down {}",
+                if undo { "undone" } else { "applied" }
+            );
+        }
+        RemedyId::WifiKeepAwake => {
+            let live_ms = s.wifi_keepawake_ms();
+            let target_ms = if undo {
+                trials.begin_undo_keepawake(owner, request.trial_id.as_deref(), live_ms)
+            } else {
+                trials.check_apply_keepawake(owner, live_ms)
+            }
+            .map_err(refused)?;
+            let applied_ms = s.set_wifi_keepawake_ms(target_ms);
+            if undo {
+                trials.undone_keepawake();
+            } else {
+                trials.applied_keepawake(live_ms, applied_ms);
+            }
+            tracing::info!(
+                client = %client.name,
+                undo,
+                from_ms = live_ms,
+                to_ms = applied_ms,
+                "stream doctor: wifi keep-awake {}",
+                if undo { "undone" } else { "applied" }
+            );
+        }
+        RemedyId::Unknown => return Err(refused(Refusal::UnknownRemedy)),
     }
-    .map_err(refused)?;
-    if !s.set_client_bitrate_from(live, kbps, launch_share) {
-        return Err(refused(Refusal::Moved));
-    }
-    nvhttp::client_bitrate_set(&s, kbps, kbps);
-    if undo {
-        trials.undone();
-    } else {
-        trials.applied(live, share, kbps);
-    }
-    tracing::info!(
-        client = %client.name,
-        undo,
-        from_kbps = live,
-        to_kbps = kbps,
-        "stream doctor: bitrate step-down {}",
-        if undo { "undone" } else { "applied" }
-    );
     drop(trials);
     Ok(snapshot(h, true, Some(&s)))
 }
@@ -155,6 +190,7 @@ fn snapshot(h: &Shared, may_change: bool, s: Option<&Session>) -> DoctorSnapshot
             owner: false,
             may_change,
             ceiling_kbps: 0,
+            live_keepawake_ms: 0,
             encoder: None,
             stages: None,
         };
@@ -185,6 +221,7 @@ fn snapshot(h: &Shared, may_change: bool, s: Option<&Session>) -> DoctorSnapshot
         owner: owns(s),
         may_change,
         ceiling_kbps: ceiling_kbps(h, s),
+        live_keepawake_ms: s.wifi_keepawake_ms(),
         encoder: Some(encoder),
         stages: doctor::stages(&report, rates.as_ref()),
     };

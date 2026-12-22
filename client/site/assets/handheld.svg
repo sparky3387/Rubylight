@@ -1,0 +1,118 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 530" fill="none">
+  <title>Handheld frame</title>
+  <defs>
+    <!-- Side walls catch the warm light from the display. -->
+    <linearGradient id="wall">
+      <stop stop-color="#655c59"/><stop offset=".04" stop-color="#18181a"/>
+      <stop offset=".13" stop-color="#060608"/><stop offset=".5" stop-color="#2b2223"/>
+      <stop offset=".85" stop-color="#07080a"/><stop offset=".96" stop-color="#241b1b"/><stop offset="1" stop-color="#6e4a42"/>
+    </linearGradient>
+    <linearGradient id="shell" x2="0" y2="1">
+      <stop stop-color="#7c7672"/><stop offset=".007" stop-color="#4f4e4f"/>
+      <stop offset=".04" stop-color="#2c2d30"/><stop offset=".21" stop-color="#212226"/>
+      <stop offset=".7" stop-color="#141518"/><stop offset=".94" stop-color="#0e0f12"/><stop offset="1" stop-color="#020305"/>
+    </linearGradient>
+    <linearGradient id="grip">
+      <stop stop-color="#19191c"/><stop offset=".03" stop-color="#404045"/>
+      <stop offset=".13" stop-color="#79777b"/><stop offset=".35" stop-color="#46464a"/>
+      <stop offset=".87" stop-color="#141519"/><stop offset="1" stop-color="#060608"/>
+    </linearGradient>
+    <linearGradient id="lip" x2="0" y2="1">
+      <stop stop-color="#eaded2"/><stop offset=".06" stop-color="#716965"/>
+      <stop offset=".5" stop-color="#242427"/><stop offset="1" stop-color="#433b3a"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#9a918a"/><stop offset=".16" stop-color="#514e4e"/>
+      <stop offset=".62" stop-color="#29292b"/><stop offset="1" stop-color="#121114"/>
+    </linearGradient>
+    <linearGradient id="rimIn" x2="0" y2="1">
+      <stop stop-color="#030406"/><stop offset=".65" stop-color="#121316"/><stop offset="1" stop-color="#595555"/>
+    </linearGradient>
+    <radialGradient id="face" cx=".28" cy=".06" r=".86">
+      <stop stop-color="#535356"/><stop offset=".22" stop-color="#363639"/>
+      <stop offset=".86" stop-color="#1f2024"/><stop offset="1" stop-color="#17181a"/>
+    </radialGradient>
+    <radialGradient id="rubber" cx=".48" cy=".6" r=".65">
+      <stop stop-color="#25262a"/><stop offset=".73" stop-color="#161619"/>
+      <stop offset=".9" stop-color="#050506"/><stop offset="1" stop-color="#000"/>
+    </radialGradient>
+    <radialGradient id="red">
+      <stop offset=".76" stop-color="#300716"/><stop offset=".94" stop-color="#ff2647"/><stop offset="1" stop-color="#5a101c"/>
+    </radialGradient>
+    <linearGradient id="glass" x2=".95" y2=".3">
+      <stop stop-color="#201e1e"/><stop offset=".14" stop-color="#0c0c0d"/>
+      <stop offset=".63" stop-color="#010102"/><stop offset="1" stop-color="#151214"/>
+    </linearGradient>
+    <filter id="shade" x="-60%" y="-60%" width="220%" height="230%">
+      <feDropShadow dx="3" dy="9" stdDeviation="7" flood-color="#000" flood-opacity=".95"/>
+    </filter>
+    <filter id="fine" x="-50%" y="-50%" width="200%" height="220%">
+      <feDropShadow dx="0" dy="4" stdDeviation="2.5" flood-color="#000" flood-opacity=".95"/>
+    </filter>
+    <pattern id="pores" width="9" height="9" patternUnits="userSpaceOnUse">
+      <circle cx="4.5" cy="5.6" r="2.8" fill="#424143"/>
+      <circle cx="4.5" cy="4.5" r="2.8" fill="#040406"/>
+    </pattern>
+    <g id="handle">
+      <path d="M56 59Q61 10 101 9H172Q183 9 183 32V62" fill="url(#wall)" stroke="#060607" stroke-width="5"/>
+      <path d="M68 28Q73 6 172 11" stroke="url(#lip)" stroke-width="3"/>
+      <path d="M201 21H128Q20 21 15 152L10 351Q8 513 90 512H134Q166 511 194 488" fill="url(#shell)"/>
+      <path d="M132 20Q19 19 15 154L10 350Q9 514 97 511H119Q157 511 183 489L183 20" fill="url(#grip)" opacity=".34"/>
+      <path d="M170 21H123Q23 19 16 153L10 351Q9 506 88 511" stroke="url(#lip)" stroke-width="2.5"/>
+      <path d="M178 26V492" stroke="#010102" stroke-opacity=".7" stroke-width="2"/>
+      <rect x="68" y="426" width="81" height="30" rx="14" fill="url(#pores)"/>
+    </g>
+    <g id="stick">
+      <circle r="68" fill="url(#rimIn)"/>
+      <circle r="65" fill="#030305"/>
+      <circle r="60" fill="url(#red)"/>
+      <circle r="57" fill="#040507"/>
+      <circle r="54" fill="url(#rim)"/>
+      <circle r="52" fill="url(#rubber)"/>
+      <circle r="45" cy="-6" fill="url(#shell)" filter="url(#shade)"/>
+      <circle r="47" cy="-10" fill="url(#face)" stroke="url(#rim)" stroke-width="2"/>
+      <circle r="41.5" cy="-10" fill="url(#rubber)" stroke="#131416" stroke-width="3"/>
+      <circle r="38" cy="-10" fill="url(#rimIn)" opacity=".62"/>
+      <circle r="37" cy="-10" fill="url(#rubber)"/>
+      <circle r="43" cy="-10" stroke="#08080a" stroke-dasharray="2 2" stroke-width="4" opacity=".8"/>
+    </g>
+    <g id="key">
+      <circle r="28" fill="url(#rimIn)"/>
+      <circle r="25" fill="#030306"/>
+      <circle r="22.5" cy="-3" fill="url(#face)" stroke="url(#rim)" stroke-width="1.8" filter="url(#fine)"/>
+    </g>
+    <g id="menu">
+      <rect x="-24" y="-13" width="48" height="26" rx="13" fill="#050507" stroke="url(#rimIn)" stroke-width="3"/>
+      <rect x="-21" y="-12" width="42" height="21" rx="10" fill="url(#face)" stroke="url(#rim)"/>
+    </g>
+  </defs>
+  <path d="M120 32H1080Q1183 32 1188 166L1194 360Q1196 519 1107 522Q1066 528 1015 508L990 503H209L183 509Q141 527 91 522Q5 520 6 360L12 166Q17 32 120 32Z" fill="url(#wall)" stroke="#080709" stroke-width="3"/>
+  <rect x="94" y="21" width="1012" height="471" rx="38" fill="url(#shell)" stroke="url(#lip)" stroke-width="3"/>
+  <use href="#handle"/>
+  <use href="#handle" transform="translate(1200) scale(-1 1)"/>
+  <rect x="182" y="24" width="836" height="468" rx="22" fill="url(#glass)" stroke="url(#rimIn)" stroke-width="4"/>
+  <rect x="196" y="37" width="808" height="446" rx="18" fill="#010103" stroke="#252325"/>
+  <rect x="616" y="8" width="78" height="13" rx="5" fill="url(#rim)" stroke="#1b191a"/>
+  <rect x="535" y="9" width="54" height="12" rx="4" fill="url(#rim)" stroke="#1b191a"/>
+  <circle cx="504" cy="15" r="3" fill="#ff435d"/>
+  <use href="#menu" x="125" y="61"/>
+  <path d="M116 59H134" stroke="#b1ada9" stroke-width="2.5" stroke-linecap="round"/>
+  <use href="#menu" x="1075" y="61"/>
+  <path d="M1066 59H1084M1075 51V67" stroke="#b1ada9" stroke-width="2.5" stroke-linecap="round"/>
+  <use href="#stick" x="93" y="181"/>
+  <g transform="translate(101 340)">
+    <circle r="70" fill="url(#rimIn)" opacity=".6"/>
+    <path d="M-23-63H23V-23H63V23H23V63H-23V23H-63V-23H-23Z" fill="#020304" stroke="#050506" stroke-width="5" stroke-linejoin="round"/>
+    <path d="M-20-64H20V-24H60V16H20V56H-20V16H-60V-24H-20Z" fill="url(#face)" stroke="url(#rim)" stroke-width="3" stroke-linejoin="round" filter="url(#fine)"/>
+    <path d="M-7-40L0-50L7-40ZM-7 32L0 42L7 32ZM-38-11L-48-4L-38 3ZM38-11L48-4L38 3Z" fill="#0b0c0f"/>
+    <circle r="16" cy="-4" fill="url(#rubber)" opacity=".6"/>
+  </g>
+  <g transform="translate(1104 173)">
+    <use href="#key" y="-51"/><use href="#key" x="-51"/><use href="#key" x="51"/><use href="#key" y="51"/>
+    <g stroke="#d4d0cb" stroke-width="3.1" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M-7-64L0-54L7-64M0-54V-44M-58-13L-44 7M-44-13L-58 7M-8 58L0 38L8 58M-5 52H5"/>
+      <path d="M45-13H52Q58-13 58-8Q58-3 52-3H45M45-13V7H52Q59 7 59 2Q59-3 52-3"/>
+    </g>
+  </g>
+  <use href="#stick" x="1094" y="344"/>
+</svg>

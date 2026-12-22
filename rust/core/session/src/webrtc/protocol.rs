@@ -22,6 +22,14 @@ pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const MAX_CLIENT_ID_LENGTH: usize = 64;
 /// `proof` is 32 bytes in hex.
 pub const MAX_PROOF_LENGTH: usize = 128;
+/// The sealed-pairing parameters live in `butterpollo-crypto` beside the
+/// primitives; the TypeScript clients mirror these literals. A client that
+/// sends `pairingPublicKey` gets its credentials back sealed with them.
+pub use butterpollo_crypto::pairing_seal::{
+    PAIRING_PUBLIC_KEY_BYTES, PAIRING_SEAL_AAD_LABEL, PAIRING_SEAL_INFO, PAIRING_SEAL_SALT,
+};
+/// `pairingPublicKey` is a 65-byte uncompressed P-256 point in hex.
+pub const MAX_PAIRING_PUBLIC_KEY_LENGTH: usize = PAIRING_PUBLIC_KEY_BYTES * 2;
 
 /// The `code` of an `error` message. The strings are the protocol's own.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -225,6 +233,10 @@ pub enum ClientMessage {
         pin: String,
         #[serde(default)]
         client_name: String,
+        /// The client's ephemeral P-256 public key (hex), when it wants the
+        /// pairing reply sealed to it instead of sent in the clear.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pairing_public_key: Option<String>,
     },
     GetApps,
     GetAppArtwork {
@@ -332,9 +344,23 @@ impl ClientMessage {
                     return Err(invalid("clientId and proof are required"));
                 }
             }
-            Self::RequestPairing { pin, .. } => {
+            Self::RequestPairing {
+                pin,
+                pairing_public_key,
+                ..
+            } => {
                 if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(invalid("pin must have four digits"));
+                }
+                // Shape only here; whether the point is on the curve is the
+                // host's check before it asks for a PIN.
+                if let Some(key) = pairing_public_key
+                    && (key.len() != MAX_PAIRING_PUBLIC_KEY_LENGTH
+                        || !key.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(invalid(
+                        "pairingPublicKey must be a 65-byte P-256 public key in hex",
+                    ));
                 }
             }
             Self::GetAppArtwork { app_id }
@@ -512,8 +538,18 @@ pub enum ServerMessage {
     },
     Authenticated,
     Paired {
+        /// In the clear even when sealed: it names the device, and the client
+        /// needs it to check the sealed `{clientId, clientSecret}` it opens.
         client_id: String,
-        client_secret: Secret,
+        /// The new device's secret, in the clear only on a reply that never
+        /// crosses the network (loopback, HTTPS) or to a client that sent no
+        /// `pairingPublicKey`. Absent when `pairedSealed` carries it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client_secret: Option<Secret>,
+        /// `{clientId, clientSecret}` sealed to the client's ephemeral key
+        /// for this pairing attempt, when it sent `pairingPublicKey`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        paired_sealed: Option<String>,
     },
     GatewayStatus {
         gateway_name: String,
@@ -595,7 +631,18 @@ impl ServerMessage {
     pub fn paired(client_id: impl Into<String>, client_secret: impl Into<String>) -> Self {
         Self::Paired {
             client_id: client_id.into(),
-            client_secret: Secret(client_secret.into()),
+            client_secret: Some(Secret(client_secret.into())),
+            paired_sealed: None,
+        }
+    }
+
+    /// A `paired` reply whose secret travels only inside `paired_sealed`,
+    /// sealed to the ephemeral key of this pairing attempt.
+    pub fn paired_sealed(client_id: impl Into<String>, paired_sealed: impl Into<String>) -> Self {
+        Self::Paired {
+            client_id: client_id.into(),
+            client_secret: None,
+            paired_sealed: Some(paired_sealed.into()),
         }
     }
 

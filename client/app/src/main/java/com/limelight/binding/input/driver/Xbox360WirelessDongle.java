@@ -12,6 +12,10 @@ import com.limelight.LimeLog;
 
 import java.nio.ByteBuffer;
 
+/**
+ * Helper driver for the Xbox 360 Wireless Receiver that briefly claims each interface to set
+ * player-ring LEDs before handing control back to the kernel driver.
+ */
 public class Xbox360WirelessDongle extends AbstractController {
     private UsbDevice device;
     private UsbDeviceConnection connection;

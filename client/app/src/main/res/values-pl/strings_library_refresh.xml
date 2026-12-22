@@ -13,7 +13,7 @@
     <string name="library_no_matches">Żadna gra nie pasuje do wyszukiwania.</string>
     <string name="library_clear_search">Wyczyść wyszukiwanie</string>
     <string name="library_all_hidden">Wszystkie gry są ukryte</string>
-    <string name="library_no_apps">Brak aplikacji na tym komputerze</string>
+    <string name="library_no_apps">Brak udostępnionych aplikacji</string>
     <string name="library_offline">Ten komputer jest offline. Zapisana biblioteka nadal tu jest. Połącz się ponownie, aby grać.</string>
     <string name="library_hidden_notice">Gra ukryta w bibliotece</string>
     <string name="library_undo">Cofnij</string>
@@ -29,4 +29,5 @@
         <item quantity="many">%1$d gier · z ukrytymi</item>
         <item quantity="other">%1$d gry · z ukrytymi</item>
     </plurals>
+    <string name="library_empty_hint">Dodaj grę lub aplikację w aplikacji do strumieniowania na komputerze, a następnie odśwież tutaj listę.</string>
 </resources>

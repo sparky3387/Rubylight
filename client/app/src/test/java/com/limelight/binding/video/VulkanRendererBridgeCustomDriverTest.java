@@ -33,6 +33,9 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipOutputStream;
 
@@ -71,11 +74,16 @@ public class VulkanRendererBridgeCustomDriverTest {
         String lastError = "";
         Surface surfaceToReturn;
         Runnable onCustomCreate;
+        Runnable onLoadLibrary;
+        Runnable onProbe;
 
-        @Override public void loadLibrary() {}
+        @Override public void loadLibrary() {
+            if (onLoadLibrary != null) onLoadLibrary.run();
+        }
 
         @Override
         public boolean probe(String customHooksDir, String customDriverDir, String customDriverName) {
+            if (onProbe != null) onProbe.run();
             probeDriverNames.add(customDriverName);
             if (customDriverName != null) {
                 lastError = customProbeResult ? "" : customError;
@@ -307,6 +315,117 @@ public class VulkanRendererBridgeCustomDriverTest {
         // Re-selecting the driver clears the failure marker so the user can retry after an update.
         GpuDriverStore.select(context, driver);
         assertFalse(GpuDriverStore.videoImportFailed(context, driver));
+    }
+
+    @Test
+    public void concurrentVulkanProbeAndGpuDriverStoreSelectionNeverDeadlocks() throws Exception {
+        GpuDriverStore.Driver panvk = installPanvk();
+        GpuDriverStore.select(context, panvk);
+        VulkanRendererBridge.onCustomDriverChanged();
+
+        CountDownLatch vulkanInProbeLock = new CountDownLatch(1);
+        CountDownLatch storeInMonitor = new CountDownLatch(1);
+        AtomicReference<Throwable> error = new AtomicReference<>();
+
+        fake.onLoadLibrary = () -> {
+            vulkanInProbeLock.countDown();
+            try {
+                storeInMonitor.await(2, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+
+        Context storeHookContext = new ContextWrapper(context) {
+            @Override
+            public android.content.SharedPreferences getSharedPreferences(String name, int mode) {
+                if ("gpu-drivers".equals(name)) {
+                    storeInMonitor.countDown();
+                    try {
+                        // Give the probe thread time to reach GpuDriverStore.selected(ctx) while we hold GpuDriverStore.class.
+                        Thread.sleep(30);
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+                return super.getSharedPreferences(name, mode);
+            }
+        };
+
+        Thread probeThread = new Thread(() -> {
+            try {
+                assertTrue(VulkanRendererBridge.isSupported());
+            } catch (Throwable t) {
+                error.compareAndSet(null, t);
+            }
+        }, "test-vulkan-probe");
+
+        Thread selectThread = new Thread(() -> {
+            try {
+                assertTrue(vulkanInProbeLock.await(2, TimeUnit.SECONDS));
+                GpuDriverStore.select(storeHookContext, panvk);
+            } catch (Throwable t) {
+                error.compareAndSet(null, t);
+            }
+        }, "test-driver-select");
+
+        probeThread.start();
+        selectThread.start();
+        probeThread.join(5000);
+        selectThread.join(5000);
+        assertFalse("probe thread deadlocked", probeThread.isAlive());
+        assertFalse("select thread deadlocked", selectThread.isAlive());
+        if (error.get() != null) {
+            throw new AssertionError("Concurrent probe/select failed", error.get());
+        }
+
+        // Verify setAppContext() and GpuDriverStore.selected() do not block while a native probe holds PROBE_LOCK.
+        VulkanRendererBridge.onCustomDriverChanged();
+        CountDownLatch probeBlocking = new CountDownLatch(1);
+        CountDownLatch releaseProbe = new CountDownLatch(1);
+        fake.onLoadLibrary = null;
+        fake.onProbe = () -> {
+            probeBlocking.countDown();
+            try {
+                releaseProbe.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        };
+
+        Thread blockedProbe = new Thread(() -> {
+            try {
+                assertTrue(VulkanRendererBridge.isSupported());
+            } catch (Throwable t) {
+                error.compareAndSet(null, t);
+            }
+        }, "test-blocked-probe");
+        blockedProbe.start();
+        assertTrue("probe must enter nativeOps.probe()", probeBlocking.await(2, TimeUnit.SECONDS));
+
+        try {
+            CountDownLatch callerDone = new CountDownLatch(1);
+            Thread uiCaller = new Thread(() -> {
+                try {
+                    VulkanRendererBridge.setAppContext(context);
+                    assertEquals(panvk.id, GpuDriverStore.selected(context).id);
+                    callerDone.countDown();
+                } catch (Throwable t) {
+                    error.compareAndSet(null, t);
+                }
+            }, "test-ui-caller");
+            uiCaller.start();
+            assertTrue("setAppContext() and GpuDriverStore.selected() must not block on in-flight probe",
+                    callerDone.await(2, TimeUnit.SECONDS));
+            uiCaller.join(2000);
+        } finally {
+            releaseProbe.countDown();
+            blockedProbe.join(5000);
+        }
+        assertFalse("blocked probe thread must finish", blockedProbe.isAlive());
+        if (error.get() != null) {
+            throw new AssertionError("Concurrent setAppContext/selected failed", error.get());
+        }
     }
 
     private VulkanRendererBridge createBridge() {

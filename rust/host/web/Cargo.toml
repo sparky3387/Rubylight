@@ -21,13 +21,13 @@ butterpollo-win-display = { path = "../../windows/display" }
 butterpollo-win-graphics = { path = "../../windows/graphics" }
 butterpollo-win-io = { path = "../../windows/io" }
 butterpollo-stream = { path = "../stream" }
-tokio = { version = "1.48", features = ["full"] }
+tokio = { version = "1.48", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 axum = { version = "0.8", features = ["ws"] }
 hyper = { version = "1", features = ["http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 tokio-util = { version = "0.7", features = ["io"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
-base64 = "0.22"
+base64 = "0.23"
 hex = "0.4"
 rand = "0.8"
 sha2 = "0.10"

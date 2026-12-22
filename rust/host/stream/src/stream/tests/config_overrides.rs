@@ -2,6 +2,30 @@
 
 use super::super::*;
 
+// Issue #73: a decoder that freezes on long-term references takes 0 for itself, whatever the
+// client's budget, and the host's other devices keep theirs.
+#[test]
+fn a_devices_long_term_references_reach_its_stream_and_no_other_device() {
+    use butterpollo_media_policy::encoder_policy::{amf_ltr_frames, amf_offers_invalidation};
+    let f = crate::state::test_support::Fixture::new();
+    let others = f.client(u32::MAX);
+    let mut cube = others.clone();
+    cube.extra.insert(
+        "config_overrides".into(),
+        serde_json::json!({"amd_ltr_frames": 0}),
+    );
+    let hevc = butterpollo_media_policy::rtsp::Negotiated {
+        codec: 1,
+        references: 0,
+        ..Default::default()
+    };
+    let config = effective_config(&f.host, &f.launch(cube, Role::Stream)).unwrap();
+    assert_eq!(amf_ltr_frames(&config, &hevc), 0);
+    assert!(!amf_offers_invalidation(&config));
+    let config = effective_config(&f.host, &f.launch(others, Role::Stream)).unwrap();
+    assert_eq!(amf_ltr_frames(&config, &hevc), 4);
+    assert!(amf_offers_invalidation(&config));
+}
 #[test]
 fn overrides_saved_for_rtx_hdr_are_chosen_and_the_peak_renamed() {
     let mut config = Config::parse("port = 47989\n").unwrap();
@@ -203,6 +227,7 @@ fn an_apps_block_for_the_device_wins_over_the_app_the_device_and_the_host() {
     assert_eq!(app.get("frame_limiter_fps_limit", ""), "60");
     assert_eq!(app.get("stream_preset", ""), "lowest_latency");
     assert_eq!(app.get("amd_quality", ""), "speed");
+    assert_eq!(app.get("amd_max_frame_size", ""), "1");
     // The device's block wins key by key: an empty value keeps the app's.
     set(json!({
         device.as_str(): {"config-overrides": {
@@ -215,6 +240,7 @@ fn an_apps_block_for_the_device_wins_over_the_app_the_device_and_the_host() {
     assert_eq!(both.get("frame_limiter_fps_limit", ""), "60");
     assert_eq!(both.get("stream_preset", ""), "reference");
     assert!(!both.values.contains_key("amd_quality"));
+    assert_eq!(both.get("amd_max_frame_size", ""), "0");
     // The saved app keeps its block.
     assert!(
         f.host.apps.read().unwrap()[0]
@@ -250,6 +276,34 @@ fn a_devices_controller_type_wins_over_the_hosts_and_an_apps_over_the_devices() 
     assert_eq!(gamepad(&switch), "vhf_ds5");
 }
 #[test]
+fn nvenc_high_refresh_follows_device_and_app_overrides() {
+    use crate::state::test_support::Fixture;
+    use butterpollo_media_policy::nvenc::{MULTI_PASS_DISABLED, MULTI_PASS_QUARTER_RES, Tuning};
+    use serde_json::json;
+    let f = Fixture::new();
+    let mut device = f.client(u32::MAX);
+    let stream = butterpollo_media_policy::rtsp::Negotiated {
+        codec: 1,
+        fps: 120,
+        ..Default::default()
+    };
+    let passes = |client: &butterpollo_session::state::Client| {
+        let config = effective_config(&f.host, &f.launch(client.clone(), Role::Stream)).unwrap();
+        Tuning::new(&config, &stream).unwrap().multipass
+    };
+    assert_eq!(passes(&device), MULTI_PASS_QUARTER_RES);
+    device.extra.insert(
+        "config_overrides".into(),
+        json!({"nvenc_high_refresh":true}),
+    );
+    assert_eq!(passes(&device), MULTI_PASS_DISABLED);
+    f.host.apps.write().unwrap()[0].extra.insert(
+        "config-overrides".into(),
+        json!({"nvenc_high_refresh":false}),
+    );
+    assert_eq!(passes(&device), MULTI_PASS_QUARTER_RES);
+}
+#[test]
 fn stream_presets_fill_the_host_and_a_device_or_app_can_pick_its_own() {
     use crate::state::test_support::Fixture;
     use serde_json::json;
@@ -262,17 +316,24 @@ fn stream_presets_fill_the_host_and_a_device_or_app_can_pick_its_own() {
     // No preset is Balanced: nothing is added.
     set("max_bitrate=10000");
     let plain = effective(&client);
+    assert!(!plain.values.contains_key("amd_max_frame_size"));
     assert!(!plain.values.contains_key("amd_quality"));
     assert!(!plain.values.contains_key("nvenc_preset"));
     set("stream_preset=balanced\nmax_bitrate=10000");
     assert_eq!(effective(&client).values.len(), plain.values.len() + 1);
     // The host's preset fills what it left unset; its own value wins.
     set("stream_preset=lowest_latency");
-    assert_eq!(effective(&client).get("amd_quality", ""), "speed");
-    assert_eq!(effective(&client).get("nvenc_preset", ""), "1");
-    set("stream_preset=lowest_latency\namd_quality=quality");
-    let overridden = effective(&client);
-    assert_eq!(overridden.get("amd_quality", ""), "quality");
+    let lowest = effective(&client);
+    assert_eq!(lowest.get("amd_quality", ""), "speed");
+    assert_eq!(lowest.get("nvenc_preset", ""), "1");
+    assert_eq!(lowest.get("amd_max_frame_size", ""), "1");
+    assert_eq!(lowest.get("nvenc_twopass", ""), "disabled");
+    assert_eq!(lowest.get("nvenc_spatial_aq", ""), "false");
+    set("stream_preset=reference\namd_max_frame_size=4");
+    let reference = effective(&client);
+    assert_eq!(reference.get("amd_max_frame_size", ""), "4");
+    // No preset changes the rate control.
+    assert!(!reference.values.contains_key("amd_rc"));
     // A device's preset is the one that fills what no layer set: the
     // host's explicit values still win over it.
     set("stream_preset=reference\namd_quality=quality");
@@ -283,23 +344,35 @@ fn stream_presets_fill_the_host_and_a_device_or_app_can_pick_its_own() {
     );
     let config = effective(&device);
     assert_eq!(config.get("stream_preset", ""), "lowest_latency");
+    assert_eq!(config.get("amd_max_frame_size", ""), "1");
     assert_eq!(config.get("amd_quality", ""), "quality");
+    assert_eq!(config.get("amd_preanalysis", ""), "false");
+    // The NVENC counterparts follow the same layers.
+    assert_eq!(config.get("nvenc_vbv_increase", ""), "0");
     assert_eq!(config.get("nvenc_preset", ""), "1");
+    assert_eq!(config.get("nvenc_temporal_aq", ""), "false");
     set("stream_preset=reference\nnvenc_preset=4");
     assert_eq!(effective(&device).get("nvenc_preset", ""), "4");
     let mut nvenc = client.clone();
     nvenc.extra.insert(
         "config_overrides".into(),
-        json!({"stream_preset":"reference","nvenc_preset":"3"}),
+        json!({"stream_preset":"reference","nvenc_preset":"3","nvenc_vbv_increase":"50"}),
     );
-    assert_eq!(effective(&nvenc).get("nvenc_preset", ""), "3");
+    let custom = effective(&nvenc);
+    assert_eq!(custom.get("nvenc_preset", ""), "3");
+    assert_eq!(custom.get("nvenc_vbv_increase", ""), "50");
+    set("stream_preset=reference\namd_max_frame_size=4");
+    let config = effective(&device);
+    assert_eq!(config.get("amd_max_frame_size", ""), "4");
+    assert_eq!(config.get("amd_quality", ""), "speed");
     // The device's own values win too.
     set("stream_preset=reference");
     device.extra.insert(
         "config_overrides".into(),
-        json!({"stream_preset":"lowest_latency","amd_quality":"balanced"}),
+        json!({"stream_preset":"lowest_latency","amd_max_frame_size":"3","amd_quality":"balanced"}),
     );
     let config = effective(&device);
+    assert_eq!(config.get("amd_max_frame_size", ""), "3");
     assert_eq!(config.get("amd_quality", ""), "balanced");
     assert_eq!(config.get("nvenc_preset", ""), "1");
     // A null or empty preset is no preset of its own: the host's stays.
@@ -311,7 +384,7 @@ fn stream_presets_fill_the_host_and_a_device_or_app_can_pick_its_own() {
             .insert("config_overrides".into(), json!({ "stream_preset": none }));
         let config = effective(&device);
         assert_eq!(config.get("stream_preset", ""), "lowest_latency");
-        assert_eq!(config.get("amd_quality", ""), "speed");
+        assert_eq!(config.get("amd_max_frame_size", ""), "1");
     }
     // An app's preset beats the device's for what is unset, and the
     // device's explicit value still wins over it.
@@ -322,17 +395,21 @@ fn stream_presets_fill_the_host_and_a_device_or_app_can_pick_its_own() {
     );
     let config = effective(&client);
     assert_eq!(config.get("stream_preset", ""), "reference");
+    assert_eq!(config.get("amd_max_frame_size", ""), "0");
+    assert_eq!(config.get("nvenc_vbv_increase", ""), "400");
     assert!(!config.values.contains_key("amd_quality"));
     assert!(!config.values.contains_key("nvenc_preset"));
     let config = effective(&device);
     assert_eq!(config.get("stream_preset", ""), "reference");
+    assert_eq!(config.get("amd_max_frame_size", ""), "3");
     assert_eq!(config.get("amd_quality", ""), "balanced");
     // An app's explicit value wins over its own preset and the device's.
     f.host.apps.write().unwrap()[0].extra.insert(
         "config-overrides".into(),
-        json!({"stream_preset":"lowest_latency","amd_quality":"quality"}),
+        json!({"stream_preset":"lowest_latency","amd_quality":"quality","amd_max_frame_size":"auto"}),
     );
     let config = effective(&client);
+    assert_eq!(config.get("amd_max_frame_size", ""), "auto");
     assert_eq!(config.get("amd_quality", ""), "quality");
     assert_eq!(config.get("nvenc_preset", ""), "1");
     // An unknown name is ignored: the layer below keeps its preset.
@@ -343,6 +420,7 @@ fn stream_presets_fill_the_host_and_a_device_or_app_can_pick_its_own() {
     set("stream_preset=reference\namd_quality=quality");
     let config = effective(&client);
     assert_eq!(config.get("stream_preset", ""), "reference");
+    assert_eq!(config.get("amd_max_frame_size", ""), "0");
     assert_eq!(config.get("amd_quality", ""), "quality");
 }
 #[test]

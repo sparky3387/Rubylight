@@ -25,11 +25,13 @@ import com.limelight.binding.input.driver.SteamController2026Driver;
 import com.limelight.binding.input.haptics.UsbRumbleSink;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarInputJni;
+import com.limelight.ui.StreamMessages;
 
 import org.cgutman.shieldcontrollerextensions.SceChargingState;
 import org.cgutman.shieldcontrollerextensions.SceConnectionType;
 
 import java.util.ArrayList;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -46,6 +48,24 @@ final class ControllerContextLifecycle {
     private volatile int cachedHasDeviceBattery = -1;
     private final ConcurrentHashMap<ControllerHandler.UsbDeviceContext, UsbContextCache> usbContextCaches =
             new ConcurrentHashMap<>();
+    private final Set<ControllerHandler.UsbDeviceContext> arrivalDeferLogged =
+            ConcurrentHashMap.newKeySet();
+    private static final int MAX_PENDING_USB_BATTERIES = 32;
+    private long nextPendingUsbBatterySeq; // guarded by synchronized (handler)
+    private final ConcurrentHashMap<Integer, PendingUsbBattery> pendingUsbBatteries =
+            new ConcurrentHashMap<>();
+
+    private static final class PendingUsbBattery {
+        final byte state;
+        final byte percentage;
+        final long seq;
+
+        PendingUsbBattery(byte state, byte percentage, long seq) {
+            this.state = state;
+            this.percentage = percentage;
+            this.seq = seq;
+        }
+    }
 
     static final class UsbContextCache {
         final AbstractController device;
@@ -100,6 +120,7 @@ final class ControllerContextLifecycle {
         for (int id : InputDevice.getDeviceIds()) {
             InputDevice dev = InputDevice.getDevice(id);
             if (dev == null) continue;
+            handler.classifier.logControllerCandidate(dev);
             if ((dev.getSources() & InputDevice.SOURCE_JOYSTICK) != 0 ||
                     (dev.getSources() & InputDevice.SOURCE_GAMEPAD) != 0) {
                 if (ControllerDeviceClassifier.getMotionRangeForJoystickAxis(dev, MotionEvent.AXIS_X) != null &&
@@ -133,6 +154,10 @@ final class ControllerContextLifecycle {
     void stopHandler() {
         if (handler.stopped) return;
         handler.stopped = true;
+        handler.heldRemoteKeys.clear();
+        TouchGyroSensor aim = handler.motion.localAim;
+        if (aim != null) handler.activityContext.runOnUiThread(aim::close);
+        handler.motion.retireOnscreenMotion();
         handler.presenceListener = null;
         handler.inputManager.unregisterInputDeviceListener(handler);
         for (ControllerHandler.InputDeviceContext deviceContext : handler.inputDeviceContexts.values()) {
@@ -147,7 +172,10 @@ final class ControllerContextLifecycle {
         }
         handler.usbDeviceContexts.clear();
         usbContextCaches.clear();
+        arrivalDeferLogged.clear();
+        pendingUsbBatteries.clear();
         handler.waveformControllers.clear();
+        handler.refreshWaveformControllerSnapshot();
         handler.companionWaveformSinks.clear();
         for (UsbRumbleSink sink : new ArrayList<>(handler.companionRumbleSinks.values())) {
             sink.stop();
@@ -266,7 +294,7 @@ final class ControllerContextLifecycle {
             if (context.destroyed || handler.stopped || context.reportedOwnBattery) {
                 return;
             }
-            if (battery != null && NightjarInputJni.evaluateBatteryUpdate(
+            if (!context.arrivalPending && battery != null && NightjarInputJni.evaluateBatteryUpdate(
                     handler.prefConfig.sendControllers, battery.status, battery.capacity,
                     context.lastReportedBatteryStatus, context.lastReportedBatteryCapacity, batteryOut)) {
                 handler.conn.sendControllerBatteryEvent((byte) context.controllerNumber, (byte) batteryOut[0], (byte) batteryOut[1]);
@@ -496,8 +524,16 @@ final class ControllerContextLifecycle {
         context.supportedButtonFlags = arrivalOut[2];
         int arrivalFlags = arrivalOut[3];
         if ((arrivalFlags & 1) != 0) {
-            handler.mainThreadHandler.post(() -> Toast.makeText(handler.activityContext,
-                    R.string.toast_controller_type_changed, Toast.LENGTH_LONG).show());
+            handler.mainThreadHandler.post(() -> {
+                String text = handler.activityContext.getString(R.string.toast_controller_type_changed);
+                StreamMessages messages = StreamMessages.activeFor(handler.activityContext);
+                if (messages != null) {
+                    if (handler.prefConfig.disableWarnings) messages.note(text);
+                    else messages.alert(text, Toast.LENGTH_LONG);
+                } else {
+                    Toast.makeText(handler.activityContext, text, Toast.LENGTH_LONG).show();
+                }
+            });
         }
         if ((arrivalFlags & 2) != 0) {
             context.needsClickpadEmulation = (arrivalFlags & 4) != 0;
@@ -508,7 +544,10 @@ final class ControllerContextLifecycle {
         if (!context.external && handler.slots.sharesSlotWithExternalPad(context)) return;
         if (!handler.prefConfig.sendControllers) return;
         // Which controller it is goes first, so the host can choose its pad on arrival.
-        handler.conn.sendControllerIdentityEvent((byte) context.controllerNumber, context.vendorId, context.productId);
+        boolean combinedJoyCon = context.joyCon != null && handler.joyCon.peer(context) != null;
+        int identityProductId = JoyConPairing.effectiveIdentityProductId(
+                context.vendorId, context.productId, combinedJoyCon);
+        handler.conn.sendControllerIdentityEvent((byte) context.controllerNumber, context.vendorId, identityProductId);
         handler.conn.sendControllerArrivalEvent((byte) context.controllerNumber, handler.getActiveControllerMask(),
                 context.reportedType, context.supportedButtonFlags, capabilities);
 
@@ -721,7 +760,13 @@ final class ControllerContextLifecycle {
     void clearUsbContextCache(ControllerHandler.UsbDeviceContext context) {
         if (context != null) {
             usbContextCaches.remove(context);
+            arrivalDeferLogged.remove(context);
+            pendingUsbBatteries.remove(context.id);
         }
+    }
+
+    void clearPendingUsbBattery(int controllerId) {
+        pendingUsbBatteries.remove(controllerId);
     }
 
     short usbCapabilities(ControllerHandler.UsbDeviceContext context) {
@@ -732,77 +777,234 @@ final class ControllerContextLifecycle {
         return usbContextCache(context).dropsMotionAndTouchpad;
     }
 
-    void sendUsbDeviceArrival(ControllerHandler.UsbDeviceContext context) {
-        if (!handler.conn.canSendControllerInput()) {
-            // The slot is already reserved. Keep its capabilities ahead of any
-            // input if permission is restored, with the same bounded retry rate.
-            context.arrivalPending = true;
-            context.arrivalRetryAt = android.os.SystemClock.uptimeMillis() + 1000;
-            return;
+    /**
+     * Ensures a USB controller's capability announcement succeeded before input is sent on its slot.
+     * Waits on {@code synchronized (handler)} if the initial announcement is still in flight
+     * ({@code arrivalRetryAt == Long.MAX_VALUE}) and retries once per second after a failure.
+     */
+    boolean ensureUsbControllerArrival(ControllerHandler.UsbDeviceContext context) {
+        if (!context.arrivalPending) {
+            return true;
         }
-        UsbContextCache cache = refreshUsbContextCache(context);
-        short capabilities = cache.capabilities;
-        if ((capabilities & MoonBridge.LI_CCAP_HAPTICS_PCM) != 0) {
-            handler.waveformControllers.put((short) context.controllerNumber, context.device);
-            if (context.device instanceof com.limelight.binding.input.driver.DualSenseController) {
-                short slot = context.controllerNumber;
-                ((com.limelight.binding.input.driver.DualSenseController) context.device)
-                        .setWaveformActivityListener(active -> handler.setHardwareWaveformActive(slot, active));
+        if (context.arrivalRetryAt != Long.MAX_VALUE
+                && android.os.SystemClock.uptimeMillis() < context.arrivalRetryAt) {
+            return false;
+        }
+        synchronized (handler) {
+            if (handler.stopped || context.destroyed) {
+                return false;
             }
-        } else if (handler.prefConfig.waveformRumbleFallback
-                && (capabilities & MoonBridge.LI_CCAP_RUMBLE) != 0) {
-            capabilities |= MoonBridge.LI_CCAP_HAPTICS_PCM;
-        }
-        if (!handler.prefConfig.gamepadMotionSensors) {
-            capabilities &= ~(MoonBridge.LI_CCAP_ACCEL | MoonBridge.LI_CCAP_GYRO);
-        }
-        byte type = cache.arrivalType;
-        if (!handler.prefConfig.sendControllers) return;
-        boolean isSc26 = com.limelight.binding.input.driver.SteamController2026Driver.isSc26Controller(context.device);
-        if (isSc26) {
-            capabilities = com.limelight.binding.input.driver.SteamController2026Driver.scopeDriverCapabilities(type, capabilities);
-        } else if (type == MoonBridge.LI_CTYPE_STEAM) {
-            capabilities &= ~com.limelight.binding.input.driver.SteamController2026Driver.LI_CCAP_STEAM_ATTRIBUTES;
-            capabilities |= SteamControls.LI_CCAP_STEAM_HAPTIC;
-        }
-        handler.conn.sendControllerIdentityEvent((byte) context.controllerNumber, context.vendorId, context.productId);
-        short arrivalCaps = handler.slots.withSteamControls((short) context.controllerNumber, capabilities, context.buttonMap);
-        if (isSc26) {
-            arrivalCaps = com.limelight.binding.input.driver.SteamController2026Driver.scopeDriverCapabilities(type, arrivalCaps);
-        }
-        if (type == MoonBridge.LI_CTYPE_STEAM
-                && (arrivalCaps & com.limelight.binding.input.driver.SteamController2026Driver.LI_CCAP_STEAM_ATTRIBUTES) != 0) {
-            byte[] steamAttrs = context.device.readSteamAttributesPacket((byte) context.controllerNumber);
-            if (steamAttrs != null) {
-                handler.conn.sendSteamAttributesEvent((byte) context.controllerNumber, steamAttrs);
-            }
-        }
-        int supportedButtons = handler.slots.withSteamControlButtons((short) context.controllerNumber,
-                context.device.getSupportedButtonFlags() | context.buttonMap.targetButtonFlags());
-        if (isSc26) {
-            supportedButtons = com.limelight.binding.input.driver.SteamController2026Driver.filterButtonFlags(
-                    type, arrivalCaps, supportedButtons, false);
-        }
-        int result = handler.conn.sendControllerArrivalEvent((byte) context.controllerNumber, handler.getActiveControllerMask(),
-                type, supportedButtons, arrivalCaps);
-        if (result != 0) {
             if (!context.arrivalPending) {
-                LimeLog.warning("USB controller announcement deferred: slot=" + context.controllerNumber + ", rc=" + result);
+                return true;
             }
-            context.arrivalPending = true;
-            context.arrivalRetryAt = android.os.SystemClock.uptimeMillis() + 1000;
+            if (context.arrivalRetryAt != Long.MAX_VALUE
+                    && android.os.SystemClock.uptimeMillis() >= context.arrivalRetryAt) {
+                sendUsbDeviceArrival(context);
+            }
+            return !context.arrivalPending;
+        }
+    }
+
+    private void putPendingUsbBatteryLocked(int controllerId, byte state, byte percentage) {
+        if (!pendingUsbBatteries.containsKey(controllerId)
+                && pendingUsbBatteries.size() >= MAX_PENDING_USB_BATTERIES) {
+            // Prefer evicting an orphaned pre-attach entry (no registered UsbDeviceContext),
+            // breaking ties by oldest sequence number.
+            Integer evictKey = null;
+            long evictSeq = Long.MAX_VALUE;
+            boolean evictIsOrphan = false;
+            for (java.util.Map.Entry<Integer, PendingUsbBattery> entry : pendingUsbBatteries.entrySet()) {
+                int key = entry.getKey();
+                boolean orphan = handler.usbDeviceContexts.getInt(key) == null;
+                long seq = entry.getValue().seq;
+                if (evictKey == null
+                        || (orphan && !evictIsOrphan)
+                        || (orphan == evictIsOrphan && seq < evictSeq)) {
+                    evictKey = key;
+                    evictSeq = seq;
+                    evictIsOrphan = orphan;
+                }
+            }
+            if (evictKey != null) {
+                pendingUsbBatteries.remove(evictKey);
+            }
+        }
+        pendingUsbBatteries.put(controllerId,
+                new PendingUsbBattery(state, percentage, ++nextPendingUsbBatterySeq));
+    }
+
+    /**
+     * Reports USB controller battery state once the controller's arrival has succeeded, retaining
+     * the latest reading by {@code controllerId} even before {@code deviceAdded} registers the
+     * context (or before slot assignment / while arrival is pending) so initial readings are
+     * delivered immediately after initial arrival succeeds.
+     */
+    void reportUsbBattery(int controllerId, byte state, byte percentage) {
+        if (handler.stopped || !handler.prefConfig.sendControllers) {
             return;
         }
-        context.arrivalPending = false;
-        LimeLog.info("USB controller announcement queued: slot=" + context.controllerNumber +
-                ", type=" + type + ", capabilities=0x" + Integer.toHexString(capabilities & 0xffff));
-        context.device.setPlayerNumber(context.controllerNumber);
-        context.device.bindAudio(handler.conn, context.controllerNumber);
-        if (handler.prefConfig.reportDeviceBattery
-                && (context.device.getCapabilities() & MoonBridge.LI_CCAP_BATTERY_STATE) == 0
-                && hasDeviceBattery()) {
-            handler.backgroundThreadHandler.removeCallbacks(context.batteryStateUpdateRunnable);
-            handler.backgroundThreadHandler.post(context.batteryStateUpdateRunnable);
+        ControllerHandler.UsbDeviceContext context = handler.usbDeviceContexts.getInt(controllerId);
+        if (context != null && context.assignedControllerNumber && !context.arrivalPending) {
+            context.reportedOwnBattery = true;
+            if (!pendingUsbBatteries.isEmpty()) {
+                pendingUsbBatteries.remove(controllerId);
+            }
+            handler.conn.sendControllerBatteryEvent((byte) context.controllerNumber, state, percentage);
+            return;
+        }
+        synchronized (handler) {
+            if (handler.stopped || !handler.prefConfig.sendControllers) {
+                return;
+            }
+            context = handler.usbDeviceContexts.getInt(controllerId);
+            if (context == null) {
+                putPendingUsbBatteryLocked(controllerId, state, percentage);
+                return;
+            }
+            if (context.destroyed) {
+                pendingUsbBatteries.remove(controllerId);
+                return;
+            }
+            context.reportedOwnBattery = true;
+            if (!context.assignedControllerNumber) {
+                putPendingUsbBatteryLocked(controllerId, state, percentage);
+                return;
+            }
+            if (context.arrivalPending) {
+                putPendingUsbBatteryLocked(controllerId, state, percentage);
+                if (context.arrivalRetryAt != Long.MAX_VALUE
+                        && android.os.SystemClock.uptimeMillis() >= context.arrivalRetryAt) {
+                    sendUsbDeviceArrival(context);
+                }
+                return;
+            }
+            pendingUsbBatteries.remove(controllerId);
+            handler.conn.sendControllerBatteryEvent((byte) context.controllerNumber, state, percentage);
+        }
+    }
+
+    private void publishUsbArrivalState(ControllerHandler.UsbDeviceContext context, boolean pending, long retryAt) {
+        context.arrivalPending = pending;
+        context.arrivalRetryAt = retryAt;
+        // Volatile release barrier matching readers that check assignedControllerNumber first.
+        context.assignedControllerNumber = context.assignedControllerNumber;
+    }
+
+    void sendUsbDeviceArrival(ControllerHandler.UsbDeviceContext context) {
+        boolean registerDeferredMotion = false;
+        synchronized (handler) {
+            boolean completed = false;
+            try {
+                if (!handler.conn.canSendControllerInput()) {
+                    // The slot is already reserved. Keep its capabilities ahead of any
+                    // input if permission is restored, with the same bounded retry rate.
+                    publishUsbArrivalState(context, true, android.os.SystemClock.uptimeMillis() + 1000);
+                    completed = true;
+                    return;
+                }
+                UsbContextCache cache = refreshUsbContextCache(context);
+                short capabilities = cache.capabilities;
+                if ((capabilities & MoonBridge.LI_CCAP_HAPTICS_PCM) != 0) {
+                    handler.waveformControllers.put((short) context.controllerNumber, context.device);
+                    handler.refreshWaveformControllerSnapshot();
+                    if (context.device instanceof com.limelight.binding.input.driver.DualSenseController) {
+                        short slot = context.controllerNumber;
+                        ((com.limelight.binding.input.driver.DualSenseController) context.device)
+                                .setWaveformActivityListener(active -> handler.setHardwareWaveformActive(slot, active));
+                    }
+                } else if (handler.prefConfig.waveformRumbleFallback
+                        && (capabilities & MoonBridge.LI_CCAP_RUMBLE) != 0) {
+                    capabilities |= MoonBridge.LI_CCAP_HAPTICS_PCM;
+                }
+                if (!handler.prefConfig.gamepadMotionSensors) {
+                    capabilities &= ~(MoonBridge.LI_CCAP_ACCEL | MoonBridge.LI_CCAP_GYRO);
+                }
+                byte type = cache.arrivalType;
+                if (!handler.prefConfig.sendControllers) {
+                    publishUsbArrivalState(context, true, android.os.SystemClock.uptimeMillis() + 1000);
+                    completed = true;
+                    return;
+                }
+                boolean isSc26 = com.limelight.binding.input.driver.SteamController2026Driver.isSc26Controller(context.device);
+                if (isSc26) {
+                    capabilities = com.limelight.binding.input.driver.SteamController2026Driver.scopeDriverCapabilities(type, capabilities);
+                } else if (type == MoonBridge.LI_CTYPE_STEAM) {
+                    capabilities &= ~com.limelight.binding.input.driver.SteamController2026Driver.LI_CCAP_STEAM_ATTRIBUTES;
+                    capabilities |= SteamControls.LI_CCAP_STEAM_HAPTIC;
+                }
+                handler.conn.sendControllerIdentityEvent((byte) context.controllerNumber, context.vendorId, context.productId);
+                short arrivalCaps = handler.slots.withSteamControls((short) context.controllerNumber, capabilities, context.buttonMap);
+                if (isSc26) {
+                    arrivalCaps = com.limelight.binding.input.driver.SteamController2026Driver.scopeDriverCapabilities(type, arrivalCaps);
+                }
+                if (type == MoonBridge.LI_CTYPE_STEAM
+                        && (arrivalCaps & com.limelight.binding.input.driver.SteamController2026Driver.LI_CCAP_STEAM_ATTRIBUTES) != 0) {
+                    byte[] steamAttrs = context.device.readSteamAttributesPacket((byte) context.controllerNumber);
+                    if (steamAttrs != null) {
+                        handler.conn.sendSteamAttributesEvent((byte) context.controllerNumber, steamAttrs);
+                    }
+                }
+                int supportedButtons = handler.slots.withSteamControlButtons((short) context.controllerNumber,
+                        context.device.getSupportedButtonFlags() | context.buttonMap.targetButtonFlags());
+                if (isSc26) {
+                    supportedButtons = com.limelight.binding.input.driver.SteamController2026Driver.filterButtonFlags(
+                            type, arrivalCaps, supportedButtons, false);
+                }
+                int result = handler.conn.sendControllerArrivalEvent((byte) context.controllerNumber, handler.getActiveControllerMask(),
+                        type, supportedButtons, arrivalCaps);
+                if (result != 0) {
+                    if (arrivalDeferLogged.add(context)) {
+                        LimeLog.warning("USB controller announcement deferred: slot=" + context.controllerNumber + ", rc=" + result);
+                    }
+                    publishUsbArrivalState(context, true, android.os.SystemClock.uptimeMillis() + 1000);
+                    completed = true;
+                    return;
+                }
+                arrivalDeferLogged.remove(context);
+                // Flush any battery reading captured before registration or while arrival was pending
+                // BEFORE publishing arrivalPending = false so live battery updates cannot overtake it.
+                PendingUsbBattery pendingBattery = pendingUsbBatteries.remove(context.id);
+                if (pendingBattery != null) {
+                    context.reportedOwnBattery = true;
+                    handler.conn.sendControllerBatteryEvent((byte) context.controllerNumber,
+                            pendingBattery.state, pendingBattery.percentage);
+                }
+                publishUsbArrivalState(context, false, 0L);
+                completed = true;
+                registerDeferredMotion = context.deviceSensors != null;
+                LimeLog.info("USB controller announcement queued: slot=" + context.controllerNumber +
+                        ", type=" + type + ", capabilities=0x" + Integer.toHexString(capabilities & 0xffff));
+                context.device.setPlayerNumber(context.controllerNumber);
+                context.device.bindAudio(handler.conn, context.controllerNumber);
+                if (pendingBattery == null && !context.reportedOwnBattery
+                        && handler.prefConfig.reportDeviceBattery
+                        && (context.device.getCapabilities() & MoonBridge.LI_CCAP_BATTERY_STATE) == 0
+                        && hasDeviceBattery()) {
+                    handler.backgroundThreadHandler.removeCallbacks(context.batteryStateUpdateRunnable);
+                    handler.backgroundThreadHandler.post(context.batteryStateUpdateRunnable);
+                }
+            } finally {
+                if (!completed && context.arrivalPending && context.arrivalRetryAt == Long.MAX_VALUE) {
+                    publishUsbArrivalState(context, true, android.os.SystemClock.uptimeMillis() + 1000);
+                }
+            }
+        }
+        if (registerDeferredMotion) {
+            Runnable registerMotion = () -> {
+                if (!handler.stopped && !context.destroyed && !context.arrivalPending) {
+                    if (context.gyroReportRateHz != 0 && context.gyroListener == null) {
+                        handler.motion.registerUsbDeviceMotion(context, MoonBridge.LI_MOTION_TYPE_GYRO);
+                    }
+                    if (context.accelReportRateHz != 0 && context.accelListener == null) {
+                        handler.motion.registerUsbDeviceMotion(context, MoonBridge.LI_MOTION_TYPE_ACCEL);
+                    }
+                }
+            };
+            if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                registerMotion.run();
+            } else {
+                handler.mainThreadHandler.post(registerMotion);
+            }
         }
     }
 }

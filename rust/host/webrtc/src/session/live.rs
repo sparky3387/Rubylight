@@ -203,18 +203,22 @@ fn start_live(
     let audio_layout = audio_layout(settings.audio_channels as u8, answered.audio_layout)
         .map_err(Rejected::Answer)?;
     let link = butterpollo_win_io::net::routed_link(peer);
-    let (configured_kbps, bitrate_adaptation, cursor_shape_offered) = {
+    let (configured_kbps, bitrate_adaptation, cursor_shape_offered, effective_cfg) = {
         let effective = butterpollo_stream::stream::effective_config(h, launch);
         let config = h.config.read().unwrap();
-        let active_cfg = effective.as_ref().unwrap_or(&config);
+        let active_cfg = match effective {
+            Ok(cfg) => cfg,
+            Err(_) => config.clone(),
+        };
         let bitrate_adaptation =
             active_cfg.bitrate_adaptation() != butterpollo_config::config::BitrateAdaptation::Off;
         let cursor_shape_offered =
-            butterpollo_stream::extensions::cursor_shape_for_launch(h, active_cfg, launch);
+            butterpollo_stream::extensions::cursor_shape_for_launch(h, &active_cfg, launch);
         (
             config.manual_pacing_kbps().unwrap_or(0),
             bitrate_adaptation,
             cursor_shape_offered,
+            active_cfg,
         )
     };
     bridge.set_bitrate_adaptation(bitrate_adaptation);
@@ -225,6 +229,7 @@ fn start_live(
             link_bps: link.bps,
             wireless: link.wireless,
         },
+        bitrate_adaptation,
         loss_permille: 0,
         ..TransportOptions::default()
     };
@@ -261,9 +266,9 @@ fn start_live(
         settings.bitrate_kbps,
         settings.audio_channels as u8,
     );
-    // The browser's canvas is the display; a host cap shrinks only the picture
+    // The browser's canvas is the display; a per-device/app or host cap shrinks only the picture
     // the encoder codes.
-    cap_stream_resolution(&mut negotiated, &h.config.read().unwrap(), &launch.warnings);
+    cap_stream_resolution(&mut negotiated, &effective_cfg, &launch.warnings);
     let started = h.sessions.lock().unwrap().start(launch.clone(), negotiated);
     let session = started.map_err(|error| Rejected::Host(error.context("starting the session")))?;
     bridge.bind(&session);
@@ -279,6 +284,7 @@ fn start_live(
                 input,
                 session: Arc::downgrade(&session),
                 bind: media.bind(),
+                networked_owner: true,
             },
         )
     });

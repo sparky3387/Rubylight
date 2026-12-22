@@ -11,14 +11,22 @@ use std::net::UdpSocket;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
+use std::time::Instant;
 
 use super::net::{self, NextSocket};
+use super::shared::{join_bounded, TEARDOWN_JOIN_BUDGET};
 use super::trace::{PacketTrace, Stream};
 use super::{now_us, AudioRenderer, Shared};
 use crate::audio::{AudioOutput, AudioReceiver, AudioStats};
 
-/// `packetQueue`'s bound; a full queue is emptied before the next packet goes in.
+/// `packetQueue`'s bound for 5 ms Opus packets (150 ms capacity). Shorter Hi-Res PCM packets
+/// scale proportionally in [`PacketQueue::set_packet_duration_us`] up to [`MAX_AUDIO_QUEUE_BOUND`].
 pub const AUDIO_QUEUE_BOUND: usize = 30;
+/// Low-latency packet count retained (including the incoming packet) when trimming oldest
+/// excess packets on overflow (`4 * 5 ms = 20 ms`).
+const AUDIO_QUEUE_TRIM_TARGET: usize = 4;
+const AUDIO_QUEUE_TARGET_US: usize = AUDIO_QUEUE_BOUND * 5_000;
+const MAX_AUDIO_QUEUE_BOUND: usize = 512;
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
@@ -27,21 +35,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// A packet in the stream's codec, or `None` for one lost (packet loss concealment).
 type Item = Option<Vec<u8>>;
 
-/// Packet buffers the decode thread has played, kept for the next packets: every packet the queue
-/// can hold, and the one being played.
-const SPARE_BOUND: usize = AUDIO_QUEUE_BOUND + 1;
-
-#[derive(Default)]
 struct QueueState {
     items: VecDeque<Item>,
     /// Played packets' buffers, which `offer_copy` fills again instead of allocating.
     spare: Vec<Vec<u8>>,
+    bound: usize,
     shutdown: bool,
+}
+
+impl Default for QueueState {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            spare: Vec::new(),
+            bound: AUDIO_QUEUE_BOUND,
+            shutdown: false,
+        }
+    }
 }
 
 impl QueueState {
     fn keep_spare(&mut self, buffer: Vec<u8>) {
-        if self.spare.len() < SPARE_BOUND {
+        let spare_bound = self.bound + 1;
+        if self.spare.len() < spare_bound {
             self.spare.push(buffer);
         }
     }
@@ -57,7 +73,21 @@ pub struct PacketQueue {
 }
 
 impl PacketQueue {
-    /// Queues an item; a full queue is flushed first, as the C does.
+    /// Scales the queue bound so sub-5 ms Hi-Res PCM streams retain ~150 ms of headroom before
+    /// flushing, matching 30 x 5 ms Opus packets. Zero duration keeps the default bound.
+    pub fn set_packet_duration_us(&self, packet_us: u32) {
+        let scaled = if packet_us == 0 {
+            AUDIO_QUEUE_BOUND
+        } else {
+            AUDIO_QUEUE_TARGET_US
+                .div_ceil(packet_us as usize)
+                .clamp(AUDIO_QUEUE_BOUND, MAX_AUDIO_QUEUE_BOUND)
+        };
+        lock(&self.state).bound = scaled;
+    }
+
+    /// Queues an item; when full, trims the oldest excess packets down to a low-latency target
+    /// rather than flushing the whole queue.
     #[cfg(test)]
     pub fn offer(&self, item: Item) -> bool {
         let mut state = lock(&self.state);
@@ -65,8 +95,13 @@ impl PacketQueue {
             return false;
         }
         let empty = state.items.is_empty();
-        if state.items.len() >= AUDIO_QUEUE_BOUND {
-            state.items.clear();
+        if state.items.len() >= state.bound {
+            let keep = AUDIO_QUEUE_TRIM_TARGET
+                .saturating_sub(1)
+                .min(state.bound.saturating_sub(1));
+            while state.items.len() > keep {
+                state.items.pop_front();
+            }
             self.overflows.fetch_add(1, Ordering::Relaxed);
         }
         state.items.push_back(item);
@@ -79,17 +114,20 @@ impl PacketQueue {
     }
 
     /// [`PacketQueue::offer`] of a copy of `packet` (`None`: a lost one), in a buffer an earlier
-    /// packet was played from, so steady streaming allocates nothing per packet. A full queue's
-    /// flushed packets become spares too.
+    /// packet was played from, so steady streaming allocates nothing per packet. When full, the
+    /// oldest excess packets are trimmed to a low-latency target and become spares too.
     pub fn offer_copy(&self, packet: Option<&[u8]>) -> bool {
         let mut state = lock(&self.state);
         if state.shutdown {
             return false;
         }
         let empty = state.items.is_empty();
-        if state.items.len() >= AUDIO_QUEUE_BOUND {
-            while let Some(flushed) = state.items.pop_front() {
-                if let Some(buffer) = flushed {
+        if state.items.len() >= state.bound {
+            let keep = AUDIO_QUEUE_TRIM_TARGET
+                .saturating_sub(1)
+                .min(state.bound.saturating_sub(1));
+            while state.items.len() > keep {
+                if let Some(Some(buffer)) = state.items.pop_front() {
                     state.keep_spare(buffer);
                 }
             }
@@ -149,15 +187,42 @@ pub struct AudioShared {
     pub queue: PacketQueue,
     pub stats: Mutex<AudioStats>,
     pub packets: AtomicU64,
-    /// The milliseconds of audio in each queued item: the Opus packet duration, PCM's packet
-    /// for the channel count or one 32 ms AC3 or E-AC3 frame (`passthrough::packet_ms`).
+    /// Rounded milliseconds of audio in each queued item (`passthrough::packet_ms` or rounded
+    /// Hi-Res PCM duration). Kept for tests and legacy callers.
     pub packet_ms: AtomicU32,
+    /// Microseconds of audio in each queued item (`passthrough::packet_us`), or 0 if unset.
+    pub packet_us: AtomicU32,
+    /// Negotiated Hi-Res PCM sample rate and frames per packet (`0` when not Hi-Res PCM), used
+    /// by [`ArrivalJitter`] for exact rational cadence tracking without cumulative drift.
+    pub hires_rate_hz: AtomicU32,
+    pub hires_frames: AtomicU32,
 }
 
 impl AudioShared {
+    /// Configures packet timing for `pending_ms()`, `ArrivalJitter`, and `PacketQueue` headroom.
+    pub fn set_timing(&self, packet_ms: u32, packet_us: u32, hires: Option<(u32, u32)>) {
+        self.packet_ms.store(packet_ms, Ordering::Relaxed);
+        self.packet_us.store(packet_us, Ordering::Relaxed);
+        let (rate_hz, frames) = hires.unwrap_or((0, 0));
+        self.hires_rate_hz.store(rate_hz, Ordering::Relaxed);
+        self.hires_frames.store(frames, Ordering::Relaxed);
+        let effective_us = if packet_us > 0 {
+            packet_us
+        } else {
+            packet_ms.saturating_mul(1000)
+        };
+        self.queue.set_packet_duration_us(effective_us);
+    }
+
     /// `LiGetPendingAudioDuration`: the milliseconds of audio waiting for the renderer.
     pub fn pending_ms(&self) -> u32 {
-        self.queue.len() as u32 * self.packet_ms.load(Ordering::Relaxed)
+        let len = self.queue.len() as u64;
+        let packet_us = self.packet_us.load(Ordering::Relaxed);
+        if packet_us > 0 {
+            ((len * u64::from(packet_us) + 500) / 1000) as u32
+        } else {
+            len as u32 * self.packet_ms.load(Ordering::Relaxed)
+        }
     }
 }
 
@@ -172,7 +237,8 @@ impl AudioShared {
 /// read 9-14 ms late for the whole stream (nightjar#74; a 40 s trace had 2% of the packets early)
 /// although the cushion follows the arrivals of the rest.
 pub struct ArrivalJitter {
-    packet_us: u64,
+    packet_num_us: u64,
+    packet_den: u64,
     start_us: u64,
     last_us: u64,
     packets: u64,
@@ -199,8 +265,30 @@ impl ArrivalJitter {
     const LOW_END: usize = 10;
 
     pub fn new(packet_ms: u32) -> Self {
+        Self::from_micros(packet_ms.max(1).saturating_mul(1000))
+    }
+
+    pub fn from_micros(packet_us: u32) -> Self {
         Self {
-            packet_us: u64::from(packet_ms.max(1)) * 1000,
+            packet_num_us: u64::from(packet_us.max(1)),
+            packet_den: 1,
+            start_us: 0,
+            last_us: 0,
+            packets: 0,
+            lows: VecDeque::new(),
+            second: Vec::new(),
+            second_at: 0,
+            histogram: [0; Self::BUCKETS],
+            window_us: 0,
+        }
+    }
+
+    /// Exact rational packet cadence (`frames * 1_000_000 / rate_hz`) for Hi-Res PCM streams
+    /// whose packet duration is non-integer microseconds (e.g. 44.1 / 88.2 / 176.4 kHz).
+    pub fn from_ratio(frames: u32, rate_hz: u32) -> Self {
+        Self {
+            packet_num_us: u64::from(frames.max(1)) * 1_000_000,
+            packet_den: u64::from(rate_hz.max(1)),
             start_us: 0,
             last_us: 0,
             packets: 0,
@@ -253,7 +341,9 @@ impl ArrivalJitter {
             self.window_us = now_us;
             self.histogram = [0; Self::BUCKETS];
         }
-        let due = self.start_us + self.packets * self.packet_us;
+        let due = self.start_us
+            + (u128::from(self.packets) * u128::from(self.packet_num_us)
+                / u128::from(self.packet_den)) as u64;
         self.packets += 1;
         if lost {
             return None;
@@ -319,9 +409,10 @@ pub(super) type RendererCleanupGuard = super::shared::CleanupGuard<Box<dyn Audio
 
 pub struct AudioStream {
     shared: Arc<AudioShared>,
+    session: Arc<Shared>,
     stop: Arc<AtomicBool>,
     receive: Option<JoinHandle<Option<Box<dyn AudioRenderer>>>>,
-    decode: Option<JoinHandle<Box<dyn AudioRenderer>>>,
+    decode: Option<JoinHandle<Option<Box<dyn AudioRenderer>>>>,
 }
 
 impl AudioStream {
@@ -347,8 +438,10 @@ impl AudioStream {
             )
         };
         let socket = socket.try_clone()?;
+        next_socket.prepare(&socket)?;
         let mut stream = Self {
             shared: shared.clone(),
+            session: session.clone(),
             stop: stop.clone(),
             receive: None,
             decode: None,
@@ -377,39 +470,63 @@ impl AudioStream {
                 std::thread::Builder::new()
                     .name("AudioDec".into())
                     .spawn(move || {
-                        let mut renderer = queued_guard.take().expect("queued renderer armed");
+                        // Armed above before the spawn; an empty guard hands back no
+                        // renderer instead of panicking the thread (a panic aborts the
+                        // release build).
+                        let mut renderer = match queued_guard.take() {
+                            Some(renderer) => renderer,
+                            None => {
+                                decode_session.warn(
+                                    "SEVERE: the audio decode thread started without a \
+                                     renderer; abandoning this stream's audio",
+                                );
+                                return None;
+                            }
+                        };
                         decode_session.prioritize_thread();
                         let mut played = None;
                         while let Some(item) = shared.queue.wait_returning(played.take()) {
                             renderer.play(item.as_deref());
                             played = item;
                         }
-                        renderer
+                        Some(renderer)
                     })?,
             );
         }
         Ok(stream)
     }
 
-    fn shutdown_inner(&mut self) -> Option<Box<dyn AudioRenderer>> {
+    fn shutdown_inner(&mut self, deadline: Instant) -> Option<Box<dyn AudioRenderer>> {
         self.stop.store(true, Ordering::Release);
         self.shared.queue.shutdown();
-        let mut renderer = self.receive.take().and_then(|t| t.join().ok()).flatten();
-        if let Some(thread) = self.decode.take() {
-            renderer = thread.join().ok().or(renderer);
+        let session = self.session.clone();
+        let log = |line: &str| session.warn(line);
+        let mut renderer = None;
+        if let Some(thread) = self.receive.take()
+            && let Some(joined) = join_bounded(thread, "AudioRecv", deadline, &log)
+        {
+            renderer = joined;
         }
+        if let Some(thread) = self.decode.take()
+            && let Some(Some(joined)) = join_bounded(thread, "AudioDec", deadline, &log)
+        {
+            renderer = Some(joined);
+        }
+        // A thread abandoned at the deadline hands back nothing here, so the renderer it
+        // still holds is never stopped or cleaned up from this side.
         renderer
     }
 
-    /// Stops and joins the threads and returns the renderer for `stop` and `cleanup`.
-    pub fn stop(mut self) -> Option<Box<dyn AudioRenderer>> {
-        self.shutdown_inner()
+    /// Stops and joins the threads under the caller's teardown deadline, returning the
+    /// renderer for `stop` and `cleanup`.
+    pub(super) fn stop_until(mut self, deadline: Instant) -> Option<Box<dyn AudioRenderer>> {
+        self.shutdown_inner(deadline)
     }
 }
 
 impl Drop for AudioStream {
     fn drop(&mut self) {
-        if let Some(mut renderer) = self.shutdown_inner() {
+        if let Some(mut renderer) = self.shutdown_inner(Instant::now() + TEARDOWN_JOIN_BUDGET) {
             renderer.stop();
             renderer.cleanup();
         }
@@ -434,11 +551,12 @@ fn receive_thread(
         if let Some(trace) = trace.as_mut() {
             trace.waiting();
         }
-        let count = match batch.receive(&socket) {
+        let count = match next_socket.receive(&mut batch, &socket, net::UDP_RECV_POLL_TIMEOUT) {
             Ok(0) => {
                 if let Some(next) = next_socket.take() {
                     session.log("Audio moved to the roam's new socket");
                     socket = next;
+                    continue;
                 }
                 receiver.receive_timeout();
                 continue;
@@ -480,7 +598,20 @@ fn receive_thread(
                 shared.packets.fetch_add(1, Ordering::Relaxed);
                 let lost = matches!(output, AudioOutput::Lost);
                 let jitter = jitter.get_or_insert_with(|| {
-                    ArrivalJitter::new(shared.packet_ms.load(Ordering::Relaxed))
+                    let (rate, frames) = (
+                        shared.hires_rate_hz.load(Ordering::Relaxed),
+                        shared.hires_frames.load(Ordering::Relaxed),
+                    );
+                    if rate > 0 && frames > 0 {
+                        ArrivalJitter::from_ratio(frames, rate)
+                    } else {
+                        let us = shared.packet_us.load(Ordering::Relaxed);
+                        if us > 0 {
+                            ArrivalJitter::from_micros(us)
+                        } else {
+                            ArrivalJitter::new(shared.packet_ms.load(Ordering::Relaxed))
+                        }
+                    }
                 });
                 if let Some(line) = jitter.packet(arrival, lost) {
                     session.log(&line);
@@ -511,22 +642,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_full_queue_is_flushed_before_the_next_packet() {
+    fn a_full_queue_trims_oldest_to_low_latency_target() {
         let queue = PacketQueue::default();
         for i in 0..AUDIO_QUEUE_BOUND {
             assert!(queue.offer(Some(vec![i as u8])));
         }
         assert_eq!(queue.len(), AUDIO_QUEUE_BOUND);
         queue.offer(None);
-        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.len(), AUDIO_QUEUE_TRIM_TARGET);
         assert_eq!(queue.overflows.load(Ordering::Relaxed), 1);
+        for expected in (AUDIO_QUEUE_BOUND - (AUDIO_QUEUE_TRIM_TARGET - 1))..AUDIO_QUEUE_BOUND {
+            assert_eq!(queue.wait(), Some(Some(vec![expected as u8])));
+        }
         assert_eq!(queue.wait(), Some(None));
         queue.shutdown();
         assert_eq!(queue.wait(), None);
     }
 
-    /// Copied packets reuse the buffers of played ones, flushed ones included, and a lost packet
-    /// stays a lost one.
+    /// Copied packets reuse the buffers of played ones, trimmed oldest ones included, and a lost
+    /// packet stays a lost one.
     #[test]
     fn copied_packets_reuse_the_buffers_of_played_ones() {
         let queue = PacketQueue::default();
@@ -546,15 +680,24 @@ mod tests {
             (address, capacity),
             "reused, not allocated"
         );
-        // A full queue's flushed buffers are spares too.
+        // A full queue's trimmed oldest buffers are spares too, while the freshest stay queued.
         for i in 0..AUDIO_QUEUE_BOUND {
             assert!(queue.offer_copy(Some(&[i as u8; 8][..])));
         }
         assert!(queue.offer_copy(Some(&[9u8; 8][..])));
         assert_eq!(queue.overflows.load(Ordering::Relaxed), 1);
-        assert_eq!(queue.len(), 1);
-        assert!(lock(&queue.state).spare.len() <= SPARE_BOUND);
-        assert!(!lock(&queue.state).spare.is_empty(), "flushed buffers kept");
+        assert_eq!(queue.len(), AUDIO_QUEUE_TRIM_TARGET);
+        {
+            let state = lock(&queue.state);
+            assert!(state.spare.len() <= state.bound + 1);
+            assert!(!state.spare.is_empty(), "trimmed buffers kept");
+        }
+        for expected in (AUDIO_QUEUE_BOUND - (AUDIO_QUEUE_TRIM_TARGET - 1))..AUDIO_QUEUE_BOUND {
+            assert_eq!(
+                queue.wait_returning(None),
+                Some(Some(vec![expected as u8; 8]))
+            );
+        }
         assert_eq!(queue.wait_returning(None), Some(Some(vec![9; 8])));
         queue.shutdown();
         assert!(!queue.offer_copy(Some(&[1u8][..])));
@@ -669,5 +812,64 @@ mod tests {
                 "codec {codec}, {channels} channels"
             );
         }
+    }
+
+    #[test]
+    fn hires_pcm_timing_keeps_pending_ms_queue_bound_and_jitter_accurate() {
+        // 176.4 kHz 24-bit stereo: 200 samples/packet (~1134 us).
+        let shared = AudioShared::default();
+        shared.set_timing(1, 1134, Some((176_400, 200)));
+        assert_eq!(shared.pending_ms(), 0);
+        // 100 packets is ~113 ms and must NOT overflow `AUDIO_QUEUE_BOUND = 30`!
+        for i in 0..100u8 {
+            assert!(shared.queue.offer(Some(vec![i])));
+        }
+        assert_eq!(shared.queue.overflows.load(Ordering::Relaxed), 0);
+        assert_eq!(shared.queue.len(), 100);
+        assert_eq!(shared.pending_ms(), 113);
+
+        // 96 kHz 24-bit 7.1.4: 33 samples/packet (~344 us) scales queue headroom cleanly.
+        let surround = AudioShared::default();
+        surround.set_timing(1, 344, Some((96_000, 33)));
+        for i in 0..200u8 {
+            assert!(surround.queue.offer(Some(vec![i])));
+        }
+        assert_eq!(surround.queue.overflows.load(Ordering::Relaxed), 0);
+        assert_eq!(surround.pending_ms(), 69);
+
+        // Exact rational cadence in ArrivalJitter produces ZERO drift over 30 s at 176.4 kHz and 44.1 kHz.
+        for (rate, frames, total_packets) in [(176_400u32, 200u32, 26_460u64), (44_100, 300, 4_410)]
+        {
+            let mut jitter = ArrivalJitter::from_ratio(frames, rate);
+            let mut lines = Vec::new();
+            for pkt in 0..total_packets {
+                let ts = (u128::from(pkt) * u128::from(frames) * 1_000_000 / u128::from(rate))
+                    as u64;
+                lines.extend(jitter.packet(1_000_000 + ts, false));
+            }
+            assert!(
+                lines.is_empty(),
+                "steady {rate} Hz Hi-Res PCM must emit zero false jitter warnings: {lines:?}"
+            );
+        }
+
+        // Zero-microsecond fallback paths keep AUDIO_QUEUE_BOUND (or scale from packet_ms) instead
+        // of inflating the packet queue bound to MAX_AUDIO_QUEUE_BOUND via packet_us.max(1).
+        let zero_us = AudioShared::default();
+        zero_us.queue.set_packet_duration_us(0);
+        for i in 0..=AUDIO_QUEUE_BOUND {
+            zero_us.queue.offer(Some(vec![i as u8]));
+        }
+        assert_eq!(zero_us.queue.overflows.load(Ordering::Relaxed), 1);
+
+        let ms_fallback = AudioShared::default();
+        ms_fallback.set_timing(2, 0, None);
+        for i in 0..75u8 {
+            assert!(ms_fallback.queue.offer(Some(vec![i])));
+        }
+        assert_eq!(ms_fallback.queue.overflows.load(Ordering::Relaxed), 0);
+        assert_eq!(ms_fallback.pending_ms(), 150);
+        assert!(ms_fallback.queue.offer(Some(vec![75])));
+        assert_eq!(ms_fallback.queue.overflows.load(Ordering::Relaxed), 1);
     }
 }

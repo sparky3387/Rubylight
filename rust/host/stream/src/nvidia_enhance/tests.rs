@@ -298,3 +298,150 @@ fn video_loop_uses_zero_rebuild_swap_for_rtx_video_and_marks_encoder_create_on_s
         "run.rs must clear last_image when enhancement switches or scale/strength changes so static frames re-encode"
     );
 }
+
+mod opt_tests {
+    use super::super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn parsed_caches_rtx_video_quality_and_scale() {
+        let low = Config::parse("rtx_video_intensity = 25\nrtx_video_scale = 75\n").unwrap();
+        let ultra = Config::parse("rtx_video_intensity = 100\nrtx_video_scale = 50\n").unwrap();
+        let off = Config::parse("rtx_video_intensity = 0\n").unwrap();
+        let parsed_low = parse(1, 0, 0x10de, "RTX", Pixel::Bgra8, false, &low);
+        assert_eq!(parsed_low.quality, Some(1));
+        assert_eq!(parsed_low.scale, 75);
+        let parsed_ultra = parse(2, 0, 0x10de, "RTX", Pixel::Bgra8, false, &ultra);
+        assert_eq!(parsed_ultra.quality, Some(4));
+        assert_eq!(parsed_ultra.scale, 50);
+        let parsed_off = parse(3, 0, 0x10de, "RTX", Pixel::Bgra8, false, &off);
+        assert_eq!(parsed_off.quality, None);
+        assert_eq!(parsed_off.scale, 100);
+    }
+
+    #[test]
+    fn resolve_tune_skips_unchanged_app_and_profile_polls() {
+        let base = Config::default();
+        let mut last = None;
+        let mut pending = false;
+        let mut profile = BTreeMap::new();
+        profile.insert("rtx_hdr_contrast".to_owned(), 25);
+
+        let first = active::resolve_tune(
+            &mut last,
+            &mut pending,
+            Some("game.exe".into()),
+            &profile,
+            &base,
+        );
+        assert!(first.is_some());
+        assert!(pending);
+
+        // Identical app and profile returns None (no Config clone, no revision bump).
+        pending = false;
+        let same = active::resolve_tune(
+            &mut last,
+            &mut pending,
+            Some("game.exe".into()),
+            &profile,
+            &base,
+        );
+        assert!(same.is_none());
+        assert!(!pending);
+
+        // Profile value change triggers a fresh Config.
+        profile.insert("rtx_hdr_contrast".to_owned(), 40);
+        let updated = active::resolve_tune(
+            &mut last,
+            &mut pending,
+            Some("game.exe".into()),
+            &profile,
+            &base,
+        );
+        assert!(updated.is_some());
+        assert!(pending);
+
+        // Foreground app change triggers a fresh Config even with an empty profile.
+        pending = false;
+        let empty = BTreeMap::new();
+        let desktop = active::resolve_tune(&mut last, &mut pending, None, &empty, &base);
+        assert!(desktop.is_some());
+        assert!(pending);
+        pending = false;
+        assert!(active::resolve_tune(&mut last, &mut pending, None, &empty, &base).is_none());
+    }
+
+    #[test]
+    fn tune_never_blocks_when_current_app_is_held_and_applies_background_updates() {
+        let f = crate::state::test_support::Fixture::new();
+        let display = butterpollo_win_graphics::capture::Display {
+            device_id: String::new(),
+            display_name: String::new(),
+            friendly_name: String::new(),
+            width: 1920,
+            height: 1080,
+            x: 0,
+            y: 0,
+            primary: true,
+            adapter: String::new(),
+            adapter_index: 0,
+            output_index: 0,
+        };
+        let mut inner = active::Inner::default();
+        inner.selected = Enhancement::RtxHdr;
+        inner.poller = Some(active::TunePoller::with_poll(|h, _| {
+            let app = h.try_current_app()?;
+            let running = app.is_some();
+            drop(app);
+            let mut profile = BTreeMap::new();
+            if running {
+                profile.insert("rtx_hdr_contrast".to_owned(), 35);
+                Some(active::TuneSample {
+                    visible: Some("game.exe".into()),
+                    profile,
+                })
+            } else {
+                Some(active::TuneSample {
+                    visible: None,
+                    profile,
+                })
+            }
+        }));
+        let base = Config::default();
+
+        // While another thread holds `current_app`, `tune_display` returns immediately
+        // without blocking on the video thread.
+        let held = f.host.current_app.lock().unwrap();
+        let started = std::time::Instant::now();
+        assert!(inner.tune_display(&f.host, &display, &base).is_none());
+        assert!(started.elapsed() < std::time::Duration::from_millis(50));
+        drop(held);
+
+        // Once uncontended, the next poll triggers the background worker and publishes.
+        inner.profile_due = None;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut tuned = None;
+        while tuned.is_none() && std::time::Instant::now() < deadline {
+            tuned = inner.tune_display(&f.host, &display, &base);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(tuned.is_some());
+        assert!(inner.tuned_revision_pending);
+    }
+
+    #[test]
+    fn probe_line_skips_stdout_noise_before_sentinel_prefix() {
+        let lines = [
+            Ok("DXGI layer initialized".to_owned()),
+            Ok("Vulkan overlay attached".to_owned()),
+            Ok(format!("{PROBE_PREFIX}{{\"offered\":3,\"errors\":{{}}}}")),
+            Ok("trailing log".to_owned()),
+        ];
+        assert_eq!(
+            extract_probe_line(lines.into_iter()).as_deref(),
+            Some("{\"offered\":3,\"errors\":{}}")
+        );
+        let noise_only = [Ok("{\"offered\":3}".to_owned())];
+        assert_eq!(extract_probe_line(noise_only.into_iter()), None);
+    }
+}

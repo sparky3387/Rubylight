@@ -13,7 +13,7 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     path::Path,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -383,28 +383,30 @@ impl Process {
         }
     }
     pub fn wait(&self, timeout: Duration) -> Result<u32> {
-        // SAFETY: `self.handle` is an owned process handle that stays open while `self` lives.
-        unsafe {
-            match WaitForSingleObject(
-                raw(&self.handle),
-                timeout.as_millis().min(u32::MAX as u128) as u32,
-            ) {
-                WAIT_OBJECT_0 => {}
-                WAIT_TIMEOUT => bail!("process timed out"),
-                _ => return Err(windows::core::Error::from_thread().into()),
-            }
-        }
+        // Long step interval performs a single unbounded-interval wait up to `timeout` without
+        // firing intermediate callbacks when callers do not report SCM progress.
+        self.wait_with_progress(timeout, Duration::MAX, || {})
+    }
+    pub fn wait_with_progress(
+        &self,
+        timeout: Duration,
+        interval: Duration,
+        mut on_progress: impl FnMut(),
+    ) -> Result<u32> {
+        wait_handle_with_progress(raw(&self.handle), timeout, interval, &mut on_progress)?;
         self.exit_code()?.context("process still running")
     }
-    fn stop(&self) -> Result<()> {
+    fn stop_with(&self, on_progress: &mut dyn FnMut()) -> Result<()> {
         // SAFETY: `self.job` is an owned job handle that stays open while `self` lives.
         unsafe {
             TerminateJobObject(raw(&self.job), 0)?;
         }
-        self.wait(Duration::from_secs(10))?;
+        self.wait_with_progress(Duration::from_secs(10), STOP_CHECKPOINT_INTERVAL, || {
+            on_progress();
+        })?;
         Ok(())
     }
-    pub fn shutdown_host(&self) -> Result<HostShutdown> {
+    pub fn shutdown_host_with(&self, mut on_progress: impl FnMut()) -> Result<HostShutdown> {
         if let Some(code) = self.exit_code()? {
             return Ok(HostShutdown::Graceful(code));
         }
@@ -412,13 +414,44 @@ impl Process {
             .as_ref()
             .context("host has no supervisor stop channel")?
             .request()?;
-        match self.wait(Duration::from_secs(20)) {
+        match self.wait_with_progress(Duration::from_secs(20), STOP_CHECKPOINT_INTERVAL, || {
+            on_progress();
+        }) {
             Ok(code) => Ok(HostShutdown::Graceful(code)),
             Err(error) => {
                 tracing::warn!(pid=self.pid, %error, "host shutdown timed out; terminating its owned job");
-                self.stop()?;
+                self.stop_with(&mut on_progress)?;
                 Ok(HostShutdown::Forced)
             }
+        }
+    }
+}
+
+pub(crate) const STOP_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(2);
+
+fn wait_handle_with_progress(
+    handle: HANDLE,
+    timeout: Duration,
+    interval: Duration,
+    mut on_progress: impl FnMut(),
+) -> Result<()> {
+    let started = Instant::now();
+    let interval = interval.max(Duration::from_millis(1));
+    loop {
+        let elapsed = started.elapsed();
+        let remaining = timeout.saturating_sub(elapsed);
+        let step = remaining.min(interval);
+        let ms = step.as_millis().min(u32::MAX as u128) as u32;
+        // SAFETY: caller ensures `handle` stays open for the duration of the wait.
+        match unsafe { WaitForSingleObject(handle, ms) } {
+            WAIT_OBJECT_0 => return Ok(()),
+            WAIT_TIMEOUT => {
+                if remaining <= step || started.elapsed() >= timeout {
+                    bail!("process timed out");
+                }
+                on_progress();
+            }
+            _ => return Err(windows::core::Error::from_thread().into()),
         }
     }
 }
@@ -586,5 +619,19 @@ mod tests {
         assert_eq!(state(), WAIT_OBJECT_0);
         signal.reset().unwrap();
         assert_eq!(state(), WAIT_TIMEOUT);
+    }
+    #[test]
+    fn wait_handle_with_progress_reports_heartbeats_until_timeout() {
+        let signal = Signal::new().unwrap();
+        let mut ticks = 0u32;
+        let error = wait_handle_with_progress(
+            signal.raw(),
+            Duration::from_millis(75),
+            Duration::from_millis(20),
+            || ticks += 1,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        assert!(ticks >= 2, "expected multiple heartbeats, got {ticks}");
     }
 }

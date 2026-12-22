@@ -33,6 +33,8 @@ mod paths;
 #[cfg(target_os = "linux")]
 mod power;
 #[cfg(target_os = "linux")]
+mod quit;
+#[cfg(target_os = "linux")]
 mod sdl;
 #[cfg(target_os = "linux")]
 mod settings;
@@ -73,9 +75,7 @@ fn register_platform_hooks() {
     nightjar_desktop_config::register_internet_hook(nightjar_core::internet::set_enabled);
     nightjar_desktop_ui::platform_hooks::register(
         nightjar_desktop_ui::platform_hooks::PlatformHooks {
-            pyrowave_probe: |_, _, _| {
-                Some(Err("PyroWave is not supported on webOS TV".to_owned()))
-            },
+            pyrowave_probe: |_, _, _| Some(Err("PyroWave is not supported on webOS TV".to_owned())),
             local_day,
             copy_text: |_| false,
             font_loader: Some((gfx::webos_system_fonts, gfx::is_usable_outline_face)),
@@ -91,7 +91,11 @@ fn run() -> i32 {
         "Nightjar {} for webOS starting, data in {}{}",
         nightjar_desktop_config::VERSION,
         paths::data_dir().display(),
-        if paths::data_dir_persistent() { "" } else { " (lost when the TV restarts)" }
+        if paths::data_dir_persistent() {
+            ""
+        } else {
+            " (lost when the TV restarts)"
+        }
     );
     for refused in paths::data_dir_refused() {
         logf!("data folder not writable: {refused}");
@@ -121,21 +125,37 @@ fn run() -> i32 {
     }
     // SAFETY: SDL_Init on the main thread before any other SDL call.
     let rc = unsafe {
-        (sdl.init)(sdl::INIT_VIDEO | sdl::INIT_EVENTS | sdl::INIT_JOYSTICK | sdl::INIT_GAMECONTROLLER)
+        (sdl.init)(
+            sdl::INIT_VIDEO | sdl::INIT_EVENTS | sdl::INIT_JOYSTICK | sdl::INIT_GAMECONTROLLER,
+        )
     };
     if rc != 0 {
         logf!("SDL_Init failed: {}", sdl.error());
         log::flush();
         return 1;
     }
+    sdl::enable_audio();
     sdl.enable_wake();
     // NDL starts once SDL's video is up and before the window, in moonlight-tv's order with this
     // same SDL-webOS: NDL drives the video plane through the SDL it links, and started before
     // SDL_Init it refuses every load later ("player is not loaded").
-    let multichannel = match ndl::ndl().and_then(|n| n.init(APP_ID).map(|()| n)) {
-        Ok(n) => n.multichannel(),
-        Err(e) => {
-            logf!("{e}");
+    let multichannel = match ndl::media_path() {
+        ndl::MediaPath::DirectMedia => match ndl::ndl().and_then(|n| n.init(APP_ID).map(|()| n)) {
+            Ok(n) => n.multichannel(),
+            Err(e) => {
+                logf!("{e}");
+                false
+            }
+        },
+        // Legacy TVs start NDL v1 per stream, in the decoder; stereo only.
+        ndl::MediaPath::Legacy => {
+            logf!("legacy NDL v1 TV: H.264 through 1080p60, stereo audio");
+            false
+        }
+        ndl::MediaPath::Unavailable => {
+            if let Err(e) = ndl::ndl() {
+                logf!("{e}");
+            }
             false
         }
     };
@@ -169,7 +189,11 @@ fn run() -> i32 {
     };
     while !app.quit {
         let wait = app.wait_ms();
-        let first = if wait == 0 { sdl.poll() } else { sdl.wait(wait) };
+        let first = if wait == 0 {
+            sdl.poll()
+        } else {
+            sdl.wait(wait)
+        };
         if let Some(event) = first {
             app.sdl_event(&event);
             while let Some(event) = sdl.poll() {
@@ -193,7 +217,8 @@ fn run() -> i32 {
     ndl::shutdown();
     gfx.destroy(&sdl);
     sdl.disable_wake();
-    // SAFETY: last SDL call.
+    sdl::disable_audio();
+    // SAFETY: last SDL call; both wake and legacy audio guards are closed above.
     unsafe { (sdl.quit)() };
     log::flush();
     0

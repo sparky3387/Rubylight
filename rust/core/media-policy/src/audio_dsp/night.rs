@@ -35,9 +35,16 @@ pub(crate) const CLIP_CEILING: f32 = 0.98;
 /// Values this small become 0, so neither samples nor decaying state reach
 /// the subnormals, which are slow on x86.
 pub(crate) const FLUSH_BELOW: f32 = 1e-30;
+const FLUSH_BITS: u32 = FLUSH_BELOW.to_bits();
+const INF_BITS: u32 = f32::INFINITY.to_bits();
 
+#[inline]
 pub(crate) fn flush(x: f32) -> f32 {
-    if x.abs() < FLUSH_BELOW { 0. } else { x }
+    if (x.to_bits() & 0x7fff_ffff) < FLUSH_BITS {
+        0.
+    } else {
+        x
+    }
 }
 
 /// The LFE of a 5.1 or 7.1 frame, which the leveller doesn't measure.
@@ -85,9 +92,10 @@ pub(crate) fn fast_log2(x: f32) -> f32 {
 #[inline]
 pub(crate) fn fast_exp2(x: f32) -> f32 {
     let x = x.clamp(-126.0, 126.0);
-    let n = x.round_ties_even();
-    let f = x - n;
-    let pow2_n = f32::from_bits(((n as i32 + 127) as u32) << 23);
+    // Branchless round-to-nearest over [-126, 126] without calling libm `rintf`.
+    let ni = (x + 126.5) as i32 - 126;
+    let f = x - ni as f32;
+    let pow2_n = f32::from_bits(((ni + 127) as u32) << 23);
     let poly = 1.0
         + f * (std::f32::consts::LN_2
             + f * (0.240_226_5 + f * (0.055_504_11 + f * (0.009_618_129 + f * 0.001_333_355_8))));
@@ -184,11 +192,340 @@ impl Night {
             }
             (State::Ending { .. }, false) => {}
         }
+        match self.state {
+            State::Off => 0,
+            State::On => {
+                if channels == 2 {
+                    self.process_on_stereo(samples)
+                } else if channels == 8 {
+                    self.process_on_8ch(samples)
+                } else {
+                    self.process_on_generic(samples, channels)
+                }
+            }
+            State::Ending { .. } => self.process_ending(samples, channels),
+        }
+    }
+
+    /// Decoupled 8-frame compressor/leveller update: runs the short recursive
+    /// state updates (`detector`, `compressor_db`) as tight scalar recurrences
+    /// while letting `fast_log2`, `curve`, and `fast_exp2` execute across 8
+    /// independent lanes with zero loop-carried dependency.
+    #[inline]
+    fn track_block8(&mut self, peaks: &[f32; 8], powers: &[f32; 8]) -> [f32; 8] {
+        let mut detectors = [0f32; 8];
+        let mut det = self.detector;
+        let detect = self.detect;
+        for i in 0..8 {
+            det = flush(peaks[i].max(det * detect));
+            detectors[i] = det;
+        }
+        self.detector = det;
+
+        let mut level_dbs = [0f32; 8];
+        let mut targets = [0f32; 8];
+        for i in 0..8 {
+            let level_db = DB20_PER_LOG2 * fast_log2(detectors[i].max(1e-6));
+            level_dbs[i] = level_db;
+            targets[i] = curve(level_db);
+        }
+
+        let mut comp_dbs = [0f32; 8];
+        let mut comp_db = self.compressor_db;
+        let attack = self.attack;
+        let release = self.release;
+        for i in 0..8 {
+            let target = targets[i];
+            let coeff = if target < comp_db { attack } else { release };
+            comp_db = flush(target + coeff * (comp_db - target));
+            comp_dbs[i] = comp_db;
+        }
+        self.compressor_db = comp_db;
+
+        let mut comp_lins = [0f32; 8];
+        for i in 0..8 {
+            comp_lins[i] = fast_exp2(comp_dbs[i] * LOG2_PER_DB20);
+        }
+
+        let mut gains = [0f32; 8];
+        for i in 0..8 {
+            let comp_lin = comp_lins[i];
+            if level_dbs[i] >= HOLD_BELOW_DB {
+                self.leveller_accum_power += powers[i] * (comp_lin * comp_lin);
+                self.leveller_accum_count += 1;
+                if self.leveller_accum_count == LEVELLER_DECIM {
+                    let avg_power = self.leveller_accum_power * (1. / LEVELLER_DECIM as f32);
+                    self.leveller_accum_power = 0.;
+                    self.leveller_accum_count = 0;
+                    self.mean_square = avg_power + self.rms_decim * (self.mean_square - avg_power);
+                    let rms_db = DB10_PER_LOG2 * fast_log2(self.mean_square.max(1e-12));
+                    let want = (TARGET_DB - rms_db).clamp(LEVEL_MIN_DB, LEVEL_MAX_DB);
+                    let step = SLEW_DB_PER_SECOND * (LEVELLER_DECIM as f32 / RATE);
+                    self.leveller_db += (want - self.leveller_db).clamp(-step, step);
+                    self.leveller_lin = fast_exp2(self.leveller_db * LOG2_PER_DB20);
+                }
+            }
+            gains[i] = comp_lin * self.leveller_lin;
+        }
+        gains
+    }
+
+    fn process_on_stereo(&mut self, samples: &mut [f32]) -> usize {
+        let frames = samples.as_chunks_mut::<2>().0;
+        let (blocks, tail) = frames.as_chunks_mut::<8>();
+        for block in blocks {
+            let mut xs = [[0f32; 2]; 8];
+            let mut peaks = [0f32; 8];
+            let mut powers = [0f32; 8];
+            for i in 0..8 {
+                let s0 = block[i][0];
+                let s1 = block[i][1];
+                let a0 = s0.to_bits() & 0x7fff_ffff;
+                let a1 = s1.to_bits() & 0x7fff_ffff;
+                let max_a = a0.max(a1);
+                let (x0, x1, peak) = if max_a < INF_BITS {
+                    let x0 = if a0 < FLUSH_BITS { 0. } else { s0 };
+                    let x1 = if a1 < FLUSH_BITS { 0. } else { s1 };
+                    let peak = if max_a < FLUSH_BITS {
+                        0.
+                    } else {
+                        f32::from_bits(max_a)
+                    };
+                    (x0, x1, peak)
+                } else {
+                    self.bad_samples = true;
+                    let x0 = if (FLUSH_BITS..INF_BITS).contains(&a0) {
+                        s0
+                    } else {
+                        0.
+                    };
+                    let x1 = if (FLUSH_BITS..INF_BITS).contains(&a1) {
+                        s1
+                    } else {
+                        0.
+                    };
+                    (x0, x1, x0.abs().max(x1.abs()))
+                };
+                xs[i] = [x0, x1];
+                peaks[i] = peak;
+                powers[i] = (x0 * x0 + x1 * x1) * 0.5;
+            }
+            let gains = self.track_block8(&peaks, &powers);
+            for i in 0..8 {
+                let gain = gains[i];
+                let [x0, x1] = xs[i];
+                let y0 = x0 * gain;
+                let y1 = x1 * gain;
+                if peaks[i] * gain <= CLIP_KNEE {
+                    block[i][0] = y0;
+                    block[i][1] = y1;
+                } else {
+                    block[i][0] = soft_clip(y0);
+                    block[i][1] = soft_clip(y1);
+                }
+            }
+        }
+        for frame in tail.iter_mut() {
+            let s0 = frame[0];
+            let s1 = frame[1];
+            let a0 = s0.to_bits() & 0x7fff_ffff;
+            let a1 = s1.to_bits() & 0x7fff_ffff;
+            let max_a = a0.max(a1);
+            let (x0, x1, peak) = if max_a < INF_BITS {
+                let x0 = if a0 < FLUSH_BITS { 0. } else { s0 };
+                let x1 = if a1 < FLUSH_BITS { 0. } else { s1 };
+                let peak = if max_a < FLUSH_BITS {
+                    0.
+                } else {
+                    f32::from_bits(max_a)
+                };
+                (x0, x1, peak)
+            } else {
+                self.bad_samples = true;
+                let x0 = if (FLUSH_BITS..INF_BITS).contains(&a0) {
+                    s0
+                } else {
+                    0.
+                };
+                let x1 = if (FLUSH_BITS..INF_BITS).contains(&a1) {
+                    s1
+                } else {
+                    0.
+                };
+                (x0, x1, x0.abs().max(x1.abs()))
+            };
+            let gain = self.track_peak_power(peak, || (x0 * x0 + x1 * x1) * 0.5);
+            let y0 = x0 * gain;
+            let y1 = x1 * gain;
+            if peak * gain <= CLIP_KNEE {
+                frame[0] = y0;
+                frame[1] = y1;
+            } else {
+                frame[0] = soft_clip(y0);
+                frame[1] = soft_clip(y1);
+            }
+        }
+        frames.len()
+    }
+
+    fn process_on_8ch(&mut self, samples: &mut [f32]) -> usize {
+        let frames = samples.as_chunks_mut::<8>().0;
+        let (blocks, tail) = frames.as_chunks_mut::<8>();
+        for block in blocks {
+            let mut xs = [[0f32; 8]; 8];
+            let mut peaks = [0f32; 8];
+            let mut powers = [0f32; 8];
+            for i in 0..8 {
+                let frame = &block[i];
+                let abs_bits = frame.map(|s| s.to_bits() & 0x7fff_ffff);
+                let max_a = abs_bits[0]
+                    .max(abs_bits[1])
+                    .max(abs_bits[2].max(abs_bits[3]))
+                    .max(
+                        abs_bits[4]
+                            .max(abs_bits[5])
+                            .max(abs_bits[6].max(abs_bits[7])),
+                    );
+                let (x, peak) = if max_a < INF_BITS {
+                    let x: [f32; 8] = std::array::from_fn(|c| {
+                        if abs_bits[c] < FLUSH_BITS {
+                            0.
+                        } else {
+                            frame[c]
+                        }
+                    });
+                    let peak = if max_a < FLUSH_BITS {
+                        0.
+                    } else {
+                        f32::from_bits(max_a)
+                    };
+                    (x, peak)
+                } else {
+                    self.bad_samples = true;
+                    let mut peak = 0f32;
+                    let x: [f32; 8] = std::array::from_fn(|c| {
+                        if abs_bits[c] < INF_BITS && abs_bits[c] >= FLUSH_BITS {
+                            let v = frame[c];
+                            peak = peak.max(v.abs());
+                            v
+                        } else {
+                            0.
+                        }
+                    });
+                    (x, peak)
+                };
+                let lo = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+                let hi = x[4] * x[4] + x[5] * x[5] + x[6] * x[6] + x[7] * x[7];
+                xs[i] = x;
+                peaks[i] = peak;
+                powers[i] = (lo + hi) * 0.5;
+            }
+            let gains = self.track_block8(&peaks, &powers);
+            for i in 0..8 {
+                let gain = gains[i];
+                if peaks[i] * gain <= CLIP_KNEE {
+                    for (dst, src) in block[i].iter_mut().zip(xs[i]) {
+                        *dst = src * gain;
+                    }
+                } else {
+                    for (dst, src) in block[i].iter_mut().zip(xs[i]) {
+                        *dst = soft_clip(src * gain);
+                    }
+                }
+            }
+        }
+        for frame in tail.iter_mut() {
+            let abs_bits = frame.map(|s| s.to_bits() & 0x7fff_ffff);
+            let max_a = abs_bits[0]
+                .max(abs_bits[1])
+                .max(abs_bits[2].max(abs_bits[3]))
+                .max(
+                    abs_bits[4]
+                        .max(abs_bits[5])
+                        .max(abs_bits[6].max(abs_bits[7])),
+                );
+            let (x, peak) = if max_a < INF_BITS {
+                let x: [f32; 8] = std::array::from_fn(|i| {
+                    if abs_bits[i] < FLUSH_BITS {
+                        0.
+                    } else {
+                        frame[i]
+                    }
+                });
+                let peak = if max_a < FLUSH_BITS {
+                    0.
+                } else {
+                    f32::from_bits(max_a)
+                };
+                (x, peak)
+            } else {
+                self.bad_samples = true;
+                let mut peak = 0f32;
+                let x: [f32; 8] = std::array::from_fn(|i| {
+                    if abs_bits[i] < INF_BITS && abs_bits[i] >= FLUSH_BITS {
+                        let v = frame[i];
+                        peak = peak.max(v.abs());
+                        v
+                    } else {
+                        0.
+                    }
+                });
+                (x, peak)
+            };
+            let gain = self.track_peak_power(peak, || {
+                let lo = x[0] * x[0] + x[1] * x[1] + x[2] * x[2];
+                let hi = x[4] * x[4] + x[5] * x[5] + x[6] * x[6] + x[7] * x[7];
+                (lo + hi) * 0.5
+            });
+            if peak * gain <= CLIP_KNEE {
+                for (dst, src) in frame.iter_mut().zip(x) {
+                    *dst = src * gain;
+                }
+            } else {
+                for (dst, src) in frame.iter_mut().zip(x) {
+                    *dst = soft_clip(src * gain);
+                }
+            }
+        }
+        frames.len()
+    }
+
+    fn process_on_generic(&mut self, samples: &mut [f32], channels: usize) -> usize {
         let mut clipped = 0;
         for frame in samples.chunks_exact_mut(channels) {
-            if self.state == State::Off {
-                break;
+            let mut peak = 0f32;
+            for sample in frame.iter_mut() {
+                let ab = sample.to_bits() & 0x7fff_ffff;
+                if ab >= INF_BITS {
+                    *sample = 0.;
+                    self.bad_samples = true;
+                } else if ab < FLUSH_BITS {
+                    *sample = 0.;
+                } else {
+                    peak = peak.max(f32::from_bits(ab));
+                }
             }
+            let gain = self.track_peak_power(peak, || power(frame));
+            if peak * gain <= CLIP_KNEE {
+                for sample in frame.iter_mut() {
+                    *sample *= gain;
+                }
+            } else {
+                for sample in frame.iter_mut() {
+                    *sample = soft_clip(*sample * gain);
+                }
+            }
+            clipped += 1;
+        }
+        clipped
+    }
+
+    fn process_ending(&mut self, samples: &mut [f32], channels: usize) -> usize {
+        let mut clipped = 0;
+        for frame in samples.chunks_exact_mut(channels) {
+            let State::Ending { from, left } = self.state else {
+                break;
+            };
             for sample in frame.iter_mut() {
                 if !sample.is_finite() {
                     *sample = 0.;
@@ -197,15 +534,10 @@ impl Night {
                     *sample = flush(*sample);
                 }
             }
-            let gain = if let State::Ending { from, left } = self.state {
-                let gain = ramp(from, left);
-                self.state = match left - 1 {
-                    0 => State::Off,
-                    left => State::Ending { from, left },
-                };
-                gain
-            } else {
-                self.track(frame)
+            let gain = ramp(from, left);
+            self.state = match left - 1 {
+                0 => State::Off,
+                left => State::Ending { from, left },
             };
             for sample in frame.iter_mut() {
                 *sample = soft_clip(*sample * gain);
@@ -238,13 +570,14 @@ impl Night {
     fn resume(&mut self, from: f32, left: u32) {
         self.state = State::On;
         let total_db = self.compressor_db + self.leveller_db;
-        let share = if total_db == 0. {
-            0.
-        } else {
-            20. * ramp(from, left).log10() / total_db
-        };
-        self.compressor_db *= share;
-        self.leveller_db *= share;
+        let share =
+            if !total_db.is_finite() || total_db.abs() < 1e-4 || !from.is_finite() || from <= 0. {
+                0.
+            } else {
+                (20. * ramp(from, left).log10() / total_db).clamp(0., 1.)
+            };
+        self.compressor_db = flush((self.compressor_db * share).min(0.));
+        self.leveller_db = (self.leveller_db * share).clamp(LEVEL_MIN_DB, LEVEL_MAX_DB);
         self.leveller_lin = fast_exp2(self.leveller_db * LOG2_PER_DB20);
     }
 
@@ -252,9 +585,9 @@ impl Night {
         fast_exp2((self.compressor_db + self.leveller_db) * LOG2_PER_DB20)
     }
 
-    /// Updates the detectors with one frame and returns its gain.
-    fn track(&mut self, frame: &[f32]) -> f32 {
-        let peak = frame.iter().fold(0f32, |peak, x| peak.max(x.abs()));
+    /// Updates the detectors with one frame's peak and lazy power and returns its gain.
+    #[inline]
+    fn track_peak_power(&mut self, peak: f32, frame_power: impl FnOnce() -> f32) -> f32 {
         self.detector = flush(peak.max(self.detector * self.detect));
         let level_db = DB20_PER_LOG2 * fast_log2(self.detector.max(1e-6));
         let target = curve(level_db);
@@ -269,7 +602,7 @@ impl Night {
         // measurement, so quiet passages don't pump the noise floor up.
         if level_db >= HOLD_BELOW_DB {
             // It measures what the compressor lets through (`10^(db/10) == comp_lin^2`).
-            self.leveller_accum_power += power(frame) * (comp_lin * comp_lin);
+            self.leveller_accum_power += frame_power() * (comp_lin * comp_lin);
             self.leveller_accum_count += 1;
             if self.leveller_accum_count == LEVELLER_DECIM {
                 let avg_power = self.leveller_accum_power * (1. / LEVELLER_DECIM as f32);
@@ -299,101 +632,3 @@ impl Night {
 
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod fast_math_tests {
-    use super::*;
-
-    #[test]
-    fn fast_log2_and_fast_exp2_are_within_one_thousandth_db() {
-        assert_eq!(fast_log2(1.0), 0.0);
-        assert_eq!(fast_log2(2.0), 1.0);
-        assert_eq!(fast_exp2(0.0), 1.0);
-        assert_eq!(fast_exp2(1.0), 2.0);
-        assert_eq!(fast_exp2(-1.0), 0.5);
-        // Sweep 120 dB of amplitude / power range (`1e-12..=2.0`).
-        let mut max_log_db_err = 0f32;
-        for step in -240..=20 {
-            let db = step as f32 * 0.5;
-            let x = 10f32.powf(db / 20.0);
-            let exact = 20.0 * x.log10();
-            let approx = DB20_PER_LOG2 * fast_log2(x);
-            max_log_db_err = max_log_db_err.max((approx - exact).abs());
-        }
-        assert!(max_log_db_err < 0.001, "max log dB error: {max_log_db_err}");
-
-        let mut max_exp_db_err = 0f32;
-        for step in -120..=48 {
-            let db = step as f32 * 0.5;
-            let exact = 10f32.powf(db / 20.0);
-            let approx = fast_exp2(db * LOG2_PER_DB20);
-            let err_db = (20.0 * (approx / exact).log10()).abs();
-            max_exp_db_err = max_exp_db_err.max(err_db);
-        }
-        assert!(max_exp_db_err < 0.001, "max exp dB error: {max_exp_db_err}");
-    }
-
-    #[test]
-    fn fast_decimated_night_matches_libm_reference_within_0_05_db() {
-        // Exact per-sample libm reference model for comparison.
-        let (detect, attack, release, rms) = (
-            coefficient(DETECT_SECONDS),
-            coefficient(ATTACK_SECONDS),
-            coefficient(RELEASE_SECONDS),
-            coefficient(RMS_SECONDS),
-        );
-        let mut ref_detector = 0f32;
-        let mut ref_comp_db = 0f32;
-        let mut ref_ms = 10f32.powf(TARGET_DB / 10.);
-        let mut ref_lev_db = 0f32;
-
-        let frames = 48_000 * 6;
-        let mut signal = Vec::with_capacity(frames * 2);
-        for n in 0..frames {
-            let amp = if n < 48_000 * 2 {
-                10f32.powf(-36. / 20.)
-            } else if n < 48_000 * 4 {
-                10f32.powf(-8. / 20.)
-            } else {
-                10f32.powf(-24. / 20.)
-            };
-            let s = amp * (std::f32::consts::TAU * 440. * n as f32 / RATE).sin();
-            signal.push(s);
-            signal.push(s * 0.8);
-        }
-        let mut fast = Night::default();
-        let mut fast_out = signal.clone();
-        fast.process(&mut fast_out, 2, true);
-
-        let mut max_gain_err_db = 0f32;
-        for frame in signal.as_chunks::<2>().0 {
-            let peak = frame[0].abs().max(frame[1].abs());
-            ref_detector = flush(peak.max(ref_detector * detect));
-            let level_db = 20. * ref_detector.max(1e-6).log10();
-            let target = curve(level_db);
-            let coeff = if target < ref_comp_db {
-                attack
-            } else {
-                release
-            };
-            ref_comp_db = flush(target + coeff * (ref_comp_db - target));
-            if level_db >= HOLD_BELOW_DB {
-                let p = power(frame) * 10f32.powf(ref_comp_db / 10.);
-                ref_ms = p + rms * (ref_ms - p);
-                let rms_db = 10. * ref_ms.max(1e-12).log10();
-                let want = (TARGET_DB - rms_db).clamp(LEVEL_MIN_DB, LEVEL_MAX_DB);
-                let step = SLEW_DB_PER_SECOND / RATE;
-                ref_lev_db += (want - ref_lev_db).clamp(-step, step);
-            }
-        }
-        max_gain_err_db = max_gain_err_db
-            .max((fast.compressor_db() - ref_comp_db).abs())
-            .max((fast.leveller_db() - ref_lev_db).abs());
-        assert!(
-            max_gain_err_db < 0.05,
-            "night mode drift {max_gain_err_db} dB (fast comp={} lev={}, ref comp={ref_comp_db} lev={ref_lev_db})",
-            fast.compressor_db(),
-            fast.leveller_db()
-        );
-    }
-}

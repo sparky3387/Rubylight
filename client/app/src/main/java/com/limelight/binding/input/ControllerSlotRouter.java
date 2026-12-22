@@ -9,30 +9,85 @@ import android.widget.Toast;
 
 import com.limelight.LimeLog;
 import com.limelight.R;
+import com.limelight.ui.StreamMessages;
 import com.limelight.binding.input.driver.DualSenseController;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarInputJni;
 
 import java.util.Collections;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Coordinates controller slot allocation, release, presence announcements, pre-launch pad
  * preparation, and arrival resends for {@link ControllerHandler}.
  */
 final class ControllerSlotRouter {
+    private static final class ActiveMaskCache {
+        final long topologyGen;
+        final int epoch;
+        final int inputMapVersion;
+        final boolean sendControllers;
+        final boolean multiController;
+        final boolean onscreenController;
+        final boolean layoutGamepadUsed;
+        final short mask;
+
+        ActiveMaskCache(long topologyGen, int epoch, int inputMapVersion, boolean sendControllers,
+                        boolean multiController, boolean onscreenController, boolean layoutGamepadUsed,
+                        short mask) {
+            this.topologyGen = topologyGen;
+            this.epoch = epoch;
+            this.inputMapVersion = inputMapVersion;
+            this.sendControllers = sendControllers;
+            this.multiController = multiController;
+            this.onscreenController = onscreenController;
+            this.layoutGamepadUsed = layoutGamepadUsed;
+            this.mask = mask;
+        }
+
+        boolean matches(long topologyGen, int epoch, int inputMapVersion, boolean sendControllers,
+                        boolean multiController, boolean onscreenController, boolean layoutGamepadUsed) {
+            return this.topologyGen == topologyGen
+                    && this.epoch == epoch
+                    && this.inputMapVersion == inputMapVersion
+                    && this.sendControllers == sendControllers
+                    && this.multiController == multiController
+                    && this.onscreenController == onscreenController
+                    && this.layoutGamepadUsed == layoutGamepadUsed;
+        }
+    }
+
     private final ControllerHandler handler;
+    // Monotonic generation incremented on every slot mutation entry, invalidation, and exit so
+    // lock-free ActiveMaskCache reads cannot suffer an ABA race across assignmentsInFlight 0->1->0.
+    private final AtomicLong topologyGen = new AtomicLong();
+    private final AtomicInteger activeMaskEpoch = new AtomicInteger();
+    private final AtomicInteger assignmentsInFlight = new AtomicInteger();
+    private volatile ActiveMaskCache activeMaskCache;
 
     ControllerSlotRouter(ControllerHandler handler) {
         this.handler = handler;
     }
 
+    void invalidateActiveMask() {
+        activeMaskEpoch.incrementAndGet();
+        topologyGen.incrementAndGet();
+    }
+
+    long topologyGeneration() {
+        return topologyGen.get();
+    }
+
     void onInputDeviceAdded(int deviceId) {
+        InputDevice device = handler.inputManager.getInputDevice(deviceId);
+        if (!handler.stopped) handler.classifier.logControllerCandidate(device);
         if (handler.connectionStarted && !handler.stopped && handler.conn.canSendControllerInput()) {
             ControllerHandler.InputDeviceContext context = prepareInputDevice(deviceId);
             if (context != null) handler.sendControllerInputPacket(context);
         }
         announcePresence();
-        if (!handler.stopped && ControllerHandler.isController(handler.inputManager.getInputDevice(deviceId))) {
+        if (!handler.stopped && ControllerHandler.isController(device)) {
             controllerAdded();
         }
     }
@@ -52,15 +107,19 @@ final class ControllerSlotRouter {
             }
             // Out of the map first, so a built-in device no longer holds player 1 in the mask.
             handler.inputDeviceContexts.remove(deviceId);
+            handler.gamepad.clearTouchDevice(deviceId);
+            invalidateActiveMask();
             releaseControllerNumber(context);
             context.destroy();
+            handler.motion.resumeOnscreenMotion();
             if (joyConPeer != null && joyConPeer.assignedControllerNumber && !handler.stopped &&
                     handler.inputDeviceContexts.containsKey(joyConPeer.id)) {
-                // Clear any buttons/axes contributed by the removed half and refresh capabilities.
-                handler.sendControllerInputPacket(joyConPeer);
+                // Refresh arrival identity/capabilities BEFORE sending the surviving half's live
+                // input state so switching back to a solo Joy-Con does not clear held controls.
                 if (joyConPeer.inputDevice != null) {
                     joyConPeer.sendControllerArrival();
                 }
+                handler.sendControllerInputPacket(joyConPeer);
                 // If the surviving half (e.g. Left) had deferred motion to the removed Right half,
                 // re-evaluate motion sensor ownership so it seamlessly resumes streaming.
                 reapplyMotionRates(joyConPeer.controllerNumber,
@@ -91,6 +150,7 @@ final class ControllerSlotRouter {
         ControllerHandler.InputDeviceContext newContext = handler.createInputDeviceContextForDevice(device);
         newContext.migrateContext(existingContext);
         handler.inputDeviceContexts.put(deviceId, newContext);
+        invalidateActiveMask();
     }
 
     void announcePresence() {
@@ -169,48 +229,59 @@ final class ControllerSlotRouter {
     }
 
     void releaseControllerNumber(ControllerHandler.GenericControllerContext context) {
-        boolean stillAssigned = context.assignedControllerNumber && slotStillAssigned(context, context.controllerNumber);
-        int rumbleRelease = NightjarInputJni.rumbleReleaseSlot(
-                handler.rumbleStateHandle, context.controllerNumber, context.assignedControllerNumber,
-                stillAssigned, handler.deviceVibratorForPlayerOne);
-        if ((rumbleRelease & 1) != 0) {
-            handler.deviceVibratorForPlayerOne = false;
-            handler.rumble.clearStandardDeviceRumble();
-            if (handler.deviceVibrator != null) {
-                handler.deviceVibrator.cancel();
+        assignmentsInFlight.incrementAndGet();
+        topologyGen.incrementAndGet();
+        try {
+            boolean stillAssigned = context.assignedControllerNumber && slotStillAssigned(context, context.controllerNumber);
+            int rumbleRelease = NightjarInputJni.rumbleReleaseSlot(
+                    handler.rumbleStateHandle, context.controllerNumber, context.assignedControllerNumber,
+                    stillAssigned, handler.deviceVibratorForPlayerOne);
+            if ((rumbleRelease & 1) != 0) {
+                handler.deviceVibratorForPlayerOne = false;
+                handler.rumble.clearStandardDeviceRumble();
+                if (handler.deviceVibrator != null) {
+                    handler.deviceVibrator.cancel();
+                }
             }
-        }
 
-        // If we reserved a controller number, remove that reservation
-        if (context.reservedControllerNumber) {
-            LimeLog.info("Controller number " + context.controllerNumber + " is now available");
-            handler.currentControllers &= ~(1 << context.controllerNumber);
-        }
+            // If we reserved a controller number, remove that reservation
+            if (context.reservedControllerNumber) {
+                LimeLog.info("Controller number " + context.controllerNumber + " is now available");
+                handler.currentControllers &= ~(1 << context.controllerNumber);
+            }
 
-        int released = NightjarInputJni.releaseReservedSlot(
-                handler.slotStateHandle, context.controllerNumber, context.reservedControllerNumber,
-                context.assignedControllerNumber, handler.prefConfig.sendControllers, handler.prefConfig.multiController,
-                handler.prefConfig.onscreenController, handler.layoutGamepadUsed, hasBuiltInPlayerOne(),
-                handler.gamepad.hasPendingControllerArrival(context.controllerNumber));
-        short activeControllerMask = (short) (released & 0xFFFF);
-        if ((released & (1 << 16)) != 0) {
-            // A cleared slot can retire a pre-launch prepared pad even before arrival.
-            // A new active shared slot waits for its capabilities, without retrying on removal.
-            handler.conn.sendControllerInput(context.controllerNumber, activeControllerMask,
-                    (short) 0,
-                    (byte) 0, (byte) 0,
-                    (short) 0, (short) 0,
-                    (short) 0, (short) 0);
+            boolean pendingArrival = (context instanceof ControllerHandler.UsbDeviceContext
+                    && ((ControllerHandler.UsbDeviceContext) context).arrivalPending)
+                    || handler.gamepad.hasPendingControllerArrival(context.controllerNumber);
+            int released = NightjarInputJni.releaseReservedSlot(
+                    handler.slotStateHandle, context.controllerNumber, context.reservedControllerNumber,
+                    context.assignedControllerNumber, handler.prefConfig.sendControllers, handler.prefConfig.multiController,
+                    handler.prefConfig.onscreenController, handler.layoutGamepadUsed, hasBuiltInPlayerOne(),
+                    pendingArrival);
+            invalidateActiveMask();
+            short activeControllerMask = (short) (released & 0xFFFF);
+            if ((released & (1 << 16)) != 0) {
+                // A cleared slot can retire a pre-launch prepared pad even before arrival.
+                // A new active shared slot waits for its capabilities, without retrying on removal.
+                handler.conn.sendControllerInput(context.controllerNumber, activeControllerMask,
+                        (short) 0,
+                        (byte) 0, (byte) 0,
+                        (short) 0, (short) 0,
+                        (short) 0, (short) 0);
+            }
+            if ((released & (1 << 17)) != 0) {
+                handler.controllerSlotsWithInput.set(context.controllerNumber, 0);
+            }
+            if ((rumbleRelease & 2) != 0) {
+                // The next pad in this slot must not play the old pad's levels when rumble resumes.
+                handler.rumbleLevels.remove(context.controllerNumber);
+                handler.rumble.resetSlot(context.controllerNumber);
+            }
+            handler.notifySlotTopologyChanged();
+        } finally {
+            topologyGen.incrementAndGet();
+            assignmentsInFlight.decrementAndGet();
         }
-        if ((released & (1 << 17)) != 0) {
-            handler.controllerSlotsWithInput.set(context.controllerNumber, 0);
-        }
-        if ((rumbleRelease & 2) != 0) {
-            // The next pad in this slot must not play the old pad's levels when rumble resumes.
-            handler.rumbleLevels.remove(context.controllerNumber);
-            handler.rumble.resetSlot(context.controllerNumber);
-        }
-        handler.notifySlotTopologyChanged();
     }
 
     /** Whether another pad still plays as this controller slot, after {@code released} goes. */
@@ -273,43 +344,58 @@ final class ControllerSlotRouter {
         // Input on the main thread and launch preparation on the connection worker can both
         // assign a pad. Without one lock a pad could take two slots, or two pads share one.
         synchronized (handler) {
-            if (!context.assignedControllerNumber) {
-                if (assignControllerNumber(context, hasGamepadBtns, associatedContext)) {
-                    if (context instanceof ControllerHandler.UsbDeviceContext) {
-                        ControllerHandler.UsbDeviceContext usbContext = (ControllerHandler.UsbDeviceContext) context;
-                        if (handler.deviceSensorManager != null && !handler.motion.deviceSensorsInUse() &&
-                                handler.takesDeviceMotionFor(handler.prefConfig.gamepadMotionSensorsFallbackToDevice,
-                                        (short) (context.controllerNumber - handler.deviceFallbackSlot),
-                                        usbContext.device.getCapabilities(), usbContext.buttonMap)) {
-                            handler.motion.stopOnscreenSensors(false);
-                            usbContext.deviceSensors = handler.deviceSensorManager;
-                            notifyTypeChanged = handler.motionOverridesTypeFor(usbContext.device.getType(), true, usbContext.buttonMap);
+            assignmentsInFlight.incrementAndGet();
+            topologyGen.incrementAndGet();
+            try {
+                if (!context.assignedControllerNumber) {
+                    if (assignControllerNumber(context, hasGamepadBtns, associatedContext)) {
+                        if (context instanceof ControllerHandler.UsbDeviceContext) {
+                            ControllerHandler.UsbDeviceContext usbContext = (ControllerHandler.UsbDeviceContext) context;
+                            if (handler.deviceSensorManager != null && !handler.motion.deviceSensorsInUse() &&
+                                    handler.takesDeviceMotionFor(handler.prefConfig.gamepadMotionSensorsFallbackToDevice,
+                                            (short) (context.controllerNumber - handler.deviceFallbackSlot),
+                                            usbContext.device.getCapabilities(), usbContext.buttonMap)) {
+                                handler.motion.handOffOnscreenMotion(context.controllerNumber);
+                                usbContext.deviceSensors = handler.deviceSensorManager;
+                                notifyTypeChanged = handler.motionOverridesTypeFor(usbContext.device.getType(), true, usbContext.buttonMap);
+                            }
+                        } else if (context instanceof ControllerHandler.InputDeviceContext) {
+                            ControllerHandler.InputDeviceContext devContext = (ControllerHandler.InputDeviceContext) context;
+                            if (devContext.joyCon != null && devContext.joyCon.combineEnabled &&
+                                    associatedContext != null && associatedContext.joyCon != null &&
+                                    associatedContext.joyCon.side != devContext.joyCon.side &&
+                                    (devContext.gyroReportRateHz != 0 || devContext.accelReportRateHz != 0)) {
+                                recheckJoyConMotion = true;
+                                joyConSlot = devContext.controllerNumber;
+                                joyConGyroHz = devContext.gyroReportRateHz;
+                                joyConAccelHz = devContext.accelReportRateHz;
+                            }
                         }
-                    } else if (context instanceof ControllerHandler.InputDeviceContext) {
-                        ControllerHandler.InputDeviceContext devContext = (ControllerHandler.InputDeviceContext) context;
-                        if (devContext.joyCon != null && devContext.joyCon.combineEnabled &&
-                                associatedContext != null && associatedContext.joyCon != null &&
-                                associatedContext.joyCon.side != devContext.joyCon.side &&
-                                (devContext.gyroReportRateHz != 0 || devContext.accelReportRateHz != 0)) {
-                            recheckJoyConMotion = true;
-                            joyConSlot = devContext.controllerNumber;
-                            joyConGyroHz = devContext.gyroReportRateHz;
-                            joyConAccelHz = devContext.accelReportRateHz;
-                        }
-                    }
 
-                    // Report attributes of this new controller to the host before releasing the lock
-                    // so concurrent arrival/input readers never observe half-assigned slot state.
-                    context.sendControllerArrival();
+                        // Report attributes of this new controller to the host before releasing the lock
+                        // so concurrent arrival/input readers never observe half-assigned slot state.
+                        context.sendControllerArrival();
+                    }
                 }
+            } finally {
+                topologyGen.incrementAndGet();
+                assignmentsInFlight.decrementAndGet();
             }
         }
         if (recheckJoyConMotion) {
             reapplyMotionRates(joyConSlot, joyConGyroHz, joyConAccelHz);
         }
         if (notifyTypeChanged) {
-            handler.mainThreadHandler.post(() -> Toast.makeText(handler.activityContext,
-                    R.string.toast_controller_type_changed, Toast.LENGTH_LONG).show());
+            handler.mainThreadHandler.post(() -> {
+                String text = handler.activityContext.getString(R.string.toast_controller_type_changed);
+                StreamMessages messages = StreamMessages.activeFor(handler.activityContext);
+                if (messages != null) {
+                    if (handler.prefConfig.disableWarnings) messages.note(text);
+                    else messages.alert(text, Toast.LENGTH_LONG);
+                } else {
+                    Toast.makeText(handler.activityContext, text, Toast.LENGTH_LONG).show();
+                }
+            });
         }
     }
 
@@ -394,11 +480,9 @@ final class ControllerSlotRouter {
                     && !handler.dropsMotionAndTouchpadFor(devContext.buttonMap)
                     && !handler.motion.deviceSensorsInUse()) {
                 if (devContext.sensorManager == null) {
-                    handler.motion.stopOnscreenSensors(false);
                     devContext.sensorManager = handler.deviceSensorManager;
                 } else if (ControllerMotionBridge.findGyroscopeSensor(devContext.sensorManager) == null
                         && ControllerMotionBridge.findGyroscopeSensor(handler.deviceSensorManager) != null) {
-                    handler.motion.stopOnscreenSensors(false);
                     devContext.gyroSensorManager = handler.deviceSensorManager;
                 }
             }
@@ -415,10 +499,25 @@ final class ControllerSlotRouter {
                 handler.currentControllers |= (1 << context.controllerNumber);
                 handler.initialControllers &= ~(1 << context.controllerNumber);
             }
+            if (context instanceof ControllerHandler.UsbDeviceContext) {
+                ControllerHandler.UsbDeviceContext usbContext = (ControllerHandler.UsbDeviceContext) context;
+                // Mark arrival pending BEFORE publishing assignedControllerNumber = true so
+                // concurrent USB/shared-slot reports wait for initial sendControllerArrival()
+                // and cannot bypass a failed initial capability announcement.
+                usbContext.arrivalPending = true;
+                usbContext.arrivalRetryAt = Long.MAX_VALUE;
+            }
         }
 
+        // Retire the on-screen route before publishing slot zero, even if the new pad
+        // has its own gyro. A separate player may also have claimed the phone sensors.
+        if ((context.controllerNumber == 0 && handler.prefConfig.sendControllers)
+                || handler.motion.deviceSensorsInUse()) {
+            handler.motion.handOffOnscreenMotion(context.controllerNumber);
+        }
         LimeLog.info("Assigned as controller " + context.controllerNumber);
         context.assignedControllerNumber = true;
+        invalidateActiveMask();
         handler.notifySlotTopologyChanged();
         return true;
     }
@@ -448,7 +547,7 @@ final class ControllerSlotRouter {
     }
 
     boolean hasBuiltInPlayerOne() {
-        for (ControllerHandler.InputDeviceContext context : handler.inputDeviceContexts.values()) {
+        for (ControllerHandler.InputDeviceContext context : handler.inputDeviceContexts.valuesSnapshot()) {
             if (context.assignedControllerNumber && !context.external && context.controllerNumber == 0) return true;
         }
         return false;
@@ -565,9 +664,60 @@ final class ControllerSlotRouter {
     }
 
     short getActiveControllerMask() {
-        return NightjarInputJni.activeControllerMask(
-                handler.slotStateHandle, handler.prefConfig.sendControllers, handler.prefConfig.multiController,
-                handler.prefConfig.onscreenController, handler.layoutGamepadUsed, hasBuiltInPlayerOne());
+        boolean sendControllers = handler.prefConfig.sendControllers;
+        boolean multiController = handler.prefConfig.multiController;
+        boolean onscreenController = handler.prefConfig.onscreenController;
+        boolean layoutUsed = handler.layoutGamepadUsed;
+        long genBefore = topologyGen.get();
+        int epochBefore = activeMaskEpoch.get();
+        int mapVerBefore = handler.inputDeviceContexts.version();
+        if (assignmentsInFlight.get() == 0) {
+            ActiveMaskCache cache = activeMaskCache;
+            if (cache != null
+                    && cache.matches(genBefore, epochBefore, mapVerBefore, sendControllers,
+                            multiController, onscreenController, layoutUsed)) {
+                int inFlightAfter = assignmentsInFlight.get();
+                int mapVerAfter = handler.inputDeviceContexts.version();
+                int epochAfter = activeMaskEpoch.get();
+                long genAfter = topologyGen.get();
+                if (inFlightAfter == 0
+                        && genAfter == genBefore
+                        && epochAfter == epochBefore
+                        && mapVerAfter == mapVerBefore) {
+                    return cache.mask;
+                }
+            }
+        }
+        synchronized (handler) {
+            long lockedGenBefore = topologyGen.get();
+            int lockedEpochBefore = activeMaskEpoch.get();
+            int lockedMapVerBefore = handler.inputDeviceContexts.version();
+            int lockedInFlightBefore = assignmentsInFlight.get();
+            ActiveMaskCache cache = activeMaskCache;
+            if (lockedInFlightBefore == 0
+                    && cache != null
+                    && cache.matches(lockedGenBefore, lockedEpochBefore, lockedMapVerBefore,
+                            sendControllers, multiController, onscreenController, layoutUsed)
+                    && assignmentsInFlight.get() == 0
+                    && handler.inputDeviceContexts.version() == lockedMapVerBefore
+                    && activeMaskEpoch.get() == lockedEpochBefore
+                    && topologyGen.get() == lockedGenBefore) {
+                return cache.mask;
+            }
+            short mask = NightjarInputJni.activeControllerMask(
+                    handler.slotStateHandle, sendControllers, multiController,
+                    onscreenController, layoutUsed, hasBuiltInPlayerOne());
+            if (lockedInFlightBefore == 0
+                    && assignmentsInFlight.get() == 0
+                    && handler.inputDeviceContexts.version() == lockedMapVerBefore
+                    && activeMaskEpoch.get() == lockedEpochBefore
+                    && topologyGen.get() == lockedGenBefore) {
+                activeMaskCache = new ActiveMaskCache(lockedGenBefore, lockedEpochBefore,
+                        lockedMapVerBefore, sendControllers, multiController, onscreenController,
+                        layoutUsed, mask);
+            }
+            return mask;
+        }
     }
 
     // Called only on the connection worker. Give the USB service time to finish its
@@ -655,7 +805,7 @@ final class ControllerSlotRouter {
     }
 
     ControllerHandler.InputDeviceContext getOrCreateInputDeviceContext(int deviceId, InputDevice device) {
-        ControllerHandler.InputDeviceContext existing = handler.inputDeviceContexts.get(deviceId);
+        ControllerHandler.InputDeviceContext existing = handler.inputDeviceContexts.getInt(deviceId);
         if (existing != null) {
             return existing;
         }
@@ -667,7 +817,7 @@ final class ControllerSlotRouter {
 
     ControllerHandler.InputDeviceContext prepareInputDevice(int deviceId) {
         InputDevice device = InputDevice.getDevice(deviceId);
-        if (device == null || !ControllerDeviceClassifier.isGamepadDevice(device)) return null;
+        if (!ControllerDeviceClassifier.isGamepadDevice(device) || handler.classifier.awaitingGamepadButton(device)) return null;
         // Built-in or virtual devices that merely advertise gamepad keys (#29, #30) get a
         // number when they first send gamepad input, never ahead of the real pads.
         if (!ControllerDeviceClassifier.hasJoystickAxes(device) && !ControllerDeviceClassifier.isExternal(device)) return null;

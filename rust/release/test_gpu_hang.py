@@ -157,12 +157,180 @@ class GpuHangGuard(unittest.TestCase):
         self.log.write_text(QUERY_3000 + '\n')
         self.assertIn('took 3000 ms', guard.check())
 
+    def test_unreadable_host_log_preserves_watchdog_dump_and_scanner_evidence(self):
+        from unittest.mock import patch
+        # 1) Unreadable host log on open must not suppress a newly written watchdog dump.
+        self.log.write_text(CONVERSION_201 + '\n')
+        guard = Guard(self.log, self.reports)
+        self.assertIsNone(guard.check())
+        (self.reports / 'WATCHDOG' / 'WATCHDOG-20261220-0101.dmp').write_bytes(b'dump')
+        real_open = pathlib.Path.open
+
+        def deny_log_open(path_self, *args, **kwargs):
+            if path_self == self.log:
+                raise PermissionError(13, 'access denied', str(path_self))
+            return real_open(path_self, *args, **kwargs)
+
+        with patch.object(pathlib.Path, 'open', deny_log_open):
+            evidence = guard.check()
+        self.assertIn('WATCHDOG-20261220-0101.dmp', evidence)
+        self.assertIn('PermissionError', guard.log_error)
+
+        # 2) Unreadable host log must not suppress an active scanner stall reaching STALL_GRACE.
+        clock = Clock()
+        stall_log = self.root / 'stall.log'
+        stall_guard = Guard(stall_log, self.reports, clock)
+        stall_log.write_text(STALLED + '\n')
+        self.assertIsNone(stall_guard.check())
+        clock.now += 4.5
+        real_stat = pathlib.Path.stat
+
+        def deny_stall_stat(path_self, *args, **kwargs):
+            if path_self == stall_log:
+                raise PermissionError(13, 'stat denied', str(path_self))
+            return real_stat(path_self, *args, **kwargs)
+
+        with patch.object(pathlib.Path, 'stat', deny_stall_stat):
+            stall_evidence = stall_guard.check()
+        self.assertIn('did not resume', stall_evidence)
+        self.assertIn('PermissionError', stall_guard.log_error)
+
+        # 3) Unreadable host log even at Guard.__init__ still detects later watchdog dumps.
+        init_log = self.root / 'locked-init.log'
+        init_log.write_text('started\n')
+
+        def deny_init_stat(path_self, *args, **kwargs):
+            if path_self == init_log:
+                raise PermissionError(13, 'init denied', str(path_self))
+            return real_stat(path_self, *args, **kwargs)
+
+        with patch.object(pathlib.Path, 'stat', deny_init_stat):
+            init_guard = Guard(init_log, self.reports)
+            self.assertIn('PermissionError', init_guard.log_error)
+            (self.reports / 'WATCHDOG' / 'WATCHDOG-20261220-0102.dmp').write_bytes(b'dump2')
+            self.assertIn('WATCHDOG-20261220-0102.dmp', init_guard.check())
+            self.assertIn('PermissionError', init_guard.log_error)
+
     def test_the_result_names_the_hang_and_forbids_a_retry(self):
         result = hang_result('hevc-120', 'hevc', '2560x1440x120', False, 'encoder call AMF QueryOutput took 3000 ms')
         self.assertFalse(result['passed'])
         self.assertEqual(result['gpu_hang'], 'encoder call AMF QueryOutput took 3000 ms')
         self.assertIn('Do not retry', result['failures'][0])
         self.assertEqual(EXIT_GPU_HANG, 3)
+
+
+class E2eHangExit(unittest.TestCase):
+    def test_receiver_exception_and_failed_report_cannot_mask_late_hang(self):
+        import runpy, subprocess, sys
+        from unittest.mock import Mock, patch
+        try:
+            import requests
+        except ModuleNotFoundError:
+            self.skipTest('requires requests')
+        for writable in (True, False):
+            with self.subTest(writable=writable), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory)
+                case = root / 'e2e-hevc'
+                log = case / 'config/logs/butterpollo.log'
+                argv = ['e2e.py', '--package', directory, '--work', directory, '--client', 'client.exe',
+                        '--mode', '1920x1080x60', '--codec', 'hevc']
+
+                def prepare(*args, **kwargs):
+                    log.parent.mkdir(parents=True)
+                    (case / 'config/sunshine.conf').write_text('capture=wgc')
+                    log.write_text('encoder capability probe completed\n')
+                    if not writable:
+                        (case / 'result.json').mkdir()
+                    return {}, dict(display_name='test', refresh_hz=60), dict(id='test', warning=None)
+
+                def spawn(command, **kwargs):
+                    process = Mock()
+                    process.poll.return_value = None
+                    if 'hevc' in command:
+                        def timeout():
+                            process.poll.side_effect = None
+                            with log.open('a') as output:
+                                output.write(QUERY_3000 + '\n')
+                            raise subprocess.TimeoutExpired(command, 120)
+                        process.poll.side_effect = timeout
+                    return process
+
+                with (patch.dict(sys.modules, demo_content=Mock()), patch('sys.argv', argv), patch('user_idle.mark_this_process'), patch('e2e_host.installed_idle'),
+                      patch('e2e_host.prepare', side_effect=prepare), patch('e2e_host.receiver_environment', return_value={}),
+                      patch('requests.Session'), patch('subprocess.Popen', side_effect=spawn),
+                      patch('subprocess.CREATE_NO_WINDOW', 0, create=True), patch('time.sleep'),
+                      patch('machine_load.snapshot'), patch('builtins.print'),
+                      patch('gpu_hang.Guard', side_effect=lambda path: Guard(path, root / 'reports')),
+                      self.assertRaises(SystemExit) as stopped):
+                    runpy.run_path(str(pathlib.Path(__file__).with_name('e2e.py')))
+                self.assertEqual(stopped.exception.code, EXIT_GPU_HANG)
+                if writable:
+                    self.assertIn('AMF QueryOutput', (case / 'result.json').read_text())
+
+    def test_receiver_timeout_with_unreadable_host_log_and_watchdog_dump_exits_3(self):
+        import runpy, subprocess, sys
+        from unittest.mock import Mock, patch
+        try:
+            import requests
+        except ModuleNotFoundError:
+            self.skipTest('requires requests')
+        for broken_output in (False, True):
+            with self.subTest(broken_output=broken_output), tempfile.TemporaryDirectory() as directory:
+                root = pathlib.Path(directory).resolve()
+                case = root / 'e2e-hevc'
+                log = case / 'config/logs/butterpollo.log'
+                reports = root / 'reports'
+                (reports / 'WATCHDOG').mkdir(parents=True)
+                argv = ['e2e.py', '--package', str(root), '--work', str(root), '--client', 'client.exe',
+                        '--mode', '1920x1080x60', '--codec', 'hevc']
+                lock_log = False
+                real_open = pathlib.Path.open
+
+                def prepare(*args, **kwargs):
+                    log.parent.mkdir(parents=True)
+                    (case / 'config/sunshine.conf').write_text('capture=wgc')
+                    log.write_text('encoder capability probe completed\n')
+                    if broken_output:
+                        (case / 'result.json').mkdir()
+                    return {}, dict(display_name='test', refresh_hz=60), dict(id='test', warning=None)
+
+                def guarded_open(path_self, *args, **kwargs):
+                    if lock_log and path_self.resolve() == log:
+                        raise PermissionError(13, 'host log locked', str(path_self))
+                    return real_open(path_self, *args, **kwargs)
+
+                def spawn(command, **kwargs):
+                    process = Mock()
+                    process.poll.return_value = None
+                    if 'hevc' in command:
+                        def timeout():
+                            nonlocal lock_log
+                            process.poll.side_effect = None
+                            lock_log = True
+                            (reports / 'WATCHDOG' / 'WATCHDOG-20261220-0202.dmp').write_bytes(b'dump')
+                            raise subprocess.TimeoutExpired(command, 120)
+                        process.poll.side_effect = timeout
+                    return process
+
+                def maybe_fail_print(*args, **kwargs):
+                    if broken_output:
+                        raise OSError('broken stderr')
+
+                with (patch.dict(sys.modules, demo_content=Mock()), patch('sys.argv', argv),
+                      patch('user_idle.mark_this_process'), patch('e2e_host.installed_idle'),
+                      patch('e2e_host.prepare', side_effect=prepare), patch('e2e_host.receiver_environment', return_value={}),
+                      patch('requests.Session'), patch('subprocess.Popen', side_effect=spawn),
+                      patch('subprocess.CREATE_NO_WINDOW', 0, create=True), patch('time.sleep'),
+                      patch('machine_load.snapshot'), patch('builtins.print', side_effect=maybe_fail_print),
+                      patch.object(pathlib.Path, 'open', guarded_open),
+                      patch('gpu_hang.Guard', side_effect=lambda path: Guard(path, reports)),
+                      self.assertRaises(SystemExit) as stopped):
+                    runpy.run_path(str(pathlib.Path(__file__).with_name('e2e.py')))
+                self.assertEqual(stopped.exception.code, EXIT_GPU_HANG)
+                if not broken_output:
+                    saved = (case / 'result.json').read_text()
+                    self.assertIn('WATCHDOG-20261220-0202.dmp', saved)
+                    self.assertIn('PermissionError', saved)
 
 
 class GpuHangWatch(unittest.TestCase):

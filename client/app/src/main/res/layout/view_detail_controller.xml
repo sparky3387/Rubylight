@@ -10,6 +10,7 @@
     android:focusable="true" android:clickable="true">
     <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
         android:text="@string/settings_section_controller"
+        android:drawableEnd="@drawable/ic_glass_right" android:drawablePadding="@dimen/space_s"
         android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurface" />
     <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
         android:layout_marginTop="@dimen/space_xs" android:text="@string/controller_editor_summary"

@@ -20,7 +20,13 @@ pub const IGDB_STEAM: u64 = 1;
 const ART_FILTERS: &str = "types=static&nsfw=false&humor=false&epilepsy=false";
 
 fn sgdb(key: &str, path: String) -> Request {
-    Request { service: Service::SteamGridDb, method: "GET".into(), url: format!("{STEAMGRIDDB}{path}"), headers: vec![("Authorization".into(), format!("Bearer {key}"))], body: None }
+    Request {
+        service: Service::SteamGridDb,
+        method: "GET".into(),
+        url: format!("{STEAMGRIDDB}{path}"),
+        headers: vec![("Authorization".into(), format!("Bearer {key}"))],
+        body: None,
+    }
 }
 
 /// SteamGridDB's game for a Steam app id.
@@ -35,17 +41,30 @@ pub fn sgdb_search(key: &str, term: &str) -> Request {
 
 /// A game's 600 by 900 covers.
 pub fn sgdb_covers(key: &str, game: u64) -> Request {
-    sgdb(key, format!("/grids/game/{game}?dimensions=600x900&mimes=image/png,image/jpeg&{ART_FILTERS}&limit=5"))
+    sgdb(
+        key,
+        format!(
+            "/grids/game/{game}?dimensions=600x900&mimes=image/png,image/jpeg&{ART_FILTERS}&limit=5"
+        ),
+    )
 }
 
 /// A game's wide heroes.
 pub fn sgdb_heroes(key: &str, game: u64) -> Request {
-    sgdb(key, format!("/heroes/game/{game}?dimensions=1920x620,3840x1240,1600x650&mimes=image/png,image/jpeg&{ART_FILTERS}&limit=5"))
+    sgdb(
+        key,
+        format!(
+            "/heroes/game/{game}?dimensions=1920x620,3840x1240,1600x650&mimes=image/png,image/jpeg&{ART_FILTERS}&limit=5"
+        ),
+    )
 }
 
 /// A game's logos, PNG only (they need transparency).
 pub fn sgdb_logos(key: &str, game: u64) -> Request {
-    sgdb(key, format!("/logos/game/{game}?mimes=image/png&{ART_FILTERS}&limit=5"))
+    sgdb(
+        key,
+        format!("/logos/game/{game}?mimes=image/png&{ART_FILTERS}&limit=5"),
+    )
 }
 
 /// The id of the game in a SteamGridDB `/games/...` answer.
@@ -59,7 +78,11 @@ pub fn sgdb_game_id(body: &str) -> Option<u64> {
 pub fn sgdb_games(body: &str) -> Option<Vec<(u64, String)>> {
     let value: Value = serde_json::from_str(body).ok()?;
     let data = value.get("data")?.as_array()?;
-    Some(data.iter().filter_map(|g| Some((g.get("id")?.as_u64()?, g.get("name")?.as_str()?.to_owned()))).collect())
+    Some(
+        data.iter()
+            .filter_map(|g| Some((g.get("id")?.as_u64()?, g.get("name")?.as_str()?.to_owned())))
+            .collect(),
+    )
 }
 
 /// The URL of the best image in a SteamGridDB grids, heroes or logos answer: the highest score,
@@ -70,7 +93,13 @@ pub fn sgdb_best_image(body: &str) -> Option<Option<String>> {
     let data = value.get("data").and_then(Value::as_array)?;
     let mut best: Option<(i64, &str)> = None;
     for image in data {
-        let Some(url) = image.get("url").and_then(Value::as_str).filter(|u| u.starts_with("https://")) else { continue };
+        let Some(url) = image
+            .get("url")
+            .and_then(Value::as_str)
+            .filter(|u| u.starts_with("https://"))
+        else {
+            continue;
+        };
         let score = image.get("score").and_then(Value::as_i64).unwrap_or(0);
         if best.is_none_or(|(top, _)| score > top) {
             best = Some((score, url));
@@ -79,14 +108,22 @@ pub fn sgdb_best_image(body: &str) -> Option<Option<String>> {
     Some(best.map(|(_, url)| url.to_owned()))
 }
 
-/// The client-credentials token request. Its URL carries the secret, so it is never logged.
+/// The client-credentials token request. The credentials ride in the form body, never in the
+/// URL, so no log line or proxy sees the secret in an address; the request is never logged whole.
 pub fn twitch_token(client_id: &str, secret: &str) -> Request {
     Request {
         service: Service::Twitch,
         method: "POST".into(),
-        url: format!("{TWITCH_TOKEN}?client_id={}&client_secret={}&grant_type=client_credentials", path_segment(client_id), path_segment(secret)),
-        headers: Vec::new(),
-        body: Some(String::new()),
+        url: TWITCH_TOKEN.into(),
+        headers: vec![(
+            "Content-Type".into(),
+            "application/x-www-form-urlencoded".into(),
+        )],
+        body: Some(format!(
+            "client_id={}&client_secret={}&grant_type=client_credentials",
+            path_segment(client_id),
+            path_segment(secret)
+        )),
     }
 }
 
@@ -106,43 +143,77 @@ fn igdb(client_id: &str, token: &str, endpoint: &str, body: String) -> Request {
         service: Service::Igdb,
         method: "POST".into(),
         url: format!("{IGDB}/{endpoint}"),
-        headers: vec![("Client-ID".into(), client_id.to_owned()), ("Authorization".into(), format!("Bearer {token}")), ("Accept".into(), "application/json".into())],
+        headers: vec![
+            ("Client-ID".into(), client_id.to_owned()),
+            ("Authorization".into(), format!("Bearer {token}")),
+            ("Accept".into(), "application/json".into()),
+        ],
         body: Some(body),
     }
 }
 
 /// `text` as an Apicalypse string's content: no quote or backslash can end it early.
 fn quoted(text: &str) -> String {
-    text.chars().filter(|c| !matches!(c, '"' | '\\') && !c.is_control()).collect()
+    text.chars()
+        .filter(|c| !matches!(c, '"' | '\\') && !c.is_control())
+        .collect()
 }
 
 /// The games IGDB knows under a Steam app id.
 pub fn igdb_external(client_id: &str, token: &str, app: u64) -> Request {
-    igdb(client_id, token, "external_games", format!("fields game,uid,external_game_source,category; where uid = \"{app}\"; limit 50;"))
+    igdb(
+        client_id,
+        token,
+        "external_games",
+        format!("fields game,uid,external_game_source,category; where uid = \"{app}\"; limit 50;"),
+    )
 }
 
 /// The IGDB game of the Steam entries in an `external_games` answer, if one is Steam's.
 pub fn igdb_external_game(body: &str) -> Option<Option<u64>> {
     let entries: Vec<Value> = serde_json::from_str(body).ok()?;
     let steam = |e: &Value, field: &str| e.get(field).and_then(Value::as_u64) == Some(IGDB_STEAM);
-    Some(entries.iter().find(|e| steam(e, "external_game_source") || steam(e, "category")).and_then(|e| e.get("game")?.as_u64()))
+    Some(
+        entries
+            .iter()
+            .find(|e| steam(e, "external_game_source") || steam(e, "category"))
+            .and_then(|e| e.get("game")?.as_u64()),
+    )
 }
 
 const GAME_FIELDS: &str = "fields name,genres.name,themes.name,summary,rating,rating_count,aggregated_rating,aggregated_rating_count,first_release_date,involved_companies.company.name,involved_companies.publisher;";
 
 /// IGDB's main games (not editions) whose names are like `term`.
 pub fn igdb_search(client_id: &str, token: &str, term: &str) -> Request {
-    igdb(client_id, token, "games", format!("search \"{}\"; {GAME_FIELDS} where version_parent = null; limit 10;", quoted(term)))
+    igdb(
+        client_id,
+        token,
+        "games",
+        format!(
+            "search \"{}\"; {GAME_FIELDS} where version_parent = null; limit 10;",
+            quoted(term)
+        ),
+    )
 }
 
 /// One IGDB game by its id.
 pub fn igdb_game(client_id: &str, token: &str, id: u64) -> Request {
-    igdb(client_id, token, "games", format!("{GAME_FIELDS} where id = {id};"))
+    igdb(
+        client_id,
+        token,
+        "games",
+        format!("{GAME_FIELDS} where id = {id};"),
+    )
 }
 
 /// A game's time to beat.
 pub fn igdb_time_to_beat(client_id: &str, token: &str, id: u64) -> Request {
-    igdb(client_id, token, "game_time_to_beats", format!("fields game_id,hastily,normally,completely; where game_id = {id};"))
+    igdb(
+        client_id,
+        token,
+        "game_time_to_beats",
+        format!("fields game_id,hastily,normally,completely; where game_id = {id};"),
+    )
 }
 
 /// Converts a Unix timestamp (seconds, UTC) to its calendar year (1970..=2200).
@@ -161,7 +232,9 @@ fn unix_year(secs: i64) -> Option<u16> {
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
-    u16::try_from(year).ok().filter(|&yr| (1970..=2200).contains(&yr))
+    u16::try_from(year)
+        .ok()
+        .filter(|&yr| (1970..=2200).contains(&yr))
 }
 
 fn score_0_to_100(game: &Value, field: &str) -> Option<u8> {
@@ -173,7 +246,10 @@ fn score_0_to_100(game: &Value, field: &str) -> Option<u8> {
 }
 
 fn count_u32(game: &Value, field: &str) -> Option<u32> {
-    game.get(field)?.as_u64().filter(|&c| c > 0).and_then(|c| u32::try_from(c).ok())
+    game.get(field)?
+        .as_u64()
+        .filter(|&c| c > 0)
+        .and_then(|c| u32::try_from(c).ok())
 }
 
 fn publisher_of(game: &Value) -> Option<String> {
@@ -198,7 +274,14 @@ fn publisher_of(game: &Value) -> Option<String> {
 pub fn igdb_games(body: &str) -> Option<Vec<(u64, Facts)>> {
     let games: Vec<Value> = serde_json::from_str(body).ok()?;
     let names = |game: &Value, field: &str| -> Vec<String> {
-        game.get(field).and_then(Value::as_array).map(|list| list.iter().filter_map(|g| g.get("name")?.as_str().map(str::to_owned)).collect()).unwrap_or_default()
+        game.get(field)
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .filter_map(|g| g.get("name")?.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default()
     };
     Some(
         games

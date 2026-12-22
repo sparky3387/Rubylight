@@ -28,7 +28,6 @@
     <string name="profiles_copy_name">%1$s のコピー</string>
     <string name="profiles_delete_title">%1$s を削除しますか？</string>
     <string name="profiles_delete_message">このプロファイルを使っていたストリームは、代わりにメイン設定を使用します。この操作は元に戻せません。</string>
-    <string name="profiles_deleted">プロファイルを削除しました</string>
     <string name="profiles_in_use">使用中のプロファイル</string>
     <string name="profiles_none">なし（メイン設定）</string>
     <string name="profiles_main_settings">メイン設定</string>
@@ -83,12 +82,10 @@
     <string name="layers_saved_context">変更は保存後の次回のストリームから適用されます。</string>
     <string name="layers_unsaved_context">未保存の変更</string>
     <string name="layers_unsaved_message">ストリーミング設定の変更は保存されていません。</string>
-    <string name="layers_reset">すべての値をクリア</string>
     <string name="layers_reset_message">すべての値が「未設定」に戻ります。保存すると適用されます。</string>
     <string name="layers_status_empty">ここでは何も設定されていません。すべての値は下位の設定に従います。</string>
     <string name="layers_status_custom">すべての値を「未設定」に戻します。</string>
     <string name="layers_footer">移動する前に保存してください。変更は次回のストリームから適用され、実行中のストリームには適用されません。</string>
-    <string name="layers_not_set_value">未設定（%1$s）</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">メイン設定から</string>
     <string name="layers_from_profile">プロファイル %1$s から</string>

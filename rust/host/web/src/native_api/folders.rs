@@ -273,7 +273,9 @@ pub(super) async fn content(
         root.open_file(&refs(&names))
     })
     .await?;
-    let recheck = recheck(&h, &c, &folder, false);
+    let mut recheck = recheck(&h, &c, &folder, false);
+    // Recheck after opening on the blocking pool in case the grant was revoked meanwhile.
+    recheck.force_check()?;
     Ok(files::send_file(h, slot, file, length, recheck))
 }
 
@@ -291,7 +293,25 @@ pub(super) async fn upload(
         refused_upload(&c, &refusal);
         return files::closing(super::ApiFailure(refusal).into_response());
     }
-    let received = receive(&h, &c, id, parts.uri.query(), &parts.headers, &mut body).await;
+    let (client, folder) = match id_of(id).and_then(|id| granted(&h, &c, &id, true)) {
+        Ok(granted) => granted,
+        Err(refusal) => {
+            // Reading on without write permission or a shared folder would let
+            // any paired client spend pacer tokens and spawn drains.
+            refused_upload(&c, &refusal);
+            return files::closing(super::ApiFailure(refusal).into_response());
+        }
+    };
+    let received = receive(
+        &h,
+        &c,
+        &client,
+        &folder,
+        parts.uri.query(),
+        &parts.headers,
+        &mut body,
+    )
+    .await;
     let mut response = match received {
         Ok(response) => response,
         Err(failure) => {
@@ -300,7 +320,7 @@ pub(super) async fn upload(
         }
     };
     if !body.is_end_stream() {
-        tokio::spawn(files::drain(h, body));
+        files::spawn_drain(h, body);
         response = files::closing(response);
     }
     response
@@ -315,12 +335,12 @@ fn refused_upload(c: &Connection, failure: &Failure) {
 async fn receive(
     h: &Shared,
     c: &Connection,
-    id: Result<Path<String>, PathRejection>,
+    client: &Client,
+    folder: &SharedFolderConfig,
     query: Option<&str>,
     headers: &HeaderMap,
     body: &mut Body,
 ) -> Reply {
-    let (client, folder) = granted(h, c, &id_of(id)?, true)?;
     let mut names = names_of(query)?;
     let Some(name) = names.pop() else {
         return Err(Failure::new(
@@ -330,7 +350,7 @@ async fn receive(
         .into());
     };
     file_transfer::check_name(&name).map_err(|error| failure("check the name", error.into()))?;
-    let recheck = recheck(h, c, &folder, true);
+    let recheck = recheck(h, c, folder, true);
     let target = folder.clone();
     let uploaded = files::accept(
         h,

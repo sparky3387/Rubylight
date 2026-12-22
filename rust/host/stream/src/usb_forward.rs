@@ -91,6 +91,8 @@ pub struct UsbForwarding {
     /// `take` when nothing waits for anyone, so a message cannot land behind
     /// the clear.
     queued: AtomicBool,
+    /// Notified whenever the last in-flight attachment finishes or is removed.
+    drained: Notify,
 }
 impl Default for UsbForwarding {
     fn default() -> Self {
@@ -99,6 +101,7 @@ impl Default for UsbForwarding {
             checked: Mutex::default(),
             registry: Mutex::default(),
             queued: AtomicBool::new(false),
+            drained: Notify::new(),
         }
     }
 }
@@ -131,6 +134,11 @@ impl Registry {
     fn index(&self, id: u64) -> Option<usize> {
         self.attachments.iter().position(|a| a.id == id)
     }
+    fn has_in_flight(&self) -> bool {
+        self.attachments
+            .iter()
+            .any(|a| !matches!(a.stage, Stage::Stuck { .. }))
+    }
     /// Ends attachment `id`: at once while it waits for its tunnel, else through its relay.
     /// `notice` goes to the client once it is detached.
     fn end(&mut self, id: u64, notice: Vec<UsbMessage>) -> bool {
@@ -149,6 +157,7 @@ impl Registry {
                 let attachment = &mut self.attachments[index];
                 if attachment.ending.is_none() {
                     attachment.ending = Some(notice);
+                    attachment.stopped.store(true, Ordering::Release);
                     attachment.stop.notify_one();
                 }
             }
@@ -170,6 +179,9 @@ struct Attachment {
     since: SystemTime,
     /// Wakes the relay to end the attachment.
     stop: Arc<Notify>,
+    /// Set before `stop.notify_one()` so `open()` detects stops that fired before
+    /// the relay began awaiting `stop.notified()`.
+    stopped: Arc<AtomicBool>,
     /// Set once something ended it: what to tell the client when the relay is done.
     ending: Option<Vec<UsbMessage>>,
     /// Why the driver kept it, for the console.
@@ -242,6 +254,7 @@ pub struct Opened {
     device: Requested,
     client: String,
     stop: Arc<Notify>,
+    stopped: Arc<AtomicBool>,
 }
 
 fn status(request_id: u32, state: UsbState, reason: UsbReason) -> UsbMessage {
@@ -260,6 +273,37 @@ fn same(a: &[u8; TOKEN_BYTES], b: &[u8; TOKEN_BYTES]) -> bool {
 impl UsbForwarding {
     fn registry(&self) -> MutexGuard<'_, Registry> {
         self.registry.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn unlock_and_notify(&self, registry: MutexGuard<'_, Registry>) {
+        let drained = !registry.has_in_flight();
+        drop(registry);
+        if drained {
+            self.drained.notify_waiters();
+        }
+    }
+    pub(super) fn cancel_unsettled(&self, id: u64) {
+        let mut registry = self.registry();
+        if let Some(index) = registry.index(id) {
+            registry.attachments.remove(index);
+        }
+        self.unlock_and_notify(registry);
+    }
+    /// Waits up to `timeout` until every pending, opening, or attached USB/IP
+    /// attachment has finished detaching and cleared (stuck driver entries are
+    /// not actively relayed and do not block). Returns `true` if drained.
+    pub async fn wait_drained(&self, timeout: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = self.drained.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.registry().has_in_flight() {
+                return true;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return !self.registry().has_in_flight();
+            }
+        }
     }
     /// Marks a message as waiting, with release, under the registry lock: a
     /// take that empties the outbox clears it under the same lock, so nothing
@@ -370,6 +414,7 @@ impl UsbForwarding {
                     },
                     since: SystemTime::now(),
                     stop: Arc::default(),
+                    stopped: Arc::new(AtomicBool::new(false)),
                     ending: None,
                     error: None,
                 });
@@ -391,6 +436,7 @@ impl UsbForwarding {
                             vec![status(request_id, UsbState::Detached, UsbReason::None)],
                         );
                         self.mark_queued();
+                        self.unlock_and_notify(registry);
                     }
                     None => tracing::debug!(request_id, "USB detach for no attachment"),
                 }
@@ -433,6 +479,7 @@ impl UsbForwarding {
         {
             self.queued.store(false, Ordering::Release);
         }
+        self.unlock_and_notify(registry);
         messages
     }
 
@@ -459,9 +506,11 @@ impl UsbForwarding {
             if matches!(a.stage, Stage::Pending { .. }) {
                 return false;
             }
+            a.stopped.store(true, Ordering::Release);
             a.stop.notify_one();
             true
         });
+        self.unlock_and_notify(registry);
         messages
     }
 
@@ -492,6 +541,7 @@ impl UsbForwarding {
             );
             self.mark_queued();
         }
+        self.unlock_and_notify(registry);
         ending.len()
     }
 
@@ -552,6 +602,7 @@ impl UsbForwarding {
                 Ok(()) => {
                     let attachment = registry.attachments.remove(index);
                     tracing::info!(client = %attachment.client, device = %attachment.device.name, "USB device detached from the console after a failed detach");
+                    self.unlock_and_notify(registry);
                     Ok(true)
                 }
                 Err(error) => {
@@ -573,6 +624,7 @@ impl UsbForwarding {
         if ended {
             self.mark_queued();
         }
+        self.unlock_and_notify(registry);
         Ok(ended)
     }
 
@@ -603,6 +655,7 @@ impl UsbForwarding {
             device: attachment.device.clone(),
             client: attachment.client.clone(),
             stop: attachment.stop.clone(),
+            stopped: attachment.stopped.clone(),
         })
     }
 
@@ -651,6 +704,7 @@ impl UsbForwarding {
         let notice = attachment.ending.unwrap_or(natural);
         registry.queue(&attachment.session, notice);
         self.mark_queued();
+        self.unlock_and_notify(registry);
     }
 
     /// The relay ended but the driver kept the device: the console keeps listing it until a
@@ -686,6 +740,7 @@ impl UsbForwarding {
         let session = attachment.session.clone();
         registry.queue(&session, notice);
         self.mark_queued();
+        self.unlock_and_notify(registry);
     }
 }
 
@@ -693,3 +748,149 @@ impl UsbForwarding {
 pub mod test_support;
 #[cfg(test)]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use test_support::{FakeVhci, Script, client};
+
+    fn test_request(request_id: u32) -> UsbMessage {
+        UsbMessage::AttachRequest {
+            request_id,
+            vid: 0x0781,
+            pid: 0x5581,
+            class: 8,
+            speed: 3,
+            busid: "1-1".into(),
+            name: "Flash drive".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn wait_drained_returns_immediately_when_empty_and_wakes_when_pending_disables() {
+        let forwarding = Arc::new(UsbForwarding::default());
+        forwarding.set_vhci(test_support::installed());
+        assert!(forwarding.wait_drained(Duration::from_millis(1)).await);
+
+        forwarding.on_message("s1", &client(true), true, 4, test_request(1));
+        assert!(
+            !forwarding.wait_drained(Duration::from_millis(20)).await,
+            "pending attachment must block wait_drained until disabled"
+        );
+
+        let waiter = tokio::spawn({
+            let forwarding = forwarding.clone();
+            async move { forwarding.wait_drained(Duration::from_secs(5)).await }
+        });
+        tokio::task::yield_now().await;
+        assert_eq!(forwarding.disable(), 1);
+        assert!(waiter.await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wait_drained_awaits_active_relay_detach_then_returns_true() {
+        struct DelayedDetachVhci {
+            inner: Arc<FakeVhci>,
+            detached: AtomicBool,
+        }
+        impl Vhci for DelayedDetachVhci {
+            fn ready(&self) -> bool {
+                self.inner.ready()
+            }
+            fn is_driver(&self, peer: SocketAddr, relay: SocketAddr) -> Result<bool> {
+                self.inner.is_driver(peer, relay)
+            }
+            fn attach(&self, tcp_port: u16, busid: &str) -> Result<u32> {
+                self.inner.attach(tcp_port, busid)
+            }
+            fn detach(&self, port: u32, tcp_port: u16, busid: &str) -> Result<()> {
+                std::thread::sleep(Duration::from_millis(80));
+                self.detached.store(true, Ordering::Release);
+                self.inner.detach(port, tcp_port, busid)
+            }
+            fn stop(&self, tcp_port: u16, busid: &str) -> Result<()> {
+                self.inner.stop(tcp_port, busid)
+            }
+        }
+
+        let (base_vhci, connections) = FakeVhci::scripted(true, Script::default());
+        let vhci = Arc::new(DelayedDetachVhci {
+            inner: base_vhci.clone(),
+            detached: AtomicBool::new(false),
+        });
+        let forwarding = Arc::new(UsbForwarding::default());
+        forwarding.set_vhci(vhci.clone());
+
+        forwarding.on_message("s1", &client(true), true, 4, test_request(7));
+        let token = match forwarding.take("s1", Instant::now()).as_slice() {
+            [UsbMessage::TunnelReady { token, .. }] => *token,
+            other => panic!("unexpected messages: {other:?}"),
+        };
+        let opened = forwarding
+            .claim(&token, "cert-phone", Instant::now())
+            .unwrap();
+        let (tunnel, mut client_end) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn({
+            let forwarding = forwarding.clone();
+            async move { forwarding.serve(opened, tunnel).await }
+        });
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut req = [0; wire::IMPORT_REQUEST_BYTES];
+        client_end.read_exact(&mut req).await.unwrap();
+        let device = wire::Device {
+            path: "/android/usb/1".into(),
+            busid: "1-1".into(),
+            busnum: 1,
+            devnum: 1,
+            speed: 3,
+            vendor: 0x0781,
+            product: 0x5581,
+            bcd_device: 0x0100,
+            class: 0,
+            subclass: 0,
+            protocol: 0,
+            configuration: 1,
+            configurations: 1,
+            interfaces: 1,
+        };
+        client_end.write_all(&wire::import_reply(0)).await.unwrap();
+        client_end
+            .write_all(&device.encode().unwrap())
+            .await
+            .unwrap();
+        let _driver = connections.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        assert_eq!(forwarding.disable(), 1);
+        assert!(forwarding.wait_drained(Duration::from_secs(5)).await);
+        assert!(
+            vhci.detached.load(Ordering::Acquire),
+            "wait_drained must not return until usbip detach has completed"
+        );
+        served.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn wait_drained_does_not_hang_on_stuck_entries() {
+        let (vhci, _) = FakeVhci::scripted(
+            true,
+            Script {
+                failed_detaches: 1,
+                ..Script::default()
+            },
+        );
+        let forwarding = Arc::new(UsbForwarding::default());
+        forwarding.set_vhci(vhci);
+        forwarding.on_message("s1", &client(true), true, 4, test_request(9));
+        let token = match forwarding.take("s1", Instant::now()).as_slice() {
+            [UsbMessage::TunnelReady { token, .. }] => *token,
+            other => panic!("unexpected messages: {other:?}"),
+        };
+        let opened = forwarding
+            .claim(&token, "cert-phone", Instant::now())
+            .unwrap();
+        forwarding.stuck(&opened, Some(3), 12345, anyhow::anyhow!("busy"), vec![]);
+        assert!(forwarding.wait_drained(Duration::from_millis(50)).await);
+    }
+}

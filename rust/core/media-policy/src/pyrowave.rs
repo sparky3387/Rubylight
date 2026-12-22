@@ -502,6 +502,7 @@ pub struct Interval {
     fresh_gaps: [Duration; STEADY_WINDOW],
     fresh_count: usize,
     fresh_cursor: usize,
+    repeat_budget: Duration,
 }
 impl Interval {
     pub fn new(nominal: Duration, stable: bool) -> Self {
@@ -513,6 +514,7 @@ impl Interval {
             fresh_gaps: [nominal; STEADY_WINDOW],
             fresh_count: 0,
             fresh_cursor: 0,
+            repeat_budget: Duration::ZERO,
         }
     }
     pub fn next(&mut self, now: Instant, repeat: bool) -> Duration {
@@ -521,6 +523,7 @@ impl Interval {
             |at: Option<Instant>| at.map_or(nominal, |at| now.saturating_duration_since(at));
         let mut interval = since(self.previous.replace(now));
         let cap = if !repeat {
+            let spent_repeats = std::mem::take(&mut self.repeat_budget);
             let fresh_gap = self
                 .fresh
                 .replace(now)
@@ -531,17 +534,25 @@ impl Interval {
                 self.fresh_count = (self.fresh_count + 1).min(STEADY_WINDOW);
             }
             let steady_cap = self.steady_cap();
-            let fresh_interval = fresh_gap.unwrap_or(nominal);
+            let fresh_interval = match (fresh_gap, self.stable) {
+                (Some(gap), true) => gap.saturating_sub(spent_repeats),
+                (Some(gap), false) => gap,
+                (None, _) => nominal,
+            };
             interval = interval.max(fresh_interval.min(steady_cap));
             steady_cap
         } else {
             nominal
         };
-        if self.stable {
+        let out = if self.stable {
             interval.min(cap)
         } else {
             interval
+        };
+        if repeat && self.stable && self.fresh.is_some() {
+            self.repeat_budget = self.repeat_budget.saturating_add(out);
         }
+        out
     }
     fn steady_cap(&self) -> Duration {
         if !self.stable || self.fresh_count < STEADY_WINDOW {

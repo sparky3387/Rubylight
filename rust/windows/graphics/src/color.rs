@@ -8,6 +8,11 @@ fn pq(nits: f32) -> f32 {
     let y = (nits.max(0.) / 10000.).powf(2610. / 16384.);
     ((3424. / 4096. + 2413. / 128. * y) / (1. + 2392. / 128. * y)).powf(2523. / 32.)
 }
+fn depq(signal: f32) -> f32 {
+    let p = signal.clamp(0., 1.).powf(32. / 2523.);
+    ((p - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * p).max(0.000001))
+        .powf(16384. / 2610.)
+}
 /// color.hlsl's `hlg` on the CPU, for the tests: BT.2020 display light in
 /// scRGB units (1.0 = 80 nits) to the BT.2100 HLG signal, graded for a fixed
 /// 1000-nit display (inverse reference OOTF at system gamma 1.2, then the
@@ -218,12 +223,8 @@ pub(crate) fn pointer_read(bytes: &[u8], pixel: Pixel) -> [f32; 3] {
         })
     } else {
         let packed = u32::from_le_bytes(bytes.try_into().unwrap());
-        let rgb: [f32; 3] = std::array::from_fn(|i| {
-            let p = (((packed >> (i * 10)) & 1023) as f32 / 1023.).powf(32. / 2523.);
-            ((p - 3424. / 4096.).max(0.) / (2413. / 128. - 2392. / 128. * p).max(0.000001))
-                .powf(16384. / 2610.)
-                * 125.
-        });
+        let depq = depq_table();
+        let rgb: [f32; 3] = std::array::from_fn(|i| depq[((packed >> (i * 10)) & 1023) as usize]);
         [
             1.660491 * rgb[0] - 0.587641 * rgb[1] - 0.072850 * rgb[2],
             -0.124550 * rgb[0] + 1.1329 * rgb[1] - 0.008349 * rgb[2],
@@ -259,6 +260,12 @@ fn pq_table() -> &'static [u16] {
             })
             .collect()
     })
+}
+/// 10-bit ST.2084 PQ codes to linear BT.2020 light in scRGB units (`1.0 = 80 nits`,
+/// `125.0 = 10000 nits`), matching `depq(rgb) * 125.0` in `color.hlsl`.
+fn depq_table() -> &'static [f32; 1024] {
+    static TABLE: OnceLock<[f32; 1024]> = OnceLock::new();
+    TABLE.get_or_init(|| std::array::from_fn(|i| depq(i as f32 / 1023.) * 125.))
 }
 fn code(linear: f32, table: &[u16]) -> u16 {
     let index = ((linear.clamp(0., 125.) / 125.).sqrt() * 65535. + 0.5) as usize;
@@ -305,6 +312,7 @@ fn sample<const FORMAT: u8>(
     offset: usize,
     half: &[f32],
     srgb: &[f32; 256],
+    depq: &[f32; 1024],
 ) -> [f32; 3] {
     match FORMAT {
         0 => [
@@ -319,13 +327,156 @@ fn sample<const FORMAT: u8>(
         _ => {
             let value = u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
             [
-                (value & 1023) as f32 / 1023.,
-                ((value >> 10) & 1023) as f32 / 1023.,
-                ((value >> 20) & 1023) as f32 / 1023.,
+                depq[(value & 1023) as usize],
+                depq[((value >> 10) & 1023) as usize],
+                depq[((value >> 20) & 1023) as usize],
             ]
         }
     }
 }
+/// Matches `color.hlsl`'s `resize` cutoff (`any(footprint < 1) || all(footprint <= 1) ||
+/// any(footprint > 8)`): area-averaging runs only when both axes have footprints in `[1, 8]`
+/// and at least one axis downscales; otherwise both axes jointly fall back to bilinear.
+#[inline]
+fn should_area_average(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> bool {
+    src_w >= dst_w
+        && src_h >= dst_h
+        && (src_w > dst_w || src_h > dst_h)
+        && u64::from(src_w) <= u64::from(dst_w) * 8
+        && u64::from(src_h) <= u64::from(dst_h) * 8
+}
+
+/// Precomputed 1D resampling taps (`byte_offset`, normalized weight) for one axis.
+///
+/// When `use_area` is true (both axes have footprints in `[1, 8]` and at least one
+/// axis downscales, matching `color.hlsl`'s `sample_source` / `resize` cutoff), each
+/// destination pixel integrates exact source-pixel coverage across
+/// `[i * src / dst, (i + 1) * src / dst]` in linear light without dropping pixels.
+/// Otherwise both axes jointly keep center-aligned bilinear taps.
+struct AxisTaps {
+    taps: Vec<(usize, f32)>,
+    ranges: Vec<(usize, usize)>,
+}
+
+impl AxisTaps {
+    fn build(src: usize, dst: usize, step_bytes: usize, use_area: bool) -> Self {
+        let mut taps = Vec::with_capacity(if use_area {
+            if src > dst { src + dst } else { dst }
+        } else {
+            dst * 2
+        });
+        let mut ranges = Vec::with_capacity(dst);
+        if use_area {
+            if src == dst {
+                for i in 0..dst {
+                    let start = taps.len();
+                    taps.push((i * step_bytes, 1.0));
+                    ranges.push((start, taps.len()));
+                }
+            } else {
+                let scale = src as f64 / dst as f64;
+                for i in 0..dst {
+                    let left = i as f64 * scale;
+                    let right = if i + 1 == dst {
+                        src as f64
+                    } else {
+                        (i + 1) as f64 * scale
+                    };
+                    let first = (left.floor() as usize).min(src - 1);
+                    let end = (right.ceil() as usize).min(src).max(first + 1);
+                    let start = taps.len();
+                    let mut sum = 0.0_f64;
+                    for k in first..end {
+                        let w = right.min((k + 1) as f64) - left.max(k as f64);
+                        if w > 1e-7 {
+                            taps.push((k * step_bytes, w as f32));
+                            sum += w;
+                        }
+                    }
+                    if taps.len() == start {
+                        taps.push((first * step_bytes, 1.0));
+                    } else {
+                        let inv = (1.0 / sum) as f32;
+                        for (_, w) in &mut taps[start..] {
+                            *w *= inv;
+                        }
+                    }
+                    ranges.push((start, taps.len()));
+                }
+            }
+        } else {
+            let max_idx = src - 1;
+            for i in 0..dst {
+                let source =
+                    ((i as f32 + 0.5) * src as f32 / dst as f32 - 0.5).clamp(0.0, max_idx as f32);
+                let left = (source as usize).min(max_idx);
+                let right = (left + 1).min(max_idx);
+                let f = source - left as f32;
+                let start = taps.len();
+                if f == 0.0 || left == right {
+                    taps.push((left * step_bytes, 1.0));
+                } else {
+                    taps.push((left * step_bytes, 1.0 - f));
+                    taps.push((right * step_bytes, f));
+                }
+                ranges.push((start, taps.len()));
+            }
+        }
+        Self { taps, ranges }
+    }
+
+    #[inline]
+    fn get(&self, index: usize) -> &[(usize, f32)] {
+        let (start, end) = self.ranges[index];
+        &self.taps[start..end]
+    }
+}
+
+#[inline]
+fn encode_linear<const FORMAT: u8>(rgb: [f32; 3], luminance: [f32; 2], pq: &[u16]) -> [u16; 3] {
+    if FORMAT == 2 {
+        // Resizing an HDR10 PQ capture averages linear BT.2020 light
+        // (`depq_table`) before re-encoding PQ, matching `color.hlsl`.
+        rgb.map(|value| code(value, pq))
+    } else {
+        let factor = if FORMAT == 0 {
+            luminance[0] / 80.
+        } else {
+            luminance[1]
+        };
+        let [r, g, b] = rgb.map(|v| v * factor);
+        [
+            code(0.627404 * r + 0.329283 * g + 0.043313 * b, pq),
+            code(0.069097 * r + 0.919540 * g + 0.011362 * b, pq),
+            code(0.016391 * r + 0.088013 * g + 0.895595 * b, pq),
+        ]
+    }
+}
+
+#[inline]
+fn write_rgba16(target: &mut [u8; 8], rgb: [u16; 3]) {
+    target[..2].copy_from_slice(&rgb[0].to_le_bytes());
+    target[2..4].copy_from_slice(&rgb[1].to_le_bytes());
+    target[4..6].copy_from_slice(&rgb[2].to_le_bytes());
+    target[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
+}
+
+fn dispatch_rows(
+    out: &mut [u8],
+    stride: usize,
+    width: u32,
+    height: u32,
+    row: impl Fn((usize, &mut [u8])) + Send + Sync,
+) {
+    if u64::from(width) * u64::from(height) >= 262144
+        && let Some(pool) = pool()
+    {
+        pool.install(|| out.par_chunks_exact_mut(stride).enumerate().for_each(row));
+    } else {
+        out.chunks_exact_mut(stride).enumerate().for_each(row);
+    }
+}
+
 fn convert<const FORMAT: u8>(
     image: &Image,
     width: u32,
@@ -337,65 +488,61 @@ fn convert<const FORMAT: u8>(
     let pixel_bytes = if FORMAT == 1 { 8 } else { 4 };
     let half = half_table();
     let srgb = srgb_table();
+    let depq = depq_table();
     let pq = pq_table();
-    let columns: Vec<_> = (0..width as usize)
-        .map(|x| {
-            let source = ((x as f32 + 0.5) * image.width as f32 / width as f32 - 0.5).max(0.);
-            let left = (source as usize).min(image.width as usize - 1);
-            (
-                left * pixel_bytes,
-                (left + 1).min(image.width as usize - 1) * pixel_bytes,
-                source - left as f32,
-            )
-        })
-        .collect();
-    let row = |(y, output): (usize, &mut [u8])| {
-        let source = ((y as f32 + 0.5) * image.height as f32 / height as f32 - 0.5).max(0.);
-        let top = (source as usize).min(image.height as usize - 1);
-        let fy = source - top as f32;
-        let a_row = top * image.stride;
-        let b_row = (top + 1).min(image.height as usize - 1) * image.stride;
-        for (&(x0, x1, fx), target) in columns.iter().zip(output.as_chunks_mut::<8>().0.iter_mut())
-        {
-            let a = sample::<FORMAT>(&image.bytes, a_row + x0, half, srgb);
-            let rgb = if fx == 0. && fy == 0. {
-                a
-            } else {
-                let b = sample::<FORMAT>(&image.bytes, a_row + x1, half, srgb);
-                let c = sample::<FORMAT>(&image.bytes, b_row + x0, half, srgb);
-                let d = sample::<FORMAT>(&image.bytes, b_row + x1, half, srgb);
-                std::array::from_fn(|i| {
-                    (a[i] + (b[i] - a[i]) * fx) * (1. - fy) + (c[i] + (d[i] - c[i]) * fx) * fy
-                })
-            };
-            let rgb = if FORMAT == 2 {
-                rgb.map(|value| (value * 65535. + 0.5) as u16)
-            } else {
-                let factor = if FORMAT == 0 {
-                    luminance[0] / 80.
+    if image.width == width && image.height == height {
+        dispatch_rows(out, stride, width, height, |(y, output)| {
+            let src_row = y * image.stride;
+            for (x, target) in output.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+                let offset = src_row + x * pixel_bytes;
+                let rgb = if FORMAT == 2 {
+                    // Keep 1:1 PQ codes untouched without a `depq -> pq` round-trip,
+                    // matching `color.hlsl`'s native-size PQ passthrough.
+                    let value =
+                        u32::from_le_bytes(image.bytes[offset..offset + 4].try_into().unwrap());
+                    [
+                        ((value & 1023) as f32 / 1023. * 65535. + 0.5) as u16,
+                        (((value >> 10) & 1023) as f32 / 1023. * 65535. + 0.5) as u16,
+                        (((value >> 20) & 1023) as f32 / 1023. * 65535. + 0.5) as u16,
+                    ]
                 } else {
-                    luminance[1]
+                    let linear = sample::<FORMAT>(&image.bytes, offset, half, srgb, depq);
+                    encode_linear::<FORMAT>(linear, luminance, pq)
                 };
-                let [r, g, b] = rgb.map(|v| v * factor);
-                [
-                    code(0.627404 * r + 0.329283 * g + 0.043313 * b, pq),
-                    code(0.069097 * r + 0.919540 * g + 0.011362 * b, pq),
-                    code(0.016391 * r + 0.088013 * g + 0.895595 * b, pq),
-                ]
-            };
-            target[..2].copy_from_slice(&rgb[0].to_le_bytes());
-            target[2..4].copy_from_slice(&rgb[1].to_le_bytes());
-            target[4..6].copy_from_slice(&rgb[2].to_le_bytes());
-            target[6..8].copy_from_slice(&u16::MAX.to_le_bytes());
-        }
-    };
-    if u64::from(width) * u64::from(height) >= 262144
-        && let Some(pool) = pool()
-    {
-        pool.install(|| out.par_chunks_exact_mut(stride).enumerate().for_each(row));
-    } else {
-        out.chunks_exact_mut(stride).enumerate().for_each(row);
+                write_rgba16(target, rgb);
+            }
+        });
+        return;
     }
+    let use_area = should_area_average(image.width, image.height, width, height);
+    let x_taps = AxisTaps::build(image.width as usize, width as usize, pixel_bytes, use_area);
+    let y_taps = AxisTaps::build(
+        image.height as usize,
+        height as usize,
+        image.stride,
+        use_area,
+    );
+    dispatch_rows(out, stride, width, height, |(y, output)| {
+        let row_taps = y_taps.get(y);
+        for (x, target) in output.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+            let col_taps = x_taps.get(x);
+            let mut linear = [0.0_f32; 3];
+            for &(row_off, wy) in row_taps {
+                let mut row_rgb = [0.0_f32; 3];
+                for &(col_off, wx) in col_taps {
+                    let px = sample::<FORMAT>(&image.bytes, row_off + col_off, half, srgb, depq);
+                    row_rgb[0] += px[0] * wx;
+                    row_rgb[1] += px[1] * wx;
+                    row_rgb[2] += px[2] * wx;
+                }
+                linear[0] += row_rgb[0] * wy;
+                linear[1] += row_rgb[1] * wy;
+                linear[2] += row_rgb[2] * wy;
+            }
+            let rgb = encode_linear::<FORMAT>(linear, luminance, pq);
+            write_rgba16(target, rgb);
+        }
+    });
 }
 pub fn hdr_rgba(image: &Image, out: &mut Vec<u8>) {
     hdr_rgba_scaled(image, image.width, image.height, out);
@@ -658,6 +805,364 @@ mod tests {
         for (channel, value) in [512., 256., 768.].into_iter().enumerate() {
             let actual = u16::from_le_bytes([output[channel * 2], output[channel * 2 + 1]]);
             assert!((actual as f32 - value / 1023. * 65535.).abs() <= 0.51);
+        }
+    }
+    #[test]
+    fn depq_table_inverts_pq_across_range() {
+        let table = depq_table();
+        assert_eq!(table[0], 0.0);
+        assert!((table[1023] - 125.0).abs() < 1e-3);
+        for i in 1..1024 {
+            assert!(table[i] >= table[i - 1], "non-monotonic at {i}");
+            let signal = i as f32 / 1023.;
+            let round_trip = pq(table[i] * 80.);
+            assert!(
+                (round_trip - signal).abs() < 1e-4,
+                "code {i}: round_trip={round_trip}, expected={signal}"
+            );
+        }
+    }
+    #[test]
+    fn resizing_ten_bit_pq_interpolates_light_before_pq() {
+        let pack = |codes: [u16; 3]| -> [u8; 4] {
+            let [r, g, b] = codes.map(u32::from);
+            (r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes()
+        };
+        // 0 nits next to 2000 nits (scRGB 25.0): linear midpoint is 1000 nits,
+        // matching `resizing_interpolates_light_before_pq` for FP16.
+        let black = scrgb_pq10([0.; 3]);
+        let peak = scrgb_pq10([25.; 3]);
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&pack(black));
+        bytes.extend_from_slice(&pack(peak));
+        let image = Image {
+            width: 2,
+            height: 1,
+            stride: 8,
+            bytes,
+            captured: Instant::now(),
+            pixel: Pixel::Rgba10Pq,
+        };
+        let mut output = vec![];
+        hdr_rgba_scaled(&image, 1, 1, &mut output);
+        for channel in 0..3 {
+            let actual =
+                u16::from_le_bytes([output[channel * 2], output[channel * 2 + 1]]) as f32 / 65535.;
+            assert!(
+                (actual - pq(1000.)).abs() < 0.002,
+                "channel {channel}: {actual} vs pq(1000)={}",
+                pq(1000.)
+            );
+            assert!(
+                (actual - pq(2000.) / 2.).abs() > 0.1,
+                "channel {channel}: interpolated nonlinear PQ codes ({actual})"
+            );
+        }
+
+        // High-contrast chromatic pair (BT.2020 red 1000 nits next to BT.2020 blue
+        // 1000 nits): linear average is 500 nits red + 500 nits blue, NOT half the PQ code.
+        let pq_1000 = (pq(1000.) * 1023.).round() as u16;
+        let mut chromatic = Vec::new();
+        chromatic.extend_from_slice(&pack([pq_1000, 0, 0]));
+        chromatic.extend_from_slice(&pack([0, 0, pq_1000]));
+        let image = Image {
+            width: 2,
+            height: 1,
+            stride: 8,
+            bytes: chromatic,
+            captured: Instant::now(),
+            pixel: Pixel::Rgba10Pq,
+        };
+        hdr_rgba_scaled(&image, 1, 1, &mut output);
+        let r = u16::from_le_bytes([output[0], output[1]]) as f32 / 65535.;
+        let g = u16::from_le_bytes([output[2], output[3]]) as f32 / 65535.;
+        let b = u16::from_le_bytes([output[4], output[5]]) as f32 / 65535.;
+        assert!((r - pq(500.)).abs() < 0.002, "r={r} vs {}", pq(500.));
+        assert_eq!(g, 0.0);
+        assert!((b - pq(500.)).abs() < 0.002, "b={b} vs {}", pq(500.));
+    }
+    #[test]
+    fn three_x_hdr_downscale_averages_full_3x3_linear_footprint_matching_color_hlsl() {
+        // High-contrast 3x3 -> 1x1 reduction: single 1000-nit center pixel surrounded by
+        // 8 black pixels must average to 1000 / 9 nits in linear light (matching
+        // `color.hlsl`'s 3x3 box average), NOT take a 1-pixel center shortcut at 1000 nits.
+        let expected_pq = pq(1000. / 9.);
+        let shortcut_pq = pq(1000.);
+
+        // 1. 10-bit HDR10 PQ input (`Pixel::Rgba10Pq`).
+        let pack = |codes: [u16; 3]| -> [u8; 4] {
+            let [r, g, b] = codes.map(u32::from);
+            (r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes()
+        };
+        let black_pq = scrgb_pq10([0.; 3]);
+        let bright_pq = scrgb_pq10([12.5; 3]); // 12.5 * 80 = 1000 nits
+        let mut pq_bytes = Vec::with_capacity(9 * 4);
+        for idx in 0..9 {
+            pq_bytes.extend_from_slice(&pack(if idx == 4 { bright_pq } else { black_pq }));
+        }
+        let pq_image = Image {
+            width: 3,
+            height: 3,
+            stride: 3 * 4,
+            bytes: pq_bytes,
+            captured: Instant::now(),
+            pixel: Pixel::Rgba10Pq,
+        };
+        let mut output = Vec::new();
+        hdr_rgba_scaled(&pq_image, 1, 1, &mut output);
+        for channel in 0..3 {
+            let actual =
+                u16::from_le_bytes([output[channel * 2], output[channel * 2 + 1]]) as f32 / 65535.;
+            assert!(
+                (actual - expected_pq).abs() < 0.002,
+                "PQ 3x3 channel {channel}: got {actual}, expected {expected_pq} (1000/9 nits)"
+            );
+            assert!(
+                (actual - shortcut_pq).abs() > 0.2,
+                "PQ 3x3 channel {channel}: took center-pixel shortcut ({actual})"
+            );
+        }
+
+        // 2. FP16 scRGB input (`Pixel::RgbaF16`): same 3x3 footprint average in linear light.
+        let mut f16_bytes = Vec::with_capacity(9 * 8);
+        for idx in 0..9 {
+            let v = if idx == 4 { 12.5_f32 } else { 0.0_f32 };
+            for _ in 0..3 {
+                f16_bytes.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+            }
+            f16_bytes.extend_from_slice(&half::f16::ONE.to_bits().to_le_bytes());
+        }
+        let f16_image = Image {
+            width: 3,
+            height: 3,
+            stride: 3 * 8,
+            bytes: f16_bytes,
+            captured: Instant::now(),
+            pixel: Pixel::RgbaF16,
+        };
+        hdr_rgba_scaled(&f16_image, 1, 1, &mut output);
+        for channel in 0..3 {
+            let actual =
+                u16::from_le_bytes([output[channel * 2], output[channel * 2 + 1]]) as f32 / 65535.;
+            assert!(
+                (actual - expected_pq).abs() < 0.001,
+                "FP16 3x3 channel {channel}: got {actual}, expected {expected_pq} (1000/9 nits)"
+            );
+        }
+    }
+    #[test]
+    fn fractional_hdr_downscale_averages_coverage_matching_color_hlsl() {
+        // 5x5 -> 2x2 (footprint = 2.5 <= 8): single 1000-nit center pixel at (2, 2)
+        // contributes weight (0.5 / 2.5)^2 = 0.04 (40 nits) to all four output pixels.
+        // Bilinear samples at {0.75, 3.25} would completely skip (2, 2) and emit 0 nits.
+        let expected_pq = pq(40.0);
+        let pack = |codes: [u16; 3]| -> [u8; 4] {
+            let [r, g, b] = codes.map(u32::from);
+            (r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes()
+        };
+        let black_pq = scrgb_pq10([0.; 3]);
+        let bright_pq = scrgb_pq10([12.5; 3]);
+        let mut pq_bytes = Vec::with_capacity(25 * 4);
+        let mut f16_bytes = Vec::with_capacity(25 * 8);
+        for y in 0..5 {
+            for x in 0..5 {
+                let bright = x == 2 && y == 2;
+                pq_bytes.extend_from_slice(&pack(if bright { bright_pq } else { black_pq }));
+                let v = if bright { 12.5_f32 } else { 0.0_f32 };
+                for _ in 0..3 {
+                    f16_bytes.extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+                }
+                f16_bytes.extend_from_slice(&half::f16::ONE.to_bits().to_le_bytes());
+            }
+        }
+        let mut output = Vec::new();
+        for (label, image, tol) in [
+            (
+                "PQ 5x5->2x2",
+                Image {
+                    width: 5,
+                    height: 5,
+                    stride: 5 * 4,
+                    bytes: pq_bytes,
+                    captured: Instant::now(),
+                    pixel: Pixel::Rgba10Pq,
+                },
+                0.002_f32,
+            ),
+            (
+                "FP16 5x5->2x2",
+                Image {
+                    width: 5,
+                    height: 5,
+                    stride: 5 * 8,
+                    bytes: f16_bytes,
+                    captured: Instant::now(),
+                    pixel: Pixel::RgbaF16,
+                },
+                0.001_f32,
+            ),
+        ] {
+            hdr_rgba_scaled(&image, 2, 2, &mut output);
+            assert_eq!(output.len(), 2 * 2 * 8);
+            for pixel_idx in 0..4 {
+                let base = pixel_idx * 8;
+                for channel in 0..3 {
+                    let actual = u16::from_le_bytes([
+                        output[base + channel * 2],
+                        output[base + channel * 2 + 1],
+                    ]) as f32
+                        / 65535.;
+                    assert!(
+                        (actual - expected_pq).abs() < tol,
+                        "{label} pixel {pixel_idx} channel {channel}: got {actual}, expected {expected_pq} (40 nits)"
+                    );
+                    assert!(
+                        actual > 0.3,
+                        "{label} pixel {pixel_idx} channel {channel}: dropped center pixel ({actual})"
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn hdr_downscale_above_8x_falls_back_jointly_to_bilinear_matching_color_hlsl() {
+        let pack = |codes: [u16; 3]| -> [u8; 4] {
+            let [r, g, b] = codes.map(u32::from);
+            (r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes()
+        };
+        let make_images = |w: u32, h: u32, bright_x: u32, bright_y: u32| -> (Image, Image) {
+            let black_pq = scrgb_pq10([0.; 3]);
+            let bright_pq = scrgb_pq10([12.5; 3]); // 1000 nits
+            let mut pq_bytes = Vec::with_capacity((w * h * 4) as usize);
+            let mut f16_bytes = Vec::with_capacity((w * h * 8) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let bright = x == bright_x && y == bright_y;
+                    pq_bytes.extend_from_slice(&pack(if bright { bright_pq } else { black_pq }));
+                    let v = if bright { 12.5_f32 } else { 0.0_f32 };
+                    for _ in 0..3 {
+                        f16_bytes
+                            .extend_from_slice(&half::f16::from_f32(v).to_bits().to_le_bytes());
+                    }
+                    f16_bytes.extend_from_slice(&half::f16::ONE.to_bits().to_le_bytes());
+                }
+            }
+            (
+                Image {
+                    width: w,
+                    height: h,
+                    stride: w as usize * 4,
+                    bytes: pq_bytes,
+                    captured: Instant::now(),
+                    pixel: Pixel::Rgba10Pq,
+                },
+                Image {
+                    width: w,
+                    height: h,
+                    stride: w as usize * 8,
+                    bytes: f16_bytes,
+                    captured: Instant::now(),
+                    pixel: Pixel::RgbaF16,
+                },
+            )
+        };
+        let mut output = Vec::new();
+
+        // 1. Inclusive boundary 8x8 -> 1x1 (`footprint == 8`): area-averages to 1000/64 nits.
+        let (pq_8x8, f16_8x8) = make_images(8, 8, 4, 4);
+        let expected_8x8 = pq(1000.0 / 64.0);
+        for (label, image, tol) in [
+            ("PQ 8x8", &pq_8x8, 0.002_f32),
+            ("FP16 8x8", &f16_8x8, 0.001),
+        ] {
+            hdr_rgba_scaled(image, 1, 1, &mut output);
+            for channel in 0..3 {
+                let actual = u16::from_le_bytes([output[channel * 2], output[channel * 2 + 1]])
+                    as f32
+                    / 65535.;
+                assert!(
+                    (actual - expected_8x8).abs() < tol,
+                    "{label} ch {channel}: got {actual}, expected {expected_8x8} (1000/64 nits)"
+                );
+            }
+        }
+
+        // 2. 9x9 -> 1x1 (`footprint == 9 > 8`): falls back to bilinear at center (4, 4) -> 1000 nits,
+        //    matching `color.hlsl:267` (`any(footprint > 8)`).
+        let (pq_9x9, f16_9x9) = make_images(9, 9, 4, 4);
+        let expected_1000 = pq(1000.0);
+        for (label, image, tol) in [
+            ("PQ 9x9", &pq_9x9, 0.002_f32),
+            ("FP16 9x9", &f16_9x9, 0.001),
+        ] {
+            hdr_rgba_scaled(image, 1, 1, &mut output);
+            for channel in 0..3 {
+                let actual = u16::from_le_bytes([output[channel * 2], output[channel * 2 + 1]])
+                    as f32
+                    / 65535.;
+                assert!(
+                    (actual - expected_1000).abs() < tol,
+                    "{label} ch {channel}: got {actual}, expected {expected_1000} (bilinear center 1000 nits)"
+                );
+            }
+        }
+
+        // 3. Asymmetric 9x3 -> 1x1 (X > 8 while Y <= 8): BOTH axes fall back jointly to bilinear
+        //    at (4, 1) -> 1000 nits, NOT 1000/3 nits from per-axis area-averaging on Y.
+        let (pq_9x3, f16_9x3) = make_images(9, 3, 4, 1);
+        for (label, image, tol) in [
+            ("PQ 9x3", &pq_9x3, 0.002_f32),
+            ("FP16 9x3", &f16_9x3, 0.001),
+        ] {
+            hdr_rgba_scaled(image, 1, 1, &mut output);
+            for channel in 0..3 {
+                let actual = u16::from_le_bytes([output[channel * 2], output[channel * 2 + 1]])
+                    as f32
+                    / 65535.;
+                assert!(
+                    (actual - expected_1000).abs() < tol,
+                    "{label} ch {channel}: got {actual}, expected {expected_1000} (joint bilinear 1000 nits)"
+                );
+            }
+        }
+
+        // 4. Asymmetric mixed 3x1 -> 1x2 (`any(footprint < 1)`): BOTH axes fall back jointly to
+        //    bilinear at (1, 0) -> 1000 nits in both rows, matching `color.hlsl:267`.
+        let (_, f16_3x1) = make_images(3, 1, 1, 0);
+        hdr_rgba_scaled(&f16_3x1, 1, 2, &mut output);
+        for row in 0..2 {
+            let base = row * 8;
+            for channel in 0..3 {
+                let actual = u16::from_le_bytes([
+                    output[base + channel * 2],
+                    output[base + channel * 2 + 1],
+                ]) as f32
+                    / 65535.;
+                assert!(
+                    (actual - expected_1000).abs() < 0.001,
+                    "FP16 3x1->1x2 row {row} ch {channel}: got {actual}, expected {expected_1000}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn pointer_scaling_respects_custom_hdr_white_nits() {
+        // White cursor at 300 nits (white_scale = 3.75) vs 200 nits (2.5):
+        // linear scRGB output tracks only the cursor's white-nits scale.
+        for white_nits in [80.0_f32, 200.0, 300.0, 480.0] {
+            let scale = white_nits / 80.0;
+            let white = pointer_linear_scaled(255, scale);
+            assert!((white - scale).abs() < 1e-5, "{white_nits}: {white}");
+            assert!((pointer_srgb_scaled(white, scale) - 1.0).abs() < 1e-5);
+            let mut pq_bytes = [0u8; 4];
+            pointer_write(&mut pq_bytes, Pixel::Rgba10Pq, [white; 3]);
+            let read_back = pointer_read(&pq_bytes, Pixel::Rgba10Pq);
+            for c in read_back {
+                assert!(
+                    (c - scale).abs() < 0.05,
+                    "{white_nits}: PQ round-trip {c} vs {scale}"
+                );
+            }
         }
     }
 }

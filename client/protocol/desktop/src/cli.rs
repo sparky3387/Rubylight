@@ -24,31 +24,37 @@
 //! the paired PCs that offer one, until Ctrl-C; `nightjar wake-relay --leave` leaves them all
 //! ([`wake_relay`]).
 
-use std::ffi::OsString;
 use nightjar_core::http::App;
+use std::ffi::OsString;
 
-use crate::config::{AudioChannels, CodecPreference, DecoderPreference, FramePacing, MouseMode, Settings, WindowMode};
+use crate::config::{
+    AudioChannels, CodecPreference, DecoderPreference, FramePacing, MouseMode, Settings, WindowMode,
+};
 
 mod launch;
-pub use launch::{find_host, CliLaunch, HostEntry, Seen, Step};
+pub use launch::{CliLaunch, HostEntry, Seen, Step, find_host};
 mod wake_relay;
-#[cfg(not(target_os = "ios"))]
-pub use wake_relay::run as run_wake_relay;
-pub use wake_relay::WakeRelay;
 #[cfg(test)]
-use launch::{find_app, AppsSeen, HostSeen, LAUNCH_LIMIT, START_LIMIT};
+use launch::{AppsSeen, HostSeen, LAUNCH_LIMIT, START_LIMIT, find_app};
 #[cfg(test)]
 use nightjar_core::http::AppControl;
 #[cfg(test)]
 use std::time::{Duration, Instant};
+pub use wake_relay::WakeRelay;
+#[cfg(not(any(target_os = "ios", target_os = "tvos")))]
+pub use wake_relay::run as run_wake_relay;
 
 pub const USAGE: &str = "usage: nightjar [--kms | --no-kms] [--disable-ui-gamepad] [--version | --host <name|uuid> [--app <name|uuid>] [--quit-on-exit] [stream options] | [stream options] stream <host> <app> | list <host> [--verbose] | wake-relay [--name <name>] [--enroll] | wake-relay --leave | <pairing link>]
 stream options, as moonlight-qt's: --resolution <W>x<H>, --720, --1080, --1440, --4K, --fps <n>, --bitrate <Kbps>,
   --packet-size <bytes>, --video-codec auto|H.264|HEVC|AV1, --video-decoder auto|software|hardware, --audio-config stereo|5.1-surround|7.1-surround,
   --display-mode fullscreen|windowed|borderless, --capture-system-keys never|fullscreen|always, and these with their --no- forms:
   --hdr, --vsync, --frame-pacing, --performance-overlay, --quit-after, --yuv444, --audio-on-host, --absolute-mouse,
-  --game-optimization, --multi-controller, --swap-gamepad-buttons, --background-gamepad, --mute-on-focus-loss
+  --game-optimization (ignored), --multi-controller, --swap-gamepad-buttons, --background-gamepad, --mute-on-focus-loss
   --disable-ui-gamepad: disable controller navigation of launcher menus while keeping full in-stream controller input
+  --enable-mcp-bridge: listen on a private localhost MCP IPC socket/pipe (disabled by default)
+  --mcp-allow-control: allow agent control leases via the MCP bridge (still requires approval by default)
+  --mcp-allow-dev: enable the MCP developer diagnostics profile (dev_* ops; disabled by default)
+  --mcp-socket <path>: override the MCP IPC socket/pipe path
   --kms, --no-kms: on Linux, draw straight to the display (DRM/KMS) or through the desktop, whatever Display output says
 wake-relay: wake the paired PCs that offer Away wake relay for their devices that are away, until stopped (Ctrl-C); --name names
   this relay on the PCs, --enroll enrolls again with PCs that refused it, --leave leaves every PC and deletes the saved keys";
@@ -89,8 +95,9 @@ pub struct Launch {
 /// moonlight-qt's stream options (its `app/cli/commandlineparser.cpp`), as given: None leaves the
 /// saved setting. They change the settings of one run's streams and are never saved. Options
 /// Nightjar has no setting for (`--mouse-buttons-swap`, `--touchscreen-trackpad`,
-/// `--reverse-scroll-direction`, `--keep-awake`) are taken and change
-/// nothing, so a command line written for moonlight-qt still starts.
+/// `--reverse-scroll-direction`, `--keep-awake`, and `--game-optimization`) are taken, change
+/// nothing and are warned about on stderr, so a command line written for moonlight-qt still
+/// starts without anyone mistaking them for settings Nightjar has.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct StreamOptions {
     pub resolution: Option<(u32, u32)>,
@@ -140,6 +147,15 @@ const TOGGLES: [&str; 17] = [
     "mute-on-focus-loss",
     "quit-after",
     // Taken, and nothing changes: Nightjar has no such setting.
+    "mouse-buttons-swap",
+    "touchscreen-trackpad",
+    "reverse-scroll-direction",
+    "keep-awake",
+];
+
+/// The toggles in [`TOGGLES`] Nightjar has no setting for: taken, warned about on stderr, and
+/// they change nothing.
+const IGNORED_TOGGLES: [&str; 4] = [
     "mouse-buttons-swap",
     "touchscreen-trackpad",
     "reverse-scroll-direction",
@@ -207,7 +223,9 @@ impl StreamOptions {
         // moonlight-qt's frame pacing shows every frame in turn, one a refresh: Smoothest video.
         // A pacing already chosen that waits for the refresh is kept.
         match self.frame_pacing {
-            Some(true) if settings.frame_pacing == FramePacing::Latency => settings.frame_pacing = FramePacing::Smoothness,
+            Some(true) if settings.frame_pacing == FramePacing::Latency => {
+                settings.frame_pacing = FramePacing::Smoothness
+            }
             Some(false) => settings.frame_pacing = FramePacing::Latency,
             _ => {}
         }
@@ -215,12 +233,23 @@ impl StreamOptions {
         set(self.yuv444, &mut settings.prefer_yuv444);
         set(self.audio_on_host, &mut settings.play_audio_on_host);
         if let Some(absolute) = self.absolute_mouse {
-            settings.mouse_mode = if absolute { MouseMode::Absolute } else { MouseMode::Capture };
+            settings.mouse_mode = if absolute {
+                MouseMode::Absolute
+            } else {
+                MouseMode::Capture
+            };
         }
-        let _ = self.game_optimization;
+        if self.game_optimization.is_some() {
+            eprintln!(
+                "nightjar: warning: --game-optimization is ignored (Nightjar has no such setting)"
+            );
+        }
         set(self.multi_controller, &mut settings.multi_controller);
         set(self.swap_face_buttons, &mut settings.swap_face_buttons);
-        set(self.background_gamepad, &mut settings.background_controllers);
+        set(
+            self.background_gamepad,
+            &mut settings.background_controllers,
+        );
         set(self.mute_on_focus_loss, &mut settings.mute_on_focus_loss);
     }
 
@@ -239,6 +268,19 @@ impl StreamOptions {
             "background-gamepad" => &mut self.background_gamepad,
             "mute-on-focus-loss" => &mut self.mute_on_focus_loss,
             "quit-after" => &mut self.quit_after,
+            _ if IGNORED_TOGGLES.contains(&name) => {
+                // Taken so a moonlight-qt command line still starts, and said on stderr: the
+                // flag changes nothing here, so nobody mistakes it for a setting Nightjar has.
+                eprintln!(
+                    "nightjar: warning: --{} is ignored (Nightjar has no such setting)",
+                    if on {
+                        name.to_owned()
+                    } else {
+                        format!("no-{name}")
+                    }
+                );
+                return;
+            }
             _ => return,
         };
         *slot = Some(on);
@@ -258,8 +300,13 @@ impl StreamOptions {
             "bitrate" => self.bitrate_kbps = Some(number(value)?),
             "packet-size" => {
                 let size = number(value)?;
-                if !(256..=u32::from(rubylight_protocol::video_packet::MAX_VIDEO_PACKET)).contains(&size) {
-                    return Err(format!("--packet-size must be 256 to {} bytes, not {value}", rubylight_protocol::video_packet::MAX_VIDEO_PACKET));
+                if !(256..=u32::from(rubylight_protocol::video_packet::MAX_VIDEO_PACKET))
+                    .contains(&size)
+                {
+                    return Err(format!(
+                        "--packet-size must be 256 to {} bytes, not {value}",
+                        rubylight_protocol::video_packet::MAX_VIDEO_PACKET
+                    ));
                 }
                 self.packet_size = Some(size);
             }
@@ -330,17 +377,15 @@ pub enum Parsed {
 /// Whether an argument is meant as a link. A browser or a QR reader may write the scheme in any
 /// case, and any part after it may be wrong: that is for the window to refuse, with its own words.
 pub(crate) fn is_link(arg: &str) -> bool {
-    arg.get(.."rubylight:".len()).is_some_and(|scheme| scheme.eq_ignore_ascii_case("rubylight:"))
+    arg.get(.."rubylight:".len())
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("rubylight:"))
 }
 
 /// Strips `--disable-ui-gamepad` from the command line (when not a standalone pairing link)
 /// and returns `(remaining_args, disable_ui_gamepad)` so it can be combined with plain GUI launch
 /// as well as `--host` or `stream` launches without mutating saved settings.
 pub fn split_disable_ui_gamepad(args: Vec<OsString>) -> (Vec<OsString>, bool) {
-    if args
-        .first()
-        .is_some_and(|a| is_link(&a.to_string_lossy()))
-    {
+    if args.first().is_some_and(|a| is_link(&a.to_string_lossy())) {
         return (args, false);
     }
     let mut disabled = false;
@@ -353,6 +398,50 @@ pub fn split_disable_ui_gamepad(args: Vec<OsString>) -> (Vec<OsString>, bool) {
         }
     }
     (rest, disabled)
+}
+
+/// Configuration parsed from optional localhost MCP IPC bridge CLI flags.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct McpBridgeCli {
+    pub enabled: bool,
+    pub allow_control: bool,
+    pub allow_dev: bool,
+    pub socket: Option<std::path::PathBuf>,
+}
+
+/// Strips `--enable-mcp-bridge`, `--mcp-allow-control`, `--mcp-allow-dev`, and
+/// `--mcp-socket <path>` (or `--mcp-socket=<path>`) from the command line (when not a
+/// standalone pairing link).
+pub fn split_mcp_bridge(args: Vec<OsString>) -> Result<(Vec<OsString>, McpBridgeCli), String> {
+    if args.first().is_some_and(|a| is_link(&a.to_string_lossy())) {
+        return Ok((args, McpBridgeCli::default()));
+    }
+    let mut cfg = McpBridgeCli::default();
+    let mut rest = Vec::with_capacity(args.len());
+    let mut iter = args.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--enable-mcp-bridge" {
+            cfg.enabled = true;
+        } else if arg == "--mcp-allow-control" {
+            cfg.allow_control = true;
+        } else if arg == "--mcp-allow-dev" {
+            cfg.allow_dev = true;
+        } else if arg == "--mcp-socket" {
+            let val = iter
+                .next()
+                .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))
+                .ok_or_else(|| "--mcp-socket needs a path".to_owned())?;
+            cfg.socket = Some(std::path::PathBuf::from(val));
+        } else if let Some(val) = arg.to_str().and_then(|s| s.strip_prefix("--mcp-socket=")) {
+            if val.trim().is_empty() {
+                return Err("--mcp-socket needs a path".to_owned());
+            }
+            cfg.socket = Some(std::path::PathBuf::from(val.trim()));
+        } else {
+            rest.push(arg);
+        }
+    }
+    Ok((rest, cfg))
 }
 
 /// Reads the arguments after the program name. `--name value` and `--name=value` both work.
@@ -447,15 +536,27 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
             }
             // moonlight-qt finds its action anywhere among the words.
             _ if !flag.starts_with('-')
-                && (!words.is_empty() || ["stream", "list", "wake-relay"].iter().any(|w| flag.eq_ignore_ascii_case(w))) =>
+                && (!words.is_empty()
+                    || ["stream", "list", "wake-relay"]
+                        .iter()
+                        .any(|w| flag.eq_ignore_ascii_case(w))) =>
             {
                 words.push(flag.clone());
             }
             _ => return Err(format!("unknown argument {flag}")),
         }
     }
-    if words.first().is_some_and(|w| w.eq_ignore_ascii_case("wake-relay")) {
-        if words.len() > 1 || host.is_some() || app.is_some() || quit_on_exit || options.any() || !list_flags.is_empty() {
+    if words
+        .first()
+        .is_some_and(|w| w.eq_ignore_ascii_case("wake-relay"))
+    {
+        if words.len() > 1
+            || host.is_some()
+            || app.is_some()
+            || quit_on_exit
+            || options.any()
+            || !list_flags.is_empty()
+        {
             return Err("wake-relay takes only --name, --enroll or --leave".into());
         }
         return wake_relay::options(relay_name, &relay_flags).map(Parsed::WakeRelay);
@@ -463,7 +564,10 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
     if let Some(flag) = relay_flags.first() {
         return Err(format!("{flag} needs wake-relay"));
     }
-    if words.first().is_some_and(|w| w.eq_ignore_ascii_case("list")) {
+    if words
+        .first()
+        .is_some_and(|w| w.eq_ignore_ascii_case("list"))
+    {
         if host.is_some() || app.is_some() || quit_on_exit || options.any() {
             return Err("list takes only a host and --verbose: list <host> [--verbose]".into());
         }
@@ -471,17 +575,26 @@ pub fn parse<I: IntoIterator<Item = OsString>>(args: I) -> Result<Parsed, String
             return Err("list --csv is not available; list prints one app name a line".into());
         }
         // moonlight-qt reads the host and leaves any word after it.
-        let Some(host) = words.get(1).map(|h| h.trim().to_owned()).filter(|h| !h.is_empty()) else {
+        let Some(host) = words
+            .get(1)
+            .map(|h| h.trim().to_owned())
+            .filter(|h| !h.is_empty())
+        else {
             return Err("list needs a host: list <host>".into());
         };
-        return Ok(Parsed::List(List { host, verbose: !list_flags.is_empty() }));
+        return Ok(Parsed::List(List {
+            host,
+            verbose: !list_flags.is_empty(),
+        }));
     }
     if let Some(flag) = list_flags.first() {
         return Err(format!("unknown argument {flag}"));
     }
     if !words.is_empty() {
-        let [_, stream_host, stream_app] = <[String; 3]>::try_from(words).map_err(|_| STREAM_NEEDS.to_owned())?;
-        let (stream_host, stream_app) = (stream_host.trim().to_owned(), stream_app.trim().to_owned());
+        let [_, stream_host, stream_app] =
+            <[String; 3]>::try_from(words).map_err(|_| STREAM_NEEDS.to_owned())?;
+        let (stream_host, stream_app) =
+            (stream_host.trim().to_owned(), stream_app.trim().to_owned());
         if stream_host.is_empty() || stream_app.is_empty() {
             return Err(STREAM_NEEDS.into());
         }
@@ -520,12 +633,16 @@ pub const HAS_CONSOLE: bool = !cfg!(all(windows, not(debug_assertions)));
 pub fn use_parent_console() {
     #[cfg(windows)]
     if !HAS_CONSOLE {
-        use windows::core::w;
         use windows::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
         use windows::Win32::Storage::FileSystem::{
-            CreateFileW, GetFileType, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_TYPE_PIPE, OPEN_EXISTING,
+            CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING,
         };
-        use windows::Win32::System::Console::{AttachConsole, GetStdHandle, SetStdHandle, ATTACH_PARENT_PROCESS, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE};
+        use windows::Win32::System::Console::{
+            ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE,
+            STD_OUTPUT_HANDLE, SetStdHandle,
+        };
+        use windows::core::w;
         // SAFETY: plain console and file calls on handles of this process; a failure leaves stdout
         // and stderr as they were, and printing then shows nothing, as before.
         unsafe {
@@ -545,7 +662,15 @@ pub fn use_parent_console() {
             // to it until it attaches; then CONOUT$ is that console's screen.
             if AttachConsole(ATTACH_PARENT_PROCESS).is_ok() {
                 let conout = || {
-                    CreateFileW(w!("CONOUT$"), (GENERIC_READ | GENERIC_WRITE).0, FILE_SHARE_READ | FILE_SHARE_WRITE, None, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0), None)
+                    CreateFileW(
+                        w!("CONOUT$"),
+                        (GENERIC_READ | GENERIC_WRITE).0,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE,
+                        None,
+                        OPEN_EXISTING,
+                        FILE_FLAGS_AND_ATTRIBUTES(0),
+                        None,
+                    )
                 };
                 if !out_redirected && let Ok(out) = conout() {
                     let _ = SetStdHandle(STD_OUTPUT_HANDLE, out);
@@ -565,7 +690,10 @@ pub fn use_parent_console() {
 pub fn shows_usage_box<S: AsRef<std::ffi::OsStr>>(has_console: bool, args: &[S]) -> bool {
     let names_a_host = args.iter().any(|arg| {
         let arg = arg.as_ref().to_string_lossy();
-        arg == "--host" || arg.starts_with("--host=") || arg.eq_ignore_ascii_case("stream") || arg.eq_ignore_ascii_case("list")
+        arg == "--host"
+            || arg.starts_with("--host=")
+            || arg.eq_ignore_ascii_case("stream")
+            || arg.eq_ignore_ascii_case("list")
     });
     !has_console && !names_a_host
 }
@@ -573,7 +701,10 @@ pub fn shows_usage_box<S: AsRef<std::ffi::OsStr>>(has_console: bool, args: &[S])
 /// `list`'s output: the name of each app to stream, one a line, as moonlight-qt prints it. Host
 /// actions (disconnect, terminate) are no apps to stream and are left out.
 pub fn app_names(apps: &[App]) -> String {
-    apps.iter().filter(|app| !app.is_control_action()).map(|app| format!("{}\n", app.name)).collect()
+    apps.iter()
+        .filter(|app| !app.is_control_action())
+        .map(|app| format!("{}\n", app.name))
+        .collect()
 }
 
 /// What `list` says and exits with when the app list could not be read.
@@ -582,7 +713,9 @@ fn list_error(error: &nightjar_core::http::Error, host: &str) -> (String, i32) {
     match error {
         Error::Io(_) => (format!("Failed to connect to {host}"), LIST_NO_PC),
         Error::NotPaired | Error::Status { code: 401, .. } => (
-            format!("Computer {host} has not been paired. Please open Nightjar to pair before retrieving games list."),
+            format!(
+                "Computer {host} has not been paired. Please open Nightjar to pair before retrieving games list."
+            ),
             LIST_NO_PC,
         ),
         other => (crate::hosts::describe(other), LIST_FAILED),
@@ -593,8 +726,10 @@ fn list_error(error: &nightjar_core::http::Error, host: &str) -> (String, i32) {
 /// stderr, and the exit code is moonlight-qt's.
 pub fn run_list(list: &List, store: &crate::config::Store) -> i32 {
     use std::io::Write;
-    let host_store = nightjar_core::hosts::HostStore::open(store.dir()).with_read_only(store.is_read_only());
-    let records: Vec<crate::config::HostRecord> = host_store.load_records(crate::config::keep_readable_settings_value);
+    let host_store =
+        nightjar_core::hosts::HostStore::open(store.dir()).with_read_only(store.is_read_only());
+    let records: Vec<crate::config::HostRecord> =
+        host_store.load_records(crate::config::keep_readable_settings_value);
     let entries = records.iter().enumerate().map(|(index, record)| HostEntry {
         id: index as u64,
         unique_id: &record.unique_id,
@@ -630,12 +765,15 @@ pub fn run_list(list: &List, store: &crate::config::Store) -> i32 {
     let addresses = crate::hosts::poll_addresses(record);
     let mut announced_loading = false;
     match list_apps_from_addresses(&addresses, &record.address, |address| {
-        let client = crate::hosts::client_for(&identity, record, address).map_err(|why| (why, LIST_NO_PC))?;
+        let client = crate::hosts::client_for(&identity, record, address)
+            .map_err(|why| (why, LIST_NO_PC))?;
         if list.verbose && !announced_loading {
             announced_loading = true;
             let _ = out.write_all(b"Loading app list...\n");
         }
-        client.app_list(&nightjar_core::http::HostCapabilities::UNKNOWN).map_err(|e| list_error(&e, &list.host))
+        client
+            .app_list(&nightjar_core::http::HostCapabilities::UNKNOWN)
+            .map_err(|e| list_error(&e, &list.host))
     }) {
         Ok(apps) => {
             let _ = out.write_all(app_names(&apps).as_bytes());

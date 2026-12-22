@@ -10,12 +10,12 @@ let focus = Number(Q.get('focus') || 0);
 function draw() {
   const f = PCS[focus];
   mount(`
-  ${nightSky({ x: 1040, y: 150, r: 86, w: 1280, h: 720 })}
+
   <div style="position:absolute;left:48px;right:48px;top:30px;display:flex;align-items:center;gap:10px;z-index:6">
     ${capsuleNav(1, { h: 52 })}<div style="flex:1"></div>${roundGlass('plus', 52)}
   </div>
   <div style="position:absolute;left:48px;top:108px;right:300px">
-    <div class="t-hero" style="font-size:60px;line-height:66px">${f.name}</div>
+    <div class="t-hero" style="font-size:32px;line-height:38px">${f.name}</div>
     <div style="display:flex;gap:18px;align-items:center;margin-top:12px">${hint('go', f.go)}${hint('alt', f.alt)}</div>
   </div>
   <div style="position:absolute;left:48px;right:48px;top:286px;display:flex;gap:20px">

@@ -22,6 +22,8 @@ use crate::protocol::Profile;
 const HID_DS4_HARDWARE_IDS: &[u16] = utf16_slice!(b"HID\\VID_054C&PID_09CC\0\0");
 const HID_DS5_HARDWARE_IDS: &[u16] = utf16_slice!(b"HID\\VID_054C&PID_0CE6\0\0");
 const HID_SWITCH_HARDWARE_IDS: &[u16] = utf16_slice!(b"HID\\VID_057E&PID_2009\0\0");
+const HID_SWITCH_JOYCON_LEFT_HARDWARE_IDS: &[u16] = utf16_slice!(b"HID\\VID_057E&PID_2006\0\0");
+const HID_SWITCH_JOYCON_RIGHT_HARDWARE_IDS: &[u16] = utf16_slice!(b"HID\\VID_057E&PID_2007\0\0");
 const HID_SC26_HARDWARE_IDS: &[u16] = utf16_slice!(b"HID\\VID_28DE&PID_1302\0\0");
 
 macro_rules! utf16_slice {
@@ -64,6 +66,13 @@ pub const fn is_xbox(profile: Profile) -> bool {
 
 pub const fn is_steam_controller(profile: Profile) -> bool {
     matches!(profile, Profile::SteamController)
+}
+
+pub const fn is_switch(profile: Profile) -> bool {
+    matches!(
+        profile,
+        Profile::SwitchPro | Profile::SwitchJoyConLeft | Profile::SwitchJoyConRight
+    )
 }
 
 const XBOX_SERIES_DEF: ProfileDefinition = ProfileDefinition {
@@ -116,6 +125,26 @@ const SWITCH_PRO_DEF: ProfileDefinition = ProfileDefinition {
     hardware_ids_utf16: HID_SWITCH_HARDWARE_IDS,
 };
 
+const SWITCH_JOYCON_LEFT_DEF: ProfileDefinition = ProfileDefinition {
+    id: Profile::SwitchJoyConLeft,
+    report_descriptor: switch_pro::DESCRIPTOR,
+    vendor_id: switch_pro::VENDOR_ID,
+    product_id: switch_pro::JOYCON_LEFT_PRODUCT_ID,
+    version_number: switch_pro::VERSION,
+    force_feedback: false,
+    hardware_ids_utf16: HID_SWITCH_JOYCON_LEFT_HARDWARE_IDS,
+};
+
+const SWITCH_JOYCON_RIGHT_DEF: ProfileDefinition = ProfileDefinition {
+    id: Profile::SwitchJoyConRight,
+    report_descriptor: switch_pro::DESCRIPTOR,
+    vendor_id: switch_pro::VENDOR_ID,
+    product_id: switch_pro::JOYCON_RIGHT_PRODUCT_ID,
+    version_number: switch_pro::VERSION,
+    force_feedback: false,
+    hardware_ids_utf16: HID_SWITCH_JOYCON_RIGHT_HARDWARE_IDS,
+};
+
 const STEAM_CONTROLLER_DEF: ProfileDefinition = ProfileDefinition {
     id: Profile::SteamController,
     report_descriptor: steam_controller::REPORT_DESCRIPTOR,
@@ -135,6 +164,8 @@ pub const fn find_profile(profile: Profile) -> Option<&'static ProfileDefinition
         Profile::DualShock4 => Some(&DS4_DEF),
         Profile::DualSense => Some(&DS5_DEF),
         Profile::SwitchPro => Some(&SWITCH_PRO_DEF),
+        Profile::SwitchJoyConLeft => Some(&SWITCH_JOYCON_LEFT_DEF),
+        Profile::SwitchJoyConRight => Some(&SWITCH_JOYCON_RIGHT_DEF),
         Profile::SteamController => {
             if steam_controller::REPORT_DESCRIPTOR_IS_PROVISIONAL {
                 None
@@ -143,6 +174,145 @@ pub const fn find_profile(profile: Profile) -> Option<&'static ProfileDefinition
             }
         }
     }
+}
+
+/// Computes the maximum HID report buffer size in bytes across all top-level collections
+/// and report types (Input, Output, Feature), matching Windows `hidparse.sys` /
+/// `vhf!PDO_GetMaxReportBufferLength` (each non-empty report includes its 1-byte report ID).
+///
+/// Returns `0` if `descriptor` is empty or malformed.
+pub fn max_report_buffer_len(descriptor: &[u8]) -> usize {
+    #[derive(Clone, Copy, Default)]
+    struct GlobalState {
+        report_id: u8,
+        report_size: u32,
+        report_count: u32,
+    }
+
+    let mut global = GlobalState::default();
+    let mut stack = [GlobalState::default(); 8];
+    let mut stack_len = 0usize;
+    let mut depth = 0i32;
+    let mut off = 0usize;
+    let mut max_bytes = 0usize;
+
+    let mut input_bits = [0u32; 256];
+    let mut output_bits = [0u32; 256];
+    let mut feature_bits = [0u32; 256];
+
+    let flush_collection = |max_bytes: &mut usize,
+                            input_bits: &mut [u32; 256],
+                            output_bits: &mut [u32; 256],
+                            feature_bits: &mut [u32; 256]| {
+        for bits in input_bits
+            .iter()
+            .chain(output_bits.iter())
+            .chain(feature_bits.iter())
+        {
+            if *bits > 0 {
+                let bytes = (*bits as usize).div_ceil(8).saturating_add(1);
+                if bytes > *max_bytes {
+                    *max_bytes = bytes;
+                }
+            }
+        }
+        input_bits.fill(0);
+        output_bits.fill(0);
+        feature_bits.fill(0);
+    };
+
+    while off < descriptor.len() {
+        let prefix = descriptor[off];
+        off += 1;
+        if prefix == 0xFE {
+            if off + 2 > descriptor.len() {
+                return 0;
+            }
+            let data_len = usize::from(descriptor[off]);
+            off += 2;
+            if off + data_len > descriptor.len() {
+                return 0;
+            }
+            off += data_len;
+            continue;
+        }
+        let len = if (prefix & 3) == 3 {
+            4usize
+        } else {
+            usize::from(prefix & 3)
+        };
+        if off + len > descriptor.len() {
+            return 0;
+        }
+        let mut value = 0u32;
+        for j in 0..len {
+            value |= u32::from(descriptor[off + j]) << (8 * j);
+        }
+        off += len;
+
+        let ty = (prefix >> 2) & 0x03;
+        let tag = (prefix >> 4) & 0x0F;
+        match (ty, tag) {
+            (1, 0x7) => global.report_size = value,
+            (1, 0x8) => {
+                if value > 255 {
+                    return 0;
+                }
+                global.report_id = value as u8;
+            }
+            (1, 0x9) => global.report_count = value,
+            (1, 0xA) => {
+                if stack_len >= stack.len() {
+                    return 0;
+                }
+                stack[stack_len] = global;
+                stack_len += 1;
+            }
+            (1, 0xB) => {
+                if stack_len == 0 {
+                    return 0;
+                }
+                stack_len -= 1;
+                global = stack[stack_len];
+            }
+            (0, 0xA) => {
+                depth += 1;
+            }
+            (0, 0xC) => {
+                depth -= 1;
+                if depth < 0 {
+                    return 0;
+                }
+                if depth == 0 {
+                    flush_collection(
+                        &mut max_bytes,
+                        &mut input_bits,
+                        &mut output_bits,
+                        &mut feature_bits,
+                    );
+                }
+            }
+            (0, 0x8 | 0x9 | 0xB) => {
+                if depth <= 0 {
+                    return 0;
+                }
+                let bits = global.report_size.saturating_mul(global.report_count);
+                let idx = usize::from(global.report_id);
+                let target = match tag {
+                    0x8 => &mut input_bits[idx],
+                    0x9 => &mut output_bits[idx],
+                    _ => &mut feature_bits[idx],
+                };
+                *target = target.saturating_add(bits);
+            }
+            _ => {}
+        }
+    }
+
+    if depth != 0 || stack_len != 0 {
+        return 0;
+    }
+    max_bytes
 }
 
 /// Bitmask of all public profiles accepted by [`find_profile`].
@@ -156,6 +326,8 @@ pub const fn available_profiles() -> u32 {
         Profile::DualShock4,
         Profile::DualSense,
         Profile::SwitchPro,
+        Profile::SwitchJoyConLeft,
+        Profile::SwitchJoyConRight,
         Profile::SteamController,
     ];
     let mut mask = 0u32;
@@ -284,7 +456,7 @@ mod tests {
 
     #[test]
     fn available_profiles_matches_upstream_six_profiles() {
-        assert_eq!(available_profiles(), 0x17C);
+        assert_eq!(available_profiles(), 0x617C);
         assert!(find_profile(Profile::GenericHid).is_none());
         assert!(find_profile(Profile::GenericPid).is_none());
         assert!(find_profile(Profile::Xbox360).is_none());
@@ -293,6 +465,8 @@ mod tests {
         assert!(find_profile(Profile::DualShock4).is_some());
         assert!(find_profile(Profile::DualSense).is_some());
         assert!(find_profile(Profile::SwitchPro).is_some());
+        assert!(find_profile(Profile::SwitchJoyConLeft).is_some());
+        assert!(find_profile(Profile::SwitchJoyConRight).is_some());
         assert!(find_profile(Profile::SteamController).is_some());
         assert_ne!(
             DEVICE_INTERFACE_GUID, 0x27debbf5_1d1e_4e9c_906d_d104b1418b2b,
@@ -308,6 +482,8 @@ mod tests {
             Profile::DualShock4,
             Profile::DualSense,
             Profile::SwitchPro,
+            Profile::SwitchJoyConLeft,
+            Profile::SwitchJoyConRight,
             Profile::SteamController,
         ] {
             let def = find_profile(profile).unwrap();
@@ -430,5 +606,63 @@ mod tests {
                 want.report_id
             );
         }
+    }
+
+    #[test]
+    fn max_report_buffer_len_matches_vhf_for_all_descriptors() {
+        assert_eq!(max_report_buffer_len(xbox_one::DESCRIPTOR), 16);
+        assert_eq!(max_report_buffer_len(xbox_series::DESCRIPTOR), 17);
+        assert_eq!(max_report_buffer_len(dualshock4::REPORT_DESCRIPTOR), 64);
+        assert_eq!(max_report_buffer_len(dualsense::REPORT_DESCRIPTOR), 64);
+        assert_eq!(max_report_buffer_len(switch_pro::DESCRIPTOR), 64);
+        assert_eq!(
+            max_report_buffer_len(steam_controller::REPORT_DESCRIPTOR),
+            64
+        );
+        assert_eq!(
+            max_report_buffer_len(vhid_input::KEYBOARD_REPORT_DESCRIPTOR),
+            vhid_input::KEYBOARD_REPORT_BYTES
+        );
+        assert_eq!(
+            max_report_buffer_len(vhid_input::MOUSE_REPORT_DESCRIPTOR),
+            vhid_input::MOUSE_RELATIVE_REPORT_BYTES
+        );
+        let ptp = vhid_input::ptp_report_descriptor(0, 0);
+        assert_eq!(
+            max_report_buffer_len(&ptp),
+            1 + vhid_input::PTP_CERTIFICATION_BLOB.len()
+        );
+        let pid_expected = pid_ff::PID_REPORT_BITS
+            .iter()
+            .flat_map(|r| [r.input_bits, r.output_bits, r.feature_bits])
+            .filter(|&bits| bits > 0)
+            .map(|bits| bits.div_ceil(8) + 1)
+            .max()
+            .unwrap();
+        assert_eq!(
+            max_report_buffer_len(pid_ff::PID_GAMEPAD_DESCRIPTOR),
+            pid_expected
+        );
+
+        // Push/Pop restores report size/count and rounds odd bit totals up plus 1 report-ID byte.
+        let push_pop_desc = [
+            0x05, 0x01, 0x09, 0x05, 0xA1, 0x01, // Collection (Application)
+            0x75, 0x08, 0x95, 0x04, // Report Size (8), Report Count (4)
+            0xA4, // Push
+            0x75, 0x01, 0x95, 0x03, 0x81, 0x02, // 3 input bits
+            0xB4, // Pop -> Size (8), Count (4)
+            0x81, 0x02, // +32 input bits = 35 bits -> ceil(35/8) + 1 = 6
+            0xC0, // End Collection
+        ];
+        assert_eq!(max_report_buffer_len(&push_pop_desc), 6);
+
+        // Empty or malformed descriptors return 0.
+        assert_eq!(max_report_buffer_len(&[]), 0);
+        assert_eq!(max_report_buffer_len(&[0xA1, 0x01]), 0); // unclosed collection
+        assert_eq!(max_report_buffer_len(&[0xC0]), 0); // unbalanced End Collection
+        assert_eq!(max_report_buffer_len(&[0xA1, 0x01, 0xA4, 0xC0]), 0); // unpopped Push
+        assert_eq!(max_report_buffer_len(&[0xA1, 0x01, 0xB4, 0xC0]), 0); // Pop underflow
+        assert_eq!(max_report_buffer_len(&[0x75]), 0); // truncated short item
+        assert_eq!(max_report_buffer_len(&[0xFE, 0x04, 0x01, 0x00]), 0); // truncated long item
     }
 }

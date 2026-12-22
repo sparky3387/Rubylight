@@ -24,7 +24,7 @@ The fault injection regression checks successful return and failures of signal,
 wait and release. It verifies that a failed signal/wait never reaches release,
 and that a retired queue cannot execute a subsequent return.
 
-Source: [shared texture return](../rust/windows/src/compute.rs).
+Source: [shared texture return](../rust/windows/graphics/src/compute.rs).
 
 ### AMF keyframe fallback used the global input counter
 
@@ -41,8 +41,8 @@ keyframe acknowledgements in both CPU and GPU encoding paths.
 The regression covers initial, buffered and continued-index recovery requests,
 normal pictures, explicit driver reports and missing submission metadata.
 
-Source: [AMF output and submission tracking](../rust/windows/src/amf.rs),
-[regression](../rust/windows/src/amf/tests.rs).
+Source: [AMF output and submission tracking](../rust/windows/graphics/src/amf.rs),
+[regression](../rust/windows/graphics/src/amf/tests.rs).
 
 ### Uploaded cursor textures lacked their shader-read transition
 
@@ -75,8 +75,8 @@ The harness was corrected to wait for a fence after the queued state assertion
 before replacing a shape. The before/after results above both use the corrected
 harness. That diagnostic process failure is separate from the streaming reset.
 
-Source: [cursor upload and native assertion](../rust/windows/src/compute.rs),
-[codec/cursor fixture](../rust/windows/src/amf/intra_refresh_native_tests.rs).
+Source: [cursor upload and native assertion](../rust/windows/graphics/src/compute.rs),
+[codec/cursor fixture](../rust/windows/graphics/src/amf/intra_refresh_native_tests.rs).
 
 ## The additional 2.5.5 reset remains unexplained
 

@@ -3,6 +3,10 @@ package com.limelight.binding.video;
 import com.limelight.nvstream.jni.HandleReaper;
 import com.limelight.nvstream.jni.NightjarPolicyJni;
 
+/**
+ * Frame-pacing, V-Sync hold-stamp, output-drain, and display refresh-limit rules delegating core
+ * calculations to {@link NightjarPolicyJni}.
+ */
 public final class FramePacingPolicy {
     /** Native fractional V-Sync hold stamp holder with deterministic close() and GC reclamation. */
     static final class HoldStamp implements AutoCloseable {
@@ -33,6 +37,15 @@ public final class FramePacingPolicy {
     // Keep a renderer turn finite even if decoder output keeps arriving while we catch up.
     static final int MAX_OUTPUT_DRAIN = 64;
 
+    /** Minimum smooth-mode catch-up age (20 ms, matching video_pacing.rs MIN_SMOOTH_DRAIN_AGE_NS). */
+    static final long MIN_SMOOTH_DRAIN_AGE_NS = 20_000_000L;
+
+    /** Max age cap for queued frames (250 ms, matching vsync.rs MAX_QUEUED_FRAME_NS). */
+    static final long MAX_QUEUED_FRAME_NS = 250_000_000L;
+
+    static final int MIN_FPS_MILLI_HZ = 1_000;
+    static final int MAX_FPS_MILLI_HZ = 1_000_000;
+
     /** Minimum drain budget per catch-up turn (4 ms, matching video_pacing.rs MIN_OUTPUT_DRAIN_BUDGET_NS). */
     static final long MIN_OUTPUT_DRAIN_BUDGET_NS = 4_000_000L;
 
@@ -52,12 +65,14 @@ public final class FramePacingPolicy {
     }
 
     static boolean dropQueuedFrames(int mode) {
-        return NightjarPolicyJni.framePacingBool(1, mode, false, false, false, 0, 0, 0, 0);
+        return mode != com.limelight.preferences.PreferenceConfiguration.FRAME_PACING_MAX_SMOOTHNESS
+                && mode != com.limelight.preferences.PreferenceConfiguration.FRAME_PACING_CAP_FPS;
     }
 
     static boolean isFrameDue(long dueNs, long vsyncNs, long vsyncIntervalNs) {
-        return NightjarPolicyJni.framePacingBool(
-                5, 0, false, false, false, dueNs, vsyncNs, vsyncIntervalNs, 0);
+        long half = Math.max(0L, vsyncIntervalNs) / 2L;
+        long fromNs = dueNs >= Long.MIN_VALUE + half ? dueNs - half : Long.MIN_VALUE;
+        return vsyncNs >= fromNs;
     }
 
     static boolean balancedPacesOnVsync(boolean hostPhaseLock, boolean dropLateFrames, int fpsMilliHz,
@@ -71,15 +86,18 @@ public final class FramePacingPolicy {
     }
 
     static long nextFrameTimeNsMilliHz(long dueNs, long vsyncNs, int fpsMilliHz) {
-        return NightjarPolicyJni.framePacingTimeNs(true, dueNs, vsyncNs, fpsMilliHz);
+        return nextFrameTimeNsMilliHz(dueNs, vsyncNs, 0, fpsMilliHz);
+    }
+
+    static long nextFrameTimeNsMilliHz(long dueNs, long vsyncNs, long vsyncIntervalNs, int fpsMilliHz) {
+        return NightjarPolicyJni.framePacingTimeNs(true, dueNs, vsyncNs, vsyncIntervalNs, fpsMilliHz);
     }
 
     static long frameIntervalNs(int fpsMilliHz) {
-        long intervalNs = NightjarPolicyJni.framePacingTimeNs(false, 0, 0, fpsMilliHz);
-        if (intervalNs < 0) {
-            throw new IllegalArgumentException("Invalid stream frame rate");
+        if (fpsMilliHz >= MIN_FPS_MILLI_HZ && fpsMilliHz <= MAX_FPS_MILLI_HZ) {
+            return 1_000_000_000_000L / fpsMilliHz;
         }
-        return intervalNs;
+        throw new IllegalArgumentException("Invalid stream frame rate");
     }
 
     public static float limitRefreshHz(float askedHz, float startHz, int fps,
@@ -103,26 +121,35 @@ public final class FramePacingPolicy {
     }
 
     static boolean schedulesFrames(boolean hostFrameTimes, int framePacing) {
-        return NightjarPolicyJni.framePacingBool(2, framePacing, hostFrameTimes, false, false, 0, 0, 0, 0);
+        return hostFrameTimes && (framePacing < 1 || framePacing > 3);
     }
 
     static boolean recoversDecoderDebt(boolean hostFrameTimes, int framePacing) {
-        return NightjarPolicyJni.framePacingBool(3, framePacing, hostFrameTimes, false, false, 0, 0, 0, 0);
+        return !schedulesFrames(hostFrameTimes, framePacing) && !dropQueuedFrames(framePacing);
     }
 
     /** Whether 1:1 Balanced mode runs display-gated decoder debt recovery (nightjar#7). */
     static boolean recoversBalancedDisplayDebt(boolean scheduled, int framePacing, boolean watchesDisplay) {
-        return NightjarPolicyJni.framePacingBool(10, framePacing, scheduled, watchesDisplay, false, 0, 0, 0, 0);
+        return !scheduled
+                && framePacing == com.limelight.preferences.PreferenceConfiguration.FRAME_PACING_BALANCED
+                && watchesDisplay;
     }
 
     static boolean shouldDrainOutput(int mode, long enqueueNs, long nowNs, int fpsMilliHz, int drained) {
-        return NightjarPolicyJni.framePacingBool(7, mode, false, false, false, enqueueNs, nowNs, drained, fpsMilliHz);
+        if (drained >= MAX_OUTPUT_DRAIN) {
+            return false;
+        }
+        if (dropQueuedFrames(mode)) {
+            return true;
+        }
+        long maxAge = Math.min(Math.max(frameIntervalNs(fpsMilliHz), MIN_SMOOTH_DRAIN_AGE_NS), MAX_QUEUED_FRAME_NS);
+        return enqueueNs > 0 && nowNs > enqueueNs && nowNs - enqueueNs > maxAge;
     }
 
     static boolean applyOutputPacingFallback(boolean isPyroWave, boolean forcePyroWave,
                                              boolean outputVsyncAvailable, int framePacing) {
-        return NightjarPolicyJni.framePacingBool(
-                4, framePacing, isPyroWave, forcePyroWave, outputVsyncAvailable, 0, 0, 0, 0);
+        return !isPyroWave && !forcePyroWave && !outputVsyncAvailable
+                && framePacing == com.limelight.preferences.PreferenceConfiguration.FRAME_PACING_BALANCED;
     }
 
     /** How far a refresh may be from a whole multiple of the stream's rate, per multiple. */
@@ -163,11 +190,20 @@ public final class FramePacingPolicy {
     }
 
     static boolean hasOutputDrainTimeRemaining(long elapsedNs, int fpsMilliHz) {
-        return NightjarPolicyJni.framePacingBool(8, 0, false, false, false, elapsedNs, 0, 0, fpsMilliHz);
+        if (elapsedNs < 0) {
+            return false;
+        }
+        long intervalNs = frameIntervalNs(fpsMilliHz);
+        return elapsedNs < Math.max(intervalNs, MIN_OUTPUT_DRAIN_BUDGET_NS);
     }
 
     /** Whether the stream frame rate exceeds the display's reported vsync refresh by >2% (nightjar#231). */
     static boolean streamExceedsDisplayRefresh(int fpsMilliHz, long vsyncIntervalNs) {
-        return NightjarPolicyJni.framePacingBool(9, 0, false, false, false, 0, 0, vsyncIntervalNs, fpsMilliHz);
+        if (vsyncIntervalNs <= 0 || vsyncIntervalNs > 1_000_000_000L
+                || fpsMilliHz < MIN_FPS_MILLI_HZ || fpsMilliHz > MAX_FPS_MILLI_HZ) {
+            return false;
+        }
+        long frameIv = 1_000_000_000_000L / fpsMilliHz;
+        return frameIv * 100L < vsyncIntervalNs * 98L;
     }
 }

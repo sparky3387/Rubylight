@@ -27,6 +27,14 @@ test('an invalid display mode or an unknown preset still opens its section', () 
   assert.doesNotMatch(section(editor({}), 'Stream preset'), /\sopen/);
 });
 
+test('background games explain the default isolation check and link to the explicit helper setting', () => {
+  const page = editor({});
+  assert.match(page, /Stream in the background[\s\S]*Workstation is the default/);
+  assert.match(page, /separate Windows session, the game stays closed/);
+  assert.match(page, /select Co-op helper in <a href="\/settings\/games\?setting=background_mode"[^>]*>Background game mode<\/a> and save/);
+  assert.match(page, /never grants access to the Work desktop/);
+});
+
 test('the display scale says a scale the device asks for comes first', () => {
   // Nightjar's PC display scaling (rlDisplayScale) wins over this override on the virtual display.
   assert.match(editor({}), /a scale requested by Nightjar takes precedence on virtual displays\./);

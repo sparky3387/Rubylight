@@ -118,9 +118,17 @@ public final class PinSlots extends LinearLayout {
             width = cellWidth(room - getPaddingLeft() - getPaddingRight(), slots, widest, gap);
         }
         for (int i = 0; i < slots; i++) {
-            LayoutParams params = (LayoutParams) getChildAt(i).getLayoutParams();
+            TextView slot = (TextView) getChildAt(i);
+            LayoutParams params = (LayoutParams) slot.getLayoutParams();
             params.width = width;
             params.setMarginStart(i == 0 ? 0 : gap);
+            if (toRead && width > 0) {
+                // Large text and interface zoom can leave less width than a single glyph. Fit the
+                // four tabular figures together and restore their requested size when space returns.
+                float size = Math.min(digitSize, width * 1.15f);
+                if (size != slot.getTextSize()) slot.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, size);
+                params.height = Math.min(tall, width * 2);
+            }
         }
         super.onMeasure(widthSpec, heightSpec);
     }

@@ -286,3 +286,58 @@ fn a_paused_heartbeat_keeps_local_layout_changes_and_defers_recreation() {
         "paused renewal must not hide transport failures"
     );
 }
+
+#[test]
+fn failed_maintain_recreation_rollback_preserves_previous_vdd_ownership() {
+    use rubylight_vdisplay_proto::control::AddReply;
+
+    let session_id = u64::MAX - 29;
+    let initial_reply = AddReply {
+        adapter_luid_low: 0x3822_0001,
+        adapter_luid_high: 0,
+        target_id: 258,
+        monitor_id: 1,
+        wudf_pid: 4242,
+    }
+    .encode();
+    let mut registration = 0;
+    let (luid, target) = identity_for(session_id, &mut registration, &initial_reply).unwrap();
+    assert_eq!((luid.LowPart, luid.HighPart, target), (0x3822_0001, 0, 258));
+    rubylight_vdd::rehome(session_id, (0x10687, 0), 117_440_770);
+    let initial_reg = registration;
+    assert!(rubylight_vdd::registered(initial_reg).is_some());
+
+    // Simulate maintain() capturing previous_owned, running identity_for() with a new ADD reply,
+    // failing later in resolve(), and rolling back.
+    let previous_owned = rubylight_vdd::registered(registration);
+    let recreated_reply = AddReply {
+        adapter_luid_low: 0x3822_0001,
+        adapter_luid_high: 0,
+        target_id: 259,
+        monitor_id: 1,
+        wudf_pid: 5151,
+    }
+    .encode();
+    let _ = identity_for(session_id, &mut registration, &recreated_reply).unwrap();
+    let failed_reg = registration;
+    assert_ne!(failed_reg, initial_reg);
+    assert_eq!(rubylight_vdd::registered(initial_reg), None);
+
+    registration = rubylight_vdd::rollback_registration(registration, previous_owned);
+    assert_eq!(registration, initial_reg);
+    assert_eq!(rubylight_vdd::registered(failed_reg), None);
+    let restored = rubylight_vdd::registered(initial_reg).expect("previous owner restored");
+    assert_eq!(restored.target, 258);
+    assert_eq!(restored.wudf_pid, 4242);
+    assert_eq!(restored.listed, Some(((0x10687, 0), 117_440_770)));
+
+    // Simulate maintain() failing in AddReply::decode before identity_for() registers anything.
+    let previous_owned = rubylight_vdd::registered(registration);
+    assert!(identity_for(session_id, &mut registration, &[]).is_err());
+    registration = rubylight_vdd::rollback_registration(registration, previous_owned);
+    assert_eq!(registration, initial_reg);
+    assert_eq!(rubylight_vdd::registered(initial_reg), Some(restored));
+
+    rubylight_vdd::unregister_registration(registration);
+    assert_eq!(rubylight_vdd::registered(initial_reg), None);
+}

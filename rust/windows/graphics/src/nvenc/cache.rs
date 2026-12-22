@@ -59,6 +59,7 @@ struct OverlayKey {
 struct MetaKey {
     source: (u32, u32, Pixel),
     display_in_hdr: Option<bool>,
+    hdr_max_nits: u16,
     origin: u64,
     ready: Option<(usize, u64)>,
     luminance: [u32; 2],
@@ -67,10 +68,16 @@ struct MetaKey {
 }
 
 impl MetaKey {
-    fn from_inputs(image: &GpuImage, luminance: [f32; 2], overlay: Option<&Overlay>) -> Self {
+    fn from_inputs(
+        image: &GpuImage,
+        luminance: [f32; 2],
+        overlay: Option<&Overlay>,
+        hdr_max_nits: u16,
+    ) -> Self {
         Self {
             source: (image.width, image.height, image.pixel),
             display_in_hdr: image.gpu.display_in_hdr(),
+            hdr_max_nits,
             origin: image.origin,
             ready: image
                 .ready
@@ -106,16 +113,28 @@ pub(super) struct CachedConversion {
     _cursor_pixels: Option<Arc<[u8]>>,
     _overlay_rgba: Option<Arc<[u8]>>,
     meta: MetaKey,
+    shareable: bool,
     pub(super) slot: usize,
     pub(super) slot_key: usize,
     pub(super) kept: Kept,
 }
 
+pub(super) fn cached_shareable(
+    same_texture: bool,
+    cached: bool,
+    probe: impl FnOnce() -> bool,
+) -> bool {
+    if same_texture { cached } else { probe() }
+}
+
 impl CachedConversion {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         image: &GpuImage,
         luminance: [f32; 2],
         overlay: Option<&Overlay>,
+        hdr_max_nits: u16,
+        shareable: bool,
         slot: usize,
         slot_key: usize,
         kept: Kept,
@@ -124,11 +143,16 @@ impl CachedConversion {
             source_texture: image.texture.clone(),
             _cursor_pixels: image.cursor.as_ref().map(|c| c.pixels.clone()),
             _overlay_rgba: overlay.map(|o| o.rgba.clone()),
-            meta: MetaKey::from_inputs(image, luminance, overlay),
+            meta: MetaKey::from_inputs(image, luminance, overlay, hdr_max_nits),
+            shareable,
             slot,
             slot_key,
             kept,
         }
+    }
+
+    pub(super) fn shareable_if_same(&self, image: &GpuImage) -> Option<bool> {
+        Arc::ptr_eq(&self.source_texture, &image.texture).then_some(self.shareable)
     }
 
     pub(super) fn matches(
@@ -136,9 +160,10 @@ impl CachedConversion {
         image: &GpuImage,
         luminance: [f32; 2],
         overlay: Option<&Overlay>,
+        hdr_max_nits: u16,
     ) -> bool {
         Arc::ptr_eq(&self.source_texture, &image.texture)
-            && self.meta == MetaKey::from_inputs(image, luminance, overlay)
+            && self.meta == MetaKey::from_inputs(image, luminance, overlay, hdr_max_nits)
     }
 }
 
@@ -150,6 +175,7 @@ mod tests {
         MetaKey {
             source: (1920, 1080, Pixel::Bgra8),
             display_in_hdr: Some(true),
+            hdr_max_nits: 1000,
             origin: 42,
             ready: Some((0x1000, 7)),
             luminance: [100.0_f32.to_bits(), 1.0_f32.to_bits()],
@@ -182,6 +208,10 @@ mod tests {
 
         let mut changed = base;
         changed.display_in_hdr = Some(false);
+        assert_ne!(base, changed);
+
+        let mut changed = base;
+        changed.hdr_max_nits = 600;
         assert_ne!(base, changed);
 
         let mut changed = base;
@@ -219,5 +249,20 @@ mod tests {
         let mut async_ev = OutputEvent::Async;
         assert!(async_ev.take_d3d12().is_none());
         assert!(matches!(async_ev, OutputEvent::Off));
+    }
+
+    #[test]
+    fn cached_shareable_skips_probe_only_for_matching_texture() {
+        let mut probed = 0;
+        assert!(cached_shareable(true, true, || {
+            probed += 1;
+            false
+        }));
+        assert_eq!(probed, 0);
+        assert!(!cached_shareable(false, true, || {
+            probed += 1;
+            false
+        }));
+        assert_eq!(probed, 1);
     }
 }

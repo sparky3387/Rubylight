@@ -2,4 +2,21 @@
 <resources>
     <string name="title_checkbox_audio_passthrough">Audio passthrough</string>
     <string name="summary_checkbox_audio_passthrough">Send native Dolby or multichannel PCM directly to compatible TVs, soundbars, or receivers. Dolby adds up to ~30 ms delay; requires PC support.</string>
+    <string name="title_list_audio_passthrough_format">Passthrough format</string>
+    <string name="summary_list_audio_passthrough_format">Automatic prefers PCM. Choose Dolby for stereo or 5.1 on your next stream, with Opus if unavailable.</string>
+    <string name="audio_passthrough_auto">Automatic</string>
+    <string name="audio_passthrough_ac3">Dolby Digital (AC3) only</string>
+    <string name="audio_passthrough_eac3">Dolby Digital Plus (E-AC3) only</string>
+    <string name="audio_passthrough_output_fallback">This output or speaker layout does not support %1$s. Using Opus.</string>
+    <string name="audio_passthrough_host_fallback">The PC did not confirm %1$s. Using Opus.</string>
+    <string-array name="audio_passthrough_format_names">
+        <item>@string/audio_passthrough_auto</item>
+        <item>@string/audio_passthrough_ac3</item>
+        <item>@string/audio_passthrough_eac3</item>
+    </string-array>
+    <string-array name="audio_passthrough_format_values" translatable="false">
+        <item>auto</item>
+        <item>ac3</item>
+        <item>eac3</item>
+    </string-array>
 </resources>

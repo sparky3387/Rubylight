@@ -13,13 +13,12 @@
     <string name="invite_connecting_hint">Puede tardar hasta un minuto.</string>
     <string name="invite_accepted_title">Invitación aceptada</string>
     <string name="invite_accepted">%1$s ya está en tu lista. Únete a una partida que alguien juegue allí; esa persona te dejará entrar.</string>
-    <string name="invite_make_failed">No se pudo crear una invitación: %1$s</string>
     <string name="invite_title">Invitar a un amigo por internet</string>
-    <string name="invite_making">Creando una invitación…</string>
     <string name="invite_made">Envía esta invitación a una sola persona. Vincula su Nightjar como invitado una vez y sirve durante un día.</string>
     <string name="invite_copy">Copiar invitación</string>
     <string name="invite_copied">Invitación copiada</string>
     <string name="invite_share_text">Únete a mi partida con Nightjar: abre este enlace en Nightjar, o cópialo y pégalo en «Añadir PC».\n%1$s</string>
     <string name="invite_share">Compartir invitación</string>
     <string name="invite_this_pc">el PC</string>
+    <string name="invite_make_failed_generic">No se pudo crear una invitación. Comprueba que el PC está encendido y en línea y vuelve a intentarlo.</string>
 </resources>

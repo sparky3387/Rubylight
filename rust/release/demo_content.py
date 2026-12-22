@@ -257,6 +257,7 @@ class _PowerThrottling(ctypes.Structure):
 
 
 _kernel32.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+_kernel32.SetPriorityClass.argtypes = [wintypes.HANDLE, wintypes.DWORD]
 
 
 def keep_timer_resolution(pid):
@@ -311,11 +312,12 @@ class Player:
         self.length = clip_seconds(read_header(clip), os.path.getsize(clip))
         self.log_file = log.open('w')
         self.job = None
-        previous = _user32.GetForegroundWindow()
-        self.process = subprocess.Popen(player_command(ffplay, clip, width, height, left, top),
-                                        stdout=subprocess.DEVNULL, stderr=self.log_file,
-                                        stdin=subprocess.DEVNULL, env=player_environment())
+        self.process = None
         try:
+            previous = _user32.GetForegroundWindow()
+            self.process = subprocess.Popen(player_command(ffplay, clip, width, height, left, top),
+                                            stdout=subprocess.DEVNULL, stderr=self.log_file,
+                                            stdin=subprocess.DEVNULL, env=player_environment())
             self.job = end_with_this_process(self.process.pid)
             keep_timer_resolution(self.process.pid)
             self.hwnd = find_window(self.process.pid)
@@ -345,13 +347,22 @@ class Player:
         return content_verdict(player_stats(self.log.read_text(errors='replace')), cpu, elapsed, self.length, at_resume)
 
     def stop(self):
-        if self.process.poll() is None:
-            self.process.terminate()
-        self.process.wait(timeout=10)
-        if self.job:
-            _kernel32.CloseHandle(self.job)
-            self.job = None
-        self.log_file.close()
+        try:
+            if self.process is not None:
+                try:
+                    if self.process.poll() is None:
+                        self.process.terminate()
+                    self.process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self.process.kill()
+                    self.process.wait(timeout=5)
+        finally:
+            try:
+                if self.job:
+                    _kernel32.CloseHandle(self.job)
+                    self.job = None
+            finally:
+                self.log_file.close()
 
 
 # The host's line when a stream's capture opens (stream.rs): the clip plays from there.

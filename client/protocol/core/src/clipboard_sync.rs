@@ -322,4 +322,103 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn file_offer_rejects_reserved_stems_bidi_controls_unicode_dups_and_file_ancestors() {
+        for bad in [
+            "CON .txt",
+            "sub/COM1 .dat",
+            "CONIN$",
+            "CONOUT$.log",
+            "COM0",
+            "LPT0.bin",
+            "COM¹.txt",
+            "LPT³.dat",
+            "invoice_\u{202E}fdp.exe",
+            "notes\u{200B}.txt",
+            "tag\u{E0020}.pdf",
+            "c1\u{0085}.txt",
+        ] {
+            assert!(!validate_relative_path(bad), "must reject {bad:?}");
+        }
+        let mk_offer = |files: Vec<FileOfferEntry>| FileOffer {
+            version: FileOffer::VERSION,
+            id: "0123456789abcdef0123456789abcdef".into(),
+            source: "clipboard".into(),
+            total_size: files.iter().map(|f| f.size).sum(),
+            expires_in: 60,
+            files,
+        };
+        // Unicode case-folded duplicate must fail.
+        assert!(
+            !mk_offer(alloc::vec![
+                FileOfferEntry {
+                    path: "Ü.txt".into(),
+                    size: 1,
+                    dir: false,
+                    mtime: 0
+                },
+                FileOfferEntry {
+                    path: "ü.txt".into(),
+                    size: 1,
+                    dir: false,
+                    mtime: 0
+                },
+            ])
+            .validate()
+        );
+        // Non-directory ancestor colliding with nested child must fail (either order).
+        assert!(
+            !mk_offer(alloc::vec![
+                FileOfferEntry {
+                    path: "a".into(),
+                    size: 5,
+                    dir: false,
+                    mtime: 0
+                },
+                FileOfferEntry {
+                    path: "a/b.txt".into(),
+                    size: 5,
+                    dir: false,
+                    mtime: 0
+                },
+            ])
+            .validate()
+        );
+        assert!(
+            !mk_offer(alloc::vec![
+                FileOfferEntry {
+                    path: "a/b.txt".into(),
+                    size: 5,
+                    dir: false,
+                    mtime: 0
+                },
+                FileOfferEntry {
+                    path: "a".into(),
+                    size: 5,
+                    dir: false,
+                    mtime: 0
+                },
+            ])
+            .validate()
+        );
+        // Explicit directory ancestor with child remains valid.
+        assert!(
+            mk_offer(alloc::vec![
+                FileOfferEntry {
+                    path: "a".into(),
+                    size: 0,
+                    dir: true,
+                    mtime: 0
+                },
+                FileOfferEntry {
+                    path: "a/b.txt".into(),
+                    size: 5,
+                    dir: false,
+                    mtime: 0
+                },
+            ])
+            .validate()
+        );
+    }
 }

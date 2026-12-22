@@ -54,8 +54,12 @@ static double arrivals[MAX_MEASUREMENTS], picture_age[MAX_MEASUREMENTS];
 static double assembly_times[MAX_MEASUREMENTS];
 static uint32_t picture_frames[MAX_MEASUREMENTS];
 static unsigned measured_frames;
+static double first_motion_ms;
+static unsigned first_motion_sequence;
+static int first_motion_wire;
 static FILE *timing_csv;
 static FILE *audio_csv,*audio_raw;
+static int churn_audio;
 #define MAX_IDR_PROBES 2000
 #define IDR_PROBE_INTERVAL_US UINT64_C(1500000)
 static int idr_probe_count,idr_probe_sent;
@@ -138,11 +142,28 @@ static int summarize_idr_probe(FILE *output,FILE *csv){
 }
 static unsigned luma_sample(const AVFrame *frame,int x,int y){
     const AVPixFmtDescriptor *desc=av_pix_fmt_desc_get(frame->format);
-    if(!desc||desc->comp[0].plane!=0||x>=frame->width||y>=frame->height)return 0;
+    if(!desc||desc->comp[0].plane!=0||x<0||y<0||x>=frame->width||y>=frame->height)return 0;
     const AVComponentDescriptor *component=&desc->comp[0];
     const unsigned char *pixel=frame->data[0]+y*frame->linesize[0]+x*component->step+component->offset;
     unsigned value=pixel[0];if(component->depth>8)value|=(unsigned)pixel[1]<<8;
     return(value>>component->shift)&((1u<<component->depth)-1u);
+}
+static int picture_has_contrast(const AVFrame *samples){
+    const AVPixFmtDescriptor *pixel=av_pix_fmt_desc_get(samples->format);
+    if(!pixel||samples->width<=0||samples->height<2)return 0;
+    unsigned threshold=16u<<(pixel->comp[0].depth>8?pixel->comp[0].depth-8:0);
+    unsigned low=65535,high=0;
+    // At 5120x1440 letterboxed to 1080p the moving strip spans rows
+    // 762..809. The old samples at 675 and 810 missed it entirely. Measure
+    // the picture independently of the barcode, including on a dark desktop.
+    int rows=samples->height<32?samples->height:32;
+    for(int y=1;y<rows;y++)for(int x=1;x<12;x++){
+        unsigned value=luma_sample(samples,samples->width*x/12,samples->height*y/rows);
+        if(value<low)low=value;
+        if(value>high)high=value;
+        if(high-low>threshold)return 1;
+    }
+    return 0;
 }
 static enum AVPixelFormat select_hardware_format(AVCodecContext *context,const enum AVPixelFormat *formats){
     (void)context;
@@ -404,14 +425,7 @@ static int video_frame(PDECODE_UNIT unit){
         if(idr_probe_count)idr_probe_decoded(frame->pts,LiGetMicroseconds());
         crop_picture(frame);
         if(frame->width!=requested_width||frame->height!=requested_height)atomic_fetch_add(&failures,1);
-        const AVFrame *samples=strip.data[0]?&strip:frame;
-        unsigned low=65535,high=0;
-        for(int y=1;y<8;y++)for(int x=1;x<12;x++){
-            unsigned value=luma_sample(samples,samples->width*x/12,samples->height*y/8);
-            if(value<low)low=value;if(value>high)high=value;
-        }
-        const AVPixFmtDescriptor *pixel=av_pix_fmt_desc_get(frame->format);
-        if(pixel&&high>low+(16u<<(pixel->comp[0].depth>8?pixel->comp[0].depth-8:0)))atomic_fetch_add(&detailed_frames,1);
+        if(picture_has_contrast(strip.data[0]?&strip:frame))atomic_fetch_add(&detailed_frames,1);
         /* The SDK's CPU readback is eight-bit even for HDR. Its stream mode is
          * checked above; full-precision HDR quality has a separate GPU test. */
 #ifdef BUTTERPOLLO_PYROWAVE
@@ -463,7 +477,14 @@ static int video_frame(PDECODE_UNIT unit){
     }
     if(received!=AVERROR(EAGAIN)&&received!=AVERROR_EOF)atomic_fetch_add(&failures,1);
     av_packet_free(&packet);av_frame_free(&frame);av_frame_free(&decoded);
-    double decode_ms=clock_ms()-decode_started;
+    double decoded_ms=clock_ms(),decode_ms=decoded_ms-decode_started;
+    /* A valid motion stamp, not the first network packet or a blank IDR.
+     * The soak and this receiver measure the same Windows QPC clock. */
+    if(!first_motion_sequence && picture_sequence && age_ms>=0){
+        first_motion_ms=decoded_ms;
+        first_motion_sequence=picture_sequence;
+        first_motion_wire=unit->frameNumber;
+    }
     if(measured_frames<MAX_MEASUREMENTS){
         host_latency[measured_frames]=unit->frameHostProcessingLatency/10.0;decode_time_ms[measured_frames]=decode_ms;
         arrivals[measured_frames]=arrival_ms;assembly_times[measured_frames]=unit->enqueueTimeUs/1000.0;picture_age[measured_frames]=age_ms;picture_frames[measured_frames]=picture_sequence;measured_frames++;
@@ -474,6 +495,28 @@ static int video_frame(PDECODE_UNIT unit){
 static int audio_init(int config,const POPUS_MULTISTREAM_CONFIGURATION opus,void*context,int flags){
     printf("AUDIO channels=%d samples=%d\n",opus->channelCount,opus->samplesPerFrame);
     int error;audio_channels=opus->channelCount;opus_decoder=opus_multistream_decoder_create(48000,audio_channels,opus->streams,opus->coupledStreams,opus->mapping,&error);return error;
+}
+/* The short loopback run cannot discard two seconds of decoded audio.
+ * Report the quietest and loudest 2.5 ms block on any single channel.
+ * Empty packets can yield Opus concealment samples, not test-tone evidence. */
+static int channel_levels(const float *pcm,int frames,int channels,double *low,double *high){
+    if(!pcm||frames<=0||frames>5760||frames%120||channels<1||channels>8)return 0;
+    double minimum=INFINITY,maximum=0;
+    for(int start=0;start<frames;start+=120){
+        for(int ch=0;ch<channels;ch++){
+            double power=0;
+            for(int i=start;i<start+120;i++){
+                double v=pcm[i*channels+ch];
+                if(!isfinite(v))return 0;
+                power+=v*v;
+            }
+            minimum=fmin(minimum,power);
+            maximum=fmax(maximum,power);
+        }
+    }
+    *low=sqrt(minimum/120);
+    *high=sqrt(maximum/120);
+    return 1;
 }
 static void audio_frame(char*data,int size){
     float samples[5760*8];int count=opus_multistream_decode_float(opus_decoder,(unsigned char*)data,size,samples,5760,0);
@@ -494,7 +537,16 @@ static void audio_frame(char*data,int size){
         }
         for(int i=0;i<count*audio_channels;i++){double v=samples[i];audio_energy+=v*v;if(fabs(v)>audio_peak)audio_peak=fabs(v);audio_samples++;}
     }else atomic_fetch_add(&failures,1);
-    if(audio_csv)fprintf(audio_csv,"%.6f,%d,%.9f,%.9f\n",clock_ms(),count,isfinite(minimum)?sqrt(minimum):-1,sqrt(maximum));
+    if(audio_csv){
+        double at=clock_ms();
+        fprintf(audio_csv,"%.6f,%d,%.9f,%.9f",at,count,isfinite(minimum)?sqrt(minimum):-1,sqrt(maximum));
+        if(churn_audio){
+            double low=-1,high=-1;
+            if(data&&size>0)channel_levels(samples,count,audio_channels,&low,&high);
+            fprintf(audio_csv,",%.9f,%.9f",low,high);
+        }
+        fputc('\n',audio_csv);
+    }
     /* Each decoded packet: arrival (f64 ms, QPC), frames and channels (i32), then the interleaved f32 samples. */
     if(audio_raw&&count>0){double at=clock_ms();int32_t head[2]={count,audio_channels};fwrite(&at,sizeof at,1,audio_raw);fwrite(head,sizeof head,1,audio_raw);fwrite(samples,sizeof(float),(size_t)count*audio_channels,audio_raw);}
 }
@@ -612,7 +664,8 @@ int main(int argc,char**argv){
     }
     if(getenv("BUTTERPOLLO_TEST_AUDIO_CSV")){
         audio_csv=fopen(getenv("BUTTERPOLLO_TEST_AUDIO_CSV"),"w");if(!audio_csv){perror("audio CSV");return 2;}
-        fprintf(audio_csv,"arrival_ms,samples,min_rms,max_rms\n");
+        churn_audio=getenv("BUTTERPOLLO_TEST_CHURN_AUDIO")!=NULL;
+        fprintf(audio_csv,"arrival_ms,samples,min_rms,max_rms%s\n",churn_audio?",min_channel_rms,max_channel_rms":"");
     }
     if(getenv("BUTTERPOLLO_TEST_AUDIO_RAW")){
         audio_raw=fopen(getenv("BUTTERPOLLO_TEST_AUDIO_RAW"),"wb");if(!audio_raw){perror("audio raw");return 2;}
@@ -662,9 +715,13 @@ int main(int argc,char**argv){
         if(idr_probe_count)poll_idr_probe(LiGetMicroseconds(),probe_started);
         wait_ms(100);
     }
-    double seconds=(clock_ms()-started)/1000.0;
+    double end_ms=clock_ms(),seconds=(end_ms-started)/1000.0;
     int premature=atomic_load(&ended)||(duration&&seconds<duration*0.98);
     LiStopConnection();
+    printf("RECEIVER_CLOCK start_ms=%.6f end_ms=%.6f\n",started,end_ms);
+    if(first_motion_sequence){
+        printf("FIRST_MOTION decoded_ms=%.6f wire_frame=%d render_frame=%u\n",first_motion_ms,first_motion_wire,first_motion_sequence);
+    }
     if(idr_probe_count){
         if(!summarize_idr_probe(stdout,idr_csv)){
             fprintf(stderr,"IDR probe incomplete: not every request received and decoded an IDR\n");atomic_fetch_add(&failures,1);

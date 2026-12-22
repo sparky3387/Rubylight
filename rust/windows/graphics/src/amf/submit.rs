@@ -1,12 +1,73 @@
 //! Encoder input: preparing and submitting a surface, the per-frame bitrate
 //! and frame cap, waiting for queue capacity, and re-encoding a cut as a
 //! keyframe.
-use super::repeat_cache::{CachedConverted, CachedTexture};
+use super::repeat_cache::{CachedConverted, CachedTexture, RepeatKey};
 use super::*;
 
 /// Queue-drain wait duration that triggers a slow-drain diagnostic (~one 120 Hz
 /// frame interval, catching VCN5 high-refresh backpressure stalls early).
 const SLOW_QUEUE_DRAIN: Duration = Duration::from_millis(8);
+/// The pre-existing queue-drain bound. Recovery/IDR frames keep it: they must
+/// go through, so blocking there is correct and expiry still fails the encode.
+pub(super) const QUEUE_DRAIN_LEGACY_BUDGET: Duration = Duration::from_millis(100);
+/// How long an ordinary submission may wait for queue capacity before it is
+/// shed instead: one negotiated frame interval (`1 s / fps`), clamped to
+/// [`QUERY_TIMEOUT`] below (one driver poll) and the legacy bound above.
+/// Derivation source: `Negotiated::fps_millihz`, the same rate `SetDuration`
+/// is written from; a zero rate (unreachable in a live config, which divides
+/// by it) falls back to the legacy bound.
+pub(super) fn capacity_wait_budget(fps_millihz: u32) -> Duration {
+    if fps_millihz == 0 {
+        return QUEUE_DRAIN_LEGACY_BUDGET;
+    }
+    let interval_ns = 1_000_000_000_000u64 / u64::from(fps_millihz);
+    Duration::from_nanos(interval_ns).clamp(QUERY_TIMEOUT, QUEUE_DRAIN_LEGACY_BUDGET)
+}
+/// A long-term reference repair is an inter frame, but the client cannot
+/// resume decoding until it arrives. Both queue waits must protect it.
+fn recovery_submission(idr: bool, ltr_repair: bool) -> bool {
+    idr || ltr_repair
+}
+/// An expired capacity wait may shed only an ordinary frame.
+pub(super) fn should_skip_submit(must_submit: bool, elapsed: Duration, budget: Duration) -> bool {
+    !must_submit && elapsed >= budget
+}
+/// Deadline for an `AMF_INPUT_FULL` wait, from the first full response: the
+/// same origin [`should_skip_submit`]'s elapsed is measured from. A deadline
+/// taken before the submit loop instead could expire while the frame had
+/// waited less than its budget since the first full response, firing the
+/// rebuild bail where shedding the frame was due.
+pub(super) fn input_full_deadline(
+    first_full: Instant,
+    must_submit: bool,
+    budget: Duration,
+) -> Instant {
+    first_full
+        + if must_submit {
+            QUEUE_DRAIN_LEGACY_BUDGET
+        } else {
+            budget
+        }
+}
+/// Whether a run of consecutive sheds has lasted long enough to be a stalled
+/// encoder rather than backpressure: `span` (first shed of the run to now)
+/// reaches the 2 s `UNRETURNED_AFTER` bound from `amf.rs`, the same bound
+/// after which an accepted frame still held by AMF is recovered as lost. A
+/// permanent stall whose output completes but whose inputs are never
+/// released would otherwise shed every frame as an empty success forever,
+/// never tripping `expire_unreturned` or the host stall watchdog; escalating
+/// here fails the encode so the existing host rebuild path fires instead.
+pub(super) fn skip_escalation_due(consecutive_skips: u64, span: Duration) -> bool {
+    consecutive_skips > 0 && span >= UNRETURNED_AFTER
+}
+/// Outcome of [`Encoder::wait_capacity`]: the queue drained, or an ordinary
+/// submission was shed before it was prepared (the encoder's reference chain
+/// only ever contains frames actually submitted, so shedding is safe). The
+/// carried output is whatever completed during the wait, either way.
+pub(super) enum CapacityWait {
+    Ready(Vec<Encoded>),
+    Skipped(Vec<Encoded>),
+}
 
 /// High-refresh (VCN5 / RDNA 4) encoder queue-drain telemetry accumulated
 /// around [`Encoder::wait_capacity`] and `SubmitInput` backpressure loops.
@@ -24,6 +85,16 @@ pub(super) struct QueueDrainTelemetry {
     pub(super) input_full_wait_us: u64,
     pub(super) max_input_full_wait_us: u64,
     pub(super) slow_drains: u64,
+    pub(super) capacity_skips: u64,
+    pub(super) input_full_skips: u64,
+    /// Sheds since the last SubmitInput acceptance; resets on acceptance.
+    pub(super) consecutive_skips: u64,
+    /// When the current run of consecutive sheds began (its first shed).
+    consecutive_skip_since: Option<Instant>,
+    /// When the previous shed happened: a shed after an idle gap at least
+    /// the escalation bound long starts a fresh run instead of inheriting
+    /// the pre-gap span (which would escalate on the first resumed frame).
+    last_consecutive_skip: Option<Instant>,
 }
 
 impl QueueDrainTelemetry {
@@ -58,6 +129,47 @@ impl QueueDrainTelemetry {
             self.slow_drains += 1;
         }
         slow
+    }
+
+    pub(super) fn record_capacity_skip(&mut self) {
+        self.capacity_skips = self.capacity_skips.saturating_add(1);
+        self.record_consecutive_skip(Instant::now());
+    }
+
+    pub(super) fn record_input_full_skip(&mut self) {
+        self.input_full_skips = self.input_full_skips.saturating_add(1);
+        self.record_consecutive_skip(Instant::now());
+    }
+
+    /// Extend the current run of consecutive sheds, starting it at `now` if
+    /// the last shed was already followed by a SubmitInput acceptance, or if
+    /// encoding was idle at least the escalation bound since the last shed
+    /// (a resumed stream must not escalate on its first shed from a span
+    /// accumulated before the gap).
+    pub(super) fn record_consecutive_skip(&mut self, now: Instant) {
+        let stale = self
+            .last_consecutive_skip
+            .is_some_and(|last| now.saturating_duration_since(last) >= UNRETURNED_AFTER);
+        if self.consecutive_skips == 0 || stale {
+            self.consecutive_skip_since = Some(now);
+            self.consecutive_skips = 1;
+        } else {
+            self.consecutive_skips = self.consecutive_skips.saturating_add(1);
+        }
+        self.last_consecutive_skip = Some(now);
+    }
+
+    /// SubmitInput accepted a frame: the stall run, if any, is over.
+    pub(super) fn record_submit_accepted(&mut self) {
+        self.consecutive_skips = 0;
+        self.consecutive_skip_since = None;
+        self.last_consecutive_skip = None;
+    }
+
+    /// How long the current run of consecutive sheds has spanned.
+    pub(super) fn consecutive_skip_span(&self, now: Instant) -> Duration {
+        self.consecutive_skip_since
+            .map_or(Duration::ZERO, |since| now.saturating_duration_since(since))
     }
 
     pub(super) fn total_wait_us(&self) -> u64 {
@@ -141,7 +253,7 @@ impl Encoder {
         })();
         let ltr_rejected = ltr.is_err();
         if let Err(error) = ltr {
-            tracing::warn!(%error,"AMF LTR surface rejected; requesting a larger IDR recovery frame");
+            tracing::warn!(%error,"AMF LTR surface rejected; requesting a larger IDR recovery frame. Disable amd_ltr_frames if this repeats");
             idr = true;
             plan = butterpollo_media_policy::ltr::References::disabled_keyframe_plan();
         }
@@ -207,7 +319,7 @@ impl Encoder {
                         static_wide(name).as_ptr(),
                         int(bits),
                     ));
-                    (result, Self::read_component(component, name))
+                    (result, Self::read_static_component(component, name))
                 }
             })
     }
@@ -230,11 +342,11 @@ impl Encoder {
         self.keyframe_cap.scale()
     }
     fn set_bitrate(&mut self, bitrate: u32) -> Result<()> {
-        let changed = bitrate != self.rate_control.requested();
         let component = self.component;
-        self.rate_control.update(
+        let updated = self.rate_control.update(
             self.codec,
             bitrate,
+            Instant::now(),
             &self.warnings,
             |name| {
                 // SAFETY: Self retains the component/runtime and its borrowed
@@ -276,9 +388,9 @@ impl Encoder {
                 }
             },
         );
-        if changed {
+        if updated {
             self.frame_cap
-                .observe(self.read(rate_control::frame_cap_name(self.codec)));
+                .observe(self.read_static(rate_control::frame_cap_name(self.codec)));
         }
         Ok(())
     }
@@ -289,16 +401,22 @@ impl Encoder {
     pub fn matches_capture_device(&self, image: &GpuImage) -> bool {
         self._device.device.as_raw() == image.gpu.device.as_raw()
     }
-    fn wait_capacity(&mut self) -> Result<Vec<Encoded>> {
+    fn wait_capacity(&mut self, must_submit: bool) -> Result<CapacityWait> {
         // Only a full queue waits: a poll blocks for the query timeout while a
         // frame is in flight, which delayed submitting the next frame.
         if self.in_flight.len() < AMF_SURFACE_LIMIT && self.ownership.retained() < AMF_SURFACE_LIMIT
         {
-            return Ok(Vec::new());
+            return Ok(CapacityWait::Ready(Vec::new()));
         }
+        let budget = capacity_wait_budget(self.config.fps_millihz());
         let mut output = Vec::new();
         let started = Instant::now();
-        let deadline = started + Duration::from_millis(100);
+        let deadline = started
+            + if must_submit {
+                QUEUE_DRAIN_LEGACY_BUDGET
+            } else {
+                budget
+            };
         let mut iterations = 0u64;
         while self.in_flight.len() >= AMF_SURFACE_LIMIT
             || self.ownership.retained() >= AMF_SURFACE_LIMIT
@@ -330,6 +448,36 @@ impl Encoder {
                 let _ = self
                     .drain_telemetry
                     .record_capacity_wait(elapsed, iterations);
+                if should_skip_submit(must_submit, elapsed, budget) {
+                    self.drain_telemetry.record_capacity_skip();
+                    let shed_span = self.drain_telemetry.consecutive_skip_span(Instant::now());
+                    if skip_escalation_due(self.drain_telemetry.consecutive_skips, shed_span) {
+                        tracing::warn!(
+                            wait_us = elapsed.as_micros() as u64,
+                            iterations,
+                            in_flight = self.in_flight.len(),
+                            retained,
+                            capacity_skips = self.drain_telemetry.capacity_skips,
+                            consecutive_skips = self.drain_telemetry.consecutive_skips,
+                            shed_us = shed_span.as_micros() as u64,
+                            "AMF submission shed too long; treating as stalled encoder"
+                        );
+                        bail!(
+                            "AMF submission shed for {:?}; treating as stalled encoder",
+                            shed_span
+                        );
+                    }
+                    tracing::warn!(
+                        wait_us = elapsed.as_micros() as u64,
+                        iterations,
+                        in_flight = self.in_flight.len(),
+                        retained,
+                        capacity_skips = self.drain_telemetry.capacity_skips,
+                        consecutive_skips = self.drain_telemetry.consecutive_skips,
+                        "AMF queue full; skipping frame submission instead of blocking the stream thread"
+                    );
+                    return Ok(CapacityWait::Skipped(output));
+                }
                 tracing::warn!(
                     wait_us = elapsed.as_micros() as u64,
                     iterations,
@@ -371,7 +519,7 @@ impl Encoder {
                 "slow AMF queue-drain wait in wait_capacity"
             );
         }
-        Ok(output)
+        Ok(CapacityWait::Ready(output))
     }
     /// Submit `cut`'s converted input again as a keyframe, in place of the
     /// inter frame AMF made of it ([`reencodes_cut`]). The keyframe takes the
@@ -395,7 +543,7 @@ impl Encoder {
         // texture the submission kept, which no later conversion has reused.
         unsafe {
             let v = &*(*surface.0).pVtbl;
-            check((v.SetCrop.unwrap())(
+            check((slot(v.SetCrop, "surface SetCrop")?)(
                 surface.0,
                 0,
                 0,
@@ -403,8 +551,8 @@ impl Encoder {
                 self.config.coded_size().1 as i32,
             ))
             .context("AMF native surface crop")?;
-            (v.SetPts.unwrap())(surface.0, cut.pts);
-            (v.SetDuration.unwrap())(
+            (slot(v.SetPts, "surface SetPts")?)(surface.0, cut.pts);
+            (slot(v.SetDuration, "surface SetDuration")?)(
                 surface.0,
                 10_000_000_000 / i64::from(self.config.fps_millihz()),
             );
@@ -427,7 +575,10 @@ impl Encoder {
             }
             acknowledge_keyframe(true, result, &mut self.recover, &mut self.hdr_metadata);
             let accepted = Instant::now();
-            self.last_accepted = Some(accepted);
+            // This replaces an earlier picture. A capacity poll may do this
+            // while the new input is still waiting and may yet be shed.
+            // Keep the new-picture stamp unchanged for the host's retry check.
+            self.drain_telemetry.record_submit_accepted();
             self.in_flight.push_back(Submission {
                 pts: cut.pts,
                 // From the first submission: the frame's encode time counts both.
@@ -466,7 +617,27 @@ impl Encoder {
     ) -> Result<Vec<Encoded>> {
         let started = Instant::now();
         let repeat = std::mem::take(&mut self.repeat);
-        let mut output = self.wait_capacity()?;
+        // Snapshot of the recovery state for the capacity wait: a recovery
+        // frame must never be shed. The authoritative resolution below still
+        // runs after the wait; a recovery raised by the wait's own polls
+        // (an unreturned frame) then applies to the next frame instead of
+        // this shed one, never to a frame already encoded.
+        let needs_idr = idr
+            || self.hdr_metadata.needs_idr()
+            || self.recover
+            || self.references.needs_idr_rollover(self.index as u64 + 1);
+        let must_submit = recovery_submission(needs_idr, self.invalidation_pending());
+        let mut output = match self.wait_capacity(must_submit)? {
+            CapacityWait::Ready(output) => output,
+            // Shed before anything was prepared: index, references and the
+            // backlog are untouched, so the next frame reuses this frame's
+            // number. Returning the drained output is the same success the
+            // caller already sees for a frame still in flight.
+            CapacityWait::Skipped(output) => {
+                self.repeat = repeat;
+                return Ok(output);
+            }
+        };
         let rollover_idr = !idr
             && !self.hdr_metadata.needs_idr()
             && !self.recover
@@ -482,7 +653,15 @@ impl Encoder {
             bail!("GPU frame and encoder must use the same D3D11 device");
         }
         let source = (image.width, image.height, image.pixel);
-        let constants = crate::gpu_color::frame_constants(&self.config, image, self.luminance);
+        let display_in_hdr = image.gpu.display_in_hdr();
+        let hdr_max_nits =
+            crate::gpu_color::source_max_nits(self.config.sdr_tone_map && !self.config.hdr, image);
+        let repeat_key = RepeatKey {
+            source,
+            luminance: [self.luminance[0].to_bits(), self.luminance[1].to_bits()],
+            display_in_hdr,
+            hdr_max_nits,
+        };
         let cacheable =
             self.overlay.is_none() && self.focus.settings.is_none() && self.focus.fixed.is_none();
         let mut reused = false;
@@ -491,7 +670,7 @@ impl Encoder {
             && self
                 .last_converted
                 .as_ref()
-                .is_some_and(|cached| cached.matches(image, &constants, repeat))
+                .is_some_and(|cached| cached.matches(image, repeat_key, repeat))
         {
             match (
                 &self.last_converted.as_ref().unwrap().texture,
@@ -524,6 +703,13 @@ impl Encoder {
             }
             cached
         } else {
+            let constants = crate::gpu_color::frame_constants_for(
+                &self.config,
+                image,
+                self.luminance,
+                display_in_hdr,
+                hdr_max_nits,
+            );
             // Release any previously cached target back to the pool before converting.
             self.last_converted = None;
             if let Some(input) = self.compute.as_mut() {
@@ -596,7 +782,7 @@ impl Encoder {
         // reference, while self keeps the component, context and runtime alive.
         unsafe {
             let v = &*(*surface.0).pVtbl;
-            check((v.SetCrop.unwrap())(
+            check(slot(v.SetCrop, "surface SetCrop")?(
                 surface.0,
                 0,
                 0,
@@ -604,12 +790,20 @@ impl Encoder {
                 self.config.coded_size().1 as i32,
             ))
             .context("AMF native surface crop")?;
-            (v.SetPts.unwrap())(surface.0, self.index);
-            (v.SetDuration.unwrap())(
+            slot(v.SetPts, "surface SetPts")?(surface.0, self.index);
+            slot(v.SetDuration, "surface SetDuration")?(
                 surface.0,
                 10_000_000_000 / i64::from(self.config.fps_millihz()),
             );
             let (plan, idr) = self.prepare_surface(surface.0, idr)?;
+            // Polling may have changed the reference chain, and preparation
+            // can turn a rejected LTR request into an IDR.
+            let must_submit = recovery_submission(idr, plan.after_invalidation);
+            // Taken before attachment: if SubmitInput sheds this frame, its
+            // focus effects are undone below, so the next frame at this same
+            // index does not inherit a discarded frame's settle count, map
+            // marks or queued ask.
+            let focus_undo = self.focus.undo_snapshot();
             self.attach_focus(surface.0, idr, plan.after_invalidation, conversion)?;
             // Disable off-thread extraction BEFORE `SubmitInput` so a mid-stream focus activation
             // cannot race with `amf-output` extracting and releasing the raw `AMFBuffer`.
@@ -618,7 +812,11 @@ impl Encoder {
             {
                 thread.set_extract(false);
             }
-            let deadline = Instant::now() + Duration::from_millis(100);
+            let budget = capacity_wait_budget(self.config.fps_millihz());
+            // The deadline starts at the first INPUT_FULL response (see
+            // `input_full_deadline`), not here: the wait being budgeted is
+            // the one from that response.
+            let mut full_deadline: Option<Instant> = None;
             let mut full_retries = 0u64;
             let mut full_started: Option<Instant> = None;
             loop {
@@ -652,6 +850,8 @@ impl Encoder {
                 self.input_full += 1;
                 full_retries += 1;
                 let wait_started = *full_started.get_or_insert_with(Instant::now);
+                let deadline = *full_deadline
+                    .get_or_insert_with(|| input_full_deadline(wait_started, must_submit, budget));
                 // This input's references are planned: a re-encode now would
                 // drop the ones it may name.
                 self.preparing = true;
@@ -659,13 +859,51 @@ impl Encoder {
                 let polled = self.poll_now();
                 self.preparing = false;
                 let polled = polled?;
-                let nothing = polled.is_empty();
                 output.extend(polled);
                 if Instant::now() >= deadline {
                     let elapsed = wait_started.elapsed();
                     let _ = self
                         .drain_telemetry
                         .record_input_full_wait(elapsed, full_retries);
+                    if should_skip_submit(must_submit, elapsed, budget) {
+                        // Nothing was accepted: `references.accepted`, the
+                        // backlog and `index` below all stay untouched, and
+                        // the surface drops unsubmitted as on any early
+                        // error return above. The prepared plan named only
+                        // already-submitted references, which stay valid.
+                        // Focus was attached before the loop, so its effects
+                        // for this discarded frame are undone explicitly:
+                        // its settle count, map marks and queued ask must
+                        // not carry into the next frame at this same index.
+                        self.focus.undo_frame(focus_undo, self.index);
+                        self.drain_telemetry.record_input_full_skip();
+                        let shed_span = self.drain_telemetry.consecutive_skip_span(Instant::now());
+                        if skip_escalation_due(self.drain_telemetry.consecutive_skips, shed_span) {
+                            tracing::warn!(
+                                wait_us = elapsed.as_micros() as u64,
+                                retries = full_retries,
+                                in_flight = self.in_flight.len(),
+                                input_full_skips = self.drain_telemetry.input_full_skips,
+                                consecutive_skips = self.drain_telemetry.consecutive_skips,
+                                shed_us = shed_span.as_micros() as u64,
+                                "AMF submission shed too long; treating as stalled encoder"
+                            );
+                            bail!(
+                                "AMF submission shed for {:?}; treating as stalled encoder",
+                                shed_span
+                            );
+                        }
+                        tracing::warn!(
+                            wait_us = elapsed.as_micros() as u64,
+                            retries = full_retries,
+                            in_flight = self.in_flight.len(),
+                            input_full_skips = self.drain_telemetry.input_full_skips,
+                            consecutive_skips = self.drain_telemetry.consecutive_skips,
+                            "AMF SubmitInput queue full; skipping frame submission instead of blocking the stream thread"
+                        );
+                        self.repeat = repeat;
+                        return Ok(output);
+                    }
                     tracing::warn!(
                         wait_us = elapsed.as_micros() as u64,
                         retries = full_retries,
@@ -674,28 +912,34 @@ impl Encoder {
                     );
                     bail!("AMF GPU input queue failed to drain");
                 }
+                // Every branch waits briefly instead of re-polling at once:
+                // a progress-making poll used to yield and immediately ask
+                // again, spinning while the GPU was saturated. The wait is
+                // the remaining query timeout, bounded by the drain deadline
+                // and ending early on the output thread's ready event.
+                let remaining = deadline.saturating_duration_since(Instant::now());
                 match &self.output_thread {
                     // A query that blocked used to pace this loop.
-                    Some(thread) if nothing => thread.wait(QUERY_TIMEOUT),
+                    Some(thread) => thread.wait(remaining.min(QUERY_TIMEOUT)),
                     // As in `wait_capacity`: a driver that ignores QueryTimeout
                     // would otherwise spin a core while the GPU is saturated.
-                    None if nothing => {
+                    None => {
                         let pause = QUERY_TIMEOUT
                             .saturating_sub(queried.elapsed())
-                            .min(deadline.saturating_duration_since(Instant::now()));
+                            .min(remaining);
                         if !pause.is_zero() {
                             std::thread::sleep(pause);
                         }
                     }
-                    _ => std::thread::yield_now(),
                 }
             }
             // Compute keeps the capture until conversion completes; graphics
             // still retains it until the encoder returns its output.
             let accepted = Instant::now();
             self.last_accepted = Some(accepted);
+            self.drain_telemetry.record_submit_accepted();
             if let Some(texture) = to_cache {
-                self.last_converted = Some(CachedConverted::new(image, constants, texture));
+                self.last_converted = Some(CachedConverted::new(image, repeat_key, texture));
             }
             self.in_flight.push_back(Submission {
                 pts: self.index,
@@ -777,5 +1021,189 @@ mod queue_drain_tests {
         assert_eq!(t.total_wait_us(), 22_200);
         assert_eq!(t.max_wait_us(), 12_000);
         assert_eq!(t.slow_drains, 2);
+    }
+
+    #[test]
+    fn capacity_wait_budget_is_one_frame_interval_clamped() {
+        // 60 Hz: 1e12 ns / 60_000 millihz, unclamped.
+        assert_eq!(
+            capacity_wait_budget(60_000),
+            Duration::from_nanos(16_666_666)
+        );
+        // 240 Hz (VCN5 high-refresh).
+        assert_eq!(
+            capacity_wait_budget(240_000),
+            Duration::from_nanos(4_166_666)
+        );
+        // No negotiated rate: the legacy bound.
+        assert_eq!(capacity_wait_budget(0), QUEUE_DRAIN_LEGACY_BUDGET);
+        // 1 fps would wait a second: capped at the legacy bound.
+        assert_eq!(capacity_wait_budget(1_000), QUEUE_DRAIN_LEGACY_BUDGET);
+        // 10 kHz would expire before one driver poll: floored at one poll.
+        assert_eq!(capacity_wait_budget(10_000_000), QUERY_TIMEOUT);
+    }
+
+    #[test]
+    fn should_skip_submit_never_sheds_an_idr() {
+        let budget = Duration::from_millis(16);
+        // An IDR/recovery frame blocks to the legacy bound, however long.
+        assert!(!should_skip_submit(true, Duration::from_secs(1), budget));
+        assert!(!should_skip_submit(true, budget, budget));
+        // An ordinary frame is shed only once the budget has elapsed.
+        assert!(!should_skip_submit(
+            false,
+            Duration::from_millis(15),
+            budget
+        ));
+        assert!(should_skip_submit(false, budget, budget));
+        assert!(should_skip_submit(
+            false,
+            Duration::from_millis(100),
+            budget
+        ));
+    }
+
+    #[test]
+    fn both_queue_waits_protect_a_non_idr_ltr_repair_until_accepted() {
+        use butterpollo_media_policy::ltr::{Counter, References};
+
+        let mut references = References::new(2, Counter::Explicit);
+        references.accepted(1, &references.plan(1, true));
+        references.accepted(2, &references.plan(2, false));
+        assert!(references.invalidate(2, 2));
+        let pending = recovery_submission(false, references.invalidation_pending());
+        let repair = references.plan(3, false);
+        assert!(repair.reference.is_some());
+        let prepared = recovery_submission(false, repair.after_invalidation);
+        let start = Instant::now();
+        let budget = capacity_wait_budget(120_000);
+        assert!(!should_skip_submit(pending, budget, budget));
+        assert_eq!(
+            input_full_deadline(start, prepared, budget),
+            start + QUEUE_DRAIN_LEGACY_BUDGET
+        );
+        assert!(!should_skip_submit(
+            prepared,
+            QUEUE_DRAIN_LEGACY_BUDGET,
+            budget
+        ));
+
+        references.accepted(3, &repair);
+        let ordinary = recovery_submission(false, references.invalidation_pending());
+        assert!(should_skip_submit(ordinary, budget, budget));
+    }
+
+    #[test]
+    fn input_full_deadline_starts_at_the_first_full_response() {
+        let budget = Duration::from_millis(16);
+        let attempt = Instant::now();
+        let first_full = attempt + Duration::from_millis(10);
+        // The deadline is the budget from the first INPUT_FULL response...
+        let deadline = input_full_deadline(first_full, false, budget);
+        assert_eq!(deadline, first_full + budget);
+        // ...so at the deadline the frame has waited exactly its budget
+        // since that response and sheds. A deadline taken at the attempt
+        // would have expired while the frame had waited only part of its
+        // budget since the first full response, and the elapsed comparison
+        // then bailed (rebuild) instead of shedding.
+        assert!(should_skip_submit(
+            false,
+            deadline.duration_since(first_full),
+            budget
+        ));
+        let attempt_deadline = attempt + budget;
+        assert!(attempt_deadline < deadline);
+        assert!(!should_skip_submit(
+            false,
+            attempt_deadline.duration_since(first_full),
+            budget
+        ));
+        // An IDR keeps the legacy bound, from the same origin.
+        assert_eq!(
+            input_full_deadline(first_full, true, budget),
+            first_full + QUEUE_DRAIN_LEGACY_BUDGET
+        );
+    }
+
+    #[test]
+    fn queue_drain_telemetry_counts_capacity_and_input_full_skips() {
+        let mut t = QueueDrainTelemetry::default();
+        assert_eq!(t.capacity_skips, 0);
+        assert_eq!(t.input_full_skips, 0);
+
+        t.record_capacity_skip();
+        t.record_capacity_skip();
+        t.record_input_full_skip();
+        assert_eq!(t.capacity_skips, 2);
+        assert_eq!(t.input_full_skips, 1);
+        // Both shed paths also extend the consecutive-shed run...
+        assert_eq!(t.consecutive_skips, 3);
+        // ...which a SubmitInput acceptance resets.
+        t.record_submit_accepted();
+        assert_eq!(t.consecutive_skips, 0);
+    }
+
+    #[test]
+    fn skip_escalation_due_only_after_bound_of_consecutive_sheds() {
+        // The bound is the existing unreturned-frame bound from amf.rs.
+        assert_eq!(UNRETURNED_AFTER, Duration::from_secs(2));
+        // (a) Below the bound a shed stays a shed, however many came before.
+        assert!(!skip_escalation_due(1, Duration::ZERO));
+        assert!(!skip_escalation_due(120, Duration::from_millis(1_999)));
+        // No run in progress never escalates.
+        assert!(!skip_escalation_due(0, Duration::from_secs(60)));
+        // (b) At or past the bound the run is a stalled encoder: escalate.
+        assert!(skip_escalation_due(1, Duration::from_secs(2)));
+        assert!(skip_escalation_due(12, Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn consecutive_skip_run_spans_from_first_shed_and_resets_on_accept() {
+        let mut t = QueueDrainTelemetry::default();
+        let start = Instant::now();
+        t.record_consecutive_skip(start);
+        t.record_consecutive_skip(start + Duration::from_millis(500));
+        assert_eq!(t.consecutive_skips, 2);
+        // (c) The span counts from the run's first shed, and below the bound
+        // completion of output alone (in_flight empty) never escalates.
+        let mid = start + Duration::from_millis(500);
+        assert_eq!(t.consecutive_skip_span(mid), Duration::from_millis(500));
+        assert!(!skip_escalation_due(
+            t.consecutive_skips,
+            t.consecutive_skip_span(mid)
+        ));
+        let bound = start + UNRETURNED_AFTER;
+        assert!(skip_escalation_due(
+            t.consecutive_skips,
+            t.consecutive_skip_span(bound)
+        ));
+        // Acceptance resets the run; the next shed starts a fresh span.
+        t.record_submit_accepted();
+        assert_eq!(t.consecutive_skips, 0);
+        assert_eq!(t.consecutive_skip_span(bound), Duration::ZERO);
+        t.record_consecutive_skip(bound);
+        assert_eq!(t.consecutive_skips, 1);
+        assert_eq!(
+            t.consecutive_skip_span(bound + Duration::from_millis(100)),
+            Duration::from_millis(100)
+        );
+    }
+
+    #[test]
+    fn idle_gap_restarts_the_skip_run() {
+        // A shed, then encoding idle past the bound, then a resumed-stream
+        // shed: the resumed shed starts a fresh run instead of escalating
+        // immediately on the pre-gap span.
+        let mut t = QueueDrainTelemetry::default();
+        let start = Instant::now();
+        t.record_consecutive_skip(start);
+        let resumed = start + Duration::from_secs(10);
+        t.record_consecutive_skip(resumed);
+        assert_eq!(t.consecutive_skips, 1);
+        assert_eq!(t.consecutive_skip_span(resumed), Duration::ZERO);
+        assert!(!skip_escalation_due(
+            t.consecutive_skips,
+            t.consecutive_skip_span(resumed)
+        ));
     }
 }

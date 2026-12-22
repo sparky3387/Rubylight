@@ -8,7 +8,7 @@ use axum::{
 };
 use base64::Engine;
 use butterpollo_session::{state, state::App};
-use butterpollo_stream::state::Shared;
+use butterpollo_stream::{library::legacy_cleanup, state::Shared};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 
@@ -19,6 +19,9 @@ pub(super) fn handle(h: &Shared, method: &str, path: &str, data: &Value) -> anyh
     Ok(match (method, path) {
         ("GET", "/api/apps") => {
             let mut d = h.app_document.read().unwrap().clone();
+            if let Some(fields) = d.as_object_mut() {
+                fields.remove(legacy_cleanup::PENDING);
+            }
             d["apps"] = apps_with_install_state(h)?;
             d["status"] = json!(true);
             d
@@ -57,10 +60,6 @@ pub(super) fn handle(h: &Shared, method: &str, path: &str, data: &Value) -> anyh
             let uuid = app.extra["uuid"].clone();
             let mut apps = h.apps.write().unwrap();
             let mut next = apps.clone();
-            butterpollo_stream::neural::keep_key(
-                next.iter().find(|a| a.extra.get("uuid") == Some(&uuid)),
-                &mut app,
-            );
             // Only a sync stamps an app. A synced app saved here becomes the user's, so no sync
             // renames or removes it again.
             app.extra.remove(butterpollo_session::library::SYNCED_BY);
@@ -80,6 +79,12 @@ pub(super) fn handle(h: &Shared, method: &str, path: &str, data: &Value) -> anyh
                 app = serde_json::from_value(value)?;
             }
             if let Some(i) = next.iter().position(|a| a.extra.get("uuid") == Some(&uuid)) {
+                // Pending removal records are host-owned. Never accept them from an editor.
+                for (key, _) in legacy_cleanup::RECORDS {
+                    if let Some(record) = next[i].extra.get(key) {
+                        app.extra.insert(key.into(), record.clone());
+                    }
+                }
                 next[i] = app;
             } else {
                 next.push(app);
@@ -109,7 +114,7 @@ pub(super) fn handle(h: &Shared, method: &str, path: &str, data: &Value) -> anyh
                 None => vec![text("uuid")],
             };
             let deleted = delete_apps(h, &ids)?;
-            json!({"status":true,"deleted":deleted.count,"kept":deleted.kept})
+            json!({"status":true,"deleted":deleted,"kept":[]})
         }
         ("POST", "/api/apps/reorder") => {
             let order = data["order"]
@@ -214,15 +219,18 @@ pub(super) async fn upload_cover(h: &Shared, data: &Value) -> Response {
         }
         if let Some(data) = data.get("data").and_then(Value::as_str) {
             // The request body limit bounds the size.
-            let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
-            if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-                anyhow::bail!("cover must be PNG");
-            }
+            let encoded = data.to_owned();
             let path = h.directory.join("covers").join(format!("{key}.png"));
             let written = path.clone();
-            tokio::task::spawn_blocking(move || state::atomic_write(&written, &bytes))
-                .await
-                .map_err(anyhow::Error::from)??;
+            tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+                let bytes = base64::engine::general_purpose::STANDARD.decode(&encoded)?;
+                if bytes.len() < 24 || !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    anyhow::bail!("cover must be PNG");
+                }
+                state::atomic_write(&written, &bytes)
+            })
+            .await
+            .map_err(anyhow::Error::from)??;
             return Ok(json!({"status":true,"path":path}));
         }
         let url = url::Url::parse(text("url"))?;
@@ -545,8 +553,7 @@ pub(super) async fn icon(h: &Shared, id: &str, headers: &HeaderMap) -> Response 
     .unwrap_or_else(|| StatusCode::NOT_FOUND.into_response())
 }
 
-/// Blocks a worker, not the web server: a game it drops loses Neural
-/// Rendering, which runs a helper process for each.
+/// Runs off the web server worker so library updates and disk saves never block HTTP threads.
 pub(super) async fn purge_autosync(h: &Shared) -> Response {
     let h = h.clone();
     let purged = tokio::task::spawn_blocking(move || {
@@ -599,27 +606,10 @@ pub(super) async fn cover(h: &Shared, path: &str, headers: &HeaderMap) -> Respon
 /// The most apps one delete takes.
 const MOST_DELETED: usize = 10_000;
 
-/// What a delete did: how many apps went, and the ones kept because Neural Rendering could
-/// not be taken out of their folder (`{"name", "error"}`).
-#[derive(Debug)]
-struct Deleted {
-    count: usize,
-    kept: Vec<Value>,
-}
-
 /// Deletes the apps with these uuids or ids in one save. An id that matches nothing is
 /// skipped (a sync may have dropped its uninstalled game meanwhile); none matching is an
 /// error.
-fn delete_apps(h: &Shared, ids: &[&str]) -> anyhow::Result<Deleted> {
-    delete_apps_with(h, ids, butterpollo_stream::neural::Removing::remove_mod)
-}
-
-/// [`delete_apps`] with the Neural Rendering removal given, so a test can fail one.
-fn delete_apps_with(
-    h: &Shared,
-    ids: &[&str],
-    remove_mod: impl Fn(&butterpollo_stream::neural::Removing, &App) -> anyhow::Result<()>,
-) -> anyhow::Result<Deleted> {
+fn delete_apps(h: &Shared, ids: &[&str]) -> anyhow::Result<usize> {
     if ids.is_empty() {
         anyhow::bail!("Select at least one app.");
     }
@@ -627,12 +617,6 @@ fn delete_apps_with(
         anyhow::bail!("at most {MOST_DELETED} apps can be deleted at once");
     }
     let wanted: HashSet<&str> = ids.iter().copied().collect();
-    let key = |a: &App| {
-        a.extra
-            .get("uuid")
-            .and_then(Value::as_str)
-            .map_or_else(|| a.id().to_string(), str::to_owned)
-    };
     let matches = |a: &App| {
         a.extra
             .get("uuid")
@@ -640,46 +624,12 @@ fn delete_apps_with(
             .is_some_and(|uuid| wanted.contains(uuid))
             || wanted.contains(a.id().to_string().as_str())
     };
-    // Before the apps are locked: the removal runs a helper process.
-    let doomed: Vec<App> = h
-        .apps
-        .read()
-        .unwrap()
-        .iter()
-        .filter(|a| matches(a))
-        .cloned()
-        .collect();
-    if doomed.is_empty() {
-        anyhow::bail!("application not found");
-    }
-    // Every app's Neural Rendering slot first, each held until the app is gone: one that is
-    // busy refuses the delete before any mod is taken out.
-    let removing = doomed
-        .iter()
-        .map(|app| butterpollo_stream::neural::reserve(h, app))
-        .collect::<anyhow::Result<Vec<_>>>()?;
-    // An app whose mod stays in its folder stays in the library, the others still go.
-    let mut failed = HashSet::new();
-    let mut kept = vec![];
-    let mut first_error = None;
-    for (app, slot) in doomed.iter().zip(&removing) {
-        if let Err(error) = remove_mod(slot, app) {
-            failed.insert(key(app));
-            kept.push(json!({"name": app.name, "error": format!("{error:#}")}));
-            first_error.get_or_insert(error);
-        }
-    }
-    if failed.len() == doomed.len()
-        && let Some(error) = first_error
-    {
-        return Err(error);
-    }
     let mut apps = h.apps.write().unwrap();
     let mut next = apps.clone();
     let before = next.len();
     let mut deleted = vec![];
     next.retain(|a| {
-        let keep = !matches(a) || failed.contains(&key(a));
+        let keep = !matches(a);
         if !keep {
             deleted.push(serde_json::to_value(a));
         }
@@ -693,6 +643,10 @@ fn delete_apps_with(
     // A deleted game stays deleted: no sync adds it again until an import or a restore
     // brings it back.
     let count = deleted.len();
+    let deleted_apps: Vec<Value> = deleted
+        .iter()
+        .filter_map(|app| app.as_ref().ok().cloned())
+        .collect();
     for app in deleted {
         butterpollo_stream::library::dismiss(&mut doc, &app?);
     }
@@ -702,7 +656,11 @@ fn delete_apps_with(
     *h.app_document.write().unwrap() = doc;
     h.config_version
         .fetch_add(1, std::sync::atomic::Ordering::Release);
-    Ok(Deleted { count, kept })
+    // The deleted apps' converted covers go with them (the library sweep's rules,
+    // with the apps write lock released first).
+    drop(apps);
+    butterpollo_stream::library::cleanup_deleted_covers(h, &deleted_apps);
+    Ok(count)
 }
 
 pub(super) async fn library(h: &Shared, method: &Method, action: &str, data: &Value) -> Response {
@@ -776,6 +734,11 @@ fn apps_with_install_state(h: &Shared) -> anyhow::Result<Value> {
     let mut values = Vec::with_capacity(apps.len());
     for app in apps.iter() {
         let mut value = serde_json::to_value(app)?;
+        if let Some(fields) = value.as_object_mut() {
+            for (key, _) in legacy_cleanup::RECORDS {
+                fields.remove(key);
+            }
+        }
         if scan
             .as_ref()
             .and_then(|scan| butterpollo_session::native::installed(app, scan))
@@ -826,60 +789,41 @@ fn validate_cover_style(
     Ok(())
 }
 
+#[test]
+fn editing_an_offline_app_keeps_only_the_hosts_pending_record() {
+    use butterpollo_stream::state::test_support::Fixture;
+    let profile = Fixture::profile();
+    let path = profile.join("apps.json");
+    let (key, _) = legacy_cleanup::RECORDS[0];
+    let record = json!({
+        "exe": profile.join("offline/game.exe"),
+        "proxy": "dxgi.dll", "release":"old"
+    });
+    state::write_json(
+        &path,
+        &json!({"apps":[{"name":"Game", "uuid":"game", (key):record}]}),
+    )
+    .unwrap();
+    let f = Fixture::load(profile);
+    let load = || state::load_json(&path, Value::Null).unwrap();
+    assert_eq!(load()["apps"][0][key], record);
+    let listed = handle(&f.host, "GET", "/api/apps", &Value::Null).unwrap();
+    assert!(listed.get(legacy_cleanup::PENDING).is_none());
+    assert!(listed["apps"][0].get(key).is_none());
+    handle(
+        &f.host,
+        "POST",
+        "/api/apps",
+        &json!({
+            "name":"Edited", "uuid":"game", (key):{"exe":"other.exe"}
+        }),
+    )
+    .unwrap();
+    let saved = load();
+    assert_eq!(saved["apps"][0][key], record);
+    assert_eq!(saved["apps"][0]["name"], "Edited");
+    assert_eq!(saved[legacy_cleanup::PENDING][0][key], record);
+}
+
 #[cfg(test)]
 mod tests;
-
-#[cfg(test)]
-mod image_mime_tests {
-    use super::{StatusCode, header, read_image, sniff_image_mime};
-
-    #[test]
-    fn sniff_image_mime_detects_png_jpeg_and_webp_and_rejects_other_bytes() {
-        assert_eq!(
-            sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"),
-            Some("image/png")
-        );
-        assert_eq!(
-            sniff_image_mime(b"\xff\xd8\xff\xe0jpeg"),
-            Some("image/jpeg")
-        );
-        assert_eq!(
-            sniff_image_mime(b"RIFF\x12\x00\x00\x00WEBPVP8 "),
-            Some("image/webp")
-        );
-        assert_eq!(sniff_image_mime(b"fallback"), None);
-        assert_eq!(sniff_image_mime(b"<svg></svg>"), None);
-        assert_eq!(sniff_image_mime(b""), None);
-    }
-
-    #[test]
-    fn read_image_enforces_size_limit_and_rejects_non_image_magic() {
-        let dir =
-            std::env::temp_dir().join(format!("rubylight-read-image-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let png = dir.join("icon.png");
-        let png_bytes = b"\x89PNG\r\n\x1a\n01234567";
-        std::fs::write(&png, png_bytes).unwrap();
-        let resp = read_image(&png, png_bytes.len() as u64, None).unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
-        assert!(read_image(&png, (png_bytes.len() - 1) as u64, None).is_none());
-
-        let jpeg = dir.join("icon.jpg");
-        std::fs::write(&jpeg, b"\xff\xd8\xff\xe0body").unwrap();
-        let resp = read_image(&jpeg, 64, None).unwrap();
-        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
-
-        let webp = dir.join("icon.webp");
-        std::fs::write(&webp, b"RIFF\x04\x00\x00\x00WEBPVP8 ").unwrap();
-        let resp = read_image(&webp, 64, None).unwrap();
-        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/webp");
-
-        let html = dir.join("fake.png");
-        std::fs::write(&html, b"<html>not an image</html>").unwrap();
-        assert!(read_image(&html, 64, None).is_none());
-
-        std::fs::remove_dir_all(&dir).unwrap();
-    }
-}

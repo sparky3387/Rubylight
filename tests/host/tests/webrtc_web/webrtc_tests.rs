@@ -59,7 +59,7 @@ fn configure(f: &Fixture, settings: Value) {
 fn page(s: &SignIn) -> Vec<(&'static str, String)> {
     vec![
         ("cookie", format!("__Host-apollo_session={}", s.access)),
-        ("origin", "https://test".into()),
+        ("origin", "https://localhost".into()),
         (
             "sec-websocket-protocol",
             format!("rubylight.signal.v2, csrf.{}", s.csrf),
@@ -87,7 +87,7 @@ async fn attempt(
 ) -> (StatusCode, String) {
     let mut request = Request::builder()
         .uri("/api/webrtc/signal")
-        .header(header::HOST, "test")
+        .header(header::HOST, "localhost")
         .header(header::CONNECTION, "upgrade")
         .header(header::UPGRADE, "websocket")
         .header(header::SEC_WEBSOCKET_VERSION, "13")
@@ -206,7 +206,7 @@ async fn the_stream_socket_needs_the_consoles_origin_and_csrf_token() {
         ),
         (
             "plain http",
-            changed(&s, "origin", Some("http://test")),
+            changed(&s, "origin", Some("http://localhost")),
             StatusCode::FORBIDDEN,
         ),
         (
@@ -366,7 +366,7 @@ async fn refused(address: SocketAddr, s: &SignIn) -> String {
     let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
     stream
         .write_all(
-            format!("GET /api/webrtc/signal HTTP/1.1\r\nHost: test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{headers}\r\n")
+            format!("GET /api/webrtc/signal HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n{headers}\r\n")
                 .as_bytes(),
         )
         .await

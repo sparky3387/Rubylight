@@ -1,0 +1,85 @@
+name: Retry unavailable Apple release runners
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+
+# Read only GitHub's run metadata. Never check out the triggering ref or load its artifacts.
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      github.event.workflow_run.path == '.github/workflows/release.yml' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Retry only jobs that GitHub could not assign to a Mac
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import re
+          import subprocess
+          from pathlib import Path
+
+          run = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
+          ref = run["head_branch"] or ""
+          version_tag = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?")
+          tag = version_tag.fullmatch(ref)
+          is_rc = bool(tag and tag.group(1))
+          if not ((run["event"] == "workflow_dispatch" and (ref == "main" or is_rc)) or
+                  (run["event"] == "push" and tag and not is_rc)):
+              raise SystemExit(0)
+
+          def api(path, *args):
+              url = f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"
+              response = subprocess.check_output(["gh", "api", url, *args])
+              return json.loads(response) if response else None
+
+          # GitHub can fail to assign both macOS and iOS runners in the same attempt.
+          # Only retry when every unsuccessful job was waiting for a runner.
+          path = f"actions/runs/{run['id']}"
+          result = api(f"{path}/jobs?per_page=100")
+          jobs = result["jobs"]
+          if len(jobs) != result["total_count"] or not any(
+              j["name"] == "release" and j["conclusion"] == "skipped" for j in jobs
+          ):
+              raise SystemExit(0)
+          failed = [j for j in jobs if j["conclusion"] not in ("success", "skipped")]
+          if not failed:
+              raise SystemExit(0)
+          for job in failed:
+              if (job["conclusion"] != "cancelled" or job["runner_name"] or job["steps"]
+                      or not any(label.startswith(("macos-", "xcode-")) for label in job["labels"])):
+                  raise SystemExit(0)
+              annotations = api(f"check-runs/{job['id']}/annotations")
+              if not any(a["message"].startswith("The job was not acquired by Runner of type hosted")
+                         for a in annotations):
+                  raise SystemExit(0)
+
+          if is_rc:
+              # rc.yml cancels older builds, but a completed failure can still have a
+              # pending retry. Ignore main dry runs and fail closed if this run aged out.
+              recent = api("actions/workflows/release.yml/runs?per_page=100")["workflow_runs"]
+              latest = max((r for r in recent if version_tag.fullmatch(r["head_branch"] or "")),
+                           key=lambda r: r["run_number"], default=None)
+              if not latest or latest["id"] != run["id"]:
+                  raise SystemExit(0)
+
+          # Don't race a maintainer's rerun or replay an old completion event.
+          current = api(path)
+          if current["run_attempt"] != run["run_attempt"] or current["conclusion"] != "failure":
+              raise SystemExit(0)
+          if run["run_attempt"] >= 4:
+              print(f"::warning::Apple runners still unavailable. Re-run failed jobs at {run['html_url']}")
+              raise SystemExit(0)
+          print("Retrying unavailable runners for", ", ".join(j["name"] for j in failed))
+          api(f"{path}/rerun-failed-jobs", "--method", "POST")

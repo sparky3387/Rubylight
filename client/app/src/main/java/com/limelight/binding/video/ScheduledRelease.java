@@ -64,6 +64,7 @@ final class ScheduledRelease {
         long readyNs;
         long ptsUs;
         boolean attemptedReplace;
+        int checkedInFlight = -1;
         for (;;) {
             attemptedReplace = false;
             readyNs = port.nanoTime();
@@ -76,16 +77,25 @@ final class ScheduledRelease {
                 attemptedReplace = true;
                 if (replace("late", basisNs)) {
                     dropped = true;
+                    checkedInFlight = -1;
                     continue;
                 }
             }
-            if (capActive && inFlight.full(attemptedReplace ? port.nanoTime() : readyNs)) {
-                scheduler.onCapHeld();
-                if (!dropped) {
-                    attemptedReplace = true;
-                    if (replace("in_flight", basisNs)) {
-                        dropped = true;
-                        continue;
+            if (capActive) {
+                long checkNs = attemptedReplace ? port.nanoTime() : readyNs;
+                int count = inFlight.count(checkNs);
+                if (!attemptedReplace) {
+                    checkedInFlight = count;
+                }
+                if (count >= DecoderQueuePolicy.InFlight.MAX) {
+                    scheduler.onCapHeld();
+                    if (!dropped) {
+                        attemptedReplace = true;
+                        if (replace("in_flight", basisNs)) {
+                            dropped = true;
+                            checkedInFlight = -1;
+                            continue;
+                        }
                     }
                 }
             }
@@ -98,6 +108,7 @@ final class ScheduledRelease {
             readyNs = port.nanoTime();
             port.timing(timing);
             ptsUs = port.heldPtsUs();
+            checkedInFlight = -1;
         }
         long releaseNs, dueNs, holdNs;
         boolean planned = timing.grid && scheduler.plan(ptsUs, readyNs, timing.vsyncNs, timing.intervalNs,
@@ -110,8 +121,13 @@ final class ScheduledRelease {
             releaseNs = dueNs = port.fallbackPresentNs(ptsUs, readyNs);
             holdNs = releaseNs - readyNs;
         }
-        int inFlightCount = inFlight.count(readyNs);
-        inFlight.onReleased(ptsUs, dueNs);
+        int inFlightCount;
+        if (checkedInFlight >= 0) {
+            inFlightCount = checkedInFlight;
+            inFlight.onReleased(ptsUs, dueNs);
+        } else {
+            inFlightCount = inFlight.countAndRelease(readyNs, ptsUs, dueNs);
+        }
         port.release(releaseNs, dueNs, planned, holdNs, late, inFlightCount);
         return ptsUs;
     }

@@ -33,13 +33,18 @@ final class NvConnectionInput {
     }
 
     static void sendOwnedMouseButton(NvConnection c, byte button, boolean down, int source) {
-        if (!down || c.canSendInput()) {
+        boolean allowed = c.canSendInput();
+        if (down && !allowed) {
+            return;
+        }
+        if (c.inputPoller != null) {
             c.inputBatcher.boundary(
                     () -> {
                         synchronized (c.mouseButtonOwnership) {
-                            if (down && !c.canSendInput()) return;
+                            boolean nowAllowed = c.canSendInput();
+                            if (down && !nowAllowed) return;
                             int transition = c.mouseButtonOwnership.update(button, down, source);
-                            if (c.canSendInput() && transition != 0) {
+                            if (nowAllowed && transition != 0) {
                                 MoonBridge.sendMouseButton(
                                         transition > 0
                                                 ? MouseButtonPacket.PRESS_EVENT
@@ -48,6 +53,22 @@ final class NvConnectionInput {
                             }
                         }
                     });
+            return;
+        }
+        synchronized (c.inputBatcher) {
+            c.inputBatcher.flush();
+            boolean nowAllowed = c.canSendInput();
+            if (down && !nowAllowed) return;
+            synchronized (c.mouseButtonOwnership) {
+                int transition = c.mouseButtonOwnership.update(button, down, source);
+                if (nowAllowed && transition != 0) {
+                    MoonBridge.sendMouseButton(
+                            transition > 0
+                                    ? MouseButtonPacket.PRESS_EVENT
+                                    : MouseButtonPacket.RELEASE_EVENT,
+                            button);
+                }
+            }
         }
     }
 
@@ -100,42 +121,70 @@ final class NvConnectionInput {
 
     static void sendKeyboardInput(
             NvConnection c, short keyMap, byte keyDirection, byte modifier, byte flags) {
-        if (c.canSendInput()) {
+        if (!c.canSendInput()) return;
+        if (c.inputPoller != null) {
             c.inputBatcher.boundary(
                     () -> {
                         if (c.canSendInput()) {
                             MoonBridge.sendKeyboardInput(keyMap, keyDirection, modifier, flags);
                         }
                     });
+            return;
+        }
+        synchronized (c.inputBatcher) {
+            c.inputBatcher.flush();
+            if (c.canSendInput()) {
+                MoonBridge.sendKeyboardInput(keyMap, keyDirection, modifier, flags);
+            }
         }
     }
 
     static void sendMouseHighResScroll(NvConnection c, short scrollAmount) {
-        if (c.canSendInput()) {
+        if (!c.canSendInput()) return;
+        if (c.inputPoller != null) {
             c.inputBatcher.boundary(
                     () -> {
                         if (c.canSendInput()) MoonBridge.sendMouseHighResScroll(scrollAmount);
                     });
+            return;
+        }
+        synchronized (c.inputBatcher) {
+            c.inputBatcher.flush();
+            if (c.canSendInput()) MoonBridge.sendMouseHighResScroll(scrollAmount);
         }
     }
 
     static void sendMouseHighResHScroll(NvConnection c, short scrollAmount) {
-        if (c.canSendInput()) {
+        if (!c.canSendInput()) return;
+        if (c.inputPoller != null) {
             c.inputBatcher.boundary(
                     () -> {
                         if (c.canSendInput()) MoonBridge.sendMouseHighResHScroll(scrollAmount);
                     });
+            return;
+        }
+        synchronized (c.inputBatcher) {
+            c.inputBatcher.flush();
+            if (c.canSendInput()) MoonBridge.sendMouseHighResHScroll(scrollAmount);
         }
     }
 
     static void sendUtf8Text(NvConnection c, String text) {
-        if (c.canSendInput()) {
+        if (!c.canSendInput()) return;
+        if (c.inputPoller != null) {
             c.inputBatcher.boundary(
                     () -> {
                         if (c.canSendInput()) {
                             MoonBridge.sendUtf8Text(text.getBytes(StandardCharsets.UTF_8));
                         }
                     });
+            return;
+        }
+        synchronized (c.inputBatcher) {
+            c.inputBatcher.flush();
+            if (c.canSendInput()) {
+                MoonBridge.sendUtf8Text(text.getBytes(StandardCharsets.UTF_8));
+            }
         }
     }
 }

@@ -2,15 +2,16 @@ r"""One Nightjar setting, Off against On, on the Retroid (another device through
 NJ_AB_OUT for its results): 1080p60 HEVC from the isolated host of fec_wifi_ab.py (the stream and analysis of
 smoothest_ab.py, one APK for both arms, the setting flipped in the app's preferences).
 
-  settings_ab.py run --setting submit|priority|tv --arm off|on --rep N [--load] [--defaults] [--seconds 90] --apk PATH
+  settings_ab.py run --setting submit|priority|compositor|tv --arm ARM --rep N [--load] [--defaults] [--seconds 90] --apk PATH
   settings_ab.py table                      every run in results.jsonl as a Markdown table
 
 submit = "Speed up frame hand-off" (checkbox_submit_hint), priority = "Decoder priority for receiving"
-(checkbox_receive_decode_priority), tv = "Keep TV video smooth" (checkbox_tv_display_compatibility). Every run
-forces Direct submit and Prioritize stream traffic on, which the priority setting needs, and frame hand-off off
-unless it is the setting compared. --load keeps busy loops running on the device's CPUs during the stream (a CPU
-stress, not a game). --defaults keeps Lowest latency pacing and Decoder priority for receiving on (without it:
-Smoothest pacing and priority off, as measured on 2026-11-21).
+(checkbox_receive_decode_priority), compositor (or alias tv) = debug.nightjar.compositor
+(auto|off|sc1|sc10|view10; for tv alias: off -> off, on -> sc1). Every run forces Direct submit and
+Prioritize stream traffic on, which the priority setting needs, and frame hand-off off unless it is
+the setting compared. --load keeps busy loops running on the device's CPUs during the stream (a CPU
+stress, not a game). --defaults keeps Lowest latency pacing and Decoder priority for receiving on
+(without it: Smoothest pacing and priority off, as measured on 2026-11-21).
 Exit 3: an encoder hang in the host log; stop and investigate, never retry.
 """
 import argparse, json, pathlib, subprocess, sys, tempfile, time, os
@@ -19,9 +20,60 @@ import fec_wifi_ab as f
 import smoothest_ab as s
 
 OUT = pathlib.Path(os.environ.get('NJ_AB_OUT', 'D:/CodexArtifacts/nj-settings-ab/runs'))
-KEYS = {'submit': 'checkbox_submit_hint', 'priority': 'checkbox_receive_decode_priority',
-        'tv': 'checkbox_tv_display_compatibility'}
+KEYS = {'submit': 'checkbox_submit_hint', 'priority': 'checkbox_receive_decode_priority'}
+COMPOSITOR_ARMS = ('auto', 'off', 'sc1', 'sc10', 'view10')
+SETTINGS = ('submit', 'priority', 'compositor', 'tv')
 STRESS_JOBS = 8
+
+
+def resolve_compositor_mode(setting, arm):
+    """Maps compositor/tv arms to debug.nightjar.compositor values, or '' for non-compositor settings."""
+    if setting not in ('compositor', 'tv'):
+        if arm not in ('off', 'on'):
+            raise SystemExit(f'invalid arm {arm!r} for --setting {setting}; choose off or on')
+        return ''
+    if arm == 'on':
+        return 'sc1'
+    if arm in COMPOSITOR_ARMS:
+        return arm
+    raise SystemExit(f'invalid compositor arm {arm!r}; choose from {", ".join(COMPOSITOR_ARMS)}')
+
+
+def set_compositor_prop(value):
+    """Sets debug.nightjar.compositor and verifies via getprop readback."""
+    f.sh(f'setprop debug.nightjar.compositor "{value}"')
+    got = f.sh('getprop debug.nightjar.compositor').strip()
+    if got != value:
+        raise SystemExit(f'debug.nightjar.compositor did not take: wanted {value!r}, got {got!r}')
+
+
+def verify_compositor_log(compositor_mode, logcat_text):
+    """Verifies the effective compositor layer/interval from logcat and returns it (or 'none')."""
+    if not compositor_mode:
+        return None
+    active = []
+    for line in logcat_text.splitlines():
+        marker = 'Compositor keepalive active: '
+        idx = line.find(marker)
+        if idx >= 0:
+            active.append(line[idx + len(marker):].strip())
+    effective = active[-1] if active else 'none'
+    if compositor_mode == 'off':
+        if active:
+            raise SystemExit(f'compositor=off still activated keepalive: {effective}')
+        return effective
+    if compositor_mode == 'auto':
+        return effective
+    expected = {
+        'sc1': ('layer=surface_control_clear (1000 ms)', 'trigger=debug:sc1'),
+        'sc10': ('layer=surface_control_clear (100 ms)', 'trigger=debug:sc10'),
+        'view10': ('layer=view_black (100 ms)', 'trigger=debug:view10'),
+    }[compositor_mode]
+    if compositor_mode in ('sc1', 'sc10') and 'falling back to view_alpha' in logcat_text:
+        raise SystemExit(f'compositor={compositor_mode} fell back to view_alpha')
+    if not active or not all(part in effective for part in expected):
+        raise SystemExit(f'compositor={compositor_mode} expected {expected}, saw {effective!r}')
+    return effective
 
 
 def set_prefs(setting, arm, defaults=False):
@@ -29,21 +81,28 @@ def set_prefs(setting, arm, defaults=False):
     path = f'shared_prefs/{f.PACKAGE}_preferences.xml'
     prefs = f.run_as(f'cat {path}').replace('\r\n', '\n')
     prefs = f.pset(prefs, 'frame_pacing', 'string', 'latency' if defaults else 'smoothness')
-    for key, value in (('checkbox_codec_direct', 'true'), ('checkbox_network_priority', 'true'),
-                       (KEYS['submit'], 'false'), (KEYS['priority'], 'true' if defaults else 'false'),
-                       # Without the marker the app's one-time default migration switches a stored off on.
-                       ('receive_decode_priority_default_on', 'true'),
-                       (KEYS[setting], 'true' if arm == 'on' else 'false')):
+    pairs = [('checkbox_codec_direct', 'true'), ('checkbox_network_priority', 'true'),
+             (KEYS['submit'], 'false'), (KEYS['priority'], 'true' if defaults else 'false'),
+             # Without the marker the app's one-time default migration switches a stored off on.
+             ('receive_decode_priority_default_on', 'true')]
+    if setting in KEYS:
+        pairs.append((KEYS[setting], 'true' if arm == 'on' else 'false'))
+    for key, value in pairs:
         prefs = f.pset(prefs, key, 'boolean', value)
     with tempfile.NamedTemporaryFile('w', newline='\n', suffix='.xml', delete=False) as t:
         t.write(prefs)
-    f.adb('push', t.name, '/data/local/tmp/nj-ab-prefs.xml')
-    os.unlink(t.name)
+    try:
+        f.adb('push', t.name, '/data/local/tmp/nj-ab-prefs.xml')
+    finally:
+        os.unlink(t.name)
     f.run_as(f'cp /data/local/tmp/nj-ab-prefs.xml {path}')
     f.sh('rm -f /data/local/tmp/nj-ab-prefs.xml')
     got = f.run_as(f'cat {path}')
-    want = f'name="{KEYS[setting]}" value="{"true" if arm == "on" else "false"}"'
-    if (want not in got or 'name="checkbox_codec_direct" value="true"' not in got
+    if setting in KEYS:
+        want = f'name="{KEYS[setting]}" value="{"true" if arm == "on" else "false"}"'
+        if want not in got:
+            raise SystemExit('prefs did not take')
+    if ('name="checkbox_codec_direct" value="true"' not in got
             or 'name="receive_decode_priority_default_on" value="true"' not in got):
         raise SystemExit('prefs did not take')
 
@@ -82,20 +141,27 @@ def run(args):
     f.take_locks(args.lock_wait)
     host = motion = None
     load_cpu = None
+    load_started = False
+    prev_compositor = None
+    compositor_mode = ''
     try:
         f.installed_host_idle()
         f.sh('input keyevent KEYCODE_WAKEUP'); f.sh('svc power stayon true'); f.sh('wm dismiss-keyguard', check=False)
         f.sh(f'am force-stop {f.PACKAGE}')
         f.adb('install', '-r', '-t', str(args.apk))
+        compositor_mode = resolve_compositor_mode(args.setting, args.arm)
+        prev_compositor = f.sh('getprop debug.nightjar.compositor', check=False).strip()
         set_prefs(args.setting, args.arm, args.defaults)
+        set_compositor_prop(compositor_mode)
         f.sh('logcat -c', check=False)
         f.run_as('rm -f files/butterpollo-latency.csv files/butterpollo-latency.csv.tmp')
         host = f.start_host(tag)
-        motion = subprocess.Popen([str(f.MOTION_PROBE), f.primary_monitor()['display_name'], str(args.seconds + 40),
-                                   str(OUT / f'{tag}-motion.json'), '60', '128'],
-                                  stdout=open(OUT / f'{tag}-motion.log', 'w'), stderr=subprocess.STDOUT,
-                                  creationflags=0x08000000,
-                                  env=dict(os.environ, PATH=r'C:\msys64\ucrt64\bin;' + os.environ['PATH']))
+        with open(OUT / f'{tag}-motion.log', 'w') as motion_log:
+            motion = subprocess.Popen([str(f.MOTION_PROBE), f.primary_monitor()['display_name'], str(args.seconds + 40),
+                                       str(OUT / f'{tag}-motion.json'), '60', '128'],
+                                      stdout=motion_log, stderr=subprocess.STDOUT,
+                                      creationflags=0x08000000,
+                                      env=dict(os.environ, PATH=r'C:\msys64\ucrt64\bin;' + os.environ['PATH']))
         time.sleep(1.5)
         if motion.poll() is not None:
             raise SystemExit(f'motion probe exited {motion.returncode}')
@@ -106,6 +172,7 @@ def run(args):
         if args.load:
             loops = ' '.join('(while :; do :; done) &' for _ in range(STRESS_JOBS))
             # Detached busy loops; the stream's own threads compete with them for the CPUs.
+            load_started = True
             f.sh(f"nohup sh -c '{loops} sleep {args.seconds}; kill 0' >/dev/null 2>&1 &", check=False)
             load_cpu = check_load(STRESS_JOBS)
             f.log(f'{tag}: load verified, device CPU {load_cpu}% busy')
@@ -118,28 +185,38 @@ def run(args):
             f.log(f'close failed: {e}')
         time.sleep(4)
         f.sh(f'am force-stop {f.PACKAGE}')
-        f.sh('pkill -f "while :" ; true', check=False)
+        if load_started:
+            f.sh('pkill -f "while :" ; true', check=False)
+            load_started = False
         time.sleep(2)
         f.stop_host(host); host = None
-        motion.terminate(); motion = None
+        f.stop_process(motion); motion = None
         text = f.run_as('cat files/butterpollo-latency.csv', check=False)
         if 'frame_number' not in text:
             text = f.run_as('cat files/butterpollo-latency.csv.tmp', check=False)
         (OUT / f'{tag}-latency.csv').write_text(text.replace('\r\n', '\n'))
-        (OUT / f'{tag}-logcat.txt').write_text(f.sh('logcat -d', check=False), errors='replace')
+        logcat_text = f.sh('logcat -d', check=False)
+        (OUT / f'{tag}-logcat.txt').write_text(logcat_text, errors='replace')
         import shutil
         shutil.copy(f.PROFILE / 'logs' / 'butterpollo.log', OUT / f'{tag}-host.log')
     finally:
-        if motion is not None:
-            motion.terminate()
+        if load_started:
+            f.sh('pkill -f "while :" ; true', check=False)
+        if prev_compositor is not None:
+            f.sh(f'setprop debug.nightjar.compositor "{prev_compositor}"', check=False)
+        f.sh(f'am force-stop {f.PACKAGE}', check=False)
+        f.stop_process(motion)
         if host is not None:
             f.stop_host(host)
         f.release_locks()
         f.sh('svc power stayon false', check=False)
+    compositor_layer = verify_compositor_log(compositor_mode, logcat_text)
     s.OUT = OUT
     result = s.analyse(tag, f'{args.setting}-{args.arm}', args.rep, args.seconds, mode)
     result.update(setting=args.setting, on=args.arm == 'on', load=args.load, load_cpu_percent=load_cpu,
                   defaults=args.defaults)
+    if compositor_mode:
+        result.update(compositor_mode=compositor_mode, compositor_layer=compositor_layer)
     with open(OUT / 'results.jsonl', 'a') as out:
         out.write(json.dumps(result) + '\n')
     f.log(json.dumps(result))
@@ -163,7 +240,8 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest='cmd', required=True)
     r = sub.add_parser('run')
-    r.add_argument('--setting', required=True, choices=KEYS); r.add_argument('--arm', required=True, choices=('off', 'on'))
+    r.add_argument('--setting', required=True, choices=SETTINGS)
+    r.add_argument('--arm', required=True, choices=('off', 'on', 'auto', 'sc1', 'sc10', 'view10'))
     r.add_argument('--apk', required=True, type=pathlib.Path); r.add_argument('--rep', type=int, default=1)
     r.add_argument('--seconds', type=int, default=90); r.add_argument('--load', action='store_true')
     r.add_argument('--defaults', action='store_true')

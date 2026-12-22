@@ -435,4 +435,29 @@ public class TrackpadContextTest {
         @Override public void sendMouseButtonUp(byte button) { buttons.add("up " + button); }
         @Override public void sendMouseHighResScroll(short amount) { scrolls.add(amount); }
     }
+
+    @Test
+    public void choreographerMomentumDecaysWithoutFixedTimerLoopsAndStopsOnCancel() {
+        Recorder conn = new Recorder();
+        TrackpadContext ctx = new TrackpadContext(conn, 0, false, 100, 100, 100, null);
+        ctx.setPointerCount(1);
+
+        // Simulated flick on trackpad.
+        ctx.touchDownEvent(200, 300, 100L, true);
+        ctx.touchMoveEvent(360, 300, 116L);
+        conn.moves.clear();
+        ctx.touchUpEvent(380, 300, 120L);
+        // Advance Choreographer frames so exponential decay drives mouse moves cleanly.
+        for (int i = 0; i < 6; i++) {
+            org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(
+                    java.time.Duration.ofMillis(17));
+        }
+        assertTrue("Momentum flick should generate mouse moves across Choreographer frames: got " + conn.moves.size(),
+                conn.moves.size() >= 2);
+        ctx.cancelTouch();
+        int afterCancel = conn.moves.size();
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(
+                java.time.Duration.ofMillis(100));
+        assertEquals("No momentum frames may run after cancelTouch", afterCancel, conn.moves.size());
+    }
 }

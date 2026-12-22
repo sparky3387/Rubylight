@@ -10,6 +10,7 @@ use super::en;
 /// Desktop-only setting rows hidden on iOS / iPadOS.
 const HIDDEN: &[&str] = &[
     // Video
+    "native_decoders",
     "hdr_desktop_brightness",
     // Display & image
     "window_mode",
@@ -72,6 +73,7 @@ pub(super) const IOS_ONLY_KEYS: &[&str] = &[
     "audio_haptics_target",
     "audio_haptics_intensity",
     "mic_allow_bluetooth",
+    "duo_rail_right",
 ];
 
 pub(super) fn hides(id: &str) -> bool {
@@ -148,6 +150,7 @@ mod tests {
         assert!(hides("window_mode"));
         assert!(hides("usb_forwarding"));
         assert!(hides("minimize_to_tray"));
+        assert!(hides("native_decoders"));
         assert!(!hides("hdr"));
         assert!(!hides("touch_mode"));
         assert!(is_ios_only("touch_mode"));

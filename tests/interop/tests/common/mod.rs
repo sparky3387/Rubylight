@@ -1,5 +1,8 @@
 //! Shared loopback host/client helpers for the Rubylight-Nightjar interop test binaries.
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared across interop test binaries; each uses a subset"
+)]
 
 use anyhow::Result;
 use butterpollo_crypto::crypto;
@@ -24,15 +27,34 @@ use std::{
     time::Duration,
 };
 
+const TEST_HOST_CERT_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/test-host.pem");
+const TEST_HOST_KEY_PEM: &str = include_str!("../../../../rust/core/crypto/testdata/test-host.key");
+const TEST_CLIENT_CERT_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/test-client.pem");
+const TEST_CLIENT_KEY_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/test-client.key");
+pub const TEST_OTHER_CERT_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/test-other.pem");
+pub const TEST_OTHER_KEY_PEM: &str =
+    include_str!("../../../../rust/core/crypto/testdata/test-other.key");
+
 pub fn client_identity() -> Arc<ClientIdentity> {
     static ID: OnceLock<Arc<ClientIdentity>> = OnceLock::new();
-    ID.get_or_init(|| Arc::new(ClientIdentity::generate().unwrap()))
-        .clone()
+    ID.get_or_init(|| {
+        Arc::new(
+            ClientIdentity::from_pem("interop-client", TEST_CLIENT_CERT_PEM, TEST_CLIENT_KEY_PEM)
+                .unwrap(),
+        )
+    })
+    .clone()
 }
 
 pub fn host_identity() -> &'static crypto::Identity {
     static ID: OnceLock<crypto::Identity> = OnceLock::new();
-    ID.get_or_init(|| crypto::Identity::generate().unwrap())
+    ID.get_or_init(|| {
+        crypto::Identity::from_pem(TEST_HOST_CERT_PEM.into(), TEST_HOST_KEY_PEM.into()).unwrap()
+    })
 }
 
 /// How long a step may take on a loaded machine.
@@ -45,7 +67,11 @@ pub const MOVED: [u8; 4] = [127, 0, 0, 2];
 
 /// Nightjar as a device this host paired, with `perm` and the console's `extra` settings.
 pub fn device(h: &Harness, perm: u32, extra: &[(&str, bool)]) -> Result<HostClient> {
-    let identity = Arc::new(ClientIdentity::generate()?);
+    let identity = Arc::new(ClientIdentity::from_pem(
+        "interop-device",
+        TEST_OTHER_CERT_PEM,
+        TEST_OTHER_KEY_PEM,
+    )?);
     h.h.paired.write().unwrap().clients.push(PairedClient {
         name: "Nightjar".into(),
         uuid: "nightjar".into(),
@@ -85,6 +111,10 @@ pub fn pending(h: &Harness) -> Launch {
 #[derive(Default)]
 pub struct Seen {
     pub setup: Option<VideoSetup>,
+    pub audio_setup: Option<AudioSetup>,
+    pub capture_timing_enabled: Option<bool>,
+    pub capture_start_host_us: Vec<u64>,
+    pub force_need_idr: usize,
     pub frames: usize,
     pub control_messages: Option<Vec<u16>>,
     pub events: Vec<ControlEvent>,
@@ -110,13 +140,21 @@ impl VideoDecoder for Recorder {
         self.0.lock().unwrap().setup = Some(*setup);
         Ok(())
     }
-    fn submit(&mut self, _: &Frame) -> DecodeStatus {
-        self.0.lock().unwrap().frames += 1;
-        DecodeStatus::Ok
+    fn submit(&mut self, frame: &Frame) -> DecodeStatus {
+        let mut seen = self.0.lock().unwrap();
+        seen.frames += 1;
+        seen.capture_start_host_us.push(frame.capture_start_host_us);
+        if seen.force_need_idr > 0 {
+            seen.force_need_idr -= 1;
+            DecodeStatus::NeedIdr
+        } else {
+            DecodeStatus::Ok
+        }
     }
 }
 impl AudioRenderer for Recorder {
-    fn init(&mut self, _: &AudioSetup) -> Result<(), i32> {
+    fn init(&mut self, setup: &AudioSetup) -> Result<(), i32> {
+        self.0.lock().unwrap().audio_setup = Some(*setup);
         Ok(())
     }
     fn play(&mut self, _: Option<&[u8]>) {}
@@ -124,6 +162,9 @@ impl AudioRenderer for Recorder {
 impl Listener for Recorder {
     fn host_control_messages(&self, messages: &[u16]) {
         self.0.lock().unwrap().control_messages = Some(messages.to_vec());
+    }
+    fn capture_timing(&self, enabled: bool) {
+        self.0.lock().unwrap().capture_timing_enabled = Some(enabled);
     }
     fn connection_terminated(&self, error: i32) {
         self.0.lock().unwrap().terminated = Some(error);
@@ -254,4 +295,54 @@ pub async fn stream_configured(
     .await;
     assert!(!session.stopping());
     Ok((launch, session, stream, recorder))
+}
+
+/// Test-only TLS client certificate verifier accepting any presented certificate.
+#[derive(Debug)]
+pub struct AnyClientCertificate(pub Arc<rustls::crypto::CryptoProvider>);
+
+impl rustls::server::danger::ClientCertVerifier for AnyClientCertificate {
+    fn root_hint_subjects(&self) -> &[rustls::DistinguishedName] {
+        &[]
+    }
+    fn verify_client_cert(
+        &self,
+        _end_entity: &rustls::pki_types::CertificateDer<'_>,
+        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        _now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::server::danger::ClientCertVerified, rustls::Error> {
+        Ok(rustls::server::danger::ClientCertVerified::assertion())
+    }
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
 }

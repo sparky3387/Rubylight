@@ -25,11 +25,7 @@ fn opt_jstring(env: &JNIEnv, text: Option<String>) -> jstring {
 }
 
 fn opt_bytes(env: &JNIEnv, arr: &JByteArray) -> Option<Vec<u8>> {
-    if arr.is_null() {
-        None
-    } else {
-        env.convert_byte_array(arr).ok()
-    }
+    crate::bridge::byte_array_vec(env, arr)
 }
 
 // --- FullRangePolicy (#153) & VideoRendererChoice ---
@@ -90,6 +86,32 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_videoRe
 
 #[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_videoRendererNeedsVulkanProbeWithLut(
+    _: JNIEnv,
+    _: JClass,
+    vulkan_preferred: jboolean,
+    pyro_wave: jboolean,
+    sdk_int: jint,
+    packed444: jboolean,
+    frame_warp: jboolean,
+    upscaling_on: jboolean,
+    hdr_or_ten_bit: jboolean,
+    color_lut: jboolean,
+) -> jboolean {
+    jbool(renderer::needs_vulkan_probe_with_lut(
+        vulkan_preferred != JNI_FALSE,
+        pyro_wave != JNI_FALSE,
+        sdk_int,
+        packed444 != JNI_FALSE,
+        frame_warp != JNI_FALSE,
+        upscaling_on != JNI_FALSE,
+        hdr_or_ten_bit != JNI_FALSE,
+        color_lut != JNI_FALSE,
+    ))
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_videoRendererChoose(
     _: JNIEnv,
     _: JClass,
@@ -111,6 +133,35 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_videoRe
         upscaling_on != JNI_FALSE,
         frame_warp != JNI_FALSE,
         hdr_or_ten_bit != JNI_FALSE,
+    )
+    .pack()
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_videoRendererChooseWithLut(
+    _: JNIEnv,
+    _: JClass,
+    vulkan_preferred: jboolean,
+    pyro_wave: jboolean,
+    sdk_int: jint,
+    vulkan_supported: jboolean,
+    packed444: jboolean,
+    upscaling_on: jboolean,
+    frame_warp: jboolean,
+    hdr_or_ten_bit: jboolean,
+    color_lut: jboolean,
+) -> jint {
+    renderer::choose_resolved_with_lut(
+        vulkan_preferred != JNI_FALSE,
+        pyro_wave != JNI_FALSE,
+        sdk_int,
+        vulkan_supported != JNI_FALSE,
+        packed444 != JNI_FALSE,
+        upscaling_on != JNI_FALSE,
+        frame_warp != JNI_FALSE,
+        hdr_or_ten_bit != JNI_FALSE,
+        color_lut != JNI_FALSE,
     )
     .pack()
 }

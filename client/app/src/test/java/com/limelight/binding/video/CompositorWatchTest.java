@@ -37,6 +37,34 @@ public class CompositorWatchTest {
             }
             assertFalse(watch.isLockedOn());
             assertNull(watch.takeEvent());
+            assertFalse(watch.startRememberedProbe(now));
+        }
+    }
+
+    @Test
+    public void rememberedProbeRevalidatesOnlyOnceViaJni() {
+        try (CompositorWatch watch = new CompositorWatch()) {
+            long now = 10 * SEC;
+            assertTrue(watch.startRememberedProbe(now));
+            assertFalse(watch.startRememberedProbe(now));
+            assertFalse(watch.isCallbackRecoveryLocked());
+            feedSecond(watch, now, false, false);
+            assertEquals(CompositorWatch.ACTION_NONE, watch.poll(now + SEC, false, false));
+            assertTrue(watch.isLockedOn());
+            assertTrue(watch.isCallbackRecoveryLocked());
+            watch.close();
+            assertFalse(watch.startRememberedProbe(now + SEC));
+            assertFalse(watch.isCallbackRecoveryLocked());
+        }
+    }
+
+    @Test
+    public void rememberedProbeExpiresWithoutReleasesViaJni() {
+        try (CompositorWatch watch = new CompositorWatch()) {
+            assertTrue(watch.startRememberedProbe(SEC));
+            assertEquals(CompositorWatch.ACTION_STOP, watch.poll(6 * SEC, false, false));
+            assertFalse(watch.isCallbackRecoveryLocked());
+            assertEquals(CompositorWatch.ACTION_NONE, watch.poll(7 * SEC, false, false));
         }
     }
 
@@ -63,6 +91,7 @@ public class CompositorWatchTest {
             now += SEC;
             assertEquals(CompositorWatch.ACTION_NONE, watch.poll(now, false, false));
             assertTrue(watch.isLockedOn());
+            assertTrue(watch.isCallbackRecoveryLocked());
             assertNotNull(watch.takeEvent());
         }
     }
@@ -100,6 +129,7 @@ public class CompositorWatchTest {
                 assertEquals(CompositorWatch.ACTION_NONE, watch.poll(now, false, false));
             }
             assertTrue(watch.isLockedOn());
+            assertFalse(watch.isCallbackRecoveryLocked());
             watch.close();
             assertEquals(CompositorWatch.ACTION_NONE, watch.poll(now + SEC, false, false));
             assertFalse(watch.isLockedOn());

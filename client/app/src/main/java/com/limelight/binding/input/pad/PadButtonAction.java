@@ -175,6 +175,40 @@ public final class PadButtonAction {
         return bindingKind.name().toLowerCase(Locale.ROOT) + ';' + formatSpec();
     }
 
+    /** Zero-allocation check whether two actions emit the exact same {@link #formatWire()} token. */
+    boolean sameWireAction(PadButtonAction other) {
+        if (this == other) return true;
+        if (other == null || bindingKind != other.bindingKind) return false;
+        switch (bindingKind) {
+            case MOUSE_BUTTON:
+                return mouseButton == other.mouseButton;
+            case MOUSE_SCROLL:
+                return (scrollDirection >= 0) == (other.scrollDirection >= 0);
+            case GAMEPAD_BUTTON: {
+                PadCustomButton.GamepadInput aIn = gamepadInput != null ? gamepadInput : PadCustomButton.GamepadInput.LB;
+                PadCustomButton.GamepadInput bIn = other.gamepadInput != null ? other.gamepadInput : PadCustomButton.GamepadInput.LB;
+                return aIn == bIn;
+            }
+            case SWITCH_LAYOUT:
+                return toggleBack == other.toggleBack
+                        && java.util.Objects.equals(
+                                targetPresetId == null ? "" : targetPresetId,
+                                other.targetPresetId == null ? "" : other.targetPresetId);
+            case KEY_CHORD:
+                if (keys.length != other.keys.length) return false;
+                for (int i = 0; i < keys.length; i++) {
+                    if ((keys[i] & 0xFF) != (other.keys[i] & 0xFF)) return false;
+                }
+                return true;
+            case KEY:
+            default: {
+                int aKey = (keys.length > 0 ? keys[0] : 0x43) & 0xFF;
+                int bKey = (other.keys.length > 0 ? other.keys[0] : 0x43) & 0xFF;
+                return aKey == bKey;
+            }
+        }
+    }
+
     /** Parses a {@link #formatWire()} token; returns null on malformed or unrecognized kinds. */
     static PadButtonAction parseWire(String raw) {
         if (raw == null || raw.isEmpty()) return null;

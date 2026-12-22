@@ -380,6 +380,10 @@ impl Host {
             next.save(&self.paired_path)?;
         }
         *state = next;
+        // A damaged Work profile must never stop unpairing a device.
+        if self.work_access.reconcile(&state.clients).is_err() {
+            tracing::warn!("Could not retire Work permissions after unpairing");
+        }
         let mut agents = self.client_agents.lock().unwrap();
         for id in ids {
             agents.remove(&id);
@@ -387,6 +391,17 @@ impl Host {
             *epoch = epoch.wrapping_add(1);
         }
         drop((agents, state, epochs));
+        // A damaged wake-relay file must never stop unpairing a device.
+        if !removed.is_empty()
+            && let Err(error) = crate::wake_relay::reconcile_paired(self, true)
+        {
+            tracing::warn!(%error, "Could not update wake relays after unpairing");
+        }
+        if let Some(live) = self.workspaces.get()
+            && !live.invalidate(client_id)
+        {
+            tracing::warn!("Work provider cleanup pending after unpairing");
+        }
         for device in removed {
             self.webhook("pairing.unpaired", serde_json::json!({"device": device}));
         }

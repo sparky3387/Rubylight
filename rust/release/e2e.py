@@ -62,9 +62,9 @@ import argparse, json, os, pathlib, re, shutil, subprocess, sys, time
 import xml.etree.ElementTree as ET
 import requests
 import demo_content
-from e2e_result import evaluate, host_frames, not_in_front, strip_behind, virtual_display_refresh_hz
+from e2e_result import completed_motion_log, evaluate, host_frames, not_in_front, strip_behind, virtual_display_refresh_hz
 from e2e_host import installed_idle, prepare, receiver_environment, window_source_size
-from gpu_hang import EXIT_GPU_HANG, Guard, hang_result
+from gpu_hang import EXIT_GPU_HANG, Guard, exit_hang_process, hang_result
 from machine_load import load_since, snapshot
 from timing_report import case_report, wait_for_footer
 import user_idle
@@ -73,6 +73,64 @@ ELEVATED_REQUEST_DIR = pathlib.Path(r'C:\src\butterpollo-release\webrtc-e2e')
 ELEVATED_STAGING = pathlib.Path(r'C:\tests\webrtc-host')
 ELEVATED_TASK_NAME = 'RubylightWebrtcE2eHost'
 ELEVATED_LAUNCHER = r'C:\ProgramData\ButterpolloRelease\system_launch.exe'
+MAX_ELEVATED_TR_LEN = 261
+# Mirrors rust/tests/webrtc_client/elevated_tasks.ps1 ($plain*$last).
+_TR_PLAIN_ARG = re.compile(r"""^[^\s"'&|<>^%\x00-\x1f]*[^\s"'&|<>^%\x00-\x1f\\]$""")
+
+
+def _join_host_path(base, *parts):
+    base_str = str(base)
+    sep = '\\' if ('\\' in base_str or (len(base_str) >= 2 and base_str[1] == ':')) else os.sep
+    return sep.join([base_str.rstrip('\\/'), *parts])
+
+
+def _parent_and_name(path_str):
+    path_cls = (
+        pathlib.PureWindowsPath
+        if ('\\' in path_str or (len(path_str) >= 2 and path_str[1] == ':'))
+        else pathlib.Path
+    )
+    parsed = path_cls(path_str)
+    return str(parsed.parent), parsed.name
+
+
+def _elevated_host_command(profile, record_dir=None, rust_log=''):
+    prefix = f"{ELEVATED_LAUNCHER} {_join_host_path(ELEVATED_STAGING, 'butterpollo.exe')}"
+    profile_str = str(profile)
+    record_str = str(record_dir) if record_dir is not None else ''
+    profile_parent, _ = _parent_and_name(profile_str)
+    can_parent_record = False
+    if record_str:
+        rec_parent, rec_name = _parent_and_name(record_str)
+        can_parent_record = rec_name == 'record' and rec_parent == profile_parent
+
+    def build_args(include_assets, record_arg):
+        cli = ['--config-dir', profile_str]
+        if include_assets:
+            cli += ['--assets', _join_host_path(ELEVATED_STAGING, 'assets', 'web')]
+        cli += ['--bind', '127.0.0.1', '--no-tray']
+        if record_arg:
+            cli += ['--timing-record', record_arg]
+        if rust_log:
+            cli += ['--rust-log', rust_log]
+        return cli
+
+    candidates = [build_args(True, record_str), build_args(False, record_str)]
+    if can_parent_record:
+        candidates.append(build_args(False, '@parent'))
+
+    for cli in candidates:
+        for arg in cli:
+            if not _TR_PLAIN_ARG.match(arg):
+                raise ValueError(f'unsafe elevated host argument for schtasks /TR: {arg!r}')
+        cmd = f"{prefix} {' '.join(cli)}"
+        if len(cmd) <= MAX_ELEVATED_TR_LEN:
+            return cmd
+
+    shortest = f"{prefix} {' '.join(candidates[-1])}"
+    raise ValueError(
+        f'elevated host command exceeds {MAX_ELEVATED_TR_LEN} chars ({len(shortest)}): {shortest}'
+    )
 
 
 def _is_admin():
@@ -147,8 +205,10 @@ def _run_elevated_steps(steps, timeout=30):
     req_file = ELEVATED_REQUEST_DIR / 'request.json'
     res_file = ELEVATED_REQUEST_DIR / 'result.json'
     req_file.write_text(json.dumps(dict(id=req_id, steps=steps)), encoding='utf-8')
+    # schtasks writes localized console text in the Windows OEM code page.
+    # On a German system even a successful launch can contain 0x81 (ü in CP850).
     run = subprocess.run(['schtasks.exe', '/Run', '/TN', ELEVATED_TASK_NAME.replace('RubylightWebrtcE2eHost', 'ButterpolloReleaseElevated')],
-                         capture_output=True, text=True, creationflags=subprocess.CREATE_NO_WINDOW)
+                         capture_output=True, encoding='oem', errors='replace', creationflags=subprocess.CREATE_NO_WINDOW)
     if run.returncode:
         raise RuntimeError(f'ButterpolloReleaseElevated launch failed: {run.stderr or run.stdout}')
     deadline = time.monotonic() + timeout
@@ -203,9 +263,9 @@ parser.add_argument('--ffplay', default='ffplay', help='the ffplay that plays --
 parser.add_argument('--quiet-wait', type=pathlib.Path, metavar='JSON',
                     help="machine_load.py's verdict before this stream (check.ps1), recorded as quiet_wait")
 parser.add_argument('--gpu-load', type=pathlib.Path, metavar='EXE',
-                    help='run gpu_load.exe beside the stream to measure performance under 99% 3D GPU load')
+                    help='run gpu_load.exe beside the stream to measure performance under 99%% 3D GPU load')
 parser.add_argument('--gpu-load-args', default='1000:0:200', metavar='ITERS:FPS:DRAWS',
-                    help='iterations:fps:draws arguments for --gpu-load (default 1000:0:200, uncapped 99% GPU)')
+                    help='iterations:fps:draws arguments for --gpu-load (default 1000:0:200, uncapped 99%% GPU)')
 args = parser.parse_args()
 # The host's stream start resets Windows' last-input time: that is this run's, not the user's.
 user_idle.mark_this_process()
@@ -278,6 +338,7 @@ stream_load = None
 player = content = None
 window_source = None
 elevated_host = False
+stream_motion = None
 try:
     fixture_seconds = str(int(args.seconds) + (MOTION_SCRIPT_EXTRA if args.motion_script else 90))
     motion_rate = args.motion_script or (int(fps) if at_rate else int(fps) * 2)
@@ -306,20 +367,25 @@ try:
         window_source = window_source_size(config['output_name']) or dict(width=display['width'], height=args.noise_height or 128)
 
     log_offset = log.stat().st_size if (virtual_display and log.exists()) else 0
-    host_env = dict(env, BUTTERPOLLO_TIMING_RECORD=str(case / 'record')) if args.record else env
-    if args.record:
-        (case / 'record').mkdir()
+    record_dir = (case / 'record') if args.record else None
+    host_env = dict(env, BUTTERPOLLO_TIMING_RECORD=str(record_dir)) if record_dir else env
+    if record_dir:
+        record_dir.mkdir()
     host = None
     if virtual_display and not _is_admin() and ELEVATED_REQUEST_DIR.is_dir():
         _stage_elevated_host(args.package)
-        tr = f"{ELEVATED_LAUNCHER} {ELEVATED_STAGING / 'butterpollo.exe'} --config-dir {profile} --assets {ELEVATED_STAGING / 'assets' / 'web'} --bind 127.0.0.1 --no-tray"
+        tr = _elevated_host_command(
+            profile,
+            record_dir=record_dir,
+            rust_log=host_env.get('RUST_LOG', ''),
+        )
+        elevated_host = True
         res = _run_elevated_steps([
             {'args': ['/Create', '/TN', ELEVATED_TASK_NAME, '/TR', tr, '/SC', 'ONCE', '/ST', '23:59', '/RU', 'SYSTEM', '/RL', 'HIGHEST', '/F']},
             {'args': ['/Run', '/TN', ELEVATED_TASK_NAME]},
         ])
         if any(r.get('exit', 0) != 0 for r in res):
             raise RuntimeError(f'failed to start elevated VDD host: {res}')
-        elevated_host = True
     else:
         host = spawn([str(host_exe), '--config-dir', str(profile), '--assets', str(args.package / 'assets' / 'web'), '--bind', '127.0.0.1', '--no-tray'], 'host.stdout.log', cwd=case, env=host_env)
     deadline = time.monotonic() + 60
@@ -381,6 +447,8 @@ try:
             vdd_output = _virtual_display_output(log.read_bytes()[log_offset:].decode(errors='replace'))
             if vdd_output and vdd_output in _active_displays():
                 motion = spawn([str(motion_probe), vdd_output, fixture_seconds, str(case / 'motion.json'), str(motion_rate), *strip], 'motion.log', env=motion_env)
+        if virtual_display and at_rate and motion is not None and stream_motion is None:
+            stream_motion = completed_motion_log(case)
         if player and not player.started:
             if demo_content.stream_starts(log.read_text(errors='replace')) > opened:
                 player.resume()
@@ -405,34 +473,57 @@ try:
 except Hang as error:
     hang = str(error)
 finally:
-    if elevated_host:
-        try:
-            _run_elevated_steps([
-                {'kill': True},
-                {'args': ['/End', '/TN', ELEVATED_TASK_NAME]},
-                {'args': ['/Delete', '/TN', ELEVATED_TASK_NAME, '/F']},
-            ])
-        except Exception as cleanup_err:
-            print(f'{name}: elevated cleanup failed: {cleanup_err}', file=sys.stderr)
-    for p, f in reversed(owned):
-        if p.poll() is None: p.terminate()
-        try: p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            # A host blocked in the driver exits only once the GPU reset returns its call.
-            try: p.wait(timeout=120)
-            except subprocess.TimeoutExpired: print(f'{name}: process {p.pid} did not exit', file=sys.stderr)
-        f.close()
-    if player:
-        player.stop()
-
-# A watchdog report can land after the receiver gave up on a frozen stream.
-hang = hang or guard.check()
-if hang:
-    result = dict(hang_result(name, args.codec, args.mode, args.vrr, hang), machine_load=stream_load, quiet_wait=quiet_wait, **audio_sink)
-    (case / 'result.json').write_text(json.dumps(result, indent=2))
-    print(json.dumps(result))
-    sys.exit(EXIT_GPU_HANG)
+    try:
+        if elevated_host:
+            try:
+                _run_elevated_steps([
+                    {'kill': True},
+                    {'args': ['/End', '/TN', ELEVATED_TASK_NAME]},
+                    {'args': ['/Delete', '/TN', ELEVATED_TASK_NAME, '/F']},
+                ])
+            except Exception as cleanup_err:
+                print(f'{name}: elevated cleanup failed: {cleanup_err}', file=sys.stderr)
+        for p, f in reversed(owned):
+            try:
+                if p.poll() is None:
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+                    # A host blocked in the driver exits only once the GPU reset returns its call.
+                    try:
+                        p.wait(timeout=120)
+                    except subprocess.TimeoutExpired:
+                        print(f'{name}: process {p.pid} did not exit', file=sys.stderr)
+            finally:
+                f.close()
+        if player:
+            player.stop()
+    finally:
+        # Even a timeout or cleanup error can coincide with a late watchdog report.
+        hang = hang or guard.check()
+        if hang:
+            try:
+                log_error = getattr(guard, 'log_error', None)
+                result = dict(hang_result(name, args.codec, args.mode, args.vrr, hang,
+                                          log_error=log_error if isinstance(log_error, str) else None),
+                              machine_load=stream_load, quiet_wait=quiet_wait, **audio_sink)
+                (case / 'result.json').write_text(json.dumps(result, indent=2))
+                print(json.dumps(result))
+            except Exception as error:
+                try:
+                    print(f'{name}: GPU hang: {hang}. Cannot save report: {error}', file=sys.stderr)
+                except OSError:
+                    pass
+            finally:
+                exit_hang_process(EXIT_GPU_HANG, hard_exit=(__name__ == '__main__'))
 
 client = (case / 'client.log').read_text(errors='replace')
 config = dict(line.split('=', 1) for line in conf_path.read_text().splitlines() if '=' in line)
@@ -460,7 +551,14 @@ result = evaluate(client, rc, args.codec, args.mode, args.vrr, recovery=args.rec
                   virtual_display_refresh=vdd_refresh if virtual_display else None)
 result = dict(case=name, **result, machine_load=stream_load, quiet_wait=quiet_wait, **audio_sink)
 if at_rate:
-    motion_log = (case / 'motion.log').read_text(errors='replace')
+    # Keep the full log as the conservative fallback if no exit was observed.
+    motion_log = (
+        stream_motion
+        if stream_motion is not None
+        else (case / 'motion.log').read_text(errors='replace')
+        if (case / 'motion.log').exists()
+        else ''
+    )
     behind = not_in_front(motion_log, 'repainter', 'the repainted window') if args.strip_behind else strip_behind(motion_log)
     if args.strip_behind or args.beside:
         result['repainted'] = args.strip_behind or f'beside:{args.beside}'

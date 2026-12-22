@@ -39,6 +39,8 @@ fn device(platform: Platform) -> DeviceFacts {
         metalfx: false,
         upscaler: ActiveUpscaler::Off,
         receive_buffer: None,
+        wireless: false,
+        wifi_keepawake_active: false,
     }
 }
 
@@ -46,6 +48,7 @@ const CAN: Abilities = Abilities {
     bitrate: true,
     live_kbps: 45_000,
     resize: true,
+    wifi_keepawake: false,
 };
 
 /// The host's snapshot with `late` of 1800 pictures late, most time lost in `stage`.
@@ -360,6 +363,35 @@ fn a_slow_decoder_names_full_chroma_and_steps_down() {
         &CAN,
     );
     assert!(hot.advice.contains(&Advice::CoolDown));
+    // Thermal pressure without decode samples (`worst_decode_ms < 0.0`) emits KeyNumber::None.
+    let hot_no_decode = diagnose(
+        &Report {
+            worst_decode_ms: -1.0,
+            ..report(&[Finding::Heat])
+        },
+        None,
+        &stream(),
+        &device(Platform::Android),
+        &CAN,
+    );
+    assert_eq!(hot_no_decode.cause, RootCause::DecodePressure);
+    assert_eq!(hot_no_decode.key, KeyNumber::None);
+    // Bitrate stepdown is omitted once live_kbps is already at or below TRIAL_FLOOR_KBPS.
+    let at_floor = Abilities {
+        live_kbps: rubylight_native_api::doctor::TRIAL_FLOOR_KBPS,
+        ..CAN
+    };
+    let net_at_floor = diagnose(
+        &Report {
+            worst_loss_percent: 4.0,
+            ..report(&[Finding::Network])
+        },
+        None,
+        &stream(),
+        &device(Platform::Android),
+        &at_floor,
+    );
+    assert!(net_at_floor.remedies.is_empty());
     // A host that cannot change the stream's mode gets the advice alone.
     let fixed = Abilities {
         resize: false,
@@ -474,7 +506,10 @@ fn upscaler_choices_are_spatial_and_metalfx_only_on_macos() {
                 if platform == Platform::Android && (hdr || ten_bit || pyrowave) {
                     assert!(pick.is_err());
                 } else {
-                    assert!(pick.is_ok(), "{platform:?} {hdr} {ten_bit} {pyrowave}: {pick:?}");
+                    assert!(
+                        pick.is_ok(),
+                        "{platform:?} {hdr} {ten_bit} {pyrowave}: {pick:?}"
+                    );
                 }
                 every.push(format!("{pick:?}"));
             }
@@ -528,6 +563,64 @@ fn upscaler_choices_are_spatial_and_metalfx_only_on_macos() {
     for word in ["sgsr2", "sgsr 2", "temporal", "experimental"] {
         assert!(!all.contains(word), "{word}");
     }
+}
+
+#[test]
+fn wifi_bursts_prioritize_keepawake_remedy_on_wireless_and_stay_quiet_on_wired() {
+    let bursts = Report {
+        late_samples: 12,
+        ..report(&[Finding::Bursts])
+    };
+    let can_ka = Abilities {
+        wifi_keepawake: true,
+        ..CAN
+    };
+    // Wired device never gets Keep Wi-Fi awake remedy or advice.
+    let wired = diagnose(
+        &bursts,
+        None,
+        &stream(),
+        &device(Platform::Windows),
+        &can_ka,
+    );
+    assert_eq!(wired.cause, RootCause::NetworkJitter);
+    assert!(!wired.remedies.contains(&Remedy::WifiKeepAwake));
+    assert!(!wired.advice.contains(&Advice::WifiKeepAwake));
+
+    // Wireless device with bunched frames puts Keep Wi-Fi awake BEFORE bitrate step-down.
+    let wireless = DeviceFacts {
+        wireless: true,
+        ..device(Platform::Android)
+    };
+    let offered = diagnose(&bursts, None, &stream(), &wireless, &can_ka);
+    assert_eq!(offered.remedies.first(), Some(&Remedy::WifiKeepAwake));
+    assert!(offered.remedies.len() == 2);
+    assert!(!offered.advice.contains(&Advice::WifiKeepAwake));
+
+    // Without live remedy eligibility (e.g. older host or guest), advise the setting when not active.
+    let advised = diagnose(&bursts, None, &stream(), &wireless, &CAN);
+    assert!(!advised.remedies.contains(&Remedy::WifiKeepAwake));
+    assert!(advised.advice.contains(&Advice::WifiKeepAwake));
+
+    // Once keep-awake is already active, neither redundant remedy nor redundant advice appears.
+    let active = DeviceFacts {
+        wifi_keepawake_active: true,
+        ..wireless
+    };
+    let quiet = diagnose(&bursts, None, &stream(), &active, &CAN);
+    assert!(!quiet.remedies.contains(&Remedy::WifiKeepAwake));
+    assert!(!quiet.advice.contains(&Advice::WifiKeepAwake));
+
+    // Plain network loss without bursts still offers bitrate first, then Keep Wi-Fi awake.
+    let loss = Report {
+        worst_loss_percent: 4.0,
+        ..report(&[Finding::Network])
+    };
+    let ordered = diagnose(&loss, None, &stream(), &wireless, &can_ka);
+    assert!(matches!(
+        ordered.remedies.as_slice(),
+        [Remedy::BitrateStepdown { .. }, Remedy::WifiKeepAwake]
+    ));
 }
 
 #[test]

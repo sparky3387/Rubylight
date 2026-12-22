@@ -6,24 +6,17 @@ package com.limelight.nvstream.http;
 
 import com.limelight.nativeapi.NativeApiFixtures;
 
-import org.bouncycastle.asn1.x500.X500Name;
-import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
-import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder;
-import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder;
-
 import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
-import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.MessageDigest;
 import java.security.PrivateKey;
@@ -31,7 +24,6 @@ import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.Date;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -181,29 +173,22 @@ public final class TestHttpServer implements AutoCloseable {
             java.security.Security.insertProviderAt(sunEc, 1);
         }
         if (primaryCert != null) return;
-        try {
-            KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
-            gen.initialize(2048);
-            primaryKeys = gen.generateKeyPair();
-            secondaryKeys = gen.generateKeyPair();
-            X500Name primaryName = new X500Name("CN=Rubylight Test Host");
-            X500Name secondaryName = new X500Name("CN=Other Test Host");
-            primaryCert = new JcaX509CertificateConverter().getCertificate(
-                    new JcaX509v3CertificateBuilder(primaryName, BigInteger.ONE, new Date(0),
-                            new Date(4102444800000L), primaryName, primaryKeys.getPublic())
-                            .build(new JcaContentSignerBuilder("SHA256withRSA").build(primaryKeys.getPrivate())));
-            secondaryCert = new JcaX509CertificateConverter().getCertificate(
-                    new JcaX509v3CertificateBuilder(secondaryName, BigInteger.TWO, new Date(0),
-                            new Date(4102444800000L), secondaryName, secondaryKeys.getPublic())
-                            .build(new JcaContentSignerBuilder("SHA256withRSA").build(secondaryKeys.getPrivate())));
-        } catch (Exception e) {
-            throw new IllegalStateException(e);
-        }
+        NativeApiFixtures.TlsIdentity host = NativeApiFixtures.hostIdentity();
+        NativeApiFixtures.TlsIdentity other = NativeApiFixtures.otherIdentity();
+        primaryKeys = host.keys;
+        primaryCert = host.certificate;
+        secondaryKeys = other.keys;
+        secondaryCert = other.certificate;
     }
 
     public static X509Certificate hostCert() {
         ensureIdentities();
         return primaryCert;
+    }
+
+    public static KeyPair hostKeyPair() {
+        ensureIdentities();
+        return primaryKeys;
     }
 
     public static PrivateKey hostKey() {

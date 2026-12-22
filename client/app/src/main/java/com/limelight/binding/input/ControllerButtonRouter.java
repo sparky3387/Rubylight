@@ -102,7 +102,7 @@ final class ControllerButtonRouter {
                 return true;
             }
             // Firmware injects the press and release together; hold Guide long enough for games to see it
-            long remaining = NightjarInputJni.tapHoldRemainingMs(event.getDownTime(), event.getEventTime());
+            long remaining = ControllerHandler.tapHoldRemainingMs(event.getDownTime(), event.getEventTime());
             if (remaining > 0) {
                 scheduleDefaultGuideRelease(context, remaining);
                 return true;
@@ -140,7 +140,7 @@ final class ControllerButtonRouter {
             context.quitButtons &= ~ControllerHandler.quitButton(keyCode);
             releaseQuitCombo(context, context.quitButtons);
             if (handler.prefConfig.flipFaceButtons) {
-                keyCode = NightjarInputJni.flipFaceButtonKeyCode(keyCode);
+                keyCode = ControllerHandler.flipFaceButtonKeyCode(keyCode);
             }
         }
 
@@ -183,12 +183,14 @@ final class ControllerButtonRouter {
         int finalKeyCode = keyCode;
         long eventTime = event.getEventTime();
         int scanCode = event.getScanCode();
-        Runnable previous = context.pendingButtonReleases.remove(finalKeyCode);
-        if (previous != null) {
-            handler.mainThreadHandler.removeCallbacks(previous);
+        if (!context.pendingButtonReleases.isEmpty()) {
+            Runnable previous = context.pendingButtonReleases.remove(finalKeyCode);
+            if (previous != null) {
+                handler.mainThreadHandler.removeCallbacks(previous);
+            }
         }
-        long remaining = NightjarInputJni.tapHoldRemainingMs(event.getDownTime(), eventTime);
-        if (remaining > 0 && NightjarInputJni.isHandledGamepadKey(finalKeyCode, scanCode, context.hasPaddles)) {
+        long remaining = ControllerHandler.tapHoldRemainingMs(event.getDownTime(), eventTime);
+        if (remaining > 0 && ControllerHandler.isHandledGamepadKey(finalKeyCode, scanCode, context.hasPaddles)) {
             Runnable release = new Runnable() {
                 @Override
                 public void run() {
@@ -224,7 +226,7 @@ final class ControllerButtonRouter {
         }
         int stepFlags = buttonStepOut[4];
         if ((stepFlags & 1) != 0 &&
-                NightjarInputJni.startLongPressTogglesMouse(
+                ControllerHandler.startLongPressTogglesMouse(
                         context.startDownTime, eventTime, handler.prefConfig.mouseEmulation)) {
             context.toggleMouseEmulation();
         }
@@ -255,7 +257,7 @@ final class ControllerButtonRouter {
         handler.sendControllerInputPacket(context);
 
         // pressedButtons too: after a clickpad press, a Select or LB still held is not in inputMap.
-        if (NightjarInputJni.shouldOpenMenuOnRelease(
+        if (ControllerHandler.shouldOpenMenuOnRelease(
                 context.pendingExit, context.inputMap, context.pressedButtons.isEmpty())) {
             context.pendingExit = false;
             if (handler.activityContext instanceof Game) {
@@ -293,7 +295,7 @@ final class ControllerButtonRouter {
             context.quitButtons |= ControllerHandler.quitButton(keyCode);
             holdQuitCombo(context, context.quitButtons);
             if (handler.prefConfig.flipFaceButtons) {
-                keyCode = NightjarInputJni.flipFaceButtonKeyCode(keyCode);
+                keyCode = ControllerHandler.flipFaceButtonKeyCode(keyCode);
             }
         }
 
@@ -304,13 +306,17 @@ final class ControllerButtonRouter {
                 if (!repeat) {
                     endStartTap(context);
                 }
-                StartRadialWheelState.StartDownAction action = wheel.onStartDown(context, repeat);
-                if (action == StartRadialWheelState.StartDownAction.HOLD_START) {
-                    context.startHeldDown = new KeyEvent(event);
-                    return true;
-                }
-                if (action == StartRadialWheelState.StartDownAction.SWALLOW) {
-                    return true;
+                boolean otherButtonHeld = !wheel.isOverlayVisible()
+                        && (ControllerHandler.heldButtons(context) & ~ControllerPacket.PLAY_FLAG) != 0;
+                if (!otherButtonHeld) {
+                    StartRadialWheelState.StartDownAction action = wheel.onStartDown(context, repeat);
+                    if (action == StartRadialWheelState.StartDownAction.HOLD_START) {
+                        context.startHeldDown = new KeyEvent(event);
+                        return true;
+                    }
+                    if (action == StartRadialWheelState.StartDownAction.SWALLOW) {
+                        return true;
+                    }
                 }
             }
         } else if (keyCode != KeyEvent.KEYCODE_BUTTON_START && !context.startTapping) {
@@ -339,10 +345,12 @@ final class ControllerButtonRouter {
             sendHeldGuide(context);
         }
 
-        Runnable pendingRelease = context.pendingButtonReleases.remove(keyCode);
-        if (pendingRelease != null) {
-            handler.mainThreadHandler.removeCallbacks(pendingRelease);
-            pendingRelease.run();
+        if (!context.pendingButtonReleases.isEmpty()) {
+            Runnable pendingRelease = context.pendingButtonReleases.remove(keyCode);
+            if (pendingRelease != null) {
+                handler.mainThreadHandler.removeCallbacks(pendingRelease);
+                pendingRelease.run();
+            }
         }
 
         int physicalKey = event.getScanCode() != 0 ? event.getScanCode() : ~event.getKeyCode();
@@ -378,7 +386,7 @@ final class ControllerButtonRouter {
 
         // Wait for the menu combo to lift so it cannot activate a menu item. It goes by the
         // held buttons: a clickpad press before Start+RB took Select and LB out of inputMap.
-        boolean menuCombo = NightjarInputJni.shouldArmMenuComboWith(ControllerHandler.heldButtons(context), handler.menuComboMask);
+        boolean menuCombo = ControllerHandler.shouldArmMenuComboWith(ControllerHandler.heldButtons(context), handler.effectiveMenuComboMask());
         if (menuCombo) {
             context.pendingExit = true;
         }
@@ -507,7 +515,7 @@ final class ControllerButtonRouter {
         }
     }
 
-    private void sendHeldStart(ControllerHandler.InputDeviceContext context) {
+    void sendHeldStart(ControllerHandler.InputDeviceContext context) {
         ControllerHandler.RadialWheelHost wheel = handler.radialWheelHost;
         if (wheel == null || !wheel.onChord(context)) return;
         KeyEvent down = context.startHeldDown;
@@ -538,18 +546,19 @@ final class ControllerButtonRouter {
     }
 
     void holdQuitCombo(ControllerHandler.GenericControllerContext context, int buttons) {
-        context.quitComboPending = NightjarInputJni.holdQuitComboStep(
-                context.quitComboPending, buttons, handler.prefConfig.gamepadQuitCombo);
+        int quitMask = handler.effectiveQuitComboMask();
+        if (!context.quitComboPending && quitMask != 0 && buttons == quitMask) {
+            context.quitComboPending = true;
+        }
     }
 
     // Like the menu combo, the stream ends once every button is up, so none stays held on the PC.
     void releaseQuitCombo(ControllerHandler.GenericControllerContext context, int buttons) {
-        if (!context.quitComboPending) {
+        if (!context.quitComboPending || buttons != 0) {
             return;
         }
-        int res = NightjarInputJni.releaseQuitComboStep(context.quitComboPending, buttons);
-        context.quitComboPending = (res & 1) != 0;
-        if ((res & 2) != 0 && handler.activityContext instanceof Game) {
+        context.quitComboPending = false;
+        if (handler.activityContext instanceof Game) {
             Game game = (Game) handler.activityContext;
             if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
                 game.leaveStreamFromController();

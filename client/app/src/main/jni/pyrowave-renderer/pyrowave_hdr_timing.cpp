@@ -29,9 +29,9 @@ void Renderer::configurePreacquire(bool setting) {
     char value[PROP_VALUE_MAX] = {};
     __system_property_get("debug.nightjar.pyro_preacquire", value);
     const bool requested = std::strcmp(value, "1") == 0 || (std::strcmp(value, "0") != 0 && setting);
-    preacquireImages = requested && framePacingMode == 0;
+    preacquireImages = requested && framePacingMode == 0 && !frontBuffer;
     if (requested) {
-        LOGI("PyroWave swapchain pre-acquire %s", preacquireImages ? "on" : "asked for, but off in paced modes");
+        LOGI("PyroWave swapchain pre-acquire %s", preacquireImages ? "on" : "off for paced or shared presentation");
     }
 }
 
@@ -120,6 +120,8 @@ bool Renderer::applyPendingHdr() {
         hdrPending = transferPending = false;
     }
     const bool changed = hdr != enabled;
+    const bool metadataChanged = sharedPresented && enabled && !hlg && vk.SetHdrMetadataEXT &&
+            std::memcmp(&hdrMetadata, &metadata, sizeof(metadata)) != 0;
     hdr = enabled;
     hdrMetadata = metadata;
     if (transfer != hlg) {
@@ -131,8 +133,8 @@ bool Renderer::applyPendingHdr() {
         logHdrOutput();
         return recreateSwapchain();
     }
-    // The dataspace override keeps the same swapchain for HDR on and off; only the window changes.
-    if (changed && !dataspaceOverride) return recreateSwapchain();
+    // Android latches a new dataspace with a queued buffer. A shared image is only queued once.
+    if ((changed && (!dataspaceOverride || sharedPresented)) || metadataChanged) return recreateSwapchain();
     applyHdrMetadata();
     return applyWindowDataspace();
 }

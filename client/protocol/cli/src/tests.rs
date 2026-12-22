@@ -155,3 +155,14 @@ fn the_look_pattern_is_the_seeds() {
         .iter()
         .any(|&step| step != (0, 0)));
 }
+
+#[test]
+fn atoi_saturates_instead_of_returning_zero_or_wrapping_i32() {
+    assert_eq!(atoi("  -42px"), -42);
+    assert_eq!(atoi("+123"), 123);
+    assert_eq!(atoi("abc"), 0);
+    assert_eq!(atoi("99999999999999999999999"), i64::MAX);
+    assert_eq!(atoi("-99999999999999999999999"), i64::MIN);
+    assert_eq!(atoi_i32("4294967936"), i32::MAX);
+    assert_eq!(atoi_i32("-4294967936"), i32::MIN);
+}

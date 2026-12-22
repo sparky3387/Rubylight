@@ -1,3 +1,10 @@
+// Local dev checks supply a checkout-specific directory in the locked build pool.
+// Android Studio, CI and release scripts use the normal app/build layout.
+def devAppBuildDir = providers.gradleProperty('rubylightAppBuildDir').orNull
+if (devAppBuildDir) {
+    layout.buildDirectory.set(file(devAppBuildDir))
+}
+
 apply plugin: 'com.android.application'
 
 def keystoreProperties = new Properties()
@@ -64,6 +71,495 @@ def watchForHungTests(Test task) {
     }
 }
 
+// Deterministic LPT weight-balanced test sharding so Robolectric/Activity-heavy suites
+// distribute evenly across -PtestShard=k/n workers instead of skewing alphabetically.
+class TestShardPlanner {
+    static final java.util.regex.Pattern ROBOLECTRIC_TEST = java.util.regex.Pattern.compile(
+            /(?m)^\s*(?:@RunWith\s*\(\s*(?:org\.robolectric\.)?(?:Parameterized)?RobolectricTestRunner\.class\s*\)|@Config\s*\(|import\s+(?:static\s+)?org\.robolectric\.)/)
+    static final java.util.regex.Pattern ACTIVITY_LAUNCH = java.util.regex.Pattern.compile(
+            /(Robolectric\.buildActivity|Robolectric\.setupActivity|ActivityScenario)/)
+    private static final java.util.regex.Pattern COMMENTS_OR_STRINGS = java.util.regex.Pattern.compile(
+            /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/[^\n]*|\/\*.*?\*\//, java.util.regex.Pattern.DOTALL)
+    private static final java.util.regex.Pattern PACKAGE_DECL = java.util.regex.Pattern.compile(
+            /(?m)^\s*package\s+([A-Za-z0-9_.]+)\s*;?/)
+    private static final java.util.regex.Pattern IMPORT_STMT = java.util.regex.Pattern.compile(
+            /(?m)^\s*import\s+(static\s+)?([A-Za-z0-9_.*]+)\s*;?/)
+    private static final java.util.regex.Pattern IMPLEMENTS_CLASS = java.util.regex.Pattern.compile(
+            /@Implements\b[^{}]*?\bclass\s+([A-Za-z0-9_]+)\b/, java.util.regex.Pattern.DOTALL)
+    private static final java.util.regex.Pattern TEST_ANNOTATION =
+            java.util.regex.Pattern.compile(/@Test\b/)
+    private static final java.util.regex.Pattern CONFIG_ANNOTATION =
+            java.util.regex.Pattern.compile(/@Config\s*\([^)]*\)/, java.util.regex.Pattern.DOTALL)
+    private static final java.util.regex.Pattern CONFIG_SDK_ATTR =
+            java.util.regex.Pattern.compile(/\bsdk\s*=\s*(?:\{([^}]+)\}|([^,)\s]+))/)
+    private static final java.util.regex.Pattern VERSION_CODE_REF =
+            java.util.regex.Pattern.compile(/^(?:android\.os\.)?Build\.VERSION_CODES\.([A-Z0-9_]+)$/)
+    private static final Map<String, Integer> VERSION_CODES = [
+            'N': 24, 'N_MR1': 25, 'O': 26, 'O_MR1': 27, 'P': 28,
+            'Q': 29, 'R': 30, 'S': 31, 'S_V2': 32,
+            'TIRAMISU': 33, 'UPSIDE_DOWN_CAKE': 34,
+            'VANILLA_ICE_CREAM': 35, 'BAKLAVA': 36,
+    ]
+    private static final java.util.regex.Pattern HEAVY_UI_NAME =
+            java.util.regex.Pattern.compile(/(Activity|Game|AppView|PcView|Settings|Overlay|Menu|Shell|Dialog|Navigation|Controller|Recovery)/)
+
+    static String stripComments(String text) {
+        def matcher = COMMENTS_OR_STRINGS.matcher(text)
+        StringBuffer sb = new StringBuffer()
+        while (matcher.find()) {
+            String tok = matcher.group(0)
+            matcher.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(tok.startsWith('/') ? ' ' : tok))
+        }
+        matcher.appendTail(sb)
+        return sb.toString()
+    }
+
+    private static String extractPackage(String stripped) {
+        def m = PACKAGE_DECL.matcher(stripped)
+        return m.find() ? m.group(1) : ''
+    }
+
+    private static Set<String> extractShadowClasses(String stripped) {
+        Set<String> shadows = new HashSet<>()
+        def m = IMPLEMENTS_CLASS.matcher(stripped)
+        while (m.find()) {
+            shadows.add(m.group(1))
+        }
+        return shadows
+    }
+
+    private static boolean referencesHelper(String stripped, String callerPkg, String helperKey,
+                                            Map<String, java.util.regex.Pattern> wordPatterns) {
+        int slash = helperKey.lastIndexOf('/')
+        String simpleName = slash >= 0 ? helperKey.substring(slash + 1) : helperKey
+        if (!stripped.contains(simpleName)) return false
+        def wordPattern = wordPatterns.computeIfAbsent(simpleName) {
+            java.util.regex.Pattern.compile('\\b' + java.util.regex.Pattern.quote(simpleName) + '\\b')
+        }
+        if (!wordPattern.matcher(stripped).find()) return false
+        String helperPkg = slash >= 0 ? helperKey.substring(0, slash).replace('/', '.') : ''
+        String helperFqn = helperKey.replace('/', '.')
+        if (callerPkg == helperPkg) return true
+        if (stripped.contains(helperFqn)) return true
+        def impMatcher = IMPORT_STMT.matcher(stripped)
+        while (impMatcher.find()) {
+            String target = impMatcher.group(2)
+            if (target == helperFqn || target.startsWith(helperFqn + '.') ||
+                    (helperPkg && target == helperPkg + '.*')) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static boolean importsTestLauncher(String callerKey, String stripped,
+                                               Set<String> testLaunchers,
+                                               Map<String, Set<String>> shadowClassesByTest) {
+        def impMatcher = IMPORT_STMT.matcher(stripped)
+        while (impMatcher.find()) {
+            boolean isStatic = impMatcher.group(1) != null
+            String target = impMatcher.group(2)
+            String[] parts = target.split('\\.')
+            for (int i = 0; i < parts.length; i++) {
+                if (!parts[i].endsWith('Test')) continue
+                String clsKey = parts[0..i].join('/')
+                if (clsKey == callerKey || !testLaunchers.contains(clsKey)) continue
+                String member = (i + 1 < parts.length) ? parts[i + 1] : ''
+                if (isStatic || (member && !shadowClassesByTest.get(clsKey).contains(member))) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    /**
+     * Finds every test class that launches an Activity indirectly through a non-{@code *Test}
+     * helper (transitively) or via a non-shadow static/inner-class import from another
+     * Activity-launching {@code *Test} class.
+     */
+    static Set<String> findIndirectActivityTests(Map<String, File> allSourceFiles) {
+        if (allSourceFiles == null || allSourceFiles.isEmpty()) return Collections.emptySet()
+        Map<String, String> stripped = new LinkedHashMap<>(allSourceFiles.size())
+        Map<String, String> pkgs = new HashMap<>(allSourceFiles.size())
+        Set<String> activityHelpers = new LinkedHashSet<>()
+        Set<String> testLaunchers = new LinkedHashSet<>()
+        Map<String, Set<String>> shadowClassesByTest = new HashMap<>()
+
+        allSourceFiles.each { String key, File file ->
+            String clean = stripComments(file.getText('UTF-8'))
+            stripped[key] = clean
+            pkgs[key] = extractPackage(clean)
+            if (ACTIVITY_LAUNCH.matcher(clean).find()) {
+                if (key.endsWith('Test')) {
+                    testLaunchers.add(key)
+                    shadowClassesByTest[key] = extractShadowClasses(clean)
+                } else {
+                    activityHelpers.add(key)
+                }
+            }
+        }
+
+        Map<String, java.util.regex.Pattern> wordPatterns = new HashMap<>()
+        boolean changed = true
+        while (changed) {
+            changed = false
+            for (Map.Entry<String, String> entry : stripped.entrySet()) {
+                String key = entry.key
+                if (key.endsWith('Test') || activityHelpers.contains(key)) continue
+                String clean = entry.value
+                String pkg = pkgs[key]
+                boolean hits = importsTestLauncher(key, clean, testLaunchers, shadowClassesByTest) ||
+                        activityHelpers.any { String helper -> referencesHelper(clean, pkg, helper, wordPatterns) }
+                if (hits) {
+                    activityHelpers.add(key)
+                    changed = true
+                }
+            }
+        }
+
+        Set<String> indirect = new TreeSet<>()
+        stripped.each { String key, String clean ->
+            if (!key.endsWith('Test')) return
+            if (testLaunchers.contains(key)) return
+            String pkg = pkgs[key]
+            if (importsTestLauncher(key, clean, testLaunchers, shadowClassesByTest) ||
+                    activityHelpers.any { String helper -> referencesHelper(clean, pkg, helper, wordPatterns) }) {
+                indirect.add(key)
+            }
+        }
+        return indirect
+    }
+
+    static String classifyTier(String text) {
+        return classifyTier(text, null, Collections.emptySet())
+    }
+
+    static String classifyTier(String text, String relPath, Set<String> indirectActivityTests) {
+        if (!ROBOLECTRIC_TEST.matcher(text).find()) {
+            return 'pure'
+        }
+        if (ACTIVITY_LAUNCH.matcher(stripComments(text)).find()) {
+            return 'robo-activity'
+        }
+        return (relPath != null && indirectActivityTests.contains(relPath)) ? 'robo-activity' : 'robo-lite'
+    }
+
+    static Set<Integer> extractConfigSdks(String text) {
+        Set<Integer> sdks = new TreeSet<>()
+        def cfgMatcher = CONFIG_ANNOTATION.matcher(text)
+        while (cfgMatcher.find()) {
+            def attrMatcher = CONFIG_SDK_ATTR.matcher(cfgMatcher.group(0))
+            while (attrMatcher.find()) {
+                String raw = attrMatcher.group(1) != null ? attrMatcher.group(1) : attrMatcher.group(2)
+                raw.split(',').each { String token ->
+                    String t = token.trim()
+                    if (!t) return
+                    if (t ==~ /\d+/) {
+                        sdks.add(Integer.parseInt(t))
+                    } else {
+                        def vcMatcher = VERSION_CODE_REF.matcher(t)
+                        if (vcMatcher.matches()) {
+                            Integer api = VERSION_CODES[vcMatcher.group(1)]
+                            if (api != null) sdks.add(api)
+                        }
+                    }
+                }
+            }
+        }
+        return sdks
+    }
+
+    static Map<String, List<String>> partitionByTier(Map<String, File> testFiles, List<String> selected) {
+        return partitionByTier(testFiles, selected, Collections.emptySet())
+    }
+
+    static Map<String, List<String>> partitionByTier(Map<String, File> testFiles, List<String> selected,
+                                                     Set<String> indirectActivityTests) {
+        Map<String, List<String>> tiers = [
+                'pure'         : new ArrayList<String>(),
+                'robo-lite'    : new ArrayList<String>(),
+                'robo-activity': new ArrayList<String>(),
+        ]
+        selected.each { String rel ->
+            String text = testFiles[rel].getText('UTF-8')
+            tiers[classifyTier(text, rel, indirectActivityTests)].add(rel)
+        }
+        tiers.values().each { Collections.sort(it) }
+        return tiers
+    }
+
+    static Map<String, Long> loadTimingMap(File timingFile) {
+        Map<String, Long> timings = new LinkedHashMap<>()
+        if (timingFile == null || !timingFile.isFile()) return timings
+        timingFile.readLines('UTF-8').each { String rawLine ->
+            String line = rawLine.trim()
+            if (!line || line.startsWith('#')) return
+            int sep = line.indexOf('=')
+            if (sep <= 0) return
+            String rawKey = line.substring(0, sep).trim()
+                    .replaceAll(/\.(java|kt|class)$/, '')
+                    .replace('.', '/')
+            String rawVal = line.substring(sep + 1).trim()
+            if (!rawKey || !rawVal) return
+            try {
+                double parsed = Double.parseDouble(rawVal)
+                if (Double.isFinite(parsed) && parsed > 0.0d) {
+                    timings[rawKey] = Math.max(1L, Math.round(parsed))
+                }
+            } catch (NumberFormatException ignored) {
+                // Ignore malformed timing rows rather than breaking test execution.
+            }
+        }
+        return timings
+    }
+
+    static long estimateWeight(String relPath, File file, Map<String, Long> timingMap) {
+        return estimateWeight(relPath, file, timingMap, Collections.emptySet())
+    }
+
+    static long estimateWeight(String relPath, File file, Map<String, Long> timingMap,
+                               Set<String> indirectActivityTests) {
+        Long timed = timingMap.get(relPath)
+        if (timed != null && timed > 0L) return timed
+        String text = file.getText('UTF-8')
+        long size = file.length()
+        int testCount = 0
+        def testMatcher = TEST_ANNOTATION.matcher(text)
+        while (testMatcher.find()) {
+            testCount++
+        }
+        testCount = Math.max(1, testCount)
+        String tier = classifyTier(text, relPath, indirectActivityTests)
+        if (tier != 'pure') {
+            boolean launchesActivity = (tier == 'robo-activity')
+            boolean isParameterized = text.contains('Parameterized')
+            int sdkMult = 1
+            def cfgMatcher = CONFIG_ANNOTATION.matcher(text)
+            while (cfgMatcher.find()) {
+                def attrMatcher = CONFIG_SDK_ATTR.matcher(cfgMatcher.group(0))
+                while (attrMatcher.find()) {
+                    if (attrMatcher.group(1) != null) {
+                        int entries = attrMatcher.group(1).split(',').count { it.trim().length() > 0 }
+                        if (entries > sdkMult) sdkMult = entries
+                    }
+                }
+            }
+            long weight = launchesActivity ? 2200L : 1200L
+            if (isParameterized) weight += 800L
+            weight += (launchesActivity ? 350L : 180L) * testCount * sdkMult
+            weight += Math.floorDiv(size, 32L) * sdkMult
+            if (HEAVY_UI_NAME.matcher(file.name).find()) weight += 400L
+            return weight
+        }
+        long weight = 100L + 40L * testCount + Math.floorDiv(size, 128L)
+        if (text.contains('RustBridge') || file.name.contains('Native')) weight += 250L
+        return weight
+    }
+
+    static List<String> selectShard(
+            Map<String, File> testFiles,
+            int shardIdx,
+            int shardTotal,
+            Map<String, Long> timingMap
+    ) {
+        return selectShard(testFiles, shardIdx, shardTotal, timingMap, Collections.emptySet())
+    }
+
+    static List<String> selectShard(
+            Map<String, File> testFiles,
+            int shardIdx,
+            int shardTotal,
+            Map<String, Long> timingMap,
+            Set<String> indirectActivityTests
+    ) {
+        List<Map<String, Object>> weighted = new ArrayList<>(testFiles.size())
+        Map<Integer, List<Map<String, Object>>> sdkCandidates = new TreeMap<>()
+        testFiles.each { String rel, File file ->
+            String text = file.getText('UTF-8')
+            Set<Integer> sdks = extractConfigSdks(text)
+            Map<String, Object> entry = [rel: rel, weight: estimateWeight(rel, file, timingMap, indirectActivityTests), sdks: sdks]
+            weighted.add(entry)
+            sdks.each { Integer sdk ->
+                sdkCandidates.computeIfAbsent(sdk) { new ArrayList<Map<String, Object>>() }.add(entry)
+            }
+        }
+        weighted.sort { Map<String, Object> a, Map<String, Object> b ->
+            int cmp = Long.compare((long) b.weight, (long) a.weight)
+            cmp != 0 ? cmp : ((String) a.rel) <=> ((String) b.rel)
+        }
+        long[] shardLoads = new long[shardTotal]
+        int[] shardCounts = new int[shardTotal]
+        List<List<String>> buckets = (0..<shardTotal).collect { new ArrayList<String>() }
+
+        // CI only saves Robolectric's instrumented SDK cache from shard 1, so pin a minimal
+        // deterministic cover of every distinct @Config(sdk = ...) version into shard 1 before LPT.
+        Set<String> pinned = new LinkedHashSet<>()
+        if (shardTotal > 1 && !sdkCandidates.isEmpty()) {
+            Set<Integer> covered = new LinkedHashSet<>()
+            List<Integer> allSdks = new ArrayList<>(sdkCandidates.keySet())
+            while (covered.size() < allSdks.size()) {
+                List<Integer> missing = allSdks.findAll { !covered.contains(it) }
+                missing.sort { Integer a, Integer b ->
+                    int cmp = Integer.compare(sdkCandidates[a].size(), sdkCandidates[b].size())
+                    cmp != 0 ? cmp : Integer.compare(a, b)
+                }
+                int targetSdk = missing[0]
+                List<Map<String, Object>> candidates = new ArrayList<>(sdkCandidates[targetSdk])
+                candidates.sort { Map<String, Object> a, Map<String, Object> b ->
+                    int gainA = ((Set<Integer>) a.sdks).count { !covered.contains(it) }
+                    int gainB = ((Set<Integer>) b.sdks).count { !covered.contains(it) }
+                    int cmp = Integer.compare(gainB, gainA)
+                    if (cmp != 0) return cmp
+                    cmp = Long.compare((long) a.weight, (long) b.weight)
+                    return cmp != 0 ? cmp : ((String) a.rel) <=> ((String) b.rel)
+                }
+                Map<String, Object> bestEntry = candidates[0]
+                String rel = (String) bestEntry.rel
+                if (pinned.add(rel)) {
+                    buckets[0].add(rel)
+                    shardLoads[0] += (long) bestEntry.weight
+                    shardCounts[0]++
+                }
+                covered.addAll((Set<Integer>) bestEntry.sdks)
+            }
+        }
+
+        weighted.each { Map<String, Object> entry ->
+            if (pinned.contains((String) entry.rel)) return
+            int best = 0
+            for (int s = 1; s < shardTotal; s++) {
+                if (shardLoads[s] < shardLoads[best] ||
+                        (shardLoads[s] == shardLoads[best] && shardCounts[s] < shardCounts[best])) {
+                    best = s
+                }
+            }
+            buckets[best].add((String) entry.rel)
+            shardLoads[best] += (long) entry.weight
+            shardCounts[best]++
+        }
+        List<String> selected = new ArrayList<>(buckets[shardIdx - 1])
+        Collections.sort(selected)
+        return selected
+    }
+
+    static String digestSelected(List<String> selected) {
+        byte[] digest = java.security.MessageDigest.getInstance('SHA-256')
+                .digest(selected.join('\n').getBytes(java.nio.charset.StandardCharsets.UTF_8))
+        return java.util.HexFormat.of().formatHex(digest).substring(0, 16)
+    }
+}
+
+def unitTestFastTests = project.findProperty('fastTests')?.toString()?.equalsIgnoreCase('true') ?: false
+def unitTestRubylightList = project.findProperty('rubylightTestList')
+def unitTestShardProp = project.findProperty('testShard')
+def unitTestHasCliFilter = gradle.startParameter.taskRequests.any { req ->
+    req.args.any { arg -> arg == '--tests' || arg.startsWith('--tests=') }
+}
+if (unitTestFastTests && (unitTestRubylightList != null || unitTestShardProp != null)) {
+    throw new GradleException('fastTests=true cannot be combined with rubylightTestList or testShard')
+}
+def parseNonNegativeForkEvery = { String propName, int defaultValue ->
+    def rawVal = project.findProperty(propName)
+    if (rawVal == null) return defaultValue
+    def valStr = rawVal.toString().trim()
+    int parsed
+    try {
+        parsed = Integer.parseInt(valStr)
+    } catch (NumberFormatException e) {
+        throw new GradleException("${propName} must be a non-negative integer, got '${valStr}'")
+    }
+    if (parsed < 0) {
+        throw new GradleException("${propName} must be a non-negative integer, got '${valStr}'")
+    }
+    return parsed
+}
+def unitTestConfiguredForks = (project.findProperty('unitTestForks') ?: '2') as int
+def unitTestActivityForkEvery = parseNonNegativeForkEvery('unitTestForkEvery', 16)
+// Non-Activity Robolectric suites peak at ~779 MB live / 1292 MB committed heap under -Xmx2g
+// with forkEvery=32 (zero full GCs), halving lite workers per shard (2 vs 4 at 24; 49 s vs 70 s).
+def unitTestRoboLiteForkEvery = parseNonNegativeForkEvery('unitTestRoboLiteForkEvery', 32)
+def discoverUnitTestSources = { boolean includeDebugSources = true ->
+    Map<String, File> found = new LinkedHashMap<>()
+    List<String> sourceRoots = includeDebugSources ? ['src/test/java', 'src/testDebug/java'] : ['src/test/java']
+    sourceRoots.each { String rootRel ->
+        File rootDir = file(rootRel)
+        if (rootDir.isDirectory()) {
+            fileTree(rootDir) { include '**/*.java', '**/*.kt' }.visit { d ->
+                if (!d.directory) {
+                    found[d.relativePath.pathString.replaceAll(/\.(java|kt)$/, '')] = d.file
+                }
+            }
+        }
+    }
+    return found
+}
+def discoverUnitTestFiles = { boolean includeDebugSources = true ->
+    Map<String, File> found = new LinkedHashMap<>()
+    discoverUnitTestSources(includeDebugSources).each { String rel, File f ->
+        if (rel.endsWith('Test')) {
+            found[rel] = f
+        }
+    }
+    return found
+}
+def resolveUnitTestShard = { Map<String, File> testFiles, Set<String> indirectActivityTests ->
+    def rawShard = unitTestShardProp.toString().trim()
+    def m = (rawShard =~ /^(\d+)\/(\d+)$/)
+    if (!m.matches()) {
+        throw new GradleException("testShard must be <index>/<total> (e.g. 1/2), got '${rawShard}'")
+    }
+    int shardIdx = m.group(1) as int
+    int shardTotal = m.group(2) as int
+    if (shardTotal < 1 || shardIdx < 1 || shardIdx > shardTotal) {
+        throw new GradleException("testShard out of range: '${rawShard}'")
+    }
+    File timingFile = null
+    def rawTimings = project.findProperty('testShardTimings')
+    if (rawTimings != null) {
+        def timingPath = rawTimings.toString().trim()
+        if (!timingPath) {
+            throw new GradleException('testShardTimings property must not be blank')
+        }
+        def candidate = new File(timingPath)
+        timingFile = candidate.isAbsolute() ? candidate : rootProject.file(timingPath)
+        if (!timingFile.isFile()) {
+            throw new GradleException("testShardTimings file does not exist: ${timingFile}")
+        }
+    } else {
+        def defaultTimingFile = project.file('test-shard-timings.properties')
+        if (defaultTimingFile.isFile()) {
+            timingFile = defaultTimingFile
+        }
+    }
+    def timingMap = TestShardPlanner.loadTimingMap(timingFile)
+    def selected = TestShardPlanner.selectShard(testFiles, shardIdx, shardTotal, timingMap, indirectActivityTests)
+    return [label: "${shardIdx}/${shardTotal}".toString(), selected: selected]
+}
+def unitTestSplitActive = unitTestRubylightList == null && !unitTestFastTests && !unitTestHasCliFilter
+def unitTestSplitState = [
+        shardLabel  : 'all',
+        tiers       : ['pure': [], 'robo-lite': [], 'robo-activity': []],
+        baseDeps    : [],
+        libraryPath : '',
+]
+if (unitTestSplitActive) {
+    Map<String, File> allTestSources = discoverUnitTestSources()
+    Map<String, File> allTestFiles = new LinkedHashMap<>()
+    allTestSources.each { String rel, File f -> if (rel.endsWith('Test')) allTestFiles[rel] = f }
+    Set<String> indirectActivityTests = TestShardPlanner.findIndirectActivityTests(allTestSources)
+    List<String> selected
+    if (unitTestShardProp != null) {
+        def resolved = resolveUnitTestShard(allTestFiles, indirectActivityTests)
+        unitTestSplitState.shardLabel = resolved.label
+        selected = resolved.selected
+    } else {
+        selected = new ArrayList<>(allTestFiles.keySet())
+        Collections.sort(selected)
+    }
+    unitTestSplitState.tiers = TestShardPlanner.partitionByTier(allTestFiles, selected, indirectActivityTests)
+}
+
 android {
     ndkVersion "29.0.14206865"
 
@@ -76,8 +572,8 @@ android {
         minSdk 25
         targetSdk 36
 
-        versionName "7.8.1"
-        versionCode = 440
+        versionName "8.0.1"
+        versionCode = 456
 
         resValue "string", "app_name", brandName
         buildConfigField "String", "BRAND_NAME", "\"${brandName}\""
@@ -123,12 +619,31 @@ android {
     testOptions {
         unitTests.includeAndroidResources = true
         unitTests.all {
+            // Robolectric resolves Android images itself, outside Gradle's repositories.
+            if (System.getenv('NIGHTJAR_CENTRAL_MIRROR') == '1') {
+                systemProperty 'robolectric.dependency.repo.url', 'https://maven-central.storage-download.googleapis.com/maven2'
+            }
             // -PunitTestForks=N for more 2 GB test JVMs; on CI's four cores four took 490 s, two 376 s.
             maxParallelForks = (project.findProperty('unitTestForks') ?: '2') as int
             def testTask = it
-            def rubylightTestList = project.findProperty('rubylightTestList')
-            if (rubylightTestList != null) {
-                def rawPath = rubylightTestList.toString().trim()
+            // Each Robolectric worker extracts native libraries. Keep them on
+            // the build volume when local Linux checks share a small /tmp.
+            if (devAppBuildDir && System.getProperty('os.name') == 'Linux') {
+                systemProperty 'java.io.tmpdir', testTask.temporaryDir.absolutePath
+            }
+            def hostNativeLibsPath = layout.buildDirectory.dir('hostNativeLibs').get().asFile.absolutePath
+            def existingLibraryPath = System.getProperty('java.library.path')
+            def effectiveLibraryPath = existingLibraryPath ?
+                    "${hostNativeLibsPath}${File.pathSeparator}${existingLibraryPath}" : hostNativeLibsPath
+            // The suite takes about 5 minutes; a test that hangs fails the task here instead of
+            // running into CI's 60-minute job limit.
+            timeout = java.time.Duration.ofMinutes(20)
+            systemProperty 'java.library.path', effectiveLibraryPath
+            it.dependsOn('buildHostNightjarCore')
+            watchForHungTests(it)
+
+            if (unitTestRubylightList != null) {
+                def rawPath = unitTestRubylightList.toString().trim()
                 if (!rawPath) {
                     throw new GradleException('rubylightTestList property must not be blank')
                 }
@@ -147,46 +662,69 @@ android {
                 patterns.each { pattern ->
                     testTask.filter.includeTestsMatching(pattern)
                 }
-            } else if (project.findProperty('testShard') != null) {
-                def rawShard = project.findProperty('testShard').toString().trim()
-                def m = (rawShard =~ /^(\d+)\/(\d+)$/)
-                if (!m.matches()) {
-                    throw new GradleException("testShard must be <index>/<total> (e.g. 1/2), got '${rawShard}'")
-                }
-                int shardIdx = m.group(1) as int
-                int shardTotal = m.group(2) as int
-                if (shardTotal < 1 || shardIdx < 1 || shardIdx > shardTotal) {
-                    throw new GradleException("testShard out of range: '${rawShard}'")
-                }
-                def allClasses = []
-                fileTree('src/test/java') { include '**/*Test.java', '**/*Test.kt' }.visit { d ->
-                    if (!d.directory) {
-                        allClasses << d.relativePath.pathString.replaceAll(/\.(java|kt)$/, '')
+                forkEvery = unitTestActivityForkEvery
+                maxHeapSize = '2g'
+            } else if (unitTestFastTests) {
+                boolean isDebugTask = testTask.name.toLowerCase(java.util.Locale.ROOT).contains('debug')
+                def pureTests = []
+                discoverUnitTestFiles(isDebugTask).each { rel, file ->
+                    if (TestShardPlanner.classifyTier(file.getText('UTF-8')) == 'pure') {
+                        pureTests.add(rel)
                     }
                 }
-                allClasses.sort()
-                def selected = []
-                allClasses.eachWithIndex { rel, idx ->
-                    if ((idx % shardTotal) == (shardIdx - 1)) {
-                        selected << rel
-                    }
+                Collections.sort(pureTests)
+                if (pureTests.isEmpty()) {
+                    throw new GradleException('fastTests matched no pure-JVM test classes under src/test/java or src/testDebug/java')
                 }
-                testTask.inputs.property('testShard', "${shardIdx}/${shardTotal}:${selected.size()}")
-                selected.each { rel ->
+                testTask.inputs.property('fastTests', "${pureTests.size()}:${TestShardPlanner.digestSelected(pureTests)}")
+                pureTests.each { rel ->
                     testTask.include("${rel}.class", "${rel}\$*.class")
                 }
+                // Pure JUnit runs (-PfastTests=true) retain no Robolectric state and stay in one JVM.
+                maxParallelForks = 1
+                forkEvery = 0
+                maxHeapSize = '1g'
+            } else if (unitTestSplitActive && testTask.name == 'testDebugUnitTest') {
+                String shardLabel = unitTestSplitState.shardLabel
+                List<String> pureClasses = unitTestSplitState.tiers['pure']
+                List<String> roboLiteClasses = unitTestSplitState.tiers['robo-lite']
+                List<String> roboActivityClasses = unitTestSplitState.tiers['robo-activity']
+                unitTestSplitState.baseDeps = new ArrayList<>(testTask.dependsOn)
+                unitTestSplitState.libraryPath = effectiveLibraryPath
+                // Robolectric retains resources across classes. Activity-launching classes stay at
+                // forkEvery = 16 inside testDebugUnitTest so batches never exhaust the 2 GB heap.
+                testTask.inputs.property('testTier', "${shardLabel}:robo-activity:${roboActivityClasses.size()}:${TestShardPlanner.digestSelected(roboActivityClasses)}")
+                if (roboActivityClasses.isEmpty()) {
+                    testTask.exclude('**/*')
+                    testTask.filter.failOnNoMatchingTests = false
+                    testTask.enabled = false
+                } else {
+                    roboActivityClasses.each { rel ->
+                        testTask.include("${rel}.class", "${rel}\$*.class")
+                    }
+                }
+                forkEvery = unitTestActivityForkEvery
+                maxHeapSize = '2g'
+                testTask.logger.info("Unit test split (${shardLabel}): pure=${pureClasses.size()} (1 JVM, forkEvery=0, 1g), robo-lite=${roboLiteClasses.size()} (${unitTestConfiguredForks} JVMs, forkEvery=${unitTestRoboLiteForkEvery}, 2g), robo-activity=${roboActivityClasses.size()} (${unitTestConfiguredForks} JVMs, forkEvery=${unitTestActivityForkEvery}, 2g)")
+            } else {
+                if (unitTestShardProp != null) {
+                    boolean isDebugTask = testTask.name.toLowerCase(java.util.Locale.ROOT).contains('debug')
+                    def allTestSources = discoverUnitTestSources(isDebugTask)
+                    def allTestFiles = new LinkedHashMap<String, File>()
+                    allTestSources.each { String rel, File f -> if (rel.endsWith('Test')) allTestFiles[rel] = f }
+                    def indirectActivityTests = TestShardPlanner.findIndirectActivityTests(allTestSources)
+                    def resolved = resolveUnitTestShard(allTestFiles, indirectActivityTests)
+                    def digest = TestShardPlanner.digestSelected(resolved.selected)
+                    testTask.inputs.property('testShard', "${resolved.label}:${resolved.selected.size()}:${digest}")
+                    resolved.selected.each { rel ->
+                        testTask.include("${rel}.class", "${rel}\$*.class")
+                    }
+                }
+                // Robolectric retains resources across classes. A batch of 32
+                // activity tests can exhaust the 2 GB worker in the full suite.
+                forkEvery = unitTestActivityForkEvery
+                maxHeapSize = '2g'
             }
-            // Robolectric keeps every locale's resource table in memory.
-            maxHeapSize = '2g'
-            // The suite takes about 5 minutes; a test that hangs fails the task here instead of
-            // running into CI's 60-minute job limit.
-            timeout = java.time.Duration.ofMinutes(20)
-            def hostNativeLibsPath = layout.buildDirectory.dir('hostNativeLibs').get().asFile.absolutePath
-            def existingLibraryPath = System.getProperty('java.library.path')
-            systemProperty 'java.library.path',
-                    existingLibraryPath ? "${hostNativeLibsPath}${File.pathSeparator}${existingLibraryPath}" : hostNativeLibsPath
-            it.dependsOn('buildHostNightjarCore')
-            watchForHungTests(it)
         }
     }
 
@@ -221,6 +759,14 @@ android {
             applicationIdSuffix project.findProperty("debugIdSuffix") ?: ".debug"
             // -PdebugNotDebuggable keeps the debug sources (the demo) but runs at a user's speed, for frame-time A/Bs.
             debuggable !project.hasProperty("debugNotDebuggable")
+            if (project.hasProperty("debugNotDebuggable")) {
+                // Give this optimized debug APK its own native build. Otherwise AGP
+                // folds identical NDK tasks into preReleaseBuild, which requires
+                // a production signing key even for a side-by-side device test.
+                externalNativeBuild {
+                    ndkBuild { arguments "APP_OPTIM=release" }
+                }
+            }
             resValue "string", "app_label", "${brandName} (Debug)"
         }
         release {
@@ -239,6 +785,8 @@ android {
     }
 
     sourceSets {
+        // Reuse the committed Rust static TLS fixtures instead of generating RSA-2048 keys per JVM fork.
+        test.resources.srcDir rootProject.file('protocol/client/tests/fixtures/tls')
         // Play forbids self-updates, so a store release also drops the updater's install permission.
         if (storeBuild) {
             release.manifest.srcFile 'src/store/AndroidManifest.xml'
@@ -252,6 +800,66 @@ android {
 
 // Resolved here: the configuration cache allows no Project access while tasks run.
 def releaseStoreFile = hasReleaseSigning ? rootProject.file(releaseSigning.storeFile) : null
+
+if (unitTestSplitActive) {
+    def registerDebugTierTask = { String taskName, String tierName, List<String> classes,
+                                  int forks, int tierForkEvery, String heapSize ->
+        return tasks.register(taskName, Test) { Test tierTask ->
+            tierTask.group = 'verification'
+            tierTask.description = "Runs the ${tierName} tier of debug unit tests."
+            Test baseTask = (Test) tasks.named('testDebugUnitTest').get()
+            tierTask.testClassesDirs = baseTask.testClassesDirs
+            tierTask.classpath = baseTask.classpath
+            tierTask.workingDir = baseTask.workingDir
+            tierTask.jvmArgs = new ArrayList<>(baseTask.jvmArgs)
+            baseTask.jvmArgumentProviders.each { tierTask.jvmArgumentProviders.add(it) }
+            tierTask.environment.putAll(baseTask.environment)
+            tierTask.systemProperties.putAll(baseTask.systemProperties)
+            if (devAppBuildDir && System.getProperty('os.name') == 'Linux') {
+                tierTask.systemProperty 'java.io.tmpdir', tierTask.temporaryDir.absolutePath
+            }
+            if (unitTestSplitState.libraryPath) {
+                tierTask.systemProperty 'java.library.path', unitTestSplitState.libraryPath
+            }
+            tierTask.maxParallelForks = forks
+            tierTask.forkEvery = tierForkEvery
+            tierTask.maxHeapSize = heapSize
+            tierTask.timeout = java.time.Duration.ofMinutes(20)
+            tierTask.inputs.property('testTier',
+                    "${unitTestSplitState.shardLabel}:${tierName}:${classes.size()}:${TestShardPlanner.digestSelected(classes)}")
+            classes.each { rel ->
+                tierTask.include("${rel}.class", "${rel}\$*.class")
+            }
+            unitTestSplitState.baseDeps.each { dep ->
+                if (dep instanceof org.gradle.api.Task && dep.name in ['testDebugPureUnitTest', 'testDebugRobolectricLiteUnitTest', 'testDebugUnitTest']) return
+                if (dep instanceof org.gradle.api.tasks.TaskProvider && dep.name in ['testDebugPureUnitTest', 'testDebugRobolectricLiteUnitTest', 'testDebugUnitTest']) return
+                tierTask.dependsOn(dep)
+            }
+            tierTask.dependsOn('buildHostNightjarCore')
+            watchForHungTests(tierTask)
+        }
+    }
+    List<String> pureClasses = unitTestSplitState.tiers['pure']
+    List<String> roboLiteClasses = unitTestSplitState.tiers['robo-lite']
+    def pureTaskProvider = pureClasses.isEmpty() ? null :
+            registerDebugTierTask('testDebugPureUnitTest', 'pure', pureClasses, 1, 0, '1g')
+    def liteTaskProvider = roboLiteClasses.isEmpty() ? null :
+            registerDebugTierTask('testDebugRobolectricLiteUnitTest', 'robo-lite',
+                    roboLiteClasses, unitTestConfiguredForks, unitTestRoboLiteForkEvery, '2g')
+    if (pureTaskProvider != null && liteTaskProvider != null) {
+        liteTaskProvider.configure { mustRunAfter(pureTaskProvider) }
+    }
+    tasks.matching { it.name == 'testDebugUnitTest' }.configureEach { Task base ->
+        if (pureTaskProvider != null) {
+            base.dependsOn(pureTaskProvider)
+            base.mustRunAfter(pureTaskProvider)
+        }
+        if (liteTaskProvider != null) {
+            base.dependsOn(liteTaskProvider)
+            base.mustRunAfter(liteTaskProvider)
+        }
+    }
+}
 def verifyReleaseSigning = tasks.register('verifyReleaseSigning') {
     doLast {
         if (!hasReleaseSigning) {
@@ -286,17 +894,26 @@ abstract class CargoAndroidBuild extends DefaultTask {
             'x86_64'     : ['x86_64-linux-android', 'x86_64-linux-android25'],
     ]
 
-    @InputFiles @PathSensitive(PathSensitivity.RELATIVE)
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE) @IgnoreEmptyDirectories
     abstract ConfigurableFileCollection getSources()
 
     @Input
     abstract ListProperty<String> getAbis()
 
     @Input
-    abstract Property<String> getNdkPath()
+    abstract Property<String> getNdkVersion()
+
+    @Input
+    abstract Property<String> getRustcVersion()
 
     @Input
     abstract Property<String> getCargoProfile()
+
+    @Internal
+    abstract Property<String> getNdkPath()
+
+    @Internal
+    abstract Property<Integer> getAbiParallelism()
 
     @Internal
     abstract DirectoryProperty getProtocolDir()
@@ -306,6 +923,48 @@ abstract class CargoAndroidBuild extends DefaultTask {
 
     @javax.inject.Inject
     abstract org.gradle.process.ExecOperations getExecOperations()
+
+    static String resolveRustcVersion(File protocolDir, File toolchainFile) {
+        boolean windows = System.getProperty('os.name').toLowerCase(java.util.Locale.ROOT).contains('win')
+        String cargo = System.getenv('CARGO') ?: 'cargo'
+        File homeCargoDir = new File(System.getProperty('user.home'), '.cargo/bin')
+        File homeCargo = new File(homeCargoDir, windows ? 'cargo.exe' : 'cargo')
+        if (!System.getenv('CARGO') && homeCargo.isFile()) {
+            cargo = homeCargo.absolutePath
+        }
+        File cargoParent = new File(cargo).parentFile
+        String rustcExe = windows ? 'rustc.exe' : 'rustc'
+        String rustc = (cargoParent && new File(cargoParent, rustcExe).isFile()) ?
+                new File(cargoParent, rustcExe).absolutePath : rustcExe
+        try {
+            def pb = new ProcessBuilder([rustc, '-V'])
+            if (protocolDir != null && protocolDir.isDirectory()) pb.directory(protocolDir)
+            pb.redirectErrorStream(true)
+            def proc = pb.start()
+            String out = proc.inputStream.getText('UTF-8').trim()
+            if (proc.waitFor() == 0 && out) {
+                return out
+            }
+        } catch (Exception ignored) {
+            // Fall back to declared toolchain metadata when rustc is unavailable (e.g. dry-run).
+        }
+        String envToolchain = System.getenv('RUSTUP_TOOLCHAIN')?.trim()
+        if (envToolchain) return "toolchain:${envToolchain}"
+        if (toolchainFile != null && toolchainFile.isFile()) {
+            return "toolchain-file:${toolchainFile.getText('UTF-8').trim()}"
+        }
+        return 'unknown'
+    }
+
+    static List<List<String>> partitionAbis(List<String> abiList, int parallelism) {
+        if (abiList.isEmpty()) return []
+        int groupCount = Math.max(1, Math.min(parallelism, abiList.size()))
+        List<List<String>> groups = (0..<groupCount).collect { new ArrayList<String>() }
+        abiList.eachWithIndex { String abi, int idx ->
+            groups[idx % groupCount].add(abi)
+        }
+        return groups
+    }
 
     static Map<String, String> sccacheEnv(boolean windows) {
         if (System.getenv('RUBYLIGHT_NO_SCCACHE') == '1') return [:]
@@ -343,11 +1002,98 @@ abstract class CargoAndroidBuild extends DefaultTask {
         spec.setEnvironment(env)
     }
 
+    void buildSingleAbi(
+            String abi,
+            String cargo,
+            String clang,
+            String ar,
+            File protocol,
+            List<String> profileArgs,
+            String profileName,
+            Map<String, String> cacheEnv,
+            File groupTargetRoot,
+            boolean explicitTargetDir,
+            Integer cargoJobs,
+            File out,
+            boolean parallel
+    ) {
+        def (triple, clangTarget) = TARGETS[abi]
+        def upper = triple.toUpperCase(java.util.Locale.ROOT).replace('-', '_')
+        def lower = triple.replace('-', '_')
+        def env = [
+                ("CARGO_TARGET_${upper}_LINKER".toString())   : clang,
+                ("CARGO_TARGET_${upper}_RUSTFLAGS".toString()): "-C link-arg=--target=$clangTarget -C link-arg=-Wl,-z,max-page-size=16384".toString(),
+                ("CC_$lower".toString())                      : clang,
+                ("CFLAGS_$lower".toString())                  : "--target=$clangTarget".toString(),
+                ("AR_$lower".toString())                      : ar,
+        ] + cacheEnv
+        List<String> cmd = [cargo, 'build', *profileArgs, '--locked']
+        if (explicitTargetDir) {
+            cmd.addAll(['--target-dir', groupTargetRoot.absolutePath])
+        }
+        if (cargoJobs != null) {
+            cmd.addAll(['--jobs', cargoJobs.toString()])
+        }
+        cmd.addAll(['-p', 'nightjar-android', '--target', triple])
+
+        if (!parallel) {
+            execOperations.exec { spec ->
+                spec.workingDir protocol
+                spec.environment env
+                stripTargetDirEnv(spec)
+                spec.commandLine(cmd)
+            }
+        } else {
+            def pb = new ProcessBuilder(cmd)
+            pb.directory(protocol)
+            pb.redirectErrorStream(true)
+            pb.environment().keySet().removeIf { String k ->
+                k.equalsIgnoreCase('CARGO_TARGET_DIR') || k.equalsIgnoreCase('CARGO_BUILD_TARGET_DIR')
+            }
+            pb.environment().putAll(env)
+            def proc = pb.start()
+            def tail = new java.util.ArrayDeque<String>(64)
+            try {
+                proc.inputStream.withReader('UTF-8') { reader ->
+                    String line
+                    while ((line = reader.readLine()) != null) {
+                        logger.lifecycle("[${abi}] ${line}")
+                        if (tail.size() >= 64) tail.removeFirst()
+                        tail.addLast(line)
+                    }
+                }
+                int exitCode = proc.waitFor()
+                if (exitCode != 0) {
+                    throw new GradleException("cargo build failed for ${abi} (${triple}) with exit code ${exitCode}\n${tail.join('\n')}")
+                }
+            } catch (InterruptedException ie) {
+                proc.destroyForcibly()
+                Thread.currentThread().interrupt()
+                throw new GradleException("cargo build interrupted for ${abi} (${triple})", ie)
+            } finally {
+                if (proc.isAlive()) {
+                    proc.destroyForcibly()
+                }
+            }
+        }
+
+        def profileDir = (profileName in ['dev', 'test']) ? 'debug' : (profileName == 'bench' ? 'release' : profileName)
+        def lib = new File(groupTargetRoot, "$triple/$profileDir/libnightjar_core.so")
+        checkPageAlignment(lib)
+        def dir = new File(out, abi)
+        dir.mkdirs()
+        java.nio.file.Files.copy(
+                lib.toPath(),
+                new File(dir, lib.name).toPath(),
+                java.nio.file.StandardCopyOption.REPLACE_EXISTING
+        )
+    }
+
     @TaskAction
     void build() {
-        def windows = System.getProperty('os.name').toLowerCase().contains('windows')
+        def windows = System.getProperty('os.name').toLowerCase(java.util.Locale.ROOT).contains('windows')
         def host = windows ? 'windows-x86_64' :
-                System.getProperty('os.name').toLowerCase().contains('mac') ? 'darwin-x86_64' : 'linux-x86_64'
+                System.getProperty('os.name').toLowerCase(java.util.Locale.ROOT).contains('mac') ? 'darwin-x86_64' : 'linux-x86_64'
         def bin = new File(ndkPath.get(), "toolchains/llvm/prebuilt/$host/bin")
         def clang = new File(bin, windows ? 'clang.exe' : 'clang').absolutePath
         def ar = new File(bin, windows ? 'llvm-ar.exe' : 'llvm-ar').absolutePath
@@ -363,32 +1109,60 @@ abstract class CargoAndroidBuild extends DefaultTask {
         File targetRoot = targetDirRaw ?
                 (new File(targetDirRaw).isAbsolute() ? new File(targetDirRaw) : new File(protocol, targetDirRaw)) :
                 new File(protocol, 'target')
-        def targetDirArgs = targetDirRaw ? ['--target-dir', targetRoot.absolutePath] : []
         def out = outputDir.get().asFile
         out.deleteDir()
-        abis.get().each { abi ->
-            def (triple, clangTarget) = TARGETS[abi]
-            def upper = triple.toUpperCase().replace('-', '_')
-            def lower = triple.replace('-', '_')
-            def env = [
-                    ("CARGO_TARGET_${upper}_LINKER".toString())   : clang,
-                    ("CARGO_TARGET_${upper}_RUSTFLAGS".toString()): "-C link-arg=--target=$clangTarget -C link-arg=-Wl,-z,max-page-size=16384".toString(),
-                    ("CC_$lower".toString())                      : clang,
-                    ("CFLAGS_$lower".toString())                  : "--target=$clangTarget".toString(),
-                    ("AR_$lower".toString())                      : ar,
-            ] + cacheEnv
-            execOperations.exec { spec ->
-                spec.workingDir protocol
-                spec.environment env
-                stripTargetDirEnv(spec)
-                spec.commandLine([cargo, 'build', *profileArgs, '--locked', *targetDirArgs, '-p', 'nightjar-android', '--target', triple])
+        out.mkdirs()
+        List<String> abiList = abis.get()
+        if (abiList.isEmpty()) return
+
+        List<List<String>> groups = partitionAbis(abiList, abiParallelism.getOrElse(1))
+        if (groups.size() == 1) {
+            groups[0].each { abi ->
+                buildSingleAbi(abi, cargo, clang, ar, protocol, profileArgs, profileName, cacheEnv,
+                        targetRoot, targetDirRaw != null, null, out, false)
             }
-            def profileDir = (profileName in ['dev', 'test']) ? 'debug' : (profileName == 'bench' ? 'release' : profileName)
-            def lib = new File(targetRoot, "$triple/$profileDir/libnightjar_core.so")
-            checkPageAlignment(lib)
-            def dir = new File(out, abi)
-            dir.mkdirs()
-            java.nio.file.Files.copy(lib.toPath(), new File(dir, lib.name).toPath())
+            return
+        }
+
+        // Parallel ABI groups use isolated --target-dir subdirectories under targetRoot so Cargo
+        // never blocks on target/.cargo-lock while keeping all artifacts inside Swatinem/rust-cache.
+        Integer perGroupJobs = System.getenv('CARGO_BUILD_JOBS') ? null :
+                Math.max(2, Math.floorDiv(Runtime.runtime.availableProcessors(), groups.size()))
+        logger.lifecycle("Building ${abiList.size()} Rust Android ABIs across ${groups.size()} parallel groups: ${groups}")
+        def pool = java.util.concurrent.Executors.newFixedThreadPool(groups.size())
+        try {
+            List<java.util.concurrent.Future<Void>> futures = new ArrayList<>(groups.size())
+            groups.eachWithIndex { List<String> groupAbis, int groupIdx ->
+                File groupTargetRoot = groupIdx == 0 ? targetRoot : new File(targetRoot, "abi-group-${groupIdx}")
+                groupTargetRoot.mkdirs()
+                boolean explicitTargetDir = (groupIdx > 0) || (targetDirRaw != null)
+                futures.add(pool.submit({
+                    groupAbis.each { abi ->
+                        buildSingleAbi(abi, cargo, clang, ar, protocol, profileArgs, profileName, cacheEnv,
+                                groupTargetRoot, explicitTargetDir, perGroupJobs, out, true)
+                    }
+                    return null
+                } as java.util.concurrent.Callable<Void>))
+            }
+            Throwable firstError = null
+            for (def future : futures) {
+                try {
+                    future.get()
+                } catch (java.util.concurrent.ExecutionException ee) {
+                    if (firstError == null) {
+                        firstError = ee.cause ?: ee
+                        futures.each { it.cancel(true) }
+                    }
+                } catch (java.util.concurrent.CancellationException ignored) {
+                    // Cancelled after a sibling ABI group failed.
+                }
+            }
+            if (firstError != null) {
+                if (firstError instanceof GradleException) throw firstError
+                throw new GradleException("Parallel Rust Android ABI build failed: ${firstError.message}", firstError)
+            }
+        } finally {
+            pool.shutdownNow()
         }
     }
 
@@ -441,12 +1215,18 @@ abstract class CargoAndroidBuild extends DefaultTask {
     }
 }
 
-def rustAbis = project.hasProperty('abiFilters') ?
+def canonicalAbiOrder = CargoAndroidBuild.TARGETS.keySet().toList()
+def rustAbis = (project.hasProperty('abiFilters') ?
         project.property('abiFilters').toString().split(',').collect { it.trim() }.findAll { CargoAndroidBuild.TARGETS.containsKey(it) } :
-        CargoAndroidBuild.TARGETS.keySet().toList()
+        new ArrayList<String>(canonicalAbiOrder))
+        .unique()
+        .sort { a, b -> canonicalAbiOrder.indexOf(a) <=> canonicalAbiOrder.indexOf(b) }
 def rustProfile = project.findProperty('rustProfile')?.toString()?.trim() ?: 'release'
+def rustAbiParallelism = (project.findProperty('rustAbiParallelism') ?:
+        (rustAbis.size() > 1 && Runtime.runtime.availableProcessors() >= 4 ? '2' : '1')) as int
 def protocolRoot = rootProject.file('protocol')
 def toolchainFile = rootProject.file('../rust-toolchain.toml')
+def rustcVersionProvider = providers.provider { CargoAndroidBuild.resolveRustcVersion(protocolRoot, toolchainFile) }
 // nightjar-android only depends on these crates (plus workspace Cargo.toml/Cargo.lock metadata);
 // excluding desktop*, cli, ffi, and vendor/sdl3-src keeps Desktop Rust edits from invalidating
 // Android JNI and host unit-test builds.
@@ -464,15 +1244,18 @@ def buildRustEngine = tasks.register('buildRustEngine', CargoAndroidBuild) {
         sources.from(toolchainFile)
     }
     abis.set(rustAbis)
+    ndkVersion.set(android.ndkVersion)
+    rustcVersion.set(rustcVersionProvider)
     ndkPath.set(androidComponents.sdkComponents.ndkDirectory.map { it.asFile.absolutePath })
     cargoProfile.set(rustProfile)
+    abiParallelism.set(rustAbiParallelism)
     protocolDir.set(protocolRoot)
     outputDir.set(layout.buildDirectory.dir('rustJniLibs'))
 }
 
 @CacheableTask
 abstract class CargoHostBuild extends DefaultTask {
-    @InputFiles @PathSensitive(PathSensitivity.RELATIVE)
+    @InputFiles @PathSensitive(PathSensitivity.RELATIVE) @IgnoreEmptyDirectories
     abstract ConfigurableFileCollection getSources()
 
     @Input
@@ -480,6 +1263,9 @@ abstract class CargoHostBuild extends DefaultTask {
 
     @Input
     abstract Property<String> getHostArch()
+
+    @Input
+    abstract Property<String> getRustcVersion()
 
     @Internal
     abstract DirectoryProperty getProtocolDir()
@@ -591,6 +1377,7 @@ def buildHostNightjarCore = tasks.register('buildHostNightjarCore', CargoHostBui
     }
     hostOs.set(System.getProperty('os.name'))
     hostArch.set(System.getProperty('os.arch'))
+    rustcVersion.set(rustcVersionProvider)
     protocolDir.set(protocolRoot)
     outputDir.set(layout.buildDirectory.dir('hostNativeLibs'))
 }
@@ -646,6 +1433,7 @@ dependencies {
         implementation 'androidx.annotation:annotation:1.9.1'
     }
     testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
     testImplementation 'org.robolectric:robolectric:4.16.1'
     testImplementation 'net.sf.kxml:kxml2:2.3.0'
     testImplementation 'org.bouncycastle:bcprov-jdk18on:1.86'

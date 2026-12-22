@@ -5,6 +5,7 @@
   import PageHeader from '../components/PageHeader.svelte';
   import Panel from '../components/Panel.svelte';
   import GameSourcesPanel from '../components/settings/GameSourcesPanel.svelte';
+  import McpSetupCard from '../components/settings/McpSetupCard.svelte';
   import PresetNote from '../components/settings/PresetNote.svelte';
   import SaveBar from '../components/settings/SaveBar.svelte';
   import SettingRow from '../components/settings/SettingRow.svelte';
@@ -28,7 +29,7 @@
   import * as page from '../components/settings/settings-page';
   import {
     applyChanges, askedFor, caution, computeChanges, currentValues, differsFromDefault,
-    foldStatus, has, isSet, sameValue, settingsOnly, withHostGates, type Edits,
+    foldStatus, has, isSet, reviewValue, sameValue, settingsOnly, withHostGates, type Edits,
   } from '../components/settings/values';
   import { api, type Config, type ConfigValue, type WebSession } from '../lib/api';
   import { failed, notify } from '../lib/feedback.svelte';
@@ -39,6 +40,7 @@
     tabLayout, tabOf, topicGroup, type LayoutGroup, type SettingsTab,
   } from '../lib/settings-schema';
   import { DEBUG_GROUP, FOLDED_GROUPS, TRAILING_GROUPS } from '../lib/schema/main';
+  import { on as flagOn } from '../lib/schema/rules.gen';
   import { GAMES_PAGE_KEY_SET } from '../lib/schema/tiers';
   import { SETTING as PRESET, covered, presetById, presetId, presetNotice, withPreset } from '../lib/stream-presets';
   import type { Setting } from '../lib/settings-types';
@@ -69,6 +71,8 @@
   /** What the host has stored; null until loaded. */
   let stored = $state<Config | null>(null);
   let loadError = $state('');
+  /** Why this PC's details (the host gates on them) could not be refreshed. */
+  let metadataError = $state('');
   let edits = $state<Edits>({});
   /** Invalid number or JSON drafts by key. Saving waits for correction. */
   let invalid = $state<Record<string, string>>({});
@@ -91,6 +95,7 @@
   let customizedOnly = $state(false);
   let contentElement: HTMLDivElement;
   let saving = $state(false);
+  let saveError = $state('');
   let saved = $state(false);
   let restarting = $state(false);
   let latestLoad = 0;
@@ -110,6 +115,7 @@
   const defaults: ReadonlyMap<string, Setting> = $derived(new Map(described.map((setting) => [setting.key, setting])));
   // Encoder, NVIDIA and virtual display settings follow what this PC can run.
   const values = $derived(withHostGates(currentValues(described, edits, config), session.metadata));
+  const hasCoverApiKey = $derived(Boolean(String(values.steamgriddb_api_key ?? '').trim()));
   const changes = $derived(stored ? computeChanges(defaults, edits, stored, new Set(covered)) : {});
   const presetProblem = $derived(presetNotice(has(edits, PRESET) ? edits[PRESET] : config[PRESET]));
   /** Settings the preset covers that have a value of their own, even one equal to the preset's. */
@@ -119,6 +125,7 @@
       : described.filter((setting) => covered.includes(setting.key) && isSet(setting, edits, config)),
   );
   const pending = $derived(new Set([...Object.keys(changes), ...Object.keys(invalid)]));
+  $effect(() => { if (!pending.size) saveError = ''; });
   const invalidCount = $derived(Object.keys(invalid).length);
   const changedIn = $derived(page.countChangedByTab(pending, byKey));
   const unknownKeys = $derived(page.findUnknownKeys(config, edits, byKey));
@@ -169,10 +176,22 @@
 
   const measure = () => { headerHeight = page.measureStickyHeader(); };
   const spy = () => {
+    if (!frame?.isConnected) return;
+    // Following focus into a new topic can scroll the section list. A scroll
+    // would dismiss a help popover just opened on the destination page.
+    const focused = document.activeElement;
+    if (focused instanceof HTMLButtonElement && focused.popoverTargetElement?.matches(':popover-open')) return;
     const found = page.activeSection(frame, sections, headerHeight, contentsHeight);
     if (found !== null) current = found;
   };
   onMount(() => page.observeStickyHeader(measure, spy));
+  $effect(() => {
+    if (!stored || browsingResults) return;
+    void active.id;
+    // Effects already run after the section list has mounted.
+    const request = requestAnimationFrame(spy);
+    return () => cancelAnimationFrame(request);
+  });
 
   /** Show a section: open it if it folds, then bring it under the sticky bars. */
   async function reveal(name: string, smooth = true) {
@@ -183,9 +202,9 @@
     if (page.scrollSectionIntoView(frame, name, smooth)) current = name;
   }
 
-  function jump(event: MouseEvent, name: string) {
-    if (!page.isPlainClick(event)) return;
-    event.preventDefault();
+  function jump(name: string, event?: MouseEvent) {
+    if (event && !page.isPlainClick(event)) return;
+    event?.preventDefault();
     history.replaceState(history.state, '', `#${groupAnchor(name)}`);
     void reveal(name);
   }
@@ -206,12 +225,24 @@
       if (name) void reveal(name, false);
       return;
     }
+    // A precise link from Search can arrive while a different filter is
+    // still active. Open its topic before looking for the control.
+    query = '';
+    review = 'all';
+    customizedOnly = false;
     const picked = byKey.get(key);
     if (picked) {
       if (GAMES_PAGE_KEY_SET.has(key)) launcherOpen[topicGroup(picked)] = true;
       foldOpen[placeOf(picked).group] = true;
     }
-    void tick().then(() => { if (!page.focusSettingRow(key)) query = key; });
+    void tick().then(async () => {
+      // A compound setting (for example a fixed resolution) is edited in its parent row.
+      const rowKey = picked?.partOf ?? key;
+      if (page.focusSettingRow(rowKey)) return;
+      query = key;
+      await tick();
+      if (query === key) page.focusSettingRow(rowKey);
+    });
   });
 
   // ---------- panels that are not settings ----------
@@ -291,10 +322,19 @@
     }
   }
 
+  async function loadMetadata() {
+    try {
+      await refreshMetadata();
+      metadataError = '';
+    } catch (error) {
+      metadataError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
   onMount(() => {
     void load();
     // Fresh display, GPU and audio lists for the pickers.
-    refreshMetadata().catch(() => {});
+    void loadMetadata();
   });
 
   function edit(key: string, value: ConfigValue) { edits[key] = value; }
@@ -333,6 +373,7 @@
     // Edits made while the request is out stay unsaved.
     const submitted = $state.snapshot(edits) as Edits;
     saving = true;
+    saveError = '';
     latestLoad++;
     try {
       const result = await api.config.patch(body);
@@ -341,12 +382,15 @@
         if (has(edits, key) && sameValue(edits[key], value)) delete edits[key];
       }
       const needsRestart = result.restart_required !== false;
+      const restartNote = needsRestart || saved ? ' Restart Rubylight for earlier changes to apply.' : '';
       if (needsRestart) saved = true;
-      else notify(saved ? 'Settings saved. Restart Rubylight for earlier changes to apply.' : 'Settings saved.', 'ok');
-      if (result.warning) notify(result.warning, 'warn', 8000);
+      // One notice for the save: a warning wins, with the restart note in the same text.
+      if (result.warning) notify(result.warning + restartNote, 'warn', 8000);
+      else if (!needsRestart) notify(saved ? 'Settings saved. Restart Rubylight for earlier changes to apply.' : 'Settings saved.', 'ok');
       void load();
     } catch (error) {
-      failed('Saving settings failed', error);
+      if (pending.size) saveError = reason(error);
+      else failed('Saving settings failed', error, 'danger');
     } finally {
       saving = false;
     }
@@ -378,6 +422,8 @@
   <SettingRow
     {setting}
     value={model.value}
+    previous={pending.has(setting.key) && (has(config, setting.key) || !covered.includes(setting.key) || !pending.has(PRESET))
+      ? reviewValue(setting, config[setting.key]) : null}
     stored={model.stored}
     changed={model.changed}
     resetting={model.resetting}
@@ -385,6 +431,7 @@
     fixed={model.fixed}
     pnp={model.pnp}
     daily={model.daily}
+    {hasCoverApiKey}
     showKey={showKeys || (searching && matchesWords(setting.key, words))}
     {inactive}
     unavailable={inactive ? setting.hostGated?.(values) : undefined}
@@ -397,8 +444,11 @@
     onundo={() => { undo(setting.key); if (part) undo(part.key); }}
     oninvalid={(text) => setInvalid(setting.key, text)}
   />
-  {#if setting.key === PRESET}
+  {#if setting.key === PRESET && (presetProblem || handSet.length || preset.id !== 'balanced')}
     <PresetNote description={preset.description} problem={presetProblem} {handSet} />
+  {/if}
+  {#if setting.key === 'mcp_computer_use_enabled' && flagOn(values, 'mcp_computer_use_enabled', false)}
+    <McpSetupCard unsaved={pending.has('mcp_computer_use_enabled')} />
   {/if}
 {/snippet}
 
@@ -423,7 +473,7 @@
   {#if item.name === GAME_SOURCES}
     <GameSourcesPanel id={anchor} title={name} />
   {:else if active.id === 'pc' && item.name === 'Updates'}
-    <!-- The update settings above the release status they act on, as on the Settings home. -->
+    <!-- The update settings above the release status they act on. -->
     <UpdatesPanel id={anchor} title={name}>
       {#snippet settings()}{@render rows(item)}{/snippet}
     </UpdatesPanel>
@@ -442,7 +492,11 @@
       open={(foldOpen[item.name] ?? fold.customized > 0) || fold.mustOpen}
       ontoggle={(open) => (foldOpen[item.name] = open)}
     >
-      {#snippet facts()}<DisclosureMeta count={item.settings.length} customized={fold.customized} unsaved={fold.unsaved} />{/snippet}
+      {#snippet facts()}
+        {#if fold.customized || fold.unsaved}
+          <DisclosureMeta customized={fold.customized} unsaved={fold.unsaved} />
+        {/if}
+      {/snippet}
       {@render rows(item)}
     </Disclosure>
   {:else}
@@ -452,18 +506,13 @@
   {/if}
 {/snippet}
 
-<PageHeader title="All settings" subtitle="Every setting, by topic. Search finds any of them.">
-  {#snippet actions()}
-    <label class="show-keys">
-      <span>Customized only</span>
-      <Switch checked={customizedOnly} onchange={setCustomizedOnly} />
-    </label>
-    <label class="show-keys">
-      <span>Show config keys</span>
-      <Switch checked={showKeys} onchange={setShowKeys} />
-    </label>
-  {/snippet}
-</PageHeader>
+<div class="heading">
+  <PageHeader title="All settings" subtitle="Changes apply to this PC. Switch topics without losing your edits.">
+    {#snippet actions()}
+      <Button href="/settings" variant="ghost" icon="settings">Host defaults</Button>
+    {/snippet}
+  </PageHeader>
+</div>
 
 <div
   class="frame"
@@ -480,13 +529,30 @@
       {changedIn}
       onopen={open}
       onsearchinput={() => (review = 'all')}
-    />
+    >
+      {#snippet filters()}
+        <label class="show-keys">
+          <span>Customized only</span>
+          <Switch checked={customizedOnly} onchange={setCustomizedOnly} />
+        </label>
+        <label class="show-keys">
+          <span>Show config keys</span>
+          <Switch checked={showKeys} onchange={setShowKeys} />
+        </label>
+      {/snippet}
+    </SettingsSidebar>
 
     <div class="content" bind:this={contentElement} tabindex="-1">
       {#if loadError}
         <div class="notice danger load-error" role="alert">
           <span>{stored ? 'Could not refresh the settings' : 'Could not load the settings'}: {loadError}</span>
           <Button size="sm" onclick={load}>Retry</Button>
+        </div>
+      {/if}
+      {#if metadataError}
+        <div class="notice warn load-error" role="alert">
+          <span>Couldn't refresh this PC's details ({metadataError}). Settings that depend on this PC's hardware may be hidden or listed from the last answer.</span>
+          <Button size="sm" onclick={loadMetadata}>Retry</Button>
         </div>
       {/if}
 
@@ -534,9 +600,13 @@
         {#if tabEmpty}
           <Panel><p class="muted">None of these settings apply with the current choices.</p></Panel>
         {/if}
-        {#each tabGroups as item (item.name)}
-          {@render group(item)}
-        {/each}
+        {#if tabGroups.length}
+          <div class="groups">
+            {#each tabGroups as item (item.name)}
+              {@render group(item)}
+            {/each}
+          </div>
+        {/if}
 
         {#if debugGroup}
           {@render group(debugGroup)}
@@ -589,6 +659,7 @@
     pending={pending.size}
     invalid={invalidCount}
     {saving}
+    {saveError}
     {saved}
     {restarting}
     onreview={() => reviewChanges(invalidCount ? 'invalid' : 'changed')}
@@ -608,7 +679,7 @@
   .layout {
     display: grid;
     grid-template-columns: 220px minmax(0, 1fr);
-    gap: var(--space-6);
+    gap: var(--space-5);
     align-items: start;
   }
   .content {
@@ -616,11 +687,10 @@
     gap: var(--space-4);
     align-content: start;
     min-width: 0;
-    scroll-margin-top: var(--space-4);
+    scroll-margin-top: calc(var(--sticky-top, 0px) + var(--space-4));
   }
   .content:focus { outline: none; }
-  /* The tab's sections, under the console's own sticky header on narrow windows.
-     Wrapped on wide pages; one row that scrolls sideways on narrow ones. */
+  /* Keep the tab's sections within a single line under the phone header. */
   .contents {
     position: sticky;
     top: var(--sticky-top, 0px);
@@ -628,9 +698,44 @@
     /* The row scrolls inside; it never widens the page. */
     min-width: 0;
     margin-inline: calc(-1 * var(--space-2));
-    padding: var(--space-2);
+    padding: var(--space-1) var(--space-2);
     background: var(--bg);
     border-bottom: 1px solid var(--line);
+  }
+  /* One continuous settings surface. Keep these rules local to topic groups,
+     leaving embedded status panels and the shared disclosure unchanged. */
+  .groups {
+    min-width: 0;
+    border-radius: var(--radius-lg);
+    border: 1px solid var(--line);
+    background: var(--panel);
+  }
+  .groups > :global(.panel), .groups > :global(.disclosure.card) {
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  .groups > :global(.panel:not(:first-child)), .groups > :global(.disclosure.card:not(:first-child)) {
+    border-top: 1px solid var(--line);
+  }
+  .groups > :global(.panel > header), .groups > :global(.disclosure.card > summary) {
+    min-height: 60px;
+    padding-inline: var(--space-5);
+    border-radius: var(--radius);
+  }
+  .groups > :global(.panel#preset > header) { display: none; }
+  .groups > :global(.panel > header) {
+    padding-top: var(--space-5);
+    padding-bottom: 0;
+    min-height: 0;
+    border: 0;
+  }
+  .groups > :global(.panel#preset .layout) { padding-block: var(--space-5); }
+  .groups > :global(.panel > header .title) { font-size: var(--text-md); }
+  .groups > :global(.disclosure.card > summary .title) { font-weight: var(--weight-semibold); }
+  .groups > :global(.disclosure.card[open] > summary) { background: var(--sunken); border-radius: 0; }
+  .groups > :global(.disclosure.card:first-child[open] > summary) {
+    border-radius: var(--radius-lg) var(--radius-lg) 0 0;
   }
   .security {
     display: grid;
@@ -652,10 +757,12 @@
   .load-error { align-items: center; justify-content: space-between; flex-wrap: wrap; }
   .placeholder { padding: var(--space-5); font-size: var(--text-sm); }
   .rows { display: grid; }
-  .rows > :global(.setting + .setting) { border-top: 1px solid var(--line); }
+  .rows > :global(.setting + .setting),
+  .rows > :global([data-mcp-setup] + .setting) { border-top: 1px solid var(--line); }
   .integration-panels { display: grid; gap: var(--space-4); min-width: 0; }
   .show-keys {
     display: inline-flex;
+    justify-content: space-between;
     align-items: center;
     gap: var(--space-3);
     min-height: var(--control-height);
@@ -667,7 +774,22 @@
   @container (max-width: 820px) {
     .layout { grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
   }
-  @media (max-width: 520px) {
+  @container (max-width: 620px) {
+    .groups > :global(.panel > header), .groups > :global(.disclosure.card > summary) {
+      padding-inline: var(--space-4);
+    }
+  }
+  @container settings-page (min-width: 325px) and (max-width: 600px) {
+    .heading :global(.page-header.has-actions.has-subtitle) {
+      grid-template-columns: minmax(0, 1fr) auto;
+      grid-template-areas: 'title actions' 'subtitle subtitle';
+      column-gap: var(--space-1);
+    }
+    .heading :global(.page-header.has-actions .actions) { margin-top: 0; }
+    .heading :global(.button) { padding-inline: var(--space-2); }
+  }
+  @container settings-page (max-width: 500px) {
     .contents { margin-inline: calc(-1 * var(--space-4)); padding-inline: var(--space-4); }
+    .show-keys { font-size: var(--text-xs); gap: var(--space-2); }
   }
 </style>

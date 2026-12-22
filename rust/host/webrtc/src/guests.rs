@@ -20,7 +20,7 @@ use butterpollo_session::webrtc::guests::{
     Invite, InviteError, Invites, Lookups, Permission, guest_name,
 };
 use butterpollo_stream::{
-    state::Session,
+    state::{Session, Shared},
     webrtc_bridge::{GuestNetDeadlines, GuestNetworkState, InviteInfo, MAX_GUESTS},
 };
 use serde::Serialize;
@@ -87,6 +87,9 @@ pub struct Owner {
     pub session: Weak<Session>,
     /// The address the host listens on, for [`crate::network::media_address`].
     pub bind: IpAddr,
+    /// True when the owner watches over a networked WebRTC transport (adding 1 egress stream to
+    /// the host's uplink); false for a PC-owned guest room that captures and encodes locally.
+    pub networked_owner: bool,
 }
 
 /// Why the host ended a guest's stream.
@@ -95,6 +98,9 @@ pub enum Leave {
     Kicked,
     Revoked,
     OwnerEnded,
+    /// The same device rejoined with the same link: this earlier connection is replaced, so a
+    /// rejoin never takes a second seat beside the ghost of the first.
+    Replaced,
 }
 
 impl Leave {
@@ -103,6 +109,10 @@ impl Leave {
             Self::Kicked => ("kicked", "The host removed you from the stream."),
             Self::Revoked => ("revoked", "The host withdrew this invite link."),
             Self::OwnerEnded => ("ended", "The host's stream ended."),
+            Self::Replaced => (
+                "replaced",
+                "You rejoined the stream, so this earlier connection ended.",
+            ),
         }
     }
 }
@@ -118,6 +128,8 @@ pub enum JoinError {
     Full,
     /// Too many pages are opening sockets.
     Busy,
+    /// The estimated uplink cannot carry another guest at this picture quality.
+    OverBudget,
 }
 
 impl JoinError {
@@ -142,6 +154,11 @@ impl JoinError {
             Self::Busy => (
                 "busy",
                 "Too many guest pages are open on this host; try again shortly.".into(),
+            ),
+            Self::OverBudget => (
+                "busy",
+                "This host's connection cannot carry another guest at this picture quality; try again when fewer guests are watching, or ask the host to lower the stream's bitrate."
+                    .into(),
             ),
         }
     }
@@ -168,9 +185,16 @@ struct Joined {
     link: InviteInfo,
     since: u64,
     leave: UnboundedSender<Leave>,
+    /// Its address by [`peer_key`], so the same device rejoining with the same link under
+    /// the same name replaces this seat instead of taking a second one.
+    peer: IpAddr,
+    /// The last bitrate its transport's BWE estimated for it (kbps); the encode follows the
+    /// smallest of these across guests.
+    bwe_kbps: Option<u32>,
+    /// The routed-link estimate for its address (kbps); 0 when unknown.
+    uplink_kbps: u64,
 }
 
-#[derive(Default)]
 struct Inner {
     invites: Invites,
     /// The address the owner put in each live link, by invite id.
@@ -184,20 +208,60 @@ struct Inner {
     /// The owner's stream and the number it was registered under.
     owner: Option<(u64, Owner)>,
     generation: u64,
+    /// Latest owner transport BWE estimate (kbps) when the owner runs over WebRTC.
+    /// `None` before the owner's BWE reports (or in a PC-owned guest room).
+    owner_bwe_kbps: Option<u32>,
+    /// Whether host bitrate adaptation (`bitrate_adaptation != off`) is enabled for the stream.
+    bitrate_adaptation: bool,
     joined: BTreeMap<u64, Joined>,
     next_guest: u64,
     /// Sockets that have not joined, by address ([`MAX_SOCKETS`]); no entry for none.
     pending: HashMap<IpAddr, usize>,
 }
 
+impl Default for Inner {
+    fn default() -> Self {
+        Self {
+            invites: Invites::default(),
+            addresses: HashMap::new(),
+            internet: HashSet::new(),
+            prepared_until: None,
+            lookups: Lookups::default(),
+            owner: None,
+            generation: 0,
+            owner_bwe_kbps: None,
+            bitrate_adaptation: true,
+            joined: BTreeMap::new(),
+            next_guest: 0,
+            pending: HashMap::new(),
+        }
+    }
+}
+
 /// The invites and guests of the host. Invites live in memory only: a restart revokes them all.
 pub struct Guests {
     inner: Mutex<Inner>,
+    /// Serializes BWE target computation and `Session::apply_webrtc_bwe_bitrate` across owner,
+    /// guest, and guest-departure paths so stale estimates never overwrite newer ones.
+    /// Lock order: always acquire `bwe_apply` before `inner`.
+    bwe_apply: Mutex<()>,
     /// When a guest last had a keyframe asked for, in milliseconds after `epoch`; 0 for never.
     /// Outside the lock: the owner's frame thread asks when a guest's queue drops a frame.
     keyframe_at: AtomicU64,
     epoch: Instant,
     net: Arc<GuestNetworkState>,
+}
+
+/// Resolves whether host bitrate adaptation (`bitrate_adaptation != off`) is enabled for
+/// `session`'s launch config (falling back to the host config).
+pub(crate) fn bitrate_adaptation_for(h: &Shared, session: Option<&Session>) -> bool {
+    if let Some(session) = session
+        && let Ok(cfg) = butterpollo_stream::stream::effective_config(h, &session.launch)
+    {
+        return cfg.bitrate_adaptation() != butterpollo_config::config::BitrateAdaptation::Off;
+    }
+    h.config.read().unwrap().bitrate_adaptation()
+        != butterpollo_config::config::BitrateAdaptation::Off
 }
 
 impl Default for Guests {
@@ -211,6 +275,7 @@ impl Guests {
     pub fn with_network(net: Arc<GuestNetworkState>) -> Self {
         Self {
             inner: Mutex::default(),
+            bwe_apply: Mutex::default(),
             keyframe_at: AtomicU64::new(0),
             epoch: Instant::now(),
             net,
@@ -262,6 +327,10 @@ pub struct Status {
     pub max_guests: u16,
     pub invites: Vec<InviteInfo>,
     pub guests: Vec<GuestInfo>,
+    /// The codec id (`h264`, `hevc`, `av1`) of the stream guests join, while one runs: a
+    /// guest browser that cannot decode it is refused with this named, so the panel can warn
+    /// before a guest tries. None while nothing streams.
+    pub codec: Option<String>,
 }
 
 impl Inner {
@@ -281,6 +350,45 @@ impl Inner {
             invites.live(now).any(|invite| invite.id == *id)
                 || joined.values().any(|guest| guest.link.id == *id)
         });
+    }
+
+    fn min_guest_bwe(&self) -> Option<u32> {
+        self.joined.values().filter_map(|j| j.bwe_kbps).min()
+    }
+
+    fn min_guest_uplink(&self) -> Option<u64> {
+        self.joined
+            .values()
+            .map(|j| j.uplink_kbps)
+            .filter(|u| *u > 0)
+            .min()
+    }
+
+    fn ceiling_for(session: &Session, owner: Option<&Owner>) -> u32 {
+        if session.config.bitrate_kbps > 0 {
+            session.config.bitrate_kbps
+        } else if let Some(owner) = owner {
+            owner.spec.video.bitrate_kbps
+        } else {
+            u32::MAX
+        }
+    }
+
+    fn restore_target_after_departure(&self, removed_had_bwe: bool) -> Option<(Arc<Session>, u32)> {
+        if !self.bitrate_adaptation {
+            return None;
+        }
+        let (_, owner) = self.owner.as_ref()?;
+        let session = owner.session.upgrade()?;
+        let guest_min = self.min_guest_bwe();
+        if !removed_had_bwe && self.owner_bwe_kbps.is_none() && guest_min.is_none() {
+            return None;
+        }
+        let owner_target = self
+            .owner_bwe_kbps
+            .unwrap_or_else(|| Self::ceiling_for(&session, Some(owner)));
+        let target = guest_min.map_or(owner_target, |min| owner_target.min(min));
+        Some((session, target))
     }
 
     /// Whether the guest ports should be mapped for the internet: the dialog asked within
@@ -405,6 +513,10 @@ impl Guests {
         self.sync_network(&mut inner);
         Status {
             streaming: inner.owner.is_some(),
+            codec: inner
+                .owner
+                .as_ref()
+                .map(|(_, owner)| owner.spec.video.codec.wire_id().to_string()),
             max_guests: MAX_GUESTS,
             invites,
             guests: inner
@@ -470,6 +582,7 @@ impl Guests {
             let _ = joined.leave.send(Leave::OwnerEnded);
         }
         inner.owner = Some((generation, owner));
+        inner.owner_bwe_kbps = None;
         self.keyframe_at.store(0, Ordering::Release);
         generation
     }
@@ -482,9 +595,18 @@ impl Guests {
             return;
         }
         inner.owner = None;
+        inner.owner_bwe_kbps = None;
         for joined in inner.joined.values() {
             let _ = joined.leave.send(Leave::OwnerEnded);
         }
+    }
+
+    pub fn set_bitrate_adaptation(&self, enabled: bool) {
+        self.inner.lock().unwrap().bitrate_adaptation = enabled;
+    }
+
+    pub fn bitrate_adaptation(&self) -> bool {
+        self.inner.lock().unwrap().bitrate_adaptation
     }
 
     /// Let in the guest whose page sent `token` from `peer`, unless that address sent too many
@@ -496,7 +618,21 @@ impl Guests {
         name: &str,
         now: Instant,
     ) -> Result<Admission, JoinError> {
-        self.join_at(peer, token, name, now, unix_now())
+        self.join_at(peer, token, name, now, unix_now(), 0)
+    }
+
+    /// [`join`](Self::join) with the routed-link estimate for `peer` (kbps, 0 when unknown):
+    /// every watching transport carries the whole encode, so admission refuses a guest the
+    /// estimated uplink plainly cannot carry beside the ones already watching.
+    pub fn join_with_uplink(
+        &self,
+        peer: IpAddr,
+        token: &str,
+        name: &str,
+        now: Instant,
+        uplink_kbps: u64,
+    ) -> Result<Admission, JoinError> {
+        self.join_at(peer, token, name, now, unix_now(), uplink_kbps)
     }
 
     fn join_at(
@@ -506,72 +642,238 @@ impl Guests {
         name: &str,
         now: Instant,
         unix: u64,
+        uplink_kbps: u64,
     ) -> Result<Admission, JoinError> {
-        let mut inner = self.inner.lock().unwrap();
-        if !inner.lookups.allowed(peer, now) {
-            return Err(JoinError::RateLimited);
+        let (admission, replaced_bwe, followers_uplink) = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.lookups.allowed(peer, now) {
+                return Err(JoinError::RateLimited);
+            }
+            let Some((mut link, permission)) = inner
+                .invites
+                .find(token, unix)
+                .map(|invite| (InviteInfo::from_invite(invite, false), invite.permission))
+            else {
+                inner.lookups.failed(peer, now);
+                return Err(JoinError::InvalidLink);
+            };
+            let Some((_, owner)) = inner.owner.clone() else {
+                return Err(JoinError::NotStreaming);
+            };
+            // The same device rejoining with the same link replaces its earlier seat (the ghost a
+            // dropped connection leaves behind) instead of consuming a second one: the earlier
+            // connection is told to leave and its slot comes back before admission counts.
+            //
+            // The browser-guest protocol carries no device id, so the replacement key is the
+            // strongest identity a seat has: the link, the peer address by `peer_key`, and the
+            // name the guest page keeps for itself. Two guests behind one NAT with the same link
+            // and the same typed name still replace each other, and a rejoin under a different
+            // name takes a second seat instead of replacing the ghost (bounded by `MAX_GUESTS`
+            // and the budget below); the ephemeral source port is no better, since a rejoin
+            // arrives on a new connection with a new one.
+            let peer = peer_key(peer);
+            let name = guest_name(name);
+            let replaced = inner
+                .joined
+                .iter()
+                .find(|(_, j)| j.link.id == link.id && j.peer == peer && j.name == name)
+                .map(|(id, j)| (*id, j.slot, j.leave.clone()));
+            let slot = if let Some((_, old_slot, _)) = &replaced {
+                *old_slot
+            } else {
+                let Some(slot) =
+                    (0..MAX_GUESTS).find(|s| inner.joined.values().all(|j| j.slot != *s))
+                else {
+                    return Err(JoinError::Full);
+                };
+                slot
+            };
+            // Every transport carries the whole encode: the owner's screenshots plus each guest's.
+            // With an uplink estimate in hand, a seat whose copy plainly does not fit beside the
+            // others is refused here rather than joining to a picture nobody can carry. A
+            // replacement is net-zero streams, and admission runs BEFORE the old seat is evicted,
+            // so a rejoin refused here (over budget) keeps the seat it already had.
+            if uplink_kbps > 0 {
+                let owner_streams = u64::from(owner.networked_owner);
+                let new_guest = u64::from(replaced.is_none());
+                let streams = inner.joined.len() as u64 + owner_streams + new_guest;
+                let encode = u64::from(owner.spec.video.bitrate_kbps);
+                if crate::bwe::aggregate_egress_kbps(owner.spec.video.bitrate_kbps, streams as u32)
+                    > uplink_kbps
+                {
+                    tracing::warn!(
+                        streams,
+                        encode_kbps = encode,
+                        uplink_kbps,
+                        "guest refused: the estimated uplink cannot carry another copy of the stream"
+                    );
+                    return Err(JoinError::OverBudget);
+                }
+            }
+            let replaced_bwe = if let Some((old_id, _, old_leave)) = replaced {
+                let _ = old_leave.send(Leave::Replaced);
+                inner.joined.remove(&old_id).and_then(|old| old.bwe_kbps)
+            } else {
+                None
+            };
+            inner.next_guest += 1;
+            let id = inner.next_guest;
+            let (leave, receiver) = unbounded_channel();
+            let address = inner.addresses.get(&link.id).cloned();
+            link.internet = inner.internet.contains(&link.id);
+            inner.joined.insert(
+                id,
+                Joined {
+                    slot,
+                    name: name.clone(),
+                    permission,
+                    link,
+                    since: unix,
+                    leave,
+                    peer,
+                    bwe_kbps: None,
+                    uplink_kbps,
+                },
+            );
+            self.sync_network(&mut inner);
+            let followers_uplink = replaced_bwe.is_some().then(|| {
+                (
+                    owner.followers.clone(),
+                    inner.min_guest_uplink().unwrap_or(0),
+                )
+            });
+            (
+                Admission {
+                    id,
+                    slot,
+                    name,
+                    permission,
+                    owner,
+                    leave: receiver,
+                    address,
+                },
+                replaced_bwe,
+                followers_uplink,
+            )
+        };
+        if let Some((followers, uplink)) = followers_uplink {
+            followers.set_uplink_kbps(uplink);
         }
-        let Some((mut link, permission)) = inner
-            .invites
-            .find(token, unix)
-            .map(|invite| (InviteInfo::from_invite(invite, false), invite.permission))
-        else {
-            inner.lookups.failed(peer, now);
-            return Err(JoinError::InvalidLink);
-        };
-        let Some((_, owner)) = inner.owner.clone() else {
-            return Err(JoinError::NotStreaming);
-        };
-        let Some(slot) = (0..MAX_GUESTS).find(|s| inner.joined.values().all(|j| j.slot != *s))
-        else {
-            return Err(JoinError::Full);
-        };
-        inner.next_guest += 1;
-        let id = inner.next_guest;
-        let name = guest_name(name);
-        let (leave, receiver) = unbounded_channel();
-        let address = inner.addresses.get(&link.id).cloned();
-        link.internet = inner.internet.contains(&link.id);
-        inner.joined.insert(
-            id,
-            Joined {
-                slot,
-                name: name.clone(),
-                permission,
-                link,
-                since: unix,
-                leave,
-            },
-        );
-        self.sync_network(&mut inner);
-        Ok(Admission {
-            id,
-            slot,
-            name,
-            permission,
-            owner,
-            leave: receiver,
-            address,
-        })
+        if replaced_bwe.is_some() {
+            let _apply = self.bwe_apply.lock().unwrap();
+            let restore = {
+                let inner = self.inner.lock().unwrap();
+                inner.restore_target_after_departure(true)
+            };
+            if let Some((session, target)) = restore {
+                session.apply_webrtc_bwe_bitrate(target);
+            }
+        }
+        Ok(admission)
     }
 
     /// A guest's stream ended, however it did.
     pub fn left(&self, id: u64) {
-        let notify = {
+        let _apply = self.bwe_apply.lock().unwrap();
+        let (notify, followers_uplink, restore) = {
             let mut inner = self.inner.lock().unwrap();
-            if inner.joined.remove(&id).is_some() {
-                let before_open = self.net.open();
-                let before_internet = self.net.internet_wanted();
-                inner.prune(unix_now());
-                self.sync_network(&mut inner);
-                self.net.open() != before_open || self.net.internet_wanted() != before_internet
-            } else {
-                false
-            }
+            let Some(removed) = inner.joined.remove(&id) else {
+                return;
+            };
+            let before_open = self.net.open();
+            let before_internet = self.net.internet_wanted();
+            inner.prune(unix_now());
+            self.sync_network(&mut inner);
+            let notify =
+                self.net.open() != before_open || self.net.internet_wanted() != before_internet;
+            let followers_uplink = inner.owner.as_ref().map(|(_, owner)| {
+                (
+                    owner.followers.clone(),
+                    inner.min_guest_uplink().unwrap_or(0),
+                )
+            });
+            let restore = inner.restore_target_after_departure(removed.bwe_kbps.is_some());
+            (notify, followers_uplink, restore)
         };
+        if let Some((followers, uplink)) = followers_uplink {
+            followers.set_uplink_kbps(uplink);
+        }
+        if let Some((session, target)) = restore
+            && let Some((previous, applied)) = session.apply_webrtc_bwe_bitrate(target)
+        {
+            tracing::info!(
+                guest = id,
+                previous_kbps = previous,
+                applied_kbps = applied,
+                "restored shared stream bitrate after guest left"
+            );
+        }
         if notify {
             self.net.notify_mapping_changed();
         }
+    }
+
+    /// Record guest `id`'s latest BWE estimate (kbps) and update `session.bitrate` to
+    /// `owner_target.min(min_guest_bwe)` when host bitrate adaptation is enabled.
+    /// Returns `Some((previous_kbps, applied_kbps))` when `session.bitrate` changed.
+    pub fn apply_guest_bwe(&self, id: u64, kbps: u32, session: &Session) -> Option<(u32, u32)> {
+        let _apply = self.bwe_apply.lock().unwrap();
+        let target = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.bitrate_adaptation {
+                return None;
+            }
+            let joined = inner.joined.get_mut(&id)?;
+            joined.bwe_kbps = Some(kbps);
+            let min = inner.min_guest_bwe().unwrap_or(kbps);
+            let owner_ref = inner.owner.as_ref().map(|(_, o)| o);
+            let owner_target = inner
+                .owner_bwe_kbps
+                .unwrap_or_else(|| Inner::ceiling_for(session, owner_ref));
+            owner_target.min(min)
+        };
+        session.apply_webrtc_bwe_bitrate(target)
+    }
+
+    /// Record the owner's latest BWE estimate (kbps) and update `session.bitrate` to
+    /// `owner_kbps.min(min_guest_bwe)` when host bitrate adaptation is enabled.
+    /// Returns `Some((previous_kbps, applied_kbps))` when `session.bitrate` changed.
+    pub fn apply_owner_bwe(&self, session: &Session, target_kbps: u32) -> Option<(u32, u32)> {
+        let _apply = self.bwe_apply.lock().unwrap();
+        let effective = {
+            let mut inner = self.inner.lock().unwrap();
+            if !inner.bitrate_adaptation {
+                return None;
+            }
+            inner.owner_bwe_kbps = Some(target_kbps);
+            inner
+                .min_guest_bwe()
+                .map_or(target_kbps, |min| target_kbps.min(min))
+        };
+        session.apply_webrtc_bwe_bitrate(effective)
+    }
+
+    /// Record guest `id`'s latest BWE estimate (kbps) and return the smallest estimate across
+    /// the watching guests: the encode every transport forwards follows that minimum, so one
+    /// guest on a poor link lowers the shared picture instead of drowning in it alone. None
+    /// when no guest has reported yet.
+    pub fn note_guest_bwe(&self, id: u64, kbps: u32) -> Option<u32> {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(joined) = inner.joined.get_mut(&id) {
+            joined.bwe_kbps = Some(kbps);
+        }
+        inner.min_guest_bwe()
+    }
+
+    /// The smallest guest BWE estimate reported so far; None when none has.
+    pub fn min_guest_bwe(&self) -> Option<u32> {
+        self.inner.lock().unwrap().min_guest_bwe()
+    }
+
+    /// The smallest routed-link uplink estimate among watching guests (kbps); None when every
+    /// estimate is unknown.
+    pub fn min_guest_uplink(&self) -> Option<u64> {
+        self.inner.lock().unwrap().min_guest_uplink()
     }
 
     /// A guest in a seat, without its media.
@@ -596,6 +898,9 @@ impl Guests {
                 link,
                 since: 0,
                 leave: unbounded_channel().0,
+                peer: peer_key(IpAddr::from([127, 0, 0, 1])),
+                bwe_kbps: None,
+                uplink_kbps: 0,
             },
         );
         self.sync_network(&mut inner);

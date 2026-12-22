@@ -17,10 +17,13 @@ use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11VideoDevice, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_Y410};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, DXGI_FORMAT, DXGI_FORMAT_AYUV, DXGI_FORMAT_Y410,
+};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE,
-    DXGI_GPU_PREFERENCE, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIFactory6, IDXGIOutput6,
+    IDXGISwapChain, DXGI_ADAPTER_DESC1, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_GPU_PREFERENCE,
+    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE, DXGI_GPU_PREFERENCE_MINIMUM_POWER,
 };
 use windows::Win32::System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ};
 
@@ -79,6 +82,51 @@ fn renderer_adapter(device: *mut c_void) -> Option<Adapter> {
 /// The name of the GPU the renderer draws and D3D11VA decodes on, for the log.
 pub fn renderer_gpu(device: *mut c_void) -> Option<String> {
     renderer_adapter(device).map(|adapter| adapter.name)
+}
+
+/// DXGI adapter topology and output color capabilities for the window's swapchain.
+#[derive(Clone, Debug, PartialEq)]
+pub struct OutputCaps {
+    pub renderer_adapter: String,
+    pub output_adapter: String,
+    /// True when the rendering adapter differs from the adapter driving the display output
+    /// (hybrid / no-MUX Optimus routing across PCIe).
+    pub hybrid_optimus: bool,
+    /// True when DXGI reports `DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020` (desktop HDR10) on the output.
+    pub desktop_hdr_colorspace: bool,
+    pub color_space: i32,
+    pub bits_per_color: u32,
+    pub min_luminance: f32,
+    pub max_luminance: f32,
+}
+
+/// Queries DXGI output capabilities and hybrid Optimus routing for `device` (`ID3D11Device`) and
+/// `swapchain` (`IDXGISwapChain`).
+pub fn swapchain_output_caps(device: *mut c_void, swapchain: *mut c_void) -> Option<OutputCaps> {
+    let renderer = renderer_adapter(device)?;
+    // SAFETY: `swapchain` is a live `IDXGISwapChain` borrowed from the renderer on this thread.
+    let chain = unsafe { IDXGISwapChain::from_raw_borrowed(&swapchain) }?;
+    // SAFETY: Plain DXGI queries on the live swapchain, output, and parent adapter.
+    unsafe {
+        let output = chain.GetContainingOutput().ok()?;
+        let output_adapter_desc = output.GetParent::<IDXGIAdapter1>().ok()?.GetDesc1().ok()?;
+        let output_luid = (
+            output_adapter_desc.AdapterLuid.LowPart,
+            output_adapter_desc.AdapterLuid.HighPart,
+        );
+        let output_adapter = name_of(&output_adapter_desc.Description);
+        let desc1 = output.cast::<IDXGIOutput6>().ok()?.GetDesc1().ok()?;
+        Some(OutputCaps {
+            renderer_adapter: renderer.name,
+            output_adapter,
+            hybrid_optimus: renderer.luid != output_luid,
+            desktop_hdr_colorspace: desc1.ColorSpace == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020,
+            color_space: desc1.ColorSpace.0,
+            bits_per_color: desc1.BitsPerColor,
+            min_luminance: desc1.MinLuminance,
+            max_luminance: desc1.MaxLuminance,
+        })
+    }
 }
 
 /// The renderer's GPU by its PCI ids and revision, and the version of its user-mode driver (as

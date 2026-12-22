@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">携帯機</string>
     <string name="title_control_center_scale">コントロールセンターのサイズ</string>
     <string name="summary_control_center_scale">ゲーム映像を変えずに配信中のコントロールセンターのサイズを調整します。自動はインターフェース倍率に連動します。</string>
+    <string name="host_menu_hibernate">PCを休止状態にする</string>
+    <string name="host_hibernate_title">%1$s を休止状態にしますか？</string>
+    <string name="host_hibernate_message">PCはセッションをディスクに保存して電源を切ります。</string>
+    <string name="host_hibernate_action">休止状態</string>
+    <string name="host_hibernate_accepted">%1$s を休止状態にしています</string>
+    <string name="host_hibernate_refused_title">%1$s を休止状態にできませんでした</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s は休止状態になる可能性があります</string>
+    <string name="title_home_artwork">ホームのアートワーク</string>
+    <string name="summary_home_artwork">ホームの背面に注目ゲームのアートワークを表示します。オフにすると無地の背景になりますが、タイルのカバーやゲームページはそのままです。</string>
+    <string name="host_menu_manage">PC を管理</string>
 </resources>

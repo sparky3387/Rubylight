@@ -1,9 +1,11 @@
 package com.limelight.preferences;
 
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.util.DisplayMetrics;
 import android.view.View;
-import android.widget.CompoundButton;
+import android.widget.ArrayAdapter;
 import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
@@ -12,12 +14,10 @@ import android.widget.TextView;
 import androidx.appcompat.app.AlertDialog;
 
 import com.google.android.material.checkbox.MaterialCheckBox;
-import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.slider.Slider;
 import com.google.android.material.textfield.TextInputEditText;
 import com.google.android.material.textfield.TextInputLayout;
 import com.limelight.R;
-import com.limelight.binding.video.DisplayFrameRatePolicy;
 import com.limelight.binding.video.PyroWaveDecoderRenderer;
 import com.limelight.binding.video.UpscalingPolicy;
 import com.limelight.nvstream.http.HostCapabilities;
@@ -26,6 +26,8 @@ import com.limelight.ui.NavigationDialogBuilder;
 import com.limelight.ui.StepSlider;
 import com.limelight.utils.UiHelper;
 
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 
 import static com.limelight.preferences.HostStreamProfileSummary.*;
@@ -36,17 +38,21 @@ import static com.limelight.preferences.HostStreamProfileSummary.*;
 final class HostStreamSettingDialogs {
     private HostStreamSettingDialogs() {}
 
+    private static ArrayAdapter<CharSequence> choices(HostStreamSettings activity, CharSequence[] items) {
+        return new ArrayAdapter<>(activity, R.layout.settings_host_choice, items);
+    }
+
     static void showSwitch(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity,
                            String key, int title) {
         boolean allPcs = switchValue(activity.global, key);
         Boolean own = switchOverride(activity, key);
         CharSequence[] items = {
-                sameAs(activity, switchText(activity, key, allPcs)),
+                inheritOption(activity, switchField(key), switchText(activity, key, allPcs)),
                 switchText(activity, key, true),
                 switchText(activity, key, false)};
         int checked = own == null ? 0 : own ? 1 : 2;
         new NavigationDialogBuilder(activity).setTitle(title)
-                .setSingleChoiceItems(items, checked, (dialog, which) -> {
+                .setSingleChoiceItems(choices(activity, items), checked, (dialog, which) -> {
                     setSwitchOverride(activity, key, which == 0 ? null : which == 1);
                     fragment.updateSummaries();
                     dialog.dismiss();
@@ -55,11 +61,11 @@ final class HostStreamSettingDialogs {
 
     static void showVrr(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity) {
         HostStreamProfile own = activity.overrides;
-        CharSequence[] items = {sameAs(activity, vrrText(activity, activity.global)),
+        CharSequence[] items = {inheritOption(activity, HostStreamProfile.Field.VRR, vrrText(activity, activity.global)),
                 onOff(activity, true), onOff(activity, false)};
         int checked = own.vrr == null ? 0 : own.vrr ? 1 : 2;
         new NavigationDialogBuilder(activity).setTitle(R.string.title_vrr)
-                .setSingleChoiceItems(items, checked, (dialog, which) -> {
+                .setSingleChoiceItems(choices(activity, items), checked, (dialog, which) -> {
                     own.vrr = which == 0 ? null : which == 1;
                     fragment.updateSummaries();
                     dialog.dismiss();
@@ -74,7 +80,8 @@ final class HostStreamSettingDialogs {
             items[i] = activity.getString(presets[i].title) + "\n" + activity.getString(presets[i].summary);
         }
         new NavigationDialogBuilder(activity).setTitle(R.string.game_preset_title)
-                .setSingleChoiceItems(items, GameProfilePreset.of(activity.overrides, quality).ordinal(),
+                .setSingleChoiceItems(choices(activity, items), activity.overrides.isEmpty() ? -1
+                                : GameProfilePreset.of(activity.overrides, quality).ordinal(),
                         (dialog, which) -> {
                             presets[which].apply(activity.overrides, quality);
                             fragment.updateSummaries();
@@ -85,12 +92,12 @@ final class HostStreamSettingDialogs {
     static void showPacing(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity) {
         String[] names = activity.getResources().getStringArray(R.array.frame_pacing_choice_names);
         CharSequence[] items = new CharSequence[names.length + 1];
-        items[0] = sameAs(activity, pacingText(activity, activity.global));
+        items[0] = inheritOption(activity, HostStreamProfile.Field.PACING, pacingText(activity, activity.global));
         System.arraycopy(names, 0, items, 1, names.length);
         HostStreamProfile own = activity.overrides;
         int checked = own.pacing == null ? 0 : 1 + Math.max(0, FramePacingChoice.index(FramePacingChoice.of(own.pacing)));
         new NavigationDialogBuilder(activity).setTitle(R.string.title_frame_pacing)
-                .setSingleChoiceItems(items, checked, (dialog, which) -> {
+                .setSingleChoiceItems(choices(activity, items), checked, (dialog, which) -> {
                     FramePacingChoice.save(activity.overrides, which == 0 ? null : FramePacingChoice.VALUES[which - 1]);
                     fragment.updateSummaries();
                     dialog.dismiss();
@@ -108,7 +115,7 @@ final class HostStreamSettingDialogs {
                 HostStreamProfile.RTX_ENHANCE_OFF
         };
         CharSequence[] items = {
-                sameAs(activity, enhancementText(activity, below)),
+                inheritOption(activity, field, enhancementText(activity, below)),
                 enhancementText(activity, null),
                 onOff(activity, true),
                 onOff(activity, false)
@@ -118,7 +125,7 @@ final class HostStreamSettingDialogs {
         else if (HostStreamProfile.RTX_ENHANCE_ON.equals(own)) checked = 2;
         else if (HostStreamProfile.RTX_ENHANCE_OFF.equals(own)) checked = 3;
         new NavigationDialogBuilder(activity).setTitle(title)
-                .setSingleChoiceItems(items, checked, (dialog, which) -> {
+                .setSingleChoiceItems(choices(activity, items), checked, (dialog, which) -> {
                     String chosen = values[which];
                     if (field == HostStreamProfile.Field.RTX_HDR) activity.overrides.rtxHdr = chosen;
                     else activity.overrides.rtxVideo = chosen;
@@ -133,7 +140,8 @@ final class HostStreamSettingDialogs {
         List<String> values = EmulatedControllerPolicy.offeredValues(
                 activity.supportsExtendedEmulatedControllers(), own, below);
         CharSequence[] items = new CharSequence[values.size() + 1];
-        items[0] = sameAs(activity, emulatedControllerText(activity, below));
+        items[0] = inheritOption(activity, HostStreamProfile.Field.EMULATED_CONTROLLER,
+                emulatedControllerText(activity, below));
         int checked = 0;
         String ownNormalized = own == null ? null : EmulatedControllerPolicy.normalize(own);
         for (int i = 0; i < values.size(); i++) {
@@ -142,7 +150,7 @@ final class HostStreamSettingDialogs {
             if (value.equals(ownNormalized)) checked = i + 1;
         }
         new NavigationDialogBuilder(activity).setTitle(R.string.title_list_emulated_controller)
-                .setSingleChoiceItems(items, checked, (dialog, which) -> {
+                .setSingleChoiceItems(choices(activity, items), checked, (dialog, which) -> {
                     activity.overrides.emulatedController = which == 0 ? null : values.get(which - 1);
                     fragment.updateSummaries();
                     dialog.dismiss();
@@ -153,12 +161,13 @@ final class HostStreamSettingDialogs {
         List<HdrFormatChoice> values = HdrFormatChoice.offered(activity, activity.overrides.hdrFormat);
         String[] names = activity.getResources().getStringArray(R.array.hdr_format_names);
         CharSequence[] items = new CharSequence[values.size() + 1];
-        items[0] = sameAs(activity, names[activity.global.hdrFormat.ordinal()]);
+        items[0] = inheritOption(activity, HostStreamProfile.Field.HDR_FORMAT,
+                names[activity.global.hdrFormat.ordinal()]);
         for (int i = 0; i < values.size(); i++) items[i + 1] = names[values.get(i).ordinal()];
         HdrFormatChoice own = activity.overrides.hdrFormat;
         int checked = own == null ? 0 : values.indexOf(own) < 0 ? -1 : values.indexOf(own) + 1;
         new NavigationDialogBuilder(activity).setTitle(R.string.title_hdr_format)
-                .setSingleChoiceItems(items, checked, (dialog, which) -> {
+                .setSingleChoiceItems(choices(activity, items), checked, (dialog, which) -> {
                     activity.overrides.hdrFormat = which == 0 ? null : values.get(which - 1);
                     fragment.updateSummaries();
                     dialog.dismiss();
@@ -168,14 +177,15 @@ final class HostStreamSettingDialogs {
     static void showDisplayScale(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity) {
         int[] values = PreferenceConfiguration.VIRTUAL_DISPLAY_DPI_VALUES;
         CharSequence[] items = new CharSequence[values.length + 1];
-        items[0] = sameAs(activity, displayScaleText(activity, activity.global.virtualDisplayDpi));
+        items[0] = inheritOption(activity, HostStreamProfile.Field.DISPLAY_SCALE,
+                displayScaleText(activity, activity.global.virtualDisplayDpi));
         int checked = 0;
         for (int i = 0; i < values.length; i++) {
             items[i + 1] = displayScaleText(activity, values[i]);
             if (activity.overrides.displayScale != null && activity.overrides.displayScale == values[i]) checked = i + 1;
         }
         new NavigationDialogBuilder(activity).setTitle(R.string.title_virtual_display_dpi)
-                .setSingleChoiceItems(items, checked, (dialog, which) -> {
+                .setSingleChoiceItems(choices(activity, items), checked, (dialog, which) -> {
                     activity.overrides.displayScale = which == 0 ? null : values[which - 1];
                     fragment.updateSummaries();
                     dialog.dismiss();
@@ -187,7 +197,8 @@ final class HostStreamSettingDialogs {
         int offered = gate(activity, HostCapabilities.Feature.PYROWAVE).isVisible() ? codecs.length :
                 PreferenceConfiguration.FormatOption.FORCE_PYROWAVE.ordinal();
         CharSequence[] items = new CharSequence[offered + 1];
-        items[0] = sameAs(activity, codecs[activity.global.videoFormat.ordinal()]);
+        items[0] = inheritOption(activity, HostStreamProfile.Field.CODEC,
+                codecs[activity.global.videoFormat.ordinal()]);
         System.arraycopy(codecs, 0, items, 1, offered);
         int noPyroWave = PyroWaveDecoderRenderer.neverAvailableReason();
         int pyroWave = PreferenceConfiguration.FormatOption.FORCE_PYROWAVE.ordinal() + 1;
@@ -197,7 +208,7 @@ final class HostStreamSettingDialogs {
         PreferenceConfiguration.FormatOption own = activity.overrides.codec;
         int checked = own == null ? 0 : own.ordinal() < offered ? own.ordinal() + 1 : -1;
         new NavigationDialogBuilder(activity).setTitle(R.string.title_video_format)
-                .setSingleChoiceItems(items, checked, (dialog, which) -> {
+                .setSingleChoiceItems(choices(activity, items), checked, (dialog, which) -> {
                     activity.overrides.codec = which == 0 ? null :
                             PreferenceConfiguration.FormatOption.values()[which - 1];
                     fragment.updateSummaries();
@@ -208,11 +219,12 @@ final class HostStreamSettingDialogs {
     static void showUpscaling(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity) {
         String[] modes = activity.getResources().getStringArray(R.array.upscaling_names);
         CharSequence[] items = new CharSequence[modes.length + 1];
-        items[0] = sameAs(activity, modes[activity.global.upscalingMode.ordinal()]);
+        items[0] = inheritOption(activity, HostStreamProfile.Field.UPSCALING,
+                modes[activity.global.upscalingMode.ordinal()]);
         System.arraycopy(modes, 0, items, 1, modes.length);
         UpscalingPolicy.Mode own = activity.overrides.upscalingMode;
         AlertDialog picker = new NavigationDialogBuilder(activity).setTitle(R.string.title_upscaling)
-                .setSingleChoiceItems(items, own == null ? 0 : own.ordinal() + 1, (dialog, which) -> {
+                .setSingleChoiceItems(choices(activity, items), own == null ? 0 : own.ordinal() + 1, (dialog, which) -> {
                     activity.overrides.upscalingMode = which == 0 ? null : UpscalingPolicy.Mode.values()[which - 1];
                     fragment.updateSummaries();
                     dialog.dismiss();
@@ -229,7 +241,7 @@ final class HostStreamSettingDialogs {
         CharSequence allPcs = DisplayArrangementChoice.names(activity, true)[DisplayArrangementChoice.choice(
                 HostDisplayChoice.loadMain(activity), switchValue(activity.global, "virtual"), true)];
         AlertDialog picker = HostDisplaySettings.create(activity, activity.hostUuid, activity.computer.displayName(),
-                sameAs(activity, allPcs.toString()), ownDisplay(activity), switchValue(config, "virtual"),
+                inheritMain(activity, allPcs.toString()), ownDisplay(activity), switchValue(config, "virtual"),
                 activity::saveVirtualDisplay, fragment::updateSummaries);
         fragment.showEditor("display", picker);
         HostDisplaySettings.bindHelp(activity, picker);
@@ -241,8 +253,9 @@ final class HostStreamSettingDialogs {
         TextView value = new TextView(activity);
         Slider slider = new Slider(activity);
         slider.setId(R.id.host_profile_sharpness);
-        MaterialCheckBox allPcs = sameAsAll(activity, form, activity.getString(R.string.upscaling_sharpness_value,
-                activity.global.upscalingSharpness), activity.overrides.upscalingSharpness == null, slider);
+        MaterialCheckBox allPcs = sameAsAll(activity, form, HostStreamProfile.Field.SHARPNESS,
+                activity.getString(R.string.upscaling_sharpness_value,
+                activity.global.upscalingSharpness), activity.overrides.upscalingSharpness == null);
         value.setText(activity.getString(R.string.upscaling_sharpness_value, config.upscalingSharpness));
         value.setTextAppearance(activity, R.style.TextAppearance_Nightjar_ScreenTitle);
         form.addView(value);
@@ -253,6 +266,7 @@ final class HostStreamSettingDialogs {
         slider.setValue(config.upscalingSharpness);
         StepSlider.showValue(slider, strength -> activity.getString(R.string.upscaling_sharpness_value, strength));
         slider.setEnabled(!allPcs.isChecked());
+        allPcs.setOnCheckedChangeListener((button, checked) -> slider.setEnabled(!checked));
         slider.addOnChangeListener((view, strength, fromUser) ->
                 value.setText(activity.getString(R.string.upscaling_sharpness_value, Math.round(strength))));
         form.addView(slider);
@@ -264,65 +278,115 @@ final class HostStreamSettingDialogs {
                 }).setNegativeButton(android.R.string.cancel, null).create());
     }
 
+    /** The inherited slot is distinct from choosing the same rate explicitly, even on a 60 Hz display. */
+    static void showRefresh(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity) {
+        List<Integer> rates = new ArrayList<>();
+        int panel = Math.round(100 * PreferenceConfiguration.panelMaxRefreshRate(activity));
+        for (String preset : activity.getResources().getStringArray(R.array.fps_values)) {
+            int rate = HostStreamProfile.parseRefreshRate(preset);
+            if (rate <= 6000 || activity.global.unlockFps || panel >= rate - 200) rates.add(rate);
+        }
+        if (panel >= 100 && panel <= 100000 && !rates.contains(panel)) rates.add(panel);
+        int inherited = refreshRate(activity.global);
+        if (!rates.contains(inherited)) rates.add(inherited);
+        Collections.sort(rates);
+        Integer own = activity.overrides.refreshRateX100;
+        int custom = rates.size() + 1;
+        CharSequence[] choices = new CharSequence[custom + 1];
+        choices[0] = inheritOption(activity, HostStreamProfile.Field.REFRESH, refreshText(activity, activity.global));
+        for (int i = 0; i < rates.size(); i++) {
+            choices[i + 1] = refreshText(activity, rates.get(i));
+        }
+        boolean other = own != null && !rates.contains(own);
+        choices[custom] = other ? activity.getString(R.string.resolution_custom_size, refreshText(activity, own))
+                : activity.getString(R.string.resolution_custom);
+        int checked = own == null ? 0 : other ? custom : rates.indexOf(own) + 1;
+        fragment.showEditor("refresh", new NavigationDialogBuilder(activity).setTitle(R.string.title_fps_list)
+                .setSingleChoiceItems(choices(activity, choices), checked, (dialog, which) -> {
+                    dialog.dismiss();
+                    if (which == custom) {
+                        showNumber(fragment, activity, "refresh_custom", R.string.host_profile_refresh);
+                        return;
+                    }
+                    activity.overrides.refreshRateX100 = which == 0 ? null : rates.get(which - 1);
+                    fragment.updateSummaries();
+                }).setNegativeButton(android.R.string.cancel, null).create());
+    }
+
+    /** Follow future screen changes, lock the current dimensions, or choose another fixed size. */
     static void showResolution(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity) {
-        PreferenceConfiguration config = activity.effective();
+        String panel = PreferenceConfiguration.nativeResolution(activity);
+        if (panel == null) {
+            DisplayMetrics metrics = new DisplayMetrics();
+            activity.getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
+            panel = Math.max(metrics.widthPixels, metrics.heightPixels) + "x" + Math.min(metrics.widthPixels, metrics.heightPixels);
+        }
+        int width = PreferenceConfiguration.getWidthFromResolutionString(panel);
+        List<String> sizes = new ArrayList<>();
+        for (String size : activity.getResources().getStringArray(R.array.resolution_values)) {
+            int w = PreferenceConfiguration.getWidthFromResolutionString(size);
+            if (w >= 1280 && w <= Math.max(width, 1920)) sizes.add(size);
+        }
+        int height = PreferenceConfiguration.getHeightFromResolutionString(panel);
+        if (!sizes.contains(panel) && width >= 64 && width <= 16384 && height >= 64 && height <= 16384) {
+            sizes.add(0, panel);
+        }
+        String inherited = activity.global.width + "x" + activity.global.height;
+        if (!activity.global.resolutionFollowsScreen && !sizes.contains(inherited)) sizes.add(inherited);
         HostStreamProfile own = activity.overrides;
+        int custom = sizes.size() + 2;
+        CharSequence[] choices = new CharSequence[custom + 1];
+        choices[0] = inheritOption(activity, HostStreamProfile.Field.RESOLUTION, resolutionText(activity, activity.global));
+        choices[1] = activity.getString(R.string.host_profile_native);
+        for (int i = 0; i < sizes.size(); i++) choices[i + 2] = sizes.get(i).replace("x", " × ");
+        choices[custom] = activity.getString(R.string.resolution_custom);
+        int checked = 0;
+        if (Boolean.TRUE.equals(own.nativeResolution)) checked = 1;
+        else if (Boolean.FALSE.equals(own.nativeResolution)) {
+            String fixed = own.width + "x" + own.height;
+            int index = sizes.indexOf(fixed);
+            checked = index < 0 ? custom : index + 2;
+            if (index < 0) choices[custom] = activity.getString(R.string.resolution_custom_size, fixed.replace("x", " × "));
+        }
+        fragment.showEditor("resolution", new NavigationDialogBuilder(activity).setTitle(R.string.title_resolution_list)
+                .setSingleChoiceItems(choices(activity, choices), checked, (dialog, which) -> {
+                    dialog.dismiss();
+                    if (which == custom) {
+                        showCustomResolution(fragment, activity);
+                        return;
+                    }
+                    if (which < 2) {
+                        own.nativeResolution = which == 0 ? null : Boolean.TRUE;
+                        own.width = own.height = null;
+                    } else {
+                        String fixed = sizes.get(which - 2);
+                        own.nativeResolution = false;
+                        own.width = PreferenceConfiguration.getWidthFromResolutionString(fixed);
+                        own.height = PreferenceConfiguration.getHeightFromResolutionString(fixed);
+                    }
+                    fragment.updateSummaries();
+                }).setNegativeButton(android.R.string.cancel, null).create());
+    }
+
+    static void showCustomResolution(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity) {
+        PreferenceConfiguration config = activity.effective();
         LinearLayout form = form(activity);
-        MaterialCheckBox nativeChoice = new MaterialCheckBox(activity);
-        nativeChoice.setId(R.id.host_profile_follow_screen);
-        nativeChoice.setText(R.string.host_profile_native);
-        nativeChoice.setChecked(config.resolutionFollowsScreen);
-        EditText[] size = new EditText[2];
-        MaterialCheckBox allPcs = sameAsAll(activity, form, resolutionText(activity, activity.global),
-                own.nativeResolution == null, nativeChoice);
-        form.addView(nativeChoice);
-        size[0] = field(activity, form, R.string.host_profile_width, Integer.toString(config.width), false);
-        size[1] = field(activity, form, R.string.host_profile_height, Integer.toString(config.height), false);
-        Runnable refresh = () -> {
-            nativeChoice.setEnabled(!allPcs.isChecked());
-            enable(!allPcs.isChecked() && !nativeChoice.isChecked(), size);
-        };
-        allPcs.setOnCheckedChangeListener((button, checked) -> refresh.run());
-        nativeChoice.setOnCheckedChangeListener((button, checked) -> refresh.run());
-        refresh.run();
+        EditText width = field(activity, form, R.string.host_profile_width, Integer.toString(config.width), false);
+        EditText height = field(activity, form, R.string.host_profile_height, Integer.toString(config.height), false);
         AlertDialog dialog = new NavigationDialogBuilder(activity).setTitle(R.string.title_resolution_list)
                 .setView(scrollable(activity, form)).setPositiveButton(android.R.string.ok, null)
-                .setNegativeButton(android.R.string.cancel, null)
-                .setNeutralButton(R.string.host_profile_match_screen, null).create();
-        dialog.setOnShowListener(ignored -> {
-            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
-                allPcs.setChecked(false);
-                nativeChoice.setChecked(false);
-                String panel = PreferenceConfiguration.nativeResolution(activity);
-                if (panel == null) {
-                    DisplayMetrics metrics = new DisplayMetrics();
-                    activity.getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
-                    panel = Math.max(metrics.widthPixels, metrics.heightPixels) + "x" +
-                            Math.min(metrics.widthPixels, metrics.heightPixels);
-                }
-                size[0].setText(Integer.toString(PreferenceConfiguration.getWidthFromResolutionString(panel)));
-                size[1].setText(Integer.toString(PreferenceConfiguration.getHeightFromResolutionString(panel)));
-            });
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-                if (allPcs.isChecked() || nativeChoice.isChecked()) {
-                    own.nativeResolution = allPcs.isChecked() ? null : Boolean.TRUE;
-                    own.width = own.height = null;
-                    fragment.updateSummaries();
-                    dialog.dismiss();
-                    return;
-                }
-                Integer w = readNumber(activity, size[0], 64, 16384);
-                Integer h = readNumber(activity, size[1], 64, 16384);
-                if (w != null && h != null) {
-                    own.nativeResolution = false;
-                    own.width = w;
-                    own.height = h;
-                    fragment.updateSummaries();
-                    dialog.dismiss();
-                }
-            });
+                .setNegativeButton(android.R.string.cancel, null).create();
+        fragment.showEditor("resolution_custom", dialog);
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            Integer w = readNumber(activity, width, 64, 16384);
+            Integer h = readNumber(activity, height, 64, 16384);
+            if (w == null || h == null) return;
+            activity.overrides.nativeResolution = false;
+            activity.overrides.width = w;
+            activity.overrides.height = h;
+            fragment.updateSummaries();
+            dialog.dismiss();
         });
-        fragment.showEditor("resolution", dialog);
     }
 
     static void showNumber(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity,
@@ -331,64 +395,71 @@ final class HostStreamSettingDialogs {
         PreferenceConfiguration global = activity.global;
         HostStreamProfile own = activity.overrides;
         LinearLayout form = form(activity);
-        String value, allPcsValue;
-        boolean followsAll;
-        if (key.equals("refresh")) {
-            value = HostStreamProfile.formatRefreshRate(config.launchRefreshRateX100 == 0 ?
-                    config.fps * 100 : config.launchRefreshRateX100);
-            allPcsValue = refreshText(activity, global);
-            followsAll = own.refreshRateX100 == null;
-        } else if (key.equals("bitrate")) {
+        String value, inheritedValue;
+        MaterialCheckBox inherit;
+        boolean refresh = key.equals("refresh_custom");
+        boolean bitrate = key.equals("bitrate");
+        if (refresh) {
+            value = HostStreamProfile.formatRefreshRate(refreshRate(config));
+            inherit = null; // The rate list already has the inherit choice.
+            inheritedValue = null;
+        } else if (bitrate) {
             value = HostStreamProfile.formatBitrateMbps(config.bitrate);
-            allPcsValue = HostStreamProfile.formatBitrateMbps(global.bitrate) + " Mbps";
-            followsAll = own.bitrate == null;
+            // Automatic bitrate follows the draft's frame rate and resolution even before Save.
+            int inherited = global.automaticBitrate ? config.automaticBitrateKbps() : global.bitrate;
+            inheritedValue = HostStreamProfile.formatBitrateMbps(inherited);
+            inherit = sameAsAll(activity, form, HostStreamProfile.Field.BITRATE,
+                    inheritedValue + " Mbps", own.bitrate == null);
         } else {
             value = Integer.toString(config.virtualDisplayScale);
-            allPcsValue = global.virtualDisplayScale + "%";
-            followsAll = own.renderScale == null;
+            inheritedValue = Integer.toString(global.virtualDisplayScale);
+            inherit = sameAsAll(activity, form, HostStreamProfile.Field.RENDER_SCALE,
+                    inheritedValue + "%", own.renderScale == null);
         }
-        EditText[] field = new EditText[1];
-        MaterialCheckBox allPcs = sameAsAll(activity, form, allPcsValue, followsAll);
-        field[0] = field(activity, form, title, value, !key.equals("scale"));
-        allPcs.setOnCheckedChangeListener((button, checked) -> field[0].setEnabled(!checked));
-        field[0].setEnabled(!followsAll);
-        MaterialAlertDialogBuilder builder = new NavigationDialogBuilder(activity).setTitle(title)
+        EditText field = field(activity, form, title, value, refresh || bitrate);
+        AlertDialog dialog = new NavigationDialogBuilder(activity).setTitle(title)
                 .setView(scrollable(activity, form))
-                .setPositiveButton(android.R.string.ok, null).setNegativeButton(android.R.string.cancel, null);
-        if (key.equals("refresh")) builder.setNeutralButton(R.string.host_profile_match_screen, null);
-        AlertDialog dialog = builder.create();
-        dialog.setOnShowListener(ignored -> {
-            if (key.equals("refresh")) {
-                dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> {
-                    allPcs.setChecked(false);
-                    field[0].setText(HostStreamProfile.formatRefreshRate(Math.round(100 *
-                            DisplayFrameRatePolicy.maxRefreshRate(activity.getWindowManager().getDefaultDisplay()))));
-                });
-            }
-            dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-                showError(field[0], null);
-                boolean clear = allPcs.isChecked();
-                try {
-                    if (key.equals("refresh")) {
-                        own.refreshRateX100 = clear ? null : HostStreamProfile.parseRefreshRate(field[0].getText().toString());
-                    } else if (key.equals("bitrate")) {
-                        own.bitrate = clear ? null : HostStreamProfile.parseBitrateMbps(field[0].getText().toString());
-                    } else if (clear) {
-                        own.renderScale = null;
-                    } else {
-                        Integer scale = readNumber(activity, field[0], 50, 200);
-                        if (scale == null) return;
-                        own.renderScale = scale;
-                    }
-                    fragment.updateSummaries();
-                    dialog.dismiss();
-                } catch (IllegalArgumentException e) {
-                    showError(field[0], activity.getString(key.equals("refresh") ?
-                            R.string.host_profile_invalid_refresh : R.string.host_profile_invalid_bitrate));
-                }
-            });
-        });
+                .setPositiveButton(android.R.string.ok, null).setNegativeButton(android.R.string.cancel, null).create();
         fragment.showEditor(key, dialog);
+        if (inherit != null) {
+            // Install after restoring the editor so restoring an untouched value never creates an override.
+            TextWatcher editing = new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
+                @Override public void afterTextChanged(Editable s) { inherit.setChecked(false); }
+            };
+            field.addTextChangedListener(editing);
+            inherit.setOnCheckedChangeListener((button, checked) -> {
+                if (!checked) return;
+                field.removeTextChangedListener(editing);
+                field.setText(inheritedValue);
+                field.selectAll();
+                showError(field, null);
+                field.addTextChangedListener(editing);
+            });
+        }
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            showError(field, null);
+            boolean clear = inherit != null && inherit.isChecked();
+            try {
+                if (refresh) {
+                    own.refreshRateX100 = HostStreamProfile.parseRefreshRate(field.getText().toString());
+                } else if (bitrate) {
+                    own.bitrate = clear ? null : HostStreamProfile.parseBitrateMbps(field.getText().toString());
+                } else if (clear) {
+                    own.renderScale = null;
+                } else {
+                    Integer scale = readNumber(activity, field, 50, 200);
+                    if (scale == null) return;
+                    own.renderScale = scale;
+                }
+                fragment.updateSummaries();
+                dialog.dismiss();
+            } catch (IllegalArgumentException e) {
+                showError(field, activity.getString(refresh ?
+                        R.string.host_profile_invalid_refresh : R.string.host_profile_invalid_bitrate));
+            }
+        });
     }
 
     static void showWakeMacs(HostStreamSettings.SettingsFragment fragment, HostStreamSettings activity) {
@@ -445,21 +516,13 @@ final class HostStreamSettingDialogs {
     }
 
     private static MaterialCheckBox sameAsAll(HostStreamSettings activity, LinearLayout form,
-                                              String allPcsValue, boolean checked, View... fields) {
+                                              HostStreamProfile.Field field, String allPcsValue, boolean checked) {
         MaterialCheckBox box = new MaterialCheckBox(activity);
         box.setId(R.id.host_profile_follow_all);
-        box.setText(sameAs(activity, allPcsValue));
+        box.setText(inheritOption(activity, field, allPcsValue));
         box.setChecked(checked);
         form.addView(box);
-        CompoundButton.OnCheckedChangeListener listener = (button, isChecked) -> {
-            for (View field : fields) field.setEnabled(!isChecked);
-        };
-        box.setOnCheckedChangeListener(listener);
         return box;
-    }
-
-    private static void enable(boolean enabled, View... views) {
-        for (View view : views) view.setEnabled(enabled);
     }
 
     private static EditText field(HostStreamSettings activity, LinearLayout form,

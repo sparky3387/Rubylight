@@ -8,6 +8,7 @@ fn config() -> HostConfig {
         service: "127.0.0.1".parse().unwrap(),
         per_device_source: false,
         bind: "127.0.0.1:0".parse().unwrap(),
+        local_ipv6: Vec::new(),
         stun_servers: Vec::new(),
         bootstrap: Vec::new(),
     }
@@ -77,11 +78,8 @@ fn pruning_paths_leaves_the_receive_lock_alone_unless_one_closed() {
     host.set_devices(vec![device.clone()]);
     let path = Keys::new(device.secret).path(&host.session(), &[9; 16]);
     let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let mut punch = wire::Sealer::new(&path.client_to_host, path.tag, [9; 16]).seal(
-        wire::Kind::Punch,
-        0,
-        &[],
-    );
+    let mut punch =
+        wire::Sealer::new(&path.client_to_host, path.tag, [9; 16]).seal(wire::Kind::Punch, 0, &[]);
     host.receive(&mut punch, probe.local_addr().unwrap());
     assert_eq!(paths(&host, 1).len(), 1);
 
@@ -126,11 +124,8 @@ fn a_connected_path_is_not_polled_but_an_absent_device_is() {
     host.set_devices(vec![phone.clone(), tablet.clone()]);
     let path = Keys::new(phone.secret).path(&host.session(), &[9; 16]);
     let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    let mut punch = wire::Sealer::new(&path.client_to_host, path.tag, [9; 16]).seal(
-        wire::Kind::Punch,
-        0,
-        &[],
-    );
+    let mut punch =
+        wire::Sealer::new(&path.client_to_host, path.tag, [9; 16]).seal(wire::Kind::Punch, 0, &[]);
     host.receive(&mut punch, probe.local_addr().unwrap());
     assert_eq!(paths(&host, 1).len(), 1);
 
@@ -266,11 +261,8 @@ fn only_a_paired_devices_punch_opens_a_path() {
     host.receive(&mut forged.clone(), from);
     assert!(host.status().paths.is_empty());
 
-    let punch = wire::Sealer::new(&path.client_to_host, path.tag, [9; 16]).seal(
-        wire::Kind::Punch,
-        0,
-        &[],
-    );
+    let punch =
+        wire::Sealer::new(&path.client_to_host, path.tag, [9; 16]).seal(wire::Kind::Punch, 0, &[]);
     host.receive(&mut punch.clone(), from);
     let paths = paths(&host, 1);
     assert_eq!(paths.len(), 1);
@@ -299,11 +291,7 @@ fn a_host_on_one_address_serves_one_device_at_a_time() {
     host.set_devices(vec![phone.clone(), tablet.clone()]);
     let punch = |device: &Device, session: [u8; 16]| {
         let path = Keys::new(device.secret).path(&host.session(), &session);
-        wire::Sealer::new(&path.client_to_host, path.tag, session).seal(
-            wire::Kind::Punch,
-            0,
-            &[],
-        )
+        wire::Sealer::new(&path.client_to_host, path.tag, session).seal(wire::Kind::Punch, 0, &[])
     };
     let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let from = probe.local_addr().unwrap();
@@ -505,4 +493,432 @@ fn stop_drops_node_and_receive_cache_without_arc_cycle() {
         !node_probe.is_alive(),
         "Node::shared leaked after HostService::stop() (Arc cycle through ReceiveCache)"
     );
+}
+
+#[test]
+fn stale_invalid_or_punch_ack_datagrams_are_rejected_without_active_tunnel() {
+    let host = HostService::start(config()).unwrap();
+    let device = Device {
+        id: "stale-dev".into(),
+        name: "Phone".into(),
+        secret: [0x33; 32],
+    };
+    host.set_devices(vec![device.clone()]);
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = probe.local_addr().unwrap();
+    let host_addr = host.local_addr().unwrap();
+    let now = unix_now();
+
+    let seal = |session: [u8; 16], kind: wire::Kind, payload: &[u8]| {
+        let path = Keys::new(device.secret).path(&host.session(), &session);
+        wire::Sealer::new(&path.client_to_host, path.tag, session).seal(kind, 0, payload)
+    };
+
+    // Stale past, stale future, malformed non-empty payload, and PunchAck must all be ignored
+    // even when `replacing` is `None` (both on `receive` and via real UDP `receive_cached`).
+    let stale_past = now - record::CLIENT_FRESH_SECONDS - 10;
+    let stale_future = now + record::CLIENT_FRESH_SECONDS + 10;
+    let mut rejected = [
+        seal([1; 16], wire::Kind::Punch, &wire::punch_stamp(stale_past)),
+        seal([2; 16], wire::Kind::Punch, &wire::punch_stamp(stale_future)),
+        seal([3; 16], wire::Kind::Punch, &[1, 2, 3]),
+        seal([4; 16], wire::Kind::PunchAck, &wire::punch_stamp(now)),
+    ];
+    for pkt in &rejected {
+        probe.send_to(pkt, host_addr).unwrap();
+    }
+    for pkt in &mut rejected {
+        host.receive(pkt, from);
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert!(
+        host.shared.tunnels.read().unwrap().is_empty(),
+        "stale/malformed/PunchAck packets must not spawn tunnels when replacing is None"
+    );
+
+    // A fresh stamped punch still opens normally over `receive_cached`.
+    let fresh = seal([5; 16], wire::Kind::Punch, &wire::punch_stamp(now));
+    probe.send_to(&fresh, host_addr).unwrap();
+    assert_eq!(paths(&host, 1).len(), 1);
+    host.stop();
+}
+
+#[test]
+fn active_punching_tunnel_is_protected_against_stale_older_and_unstamped_punches() {
+    let host = HostService::start(config()).unwrap();
+    let device = Device {
+        id: "punching-dev".into(),
+        name: "Phone".into(),
+        secret: [0x77; 32],
+    };
+    host.set_devices(vec![device.clone()]);
+    let keys = Keys::new(device.secret);
+    let tag = keys.device_tag(&host.session());
+    let peer = Peer {
+        tag,
+        keys: keys.clone(),
+        device: device.clone(),
+    };
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = probe.local_addr().unwrap();
+    let host_addr = host.local_addr().unwrap();
+    let now = unix_now();
+
+    // Open a tunnel directly (as `poll_device` does): it starts in `State::Punching` before any
+    // punch arrives, with `epoch = now - 10`.
+    let session1 = [0x11; 16];
+    let tunnel1 = host
+        .open(&peer, session1, now - 10, vec![from])
+        .expect("initial punching tunnel");
+    assert!(matches!(tunnel1.state(), State::Punching));
+
+    let punch = |session: [u8; 16], payload: &[u8]| {
+        let path = keys.path(&host.session(), &session);
+        wire::Sealer::new(&path.client_to_host, path.tag, session).seal(
+            wire::Kind::Punch,
+            0,
+            payload,
+        )
+    };
+    let active_session = || {
+        host.shared
+            .tunnels
+            .read()
+            .unwrap()
+            .get(&tag)
+            .map(|(s, _)| *s)
+    };
+
+    // Unstamped, stale, older, and same-epoch punches must NOT clobber `State::Punching` on
+    // either `receive_cached` or `receive`.
+    let mut blocked = [
+        punch([0x12; 16], &[]),
+        punch([0x13; 16], &wire::punch_stamp(now - 600)),
+        punch([0x14; 16], &wire::punch_stamp(now - 20)),
+        punch([0x15; 16], &wire::punch_stamp(now - 10)),
+    ];
+    for pkt in &blocked {
+        probe.send_to(pkt, host_addr).unwrap();
+    }
+    for pkt in &mut blocked {
+        host.receive(pkt, from);
+    }
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(active_session(), Some(session1));
+    assert!(!tunnel1.is_closed());
+
+    // A fresh punch with a strictly newer timestamp replaces the punching tunnel immediately.
+    let session2 = [0x16; 16];
+    probe
+        .send_to(&punch(session2, &wire::punch_stamp(now)), host_addr)
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while active_session() != Some(session2) && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(active_session(), Some(session2));
+    assert!(host.is_ended(tag, session1));
+    host.stop();
+}
+
+#[test]
+fn poll_device_finds_legacy_record_concurrently_without_waiting_on_dead_bucketed_lookup() {
+    let dht_peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    dht_peer
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let dht_addr = dht_peer.local_addr().unwrap();
+
+    let mut cfg = config();
+    cfg.bootstrap = vec![dht_addr.to_string()];
+    let host = HostService::start(cfg).unwrap();
+    let device = Device {
+        id: "a".into(),
+        name: "Phone".into(),
+        secret: [7; 32],
+    };
+    let keys = Keys::new(device.secret);
+    let unix = unix_now();
+    let window = record::window(unix);
+    let client_session = [0x44; 16];
+    let client_record = Record {
+        role: Role::Client,
+        time: unix,
+        session: client_session,
+        peer_session: host.session(),
+        nat: Nat::None,
+        endpoints: vec!["127.0.0.1:49000".parse().unwrap()],
+        ports: None,
+    };
+    let [_, legacy_item] = client_record.items(&keys, window, [2; 12]);
+    let legacy_target = crate::dht::Item::target(&legacy_item.key, &legacy_item.salt);
+
+    let responder = thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        for _ in 0..8 {
+            let Ok((len, from)) = dht_peer.recv_from(&mut buf) else {
+                break;
+            };
+            let Some(msg) = crate::bencode::decode(&buf[..len]) else {
+                continue;
+            };
+            let Some(tid) = msg.get(b"t").and_then(crate::bencode::Value::as_bytes) else {
+                continue;
+            };
+            let Some(target) = msg
+                .get(b"a")
+                .and_then(|a| a.get(b"target"))
+                .and_then(crate::bencode::Value::as_bytes)
+            else {
+                continue;
+            };
+            if target == legacy_target {
+                let reply = crate::bencode::Value::dict([
+                    ("t", crate::bencode::Value::bytes(tid)),
+                    ("y", crate::bencode::Value::bytes(*b"r")),
+                    (
+                        "r",
+                        crate::bencode::Value::dict([
+                            ("id", crate::bencode::Value::bytes([6u8; 20])),
+                            ("token", crate::bencode::Value::bytes(*b"tok")),
+                            ("v", crate::bencode::Value::bytes(legacy_item.value.clone())),
+                            ("k", crate::bencode::Value::bytes(legacy_item.key)),
+                            ("seq", crate::bencode::Value::Int(legacy_item.seq)),
+                            ("sig", crate::bencode::Value::bytes(legacy_item.signature)),
+                        ]),
+                    ),
+                ])
+                .encode();
+                let _ = dht_peer.send_to(&reply, from);
+                break;
+            }
+            // Drop bucketed lookup to simulate a missing/blackholed bucketed query.
+        }
+    });
+
+    host.set_devices(vec![device.clone()]);
+    let started = std::time::Instant::now();
+    host.poll_device(&device.id, &keys, unix);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "poll_device serialized or waited on dead bucketed query: {:?}",
+        started.elapsed()
+    );
+    let heard = host
+        .shared
+        .devices
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|s| s.device.id == device.id)
+        .and_then(|s| s.heard);
+    assert!(heard.is_some());
+    host.stop();
+    responder.join().unwrap();
+}
+
+/// The lightweight outer query APIs follow authenticated connect, roam (IPv4 and IPv6),
+/// disconnect and replacement without `status()`, without locking every tunnel, and without
+/// allocating, while `outer_route_revision` advances monotonically on every change.
+#[test]
+fn outer_peer_family_and_route_revision_track_connect_roam_disconnect_and_replace() {
+    let host = HostService::start(config()).unwrap();
+    let device = Device {
+        id: "wan-dev".into(),
+        name: "Phone".into(),
+        secret: [0x51; 32],
+    };
+    host.set_devices(vec![device.clone()]);
+    let inner_ip: IpAddr = host.shared.config.service;
+    let mapped_inner: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+    let keys = Keys::new(device.secret);
+    let sealer_for = |session: [u8; 16]| {
+        let path = keys.path(&host.session(), &session);
+        wire::Sealer::new(&path.client_to_host, path.tag, session)
+    };
+    let initial_revision = host.outer_route_revision();
+
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = probe.local_addr().unwrap();
+    let now = unix_now();
+    let sealer = sealer_for([0x23; 16]);
+    let mut punch = sealer.seal(wire::Kind::Punch, 0, &wire::punch_stamp(now));
+    host.receive(&mut punch, from);
+    assert_eq!(paths(&host, 1).len(), 1);
+    let wait_outer = |expected: Option<SocketAddr>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if host.outer_peer_for_inner_ip(inner_ip) == expected {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "outer peer did not become {expected:?}, stayed {:?}",
+                host.outer_peer_for_inner_ip(inner_ip)
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait_outer(Some(from));
+
+    // Queries must not touch status() or the tunnels lock.
+    {
+        let _status = host.shared.status.lock().unwrap();
+        let _tunnels = host.shared.tunnels.write().unwrap();
+        assert_eq!(host.outer_peer_for_inner_ip(inner_ip), Some(from));
+        assert_eq!(host.outer_peer_for_inner_ip(mapped_inner), Some(from));
+        assert_eq!(host.outer_is_ipv6_for_inner_ip(inner_ip), Some(false));
+        assert_eq!(host.outer_is_ipv6_for_inner_ip(mapped_inner), Some(false));
+    }
+    let after_connect = host.outer_route_revision();
+    assert!(
+        after_connect > initial_revision,
+        "connect did not advance revision: {initial_revision} -> {after_connect}"
+    );
+
+    // Authenticated roam to another IPv4 address advances the peer and revision.
+    let roamed_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let roamed = roamed_socket.local_addr().unwrap();
+    let mut keepalive = sealer.seal(wire::Kind::Keepalive, 0, &[]);
+    host.receive(&mut keepalive, roamed);
+    assert_eq!(host.outer_peer_for_inner_ip(inner_ip), Some(roamed));
+    assert_eq!(host.outer_is_ipv6_for_inner_ip(inner_ip), Some(false));
+    let after_roam = host.outer_route_revision();
+    assert!(after_roam > after_connect);
+
+    // Authenticated roam to an IPv6 outer endpoint flips the atomic family snapshot.
+    let v6_peer: SocketAddr = "[2001:db8::77]:40000".parse().unwrap();
+    let mut keepalive_v6 = sealer.seal(wire::Kind::Keepalive, 0, &[]);
+    host.receive(&mut keepalive_v6, v6_peer);
+    assert_eq!(host.outer_peer_for_inner_ip(inner_ip), Some(v6_peer));
+    assert_eq!(host.outer_is_ipv6_for_inner_ip(inner_ip), Some(true));
+    let after_roam_v6 = host.outer_route_revision();
+    assert!(after_roam_v6 > after_roam);
+
+    // Disconnect clears the peer and family, and advances revision even before prune.
+    let tunnels: Vec<Tunnel> = host
+        .shared
+        .tunnels
+        .read()
+        .unwrap()
+        .values()
+        .map(|(_, tunnel)| tunnel.clone())
+        .collect();
+    assert_eq!(tunnels.len(), 1);
+    tunnels[0].close("test disconnect");
+    assert_eq!(host.outer_peer_for_inner_ip(inner_ip), None);
+    assert_eq!(host.outer_is_ipv6_for_inner_ip(inner_ip), None);
+    let after_disconnect = host.outer_route_revision();
+    assert!(after_disconnect > after_roam_v6);
+
+    host.prune_closed();
+    assert_eq!(host.outer_peer_for_inner_ip(inner_ip), None);
+    let after_prune = host.outer_route_revision();
+    assert!(after_prune > after_disconnect);
+
+    // A newer session replaces the old tunnel (removal/insertion) and advances revision.
+    let new_from_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let new_from = new_from_socket.local_addr().unwrap();
+    let new_sealer = sealer_for([0x24; 16]);
+    let mut new_punch = new_sealer.seal(
+        wire::Kind::Punch,
+        0,
+        &wire::punch_stamp(unix_now().max(now) + 2),
+    );
+    host.receive(&mut new_punch, new_from);
+    wait_outer(Some(new_from));
+    assert_eq!(host.outer_is_ipv6_for_inner_ip(inner_ip), Some(false));
+    let after_replace = host.outer_route_revision();
+    assert!(
+        after_replace > after_prune,
+        "replacement did not advance revision: {after_prune} -> {after_replace}"
+    );
+
+    host.stop();
+}
+
+#[test]
+fn device_and_client_config_debug_redact_secrets() {
+    let device = Device {
+        id: "dev-1".into(),
+        name: "Phone".into(),
+        secret: [0xA5; 32],
+    };
+    let dev_dbg = format!("{device:?}");
+    assert!(!dev_dbg.contains("secret"), "{dev_dbg}");
+    assert!(!dev_dbg.contains("165"), "{dev_dbg}");
+
+    let cfg = crate::client::ClientConfig {
+        host_id: "host-1".into(),
+        secret: [0x5A; 32],
+        known: None,
+        stun_servers: Vec::new(),
+        bootstrap: Vec::new(),
+    };
+    let cfg_dbg = format!("{cfg:?}");
+    assert!(!cfg_dbg.contains("secret"), "{cfg_dbg}");
+    assert!(!cfg_dbg.contains("90"), "{cfg_dbg}");
+}
+
+#[test]
+fn unstamped_ended_session_stays_blocked_and_starting_deduplicates_per_tag() {
+    let host = HostService::start(config()).unwrap();
+    let device = Device {
+        id: "legacy-dev".into(),
+        name: "Phone".into(),
+        secret: [0x66; 32],
+    };
+    host.set_devices(vec![device.clone()]);
+    let keys = Keys::new(device.secret);
+    let tag = keys.device_tag(&host.session());
+    let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let from = probe.local_addr().unwrap();
+
+    // Unstamped legacy session (`epoch == 0`) stays recorded in `ended` with `u64::MAX`
+    // so it cannot be replayed after 240 s.
+    let legacy_session = [0x91; 16];
+    host.mark_ended(tag, legacy_session, 0);
+    assert_eq!(
+        host.shared
+            .ended
+            .lock()
+            .unwrap()
+            .get(&(tag, legacy_session))
+            .copied(),
+        Some(u64::MAX)
+    );
+    assert!(host.is_ended(tag, legacy_session));
+
+    // While `tag` is already in `starting`, a burst of punches for distinct sessions of the
+    // same device must not open a tunnel or insert a second concurrent start entry.
+    host.shared.starting.lock().unwrap().insert(tag);
+    let now = unix_now();
+    for b in 1u8..=4 {
+        let session = [b; 16];
+        let path = keys.path(&host.session(), &session);
+        let mut punch = wire::Sealer::new(&path.client_to_host, path.tag, session).seal(
+            wire::Kind::Punch,
+            0,
+            &wire::punch_stamp(now),
+        );
+        host.receive(&mut punch, from);
+    }
+    thread::sleep(Duration::from_millis(120));
+    assert!(
+        host.shared.tunnels.read().unwrap().is_empty(),
+        "punches arriving while tag is already starting must be coalesced"
+    );
+    host.shared.starting.lock().unwrap().remove(&tag);
+
+    // Once `starting` clears, a fresh punch opens normally.
+    let session = [0x99; 16];
+    let path = keys.path(&host.session(), &session);
+    let mut punch = wire::Sealer::new(&path.client_to_host, path.tag, session).seal(
+        wire::Kind::Punch,
+        0,
+        &wire::punch_stamp(now),
+    );
+    host.receive(&mut punch, from);
+    assert_eq!(paths(&host, 1).len(), 1);
+    host.stop();
 }

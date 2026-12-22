@@ -5,7 +5,10 @@ use rubylight_native_api::wake::{Target, Wake};
 
 #[test]
 fn leading_zero_ipv4_literals_normalize_and_non_literals_drop() {
-    assert_eq!(parse_ipv4_literal("192.168.004.255"), Some([192, 168, 4, 255]));
+    assert_eq!(
+        parse_ipv4_literal("192.168.004.255"),
+        Some([192, 168, 4, 255])
+    );
     assert_eq!(parse_ipv4_literal("0.0.0.0"), Some([0, 0, 0, 0]));
     assert_eq!(parse_ipv4_literal("256.0.0.1"), None);
     assert_eq!(parse_ipv4_literal("1.2.3"), None);
@@ -46,10 +49,22 @@ fn build_plan_combines_endpoints_broadcasts_and_ipv6_scopes() {
     )
     .unwrap();
     assert_eq!(plan.payloads.len(), 1);
-    assert!(plan.destinations.contains(&"192.168.4.20:47998".parse().unwrap()));
-    assert!(plan.destinations.contains(&"255.255.255.255:9".parse().unwrap()));
-    assert!(plan.destinations.contains(&"192.168.1.255:7".parse().unwrap()));
-    assert!(plan.destinations.contains(&"10.0.0.255:47009".parse().unwrap()));
+    assert!(
+        plan.destinations
+            .contains(&"192.168.4.20:47998".parse().unwrap())
+    );
+    assert!(
+        plan.destinations
+            .contains(&"255.255.255.255:9".parse().unwrap())
+    );
+    assert!(
+        plan.destinations
+            .contains(&"192.168.1.255:7".parse().unwrap())
+    );
+    assert!(
+        plan.destinations
+            .contains(&"10.0.0.255:47009".parse().unwrap())
+    );
     assert_eq!(plan.best_effort.len(), ports(47989).len());
 }
 

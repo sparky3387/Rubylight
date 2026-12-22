@@ -33,6 +33,7 @@ The general settings API (`/api/config`) leaves `webhooks` out and refuses to wr
 | `session.ended` | A stream session ended | as `session.started`, plus `failed` |
 | `power.restart` | A device restarted the PC (`POST /api/native/v1/power/restart`), raised just before the host asks Windows, so a slow receiver may miss it | `device` |
 | `power.shutdown` | A device shut down the PC, raised as `power.restart` is | `device` |
+| `power.hibernate` | A device hibernated the PC, raised as `power.restart` is | `device` |
 | `update.started` | A device asked the host to install its pending update | `device`, `version` |
 | `webhook.test` | **Send test** in the console | `{}` |
 

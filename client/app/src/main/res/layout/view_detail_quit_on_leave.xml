@@ -9,7 +9,7 @@
     android:background="@drawable/focus_ring_row" android:foreground="?attr/selectableItemBackground"
     android:focusable="true" android:clickable="true" android:visibility="gone">
     <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-        android:orientation="vertical">
+        android:orientation="vertical" android:importantForAccessibility="noHideDescendants">
         <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
             android:text="@string/library_quit_on_leave"
             android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurface" />

@@ -14,7 +14,7 @@
 //!
 //! Lock order: the session mutex is outermost. Nothing calls into it while
 //! holding `sessions`, `current_app` or `app_display`.
-use crate::state::Host;
+use crate::state::{Host, app_identity};
 use butterpollo_session::{
     native::{self, SessionSnapshot},
     session::Role,
@@ -22,10 +22,12 @@ use butterpollo_session::{
     state::App,
 };
 use rubylight_native_api::session::{SessionApp, State};
+#[cfg(test)]
+use std::sync::mpsc;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{Mutex, MutexGuard, PoisonError, TryLockError, mpsc},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError},
     time::Duration,
 };
 
@@ -51,6 +53,14 @@ const LAUNCH_NAME_WAIT: Duration = Duration::from_millis(250);
 /// How long `Host::stop_launch` waits for a stopped launch to let go of the lock: the undo
 /// commands of its finished preparation commands run first.
 const LAUNCH_STOP_WAIT: Duration = Duration::from_secs(30);
+/// How long a stream teardown may run before [`Host::session_tick`] reaps
+/// it: far longer than any healthy teardown (the launch waits are
+/// seconds), short enough that a wedged one does not block launches with
+/// 503 STILL_CLOSING for the host's whole uptime. Reaping forgets the
+/// registry entry and stops the app it streamed; the supervisor's
+/// journal-heartbeat watchdog (service crate) remains the backstop for a
+/// teardown wedged so hard the tick itself stops running.
+const TEARDOWN_MAX_AGE: Duration = Duration::from_secs(60);
 fn teardown_wait() -> Duration {
     #[cfg(test)]
     if let Some(wait) = TEARDOWN_WAIT_OVERRIDE.get() {
@@ -73,6 +83,77 @@ const RETRY: Duration = if cfg!(test) {
     Duration::from_secs(2)
 };
 
+/// Bounded O(1)-memory slot coalescing pending journal writes.
+struct JournalSlot {
+    /// Newest journal state requested by `Control::persist`; `Some(None)` deletes the file.
+    pending: Option<Option<Journal>>,
+    /// Monotonic sequence number assigned to each `write`.
+    requested: u64,
+    /// Highest `requested` sequence number whose write attempt has completed.
+    attempted: u64,
+    closed: bool,
+}
+
+struct JournalQueue {
+    slot: Mutex<JournalSlot>,
+    wake: Condvar,
+}
+
+fn target_reached(attempted: u64, target: u64) -> bool {
+    attempted.wrapping_sub(target) < (1u64 << 63)
+}
+
+impl JournalQueue {
+    fn new() -> Self {
+        Self {
+            slot: Mutex::new(JournalSlot {
+                pending: None,
+                requested: 0,
+                attempted: 0,
+                closed: false,
+            }),
+            wake: Condvar::new(),
+        }
+    }
+
+    fn write(&self, journal: Option<Journal>) {
+        let mut slot = locked(&self.slot);
+        slot.pending = Some(journal);
+        slot.requested = slot.requested.wrapping_add(1);
+        self.wake.notify_one();
+    }
+
+    fn flush(&self, timeout: Duration) {
+        let mut slot = locked(&self.slot);
+        let target = slot.requested;
+        if target_reached(slot.attempted, target) || slot.closed {
+            return;
+        }
+        let deadline = std::time::Instant::now() + timeout;
+        while !target_reached(slot.attempted, target) && !slot.closed {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let (guard, timeout_result) = self
+                .wake
+                .wait_timeout(slot, remaining)
+                .unwrap_or_else(PoisonError::into_inner);
+            slot = guard;
+            if timeout_result.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn close(&self) {
+        let mut slot = locked(&self.slot);
+        slot.closed = true;
+        self.wake.notify_all();
+    }
+}
+
+#[cfg(test)]
 enum Message {
     /// The journal the file should hold now, `None` for no file.
     Write(Option<Journal>),
@@ -85,24 +166,31 @@ pub struct Control {
     journal: PathBuf,
     /// What the writer was last told; `None` when it must be told again.
     sent: Option<Option<Journal>>,
-    writer: Option<mpsc::Sender<Message>>,
+    queue: Option<Arc<JournalQueue>>,
+    thread: Option<std::thread::JoinHandle<()>>,
 }
 impl Control {
     pub fn new(directory: &Path) -> Self {
         let journal = directory.join(JOURNAL);
-        let (sender, messages) = mpsc::channel();
+        let queue = Arc::new(JournalQueue::new());
+        let worker_queue = Arc::clone(&queue);
         let path = journal.clone();
         let writer = std::thread::Builder::new()
             .name("session-journal".into())
-            .spawn(move || write_journals(&path, &messages));
-        if let Err(error) = &writer {
-            tracing::error!(%error, "the session journal writer could not start; a crash during a session will not be reported");
-        }
+            .spawn(move || write_journal_queue(&path, &worker_queue));
+        let (queue, thread) = match writer {
+            Ok(handle) => (Some(queue), Some(handle)),
+            Err(error) => {
+                tracing::error!(%error, "the session journal writer could not start; a crash during a session will not be reported");
+                (None, None)
+            }
+        };
         Self {
             machine: Machine::default(),
             journal,
             sent: Some(None),
-            writer: writer.is_ok().then_some(sender),
+            queue,
+            thread,
         }
     }
     /// Keep the journal equal to the machine: written while a session
@@ -113,16 +201,32 @@ impl Control {
         if self.sent.as_ref() == Some(&journal) {
             return;
         }
-        let Some(writer) = &self.writer else {
-            return;
-        };
-        if writer.send(Message::Write(journal.clone())).is_ok() {
-            self.sent = Some(journal);
-        } else {
+        if self
+            .thread
+            .as_ref()
+            .is_some_and(std::thread::JoinHandle::is_finished)
+        {
             tracing::error!(
                 "the session journal writer stopped; a crash during a session will not be reported"
             );
-            self.writer = None;
+            self.thread = None;
+            self.queue = None;
+            return;
+        }
+        let Some(queue) = &self.queue else {
+            return;
+        };
+        queue.write(journal.clone());
+        self.sent = Some(journal);
+    }
+}
+impl Drop for Control {
+    fn drop(&mut self) {
+        if let Some(queue) = self.queue.take() {
+            queue.close();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
         }
     }
 }
@@ -130,35 +234,53 @@ impl Control {
 /// The journal writer: applies the newest state it was told, and retries
 /// until the file matches. The journal only names a session for the warning
 /// after a crash, so it is written without waiting for the disk to confirm.
-fn write_journals(path: &Path, messages: &mpsc::Receiver<Message>) {
+fn write_journal_queue(path: &Path, queue: &JournalQueue) {
     // `None`: unknown, what is on disk may differ.
     let mut written: Option<Option<Journal>> = None;
     let mut wanted: Option<Option<Journal>> = None;
     loop {
-        let first = if wanted.is_some() && wanted != written {
-            messages.recv_timeout(RETRY)
-        } else {
-            messages
-                .recv()
-                .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+        let (target, apply_now) = {
+            let mut slot = locked(&queue.slot);
+            loop {
+                if let Some(journal) = slot.pending.take() {
+                    wanted = Some(journal);
+                }
+                if slot.closed && wanted == written {
+                    queue.wake.notify_all();
+                    return;
+                }
+                let needs_write = wanted.is_some() && wanted != written;
+                if slot.requested != slot.attempted {
+                    break (slot.requested, needs_write);
+                }
+                if slot.closed {
+                    if needs_write {
+                        break (slot.requested, true);
+                    }
+                    queue.wake.notify_all();
+                    return;
+                }
+                if needs_write {
+                    let (guard, timed_out) = queue
+                        .wake
+                        .wait_timeout(slot, RETRY)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    slot = guard;
+                    if let Some(journal) = slot.pending.take() {
+                        wanted = Some(journal);
+                    }
+                    if timed_out.timed_out() || slot.requested != slot.attempted {
+                        break (slot.requested, wanted.is_some() && wanted != written);
+                    }
+                } else {
+                    slot = queue
+                        .wake
+                        .wait(slot)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
         };
-        let mut flushes = vec![];
-        let mut handle = |message| match message {
-            Message::Write(journal) => wanted = Some(journal),
-            Message::Flush(ack) => flushes.push(ack),
-        };
-        match first {
-            Ok(message) => handle(message),
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => return,
-        }
-        // Only the newest state matters.
-        while let Ok(message) = messages.try_recv() {
-            handle(message);
-        }
-        if let Some(journal) = &wanted
-            && wanted != written
-        {
+        if apply_now && let Some(journal) = &wanted {
             match apply(path, journal.as_ref()) {
                 Ok(()) => written = wanted.clone(),
                 Err(error) => {
@@ -166,10 +288,37 @@ fn write_journals(path: &Path, messages: &mpsc::Receiver<Message>) {
                 }
             }
         }
-        for ack in flushes {
-            let _ = ack.send(());
+        let mut slot = locked(&queue.slot);
+        slot.attempted = target;
+        if slot.closed && slot.pending.is_none() {
+            // Do not retry forever against a stuck disk on shutdown; exit after one final try.
+            queue.wake.notify_all();
+            return;
+        }
+        queue.wake.notify_all();
+    }
+}
+
+#[cfg(test)]
+fn write_journals(path: &Path, messages: &mpsc::Receiver<Message>) {
+    let queue = Arc::new(JournalQueue::new());
+    let worker_queue = Arc::clone(&queue);
+    let worker_path = path.to_path_buf();
+    let worker = std::thread::Builder::new()
+        .name("session-journal".into())
+        .spawn(move || write_journal_queue(&worker_path, &worker_queue))
+        .expect("spawn session journal worker");
+    while let Ok(message) = messages.recv() {
+        match message {
+            Message::Write(journal) => queue.write(journal),
+            Message::Flush(ack) => {
+                queue.flush(Duration::from_secs(5));
+                let _ = ack.send(());
+            }
         }
     }
+    queue.close();
+    let _ = worker.join();
 }
 /// No `sync_all`: a write torn by a crash loses at most the crash warning.
 fn apply(path: &Path, journal: Option<&Journal>) -> std::io::Result<()> {
@@ -276,19 +425,23 @@ impl Host {
             control.machine.state(),
             State::Idle | State::Streaming | State::Suspended
         );
-        let present = || Self::devices_present(&facts, &control.machine);
-        let mut seen = None;
+        let settled_present = settled.then(|| Self::devices_present(&facts, &control.machine));
+        // Keep `control` held across `radeon.sync`, `game_files.sync`, and `notes.settle`:
+        // all three only lock in-memory state and enqueue async restore work (never blocking
+        // on disk/driver I/O), and holding `control` prevents a stale Idle/settled snapshot
+        // from racing a concurrent `session_begin` and reverting the new launch's settings.
         self.radeon.sync(
             || locked(&self.sessions).launching_devices(),
-            || settled.then(|| seen.get_or_insert_with(present).clone()),
+            || settled_present.clone(),
         );
-        self.game_files.sync(&self.directory, || {
-            settled.then(|| seen.get_or_insert_with(present).clone())
-        });
-        if settled && self.notes.has_profile() {
-            let present = seen.unwrap_or_else(present);
-            self.notes.settle(&present);
+        self.game_files
+            .sync(&self.directory, || settled_present.clone());
+        if let Some(present) = &settled_present
+            && self.notes.has_profile()
+        {
+            self.notes.settle(present);
         }
+        drop(control);
         result
     }
     /// The devices that are part of the session now: those streaming, the owner and, while the
@@ -330,7 +483,14 @@ impl Host {
         } else {
             config.display_disconnect_delay(lease.exclusive_layout())
         };
-        delay.map(|delay| delay.as_millis() as u64)
+        // Clamp before the cast: a hand-edited profile can carry a delay
+        // whose milliseconds overflow u64 (`as_millis` cast wraps).
+        delay.map(|delay| {
+            delay
+                .as_millis()
+                .min(u128::from(butterpollo_session::session_state::MAX_GRACE_MS))
+                as u64
+        })
     }
 
     /// The session as the native API shows it.
@@ -365,8 +525,40 @@ impl Host {
     /// Follow the host between launches and teardowns: a stream starts or
     /// ends, a launch is never joined, the game exits. Every housekeeping
     /// tick.
-    pub fn session_tick(&self) {
+    pub fn session_tick(self: &std::sync::Arc<Self>) {
         self.with_session(|_, _, _| ());
+        // A teardown that outlives TEARDOWN_MAX_AGE is wedged: forget its
+        // registry entry (its stream thread's own removal then no-ops)
+        // and stop the app it streamed, so later launches are not blocked
+        // forever. The session machine settles when the wedged teardown's
+        // guard eventually drops; a launch can take over meanwhile.
+        // `RunningApp` carries no launch id (its generation is a fresh uuid
+        // per app launch), so a reaped session cannot be matched to the
+        // app by id. What can be checked, immediately before stopping, is
+        // that the app is still the one that was running when the reap
+        // happened and that no live session (a launch that took over while
+        // the teardown was wedged) claims it: stopping either would kill a
+        // new launch's game. The reaped ids are logged either way.
+        let before = locked(&self.current_app).as_ref().map(app_identity);
+        let stuck =
+            locked(&self.sessions).reap_stuck_teardown(TEARDOWN_MAX_AGE, std::time::Instant::now());
+        if !stuck.is_empty() {
+            // Stop the wedged app on a dedicated worker locking `launch_transition`
+            // so housekeeping ticks (`spawn_session_tick`) never stall up to 20+ s
+            // waiting on `stop_app_if` or contend unsynchronized against `/launch`.
+            let h = self.clone();
+            let sessions = stuck.join(",");
+            if let Err(error) = std::thread::Builder::new()
+                .name("wedged-teardown-reap".into())
+                .spawn(move || h.stop_reaped_teardown(stuck, before))
+            {
+                tracing::error!(
+                    %error,
+                    sessions = %sessions,
+                    "wedged teardown reaper thread could not start"
+                );
+            }
+        }
         crate::quick_suspend::tick(self);
         // Each running stream's frame rate, for the Sessions page's p95 figure.
         let now = std::time::Instant::now();
@@ -382,6 +574,49 @@ impl Host {
                     now,
                 );
             }
+        }
+    }
+
+    /// Finish reaping a wedged stream teardown under `launch_transition` so a
+    /// concurrent `/launch` or `/resume` that replaced or claimed the running
+    /// app is never torn down beneath it.
+    fn stop_reaped_teardown(&self, stuck: Vec<String>, before: Option<crate::state::AppIdentity>) {
+        let _transition = locked(&self.launch_transition);
+        if self.stop.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
+        let now_app = locked(&self.current_app).as_ref().map(app_identity);
+        let claimed_by_live = match &before {
+            Some((app_id, owner, _)) => {
+                let sessions = locked(&self.sessions);
+                sessions.active.values().any(|s| {
+                    !s.stopping() && s.launch.app_id == *app_id && &s.launch.client.uuid == owner
+                }) || sessions
+                    .pending
+                    .values()
+                    .any(|p| p.live() && p.app_id == *app_id && &p.client.uuid == owner)
+            }
+            None => {
+                let sessions = locked(&self.sessions);
+                sessions.active.values().any(|s| !s.stopping())
+                    || sessions.pending.values().any(|p| p.live())
+            }
+        };
+        if before != now_app {
+            tracing::warn!(
+                sessions = %stuck.join(","),
+                "wedged stream teardown reaped, but the running app changed before it could be stopped; leaving the new app alone"
+            );
+        } else if claimed_by_live {
+            tracing::warn!(
+                sessions = %stuck.join(","),
+                "wedged stream teardown reaped, but the running app belongs to a live session; leaving it alone"
+            );
+        } else {
+            // Guarded: stop_app rechecks this identity where it takes
+            // the app, after its settle, so a launch that replaced the
+            // app meanwhile is not stopped either.
+            self.stop_app_if(crate::state::AppStop::TeardownWedged, before);
         }
     }
 
@@ -697,13 +932,9 @@ impl Host {
     /// Wait until the journal writer has applied everything it was told, up
     /// to five seconds. For a clean shutdown and for tests.
     pub fn session_flush(&self) {
-        let (ack, done) = mpsc::channel();
-        let sent = locked(&self.session)
-            .writer
-            .as_ref()
-            .is_some_and(|writer| writer.send(Message::Flush(ack)).is_ok());
-        if sent {
-            let _ = done.recv_timeout(Duration::from_secs(5));
+        let queue = locked(&self.session).queue.clone();
+        if let Some(queue) = queue {
+            queue.flush(Duration::from_secs(5));
         }
     }
 }

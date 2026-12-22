@@ -2,6 +2,7 @@
 use super::{moved_aside, secure_install};
 use crate::{detect, host_service, log::line, payload, system};
 use anyhow::{Context, Result, anyhow, bail};
+use serde_json::json;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -87,14 +88,14 @@ pub(crate) fn prepare_install(install: &Path) -> Result<()> {
             detect::default_folder().display()
         );
     }
-    match system::trusted_folder(install) {
+    match system::trusted_tree(install, &[]) {
         Err(error) => {
             line(format!(
-                "repairing the owner of {}: {error:#}",
+                "repairing permissions on {}: {error:#}",
                 install.display()
             ));
             secure_install(install)?;
-            system::trusted_folder(install)
+            system::trusted_tree(install, &[])
         }
         trusted => trusted,
     }
@@ -244,6 +245,137 @@ pub(super) fn migration_source(
         );
     }
     Ok(Some(source.clone()))
+}
+/// The journal of an import in progress, beside the profile (`config`) in
+/// the settings root: which host's settings are being imported into which
+/// profile. Written before the import starts and cleared once Rubylight's
+/// service is registered from the new installation, so a power loss or
+/// crash in between is told apart from settings Rubylight itself owns.
+pub(super) const IMPORT_MARKER: &str = "import-in-progress.json";
+pub(super) fn import_marker_path(profile: &Path) -> PathBuf {
+    profile.parent().unwrap_or(profile).join(IMPORT_MARKER)
+}
+/// Record that importing `source` into `profile` is about to start.
+pub(super) fn begin_import(profile: &Path, source: &Path) -> Result<()> {
+    use std::io::Write;
+    let root = profile.parent().context("profile has no parent")?;
+    std::fs::create_dir_all(root)?;
+    let path = root.join(IMPORT_MARKER);
+    let temp = path.with_extension("json.tmp");
+    let value = json!({
+        "source": source.display().to_string(),
+        "profile": profile.display().to_string(),
+    });
+    let written = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp)?;
+        file.write_all(&serde_json::to_vec(&value)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp, &path)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written.with_context(|| format!("recording the settings import in {}", path.display()))?;
+    Ok(())
+}
+/// Forget an import once it has committed or been undone.
+pub(super) fn clear_import_marker(profile: &Path) {
+    match std::fs::remove_file(import_marker_path(profile)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => line(format!(
+            "warning: the import record in {} could not be removed: {error}",
+            import_marker_path(profile).display()
+        )),
+    }
+}
+/// The import journal for `profile`, if one was left behind.
+pub(super) fn interrupted_import(profile: &Path) -> Option<serde_json::Value> {
+    let bytes = std::fs::read(import_marker_path(profile)).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .filter(serde_json::Value::is_object)
+}
+/// Recover from a setup that died (power loss, a crash) while importing a
+/// previous host's settings: the partial profile it left would otherwise
+/// make every later setup refuse ("Rubylight already has settings"), with
+/// the only way out a manual folder move. When the journal is there, no
+/// Rubylight service or Apps entry exists yet (the import never committed)
+/// and the previous host is still installed with its settings, the partial
+/// profile is wiped so this run imports again from that host. Conservative:
+/// a Rubylight service or entry means the profile may be Rubylight's own,
+/// and it is never touched.
+pub(super) fn recover_interrupted_import(found: &detect::Found, profile: &Path) -> Result<()> {
+    let Some(marker) = interrupted_import(profile) else {
+        return Ok(());
+    };
+    if found.service_install.is_some() || found.butterpollo.is_some() {
+        line(format!(
+            "an import into {} was interrupted, but a Rubylight service or Apps entry exists, so its settings are left untouched",
+            profile.display()
+        ));
+        // The settings stay, but the stale journal goes: it described an import
+        // that will never be resumed into a profile that is already Rubylight's
+        // own, and leaving it would re-report (and re-enter this branch) on
+        // every later setup.
+        clear_import_marker(profile);
+        return Ok(());
+    }
+    let (Some(source), Some(marked_profile)) =
+        (marker["source"].as_str(), marker["profile"].as_str())
+    else {
+        clear_import_marker(profile);
+        return Ok(());
+    };
+    if canonical_prefix(Path::new(marked_profile)) != canonical_prefix(profile) {
+        line(format!(
+            "the interrupted-import record is for {}, not {}, so it is cleared",
+            marked_profile,
+            profile.display()
+        ));
+        clear_import_marker(profile);
+        return Ok(());
+    }
+    let source_path = Path::new(source);
+    let source_folder = source_path.parent().unwrap_or(source_path);
+    let previous_present = source_path.join("sunshine.conf").is_file()
+        && found
+            .packages
+            .iter()
+            .chain(&found.vibepollo_entries)
+            .chain(&found.legacy)
+            .filter_map(|product| product.location.as_deref())
+            .any(|location| {
+                canonical_prefix(location) == canonical_prefix(source_path)
+                    || canonical_prefix(location) == canonical_prefix(source_folder)
+            });
+    if !previous_present {
+        line(format!(
+            "an import from {source} was interrupted, but that host is no longer installed with its settings; the profile in {} is left as it is",
+            profile.display()
+        ));
+        clear_import_marker(profile);
+        return Ok(());
+    }
+    line(format!(
+        "an earlier setup was interrupted while importing settings from {source}; removing the partial settings in {} and importing again",
+        profile.display()
+    ));
+    match std::fs::remove_dir_all(profile) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "removing the partial settings in {} an interrupted import left",
+                    profile.display()
+                )
+            });
+        }
+    }
+    clear_import_marker(profile);
+    Ok(())
 }
 /// Runs the import and the steps before the previous host is removed. When
 /// one fails, the profile this run imported into is removed again:
@@ -424,7 +556,7 @@ pub(crate) fn trust_console_or_warn(profile: &Path) {
         ));
     }
 }
-pub(super) fn trust_console(profile: &Path) -> Result<()> {
+pub(crate) fn trust_console(profile: &Path) -> Result<()> {
     let root = profile.join("credentials").join("console-root.pem");
     if !root.is_file() {
         bail!("the host did not make {}", root.display());

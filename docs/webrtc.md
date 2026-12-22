@@ -41,7 +41,7 @@ Broadcasts do not cross routers. A TV on another subnet needs the PC's address e
 
 The app then holds a client ID and a secret and signs in with them from then on. The secret is stored in `sunshine_state.json` and is never shown in the console. A request lasts 5 minutes and allows one attempt.
 
-The TV app and the browser client pair over the plain `ws://` signalling port, which protocol version 2 does not encrypt: the secret crosses the network once, in the pairing reply, where a passive observer on the local network could read it. After that it never crosses the network again; the app proves it with a one-time challenge. The host log notes each device paired this way. Pair on a network you trust, and unpair a device on **Devices** if someone could have watched that exchange. The console's **Stream** page and the play page in a TV browser pair and sign in over the console's TLS ports (`wss://`) instead.
+External WebRTC apps that pair over the plain `ws://` signalling port from another device must send an ephemeral `pairingPublicKey` so Rubylight can seal the pairing secret in its reply. Rubylight refuses remote plain-`ws://` pairing requests without `pairingPublicKey` (logging `WebRTC pairing refused: no ephemeral key`) so the secret never crosses the network in the clear. Older third-party TV clients that do not send `pairingPublicKey` cannot pair over remote plain `ws://`; use the built-in TV browser page (`https://<PC address>:47991/play`) or update the client to support sealed pairing or TLS signalling (`wss://`). The console's **Stream** page and `/play` always pair and sign in over TLS (`wss://`). After pairing, the secret never crosses the network again; the client proves it with a one-time challenge.
 
 ### Stream in the console
 

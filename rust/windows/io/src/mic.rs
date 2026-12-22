@@ -20,10 +20,36 @@ use windows::{
     core::{GUID, PCWSTR},
 };
 
+struct OwnedEvent(HANDLE);
+
+impl OwnedEvent {
+    fn new() -> Result<Self> {
+        // SAFETY: Null attributes and name create an unnamed auto-reset event owned by this guard
+        // and closed exactly once in Drop.
+        let handle = unsafe { CreateEventW(None, false, false, PCWSTR::null())? };
+        Ok(Self(handle))
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for OwnedEvent {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is owned by this guard and closed exactly once, here.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 pub struct Render {
-    client: IAudioClient,
     render: IAudioRenderClient,
-    event: HANDLE,
+    client: IAudioClient,
+    /// Declared after `render` and `client` so COM releases `IAudioClient` (which retains the
+    /// handle registered via `SetEventHandle`) before `OwnedEvent::drop` calls `CloseHandle`.
+    event: OwnedEvent,
     /// Frames the device buffer holds, and plays per wake-up.
     buffer: usize,
     period: usize,
@@ -35,8 +61,11 @@ unsafe impl Send for Render {}
 impl Render {
     /// Opens the endpoint `id` and starts it playing silence.
     pub fn open(id: &str) -> Result<Self> {
+        // Construct the event before `client` so any early error drops `client` (releasing
+        // `IAudioClient`) before `OwnedEvent::drop` closes the Win32 handle.
+        let event = OwnedEvent::new()?;
         // SAFETY: COM is initialised by the caller, `id` and `format` outlive the calls that read
-        // them, and the event is closed in Drop or on the error path below.
+        // them, and `event` outlives `client` on both normal drop and error unwind paths.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -61,34 +90,25 @@ impl Render {
                 dwChannelMask: 3,
                 SubFormat: GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71),
             };
-            let event = CreateEventW(None, false, false, PCWSTR::null())?;
             // Two device periods: the event fires each period, and
             // Playout::pull keeps at most two queued.
-            let result = client
-                .Initialize(
-                    AUDCLNT_SHAREMODE_SHARED,
-                    AUDCLNT_STREAMFLAGS_EVENTCALLBACK
-                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
-                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                    2 * default_period,
-                    0,
-                    &format.Format,
-                    None,
-                )
-                .and_then(|()| client.SetEventHandle(event))
-                .and_then(|()| client.GetBufferSize())
-                .and_then(|buffer| Ok((buffer, client.GetService::<IAudioRenderClient>()?)));
-            let (buffer, render) = match result {
-                Ok(value) => value,
-                Err(error) => {
-                    let _ = CloseHandle(event);
-                    return Err(error.into());
-                }
-            };
+            client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                    | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                    | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                2 * default_period,
+                0,
+                (&raw const format).cast::<WAVEFORMATEX>(),
+                None,
+            )?;
+            client.SetEventHandle(event.raw())?;
+            let buffer = client.GetBufferSize()?;
+            let render: IAudioRenderClient = client.GetService()?;
             let period = (default_period.max(10_000) as usize * RATE / 10_000_000).max(1);
             let mut render = Self {
-                client,
                 render,
+                client,
                 event,
                 buffer: buffer as usize,
                 period,
@@ -109,9 +129,10 @@ impl Render {
     }
     /// Waits for the device to want more, up to `timeout`.
     pub fn wait(&self, timeout: Duration) {
-        // SAFETY: `self.event` is owned by this struct and closed only in Drop.
+        // SAFETY: `self.event` is owned by this struct and remains valid until Drop.
         unsafe {
-            let _ = WaitForSingleObject(self.event, timeout.as_millis().clamp(1, 1000) as u32);
+            let _ =
+                WaitForSingleObject(self.event.raw(), timeout.as_millis().clamp(1, 1000) as u32);
         }
     }
     /// Moves what the device has room for from `playout`, adding silence
@@ -151,6 +172,9 @@ impl Render {
                 return Ok(0);
             }
             let data = self.render.GetBuffer(total as u32)?.cast::<[f32; 2]>();
+            if data.is_null() {
+                bail!("WASAPI GetBuffer returned null pointer");
+            }
             let frames = std::slice::from_raw_parts_mut(data, total);
             for (frame, &sample) in frames.iter_mut().zip(&self.scratch[..samples]) {
                 *frame = [sample; 2];
@@ -168,10 +192,61 @@ impl Render {
 }
 impl Drop for Render {
     fn drop(&mut self) {
-        // SAFETY: the client is live and the event is owned by this struct and closed once.
+        // SAFETY: `self.client` stays alive until its field drops after this method; `self.event`
+        // is declared after `render` and `client` so `IAudioClient` releases before `CloseHandle`.
         unsafe {
             let _ = self.client.Stop();
-            let _ = CloseHandle(self.event);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+
+    #[test]
+    fn owned_event_signals_auto_resets_and_closes_cleanly() -> Result<()> {
+        let event = OwnedEvent::new()?;
+        // SAFETY: `event` owns the handle for the duration of these queries.
+        unsafe {
+            assert_eq!(WaitForSingleObject(event.raw(), 0), WAIT_TIMEOUT);
+            SetEvent(event.raw())?;
+            assert_eq!(WaitForSingleObject(event.raw(), 0), WAIT_OBJECT_0);
+            // Auto-reset event returns to unsignaled after WaitForSingleObject consumes it.
+            assert_eq!(WaitForSingleObject(event.raw(), 0), WAIT_TIMEOUT);
+        }
+        drop(event);
+        Ok(())
+    }
+
+    #[test]
+    fn render_declares_event_after_wasapi_clients() {
+        // `Render`'s field order guarantees `render` and `client` drop before `OwnedEvent` closes
+        // the handle registered via `IAudioClient::SetEventHandle`.
+        let src = include_str!("mic.rs");
+        let struct_body = src
+            .split("pub struct Render {")
+            .nth(1)
+            .and_then(|s| s.split('}').next())
+            .expect("Render struct definition");
+        let render_pos = struct_body.find("render: IAudioRenderClient").unwrap();
+        let client_pos = struct_body.find("client: IAudioClient").unwrap();
+        let event_pos = struct_body.find("event: OwnedEvent").unwrap();
+        assert!(render_pos < event_pos && client_pos < event_pos);
+        let drop_body = src
+            .split("impl Drop for Render {")
+            .nth(1)
+            .and_then(|s| s.split("\n}").next())
+            .expect("Render Drop impl");
+        let drop_code: String = drop_body
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !drop_code.contains("CloseHandle"),
+            "Render::drop must not close the event before IAudioClient drops"
+        );
     }
 }

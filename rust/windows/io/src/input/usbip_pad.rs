@@ -7,7 +7,7 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 /// usbip.exe returns once the device is plugged in or the attach failed.
@@ -70,40 +70,60 @@ pub fn invalidate_usbip_cache() {
 
 /// Runs usbip.exe and returns what it printed.
 fn usbip(exe: &Path, args: &[&str]) -> Result<String> {
-    let mut child = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(args.iter().map(OsStr::new))
+        .creation_flags(CREATE_NO_WINDOW);
+    run_output_within(
+        &mut command,
+        &format!("usbip.exe {}", args.join(" ")),
+        COMMAND_WAIT,
+    )
+}
+
+/// Runs `command` with piped stdout/stderr drained concurrently so >4 KiB output cannot deadlock
+/// while waiting up to `timeout` on the child process handle.
+fn run_output_within(command: &mut Command, label: &str, timeout: Duration) -> Result<String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        System::Threading::WaitForSingleObject,
+    };
+
+    let program = command.get_program().to_string_lossy().into_owned();
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
         .spawn()
-        .with_context(|| format!("starting {}", exe.display()))?;
-    let deadline = Instant::now() + COMMAND_WAIT;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("usbip.exe {} did not finish", args.join(" "));
-        }
-        std::thread::sleep(Duration::from_millis(10));
+        .with_context(|| format!("starting {program}"))?;
+    let read = |stream: Option<Box<dyn Read + Send>>| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut stream) = stream {
+                let _ = stream.read_to_end(&mut bytes);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&bytes).into_owned());
+        });
+        rx
     };
-    let mut out = String::new();
-    let mut err = String::new();
-    if let Some(mut stdout) = child.stdout.take() {
-        let _ = stdout.read_to_string(&mut out);
+    let stdout = read(child.stdout.take().map(|s| Box::new(s) as _));
+    let stderr = read(child.stderr.take().map(|s| Box::new(s) as _));
+    let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    // SAFETY: `child` owns the process handle until dropped after `wait()` below.
+    let wait = unsafe { WaitForSingleObject(HANDLE(child.as_raw_handle()), timeout_ms) };
+    if wait != WAIT_OBJECT_0 {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!("{label} did not finish");
     }
-    if let Some(mut stderr) = child.stderr.take() {
-        let _ = stderr.read_to_string(&mut err);
-    }
+    let status = child.wait()?;
+    let pipe_wait = Duration::from_secs(1);
+    let out = stdout.recv_timeout(pipe_wait).unwrap_or_default();
+    let err = stderr.recv_timeout(pipe_wait).unwrap_or_default();
     if !status.success() {
-        bail!(
-            "usbip.exe {} failed ({status}): {}",
-            args.join(" "),
-            err.trim()
-        );
+        bail!("{label} failed ({status}): {}", err.trim());
     }
     Ok(out)
 }
@@ -346,5 +366,29 @@ mod tests {
         };
         let error = usbip(&exe, &["port", "255"]).unwrap_err();
         assert!(format!("{error:#}").contains(PORT_NOT_FOUND), "{error:#}");
+    }
+
+    #[test]
+    fn run_output_within_drains_large_pipes_concurrently_and_times_out_stalls() {
+        // Output > 12 KiB to both stdout and stderr simultaneously so a serial
+        // wait-then-read implementation would deadlock on the 4 KiB OS pipe buffer.
+        let mut loud = Command::new("cmd.exe");
+        loud.creation_flags(CREATE_NO_WINDOW).args([
+            "/d",
+            "/c",
+            "for /L %i in (1,1,400) do @(echo 0123456789abcdef0123456789abcdef & echo 0123456789abcdef0123456789abcdef 1>&2)",
+        ]);
+        let out = run_output_within(&mut loud, "loud cmd", Duration::from_secs(10)).unwrap();
+        assert!(out.len() > 12_000, "stdout len {}", out.len());
+
+        let started = std::time::Instant::now();
+        // Kill the timer itself on timeout. A shell would leave ping holding the pipes open.
+        let mut slow = Command::new("ping.exe");
+        slow.creation_flags(CREATE_NO_WINDOW)
+            .args(["-n", "30", "127.0.0.1"]);
+        let err =
+            run_output_within(&mut slow, "slow ping", Duration::from_millis(200)).unwrap_err();
+        assert!(err.to_string().contains("did not finish"), "{err:#}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

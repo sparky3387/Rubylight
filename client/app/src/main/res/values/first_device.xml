@@ -62,7 +62,6 @@
     <string name="connection_test_good">Good for streaming</string>
     <string name="pair_connection_fix">Use the same network and start the PC’s streaming app.\nCheck its firewall, then retry.</string>
     <string name="pair_try_again">Try again</string>
-    <string name="discovery_add">Add a PC manually</string>
     <string name="discovery_help">Pairing help</string>
     <string name="wol_help_title">Set up Wake-on-LAN</string>
     <string name="wol_help_text">Wakes a sleeping PC from this device. The PC needs Wake-on-LAN turned on and a wired network connection, and this device must have connected to it once while it was awake.</string>

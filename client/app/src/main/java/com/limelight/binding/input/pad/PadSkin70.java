@@ -15,9 +15,8 @@ import com.limelight.R;
 import com.limelight.ui.AppTheme;
 
 /**
- * The 7.0 Obsidian Ruby material of the on-screen controller: sculpted dark metallic console hardware drawn on glass,
- * from the design tokens {@code nj_pad_skin_*}. A part is a matte dark obsidian body with recessed machined bevels,
- * subtle metallic catchlights, a crisp light rim and its glyph in the label colour; pressed, its body and rim light
+ * The on-screen controller uses the design tokens {@code nj_pad_skin_*}. Each button has a
+ * translucent body, one crisp rim and a high-contrast glyph. Its body and rim light
  * Rubylight Ruby the moment the finger lands and ease off as {@link PadPainter} lowers the press level.
  * {@link PadPainter} owns the shapes and calls this for every body, rim, glyph and glow, so the stream, the layout
  * editor and its Add tiles share one look.
@@ -45,15 +44,12 @@ final class PadSkin70 {
     private static final float GLYPH_KEYLINE = 1.75f;
     /** How many degrees each band of an arc's spill ends before the band inside it, so the light tapers off. */
     private static final float ARC_TAPER = 7;
-    /** Sculpted dark-metal bevel accents, neutral so rest state has zero red/ruby tint. */
-    private static final int SPECULAR_CAP = 0x36FFFFFF;
-    private static final int SPECULAR_LOWER = 0x18FFFFFF;
-    private static final int INNER_GROOVE = 0x48000000;
-    /** Recessed dark core tint for sculpted stick sockets, thumbstick dishes and D-pad center pivots. */
+    /** Recessed centre of the D-pad. */
     static final int SOCKET_WELL = 0x44000000;
 
     final float density, rimWidth, keyline;
     final int fill, rim, label, pressedFill, pressedRim, shadow;
+    final int stickWell, cap, pressedCap;
     /** The hairline under a glyph ({@link #GLYPH_KEYLINE}). */
     private final int outline;
     private float opacity = 1;
@@ -68,12 +64,20 @@ final class PadSkin70 {
 
     PadSkin70(Context context) {
         density = context.getResources().getDisplayMetrics().density;
-        rimWidth = context.getResources().getDimension(R.dimen.nj_pad_skin_rim_width);
+        boolean highContrast = AppTheme.isHighContrast(context);
+        rimWidth = context.getResources().getDimension(R.dimen.nj_pad_skin_rim_width)
+                + (highContrast ? .5f * density : 0);
         keyline = KEYLINE_DP * density;
-        fill = ContextCompat.getColor(context, R.color.nj_pad_skin_fill);
-        rim = ContextCompat.getColor(context, R.color.nj_pad_skin_rim);
-        label = ContextCompat.getColor(context, R.color.nj_pad_skin_label);
-        pressedFill = ContextCompat.getColor(context, R.color.nj_pad_skin_pressed_fill);
+        int base = ContextCompat.getColor(context, R.color.nj_pad_skin_fill);
+        fill = highContrast ? alpha(base, 1.45f) : base;
+        // The large unlabelled stick bases let the game show through between the cap and the rim.
+        stickWell = highContrast ? base : alpha(base, .46f);
+        rim = highContrast ? Color.WHITE : ContextCompat.getColor(context, R.color.nj_pad_skin_rim);
+        label = highContrast ? Color.WHITE : ContextCompat.getColor(context, R.color.nj_pad_skin_label);
+        pressedFill = alpha(ContextCompat.getColor(context, R.color.nj_pad_skin_pressed_fill), 1.5f);
+        // Keep the direction arc from bleeding through the grip. The control's own opacity still applies.
+        cap = ColorUtils.setAlphaComponent(fill, 255);
+        pressedCap = ColorUtils.setAlphaComponent(pressedFill, 255);
         pressedRim = ContextCompat.getColor(context, R.color.nj_pad_skin_pressed_rim);
         shadow = ContextCompat.getColor(context, R.color.nj_pad_skin_shadow);
         outline = alpha(shadow, GLYPH_KEYLINE);
@@ -125,22 +129,7 @@ final class PadSkin70 {
         oval(canvas, cx, cy, rx, ry, edge);
         body.setColor(tint(bodyColor));
         oval(canvas, cx, cy, rx, ry, body);
-        float grooveInset = rimWidth * 1.45f;
-        if (rx > grooveInset + 2f * density && ry > grooveInset + 2f * density) {
-            edge.setStrokeWidth(Math.max(1f, 1.25f * density));
-            edge.setColor(tint(INNER_GROOVE));
-            oval(canvas, cx, cy, rx - grooveInset, ry - grooveInset, edge);
-            float capInset = rimWidth * 1.1f;
-            edge.setStrokeWidth(Math.max(1f, 1.2f * density));
-            edge.setColor(tint(SPECULAR_CAP));
-            rect.set(cx - (rx - capInset), cy - (ry - capInset), cx + (rx - capInset), cy + (ry - capInset));
-            canvas.drawArc(rect, 205f, 130f, false, edge);
-            edge.setStrokeWidth(Math.max(1f, density));
-            edge.setColor(tint(SPECULAR_LOWER));
-            rect.set(cx - (rx - grooveInset), cy - (ry - grooveInset), cx + (rx - grooveInset), cy + (ry - grooveInset));
-            canvas.drawArc(rect, 35f, 110f, false, edge);
-        }
-        edge.setStrokeWidth(rimWidth);
+        edge.setStrokeWidth(rimWidth + sunk);
         edge.setColor(tint(rimColor));
         oval(canvas, cx, cy, rx, ry, edge);
     }
@@ -165,29 +154,7 @@ final class PadSkin70 {
         canvas.drawRoundRect(rect, r, r, edge);
         body.setColor(tint(bodyColor));
         canvas.drawRoundRect(rect, r, r, body);
-        float grooveInset = rimWidth * 1.35f;
-        if (rect.width() > grooveInset * 2.5f && rect.height() > grooveInset * 2.5f) {
-            edge.setStrokeWidth(Math.max(1f, density));
-            edge.setColor(tint(INNER_GROOVE));
-            float gr = Math.max(0, r - grooveInset);
-            canvas.drawRoundRect(rect.left + grooveInset, rect.top + grooveInset,
-                    rect.right - grooveInset, rect.bottom - grooveInset, gr, gr, edge);
-        }
-        float capY = rect.top + rimWidth + density * 0.5f;
-        float capX0 = rect.left + Math.max(rimWidth * 2f, r * 0.65f);
-        float capX1 = rect.right - Math.max(rimWidth * 2f, r * 0.65f);
-        if (capX1 > capX0) {
-            edge.setStrokeWidth(Math.max(1f, 1.15f * density));
-            edge.setColor(tint(SPECULAR_CAP));
-            canvas.drawLine(capX0, capY, capX1, capY, edge);
-            float lowY = rect.bottom - rimWidth - density * 0.5f;
-            if (lowY > capY + 2f * density) {
-                edge.setStrokeWidth(Math.max(1f, density));
-                edge.setColor(tint(SPECULAR_LOWER));
-                canvas.drawLine(capX0, lowY, capX1, lowY, edge);
-            }
-        }
-        edge.setStrokeWidth(rimWidth);
+        edge.setStrokeWidth(rimWidth + sunk);
         edge.setColor(tint(rimColor));
         canvas.drawRoundRect(rect, r, r, edge);
     }

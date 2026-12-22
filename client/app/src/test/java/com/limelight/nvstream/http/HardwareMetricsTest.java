@@ -1,13 +1,8 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import com.limelight.nativeapi.NativeApiFixtures;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -19,8 +14,6 @@ import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.Assert.*;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class HardwareMetricsTest {
     private static final String EMPTY = "{\"version\":1,\"sampled_at_unix_ms\":1791712800000," +
             "\"interval_ms\":1000,\"cpu\":{},\"gpus\":[]}";

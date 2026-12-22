@@ -444,6 +444,25 @@ fn a_player_s_first_controller_drives_their_slot_s_pad_only() {
             sticks: [0; 4],
         })
     );
+    // Controller 0 leaves while controller 1 remains active: controller 0's disconnect
+    // releases the slot's pad instead of being dropped as SecondController.
+    assert_eq!(
+        route(state(0, 0b10, 0x1000), 1, 2),
+        Ok(Input::Controller {
+            id: 1,
+            active: 0b11,
+            buttons: 0,
+            left_trigger: 0,
+            right_trigger: 0,
+            sticks: [0; 4],
+        })
+    );
+    // Disconnecting a non-routed second controller (id 2 while id 1 stays active)
+    // must still be dropped so it does not release controller 1's held controls.
+    assert_eq!(
+        route(state(2, 0b10, 0x1000), 1, 2),
+        Err(Dropped::SecondController)
+    );
     let arrival = Input::Arrival {
         id: 0,
         kind: 2,

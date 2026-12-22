@@ -1,5 +1,5 @@
-//! Bounded decode-unit queue, early-chunk staging, backlog skipping rule and lock-free frame
-//! return queue for the video pipeline.
+//! Bounded decode-unit queue, early-chunk staging in contiguous batches, backlog skipping rule
+//! and lock-free frame return queue for the video pipeline.
 //!
 //! Ported from moonlight-common-c's `VideoDepacketizer.c` queue handling (GPL-3.0, Cameron
 //! Gutman and contributors).
@@ -10,7 +10,6 @@ use std::sync::{Condvar, Mutex};
 use std::time::Instant;
 
 use super::lock;
-use super::super::net;
 use crate::video::{Frame, VideoReceiver};
 
 /// `decodeUnitQueue`'s bound, the most frames [`FrameQueue`] holds and its default.
@@ -33,30 +32,202 @@ pub fn decode_queue_bound(setting: usize) -> usize {
 /// from the frame (see [`super::super::VideoDecoder::chunk`]).
 pub(super) const CHUNK_QUEUE_BOUND: usize = 16384;
 
-/// Chunk buffers the decoder thread collects before it hands them back to the queue.
+/// Chunk batches the decoder thread collects before it hands them back to the queue.
 pub(super) const RETURN_BATCH: usize = 32;
 
-/// Spare chunk buffers a [`StagedChunks`] keeps from the queue's for the next receive call: a
-/// call's worth of datagrams twice over, so a call never waits on the queue for a buffer.
-const STAGED_SPARES: usize = 2 * net::RECEIVE_BATCH;
+/// Early-chunk batches one [`FrameQueue::wait_batch`] takes under one lock. Every batch is one
+/// receive call's chunks (a frame's completing datagram ends it), so this is many datagrams'
+/// worth of chunks handed to the decoder per lock section.
+pub(super) const POP_BATCH: usize = RETURN_BATCH;
 
-/// One packet of a records frame in flight, see [`crate::video::VideoSink::chunk`].
-pub struct Chunk {
+/// Chunk batches the decoder thread's returned list holds at once: a wait can leave it one shy
+/// of [`RETURN_BATCH`], and the next wait adds a full [`POP_BATCH`] run before the queue gets
+/// them back, so reserving this high-water mark keeps returning them from reallocating.
+pub(super) const RETURNED_CAPACITY: usize = RETURN_BATCH + POP_BATCH - 1;
+
+/// Spare (empty) chunk batches a [`StagedChunks`] keeps from the queue's for the next receive
+/// call: the frames a full decode queue can hold, plus the one being filled, so a call never
+/// waits on the queue for a buffer.
+const STAGED_SPARES: usize = DECODE_UNIT_QUEUE_BOUND + 2;
+
+/// Upper bound on empty chunk batches retained in [`QueueState::spare`] for reuse.
+pub(super) const MAX_SPARE_BATCHES: usize = STAGED_SPARES * 2;
+
+/// One early chunk in a [`ChunkBatch`]: where its payload sits in the batch's bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ChunkEntry {
+    /// The first packet of a records frame.
+    first: bool,
+    flags: u32,
+    /// Where the chunk's `[len_le][flags_le][payload]` framing starts in the batch.
+    offset: usize,
+    /// Payload length.
+    len: usize,
+}
+
+/// One early chunk of a records frame, as [`super::super::VideoDecoder::chunks`] hands it over.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VideoChunk<'a> {
+    /// The first packet of a records frame.
     pub first: bool,
     pub flags: u32,
-    pub data: Vec<u8>,
+    /// The packet's payload.
+    pub data: &'a [u8],
+    /// The same packet in the records envelope's own layout: its payload length and its flags in
+    /// little endian ahead of the payload (`[len_le: u32][flags_le: u32][payload]`), which the
+    /// Android bridge hands to native code as it stands.
+    pub framed: &'a [u8],
+}
+
+/// A run of early chunks in one reusable buffer: per chunk its payload length and flags in
+/// little endian ahead of the payload, so [`Self::framed_bytes`] is exactly the layout
+/// `nativeSubmitChunksRaw` reads, and the entries say which chunk is a frame's first and where
+/// each chunk starts. A batch never spans a complete frame: the receiver hands a frame's chunks
+/// over when it completes, before the frame itself is queued, so only the first chunk of a batch
+/// can start a frame (and none does when a receive call begins mid-frame).
+#[derive(Default)]
+pub struct ChunkBatch {
+    bytes: Vec<u8>,
+    entries: Vec<ChunkEntry>,
+}
+
+impl ChunkBatch {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The batch's bytes as the records envelope lays a run of records out, with no header and
+    /// no gap between chunks. A run that starts a frame (its first chunk's [`VideoChunk::first`])
+    /// in the records envelope's own layout is exactly what Android's `nativeSubmitChunksRaw`
+    /// reads.
+    pub fn framed_bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+
+    /// The records-envelope bytes of the chunks `range` (start inclusive, end exclusive) as one
+    /// checked slice of the batch's single backing buffer. Returns `None` when `range` is not a
+    /// valid chunk range of this batch; an empty range yields an empty slice.
+    pub fn framed_range(&self, range: std::ops::Range<usize>) -> Option<&[u8]> {
+        if range.start > range.end || range.end > self.entries.len() {
+            return None;
+        }
+        if range.start == range.end {
+            return Some(&[]);
+        }
+        let first = self.entries[range.start];
+        let last = self.entries[range.end - 1];
+        let start = first.offset;
+        let end = last.offset.checked_add(8)?.checked_add(last.len)?;
+        self.bytes.get(start..end)
+    }
+
+    /// The `index`-th chunk.
+    pub fn get(&self, index: usize) -> Option<VideoChunk<'_>> {
+        self.entries.get(index).map(|entry| self.chunk_at(entry))
+    }
+
+    /// The batch's chunks in arrival order.
+    pub fn chunks(&self) -> impl Iterator<Item = VideoChunk<'_>> {
+        self.entries.iter().map(|entry| self.chunk_at(entry))
+    }
+
+    fn chunk_at(&self, entry: &ChunkEntry) -> VideoChunk<'_> {
+        let framed = &self.bytes[entry.offset..entry.offset + 8 + entry.len];
+        VideoChunk {
+            first: entry.first,
+            flags: entry.flags,
+            data: &framed[8..],
+            framed,
+        }
+    }
+
+    /// Appends a chunk; the chunks already in the batch keep their place.
+    pub fn push(&mut self, first: bool, flags: u32, payload: &[u8]) {
+        let offset = self.bytes.len();
+        self.bytes
+            .extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        self.bytes.extend_from_slice(&flags.to_le_bytes());
+        self.bytes.extend_from_slice(payload);
+        self.entries.push(ChunkEntry {
+            first,
+            flags,
+            offset,
+            len: payload.len(),
+        });
+    }
+
+    /// Empties the batch, keeping its buffers.
+    fn reset(&mut self) {
+        self.bytes.clear();
+        self.entries.clear();
+    }
+
+    /// Keeps the first `keep` chunks, dropping the rest with their bytes.
+    fn truncate(&mut self, keep: usize) {
+        if keep >= self.entries.len() {
+            return;
+        }
+        self.entries.truncate(keep);
+        match self.entries.last() {
+            Some(last) => self.bytes.truncate(last.offset + 8 + last.len),
+            None => self.bytes.clear(),
+        }
+    }
+
+    /// Fills `out` with the descriptors starting at `start`, returning how many it wrote.
+    pub(crate) fn fill_slices<'a>(&'a self, start: usize, out: &mut [VideoChunk<'a>]) -> usize {
+        let mut count = 0;
+        for (slot, chunk) in out.iter_mut().zip(self.chunks().skip(start)) {
+            *slot = chunk;
+            count += 1;
+        }
+        count
+    }
+
+    /// Whether the batch still carries a buffer: a batch handed to the queue leaves an empty one
+    /// behind for the next chunks.
+    fn holds_buffer(&self) -> bool {
+        self.bytes.capacity() > 0
+    }
+
+    /// The batch's buffer capacity, for the buffer-reuse tests.
+    #[cfg(test)]
+    pub fn buffer_capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// A batch whose buffer is already `capacity` bytes, for the buffer-reuse tests.
+    #[cfg(test)]
+    pub fn with_buffer(capacity: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(capacity),
+            entries: Vec::new(),
+        }
+    }
 }
 
 /// What the decoder thread takes from the queue, in the order the receiver produced it.
-pub enum Item {
+pub(super) enum Item {
     Frame(Frame),
-    Chunk(Chunk),
+    /// Consecutive early chunks of one receive call, in arrival order.
+    Chunks(ChunkBatch),
 }
 
-/// What [`FrameQueue::wait_behind`] came back with.
+/// What [`FrameQueue::wait_batch`] came back with.
 pub enum Waited {
-    /// The next item and the number of frames queued behind it.
-    Item(Item, usize),
+    /// The next complete frame and the number of frames still queued behind it.
+    Frame(Frame, usize),
+    /// Consecutive early-chunk batches, in arrival order, appended to the caller's list, the
+    /// number of frames still queued behind them, and the cancellation generation when they
+    /// were drained: a later flush or shutdown invalidates the rest of the run.
+    Chunks {
+        behind: usize,
+        cancel_generation: u64,
+    },
     /// Nothing came by the deadline.
     TimedOut,
     Shutdown,
@@ -68,24 +239,29 @@ pub(super) struct QueueState {
     /// Frames among `items`, which the bound counts.
     pub(super) frames: usize,
     pub(super) chunks: usize,
-    /// Chunk payload buffers handed back by the decoder thread.
-    pub(super) spare: Vec<Vec<u8>>,
+    /// Empty chunk batches handed back by the decoder thread.
+    pub(super) spare: Vec<ChunkBatch>,
     shutdown: bool,
 }
 
 impl QueueState {
-    /// Keeps the buffers the decoder is done with for the next chunks, up to the bound.
-    fn take_spares(&mut self, returned: &mut Vec<Vec<u8>>) {
-        let room = CHUNK_QUEUE_BOUND.saturating_sub(self.spare.len());
+    /// Keeps the batches the decoder is done with for the next chunks, up to [`MAX_SPARE_BATCHES`].
+    fn take_spares(&mut self, returned: &mut Vec<ChunkBatch>) {
+        let room = MAX_SPARE_BATCHES.saturating_sub(self.spare.len());
         returned.truncate(room);
-        self.spare.append(returned);
+        for mut batch in returned.drain(..) {
+            batch.reset();
+            self.spare.push(batch);
+        }
     }
-}
 
-/// Keeps `data` for a later chunk while `spare` holds fewer than [`STAGED_SPARES`].
-fn keep_spare(spare: &mut Vec<Vec<u8>>, data: Vec<u8>) {
-    if spare.len() < STAGED_SPARES {
-        spare.push(data);
+    /// The last queued chunk, for the tests that check the bound and the order.
+    #[cfg(test)]
+    pub(super) fn last_chunk(&self) -> Option<VideoChunk<'_>> {
+        match self.items.back() {
+            Some(Item::Chunks(batch)) => batch.get(batch.len().saturating_sub(1)),
+            _ => None,
+        }
     }
 }
 
@@ -96,11 +272,16 @@ fn keep_spare(spare: &mut Vec<Vec<u8>>, data: Vec<u8>) {
 /// keeps up found it asleep on an empty queue and woke it, about 125,000 times a second at 4K
 /// PyroWave. Only the receive thread stages chunks; the queue applies each chunk's bound when
 /// the chunks arrive there, in their order, as [`FrameQueue::offer_chunk`] does.
+///
+/// The staged chunks share one buffer in the records envelope's own layout, so handing them on
+/// copies nothing and a decoder that takes them in batches reads the bytes where they were
+/// staged.
 #[derive(Default)]
 pub struct StagedChunks {
-    pub(super) chunks: Vec<Chunk>,
-    /// Buffers taken from the queue's spares for the next chunks.
-    pub(super) spare: Vec<Vec<u8>>,
+    /// The batch being filled by this receive call.
+    pub(super) batch: ChunkBatch,
+    /// Empty batches taken from the queue's spares for the next chunks.
+    pub(super) spare: Vec<ChunkBatch>,
     /// The queue's flush count when the chunks were last checked against it: a flush drops the
     /// chunks staged before it, as it drops the queued ones.
     flushes: u64,
@@ -117,22 +298,17 @@ impl StagedChunks {
             self.discard();
             self.flushes = flushes;
         }
-        let mut data = self.spare.pop().unwrap_or_default();
-        data.clear();
-        data.extend_from_slice(payload);
-        self.chunks.push(Chunk { first, flags, data });
+        self.batch.push(first, flags, payload);
     }
 
-    /// Drops the staged chunks, keeping their buffers.
+    /// Drops the staged chunks, keeping their buffer for the next ones.
     fn discard(&mut self) {
-        for chunk in self.chunks.drain(..) {
-            keep_spare(&mut self.spare, chunk.data);
-        }
+        self.batch.reset();
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
-        self.chunks.len()
+        self.batch.len()
     }
 }
 
@@ -144,6 +320,9 @@ pub struct FrameQueue {
     len: AtomicUsize,
     /// Flushes so far, which [`StagedChunks`] reads without the lock. Changed under the lock.
     flushes: AtomicU64,
+    /// Incremented under the lock on every flush and shutdown so the decoder thread can stop
+    /// dispatching a drained chunk run that a flush or shutdown has overtaken.
+    cancel_generation: AtomicU64,
     /// Frames queued at most: a frame over it is refused, and the receiver flushes the queue
     /// and asks for a key frame.
     bound: usize,
@@ -166,6 +345,7 @@ impl FrameQueue {
             ready: Condvar::new(),
             len: AtomicUsize::new(0),
             flushes: AtomicU64::new(0),
+            cancel_generation: AtomicU64::new(0),
             bound: decode_queue_bound(bound),
             #[cfg(test)]
             wakes: AtomicU64::new(0),
@@ -235,7 +415,7 @@ impl FrameQueue {
     /// [`offer_chunk`](Self::offer_chunk) would have: returns how many went over
     /// [`CHUNK_QUEUE_BOUND`], which the caller counts.
     pub fn offer_staged(&self, staged: &mut StagedChunks) -> usize {
-        if staged.chunks.is_empty() {
+        if staged.batch.is_empty() {
             return 0;
         }
         let mut state = lock(&self.state);
@@ -250,8 +430,8 @@ impl FrameQueue {
         dropped
     }
 
-    /// Moves the staged chunks into the queue under its lock (see
-    /// [`offer_staged`](Self::offer_staged)), and refills the stage's spare buffers from the
+    /// Moves the staged batch into the queue under its lock (see
+    /// [`offer_staged`](Self::offer_staged)), and refills the stage's spare batches from the
     /// queue's. The chunks staged before a flush that has run since are dropped with it,
     /// uncounted as a flush's are.
     fn take_staged(&self, state: &mut QueueState, staged: &mut StagedChunks) -> usize {
@@ -261,23 +441,38 @@ impl FrameQueue {
             staged.flushes = flushes;
         }
         let mut dropped = 0;
-        let StagedChunks { chunks, spare, .. } = staged;
-        for chunk in chunks.drain(..) {
-            if state.shutdown {
-                keep_spare(spare, chunk.data);
-            } else if state.chunks >= CHUNK_QUEUE_BOUND {
-                dropped += 1;
-                keep_spare(spare, chunk.data);
+        let StagedChunks { batch, spare, .. } = staged;
+        if !batch.is_empty() {
+            let room = CHUNK_QUEUE_BOUND.saturating_sub(state.chunks);
+            let keep = if state.shutdown {
+                0
             } else {
-                state.items.push_back(Item::Chunk(chunk));
-                state.chunks += 1;
+                batch.len().min(room)
+            };
+            if keep == 0 {
+                if !state.shutdown {
+                    dropped += batch.len();
+                }
+                batch.reset();
+            } else {
+                dropped += batch.len() - keep;
+                batch.truncate(keep);
+                state.chunks += keep;
+                state.items.push_back(Item::Chunks(std::mem::take(batch)));
             }
         }
+        // An empty batch for the next chunks, and the spares the queue can give.
         let refill = STAGED_SPARES
             .saturating_sub(spare.len())
             .min(state.spare.len());
         let from = state.spare.len() - refill;
         spare.extend(state.spare.drain(from..));
+        if !batch.holds_buffer()
+            && let Some(mut fresh) = spare.pop()
+        {
+            fresh.reset();
+            *batch = fresh;
+        }
         dropped
     }
 
@@ -291,12 +486,17 @@ impl FrameQueue {
         if state.chunks >= CHUNK_QUEUE_BOUND {
             return false;
         }
-        let mut data = state.spare.pop().unwrap_or_default();
-        data.clear();
-        data.extend_from_slice(payload);
+        let mut batch = match state.spare.pop() {
+            Some(mut batch) => {
+                batch.reset();
+                batch
+            }
+            None => ChunkBatch::default(),
+        };
+        batch.push(first, flags, payload);
         // The decoder thread only sleeps on an empty queue.
         let wake = state.items.is_empty();
-        state.items.push_back(Item::Chunk(Chunk { first, flags, data }));
+        state.items.push_back(Item::Chunks(batch));
         state.chunks += 1;
         drop(state);
         if wake {
@@ -330,6 +530,7 @@ impl FrameQueue {
     ) -> usize {
         let mut state = lock(&self.state);
         let flushes = self.flushes.fetch_add(1, Ordering::Relaxed) + 1;
+        self.cancel_generation.fetch_add(1, Ordering::Release);
         if let Some(staged) = staged {
             staged.discard();
             staged.flushes = flushes;
@@ -345,9 +546,10 @@ impl FrameQueue {
                     count += 1;
                     on_frame(frame);
                 }
-                Item::Chunk(chunk) => {
-                    if spare.len() < CHUNK_QUEUE_BOUND {
-                        spare.push(chunk.data);
+                Item::Chunks(mut batch) => {
+                    if spare.len() < MAX_SPARE_BATCHES {
+                        batch.reset();
+                        spare.push(batch);
                     }
                 }
             }
@@ -355,25 +557,38 @@ impl FrameQueue {
         count
     }
 
-    /// [`wait_behind`](Self::wait_behind) without the frame count.
+    /// [`wait_batch`](Self::wait_batch) with a run of one chunk batch: one item at a time, for
+    /// the tests that compare single pops with a batched drain.
     #[cfg(test)]
-    pub fn wait(&self, returned: &mut Vec<Vec<u8>>) -> Option<Item> {
-        match self.wait_behind(returned, None) {
-            Waited::Item(item, _) => Some(item),
-            _ => None,
-        }
+    pub fn wait_one(
+        &self,
+        returned: &mut Vec<ChunkBatch>,
+        drained: &mut Vec<ChunkBatch>,
+    ) -> Waited {
+        self.wait_batch(returned, drained, 1, None)
     }
 
-    /// The next frame or chunk with the number of frames still queued behind it, or
-    /// [`Waited::Shutdown`] once shut down, or [`Waited::TimedOut`] when nothing came by the
-    /// `deadline`. The chunk buffers in `returned` go back to the spares under the lock this
-    /// takes anyway: once [`RETURN_BATCH`] have gathered, before sleeping on an empty queue, and
-    /// with every frame, which the decoder may take a while over while the receiver needs
-    /// buffers for the next frame's chunks.
-    pub fn wait_behind(&self, returned: &mut Vec<Vec<u8>>, deadline: Option<Instant>) -> Waited {
+    /// The next item, waiting for it until `deadline`: one frame, or the consecutive runs of
+    /// early chunks behind each other, at most `max` batches in all, moved into `drained` under
+    /// this one lock. A frame ends a run, so its `behind` count and its release timing stay
+    /// exact, and the queue is never waited on to fill a run.
+    ///
+    /// The chunk buffers in `returned` go back to the spares under the lock this takes anyway:
+    /// once [`RETURN_BATCH`] have gathered, before sleeping on an empty queue, and with every
+    /// frame, which the decoder may take a while over while the receiver needs buffers for the
+    /// next frame's chunks.
+    pub fn wait_batch(
+        &self,
+        returned: &mut Vec<ChunkBatch>,
+        drained: &mut Vec<ChunkBatch>,
+        max: usize,
+        deadline: Option<Instant>,
+    ) -> Waited {
+        debug_assert!(max > 0);
         let mut state = lock(&self.state);
         loop {
             if state.shutdown {
+                state.take_spares(returned);
                 return Waited::Shutdown;
             }
             if returned.len() >= RETURN_BATCH {
@@ -381,14 +596,24 @@ impl FrameQueue {
             }
             if let Some(item) = state.items.pop_front() {
                 match item {
-                    Item::Frame(_) => {
+                    Item::Frame(frame) => {
                         state.frames -= 1;
                         self.len.store(state.frames, Ordering::Relaxed);
                         state.take_spares(returned);
+                        return Waited::Frame(frame, state.frames);
                     }
-                    Item::Chunk(_) => state.chunks -= 1,
+                    Item::Chunks(batch) => {
+                        state.chunks -= batch.len();
+                        drained.clear();
+                        drained.push(batch);
+                        let behind = self.take_chunks(&mut state, drained, max);
+                        let cancel_generation = self.cancel_generation.load(Ordering::Acquire);
+                        return Waited::Chunks {
+                            behind,
+                            cancel_generation,
+                        };
+                    }
                 }
-                return Waited::Item(item, state.frames);
             }
             state.take_spares(returned);
             state = match deadline {
@@ -407,12 +632,61 @@ impl FrameQueue {
         }
     }
 
+    /// Takes the consecutive early-chunk batches already queued into `out`, up to [`POP_BATCH`]
+    /// in all, under one lock that also hands `returned` back, and returns how many frames are
+    /// queued behind them; `None` when the front item is a frame or nothing is queued. Never
+    /// waits, so a decoder thread between frames only takes what is there.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn pop_batch(
+        &self,
+        returned: &mut Vec<ChunkBatch>,
+        out: &mut Vec<ChunkBatch>,
+    ) -> Option<usize> {
+        let mut state = lock(&self.state);
+        if state.shutdown {
+            return None;
+        }
+        if returned.len() >= RETURN_BATCH {
+            state.take_spares(returned);
+        }
+        let before = out.len();
+        let behind = self.take_chunks(&mut state, out, before + POP_BATCH);
+        (out.len() > before).then_some(behind)
+    }
+
+    /// Moves the consecutive early-chunk batches at the front of `state` into `out`, up to `max`
+    /// in all, and returns the number of frames queued behind them. A frame at the front stays
+    /// queued.
+    fn take_chunks(&self, state: &mut QueueState, out: &mut Vec<ChunkBatch>, max: usize) -> usize {
+        while out.len() < max {
+            if !matches!(state.items.front(), Some(Item::Chunks(_))) {
+                break;
+            }
+            let Some(Item::Chunks(batch)) = state.items.pop_front() else {
+                break;
+            };
+            state.chunks -= batch.len();
+            out.push(batch);
+        }
+        state.frames
+    }
+
     pub fn len(&self) -> usize {
         self.len.load(Ordering::Relaxed)
     }
 
+    /// Cancellation generation, incremented on every flush and shutdown. The decoder thread
+    /// compares it against the one [`wait_batch`](Self::wait_batch) returned before each batch
+    /// callback so a flush or shutdown stops a drained run instead of finishing it.
+    pub fn cancel_generation(&self) -> u64 {
+        self.cancel_generation.load(Ordering::Acquire)
+    }
+
     pub fn shutdown(&self) {
-        lock(&self.state).shutdown = true;
+        let mut state = lock(&self.state);
+        state.shutdown = true;
+        self.cancel_generation.fetch_add(1, Ordering::Release);
+        drop(state);
         self.ready.notify_all();
     }
 }

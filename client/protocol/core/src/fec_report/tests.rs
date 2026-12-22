@@ -191,8 +191,8 @@ fn the_tally_counts_what_it_could_see_and_blocks_that_never_came() {
     assert_eq!(counted(block(2, 10, 4, 11, 1, false)), (10, 2, 1, 0));
     // Given up: every shard of the block was due.
     assert_eq!(counted(block(3, 10, 4, 7, 2, true)), (10, 4, 7, 1));
-    // Frames 4 and 5 never arrived: lost whole, the size of the next one.
-    assert_eq!(counted(block(6, 10, 4, 10, 0, false)), (10 + 20, 8, 28, 2));
+    // Neither frame 4 nor 5 announced any packets.
+    assert_eq!(counted(block(6, 10, 4, 10, 0, false)), (10, 0, 0, 0));
     // Block 1 of frame 7 never arrived, then the next frame begins after block 2 of 3.
     let first = FecBlock {
         block_count: 3,
@@ -219,18 +219,48 @@ fn the_tally_counts_what_it_could_see_and_blocks_that_never_came() {
     let far = 12 + MAX_SKIPPED_FRAMES + 2;
     assert_eq!(counted(block(far, 10, 4, 10, 0, false)), (10, 0, 0, 0));
     assert_eq!(counted(block(far - 5, 10, 4, 10, 0, false)), (10, 0, 0, 0));
-    // The longest gap that counts.
+    // Even at the gap limit only blocks from observed frames count.
     let gap = far - 5 + MAX_SKIPPED_FRAMES + 1;
     let (_, _, missing, lost) = counted(block(gap, 10, 4, 10, 0, false));
-    assert_eq!(
-        (missing, lost),
-        (14 * MAX_SKIPPED_FRAMES, MAX_SKIPPED_FRAMES as u16)
-    );
+    assert_eq!((missing, lost), (0, 0));
     // Frame numbers wrap.
     let mut wrap = FecTally::default();
     wrap.block(block(u32::MAX, 10, 4, 14, 0, false), 0);
     wrap.block(block(1, 10, 4, 14, 0, false), 10);
-    assert_eq!(wrap.take(1_000).unwrap().unrecovered_blocks, 1);
+    assert_eq!(wrap.take(1_000).unwrap().unrecovered_blocks, 0);
+}
+
+#[test]
+fn a_superseded_frame_does_not_inherit_the_recovery_frames_shards() {
+    let mut tally = FecTally::default();
+    tally.block(block(10, 20, 2, 20, 0, false), 0);
+    for block_index in 0..4 {
+        tally.block(
+            FecBlock {
+                block_index,
+                block_count: 4,
+                ..block(12, 200, 40, 200, 0, false)
+            },
+            250,
+        );
+    }
+    assert_eq!(tally.take_lost(250), None);
+    let r = tally.take(1000).unwrap();
+    assert_eq!(
+        (r.data_shards, r.missing_shards, r.unrecovered_blocks),
+        (820, 0, 0)
+    );
+    // A real hole in an announced frame still counts, even across a gap.
+    tally.block(
+        FecBlock {
+            block_index: 1,
+            block_count: 2,
+            ..block(15, 20, 2, 20, 0, false)
+        },
+        1250,
+    );
+    let r = tally.take_lost(1250).unwrap();
+    assert_eq!((r.missing_shards, r.unrecovered_blocks), (22, 1));
 }
 
 #[test]

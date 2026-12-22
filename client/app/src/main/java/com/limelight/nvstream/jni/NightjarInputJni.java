@@ -21,15 +21,6 @@ public final class NightjarInputJni {
     public static native void applyStickDeadzoneRange(
             float x, float y, float innerRadius, float outerDeadzone, float[] out);
 
-    public static native void normalizeAxisSet(
-            float lsX, float lsY, float rsX, float rsY,
-            float lt, float rt, float hatX, float hatY,
-            boolean hasLeftStick, boolean hasRightStick, boolean hasTriggers, boolean hasHat,
-            float leftDeadzone, float rightDeadzone, float outerDeadzone, float triggerDeadzone,
-            boolean triggersIdleNegative, boolean leftTriggerUsed, boolean rightTriggerUsed,
-            boolean hatXUsed, boolean hatYUsed, int currentInputMap,
-            int[] out);
-
     public static native void normalizeUsbAxes(
             float lsX, float lsY, float rsX, float rsY, float lt, float rt,
             float leftDeadzone, float rightDeadzone, float outerDeadzone, float triggerDeadzone,
@@ -56,8 +47,6 @@ public final class NightjarInputJni {
     public static native int flipFaceButtonKeyCode(int keyCode);
 
     public static native int normalizeMappedTarget(int target);
-
-    public static native boolean isHandledGamepadKey(int keyCode, int scanCode, boolean hasPaddles);
 
     public static native void buttonDownStep(
             int inputMap, byte leftTrigger, byte rightTrigger,
@@ -237,17 +226,8 @@ public final class NightjarInputJni {
 
     public static native int quitButtonFlag(int keyCode);
 
-    public static native boolean holdQuitComboStep(boolean pending, int buttons, String combo);
-
-    public static native int releaseQuitComboStep(boolean pending, int buttons);
-
-    public static native boolean shouldArmMenuCombo(int heldButtons);
-
     /** The chosen Control Center combo's button flags; 0 when Unset or the same as the quit combo. */
     public static native int menuComboMask(String menuCombo, String quitCombo);
-
-    /** The chosen Control Center combo ({@link #menuComboMask}), which replaces the built-in one; the built-in one when 0. */
-    public static native boolean shouldArmMenuComboWith(int heldButtons, int customMask);
 
     /**
      * One controller button in the open Control Center through the menu combo's gate, kept in {@code state}
@@ -255,14 +235,6 @@ public final class NightjarInputJni {
      * is pressed and let go now, 3 the combo is complete and the menu closes.
      */
     public static native int menuComboGateStep(int[] state, int bit, boolean down, int combo);
-
-    public static native boolean shouldOpenMenuOnRelease(
-            boolean pendingExit, int inputMap, boolean pressedEmpty);
-
-    public static native long tapHoldRemainingMs(long downTimeMs, long eventTimeMs);
-
-    public static native boolean startLongPressTogglesMouse(
-            long startDownTimeMs, long eventTimeMs, boolean mouseEmulationEnabled);
 
     public static native int guideHoldStep(int stateBits, int op, long holdMs, boolean repeat);
 
@@ -292,19 +264,6 @@ public final class NightjarInputJni {
             int scrollStickMode, int fixedStep, int sensitivityPercent, float[] out);
 
     // --- 6. Rumble, Sensors, Gyro & Battery ---
-
-    public static native int rumbleFeelFromKey(String key);
-
-    public static native short rumbleShapeMotor(short motor, int feelOrdinal);
-
-    public static native int rumbleShapeAmplitude(int amplitude, int feelOrdinal);
-
-    public static native short rumbleScaleMotor(short motor, int strengthPercent);
-
-    public static native int rumbleSingleMotorAmplitude(
-            short lowFreqMotor, short highFreqMotor, int feelOrdinal, int strengthPercent);
-
-    public static native void rumblePwmTimings(int amplitude, int feelOrdinal, long[] out);
 
     public static native long rumbleStateCreate(
             boolean allowed, int feelOrdinal, short deviceFallbackSlot);
@@ -358,11 +317,6 @@ public final class NightjarInputJni {
     public static native int validateGyroMapping(
             int xAxis, int yAxis, int zAxis,
             int xSign, int ySign, int zSign, float hSens, float vSens);
-
-    public static native void transformGyro(
-            float x, float y, float z,
-            int xAxis, int yAxis, int zAxis,
-            int xSign, int ySign, int zSign, float hSens, float vSens, float[] out);
 
     public static native long motionFilterCreate(
             byte motionType, boolean needsDeviceOrientation, boolean checkLiveness,

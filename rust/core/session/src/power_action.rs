@@ -29,7 +29,7 @@ pub struct SleepStates {
     pub s2: bool,
     pub s3: bool,
     pub modern_standby: bool,
-    /// S4 with its hibernation file present.
+    /// S4 with its full hibernation file present.
     pub hibernate: bool,
 }
 impl SleepStates {
@@ -47,6 +47,14 @@ impl SleepStates {
             }
             (false, _) => "this PC has no sleep state",
         })
+    }
+    /// Why Hibernate PC is unavailable, `None` when S4 and a full hibernation file are present.
+    pub fn hibernate_unavailable(&self) -> Option<&'static str> {
+        if self.hibernate {
+            None
+        } else {
+            Some("hibernation is off on this PC")
+        }
     }
     /// For the log: "S3 available, hibernate on".
     pub fn describe(&self) -> String {
@@ -203,11 +211,15 @@ pub struct Decision<G> {
     pub gate: Option<G>,
 }
 
-/// The live tokens, one per client UUID.
+/// The live tokens, one per client UUID, with their allowed-action scope bitmask.
 #[derive(Default)]
 pub struct Tokens {
-    tokens: HashMap<String, (String, Instant)>,
+    tokens: HashMap<String, (String, Instant, u8)>,
 }
+const SCOPE_SLEEP: u8 = 1 << 0;
+const SCOPE_RESTART_SHUTDOWN: u8 = 1 << 1;
+const SCOPE_HIBERNATE: u8 = 1 << 2;
+
 impl Tokens {
     /// `GET /power-actions/v1`. `idle` takes the lifecycle gate without
     /// waiting and answers it only while nothing runs; `random` is 32
@@ -234,7 +246,7 @@ impl Tokens {
         let Some(_gate) = idle() else {
             return result;
         };
-        self.tokens.retain(|_, (_, expires)| *expires > now);
+        self.tokens.retain(|_, (_, expires, _)| *expires > now);
         if !self.tokens.contains_key(&caller.uuid) && self.tokens.len() >= MAX_TOKENS {
             return result;
         }
@@ -244,7 +256,7 @@ impl Tokens {
         result.token = bytes.iter().map(|b| format!("{b:02x}")).collect();
         self.tokens.insert(
             caller.uuid.clone(),
-            (result.token.clone(), now + TOKEN_LIFETIME),
+            (result.token.clone(), now + TOKEN_LIFETIME, SCOPE_SLEEP),
         );
         result.available = true;
         result
@@ -287,40 +299,39 @@ impl Tokens {
                 "End all applications and sessions before requesting sleep",
             );
         };
-        match self.tokens.get(&caller.uuid) {
-            Some((token, expires)) if *expires > now && *token == request.token => {
-                self.tokens.remove(&caller.uuid);
+        if self.consume_token(&caller.uuid, &request.token, SCOPE_SLEEP, now) {
+            Decision {
+                response: Response::status(
+                    202,
+                    "Sleep request accepted; native completion is not confirmed",
+                ),
+                gate: Some(gate),
             }
-            _ => {
-                return refuse(
-                    409,
-                    "Sleep token expired or already used; confirm the action again",
-                );
-            }
-        }
-        Decision {
-            response: Response::status(
-                202,
-                "Sleep request accepted; native completion is not confirmed",
-            ),
-            gate: Some(gate),
+        } else {
+            refuse(
+                409,
+                "Sleep token expired or already used; confirm the action again",
+            )
         }
     }
 }
-/// Restart and Shut down, from the native API (`/api/native/v1/power`).
-/// Their own grant, the same idle gate as Sleep PC, and tokens of their own
-/// [`Tokens`]: a sleep token never restarts the PC.
+/// Restart, Shut down and Hibernate, from the native API (`/api/native/v1/power`).
+/// Restart and Shut down need `allow_restart_shutdown`; Hibernate reuses `allow_sleep`.
+/// All share the idle gate and carry action-scoped tokens so a sleep-only token never
+/// restarts or shuts down the PC and a restart/shutdown token never hibernates it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Restart,
     Shutdown,
+    Hibernate,
 }
 impl Action {
-    /// `restart` or `shutdown`, as the routes and the log name it.
+    /// `restart`, `shutdown` or `hibernate`, as the routes and the log name it.
     pub fn name(self) -> &'static str {
         match self {
             Self::Restart => "restart",
             Self::Shutdown => "shutdown",
+            Self::Hibernate => "hibernate",
         }
     }
     /// The webhook event of an accepted request.
@@ -328,6 +339,34 @@ impl Action {
         match self {
             Self::Restart => "power.restart",
             Self::Shutdown => "power.shutdown",
+            Self::Hibernate => "power.hibernate",
+        }
+    }
+    /// Whether `caller` holds the device grant required for this action.
+    pub fn allowed_by(self, caller: &Authority) -> bool {
+        match self {
+            Self::Restart | Self::Shutdown => caller.allow_restart_shutdown,
+            Self::Hibernate => caller.allow_sleep,
+        }
+    }
+    /// The console permission name shown when this action is refused for missing grant.
+    pub fn permission_label(self) -> &'static str {
+        match self {
+            Self::Restart | Self::Shutdown => "Restart and shut down PC",
+            Self::Hibernate => "Sleep and hibernate PC",
+        }
+    }
+    /// The plain-English refusal shown when this device's grant is off.
+    pub fn off_message(self) -> &'static str {
+        match self {
+            Self::Restart | Self::Shutdown => RESTART_SHUTDOWN_OFF,
+            Self::Hibernate => SLEEP_OFF,
+        }
+    }
+    fn scope_bit(self) -> u8 {
+        match self {
+            Self::Restart | Self::Shutdown => SCOPE_RESTART_SHUTDOWN,
+            Self::Hibernate => SCOPE_HIBERNATE,
         }
     }
 }
@@ -349,6 +388,8 @@ pub enum Busy {
     Guest,
     /// A controller session is in use.
     Controller,
+    /// Windows Work is active, starting, detached, or pending cleanup.
+    Work,
 }
 impl Busy {
     pub fn message(&self) -> String {
@@ -365,22 +406,26 @@ impl Busy {
             Self::Ending => "A stream is still ending.".to_owned(),
             Self::Guest => "A browser guest is connected.".to_owned(),
             Self::Controller => "A controller session is in use.".to_owned(),
+            Self::Work => "A Work session is active on this PC.".to_owned(),
         }
     }
 }
 
-/// Why a restart or shutdown was refused, in the order the host checks.
+/// Why a restart, shutdown or hibernate was refused, in the order the host checks.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refused {
-    /// The device lacks Restart and shut down PC.
+    /// The device lacks the action's grant (`allow_restart_shutdown` or `allow_sleep`).
     NotAllowed,
+    /// This PC does not support the action (e.g. hibernation is off).
+    Unavailable(String),
     Busy(Busy),
-    /// No live token of this device matches.
+    /// No live token of this device matches this action.
     Token,
 }
 pub const RESTART_SHUTDOWN_OFF: &str = "Restart and shut down PC is off for this device.";
+pub const SLEEP_OFF: &str = "Sleep and hibernate PC is off for this device.";
 
-/// A restart or shutdown Windows did not confirm in time: no refusal, the PC
+/// A restart, shutdown or hibernate Windows did not confirm in time: no refusal, the PC
 /// may still go down. `GET /power` says so in `last_refusal_unconfirmed`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Unconfirmed(pub String);
@@ -392,11 +437,22 @@ impl std::fmt::Display for Unconfirmed {
 impl std::error::Error for Unconfirmed {}
 const NO_TOKEN: &str = "The host could not create a confirmation token.";
 
-/// `GET /power`'s offer: the same for both actions.
+/// `GET /power`'s offer for restart/shutdown alone (legacy helper for tests).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Offer {
     /// Why neither action can run, `None` when both can.
     pub reason: Option<String>,
+    pub token: Option<String>,
+}
+
+/// `GET /power`'s offer across restart/shutdown and hibernate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PowerOffer {
+    /// Why restart/shutdown cannot run, `None` when allowed and idle.
+    pub restart_shutdown_reason: Option<String>,
+    /// Why hibernate cannot run, `None` when supported, allowed and idle.
+    pub hibernate_reason: Option<String>,
+    /// Single-use token scoped to whichever actions have `None` above.
     pub token: Option<String>,
 }
 
@@ -410,35 +466,90 @@ impl Tokens {
         now: Instant,
         random: impl FnOnce() -> Option<[u8; 32]>,
     ) -> Offer {
-        let refuse = |reason: String| Offer {
-            reason: Some(reason),
-            token: None,
+        let offered = self.offer_actions(
+            caller,
+            Some("hibernation is off on this PC"),
+            idle,
+            now,
+            random,
+        );
+        Offer {
+            reason: offered.restart_shutdown_reason,
+            token: offered.token,
+        }
+    }
+    /// `GET /power`: availability of restart/shutdown and hibernate, with a single-use
+    /// token scoped strictly to the actions that are currently available.
+    pub fn offer_actions<G>(
+        &mut self,
+        caller: &Authority,
+        hibernate_unavailable: Option<&str>,
+        idle: impl FnOnce() -> Result<G, Busy>,
+        now: Instant,
+        random: impl FnOnce() -> Option<[u8; 32]>,
+    ) -> PowerOffer {
+        let rs_blocked = (!caller.allow_restart_shutdown).then(|| RESTART_SHUTDOWN_OFF.to_owned());
+        let hib_blocked = if let Some(reason) = hibernate_unavailable {
+            Some(reason.to_owned())
+        } else if !caller.allow_sleep {
+            Some(SLEEP_OFF.to_owned())
+        } else {
+            None
         };
-        if !caller.allow_restart_shutdown {
-            return refuse(RESTART_SHUTDOWN_OFF.to_owned());
+        if rs_blocked.is_some() && hib_blocked.is_some() {
+            return PowerOffer {
+                restart_shutdown_reason: rs_blocked,
+                hibernate_reason: hib_blocked,
+                token: None,
+            };
         }
         let _gate = match idle() {
             Ok(gate) => gate,
-            Err(busy) => return refuse(busy.message()),
+            Err(busy) => {
+                let msg = busy.message();
+                return PowerOffer {
+                    restart_shutdown_reason: rs_blocked.or_else(|| Some(msg.clone())),
+                    hibernate_reason: hib_blocked.or(Some(msg)),
+                    token: None,
+                };
+            }
         };
-        self.tokens.retain(|_, (_, expires)| *expires > now);
+        self.tokens.retain(|_, (_, expires, _)| *expires > now);
         if !self.tokens.contains_key(&caller.uuid) && self.tokens.len() >= MAX_TOKENS {
-            return refuse(NO_TOKEN.to_owned());
+            return PowerOffer {
+                restart_shutdown_reason: rs_blocked.or_else(|| Some(NO_TOKEN.to_owned())),
+                hibernate_reason: hib_blocked.or_else(|| Some(NO_TOKEN.to_owned())),
+                token: None,
+            };
         }
         let Some(bytes) = random() else {
-            return refuse(NO_TOKEN.to_owned());
+            return PowerOffer {
+                restart_shutdown_reason: rs_blocked.or_else(|| Some(NO_TOKEN.to_owned())),
+                hibernate_reason: hib_blocked.or_else(|| Some(NO_TOKEN.to_owned())),
+                token: None,
+            };
+        };
+        let scope = if rs_blocked.is_none() {
+            SCOPE_RESTART_SHUTDOWN
+        } else {
+            0
+        } | if hib_blocked.is_none() {
+            SCOPE_HIBERNATE
+        } else {
+            0
         };
         let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-        self.tokens
-            .insert(caller.uuid.clone(), (token.clone(), now + TOKEN_LIFETIME));
-        Offer {
-            reason: None,
+        self.tokens.insert(
+            caller.uuid.clone(),
+            (token.clone(), now + TOKEN_LIFETIME, scope),
+        );
+        PowerOffer {
+            restart_shutdown_reason: rs_blocked,
+            hibernate_reason: hib_blocked,
             token: Some(token),
         }
     }
-    /// `POST /power/restart` or `/shutdown`: the grant, then the idle gate,
-    /// then the token, which only an accepted request spends. The gate comes
-    /// back held, for the host to keep through the call to Windows.
+    /// `POST /power/restart` or `/shutdown` (legacy helper for tests).
     pub fn power<G>(
         &mut self,
         caller: &Authority,
@@ -446,17 +557,58 @@ impl Tokens {
         idle: impl FnOnce() -> Result<G, Busy>,
         now: Instant,
     ) -> Result<G, Refused> {
-        if !caller.allow_restart_shutdown {
+        self.power_action(Action::Restart, caller, None, token, idle, now)
+    }
+    /// `POST /power/{restart,shutdown,hibernate}`: the grant, then host support
+    /// (for hibernate), then the idle gate, then the action-scoped token, which
+    /// only an accepted request spends. The gate comes back held, for the host
+    /// to keep through the call to Windows.
+    pub fn power_action<G>(
+        &mut self,
+        action: Action,
+        caller: &Authority,
+        hibernate_unavailable: Option<&str>,
+        token: &str,
+        idle: impl FnOnce() -> Result<G, Busy>,
+        now: Instant,
+    ) -> Result<G, Refused> {
+        if !action.allowed_by(caller) {
             return Err(Refused::NotAllowed);
         }
-        let gate = idle().map_err(Refused::Busy)?;
-        match self.tokens.get(&caller.uuid) {
-            Some((live, expires)) if *expires > now && valid_token(token) && live == token => {
-                self.tokens.remove(&caller.uuid);
-                Ok(gate)
-            }
-            _ => Err(Refused::Token),
+        if action == Action::Hibernate
+            && let Some(reason) = hibernate_unavailable
+        {
+            return Err(Refused::Unavailable(reason.to_owned()));
         }
+        let gate = idle().map_err(Refused::Busy)?;
+        if self.consume_token(&caller.uuid, token, action.scope_bit(), now) {
+            Ok(gate)
+        } else {
+            Err(Refused::Token)
+        }
+    }
+
+    /// Constant-time check for an unexpired, action-scoped token, consuming it on match.
+    fn consume_token(
+        &mut self,
+        uuid: &str,
+        candidate: &str,
+        required_scope: u8,
+        now: Instant,
+    ) -> bool {
+        let matched = match self.tokens.get(uuid) {
+            Some((live, expires, scope)) => {
+                *expires > now
+                    && valid_token(candidate)
+                    && butterpollo_crypto::crypto::equal(live.as_bytes(), candidate.as_bytes())
+                    && (scope & required_scope) != 0
+            }
+            None => false,
+        };
+        if matched {
+            self.tokens.remove(uuid);
+        }
+        matched
     }
 }
 

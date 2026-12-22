@@ -58,7 +58,10 @@ fn the_default_config_shows_frames_at_host_times_with_vrr_and_waits_for_vsync_wi
 #[test]
 fn pacing_uses_immediate_for_packed_444_on_windows() {
     let settings = crate::config::Settings::default();
-    assert_eq!(pacing_for(&settings, true, false), (PacingMode::HostTimes, true));
+    assert_eq!(
+        pacing_for(&settings, true, false),
+        (PacingMode::HostTimes, true)
+    );
     let expected = if cfg!(windows) {
         PacingMode::Immediate
     } else {
@@ -796,11 +799,20 @@ fn a_linux_vrr_stream_on_a_display_without_vrr_waits_for_the_refresh() {
 #[test]
 fn pacing_keeps_the_non_vrr_fallback() {
     let mut settings = crate::config::Settings::default();
-    assert_eq!(pacing_for(&settings, false, true), (PacingMode::Vsync, false));
+    assert_eq!(
+        pacing_for(&settings, false, true),
+        (PacingMode::Vsync, false)
+    );
     settings.vrr = false;
-    assert_eq!(pacing_for(&settings, true, true), (PacingMode::Vsync, false));
+    assert_eq!(
+        pacing_for(&settings, true, true),
+        (PacingMode::Vsync, false)
+    );
     settings.vsync = false;
-    assert_eq!(pacing_for(&settings, true, true), (PacingMode::Immediate, false));
+    assert_eq!(
+        pacing_for(&settings, true, true),
+        (PacingMode::Immediate, false)
+    );
 }
 
 #[test]
@@ -963,12 +975,18 @@ fn windowed_vrr_falls_back_to_v_sync_and_rechecks_when_toggled_fullscreen() {
     assert!(vrr.recheck_due(RECHECK_FIRST_US));
 
     // Toggling to fullscreen runs Checking -> On and restores HostTimes.
-    assert_eq!(vrr.step(&mut mode, Some(&Verdict::Checking), RECHECK_FIRST_US), None);
+    assert_eq!(
+        vrr.step(&mut mode, Some(&Verdict::Checking), RECHECK_FIRST_US),
+        None
+    );
     assert_eq!(
         vrr.step(&mut mode, Some(&on), RECHECK_FIRST_US + 1_000_000),
         interval_change(PacingMode::Vsync, PacingMode::HostTimes)
     );
-    assert_eq!((mode, vrr.fell_back, vrr.recovered), (PacingMode::HostTimes, false, true));
+    assert_eq!(
+        (mode, vrr.fell_back, vrr.recovered),
+        (PacingMode::HostTimes, false, true)
+    );
     assert!(vrr.display_vrr());
 
     // Toggling back to windowed falls back again and still keeps recheck_due armed.
@@ -982,4 +1000,194 @@ fn windowed_vrr_falls_back_to_v_sync_and_rechecks_when_toggled_fullscreen() {
         None
     );
     assert!(vrr.recheck_due(RECHECK_FIRST_US + 2_000_000 + 2 * RECHECK_FIRST_US));
+}
+
+#[test]
+fn windowed_fallback_recovers_on_no_scanline_but_fixed_panel_fallback_does_not() {
+    use crate::stream::scanline::{Evidence, RaceCapability, Reason, Verdict, decide};
+
+    let settings = crate::config::Settings {
+        vrr: true,
+        vsync: true,
+        ..crate::config::Settings::default()
+    };
+    let (mut mode, vrr_on) = pacing_for(&settings, true, false);
+    assert!(vrr_on && mode == PacingMode::HostTimes);
+    let mut vrr = VrrPacing::new(true, without_vrr(&settings), VrrSync::Off, mode);
+
+    let evidence_for = |fullscreen: bool, tearing: bool| Evidence {
+        tearing,
+        scanline: false,
+        fullscreen,
+        beam: None,
+        check: Default::default(),
+        content_hz: 60.0,
+        display_hz: 0.0,
+        check_rates: None,
+        check_hz: 0.0,
+        recent_hz: 60.0,
+    };
+
+    // Fullscreen without scanline API (e.g. macOS NIGHTJAR_MAC_VRR=1 or unreadable Linux DRM) keeps HostTimes.
+    let fs = decide(&evidence_for(true, vrr.probe_tears(mode)));
+    assert_eq!(fs.line(), "off (no scanline)");
+    vrr.step(&mut mode, Some(&fs), 0);
+    assert_eq!((mode, vrr.fell_back), (PacingMode::HostTimes, false));
+
+    // Going windowed falls back to V-Sync.
+    let win = decide(&evidence_for(false, vrr.probe_tears(mode)));
+    assert_eq!(win.line(), "off (not fullscreen)");
+    vrr.step(&mut mode, Some(&win), 20_000_000);
+    assert_eq!(
+        (mode, vrr.fell_back, vrr.windowed_fallback),
+        (PacingMode::Vsync, true, true)
+    );
+
+    // Returning fullscreen yields NoScanline again and must restore HostTimes.
+    let fs_again = decide(&evidence_for(true, vrr.probe_tears(mode)));
+    assert_eq!(fs_again.line(), "off (no scanline)");
+    vrr.step(&mut mode, Some(&fs_again), 40_000_000);
+    assert_eq!(
+        (mode, vrr.fell_back, vrr.windowed_fallback),
+        (PacingMode::HostTimes, false, false)
+    );
+
+    // Contrast: a fixed-refresh NoVrr fallback must NEVER recover on NoScanline.
+    let no_vrr = Verdict::Off(
+        Reason::NoVrr,
+        RaceCapability {
+            tearing: true,
+            vrr: false,
+            flip_inferred: false,
+            scanline: false,
+        },
+    );
+    vrr.step(&mut mode, Some(&no_vrr), 60_000_000);
+    assert_eq!(
+        (mode, vrr.fell_back, vrr.windowed_fallback),
+        (PacingMode::Vsync, true, false)
+    );
+    vrr.step(&mut mode, Some(&fs_again), 80_000_000);
+    assert_eq!((mode, vrr.fell_back), (PacingMode::Vsync, true));
+}
+
+#[test]
+fn kms_vrr_verdict_drives_fallback_and_keeps_active_kms_vrr() {
+    let settings = crate::config::Settings {
+        vrr: true,
+        vsync: true,
+        ..crate::config::Settings::default()
+    };
+    let (mut mode, _) = pacing_for(&settings, true, false);
+    let mut vrr = VrrPacing::new(true, without_vrr(&settings), VrrSync::Off, mode);
+
+    // Engaged KMS plane with VRR active keeps HostTimes.
+    let on = kms_vrr_verdict(true, true);
+    vrr.step(&mut mode, Some(&on), 0);
+    assert_eq!(
+        (mode, vrr.fell_back, vrr.display_vrr()),
+        (PacingMode::HostTimes, false, true)
+    );
+
+    // Engaged KMS plane without VRR falls back to V-Sync so may_tear is false and Phase Lock engages.
+    let off = kms_vrr_verdict(true, false);
+    vrr.step(&mut mode, Some(&off), 16_667);
+    assert_eq!(
+        (mode, vrr.fell_back, vrr.display_vrr()),
+        (PacingMode::Vsync, true, false)
+    );
+    assert!(!crate::kms::plan::may_tear(
+        mode != PacingMode::Vsync,
+        false,
+        settings.vrr_tear_free
+    ));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn kms_applies_the_interval_on_transition_and_reapplies_it_on_sdl_fallback() {
+    for (vsync, engaged, expected) in [(true, false, 1), (true, true, 0), (false, false, 0)] {
+        let settings = crate::config::Settings {
+            vrr: true,
+            vsync,
+            ..Default::default()
+        };
+        let (mut mode, _) = pacing(&settings, true);
+        let mut vrr = VrrPacing::new(true, without_vrr(&settings), VrrSync::Off, mode);
+        let before = vrr.display_vrr();
+        let verdict = kms_vrr_verdict(vrr.probe_tears(mode), engaged);
+        let change = vrr.step(&mut mode, Some(&verdict), 0);
+        assert_eq!(
+            vrr.renderer_interval(change, before, false),
+            (!engaged).then_some(expected)
+        );
+        assert_eq!(vrr.interval, expected);
+        assert_eq!(mode == PacingMode::Vsync, expected == 1);
+        let stable = vrr.step(&mut mode, Some(&verdict), 16_667);
+        assert_eq!(
+            vrr.renderer_interval(stable, vrr.display_vrr(), false),
+            None
+        );
+        let back = vrr.step(&mut mode, None, 33_334);
+        assert_eq!(
+            vrr.renderer_interval(back, vrr.display_vrr(), true),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn moving_between_fixed_and_adaptive_displays_rearms_only_for_an_eligible_display() {
+    use crate::stream::scanline::Verdict;
+    for vsync in [true, false] {
+        let settings = crate::config::Settings {
+            vrr: true,
+            vsync,
+            ..Default::default()
+        };
+        let fallback = without_vrr(&settings);
+        let mut mode = fallback;
+        let mut vrr = VrrPacing::new(false, fallback, VrrSync::Off, mode);
+        for cycle in 0..2 {
+            assert!(vrr.update_for_display_vrr(&settings, true, false, &mut mode, true));
+            assert!(vrr.check && vrr.fell_back && vrr.probe_tears(mode));
+            assert_eq!(vrr.step(&mut mode, Some(&Verdict::Checking), 0), None);
+            assert_eq!(mode, fallback);
+            let positive = kms_vrr_verdict(true, true);
+            let change = vrr.step(&mut mode, Some(&positive), 1);
+            assert_eq!(change, interval_change(fallback, PacingMode::HostTimes));
+            assert_eq!(mode, PacingMode::HostTimes);
+            assert!(!vrr.fell_back && vrr.recovered);
+
+            assert!(!vrr.update_for_display_vrr(&settings, false, false, &mut mode, true));
+            assert!(!vrr.check && !vrr.fell_back && !vrr.display_vrr());
+            // Even a positive verdict still in flight for the previous monitor cannot restore it.
+            let change = vrr.step(&mut mode, Some(&positive), 2);
+            assert_eq!(change, interval_change(PacingMode::HostTimes, fallback));
+            assert_eq!(mode, fallback, "cycle {cycle}");
+            assert!(!vrr.recheck_due(u64::MAX));
+        }
+        assert!(settings.vrr);
+    }
+}
+
+#[test]
+fn a_display_change_respects_disabled_vrr_and_the_explicit_probe_override() {
+    let mut settings = crate::config::Settings {
+        vrr: true,
+        vsync: true,
+        ..Default::default()
+    };
+    let mut mode = PacingMode::Vsync;
+    let mut vrr = VrrPacing::new(false, mode, VrrSync::Off, mode);
+    assert!(vrr.update_for_display_vrr(&settings, true, false, &mut mode, false));
+    assert!(!vrr.check);
+    vrr.step(&mut mode, Some(&kms_vrr_verdict(true, false)), 0);
+    assert_eq!(mode, PacingMode::HostTimes);
+    settings.vrr = false;
+    assert!(!vrr.update_for_display_vrr(&settings, true, false, &mut mode, true));
+    vrr.step(&mut mode, Some(&kms_vrr_verdict(true, true)), 0);
+    assert_eq!(mode, PacingMode::Vsync);
+    assert_eq!(vrr.interval, 1);
+    assert!(!vrr.check);
 }

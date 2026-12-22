@@ -31,10 +31,17 @@ pub const MAX_MOVES: usize = 16;
 /// Once decided, the lens is fitted again every this many moves.
 const REFIT_EVERY: usize = 4;
 
+#[derive(Clone, Copy, Debug)]
+struct ObservedMove {
+    motion: Motion,
+    /// Residual saved when `layout.fit(motion, 0.0, OUTLIER)` succeeded at observation time.
+    flat_rest: f64,
+}
+
 /// The fast lens (see the module documentation).
 #[derive(Clone, Debug, Default)]
 pub struct LensFast {
-    moves: VecDeque<Motion>,
+    moves: VecDeque<ObservedMove>,
     /// Moves taken since the last fit.
     since_fit: usize,
     /// Moves taken in all.
@@ -56,13 +63,16 @@ impl LensFast {
         if found < MIN_CELLS || motion.dx.hypot(motion.dy) < MIN_MOVE {
             return false;
         }
-        if layout.fit(motion, 0.0, OUTLIER).is_none() {
+        let Some(flat) = layout.fit(motion, 0.0, OUTLIER) else {
             return false;
-        }
+        };
         if self.moves.len() == MAX_MOVES {
             self.moves.pop_front();
         }
-        self.moves.push_back(*motion);
+        self.moves.push_back(ObservedMove {
+            motion: *motion,
+            flat_rest: flat.rest,
+        });
         self.taken += 1;
         self.since_fit += 1;
         if self.moves.len() < MIN_MOVES || self.decided.is_some() && self.since_fit < REFIT_EVERY {
@@ -102,25 +112,23 @@ impl LensFast {
     /// What the moves leave under a lens of `degrees` (0: flat), summed over the moves. A move
     /// the lens cannot fit leaves what a flat picture does.
     fn rest(&self, layout: &Layout, degrees: f64) -> f64 {
-        let tangent = if degrees > 0.0 {
-            tangent_of(degrees)
-        } else {
-            0.0
-        };
+        if degrees <= 0.0 {
+            return self.moves.iter().map(|m| m.flat_rest).sum();
+        }
+        let tangent = tangent_of(degrees);
         self.moves
             .iter()
-            .map(|motion| {
+            .map(|m| {
                 layout
-                    .fit(motion, tangent, OUTLIER)
-                    .or_else(|| layout.fit(motion, 0.0, OUTLIER))
-                    .map_or(0.0, |fit| fit.rest)
+                    .fit(&m.motion, tangent, OUTLIER)
+                    .map_or(m.flat_rest, |fit| fit.rest)
             })
             .sum()
     }
 
     /// The decision the moves make, or `None` while they leave it open.
     fn solve(&self, layout: &Layout) -> Option<Option<f64>> {
-        let flat = self.rest(layout, 0.0);
+        let flat: f64 = self.moves.iter().map(|m| m.flat_rest).sum();
         let coarse: [f64; COARSE] =
             core::array::from_fn(|i| self.rest(layout, FIRST_DEGREES + COARSE_STEP * i as f64));
         let (best, least) = coarse
@@ -129,6 +137,16 @@ impl LensFast {
             .enumerate()
             .min_by(|a, b| a.1.total_cmp(&b.1))?;
         let mut at = FIRST_DEGREES + COARSE_STEP * best as f64;
+        let mut at_rest = least;
+        let mut at_known = true;
+        let mut best_at = at;
+        let mut best_rest = least;
+        let mut record = |deg: f64, rest: f64| {
+            if rest < best_rest {
+                best_rest = rest;
+                best_at = deg;
+            }
+        };
         let mut around = (
             coarse.get(best.wrapping_sub(1)).copied(),
             least,
@@ -137,21 +155,38 @@ impl LensFast {
         let mut step = COARSE_STEP;
         for refine in 0..REFINE_STEPS {
             if refine > 0 {
-                let side = |d: f64| {
-                    let x = at + d;
-                    (FIRST_DEGREES..=LAST_DEGREES)
-                        .contains(&x)
-                        .then(|| self.rest(layout, x))
+                let middle = if at_known {
+                    at_rest
+                } else {
+                    let r = self.rest(layout, at);
+                    record(at, r);
+                    r
                 };
-                around = (side(-step), self.rest(layout, at), side(step));
+                let mut eval = |d: f64| {
+                    let x = at + d;
+                    (FIRST_DEGREES..=LAST_DEGREES).contains(&x).then(|| {
+                        let r = self.rest(layout, x);
+                        record(x, r);
+                        r
+                    })
+                };
+                around = (eval(-step), middle, eval(step));
+                at_rest = middle;
+                at_known = true;
             }
-            at = vertex(at, step, around).clamp(FIRST_DEGREES, LAST_DEGREES);
+            let next = vertex(at, step, around).clamp(FIRST_DEGREES, LAST_DEGREES);
+            if next != at {
+                at = next;
+                at_known = false;
+            }
             step *= 0.5;
         }
-        let left = self.rest(layout, at).min(least);
-        if left <= flat * TAKE {
-            Some(Some(at))
-        } else if left > flat * DROP {
+        if !at_known {
+            record(at, self.rest(layout, at));
+        }
+        if best_rest <= flat * TAKE {
+            Some(Some(best_at))
+        } else if best_rest > flat * DROP {
             Some(None)
         } else {
             None

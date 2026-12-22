@@ -725,28 +725,27 @@ fn to_rumble(magnitude: i32) -> u16 {
 }
 
 fn apply_envelope(effect: &PidEffect, active_ms: u32, magnitude: i32) -> i32 {
-    let mut result = magnitude;
+    let mut result = i64::from(magnitude);
     if effect.envelope_attack_ms != 0 && active_ms < u32::from(effect.envelope_attack_ms) {
-        let start = i32::from(effect.envelope_attack_level);
-        let span = i64::from(magnitude) - i64::from(start);
-        result =
-            start + ((span * i64::from(active_ms)) / i64::from(effect.envelope_attack_ms)) as i32;
+        let start = i64::from(effect.envelope_attack_level);
+        let span = i64::from(magnitude) - start;
+        result = start + (span * i64::from(active_ms)) / i64::from(effect.envelope_attack_ms);
     }
     if effect.duration_ms != 0 && effect.envelope_fade_ms != 0 {
         let fade_start = u32::from(effect.duration_ms.saturating_sub(effect.envelope_fade_ms));
         if active_ms >= fade_start {
-            let into_fade = active_ms - fade_start;
             let fade_span = u32::from(effect.duration_ms) - fade_start;
             if fade_span != 0 {
-                let end = i32::from(effect.envelope_fade_level);
-                let span = i64::from(end) - i64::from(magnitude);
+                let into_fade = (active_ms - fade_start).min(fade_span);
+                let end = i64::from(effect.envelope_fade_level);
+                let span = end - i64::from(magnitude);
                 let faded =
-                    magnitude + ((span * i64::from(into_fade)) / i64::from(fade_span)) as i32;
+                    i64::from(magnitude) + (span * i64::from(into_fade)) / i64::from(fade_span);
                 result = result.min(faded);
             }
         }
     }
-    result.clamp(0, PID_NOMINAL_MAX)
+    result.clamp(0, i64::from(PID_NOMINAL_MAX)) as i32
 }
 
 #[cfg(test)]

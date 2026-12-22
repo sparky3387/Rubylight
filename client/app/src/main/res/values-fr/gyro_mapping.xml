@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 et Vader 4 Pro (mode Switch)</string>
     <string name="gyro_choice_custom">%1$s (personnalisé)</string>
     <string name="gyro_choice_new">Nouveau profil personnalisé…</string>
-    <string name="gyro_mapping_saved">Enregistré. S’applique à partir du prochain stream.</string>
     <string name="gyro_profiles_title">Profils personnalisés</string>
     <string name="gyro_profile_new">Nouveau profil…</string>
     <string name="gyro_profile_edit">Modifier</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">Copie de %1$s</string>
     <string name="gyro_profile_delete_title">Supprimer ce profil ?</string>
     <string name="gyro_profile_delete_message">Les manettes qui utilisent %1$s reviennent à Standard.</string>
-    <string name="gyro_profile_deleted">Profil supprimé</string>
     <string name="gyro_profile_create_title">Nouveau profil de gyroscope</string>
     <string name="gyro_profile_edit_title">Modifier le profil de gyroscope</string>
     <string name="gyro_profile_help">Pour chaque direction lue par un jeu, choisissez l’axe de la manette qui la pilote, et inversez-le s’il va dans le mauvais sens. Utilisez chaque axe une fois. Les sensibilités accélèrent ou ralentissent la visée au mouvement.</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">Inverser</string>
     <string name="gyro_profile_horizontal">Sensibilité gauche et droite</string>
     <string name="gyro_profile_vertical">Sensibilité haut et bas</string>
-    <string name="gyro_profile_saved">Profil enregistré. S’applique à partir du prochain stream.</string>
 
     <!-- Réglages › Avancé › Diagnostic › Afficher les relevés de mouvement (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">Afficher les relevés de mouvement</string>

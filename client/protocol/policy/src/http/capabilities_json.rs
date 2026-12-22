@@ -148,13 +148,20 @@ impl Evidence {
         );
         map.insert("coopOffered".into(), Value::from(self.coop_offered));
         map.insert("micOnlyOffered".into(), Value::from(self.mic_only_offered));
-        map.insert("neuralOffered".into(), Value::from(self.neural_offered));
         map.insert("viewPermission".into(), Value::from(self.view_permission));
         map.insert("restartOffered".into(), Value::from(self.restart_offered));
         map.insert("shutdownOffered".into(), Value::from(self.shutdown_offered));
         map.insert(
+            "hibernateOffered".into(),
+            Value::from(self.hibernate_offered),
+        );
+        map.insert(
             "restartShutdownPermission".into(),
             Value::from(self.restart_shutdown_permission),
+        );
+        map.insert(
+            "hibernatePermission".into(),
+            Value::from(self.native_sleep_permission),
         );
         map.insert("updateOffered".into(), Value::from(self.update_offered));
         map.insert("pairingOffered".into(), Value::from(self.pairing_offered));
@@ -203,10 +210,7 @@ impl Evidence {
             "partyAudioOffered".into(),
             Value::from(self.party_audio_offered),
         );
-        map.insert(
-            "fecGf16Version".into(),
-            Value::from(self.fec_gf16_version),
-        );
+        map.insert("fecGf16Version".into(), Value::from(self.fec_gf16_version));
         map.insert(
             "audioHiResPcmVersion".into(),
             Value::from(self.audio_hires_pcm_version),
@@ -215,14 +219,8 @@ impl Evidence {
             "pairingPakeVersion".into(),
             Value::from(self.pairing_pake_version),
         );
-        map.insert(
-            "sessionCiphers".into(),
-            Value::from(self.session_ciphers),
-        );
-        map.insert(
-            "ltrAckVersion".into(),
-            Value::from(self.ltr_ack_version),
-        );
+        map.insert("sessionCiphers".into(), Value::from(self.session_ciphers));
+        map.insert("ltrAckVersion".into(), Value::from(self.ltr_ack_version));
         map.insert(
             "hdrCalibrationVersion".into(),
             Value::from(self.hdr_calibration_version),
@@ -230,6 +228,30 @@ impl Evidence {
         map.insert(
             "gamepadOverrideVersion".into(),
             Value::from(self.gamepad_override_version),
+        );
+        map.insert(
+            "pairingGuideVersion".into(),
+            Value::from(self.pairing_guide_version),
+        );
+        map.insert(
+            "wifiKeepAwakeVersion".into(),
+            Value::from(self.wifi_keepawake_version),
+        );
+        map.insert(
+            "privacyCurtainOffered".into(),
+            Value::from(self.privacy_curtain_offered),
+        );
+        map.insert(
+            "monitorSwitchOffered".into(),
+            Value::from(self.monitor_switch_offered),
+        );
+        map.insert(
+            "dvrDownloadOffered".into(),
+            Value::from(self.dvr_download_offered),
+        );
+        map.insert(
+            "workstationAgentOffered".into(),
+            Value::from(self.workstation_agent_offered),
         );
         if let Some(version) = &self.rust_host_version {
             map.insert("rustHostVersion".into(), Value::from(version.as_str()));
@@ -362,12 +384,13 @@ impl Evidence {
             folders_offered: opt_bool("foldersOffered")?,
             folder_permission: opt_bool("folderPermission")?,
             coop_offered: opt_bool("coopOffered")?,
-            neural_offered: opt_bool("neuralOffered")?,
             view_permission: opt_bool("viewPermission")?,
             mic_only_offered: opt_bool("micOnlyOffered")?,
             restart_offered: opt_bool("restartOffered")?,
             shutdown_offered: opt_bool("shutdownOffered")?,
+            hibernate_offered: opt_bool("hibernateOffered")?,
             restart_shutdown_permission: opt_bool("restartShutdownPermission")?,
+            native_sleep_permission: opt_bool("hibernatePermission")?,
             update_offered: opt_bool("updateOffered")?,
             pairing_offered: opt_bool("pairingOffered")?,
             pairing_permission: opt_bool("pairingPermission")?,
@@ -390,6 +413,15 @@ impl Evidence {
             ltr_ack_version: opt_i32("ltrAckVersion", -1)?,
             hdr_calibration_version: opt_i32("hdrCalibrationVersion", -1)?,
             gamepad_override_version: opt_i32("gamepadOverrideVersion", -1)?,
+            pairing_guide_version: opt_i32("pairingGuideVersion", -1)?,
+            // The Work listing is scoped to a live attachment. Never restore it from disk.
+            workstation_workspaces_offered: false,
+            workstation_control_offered: false,
+            wifi_keepawake_version: opt_i32("wifiKeepAwakeVersion", -1)?,
+            privacy_curtain_offered: opt_bool("privacyCurtainOffered")?,
+            monitor_switch_offered: opt_bool("monitorSwitchOffered")?,
+            dvr_download_offered: opt_bool("dvrDownloadOffered")?,
+            workstation_agent_offered: opt_bool("workstationAgentOffered")?,
         })
     }
 }

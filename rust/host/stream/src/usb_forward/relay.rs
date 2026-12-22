@@ -2,14 +2,15 @@
 
 use super::{Opened, Requested, UsbForwarding, Vhci, status, unplug};
 use anyhow::{Context, Result, anyhow, bail};
+use butterpollo_session::file_transfer::Pacer;
 use rubylight_protocol::{
     usb::{UsbReason, UsbState},
     usbip::{self as wire, Header},
 };
 use std::{
     net::{Ipv4Addr, SocketAddr},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{Arc, Mutex, atomic::Ordering},
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -24,6 +25,18 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(20);
 const STOP_ATTACH_WAIT: Duration = Duration::from_secs(5);
 /// Transfers in flight on one device; a driver keeps a few per endpoint.
 const MAX_IN_FLIGHT: usize = 512;
+/// Ceiling for relayed bytes, as the file-transfer pacer applies it: far above a
+/// USB 2 device's bulk rate and a stream's share of the LAN, so only an unbounded
+/// flood (a client answering submit after submit at loopback speed) is slowed.
+const RELAY_RATE: u64 = 200 << 20;
+/// What the relay may move at once after a pause, either direction.
+const RELAY_BURST: u64 = 8 << 20;
+/// How long both ends of a relay may stay silent before it is closed: a silent
+/// client must not hold the hub port and device slot to the session's end. Ten
+/// minutes is far past any attached device's pauses between transfers.
+const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
+/// How often the idle watch checks the last activity.
+const IDLE_CHECK: Duration = Duration::from_secs(30);
 
 /// [`unplug`] off the async workers: usbip.exe takes up to 15 s.
 async fn unplug_blocking(
@@ -43,6 +56,23 @@ impl UsbForwarding {
     where
         T: AsyncRead + AsyncWrite + Unpin + Send,
     {
+        struct RelayGuard<'a> {
+            forwarding: &'a UsbForwarding,
+            id: u64,
+            settled: bool,
+        }
+        impl Drop for RelayGuard<'_> {
+            fn drop(&mut self) {
+                if !self.settled {
+                    self.forwarding.cancel_unsettled(self.id);
+                }
+            }
+        }
+        let mut guard = RelayGuard {
+            forwarding: self,
+            id: opened.id,
+            settled: false,
+        };
         let vhci = self.vhci();
         let busid = opened.device.busid.clone();
         let (mut driver, tcp_port, port) = match open(vhci.clone(), &mut tunnel, &opened).await {
@@ -52,9 +82,13 @@ impl UsbForwarding {
                 port,
             }) => (driver, tcp_port, port),
             Ok(OpenOutcome::Stopped { tcp_port, port }) => {
-                if let Err(error) = unplug_blocking(vhci, port, tcp_port, busid).await {
+                if let Some(tcp_port) = tcp_port
+                    && let Err(error) = unplug_blocking(vhci, port, tcp_port, busid).await
+                {
+                    guard.settled = true;
                     return self.stuck(&opened, port, tcp_port, error, Vec::new());
                 }
+                guard.settled = true;
                 return self.finish(&opened, Vec::new());
             }
             Err(failed) => {
@@ -64,8 +98,10 @@ impl UsbForwarding {
                 if let Some(tcp_port) = failed.tcp_port
                     && let Err(error) = unplug_blocking(vhci, failed.port, tcp_port, busid).await
                 {
+                    guard.settled = true;
                     return self.stuck(&opened, failed.port, tcp_port, error, notice);
                 }
+                guard.settled = true;
                 return self.finish(&opened, notice);
             }
         };
@@ -94,6 +130,7 @@ impl UsbForwarding {
                 UsbState::Failed,
                 UsbReason::Driver,
             )];
+            guard.settled = true;
             return self.stuck(&opened, held, tcp_port, error, natural);
         }
         let natural = match outcome {
@@ -114,6 +151,14 @@ impl UsbForwarding {
                     UsbReason::Driver,
                 )]
             }
+            Ok(Closed::Idle) => {
+                tracing::warn!(client = %opened.client, device = %opened.device.name, "USB device detached: the relay timed out idle");
+                vec![status(
+                    opened.request_id,
+                    UsbState::Failed,
+                    UsbReason::DeviceError,
+                )]
+            }
             Err(error) => {
                 tracing::warn!(client = %opened.client, device = %opened.device.name, error = format!("{error:#}"), "USB device detached: the relay failed");
                 vec![status(
@@ -123,6 +168,7 @@ impl UsbForwarding {
                 )]
             }
         };
+        guard.settled = true;
         self.finish(&opened, natural);
     }
 }
@@ -147,7 +193,8 @@ enum OpenOutcome {
         port: u32,
     },
     Stopped {
-        tcp_port: u16,
+        /// `None` when stop arrived before the loopback listener / `vhci.attach` started.
+        tcp_port: Option<u16>,
         port: Option<u32>,
     },
 }
@@ -160,6 +207,12 @@ async fn open<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send,
 {
+    if opened.stopped.load(Ordering::Acquire) {
+        return Ok(OpenOutcome::Stopped {
+            tcp_port: None,
+            port: None,
+        });
+    }
     let unbound = |error: anyhow::Error| OpenFailed {
         reason: UsbReason::Driver,
         error,
@@ -177,11 +230,8 @@ where
     let tcp_port = relay.port();
     let busid = opened.device.busid.clone();
     let attaching = vhci.clone();
-    let mut attach = std::pin::pin!(async move {
-        tokio::task::spawn_blocking(move || attaching.attach(tcp_port, &busid))
-            .await
-            .context("the driver's attach stopped")?
-    });
+    // Spawn eagerly so `attach` is never lazily started after `listener` has already dropped.
+    let mut attach = tokio::task::spawn_blocking(move || attaching.attach(tcp_port, &busid));
     let mut stopped = false;
     let (imported, mut attached) = {
         let mut import = std::pin::pin!(tokio::time::timeout(
@@ -190,15 +240,31 @@ where
         ));
         let (mut imported, mut attached) = (None, None);
         while imported.is_none() || attached.is_none() {
+            if opened.stopped.load(Ordering::Acquire) {
+                stopped = true;
+                break;
+            }
             tokio::select! {
                 () = opened.stop.notified() => {
                     stopped = true;
                     break;
                 }
-                result = &mut import, if imported.is_none() => imported = Some(result.unwrap_or_else(|_| {
-                    Err((UsbReason::Driver, anyhow!("the driver did not import the device within {OPEN_TIMEOUT:?}")))
-                })),
+                result = &mut import, if imported.is_none() => {
+                    let outcome = result.unwrap_or_else(|_| {
+                        Err((UsbReason::Driver, anyhow!("the driver did not import the device within {OPEN_TIMEOUT:?}")))
+                    });
+                    let failed = outcome.is_err();
+                    imported = Some(outcome);
+                    if failed {
+                        // Drop `import` (and its loopback listener / accepted driver socket)
+                        // immediately so an in-flight `vhci.attach()` sees EOF and unblocks.
+                        break;
+                    }
+                }
                 result = &mut attach, if attached.is_none() => {
+                    let result = result
+                        .context("the driver's attach stopped")
+                        .and_then(|inner| inner);
                     // A failed attach never imports: stop waiting for it.
                     if result.is_err() && imported.is_none() {
                         imported = Some(Err((UsbReason::Driver, anyhow!("the driver did not import the device"))));
@@ -216,10 +282,30 @@ where
         if attached.is_none() {
             attached = tokio::time::timeout(STOP_ATTACH_WAIT, &mut attach)
                 .await
-                .ok();
+                .ok()
+                .map(|r| {
+                    r.context("the driver's attach stopped")
+                        .and_then(|inner| inner)
+                });
         }
         let port = attached.and_then(Result::ok);
-        return Ok(OpenOutcome::Stopped { tcp_port, port });
+        return Ok(OpenOutcome::Stopped {
+            tcp_port: Some(tcp_port),
+            port,
+        });
+    }
+    if attached.is_none() {
+        // `import` failed or timed out and broke out early; `listener` and any accepted socket
+        // are already dropped. Give `attach` a bounded window to report its allocated hub port
+        // before handing off to `unplug_blocking`.
+        attached = tokio::time::timeout(STOP_ATTACH_WAIT, &mut attach)
+            .await
+            .ok()
+            .map(|r| {
+                r.context("the driver's attach stopped")
+                    .and_then(|inner| inner)
+            })
+            .or_else(|| Some(Err(anyhow!("the driver's attach did not finish in time"))));
     }
     let (imported, attached) = (imported.unwrap(), attached.unwrap());
     // The caller unplugs whatever the driver may hold once the attach started.
@@ -355,6 +441,7 @@ enum Closed {
     Requested,
     Device,
     Driver,
+    Idle,
 }
 
 struct Submitted {
@@ -382,10 +469,43 @@ where
     let (mut from_driver, mut to_driver) = driver.split();
     let (mut from_client, mut to_client) = tokio::io::split(tunnel);
     let flight = Mutex::new(InFlight::default());
+    let activity = Arc::new(Mutex::new(Instant::now()));
+    let mut client_pacer = Pacer::new(Some(RELAY_RATE), RELAY_BURST, Instant::now());
+    let mut driver_pacer = Pacer::new(Some(RELAY_RATE), RELAY_BURST, Instant::now());
     tokio::select! {
-        result = commands(&mut from_driver, &mut to_client, &flight) => result.map(|()| Closed::Driver),
-        result = replies(&mut from_client, &mut to_driver, &flight) => result.map(|()| Closed::Device),
+        result = commands(&mut from_driver, &mut to_client, &flight, &mut client_pacer, &activity) => result.map(|()| Closed::Driver),
+        result = replies(&mut from_client, &mut to_driver, &flight, &mut driver_pacer, &activity) => result.map(|()| Closed::Device),
         () = stop.notified() => Ok(Closed::Requested),
+        () = idle_for(&activity) => Ok(Closed::Idle),
+    }
+}
+
+/// Resolves once neither direction has moved for [`IDLE_TIMEOUT`].
+async fn idle_for(activity: &Arc<Mutex<Instant>>) {
+    loop {
+        tokio::time::sleep(IDLE_CHECK).await;
+        let idle = activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .elapsed();
+        if idle >= IDLE_TIMEOUT {
+            return;
+        }
+    }
+}
+
+/// Notes relay traffic in either direction for [`idle_for`].
+fn touch_activity(activity: &Arc<Mutex<Instant>>) {
+    *activity
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Instant::now();
+}
+
+/// Waits until the pacer allows `bytes` through, as file transfers wait.
+async fn pace(pacer: &mut Pacer, bytes: u64) {
+    let wait = pacer.take(bytes, Instant::now());
+    if !wait.is_zero() {
+        tokio::time::sleep(wait).await;
     }
 }
 
@@ -403,7 +523,13 @@ async fn header<R: AsyncRead + Unpin>(
 }
 
 /// The driver's submits and unlinks, to the client.
-async fn commands<R, W>(from: &mut R, to: &mut W, flight: &Mutex<InFlight>) -> Result<()>
+async fn commands<R, W>(
+    from: &mut R,
+    to: &mut W,
+    flight: &Mutex<InFlight>,
+    pacer: &mut Pacer,
+    activity: &Arc<Mutex<Instant>>,
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -463,17 +589,31 @@ where
                 }
             }
             Header::Unlink { base, unlink } => {
-                flight.lock().unwrap().unlinks.insert(base.seqnum, unlink);
+                let mut flight = flight.lock().unwrap();
+                if flight.unlinks.len() >= MAX_IN_FLIGHT {
+                    bail!("the driver has more than {MAX_IN_FLIGHT} unlinks in flight");
+                }
+                if flight.unlinks.insert(base.seqnum, unlink).is_some() {
+                    bail!("the driver reused unlink seqnum {}", base.seqnum);
+                }
             }
             _ => {}
         }
+        pace(pacer, message.len() as u64).await;
         to.write_all(&message).await.context("writing the tunnel")?;
         to.flush().await.context("writing the tunnel")?;
+        touch_activity(activity);
     }
 }
 
 /// The client's replies, to the driver, each checked against what the driver asked.
-async fn replies<R, W>(from: &mut R, to: &mut W, flight: &Mutex<InFlight>) -> Result<()>
+async fn replies<R, W>(
+    from: &mut R,
+    to: &mut W,
+    flight: &Mutex<InFlight>,
+    pacer: &mut Pacer,
+    activity: &Arc<Mutex<Instant>>,
+) -> Result<()>
 where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -557,6 +697,8 @@ where
                 );
             }
         }
+        pace(pacer, message.len() as u64).await;
         to.write_all(&message).await.context("writing the driver")?;
+        touch_activity(activity);
     }
 }

@@ -1,0 +1,3 @@
+• MediaTek Android TV upgrade: cleaner low-latency defaults, direct full-range SDR, MediaTek tuning, and a Lowest-latency release method (Follow PC frame timing, Fast V-Sync, Immediate).
+• Android streaming polish: calmer Keep Wi-Fi awake return packets, adaptive audio gap buffering, and unbuffered touch dispatch beside on-screen controls.
+• Up to 256 custom touch buttons with preset overwrite, History & Undo, host-guided keyboard panning, clearer Android TV PC cards, and surfaced settings.

@@ -1,4 +1,4 @@
-import contextlib, io, json, os, pathlib, sys, tempfile, threading, time, unittest
+import contextlib, functools, io, json, os, pathlib, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -8,12 +8,40 @@ ROOT = dev.ROOT
 CARGO = dev.shutil.which("cargo") or dev.shutil.which("cargo", path=str(pathlib.Path.home() / ".cargo/bin"))
 
 
-def checks(*paths):
-    planned, unchecked = dev.plan(paths, ROOT)
+def checks(*paths, platform='win32'):
+    planned, unchecked = dev.plan(paths, ROOT, platform=platform)
     return {c.name: c for c in planned}, unchecked
 
 
 class Plan(unittest.TestCase):
+    def test_selecting_a_directory_includes_new_files_and_skips_ignored_build_outputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp).resolve()
+            subprocess.run(['git', 'init', '-q'], cwd=root, check=True)
+            (root / '.gitignore').write_text('build/\n', encoding='utf-8')
+            folder = root / 'client/app'
+            (folder / 'build').mkdir(parents=True)
+            old = folder / 'Old.java'
+            old.touch()
+            dev.git('add', '.', root=root)
+            dev.git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                    '-c', 'commit.gpgSign=false', 'commit', '-qm', 'fixture', root=root)
+            old.unlink()
+            (folder / 'Ünicode Test.kt').touch()
+            (folder / 'build/Ignore.java').touch()
+            expected = ['client/app/Old.java', 'client/app/Ünicode Test.kt']
+            self.assertEqual(sorted(dev.changed('HEAD', root)[1]), expected)
+            self.assertEqual(dev.explicit_paths(['./client/app/', str(old), r'client\app'], root), expected)
+            self.assertEqual(dev.explicit_paths(['client/app/Old.java'], root), expected[:1])
+            with self.assertRaisesRegex(SystemExit, 'outside this checkout'):
+                dev.explicit_paths(['../other'], root)
+
+    def test_non_cargo_edits_do_not_read_unrelated_manifests(self):
+        with mock.patch.object(dev, 'workspace', side_effect=AssertionError('unexpected Cargo scan')):
+            planned, _ = checks('client/app/build.gradle', 'rust/web/src/App.svelte', 'tools/dev.py',
+                                'rust/core/README.md', 'rust/release/e2e.py')
+        self.assertEqual(set(planned), {'app', 'arch-check', 'web', 'tools-py', 'release-py'})
+
     def test_core_change_checks_its_dependants(self):
         planned, _ = checks('rust/core/config/src/lib.rs')
         crates = set(planned['host'].items)
@@ -72,12 +100,17 @@ class Plan(unittest.TestCase):
         planned, _ = checks('client/protocol/policy/src/lib.rs')
         self.assertEqual(planned['client-protocol'].items, [
             'nightjar-android', 'nightjar-cli', 'nightjar-core', 'nightjar-desktop',
-            'nightjar-desktop-config', 'nightjar-desktop-media', 'nightjar-desktop-ui', 'nightjar-policy',
-            'nightjar-webos',
+            'nightjar-desktop-config', 'nightjar-desktop-media', 'nightjar-desktop-ui', 'nightjar-desktop-usb',
+            'nightjar-policy', 'nightjar-webos',
         ])
-        self.assertNotIn('host', planned)
+        # Both the loopback probes and the Windows live viewer tests run
+        # a Nightjar client with the same policy as the interop suite.
+        self.assertEqual(planned['host'].items, [
+            'butterpollo-host-tests', 'butterpollo-probes', 'rubylight-interop',
+        ])
         planned, _ = checks('client/protocol/desktop/src/main.rs')
         self.assertEqual(planned['client-protocol'].items, ['nightjar-desktop'])
+        self.assertNotIn('host', planned)
 
     def test_client_lock_file_checks_the_default_members(self):
         planned, _ = checks('client/protocol/Cargo.lock')
@@ -118,6 +151,44 @@ class Plan(unittest.TestCase):
         planned, _ = checks('client/app/src/main/java/com/limelight/AppView.java')
         self.assertIn('com.limelight.AppViewLifecycleTest', planned['app'].items)
         self.assertNotIn('com.limelight.GameInputTest', planned['app'].items)
+
+    def test_batch_app_selection_preserves_priority_and_reads_each_test_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = root / 'client/app/src'
+            fixtures = {
+                'test/java/a/FooTest.java': 'class FooTest {}',
+                'test/java/b/FooTests.java': 'class FooTests {}',
+                'test/java/a/FooViewTest.java': 'Foo Bar',
+                'testDebug/kotlin/b/BarViewTest.kt': 'Bar',
+                'test/java/a/ReferencesTest.java': 'One Two NotMissing Foo$Nested',
+                'test/java/a/OtherTest.java': 'One Two ThreeSuffix',
+                'test/java/a/Helper.java': 'Missing',
+            }
+            for name, body in fixtures.items():
+                path = src / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(body, encoding='utf-8')
+            sources = [f'client/app/src/main/java/a/{c}.java'
+                       for c in ('Foo', 'Bar', 'One', 'Two', 'Missing', 'Three', 'Foo$Nested')]
+            sources.extend(['client/app/src/main/kotlin/b/One.kt', 'client/app/src/test/java/a/EditedTest.java'])
+            read = pathlib.Path.read_text
+            with mock.patch.object(pathlib.Path, 'read_text', autospec=True, side_effect=read) as reads:
+                filters, uncovered = dev.gradle_tests(root, sources)
+            self.assertEqual(filters, ['a.EditedTest', 'a.FooTest', 'a.OtherTest', 'a.ReferencesTest',
+                                       'b.BarViewTest', 'b.FooTests'])
+            self.assertEqual(uncovered, ['Missing', 'Three'])
+            paths = [call.args[0] for call in reads.call_args_list]
+            self.assertEqual(len(paths), len(set(paths)))
+
+    def test_app_test_only_edits_skip_discovery_and_named_matches_skip_text_search(self):
+        with mock.patch.object(pathlib.Path, 'glob', side_effect=AssertionError('unexpected discovery')):
+            self.assertEqual(dev.gradle_tests(ROOT, ['client/app/src/test/java/a/WidgetTest.java']),
+                             (['a.WidgetTest'], []))
+        with mock.patch.object(pathlib.Path, 'read_text', side_effect=AssertionError('unexpected source read')):
+            filters, uncovered = dev.gradle_tests(ROOT, ['client/app/src/main/java/com/limelight/AppView.java'])
+        self.assertIn('com.limelight.AppViewLifecycleTest', filters)
+        self.assertEqual(uncovered, [])
 
     def test_uncovered_app_class_is_reported(self):
         planned, _ = checks('client/app/src/main/java/com/limelight/NoSuchClassAnywhere.java')
@@ -227,7 +298,8 @@ class WarmTargets(unittest.TestCase):
         self.assertEqual(dev.claim_target(unknown, ROOT), 1)
 
     def test_its_own_last_build_is_kept(self):
-        (self.target / dev.STAMP).write_text(str(ROOT).upper() + '\\')
+        stamped = (str(ROOT).upper() + '\\') if os.name == 'nt' else (str(ROOT) + '/')
+        (self.target / dev.STAMP).write_text(stamped)
         self.assertEqual(dev.claim_target(self.target, ROOT), 0)
         self.assertEqual(len(self.left()), 8)
 
@@ -368,7 +440,7 @@ class EnvironmentAndNextest(unittest.TestCase):
                 'CARGO_HOME': str(cargo_home),
                 'RUBYLIGHT_MSYS_ROOT': str(msys_root),
                 'BUTTERPOLLO_PYROWAVE_ROOT': str(pyrowave),
-                'PATH': f'{msys_root / "ucrt64/bin"};{os.environ.get("PATH", "")}',
+                'PATH': f'{msys_root / "ucrt64/bin"}{os.pathsep}{os.environ.get("PATH", "")}',
                 'NIGHTJAR_ALLOW_UNTRANSLATED': '1',
                 'RUSTUP_TOOLCHAIN': 'stable',
                 'CARGO_TARGET_DIR': str(base / 'ambient-target'),
@@ -377,9 +449,10 @@ class EnvironmentAndNextest(unittest.TestCase):
                 os.environ.pop('RUSTFLAGS', None)
                 os.environ.pop('CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS', None)
                 env = dev.host_env(target, lock_directory=base / 'locks', fast=False)
-                self.assertEqual(env['LIBCLANG_PATH'], str(msys_root / 'ucrt64/bin'))
-                self.assertEqual(env['BUTTERPOLLO_VULKAN_INCLUDE'], str(msys_root / 'ucrt64/include'))
-                self.assertEqual(env['BUTTERPOLLO_PYROWAVE_ROOT'], str(pyrowave))
+                if os.name == 'nt':
+                    self.assertEqual(env['LIBCLANG_PATH'], str(msys_root / 'ucrt64/bin'))
+                    self.assertEqual(env['BUTTERPOLLO_VULKAN_INCLUDE'], str(msys_root / 'ucrt64/include'))
+                    self.assertEqual(env['BUTTERPOLLO_PYROWAVE_ROOT'], str(pyrowave))
                 # Default omits CARGO_TARGET_DIR / CARGO_BUILD_TARGET_DIR so sccache shares across pool slots.
                 self.assertNotIn('CARGO_TARGET_DIR', env)
                 self.assertNotIn('CARGO_BUILD_TARGET_DIR', env)
@@ -392,13 +465,17 @@ class EnvironmentAndNextest(unittest.TestCase):
                 if os.name == 'nt':
                     self.assertEqual(env['RUSTUP_TOOLCHAIN'], dev.HOST_TOOLCHAIN)
                     self.assertIn('-Clink-arg=-fuse-ld=lld', env['CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS'])
-                # Python 3.13 (preferred_python parent) and cargo_bin must precede ucrt64\bin on PATH.
-                parts = [dev.path_key(p) for p in env['PATH'].split(os.pathsep)]
-                sys_dir = dev.path_key(pathlib.Path(dev.preferred_python()).parent)
-                ucrt_dir = dev.path_key(msys_root / 'ucrt64/bin')
-                cargo_dir = dev.path_key(cargo_home / 'bin')
-                self.assertLess(parts.index(sys_dir), parts.index(ucrt_dir))
-                self.assertLess(parts.index(cargo_dir), parts.index(ucrt_dir))
+                    # Python 3.13 (preferred_python parent) and cargo_bin must precede ucrt64\bin on PATH.
+                    parts = [dev.path_key(p) for p in env['PATH'].split(os.pathsep)]
+                    sys_dir = dev.path_key(pathlib.Path(dev.preferred_python()).parent)
+                    ucrt_dir = dev.path_key(msys_root / 'ucrt64/bin')
+                    cargo_dir = dev.path_key(cargo_home / 'bin')
+                    self.assertLess(parts.index(sys_dir), parts.index(ucrt_dir))
+                    self.assertLess(parts.index(cargo_dir), parts.index(ucrt_dir))
+                else:
+                    self.assertEqual(env['RUSTUP_TOOLCHAIN'], dev.pinned_toolchain_channel())
+                    self.assertNotEqual(env['RUSTUP_TOOLCHAIN'], dev.HOST_TOOLCHAIN)
+                    self.assertNotIn('CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS', env)
 
                 if os.name == 'nt':
                     (msys_root / 'ucrt64/bin/gcc.exe').unlink()
@@ -486,11 +563,43 @@ class EnvironmentAndNextest(unittest.TestCase):
             env = dev.apply_sccache({'PATH': r'C:\bin'})
             self.assertEqual(env['RUSTC_WRAPPER'], r'C:\bin\sccache.exe')
             self.assertEqual(env['CARGO_INCREMENTAL'], '0')
+            forced = dev.apply_sccache({'PATH': r'C:\bin', 'CARGO_INCREMENTAL': '1'})
+            self.assertEqual(forced['RUSTC_WRAPPER'], r'C:\bin\sccache.exe')
+            self.assertEqual(forced['CARGO_INCREMENTAL'], '0')
             disabled = dev.apply_sccache({'PATH': r'C:\bin', 'RUBYLIGHT_NO_SCCACHE': '1'})
             self.assertNotIn('RUSTC_WRAPPER', disabled)
             kept = dev.apply_sccache({'PATH': r'C:\bin', 'RUSTC_WRAPPER': 'custom-wrapper'})
             self.assertEqual(kept['RUSTC_WRAPPER'], 'custom-wrapper')
             self.assertNotIn('CARGO_INCREMENTAL', kept)
+
+    def test_ensure_sccache_server_starts_detached_on_posix_with_linux_cache_size(self):
+        if os.name == 'nt':
+            self.skipTest('POSIX sccache daemon startup only')
+        with mock.patch.object(dev.sys, 'platform', 'linux'), \
+                mock.patch.object(dev.subprocess, 'run') as run_mock:
+            dev._ensure_sccache_server('/usr/bin/sccache', {'PATH': '/usr/bin'})
+        self.assertEqual(run_mock.call_count, 1)
+        args, kwargs = run_mock.call_args
+        self.assertEqual(args[0], ['/usr/bin/sccache', '--start-server'])
+        self.assertTrue(kwargs['start_new_session'])
+        self.assertEqual(kwargs['stdin'], dev.subprocess.DEVNULL)
+        self.assertEqual(kwargs['stdout'], dev.subprocess.DEVNULL)
+        self.assertEqual(kwargs['stderr'], dev.subprocess.DEVNULL)
+        self.assertEqual(kwargs['env']['SCCACHE_IDLE_TIMEOUT'], '3600')
+        self.assertEqual(kwargs['env']['SCCACHE_CACHE_SIZE'], '40G')
+
+        with mock.patch.object(dev.sys, 'platform', 'linux'), \
+                mock.patch.object(dev.subprocess, 'run') as run_mock:
+            dev._ensure_sccache_server('/usr/bin/sccache', {'SCCACHE_CACHE_SIZE': '80G', 'SCCACHE_IDLE_TIMEOUT': '600'})
+        self.assertEqual(run_mock.call_args.kwargs['env']['SCCACHE_CACHE_SIZE'], '80G')
+        self.assertEqual(run_mock.call_args.kwargs['env']['SCCACHE_IDLE_TIMEOUT'], '600')
+
+        with mock.patch.object(dev.sys, 'platform', 'darwin'), \
+                mock.patch.object(dev.subprocess, 'run') as run_mock:
+            dev._ensure_sccache_server('/opt/homebrew/bin/sccache', {})
+        self.assertTrue(run_mock.call_args.kwargs['start_new_session'])
+        self.assertEqual(run_mock.call_args.kwargs['env']['SCCACHE_IDLE_TIMEOUT'], '3600')
+        self.assertNotIn('SCCACHE_CACHE_SIZE', run_mock.call_args.kwargs['env'])
 
     def test_gradle_command_reuses_daemon_locally_and_disables_on_ci(self):
         with mock.patch.dict(os.environ, {}, clear=False):
@@ -504,10 +613,13 @@ class EnvironmentAndNextest(unittest.TestCase):
                 self.assertIn('--max-workers=4', local_cmd)
                 self.assertIn('-PunitTestForks=6', local_cmd)
         with mock.patch.dict(os.environ, {'CI': 'true'}):
+            os.environ.pop('RUBYLIGHT_GRADLE_TEST_FORKS', None)
             ci_cmd = dev.gradle_command(ROOT, [])
             self.assertIn('--no-daemon', ci_cmd)
             self.assertIn('--max-workers=2', ci_cmd)
             self.assertFalse(any(a.startswith('-PunitTestForks=') for a in ci_cmd))
+            os.environ['RUBYLIGHT_GRADLE_TEST_FORKS'] = '3'
+            self.assertIn('-PunitTestForks=3', dev.gradle_command(ROOT, []))
         with mock.patch.dict(os.environ, {'RUBYLIGHT_GRADLE_NO_DAEMON': '1'}):
             self.assertIn('--no-daemon', dev.gradle_command(ROOT, []))
 
@@ -656,9 +768,14 @@ class EnvironmentAndNextest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             bin_dir = pathlib.Path(directory, 'bin')
             bin_dir.mkdir()
-            (bin_dir / 'only-here.cmd').write_text('@exit /b 7\n')
+            if os.name == 'nt':
+                (bin_dir / 'only-here.cmd').write_text('@exit /b 7\n')
+            else:
+                exe = bin_dir / 'only-here'
+                exe.write_text('#!/bin/sh\nexit 7\n')
+                exe.chmod(0o755)
             log = pathlib.Path(directory, 'check.log')
-            env = dict(os.environ, PATH=f'{bin_dir};{os.environ["PATH"]}')
+            env = dict(os.environ, PATH=f'{bin_dir}{os.pathsep}{os.environ["PATH"]}')
             self.assertEqual(dev.run(['only-here', 'x'], log, directory, env), 7)
             self.assertEqual(dev.run(['no-such-program-here'], log, directory), 127)
             self.assertIn('no-such-program-here is not on PATH', log.read_text(encoding='utf-8'))
@@ -695,6 +812,7 @@ class EnvironmentAndNextest(unittest.TestCase):
                 return 1 if cmd[:3] == ['cargo', 'nextest', 'run'] and '--no-run' not in cmd else 0
             with mock.patch.object(dev, 'host_env', return_value={'PATH': ''}), \
                     mock.patch.object(dev, 'has_nextest', return_value=True), \
+                    mock.patch.object(dev.sys, 'platform', 'win32'), \
                     mock.patch.object(dev, 'run', side_effect=fake_run), \
                     mock.patch.object(dev, 'start_user_idle', return_value=('100.0', '50.0')) as idle_begin, \
                     mock.patch.object(dev, 'end_user_idle') as idle_end:
@@ -714,6 +832,20 @@ class EnvironmentAndNextest(unittest.TestCase):
             self.assertNotIn('--no-run', calls[3][0])
             self.assertIn('--config-file', calls[3][0])
 
+    def test_local_linux_run_formats_only_edited_crates_and_starts_tests_once(self):
+        check = dev.Check('host', 'host', ['butterpollo-config'], check_only=['butterpollo-session'])
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(dev.sys, 'platform', 'linux'), \
+                mock.patch.object(dev, 'host_env', return_value={}), \
+                mock.patch.object(dev, 'has_nextest', return_value=True), \
+                mock.patch.object(dev, 'run', return_value=0) as run:
+            self.assertTrue(dev.execute(check, ROOT, pathlib.Path(directory) / 'log', directory, local=True))
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual([cmd[1] for cmd in commands], ['fmt', 'clippy', 'check', 'nextest'])
+        self.assertEqual(commands[0], ['cargo', 'fmt', '-p', 'butterpollo-config', '--', '--check'])
+        self.assertIn('butterpollo-session', commands[2])
+        self.assertNotIn('--no-run', commands[3])
+
     def test_nextest_fallback_to_cargo_test_and_client_doctests(self):
         with tempfile.TemporaryDirectory() as directory:
             base = pathlib.Path(directory)
@@ -731,6 +863,7 @@ class EnvironmentAndNextest(unittest.TestCase):
             # When cargo-nextest is absent, host and client fall back to cargo test cleanly.
             with mock.patch.object(dev, 'host_env', return_value={'PATH': ''}), \
                     mock.patch.object(dev, 'has_nextest', return_value=False), \
+                    mock.patch.object(dev.sys, 'platform', 'win32'), \
                     mock.patch.object(dev, 'run', return_value=0) as run_mock, \
                     mock.patch.object(dev, 'start_user_idle', return_value=None):
                 self.assertTrue(dev.execute(dev.Check('host', 'host', ['butterpollo-core']), ROOT, log, base / 't'))
@@ -930,6 +1063,47 @@ class Execution(unittest.TestCase):
         with mock.patch.dict(os.environ, {'GRADLE_OPTS': '-Dx=' + 'y' * 6000}):
             with self.assertRaises(ValueError):
                 dev.gradle_command(ROOT, few)
+
+    def test_only_local_gradle_checks_redirect_output_to_the_locked_target(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(dev, '_ensure_gradle_daemon', return_value=True), \
+                mock.patch.object(dev, 'run', return_value=0) as run:
+            root = pathlib.Path(directory).resolve()
+            target = root / 'pool with spaces' / 'gradle-rust'
+            arg = f'-PrubylightAppBuildDir={target / ("app-" + dev.checkout_digest(ROOT))}'
+            for local, ci, expected in [(True, False, True), (False, False, False), (True, True, False)]:
+                for items in ([], ['example.OneTest'], [f'example.LongAppName{i}Test' for i in range(600)]):
+                    with self.subTest(local=local, ci=ci, count=len(items)), \
+                            mock.patch.object(dev, 'gradle_env', return_value={'CI': '1'} if ci else {}):
+                        ok = dev.execute(dev.Check('app', 'gradle', items), ROOT,
+                                         root / 'check.log', target, local=local)
+                        self.assertTrue(ok)
+                        command = run.call_args.args[0]
+                        self.assertEqual(arg in command, expected)
+                        self.assertEqual(dev.GRADLE_LINT_TASK in command, not items)
+                        self.assertEqual(any(a.startswith('-PrubylightTestList=') for a in command),
+                                         len(items) == 600)
+
+    def test_gradle_classes_cannot_leak_between_worktrees_with_the_same_name(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(dev, 'gradle_env', return_value={}), \
+                mock.patch.object(dev, '_ensure_gradle_daemon', return_value=True), \
+                mock.patch.object(dev, 'run', return_value=0) as run:
+            base = pathlib.Path(directory).resolve()
+            target = base / 'gradle-rust'
+
+            def output(checkout):
+                dev.execute(dev.Check('app', 'gradle', []), checkout, base / 'check.log', target, local=True)
+                command = run.call_args.args[0]
+                arg = next(a for a in command if a.startswith('-PrubylightAppBuildDir='))
+                return pathlib.Path(arg.split('=', 1)[1])
+
+            first = base / 'one' / 'client-source'
+            other = base / 'two' / 'client-source'
+            original = output(first)
+            self.assertEqual(original.parent, target)
+            self.assertNotEqual(original, output(other))
+            self.assertEqual(original, output(first))
 
     def test_long_app_class_list_writes_temp_list_and_cleans_up_on_success_and_failure(self):
         many = [f'com.limelight.binding.video.MediaCodecSomethingLongerTest{i}' for i in range(170)]
@@ -1190,15 +1364,184 @@ class HandRunCargo(unittest.TestCase):
             env = dev.apply_sccache({'PATH': r'C:\bin'}, incremental=True)
             self.assertNotIn('RUSTC_WRAPPER', env)
             self.assertEqual(env['CARGO_INCREMENTAL'], '1')
+            cleared = dev.apply_sccache({
+                'PATH': r'C:\bin',
+                'RUSTC_WRAPPER': '/usr/bin/sccache',
+                'CARGO_BUILD_RUSTC_WRAPPER': r'C:\bin\sccache.exe',
+            }, incremental=True)
+            self.assertNotIn('RUSTC_WRAPPER', cleared)
+            self.assertNotIn('CARGO_BUILD_RUSTC_WRAPPER', cleared)
+            self.assertEqual(cleared['CARGO_INCREMENTAL'], '1')
+            kept_custom = dev.apply_sccache({
+                'PATH': r'C:\bin',
+                'RUSTC_WRAPPER': 'custom-wrapper',
+            }, incremental=True)
+            self.assertEqual(kept_custom['RUSTC_WRAPPER'], 'custom-wrapper')
+            with mock.patch.object(dev, '_ensure_sccache_server') as srv_mock:
+                s_env = dev.service_env(pathlib.Path('/tmp/t'), lock_directory=pathlib.Path('/tmp/l'))
+            srv_mock.assert_not_called()
+            self.assertNotIn('RUSTC_WRAPPER', s_env)
+            self.assertNotIn('CARGO_INCREMENTAL', s_env)
         args = dev.argparse.Namespace(lock_directory=None, pool=pathlib.Path(r'V:\pool'), target_dir=None,
                                       incremental=True, local=False)
+        self.assertTrue(dev.use_incremental(args, env={}))
+        self.assertFalse(dev.use_incremental(args, env={'RUBYLIGHT_INCREMENTAL': '0'}))
         groups = dict(dev.stage_groups(dev.Check('host', 'host'), ROOT, args))
         slot = groups['host target']()[0].path
         self.assertEqual(slot.parent, pathlib.Path(r'V:\pool'))
         self.assertTrue(slot.name.startswith('incr-') and slot.name.endswith('-host.lock'), slot.name)
 
+    def test_local_mode_defaults_to_shared_warm_slots_with_sccache(self):
+        args = dev.argparse.Namespace(lock_directory=None, pool=pathlib.Path(r'V:\pool'), target_dir=None,
+                                      incremental=False, local=True)
+        self.assertFalse(dev.use_incremental(args, env={}))
+        self.assertTrue(dev.use_incremental(args, env={'RUBYLIGHT_INCREMENTAL': '1'}))
+        groups = dict(dev.stage_groups(dev.Check('host', 'host'), ROOT, args))
+        slot_names = [s.path.name for s in groups['host target']()]
+        self.assertFalse(any(name.startswith('incr-') for name in slot_names), slot_names)
+        self.assertIn('1.lock', slot_names)
+        client_groups = dict(dev.stage_groups(dev.Check('client', 'client'), ROOT, args))
+        client_names = [s.path.name for s in client_groups['client target']()]
+        self.assertFalse(any(name.startswith('incr-') for name in client_names), client_names)
+        self.assertIn('client-1.lock', client_names)
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(dev.sys, 'platform', 'linux'), \
+                mock.patch.object(dev, 'host_env', return_value={}) as host_env_mock, \
+                mock.patch.object(dev, 'client_env', return_value={}) as client_env_mock, \
+                mock.patch.object(dev, 'has_nextest', return_value=True), \
+                mock.patch.object(dev, 'run', return_value=0):
+            dev.execute(dev.Check('host', 'host', ['butterpollo-config']), ROOT,
+                        pathlib.Path(directory) / 'h.log', directory, local=True)
+            dev.execute(dev.Check('client', 'client', ['nightjar-policy']), ROOT,
+                        pathlib.Path(directory) / 'c.log', directory, local=True)
+        self.assertFalse(host_env_mock.call_args.kwargs['incremental'])
+        self.assertFalse(client_env_mock.call_args.kwargs['incremental'])
+
+    def test_local_mode_narrows_python_tests_while_plumbing_and_ci_run_full_suites(self):
+        real_reverse = dev._python_reverse_imports
+        reverse_cache = {}
+        root_resolved = ROOT.resolve()
+
+        def cached_reverse(suite_path):
+            key = pathlib.Path(suite_path).resolve()
+            if key.parent == root_resolved:
+                if key not in reverse_cache:
+                    reverse_cache[key] = real_reverse(suite_path)
+                return reverse_cache[key]
+            return real_reverse(suite_path)
+
+        cached_workspace = functools.lru_cache(maxsize=None)(dev.workspace)
+        with mock.patch.object(dev, '_python_reverse_imports', side_effect=cached_reverse), \
+                mock.patch.object(dev, 'workspace', cached_workspace):
+            self._check_local_mode_narrowing()
+
+    def _check_local_mode_narrowing(self):
+        # Single-module edits under tools/ narrow tools-py in --local mode.
+        i18n_local, _ = dev.plan(['tools/i18n.py'], ROOT, local=True, platform='linux')
+        tools_check = next(c for c in i18n_local if c.name == 'tools-py')
+        self.assertIn('test_i18n.py', tools_check.items)
+        self.assertNotIn('test_mirror_nightjar.py', tools_check.items)
+        self.assertNotEqual(tools_check.items, ['tools/test_*.py'])
+        with tempfile.TemporaryDirectory() as td, \
+                mock.patch.object(dev, 'run_unittest_parallel', return_value=True) as run_py:
+            self.assertTrue(dev.execute(tools_check, ROOT, pathlib.Path(td) / 'tools.log', None, local=True))
+        self.assertEqual(run_py.call_args.args[2], tools_check.items)
+
+        # Importing tests and literal-ref tests are included; subdirectory and test-only edits map cleanly.
+        ci_local, _ = dev.plan(['tools/ci.py'], ROOT, local=True, platform='linux')
+        ci_items = next(c for c in ci_local if c.name == 'tools-py').items
+        self.assertTrue({'test_ci.py', 'test_ci_json.py'} <= set(ci_items), ci_items)
+        self.assertNotIn('test_mirror_nightjar.py', ci_items)
+        mirror_local, _ = dev.plan(['tools/mirror_nightjar.py'], ROOT, local=True, platform='linux')
+        mirror_items = next(c for c in mirror_local if c.name == 'tools-py').items
+        self.assertIn('test_mirror_nightjar.py', mirror_items)
+        self.assertNotIn('test_i18n.py', mirror_items)
+        self.assertNotIn('test_hw.py', mirror_items)
+        hw_local, _ = dev.plan(['tools/hw/catalog.yaml'], ROOT, local=True, platform='linux')
+        self.assertEqual(next(c for c in hw_local if c.name == 'tools-py').items, ['test_hw.py'])
+        test_only, _ = dev.plan(['tools/test_i18n.py'], ROOT, local=True, platform='linux')
+        self.assertEqual(next(c for c in test_only if c.name == 'tools-py').items, ['test_i18n.py'])
+
+        # Shared plumbing under tools/ runs the full suite even in --local mode.
+        for plumbing in ('tools/dev.py', 'tools/build_lock.py', 'tools/release_prep.py', 'tools/requirements-test.txt'):
+            with self.subTest(path=plumbing):
+                planned, _ = dev.plan([plumbing], ROOT, local=True, platform='linux')
+                self.assertEqual(next(c for c in planned if c.name == 'tools-py').items, ['tools/test_*.py'])
+
+        # Non-local (CI) runs always execute full suites.
+        i18n_full, _ = dev.plan(['tools/i18n.py'], ROOT, local=False, platform='linux')
+        self.assertEqual(next(c for c in i18n_full if c.name == 'tools-py').items, ['tools/test_*.py'])
+
+        # Single-module and non-AST script refs under rust/release/ narrow accurately.
+        amf_local, _ = dev.plan(['rust/release/amf_sweep.py'], ROOT, local=True, platform='linux')
+        self.assertEqual(next(c for c in amf_local if c.name == 'release-py').items, ['test_amf_sweep.py'])
+        soak_ps1_local, _ = dev.plan(['rust/release/soak.ps1'], ROOT, local=True, platform='win32')
+        soak_ps1_items = next(c for c in soak_ps1_local if c.name == 'release-py').items
+        self.assertIn('test_release.py', soak_ps1_items)
+        self.assertIn('test_soak.py', soak_ps1_items)
+        self.assertNotIn('test_user_idle.py', soak_ps1_items)
+        soak_py_local, _ = dev.plan(['rust/release/soak.py'], ROOT, local=True, platform='win32')
+        soak_py_items = next(c for c in soak_py_local if c.name == 'release-py').items
+        self.assertTrue({'test_release.py', 'test_soak.py', 'test_soak_churn.py'} <= set(soak_py_items), soak_py_items)
+
+        # Shared plumbing, reverse-edge escalation into shared plumbing (user_idle.py -> e2e.py),
+        # and non-release triggers run the full release suite.
+        all_release = set(dev.release_suites(ROOT))
+        for full_path in (
+            'rust/release/user_idle.py',
+            'rust/release/e2e.py',
+            'rust/release/e2e_host.py',
+            'rust/release/service_inputs.py',
+            'rust/release/requirements-test.txt',
+            'rust/service/src/supervisor.rs',
+            'tools/nightjar_notes.py',
+        ):
+            with self.subTest(path=full_path):
+                planned, _ = dev.plan([full_path], ROOT, local=True, platform='win32')
+                self.assertEqual(set(next(c for c in planned if c.name == 'release-py').items), all_release)
+
+        # Deleted/renamed modules, SyntaxError, and relative level-1 imports behave safely.
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = pathlib.Path(td)
+            pkg = fake_root / 'mini'
+            pkg.mkdir()
+            (pkg / 'alpha.py').write_text('X = 1\n', encoding='utf-8')
+            (pkg / 'beta.py').write_text('from . import alpha\n', encoding='utf-8')
+            (pkg / 'test_alpha.py').write_text('import alpha\n', encoding='utf-8')
+            (pkg / 'test_beta.py').write_text('import beta\n', encoding='utf-8')
+            (pkg / 'test_gamma.py').write_text('pass\n', encoding='utf-8')
+            all_mini = ['test_alpha.py', 'test_beta.py', 'test_gamma.py']
+            # Level-1 relative import links alpha -> beta -> test_beta.
+            self.assertEqual(
+                dev.select_python_tests(fake_root, 'mini', ['mini/alpha.py'], all_mini, local=True),
+                ['test_alpha.py', 'test_beta.py'],
+            )
+            # Deleted/renamed module fails closed to full suite.
+            self.assertEqual(
+                dev.select_python_tests(fake_root, 'mini', ['mini/missing.py'], all_mini, local=True),
+                all_mini,
+            )
+            # Unmapped Python script safely falls back to the full suite.
+            (pkg / 'orphan.py').write_text('Y = 2\n', encoding='utf-8')
+            self.assertEqual(
+                dev.select_python_tests(fake_root, 'mini', ['mini/orphan.py'], all_mini, local=True),
+                all_mini,
+            )
+            # SyntaxError in any sibling module fails closed to full suite.
+            (pkg / 'broken.py').write_text('def oops(:\n', encoding='utf-8')
+            self.assertEqual(
+                dev.select_python_tests(fake_root, 'mini', ['mini/alpha.py'], all_mini, local=True),
+                all_mini,
+            )
+
+        # --fast --local also narrows tools-py.
+        fast_local, _ = dev.plan(['tools/mirror_nightjar.py'], ROOT, fast=True, local=True, platform='linux')
+        fast_items = next(c for c in fast_local if c.name == 'tools-py').items
+        self.assertIn('test_mirror_nightjar.py', fast_items)
+        self.assertNotIn('test_i18n.py', fast_items)
+
     def test_local_mode_scopes_tests_to_edited_crates_and_checks_dependants(self):
-        planned, _ = dev.plan(['rust/windows/display/src/lib.rs'], ROOT, local=True)
+        planned, _ = dev.plan(['rust/windows/display/src/lib.rs'], ROOT, local=True, platform='win32')
         host = next(c for c in planned if c.name == 'host')
         self.assertEqual(host.items, ['butterpollo-win-display'])
         self.assertIn('butterpollo', host.check_only)
@@ -1237,6 +1580,327 @@ class HandRunCargo(unittest.TestCase):
                 code2 = dev.run_test_suite_cli(root, 'mini', jobs=2)
             self.assertEqual(code2, 1, out2.getvalue())
             self.assertIn('boom', out2.getvalue())
+
+
+class LinuxTier0(unittest.TestCase):
+    def test_workstation_loopback_is_portable_without_building_other_probes(self):
+        cached_workspace = functools.lru_cache(maxsize=None)(dev.workspace)
+        with mock.patch.object(dev, 'workspace', cached_workspace):
+            self._check_workstation_loopback()
+
+    def _check_workstation_loopback(self):
+        for path in ('rust/probes/src/workstation/action_watch.rs',
+                     'rust/probes/src/workstation/connect.rs',
+                     'rust/probes/src/workstation/link.rs',
+                     'rust/probes/src/workstation/observer.rs',
+                     'rust/probes/src/workstation/assess.rs',
+                     'rust/probes/src/workstation/assess/action_tests.rs',
+                     'rust/probes/src/workstation/compare.rs',
+                     'rust/probes/src/workstation/round_trip/desktop.rs',
+                     'rust/probes/src/workstation/round_trip/handoff.rs',
+                     'rust/probes/src/workstation/round_trip/handoff/activity.rs',
+                     'rust/probes/src/workstation/round_trip/media_process/video/handoff.rs',
+                     'rust/probes/src/workstation/round_trip/media_process/video/audience.rs',
+                     'rust/core/session/src/session/registry.rs',
+                     'rust/core/session/src/workstation/provider/approval.rs',
+                     'rust/core/session/src/workstation/access/activity.rs',
+                     'rust/core/session/src/workstation/access/interrupt.rs',
+                     'rust/host/stream/src/workstation/local.rs',
+                     'rust/host/stream/src/workstation/games.rs',
+                     'rust/host/stream/src/runtime.rs',
+                     'rust/host/stream/src/nvhttp/launch.rs',
+                     'rust/core/session/src/nucleus/mode.rs',
+                     'rust/windows/io/src/tray.rs',
+                     'rust/windows/io/src/tray/status.rs',
+                     'rust/core/session/src/workstation/provider/approval/text.rs',
+                     'rust/core/session/src/workstation/provider/tests/consent.rs',
+                     'rust/windows/io/src/workstation/approval.rs',
+                     'rust/windows/io/src/workstation/approval/console.rs',
+                     'rust/core/session/src/workstation/provider/audience.rs',
+                     'rust/core/session/src/workstation/provider/tests/handoff.rs',
+                     'rust/probes/src/workstation/round_trip/binding.rs',
+                     'rust/probes/src/workstation/round_trip/binding/socket.rs',
+                     'rust/probes/src/workstation/round_trip/binding/duplex.rs',
+                     'rust/probes/src/workstation/round_trip/binding/tls.rs',
+                     'rust/probes/src/workstation/round_trip/media_process.rs',
+                     'rust/probes/src/workstation/round_trip/audio.rs',
+                     'rust/probes/src/workstation/round_trip/media_process/input.rs',
+                     'rust/probes/src/workstation/round_trip/media_process/video.rs',
+                     'rust/probes/src/workstation/round_trip/media_process/pacing.rs',
+                     'rust/probes/src/workstation/round_trip/clipboard.rs',
+                     'rust/probes/src/workstation/round_trip/files.rs',
+                     'rust/core/session/src/workstation/transfer/service.rs',
+                     'rust/core/session/src/workstation/transfer/storage.rs',
+                     'client/protocol/policy/src/workstation/files.rs',
+                     'rust/core/session/src/workstation/provider/audio.rs',
+                     'rust/core/session/src/workstation/presentation/feed/input.rs',
+                     'rust/core/session/src/workstation/presentation/feed/pacing.rs',
+                     'rust/core/session/src/workstation/presentation/feed/video.rs',
+                     'rust/core/session/src/workstation/provider/clipboard.rs',
+                     'rust/windows/io/src/workstation.rs',
+                     'rust/windows/io/src/workstation/desktop.rs',
+                     'rust/windows/io/src/workstation/clipboard.rs',
+                     'client/protocol/client/src/work_audio.rs',
+                     'client/protocol/client/src/work_input.rs',
+                     'client/protocol/client/src/work_video.rs',
+                     'client/protocol/client/src/work_files.rs',
+                     'client/protocol/client/src/work_clipboard.rs',
+                     'client/protocol/client/src/work_connection.rs',
+                     'rust/core/session/src/workstation/connection.rs',
+                     'rust/probes/src/workstation/round_trip/media_process/video/channels.rs',
+                     'rust/probes/src/workstation/round_trip/media_process/video/channels/interleaved.rs',
+                     'client/protocol/wire/src/work_bind.rs',
+                     'client/protocol/wire/src/work_bind/stop.rs',
+                     'client/protocol/wire/src/work_bind/transport.rs',
+                     'client/protocol/wire/src/work_bind/transport/clipboard.rs',
+                     'client/protocol/wire/src/work_bind/framing.rs',
+                     'client/protocol/wire/src/work_bind/clipboard_parts.rs',
+                     'client/protocol/wire/src/work_bind/tests.rs',
+                     'client/protocol/wire/src/work_bind/tracks.rs',
+                     'client/protocol/wire/src/work_bind/file.rs',
+                     'client/protocol/wire/src/work_audio.rs',
+                     'client/protocol/wire/src/work_input.rs',
+                     'client/protocol/wire/src/work_video.rs',
+                     'client/protocol/wire/src/work_files.rs',
+                     'client/protocol/wire/src/work_clipboard.rs',
+                     'client/protocol/wire/src/work_clipboard/item.rs',
+                     'rust/core/session/src/workstation/provider.rs',
+                     'rust/core/session/src/workstation/presentation/bridge/fragments.rs',
+                     'rust/core/session/src/workstation/presentation/bridge/input.rs',
+                     'rust/core/session/src/workstation/presentation/bridge/input/status_tests.rs',
+                     'rust/core/session/src/workstation/presentation/bridge/worker.rs',
+                     'rust/core/media-policy/src/workstation/window.rs',
+                     'rust/core/media-policy/src/workstation/app_video.rs',
+                     'rust/core/media-policy/src/workstation/cadence.rs',
+                     'rust/windows/graphics/src/capture/wgc/exact.rs',
+                     'rust/windows/io/src/workstation/identity/window.rs',
+                     'rust/windows/io/src/workstation/identity/window/focus.rs',
+                     'rust/windows/io/src/audio_route/workstation.rs',
+                     'rust/windows/io/src/audio_route/workstation/child.rs',
+                     'rust/windows/io/src/workstation/identity/application.rs',
+                     'rust/windows/io/src/workstation/identity/launch.rs',
+                     'rust/windows/io/src/workstation/identity/launch/provision.rs',
+                     'rust/windows/io/src/workstation/identity.rs',
+                     'rust/windows/io/src/process/spawn/workstation.rs',
+                     'rust/windows/io/src/process/spawn/workstation/job_tests.rs',
+                     'rust/core/session/src/workstation/supervisor/launch.rs',
+                     'rust/core/session/src/workstation/supervisor/provision.rs',
+                     'rust/core/session/src/workstation/catalog/restore.rs',
+                     'rust/windows/io/src/ipc/workstation.rs',
+                     'rust/windows/io/src/workstation/supervisor.rs',
+                     'rust/windows/io/src/workstation/supervisor/helper.rs',
+                     'client/protocol/native-api/src/workspace.rs',
+                     'client/protocol/policy/src/workstation/panel.rs',
+                     'client/protocol/policy/src/workstation/windows/video.rs',
+                     'client/protocol/client/src/workspaces.rs', 'Cargo.lock'):
+            with self.subTest(path=path):
+                planned, _ = checks(path, platform='linux')
+                self.assertEqual(planned['workstation'].describe(), 'butterpollo-probes --bin workstation_probe')
+                self.assertIn('butterpollo-probes', planned['host-windows'].items)
+                self.assertNotIn('workstation', checks(path, platform='win32')[0])
+        for path in ('rust/windows/display/src/lib.rs', 'rust/probes/src/audio_probe.rs'):
+            self.assertNotIn('workstation', checks(path, platform='linux')[0])
+
+    def test_editing_probes_enables_dev_probes_feature_on_windows(self):
+        check = checks('rust/probes/src/audio_probe.rs', platform='win32')[0]['host']
+        self.assertEqual(check.features, ['butterpollo-probes/dev-probes'])
+        self.assertIn('--features butterpollo-probes/dev-probes', check.describe())
+        self.assertEqual(checks('rust/core/config/src/lib.rs', platform='win32')[0]['host'].features, [])
+        self.assertEqual(checks('rust/probes/src/workstation.rs', platform='linux')[0]['workstation'].features, [])
+        for fast, nextest in ((True, False), (False, True), (False, False)):
+            with self.subTest(fast=fast, nextest=nextest), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(dev.sys, 'platform', 'win32'), \
+                    mock.patch.object(dev, 'host_env', return_value={}), \
+                    mock.patch.object(dev, 'has_nextest', return_value=nextest), \
+                    mock.patch.object(dev, 'start_user_idle', return_value=None), \
+                    mock.patch.object(dev, 'end_user_idle', return_value=None), \
+                    mock.patch.object(dev, 'doctest_crates', return_value=[]), \
+                    mock.patch.object(dev, 'run', return_value=0) as run:
+                self.assertTrue(dev.execute(check, ROOT, pathlib.Path(directory) / 'log', directory,
+                                            local=True, fast=fast))
+                for call in run.call_args_list:
+                    cmd = call.args[0]
+                    if cmd[1] == 'fmt':
+                        self.assertNotIn('--features', cmd)
+                    else:
+                        self.assertEqual(cmd[cmd.index('--features') + 1], 'butterpollo-probes/dev-probes')
+
+    def test_workstation_commands_never_select_the_whole_package_on_linux(self):
+        check = checks('rust/probes/src/workstation.rs', platform='linux')[0]['workstation']
+        for fast, nextest in ((True, False), (False, True), (False, False)):
+            with self.subTest(fast=fast, nextest=nextest), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.object(dev.sys, 'platform', 'linux'), \
+                    mock.patch.object(dev, 'host_env', return_value={}), \
+                    mock.patch.object(dev, 'has_nextest', return_value=nextest), \
+                    mock.patch.object(dev, 'run', return_value=0) as run:
+                self.assertTrue(dev.execute(check, ROOT, pathlib.Path(directory) / 'log', directory,
+                                            local=True, fast=fast))
+                commands = [call.args[0] for call in run.call_args_list]
+                expected = ['check'] if fast else ['fmt', 'clippy', 'nextest' if nextest else 'test']
+                self.assertEqual([cmd[1] for cmd in commands], expected)
+                for cmd in commands:
+                    self.assertIn('butterpollo-probes', cmd)
+                    if cmd[1] != 'fmt':
+                        self.assertEqual(cmd[cmd.index('--bin') + 1], 'workstation_probe')
+                        self.assertNotIn('--tests', cmd)
+                        self.assertNotIn('--all-targets', cmd)
+
+    def test_core_change_runs_portable_crates_and_marks_windows_only_dependants_skipped(self):
+        planned, _ = checks('rust/core/config/src/lib.rs', platform='linux')
+        self.assertEqual(
+            planned['host'].items,
+            ['butterpollo-config', 'butterpollo-input-policy', 'butterpollo-media-policy', 'butterpollo-session', 'rubylight-mcp'],
+        )
+        self.assertEqual(planned['host'].skip, '')
+        self.assertIn('host-windows', planned)
+        self.assertTrue(planned['host-windows'].skip.startswith('windows-only:'))
+        self.assertIn('butterpollo', planned['host-windows'].items)
+        self.assertIn('butterpollo-win-display', planned['host-windows'].items)
+        self.assertIn('rubylight-interop', planned['host-windows'].items)
+        self.assertNotIn('butterpollo-config', planned['host-windows'].items)
+
+    def test_local_mode_on_linux_scopes_portable_crates_only(self):
+        planned_list, _ = dev.plan(['rust/core/config/src/lib.rs'], ROOT, local=True, platform='linux')
+        planned = {c.name: c for c in planned_list}
+        self.assertEqual(planned['host'].items, ['butterpollo-config'])
+        self.assertEqual(
+            planned['host'].check_only,
+            ['butterpollo-input-policy', 'butterpollo-media-policy', 'butterpollo-session', 'rubylight-mcp'],
+        )
+        self.assertTrue(planned['host-windows'].skip.startswith('windows-only:'))
+
+    def test_windows_only_crates_and_service_are_explicitly_skipped_on_linux(self):
+        for path in (
+            'rust/windows/display/src/lib.rs',
+            'rust/host/src/main.rs',
+            'rust/probes/src/lib.rs',
+            'rust/setup/src/main.rs',
+        ):
+            with self.subTest(path=path):
+                planned, _ = checks(path, platform='linux')
+                self.assertNotIn('host', planned)
+                self.assertIn('host-windows', planned)
+                self.assertTrue(planned['host-windows'].skip.startswith('windows-only:'))
+        vk, _ = checks('rust/vulkan-layer/src/lib.rs', platform='linux')
+        self.assertEqual(vk['host'].items, ['butterpollo-vulkan-layer'])
+        self.assertEqual(vk['host'].skip, '')
+        self.assertNotIn('host-windows', vk)
+        svc, _ = checks('rust/service/src/supervisor.rs', platform='linux')
+        self.assertTrue(svc['service'].skip.startswith('windows-only:'))
+        self.assertIn('release-py', svc)
+        self.assertIn('release-py-win', svc)
+        self.assertTrue(svc['release-py-win'].skip.startswith('windows-only:'))
+        self.assertIn('test_release.py', svc['release-py-win'].items)
+        self.assertNotIn('test_release.py', svc['release-py'].items)
+        drv, _ = checks('rust/drivers/rubylight-vdisplay/src/lib.rs', platform='linux')
+        self.assertTrue(drv['drivers'].skip.startswith('windows-only:'))
+        self.assertEqual(drv['drivers'].items, ['rubylight-vdisplay'])
+
+    def test_android_gradle_plan_and_command_on_linux(self):
+        with mock.patch.object(dev, 'android_sdk_dir', return_value=None):
+            planned, _ = checks('client/app/src/test/java/com/limelight/AppViewLifecycleTest.java', platform='linux')
+            self.assertEqual(planned['app'].items, ['com.limelight.AppViewLifecycleTest'])
+            self.assertIn('Android SDK unavailable', planned['app'].skip)
+        with mock.patch.object(dev, 'android_sdk_dir', return_value=pathlib.Path('/fake/sdk')):
+            planned, _ = checks('client/app/src/test/java/com/limelight/AppViewLifecycleTest.java', platform='linux')
+            self.assertEqual(planned['app'].skip, '')
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('CI', None)
+            os.environ.pop('RUBYLIGHT_ANDROID_ALL_ABIS', None)
+            linux_cmd = dev.gradle_command(ROOT, ['com.limelight.GameQualityTest'], platform='linux')
+            self.assertEqual(linux_cmd[0], str(ROOT / 'client' / 'gradlew'))
+            self.assertNotIn('cmd', linux_cmd)
+            self.assertIn(f'-PabiFilters={dev.ANDROID_DEV_ABI}', linux_cmd)
+            self.assertIn(f'-PrustProfile={dev.ANDROID_DEV_PROFILE}', linux_cmd)
+            self.assertEqual(linux_cmd[-2:], ['--tests', 'com.limelight.GameQualityTest'])
+            win_cmd = dev.gradle_command(ROOT, ['com.limelight.GameQualityTest'], platform='win32')
+            self.assertEqual(win_cmd[:3], ['cmd', '/c', str(ROOT / 'client' / 'gradlew.bat')])
+            self.assertFalse(any(a.startswith('-PabiFilters=') for a in win_cmd))
+
+    def test_i18n_inputs_plan_and_execute_i18n_check(self):
+        for path in (
+            'rust/assets/locale/en.json',
+            'client/protocol/desktop-config/src/strings/de.jsonl',
+            'client/app/src/main/res/values/strings.xml',
+            'tools/i18n.py',
+        ):
+            with self.subTest(path=path):
+                planned, _ = checks(path, platform='linux')
+                self.assertIn('i18n', planned)
+                self.assertEqual(planned['i18n'].kind, 'i18n')
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(dev, 'run', return_value=0) as run_mock:
+            ok = dev.execute(dev.Check('i18n', 'i18n', ['tools/i18n.py check']), ROOT, pathlib.Path(td) / 'i18n.log', None)
+            self.assertTrue(ok)
+            cmd = run_mock.call_args.args[0]
+            self.assertEqual(cmd[1:], [str(ROOT / 'tools/i18n.py'), 'check'])
+
+    def test_non_windows_envs_use_pinned_toolchain_and_never_set_global_rustflags(self):
+        if os.name == 'nt':
+            self.skipTest('non-Windows env check')
+        with tempfile.TemporaryDirectory() as td:
+            base = pathlib.Path(td)
+            sdk = base / 'sdk'
+            sdk.mkdir()
+            with mock.patch.dict(os.environ, {}, clear=False), \
+                    mock.patch.object(dev, 'android_sdk_dir', return_value=sdk):
+                os.environ.pop('RUSTFLAGS', None)
+                os.environ.pop('ANDROID_HOME', None)
+                os.environ.pop('ANDROID_SDK_ROOT', None)
+                h_env = dev.host_env(base / 'h', lock_directory=base / 'locks')
+                c_env = dev.client_env(base / 'c', lock_directory=base / 'locks')
+                g_env = dev.gradle_env(lock_directory=base / 'locks', target=base / 'g')
+            channel = dev.pinned_toolchain_channel()
+            for env in (h_env, c_env, g_env):
+                self.assertEqual(env['RUSTUP_TOOLCHAIN'], channel)
+                self.assertNotEqual(env['RUSTUP_TOOLCHAIN'], dev.HOST_TOOLCHAIN)
+                self.assertNotIn('RUSTFLAGS', env)
+            self.assertEqual(g_env['ANDROID_HOME'], str(sdk))
+            self.assertEqual(g_env['ANDROID_SDK_ROOT'], str(sdk))
+
+    def test_setup_path_inputs_code_map_client_scripts_and_decky_are_planned(self):
+        # Cross-crate #[path] files compiled by rust/setup pull butterpollo-setup into host checks.
+        planned_win, _ = checks('rust/windows/io/src/net_adapter.rs', platform='win32')
+        self.assertIn('butterpollo-setup', planned_win['host'].items)
+
+        # Code maps and agent instructions run code_map.py check even in non-fast / --local mode.
+        cm, unchecked = checks('docs/code-map.md', platform='linux')
+        self.assertIn('code-map', cm)
+        self.assertEqual(unchecked, [])
+        ag, unchecked = checks('AGENTS.md', 'client/AGENTS.md', platform='linux')
+        self.assertIn('code-map', ag)
+        self.assertEqual(unchecked, [])
+        planned_sk, unchecked = dev.plan(['.agents/skills/merge-pr/SKILL.md'], ROOT, platform='linux', local=True)
+        sk = {c.name: c for c in planned_sk}
+        self.assertIn('code-map', sk)
+        self.assertIn('tools-py', sk)
+        self.assertEqual(sk['tools-py'].items, ['test_scaffold.py'])
+        self.assertEqual(unchecked, [])
+
+        # Workflow YAML and client GitHub script edits narrow tools-py to test_ci.py in --local mode.
+        for wf_path in (
+            '.github/workflows/developer-tools.yml',
+            'client/.github/workflows/release.yml',
+            'client/.github/scripts/rc.mjs',
+        ):
+            planned_wf, unchecked = dev.plan([wf_path], ROOT, platform='linux', local=True)
+            wf = {c.name: c for c in planned_wf}
+            self.assertIn('tools-py', wf, wf_path)
+            self.assertEqual(wf['tools-py'].items, ['test_ci.py'], wf_path)
+            self.assertEqual(unchecked, [], wf_path)
+
+        # client/scripts and client/decky have their own test lanes.
+        cs, _ = checks('client/scripts/play_upload.py', platform='linux')
+        self.assertIn('client-scripts', cs)
+        dk, _ = checks('client/decky/main.py', platform='linux')
+        self.assertIn('decky', dk)
+
+        # Token sources trigger generated-docs.
+        tok, _ = checks('client/design/tokens.json', platform='linux')
+        self.assertIn('generated-docs', tok)
+        self.assertIn('client/protocol/desktop-ui/src/ui/design_tokens.rs', tok['generated-docs'].items)
+        site_tok, _ = checks('rust/web/src/styles/tokens.css', platform='linux')
+        self.assertIn('generated-docs', site_tok)
+        self.assertIn('site/tokens.css', site_tok['generated-docs'].items)
 
 
 if __name__ == '__main__':

@@ -1,10 +1,10 @@
 //! Steam sync settings, game filtering, app identity, and library reconciliation.
 use super::Game;
-use crate::library;
+use crate::library::{self, AppEdit};
 use butterpollo_config::config::Config;
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
 };
 
@@ -116,7 +116,7 @@ fn excluded(id: &str, name: &str, exclusions: &[(String, String)]) -> bool {
     })
 }
 pub fn is_excluded(game: &Game, exclusions: &[(String, String)]) -> bool {
-    excluded(&game.appid.to_string(), &game.name, exclusions)
+    !exclusions.is_empty() && excluded(&game.appid.to_string(), &game.name, exclusions)
 }
 /// The games a sync keeps: every installed one, or the most recently played.
 pub fn select<'a>(games: &'a [Game], settings: &Settings, now: u64) -> Vec<&'a Game> {
@@ -285,106 +285,105 @@ pub const FALLBACK_IMAGE: &str = "./assets/steam.png";
 fn generic(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
-fn set_or_remove(app: &mut serde_json::Map<String, Value>, key: &str, value: Option<String>) {
-    match value.filter(|v| !v.is_empty()) {
-        Some(value) => {
-            app.insert(key.into(), Value::String(value));
+fn set_cover(edit: &mut AppEdit<'_>, cover: &Path) {
+    let path = generic(cover);
+    edit.set("image-path", path.as_str());
+    edit.set("steam-artwork-client-path", path);
+    edit.set("steam-artwork-client-compatible", true);
+    // Steam's own cover replaces one from SteamGridDB, and its mark goes with it.
+    edit.remove(crate::steamgriddb::COVER_FIELD);
+}
+
+/// Write a managed app's fields for `game` and report whether any changed.
+pub(super) fn update(app: &mut Value, game: &Game, source: &str, cover: Option<&Path>) -> bool {
+    let image = app["image-path"].as_str().unwrap_or("");
+    let replace_image = image.is_empty() || app["steam-artwork-client-path"] == image;
+    let mut edit = AppEdit::new(app);
+    if game.name.is_empty() {
+        edit.set("name", format!("Steam {}", game.appid));
+    } else {
+        edit.set("name", game.name.as_str());
+    }
+    edit.set("uuid", canonical_uuid(game.appid));
+    edit.set("steam-id", game.appid.to_string());
+    edit.set("steam-managed", "auto");
+    edit.set(library::SYNCED_BY, "steam");
+    edit.set("steam-source", source);
+    edit.optional_text("steam-app-type", Some(&game.app_type));
+    edit.set("cmd", launch_command_for(game));
+    edit.set("auto-detach", true);
+    edit.set("wait-all", false);
+    let artwork = game.artwork();
+    for (field, path) in [
+        ("steam-install-dir", Some(game.install_dir.as_path())),
+        ("steam-library-path", Some(game.library_path.as_path())),
+        ("steam-icon-path", game.icon_path.as_deref()),
+        ("steam-hero-path", game.hero_path.as_deref()),
+        ("steam-header-path", game.header_path.as_deref()),
+        ("steam-boxart-path", game.portrait_path.as_deref()),
+        ("steam-artwork-path", artwork),
+    ] {
+        edit.optional_text(field, path.map(generic).as_deref());
+    }
+    let format = artwork
+        .and_then(Path::extension)
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase());
+    edit.optional_text("steam-artwork-format", format.as_deref());
+    if let Some(cover) = cover {
+        set_cover(&mut edit, cover);
+    } else {
+        // Keep a cover the user chose; replace only the one this sync set.
+        edit.remove("steam-artwork-client-path");
+        edit.remove("steam-artwork-client-compatible");
+        if replace_image {
+            edit.set("image-path", FALLBACK_IMAGE);
         }
-        None => {
-            app.remove(key);
-        }
+    }
+    edit.changed()
+}
+
+/// The command this sync writes for `appid` on an app like `app` (a shortcut's 64-bit
+/// rungameid when the app is one), for the hand-over check in [`reconcile_checked`].
+fn expected_cmd(app: &Value, appid: u32) -> String {
+    if is_shortcut_app(app) {
+        format!(
+            "cmd /c start \"\" steam://rungameid/{}",
+            shortcut_rungameid(appid)
+        )
+    } else {
+        launch_command(appid)
     }
 }
-/// Write a managed app's fields for `game`; `cover` is its PNG, if any.
-pub(super) fn update(app: &mut Value, game: &Game, source: &str, cover: Option<&Path>) {
-    if !app.is_object() {
-        *app = json!({});
+/// Whether `app` was edited outside the console since this sync wrote it: its command
+/// is no longer the one the sync writes for its game, or its cover is no longer the
+/// sync's (`steam-artwork-client-path`) while still being a cover of the user's (not
+/// SteamGridDB's, which the sync may replace, and not the placeholder). Such an app is
+/// handed over ([`library::hand_over`]) instead of being rewritten or removed, as a
+/// console save hands a synced app over. An app with no command or no sync cover yet
+/// has nothing to diverge from.
+fn edited_outside(app: &Value, expected: &str) -> bool {
+    let cmd = app.get("cmd").and_then(Value::as_str).unwrap_or("");
+    if !cmd.is_empty() && cmd != expected {
+        return true;
     }
-    let fields = app.as_object_mut().unwrap();
-    let name = if game.name.is_empty() {
-        format!("Steam {}", game.appid)
-    } else {
-        game.name.clone()
-    };
-    fields.insert("name".into(), json!(name));
-    fields.insert("uuid".into(), json!(canonical_uuid(game.appid)));
-    fields.insert("steam-id".into(), json!(game.appid.to_string()));
-    fields.insert("steam-managed".into(), json!("auto"));
-    fields.insert(library::SYNCED_BY.into(), json!("steam"));
-    fields.insert("steam-source".into(), json!(source));
-    set_or_remove(fields, "steam-app-type", Some(game.app_type.clone()));
-    fields.insert("cmd".into(), json!(launch_command_for(game)));
-    fields.insert("auto-detach".into(), json!(true));
-    fields.insert("wait-all".into(), json!(false));
-    set_or_remove(
-        fields,
-        "steam-install-dir",
-        Some(generic(&game.install_dir)),
-    );
-    set_or_remove(
-        fields,
-        "steam-library-path",
-        Some(generic(&game.library_path)),
-    );
-    set_or_remove(
-        fields,
-        "steam-icon-path",
-        game.icon_path.as_deref().map(generic),
-    );
-    set_or_remove(
-        fields,
-        "steam-hero-path",
-        game.hero_path.as_deref().map(generic),
-    );
-    set_or_remove(
-        fields,
-        "steam-header-path",
-        game.header_path.as_deref().map(generic),
-    );
-    set_or_remove(
-        fields,
-        "steam-boxart-path",
-        game.portrait_path.as_deref().map(generic),
-    );
-    let artwork = game.artwork();
-    set_or_remove(fields, "steam-artwork-path", artwork.map(generic));
-    set_or_remove(
-        fields,
-        "steam-artwork-format",
-        artwork
-            .and_then(|p| p.extension())
-            .map(|e| e.to_string_lossy().to_ascii_lowercase()),
-    );
-    match cover {
-        Some(cover) => {
-            let cover = generic(cover);
-            fields.insert("steam-artwork-client-path".into(), json!(cover));
-            fields.insert("steam-artwork-client-compatible".into(), json!(true));
-            fields.insert("image-path".into(), json!(cover));
-            // Steam's own cover replaces one from SteamGridDB, and its mark goes with it.
-            fields.remove(crate::steamgriddb::COVER_FIELD);
-        }
-        None => {
-            // Keep a cover the user chose; replace only the one this sync set.
-            let previous = fields
-                .remove("steam-artwork-client-path")
-                .and_then(|v| v.as_str().map(str::to_owned));
-            fields.remove("steam-artwork-client-compatible");
-            let image = fields
-                .get("image-path")
-                .and_then(Value::as_str)
-                .unwrap_or("");
-            if image.is_empty() || previous.as_deref() == Some(image) {
-                fields.insert("image-path".into(), json!(FALLBACK_IMAGE));
-            }
-        }
-    }
+    let previous = app
+        .get("steam-artwork-client-path")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let image = app.get("image-path").and_then(Value::as_str).unwrap_or("");
+    !previous.is_empty()
+        && !image.is_empty()
+        && image != previous
+        && image != FALLBACK_IMAGE
+        && !crate::steamgriddb::fetched_cover(app)
 }
 /// Bring the Steam apps this sync owns ([`library::SYNCED_BY`]) in `apps` in line with
 /// `selected`. Every other app belongs to the user, whatever its marker or UUID: it is never
 /// renamed, changed or removed, no second app is added for its game, and only a missing
-/// Steam cover is filled in. Games in `dismissed` (`steam:<appid>`, deleted from the library)
-/// are not added. Returns whether anything changed.
+/// Steam cover is filled in. A synced app edited outside the console (its command or its
+/// cover no longer the sync's, [`edited_outside`]) is handed over to the user on the way
+/// and from then on left alone like one. Games in `dismissed` (`steam:<appid>`, deleted
+/// from the library) are not added. Returns whether anything changed.
 pub fn reconcile(
     apps: &mut Vec<Value>,
     selected: &[&Game],
@@ -412,6 +411,7 @@ pub fn reconcile_checked(
     dismissed: &[String],
     discovery: &super::Discovery,
 ) -> bool {
+    let dismissed: HashSet<&str> = dismissed.iter().map(String::as_str).collect();
     let games: Vec<&Game> = selected
         .iter()
         .copied()
@@ -419,10 +419,11 @@ pub fn reconcile_checked(
             (!g.shortcut || settings.include_shortcuts)
                 && importable(g, settings.include_tools)
                 && !is_excluded(g, &settings.exclusions)
-                && !dismissed.contains(&library::dismissed_key(
-                    library::Source::Steam,
-                    &g.appid.to_string(),
-                ))
+                && (dismissed.is_empty()
+                    || !dismissed.contains(
+                        library::dismissed_key(library::Source::Steam, &g.appid.to_string())
+                            .as_str(),
+                    ))
         })
         .collect();
     let by_id: HashMap<String, &Game> = games.iter().map(|g| (g.appid.to_string(), *g)).collect();
@@ -436,9 +437,7 @@ pub fn reconcile_checked(
     let remove_missing = settings.removes_missing();
     let mut changed = false;
     let mut seen = BTreeSet::new();
-    let mut index = 0;
-    while index < apps.len() {
-        let app = &mut apps[index];
+    apps.retain_mut(|app| {
         let steam_id = id_of(app);
         let parsed = app_id_of(app);
         if steam_id.is_empty() || !library::synced_by(app, "steam") {
@@ -455,63 +454,57 @@ pub fn reconcile_checked(
                     || (!previous.is_empty() && image == previous)
                     || crate::steamgriddb::fetched_cover(app)
                 {
-                    let before = app.clone();
-                    let cover = generic(cover);
-                    if let Some(fields) = app.as_object_mut() {
-                        fields.remove(crate::steamgriddb::COVER_FIELD);
-                    }
-                    app["image-path"] = json!(cover);
-                    app["steam-artwork-client-path"] = json!(cover);
-                    app["steam-artwork-client-compatible"] = json!(true);
-                    changed |= *app != before;
+                    let mut edit = AppEdit::new(app);
+                    set_cover(&mut edit, cover);
+                    changed |= edit.changed();
                 }
             }
-            index += 1;
-            continue;
+            return true;
         }
-        let name = app
-            .get("name")
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_owned();
-        if excluded(&steam_id, &name, &settings.exclusions)
+        let name = app.get("name").and_then(Value::as_str).unwrap_or("");
+        if excluded(&steam_id, name, &settings.exclusions)
             || seen.contains(&steam_id)
             || parsed.is_some_and(|id| users.contains(&id))
         {
-            apps.remove(index);
             changed = true;
-            continue;
+            return false;
         }
         seen.insert(steam_id.clone());
-        let before = app.clone();
         if let Some(game) = by_id.get(&steam_id) {
-            update(
-                app,
-                game,
-                source,
-                covers.get(&game.appid).map(PathBuf::as_path),
-            );
+            if edited_outside(app, &launch_command_for(game)) {
+                // A manual command or cover belongs to the user from now on.
+                library::hand_over(app, "steam");
+                changed = true;
+            } else {
+                changed |= update(
+                    app,
+                    game,
+                    source,
+                    covers.get(&game.appid).map(PathBuf::as_path),
+                );
+            }
+        } else if parsed.is_some_and(|id| edited_outside(app, &expected_cmd(app, id))) {
+            library::hand_over(app, "steam");
+            changed = true;
         } else {
             if let Some(id) = parsed {
-                app["uuid"] = json!(canonical_uuid(id));
-                app["steam-id"] = json!(id.to_string());
-                app["steam-managed"] = json!("auto");
+                let mut edit = AppEdit::new(app);
+                edit.set("uuid", canonical_uuid(id));
+                edit.set("steam-id", id.to_string());
+                edit.set("steam-managed", "auto");
+                changed |= edit.changed();
             }
             if remove_missing && discovery.allows_removal(app, parsed) {
-                apps.remove(index);
                 changed = true;
-                continue;
+                return false;
             }
         }
-        changed |= *app != before;
-        index += 1;
-    }
+        true
+    });
+    let existing_ids: HashSet<String> = apps.iter().map(id_of).collect();
     for game in games {
         let key = game.appid.to_string();
-        if seen.contains(&key)
-            || users.contains(&game.appid)
-            || apps.iter().any(|app| id_of(app) == key)
-        {
+        if seen.contains(&key) || users.contains(&game.appid) || existing_ids.contains(&key) {
             continue;
         }
         let mut app = json!({});

@@ -108,14 +108,7 @@ impl SessionThread<'_> {
             s.record_display_caps(&calibrated.to_display_caps().encode());
         }
         let timer = butterpollo_win_graphics::timing::Timer::new()?;
-        let output = s
-            .launch
-            .client
-            .extra
-            .get("output_name_override")
-            .and_then(serde_json::Value::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or(c.get("output_name", ""));
+        let output = crate::stream::config::effective_output_name(&s.launch, &c);
         if s.launch.role == Role::InputOnly {
             let monitors = butterpollo_win_io::input::on_input_desktop(
                 butterpollo_win_display::display::monitors,
@@ -220,7 +213,6 @@ impl SessionThread<'_> {
                 }
             }
         });
-        stream_preparation.report_limiter(&s.launch.warnings, &c);
         let prepared = stream_preparation.display.clone();
         if s.launch.nucleus.is_none() {
             crate::display_session::record_game_display(&h, &s.launch, &prepared);
@@ -238,7 +230,10 @@ impl SessionThread<'_> {
             };
             drop(previous);
         }
+        *s.launch.limiter_policy.lock().unwrap() = Some(prepared.framegen());
+        stream_preparation.report_limiter(&s.launch.warnings, &c);
         if let Some(scope) = Media::switch_scope(&h, &s, c, &prepared) {
+            *s.switch_scope.write().unwrap() = Some(scope.clone());
             let shared = {
                 let mut overrides = h.monitor_overrides.lock().unwrap();
                 overrides.retain(|_, state| state.strong_count() > 0);
@@ -250,15 +245,31 @@ impl SessionThread<'_> {
                     fresh
                 }
             };
-            let is_owner = s.launch.guest().is_none();
-            prepared.bind_monitor_override(shared, is_owner);
-            if is_owner {
+            let is_owner = Media::is_monitor_switch_owner(&h, &s, &prepared);
+            let owner_gen = prepared.bind_monitor_override(shared, is_owner && !s.stopping());
+            let registered = if let Some(owner_gen) = owner_gen {
                 let mut targets = h.monitor_targets.lock().unwrap();
                 targets.retain(|_, target| target.strong_count() > 0);
                 if !s.stopping() {
+                    s.monitor_switch_generation
+                        .store(owner_gen, Ordering::Release);
                     targets.insert(s.launch.id.clone(), Arc::downgrade(&prepared));
+                    true
+                } else {
+                    false
                 }
+            } else {
+                false
+            };
+            if !registered {
+                s.monitor_switch_generation.store(0, Ordering::Release);
             }
+            s.monitor_switch_eligible
+                .store(registered, Ordering::Release);
+        } else {
+            *s.switch_scope.write().unwrap() = None;
+            s.monitor_switch_generation.store(0, Ordering::Release);
+            s.monitor_switch_eligible.store(false, Ordering::Release);
         }
         let output = prepared.output();
         *s.output.write().unwrap() = output.clone();
@@ -364,7 +375,7 @@ impl SessionThread<'_> {
                 pyrowave: s.config.codec == 3,
                 packed_444: s.config.chroma_packing != 0,
                 d3d12: true,
-                preanalysis: crate::stream_focus::preanalysis(&c, s.config.ten_bit()),
+                preanalysis: butterpollo_media_policy::encoder_policy::amf_preanalysis(&c, s.config.ten_bit()),
                 support: h.focus_support(s.config.codec, s.config.ten_bit()),
             },
             &s.encoder_focus,
@@ -372,9 +383,8 @@ impl SessionThread<'_> {
             &s.launch.warnings,
         );
         // One frame a second gets QP feedback for `qp_delta`.
-        let focus_verify = c
-            .boolean("encoder_focus_verify", false)
-            .then(|| s.config.fps.max(1));
+        let focus_verify =
+            crate::stream::config::encoder_focus_verify(&c).then(|| s.config.fps.max(1));
         Ok(Some(Captured { gpu_adapter, focus_verify, focus, enhancer, capture_wake, latest }))
     }
 
@@ -420,18 +430,23 @@ impl SessionThread<'_> {
         let keyframe_loss_pacing = crate::video_send::recovery::configure(&s, &c);
         workers.keyframe_loss_memory = Some(h.configure_keyframe_loss(&s, keyframe_loss_pacing));
         let automatic_pacing = s.automatic_pacing_enabled();
+        let encrypted = s.config.encryption & 2 != 0;
         let packetizer = VideoPacketizer {
             sequence: 0,
             iv_counter: 0,
             frame: 1,
-            packet_size: s.config.packet_size,
-            fec_percent: c.integer("fec_percentage", 20).clamp(0, 100) as usize,
+            // Capped here, at construction, so every send path (the sender
+            // thread's and the inline one) sizes tunnelled packets to fit
+            // the punched path; the sender thread caps again, harmlessly.
+            packet_size: crate::video_send::tunnel_capped_packet_size(
+                s.config.packet_size,
+                encrypted,
+                s.launch.peer,
+            ),
+            fec_percent: crate::stream::config::fec_percentage(c)
+                .clamp(0, if s.config.codec == 3 { 255 } else { 80 }) as usize,
             min_fec: s.config.min_fec,
-            key: if s.config.encryption & 2 != 0 {
-                Some(s.launch.key)
-            } else {
-                None
-            },
+            key: if encrypted { Some(s.launch.key) } else { None },
         };
         // The shared video socket never refuses fragmentation: a flag set for
         // one jumbo stream would govern every stream on this socket, and a

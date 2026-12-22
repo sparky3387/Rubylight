@@ -556,7 +556,7 @@ fn {name}_defaults() {{
 """
         wire = f'Add `mod {name};` in rust/core/config/src/config/tests.rs'
     elif suite == 'interop':
-        rel = f'tests/interop/tests/{name}.rs'
+        rel = f'tests/interop/tests/stream_interop/{name}.rs'
         src = f"""//! {doc}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -564,7 +564,11 @@ async fn {name}_interop_scenario() {{
     // Wire host + nightjar-core in-process interop assertion here.
 }}
 """
-        wire = f'Run with `python tools/dev.py cargo -- test -p rubylight-interop --test {name} --locked`'
+        wire = (
+            f'Add `#[path = "stream_interop/{name}.rs"] mod {name};` in tests/interop/tests/stream_interop.rs '
+            f'(or place under api_interop/ and add `#[path = "api_interop/{name}.rs"] mod {name};` in api_interop.rs) and run '
+            f'`python tools/dev.py cargo -- test -p rubylight-interop --test stream_interop --locked`'
+        )
     else:
         raise ValueError(f'unsupported suite: {suite!r}')
     return {rel: src}, [wire]

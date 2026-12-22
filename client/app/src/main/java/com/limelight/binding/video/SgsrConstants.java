@@ -1,5 +1,9 @@
 package com.limelight.binding.video;
 
+/**
+ * Computes Qualcomm Snapdragon Game Super Resolution 1 viewport and edge-sharpness uniforms for
+ * the GPU upscaler shaders.
+ */
 final class SgsrConstants {
     static float[] viewport(int width, int height) {
         if (width <= 0 || height <= 0) throw new IllegalArgumentException("Invalid SGSR dimensions");

@@ -1,3 +1,5 @@
+//! Host HTTPS serverinfo, link bandwidth, and PyroWave UDP pace probing endpoints.
+
 use super::{
     Error, Feature, HostClient, MAX_XML_RESPONSE_BYTES, SHORT_CONNECT_TIMEOUT, ServerInfo, pace,
     transport, xml,
@@ -215,22 +217,7 @@ impl HostClient {
             ));
         }
         let tls = self.tls()?;
-        let (socket, dual) = match Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
-            Ok(socket) if socket.set_only_v6(false).is_ok() => (socket, true),
-            _ => (
-                Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?,
-                false,
-            ),
-        };
-        socket.set_recv_buffer_size(8 * 1024 * 1024)?;
-        socket.bind(
-            &if dual { "[::]:0" } else { "0.0.0.0:0" }
-                .parse::<SocketAddr>()
-                .unwrap()
-                .into(),
-        )?;
-        let socket: UdpSocket = socket.into();
-        socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+        let (socket, dual) = open_probe_udp_socket()?;
         let token = transport::random_uuid().replace('-', "");
         let query = format!(
             "kbps={kbps}&port={}&packetsize={packet_size}&token={token}&handshake=1&fps={fps}&pacekbps={pace_kbps}",
@@ -312,6 +299,68 @@ impl HostClient {
             Ok(result)
         })
     }
+}
+
+const PROBE_RECV_BUFFER: usize = 8 * 1024 * 1024;
+const RCV_BUFFER_SIZE_MIN: usize = 32_767;
+const RCV_BUFFER_SIZE_STEP: usize = 16_384;
+
+/// Requests `target` receive buffer bytes, stepping down by exponential halving and binary
+/// search so platforms with a smaller socket buffer cap (e.g. macOS/iOS `ENOBUFS` on 8 MiB)
+/// receive the largest accepted buffer instead of failing.
+fn set_recv_buffer_with(
+    target: usize,
+    mut try_set: impl FnMut(usize) -> std::io::Result<()>,
+) -> Option<usize> {
+    if target == 0 {
+        return None;
+    }
+    if try_set(target).is_ok() {
+        return Some(target);
+    }
+    if target <= RCV_BUFFER_SIZE_MIN {
+        return None;
+    }
+    let mut high = target;
+    let mut low = (target / 2).max(RCV_BUFFER_SIZE_MIN);
+    while try_set(low).is_err() {
+        if low <= RCV_BUFFER_SIZE_MIN {
+            return None;
+        }
+        high = low;
+        low = (low / 2).max(RCV_BUFFER_SIZE_MIN);
+    }
+    while high.saturating_sub(low) > RCV_BUFFER_SIZE_STEP {
+        let mid = low + (high - low) / 2;
+        let aligned = (mid / RCV_BUFFER_SIZE_STEP) * RCV_BUFFER_SIZE_STEP;
+        let probe = if aligned > low { aligned } else { mid };
+        if try_set(probe).is_ok() {
+            low = probe;
+        } else {
+            high = probe;
+        }
+    }
+    Some(low)
+}
+
+fn open_probe_udp_socket() -> std::io::Result<(UdpSocket, bool)> {
+    let (socket, dual) = match Socket::new(Domain::IPV6, Type::DGRAM, Some(Protocol::UDP)) {
+        Ok(socket) if socket.set_only_v6(false).is_ok() => (socket, true),
+        _ => (
+            Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?,
+            false,
+        ),
+    };
+    set_recv_buffer_with(PROBE_RECV_BUFFER, |size| socket.set_recv_buffer_size(size));
+    socket.bind(
+        &if dual { "[::]:0" } else { "0.0.0.0:0" }
+            .parse::<SocketAddr>()
+            .unwrap()
+            .into(),
+    )?;
+    let socket: UdpSocket = socket.into();
+    socket.set_read_timeout(Some(Duration::from_millis(100)))?;
+    Ok((socket, dual))
 }
 
 /// What [`HostClient::probe_link`] asks for: the host's largest probe, so a fast link is past TCP's
@@ -546,5 +595,38 @@ mod tests {
             !jumbo_probe_passes(&invalid, Some(&measured(0.0))),
             "a jumbo probe the host did not send is no pass"
         );
+    }
+
+    #[test]
+    fn probe_recv_buffer_steps_down_on_enobufs_and_survives_refusal() {
+        // Simulate macOS/iOS `kern.ipc.maxsockbuf` effective SO_RCVBUF ceiling (~7.1 MiB) and
+        // tighter sandbox caps: must converge just below the cap in <= 18 calls without failing.
+        for cap in [7_400_000usize, 2_000_000, 262_144, RCV_BUFFER_SIZE_MIN] {
+            let mut calls = 0usize;
+            let granted = set_recv_buffer_with(PROBE_RECV_BUFFER, |size| {
+                calls += 1;
+                if size <= cap {
+                    Ok(())
+                } else {
+                    Err(std::io::Error::from_raw_os_error(55))
+                }
+            })
+            .expect("cap >= min should yield a granted size");
+            assert!(calls <= 18, "cap {cap}: took {calls} calls");
+            assert!(
+                granted <= cap && cap - granted <= RCV_BUFFER_SIZE_STEP,
+                "cap {cap}: granted {granted} outside step tolerance"
+            );
+        }
+
+        // Even total ENOBUFS refusal down to the floor falls back to OS defaults cleanly.
+        let refused = set_recv_buffer_with(PROBE_RECV_BUFFER, |_| {
+            Err(std::io::Error::from_raw_os_error(55))
+        });
+        assert_eq!(refused, None);
+
+        // Real probe socket creation succeeds on the current OS without failing on SO_RCVBUF.
+        let (socket, _) = open_probe_udp_socket().expect("open_probe_udp_socket");
+        assert!(socket.local_addr().unwrap().port() > 0);
     }
 }

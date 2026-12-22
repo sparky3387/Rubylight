@@ -94,6 +94,8 @@ async fn a_new_console_password_revokes_the_api_tokens() {
         .method("POST")
         .uri("/api/password")
         .header("Content-Type", "application/json")
+        .header("Cookie", "__Host-apollo_anon_csrf=anon-token")
+        .header("X-CSRF-Token", "anon-token")
         .body(Body::from(
             json!({"newUsername": "user", "newPassword": "new-pass", "confirmNewPassword": "new-pass"})
                 .to_string(),
@@ -276,6 +278,8 @@ async fn login_and_basic_auth_rehash_legacy_credentials_on_signin() {
                 .method("POST")
                 .uri("/api/auth/login")
                 .header(header::CONTENT_TYPE, "application/json")
+                .header("Cookie", "__Host-apollo_anon_csrf=anon-token")
+                .header("X-CSRF-Token", "anon-token")
                 .body(Body::from(
                     json!({"username": "user", "password": "password1", "remember_me": false})
                         .to_string(),
@@ -536,12 +540,16 @@ async fn a_first_password_through_a_proxy_on_this_pc_is_refused() {
         assert_eq!(response.status(), StatusCode::FORBIDDEN, "{proxied:?}");
         assert!(f.host.credentials.read().unwrap().is_none(), "{proxied:?}");
     }
-    // A browser on this PC still sets it.
+    // A browser on this PC still sets it, with the anonymous CSRF pair.
     let response = console_request(
         &f,
         "POST",
         "/api/password",
-        &[("Host", "localhost:47984")],
+        &[
+            ("Host", "localhost:47984"),
+            ("Cookie", "__Host-apollo_anon_csrf=anon-token"),
+            ("X-CSRF-Token", "anon-token"),
+        ],
         Some(password),
     )
     .await;
@@ -557,7 +565,10 @@ async fn a_cookie_refresh_needs_the_pages_csrf_token() {
         &f,
         "POST",
         "/api/auth/login",
-        &[],
+        &[
+            ("Cookie", "__Host-apollo_anon_csrf=anon-token"),
+            ("X-CSRF-Token", "anon-token"),
+        ],
         Some(json!({"username": "user", "password": "password1"})),
     )
     .await;
@@ -665,6 +676,146 @@ async fn api_tokens_reach_neither_the_password_nor_the_file_picker() {
     );
     let response = console_request(&f, "GET", "/api/apps", &headers, None).await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn login_and_first_password_fail_closed_without_the_anonymous_csrf_cookie() {
+    let f = butterpollo_stream::state::test_support::Fixture::new();
+    signed_up(&f);
+    let login = json!({"username": "user", "password": "password1"});
+    // No anonymous cookie at all: refused even with the right credentials, as a
+    // cross-site form would arrive.
+    let response = console_request(&f, "POST", "/api/auth/login", &[], Some(login.clone())).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    // A token that does not match the cookie is refused too.
+    let response = console_request(
+        &f,
+        "POST",
+        "/api/auth/login",
+        &[
+            ("Cookie", "__Host-apollo_anon_csrf=anon-token"),
+            ("X-CSRF-Token", "wrong-token"),
+        ],
+        Some(login.clone()),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    // The matching pair `/api/csrf-token` hands the sign-in page works.
+    let response = console_request(
+        &f,
+        "POST",
+        "/api/auth/login",
+        &[
+            ("Cookie", "__Host-apollo_anon_csrf=anon-token"),
+            ("X-CSRF-Token", "anon-token"),
+        ],
+        Some(login),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Setting the first password fails closed the same way, and sets nothing.
+    let f = butterpollo_stream::state::test_support::Fixture::new();
+    let password =
+        json!({"newUsername": "user", "newPassword": "new-pass", "confirmNewPassword": "new-pass"});
+    let response = console_request(&f, "POST", "/api/password", &[], Some(password.clone())).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(f.host.credentials.read().unwrap().is_none());
+    let response = console_request(
+        &f,
+        "POST",
+        "/api/password",
+        &[
+            ("Cookie", "__Host-apollo_anon_csrf=anon-token"),
+            ("X-CSRF-Token", "anon-token"),
+        ],
+        Some(password),
+    )
+    .await;
+    crate::test_support::value(response, StatusCode::OK).await;
+    assert!(f.host.credentials.read().unwrap().is_some());
+}
+
+#[tokio::test]
+async fn api_tokens_cannot_enroll_devices() {
+    let f = butterpollo_stream::state::test_support::Fixture::new();
+    signed_up(&f);
+    let scope = |path: &str| crypto_auth::Scope {
+        path: path.into(),
+        methods: vec!["POST".into()],
+    };
+    let (secret, token) = crypto_auth::issue(
+        "user".into(),
+        vec![
+            scope("/api/pin"),
+            scope("/api/otp"),
+            scope("/api/pairing/qr"),
+        ],
+        &token_catalog(),
+    )
+    .unwrap();
+    f.host.aliases.lock().unwrap()["root"]["api_tokens"] = json!([token]);
+    let bearer = format!("Bearer {secret}");
+    for path in ["/api/pin", "/api/otp", "/api/pairing/qr"] {
+        let response = console_request(
+            &f,
+            "POST",
+            path,
+            &[("Authorization", bearer.as_str())],
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+    }
+    // The catalogue still lists the scopes, flagged session-only for the console.
+    assert!(tokens::SESSION_ONLY.contains(&"/api/pin"));
+    assert!(tokens::SESSION_ONLY.contains(&"/api/clients/pending/deny"));
+    assert_eq!(tokens::SESSION_ONLY.len(), 4);
+}
+
+#[tokio::test]
+async fn guard_rejects_malformed_and_duplicate_origin_headers() {
+    use axum::{
+        Extension,
+        body::Body,
+        http::{HeaderValue, Request, header},
+    };
+    use base64::Engine;
+    use tower::ServiceExt;
+
+    let f = butterpollo_stream::state::test_support::Fixture::new();
+    signed_up(&f);
+    let basic = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("user:password1")
+    );
+    let send = |origins: Vec<HeaderValue>| {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/apps/close")
+            .header(header::AUTHORIZATION, &basic)
+            .header(header::HOST, "127.0.0.1:47990")
+            .header(header::CONTENT_TYPE, "application/json");
+        for origin in origins {
+            req = req.header(header::ORIGIN, origin);
+        }
+        router(f.host.clone())
+            .layer(Extension(f.connection(true)))
+            .oneshot(req.body(Body::from("{}")).unwrap())
+    };
+
+    let bad_utf8 = send(vec![HeaderValue::from_bytes(b"\xff").unwrap()])
+        .await
+        .unwrap();
+    assert_eq!(bad_utf8.status(), StatusCode::FORBIDDEN);
+
+    let duplicate = send(vec![
+        HeaderValue::from_static("https://127.0.0.1:47990"),
+        HeaderValue::from_static("https://evil.example"),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(duplicate.status(), StatusCode::FORBIDDEN);
 }
 
 mod regressions;

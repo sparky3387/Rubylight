@@ -1,5 +1,9 @@
 package com.limelight.utils;
 
+/**
+ * Mutable 2D float vector caching its Euclidean magnitude and providing normalization and scalar
+ * multiplication for touch/stick math.
+ */
 public class Vector2d {
     private float x;
     private float y;
@@ -19,14 +23,6 @@ public class Vector2d {
     
     public double getMagnitude() {
         return magnitude;
-    }
-    
-    public void getNormalized(Vector2d vector) {
-        vector.initialize((float)(x / magnitude), (float)(y / magnitude));
-    }
-    
-    public void scalarMultiply(double factor) {
-        initialize((float)(x * factor), (float)(y * factor));
     }
     
     public void setX(float x) {

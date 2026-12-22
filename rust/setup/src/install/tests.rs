@@ -110,8 +110,8 @@ fn replacing_stays_as_it_was_and_side_by_side_touches_only_rubylight() {
     for service in OLD_SERVICES {
         assert!(!keeping.stop.contains(&service), "{service}");
     }
-    assert_eq!(HOST_PROCESSES[..4], OWN_PROCESSES);
-    for other in &HOST_PROCESSES[4..] {
+    assert_eq!(HOST_PROCESSES[..5], OWN_PROCESSES);
+    for other in &HOST_PROCESSES[5..] {
         assert!(!keeping.end.contains(other), "{other}");
     }
 }
@@ -144,9 +144,17 @@ fn a_full_installation_gates_each_removal_on_the_plan() {
     ] {
         assert!(!code.contains(ungated), "{ungated}");
     }
-    assert!(code.contains(
-        "let previous = if side_by_side {\n        None\n    } else {\n        migration_source("
-    ));
+    let at = |text: &str| code.find(text).unwrap_or_else(|| panic!("{text}"));
+    // Side-by-side yields no previous host; the else branch reaches the
+    // migration source, with any journal recovery interleaved before it.
+    assert!(code.contains("let previous = if side_by_side {\n        None\n    } else {"));
+    let previous_at = at("let previous = if side_by_side {");
+    let migration_at = at("migration_source(&found, &profile, &install)?");
+    assert!(previous_at < migration_at);
+    assert!(
+        !code[previous_at..migration_at].contains("};"),
+        "migration_source must stay inside the else branch"
+    );
     // Recorded before the service in both: an update heals a lost record,
     // and a new installation's driver steps read it.
     assert_eq!(
@@ -156,7 +164,6 @@ fn a_full_installation_gates_each_removal_on_the_plan() {
     );
     // Before anything is stopped or written, on every path but an update
     // in place: a move returns early, and took the folder unchecked.
-    let at = |text: &str| code.find(text).unwrap_or_else(|| panic!("{text}"));
     let guard = at("outside_other_hosts(&found, &install)?;");
     assert!(guard < at("if let Target::Move(old) = &target {"));
     assert!(guard > at("let updating = target == Target::InPlace;"));
@@ -522,11 +529,27 @@ fn setup_refuses_streams_pending_connections_and_apps() {
         );
         assert_eq!(check_idle(&response).is_ok(), counts == [0, 0, 0]);
     }
-    // Older hosts, and a Rust host asked on its LAN bind_address, cannot
-    // say; they are stopped as before rather than blocking setup forever.
+    // A non-Rust host (no RustHostVersion) cannot say and is stopped as
+    // before; a Rust host asked on its LAN bind_address blanks its
+    // counts, which may mean a stream, so it is refused as busy.
     assert!(check_idle("<state>SUNSHINE_SERVER_FREE</state>").is_ok());
-    assert!(check_idle("<RustHostVersion>2.0.0-rc.21</RustHostVersion><RustHostSessionCount></RustHostSessionCount><RustHostPendingSessionCount></RustHostPendingSessionCount><RustHostApplicationActive></RustHostApplicationActive>").is_ok());
+    assert!(check_idle("<RustHostVersion>2.0.0-rc.21</RustHostVersion><RustHostSessionCount></RustHostSessionCount><RustHostPendingSessionCount></RustHostPendingSessionCount><RustHostApplicationActive></RustHostApplicationActive>").is_err());
+    assert!(
+        check_idle(
+            "<state>SUNSHINE_SERVER_FREE</state><RustHostSessionCount></RustHostSessionCount>"
+        )
+        .is_ok()
+    );
     assert!(check_idle("").is_ok());
+    // Positive idle answers still pass, and the reported version parses.
+    assert!(check_idle("<RustHostVersion>2.0.0</RustHostVersion><RustHostSessionCount>0</RustHostSessionCount><RustHostPendingSessionCount>0</RustHostPendingSessionCount><RustHostApplicationActive>0</RustHostApplicationActive>").is_ok());
+    assert_eq!(
+        rust_host_version_in("<RustHostVersion> 3.1.0 </RustHostVersion>"),
+        Some("3.1.0".to_owned())
+    );
+    assert_eq!(rust_host_version_in("<state>FREE</state>"), None);
+    assert!(is_rust_host("<RustHostVersion>3.1.0</RustHostVersion>"));
+    assert!(!is_rust_host("<state>FREE</state>"));
 }
 #[test]
 fn a_stopped_or_unresponsive_host_does_not_block_setup() -> Result<()> {
@@ -687,7 +710,10 @@ fn side_by_side_profile_prep_runs_after_idle_check_and_restores_earlier_profile_
     assert!(at("ensure_idle(") < at("prepare_side_by_side_profile("));
     assert!(at("stop_running(") < at("prepare_side_by_side_profile("));
     assert!(at("system::kill(plan.end);") < at("prepare_side_by_side_profile("));
-    assert!(at("crate::update::recover(&profile)?;") < at("prepare_side_by_side_profile("));
+    assert!(
+        at("crate::update::recover_for(&profile, &install)?;")
+            < at("prepare_side_by_side_profile(")
+    );
     assert!(at("undo_profile_on_error(") < at("prepare_side_by_side_profile("));
     assert!(at("system::prune_pending_renames(&install);") < at("copy_package("));
     Ok(())

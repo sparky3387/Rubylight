@@ -110,7 +110,11 @@ fn main() -> anyhow::Result<()> {
     };
     let _com = ComGuard::new()?;
     let _priority = Priority::new();
-    let device = Device::new("")?;
+    let device = Device::new_adapter(
+        "",
+        tuning.get("adapter_name", ""),
+        tuning.get("adapter_pnp_id", ""),
+    )?;
     let pixels = source_width as usize * source_height as usize;
     // HDR input is FFmpeg's planar linear-light gbrpf32le with SDR white at
     // 1.0; the capture format is scRGB FP16, where 1.0 is 80 nits. Scaling

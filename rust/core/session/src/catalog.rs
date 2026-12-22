@@ -301,22 +301,28 @@ pub fn assign(apps: &mut [App], document: &mut Value, assets: &Path) -> Result<(
 /// Previous reorder semantics: ignore unknown/duplicate IDs, then append every
 /// application omitted by the caller in its existing relative order.
 pub fn reorder(apps: &[App], order: &[Value]) -> Vec<App> {
-    let mut moved = std::collections::BTreeSet::new();
+    let mut by_uuid: std::collections::HashMap<&str, Vec<usize>> =
+        std::collections::HashMap::with_capacity(apps.len());
+    for (index, app) in apps.iter().enumerate().rev() {
+        if let Some(id) = app.extra.get("uuid").and_then(Value::as_str) {
+            by_uuid.entry(id).or_default().push(index);
+        }
+    }
+    let mut moved = vec![false; apps.len()];
     let mut next = Vec::with_capacity(apps.len());
     for id in order.iter().filter_map(Value::as_str) {
-        if let Some((index, app)) = apps.iter().enumerate().find(|(index, app)| {
-            !moved.contains(index) && app.extra.get("uuid").and_then(Value::as_str) == Some(id)
-        }) {
-            moved.insert(index);
+        if let Some(indices) = by_uuid.get_mut(id)
+            && let Some(index) = indices.pop()
+        {
+            moved[index] = true;
+            next.push(apps[index].clone());
+        }
+    }
+    for (index, app) in apps.iter().enumerate() {
+        if !moved[index] {
             next.push(app.clone());
         }
     }
-    next.extend(
-        apps.iter()
-            .enumerate()
-            .filter(|(index, _)| !moved.contains(index))
-            .map(|(_, app)| app.clone()),
-    );
     next
 }
 #[cfg(test)]

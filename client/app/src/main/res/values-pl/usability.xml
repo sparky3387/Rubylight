@@ -17,13 +17,13 @@
     <string name="startup_app_minimized">Aplikacja jest zminimalizowana. Przywróć ją na komputerze albo zamknij sesję i uruchom ją ponownie.</string>
     <string name="startup_quit_failed">Nie udało się zamknąć poprzedniej sesji. Zakończ ją na komputerze i spróbuj ponownie.</string>
     <string name="startup_launch_failed">Nie udało się uruchomić aplikacji. Sprawdź, czy otwiera się na komputerze, a potem spróbuj ponownie.</string>
-    <string name="applist_permission_required">To urządzenie nie może wyświetlać listy aplikacji. Zezwól temu urządzeniu na listę aplikacji w interfejsie WWW komputera. Biblioteka odświeży się automatycznie.</string>
-    <string name="applist_load_failed">Nie udało się wczytać aplikacji komputera. Sprawdź jego aplikację do strumieniowania i uprawnienie tego urządzenia do listy aplikacji w ustawieniach lub interfejsie WWW komputera. Ponawianie automatyczne.</string>
+    <string name="applist_permission_required">W aplikacji do strumieniowania na komputerze zezwól temu urządzeniu na wyświetlanie listy aplikacji, a następnie odśwież ją tutaj.</string>
+    <string name="applist_load_failed">Nie udało się wczytać biblioteki. Sprawdź aplikację do strumieniowania i połączenie komputera, a następnie spróbuj ponownie.</string>
     <string name="host_profile_unsaved_title">Zapisać ustawienia strumienia?</string>
     <string name="host_profile_unsaved_message">Zmiany ustawień strumienia tego komputera nie zostały zapisane. Tryb ekranu potwierdzony w jego własnym oknie jest zapisywany osobno.</string>
     <string name="host_profile_discard">Odrzuć zmiany</string>
     <string name="preset_replace_settings">Rozdzielczość, liczba klatek, szybkość transmisji, tempo klatek, skalowanie, VRR i ustawienia wydajności zostaną zastąpione wartościami tego profilu. Wybór kodeka i HDR pozostanie bez zmian.</string>
-    <string name="pair_otp_incorrect_pin">Kod PIN odrzucony. Wygeneruj nowy jednorazowy kod PIN w interfejsie WWW komputera i sprawdź hasło.</string>
+    <string name="pair_otp_incorrect_pin">Odrzucono PIN. Wygeneruj nowy jednorazowy PIN na tym komputerze i wprowadź go wraz z pasującym hasłem.</string>
     <string name="pc_accessibility_actions">Działania komputera</string>
     <string name="app_details">Nazwa: %1$s\nObsługa HDR: %2$s\nID aplikacji: %3$d</string>
     <string name="app_hdr_unknown">Nieznana</string>

@@ -2,7 +2,7 @@
 
 [Nightjar docs](index.md) › [Get started](index.md#get-started)
 
-Each Nightjar installation pairs with a PC's host once. Pairing exchanges certificates; afterwards the host recognizes the installation by its client certificate, and Nightjar recognizes the PC by the host's certificate. The steps are the same on Android and on Nightjar for Windows and Linux unless a step names one of them.
+Pair Nightjar once on each device. If you're at the PC, start with the [four-digit PIN](#pin-flow). If you're setting up a TV across the room, [approve it from a paired device](#approve-from-a-paired-device). Pairing exchanges certificates so both devices recognize each other the next time they connect.
 
 | Method | Host support | Who enters what |
 | --- | --- | --- |
@@ -21,13 +21,14 @@ Discovery does not cross guest networks, VLANs or VPNs. Add the PC by its addres
 
 ## PIN flow
 
-1. Select the unpaired PC in Nightjar.
-2. Keep the pairing panel open: it shows the PIN in large digits, says where to type it and waits for the PC. A failed pairing says why on the same panel (on the desktop with **Try again**).
-3. Enter the PIN in the host's web UI or settings on the PC.
-4. Wait for Nightjar to report success, then open the PC's library.
-5. If the host grants permissions per device, enable this device and set its permissions there.
+1. In Nightjar, select your PC and choose **Pair**. Leave the four digits on screen.
+2. On the PC, open the streaming app. In Rubylight, sign in to the console and choose **Review in Devices** on the pairing request. You can also open **Devices → Use PIN**. Other hosts may put pairing in their settings. Nightjar shows the Devices instructions when the PC advertises that it supports them.
+3. Check that the request is from your device. Enter the PIN you see in Nightjar and choose **Pair device**. If several devices are waiting, select the right request first.
+4. Wait for Nightjar to confirm the pairing, then open the PC's library. If a game is already running, use **Resume** to return to it.
 
-Cancel a pairing attempt before starting another. If the host rejects a PIN, finish or cancel any pending request in the host's web UI and try again with a new PIN. A host that refuses pairing while a game is streaming must end that session first.
+**Still waiting for confirmation?** Leave Nightjar open and use **Check again** on the PC. If Nightjar reports a rejected or expired PIN, cancel the pending attempt and start again on that device. Use only the new digits. If the PC refuses pairing during a stream, wait until that stream ends.
+
+Rubylight lists approved devices in **Devices**. Review the permissions there if a game or an action is missing. **Workstations → Device access** controls Work access separately. Saving that permission alone does not start a workstation or make an unsupported PC ready.
 
 ## Approve from a paired device
 
@@ -43,7 +44,11 @@ This needs **Approve new devices** on the approving device, or Host control. The
 
 ## Host-generated one-time PIN
 
-Create a one-time PIN and passphrase in the host's web UI. In Nightjar, open the PC's options (on Android, long-press the PC) and choose **Pair with one-time PIN**. Enter the four-digit PIN and the passphrase, which has at least four characters. The PIN expires after three minutes; generate a new one after that.
+1. Open **Devices → Other ways to pair** in Rubylight, or the one-time PIN settings in your host.
+2. Choose a passphrase of at least four characters and select **Create PIN**.
+3. In Nightjar, open the PC's options (long-press the PC on Android) and choose **Pair with one-time PIN**. Enter the four digits and the same passphrase.
+
+The PIN expires in three minutes. Create a fresh PIN if you change the passphrase, device name or permissions. A previously issued PIN may still work until it expires.
 
 ## Pair with a QR code
 

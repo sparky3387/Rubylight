@@ -8,7 +8,8 @@
 
 use super::calibrate::MAX_LAG_US;
 use super::rls::{
-    COLD_CHUNKS, LAMBDA_MAX, LAMBDA_MIN, LOCK_FIT, REFIT_MARGIN, REFIT_SHARE, RlsFit, UNLOCK_FIT,
+    COLD_CHUNKS, Kind, LAMBDA_MAX, LAMBDA_MIN, LOCK_FIT, REFIT_MARGIN, REFIT_SHARE, RlsFit,
+    UNLOCK_FIT,
 };
 
 /// Candidate lag step (microseconds) for the joint grid: 0..=200 ms in 8 ms steps (26 lags).
@@ -80,37 +81,164 @@ impl Default for JointAxis {
     }
 }
 
+/// Whether any candidate saw excitation in this chunk on this axis or only on the orthogonal axis.
+#[derive(Clone, Copy)]
+enum Excitation {
+    None,
+    ThisAxis,
+    OtherAxis,
+}
+
+impl Excitation {
+    fn for_axis(any_excited: [bool; 2], axis: usize) -> Self {
+        if any_excited[axis] {
+            Self::ThisAxis
+        } else if any_excited[1 - axis] {
+            Self::OtherAxis
+        } else {
+            Self::None
+        }
+    }
+}
+
 impl JointAxis {
-    fn update(&mut self, us: f64, ug: f64, m: f64, lambda: f64) {
+    fn update(&mut self, us: f64, ug: f64, m: f64, lambda: f64, excitation: Excitation) {
+        if !us.is_finite() || !ug.is_finite() || !m.is_finite() {
+            return;
+        }
+        let s_excited = us.abs() > Kind::Stick.excitation_deadband();
+        let g_excited = ug.abs() > Kind::Gyro.excitation_deadband();
+        let us = if s_excited { us } else { 0.0 };
+        let ug = if g_excited { ug } else { 0.0 };
+
+        if !s_excited && !g_excited {
+            if m.abs() > NOISE {
+                match excitation {
+                    Excitation::ThisAxis => {
+                        // Another lag or curve on this same axis is excited while this candidate
+                        // sees no excitation and non-trivial motion: freeze `(g, P)` against
+                        // covariance windup, while forgetting stale evidence and recording the
+                        // unexplained `m²`.
+                        self.s_ss *= lambda;
+                        self.s_gg *= lambda;
+                        self.s_sg *= lambda;
+                        self.s_sm *= lambda;
+                        self.s_gm *= lambda;
+                        self.s_mm = lambda * self.s_mm + m * m;
+                        self.input_s *= lambda;
+                        self.input_g *= lambda;
+                        self.chunks_s *= lambda;
+                        self.chunks_g *= lambda;
+                    }
+                    Excitation::OtherAxis => {
+                        // Only the orthogonal axis is excited while this axis has zero input
+                        // everywhere in this chunk and non-trivial motion: preserve any learned
+                        // regressor Gram matrix / evidence and forget only the orthogonal residual
+                        // subspace `R`, keeping PSD `residual(g_s, g_g) >= 0` while accumulating
+                        // `m²`.
+                        let energy = self.s_ss * self.s_gg;
+                        let det = self.s_ss * self.s_gg - self.s_sg * self.s_sg;
+                        let explained = if energy > 1e-18 && det > energy * 1e-12 {
+                            let num = self.s_gg * self.s_sm * self.s_sm
+                                - 2.0 * self.s_sg * self.s_sm * self.s_gm
+                                + self.s_ss * self.s_gm * self.s_gm;
+                            (num / det).clamp(0.0, self.s_mm)
+                        } else if self.s_ss > 1e-18 {
+                            (self.s_sm * self.s_sm / self.s_ss).clamp(0.0, self.s_mm)
+                        } else if self.s_gg > 1e-18 {
+                            (self.s_gm * self.s_gm / self.s_gg).clamp(0.0, self.s_mm)
+                        } else {
+                            0.0
+                        };
+                        let residual = (self.s_mm - explained).max(0.0);
+                        self.s_mm = explained + lambda * residual + m * m;
+                    }
+                    Excitation::None => {}
+                }
+            }
+            return;
+        }
+
+        // Kulhavy directional forgetting: forget only along the excited regressor direction
+        // `phi = [us, ug]`, preserving covariance in the orthogonal subspace so stick-only
+        // motion never winds up gyro covariance (and vice versa).
         let pu0 = self.p00 * us + self.p01 * ug;
         let pu1 = self.p01 * us + self.p11 * ug;
-        let denom = lambda + us * pu0 + ug * pu1;
-        if denom > 1e-18 && denom.is_finite() {
+        let r = us * pu0 + ug * pu1;
+        let denom = lambda + r;
+        if r > 1e-18 && denom > 1e-18 && denom.is_finite() {
             let k0 = pu0 / denom;
             let k1 = pu1 / denom;
             let err = m - (self.g_s * us + self.g_g * ug);
             self.g_s += k0 * err;
             self.g_g += k1 * err;
-            let p00 = ((self.p00 - k0 * pu0) / lambda).clamp(0.0, P_STICK);
-            let p11 = ((self.p11 - k1 * pu1) / lambda).clamp(0.0, P_GYRO);
+            let inv_sqrt_r = 1.0 / r.sqrt();
+            let q0 = pu0 * inv_sqrt_r;
+            let q1 = pu1 * inv_sqrt_r;
+            let scale = (1.0 - lambda - r) / denom;
+            let p00 = (self.p00 + scale * q0 * q0).clamp(0.0, P_STICK);
+            let p11 = (self.p11 + scale * q1 * q1).clamp(0.0, P_GYRO);
             let cap01 = (p00 * p11).sqrt();
-            let p01 = ((self.p01 - k0 * pu1) / lambda).clamp(-cap01, cap01);
+            let p01 = (self.p01 + scale * q0 * q1).clamp(-cap01, cap01);
             if p00.is_finite() && p01.is_finite() && p11.is_finite() {
                 self.p00 = p00;
                 self.p01 = p01;
                 self.p11 = p11;
             }
         }
-        self.s_ss = lambda * self.s_ss + us * us;
-        self.s_gg = lambda * self.s_gg + ug * ug;
-        self.s_sg = lambda * self.s_sg + us * ug;
-        self.s_sm = lambda * self.s_sm + us * m;
-        self.s_gm = lambda * self.s_gm + ug * m;
-        self.s_mm = lambda * self.s_mm + m * m;
-        self.input_s = lambda * self.input_s + us.abs();
-        self.input_g = lambda * self.input_g + ug.abs();
-        self.chunks_s = lambda * self.chunks_s + f64::from(u8::from(us != 0.0));
-        self.chunks_g = lambda * self.chunks_g + f64::from(u8::from(ug != 0.0));
+
+        // Directional Gram-matrix forgetting: when only one channel is excited, keep the
+        // rank-1 Schur projection along the unexcited channel at weight 1 so its energy and
+        // input/chunk evidence do not decay while preserving PSD residual non-negativity.
+        match (s_excited, g_excited) {
+            (true, true) => {
+                self.s_ss = lambda * self.s_ss + us * us;
+                self.s_gg = lambda * self.s_gg + ug * ug;
+                self.s_sg = lambda * self.s_sg + us * ug;
+                self.s_sm = lambda * self.s_sm + us * m;
+                self.s_gm = lambda * self.s_gm + ug * m;
+                self.s_mm = lambda * self.s_mm + m * m;
+                self.input_s = lambda * self.input_s + us.abs();
+                self.input_g = lambda * self.input_g + ug.abs();
+                self.chunks_s = lambda * self.chunks_s + 1.0;
+                self.chunks_g = lambda * self.chunks_g + 1.0;
+            }
+            (true, false) => {
+                if self.s_gg > 1e-18 {
+                    let keep = 1.0 - lambda;
+                    let proj_ss = (self.s_sg * self.s_sg / self.s_gg).min(self.s_ss);
+                    let proj_sm = self.s_sg * self.s_gm / self.s_gg;
+                    let proj_mm = (self.s_gm * self.s_gm / self.s_gg).min(self.s_mm);
+                    self.s_ss = lambda * self.s_ss + keep * proj_ss + us * us;
+                    self.s_sm = lambda * self.s_sm + keep * proj_sm + us * m;
+                    self.s_mm = lambda * self.s_mm + keep * proj_mm + m * m;
+                } else {
+                    self.s_ss = lambda * self.s_ss + us * us;
+                    self.s_sm = lambda * self.s_sm + us * m;
+                    self.s_mm = lambda * self.s_mm + m * m;
+                }
+                self.input_s = lambda * self.input_s + us.abs();
+                self.chunks_s = lambda * self.chunks_s + 1.0;
+            }
+            (false, true) => {
+                if self.s_ss > 1e-18 {
+                    let keep = 1.0 - lambda;
+                    let proj_gg = (self.s_sg * self.s_sg / self.s_ss).min(self.s_gg);
+                    let proj_gm = self.s_sg * self.s_sm / self.s_ss;
+                    let proj_mm = (self.s_sm * self.s_sm / self.s_ss).min(self.s_mm);
+                    self.s_gg = lambda * self.s_gg + keep * proj_gg + ug * ug;
+                    self.s_gm = lambda * self.s_gm + keep * proj_gm + ug * m;
+                    self.s_mm = lambda * self.s_mm + keep * proj_mm + m * m;
+                } else {
+                    self.s_gg = lambda * self.s_gg + ug * ug;
+                    self.s_gm = lambda * self.s_gm + ug * m;
+                    self.s_mm = lambda * self.s_mm + m * m;
+                }
+                self.input_g = lambda * self.input_g + ug.abs();
+                self.chunks_g = lambda * self.chunks_g + 1.0;
+            }
+            (false, false) => unreachable!(),
+        }
     }
 
     /// Whether stick and gyro have enough non-collinear energy on this axis to separate gains.
@@ -194,27 +322,55 @@ impl JointStickGyro {
         inputs: impl Fn((f32, f32), u64) -> Option<([f64; 2], [f64; 2])>,
     ) {
         let (lambda, hit) = self.check(m, &inputs);
-        self.lambda = lambda;
+        let stick_deadband = Kind::Stick.excitation_deadband();
+        let gyro_deadband = Kind::Gyro.excitation_deadband();
         let mut fed = false;
+        let mut any_excited = [false; 2];
         for (curve, lags) in CURVES.iter().zip(self.cells.iter_mut()) {
-            for (lag, axes) in lags.iter_mut().enumerate() {
+            let mut samples = [None; LAGS];
+            for (lag, slot) in samples.iter_mut().enumerate() {
                 let Some((u_s, u_g)) = inputs(*curve, Self::lag_us(lag)) else {
                     continue;
                 };
                 fed = true;
                 for axis in 0..2 {
-                    axes[axis].update(u_s[axis], u_g[axis], m[axis], lambda);
+                    if (u_s[axis].is_finite() && u_s[axis].abs() > stick_deadband)
+                        || (u_g[axis].is_finite() && u_g[axis].abs() > gyro_deadband)
+                    {
+                        any_excited[axis] = true;
+                    }
+                }
+                *slot = Some((u_s, u_g));
+            }
+            for (axes, sample) in lags.iter_mut().zip(samples) {
+                let Some((u_s, u_g)) = sample else {
+                    continue;
+                };
+                for axis in 0..2 {
+                    axes[axis].update(
+                        u_s[axis],
+                        u_g[axis],
+                        m[axis],
+                        lambda,
+                        Excitation::for_axis(any_excited, axis),
+                    );
                 }
             }
         }
+        let excited = any_excited[0] || any_excited[1];
         if fed {
+            if excited || hit.is_some() {
+                self.lambda = lambda;
+            }
             match hit {
                 Some(true) => self.misses = 0,
                 Some(false) => self.misses = self.misses.saturating_add(1),
                 None => {}
             }
-            self.motion = lambda * self.motion + m[0].abs() + m[1].abs();
-            self.select();
+            if excited {
+                self.motion = lambda * self.motion + m[0].abs() + m[1].abs();
+                self.select();
+            }
             self.decide();
         }
     }
@@ -251,13 +407,15 @@ impl JointStickGyro {
         let axes = &self.cells[place.curve][place.lag];
         let enough_s = |a: usize| {
             axes[a].independent()
-                && axes[a].input_s >= MIN_STICK_INPUT * 0.25
-                && axes[a].input_s * 4.0 >= axes[1 - a].input_s
+                && (axes[a].input_s >= MIN_STICK_INPUT
+                    || axes[a].input_s >= MIN_STICK_INPUT * 0.25
+                        && axes[a].input_s * 4.0 >= axes[1 - a].input_s)
         };
         let enough_g = |a: usize| {
             axes[a].independent()
-                && axes[a].input_g >= MIN_GYRO_INPUT * 0.25
-                && axes[a].input_g * 4.0 >= axes[1 - a].input_g
+                && (axes[a].input_g >= MIN_GYRO_INPUT
+                    || axes[a].input_g >= MIN_GYRO_INPUT * 0.25
+                        && axes[a].input_g * 4.0 >= axes[1 - a].input_g)
         };
         // Stick Y (up) and screen Y (down) have opposite signs on non-inverted games, and gyro
         // pitch/yaw signs are independent: never copy one axis's signed gain onto an uncalibrated axis.
@@ -307,6 +465,8 @@ impl JointStickGyro {
         }
         let Some(top) = top else {
             self.best = None;
+            self.stick_locked = false;
+            self.gyro_locked = false;
             return;
         };
         if (self.stick_locked || self.gyro_locked)
@@ -511,5 +671,183 @@ mod tests {
         unlocked.cells[rival.curve][rival.lag][0] = axis_with_share(0.92);
         unlocked.select();
         assert_eq!(unlocked.best.unwrap().place, rival);
+    }
+
+    fn lock_joint(true_lag: u64, true_stick: [f64; 2], true_gyro: [f64; 2]) -> JointStickGyro {
+        let mut joint = JointStickGyro::new();
+        for i in 0..20u32 {
+            let phase = f64::from(i);
+            let us_true = [
+                0.03 * (phase * 0.7).sin() + 0.02,
+                0.02 * (phase * 0.5).cos() + 0.015,
+            ];
+            let ug_true = [0.08 * (phase * 1.1).cos(), 0.06 * (phase * 0.9 + 0.4).sin()];
+            let m = [
+                true_stick[0] * us_true[0] + true_gyro[0] * ug_true[0],
+                true_stick[1] * us_true[1] + true_gyro[1] * ug_true[1],
+            ];
+            joint.update(m, |curve, lag| {
+                let shift = (lag as f64 - true_lag as f64) / 50_000.0;
+                let warp_curve = |v: f64| {
+                    if curve == (0.15, 1.0) {
+                        v
+                    } else {
+                        v.signum() * v.abs().powf(1.5)
+                    }
+                };
+                let us = [
+                    warp_curve(0.03 * ((phase - shift) * 0.7).sin() + 0.02),
+                    warp_curve(0.02 * ((phase - shift) * 0.5).cos() + 0.015),
+                ];
+                let ug = [
+                    0.08 * ((phase - shift) * 1.1).cos(),
+                    0.06 * ((phase - shift) * 0.9 + 0.4).sin(),
+                ];
+                Some((us, ug))
+            });
+        }
+        assert!(joint.stick_locked_fit().is_some());
+        assert!(joint.gyro_locked_fit().is_some());
+        joint
+    }
+
+    #[test]
+    fn stick_only_motion_does_not_wind_up_gyro_covariance() {
+        let true_lag = 32_000u64;
+        let true_stick = [-180.0, -140.0];
+        let true_gyro = [-60.0, -50.0];
+        let mut joint = lock_joint(true_lag, true_stick, true_gyro);
+        let place = joint.best.expect("locked best").place;
+        let p11_before = [
+            joint.cells[place.curve][place.lag][0].p11,
+            joint.cells[place.curve][place.lag][1].p11,
+        ];
+        assert!(p11_before[0] < P_GYRO * 1e-3 && p11_before[1] < P_GYRO * 1e-3);
+
+        // 15+ seconds (500 chunks) of stick-only play (plus tiny sub-deadband gyro drift).
+        for i in 0..500u32 {
+            let phase = f64::from(i);
+            let us_true = [
+                0.025 * (phase * 0.4).sin() + 0.02,
+                0.02 * (phase * 0.3).cos() + 0.015,
+            ];
+            let m = [true_stick[0] * us_true[0], true_stick[1] * us_true[1]];
+            joint.update(m, |curve, lag| {
+                let shift = (lag as f64 - true_lag as f64) / 50_000.0;
+                let warp_curve = |v: f64| {
+                    if curve == (0.15, 1.0) {
+                        v
+                    } else {
+                        v.signum() * v.abs().powf(1.5)
+                    }
+                };
+                let us = [
+                    warp_curve(0.025 * ((phase - shift) * 0.4).sin() + 0.02),
+                    warp_curve(0.02 * ((phase - shift) * 0.3).cos() + 0.015),
+                ];
+                // Sub-deadband residual gyro drift must be ignored.
+                let ug = [0.0004, -0.0003];
+                Some((us, ug))
+            });
+        }
+
+        let axes = &joint.cells[place.curve][place.lag];
+        for axis in 0..2 {
+            assert!(
+                axes[axis].p11 <= p11_before[axis] * 1.1,
+                "axis {axis} gyro covariance wound up: {} -> {} (cap {P_GYRO})",
+                p11_before[axis],
+                axes[axis].p11
+            );
+            assert!(
+                axes[axis].p01 * axes[axis].p01 <= axes[axis].p00 * axes[axis].p11 + 1e-9,
+                "covariance matrix lost PSD on axis {axis}: {:?}",
+                axes[axis]
+            );
+        }
+        let stick = joint.stick_locked_fit().expect("stick stays locked");
+        let gyro = joint.gyro_locked_fit().expect("gyro stays locked");
+        assert!((stick.gain[0] - true_stick[0]).abs() < 3.0, "{stick:?}");
+        assert!((gyro.gain[0] - true_gyro[0]).abs() < 2.0, "{gyro:?}");
+        assert!((gyro.gain[1] - true_gyro[1]).abs() < 2.0, "{gyro:?}");
+
+        // A single small noisy gyro twitch must not explode gyro gain.
+        joint.update([2.0, 0.0], |_, _| Some(([0.0, 0.0], [0.005, 0.0])));
+        let gyro_after = joint.gyro_locked_fit().expect("gyro stays locked");
+        assert!(
+            (gyro_after.gain[0] - true_gyro[0]).abs() < 3.0,
+            "gyro gain exploded on noisy twitch: {gyro_after:?}"
+        );
+    }
+
+    #[test]
+    fn gyro_only_motion_and_stillness_keep_stick_covariance_bounded() {
+        let true_lag = 32_000u64;
+        let true_stick = [-180.0, -140.0];
+        let true_gyro = [-60.0, -50.0];
+        let mut joint = lock_joint(true_lag, true_stick, true_gyro);
+        let place = joint.best.expect("locked best").place;
+        let p00_before = [
+            joint.cells[place.curve][place.lag][0].p00,
+            joint.cells[place.curve][place.lag][1].p00,
+        ];
+        let p11_before = [
+            joint.cells[place.curve][place.lag][0].p11,
+            joint.cells[place.curve][place.lag][1].p11,
+        ];
+
+        // 15+ seconds of stillness.
+        for _ in 0..500 {
+            joint.update([0.0, 0.0], |_, _| Some(([0.0, 0.0], [0.0, 0.0])));
+        }
+        assert_eq!(joint.cells[place.curve][place.lag][0].p00, p00_before[0]);
+        assert_eq!(joint.cells[place.curve][place.lag][0].p11, p11_before[0]);
+        assert!(joint.stick_locked_fit().is_some());
+        assert!(joint.gyro_locked_fit().is_some());
+
+        // 15+ seconds of gyro-only motion must not blow up stick covariance.
+        for i in 0..500u32 {
+            let phase = f64::from(i);
+            let ug_true = [0.08 * (phase * 0.8).cos(), 0.06 * (phase * 0.6 + 0.4).sin()];
+            let m = [true_gyro[0] * ug_true[0], true_gyro[1] * ug_true[1]];
+            joint.update(m, |_, lag| {
+                let shift = (lag as f64 - true_lag as f64) / 50_000.0;
+                let ug = [
+                    0.08 * ((phase - shift) * 0.8).cos(),
+                    0.06 * ((phase - shift) * 0.6 + 0.4).sin(),
+                ];
+                Some(([0.0, 0.0], ug))
+            });
+        }
+        let axes = &joint.cells[place.curve][place.lag];
+        for axis in 0..2 {
+            assert!(
+                axes[axis].p00 <= p00_before[axis] * 1.1,
+                "axis {axis} stick covariance wound up: {} -> {} (cap {P_STICK})",
+                p00_before[axis],
+                axes[axis].p00
+            );
+        }
+        let stick = joint.stick_locked_fit().expect("stick stays locked");
+        assert!((stick.gain[0] - true_stick[0]).abs() < 3.0, "{stick:?}");
+        assert!((stick.gain[1] - true_stick[1]).abs() < 3.0, "{stick:?}");
+    }
+
+    #[test]
+    fn clearing_best_in_select_clears_joint_locks() {
+        let mut joint = lock_joint(32_000, [-180.0, -140.0], [-60.0, -50.0]);
+        assert!(joint.stick_locked && joint.gyro_locked);
+        for lags in &mut joint.cells {
+            for axes in lags.iter_mut() {
+                for axis in axes.iter_mut() {
+                    axis.s_mm = 0.0;
+                }
+            }
+        }
+        joint.select();
+        assert!(joint.best.is_none());
+        assert!(!joint.stick_locked && !joint.gyro_locked);
+        assert!(joint.stick_locked_fit().is_none());
+        assert!(joint.gyro_locked_fit().is_none());
     }
 }

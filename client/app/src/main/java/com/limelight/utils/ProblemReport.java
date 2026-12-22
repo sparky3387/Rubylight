@@ -23,6 +23,10 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 
+/**
+ * Collects redacted decoder, audio, microphone, controller, USB, and crash diagnostics and
+ * exports or sends problem reports and latency CSVs to a paired PC.
+ */
 public final class ProblemReport {
     private static volatile String decoderDiagnostics = "No decoder configured in this app process.";
     private static volatile String audioDiagnostics = "No audio output configured in this app process.";
@@ -131,12 +135,6 @@ public final class ProblemReport {
         }
     }
 
-    static void clearControllerMotionForTests() {
-        synchronized (CONTROLLER_MOTION) {
-            CONTROLLER_MOTION.clear();
-        }
-    }
-
     /** Controller/device gyroscope sensor availability and fallback routes seen in this app process, or empty when none. */
     static String controllerMotionSection() {
         java.util.List<String> lines;
@@ -189,14 +187,14 @@ public final class ProblemReport {
     }
 
     public static void show(Activity activity) {
-        new NavigationDialogBuilder(activity)
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                 .setTitle(R.string.report_problem)
                 .setMessage(R.string.report_problem_details)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.report_problem_share, (dialog, which) -> share(activity))
                 // A TV's share sheet may offer no app that takes a file: the report goes to a PC directly.
                 .setNeutralButton(R.string.files_share_label, (dialog, which) -> sendToPc(activity))
-                .show();
+                .create());
     }
 
     static void share(Activity activity) {

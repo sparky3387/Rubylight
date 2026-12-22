@@ -7,7 +7,7 @@
 //! while used.
 
 use anyhow::{Context, Result, bail, ensure};
-use butterpollo_session::neural::{Rights, Security};
+use butterpollo_session::acl::{ADMINISTRATORS, Rights, Security, grants_alone};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
@@ -130,14 +130,14 @@ pub(super) fn ancestor_mode(
     mode
 }
 
-/// Pure verdict matching `neural::security_verdict` for RTSS trust checks, listing all non-admin
+/// Pure verdict matching `acl::security_verdict` for RTSS trust checks, listing all non-admin
 /// writers cleanly with remediation guidance.
 pub(super) fn check_security(path: &Path, security: &Security, mode: TrustMode) -> Result<()> {
     if security.link {
         bail!("{} is a link to elsewhere", path.display());
     }
     if mode == TrustMode::AdministratorsOnly {
-        if !butterpollo_session::neural::ADMINISTRATORS.contains(&security.owner.as_str()) {
+        if !ADMINISTRATORS.contains(&security.owner.as_str()) {
             bail!(
                 "untrusted RTSS path {}: owned by {}, not by SYSTEM or Administrators (install RTSS under Program Files or restrict its folder and binaries to Administrators)",
                 path.display(),
@@ -147,7 +147,7 @@ pub(super) fn check_security(path: &Path, security: &Security, mode: TrustMode) 
         let non_admin_writers: Vec<String> = security
             .writers
             .iter()
-            .filter(|sid| !butterpollo_session::neural::ADMINISTRATORS.contains(&sid.as_str()))
+            .filter(|sid| grants_alone(sid) && !ADMINISTRATORS.contains(&sid.as_str()))
             .map(|sid| account_label(sid))
             .collect();
         if !non_admin_writers.is_empty() {

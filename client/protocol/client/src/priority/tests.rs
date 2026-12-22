@@ -486,7 +486,8 @@ fn only_windows_marks_through_a_flow() {
     target_os = "linux",
     target_os = "android",
     target_os = "macos",
-    target_os = "ios"
+    target_os = "ios",
+    target_os = "tvos"
 ))]
 pub(crate) fn read_option<S: std::os::fd::AsRawFd>(socket: &S, level: i32, name: i32) -> i32 {
     let mut value: i32 = -1;
@@ -570,7 +571,7 @@ fn a_tcp_socket_takes_the_stream_priority_only_on_request() {
     assert_eq!(read_priority(&raised), 6);
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 #[test]
 fn a_macos_thread_takes_its_user_interactive_qos() {
     let levels = std::thread::spawn(|| {
@@ -613,7 +614,7 @@ fn a_macos_thread_takes_its_user_interactive_qos() {
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 #[test]
 fn macos_sockets_take_net_service_type_and_tos() {
     let audio = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();

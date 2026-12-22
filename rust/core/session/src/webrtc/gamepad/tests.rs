@@ -576,3 +576,40 @@ fn bad_messages_are_errors_not_panics() {
     assert!(pads.handle_message("[1]", t).is_err());
     assert_eq!(pads.active_mask(), 0);
 }
+
+#[test]
+fn gamepad_wire_parse_handles_reordered_fields_and_unknown_nested_payloads() {
+    let reordered = r#"{
+        "rightStickY":-0.25,"rightStickX":0.5,"leftStickY":0,"leftStickX":0,
+        "rightTrigger":1,"leftTrigger":0,"buttons":1,"seq":7,"controllerId":2,
+        "extra":{"arr":[1,true,null]},"t\u0079pe":"gamepad-state","v":2
+    }"#;
+    assert_eq!(
+        super::wire::parse(reordered),
+        Ok(super::wire::GamepadMessage::State(super::wire::State {
+            controller_id: 2,
+            seq: 7,
+            buttons: 1,
+            left_trigger: 0.0,
+            right_trigger: 1.0,
+            left_stick_x: 0.0,
+            left_stick_y: 0.0,
+            right_stick_x: 0.5,
+            right_stick_y: -0.25,
+        }))
+    );
+    assert!(matches!(
+        super::wire::parse(r#"{"v":2,"type":"gamepad-disconnected","controllerId":0} extra"#),
+        Err(MessageError::Malformed(_))
+    ));
+    for bad in [
+        r#"{"v":"bad","type":"gamepad-state","buttons":"bad"}"#,
+        r#"{"v":null,"seq":"bad"}"#,
+    ] {
+        assert_eq!(
+            super::wire::parse(bad),
+            Err(MessageError::Version(None)),
+            "{bad}"
+        );
+    }
+}

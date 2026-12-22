@@ -3,13 +3,13 @@
 // A host with no library API: its app list as a grid. No captions: art carries its title, and so does the no-art tile.
 const APPS = [[null, 'Desktop'], ['racing-game', 'Racing Game'], [null, 'Big Picture'], ['ocean-explorer', 'Ocean Explorer'], [null, 'Photo Frame'], ['open-world', 'Open World'], [null, 'Game Launcher'], ['retro-arcade', 'Retro Arcade'], [null, 'Media Center'], ['space-sim', 'Space Sim'], [null, 'Karaoke Night'], ['ember-keep', 'Ember Keep']];
 mount(`
-${ambient('racing-game', { fade: 'linear-gradient(180deg,rgba(9,10,13,.1),rgba(9,10,13,.4) 16%,rgba(9,10,13,.94) 46%,#090a0d 60%)' })}
+
 ${statusBar()}
 <div style="position:absolute;left:16px;right:16px;top:38px;display:flex;gap:10px;align-items:center;z-index:7">${roundGlass('back')}${pcCapsule('Studio PC')}<div style="flex:1"></div>${roundGlass('search')}</div>
-<div style="position:absolute;left:16px;right:16px;top:102px;display:grid;grid-template-columns:repeat(3,1fr);gap:12px">
-  ${APPS.map(([n, name]) => app(n, name, { w: 118, badge: name === 'Racing Game' ? runningBadge : '' })).join('')}
+<div style="position:absolute;left:16px;right:16px;top:102px;display:grid;grid-template-columns:repeat(4,1fr);gap:12px">
+  ${APPS.map(([n, name]) => app(n, name, { w: 86, badge: name === 'Racing Game' ? runningBadge : '' })).join('')}
 </div>
-${glass('chrome', { style: 'position:absolute;left:16px;right:16px;bottom:94px;border-radius:30px;height:60px;z-index:8' }, `<div style="display:flex;align-items:center;gap:12px;height:60px;padding:0 8px 0 20px;font:600 17px/22px Figtree"><span class="dot"></span>Racing Game<button class="play press" style="height:44px;padding:0 20px;margin-left:auto;font-size:16px">${icon('play', 18)}Resume</button></div>`)}
+${glass('chrome', { style: 'position:absolute;left:16px;right:16px;bottom:110px;border-radius:var(--radius-control);height:60px;z-index:8' }, `<div style="display:flex;align-items:center;gap:12px;height:60px;padding:0 8px 0 20px;font:600 17px/22px Figtree"><span class="dot"></span>Racing Game<button class="play press" style="height:48px;padding:0 20px;margin-left:auto;font-size:16px">${icon('play', 18)}Resume</button></div>`)}
 ${tabBar(1)}
 `, { w: 412, h: 915 });
 </script></body>

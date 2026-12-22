@@ -2,6 +2,10 @@ package com.limelight.nvstream.http;
 
 import java.io.IOException;
 
+/**
+ * {@link IOException} carrying a non-OK status code and message returned by a host's HTTP or
+ * HTTPS endpoint.
+ */
 public class HostHttpResponseException extends IOException {
     private static final long serialVersionUID = 1543508830807804222L;
     

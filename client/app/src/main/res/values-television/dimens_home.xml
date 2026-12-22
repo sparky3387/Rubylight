@@ -6,4 +6,5 @@
     <dimen name="shelf_keyline">48dp</dimen>
     <!-- Balanced compact 7.0 TV hero (~25% shorter) so Continue Playing and shelves sit cleanly above the fold. -->
     <dimen name="hero_height">78dp</dimen>
+    <dimen name="home_destination_height">72dp</dimen>
 </resources>

@@ -157,6 +157,7 @@ impl Prepared {
             self.output = display.output.clone();
             self.revision = self.revision.wrapping_add(1);
             self.machine.begin_recovery(std::time::Instant::now());
+            self.machine.recovery.live_layout = keep_layout;
         }
         if let Some(retained) = &self._retained {
             let (output, generation) = retained.capture_target();
@@ -166,21 +167,12 @@ impl Prepared {
                 self.machine.begin_recovery(std::time::Instant::now());
             }
         }
+        if keep_layout {
+            self.keep_layout(true)?;
+        }
         if self.machine.recovery.due(std::time::Instant::now()) {
-            scale_display(
-                &self.output,
-                self.recovery_scale,
-                self.recovery_dimensions,
-                display::virtual_scale,
-            )?;
-            if self._arrangement.is_some() {
-                self.lay_out_again()?;
-            }
-            if self.machine.recovery.take_mode() {
-                if let Some(display) = &self.display {
-                    display.apply_virtual_mode("after recovery layout");
-                }
-                self.mode_report.publish(applied_mode(&self.output));
+            if self.machine.recovery.layout_pending() {
+                self.restore_recovery_layout(keep_layout)?;
             }
             if let Some(profile) = &self.recovery_profile {
                 let output = &self.output;
@@ -194,8 +186,42 @@ impl Prepared {
                 )?;
             }
             self.machine.finish_recovery();
-        } else if keep_layout {
-            self.keep_layout(true)?;
+        }
+        Ok(())
+    }
+
+    // Once layout succeeds, a missing HDR profile must not keep cycling
+    // displays on every retry. A new display generation starts all steps again.
+    fn restore_recovery_layout(&mut self, keep_layout: bool) -> Result<()> {
+        // Record lock and session changes even if scaling fails before
+        // the normal layout watch can see them.
+        let watch = keep_layout
+            && self._arrangement.as_ref().is_some_and(|a| a.exclusive())
+            && self.watch_recovery_desktop();
+        scale_display(
+            &self.output,
+            self.recovery_scale,
+            self.recovery_dimensions,
+            display::virtual_scale,
+        )?;
+        if self._arrangement.is_some() {
+            // Recovery can switch physical monitors back off before keep_layout
+            // sees them (#334). A failed layout will be retried, but an
+            // HDR-only retry or a resume must never count another return.
+            let now = std::time::Instant::now();
+            let returns = if watch && self.machine.recovery.live_layout {
+                self.recovery_returns(now)
+            } else {
+                Vec::new()
+            };
+            self.lay_out_again()?;
+            self.machine.layout_watch.reapplied(&returns, now);
+        }
+        if self.machine.recovery.take_mode() {
+            if let Some(display) = &self.display {
+                display.apply_virtual_mode("after recovery layout");
+            }
+            self.mode_report.publish(applied_mode(&self.output));
         }
         Ok(())
     }
@@ -244,6 +270,61 @@ impl Prepared {
         });
     }
 
+    fn watch_recovery_desktop(&mut self) -> bool {
+        let secure = butterpollo_win_io::input::secure_desktop_shown();
+        let session = butterpollo_win_io::process::console_session();
+        let change = self.machine.observe_desktop_change(
+            secure,
+            session,
+            false,
+            false,
+            std::time::Instant::now(),
+        );
+        !secure && change.is_none()
+    }
+
+    fn recovery_returns(&mut self, now: std::time::Instant) -> Vec<String> {
+        let Some(arrangement) = &self._arrangement else {
+            return Vec::new();
+        };
+        if self
+            .machine
+            .departure_unsettled(display_arrangement::departures())
+        {
+            return Vec::new();
+        }
+        // A transient CCD read failure must not block restoring the stream.
+        let Ok((switched_on, save_device_failed)) = arrangement.switched_back_on() else {
+            return Vec::new();
+        };
+        match self
+            .machine
+            .layout_watch
+            .observe_recovery(&switched_on, now, save_device_failed)
+        {
+            LayoutAction::Wait => Vec::new(),
+            LayoutAction::Reapply { displays, kept_now } => {
+                self.report_kept(&kept_now);
+                // #263 counts the attempt up front, even on failure.
+                if save_device_failed {
+                    Vec::new()
+                } else {
+                    displays
+                }
+            }
+        }
+    }
+
+    fn report_kept(&self, kept_now: &[String]) {
+        if !kept_now.is_empty() {
+            tracing::warn!(
+                displays = ?kept_now,
+                "a display the stream layout switched off keeps coming back on; leaving it on for the rest of the stream"
+            );
+            self.mode_report.keep_on();
+        }
+    }
+
     pub(super) fn lay_out_again(&mut self) -> Result<()> {
         let Some(arrangement) = self._arrangement.as_ref() else {
             return Ok(());
@@ -274,7 +355,7 @@ impl Prepared {
 
     fn keep_layout(&mut self, active: bool) -> Result<()> {
         let now = std::time::Instant::now();
-        if self.machine.recovery.pending || !self.machine.layout_watch.due(now) {
+        if !self.machine.layout_check_due(now) {
             return Ok(());
         }
         let departed = self
@@ -326,24 +407,24 @@ impl Prepared {
         let Some(arrangement) = &self._arrangement else {
             return Ok(());
         };
-        let switched_on = match arrangement.switched_back_on() {
+        let (switched_on, save_device_failed) = match arrangement.switched_back_on() {
             Ok(switched_on) => switched_on,
             Err(error) => {
                 self.machine.layout_watch.failed(now);
                 return Err(error);
             }
         };
-        let (displays, kept_now) = match self.machine.layout_watch.observe(&switched_on, now) {
+        let watch = &mut self.machine.layout_watch;
+        let action = if save_device_failed {
+            watch.observe_after_device_failure(&switched_on, now, secure)
+        } else {
+            watch.observe(&switched_on, now)
+        };
+        let (displays, kept_now) = match action {
             LayoutAction::Wait => return Ok(()),
             LayoutAction::Reapply { displays, kept_now } => (displays, kept_now),
         };
-        if !kept_now.is_empty() {
-            tracing::warn!(
-                displays = ?kept_now,
-                "a display the stream layout switched off keeps coming back on; leaving it on for the rest of the stream"
-            );
-            self.mode_report.keep_on();
-        }
+        self.report_kept(&kept_now);
         if displays.is_empty() {
             return Ok(());
         }
@@ -352,7 +433,8 @@ impl Prepared {
         tracing::info!(displays = ?displays, kept_on = ?self.machine.layout_watch.kept(), "displays the stream layout switched off came back on; reapplying it");
         let result = arrangement.reapply(&self.output, &retained);
         match &result {
-            Ok(()) => self.machine.layout_watch.reapplied(&displays, now),
+            Ok(()) if !save_device_failed => self.machine.layout_watch.reapplied(&displays, now),
+            Ok(()) => {}
             Err(_) => self.machine.layout_watch.failed(now),
         }
         result

@@ -4,6 +4,46 @@ import re
 from collections import Counter
 
 
+PAIRING_CHECKS = {
+    'pairing after an abandoned attempt',
+    're-pairing keeps one renamed entry',
+}
+LAUNCH_CHECKS = {
+    'odd size launch accepted',
+    '/launch on the Resume tile replies gamesession',
+}
+WORKSTATION_CHECKS = {
+    'gaming permissions leave Work off',
+    'first Work edit refreshes on device disable and replacement',
+    'view-only Work permission requires the current revision',
+    'Work revocation leaves ordinary gaming available',
+}
+
+
+def protocol_passed(checks, *, completed, workstations, pairing_only=False):
+    """A successful prefix of a failed run is never release evidence."""
+    required = set(PAIRING_CHECKS)
+    if workstations:
+        required.update(WORKSTATION_CHECKS)
+    if pairing_only:
+        required.add('paired client can read the app list')
+    else:
+        required.update(LAUNCH_CHECKS)
+    return (completed is True and isinstance(checks, dict) and required <= checks.keys()
+            and all(value is True for value in checks.values()))
+
+
+def release_protocol_passed(result, version, host_sha256):
+    with_work = int(version.removeprefix('v').split('.')[0]) >= 8
+    # Older result files have no scope or host digest. They still have to
+    # contain all pairing and launch cases, including Resume.
+    if with_work and not {'pairing_only', 'host_sha256'} <= result.keys():
+        return False
+    if result.get('pairing_only', False) is not False or result.get('host_sha256', host_sha256) != host_sha256:
+        return False
+    return protocol_passed(result.get('checks'), completed=result.get('passed'), workstations=with_work)
+
+
 def display_refresh(display_name):
     import ctypes
     # DEVMODEW from wingdi.h; retain the unused printer/colour fields so the
@@ -51,6 +91,20 @@ def host_frames(receiver):
         if sessions:
             return sessions[-1].get('frames_sent'), sessions[-1].get('frames_replaced')
     return None, None
+
+
+def completed_motion_log(case):
+    """Snapshot foreground evidence after the receiver exits, before VDD removal.
+
+    interop.py creates moonlight-interop.log only after the receiver process
+    has finished. Its subsequent /cancel removes the virtual display and can
+    put another window in front while motion_probe is still running.
+    """
+    if not (case / 'receiver' / 'moonlight-interop.log').is_file():
+        return None
+    raw = (case / 'motion.log').read_bytes()
+    (case / 'motion-stream.log').write_bytes(raw)
+    return raw.decode(errors='replace')
 
 
 def not_in_front(motion_log, stage='foreground', what='the motion strip'):
@@ -245,7 +299,7 @@ def evaluate(client, rc, codec, mode, vrr=False, tone_log='', host_frames=None, 
     integrity, integrity_failures = capture_integrity(
         host_log, requested_capture, requested_source,
         virtual_display=virtual_display, virtual_display_refresh=virtual_display_refresh, stream_fps=fps)
-    result.update(integrity)
+    result.update(integrity, virtual_display=virtual_display)
     failures.extend(integrity_failures)
     if recovery:
         # Reported for comparison between releases, not judged here. With the

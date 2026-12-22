@@ -507,29 +507,3 @@ export function generateCoverSvg(options: CoverOptions): string {
 export function generateCoverDataUrl(options: CoverOptions): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(generateCoverSvg(options))}`;
 }
-
-/**
- * Draw a generated cover onto a 2D canvas context in browser environments (e.g. for PNG export).
- */
-export async function drawCoverToCanvas(
-  canvas: HTMLCanvasElement,
-  options: CoverOptions,
-): Promise<string> {
-  const orientation: CoverOrientation = options.orientation === 'landscape' ? 'landscape' : 'portrait';
-  canvas.width = orientation === 'landscape' ? 640 : 400;
-  canvas.height = orientation === 'landscape' ? 360 : 600;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) throw new Error('The browser cannot draw on canvas.');
-  const url = generateCoverDataUrl(options);
-  await new Promise<void>((resolve, reject) => {
-    const img = new Image();
-    img.onload = () => {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      resolve();
-    };
-    img.onerror = () => reject(new Error('Could not rasterize generated cover.'));
-    img.src = url;
-  });
-  return canvas.toDataURL('image/png');
-}

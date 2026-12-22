@@ -65,7 +65,9 @@ impl MicrophoneBusyWatch {
         match spawned {
             Ok(_) => Some(Self { busy, stop }),
             Err(error) => {
-                eprintln!("nightjar: microphone only: no thread to ask the PC about the microphone: {error}");
+                eprintln!(
+                    "nightjar: microphone only: no thread to ask the PC about the microphone: {error}"
+                );
                 None
             }
         }
@@ -85,18 +87,25 @@ impl Drop for MicrophoneBusyWatch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn the_watch_follows_the_pcs_answer_and_wakes_on_each_change() {
-        let answers = Arc::new(Mutex::new(vec![Ok(true), Err("offline".to_owned()), Ok(true), Ok(false)]));
+        let answers = Arc::new(Mutex::new(vec![
+            Ok(true),
+            Err("offline".to_owned()),
+            Ok(true),
+            Ok(false),
+        ]));
         let wakes = Arc::new(AtomicUsize::new(0));
         let woke = wakes.clone();
         let queue = answers.clone();
         let watch = MicrophoneBusyWatch::start(
             move || Ok(move || queue.lock().unwrap().pop().unwrap_or(Ok(false))),
-            Arc::new(move || { woke.fetch_add(1, Ordering::SeqCst); }),
+            Arc::new(move || {
+                woke.fetch_add(1, Ordering::SeqCst);
+            }),
             Duration::from_millis(5),
         )
         .expect("a watch");

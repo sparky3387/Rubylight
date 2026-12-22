@@ -57,6 +57,29 @@ pub fn letterbox(picture: (i32, i32), area: (i32, i32)) -> SDL_FRect {
     viewport(picture, area, crate::config::VideoScaling::Fit, false)
 }
 
+/// The most an iPhone Duo leaves a picture short of the screen instead of enlarging it.
+const DUO_UNSCALED_UP_TO: f32 = 1.01;
+
+/// iPhone Duo: how Fit draws this picture. One already within 1 % of filling `area` is drawn one
+/// pixel to one pixel, so its text is not resampled for a bar of a few pixels. Any other picture is
+/// Fit's as usual: a smaller one grows until it reaches two sides, a larger one shrinks, as on the
+/// outer screen. Asked for every frame, so a fold takes effect at once.
+pub(super) fn duo_scaling(
+    picture: (i32, i32),
+    area: (i32, i32),
+    scaling: crate::config::VideoScaling,
+) -> crate::config::VideoScaling {
+    use crate::config::VideoScaling;
+    let enlarged =
+        (area.0 as f32 / picture.0.max(1) as f32).min(area.1 as f32 / picture.1.max(1) as f32);
+    if scaling == VideoScaling::Fit && (1.0..=DUO_UNSCALED_UP_TO).contains(&enlarged) {
+        VideoScaling::Native
+    } else {
+        scaling
+    }
+}
+
+/// Where a stream's picture stands in `area`, in pixels.
 pub fn viewport(
     picture: (i32, i32),
     area: (i32, i32),
@@ -64,6 +87,11 @@ pub fn viewport(
     top: bool,
 ) -> SDL_FRect {
     use crate::config::VideoScaling;
+    let scaling = if crate::ios_bridge::known_foldable() {
+        duo_scaling(picture, area, scaling)
+    } else {
+        scaling
+    };
     let (aw, ah) = (area.0 as f32, area.1 as f32);
     if picture.0 <= 0 || picture.1 <= 0 || area.0 <= 0 || area.1 <= 0 {
         return SDL_FRect {

@@ -147,7 +147,11 @@ fn worker(pipe: &dyn HelperPipe) -> Result<()> {
         std::thread::sleep(Duration::from_millis(2));
     };
     let _com = ComGuard::new()?;
-    let _priority = Priority::new();
+    // Latency-critical: this thread copies and publishes every captured frame
+    // on a 500 µs poll. `Priority::input` keeps the MMCSS boost (18) that
+    // `Priority::new`'s thread-priority call cancels (14); without MMCSS it
+    // falls back to the same raise `new` makes.
+    let _priority = Priority::input();
     // Beside busy game-like threads, normal class held capture near 40 of 60
     // fps (2.2.9 notes). 2.5.6 dropped this and loaded streams regressed (#42).
     // SAFETY: The current-process pseudo handle needs no closing; only this helper is affected.
@@ -247,10 +251,9 @@ fn worker(pipe: &dyn HelperPipe) -> Result<()> {
     // borders away in both copies below. The shared textures take the
     // client's size, so a later change ends the helper like a resize and the
     // host reopens it at the new size.
+    let mut client_crop = super::super::app_window::ClientCropCache::default();
     let crop = if client {
-        window.and_then(|window| {
-            super::super::app_window::window_client_box(window, (desc.Width, desc.Height))
-        })
+        window.and_then(|window| client_crop.get_or_update(window, (desc.Width, desc.Height)))
     } else {
         None
     };
@@ -347,10 +350,8 @@ fn worker(pipe: &dyn HelperPipe) -> Result<()> {
                     }
                     let frame_crop = if client {
                         window.and_then(|window| {
-                            super::super::app_window::window_client_box(
-                                window,
-                                (source_desc.Width, source_desc.Height),
-                            )
+                            client_crop
+                                .get_or_update(window, (source_desc.Width, source_desc.Height))
                         })
                     } else {
                         None
@@ -399,6 +400,11 @@ fn worker(pipe: &dyn HelperPipe) -> Result<()> {
                             .or_else(|| crate::device_loss::DeviceLost::from_error(&error))
                         {
                             return Err(error.context(loss));
+                        }
+                        if compute.is_stuck() {
+                            return Err(error.context(
+                                "WGC helper compute copy failed after submission; reopening capture",
+                            ));
                         }
                         copy = None;
                         pipe.send_json(&Reply::ComputeFallback {

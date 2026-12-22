@@ -60,6 +60,23 @@ fn warnings_survive_preparation_and_clear_after_recovery() {
     assert_eq!(other.info()["warnings"], serde_json::json!([]));
 }
 #[test]
+fn console_keeps_the_coded_depth_when_hdr_falls_back_to_sdr() {
+    let session = Session::new(
+        launch("colour", Role::Stream),
+        Negotiated {
+            codec: 1,
+            hdr: true,
+            chroma_packing: 2,
+            ..Default::default()
+        },
+    );
+    assert!(session.disable_hdr());
+    let info = session.info();
+    assert_eq!(info["hdr"], false);
+    assert_eq!(info["chroma"], "packed_444");
+    assert_eq!(info["bit_depth"], 10);
+}
+#[test]
 fn a_capped_stream_reports_its_display_size_beside_the_coded_picture() {
     let mut config = Negotiated {
         width: 2560,
@@ -102,14 +119,18 @@ fn a_roam_moves_the_client_and_restarts_the_media_ping_wait() {
         "192.168.1.20".parse::<IpAddr>().unwrap()
     );
     assert_eq!(session.media_wait_start(start), start);
-    assert!(!session.take_new_path());
+    assert!(!session.take_new_path(SocketAddr::new(session.client_ip(), 47998)));
     let at = start + Duration::from_secs(60);
     session.roamed("::ffff:10.0.0.7".parse().unwrap(), at);
     assert_eq!(session.client_ip(), "10.0.0.7".parse::<IpAddr>().unwrap());
     assert_eq!(session.roams(), 1);
     assert_eq!(session.media_wait_start(start), at);
-    assert!(session.take_new_path(), "the first ping from the new path");
-    assert!(!session.take_new_path(), "once");
+    let peer = SocketAddr::new(session.client_ip(), 47998);
+    assert!(
+        session.take_new_path(peer),
+        "the first ping from the new path"
+    );
+    assert!(!session.take_new_path(peer), "once");
 }
 #[test]
 fn a_new_path_forgets_the_old_paths_pacing_estimate_and_keyframe_loss() {
@@ -488,10 +509,12 @@ fn a_sent_picture_feeds_the_client_report_and_the_record_sink_alike() {
     let us = |n: u64| epoch + Duration::from_micros(n);
     let stamps = Stamps {
         presented: us(100),
+        detected: us(100),
         acquired: us(200),
         published: us(250),
         claimed: us(300),
         submitted: us(500),
+        ready: us(500),
         encoded: us(2_500),
         packetized: us(2_600),
         prepared: us(2_700),
@@ -540,21 +563,23 @@ fn the_session_info_names_the_stage_that_took_the_time_pictures_lost() {
     let session = Session::new(launch("stutter", Role::Stream), Negotiated::default());
     let start = Instant::now();
     let stamped = |stages: [u64; 9], at: Instant| {
-        let mut points = [at; 10];
+        let mut points = [at; 12];
         for (index, us) in stages.into_iter().enumerate() {
-            points[index + 1] = points[index] + Duration::from_micros(us);
+            points[index + 2] = points[index + 1] + Duration::from_micros(us);
         }
         Stamps {
             presented: points[0],
-            acquired: points[1],
-            published: points[2],
-            claimed: points[3],
-            submitted: points[4],
-            encoded: points[5],
-            packetized: points[6],
-            prepared: points[7],
-            first_sent: points[8],
-            last_sent: points[9],
+            detected: points[1],
+            acquired: points[2],
+            published: points[3],
+            claimed: points[4],
+            submitted: points[5],
+            ready: points[5],
+            encoded: points[6],
+            packetized: points[7],
+            prepared: points[8],
+            first_sent: points[9],
+            last_sent: points[10],
             streamed: None,
         }
     };

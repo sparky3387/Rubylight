@@ -5,6 +5,7 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV6, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
@@ -27,6 +28,7 @@ pub struct WakeHost<'a> {
     pub fallback_http_port: u16,
 }
 
+// POSIX/Unix (Linux, Android, macOS, iOS): resolve IPv6 interface-name scope via if_nametoindex.
 #[cfg(unix)]
 fn scope_id_from_name(name: &str) -> u32 {
     let Ok(c_name) = std::ffi::CString::new(name) else {
@@ -36,6 +38,7 @@ fn scope_id_from_name(name: &str) -> u32 {
     unsafe { libc::if_nametoindex(c_name.as_ptr()) }
 }
 
+// Non-Unix platforms (Windows): fall back to scope_id = 0 for non-numeric IPv6 zone names.
 #[cfg(not(unix))]
 fn scope_id_from_name(_name: &str) -> u32 {
     0
@@ -58,9 +61,77 @@ pub fn resolve_endpoint_literal(address: &str, port: u16) -> Option<SocketAddr> 
     None
 }
 
-/// Resolves `host.endpoints` via IP literal parsing (preserving IPv6 `%scope_id`) or DNS and
-/// delegates to [`build_plan_sockets`].
+/// Subnet broadcasts and literal addresses can wake a sleeping PC even while its
+/// name is unresolvable. Do not put DNS on the path to the first LAN packet.
+pub struct PreparedWake {
+    direct: Plan,
+    names: Vec<(String, u16)>,
+}
+
+impl From<Plan> for PreparedWake {
+    fn from(direct: Plan) -> Self {
+        Self {
+            direct,
+            names: Vec::new(),
+        }
+    }
+}
+
+impl PreparedWake {
+    /// Full destination list, including DNS, for callers inspecting the plan.
+    pub fn resolve(mut self) -> Plan {
+        self.direct.destinations.extend(resolve_names(&self.names));
+        self.direct
+    }
+
+    pub fn send(self) -> Result<(), String> {
+        self.send_with(send_udp, resolve_names)
+    }
+
+    fn send_with(
+        mut self,
+        mut transmit: impl FnMut(&Plan) -> Result<(), String>,
+        resolve: impl FnOnce(&[(String, u16)]) -> BTreeSet<SocketAddr>,
+    ) -> Result<(), String> {
+        let sent = transmit(&self.direct);
+        if self.names.is_empty() {
+            return sent;
+        }
+        let mut extra = resolve(&self.names);
+        extra.retain(|addr| !self.direct.destinations.contains(addr));
+        if extra.is_empty() {
+            return sent;
+        }
+        self.direct.destinations = extra;
+        self.direct.best_effort.clear();
+        sent.or(transmit(&self.direct))
+    }
+}
+
+fn resolve_names(names: &[(String, u16)]) -> BTreeSet<SocketAddr> {
+    let mut destinations = BTreeSet::new();
+    for (name, http_port) in names {
+        match (name.as_str(), 9).to_socket_addrs() {
+            Ok(resolved) => {
+                for mut addr in resolved {
+                    for port in ports(*http_port) {
+                        addr.set_port(port);
+                        destinations.insert(addr);
+                    }
+                }
+            }
+            Err(e) => eprintln!("nightjar: Wake-on-LAN skips {name}: {e}"),
+        }
+    }
+    destinations
+}
+
 pub fn plan(host: &WakeHost<'_>, links: &Links) -> Result<Plan, String> {
+    prepare(host, links).map(PreparedWake::resolve)
+}
+
+/// Prepare the direct burst and defer any hostname lookups until after it goes out.
+pub fn prepare(host: &WakeHost<'_>, links: &Links) -> Result<PreparedWake, String> {
     let macs: Vec<&str> = host
         .mac
         .into_iter()
@@ -70,20 +141,13 @@ pub fn plan(host: &WakeHost<'_>, links: &Links) -> Result<Plan, String> {
 
     let mut resolved_endpoints = Vec::new();
     let mut endpoint_ports = Vec::new();
+    let mut names = Vec::new();
     for (address, port) in host.endpoints {
         endpoint_ports.push(*port);
         if let Some(socket) = resolve_endpoint_literal(address, *port) {
             resolved_endpoints.push(socket);
-            continue;
-        }
-        match (address.as_str(), 9).to_socket_addrs() {
-            Ok(resolved) => {
-                for mut addr in resolved {
-                    addr.set_port(*port);
-                    resolved_endpoints.push(addr);
-                }
-            }
-            Err(e) => eprintln!("nightjar: Wake-on-LAN skips {address}: {e}"),
+        } else {
+            names.push((address.clone(), *port));
         }
     }
     if endpoint_ports.is_empty() {
@@ -91,13 +155,14 @@ pub fn plan(host: &WakeHost<'_>, links: &Links) -> Result<Plan, String> {
     }
 
     let wake_broadcasts: Vec<&str> = host.wake_broadcasts.iter().map(String::as_str).collect();
-    build_plan_sockets(
+    let direct = build_plan_sockets(
         &macs,
         &resolved_endpoints,
         &endpoint_ports,
         &wake_broadcasts,
         links,
-    )
+    )?;
+    Ok(PreparedWake { direct, names })
 }
 
 /// Sends `plan` in a 3-burst loop using `send`; fails only when no primary destination

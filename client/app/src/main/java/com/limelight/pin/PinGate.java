@@ -13,9 +13,11 @@ import android.os.Bundle;
 import android.os.SystemClock;
 import android.view.WindowManager;
 
+import com.limelight.Game;
+import com.limelight.ShortcutTrampoline;
+import com.limelight.binding.usb.UsbAttachedActivity;
 import com.limelight.nvstream.jni.Json;
 import com.limelight.nvstream.jni.NightjarPinJni;
-import com.limelight.ui.NightjarActivity;
 
 import java.lang.ref.WeakReference;
 import java.util.Set;
@@ -193,13 +195,20 @@ public final class PinGate {
         });
     }
 
+    private static boolean isProtectedActivity(Activity activity) {
+        return activity != null
+                && !(activity instanceof ShortcutTrampoline)
+                && !(activity instanceof Game)
+                && !(activity instanceof UsbAttachedActivity);
+    }
+
     static void onStarted(Activity activity, PinStore store) {
         boolean show;
         synchronized (PinGate.class) {
             if (started++ == 0) {
                 NightjarPinJni.gateReturned(store.handle(), store.elapsed());
             }
-            show = activity instanceof NightjarActivity && !(activity instanceof PinLockActivity)
+            show = isProtectedActivity(activity) && !(activity instanceof PinLockActivity)
                     && !activity.isFinishing() && !showing()
                     && NightjarPinJni.gateNeedsPinForApp(store.handle());
             if (show) {
@@ -219,7 +228,7 @@ public final class PinGate {
      */
     @SuppressWarnings("deprecation")
     private static void hideFromRecents(Activity activity, PinStore store) {
-        if (!(activity instanceof NightjarActivity)) {
+        if (!isProtectedActivity(activity)) {
             return;
         }
         boolean hide = store.mode() == PinStore.Mode.APP;

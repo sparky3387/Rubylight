@@ -8,16 +8,17 @@
 //! null: when the decision needs them, the answer is `{"ok": {"need_device_modes": true}}` and the app
 //! asks again with them. A decision that never needs them answers at once.
 
+use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::jstring;
-use jni::JNIEnv;
 
 use crate::native_api;
 
 pub fn call(request: Option<&str>) -> String {
     match request {
         Some(request) => nightjar_core::sharp_color::json::call(request),
-        None => serde_json::json!({"error": "invalid", "detail": "the request is not a string"}).to_string(),
+        None => serde_json::json!({"error": "invalid", "detail": "the request is not a string"})
+            .to_string(),
     }
 }
 
@@ -47,10 +48,17 @@ mod tests {
     /// The JNI entry answers each request of the shared contract exactly as the file says.
     #[test]
     fn the_jni_entry_speaks_the_shared_contract() {
-        let cases: Vec<Value> = serde_json::from_str(include_str!("../../client/src/sharp_color_contract.json")).unwrap();
+        let cases: Vec<Value> =
+            serde_json::from_str(include_str!("../../client/src/sharp_color_contract.json"))
+                .unwrap();
         assert!(cases.len() >= 6);
         for case in cases {
-            assert_eq!(answer(&case["request"].to_string()), case["response"], "{}", case["name"]);
+            assert_eq!(
+                answer(&case["request"].to_string()),
+                case["response"],
+                "{}",
+                case["name"]
+            );
         }
     }
 
@@ -61,11 +69,20 @@ mod tests {
         let base = r#""op":"decide","auto":true,"hdr":false,"sdr10":false,"pyrowave":false,"packed_engine":true,
             "base":257,"decodable":0,"decoder_reason":"no 4:4:4 profile","host_scm":524545,"host_packed":1,
             "packed_refused_before":false"#;
-        assert_eq!(answer(&format!("{{{base},\"device_modes\":null}}"))["ok"]["need_device_modes"], true);
-        assert_eq!(answer(&format!("{{{base},\"device_modes\":1}}"))["ok"]["pick"], "packed");
+        assert_eq!(
+            answer(&format!("{{{base},\"device_modes\":null}}"))["ok"]["need_device_modes"],
+            true
+        );
+        assert_eq!(
+            answer(&format!("{{{base},\"device_modes\":1}}"))["ok"]["pick"],
+            "packed"
+        );
         // Off never asks.
         let off = base.replace(r#""auto":true"#, r#""auto":false"#);
-        assert_eq!(answer(&format!("{{{off},\"device_modes\":null}}"))["ok"]["why"], "off");
+        assert_eq!(
+            answer(&format!("{{{off},\"device_modes\":null}}"))["ok"]["why"],
+            "off"
+        );
     }
 
     #[test]

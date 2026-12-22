@@ -119,7 +119,7 @@ public final class DesktopGestures {
         hasBaseline = false;
     }
 
-    private void capturePair(MotionEvent event, int ignoreIndex) {
+    private void capturePair(MotionEvent event, int ignoreIndex, float offsetX, float offsetY) {
         int idxA = -1, idxB = -1;
         int count = event.getPointerCount();
         for (int i = 0; i < count; i++) {
@@ -136,8 +136,8 @@ public final class DesktopGestures {
         }
         pointerIdA = event.getPointerId(idxA);
         pointerIdB = event.getPointerId(idxB);
-        float ax = event.getX(idxA), ay = event.getY(idxA);
-        float bx = event.getX(idxB), by = event.getY(idxB);
+        float ax = event.getX(idxA) + offsetX, ay = event.getY(idxA) + offsetY;
+        float bx = event.getX(idxB) + offsetX, by = event.getY(idxB) + offsetY;
         float span = (float) Math.hypot(ax - bx, ay - by);
         float focusX = (ax + bx) * 0.5f;
         float focusY = (ay + by) * 0.5f;
@@ -164,6 +164,11 @@ public final class DesktopGestures {
     }
 
     public boolean onTouch(MotionEvent event, boolean allowRightClick, boolean allowScrollThrough) {
+        return onTouch(event, 0f, 0f, allowRightClick, allowScrollThrough);
+    }
+
+    public boolean onTouch(MotionEvent event, float offsetX, float offsetY,
+                           boolean allowRightClick, boolean allowScrollThrough) {
         if ((!enabled && !allowScrollThrough) || event.getToolType(0) != MotionEvent.TOOL_TYPE_FINGER) return false;
         int action = event.getActionMasked();
         if (action == MotionEvent.ACTION_DOWN) {
@@ -176,7 +181,7 @@ public final class DesktopGestures {
         boolean wasConsuming = consuming;
         if (action == MotionEvent.ACTION_POINTER_DOWN) {
             if (!hasBaseline && event.getPointerCount() >= 2) {
-                capturePair(event, -1);
+                capturePair(event, -1, offsetX, offsetY);
                 boolean passive = allowScrollThrough && !enabled;
                 if (passive) {
                     consuming = false;
@@ -190,7 +195,7 @@ public final class DesktopGestures {
             int liftedId = event.getPointerId(liftedIndex);
             if (event.getPointerCount() - 1 >= 2) {
                 if (!hasBaseline || liftedId == pointerIdA || liftedId == pointerIdB) {
-                    capturePair(event, liftedIndex);
+                    capturePair(event, liftedIndex, offsetX, offsetY);
                 }
             } else {
                 clearPair();
@@ -203,13 +208,13 @@ public final class DesktopGestures {
             int idxA = hasBaseline ? event.findPointerIndex(pointerIdA) : -1;
             int idxB = hasBaseline ? event.findPointerIndex(pointerIdB) : -1;
             if (idxA < 0 || idxB < 0) {
-                capturePair(event, -1);
+                capturePair(event, -1, offsetX, offsetY);
                 idxA = hasBaseline ? event.findPointerIndex(pointerIdA) : -1;
                 idxB = hasBaseline ? event.findPointerIndex(pointerIdB) : -1;
             }
             if (idxA >= 0 && idxB >= 0) {
-                float ax = event.getX(idxA), ay = event.getY(idxA);
-                float bx = event.getX(idxB), by = event.getY(idxB);
+                float ax = event.getX(idxA) + offsetX, ay = event.getY(idxA) + offsetY;
+                float bx = event.getX(idxB) + offsetX, by = event.getY(idxB) + offsetY;
                 float span = (float) Math.hypot(ax - bx, ay - by);
                 float focusX = (ax + bx) * 0.5f;
                 float focusY = (ay + by) * 0.5f;

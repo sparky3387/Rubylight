@@ -18,7 +18,8 @@
       "shared_folders": false,
       "coop_join": false,
       "restart_shutdown": false,
-      "pairing_approve": false
+      "pairing_approve": false,
+      "sleep": false
     },
     "codecs": ["h264", "hevc", "hevc10", "av1", "av1_10"],
     "virtual_display": true,

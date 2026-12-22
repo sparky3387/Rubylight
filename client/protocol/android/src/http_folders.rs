@@ -8,7 +8,8 @@
 use std::io::{Read, Write};
 
 use jni::JNIEnv;
-use jni::objects::{GlobalRef, JClass, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JClass, JMethodID, JObject, JString, JValue};
+use jni::signature::{Primitive, ReturnType};
 use jni::sys::{jint, jlong, jstring};
 use nightjar_core::http::{EntryKind, Error, FileError, FileRefusal, TransferCancel};
 use serde_json::{Value, json};
@@ -156,9 +157,40 @@ fn ensure_cached_byte_array<'a>(
     Ok(&slot.as_ref().expect("allocated above").0)
 }
 
+struct CachedMethod<'local, 'obj> {
+    target: &'obj JObject<'local>,
+    name: &'static str,
+    sig: &'static str,
+    id: Option<JMethodID>,
+}
+
+impl<'local, 'obj> CachedMethod<'local, 'obj> {
+    fn new(target: &'obj JObject<'local>, name: &'static str, sig: &'static str) -> Self {
+        Self {
+            target,
+            name,
+            sig,
+            id: None,
+        }
+    }
+
+    fn resolve(&mut self, env: &mut JNIEnv<'_>) -> Result<JMethodID, jni::errors::Error> {
+        if let Some(id) = self.id {
+            return Ok(id);
+        }
+        if self.target.is_null() {
+            return Err(jni::errors::Error::NullPtr("JNI callback object"));
+        }
+        let class = env.get_object_class(self.target)?;
+        let id = env.get_method_id(&class, self.name, self.sig)?;
+        self.id = Some(id);
+        Ok(id)
+    }
+}
+
 struct JniDownloadSink<'local, 'env, 'obj> {
     env: &'env mut JNIEnv<'local>,
-    sink: &'obj JObject<'local>,
+    write_method: CachedMethod<'local, 'obj>,
     buf_array: Option<(GlobalRef, usize)>,
 }
 
@@ -169,24 +201,29 @@ impl Write for JniDownloadSink<'_, '_, '_> {
         }
         let Self {
             env,
-            sink,
+            write_method,
             buf_array,
         } = self;
         let len = i32::try_from(buf.len()).unwrap_or(i32::MAX);
         let write_slice = &buf[..len as usize];
         let res = env.with_local_frame(4, |env| {
+            let method = write_method.resolve(env)?;
             let global = ensure_cached_byte_array(env, buf_array, write_slice.len())?;
             env.set_byte_array_region(byte_array(global), 0, jbytes(write_slice))?;
-            env.call_method(
-                *sink,
-                "write",
-                "([BII)V",
-                &[
-                    JValue::Object(global.as_obj()),
-                    JValue::Int(0),
-                    JValue::Int(len),
-                ],
-            )?;
+            // SAFETY: `method` was resolved from `write_method.target`'s runtime class for
+            // `([BII)V`, matching the `(byte[], int, int)` arguments and `Void` return type.
+            unsafe {
+                env.call_method_unchecked(
+                    write_method.target,
+                    method,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[
+                        JValue::Object(global.as_obj()).as_jni(),
+                        JValue::Int(0).as_jni(),
+                        JValue::Int(len).as_jni(),
+                    ],
+                )?;
+            }
             Ok::<(), jni::errors::Error>(())
         });
         if res.is_err() {
@@ -205,7 +242,7 @@ impl Write for JniDownloadSink<'_, '_, '_> {
 
 struct JniUploadSource<'local, 'env, 'obj> {
     env: &'env mut JNIEnv<'local>,
-    source: &'obj JObject<'local>,
+    read_method: CachedMethod<'local, 'obj>,
     remaining: u64,
     checked_eof: bool,
     buf_array: Option<(GlobalRef, usize)>,
@@ -232,26 +269,30 @@ impl JniUploadSource<'_, '_, '_> {
         }
         let Self {
             env,
-            source,
+            read_method,
             buf_array,
             ..
         } = self;
         let ask = i32::try_from(dst.len()).unwrap_or(i32::MAX);
         let dst = &mut dst[..ask as usize];
         let res = env.with_local_frame(4, |env| {
+            let method = read_method.resolve(env)?;
             let global = ensure_cached_byte_array(env, buf_array, dst.len())?;
-            let raw_n = env
-                .call_method(
-                    *source,
-                    "read",
-                    "([BII)I",
+            // SAFETY: `method` was resolved from `read_method.target`'s runtime class for
+            // `([BII)I`, matching the `(byte[], int, int)` arguments and `Int` return type.
+            let raw_n = unsafe {
+                env.call_method_unchecked(
+                    read_method.target,
+                    method,
+                    ReturnType::Primitive(Primitive::Int),
                     &[
-                        JValue::Object(global.as_obj()),
-                        JValue::Int(0),
-                        JValue::Int(ask),
+                        JValue::Object(global.as_obj()).as_jni(),
+                        JValue::Int(0).as_jni(),
+                        JValue::Int(ask).as_jni(),
                     ],
                 )?
-                .i()?;
+            }
+            .i()?;
             let Some(n) = validate_java_read_len(dst.len(), raw_n)? else {
                 return Ok::<Option<usize>, jni::errors::Error>(None);
             };
@@ -310,28 +351,55 @@ impl Read for JniUploadSource<'_, '_, '_> {
     }
 }
 
-pub(crate) fn call_folder_progress(env: &mut JNIEnv, progress: &JObject, done: u64, total: Option<u64>) {
-    if progress.is_null() {
-        return;
+struct JniFolderProgress<'local, 'obj> {
+    on_progress: CachedMethod<'local, 'obj>,
+}
+
+impl<'local, 'obj> JniFolderProgress<'local, 'obj> {
+    fn new(progress: &'obj JObject<'local>) -> Self {
+        Self {
+            on_progress: CachedMethod::new(progress, "onProgress", "(JJ)V"),
+        }
     }
-    let total_jlong = total
-        .map(|t| i64::try_from(t).unwrap_or(i64::MAX))
-        .unwrap_or(-1);
-    let called = env.with_local_frame(4, |env| {
-        env.call_method(
-            progress,
-            "onProgress",
-            "(JJ)V",
-            &[
-                JValue::Long(i64::try_from(done).unwrap_or(i64::MAX)),
-                JValue::Long(total_jlong),
-            ],
-        )
-        .map(|_| ())
-    });
-    if called.is_err() && env.exception_check().unwrap_or(false) {
-        let _ = env.exception_clear();
+
+    fn notify(&mut self, env: &mut JNIEnv<'_>, done: u64, total: Option<u64>) {
+        if self.on_progress.target.is_null() {
+            return;
+        }
+        let total_jlong = total
+            .map(|t| i64::try_from(t).unwrap_or(i64::MAX))
+            .unwrap_or(-1);
+        let done_jlong = i64::try_from(done).unwrap_or(i64::MAX);
+        let called = env.with_local_frame(4, |env| {
+            let method = self.on_progress.resolve(env)?;
+            // SAFETY: `method` was resolved from `on_progress.target`'s runtime class for
+            // `(JJ)V`, matching the two `long` arguments and `Void` return type.
+            unsafe {
+                env.call_method_unchecked(
+                    self.on_progress.target,
+                    method,
+                    ReturnType::Primitive(Primitive::Void),
+                    &[
+                        JValue::Long(done_jlong).as_jni(),
+                        JValue::Long(total_jlong).as_jni(),
+                    ],
+                )
+            }
+            .map(|_| ())
+        });
+        if called.is_err() && env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+        }
     }
+}
+
+pub(crate) fn call_folder_progress(
+    env: &mut JNIEnv,
+    progress: &JObject,
+    done: u64,
+    total: Option<u64>,
+) {
+    JniFolderProgress::new(progress).notify(env, done, total);
 }
 
 #[unsafe(no_mangle)]
@@ -384,14 +452,15 @@ fn folder_download_impl<'local>(
             let vm = env.get_java_vm().ok();
             let mut sink = JniDownloadSink {
                 env: &mut env,
-                sink: &sink_obj,
+                write_method: CachedMethod::new(&sink_obj, "write", "([BII)V"),
                 buf_array: None,
             };
+            let mut progress = JniFolderProgress::new(&progress_obj);
             let mut on_progress = |done: u64, total: Option<u64>| {
                 if let Some(ref vm) = vm
                     && let Ok(mut guard) = vm.get_env()
                 {
-                    call_folder_progress(&mut guard, &progress_obj, done, total);
+                    progress.notify(&mut guard, done, total);
                 }
             };
             match client.download_folder_file_stream(
@@ -468,7 +537,7 @@ fn folder_upload_impl<'local>(
             let vm = env.get_java_vm().ok();
             let mut source = JniUploadSource {
                 env: &mut env,
-                source: &source_obj,
+                read_method: CachedMethod::new(&source_obj, "read", "([BII)I"),
                 remaining: len,
                 checked_eof: false,
                 buf_array: None,
@@ -490,11 +559,12 @@ fn folder_upload_impl<'local>(
                     }
                 }
             }
+            let mut progress = JniFolderProgress::new(&progress_obj);
             let mut on_progress = |done: u64, total: u64| {
                 if let Some(ref vm) = vm
                     && let Ok(mut guard) = vm.get_env()
                 {
-                    call_folder_progress(&mut guard, &progress_obj, done, Some(total));
+                    progress.notify(&mut guard, done, Some(total));
                 }
             };
             match client.upload_folder_file(

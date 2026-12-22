@@ -42,7 +42,10 @@ impl Style {
 
     /// The style of several attached controllers: the first PlayStation or Switch one sets it.
     pub fn of_styles(styles: impl IntoIterator<Item = Style>) -> Style {
-        styles.into_iter().find(|style| *style != Style::Xbox).unwrap_or(Style::Xbox)
+        styles
+            .into_iter()
+            .find(|style| *style != Style::Xbox)
+            .unwrap_or(Style::Xbox)
     }
 
     /// The label on the face button at `face`: Switch labels follow its layout (south is B).
@@ -104,7 +107,11 @@ impl Style {
     /// The buttons the controller mouse clicks left and right with: the PC's A and B, which the
     /// Nintendo layout setting moves from south and east to east and south.
     pub fn mouse_clicks(self, swapped: bool) -> (&'static str, &'static str) {
-        let (left, right) = if swapped { (Face::East, Face::South) } else { (Face::South, Face::East) };
+        let (left, right) = if swapped {
+            (Face::East, Face::South)
+        } else {
+            (Face::South, Face::East)
+        };
         (self.face(left), self.face(right))
     }
 }
@@ -201,7 +208,11 @@ pub fn glyph(source: Source, hint: Hint, swap_face_buttons: bool) -> Option<Glyp
             Hint::Back => Glyph::RemoteBack,
         }),
         Source::Pad(style) => {
-            let (go, back) = if swap_face_buttons { (Face::East, Face::South) } else { (Face::South, Face::East) };
+            let (go, back) = if swap_face_buttons {
+                (Face::East, Face::South)
+            } else {
+                (Face::South, Face::East)
+            };
             Some(Glyph::Button(style.face(match hint {
                 Hint::Go => go,
                 Hint::More => Face::North,
@@ -218,7 +229,9 @@ pub const FIGTREE_LANGUAGES: [&str; 6] = ["en", "de", "es", "fr", "it", "pt"];
 /// Whether the interface draws in Figtree for `locale` (`de`, `pt-BR`, `pt_BR`, `zh-Hans`).
 pub fn figtree_covers(locale: &str) -> bool {
     let language = locale.split(['-', '_']).next().unwrap_or_default();
-    FIGTREE_LANGUAGES.iter().any(|covered| covered.eq_ignore_ascii_case(language))
+    FIGTREE_LANGUAGES
+        .iter()
+        .any(|covered| covered.eq_ignore_ascii_case(language))
 }
 
 #[cfg(test)]
@@ -232,13 +245,35 @@ mod tests {
     #[test]
     fn each_device_names_its_own_keys() {
         let xbox = Source::Pad(Style::of_vendor(0x045E));
-        assert_eq!((text(xbox, Hint::Go), text(xbox, Hint::More)), (Some("A"), Some("Y")));
+        assert_eq!(
+            (text(xbox, Hint::Go), text(xbox, Hint::More)),
+            (Some("A"), Some("Y"))
+        );
         let sony = Source::Pad(Style::of_vendor(SONY_VENDOR));
-        assert_eq!((text(sony, Hint::Go), text(sony, Hint::More)), (Some("×"), Some("△")));
+        assert_eq!(
+            (text(sony, Hint::Go), text(sony, Hint::More)),
+            (Some("×"), Some("△"))
+        );
         let nintendo = Source::Pad(Style::of_vendor(NINTENDO_VENDOR));
-        assert_eq!((text(nintendo, Hint::Go), text(nintendo, Hint::More)), (Some("B"), Some("X")));
-        assert_eq!((text(Source::Keyboard, Hint::Go), text(Source::Keyboard, Hint::More), text(Source::Keyboard, Hint::Back)), (Some("Enter"), Some("F"), Some("Esc")));
-        assert_eq!((text(Source::Remote, Hint::Go), text(Source::Remote, Hint::More)), (Some("OK"), Some("Hold OK")));
+        assert_eq!(
+            (text(nintendo, Hint::Go), text(nintendo, Hint::More)),
+            (Some("B"), Some("X"))
+        );
+        assert_eq!(
+            (
+                text(Source::Keyboard, Hint::Go),
+                text(Source::Keyboard, Hint::More),
+                text(Source::Keyboard, Hint::Back)
+            ),
+            (Some("Enter"), Some("F"), Some("Esc"))
+        );
+        assert_eq!(
+            (
+                text(Source::Remote, Hint::Go),
+                text(Source::Remote, Hint::More)
+            ),
+            (Some("OK"), Some("Hold OK"))
+        );
     }
 
     #[test]
@@ -250,8 +285,16 @@ mod tests {
                 assert_eq!(glyph(source, hint, true), None);
             }
         }
-        assert!(Source::Remote.hinted() && Source::Keyboard.hinted() && Source::Pad(Style::Xbox).hinted());
-        assert_eq!(Source::default(), Source::Touch, "before any input there is nothing to name");
+        assert!(
+            Source::Remote.hinted()
+                && Source::Keyboard.hinted()
+                && Source::Pad(Style::Xbox).hinted()
+        );
+        assert_eq!(
+            Source::default(),
+            Source::Touch,
+            "before any input there is nothing to name"
+        );
     }
 
     #[test]
@@ -265,12 +308,18 @@ mod tests {
         assert_eq!(glyph(xbox, Hint::Back, false).map(Glyph::en), Some("B"));
         // A keyboard and a remote have no such setting.
         assert_eq!(glyph(Source::Keyboard, Hint::Go, true), Some(Glyph::Enter));
-        assert_eq!(glyph(Source::Remote, Hint::Back, true), Some(Glyph::RemoteBack));
+        assert_eq!(
+            glyph(Source::Remote, Hint::Back, true),
+            Some(Glyph::RemoteBack)
+        );
     }
 
     #[test]
     fn the_first_playstation_or_switch_controller_sets_the_style() {
-        assert_eq!(Style::of_styles([Style::Xbox, Style::Nintendo, Style::PlayStation]), Style::Nintendo);
+        assert_eq!(
+            Style::of_styles([Style::Xbox, Style::Nintendo, Style::PlayStation]),
+            Style::Nintendo
+        );
         assert_eq!(Style::of_styles([Style::Xbox, Style::Xbox]), Style::Xbox);
         assert_eq!(Style::of_styles([]), Style::Xbox);
         assert_eq!(Style::of_vendor(0), Style::Xbox);
@@ -278,9 +327,30 @@ mod tests {
 
     #[test]
     fn a_controllers_other_buttons_keep_their_names() {
-        assert_eq!((Style::Xbox.start(), Style::PlayStation.start(), Style::Nintendo.start()), ("Start", "Options", "+"));
-        assert_eq!((Style::Xbox.select(), Style::PlayStation.select(), Style::Nintendo.select()), ("Select", "Share", "−"));
-        assert_eq!((Style::Xbox.left_shoulder(), Style::PlayStation.right_shoulder(), Style::Nintendo.left_shoulder()), ("LB", "R1", "L"));
+        assert_eq!(
+            (
+                Style::Xbox.start(),
+                Style::PlayStation.start(),
+                Style::Nintendo.start()
+            ),
+            ("Start", "Options", "+")
+        );
+        assert_eq!(
+            (
+                Style::Xbox.select(),
+                Style::PlayStation.select(),
+                Style::Nintendo.select()
+            ),
+            ("Select", "Share", "−")
+        );
+        assert_eq!(
+            (
+                Style::Xbox.left_shoulder(),
+                Style::PlayStation.right_shoulder(),
+                Style::Nintendo.left_shoulder()
+            ),
+            ("LB", "R1", "L")
+        );
         assert_eq!(Style::Xbox.chord(&["Start", "Select"]), "Start+Select");
         assert_eq!(Style::Nintendo.chord(&["+", "−"]), "+ + −");
         assert_eq!(Style::Nintendo.mouse_clicks(false), ("B", "A"));
@@ -290,7 +360,15 @@ mod tests {
 
     #[test]
     fn every_glyph_has_a_name_and_english_text() {
-        for glyph in [Glyph::Button("A"), Glyph::Key("F"), Glyph::Enter, Glyph::Escape, Glyph::RemoteOk, Glyph::RemoteHoldOk, Glyph::RemoteBack] {
+        for glyph in [
+            Glyph::Button("A"),
+            Glyph::Key("F"),
+            Glyph::Enter,
+            Glyph::Escape,
+            Glyph::RemoteOk,
+            Glyph::RemoteHoldOk,
+            Glyph::RemoteBack,
+        ] {
             assert!(!glyph.en().is_empty() && !glyph.key().is_empty());
         }
     }
@@ -300,7 +378,9 @@ mod tests {
         for locale in ["en", "de", "es", "fr", "it", "pt-BR", "pt_BR", "EN-us"] {
             assert!(figtree_covers(locale), "{locale}");
         }
-        for locale in ["pl", "tr", "vi", "ru", "uk", "ja", "ko", "zh-Hans", "zh_Hant", ""] {
+        for locale in [
+            "pl", "tr", "vi", "ru", "uk", "ja", "ko", "zh-Hans", "zh_Hant", "",
+        ] {
             assert!(!figtree_covers(locale), "{locale}");
         }
     }

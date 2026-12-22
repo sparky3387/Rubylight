@@ -53,11 +53,27 @@ def load_catalog(root=ROOT):
     data["_android_by_key"] = {s["key"]: s for s in data["android_setting"]}
     data["_desktop_by_key"] = {s["key"]: s for s in data["desktop_setting"]}
     for s in data["android_setting"]:
-        if "desktop_key" in s and s["desktop_key"] not in data["_desktop_by_key"]:
-            raise ValueError(f"Unknown desktop_key {s['desktop_key']!r} on android_setting {s['key']!r}")
+        if "desktop_key" in s:
+            dk = s["desktop_key"]
+            if dk not in data["_desktop_by_key"]:
+                raise ValueError(f"Unknown desktop_key {dk!r} on android_setting {s['key']!r}")
+            back = data["_desktop_by_key"][dk].get("android_key")
+            if back != s["key"]:
+                raise ValueError(
+                    f"Asymmetric mapping: android_setting {s['key']!r} -> desktop_key {dk!r}, "
+                    f"but desktop_setting {dk!r} has android_key {back!r}"
+                )
     for s in data["desktop_setting"]:
-        if "android_key" in s and s["android_key"] not in data["_android_by_key"]:
-            raise ValueError(f"Unknown android_key {s['android_key']!r} on desktop_setting {s['key']!r}")
+        if "android_key" in s:
+            ak = s["android_key"]
+            if ak not in data["_android_by_key"]:
+                raise ValueError(f"Unknown android_key {ak!r} on desktop_setting {s['key']!r}")
+            back = data["_android_by_key"][ak].get("desktop_key")
+            if back != s["key"]:
+                raise ValueError(
+                    f"Asymmetric mapping: desktop_setting {s['key']!r} -> android_key {ak!r}, "
+                    f"but android_setting {ak!r} has desktop_key {back!r}"
+                )
     return data
 
 

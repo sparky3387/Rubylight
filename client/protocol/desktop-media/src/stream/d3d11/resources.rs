@@ -3,14 +3,14 @@
 
 use std::ffi::c_void;
 
-use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION_TEXTURE2D;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::IDXGISwapChain;
+use windows::core::Interface;
 
-use crate::media;
 use super::super::gpu_planes::Lease;
+use crate::media;
 
 /// The pixel shaders of the direct draw (planes_direct.hlsl) and its constants (b1).
 pub(super) struct DirectShaders {
@@ -53,14 +53,25 @@ impl BackBuffer {
     ///
     /// # Safety
     /// `swap_chain` is the live `IDXGISwapChain` of the renderer, called after `SDL_FlushRenderer`.
-    pub unsafe fn view(&mut self, swap_chain: *mut c_void, _size: (i32, i32)) -> Result<ID3D11RenderTargetView, String> {
+    pub unsafe fn view(
+        &mut self,
+        swap_chain: *mut c_void,
+        _size: (i32, i32),
+    ) -> Result<ID3D11RenderTargetView, String> {
         // SAFETY: caller guarantees `swap_chain` is the live `IDXGISwapChain` of the renderer.
         unsafe {
-            let chain = IDXGISwapChain::from_raw_borrowed(&swap_chain).ok_or("the renderer has no swap chain")?;
-            let buffer = chain.GetBuffer::<ID3D11Texture2D>(0).map_err(|e| format!("the back buffer: {e}"))?;
-            let device = buffer.GetDevice().map_err(|e| format!("the back buffer's device: {e}"))?;
+            let chain = IDXGISwapChain::from_raw_borrowed(&swap_chain)
+                .ok_or("the renderer has no swap chain")?;
+            let buffer = chain
+                .GetBuffer::<ID3D11Texture2D>(0)
+                .map_err(|e| format!("the back buffer: {e}"))?;
+            let device = buffer
+                .GetDevice()
+                .map_err(|e| format!("the back buffer's device: {e}"))?;
             let mut target = None;
-            device.CreateRenderTargetView(&buffer, None, Some(&mut target)).map_err(|e| format!("the back buffer's view: {e}"))?;
+            device
+                .CreateRenderTargetView(&buffer, None, Some(&mut target))
+                .map_err(|e| format!("the back buffer's view: {e}"))?;
             target.ok_or_else(|| "no back buffer view".to_owned())
         }
     }
@@ -73,13 +84,23 @@ impl BackBuffer {
 
 /// The source of the plane pass with the 4:4:4 surface entry (`surface444.hlsl`) appended.
 pub(super) fn surface_source() -> Vec<u8> {
-    [include_bytes!("../../pyrowave.hlsl").as_slice(), b"\n", include_bytes!("../../surface444.hlsl")].concat()
+    [
+        include_bytes!("../../pyrowave.hlsl").as_slice(),
+        b"\n",
+        include_bytes!("../../surface444.hlsl"),
+    ]
+    .concat()
 }
 
 /// The source of the direct draw: the plane shader with the surface entry and the direct entries
 /// (`planes_direct.hlsl`) appended.
 pub(super) fn direct_source() -> Vec<u8> {
-    [surface_source().as_slice(), b"\n", include_bytes!("../../planes_direct.hlsl")].concat()
+    [
+        surface_source().as_slice(),
+        b"\n",
+        include_bytes!("../../planes_direct.hlsl"),
+    ]
+    .concat()
 }
 
 /// How the surface entry reads a 4:4:4 D3D11VA surface of `format` (`media::FRAME_D3D11_444`):
@@ -99,7 +120,10 @@ pub(crate) fn surface_view(format: DXGI_FORMAT) -> Option<(DXGI_FORMAT, u32)> {
 /// The surface entry's constants for a surface of `format`: the planar picture's
 /// (`present::planar_parameters`: size, range, matrix, HDR, HLG) with the depth and sample flags of
 /// the surface in place of the planes' (16, 64).
-pub(crate) fn surface_parameters(mut parameters: [u32; 8], format: DXGI_FORMAT) -> Option<[u32; 8]> {
+pub(crate) fn surface_parameters(
+    mut parameters: [u32; 8],
+    format: DXGI_FORMAT,
+) -> Option<[u32; 8]> {
     let (_, flags) = surface_view(format)?;
     parameters[6] = parameters[6] & !(16 | 64 | 256) | flags;
     Some(parameters)
@@ -115,18 +139,55 @@ pub(super) struct SurfaceCopy {
 }
 
 impl SurfaceCopy {
-    pub(super) unsafe fn new(device: &ID3D11Device, format: DXGI_FORMAT, view_format: DXGI_FORMAT, size: (u32, u32)) -> windows::core::Result<Self> {
+    pub(super) unsafe fn new(
+        device: &ID3D11Device,
+        format: DXGI_FORMAT,
+        view_format: DXGI_FORMAT,
+        size: (u32, u32),
+    ) -> windows::core::Result<Self> {
         // SAFETY: caller guarantees `device` is live on this thread.
         unsafe {
             let mut texture = None;
-            device.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: size.0, Height: size.1, MipLevels: 1, ArraySize: 1, Format: format,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() }, None, Some(&mut texture))?;
+            device.CreateTexture2D(
+                &D3D11_TEXTURE2D_DESC {
+                    Width: size.0,
+                    Height: size.1,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                    ..Default::default()
+                },
+                None,
+                Some(&mut texture),
+            )?;
             let texture = texture.unwrap();
             let mut view = None;
-            device.CreateShaderResourceView(&texture, Some(&D3D11_SHADER_RESOURCE_VIEW_DESC { Format: view_format, ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
-                Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 } } }), Some(&mut view))?;
-            Ok(Self { format, size, texture, view: [view] })
+            device.CreateShaderResourceView(
+                &texture,
+                Some(&D3D11_SHADER_RESOURCE_VIEW_DESC {
+                    Format: view_format,
+                    ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+                    Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D11_TEX2D_SRV {
+                            MostDetailedMip: 0,
+                            MipLevels: 1,
+                        },
+                    },
+                }),
+                Some(&mut view),
+            )?;
+            Ok(Self {
+                format,
+                size,
+                texture,
+                view: [view],
+            })
         }
     }
 }
@@ -139,8 +200,15 @@ pub(super) struct FramePlanes {
 }
 
 impl FramePlanes {
-    pub(super) unsafe fn new(device: &ID3D11Device, layout: media::PlanarLayout) -> windows::core::Result<Self> {
-        let format = if layout.ten_bit { DXGI_FORMAT_R16_UNORM } else { DXGI_FORMAT_R8_UNORM };
+    pub(super) unsafe fn new(
+        device: &ID3D11Device,
+        layout: media::PlanarLayout,
+    ) -> windows::core::Result<Self> {
+        let format = if layout.ten_bit {
+            DXGI_FORMAT_R16_UNORM
+        } else {
+            DXGI_FORMAT_R8_UNORM
+        };
         let mut textures = Vec::with_capacity(3);
         let mut views = [None, None, None];
         // SAFETY: caller guarantees `device` is live on this thread.
@@ -148,22 +216,45 @@ impl FramePlanes {
             for (plane, view) in views.iter_mut().enumerate() {
                 let (width, height) = layout.plane_size(plane);
                 let mut texture = None;
-                device.CreateTexture2D(&D3D11_TEXTURE2D_DESC { Width: width, Height: height, MipLevels: 1, ArraySize: 1, Format: format,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Usage: D3D11_USAGE_DEFAULT,
-                    BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32, ..Default::default() }, None, Some(&mut texture))?;
+                device.CreateTexture2D(
+                    &D3D11_TEXTURE2D_DESC {
+                        Width: width,
+                        Height: height,
+                        MipLevels: 1,
+                        ArraySize: 1,
+                        Format: format,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Usage: D3D11_USAGE_DEFAULT,
+                        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+                        ..Default::default()
+                    },
+                    None,
+                    Some(&mut texture),
+                )?;
                 let texture = texture.unwrap();
                 device.CreateShaderResourceView(&texture, None, Some(view))?;
                 textures.push(texture);
             }
         }
         let textures: [ID3D11Texture2D; 3] = textures.try_into().unwrap_or_else(|_| unreachable!());
-        Ok(Self { layout, textures, views })
+        Ok(Self {
+            layout,
+            textures,
+            views,
+        })
     }
 }
 
 /// Gives the plane set back as `value` on the reuse fence. The set goes back also when the signal
 /// fails: the draw is queued and the error ends the stream, so the set must not stay held.
-pub(crate) fn hand_back(lease: &Lease, value: u64, signal: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+pub(crate) fn hand_back(
+    lease: &Lease,
+    value: u64,
+    signal: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
     let signalled = signal();
     lease.release_after(value);
     signalled

@@ -59,11 +59,14 @@ fn expected(findings: &[Finding], host: Option<&DoctorSnapshot>) -> Value {
         metalfx: false,
         upscaler: ActiveUpscaler::Off,
         receive_buffer: None,
+        wireless: false,
+        wifi_keepawake_active: false,
     };
     let can = Abilities {
         bitrate: true,
         live_kbps: 45_000,
         resize: true,
+        wifi_keepawake: false,
     };
     json!({ "ok": diagnose(&report, host, &stream, &device, &can) })
 }
@@ -188,4 +191,22 @@ fn a_malformed_request_is_refused_with_its_reason() {
     assert_eq!(answer(&unknown)["error"], "invalid");
     let bad: Value = serde_json::from_str(&call("not json")).unwrap();
     assert_eq!(bad["error"], "invalid");
+}
+
+#[test]
+fn wireless_bursts_prioritize_wifi_keepawake_over_bitrate_stepdown() {
+    let mut req = request(&["BURSTS"], Value::Null);
+    req["report"]["late_samples"] = json!(8);
+    req["device"]["wireless"] = json!(true);
+    req["abilities"]["wifi_keepawake"] = json!(true);
+    let ok = &answer(&req)["ok"];
+    assert_eq!(ok["cause"], "network_jitter");
+    assert_eq!(ok["remedies"][0], json!({"remedy": "wifi_keep_awake"}));
+    assert_eq!(ok["remedies"][1]["remedy"], "bitrate_stepdown");
+
+    req["device"]["wifi_keepawake_active"] = json!(true);
+    req["abilities"]["wifi_keepawake"] = json!(false);
+    let ok = &answer(&req)["ok"];
+    assert_eq!(ok["remedies"].as_array().unwrap().len(), 1);
+    assert_eq!(ok["remedies"][0]["remedy"], "bitrate_stepdown");
 }

@@ -25,18 +25,31 @@ pub use state::{DoctorV2, POLL_EVERY, Pick, Poll, Step};
 pub enum Answer {
     /// A read of `GET /stream/doctor`; the error is for the log.
     Snapshot(Result<DoctorSnapshot, String>),
-    /// The host's answer to its step-down or the undo; the error is the PC's own words.
+    /// The host's answer to its remedy apply or undo; the error is the PC's own words.
     Applied {
+        remedy: RemedyId,
         undo: bool,
         result: Result<DoctorSnapshot, String>,
     },
+}
+
+/// Whether VRR is actually active for Stream Doctor overlay warnings: requires the launch plan's
+/// effective VRR flag, no runtime VRR fallback, and fullscreen/Gamescope/KMS presentation.
+pub(crate) fn doctor_vrr_active(
+    plan_vrr: bool,
+    fell_back: bool,
+    window_mode: config::WindowMode,
+    gamescope: bool,
+    kms: bool,
+) -> bool {
+    plan_vrr && !fell_back && (window_mode != config::WindowMode::Windowed || gamescope || kms)
 }
 
 /// The platform this build runs on.
 pub fn platform() -> Platform {
     if cfg!(target_os = "macos") {
         Platform::MacOs
-    } else if cfg!(target_os = "ios") {
+    } else if cfg!(any(target_os = "ios", target_os = "tvos")) {
         Platform::Ios
     } else if cfg!(target_os = "linux") {
         Platform::Linux
@@ -73,6 +86,7 @@ pub struct Look {
     pub upscaler: ActiveUpscaler,
     pub busy: bool,
     pub undo_bitrate: bool,
+    pub undo_wifi_keepawake: bool,
     pub undo_resolution: bool,
     pub replaced: bool,
     pub technical: String,
@@ -129,37 +143,52 @@ impl Streaming {
             screen_height: screen.1,
         };
         // MetalFX is offered where its probe passed and nothing but the stream's size held it back.
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        #[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
         let metalfx = metalfx_supported()
             && !self.upscale_failed
             && self
                 .metalfx_blocked
                 .is_none_or(|why| why == "no upscale needed");
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "tvos")))]
         let metalfx = false;
         let bytes = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
         let device = DeviceFacts {
             platform: platform(),
-            constrained: crate::handheld::gamescope() || cfg!(target_os = "ios"),
+            constrained: crate::handheld::gamescope()
+                || cfg!(any(target_os = "ios", target_os = "tvos")),
             metalfx,
             upscaler: active_upscaler(
                 self.settings.upscaling,
-                cfg!(any(target_os = "macos", target_os = "ios")),
+                cfg!(any(
+                    target_os = "macos",
+                    target_os = "ios",
+                    target_os = "tvos"
+                )),
             ),
             receive_buffer: self
                 .doctor
                 .receive_buffer
                 .map(|b| (bytes(b.granted), bytes(b.asked))),
+            wireless: self.facts.wireless,
+            wifi_keepawake_active: self.facts.wifi_keepawake_active
+                || self.doctor_v2.host_keepawake_trial().is_some(),
         };
+        let vrr_active = doctor_vrr_active(
+            self.plan.vrr,
+            self.vrr.fell_back,
+            self.settings.window_mode,
+            crate::handheld::gamescope(),
+            crate::kms::active(),
+        );
+        let steamos_vrr_hint = self.doctor_v2.cached_vrr_overlay_warning(
+            vrr_active,
+            Instant::now(),
+            steamos_vrr::overlay_warning::live_vrr_overlay_warning,
+        );
         let host = self.doctor_v2.snapshot.as_ref().filter(|_| offered);
         let diagnosis = policy::diagnose(&report, host, &stream, &device, &can);
         let mut technical = doctor::report_text(&report);
-        let steamos_vrr_hint = steamos_vrr::overlay_warning::live_vrr_overlay_warning(
-            self.settings.vrr
-                && (self.settings.window_mode != config::WindowMode::Windowed
-                    || crate::handheld::gamescope()
-                    || crate::kms::active()),
-        );
+        let wlan_hint = self.doctor.wlan_streaming_hint();
         let hints = [
             doctor::packed_hint(&report, packed),
             self.doctor.receive_buffer_hint(),
@@ -169,7 +198,10 @@ impl Streaming {
             technical.push_str("\n\n");
             technical.push_str(&hint);
         }
-        let extra_advice: Vec<String> = steamos_vrr_hint.into_iter().collect();
+        let extra_advice: Vec<String> = [wlan_hint, steamos_vrr_hint]
+            .into_iter()
+            .flatten()
+            .collect();
         Look {
             diagnosis,
             // A guest only while the PC knows the stream and names another device its owner.
@@ -178,6 +210,7 @@ impl Streaming {
             upscaler: device.upscaler,
             busy,
             undo_bitrate: self.doctor_v2.host_trial().is_some() || trial == TrialOffer::Undo,
+            undo_wifi_keepawake: self.doctor_v2.host_keepawake_trial().is_some(),
             undo_resolution: self.doctor_v2.resize_undo(self.quality_ceiling).is_some(),
             replaced: self.doctor_v2.replaced(),
             technical,
@@ -195,8 +228,8 @@ impl Streaming {
             return;
         };
         match step {
-            Step::HostApply => self.doctor_host(DoctorAction::Apply, None),
-            Step::HostUndo(id) => self.doctor_host(DoctorAction::Undo, Some(id)),
+            Step::HostApply(remedy) => self.doctor_host(DoctorAction::Apply, remedy, None),
+            Step::HostUndo(remedy, id) => self.doctor_host(DoctorAction::Undo, remedy, Some(id)),
             Step::Trial(offer) => self.health_trial(offer),
             Step::Mode(request) => {
                 // As the stream size's own Apply, which automatic quality holds.
@@ -216,9 +249,9 @@ impl Streaming {
         }
     }
 
-    /// The host's step-down or its undo, on a worker: the host's answer comes back as a notice.
-    fn doctor_host(&mut self, action: DoctorAction, trial_id: Option<String>) {
-        if self.doctor_v2.applying || self.bitrate_busy {
+    /// A host remedy apply or undo, on a worker: the host's answer comes back as a notice.
+    fn doctor_host(&mut self, action: DoctorAction, remedy: RemedyId, trial_id: Option<String>) {
+        if self.doctor_v2.applying || (remedy == RemedyId::BitrateStepdown && self.bitrate_busy) {
             return;
         }
         let Some(client) = lock(&self.shared.host_client).clone() else {
@@ -227,17 +260,24 @@ impl Streaming {
         let shared = self.shared.clone();
         let undo = action == DoctorAction::Undo;
         self.doctor_v2.applying = true;
-        self.bitrate_busy = true;
+        if remedy == RemedyId::BitrateStepdown {
+            self.bitrate_busy = true;
+        }
         std::thread::spawn(move || {
             let result = client
-                .stream_doctor_apply(action, RemedyId::BitrateStepdown, trial_id)
+                .stream_doctor_apply(action, remedy, trial_id)
                 .map_err(|e| plain(&e));
-            shared.notify(Notice::Doctor(Answer::Applied { undo, result }));
+            shared.notify(Notice::Doctor(Answer::Applied {
+                remedy,
+                undo,
+                result,
+            }));
         });
     }
 
     /// A worker's answer: a read is kept; a step that went through moves the stream's bitrate
-    /// to the PC's, and one refused leaves it as it was, with the PC's words as a toast.
+    /// or Wi-Fi keep-awake state to the PC's, and one refused leaves it as it was, with the PC's
+    /// words as a toast.
     pub(super) fn doctor_answer(&mut self, answer: Answer) {
         match answer {
             Answer::Snapshot(Ok(snapshot)) => {
@@ -252,36 +292,56 @@ impl Streaming {
                 }
                 self.doctor_v2.read_error = Some(error);
             }
-            Answer::Applied { undo, result } => {
+            Answer::Applied {
+                remedy,
+                undo,
+                result,
+            } => {
                 self.doctor_v2.applying = false;
-                self.bitrate_busy = false;
+                if remedy == RemedyId::BitrateStepdown {
+                    self.bitrate_busy = false;
+                }
                 match result {
-                    Ok(snapshot) => {
-                        let kbps = if undo {
-                            snapshot.encoder.as_ref().map_or(0, |e| e.live_bitrate_kbps)
-                        } else {
-                            let trials = &snapshot.active_trials;
-                            let trial = trials
-                                .iter()
-                                .find(|t| t.remedy == RemedyId::BitrateStepdown);
-                            trial.map_or(0, |t| t.applied_value)
-                        };
-                        self.doctor_v2.snapshot = Some(snapshot);
-                        if kbps > 0 {
-                            self.facts.bitrate_kbps = i32::try_from(kbps).unwrap_or(i32::MAX);
-                            self.bitrate_kbps = kbps;
-                            let now = self.started.elapsed().as_millis() as u64;
-                            if let Some(rates) = &mut self.rate_change {
-                                rates.bitrate_set(kbps, now);
+                    Ok(snapshot) => match remedy {
+                        RemedyId::BitrateStepdown => {
+                            let kbps = if undo {
+                                snapshot.encoder.as_ref().map_or(0, |e| e.live_bitrate_kbps)
+                            } else {
+                                let trials = &snapshot.active_trials;
+                                let trial = trials
+                                    .iter()
+                                    .find(|t| t.remedy == RemedyId::BitrateStepdown);
+                                trial.map_or(0, |t| t.applied_value)
+                            };
+                            self.doctor_v2.snapshot = Some(snapshot);
+                            if kbps > 0 {
+                                self.facts.bitrate_kbps = i32::try_from(kbps).unwrap_or(i32::MAX);
+                                self.bitrate_kbps = kbps;
+                                let now = self.started.elapsed().as_millis() as u64;
+                                if let Some(rates) = &mut self.rate_change {
+                                    rates.bitrate_set(kbps, now);
+                                }
+                                let mbps = doctor::number(f64::from(kbps) / 1000.0, 1);
+                                self.show_toast(trf("PC applied {} Mbps", &[&mbps]));
                             }
-                            let mbps = doctor::number(f64::from(kbps) / 1000.0, 1);
-                            self.show_toast(trf("PC applied {} Mbps", &[&mbps]));
                         }
-                    }
+                        RemedyId::WifiKeepAwake => {
+                            self.session.set_wifi_keepawake_uplink(!undo);
+                            self.doctor_v2.snapshot = Some(snapshot);
+                            self.show_toast(if undo {
+                                tr("Keep Wi-Fi awake turned off").to_owned()
+                            } else {
+                                tr("Keep Wi-Fi awake turned on for this stream").to_owned()
+                            });
+                        }
+                        RemedyId::Unknown => {
+                            self.doctor_v2.snapshot = Some(snapshot);
+                        }
+                    },
                     Err(message) => {
                         eprintln!(
                             "nightjar: stream doctor: the PC refused the {}: {message}",
-                            if undo { "undo" } else { "step-down" }
+                            if undo { "undo" } else { "remedy" }
                         );
                         self.show_toast(message);
                     }

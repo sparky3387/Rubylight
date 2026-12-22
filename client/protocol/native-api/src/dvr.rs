@@ -1,9 +1,25 @@
 //! Stream DVR (instant replay), while the host lists [`crate::feature::STREAM_DVR`]:
 //! `GET /dvr` (the DVR state), `POST /dvr/clip` (save the replay buffer's last seconds),
 //! `POST /dvr/record` (start or stop a recording), `GET /dvr/clips` (saved clips, newest
-//! first) and `DELETE /dvr/clips/{id}`. The state mirrors control message 0x554A
-//! (`rubylight_protocol::stream_dvr`), whose reasons have the same names.
+//! first), `DELETE /dvr/clips/{id}`, and (while the host lists [`crate::feature::DVR_DOWNLOAD`])
+//! `GET /dvr/clips/{id}/content` (streaming MP4 download with RFC-9110 byte ranges). The state
+//! mirrors control message 0x554A (`rubylight_protocol::stream_dvr`), whose reasons have the
+//! same names.
 use serde::{Deserialize, Serialize};
+
+/// Minimum length of a valid DVR clip id (`[A-Za-z0-9_-]{8,64}`).
+pub const MIN_CLIP_ID_LEN: usize = 8;
+/// Maximum length of a valid DVR clip id (`[A-Za-z0-9_-]{8,64}`).
+pub const MAX_CLIP_ID_LEN: usize = 64;
+
+/// Returns whether `id` is a valid DVR clip id (`[A-Za-z0-9_-]{8,64}`), containing no path
+/// separators or traversal characters.
+pub fn valid_clip_id(id: &str) -> bool {
+    (MIN_CLIP_ID_LEN..=MAX_CLIP_ID_LEN).contains(&id.len())
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+}
 
 /// The DVR state for the current stream.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +83,10 @@ pub struct DvrStatus {
     pub clips_dir_available: bool,
     /// The file format of new clips: `mp4`.
     pub container: String,
+    /// Empty unless a setting changed mid-stream only applies to the next stream (the clips
+    /// folder): plain English naming what is still pending. Ring length and quota apply
+    /// live, so they never appear here; the numbers above are always the effective ones.
+    pub settings_note: String,
 }
 
 /// The body of `POST /dvr/clip`; `{}` saves the whole replay buffer.

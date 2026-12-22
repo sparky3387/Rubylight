@@ -9,6 +9,10 @@ import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.input.MouseButtonPacket;
 import com.limelight.preferences.PreferenceConfiguration;
 
+/**
+ * Trackpad-style {@link TouchContext} converting finger deltas, taps, drags, and two-finger
+ * gestures into relative mouse movement, clicks, and scrolling.
+ */
 public class RelativeTouchContext implements TouchContext {
     private int lastTouchX = 0;
     private int lastTouchY = 0;
@@ -23,6 +27,7 @@ public class RelativeTouchContext implements TouchContext {
     private boolean pendingButtonUp;
     private double distanceMoved;
     private float xFactor, yFactor;
+    private final float[] scaleBuf = new float[2];
     private final MouseDeltaAccumulator deltaXAccumulator = new MouseDeltaAccumulator();
     private final MouseDeltaAccumulator deltaYAccumulator = new MouseDeltaAccumulator();
     private int pointerCount;
@@ -98,15 +103,24 @@ public class RelativeTouchContext implements TouchContext {
      */
     public static float[] motionScale(int refWidth, int refHeight, int viewWidth, int viewHeight,
                                       float speed, boolean isotropic) {
+        return motionScale(refWidth, refHeight, viewWidth, viewHeight, speed, isotropic, new float[2]);
+    }
+
+    private static float[] motionScale(int refWidth, int refHeight, int viewWidth, int viewHeight,
+                                       float speed, boolean isotropic, float[] out) {
         float vw = Math.max(1, viewWidth);
         float vh = Math.max(1, viewHeight);
         boolean orientationMismatch = (refWidth > refHeight && viewHeight > viewWidth)
                 || (refHeight > refWidth && viewWidth > viewHeight);
         if (isotropic || orientationMismatch) {
             float uniform = Math.max(refWidth, refHeight) / (float) Math.max(1, Math.max(viewWidth, viewHeight)) * speed;
-            return new float[] {uniform, uniform};
+            out[0] = uniform;
+            out[1] = uniform;
+            return out;
         }
-        return new float[] {refWidth / vw * speed, refHeight / vh * speed};
+        out[0] = refWidth / vw * speed;
+        out[1] = refHeight / vh * speed;
+        return out;
     }
 
     @Override
@@ -159,8 +173,9 @@ public class RelativeTouchContext implements TouchContext {
             // Under desktop zoom the drawn pointer keeps pace with the finger on screen.
             speed /= pointer.zoomScale();
         }
-        xFactor = motionScale(referenceWidth, referenceHeight, targetView.getWidth(), targetView.getHeight(), speed, isotropic)[0];
-        yFactor = motionScale(referenceWidth, referenceHeight, targetView.getWidth(), targetView.getHeight(), speed, isotropic)[1];
+        float[] scale = motionScale(referenceWidth, referenceHeight, targetView.getWidth(), targetView.getHeight(), speed, isotropic, scaleBuf);
+        xFactor = scale[0];
+        yFactor = scale[1];
 
         originalTouchX = lastTouchX = eventX;
         originalTouchY = lastTouchY = eventY;
@@ -251,7 +266,9 @@ public class RelativeTouchContext implements TouchContext {
         }
 
         // Check if we've exceeded the maximum distance moved
-        distanceMoved += Math.sqrt(Math.pow(eventX - lastTouchX, 2) + Math.pow(eventY - lastTouchY, 2));
+        double dx = eventX - lastTouchX;
+        double dy = eventY - lastTouchY;
+        distanceMoved += Math.sqrt(dx * dx + dy * dy);
         if (distanceMoved >= TwoFingerTapGesture.DISTANCE_THRESHOLD_DP * density) {
             confirmedMove = true;
             cancelDragTimer();

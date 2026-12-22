@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">ステップ移動コントローラーマウス</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">コントローラーのマウスモードで X を押しながら操作すると、細かい UI 用に固定ピクセル単位でカーソルを動かせます。Y でステップ幅 (1-128 px) を切り替えます。</string>
-    <string name="stream_mouse_step">マウスのステップ: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">システムキーを送信</string>
     <string name="title_checkbox_back_as_meta">キーボードの戻るキーで Windows キーを送信</string>
     <string name="summary_checkbox_back_as_meta">物理キーボードの Back キーを Esc ではなく Windows キーに割り当てます。Android の戻るジェスチャーとコントロールセンターのホットキーは引き続き機能します。</string>

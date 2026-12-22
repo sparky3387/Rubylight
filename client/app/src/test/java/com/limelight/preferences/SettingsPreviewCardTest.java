@@ -32,6 +32,7 @@ import java.util.List;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
@@ -86,35 +87,36 @@ public class SettingsPreviewCardTest {
     }
 
     @Test
-    public void aRowShowsThePictureOfItsChoiceUnderItsTitleAndSaysItInWords() {
+    @Config(sdk = 29)
+    public void choicesWithPreviewPickersKeepCompactRowsWithoutADuplicateCard() {
+        SimpleProfileTest.hdrDisplay(RuntimeEnvironment.getApplication());
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             StreamSettings screen = controller.get();
             StreamSettings.SettingsFragment display = SettingsStructureTest.open(screen, "display");
             ListPreference pacing = (ListPreference) display.findPreference("frame_pacing");
-            assertEquals(R.layout.settings_preference_preview, pacing.getLayoutResource());
+            Preference size = display.findPreference(VideoScaling.PREF);
+            assertEquals("the picture lives in the picker, not repeated in the row",
+                    R.layout.settings_preference_value, pacing.getLayoutResource());
+            assertEquals(R.layout.settings_preference_value, size.getLayoutResource());
             ListView list = new ListView(screen);
             View row = pacing.getView(null, list);
-            SettingsPreviewCard card = card(row);
-            assertEquals(SettingsPreviewCard.PACING, card.kind());
-            assertEquals(PreviewPacing.LATENCY, card.state(), 0f);
-            // A group's description stands for the text inside it, so it names the value before the help.
-            assertEquals("the picture is said as the value and the setting's own help",
-                    pacing.getEntry() + ". " + pacing.getDialogMessage(), card.getContentDescription().toString());
+            assertNull(row.findViewById(R.id.settings_preview_card));
             TextView value = row.findViewById(android.R.id.summary);
-            assertSame("the value is the card's caption", card, value.getParent());
+            assertNotNull(value);
             assertEquals(pacing.getEntry().toString(), value.getText().toString());
-            assertEquals(View.VISIBLE, row.findViewById(R.id.settings_preview_chevron).getVisibility());
+            assertNull(size.getView(null, list).findViewById(R.id.settings_preview_card));
 
-            pacing.setValue("smoothness");
-            assertEquals(PreviewPacing.SMOOTHNESS, card(pacing.getView(null, list)).state(), 0f);
-
-            Preference size = display.findPreference(VideoScaling.PREF);
-            assertEquals(R.layout.settings_preference_preview, size.getLayoutResource());
-            card = card(size.getView(null, list));
-            assertEquals(SettingsPreviewCard.SCALING, card.kind());
-            assertEquals(VideoScaling.FIT, card.state(), 0f);
-            assertEquals(screen.getResources().getStringArray(R.array.video_scaling_modes)[VideoScaling.FIT] + ". "
-                    + screen.getString(R.string.video_scaling_help), card.getContentDescription().toString());
+            // A switch with no picker keeps its contextual picture: HDR shows its tone curve under the switch.
+            StreamSettings.SettingsFragment video = SettingsStructureTest.open(screen, "video");
+            Preference hdr = video.findPreference(SettingsPreviews.HDR);
+            assertNotNull("HDR must be offered on the HDR10 fixture", hdr);
+            assertEquals(R.layout.settings_preference_preview, hdr.getLayoutResource());
+            View hdrRow = hdr.getView(null, new ListView(screen));
+            assertEquals(SettingsPreviewCard.TONE, card(hdrRow).kind());
+        } finally {
+            org.robolectric.shadows.ShadowMediaCodecList.reset();
+            SimpleProfile.forgetCodecs();
+            SimpleProfile.forgetCapabilities();
         }
     }
 
@@ -153,20 +155,25 @@ public class SettingsPreviewCardTest {
             card.show("video_scaling", SettingsPreviewCard.SCALING, VideoScaling.FILL);
             assertFalse("another setting's picture cuts", card.moving());
 
-            // The list builds a new row for each change: the list remembers what the setting showed.
-            StreamSettings.SettingsFragment display = SettingsStructureTest.open(screen, "display");
-            ListPreference pacing = (ListPreference) display.findPreference("frame_pacing");
+            // HDR is the switch with a contextual row picture: the list remembers what it showed.
+            MaterialSwitchPreference hdr = new MaterialSwitchPreference(screen, null);
+            hdr.setKey(SettingsPreviews.HDR);
+            hdr.setTitle(R.string.title_enable_hdr);
+            hdr.setLayoutResource(R.layout.settings_preference_preview);
             ListView list = new ListView(screen);
-            assertFalse(card(pacing.getView(null, list)).moving());
-            pacing.setValue("balanced");
-            assertTrue(card(pacing.getView(null, list)).moving());
-            assertFalse("another list starts with the picture as it is", card(pacing.getView(null, new ListView(screen))).moving());
+            assertFalse(card(hdr.getView(null, list)).moving());
+            hdr.setChecked(true);
+            assertTrue(card(hdr.getView(null, list)).moving());
+            assertFalse("another list starts with the picture as it is", card(hdr.getView(null, new ListView(screen))).moving());
 
             prefs().edit().putString(Motion.REDUCE_MOTION, Motion.REDUCE).commit();
-            pacing.setValue("latency");
-            SettingsPreviewCard still = card(pacing.getView(null, list));
+            MaterialSwitchPreference stillSwitch = new MaterialSwitchPreference(screen, null);
+            stillSwitch.setKey(SettingsPreviews.HDR);
+            stillSwitch.setLayoutResource(R.layout.settings_preference_preview);
+            stillSwitch.setChecked(true);
+            SettingsPreviewCard still = card(stillSwitch.getView(null, new ListView(screen)));
             assertFalse(still.moving());
-            assertEquals(PreviewPacing.LATENCY, still.state(), 0f);
+            assertEquals(PreviewTone.HDR, still.state(), 0f);
         }
     }
 
@@ -272,6 +279,34 @@ public class SettingsPreviewCardTest {
     public void onFoldCoverWithLargeFontScaleTheVideoSizePickerScrollsToAllFiveChoices() {
         try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
             assertVideoSizePickerScrollsAndPicksLastChoice(controller.get(), 260);
+        }
+    }
+
+    @Test
+    public void scrubbingTheHdrPreviewCardMovesItsInteractiveBeforeAfterSplit() {
+        try (ActivityController<StreamSettings> controller = Robolectric.buildActivity(StreamSettings.class).setup()) {
+            StreamSettings screen = controller.get();
+            SettingsPreviewCard card = new SettingsPreviewCard(screen, null);
+            card.show(SettingsPreviews.HDR, SettingsPreviewCard.TONE, PreviewTone.HDR);
+            card.measure(View.MeasureSpec.makeMeasureSpec(400, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(180, View.MeasureSpec.EXACTLY));
+            card.layout(0, 0, 400, 180);
+            float initial = card.splitPosition();
+            long now = android.os.SystemClock.uptimeMillis();
+            android.view.MotionEvent down = android.view.MotionEvent.obtain(now, now,
+                    android.view.MotionEvent.ACTION_DOWN, 120f, 40f, 0);
+            android.view.MotionEvent move = android.view.MotionEvent.obtain(now, now + 16,
+                    android.view.MotionEvent.ACTION_MOVE, 310f, 40f, 0);
+            android.view.MotionEvent up = android.view.MotionEvent.obtain(now, now + 32,
+                    android.view.MotionEvent.ACTION_UP, 310f, 40f, 0);
+            card.onTouchEvent(down);
+            assertTrue("horizontal drag inside the HDR viewport scrubs the split loupe", card.onTouchEvent(move));
+            card.onTouchEvent(up);
+            down.recycle();
+            move.recycle();
+            up.recycle();
+            assertTrue("split position moved right: " + initial + " -> " + card.splitPosition(),
+                    card.splitPosition() > initial + 0.2f);
         }
     }
 }

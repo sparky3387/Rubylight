@@ -2,13 +2,13 @@
 //! classification over [`HostClient`] and [`nightjar_policy::hosts::pairing`].
 
 use nightjar_policy::hosts::{
-    PairFailureKind, PairFailureState, UnpairFailureKind, already_paired,
-    classify_pairing_failure, classify_pairing_http_refusal, classify_unpair,
-    pairing_refused_status,
+    PairFailureKind, PairFailureState, UnpairFailureKind, already_paired, classify_pairing_failure,
+    classify_pairing_http_refusal, classify_unpair, pairing_refused_status,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use rubylight_protocol::pairing_uri::PairingUri;
 
+use super::HostEntry;
 use crate::http::{
     Error, HostClient, InfoPath, PairFailure, PairResult, certificate_sha256_der,
     certificate_sha256_pem, pem_decode_certificate,
@@ -36,7 +36,8 @@ pub fn pins_another_pem(
     server_certificate_pem: Option<&str>,
     certificate_sha256: &[u8; 32],
 ) -> bool {
-    server_certificate_pem.is_some_and(|pem| certificate_sha256_pem(pem).as_ref() != Some(certificate_sha256))
+    server_certificate_pem
+        .is_some_and(|pem| certificate_sha256_pem(pem).as_ref() != Some(certificate_sha256))
 }
 
 /// Secret material for pairing a host client.
@@ -95,9 +96,9 @@ pub fn execute_pair(
     secret: &PairSecret,
     known_otherwise: &[String],
 ) -> Result<String, Result<PairFailureKind, Error>> {
-    let info = client.server_info_http(true).map_err(|e| {
-        pair_error_kind(&e).map(Ok).unwrap_or(Err(e))
-    })?;
+    let info = client
+        .server_info_http(true)
+        .map_err(|e| pair_error_kind(&e).map(Ok).unwrap_or(Err(e)))?;
     if matches!(secret, PairSecret::Link(_)) && known_otherwise.contains(&info.unique_id) {
         return Err(Ok(PairFailureKind::LinkCertMismatch));
     }
@@ -123,6 +124,49 @@ pub fn execute_pair_checked(
     in_game: bool,
     known_otherwise: &[String],
 ) -> Result<Vec<u8>, PairFailureKind> {
+    pair_selected(
+        client,
+        secret,
+        has_pinned_cert,
+        in_game,
+        known_otherwise,
+        None,
+    )
+}
+
+/// Pair the selected registry entry. Co-located siblings can report the same ID while
+/// each has a different pin. A link may only name the selected entry's certificate.
+pub fn execute_pair_for_entry(
+    client: &HostClient,
+    secret: &PairSecret,
+    entry: &HostEntry,
+    in_game: bool,
+) -> Result<Vec<u8>, PairFailureKind> {
+    let saved = entry.shared.server_certificate.as_deref();
+    if let PairSecret::Link(link) = secret
+        && (pins_another_pem(saved, &link.cert_sha256)
+            || client.server_certificate_der() != entry.server_certificate_der())
+    {
+        return Err(PairFailureKind::LinkCertMismatch);
+    }
+    pair_selected(
+        client,
+        secret,
+        saved.is_some(),
+        in_game,
+        &[],
+        Some(entry.server_id()),
+    )
+}
+
+fn pair_selected(
+    client: &HostClient,
+    secret: &PairSecret,
+    has_pinned_cert: bool,
+    in_game: bool,
+    known_otherwise: &[String],
+    expected_id: Option<&str>,
+) -> Result<Vec<u8>, PairFailureKind> {
     let from_link = matches!(secret, PairSecret::Link(_));
     let one_time = !matches!(secret, PairSecret::Pin(_));
     let map_err = |e: Error| match e {
@@ -134,6 +178,9 @@ pub fn execute_pair_checked(
     };
 
     let (info, path) = client.server_info_with_cert_check(true).map_err(map_err)?;
+    if expected_id.is_some_and(|id| id.is_empty() || info.unique_id != id) {
+        return Err(PairFailureKind::ServerUnverified);
+    }
     if path == InfoPath::Pinned
         && already_paired(info.paired, from_link, has_pinned_cert)
         && let Some(cert_der) = client.server_certificate_der()

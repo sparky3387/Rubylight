@@ -20,6 +20,7 @@ import android.os.Looper;
 import androidx.appcompat.app.AlertDialog;
 
 import com.limelight.PcViewLifecycleTest;
+import com.limelight.R;
 import com.limelight.computers.ComputerManagerListener;
 import com.limelight.computers.ComputerManagerService;
 import com.limelight.nativeapi.ConsoleSnapshot;
@@ -51,12 +52,24 @@ import java.util.List;
 public class HomeHeroPlayTest {
     public static class Home extends ConsoleHomeActivity {
         final List<String> played = new ArrayList<>();
+        final List<String> ended = new ArrayList<>();
+        ComputerDetails endedOn;
+        java.util.function.Consumer<Boolean> closing;
 
         /** The real check would ask GitHub. */
         @Override protected void checkForUpdates() { }
 
         @Override protected void play(NvApp app, ComputerDetails computer, String source) {
             played.add(app.getAppName());
+        }
+
+        @Override protected void end(NvApp app, ComputerDetails computer, Runnable onComplete) {
+            ended.add(app.getAppName());
+            endedOn = computer;
+        }
+
+        @Override protected void close(NvApp app, ComputerDetails computer, java.util.function.Consumer<Boolean> done) {
+            closing = done;
         }
 
         @Override public boolean bindService(Intent intent, ServiceConnection connection, int flags) {
@@ -154,6 +167,113 @@ public class HomeHeroPlayTest {
         prompt().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
         shadowOf(Looper.getMainLooper()).idle();
         assertEquals(Collections.singletonList("Zelda"), home.played);
+    }
+
+    @Test
+    public void quitDoesNotFollowTheHostToAnotherGame() throws Exception {
+        read("", true);
+        tower.runningGameId = 11;
+        ConsoleSnapshot snapshot = ReflectionHelpers.getField(home, "shownSnapshot");
+        HomeModel.GameCard card = HomeModel.of(snapshot, Collections.singleton("tower")).continuePlaying.get(0);
+        ReflectionHelpers.<HomeGameActions>getField(home, "gameActions").quitHero(card);
+        ComputerDetails updated = new ComputerDetails(tower);
+        updated.runningGameId = 12;
+        ReflectionHelpers.<HostFeed>getField(home, "feed").update(updated);
+        prompt().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertTrue(home.ended.isEmpty());
+    }
+
+    @Test
+    public void quitFromAnOpenCardMenuDoesNotFollowAReusedGameNumber() throws Exception {
+        read("", true);
+        tower.runningGameId = 11;
+        tower.runningGameUuid = "first";
+        ConsoleSnapshot snapshot = ReflectionHelpers.getField(home, "shownSnapshot");
+        HomeModel model = HomeModel.of(snapshot, Collections.singleton("tower"));
+        ReflectionHelpers.setField(home, "model", model);
+        ReflectionHelpers.setField(home, "repository", rig.repository);
+        home.askFavourite(model.continuePlaying.get(0));
+        android.widget.ListView actions = prompt().getListView();
+        assertEquals(home.getString(R.string.applist_menu_quit), actions.getAdapter().getItem(0).toString());
+
+        tower.runningGameUuid = "second";
+        actions.performItemClick(null, 0, 0);
+        shadowOf(Looper.getMainLooper()).idle();
+        prompt().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertTrue(home.ended.isEmpty());
+    }
+
+    @Test
+    public void aRefreshThatOnlyMovesThePcStillQuitsTheSameGame() throws Exception {
+        read("", true);
+        tower.runningGameId = 11;
+        ConsoleSnapshot snapshot = ReflectionHelpers.getField(home, "shownSnapshot");
+        HomeModel.GameCard card = HomeModel.of(snapshot, Collections.singleton("tower")).continuePlaying.get(0);
+        ReflectionHelpers.<HomeGameActions>getField(home, "gameActions").quitHero(card);
+        ComputerDetails updated = new ComputerDetails(tower);
+        updated.activeAddress = new ComputerDetails.AddressTuple("127.0.0.1", 1);
+        ReflectionHelpers.<HostFeed>getField(home, "feed").update(updated);
+        prompt().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertEquals(Collections.singletonList("Portal"), home.ended);
+        assertEquals(updated.activeAddress, home.endedOn.activeAddress);
+    }
+
+    @Test
+    public void resumeInHomePcOptionsCannotRestartTheGameAfterItEnded() throws Exception {
+        read("", true);
+        tower.runningGameId = 11;
+        ConsoleSnapshot snapshot = ReflectionHelpers.getField(home, "shownSnapshot");
+        HomeModel model = HomeModel.of(snapshot, Collections.singleton("tower"));
+        ReflectionHelpers.setField(home, "model", model);
+        ReflectionHelpers.<HostCapsule>getField(home, "capsule").showOptions(model.hosts.get(0));
+        android.app.Dialog sheet = ShadowDialog.getLatestDialog();
+        ComputerDetails updated = new ComputerDetails(tower);
+        updated.runningGameId = 0;
+        ReflectionHelpers.<HostFeed>getField(home, "feed").update(updated);
+        ArrayList<android.view.View> buttons = new ArrayList<>();
+        sheet.findViewById(android.R.id.content).findViewsWithText(buttons,
+                home.getString(R.string.pc_menu_resume_game, "Portal"), android.view.View.FIND_VIEWS_WITH_TEXT);
+        assertEquals(1, buttons.size());
+        assertTrue(buttons.get(0).performClick());
+        shadowOf(Looper.getMainLooper()).idle();
+        assertNull(shadowOf(home).getNextStartedActivity());
+    }
+
+    @Test
+    public void replacementRequiresTheOriginalGameAndTheCurrentGrant() throws Exception {
+        read("", true);
+        tower.runningGameId = 11;
+        pressPlayOnZelda();
+        tower.permission = ComputerDetails.PERMISSION_VIEW;
+        prompt().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertTrue(home.played.isEmpty());
+
+        tower.permission = -1;
+        pressPlayOnZelda();
+        read(",\"launchable\":false", true);
+        prompt().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertTrue(home.played.isEmpty());
+    }
+
+    @Test
+    public void anotherGameStartedWhileClosingCannotBeReplaced() throws Exception {
+        read("", true);
+        tower.caps = com.limelight.nvstream.http.TestHosts.caps("<root status_code=\"200\">"
+                + "<PairStatus>1</PairStatus><NativeApiVersion>1</NativeApiVersion></root>");
+        tower.runningGameId = 11;
+        pressPlayOnZelda();
+        prompt().getButton(DialogInterface.BUTTON_POSITIVE).performClick();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertNotNull(home.closing);
+        tower.runningGameId = 99;
+        home.closing.accept(true);
+        shadowOf(Looper.getMainLooper()).idle();
+        assertTrue(home.played.isEmpty());
     }
 
     @Test

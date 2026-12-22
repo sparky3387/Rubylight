@@ -1,18 +1,18 @@
 <script lang="ts">
   import { copyText } from '../lib/clipboard';
-  import { failed, notify } from '../lib/feedback.svelte';
+  import { failed } from '../lib/feedback.svelte';
   import Icon from './Icon.svelte';
 
   let {
     value,
     label,
-    what = value,
+    what,
     showLabel = false,
   }: {
     value: string;
     /** Read out and shown as the tooltip, such as "Copy address". */
     label: string;
-    /** Named in the confirmation; the value itself by default. */
+    /** Name the item in the confirmation without announcing its contents. */
     what?: string;
     showLabel?: boolean;
   } = $props();
@@ -23,7 +23,6 @@
   async function copy() {
     try {
       await copyText(value);
-      notify(`Copied ${what}.`, 'ok', 2500);
       copied = true;
       clearTimeout(timer);
       timer = setTimeout(() => (copied = false), 1500);
@@ -39,6 +38,7 @@
   <Icon name={copied ? 'check' : 'copy'} size={14} />
   {#if showLabel}<span>{label}</span>{/if}
 </button>
+<span class="visually-hidden" role="status">{copied ? (what ? `Copied ${what}.` : 'Copied.') : ''}</span>
 
 <style>
   .copy {

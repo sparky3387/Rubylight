@@ -78,11 +78,14 @@ pub fn try_notify(title: &str, text: &str) -> Result<()> {
 }
 
 /// What happened, then what to do: the stream stays open until the user ends it.
+/// Clicking quits only while the notice is fresh (the session tray model
+/// stops honoring it after 30 s), so the text sends the user to the tray
+/// menu instead of promising a click that may no longer quit.
 pub(super) fn launch_error_notice(app: &str, code: u32) -> butterpollo_session::tray::Notice {
     (
         "Launch failed",
         format!(
-            "{app} closed right after it started (exit code {}). Click to end the stream.",
+            "{app} closed right after it started (exit code {}). Open the tray menu to end the stream.",
             code as i32
         ),
     )
@@ -148,7 +151,17 @@ fn show_notification(window: isize, title: &str, text: &str) -> bool {
         ..Default::default()
     };
     let copy = |target: &mut [u16], value: &str| {
-        let units: Vec<u16> = value.encode_utf16().take(target.len() - 1).collect();
+        // Cut at a character boundary, never half a surrogate pair.
+        let limit = target.len() - 1;
+        let mut units = 0usize;
+        let text: String = value
+            .chars()
+            .take_while(|c| {
+                units += c.len_utf16();
+                units <= limit
+            })
+            .collect();
+        let units: Vec<u16> = text.encode_utf16().collect();
         target[..units.len()].copy_from_slice(&units);
     };
     copy(&mut icon.szInfoTitle, title);

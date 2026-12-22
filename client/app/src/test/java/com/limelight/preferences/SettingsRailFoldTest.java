@@ -42,6 +42,13 @@ public class SettingsRailFoldTest {
     private static final List<String> ALL = Arrays.asList("simple", "controller", "input", "audio", "app", "more_sections",
             "stream_presets", "stream_profiles", "video", "display", "streaming", "advanced");
 
+    private static List<String> wide(List<String> rows) {
+        List<String> rail = new java.util.ArrayList<>();
+        rail.add("essentials");
+        rail.addAll(rows);
+        return rail;
+    }
+
     private static void settle(StreamSettings screen) {
         ShadowLooper.idleMainLooper(300, TimeUnit.MILLISECONDS);
         screen.getFragmentManager().executePendingTransactions();
@@ -57,6 +64,11 @@ public class SettingsRailFoldTest {
         ActivityController<StreamSettings> controller = (intent == null ? Robolectric.buildActivity(StreamSettings.class)
                 : Robolectric.buildActivity(StreamSettings.class, intent)).setup().visible();
         settle(controller.get());
+        if (intent == null && !controller.get().twoPane) {
+            Preference more = ((StreamSettings.SettingsFragment) SettingsStructureTest.shown(controller.get())).findPreference("all_sections");
+            more.getOnPreferenceClickListener().onPreferenceClick(more);
+            settle(controller.get());
+        }
         return controller;
     }
 
@@ -123,15 +135,15 @@ public class SettingsRailFoldTest {
     }
 
     @Test @Config(qualifiers = WIDE)
-    public void aWideScreenOpensOnRecommended() {
+    public void aWideScreenOpensOnEssentials() {
         ActivityController<StreamSettings> controller = open(null);
         try {
             StreamSettings screen = controller.get();
-            assertEquals("simple", shownSection(screen));
-            assertEquals(SIMPLE, rows(screen));
+            assertEquals("essentials", shownSection(screen));
+            assertEquals(wide(SIMPLE), rows(screen));
             ListView list = rail(screen).getView().findViewById(android.R.id.list);
             assertTrue("the section on the right is marked on the left",
-                    list.isItemChecked(StreamSettings.RootFragment.positionOf(list, "simple")));
+                    list.isItemChecked(StreamSettings.RootFragment.positionOf(list, "essentials")));
         } finally { controller.pause().stop().destroy(); }
     }
 
@@ -142,13 +154,13 @@ public class SettingsRailFoldTest {
         try {
             StreamSettings screen = controller.get();
             assertEquals("video", shownSection(screen));
-            assertEquals(ALL, rows(screen));
+            assertEquals(wide(ALL), rows(screen));
             ListView list = rail(screen).getView().findViewById(android.R.id.list);
             assertTrue(list.isItemChecked(StreamSettings.RootFragment.positionOf(list, "video")));
         } finally { controller.pause().stop().destroy(); }
         ActivityController<StreamSettings> next = open(null);
         try {
-            assertEquals("a link is not the user's choice", SIMPLE, rows(next.get()));
+            assertEquals("a link is not the user's choice", wide(SIMPLE), rows(next.get()));
         } finally { next.pause().stop().destroy(); }
     }
 
@@ -158,14 +170,14 @@ public class SettingsRailFoldTest {
         ActivityController<StreamSettings> controller = open(null);
         try {
             StreamSettings screen = controller.get();
-            assertEquals(SIMPLE, rows(screen));
+            assertEquals(wide(SIMPLE), rows(screen));
             ReflectionHelpers.callInstanceMethod(screen, "setSearchQuery", ClassParameter.from(String.class, "bitrate"));
             settle(screen);
             ReflectionHelpers.callInstanceMethod(screen, "openSearchResult",
                     ClassParameter.from(String.class, "video"), ClassParameter.from(String.class, "seekbar_bitrate_kbps"));
             settle(screen);
             assertEquals("video", shownSection(screen));
-            assertEquals(ALL, rows(screen));
+            assertEquals(wide(ALL), rows(screen));
             ListView list = rail(screen).getView().findViewById(android.R.id.list);
             assertTrue("the result's section is marked on the left",
                     list.isItemChecked(StreamSettings.RootFragment.positionOf(list, "video")));
@@ -186,7 +198,7 @@ public class SettingsRailFoldTest {
     }
 
     @Test @Config(qualifiers = WIDE)
-    public void foldingWhileASectionBehindItShowsGoesBackToRecommended() {
+    public void foldingWhileASectionBehindItShowsGoesBackToEssentials() {
         ActivityController<StreamSettings> controller = open(null);
         try {
             StreamSettings screen = controller.get();
@@ -194,8 +206,8 @@ public class SettingsRailFoldTest {
             choose(screen, "display");
             assertEquals("display", shownSection(screen));
             choose(screen, StreamSettings.RAIL_MORE_KEY);
-            assertEquals(SIMPLE, rows(screen));
-            assertEquals("the pane never shows a section the list hides", "simple", shownSection(screen));
+            assertEquals(wide(SIMPLE), rows(screen));
+            assertEquals("the pane never shows a section the list hides", "essentials", shownSection(screen));
         } finally { controller.pause().stop().destroy(); }
     }
 
@@ -211,12 +223,12 @@ public class SettingsRailFoldTest {
             assertTrue(moreRow(screen).performAccessibilityAction(
                     android.view.accessibility.AccessibilityNodeInfo.ACTION_EXPAND, null));
             settle(screen);
-            assertEquals(ALL, rows(screen));
+            assertEquals(wide(ALL), rows(screen));
             assertEquals(Arrays.asList(false, true), foldActions(screen));
             assertTrue(moreRow(screen).performAccessibilityAction(
                     android.view.accessibility.AccessibilityNodeInfo.ACTION_COLLAPSE, null));
             settle(screen);
-            assertEquals(SIMPLE, rows(screen));
+            assertEquals(wide(SIMPLE), rows(screen));
             assertEquals(Arrays.asList(true, false), foldActions(screen));
         } finally { controller.pause().stop().destroy(); }
     }

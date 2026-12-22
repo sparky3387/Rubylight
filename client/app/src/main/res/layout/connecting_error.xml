@@ -1,46 +1,50 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- A failed connection: the words as they are, a moon Try again, the stream's settings and the test of the network, and Back. -->
+<!-- A failed start or an interrupted stream. Only show actions that can help with this failure. -->
 <com.limelight.ui.GlassSurface xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto" android:id="@+id/conn_panel"
     android:layout_width="match_parent" android:layout_height="wrap_content" android:visibility="gone"
     app:glassMaterial="panel" app:glassRadius="@dimen/nj_radius_sheet" android:clipChildren="false">
-    <ScrollView android:layout_width="match_parent" android:layout_height="wrap_content" android:fillViewport="true"
-        android:scrollbars="none" android:clipToPadding="false" android:clipChildren="false">
+    <!-- Vertical spacing adjusts to the height of the stream window in ConnectingScreen.spaceFailure. -->
+    <ScrollView android:id="@+id/conn_error_scroll" android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:fillViewport="true" android:scrollbars="vertical">
         <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical"
-            android:padding="20dp" android:clipChildren="false" android:clipToPadding="false">
-            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
+            android:paddingStart="20dp" android:paddingEnd="20dp"
+            android:clipChildren="false" android:clipToPadding="false">
+            <LinearLayout android:id="@+id/conn_error_header" android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal" android:gravity="center_vertical">
                 <ImageView android:layout_width="40dp" android:layout_height="40dp" android:src="@drawable/ic_glass_alert"
                     android:background="@drawable/glass_alert_disc" android:padding="9dp" android:importantForAccessibility="no" />
                 <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:layout_marginStart="12dp" android:orientation="vertical">
                     <TextView android:id="@+id/conn_error_title" android:layout_width="match_parent" android:layout_height="wrap_content"
                         android:accessibilityHeading="true" android:accessibilityLiveRegion="assertive"
                         android:textAppearance="@style/TextAppearance.Nightjar.Title" android:textColor="?attr/colorOnSurface" />
-                    <TextView android:id="@+id/conn_error_what" android:layout_width="match_parent" android:layout_height="wrap_content" android:maxLines="1" android:ellipsize="end"
+                    <TextView android:id="@+id/conn_error_what" android:layout_width="match_parent" android:layout_height="wrap_content" android:maxLines="2" android:ellipsize="end"
                         android:textAppearance="@style/TextAppearance.Nightjar.Caption" android:textColor="?attr/colorOnSurfaceVariant" />
                 </LinearLayout>
             </LinearLayout>
-            <TextView android:id="@+id/conn_error_message" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="14dp"
-                android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurface" />
-            <TextView android:id="@+id/conn_test_result" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:visibility="gone"
-                android:accessibilityLiveRegion="polite" android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant" />
+            <!-- The first focus pass can precede fitFailure. Start with the buttons in view so a remote keeps the heading. -->
             <com.limelight.ui.GlassButton android:id="@+id/conn_retry" style="@style/Widget.Nightjar.Glass.Play"
                 android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="16dp" android:minHeight="48dp"
                 app:icon="@null" android:text="@string/pair_try_again" />
-            <LinearLayout android:id="@+id/conn_rows" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="12dp"
+            <LinearLayout android:id="@+id/conn_rows" android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:orientation="vertical">
                 <com.limelight.ui.MenuRow android:id="@+id/conn_settings" android:layout_width="match_parent" android:layout_height="wrap_content" android:visibility="gone" />
-                <FrameLayout android:layout_width="match_parent" android:layout_height="wrap_content">
-                    <com.limelight.ui.MenuRow android:id="@+id/conn_test" android:layout_width="match_parent" android:layout_height="wrap_content"
-                        android:text="@string/conn_test_network" />
-                    <com.google.android.material.progressindicator.CircularProgressIndicator
-                        android:id="@+id/conn_test_working" android:layout_width="wrap_content" android:layout_height="wrap_content" android:indeterminate="true"
-                        android:layout_gravity="end|center_vertical" android:layout_marginEnd="36dp" android:visibility="gone" android:importantForAccessibility="no"
-                        app:indicatorSize="18dp" app:trackThickness="2dp" app:indicatorColor="?attr/colorOnSurfaceVariant" />
-                </FrameLayout>
+                <com.limelight.ui.MenuRow android:id="@+id/conn_test" android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:text="@string/conn_test_network" />
+            </LinearLayout>
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:orientation="horizontal" android:gravity="center_vertical">
+                <com.google.android.material.progressindicator.CircularProgressIndicator
+                    android:id="@+id/conn_test_working" android:layout_width="wrap_content" android:layout_height="wrap_content" android:indeterminate="true"
+                    android:layout_marginEnd="8dp" android:layout_marginTop="8dp" android:visibility="gone" android:importantForAccessibility="no"
+                    app:indicatorSize="18dp" app:trackThickness="2dp" app:indicatorColor="?attr/colorOnSurfaceVariant" />
+                <TextView android:id="@+id/conn_test_result" android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="8dp" android:visibility="gone"
+                    android:accessibilityLiveRegion="polite" android:textAppearance="@style/TextAppearance.Nightjar.Supporting" android:textColor="?attr/colorOnSurfaceVariant" />
             </LinearLayout>
             <com.limelight.ui.GlassButton android:id="@+id/conn_back" style="@style/Widget.Nightjar.Glass.Control"
-                android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_marginTop="12dp" android:layout_gravity="center_horizontal" android:minWidth="88dp"
+                android:layout_width="wrap_content" android:layout_height="wrap_content" android:layout_gravity="center_horizontal" android:minWidth="88dp"
                 android:text="@string/conn_back" />
+            <TextView android:id="@+id/conn_error_message" android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurface" />
         </LinearLayout>
     </ScrollView>
 </com.limelight.ui.GlassSurface>

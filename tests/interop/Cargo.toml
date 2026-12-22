@@ -17,6 +17,7 @@ butterpollo-stream = { path = "../../rust/host/stream", features = ["test-suppor
 butterpollo-web = { path = "../../rust/host/web", features = ["test-support"] }
 butterpollo-win-display = { path = "../../rust/windows/display" }
 nightjar-core = { path = "../../client/protocol/client" }
+nightjar-policy = { path = "../../client/protocol/policy" }
 rubylight-native-api = { path = "../../client/protocol/native-api" }
 rubylight-protocol = { path = "../../client/protocol/core" }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

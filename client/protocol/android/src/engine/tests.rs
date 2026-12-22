@@ -28,6 +28,21 @@ fn an_interrupted_start_leaves_no_host_messages_behind() {
     *lock(&ENGINE.interrupt) = Interrupt::default();
 }
 
+/// Every stop bumps the publish generation a start captured on entry, so a start that
+/// finishes after the stop landed refuses to publish instead of orphaning a live session.
+#[test]
+fn stop_bumps_the_generation_a_start_checks_before_publishing() {
+    let _serial = lock(&ENGINE_TESTS);
+    stop();
+    let generation = ENGINE.stop_generation.load(Ordering::SeqCst);
+    stop();
+    assert!(
+        ENGINE.stop_generation.load(Ordering::SeqCst) > generation,
+        "a stop moves the generation the next publish checks"
+    );
+    assert_eq!(session_id(), None, "and leaves no active session behind");
+}
+
 #[test]
 fn clipboard_sync_runs_only_with_a_host_that_offered_it_and_ends_with_the_stream() {
     let _serial = lock(&ENGINE_TESTS);
@@ -161,6 +176,24 @@ fn the_decoders_own_reads_do_not_wait_for_the_session() {
 }
 
 #[test]
+fn session_owned_audio_gauges_read_pending_ms_without_engine_mutex() {
+    let _serial = lock(&ENGINE_TESTS);
+    let gauges = Arc::new(OnceLock::<AudioGauges>::new());
+    // Hold the global gauge write lock: the renderer's per-packet read must not wait on it.
+    let held = ENGINE
+        .audio_gauges
+        .write()
+        .unwrap_or_else(|p| p.into_inner());
+    let (done, finished) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(crate::renderers::pending_audio_ms(&gauges));
+    });
+    let read = finished.recv_timeout(std::time::Duration::from_secs(5));
+    drop(held);
+    assert_eq!(read, Ok(0));
+}
+
+#[test]
 fn jni_input_and_session_id_do_not_wait_for_the_session_lock() {
     let _serial = lock(&ENGINE_TESTS);
     let held = lock(&ENGINE.session);
@@ -206,6 +239,107 @@ fn the_phase_lock_report_follows_the_announced_messages_without_their_lock() {
     set_host_messages(&[0x5531]);
     assert!(!ENGINE.phase_lock_supported.load(Ordering::SeqCst));
     set_host_messages(&[]);
+}
+
+#[test]
+fn phase_lock_flush_and_release_serialize_and_preserve_reported_on_send_failure() {
+    use std::sync::{Arc, Barrier};
+
+    let state = Arc::new(Mutex::new(PhaseLockState::default()));
+    let sent = Arc::new(Mutex::new(
+        Vec::<rubylight_protocol::phase_lock::Report>::new(),
+    ));
+
+    // 1) Enqueue failure on periodic report keeps reported = false; retry succeeds.
+    {
+        let mut guard = lock(&state);
+        for frame in 0..40u64 {
+            guard.reports.push(2_000_000, 16_666_667, 1000 + frame * 16);
+        }
+        assert!(!guard.flush_with(1640, |_| false));
+        assert!(!guard.reported);
+        for frame in 40..80u64 {
+            guard.reports.push(2_000_000, 16_666_667, 1000 + frame * 16);
+        }
+        assert!(guard.flush_with(2280, |msg| {
+            if let ClientMessage::PhaseLockReport(r) = msg {
+                lock(&sent).push(r);
+            }
+            true
+        }));
+        assert!(guard.reported);
+    }
+
+    // 2) Enqueue failure on RELEASE preserves reported = true so retry succeeds.
+    {
+        let mut guard = lock(&state);
+        assert!(!guard.release_with(true, |_| false));
+        assert!(
+            guard.reported,
+            "failed RELEASE enqueue must keep reported=true for retry"
+        );
+        assert!(guard.release_with(true, |msg| {
+            if let ClientMessage::PhaseLockReport(r) = msg {
+                lock(&sent).push(r);
+            }
+            true
+        }));
+        assert!(!guard.reported);
+        assert!(lock(&sent).last().unwrap().is_release_report());
+    }
+
+    // 3) Deterministic thread interleaving: a pending report flushed concurrently with
+    // release_with can NEVER appear in the wire log AFTER Report::RELEASE.
+    for _ in 0..64 {
+        lock(&sent).clear();
+        {
+            let mut guard = lock(&state);
+            guard.clear_all();
+            guard.reported = true;
+            for frame in 0..40u64 {
+                guard.reports.push(2_000_000, 16_666_667, 1000 + frame * 16);
+            }
+        }
+        let barrier = Arc::new(Barrier::new(2));
+        let s1 = Arc::clone(&state);
+        let log1 = Arc::clone(&sent);
+        let b1 = Arc::clone(&barrier);
+        let flush_thread = std::thread::spawn(move || {
+            b1.wait();
+            let mut guard = lock(&s1);
+            guard.flush_with(1640, |msg| {
+                if let ClientMessage::PhaseLockReport(r) = msg {
+                    lock(&log1).push(r);
+                }
+                true
+            });
+        });
+        let s2 = Arc::clone(&state);
+        let log2 = Arc::clone(&sent);
+        let b2 = Arc::clone(&barrier);
+        let release_thread = std::thread::spawn(move || {
+            b2.wait();
+            let mut guard = lock(&s2);
+            guard.release_with(true, |msg| {
+                if let ClientMessage::PhaseLockReport(r) = msg {
+                    lock(&log2).push(r);
+                }
+                true
+            });
+        });
+        flush_thread.join().unwrap();
+        release_thread.join().unwrap();
+        let wire = lock(&sent);
+        let release_pos = wire
+            .iter()
+            .position(|r| r.is_release_report())
+            .expect("RELEASE must always be sent");
+        assert_eq!(
+            release_pos,
+            wire.len() - 1,
+            "obsolete report must never be sent after RELEASE: {wire:?}"
+        );
+    }
 }
 
 #[test]

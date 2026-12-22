@@ -1,7 +1,7 @@
 //! Remote access verification statistics and outcome types.
 
 use super::network_path_types::NetworkPath;
-use super::{Error, HostApiError, ServerInfo, PERMISSION_LAUNCH, PERMISSION_VIEW};
+use super::{Error, HostApiError, PERMISSION_LAUNCH, PERMISSION_VIEW, ServerInfo};
 
 pub const REMOTE_CHECK_PROBES: usize = 5;
 

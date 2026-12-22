@@ -4,8 +4,8 @@
 The landing page is site/index.html. The documentation pages are rendered
 from the repository's own Markdown, so they always match docs/ and rust/.
 Links between rendered pages stay on the site; links to source files go to
-GitHub. The download link and version come from README.md's "Download"
-link, which every release updates.
+GitHub. The Windows download and the release matching these docs come
+from README.md. The latest stable build may differ from the source tag.
 
 The build fails on a broken link in a rendered page, README.md or the
 landing page: a file that doesn't exist, or a #fragment that names no
@@ -13,8 +13,10 @@ heading (by GitHub's rules) or id in its target.
 
     python3 -m pip install -r site/requirements.txt
     python3 site/build.py          # writes _site/
+    python3 site/build.py --out <new-directory>
 """
 
+import argparse
 import html
 import posixpath
 import re
@@ -62,9 +64,13 @@ PAGES = sorted(
 )
 # Files copied as they are when a page or the landing page links them.
 MEDIA = {".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".mp4"}
-STATIC = ["tokens.css", "style.css", "favicon.svg", "og.png", "poster.jpg"]
-LANDING_MEDIA = ["docs/media/readme/console-tour.mp4", "docs/media/readme/console-tour.webp"]
-# The documentation pages' top bar.
+STATIC = [
+    "tokens.css", "style.css", "favicon.svg", "redline.webp", "og.png", "gallery.js",
+    "robots.txt", "llms.txt",
+]
+# Share Nightjar's local typefaces and ship their license with the files.
+FONTS = ["Figtree-400.ttf", "Figtree-600.ttf", "Figtree-700.ttf", "Figtree-OFL.txt"]
+# The documentation pages' topic navigation.
 NAV = [
     ("Docs", "docs/index.html"),
     ("Get started", "docs/getting-started.html"),
@@ -253,8 +259,7 @@ def check_landing():
 
 
 def self_test():
-    """The link check's own rules on a known sample, so that a change to them
-    cannot quietly let every link pass."""
+    """Keep the link, heading and download rules honest on known samples."""
     assert github_slug("October 26: 3.0.0-rc.2 against the published numbers") == (
         "october-26-300-rc2-against-the-published-numbers"
     )
@@ -272,6 +277,15 @@ def self_test():
     assert fragment_missing("self-test.md", "same-2")
     assert fragment_missing("self-test.md", "not-a-heading")
     del fragment_cache["self-test.md"]
+
+    tag = f"{REPO}/releases/tag/v1.2.3"
+    latest = f"{REPO}/releases/latest"
+    pinned = release(f"[Download 1.2.3]({tag})")
+    assert pinned == {"download_url": tag, "download_label": "1.2.3", "version": "v1.2.3"}
+    stable = release(f"[Download for Windows]({latest}) [release]({tag})")
+    assert stable == {"download_url": latest, "download_label": "for Windows", "version": "v1.2.3"}
+    assert "Earlier console demo" in parser().render("![Devices](media/showcase/console-devices.webp)")
+    assert "Earlier console demo" not in parser().render("![Diagram](media/diagram.svg)")
 
 
 _parser = None
@@ -298,7 +312,16 @@ def markdown():
     )
     md.add_render_rule("table_open", lambda *a: '<div class="table-wrap"><table>\n')
     md.add_render_rule("table_close", lambda *a: "</table></div>\n")
+    md.add_render_rule("image", render_image)
     return md
+
+
+def render_image(renderer, tokens, index, options, env):
+    """Keep the guides' screenshots and alt text, and identify older console demos."""
+    image = renderer.image(tokens, index, options, env)
+    if tokens[index].attrGet("src").startswith("media/showcase/"):
+        return image + '<small class="caption">Earlier console demo. Layout and sample data may differ.</small>'
+    return image
 
 
 def render(md, src):
@@ -321,6 +344,15 @@ def render(md, src):
                     child.attrSet("src", rewrite(child.attrGet("src"), src))
     mark_long_columns(tokens)
     body = md.renderer.render(tokens, md.options, {})
+    if src == "rust/RELEASE_NOTES.md":
+        # Keep the full inline version index available without pushing the
+        # latest release below a screenful of links on narrow displays.
+        body = re.sub(
+            r"<p><strong>Release history:</strong> (.+?)</p>",
+            r'<details class="versions"><summary>Release history</summary><p>\1</p></details>',
+            body,
+            count=1,
+        )
     return title or src, toc, body
 
 
@@ -349,16 +381,31 @@ def fill(template, values):
     return re.sub(r"\{\{(\w+)\}\}", lambda m: values[m.group(1)], template)
 
 
-def release():
-    readme = (ROOT / "README.md").read_text(encoding="utf-8")
-    match = re.search(r"\[Download ([^\]]+)\]\((" + re.escape(REPO) + r"/releases/tag/([^)\s]+))\)", readme)
+def release(readme=None):
+    if readme is None:
+        readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    base = re.escape(REPO) + r"/releases/"
+    match = re.search(r"\[Download ([^\]]+)\]\((" + base + r"(?:latest|tag/([^)\s]+)))\)", readme)
     if not match:
-        sys.exit("README.md has no [Download …](…/releases/tag/…) link")
+        sys.exit("README.md has no Rubylight [Download …] release link")
     label, url, version = match.groups()
+    if not version:
+        pinned = re.search(r"\[release\]\(" + base + r"tag/([^)\s]+)\)", readme)
+        if not pinned:
+            sys.exit("README.md has no [release](…/releases/tag/…) matching this source tree")
+        version = pinned.group(1)
     return {"download_label": label, "download_url": url, "version": version}
 
 
 def main():
+    global OUT
+    cli = argparse.ArgumentParser(description=__doc__)
+    cli.add_argument('--out', type=Path, help='Build in a new or empty directory instead of _site/')
+    destination = cli.parse_args().out
+    if destination:
+        OUT = destination.resolve()
+        if OUT.exists() and (not OUT.is_dir() or any(OUT.iterdir())):
+            cli.error('--out requires a new or empty directory')
     self_test()
     sys.path.insert(0, str(ROOT / "tools"))
     import sync_site_tokens
@@ -368,16 +415,16 @@ def main():
     for banned in ("Nucleus Co-op", "Experimental"):
         if banned in landing_html:
             sys.exit(f"site/index.html contains banned marketing copy: {banned!r}")
-    if OUT.exists():
-        shutil.rmtree(OUT)
-    OUT.mkdir()
     values = release()
+    if not destination and OUT.exists():
+        shutil.rmtree(OUT)
+    OUT.mkdir(parents=True, exist_ok=True)
     for name in STATIC:
         shutil.copy2(SITE / name, OUT / name)
-    for src in LANDING_MEDIA:
-        copy_media(src)
+    for name in FONTS:
+        shutil.copy2(ROOT / "client/site/assets" / name, OUT / name)
     (OUT / "index.html").write_text(
-        fill((SITE / "index.html").read_text(encoding="utf-8"), values), encoding="utf-8"
+        fill(landing_html, values), encoding="utf-8"
     )
 
     md = parser()
@@ -393,7 +440,7 @@ def main():
         contents = ""
         if len(toc) >= 5:
             items = "".join(f'<li><a href="#{id_}">{html.escape(text)}</a></li>' for id_, text in toc)
-            contents = f'<details class="toc"><summary>On this page</summary><ol>{items}</ol></details>'
+            contents = f'<details class="toc" name="topics"><summary>On this page</summary><ol>{items}</ol></details>'
         dest = OUT / page
         dest.parent.mkdir(parents=True, exist_ok=True)
         dest.write_text(
@@ -402,6 +449,7 @@ def main():
                 {
                     **values,
                     "title": html.escape(title),
+                    "canonical": SITE_URL + page.removesuffix("index.html"),
                     "root": root,
                     "nav": nav,
                     "toc": contents,
@@ -417,7 +465,7 @@ def main():
     if broken:
         print("Broken links:\n  " + "\n  ".join(broken), file=sys.stderr)
         sys.exit(1)
-    print(f"Built {len(PAGES)} pages and the landing page into {OUT.relative_to(ROOT)}/")
+    print(f"Built {len(PAGES)} pages and the landing page into {OUT}/")
 
 
 if __name__ == "__main__":

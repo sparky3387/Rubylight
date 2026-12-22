@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">Controller</string>
     <string name="audio_haptics_target_both">Beide</string>
     <string name="title_seekbar_audio_haptics_intensity">Audio-zu-Haptik-Stärke</string>
-    <string name="summary_seekbar_audio_haptics_intensity">Skaliert die Vibrationsstärke von 10 % bis 200 %.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">Skaliert die Vibrationsstärke von 10 % bis 200 %.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">Audio-zu-Haptik-Rauschunterdrückung</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">Ignoriert leise Hintergrundgeräusche unterhalb dieses Schwellenwerts, damit Dialoge und Atmosphäre ruhig bleiben.</string>
     <string name="stream_audio_haptics_menu">Audio-zu-Haptik</string>

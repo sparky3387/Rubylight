@@ -23,7 +23,7 @@ test('no password field is left outside the console sign-in', () => {
   }
 });
 
-test('no setting chooses a background mode: Nucleus Co-op is the only one', () => {
+test('display settings retain no background selector or retired child session controls', () => {
   for (const key of ['background_mode', 'child_session_resolution', 'child_session_scale', 'child_session_port']) {
     assert.equal(settings.find((setting) => setting.key === key), undefined, key);
   }

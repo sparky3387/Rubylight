@@ -174,6 +174,28 @@ impl Bench {
         }
     }
 
+    /// Like [`Self::finish`], stopping the wait at `deadline`. Returns `true` only once every
+    /// decoder benchmark thread has exited and been joined; any thread still running stays in
+    /// `self.stopped` so the caller refuses to destroy the GPU device underneath it.
+    pub fn finish_until(&mut self, deadline: Instant) -> bool {
+        self.stop();
+        let mut still = Vec::new();
+        for thread in self.stopped.drain(..) {
+            let mut finished = thread.is_finished();
+            while !finished && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(2));
+                finished = thread.is_finished();
+            }
+            if finished {
+                let _ = thread.join();
+            } else {
+                still.push(thread);
+            }
+        }
+        self.stopped = still;
+        self.stopped.is_empty()
+    }
+
     /// The timing test is running: every launcher frame is a sample.
     pub fn timing(&self) -> bool {
         self.until.is_some()
@@ -614,5 +636,28 @@ mod tests {
         let stopped = AtomicBool::new(true);
         let clip = mp4::read(H264_CLIP).unwrap();
         assert!(time(&mut media::VideoDecoder::open(media::Codec::H264, media::Hardware::None, 1, false).unwrap(), &clip.samples, &stopped).is_err(), "Stop ends it");
+    }
+
+    #[test]
+    fn finish_until_bounds_wait_and_retains_stuck_decoder_threads() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (started_tx, started_rx) = std::sync::mpsc::channel::<()>();
+        let mut bench = Bench::default();
+        bench.stopped.push(std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let _ = released.recv();
+        }));
+        started_rx.recv().expect("thread started");
+        assert!(
+            !bench.finish_until(Instant::now() + Duration::from_millis(20)),
+            "a stuck benchmark thread must return false at the deadline"
+        );
+        assert_eq!(bench.stopped.len(), 1, "unfinished thread stays tracked");
+        let _ = release.send(());
+        assert!(
+            bench.finish_until(Instant::now() + Duration::from_secs(5)),
+            "once unblocked, finish_until joins and returns true"
+        );
+        assert!(bench.stopped.is_empty());
     }
 }

@@ -18,10 +18,10 @@ butterpollo-session = { path = "../../core/session" }
 butterpollo-win-graphics = { path = "../../windows/graphics" }
 butterpollo-win-io = { path = "../../windows/io" }
 butterpollo-stream = { path = "../stream" }
-tokio = { version = "1.48", features = ["full"] }
+tokio = { version = "1.48", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 axum = { version = "0.8", features = ["ws"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
-base64 = "0.22"
+base64 = "0.23"
 rand = "0.8"
 socket2 = { version = "0.6", features = ["all"] }
 # WebRTC media transport (Sans-IO), see docs/webrtc-design.md. Exact pin: H.265 and AV1 are hidden API.

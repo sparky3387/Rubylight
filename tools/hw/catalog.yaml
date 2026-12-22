@@ -452,7 +452,7 @@ cases:
   - id: encoder-focus-amf-quality
     device: desktop
     title: Encoder focus, amf_quality --focus static for 60 s
-    command: 'cargo +1.98.1-x86_64-pc-windows-gnu run --release -p butterpollo-probes --bin amf_quality -- --codec hevc --width 1920 --height 1080 --fps 120 --bitrate 20000 --frames 7200 --focus static --out {{out}}\amf_quality.json; exit $LASTEXITCODE'
+    command: 'cargo +1.98.1-x86_64-pc-windows-gnu run --release -p butterpollo-probes --features dev-probes --bin amf_quality -- --codec hevc --width 1920 --height 1080 --fps 120 --bitrate 20000 --frames 7200 --focus static --out {{out}}\amf_quality.json; exit $LASTEXITCODE'
     preconditions: [idle, gpu-lock]
     pass: exit 0, focus_maps > 0 and the first map under the cap in the amf_quality JSON line and the "encoder focus check:" log
     output: '{{out}}\amf_quality.json'
@@ -698,16 +698,22 @@ cases:
     title: A host that crashes recovers, one that stops or restarts ends the stream at once, and blips on either side do not end the stream
     command: |
       & {{python}} tools\hw\host_gone.py restart-time --count 4
-      & {{python}} tools\hw\host_gone.py run --event kill --engine rust --tag kill-rust
-      & {{python}} tools\hw\host_gone.py run --event kill --engine classic --tag kill-classic
-      & {{python}} tools\hw\host_gone.py run --event restart --engine rust --tag restart-rust
-      & {{python}} tools\hw\host_gone.py run --event restart --engine classic --tag restart-classic
-      & {{python}} tools\hw\host_gone.py run --event stop --engine rust --tag stop-rust
-      & {{python}} tools\hw\host_gone.py run --event stop --engine classic --tag stop-classic
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      & {{python}} tools\hw\host_gone.py run --event kill --tag kill
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      & {{python}} tools\hw\host_gone.py run --event restart --tag restart
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      & {{python}} tools\hw\host_gone.py run --event stop --tag stop
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
       & {{python}} tools\hw\host_gone.py run --event pathblip --hold 6 --tag pathblip6
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
       & {{python}} tools\hw\host_gone.py run --event pathblip --hold 9 --tag pathblip9
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
       & {{python}} tools\hw\host_gone.py run --event wifi --hold 8 --tag wifi8
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
       & {{python}} tools\hw\host_gone.py run --event suspend --hold 6 --tag suspend6
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    manages_locks: true
     preconditions: [idle, isolated-ports]
     pass: every run's "pass" is true in results.jsonl. kill recovers without the message; stop and restart end with the message within about 2 s of the goodbye; the stream survives pathblip 6 and 9, wifi and suspend
     output: '{{out}}\results.jsonl under unified\nj-host-gone'

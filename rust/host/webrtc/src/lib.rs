@@ -14,6 +14,7 @@ pub mod server;
 pub mod session;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
+pub mod workstation;
 
 use axum::{extract::WebSocketUpgrade, http::HeaderMap, response::Response};
 use butterpollo_config::config::Config;

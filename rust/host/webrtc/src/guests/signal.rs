@@ -12,7 +12,7 @@ use crate::{
     media::{
         self, Followers, Hooks, IdrReason, MediaHandle, Pacing, TransportEvent, TransportOptions,
     },
-    sdp::{self, OfferSpec, VideoCodec},
+    sdp::{self, OfferSpec},
 };
 use anyhow::{Context, Result};
 use axum::{
@@ -50,9 +50,18 @@ impl Drop for Following {
         self.followers.remove(self.id);
         self.input.cursor_unwatch(self.id);
         if let Some(handle) = self.handle.take() {
+            let followers = self.followers.clone();
+            let id = self.id;
             match tokio::runtime::Handle::try_current() {
-                Ok(runtime) => drop(runtime.spawn_blocking(move || drop(handle))),
-                Err(_) => drop(handle),
+                Ok(runtime) => drop(runtime.spawn_blocking(move || {
+                    drop(handle);
+                    // Purge any final BWE note emitted while `webrtc-media` was joining.
+                    followers.remove(id);
+                })),
+                Err(_) => {
+                    drop(handle);
+                    followers.remove(id);
+                }
             }
         }
     }
@@ -81,6 +90,13 @@ enum In {
 enum End {
     Left(Leave),
     Refused(&'static str, String),
+    /// The browser's answer is not one this stream can play: the page is told which codec and
+    /// profile the stream is, why its answer failed, and to ask for H.264 instead.
+    Unsupported {
+        codec: String,
+        profile: String,
+        reason: String,
+    },
     /// The page left or went away.
     Gone,
 }
@@ -102,16 +118,28 @@ enum Link {
 /// lost picture asks for a keyframe within the guests' allowance.
 struct Bridge {
     guests: Arc<Guests>,
+    /// This guest's seat id, for its BWE estimate in the guests' shared minimum.
+    id: u64,
+    /// The owner's followers, whose shared egress budget this guest's BWE feeds.
+    followers: Arc<Followers>,
     /// None for a view-only guest, whose input goes nowhere.
     input: Option<GuestHandle>,
     /// The owner's session, whose encoder makes the keyframes.
     session: Weak<Session>,
+    /// Whether host bitrate adaptation (`bitrate_adaptation != off`) allows BWE updates.
+    bitrate_adaptation: AtomicBool,
     link: UnboundedSender<Link>,
     /// This guest's own wait between keyframes, within the guests' shared allowance.
     backoff: Mutex<GuestIdrShield>,
 }
 
 impl Bridge {
+    fn set_bitrate_adaptation(&self, enabled: bool) {
+        self.bitrate_adaptation
+            .store(enabled, std::sync::atomic::Ordering::Release);
+        self.guests.set_bitrate_adaptation(enabled);
+    }
+
     /// A keyframe for this guest, within its backoff; a connection or a return after an
     /// outage needs a first picture and is not held back by it.
     fn keyframe(&self, reason: IdrReason) {
@@ -169,9 +197,38 @@ impl Bridge {
                 );
                 let _ = self.link.send(Link::IceRestartOffer(offer_sdp));
             }
+            // A guest's own BWE caps the shared encode beside the owner's own BWE (or ceiling):
+            // every follower forwards the same frames, so the smallest estimate across owner and
+            // guests governs while `bitrate_adaptation != off`.
+            TransportEvent::BitrateEstimate { target_kbps } => {
+                if !self
+                    .bitrate_adaptation
+                    .load(std::sync::atomic::Ordering::Acquire)
+                {
+                    return;
+                }
+                self.followers.note_bwe(self.id, target_kbps);
+                if let Some(uplink) = self.guests.min_guest_uplink() {
+                    self.followers.set_uplink_kbps(uplink);
+                }
+                if let Some(session) = self.session.upgrade() {
+                    if let Some((previous, applied)) =
+                        self.guests.apply_guest_bwe(self.id, target_kbps, &session)
+                    {
+                        tracing::info!(
+                            guest = self.id,
+                            previous_kbps = previous,
+                            applied_kbps = applied,
+                            guest_bwe_kbps = target_kbps,
+                            "guest BWE adjusted the shared stream bitrate"
+                        );
+                    }
+                } else {
+                    self.guests.note_guest_bwe(self.id, target_kbps);
+                }
+            }
             TransportEvent::Disconnected
             | TransportEvent::Reconnected
-            | TransportEvent::BitrateEstimate { .. }
             | TransportEvent::ChannelOpen(_)
             | TransportEvent::ChannelRejected(_)
             | TransportEvent::Control { .. } => {}
@@ -201,10 +258,12 @@ pub fn upgrade(
 }
 
 async fn send(socket: &mut WebSocket, message: serde_json::Value) -> bool {
-    socket
-        .send(Message::Text(message.to_string().into()))
-        .await
-        .is_ok()
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        socket.send(Message::Text(message.to_string().into())),
+    )
+    .await
+    .is_ok_and(|res| res.is_ok())
 }
 
 /// The page's next message; None when it closed or sent something that is not one.
@@ -260,6 +319,20 @@ async fn connection(
         End::Refused(code, message) => {
             Some(json!({"type": "error", "code": code, "message": message}))
         }
+        End::Unsupported {
+            codec,
+            profile,
+            reason,
+        } => Some(json!({
+            "type": "error",
+            "code": "unsupported-codec",
+            "message": format!(
+                "This browser cannot play the host's {codec} stream ({profile}). Ask the host to switch the stream to H.264, then join again. ({reason})"
+            ),
+            "codec": codec,
+            "profile": profile,
+            "reason": reason,
+        })),
         End::Gone => None,
     };
     if let Some(said) = said {
@@ -310,6 +383,10 @@ async fn guest(
             return refused("timeout", "The page did not send its invite in time.");
         }
     };
+    let link = tokio::task::spawn_blocking(move || butterpollo_win_io::net::routed_link(peer))
+        .await
+        .unwrap_or_default();
+    let uplink_kbps = link.bps / 1000;
     let Admission {
         id,
         slot: seat,
@@ -318,7 +395,7 @@ async fn guest(
         owner,
         mut leave,
         address,
-    } = match guests.join(peer.ip(), &token, &name, Instant::now()) {
+    } = match guests.join_with_uplink(peer.ip(), &token, &name, Instant::now(), uplink_kbps) {
         Ok(admission) => admission,
         Err(error) => {
             tracing::info!(%peer, ?error, "guest refused");
@@ -357,11 +434,8 @@ async fn guest(
         "sdp": prepared.offer.sdp,
         "name": name,
         "permission": permission,
-        "codec": match video.codec {
-            VideoCodec::H264 => "H.264",
-            VideoCodec::Hevc => "HEVC",
-            VideoCodec::Av1 => "AV1",
-        },
+        "codec": video.codec.name(),
+        "codecId": video.codec.wire_id(),
         "width": video.width,
         "height": video.height,
         "fps": video.fps,
@@ -398,8 +472,11 @@ async fn guest(
     let (link, mut linked) = unbounded_channel();
     let bridge = Arc::new(Bridge {
         guests: guests.clone(),
+        id,
+        followers: owner.followers.clone(),
         input: owner.input.guest(id, permission),
         session: owner.session.clone(),
+        bitrate_adaptation: AtomicBool::new(guests.bitrate_adaptation()),
         link,
         backoff: Mutex::default(),
     });
@@ -598,6 +675,14 @@ async fn prepare(
     })
 }
 
+/// The followers' shared uplink budget to seed at a guest's start: the
+/// smallest routed-link estimate across the guests already watching (this
+/// guest's own included, recorded at its join), or `own_kbps` when no guest
+/// has a known estimate yet.
+fn uplink_seed(guests: &Guests, own_kbps: u64) -> u64 {
+    guests.min_guest_uplink().unwrap_or(own_kbps)
+}
+
 /// Accept the guest's answer and start its transport. Blocking: it routes and starts threads.
 #[allow(clippy::too_many_arguments)]
 fn start(
@@ -616,13 +701,17 @@ fn start(
         mut rtc,
         offer,
     } = prepared;
+    let codec = owner.spec.video.codec.name().to_string();
+    let profile = owner.spec.video.codec.profile_label(&owner.spec.video);
     let (ids, answered) =
         sdp::accept_answer(&mut rtc, offer, answer, &owner.spec).map_err(|error| {
-            tracing::info!(%peer, error = %format!("{error:#}"), "a guest's answer was refused");
-            End::Refused(
-                "unsupported",
-                "This browser cannot play the host's stream.".into(),
-            )
+            let reason = format!("{error:#}");
+            tracing::info!(%peer, error = %reason, "a guest's answer was refused");
+            End::Unsupported {
+                codec: codec.clone(),
+                profile: profile.clone(),
+                reason,
+            }
         })?;
     for raw in early_candidates {
         if let TrickleCandidate::Candidate(candidate) = parse_trickle_candidate(raw) {
@@ -630,12 +719,24 @@ fn start(
         }
     }
     if answered.audio_layout != owner.audio_layout {
-        return Err(End::Refused(
-            "unsupported",
-            "This browser answered with another sound layout than the host's stream has.".into(),
-        ));
+        return Err(End::Unsupported {
+            codec,
+            profile,
+            reason: "the answer's sound layout differs from the host's stream".into(),
+        });
     }
     let link = butterpollo_win_io::net::routed_link(peer);
+    // This guest's route joins the followers' shared egress budget (the smallest estimate
+    // across guests wins; the bridge refreshes it as estimates arrive). Seed that budget
+    // from the cross-guest minimum already on record, not from this guest alone: between
+    // the first and the next BWE event, this guest's own larger estimate would otherwise
+    // raise the aggregate cap for every guest but itself.
+    owner
+        .followers
+        .set_uplink_kbps(uplink_seed(&bridge.guests, link.bps / 1000));
+    let owner_session = owner.session.upgrade();
+    let bitrate_adaptation = super::bitrate_adaptation_for(h, owner_session.as_deref());
+    bridge.set_bitrate_adaptation(bitrate_adaptation);
     let configured_kbps = h.config.read().unwrap().manual_pacing_kbps().unwrap_or(0);
     let options = TransportOptions {
         pacing: Pacing::Paced {
@@ -643,6 +744,7 @@ fn start(
             link_bps: link.bps,
             wireless: link.wireless,
         },
+        bitrate_adaptation,
         video_queue: GUEST_VIDEO_QUEUE,
         loss_permille: 0,
         ..TransportOptions::default()
@@ -664,7 +766,7 @@ fn start(
         tracing::error!(%peer, error = %format!("{error:#}"), "a guest's transport did not start");
         End::Refused("internal", COULD_NOT_START.into())
     })?;
-    if let Some(session) = owner.session.upgrade() {
+    if let Some(session) = owner_session {
         handle.set_bitrate_kbps(session.bitrate.load(std::sync::atomic::Ordering::Acquire));
     }
     if let Some(input) = &bridge.input {
@@ -677,16 +779,36 @@ fn start(
 mod tests {
     use super::*;
 
+    fn test_bridge(
+        guests: Arc<Guests>,
+        id: u64,
+        followers: Arc<Followers>,
+        session: Weak<Session>,
+    ) -> (Bridge, tokio::sync::mpsc::UnboundedReceiver<Link>) {
+        let (link, linked) = unbounded_channel();
+        (
+            Bridge {
+                guests,
+                id,
+                followers,
+                input: None,
+                session,
+                bitrate_adaptation: AtomicBool::new(true),
+                link,
+                backoff: Mutex::default(),
+            },
+            linked,
+        )
+    }
+
     #[test]
     fn guest_cursor_watch_waits_for_control_channel_open() {
-        let (link, mut linked) = unbounded_channel();
-        let bridge = Bridge {
-            guests: Arc::new(Guests::default()),
-            input: None,
-            session: Weak::new(),
-            link,
-            backoff: Mutex::default(),
-        };
+        let (bridge, mut linked) = test_bridge(
+            Arc::new(Guests::default()),
+            1,
+            Arc::new(Followers::default()),
+            Weak::new(),
+        );
         bridge.event(TransportEvent::Connected);
         assert_eq!(linked.try_recv().ok(), Some(Link::Connected));
         assert!(linked.try_recv().is_err());
@@ -709,14 +831,12 @@ mod tests {
 
     #[test]
     fn guest_bridge_forwards_ice_restart_offer() {
-        let (link, mut linked) = unbounded_channel();
-        let bridge = Bridge {
-            guests: Arc::new(Guests::default()),
-            input: None,
-            session: Weak::new(),
-            link,
-            backoff: Mutex::default(),
-        };
+        let (bridge, mut linked) = test_bridge(
+            Arc::new(Guests::default()),
+            1,
+            Arc::new(Followers::default()),
+            Weak::new(),
+        );
         bridge.event(TransportEvent::IceRestartNeeded {
             offer_sdp: "v=0\r\n".into(),
         });
@@ -724,6 +844,50 @@ mod tests {
             linked.try_recv().ok(),
             Some(Link::IceRestartOffer("v=0\r\n".into()))
         );
+    }
+
+    #[test]
+    fn guest_bridge_records_its_bwe_into_the_guests_and_followers_minimum() {
+        let guests = Arc::new(Guests::default());
+        let id = guests.seat_for_test();
+        let followers = Arc::new(Followers::default());
+        let (bridge, _linked) = test_bridge(guests.clone(), id, followers.clone(), Weak::new());
+        bridge.event(TransportEvent::BitrateEstimate { target_kbps: 4_000 });
+        assert_eq!(guests.min_guest_bwe(), Some(4_000));
+        assert_eq!(followers.min_bwe(), Some(4_000));
+        followers.set_uplink_kbps(40_000);
+        assert_eq!(followers.capped_bitrate(20_000, true), 20_000);
+        // With two follower transports the same uplink splits three ways (owner included).
+        let (one, _a) = crate::media::real_handle(Arc::default());
+        let (two, _b) = crate::media::real_handle(Arc::default());
+        followers.add(id, one.feed());
+        followers.add(id + 1, two.feed());
+        followers.note_bwe(id + 1, 9_000);
+        assert_eq!(followers.capped_bitrate(20_000, true), 13_333);
+    }
+
+    #[test]
+    fn uplink_seed_is_the_guests_minimum_not_this_guests_own_estimate() {
+        let guests = Guests::default();
+        // Nobody watching yet: this guest's own estimate seeds the budget.
+        assert_eq!(uplink_seed(&guests, 40_000), 40_000);
+        let first = guests.seat_for_test();
+        let second = guests.seat_for_test();
+        {
+            let mut inner = guests.inner.lock().unwrap();
+            inner.joined.get_mut(&first).unwrap().uplink_kbps = 9_000;
+            inner.joined.get_mut(&second).unwrap().uplink_kbps = 5_000;
+        }
+        // Another guest on a slower route caps the shared budget below this
+        // guest's own estimate, from the start rather than the next BWE event.
+        assert_eq!(uplink_seed(&guests, 40_000), 5_000);
+        // Every estimate unknown: the own estimate again.
+        {
+            let mut inner = guests.inner.lock().unwrap();
+            inner.joined.get_mut(&first).unwrap().uplink_kbps = 0;
+            inner.joined.get_mut(&second).unwrap().uplink_kbps = 0;
+        }
+        assert_eq!(uplink_seed(&guests, 40_000), 40_000);
     }
 
     #[tokio::test]
@@ -747,5 +911,65 @@ mod tests {
             .await
             .expect("must resolve once webrtc_server is disabled")
             .unwrap();
+    }
+
+    #[test]
+    fn guest_bwe_respects_bitrate_adaptation_off_and_recovers_when_link_improves() {
+        use butterpollo_session::session::Role;
+        use butterpollo_stream::state::test_support::Fixture;
+        use std::sync::atomic::Ordering;
+
+        let f = Fixture::new();
+        let session = f.session(f.client(u32::MAX), Role::Stream);
+        let ceiling = session.bitrate.load(Ordering::Acquire);
+        assert!(ceiling > 8_000, "unexpected ceiling {ceiling}");
+
+        let guests = Arc::new(Guests::default());
+        let followers = Arc::new(Followers::default());
+        guests.owner_started(Owner {
+            spec: crate::sdp::testing::spec(crate::sdp::VideoCodec::H264, false),
+            audio_layout: None,
+            followers: followers.clone(),
+            input: InputHandle::probe().0,
+            session: Arc::downgrade(&session),
+            bind: IpAddr::from([127, 0, 0, 1]),
+            networked_owner: true,
+        });
+        let guest_id = guests.seat_for_test();
+        let (bridge, _linked) = test_bridge(
+            guests.clone(),
+            guest_id,
+            followers,
+            Arc::downgrade(&session),
+        );
+
+        // With `bitrate_adaptation = off`, guest BWE updates must not touch `session.bitrate`.
+        bridge.set_bitrate_adaptation(false);
+        bridge.event(TransportEvent::BitrateEstimate { target_kbps: 3_000 });
+        assert_eq!(session.bitrate.load(Ordering::Acquire), ceiling);
+        assert_eq!(guests.min_guest_bwe(), None);
+
+        // With adaptation enabled, a guest dip lowers the shared encode, and recovery raises it
+        // back up to the owner's ceiling (and respects any owner BWE cap).
+        bridge.set_bitrate_adaptation(true);
+        bridge.event(TransportEvent::BitrateEstimate { target_kbps: 4_000 });
+        assert_eq!(session.bitrate.load(Ordering::Acquire), 4_000);
+
+        bridge.event(TransportEvent::BitrateEstimate {
+            target_kbps: ceiling + 5_000,
+        });
+        assert_eq!(session.bitrate.load(Ordering::Acquire), ceiling);
+
+        // If owner BWE is below ceiling (e.g., 14 Mbps), guest recovery never exceeds owner BWE.
+        assert_eq!(
+            guests.apply_owner_bwe(&session, 14_000),
+            Some((ceiling, 14_000))
+        );
+        bridge.event(TransportEvent::BitrateEstimate { target_kbps: 5_000 });
+        assert_eq!(session.bitrate.load(Ordering::Acquire), 5_000);
+        bridge.event(TransportEvent::BitrateEstimate {
+            target_kbps: ceiling,
+        });
+        assert_eq!(session.bitrate.load(Ordering::Acquire), 14_000);
     }
 }

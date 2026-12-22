@@ -34,11 +34,18 @@
                     android:minHeight="@dimen/space_xl" android:gravity="center"
                     android:textAppearance="@style/TextAppearance.Nightjar.Supporting"
                     android:textColor="?attr/colorOnSurfaceVariant" android:accessibilityLiveRegion="polite" />
+                <TextView android:id="@+id/pin_hint" android:visibility="gone"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:layout_marginBottom="@dimen/space_s" android:gravity="center"
+                    android:text="@string/pin_hint"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Caption"
+                    android:textColor="?attr/colorOnSurfaceVariant" />
                 <include layout="@layout/view_pin_pad" />
             </LinearLayout>
         </ScrollView>
         <com.google.android.material.button.MaterialButton android:id="@+id/pin_cancel"
-            style="?attr/nightjarPinKeyStyle" app:icon="@drawable/ic_close" app:iconGravity="textStart" app:iconPadding="0dp"
+            style="?attr/nightjarPinKeyStyle" android:focusable="false"
+            app:icon="@drawable/ic_close" app:iconGravity="textStart" app:iconPadding="0dp"
             android:layout_width="@dimen/touch_target" android:layout_height="@dimen/touch_target"
             android:layout_gravity="top|end" android:layout_margin="@dimen/space_m" />
     </FrameLayout>

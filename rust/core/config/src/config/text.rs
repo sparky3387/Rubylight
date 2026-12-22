@@ -43,39 +43,71 @@ pub(super) fn decode(bytes: &[u8]) -> String {
 }
 /// The line without its comment. Quotes protect `#` only when they are
 /// balanced on the line; otherwise `#` always starts a comment, as in Vibepollo.
-pub(super) fn strip_comment(line: &str) -> String {
+pub(super) fn strip_comment(line: &str) -> &str {
+    let Some(first_hash) = line.find('#') else {
+        return line;
+    };
+    let bytes = line.as_bytes();
+    if !bytes[..first_hash].contains(&b'"') {
+        return &line[..first_hash];
+    }
     let mut quote = false;
     let mut escaped = false;
     let mut cut = None;
-    for (i, c) in line.char_indices() {
+    for (i, &b) in bytes.iter().enumerate() {
         if escaped {
             escaped = false;
             continue;
         }
-        match c {
-            '\\' if quote => escaped = true,
-            '"' => quote = !quote,
-            '#' if !quote && cut.is_none() => cut = Some(i),
+        match b {
+            b'\\' if quote => escaped = true,
+            b'"' => quote = !quote,
+            b'#' if !quote => {
+                cut = Some(i);
+                break;
+            }
             _ => {}
         }
     }
-    let cut = if quote { line.find('#') } else { cut };
-    line[..cut.unwrap_or(line.len())].to_owned()
+    let cut = if quote { Some(first_hash) } else { cut };
+    &line[..cut.unwrap_or(line.len())]
 }
 /// Net bracket depth of a line, ignoring brackets in balanced quotes.
 pub(super) fn bracket_depth(line: &str) -> i32 {
-    let balanced = line.matches('"').count().is_multiple_of(2);
+    let bytes = line.as_bytes();
+    if !bytes.contains(&b'"') {
+        let mut depth = 0i32;
+        for &b in bytes {
+            match b {
+                b'[' | b'{' => depth += 1,
+                b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+        }
+        return depth;
+    }
+    let mut balanced = true;
+    let mut esc = false;
+    for &b in bytes {
+        if esc {
+            esc = false;
+        } else if b == b'\\' && !balanced {
+            esc = true;
+        } else if b == b'"' {
+            balanced = !balanced;
+        }
+    }
     let (mut depth, mut quote, mut escaped) = (0, false, false);
-    for c in line.chars() {
+    for &b in bytes {
         if escaped {
             escaped = false;
             continue;
         }
-        match c {
-            '\\' if quote => escaped = true,
-            '"' if balanced => quote = !quote,
-            '[' | '{' if !quote => depth += 1,
-            ']' | '}' if !quote => depth -= 1,
+        match b {
+            b'\\' if quote => escaped = true,
+            b'"' if balanced => quote = !quote,
+            b'[' | b'{' if !quote => depth += 1,
+            b']' | b'}' if !quote => depth -= 1,
             _ => {}
         }
     }

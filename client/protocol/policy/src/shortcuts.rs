@@ -57,7 +57,9 @@ impl ShortcutError {
     /// The key or parser message the error names, if any.
     pub fn detail(&self) -> Option<&str> {
         match self {
-            Self::Invalid(detail) | Self::UnsupportedKey(detail) | Self::RepeatedKey(detail) => Some(detail),
+            Self::Invalid(detail) | Self::UnsupportedKey(detail) | Self::RepeatedKey(detail) => {
+                Some(detail)
+            }
             _ => None,
         }
     }
@@ -92,7 +94,10 @@ fn version() -> u8 {
 
 impl Default for Shortcuts {
     fn default() -> Self {
-        Self { version: 1, data: Vec::new() }
+        Self {
+            version: 1,
+            data: Vec::new(),
+        }
     }
 }
 
@@ -101,7 +106,8 @@ impl Shortcuts {
         if text.len() > MAX_BYTES {
             return Err(ShortcutError::TooLarge);
         }
-        let mut entries: Self = serde_json::from_str(text).map_err(|e| ShortcutError::Invalid(e.to_string()))?;
+        let mut entries: Self =
+            serde_json::from_str(text).map_err(|e| ShortcutError::Invalid(e.to_string()))?;
         if entries.version != 1 {
             return Err(ShortcutError::Version);
         }
@@ -126,21 +132,40 @@ impl Shortcuts {
 
     /// Saves a chord typed as text (`CTRL + SHIFT + ESC`): over the shortcut `id`, or as a new one
     /// whose ID starts with `prefix`.
-    pub fn save_chord(&mut self, id: Option<&str>, name: &str, chord: &str, prefix: &str) -> Result<String, ShortcutError> {
+    pub fn save_chord(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        chord: &str,
+        prefix: &str,
+    ) -> Result<String, ShortcutError> {
         if chord.len() > MAX_CHORD {
             return Err(ShortcutError::ChordTooLong);
         }
-        let keys: Vec<_> = chord.split('+').map(|key| key.trim().to_uppercase()).collect();
+        let keys: Vec<_> = chord
+            .split('+')
+            .map(|key| key.trim().to_uppercase())
+            .collect();
         self.save(id, name, &keys, prefix)
     }
 
     /// Saves `keys` under `name`: over the shortcut `id`, or as a new one at the end whose ID
     /// starts with `prefix`. Returns the shortcut's ID; nothing changes when it is refused.
-    pub fn save(&mut self, id: Option<&str>, name: &str, keys: &[String], prefix: &str) -> Result<String, ShortcutError> {
+    pub fn save(
+        &mut self,
+        id: Option<&str>,
+        name: &str,
+        keys: &[String],
+        prefix: &str,
+    ) -> Result<String, ShortcutError> {
         validate_name(name)?;
         let keys = normalize_keys(keys)?;
         if let Some(id) = id {
-            let entry = self.data.iter_mut().find(|e| e.id == id).ok_or(ShortcutError::Gone)?;
+            let entry = self
+                .data
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or(ShortcutError::Gone)?;
             entry.name = name.trim().into();
             entry.keys = keys;
             return Ok(id.into());
@@ -148,11 +173,18 @@ impl Shortcuts {
         if self.data.len() >= MAX_SHORTCUTS {
             return Err(ShortcutError::TooMany);
         }
-        let id = (1..).map(|i| format!("{prefix}-{i}")).find(|id| !self.data.iter().any(|e| &e.id == id)).unwrap();
+        let id = (1..)
+            .map(|i| format!("{prefix}-{i}"))
+            .find(|id| !self.data.iter().any(|e| &e.id == id))
+            .unwrap();
         if !valid_id(&id) {
             return Err(ShortcutError::BadId);
         }
-        self.data.push(Shortcut { id: id.clone(), name: name.trim().into(), keys });
+        self.data.push(Shortcut {
+            id: id.clone(),
+            name: name.trim().into(),
+            keys,
+        });
         Ok(id)
     }
 
@@ -169,7 +201,11 @@ impl Shortcuts {
     /// Puts the shortcut `id` at `index` of the list, or last when `index` is past the end. The
     /// list's order is the order the stream menu shows them in.
     pub fn move_to(&mut self, id: &str, index: usize) -> Result<(), ShortcutError> {
-        let from = self.data.iter().position(|e| e.id == id).ok_or(ShortcutError::Gone)?;
+        let from = self
+            .data
+            .iter()
+            .position(|e| e.id == id)
+            .ok_or(ShortcutError::Gone)?;
         let entry = self.data.remove(from);
         self.data.insert(index.min(self.data.len()), entry);
         Ok(())
@@ -177,11 +213,18 @@ impl Shortcuts {
 }
 
 fn valid_id(id: &str) -> bool {
-    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 fn validate_name(name: &str) -> Result<(), ShortcutError> {
-    if name.trim().is_empty() || name.chars().count() > MAX_NAME || name.chars().any(char::is_control) {
+    if name.trim().is_empty()
+        || name.chars().count() > MAX_NAME
+        || name.chars().any(char::is_control)
+    {
         Err(ShortcutError::BadName)
     } else {
         Ok(())
@@ -221,18 +264,54 @@ pub fn try_key_name(code: u16) -> Option<String> {
         0x70..=0x87 => format!("F{}", code - 0x6F),
         0x60..=0x69 => format!("NUMPAD_{}", code - 0x60),
         _ => match code {
-            0xA2 => "CTRL", 0xA3 => "CTRL_RIGHT", 0xA0 => "SHIFT", 0xA1 => "SHIFT_RIGHT",
-            0xA4 => "ALT", 0xA5 => "ALT_RIGHT", 0x5B => "WIN", 0x5C => "META_RIGHT",
-            0x1B => "ESC", 0x08 => "BACKSPACE", 0x2E => "DELETE", 0x0D => "ENTER",
-            0x09 => "TAB", 0x20 => "SPACE", 0x0C => "CLEAR", 0x24 => "HOME", 0x23 => "END",
-            0x14 => "CAPS_LOCK", 0x90 => "NUM_LOCK", 0x91 => "SCROLL_LOCK", 0x2C => "SYSRQ",
-            0x2A => "PRINT", 0x13 => "BREAK", 0x21 => "PAGE_UP", 0x22 => "PAGE_DOWN",
-            0x25 => "DPAD_LEFT", 0x27 => "DPAD_RIGHT", 0x26 => "DPAD_UP", 0x28 => "DPAD_DOWN",
-            0x2D => "INSERT", 0x5D => "MENU", 0x6A => "NUMPAD_MULTIPLY", 0x6B => "NUMPAD_ADD",
-            0x6C => "NUMPAD_COMMA", 0x6D => "NUMPAD_SUBTRACT", 0x6E => "NUMPAD_DOT", 0x6F => "NUMPAD_DIVIDE",
-            0xBA => "SEMICOLON", 0xBB => "EQUALS", 0xBC => "COMMA", 0xBD => "MINUS",
-            0xBE => "PERIOD", 0xBF => "SLASH", 0xC0 => "GRAVE", 0xDB => "LEFT_BRACKET",
-            0xDC => "BACKSLASH", 0xDD => "RIGHT_BRACKET", 0xDE => "APOSTROPHE",
+            0xA2 => "CTRL",
+            0xA3 => "CTRL_RIGHT",
+            0xA0 => "SHIFT",
+            0xA1 => "SHIFT_RIGHT",
+            0xA4 => "ALT",
+            0xA5 => "ALT_RIGHT",
+            0x5B => "WIN",
+            0x5C => "META_RIGHT",
+            0x1B => "ESC",
+            0x08 => "BACKSPACE",
+            0x2E => "DELETE",
+            0x0D => "ENTER",
+            0x09 => "TAB",
+            0x20 => "SPACE",
+            0x0C => "CLEAR",
+            0x24 => "HOME",
+            0x23 => "END",
+            0x14 => "CAPS_LOCK",
+            0x90 => "NUM_LOCK",
+            0x91 => "SCROLL_LOCK",
+            0x2C => "SYSRQ",
+            0x2A => "PRINT",
+            0x13 => "BREAK",
+            0x21 => "PAGE_UP",
+            0x22 => "PAGE_DOWN",
+            0x25 => "DPAD_LEFT",
+            0x27 => "DPAD_RIGHT",
+            0x26 => "DPAD_UP",
+            0x28 => "DPAD_DOWN",
+            0x2D => "INSERT",
+            0x5D => "MENU",
+            0x6A => "NUMPAD_MULTIPLY",
+            0x6B => "NUMPAD_ADD",
+            0x6C => "NUMPAD_COMMA",
+            0x6D => "NUMPAD_SUBTRACT",
+            0x6E => "NUMPAD_DOT",
+            0x6F => "NUMPAD_DIVIDE",
+            0xBA => "SEMICOLON",
+            0xBB => "EQUALS",
+            0xBC => "COMMA",
+            0xBD => "MINUS",
+            0xBE => "PERIOD",
+            0xBF => "SLASH",
+            0xC0 => "GRAVE",
+            0xDB => "LEFT_BRACKET",
+            0xDC => "BACKSLASH",
+            0xDD => "RIGHT_BRACKET",
+            0xDE => "APOSTROPHE",
             _ => return None,
         }
         .into(),
@@ -244,17 +323,29 @@ pub fn try_key_name(code: u16) -> Option<String> {
 pub fn key_code(name: &str) -> Option<u16> {
     let name = name.trim().to_uppercase();
     let name = name.strip_prefix("KEYCODE_").unwrap_or(&name);
-    let name = if name == "VK_MENU" { "ALT" } else { name.strip_prefix("VK_").unwrap_or(name) };
+    let name = if name == "VK_MENU" {
+        "ALT"
+    } else {
+        name.strip_prefix("VK_").unwrap_or(name)
+    };
     if name.len() == 1 {
         let c = name.as_bytes()[0];
         if c.is_ascii_uppercase() || c.is_ascii_digit() {
             return Some(u16::from(c));
         }
     }
-    if let Some(n) = name.strip_prefix('F').and_then(|n| n.parse::<u16>().ok()).filter(|n| (1..=24).contains(n)) {
+    if let Some(n) = name
+        .strip_prefix('F')
+        .and_then(|n| n.parse::<u16>().ok())
+        .filter(|n| (1..=24).contains(n))
+    {
         return Some(0x6F + n);
     }
-    if let Some(n) = name.strip_prefix("NUMPAD_").and_then(|n| n.parse::<u16>().ok()).filter(|n| *n < 10) {
+    if let Some(n) = name
+        .strip_prefix("NUMPAD_")
+        .and_then(|n| n.parse::<u16>().ok())
+        .filter(|n| *n < 10)
+    {
         return Some(0x60 + n);
     }
     Some(match name {
@@ -270,22 +361,42 @@ pub fn key_code(name: &str) -> Option<u16> {
         "BACKSPACE" | "BACK" | "DEL" => 0x08,
         "DELETE" | "FORWARD_DEL" => 0x2E,
         "ENTER" | "RETURN" | "NUMPAD_ENTER" => 0x0D,
-        "TAB" => 0x09, "SPACE" => 0x20, "CLEAR" => 0x0C,
-        "HOME" | "MOVE_HOME" => 0x24, "END" | "MOVE_END" => 0x23,
+        "TAB" => 0x09,
+        "SPACE" => 0x20,
+        "CLEAR" => 0x0C,
+        "HOME" | "MOVE_HOME" => 0x24,
+        "END" | "MOVE_END" => 0x23,
         "CAPITAL" | "CAPS_LOCK" => 0x14,
-        "NUMLOCK" | "NUM_LOCK" => 0x90, "SCROLL" | "SCROLL_LOCK" => 0x91,
+        "NUMLOCK" | "NUM_LOCK" => 0x90,
+        "SCROLL" | "SCROLL_LOCK" => 0x91,
         "SNAPSHOT" | "SYSRQ" | "PRINTSCREEN" | "SCREENSHOT" => 0x2C,
         "PRINT" => 0x2A,
         "PAUSE" | "BREAK" => 0x13,
-        "PRIOR" | "PAGE_UP" => 0x21, "NEXT" | "PAGE_DOWN" => 0x22,
-        "LEFT" | "DPAD_LEFT" => 0x25, "RIGHT" | "DPAD_RIGHT" => 0x27,
-        "UP" | "DPAD_UP" => 0x26, "DOWN" | "DPAD_DOWN" => 0x28,
-        "INSERT" => 0x2D, "MENU" => 0x5D,
-        "NUMPAD_MULTIPLY" => 0x6A, "NUMPAD_ADD" => 0x6B, "NUMPAD_COMMA" => 0x6C,
-        "NUMPAD_SUBTRACT" => 0x6D, "NUMPAD_DOT" => 0x6E, "NUMPAD_DIVIDE" => 0x6F,
-        "SEMICOLON" => 0xBA, "EQUALS" | "PLUS" | "NUMPAD_EQUALS" => 0xBB, "COMMA" => 0xBC, "MINUS" => 0xBD,
-        "PERIOD" => 0xBE, "SLASH" => 0xBF, "GRAVE" => 0xC0,
-        "LEFT_BRACKET" => 0xDB, "BACKSLASH" => 0xDC, "RIGHT_BRACKET" => 0xDD, "APOSTROPHE" => 0xDE,
+        "PRIOR" | "PAGE_UP" => 0x21,
+        "NEXT" | "PAGE_DOWN" => 0x22,
+        "LEFT" | "DPAD_LEFT" => 0x25,
+        "RIGHT" | "DPAD_RIGHT" => 0x27,
+        "UP" | "DPAD_UP" => 0x26,
+        "DOWN" | "DPAD_DOWN" => 0x28,
+        "INSERT" => 0x2D,
+        "MENU" => 0x5D,
+        "NUMPAD_MULTIPLY" => 0x6A,
+        "NUMPAD_ADD" => 0x6B,
+        "NUMPAD_COMMA" => 0x6C,
+        "NUMPAD_SUBTRACT" => 0x6D,
+        "NUMPAD_DOT" => 0x6E,
+        "NUMPAD_DIVIDE" => 0x6F,
+        "SEMICOLON" => 0xBA,
+        "EQUALS" | "PLUS" | "NUMPAD_EQUALS" => 0xBB,
+        "COMMA" => 0xBC,
+        "MINUS" => 0xBD,
+        "PERIOD" => 0xBE,
+        "SLASH" => 0xBF,
+        "GRAVE" => 0xC0,
+        "LEFT_BRACKET" => 0xDB,
+        "BACKSLASH" => 0xDC,
+        "RIGHT_BRACKET" => 0xDD,
+        "APOSTROPHE" => 0xDE,
         _ => return None,
     })
 }
@@ -298,7 +409,9 @@ pub fn key_label(name: &str) -> String {
 /// How a key shows on a key cap and in a chord's text for `platform` (`Win` on Windows/unknown,
 /// `Super` on Linux, `Cmd`/`Option`/`Return`/`Delete`/`Fwd Del` on macOS).
 pub fn key_label_for_platform(name: &str, platform: HostPlatform) -> String {
-    let Some(code) = key_code(name) else { return name.to_string() };
+    let Some(code) = key_code(name) else {
+        return name.to_string();
+    };
     let label = match (platform, code) {
         (HostPlatform::MacOs, 0x5B | 0x5C) => "Cmd",
         (HostPlatform::MacOs, 0xA4 | 0xA5) => "Option",
@@ -343,8 +456,14 @@ pub fn chord_label(keys: &[String]) -> String {
 
 /// Platform-aware chord text (`Cmd + Tab` on macOS, `Super + D` on Linux, `Win + D` on Windows).
 pub fn chord_label_for_platform(keys: &[String], platform: HostPlatform) -> String {
-    let (modifiers, others): (Vec<&String>, Vec<&String>) = keys.iter().partition(|key| is_modifier(key));
-    modifiers.into_iter().chain(others).map(|key| key_label_for_platform(key, platform)).collect::<Vec<_>>().join(" + ")
+    let (modifiers, others): (Vec<&String>, Vec<&String>) =
+        keys.iter().partition(|key| is_modifier(key));
+    modifiers
+        .into_iter()
+        .chain(others)
+        .map(|key| key_label_for_platform(key, platform))
+        .collect::<Vec<_>>()
+        .join(" + ")
 }
 
 /// A chord the stream menu offers without the user saving it.
@@ -357,29 +476,71 @@ pub struct BuiltIn {
 
 /// What a Windows PC needs most often from a controller: Task Manager first.
 pub const BUILT_INS: &[BuiltIn] = &[
-    BuiltIn { id: "task_manager", keys: &["CTRL", "SHIFT", "ESC"] },
-    BuiltIn { id: "switch_window", keys: &["ALT", "TAB"] },
-    BuiltIn { id: "close_window", keys: &["ALT", "F4"] },
-    BuiltIn { id: "start_menu", keys: &["WIN"] },
-    BuiltIn { id: "show_desktop", keys: &["WIN", "D"] },
-    BuiltIn { id: "game_bar", keys: &["WIN", "G"] },
+    BuiltIn {
+        id: "task_manager",
+        keys: &["CTRL", "SHIFT", "ESC"],
+    },
+    BuiltIn {
+        id: "switch_window",
+        keys: &["ALT", "TAB"],
+    },
+    BuiltIn {
+        id: "close_window",
+        keys: &["ALT", "F4"],
+    },
+    BuiltIn {
+        id: "start_menu",
+        keys: &["WIN"],
+    },
+    BuiltIn {
+        id: "show_desktop",
+        keys: &["WIN", "D"],
+    },
+    BuiltIn {
+        id: "game_bar",
+        keys: &["WIN", "G"],
+    },
     // Windows' own Win + Alt + G: Win first, as Windows names it.
-    BuiltIn { id: "record_that", keys: &["WIN", "ALT", "G"] },
+    BuiltIn {
+        id: "record_that",
+        keys: &["WIN", "ALT", "G"],
+    },
 ];
 
 /// Built-in chords tailored to Linux desktops (uses `Super` labels via [`key_label_for_platform`]).
 pub const BUILT_INS_LINUX: &[BuiltIn] = &[
-    BuiltIn { id: "switch_window", keys: &["ALT", "TAB"] },
-    BuiltIn { id: "close_window", keys: &["ALT", "F4"] },
-    BuiltIn { id: "show_desktop", keys: &["WIN", "D"] },
+    BuiltIn {
+        id: "switch_window",
+        keys: &["ALT", "TAB"],
+    },
+    BuiltIn {
+        id: "close_window",
+        keys: &["ALT", "F4"],
+    },
+    BuiltIn {
+        id: "show_desktop",
+        keys: &["WIN", "D"],
+    },
 ];
 
 /// Built-in chords tailored to macOS hosts (`Cmd`/`Option` labels via [`key_label_for_platform`]).
 pub const BUILT_INS_MACOS: &[BuiltIn] = &[
-    BuiltIn { id: "task_manager", keys: &["WIN", "ALT", "ESC"] },
-    BuiltIn { id: "switch_window", keys: &["WIN", "TAB"] },
-    BuiltIn { id: "close_window", keys: &["WIN", "Q"] },
-    BuiltIn { id: "show_desktop", keys: &["WIN", "F3"] },
+    BuiltIn {
+        id: "task_manager",
+        keys: &["WIN", "ALT", "ESC"],
+    },
+    BuiltIn {
+        id: "switch_window",
+        keys: &["WIN", "TAB"],
+    },
+    BuiltIn {
+        id: "close_window",
+        keys: &["WIN", "Q"],
+    },
+    BuiltIn {
+        id: "show_desktop",
+        keys: &["WIN", "F3"],
+    },
 ];
 
 /// The built-ins the user has not saved under a name of their own: a saved chord with the same
@@ -397,12 +558,21 @@ pub fn built_ins_for_platform(saved: &[Shortcut], platform: HostPlatform) -> Vec
         HostPlatform::Windows | HostPlatform::Unknown => BUILT_INS,
     };
     let chord = |keys: &mut dyn Iterator<Item = &str>| {
-        let mut codes: Vec<Result<u16, String>> = keys.map(|key| key_code(key).ok_or_else(|| key.trim().to_uppercase())).collect();
+        let mut codes: Vec<Result<u16, String>> = keys
+            .map(|key| key_code(key).ok_or_else(|| key.trim().to_uppercase()))
+            .collect();
         codes.sort_unstable();
         codes
     };
-    let saved: Vec<_> = saved.iter().map(|s| chord(&mut s.keys.iter().map(String::as_str))).collect();
-    catalog.iter().copied().filter(|b| !saved.contains(&chord(&mut b.keys.iter().copied()))).collect()
+    let saved: Vec<_> = saved
+        .iter()
+        .map(|s| chord(&mut s.keys.iter().map(String::as_str)))
+        .collect();
+    catalog
+        .iter()
+        .copied()
+        .filter(|b| !saved.contains(&chord(&mut b.keys.iter().copied())))
+        .collect()
 }
 
 /// How long a sent chord stays held before its keys go up, in milliseconds. Pressed and released in
@@ -415,13 +585,76 @@ pub const HOLD_MS: u64 = 100;
 /// chords use most, arrows, letters, digits and function keys. A controller reaches every one
 /// with the D-pad; nothing needs typing.
 pub const PICKER: &[&str] = &[
-    "CTRL", "SHIFT", "ALT", "WIN",
-    "ESC", "TAB", "ENTER", "SPACE", "BACKSPACE", "DELETE", "SYSRQ", "MENU",
-    "DPAD_UP", "DPAD_DOWN", "DPAD_LEFT", "DPAD_RIGHT", "HOME", "END", "PAGE_UP", "PAGE_DOWN", "INSERT", "CAPS_LOCK",
-    "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M",
-    "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z",
-    "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
-    "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
+    "CTRL",
+    "SHIFT",
+    "ALT",
+    "WIN",
+    "ESC",
+    "TAB",
+    "ENTER",
+    "SPACE",
+    "BACKSPACE",
+    "DELETE",
+    "SYSRQ",
+    "MENU",
+    "DPAD_UP",
+    "DPAD_DOWN",
+    "DPAD_LEFT",
+    "DPAD_RIGHT",
+    "HOME",
+    "END",
+    "PAGE_UP",
+    "PAGE_DOWN",
+    "INSERT",
+    "CAPS_LOCK",
+    "A",
+    "B",
+    "C",
+    "D",
+    "E",
+    "F",
+    "G",
+    "H",
+    "I",
+    "J",
+    "K",
+    "L",
+    "M",
+    "N",
+    "O",
+    "P",
+    "Q",
+    "R",
+    "S",
+    "T",
+    "U",
+    "V",
+    "W",
+    "X",
+    "Y",
+    "Z",
+    "1",
+    "2",
+    "3",
+    "4",
+    "5",
+    "6",
+    "7",
+    "8",
+    "9",
+    "0",
+    "F1",
+    "F2",
+    "F3",
+    "F4",
+    "F5",
+    "F6",
+    "F7",
+    "F8",
+    "F9",
+    "F10",
+    "F11",
+    "F12",
 ];
 
 /// The modifier keys, which a chord holds while the others are pressed.
@@ -448,7 +681,7 @@ pub enum Client {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum On {
     Both,
-    /// What only one client can do (a desktop window's full screen, Android's on-screen PC keyboard).
+    /// What only one client can do (a desktop window's full screen, Android's local cursor).
     Only(Client),
 }
 
@@ -471,7 +704,12 @@ pub struct Hotkey {
 }
 
 const fn hotkey(id: &'static str, on: On, keys: &'static [&'static str]) -> Hotkey {
-    Hotkey { id, on, keys, old: &[] }
+    Hotkey {
+        id,
+        on,
+        keys,
+        old: &[],
+    }
 }
 
 const NIGHTJAR: [&str; 3] = ["CTRL", "ALT", "SHIFT"];
@@ -482,8 +720,15 @@ const NIGHTJAR: [&str; 3] = ["CTRL", "ALT", "SHIFT"];
 /// Android's C (cursor) of earlier releases stays there as an old chord for one release; its old M
 /// (menu) gave way to the mouse mode.
 pub const HOTKEYS: &[Hotkey] = &[
-    Hotkey { old: &[(Client::Android, &["CTRL", "ALT", "SHIFT", "M"])], ..hotkey("stream_menu", On::Both, &["CTRL", "ALT", "SHIFT", "TAB"]) },
-    hotkey("help", On::Only(Client::Desktop), &["CTRL", "ALT", "SHIFT", "H"]),
+    Hotkey {
+        old: &[(Client::Android, &["CTRL", "ALT", "SHIFT", "M"])],
+        ..hotkey("stream_menu", On::Both, &["CTRL", "ALT", "SHIFT", "TAB"])
+    },
+    hotkey(
+        "help",
+        On::Only(Client::Desktop),
+        &["CTRL", "ALT", "SHIFT", "H"],
+    ),
     hotkey("quit", On::Both, &["CTRL", "ALT", "SHIFT", "Q"]),
     hotkey("capture", On::Both, &["CTRL", "ALT", "SHIFT", "Z"]),
     hotkey("mouse_mode", On::Both, &["CTRL", "ALT", "SHIFT", "M"]),
@@ -491,10 +736,25 @@ pub const HOTKEYS: &[Hotkey] = &[
     hotkey("overlay", On::Both, &["CTRL", "ALT", "SHIFT", "S"]),
     hotkey("send_clipboard", On::Both, &["CTRL", "ALT", "SHIFT", "V"]),
     hotkey("fetch_clipboard", On::Both, &["CTRL", "ALT", "SHIFT", "C"]),
-    hotkey("fullscreen", On::Only(Client::Desktop), &["CTRL", "ALT", "SHIFT", "X"]),
-    hotkey("minimize", On::Only(Client::Desktop), &["CTRL", "ALT", "SHIFT", "D"]),
-    hotkey("pc_keyboard", On::Only(Client::Android), &["CTRL", "ALT", "SHIFT", "K"]),
-    Hotkey { old: &[(Client::Android, &["CTRL", "ALT", "SHIFT", "C"])], ..hotkey("cursor", On::Only(Client::Android), &["CTRL", "ALT", "SHIFT", "P"]) },
+    hotkey(
+        "fullscreen",
+        On::Only(Client::Desktop),
+        &["CTRL", "ALT", "SHIFT", "X"],
+    ),
+    hotkey(
+        "minimize",
+        On::Only(Client::Desktop),
+        &["CTRL", "ALT", "SHIFT", "D"],
+    ),
+    hotkey("pc_keyboard", On::Both, &["CTRL", "ALT", "SHIFT", "K"]),
+    Hotkey {
+        old: &[(Client::Android, &["CTRL", "ALT", "SHIFT", "C"])],
+        ..hotkey(
+            "cursor",
+            On::Only(Client::Android),
+            &["CTRL", "ALT", "SHIFT", "P"],
+        )
+    },
 ];
 
 /// The saved text of an action turned off.
@@ -554,7 +814,9 @@ impl HotkeyError {
     /// The key or action ID the error names, if any.
     pub fn detail(&self) -> Option<&str> {
         match self {
-            Self::UnknownAction(detail) | Self::UnsupportedKey(detail) | Self::RepeatedKey(detail) => Some(detail),
+            Self::UnknownAction(detail)
+            | Self::UnsupportedKey(detail)
+            | Self::RepeatedKey(detail) => Some(detail),
             Self::Taken(id) => Some(id),
             _ => None,
         }
@@ -600,7 +862,12 @@ fn refused_chord(ctrl: bool, alt: bool, shift: bool, other: u16) -> Option<Hotke
         // AltGr+Shift (the capitals of AltGr's letters) reaches Android as Alt+Shift.
         (_, true, false) | (false, true, true) if printable(other) => HotkeyError::Typing,
         // Select all, copy, paste, cut, undo, redo, and moving or deleting by words.
-        (true, false, false) if matches!(other, 0x41 | 0x43 | 0x56 | 0x58 | 0x59 | 0x5A) || (editing(other) && other != TAB) =>HotkeyError::Typing,
+        (true, false, false)
+            if matches!(other, 0x41 | 0x43 | 0x56 | 0x58 | 0x59 | 0x5A)
+                || (editing(other) && other != TAB) =>
+        {
+            HotkeyError::Typing
+        }
         (true, false, true) if matches!(other, 0x5A | 0x21..=0x28) => HotkeyError::Typing,
         _ => return None,
     };
@@ -616,7 +883,11 @@ pub fn hotkey_keys(keys: &[String]) -> Result<Vec<String>, HotkeyError> {
     let prefixed: Vec<String>;
     let keys = match keys {
         [key] if !is_modifier(key) => {
-            prefixed = NIGHTJAR.iter().map(|k| k.to_string()).chain([key.clone()]).collect();
+            prefixed = NIGHTJAR
+                .iter()
+                .map(|k| k.to_string())
+                .chain([key.clone()])
+                .collect();
             &prefixed[..]
         }
         keys => keys,
@@ -650,7 +921,12 @@ pub fn hotkey_keys(keys: &[String]) -> Result<Vec<String>, HotkeyError> {
     if let Some(refused) = refused_chord(modifiers[0], modifiers[1], modifiers[2], other) {
         return Err(refused);
     }
-    let mut saved: Vec<String> = NIGHTJAR.iter().zip(modifiers).filter(|(_, held)| *held).map(|(name, _)| name.to_string()).collect();
+    let mut saved: Vec<String> = NIGHTJAR
+        .iter()
+        .zip(modifiers)
+        .filter(|(_, held)| *held)
+        .map(|(name, _)| name.to_string())
+        .collect();
     saved.push(key_name(other));
     Ok(saved)
 }
@@ -685,17 +961,29 @@ pub fn bound(client: Client, bindings: &HotkeyBindings) -> Vec<Bound> {
     let mut list = bound_as_saved(client, bindings);
     if client == Client::Desktop && !has_way_out(&list) {
         let default = owned(find_hotkey(WAYS_OUT[0]).expect("listed").keys);
-        for b in list.iter_mut().filter(|b| b.keys.as_ref() == Some(&default)) {
+        for b in list
+            .iter_mut()
+            .filter(|b| b.keys.as_ref() == Some(&default))
+        {
             b.keys = None;
             b.taken = Some(WAYS_OUT[0]);
         }
-        let menu = list.iter_mut().find(|b| b.id == WAYS_OUT[0]).expect("the desktop has a stream menu");
+        let menu = list
+            .iter_mut()
+            .find(|b| b.id == WAYS_OUT[0])
+            .expect("the desktop has a stream menu");
         (menu.keys, menu.changed, menu.taken) = (Some(default), false, None);
     }
     let taken: Vec<Vec<String>> = list.iter().filter_map(|b| b.keys.clone()).collect();
     for b in list.iter_mut().filter(|b| !b.changed) {
         let hotkey = find_hotkey(b.id).expect("listed");
-        b.old = hotkey.old.iter().filter(|(on, _)| *on == client).map(|(_, keys)| owned(keys)).filter(|keys| !taken.contains(keys)).collect();
+        b.old = hotkey
+            .old
+            .iter()
+            .filter(|(on, _)| *on == client)
+            .map(|(_, keys)| owned(keys))
+            .filter(|keys| !taken.contains(keys))
+            .collect();
     }
     list
 }
@@ -707,16 +995,32 @@ fn bound_as_saved(client: Client, bindings: &HotkeyBindings) -> Vec<Bound> {
         .map(|h| {
             let saved = bindings.get(h.id).and_then(|text| match text.trim() {
                 OFF => Some(None),
-                text => hotkey_keys(&text.split('+').map(|k| k.trim().to_string()).collect::<Vec<_>>()).ok().map(Some),
+                text => hotkey_keys(
+                    &text
+                        .split('+')
+                        .map(|k| k.trim().to_string())
+                        .collect::<Vec<_>>(),
+                )
+                .ok()
+                .map(Some),
             });
             let changed = saved.as_ref().is_some_and(|keys| *keys != default(h));
-            Bound { id: h.id, keys: saved.unwrap_or_else(|| default(h)), changed, old: Vec::new(), taken: None }
+            Bound {
+                id: h.id,
+                keys: saved.unwrap_or_else(|| default(h)),
+                changed,
+                old: Vec::new(),
+                taken: None,
+            }
         })
         .collect();
     for n in 1..list.len() {
         let (earlier, rest) = list.split_at_mut(n);
         let b = &mut rest[0];
-        if let Some(first) = earlier.iter().find(|e| e.keys.is_some() && e.keys == b.keys) {
+        if let Some(first) = earlier
+            .iter()
+            .find(|e| e.keys.is_some() && e.keys == b.keys)
+        {
             b.taken = Some(first.id);
             b.keys = None;
         }
@@ -725,19 +1029,28 @@ fn bound_as_saved(client: Client, bindings: &HotkeyBindings) -> Vec<Bound> {
 }
 
 fn has_way_out(list: &[Bound]) -> bool {
-    list.iter().any(|b| WAYS_OUT.contains(&b.id) && b.keys.is_some())
+    list.iter()
+        .any(|b| WAYS_OUT.contains(&b.id) && b.keys.is_some())
 }
 
 /// Checks `keys` as `id`'s new chord on `client`: its saved form, or why it is refused. A chord
 /// another action has now is refused with that action named; an old chord ([`Hotkey::old`]) gives
 /// way instead.
-pub fn check_hotkey(client: Client, id: &str, keys: &[String], bindings: &HotkeyBindings) -> Result<Vec<String>, HotkeyError> {
+pub fn check_hotkey(
+    client: Client,
+    id: &str,
+    keys: &[String],
+    bindings: &HotkeyBindings,
+) -> Result<Vec<String>, HotkeyError> {
     let hotkey = find_hotkey(id).ok_or_else(|| HotkeyError::UnknownAction(id.to_string()))?;
     if !hotkey.on.covers(client) {
         return Err(HotkeyError::NotHere);
     }
     let keys = hotkey_keys(keys)?;
-    match bound(client, bindings).into_iter().find(|b| b.id != id && b.keys.as_ref() == Some(&keys)) {
+    match bound(client, bindings)
+        .into_iter()
+        .find(|b| b.id != id && b.keys.as_ref() == Some(&keys))
+    {
         Some(other) => Err(HotkeyError::Taken(other.id)),
         None => Ok(keys),
     }
@@ -773,13 +1086,14 @@ pub fn check_off(client: Client, id: &str, bindings: &HotkeyBindings) -> Result<
 /// The modifiers of a chord in saved form, in the input packets' bits (Shift 1, Ctrl 2, Alt 4),
 /// and its other key's Windows virtual-key code.
 pub fn hotkey_code(keys: &[String]) -> (u8, u16) {
-    keys.iter().fold((0, 0), |(modifiers, vk), key| match key_code(key) {
-        Some(0xA0 | 0xA1) => (modifiers | 0x01, vk),
-        Some(0xA2 | 0xA3) => (modifiers | 0x02, vk),
-        Some(0xA4 | 0xA5) => (modifiers | 0x04, vk),
-        Some(code) => (modifiers, code),
-        None => (modifiers, vk),
-    })
+    keys.iter()
+        .fold((0, 0), |(modifiers, vk), key| match key_code(key) {
+            Some(0xA0 | 0xA1) => (modifiers | 0x01, vk),
+            Some(0xA2 | 0xA3) => (modifiers | 0x02, vk),
+            Some(0xA4 | 0xA5) => (modifiers | 0x04, vk),
+            Some(code) => (modifiers, code),
+            None => (modifiers, vk),
+        })
 }
 
 /// The action a key press does, and whether it was an old chord: `modifiers` held in the input
@@ -787,8 +1101,16 @@ pub fn hotkey_code(keys: &[String]) -> (u8, u16) {
 /// Windows virtual-key code.
 pub fn hotkey_at(bound: &[Bound], modifiers: u8, vk: u16) -> Option<(&'static str, bool)> {
     let hit = |keys: &Vec<String>| hotkey_code(keys) == (modifiers & 0x0F, vk);
-    bound.iter().find(|b| b.keys.as_ref().is_some_and(hit)).map(|b| (b.id, false))
-        .or_else(|| bound.iter().find(|b| b.old.iter().any(hit)).map(|b| (b.id, true)))
+    bound
+        .iter()
+        .find(|b| b.keys.as_ref().is_some_and(hit))
+        .map(|b| (b.id, false))
+        .or_else(|| {
+            bound
+                .iter()
+                .find(|b| b.old.iter().any(hit))
+                .map(|b| (b.id, true))
+        })
 }
 
 #[cfg(test)]

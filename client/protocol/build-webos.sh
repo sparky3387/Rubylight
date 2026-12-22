@@ -14,6 +14,10 @@
 # The TV's userland is 32-bit ARM with the soft-float calling convention (ld-linux.so.3), so the
 # target is armv7-unknown-linux-gnueabi; the code itself still uses the VFP unit.
 #
+# TVs older than webOS 5 have no system libopus, so a build against their glibc (below 2.28)
+# compiles Opus 1.5.2 from the pinned tarball below and ships it in lib/, where opus.rs looks
+# first. Newer TVs keep using their own libopus and the package does not grow.
+#
 # Optional environment:
 #   NIGHTJAR_WEBOS_OPUS=<libopus.so.0>       ship this libopus in lib/ instead of the TV's
 #   NIGHTJAR_WEBOS_SDL=<libSDL2-2.0.so.0>    ship this SDL build instead of SDL-webOS 2.30.12
@@ -25,8 +29,28 @@ here="$(cd "$(dirname "$0")" && pwd)"
 root="$here/.."
 target=armv7-unknown-linux-gnueabi
 glibc="${NIGHTJAR_WEBOS_GLIBC:-2.28}"
-tools="$here/target/webos-tools"
-out="$here/target/webos"
+# Isolate non-default glibc builds in their own Cargo target directory even when
+# CARGO_TARGET_DIR is overridden, normalizing any existing -glibc-X.Y suffix and
+# resolving relative paths so zig-cc/zig-ar work from nested Cargo build scripts.
+base_target_dir="${CARGO_TARGET_DIR:-$here/target}"
+case "$base_target_dir" in
+    /*) ;;
+    *) base_target_dir="$(pwd)/$base_target_dir" ;;
+esac
+while [[ "$base_target_dir" == */ && "$base_target_dir" != "/" ]]; do
+    base_target_dir="${base_target_dir%/}"
+done
+if [[ "$base_target_dir" =~ ^(.+)-glibc-[0-9]+\.[0-9]+$ ]]; then
+    base_target_dir="${BASH_REMATCH[1]}"
+fi
+if [ "$glibc" = "2.28" ]; then
+    target_root="$base_target_dir"
+else
+    target_root="$base_target_dir-glibc-$glibc"
+fi
+export CARGO_TARGET_DIR="$target_root"
+tools="$target_root/webos-tools"
+out="$target_root/webos"
 
 command -v zig >/dev/null || { echo "zig is needed as the cross compiler (https://ziglang.org)" >&2; exit 1; }
 rustup target list --installed 2>/dev/null | grep -qx "$target" || rustup target add "$target"
@@ -57,13 +81,12 @@ export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_LINKER="$tools/zig-cc"
 # convention but lets the compiler use the FPU, as plx-native's shipping webOS Rust app does.
 export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABI_RUSTFLAGS="-C target-cpu=cortex-a9 -C target-feature=-neon,-soft-float"
 
-cargo build --manifest-path "$here/Cargo.toml" -p nightjar-webos --release --target "$target" \
-    --config 'profile.release.strip="symbols"'
+cargo build --manifest-path "$here/Cargo.toml" -p nightjar-webos --profile webos --target "$target"
 
 sdl_release=release-2.30.12-webos.8
 sdl_archive=SDL2-2.30.12-webos.tar.gz
 sdl_sha256=451e636e88d52bdec15f1702a6903f4024748eff2727edf425f5aabbf2508960
-sdl_dir="$here/target/webos-deps/sdl2-2.30.12-webos.8"
+sdl_dir="$base_target_dir/webos-deps/sdl2-2.30.12-webos.8"
 sdl_lib="$sdl_dir/x/lib/libSDL2-2.0.so.0.3000.12"
 fetch_sdl() {
     if [ ! -f "$sdl_lib" ]; then
@@ -79,14 +102,50 @@ fetch_sdl() {
             exit 1
         }
         mkdir -p "$sdl_dir/x"
-        tar xzf "$sdl_dir/$sdl_archive" -C "$sdl_dir/x" ./lib/libSDL2-2.0.so.0.3000.12
+        tar --no-same-owner -xzf "$sdl_dir/$sdl_archive" -C "$sdl_dir/x" ./lib/libSDL2-2.0.so.0.3000.12
     fi
+}
+
+opus_version=1.5.2
+opus_archive="opus-$opus_version.tar.gz"
+opus_sha256=65c1d2f78b9f2fb20082c38cbe47c951ad5839345876e46941612ee87f9a7ce1
+opus_dir="$target_root/webos-deps/opus-$opus_version"
+opus_lib="$opus_dir/build/libopus.so.0"
+fetch_opus() {
+    if [ ! -f "$opus_lib" ]; then
+        mkdir -p "$opus_dir"
+        if [ ! -f "$opus_dir/$opus_archive" ]; then
+            echo "Downloading $opus_archive from downloads.xiph.org"
+            curl -fsSL -o "$opus_dir/$opus_archive.part" \
+                "https://downloads.xiph.org/releases/opus/$opus_archive"
+            mv "$opus_dir/$opus_archive.part" "$opus_dir/$opus_archive"
+        fi
+        echo "$opus_sha256  $opus_dir/$opus_archive" | sha256sum -c --quiet - || {
+            echo "$opus_archive does not match its pinned SHA-256; delete $opus_dir and retry" >&2
+            exit 1
+        }
+        tar --no-same-owner -xzf "$opus_dir/$opus_archive" -C "$opus_dir" --strip-components=1
+        # Fixed point and no intrinsics: the oldest TVs this variant targets may lack NEON,
+        # and stereo decode is cheap either way. -s keeps debug sections out of the package.
+        cmake -S "$opus_dir" -B "$opus_dir/build" -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_SYSTEM_NAME=Linux -DCMAKE_SYSTEM_PROCESSOR=arm \
+            -DCMAKE_C_COMPILER="$tools/zig-cc" \
+            -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY -DBUILD_SHARED_LIBS=ON \
+            -DCMAKE_SHARED_LINKER_FLAGS=-s \
+            -DOPUS_FIXED_POINT=ON -DOPUS_DISABLE_INTRINSICS=ON \
+            -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF
+        cmake --build "$opus_dir/build" --parallel "${CARGO_BUILD_JOBS:-4}"
+    fi
+    cp "$opus_dir/COPYING" "$opus_dir/opus-COPYING"
 }
 
 version="$(sed -n 's/.*versionName "\(.*\)".*/\1/p' "$root/app/build.gradle" | head -1)"
 extra=()
 if [ -n "${NIGHTJAR_WEBOS_OPUS:-}" ]; then
     extra+=(--lib "$NIGHTJAR_WEBOS_OPUS")
+elif [ "$(printf '%s\n' "$glibc" 2.28 | sort -V | head -1)" != "2.28" ]; then
+    fetch_opus
+    extra+=(--lib "$opus_lib" --notice "$opus_dir/opus-COPYING")
 fi
 case "${NIGHTJAR_WEBOS_SDL:-}" in
     system) ;;
@@ -94,8 +153,9 @@ case "${NIGHTJAR_WEBOS_SDL:-}" in
     *) extra+=(--sdl "$NIGHTJAR_WEBOS_SDL") ;;
 esac
 python3 "$root/scripts/package-webos.py" \
-    --binary "$here/target/$target/release/nightjar" \
+    --binary "$target_root/$target/webos/nightjar" \
     --package-dir "$here/webos/package" \
     --version "$version" \
+    --max-glibc "$glibc" \
     --out "$out" \
     "${extra[@]}"

@@ -59,6 +59,9 @@ impl Piece {
 /// thousands of records, a list of a megabyte that would otherwise be mapped
 /// and faulted in anew every frame.
 static SPARE: Mutex<Vec<Vec<Piece>>> = Mutex::new(Vec::new());
+/// Packet-start flag vectors reused across frames so `Framing::records` does not
+/// allocate and grow `starts` on every frame.
+static SPARE_STARTS: Mutex<Vec<Vec<bool>>> = Mutex::new(Vec::new());
 /// One framing being built, one waiting and one being sent, and one more.
 const KEPT: usize = 4;
 
@@ -77,6 +80,11 @@ pub struct Framing {
     packet: usize,
     /// The video frame header size the framing was built for (`8` or `16` bytes).
     header_bytes: usize,
+    /// Next wire offset (`self.len`) that starts a packet, avoiding per-record
+    /// modulo/division inside [`Self::mark`].
+    next_boundary: usize,
+    /// Packet index corresponding to `next_boundary`.
+    next_index: usize,
     /// Where the coarse records end on the wire, marked by the framing pass.
     coarse: Option<usize>,
     /// Where the framed writes start packets, marked as they are written.
@@ -90,6 +98,19 @@ impl Drop for Framing {
     fn drop(&mut self) {
         if let Some(records) = self.records.take() {
             drop(Records(records));
+        }
+        let mut starts = std::mem::take(&mut self.starts);
+        if starts.capacity() == 0
+            && let Some(layout) = self.layout.take()
+        {
+            starts = layout.starts;
+        }
+        if starts.capacity() > 0 {
+            starts.clear();
+            let mut spare_starts = SPARE_STARTS.lock().unwrap_or_else(PoisonError::into_inner);
+            if spare_starts.len() < KEPT {
+                spare_starts.push(starts);
+            }
         }
         let mut pieces = std::mem::take(&mut self.pieces);
         if pieces.capacity() == 0 {
@@ -110,6 +131,11 @@ impl Framing {
             .unwrap_or_else(PoisonError::into_inner)
             .pop()
             .unwrap_or_default();
+        let starts = SPARE_STARTS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop()
+            .unwrap_or_default();
         Self {
             pieces,
             len: 0,
@@ -117,8 +143,10 @@ impl Framing {
             records: None,
             packet: 0,
             header_bytes: super::BASE_FRAME_HEADER_BYTES,
+            next_boundary: 0,
+            next_index: 0,
             coarse: None,
-            starts: Vec::new(),
+            starts,
             layout: None,
         }
     }
@@ -175,17 +203,47 @@ impl Framing {
     /// A record or a padding record starts at `self.len`, where the next write
     /// lands: note when it starts a packet, as the layout's walk over the
     /// framed bytes would.
+    #[inline(always)]
     fn mark(&mut self) {
-        let at = self.len;
-        let header_bytes = self.header_bytes;
-        if self.packet == 0 || !(at == 0 || (at + header_bytes).is_multiple_of(self.packet)) {
+        let packet = self.packet;
+        if packet == 0 {
             return;
         }
-        let index = (at + header_bytes) / self.packet;
+        let at = self.len;
+        if packet <= self.header_bytes {
+            let header_bytes = self.header_bytes;
+            if !(at == 0 || (at + header_bytes).is_multiple_of(packet)) {
+                return;
+            }
+            let index = (at + header_bytes) / packet;
+            if self.starts.len() <= index {
+                self.starts.resize(index + 1, false);
+            }
+            self.starts[index] = true;
+            return;
+        }
+        if at < self.next_boundary {
+            return;
+        }
+        if at > self.next_boundary {
+            let step = (at - self.next_boundary).div_ceil(packet);
+            self.next_boundary += step * packet;
+            self.next_index += step;
+            if at != self.next_boundary {
+                return;
+            }
+        }
+        let index = self.next_index;
         if self.starts.len() <= index {
             self.starts.resize(index + 1, false);
         }
         self.starts[index] = true;
+        self.next_boundary = if index == 0 {
+            packet - self.header_bytes
+        } else {
+            self.next_boundary + packet
+        };
+        self.next_index = index + 1;
     }
 
     /// The records of the bitstream the pieces were framed from, kept from the
@@ -259,6 +317,7 @@ impl Framing {
         Ok(Framed { raw, framing: self })
     }
 
+    #[inline(always)]
     fn push(&mut self, len: usize, source: Source) {
         if len == 0 {
             return;
@@ -289,15 +348,19 @@ impl Sink for Framing {
         self.len = 0;
         self.extent = 0;
         self.starts.clear();
+        self.next_boundary = 0;
+        self.next_index = 0;
         self.coarse = None;
     }
     fn reserve(&mut self, _bytes: usize) {}
+    #[inline(always)]
     fn copy(&mut self, bitstream: &[u8], offset: usize, len: usize) {
         debug_assert!(offset + len <= bitstream.len());
         self.extent = self.extent.max(offset + len);
         self.mark();
         self.push(len, Source::Raw(offset));
     }
+    #[inline]
     fn pad(&mut self, bytes: usize) {
         debug_assert!(bytes >= 8 && bytes.is_multiple_of(4));
         self.mark();
@@ -576,6 +639,7 @@ impl Reader<'_> {
     }
 
     /// The little-endian word at `at`; panics past the end, as a slice does.
+    #[inline]
     pub(super) fn word(&mut self, at: usize) -> u32 {
         let payload = self.payload;
         let framed = match payload {

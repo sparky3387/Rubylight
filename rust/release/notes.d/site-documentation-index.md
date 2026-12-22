@@ -1,0 +1,1 @@
+- The Rubylight website now includes a plain-text guide to the project and its documentation in `llms.txt`, alongside `robots.txt` for crawlers. Thanks to **晏柯（月光AI工作室）** (@stemyk8-ops, #330).

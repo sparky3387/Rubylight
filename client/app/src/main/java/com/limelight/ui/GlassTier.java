@@ -35,6 +35,14 @@ public enum GlassTier {
     /** This process armed the guard: a probe of its own is running, not one that died before it. */
     private static volatile boolean armedHere;
 
+    /** An opaque toolbar with no blur does not need a recording pass or a live-blur probe. */
+    public static GlassTier chrome(Context context) {
+        GlassTier tier = land(context);
+        if (tier != LIVE) return tier;
+        GlassSpec material = GlassSpec.of(context, "chrome", LIVE, AppTheme.look(context) == AppTheme.Look.DAY);
+        return material.blur <= 0 && android.graphics.Color.alpha(material.fill) == 255 ? BAKED : tier;
+    }
+
     /** One tier down, as a failed frame probe steps. Baked and solid cost nothing and stay. */
     public GlassTier stepDown() {
         if (Policy.available()) {

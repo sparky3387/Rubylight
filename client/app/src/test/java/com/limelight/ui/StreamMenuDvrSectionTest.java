@@ -253,4 +253,76 @@ public class StreamMenuDvrSectionTest {
             }
         }
     }
+
+    @Test
+    public void oneHzRecordingTicksUpdateNotesInPlaceWithoutRebuildingViewsOrDroppingFocus() {
+        try (var controller = Robolectric.buildActivity(Activity.class).setup().visible()) {
+            Activity activity = controller.get();
+            activity.setTheme(R.style.StreamTheme);
+            StreamMenu.Options state = new StreamMenu.Options(NvApp.Role.STREAM, TestHosts.details("rubylight-serverinfo.xml"));
+            state.dvr = section();
+            state.gates = Collections.singleton("stream_dvr");
+            int[] optionBuilds = {0};
+            StreamMenu menu = new StreamMenu(activity, () -> {
+                optionBuilds[0]++;
+                return state;
+            }, item -> { }, null, null);
+            boolean[] lastSawTextOnly = {false};
+            state.dvr.setOnChange(() -> {
+                lastSawTextOnly[0] = state.dvr.isNotifyingTextOnly();
+                if (lastSawTextOnly[0]) menu.refreshDvr(state.dvr);
+                else menu.refresh();
+            });
+            menu.show();
+            ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS);
+
+            // Structural transition ARMED -> RECORDING replaces button label/icon.
+            state.dvr.onState(0, StreamMenuDvrSection.RECORDING, StreamMenuDvrSection.NONE, 60, 5);
+            ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS);
+            assertFalse("structural change must not be text-only", lastSawTextOnly[0]);
+            MaterialButton saveBeforeTicks = menu.reveal(StreamMenu.Item.SAVE_CLIP);
+            MaterialButton recordBeforeTicks = menu.reveal(StreamMenu.Item.RECORD);
+            assertNotNull(saveBeforeTicks);
+            assertNotNull(recordBeforeTicks);
+            saveBeforeTicks.requestFocus();
+            assertTrue("focus starts on Save clip", saveBeforeTicks.hasFocus());
+
+            optionBuilds[0] = 0;
+            // Identical tick notifies nothing.
+            state.dvr.onState(0, StreamMenuDvrSection.RECORDING, StreamMenuDvrSection.NONE, 60, 5);
+            ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS);
+            assertEquals("identical DVR state skips options rebuild", 0, optionBuilds[0]);
+
+            // 1 Hz timer progression updates text in-place without rebuilding views, calling options, or losing focus.
+            for (int sec = 6; sec <= 8; sec++) {
+                lastSawTextOnly[0] = false;
+                state.dvr.onState(0, StreamMenuDvrSection.RECORDING, StreamMenuDvrSection.NONE, 60, sec);
+                ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS);
+                assertTrue("tick is text-only during callback", lastSawTextOnly[0]);
+                assertFalse("notifyingTextOnly resets after notify", state.dvr.isNotifyingTextOnly());
+            }
+            assertEquals("1 Hz timer ticks must not rebuild StreamMenu options", 0, optionBuilds[0]);
+            assertSame("Save clip button must not be recreated", saveBeforeTicks, menu.reveal(StreamMenu.Item.SAVE_CLIP));
+            assertSame("Record button must not be recreated", recordBeforeTicks, menu.reveal(StreamMenu.Item.RECORD));
+            assertTrue("D-pad focus must stay on Save clip across 1 Hz ticks", saveBeforeTicks.hasFocus());
+            List<String> updatedTexts = texts(menu.sheet().getWindow().getDecorView());
+            assertTrue(updatedTexts.toString(), updatedTexts.contains("Recording 00:08"));
+            assertTrue(updatedTexts.toString(), updatedTexts.contains("Last 60 s ready"));
+
+            // Even calling full menu.refresh() preserves views when structureKey matches.
+            StreamMenuModulePage modulePage = org.robolectric.util.ReflectionHelpers.getField(menu, "modulePage");
+            assertTrue(modulePage.dvrStructureMatches(state.dvr));
+            state.dvr.onState(0, StreamMenuDvrSection.RECORDING, StreamMenuDvrSection.NONE, 75, 9);
+            assertTrue(modulePage.dvrStructureMatches(state.dvr));
+            menu.refresh();
+            ShadowLooper.idleMainLooper(100, TimeUnit.MILLISECONDS);
+            assertSame(saveBeforeTicks, menu.reveal(StreamMenu.Item.SAVE_CLIP));
+            assertTrue(saveBeforeTicks.hasFocus());
+            List<String> refreshedTexts = texts(menu.sheet().getWindow().getDecorView());
+            assertTrue(refreshedTexts.toString(), refreshedTexts.contains("Last 75 s ready"));
+            assertTrue(refreshedTexts.toString(), refreshedTexts.contains("Recording 00:09"));
+
+            menu.sheet().dismiss();
+        }
+    }
 }

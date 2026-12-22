@@ -1,14 +1,19 @@
 # Encoder focus A/B tests on synthetic scores and stubbed processes; no GPU. They need numpy and pillow
-# (chroma_fixtures), which CI does not install.
+# (chroma_fixtures; tools/requirements-test.txt, installed by CI's lint job).
 # Run: python -m unittest discover -s rust/release -p test_focus_ab.py
-import contextlib, io, json, math, pathlib, subprocess, sys, tempfile, types, unittest
+import contextlib, io, json, math, os, pathlib, subprocess, sys, tempfile, types, unittest
 from unittest import mock
 from gpu_hang import EXIT_GPU_HANG
 import focus_ab_result as result
 try:
     import focus_ab as ab
-    import chroma_fixtures  # noqa: F401 - required by quality/level fixtures in CI-less check
+    import chroma_fixtures  # noqa: F401 - required by quality/level fixtures
 except ModuleNotFoundError as exc:
+    # A missing module under test is an error, never a skip; only a missing
+    # third-party dependency (numpy/Pillow via chroma_fixtures, requests via
+    # e2e_host) skips.
+    if exc.name in ('focus_ab', 'chroma_fixtures'):
+        raise
     raise unittest.SkipTest(f'requires optional dependency ({exc.name})')
 
 
@@ -478,6 +483,37 @@ class Driver(unittest.TestCase):
         with installed(), mock.patch.object(ab, 'QUICK_BUDGET', 60), mock.patch.object(ab, 'quartet') as quartet:
             self.assertEqual(self.quick(), 1)
         quartet.assert_not_called()
+
+    def test_main_resolves_relative_tool_and_clip_paths(self):
+        sub = self.root / 'bin'
+        sub.mkdir()
+        (self.root / 'work-rel').mkdir()
+        (sub / 'ffmpeg.exe').write_bytes(b'')
+        (self.root / 'clip.mp4').write_bytes(b'')
+        seen = []
+        cwd = os.getcwd()
+        try:
+            os.chdir(self.root)
+            with mock.patch.object(ab, 'quick', side_effect=lambda args: seen.append(args) or 0):
+                rc = ab.main(['quick', '--work', 'work-rel', '--amf-quality', 'amf_quality.exe',
+                              '--ffmpeg', 'bin/ffmpeg.exe', '--package', '.', '--client', 'client.exe',
+                              '--gpu', '7900xt', '--clips', 'clip.mp4'])
+            self.assertEqual(rc, 0)
+            args = seen.pop()
+            self.assertEqual(args.work, (self.root / 'work-rel').resolve())
+            self.assertEqual(args.amf_quality, (self.root / 'amf_quality.exe').resolve())
+            self.assertEqual(args.ffmpeg, (sub / 'ffmpeg.exe').resolve())
+            self.assertEqual(args.package, self.root.resolve())
+            self.assertEqual(args.client, (self.root / 'client.exe').resolve())
+            self.assertEqual(args.clips, [(self.root / 'clip.mp4').resolve()])
+
+            with mock.patch.object(ab, 'quality', side_effect=lambda args: seen.append(args) or 0):
+                rc = ab.main(['quality', '--work', 'work-rel', '--amf-quality', 'amf_quality.exe',
+                              '--ffmpeg', 'ffmpeg-on-path.exe', '--gpu', '7900xt', '--plan', 'm4'])
+            self.assertEqual(rc, 0)
+            self.assertEqual(seen.pop().ffmpeg, pathlib.Path('ffmpeg-on-path.exe'))
+        finally:
+            os.chdir(cwd)
 
 
 if __name__ == '__main__':

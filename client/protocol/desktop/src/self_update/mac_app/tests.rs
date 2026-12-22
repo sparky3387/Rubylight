@@ -8,7 +8,11 @@ use crate::self_update::tests::folder;
 
 /// A folder `name` in `dir` with a program where a bundle has it; the folder and the program.
 fn bundle_in(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
-    let exe = dir.join(name).join("Contents").join("MacOS").join("nightjar");
+    let exe = dir
+        .join(name)
+        .join("Contents")
+        .join("MacOS")
+        .join("nightjar");
     std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
     std::fs::write(&exe, b"").unwrap();
     (dir.join(name).canonicalize().unwrap(), exe)
@@ -24,37 +28,80 @@ fn only_a_bundle_this_user_can_replace_is_a_mac_app() {
         asked.borrow_mut().push(path.to_path_buf());
         false
     });
-    assert_eq!(refused, CopyKind::Portable, "on a mounted disk image, or in a folder of someone else's");
-    assert_eq!(asked.into_inner(), [bundle], "the question is about the bundle");
+    assert_eq!(
+        refused,
+        CopyKind::Portable,
+        "on a mounted disk image, or in a folder of someone else's"
+    );
+    assert_eq!(
+        asked.into_inner(),
+        [bundle],
+        "the question is about the bundle"
+    );
     let (renamed, exe) = bundle_in(&dir, "Nightjar 2.app");
-    assert_eq!(copy(&exe, |_| true), CopyKind::MacApp(renamed), "under the name its user gave it");
+    assert_eq!(
+        copy(&exe, |_| true),
+        CopyKind::MacApp(renamed),
+        "under the name its user gave it"
+    );
 
     std::fs::write(dir.join("nightjar"), b"").unwrap();
-    assert_eq!(copy(&dir.join("nightjar"), |_| true), CopyKind::Portable, "a build");
+    assert_eq!(
+        copy(&dir.join("nightjar"), |_| true),
+        CopyKind::Portable,
+        "a build"
+    );
     let (_, exe) = bundle_in(&dir, "Nightjar.folder");
     assert_eq!(copy(&exe, |_| true), CopyKind::Portable, "no bundle");
     let (bundle, _) = bundle_in(&dir, "Tool.app");
     std::fs::write(bundle.join("Contents").join("nightjar"), b"").unwrap();
-    assert_eq!(copy(&bundle.join("Contents").join("nightjar"), |_| true), CopyKind::Portable, "not the bundle's program");
-    let (_, exe) = bundle_in(&dir.join("AppTranslocation").join("0A1B").join("d"), "Nightjar.app");
-    assert_eq!(copy(&exe, |_| true), CopyKind::Portable, "macOS runs it from somewhere else");
+    assert_eq!(
+        copy(&bundle.join("Contents").join("nightjar"), |_| true),
+        CopyKind::Portable,
+        "not the bundle's program"
+    );
+    let (_, exe) = bundle_in(
+        &dir.join("AppTranslocation").join("0A1B").join("d"),
+        "Nightjar.app",
+    );
+    assert_eq!(
+        copy(&exe, |_| true),
+        CopyKind::Portable,
+        "macOS runs it from somewhere else"
+    );
     assert_eq!(
         copy(Path::new("Nightjar.app/Contents/MacOS/nightjar"), |_| true),
         CopyKind::Portable,
         "a relative bundle path is never replaced"
     );
-    assert!(CopyKind::Portable.checks(), "and each of them still has the link");
+    assert!(
+        CopyKind::Portable.checks(),
+        "and each of them still has the link"
+    );
 }
 
 #[test]
 fn hdiutil_paths_and_process_names_are_hardened() {
     assert_eq!(asset_version("nightjar-desktop--macos-universal.dmg"), None);
-    assert_eq!(hdiutil_path(Path::new("/tmp/-evil.dmg")), PathBuf::from("/tmp/-evil.dmg"));
-    assert_eq!(hdiutil_path(Path::new("-evil.dmg")), PathBuf::from("./-evil.dmg"));
-    assert_eq!(hdiutil_path(Path::new("./already.dmg")), PathBuf::from("./already.dmg"));
+    assert_eq!(
+        hdiutil_path(Path::new("/tmp/-evil.dmg")),
+        PathBuf::from("/tmp/-evil.dmg")
+    );
+    assert_eq!(
+        hdiutil_path(Path::new("-evil.dmg")),
+        PathBuf::from("./-evil.dmg")
+    );
+    assert_eq!(
+        hdiutil_path(Path::new("./already.dmg")),
+        PathBuf::from("./already.dmg")
+    );
 
-    assert!(is_nightjar_path(b"/Applications/Nightjar.app/Contents/MacOS/nightjar"));
-    assert!(!is_nightjar_path(b"/Applications/Nightjar.app/Contents/MacOS/nightjar-helper"));
+    assert!(is_nightjar_path(
+        b"/Applications/Nightjar.app/Contents/MacOS/nightjar"
+    ));
+    assert!(!is_nightjar_path(
+        b"/Applications/Nightjar.app/Contents/MacOS/nightjar-helper"
+    ));
     assert!(!is_nightjar_path(b"/bin/sleep"));
     assert!(!is_nightjar_path(b"nightjar"));
 }
@@ -62,19 +109,40 @@ fn hdiutil_paths_and_process_names_are_hardened() {
 #[test]
 fn the_update_is_the_disk_image_the_release_publishes() {
     assert_eq!(asset("7.4.2"), "nightjar-desktop-7.4.2-macos-universal.dmg");
-    assert_eq!(CopyKind::MacApp("x".into()).asset_name("7.4.2").unwrap(), asset("7.4.2"));
+    assert_eq!(
+        CopyKind::MacApp("x".into()).asset_name("7.4.2").unwrap(),
+        asset("7.4.2")
+    );
     assert_eq!(asset_version(&asset("7.4.2")), Some("7.4.2"));
-    assert_eq!(asset_version("nightjar-desktop-7.4.2-windows-x86_64-setup.exe"), None);
+    assert_eq!(
+        asset_version("nightjar-desktop-7.4.2-windows-x86_64-setup.exe"),
+        None
+    );
     let release = include_str!("../../../../../.github/workflows/release.yml");
-    assert!(release.contains(&format!("\"dist/{}\"", asset("${VERSION}"))), "the name the release gives it");
+    assert!(
+        release.contains(&format!("\"dist/{}\"", asset("${VERSION}"))),
+        "the name the release gives it"
+    );
     let package = include_str!("../../../package-macos.py");
-    assert!(package.contains(&format!("\"CFBundleIdentifier\": \"{BUNDLE_ID}\"")), "the bundle the check expects");
-    assert!(package.contains("\"CFBundleShortVersionString\": version"), "and its version is the release's");
+    assert!(
+        package.contains(&format!("\"CFBundleIdentifier\": \"{BUNDLE_ID}\"")),
+        "the bundle the check expects"
+    );
+    assert!(
+        package.contains("\"CFBundleShortVersionString\": version"),
+        "and its version is the release's"
+    );
     let image = include_str!("../../../package-macos-universal.py");
-    assert!(image.contains(&format!("/ \"{IMAGE_APP}\"")), "the bundle in the disk image");
+    assert!(
+        image.contains(&format!("/ \"{IMAGE_APP}\"")),
+        "the bundle in the disk image"
+    );
     // A Homebrew install updates itself too, so its cask has to say so.
     let cask = include_str!("../../../../../packaging/homebrew/Casks/nightjar.rb.in");
-    assert!(cask.lines().any(|line| line == "  auto_updates true") && cask.contains(&asset("#{version}")));
+    assert!(
+        cask.lines().any(|line| line == "  auto_updates true")
+            && cask.contains(&asset("#{version}"))
+    );
 }
 
 /// A stand-in for a bundle: a folder that says which one it is.
@@ -90,18 +158,29 @@ fn mark_of(folder: &Path) -> String {
 #[test]
 fn the_swap_puts_the_new_bundle_in_place_and_keeps_the_old_one() {
     let dir = folder("mac-swap");
-    let (bundle, new, old) = (dir.join("Nightjar.app"), dir.join("work").join("new"), dir.join("work").join("old"));
+    let (bundle, new, old) = (
+        dir.join("Nightjar.app"),
+        dir.join("work").join("new"),
+        dir.join("work").join("old"),
+    );
     marked(&bundle, "old");
     marked(&new, "new");
     swap(&new, &bundle, &old).unwrap();
-    assert_eq!((mark_of(&bundle), mark_of(&old)), ("new".to_owned(), "old".to_owned()));
+    assert_eq!(
+        (mark_of(&bundle), mark_of(&old)),
+        ("new".to_owned(), "old".to_owned())
+    );
     assert!(!new.exists());
 }
 
 #[test]
 fn a_swap_that_fails_leaves_the_bundle_as_it_was() {
     let dir = folder("mac-swap-undone");
-    let (bundle, new, old) = (dir.join("Nightjar.app"), dir.join("work").join("new"), dir.join("work").join("old"));
+    let (bundle, new, old) = (
+        dir.join("Nightjar.app"),
+        dir.join("work").join("new"),
+        dir.join("work").join("old"),
+    );
     marked(&bundle, "old");
     std::fs::create_dir_all(dir.join("work")).unwrap();
     let failure = swap(&new, &bundle, &old).unwrap_err();
@@ -128,7 +207,11 @@ mod on_a_mac {
 
     fn run(command: &mut Command) {
         let output = command.output().unwrap();
-        assert!(output.status.success(), "{command:?}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(
+            output.status.success(),
+            "{command:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     /// An ad-hoc signed bundle `name` in `dir`, as package-macos.py seals Nightjar's.
@@ -147,7 +230,9 @@ mod on_a_mac {
 "#
         );
         std::fs::write(bundle.join("Contents/Info.plist"), info).unwrap();
-        run(Command::new("/usr/bin/codesign").args(["--force", "--sign", "-"]).arg(&bundle));
+        run(Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(&bundle));
         bundle
     }
 
@@ -158,7 +243,15 @@ mod on_a_mac {
         let made = (0..3).any(|_| {
             let made = finish(
                 Command::new("/usr/bin/hdiutil")
-                    .args(["create", "-ov", "-volname", "Nightjar", "-format", "UDZO", "-srcfolder"])
+                    .args([
+                        "create",
+                        "-ov",
+                        "-volname",
+                        "Nightjar",
+                        "-format",
+                        "UDZO",
+                        "-srcfolder",
+                    ])
                     .arg(source)
                     .arg(image)
                     .stdout(Stdio::null()),
@@ -173,7 +266,14 @@ mod on_a_mac {
     fn version_of(bundle: &Path) -> String {
         finish(
             Command::new("/usr/bin/plutil")
-                .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-", "--"])
+                .args([
+                    "-extract",
+                    "CFBundleShortVersionString",
+                    "raw",
+                    "-o",
+                    "-",
+                    "--",
+                ])
                 .arg(bundle.join("Contents/Info.plist"))
                 .stdout(Stdio::piped()),
             TOOL_PATIENCE,
@@ -183,7 +283,12 @@ mod on_a_mac {
     }
 
     fn asset_of(version: &str) -> Asset {
-        Asset { name: asset(version), url: String::new(), digest: String::new(), size: 0 }
+        Asset {
+            name: asset(version),
+            url: String::new(),
+            digest: String::new(),
+            size: 0,
+        }
     }
 
     static GOING_ON: AtomicBool = AtomicBool::new(false);
@@ -194,14 +299,23 @@ mod on_a_mac {
         let dir = folder("mac-replaceable");
         let (bundle, exe) = bundle_in(&dir, "Nightjar.app");
         assert!(replaceable(&bundle));
-        assert_eq!(crate::self_update::detect_for_os("macos", &exe, None, None, None), CopyKind::MacApp(bundle.clone()));
+        assert_eq!(
+            crate::self_update::detect_for_os("macos", &exe, None, None, None),
+            CopyKind::MacApp(bundle.clone())
+        );
         assert!(!replaceable(&dir.join("Gone.app")));
         assert!(!replaceable(&exe), "a bundle is a folder");
-        assert!(!replaceable(Path::new("Nightjar.app")), "a relative bundle path is refused");
+        assert!(
+            !replaceable(Path::new("Nightjar.app")),
+            "a relative bundle path is refused"
+        );
         // As on a mounted disk image, or in /Applications for a user who is no administrator.
         let folder = bundle.parent().unwrap();
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o555)).unwrap();
-        let (refused, copy) = (!replaceable(&bundle), crate::self_update::detect_for_os("macos", &exe, None, None, None));
+        let (refused, copy) = (
+            !replaceable(&bundle),
+            crate::self_update::detect_for_os("macos", &exe, None, None, None),
+        );
         std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(refused);
         assert_eq!(copy, CopyKind::Portable, "the link");
@@ -211,21 +325,44 @@ mod on_a_mac {
     fn the_check_takes_only_nightjar_of_the_release_and_whole() {
         let dir = folder("mac-check");
         let good = signed_bundle(&dir, "good", BUNDLE_ID, "7.4.2");
-        assert_eq!(check(&good, "7.4.2", None), Ok(()), "a folder without .app is checked as the bundle it is");
+        assert_eq!(
+            check(&good, "7.4.2", None),
+            Ok(()),
+            "a folder without .app is checked as the bundle it is"
+        );
         let other = check(&good, "7.4.3", None).unwrap_err();
-        assert!(other.contains("7.4.2") && other.contains("not Nightjar 7.4.3"), "{other}");
-        assert!(check(&signed_bundle(&dir, "other", "com.example.other", "7.4.2"), "7.4.2", None).is_err(), "another app");
+        assert!(
+            other.contains("7.4.2") && other.contains("not Nightjar 7.4.3"),
+            "{other}"
+        );
+        assert!(
+            check(
+                &signed_bundle(&dir, "other", "com.example.other", "7.4.2"),
+                "7.4.2",
+                None
+            )
+            .is_err(),
+            "another app"
+        );
         std::fs::write(good.join("Contents/MacOS/nightjar"), b"changed").unwrap();
         let broken = check(&good, "7.4.2", None).unwrap_err();
         assert!(broken.starts_with("codesign: "), "{broken}");
-        assert!(check(&dir.join("gone"), "7.4.2", None).unwrap_err().starts_with("plutil: "));
+        assert!(
+            check(&dir.join("gone"), "7.4.2", None)
+                .unwrap_err()
+                .starts_with("plutil: ")
+        );
     }
 
     #[test]
     fn an_update_swaps_in_the_bundle_of_the_disk_image_and_a_later_launch_clears_up() {
         use crate::self_update::tests::left_in;
         let dir = folder("mac-update");
-        let (apps, update, source) = (dir.join("Applications"), dir.join("update"), dir.join("source"));
+        let (apps, update, source) = (
+            dir.join("Applications"),
+            dir.join("update"),
+            dir.join("source"),
+        );
         for folder in [&apps, &update, &source] {
             std::fs::create_dir_all(folder).unwrap();
         }
@@ -240,39 +377,82 @@ mod on_a_mac {
 
         // The release's version is not the bundle's: nothing changes, and nothing is left.
         std::fs::copy(&image, &part).unwrap();
-        let Err(Failure::Apply(refused)) = prepare(&part, &asset_of("7.4.3"), &installed, &GOING_ON) else { panic!("another version") };
+        let Err(Failure::Apply(refused)) =
+            prepare(&part, &asset_of("7.4.3"), &installed, &GOING_ON)
+        else {
+            panic!("another version")
+        };
         assert!(refused.contains("not Nightjar 7.4.3"), "{refused}");
         assert_eq!(version_of(&installed), "7.0.0");
         assert_eq!(left_in(&apps), ["Nightjar 7.app"]);
-        assert!(left_in(&update).is_empty(), "the image is unmounted and gone");
+        assert!(
+            left_in(&update).is_empty(),
+            "the image is unmounted and gone"
+        );
 
         // Cancelled while the copy was made: the same.
         std::fs::copy(&image, &part).unwrap();
-        assert_eq!(prepare(&part, &asset_of("7.4.2"), &installed, &AtomicBool::new(true)), Err(Failure::Cancelled));
-        assert_eq!((left_in(&apps), left_in(&update)), (vec!["Nightjar 7.app".to_owned()], vec![]));
+        assert_eq!(
+            prepare(
+                &part,
+                &asset_of("7.4.2"),
+                &installed,
+                &AtomicBool::new(true)
+            ),
+            Err(Failure::Cancelled)
+        );
+        assert_eq!(
+            (left_in(&apps), left_in(&update)),
+            (vec!["Nightjar 7.app".to_owned()], vec![])
+        );
 
         std::fs::copy(&image, &part).unwrap();
-        assert_eq!(prepare(&part, &asset_of("7.4.2"), &installed, &GOING_ON), Ok(()));
+        assert_eq!(
+            prepare(&part, &asset_of("7.4.2"), &installed, &GOING_ON),
+            Ok(())
+        );
         assert_eq!(version_of(&installed), "7.0.0", "the copy waits beside it");
-        assert_eq!(check(&work.join("new"), "7.4.2", None), Ok(()), "whole, with its seal");
+        assert_eq!(
+            check(&work.join("new"), "7.4.2", None),
+            Ok(()),
+            "whole, with its seal"
+        );
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(std::fs::symlink_metadata(&work).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                std::fs::symlink_metadata(&work)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
         }
-        assert_eq!(left_in(&update), [".nightjar-update-1-0.part"], "the image is unmounted");
+        assert_eq!(
+            left_in(&update),
+            [".nightjar-update-1-0.part"],
+            "the image is unmounted"
+        );
 
         // What `install` does before it opens the new one.
         swap(&work.join("new"), &installed, &work.join("old")).unwrap();
         discard(&part, &installed);
         assert_eq!(version_of(&installed), "7.4.2");
         assert_eq!(check(&installed, "7.4.2", None), Ok(()));
-        assert_eq!(version_of(&work.join("old")), "7.0.0", "the one Nightjar is still running from stays");
+        assert_eq!(
+            version_of(&work.join("old")),
+            "7.0.0",
+            "the one Nightjar is still running from stays"
+        );
         assert!(left_in(&update).is_empty());
 
         // The launch that follows at once leaves that folder alone; one an hour later removes it.
         crate::self_update::remove_stale(&apps, false);
         assert!(work.join("old").exists());
-        std::fs::File::open(&work).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(7200)).unwrap();
+        std::fs::File::open(&work)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
         crate::self_update::remove_stale(&apps, false);
         assert_eq!(left_in(&apps), ["Nightjar 7.app"]);
     }
@@ -284,12 +464,26 @@ mod on_a_mac {
         use std::os::unix::fs::MetadataExt;
         let dir = folder("mac-orphan");
         let (image, update) = (dir.join("image.dmg"), dir.join("update"));
-        image_of(&signed_bundle(&dir.join("made"), IMAGE_APP, BUNDLE_ID, "9.9.9"), &image);
+        image_of(
+            &signed_bundle(&dir.join("made"), IMAGE_APP, BUNDLE_ID, "9.9.9"),
+            &image,
+        );
         std::fs::create_dir(&update).unwrap();
-        let mounted = |at: &Path| std::fs::metadata(at).unwrap().dev() != std::fs::metadata(&update).unwrap().dev();
+        let mounted = |at: &Path| {
+            std::fs::metadata(at).unwrap().dev() != std::fs::metadata(&update).unwrap().dev()
+        };
         let mount = |at: &Path| {
             std::fs::create_dir(at).unwrap();
-            run(Command::new("/usr/bin/hdiutil").args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"]).arg(at).arg(&image));
+            run(Command::new("/usr/bin/hdiutil")
+                .args([
+                    "attach",
+                    "-nobrowse",
+                    "-readonly",
+                    "-noautoopen",
+                    "-mountpoint",
+                ])
+                .arg(at)
+                .arg(&image));
             assert!(mounted(at) && at.join(IMAGE_APP).is_dir());
         };
 
@@ -298,7 +492,10 @@ mod on_a_mac {
         mount(&mine);
         assert!(!unmounted(&mine));
         crate::self_update::remove_stale(&update, true);
-        assert!(mounted(&mine) && mine.join(IMAGE_APP).is_dir(), "the image of a Nightjar that is running stays");
+        assert!(
+            mounted(&mine) && mine.join(IMAGE_APP).is_dir(),
+            "the image of a Nightjar that is running stays"
+        );
         run(Command::new("/usr/bin/hdiutil").arg("detach").arg(&mine));
         assert!(unmounted(&mine), "nothing is mounted there any more");
 
@@ -306,16 +503,32 @@ mod on_a_mac {
         let gone = update.join(format!(".nightjar-update-{}-0.mount", i32::MAX));
         mount(&gone);
         crate::self_update::remove_stale(&update, true);
-        assert!(gone.is_dir() && !mounted(&gone) && std::fs::read_dir(&gone).unwrap().next().is_none(), "unmounted at once; the folder itself is young");
-        assert_eq!((maker(&gone), maker(&update.join(".nightjar-update-12-3"))), (Some(i32::MAX), Some(12)));
-        assert_eq!((maker(&update.join(".nightjar-update-none.mount")), maker(&update.join(".nightjar-update-0-1.mount")), maker(&dir)), (None, None, None), "a name no download gave");
+        assert!(
+            gone.is_dir() && !mounted(&gone) && std::fs::read_dir(&gone).unwrap().next().is_none(),
+            "unmounted at once; the folder itself is young"
+        );
+        assert_eq!(
+            (maker(&gone), maker(&update.join(".nightjar-update-12-3"))),
+            (Some(i32::MAX), Some(12))
+        );
+        assert_eq!(
+            (
+                maker(&update.join(".nightjar-update-none.mount")),
+                maker(&update.join(".nightjar-update-0-1.mount")),
+                maker(&dir)
+            ),
+            (None, None, None),
+            "a name no download gave"
+        );
         // Missing path fails closed (`unmounted` returns false); non-`.mount` mountpoint is not detached.
         assert!(!unmounted(&update.join("does-not-exist.mount")));
         let non_mount = update.join(format!(".nightjar-update-{}-0", i32::MAX));
         mount(&non_mount);
         assert!(!unmounted(&non_mount), "only .mount folders are detached");
         assert!(mounted(&non_mount));
-        run(Command::new("/usr/bin/hdiutil").arg("detach").arg(&non_mount));
+        run(Command::new("/usr/bin/hdiutil")
+            .arg("detach")
+            .arg(&non_mount));
         let _ = std::fs::remove_dir(&non_mount);
 
         // PID reuse: a live non-Nightjar process owned by this user is not treated as Nightjar.
@@ -325,10 +538,17 @@ mod on_a_mac {
         let _ = sleeper.wait();
 
         for folder in [&mine, &gone] {
-            std::fs::File::open(folder).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(7200)).unwrap();
+            std::fs::File::open(folder)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - Duration::from_secs(7200))
+                .unwrap();
         }
         crate::self_update::remove_stale(&update, true);
-        assert_eq!(left_in(&update), Vec::<String>::new(), "and both folders go once they are old");
+        assert_eq!(
+            left_in(&update),
+            Vec::<String>::new(),
+            "and both folders go once they are old"
+        );
     }
 
     #[test]
@@ -343,7 +563,10 @@ mod on_a_mac {
         std::fs::create_dir(&work).unwrap();
         std::fs::write(work.join("keep"), b"precious").unwrap();
         std::fs::write(&part, b"not an image").unwrap();
-        assert!(matches!(prepare(&part, &asset_of("7.4.2"), &installed, &GOING_ON), Err(Failure::Apply(_))));
+        assert!(matches!(
+            prepare(&part, &asset_of("7.4.2"), &installed, &GOING_ON),
+            Err(Failure::Apply(_))
+        ));
         assert_eq!(std::fs::read(work.join("keep")).unwrap(), b"precious");
         assert!(!part.exists());
 
@@ -355,7 +578,10 @@ mod on_a_mac {
         std::os::unix::fs::symlink(&victim, &work).unwrap();
         std::fs::write(&part, b"x").unwrap();
         discard(&part, &installed);
-        assert!(victim.join("data").exists(), "symlink target stays untouched");
+        assert!(
+            victim.join("data").exists(),
+            "symlink target stays untouched"
+        );
     }
 
     #[test]
@@ -367,11 +593,24 @@ mod on_a_mac {
         let (installed, _) = bundle_in(&apps, "Nightjar.app");
         let part = update.join(".nightjar-update-1-0.part");
         std::fs::write(&part, b"not an image").unwrap();
-        let Err(Failure::Apply(failure)) = prepare(&part, &asset_of("7.4.2"), &installed, &GOING_ON) else { panic!("no image") };
+        let Err(Failure::Apply(failure)) =
+            prepare(&part, &asset_of("7.4.2"), &installed, &GOING_ON)
+        else {
+            panic!("no image")
+        };
         assert!(failure.starts_with("hdiutil: "), "{failure}");
         std::fs::write(&part, b"not an image").unwrap();
-        let other = Asset { name: "nightjar-desktop-7.4.2-x86_64.AppImage".into(), ..asset_of("7.4.2") };
-        assert!(matches!(prepare(&part, &other, &installed, &GOING_ON), Err(Failure::Apply(_))), "nor is another asset");
+        let other = Asset {
+            name: "nightjar-desktop-7.4.2-x86_64.AppImage".into(),
+            ..asset_of("7.4.2")
+        };
+        assert!(
+            matches!(
+                prepare(&part, &other, &installed, &GOING_ON),
+                Err(Failure::Apply(_))
+            ),
+            "nor is another asset"
+        );
         assert_eq!(left_in(&apps), ["Nightjar.app"]);
         assert!(left_in(&update).is_empty());
         // Without a copy beside it there is nothing to swap in, and Nightjar stays as it is.
@@ -385,7 +624,7 @@ mod on_a_mac {
     #[test]
     #[ignore = "downloads the release's disk image from GitHub over the network"]
     fn the_release_on_github_replaces_a_bundle() {
-        use crate::self_update::{api_host, download, download_host, open, Progress};
+        use crate::self_update::{Progress, api_host, download, download_host, open};
         use std::io::Read;
         let dir = folder("mac-release");
         let (apps, update) = (dir.join("Applications"), dir.join("update"));
@@ -393,26 +632,64 @@ mod on_a_mac {
         let installed = signed_bundle(&apps, "Nightjar.app", BUNDLE_ID, "0.0.1");
         let net = crate::update_net::Native::new("Nightjar/test".into());
         let mut json = String::new();
-        open(&net, "https://api.github.com/repos/RamazanKara/nightjar/releases/latest", api_host, true).unwrap().body.read_to_string(&mut json).unwrap();
-        let release = crate::update_check::offer(&json, "0.0.1", &CopyKind::MacApp(installed.clone())).unwrap().expect("a release");
+        open(
+            &net,
+            "https://api.github.com/repos/RamazanKara/nightjar/releases/latest",
+            api_host,
+            true,
+        )
+        .unwrap()
+        .body
+        .read_to_string(&mut json)
+        .unwrap();
+        let release =
+            crate::update_check::offer(&json, "0.0.1", &CopyKind::MacApp(installed.clone()))
+                .unwrap()
+                .expect("a release");
         let image = release.asset.expect("its disk image, with a digest");
         assert_eq!(image.name, asset(&release.version));
         let part = update.join(".nightjar-update-1-0.part");
-        let progress = Progress { cancel: AtomicBool::new(false), received: Default::default(), wake: std::sync::Arc::new(|| {}) };
+        let progress = Progress {
+            cancel: AtomicBool::new(false),
+            received: Default::default(),
+            wake: std::sync::Arc::new(|| {}),
+        };
         download(&net, download_host, &image, &part, &progress).unwrap();
         let started = Instant::now();
-        assert_eq!(prepare(&part, &image, &installed, &progress.cancel), Ok(()), "Nightjar.app of that version, whole");
-        eprintln!("copied out of {} and checked in {:.1?}", image.name, started.elapsed());
+        assert_eq!(
+            prepare(&part, &image, &installed, &progress.cancel),
+            Ok(()),
+            "Nightjar.app of that version, whole"
+        );
+        eprintln!(
+            "copied out of {} and checked in {:.1?}",
+            image.name,
+            started.elapsed()
+        );
         let work = apps.join(".nightjar-update-1-0");
         swap(&work.join("new"), &installed, &work.join("old")).unwrap();
         discard(&part, &installed);
         assert_eq!(version_of(&installed), release.version);
         assert_eq!(check(&installed, &release.version, None), Ok(()));
         for path in [installed.clone(), installed.join("Contents/MacOS/nightjar")] {
-            let flags = finish(Command::new("/usr/bin/xattr").arg(&path).stdout(Stdio::piped()), TOOL_PATIENCE, None).unwrap();
-            assert!(!flags.contains("com.apple.quarantine"), "macOS would ask before the first start: {flags}");
+            let flags = finish(
+                Command::new("/usr/bin/xattr")
+                    .arg(&path)
+                    .stdout(Stdio::piped()),
+                TOOL_PATIENCE,
+                None,
+            )
+            .unwrap();
+            assert!(
+                !flags.contains("com.apple.quarantine"),
+                "macOS would ask before the first start: {flags}"
+            );
         }
-        eprintln!("{} is Nightjar {} now", installed.display(), release.version);
+        eprintln!(
+            "{} is Nightjar {} now",
+            installed.display(),
+            release.version
+        );
         // Two whole bundles: more than the other tests leave in the temporary folder.
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -420,7 +697,12 @@ mod on_a_mac {
     #[test]
     fn a_tool_that_never_ends_is_stopped_and_one_that_fails_says_why() {
         let started = Instant::now();
-        let failure = finish(Command::new("/bin/sleep").arg("600"), Duration::from_secs(1), None).unwrap_err();
+        let failure = finish(
+            Command::new("/bin/sleep").arg("600"),
+            Duration::from_secs(1),
+            None,
+        )
+        .unwrap_err();
         assert_eq!(failure, "sleep: no answer in 1 s");
         assert!(started.elapsed() < Duration::from_secs(10));
 
@@ -433,21 +715,160 @@ mod on_a_mac {
             flag.store(true, Ordering::SeqCst);
         });
         let started = Instant::now();
-        let aborted = finish(Command::new("/bin/sleep").arg("600"), Duration::from_secs(30), Some(&cancel_bg)).unwrap_err();
+        let aborted = finish(
+            Command::new("/bin/sleep").arg("600"),
+            Duration::from_secs(30),
+            Some(&cancel_bg),
+        )
+        .unwrap_err();
         trigger.join().unwrap();
         assert_eq!(aborted, "sleep: cancelled");
         assert!(started.elapsed() < Duration::from_secs(5));
         cancel.store(true, Ordering::SeqCst);
-        assert_eq!(finish(Command::new("/bin/sleep").arg("600"), Duration::from_secs(30), Some(&cancel)).unwrap_err(), "sleep: cancelled");
+        assert_eq!(
+            finish(
+                Command::new("/bin/sleep").arg("600"),
+                Duration::from_secs(30),
+                Some(&cancel)
+            )
+            .unwrap_err(),
+            "sleep: cancelled"
+        );
 
-        let sh = |script: &str| finish(Command::new("/bin/sh").args(["-c", script]).stdout(Stdio::piped()), TOOL_PATIENCE, None);
-        assert_eq!(sh("echo warning >&2; echo ' the reason ' >&2; exit 3").unwrap_err(), "sh: the reason", "the last line of its errors");
-        assert_eq!(sh("echo 'sh: its own name' >&2; exit 3").unwrap_err(), "sh: its own name");
+        let sh = |script: &str| {
+            finish(
+                Command::new("/bin/sh")
+                    .args(["-c", script])
+                    .stdout(Stdio::piped()),
+                TOOL_PATIENCE,
+                None,
+            )
+        };
+        assert_eq!(
+            sh("echo warning >&2; echo ' the reason ' >&2; exit 3").unwrap_err(),
+            "sh: the reason",
+            "the last line of its errors"
+        );
+        assert_eq!(
+            sh("echo 'sh: its own name' >&2; exit 3").unwrap_err(),
+            "sh: its own name"
+        );
         assert_eq!(sh("exit 3").unwrap_err(), "sh: exit status: 3");
         assert_eq!(sh("echo ' said '; echo warning >&2"), Ok("said".to_owned()));
 
         // >128 KiB on stdout and stderr simultaneously must not pipe-deadlock and preserves tail error line.
         let noisy_err = sh("dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'a'; dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'b' >&2; echo '' >&2; echo 'final error' >&2; exit 2").unwrap_err();
         assert_eq!(noisy_err, "sh: final error");
+    }
+}
+
+// POSIX/Unix unit tests verifying `finish` non-blocking pipe draining and process-group reaping
+// on Linux as well as macOS without leaking detached reader threads or grandchildren.
+#[cfg(unix)]
+mod unix_tool_runner {
+    use super::*;
+
+    fn pid_alive(pid: libc::pid_t) -> bool {
+        // SAFETY: signal 0 only checks whether `pid` exists without sending a signal.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    #[test]
+    fn finish_drains_noisy_stdout_and_stderr_without_deadlocking() {
+        let err = finish(
+            Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    "dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'a'; \
+                     dd if=/dev/zero bs=1024 count=160 2>/dev/null | tr '\\0' 'b' >&2; \
+                     echo '' >&2; echo 'tail error line' >&2; exit 2",
+                ])
+                .stdout(Stdio::piped()),
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err, "sh: tail error line");
+
+        let ok = finish(
+            Command::new("/bin/sh")
+                .args(["-c", "echo '  7.4.2  '; echo 'noise' >&2"])
+                .stdout(Stdio::piped()),
+            Duration::from_secs(5),
+            None,
+        )
+        .unwrap();
+        assert_eq!(ok, "7.4.2");
+    }
+
+    #[test]
+    fn finish_cancel_and_timeout_kill_grandchild_holding_pipes_open() {
+        let dir = folder("mac-finish-pgroup");
+        let pid_file_cancel = dir.join("grandchild-cancel.pid");
+        let cancel_bg = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = cancel_bg.clone();
+        let pid_watch = pid_file_cancel.clone();
+        let trigger = std::thread::spawn(move || {
+            let wait_limit = Instant::now() + Duration::from_secs(3);
+            while !pid_watch.exists() && Instant::now() < wait_limit {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            std::thread::sleep(Duration::from_millis(30));
+            flag.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        let script = format!("sleep 60 & echo $! > '{}'; wait", pid_file_cancel.display());
+        let aborted = finish(
+            Command::new("/bin/sh")
+                .args(["-c", &script])
+                .stdout(Stdio::piped()),
+            Duration::from_secs(10),
+            Some(&cancel_bg),
+        )
+        .unwrap_err();
+        trigger.join().unwrap();
+        assert_eq!(aborted, "sh: cancelled");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        if let Ok(raw) = std::fs::read_to_string(&pid_file_cancel)
+            && let Ok(grandchild_pid) = raw.trim().parse::<libc::pid_t>()
+        {
+            let reap_deadline = Instant::now() + Duration::from_secs(1);
+            while pid_alive(grandchild_pid) && Instant::now() < reap_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                !pid_alive(grandchild_pid),
+                "cancel must kill grandchild {grandchild_pid} in child process group"
+            );
+        }
+
+        let pid_file_timeout = dir.join("grandchild-timeout.pid");
+        let script_timeout = format!(
+            "sleep 60 & echo $! > '{}'; wait",
+            pid_file_timeout.display()
+        );
+        let started = Instant::now();
+        let timed_out = finish(
+            Command::new("/bin/sh")
+                .args(["-c", &script_timeout])
+                .stdout(Stdio::piped()),
+            Duration::from_millis(200),
+            None,
+        )
+        .unwrap_err();
+        assert!(timed_out.starts_with("sh: no answer in "), "{timed_out}");
+        assert!(started.elapsed() < Duration::from_secs(3));
+        if let Ok(raw) = std::fs::read_to_string(&pid_file_timeout)
+            && let Ok(grandchild_pid) = raw.trim().parse::<libc::pid_t>()
+        {
+            let reap_deadline = Instant::now() + Duration::from_secs(1);
+            while pid_alive(grandchild_pid) && Instant::now() < reap_deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                !pid_alive(grandchild_pid),
+                "timeout must kill grandchild {grandchild_pid} in child process group"
+            );
+        }
     }
 }

@@ -1,0 +1,83 @@
+--- a/src/gpu/metal/SDL_gpu_metal.m
++++ b/src/gpu/metal/SDL_gpu_metal.m
+@@ -1570,6 +1570,9 @@
+         container->textures[container->textureCount] = METAL_INTERNAL_CreateTexture(
+             renderer,
+             &container->header.info);
++        if (!container->textures[container->textureCount]) {
++            return NULL;
++        }
+         container->textureCount += 1;
+ 
+         container->activeTexture = container->textures[container->textureCount - 1];
+@@ -4517,6 +4520,17 @@
+     SDL_free(renderer->blitPipelines);
+ }
+ 
++// A decoder writing on our queue may reuse a texture whose last draw is
++// still in an unsubmitted command buffer. Cycle it as for an SDL upload.
++static void *METAL_TextureForWrite(SDL_GPUDevice *device, SDL_GPUTexture *texture)
++{
++    @autoreleasepool {
++        MetalTexture *plane = METAL_INTERNAL_PrepareTextureForWrite(
++            (MetalRenderer *)device->driverData, (MetalTextureContainer *)texture, true);
++        return plane ? (__bridge void *)plane->handle : NULL;
++    }
++}
++
+ static SDL_GPUDevice *METAL_CreateDevice(bool debugMode, bool preferLowPower, SDL_PropertiesID props)
+ {
+     @autoreleasepool {
+@@ -4593,6 +4607,8 @@
+         renderer->queue = [device newCommandQueue];
+ 
+         renderer->props = SDL_CreateProperties();
++        SDL_SetPointerProperty(renderer->props, "SDL.gpu.device.metal.command_queue", (__bridge void *)renderer->queue);
++        SDL_SetPointerProperty(renderer->props, "SDL.gpu.device.metal.texture_for_write", (void *)METAL_TextureForWrite);
+         if (verboseLogs) {
+             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "SDL_GPU Driver: Metal");
+         }
+--- a/src/render/SDL_sysrender.h
++++ b/src/render/SDL_sysrender.h
+@@ -28,2 +28,5 @@
+ #include "SDL_yuv_sw_c.h"
++#if defined(SDL_VIDEO_RENDER_GPU) && defined(SDL_GPU_METAL)
++#include "gpu/SDL_pipeline_gpu.h"
++#endif
+ 
+@@ -140,2 +143,5 @@
+     SDL_GPUShader *fragment_shader;
++#if defined(SDL_VIDEO_RENDER_GPU) && defined(SDL_GPU_METAL)
++    GPU_PipelineCache pipeline_cache;
++#endif
+ 
+--- a/src/render/gpu/SDL_render_gpu.c
++++ b/src/render/gpu/SDL_render_gpu.c
+@@ -1000,3 +1000,17 @@
+ 
++#ifdef SDL_GPU_METAL
++    // The renderer caches by shader address. A later stream (e.g. packed
++    // 4:4:4 after PyroWave) can reuse that address for a different shader.
++    // Keep custom pipelines only as long as the state that binds the shader.
++    GPU_PipelineCache *cache = &data->pipeline_cache;
++    if (custom_frag_shader) {
++        cache = &custom_state->pipeline_cache;
++        if (!cache->table && !GPU_InitPipelineCache(cache, data->device)) {
++            return;
++        }
++    }
++    SDL_GPUGraphicsPipeline *pipe = GPU_GetPipeline(cache, &data->shaders, data->device, &pipe_params);
++#else
+     SDL_GPUGraphicsPipeline *pipe = GPU_GetPipeline(&data->pipeline_cache, &data->shaders, data->device, &pipe_params);
++#endif
+     if (!pipe) {
+--- a/src/render/SDL_render.c
++++ b/src/render/SDL_render.c
+@@ -6214,2 +6214,7 @@
+     }
++#if defined(SDL_VIDEO_RENDER_GPU) && defined(SDL_GPU_METAL)
++    if (state->pipeline_cache.table) {
++        GPU_DestroyPipelineCache(&state->pipeline_cache);
++    }
++#endif
+     SDL_free(state->sampler_bindings);

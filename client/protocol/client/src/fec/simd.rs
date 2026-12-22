@@ -75,6 +75,9 @@ pub(super) enum Kernel {
     Avx2,
     #[cfg(target_arch = "x86_64")]
     Avx2Gfni,
+    /// 64-byte `vgf2p8affineqb` blocks, and 256-byte register-accumulated strips.
+    #[cfg(target_arch = "x86_64")]
+    Avx512Gfni,
     #[cfg(target_arch = "aarch64")]
     Neon,
 }
@@ -84,7 +87,13 @@ impl Kernel {
     pub(super) fn best() -> Self {
         #[cfg(target_arch = "x86_64")]
         {
-            if is_x86_feature_detected!("avx2") {
+            if is_x86_feature_detected!("avx512f")
+                && is_x86_feature_detected!("avx512bw")
+                && is_x86_feature_detected!("avx512vl")
+                && is_x86_feature_detected!("gfni")
+            {
+                Kernel::Avx512Gfni
+            } else if is_x86_feature_detected!("avx2") {
                 if is_x86_feature_detected!("gfni") {
                     Kernel::Avx2Gfni
                 } else {
@@ -106,6 +115,12 @@ impl Kernel {
             Kernel::Scalar
         }
     }
+
+    /// Whether [`eliminate_strip`] has a register-accumulated tiled kernel for this unit.
+    #[cfg(target_arch = "x86_64")]
+    pub(super) fn tiled_strip(self) -> bool {
+        matches!(self, Kernel::Avx512Gfni | Kernel::Avx2Gfni)
+    }
 }
 
 /// `a ^= u * b`
@@ -123,6 +138,8 @@ pub(super) fn axpy(kernel: Kernel, a: &mut [u8], b: &[u8], u: u8) {
                 Kernel::Ssse3 => unsafe { x86::xor_sse2(a, b) },
                 #[cfg(target_arch = "x86_64")]
                 Kernel::Avx2 | Kernel::Avx2Gfni => unsafe { x86::xor_avx2(a, b) },
+                #[cfg(target_arch = "x86_64")]
+                Kernel::Avx512Gfni => unsafe { x86::xor_avx512(a, b) },
                 #[cfg(target_arch = "aarch64")]
                 Kernel::Neon => unsafe { neon::xor(a, b) },
             };
@@ -142,6 +159,8 @@ pub(super) fn axpy(kernel: Kernel, a: &mut [u8], b: &[u8], u: u8) {
                 Kernel::Avx2 => unsafe { x86::axpy_avx2(a, b, &NIBBLES[u as usize]) },
                 #[cfg(target_arch = "x86_64")]
                 Kernel::Avx2Gfni => unsafe { x86::axpy_gfni(a, b, AFFINE[u as usize]) },
+                #[cfg(target_arch = "x86_64")]
+                Kernel::Avx512Gfni => unsafe { x86::axpy_avx512_gfni(a, b, AFFINE[u as usize]) },
                 #[cfg(target_arch = "aarch64")]
                 Kernel::Neon => unsafe { neon::axpy(a, b, &NIBBLES[u as usize]) },
             };
@@ -178,6 +197,8 @@ pub(super) fn axpy_n<const N: usize>(
         Kernel::Avx2 => unsafe { x86::axpy_n_avx2(outs, src, coeffs) },
         #[cfg(target_arch = "x86_64")]
         Kernel::Avx2Gfni => unsafe { x86::axpy_n_gfni(outs, src, coeffs) },
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx512Gfni => unsafe { x86::axpy_n_avx512_gfni(outs, src, coeffs) },
         #[cfg(target_arch = "aarch64")]
         Kernel::Neon => unsafe { neon::axpy_n(outs, src, coeffs) },
     };
@@ -213,11 +234,44 @@ pub(super) fn scal(kernel: Kernel, a: &mut [u8], u: u8) {
         Kernel::Avx2 => unsafe { x86::scal_avx2(a, &NIBBLES[u as usize]) },
         #[cfg(target_arch = "x86_64")]
         Kernel::Avx2Gfni => unsafe { x86::scal_gfni(a, AFFINE[u as usize]) },
+        #[cfg(target_arch = "x86_64")]
+        Kernel::Avx512Gfni => unsafe { x86::scal_avx512_gfni(a, AFFINE[u as usize]) },
         #[cfg(target_arch = "aarch64")]
         Kernel::Neon => unsafe { neon::scal(a, &NIBBLES[u as usize]) },
     };
     let row = &MUL[u as usize];
     a[done..].iter_mut().for_each(|a| *a = row[*a as usize]);
+}
+
+/// Eliminates `columns.len()` known shards into `N` disjoint destinations:
+/// `dst[r][..len] ^= coeffs[c][r] * srcs[c][..len]` over every column `c`.
+///
+/// Only [`Kernel::Avx512Gfni`] and [`Kernel::Avx2Gfni`] have a register-accumulated kernel for
+/// this (256- and 64-byte tiles); with any other unit the caller keeps its per-column [`axpy_n`]
+/// loop, as the host's parity kernel measured the ISA-L-style restructure slower for the units
+/// without GFNI.
+///
+/// # Safety
+/// Every `srcs[c]` and every `dst[r]` covers `len` bytes; the destinations are pairwise disjoint
+/// and none of them aliases a source; `coeffs.len() == srcs.len()`; the CPU runs `kernel`.
+#[cfg(target_arch = "x86_64")]
+pub(super) unsafe fn eliminate_strip<const N: usize>(
+    kernel: Kernel,
+    srcs: &[*const u8],
+    dst: &[*mut u8; N],
+    len: usize,
+    coeffs: &[[u8; N]],
+) {
+    // SAFETY: the caller guarantees the pointers, lengths and the CPU features `kernel` names.
+    unsafe {
+        match kernel {
+            Kernel::Avx512Gfni => {
+                x86::eliminate_strip_avx512_gfni(srcs, dst, len, coeffs);
+            }
+            Kernel::Avx2Gfni => x86::eliminate_strip_avx2_gfni(srcs, dst, 0, len, coeffs),
+            _ => unreachable!("no tiled strip kernel for {kernel:?}"),
+        }
+    }
 }
 
 /// Split-nibble `pshufb` and GFNI `vgf2p8affineqb` kernels. Each handles whole vector blocks and
@@ -570,6 +624,344 @@ mod x86 {
                 i += 8;
             }
             i
+        }
+    }
+
+    /// 64-byte blocks, then the 32-, 16- and 8-byte blocks of [`axpy_gfni`].
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx2")]
+    pub unsafe fn xor_avx512(a: &mut [u8], b: &[u8]) -> usize {
+        // SAFETY: caller guarantees AVX-512 + GFNI (hence AVX2) and `a.len() == b.len()`.
+        unsafe {
+            let len = a.len();
+            let (pa, pb) = (a.as_mut_ptr(), b.as_ptr());
+            let mut i = 0;
+            while i + 64 <= len {
+                let x = _mm512_loadu_si512(pb.add(i).cast());
+                let y = _mm512_loadu_si512(pa.add(i).cast());
+                _mm512_storeu_si512(pa.add(i).cast(), _mm512_xor_si512(y, x));
+                i += 64;
+            }
+            i + xor_avx2(&mut a[i..], &b[i..])
+        }
+    }
+
+    /// 64-byte blocks, then the 32-, 16- and 8-byte blocks of [`axpy_gfni`].
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx2")]
+    pub unsafe fn axpy_avx512_gfni(a: &mut [u8], b: &[u8], matrix: u64) -> usize {
+        // SAFETY: caller guarantees AVX-512 + GFNI and `a.len() == b.len()`.
+        unsafe {
+            let m512 = _mm512_set1_epi64(matrix as i64);
+            let len = a.len();
+            let (pa, pb) = (a.as_mut_ptr(), b.as_ptr());
+            let mut i = 0;
+            while i + 64 <= len {
+                let x = _mm512_loadu_si512(pb.add(i).cast());
+                let p = _mm512_gf2p8affine_epi64_epi8::<0>(x, m512);
+                let y = _mm512_loadu_si512(pa.add(i).cast());
+                _mm512_storeu_si512(pa.add(i).cast(), _mm512_xor_si512(y, p));
+                i += 64;
+            }
+            i + axpy_gfni(&mut a[i..], &b[i..], matrix)
+        }
+    }
+
+    /// 64-byte blocks, then the 32-, 16- and 8-byte blocks of [`scal_gfni`].
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx2")]
+    pub unsafe fn scal_avx512_gfni(a: &mut [u8], matrix: u64) -> usize {
+        // SAFETY: caller guarantees AVX-512 + GFNI.
+        unsafe {
+            let m512 = _mm512_set1_epi64(matrix as i64);
+            let len = a.len();
+            let pa = a.as_mut_ptr();
+            let mut i = 0;
+            while i + 64 <= len {
+                let x = _mm512_loadu_si512(pa.add(i).cast());
+                _mm512_storeu_si512(
+                    pa.add(i).cast(),
+                    _mm512_gf2p8affine_epi64_epi8::<0>(x, m512),
+                );
+                i += 64;
+            }
+            i + scal_gfni(&mut a[i..], matrix)
+        }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx2")]
+    pub unsafe fn axpy_n_avx512_gfni<const N: usize>(
+        outs: &mut [&mut [u8]; N],
+        src: &[u8],
+        coeffs: [u8; N],
+    ) -> usize {
+        // SAFETY: caller guarantees AVX-512 + GFNI and disjoint `outs[r]` of length >= src.len().
+        unsafe {
+            let mut ptrs = [std::ptr::null_mut::<u8>(); N];
+            let mut m512 = [_mm512_setzero_si512(); N];
+            let mut m256 = [_mm256_setzero_si256(); N];
+            for r in 0..N {
+                ptrs[r] = outs[r].as_mut_ptr();
+                let matrix = AFFINE[coeffs[r] as usize];
+                m512[r] = _mm512_set1_epi64(matrix as i64);
+                m256[r] = _mm256_set1_epi64x(matrix as i64);
+            }
+            let pb = src.as_ptr();
+            let len = src.len();
+            let mut i = 0;
+            while i + 64 <= len {
+                let x = _mm512_loadu_si512(pb.add(i).cast());
+                for r in 0..N {
+                    let p = _mm512_gf2p8affine_epi64_epi8::<0>(x, m512[r]);
+                    let y = _mm512_loadu_si512(ptrs[r].add(i).cast());
+                    _mm512_storeu_si512(ptrs[r].add(i).cast(), _mm512_xor_si512(y, p));
+                }
+                i += 64;
+            }
+            if i + 32 <= len {
+                let x = _mm256_loadu_si256(pb.add(i).cast());
+                for r in 0..N {
+                    let p = _mm256_gf2p8affine_epi64_epi8::<0>(x, m256[r]);
+                    let y = _mm256_loadu_si256(ptrs[r].add(i).cast());
+                    _mm256_storeu_si256(ptrs[r].add(i).cast(), _mm256_xor_si256(y, p));
+                }
+                i += 32;
+            }
+            if i + 16 <= len {
+                let x = _mm_loadu_si128(pb.add(i).cast());
+                for r in 0..N {
+                    let p = _mm_gf2p8affine_epi64_epi8::<0>(x, _mm256_castsi256_si128(m256[r]));
+                    let y = _mm_loadu_si128(ptrs[r].add(i).cast());
+                    _mm_storeu_si128(ptrs[r].add(i).cast(), _mm_xor_si128(y, p));
+                }
+                i += 16;
+            }
+            if i + 8 <= len {
+                let x = _mm_loadl_epi64(pb.add(i).cast());
+                for r in 0..N {
+                    let p = _mm_gf2p8affine_epi64_epi8::<0>(x, _mm256_castsi256_si128(m256[r]));
+                    let y = _mm_loadl_epi64(ptrs[r].add(i).cast());
+                    _mm_storel_epi64(ptrs[r].add(i).cast(), _mm_xor_si128(y, p));
+                }
+                i += 8;
+            }
+            i
+        }
+    }
+
+    /// Register-accumulated strip with 64-byte (`2 x 32B`) tiles and `N x 2` YMM accumulators:
+    /// the destination of every row is loaded and stored once per tile, however many known
+    /// columns are eliminated into it. Rows cover `position..len` from `base` down, so the
+    /// AVX-512 kernel above finishes its 256-byte remainder here.
+    ///
+    /// # Safety
+    /// As for [`super::eliminate_strip`], and the CPU supports AVX2 and GFNI.
+    #[target_feature(enable = "avx2,gfni")]
+    pub(super) unsafe fn eliminate_strip_avx2_gfni<const N: usize>(
+        srcs: &[*const u8],
+        dst: &[*mut u8; N],
+        base: usize,
+        len: usize,
+        coeffs: &[[u8; N]],
+    ) {
+        // SAFETY: the caller's pointers cover `len` bytes; the destinations are disjoint.
+        unsafe {
+            let mut position = base;
+            while position + 64 <= len {
+                let mut acc0 = [_mm256_setzero_si256(); N];
+                let mut acc1 = [_mm256_setzero_si256(); N];
+                for (c, &input) in srcs.iter().enumerate() {
+                    let v0 = _mm256_loadu_si256(input.add(position).cast());
+                    let v1 = _mm256_loadu_si256(input.add(position + 32).cast());
+                    for r in 0..N {
+                        match coeffs[c][r] {
+                            0 => {}
+                            1 => {
+                                acc0[r] = _mm256_xor_si256(acc0[r], v0);
+                                acc1[r] = _mm256_xor_si256(acc1[r], v1);
+                            }
+                            u => {
+                                let m = _mm256_set1_epi64x(AFFINE[u as usize] as i64);
+                                acc0[r] = _mm256_xor_si256(
+                                    acc0[r],
+                                    _mm256_gf2p8affine_epi64_epi8::<0>(v0, m),
+                                );
+                                acc1[r] = _mm256_xor_si256(
+                                    acc1[r],
+                                    _mm256_gf2p8affine_epi64_epi8::<0>(v1, m),
+                                );
+                            }
+                        }
+                    }
+                }
+                for r in 0..N {
+                    let d = dst[r].add(position);
+                    let y0 = _mm256_loadu_si256(d.cast());
+                    let y1 = _mm256_loadu_si256(d.add(32).cast());
+                    _mm256_storeu_si256(d.cast(), _mm256_xor_si256(y0, acc0[r]));
+                    _mm256_storeu_si256(d.add(32).cast(), _mm256_xor_si256(y1, acc1[r]));
+                }
+                position += 64;
+            }
+            if position + 32 <= len {
+                let mut acc = [_mm256_setzero_si256(); N];
+                for (c, &input) in srcs.iter().enumerate() {
+                    let v = _mm256_loadu_si256(input.add(position).cast());
+                    for r in 0..N {
+                        match coeffs[c][r] {
+                            0 => {}
+                            1 => acc[r] = _mm256_xor_si256(acc[r], v),
+                            u => {
+                                let m = _mm256_set1_epi64x(AFFINE[u as usize] as i64);
+                                acc[r] = _mm256_xor_si256(
+                                    acc[r],
+                                    _mm256_gf2p8affine_epi64_epi8::<0>(v, m),
+                                );
+                            }
+                        }
+                    }
+                }
+                for r in 0..N {
+                    let d = dst[r].add(position);
+                    let y = _mm256_loadu_si256(d.cast());
+                    _mm256_storeu_si256(d.cast(), _mm256_xor_si256(y, acc[r]));
+                }
+                position += 32;
+            }
+            if position + 16 <= len {
+                let mut acc = [_mm_setzero_si128(); N];
+                for (c, &input) in srcs.iter().enumerate() {
+                    let v = _mm_loadu_si128(input.add(position).cast());
+                    for r in 0..N {
+                        match coeffs[c][r] {
+                            0 => {}
+                            1 => acc[r] = _mm_xor_si128(acc[r], v),
+                            u => {
+                                let m = _mm_set1_epi64x(AFFINE[u as usize] as i64);
+                                acc[r] =
+                                    _mm_xor_si128(acc[r], _mm_gf2p8affine_epi64_epi8::<0>(v, m));
+                            }
+                        }
+                    }
+                }
+                for r in 0..N {
+                    let d = dst[r].add(position);
+                    let y = _mm_loadu_si128(d.cast());
+                    _mm_storeu_si128(d.cast(), _mm_xor_si128(y, acc[r]));
+                }
+                position += 16;
+            }
+            if position + 8 <= len {
+                let mut acc = [_mm_setzero_si128(); N];
+                for (c, &input) in srcs.iter().enumerate() {
+                    let v = _mm_loadl_epi64(input.add(position).cast());
+                    for r in 0..N {
+                        match coeffs[c][r] {
+                            0 => {}
+                            1 => acc[r] = _mm_xor_si128(acc[r], v),
+                            u => {
+                                let m = _mm_set1_epi64x(AFFINE[u as usize] as i64);
+                                acc[r] =
+                                    _mm_xor_si128(acc[r], _mm_gf2p8affine_epi64_epi8::<0>(v, m));
+                            }
+                        }
+                    }
+                }
+                for r in 0..N {
+                    let d = dst[r].add(position);
+                    let y = _mm_loadl_epi64(d.cast());
+                    _mm_storel_epi64(d.cast(), _mm_xor_si128(y, acc[r]));
+                }
+                position += 8;
+            }
+            while position < len {
+                let mut acc = [0u8; N];
+                for (c, &input) in srcs.iter().enumerate() {
+                    let value = *input.add(position);
+                    let low = (value & 0x0f) as usize;
+                    let high = (value >> 4) as usize;
+                    for r in 0..N {
+                        let table = &NIBBLES[coeffs[c][r] as usize];
+                        acc[r] ^= table[0][low] ^ table[1][high];
+                    }
+                }
+                for r in 0..N {
+                    *dst[r].add(position) ^= acc[r];
+                }
+                position += 1;
+            }
+        }
+    }
+
+    /// Register-accumulated strip with 256-byte (`4 x 64B`) tiles and `N x 4` (at most 16 of 32)
+    /// ZMM accumulators: the destination of every row is loaded and stored once per tile, and
+    /// each affine matrix broadcast covers 256 bytes.
+    ///
+    /// # Safety
+    /// As for [`super::eliminate_strip`], and the CPU supports `avx512f`, `avx512bw`,
+    /// `avx512vl` and GFNI.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni,avx2")]
+    pub(super) unsafe fn eliminate_strip_avx512_gfni<const N: usize>(
+        srcs: &[*const u8],
+        dst: &[*mut u8; N],
+        len: usize,
+        coeffs: &[[u8; N]],
+    ) {
+        // SAFETY: the caller's pointers cover `len` bytes; the destinations are disjoint.
+        unsafe {
+            let mut position = 0;
+            while position + 256 <= len {
+                let mut acc0 = [_mm512_setzero_si512(); N];
+                let mut acc1 = [_mm512_setzero_si512(); N];
+                let mut acc2 = [_mm512_setzero_si512(); N];
+                let mut acc3 = [_mm512_setzero_si512(); N];
+                for (c, &input) in srcs.iter().enumerate() {
+                    let v0 = _mm512_loadu_si512(input.add(position).cast());
+                    let v1 = _mm512_loadu_si512(input.add(position + 64).cast());
+                    let v2 = _mm512_loadu_si512(input.add(position + 128).cast());
+                    let v3 = _mm512_loadu_si512(input.add(position + 192).cast());
+                    for r in 0..N {
+                        match coeffs[c][r] {
+                            0 => {}
+                            1 => {
+                                acc0[r] = _mm512_xor_si512(acc0[r], v0);
+                                acc1[r] = _mm512_xor_si512(acc1[r], v1);
+                                acc2[r] = _mm512_xor_si512(acc2[r], v2);
+                                acc3[r] = _mm512_xor_si512(acc3[r], v3);
+                            }
+                            u => {
+                                let m = _mm512_set1_epi64(AFFINE[u as usize] as i64);
+                                acc0[r] = _mm512_xor_si512(
+                                    acc0[r],
+                                    _mm512_gf2p8affine_epi64_epi8::<0>(v0, m),
+                                );
+                                acc1[r] = _mm512_xor_si512(
+                                    acc1[r],
+                                    _mm512_gf2p8affine_epi64_epi8::<0>(v1, m),
+                                );
+                                acc2[r] = _mm512_xor_si512(
+                                    acc2[r],
+                                    _mm512_gf2p8affine_epi64_epi8::<0>(v2, m),
+                                );
+                                acc3[r] = _mm512_xor_si512(
+                                    acc3[r],
+                                    _mm512_gf2p8affine_epi64_epi8::<0>(v3, m),
+                                );
+                            }
+                        }
+                    }
+                }
+                for r in 0..N {
+                    let d = dst[r].add(position);
+                    let y0 = _mm512_loadu_si512(d.cast());
+                    let y1 = _mm512_loadu_si512(d.add(64).cast());
+                    let y2 = _mm512_loadu_si512(d.add(128).cast());
+                    let y3 = _mm512_loadu_si512(d.add(192).cast());
+                    _mm512_storeu_si512(d.cast(), _mm512_xor_si512(y0, acc0[r]));
+                    _mm512_storeu_si512(d.add(64).cast(), _mm512_xor_si512(y1, acc1[r]));
+                    _mm512_storeu_si512(d.add(128).cast(), _mm512_xor_si512(y2, acc2[r]));
+                    _mm512_storeu_si512(d.add(192).cast(), _mm512_xor_si512(y3, acc3[r]));
+                }
+                position += 256;
+            }
+            eliminate_strip_avx2_gfni(srcs, dst, position, len, coeffs);
         }
     }
 }

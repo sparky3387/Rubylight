@@ -14,18 +14,19 @@ import com.limelight.nvstream.http.PairingManager.PairState;
 import com.limelight.nvstream.wol.WakeOnLanSender;
 import com.limelight.nvstream.wol.WakeTargets;
 import com.limelight.ui.ActionSheet;
+import com.limelight.ui.AppTheme;
 
 import com.google.android.material.button.MaterialButton;
 
 import org.json.JSONException;
 
+import java.util.function.Consumer;
 import java.util.function.IntConsumer;
 
 /**
- * A PC's options, one list for the PCs screen and for Home. In this order: Open library, Resume and Quit, Join co-op,
- * Shared folders, Pair, one-time PIN, Wake or Sleep, Restart PC, Shut down PC, Update the PC's host, Files, Host
- * administration, PC settings, Rename, Unpair or Pairing help, then Remove PC last. The screen that shows it decides
- * what each action does; this class only knows what is offered for which state. Home adds its games filter after Open library.
+ * The PC options shared by Home and the PCs screen. Keep the current session, connection and settings
+ * close at hand. A page change stays in the same sheet so it cannot resume polling or dispatch a command.
+ * The owning screen still checks the chosen PC and handles confirmations.
  */
 public final class HostMenu {
     /** How the Sleep, Restart PC or Shut down PC entry appears. */
@@ -56,8 +57,17 @@ public final class HostMenu {
     public static final int UPDATE_HOST = 24;
     public static final int PAIR_ANOTHER = 25;
     public static final int WEB_UI = 26;
+    public static final int HIBERNATE = 27;
+    public static final int DVR_CLIPS = 28;
 
-    private HostMenu() {
+    private final Activity activity;
+    private final ActionSheet sheet;
+    private final IntConsumer onAction;
+
+    private HostMenu(Activity activity, ComputerDetails details, IntConsumer onAction) {
+        this.activity = activity;
+        this.sheet = new ActionSheet(activity, details.displayName());
+        this.onAction = onAction;
     }
 
     /**
@@ -69,140 +79,197 @@ public final class HostMenu {
         return build(activity, details, state, runningGame, onAction, null);
     }
 
-    /**
-     * The same with {@code leading} adding its rows after Open library, which Home uses for its games filter;
-     * the PCs page passes null.
-     */
+    /** Home supplies its games filter once, alongside the primary actions. */
     public static ActionSheet build(Activity activity, ComputerDetails details, PcGridAdapter.RowState state,
-                                    String runningGame, IntConsumer onAction,
-                                    java.util.function.Consumer<ActionSheet> leading) {
-        ActionSheet sheet = new ActionSheet(activity, details.displayName());
-        boolean ready = state == PcGridAdapter.RowState.RUNNING || state == PcGridAdapter.RowState.READY;
-        if (ready) {
-            add(sheet, onAction, LIBRARY, R.drawable.ic_library, activity.getString(R.string.library_open));
-        }
-        if (leading != null) {
-            leading.accept(sheet);
-        }
-        if (state == PcGridAdapter.RowState.RUNNING) {
-            add(sheet, onAction, RESUME, R.drawable.ic_play, runningGame != null
+                                    String runningGame, IntConsumer onAction, Consumer<ActionSheet> leading) {
+        HostMenu menu = new HostMenu(activity, details, onAction);
+        menu.populate(details, state, runningGame, leading);
+        menu.sheet.sizeActionsForTelevision();
+        return menu.sheet;
+    }
+
+    private void populate(ComputerDetails details, PcGridAdapter.RowState state, String runningGame,
+                          Consumer<ActionSheet> leading) {
+        HostCapabilities caps = known(details, state);
+        boolean running = state == PcGridAdapter.RowState.RUNNING;
+        boolean ready = running || state == PcGridAdapter.RowState.READY;
+        boolean address = details.knownAddresses().size() > 1 || details.pinnedAddress != null;
+        boolean webUi = offersWebUi(details, state);
+        boolean update = updateOffer(details, caps) != null;
+
+        if (running) {
+            primary(RESUME, R.drawable.ic_play, runningGame != null
                     ? activity.getString(R.string.pc_menu_resume_game, runningGame)
                     : activity.getString(R.string.applist_menu_resume));
-            if (details.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
-                add(sheet, onAction, QUIT, R.drawable.ic_stop, runningGame != null
-                        ? activity.getString(R.string.pc_menu_quit_game, runningGame)
-                        : activity.getString(R.string.applist_menu_quit));
-            }
-        }
-        if (offersCoop(details, state)) {
-            sheet.addAction(R.drawable.ic_gamepad, activity.getString(R.string.host_menu_coop),
-                    activity.getString(R.string.host_menu_coop_note)).setOnClickListener(v -> {
-                        sheet.dismiss();
-                        onAction.accept(COOP);
-                    });
-        }
-        if (offersMicOnly(details, state)) {
-            add(sheet, onAction, MIC_ONLY, R.drawable.ic_mic, activity.getString(R.string.mic_only_action));
-        }
-        if (hasSharedFolders(details, state)) {
-            add(sheet, onAction, SHARED_FOLDERS, R.drawable.ic_folder, activity.getString(R.string.folders_title));
-        }
-        if (state == PcGridAdapter.RowState.NOT_PAIRED) {
-            add(sheet, onAction, PAIR, R.drawable.ic_lock, activity.getString(R.string.pcview_menu_pair_pc));
-            if (details.caps.has(HostCapabilities.Feature.OTP_PAIRING)) {
-                add(sheet, onAction, OTP_PAIR, R.drawable.ic_keyboard, activity.getString(R.string.pair_otp_title));
-            }
-        }
-        boolean wolEnabled = WakeOnLanSender.isEnabled(activity);
-        if (wolEnabled && details.state != ComputerDetails.State.ONLINE && WakeTargets.hasMac(activity, details)) {
-            add(sheet, onAction, WAKE, R.drawable.ic_power, activity.getString(R.string.pcview_menu_send_wol));
-        } else if (wolEnabled && state == PcGridAdapter.RowState.OFFLINE) {
-            // Wake needs the PC's address from a pairing made while it was on.
-            sheet.addNote(sheet.addGroup(), activity.getString(R.string.host_wake_needs_pairing), false);
-        }
-        SleepEntry sleep = sleepEntry(details);
-        if (sleep != SleepEntry.HIDDEN) {
-            String label = activity.getString(R.string.host_menu_sleep);
-            MaterialButton action = sleep == SleepEntry.ENABLED ? sheet.addAction(R.drawable.ic_power, label)
-                    : sheet.addAction(R.drawable.ic_power, label,
-                            activity.getString(details.caps.availability(HostCapabilities.Feature.SLEEP).reasonText()));
-            if (sleep == SleepEntry.DISABLED) {
-                // Dimmed but still reachable by D-pad and TalkBack: choosing it asks the host again, which
-                // says where to allow it, or offers Sleep if it was allowed since.
-                action.setAlpha(DISABLED_ALPHA);
-            }
-            action.setOnClickListener(v -> {
-                sheet.dismiss();
-                onAction.accept(SLEEP);
-            });
-        }
-        SleepEntry restart = pcPowerEntry(details, state, HostCapabilities.Feature.PC_RESTART);
-        SleepEntry shutdown = pcPowerEntry(details, state, HostCapabilities.Feature.PC_SHUTDOWN);
-        // As on desktop: without the grant, Restart PC alone is listed, dimmed, its reason naming both.
-        if (restart == SleepEntry.DISABLED || (restart == SleepEntry.HIDDEN && shutdown == SleepEntry.DISABLED)) {
-            int id = restart == SleepEntry.DISABLED ? RESTART : SHUT_DOWN;
-            MaterialButton action = sheet.addAction(id == RESTART ? R.drawable.ic_refresh : R.drawable.ic_power,
-                    activity.getString(id == RESTART ? R.string.host_menu_restart : R.string.host_menu_shutdown),
-                    activity.getString(R.string.host_feature_reason_restart_shutdown_permission));
-            // Reachable as Sleep's is: choosing it asks the host again, which says why or offers it if allowed since.
-            action.setAlpha(DISABLED_ALPHA);
-            action.setOnClickListener(v -> {
-                sheet.dismiss();
-                onAction.accept(id);
-            });
-        } else {
-            if (restart == SleepEntry.ENABLED) {
-                add(sheet, onAction, RESTART, R.drawable.ic_refresh, activity.getString(R.string.host_menu_restart));
-            }
-            if (shutdown == SleepEntry.ENABLED) {
-                add(sheet, onAction, SHUT_DOWN, R.drawable.ic_power, activity.getString(R.string.host_menu_shutdown));
-            }
-        }
-        if (updateOffer(details, state) != null) {
-            add(sheet, onAction, UPDATE_HOST, R.drawable.ic_download, activity.getString(R.string.host_menu_update));
-        }
-        SleepEntry pairAnother = pairAnotherEntry(details, state);
-        if (pairAnother == SleepEntry.ENABLED) {
-            add(sheet, onAction, PAIR_ANOTHER, R.drawable.ic_add, activity.getString(R.string.host_menu_pair_another));
-        } else if (pairAnother == SleepEntry.DISABLED) {
-            MaterialButton action = sheet.addAction(R.drawable.ic_add, activity.getString(R.string.host_menu_pair_another),
-                    activity.getString(R.string.host_feature_reason_pairing_approve_permission));
-            // Reachable as Sleep's is: choosing it asks the host again, which says why or lists who waits.
-            action.setAlpha(DISABLED_ALPHA);
-            action.setOnClickListener(v -> {
-                sheet.dismiss();
-                onAction.accept(PAIR_ANOTHER);
-            });
-        }
-        if (offersFiles(details, state)) {
-            add(sheet, onAction, FILES, R.drawable.ic_files, activity.getString(R.string.files_menu));
-        }
-        if (offersWebUi(details, state)) {
-            add(sheet, onAction, WEB_UI, R.drawable.ic_web, activity.getString(R.string.host_administration_menu));
-        }
-        add(sheet, onAction, PC_SETTINGS, R.drawable.ic_settings, activity.getString(R.string.pc_menu_settings));
-        add(sheet, onAction, RENAME, R.drawable.ic_edit, activity.getString(R.string.host_menu_rename));
-        if (details.knownAddresses().size() > 1 || details.pinnedAddress != null) {
-            add(sheet, onAction, CONNECTION_ADDRESS, R.drawable.ic_settings,
-                    activity.getString(R.string.host_menu_connection_address));
         }
         if (ready) {
-            add(sheet, onAction, UNPAIR, R.drawable.ic_unpair, activity.getString(R.string.pcview_menu_unpair_pc));
+            sheet.setSubtitle(activity.getString(R.string.pc_status_online));
+            if (running) action(LIBRARY, R.drawable.ic_library, R.string.library_open);
+            else primary(LIBRARY, R.drawable.ic_library, activity.getString(R.string.library_open));
+        } else {
+            connection(details, state);
+            if (address) action(CONNECTION_ADDRESS, R.drawable.ic_network, R.string.host_menu_connection_address);
+        }
+        action(PC_SETTINGS, R.drawable.ic_settings, R.string.pc_menu_settings);
+        if (leading != null) leading.accept(sheet);
+
+        sheet.addDivider();
+        if (caps.has(HostCapabilities.Feature.COOP)) {
+            choose(sheet.addAction(R.drawable.ic_gamepad, activity.getString(R.string.host_menu_coop),
+                    activity.getString(R.string.host_menu_coop_note)), COOP);
+        }
+        if (caps.has(HostCapabilities.Feature.MIC_ONLY)) {
+            action(MIC_ONLY, R.drawable.ic_mic, R.string.mic_only_action);
+        }
+        if (offersFiles(details, state) && hasSharedFolders(details, state)) {
+            page(R.drawable.ic_files, R.string.files_menu, summary(R.string.files_transfers, R.string.folders_title), () -> {
+                action(FILES, R.drawable.ic_files, R.string.files_transfers);
+                action(SHARED_FOLDERS, R.drawable.ic_folder, R.string.folders_title);
+            });
+        }
+        if (offersDvrClips(details, state)) {
+            action(DVR_CLIPS, R.drawable.ic_video, R.string.dvr_clips_title);
+        }
+        SleepEntry pairing = pairAnotherEntry(caps);
+        if (pairing == SleepEntry.ENABLED) {
+            action(PAIR_ANOTHER, R.drawable.ic_add, R.string.host_menu_pair_another);
+        } else if (pairing == SleepEntry.DISABLED) {
+            locked(PAIR_ANOTHER, R.string.host_menu_pair_another, R.string.host_feature_reason_pairing_approve_permission);
+        }
+        int detail = webUi ? R.string.host_feature_web_ui
+                : ready ? R.string.pcview_menu_unpair_pc : R.string.pcview_menu_delete_pc;
+        page(R.drawable.ic_tune, R.string.host_menu_manage, summary(R.string.host_menu_rename, detail),
+                () -> manage(ready, ready && address, webUi, update));
+        power(details, caps, webUi);
+        if (running && details.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
+            sheet.addDivider();
+            choose(sheet.addDestructiveAction(R.drawable.ic_stop, runningGame != null
+                    ? activity.getString(R.string.pc_menu_quit_game, runningGame)
+                    : activity.getString(R.string.applist_menu_quit)), QUIT);
+        }
+    }
+
+    private void connection(ComputerDetails details, PcGridAdapter.RowState state) {
+        if (state == PcGridAdapter.RowState.NOT_PAIRED) {
+            sheet.setSubtitle(activity.getString(R.string.pc_status_not_paired));
+            primary(PAIR, R.drawable.ic_lock, activity.getString(R.string.pcview_menu_pair_pc));
+            if (details.caps.has(HostCapabilities.Feature.OTP_PAIRING)) {
+                action(OTP_PAIR, R.drawable.ic_keyboard, R.string.pair_otp_title);
+            }
+        } else {
+            sheet.setSubtitle(activity.getString(state == PcGridAdapter.RowState.WAKING ? R.string.pc_status_waking
+                    : state == PcGridAdapter.RowState.OFFLINE ? R.string.pc_offline : R.string.pc_checking));
+            if (WakeOnLanSender.isEnabled(activity)) {
+                if (details.state != ComputerDetails.State.ONLINE && WakeTargets.hasMac(activity, details)) {
+                    primary(WAKE, R.drawable.ic_power, activity.getString(R.string.pcview_menu_send_wol));
+                } else if (state == PcGridAdapter.RowState.OFFLINE) {
+                    boolean paired = details.pairState == PairState.PAIRED || details.serverCert != null;
+                    sheet.addNote(sheet.addGroup(), activity.getString(
+                            paired ? R.string.host_wake_needs_mac : R.string.host_wake_needs_pairing), false);
+                }
+            }
         }
         if (details.pairState != PairState.PAIRED) {
-            add(sheet, onAction, PAIRING_HELP, R.drawable.ic_help, activity.getString(R.string.discovery_help));
+            action(PAIRING_HELP, R.drawable.ic_help, R.string.discovery_help);
         }
+    }
+
+    private void manage(boolean ready, boolean address, boolean webUi, boolean update) {
+        action(RENAME, R.drawable.ic_edit, R.string.host_menu_rename);
+        if (address) action(CONNECTION_ADDRESS, R.drawable.ic_network, R.string.host_menu_connection_address);
+        if (webUi) action(WEB_UI, R.drawable.ic_web, R.string.host_administration_menu);
+        if (update) action(UPDATE_HOST, R.drawable.ic_download, R.string.host_menu_update);
         sheet.addDivider();
-        sheet.addDestructiveAction(R.drawable.ic_delete, activity.getString(R.string.pcview_menu_delete_pc))
-                .setOnClickListener(v -> {
-                    sheet.dismiss();
-                    onAction.accept(REMOVE);
-                });
-        return sheet;
+        if (ready) {
+            choose(sheet.addDestructiveAction(R.drawable.ic_unpair, activity.getString(R.string.pcview_menu_unpair_pc)), UNPAIR);
+        }
+        choose(sheet.addDestructiveAction(R.drawable.ic_delete, activity.getString(R.string.pcview_menu_delete_pc)), REMOVE);
+    }
+
+    private void power(ComputerDetails details, HostCapabilities caps, boolean webUi) {
+        SleepEntry sleep = sleepEntry(details);
+        SleepEntry hibernate = pcPowerEntry(caps, HostCapabilities.Feature.PC_HIBERNATE);
+        SleepEntry restart = pcPowerEntry(caps, HostCapabilities.Feature.PC_RESTART);
+        SleepEntry shutdown = pcPowerEntry(caps, HostCapabilities.Feature.PC_SHUTDOWN);
+        if (sleep == SleepEntry.HIDDEN && hibernate == SleepEntry.HIDDEN
+                && restart == SleepEntry.HIDDEN && shutdown == SleepEntry.HIDDEN) return;
+
+        boolean available = sleep == SleepEntry.ENABLED || hibernate == SleepEntry.ENABLED
+                || restart == SleepEntry.ENABLED || shutdown == SleepEntry.ENABLED;
+        String note = available ? null : activity.getString(R.string.stream_permissions_help);
+        page(R.drawable.ic_power, R.string.control_center_power, note, () -> {
+            // A second OK after entering this page should take the user back, even on a PC with only Shut down.
+            sheet.setFirstAction(sheet.findViewById(R.id.action_sheet_back));
+            if (sleep == SleepEntry.ENABLED) action(SLEEP, R.drawable.ic_power, R.string.host_menu_sleep);
+            if (hibernate == SleepEntry.ENABLED) action(HIBERNATE, R.drawable.ic_power, R.string.host_menu_hibernate);
+            if (restart == SleepEntry.ENABLED) action(RESTART, R.drawable.ic_refresh, R.string.host_menu_restart);
+            if (shutdown == SleepEntry.ENABLED) {
+                choose(sheet.addDestructiveAction(R.drawable.ic_power, activity.getString(R.string.host_menu_shutdown)), SHUT_DOWN);
+            }
+
+            // Sleep and hibernate share a grant, as do restart and shutdown. Show each missing grant once.
+            boolean sleepLocked = sleep == SleepEntry.DISABLED
+                    || (sleep == SleepEntry.HIDDEN && hibernate == SleepEntry.DISABLED);
+            boolean restartLocked = restart == SleepEntry.DISABLED
+                    || (restart == SleepEntry.HIDDEN && shutdown == SleepEntry.DISABLED);
+            if (!sleepLocked && !restartLocked) return;
+            if (available) sheet.addDivider();
+            sheet.addNote(sheet.addGroup(), activity.getString(R.string.stream_permissions_help), false);
+            if (sleepLocked) {
+                locked(sleep == SleepEntry.DISABLED ? SLEEP : HIBERNATE,
+                        sleep == SleepEntry.DISABLED ? R.string.host_menu_sleep : R.string.host_menu_hibernate,
+                        R.string.host_feature_reason_sleep_permission);
+            }
+            if (restartLocked) {
+                locked(restart == SleepEntry.DISABLED ? RESTART : SHUT_DOWN,
+                        restart == SleepEntry.DISABLED ? R.string.host_menu_restart : R.string.host_menu_shutdown,
+                        R.string.host_feature_reason_restart_shutdown_permission);
+            }
+            if (webUi) action(WEB_UI, R.drawable.ic_web, R.string.host_administration_menu);
+        });
+    }
+
+    private String summary(int first, int second) {
+        return activity.getString(R.string.settings_joined, activity.getString(first), activity.getString(second));
+    }
+
+    private void page(int icon, int title, String note, Runnable fill) {
+        String label = activity.getString(title);
+        MaterialButton button = sheet.addPageAction(icon, label);
+        if (note != null) sheet.setActionText(button, label, note);
+        button.setOnClickListener(v -> sheet.showActionPage(v, label, () -> {
+            fill.run();
+            sheet.sizeActionsForTelevision();
+        }));
+    }
+
+    /** The grant can change while the menu is open. The row checks again and keeps its reason readable. */
+    private void locked(int id, int label, int reason) {
+        choose(sheet.addAction(R.drawable.ic_lock, activity.getString(label), activity.getString(reason)), id);
+    }
+
+    private void primary(int id, int icon, String label) {
+        MaterialButton button = sheet.addAction(icon, label);
+        button.setTypeface(AppTheme.uiTypeface(activity, true, android.graphics.Typeface.DEFAULT_BOLD));
+        button.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX,
+                Math.max(button.getTextSize(), activity.getResources().getDimension(R.dimen.nj_type_body_size)));
+        choose(button, id);
+    }
+
+    private void action(int id, int icon, int label) {
+        choose(sheet.addAction(icon, activity.getString(label)), id);
+    }
+
+    private void choose(MaterialButton button, int id) {
+        button.setOnClickListener(v -> {
+            if (!sheet.isShowing() || !v.isShown()) return;
+            sheet.dismiss();
+            onAction.accept(id);
+        });
     }
 
     /**
-     * Sleep while the PC is online and its host offers Sleep PC; dimmed with the reason when the host withholds
+     * Sleep while the PC is online and its host offers Sleep PC; locked with the reason when the host withholds
      * it from this device. Hidden otherwise, also while the host is unknown: a stock host has no such action.
      */
     static SleepEntry sleepEntry(ComputerDetails details) {
@@ -218,25 +285,35 @@ public final class HostMenu {
 
     /**
      * Restart PC or Shut down PC on a ready PC whose host listed {@code feature}'s native feature the last time its
-     * capabilities were read in this process; dimmed when this device lacks the grant. Hidden until then, and on
+     * capabilities were read in this process; locked when this device lacks the grant. Hidden until then, and on
      * every host that has no such action.
      */
     static SleepEntry pcPowerEntry(ComputerDetails details, PcGridAdapter.RowState state,
                                    HostCapabilities.Feature feature) {
-        HostCapabilities.Availability availability = known(details, state).availability(feature);
+        return pcPowerEntry(known(details, state), feature);
+    }
+
+    private static SleepEntry pcPowerEntry(HostCapabilities caps, HostCapabilities.Feature feature) {
+        HostCapabilities.Availability availability = caps.availability(feature);
         if (availability.isSupported()) {
             return SleepEntry.ENABLED;
         }
-        return availability.reason == HostCapabilities.Reason.RESTART_SHUTDOWN_PERMISSION ? SleepEntry.DISABLED
-                : SleepEntry.HIDDEN;
+        HostCapabilities.Reason needed = feature == HostCapabilities.Feature.PC_HIBERNATE
+                ? HostCapabilities.Reason.SLEEP_PERMISSION
+                : HostCapabilities.Reason.RESTART_SHUTDOWN_PERMISSION;
+        return availability.reason == needed ? SleepEntry.DISABLED : SleepEntry.HIDDEN;
     }
 
     /**
-     * Pair another device: on every ready PC whose capabilities list it, dimmed where this device lacks the permission,
+     * Pair another device: on every ready PC whose capabilities list it, locked where this device lacks the permission,
      * so that it can be found. The banner never shows without it ({@link #mayApprovePairing}).
      */
     static SleepEntry pairAnotherEntry(ComputerDetails details, PcGridAdapter.RowState state) {
-        HostCapabilities.Availability availability = known(details, state).availability(HostCapabilities.Feature.PAIRING_APPROVE);
+        return pairAnotherEntry(known(details, state));
+    }
+
+    private static SleepEntry pairAnotherEntry(HostCapabilities caps) {
+        HostCapabilities.Availability availability = caps.availability(HostCapabilities.Feature.PAIRING_APPROVE);
         if (availability.isSupported()) {
             return SleepEntry.ENABLED;
         }
@@ -249,7 +326,11 @@ public final class HostMenu {
      * device control it, and whose last answer in this process had a newer release to install. Null otherwise.
      */
     public static String updateOffer(ComputerDetails details, PcGridAdapter.RowState state) {
-        return details != null && known(details, state).has(HostCapabilities.Feature.HOST_UPDATE)
+        return details != null ? updateOffer(details, known(details, state)) : null;
+    }
+
+    private static String updateOffer(ComputerDetails details, HostCapabilities caps) {
+        return details != null && caps.has(HostCapabilities.Feature.HOST_UPDATE)
                 ? KnownUpdates.offered(details.uuid)
                 : null;
     }
@@ -270,6 +351,9 @@ public final class HostMenu {
 
     /** {@code details}' capabilities with the native ones last read in this process, on a ready PC; else as they are. */
     private static HostCapabilities known(ComputerDetails details, PcGridAdapter.RowState state) {
+        if (details == null) {
+            return HostCapabilities.UNKNOWN;
+        }
         boolean ready = state == PcGridAdapter.RowState.RUNNING || state == PcGridAdapter.RowState.READY;
         String known = ready ? KnownCapabilities.of(details.uuid) : null;
         if (known == null) {
@@ -285,17 +369,7 @@ public final class HostMenu {
 
     private static boolean hasKnownCapability(ComputerDetails details, PcGridAdapter.RowState state,
                                               HostCapabilities.Feature feature) {
-        boolean ready = state == PcGridAdapter.RowState.RUNNING || state == PcGridAdapter.RowState.READY;
-        String known = ready ? KnownCapabilities.of(details.uuid) : null;
-        if (known == null) {
-            return false;
-        }
-        try {
-            return details.caps.withNativeCapabilities(known).has(feature);
-        } catch (JSONException e) {
-            LimeLog.warning("Unreadable native capabilities of " + details.uuid + ": " + e.getMessage());
-            return false;
-        }
+        return known(details, state).has(feature);
     }
 
     /**
@@ -313,6 +387,16 @@ public final class HostMenu {
      */
     static boolean offersMicOnly(ComputerDetails details, PcGridAdapter.RowState state) {
         return hasKnownCapability(details, state, HostCapabilities.Feature.MIC_ONLY);
+    }
+
+    /**
+     * Saved DVR clips browser on a paired, online PC whose host advertises both
+     * {@link HostCapabilities.Feature#STREAM_DVR} and {@link HostCapabilities.Feature#DVR_DOWNLOAD}.
+     */
+    static boolean offersDvrClips(ComputerDetails details, PcGridAdapter.RowState state) {
+        HostCapabilities caps = known(details, state);
+        return caps.has(HostCapabilities.Feature.STREAM_DVR)
+                && caps.has(HostCapabilities.Feature.DVR_DOWNLOAD);
     }
 
     /**
@@ -338,13 +422,6 @@ public final class HostMenu {
         boolean ready = state == PcGridAdapter.RowState.RUNNING || state == PcGridAdapter.RowState.READY;
         return ready && details != null && details.serverCert != null
                 && com.limelight.utils.ServerHelper.getHostSettingsUrl(details) != null;
-    }
-
-    private static void add(ActionSheet sheet, IntConsumer onAction, int action, int icon, String label) {
-        sheet.addAction(icon, label).setOnClickListener(v -> {
-            sheet.dismiss();
-            onAction.accept(action);
-        });
     }
 
     /** The running game as its library lists it, or else one with the host's own ID and UUID. */

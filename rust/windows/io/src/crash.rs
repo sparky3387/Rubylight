@@ -73,16 +73,36 @@ struct Startup {
     directory: PathBuf,
 }
 
-fn dump(exceptions: *const EXCEPTION_POINTERS) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DumpOutcome {
+    NotStarted,
+    Completed,
+    Aborted,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PanicHookAction {
+    RunPrevious,
+    TerminateImmediately,
+}
+
+fn panic_hook_action(outcome: DumpOutcome) -> PanicHookAction {
+    match outcome {
+        DumpOutcome::Aborted => PanicHookAction::TerminateImmediately,
+        DumpOutcome::NotStarted | DumpOutcome::Completed => PanicHookAction::RunPrevious,
+    }
+}
+
+fn dump_outcome(exceptions: *const EXCEPTION_POINTERS) -> DumpOutcome {
     let Some(reporter) = REPORTER.get() else {
-        return false;
+        return DumpOutcome::NotStarted;
     };
     // SAFETY: GetCurrentThreadId has no preconditions.
     let thread = unsafe { GetCurrentThreadId() };
     while let Err(owner) = WRITING.compare_exchange(0, thread, Ordering::Acquire, Ordering::Relaxed)
     {
         if owner == thread {
-            return false;
+            return DumpOutcome::NotStarted;
         }
         // A second crashing thread must not exit the process during a report.
         // SAFETY: Sleep has no preconditions.
@@ -96,7 +116,7 @@ fn dump(exceptions: *const EXCEPTION_POINTERS) -> bool {
     let mut written = 0;
     // SAFETY: the stdin pipe handle is owned by the reporter child, which lives in REPORTER for the
     // rest of the process, and `request` and `written` outlive the call.
-    let result = unsafe {
+    let sent = unsafe {
         WriteFile(
             HANDLE(reporter.child.stdin.as_ref().unwrap().as_raw_handle()),
             Some(&request),
@@ -105,10 +125,21 @@ fn dump(exceptions: *const EXCEPTION_POINTERS) -> bool {
         )
         .is_ok()
             && written as usize == request.len()
-            && reporter.wait()
+    };
+    let outcome = if !sent {
+        DumpOutcome::NotStarted
+    } else if reporter.wait() {
+        DumpOutcome::Completed
+    } else {
+        // The helper may have died or been terminated while peer threads stay suspended.
+        DumpOutcome::Aborted
     };
     WRITING.store(0, Ordering::Release);
-    result
+    outcome
+}
+
+fn dump(exceptions: *const EXCEPTION_POINTERS) -> bool {
+    dump_outcome(exceptions) == DumpOutcome::Completed
 }
 unsafe extern "system" fn unhandled(exceptions: *const EXCEPTION_POINTERS) -> i32 {
     dump(exceptions);
@@ -121,6 +152,7 @@ pub fn initialize(directory: &Path) -> Result<()> {
     );
     let directory = directory.join("crashes");
     std::fs::create_dir_all(&directory)?;
+    prune_dumps(&directory);
     // SAFETY: CreateEventW returns a new event handle that nothing else owns.
     let completed =
         unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, false, false, None)?.0) };
@@ -176,10 +208,74 @@ pub fn initialize(directory: &Path) -> Result<()> {
         if let Some(reporter) = REPORTER.get() {
             let _ = std::fs::write(reporter.directory.join("panic.txt"), info.to_string());
         }
-        dump(std::ptr::null());
-        previous(info);
+        if panic_hook_action(dump_outcome(std::ptr::null())) == PanicHookAction::RunPrevious {
+            previous(info);
+        } else {
+            // Peer threads may still be suspended after a timed-out or terminated helper, so
+            // invoking `previous` can deadlock on heap, loader, or stderr locks.
+            // SAFETY: GetCurrentProcess returns the current process pseudo-handle.
+            unsafe {
+                let _ = TerminateProcess(GetCurrentProcess(), 101);
+            }
+            std::process::abort();
+        }
     }));
     Ok(())
+}
+
+/// Crash dumps kept in the crashes directory: the newest few, and none older than the age cap.
+/// Minidumps can hold memory contents, so they do not accumulate without bound on the PC.
+const MAX_DUMPS: usize = 5;
+const MAX_DUMP_AGE: std::time::Duration = std::time::Duration::from_secs(90 * 24 * 60 * 60);
+
+/// Best-effort retention sweep of the crashes directory: deletes `.dmp` files beyond the newest
+/// [`MAX_DUMPS`] or older than [`MAX_DUMP_AGE`]. Never fails startup; reports once what it removed.
+fn prune_dumps(directory: &Path) {
+    let now = std::time::SystemTime::now();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let dumps: Vec<(PathBuf, std::time::SystemTime)> = entries
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "dmp"))
+        .filter_map(|entry| {
+            let modified = entry.metadata().ok()?.modified().ok()?;
+            Some((entry.path(), modified))
+        })
+        .collect();
+    let remove = select_dumps_to_delete(dumps, now);
+    let mut removed = 0;
+    for path in &remove {
+        if std::fs::remove_file(path).is_ok() {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        tracing::warn!(
+            "butterpollo: removed {removed} old crash dump(s) from {}",
+            directory.display()
+        );
+    }
+}
+
+/// Which dumps a sweep removes: every `.dmp` past the newest [`MAX_DUMPS`], and any older than
+/// [`MAX_DUMP_AGE`] at `now`, newest first.
+fn select_dumps_to_delete(
+    mut dumps: Vec<(PathBuf, std::time::SystemTime)>,
+    now: std::time::SystemTime,
+) -> Vec<PathBuf> {
+    dumps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
+    dumps
+        .iter()
+        .enumerate()
+        .filter(|(index, (_, modified))| {
+            *index >= MAX_DUMPS
+                || now
+                    .duration_since(*modified)
+                    .is_ok_and(|age| age > MAX_DUMP_AGE)
+        })
+        .map(|(_, (path, _))| path.clone())
+        .collect()
 }
 
 /// Private helper entry point; stdin and the completion event belong to the host.
@@ -418,6 +514,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn retention_keeps_the_newest_few_and_drops_aged_dumps() {
+        let now = std::time::SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let dump = |name: &str, age: Duration| (PathBuf::from(name), now - age);
+        // Seven fresh dumps: only the two oldest go.
+        let fresh: Vec<_> = (0..7)
+            .map(|i| dump(&format!("fresh{i}.dmp"), day * (i as u32 + 1)))
+            .collect();
+        let mut gone = select_dumps_to_delete(fresh, now);
+        gone.sort();
+        assert_eq!(
+            gone,
+            vec![PathBuf::from("fresh5.dmp"), PathBuf::from("fresh6.dmp")]
+        );
+        // Within the count, anything past the age cap still goes.
+        let aged = vec![dump("today.dmp", day), dump("old.dmp", MAX_DUMP_AGE + day)];
+        assert_eq!(
+            select_dumps_to_delete(aged, now),
+            vec![PathBuf::from("old.dmp")]
+        );
+        // The sweep itself removes files from a real directory, bounded to the cap.
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..7 {
+            std::fs::write(dir.path().join(format!("butterpollo.1.{i}.dmp")), b"MDMP").unwrap();
+        }
+        std::fs::write(dir.path().join("panic.txt"), b"kept").unwrap();
+        prune_dumps(dir.path());
+        let left: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left.len(), 6, "{left:?}");
+        assert!(left.iter().any(|name| name == "panic.txt"), "{left:?}");
+    }
+
     fn report(mode: &str) -> (tempfile::TempDir, Vec<u8>) {
         let directory = tempfile::tempdir().unwrap();
         let mut child = Command::new(std::env::current_exe().unwrap())
@@ -517,5 +650,21 @@ mod tests {
     #[test]
     fn report_does_not_need_the_target_process_heap() {
         report("heap");
+    }
+
+    #[test]
+    fn aborted_dump_skips_previous_panic_hook_to_avoid_suspended_thread_deadlock() {
+        assert_eq!(
+            panic_hook_action(DumpOutcome::NotStarted),
+            PanicHookAction::RunPrevious
+        );
+        assert_eq!(
+            panic_hook_action(DumpOutcome::Completed),
+            PanicHookAction::RunPrevious
+        );
+        assert_eq!(
+            panic_hook_action(DumpOutcome::Aborted),
+            PanicHookAction::TerminateImmediately
+        );
     }
 }

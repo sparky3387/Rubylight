@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shutil
+import socket
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
@@ -13,6 +15,7 @@ try:
 except ImportError:
     pwd = None  # type: ignore[assignment]
 
+from ._compat import shlex_join
 from .config import FLATPAK_APP_ID
 
 CommandRunner = Callable[[Sequence[str], Mapping[str, str], float], subprocess.CompletedProcess[str]]
@@ -71,6 +74,23 @@ def flatpak_cli_env(env: Mapping[str, str] | None = None) -> dict[str, str]:
     return base
 
 
+def _default_socket_connectable(path: str) -> bool:
+    """Whether something accepts connections on the Unix socket at ``path``.
+
+    Socket files outlive their compositor across Desktop/Game Mode switches, so existence
+    alone cannot tell a live gamescope from a stale file.
+    """
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        sock.settimeout(0.1)
+        sock.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
 def build_session_env(
     user_home: Path,
     *,
@@ -80,6 +100,7 @@ def build_session_env(
     is_posix: bool | None = None,
     path_exists: Callable[[str], bool] | None = None,
     path_is_dir: Callable[[str], bool] | None = None,
+    socket_connectable: Callable[[str], bool] | None = None,
 ) -> dict[str, str]:
     """Build a Flatpak-ready user session environment from Decky's service env.
 
@@ -116,25 +137,82 @@ def build_session_env(
         if cur_uid > 0:
             target_uid = cur_uid
 
-    if not env.get("XDG_RUNTIME_DIR") and target_uid is not None and target_uid > 0:
+    # Decky's service runs as root, so its env may carry root's (or a previous mode's)
+    # runtime dir. When the Deck user's own runtime dir exists, it replaces a mismatched
+    # one, and session variables belonging to the old runtime are dropped to be re-derived
+    # below (nightjar#340).
+    if target_uid is not None and target_uid > 0:
         candidate_runtime = f"/run/user/{target_uid}"
-        if is_dir(candidate_runtime):
+        if is_dir(candidate_runtime) and (env.get("XDG_RUNTIME_DIR") or "").strip() != candidate_runtime:
             env["XDG_RUNTIME_DIR"] = candidate_runtime
+            env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            env.pop("WAYLAND_DISPLAY", None)
 
+    connectable = _default_socket_connectable if socket_connectable is None else socket_connectable
     runtime_dir = (env.get("XDG_RUNTIME_DIR") or "").strip()
+    gamescope_name: str | None = None
     if runtime_dir:
         if not env.get("DBUS_SESSION_BUS_ADDRESS"):
             bus_path = f"{runtime_dir}/bus"
             if exists(bus_path):
                 env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_path}"
-        if not env.get("WAYLAND_DISPLAY"):
-            for sock_name in ("gamescope-0", "wayland-0"):
-                if exists(f"{runtime_dir}/{sock_name}"):
-                    env["WAYLAND_DISPLAY"] = sock_name
-                    break
+        # In Game Mode a live gamescope socket means Nightjar must run on gamescope's
+        # Xwayland, like a Steam-launched game, not on a Wayland socket: Flatpak binds and
+        # renames whatever WAYLAND_DISPLAY names to sandbox `wayland-0`, which lands
+        # Nightjar on gamescope's wlserver (or a stale desktop socket) where gamescope
+        # never shows or focuses it (nightjar#340). Hand Flatpak no Wayland display at all
+        # and let the gamescope variables tell Nightjar where it is.
+        for sock_name in ("gamescope-0", "gamescope-1"):
+            if connectable(f"{runtime_dir}/{sock_name}"):
+                gamescope_name = sock_name
+                break
+        if gamescope_name is not None:
+            env["GAMESCOPE_WAYLAND_DISPLAY"] = gamescope_name
+            env["XDG_CURRENT_DESKTOP"] = "gamescope"
+            env["XDG_SESSION_TYPE"] = "x11"
+            env.pop("WAYLAND_DISPLAY", None)
+            # SteamOS runs two Xwaylands: :0 is the Steam UI, the games display is :1
+            # (STEAM_GAME_DISPLAY_0 when Steam set it). Socket *files* outlive their
+            # servers across crashes and mode switches, so displays are trusted only
+            # when something accepts a connection on them.
+            def _x_display_live(display: str) -> bool:
+                number = display[1:] if display.startswith(":") else ""
+                return number.isdigit() and connectable(f"/tmp/.X11-unix/X{number}")
 
-    if not env.get("DISPLAY") and exists("/tmp/.X11-unix/X0"):
-        env["DISPLAY"] = ":0"
+            steam_display = (env.get("STEAM_GAME_DISPLAY_0") or "").strip()
+            if steam_display and _x_display_live(steam_display):
+                env["DISPLAY"] = steam_display
+            elif _x_display_live(":1"):
+                env["DISPLAY"] = ":1"
+            else:
+                env["DISPLAY"] = env.get("DISPLAY") or ":0"
+
+    if gamescope_name is None:
+        # Desktop fallback: drop stale gamescope variables inherited from a previous Game Mode
+        # session so `launch_flatpak` does not disable Wayland (`--nosocket=wayland --socket=x11`).
+        had_gamescope_wayland = bool((env.pop("GAMESCOPE_WAYLAND_DISPLAY", None) or "").strip())
+        was_gamescope_desktop = (env.get("XDG_CURRENT_DESKTOP") or "").strip().lower() == "gamescope"
+        if was_gamescope_desktop:
+            env.pop("XDG_CURRENT_DESKTOP", None)
+        if (env.get("WAYLAND_DISPLAY") or "").strip().startswith("gamescope"):
+            env.pop("WAYLAND_DISPLAY", None)
+
+        wayland_live = bool(runtime_dir) and connectable(f"{runtime_dir}/wayland-0")
+        if runtime_dir and not env.get("WAYLAND_DISPLAY"):
+            if wayland_live or exists(f"{runtime_dir}/wayland-0"):
+                env["WAYLAND_DISPLAY"] = "wayland-0"
+
+        if (
+            (env.get("XDG_SESSION_TYPE") or "").strip().lower() == "x11"
+            and (
+                was_gamescope_desktop
+                or (had_gamescope_wayland and (wayland_live or bool(env.get("WAYLAND_DISPLAY"))))
+            )
+        ):
+            env.pop("XDG_SESSION_TYPE", None)
+
+        if not env.get("DISPLAY") and exists("/tmp/.X11-unix/X0"):
+            env["DISPLAY"] = ":0"
 
     return env
 
@@ -439,6 +517,33 @@ def build_launch_argv(
         else:
             argv.extend(["--host", clean_host])
     return argv
+
+
+def build_steam_shortcut_spec(
+    host_ref: str | None = None,
+    app_ref: str | None = None,
+    *,
+    branch: str | None = None,
+    flatpak_bin: str | None = None,
+    shortcut_name: str = "Nightjar (Decky)",
+) -> dict[str, Any]:
+    """Build Steam non-Steam shortcut fields preserving selected PC/game arguments."""
+    resolved_exe = flatpak_bin or shutil.which("flatpak") or "/usr/bin/flatpak"
+    argv = build_launch_argv(
+        host_ref=host_ref,
+        app_ref=app_ref,
+        branch=branch,
+        flatpak_bin=resolved_exe,
+    )
+    start_dir = os.path.dirname(resolved_exe) or "/usr/bin"
+    return {
+        "shortcut_name": shortcut_name,
+        "exe": resolved_exe,
+        "start_dir": start_dir,
+        "launch_options": shlex_join(argv[1:]),
+        "argv": argv,
+        "command": shlex_join(argv),
+    }
 
 
 def _clean_cli_arg(value: str | None) -> str | None:

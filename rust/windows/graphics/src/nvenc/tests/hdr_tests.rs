@@ -467,6 +467,7 @@ fn static_hdr_frame_fallback_splices_missing_sei_and_obu_on_first_pq_idr_unit_on
         reencoded: false,
         frame_cap_target: None,
         latency: None,
+        ready_at: None,
         presentation: None,
     };
 

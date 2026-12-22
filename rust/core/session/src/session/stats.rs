@@ -41,6 +41,158 @@ pub struct Stats {
     pub pipeline_console: std::sync::Mutex<butterpollo_media_policy::pipeline_rates::Sampler>,
     /// Socket read to injected for ENet input passes, for the `stream timings` line.
     pub input_latency: std::sync::Mutex<butterpollo_input_policy::input_latency::InputLatency>,
+    /// Last admitted client input timestamp per kind, lock-free for `GET /api/rtsp/sessions`.
+    pub last_input: LastInput,
+}
+
+/// Coarse activity category for `last_input_ms_ago` in `GET /api/rtsp/sessions`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputKind {
+    Keyboard,
+    Mouse,
+    Touch,
+    Controller,
+}
+
+impl InputKind {
+    /// Classifies an admitted client input event into its activity bucket, returning `None`
+    /// for connection metadata, periodic telemetry, or continuous IMU sensors (`Arrival`,
+    /// `Battery`, `Haptics`, `SteamAttributes`, `ControllerIdentity`, `Motion`) so an idle
+    /// controller sitting on a desk does not mask inactivity.
+    pub fn of(input: &rubylight_wire::input::Input) -> Option<Self> {
+        use rubylight_wire::input::Input;
+        match input {
+            Input::Keyboard { .. } | Input::Text(_) => Some(Self::Keyboard),
+            Input::Relative { .. }
+            | Input::Absolute { .. }
+            | Input::MouseButton { .. }
+            | Input::Scroll { .. }
+            | Input::Touchpad { .. } => Some(Self::Mouse),
+            Input::Touch { .. } | Input::Pen { .. } => Some(Self::Touch),
+            Input::Controller { .. } | Input::ControllerTouch { .. } => Some(Self::Controller),
+            Input::Arrival { .. }
+            | Input::Motion { .. }
+            | Input::Battery { .. }
+            | Input::Haptics(_)
+            | Input::SteamAttributes(_)
+            | Input::ControllerIdentity(_) => None,
+        }
+    }
+}
+
+/// Lock-free per-kind timestamps of the last admitted client input, stored as
+/// `elapsed_ms_since_session_start + 1` so `0` means no input of that kind has been seen yet.
+/// `controller_active` tracks which controller slots (`0..16`) were last non-neutral so repeated
+/// neutral arrival or idle HID snapshots do not mask inactivity, while genuine releases back to
+/// neutral still record activity.
+#[derive(Default)]
+pub struct LastInput {
+    keyboard: AtomicU64,
+    mouse: AtomicU64,
+    touch: AtomicU64,
+    controller: AtomicU64,
+    controller_active: std::sync::atomic::AtomicU16,
+}
+
+/// Snapshot of milliseconds since the client last sent each input kind, or `None` when none
+/// has been received during the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct LastInputMsAgo {
+    pub keyboard: Option<u64>,
+    pub mouse: Option<u64>,
+    pub touch: Option<u64>,
+    pub controller: Option<u64>,
+}
+
+impl LastInput {
+    fn slot(&self, kind: InputKind) -> &AtomicU64 {
+        match kind {
+            InputKind::Keyboard => &self.keyboard,
+            InputKind::Mouse => &self.mouse,
+            InputKind::Touch => &self.touch,
+            InputKind::Controller => &self.controller,
+        }
+    }
+
+    pub fn record(&self, kind: InputKind, started: Instant, at: Instant) {
+        let elapsed_ms = at
+            .saturating_duration_since(started)
+            .as_millis()
+            .min(u128::from(u64::MAX - 1)) as u64;
+        self.slot(kind).fetch_max(elapsed_ms + 1, Ordering::Relaxed);
+    }
+
+    /// Clears the tracked non-neutral bit for `controller_id` without advancing any timestamp
+    /// (called on host-synthesized disconnect/release or fresh controller arrival).
+    pub fn clear_controller_active(&self, controller_id: u16) {
+        if let Some(bit) = 1u16.checked_shl(u32::from(controller_id)) {
+            self.controller_active.fetch_and(!bit, Ordering::Relaxed);
+        }
+    }
+
+    /// Records an admitted client input event if it represents real user activity.
+    /// Repeated unchanged neutral controller snapshots (such as controller-arrival reports or
+    /// idle Steam Controller HID polls) are suppressed while genuine transitions back to neutral
+    /// still count as controller activity.
+    pub fn record_input(
+        &self,
+        input: &rubylight_wire::input::Input,
+        started: Instant,
+        at: Instant,
+    ) {
+        if let rubylight_wire::input::Input::Arrival { id, .. } = input {
+            // A fresh controller arriving in `id` starts neutral; clear any stale active bit
+            // from an earlier pad disconnected while holding a button so its first neutral
+            // snapshot does not falsely advance `last_input_ms_ago.controller`.
+            self.clear_controller_active(u16::from(*id));
+            return;
+        }
+        if let rubylight_wire::input::Input::Controller {
+            id,
+            buttons,
+            left_trigger,
+            right_trigger,
+            sticks,
+            ..
+        } = input
+        {
+            let non_neutral =
+                *buttons != 0 || *left_trigger != 0 || *right_trigger != 0 || *sticks != [0; 4];
+            let bit = 1u16.checked_shl(u32::from(*id)).unwrap_or(0);
+            if non_neutral {
+                if bit != 0 {
+                    self.controller_active.fetch_or(bit, Ordering::Relaxed);
+                }
+                self.record(InputKind::Controller, started, at);
+            } else if bit != 0 {
+                let prev = self.controller_active.fetch_and(!bit, Ordering::Relaxed);
+                if prev & bit != 0 {
+                    self.record(InputKind::Controller, started, at);
+                }
+            }
+            return;
+        }
+        if let Some(kind) = InputKind::of(input) {
+            self.record(kind, started, at);
+        }
+    }
+
+    pub fn ms_ago(&self, started: Instant, now: Instant) -> LastInputMsAgo {
+        let now_ms = now
+            .saturating_duration_since(started)
+            .as_millis()
+            .min(u128::from(u64::MAX - 1)) as u64;
+        let age = |slot: &AtomicU64| {
+            let stored = slot.load(Ordering::Relaxed);
+            (stored != 0).then(|| now_ms.saturating_sub(stored - 1))
+        };
+        LastInputMsAgo {
+            keyboard: age(&self.keyboard),
+            mouse: age(&self.mouse),
+            touch: age(&self.touch),
+            controller: age(&self.controller),
+        }
+    }
 }
 /// The most published stutter reports kept for [`Stats::stutter_recent`]. They are
 /// kept by age; this bounds a burst of mode changes, which publish between the
@@ -112,22 +264,92 @@ impl Stats {
         }
     }
     /// The stream's stutter report so far: the totals the video thread last
-    /// published, plus the pictures it has not counted yet, copied under the
-    /// stage lock. The medians and the JSON run after both locks are released,
-    /// as [`Performance::window`](butterpollo_media_policy::performance::Performance::window)
+    /// published, plus the pictures it has not counted yet, copied under a
+    /// canonical two-lock boundary (`stutter` before `performance`) so
+    /// [`publish_stutter`](Self::publish_stutter) cannot advance `totals`
+    /// between reading `uncounted_stutter()` and cloning `totals`. The medians
+    /// and the JSON run after both locks are released, as
+    /// [`Performance::window`](butterpollo_media_policy::performance::Performance::window)
     /// sorts after the same lock.
     pub fn stutter_window(&self) -> butterpollo_media_policy::performance::StutterWindow {
+        let stutter = self.stutter.lock().unwrap();
+        let totals = stutter.clone();
         let pictures = self
             .performance
             .lock()
             .unwrap()
             .uncounted_stutter()
             .collect();
-        let totals = self.stutter.lock().unwrap().clone();
+        drop(stutter);
         butterpollo_media_policy::performance::StutterWindow::new(totals, pictures)
+    }
+
+    /// Reads live atomic counters into a [`rubylight_native_api::mcp_ipc::TelemetrySnapshot`]
+    /// without acquiring any encode, send, or stats mutex.
+    pub fn mcp_snapshot(
+        &self,
+        codec: &str,
+        bitrate_kbps: u32,
+        chroma_444: bool,
+        hdr: bool,
+    ) -> rubylight_native_api::mcp_ipc::TelemetrySnapshot {
+        let started = Instant::now();
+        let frames = self.frames.load(Ordering::Relaxed);
+        let packets = self.packets.load(Ordering::Relaxed);
+        let bytes = self.bytes.load(Ordering::Relaxed);
+        let idr_requests = self.idr_requests.load(Ordering::Relaxed);
+        let frames_lost_on_send = self.frames_lost_on_send.load(Ordering::Relaxed);
+        let frames_replaced = self.frames_replaced.load(Ordering::Relaxed);
+        let encode_ms = self.latency_us.load(Ordering::Relaxed) as f64 / 1_000.0;
+        let pipeline = self.pipeline.counts(frames);
+        let attempted = pipeline.output.saturating_add(frames_lost_on_send);
+        let packet_loss_pct = if attempted == 0 {
+            0.0
+        } else {
+            (frames_lost_on_send as f64 * 100.0) / (attempted as f64)
+        };
+        let elapsed_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        rubylight_native_api::mcp_ipc::TelemetrySnapshot {
+            frames,
+            packets,
+            bytes,
+            idr_requests,
+            frames_lost_on_send,
+            frames_replaced,
+            fps: 0.0,
+            capture_ms: 0.0,
+            encode_ms,
+            network_ms: 0.0,
+            decode_ms: 0.0,
+            present_ms: 0.0,
+            pacing_variance_ms: 0.0,
+            jitter_buffer_ms: 0.0,
+            packet_loss_pct,
+            bitrate_kbps,
+            codec: codec.to_owned(),
+            chroma_444,
+            hdr,
+            mcp_idle_overhead_us: elapsed_us,
+        }
     }
 }
 impl<P, A> Session<P, A> {
+    /// Records the timestamp of an admitted client input event without taking any lock.
+    pub fn note_input(&self, input: &rubylight_wire::input::Input, at: Instant) {
+        self.stats.last_input.record_input(input, self.started, at);
+    }
+
+    /// Clears a controller slot's tracked active state on host-synthesized disconnect/release
+    /// without advancing `last_input_ms_ago`.
+    pub fn clear_controller_active(&self, controller_id: u16) {
+        self.stats.last_input.clear_controller_active(controller_id);
+    }
+
+    /// Milliseconds since each kind of client input was last admitted, or `None` if never seen.
+    pub fn last_input_ms_ago(&self) -> LastInputMsAgo {
+        self.stats.last_input.ms_ago(self.started, Instant::now())
+    }
+
     /// Notes a new picture whose last packet was just handed to the socket: for a client
     /// that asked for host timing (0x5536) and for the host-side record. `rtp_timestamp` is
     /// the picture's RTP timestamp on the wire and `epoch` the media clock's start.
@@ -213,7 +435,12 @@ impl<P, A> Session<P, A> {
             .stutter_since(&stutter, STUTTER_RECENT, Instant::now())
             .snapshot();
         let stutter = stutter.snapshot();
-        serde_json::json!({"warnings":warnings,"encoder":*self.encoder.read().unwrap(),"uuid":self.launch.client.uuid,"device_name":self.launch.client.name,"width":width,"height":height,"display_width":requested.width,"display_height":requested.height,"fps":fps,"requested_fps":requested_fps,"video_format":self.config.codec,"hdr":self.hdr_active(),"vrr":self.config.vrr_low_latency,"encoder_bitrate_kbps":self.bitrate.load(Ordering::Relaxed),"link_rate":self.link_rate_snapshot(),"congestion":self.congestion_snapshot(),"packet_pacing":self.automatic_pacing.lock().unwrap().snapshot(),"fec_percent":self.fec_percent(),"pyrowave_minimum_kbps":(self.config.codec == 3).then(|| butterpollo_media_policy::link_rate::pyrowave_floor_kbps(&self.config)),"pyrowave_recommended_kbps":(self.config.codec == 3).then(|| butterpollo_media_policy::link_rate::pyrowave_recommended_kbps(&self.config)),"audio_channels":self.config.audio_channels,"state":if self.stopping(){"STOPPING"}else{"RUNNING"},"frames_sent":self.stats.frames.load(Ordering::Relaxed),"frames_replaced":self.stats.frames_replaced.load(Ordering::Relaxed),"packets_sent":self.stats.packets.load(Ordering::Relaxed),"bytes_sent":self.stats.bytes.load(Ordering::Relaxed),"idr_requests":self.stats.idr_requests.load(Ordering::Relaxed),"reference_invalidations":self.stats.reference_invalidations.load(Ordering::Relaxed),"send_loss_recoveries":self.stats.send_loss_recoveries.load(Ordering::Relaxed),"frames_lost_on_send":self.stats.frames_lost_on_send.load(Ordering::Relaxed),"keyframes_past_fec":self.stats.keyframes_past_fec.load(Ordering::Relaxed),"slice_delivery_overflows":self.stats.slice_delivery_overflows.load(Ordering::Relaxed),"encode_latency_ms":self.stats.latency_us.load(Ordering::Relaxed) as f64/1000.,"performance":performance,"stutter":stutter,"stutter_recent":stutter_recent,"pipeline_rates":self.console_pipeline_rates(),"uptime_seconds":self.started.elapsed().as_secs_f64(),"role":self.launch.role,"guest":self.launch.guest()})
+        let mut session = serde_json::json!({"warnings":warnings,"encoder":*self.encoder.read().unwrap(),"uuid":self.launch.client.uuid,"device_name":self.launch.client.name,"width":width,"height":height,"display_width":requested.width,"display_height":requested.height,"fps":fps,"requested_fps":requested_fps,"video_format":self.config.codec,"hdr":self.hdr_active(),"vrr":self.config.vrr_low_latency,"encoder_bitrate_kbps":self.bitrate.load(Ordering::Relaxed),"link_rate":self.link_rate_snapshot(),"congestion":self.congestion_snapshot(),"packet_pacing":self.automatic_pacing.lock().unwrap().snapshot(),"fec_percent":self.fec_percent(),"pyrowave_minimum_kbps":(self.config.codec == 3).then(|| butterpollo_media_policy::link_rate::pyrowave_floor_kbps(&self.config)),"pyrowave_recommended_kbps":(self.config.codec == 3).then(|| butterpollo_media_policy::link_rate::pyrowave_recommended_kbps(&self.config)),"audio_channels":self.config.audio_channels,"state":if self.stopping(){"STOPPING"}else{"RUNNING"},"frames_sent":self.stats.frames.load(Ordering::Relaxed),"frames_replaced":self.stats.frames_replaced.load(Ordering::Relaxed),"packets_sent":self.stats.packets.load(Ordering::Relaxed),"bytes_sent":self.stats.bytes.load(Ordering::Relaxed),"idr_requests":self.stats.idr_requests.load(Ordering::Relaxed),"reference_invalidations":self.stats.reference_invalidations.load(Ordering::Relaxed),"send_loss_recoveries":self.stats.send_loss_recoveries.load(Ordering::Relaxed),"frames_lost_on_send":self.stats.frames_lost_on_send.load(Ordering::Relaxed),"keyframes_past_fec":self.stats.keyframes_past_fec.load(Ordering::Relaxed),"slice_delivery_overflows":self.stats.slice_delivery_overflows.load(Ordering::Relaxed),"encode_latency_ms":self.stats.latency_us.load(Ordering::Relaxed) as f64/1000.,"performance":performance,"stutter":stutter,"stutter_recent":stutter_recent,"pipeline_rates":self.console_pipeline_rates(),"uptime_seconds":self.started.elapsed().as_secs_f64(),"role":self.launch.role,"guest":self.launch.guest()});
+        // Beside the macro: one more key passes `json!`'s recursion limit.
+        session["chroma"] = self.config.chroma().into();
+        session["bit_depth"] = self.config.bit_depth().into();
+        session["last_input_ms_ago"] = serde_json::to_value(self.last_input_ms_ago()).unwrap();
+        session
     }
 }
 
@@ -287,5 +514,445 @@ mod tests {
         );
         assert!(recent.pictures() > 0 && recent.pictures() < totals.report().pictures());
         assert!(stats.stutter_history.lock().unwrap().len() < STUTTER_HISTORY);
+    }
+
+    #[test]
+    fn stutter_window_never_double_counts_across_publish_stutter() {
+        use butterpollo_media_policy::performance::Stamps;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU64, Ordering},
+        };
+
+        let stats = Arc::new(Stats::default());
+        let period = Duration::from_millis(8);
+        let start = Instant::now();
+        let make_stamps = |at: Instant| Stamps {
+            presented: at,
+            detected: at,
+            acquired: at + Duration::from_micros(1_000),
+            published: at + Duration::from_micros(1_020),
+            claimed: at + Duration::from_micros(1_025),
+            submitted: at + Duration::from_micros(1_325),
+            ready: at + Duration::from_micros(1_325),
+            encoded: at + Duration::from_micros(5_325),
+            packetized: at + Duration::from_micros(5_335),
+            prepared: at + Duration::from_micros(5_375),
+            first_sent: at + Duration::from_micros(5_425),
+            last_sent: at + Duration::from_micros(5_925),
+            streamed: None,
+        };
+
+        let recorded = Arc::new(AtomicU64::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_stats = stats.clone();
+        let writer_recorded = recorded.clone();
+        let writer_done = done.clone();
+        let writer = std::thread::spawn(move || {
+            let mut totals = Totals::default();
+            for batch in 0..200u64 {
+                {
+                    let mut perf = writer_stats.performance.lock().unwrap();
+                    for frame in 0..12u64 {
+                        let at = start + Duration::from_millis(batch * 20 + frame);
+                        perf.record_stages(&make_stamps(at), 0);
+                        writer_recorded.fetch_add(1, Ordering::Release);
+                    }
+                }
+                let pictures = writer_stats.performance.lock().unwrap().advance_stutter();
+                if let Some(pictures) = pictures {
+                    totals.add(&pictures, period);
+                    writer_stats.publish_stutter(&totals);
+                }
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        let mut max_seen = 0u64;
+        while !done.load(Ordering::Acquire) {
+            let seen = stats.stutter_window().report(period).pictures();
+            let upper_after = recorded.load(Ordering::Acquire);
+            assert!(
+                seen <= upper_after,
+                "stutter_window double-counted pictures: seen={seen}, upper_after={upper_after}"
+            );
+            max_seen = max_seen.max(seen);
+            std::thread::yield_now();
+        }
+        writer.join().unwrap();
+        let final_pictures = stats.stutter_window().report(period).pictures();
+        assert_eq!(final_pictures, recorded.load(Ordering::Acquire));
+        assert!(max_seen <= final_pictures);
+    }
+
+    #[test]
+    fn mcp_snapshot_reads_atomics_without_taking_stats_locks() {
+        let stats = Stats::default();
+        stats.frames.store(120, Ordering::Relaxed);
+        stats.packets.store(960, Ordering::Relaxed);
+        stats.bytes.store(2_400_000, Ordering::Relaxed);
+        stats.idr_requests.store(4, Ordering::Relaxed);
+        stats.frames_lost_on_send.store(3, Ordering::Relaxed);
+        stats.frames_replaced.store(7, Ordering::Relaxed);
+        stats.latency_us.store(3_250, Ordering::Relaxed);
+        stats.pipeline.captured(118, 125);
+        stats.pipeline.submitted(false);
+
+        // Hold every mutex on Stats while taking the snapshot to prove it is lock-free.
+        let _perf = stats.performance.lock().unwrap();
+        let _stutter = stats.stutter.lock().unwrap();
+        let _history = stats.stutter_history.lock().unwrap();
+        let _pipeline_console = stats.pipeline_console.lock().unwrap();
+        let _input_latency = stats.input_latency.lock().unwrap();
+
+        let snap = stats.mcp_snapshot("hevc", 45_000, true, false);
+        assert_eq!(snap.frames, 120);
+        assert_eq!(snap.packets, 960);
+        assert_eq!(snap.bytes, 2_400_000);
+        assert_eq!(snap.idr_requests, 4);
+        assert_eq!(snap.frames_lost_on_send, 3);
+        assert_eq!(snap.frames_replaced, 7);
+        assert!((snap.encode_ms - 3.25).abs() < 1e-6);
+        let expected_loss = (3.0 * 100.0) / 123.0;
+        assert!((snap.packet_loss_pct - expected_loss).abs() < 1e-6);
+        assert_eq!(snap.bitrate_kbps, 45_000);
+        assert_eq!(snap.codec, "hevc");
+        assert!(snap.chroma_444);
+        assert!(!snap.hdr);
+    }
+
+    #[test]
+    fn last_input_classifies_user_activity_and_ignores_telemetry_lock_free() {
+        use rubylight_wire::input::{Contact, Input};
+
+        assert_eq!(
+            InputKind::of(&Input::Keyboard {
+                key: 0x41,
+                modifiers: 0,
+                flags: 0,
+                down: true,
+            }),
+            Some(InputKind::Keyboard)
+        );
+        assert_eq!(
+            InputKind::of(&Input::Text("hi".into())),
+            Some(InputKind::Keyboard)
+        );
+        assert_eq!(
+            InputKind::of(&Input::Relative { x: 1, y: -1 }),
+            Some(InputKind::Mouse)
+        );
+        assert_eq!(
+            InputKind::of(&Input::Absolute {
+                x: 10,
+                y: 20,
+                width: 1920,
+                height: 1080,
+            }),
+            Some(InputKind::Mouse)
+        );
+        assert_eq!(
+            InputKind::of(&Input::MouseButton {
+                button: 1,
+                down: true,
+            }),
+            Some(InputKind::Mouse)
+        );
+        assert_eq!(
+            InputKind::of(&Input::Scroll {
+                amount: 120,
+                horizontal: false,
+            }),
+            Some(InputKind::Mouse)
+        );
+        assert_eq!(
+            InputKind::of(&Input::Touchpad {
+                frame: true,
+                buttons: 0,
+                width_mm: 100,
+                height_mm: 60,
+                contacts: [Contact {
+                    event: 0,
+                    id: 0,
+                    x: 0.0,
+                    y: 0.0,
+                }; rubylight_wire::input::MAX_CONTACTS],
+                contacts_len: 0,
+            }),
+            Some(InputKind::Mouse)
+        );
+        assert_eq!(
+            InputKind::of(&Input::Touch {
+                event: 1,
+                id: 1,
+                x: 0.5,
+                y: 0.5,
+                pressure: 1.0,
+                major: 0.0,
+                minor: 0.0,
+                rotation: 0,
+            }),
+            Some(InputKind::Touch)
+        );
+        assert_eq!(
+            InputKind::of(&Input::Pen {
+                event: 1,
+                tool: 1,
+                buttons: 0,
+                x: 0.5,
+                y: 0.5,
+                pressure: 1.0,
+                rotation: 0,
+                tilt: 0,
+                roll: u16::MAX,
+            }),
+            Some(InputKind::Touch)
+        );
+        assert_eq!(
+            InputKind::of(&Input::Controller {
+                id: 0,
+                active: 1,
+                buttons: 0x1000,
+                left_trigger: 0,
+                right_trigger: 0,
+                sticks: [0; 4],
+            }),
+            Some(InputKind::Controller)
+        );
+        assert_eq!(
+            InputKind::of(&Input::ControllerTouch {
+                id: 0,
+                event: 1,
+                touchpad: 0,
+                pointer: 1,
+                x: 0.5,
+                y: 0.5,
+                pressure: 1.0,
+            }),
+            Some(InputKind::Controller)
+        );
+        for non_activity in [
+            Input::Arrival {
+                id: 0,
+                kind: 1,
+                capabilities: 0,
+                buttons: 0,
+            },
+            Input::Motion {
+                id: 0,
+                kind: 1,
+                xyz: [0.0, -9.81, 0.0],
+            },
+            Input::Battery {
+                id: 0,
+                state: 1,
+                percent: 90,
+            },
+            Input::Haptics(true),
+        ] {
+            assert_eq!(InputKind::of(&non_activity), None);
+        }
+
+        let stats = Stats::default();
+        let started = Instant::now();
+        // Hold every mutex on Stats to prove last_input recording and reads are lock-free.
+        let _perf = stats.performance.lock().unwrap();
+        let _stutter = stats.stutter.lock().unwrap();
+        let _history = stats.stutter_history.lock().unwrap();
+        let _pipeline_console = stats.pipeline_console.lock().unwrap();
+        let _input_latency = stats.input_latency.lock().unwrap();
+
+        assert_eq!(
+            stats.last_input.ms_ago(started, started),
+            LastInputMsAgo {
+                keyboard: None,
+                mouse: None,
+                touch: None,
+                controller: None,
+            }
+        );
+        // Input at millisecond 0 is distinguished from never-received (None).
+        stats
+            .last_input
+            .record(InputKind::Keyboard, started, started);
+        stats.last_input.record(
+            InputKind::Mouse,
+            started,
+            started + Duration::from_millis(860),
+        );
+        stats.last_input.record(
+            InputKind::Controller,
+            started,
+            started + Duration::from_millis(1115),
+        );
+        // An older timestamp must not move the recorded instant backwards.
+        stats.last_input.record(
+            InputKind::Controller,
+            started,
+            started + Duration::from_millis(500),
+        );
+
+        let snap = stats
+            .last_input
+            .ms_ago(started, started + Duration::from_millis(1200));
+        assert_eq!(
+            snap,
+            LastInputMsAgo {
+                keyboard: Some(1200),
+                mouse: Some(340),
+                touch: None,
+                controller: Some(85),
+            }
+        );
+        let json = serde_json::to_value(snap).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "keyboard": 1200,
+                "mouse": 340,
+                "touch": null,
+                "controller": 85
+            })
+        );
+        // A reader sampling `now` slightly before a concurrent writer's stamp saturates at 0.
+        assert_eq!(
+            stats
+                .last_input
+                .ms_ago(started, started + Duration::from_millis(1000))
+                .controller,
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn repeated_neutral_controller_snapshots_do_not_mask_inactivity() {
+        use rubylight_wire::input::Input;
+
+        let stats = Stats::default();
+        let started = Instant::now();
+        let neutral = |id: u16| Input::Controller {
+            id,
+            active: 0b11,
+            buttons: 0,
+            left_trigger: 0,
+            right_trigger: 0,
+            sticks: [0; 4],
+        };
+        let pressed = |id: u16| Input::Controller {
+            id,
+            active: 0b11,
+            buttons: 0x1000,
+            left_trigger: 0,
+            right_trigger: 0,
+            sticks: [0; 4],
+        };
+
+        // Arrival + repeated neutral reports leave controller activity unset (None).
+        stats.last_input.record_input(
+            &Input::Arrival {
+                id: 0,
+                kind: 1,
+                capabilities: 0,
+                buttons: 0,
+            },
+            started,
+            started + Duration::from_millis(50),
+        );
+        stats
+            .last_input
+            .record_input(&neutral(0), started, started + Duration::from_millis(100));
+        stats
+            .last_input
+            .record_input(&neutral(0), started, started + Duration::from_millis(500));
+        assert_eq!(
+            stats
+                .last_input
+                .ms_ago(started, started + Duration::from_millis(600))
+                .controller,
+            None
+        );
+
+        // A real press records activity; a neutral report on another already-idle slot does not.
+        stats
+            .last_input
+            .record_input(&pressed(0), started, started + Duration::from_millis(700));
+        stats
+            .last_input
+            .record_input(&neutral(1), started, started + Duration::from_millis(800));
+        assert_eq!(
+            stats
+                .last_input
+                .ms_ago(started, started + Duration::from_millis(900))
+                .controller,
+            Some(200)
+        );
+
+        // Releasing slot 0 back to neutral is genuine user input and advances the timestamp.
+        stats
+            .last_input
+            .record_input(&neutral(0), started, started + Duration::from_millis(1000));
+        assert_eq!(
+            stats
+                .last_input
+                .ms_ago(started, started + Duration::from_millis(1050))
+                .controller,
+            Some(50)
+        );
+
+        // Subsequent idle neutral polls on slot 0 do not keep resetting inactivity.
+        stats
+            .last_input
+            .record_input(&neutral(0), started, started + Duration::from_millis(1500));
+        stats
+            .last_input
+            .record_input(&neutral(0), started, started + Duration::from_millis(2000));
+        assert_eq!(
+            stats
+                .last_input
+                .ms_ago(started, started + Duration::from_millis(2100))
+                .controller,
+            Some(1100)
+        );
+
+        // Slot reuse after disconnecting while held: clearing on disconnect or fresh arrival
+        // must not advance the timestamp, and the new idle pad's neutral snapshot stays ignored.
+        stats
+            .last_input
+            .record_input(&pressed(0), started, started + Duration::from_millis(2200));
+        stats.last_input.clear_controller_active(0);
+        stats
+            .last_input
+            .record_input(&neutral(0), started, started + Duration::from_millis(2500));
+        assert_eq!(
+            stats
+                .last_input
+                .ms_ago(started, started + Duration::from_millis(2600))
+                .controller,
+            Some(400)
+        );
+        // Same via Moonlight arrival without an explicit clear_controller_active call.
+        stats
+            .last_input
+            .record_input(&pressed(0), started, started + Duration::from_millis(2700));
+        stats.last_input.record_input(
+            &Input::Arrival {
+                id: 0,
+                kind: 1,
+                capabilities: 0,
+                buttons: 0,
+            },
+            started,
+            started + Duration::from_millis(2800),
+        );
+        stats
+            .last_input
+            .record_input(&neutral(0), started, started + Duration::from_millis(2900));
+        assert_eq!(
+            stats
+                .last_input
+                .ms_ago(started, started + Duration::from_millis(3000))
+                .controller,
+            Some(300)
+        );
     }
 }

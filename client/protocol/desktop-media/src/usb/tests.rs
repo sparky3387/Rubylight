@@ -11,6 +11,26 @@ use super::libusb::*;
 use super::*;
 
 #[test]
+fn a_device_the_helper_has_stays_in_the_list_though_libusb_leaves_it_out() {
+    use crate::usb_macos::Node;
+    let node = |pid: u16, location: u32, name: Option<&str>| Node { vid: 0x044f, pid, location, name: name.map(str::to_owned) };
+    let nodes = [node(0xb10a, 0x0113_2000, Some("Thrustmaster T.16000M")), node(0xb687, 0x0113_4000, Some("A keyboard")), node(0x0001, 0x0100_0000, None)];
+    let listed = [Local { busid: "1-1.3.4".into(), vid: 0x044f, pid: 0xb687, name: "A keyboard".into(), blocked: None, kernel: false, usbipd: UsbipdOffer::None }];
+    let stick = |name: &str| Local { busid: "1-1.3.2".into(), vid: 0x044f, pid: 0xb10a, name: name.into(), blocked: None, kernel: false, usbipd: UsbipdOffer::None };
+    // The helper has the stick: macOS hands Nightjar no handle to it, so libusb lists the
+    // keyboard alone. The stick's row comes from macOS's registry, where the helper found it.
+    assert_eq!(held_by_helper(&nodes, &["1-1.3.2".to_owned()], &listed), [stick("Thrustmaster T.16000M")]);
+    // One libusb does list is not there twice, however often it is held.
+    assert_eq!(held_by_helper(&nodes, &["1-1.3.4".to_owned(), "1-1.3.2".to_owned(), "1-1.3.2".to_owned()], &listed), [stick("Thrustmaster T.16000M")]);
+    // Nothing the helper does not have is added: another program's device stays as libusb has it.
+    assert_eq!(held_by_helper(&nodes, &[], &listed), []);
+    // Unplugged while the helper had it: macOS no longer has it either.
+    assert_eq!(held_by_helper(&nodes[1..], &["1-1.3.2".to_owned()], &listed), []);
+    // One that reported no name is called as the list calls any such device.
+    assert_eq!(held_by_helper(&[node(0xb10a, 0x0113_2000, None)], &["1-1.3.2".to_owned()], &listed), [stick("USB device 044f:b10a")]);
+}
+
+#[test]
 fn busids_follow_linux() {
     assert_eq!(busid(1, &[2]), "1-2");
     assert_eq!(busid(3, &[1, 4, 2]), "3-1.4.2");
@@ -71,20 +91,20 @@ fn automatic_devices_attach_once_per_plug_in_on_any_port_and_retry_failures() {
     let local = [puck.clone(), receiver, tablet];
     let t0 = Instant::now();
     // Only the listed one that can be forwarded; not the unlisted tablet or the blocked receiver.
-    assert_eq!(auto_due(&local, &auto, &[], |_| false, &mut tried, t0), vec![(puck.clone(), Route::Direct)]);
+    assert_eq!(auto_due(&local, &auto, &[], &[], |_| false, &mut tried, t0), vec![(puck.clone(), Route::Direct)]);
     // Not again while it stays plugged in and attach succeeded / was user-detached.
-    assert!(auto_due(&local, &auto, &[], |_| false, &mut tried, t0 + Duration::from_secs(30)).is_empty());
+    assert!(auto_due(&local, &auto, &[], &[], |_| false, &mut tried, t0 + Duration::from_secs(30)).is_empty());
     // Failed automatic attach retries after cooldown while staying plugged in.
     tried.insert("1-2".into(), Some(t0 + Duration::from_secs(10)));
-    assert!(auto_due(&local, &auto, &[], |_| false, &mut tried, t0 + Duration::from_secs(5)).is_empty());
-    assert_eq!(auto_due(&local, &auto, &[], |_| false, &mut tried, t0 + Duration::from_secs(10)), vec![(puck, Route::Direct)]);
+    assert!(auto_due(&local, &auto, &[], &[], |_| false, &mut tried, t0 + Duration::from_secs(5)).is_empty());
+    assert_eq!(auto_due(&local, &auto, &[], &[], |_| false, &mut tried, t0 + Duration::from_secs(10)), vec![(puck, Route::Direct)]);
     // Unplugged, then plugged into another port: attached again immediately.
-    assert!(auto_due(&[], &auto, &[], |_| false, &mut tried, t0).is_empty());
+    assert!(auto_due(&[], &auto, &[], &[], |_| false, &mut tried, t0).is_empty());
     let moved = plugged("2-1", 0x28de, 0x1304, None);
-    assert_eq!(auto_due(std::slice::from_ref(&moved), &auto, &[], |_| false, &mut tried, t0), vec![(moved.clone(), Route::Direct)]);
+    assert_eq!(auto_due(std::slice::from_ref(&moved), &auto, &[], &[], |_| false, &mut tried, t0), vec![(moved.clone(), Route::Direct)]);
     // One the user attached already is left alone.
     let mut fresh = HashMap::new();
-    assert!(auto_due(&[moved], &auto, &[], |busid| busid == "2-1", &mut fresh, t0).is_empty());
+    assert!(auto_due(&[moved], &auto, &[], &[], |busid| busid == "2-1", &mut fresh, t0).is_empty());
 }
 
 #[test]
@@ -114,11 +134,11 @@ fn a_cancelled_password_prompt_stops_the_automatic_attach_until_the_user_acts() 
     let puck = plugged("1-2", 0x28de, 0x1304, None);
     let mut tried = HashMap::new();
     let local = [deck.clone(), puck.clone()];
-    assert_eq!(auto_due(&local, &auto, &hushed, |_| false, &mut tried, Instant::now()), vec![(puck, Route::Direct)], "other devices still attach");
-    assert!(auto_due(&[plugged("4-2", 0x28de, 0x1205, None)], &auto, &hushed, |_| false, &mut HashMap::new(), Instant::now()).is_empty());
+    assert_eq!(auto_due(&local, &auto, &[], &hushed, |_| false, &mut tried, Instant::now()), vec![(puck, Route::Direct)], "other devices still attach");
+    assert!(auto_due(&[plugged("4-2", 0x28de, 0x1205, None)], &auto, &[], &hushed, |_| false, &mut HashMap::new(), Instant::now()).is_empty());
     // A user action (Attach, or Automatic ticked again) takes it off the list.
     quiet.lock().unwrap().retain(|k| *k != auto_key(deck.vid, deck.pid));
-    assert_eq!(auto_due(std::slice::from_ref(&deck), &auto, &quiet.lock().unwrap(), |_| false, &mut HashMap::new(), Instant::now()), vec![(deck, Route::Direct)]);
+    assert_eq!(auto_due(std::slice::from_ref(&deck), &auto, &[], &quiet.lock().unwrap(), |_| false, &mut HashMap::new(), Instant::now()), vec![(deck, Route::Direct)]);
 }
 
 #[test]
@@ -590,6 +610,7 @@ fn winusb_port_reset_restores_alt_zero_endpoints_and_resets_streams() {
     struct FakePortReset {
         log: Mutex<Vec<String>>,
         fail_alt: bool,
+        current_alt_zero: bool,
     }
     impl WinUsbPortReset for FakePortReset {
         fn reset_pipe(&self, interface: u8, endpoint: u8) -> Result<(), i32> {
@@ -599,6 +620,9 @@ fn winusb_port_reset_restores_alt_zero_endpoints_and_resets_streams() {
         fn set_alt(&self, interface: u8, setting: u8) -> Result<(), i32> {
             self.log.lock().unwrap().push(format!("set_alt({interface},{setting})"));
             if self.fail_alt { Err(wire::EPIPE) } else { Ok(()) }
+        }
+        fn current_alt(&self, _interface: u8) -> Option<u8> {
+            self.current_alt_zero.then_some(0)
         }
     }
 
@@ -610,14 +634,14 @@ fn winusb_port_reset_restores_alt_zero_endpoints_and_resets_streams() {
             (0x81, EndpointInfo { interface: 1, max_packet: 512, max_bytes_per_interval: 1024 }),
             (0x02, EndpointInfo { interface: 1, max_packet: 512, max_bytes_per_interval: 512 }),
         ]),
-        alt_endpoints: HashMap::from([((0, 0), alt0.clone()), ((1, 0), vec![]), ((1, 1), alt1)]),
+        alt_endpoints: HashMap::from([((0, 0), alt0.clone()), ((1, 0), vec![]), ((1, 1), alt1.clone())]),
     }));
     let stream = Arc::new(Mutex::new(IsoEndpointState::default()));
     let streams = Mutex::new(HashMap::from([(0x81u8, stream.clone())]));
     let _ = super::winusb::iso_coord::submit_pipelined(&stream, |_| Ok(())).unwrap();
     assert!(stream.lock().unwrap().is_streaming());
 
-    let fake = FakePortReset { log: Mutex::new(Vec::new()), fail_alt: false };
+    let fake = FakePortReset { log: Mutex::new(Vec::new()), fail_alt: false, current_alt_zero: false };
     let reply = winusb_reset_port(&fake, &resettable, &streams);
     assert_eq!(reply.status, 0);
     assert!(!stream.lock().unwrap().is_streaming(), "iso stream cleared on port reset");
@@ -628,9 +652,42 @@ fn winusb_port_reset_restores_alt_zero_endpoints_and_resets_streams() {
         assert!(!endpoints.contains_key(&0x02), "alt > 0 endpoint removed after port reset");
     }
     let log = fake.log.lock().unwrap();
-    assert!(log.contains(&"set_alt(0,0)".to_owned()) && log.contains(&"set_alt(1,0)".to_owned()));
+    assert!(!log.contains(&"set_alt(0,0)".to_owned()), "alt-0-only interface skips set_alt");
+    assert!(log.contains(&"set_alt(1,0)".to_owned()));
 
-    let fail = FakePortReset { log: Mutex::new(Vec::new()), fail_alt: true };
+    // Already at alt 0 via `current_alt` also skips `set_alt`.
+    let already0 = FakePortReset { log: Mutex::new(Vec::new()), fail_alt: false, current_alt_zero: true };
+    assert_eq!(winusb_reset_port(&already0, &resettable, &streams).status, 0);
+    assert!(already0.log.lock().unwrap().iter().all(|entry| !entry.starts_with("set_alt(")));
+
+    // Partial failure: interface 1 fails `set_alt`, interface 0 (already alt 0) still stays valid,
+    // and interface 2's successful switch updates its endpoints before returning `EPIPE`.
+    struct PartialFailReset;
+    impl WinUsbPortReset for PartialFailReset {
+        fn reset_pipe(&self, _interface: u8, _endpoint: u8) -> Result<(), i32> { Ok(()) }
+        fn set_alt(&self, interface: u8, _setting: u8) -> Result<(), i32> {
+            if interface == 1 { Err(wire::EPIPE) } else { Ok(()) }
+        }
+    }
+    let partial_state = Arc::new(Mutex::new(ResettableState {
+        interfaces: vec![1, 2],
+        endpoints: HashMap::from([
+            (0x81, EndpointInfo { interface: 1, max_packet: 512, max_bytes_per_interval: 1024 }),
+            (0x02, EndpointInfo { interface: 2, max_packet: 512, max_bytes_per_interval: 512 }),
+        ]),
+        alt_endpoints: HashMap::from([
+            ((1, 0), vec![]),
+            ((1, 1), vec![(0x81, 512, 1024)]),
+            ((2, 0), vec![(0x02, 64, 64)]),
+            ((2, 1), vec![(0x02, 512, 512)]),
+        ]),
+    }));
+    assert_eq!(winusb_reset_port(&PartialFailReset, &partial_state, &streams).status, wire::EPIPE);
+    let p_guard = partial_state.lock().unwrap();
+    assert_eq!(p_guard.endpoints.get(&0x81).map(|e| e.interface), Some(1));
+    assert_eq!(p_guard.endpoints.get(&0x02).map(|e| e.max_packet), Some(64));
+
+    let fail = FakePortReset { log: Mutex::new(Vec::new()), fail_alt: true, current_alt_zero: false };
     assert_eq!(winusb_reset_port(&fail, &resettable, &streams).status, wire::EPIPE);
 }
 
@@ -714,7 +771,7 @@ fn the_automatic_attach_never_asks_for_the_password_and_leaves_the_device_to_the
     let auto = vec![auto_key(0x046d, 0x0825)];
     let mut tried = HashMap::from([("2-3".to_owned(), Some(Instant::now()))]);
     let later = Instant::now() + Duration::from_secs(60);
-    assert!(auto_due(std::slice::from_ref(&webcam), &auto, &quiet.lock().unwrap(), |_| false, &mut tried, later).is_empty());
+    assert!(auto_due(std::slice::from_ref(&webcam), &auto, &[], &quiet.lock().unwrap(), |_| false, &mut tried, later).is_empty());
     // Other answers on the automatic path stay with the retry cooldown, unhushed.
     let calm = Mutex::new(Vec::new());
     let busy = hushed_on_password_failure(&calm, &webcam, || open_or_kernel::<&str>(Err(rusb::Error::Busy), true, no_prompt));
@@ -740,7 +797,7 @@ fn the_automatic_attach_never_takes_a_device_to_the_kernel_server_behind_the_pas
     // Unplugged and plugged in again, past the cooldown: still left to the user.
     let auto = vec![auto_key(0x046d, 0x085e)];
     let later = Instant::now() + Duration::from_secs(60);
-    assert!(auto_due(std::slice::from_ref(&webcam), &auto, &quiet.lock().unwrap(), |_| false, &mut HashMap::new(), later).is_empty());
+    assert!(auto_due(std::slice::from_ref(&webcam), &auto, &[], &quiet.lock().unwrap(), |_| false, &mut HashMap::new(), later).is_empty());
     // By hand the server takes it, behind its prompt.
     let calm = Mutex::new(Vec::new());
     assert_eq!(hushed_on_password_failure(&calm, &webcam, || kernel_by_hand(false, || Ok("kernel"))), Ok("kernel"));
@@ -777,10 +834,11 @@ fn the_automatic_attach_uses_kernel_server_when_polkit_allows_without_password()
     assert_eq!(*quiet.lock().unwrap(), vec![auto_key(0x054c, 0x0ce6)]);
 }
 
-/// macOS's helper behind the administrator password ([`usb_macos_root`](crate::usb_macos_root))
-/// takes a device libusb is refused, for the automatic attach too: nothing lets it run without
-/// the prompt. The prompt counts, so an attach that fails after it, at the prompt or later,
-/// leaves the device to the user instead of asking again on every retry.
+/// macOS's root helper ([`usb_macos_root`](crate::usb_macos_root)) takes a device libusb is
+/// refused, for the automatic attach too. The administrator password that allows it a device
+/// is asked for once, by itself as well. The prompt counts, so an attach that fails after it,
+/// at the prompt or later, leaves the device to the user instead of asking again on every
+/// retry; one the helper was allowed before asks for nothing and is retried like any other.
 #[test]
 fn macos_takes_a_refused_device_as_root_and_asks_by_itself_once() {
     use super::auto::{auto_due, hushed_on_password_failure, note_password_asked};
@@ -788,7 +846,8 @@ fn macos_takes_a_refused_device_as_root_and_asks_by_itself_once() {
 
     let stick = plugged("1-1.3.2", 0x044f, 0xb10a, None);
     let key = auto_key(0x044f, 0xb10a);
-    // As `open` puts them together on macOS: by hand or not, the helper opens it, and asks.
+    // As `open` puts them together on macOS: by hand or not, the helper opens it, and asks
+    // for a device it was not allowed yet.
     let open = |root: fn() -> Result<&'static str, String>| open_or_kernel(Err(rusb::Error::Access), false, || Some(root()));
     let given = || {
         note_password_asked();
@@ -817,8 +876,13 @@ fn macos_takes_a_refused_device_as_root_and_asks_by_itself_once() {
     // Past the retry cooldown and after another plug-in: not asked again by itself.
     let later = Instant::now() + Duration::from_secs(60);
     let mut tried = HashMap::from([("1-1.3.2".to_owned(), Some(Instant::now()))]);
-    assert!(auto_due(std::slice::from_ref(&stick), std::slice::from_ref(&key), &calm.lock().unwrap(), |_| false, &mut tried, later).is_empty());
-    assert!(auto_due(std::slice::from_ref(&stick), std::slice::from_ref(&key), &calm.lock().unwrap(), |_| false, &mut HashMap::new(), later).is_empty());
+    assert!(auto_due(std::slice::from_ref(&stick), std::slice::from_ref(&key), &[], &calm.lock().unwrap(), |_| false, &mut tried, later).is_empty());
+    assert!(auto_due(std::slice::from_ref(&stick), std::slice::from_ref(&key), &[], &calm.lock().unwrap(), |_| false, &mut HashMap::new(), later).is_empty());
+    // Allowed before: the helper takes it without a prompt, and what fails then is retried.
+    let allowed = Mutex::new(Vec::new());
+    let unsent = hushed_on_password_failure(&allowed, &stick, || open(|| Ok("root")).and_then(|_| Err::<&str, _>(tr("The stream ended.").to_owned())));
+    assert_eq!(unsent, Err(tr("The stream ended.").to_owned()));
+    assert!(allowed.lock().unwrap().is_empty());
     // A failure that asked for nothing (libusb's own) stays with the retry cooldown.
     let free = Mutex::new(Vec::new());
     let busy = hushed_on_password_failure(&free, &stick, || open_or_kernel::<&str>(Err(rusb::Error::Busy), false, || panic!("nothing to ask for")));
@@ -826,10 +890,11 @@ fn macos_takes_a_refused_device_as_root_and_asks_by_itself_once() {
     assert!(free.lock().unwrap().is_empty());
 }
 
-/// macOS asks for the password by itself once each time a device is plugged in. One that is
-/// attached has had its attach for this plug-in, whoever started it: detaching it brings no
-/// prompt up, also after the automatic attach's own prompt was cancelled and the user attached
-/// the device by hand, or ticked Automatic for one that was attached already.
+/// macOS brings a device its helper gives back up again as if it had been plugged in, and
+/// attaching one may ask for the password. One that is attached has had its attach for this
+/// plug-in, whoever started it: detaching it attaches nothing again and brings no prompt up,
+/// also after the automatic attach's own prompt was cancelled and the user attached the device
+/// by hand, or ticked Automatic for one that was attached already.
 #[test]
 fn macos_counts_an_attached_device_as_tried_for_this_plug_in() {
     use super::auto::{attached_have_been_tried, auto_due};
@@ -841,21 +906,22 @@ fn macos_counts_an_attached_device_as_tried_for_this_plug_in() {
     let local = [stick.clone(), puck.clone()];
     let (t0, attached) = (Instant::now(), |busid: &str| busid == "1-1.3.2");
     // The automatic attach's prompt was cancelled (a retry time), then the user pressed Attach,
-    // which takes the device off the hushed ones. Left at that, detaching it would ask again.
+    // which takes the device off the hushed ones. Left at that, detaching it would attach it
+    // again.
     let cancelled = HashMap::from([("1-1.3.2".to_owned(), Some(t0)), ("1-2".to_owned(), None)]);
     let later = t0 + Duration::from_secs(20);
-    assert_eq!(auto_due(&local, &auto, &[], |_| false, &mut cancelled.clone(), later), vec![(stick.clone(), Route::Direct)]);
+    assert_eq!(auto_due(&local, &auto, &[], &[], |_| false, &mut cancelled.clone(), later), vec![(stick.clone(), Route::Direct)]);
     let mut tried = cancelled;
     attached_have_been_tried(&local, attached, &mut tried);
-    assert!(auto_due(&local, &auto, &[], attached, &mut tried, later).is_empty(), "attached");
-    assert!(auto_due(&local, &auto, &[], |_| false, &mut tried, later).is_empty(), "and detached");
+    assert!(auto_due(&local, &auto, &[], &[], attached, &mut tried, later).is_empty(), "attached");
+    assert!(auto_due(&local, &auto, &[], &[], |_| false, &mut tried, later).is_empty(), "and detached");
     // Automatic ticked for a device the thread first sees attached.
     let mut fresh = HashMap::new();
     attached_have_been_tried(&local, attached, &mut fresh);
-    assert_eq!(auto_due(&local, &auto, &[], |_| false, &mut fresh, t0), vec![(puck.clone(), Route::Direct)], "only the one that is not attached");
-    // Unplugged and plugged in again: asked for again.
-    assert!(auto_due(std::slice::from_ref(&puck), &auto, &[], |_| false, &mut tried, later).is_empty());
-    assert_eq!(auto_due(&local, &auto, &[], |_| false, &mut tried, later), vec![(stick, Route::Direct)]);
+    assert_eq!(auto_due(&local, &auto, &[], &[], |_| false, &mut fresh, t0), vec![(puck.clone(), Route::Direct)], "only the one that is not attached");
+    // Unplugged and plugged in again: attached again.
+    assert!(auto_due(std::slice::from_ref(&puck), &auto, &[], &[], |_| false, &mut tried, later).is_empty());
+    assert_eq!(auto_due(&local, &auto, &[], &[], |_| false, &mut tried, later), vec![(stick, Route::Direct)]);
 }
 
 /// Windows devices already shared in `usbipd-win` (`usbipd bind`) show the Automatic toggle,
@@ -898,28 +964,74 @@ fn windows_usbipd_shared_devices_offer_automatic_and_route_without_prompting() {
     let auto = vec![auto_key(0x28de, 0x1304)];
     let t0 = Instant::now();
     let mut tried = HashMap::new();
-    assert!(!needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &[], &[], |_| false, &tried, t0));
-    assert!(needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &[], |_| false, &tried, t0));
-    assert!(!needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &auto, |_| false, &tried, t0), "hushed skips probe");
-    assert!(!needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &[], |b| b == "1-2.2", &tried, t0), "busy skips probe");
+    assert!(!needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &[], &[], &[], |_| false, &tried, t0));
+    assert!(needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &[], &[], |_| false, &tried, t0));
+    assert!(!needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &auto, &[], |_| false, &tried, t0), "ignored skips probe");
+    assert!(!needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &[], &auto, |_| false, &tried, t0), "hushed skips probe");
+    assert!(!needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &[], &[], |b| b == "1-2.2", &tried, t0), "busy skips probe");
 
     // Unlisted blocked device backs off in `tried` so the auto loop doesn't re-probe every 2s.
-    assert!(auto_due(std::slice::from_ref(&unlisted_puck), &auto, &[], |_| false, &mut tried, t0).is_empty());
-    assert!(!needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &[], |_| false, &tried, t0 + Duration::from_secs(2)));
-    assert!(needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &[], |_| false, &tried, t0 + Duration::from_secs(10)));
+    assert!(auto_due(std::slice::from_ref(&unlisted_puck), &auto, &[], &[], |_| false, &mut tried, t0).is_empty());
+    assert!(!needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &[], &[], |_| false, &tried, t0 + Duration::from_secs(2)));
+    assert!(needs_usbipd_probe(std::slice::from_ref(&unlisted_puck), &auto, &[], &[], |_| false, &tried, t0 + Duration::from_secs(10)));
 
     // Shared device routes through usbipd-win and is not re-probed while plugged in.
     let mut tried = HashMap::new();
     assert_eq!(
-        auto_due(std::slice::from_ref(&shared_puck), &auto, &[], |_| false, &mut tried, t0),
+        auto_due(std::slice::from_ref(&shared_puck), &auto, &[], &[], |_| false, &mut tried, t0),
         vec![(shared_puck.clone(), Route::Usbipd)]
     );
-    assert!(!needs_usbipd_probe(std::slice::from_ref(&shared_puck), &auto, &[], |_| false, &tried, t0 + Duration::from_secs(30)));
+    assert!(!needs_usbipd_probe(std::slice::from_ref(&shared_puck), &auto, &[], &[], |_| false, &tried, t0 + Duration::from_secs(30)));
 
     // Unshared usbipd-win device is hushed cleanly when refused unattended.
     let quiet = Mutex::new(Vec::new());
     let err = hushed_on_password_failure::<()>(&quiet, &ready_puck, || Err(usbipd_unattended_refusal())).unwrap_err();
     assert!(err.contains("usbipd bind"), "{err}");
     assert_eq!(*quiet.lock().unwrap(), vec![auto_key(0x28de, 0x1304)]);
-    assert!(auto_due(std::slice::from_ref(&ready_puck), &auto, &quiet.lock().unwrap(), |_| false, &mut HashMap::new(), t0).is_empty());
+    assert!(auto_due(std::slice::from_ref(&ready_puck), &auto, &[], &quiet.lock().unwrap(), |_| false, &mut HashMap::new(), t0).is_empty());
+}
+
+#[test]
+fn ignored_devices_are_skipped_by_auto_attach_and_usbipd_probe() {
+    use std::time::Instant;
+    use super::auto::{auto_due, needs_usbipd_probe};
+
+    let key = auto_key(0x28de, 0x1304);
+    let auto = vec![key.clone()];
+    let ignored = vec![key];
+    let puck = plugged("1-2", 0x28de, 0x1304, None);
+    let blocked_puck = plugged("1-3", 0x28de, 0x1304, Some(Blocked::NoWinUsb("HidUsb".into())));
+    let mut tried = HashMap::new();
+    let t0 = Instant::now();
+
+    assert!(auto_due(std::slice::from_ref(&puck), &auto, &ignored, &[], |_| false, &mut tried, t0).is_empty());
+    assert!(!needs_usbipd_probe(std::slice::from_ref(&blocked_puck), &auto, &ignored, &[], |_| false, &tried, t0));
+    // Once removed from ignored, automatic attach resumes.
+    assert_eq!(
+        auto_due(std::slice::from_ref(&puck), &auto, &[], &[], |_| false, &mut tried, t0),
+        vec![(puck, Route::Direct)]
+    );
+}
+
+#[test]
+fn auto_handle_parks_and_wakes_without_spinning() {
+    use super::auto::AutoHandle;
+    let (handle, state) = AutoHandle::pair();
+    let saw_wake = Arc::new(AtomicBool::new(false));
+    let flag = saw_wake.clone();
+    let worker = std::thread::spawn(move || {
+        let woken = AutoHandle::park_until_woken_or_stopped(&state);
+        flag.store(woken, Ordering::Release);
+    });
+    std::thread::sleep(Duration::from_millis(20));
+    assert!(!saw_wake.load(Ordering::Acquire), "must stay parked while wanted is empty");
+    handle.wake();
+    worker.join().unwrap();
+    assert!(saw_wake.load(Ordering::Acquire));
+
+    let (handle2, state2) = AutoHandle::pair();
+    let worker2 = std::thread::spawn(move || AutoHandle::park_until_woken_or_stopped(&state2));
+    std::thread::sleep(Duration::from_millis(20));
+    drop(handle2);
+    assert!(!worker2.join().unwrap(), "dropping AutoHandle must wake and report stop");
 }

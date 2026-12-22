@@ -103,4 +103,65 @@
     <string name="stream_shortcut_key_unsupported">%1$s can’t be part of a shortcut: tap it to take it out.</string>
     <string name="stream_shortcut_no_keyboard">Shortcut not sent: this device may not send keyboard input to the PC.</string>
     <string name="stream_shortcut_not_sent">Shortcut not sent: the stream isn’t taking input right now.</string>
+    <string name="stream_leave_and_quit">Leave and quit</string>
+    <string name="stream_leave_and_quit_confirm">This game is set to quit on disconnect. Unsaved progress will be lost.</string>
+
+    <!-- Live privacy curtain control in Control Center. -->
+    <string name="stream_privacy_curtain">Privacy curtain</string>
+    <string name="stream_privacy_curtain_off">Off</string>
+    <string name="stream_privacy_curtain_blank">Blank</string>
+    <string name="stream_privacy_curtain_poster">Poster</string>
+    <string name="stream_privacy_curtain_checking">Checking…</string>
+    <string name="stream_privacy_curtain_changed">Privacy curtain: %1$s</string>
+    <string name="stream_privacy_curtain_unavailable">Privacy curtain cannot be changed right now.</string>
+    <string name="stream_privacy_curtain_failed">Could not update privacy curtain: %1$s</string>
+
+    <!-- In-stream local audio volume and quick mute. -->
+    <string name="stream_audio_volume">Stream volume</string>
+    <string name="stream_audio_mute">Mute audio</string>
+    <string name="stream_audio_muted">Muted</string>
+    <string name="stream_audio_volume_percent">%1$d%%</string>
+
+    <!-- Live mid-stream monitor switcher in Control Center Picture tab. -->
+    <string name="stream_switch_display">Switch display</string>
+    <string name="stream_switch_display_item">Display %1$d</string>
+    <string name="stream_switch_display_item_res">Display %1$d · %2$d × %3$d</string>
+    <string name="stream_switch_display_primary">Primary</string>
+    <string name="stream_switch_display_active">Active</string>
+    <string name="stream_switch_display_done">Switched to %1$s</string>
+    <string name="stream_switch_display_failed">Could not switch display: %1$s</string>
+
+    <!-- In-stream pure video surface screenshot capture. -->
+    <string name="stream_screenshot">Screenshot</string>
+    <string name="stream_screenshot_saved">Screenshot saved to Pictures/Nightjar</string>
+    <string name="stream_screenshot_failed">Could not save screenshot.</string>
+
+    <!-- Saved DVR clips browser on paired hosts. -->
+    <string name="dvr_clips_title">Saved clips</string>
+    <string name="dvr_clips_on_pc">Clips on %1$s</string>
+    <string name="dvr_clips_quota">%1$s of %2$s used</string>
+    <string name="dvr_clips_loading">Loading saved clips…</string>
+    <string name="dvr_clips_empty">No saved clips on this PC yet.</string>
+    <string name="dvr_clips_downloading">Downloading %1$s…</string>
+    <string name="dvr_clips_save">Save to Movies</string>
+    <string name="dvr_clips_save_and_share">Save &amp; share</string>
+    <string name="dvr_clips_saved">Saved to Movies/Nightjar: %1$s</string>
+    <string name="dvr_clips_share_title">Share clip</string>
+    <string name="dvr_clips_delete">Delete clip</string>
+    <string name="dvr_clips_delete_confirm">Delete %1$s from %2$s? This cannot be undone.</string>
+    <string name="dvr_clips_deleted">Clip deleted</string>
+    <string name="dvr_clips_delete_permission">Turn on Host control for this device on the PC to delete clips.</string>
+    <string name="dvr_clips_load_more">Load more</string>
+    <string name="dvr_clips_kind_replay">Replay</string>
+    <string name="dvr_clips_kind_manual">Recording</string>
+    <string name="dvr_clips_recovered">Recovered</string>
+    <string name="dvr_clips_failed">Could not load clips: %1$s</string>
+    <string name="dvr_clips_download_failed">Could not save clip: %1$s</string>
+    <string name="dvr_clips_delete_failed">Could not delete clip: %1$s</string>
+    <string name="dvr_clips_no_share_app">No app found to share this video.</string>
+    <string name="stream_privacy_curtain_unread">Couldn\'t read · Retry</string>
+    <string name="stream_audio_passthrough_volume">Passthrough</string>
+    <string name="dvr_clips_downloading_progress">Downloading %1$s… %2$d%% (%3$s / %4$s)</string>
+    <string name="dvr_clips_cancelling">Cancelling…</string>
+    <string name="dvr_clips_download_cancelled">Download cancelled</string>
 </resources>

@@ -38,7 +38,7 @@ public final class PageChrome {
         this.activity = activity;
         this.host = host;
         this.form = GlassForm.of(activity);
-        GlassTier tier = GlassTier.land(activity);
+        GlassTier tier = GlassTier.chrome(activity);
         host.setTier(tier);
         placeTabs(tabsId, topRowId, bottomRowId, fadeId);
         host.setSafeAreaListener(layout::onSafeArea);

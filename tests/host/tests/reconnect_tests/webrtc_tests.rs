@@ -282,14 +282,15 @@ impl Drop for Peer {
     }
 }
 
-/// Media ports go in pairs: the port and the claim on it.
-const MEDIA_PORTS: u16 = (50000 - 44000) / 2;
+/// Media ports go in pairs: the port and the claim on it. Stay below
+/// Windows' default ephemeral UDP range so bind(0) cannot take either.
+const MEDIA_PORTS: u16 = (49152 - 44000) / 2;
 
 // Each test process starts at its own pair, as `free_ports` does: two runs of this
 // binary at once both starting at 44000 took each other's freed media port. The host
 // binds the port only when a session starts, so the harness holds the pair's other
 // port meanwhile, as `claim_slot` does, and a run that finds it held skips the pair.
-fn media_port() -> (u16, UdpSocket) {
+fn media_port() -> (UdpSocket, UdpSocket) {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let start = (std::process::id() % u32::from(MEDIA_PORTS)) as u16;
     loop {
@@ -302,9 +303,9 @@ fn media_port() -> (u16, UdpSocket) {
             continue;
         };
         if let Ok(claim) = UdpSocket::bind(address(port + 1))
-            && UdpSocket::bind(address(port)).is_ok()
+            && let Ok(media) = UdpSocket::bind(address(port))
         {
-            return (port, claim);
+            return (media, claim);
         }
     }
 }
@@ -327,7 +328,7 @@ fn media_pairs_skip_the_reserved_ports() {
     assert!(
         pairs
             .iter()
-            .all(|&port| (44000..50000).contains(&port) && !reserved(port) && !reserved(port + 1))
+            .all(|&port| (44000..49152).contains(&port) && !reserved(port) && !reserved(port + 1))
     );
 }
 
@@ -345,7 +346,8 @@ impl Web {
     async fn new() -> Result<Self> {
         let harness = Harness::new(10_000, 1).await?;
         harness.h.codecs.fetch_or(0x100, Ordering::AcqRel);
-        let (media_port, media_claim) = media_port();
+        let (media, media_claim) = media_port();
+        let media_port = media.local_addr()?.port();
         harness
             .h
             .config
@@ -365,6 +367,9 @@ impl Web {
             harness.media.clone(),
         )
         .context("the WebRTC server did not start")?;
+        // Keep the reservation through discovery's bind(0), including on
+        // systems whose ephemeral range overlaps the test ports.
+        drop(media);
         let signalling = WebRtcRuntime::for_host(&harness.h)
             .clients
             .status()

@@ -1,0 +1,3 @@
+# Rubylight — https://ramazankara.github.io/Rubylight/
+User-agent: *
+Allow: /

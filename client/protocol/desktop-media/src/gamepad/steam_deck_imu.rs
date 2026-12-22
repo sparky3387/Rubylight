@@ -441,11 +441,7 @@ impl DeckImuShared {
                 }
             }
             self.buttons_dirty.store(true, Ordering::Release);
-            let wake = self
-                .waker
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .clone();
+            let wake = self.waker.lock().unwrap_or_else(|p| p.into_inner()).clone();
             if let Some(wake) = wake {
                 wake();
             }
@@ -480,11 +476,7 @@ impl DeckImuShared {
         if !self.sending.load(Ordering::Acquire) || self.refused.load(Ordering::Acquire) {
             return None;
         }
-        let mapping = self
-            .mapping
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
+        let mapping = self.mapping.lock().unwrap_or_else(|p| p.into_inner());
         if !self.allows_input(&mapping) {
             return None;
         }
@@ -494,8 +486,28 @@ impl DeckImuShared {
         let gyro = gyro_gate
             .should_emit(now_us, self.gyro_rate_hz.load(Ordering::Acquire))
             .then(|| mapping.map_gyro(sample.gyro_dps));
+        drop(mapping);
         (accel.is_some() || gyro.is_some())
             .then(|| (self.sent_as.load(Ordering::Acquire), accel, gyro))
+    }
+
+    /// Returns whether `hid` touch events may be forwarded under `expected_cancel_gen`, sending
+    /// only motion if `DeckImu::cancel_touches` bumped `touch_cancel_gen` in the meantime.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    pub(super) fn send_hid_if_current(
+        &self,
+        queue: &mut InputQueue,
+        expected_cancel_gen: u64,
+        hid: ReadyHid,
+        active_mask: u8,
+    ) -> bool {
+        if self.touch_cancel_gen.load(Ordering::Acquire) != expected_cancel_gen {
+            send_motion(queue, (hid.sent_as, hid.accel, hid.gyro));
+            return false;
+        }
+        self.active_touches.store(active_mask, Ordering::Release);
+        send_hid(queue, hid);
+        true
     }
 
     /// Processes a raw Steam Deck hidraw packet: updates extra buttons, tracks trackpad touch
@@ -509,15 +521,18 @@ impl DeckImuShared {
         touches: &mut DeckTouchTracker,
     ) -> Option<ReadyHid> {
         let sample = parse_deck_hid_report(report)?;
-        let active =
-            self.sending.load(Ordering::Acquire) && !self.refused.load(Ordering::Acquire);
-        let mapping = self
-            .mapping
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let allowed = active && self.allows_input(&mapping);
-        let touch_allowed = active && self.allows_touchpads(&mapping);
+        let active = self.sending.load(Ordering::Acquire) && !self.refused.load(Ordering::Acquire);
+        let (allowed, touch_allowed, mapped_gyro) = {
+            let mapping = self.mapping.lock().unwrap_or_else(|p| p.into_inner());
+            let allowed = active && self.allows_input(&mapping);
+            let touch_allowed = active && self.allows_touchpads(&mapping);
+            let accel_wanted = allowed
+                && accel_gate.should_emit(now_us, self.accel_rate_hz.load(Ordering::Acquire));
+            let gyro = (allowed
+                && gyro_gate.should_emit(now_us, self.gyro_rate_hz.load(Ordering::Acquire)))
+            .then(|| mapping.map_gyro(sample.gyro_dps));
+            (allowed, touch_allowed, (accel_wanted, gyro))
+        };
         let extra = if allowed {
             if touch_allowed {
                 sample.extra_buttons
@@ -529,16 +544,8 @@ impl DeckImuShared {
         };
         self.update_extra_buttons(extra);
         let touch_events = touches.update(sample.pads, touch_allowed);
-        self.active_touches
-            .store(touches.active_mask(), Ordering::Release);
         let (accel, gyro) = if allowed {
-            let accel = accel_gate
-                .should_emit(now_us, self.accel_rate_hz.load(Ordering::Acquire))
-                .then_some(sample.accel_ms2);
-            let gyro = gyro_gate
-                .should_emit(now_us, self.gyro_rate_hz.load(Ordering::Acquire))
-                .then(|| mapping.map_gyro(sample.gyro_dps));
-            (accel, gyro)
+            (mapped_gyro.0.then_some(sample.accel_ms2), mapped_gyro.1)
         } else {
             (None, None)
         };
@@ -652,11 +659,7 @@ impl DeckImu {
     }
 
     pub(super) fn set_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) {
-        *self
-            .shared
-            .waker
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = Some(waker);
+        *self.shared.waker.lock().unwrap_or_else(|p| p.into_inner()) = Some(waker);
     }
 
     /// Whether the hidraw reader should stay active (for trackpads, back grips, or IMU).
@@ -817,9 +820,10 @@ impl Gamepads {
         now: Instant,
         probe: impl FnOnce() -> Option<PathBuf>,
     ) {
-        let native = self.pads.iter().any(|p| {
-            p.usb_id == (VALVE_VENDOR_ID, STEAM_DECK_PRODUCT_ID) && p.has_sdl_sensors()
-        });
+        let native = self
+            .pads
+            .iter()
+            .any(|p| p.usb_id == (VALVE_VENDOR_ID, STEAM_DECK_PRODUCT_ID) && p.has_sdl_sensors());
         if native {
             self.deck_imu_probe.reset();
             for pad in &mut self.pads {
@@ -1041,7 +1045,7 @@ fn run_reader(_device_path: PathBuf, _shared: Arc<DeckImuShared>, _input: InputH
 #[cfg(target_os = "linux")]
 #[repr(C)]
 struct HidrawDevinfo {
-    #[allow(dead_code)]
+    #[allow(dead_code, reason = "C ABI layout for HIDIOCGRAWINFO ioctl")]
     bustype: u32,
     vendor: i16,
     product: i16,
@@ -1217,6 +1221,7 @@ fn run_reader(device_path: PathBuf, shared: Arc<DeckImuShared>, input: InputHand
                 return true;
             }
             shared.sync_touch_cancel(&mut last_cancel_gen, &mut touches);
+            let gen_before = last_cancel_gen;
             if let Some(hid) = shared.prepare_hid(
                 pkt,
                 nightjar_core::session::now_us(),
@@ -1224,7 +1229,14 @@ fn run_reader(device_path: PathBuf, shared: Arc<DeckImuShared>, input: InputHand
                 &mut gyro_gate,
                 &mut touches,
             ) {
-                input.input(|q| send_hid(q, hid));
+                let active_mask = touches.active_mask();
+                let mut sent_touches = true;
+                input.input(|q| {
+                    sent_touches = shared.send_hid_if_current(q, gen_before, hid, active_mask);
+                });
+                if !sent_touches {
+                    shared.sync_touch_cancel(&mut last_cancel_gen, &mut touches);
+                }
             }
             false
         });

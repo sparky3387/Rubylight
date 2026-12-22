@@ -12,7 +12,6 @@ mod slots;
 mod state;
 
 use jni::JNIEnv;
-use jni::objects::{JFloatArray, JIntArray, JLongArray};
 use jni::sys::{jint, jstring};
 use nightjar_policy::controller::haptics_sensor::{MotionFilter, RumbleState};
 use nightjar_policy::controller::slots::{SlotAllocator, SlotAssignment};
@@ -27,41 +26,21 @@ pub(super) static USB_STATE_SLAB: MutexSlab<UsbInputStates> = MutexSlab::new();
 pub(super) static RUMBLE_SLAB: MutexSlab<RumbleState> = MutexSlab::new();
 pub(super) static MOTION_FILTER_SLAB: MutexSlab<MotionFilter> = MutexSlab::new();
 
-pub(super) fn write_ints(env: &mut JNIEnv, out: &JIntArray, values: &[i32]) {
-    if !out.is_null()
-        && env
-            .get_array_length(out)
-            .is_ok_and(|n| n >= values.len() as i32)
-    {
-        let _ = env.set_int_array_region(out, 0, values);
-    }
+pub(super) fn write_ints(env: &mut JNIEnv, out: &jni::objects::JIntArray, values: &[i32]) {
+    let _ = crate::bridge::write_ints(env, out, values);
 }
 
-pub(super) fn write_longs(env: &mut JNIEnv, out: &JLongArray, values: &[i64]) {
-    if !out.is_null()
-        && env
-            .get_array_length(out)
-            .is_ok_and(|n| n >= values.len() as i32)
-    {
-        let _ = env.set_long_array_region(out, 0, values);
-    }
+pub(super) fn write_longs(env: &mut JNIEnv, out: &jni::objects::JLongArray, values: &[i64]) {
+    let _ = crate::bridge::write_longs(env, out, values);
 }
 
-pub(super) fn write_floats(env: &mut JNIEnv, out: &JFloatArray, values: &[f32]) {
-    if !out.is_null()
-        && env
-            .get_array_length(out)
-            .is_ok_and(|n| n >= values.len() as i32)
-    {
-        let _ = env.set_float_array_region(out, 0, values);
-    }
+pub(super) fn write_floats(env: &mut JNIEnv, out: &jni::objects::JFloatArray, values: &[f32]) {
+    let _ = crate::bridge::write_floats(env, out, values);
 }
 
 pub(super) fn new_jstring(env: &mut JNIEnv, value: &str) -> jstring {
-    match env.new_string(value) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
+    crate::bridge::clear_err(env, env.new_string(value))
+        .map_or(std::ptr::null_mut(), |s| s.into_raw())
 }
 
 pub(super) fn pack_slot_assignment(res: SlotAssignment) -> jint {

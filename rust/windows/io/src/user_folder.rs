@@ -50,10 +50,15 @@ pub(crate) use handle::{
 };
 use handle::{final_name, mark_of_the_web, rename_open, unmark};
 use impersonation::downloads;
+pub use impersonation::{
+    ExpectedUser, UserContext, as_session_user, as_user, console_local_app_data, roaming_app_data,
+};
 pub(crate) use impersonation::{Impersonation, known_folder, os_error, user_token};
-pub use impersonation::{as_session_user, as_user, console_local_app_data, roaming_app_data};
 #[cfg(test)]
-use impersonation::{as_token, no_signed_in_user, standard_user};
+use impersonation::{
+    UserIdentity, as_token, no_signed_in_user, run_with_continuity, standard_user,
+    system_user_session,
+};
 
 /// The subfolder of the user's Downloads folder transfers use by default.
 pub const DEFAULT_SUBFOLDER: &str = "Rubylight";
@@ -73,6 +78,9 @@ pub enum UserFolderError {
     /// Nobody is signed in to the host's Windows session, so there is no
     /// user to write as.
     NoConsoleUser,
+    /// The signed-in Windows session or user SID changed before or during the
+    /// operation, so the host refused to act under a different user identity.
+    IdentityChanged,
     /// The host runs elevated and the Windows desktop shell isn't running,
     /// so there is no token of the user without administrator rights. The
     /// folder is refused rather than written with administrator rights.
@@ -90,6 +98,9 @@ impl std::fmt::Display for UserFolderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NoConsoleUser => f.write_str("nobody is signed in to Windows"),
+            Self::IdentityChanged => {
+                f.write_str("the signed-in Windows user changed during the file operation")
+            }
             Self::NoUserShell => f.write_str(
                 "file transfer cannot act as the Windows user: the host runs with administrator rights and the Windows desktop shell is not running. Start Rubylight without administrator rights, or use the installed Windows service",
             ),
@@ -147,6 +158,33 @@ impl UserFolder {
         Self::open_as(custom, user_token)
     }
 
+    /// Open using one already-captured [`UserContext`] token, verifying user
+    /// session and SID continuity before and after opening.
+    pub fn open_in_context(
+        custom: Option<&Path>,
+        user: &UserContext,
+    ) -> Result<Self, UserFolderError> {
+        if let Some(path) = custom.filter(|path| !path.is_absolute()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "the file transfer folder {} is not absolute",
+                    path.display()
+                ),
+            )
+            .into());
+        }
+        user.verify()?;
+        let token = user.token_arc();
+        let path = match custom {
+            Some(path) => path.to_path_buf(),
+            None => downloads(token.as_deref())?.join(DEFAULT_SUBFOLDER),
+        };
+        let folder = Self::at(path, token)?;
+        user.verify()?;
+        Ok(folder)
+    }
+
     /// [`UserFolder::open`] with the user's token from `token`. The folder
     /// setting is checked first, so a bad one is named whoever runs the host.
     fn open_as(
@@ -194,14 +232,59 @@ impl UserFolder {
     }
 
     /// A directory of a shared folder that `pin` holds open, as the folder
-    /// uploads go to. Nothing is created and nothing swept: the folder is
-    /// the user's, so a hidden `.part` file there can be anyone's. One a
-    /// stopped host left behind stays, hidden and never listed.
+    /// uploads go to. Nothing is created; stale `.part` files a stopped host
+    /// left behind are swept (age-gated, hidden-marked — see
+    /// [`Self::sweep_stale_shared_parts`]).
     pub(crate) fn pinned(path: PathBuf, token: Option<Arc<OwnedHandle>>, pin: File) -> Self {
-        Self {
+        let folder = Self {
             path,
             token,
             _pin: Some(Arc::new(pin)),
+        };
+        folder.sweep_stale_shared_parts();
+        folder
+    }
+
+    /// Deletes the `.part` files a stopped host left in this shared folder, once
+    /// they are a day old. Only this host's hidden-marked parts are touched — a
+    /// shared folder is the user's, so their own `*.part` files stay — and one
+    /// still being written is open without delete sharing, so it fails with a
+    /// sharing violation and stays, however old it looks.
+    fn sweep_stale_shared_parts(&self) {
+        let swept = self.as_user(|| {
+            for entry in fs::read_dir(&self.path)?.flatten() {
+                let Ok(metadata) = entry.metadata() else { continue };
+                let name = entry.file_name();
+                let stale = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|modified| modified.elapsed().ok())
+                    .is_some_and(|age| age > std::time::Duration::from_secs(24 * 60 * 60));
+                if !plain(&metadata)
+                    || metadata.file_attributes() & PART_MARKER.0 == 0
+                    || !name.to_str().is_some_and(file_transfer::has_part_suffix)
+                    || !stale
+                {
+                    continue;
+                }
+                match fs::remove_file(entry.path()) {
+                    Ok(()) => tracing::info!(
+                        "File transfer deleted the incomplete upload {} a stopped host left in a shared folder",
+                        name.display()
+                    ),
+                    Err(error) if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION.0 as i32) => {}
+                    Err(error) => tracing::warn!(
+                        "File transfer could not delete the incomplete upload {} in a shared folder: {error}",
+                        name.display()
+                    ),
+                }
+            }
+            Ok(())
+        });
+        if let Err(error) = swept {
+            tracing::warn!(
+                "File transfer could not sweep stale incomplete uploads in a shared folder: {error}"
+            );
         }
     }
 
@@ -415,6 +498,14 @@ impl PartFile {
     /// Closes the upload and gives it the first free numbered name, which
     /// is returned. If the rename fails the `.part` file is deleted.
     pub fn finish(mut self) -> Result<String, UserFolderError> {
+        let name = self.publish_pending()?;
+        self.keep_published();
+        Ok(name)
+    }
+
+    /// Keep the original DELETE handle through a multi-file publication.
+    /// Drop rolls back only this file, even if a path has been replaced.
+    pub fn publish_pending(&mut self) -> Result<String, UserFolderError> {
         let (Some(file), Some(part)) = (self.file.as_mut(), self.part.as_deref()) else {
             return Err(io::Error::other("the upload is already closed").into());
         };
@@ -446,8 +537,14 @@ impl PartFile {
             ))
         })?;
         self.part = None;
-        drop(self.file.take());
         Ok(name)
+    }
+
+    /// Disarm rollback after the entire clipboard offer was published.
+    pub fn keep_published(mut self) {
+        if self.part.is_none() {
+            drop(self.file.take());
+        }
     }
 
     /// Ends an incomplete upload by deleting its `.part` file.

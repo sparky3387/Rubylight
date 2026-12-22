@@ -52,19 +52,22 @@ pub struct HubStore {
     path: PathBuf,
     state: Mutex<HubState>,
     cover_cache: Mutex<BTreeMap<PathBuf, CachedCover>>,
+    /// The file existed but could not be read, and could not be backed up either:
+    /// writes are refused rather than overwriting a file we could not read.
+    writes_refused: bool,
 }
 
 impl HubStore {
     /// Loads `hub-sync.json` from `directory`, backing up corrupt JSON and warning visibly.
     pub fn load(directory: &Path, warnings: &butterpollo_session::session::Warnings) -> Arc<Self> {
         let path = directory.join(FILE);
-        let state = match std::fs::read_to_string(&path) {
+        let (state, writes_refused) = match std::fs::read_to_string(&path) {
             Ok(text) => match serde_json::from_str::<HubState>(&text) {
                 Ok(mut parsed) => {
                     if parsed.snapshot_revision == 0 {
                         parsed.snapshot_revision = 1;
                     }
-                    parsed
+                    (parsed, false)
                 }
                 Err(error) => {
                     tracing::warn!(
@@ -79,23 +82,49 @@ impl HubStore {
                         CORRUPT_WARNING,
                         "Synced device profiles could not be read and were backed up.",
                     );
-                    HubState::default()
+                    (HubState::default(), false)
                 }
             },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => HubState::default(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                (HubState::default(), false)
+            }
             Err(error) => {
+                // A file that exists but could not be read (locked, permissions)
+                // must not be silently overwritten by the next write of this
+                // empty state: back it up first, and refuse writes for good if
+                // even that fails, rather than destroy what may be readable later.
+                let backed_up = path.exists() && backup_unreadable(&path);
+                let writes_refused = path.exists();
                 tracing::warn!(
                     path = %path.display(),
                     %error,
-                    "hub-sync.json could not be read; starting with clean state"
+                    backed_up,
+                    writes_refused,
+                    "hub-sync.json could not be read; backing it up before starting empty"
                 );
-                HubState::default()
+                if writes_refused {
+                    crate::host_warnings::notice(
+                        directory,
+                        warnings,
+                        CORRUPT_WARNING,
+                        "Synced device profiles could not be read or backed up; profile changes are not being saved.",
+                    );
+                } else if backed_up {
+                    crate::host_warnings::notice(
+                        directory,
+                        warnings,
+                        CORRUPT_WARNING,
+                        "Synced device profiles could not be read and were backed up.",
+                    );
+                }
+                (HubState::default(), writes_refused)
             }
         };
         Arc::new(Self {
             path,
             state: Mutex::new(state),
             cover_cache: Mutex::new(BTreeMap::new()),
+            writes_refused,
         })
     }
 
@@ -152,10 +181,17 @@ impl HubStore {
         let caller_uuid = normalized_device_uuid(client).to_string();
         let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.cover_digests != digests {
-            let mut next = guard.clone();
-            next.record_cover_digests(digests);
-            state::write_json(&self.path, &next)?;
-            *guard = next;
+            if self.writes_refused {
+                tracing::warn!(
+                    path = %self.path.display(),
+                    "hub-sync.json could not be backed up after a read failure; cover digests are not persisted"
+                );
+            } else {
+                let mut next = guard.clone();
+                next.record_cover_digests(digests);
+                state::write_json(&self.path, &next)?;
+                *guard = next;
+            }
         }
         let snapshot_revision = guard.snapshot_revision;
         let profiles = guard.visible_profiles(&caller_uuid, all_devices, host_control);
@@ -192,6 +228,11 @@ impl HubStore {
                 Ok(outcome) => outcome,
                 Err(hub_err) => return Ok(Err(hub_err)),
             };
+        if self.writes_refused {
+            return Err(anyhow::anyhow!(
+                "hub-sync.json could not be backed up after a read failure; refusing to overwrite it"
+            ));
+        }
         state::write_json(&self.path, &next)?;
         *guard = next;
         Ok(Ok(outcome))
@@ -212,6 +253,11 @@ impl HubStore {
             Ok(res) => res,
             Err(hub_err) => return Ok(Err(hub_err)),
         };
+        if self.writes_refused {
+            return Err(anyhow::anyhow!(
+                "hub-sync.json could not be backed up after a read failure; refusing to overwrite it"
+            ));
+        }
         state::write_json(&self.path, &next)?;
         *guard = next;
         Ok(Ok(result))
@@ -369,6 +415,16 @@ fn now_unix_ms() -> u64 {
 }
 
 fn backup_corrupt(path: &Path) {
+    let _ = backup_as(path, "corrupt");
+}
+
+/// Backs up a file that exists but could not be read, as `<name>.bad-<ts>`;
+/// whether the backup landed.
+fn backup_unreadable(path: &Path) -> bool {
+    backup_as(path, "bad")
+}
+
+fn backup_as(path: &Path, kind: &str) -> bool {
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -376,13 +432,13 @@ fn backup_corrupt(path: &Path) {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("hub-sync.json");
-    let mut backup = path.with_file_name(format!("{file_name}.corrupt-{ts}"));
+    let mut backup = path.with_file_name(format!("{file_name}.{kind}-{ts}"));
     let mut n = 1u32;
     while backup.exists() {
-        backup = path.with_file_name(format!("{file_name}.corrupt-{ts}-{n}"));
+        backup = path.with_file_name(format!("{file_name}.{kind}-{ts}-{n}"));
         n += 1;
     }
-    let _ = std::fs::rename(path, backup);
+    std::fs::rename(path, backup).is_ok()
 }
 
 fn inspect_image(bytes: &[u8]) -> (&'static str, u32, u32) {
@@ -502,6 +558,39 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains("corrupt-"))
             .collect();
         assert_eq!(backups.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unreadable_hub_sync_is_backed_up_before_starting_empty() {
+        let dir =
+            std::env::temp_dir().join(format!("butterpollo-hub-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // A directory where the file belongs: it exists but cannot be read as a file.
+        std::fs::create_dir_all(dir.join(FILE)).unwrap();
+        let warnings = butterpollo_session::session::Warnings::default();
+        let store = HubStore::load(&dir, &warnings);
+        assert!(
+            !store.writes_refused,
+            "the backup landed, so writes may start a fresh file"
+        );
+        assert!(
+            !dir.join(FILE).exists(),
+            "the unreadable path was moved aside, not overwritten in place"
+        );
+        assert!(
+            warnings
+                .snapshot()
+                .iter()
+                .any(|w| w.code == CORRUPT_WARNING),
+            "the backing up is visible"
+        );
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().contains(".bad-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "the unreadable file is kept as .bad-<ts>");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

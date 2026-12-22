@@ -51,6 +51,9 @@ struct Driver {
     reject_register_event: bool,
     reject_invalidate: Option<u64>,
     reject_submit: bool,
+    /// Fail `nvEncUnmapInputResource` once `reject_unmap_skip` unmaps have succeeded.
+    reject_unmap: bool,
+    reject_unmap_skip: usize,
     asynchronous: bool,
     no_rfi: bool,
     no_multiple_refs: bool,

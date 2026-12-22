@@ -62,9 +62,20 @@ class BuildLease(unittest.TestCase):
             marker = self.root / 'ran'
             child = subprocess.Popen(self.cli(sys.executable, '-c',
                 'import pathlib,sys; pathlib.Path(sys.argv[1]).touch()', str(marker), timeout=10),
-                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
             try:
-                time.sleep(.5)
+                # Wait until the waiter actually reports blocking on BUILD-LOCK.
+                wait_line = ''
+                deadline = time.monotonic() + 15
+                while time.monotonic() < deadline:
+                    line = child.stdout.readline()
+                    if not line:
+                        break
+                    if 'BUILD-LOCK waiting' in line:
+                        wait_line = line
+                        break
+                self.assertIn('BUILD-LOCK waiting', wait_line)
+                time.sleep(.05)
                 self.assertIsNone(child.poll())
                 self.assertFalse(marker.exists())
             except BaseException:
@@ -197,13 +208,32 @@ def kill_tree(child):
     child.wait(timeout=15)
 
 
+def unlink_when_released(path, timeout=10):
+    """Unlink a lock file whose owner is dead or has released it.
+
+    Windows can lag closing a terminated process's handles past its exit
+    signal (and a file opened by its owner denies delete-sharing), so one
+    unlink can raise PermissionError (WinError 32) that missing_ok does not
+    suppress. The handle is gone for good once the owner is dead, so retry
+    until the OS lets go instead of assuming the first attempt works."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(.01)
+
+
 HOLD = (
     'import pathlib,sys,time\n'
     'pathlib.Path(sys.argv[1]).touch()\n'
     'if len(sys.argv) > 3:\n'
     '    stop, deadline = pathlib.Path(sys.argv[3]), time.monotonic() + float(sys.argv[2])\n'
     '    while not stop.exists() and time.monotonic() < deadline:\n'
-    '        time.sleep(0.05)\n'
+    '        time.sleep(0.01)\n'
     'else:\n'
     '    time.sleep(float(sys.argv[2]))\n'
 )
@@ -242,12 +272,12 @@ class Lanes(unittest.TestCase):
         while not marker.exists():
             self.assertIsNone(child.poll(), output.read_text() if child.poll() is not None else '')
             self.assertLess(time.monotonic(), deadline, 'the holder never started')
-            time.sleep(.05)
+            time.sleep(.01)
         return child
 
-    def lease(self, *lanes, timeout=0):
+    def lease(self, *lanes, timeout=0, poll=.01):
         groups = [g for lane in lanes for g in build_lock.LANE_GROUPS[lane](self.root)]
-        return build_lock.StageLease(groups, self.root, 'test', timeout, poll=.05, say=lambda *a, **k: None)
+        return build_lock.StageLease(groups, self.root, 'test', timeout, poll=poll, say=lambda *a, **k: None)
 
     def test_slots_follow_threads_and_memory(self):
         os.environ.pop(build_lock.CARGO_SLOTS_ENV)
@@ -309,22 +339,54 @@ class Lanes(unittest.TestCase):
     def test_a_stage_waits_while_build_lock_is_held_and_takes_no_lane(self):
         self.hold(None, 'exclusive')
         with self.assertRaisesRegex(TimeoutError, 'BUILD-LOCK: build'):
-            with self.lease('web', timeout=.3):
+            with self.lease('web', timeout=.08, poll=.01):
                 pass
         self.assertFalse(build_lock.HandleSlot(self.root / 'lanes/web-1.lock').busy())
 
     def test_a_stage_waits_for_a_live_release_priority(self):
         (self.root / 'PRIORITY').write_text(f'release pid={os.getpid()}')
         with self.assertRaisesRegex(TimeoutError, 'release priority'):
-            with self.lease('web', timeout=.2):
+            with self.lease('web', timeout=.06, poll=.01):
                 pass
 
     def test_build_lock_waits_until_the_stages_are_done(self):
-        stage = self.hold('cargo', 'stage', seconds=1.5)
-        started = time.monotonic()
-        with build_lock.BuildLock(self.root, timeout=30, poll=.05):
-            self.assertGreater(time.monotonic() - started, .5)
-            self.assertFalse(build_lock.HandleSlot(self.root / 'lanes/cargo-1.lock').busy())
+        stop = self.root / 'stage.stop'
+        stage = self.hold('cargo', 'stage', seconds=30, stop=stop)
+        waiting = threading.Event()
+        acquired = threading.Event()
+        errors = []
+        real_drain = build_lock.drain
+
+        def watching_drain(*args, **kwargs):
+            def say(*a, **k):
+                if any('waiting for stages to finish' in str(part) for part in a):
+                    waiting.set()
+            kwargs['say'] = say
+            return real_drain(*args, **kwargs)
+
+        def acquire():
+            try:
+                with mock.patch.object(build_lock, 'drain', side_effect=watching_drain):
+                    with build_lock.BuildLock(self.root, timeout=30, poll=.01):
+                        acquired.set()
+                        self.assertFalse(build_lock.HandleSlot(self.root / 'lanes/cargo-1.lock').busy())
+            except BaseException as exc:
+                errors.append(exc)
+
+        waiter = threading.Thread(target=acquire)
+        waiter.start()
+        try:
+            self.assertTrue(waiting.wait(timeout=15), 'BuildLock never waited for the stage')
+            time.sleep(.05)
+            self.assertFalse(acquired.is_set(), 'BuildLock acquired while stage was still running')
+            self.assertIsNone(stage.poll())
+            self.assertTrue(build_lock.HandleSlot(self.root / 'lanes/cargo-1.lock').busy())
+        finally:
+            stop.touch()
+        waiter.join(timeout=30)
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual(errors, [])
+        self.assertTrue(acquired.is_set())
         self.assertEqual(stage.wait(timeout=30), 0)
 
     def test_a_gradle_lane_left_by_a_dead_owner_is_named_not_waited_for_or_removed(self):
@@ -347,7 +409,7 @@ class Lanes(unittest.TestCase):
 
     def test_build_lock_gives_up_without_removing_a_stage_lane(self):
         self.hold('gradle', 'gradle')
-        result = subprocess.run([sys.executable, build_lock.__file__, '--lock-directory', str(self.root), '--timeout', '0.5',
+        result = subprocess.run([sys.executable, build_lock.__file__, '--lock-directory', str(self.root), '--timeout', '0.15',
                                  '--', sys.executable, '-c', 'raise SystemExit("must not run")'],
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
@@ -370,7 +432,7 @@ class Lanes(unittest.TestCase):
             with self.lease('gradle'):
                 pass
         kill_tree(manual)
-        (lane / 'BUILD-LOCK').unlink(missing_ok=True)  # what a person does after checking the killed owner
+        unlink_when_released(lane / 'BUILD-LOCK')  # what a person does after checking the killed owner
         with self.lease('gradle'):
             self.assertIn('test', (lane / 'BUILD-LOCK').read_text())
 
@@ -530,6 +592,30 @@ try { 'acquired' } finally { Exit-CheckLocks $held -NoPause }
                 self.assertEqual(build_lock.gradle_lane(), expected / 'gradle-lane')
             self.assertEqual(build_lock.pool_directory(build_lock.DEFAULT_DIRECTORY), build_lock.DEFAULT_POOL)
 
+    def test_non_windows_defaults_use_user_cache_dir_and_respect_xdg_and_env_overrides(self):
+        if sys.platform == 'win32':
+            self.skipTest('non-Windows cache defaults only')
+        xdg = self.root / 'xdg-cache'
+        with mock.patch.dict(os.environ, {'XDG_CACHE_HOME': str(xdg)}):
+            self.assertEqual(build_lock.default_directory(), xdg / 'rubylight-build')
+            self.assertEqual(build_lock.lock_directory(), (xdg / 'rubylight-build').resolve())
+            self.assertEqual(build_lock.pool_directory(), xdg / 'rubylight-target-pool')
+            self.assertEqual(build_lock.gradle_lane(), (xdg / 'rubylight-build').resolve() / 'gradle-lane')
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('XDG_CACHE_HOME', None)
+            home_cache = pathlib.Path.home() / '.cache'
+            self.assertEqual(build_lock.default_directory(), home_cache / 'rubylight-build')
+            self.assertEqual(build_lock.pool_directory(), home_cache / 'rubylight-target-pool')
+            self.assertFalse(str(build_lock.default_directory()).startswith('/tmp'))
+            self.assertFalse(str(build_lock.pool_directory()).startswith('/tmp'))
+        custom_lock = self.root / 'custom-locks'
+        custom_pool = self.root / 'custom-pool'
+        with mock.patch.dict(os.environ, {build_lock.POOL_ENV: str(custom_pool)}):
+            self.assertEqual(build_lock.pool_directory(), custom_pool.resolve())
+        with mock.patch.dict(os.environ, {'RUBYLIGHT_LOCK_DIRECTORY': str(custom_lock)}):
+            self.assertEqual(build_lock.lock_directory(), custom_lock.resolve())
+            self.assertEqual(build_lock.pool_directory(), custom_lock.resolve() / 'target-pool')
+
     def test_concurrent_stage_leases_keep_lanes_held_thread_safe_and_preserve_external_lanes(self):
         os.environ[build_lock.CARGO_SLOTS_ENV] = '2'
         os.environ[build_lock.LANES_ENV] = 'external-parent-lane'
@@ -572,12 +658,15 @@ try { 'acquired' } finally { Exit-CheckLocks $held -NoPause }
     def test_environ_copy_is_thread_safe_under_concurrent_lane_transitions(self):
         errors = []
         stop = [False]
+        copies = [0]
 
         def copy_worker():
             try:
                 while not stop[0]:
                     snap = build_lock.environ_copy()
                     self.assertIsInstance(snap, dict)
+                    copies[0] += 1
+                    time.sleep(0.0005)
             except Exception as exc:
                 errors.append(repr(exc))
 
@@ -594,6 +683,7 @@ try { 'acquired' } finally { Exit-CheckLocks $held -NoPause }
             stop[0] = True
             copier.result()
         self.assertEqual(errors, [])
+        self.assertGreater(copies[0], 0)
 
     def _make_pool_slot(self, pool, name, mtime):
         slot_dir = pool / name
@@ -738,7 +828,7 @@ try { 'acquired' } finally { Exit-CheckLocks $held -NoPause }
                 mock.patch.object(time, 'sleep'):
             with self.assertRaises(PermissionError):
                 slot.release()
-        (self.root / 'gradle' / 'BUILD-LOCK').unlink(missing_ok=True)
+        unlink_when_released(self.root / 'gradle' / 'BUILD-LOCK')
 
     def test_stage_lease_auto_prunes_on_cargo_and_respects_zero_env_disable(self):
         pool = self.root / 'target-pool'

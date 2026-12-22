@@ -42,6 +42,7 @@ public final class PadTouchZoneHandler {
         private final MouseDeltaAccumulator accumY = new MouseDeltaAccumulator();
         private final PointerAcceleration[] accels = new PointerAcceleration[SLOTS];
         private final PadPointerMotion[] cameraMotions = new PadPointerMotion[SLOTS];
+        private final boolean[] pendingStickEmit = new boolean[SLOTS];
         private final int[] scratchDelta = new int[2];
 
         private String curve = PointerAcceleration.LINEAR;
@@ -52,6 +53,8 @@ public final class PadTouchZoneHandler {
         private StickSink stickSink;
         private int primarySlot = -1;
         private int decayingSlot = -1;
+        private int pendingOutX;
+        private int pendingOutY;
 
         public AimForwarder() {
             reconfigure(PointerAcceleration.LINEAR, PadTouchZone.DEFAULT_SENSITIVITY, false, false);
@@ -75,8 +78,12 @@ public final class PadTouchZoneHandler {
             this.curve = normalized;
             this.sensitivityPercent = clampedSens;
             this.invertY = invertY;
-            if (this.stickMode && !stickMode && this.stickSink != null) {
-                this.stickSink.onStick(true, 0f, 0f);
+            if (this.stickMode && !stickMode) {
+                pendingStickEmit[0] = false;
+                pendingStickEmit[1] = false;
+                if (this.stickSink != null) {
+                    this.stickSink.onStick(true, 0f, 0f);
+                }
             }
             this.stickMode = stickMode;
             for (int i = 0; i < SLOTS; i++) {
@@ -92,6 +99,7 @@ public final class PadTouchZoneHandler {
             if (existing >= 0) {
                 lastX[existing] = frameX;
                 lastY[existing] = frameY;
+                pendingStickEmit[existing] = false;
                 return true;
             }
             int free = tokens[0] == -1 ? 0 : (tokens[1] == -1 ? 1 : -1);
@@ -99,6 +107,7 @@ public final class PadTouchZoneHandler {
             tokens[free] = token;
             lastX[free] = frameX;
             lastY[free] = frameY;
+            pendingStickEmit[free] = false;
             accels[free].reset();
             cameraMotions[free].reset();
             if (primarySlot < 0) {
@@ -109,31 +118,73 @@ public final class PadTouchZoneHandler {
         }
 
         public boolean move(int token, float frameX, float frameY, long eventTimeNs, float density) {
+            return move(token, frameX, frameY, eventTimeNs, density, false);
+        }
+
+        public boolean move(int token, float frameX, float frameY, long eventTimeNs, float density, boolean historical) {
             int slot = slotOf(token);
             if (slot < 0) return false;
+            if (!Float.isFinite(frameX) || !Float.isFinite(frameY)) {
+                return flushNonHistoricalOnZeroDelta(slot, historical);
+            }
             float dx = frameX - lastX[slot];
             float dy = frameY - lastY[slot];
             lastX[slot] = frameX;
             lastY[slot] = frameY;
-            if (dx == 0f && dy == 0f) return false;
-            if (!Float.isFinite(dx) || !Float.isFinite(dy)) return false;
-            float effectiveDy = invertY ? -dy : dy;
-            primarySlot = slot;
-            decayingSlot = -1;
+            if ((dx != 0f || dy != 0f) && Float.isFinite(dx) && Float.isFinite(dy)) {
+                float effectiveDy = invertY ? -dy : dy;
+                primarySlot = slot;
+                decayingSlot = -1;
+                if (stickMode) {
+                    cameraMotions[slot].move(dx, effectiveDy, eventTimeNs, density, scratchDelta);
+                    if (historical) {
+                        pendingStickEmit[slot] = true;
+                    } else {
+                        pendingStickEmit[slot] = false;
+                        if (stickSink != null) {
+                            stickSink.onStick(true, cameraMotions[slot].cameraX(), cameraMotions[slot].cameraY());
+                        }
+                    }
+                    return true;
+                }
+                float gain = accels[slot].gain(dx, effectiveDy, eventTimeNs, density);
+                float scale = gain * (sensitivityPercent / 100f);
+                pendingOutX += accumX.scale(dx, scale);
+                pendingOutY += accumY.scale(effectiveDy, scale);
+                if (!historical) {
+                    if ((pendingOutX != 0 || pendingOutY != 0) && pointerOut != null) {
+                        pointerOut.move(pendingOutX, pendingOutY);
+                    }
+                    pendingOutX = 0;
+                    pendingOutY = 0;
+                }
+                return true;
+            }
+            return flushNonHistoricalOnZeroDelta(slot, historical);
+        }
+
+        private boolean flushNonHistoricalOnZeroDelta(int slot, boolean historical) {
+            if (historical) {
+                return false;
+            }
             if (stickMode) {
-                cameraMotions[slot].move(dx, effectiveDy, eventTimeNs, density, scratchDelta);
+                if (!pendingStickEmit[slot]) {
+                    return false;
+                }
+                pendingStickEmit[slot] = false;
                 if (stickSink != null) {
                     stickSink.onStick(true, cameraMotions[slot].cameraX(), cameraMotions[slot].cameraY());
                 }
                 return true;
             }
-            float gain = accels[slot].gain(dx, effectiveDy, eventTimeNs, density);
-            float scale = gain * (sensitivityPercent / 100f);
-            int outX = accumX.scale(dx, scale);
-            int outY = accumY.scale(effectiveDy, scale);
-            if ((outX != 0 || outY != 0) && pointerOut != null) {
-                pointerOut.move(outX, outY);
+            if (pendingOutX == 0 && pendingOutY == 0) {
+                return false;
             }
+            if (pointerOut != null) {
+                pointerOut.move(pendingOutX, pendingOutY);
+            }
+            pendingOutX = 0;
+            pendingOutY = 0;
             return true;
         }
 
@@ -143,6 +194,7 @@ public final class PadTouchZoneHandler {
             tokens[slot] = -1;
             lastX[slot] = 0f;
             lastY[slot] = 0f;
+            pendingStickEmit[slot] = false;
             int other = 1 - slot;
             if (tokens[other] != -1) {
                 primarySlot = other;
@@ -188,6 +240,7 @@ public final class PadTouchZoneHandler {
                 tokens[slot] = -1;
                 lastX[slot] = 0f;
                 lastY[slot] = 0f;
+                pendingStickEmit[slot] = false;
                 if (accels[slot] != null) accels[slot].reset();
                 if (cameraMotions[slot] != null) cameraMotions[slot].reset();
                 int other = 1 - slot;
@@ -224,8 +277,11 @@ public final class PadTouchZoneHandler {
             boolean wasStick = stickMode && (activeCount() > 0 || decayingSlot >= 0);
             tokens[0] = tokens[1] = -1;
             lastX[0] = lastY[0] = lastX[1] = lastY[1] = 0f;
+            pendingStickEmit[0] = pendingStickEmit[1] = false;
             primarySlot = -1;
             decayingSlot = -1;
+            pendingOutX = 0;
+            pendingOutY = 0;
             accumX.reset();
             accumY.reset();
             for (int i = 0; i < SLOTS; i++) {
@@ -318,12 +374,18 @@ public final class PadTouchZoneHandler {
 
     public void move(int pointerId, float localX, float localY, float frameX, float frameY,
                      long eventTimeNs, float density) {
+        move(pointerId, localX, localY, frameX, frameY, eventTimeNs, density, false);
+    }
+
+    public void move(int pointerId, float localX, float localY, float frameX, float frameY,
+                     long eventTimeNs, float density, boolean historical) {
         if (pointerId != activePointer) return;
         float dx = localX - touchLocalX;
         float dy = localY - touchLocalY;
         touchLocalX = localX;
         touchLocalY = localY;
         if (zone.kind.isMove()) {
+            if (historical) return;
             stick.move(localX, localY);
             emitMoveState();
             return;
@@ -334,7 +396,7 @@ public final class PadTouchZoneHandler {
                 tapEligible = false;
             }
         }
-        aim.move(aimToken, frameX, frameY, eventTimeNs, density);
+        aim.move(aimToken, frameX, frameY, eventTimeNs, density, historical);
     }
 
     public void up(int pointerId, long timeMs) {

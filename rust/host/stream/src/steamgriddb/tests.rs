@@ -124,6 +124,15 @@ fn with_key(f: &Fixture) {
     changed(f);
 }
 fn add(f: &Fixture, app: Value) {
+    // The apps these tests look up are games: mark a plain one managed, as a sync or
+    // import would, so `wanted` recognises it. Tests of the recognition itself push
+    // their apps directly.
+    let mut app = app;
+    if !recognizably_game(&app)
+        && let Some(fields) = app.as_object_mut()
+    {
+        fields.insert("launcher-managed".into(), json!("auto"));
+    }
     crate::steam::update_apps(&f.host, |apps| {
         apps.push(app);
         true
@@ -462,7 +471,16 @@ fn only_a_401_refuses_the_key_and_tells_the_console_until_the_key_changes() {
     let empty = Fake::new(|_| reply(200, r#"{"success":true,"data":[]}"#));
     watch_with(&f.host, &empty);
     assert_eq!(empty.paths(), ["/search/autocomplete/Nothing%20Like%20It"]);
-    assert!(waiting(&f.host.directory.join("covers"), "none"));
+    assert!(waiting(
+        &f.host.directory.join("covers"),
+        "none",
+        Wanted {
+            uuid: "none".into(),
+            name: "Nothing Like It".into(),
+            steam: None,
+        }
+        .fingerprint()
+    ));
     changed(&f);
     watch_with(&f.host, &empty);
     assert_eq!(empty.paths().len(), 1, "it waits ten minutes");
@@ -794,6 +812,63 @@ fn empty_600x900_grids_fall_back_to_broader_portrait_and_square_dimensions() {
         fake.paths()
     );
     assert!(!should_trigger(&f.host), "no more uncovered apps");
+}
+
+#[test]
+fn a_plain_user_app_and_an_app_whose_uuid_cannot_name_a_file_are_never_looked_up() {
+    let f = Fixture::new();
+    with_key(&f);
+    // Pushed directly, with no Steam, launcher or Playnite mark: not a game a cover
+    // lookup may be sent for, however coverless.
+    crate::steam::update_apps(&f.host, |apps| {
+        apps.push(json!({"name": "My Tool", "uuid": "tool1", "cmd": "C:/Tools/tool.exe"}));
+        apps.push(json!({"name": "Sneaky", "uuid": "../evil", "launcher-source": "epic", "launcher-id": "1"}));
+        true
+    })
+    .unwrap();
+    let fake = steamgriddb(true);
+    watch_with(&f.host, &fake);
+    assert!(fake.paths().is_empty(), "nothing asked: {:?}", fake.paths());
+    assert_eq!(image(&f, "tool1"), "");
+}
+
+#[test]
+fn a_renamed_app_asks_again_at_once_instead_of_waiting_out_its_old_name() {
+    let f = Fixture::new();
+    with_key(&f);
+    add(&f, json!({"name": "Nothing Like It", "uuid": "renamed"}));
+    let empty = Fake::new(|_| reply(200, r#"{"success":true,"data":[]}"#));
+    watch_with(&f.host, &empty);
+    assert_eq!(empty.paths(), ["/search/autocomplete/Nothing%20Like%20It"]);
+    assert!(failed_marker(&f, "renamed").exists());
+    assert!(
+        f.host
+            .directory
+            .join("covers")
+            .join("sgdb_renamed.failed.fp")
+            .exists(),
+        "the failure's fingerprint sits beside the marker"
+    );
+    // Renamed: the old failure no longer holds the lookup.
+    crate::steam::update_apps(&f.host, |apps| {
+        let app = apps
+            .iter_mut()
+            .find(|app| app["uuid"] == "renamed")
+            .unwrap();
+        app["name"] = json!("Hollow Knight");
+        true
+    })
+    .unwrap();
+    changed(&f);
+    let fake = steamgriddb(true);
+    watch_with(&f.host, &fake);
+    assert!(
+        fake.paths()
+            .contains(&"/search/autocomplete/Hollow%20Knight".to_owned()),
+        "{:?}",
+        fake.paths()
+    );
+    assert!(image(&f, "renamed").ends_with("sgdb_renamed.png"));
 }
 
 #[test]

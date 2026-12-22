@@ -8,7 +8,7 @@ use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jfloat, jint, jlong};
 use nightjar_core::control::ClientMessage;
 use rubylight_protocol::control::{HostTimingRequest, LinkNoticeRequest, Reconfigure};
 
-use crate::{engine, extras, jbool, platform, renderers, string};
+use crate::{bridge, engine, extras, jbool, platform, renderers, string};
 
 /// Apollo's server command (0x3000): one or four bytes, Sunshine hosts only.
 #[unsafe(no_mangle)]
@@ -17,7 +17,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendServerCom
     _: JClass,
     payload: JByteArray,
 ) -> jboolean {
-    let Ok(bytes) = env.convert_byte_array(&payload) else {
+    let Some(bytes) = bridge::byte_array_vec(&env, &payload) else {
         return JNI_FALSE;
     };
     jbool(engine::send(ClientMessage::ServerCommand(bytes)))
@@ -116,6 +116,22 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_flushPhaseLoc
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_resetPhaseLock(
+    _: JNIEnv,
+    _: JClass,
+) {
+    engine::reset_phase_lock();
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_releasePhaseLock(
+    _: JNIEnv,
+    _: JClass,
+) {
+    engine::release_phase_lock();
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_getPhaseLockLeadUs(
     _: JNIEnv,
     _: JClass,
@@ -129,14 +145,11 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_getAudioStrea
     _: JClass,
     out: JLongArray,
 ) -> jboolean {
-    if out.is_null() || env.get_array_length(&out).unwrap_or(0) < 5 {
-        return JNI_FALSE;
-    }
     let stats = crate::renderers::audio_stream_stats();
     if stats[0] == 0 {
         return JNI_FALSE;
     }
-    jbool(env.set_long_array_region(&out, 0, &stats).is_ok())
+    jbool(bridge::write_longs(&env, &out, &stats))
 }
 
 #[unsafe(no_mangle)]
@@ -193,17 +206,11 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendMicrophon
     samples: jint,
 ) -> jint {
     let samples = samples.max(0) as usize;
-    if pcm.is_null()
-        || !extras::valid_microphone_frame(samples)
-        || env.get_array_length(&pcm).unwrap_or(0) < samples as i32
-    {
+    if !extras::valid_microphone_frame(samples) {
         return -1;
     }
     let mut buf = [0i16; 2880];
-    if env
-        .get_short_array_region(&pcm, 0, &mut buf[..samples])
-        .is_err()
-    {
+    if !bridge::read_shorts(&env, &pcm, &mut buf[..samples]) {
         return -1;
     }
     engine::send_microphone(&buf[..samples])
@@ -309,7 +316,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_captureLatenc
     _: JClass,
     out: JLongArray,
 ) -> jboolean {
-    if env.get_array_length(&out).unwrap_or(0) < 4 {
+    if !bridge::array_len(&env, &out).is_some_and(|n| n >= 4) {
         return JNI_FALSE;
     }
     let Some(stats) = engine::capture_latency_stats() else {
@@ -321,7 +328,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_captureLatenc
         stats.p95_us as i64,
         stats.uncertainty_us as i64,
     ];
-    jbool(env.set_long_array_region(&out, 0, &values).is_ok())
+    jbool(bridge::write_longs_unchecked(&env, &out, &values))
 }
 
 #[unsafe(no_mangle)]
@@ -360,7 +367,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_presentClockS
     ready_ns: jlong,
     out: JLongArray,
 ) -> jboolean {
-    if host_us < 0 || ready_ns <= 0 || env.get_array_length(&out).unwrap_or(0) < 4 {
+    if host_us < 0 || ready_ns <= 0 || !bridge::array_len(&env, &out).is_some_and(|n| n >= 4) {
         return JNI_FALSE;
     }
     let ready_us = ready_ns as u64 / 1000;
@@ -381,7 +388,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_presentClockS
         s.latency_us.unwrap_or(-1),
         i64::from(s.late),
     ];
-    jbool(env.set_long_array_region(&out, 0, &values).is_ok())
+    jbool(bridge::write_longs_unchecked(&env, &out, &values))
 }
 
 /// out: release time (ns), vsync (ns), vsync index, flags (1 late, 2 shares the previous frame's
@@ -402,7 +409,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_presentClockS
     if host_us < 0
         || ready_ns <= 0
         || interval_ns <= 0
-        || env.get_array_length(&out).unwrap_or(0) < 7
+        || !bridge::array_len(&env, &out).is_some_and(|n| n >= 7)
     {
         return JNI_FALSE;
     }
@@ -415,7 +422,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_presentClockS
         return JNI_FALSE;
     };
     let values = extras::grid_schedule_to_ns(&s, ready_ns, anchor_ns, interval_ns, lead_ns);
-    jbool(env.set_long_array_region(&out, 0, &values).is_ok())
+    jbool(bridge::write_longs_unchecked(&env, &out, &values))
 }
 
 /// A frame's host time (us) for the content rate.
@@ -446,16 +453,17 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_presentClockS
     _: JClass,
     out: JLongArray,
 ) -> jboolean {
-    if env.get_array_length(&out).unwrap_or(0) < 3 {
+    if !bridge::array_len(&env, &out).is_some_and(|n| n >= 3) {
         return JNI_FALSE;
     }
     let Some((frames, late, rtt)) = engine::present_clock_stats() else {
         return JNI_FALSE;
     };
-    jbool(
-        env.set_long_array_region(&out, 0, &[frames as i64, late as i64, rtt])
-            .is_ok(),
-    )
+    jbool(bridge::write_longs_unchecked(
+        &env,
+        &out,
+        &[frames as i64, late as i64, rtt],
+    ))
 }
 
 /// out: host-to-client clock offset (us, `client = host + offset`) now and the round trip (us) of
@@ -466,13 +474,13 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_presentClockO
     _: JClass,
     out: JLongArray,
 ) -> jboolean {
-    if env.get_array_length(&out).unwrap_or(0) < 2 {
+    if !bridge::array_len(&env, &out).is_some_and(|n| n >= 2) {
         return JNI_FALSE;
     }
     let Some((offset, rtt)) = engine::present_clock_offset(platform::monotonic_us()) else {
         return JNI_FALSE;
     };
-    jbool(env.set_long_array_region(&out, 0, &[offset, rtt]).is_ok())
+    jbool(bridge::write_longs_unchecked(&env, &out, &[offset, rtt]))
 }
 
 #[unsafe(no_mangle)]
@@ -610,9 +618,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_clipboardSync
     if png.is_null() {
         return engine::CLIPBOARD_COPY_SKIPPED;
     }
-    match env.convert_byte_array(&png) {
-        Ok(bytes) => engine::clipboard_sync_local_png(bytes),
-        Err(_) => engine::CLIPBOARD_COPY_FAILED,
+    match bridge::byte_array_vec(&env, &png) {
+        Some(bytes) => engine::clipboard_sync_local_png(bytes),
+        None => engine::CLIPBOARD_COPY_FAILED,
     }
 }
 
@@ -662,13 +670,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_sendControlle
     kind: jint,
     payload: JByteArray,
 ) -> jboolean {
-    if payload.is_null() {
-        return JNI_FALSE;
-    }
-    let Ok(bytes) = env.convert_byte_array(&payload) else {
+    let Some(bytes) = bridge::byte_array_vec(&env, &payload) else {
         return JNI_FALSE;
     };
-    match extras::controller_audio_message(kind, &bytes) {
+    match extras::controller_audio_message_owned(kind, bytes) {
         Some(message) => jbool(engine::send(message)),
         None => JNI_FALSE,
     }

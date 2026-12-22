@@ -72,9 +72,30 @@ pub fn refused(path: &str) -> Option<Refusal> {
         .then_some(Refusal::Device)
 }
 
+/// Native absolute paths for filesystem operations on non-Windows builds of the core.
+/// Keep Windows drive syntax separate and reject UNC and device spellings on every OS.
+pub(crate) fn posix_absolute(path: &str) -> bool {
+    cfg!(not(windows)) && path.starts_with('/') && refused(path).is_none()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_paths_do_not_admit_shares_or_devices() {
+        assert_eq!(posix_absolute("/tmp/game"), cfg!(not(windows)));
+        for path in [
+            "relative",
+            r"\game",
+            "//server/share",
+            r"/\share",
+            "/??/UNC/server",
+            "/tmp/NUL",
+        ] {
+            assert!(!posix_absolute(path), "{path}");
+        }
+    }
 
     #[test]
     fn network_paths_are_refused_in_every_spelling() {

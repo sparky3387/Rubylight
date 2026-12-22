@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use super::{period_ms, BitrateTrial, StreamHealth, TrialOffer, TrialRefused};
+use super::{BitrateTrial, StreamHealth, TrialOffer, TrialRefused, period_ms};
 use crate::stats::Stats;
 use crate::trace::{Args, Subject};
 

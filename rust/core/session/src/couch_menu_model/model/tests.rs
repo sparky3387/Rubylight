@@ -48,8 +48,48 @@ pub(crate) const CATALOGUE: &[(&str, &str, &str)] = &[
     ("off", "Off", "Aus"),
     (
         "hint",
-        "Enter/A: select  Esc/B: back",
+        "A: select  B: back  Chord: close",
         "Enter/A: wählen  Esc/B: zurück",
+    ),
+    (
+        "hint_first",
+        "Chord: close  A: select  B: back",
+        "Chord: close  A: select  B: back",
+    ),
+    (
+        "confirm_expired",
+        "Confirm expired - press again",
+        "Confirm expired - press again",
+    ),
+    (
+        "fail_not_paired",
+        "Not paired - re-pair in console",
+        "Not paired - re-pair in console",
+    ),
+    (
+        "fail_no_row",
+        "That row is not in this menu",
+        "That row is not in this menu",
+    ),
+    (
+        "fail_command_permission",
+        "PC commands off for this device",
+        "PC commands off for this device",
+    ),
+    (
+        "fail_command_changed",
+        "Command changed - reopen menu",
+        "Command changed - reopen menu",
+    ),
+    (
+        "fail_command_start",
+        "Command did not start - retry",
+        "Command did not start - retry",
+    ),
+    (
+        "fail_graphics_unavailable",
+        "Graphics settings not in menu",
+        "Graphics settings not in menu",
     ),
 ];
 
@@ -66,6 +106,10 @@ pub(crate) const HOST_STRINGS: &[(&str, &str)] = &[
     ),
     ("Night mode", "Nachtmodus"),
     ("Headphone surround", "Kopfhörer-Surround"),
+    ("Privacy curtain", "Sichtschutz"),
+    ("Blank", "Schwarz"),
+    ("Poster", "Poster"),
+    ("Save clip", "Clip speichern"),
     ("Encoder focus", "Encoder-Fokus"),
     ("Still areas", "Ruhige Bereiche"),
     ("Still areas and centre", "Ruhige Bereiche und Mitte"),
@@ -214,7 +258,18 @@ impl Run {
     }
     fn message(&self) -> String {
         let lines = self.menu.lines(&self.snap);
-        lines[lines.len() - 2].text.clone()
+        // The message lines sit above the hint; a wrapped message joins
+        // back into one string.
+        let mut parts: Vec<&str> = Vec::new();
+        for line in lines[..lines.len() - 1].iter().rev() {
+            if matches!(line.style, Style::Message | Style::Error) {
+                parts.push(line.text.trim());
+            } else {
+                break;
+            }
+        }
+        parts.reverse();
+        parts.join(" ")
     }
     /// Moves the focus down to the row whose text starts with `label`.
     fn focus(&mut self, label: &str) {
@@ -229,17 +284,43 @@ impl Run {
 }
 
 #[test]
-fn couch_menu_strings_load_from_the_catalogue_and_fail_loudly() {
+fn couch_menu_setting_from_radeon_keeps_its_label_and_locks_non_configurable_states() {
+    let mut setting = radeon::Setting {
+        id: "graphics.anti_lag".into(),
+        group: "graphics".into(),
+        kind: Kind::Toggle,
+        state: ControlState::Configurable,
+        value: Some(Value::Bool(true)),
+        range: None,
+        options: vec![],
+        unit: None,
+        restore: None,
+        reason: None,
+        message: None,
+    };
+    let row = Setting::from_radeon(&setting, "Anti-Lag".into());
+    assert_eq!(row.id, "graphics.anti_lag");
+    assert_eq!(row.label, "Anti-Lag", "the driver's label, not the id");
+    assert_eq!(row.control, Control::Toggle(true));
+    assert_eq!(row.availability, Availability::Ready);
+    assert!(row.needs_host_control);
+    setting.state = ControlState::ReadOnly;
+    setting.reason = Some("read_only".into());
+    let row = Setting::from_radeon(&setting, "Anti-Lag".into());
+    assert_eq!(row.availability, Availability::Locked("read_only".into()));
+}
+
+#[test]
+fn couch_menu_strings_load_from_the_catalogue_and_fail_softly() {
     assert_eq!(Strings::KEYS.len(), CATALOGUE.len());
     for (key, (catalogue, ..)) in Strings::KEYS.iter().zip(CATALOGUE) {
         assert_eq!(key, catalogue);
     }
     assert_eq!(strings(true).title, "Host-Menü");
-    let missing = Strings::from_lookup(|path| (path != "couch_menu/hint").then(|| "x".into()));
-    assert_eq!(
-        missing,
-        Err("couch menu: string couch_menu/hint is missing".into())
-    );
+    // One bad string must not refuse the whole menu: it falls back to English.
+    let missing =
+        Strings::from_lookup(|path| (path != "couch_menu/hint").then(|| "x".into())).unwrap();
+    assert_eq!(missing.hint, "A: select  B: back  Chord: close");
     let ellipsis = Strings::from_lookup(|path| {
         Some(
             if path == "couch_menu/working" {
@@ -249,11 +330,9 @@ fn couch_menu_strings_load_from_the_catalogue_and_fail_loudly() {
             }
             .into(),
         )
-    });
-    assert_eq!(
-        ellipsis,
-        Err("couch menu: string couch_menu/working has '…', outside Latin-1".into())
-    );
+    })
+    .unwrap();
+    assert_eq!(ellipsis.working, "Working...");
 }
 
 #[test]
@@ -290,7 +369,11 @@ fn couch_menu_all_latin1_locale_catalogues_are_valid() {
         let loaded = Strings::from_lookup(lookup).unwrap_or_else(|e| panic!("{locale}: {e}"));
         assert!(!loaded.close_game.is_empty(), "{locale}");
         for key in Strings::KEYS {
-            let text = lookup(&format!("couch_menu/{key}")).unwrap();
+            // A key only the English catalogue has falls back to English
+            // at runtime; it is not required in every locale file.
+            let Some(text) = lookup(&format!("couch_menu/{key}")) else {
+                continue;
+            };
             assert!(
                 text.chars().count() <= COLUMNS as usize,
                 "{locale} couch_menu/{key}: {text:?} exceeds {COLUMNS} chars"
@@ -299,6 +382,15 @@ fn couch_menu_all_latin1_locale_catalogues_are_valid() {
         }
         for key in items::ALL {
             let path = items::label_path(key);
+            let label = lookup(&path).unwrap_or_else(|| panic!("{locale} missing {path}"));
+            assert_eq!(font::uncovered(&label), None, "{locale} {path}: {label}");
+            assert!(
+                label.chars().count() <= COLUMNS as usize,
+                "{locale} {path}: {label:?} exceeds {COLUMNS} chars"
+            );
+        }
+        for key in ["curtain_blank", "curtain_poster"] {
+            let path = format!("couch_menu/{key}");
             let label = lookup(&path).unwrap_or_else(|| panic!("{locale} missing {path}"));
             assert_eq!(font::uncovered(&label), None, "{locale} {path}: {label}");
             assert!(
@@ -326,7 +418,7 @@ fn couch_menu_model_main_page_rows_in_order() {
             "End session",
             "Quit game",
             "",
-            "Enter/A: select  Esc/B: back",
+            "Chord: close  A: select  B: back",
         ]
     );
     assert!(run.focused().starts_with("Back to game"));
@@ -414,7 +506,7 @@ fn couch_menu_model_confirm_window_is_5_s() {
     assert_eq!(run.nav(Nav::Accept), None);
     run.after(CONFIRM);
     assert!(run.menu.tick(run.now), "the expiry redraws");
-    assert_eq!(run.message(), "");
+    assert_eq!(run.message(), "Confirm expired - press again");
     assert_eq!(run.menu.next_due(), None);
     assert_eq!(run.nav(Nav::Accept), None);
     assert_eq!(run.nav(Nav::Accept), Some(Action::CloseGame));

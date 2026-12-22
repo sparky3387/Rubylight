@@ -43,6 +43,22 @@ fn the_fec_whole_payload_limit_is_the_largest_frame_with_full_parity() {
     assert_eq!(limit, 848 * 1376 - 8);
     assert!(!packetizer.fec_limited(limit));
     assert!(packetizer.fec_limited(limit + 1));
+    // The same 848 shards have eight fewer payload bytes with capture timing.
+    let timed = packetizer.fec_whole_payload_limit_for_header(16);
+    assert_eq!(timed, 1_166_832);
+    assert_eq!(
+        packetizer
+            .conventional_plan_for_header(timed, 16)
+            .percentage,
+        20
+    );
+    assert_eq!(
+        packetizer
+            .conventional_plan_for_header(limit, 16)
+            .percentage,
+        19
+    );
+    assert!(packetizer.fec_limited_for_header(timed + 1, 16));
     // Less parity fits more data; none fits all four full blocks.
     packetizer.fec_percent = 10;
     assert!(packetizer.fec_whole_payload_limit() > limit);

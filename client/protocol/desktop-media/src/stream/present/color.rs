@@ -20,6 +20,19 @@ pub(super) fn shows_hdr(hdr_mode: Option<bool>, hdr_stream: bool, color_trc: i32
     hdr_mode.unwrap_or(hdr_stream || color_trc == TRC_PQ || color_trc == TRC_HLG)
 }
 
+/// Whether `next` changes any structural plane/pipeline parameter relative to `previous`,
+/// ignoring dynamic per-frame HLG display floats (`[4]` peak, `[5]` gamma, `[7]` white / 80
+/// when HLG flag `128` is active on both) so EDR/HDR headroom changes update uniforms in place
+/// without tearing down GPU textures or passes.
+pub(super) fn planar_format_changed(previous: [u32; 8], next: [u32; 8]) -> bool {
+    const HLG_FLAG: u32 = 1 << 7;
+    if previous[6] & HLG_FLAG != 0 && next[6] & HLG_FLAG != 0 {
+        previous[0..4] != next[0..4] || previous[6] != next[6]
+    } else {
+        previous != next
+    }
+}
+
 /// The plane shader's constants for a software-decoded planar picture: its colour description is
 /// FFmpeg's, read as `colorspace` reads it (the shader's matrix 0 is BT.601, 2 BT.2020, else BT.709).
 /// An HDR picture with the HLG transfer gets the shader's HLG flag (128), never PQ, with the
@@ -73,8 +86,8 @@ pub(in crate::stream) fn planar_parameters(
 /// Whether a packed picture takes the other reconstruction than the one made: from planes for a
 /// Vulkan picture (mapped VAAPI or Vulkan video, `vulkan_picture`) where the made one reads memory
 /// (no `planes`), or the reverse, as when a new decoder's map fails.
-// Both Linux and macOS use the Vulkan/Metal plane paths; tested everywhere.
-#[cfg(any(unix, test))]
+// Only Linux uses the Vulkan plane reconstruction path; tested everywhere.
+#[cfg(any(target_os = "linux", test))]
 pub(super) fn packed_path_changed(
     reconstruction: bool,
     vulkan_picture: bool,
@@ -146,6 +159,47 @@ pub(in crate::stream) const SDL_COLORSPACE_BT2020_SDR_LIMITED: SDL_Colorspace =
 pub(in crate::stream) const SDL_COLORSPACE_BT2020_SDR_FULL: SDL_Colorspace =
     SDL_Colorspace(0x2210_25C9);
 
+/// Fills unspecified FFmpeg frame colour metadata (`AVCOL_RANGE_UNSPECIFIED = 0`,
+/// `AVCOL_SPC_UNSPECIFIED = 2`) from the negotiated stream `setup`, while preserving any
+/// range or matrix explicitly signalled by the bitstream (including identity `AVCOL_SPC_RGB = 0`).
+pub(super) fn apply_setup_color_defaults(
+    info: &mut FrameInfo,
+    setup: &nightjar_core::session::VideoSetup,
+) {
+    if info.color_range == 0 {
+        info.color_range = if setup.color_range == nightjar_core::sdp::COLOR_RANGE_FULL {
+            2
+        } else {
+            1
+        };
+    }
+    if info.color_space == 2 {
+        info.color_space = match setup.color_space {
+            nightjar_core::sdp::COLORSPACE_REC_601 => 5,
+            nightjar_core::sdp::COLORSPACE_REC_2020 => 9,
+            _ => 1,
+        };
+    }
+}
+
+/// Preserves already-resolved colour metadata from `resolved` when a mapped hardware frame
+/// (`VAAPI` / `VideoToolbox`) reports unspecified range (`0`), matrix (`2`), or transfer
+/// (internal `0` or FFmpeg `AVCOL_TRC_UNSPECIFIED = 2`).
+// Linux (VAAPI) and macOS/iOS (VideoToolbox) HLG plane-shader mapping; tested everywhere.
+#[cfg(any(unix, test))]
+pub(super) fn merge_mapped_color_info(mut mapped: FrameInfo, resolved: &FrameInfo) -> FrameInfo {
+    if mapped.color_range == 0 {
+        mapped.color_range = resolved.color_range;
+    }
+    if mapped.color_space == 2 {
+        mapped.color_space = resolved.color_space;
+    }
+    if matches!(mapped.color_trc, 0 | 2) {
+        mapped.color_trc = resolved.color_trc;
+    }
+    mapped
+}
+
 /// FFmpeg's colour description as an SDL colorspace, using the presenter's `hdr` decision so
 /// 10-bit SDR BT.2020 frames never receive SDL's PQ-carrying `SDL_COLORSPACE_BT2020_*` spaces.
 pub(super) fn colorspace_for(info: &FrameInfo, hdr: bool) -> SDL_Colorspace {
@@ -155,19 +209,18 @@ pub(super) fn colorspace_for(info: &FrameInfo, hdr: bool) -> SDL_Colorspace {
     // A PQ picture is YCbCr BT.2020 (SDL's BT2020_* spaces carry the PQ transfer). SDL_COLORSPACE_HDR10
     // is an RGB space with the identity matrix: SDL's D3D11 renderer cannot make a P010 texture in it
     // ("Unsupported YUV colorspace"), which showed as "Cannot show d3d11 pictures".
-    if hdr {
-        if info.color_trc == TRC_PQ || matches!(info.color_space, 9 | 10) {
-            return if full {
-                SDL_COLORSPACE_BT2020_FULL
-            } else {
-                SDL_COLORSPACE_BT2020_LIMITED
-            };
-        }
-        return match (info.color_space, full) {
-            (5 | 6, false) => SDL_COLORSPACE_BT601_LIMITED,
-            (5 | 6, true) => SDL_COLORSPACE_BT601_FULL,
-            (_, true) => SDL_COLORSPACE_BT709_FULL,
-            _ => SDL_COLORSPACE_BT709_LIMITED,
+    // SDL's BT2020 spaces carry the PQ transfer, so they are only for a PQ picture or one
+    // with no transfer signaled in an HDR session. An explicit transfer (HLG, or an SDR
+    // transfer in an HDR-negotiated session, e.g. before the host's HDR mode arrives or
+    // after it toggles back) keeps its own space below instead of being PQ-decoded.
+    if hdr
+        && (info.color_trc == TRC_PQ
+            || (matches!(info.color_trc, 0 | 2) && matches!(info.color_space, 9 | 10)))
+    {
+        return if full {
+            SDL_COLORSPACE_BT2020_FULL
+        } else {
+            SDL_COLORSPACE_BT2020_LIMITED
         };
     }
     match (info.color_space, full) {
@@ -180,12 +233,20 @@ pub(super) fn colorspace_for(info: &FrameInfo, hdr: bool) -> SDL_Colorspace {
     }
 }
 
+/// Whether an HDR-shown picture is a PQ picture for the presenter's HDR path: it signals
+/// PQ, or it signals no transfer and is 10-bit (HDR10 without a VUI transfer, shown as PQ
+/// because the session negotiated HDR). An explicit HLG or SDR transfer is never PQ, even
+/// in an HDR session.
+pub(super) fn hdr_pq_frame(hdr: bool, info: &FrameInfo) -> bool {
+    hdr && (info.color_trc == TRC_PQ || (matches!(info.color_trc, 0 | 2) && info.ten_bit != 0))
+}
+
 /// FFmpeg's colour description as an SDL colorspace, inferring HDR from the frame's VUI transfer.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn colorspace(info: &FrameInfo) -> SDL_Colorspace {
     let hdr = info.color_trc == TRC_PQ
         || info.color_trc == TRC_HLG
-        || (info.color_trc == 0 && matches!(info.color_space, 9 | 10));
+        || (matches!(info.color_trc, 0 | 2) && matches!(info.color_space, 9 | 10));
     colorspace_for(info, hdr)
 }
 
@@ -281,7 +342,7 @@ pub(super) fn hdr_white_level_for(reported: f32, macos: bool) -> f32 {
 ///
 /// # Safety
 /// `renderer` must be a live `SDL_Renderer` owned by the presenting thread.
-pub(super) unsafe fn hdr_white_level(renderer: *mut SDL_Renderer) -> f32 {
+pub(in crate::stream) unsafe fn hdr_white_level(renderer: *mut SDL_Renderer) -> f32 {
     // SAFETY: Caller guarantees `renderer` is live on the presenting thread.
     let reported = unsafe {
         SDL_GetFloatProperty(
@@ -290,7 +351,14 @@ pub(super) unsafe fn hdr_white_level(renderer: *mut SDL_Renderer) -> f32 {
             1.0,
         )
     };
-    hdr_white_level_for(reported, cfg!(any(target_os = "macos", target_os = "ios")))
+    hdr_white_level_for(
+        reported,
+        cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "tvos"
+        )),
+    )
 }
 
 /// The white point and headroom a texture is created with. `white_level` is the renderer's SDR
@@ -330,4 +398,60 @@ pub(super) fn pixel_format_name(format: SDL_PixelFormat) -> String {
     unsafe { std::ffi::CStr::from_ptr(name) }
         .to_string_lossy()
         .into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hlg_headroom_changes_do_not_invalidate_structural_planar_format() {
+        let info = FrameInfo {
+            kind: media::FRAME_P010,
+            width: 3840,
+            height: 2160,
+            ten_bit: 1,
+            pts: 0,
+            color_range: 1,
+            color_space: 9,
+            color_trc: TRC_HLG,
+            centred_chroma: false,
+            data: [std::ptr::null_mut(); 3],
+            linesize: [0; 3],
+        };
+        let layout = media::PlanarLayout {
+            width: 3840,
+            height: 2160,
+            chroma444: false,
+            ten_bit: true,
+        };
+        let p_low = planar_parameters(&info, layout, true, 1.0, 2.5);
+        let p_high = planar_parameters(&info, layout, true, 2.0, 5.0);
+        assert_ne!(p_low, p_high, "dynamic HLG display floats differ");
+        assert!(
+            !planar_format_changed(p_low, p_high),
+            "HLG headroom/white changes must update uniforms without destroying VideoTexture"
+        );
+
+        let pq_info = FrameInfo {
+            color_trc: TRC_PQ,
+            ..info
+        };
+        let pq = planar_parameters(&pq_info, layout, true, 1.0, 2.5);
+        assert!(
+            planar_format_changed(p_low, pq),
+            "transfer change is structural"
+        );
+
+        let resized = media::PlanarLayout {
+            width: 1920,
+            height: 1080,
+            ..layout
+        };
+        let p_small = planar_parameters(&info, resized, true, 1.0, 2.5);
+        assert!(
+            planar_format_changed(p_low, p_small),
+            "dimensions change is structural"
+        );
+    }
 }

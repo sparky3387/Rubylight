@@ -25,6 +25,8 @@ adds REAL-CLIENT.json.
 .EXAMPLE
 pwsh rust/release/check.ps1                  # the newest release
 .EXAMPLE
+pwsh rust/release/check.ps1 v2.2.2 -Fast -NoInstall -NoUpload
+.EXAMPLE
 pwsh rust/release/check.ps1 v2.2.2 -NoInstall -NoUpload
 #>
 param(
@@ -37,6 +39,14 @@ param(
     # Machine settings, dot-sourced: the Rust build environment (PATH,
     # PyroWave, ...) and BUTTERPOLLO_TEST_PYTHON.
     [string] $Settings = (Join-Path $Work 'settings.ps1'),
+    # Give the HDR receiver an HDR source even when the workstation monitor
+    # is in SDR. Requires the Rubylight virtual display driver.
+    [switch] $VirtualHdr,
+    # Run the core 5-stream validation matrix (h264, hevc, av1, hevc-recovery,
+    # pyrowave) plus protocol checks and install; writes VALIDATION-FAST.json
+    # (never uploaded as canonical VALIDATION.json) with the 6 extended stream
+    # cases recorded explicitly as skipped.
+    [switch] $Fast,
     # Stream cases to leave out, e.g. 'pyrowave','pyrowave-hdr-444' when a
     # shared machine cannot sustain them; recorded in VALIDATION.json.
     [string[]] $SkipStreams = @(),
@@ -103,10 +113,24 @@ if (-not (Test-Path $installer) -and (Test-Path "$out\rubylight-rc-setup-$Versio
     $installer = "$out\butterpollo-setup-$Version.exe"
     $zip = "$out\butterpollo-rust-$Version-windows-x64.zip"
 }
-foreach ($line in Get-Content "$out\SHA256SUMS") {
-    $hash, $name = $line -split '\s+', 2
-    if ((Get-FileHash "$out\$name" -Algorithm SHA256).Hash -ne $hash) { throw "$name does not match SHA256SUMS" }
+function Assert-ReleaseHashes([string] $Manifest, [string[]] $Artifacts) {
+    $entries = @{}
+    foreach ($line in Get-Content -LiteralPath $Manifest) {
+        if (-not $line.Trim()) { continue }
+        if ($line.Trim() -notmatch '^([a-f0-9]{64})\s+\*?(.+)$') { throw 'Malformed SHA256SUMS entry' }
+        $hash, $name = $Matches[1], $Matches[2]
+        if ($entries.ContainsKey($name)) { throw "Duplicate SHA256SUMS entry for $name" }
+        $entries[$name] = $hash
+    }
+    foreach ($path in $Artifacts) {
+        $name = Split-Path -Leaf $path
+        if (-not $entries.ContainsKey($name)) { throw "Missing SHA256SUMS entry for $name" }
+        if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ne $entries[$name]) {
+            throw "$name does not match SHA256SUMS"
+        }
+    }
 }
+Assert-ReleaseHashes "$out\SHA256SUMS" @($installer, $zip)
 Expand-Archive $zip -DestinationPath $out
 
 # Gone with this process if the check stops early: build-lock.ps1 checks the pid.
@@ -125,7 +149,7 @@ try {
     Update-CheckBuildLock $held
     # The fixture profile (Cargo.toml): release optimization without its LTO, incremental, in a
     # target kept with the fixtures, so a version bump rebuilds the probes in seconds.
-    cargo build --profile fixture --locked --manifest-path "$checkout\Cargo.toml" --target-dir "$fixtures\target" -p butterpollo-probes `
+    cargo build --profile fixture --locked --manifest-path "$checkout\Cargo.toml" --target-dir "$fixtures\target" -p butterpollo-probes --features dev-probes `
         --bin audio_probe --bin motion_probe --bin udp_shaper *> "$qa\probe-build.log"
 } finally { Exit-CheckLocks $held }
 # udp_shaper is for bottleneck.py, the slow-link check, which this check does not run.
@@ -133,8 +157,29 @@ Copy-Item "$fixtures\target\fixture\audio_probe.exe", "$fixtures\target\fixture\
     "$fixtures\target\fixture\udp_shaper.exe" $fixtures
 $client = "$fixtures\moonlight-client.exe"
 
-foreach ($case in 'h264', 'hevc', 'av1', 'hevc-vrr', 'hevc-recovery', 'hevc-behind', 'hevc-120', 'hevc-144', 'hevc-warp', 'pyrowave', 'pyrowave-hdr-444') {
-    if ($SkipStreams -contains $case) { Write-Warning "stream $case skipped (-SkipStreams); recorded in VALIDATION.json"; continue }
+function Get-CheckPrimaryDisplayId {
+    $diagnostics = & "$package\butterpollo.exe" --diagnostics | ConvertFrom-Json
+    ($diagnostics.monitors | Where-Object primary | Select-Object -First 1).device_id
+}
+
+$fullMatrix = @('h264', 'hevc', 'av1', 'hevc-vrr', 'hevc-recovery', 'hevc-behind', 'hevc-120', 'hevc-144', 'hevc-warp', 'pyrowave', 'pyrowave-hdr-444')
+$fastMatrix = @('h264', 'hevc', 'av1', 'hevc-recovery', 'pyrowave')
+$userSkipStreams = @($SkipStreams | ForEach-Object { $_.ToLowerInvariant() })
+$fastSkipped = if ($Fast) { @($fullMatrix | Where-Object { $_ -notin $fastMatrix }) } else { @() }
+$effectiveSkipStreams = @($userSkipStreams + $fastSkipped | Select-Object -Unique)
+if ($Fast -and $VirtualHdr) {
+    Write-Warning '-VirtualHdr has no effect with -Fast (pyrowave-hdr-444 is skipped).'
+}
+
+$reportName = if ($Fast) { 'VALIDATION-FAST.json' } else { 'VALIDATION.json' }
+$reportPath = Join-Path $run $reportName
+$streamEvidence = @()
+foreach ($case in $fullMatrix) {
+    if ($effectiveSkipStreams -contains $case) {
+        $reason = if ($userSkipStreams -contains $case) { '-SkipStreams' } else { '-Fast' }
+        Write-Warning "stream $case skipped ($reason); recorded in $reportName"
+        continue
+    }
     $codec = $case -replace '-(vrr|recovery|behind|120|144|warp)$'
     # 12 s of streaming each: enough for the steady-rate, motion and audio checks.
     $stream = @('--package', $package, '--work', $run, '--client', $client, '--codec', $codec, '--seconds', '12')
@@ -162,12 +207,33 @@ foreach ($case in 'h264', 'hevc', 'av1', 'hevc-vrr', 'hevc-recovery', 'hevc-behi
     if ($codec.StartsWith('pyrowave')) {
         $stream = @('--package', $package, '--work', $run, '--client', "$fixtures\moonlight-pyrowave-client.exe",
                     '--codec', $codec, '--mode', '1920x1080x60', '--seconds', '12', '--bitrate', '400000')
+        if ($VirtualHdr -and $case -eq 'pyrowave-hdr-444') {
+            $originalPrimary = Get-CheckPrimaryDisplayId
+            if (-not $originalPrimary) { throw 'No primary monitor before the virtual HDR test.' }
+            $stream += '--config', 'virtual_display_mode=per_client', '--config', 'virtual_display_refresh=legacy',
+                       '--config', 'dd_configuration_option=verify_only', '--config', 'dd_hdr_option=auto'
+        }
     }
     Step "stream $case"
     Invoke-StreamCase $case $stream $run
+    $streamEvidence += @('--stream', $case)
+    if ($script:CheckRetried) { $streamEvidence += @('--retried', $case) }
+    if ($VirtualHdr -and $case -eq 'pyrowave-hdr-444') {
+        # The virtual display can still be primary after its test process exits. Otherwise
+        # protocol.py can bind its host to a monitor which vanishes before /launch.
+        Step 'wait for original primary display'
+        $deadline = (Get-Date).AddSeconds(30)
+        while ((Get-CheckPrimaryDisplayId) -ne $originalPrimary) {
+            if ((Get-Date) -ge $deadline) { throw 'Primary monitor did not return after virtual HDR.' }
+            Start-Sleep -Milliseconds 500
+        }
+    }
 }
 Step 'protocol checks'
-& $python "$tools\protocol.py" --package $package --work $run
+$protocolChecks = @('--package', $package, '--work', $run)
+# The 7.x and earlier releases do not have the Workstation setup API.
+if ($Version -match '^(\d+)\.' -and [int]$Matches[1] -ge 8) { $protocolChecks += '--workstations' }
+& $python "$tools\protocol.py" @protocolChecks
 
 if (-not $NoInstall) {
     Remove-Item -Recurse -Force "$run\elevated" -ErrorAction SilentlyContinue
@@ -184,31 +250,34 @@ if (-not $NoInstall) {
         [Security.Principal.WindowsBuiltInRole]::Administrator)
     # The install resets Windows' last-input time: that is this check's, not the user's.
     $ours = (& $python "$tools\user_idle.py" begin) -split ' '
-    $arguments = '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$tools\elevated.ps1`"",
-        '-Package', "`"$package`"", '-Installer', "`"$installer`"", '-Version', $Version, '-Work', "`"$run`""
-    if ($admin) {
-        Step 'display self-test as SYSTEM and install'
-        # Started from here, Windows PowerShell inherits PowerShell 7's module
-        # path and cannot load Get-FileHash; give it its own.
-        $modulePath = $env:PSModulePath
-        $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
-        try { Start-Process powershell -WindowStyle Hidden -ArgumentList $arguments }
-        finally { $env:PSModulePath = $modulePath }
-    } elseif ($current) {
-        Step 'display self-test as SYSTEM and install'
-        @{ version = $Version } | ConvertTo-Json | Set-Content (Join-Path $Work 'request.json')
-        schtasks /Run /TN ButterpolloReleaseElevated | Out-Null
-    } else {
-        if ($task) { Write-Warning 'The release elevation task is out of date; run rust/release/elevation.ps1 as administrator again.' }
-        Step 'display self-test as SYSTEM and install (UAC prompt)'
-        Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $arguments
+    try {
+        $arguments = '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$tools\elevated.ps1`"",
+            '-Package', "`"$package`"", '-Installer', "`"$installer`"", '-Version', $Version, '-Work', "`"$run`""
+        if ($admin) {
+            Step 'display self-test as SYSTEM and install'
+            # Started from here, Windows PowerShell inherits PowerShell 7's module
+            # path and cannot load Get-FileHash; give it its own.
+            $modulePath = $env:PSModulePath
+            $env:PSModulePath = [Environment]::GetEnvironmentVariable('PSModulePath', 'Machine')
+            try { Start-Process powershell -WindowStyle Hidden -ArgumentList $arguments }
+            finally { $env:PSModulePath = $modulePath }
+        } elseif ($current) {
+            Step 'display self-test as SYSTEM and install'
+            @{ version = $Version } | ConvertTo-Json | Set-Content (Join-Path $Work 'request.json')
+            schtasks /Run /TN ButterpolloReleaseElevated | Out-Null
+        } else {
+            if ($task) { Write-Warning 'The release elevation task is out of date; run rust/release/elevation.ps1 as administrator again.' }
+            Step 'display self-test as SYSTEM and install (UAC prompt)'
+            Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList $arguments
+        }
+        $deadline = (Get-Date).AddMinutes(15)
+        while (-not (Test-Path "$run\elevated\done.txt")) {
+            if ((Get-Date) -gt $deadline) { throw 'The elevated step did not finish; was the UAC prompt declined?' }
+            Start-Sleep -Seconds 2
+        }
+    } finally {
+        if ($ours.Count -eq 2) { & $python "$tools\user_idle.py" end @ours }
     }
-    $deadline = (Get-Date).AddMinutes(15)
-    while (-not (Test-Path "$run\elevated\done.txt")) {
-        if ((Get-Date) -gt $deadline) { throw 'The elevated step did not finish; was the UAC prompt declined?' }
-        Start-Sleep -Seconds 2
-    }
-    if ($ours.Count -eq 2) { & $python "$tools\user_idle.py" end @ours }
     if (-not (Test-Path "$run\elevated\installed.json")) { throw "The install did not finish; see $run\elevated\transcript.txt" }
     if (-not (Test-Path "$run\elevated\display-self-test.json")) {
         Write-Warning "The display self-test wrote no report; see $run\elevated\transcript.txt"
@@ -219,24 +288,30 @@ if (-not $NoInstall) {
 Exit-CheckPriority $priority
 Step 'record results'
 $gpu = (Get-CimInstance Win32_VideoController | Where-Object Name -NotMatch 'Virtual|Basic|Idd' | Select-Object -First 1).Name
-$record = @('--version', $Version, '--package', $package, '--work', $run, '--out', "$run\VALIDATION.json",
+$record = @('--version', $Version, '--package', $package, '--work', $run, '--out', $reportPath,
             '--scope', "Release workstation: $gpu, Windows $([Environment]::OSVersion.Version.Build). Other hardware was not tested.")
 $record += @('--seconds', [int]((Get-Date) - $started).TotalSeconds)
+$record += @('--profile', $(if ($Fast) { 'fast' } else { 'full' }))
 if ($RealClient) { $record += @('--real-client', $RealClient) }
 if (-not $NoInstall) { $record += '--installed' }
-foreach ($skip in $SkipStreams) { $record += @('--skipped', $skip) }
+$record += $streamEvidence
+foreach ($skip in $effectiveSkipStreams) { $record += @('--skipped', $skip) }
 & $python "$tools\validation.py" @record
-if ($NoUpload) {
-    Step "done, not uploaded: $run\VALIDATION.json"
+if ($Fast) {
+    Step "done (fast profile, never uploaded as canonical VALIDATION.json): $reportPath"
     return
 }
-gh release upload $tag -R $repo --clobber "$run\VALIDATION.json"
+if ($NoUpload) {
+    Step "done, not uploaded: $reportPath"
+    return
+}
+gh release upload $tag -R $repo --clobber $reportPath
 # gh writes UTF-8; read in the console's code page, every non-ASCII
 # character in the release text came back garbled (rc.23).
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
-$body = gh release view $tag -R $repo --json body --jq .body
+$body = (gh release view $tag -R $repo --json body --jq .body) -join "`n"
 if ($body -notmatch 'VALIDATION\.json') {
-    $body = ($body -join "`n").TrimEnd() +
+    $body = $body.TrimEnd() +
         " · [Host validation](https://github.com/$repo/releases/download/$tag/VALIDATION.json)`n"
     [IO.File]::WriteAllText("$run\body.md", $body, [Text.UTF8Encoding]::new($false))
     gh release edit $tag -R $repo --notes-file "$run\body.md"

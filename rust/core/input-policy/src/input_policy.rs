@@ -19,9 +19,14 @@ pub const VHF_DS4: u16 = 5;
 /// The VHF driver's DualSense, the only virtual pad with adaptive triggers.
 pub const VHF_DUALSENSE: u16 = 6;
 pub const VHF_SWITCH: u16 = 7;
+/// Individual Nintendo Joy-Con (L) (`057e:2006`) on the VHF driver.
+pub const VHF_SWITCH_JOYCON_LEFT: u16 = 14;
+/// Individual Nintendo Joy-Con (R) (`057e:2007`) on the VHF driver.
+pub const VHF_SWITCH_JOYCON_RIGHT: u16 = 15;
 /// The VHF driver's Steam Controller (2026): every controller's when `gamepad =
-/// vhf_steam` chooses it, and under Automatic the one on-screen Steam Controller
-/// controls get in an app started through Steam while Steam runs.
+/// vhf_steam` chooses it, and under Automatic the one physical Steam
+/// Controllers (2026) get while Steam runs (and on-screen Steam Controller
+/// controls get in an app started through Steam while Steam runs).
 /// libvirtualgamepad 0.1.0-beta.10 and later offer it.
 pub const VHF_STEAM_CONTROLLER: u16 = 9;
 /// An Xbox 360 pad on ViGEmBus, separately installed (`gamepad = vigem_x360`):
@@ -156,6 +161,28 @@ pub fn gamepad_profile(value: &str) -> u16 {
     }
 }
 
+/// Older SDL games can receive only the triggers through Windows Raw Input
+/// (libsdl-org/SDL#13047). XInput has four slots. Count the Xbox pads actually
+/// attached for this launch, since Automatic can choose a different profile
+/// for each controller. Explicit On also works for pads connected after launch.
+pub fn sdl_gamepad_compatibility(config: &Config, prepared_vhf_xbox: u32) -> bool {
+    if !config.boolean("controller", true) {
+        return false;
+    }
+    let key = "sdl_gamepad_compatibility";
+    let mode = butterpollo_config::config::unquote(config.get(key, "auto").trim()).trim();
+    if mode.eq_ignore_ascii_case("on") {
+        return true;
+    }
+    if mode.eq_ignore_ascii_case("off") {
+        return false;
+    }
+    if !mode.eq_ignore_ascii_case("auto") {
+        butterpollo_config::config::invalid(key, mode);
+    }
+    (1..=4).contains(&prepared_vhf_xbox)
+}
+
 /// `mouse_mode`: how the host moves the PC's mouse and presses its buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MouseMode {
@@ -207,10 +234,6 @@ pub struct Policy {
     pub always_send_scancodes: bool,
     pub high_resolution_scrolling: bool,
     pub forward_rumble: bool,
-    /// `dualsense_haptics_gain`: how strongly a game's own waveform haptics
-    /// drive a USB/IP DualSense's actuators, in percent of what it sent
-    /// (default 100). Ordinary rumble and triggers are never scaled.
-    pub dualsense_haptics_gain: u16,
     pub motion_as_ds4: bool,
     pub touchpad_as_ds4: bool,
     /// `ds4_back_as_touchpad_click`: Back also clicks the touchpad of a
@@ -224,6 +247,8 @@ pub struct Policy {
     /// right-click first (`absolute_left_release_delay`); zero sends it at once.
     pub left_release_delay: Duration,
     pub back_button_timeout: Option<Duration>,
+    /// Controller button or chord held for `back_button_timeout` to emulate Guide/Home (`guide_button_chord`).
+    pub guide_button_chord: GuideButtonChord,
     /// What each back grip presses, in [`PADDLES`] order.
     pub back_grips: [Option<GripTarget>; 4],
     pub steam_deck: DeckPad,
@@ -264,13 +289,13 @@ impl Policy {
             keybindings.entry(0xa5).or_insert(0x5b);
         }
         let repeat_period =
-            butterpollo_config::config::number_text(config.get("key_repeat_frequency", "24.9"))
+            butterpollo_config::config::number_text(config.get("key_repeat_frequency", "30"))
                 .parse::<f64>()
                 .ok()
                 .filter(|f| f.is_finite() && (0.0..=1000.0).contains(f))
                 .and_then(|frequency| {
                     Duration::try_from_secs_f64(
-                        1.0 / if frequency == 0.0 { 24.9 } else { frequency },
+                        1.0 / if frequency == 0.0 { 30.0 } else { frequency },
                     )
                     .ok()
                 })
@@ -280,7 +305,7 @@ impl Policy {
                         "key_repeat_frequency",
                         config.get("key_repeat_frequency", ""),
                     );
-                    Duration::from_secs_f64(1.0 / 24.9)
+                    Duration::from_secs_f64(1.0 / 30.0)
                 });
         Ok(Self {
             keyboard: config.boolean("keyboard", true),
@@ -293,7 +318,6 @@ impl Policy {
             always_send_scancodes: config.boolean("always_send_scancodes", true),
             high_resolution_scrolling: config.boolean("high_resolution_scrolling", true),
             forward_rumble: config.boolean("forward_rumble", true),
-            dualsense_haptics_gain: crate::dualsense::HAPTICS_GAIN_DEFAULT,
             motion_as_ds4: config.boolean("motion_as_ds4", true),
             touchpad_as_ds4: config.boolean("touchpad_as_ds4", true),
             ds4_back_as_touchpad_click: config.boolean("ds4_back_as_touchpad_click", true),
@@ -301,14 +325,15 @@ impl Policy {
             // value keeps the default. Clamping 0 to an immediate repeat
             // typed two or three characters per tap for imported profiles
             // that had turned repeat off.
-            repeat_delay: match config.integer("key_repeat_delay", 500) {
+            repeat_delay: match config.integer("key_repeat_delay", 250) {
                 0 => None,
-                ms if ms < 0 => Some(Duration::from_millis(500)),
+                ms if ms < 0 => Some(Duration::from_millis(250)),
                 ms => Some(Duration::from_millis(ms.min(60000) as u64)),
             },
             repeat_period,
-            left_release_delay: Duration::from_millis(10),
-            back_button_timeout: None,
+            left_release_delay: Duration::from_millis(2),
+            back_button_timeout: back_button_timeout(config),
+            guide_button_chord: guide_button_chord(config),
             back_grips: BACK_GRIP_KEYS.map(|key| grip_target(key, config.get(key, "none"))),
             steam_deck: deck_pad(config.get("steam_deck_controller", "auto")),
             session_pad: match config.get("gamepad", "auto") {
@@ -338,13 +363,20 @@ impl Policy {
         }
         (buttons, left, right)
     }
-    /// The back grips no setting maps, as Moonlight button flags.
+    /// The back grips no setting maps, as Moonlight button flags. Excludes paddles
+    /// intentionally bound to `guide_button_chord` while `back_button_timeout` is enabled.
     pub fn unmapped_back_grips(&self) -> u32 {
+        let used_for_guide = if self.back_button_timeout.is_some() {
+            self.guide_button_chord.buttons()
+        } else {
+            0
+        };
         PADDLES
             .into_iter()
             .zip(self.back_grips)
             .filter(|(_, target)| target.is_none())
             .fold(0, |mask, (flag, _)| mask | flag)
+            & !used_for_guide
     }
     pub fn allows(&self, event: &Input) -> bool {
         match event {
@@ -364,15 +396,13 @@ impl Policy {
     /// Whether retained virtual gamepads opened under `self` can update to `other`
     /// in place without tearing down USB/IP or VHF device handles.
     pub fn same_pad_hardware(&self, other: &Self) -> bool {
-        self.controller
-            && other.controller
-            && self.steam_deck == other.steam_deck
-            && self.dualsense_haptics_gain == other.dualsense_haptics_gain
+        self.controller && other.controller && self.steam_deck == other.steam_deck
     }
     /// The pad controller `kind` with `capabilities` gets from the driver's `available`
     /// profiles, `configured` naming one or 0 for Automatic. `steam_running`: whether Steam was
-    /// running when the controller connected, which only on-screen Steam Controller controls
-    /// ([`steam_controls`]) under Automatic in a Steam app ([`Policy::steam_app`]) ask.
+    /// running when the controller connected, asked under Automatic for a physical Steam
+    /// Controller (2026) ([`is_physical_steam_controller`]) or for on-screen Steam Controller
+    /// controls ([`steam_controls`]) in a Steam app ([`Policy::steam_app`]).
     pub fn controller_profile(
         &self,
         configured: u16,
@@ -381,23 +411,57 @@ impl Policy {
         available: u32,
         steam_running: bool,
     ) -> Option<u16> {
+        self.controller_profile_for(
+            configured,
+            kind,
+            capabilities,
+            None,
+            available,
+            steam_running,
+        )
+    }
+    /// Like [`Self::controller_profile`], also considering the controller's USB `identity`
+    /// (`vendor`, `product`) when the client announced it.
+    pub fn controller_profile_for(
+        &self,
+        configured: u16,
+        kind: u8,
+        capabilities: u16,
+        identity: Option<(u16, u16)>,
+        available: u32,
+        steam_running: bool,
+    ) -> Option<u16> {
         let carries_steam_controls = steam_controls(kind, capabilities);
+        let physical_steam_controller = is_physical_steam_controller(kind, capabilities, identity);
+        let wants_steam_controller =
+            physical_steam_controller || (carries_steam_controls && self.steam_app);
         let desired = if configured != 0 {
             configured
         } else if kind == 2 {
             VHF_DUALSENSE
         } else if kind == 3 {
-            VHF_SWITCH
-        } else if carries_steam_controls
-            && self.steam_app
+            if identity.is_some_and(|(v, p)| {
+                rubylight_protocol::controller_identity::is_switch_joycon_left(v, p)
+            }) {
+                VHF_SWITCH_JOYCON_LEFT
+            } else if identity.is_some_and(|(v, p)| {
+                rubylight_protocol::controller_identity::is_switch_joycon_right(v, p)
+            }) {
+                VHF_SWITCH_JOYCON_RIGHT
+            } else {
+                VHF_SWITCH
+            }
+        } else if wants_steam_controller
             && steam_running
             && available & (1 << (VHF_STEAM_CONTROLLER - 1)) != 0
         {
-            // On-screen Steam Controller controls become one when the stream's app starts
-            // through Steam and Steam ran as the controller connected. A virtual Steam
-            // Controller has no Xbox path of its own: games see it only through Steam Input,
-            // which Steam applies to the games it starts, and any other program gets Steam's
-            // desktop layout and no pad. Its motion keeps a pad's gyro too.
+            // A physical Steam Controller (2026) gets the Steam Controller profile
+            // whenever Steam is running (including on the Desktop so Steam's desktop
+            // layout and games launched from Desktop see the real controller).
+            // On-screen Steam Controller controls become one only when the stream's
+            // app starts through Steam and Steam ran as the controller connected: a
+            // virtual Steam Controller has no Xbox path of its own, so any non-Steam
+            // program would get Steam's desktop layout and no pad.
             VHF_STEAM_CONTROLLER
         } else if (self.motion_as_ds4 && capabilities & 0x30 != 0)
             || (self.touchpad_as_ds4 && capabilities & 8 != 0 && !carries_steam_controls)
@@ -413,17 +477,83 @@ impl Policy {
         } else {
             0
         };
-        // A controller with motion sensors whose profile the driver lacks
-        // (an older driver without the Switch Pro) keeps its gyro on a
+        // An individual Joy-Con whose profile an older driver lacks falls back to Switch Pro
+        // before DualSense/DS4/Xbox; any other motion-capable controller keeps its gyro on
         // DualSense or DS4 rather than becoming an Xbox pad.
-        let fallbacks = if configured == 0 && desired != 0 && capabilities & 0x30 != 0 {
-            [desired, VHF_DUALSENSE, VHF_DS4, VHF_XBOX_SERIES]
+        let joycon = matches!(desired, VHF_SWITCH_JOYCON_LEFT | VHF_SWITCH_JOYCON_RIGHT);
+        let fallbacks: [u16; 5] = if configured == 0 && joycon && capabilities & 0x30 != 0 {
+            [desired, VHF_SWITCH, VHF_DUALSENSE, VHF_DS4, VHF_XBOX_SERIES]
+        } else if configured == 0 && joycon {
+            [desired, VHF_SWITCH, VHF_XBOX_SERIES, VHF_DUALSENSE, VHF_DS4]
+        } else if configured == 0 && desired != 0 && capabilities & 0x30 != 0 {
+            [desired, VHF_DUALSENSE, VHF_DS4, VHF_XBOX_SERIES, 0]
         } else {
-            [desired, VHF_XBOX_SERIES, VHF_DUALSENSE, VHF_DS4]
+            [desired, VHF_XBOX_SERIES, VHF_DUALSENSE, VHF_DS4, 0]
         };
         fallbacks
             .into_iter()
             .find(|p| *p != 0 && available & (1 << (p - 1)) != 0)
+    }
+}
+
+/// Whether an arrival identifies a physical Steam Controller (2026), as opposed to
+/// a Steam Deck, a legacy 2015 Steam Controller, or on-screen Steam Controller
+/// controls added to another pad.
+///
+/// Requires [`CTYPE_STEAM`] so a client-side `connect_as` override (Xbox,
+/// PlayStation, Nintendo) is respected and PlayStation's shared `0x4000` speaker
+/// capability never collides with `LI_CCAP_STEAM_ATTRIBUTES`. An explicit Steam
+/// Deck identity (`28de:1205`) is never matched; an explicit SC26 identity
+/// (`28de:1302`/`1303`/`1304`) is; when identity is absent (such as launch
+/// pre-attachment or clients without `ControllerIdentity`), the SC26-only
+/// capabilities (`LI_CCAP_STEAM_SETTINGS` / `LI_CCAP_STEAM_ATTRIBUTES`) identify
+/// it without matching a Steam Deck or a non-SC26 pad pinned to `LI_CTYPE_STEAM`.
+pub fn is_physical_steam_controller(
+    kind: u8,
+    capabilities: u16,
+    identity: Option<(u16, u16)>,
+) -> bool {
+    use rubylight_protocol::controller_identity::{is_steam_controller_2026, is_steam_deck};
+    use rubylight_protocol::steam_controller::{LI_CCAP_STEAM_ATTRIBUTES, LI_CCAP_STEAM_SETTINGS};
+    if kind != CTYPE_STEAM {
+        return false;
+    }
+    if let Some((vendor, product)) = identity {
+        if is_steam_deck(vendor, product) {
+            return false;
+        }
+        if is_steam_controller_2026(vendor, product) {
+            return true;
+        }
+    }
+    capabilities & (LI_CCAP_STEAM_SETTINGS | LI_CCAP_STEAM_ATTRIBUTES) != 0
+}
+
+/// Whether a controller should attach as a real Steam Deck over usbip-win2.
+///
+/// The `usbip_ds5`, `usbip_switch2`, `vigem_x360`, `vigem_ds4`, and `vhf_steam`
+/// profiles keep their own backend, `DeckPad::VirtualPad` disables Deck
+/// attachment, `DeckPad::SteamDeck` attaches for any controller, and
+/// `DeckPad::Auto` attaches for `LI_CTYPE_STEAM` arrivals that are not a
+/// physical Steam Controller (2026) (nightjar#395).
+pub fn wants_steam_deck(
+    configured: u16,
+    mode: DeckPad,
+    arrival: Option<(u8, u16)>,
+    identity: Option<(u16, u16)>,
+) -> bool {
+    if matches!(
+        configured,
+        USBIP_DUALSENSE | USBIP_SWITCH2 | VIGEM_X360 | VIGEM_DS4 | VHF_STEAM_CONTROLLER
+    ) {
+        return false;
+    }
+    match mode {
+        DeckPad::VirtualPad => false,
+        DeckPad::SteamDeck => true,
+        DeckPad::Auto => arrival.is_some_and(|(kind, capabilities)| {
+            kind == CTYPE_STEAM && !is_physical_steam_controller(kind, capabilities, identity)
+        }),
     }
 }
 
@@ -458,39 +588,248 @@ pub fn pad_back_grips(profile: u16, identity: Option<(u16, u16)>) -> u32 {
         PADDLES.iter().fold(0, |mask, flag| mask | flag)
     } else if wants_switch2(profile, identity) {
         PADDLES[0] | PADDLES[1]
+    } else if profile == VHF_SWITCH_JOYCON_LEFT
+        || (matches!(profile, 0 | VHF_AUTO)
+            && identity.is_some_and(|(v, p)| {
+                rubylight_protocol::controller_identity::is_switch_joycon_left(v, p)
+            }))
+    {
+        PADDLES[1] | PADDLES[3]
+    } else if profile == VHF_SWITCH_JOYCON_RIGHT
+        || (matches!(profile, 0 | VHF_AUTO)
+            && identity.is_some_and(|(v, p)| {
+                rubylight_protocol::controller_identity::is_switch_joycon_right(v, p)
+            }))
+    {
+        PADDLES[0] | PADDLES[2]
     } else {
         0
     }
 }
 
-/// Back-to-Home emulation is retired (`None`).
-pub fn back_button_timeout(_config: &Config) -> Option<Duration> {
-    None
+/// Default controller button flag emulated into Guide/Home (`Back`/`Select`).
+pub const BACK_BUTTON_MASK: u32 = 0x0020;
+
+/// Config key choosing which controller button or `+`-joined chord triggers Guide emulation.
+pub const GUIDE_BUTTON_CHORD_KEY: &str = "guide_button_chord";
+
+/// Canonical display order for [`GuideButtonChord`] button flags.
+const GUIDE_CHORD_CANONICAL: [(&str, u32); 20] = [
+    ("lb", 0x0100),
+    ("rb", 0x0200),
+    ("start", 0x0010),
+    ("back", 0x0020),
+    ("l3", 0x0040),
+    ("r3", 0x0080),
+    ("a", 0x1000),
+    ("b", 0x2000),
+    ("x", 0x4000),
+    ("y", 0x8000),
+    ("up", 0x0001),
+    ("down", 0x0002),
+    ("left", 0x0004),
+    ("right", 0x0008),
+    ("paddle1", 0x01_0000),
+    ("paddle2", 0x02_0000),
+    ("paddle3", 0x04_0000),
+    ("paddle4", 0x08_0000),
+    ("touchpad", 0x10_0000),
+    ("misc", 0x20_0000),
+];
+
+/// `guide_button_chord`: the single button or multi-button chord held for
+/// `back_button_timeout` to press the virtual controller's Guide/Home button (`0x0400`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuideButtonChord(u32);
+
+impl Default for GuideButtonChord {
+    fn default() -> Self {
+        Self(BACK_BUTTON_MASK)
+    }
 }
 
-/// Back-to-Home emulation, advanced by the input worker without blocking it.
-#[derive(Default)]
+impl GuideButtonChord {
+    /// Parses a single button or `+`-joined chord (e.g. `"back"`, `"select"`, `"lb+rb+y"`,
+    /// `"r4"`). Empty or blank strings resolve to the default (`back`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut mask = 0u32;
+        for part in trimmed.split('+') {
+            let token = part.trim().to_ascii_lowercase();
+            if token.is_empty() {
+                return Err(format!(
+                    "{GUIDE_BUTTON_CHORD_KEY}: empty button name in {raw:?} \
+                     (join buttons with +, e.g. back or lb+rb+y)"
+                ));
+            }
+            if matches!(token.as_str(), "guide" | "home" | "ps" | "xbox" | "steam") {
+                return Err(format!(
+                    "{GUIDE_BUTTON_CHORD_KEY}: {token:?} cannot trigger Guide emulation \
+                     (it already presses Guide)"
+                ));
+            }
+            let Some(bit) = guide_chord_button(&token) else {
+                return Err(format!(
+                    "{GUIDE_BUTTON_CHORD_KEY}: unknown button {token:?} in {raw:?} \
+                     (use back/select, start, lb/l1, rb/r1, l3, r3, a, b, x, y, \
+                     up/down/left/right, paddle1 to paddle4 or r4/l4/r5/l5, touchpad, misc; \
+                     analog triggers cannot be used)"
+                ));
+            };
+            mask |= bit;
+        }
+        Ok(Self(mask))
+    }
+
+    /// Validates a saved `guide_button_chord` setting value.
+    pub fn check(raw: &str) -> Result<(), String> {
+        Self::parse(raw).map(|_| ())
+    }
+
+    /// Moonlight controller button bitmask required to arm Guide emulation.
+    pub const fn buttons(self) -> u32 {
+        self.0
+    }
+}
+
+impl std::fmt::Display for GuideButtonChord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut names = GUIDE_CHORD_CANONICAL
+            .iter()
+            .filter(|(_, bit)| self.0 & bit != 0)
+            .map(|(name, _)| *name);
+        if let Some(first) = names.next() {
+            f.write_str(first)?;
+        }
+        names.try_for_each(|name| write!(f, "+{name}"))
+    }
+}
+
+fn guide_chord_button(token: &str) -> Option<u32> {
+    Some(match token {
+        "back" | "select" | "view" | "minus" | "share" | "create" => 0x0020,
+        "start" | "menu" | "options" | "plus" => 0x0010,
+        "lb" | "l1" | "l" => 0x0100,
+        "rb" | "r1" | "r" => 0x0200,
+        "l3" | "ls" | "lstick" => 0x0040,
+        "r3" | "rs" | "rstick" => 0x0080,
+        "a" | "south" | "cross" => 0x1000,
+        "b" | "east" | "circle" => 0x2000,
+        "x" | "west" | "square" => 0x4000,
+        "y" | "north" | "triangle" => 0x8000,
+        "up" | "dpad_up" => 0x0001,
+        "down" | "dpad_down" => 0x0002,
+        "left" | "dpad_left" => 0x0004,
+        "right" | "dpad_right" => 0x0008,
+        "paddle1" | "r4" | "p1" => 0x01_0000,
+        "paddle2" | "l4" | "p3" => 0x02_0000,
+        "paddle3" | "r5" | "p2" => 0x04_0000,
+        "paddle4" | "l5" | "p4" => 0x08_0000,
+        "touchpad" | "clickpad" => 0x10_0000,
+        "misc" | "capture" => 0x20_0000,
+        _ => return None,
+    })
+}
+
+/// `guide_button_chord`: which controller button or chord `back_button_timeout` watches
+/// (defaults to Back/Select). Invalid values are logged and fall back to Back/Select.
+pub fn guide_button_chord(config: &Config) -> GuideButtonChord {
+    let raw = config.get(GUIDE_BUTTON_CHORD_KEY, "back");
+    match GuideButtonChord::parse(raw) {
+        Ok(chord) => chord,
+        Err(reason) => {
+            butterpollo_config::config::refused(GUIDE_BUTTON_CHORD_KEY, raw, &reason);
+            GuideButtonChord::default()
+        }
+    }
+}
+
+/// `back_button_timeout`: how long the Guide trigger button/chord is held before the host presses
+/// Guide/Home (see [`BackButton`]), `None` when off (any negative value).
+pub fn back_button_timeout(config: &Config) -> Option<Duration> {
+    u64::try_from(config.integer("back_button_timeout", -1))
+        .ok()
+        .map(|ms| Duration::from_millis(ms.min(60000)))
+}
+
+/// Button-or-chord-to-Guide emulation, advanced by the input worker without blocking it.
 pub struct BackButton {
     pressed: Option<Duration>,
     home_until: Option<Duration>,
     suppressed: bool,
+    enabled: bool,
+    trigger_mask: u32,
     physical: u32,
     output: u32,
 }
+
+impl Default for BackButton {
+    fn default() -> Self {
+        Self {
+            pressed: None,
+            home_until: None,
+            suppressed: false,
+            enabled: false,
+            trigger_mask: BACK_BUTTON_MASK,
+            physical: 0,
+            output: 0,
+        }
+    }
+}
+
 impl BackButton {
+    /// Updates using the legacy single-button Back/Select trigger (`0x0020`).
     pub fn update(&mut self, buttons: u32, now: Duration, timeout: Option<Duration>) -> u32 {
+        self.update_with_chord(buttons, now, timeout, BACK_BUTTON_MASK)
+    }
+
+    /// Updates using an arbitrary digital button or multi-button chord `trigger_mask`.
+    ///
+    /// Once fired, all buttons in `trigger_mask` stay suppressed until every button in the chord
+    /// is released so staggered finger releases never leak stray Start/Select/bumper presses.
+    pub fn update_with_chord(
+        &mut self,
+        buttons: u32,
+        now: Duration,
+        timeout: Option<Duration>,
+        trigger_mask: u32,
+    ) -> u32 {
         self.physical = buttons;
-        if buttons & 0x20 == 0 {
+        if self.trigger_mask != trigger_mask {
+            self.trigger_mask = trigger_mask;
             self.pressed = None;
             self.suppressed = false;
-        } else if !self.suppressed && self.pressed.is_none() {
-            self.pressed = Some(now);
+        }
+        self.enabled = timeout.is_some();
+        if trigger_mask == 0 || !self.enabled {
+            self.pressed = None;
+            self.suppressed = false;
+        } else if self.suppressed {
+            if buttons & trigger_mask == 0 {
+                self.suppressed = false;
+                self.pressed = None;
+            }
+        } else if buttons & trigger_mask == trigger_mask {
+            if self.pressed.is_none() {
+                self.pressed = Some(now);
+            }
+        } else {
+            self.pressed = None;
         }
         self.advance(now, timeout);
         self.output
     }
+
     fn advance(&mut self, now: Duration, timeout: Option<Duration>) {
+        if self.trigger_mask == 0 || timeout.is_none() {
+            self.pressed = None;
+            self.suppressed = false;
+        }
         if !self.suppressed
+            && self.trigger_mask != 0
             && self
                 .pressed
                 .zip(timeout)
@@ -503,13 +842,46 @@ impl BackButton {
         if self.home_until.is_some_and(|until| now >= until) {
             self.home_until = None;
         }
-        self.output = self.physical & if self.suppressed { !0x20 } else { u32::MAX };
+        self.output = self.physical
+            & if self.suppressed {
+                !self.trigger_mask
+            } else {
+                u32::MAX
+            };
         if self.home_until.is_some() {
             self.output |= 0x400;
         }
     }
+
+    /// Advances timers using the legacy Back/Select trigger (`0x0020`).
     pub fn poll(&mut self, now: Duration, timeout: Option<Duration>) -> Option<u32> {
+        self.poll_with_chord(now, timeout, BACK_BUTTON_MASK)
+    }
+
+    /// Advances timers using `trigger_mask`, returning the updated button word if output changed.
+    pub fn poll_with_chord(
+        &mut self,
+        now: Duration,
+        timeout: Option<Duration>,
+        trigger_mask: u32,
+    ) -> Option<u32> {
         let before = self.output;
+        let mask_changed = self.trigger_mask != trigger_mask;
+        let newly_enabled = !self.enabled && timeout.is_some();
+        self.enabled = timeout.is_some();
+        if mask_changed {
+            self.trigger_mask = trigger_mask;
+            self.pressed = None;
+            self.suppressed = false;
+        }
+        if (mask_changed || newly_enabled)
+            && !self.suppressed
+            && trigger_mask != 0
+            && timeout.is_some()
+            && self.physical & trigger_mask == trigger_mask
+        {
+            self.pressed = Some(now);
+        }
         self.advance(now, timeout);
         (before != self.output).then_some(self.output)
     }

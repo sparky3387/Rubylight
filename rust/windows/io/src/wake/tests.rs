@@ -20,6 +20,61 @@ fn media_follow_the_interface_type_and_ndis() {
 }
 
 #[test]
+fn socket_address_rejects_short_or_null_and_reads_unaligned_sockaddr() {
+    use windows::Win32::Networking::WinSock::*;
+
+    let null_addr = SOCKET_ADDRESS {
+        lpSockaddr: std::ptr::null_mut(),
+        iSockaddrLength: size_of::<SOCKADDR_IN>() as i32,
+    };
+    // SAFETY: null pointer is rejected without dereferencing.
+    assert_eq!(unsafe { socket_address(&null_addr) }, None);
+
+    let mut raw = [0u8; 64];
+    for bad_len in [-4, -1, 0, 1] {
+        let short = SOCKET_ADDRESS {
+            lpSockaddr: raw.as_mut_ptr().cast(),
+            iSockaddrLength: bad_len,
+        };
+        // SAFETY: `raw` is readable; `bad_len < size_of::<ADDRESS_FAMILY>()` returns None before reading.
+        assert_eq!(unsafe { socket_address(&short) }, None);
+    }
+
+    // Place a valid SOCKADDR_IN at a non-4-byte-aligned offset to prove `read_unaligned`.
+    let mut v4 = SOCKADDR_IN {
+        sin_family: AF_INET,
+        ..Default::default()
+    };
+    v4.sin_addr.S_un.S_addr = u32::from_ne_bytes([192, 168, 50, 7]);
+    // SAFETY: `v4` is an initialized POD struct.
+    let bytes = unsafe {
+        std::slice::from_raw_parts((&raw const v4).cast::<u8>(), size_of::<SOCKADDR_IN>())
+    };
+    let offset = if (raw.as_ptr() as usize).is_multiple_of(4) {
+        2
+    } else {
+        0
+    };
+    raw[offset..offset + bytes.len()].copy_from_slice(bytes);
+    let unaligned = SOCKET_ADDRESS {
+        // SAFETY: `offset < raw.len()`.
+        lpSockaddr: unsafe { raw.as_mut_ptr().add(offset) }.cast(),
+        iSockaddrLength: size_of::<SOCKADDR_IN>() as i32,
+    };
+    // SAFETY: `raw[offset..]` contains a complete SOCKADDR_IN.
+    let parsed = unsafe { socket_address(&unaligned) };
+    assert_eq!(parsed, Some(IpAddr::V4(Ipv4Addr::new(192, 168, 50, 7))));
+
+    // Truncated AF_INET buffer must return None.
+    let truncated = SOCKET_ADDRESS {
+        lpSockaddr: unaligned.lpSockaddr,
+        iSockaddrLength: (size_of::<SOCKADDR_IN>() - 1) as i32,
+    };
+    // SAFETY: `raw[offset..]` is readable for `iSockaddrLength` bytes.
+    assert_eq!(unsafe { socket_address(&truncated) }, None);
+}
+
+#[test]
 fn this_pcs_adapters_are_read() -> Result<()> {
     let adapters = adapters()?;
     anyhow::ensure!(!adapters.is_empty(), "no adapters");
@@ -355,6 +410,19 @@ fn a_child_past_its_timeout_is_stopped() {
     .unwrap();
     assert!(status.success());
     assert_eq!(stdout.trim(), "x marks it");
+}
+
+#[test]
+fn a_failing_child_that_closes_stdin_early_keeps_its_status_and_stderr() {
+    let huge_input = vec![b'x'; 256 * 1024];
+    let (status, _stdout, stderr) = output_within(
+        std::process::Command::new("cmd").args(["/d", "/c", "echo early failure 1>&2 & exit /b 7"]),
+        &huge_input,
+        Duration::from_secs(10),
+    )
+    .expect("failing child stderr should not be masked by stdin BrokenPipe");
+    assert_eq!(status.code(), Some(7));
+    assert!(stderr.contains("early failure"), "{stderr}");
 }
 
 #[test]

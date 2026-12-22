@@ -501,8 +501,9 @@ public class ObsidianShowcaseScreenshotTest {
 
     private ComputerDetails populateHome(HomeHeroStageTest.Home home) throws Exception {
         BackdropView backdrop = home.findViewById(R.id.home_backdrop);
-        HeroStageView stage = (HeroStageView) backdrop.getChildAt(backdrop.getChildCount() - 1);
-        stage.setWorker(Runnable::run);
+        View lastLayer = backdrop.getChildAt(backdrop.getChildCount() - 1);
+        HeroStageView stage = lastLayer instanceof HeroStageView ? (HeroStageView) lastLayer : null;
+        if (stage != null) stage.setWorker(Runnable::run);
         ReflectionHelpers.setField(backdrop, "executor", (Executor) Runnable::run);
 
         ComputerDetails tower = nativeHost("tower", "Gaming Rig", true);
@@ -540,7 +541,7 @@ public class ObsidianShowcaseScreenshotTest {
         shelves.submit(model);
         home.findViewById(R.id.console_loading).setVisibility(View.GONE);
         settle(home);
-        stage.show(illustratedArt(0, 960, 540, false), false);
+        if (stage != null) stage.show(illustratedArt(0, 960, 540, false), false);
         settle(home);
         return tower;
     }
@@ -581,6 +582,7 @@ public class ObsidianShowcaseScreenshotTest {
             populateHome(home);
             ScreenShots.capture(home, home.getResources().getDisplayMetrics().widthPixels,
                     home.getResources().getDisplayMetrics().heightPixels, new File(dir, "portrait_home.png"));
+            captureConnected(home, new File(dir, "portrait_home_connected.png"));
         } finally {
             controller.pause().stop().destroy();
         }
@@ -597,9 +599,18 @@ public class ObsidianShowcaseScreenshotTest {
             populateHome(home);
             ScreenShots.capture(home, home.getResources().getDisplayMetrics().widthPixels,
                     home.getResources().getDisplayMetrics().heightPixels, new File(dir, "landscape_home.png"));
+            captureConnected(home, new File(dir, "landscape_home_connected.png"));
         } finally {
             controller.pause().stop().destroy();
         }
+    }
+
+    private static void captureConnected(HomeHeroStageTest.Home home, File file) throws Exception {
+        HostCapsule capsule = ReflectionHelpers.getField(home, "capsule");
+        capsule.show(ReflectionHelpers.getField(home, "model"));
+        settle(home);
+        ScreenShots.capture(home, home.getResources().getDisplayMetrics().widthPixels,
+                home.getResources().getDisplayMetrics().heightPixels, file);
     }
 
     @Test

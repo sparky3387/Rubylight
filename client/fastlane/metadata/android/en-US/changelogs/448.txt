@@ -1,0 +1,4 @@
+• Our biggest bug-fix and optimization pass yet: 240+ fixes across Nightjar and the streaming engine.
+• Fixed Vulkan/driver startup deadlocks, mouse-input polling storms, offline update thread leaks, hidden-HUD stutter, and DVR menu flicker.
+• Direct AAudio stays active with DualSense and mic on, with major JNI, lock, and memory cuts across video, input, and haptics.
+• Stronger GF(2^16) FEC, Frame Warp v2, Direct-UDP input, search, settings, and long-session stability.

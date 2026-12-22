@@ -12,7 +12,7 @@
     <string name="library_no_matches">No games match your search.</string>
     <string name="library_clear_search">Clear search</string>
     <string name="library_all_hidden">All games are hidden</string>
-    <string name="library_no_apps">No apps on this PC</string>
+    <string name="library_no_apps">No apps shared yet</string>
     <string name="library_offline">This PC is offline. Your saved library is still here. Reconnect to play.</string>
     <string name="library_hidden_notice">Game hidden from your library</string>
     <string name="library_undo">Undo</string>
@@ -24,4 +24,5 @@
         <item quantity="one">%1$d game · including hidden</item>
         <item quantity="other">%1$d games · including hidden</item>
     </plurals>
+    <string name="library_empty_hint">On the PC, add a game or app in the streaming app, then refresh here.</string>
 </resources>

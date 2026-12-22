@@ -17,9 +17,12 @@ butterpollo-config = { path = "../../rust/core/config" }
 butterpollo-media-policy = { path = "../../rust/core/media-policy" }
 butterpollo-input-policy = { path = "../../rust/core/input-policy" }
 butterpollo-session = { path = "../../rust/core/session" }
+nightjar-core = { path = "../../client/protocol/client" }
+nightjar-policy = { path = "../../client/protocol/policy" }
 rubylight-native-api = { path = "../../client/protocol/native-api" }
 rubylight-protocol = { path = "../../client/protocol/core" }
 rubylight-traverse = { path = "../../client/protocol/traverse" }
+rubylight-wire = { path = "../../client/protocol/wire" }
 butterpollo-win-display = { path = "../../rust/windows/display" }
 butterpollo-win-graphics = { path = "../../rust/windows/graphics" }
 butterpollo-win-io = { path = "../../rust/windows/io", features = ["test-folder", "test-route"] }

@@ -5,14 +5,9 @@ import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-import android.app.Application;
-
 import com.limelight.nativeapi.NativeApiFixtures;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
@@ -25,8 +20,6 @@ import java.util.List;
  * The screens redraw a PC only when {@link ComputerDetails#fields} says a poll brought news, so every field has
  * to be in it: one left out could change without the screen ever showing it.
  */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class ComputerDetailsFieldsTest {
     private static List<Field> instanceFields() {
         List<Field> fields = new ArrayList<>();

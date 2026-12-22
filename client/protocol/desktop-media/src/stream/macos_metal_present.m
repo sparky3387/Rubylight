@@ -113,6 +113,12 @@ void *nj_display_link_new(void *native_window) {
             if (!link) {
                 return NULL;
             }
+            NSScreen *screen = window.screen ?: [NSScreen mainScreen];
+            NSInteger maxFps = screen ? screen.maximumFramesPerSecond : 60;
+            if (maxFps > 60) {
+                float maxF = (float)maxFps;
+                link.preferredFrameRateRange = CAFrameRateRangeMake(60.0f, maxF, maxF);
+            }
             [link addToRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
             holder.link = link;
             return (__bridge_retained void *)holder;

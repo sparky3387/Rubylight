@@ -8,8 +8,10 @@ import android.media.MediaCrypto;
 import android.media.MediaFormat;
 import android.view.Surface;
 
+import com.limelight.R;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.ui.StreamMessages;
 
 import org.junit.After;
 import org.junit.Before;
@@ -23,6 +25,7 @@ import org.robolectric.annotation.Implementation;
 import org.robolectric.annotation.Implements;
 import org.robolectric.shadows.ShadowBuild;
 import org.robolectric.shadows.ShadowMediaCodec;
+import org.robolectric.shadows.ShadowToast;
 import org.robolectric.util.ReflectionHelpers;
 import org.robolectric.util.ReflectionHelpers.ClassParameter;
 
@@ -63,6 +66,9 @@ public class MediaCodecVulkanHandoverTest {
     public static class StuckVulkanBridge {
         static boolean stopResult = false;
         static VulkanRendererBridge createResult = null;
+        static String fatalReason = null;
+        static boolean frontBufferUnavailable = false;
+        static boolean frontBufferCompressionUnconfirmed = false;
         static final AtomicInteger stopCalls = new AtomicInteger();
 
         @Implementation public boolean stop() {
@@ -85,6 +91,13 @@ public class MediaCodecVulkanHandoverTest {
         @Implementation public void setAdaptiveRefresh(boolean adaptive) {}
         @Implementation public void setHdrMode(boolean enabled, byte[] metadata) {}
         @Implementation public Surface getDecoderSurface() { return null; }
+        @Implementation public String getFatalReason() { return fatalReason; }
+        @Implementation public boolean isFrontBufferUnavailable() { return frontBufferUnavailable; }
+        @Implementation public boolean isFrontBufferCompressionUnconfirmed() { return frontBufferCompressionUnconfirmed; }
+        @Implementation public String getDiagnosticsText() { return null; }
+        @Implementation public long getOutputDomainEpoch() { return 0; }
+        @Implementation public long getColorLutStatusPacked() { return 0; }
+        @Implementation public boolean isHdrToneMapped() { return false; }
     }
 
     private ActivityController<Activity> activity;
@@ -100,6 +113,10 @@ public class MediaCodecVulkanHandoverTest {
         StuckVulkanBridge.stopCalls.set(0);
         StuckVulkanBridge.stopResult = false;
         StuckVulkanBridge.createResult = null;
+        StuckVulkanBridge.fatalReason = null;
+        StuckVulkanBridge.frontBufferUnavailable = false;
+        StuckVulkanBridge.frontBufferCompressionUnconfirmed = false;
+        ShadowToast.reset();
         activity = Robolectric.buildActivity(Activity.class).create();
         texture = new SurfaceTexture(0);
         surface = new Surface(texture);
@@ -209,5 +226,56 @@ public class MediaCodecVulkanHandoverTest {
         assertTrue("frameWarp must stay enabled for Vulkan handover", renderer.vulkanHelper.frameWarp);
         assertFalse("frameWarp notice must not fire on Vulkan handover",
                 ReflectionHelpers.<Boolean>getField(renderer.vulkanHelper, "frameWarpNoticeShown"));
+    }
+
+    @Test
+    public void pollVulkanNotifiesOnceWhenFrontBufferCompressionIsUnconfirmedEvenWithQuietWarnings() {
+        renderer.prefs.vulkanRender = true;
+        renderer.prefs.vulkanFrontBuffer = true;
+        renderer.prefs.vrr = false;
+        renderer.prefs.framePacing = PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
+        renderer.prefs.disableWarnings = true;
+        StuckVulkanBridge.frontBufferCompressionUnconfirmed = true;
+
+        StreamMessages messages = new StreamMessages(activity.get(), () -> true);
+        try {
+            renderer.vulkanHelper.pollVulkan();
+            renderer.vulkanHelper.pollVulkan();
+
+            String expected = activity.get().getString(R.string.vulkan_front_buffer_compression_unconfirmed);
+            assertEquals("actionable notice must show once per stream even with quiet warnings on",
+                    1, ShadowToast.shownToastCount());
+            assertEquals(expected, ShadowToast.getTextOfLatestToast());
+            assertTrue("notice must also be recorded on overlay status notes",
+                    messages.notes().contains(expected));
+            assertTrue("user setting vulkanRender must never be auto-disabled", renderer.prefs.vulkanRender);
+            assertTrue("user setting vulkanFrontBuffer must never be auto-disabled", renderer.prefs.vulkanFrontBuffer);
+        } finally {
+            messages.dropWaiting();
+        }
+    }
+
+    @Test
+    public void pollVulkanStaysSilentWhenCompressionConfirmedOrFrontBufferNotRequested() {
+        renderer.prefs.vulkanRender = true;
+        renderer.prefs.vulkanFrontBuffer = true;
+        renderer.prefs.vrr = false;
+        renderer.prefs.framePacing = PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
+        StuckVulkanBridge.frontBufferCompressionUnconfirmed = false;
+
+        StreamMessages messages = new StreamMessages(activity.get(), () -> false);
+        try {
+            renderer.vulkanHelper.pollVulkan();
+            assertEquals(0, ShadowToast.shownToastCount());
+
+            // Even if the bridge reports unconfirmed, stay quiet when front buffer is not wanted.
+            renderer.prefs.vulkanFrontBuffer = false;
+            StuckVulkanBridge.frontBufferCompressionUnconfirmed = true;
+            renderer.vulkanHelper.pollVulkan();
+            assertEquals(0, ShadowToast.shownToastCount());
+            assertTrue(messages.notes().isEmpty());
+        } finally {
+            messages.dropWaiting();
+        }
     }
 }

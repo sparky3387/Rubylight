@@ -1,0 +1,39 @@
+{
+  "revision": 7,
+  "generation": 2,
+  "phase": "active",
+  "ready": true,
+  "controller": {
+    "role": "control",
+    "device": "Laptop",
+    "since_unix_ms": 1792303200000
+  },
+  "viewers": [
+    {
+      "role": "viewer",
+      "device": "Tablet",
+      "since_unix_ms": 1792303212000
+    }
+  ],
+  "caller": {
+    "role": "control",
+    "wan": false,
+    "control": true,
+    "terminal": true,
+    "clipboard_read": true,
+    "clipboard_write": false,
+    "files_read": true,
+    "files_write": false,
+    "notifications": true,
+    "approval_required": false,
+    "peripherals": ["playback", "microphone"]
+  },
+  "displays": 2,
+  "apps": 3,
+  "peripherals_attached": 2,
+  "telemetry": {
+    "video_rate_millihz": 60000,
+    "bitrate_kbps": 45000,
+    "sample_age_ms": 120
+  }
+}

@@ -1,6 +1,6 @@
 <!doctype html><meta charset="utf-8"><title>Nightjar desktop PCs</title>
 <link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="glass.css"><script src="lib.js"></script><body><script>
-const card = (name, state, sub, action, { art, hover } = {}) => `<div class="group" style="flex:none;width:384px;border-radius:var(--radius-panel);background:var(--tint-groupOnSky-fill);${hover ? 'transform:translateY(-2px);box-shadow:0 14px 34px rgba(0,0,0,.4);' : ''}">
+const card = (name, state, sub, action, { art, hover } = {}) => `<div class="group" style="flex:none;width:384px;border-radius:var(--radius-panel);background:var(--tint-groupOnSky-fill)">
   <div class="press" style="height:216px;display:flex;flex-direction:column;padding:22px;border-radius:var(--radius-panel);${hover ? 'background:var(--hover-fillLift);' : ''}">
     <div style="display:flex;gap:18px;align-items:center">
       ${pcScreen(name, { state, w: 132, art })}
@@ -13,12 +13,12 @@ const card = (name, state, sub, action, { art, hover } = {}) => `<div class="gro
   </div></div>`;
 const more = `<button class="ctl round press" style="margin-left:auto">${icon('more', 22)}</button>`;
 mount(`
-${nightSky({ x: 1040, y: 520, r: 118, w: 1280, h: 800 })}
+
 <div style="position:absolute;left:48px;right:48px;top:20px;display:flex;align-items:center;gap:14px;z-index:6">
   <div style="display:flex;align-items:center;gap:10px;font:600 19px/24px Figtree;margin-right:6px">${mark(30)}Nightjar</div>
   ${capsuleNav(1, { h: 48 })}
   <div style="flex:1"></div>
-  ${glass('chrome', { style: 'border-radius:24px;height:48px' }, `<button class="press" style="height:48px;display:flex;align-items:center;gap:8px;padding:0 20px 0 16px;border-radius:24px;font:600 15px/20px Figtree">${icon('plus', 19, 2.2)}Add PC</button>`)}
+  ${glass('chrome', { style: 'border-radius:var(--radius-control);height:48px' }, `<button class="press" style="height:48px;display:flex;align-items:center;gap:8px;padding:0 20px 0 16px;border-radius:var(--radius-control);font:600 15px/20px Figtree">${icon('plus', 19, 2.2)}Add PC</button>`)}
 </div>
 <div class="t-large" style="position:absolute;left:48px;top:90px">PCs</div>
 <div style="position:absolute;left:48px;top:150px;width:1184px;display:flex;flex-wrap:wrap;gap:16px">

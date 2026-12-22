@@ -53,7 +53,8 @@ impl Launcher {
     /// Initializes an interactive calibration session for the current display and opens the
     /// full-screen calibration page.
     pub fn open_hdr_calibration(&mut self) {
-        if self.tv {
+        // A webOS TV has no HDR output of its own to calibrate; an Apple TV draws HDR as an iPhone.
+        if self.tv && !cfg!(target_os = "tvos") {
             return;
         }
         let existing = self.hdr_calibration_store.get(&self.current_display_id);
@@ -86,9 +87,7 @@ impl Launcher {
             let shift = i.modifiers.shift;
             i.events.retain(|event| {
                 let egui::Event::Key {
-                    key,
-                    pressed: true,
-                    ..
+                    key, pressed: true, ..
                 } = event
                 else {
                     return true;
@@ -173,7 +172,9 @@ impl Launcher {
         let (step_title, instruction, readout, pq10) = match step {
             CalibrationStep::MinLuminance => (
                 tr("Step 1 of 3 — Minimum luminance"),
-                tr("Adjust until the inner dark pattern barely disappears into the black background (0.000 nits on OLED)."),
+                tr(
+                    "Adjust until the inner dark pattern barely disappears into the black background (0.000 nits on OLED).",
+                ),
                 trf("{} nits", &[&format!("{:.3}", volume.min_nits())]),
                 pattern.outer_patch.pq10,
             ),
@@ -533,7 +534,10 @@ mod tests {
         let cmds = run_overlay_frame(&ctx, &mut launcher, key_press(Key::Enter));
         assert_eq!(launcher.hdr_calibration.step, CalibrationStep::MaxFullFrame);
         assert_eq!(launcher.screen, Screen::HdrCalibration);
-        assert!(cmds.is_empty(), "must not double-fire into SaveHdrCalibration");
+        assert!(
+            cmds.is_empty(),
+            "must not double-fire into SaveHdrCalibration"
+        );
 
         // Raise MaxFullFrame (400 -> 410), focus "Reset step", and press Enter: must reset
         // MaxFullFrame back to 400 WITHOUT saving or closing calibration.
@@ -582,8 +586,7 @@ mod tests {
         let os_copy = notice_text(HdrCalibrationNotice::OsHdrOff).expect("OS notice");
         assert!(os_copy.contains("OS display settings"));
 
-        let kms_copy =
-            notice_text(HdrCalibrationNotice::KmsHdrUnavailable).expect("KMS notice");
+        let kms_copy = notice_text(HdrCalibrationNotice::KmsHdrUnavailable).expect("KMS notice");
         assert!(
             !kms_copy.contains("OS display settings"),
             "tty/KMS fallback must not tell users to toggle OS display settings: {kms_copy}"

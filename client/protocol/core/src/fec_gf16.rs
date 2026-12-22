@@ -130,6 +130,7 @@ impl BlockHeader {
         let data = usize::from(self.data_shards);
         let parity = usize::from(self.parity_shards);
         (1..=MAX_BLOCK_DATA_SHARDS).contains(&data)
+            && parity <= data
             && parity <= MAX_BLOCK_PARITY_SHARDS
             && usize::from(self.shard_index) < data + parity
             && (1..=MAX_BLOCKS).contains(&usize::from(self.block_count))
@@ -193,6 +194,12 @@ mod tests {
             },
             BlockHeader {
                 parity_shards: MAX_BLOCK_PARITY_SHARDS as u16 + 1,
+                ..h
+            },
+            BlockHeader {
+                data_shards: 10,
+                parity_shards: 11,
+                shard_index: 0,
                 ..h
             },
             BlockHeader {

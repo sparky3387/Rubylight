@@ -48,7 +48,21 @@ impl Pc for OnPc {
                 .and_then(|app| butterpollo_session::steam::game_of(&app))
         {
             let roots = butterpollo_win_io::steam::roots();
-            let launch = butterpollo_session::steam::game_executable(appid, &roots)
+            let mut launch = None;
+            self.as_game_user(&mut || {
+                launch = Some(butterpollo_session::steam::game_executable(appid, &roots));
+            })
+            .map_err(|error| {
+                Refusal::unavailable(format!(
+                    "Rubylight could not check Steam app {appid} as the signed-in user: {error:#}"
+                ))
+            })?;
+            let launch = launch
+                .ok_or_else(|| {
+                    Refusal::unavailable(format!(
+                        "Rubylight could not check Steam app {appid} as the signed-in user"
+                    ))
+                })?
                 .map_err(Refusal::not_found)?;
             return Ok(Setup {
                 anti_cheat: launch.vac.then_some("Valve Anti-Cheat"),
@@ -69,9 +83,20 @@ impl Pc for OnPc {
                 })
             })?;
         refuse_path(exe).map_err(|missing| Refusal::missing(&missing))?;
+        let roots = butterpollo_win_io::steam::roots();
+        let args = arguments(app);
         let mut is_file = false;
+        let mut steam = None;
         self.as_game_user(&mut || {
             is_file = Path::new(exe).is_file();
+            if is_file {
+                // An .exe in a Steam library is its Steam app's, as a link would be.
+                steam = Some(butterpollo_session::steam::library_app(
+                    Path::new(exe),
+                    &args,
+                    &roots,
+                ));
+            }
         })
         .map_err(|error| {
             Refusal::unavailable(format!(
@@ -82,17 +107,18 @@ impl Pc for OnPc {
         if !is_file {
             return Err(Refusal::not_found(not_on_this_pc(exe)));
         }
-        // An .exe in a Steam library is its Steam app's, as a link would be.
-        let steam = butterpollo_session::steam::library_app(
-            Path::new(exe),
-            &arguments(app),
-            &butterpollo_win_io::steam::roots(),
-        )
-        .map_err(Refusal::not_found)?;
+        let steam = steam
+            .ok_or_else(|| {
+                Refusal::unavailable(format!(
+                    "Rubylight could not check {} as the signed-in user",
+                    file_name(exe)
+                ))
+            })?
+            .map_err(Refusal::not_found)?;
         Ok(match steam {
             Some(steam) => Setup {
                 anti_cheat: steam.vac.then_some("Valve Anti-Cheat"),
-                arguments: arguments(app),
+                arguments: args,
                 ..Setup::new(
                     exe,
                     &app.name,
@@ -100,7 +126,7 @@ impl Pc for OnPc {
                 )
             },
             None => Setup {
-                arguments: arguments(app),
+                arguments: args,
                 ..Setup::new(exe, &app.name, None)
             },
         })

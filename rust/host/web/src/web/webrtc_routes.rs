@@ -1,6 +1,6 @@
 //! WebRTC console/guest/play signalling routes, guest port gate, and static web app serving.
 use super::{
-    auth::{cookie, origin_allowed},
+    auth::{cookie, origin_allowed, public_origin_allowed},
     error,
 };
 use axum::{
@@ -165,7 +165,7 @@ pub(super) async fn guest_signal(
     if !headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|origin| origin_allowed(&h, &headers, origin))
+        .is_some_and(|origin| public_origin_allowed(&h, &headers, origin))
     {
         return error(StatusCode::FORBIDDEN, "request origin is not allowed");
     }

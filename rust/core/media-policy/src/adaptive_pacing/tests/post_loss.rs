@@ -110,3 +110,90 @@ fn post_loss_deduplicates_keyframe_blocks_preserves_seed_floor_and_locks_ceiling
     );
     assert_eq!(lock.snapshot()["ceiling_kbps"], 80_000);
 }
+
+fn wired_recovery_probe() -> Stream {
+    let mut stream = Stream::fresh(true);
+    stream.pacing = AdaptivePacing::new_after_loss(Some(0), Some(FAST));
+    for _ in 0..30 {
+        stream.pacing.rate(FAST, DEMAND, 40_000);
+        stream.healthy();
+    }
+    assert_eq!(stream.failures(), Some((400_000_000, 200_000_000)));
+    for _ in 0..17 {
+        stream.healthy();
+    }
+    assert_eq!(stream.pacing.current(), 210_000_000);
+    stream
+}
+
+#[test]
+fn host_send_loss_disqualifies_a_wired_retry_across_a_budget_change() {
+    // The budget can change before either signal, between the repair and
+    // the host counter sample, or after the tick has handled both.
+    for (before_repair, before_tick) in [(true, true), (false, true), (false, false)] {
+        let mut stream = wired_recovery_probe();
+        let needed = DEMAND + 5_000_000;
+        let frame = stream.last + 1;
+        if before_repair {
+            assert_eq!(stream.pacing.rate(FAST, needed, 40_000), 200_000_000);
+        }
+        stream.report(frame, frame, Block::Recovered { lost: 1, data: 100 });
+        if before_tick && !before_repair {
+            assert_eq!(stream.pacing.rate(FAST, needed, 40_000), 200_000_000);
+        }
+        stream.traffic.send_losses += 1;
+        stream.healthy();
+        assert_eq!(stream.pacing.recovery_hold, Duration::from_secs(16));
+        for _ in 0..240 {
+            assert_eq!(stream.pacing.rate(FAST, needed, 40_000), 200_000_000);
+            stream.healthy();
+        }
+    }
+}
+
+#[test]
+fn one_repaired_packet_during_wired_recovery_allows_only_one_clean_retry() {
+    for (hard_limit, change_budget) in [(false, false), (true, false), (true, true)] {
+        let mut stream = wired_recovery_probe();
+        let repair = |stream: &mut Stream| {
+            let frame = stream.last + 1;
+            stream.report(frame, frame, Block::Recovered { lost: 1, data: 100 });
+            if change_budget {
+                stream.pacing.rate(FAST, DEMAND + 5_000_000, 40_000);
+                assert_eq!(stream.healthy(), None);
+            } else {
+                assert_eq!(stream.healthy(), Some((210_000_000, 200_000_000)));
+            }
+        };
+        repair(&mut stream);
+        for _ in 0..100 {
+            assert_eq!(stream.healthy(), None);
+        }
+        // Idle time cannot serve out the minute of healthy delivery.
+        stream.step(Some(&PING), 0, 0, Duration::from_millis(2));
+        for _ in 0..120 {
+            assert_eq!(stream.pacing.rate(FAST, DEMAND, 40_000), 200_000_000);
+            assert_eq!(stream.healthy(), None);
+        }
+        for _ in 0..3 {
+            stream.pacing.rate(FAST, DEMAND, 40_000);
+            stream.healthy();
+        }
+        assert_eq!(stream.pacing.current(), 210_000_000);
+        if hard_limit {
+            repair(&mut stream);
+        }
+        for _ in 0..1_200 {
+            let rate = stream.pacing.rate(FAST, DEMAND, 40_000);
+            assert!(rate <= 400_000_000);
+            if hard_limit {
+                assert_eq!(rate, 200_000_000);
+            }
+            stream.healthy();
+        }
+        assert_eq!(
+            stream.pacing.current(),
+            if hard_limit { 200_000_000 } else { 400_000_000 }
+        );
+    }
+}

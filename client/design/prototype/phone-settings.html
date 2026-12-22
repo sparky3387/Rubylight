@@ -2,12 +2,12 @@
 <link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="glass.css"><script src="lib.js"></script><body><script>
 const cats = ['Video', 'Display and image', 'Controls', 'Audio', 'Streaming', 'App', 'Debug'];
 mount(`
-${nightSky({ x: 316, y: 76, r: 38 })}
+
 ${statusBar()}
 <div style="position:absolute;left:20px;top:64px" class="t-large">Settings</div>
-<div style="position:absolute;left:0;right:0;top:120px;height:52px;overflow:hidden;z-index:4">
-  <div style="display:flex;gap:8px;padding:0 16px;width:900px">
-    ${cats.map((c, i) => glass('chip', { style: 'border-radius:22px;height:44px;flex:none' }, `<button class="press" style="height:44px;padding:0 16px;font:600 15px/20px Figtree;border-radius:22px;${i === 0 ? 'color:var(--color-onSelected);background:var(--tint-selected-fill)' : ''}">${c}</button>`)).join('')}
+<div style="position:absolute;left:0;right:0;top:120px;height:52px;overflow-x:auto;scrollbar-width:none;z-index:4">
+  <div style="display:flex;gap:8px;padding:0 16px;width:max-content">
+    ${cats.map((c, i) => glass('chip', { style: 'border-radius:var(--radius-control);height:48px;flex:none' }, `<button class="press" style="height:48px;padding:0 16px;font:600 15px/20px Figtree;border-radius:var(--radius-control);${i === 0 ? 'color:var(--color-onSelected);background:var(--tint-selected-fill)' : ''}">${c}</button>`)).join('')}
   </div>
 </div>
 <div style="position:absolute;left:16px;right:16px;top:180px">

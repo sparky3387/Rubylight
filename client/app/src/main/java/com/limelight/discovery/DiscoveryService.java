@@ -14,6 +14,10 @@ import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
 
+/**
+ * Bound Android {@link Service} hosting mDNS host discovery through {@link MdnsDiscoveryAgent}
+ * and forwarding discovered computers to callers.
+ */
 public class DiscoveryService extends Service {
 
     private MdnsDiscoveryAgent discoveryAgent;

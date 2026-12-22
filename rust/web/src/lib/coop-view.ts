@@ -137,7 +137,13 @@ export function gameOf(status: CoopStatus, app: string): CoopGame | undefined {
   return status.games?.find((game) => game.app === app);
 }
 
+/** Older hosts reported an automatic helper decision. Require the owner's explicit selection too. */
+export function helperForBackground(status: CoopStatus | null): boolean {
+  return status?.mode?.mode === 'nucleus' && status.mode.setting?.trim().toLowerCase() === 'coop_helper';
+}
+
 export function playTogether(status: CoopStatus, app: string): PlayTogetherView {
+  const helper = helperForBackground(status);
   const game = gameOf(status, app);
   // An older host lists no games; an app without an .exe has no co-op.
   if (!game || game.status === 'no_executable') return { kind: 'hidden' };
@@ -152,7 +158,12 @@ export function playTogether(status: CoopStatus, app: string): PlayTogetherView 
   }
   switch (status.install.state) {
     case 'missing':
-      return { kind: 'setup', text: 'Play this game together, or play it while someone uses this PC.' };
+      return {
+        kind: 'setup',
+        text: helper
+          ? 'Play this game together, or play it while someone uses this PC.'
+          : 'Set up the co-op helper to play this game together.',
+      };
     case 'failed':
       return {
         kind: 'failed',
@@ -175,7 +186,7 @@ export function playTogether(status: CoopStatus, app: string): PlayTogetherView 
         entry: game.entry,
         start: `Start “${game.entry}” from Nightjar or Moonlight. Each device that starts it next joins as the next player.`,
         // The hub handler runs it, and a hub handler always runs elevated.
-        runs: refusal ? null : RUNS_ELEVATED,
+        runs: refusal || !helper ? null : RUNS_ELEVATED,
         refusal,
       };
     }
@@ -195,9 +206,11 @@ export function playTogether(status: CoopStatus, app: string): PlayTogetherView 
       return {
         kind: 'handler',
         added: false,
-        text: `${name} streams in the background without a handler. To play it together, the co-op helper needs one.`,
+        text: helper
+          ? `${name} streams in the background without a handler. To play it together, the co-op helper needs one.`
+          : `To play ${name} together, the co-op helper needs a handler.`,
         steps: `The co-op helper opens on the PC’s screen. There, search its handler hub for ${name}, download the handler, then add the game. This panel moves on by itself.`,
-        runs: runsText(game),
+        runs: helper ? runsText(game) : null,
         openRefusal,
       };
     case 'not_added':
@@ -206,7 +219,7 @@ export function playTogether(status: CoopStatus, app: string): PlayTogetherView 
         added: true,
         text: `The co-op helper has a handler for ${name}, but the game isn’t added yet.`,
         steps: `The co-op helper opens on the PC’s screen. There, add ${name} once, choosing the .exe this app starts. This panel moves on by itself.`,
-        runs: runsText(game),
+        runs: helper ? runsText(game) : null,
         openRefusal,
       };
     default:

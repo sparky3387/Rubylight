@@ -28,6 +28,10 @@ import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.Locale;
 
+/**
+ * Shared Android UI utilities for lifecycle-safe dialogs, Game Mode state notifications, app
+ * locale application, edge-to-edge root setup, and crash/quit prompts.
+ */
 public class UiHelper {
 
     public static void showDialog(Context context, android.app.Dialog dialog) {
@@ -36,20 +40,38 @@ public class UiHelper {
 
     public static void showDialog(Context context, android.app.Dialog dialog,
                                   DialogInterface.OnDismissListener onDismiss) {
-        // Native preferences no longer own the lifecycle of their Material dialogs.
-        androidx.lifecycle.Lifecycle lifecycle = ((androidx.lifecycle.LifecycleOwner) context).getLifecycle();
-        androidx.lifecycle.LifecycleEventObserver observer = (owner, event) -> {
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY) dialog.dismiss();
-        };
-        dialog.setOnDismissListener(d -> {
-            lifecycle.removeObserver(observer);
-            if (onDismiss != null) onDismiss.onDismiss(d);
-        });
-        lifecycle.addObserver(observer);
+        if (context instanceof Activity) {
+            Activity activity = (Activity) context;
+            if (activity.isFinishing() || activity.isDestroyed()) {
+                return;
+            }
+        }
+        if (context instanceof androidx.lifecycle.LifecycleOwner) {
+            // Native preferences no longer own the lifecycle of their Material dialogs.
+            androidx.lifecycle.Lifecycle lifecycle = ((androidx.lifecycle.LifecycleOwner) context).getLifecycle();
+            androidx.lifecycle.LifecycleEventObserver observer = (owner, event) -> {
+                if (event == androidx.lifecycle.Lifecycle.Event.ON_DESTROY && dialog.isShowing()) {
+                    try {
+                        dialog.dismiss();
+                    } catch (IllegalArgumentException ignored) {
+                        // Window already detached concurrently.
+                    }
+                }
+            };
+            dialog.setOnDismissListener(d -> {
+                lifecycle.removeObserver(observer);
+                if (onDismiss != null) onDismiss.onDismiss(d);
+            });
+            lifecycle.addObserver(observer);
+        } else if (onDismiss != null) {
+            dialog.setOnDismissListener(onDismiss);
+        }
         // Pad the content before the window first lays out. Padding it after show() resized the
         // dialog mid-animation (the 24dp TV margin), so it looked like it opened twice.
         dialog.create();
-        AdaptiveLayout.attach((Activity) context, dialog.findViewById(android.R.id.content));
+        if (context instanceof Activity) {
+            AdaptiveLayout.attach((Activity) context, dialog.findViewById(android.R.id.content));
+        }
         dialog.show();
     }
 
@@ -94,7 +116,13 @@ public class UiHelper {
 
     public static void setLocale(Activity activity)
     {
-        String locale = PreferenceConfiguration.readPreferences(activity).language;
+        SharedPreferences prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(activity);
+        String locale = PreferenceConfiguration.DEFAULT_LANGUAGE;
+        try {
+            String stored = prefs.getString("list_languages", PreferenceConfiguration.DEFAULT_LANGUAGE);
+            if (stored != null) locale = stored;
+        } catch (ClassCastException ignored) {
+        }
         if (!locale.equals(PreferenceConfiguration.DEFAULT_LANGUAGE)) {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                 // On Android 13, migrate this non-default language setting into the OS native API
@@ -237,8 +265,11 @@ public class UiHelper {
                 .setPositiveButton(parent.getResources().getString(R.string.applist_menu_quit), dialogClickListener)
                 .setNegativeButton(parent.getResources().getString(android.R.string.cancel), dialogClickListener)
                 .setOnCancelListener(ignored -> { if (onNo != null) onNo.run(); })
-                .show();
-        markDestructive(dialog);
+                .create();
+        showDialog(parent, dialog);
+        if (dialog.isShowing()) {
+            markDestructive(dialog);
+        }
     }
 
     public static void displayDeletePcConfirmationDialog(Activity parent, ComputerDetails computer, final Runnable onYes, final Runnable onNo) {
@@ -267,8 +298,11 @@ public class UiHelper {
                 .setPositiveButton(parent.getResources().getString(R.string.pcview_menu_delete_pc), dialogClickListener)
                 .setNegativeButton(android.R.string.cancel, dialogClickListener)
                 .setOnCancelListener(ignored -> { if (onNo != null) onNo.run(); })
-                .show();
-        markDestructive(dialog);
+                .create();
+        showDialog(parent, dialog);
+        if (dialog.isShowing()) {
+            markDestructive(dialog);
+        }
     }
 
     /**

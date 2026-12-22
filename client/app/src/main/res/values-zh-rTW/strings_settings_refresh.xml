@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="settings_global_context">所有電腦的預設值。每部電腦都可以使用自己的串流設定。</string>
-    <string name="settings_changes_saved">變更會自動儲存</string>
     <string name="settings_search_results">搜尋結果</string>
     <string name="settings_back_to_search">返回搜尋結果</string>
     <string name="settings_back_to_overview">返回設定</string>

@@ -18,11 +18,12 @@
     align-items: center;
     gap: var(--space-1-5);
     padding: 2px var(--space-2);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-xs);
     font-size: var(--text-xs);
     font-weight: var(--weight-semibold);
-    line-height: 1.6;
-    white-space: nowrap;
+    line-height: var(--leading-snug);
+    max-width: 100%;
+    overflow-wrap: anywhere;
     background: var(--sunken);
     color: var(--ink-2);
     border: 1px solid var(--line);
@@ -49,6 +50,7 @@
     border-color: var(--accent-line);
   }
   .dot {
+    flex: none;
     width: 7px;
     height: 7px;
     border-radius: 50%;

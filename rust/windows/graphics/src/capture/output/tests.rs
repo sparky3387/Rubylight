@@ -29,12 +29,12 @@ impl Source for Fake {
         self.reads.set(self.reads.get() + 1);
         *output
     }
-    fn refresh_hz(&self, _: &Identity) -> u32 {
+    fn refresh_hz(&self, _: &Identity) -> Option<u32> {
         self.refresh_reads.set(self.refresh_reads.get() + 1);
-        self.refresh
+        (self.refresh > 0).then_some(self.refresh)
     }
-    fn sdr_white_nits(&self, _: &Identity) -> f32 {
-        self.sdr_white
+    fn sdr_white_nits(&self, _: &Identity) -> Option<f32> {
+        (self.sdr_white > 0.0).then_some(self.sdr_white)
     }
 }
 
@@ -496,6 +496,21 @@ fn sdr_white_nits_updates_when_the_check_interval_ticks() {
             .3,
         280.0
     );
+    // Transient query failures (None) keep the last valid refresh and SDR white level.
+    {
+        let mut cache = watched.cache.lock().unwrap();
+        cache.refresh = 120;
+        cache.source.refresh = 0;
+        cache.source.sdr_white = 0.0;
+    }
+    assert!(watched.tick(now + CHECK_INTERVAL * 2));
+    assert_eq!(
+        watched
+            .read_with(now + CHECK_INTERVAL * 2, |_| unreachable!())
+            .3,
+        280.0
+    );
+    assert_eq!(watched.cache.lock().unwrap().refresh, 120);
 }
 
 #[test]

@@ -1,5 +1,7 @@
 <script lang="ts">
+  import Icon from '../Icon.svelte';
   import InfoTip from '../InfoTip.svelte';
+  import DisplayLayoutPreview from './DisplayLayoutPreview.svelte';
   import SettingControl from './SettingControl.svelte';
   import type { ConfigValue } from '../../lib/api';
   import type { Setting } from '../../lib/settings-types';
@@ -10,8 +12,10 @@
     value,
     stored,
     changed,
+    previous,
     resetting,
     differs,
+    compact = false,
     showKey = false,
     inactive = false,
     unavailable,
@@ -26,6 +30,7 @@
     daily,
     fixed,
     pnp,
+    hasCoverApiKey,
   }: {
     setting: Setting;
     /** The effective value, normalised for the control. */
@@ -34,10 +39,14 @@
     stored: boolean;
     /** Saving would change what the host stores. */
     changed: boolean;
+    /** A public saved value for comparison while editing. */
+    previous?: string | null;
     /** Reset to default is waiting to be saved. */
     resetting: boolean;
     /** After saving, the host would use something other than the default. */
     differs: boolean;
+    /** Host defaults show the reset action beside the label and details only while editing. */
+    compact?: boolean;
     /** Show the configuration key (otherwise it is in the label's tooltip). */
     showKey?: boolean;
     /** Normally hidden by the current choices, but shown in search or while edited. */
@@ -68,13 +77,24 @@
       onchange: (value: ConfigValue) => void;
       oninvalid: (text: string | null) => void;
     };
+    hasCoverApiKey?: boolean;
   } = $props();
 
   const uid = $props.id();
   const id = `${uid}-control`;
   const kind = $derived(setting.control.kind);
+  const description = $derived(kind === 'rom-profiles'
+    ? 'Each profile scans one folder and opens its ROMs with the chosen emulator. Games keep this PC’s stream defaults unless overridden.'
+    : setting.description);
   /** Controls with several fields get a group named by the label instead of a label element. */
-  const grouped = $derived(kind === 'list' || kind === 'flags' || kind === 'commands' || kind === 'server-commands' || kind === 'folders');
+  const grouped = $derived(
+    kind === 'list' ||
+      kind === 'flags' ||
+      kind === 'commands' ||
+      kind === 'server-commands' ||
+      kind === 'folders' ||
+      kind === 'rom-profiles',
+  );
   /** Wide controls (and paths with their folder browser) go under the text instead of in the control column. */
   const full = $derived(grouped || kind === 'json' || (setting.control.kind === 'text' && !!setting.control.browse));
   const fixedShown = $derived(
@@ -86,11 +106,12 @@
   const fallback = $derived(describeDefault(setting));
   /** Reset only when it does something Undo does not. */
   const canReset = $derived(differs && !resetting && (stored || !marked));
-  const hasMeta = $derived(showKey || marked || resetting || differs);
+  const hasMeta = $derived(showKey || marked || resetting || (!compact && differs));
 </script>
 
 <div
   class="setting"
+  class:compact
   class:marked
   class:invalid={rowInvalid !== undefined}
   class:full
@@ -109,9 +130,15 @@
           {/if}{#if setting.details}<InfoTip label={setting.label} text={setting.details} />{/if}
         </span>
         {#if unavailable}<span class="tag" data-unavailable>{unavailable}</span>{/if}
-        {#if setting.restart}<span class="tag">Applies after a restart</span>{/if}
+        {#if setting.restart && (!compact || marked)}<span class="tag">Applies after a restart</span>{/if}
+        {#if compact && canReset && !marked}
+          <button type="button" class="reset" title="Reset to {fallback.text}"
+            aria-label="Reset to default for {setting.label}" onclick={onreset}>
+            <Icon name="refresh" size={16} />
+          </button>
+        {/if}
       </div>
-      {#if setting.description}<p class="description" id="{uid}-description">{setting.description}</p>{/if}
+      {#if description}<p class="description" id="{uid}-description">{description}</p>{/if}
       {#if inactive}
         <p class="dependency">{reason ?? setting.inactiveHint ?? 'This setting is conditional. Review the related choices in this category.'}</p>
       {/if}
@@ -134,7 +161,8 @@
           {oninvalid}
           {daily}
           {pnp}
-          describedby={setting.description ? `${uid}-description` : undefined}
+          {hasCoverApiKey}
+          describedby={description ? `${uid}-description` : undefined}
         />
       {/if}
       {#if fixedShown && fixed}
@@ -160,6 +188,12 @@
       {/if}
     </div>
 
+    {#if setting.key === 'virtual_display_layout' && !unavailable}
+      <div class="visual-preview">
+        <DisplayLayoutPreview value={String(value ?? 'exclusive')} {onchange} />
+      </div>
+    {/if}
+
     {#if hasMeta}
       <div class="meta">
         {#if showKey}<code class="key">{setting.key}</code>{/if}
@@ -168,15 +202,18 @@
         {:else if marked}
           <span class="state">{rowInvalid !== undefined ? 'Needs correction' : 'Unsaved change'}</span>
         {/if}
+        {#if marked && previous}
+          <span class="previous">Saved <bdi>{previous}</bdi></span>
+        {/if}
         {#if marked || resetting}
           <button type="button" class="link" onclick={onundo}>
             Undo<span class="visually-hidden">{` ${setting.label}`}</span>
           </button>
         {/if}
-        {#if differs && !resetting}
+        {#if !compact && differs && !resetting && (!marked || previous !== fallback.text)}
           <span>Default: <span class="default" class:mono={fallback.literal}>{fallback.text}</span></span>
         {/if}
-        {#if canReset}
+        {#if !compact && canReset}
           <button type="button" class="link" onclick={onreset}>
             Reset to default<span class="visually-hidden">{` for ${setting.label}`}</span>
           </button>
@@ -190,19 +227,41 @@
   .fixed {
     margin-top: 0.5rem;
   }
+  .visual-preview {
+    grid-column: 1 / -1;
+    max-width: 520px;
+  }
   .setting {
     container: setting / inline-size;
     min-width: 0;
+    scroll-margin-block: var(--sticky-offset, var(--space-4)) 144px;
   }
   .layout {
-    /* Windows Settings: words on the left, the control in a fixed column on the right. */
     display: grid;
     grid-template-columns: minmax(0, 1fr) 320px;
     grid-template-areas: 'text control';
     align-items: start;
     gap: var(--space-1-5) var(--space-6);
-    padding: calc(var(--space-4) - 2px) var(--space-5);
+    padding: var(--space-4) var(--space-5);
   }
+  .compact .layout {
+    padding-block: calc(var(--space-4) + var(--space-1));
+    grid-template-columns: minmax(0, 1fr) minmax(250px, 36%);
+  }
+  .compact .layout:not(.has-meta) { align-items: center; }
+  .reset {
+    display: inline-grid;
+    place-items: center;
+    width: var(--control-height);
+    height: var(--control-height);
+    margin-block: calc((var(--space-5) - var(--control-height)) / 2);
+    border-radius: var(--radius);
+    background: transparent;
+    border: 0;
+    color: var(--muted);
+    cursor: pointer;
+  }
+  .reset:hover { color: var(--ink); background: var(--sunken); }
   .has-meta {
     grid-template-rows: auto 1fr;
     grid-template-areas:
@@ -212,6 +271,7 @@
   .marked .layout {
     box-shadow: var(--mark-accent);
   }
+  .previous bdi { color: var(--ink); font-weight: var(--weight-medium); }
   .invalid .layout {
     box-shadow: var(--mark-danger);
   }
@@ -233,7 +293,7 @@
     min-width: 0;
   }
   .label {
-    font-weight: var(--weight-medium);
+    font-weight: var(--weight-semibold);
     font-size: var(--text);
     line-height: 1.35;
   }
@@ -241,13 +301,12 @@
     cursor: pointer;
   }
   .tag {
-    padding: 0 calc(var(--space-2) - 1px);
-    border: 1px solid var(--line);
-    border-radius: var(--radius-pill);
+    padding-inline-start: var(--space-2);
+    border-inline-start: 1px solid var(--line);
     font-size: var(--text-xs);
     line-height: 18px;
     color: var(--muted);
-    white-space: nowrap;
+    max-width: 100%;
   }
   .description {
     font-size: var(--text-sm);
@@ -278,7 +337,7 @@
     overflow-wrap: anywhere;
   }
   .state {
-    color: var(--ink);
+    color: var(--accent-text);
     font-weight: var(--weight-semibold);
   }
   .invalid .state {
@@ -289,11 +348,14 @@
     overflow-wrap: anywhere;
   }
   .link {
+    min-height: var(--control-height);
+    min-width: var(--control-height);
     border: 0;
     padding: 0;
     background: none;
     color: var(--ink-2);
-    font-size: var(--text-xs);
+    font-weight: var(--weight-medium);
+    font-size: var(--text-sm);
     text-decoration: underline;
     text-underline-offset: 2px;
     cursor: pointer;
@@ -337,14 +399,14 @@
     max-width: 760px;
   }
   @container setting (max-width: 620px) {
-    .layout {
+    .layout, .compact .layout {
       grid-template-columns: minmax(0, 1fr);
       grid-template-rows: none;
       grid-template-areas:
         'text'
         'control';
       gap: var(--space-2);
-      padding: var(--space-3) var(--space-4);
+      padding: var(--space-4);
     }
     .layout.has-meta {
       grid-template-areas:
@@ -353,7 +415,8 @@
         'meta';
     }
     /* A switch stays beside its label, as on a phone's own settings. */
-    .switch-row .layout {
+    .switch-row .layout, .compact.switch-row .layout:not(.has-meta) {
+      align-items: start;
       grid-template-columns: minmax(0, 1fr) auto;
       grid-template-areas: 'text control';
       column-gap: var(--space-4);
@@ -362,11 +425,6 @@
       grid-template-areas:
         'text control'
         'meta meta';
-    }
-  }
-  @media (max-width: 520px) {
-    .link {
-      min-height: var(--control-height);
     }
   }
 </style>

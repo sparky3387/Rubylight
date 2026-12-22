@@ -14,7 +14,7 @@ pub(super) const COMPACT_CARD_H: f32 = 84.0;
 /// The card's inner margin left and right of its status and detail lines.
 pub(super) const CARD_PAD: f32 = 20.0;
 /// The widest a cover in a grid gets: past it a row takes one more.
-pub(super) const POSTER_MAX_W: f32 = 170.0;
+pub(super) const POSTER_MAX_W: f32 = 164.0;
 /// The gap between covers in a grid.
 pub(super) const POSTER_GAP: f32 = 16.0;
 /// The gap between the rows of a grid of bare covers.
@@ -30,7 +30,50 @@ pub(super) fn cover_height(width: f32) -> f32 {
     (width / t::COVER_ASPECT).floor()
 }
 
-/// The two colours of no-art gradient `pair`, top and bottom.
+/// WCAG relative luminance of an opaque colour.
+pub(super) fn tile_luminance(color: Color32) -> f32 {
+    let linear = |c: u8| {
+        let v = f32::from(c) / 255.0;
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+}
+
+/// The least contrast against the night canvas a tile stop may sink to: below it the darkest
+/// pairs melt into the canvas and an empty tile stops reading as a tile.
+const TILE_CANVAS_CONTRAST: f32 = 1.5;
+
+/// `color` lifted toward `toward` (its pair's other stop, hue kept) until it clears the night
+/// canvas by [`TILE_CANVAS_CONTRAST`]; unchanged when it already does.
+fn lift_off_canvas(color: Color32, toward: Color32) -> Color32 {
+    let canvas = tile_luminance(crate::theme::obsidian_ruby::NIGHT_CANVAS);
+    let goal = TILE_CANVAS_CONTRAST * (canvas + 0.05) - 0.05;
+    if tile_luminance(color) >= goal {
+        return color;
+    }
+    let blend = |t: f32| {
+        let mix = |a: u8, b: u8| (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8;
+        Color32::from_rgb(
+            mix(color.r(), toward.r()),
+            mix(color.g(), toward.g()),
+            mix(color.b(), toward.b()),
+        )
+    };
+    for step in 1..=20 {
+        let lifted = blend(step as f32 / 20.0);
+        if tile_luminance(lifted) >= goal {
+            return lifted;
+        }
+    }
+    toward
+}
+
+/// The two colours of no-art gradient `pair`, top and bottom: the darkest stops lifted off the
+/// night canvas toward their pair's other stop, so every pair reads on the page it sits on.
 pub(super) fn tile_colors(pair: usize) -> (Color32, Color32) {
     const PAIRS: [(Color32, Color32); 12] = [
         (t::TILE_PAIR0_TOP, t::TILE_PAIR0_BOTTOM),
@@ -46,7 +89,8 @@ pub(super) fn tile_colors(pair: usize) -> (Color32, Color32) {
         (t::TILE_PAIR10_TOP, t::TILE_PAIR10_BOTTOM),
         (t::TILE_PAIR11_TOP, t::TILE_PAIR11_BOTTOM),
     ];
-    PAIRS[pair % PAIRS.len()]
+    let (top, bottom) = PAIRS[pair % PAIRS.len()];
+    (lift_off_canvas(top, bottom), lift_off_canvas(bottom, top))
 }
 
 /// How many covers fit a row `width` wide, and how wide each is: as many as fit at
@@ -59,15 +103,41 @@ pub(super) fn grid(width: f32) -> (usize, f32) {
 
 /// [`grid`] with covers at most `widest` wide: Home's covers at its View's card size.
 pub(super) fn grid_up_to(width: f32, widest: f32) -> (usize, f32) {
-    let columns = ((width + POSTER_GAP) / (widest + POSTER_GAP)).ceil().max(1.0);
-    (columns as usize, ((width - POSTER_GAP * (columns - 1.0)) / columns).floor())
+    let columns = ((width + POSTER_GAP) / (widest + POSTER_GAP))
+        .ceil()
+        .max(1.0);
+    // Keep phones at three readable covers across at the default size.
+    let columns = if widest == POSTER_MAX_W && (275.0..515.0).contains(&width) {
+        3.0
+    } else {
+        columns
+    };
+    (
+        columns as usize,
+        ((width - POSTER_GAP * (columns - 1.0)) / columns).floor(),
+    )
 }
 
 /// How many cards fit a row `width` wide and how wide each is: at least [`CARD_W`], sharing the
 /// row up to [`CARD_MAX_W`].
 pub(super) fn card_grid(width: f32, gap: f32) -> (usize, f32) {
     let columns = ((width + gap) / (CARD_W + gap)).floor().max(1.0);
-    (columns as usize, ((width - gap * (columns - 1.0)) / columns).floor().clamp(CARD_W.min(width), CARD_MAX_W))
+    (
+        columns as usize,
+        ((width - gap * (columns - 1.0)) / columns)
+            .floor()
+            .clamp(CARD_W.min(width), CARD_MAX_W),
+    )
+}
+
+/// [`card_grid`] for `ui`'s row. On iPhone Duo a card that has the row to itself takes all of it: its
+/// screens are narrow enough, and a card that stops short leaves a gap beside it.
+pub(super) fn card_grid_on(ui: &Ui, gap: f32) -> (usize, f32) {
+    let width = ui.available_width();
+    match card_grid(width, gap) {
+        (1, _) if super::safe_area::duo(ui.ctx()).is_some() => (1, width.floor()),
+        grid => grid,
+    }
 }
 
 /// Where a cover's ⋮ goes on `shown`, the cover as it stands this frame. Logotypes sit at the top or
@@ -86,9 +156,17 @@ pub(super) fn dots_rect(shown: Rect, badge: Badge) -> Rect {
 
 /// The ⋮ over a cover while it is pointed at or focused: for the pointer only (the keyboard and
 /// controller open the menu with F2, Y or X), so it adds no stop for focus. It stays on the risen cover.
-pub(super) fn cover_dots(ui: &mut Ui, cover: &Response, image: Rect, badge: Badge) -> Option<Response> {
+pub(super) fn cover_dots(
+    ui: &mut Ui,
+    cover: &Response,
+    image: Rect,
+    badge: Badge,
+) -> Option<Response> {
     let id = cover.id.with("options");
-    let shown = ui.ctx().data(|d| d.get_temp::<Rect>(cover.id.with("shown"))).unwrap_or(image);
+    let shown = ui
+        .ctx()
+        .data(|d| d.get_temp::<Rect>(cover.id.with("shown")))
+        .unwrap_or(image);
     let rect = dots_rect(shown, badge);
     let shown = cover.has_focus()
         || cover.contains_pointer()
@@ -96,7 +174,9 @@ pub(super) fn cover_dots(ui: &mut Ui, cover: &Response, image: Rect, badge: Badg
     if !shown {
         return None;
     }
-    let response = ui.interact(rect, id, Sense::CLICK).on_hover_text(tr("Options"));
+    let response = ui
+        .interact(rect, id, Sense::CLICK)
+        .on_hover_text(tr("Options"));
     let fill = if response.is_pointer_button_down_on() {
         Color32::from_black_alpha(230)
     } else if response.hovered() {
@@ -105,8 +185,26 @@ pub(super) fn cover_dots(ui: &mut Ui, cover: &Response, image: Rect, badge: Badg
         SCRIM
     };
     // Over the raised cover, which paints after the page.
-    let mut shapes = vec![Shape::circle_filled(rect.center(), 15.0, fill)];
-    shapes.extend(icons::shapes(Icon::Dots, Rect::from_center_size(rect.center(), Vec2::splat(18.0)), Color32::WHITE));
+    let mut shapes = vec![
+        Shape::circle_filled(rect.center(), 15.0, fill),
+        Shape::circle_stroke(
+            rect.center(),
+            14.5,
+            Stroke::new(
+                if high_contrast() { 1.5 } else { 1.0 },
+                if high_contrast() {
+                    crate::theme::obsidian_ruby::HC_RIM
+                } else {
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 72)
+                },
+            ),
+        ),
+    ];
+    shapes.extend(icons::shapes(
+        Icon::Dots,
+        Rect::from_center_size(rect.center(), Vec2::splat(18.0)),
+        Color32::WHITE,
+    ));
     glass::defer(ui, shapes);
     Some(response)
 }
@@ -118,21 +216,30 @@ pub(super) fn menu_request(ui: &Ui, card: &Response, dots: Option<&Response>) ->
 }
 
 /// [`menu_request`] for a control that does `go` rather than open something: the hints name that.
-pub(super) fn menu_request_going(ui: &Ui, card: &Response, dots: Option<&Response>, go: &'static str) -> Option<Anchor> {
+pub(super) fn menu_request_going(
+    ui: &Ui,
+    card: &Response,
+    dots: Option<&Response>,
+    go: &'static str,
+) -> Option<Anchor> {
     if let Some(dots) = dots.filter(|d| d.clicked()) {
         return Some(Anchor::Below(dots.rect));
     }
     if card.secondary_clicked() || dots.is_some_and(Response::secondary_clicked) {
-        let at = ui.input(|i| i.pointer.interact_pos()).unwrap_or(card.rect.center());
+        let at = ui
+            .input(|i| i.pointer.interact_pos())
+            .unwrap_or(card.rect.center());
         return Some(Anchor::Point(at));
     }
     let focused = card.has_focus() || dots.is_some_and(Response::has_focus);
     if focused {
         hint_here(ui.ctx(), go);
     }
-    let keys = focused && ui.input(|i| {
-        crate::shortcuts_ui::pressed(i, crate::shortcuts::Action::Options, false) && !(i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command)
-    });
+    let keys = focused
+        && ui.input(|i| {
+            crate::shortcuts_ui::pressed(i, crate::shortcuts::Action::Options, false)
+                && !(i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command)
+        });
     keys.then_some(Anchor::Beside(card.rect))
 }
 
@@ -145,17 +252,32 @@ pub(super) fn hint_here(ctx: &egui::Context, go: &'static str) {
 /// What [`hint_here`] said this pass.
 pub(super) fn hint_said(ctx: &egui::Context) -> Option<&'static str> {
     let pass = ctx.cumulative_pass_nr();
-    ctx.data(|d| d.get_temp::<(u64, &'static str)>(Id::unique("hint-focus"))).filter(|said| said.0 == pass).map(|said| said.1)
+    ctx.data(|d| d.get_temp::<(u64, &'static str)>(Id::unique("hint-focus")))
+        .filter(|said| said.0 == pass)
+        .map(|said| said.1)
 }
 
 /// A PC's card on Home: as compact as Home's game cards, its state and what it knows of the games on
-/// one line.
+/// one line, plus an explicit trailing quick-action affordance (`Resume`, `Work`, or `Pair`).
 pub(super) fn host_card(ui: &mut Ui, host: &Host, line: &str, width: f32) -> Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(width, COMPACT_CARD_H), Sense::click());
+    let checking = pcs::card_checking(host);
+    let sense = if checking {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::click()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(width, COMPACT_CARD_H), sense);
     let painter = ui.painter_at(rect.expand(6.0));
     card_fill(&painter, rect, &response);
     let (status, color, ring) = host_status(host);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}, {status}", host.display_name())));
+    let action_pill = host_quick_action(host);
+    response.widget_info(|| {
+        let accessible = match &action_pill {
+            Some((label, _, _)) => format!("{}, {status}, {label}", host.display_name()),
+            None => format!("{}, {status}", host.display_name()),
+        };
+        egui::WidgetInfo::labeled(egui::Role::Button, !checking, accessible)
+    });
     // The status dot: full and green when the PC is up and paired, a ring otherwise. Amber stays the
     // action's colour, so it never stands for a state.
     let top = 28.0;
@@ -165,11 +287,48 @@ pub(super) fn host_card(ui: &mut Ui, host: &Host, line: &str, width: f32) -> Res
     } else {
         painter.circle_stroke(dot, 6.0, Stroke::new(2.0, ring));
     }
-    // A long name ends in "\u{2026}" before the three dots.
-    let mut name = egui::text::LayoutJob::simple_singleline(host.display_name().to_owned(), semibold(text::CARD_TITLE), *ON_SURFACE);
-    name.wrap = egui::text::TextWrapping::truncate_at_width(rect.width() - 44.0 - 46.0);
+    let trailing_reserve = if let Some((label, pill_fill, pill_ink)) = action_pill {
+        let galley = painter.layout_no_wrap(label, semibold(text::CAPTION), pill_ink);
+        let pill_w = (galley.size().x + 18.0).min((rect.width() * 0.42).max(52.0));
+        let pill_h = 24.0;
+        let pill_rect = Rect::from_min_size(
+            Pos2::new(
+                rect.right() - CARD_PAD - pill_w,
+                rect.top() + top - pill_h / 2.0,
+            ),
+            vec2(pill_w, pill_h),
+        );
+        let (fill, ink, stroke) = if high_contrast() {
+            (*SURFACE_LOWEST, *ON_SURFACE, Stroke::new(1.5, *ON_SURFACE))
+        } else {
+            (
+                pill_fill,
+                pill_ink,
+                Stroke::new(1.0, pill_ink.gamma_multiply(0.35)),
+            )
+        };
+        painter.rect_filled(pill_rect, pill_h / 2.0, fill);
+        painter.rect_stroke(pill_rect, pill_h / 2.0, stroke, egui::StrokeKind::Inside);
+        painter.galley(pill_rect.center() - galley.size() / 2.0, galley, ink);
+        pill_w + 10.0 + CARD_PAD
+    } else {
+        46.0
+    };
+    // A long name ends in "\u{2026}" before the trailing quick-action pill or edge.
+    let mut name = egui::text::LayoutJob::simple_singleline(
+        host.display_name().to_owned(),
+        semibold(text::CARD_TITLE),
+        *ON_SURFACE,
+    );
+    name.wrap = egui::text::TextWrapping::truncate_at_width(
+        (rect.width() - 44.0 - trailing_reserve).max(24.0),
+    );
     let name = painter.layout_job(name);
-    painter.galley(Pos2::new(rect.left() + 44.0, rect.top() + top - name.size().y / 2.0), name, *ON_SURFACE);
+    painter.galley(
+        Pos2::new(rect.left() + 44.0, rect.top() + top - name.size().y / 2.0),
+        name,
+        *ON_SURFACE,
+    );
     // "Offline" twice said nothing more.
     let both = if line.is_empty() {
         status.clone()
@@ -192,6 +351,38 @@ pub(super) fn host_card(ui: &mut Ui, host: &Host, line: &str, width: f32) -> Res
     }
 }
 
+/// Optional trailing quick-action affordance shown on a PC's Home card.
+fn host_quick_action(host: &Host) -> Option<(String, Color32, Color32)> {
+    if host.reach != Reach::Online {
+        return None;
+    }
+    if !host.paired() {
+        return Some((tr("Pair").to_owned(), *SURFACE_HIGH, *ON_SURFACE));
+    }
+    if host.running_app().is_some() {
+        return Some((
+            format!("{} \u{25b8}", tr("Resume")),
+            *MOON_CONTAINER,
+            *ON_MOON_CONTAINER,
+        ));
+    }
+    if host.work_available() {
+        let (fill, ink) = if look() == Look::Day {
+            (
+                Color32::from_rgb(0xDF, 0xF5, 0xF2),
+                Color32::from_rgb(0x0D, 0x5C, 0x56),
+            )
+        } else {
+            (
+                crate::theme::obsidian_ruby::AGENT_ACTIVE_FILL,
+                crate::theme::obsidian_ruby::AGENT_ACTIVE_INK,
+            )
+        };
+        return Some((tr("Work").to_owned(), fill, ink));
+    }
+    None
+}
+
 /// A card's surface: one step lighter while pointed at or focused, two while pressed, the outline
 /// high contrast gives every control.
 pub(super) fn card_fill(painter: &egui::Painter, rect: Rect, response: &Response) {
@@ -199,24 +390,63 @@ pub(super) fn card_fill(painter: &egui::Painter, rect: Rect, response: &Response
     let r = f32::from(radius::PANEL);
     let mut shapes = Vec::new();
     glass::group(&mut shapes, ctx, rect, r, group_fill());
-    lift_shapes(&mut shapes, ctx, rect, r, response.hovered(), response.is_pointer_button_down_on());
+    lift_shapes(
+        &mut shapes,
+        ctx,
+        rect,
+        r,
+        response.hovered(),
+        response.is_pointer_button_down_on(),
+    );
     painter.extend(shapes);
 }
 
 /// One line of a card at `y` from its top, cut with "…" at the card's padding. True when it was cut.
-pub(super) fn card_line(painter: &egui::Painter, card: Rect, y: f32, text: &str, font: egui::FontId, color: Color32) -> bool {
+pub(super) fn card_line(
+    painter: &egui::Painter,
+    card: Rect,
+    y: f32,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+) -> bool {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(card.width() - 2.0 * CARD_PAD);
     let galley = painter.layout_job(job);
     let cut = galley.elided;
-    painter.galley(Pos2::new(card.left() + CARD_PAD, card.top() + y - galley.size().y / 2.0), galley, color);
+    painter.galley(
+        Pos2::new(
+            card.left() + CARD_PAD,
+            card.top() + y - galley.size().y / 2.0,
+        ),
+        galley,
+        color,
+    );
     cut
 }
 
 /// What a PC's card says of it: the words, their colour, and the colour of the dot's ring. The words
-/// are the PCs page's own ([`super::pcs::pc_line_of`]), so a PC reads the same on Home.
+/// are the PCs page's own ([`super::pcs::pc_line_of`]), so a PC reads the same on Home, with
+/// explicit `Waiting to pair` and `Work active` labels where applicable.
 pub(super) fn host_status(host: &Host) -> (String, Role, Role) {
-    let words = super::pcs::pc_line_of(host).words().to_owned();
+    let words = if host.reach == Reach::Online
+        && !host.paired()
+        && !host.native.pairing_requests.is_empty()
+    {
+        tr("Waiting to pair").to_owned()
+    } else if host.reach == Reach::Online
+        && host.paired()
+        && host.running_app().is_none()
+        && host
+            .native
+            .work
+            .as_ref()
+            .is_some_and(|w| w.phase == crate::ui::work::WorkSessionPhase::Active)
+    {
+        tr("Work active").to_owned()
+    } else {
+        super::pcs::pc_line_of(host).words().to_owned()
+    };
     match (host.reach, host.paired()) {
         (Reach::Offline, _) => (words, OUTLINE, OUTLINE),
         (Reach::Unknown, _) => (words, ON_SURFACE_VARIANT, ON_SURFACE_VARIANT),
@@ -234,10 +464,16 @@ pub(super) fn cover_uv(art: Vec2, box_size: Vec2) -> Rect {
     let (art_aspect, box_aspect) = (art.x / art.y, box_size.x / box_size.y);
     if art_aspect > box_aspect {
         let w = box_aspect / art_aspect;
-        Rect::from_min_max(Pos2::new((1.0 - w) / 2.0, 0.0), Pos2::new((1.0 + w) / 2.0, 1.0))
+        Rect::from_min_max(
+            Pos2::new((1.0 - w) / 2.0, 0.0),
+            Pos2::new((1.0 + w) / 2.0, 1.0),
+        )
     } else {
         let h = art_aspect / box_aspect;
-        Rect::from_min_max(Pos2::new(0.0, (1.0 - h) / 2.0), Pos2::new(1.0, (1.0 + h) / 2.0))
+        Rect::from_min_max(
+            Pos2::new(0.0, (1.0 - h) / 2.0),
+            Pos2::new(1.0, (1.0 + h) / 2.0),
+        )
     }
 }
 
@@ -245,12 +481,24 @@ pub(super) fn cover_uv(art: Vec2, box_size: Vec2) -> Rect {
 /// or the no-art tile; then the sheen and the rim. `text_w` is the width its tile's title is set for,
 /// so a cover springing bigger does not re-set its words every frame.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn cover_shapes(ui: &Ui, out: &mut Vec<Shape>, rect: Rect, text_w: f32, r: f32, cover_id: Id, title: &str, art: Option<&Art>, rim_boost: f32) {
-    cover_shapes_with_title(ui, out, rect, text_w, r, cover_id, title, art, rim_boost, true);
+pub(super) fn cover_shapes(
+    ui: &Ui,
+    out: &mut Vec<Shape>,
+    rect: Rect,
+    text_w: f32,
+    r: f32,
+    cover_id: Id,
+    title: &str,
+    art: Option<&Art>,
+    rim_boost: f32,
+) {
+    cover_shapes_with_title(
+        ui, out, rect, text_w, r, cover_id, title, art, rim_boost, true,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
-fn cover_shapes_with_title(
+pub(super) fn cover_shapes_with_title(
     ui: &Ui,
     out: &mut Vec<Shape>,
     rect: Rect,
@@ -264,20 +512,29 @@ fn cover_shapes_with_title(
 ) {
     let ctx = ui.ctx();
     let anim_id = Id::unique(("cover-in", cover_id));
-    if !high_contrast() {
-        glass::soft(out, ctx, rect.translate(vec2(0.0, t::COVER_SHADOW_Y)), r, t::COVER_SHADOW_BLUR, shade::COVER_SHADOW.get());
-    }
     match art {
         Some(Art::Ready(texture)) => {
             // Over its placeholder when it arrives while the cover is on screen; a cover that was
             // ready when it first showed is there at once.
-            let seconds = if ui.style().animation_time > 0.0 { t::MOTION_COVER_IN_MS as f32 / 1000.0 } else { 0.0 };
+            let seconds = if ui.style().animation_time > 0.0 {
+                t::MOTION_COVER_IN_MS as f32 / 1000.0
+            } else {
+                0.0
+            };
             let reveal = ctx.animate_bool_with_time(anim_id, true, seconds);
             if reveal < 1.0 {
                 glass::solid(out, ctx, rect, r, shade::COVER_PLACEHOLDER.get());
             }
             let tint = Color32::WHITE.gamma_multiply(reveal);
-            glass::image(out, ctx, rect, r, texture.id(), cover_uv(texture.size_vec2(), rect.size()), tint);
+            glass::image(
+                out,
+                ctx,
+                rect,
+                r,
+                texture.id(),
+                cover_uv(texture.size_vec2(), rect.size()),
+                tint,
+            );
             crate::hosts::cover_used(ctx, texture);
         }
         // One given up for room shows as one on its way: it is, from its file.
@@ -290,26 +547,55 @@ fn cover_shapes_with_title(
     glass::cover_finish(out, ctx, rect, r, rim_boost);
 }
 
+/// Where a tile's disc sits in `rect`: centre and radius. The radius scales by the rect's
+/// smaller side and the centre stays far enough from the top and bottom for the whole disc to
+/// fit between them, so on a landscape thumb the motif is a deliberate circle instead of a
+/// shape flattened by the rect's edges; on a portrait tile nothing moves, and the disc is
+/// still cut off only at the sides.
+pub(super) fn tile_disc(rect: Rect, hash: u32) -> (Pos2, f32) {
+    use nightjar_policy::tile::tile_disc_center;
+    let [cx, cy] = tile_disc_center(hash);
+    let radius = rect.width().min(rect.height()) * t::TILE_DISC_SCALE / 2.0;
+    let center = pos2(
+        rect.left() + rect.width() * cx,
+        (rect.top() + rect.height() * cy).clamp(rect.top() + radius, rect.bottom() - radius),
+    );
+    (center, radius)
+}
+
 /// A game without a cover: its own gradient and disc, the same on every client; renders its title
 /// inside when `show_title` is true (uncaptioned surfaces such as hero/app grids).
-fn tile_shapes(ui: &Ui, out: &mut Vec<Shape>, rect: Rect, text_w: f32, r: f32, title: &str, show_title: bool) {
-    use nightjar_policy::tile::{tile_disc_center, tile_pair, title_hash};
+fn tile_shapes(
+    ui: &Ui,
+    out: &mut Vec<Shape>,
+    rect: Rect,
+    text_w: f32,
+    r: f32,
+    title: &str,
+    show_title: bool,
+) {
+    use nightjar_policy::tile::{tile_pair, title_hash};
     let ctx = ui.ctx();
     let hash = title_hash(title);
     let (top, bottom) = tile_colors(tile_pair(hash));
     let fill = glass::gradient(rect, 165.0, &[(0.0, top), (1.0, bottom)]);
     glass::shaded(out, ctx, rect, r, &[], &fill);
     // The disc is cut off at the tile's sides, never near its round corners.
-    let [cx, cy] = tile_disc_center(hash);
-    let center = pos2(rect.left() + rect.width() * cx, rect.top() + rect.height() * cy);
-    let radius = rect.width() * t::TILE_DISC_SCALE / 2.0;
+    let (center, radius) = tile_disc(rect, hash);
     let edge: Vec<Pos2> = (0..64)
         .map(|i| {
             let a = i as f32 / 64.0 * std::f32::consts::TAU;
-            pos2((center.x + radius * a.cos()).clamp(rect.left(), rect.right()), (center.y + radius * a.sin()).clamp(rect.top(), rect.bottom()))
+            pos2(
+                (center.x + radius * a.cos()).clamp(rect.left(), rect.right()),
+                center.y + radius * a.sin(),
+            )
         })
         .collect();
-    out.push(Shape::convex_polygon(edge, Color32::WHITE.gamma_multiply(t::TILE_DISC_ALPHA), Stroke::NONE));
+    out.push(Shape::convex_polygon(
+        edge,
+        Color32::WHITE.gamma_multiply(t::TILE_DISC_ALPHA),
+        Stroke::NONE,
+    ));
     if !show_title {
         return;
     }
@@ -326,19 +612,40 @@ fn tile_shapes(ui: &Ui, out: &mut Vec<Shape>, rect: Rect, text_w: f32, r: f32, t
             ..Default::default()
         };
         let mut job = egui::text::LayoutJob::single_section(title.to_owned(), format);
-        job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 3, break_anywhere: false, overflow_character: Some('\u{2026}') };
+        job.wrap = egui::text::TextWrapping {
+            max_width: room,
+            max_rows: 3,
+            break_anywhere: false,
+            overflow_character: Some('\u{2026}'),
+        };
         ui.painter().layout_job(job)
     };
     // A word is never cut in two: the longest sets the size when it would not fit a line.
     let measured = (text_w * t::TILE_TITLE_SCALE).max(8.0);
-    let longest = title.split_whitespace().map(|word| ui.painter().layout_no_wrap(word.to_owned(), semibold(measured), Color32::WHITE).size().x).fold(0.0, f32::max);
-    let fits = if longest > room { t::TILE_TITLE_SCALE * room / longest * 0.98 } else { t::TILE_TITLE_SCALE };
+    let longest = title
+        .split_whitespace()
+        .map(|word| {
+            ui.painter()
+                .layout_no_wrap(word.to_owned(), semibold(measured), Color32::WHITE)
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max);
+    let fits = if longest > room {
+        t::TILE_TITLE_SCALE * room / longest * 0.98
+    } else {
+        t::TILE_TITLE_SCALE
+    };
     let mut galley = set(fits);
     if galley.elided {
         galley = set(fits.min(t::TILE_TITLE_MIN_SCALE));
     }
     let shift = (rect.width() - text_w) / 2.0;
-    out.push(Shape::galley(rect.left_top() + vec2(inset + shift, inset + shift), galley, Color32::WHITE));
+    out.push(Shape::galley(
+        rect.left_top() + vec2(inset + shift, inset + shift),
+        galley,
+        Color32::WHITE,
+    ));
 }
 
 /// A running game's mark on its cover: a green dot on a dark disc at the bottom right.
@@ -346,14 +653,43 @@ pub(super) fn running_dot(out: &mut Vec<Shape>, cover: Rect) {
     let center = cover.right_bottom() - Vec2::splat(18.0);
     out.push(Shape::circle_filled(center, 10.0, SCRIM));
     // The disc is dark in every look, so by day too the dot keeps the night's light green.
-    out.push(Shape::circle_filled(center, 5.0, if look() == Look::Day { crate::theme::obsidian_ruby::NIGHT_OK } else { *OK }));
+    out.push(Shape::circle_filled(
+        center,
+        5.0,
+        if look() == Look::Day {
+            crate::theme::obsidian_ruby::NIGHT_OK
+        } else {
+            *OK
+        },
+    ));
 }
 
 /// A cover outside a grid: the game page's and a List line's. It takes no focus of its own.
-pub(super) fn paint_cover(ui: &Ui, image: Rect, cover_id: Id, name: &str, art: Option<&Art>, running: bool) {
-    let r = if image.width() < 80.0 { t::RADIUS_TILE } else { t::RADIUS_COVER };
+pub(super) fn paint_cover(
+    ui: &Ui,
+    image: Rect,
+    cover_id: Id,
+    name: &str,
+    art: Option<&Art>,
+    running: bool,
+) {
+    let r = if image.width() < 80.0 {
+        t::RADIUS_TILE
+    } else {
+        t::RADIUS_COVER
+    };
     let mut shapes = Vec::new();
-    cover_shapes(ui, &mut shapes, image, image.width(), r, cover_id, name, art, 1.0);
+    cover_shapes(
+        ui,
+        &mut shapes,
+        image,
+        image.width(),
+        r,
+        cover_id,
+        name,
+        art,
+        1.0,
+    );
     if running {
         running_dot(&mut shapes, image);
     }
@@ -378,7 +714,14 @@ pub(super) enum Badge {
 /// little and its rim brightens; focus springs it bigger, over its neighbours, with the ring. Its
 /// slot never changes size.
 #[cfg(test)]
-pub(super) fn poster(ui: &mut Ui, cover_id: Id, name: &str, art: Option<&Art>, badge: Badge, width: f32) -> Response {
+pub(super) fn poster(
+    ui: &mut Ui,
+    cover_id: Id,
+    name: &str,
+    art: Option<&Art>,
+    badge: Badge,
+    width: f32,
+) -> Response {
     cover_slot(ui, cover_id, name, art, badge, None, width, true)
 }
 
@@ -394,12 +737,28 @@ pub(super) fn poster_with_store(
     store_key: Option<&str>,
     width: f32,
 ) -> Response {
-    cover_slot(ui, cover_id, name, art, badge, Some(store_key), width, false)
+    cover_slot(
+        ui,
+        cover_id,
+        name,
+        art,
+        badge,
+        Some(store_key),
+        width,
+        false,
+    )
 }
 
 /// A cover of an app grid: no label, as its art carries its title and so does a tile. Until the art
 /// comes the placeholder holds the name; a screen reader always hears it.
-pub(super) fn bare_poster(ui: &mut Ui, cover_id: Id, name: &str, art: Option<&Art>, badge: Badge, width: f32) -> Response {
+pub(super) fn bare_poster(
+    ui: &mut Ui,
+    cover_id: Id,
+    name: &str,
+    art: Option<&Art>,
+    badge: Badge,
+    width: f32,
+) -> Response {
     cover_slot(ui, cover_id, name, art, badge, None, width, false)
 }
 
@@ -415,11 +774,30 @@ pub(super) fn cover_placeholder(ui: &mut Ui, width: f32, captioned: bool) {
     }
     let rect = Rect::from_min_size(slot.min, vec2(width, height));
     let mut shapes = Vec::new();
-    cover_shapes(ui, &mut shapes, rect, width, t::RADIUS_COVER, Id::unique("cover-placeholder"), "", Some(&Art::Loading), 1.0);
+    cover_shapes(
+        ui,
+        &mut shapes,
+        rect,
+        width,
+        t::RADIUS_COVER,
+        Id::unique("cover-placeholder"),
+        "",
+        Some(&Art::Loading),
+        1.0,
+    );
     shimmer(&mut shapes, ui.ctx(), rect, t::RADIUS_COVER);
     if captioned {
-        let bar = Rect::from_min_size(pos2(rect.left() + 2.0, rect.bottom() + space::S + 3.0), vec2(width * CAPTION_BAR_SHARE, CAPTION_BAR_H));
-        glass::solid(&mut shapes, ui.ctx(), bar, CAPTION_BAR_H / 2.0, shade::COVER_PLACEHOLDER.get());
+        let bar = Rect::from_min_size(
+            pos2(rect.left() + 2.0, rect.bottom() + space::S + 3.0),
+            vec2(width * CAPTION_BAR_SHARE, CAPTION_BAR_H),
+        );
+        glass::solid(
+            &mut shapes,
+            ui.ctx(),
+            bar,
+            CAPTION_BAR_H / 2.0,
+            shade::COVER_PLACEHOLDER.get(),
+        );
     }
     ui.painter().extend(shapes);
 }
@@ -437,17 +815,27 @@ const SHIMMER_FRAME_SECONDS: f32 = 1.0 / 30.0;
 
 /// The placeholder's running light: none with reduced motion or in high contrast.
 fn shimmer(out: &mut Vec<Shape>, ctx: &egui::Context, rect: Rect, r: f32) {
-    if !super::spring::motion(ctx) || high_contrast() {
+    let (focused, time) = ctx.input(|i| (i.focused, i.time));
+    if !focused || !super::spring::motion(ctx) || high_contrast() {
         return;
     }
-    let along = (ctx.input(|i| i.time) / SHIMMER_SECONDS + f64::from(rect.left() / SHIMMER_LAG_POINTS)).fract() as f32;
+    let along =
+        (time / SHIMMER_SECONDS + f64::from(rect.left() / SHIMMER_LAG_POINTS)).fract() as f32;
     let middle = shimmer_middle(along);
-    let stops: Vec<f32> = [-1.0, -0.5, 0.0, 0.5, 1.0].map(|n| middle + n * SHIMMER_BAND).into_iter().filter(|s| *s > 0.0 && *s < 1.0).collect();
+    let mut stops = [0.0f32; 5];
+    let mut count = 0usize;
+    for n in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+        let s = middle + n * SHIMMER_BAND;
+        if s > 0.0 && s < 1.0 {
+            stops[count] = s;
+            count += 1;
+        }
+    }
     let light = |p: Pos2| {
         let off = (((p.y - rect.top()) / rect.height() - middle).abs() / SHIMMER_BAND).min(1.0);
         Color32::WHITE.gamma_multiply(SHIMMER_ALPHA * (1.0 - off * off))
     };
-    glass::shaded(out, ctx, rect, r, &stops, &light);
+    glass::shaded(out, ctx, rect, r, &stops[..count], &light);
     ctx.request_repaint_after(std::time::Duration::from_secs_f32(SHIMMER_FRAME_SECONDS));
 }
 
@@ -460,11 +848,20 @@ pub(super) fn shimmer_middle(along: f32) -> f32 {
 /// The placeholder's words: a game's name until its art says it.
 fn placeholder_title(ui: &Ui, out: &mut Vec<Shape>, rect: Rect, name: &str) {
     let inset = rect.width() * t::TILE_INSET_SCALE;
-    let mut job = egui::text::LayoutJob::simple(name.to_owned(), semibold(text::LABEL), *ON_SURFACE_VARIANT, rect.width() - 2.0 * inset);
+    let mut job = egui::text::LayoutJob::simple(
+        name.to_owned(),
+        semibold(text::LABEL),
+        *ON_SURFACE_VARIANT,
+        rect.width() - 2.0 * inset,
+    );
     job.wrap.max_rows = 3;
     job.wrap.overflow_character = Some('\u{2026}');
     let galley = ui.painter().layout_job(job);
-    out.push(Shape::galley(rect.left_top() + Vec2::splat(inset), galley, *ON_SURFACE_VARIANT));
+    out.push(Shape::galley(
+        rect.left_top() + Vec2::splat(inset),
+        galley,
+        *ON_SURFACE_VARIANT,
+    ));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -497,9 +894,24 @@ fn cover_slot(
     // It rises from its foot: the name under it stays clear.
     let shown = glass::risen_rect(image, feel.scale);
     ctx.data_mut(|d| d.insert_temp(response.id.with("shown"), shown));
-    let boost = if feel.hovered || feel.focused { t::HOVER_RIM_BOOST } else { 1.0 };
+    let boost = if feel.hovered || feel.focused {
+        t::HOVER_RIM_BOOST
+    } else {
+        1.0
+    };
     let mut shapes = Vec::new();
-    cover_shapes_with_title(ui, &mut shapes, shown, width, t::RADIUS_COVER, cover_id, name, art, boost, !captioned);
+    cover_shapes_with_title(
+        ui,
+        &mut shapes,
+        shown,
+        width,
+        t::RADIUS_COVER,
+        cover_id,
+        name,
+        art,
+        boost,
+        !captioned,
+    );
     if !captioned && matches!(art, Some(Art::Loading | Art::Dropped)) {
         placeholder_title(ui, &mut shapes, shown, name);
     }
@@ -517,7 +929,14 @@ fn cover_slot(
                 (1.0, Color32::from_black_alpha(228)),
             ],
         );
-        glass::shaded(&mut shapes, &ctx, shown, t::RADIUS_COVER, &[0.42, 0.72], &scrim_grad);
+        glass::shaded(
+            &mut shapes,
+            &ctx,
+            shown,
+            t::RADIUS_COVER,
+            &[0.42, 0.72],
+            &scrim_grad,
+        );
         if badge == Badge::None {
             let play_pill = Rect::from_min_size(
                 pos2(shown.left() + 9.0, shown.bottom() - 9.0 - 26.0),
@@ -558,44 +977,85 @@ fn cover_slot(
             job.wrap.overflow_character = Some('\u{2026}');
             let galley = ui.painter().layout_job(job);
             let bottom_clearance = 42.0;
-            let title_y = (shown.bottom() - bottom_clearance - galley.size().y).max(shown.center().y);
-            shapes.push(Shape::galley(pos2(shown.left() + inset_x, title_y), galley, Color32::WHITE));
+            let title_y =
+                (shown.bottom() - bottom_clearance - galley.size().y).max(shown.center().y);
+            shapes.push(Shape::galley(
+                pos2(shown.left() + inset_x, title_y),
+                galley,
+                Color32::WHITE,
+            ));
         }
     }
     match badge {
         Badge::None => {}
         Badge::Running => running_dot(&mut shapes, shown),
         Badge::NotInstalled => {
-            glass::solid(&mut shapes, &ctx, shown, t::RADIUS_COVER, Color32::from_black_alpha(92));
-            let words = ui.painter().layout_no_wrap(tr("Not installed").to_owned(), semibold(10.5), Color32::WHITE);
+            glass::solid(
+                &mut shapes,
+                &ctx,
+                shown,
+                t::RADIUS_COVER,
+                Color32::from_black_alpha(92),
+            );
+            let words = ui.painter().layout_no_wrap(
+                tr("Not installed").to_owned(),
+                semibold(10.5),
+                Color32::WHITE,
+            );
             let pill_h = 22.0;
             let pill_w = (words.size().x + 14.0).min(shown.width() - 44.0);
             // Bottom-left corner stays clear of cover logotypes across the upper poster area and
             // balances horizontally with the circular store badge at bottom-right.
             let pill_y = shown.bottom() - 8.0 - pill_h;
             let pill = Rect::from_min_size(pos2(shown.left() + 8.0, pill_y), vec2(pill_w, pill_h));
-            glass::solid(&mut shapes, &ctx, pill, pill_h / 2.0, Color32::from_rgba_premultiplied(12, 14, 20, 214));
-            glass::rim(&mut shapes, &ctx, pill, pill_h / 2.0, 1.0, &|_| Color32::from_rgba_unmultiplied(255, 255, 255, 62));
-            shapes.push(Shape::galley(pill.center() - words.size() / 2.0, words, Color32::WHITE));
+            let pill_fill = if high_contrast() {
+                Color32::BLACK
+            } else {
+                Color32::from_rgba_premultiplied(12, 14, 20, 224)
+            };
+            let pill_rim = if high_contrast() {
+                crate::theme::obsidian_ruby::HC_RIM
+            } else {
+                Color32::from_rgba_unmultiplied(255, 255, 255, 78)
+            };
+            glass::solid(&mut shapes, &ctx, pill, pill_h / 2.0, pill_fill);
+            glass::rim(
+                &mut shapes,
+                &ctx,
+                pill,
+                pill_h / 2.0,
+                if high_contrast() { 1.5 } else { 1.0 },
+                &|_| pill_rim,
+            );
+            shapes.push(Shape::galley(
+                pill.center() - words.size() / 2.0,
+                words,
+                Color32::WHITE,
+            ));
         }
     }
-    if let Some(store_key) = store_badge {
+    if let Some(Some(store_key)) = store_badge {
         let badge_sz = super::store_badges::CORNER_BADGE_SIZE;
-        let dots_here = (active || super::safe_area::is_touch_device(&ctx)) && badge != Badge::Running;
+        let dots_here =
+            (active || super::safe_area::is_touch_device(&ctx)) && badge != Badge::Running;
         if !dots_here {
             let badge_pos = match badge {
                 // Keep clear of the bottom-right running status disc.
                 Badge::Running => pos2(shown.right() - 8.0 - badge_sz, shown.top() + 8.0),
-                Badge::None | Badge::NotInstalled => {
-                    pos2(shown.right() - 8.0 - badge_sz, shown.bottom() - 8.0 - badge_sz)
-                }
+                Badge::None | Badge::NotInstalled => pos2(
+                    shown.right() - 8.0 - badge_sz,
+                    shown.bottom() - 8.0 - badge_sz,
+                ),
             };
             let badge_rect = Rect::from_min_size(badge_pos, Vec2::splat(badge_sz));
-            shapes.extend(super::store_badges::corner_badge_shapes(badge_rect, store_key));
+            shapes.extend(super::store_badges::corner_badge_shapes(
+                badge_rect,
+                Some(store_key),
+            ));
         }
     }
-    if feel.focused {
-        glass::focus(&mut shapes, &ctx, shown, t::RADIUS_COVER, false);
+    if let Some(bounds) = focus_bounds(&ctx, shown, &response) {
+        glass::focus(&mut shapes, &ctx, bounds, t::RADIUS_COVER, false);
     }
     // A cover at rest paints in its place; a raised one goes over its neighbours.
     if feel.focused {
@@ -607,41 +1067,59 @@ fn cover_slot(
     }
     if captioned {
         let active = response.has_focus() || response.contains_pointer();
-        let color = if active { ON_SURFACE } else { ON_SURFACE_VARIANT };
+        let color = if active {
+            ON_SURFACE
+        } else {
+            ON_SURFACE_VARIANT
+        };
         let at = Pos2::new(rect.left() + 2.0, rect.top() + height + space::S);
         let room = width - 4.0;
-        let full = ui.painter().layout_no_wrap(name.to_owned(), regular(text::LABEL), *color);
         // How long the cover has had the focus: the title runs from then, for two passes.
         let since_id = response.id.with("caption-since");
-        let now = ui.input(|i| i.time);
+        let (now, window_focused) = ui.input(|i| (i.time, i.focused));
         let focused = response.has_focus();
         let since = if focused {
-            now - ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(since_id, || now))
+            now - ui
+                .ctx()
+                .data_mut(|d| *d.get_temp_mut_or_insert_with(since_id, || now))
         } else {
             ui.ctx().data_mut(|d| d.remove::<f64>(since_id));
             0.0
         };
         // Nothing runs where nobody watches: a window in the background.
-        let motion = ui.style().animation_time > 0.0 && ui.input(|i| i.focused);
-        match caption_offset(full.size().x, room, focused, motion, since) {
-            // A focused cover's title that does not fit runs sideways on its line, the art kept.
-            Some((offset, span)) => {
+        let motion = ui.style().animation_time > 0.0 && window_focused;
+        let mut drawn_caption = false;
+        if focused && motion {
+            let full = ui
+                .painter()
+                .layout_no_wrap(name.to_owned(), regular(text::LABEL), *color);
+            if let Some((offset, span)) = caption_offset(full.size().x, room, true, true, since) {
+                // A focused cover's title that does not fit runs sideways on its line, the art kept.
                 let painter = ui.painter_at(Rect::from_min_size(at, vec2(room, full.size().y)));
                 painter.galley(at - vec2(offset, 0.0), full.clone(), *color);
                 painter.galley(at + vec2(span - offset, 0.0), full, *color);
                 // Waiting at the start, a few frames a second do; while it runs, every one.
                 if offset == 0.0 {
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
                 } else {
                     ui.ctx().request_repaint();
                 }
+                drawn_caption = true;
+            } else if full.size().x <= room {
+                ui.painter().galley(at, full, *color);
+                drawn_caption = true;
             }
-            None => {
-                let mut job = egui::text::LayoutJob::simple_singleline(name.to_owned(), regular(text::LABEL), *color);
-                job.wrap = egui::text::TextWrapping::truncate_at_width(room);
-                let galley = ui.painter().layout_job(job);
-                ui.painter().galley(at, galley, *color);
-            }
+        }
+        if !drawn_caption {
+            let mut job = egui::text::LayoutJob::simple_singleline(
+                name.to_owned(),
+                regular(text::LABEL),
+                *color,
+            );
+            job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+            let galley = ui.painter().layout_job(job);
+            ui.painter().galley(at, galley, *color);
         }
     }
     response
@@ -651,7 +1129,13 @@ fn cover_slot(
 /// distance from one copy of it to the next: only while the cover has focus, motion is on and the
 /// title is wider than its `room`. Each pass waits a moment at the start so the beginning can be
 /// read; after two passes it stops. None draws the title cut short as usual.
-pub(super) fn caption_offset(text_w: f32, room: f32, focused: bool, motion: bool, time: f64) -> Option<(f32, f32)> {
+pub(super) fn caption_offset(
+    text_w: f32,
+    room: f32,
+    focused: bool,
+    motion: bool,
+    time: f64,
+) -> Option<(f32, f32)> {
     const SPEED: f32 = 36.0;
     const PAUSE: f32 = 1.2;
     const GAP: f32 = 32.0;
@@ -679,18 +1163,44 @@ pub(super) fn all_tile(ui: &mut Ui, count: usize, said: &str, width: f32) -> Res
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, said));
     let ctx = ui.ctx().clone();
     let feel = glass::feel(&ctx, &response, t::FOCUS_SCALE_COVER, t::HOVER_SCALE_COVER);
-    let tile = glass::scaled_rect(Rect::from_min_size(rect.min, vec2(width, height)), feel.scale);
+    let tile = glass::scaled_rect(
+        Rect::from_min_size(rect.min, vec2(width, height)),
+        feel.scale,
+    );
     let mut shapes = Vec::new();
-    glass::group(&mut shapes, &ctx, tile, t::RADIUS_COVER, shade::TINT_GROUP_FILL.get());
-    lift_shapes(&mut shapes, &ctx, tile, t::RADIUS_COVER, feel.hovered, feel.pressed);
-    let ink = if feel.hovered || feel.focused { *ON_SURFACE } else { *ON_SURFACE_VARIANT };
-    let words = ui.painter().layout_no_wrap(label, semibold(text::BODY), ink);
+    glass::group(
+        &mut shapes,
+        &ctx,
+        tile,
+        t::RADIUS_COVER,
+        shade::TINT_GROUP_FILL.get(),
+    );
+    paint_lift(&mut shapes, &ctx, tile, t::RADIUS_COVER, feel.lift);
+    let ink = if feel.hovered || feel.focused {
+        *ON_SURFACE
+    } else {
+        *ON_SURFACE_VARIANT
+    };
+    let words = ui
+        .painter()
+        .layout_no_wrap(label, semibold(text::BODY), ink);
     let total = 28.0 + space::S + words.size().y;
     let top = tile.center().y - total / 2.0;
-    shapes.extend(icons::shapes(Icon::Grid, Rect::from_center_size(pos2(tile.center().x, top + 14.0), Vec2::splat(28.0)), ink));
-    shapes.push(Shape::galley(pos2(tile.center().x - words.size().x / 2.0, top + 28.0 + space::S), words, ink));
-    if feel.focused {
-        glass::focus(&mut shapes, &ctx, tile, t::RADIUS_COVER, false);
+    shapes.extend(icons::shapes(
+        Icon::Grid,
+        Rect::from_center_size(pos2(tile.center().x, top + 14.0), Vec2::splat(28.0)),
+        ink,
+    ));
+    shapes.push(Shape::galley(
+        pos2(
+            tile.center().x - words.size().x / 2.0,
+            top + 28.0 + space::S,
+        ),
+        words,
+        ink,
+    ));
+    if let Some(bounds) = focus_bounds(&ctx, tile, &response) {
+        glass::focus(&mut shapes, &ctx, bounds, t::RADIUS_COVER, false);
     }
     if feel.focused {
         glass::defer_focused(ui, shapes);
@@ -769,31 +1279,73 @@ pub(super) const LIST_ROW_H: f32 = 88.0;
 
 /// A game as a line of Home's List layout: a small cover, the title, and under it `line` (its
 /// store and when it was last played).
-pub(super) fn list_row(ui: &mut Ui, cover_id: Id, name: &str, line: &str, art: Option<&Art>, badge: Badge, width: f32) -> Response {
+pub(super) fn list_row(
+    ui: &mut Ui,
+    cover_id: Id,
+    name: &str,
+    line: &str,
+    art: Option<&Art>,
+    badge: Badge,
+    width: f32,
+) -> Response {
     let (rect, _) = ui.allocate_exact_size(vec2(width, LIST_ROW_H), Sense::hover());
-    let response = ui.interact(rect, ui.scope_id().with(("list-slot", cover_id)), Sense::click());
+    let response = ui.interact(
+        rect,
+        ui.scope_id().with(("list-slot", cover_id)),
+        Sense::click(),
+    );
     let said = match badge {
         Badge::Running => trf("{}, running", &[&name]),
         Badge::NotInstalled => trf("{}, not installed", &[&name]),
         Badge::None => name.to_owned(),
     };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{said}, {line}")));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{said}, {line}"))
+    });
     if !ui.is_rect_visible(rect.expand(6.0)) {
         return response;
     }
     let painter = ui.painter_at(rect.expand(6.0));
     card_fill(&painter, rect, &response);
     let cover_h = LIST_ROW_H - 2.0 * space::S;
-    let image = Rect::from_min_size(rect.min + vec2(space::S, space::S), vec2((cover_h * t::COVER_ASPECT).round(), cover_h));
+    let image = Rect::from_min_size(
+        rect.min + vec2(space::S, space::S),
+        vec2((cover_h * t::COVER_ASPECT).round(), cover_h),
+    );
     paint_cover(ui, image, cover_id, name, art, badge == Badge::Running);
     if badge == Badge::NotInstalled {
-        ui.painter_at(image).rect_filled(image, CornerRadius::same(t::RADIUS_TILE as u8), Color32::from_black_alpha(120));
+        ui.painter_at(image).rect_filled(
+            image,
+            CornerRadius::same(t::RADIUS_TILE as u8),
+            Color32::from_black_alpha(120),
+        );
     }
-    let words = Rect::from_min_max(Pos2::new(image.right() + space::M - CARD_PAD, rect.top()), rect.max);
+    let words = Rect::from_min_max(
+        Pos2::new(image.right() + space::M - CARD_PAD, rect.top()),
+        rect.max,
+    );
     let inside = ui.painter_at(rect);
-    card_line(&inside, words, LIST_ROW_H / 2.0 - 12.0, name, semibold(text::CARD_TITLE), *ON_SURFACE);
-    let below = if badge == Badge::NotInstalled { format!("{line} · {}", tr("Not installed")) } else { line.to_owned() };
-    card_line(&inside, words, LIST_ROW_H / 2.0 + 14.0, &below, regular(text::LABEL), *ON_SURFACE_VARIANT);
+    card_line(
+        &inside,
+        words,
+        LIST_ROW_H / 2.0 - 12.0,
+        name,
+        semibold(text::CARD_TITLE),
+        *ON_SURFACE,
+    );
+    let below = if badge == Badge::NotInstalled {
+        format!("{line} · {}", tr("Not installed"))
+    } else {
+        line.to_owned()
+    };
+    card_line(
+        &inside,
+        words,
+        LIST_ROW_H / 2.0 + 14.0,
+        &below,
+        regular(text::LABEL),
+        *ON_SURFACE_VARIANT,
+    );
     if response.has_focus() {
         let mut halo = Vec::new();
         glass::focus(&mut halo, ui.ctx(), rect, f32::from(radius::PANEL), false);
@@ -816,23 +1368,88 @@ pub(super) fn request_cover(
     }
 }
 
-/// Asks for a cover the page needs wherever its card is, when the PC can send it. Every page asks
+/// Asks for a cover the page needs wherever its card is, from disk or its PC. Every page asks
 /// for an app's cover at the one version its PC gives it ([`Host::cover_version`]).
 ///
 /// A cover that is here is noted as in use, so it is not given up for room while a page needs
 /// it; one that was given up is asked for whether its PC is up or not, as it loads from its file.
-pub(super) fn request_cover_unseen(ui: &Ui, view: &View<'_>, host: u64, app: u32, commands: &mut Vec<Command>) {
+pub(super) fn request_cover_unseen(
+    ui: &Ui,
+    view: &View<'_>,
+    host: u64,
+    app: u32,
+    commands: &mut Vec<Command>,
+) {
     let Some(pc) = view.hosts.get(host) else {
         return;
     };
     if let Some(Art::Ready(texture)) = pc.art.get(&(app as i32)) {
         crate::hosts::cover_used(ui.ctx(), texture);
     }
-    if pc.reach != Reach::Online && !pc.art_dropped(app as i32) {
-        return;
+    if let Some(version) = pc.cover_request(app as i32) {
+        commands.push(Command::RequestArt {
+            host,
+            app: app as i32,
+            version: version.to_owned(),
+        });
     }
-    let version = pc.cover_version(app as i32);
-    if pc.art_wanted(app as i32, version) {
-        commands.push(Command::RequestArt { host, app: app as i32, version: version.to_owned() });
+}
+
+#[cfg(test)]
+mod host_card_tests {
+    use super::*;
+
+    #[test]
+    fn host_quick_action_and_status_reflect_running_work_and_pairing() {
+        let mut host = crate::hosts::Host::new(
+            1,
+            crate::config::HostRecord {
+                name: "Desk".into(),
+                unique_id: "desk-1".into(),
+                address: "192.0.2.10".into(),
+                http_port: 47989,
+                ..Default::default()
+            },
+        );
+        host.reach = Reach::Online;
+        assert_eq!(host_status(&host).0, tr("Not paired"));
+        assert_eq!(
+            host_quick_action(&host).map(|a| a.0),
+            Some(tr("Pair").to_owned())
+        );
+
+        host.native
+            .pairing_requests
+            .push(nightjar_policy::http::PairingRequest {
+                id: "req-1".into(),
+                name: "Deck".into(),
+                address: "192.0.2.20".into(),
+                age_seconds: 1,
+            });
+        assert_eq!(host_status(&host).0, tr("Waiting to pair"));
+
+        host.native.pairing_requests.clear();
+        host.record.server_certificate = Some("cert".into());
+        let native: nightjar_policy::http::NativeCapabilities = serde_json::from_str(
+            r#"{"api_version":1,"host":{"name":"Desk","version":"8","unique_id":"desk-1"},"features":["workstation.control.v1"],"permissions":{"list":true,"view":true,"launch":true,"host_control":true}}"#,
+        )
+        .unwrap();
+        let xml =
+            include_str!("../../../../app/src/test/resources/protocol/rubylight-30-serverinfo.xml");
+        let mut info = nightjar_policy::http::ServerInfo::parse(xml, 47989).unwrap();
+        info.capabilities = nightjar_policy::http::HostCapabilities::from_server_info_xml(xml)
+            .unwrap()
+            .with_native(&native);
+        host.info = Some(info);
+        host.native.work_offered = true;
+        host.native.capabilities = Some(native);
+        let mut work = crate::ui::work::WorkHostState::default();
+        work.phase = crate::ui::work::WorkSessionPhase::Active;
+        host.native.work = Some(work);
+        assert_eq!(host_status(&host).0, tr("Work active"));
+        assert_eq!(
+            host_quick_action(&host).map(|a| a.0),
+            Some(tr("Work").to_owned())
+        );
     }
 }

@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">Uguale alla zona</string>
     <string name="pad_zone_indicator_match_value">Uguale (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">Opacità stick</string>
+    <string name="pad_preset_overwrite">Sovrascrivi</string>
+    <string name="pad_preset_overwrite_title">Sovrascrivi preimpostazione</string>
+    <string name="pad_preset_overwrite_confirm">Sostituire \"%1$s\" con il layout attuale? La versione precedente rimane nella cronologia.</string>
+    <string name="pad_preset_overwrite_exists">Esiste già una preimpostazione chiamata \"%1$s\". Sostituirla con il layout attuale? La versione precedente rimane nella cronologia.</string>
+    <string name="pad_preset_save_as_new">Salva come nuovo</string>
+    <string name="pad_preset_history">Cronologia (%1$d)</string>
+    <string name="pad_preset_history_title">Ripristina versione precedente</string>
+    <string name="pad_preset_history_item">Versione %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">Orizzontale</string>
+    <string name="pad_preset_history_portrait">Verticale</string>
+    <string name="pad_preset_undo_delete">Annulla eliminazione di \"%1$s\"</string>
 </resources>

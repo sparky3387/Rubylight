@@ -803,7 +803,10 @@ fn a_gog_registry_record_without_an_info_file_is_a_game() {
         (Source::Gog, "1207658924", "Unreal Tournament 2004")
     );
     assert_eq!(game.install_dir, folder.to_string_lossy());
-    assert_eq!(game.working_dir, folder.join("System"));
+    assert_eq!(
+        game.working_dir,
+        Path::new(r"D:\GOG Games\Unreal Tournament 2004\System")
+    );
     // Its own program: Galaxy needs the play tasks of a goggame-<id>.info.
     assert_eq!(
         game.launch.clone().unwrap(),

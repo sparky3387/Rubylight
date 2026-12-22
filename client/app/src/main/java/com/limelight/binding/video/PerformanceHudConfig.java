@@ -46,6 +46,9 @@ public final class PerformanceHudConfig {
     public static final int METRIC_HOST_HW = 1 << 5;
     public static final int ALL_METRICS = METRIC_FPS | METRIC_DECODE | METRIC_CAPTURE_LATENCY
             | METRIC_BITRATE | METRIC_RTT_LOSS | METRIC_HOST_HW;
+    // Capture timing includes the display pipeline and can fall back to submission. Keep it
+    // available in Debug and as an explicit HUD choice, separate from the network round trip.
+    private static final int DEFAULT_METRICS = ALL_METRICS & ~METRIC_CAPTURE_LATENCY;
 
     /** Four selectable Performance HUD visual/layout styles. */
     public enum Style {
@@ -150,7 +153,7 @@ public final class PerformanceHudConfig {
     }
 
     public static PerformanceHudConfig defaults() {
-        return new PerformanceHudConfig(Style.STANDARD, false, ALL_METRICS, false, false, 0f, 0f);
+        return new PerformanceHudConfig(Style.STANDARD, false, DEFAULT_METRICS, false, false, 0f, 0f);
     }
 
     public static PerformanceHudConfig load(Context context) {
@@ -160,7 +163,7 @@ public final class PerformanceHudConfig {
     public static PerformanceHudConfig load(SharedPreferences prefs) {
         Style style = Style.parse(prefs.getString(PREF_STYLE, Style.STANDARD.key));
         boolean styleCustomized = prefs.getBoolean(PREF_STYLE_CUSTOMIZED, style != Style.STANDARD);
-        int mask = sanitizeMask(prefs.getInt(PREF_METRICS_MASK, ALL_METRICS));
+        int mask = sanitizeMask(prefs.getInt(PREF_METRICS_MASK, DEFAULT_METRICS));
         boolean hdr = prefs.getBoolean(PREF_HDR_CONTRAST, false);
         boolean customPos = prefs.getBoolean(PREF_CUSTOM_POS_ENABLED, false);
         float nx = clamp01(prefs.getFloat(PREF_CUSTOM_POS_X, 0f));
@@ -193,7 +196,7 @@ public final class PerformanceHudConfig {
     }
 
     public boolean isDefaultContentPresentation() {
-        return !styleCustomized && metricsMask == ALL_METRICS;
+        return !styleCustomized && metricsMask == DEFAULT_METRICS;
     }
 
     public PerformanceHudConfig withStyle(Style nextStyle) {
@@ -242,13 +245,14 @@ public final class PerformanceHudConfig {
         return PerformanceOverlay.textAlpha(opacityPercent, highContrastTheme || hdrContrast);
     }
 
-    /** Formats a short capture-to-display latency token (e.g. {@code "14.2 ms e2e"}) or null. */
-    public static String shortCaptureLatency(Locale locale, long medianUs, long uncertaintyUs) {
+    /** A submitted frame can still spend several refreshes waiting to be displayed. */
+    public static String shortCaptureLatency(Context context, boolean displayConfirmed, long medianUs, long uncertaintyUs) {
         if (medianUs < 0 || uncertaintyUs < 0) {
             return null;
         }
         long medTenths = (medianUs + 50L) / 100L;
-        return String.format(locale, "%.1f ms e2e", medTenths / 10.0);
+        return context.getString(displayConfirmed
+                ? R.string.stats_capture_to_display_short : R.string.stats_capture_to_submit_short, medTenths / 10.0);
     }
 
     /**

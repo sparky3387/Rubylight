@@ -12,6 +12,10 @@ import android.widget.Toast;
 import com.limelight.R;
 import com.limelight.utils.UiHelper;
 
+/**
+ * Destructive confirmation {@link DialogPreference} that clears all saved modern and legacy
+ * on-screen controller layouts.
+ */
 public class ConfirmDeleteOscPreference extends DialogPreference {
     public ConfirmDeleteOscPreference(Context context, AttributeSet attrs, int defStyleAttr, int defStyleRes) {
         super(context, attrs, defStyleAttr, defStyleRes);

@@ -57,10 +57,13 @@ public final class TileGrid extends ViewGroup {
         int room = width - getPaddingLeft() - getPaddingRight();
         columns = maxColumns;
         while (columns > 2 && (room - gap * (columns - 1)) / columns < minTile) columns--;
-        int tile = Math.max(0, (room - gap * (columns - 1)) / columns);
+        int columnWidth = Math.max(0, (room - gap * (columns - 1)) / columns);
         int count = getChildCount();
         int height = getPaddingTop() + getPaddingBottom();
         for (int start = 0; start < count; start += columns) {
+            // Only the two-column Control Center uses a full-width final action. The compact
+            // shortcut editor and keyboard grids keep a uniform key size on every row.
+            int tile = maxColumns == 2 && count - start == 1 ? Math.max(0, room) : columnWidth;
             int tallest = 0;
             for (int i = start; i < Math.min(count, start + columns); i++) {
                 View child = getChildAt(i);
@@ -108,8 +111,6 @@ public final class TileGrid extends ViewGroup {
         private String hotkey;
         private boolean hotkeyAtEnd;
         private float endInset = -1;
-        // A card's cap moves into the top end corner, and its end padding with it, where its name needs the room beside it.
-        private int besideEnd = -1, cornerEnd, besideTop;
         private boolean inCorner;
         private boolean isSwitch;
         // Control Center pill card chrome: leading icon, optional trailing chevron or hotkey cap.
@@ -118,6 +119,7 @@ public final class TileGrid extends ViewGroup {
         private android.content.res.ColorStateList topStartTint;
         private int topStartSize, topStartPad, sidePadPx, iconGapPx, chevronSizePx;
         private boolean horizontalPill;
+        private int quietColor;
 
         public Tile(Context context) {
             this(context, com.google.android.material.R.attr.materialButtonOutlinedStyle);
@@ -129,6 +131,23 @@ public final class TileGrid extends ViewGroup {
             dp = res.getDisplayMetrics().density;
             capText = res.getDimension(R.dimen.stream_tile_cap_text);
             cornerInset = res.getDimension(R.dimen.stream_tile_corner_inset);
+            resolveThemeColors();
+        }
+
+        private void resolveThemeColors() {
+            quietColor = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant, 0);
+        }
+
+        @Override
+        protected void onAttachedToWindow() {
+            super.onAttachedToWindow();
+            resolveThemeColors();
+        }
+
+        @Override
+        protected void onConfigurationChanged(android.content.res.Configuration newConfig) {
+            super.onConfigurationChanged(newConfig);
+            resolveThemeColors();
         }
 
         /** The controller button's cap, {@code "Y"}, or null. */
@@ -156,32 +175,6 @@ public final class TileGrid extends ViewGroup {
         private float capInset() {
             if (!hotkeyAtEnd) return cornerInset;
             return endInset >= 0 ? endInset : 2 * cornerInset + 4 * dp;
-        }
-
-        /** The cap at the end may move to the top end corner: {@code besideEnd} is the end padding beside it, {@code cornerEnd} there. */
-        void setCapMoves(int besideEnd, int cornerEnd) {
-            this.besideEnd = besideEnd;
-            this.cornerEnd = cornerEnd;
-            besideTop = getPaddingTop();
-            requestLayout();
-        }
-
-        /** Places {@code iconRes} in the top-start corner above a full-width label. */
-        void setTopStartHeader(int iconRes, int iconSize, android.content.res.ColorStateList tint, int sidePad, int topPad,
-                               int iconGap, int bottomPad) {
-            horizontalPill = false;
-            trailingChevron = null;
-            super.setIcon(null);
-            android.graphics.drawable.Drawable raw = androidx.appcompat.content.res.AppCompatResources.getDrawable(getContext(), iconRes);
-            topStartIcon = raw == null ? null : raw.mutate();
-            topStartTint = tint;
-            topStartSize = iconSize;
-            topStartPad = topPad;
-            inCorner = hotkey != null && capShown;
-            int textTop = Math.max(topPad + iconSize + iconGap, inCorner ? capFoot() + Math.round(2 * dp) : 0);
-            setPaddingRelative(sidePad, textTop, sidePad, bottomPad);
-            requestLayout();
-            invalidate();
         }
 
         /** Horizontal pill card layout: leading icon, stacked title + subtitle, optional right chevron or hotkey cap. */
@@ -259,11 +252,6 @@ public final class TileGrid extends ViewGroup {
             return topStartIcon != null ? topStartIcon : super.getIcon();
         }
 
-        /** Whether the cap stands in the top end corner now, as its name needs the room beside it. */
-        boolean capInCorner() {
-            return inCorner;
-        }
-
         /** Where the cap in the corner ends, in pixels from the top: the name starts under it. */
         int capFoot() {
             return Math.round(cornerInset - dp + capText * 1.45f);
@@ -290,7 +278,22 @@ public final class TileGrid extends ViewGroup {
 
         /** Whether the cap is drawn; its button works either way. */
         void setCapShown(boolean shown) {
+            if (capShown == shown) return;
             capShown = shown;
+            if (horizontalPill) {
+                applyPillPadding(sidePadPx, topStartPad);
+                requestLayout();
+            } else if (topStartIcon != null) {
+                inCorner = hotkey != null && capShown;
+                int textTop = Math.max(topStartPad + topStartSize + iconGapPx, inCorner ? capFoot() + Math.round(2 * dp) : 0);
+                setPaddingRelative(sidePadPx, textTop, sidePadPx, getPaddingBottom());
+                requestLayout();
+            } else if (hotkeyAtEnd && hotkey != null) {
+                int spacing = Math.round(8 * dp);
+                setPaddingRelative(getPaddingStart(), getPaddingTop(),
+                        capShown ? spacing * 5 : spacing * 3 / 2, getPaddingBottom());
+                requestLayout();
+            }
             invalidate();
         }
 
@@ -333,13 +336,6 @@ public final class TileGrid extends ViewGroup {
                     inCorner = false;
                 } else if (topStartIcon != null) {
                     inCorner = hotkey != null && capShown;
-                } else if (besideEnd >= 0 && hotkey != null && capShown) {
-                    int end = getPaddingEnd();
-                    inCorner = !wordsFit(size - getCompoundPaddingLeft() - getCompoundPaddingRight() + end - besideEnd);
-                    int want = inCorner ? cornerEnd : besideEnd;
-                    // In the corner the cap stands over the name's end, so the name starts under it.
-                    int top = inCorner ? Math.max(besideTop, capFoot() + Math.round(2 * dp)) : besideTop;
-                    if (end != want || getPaddingTop() != top) setPaddingRelative(getPaddingStart(), top, want, getPaddingBottom());
                 }
                 boolean fits = wordsFit(size - getCompoundPaddingLeft() - getCompoundPaddingRight());
                 int frequency = fits ? android.text.Layout.HYPHENATION_FREQUENCY_NONE : android.text.Layout.HYPHENATION_FREQUENCY_FULL;
@@ -362,7 +358,7 @@ public final class TileGrid extends ViewGroup {
                 topStartIcon.setBounds(ix, iy, ix + topStartSize, iy + topStartSize);
                 topStartIcon.draw(canvas);
             }
-            int quiet = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurfaceVariant);
+            int quiet = quietColor;
             if (hotkey != null && capShown) {
                 paint.setStyle(Paint.Style.FILL);
                 paint.setTextSize(capText);
@@ -384,6 +380,24 @@ public final class TileGrid extends ViewGroup {
                 Paint.FontMetrics metrics = paint.getFontMetrics();
                 canvas.drawText(hotkey, box.centerX() - text / 2, box.centerY() - (metrics.ascent + metrics.descent) / 2, paint);
                 paint.setFakeBoldText(false);
+            } else if (horizontalPill && isCheckable() && getLayout() != null) {
+                // A visual indicator only. The whole card stays a single switch for touch and TalkBack.
+                // Drop it before sacrificing any text to large fonts or longer translations.
+                float room = getWidth() - getPaddingStart() - sidePadPx;
+                for (int i = 0; i < getLayout().getLineCount(); i++) {
+                    if (getLayout().getLineWidth(i) + 32 * dp > room) return;
+                }
+                float left = rtl ? sidePadPx : getWidth() - sidePadPx - 26 * dp;
+                float y = getHeight() / 2f;
+                int ink = isChecked() && topStartTint != null
+                        ? topStartTint.getColorForState(getDrawableState(), quiet) : quiet;
+                paint.setStyle(Paint.Style.STROKE);
+                paint.setStrokeWidth(1.5f * dp);
+                box.set(left, y - 7 * dp, left + 26 * dp, y + 7 * dp);
+                paint.setColor(ink);
+                canvas.drawRoundRect(box, 7 * dp, 7 * dp, paint);
+                paint.setStyle(Paint.Style.FILL);
+                canvas.drawCircle(left + (rtl != isChecked() ? 19 : 7) * dp, y, 4 * dp, paint);
             } else if (horizontalPill && trailingChevron != null && chevronSizePx > 0) {
                 int cx = rtl ? sidePadPx : getWidth() - sidePadPx - chevronSizePx;
                 int cy = (getHeight() - chevronSizePx) / 2;

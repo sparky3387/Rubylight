@@ -1,5 +1,9 @@
 package com.limelight.binding.input;
 
+/**
+ * Scales fractional mouse motion deltas into whole integer counts while carrying over the
+ * sub-pixel remainder between events.
+ */
 public final class MouseDeltaAccumulator {
     private float remainder;
 

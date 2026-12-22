@@ -1,10 +1,7 @@
 //! RTSS SDK calls run in a short-lived Rust worker, keeping a stalled third-party
 //! message loop outside the streaming process. The profile's unknown fields survive.
 
-use crate::{
-    ipc::Pipe,
-    process::{Process, Target},
-};
+use crate::process::{Process, Target};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,7 +11,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod pipe;
 mod trust;
+use pipe::{HelperTimeout, PipeWait, RtssPipe, open_peer_sync};
 use trust::{TrustMode, find_plain, load_library_pinned, pin_binary};
 pub const KEYS: [&str; 3] = ["Limit", "LimitDenominator", "SyncLimiter"];
 const EXECUTABLES: [&str; 2] = ["RTSS.exe", "RTSS64.exe"];
@@ -27,15 +26,6 @@ const TIMEOUT: Duration = Duration::from_secs(2);
 const SAVE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Starting the helper as SYSTEM in the user's session can take longer.
 const STARTUP: Duration = Duration::from_secs(5);
-
-#[derive(Debug)]
-struct HelperTimeout(String);
-impl std::fmt::Display for HelperTimeout {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-impl std::error::Error for HelperTimeout {}
 
 fn step_timeout(step: &str) -> Duration {
     if matches!(step, "SaveProfile" | "UpdateProfiles" | "LoadProfile") {
@@ -305,6 +295,7 @@ enum Response {
         message: String,
     },
 }
+
 fn call(request: &Request) -> Result<Reply> {
     // Reject untrusted or reparse-point RTSS roots before spawning the helper.
     let _pinned = pin_binary(
@@ -315,7 +306,7 @@ fn call(request: &Request) -> Result<Reply> {
     )?;
     // The user helper cannot write the service's config directory. Keep that
     // directory private and exchange bounded messages over an owned pipe.
-    let (pipe, name) = Pipe::server(PIPE_PREFIX)?;
+    let (pipe, name) = RtssPipe::server(PIPE_PREFIX)?;
     let program = std::env::current_exe()?;
     let worker = Process::spawn(
         &program,
@@ -332,42 +323,56 @@ fn call(request: &Request) -> Result<Reply> {
     )
     .context("start RTSS helper in the signed-in user's session")?;
     let started = Instant::now();
-    let check = |deadline: Instant, step: &str| -> Result<()> {
-        ensure!(
-            worker.exit_code()?.is_none(),
-            "RTSS helper exited during {step}"
-        );
-        if Instant::now() >= deadline {
-            return Err(HelperTimeout(format!(
-                "RTSS helper timed out after {} ms in {step}; RTSS may be unresponsive",
-                started.elapsed().as_millis()
-            ))
-            .into());
-        }
-        std::thread::sleep(Duration::from_millis(2));
-        Ok(())
-    };
-    let mut step = String::from("starting");
-    let mut deadline = started + STARTUP;
-    while !pipe.connected(worker.pid)? {
-        check(deadline, &step)?;
+    let peer = open_peer_sync(worker.pid);
+    if peer.is_none() && worker.exit_code()?.is_some() {
+        bail!("RTSS helper exited during starting");
     }
-    pipe.send(request)?;
+    let mut step = String::from("starting");
+    pipe.connect(
+        worker.pid,
+        &PipeWait {
+            started,
+            deadline: started + STARTUP,
+            step: &step,
+            peer: peer.as_ref(),
+        },
+    )?;
+    pipe.send(
+        request,
+        &PipeWait {
+            started,
+            deadline: Instant::now() + TIMEOUT,
+            step: "sending the request",
+            peer: peer.as_ref(),
+        },
+    )?;
     step = "reading the request".into();
-    deadline = Instant::now() + step_timeout(&step);
+    let mut deadline = Instant::now() + step_timeout(&step);
     let response = loop {
-        match pipe.receive::<Response>()? {
-            Some(Response::Step { step: next }) => {
+        match pipe.receive::<Response>(&PipeWait {
+            started,
+            deadline,
+            step: &step,
+            peer: peer.as_ref(),
+        })? {
+            Response::Step { step: next } => {
                 step = next;
                 deadline = Instant::now() + step_timeout(&step);
             }
-            Some(response) => break response,
-            None => check(deadline, &step)?,
+            response => break response,
         }
     };
     // Let the helper close only after the reply has been read. Closing a named
     // pipe with unread data can discard the result, even on successful exit.
-    pipe.send(&())?;
+    pipe.send(
+        &(),
+        &PipeWait {
+            started,
+            deadline: Instant::now() + TIMEOUT,
+            step: "acknowledging reply",
+            peer: peer.as_ref(),
+        },
+    )?;
     ensure!(
         worker.wait(Duration::from_millis(500))? == 0,
         "RTSS helper failed during shutdown"
@@ -391,18 +396,27 @@ fn helper_target(service: bool, session: impl FnOnce() -> Result<u32>) -> Result
     })
 }
 pub fn worker(name: &str, parent: u32) -> Result<()> {
-    let pipe = Pipe::client(name, parent, PIPE_PREFIX)?;
-    let deadline = Instant::now() + TIMEOUT;
-    let request = loop {
-        if let Some(request) = pipe.receive::<Request>()? {
-            break request;
-        }
-        ensure!(Instant::now() < deadline, "RTSS request timed out");
-        std::thread::sleep(Duration::from_millis(2));
-    };
+    let pipe = RtssPipe::client(name, parent, PIPE_PREFIX)?;
+    let started = Instant::now();
+    let peer = open_peer_sync(parent);
+    let request: Request = pipe.receive(&PipeWait {
+        started,
+        deadline: started + TIMEOUT,
+        step: "reading request",
+        peer: peer.as_ref(),
+    })?;
     let report = |step: &str| {
         // Progress only; the reply below reports any failure.
-        let _ = pipe.send(&Response::Step { step: step.into() });
+        let now = Instant::now();
+        let _ = pipe.send(
+            &Response::Step { step: step.into() },
+            &PipeWait {
+                started: now,
+                deadline: now + TIMEOUT,
+                step,
+                peer: peer.as_ref(),
+            },
+        );
     };
     let response = match execute(&request, &report) {
         Ok(reply) => Response::Done { reply },
@@ -410,15 +424,23 @@ pub fn worker(name: &str, parent: u32) -> Result<()> {
             message: format!("{error:#}").chars().take(700).collect(),
         },
     };
-    pipe.send(&response)?;
-    let deadline = Instant::now() + TIMEOUT;
-    while pipe.receive::<()>()?.is_none() {
-        ensure!(
-            Instant::now() < deadline,
-            "RTSS reply acknowledgement timed out"
-        );
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    let now = Instant::now();
+    pipe.send(
+        &response,
+        &PipeWait {
+            started: now,
+            deadline: now + TIMEOUT,
+            step: "sending reply",
+            peer: peer.as_ref(),
+        },
+    )?;
+    let now = Instant::now();
+    let _: () = pipe.receive(&PipeWait {
+        started: now,
+        deadline: now + TIMEOUT,
+        step: "awaiting reply acknowledgement",
+        peer: peer.as_ref(),
+    })?;
     Ok(())
 }
 /// RTSSHooks' profile and flag calls; tests substitute a simulated RTSS.

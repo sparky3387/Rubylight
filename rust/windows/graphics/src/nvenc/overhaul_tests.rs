@@ -570,7 +570,10 @@ fn rate_control_hardens_ull_vbv_multipass_budget_and_in_place_reconfigure() -> R
 
         let slot = add_slot(&mut over, 0x401, false)?;
         over.submit(slot, None, true, Instant::now())?;
-        over.apply_bitrate(35_000, false)??;
+        assert!(matches!(
+            over.apply_bitrate(35_000, false)?,
+            BitrateOutcome::Applied
+        ));
         assert_eq!(over.pending.len(), 1);
         with_state(|d| {
             let (rec, rc_cfg) = d.reconfigured.unwrap();
@@ -604,25 +607,32 @@ fn rate_control_hardens_ull_vbv_multipass_budget_and_in_place_reconfigure() -> R
 #[test]
 fn spatial_aq_strength_and_sdk_13_temporal_aq_are_strictly_gated() -> Result<()> {
     let stream = Negotiated::default();
-    let v13 = ApiVersion(13, 0);
+    let (v13, on_cfg) = (
+        ApiVersion(13, 0),
+        "nvenc_spatial_aq = true\nnvenc_temporal_aq = true\n",
+    );
     reset_driver();
     with_state(|d| d.preset_aq_strength = 7);
-    let on = open_session(&stream, v13, "", None)?;
+    let on = open_session(&stream, v13, on_cfg, None)?;
     let (_, cfg) = with_state(|d| d.initialized.unwrap());
     let rc = cfg.rcParams;
     assert_eq!((rc.enableAQ(), rc.aqStrength()), (1, 7));
     assert_eq!((rc.enableLookahead(), cfg.frameIntervalP), (0, 1));
-    assert_eq!(rc.enableTemporalAQ(), 0);
+    assert_eq!(rc.enableTemporalAQ(), 1);
     drop(on);
 
+    reset_driver();
+    with_state(|d| (d.preset_aq_strength, d.no_temporal_aq) = (7, true));
+    let off_cfg = "nvenc_spatial_aq = false\nnvenc_temporal_aq = true\n";
+    let off = open_session(&stream, v13, off_cfg, None)?;
+    let rc = with_state(|d| d.initialized.unwrap().1.rcParams);
+    assert_eq!(
+        (rc.enableAQ(), rc.aqStrength(), rc.enableTemporalAQ()),
+        (0, 0, 0)
+    );
+    drop(off);
     assert_eq!(rate_control::spatial_aq_strength(false, 7), 0);
     assert_eq!(rate_control::spatial_aq_strength(true, 99), 15);
-    assert!(butterpollo_media_policy::nvenc::temporal_aq_allowed(
-        true, true, 0, 1
-    ));
-    assert!(!butterpollo_media_policy::nvenc::temporal_aq_allowed(
-        true, false, 0, 1
-    ));
     Ok(())
 }
 
@@ -640,7 +650,7 @@ fn recovery_tuning_enforces_split_exclusions_dpb_rfi_and_intra_refresh() -> Resu
     for api in ALL_APIS {
         reset_driver();
         with_state(|d| d.engines = 2);
-        let s = open_session(&h264, api, "stream_preset = lowest_latency\n", None)?;
+        let s = open_session(&h264, api, "nvenc_split_encode = forced\n", None)?;
         let (init, cfg) = with_state(|d| d.initialized.unwrap());
         assert_eq!(init.splitEncodeMode(), 0);
         // SAFETY: H.264 union member is active and plain data.
@@ -652,6 +662,24 @@ fn recovery_tuning_enforces_split_exclusions_dpb_rfi_and_intra_refresh() -> Resu
         assert_eq!(c.intraRefreshPeriod, recovery_tuning::INTRA_REFRESH_PERIOD);
         assert_eq!(c.intraRefreshCnt, recovery_tuning::INTRA_REFRESH_COUNT);
         drop(s);
+
+        for mode in ["auto", "forced", "two_strips"] {
+            reset_driver();
+            with_state(|d| d.engines = 2);
+            let wp = format!("nvenc_weighted_prediction = true\nnvenc_split_encode = {mode}\n");
+            let s = open_session(&hevc, api, &wp, None)?;
+            let init = with_state(|d| d.initialized.unwrap().0);
+            assert_eq!(init.enableWeightedPrediction(), 1);
+            assert_eq!(
+                init.splitEncodeMode(),
+                if api.modern_depth() {
+                    SPLIT_DISABLED
+                } else {
+                    0
+                }
+            );
+            drop(s);
+        }
     }
     let mut bad = NV_ENC_INITIALIZE_PARAMS::default();
     bad.set_splitEncodeMode(2);
@@ -660,6 +688,10 @@ fn recovery_tuning_enforces_split_exclusions_dpb_rfi_and_intra_refresh() -> Resu
     bad.set_enableSubFrameWrite(0);
     bad.set_enableWeightedPrediction(1);
     assert!(recovery_tuning::verify_split_invariants(ApiVersion(13, 0), 1, &bad).is_err());
+    bad.set_splitEncodeMode(0);
+    assert!(recovery_tuning::verify_split_invariants(ApiVersion(13, 0), 1, &bad).is_err());
+    assert!(recovery_tuning::verify_split_invariants(ApiVersion(12, 1), 1, &bad).is_ok());
+    bad.set_splitEncodeMode(2);
     bad.set_enableWeightedPrediction(0);
     assert!(recovery_tuning::verify_split_invariants(ApiVersion(13, 0), 0, &bad).is_err());
     assert!(recovery_tuning::verify_split_invariants(ApiVersion(12, 1), 1, &bad).is_err());

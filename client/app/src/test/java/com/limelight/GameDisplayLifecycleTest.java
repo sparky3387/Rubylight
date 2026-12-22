@@ -95,15 +95,22 @@ public class GameDisplayLifecycleTest {
         Game game = Robolectric.buildActivity(Game.class).get();
         game.setIntent(new Intent().putExtra(OUTPUT_DISPLAY, Integer.MAX_VALUE));
         PreferenceConfiguration prefs = new PreferenceConfiguration();
+        prefs.vrrRequested = true;
         prefs.vrr = true;
         prefs.fps = 240;
         prefs.launchRefreshRateX100 = 24000;
         StreamView local = new StreamView(game);
         ReflectionHelpers.setField(game, "prefConfig", prefs);
         ReflectionHelpers.setField(game, "streamView", local);
+        ReflectionHelpers.setField(game, "requestedFrameRate", 60);
         ReflectionHelpers.setField(game, "panelMaxRefreshRate", 240f);
 
-        ReflectionHelpers.callInstanceMethod(game.videoOutput, "initializeVideoOutput");
+        DisplayFrameRatePolicy.vrrOfferedOverride = true;
+        try {
+            ReflectionHelpers.callInstanceMethod(game.videoOutput, "initializeVideoOutput");
+        } finally {
+            DisplayFrameRatePolicy.vrrOfferedOverride = null;
+        }
 
         float localHz = DisplayFrameRatePolicy.maxRefreshRate(game.getWindowManager().getDefaultDisplay());
         assertFalse(game.getIntent().hasExtra(OUTPUT_DISPLAY));
@@ -113,6 +120,35 @@ public class GameDisplayLifecycleTest {
         assertEquals(localHz, (float) ReflectionHelpers.getField(game, "panelMaxRefreshRate"), 0);
         assertEquals(DisplayFrameRatePolicy.streamFrameRate(localHz), prefs.fps);
         assertEquals(Math.round(localHz * 100), prefs.launchRefreshRateX100);
+    }
+
+    @Test public void missingOutputOnFixedLocalDisplayDisablesVrrAndRestoresRequestedPacing() {
+        Game game = Robolectric.buildActivity(Game.class).get();
+        game.setIntent(new Intent().putExtra(OUTPUT_DISPLAY, Integer.MAX_VALUE));
+        PreferenceConfiguration prefs = new PreferenceConfiguration();
+        prefs.vrrRequested = true;
+        prefs.vrr = true;
+        prefs.baseFramePacing = PreferenceConfiguration.FRAME_PACING_BALANCED;
+        prefs.framePacing = PreferenceConfiguration.FRAME_PACING_MIN_LATENCY;
+        prefs.baseReduceRefreshRate = true;
+        prefs.reduceRefreshRate = false;
+        prefs.baseLaunchRefreshRateX100 = 6000;
+        prefs.fps = 240;
+        prefs.launchRefreshRateX100 = 24000;
+        StreamView local = new StreamView(game);
+        ReflectionHelpers.setField(game, "prefConfig", prefs);
+        ReflectionHelpers.setField(game, "streamView", local);
+        ReflectionHelpers.setField(game, "requestedFrameRate", 60);
+        ReflectionHelpers.setField(game, "panelMaxRefreshRate", 240f);
+
+        // Local display is fixed-refresh (no ARR): fallback must drop VRR and restore user pacing/FPS.
+        ReflectionHelpers.callInstanceMethod(game.videoOutput, "initializeVideoOutput");
+
+        assertFalse(prefs.vrr);
+        assertEquals(PreferenceConfiguration.FRAME_PACING_BALANCED, prefs.framePacing);
+        assertTrue(prefs.reduceRefreshRate);
+        assertEquals(60, prefs.fps);
+        assertEquals(6000, prefs.launchRefreshRateX100);
     }
 
     @Test public void externalPresentationWithNativeResolutionRecomputesRefreshAndVrrForExternalSize() throws Exception {
@@ -139,6 +175,7 @@ public class GameDisplayLifecycleTest {
         // Phone resolution was still in prefConfig before initializeVideoOutput, admitting the 1080p@120 mode.
         prefs.width = 1920;
         prefs.height = 1080;
+        prefs.vrrRequested = true;
         prefs.vrr = true;
         prefs.fps = 120;
         prefs.launchRefreshRateX100 = 12000;
@@ -148,10 +185,12 @@ public class GameDisplayLifecycleTest {
         game.setContentView(hint);
         ReflectionHelpers.setField(game, "prefConfig", prefs);
         ReflectionHelpers.setField(game, "streamView", local);
+        ReflectionHelpers.setField(game, "requestedFrameRate", 60);
         ReflectionHelpers.setField(game, "nativeResolutionStream", true);
         ReflectionHelpers.setField(game, "panelMaxRefreshRate", 120f);
         ReflectionHelpers.setField(game, "fpsFollowsDisplay", true);
 
+        DisplayFrameRatePolicy.vrrOfferedOverride = true;
         try {
             ReflectionHelpers.callInstanceMethod(game.videoOutput, "initializeVideoOutput");
 
@@ -164,6 +203,7 @@ public class GameDisplayLifecycleTest {
             assertEquals(DisplayFrameRatePolicy.fpsFollowsDisplay(true, 60, 120f),
                     ReflectionHelpers.<Boolean>getField(game, "fpsFollowsDisplay"));
         } finally {
+            DisplayFrameRatePolicy.vrrOfferedOverride = null;
             StreamPresentation presentation = ReflectionHelpers.getField(game, "externalPresentation");
             if (presentation != null) {
                 presentation.setOnDismissListener(null);
@@ -225,10 +265,15 @@ public class GameDisplayLifecycleTest {
 
     @Test public void displayDismissedBeforeConnectionSetupCannotStartAReplacementStream() {
         RecordingGame game = Robolectric.buildActivity(RecordingGame.class).get();
-        game.setIntent(new Intent().putExtra(OUTPUT_DISPLAY, 5));
+        Intent intent = new Intent().putExtra(OUTPUT_DISPLAY, 5);
+        com.limelight.preferences.StreamScreen.putForOutputDisplay(game, null, intent);
+        intent.putExtra("StreamScreen", "external:Xiaomi TV").putExtra("StreamScreenName", "Xiaomi TV");
+        game.setIntent(intent);
         ReflectionHelpers.setField(game, "foreground", true);
         ReflectionHelpers.callInstanceMethod(game.videoOutput, "returnVideoToDevice");
         assertFalse(game.getIntent().hasExtra(OUTPUT_DISPLAY));
+        assertEquals(com.limelight.preferences.StreamScreen.BUILT_IN,
+                com.limelight.preferences.StreamScreen.from(game.getIntent()).id);
         assertEquals(Arrays.asList("finish"), game.events);
         assertNull(org.robolectric.Shadows.shadowOf(game).getNextStartedActivity());
     }

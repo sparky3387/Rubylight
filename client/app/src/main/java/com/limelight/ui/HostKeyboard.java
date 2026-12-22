@@ -25,12 +25,18 @@ public final class HostKeyboard {
     public static final long PRESS_MAX_AGE_MS = 5000;
     /** Room left between the point pressed and the keyboard's top edge, in dp (as V+). */
     public static final float MARGIN_DP = 24;
+    /** Normalized coordinate maximum for host-supplied field bounding rectangles (TextInputVersion 3). */
+    public static final int FIELD_RECT_SCALE = 65535;
 
     private boolean input;
     private long inputAt;
     // Where the last press was, as a fraction of the stream's height; NaN when it had no point.
     private float pressY = Float.NaN;
     private long pressAt;
+    // Top and bottom edges of the currently focused field reported by the host, as fractions of
+    // the stream's height; NaN when the host did not supply a bounding rectangle.
+    private float fieldTop = Float.NaN;
+    private float fieldBottom = Float.NaN;
     // The focused field: the host's element id (unsigned, above 0) when it sends one, else below
     // 0, counting down on each raise and update, each one another field.
     private long field;
@@ -40,8 +46,10 @@ public final class HostKeyboard {
     private boolean focused;
     private boolean hostOpened;
     private boolean visible;
-    // The point the stream keeps above the keyboard this time it is open; NaN for none.
-    private float target = Float.NaN;
+    // The field edges and/or tap point locked for this keyboard cycle; NaN for none.
+    private float targetTop = Float.NaN;
+    private float targetBottom = Float.NaN;
+    private float targetPress = Float.NaN;
 
     /** The user's own key on the stream. */
     public void onInput(long now) {
@@ -60,17 +68,85 @@ public final class HostKeyboard {
     }
 
     /**
+     * Converts a host-supplied normalized field rectangle ({@code 0..=65535}) into the vertical
+     * fraction of the field's top edge on the streamed display, or {@link Float#NaN} when absent
+     * or invalid.
+     */
+    public static float fieldTopFraction(int left, int top, int right, int bottom) {
+        if (left < 0 || top < 0 || right <= left || bottom <= top ||
+                right > FIELD_RECT_SCALE || bottom > FIELD_RECT_SCALE) {
+            return Float.NaN;
+        }
+        return top / (float) FIELD_RECT_SCALE;
+    }
+
+    /**
+     * Converts a host-supplied normalized field rectangle ({@code 0..=65535}) into the vertical
+     * fraction of the field's bottom edge on the streamed display, or {@link Float#NaN} when
+     * absent or invalid.
+     */
+    public static float fieldBottomFraction(int left, int top, int right, int bottom) {
+        if (left < 0 || top < 0 || right <= left || bottom <= top ||
+                right > FIELD_RECT_SCALE || bottom > FIELD_RECT_SCALE) {
+            return Float.NaN;
+        }
+        return bottom / (float) FIELD_RECT_SCALE;
+    }
+
+    /**
      * A raise or an update: the focus is in the field with the host's {@code element} id, or in
      * another field when that is 0 (a host before TextInputVersion 2).
      */
     public void onFocus(int element) {
+        onFocus(element, Float.NaN, Float.NaN);
+    }
+
+    /**
+     * A raise or an update with optional host-supplied vertical fractions for the field's top and
+     * bottom edges ({@link Float#NaN} when absent). When the field fits above the keyboard, its
+     * bottom edge takes precedence over the last touch coordinate; for tall multiline editors that
+     * cannot fit above the keyboard, a recent tap inside the field is preferred so the caret is
+     * never panned offscreen.
+     */
+    public void onFocus(int element, float fieldTopFraction, float fieldBottomFraction) {
+        onFocus(element, fieldTopFraction, fieldBottomFraction, pressAt);
+    }
+
+    /**
+     * A raise or an update with optional host-supplied vertical fractions for the field's top and
+     * bottom edges and the current monotonic clock {@code now}. When focus switches to another
+     * field while the keyboard stays open, any fresh press within {@link #PRESS_MAX_AGE_MS} is
+     * captured so tapping into a tall editor keeps the newly tapped caret above the keyboard.
+     */
+    public void onFocus(int element, float fieldTopFraction, float fieldBottomFraction, long now) {
+        long previous = field;
         field = element != 0 ? element & 0xFFFFFFFFL : --anonymous;
         focused = true;
+        if (Float.isFinite(fieldBottomFraction)) {
+            fieldBottom = fieldBottomFraction;
+            fieldTop = Float.isFinite(fieldTopFraction) && fieldTopFraction <= fieldBottomFraction
+                    ? fieldTopFraction : Float.NaN;
+        } else {
+            fieldTop = Float.NaN;
+            fieldBottom = Float.NaN;
+        }
+        if (visible && !Float.isNaN(fieldBottom)) {
+            targetTop = fieldTop;
+            targetBottom = fieldBottom;
+            if (field != previous) {
+                targetPress = !Float.isNaN(pressY)
+                        && now - pressAt >= 0
+                        && now - pressAt <= PRESS_MAX_AGE_MS
+                        ? pressY : Float.NaN;
+            }
+        }
     }
 
     /** A lower: no field has the focus. Returns whether to hide the keyboard, which the host opened. */
     public boolean onLower() {
         focused = false;
+        fieldTop = Float.NaN;
+        fieldBottom = Float.NaN;
         boolean hide = hostOpened;
         hostOpened = false;
         return hide;
@@ -110,12 +186,21 @@ public final class HostKeyboard {
         if (shown == visible) return false;
         visible = shown;
         if (shown) {
-            target = focused && !Float.isNaN(pressY) && now - pressAt >= 0 && now - pressAt <= PRESS_MAX_AGE_MS
+            targetPress = focused && !Float.isNaN(pressY) && now - pressAt >= 0 && now - pressAt <= PRESS_MAX_AGE_MS
                     ? pressY : Float.NaN;
+            if (focused && !Float.isNaN(fieldBottom)) {
+                targetTop = fieldTop;
+                targetBottom = fieldBottom;
+            } else {
+                targetTop = Float.NaN;
+                targetBottom = Float.NaN;
+            }
         } else {
             if (focused) dismissed = field;
             hostOpened = false;
-            target = Float.NaN;
+            targetTop = Float.NaN;
+            targetBottom = Float.NaN;
+            targetPress = Float.NaN;
         }
         return true;
     }
@@ -130,8 +215,26 @@ public final class HostKeyboard {
      * {@code streamTop} for {@code streamHeight}. A floating keyboard covers no bottom: no move.
      */
     public float pan(int parentHeight, int imeBottom, float streamTop, float streamHeight, float margin) {
-        if (!visible || Float.isNaN(target) || parentHeight <= 0 || imeBottom <= 0 || streamHeight <= 0) return 0;
-        return offset(streamTop + target * streamHeight, parentHeight - Math.min(imeBottom, parentHeight), margin);
+        if (!visible || parentHeight <= 0 || imeBottom <= 0 || streamHeight <= 0) return 0;
+        float visibleBottom = parentHeight - Math.min(imeBottom, parentHeight);
+        if (!Float.isNaN(targetBottom)) {
+            float bottomPx = streamTop + targetBottom * streamHeight;
+            float bottomPan = offset(bottomPx, visibleBottom, margin);
+            if (!Float.isNaN(targetTop)) {
+                float topPx = streamTop + targetTop * streamHeight;
+                if (topPx + bottomPan < 0f) {
+                    if (!Float.isNaN(targetPress) && targetPress >= targetTop && targetPress <= targetBottom) {
+                        return offset(streamTop + targetPress * streamHeight, visibleBottom, margin);
+                    }
+                    return Math.max(-Math.max(0f, topPx), bottomPan);
+                }
+            }
+            return bottomPan;
+        }
+        if (!Float.isNaN(targetPress)) {
+            return offset(streamTop + targetPress * streamHeight, visibleBottom, margin);
+        }
+        return 0;
     }
 
     /** V+'s viewport offset: up just far enough that {@code focus} sits {@code margin} above {@code visibleBottom}. */
@@ -143,11 +246,15 @@ public final class HostKeyboard {
     public void reset() {
         input = false;
         pressY = Float.NaN;
+        fieldTop = Float.NaN;
+        fieldBottom = Float.NaN;
         field = 0;
         anonymous = 0;
         dismissed = 0;
         focused = false;
         hostOpened = false;
-        target = Float.NaN;
+        targetTop = Float.NaN;
+        targetBottom = Float.NaN;
+        targetPress = Float.NaN;
     }
 }

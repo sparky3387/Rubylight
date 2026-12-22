@@ -1,5 +1,9 @@
 package com.limelight.binding.input.driver;
 
+/**
+ * Callback interface delivering controller state, touchpad, motion, battery, Steam attributes,
+ * and connect/disconnect events from USB drivers.
+ */
 public interface UsbDriverListener {
     void reportControllerState(int controllerId, int buttonFlags,
                                float leftStickX, float leftStickY,

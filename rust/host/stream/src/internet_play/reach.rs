@@ -213,8 +213,9 @@ pub fn guest_reach(h: &Shared) -> Result<GuestReach> {
     let stun = service()
         .map(|service| service.status().public)
         .unwrap_or_default();
-    let ipv6_listening = crate::network::bind_address(&config, None)
-        .is_ok_and(|bind| bind.is_ipv6() && !bind.is_loopback());
+    let bind = super::bound_address()
+        .unwrap_or_else(|| crate::network::resolve_bind_address(&config, None).0);
+    let ipv6_listening = bind.is_ipv6() && !bind.is_loopback();
     Ok(guest_reach_of(
         &mapping(),
         &GuestHost {

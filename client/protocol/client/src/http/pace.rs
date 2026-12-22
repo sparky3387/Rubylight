@@ -1,3 +1,5 @@
+//! PyroWave UDP pace measurement metrics, wire-rate math, and synchronous pace search state machine.
+
 use super::Error;
 use std::collections::BTreeMap;
 

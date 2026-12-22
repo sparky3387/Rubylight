@@ -38,6 +38,18 @@ public class PosterContentProviderTest {
     }
 
     @Test
+    public void aSiblingsPosterUsesTheWholeHostKey() throws Exception {
+        PosterContentProvider provider = Robolectric.buildContentProvider(PosterContentProvider.class).create().get();
+        String key = PC + "#48989";
+        PosterContentProvider.writeTitlePoster(RuntimeEnvironment.getApplication(), key, "23", "Game");
+        try (ParcelFileDescriptor poster = provider.openBoxArtFile(PosterContentProvider.createBoxArtUri(key, "23"), "r")) {
+            assertTrue(poster.getStatSize() > 0);
+        }
+        assertThrows(FileNotFoundException.class,
+                () -> provider.openBoxArtFile(PosterContentProvider.createBoxArtUri(PC, "23"), "r"));
+    }
+
+    @Test
     public void aGameWithItsOwnCoverHasAPosterAndTheHostsPlaceholderIsNone() throws Exception {
         PosterContentProvider provider = Robolectric.buildContentProvider(PosterContentProvider.class).create().get();
 

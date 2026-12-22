@@ -1,8 +1,6 @@
 //! Background wake watcher for monitors returning after an exclusive stream ends.
 
-use super::{
-    SETTLE_RETRY, active_ids, connected, forget_saved_layout, physical_displays, settled, state,
-};
+use super::{SETTLE_RETRY, active_ids, connected, forget_saved_layout, settled, state};
 use crate::display::{Snapshot, Topology};
 use anyhow::Result;
 use butterpollo_media_policy::topology::Node;
@@ -387,12 +385,14 @@ pub(super) fn strays_off_saves(before: &[Node], on: &[String], connected: &[Stri
 /// that can have a display on that was off before the stream, such as a TV. Off again,
 /// and saved so that the entry no longer has it on, if it `saves`.
 pub(super) fn switch_off_strays(before: &[Node], keep: &[String], saves: bool) -> Result<()> {
-    let active: Vec<_> = Topology::query()?
-        .monitors()
+    let monitors = Topology::query()?.basic_monitors();
+    let active: Vec<_> = monitors.iter().map(|m| m.device_id.clone()).collect();
+    let physical: Vec<_> = monitors
         .into_iter()
+        .filter(|m| m.is_known_physical())
         .map(|m| m.device_id)
         .collect();
-    let (off, on) = strays(before, &active, &physical_displays()?, keep);
+    let (off, on) = strays(before, &active, &physical, keep);
     if off.is_empty() || on.is_empty() {
         return Ok(());
     }
@@ -420,19 +420,13 @@ pub(super) fn layout_is_back(
 /// as applying a layout again can retime a display; what is held now stays.
 fn put_left_layout_back(before: &Snapshot) -> Result<()> {
     let leased = crate::display::leased_displays();
-    let current = Snapshot::capture()?.nodes;
-    let connected = connected()?;
-    if layout_is_back(
-        &before.nodes,
-        &current,
-        &connected,
-        &physical_displays()?,
-        &leased,
-    ) {
+    let current = Topology::query()?.nodes()?;
+    let (connected_ids, physical) = super::connected_and_physical()?;
+    if layout_is_back(&before.nodes, &current, &connected_ids, &physical, &leased) {
         return Ok(());
     }
     tracing::info!("putting the user's layout back after a stream's end was cut short");
-    present_layout(before, &connected).restore_excluding(&leased)
+    before.restore_excluding(&leased)
 }
 /// `before` for what is `connected`, for when a watch is done waiting. With the display at
 /// the origin gone for good, the others would have nothing there, which Windows refuses
@@ -528,7 +522,7 @@ pub(super) fn woken_to_watch(
 /// [`woken_to_watch`] for what is connected now.
 pub(super) fn displays_to_watch(before: &Snapshot, target: &str) -> Vec<String> {
     settled(|| {
-        let monitors = Topology::query_all()?.available_monitors();
+        let monitors = Topology::query_all()?.available_basic_monitors();
         let others: Vec<String> = monitors
             .iter()
             .filter(|m| !m.is_rubylight())
@@ -537,7 +531,7 @@ pub(super) fn displays_to_watch(before: &Snapshot, target: &str) -> Vec<String> 
         let connected: Vec<String> = monitors.into_iter().map(|m| m.device_id).collect();
         woken_to_watch(
             &before.nodes,
-            || Ok(Snapshot::capture()?.nodes),
+            || Topology::query()?.nodes(),
             &connected,
             &others,
             target,
@@ -694,6 +688,7 @@ pub(super) fn start_wake_watch(
     baseline: Option<crate::display::end_trace::Baseline>,
 ) {
     let layout_back = end.restored.is_ok();
+    let should_restore = end.restore;
     let left = LeftWatch {
         woken: end.woken.clone(),
         restore: end.restore,
@@ -714,7 +709,7 @@ pub(super) fn start_wake_watch(
                 crate::display_recovery::DpiBaseline::while_deferring_restore(|| drop(remains));
             } else {
                 drop(remains);
-                if !left && has_other_physical_displays(&before) {
+                if !left && should_restore && has_other_physical_displays(&before) {
                     watch_post_unplug_strays_live(&before, stop);
                 }
             }
@@ -736,7 +731,7 @@ pub(super) fn start_wake_watch(
 /// currently connected (a candidate for Windows to switch on after a virtual
 /// display unplugs).
 fn has_other_physical_displays(before: &Snapshot) -> bool {
-    let Ok(monitors) = Topology::query_all().map(|t| t.available_monitors()) else {
+    let Ok(monitors) = Topology::query_all().map(|t| t.available_basic_monitors()) else {
         return false;
     };
     let others: Vec<String> = monitors
@@ -772,13 +767,23 @@ pub(super) fn watch_post_unplug_strays(
 /// re-enabled by Windows when the virtual display unplugged, and save the
 /// corrected physical-only layout so future disconnects stop recalling them.
 fn fix_post_unplug_strays(before: &Snapshot) -> Result<bool> {
-    let active: Vec<_> = Topology::query()?
-        .basic_monitors()
+    let leased = crate::display::leased_displays();
+    let active = crate::display::active_device_ids()?;
+    // Fast path: when every active display was already active in `before` or is
+    // currently leased, no stray physical monitor was switched on.
+    if active.iter().all(|id| {
+        before.nodes.iter().any(|n| n.active && n.device_id == *id) || leased.contains(id)
+    }) {
+        return Ok(false);
+    }
+    let monitors = Topology::query()?.basic_monitors();
+    let active: Vec<_> = monitors.iter().map(|m| m.device_id.clone()).collect();
+    let physical: Vec<_> = monitors
         .into_iter()
+        .filter(|m| m.is_known_physical())
         .map(|m| m.device_id)
         .collect();
-    let leased = crate::display::leased_displays();
-    let (off, _) = strays(&before.nodes, &active, &physical_displays()?, &leased);
+    let (off, _) = strays(&before.nodes, &active, &physical, &leased);
     if off.is_empty() {
         return Ok(false);
     }
@@ -787,7 +792,7 @@ fn fix_post_unplug_strays(before: &Snapshot) -> Result<bool> {
         "Windows switched on physical display(s) that were off before the stream after virtual display disconnect; restoring original layout"
     );
     let connected = connected()?;
-    if let Err(error) = present_layout(before, &connected).restore_excluding(&leased) {
+    if let Err(error) = before.restore_excluding(&leased) {
         tracing::warn!(
             error = %format!("{error:#}"),
             "post-disconnect layout restore failed; switching off stray displays directly"

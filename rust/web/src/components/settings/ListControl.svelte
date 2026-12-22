@@ -188,7 +188,7 @@
     {#each control.options as option (option.value)}
       {@const on = toList(value).includes(option.value)}
       <div class="item">
-        <span>{option.label}</span>
+        <label for="{id}-{option.value}">{option.label}</label>
         <Switch
           id="{id}-{option.value}"
           {describedby}
@@ -219,6 +219,7 @@
     min-width: 0;
   }
   .item {
+    min-height: var(--control-height);
     display: grid;
     grid-template-columns: minmax(0, 1fr) auto;
     align-items: center;
@@ -251,6 +252,7 @@
     gap: var(--space-2);
   }
   .check {
+    min-height: var(--control-height);
     display: inline-flex;
     align-items: center;
     gap: var(--space-1-5);
@@ -264,8 +266,8 @@
   .remove {
     display: grid;
     place-items: center;
-    width: 30px;
-    height: 30px;
+    width: var(--control-height);
+    height: var(--control-height);
     border: 1px solid transparent;
     border-radius: var(--radius);
     background: none;

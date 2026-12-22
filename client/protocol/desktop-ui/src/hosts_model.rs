@@ -12,8 +12,8 @@ use nightjar_policy::game_info::names;
 use nightjar_policy::http::native_api::library::Library;
 use nightjar_policy::http::native_api::session::Session;
 use nightjar_policy::http::{
-    App, AppControl, Availability, Feature, HostUpdate, NativeCapabilities,
-    PairingRequest, PcPower, Reason, ServerInfo,
+    App, AppControl, Availability, Feature, HostUpdate, NativeCapabilities, PairingRequest,
+    PcPower, Reason, ServerInfo,
 };
 use nightjar_policy::hub_sync::{ProfileConflict, SyncStatus};
 use nightjar_policy::internet_path::InternetPath;
@@ -36,7 +36,11 @@ pub const COVER_POINTS: [f32; 2] = [420.0, 630.0];
 struct CoversUsed(std::collections::HashSet<egui::TextureId>);
 
 pub fn cover_used(ctx: &egui::Context, texture: &egui::TextureHandle) {
-    ctx.data_mut(|d| d.get_temp_mut_or_default::<CoversUsed>(egui::Id::NULL).0.insert(texture.id()));
+    ctx.data_mut(|d| {
+        d.get_temp_mut_or_default::<CoversUsed>(egui::Id::NULL)
+            .0
+            .insert(texture.id())
+    });
 }
 
 /// The covers noted as in use since they were last taken, for a test of the pages that note them.
@@ -89,7 +93,11 @@ pub enum SleepStep {
 pub enum PcPowerStep {
     /// The PC offers it: confirm, then spend `token`. `wake_from_off`: a wired wake target is
     /// ready, so the PC can likely be woken after a shutdown.
-    Offer { token: String, at: Handed, wake_from_off: bool },
+    Offer {
+        token: String,
+        at: Handed,
+        wake_from_off: bool,
+    },
     /// The PC took the request (202).
     Accepted,
     /// After the 202, Windows did not confirm it in time: the PC may still go down. The host's words.
@@ -109,6 +117,12 @@ pub enum UpdateStep {
 /// What the Rubylight native API told us about a PC, cached per PC.
 #[derive(Clone, Default)]
 pub struct Native {
+    /// Set on a successful, current native capability read. Cleared on disconnect or error.
+    pub work_offered: bool,
+    /// Only the Work session for this PC can supply the live workspace controller.
+    pub workspace: Option<Arc<dyn nightjar_policy::workstation::panel::WorkspaceUi + Send + Sync>>,
+    /// Live host-verified Work control projection. `None` keeps the truthful placeholder.
+    pub work: Option<crate::ui::work::WorkHostState>,
     /// Its features and this device's permissions; `Host::info` carries them merged in.
     pub capabilities: Option<NativeCapabilities>,
     pub library: Option<Arc<Library>>,
@@ -152,13 +166,18 @@ impl Native {
     /// Whether this device may end games on the PC (the host's `host_control` permission);
     /// unknown counts as no.
     pub fn host_control(&self) -> bool {
-        self.capabilities.as_ref().is_some_and(|c| c.capabilities.permissions.host_control)
+        self.capabilities
+            .as_ref()
+            .is_some_and(|c| c.capabilities.permissions.host_control)
     }
 
     /// This device's permissions for a stream as last read: the stream menu's ways out and the
     /// Session and graphics page start from them. Unknown counts as no.
     pub fn session_hints(&self) -> crate::session_page::Hints {
-        let permissions = self.capabilities.as_ref().map(|c| &c.capabilities.permissions);
+        let permissions = self
+            .capabilities
+            .as_ref()
+            .map(|c| &c.capabilities.permissions);
         crate::session_page::Hints {
             launch: permissions.is_some_and(|p| p.launch),
             host_control: self.host_control(),
@@ -182,6 +201,8 @@ pub struct Host {
     pub info: Option<ServerInfo>,
     pub apps: Apps,
     pub art: Arc<HashMap<i32, Art>>,
+    /// The cover worker can check this PC's disk cache without a network request.
+    pub offline_covers: bool,
     pub hero_art: Arc<HashMap<i32, Art>>,
     pub ambient: Arc<HashMap<i32, egui::TextureHandle>>,
     pub ambient_glow: Arc<HashMap<i32, egui::Color32>>,
@@ -208,6 +229,7 @@ impl Host {
             info: None,
             apps: Apps::NotLoaded,
             art: Arc::new(HashMap::new()),
+            offline_covers: false,
             hero_art: Arc::new(HashMap::new()),
             ambient: Arc::new(HashMap::new()),
             ambient_glow: Arc::new(HashMap::new()),
@@ -251,13 +273,36 @@ impl Host {
         matches!(self.art.get(&app), Some(Art::Dropped))
     }
 
+    /// A visible tile in a saved library gets one disk lookup before the PC is reached.
+    /// An offline miss leaves its version behind, so later frames wait for the PC.
+    pub fn cover_request(&self, app: i32) -> Option<&str> {
+        if self.reach != Reach::Online && !self.art_dropped(app) {
+            if !self.offline_covers
+                || self.art_versions.contains_key(&app)
+                || self.art.contains_key(&app)
+            {
+                return None;
+            }
+            return self.library_cover_version(app);
+        }
+        let version = self.cover_version(app);
+        self.art_wanted(app, version).then_some(version)
+    }
+
     pub fn art_wanted(&self, app: i32, version: &str) -> bool {
-        !self.has_art(app) || self.art_versions.get(&app).is_none_or(|known| known != version && !version.is_empty())
+        !self.has_art(app)
+            || self
+                .art_versions
+                .get(&app)
+                .is_none_or(|known| known != version && !version.is_empty())
     }
 
     fn has_art(&self, app: i32) -> bool {
         match self.art.get(&app) {
-            Some(Art::Missing) => self.art_retry.get(&app).is_none_or(|&at| Instant::now() < at),
+            Some(Art::Missing) => self
+                .art_retry
+                .get(&app)
+                .is_none_or(|&at| Instant::now() < at),
             art => matches!(art, Some(Art::Loading | Art::Ready(_))),
         }
     }
@@ -281,20 +326,6 @@ impl Host {
         Arc::make_mut(&mut self.art).insert(app, Art::Loading);
         Arc::make_mut(&mut self.art_versions).insert(app, version.clone());
         Some(version)
-    }
-
-    pub fn has_hero_artwork(&self, app: u32) -> bool {
-        self.library()
-            .and_then(|l| l.games.iter().find(|g| g.app_id == app))
-            .is_some_and(|g| g.artwork.hero.is_some())
-    }
-
-    pub fn hero_art_wanted(&self, app: i32, version: &str) -> bool {
-        !self.has_hero_art(app)
-            || self
-                .hero_art_versions
-                .get(&app)
-                .is_none_or(|known| known != version && !version.is_empty())
     }
 
     fn has_hero_art(&self, app: i32) -> bool {
@@ -326,19 +357,54 @@ impl Host {
     }
 
     pub fn bandwidth_test(&self) -> bool {
-        self.info.as_ref().is_some_and(|i| i.capabilities.has(Feature::PyroWaveBandwidthProbe))
+        self.info
+            .as_ref()
+            .is_some_and(|i| i.capabilities.has(Feature::PyroWaveBandwidthProbe))
     }
 
     pub fn paired(&self) -> bool {
         self.record.server_certificate.is_some() && self.info.as_ref().is_none_or(|i| i.paired)
     }
 
+    /// Recheck live state even if the underlying snapshot previously offered Work.
+    /// Idle 8.0+ hosts advertise `workstation.control.v1` before a session activates
+    /// `workstation.workspaces.v1`, so either feature unlocks the Work destination.
+    pub fn work_available(&self) -> bool {
+        let workspaces = self
+            .native
+            .capabilities
+            .as_ref()
+            .is_some_and(NativeCapabilities::offers_workstation_workspaces)
+            && self
+                .info
+                .as_ref()
+                .is_some_and(|info| info.capabilities.has(Feature::WorkstationWorkspaces));
+        let control = self
+            .native
+            .capabilities
+            .as_ref()
+            .is_some_and(NativeCapabilities::offers_workstation_control)
+            && self
+                .info
+                .as_ref()
+                .is_some_and(|info| info.capabilities.has(Feature::WorkstationControl));
+        self.native.work_offered
+            && self.reach == Reach::Online
+            && self.paired()
+            && self.native.error.is_none()
+            && (workspaces || control)
+    }
+
     pub fn confirms_replacement(&self) -> bool {
-        self.info.as_ref().is_some_and(|i| i.capabilities.has(Feature::HostConfirmsReplacement))
+        self.info
+            .as_ref()
+            .is_some_and(|i| i.capabilities.has(Feature::HostConfirmsReplacement))
     }
 
     pub fn native_api(&self) -> bool {
-        self.info.as_ref().is_some_and(|i| i.capabilities.has(Feature::NativeApi))
+        self.info
+            .as_ref()
+            .is_some_and(|i| i.capabilities.has(Feature::NativeApi))
             || (self.info.is_none() && self.native.library.is_some())
     }
 
@@ -363,14 +429,27 @@ impl Host {
             .as_ref()
             .filter(|_| self.reach == Reach::Online)
             .map(|i| (i.current_game, i.current_game_uuid.as_deref()));
-        self.classic = self.classic_apps.as_deref().map(|apps| Arc::new(crate::console::classic_library(apps, running)));
+        self.classic = self
+            .classic_apps
+            .as_deref()
+            .map(|apps| Arc::new(crate::console::classic_library(apps, running)));
+    }
+
+    fn library_cover_version(&self, app: i32) -> Option<&str> {
+        self.library()?
+            .games
+            .iter()
+            .find(|g| g.app_id == app as u32)
+            .map(|g| g.artwork.version.as_str())
     }
 
     pub fn cover_version(&self, app: i32) -> &str {
-        let listed = self.library().and_then(|l| l.games.iter().find(|g| g.app_id == app as u32));
-        match (listed, &self.apps) {
-            (Some(game), _) => &game.artwork.version,
-            (None, Apps::Loaded(apps)) => apps.iter().find(|a| a.id == app).map_or("", |a| &a.art_version),
+        match (self.library_cover_version(app), &self.apps) {
+            (Some(version), _) => version,
+            (None, Apps::Loaded(apps)) => apps
+                .iter()
+                .find(|a| a.id == app)
+                .map_or("", |a| &a.art_version),
             (None, _) => "",
         }
     }
@@ -386,20 +465,34 @@ impl Host {
     }
 
     pub fn rename_prefill(&self) -> &str {
-        self.record.alias.as_deref().filter(|a| !a.is_empty()).unwrap_or(&self.record.name)
+        self.record
+            .alias
+            .as_deref()
+            .filter(|a| !a.is_empty())
+            .unwrap_or(&self.record.name)
     }
 
     pub fn running_app(&self) -> Option<i32> {
-        self.info.as_ref().filter(|i| i.current_game != 0).map(|i| i.current_game)
+        self.info
+            .as_ref()
+            .filter(|i| i.current_game != 0)
+            .map(|i| i.current_game)
     }
 
     pub fn sleep_option(&self) -> Option<Result<(), &'static str>> {
         if self.reach != Reach::Online || !self.paired() {
             return None;
         }
-        match self.info.as_ref()?.capabilities.availability(Feature::Sleep) {
+        match self
+            .info
+            .as_ref()?
+            .capabilities
+            .availability(Feature::Sleep)
+        {
             Availability::Supported => Some(Ok(())),
-            Availability::Unsupported(Some(Reason::SleepPermission)) => Some(Err(SLEEP_NOT_ALLOWED)),
+            Availability::Unsupported(Some(Reason::SleepPermission)) => {
+                Some(Err(SLEEP_NOT_ALLOWED))
+            }
             _ => None,
         }
     }
@@ -409,14 +502,26 @@ impl Host {
             return None;
         }
         let native = self.native.capabilities.as_ref()?;
-        if !native.capabilities.features.iter().any(|f| f == action.feature()) {
+        if !native
+            .capabilities
+            .features
+            .iter()
+            .any(|f| f == action.feature())
+        {
             return None;
         }
-        Some(if native.files.restart_shutdown {
-            Ok(())
-        } else {
-            Err(PC_POWER_NOT_ALLOWED)
-        })
+        match action {
+            PcPower::Hibernate => Some(if native.files.sleep {
+                Ok(())
+            } else {
+                Err(SLEEP_NOT_ALLOWED)
+            }),
+            PcPower::Restart | PcPower::ShutDown => Some(if native.files.restart_shutdown {
+                Ok(())
+            } else {
+                Err(PC_POWER_NOT_ALLOWED)
+            }),
+        }
     }
 
     pub fn pair_another_option(&self) -> Option<Result<(), &'static str>> {
@@ -437,11 +542,19 @@ impl Host {
     pub fn may_approve_pairing(&self) -> bool {
         self.reach == Reach::Online
             && self.paired()
-            && self.native.capabilities.as_ref().is_some_and(NativeCapabilities::may_approve_pairing)
+            && self
+                .native
+                .capabilities
+                .as_ref()
+                .is_some_and(NativeCapabilities::may_approve_pairing)
     }
 
     pub fn waiting_to_pair(&self) -> &[PairingRequest] {
-        if self.may_approve_pairing() { &self.native.pairing_requests } else { &[] }
+        if self.may_approve_pairing() {
+            &self.native.pairing_requests
+        } else {
+            &[]
+        }
     }
 
     pub fn update_offer(&self) -> Option<&str> {
@@ -553,7 +666,10 @@ impl Hosts {
     /// How many PCs are paired now that `id` has just paired: its last answer may still be the one
     /// from before the pairing, which said it was not.
     pub fn paired_with(&self, id: u64) -> usize {
-        self.list.iter().filter(|h| h.id == id || h.paired()).count()
+        self.list
+            .iter()
+            .filter(|h| h.id == id || h.paired())
+            .count()
     }
 
     pub fn set_own_wake_macs(&mut self, id: u64, macs: Vec<String>) -> bool {
@@ -581,7 +697,10 @@ impl Hosts {
 /// The game a host lists, as a facts/artwork lookup takes it.
 pub fn game_of(title: &str, game_id: Option<&str>, store: Option<(&str, &str)>) -> FactsGame {
     let steam = names::steam_of(game_id, store);
-    FactsGame { name: title.to_owned(), steam }
+    FactsGame {
+        name: title.to_owned(),
+        steam,
+    }
 }
 
 /// What a launch can do with a PC's app list as it is now.
@@ -644,30 +763,43 @@ fn running_app_unlisted(host: &Host, app_id: i32) -> App {
 }
 
 // The pairing and unpairing errors, worded like Nightjar Android's.
-pub const PAIR_OFFLINE: &str = en("Wake the PC and start its streaming app. Use the same network, then retry.");
+pub const PAIR_OFFLINE: &str =
+    en("Wake the PC and start its streaming app. Use the same network, then retry.");
 pub const PAIR_IN_GAME: &str = en("Stop the stream on the PC, then pair again.");
 pub const PAIR_PIN_WRONG: &str =
-    en("PIN rejected. Try pairing again and enter the new PIN shown on this device in the PC’s settings or web UI.");
-pub const PAIR_OTP_PIN_WRONG: &str =
-    en("PIN rejected. Generate a new one-time PIN in the PC’s web UI and check the passphrase.");
-pub const PAIR_IN_PROGRESS: &str = en("Finish or cancel the pending request on the PC.");
-pub const PAIR_DECLINED: &str =
-    en("The PC ended the pairing, for example because the PIN was not entered in time. Start pairing again and enter the new PIN on the PC.");
-pub const PAIR_UNVERIFIED: &str = en("The PC failed its identity check, so nothing was paired. Another device on this network may be posing as your PC: pair only on a network you trust.");
-pub const PAIR_NETWORK: &str = en("Use the same network and start the PC’s streaming app. Check its firewall, then retry.");
-pub const PAIR_LINK_MISMATCH: &str =
-    en("This PC’s certificate does not match the pairing link, so Nightjar did not pair. Pair only with a link or QR code from your own PC.");
-pub const LINK_INVALID: &str = en("That pairing link is not valid. Show a new QR code on the PC and copy its link again.");
+    en("PIN rejected. Start pairing again and enter the new PIN on the PC.");
+pub const PAIR_OTP_PIN_WRONG: &str = en(
+    "PIN rejected. Get a new one-time PIN from this PC, then enter it with the matching passphrase.",
+);
+pub const PAIR_IN_PROGRESS: &str = en(
+    "Another pairing request is pending. Finish it on the PC or wait for it to expire, then try again.",
+);
+pub const PAIR_DECLINED: &str = en(
+    "The PC ended the pairing, for example because the PIN was not entered in time. Start pairing again and enter the new PIN on the PC.",
+);
+pub const PAIR_UNVERIFIED: &str = en(
+    "The PC failed its identity check, so nothing was paired. Another device on this network may be posing as your PC: pair only on a network you trust.",
+);
+pub const PAIR_NETWORK: &str =
+    en("Use the same network and start the PC’s streaming app. Check its firewall, then retry.");
+pub const PAIR_LINK_MISMATCH: &str = en(
+    "This PC’s certificate does not match the pairing link, so Nightjar did not pair. Pair only with a link or QR code from your own PC.",
+);
+pub const LINK_INVALID: &str =
+    en("That pairing link is not valid. Show a new QR code on the PC and copy its link again.");
 pub const ADDRESS_INVALID: &str = en("That address is not valid");
-pub const CLIPBOARD_NO_LINK: &str =
-    en("Copy the link under the QR code on the PC’s Devices page, then paste it here.");
+pub const PORT_INVALID: &str =
+    en("Use a port from 1 to 65535, or remove the port to use the default.");
+pub const CLIPBOARD_NO_LINK: &str = en("Copy a pairing link from the PC, then paste it here.");
 pub const INVITE_INVALID: &str = en("This is not a Nightjar invite link");
 
 pub fn invite_error(error: &str) -> String {
     const KNOWN: [&str; 4] = [
         en("This is not a Nightjar invite link"),
         en("This invite has expired. Ask for a new one."),
-        en("The PC did not accept this invite: it was already used, taken back or has expired. Ask for a new one."),
+        en(
+            "The PC did not accept this invite: it was already used, taken back or has expired. Ask for a new one.",
+        ),
         en("Turn on Play over the internet in Nightjar's settings, then open the invite again."),
     ];
     KNOWN
@@ -676,26 +808,39 @@ pub fn invite_error(error: &str) -> String {
         .map_or_else(|| error.to_owned(), |known| tr(known).to_owned())
 }
 
-pub const INVITE_KNOWN_PC: &str = en("This invite is for a PC that is already on your list with another certificate, so Nightjar did not join it and changed nothing. If that PC was set up again, remove it from the list and open the invite again.");
+pub const INVITE_KNOWN_PC: &str = en(
+    "This invite is for a PC that is already on your list with another certificate, so Nightjar did not join it and changed nothing. If that PC was set up again, remove it from the list and open the invite again.",
+);
 pub const UNPAIR_FAILED: &str = en("Failed to unpair. The PC may still list this device.");
 pub const UNPAIR_NOT_PAIRED: &str = en("Device was not paired.");
-pub const QUIT_OTHER_DEVICE: &str = en("Another device started this game, so it can only be quit from that device or on the PC.");
+pub const QUIT_OTHER_DEVICE: &str =
+    en("Another device started this game, so it can only be quit from that device or on the PC.");
 
 pub fn quit_failure(error: &str, name: &str) -> String {
     if error == QUIT_OTHER_DEVICE {
         return tr(QUIT_OTHER_DEVICE).to_owned();
     }
     eprintln!("nightjar: quitting {name} failed: {error}");
-    trf("Couldn’t quit {}. Check that the PC is on and on this network, then try again.", &[&name])
+    trf(
+        "Couldn’t quit {}. Check that the PC is on and on this network, then try again.",
+        &[&name],
+    )
 }
 
-pub const SLEEP_NOT_ALLOWED: &str = en("The PC does not let this device put it to sleep. Allow it in the PC’s device settings.");
+pub const SLEEP_NOT_ALLOWED: &str =
+    en("The PC does not let this device put it to sleep. Allow it in the PC’s device settings.");
 pub const SLEEP_UNSUPPORTED: &str = en("The PC cannot sleep.");
-pub const SLEEP_BUSY: &str = en("The PC cannot sleep right now. Close games and streams on it, then try again.");
-pub const PC_POWER_NOT_ALLOWED: &str = en("The PC does not let this device restart or shut it down. Allow it in the PC’s device settings.");
-pub const PC_POWER_BUSY: &str = en("The PC cannot do this right now. Close games and streams on it, then try again.");
+pub const SLEEP_BUSY: &str =
+    en("The PC cannot sleep right now. Close games and streams on it, then try again.");
+pub const PC_POWER_NOT_ALLOWED: &str = en(
+    "The PC does not let this device restart or shut it down. Allow it in the PC’s device settings.",
+);
+pub const PC_POWER_BUSY: &str =
+    en("The PC cannot do this right now. Close games and streams on it, then try again.");
 pub const PAIRING_NOT_ALLOWED: &str = en("Needs Approve new devices on the PC’s Devices page.");
-pub const ANOTHER_PC_ANSWERS: &str = en("Another PC or program answers at this PC’s address. If this PC was set up again, remove it and add it again.");
+pub const ANOTHER_PC_ANSWERS: &str = en(
+    "Another PC or program answers at this PC’s address. If this PC was set up again, remove it and add it again.",
+);
 
 /// What was typed or pasted in Add PC.
 #[derive(Debug, PartialEq)]
@@ -713,21 +858,30 @@ pub fn parse_entry(text: &str) -> Result<Entry, &'static str> {
     if let Some(link) = PairingUri::extract(text) {
         return parse_link(link).map(Entry::Link);
     }
-    config::parse_address(text)
+    config::parse_manual_address(text)
         .map(|(address, port)| Entry::Address(address, port))
-        .ok_or(ADDRESS_INVALID)
+        .map_err(|error| match error {
+            config::AddressError::Host => ADDRESS_INVALID,
+            config::AddressError::Port => PORT_INVALID,
+        })
 }
 
 pub fn parse_link(text: &str) -> Result<Box<PairingUri>, &'static str> {
     let mut link = PairingUri::parse(text.trim()).ok_or(LINK_INVALID)?;
-    if let Some(bare) = link.host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+    if let Some(bare) = link
+        .host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+    {
         link.host = bare.to_owned();
     }
     Ok(Box::new(link))
 }
 
 pub fn parse_invite(text: &str) -> Result<Box<InviteUri>, &'static str> {
-    InviteUri::parse(text.trim()).map(Box::new).ok_or(INVITE_INVALID)
+    InviteUri::parse(text.trim())
+        .map(Box::new)
+        .ok_or(INVITE_INVALID)
 }
 
 #[cfg(test)]
@@ -746,7 +900,11 @@ pub mod tests {
         nightjar_policy::http::ServerInfo::parse(xml, 47989).unwrap()
     }
 
-    pub fn info_lands(hosts: &mut super::Hosts, id: u64, mut info: nightjar_policy::http::ServerInfo) {
+    pub fn info_lands(
+        hosts: &mut super::Hosts,
+        id: u64,
+        mut info: nightjar_policy::http::ServerInfo,
+    ) {
         if let Some(host) = hosts.get_mut(id) {
             super::merge_native(&mut info, host.native.capabilities.as_ref());
             host.info = Some(info);
@@ -765,8 +923,10 @@ pub mod tests {
     }
 
     pub fn native_caps(features: &[&str], shared_folders: bool) -> NativeCapabilities {
-        let mut value: serde_json::Value =
-            serde_json::from_str(include_str!("../../native-api/tests/fixtures/capabilities.json")).unwrap();
+        let mut value: serde_json::Value = serde_json::from_str(include_str!(
+            "../../native-api/tests/fixtures/capabilities.json"
+        ))
+        .unwrap();
         let listed = value["features"].as_array_mut().unwrap();
         listed.extend(features.iter().map(|f| serde_json::Value::from(*f)));
         value["permissions"]["shared_folders"] = shared_folders.into();
@@ -778,12 +938,24 @@ pub mod tests {
         let mut host = super::Host::new(1, super::HostRecord::default());
         assert!(host.art_wanted(7, ""));
         assert_eq!(host.begin_art(7, ""), Some(String::new()));
-        assert!(!host.art_wanted(7, ""), "same empty version does not re-fetch");
-        assert!(host.art_wanted(7, "v1"), "non-empty version must replace initial empty-version art");
+        assert!(
+            !host.art_wanted(7, ""),
+            "same empty version does not re-fetch"
+        );
+        assert!(
+            host.art_wanted(7, "v1"),
+            "non-empty version must replace initial empty-version art"
+        );
         assert_eq!(host.begin_art(7, "v1"), Some("v1".to_owned()));
         assert!(!host.art_wanted(7, "v1"));
-        assert!(!host.art_wanted(7, ""), "empty version never replaces a known versioned cover");
-        assert!(host.art_wanted(7, "v2"), "newer version replaces earlier version");
+        assert!(
+            !host.art_wanted(7, ""),
+            "empty version never replaces a known versioned cover"
+        );
+        assert!(
+            host.art_wanted(7, "v2"),
+            "newer version replaces earlier version"
+        );
         assert_eq!(host.begin_art(7, "v2"), Some("v2".to_owned()));
     }
 }

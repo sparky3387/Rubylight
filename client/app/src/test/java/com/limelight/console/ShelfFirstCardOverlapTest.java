@@ -115,7 +115,8 @@ public class ShelfFirstCardOverlapTest {
             View frame0 = card0.findViewById(R.id.console_cover_frame);
             View frame1 = card1.findViewById(R.id.console_cover_frame);
             float scale = card0.getScaleX();
-            assertTrue("focused card scales up: " + scale, scale > 1f);
+            assertTrue("the first card holds focus", card0.isFocused());
+            assertEquals("the ring marks focus without resizing artwork", 1f, scale, 0f);
             float pivotX = card0.getPivotX();
             assertEquals("pivot stays centered on card 0", card0.getWidth() / 2f, pivotX, 0.5f);
 

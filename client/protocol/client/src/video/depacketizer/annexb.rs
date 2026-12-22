@@ -132,6 +132,40 @@ impl Depacketizer {
         });
     }
 
+    fn accept_key_slice(&mut self) {
+        self.waiting_for_idr_frame = false;
+        self.waiting_for_ref_inval_frame = false;
+        self.waiting_for_next_successful_frame = false;
+        self.frame_type = FrameType::Idr;
+    }
+
+    /// A long prefix SEI can push the first slice (or part of its start code) past
+    /// the first packet. Look through that prefix once the contiguous bytes exist.
+    /// The parameter sets and SEI alone do not prove this is a recovery picture.
+    pub(super) fn finish_split_key_prefix(&mut self) {
+        if self.frame_type == FrameType::Idr
+            || !matches!(
+                self.buffers.first().map(|b| b.kind),
+                Some(BufferType::Vps | BufferType::Sps)
+            )
+        {
+            return;
+        }
+        let Some(pic) = self.buffers.iter().find(|b| b.kind == BufferType::PicData) else {
+            return;
+        };
+        let mut cur = Desc {
+            offset: pic.range.start,
+            length: self.data.len() - pic.range.start,
+        };
+        while self.is_sei_nal(&self.data, cur) {
+            Self::skip_to_next_nal_or_end(&self.data, &mut cur);
+        }
+        if self.is_seq_reference_frame_start(&self.data, cur) {
+            self.accept_key_slice();
+        }
+    }
+
     /// The first packet of an H.264 or HEVC key frame: parameter sets padded apart, then
     /// the picture data to the end of the packet. Prefix SEI (`sei`, the run before the
     /// parameter sets, and any between them) goes with the picture data, after every
@@ -165,11 +199,8 @@ impl Depacketizer {
             let start = cur.offset;
             let mut contains_pic_data = false;
             if self.is_seq_reference_frame_start(data, cur) {
-                self.waiting_for_idr_frame = false;
-                self.waiting_for_ref_inval_frame = false;
-                self.waiting_for_next_successful_frame = false;
+                self.accept_key_slice();
                 contains_pic_data = true;
-                self.frame_type = FrameType::Idr;
             }
 
             if contains_pic_data {

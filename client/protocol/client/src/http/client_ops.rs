@@ -242,12 +242,11 @@ impl HostClient {
         if let Some(passphrase) = passphrase {
             let salt = crypto::random::<16>();
             start_body["salt_hex"] = serde_json::Value::String(der::hex_encode(&salt));
-            start_body["otp_auth"] = serde_json::Value::String(
-                pairing::one_time_pin_auth(pin, &salt, passphrase),
-            );
+            start_body["otp_auth"] =
+                serde_json::Value::String(pairing::one_time_pin_auth(pin, &salt, passphrase));
         }
-        let start_bytes = serde_json::to_vec(&start_body)
-            .map_err(|e| Error::Malformed(e.to_string()))?;
+        let start_bytes =
+            serde_json::to_vec(&start_body).map_err(|e| Error::Malformed(e.to_string()))?;
         let start_target = PAKE_START_PATH.trim_start_matches('/');
         let start_resp = transport::send(
             &Request {
@@ -513,9 +512,9 @@ impl HostClient {
     pub fn set_bitrate(&self, kbps: u32) -> Result<u32, Error> {
         let max_kbps = nightjar_policy::pyrowave::MAX_RUNTIME_KBPS;
         if !(1..=max_kbps).contains(&kbps) {
-            return Err(Error::InvalidArgument(
-                format!("Bitrate must be between 1 and {max_kbps} kbps"),
-            ));
+            return Err(Error::InvalidArgument(format!(
+                "Bitrate must be between 1 and {max_kbps} kbps"
+            )));
         }
         let raw = self.request_text(
             Scheme::Https,

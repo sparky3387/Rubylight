@@ -139,10 +139,10 @@ test('presets are valid values with their own names, and a default that is one s
       assert.doesNotMatch(preset.label, /\bhost\b|Experimental/i, setting.key);
     }
   }
-  assert.equal(describeDefault(settings.get('update_check_interval')).text, 'Daily');
+  assert.equal(describeDefault(settings.get('update_check_interval')).text, 'Hourly');
   assert.equal(describeDefault(settings.get('sleep_after_idle_minutes')).text, 'Never');
   assert.deepEqual(settings.get('update_check_interval').control.presets.map((preset) => [preset.label, preset.value]),
-    [['Every 6 hours', 21600], ['Daily', 86400], ['Weekly', 604800]]);
+    [['Hourly', 3600], ['Every 6 hours', 21600], ['Daily', 86400], ['Weekly', 604800]]);
 });
 
 test('a preset value shows as its name; any other value as Custom with its own field', () => {
@@ -191,7 +191,7 @@ test('settings written as JSON say so and fold under their own name', () => {
 test('the shared building blocks: one fold, finer points beside the label, cards as tall as their content', async () => {
   const panel = await source('components/Panel.svelte');
   assert.match(panel, /<Disclosure /);
-  assert.match(panel, /\.title \{\s*font-size: var\(--text-md\);/);
+  assert.match(panel, /\.title \{\s*font-size: var\(--text\);/);
   const section = await source('components/maintenance/Section.svelte');
   assert.match(section, /\.panels \{[^}]*align-items: start;/);
   assert.match(section, /h2 \{[^}]*font-size: var\(--text-lg\);/);

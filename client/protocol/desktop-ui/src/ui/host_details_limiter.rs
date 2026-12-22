@@ -8,7 +8,10 @@ use super::*;
 use nightjar_policy::http::{Feature, HostCapabilities, ServerInfo};
 
 /// The rows to show, as (English label, value), or `None` for a PC without the status.
-pub(super) fn limiter_rows(info: &ServerInfo, caps: &HostCapabilities) -> Option<Vec<(&'static str, String)>> {
+pub(super) fn limiter_rows(
+    info: &ServerInfo,
+    caps: &HostCapabilities,
+) -> Option<Vec<(&'static str, String)>> {
     if !caps.has(Feature::FrameLimiterStatus) {
         return None;
     }
@@ -19,7 +22,10 @@ pub(super) fn limiter_rows(info: &ServerInfo, caps: &HostCapabilities) -> Option
     };
     Some(vec![
         (en("Frame limiter"), on_off(info.frame_limiter_enabled)),
-        (en("Frame limiter on the virtual display"), on_off(info.virtual_display_frame_limiter_enabled)),
+        (
+            en("Frame limiter on the virtual display"),
+            on_off(info.virtual_display_frame_limiter_enabled),
+        ),
         (en("Frame limit"), limit),
     ])
 }
@@ -28,12 +34,21 @@ pub(super) fn limiter_rows(info: &ServerInfo, caps: &HostCapabilities) -> Option
 fn fps(millihz: u32) -> String {
     let text = format!("{:.3}", f64::from(millihz) / 1000.0);
     let text = text.trim_end_matches('0').trim_end_matches('.');
-    if crate::strings::current().decimal_comma() { text.replace('.', ",") } else { text.to_owned() }
+    if crate::strings::current().decimal_comma() {
+        text.replace('.', ",")
+    } else {
+        text.to_owned()
+    }
 }
 
 impl Launcher {
     /// The frame limiter section of a PC's details page.
-    pub(super) fn frame_limiter_status(&mut self, ui: &mut Ui, info: &ServerInfo, caps: &HostCapabilities) {
+    pub(super) fn frame_limiter_status(
+        &mut self,
+        ui: &mut Ui,
+        info: &ServerInfo,
+        caps: &HostCapabilities,
+    ) {
         let Some(rows) = limiter_rows(info, caps) else {
             return;
         };
@@ -55,30 +70,55 @@ pub(super) fn value_row(ui: &mut Ui, label: &str, value: &str) {
     group_row(ui, |ui| {
         let width = ui.available_width();
         let (label_font, value_font) = (semibold(text::BODY), regular(text::BODY));
-        let one_line = ui.painter().layout_no_wrap(value.to_owned(), value_font.clone(), *ON_SURFACE_VARIANT);
-        let label_w = ui.painter().layout_no_wrap(label.to_owned(), label_font.clone(), *ON_SURFACE).size().x;
+        let one_line =
+            ui.painter()
+                .layout_no_wrap(value.to_owned(), value_font.clone(), *ON_SURFACE_VARIANT);
+        let label_w = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), label_font.clone(), *ON_SURFACE)
+            .size()
+            .x;
         let value_w = one_line.size().x;
         let beside = label_w + space::M + value_w <= width || value_w <= (width - space::M) / 2.0;
         let (label_room, value_galley) = if beside {
             ((width - value_w - space::M).max(0.0), one_line)
         } else {
-            (width, ui.painter().layout(value.to_owned(), value_font, *ON_SURFACE_VARIANT, width))
+            (
+                width,
+                ui.painter()
+                    .layout(value.to_owned(), value_font, *ON_SURFACE_VARIANT, width),
+            )
         };
-        let label_galley = ui.painter().layout(label.to_owned(), label_font, *ON_SURFACE, label_room);
+        let label_galley =
+            ui.painter()
+                .layout(label.to_owned(), label_font, *ON_SURFACE, label_room);
         let (label_size, value_size) = (label_galley.size(), value_galley.size());
-        let words = if beside { label_size.y.max(value_size.y) } else { label_size.y + UNDER_GAP + value_size.y };
+        let words = if beside {
+            label_size.y.max(value_size.y)
+        } else {
+            label_size.y + UNDER_GAP + value_size.y
+        };
         let height = words.max(GROUP_ROW_H - 2.0 * 6.0);
         let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{label}: {value}")));
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Label, true, format!("{label}: {value}"))
+        });
         let middle = rect.center().y;
         let (label_at, value_at) = if beside {
-            (pos2(rect.left(), middle - label_size.y / 2.0), pos2(rect.right() - value_size.x, middle - value_size.y / 2.0))
+            (
+                pos2(rect.left(), middle - label_size.y / 2.0),
+                pos2(rect.right() - value_size.x, middle - value_size.y / 2.0),
+            )
         } else {
             let top = middle - words / 2.0;
-            (pos2(rect.left(), top), pos2(rect.left(), top + label_size.y + UNDER_GAP))
+            (
+                pos2(rect.left(), top),
+                pos2(rect.left(), top + label_size.y + UNDER_GAP),
+            )
         };
         ui.painter().galley(label_at, label_galley, *ON_SURFACE);
-        ui.painter().galley(value_at, value_galley, *ON_SURFACE_VARIANT);
+        ui.painter()
+            .galley(value_at, value_galley, *ON_SURFACE_VARIANT);
     });
 }
 
@@ -100,10 +140,21 @@ mod tests {
         let mut info = parse("<FrameLimiterSupported>1</FrameLimiterSupported>");
         assert_eq!(limiter_rows(&info, &HostCapabilities::UNKNOWN), None);
         let other = parse("");
-        assert_eq!(limiter_rows(&other, &other.capabilities), None, "an older PC shows nothing");
+        assert_eq!(
+            limiter_rows(&other, &other.capabilities),
+            None,
+            "an older PC shows nothing"
+        );
         let caps = info.capabilities.clone();
         let rows = limiter_rows(&info, &caps).unwrap();
-        assert_eq!(rows, vec![("Frame limiter", "On".to_owned()), ("Frame limiter on the virtual display", "Off".to_owned()), ("Frame limit", "119.88 fps".to_owned())]);
+        assert_eq!(
+            rows,
+            vec![
+                ("Frame limiter", "On".to_owned()),
+                ("Frame limiter on the virtual display", "Off".to_owned()),
+                ("Frame limit", "119.88 fps".to_owned())
+            ]
+        );
         info.frame_limiter_fps_limit_millihz = 0;
         assert_eq!(limiter_rows(&info, &caps).unwrap()[2].1, "None");
         assert_eq!(fps(60_000), "60");

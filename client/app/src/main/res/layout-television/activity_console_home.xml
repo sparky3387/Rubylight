@@ -35,25 +35,13 @@
             android:layout_gravity="center" android:gravity="center" android:padding="@dimen/space_xl" android:visibility="gone"
             android:text="@string/library_no_matches" android:textAppearance="@style/TextAppearance.Nightjar.Body"
             android:textColor="?attr/colorOnSurfaceVariant" />
-        <LinearLayout android:id="@+id/console_empty" android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_gravity="center" android:orientation="vertical" android:gravity="center_horizontal"
-            android:padding="@dimen/space_xl" android:visibility="gone" android:clipChildren="false" android:clipToPadding="false">
-            <TextView android:id="@+id/console_empty_title" android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:gravity="center" android:text="@string/console_empty_title"
-                android:textAppearance="@style/TextAppearance.Nightjar.ScreenTitle" />
-            <TextView android:id="@+id/console_empty_body" android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_m" android:gravity="center" android:text="@string/console_empty_body"
-                android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurfaceVariant" />
-            <com.limelight.ui.GlassButton android:id="@+id/console_empty_hosts" style="@style/Widget.Nightjar.Glass.Play"
-                android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_xl"
-                android:text="@string/console_empty_open_hosts" app:icon="@drawable/ic_glass_pcs" />
-            <com.limelight.ui.GlassButton android:id="@+id/console_empty_add" style="@style/Widget.Nightjar.Glass.Link"
-                android:layout_width="wrap_content" android:layout_height="wrap_content"
-                android:layout_marginTop="@dimen/space_s"
-                android:text="@string/title_add_pc" />
+        <LinearLayout android:id="@+id/console_empty" android:layout_width="match_parent" android:layout_height="match_parent"
+            android:orientation="vertical" android:clipChildren="false" android:clipToPadding="false" android:visibility="gone">
+            <include layout="@layout/view_library_recovery" />
         </LinearLayout>
     </FrameLayout>
+    <include layout="@layout/view_home_work" />
+    <include layout="@layout/view_home_destinations" />
     <include android:id="@+id/console_toolbar" layout="@layout/view_top_app_bar" android:visibility="gone" />
     <ProgressBar android:id="@+id/console_loading" style="?android:attr/progressBarStyleHorizontal"
         android:layout_width="match_parent" android:layout_height="3dp" android:indeterminate="true" />

@@ -28,6 +28,7 @@ import com.google.android.material.chip.Chip;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.slider.Slider;
 import com.limelight.R;
+import com.limelight.ui.Motion;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -54,13 +55,13 @@ final class PadEditorPanel {
     private final float density;
     private final PadStudioInspector inspector;
     private PadCustomInspector customInspector;
-    private final View panel, tray, sizeRow, opacityRow, controlSection, pointerMode, mouseCard, cameraCard, thisGame;
-    private final MaterialSwitch thisController, autoHideDesktop;
+    private final View panel, modeCapsule, tray, sizeRow, opacityRow, controlSection, pointerMode, mouseCard, cameraCard, thisGame;
+    private final MaterialSwitch thisController, autoHideDesktop, dragAimSwitch;
     /** The Touch area row (#172): its slider in percent of the box, and the value at its end. */
     private final View reachRow;
     private final Slider reach;
     private final TextView reachText;
-    private boolean settingReach;
+    private boolean settingReach, settingDragAim;
     private final LinearLayout layoutSection, options, addSection;
     private final TextView selection, sizeText, opacityText, hint;
     private final MaterialButton hide, split, join, hapticsButton;
@@ -99,13 +100,26 @@ final class PadEditorPanel {
         this.density = density;
         // Its surface is baked into the layout: an opaque fill and a rim, nothing that blurs or shades the stream.
         panel = LayoutInflater.from(context).inflate(R.layout.pad_editor_panel, editor, false);
-        inspector = new PadStudioInspector(panel, editor, this);
+        modeCapsule = LayoutInflater.from(context).inflate(R.layout.pad_editor_mode_capsule, editor, false);
+        inspector = new PadStudioInspector(panel, modeCapsule, editor, this);
         editor.addView(panel, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        FrameLayout.LayoutParams capsuleParams = new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
+        capsuleParams.bottomMargin = Math.round(10 * density);
+        editor.addView(modeCapsule, capsuleParams);
         panel.findViewById(R.id.pad_editor_grip).setOnTouchListener((grip, event) -> dragPanel(event));
         // A panel that grows or shrinks (the picked control's rows), or a surface that turns or folds, keeps a
         // placed panel whole on the surface.
-        panel.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> showPlacedPanel());
+        panel.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (panelPlaced) showPlacedPanel();
+            else if (editor.hasSelection() && (r - l != or - ol || b - t != ob - ot)) {
+                // Picking a control can turn the small bar into a tall inspector. Recheck its
+                // measured size, even with motion disabled and no transition-end callback.
+                panel.post(this::keepClear);
+            }
+        });
         int[] placed = editor.panelPosition();
         if (placed != null) placePanel(placed[0], placed[1]);
         tray = panel.findViewById(R.id.pad_editor_scroll);
@@ -136,6 +150,10 @@ final class PadEditorPanel {
             if (sel == null) return;
             editor.showSubDialog(PadStylePickers.createHapticDialog(
                     context, editor.draft().spec(sel).haptic, editor::setSelectedControlHaptic));
+        });
+        dragAimSwitch = panel.findViewById(R.id.pad_editor_drag_aim);
+        dragAimSwitch.setOnCheckedChangeListener((button, checked) -> {
+            if (!settingDragAim) editor.setSelectedControlDragAim(checked);
         });
         hint = panel.findViewById(R.id.pad_editor_hint);
         opacity = panel.findViewById(R.id.pad_editor_opacity);
@@ -189,7 +207,7 @@ final class PadEditorPanel {
     }
 
     void animateEntrance() {
-        if (!PadEditor.transitions) return;
+        if (!PadEditor.transitions || Motion.reduced(context)) return;
         // The dimmed surface and the panel come in quickly rather than at once.
         surface.setAlpha(0);
         surface.animate().alpha(1).setDuration(PANEL_MS).setInterpolator(EASE).start();
@@ -197,6 +215,8 @@ final class PadEditorPanel {
         panel.setScaleX(.96f);
         panel.setScaleY(.96f);
         panel.animate().alpha(1).scaleX(1).scaleY(1).setDuration(PANEL_MS).setInterpolator(EASE).start();
+        modeCapsule.setAlpha(0);
+        modeCapsule.animate().alpha(1).setDuration(PANEL_MS).setInterpolator(EASE).start();
     }
 
     /**
@@ -207,11 +227,13 @@ final class PadEditorPanel {
         if (back == steppedBack) return;
         steppedBack = back;
         float alpha = back ? STEPPED_BACK : 1;
-        if (!PadEditor.transitions) {
+        if (!PadEditor.transitions || Motion.reduced(context)) {
             panel.setAlpha(alpha);
+            modeCapsule.setAlpha(alpha);
             return;
         }
         panel.animate().alpha(alpha).setDuration(PANEL_MS / 2).setInterpolator(EASE).start();
+        modeCapsule.animate().alpha(alpha).setDuration(PANEL_MS / 2).setInterpolator(EASE).start();
     }
 
     /** The Add tile for {@code control}, or null when the layout shows it; for tests. */
@@ -226,15 +248,15 @@ final class PadEditorPanel {
         // As wide as its bar on one row where the surface has the room, else with the tools above the actions and
         // never wider than a phone in portrait leaves room for. A short surface (a phone in landscape) gets a lower
         // tray without the hint, so it covers fewer controls.
-        boolean shortSurface = h < SHORT_SURFACE_DP * density, oneRow = PadStudioInspector.oneRow(w, density);
-        int width = PadStudioInspector.width(w, density);
+        boolean shortSurface = h < SHORT_SURFACE_DP * density, oneRow = inspector.oneRow(w, density);
+        int width = inspector.width(w, density);
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) panel.getLayoutParams();
         if (params.width != width || oneRow != this.oneRow || shortSurface != this.shortSurface) {
             params.width = width;
             editor.post(() -> {
                 this.oneRow = oneRow;
                 this.shortSurface = shortSurface;
-                inspector.arrange(oneRow);
+                inspector.arrange(oneRow, width);
                 update();
                 panel.setLayoutParams(params);
                 keepClear();
@@ -252,6 +274,14 @@ final class PadEditorPanel {
             });
         } else {
             editor.post(this::showPlacedPanel);
+        }
+        // Keep the bottom mode capsule in the open center bay: flush bottom-center in landscape,
+        // lifted above the lower stick/D-pad row in portrait so it never covers controls.
+        int desiredBottomMargin = h > w ? Math.round(h * 0.21f) : Math.round(10 * density);
+        FrameLayout.LayoutParams capParams = (FrameLayout.LayoutParams) modeCapsule.getLayoutParams();
+        if (capParams != null && capParams.bottomMargin != desiredBottomMargin) {
+            capParams.bottomMargin = desiredBottomMargin;
+            editor.post(() -> modeCapsule.setLayoutParams(capParams));
         }
     }
 
@@ -357,7 +387,7 @@ final class PadEditorPanel {
      * its new place; once played, the panel moves out of the picked control's way.
      */
     void transition() {
-        if (!PadEditor.transitions || !editor.isLaidOut()) return;
+        if (!PadEditor.transitions || !editor.isLaidOut() || Motion.reduced(context)) return;
         TransitionSet set = new TransitionSet().setOrdering(TransitionSet.ORDERING_TOGETHER)
                 .addTransition(new Fade()).addTransition(new ChangeBounds());
         set.setDuration(PANEL_MS);
@@ -370,22 +400,36 @@ final class PadEditorPanel {
     /** Moves the panel to the other half when the picked control sits under it, until the player places it. */
     void keepClear() {
         PadLayout.Control selected = editor.selected();
-        if ((selected == null && !editor.hasSelection()) || panel.getWidth() == 0 || panelPlaced) return;
+        if (!editor.hasSelection() || panel.getWidth() == 0 || panelPlaced || steppedBack) return;
         float[] box = selected != null
                 ? editor.draft().bounds(selected, editor.getWidth(), editor.getHeight(), density, new float[4])
                 : PadCustomInspector.selectedBox(editor, editor.getWidth(), editor.getHeight(), density, new float[4]);
         if (box == null) return;
         RectF control = new RectF(box[0], box[1], box[0] + box[2], box[1] + box[3]);
+        // Include the corner handles in the clearance, not just the visible control.
+        float gap = (PadEditorSurface.OUTLINE_DP + 3) * density;
+        control.inset(-gap, -gap);
         RectF under = new RectF(panel.getLeft(), panel.getTop(), panel.getRight(), panel.getBottom());
         if (!RectF.intersects(control, under)) return;
         FrameLayout.LayoutParams params = (FrameLayout.LayoutParams) panel.getLayoutParams();
-        boolean controlHigh = control.centerY() < editor.getHeight() / 2f;
-        int gravity = Gravity.CENTER_HORIZONTAL | (controlHigh ? Gravity.BOTTOM : Gravity.TOP);
-        int margin = Math.round(16 * density);
-        if (params.gravity == gravity && params.topMargin == margin && params.bottomMargin == margin) return;
+        // On a landscape phone even a top-aligned tray can cover the bottom controls. Pick
+        // the roomier axis, comparing how much of the control would still be under the dock.
+        float horizontal = Math.max(control.left, editor.getWidth() - control.right) - panel.getWidth();
+        float vertical = Math.max(control.top, editor.getHeight() - control.bottom) - panel.getHeight();
+        boolean side = horizontal / control.width() > vertical / control.height();
+        boolean right = control.centerX() < editor.getWidth() / 2f;
+        boolean bottom = control.centerY() < editor.getHeight() / 2f;
+        boolean rtl = editor.getLayoutDirection() == View.LAYOUT_DIRECTION_RTL;
+        int sideVertical = shortSurface ? Gravity.TOP : Gravity.CENTER_VERTICAL;
+        int gravity = side ? sideVertical | (right != rtl ? Gravity.END : Gravity.START)
+                : Gravity.CENTER_HORIZONTAL | (bottom ? Gravity.BOTTOM : Gravity.TOP);
+        int margin = Math.max(0, (int) Math.min(16 * density, side ? horizontal : vertical));
+        int x = side ? margin : 0, y = side ? (shortSurface ? Math.round(8 * density) : 0) : margin;
+        if (params.gravity == gravity && params.topMargin == y && params.leftMargin == x) return;
         transition();
         params.gravity = gravity;
-        params.topMargin = params.bottomMargin = margin;
+        params.leftMargin = params.rightMargin = x;
+        params.topMargin = params.bottomMargin = y;
         panel.setLayoutParams(params);
     }
 
@@ -423,12 +467,14 @@ final class PadEditorPanel {
         settingReach = false;
         reachText.setText(percent(Math.round(reach.getValue())));
         // The tray shows the picked control, or with none one of the layout's trays: the Add tiles, or every
-        // control's size and opacity with the glyphs and the game. With neither the dock is its bar alone.
-        boolean picked = selected != null || selectedZone != null || selectedButton != null;
-        if (picked) inspector.picked();
+        // control's size and opacity with the glyphs and the game. With neither (or during Live Test Mode)
+        // the dock is its bar alone.
+        boolean testing = editor.isTestMode();
+        boolean picked = !testing && (selected != null || selectedZone != null || selectedButton != null);
+        if (picked || testing) inspector.picked();
         inspector.update(updateAdd());
-        boolean adding = !picked && inspector.tray() == PadStudioInspector.ADD;
-        boolean more = !picked && inspector.tray() == PadStudioInspector.MORE;
+        boolean adding = !testing && !picked && inspector.tray() == PadStudioInspector.ADD;
+        boolean more = !testing && !picked && inspector.tray() == PadStudioInspector.MORE;
         tray.setVisibility(picked || adding || more ? View.VISIBLE : View.GONE);
         sizeRow.setVisibility(picked || more ? View.VISIBLE : View.GONE);
         opacityRow.setVisibility(selected != null || more ? View.VISIBLE : View.GONE);
@@ -452,6 +498,13 @@ final class PadEditorPanel {
             hapticsButton.setText(hs == null || hs.isDefault()
                     ? context.getString(R.string.pad_haptic_title)
                     : context.getString(R.string.pad_haptic_title) + ": " + PadStylePickers.hapticSummary(context, hs));
+        }
+        boolean canDragAim = selected != null && selected.supportsDragAim();
+        dragAimSwitch.setVisibility(canDragAim ? View.VISIBLE : View.GONE);
+        if (canDragAim) {
+            settingDragAim = true;
+            dragAimSwitch.setChecked(spec.dragAim);
+            settingDragAim = false;
         }
         boolean pointerPad = selected == PadLayout.Control.POINTER_PAD;
         pointerMode.setVisibility(pointerPad ? View.VISIBLE : View.GONE);
@@ -597,8 +650,15 @@ final class PadEditorPanel {
      * Lays its children out in rows, as many to a row as fit, {@code across} apart in a row and {@code down} between
      * rows; it is as wide as its widest row unless told otherwise, so a flow of flows wraps each in turn.
      */
-    static final class TileFlow extends ViewGroup {
+    public static final class TileFlow extends ViewGroup {
         private final int across, down;
+
+        /** Selected control actions. Long labels can move to the next row without squeezing their neighbours. */
+        public TileFlow(Context context, android.util.AttributeSet attrs) {
+            super(context, attrs);
+            across = getResources().getDimensionPixelSize(R.dimen.space_xs);
+            down = 0;
+        }
 
         TileFlow(Context context, int across, int down) {
             super(context);
@@ -640,7 +700,8 @@ final class PadEditorPanel {
                     y += row + down;
                     row = 0;
                 }
-                child.layout(x, y, x + w, y + h);
+                int left = getLayoutDirection() == LAYOUT_DIRECTION_RTL ? width - x - w : x;
+                child.layout(left, y, left + w, y + h);
                 x += w + across;
                 row = Math.max(row, h);
             }

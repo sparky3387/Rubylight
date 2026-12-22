@@ -1,27 +1,32 @@
 //! Named streaming presets over existing host settings: Lowest latency,
-//! Balanced and Reference quality. The table is `stream_presets.json`, which
-//! the web console reads too, so the console and the host cannot disagree.
+//! Balanced, Reference quality and Workstation. The table is
+//! `stream_presets.json`, which the web console reads too, so the console and
+//! the host cannot disagree.
 //!
-//! A preset only fills in the settings it covers that nobody set. A value
-//! set in `sunshine.conf`, in a device's overrides or in an app's overrides
-//! always wins, so the preset is a set of defaults, not a lock. A device or
-//! an app can name its own preset (`stream_preset` in its overrides); the
-//! most specific name (app, then device, then host) is the one that fills
-//! the covered settings left unset by all three layers.
+//! A preset fills only settings left unset by the host, device and app.
+//! A device or app can choose its own preset. The most specific name wins
+//! (app, then device, then host), and explicit settings always take priority.
 //!
-//! Every value is one an existing setting already takes. Most are measured
-//! in `rust/PERFORMANCE.md` or `rust/PERFORMANCE_WORK.md`, which the table's
-//! `evidence` field names. NVENC's split-frame mode is also set from NVIDIA's
-//! documented behaviour and other hosts' defaults; Rubylight has no NVIDIA
-//! hardware measurement for it. Balanced sets nothing: it is today's
-//! defaults. The only encoder knob a preset adds is that split mode; AMF
-//! decides split through `amd_split_frame`. Pre-analysis, quality presets,
-//! quality rate-control modes and the high-motion boost stay out of Reference
-//! quality because the measurements show no consistent picture gain for their
-//! encode time. Packed 4:4:4 is no Reference default either: on text and UI
-//! fixtures it adds 1.2 to 2.0 ms of encode time on the RX 7900 XT
-//! (`rust/PERFORMANCE.md`, "November 1: packed 4:4:4 as the Reference
-//! default").
+//! The selected preset supplies these defaults and pipeline limits:
+//! - `lowest_latency` caps every frame (recovery keyframes included) to one
+//!   frame's bitrate budget, disables NVENC multipass and spatial AQ, enables
+//!   NVENC split-frame encoding, and caps D3D12/PyroWave pipeline depth to 1.
+//! - `balanced` keeps today's defaults and enables the automatic pace-based
+//!   AMF frame cap (`encoder_policy::amf_frame_cap_automatic`).
+//! - `reference` removes the AMF recovery-keyframe size limit and loosens
+//!   NVENC's VBV budget to five frames while keeping rate control and quality
+//!   presets at defaults.
+//! - `workstation` keeps encoder quality presets at defaults and disables the
+//!   automatic gaming pace-based frame cap, keeping a two-frame AMF budget.
+//!
+//! Every covered value in `stream_presets.json` is one an existing setting
+//! already takes. The evidence field cites AMF measurements or the NVENC guide.
+//! Pre-analysis, quality presets, quality rate-control modes and the
+//! high-motion boost stay out of Reference quality and Workstation because the
+//! measurements show no consistent picture gain for their encode time. Packed
+//! 4:4:4 is not a preset default either: on text and UI fixtures it adds 1.2
+//! to 2.0 ms of encode time on the RX 7900 XT (`rust/PERFORMANCE.md`,
+//! "November 1: packed 4:4:4 as the Reference default").
 use butterpollo_config::config::Config;
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::OnceLock};
@@ -96,6 +101,16 @@ pub fn fill(config: &mut Config) {
     }
 }
 
+/// Comma-separated list of valid preset ids derived from [`table`].
+pub fn valid_names_list() -> String {
+    table()
+        .presets
+        .iter()
+        .map(|preset| preset.id.as_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Check the `stream_preset` of a device's or an app's overrides before they
 /// are saved, as the host's own setting is: it must be a preset name, empty
 /// (no preset of its own) or null (clears it). Anything else, including a
@@ -107,7 +122,7 @@ pub fn check_overrides(overrides: &serde_json::Value) -> anyhow::Result<()> {
     match value {
         serde_json::Value::Null => Ok(()),
         serde_json::Value::String(name) if name.is_empty() || valid(name) => Ok(()),
-        _ => anyhow::bail!("stream_preset must be lowest_latency, balanced or reference"),
+        _ => anyhow::bail!("stream_preset must be one of: {}", valid_names_list()),
     }
 }
 

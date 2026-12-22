@@ -4,11 +4,11 @@
 
 use std::io::BufRead;
 use std::path::PathBuf;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{Receiver, channel};
 
 use super::*;
 use crate::hosts::Waker;
-use crate::ui::demo::{parse, Step};
+use crate::ui::demo::{Step, parse};
 
 pub struct Driver {
     steps: Receiver<String>,
@@ -89,7 +89,10 @@ impl App {
                     }
                     self.hosts.list = all;
                 }
-                if matches!(page, crate::ui::demo::Page::FirstRun | crate::ui::demo::Page::FirstRunFound) {
+                if matches!(
+                    page,
+                    crate::ui::demo::Page::FirstRun | crate::ui::demo::Page::FirstRunFound
+                ) {
                     let mut all = std::mem::take(&mut self.hosts.list);
                     if page == crate::ui::demo::Page::FirstRunFound {
                         self.hosts.list.push(all.remove(3));
@@ -113,7 +116,12 @@ impl App {
                 let pos = egui::pos2(x, y);
                 self.gui.push(egui::Event::PointerMoved(pos));
                 for pressed in [true, false] {
-                    self.gui.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE });
+                    self.gui.push(egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    });
                 }
             }
             Step::Wheel(delta) => self.demo_wheel(delta),
@@ -140,6 +148,35 @@ impl App {
                 self.window_changed = true;
             }
             Step::Contrast(on) => self.launcher.settings.high_contrast = on,
+            Step::WorkOffer(on) => {
+                // Supply the same two pieces of evidence as a poll. The normal
+                // live projection still decides whether to expose the tab.
+                let Some(host) = self
+                    .hosts
+                    .list
+                    .iter_mut()
+                    .find(|pc| pc.record.unique_id == "demo-Living Room PC")
+                else {
+                    return;
+                };
+                let Some(info) = host.info.as_mut() else {
+                    return;
+                };
+                let features = if on {
+                    vec!["workstation.workspaces.v1"]
+                } else {
+                    Vec::new()
+                };
+                let native: nightjar_policy::http::NativeCapabilities = serde_json::from_value(serde_json::json!({
+                    "api_version": 1,
+                    "host": { "name": host.record.name, "version": "8", "unique_id": host.record.unique_id },
+                    "features": features,
+                    "permissions": { "list": true, "view": true, "launch": true, "host_control": false }
+                })).expect("demo workspace capabilities");
+                info.capabilities = info.capabilities.with_native(&native);
+                host.native.work_offered = native.offers_workstation_workspaces();
+                host.native.capabilities = Some(native);
+            }
             Step::Input(source) => self.launcher.input_source = source,
             Step::Stats(path) => {
                 if let Err(e) = std::fs::write(&path, format!("presents={}\n", self.demo.presents))
@@ -148,7 +185,8 @@ impl App {
                 }
             }
             Step::Setting(key, value) => {
-                let mut values = serde_json::to_value(&self.launcher.settings).expect("settings serialize");
+                let mut values =
+                    serde_json::to_value(&self.launcher.settings).expect("settings serialize");
                 values[key.as_str()] = value;
                 match serde_json::from_value(values) {
                     Ok(settings) => self.launcher.settings = settings,
@@ -162,7 +200,9 @@ impl App {
                 });
                 match first {
                     Some((host, app)) => self.launch_ready(host, app, false, LaunchKind::Stream),
-                    None => eprintln!("nightjar: demo driver: no PC has a game list to launch from"),
+                    None => {
+                        eprintln!("nightjar: demo driver: no PC has a game list to launch from")
+                    }
                 }
             }
             Step::Quit => self.running = false,

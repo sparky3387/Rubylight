@@ -39,7 +39,7 @@ fn with_nucleus(s: &Setup) -> (Arc<fake::Pc>, u32) {
 
 /// Another paired device allowed to join co-op sessions.
 fn device(f: &Fixture, uuid: &str) -> Connection {
-    let identity = Identity::generate().unwrap();
+    let identity = unused_test_identity(&f.host);
     let mut client = Client {
         name: uuid.into(),
         cert: identity.certificate.clone(),

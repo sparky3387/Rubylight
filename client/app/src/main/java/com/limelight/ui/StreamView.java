@@ -17,6 +17,10 @@ import android.view.inputmethod.InputConnection;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.FrameLayout;
 
+/**
+ * Container hosting the stream {@link SurfaceView} or {@link TextureView}, managing video
+ * scaling, picture offset, keyboard pan, and soft-keyboard IME input.
+ */
 public class StreamView extends FrameLayout {
     private final VideoScaling scaling = new VideoScaling();
     private int scalingMode = VideoScaling.STRETCH, alignment = VideoScaling.CENTER;

@@ -106,9 +106,16 @@ pub(crate) fn dolby_codecs_probed(directory: &Path, channels: u8) -> Option<u8> 
     })
 }
 
+/// Maximum channel count supported by FFmpeg's built-in AC3 and E-AC3 encoders (5.1).
+/// Probing FFmpeg for 7.1 E-AC3 always fails with `Invalid argument (-22)` (#299).
+const FFMPEG_DOLBY_MAX_CHANNELS: u8 = 6;
+
 /// The AC3 and E-AC3 bits that fit `channels` and `opens`, or `None` when `opens` doesn't know.
 fn dolby_bits(channels: u8, mut opens: impl FnMut(Codec) -> Option<bool>) -> Option<u8> {
     use rubylight_protocol::audio_ext::{CODEC_AC3, CODEC_EAC3, channels_fit};
+    if channels > FFMPEG_DOLBY_MAX_CHANNELS {
+        return Some(0);
+    }
     let mut bits = 0;
     for (bit, codec) in [(CODEC_AC3, Codec::Ac3), (CODEC_EAC3, Codec::Eac3)] {
         if channels_fit(bit, channels) && opens(codec)? {
@@ -196,7 +203,7 @@ pub(super) enum AudioEncoder {
 
 impl AudioEncoder {
     /// The passthrough encoder for `codec` (chunked high quality); Opus is opened by `open_audio_encoder`.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn passthrough(
         directory: &Path,
         codec: Codec,
@@ -321,6 +328,10 @@ fn check(directory: &Path, bits: u8, channels: u8) -> Result<()> {
     let codec = Codec::from_announce(bits, channels)?;
     match codec {
         Codec::Opus | Codec::Pcm => Ok(()),
+        Codec::Ac3 | Codec::Eac3 if channels > FFMPEG_DOLBY_MAX_CHANNELS => bail!(
+            "this host cannot encode {} for {channels} audio channels: FFmpeg's encoder supports at most {FFMPEG_DOLBY_MAX_CHANNELS} channels",
+            codec.name()
+        ),
         Codec::Ac3 | Codec::Eac3 => dolby_ready(directory, codec, channels).with_context(|| {
             format!(
                 "this host cannot encode {} for {channels} audio channels",

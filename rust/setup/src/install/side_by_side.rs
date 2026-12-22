@@ -25,13 +25,14 @@ pub(super) fn mib_port(raw: u32) -> u16 {
     u16::from_be(raw as u16)
 }
 
-/// Checks whether a packed Windows MIB table buffer (`dwNumEntries` followed by
-/// `table: [R; ...]`) contains a row whose local port equals `port`.
-pub(super) fn table_bytes_hold_port<T, R>(
+/// Visits every local port in a packed Windows MIB table buffer
+/// (`dwNumEntries` followed by `table: [R; ...]`), returning `true` early if
+/// `visit(port)` returns `true`.
+fn table_bytes_for_each_port<T, R>(
     buf: &[u32],
     rows_offset: usize,
     row_port: impl Fn(&R) -> u32,
-    port: u16,
+    mut visit: impl FnMut(u16) -> bool,
 ) -> bool {
     const {
         assert!(std::mem::align_of::<T>() <= std::mem::align_of::<u32>());
@@ -56,7 +57,19 @@ pub(super) fn table_bytes_hold_port<T, R>(
         let base = (buf.as_ptr().cast::<u8>()).add(rows_offset).cast::<R>();
         std::slice::from_raw_parts(base, count)
     };
-    rows.iter().any(|row| mib_port(row_port(row)) == port)
+    rows.iter().any(|row| visit(mib_port(row_port(row))))
+}
+
+/// Checks whether a packed Windows MIB table buffer (`dwNumEntries` followed by
+/// `table: [R; ...]`) contains a row whose local port equals `port`.
+#[cfg(test)]
+pub(super) fn table_bytes_hold_port<T, R>(
+    buf: &[u32],
+    rows_offset: usize,
+    row_port: impl Fn(&R) -> u32,
+    port: u16,
+) -> bool {
+    table_bytes_for_each_port::<T, R>(buf, rows_offset, row_port, |found| found == port)
 }
 
 fn query_mib_table(
@@ -87,13 +100,55 @@ fn query_mib_table(
     None
 }
 
-/// Whether Windows's active IPv4/IPv6 TCP or UDP tables list `port` on any local
-/// address (wildcard, LAN IP, or loopback) without opening a wildcard listener.
-///
-/// `iphlpapi.dll` is loaded from System32 at run time: as a static import,
-/// Windows would look for it beside setup.exe first (in Downloads) because it
-/// is not a KnownDLL.
-pub(super) fn table_holds_port(port: u16) -> bool {
+#[derive(Default)]
+enum HeldScope {
+    #[default]
+    Inactive,
+    Pending,
+    Cached(std::collections::HashSet<u16>),
+}
+
+std::thread_local! {
+    // Scoped lazy snapshot used during `pick_base_port` / `prepare_side_by_side_profile` so a
+    // caller passing `port_free` loads `iphlpapi.dll` and dumps the 4 MIB tables once instead of
+    // up to 246 times, without staling direct `table_holds_port` / `port_free` probes.
+    static HELD_PORTS_SCOPE: std::cell::RefCell<HeldScope> =
+        const { std::cell::RefCell::new(HeldScope::Inactive) };
+}
+
+struct HeldPortsGuard {
+    armed: bool,
+}
+
+impl HeldPortsGuard {
+    fn enter() -> Self {
+        let armed = HELD_PORTS_SCOPE.with(|scope| {
+            let mut scope = scope.borrow_mut();
+            if matches!(*scope, HeldScope::Inactive) {
+                *scope = HeldScope::Pending;
+                true
+            } else {
+                false
+            }
+        });
+        Self { armed }
+    }
+}
+
+impl Drop for HeldPortsGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            HELD_PORTS_SCOPE.with(|scope| {
+                *scope.borrow_mut() = HeldScope::Inactive;
+            });
+        }
+    }
+}
+
+/// Loads `iphlpapi.dll` once from System32, queries the IPv4/IPv6 TCP/UDP
+/// kernel tables, and yields every bound local port to `visit` until `visit`
+/// returns `true`.
+fn visit_mib_ports(mut visit: impl FnMut(u16) -> bool) -> bool {
     use windows::{
         Win32::{
             Foundation::FreeLibrary,
@@ -120,7 +175,7 @@ pub(super) fn table_holds_port(port: u16) -> bool {
     }) else {
         return false;
     };
-    let held = (|| -> bool {
+    let stopped = (|| -> bool {
         // SAFETY: `library` is a live handle to System32\iphlpapi.dll until `FreeLibrary` below.
         let (Some(tcp_proc), Some(udp_proc)) = (unsafe {
             (
@@ -148,11 +203,11 @@ pub(super) fn table_holds_port(port: u16) -> bool {
             }
         })
         .is_some_and(|buf| {
-            table_bytes_hold_port::<MIB_TCPTABLE, MIB_TCPROW_LH>(
+            table_bytes_for_each_port::<MIB_TCPTABLE, MIB_TCPROW_LH>(
                 &buf,
                 std::mem::offset_of!(MIB_TCPTABLE, table),
                 |row| row.dwLocalPort,
-                port,
+                &mut visit,
             )
         });
         if v4_tcp {
@@ -172,11 +227,11 @@ pub(super) fn table_holds_port(port: u16) -> bool {
             }
         })
         .is_some_and(|buf| {
-            table_bytes_hold_port::<MIB_TCP6TABLE_OWNER_PID, MIB_TCP6ROW_OWNER_PID>(
+            table_bytes_for_each_port::<MIB_TCP6TABLE_OWNER_PID, MIB_TCP6ROW_OWNER_PID>(
                 &buf,
                 std::mem::offset_of!(MIB_TCP6TABLE_OWNER_PID, table),
                 |row| row.dwLocalPort,
-                port,
+                &mut visit,
             )
         });
         if v6_tcp {
@@ -196,11 +251,11 @@ pub(super) fn table_holds_port(port: u16) -> bool {
             }
         })
         .is_some_and(|buf| {
-            table_bytes_hold_port::<MIB_UDPTABLE, MIB_UDPROW>(
+            table_bytes_for_each_port::<MIB_UDPTABLE, MIB_UDPROW>(
                 &buf,
                 std::mem::offset_of!(MIB_UDPTABLE, table),
                 |row| row.dwLocalPort,
-                port,
+                &mut visit,
             )
         });
         if v4_udp {
@@ -220,17 +275,50 @@ pub(super) fn table_holds_port(port: u16) -> bool {
             }
         })
         .is_some_and(|buf| {
-            table_bytes_hold_port::<MIB_UDP6TABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID>(
+            table_bytes_for_each_port::<MIB_UDP6TABLE_OWNER_PID, MIB_UDP6ROW_OWNER_PID>(
                 &buf,
                 std::mem::offset_of!(MIB_UDP6TABLE_OWNER_PID, table),
                 |row| row.dwLocalPort,
-                port,
+                &mut visit,
             )
         })
     })();
     // SAFETY: `library` was returned by `LoadLibraryExW` above and is no longer referenced.
     let _ = unsafe { FreeLibrary(library) };
+    stopped
+}
+
+/// Snapshots every local port currently bound across Windows's IPv4/IPv6 TCP and
+/// UDP kernel tables with one `iphlpapi.dll` load.
+pub(super) fn held_ports() -> std::collections::HashSet<u16> {
+    let mut held = std::collections::HashSet::new();
+    visit_mib_ports(|port| {
+        held.insert(port);
+        false
+    });
     held
+}
+
+/// Whether Windows's active IPv4/IPv6 TCP or UDP tables list `port` on any local
+/// address (wildcard, LAN IP, or loopback) without opening a wildcard listener.
+///
+/// `iphlpapi.dll` is loaded from System32 at run time: as a static import,
+/// Windows would look for it beside setup.exe first (in Downloads) because it
+/// is not a KnownDLL.
+pub(super) fn table_holds_port(port: u16) -> bool {
+    HELD_PORTS_SCOPE.with(|scope| {
+        let mut scope = scope.borrow_mut();
+        match &mut *scope {
+            HeldScope::Inactive => visit_mib_ports(|found| found == port),
+            HeldScope::Pending => {
+                let snapshot = held_ports();
+                let found = snapshot.contains(&port);
+                *scope = HeldScope::Cached(snapshot);
+                found
+            }
+            HeldScope::Cached(snapshot) => snapshot.contains(&port),
+        }
+    })
 }
 
 /// Whether no program holds `port`, on TCP or UDP. Queries Windows's TCP/UDP
@@ -253,6 +341,7 @@ pub(super) fn port_free(port: u16) -> bool {
 }
 /// The first base port whose whole range is free.
 pub(super) fn pick_base_port(free: impl Fn(u16) -> bool) -> Result<u16> {
+    let _scope = HeldPortsGuard::enter();
     SIDE_BY_SIDE_PORTS
         .into_iter()
         .find(|&base| ports_of(base).all(&free))
@@ -294,6 +383,7 @@ pub(super) fn prepare_side_by_side_profile(
     free: impl Fn(u16) -> bool,
     moved: &mut Option<PathBuf>,
 ) -> Result<bool> {
+    let _scope = HeldPortsGuard::enter();
     let empty = profile_empty(profile)?;
     if !empty && (installed || profile.join(SIDE_BY_SIDE_MARK).is_file()) {
         if !installed {
@@ -455,10 +545,10 @@ pub(crate) fn streaming(profile: &Path) -> bool {
 }
 /// Refuse to stop a host that reports a stream, a queued launch or a running
 /// app, unless the user chose to end them (`end_streams`). A host that cannot
-/// say is stopped as before: none is running (Windows refuses a closed
-/// loopback port only after about two seconds), it is Vibepollo, Apollo or
-/// Sunshine, or it was asked on a LAN bind_address, where a Rust host leaves
-/// its counts blank.
+/// say is stopped as before only when it does not identify as a Rust host:
+/// none is running (Windows refuses a closed loopback port only after about
+/// two seconds), or it is Vibepollo, Apollo or Sunshine. A Rust host whose
+/// counts are blank (a LAN bind_address) may be streaming and is refused.
 pub(crate) fn ensure_idle(address: SocketAddr, end_streams: bool) -> Result<()> {
     match serverinfo(address) {
         Ok(response) => match check_idle(&response) {
@@ -492,6 +582,26 @@ pub(super) fn serverinfo(address: SocketAddr) -> std::io::Result<String> {
     Ok(String::from_utf8_lossy(&response).into_owned())
 }
 
+/// Whether a serverinfo answer identifies a Rust host (as opposed to a
+/// Vibepollo, Apollo or Sunshine host, which cannot report stream counts).
+pub(crate) fn is_rust_host(response: &str) -> bool {
+    response.contains("<RustHostVersion>")
+}
+/// The version a Rust host reports in serverinfo, if it reports one.
+pub(crate) fn rust_host_version_in(response: &str) -> Option<String> {
+    response
+        .split_once("<RustHostVersion>")
+        .and_then(|(_, version)| version.split_once("</RustHostVersion>"))
+        .map(|(version, _)| version.trim().to_owned())
+        .filter(|version| !version.is_empty())
+}
+/// The running host's reported version at `profile`'s address, if it answers
+/// as a Rust host.
+pub(crate) fn rust_host_version(profile: &Path) -> Option<String> {
+    serverinfo(probe(profile))
+        .ok()
+        .and_then(|response| rust_host_version_in(&response))
+}
 pub(super) const IDLE_FIELDS: [&str; 3] = [
     "RustHostSessionCount",
     "RustHostPendingSessionCount",
@@ -503,13 +613,32 @@ pub(super) fn host_count(response: &str, field: &str) -> Option<u32> {
         .and_then(|(_, value)| value.split_once(&format!("</{field}>")))
         .and_then(|(value, _)| value.trim().parse::<u32>().ok())
 }
-pub(super) fn check_idle(response: &str) -> Result<()> {
+fn check_nonzero_counts(response: &str) -> Result<()> {
     for field in IDLE_FIELDS {
         if host_count(response, field).is_some_and(|count| count != 0) {
             bail!(
                 "Disconnect all streams and close games started from Moonlight before installing, then run setup again. Nothing has been changed."
             );
         }
+    }
+    Ok(())
+}
+fn missing_idle_count(response: &str) -> bool {
+    IDLE_FIELDS
+        .iter()
+        .any(|field| host_count(response, field).is_none())
+}
+pub(super) fn check_idle(response: &str) -> Result<()> {
+    check_nonzero_counts(response)?;
+    // A Rust host asked on a LAN bind_address blanks its counts, so a
+    // present answer with missing counts may still be streaming: treat it
+    // as busy, as `ensure_idle_positive` does for a repair. Only a
+    // non-Rust answer (no RustHostVersion) or no answer at all stays
+    // permissive, as before.
+    if is_rust_host(response) && missing_idle_count(response) {
+        bail!(
+            "Disconnect all streams and close games started from Moonlight before installing, then run setup again. Nothing has been changed."
+        );
     }
     Ok(())
 }
@@ -528,12 +657,8 @@ pub(super) fn ensure_idle_positive(
 ) -> Result<()> {
     match answer {
         Ok(response) => {
-            check_idle(response)?;
-            if !blank_ok
-                && IDLE_FIELDS
-                    .iter()
-                    .any(|field| host_count(response, field).is_none())
-            {
+            check_nonzero_counts(response)?;
+            if !blank_ok && missing_idle_count(response) {
                 bail!("the host does not report whether it is streaming");
             }
             Ok(())
@@ -555,9 +680,11 @@ pub(crate) fn wait_ready(address: SocketAddr, version: Option<&str>) -> Result<(
             std::net::TcpStream::connect_timeout(&address, Duration::from_millis(500))
         {
             let _ = socket.set_read_timeout(Some(Duration::from_secs(20)));
+            let _ = socket.set_write_timeout(Some(Duration::from_secs(5)));
             let _ = socket.write_all(request.as_bytes());
-            let mut response = String::new();
-            let _ = socket.read_to_string(&mut response);
+            let mut bytes = Vec::new();
+            let _ = socket.take(65_536).read_to_end(&mut bytes);
+            let response = String::from_utf8_lossy(&bytes);
             if version.map_or_else(
                 || response.contains("<RustHostVersion>"),
                 |version| {
@@ -571,4 +698,40 @@ pub(crate) fn wait_ready(address: SocketAddr, version: Option<&str>) -> Result<(
         std::thread::sleep(Duration::from_millis(500));
     }
     bail!("Rubylight did not start within 90 seconds; see logs\\service.log in the profile")
+}
+
+#[cfg(test)]
+mod mib_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn held_ports_scope_caches_snapshot_lazily_and_resets_on_drop() {
+        let tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let tcp_port = tcp.local_addr().unwrap().port();
+        let udp = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let udp_port = udp.local_addr().unwrap().port();
+
+        let direct = held_ports();
+        assert!(direct.contains(&tcp_port));
+        assert!(direct.contains(&udp_port));
+
+        let outer = HeldPortsGuard::enter();
+        assert!(HELD_PORTS_SCOPE.with(|s| matches!(*s.borrow(), HeldScope::Pending)));
+        assert!(table_holds_port(tcp_port));
+        assert!(HELD_PORTS_SCOPE.with(|s| matches!(*s.borrow(), HeldScope::Cached(_))));
+        assert!(table_holds_port(udp_port));
+
+        let late_tcp = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let late_port = late_tcp.local_addr().unwrap().port();
+        {
+            let _inner = HeldPortsGuard::enter();
+            // Nested guard keeps the existing snapshot without reloading iphlpapi.
+            assert!(!table_holds_port(late_port));
+        }
+        assert!(HELD_PORTS_SCOPE.with(|s| matches!(*s.borrow(), HeldScope::Cached(_))));
+        drop(outer);
+        assert!(HELD_PORTS_SCOPE.with(|s| matches!(*s.borrow(), HeldScope::Inactive)));
+        // Direct calls after the guard drops immediately see the new listener.
+        assert!(table_holds_port(late_port));
+    }
 }

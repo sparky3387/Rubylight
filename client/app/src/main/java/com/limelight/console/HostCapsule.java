@@ -7,27 +7,32 @@ import android.view.ViewGroup;
 import androidx.activity.ComponentActivity;
 
 import com.limelight.AppView;
+import com.limelight.DvrClipsActivity;
 import com.limelight.FolderBrowserActivity;
 import com.limelight.R;
 import com.limelight.computers.ComputerManagerService;
+import com.limelight.computers.GameAction;
 import com.limelight.computers.HostActions;
 import com.limelight.computers.HostMenu;
 import com.limelight.files.FileTransferActivity;
 import com.limelight.grid.PcGridAdapter;
 import com.limelight.nativeapi.NativePcPower;
 import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvApp;
+import com.limelight.nvstream.http.PairingManager;
 import com.limelight.preferences.HostStreamSettings;
 import com.limelight.ui.ActionSheet;
 import com.limelight.utils.LaunchSource;
-import com.limelight.utils.ServerHelper;
-import com.limelight.utils.UiHelper;
 
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 
 /**
- * The PC capsule of Home and All games: it names the PC that answers, else the first. With one PC it opens that PC's options,
- * the same list as on the PCs page; with several, a sheet of them in glass that hangs under it.
+ * The PC selector on Home and All games names a responding PC when possible.
+ * One PC opens the shared actions menu. Several open the PC switcher.
  */
 final class HostCapsule {
     /** What the capsule reads from its screen. */
@@ -44,6 +49,9 @@ final class HostCapsule {
 
         /** Shows only this PC's games on the screen ({@code uuid}), or every PC's (null), and saves the choice. */
         void setHostFilter(String uuid);
+
+        /** All paired PCs currently known to the screen, even when a host filter is active. */
+        default List<ComputerDetails> allHosts() { return Collections.emptyList(); }
     }
 
     private final ComponentActivity activity;
@@ -83,7 +91,7 @@ final class HostCapsule {
         });
     }
 
-    /** The PCs behind the capsule in glass, each with what it is doing; one opens its options, and Back leaves the capsule in focus. */
+    /** Show each PC's status and return focus to the selector on Back. */
     void showSheet() {
         if (menu != null) return;
         if (sheet == null) sheet = HostSheet.attach(activity, sheetHost, capsule);
@@ -97,24 +105,98 @@ final class HostCapsule {
         sheet.show(rows, this::showOptions);
     }
 
+    /** Opens the existing options sheet for {@code uuid} without starting or resuming any game. */
+    void showOptionsFor(String uuid) {
+        if (uuid == null || uuid.isEmpty()) return;
+        for (HomeModel.HostCard card : screen.model().hosts) {
+            if (uuid.equals(card.uuid)) {
+                showOptions(card);
+                return;
+            }
+        }
+        ComputerDetails details = screen.host(uuid);
+        if (details != null) {
+            boolean online = details.state == ComputerDetails.State.ONLINE;
+            showOptions(new HomeModel.HostCard(details.uuid, details.displayName(),
+                    online ? HomeModel.HostLine.GAMES : HomeModel.HostLine.OFFLINE, 0, online));
+        }
+    }
+
+    /**
+     * PC switcher opened from Work: lists all known paired PCs and opens another online PC's
+     * destination remembering its own Games/Work choice, never auto-resuming a running game.
+     */
+    void showWorkSwitcher(String activeUuid) {
+        if (menu != null) return;
+        if (sheet == null) sheet = HostSheet.attach(activity, sheetHost, capsule);
+        if (sheet.isOpen()) return;
+        HomeModel model = screen.model();
+        Map<String, HomeModel.HostCard> byUuid = new LinkedHashMap<>();
+        for (HomeModel.HostCard card : model.hosts) {
+            byUuid.put(card.uuid, card);
+        }
+        for (ComputerDetails details : screen.allHosts()) {
+            if (details == null || details.uuid == null || byUuid.containsKey(details.uuid)) continue;
+            boolean online = details.state == ComputerDetails.State.ONLINE;
+            byUuid.put(details.uuid, new HomeModel.HostCard(details.uuid, details.displayName(),
+                    online ? HomeModel.HostLine.GAMES : HomeModel.HostLine.OFFLINE, 0, online));
+        }
+        if (byUuid.isEmpty()) return;
+        HomeModel.HostCard fallbackCurrent = shownHost(model);
+        List<HostSheet.Row> rows = new ArrayList<>(byUuid.size());
+        for (HomeModel.HostCard card : byUuid.values()) {
+            boolean current = activeUuid != null ? activeUuid.equals(card.uuid)
+                    : (fallbackCurrent != null && fallbackCurrent.uuid.equals(card.uuid));
+            rows.add(HostSheet.rowOf(activity, card, screen.host(card.uuid),
+                    runningGameOf(model, card.uuid), current));
+        }
+        sheet.show(rows, picked -> onWorkSwitchPicked(picked, activeUuid));
+    }
+
+    private void onWorkSwitchPicked(HomeModel.HostCard picked, String activeUuid) {
+        if (picked == null) return;
+        ComputerDetails details = screen.host(picked.uuid);
+        boolean onlinePaired = details != null
+                ? details.state == ComputerDetails.State.ONLINE && details.pairState == PairingManager.PairState.PAIRED
+                : picked.online;
+        if (!picked.uuid.equals(activeUuid) && onlinePaired) {
+            openLibrary(activity, picked.uuid, details != null ? details.displayName() : picked.name);
+            return;
+        }
+        showOptions(picked);
+    }
+
     /** The PC's options, the same list as on the PCs page (only for PCs this device is paired with). */
     void showOptions(HomeModel.HostCard card) {
         ComputerDetails details = screen.host(card.uuid);
         if (menu != null || details == null) return;
-        String game = runningGameOf(screen.model(), card.uuid);
-        ActionSheet options = HostMenu.build(activity, details, PcGridAdapter.rowState(details, false), game,
-                action -> onAction(details, action), sheet -> addHostFilter(sheet, card.uuid));
+        ActionSheet options = HostMenu.build(activity, details, PcGridAdapter.rowState(details, false),
+                runningGameOf(screen.model(), card.uuid), GameAction.pcOptions(activity, () -> screen.host(card.uuid),
+                        () -> runningApp(screen.model(), card.uuid), screen::binder, LaunchSource.CONSOLE_RESUME,
+                        action -> onAction(details, action)), sheet -> addHostFilter(sheet, card.uuid));
         menu = options;
-        options.setOnDismissListener(dialog -> menu = null);
+        options.setOnDismissListener(dialog -> {
+            if (menu == options) menu = null;
+        });
         options.show();
     }
 
-    /**
-     * Home's own option, after Open library: this PC's games alone, or every PC's again. A PC that was filtered
-     * away is not offered here, so the way back to every PC is on the one PC Home still shows.
-     */
+    /** Dismisses any open host sheet or options menu when the owning activity is torn down. */
+    void dismiss() {
+        if (menu != null) {
+            if (menu.isShowing()) menu.dismiss();
+            menu = null;
+        }
+        if (sheet != null) {
+            sheet.close();
+        }
+    }
+
+    /** A filter only changes Home when there are multiple PCs. Always keep an active filter reversible. */
     private void addHostFilter(ActionSheet sheet, String uuid) {
-        boolean onlyThis = uuid.equals(screen.model().hostFilter);
+        HomeModel model = screen.model();
+        boolean onlyThis = uuid.equals(model.hostFilter);
+        if (!onlyThis && model.hosts.size() < 2 && screen.allHosts().size() < 2) return;
         com.google.android.material.button.MaterialButton action = sheet.addAction(R.drawable.ic_glass_pcs,
                 activity.getString(onlyThis ? R.string.console_filter_all_pcs : R.string.console_filter_only_pc));
         action.setOnClickListener(v -> {
@@ -125,8 +207,15 @@ final class HostCapsule {
 
     /** The title of the game running on the PC, from what the screen shows; null when it does not say. */
     static String runningGameOf(HomeModel model, String hostUuid) {
+        NvApp game = runningApp(model, hostUuid);
+        return game == null ? null : game.getAppName();
+    }
+
+    private static NvApp runningApp(HomeModel model, String hostUuid) {
         for (HomeModel.GameCard card : model.continuePlaying) {
-            if (card.hostUuid.equals(hostUuid) && card.badge == HomeModel.Badge.RUNNING) return card.title;
+            if (card.hostUuid.equals(hostUuid) && card.badge == HomeModel.Badge.RUNNING) {
+                return CoverLoaders.appOf(card.title, card.appId, card.source);
+            }
         }
         return null;
     }
@@ -138,29 +227,19 @@ final class HostCapsule {
     }
 
     private void onAction(ComputerDetails details, int action) {
-        ComputerManagerService.ComputerManagerBinder binder = screen.binder();
         HostActions actions = screen.actions();
         switch (action) {
             case HostMenu.LIBRARY:
                 openLibrary(activity, details.uuid, details.displayName());
-                break;
-            case HostMenu.RESUME:
-            case HostMenu.QUIT:
-                if (binder == null) {
-                    actions.showError(details.displayName(), activity.getString(R.string.error_manager_not_running), null);
-                } else if (action == HostMenu.RESUME) {
-                    ServerHelper.doStart(activity, HostMenu.runningApp(null, details), details, binder,
-                            LaunchSource.CONSOLE_RESUME);
-                } else {
-                    UiHelper.displayQuitConfirmationDialog(activity, () -> ServerHelper.doQuit(activity, details,
-                            HostMenu.runningApp(null, details), binder, null), null);
-                }
                 break;
             case HostMenu.WAKE:
                 actions.wake(details);
                 break;
             case HostMenu.SLEEP:
                 actions.sleep(details);
+                break;
+            case HostMenu.HIBERNATE:
+                actions.pcPower(details, NativePcPower.Action.HIBERNATE);
                 break;
             case HostMenu.RESTART:
                 actions.pcPower(details, NativePcPower.Action.RESTART);
@@ -194,6 +273,9 @@ final class HostCapsule {
                 break;
             case HostMenu.SHARED_FOLDERS:
                 FolderBrowserActivity.open(activity, details);
+                break;
+            case HostMenu.DVR_CLIPS:
+                DvrClipsActivity.open(activity, details);
                 break;
             case HostMenu.RENAME:
                 actions.rename(details);

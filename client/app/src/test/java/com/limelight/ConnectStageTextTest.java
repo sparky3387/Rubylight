@@ -1,17 +1,10 @@
 package com.limelight;
 
-import android.app.Application;
-
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import static org.junit.Assert.assertEquals;
 
 /** The connecting screen names each start stage in plain words, desktop's stage_text words. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 28, application = Application.class)
 public class ConnectStageTextTest {
     @Test public void stagesAreNamedInPlainWords() {
         assertEquals(R.string.conn_stage_finding, GameConnection.stageText("name resolution"));

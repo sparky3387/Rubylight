@@ -22,6 +22,9 @@ layout(push_constant) uniform Params {
 #ifdef FRAME_WARP
 #include "frame_warp.glsl"
 #endif
+#ifdef LUT3D
+#include "lut3d.glsl"
+#endif
 
 vec2 planeCoord(vec2 p) {
     p = clamp(p, 0.5 * params.viewportInfo.xy, vec2(1.0) - 0.5 * params.viewportInfo.xy);
@@ -111,6 +114,9 @@ void main() {
     }
 #ifdef FRAME_WARP
     rgb *= warpFade;
+#endif
+#ifdef LUT3D
+    rgb = applyLut3D(rgb);
 #endif
     color = vec4(rgb, 1.0);
 }

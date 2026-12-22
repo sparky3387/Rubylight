@@ -43,6 +43,5 @@
     <string name="library_import_controls_note">Nightjar layout, or Artemis keyboard layout and Custom Keys files</string>
     <string name="library_import_controls_title">Controls for %1$s</string>
     <string name="library_import_controls_replace">Replace this game’s on-screen controls on this PC?</string>
-    <string name="library_import_controls_saved">Controls saved. They appear in this game’s next stream.</string>
     <string name="library_import_controls_error">The file could not be read.</string>
 </resources>

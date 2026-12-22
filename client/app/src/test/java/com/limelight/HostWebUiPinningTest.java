@@ -62,17 +62,26 @@ public class HostWebUiPinningTest {
         }
     }
 
+    private static final java.util.Map<String, X509Certificate> CERT_CACHE = new java.util.HashMap<>();
+
     private static X509Certificate generateSelfSignedCert(String cn, long serial) throws Exception {
-        KeyPairGenerator kpg = KeyPairGenerator.getInstance("RSA");
-        kpg.initialize(2048);
-        KeyPair kp = kpg.generateKeyPair();
-        X500Name subject = new X500Name("CN=" + cn);
-        Date now = new Date();
-        Date expiry = new Date(now.getTime() + 86_400_000L);
-        JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
-                subject, BigInteger.valueOf(serial), now, expiry, subject, kp.getPublic());
-        ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(kp.getPrivate());
-        return new JcaX509CertificateConverter().getCertificate(builder.build(signer));
+        String keyId = cn + ":" + serial;
+        synchronized (CERT_CACHE) {
+            X509Certificate cached = CERT_CACHE.get(keyId);
+            if (cached != null) return cached;
+            com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+            java.security.PrivateKey key = com.limelight.nvstream.http.TestHttpServer.hostKey();
+            java.security.PublicKey pub = com.limelight.nvstream.http.TestHttpServer.hostCert().getPublicKey();
+            X500Name subject = new X500Name("CN=" + cn);
+            Date now = new Date();
+            Date expiry = new Date(now.getTime() + 86_400_000L);
+            JcaX509v3CertificateBuilder builder = new JcaX509v3CertificateBuilder(
+                    subject, BigInteger.valueOf(serial), now, expiry, subject, pub);
+            ContentSigner signer = new JcaContentSignerBuilder("SHA256withRSA").build(key);
+            X509Certificate cert = new JcaX509CertificateConverter().getCertificate(builder.build(signer));
+            CERT_CACHE.put(keyId, cert);
+            return cert;
+        }
     }
 
     @Test

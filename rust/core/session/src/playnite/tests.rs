@@ -144,6 +144,46 @@ fn game(id: &str, name: &str, last: Option<i64>) -> Game {
     }
 }
 #[test]
+fn refresh_reports_only_real_changes_and_leaves_a_legacy_name_alone() {
+    let settings = Settings::from_config(&Config::default());
+    let games = [game("AA", "Current", None), game("BB", "Dismissed", None)];
+    let mut apps = vec![json!({
+        "name": "Custom", "playnite-id": "AA", "synced-by": "playnite",
+        "cmd": "obsolete", "playnite-icon-path": "old.png", "exit-timeout": 10,
+        "custom": {"nested": ["untouched"]}
+    })];
+    let refresh = |apps: &mut Vec<Value>, art: &Artwork| {
+        reconcile(
+            apps,
+            &games,
+            &settings,
+            123,
+            art,
+            true,
+            &[library::playnite_dismissed_key("BB")],
+        )
+    };
+    let empty = Artwork::new();
+    assert!(refresh(&mut apps, &empty));
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0]["name"], "Custom");
+    for field in [PLAYNITE_NAME, "cmd", "playnite-icon-path", "exit-timeout"] {
+        assert!(apps[0].get(field).is_none());
+    }
+    assert!(!refresh(&mut apps, &empty));
+    let art = Artwork::from([(
+        "aa".into(),
+        (Some("cover.jpg".into()), Some("icon.png".into())),
+    )]);
+    assert!(refresh(&mut apps, &art));
+    assert!(!refresh(&mut apps, &art));
+    assert!(refresh(&mut apps, &empty));
+    assert!(!refresh(&mut apps, &empty));
+    assert_eq!(apps[0]["image-path"], "cover.jpg");
+    assert_eq!(apps[0]["custom"]["nested"][0], "untouched");
+}
+
+#[test]
 fn a_steam_game_in_the_export_does_not_duplicate_the_steam_app() {
     let settings = Settings::from_config(&Config::default());
     let mut dota = game("aa", "Dota 2", None);
@@ -300,6 +340,73 @@ fn sync_selects_recent_games_and_keeps_user_apps() {
     ));
     assert_eq!(apps.len(), 3);
     assert_eq!(apps[2]["name"], "Renamed");
+}
+#[test]
+fn an_owned_app_renamed_outside_the_console_is_handed_over_not_renamed_back() {
+    let now = 100 * 86400;
+    let mut settings = Settings::from_config(&Config::default());
+    settings.sync_all_installed = true;
+    let mut games = vec![
+        game("aa", "Kart", Some(now)),
+        game("bb", "Party", Some(now)),
+    ];
+    let mut apps = vec![];
+    assert!(reconcile(
+        &mut apps,
+        &games,
+        &settings,
+        now,
+        &Artwork::new(),
+        true,
+        &[]
+    ));
+    assert_eq!(apps[0][PLAYNITE_NAME], "Kart");
+    // Edited on disk: the sync hands the app over instead of rewriting its name, and
+    // hands it over only once (the stamp is gone, so nothing later removes it either).
+    apps[0]["name"] = json!("My Kart");
+    assert!(reconcile(
+        &mut apps,
+        &games,
+        &settings,
+        now,
+        &Artwork::new(),
+        true,
+        &[]
+    ));
+    assert_eq!(apps[0]["name"], "My Kart");
+    assert!(apps[0].get("synced-by").is_none());
+    assert_eq!(apps[0]["playnite-managed"], "manual");
+    // The other owned app still follows the game's rename while it carries the baseline.
+    games[1].name = "Party Night".into();
+    assert!(reconcile(
+        &mut apps,
+        &games,
+        &settings,
+        now,
+        &Artwork::new(),
+        true,
+        &[]
+    ));
+    assert_eq!(apps[1]["name"], "Party Night");
+    assert_eq!(apps[1][PLAYNITE_NAME], "Party Night");
+    // An owned app from before the baseline existed keeps its name.
+    apps[1].as_object_mut().unwrap().remove(PLAYNITE_NAME);
+    apps[1]["name"] = json!("Mine");
+    let games = vec![
+        game("aa", "Kart", Some(now)),
+        game("bb", "Party Night", Some(now)),
+    ];
+    let _ = reconcile(
+        &mut apps,
+        &games,
+        &settings,
+        now,
+        &Artwork::new(),
+        true,
+        &[],
+    );
+    assert_eq!(apps[1]["name"], "Mine");
+    assert!(apps[1].get(PLAYNITE_NAME).is_none());
 }
 #[test]
 fn the_sync_leaves_apps_it_did_not_stamp_and_games_deleted_from_the_library() {
@@ -534,4 +641,40 @@ fn the_fullscreen_entry_due_check_agrees_with_the_entry_step_it_skips() {
     assert!(fullscreen_entry(&mut values, true));
     let apps: Vec<crate::state::App> = values.iter().cloned().map(app).collect();
     assert!(!fullscreen_entry_due(&apps, true));
+}
+
+#[test]
+fn renamed_playnite_app_is_handed_over_before_uninstalled_pruning() {
+    let now = 100 * 86400;
+    let mut settings = Settings::from_config(&Config::default());
+    settings.sync_all_installed = true;
+    settings.remove_uninstalled = true;
+    let g = game("dd", "Renamed", Some(now));
+    let mut apps = vec![];
+    assert!(reconcile(
+        &mut apps,
+        std::slice::from_ref(&g),
+        &settings,
+        now,
+        &Artwork::new(),
+        true,
+        &[],
+    ));
+    apps[0]["name"] = json!("User Renamed");
+    let uninstalled = Game {
+        installed: false,
+        ..g
+    };
+    assert!(reconcile(
+        &mut apps,
+        &[uninstalled],
+        &settings,
+        now,
+        &Artwork::new(),
+        true,
+        &[],
+    ));
+    assert_eq!(apps.len(), 1);
+    assert_eq!(apps[0]["name"], "User Renamed");
+    assert_eq!(apps[0].get("synced-by"), None);
 }

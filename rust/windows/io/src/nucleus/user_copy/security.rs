@@ -187,19 +187,19 @@ pub(super) fn verdict(
             path.display()
         )));
     }
-    if let Some(other) = writers
-        .iter()
-        .find(|sid| !install::TRUSTED.contains(&sid.as_str()) && !user.contains(&sid.as_str()))
-    {
+    if let Some(other) = writers.iter().find(|sid| {
+        butterpollo_session::acl::grants_alone(sid)
+            && !install::TRUSTED.contains(&sid.as_str())
+            && !user.contains(&sid.as_str())
+    }) {
         return Err(refused(format!(
             "{} can be changed by {other}",
             path.display()
         )));
     }
-    if let Some(other) = movers
-        .iter()
-        .find(|sid| !install::TRUSTED.contains(&sid.as_str()))
-    {
+    if let Some(other) = movers.iter().find(|sid| {
+        butterpollo_session::acl::grants_alone(sid) && !install::TRUSTED.contains(&sid.as_str())
+    }) {
         return Err(refused(format!(
             "{} can be moved or deleted by {other}",
             path.display()

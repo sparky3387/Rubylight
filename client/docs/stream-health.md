@@ -36,7 +36,7 @@ When a lower resolution would help, the card names the upscaler that keeps the p
 
 ## The measurements
 
-The report uses up to 30 seconds of stream measurements, the start times of network stalls from the last 20 minutes, and the current Wi-Fi reading. It does not move the mouse, record video, contact any service, or write a history to disk. Copying the report puts only the displayed evidence and advice on the clipboard.
+The report uses up to 30 seconds of stream measurements, the start times of network stalls from the last 35 minutes, and the current Wi-Fi reading. It does not move the mouse, record video, contact any service, or write a history to disk. Copying the report puts only the displayed evidence and advice on the clipboard.
 
 The report identifies network loss and variation, slow decoding, host processing, display waits and Android thermal pressure from repeated observations; several findings can appear together. When the host sends timing reports, the host time runs from the frame to its last packet sent, so it includes waiting and sending, not only encoding. Display waits are judged from decode to on screen, the compositor included, and compared with the frames actually released rather than the requested frame rate, so a still or variable-refresh desktop does not count as dropped frames. Missing counters stay unavailable, and an empty report does not prove that every stage is healthy. The stage timings cannot be added up to an input-to-screen latency.
 
@@ -61,7 +61,7 @@ Nightjar reads these values every five seconds on a low-priority thread while a 
 
 ## Stalls every few minutes
 
-A "lag spike every two minutes" is often a background Wi-Fi scan: the radio leaves the channel for a moment to look for other networks. Nightjar keeps the start time of each network stall (frame loss of at least 2% or round-trip variation above a frame interval) for 20 minutes. When at least four stalls fall on a steady beat between 30 seconds and 10 minutes apart, allowing one missed beat and a few unrelated stalls, the report adds **Repeating stalls** with the period, and the Debug overlay shows **Stall rhythm**. A rhythm needs a few minutes of streaming to show, so it appears even when the last 30 seconds were clean.
+A "lag spike every two minutes" is often a background Wi-Fi scan: the radio leaves the channel for a moment to look for other networks. Nightjar keeps the start time of each network stall (frame loss of at least 2% or round-trip variation above a frame interval) for 35 minutes. When at least four stalls fall on a steady beat between 30 seconds and 10 minutes apart, allowing one missed beat and a few unrelated stalls, the report adds **Repeating stalls** with the period, and the Debug overlay shows **Stall rhythm**. A rhythm needs a few minutes of streaming to show, so it appears even when the last 30 seconds were clean.
 
 To reduce scans:
 

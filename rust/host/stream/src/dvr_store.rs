@@ -15,8 +15,11 @@ use butterpollo_media_policy::dvr::quota::{self, StoredClip};
 use rubylight_native_api::dvr::{ClipKind, ClipList, ClipSummary};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{
+    Arc, Mutex, PoisonError,
+    atomic::{AtomicU64, Ordering},
+};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 mod recover;
 pub use recover::{Recovered, recover, recover_before};
@@ -94,8 +97,48 @@ impl DvrStore {
         limit: u64,
         open: &[String],
     ) -> Result<Vec<String>, quota::Refusal> {
+        self.make_room_with_in_flight(dir, incoming, disk_incoming, limit, open, &[])
+    }
+
+    /// [`Self::make_room`] counting `in_flight` too: synthetic open entries for bytes being
+    /// written right now (a recording's `.tmp` file and a replay clip on its writer thread),
+    /// which [`list`] cannot see because they have no sidecar and no `<id>.mp4` yet. Callers
+    /// must not also count those bytes in `incoming` or pass their ids in `open` twice over:
+    /// either `incoming` already covers the writer's own file (the recording writer), or the
+    /// synthetic entry does (a replay save planned beside a running recording).
+    ///
+    /// After evicting, the folder is listed again and re-checked against the real free space:
+    /// a delete that fails (or a Windows delete whose space is not freed yet) must not be
+    /// counted as room made, so the write is refused instead of overrunning the quota.
+    pub fn make_room_with_in_flight(
+        &self,
+        dir: &Path,
+        incoming: u64,
+        disk_incoming: u64,
+        limit: u64,
+        open: &[String],
+        in_flight: &[StoredClip],
+    ) -> Result<Vec<String>, quota::Refusal> {
         let _disk = self.disk.lock().unwrap_or_else(PoisonError::into_inner);
-        let stored: Vec<StoredClip> = list(dir)
+        let in_flight_bytes: u64 = in_flight.iter().map(|clip| clip.bytes).sum();
+        let free_raw = free_bytes_for(dir);
+        // Fast path: `used_bytes_fast` conservatively upper-bounds `list(dir)` without opening
+        // or JSON-parsing every clip sidecar on every recording fragment. When both the quota
+        // and disk-floor checks already pass, no eviction is needed.
+        let used_fast = used_bytes_fast(dir);
+        let within_quota = used_fast
+            .checked_add(in_flight_bytes)
+            .and_then(|total| total.checked_add(incoming))
+            .is_some_and(|total| total <= limit);
+        let within_disk = free_raw.is_none_or(|free| {
+            disk_incoming
+                .checked_add(quota::DISK_FLOOR_BYTES)
+                .is_some_and(|needed| free >= needed)
+        });
+        if within_quota && within_disk {
+            return Ok(Vec::new());
+        }
+        let mut stored: Vec<StoredClip> = list(dir)
             .into_iter()
             .map(|clip| StoredClip {
                 open: open.contains(&clip.id),
@@ -108,10 +151,10 @@ impl DvrStore {
                 },
             })
             .collect();
+        stored.extend(in_flight.iter().cloned());
         // `plan` checks the floor against `incoming`; shift the free space so it is checked
         // against `disk_incoming`.
-        let free = free_bytes_for(dir)
-            .map(|free| free.saturating_add(incoming.saturating_sub(disk_incoming)));
+        let free = free_raw.map(|free| free.saturating_add(incoming.saturating_sub(disk_incoming)));
         let evict = quota::plan(&stored, incoming, limit, free, quota::DISK_FLOOR_BYTES)?;
         for id in &evict {
             match delete(dir, id) {
@@ -121,6 +164,31 @@ impl DvrStore {
                 Err(error) => {
                     tracing::warn!(clip = %id, %error, "stream dvr: clip could not be deleted for room")
                 }
+            }
+        }
+        if !evict.is_empty() {
+            // The plan assumed every evicted byte was freed. Trust only what is on disk now:
+            // check `used_bytes_fast` first to avoid re-parsing every sidecar when room is
+            // clearly sufficient, falling back to exact `list(dir)` only if an unparseable
+            // sidecar might have inflated the fast estimate.
+            let used_fast_now = used_bytes_fast(dir).saturating_add(in_flight_bytes);
+            let fits_quota = if used_fast_now.saturating_add(incoming) <= limit {
+                true
+            } else {
+                let used_now: u64 = list(dir)
+                    .iter()
+                    .map(|clip| clip.size_bytes)
+                    .sum::<u64>()
+                    .saturating_add(in_flight_bytes);
+                used_now.saturating_add(incoming) <= limit
+            };
+            if !fits_quota {
+                return Err(quota::Refusal::QuotaExceeded);
+            }
+            if let Some(free_now) = free_bytes_for(dir)
+                && free_now < disk_incoming.saturating_add(quota::DISK_FLOOR_BYTES)
+            {
+                return Err(quota::Refusal::DiskFull);
             }
         }
         Ok(evict)
@@ -153,6 +221,18 @@ fn free_bytes_for(dir: &Path) -> Option<u64> {
         })
 }
 
+/// NTFS stamps file mtimes from Windows' coarse (~15.6 ms) interrupt clock while
+/// `SystemTime::now()` uses `GetSystemTimePreciseAsFileTime`, so a file created right
+/// after `now()` can observe `mtime < now()`. Step the sweep cutoff back by 50 ms so
+/// newly armed clips are never mistaken for crash leftovers from an earlier session.
+const SWEEP_CLOCK_SLACK: Duration = Duration::from_millis(50);
+
+fn sweep_cutoff() -> SystemTime {
+    SystemTime::now()
+        .checked_sub(SWEEP_CLOCK_SLACK)
+        .unwrap_or(UNIX_EPOCH)
+}
+
 /// Resolves what a crash left in the clips folder ([`recover`]) on a thread of its own, so the
 /// host starts at once. A folder that does not exist yet is left alone.
 pub fn recover_at_start(h: &crate::state::Shared) {
@@ -163,7 +243,7 @@ pub fn recover_at_start(h: &crate::state::Shared) {
     if refused(&dir) || !dir.is_dir() {
         return;
     }
-    let started = SystemTime::now();
+    let started = sweep_cutoff();
     let spawned = std::thread::Builder::new()
         .name("dvr-recover".into())
         .spawn(move || {
@@ -172,6 +252,28 @@ pub fn recover_at_start(h: &crate::state::Shared) {
         });
     if let Err(error) = spawned {
         tracing::warn!(%error, "stream dvr: the clips folder was not checked for unfinished clips");
+    }
+}
+
+/// Sweeps the clips folder when a stream's replay buffer arms, on a thread of its own:
+/// [`recover_before`] with the arm as the cutoff, so files this stream writes from here on
+/// (modified after the cutoff) are never touched while the leftovers of an earlier writer —
+/// orphan videos, orphan sidecars and a stale `.tmp` its owner never finished — are resolved
+/// before the new worker plans quota against them.
+pub fn sweep_at_arm(dir: &Path) {
+    if refused(dir) || !dir.is_dir() {
+        return;
+    }
+    let started = sweep_cutoff();
+    let dir = dir.to_owned();
+    let spawned = std::thread::Builder::new()
+        .name("dvr-sweep".into())
+        .spawn(move || {
+            butterpollo_win_io::background_write::lower_current_thread();
+            recover_before(&dir, started);
+        });
+    if let Err(error) = spawned {
+        tracing::warn!(%error, "stream dvr: the clips folder was not swept when the replay buffer armed");
     }
 }
 
@@ -200,10 +302,12 @@ pub fn quota_bytes(config: &Config) -> u64 {
 
 /// `dir` exists (it is made if missing) and takes files.
 pub fn writable(dir: &Path) -> bool {
+    static WRITE_CHECK_SEQ: AtomicU64 = AtomicU64::new(0);
     if refused(dir) || std::fs::create_dir_all(dir).is_err() {
         return false;
     }
-    let probe = dir.join(format!(".write-check-{}", std::process::id()));
+    let seq = WRITE_CHECK_SEQ.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".write-check-{}-{seq}", std::process::id()));
     let ok = std::fs::write(&probe, b"").is_ok();
     let _ = std::fs::remove_file(&probe);
     ok

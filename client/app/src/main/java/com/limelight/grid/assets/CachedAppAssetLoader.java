@@ -19,9 +19,16 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Asynchronous multi-tier box-art loader coordinating memory, disk, and network fetches for
+ * app grid tiles and cover previews.
+ */
 public class CachedAppAssetLoader {
     private static final int MAX_CONCURRENT_DISK_LOADS = 3;
     private static final int MAX_CONCURRENT_NETWORK_LOADS = 3;
@@ -30,21 +37,34 @@ public class CachedAppAssetLoader {
     private static final int MAX_PENDING_NETWORK_LOADS = 40;
     private static final int MAX_PENDING_DISK_LOADS = 40;
 
+    private static ThreadFactory daemonFactory(String prefix) {
+        AtomicInteger seq = new AtomicInteger(1);
+        return r -> {
+            Thread t = new Thread(r, prefix + "-" + seq.getAndIncrement());
+            t.setDaemon(true);
+            return t;
+        };
+    }
+
     private final ThreadPoolExecutor cacheExecutor = new ThreadPoolExecutor(
             MAX_CONCURRENT_CACHE_LOADS, MAX_CONCURRENT_CACHE_LOADS,
             30, TimeUnit.SECONDS,
-            new LinkedBlockingQueue<Runnable>());
+            new LinkedBlockingQueue<Runnable>(),
+            daemonFactory("CachedAsset-Cache"),
+            new ThreadPoolExecutor.DiscardPolicy());
 
     private final ThreadPoolExecutor foregroundExecutor = new ThreadPoolExecutor(
             MAX_CONCURRENT_DISK_LOADS, MAX_CONCURRENT_DISK_LOADS,
             30, TimeUnit.SECONDS,
             new LinkedBlockingQueue<Runnable>(MAX_PENDING_DISK_LOADS),
+            daemonFactory("CachedAsset-Disk"),
             new ThreadPoolExecutor.DiscardOldestPolicy());
 
     private final ThreadPoolExecutor networkExecutor = new ThreadPoolExecutor(
             MAX_CONCURRENT_NETWORK_LOADS, MAX_CONCURRENT_NETWORK_LOADS,
             30, TimeUnit.SECONDS,
             new LinkedBlockingQueue<Runnable>(MAX_PENDING_NETWORK_LOADS),
+            daemonFactory("CachedAsset-Net"),
             new ThreadPoolExecutor.DiscardOldestPolicy());
 
     private final ComputerDetails computer;
@@ -54,7 +74,8 @@ public class CachedAppAssetLoader {
     private final DiskAssetLoader diskLoader;
     private final Bitmap placeholderBitmap;
     private final Bitmap noAppImageBitmap;
-    private java.util.function.Consumer<NvApp> artListener;
+    private volatile java.util.function.Consumer<NvApp> artListener;
+    private volatile boolean shutdown;
     /** Games whose art was looked for on disk and on the host and is not there (the host has none to send). */
     private final java.util.Set<Integer> withoutArt = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
@@ -112,11 +133,22 @@ public class CachedAppAssetLoader {
         memoryLoader.clearCache();
     }
 
+    /** Cancels pending loads and shuts down this loader's worker pools when its owning screen is torn down. */
+    public void shutdown() {
+        shutdown = true;
+        artListener = null;
+        cancelForegroundLoads();
+        cancelBackgroundLoads();
+        cacheExecutor.shutdownNow();
+        foregroundExecutor.shutdownNow();
+        networkExecutor.shutdownNow();
+    }
+
     private ScaledBitmap doNetworkAssetLoad(LoaderTuple tuple, LoaderTask task) {
         // Try 3 times
         for (int i = 0; i < 3; i++) {
             // Check again whether we've been cancelled or the image view is gone
-            if (task != null && (task.isCancelled() || task.imageViewRef.get() == null)) {
+            if (shutdown || (task != null && (task.isCancelled() || task.imageViewRef.get() == null))) {
                 return null;
             }
 
@@ -192,7 +224,7 @@ public class CachedAppAssetLoader {
             tuple = params[0];
 
             // Check whether it has been cancelled or the views are gone
-            if (isCancelled() || imageViewRef.get() == null || textViewRef.get() == null) {
+            if (shutdown || isCancelled() || imageViewRef.get() == null || textViewRef.get() == null) {
                 return null;
             }
 
@@ -224,7 +256,7 @@ public class CachedAppAssetLoader {
         @Override
         protected void onProgressUpdate(Void... nothing) {
             // Do nothing if cancelled
-            if (isCancelled()) {
+            if (shutdown || isCancelled() || networkExecutor.isShutdown()) {
                 return;
             }
 
@@ -241,14 +273,18 @@ public class CachedAppAssetLoader {
                 imageView.setVisibility(View.VISIBLE);
                 // Nothing on disk: the title stands in for the artwork unless the host sends some.
                 textView.setVisibility(View.VISIBLE);
-                task.executeOnExecutor(networkExecutor, tuple);
+                try {
+                    task.executeOnExecutor(networkExecutor, tuple);
+                } catch (RejectedExecutionException ignored) {
+                    // Loader shut down concurrently.
+                }
             }
         }
 
         @Override
         protected void onPostExecute(final ScaledBitmap bitmap) {
             // Do nothing if cancelled
-            if (isCancelled()) {
+            if (shutdown || isCancelled()) {
                 return;
             }
 
@@ -332,10 +368,11 @@ public class CachedAppAssetLoader {
         WeakReference<TextView> textRef = new WeakReference<>(textView);
         android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
         com.limelight.console.GameInfo.get(context).cover(com.limelight.console.GameInfo.Game.of(tuple.app), file -> {
+            if (shutdown) return;
             ScaledBitmap art = file == null ? null : decodeFallback(file);
             main.post(() -> {
                 coverFallbackAsked.remove(tuple.app.getAppId());
-                if (art == null) return;
+                if (shutdown || art == null) return;
                 memoryLoader.populateCache(tuple, art);
                 withoutArt.remove(tuple.app.getAppId());
                 ImageView view = imageRef.get();
@@ -422,6 +459,9 @@ public class CachedAppAssetLoader {
     }
 
     public void queueCacheLoad(NvApp app) {
+        if (shutdown || cacheExecutor.isShutdown()) {
+            return;
+        }
         final LoaderTuple tuple = new LoaderTuple(computer, app);
 
         if (memoryLoader.loadBitmapFromCache(tuple) != null) {
@@ -430,18 +470,25 @@ public class CachedAppAssetLoader {
         }
 
         // Queue a fetch in the cache executor
-        cacheExecutor.execute(new Runnable() {
-            @Override
-            public void run() {
-                // Check if the image is cached on disk
-                if (diskLoader.checkCacheExists(tuple)) {
-                    return;
-                }
+        try {
+            cacheExecutor.execute(new Runnable() {
+                @Override
+                public void run() {
+                    if (shutdown) {
+                        return;
+                    }
+                    // Check if the image is cached on disk
+                    if (diskLoader.checkCacheExists(tuple)) {
+                        return;
+                    }
 
-                // Try to load the asset from the network and cache result on disk
-                doNetworkAssetLoad(tuple, null);
-            }
-        });
+                    // Try to load the asset from the network and cache result on disk
+                    doNetworkAssetLoad(tuple, null);
+                }
+            });
+        } catch (RejectedExecutionException ignored) {
+            // Loader shut down concurrently.
+        }
     }
 
     /** True when the view shows a game's own artwork, not a placeholder or a load in progress. */
@@ -452,6 +499,9 @@ public class CachedAppAssetLoader {
     }
 
     public boolean populateImageView(NvApp app, ImageView imgView, TextView textView) {
+        if (shutdown || foregroundExecutor.isShutdown()) {
+            return false;
+        }
         LoaderTuple tuple = new LoaderTuple(computer, app);
         imgView.setTag(R.id.cover_bound_tuple, tuple);
 
@@ -487,7 +537,11 @@ public class CachedAppAssetLoader {
         imgView.setImageDrawable(asyncDrawable);
 
         // Run the task on our foreground executor
-        task.executeOnExecutor(foregroundExecutor, tuple);
+        try {
+            task.executeOnExecutor(foregroundExecutor, tuple);
+        } catch (RejectedExecutionException ignored) {
+            return false;
+        }
         return false;
     }
 

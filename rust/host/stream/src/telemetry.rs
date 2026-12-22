@@ -1,31 +1,36 @@
+//! Host GPU utilization sampling and stream telemetry collection.
+
 use crate::state::{Host, Shared};
 use axum::http::StatusCode;
 use butterpollo_session::session::Role;
 use butterpollo_win_graphics::telemetry::Collector;
 use serde_json::{Value, json};
 use std::{
-    sync::{Arc, Mutex, PoisonError, Weak, atomic::Ordering, mpsc},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 type Error = (StatusCode, &'static str);
 /// Latest telemetry worker GPU utilization reading for the active queue-clamped stream's adapter.
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CachedGpuBusy {
     adapter: String,
     packed: u64,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Default)]
 struct GpuBusyCache {
     entry: Option<CachedGpuBusy>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl GpuBusyCache {
-    fn clear(&mut self) {
-        self.entry = None;
-    }
-
     fn store(&mut self, adapter: &str, unix_ms: u64, pct: u8) {
         self.entry = Some(CachedGpuBusy {
             adapter: adapter.to_owned(),
@@ -91,9 +96,19 @@ impl TargetAdapter {
     }
 }
 
-static LAST_GPU_BUSY: Mutex<GpuBusyCache> = Mutex::new(GpuBusyCache { entry: None });
+static GPU_BUSY_PACKED: AtomicU64 = AtomicU64::new(0);
+static GPU_BUSY_ADAPTER_HASH: AtomicU64 = AtomicU64::new(0);
 const GPU_BUSY_MAX_AGE_MS: u64 = 3_000;
 const INTERNAL_GPU_INTERVAL: Duration = Duration::from_secs(1);
+
+fn gpu_busy_adapter_hash(adapter: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in adapter.trim().bytes() {
+        hash ^= u64::from(byte.to_ascii_lowercase());
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
 
 pub struct Request {
     client: String,
@@ -170,24 +185,32 @@ fn unpack_gpu_busy_at(packed: u64, now_unix_ms: u64) -> Option<u8> {
 
 /// Clears any cached internal GPU utilization reading once dynamic queue clamping turns off.
 pub fn clear_gpu_busy() {
-    LAST_GPU_BUSY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clear();
+    if GPU_BUSY_PACKED.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    GPU_BUSY_PACKED.store(0, Ordering::Release);
 }
 
 fn store_gpu_busy(adapter: &str, unix_ms: u64, pct: u8) {
-    LAST_GPU_BUSY
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .store(adapter, unix_ms, pct);
+    // Clear first so a concurrent lock-free reader never pairs a new hash with
+    // an old packed sample (single telemetry worker serializes stores).
+    GPU_BUSY_PACKED.store(0, Ordering::Release);
+    GPU_BUSY_ADAPTER_HASH.store(gpu_busy_adapter_hash(adapter), Ordering::Release);
+    GPU_BUSY_PACKED.store(pack_gpu_busy(unix_ms, pct), Ordering::Release);
 }
 
 fn read_gpu_busy_for(adapter: &str, now_ms: u64) -> (Option<u8>, bool) {
-    let Ok(cache) = LAST_GPU_BUSY.try_lock() else {
+    let p1 = GPU_BUSY_PACKED.load(Ordering::Acquire);
+    if (p1 & 0xFF) == 0 {
         return (None, false);
-    };
-    cache.read(adapter, now_ms)
+    }
+    let hash = GPU_BUSY_ADAPTER_HASH.load(Ordering::Acquire);
+    let p2 = GPU_BUSY_PACKED.load(Ordering::Acquire);
+    if p1 != p2 || hash != gpu_busy_adapter_hash(adapter) {
+        return (None, false);
+    }
+    let fresh = now_ms.saturating_sub(p1 >> 8) < 900;
+    (unpack_gpu_busy_at(p1, now_ms), fresh)
 }
 
 /// Non-blocking: triggers an off-thread `gpu_usage_percent` sample on the telemetry worker for
@@ -212,16 +235,28 @@ pub fn poll_and_read_gpu_busy(h: &Shared, client: &str, gpu_adapter: &str) -> Op
         };
         let sent = if let Some(sender) = worker.as_ref() {
             sender.try_send(req())
-        } else if let Ok(sender) = spawn_worker(h) {
-            *worker = Some(sender.clone());
-            sender.try_send(req())
         } else {
-            Ok(())
+            match spawn_worker(h) {
+                Ok(sender) => {
+                    *worker = Some(sender.clone());
+                    sender.try_send(req())
+                }
+                Err((status, message)) => {
+                    tracing::warn!(status = %status, "hardware metrics worker did not start: {message}");
+                    Ok(())
+                }
+            }
         };
         if matches!(sent, Err(mpsc::TrySendError::Disconnected(_))) {
-            *worker = spawn_worker(h).ok();
-            if let Some(sender) = worker.as_ref() {
-                let _ = sender.try_send(req());
+            match spawn_worker(h) {
+                Ok(sender) => {
+                    *worker = Some(sender.clone());
+                    let _ = sender.try_send(req());
+                }
+                Err((status, message)) => {
+                    tracing::warn!(status = %status, "hardware metrics worker did not restart: {message}");
+                    *worker = None;
+                }
             }
         }
     }
@@ -712,6 +747,34 @@ mod tests {
         assert_eq!(
             lease.active_external_client(t1 + Duration::from_secs(16)),
             None
+        );
+    }
+
+    #[test]
+    fn lock_free_gpu_busy_cache_filters_adapter_bounds_freshness_and_clears() {
+        clear_gpu_busy();
+        assert_eq!(
+            read_gpu_busy_for("AMD Radeon RX 7900 XT", 10_000),
+            (None, false)
+        );
+
+        store_gpu_busy("  AMD Radeon RX 7900 XT ", 10_000, 77);
+        assert_eq!(
+            read_gpu_busy_for("amd radeon rx 7900 xt", 10_500),
+            (Some(77), true)
+        );
+        assert_eq!(
+            read_gpu_busy_for("amd radeon rx 7900 xt", 11_000),
+            (Some(77), false)
+        );
+        assert_eq!(
+            read_gpu_busy_for("NVIDIA GeForce RTX 4090", 10_500),
+            (None, false)
+        );
+        clear_gpu_busy();
+        assert_eq!(
+            read_gpu_busy_for("amd radeon rx 7900 xt", 10_500),
+            (None, false)
         );
     }
 }

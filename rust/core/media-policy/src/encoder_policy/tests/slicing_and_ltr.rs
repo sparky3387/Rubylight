@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn amf_ltr_anchors_share_the_negotiated_reference_budget() {
-    let config = Config::default();
+    let config = Config::parse("amd_ltr_frames=4\n").unwrap();
     for codec in 0..=2 {
         for (references, expected_ltr) in [(1, 0), (2, 1), (3, 2), (4, 3), (5, 4), (16, 4)] {
             let stream = Negotiated {
@@ -12,7 +12,7 @@ fn amf_ltr_anchors_share_the_negotiated_reference_budget() {
                 references,
                 ..Default::default()
             };
-            let count = amf_ltr_frames(&stream);
+            let count = amf_ltr_frames(&config, &stream);
             assert_eq!(count, expected_ltr);
             assert!(count < references as usize);
             let properties = amf(&config, &stream).unwrap();
@@ -27,30 +27,50 @@ fn amf_ltr_anchors_share_the_negotiated_reference_budget() {
 
 #[test]
 fn amf_keeps_long_term_references_on_every_codec_for_every_client() {
+    let one = Config::parse("amd_ltr_frames=1\n").unwrap();
+    let off = Config::parse("amd_ltr_frames=0\n").unwrap();
     for codec in [0, 1, 2] {
         let stream = Negotiated {
             codec,
             ..Default::default()
         };
-        assert_eq!(amf_ltr_requested(&stream), 4);
-        assert_eq!(amf_ltr_frames(&stream), 4);
+        assert_eq!(amf_ltr_requested(&Config::default(), &stream), 4);
+        assert_eq!(amf_ltr_frames(&Config::default(), &stream), 4);
+        assert_eq!(amf_ltr_requested(&one, &stream), 1);
+        assert_eq!(amf_ltr_requested(&off, &stream), 0);
+        assert_eq!(amf_ltr_frames(&off, &stream), 0);
         let budget = Negotiated {
             references: 3,
             ..stream.clone()
         };
-        assert_eq!(amf_ltr_frames(&budget), 2);
+        assert_eq!(amf_ltr_frames(&Config::default(), &budget), 2);
     }
     // PyroWave keeps no long-term references.
     let pyrowave = Negotiated {
         codec: 3,
         ..Default::default()
     };
-    assert_eq!(amf_ltr_requested(&pyrowave), 0);
+    assert_eq!(amf_ltr_requested(&Config::default(), &pyrowave), 0);
+}
+
+#[test]
+fn amf_offers_invalidation_with_four_anchors_unless_turned_off() {
+    let unset = Config::default();
+    assert!(amf_offers_invalidation(&unset));
+    let av1 = Negotiated {
+        codec: 2,
+        ..Default::default()
+    };
+    assert_eq!(amf_ltr_requested(&unset, &av1), 4);
+    assert_eq!(amf_ltr_frames(&unset, &av1), 4);
+    let off = Config::parse("amd_ltr_frames=0\n").unwrap();
+    assert!(!amf_offers_invalidation(&off));
+    assert_eq!(amf_ltr_requested(&off, &av1), 0);
 }
 
 #[test]
 fn one_reference_avc_intra_refresh_falls_back_without_expanding_the_budget() {
-    let config = Config::default();
+    let config = Config::parse("amd_ltr_frames=4\n").unwrap();
     for references in [0, 1, 2, 4] {
         let stream = Negotiated {
             references,
@@ -75,7 +95,7 @@ fn one_reference_avc_intra_refresh_falls_back_without_expanding_the_budget() {
                 .any(|property| { property.name == "IntraRefreshMBsNumberPerSlot" }),
             enabled
         );
-        assert_eq!(amf_ltr_frames(&stream), 0);
+        assert_eq!(amf_ltr_frames(&config, &stream), 0);
     }
 }
 
@@ -119,7 +139,7 @@ fn hevc_intra_refresh_uses_actual_ctb_rows_and_preserves_decoder_budget() {
                     .any(|p| { p.name == "HevcMaxNumRefFrames" && p.value == Value::Integer(1) })
             );
             assert!(!properties.iter().any(|p| p.name == "HevcGOPSPerIDR"));
-            assert_eq!(amf_ltr_frames(&stream), 0);
+            assert_eq!(amf_ltr_frames(&Config::default(), &stream), 0);
         }
     }
 }
@@ -198,8 +218,15 @@ fn av1_that_asked_for_intra_refresh_is_configured_as_a_stream_that_never_asked()
         );
         assert_eq!(properties(&asked), properties(&never_asked));
         // Loss recovery keeps its long-term references for invalidation.
-        assert_eq!(amf_ltr_frames(&asked), amf_ltr_frames(&never_asked));
-        assert_eq!(amf_ltr_frames(&asked) > 0, references != 1, "{references}");
+        assert_eq!(
+            amf_ltr_frames(&config, &asked),
+            amf_ltr_frames(&config, &never_asked)
+        );
+        assert_eq!(
+            amf_ltr_frames(&config, &asked) > 0,
+            references != 1,
+            "{references}"
+        );
     }
 }
 
@@ -350,16 +377,23 @@ fn client_slice_requests_are_best_effort_but_configured_tiles_are_required() {
         find(&properties, "Av1NumTilesPerFrame"),
         Some((Value::Integer(4), false))
     );
+    let configured = Config::parse("amd_av1_tiles=2\n").unwrap();
+    let properties = amf(&configured, &av1).unwrap();
+    assert_eq!(
+        find(&properties, "Av1NumTilesPerFrame"),
+        Some((Value::Integer(2), true))
+    );
 }
 
 #[test]
 fn one_reference_avc_uses_idr_recovery_without_ltr_marks() {
+    let config = Config::parse("amd_ltr_frames=4\n").unwrap();
     let stream = Negotiated {
         references: 1,
         ..Default::default()
     };
     let mut recovery = crate::ltr::References::new(
-        amf_ltr_frames(&stream),
+        amf_ltr_frames(&config, &stream),
         crate::ltr::Counter::for_codec(stream.codec),
     );
     for frame in 1..=64 {
@@ -373,17 +407,24 @@ fn one_reference_avc_uses_idr_recovery_without_ltr_marks() {
 }
 
 #[test]
-fn amf_ltr_keeps_anchors_for_unrestricted_av1_even_if_intra_refresh_requested() {
+fn amf_ltr_preserves_unrestricted_clients_and_explicit_disable() {
     let stream = Negotiated {
         codec: 2,
         ..Default::default()
     };
-    assert_eq!(amf_ltr_frames(&stream), 4);
-    assert_eq!(
-        amf_ltr_frames(&Negotiated {
-            intra_refresh: true,
-            ..stream
-        }),
-        4
-    );
+    for (requested, expected) in [(-1, 0), (0, 0), (1, 1), (4, 4), (99, 4)] {
+        let config = Config::parse(&format!("amd_ltr_frames={requested}\n")).unwrap();
+        assert_eq!(amf_ltr_frames(&config, &stream), expected);
+        // AV1 does not refresh, so asking for it keeps the anchors.
+        assert_eq!(
+            amf_ltr_frames(
+                &config,
+                &Negotiated {
+                    intra_refresh: true,
+                    ..stream.clone()
+                }
+            ),
+            expected
+        );
+    }
 }

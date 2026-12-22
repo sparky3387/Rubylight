@@ -184,6 +184,9 @@ public class GameRecoveryChromaTest {
             setBudget(game, attempts, started);
             PreferenceConfiguration config = ReflectionHelpers.getField(game, "prefConfig");
             config.autoReconnect = false;
+            // Verify opt-in (attempts == 0) shows the toast and default disableWarnings == true
+            // (attempts == 1) still restarts silently while keeping the status note.
+            config.disableWarnings = (attempts == 1);
             RecoveryBridge.connectivityTests = 0;
             org.robolectric.shadows.ShadowToast.reset();
             try {
@@ -196,18 +199,15 @@ public class GameRecoveryChromaTest {
                 assertTrue(again.getBooleanExtra("PackedChromaOff", false));
                 assertEquals(73, again.getIntExtra(Game.EXTRA_APP_ID, 0));
                 assertEquals("not counted as a recovery", attempts, again.getIntExtra("RecoveryAttempts", 0));
-                // Said every time: this restart is slower than one decided before the launch.
-                assertEquals(1, org.robolectric.shadows.ShadowToast.shownToastCount());
+                assertEquals(config.disableWarnings ? 0 : 1,
+                        org.robolectric.shadows.ShadowToast.shownToastCount());
+                if (config.disableWarnings) {
+                    assertFalse("status line still records fallback note", game.messages.notes().isEmpty());
+                }
             } finally {
                 cleanupRecovery(game);
             }
         }
-    }
-
-    @Test
-    public void onlyAStartThatLaunchedBesideTheGameReconnectsAfterAFullChromaRefusal() {
-        assertTrue(com.limelight.binding.video.PackedFallback.restartsAsTheSameStart(false));
-        assertFalse(com.limelight.binding.video.PackedFallback.restartsAsTheSameStart(true));
     }
 
     @Test

@@ -61,6 +61,30 @@ fn a_hand_set_mode_with_the_same_refresh_survives_a_crashed_apply() {
 }
 
 #[test]
+fn restore_mode_needed_distinguishes_59_94_from_60_00() {
+    let original = (3840, 2160, 60_000);
+    let applied = (3840, 2160, 59_940);
+    // Still at the stream's 59.940 Hz mode (or within 5 mHz): restore 60.000 Hz.
+    assert!(restore_mode_needed(false, applied, applied, original));
+    assert!(restore_mode_needed(
+        false,
+        (3840, 2160, 59_941),
+        applied,
+        original
+    ));
+    // User already put 60.000 Hz back by hand: do not treat 60.000 as 59.940.
+    assert!(!restore_mode_needed(false, original, applied, original));
+    // Conversely, if stream set 60.000 over 120.000 and user switched to 59.940 by hand,
+    // crash recovery must keep the user's 59.940 choice.
+    assert!(!restore_mode_needed(
+        true,
+        (3840, 2160, 59_940),
+        (3840, 2160, 60_000),
+        (3840, 2160, 120_000)
+    ));
+}
+
+#[test]
 fn a_requested_mode_entry_keeps_its_marker_until_released() -> Result<()> {
     let directory = tempfile::tempdir()?;
     let path = directory.path().join("display-recovery.json");
@@ -373,6 +397,7 @@ fn a_kept_entry_gives_its_originals_until_released() -> Result<()> {
         Pending {
             hdr: Some(false),
             mode: Some(((3840, 2160, 60000), (1920, 1080, 120000))),
+            mode_requested: false,
             profile: Some(None),
             rotation: Some(1),
             scale: Some(100),
@@ -697,4 +722,121 @@ fn reset_scope_replays_live_entries_owned_by_the_current_process() -> Result<()>
         "RecoverScope::All must replay and clear live entries owned by the current host"
     );
     Ok(())
+}
+
+#[test]
+fn an_absent_virtual_entry_expires_on_its_second_absence_and_a_physical_one_after_the_grace() {
+    let grace_ms = u64::try_from(ABSENT_EXPIRY_GRACE.as_millis()).unwrap();
+    let now = 100 * grace_ms;
+    // Rubylight virtual: the first absence only stamps the entry (a
+    // transient enumeration miss is kept); the second consecutive one —
+    // stamp present — expires it, however soon it follows the first.
+    assert!(!expired_absent(true, None, now));
+    assert!(expired_absent(true, Some(now), now));
+    assert!(expired_absent(true, Some(now - 1), now));
+    // Physical: kept until the grace since first seen absent has elapsed.
+    assert!(!expired_absent(false, None, now));
+    assert!(!expired_absent(false, Some(now), now));
+    assert!(!expired_absent(false, Some(now - grace_ms + 1), now));
+    assert!(expired_absent(false, Some(now - grace_ms), now));
+    // The virtual/absent markers survive the display-settings copy recovery
+    // keeps, and an older journal without them reads as physical/new.
+    let entry = Entry {
+        hdr: Some((false, true)),
+        virtual_display: true,
+        absent_since_unix_ms: Some(42),
+        ..Default::default()
+    };
+    let kept = entry.display_settings();
+    assert!(kept.virtual_display);
+    assert_eq!(kept.absent_since_unix_ms, Some(42));
+    let old: Entry = serde_json::from_str(r#"{"output":"","mode":null,"hdr":null}"#).unwrap();
+    assert!(!old.virtual_display && old.absent_since_unix_ms.is_none());
+}
+
+#[test]
+fn a_drifted_dpi_baseline_is_kept_for_retry_and_a_settled_one_clears() {
+    let mut baseline = Some(
+        [("tv".to_owned(), 100), ("side".to_owned(), 125)]
+            .into_iter()
+            .collect::<BTreeMap<_, _>>(),
+    );
+    // Only the drifted display stays owed; the settled one clears.
+    retain_drifted_baseline(&mut baseline, &["tv".to_owned()]);
+    assert_eq!(
+        baseline,
+        Some([("tv".to_owned(), 100)].into_iter().collect())
+    );
+    retain_drifted_baseline(&mut baseline, &[]);
+    assert_eq!(baseline, None);
+    retain_drifted_baseline(&mut baseline, &["tv".to_owned()]);
+    assert_eq!(baseline, None);
+}
+
+mod adoption_tests {
+    use super::super::*;
+
+    #[test]
+    fn adopting_stale_entry_clears_stale_and_stamps_current_host_while_leaving_other_stale_entries()
+    -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("display-recovery.json");
+        let pid = std::process::id();
+        let started = identity(pid)?.unwrap();
+        let initial = Journal {
+            pid: 0,
+            started: 0,
+            entries: BTreeMap::from([
+                (
+                    "adopted".into(),
+                    Entry {
+                        output: r"\\.\DISPLAY1".into(),
+                        hdr: Some((false, true)),
+                        stale: true,
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "leftover".into(),
+                    Entry {
+                        output: r"\\.\DISPLAY2".into(),
+                        hdr: Some((false, true)),
+                        stale: false,
+                        ..Default::default()
+                    },
+                ),
+            ]),
+        };
+        butterpollo_session::state::write_json(&path, &initial)?;
+
+        let (_, updated) = update_journal_at(&path, pid, started, |journal| {
+            let entry = journal.entries.entry("adopted".into()).or_default();
+            entry.output = r"\\.\DISPLAY1".into();
+            entry.stale = false;
+            entry.absent_since_unix_ms = None;
+        })?;
+        assert_eq!(updated.pid, pid);
+        assert_eq!(updated.started, started);
+        assert!(!updated.entries["adopted"].stale);
+        assert!(updated.entries["leftover"].stale);
+
+        let mut recovered_ids = Vec::new();
+        let ran = recover_pending_at(&path, |p| {
+            let mut j = read_journal(p)?;
+            for (id, entry) in j.entries.iter() {
+                if entry.stale {
+                    recovered_ids.push(id.clone());
+                }
+            }
+            j.entries.retain(|_, entry| !entry.stale);
+            butterpollo_session::state::write_json(p, &j)
+        })?;
+        assert!(ran);
+        assert_eq!(recovered_ids, ["leftover"]);
+        let after = read_journal(&path)?;
+        assert!(after.entries.contains_key("adopted"));
+        assert!(!after.entries["adopted"].stale);
+        assert!(!path_has_pending_recovery(&path));
+        Ok(())
+    }
 }

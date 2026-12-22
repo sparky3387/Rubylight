@@ -96,7 +96,13 @@ impl Ring {
     /// Applies new limits, evicting at once if they shrank.
     pub fn set_limits(&mut self, limits: Limits) {
         self.limits = limits;
-        self.evict();
+        self.evict_internal(None);
+    }
+
+    /// Applies new limits and appends any evicted unshared video buffers to `recycled`.
+    pub fn set_limits_recycling(&mut self, limits: Limits, recycled: &mut Vec<Vec<u8>>) {
+        self.limits = limits;
+        self.evict_internal(Some(recycled));
     }
 
     /// Counts config epochs: it advances whenever a keyframe starts a new one.
@@ -118,6 +124,38 @@ impl Ring {
     }
 
     pub fn push_video(&mut self, info: &StreamInfo, frame: VideoFrame) -> Pushed {
+        self.push_video_internal(info, frame, None)
+    }
+
+    /// Pushes one video frame into the ring, returning any dropped or evicted
+    /// unshared frame buffers in `recycled` so callers can reuse them without allocating.
+    pub fn push_video_recycling(
+        &mut self,
+        info: &StreamInfo,
+        frame: VideoFrame,
+        recycled: &mut Vec<Vec<u8>>,
+    ) -> Pushed {
+        self.push_video_internal(info, frame, Some(recycled))
+    }
+
+    fn recycle_gop(gop: Gop, recycled: &mut Vec<Vec<u8>>) {
+        for frame in gop.frames {
+            Self::recycle_frame(frame, recycled);
+        }
+    }
+
+    fn recycle_frame(frame: VideoFrame, recycled: &mut Vec<Vec<u8>>) {
+        if let Ok(bytes) = std::sync::Arc::try_unwrap(frame.data) {
+            recycled.push(bytes);
+        }
+    }
+
+    fn push_video_internal(
+        &mut self,
+        info: &StreamInfo,
+        frame: VideoFrame,
+        mut recycled: Option<&mut Vec<Vec<u8>>>,
+    ) -> Pushed {
         let bytes = frame.data.len();
         if frame.idr {
             let sets = ParamSets::from_frame(info.codec, &frame.data);
@@ -131,6 +169,9 @@ impl Ring {
                     .map(|config| config.params.clone())
             };
             let Some(params) = params else {
+                if let Some(out) = recycled.as_deref_mut() {
+                    Self::recycle_frame(frame, out);
+                }
                 return self.await_keyframe();
             };
             let changed = self
@@ -139,7 +180,13 @@ impl Ring {
                 .is_none_or(|config| config.info != *info || config.params != params);
             if changed {
                 // A clip never mixes epochs, so the old one can go now.
-                self.gops.clear();
+                if let Some(out) = recycled.as_deref_mut() {
+                    for gop in self.gops.drain(..) {
+                        Self::recycle_gop(gop, out);
+                    }
+                } else {
+                    self.gops.clear();
+                }
                 self.video_bytes = 0;
                 self.epoch += 1;
                 self.config = Some(Config {
@@ -158,10 +205,16 @@ impl Ring {
                 .as_ref()
                 .is_some_and(|config| config.info == *info);
             if self.awaiting || self.gops.is_empty() || !same_config {
+                if let Some(out) = recycled.as_deref_mut() {
+                    Self::recycle_frame(frame, out);
+                }
                 return self.await_keyframe();
             }
             if self.gops.len() == 1 && self.video_bytes + bytes > self.limits.max_bytes {
                 // The newest GOP stays whole and decodable; a keyframe starts the next.
+                if let Some(out) = recycled.as_deref_mut() {
+                    Self::recycle_frame(frame, out);
+                }
                 return self.await_keyframe();
             }
             if let Some(gop) = self.gops.back_mut() {
@@ -170,7 +223,7 @@ impl Ring {
             }
         }
         self.video_bytes += bytes;
-        self.evict();
+        self.evict_internal(recycled);
         Pushed::Stored
     }
 
@@ -182,7 +235,7 @@ impl Ring {
     pub fn push_audio(&mut self, packet: AudioPacket) {
         self.audio_bytes += packet.data.len();
         self.audio.push_back(packet);
-        self.evict();
+        self.evict_internal(None);
     }
 
     /// A tap packet was lost: video waits for the next keyframe; stored frames stay.
@@ -210,6 +263,18 @@ impl Ring {
     /// Drops everything; the next keyframe starts a new epoch.
     pub fn clear(&mut self) {
         self.gops.clear();
+        self.clear_tail();
+    }
+
+    /// Drops everything and returns any unshared video buffers in `recycled`.
+    pub fn clear_recycling(&mut self, recycled: &mut Vec<Vec<u8>>) {
+        for gop in self.gops.drain(..) {
+            Self::recycle_gop(gop, recycled);
+        }
+        self.clear_tail();
+    }
+
+    fn clear_tail(&mut self) {
         self.audio.clear();
         self.video_bytes = 0;
         self.audio_bytes = 0;
@@ -257,15 +322,15 @@ impl Ring {
             .map(|frame| frame.pts_us)
     }
 
-    fn evict(&mut self) {
+    fn evict_internal(&mut self, mut recycled: Option<&mut Vec<Vec<u8>>>) {
         if let Some(newest) = self.newest_video() {
             let horizon = newest.checked_sub(self.limits.max_us);
             while self.gops.len() > 1 && horizon.is_some_and(|at| self.gops[1].start() <= at) {
-                self.pop_gop();
+                self.pop_gop_internal(recycled.as_deref_mut());
             }
         }
         while self.gops.len() > 1 && self.bytes() > self.limits.max_bytes {
-            self.pop_gop();
+            self.pop_gop_internal(recycled.as_deref_mut());
         }
         let floor = match self.gops.front() {
             Some(oldest) => oldest.start(),
@@ -281,9 +346,12 @@ impl Ring {
         }
     }
 
-    fn pop_gop(&mut self) {
+    fn pop_gop_internal(&mut self, recycled: Option<&mut Vec<Vec<u8>>>) {
         if let Some(gop) = self.gops.pop_front() {
             self.video_bytes -= gop.bytes;
+            if let Some(out) = recycled {
+                Self::recycle_gop(gop, out);
+            }
         }
     }
 

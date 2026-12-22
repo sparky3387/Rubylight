@@ -135,6 +135,7 @@ function Install-Package {
     $before = @(Get-Packages)
     $hadDevice = [bool](Get-Device)
     $addRestart = $false
+    $packageChanged = $false
     try {
         if ($status -eq 'Valid') {
             $publisher = (Get-AuthenticodeSignature -LiteralPath (Join-Path $work 'rubylight_vgamepad.cat')).SignerCertificate
@@ -173,6 +174,21 @@ function Install-Package {
             Add-Package $inf
             if ($LASTEXITCODE -eq 3010) { $addRestart = $true }
             if (-not $addRestart -and (Get-CurrentPackage) -ne $ours) { throw "the device uses $(Get-CurrentPackage), not $ours" }
+            $packageChanged = $true
+        }
+        if ($packageChanged -and -not $addRestart) {
+            # The driver package changed under the device: restart it now and wait for it to
+            # come back, so the stack the host opens afterwards is the new one settled instead
+            # of a half-restarted one whose VHF children swallow input until the host restarts.
+            $device = @(Get-Device)[0]
+            if ($device -and $device.Problem -notin 'CM_PROB_DISABLED', 'CM_PROB_DISABLED_SERVICE') {
+                Invoke-Restartable @('/restart-device', $device.InstanceId)
+                $deadline = (Get-Date).AddSeconds(30)
+                do {
+                    Start-Sleep -Milliseconds 500
+                    $device = @(Get-Device)[0]
+                } while ($device -and $device.Status -ne 'OK' -and (Get-Date) -lt $deadline)
+            }
         }
         $device = @(Get-Device)[0]
         if (-not $addRestart -and $device -and $device.Status -ne 'OK' -and $device.Problem -notin 'CM_PROB_DISABLED', 'CM_PROB_DISABLED_SERVICE') {

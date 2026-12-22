@@ -9,29 +9,188 @@
 //! the signed-in user.
 use crate::process::{FocusSnapshot, store_client};
 use crate::state::Shared;
+use butterpollo_session::{
+    launcher_prompt::{Window, launcher_of},
+    steam::Process,
+};
 use butterpollo_win_graphics::foreground::ForegroundWindow;
+use butterpollo_win_io::window_list::TopWindow;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     time::{Duration, Instant},
 };
 
 /// How often the game's window is looked at; every `launch_curtain::EVERY` while a curtain is up.
 pub const EVERY: Duration = Duration::from_secs(2);
 
+pub(crate) trait DesktopReader {
+    fn session_processes(&mut self) -> anyhow::Result<Vec<Process>>;
+    fn visible_windows(&mut self) -> Vec<TopWindow>;
+    fn active_process(&mut self) -> Option<u32>;
+    fn active_window(&mut self) -> Option<ForegroundWindow>;
+    fn image_path(&mut self, pid: u32) -> Option<String>;
+    fn secure_desktop_shown(&mut self) -> bool;
+}
+
+#[derive(Default)]
+pub(crate) struct WinDesktop;
+
+impl DesktopReader for WinDesktop {
+    fn session_processes(&mut self) -> anyhow::Result<Vec<Process>> {
+        crate::process::session_processes()
+    }
+    fn visible_windows(&mut self) -> Vec<TopWindow> {
+        butterpollo_win_io::window_list::visible()
+    }
+    fn active_process(&mut self) -> Option<u32> {
+        butterpollo_win_graphics::foreground::active_process()
+    }
+    fn active_window(&mut self) -> Option<ForegroundWindow> {
+        butterpollo_win_graphics::foreground::active_window()
+    }
+    fn image_path(&mut self, pid: u32) -> Option<String> {
+        butterpollo_win_io::process::image_path(pid)
+    }
+    fn secure_desktop_shown(&mut self) -> bool {
+        butterpollo_win_io::input::secure_desktop_shown()
+    }
+}
+
+/// Shared per-tick snapshot of session processes, visible top-level windows, foreground state,
+/// and cached process image paths so `launcher_watch`, `launch_focus`, and `launch_curtain` do
+/// not repeat OS enumerations on the same housekeeping tick.
+#[derive(Default)]
+pub(crate) struct DesktopSnapshot<R = WinDesktop> {
+    reader: R,
+    processes: Option<Option<Vec<Process>>>,
+    visible_windows: Option<Vec<TopWindow>>,
+    foreground_process: Option<Option<u32>>,
+    foreground_window: Option<Option<ForegroundWindow>>,
+    image_paths: HashMap<u32, Option<String>>,
+}
+
+impl<R: DesktopReader> DesktopSnapshot<R> {
+    #[cfg(test)]
+    pub(crate) fn with_reader(reader: R) -> Self {
+        Self {
+            reader,
+            processes: None,
+            visible_windows: None,
+            foreground_process: None,
+            foreground_window: None,
+            image_paths: HashMap::new(),
+        }
+    }
+
+    fn cached_image_path<'a>(
+        reader: &mut R,
+        cache: &'a mut HashMap<u32, Option<String>>,
+        pid: u32,
+    ) -> Option<&'a str> {
+        cache
+            .entry(pid)
+            .or_insert_with(|| reader.image_path(pid))
+            .as_deref()
+    }
+
+    pub(crate) fn candidate_pids(&mut self, focus: &FocusSnapshot) -> BTreeSet<u32> {
+        let reader = &mut self.reader;
+        self.processes
+            .get_or_insert_with(|| reader.session_processes().ok())
+            .as_deref()
+            .map_or_else(BTreeSet::new, |procs| focus.candidates_in(procs))
+    }
+
+    pub(crate) fn game_windows(&mut self, pids: &BTreeSet<u32>) -> (Vec<(u32, bool)>, Option<u32>) {
+        let reader = &mut self.reader;
+        let visible = self
+            .visible_windows
+            .get_or_insert_with(|| reader.visible_windows());
+        let windows = filter_visible_game_windows(visible, pids);
+        let fg = *self
+            .foreground_process
+            .get_or_insert_with(|| reader.active_process());
+        (windows, fg)
+    }
+
+    pub(crate) fn curtain_windows(
+        &mut self,
+        pids: &BTreeSet<u32>,
+    ) -> (Vec<(u32, bool)>, Option<ForegroundWindow>) {
+        let reader = &mut self.reader;
+        let visible = self
+            .visible_windows
+            .get_or_insert_with(|| reader.visible_windows());
+        let windows = filter_visible_game_windows(visible, pids);
+        let fg = *self
+            .foreground_window
+            .get_or_insert_with(|| reader.active_window());
+        (windows, fg)
+    }
+
+    pub(crate) fn is_store_client(&mut self, pid: u32) -> bool {
+        Self::cached_image_path(&mut self.reader, &mut self.image_paths, pid)
+            .is_some_and(is_store_client_path)
+    }
+
+    pub(crate) fn launcher_windows(&mut self) -> Vec<Window> {
+        let reader = &mut self.reader;
+        let image_paths = &mut self.image_paths;
+        let visible = self
+            .visible_windows
+            .get_or_insert_with(|| reader.visible_windows());
+        visible
+            .iter()
+            .filter_map(|window| {
+                let path = Self::cached_image_path(reader, image_paths, window.pid)?;
+                let program = path.rsplit(['/', '\\']).next().unwrap_or(path).to_owned();
+                launcher_of(&program)?;
+                Some(Window {
+                    process: program,
+                    title: window.title.clone(),
+                    foreground: window.foreground,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn secure_desktop_shown(&mut self) -> bool {
+        self.reader.secure_desktop_shown()
+    }
+
+    pub(crate) fn invalidate_windows(&mut self) {
+        self.visible_windows = None;
+        self.foreground_process = None;
+        self.foreground_window = None;
+    }
+}
+
 /// One look, from the housekeeping loop.
 pub fn watch(h: &Shared) {
-    look(
+    let mut desktop: DesktopSnapshot = Default::default();
+    watch_with(h, &mut desktop);
+}
+
+/// One look using a shared per-tick desktop snapshot.
+pub(crate) fn watch_with<R: DesktopReader>(h: &Shared, desktop: &mut DesktopSnapshot<R>) {
+    look_with(
         h,
+        desktop,
         Instant::now(),
-        |snapshot| snapshot.candidate_pids().unwrap_or_default(),
-        game_windows,
-        is_store_client,
-        butterpollo_win_io::lossless::focus_quietly,
+        |desktop, snapshot| desktop.candidate_pids(snapshot),
+        |desktop, pids| desktop.game_windows(pids),
+        |desktop, pid| desktop.is_store_client(pid),
+        |desktop, pid| {
+            let brought = butterpollo_win_io::lossless::focus_quietly(pid);
+            desktop.invalidate_windows();
+            brought
+        },
     );
 }
 
 /// One look at `now`, keeping `current_app` released while enumerating processes, reading
 /// windows, resolving process image paths, and bringing the chosen window back.
+#[cfg(test)]
 fn look(
     h: &Shared,
     now: Instant,
@@ -39,6 +198,27 @@ fn look(
     read: impl FnOnce(&BTreeSet<u32>) -> (Vec<(u32, bool)>, Option<u32>),
     store_client: impl Fn(u32) -> bool,
     mut bring_back: impl FnMut(u32) -> bool,
+) {
+    let mut ctx = ();
+    look_with(
+        h,
+        &mut ctx,
+        now,
+        |(), snapshot| pids_fn(snapshot),
+        |(), pids| read(pids),
+        |(), pid| store_client(pid),
+        |(), pid| bring_back(pid),
+    );
+}
+
+fn look_with<Ctx>(
+    h: &Shared,
+    ctx: &mut Ctx,
+    now: Instant,
+    pids_fn: impl FnOnce(&mut Ctx, &FocusSnapshot) -> BTreeSet<u32>,
+    read: impl FnOnce(&mut Ctx, &BTreeSet<u32>) -> (Vec<(u32, bool)>, Option<u32>),
+    store_client: impl Fn(&mut Ctx, u32) -> bool,
+    mut bring_back: impl FnMut(&mut Ctx, u32) -> bool,
 ) {
     let snapshot = {
         let Some(current) = h.try_current_app() else {
@@ -49,13 +229,13 @@ fn look(
         };
         snapshot
     };
-    let pids = pids_fn(&snapshot);
+    let pids = pids_fn(ctx, &snapshot);
     let (windows, foreground) = if pids.is_empty() {
         (Vec::new(), None)
     } else {
-        read(&pids)
+        read(ctx, &pids)
     };
-    let fg_is_store = foreground.is_some_and(&store_client);
+    let fg_is_store = foreground.is_some_and(|pid| store_client(ctx, pid));
     let action = {
         let Some(mut current) = h.try_current_app() else {
             return;
@@ -67,7 +247,7 @@ fn look(
         })
     };
     if let Some((pid, app_name)) = action {
-        let brought = bring_back(pid);
+        let brought = bring_back(ctx, pid);
         tracing::info!(
             app = %app_name,
             pid,
@@ -77,9 +257,9 @@ fn look(
     }
 }
 
-fn visible_game_windows(pids: &BTreeSet<u32>) -> Vec<(u32, bool)> {
-    butterpollo_win_io::window_list::visible()
-        .into_iter()
+fn filter_visible_game_windows(windows: &[TopWindow], pids: &BTreeSet<u32>) -> Vec<(u32, bool)> {
+    windows
+        .iter()
         .filter(|window| {
             !window.owned && !window.tool && !window.cloaked && pids.contains(&window.pid)
         })
@@ -87,34 +267,11 @@ fn visible_game_windows(pids: &BTreeSet<u32>) -> Vec<(u32, bool)> {
         .collect()
 }
 
-/// The game's unowned, uncloaked top-level windows now on the desktop (`pid`, minimised), and
-/// the active non-shell process in front.
-pub(crate) fn game_windows(pids: &BTreeSet<u32>) -> (Vec<(u32, bool)>, Option<u32>) {
-    (
-        visible_game_windows(pids),
-        butterpollo_win_graphics::foreground::active_process(),
-    )
-}
-
-/// The game's visible top-level windows and a single consistent foreground-window snapshot, so
-/// the launch curtain reads `GetForegroundWindow()` once per look rather than racing a second
-/// foreground read against the process id.
-pub(crate) fn curtain_windows(
-    pids: &BTreeSet<u32>,
-) -> (Vec<(u32, bool)>, Option<ForegroundWindow>) {
-    (
-        visible_game_windows(pids),
-        butterpollo_win_graphics::foreground::active_window(),
-    )
-}
-
-/// Whether a process's program is a store client's or launcher's (Steam, Epic, EA, Ubisoft,
+/// Whether a process image path belongs to a store client or launcher (Steam, Epic, EA, Ubisoft,
 /// Xbox): its window in front of the game's is what the game is brought back over.
-pub(crate) fn is_store_client(pid: u32) -> bool {
-    butterpollo_win_io::process::image_path(pid).is_some_and(|path| {
-        let name = path.rsplit(['/', '\\']).next().unwrap_or(&path);
-        store_client(name) || butterpollo_session::launcher_prompt::launcher_of(name).is_some()
-    })
+fn is_store_client_path(path: &str) -> bool {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    store_client(name) || launcher_of(name).is_some()
 }
 
 /// Coverage verdict for the game's foreground window during a launch curtain look.
@@ -357,5 +514,139 @@ mod tests {
             classify_foreground(Some(fullscreen_no_monitors), 30, None),
             ForegroundSize::Fullscreen
         );
+    }
+
+    #[test]
+    fn shared_desktop_snapshot_deduplicates_scans_across_all_three_launch_watchers() {
+        use std::cell::Cell;
+
+        struct CountingReader {
+            process_scans: Cell<usize>,
+            window_scans: Cell<usize>,
+            image_lookups: Cell<usize>,
+        }
+
+        impl DesktopReader for &CountingReader {
+            fn session_processes(&mut self) -> anyhow::Result<Vec<Process>> {
+                self.process_scans.set(self.process_scans.get() + 1);
+                Ok(vec![
+                    Process {
+                        pid: 99,
+                        parent: 0,
+                        started: 1,
+                        name: "steam.exe".into(),
+                    },
+                    Process {
+                        pid: 30,
+                        parent: 0,
+                        started: 2,
+                        name: "game.exe".into(),
+                    },
+                ])
+            }
+
+            fn visible_windows(&mut self) -> Vec<TopWindow> {
+                self.window_scans.set(self.window_scans.get() + 1);
+                vec![
+                    TopWindow {
+                        pid: 99,
+                        title: "Updating".into(),
+                        foreground: true,
+                        minimized: false,
+                        owned: false,
+                        tool: false,
+                        cloaked: false,
+                    },
+                    TopWindow {
+                        pid: 30,
+                        title: "MyGame".into(),
+                        foreground: false,
+                        minimized: false,
+                        owned: false,
+                        tool: false,
+                        cloaked: false,
+                    },
+                ]
+            }
+
+            fn active_process(&mut self) -> Option<u32> {
+                Some(30)
+            }
+
+            fn active_window(&mut self) -> Option<ForegroundWindow> {
+                Some(ForegroundWindow {
+                    pid: 30,
+                    window_rect: [0, 0, 1920, 1080],
+                    window_monitor_rect: Some([0, 0, 1920, 1080]),
+                    exclusive_fullscreen: true,
+                })
+            }
+
+            fn image_path(&mut self, pid: u32) -> Option<String> {
+                self.image_lookups.set(self.image_lookups.get() + 1);
+                match pid {
+                    99 => Some(r"C:\Program Files (x86)\Steam\steam.exe".into()),
+                    30 => Some(r"C:\Games\MyGame\game.exe".into()),
+                    _ => None,
+                }
+            }
+
+            fn secure_desktop_shown(&mut self) -> bool {
+                false
+            }
+        }
+
+        let f = Fixture::new();
+        let mut steam_app = launching_steam_app();
+        steam_app.owner = "owner".into();
+        *f.host.current_app.lock().unwrap() = Some(steam_app);
+
+        let reader = CountingReader {
+            process_scans: Cell::new(0),
+            window_scans: Cell::new(0),
+            image_lookups: Cell::new(0),
+        };
+        let mut desktop = DesktopSnapshot::with_reader(&reader);
+        crate::launcher_watch::watch_with(&f.host, &mut desktop);
+
+        let mut app = RunningApp::with_environment(&App::desktop(), BTreeMap::new()).unwrap();
+        app.owner = "owner".into();
+        app.mark_launching();
+        let check = app.observe_foreground(30, "game.exe").unwrap();
+        app.finish_foreground(check, crate::process::ForegroundVerdict::Foreign(2));
+        let generation = app.generation.clone();
+        *f.host.current_app.lock().unwrap() = Some(app);
+        f.host
+            .curtain
+            .begin_with_display("l1", "owner", generation, false, None);
+
+        crate::launch_focus::watch_with(&f.host, &mut desktop);
+        crate::launch_curtain::tick_with(&f.host, &mut desktop);
+
+        assert_eq!(
+            reader.process_scans.get(),
+            1,
+            "session processes must be enumerated at most once per tick"
+        );
+        assert_eq!(
+            reader.window_scans.get(),
+            1,
+            "visible windows must be enumerated at most once when no bring_back occurs"
+        );
+        assert_eq!(
+            reader.image_lookups.get(),
+            2,
+            "each visible PID's image path is looked up once and shared"
+        );
+
+        desktop.invalidate_windows();
+        crate::launch_focus::watch_with(&f.host, &mut desktop);
+        assert_eq!(
+            reader.process_scans.get(),
+            1,
+            "window invalidation keeps cached processes and image paths"
+        );
+        assert_eq!(reader.window_scans.get(), 2);
+        assert_eq!(reader.image_lookups.get(), 2);
     }
 }

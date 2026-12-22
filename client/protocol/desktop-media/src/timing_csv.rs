@@ -36,9 +36,10 @@
 //! frame, `|` separated, a raced frame has several), `mid_row_age_ns` (when the beam reaches the
 //! middle row minus when the slice that holds it was ready, for raced frames and for frames shown
 //! whole alike) and `late_slices` (slices the beam had already passed when they were ready).
-//! The seven present-scheduler columns Android appends to the host's (`sched_vsync_ns` to
-//! `drop_reason`) are empty here, so a reader that goes by name sees the same header, but for
-//! `sched_hold_ms`: how long fractional V-Sync held the picture for its turn. A frame the beam race
+//! The present-scheduler columns Android appends to the host's (`sched_vsync_ns` to
+//! `our_stack_ms`) are empty here, so a reader that goes by name sees the same header, but for
+//! `sched_hold_ms` (how long fractional V-Sync held the picture for its turn) and `our_stack_ms`
+//! (enqueue-to-input plus output-to-render). A frame the beam race
 //! did not present has its one present's issue time in `present_ns`.
 //!
 //! Seven more desktop columns break the wait between decoding and showing a picture down
@@ -48,6 +49,10 @@
 //! `present_count` (the chain's count for this present), `stat_present_count`,
 //! `stat_present_refresh` and `stat_sync_refresh` (DXGI_FRAME_STATISTICS' PresentCount,
 //! PresentRefreshCount and SyncRefreshCount) and `stat_sync_ns` (SyncQPCTime on the session clock).
+//!
+//! On Wayland, `glass_ns` dates `glass_frame` on the session clock. The compositor answers
+//! asynchronously. Its `present_to_glass_ms` starts at the feedback request, before the
+//! fractional V-Sync wait, so adding this duration to `present_ns` would count the wait twice.
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
@@ -80,17 +85,17 @@ pub const OWN_COLUMNS: [&str; 32] = [
 
 /// The Android present scheduler's columns after the host's, in `FrameLatencyStats.CSV_HEADER`
 /// order: the desktop has no such scheduler, so they are always empty.
-pub const SCHEDULER_COLUMNS: [&str; 9] = [
+pub const SCHEDULER_COLUMNS: [&str; 10] = [
     "sched_vsync_ns", "sched_hold_ms", "sched_late", "queue_depth", "residency_excess_ms", "in_flight", "drop_reason",
-    "release_timestamp_ns", "handoff_ns",
+    "release_timestamp_ns", "handoff_ns", "our_stack_ms",
 ];
 
 /// The desktop's own columns after those.
-pub const EXTRA_COLUMNS: [&str; 16] = [
+pub const EXTRA_COLUMNS: [&str; 17] = [
     "early", "first_block_ns", "due_ns", "present_begin_ns", "present_count", "stat_present_count", "stat_present_refresh",
     "stat_sync_refresh", "stat_sync_ns",
     "scan_line_at_present", "in_vblank_at_present", "race_reason", "present_ns",
-    "glass_frame", "present_to_glass_ms", "presentation_flags",
+    "glass_frame", "present_to_glass_ms", "presentation_flags", "glass_ns",
 ];
 
 pub fn header() -> String {
@@ -141,10 +146,29 @@ pub struct Row {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Glass {
     pub frame: Option<u32>,
-    /// From the present call to the glass (µs), None when the compositor's clock cannot time it.
+    /// From the feedback request to the glass (µs), None for an untimed answer.
     pub to_glass_us: Option<u64>,
     /// `wp_presentation_feedback.kind` bits.
     pub flags: Option<u32>,
+    /// Presentation timestamp of `frame` on the session clock.
+    pub at_us: Option<u64>,
+}
+
+impl Glass {
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn presented(shown: &crate::stream::wl_presentation::Shown) -> Option<Self> {
+        use crate::stream::wl_presentation::Outcome;
+
+        let Outcome::Presented { to_glass_ns, flags } = shown.outcome else {
+            return None;
+        };
+        Some(Self {
+            frame: Some(shown.frame),
+            to_glass_us: to_glass_ns.map(|ns| ns / 1000),
+            flags: Some(flags),
+            at_us: shown.glass_us(),
+        })
+    }
 }
 
 /// `IDXGISwapChain::GetFrameStatistics` and the chain's present count, read after a present.
@@ -375,10 +399,15 @@ pub fn own_fields(row: &Row, lost: u64, previous_output_us: u64, shown_fps: Opti
 }
 
 /// The scheduler columns of one row: all empty but `sched_hold_ms`, how long fractional V-Sync held
-/// the picture for its turn.
+/// the picture for its turn, and `our_stack_ms`, enqueue-to-input plus output-to-render (Android's
+/// stage-0 plus stage-2, whose handoff is the desktop's render), empty when either span is unmeasured.
 pub fn scheduler_fields(row: &Row) -> String {
     let mut fields = vec![String::new(); SCHEDULER_COLUMNS.len()];
     fields[1] = row.flip.held_wait_us.map_or_else(String::new, |us| milliseconds(us * 1000));
+    if row.enqueue_us > 0 && row.input_us >= row.enqueue_us && row.output_us > 0 && row.render_us >= row.output_us {
+        let at = SCHEDULER_COLUMNS.iter().position(|c| *c == "our_stack_ms").expect("a known column");
+        fields[at] = milliseconds(((row.input_us - row.enqueue_us) + (row.render_us - row.output_us)) * 1000);
+    }
     fields.join(",")
 }
 
@@ -387,7 +416,7 @@ pub fn extra_fields(row: &Row) -> String {
     let count = |n: u32| if n == 0 { String::new() } else { n.to_string() };
     let flip = &row.flip;
     format!(
-        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+        "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
         row.early, timestamp(row.first_block_us), timestamp(row.due_us), timestamp(row.begin_us), count(flip.present_count),
         count(flip.stat_present_count), count(flip.stat_present_refresh), count(flip.stat_sync_refresh), timestamp(flip.stat_sync_us),
         row.scan.line.map_or_else(String::new, |line| line.to_string()),
@@ -397,6 +426,7 @@ pub fn extra_fields(row: &Row) -> String {
         row.glass.frame.map_or_else(String::new, |n| n.to_string()),
         row.glass.to_glass_us.map_or_else(String::new, |us| milliseconds(us * 1000)),
         row.glass.flags.map_or_else(String::new, crate::stream::wl_presentation::flag_names),
+        row.glass.at_us.map_or_else(String::new, timestamp),
     )
 }
 

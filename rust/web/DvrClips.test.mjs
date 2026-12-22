@@ -273,8 +273,8 @@ test('Clips is a page under Advanced, routed from App.svelte, polling the DVR ev
   const advanced = nav.slice(nav.indexOf('export const advanced'));
   assert.match(advanced, /path: '\/clips',\s*label: 'Clips',\s*icon: 'film'/);
   const app = source('App.svelte');
-  assert.match(app, /import Clips from '\.\/pages\/Clips\.svelte';/);
-  assert.match(app, /route\.path === '\/clips'\) return Clips;/);
+  assert.match(app, /Clips: \(\) => import\('\.\/pages\/Clips\.svelte'\)/);
+  assert.match(app, /route\.path === '\/clips'\) return 'Clips';/);
   const page = source('pages/Clips.svelte');
   assert.match(page, /poll\(loadStatus, 2000\)/);
   assert.match(page, /poll\(loadClips, 15_000\)/);

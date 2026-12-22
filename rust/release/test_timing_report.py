@@ -495,9 +495,9 @@ class Formats(Temporary):
         import threading
         path = self.directory / 'host-1.csv'
         path.write_bytes(HOST_SHARED.read_bytes().replace(b'# dropped=2\n', b''))
-        self.assertFalse(timing_report.wait_for_footer(self.directory, .3))
-        self.assertFalse(timing_report.wait_for_footer(self.directory / 'nowhere', .2))
-        timer = threading.Timer(.3, lambda: path.write_bytes(HOST_SHARED.read_bytes()))
+        self.assertFalse(timing_report.wait_for_footer(self.directory, .05))
+        self.assertFalse(timing_report.wait_for_footer(self.directory / 'nowhere', .05))
+        timer = threading.Timer(.05, lambda: path.write_bytes(HOST_SHARED.read_bytes()))
         timer.start()
         self.addCleanup(timer.join)
         self.assertTrue(timing_report.wait_for_footer(self.directory, 5))

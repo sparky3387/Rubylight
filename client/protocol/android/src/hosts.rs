@@ -32,6 +32,9 @@ pub(crate) fn jstr(env: &mut JNIEnv, value: &JString) -> Option<String> {
 #[serde(default)]
 pub(crate) struct JniHostDto {
     pub(crate) uuid: String,
+    // Only the registry may supply an identity distinct from its local key.
+    #[serde(skip_deserializing)]
+    server_id: String,
     pub(crate) name: String,
     pub(crate) local: Option<EndpointSlot>,
     pub(crate) remote: Option<EndpointSlot>,
@@ -139,6 +142,7 @@ pub(crate) fn entry_to_dto(entry: &HostEntry) -> JniHostDto {
         .map(|der| base64_encode(&der));
     JniHostDto {
         uuid: entry.shared.unique_id.clone(),
+        server_id: entry.server_id().to_owned(),
         name: entry.shared.name.clone(),
         local,
         remote,
@@ -331,6 +335,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_marked_registry_entry_exposes_a_distinct_server_id() {
+        let mut entry = HostEntry::default();
+        entry.shared.unique_id = "pc#48989".into();
+        assert_eq!(entry_to_dto(&entry).server_id, "pc#48989");
+        entry
+            .extra
+            .insert("nightjar_sibling_of".into(), "pc".into());
+        let dto = entry_to_dto(&entry);
+        assert_eq!(dto.uuid, "pc#48989");
+        assert_eq!(dto.server_id, "pc");
+        let input =
+            serde_json::from_str::<JniHostDto>(r#"{"uuid":"pc#48989","server_id":"pc"}"#).unwrap();
+        assert_eq!(dto_to_entry(input).server_id(), "pc#48989");
+    }
+
+    #[test]
     fn base64_and_dto_roundtrip() {
         let raw = b"\x30\x82\x01\x0a\x00\xff";
         let b64 = base64_encode(raw);
@@ -338,6 +358,7 @@ mod tests {
 
         let dto = JniHostDto {
             uuid: "host-1".into(),
+            server_id: String::new(),
             name: "Rig".into(),
             local: EndpointSlot::new("192.168.1.5", 47989),
             remote: None,
@@ -363,7 +384,10 @@ mod tests {
         });
         let manual_back = entry_to_dto(&manual);
         assert_eq!(manual_back.local, None);
-        assert_eq!(manual_back.manual, EndpointSlot::new("my-pc.example", 47989));
+        assert_eq!(
+            manual_back.manual,
+            EndpointSlot::new("my-pc.example", 47989)
+        );
 
         // Remote-only Android host.
         let remote = dto_to_entry(JniHostDto {
@@ -395,7 +419,10 @@ mod tests {
         desktop_manual.shared.manual = true;
         let desk_manual_dto = entry_to_dto(&desktop_manual);
         assert_eq!(desk_manual_dto.local, None);
-        assert_eq!(desk_manual_dto.manual, EndpointSlot::new("desk.example", 47989));
+        assert_eq!(
+            desk_manual_dto.manual,
+            EndpointSlot::new("desk.example", 47989)
+        );
 
         // Desktop-only LAN entry without Android slot fields maps shared.address -> local with actual port.
         let mut desktop_lan = HostEntry::default();
@@ -438,7 +465,9 @@ mod tests {
         desktop.shared.full_chroma.modes = Some(3);
         desktop.shared.internet_play = Some("secret-token".into());
         desktop.pinned_endpoint = EndpointSlot::new("10.0.0.50", 48000);
-        desktop.extra.insert("settings".into(), serde_json::json!({"fps": 120}));
+        desktop
+            .extra
+            .insert("settings".into(), serde_json::json!({"fps": 120}));
         store.save_records(&[desktop.clone()]).unwrap();
 
         // Android reads, clears local while keeping remote, and upserts.
@@ -446,7 +475,10 @@ mod tests {
         assert_eq!(dto.local, EndpointSlot::new("192.168.1.10", 47989));
         dto.local = None;
         assert!(store.upsert(dto_to_entry(dto.clone())).unwrap());
-        assert!(!store.upsert(dto_to_entry(dto)).unwrap(), "identical second upsert returns false");
+        assert!(
+            !store.upsert(dto_to_entry(dto)).unwrap(),
+            "identical second upsert returns false"
+        );
 
         let reloaded = store.get_by_uuid("pc-1").unwrap();
         assert!(
@@ -467,9 +499,18 @@ mod tests {
         assert!(reloaded.shared.quit_on_leave.contains("uuid:g1"));
         assert!(reloaded.shared.notices.contains("PYROWAVE_FALLBACK"));
         assert_eq!(reloaded.shared.full_chroma.modes, Some(3));
-        assert_eq!(reloaded.shared.internet_play.as_deref(), Some("secret-token"));
-        assert_eq!(reloaded.pinned_endpoint, EndpointSlot::new("10.0.0.50", 48000));
-        assert_eq!(reloaded.extra.get("settings"), Some(&serde_json::json!({"fps": 120})));
+        assert_eq!(
+            reloaded.shared.internet_play.as_deref(),
+            Some("secret-token")
+        );
+        assert_eq!(
+            reloaded.pinned_endpoint,
+            EndpointSlot::new("10.0.0.50", 48000)
+        );
+        assert_eq!(
+            reloaded.extra.get("settings"),
+            Some(&serde_json::json!({"fps": 120}))
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

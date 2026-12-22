@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="settings_global_context">すべての PC のデフォルト設定です。PC ごとに個別のストリーミング設定も使用できます。</string>
-    <string name="settings_changes_saved">変更は自動的に保存されます</string>
     <string name="settings_search_results">検索結果</string>
     <string name="settings_back_to_search">検索結果に戻る</string>
     <string name="settings_back_to_overview">設定に戻る</string>

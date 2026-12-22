@@ -24,15 +24,15 @@ public final class StartRadialWheelState {
     /** Total number of sectors on the radial quick wheel. */
     public static final int SECTOR_COUNT = 8;
 
-    /** The 8 clockwise sectors starting at North (0 deg). */
+    /** The 8 clockwise sectors starting at North (0 deg), aligned 1:1 with Nightjar Desktop. */
     public enum Sector {
         CONTROL_CENTER(0),
         MOUSE_EMULATION(1),
         KEYBOARD(2),
         HUD_CYCLE(3),
-        WINDOWS_KEY(4),
-        GAME_BAR(5),
-        MIC_OR_CLIP(6),
+        SCREENSHOT(4),
+        SAVE_CLIP(5),
+        MIC_MUTE(6),
         DISCONNECT(7);
 
         public final int index;

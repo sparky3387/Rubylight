@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">Як у області</string>
     <string name="pad_zone_indicator_match_value">Як область (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">Непрозорість стіка</string>
+    <string name="pad_preset_overwrite">Перезаписати</string>
+    <string name="pad_preset_overwrite_title">Перезаписати пресет</string>
+    <string name="pad_preset_overwrite_confirm">Замінити «%1$s» поточною розкладкою? Попередня версія залишиться в історії.</string>
+    <string name="pad_preset_overwrite_exists">Пресет із назвою «%1$s» уже існує. Замінити його поточною розкладкою? Попередня версія залишиться в історії.</string>
+    <string name="pad_preset_save_as_new">Зберегти як новий</string>
+    <string name="pad_preset_history">Історія (%1$d)</string>
+    <string name="pad_preset_history_title">Відновити попередню версію</string>
+    <string name="pad_preset_history_item">Версія %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">Альбомна</string>
+    <string name="pad_preset_history_portrait">Книжкова</string>
+    <string name="pad_preset_undo_delete">Скасувати видалення «%1$s»</string>
 </resources>

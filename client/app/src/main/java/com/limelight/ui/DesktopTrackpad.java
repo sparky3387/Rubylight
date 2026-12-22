@@ -41,6 +41,8 @@ public final class DesktopTrackpad extends View {
     private long downTime;
     private android.graphics.Shader rim;
     private int rimHeight;
+    private boolean highContrast;
+    private int fillColor, activeRimColor, highContrastRimColor, rimTopColor, rimMidColor, rimBottomColor, hintColor;
 
     public DesktopTrackpad(Context context, DesktopControlsConfig configuration, Sink sink) {
         super(context);
@@ -52,6 +54,9 @@ public final class DesktopTrackpad extends View {
                 R.string.desktop_controls_pad_no_tap).split("\n");
         hintLines = !config.tapToClick && !config.mouseButtons ? new String[] {hints[0]} : hints;
         hintPaint.setTextAlign(Paint.Align.CENTER);
+        // The well lets the game through: the hint carries a shadow, as the statistics do.
+        hintPaint.setShadowLayer(2 * density, 0, density / 2, 0xCC000000);
+        resolveThemeColors();
         setMinimumHeight(Math.round(80 * density));
         setClickable(true);
         setFocusable(false);
@@ -73,6 +78,31 @@ public final class DesktopTrackpad extends View {
         this.haptics = haptics;
     }
 
+    private void resolveThemeColors() {
+        Context ctx = getContext();
+        highContrast = AppTheme.isHighContrast(ctx);
+        Context themed = highContrast ? StreamGlass.themed(ctx) : null;
+        fillColor = highContrast ? MaterialColors.getColor(themed, R.attr.glassControlFill, 0)
+                : androidx.core.content.ContextCompat.getColor(ctx, R.color.nj_tint_group_fill);
+        activeRimColor = androidx.core.content.ContextCompat.getColor(ctx, R.color.nj_color_moon);
+        highContrastRimColor = highContrast ? MaterialColors.getColor(themed, R.attr.glassControlRim, 0) : 0;
+        rimTopColor = androidx.core.content.ContextCompat.getColor(ctx, R.color.nj_tint_group_rim_top);
+        rimMidColor = androidx.core.content.ContextCompat.getColor(ctx, R.color.nj_tint_group_rim_mid);
+        rimBottomColor = androidx.core.content.ContextCompat.getColor(ctx, R.color.nj_tint_group_rim_bottom);
+        hintColor = androidx.core.content.ContextCompat.getColor(ctx, R.color.nj_color_label_secondary);
+        rim = null;
+    }
+
+    @Override protected void onAttachedToWindow() {
+        super.onAttachedToWindow();
+        resolveThemeColors();
+    }
+
+    @Override protected void onConfigurationChanged(android.content.res.Configuration newConfig) {
+        super.onConfigurationChanged(newConfig);
+        resolveThemeColors();
+    }
+
     @Override protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
         super.onSizeChanged(width, height, oldWidth, oldHeight);
         bounds.set(density, density, width - density, height - density);
@@ -87,22 +117,20 @@ public final class DesktopTrackpad extends View {
     @Override protected void onDraw(Canvas canvas) {
         super.onDraw(canvas);
         // A well in the stream's glass: the group tint and its lit rim; touched, the moon's ring.
-        boolean highContrast = AppTheme.isHighContrast(getContext());
         float corner = 14 * density;
         paint.setStyle(Paint.Style.FILL);
         paint.setShader(null);
-        paint.setColor(highContrast ? MaterialColors.getColor(StreamGlass.themed(getContext()), R.attr.glassControlFill, 0)
-                : androidx.core.content.ContextCompat.getColor(getContext(), R.color.nj_tint_group_fill));
+        paint.setColor(fillColor);
         canvas.drawRoundRect(bounds, corner, corner, paint);
         paint.setStyle(Paint.Style.STROKE);
         paint.setStrokeWidth(active ? 2 * density : density);
         if (active || highContrast) {
-            paint.setColor(active ? androidx.core.content.ContextCompat.getColor(getContext(), R.color.nj_color_moon) : MaterialColors.getColor(StreamGlass.themed(getContext()), R.attr.glassControlRim, 0));
+            paint.setColor(active ? activeRimColor : highContrastRimColor);
         } else {
             if (rim == null || rimHeight != getHeight()) {
                 rimHeight = getHeight();
-                rim = new android.graphics.LinearGradient(0, 0, 0, rimHeight, new int[] {androidx.core.content.ContextCompat.getColor(getContext(), R.color.nj_tint_group_rim_top),
-                        androidx.core.content.ContextCompat.getColor(getContext(), R.color.nj_tint_group_rim_mid), androidx.core.content.ContextCompat.getColor(getContext(), R.color.nj_tint_group_rim_bottom)},
+                rim = new android.graphics.LinearGradient(0, 0, 0, rimHeight,
+                        new int[] {rimTopColor, rimMidColor, rimBottomColor},
                         new float[] {0f, 0.45f, 1f}, android.graphics.Shader.TileMode.CLAMP);
             }
             paint.setShader(rim);
@@ -110,9 +138,7 @@ public final class DesktopTrackpad extends View {
         canvas.drawRoundRect(bounds, corner, corner, paint);
         paint.setShader(null);
         paint.setStyle(Paint.Style.FILL);
-        hintPaint.setColor(androidx.core.content.ContextCompat.getColor(getContext(), R.color.nj_color_label_secondary));
-        // The well lets the game through: the hint carries a shadow, as the statistics do.
-        hintPaint.setShadowLayer(2 * density, 0, density / 2, 0xCC000000);
+        hintPaint.setColor(hintColor);
         float lineHeight = hintPaint.getFontSpacing();
         float baseline = getHeight() / 2f - (fittedLines.length - 1) * lineHeight / 2f -
                 (hintPaint.ascent() + hintPaint.descent()) / 2f;

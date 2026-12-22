@@ -99,13 +99,14 @@ test('a device sets sound overrides (stream audio, sink, night mode and surround
 
 test('a device sets the couch menu beside its other overrides', () => {
   const before = toDraft(client({ config_overrides: { max_bitrate: 20000 } }));
-  assert.deepEqual(Object.values(before.couch), ['', '', '', '', '', '']);
+  assert.deepEqual(Object.values(before.couch), ['', '', '', '', '', '', '']);
   const set = { couch_menu: 'off', couch_menu_open_with: 'keyboard,touch', couch_menu_controller_chord: ' select ',
-    couch_menu_hold_ms: '1200', couch_menu_corner_hold_ms: '2000', couch_menu_keyboard_chord: 'ctrl+alt+home' };
+    couch_menu_hold_ms: '1200', couch_menu_corner_hold_ms: '2000', couch_menu_keyboard_chord: 'ctrl+alt+home',
+    couch_menu_text_scale: 'large' };
   assert.deepEqual(changes(before, { ...before, couch: set }), {
     config_overrides: { max_bitrate: 20000, couch_menu: false, couch_menu_open_with: 'keyboard,touch',
       couch_menu_controller_chord: 'select', couch_menu_hold_ms: 1200, couch_menu_corner_hold_ms: 2000,
-      couch_menu_keyboard_chord: 'ctrl+alt+home' },
+      couch_menu_keyboard_chord: 'ctrl+alt+home', couch_menu_text_scale: 'large' },
   });
   const stored = toDraft(client({ config_overrides: { couch_menu: 'false', couch_menu_hold_ms: 1500 } }));
   assert.equal(stored.couch.couch_menu, 'off');
@@ -134,7 +135,7 @@ test('the device editor has Sound and Couch menu groups that open on a saved val
   };
   try {
     const body = extra => render(DeviceEditor, { props: { client: client(extra), sleepUnavailable: null } }).body;
-    const section = (html, name) => new RegExp(`<details class="override[^>]*><summary[^>]*>${name}<`).exec(html)[0];
+    const section = (html, name) => new RegExp(`<details class="override[^>]*><summary[^>]*>${name}[\\s\\S]*?</summary>`).exec(html)[0];
     for (const label of [
       'Stream audio', 'Keep PC audio playing', 'Audio output device', 'HDMI AVR · default',
       'Night mode', 'Headphone surround', 'Couch menu triggers', 'Controller hold duration', 'Corner hold duration', 'Keyboard shortcut',

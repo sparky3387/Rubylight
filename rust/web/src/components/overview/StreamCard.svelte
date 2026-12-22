@@ -3,13 +3,15 @@
   import Button from '../Button.svelte';
   import { CODEC_NAMES, type StreamSession, type StutterStageId } from '../../lib/api';
   import { duration, ms } from '../../lib/format';
-  import Sparkline from './Sparkline.svelte';
+  import TelemetrySparklines from './TelemetrySparklines.svelte';
+  import { colorFormat, pipelinePhases, traces } from './studio-telemetry';
 
   let {
     stream,
     busy = false,
+    stale = false,
     ondisconnect,
-  }: { stream: StreamSession; busy?: boolean; ondisconnect: (stream: StreamSession) => void } = $props();
+  }: { stream: StreamSession; busy?: boolean; stale?: boolean; ondisconnect: (stream: StreamSession) => void } = $props();
 
   const stopping = $derived(stream.state === 'STOPPING');
   const perf = $derived(stream.performance);
@@ -20,6 +22,7 @@
     measured && perf.stages && perf.stages.frames > 0 ? perf.stages.present_to_sent : null,
   );
   const codec = $derived((CODEC_NAMES as readonly string[])[stream.video_format] ?? 'Unknown video format');
+  const color = $derived(colorFormat(stream));
   const mbps = $derived(stream.encoder_bitrate_kbps / 1000);
   const starved = $derived(
     stream.pyrowave_minimum_kbps != null && stream.encoder_bitrate_kbps < stream.pyrowave_minimum_kbps,
@@ -37,7 +40,7 @@
   const recommended = $derived(Math.ceil((stream.pyrowave_recommended_kbps ?? 0) / 1000));
   const trend = $derived(perf.history.map((sample) => sample.host_processing_mean_ms));
   const peak = $derived(trend.length ? Math.max(...trend) : 0);
-  const latest = $derived(trend.at(-1) ?? 0);
+  let expanded = $state(false);
 
   const timing = (value: number) => (measured ? ms(value) : '–');
   const pipeline = $derived(stream.pipeline_rates ?? null);
@@ -45,6 +48,7 @@
   const encoders: Record<string, string> = {
     amf: 'AMD AMF',
     nvenc: 'NVIDIA NVENC',
+    qsv: 'Intel Quick Sync',
     pyrowave: 'PyroWave',
   };
   const stutter = $derived(stream.stutter ?? null);
@@ -94,6 +98,7 @@
         (display {stream.display_width}×{stream.display_height}){/if}
     </li>
     <li>{codec}</li>
+    {#if color}<li>{color}</li>{/if}
     {#if stream.encoder}<li>Encoder: {encoders[stream.encoder] ?? 'Other encoder'}</li>{/if}
     {#if stream.hdr}<li><abbr title="High dynamic range">HDR</abbr></li>{/if}
     {#if stream.vrr}<li><abbr title="Variable refresh rate">VRR</abbr></li>{/if}
@@ -117,8 +122,13 @@
     </p>
   {/if}
 
-  <details class="performance">
+  <details class="performance" bind:open={expanded}>
     <summary>Stream details & performance</summary>
+    {#if expanded}
+      <div class="charts">
+        <TelemetrySparklines traces={traces(stream)} phases={pipelinePhases(perf.stages, measured)} {stale} />
+      </div>
+    {/if}
   <dl class="metrics">
     <div>
       <dt>Frame rate</dt>
@@ -139,6 +149,11 @@
       <dt>Host processing</dt>
       <dd class="value num">{timing(perf.host_processing_mean_ms)}</dd>
       <dd class="sub">Average; 99% below <span class="num">{timing(perf.host_processing_p99_ms)}</span></dd>
+      {#if trend.length > 1}
+        <dd class="sub">Peak <span class="num">{ms(peak)}</span> over the last {duration(trend.length)}</dd>
+      {:else}
+        <dd class="sub">Collecting samples…</dd>
+      {/if}
     </div>
     <div>
       <dt>Frame age</dt>
@@ -194,20 +209,6 @@
     <p class="note muted">No frames sent in the last 2 seconds.</p>
   {/if}
 
-  <figure>
-    <figcaption>
-      <span>Average host processing{trend.length > 1 ? `, last ${duration(trend.length)}` : ''}</span>
-      {#if trend.length > 1}<span class="peak num">Peak {ms(peak)}</span>{/if}
-    </figcaption>
-    {#if trend.length > 1}
-      <Sparkline
-        values={trend}
-        label="Host processing over the last {duration(trend.length)}: now {ms(latest)}, peak {ms(peak)}"
-      />
-    {:else}
-      <p class="collecting muted">Collecting samples…</p>
-    {/if}
-  </figure>
   </details>
 </article>
 
@@ -216,7 +217,7 @@
     container-type: inline-size;
     display: grid;
     gap: var(--space-3);
-    padding: var(--space-4) var(--space-5);
+    padding: var(--space-4);
   }
   header {
     display: flex;
@@ -233,7 +234,7 @@
     min-width: 0;
   }
   h3 {
-    font-size: var(--text-lg);
+    font-size: var(--text-md);
     overflow-wrap: anywhere;
   }
   /* Spaced, not dotted: a separator left at the end of a wrapped line reads as noise. */
@@ -251,7 +252,6 @@
   .spec li {
     display: flex;
     align-items: center;
-    white-space: nowrap;
   }
   .metrics {
     display: grid;
@@ -281,7 +281,7 @@
     margin: 0;
   }
   .value {
-    font-size: var(--text-lg);
+    font-size: var(--text-md);
     line-height: 1.3;
   }
   .sub {
@@ -305,31 +305,9 @@
     background: var(--danger-soft);
     color: var(--danger);
   }
-  figure {
-    margin: 0;
+  .charts {
     display: grid;
-    gap: var(--space-1);
-  }
-  figcaption {
-    display: flex;
-    justify-content: space-between;
-    flex-wrap: wrap;
-    gap: var(--space-3);
-    font-size: var(--text-xs);
-    color: var(--muted);
-  }
-  .peak {
-    white-space: nowrap;
-  }
-  @media (max-width: 520px) {
-    .stream {
-      padding: var(--space-4);
-    }
-  }
-  .collecting {
-    height: 40px;
-    display: flex;
-    align-items: center;
-    font-size: var(--text-sm);
+    gap: var(--space-4);
+    margin-block: var(--space-2) var(--space-4);
   }
 </style>

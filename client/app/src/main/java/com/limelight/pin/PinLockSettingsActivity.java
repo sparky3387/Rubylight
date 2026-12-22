@@ -65,6 +65,15 @@ public class PinLockSettingsActivity extends NightjarActivity {
     }
 
     @Override
+    protected void onDestroy() {
+        if (store != null) {
+            store.close();
+            store = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
     protected void onStart() {
         super.onStart();
         if (store.hasPin() && !verified && !awaiting) {
@@ -128,7 +137,6 @@ public class PinLockSettingsActivity extends NightjarActivity {
             case REQUEST_REMOVE:
                 if (ok) {
                     store.removePin();
-                    Toast.makeText(this, R.string.pin_removed, Toast.LENGTH_SHORT).show();
                     verified = false;
                     refresh();
                 }
@@ -246,7 +254,7 @@ public class PinLockSettingsActivity extends NightjarActivity {
         private String graceLabel(int minutes) {
             if (minutes == 0) return getString(R.string.pin_grace_always);
             if (minutes == 60) return getString(R.string.pin_grace_hour);
-            return getString(R.string.pin_grace_minutes, minutes);
+            return getResources().getQuantityString(R.plurals.pin_grace_minutes, minutes, minutes);
         }
 
         private String pcsSummary(PinStore store) {

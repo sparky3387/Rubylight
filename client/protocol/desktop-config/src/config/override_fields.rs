@@ -1,7 +1,7 @@
 //! Field-wise read, write, and diff dispatch for [`Settings`], avoiding full-struct JSON
 //! round-trips in [`super::Overrides`] and per-frame UI checks.
 
-use super::{migrate, Settings};
+use super::{Settings, migrate};
 
 macro_rules! settings_fields {
     (
@@ -29,6 +29,12 @@ macro_rules! settings_fields {
                 "virtual_display_dpi" => {
                     out.virtual_display_dpi = migrate::display_scale(value)?;
                 }
+                "mcp_human_takeover_cooldown_ms" => {
+                    out.mcp_human_takeover_cooldown_ms = migrate::mcp_cooldown_ms(value)?;
+                }
+                "mcp_max_actions_per_sec" => {
+                    out.mcp_max_actions_per_sec = migrate::mcp_max_actions_per_sec(value)?;
+                }
                 $($retired_key => {
                     out.$retired_field = serde_json::from_value(value.clone())?;
                 })*
@@ -53,6 +59,12 @@ macro_rules! settings_fields {
                 "virtual_display_dpi" => {
                     serde_json::to_value(settings.virtual_display_dpi).expect("setting serialize")
                 }
+                "mcp_human_takeover_cooldown_ms" => {
+                    serde_json::to_value(settings.mcp_human_takeover_cooldown_ms).expect("setting serialize")
+                }
+                "mcp_max_actions_per_sec" => {
+                    serde_json::to_value(settings.mcp_max_actions_per_sec).expect("setting serialize")
+                }
                 other => {
                     // Fallback ensures any future field added before updating this table still captures.
                     let all = serde_json::to_value(settings).expect("settings serialize");
@@ -61,7 +73,7 @@ macro_rules! settings_fields {
             }
         }
 
-        pub(super) fn field_differs(a: &Settings, b: &Settings, key: &str) -> Option<bool> {
+        pub fn field_differs(a: &Settings, b: &Settings, key: &str) -> Option<bool> {
             match key {
                 $(stringify!($field) => Some(a.$field != b.$field),)*
                 $(stringify!($bool_field) => Some(a.$bool_field != b.$bool_field),)*
@@ -69,9 +81,61 @@ macro_rules! settings_fields {
                     Some(a.virtual_display_scale != b.virtual_display_scale)
                 }
                 "virtual_display_dpi" => Some(a.virtual_display_dpi != b.virtual_display_dpi),
+                "mcp_human_takeover_cooldown_ms" => {
+                    Some(a.mcp_human_takeover_cooldown_ms != b.mcp_human_takeover_cooldown_ms)
+                }
+                "mcp_max_actions_per_sec" => {
+                    Some(a.mcp_max_actions_per_sec != b.mcp_max_actions_per_sec)
+                }
                 $($retired_key => Some(a.$retired_field != b.$retired_field),)*
                 _ => None,
             }
+        }
+
+        fn hash_key(
+            settings: &Settings,
+            key: &str,
+            seed: u64,
+            h: &mut std::collections::hash_map::DefaultHasher,
+        ) {
+            use std::hash::Hash;
+            key.hash(h);
+            match key {
+                "stream_menu_buttons" => {
+                    hash_stream_menu_buttons(&settings.stream_menu_buttons, seed, h);
+                }
+                "packet_size" => settings.packet_size.hash(h),
+                $(stringify!($field) => hash_serialized(&settings.$field, h),)*
+                $(stringify!($bool_field) => settings.$bool_field.hash(h),)*
+                "virtual_display_scale" => settings.virtual_display_scale.hash(h),
+                "virtual_display_dpi" => settings.virtual_display_dpi.hash(h),
+                "mcp_human_takeover_cooldown_ms" => settings.mcp_human_takeover_cooldown_ms.hash(h),
+                "mcp_max_actions_per_sec" => settings.mcp_max_actions_per_sec.hash(h),
+                $($retired_key => hash_serialized(&settings.$retired_field, h),)*
+                _ => {}
+            }
+        }
+
+        fn hash_all(
+            settings: &Settings,
+            seed: u64,
+            h: &mut std::collections::hash_map::DefaultHasher,
+        ) {
+            use std::hash::Hash;
+            seed.hash(h);
+            settings.packet_size.hash(h);
+            $(
+                if stringify!($field) == "stream_menu_buttons" {
+                    hash_stream_menu_buttons(&settings.stream_menu_buttons, seed, h);
+                } else {
+                    hash_serialized(&settings.$field, h);
+                }
+            )*
+            $(settings.$bool_field.hash(h);)*
+            settings.virtual_display_scale.hash(h);
+            settings.virtual_display_dpi.hash(h);
+            settings.mcp_human_takeover_cooldown_ms.hash(h);
+            settings.mcp_max_actions_per_sec.hash(h);
         }
 
         impl Settings {
@@ -82,8 +146,77 @@ macro_rules! settings_fields {
                     _ => None,
                 }
             }
+
+            /// Zero-allocation 128-bit digest of every field in [`Settings`] for UI dirty checks.
+            pub fn digest(&self) -> (u64, u64) {
+                use std::hash::Hasher;
+                const SEED_A: u64 = 0x9e37_79b9_7f4a_7c15;
+                const SEED_B: u64 = 0xbf58_476d_1ce4_e5b9;
+                let mut a = std::collections::hash_map::DefaultHasher::new();
+                let mut b = std::collections::hash_map::DefaultHasher::new();
+                hash_all(self, SEED_A, &mut a);
+                hash_all(self, SEED_B, &mut b);
+                (a.finish(), b.finish())
+            }
+
+            /// Zero-allocation 128-bit digest of the named `keys` in [`Settings`] for row diff checks.
+            pub fn keys_digest(&self, keys: &[&str]) -> (u64, u64) {
+                use std::hash::{Hash, Hasher};
+                const SEED_A: u64 = 0x9e37_79b9_7f4a_7c15;
+                const SEED_B: u64 = 0xbf58_476d_1ce4_e5b9;
+                let mut a = std::collections::hash_map::DefaultHasher::new();
+                let mut b = std::collections::hash_map::DefaultHasher::new();
+                SEED_A.hash(&mut a);
+                SEED_B.hash(&mut b);
+                for key in keys {
+                    hash_key(self, key, SEED_A, &mut a);
+                    hash_key(self, key, SEED_B, &mut b);
+                }
+                (a.finish(), b.finish())
+            }
         }
     };
+}
+
+struct HashWriter<'a>(&'a mut std::collections::hash_map::DefaultHasher);
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        use std::hash::Hasher;
+        self.0.write(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_serialized<T: serde::Serialize>(
+    value: &T,
+    h: &mut std::collections::hash_map::DefaultHasher,
+) {
+    use std::hash::Hasher;
+    let _ = serde_json::to_writer(HashWriter(h), value);
+    h.write_u8(0xff);
+}
+
+fn hash_stream_menu_buttons(
+    buttons: &nightjar_policy::stream_menu::Buttons,
+    seed: u64,
+    h: &mut std::collections::hash_map::DefaultHasher,
+) {
+    use std::hash::{Hash, Hasher};
+    buttons.len().hash(h);
+    let mut acc = 0u64;
+    for (k, v) in buttons {
+        let mut entry = std::collections::hash_map::DefaultHasher::new();
+        seed.hash(&mut entry);
+        k.cap().hash(&mut entry);
+        v.hash(&mut entry);
+        acc = acc.wrapping_add(entry.finish());
+    }
+    acc.hash(h);
 }
 
 settings_fields!(
@@ -129,6 +262,8 @@ settings_fields!(
     plain mic_input_device,
     plain network_grace_ms,
     plain usb_auto,
+    plain usb_ignored,
+    plain settings_more_sections,
     plain second_screen_width,
     plain second_screen_height,
     plain host_display,
@@ -166,11 +301,13 @@ settings_fields!(
     plain audio_haptics_target,
     plain audio_haptics_intensity,
     plain mobile_bitrate_kbps,
+    plain work_shortcut_mode,
     ;
     bool hdr,
     bool hdr_desktop_brightness,
     bool prefer_yuv444,
     bool sdr_10bit,
+    bool native_decoders,
     bool play_audio_on_host,
     bool mute_audio,
     bool mute_on_focus_loss,
@@ -178,8 +315,10 @@ settings_fields!(
     bool windowed_launcher,
     bool align_video_top,
     bool vrr,
+    bool vrr_tear_free,
     bool vsync,
     bool fractional_vsync,
+    bool phase_lock,
     bool overlay,
     bool compact_overlay_device_info,
     bool mouse_nav_buttons,
@@ -196,6 +335,7 @@ settings_fields!(
     bool back_opens_menu,
     bool back_as_guide,
     bool controller_mouse,
+    bool gamepad_radial_wheel,
     bool mouse_fixed_step,
     bool gamepad_touchpad_as_mouse,
     bool disable_rumble,
@@ -208,6 +348,7 @@ settings_fields!(
     bool client_roaming,
     bool roaming_metered,
     bool jumbo_frames,
+    bool wifi_keepawake,
     bool internet_play,
     bool wake_on_lan,
     bool usb_forwarding,
@@ -224,6 +365,8 @@ settings_fields!(
     bool settings_more_open,
     bool setup_card_seen,
     bool high_contrast,
+    bool home_artwork,
+    bool duo_rail_right,
     bool show_debug_settings,
     bool check_updates,
     bool wake_relay,
@@ -245,6 +388,9 @@ settings_fields!(
     bool gamepad_motion_fallback,
     bool mic_allow_bluetooth,
     bool ui_sounds,
+    bool mcp_computer_use_enabled,
+    bool mcp_require_session_approval,
+    bool mcp_spectator_virtual_display,
     ;
 );
 
@@ -256,7 +402,9 @@ mod tests {
     fn bool_field_matches_every_serialized_bool_setting() {
         let defaults = Settings::default();
         let serialized = serde_json::to_value(&defaults).expect("serialize default Settings");
-        let object = serialized.as_object().expect("Settings serializes as JSON object");
+        let object = serialized
+            .as_object()
+            .expect("Settings serializes as JSON object");
         let mut bool_count = 0;
         for (key, value) in object {
             match value.as_bool() {
@@ -277,7 +425,10 @@ mod tests {
                 }
             }
         }
-        assert!(bool_count >= 50, "expected all boolean Settings fields, found {bool_count}");
+        assert!(
+            bool_count >= 50,
+            "expected all boolean Settings fields, found {bool_count}"
+        );
         assert_eq!(defaults.bool_field("unknown_setting_key"), None);
 
         let mut flipped = defaults;
@@ -285,5 +436,35 @@ mod tests {
         flipped.wake_relay = !flipped.wake_relay;
         assert_eq!(flipped.bool_field("hdr"), Some(flipped.hdr));
         assert_eq!(flipped.bool_field("wake_relay"), Some(flipped.wake_relay));
+    }
+
+    #[test]
+    fn settings_digest_and_keys_digest_detect_field_changes() {
+        let base = Settings::default();
+        assert_eq!(base.digest(), Settings::default().digest());
+        assert_eq!(
+            base.keys_digest(&["fps", "hdr"]),
+            base.keys_digest(&["fps", "hdr"])
+        );
+
+        let mut modified = base.clone();
+        modified.fps = 120;
+        assert_ne!(modified.digest(), base.digest());
+        assert_ne!(modified.keys_digest(&["fps"]), base.keys_digest(&["fps"]));
+        assert_eq!(modified.keys_digest(&["hdr"]), base.keys_digest(&["hdr"]));
+
+        let mut menu_changed = base.clone();
+        menu_changed
+            .stream_menu_buttons
+            .insert(nightjar_policy::stream_menu::Hotkey::Y, "overlay".into());
+        assert_ne!(menu_changed.digest(), base.digest());
+        assert_ne!(
+            menu_changed.keys_digest(&["stream_menu_buttons"]),
+            base.keys_digest(&["stream_menu_buttons"])
+        );
+
+        let mut packet_changed = base.clone();
+        packet_changed.packet_size = 1392;
+        assert_ne!(packet_changed.digest(), base.digest());
     }
 }

@@ -390,11 +390,37 @@ fn a_local_change_between_writes_becomes_the_value_to_go_back_to() {
     assert_eq!(fake.value("pacing.limit"), Value::Int(200));
 }
 
-fn live_process() -> std::process::Child {
-    std::process::Command::new("cmd")
-        .args(["/c", "ping -n 30 127.0.0.1 >nul"])
-        .spawn()
-        .unwrap()
+/// A live stand-in for another host process: spawned directly, because a `cmd /c`
+/// wrapper's `ping` would outlive a kill of the wrapper and leak past the test
+/// process, and killed and reaped on drop, panic paths included.
+struct LiveProcess(std::process::Child);
+impl std::ops::Deref for LiveProcess {
+    type Target = std::process::Child;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for LiveProcess {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+impl Drop for LiveProcess {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn live_process() -> LiveProcess {
+    LiveProcess(
+        std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    )
 }
 fn journal_owned_by(path: &Path, pid: u32, started: u64, entries: Vec<Entry>) {
     let journal = Journal {
@@ -675,5 +701,49 @@ fn restore_through_updates_preexisting_toggle_written_before_switching() {
     );
     assert_eq!(fake.value("chill.enabled"), on(false));
     assert_eq!(fake.value("anti_lag.enabled"), on(true));
+    assert!(c.journal().unwrap().entries.is_empty());
+}
+
+#[test]
+fn restore_through_refuses_to_displace_a_non_configurable_excluded_partner() {
+    // `boost` excludes both `chill` (absent here) and `rsr` (read-only and on).
+    let fake = Fake::with(vec![
+        toggle("boost.enabled", false),
+        integer("boost.min_resolution", 80),
+        read_only("rsr.enabled", on(true)),
+    ]);
+    let (mut c, _dir) = controller(&fake);
+    fake.0.borrow_mut().needs_on = vec![("boost.min_resolution", "boost.enabled")];
+    fake.set("boost.min_resolution", Value::Int(70));
+    let mut journal = Journal::default();
+    journal.record(Entry {
+        user: me(),
+        gpu: 1,
+        id: "boost.min_resolution".into(),
+        session: "s1".into(),
+        original: Value::Int(80),
+        written: Value::Int(70),
+        side_effect: false,
+        raw: None,
+    });
+    journal.save(&c.journal).unwrap();
+
+    let report = c.restore(Scope::All).unwrap();
+    assert_eq!(report.failed().count(), 1);
+    let RestoreResult::Failed(message) = &report.failed().next().unwrap().result else {
+        unreachable!()
+    };
+    assert!(message.contains("rsr.enabled"), "{message}");
+    assert!(fake.writes().is_empty());
+    assert_eq!(fake.value("boost.enabled"), on(false));
+    assert_eq!(fake.value("boost.min_resolution"), Value::Int(70));
+    assert_eq!(c.journal().unwrap().entries.len(), 1);
+
+    // Once RSR is off, restoring proceeds even though `chill.enabled` is absent from the driver.
+    fake.set("rsr.enabled", on(false));
+    let report = c.restore(Scope::All).unwrap();
+    assert!(report.is_clean(), "{report:?}");
+    assert_eq!(fake.value("boost.min_resolution"), Value::Int(80));
+    assert_eq!(fake.value("boost.enabled"), on(false));
     assert!(c.journal().unwrap().entries.is_empty());
 }

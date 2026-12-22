@@ -38,12 +38,21 @@ test('a launcher\u2019s game says which launcher starts it, where the command is
   }
 });
 
-test('saving a synced app is told in the toast, with no banner on the page', () => {
+test('saving a synced app has no banner but explains the hand-over; a failed save stays until dismissed', () => {
   for (const app of [{ 'synced-by': 'steam', 'steam-managed': 'auto' }, { 'synced-by': 'launcher', 'launcher-source': 'ubisoft', 'launcher-id': '1' }]) {
     assert.doesNotMatch(editor(app), /Saving keeps this game|will no longer rename or remove it/);
   }
-  assert.match(source, /`Saved \$\{record\.name\.trim\(\)\}\. The \$\{handedOver\} sync keeps it as you saved it\.`/);
-  assert.match(source, /if \(sync === 'launcher'\) return launcher === 'local' \? 'game folder' : launcherName/);
+  // Saving a synced game ends future sync renames/removals for it, so the save says so in one info notice.
+  assert.match(source, /notify\(`Saved \$\{record\.name\.trim\(\)\}\. The \$\{handedOver\} sync keeps it as you saved it\.`, 'info'\);/);
+  assert.match(source, /failed\('Saving the app failed', error, 'danger'\);/);
+  assert.match(source, /const startedBy = \$derived\(launcher && launcher !== 'local' && launcher !== 'rom' \? launcherName : ''\);/);
+});
+
+test('background games explain the default isolation check and link to the explicit helper setting', () => {
+  const page = editor({});
+  assert.match(page, /Stream in the background[\s\S]*Workstation is the default/);
+  assert.match(page, /separate Windows session, the game stays closed/);
+  assert.match(page, /select Co-op helper in <a href="\/settings\/games\?setting=background_mode"[^>]*>Background game mode<\/a> and save/);
 });
 
 test('the editor links to All settings \u203a Games for the global defaults', () => {
@@ -66,4 +75,24 @@ test('the save bar shows only while a change waits; launching and deleting sit i
   assert.match(source, /\.bar\.dirty \{\s*position: sticky;/);
   assert.doesNotMatch(source.match(/\n  \.bar \{[^}]*\}/)[0], /sticky/);
   assert.doesNotMatch(source.match(/<footer class="bar"[\s\S]*?<\/footer>/)[0], /Launch on PC|Delete|Quit game|Close app/);
+});
+
+test('a brand-new app form guides gently instead of showing a red error alert before input', () => {
+  const fresh = editor({ uuid: '', name: '' });
+  assert.match(fresh, /Enter a name to save\./);
+  assert.doesNotMatch(fresh, /1 problem/);
+  assert.doesNotMatch(fresh, /role="alert"/);
+});
+
+test('the game header truthfully names local PC launch and organizes stream vs advanced settings', () => {
+  const saved = editor({});
+  assert.match(saved, /Start on PC/);
+  assert.match(saved, /Stream &amp; display/);
+  assert.match(saved, /Commands &amp; advanced/);
+  // All key collapsible panels remain directly reachable.
+  for (const title of ['Display', 'Video and input', 'Sound and couch menu', 'Per device', 'Behavior', 'Preparation commands', 'Stream menu commands', 'Graphics driver', 'Managed game files', 'Game settings per device', 'Lossless Scaling']) {
+    assert.ok(saved.includes(title), title);
+  }
+  // No custom cover hides the disabled Remove cover action.
+  assert.doesNotMatch(saved, /Remove cover/);
 });

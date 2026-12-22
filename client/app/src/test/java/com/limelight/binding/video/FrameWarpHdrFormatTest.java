@@ -7,6 +7,7 @@ import android.media.MediaCodecInfo.CodecCapabilities;
 import android.media.MediaCodecInfo.CodecProfileLevel;
 import android.media.MediaFormat;
 import android.view.Display;
+import android.view.Surface;
 
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.preferences.HdrFormatChoice;
@@ -44,6 +45,20 @@ import static org.junit.Assert.assertTrue;
 public class FrameWarpHdrFormatTest {
     private static final int OFFERED = HdrFormatPolicy.DV_81 | HdrFormatPolicy.PQ;
 
+    private static final VulkanRendererBridge.NativeOps FAKE_VULKAN_OPS = new VulkanRendererBridge.NativeOps() {
+        @Override public void loadLibrary() {}
+        @Override public boolean probe(String customHooksDir, String customDriverDir, String customDriverName) { return true; }
+        @Override public boolean probedHdrColorSpaces() { return true; }
+        @Override public String lastError() { return ""; }
+        @Override public long create(Surface output, int streamWidth, int streamHeight, int streamFps,
+                int framePacing, int jitterBuffer, int ditherMode, int colorspace, boolean fullRange,
+                boolean tenBit, boolean hlg, float displayRefreshHz, String codec, String decoderName,
+                String traceDirectory, boolean frontBuffer, long frameWarpApi,
+                String customHooksDir, String customDriverDir, String customDriverName) { return 0; }
+        @Override public Surface getDecoderSurface(long handle) { return null; }
+        @Override public void destroy(long handle) {}
+    };
+
     private ActivityController<Activity> activity;
 
     @Before
@@ -52,8 +67,9 @@ public class FrameWarpHdrFormatTest {
         // An earlier test class's cached codec list would hide the decoders added below.
         MediaCodecHelper.forgetCodecList();
         // The Vulkan renderer runs here, without loading its native library.
-        ReflectionHelpers.setStaticField(VulkanRendererBridge.class, "supported", Boolean.TRUE);
-        ReflectionHelpers.setStaticField(VulkanRendererBridge.class, "hdrColorSpaces", true);
+        VulkanRendererBridge.nativeOps = FAKE_VULKAN_OPS;
+        VulkanRendererBridge.setAppContextForTest(null);
+        VulkanRendererBridge.onCustomDriverChanged();
         activity = Robolectric.buildActivity(Activity.class).create();
         ShadowMediaCodecList.addCodec(decoder("c2.qti.hevc.decoder", "video/hevc", CodecProfileLevel.HEVCProfileMain10));
         ShadowMediaCodecList.addCodec(decoder("c2.dolby.decoder.hevc", HdrFormatPolicy.MIME_DOLBY_VISION,
@@ -62,8 +78,9 @@ public class FrameWarpHdrFormatTest {
 
     @After
     public void tearDown() {
-        ReflectionHelpers.setStaticField(VulkanRendererBridge.class, "supported", null);
-        ReflectionHelpers.setStaticField(VulkanRendererBridge.class, "hdrColorSpaces", false);
+        VulkanRendererBridge.nativeOps = VulkanRendererBridge.DEFAULT_NATIVE_OPS;
+        VulkanRendererBridge.setAppContextForTest(null);
+        VulkanRendererBridge.onCustomDriverChanged();
         MediaCodecHelper.forgetCodecList();
         activity.close();
     }

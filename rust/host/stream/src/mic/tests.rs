@@ -705,3 +705,83 @@ fn resolve_aead_uses_cached_fast_path_and_handles_stop_recreate_and_peer_ip_chan
     assert_eq!(seq, 0);
     assert_eq!(receiver.cached_aead.as_deref(), Some("aead-mic-1"));
 }
+
+#[test]
+fn cbc_resolve_caches_multiple_sessions_and_wakes_gain_wait_immediately() {
+    use butterpollo_session::session::Role;
+    let f = Fixture::new();
+    let negotiated = butterpollo_media_policy::rtsp::Negotiated {
+        mic: true,
+        audio_aead: false,
+        ..Default::default()
+    };
+    let make_session = |id: &str, key: u8, key_id: u32| {
+        let mut client = f.client(u32::MAX);
+        client.uuid = id.into();
+        let mut launch = f.launch(client, Role::Stream);
+        launch.id = id.into();
+        launch.key = [key; 16];
+        launch.key_id = key_id;
+        let session = Session::new(launch, negotiated.clone());
+        f.host
+            .sessions
+            .lock()
+            .unwrap()
+            .active
+            .insert(session.launch.id.clone(), session.clone());
+        session
+    };
+
+    let s1 = make_session("cbc-mic-1", 0x11, 1);
+    let s2 = make_session("cbc-mic-2", 0x22, 2);
+    let counters = Arc::new(Counters::default());
+    let mut receiver = Receiver::new(f.host.clone(), counters, PathBuf::new());
+    receiver.native = false;
+
+    let p1 = mic::seal(&s1.launch.key, s1.launch.key_id, 1, 10, b"one");
+    let p2 = mic::seal(&s2.launch.key, s2.launch.key_id, 1, 10, b"two");
+    let pkt1 = mic::parse(&p1).unwrap();
+    let pkt2 = mic::parse(&p2).unwrap();
+
+    assert!(Arc::ptr_eq(
+        &receiver.resolve(&pkt1, s1.client_ip()).unwrap(),
+        &s1
+    ));
+    assert_eq!(receiver.cached_cbc.as_deref(), Some("cbc-mic-1"));
+    assert!(Arc::ptr_eq(
+        &receiver.resolve(&pkt2, s2.client_ip()).unwrap(),
+        &s2
+    ));
+    assert_eq!(receiver.cached_cbc.as_deref(), Some("cbc-mic-2"));
+    assert_eq!(receiver.cbc_openers.len(), 2);
+
+    // Stopping `s2` evicts it once slow path runs, leaving `s1` reusable.
+    s2.stop();
+    let p2_again = mic::seal(&s2.launch.key, s2.launch.key_id, 2, 20, b"two-stopped");
+    let pkt2_again = mic::parse(&p2_again).unwrap();
+    assert!(receiver.resolve(&pkt2_again, s2.client_ip()).is_none());
+    assert!(receiver.cached_cbc.is_none());
+    assert_eq!(receiver.cbc_openers.len(), 1);
+    assert!(Arc::ptr_eq(
+        &receiver.resolve(&pkt1, s1.client_ip()).unwrap(),
+        &s1
+    ));
+    assert_eq!(receiver.cached_cbc.as_deref(), Some("cbc-mic-1"));
+
+    // Gain wait wakes immediately via Condvar when `done` becomes true instead of polling 50 ms.
+    let done = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let h = std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                wait_gain_step(&done, &stop, Duration::from_secs(10))
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(10));
+        let started = Instant::now();
+        *done.0.lock().unwrap() = true;
+        done.1.notify_all();
+        assert!(h.join().unwrap());
+        assert!(started.elapsed() < Duration::from_secs(2));
+    });
+}

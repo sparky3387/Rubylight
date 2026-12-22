@@ -29,6 +29,7 @@
     describedby,
     daily,
     pnp,
+    hasCoverApiKey,
   }: {
     setting: Setting;
     /** On the control the row's label points at. */
@@ -52,6 +53,7 @@
      * and a setter (null clears it). Kept only for cards that share a name.
      */
     pnp?: { value: string; onchange: (value: string | null) => void };
+    hasCoverApiKey?: boolean;
   } = $props();
 
   const control = $derived(setting.control);
@@ -103,7 +105,9 @@
   const rangeError = $derived(numberError(setting, numberText, invalidText === ''));
   // An empty field uses the default, so the placeholder names it.
   const numberDefault = $derived(toNumber(setting.default));
-  const numberPlaceholder = $derived(numberDefault === null ? 'Not set' : `Default: ${numberDefault}`);
+  const numberPlaceholder = $derived(
+    setting.defaultText ?? (numberDefault === null ? 'Not set' : `Default: ${numberDefault}`),
+  );
 
   // ---------- presets: named values in a menu, Custom for any other ----------
 
@@ -308,7 +312,7 @@
 {:else if control.kind === 'folders'}
   <FoldersControl {id} {value} {onchange} {oninvalid} />
 {:else if control.kind === 'rom-profiles'}
-  <RomProfilesControl {id} {value} {onchange} {oninvalid} />
+  <RomProfilesControl {id} {value} {onchange} {oninvalid} {hasCoverApiKey} />
 {:else if control.kind === 'json'}
   <textarea
     {id}

@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import { createTestServer } from './test-server.mjs';
+import { WebIdlGamepad } from './test-gamepad.mjs';
 
 // Guests of the Stream page (docs/browser-guests.md): the owner's links and the guest page's client.
 globalThis.location = new URL('https://192.168.4.69:47990/guest/');
@@ -11,7 +12,8 @@ const guests = await server.ssrLoadModule('/src/lib/guests.ts');
 const guest = await server.ssrLoadModule('/src/lib/webrtc/guest.ts');
 const gamepad = await server.ssrLoadModule('/src/lib/webrtc/gamepad.ts');
 const { default: GuestPanel } = await server.ssrLoadModule('/src/components/stream/GuestPanel.svelte');
-const { default: Guest } = await server.ssrLoadModule('/src/guest/Guest.svelte');
+const guestMod = await server.ssrLoadModule('/src/guest/Guest.svelte');
+const Guest = guestMod.default;
 const { default: JoinCard, PERMISSION_TEXT } = await server.ssrLoadModule('/src/guest/GuestJoinCard.svelte');
 const { render } = await server.ssrLoadModule('svelte/server');
 
@@ -81,7 +83,10 @@ test('only a link that still works waits, and a withdrawn or wrong one is final'
   const kicked = guest.ending({ type: 'ended', reason: 'kicked', message: 'The host removed you from the stream.' });
   assert.equal(kicked.wait || kicked.final, false);
   assert.equal(guest.ending({ type: 'error', code: 'full', message: 'x' }).final, false);
-  assert.deepEqual(guest.ending({}), { code: 'connection-lost', message: 'The connection to the PC was lost. Check your network and join again.', wait: false, final: false });
+  // A lost connection waits too: the page rejoins with backoff while the token still works.
+  assert.deepEqual(guest.ending({}), { code: 'connection-lost', message: 'The connection to the PC was lost. Check your network and join again.', wait: true, final: false });
+  assert.equal(guest.ending({ type: 'error', code: 'timeout', message: 'x' }).wait, true);
+  assert.equal(guest.ending({ type: 'error', code: 'unsupported-codec', message: 'x' }).wait, false);
   assert.ok(!guest.gamepads('view') && !guest.keyboardMouse('view'));
   assert.ok(guest.gamepads('controller') && !guest.keyboardMouse('controller'));
   assert.ok(guest.gamepads('controller-keyboard-mouse') && guest.keyboardMouse('controller-keyboard-mouse'));
@@ -111,11 +116,20 @@ class FakeSocket {
   }
 }
 
+const activeStreams = [];
+after(() => {
+  for (const stream of activeStreams) {
+    clearTimeout(stream.joinTimer);
+    clearTimeout(stream.inputTimer);
+  }
+});
+
 function joining(probe = async () => 200) {
   let socket;
   const endings = [];
   const stream = guest.GuestStream.join(TOKEN, 'Sam', {}, () => assert.fail('no stream'), 'wss://pc/guest/signal', (url, protocols) => (socket = new FakeSocket(url, protocols)), probe);
   stream.onended = (why) => endings.push(why);
+  activeStreams.push(stream);
   return { stream, socket, endings };
 }
 
@@ -157,6 +171,75 @@ test('a refused socket, a revoked link and a lost connection each say so once', 
   run.socket.open();
   run.socket.onclose?.({});
   assert.deepEqual(run.endings.map((e) => e.code), ['connection-lost']);
+});
+
+test('a browser that cannot decode the owner’s codec refuses before answering, naming the codec', () => {
+  const caps = (...codecs) => ({ codecs: codecs.map((c) => (typeof c === 'string' ? { mimeType: c } : c)), headerExtensions: [] });
+  assert.equal(guest.guestCodecSupported('AV1', caps('video/av1')), true);
+  assert.equal(guest.guestCodecSupported('AV1', caps('video/h264')), false);
+  assert.equal(guest.guestCodecSupported('HEVC', caps('video/h265')), true);
+  assert.equal(guest.guestCodecSupported('H.264', caps({ mimeType: 'video/h264', sdpFmtpLine: 'profile-level-id=42e01f' })), true);
+  assert.equal(guest.guestCodecSupported('H.264', caps({ mimeType: 'video/h264', sdpFmtpLine: 'profile-level-id=640032' })), false);
+  // No capability list: attempt the stream and let negotiation decide, as before.
+  assert.equal(guest.guestCodecSupported('AV1', null), true);
+  assert.equal(guest.guestCodecSupported('AV1', undefined), true);
+  const ending = guest.unsupportedCodecEnding('AV1');
+  assert.equal(ending.code, 'unsupported-codec');
+  assert.match(ending.message, /AV1/);
+  assert.match(ending.message, /switch the stream to H\.264/);
+  assert.equal(ending.wait, false);
+});
+
+test('the guest join and input open are timed, and joining can be cancelled', async () => {
+  const { socket, endings } = joining();
+  socket.open();
+  // The offer path preflights and answers only with a decodable codec; with no capability
+  // list in Node the attempt goes ahead — here the fake pc proves candidates trickle.
+  const fakePc = {
+    localDescription: { sdp: 'v=0' },
+    onicecandidate: null,
+    ontrack: null,
+    ondatachannel: null,
+    async setRemoteDescription() {},
+    async createAnswer() {
+      return { type: 'answer', sdp: ['v=0', 'm=audio 9 UDP/TLS/RTP/SAVPF 111', 'a=rtpmap:111 opus/48000/2', ''].join('\r\n') };
+    },
+    async setLocalDescription() {},
+    createDataChannel() {
+      const channel = { readyState: 'open', onopen: null, onclose: null, send() {} };
+      queueMicrotask(() => channel.onopen?.());
+      return channel;
+    },
+    close() {},
+  };
+  globalThis.RTCPeerConnection = class {
+    constructor() {
+      return fakePc;
+    }
+  };
+  try {
+    socket.say({ type: 'offer', sdp: 'v=0', name: 'Host', permission: 'controller-keyboard-mouse', codec: 'H.264', width: 1920, height: 1080, fps: 60 });
+    await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(endings.length, 0, JSON.stringify(endings));
+    assert.ok(socket.sent.some((m) => m.type === 'answer'), JSON.stringify(socket.sent));
+    assert.equal(typeof fakePc.onicecandidate, 'function', 'trickle wiring installed');
+    fakePc.onicecandidate({ candidate: { candidate: 'candidate:1 1 udp 1 192.168.1.2 50000 typ host', sdpMid: '0' } });
+    assert.ok(socket.sent.some((m) => m.type === 'candidate' && m.candidate.startsWith('candidate:1')), JSON.stringify(socket.sent));
+    fakePc.onicecandidate({ candidate: null });
+    assert.equal(socket.sent.filter((m) => m.type === 'candidate').length, 1, 'end-of-candidates sends nothing');
+    // Mark connected so the connection watch stops instead of ticking on in the test.
+    fakePc.connectionState = 'connected';
+    fakePc.onconnectionstatechange?.();
+    } finally {
+    delete globalThis.RTCPeerConnection;
+  }
+  // The joining card offers Cancel while a join is in flight.
+  const card = (props) => render(JoinCard, { props: { name: 'Sam', onjoin() {}, onleave() {}, ...props } }).body;
+  assert.match(card({ phase: 'joining' }), />Cancel</);
+  const guestSrc = readFileSync(new URL('./src/lib/webrtc/guest.ts', import.meta.url), 'utf8');
+  assert.match(guestSrc, /JOIN_TIMEOUT_MS = 15_000/);
+  assert.match(guestSrc, /INPUT_OPEN_TIMEOUT_MS = 10_000/);
+  assert.match(guestSrc, /input channel did not open in time/);
 });
 
 test('leaving tells the host and ends without a message', () => {
@@ -493,6 +576,9 @@ test('GuestStream answers host-initiated ICE restart offers without replacing th
   const remoteOffers = [];
   const fakePc = {
     localDescription: null,
+    onicecandidate: null,
+    ontrack: null,
+    ondatachannel: null,
     async setRemoteDescription(desc) {
       remoteOffers.push(desc);
     },
@@ -517,4 +603,213 @@ test('GuestStream answers host-initiated ICE restart offers without replacing th
   const sent = socket.sent.at(-1);
   assert.equal(sent.type, 'answer');
   assert.match(sent.sdp, /stereo=1;sprop-stereo=1/);
+});
+
+test('a failed guest ICE restart ends as a lost connection the page rejoins', async () => {
+  const { stream, socket, endings } = joining();
+  socket.open();
+  const fakePc = {
+    localDescription: null,
+    onicecandidate: null,
+    ontrack: null,
+    ondatachannel: null,
+    async setRemoteDescription() {
+      throw new Error('Failed to set remote offer');
+    },
+    async createAnswer() {
+      return { type: 'answer', sdp: 'v=0' };
+    },
+    async setLocalDescription() {},
+    close() {},
+  };
+  Object.assign(stream, { pc: fakePc });
+  socket.say({ type: 'offer', sdp: 'v=0\r\na=ice-ufrag:guestrestart\r\n' });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(endings.length, 1);
+  assert.equal(endings[0].code, 'connection-lost');
+  assert.equal(endings[0].wait, true, 'the page rejoins with backoff while the token works');
+  assert.match(endings[0].message, /could not be restored/);
+});
+
+test('the guest page asks Xbox Edge for gamepad input like the play page does', () => {
+  const guest = readFileSync(new URL('./src/guest/Guest.svelte', import.meta.url), 'utf8');
+  assert.match(guest, /gamepadInputEmulation = 'gamepad'/);
+  const play = readFileSync(new URL('./src/play/Play.svelte', import.meta.url), 'utf8');
+  assert.match(play, /gamepadInputEmulation = 'gamepad'/);
+});
+
+test('releasedPad() and GuestStream.pollPads preserve prototype-getter WebIDL Gamepad attributes on blur/hide', () => {
+  const actuator = { playEffect() {}, reset() {} };
+  const live = new WebIdlGamepad({ index: 3, pressed: [0, 1], axes: [0.5, -1, 0.25, 0.75], vibrationActuator: actuator });
+  assert.deepEqual(Object.keys(live), [], 'WebIDL Gamepad exposes no own enumerable properties');
+
+  const idle = gamepad.releasedPad(live);
+  assert.equal(idle.index, 3);
+  assert.equal(idle.id, live.id);
+  assert.equal(idle.mapping, 'standard');
+  assert.equal(idle.vibrationActuator, actuator);
+  assert.equal(idle.buttons.length, 17);
+  assert.ok(idle.buttons.every((b) => !b.pressed && b.value === 0));
+  assert.deepEqual(idle.axes, [0, 0, 0, 0]);
+
+  const { stream, socket } = joining();
+  socket.open();
+  const [control, gamepads] = [channel(), channel()];
+  Object.assign(stream, {
+    joined: { name: 'Sam', permission: 'controller', codec: 'H.264', width: 1920, height: 1080, fps: 60 },
+    control,
+    pad: gamepads,
+  });
+
+  // Active poll, then idle poll (tab hide / blur): no TypeError, no bogus disconnect, neutral state sent.
+  stream.pollPads([live], 0, false);
+  assert.equal(control.sent.length, 1);
+  assert.equal(control.sent[0].type, 'gamepad-connected');
+  assert.equal(control.sent[0].controllerId, 3);
+  assert.equal(control.sent[0].id, live.id);
+  assert.equal(control.sent[0].dualRumble, true);
+  assert.equal(gamepads.sent.length, 1);
+  assert.equal(gamepads.sent[0].buttons, 0b11);
+  assert.equal(gamepads.sent[0].leftStickX, 0.5);
+
+  stream.pollPads([live], 16, true);
+  assert.equal(control.sent.length, 1, 'controller stays connected while released');
+  assert.equal(gamepads.sent.length, 2);
+  assert.equal(gamepads.sent[1].controllerId, 3);
+  assert.equal(gamepads.sent[1].buttons, 0);
+  assert.equal(gamepads.sent[1].leftStickX, 0);
+  assert.equal(gamepads.sent[1].leftStickY, 0);
+  assert.equal(gamepads.sent[1].rightStickX, 0);
+  assert.equal(gamepads.sent[1].rightStickY, 0);
+
+  // Cold idle poll (blur before first active poll) announces cleanly without throwing.
+  const { stream: cold, socket: coldSocket } = joining();
+  coldSocket.open();
+  const [coldControl, coldPads] = [channel(), channel()];
+  Object.assign(cold, {
+    joined: { name: 'Sam', permission: 'controller', codec: 'H.264', width: 1920, height: 1080, fps: 60 },
+    control: coldControl,
+    pad: coldPads,
+  });
+  cold.pollPads([new WebIdlGamepad({ index: 1, pressed: [0], vibrationActuator: null })], 0, true);
+  assert.equal(coldControl.sent.length, 1);
+  assert.equal(coldControl.sent[0].controllerId, 1);
+  assert.equal(coldControl.sent[0].dualRumble, false);
+  assert.equal(coldPads.sent.length, 1);
+  assert.equal(coldPads.sent[0].buttons, 0);
+});
+
+test('Guest.svelte schedules rAF before pollPads with error isolation and clears buttons in blurred()', () => {
+  const page = readFileSync(new URL('./src/guest/Guest.svelte', import.meta.url), 'utf8');
+  const streamingBody = page.slice(page.indexOf('function streaming('), page.indexOf('function stopped()'));
+  const pollStart = streamingBody.indexOf('const poll = (now: number)');
+  assert.ok(pollStart >= 0, streamingBody);
+  const pollBody = streamingBody.slice(pollStart);
+  assert.ok(
+    pollBody.indexOf('frame = requestAnimationFrame(poll);') >= 0 &&
+      pollBody.indexOf('frame = requestAnimationFrame(poll);') < pollBody.indexOf('pollPads'),
+    pollBody,
+  );
+  assert.match(pollBody, /try\s*\{[\s\S]*?pollPads[\s\S]*?\}\s*catch/);
+
+  const blurredBody = page.slice(page.indexOf('function blurred()'), page.indexOf('onMount(() =>'));
+  assert.ok(
+    blurredBody.indexOf('surfaceInput.resetButtons();') >= 0 &&
+      blurredBody.indexOf('surfaceInput.resetButtons();') < blurredBody.indexOf('pollPads'),
+    blurredBody,
+  );
+  assert.match(blurredBody, /try\s*\{[\s\S]*?pollPads[\s\S]*?\}\s*catch/);
+});
+
+test('Pads.poll detects numeric field changes without JSON.stringify', () => {
+  const gamepadSrc = readFileSync(new URL('./src/lib/webrtc/gamepad.ts', import.meta.url), 'utf8');
+  assert.doesNotMatch(gamepadSrc, /JSON\.stringify/);
+
+  const pads = new gamepad.Pads();
+  assert.equal(pads.poll([pad()], 0).gamepad.length, 1);
+  // -0 vs 0 and NaN axes do not trigger spurious sends before keepalive.
+  assert.equal(pads.poll([pad({ axes: [-0, 0, 0, 0] })], 50).gamepad.length, 0);
+  const nanPad = pad({ axes: [NaN, 0, 0, 0] });
+  assert.equal(pads.poll([nanPad], 60).gamepad.length, 1);
+  assert.equal(pads.poll([nanPad], 80).gamepad.length, 0);
+  // Trigger value change without button press still emits.
+  const buttons = pad().buttons;
+  buttons[7] = { pressed: false, value: 0.4 };
+  const trig = pads.poll([pad({ buttons, axes: [NaN, 0, 0, 0] })], 100);
+  assert.equal(trig.gamepad.length, 1);
+  assert.equal(trig.gamepad[0].rightTrigger, 0.4);
+});
+
+test('Guest.svelte keeps gamepad input neutral while window is unfocused-but-visible until refocused', () => {
+  assert.equal(guestMod.isGuestGamepadPaused(false, true), false);
+  assert.equal(guestMod.isGuestGamepadPaused(false, false), true, 'unfocused-but-visible must pause guest gamepad');
+  assert.equal(guestMod.isGuestGamepadPaused(true, true), true, 'hidden tab must pause guest gamepad');
+  assert.equal(guestMod.shouldResumeGuestGamepadLoop(1, false, false), false);
+  assert.equal(guestMod.shouldResumeGuestGamepadLoop(1, false, true), true);
+  assert.equal(guestMod.shouldResumeGuestGamepadLoop(0, false, true), false);
+
+  const channel = () => {
+    const sent = [];
+    return { sent, readyState: 'open', send: (text) => sent.push(JSON.parse(text)) };
+  };
+  const makePad = (index, pressed) => ({
+    index,
+    connected: true,
+    id: 'Xbox Wireless Controller',
+    buttons: Array.from({ length: 17 }, (_, i) => ({ pressed: pressed.includes(i), value: pressed.includes(i) ? 1 : 0 })),
+    axes: [0.5, 0, 0, 0],
+    vibrationActuator: null,
+  });
+  const [control, gamepads] = [channel(), channel()];
+  const stream = Object.create(guest.GuestStream.prototype);
+  Object.assign(stream, {
+    joined: { permission: 'controller', width: 1920, height: 1080, fps: 60, codec: 'H.264' },
+    control,
+    pad: gamepads,
+    pads: new gamepad.Pads(),
+  });
+  const pad0 = makePad(0, [0]);
+  const pad1 = makePad(1, [1]);
+
+  // 1. Focused & visible: sends live input.
+  let hidden = false;
+  let windowFocused = true;
+  stream.pollPads([pad0, pad1], 0, guestMod.isGuestGamepadPaused(hidden, windowFocused));
+  assert.equal(gamepads.sent.length, 2);
+  assert.notEqual(gamepads.sent[0].buttons, 0);
+
+  // 2. Window blurs while visible (`hidden === false`, `windowFocused === false`).
+  windowFocused = false;
+  assert.equal(guestMod.shouldResumeGuestGamepadLoop(2, hidden, windowFocused), false);
+  stream.pollPads([pad0, pad1], 16, true); // blurred() releases to neutral
+  assert.equal(gamepads.sent.length, 4);
+  assert.equal(gamepads.sent[2].buttons, 0);
+  assert.equal(gamepads.sent[3].buttons, 0);
+
+  // 3. Unfocused poll or disconnect stays neutral — never overrides blur release.
+  stream.pollPads([pad0], 32, guestMod.isGuestGamepadPaused(hidden, windowFocused));
+  assert.equal(
+    gamepads.sent.slice(4).some((msg) => msg.buttons !== 0 || msg.leftStickX !== 0),
+    false,
+    'unfocused-but-visible guest window must not send live gamepad input',
+  );
+
+  // 4. Window regains focus: resumes live gamepad input.
+  windowFocused = true;
+  assert.equal(guestMod.shouldResumeGuestGamepadLoop(1, hidden, windowFocused), true);
+  stream.pollPads([pad0], 48, guestMod.isGuestGamepadPaused(hidden, windowFocused));
+  assert.notEqual(gamepads.sent.at(-1).buttons, 0);
+
+  // Source guards: Guest.svelte tracks windowFocused on window blur/focus and gates poll + disconnect.
+  const page = readFileSync(new URL('./src/guest/Guest.svelte', import.meta.url), 'utf8');
+  assert.match(page, /<svelte:window[\s\S]*?onblur=\{blurred\}[\s\S]*?onfocus=\{focused\}/);
+  const blurredBody = page.slice(page.indexOf('function blurred()'), page.indexOf('onMount(() =>'));
+  assert.match(blurredBody, /windowFocused = false;/);
+  assert.match(blurredBody, /syncPadLoop\?\.\(\);/);
+  const streamingBody = page.slice(page.indexOf('function streaming('), page.indexOf('function stopped()'));
+  assert.match(streamingBody, /const paused = isGuestGamepadPaused\(document\.hidden, windowFocused\);/);
+  assert.match(streamingBody, /if \(paused\) return;/);
+  assert.match(streamingBody, /shouldResumeGuestGamepadLoop\(connectedPads, document\.hidden, windowFocused\)/);
+  const disconnectBody = page.slice(page.indexOf('function onGamepadDisconnected()'), page.indexOf('const syncPointerLock'));
+  assert.match(disconnectBody, /isGuestGamepadPaused\(document\.hidden, windowFocused\)/);
 });

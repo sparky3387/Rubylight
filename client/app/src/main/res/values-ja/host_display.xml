@@ -10,7 +10,6 @@
     <string name="host_display_extended_isolated">拡張・分離 — PC がメインのまま</string>
     <string name="host_display_extended_primary_isolated">拡張・分離 — 仮想ディスプレイがメイン</string>
     <string name="host_display_physical">物理ディスプレイ（仮想ディスプレイなし）</string>
-    <string name="host_display_saved">表示の選択を保存しました。次回のストリームから適用されます。</string>
     <string name="host_display_save">表示モードを保存</string>
     <string name="host_display_explanation">モードを選び「表示モードを保存」をタップすると、次のストリームから適用されます。\n\n「PC の設定を使用」はホストの構成に従います。「専用」はストリーム中に物理モニターをオフにします。「拡張」は物理モニターをオンのままにし、仮想ディスプレイと PC モニターのどちらをメイン（ゲームが開く画面）にするか選べます。分離モードは仮想ディスプレイをカーソルの届かない位置に配置します。「物理ディスプレイ」はモニターを直接ストリームします。\n\nホストの対応が必要です。非対応の PC では「仮想ディスプレイ」がこの動作を制御します。</string>
     <string name="host_administration_menu">PC のウェブ UI を開く</string>

@@ -156,6 +156,7 @@ final class GamePcKeyboardInput {
         // The pads steer the keyboard until it closes. The capture is set before input is enabled, so no
         // report can reach the game in between; setPadCapture lets go of whatever the game held, and each
         // USB pad does the same from its own thread on its first report.
+        if (game.modernController != null) game.modernController.releaseInput();
         game.controllerHandler.setPadCapture(new ControllerHandler.PadCapture() {
             @Override public void button(int flag, boolean down) {
                 PcKeyboardController.Pad pad = padForFlag(flag);
@@ -185,6 +186,7 @@ final class GamePcKeyboardInput {
         owner.pcKeyboardAxisDevice = -1;
         game.pcKeyboard.setVisibility(View.GONE);
         if (game.controllerHandler != null) game.controllerHandler.setPadCapture(null);
+        if (game.modernController != null) game.modernController.refreshGyro();
         if (game.touchInput != null) game.touchInput.syncCursorVisibility();
     }
 

@@ -1,17 +1,9 @@
 # Nightjar
 
-Host-neutral Moonlight-protocol client for Android and desktop, mirrored to RamazanKara/nightjar.
+Edit only `Rubylight/client/`. Follow Rubylight's root `AGENTS.md`. Search `docs/code-map.md` for the focused test.
 
-- Start from the [code map](docs/code-map.md) and its narrowest test.
-- Gate host extras by `HostCapabilities`, never by brand; user-facing text says Nightjar.
-- Never add client-side workarounds in Nightjar to compensate for third-party host bugs (such as duplicate `<uniqueid>` on Vibepollo/Sunshine); fix host-side issues on the host when it is Rubylight, and otherwise tell the reporter it is a host-side bug.
-- Android and desktop stay at parity: shared Rust lives under `protocol/`, and a decision both apps make goes in `nightjar-policy` (`protocol/policy/`), which Android reaches through JNI; touch controls are Android-only.
-- Desktop builds for Windows, Linux and macOS: gate Linux-only code with `target_os = "linux"` (`cfg(unix)` includes macOS); a changed shader `.spv` needs `protocol/desktop-media/src/metal/generate.py`.
-- Settings are declared once in `protocol/policy/settings.toml`; `python scripts/generate-settings.py` writes the generated Rust, Java and `docs/settings.md`, which are never edited by hand (`--check` finds stale ones).
-- Fewer settings: a safe, measured default instead of a new setting; merge related ones, drop always-right switches, hide what doesn't apply. A removed, merged or renamed key migrates or clears its stored values, and a retired name is never reused (`SettingsKeysTest`). A setting's help says what the player gets, what it costs and when to change it, in two short sentences, in both apps and all translations.
-- Never change applicationId `com.butterpollo.client` or the signing key.
-- Fast local loop (from the repo root): `tools\dev.ps1 check -Local` or `python tools/dev.py cargo --client --incremental -- nextest run --profile local -p <crate> --locked`; single-ABI Android debug APKs use `-PabiFilters=arm64-v8a -PrustProfile=android-dev`; unit tests support `-PtestShard=1/2`.
-
-## Release signing
-
-`keystore.properties` lives outside the repository: copy it to `client/` for a release build and delete it after; never print or commit it. `apksigner verify --print-certs` must show SHA-256 `312ed322c7c29d1aec4fae4a3979ebcb557af44d821d7f4746c0968548eb630b`.
+- Keep Android and desktop in sync except touch controls. Share decisions in `protocol/policy` via JNI. Gate extras by `HostCapabilities`, never brand. Never work around third-party host bugs. See `nightjar-parity`.
+- Gate Linux and Windows by `target_os`. Regenerate Metal after `.spv` changes with `protocol/desktop-media/src/metal/generate.py`.
+- Prefer measured defaults. Follow `add-setting` for `protocol/policy/settings.toml`, migrations and translations. Regenerate outputs, never edit them. Verify design tokens with `python3 scripts/gen_design_tokens.py --check`.
+- For debug arm64 builds use `-PabiFilters=arm64-v8a -PrustProfile=android-dev`. JVM tests support `-PtestShard=k/4`.
+- Keep `com.butterpollo.client` and its signing key unchanged. Never print or commit signing secrets. Follow `release-prep` for signing and Play.

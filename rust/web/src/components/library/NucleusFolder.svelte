@@ -10,7 +10,6 @@
   import PathPicker from '../PathPicker.svelte';
   import { api, ApiError, type CoopStatus } from '../../lib/api';
   import { EARLIER_COPY_GAMES, earlierCopyRuns, nucleusRelease, refusalTitle, sentence, UNPACK_WHERE } from '../../lib/coop-view';
-  import { notify } from '../../lib/feedback.svelte';
   import { reason } from '../maintenance/util';
 
   let {
@@ -41,8 +40,7 @@
     refusal = null;
     const earlier = earlierCopyRuns(status.install);
     try {
-      const install = await api.coop.folder(path.trim());
-      notify(`Co-op helper ${install.version ?? release.version} found in ${install.path ?? path.trim()}.`, 'ok');
+      await api.coop.folder(path.trim());
       replaced = earlier;
       onchosen();
     } catch (error) {
@@ -57,7 +55,6 @@
     refusal = null;
     try {
       await api.coop.folder('');
-      notify('Co-op helper folder forgotten.', 'ok');
       path = '';
       replaced = false;
       onchosen();

@@ -44,9 +44,8 @@
       link.click();
       link.remove();
       setTimeout(() => URL.revokeObjectURL(url), 10_000);
-      notify('Settings backup downloaded.', 'ok');
     } catch (error) {
-      failed('The backup failed', error);
+      failed('The backup failed', error, 'danger');
     } finally {
       exporting = false;
     }
@@ -80,12 +79,12 @@
     });
     if (!ok) return;
     restoring = true;
+    let saved: string | undefined;
     try {
-      const answer = await api.backup.restore(inspection.token);
-      notify(`Current settings saved as ${answer.saved ?? 'a backup'}. Restarting.`, 'ok');
+      saved = (await api.backup.restore(inspection.token)).saved;
     } catch (error) {
       restoring = false;
-      failed('The restore failed', error);
+      failed('The restore failed', error, 'danger');
       return;
     }
     const back = await backAfterRestart(() => alive);
@@ -96,9 +95,10 @@
       const restoreWarning = session.metadata?.warnings.find((w) => w.code === 'settings_restore');
       if (restoreWarning) {
         problem = restoreWarning.message;
-        failed('Settings restore failed', restoreWarning.message);
+        failed('Settings restore failed', restoreWarning.message, 'danger');
       } else {
-        notify('Settings restored. Rubylight restarted.', 'ok');
+        // The pre-restore snapshot is the rollback handle if the restored settings misbehave.
+        notify(`Settings restored. Your previous settings were saved as ${saved ?? 'a backup'}.`, 'info');
       }
     } else {
       late = true;

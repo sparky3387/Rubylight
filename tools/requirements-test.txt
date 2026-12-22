@@ -1,2 +1,10 @@
-# Hardware catalog parsing only; tests use synthetic cases and isolated paths.
+# Python test suites (tools/ and rust/release/): hardware catalog parsing
+# (PyYAML, pinned) plus the release measurement suites, which import numpy,
+# Pillow, requests and cryptography through the modules under test. Bounded
+# ranges, not pins: lock exact versions after the first CI run that installs
+# this file (rust-windows.yml's lint job, developer-tools.yml).
 PyYAML==6.0.3
+numpy>=1.26,<3.0
+Pillow>=10.0,<13.0
+requests>=2.32,<3.0
+cryptography>=42.0,<48.0

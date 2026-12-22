@@ -135,10 +135,11 @@ public class DemoModeTest {
                 Preference preference = fragment.getPreferenceScreen().getPreference(i);
                 if (preference instanceof android.preference.PreferenceCategory) groups.add(preference.getTitle().toString());
             }
-            assertEquals(List.of(demo.getString(R.string.settings_section_video), demo.getString(R.string.pc_settings_display),
+            assertEquals(List.of(demo.getString(R.string.settings_section_video),
+                    demo.getString(R.string.pc_settings_connection), demo.getString(R.string.pc_settings_display),
                     demo.getString(R.string.settings_section_audio), demo.getString(R.string.settings_section_controller),
                     // Debug only on request or while the PC sets its value, as in Settings.
-                    demo.getString(R.string.pc_settings_connection), demo.getString(R.string.pc_settings_host)), groups);
+                    demo.getString(R.string.pc_settings_host)), groups);
             for (String key : new String[] {"host_display", "scale", "web_ui"}) {
                 assertNotNull(key, fragment.findPreference(key));
             }
@@ -260,7 +261,7 @@ public class DemoModeTest {
             assertEquals(8, lines.length);
             assertTrue(overlay.getText().toString().contains("119.9 FPS"));
             assertTrue(lines[6], lines[6].startsWith("PC CPU: "));
-            assertTrue(lines[7], lines[7].startsWith("PC GPU 0: "));
+            assertTrue(lines[7], lines[7].startsWith("AMD Radeon RX 7900 XT: "));
             assertFalse(overlay.getText().toString().contains("p95"));
         } finally { restored.destroy(); }
     }

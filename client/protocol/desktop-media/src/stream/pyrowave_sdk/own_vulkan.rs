@@ -26,15 +26,22 @@ pub const ICD_ENV: &str = "NIGHTJAR_VULKAN_ICD";
 pub fn bundled() -> Result<(PathBuf, PathBuf), String> {
     let (loader, icd) = match (std::env::var_os(LOADER_ENV), std::env::var_os(ICD_ENV)) {
         (Some(loader), Some(icd)) => (PathBuf::from(loader), PathBuf::from(icd)),
-        (Some(_), None) | (None, Some(_)) => return Err(format!("set both {LOADER_ENV} and {ICD_ENV}, or neither")),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(format!("set both {LOADER_ENV} and {ICD_ENV}, or neither"));
+        }
         (None, None) => {
-            let exe = std::env::current_exe().map_err(|e| format!("cannot locate the executable: {e}"))?;
-            crate::stream::pyrowave_mode::bundle_paths(&exe).ok_or("the executable is not inside Nightjar.app")?
+            let exe = std::env::current_exe()
+                .map_err(|e| format!("cannot locate the executable: {e}"))?;
+            crate::stream::pyrowave_mode::bundle_paths(&exe)
+                .ok_or("the executable is not inside Nightjar.app")?
         }
     };
     for path in [&loader, &icd] {
         if !path.is_file() {
-            return Err(format!("this Nightjar has no bundled Vulkan driver ({} is missing)", path.display()));
+            return Err(format!(
+                "this Nightjar has no bundled Vulkan driver ({} is missing)",
+                path.display()
+            ));
         }
     }
     Ok((loader, icd))
@@ -44,7 +51,9 @@ pub fn bundled() -> Result<(PathBuf, PathBuf), String> {
 /// `main` while the process has one thread. A `VK_DRIVER_FILES` or `VK_ICD_FILENAMES` already set
 /// (a developer's) is left alone.
 pub fn prepare_environment() {
-    if std::env::var_os("VK_DRIVER_FILES").is_some() || std::env::var_os("VK_ICD_FILENAMES").is_some() {
+    if std::env::var_os("VK_DRIVER_FILES").is_some()
+        || std::env::var_os("VK_ICD_FILENAMES").is_some()
+    {
         return;
     }
     if let Ok((_, icd)) = bundled() {
@@ -60,7 +69,8 @@ pub fn entry() -> Result<ash::Entry, String> {
         .get_or_init(|| {
             let (loader, _) = bundled()?;
             // SAFETY: Loading the Vulkan loader the bundle ships runs only its initializers.
-            unsafe { ash::Entry::load_from(&loader) }.map_err(|e| format!("cannot load {}: {e}", loader.display()))
+            unsafe { ash::Entry::load_from(&loader) }
+                .map_err(|e| format!("cannot load {}: {e}", loader.display()))
         })
         .clone()
 }
@@ -87,22 +97,36 @@ impl OwnVulkan {
         let entry = entry()?;
         // SAFETY: Plain Vulkan calls on handles made here; every early return destroys what it made.
         unsafe {
-            let version = entry.try_enumerate_instance_version().ok().flatten().unwrap_or(vk::API_VERSION_1_0);
+            let version = entry
+                .try_enumerate_instance_version()
+                .ok()
+                .flatten()
+                .unwrap_or(vk::API_VERSION_1_0);
             if version < vk::API_VERSION_1_3 {
-                return Err(format!("the bundled Vulkan loader supports {}.{}, the decoder needs 1.3", vk::api_version_major(version), vk::api_version_minor(version)));
+                return Err(format!(
+                    "the bundled Vulkan loader supports {}.{}, the decoder needs 1.3",
+                    vk::api_version_major(version),
+                    vk::api_version_minor(version)
+                ));
             }
             let portability = entry
                 .enumerate_instance_extension_properties(None)
                 .unwrap_or_default()
                 .iter()
-                .any(|e| e.extension_name_as_c_str() == Ok(ash::khr::portability_enumeration::NAME));
+                .any(|e| {
+                    e.extension_name_as_c_str() == Ok(ash::khr::portability_enumeration::NAME)
+                });
             let app = vk::ApplicationInfo::default().api_version(vk::API_VERSION_1_3);
             let names = [ash::khr::portability_enumeration::NAME.as_ptr()];
             let mut info = vk::InstanceCreateInfo::default().application_info(&app);
             if portability {
-                info = info.enabled_extension_names(&names).flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+                info = info
+                    .enabled_extension_names(&names)
+                    .flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
             }
-            let instance = entry.create_instance(&info, None).map_err(|e| format!("the bundled Vulkan driver does not start ({e})"))?;
+            let instance = entry
+                .create_instance(&info, None)
+                .map_err(|e| format!("the bundled Vulkan driver does not start ({e})"))?;
             match Self::on(&instance) {
                 Ok((physical_device, family, features, name, device)) => {
                     let queue = device.get_device_queue(family, 0);
@@ -110,9 +134,22 @@ impl OwnVulkan {
                     if lock.is_null() {
                         device.destroy_device(None);
                         instance.destroy_instance(None);
-                        return Err(format!("cannot make the queue lock ({})", crate::sdl::error()));
+                        return Err(format!(
+                            "cannot make the queue lock ({})",
+                            crate::sdl::error()
+                        ));
                     }
-                    Ok(Self { entry, instance, device, physical_device, queue, family, lock, features, name })
+                    Ok(Self {
+                        entry,
+                        instance,
+                        device,
+                        physical_device,
+                        queue,
+                        family,
+                        lock,
+                        features,
+                        name,
+                    })
                 }
                 Err(e) => {
                     instance.destroy_instance(None);
@@ -124,10 +161,14 @@ impl OwnVulkan {
 
     /// The first device the decoder runs on, its graphics queue family, its features, its name
     /// and the device made on it.
-    unsafe fn on(instance: &ash::Instance) -> Result<(vk::PhysicalDevice, u32, Features, String, ash::Device), String> {
+    unsafe fn on(
+        instance: &ash::Instance,
+    ) -> Result<(vk::PhysicalDevice, u32, Features, String, ash::Device), String> {
         // SAFETY: Caller guarantees `instance` is a live Vulkan instance created in `Self::new`.
         unsafe {
-            let devices = instance.enumerate_physical_devices().map_err(|e| format!("Vulkan lists no devices ({e})"))?;
+            let devices = instance
+                .enumerate_physical_devices()
+                .map_err(|e| format!("Vulkan lists no devices ({e})"))?;
             if devices.is_empty() {
                 return Err("the bundled Vulkan driver finds no GPU it supports".into());
             }
@@ -144,7 +185,11 @@ impl OwnVulkan {
                 let family = instance
                     .get_physical_device_queue_family_properties(physical_device)
                     .iter()
-                    .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE));
+                    .position(|family| {
+                        family
+                            .queue_flags
+                            .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+                    });
                 let Some(family) = family else {
                     refused.push(format!("{} has no graphics and compute queue", caps.name));
                     continue;
@@ -152,9 +197,17 @@ impl OwnVulkan {
                 // A partial Vulkan (VK_KHR_portability_subset, such as MoltenVK) would have to be enabled
                 // and told to the SDK, whose shaders were never checked against its limits: refused.
                 let subset = c"VK_KHR_portability_subset";
-                let extensions = instance.enumerate_device_extension_properties(physical_device).unwrap_or_default();
-                if extensions.iter().any(|e| e.extension_name_as_c_str() == Ok(subset)) {
-                    refused.push(format!("{} is a partial Vulkan (VK_KHR_portability_subset)", caps.name));
+                let extensions = instance
+                    .enumerate_device_extension_properties(physical_device)
+                    .unwrap_or_default();
+                if extensions
+                    .iter()
+                    .any(|e| e.extension_name_as_c_str() == Ok(subset))
+                {
+                    refused.push(format!(
+                        "{} is a partial Vulkan (VK_KHR_portability_subset)",
+                        caps.name
+                    ));
                     continue;
                 }
                 let mut chain = Chain::new();
@@ -163,25 +216,32 @@ impl OwnVulkan {
                     &extensions,
                     crate::sdl::gpu_priority_from_env(),
                 );
-                let result = super::priority::create_device_with_priority_fallback(priority_ext, |ext, queue_priority| {
-                    let priority = [1.0f32];
-                    let mut queue_info = vk::DeviceQueueCreateInfo::default()
-                        .queue_family_index(family as u32)
-                        .queue_priorities(&priority);
-                    if let Some(queue_priority) = queue_priority {
-                        queue_info.p_next = (queue_priority as *const vk::DeviceQueueGlobalPriorityCreateInfoKHR<'_>).cast();
-                    }
-                    let queues = [queue_info];
-                    let ext_ptrs = ext.map(|name| [name.as_ptr()]);
-                    let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
-                    if let Some(names) = &ext_ptrs {
-                        info = info.enabled_extension_names(names);
-                    }
-                    info.p_next = (&raw const chain.pdf2).cast();
-                    instance.create_device(physical_device, &info, None)
-                });
+                let result = super::priority::create_device_with_priority_fallback(
+                    priority_ext,
+                    |ext, queue_priority| {
+                        let priority = [1.0f32];
+                        let mut queue_info = vk::DeviceQueueCreateInfo::default()
+                            .queue_family_index(family as u32)
+                            .queue_priorities(&priority);
+                        if let Some(queue_priority) = queue_priority {
+                            queue_info.p_next = (queue_priority
+                                as *const vk::DeviceQueueGlobalPriorityCreateInfoKHR<'_>)
+                                .cast();
+                        }
+                        let queues = [queue_info];
+                        let ext_ptrs = ext.map(|name| [name.as_ptr()]);
+                        let mut info = vk::DeviceCreateInfo::default().queue_create_infos(&queues);
+                        if let Some(names) = &ext_ptrs {
+                            info = info.enabled_extension_names(names);
+                        }
+                        info.p_next = (&raw const chain.pdf2).cast();
+                        instance.create_device(physical_device, &info, None)
+                    },
+                );
                 match result {
-                    Ok((device, _)) => return Ok((physical_device, family as u32, features, caps.name, device)),
+                    Ok((device, _)) => {
+                        return Ok((physical_device, family as u32, features, caps.name, device));
+                    }
                     Err(e) => refused.push(format!("{} refused a device ({e})", caps.name)),
                 }
             }
@@ -212,9 +272,20 @@ impl OwnVulkan {
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
         let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
         // SAFETY: A query on the live instance and device.
-        unsafe { self.instance.get_physical_device_properties2(self.physical_device, &mut properties) };
-        let name = driver.driver_name_as_c_str().map(CStr::to_string_lossy).unwrap_or_default().into_owned();
-        let info = driver.driver_info_as_c_str().map(CStr::to_string_lossy).unwrap_or_default().into_owned();
+        unsafe {
+            self.instance
+                .get_physical_device_properties2(self.physical_device, &mut properties)
+        };
+        let name = driver
+            .driver_name_as_c_str()
+            .map(CStr::to_string_lossy)
+            .unwrap_or_default()
+            .into_owned();
+        let info = driver
+            .driver_info_as_c_str()
+            .map(CStr::to_string_lossy)
+            .unwrap_or_default()
+            .into_owned();
         format!("{name} {info}").trim().to_owned()
     }
 }

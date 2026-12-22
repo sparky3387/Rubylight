@@ -1105,3 +1105,16 @@ fn manual_release_restores_pc_registry_original_even_when_reading_device_key_fai
     assert_eq!(reg.get(&key), reg_dword("Quality", 4));
     assert!(store.journal().unwrap().swaps.is_empty());
 }
+
+mod write_game_tests {
+    use super::super::*;
+
+    #[test]
+    fn write_game_creates_missing_file_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(&dir.path().join("store"), game_files::as_host);
+        let target = dir.path().join("game.ini");
+        store.write_game(&target, b"fps=120\n").unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"fps=120\n");
+    }
+}

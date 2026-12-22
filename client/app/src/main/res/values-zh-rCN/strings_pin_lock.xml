@@ -20,13 +20,13 @@
     <string name="pin_pcs_empty">尚未添加电脑。</string>
     <string name="pin_grace_title">再次询问的时间</string>
     <string name="pin_grace_always">每次离开 Nightjar 时</string>
-    <string name="pin_grace_minutes">%d 分钟</string>
+    <plurals name="pin_grace_minutes">
+        <item quantity="other">%d 分钟</item>
+    </plurals>
     <string name="pin_grace_hour">1 小时</string>
     <string name="pin_remove_title">移除 PIN？</string>
     <string name="pin_remove_message">Nightjar 将不再要求输入 PIN。</string>
     <string name="pin_footer">如果忘记 PIN，唯一的重置方法是在 Android 设置中清除 Nightjar 的应用数据。这也会移除已配对的电脑，您需要重新配对。</string>
-    <string name="pin_saved">PIN 已保存</string>
-    <string name="pin_removed">PIN 已移除</string>
     <string name="pin_title_app">Nightjar 已锁定</string>
     <string name="pin_title_enter">输入 PIN</string>
     <string name="pin_title_choose">选择 PIN</string>
@@ -50,4 +50,9 @@
     <string name="pin_dots_description">已输入 %1$d / %2$d 位</string>
     <string name="pin_pcs_none_off">未选择任何电脑；已关闭锁定。</string>
     <string name="pin_save_failed">无法保存 PIN。请重试。</string>
+    <string name="pin_hint">上、下选择一行；左、确定、右按下该行的按键。</string>
+    <string name="pin_row_1">第 1 行：1, 2, 3</string>
+    <string name="pin_row_2">第 2 行：4, 5, 6</string>
+    <string name="pin_row_3">第 3 行：7, 8, 9</string>
+    <string name="pin_row_4">第 4 行：删除, 0, 确认</string>
 </resources>

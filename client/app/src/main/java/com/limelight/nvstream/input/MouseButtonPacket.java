@@ -1,5 +1,8 @@
 package com.limelight.nvstream.input;
 
+/**
+ * Wire protocol action and button-ID constants for mouse button input packets.
+ */
 public class MouseButtonPacket {
     public static final byte PRESS_EVENT = 0x07;
     public static final byte RELEASE_EVENT = 0x08;

@@ -270,7 +270,10 @@ mod tests {
             ..HostSlots::default()
         };
         sync_shared_from_slots(&mut shared, &slots);
-        assert_eq!(shared.pinned_address, None, "unpinning slot must clear shared.pinned_address");
+        assert_eq!(
+            shared.pinned_address, None,
+            "unpinning slot must clear shared.pinned_address"
+        );
 
         slots.pinned = EndpointSlot::new("10.0.0.5", 48000);
         sync_shared_from_slots(&mut shared, &slots);

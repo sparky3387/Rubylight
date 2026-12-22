@@ -79,13 +79,127 @@ fn rule_applies(
     }
 }
 
+fn protocol_mask(protocol: i32) -> (bool, bool) {
+    if protocol == NET_FW_IP_PROTOCOL_ANY.0 {
+        (true, true)
+    } else if protocol == NET_FW_IP_PROTOCOL_TCP.0 {
+        (true, false)
+    } else if protocol == NET_FW_IP_PROTOCOL_UDP.0 {
+        (false, true)
+    } else {
+        (false, false)
+    }
+}
+
+struct RuleSummary<'a> {
+    name: &'a str,
+    direction: NET_FW_RULE_DIRECTION,
+    enabled: bool,
+    profiles: i32,
+    action: NET_FW_ACTION,
+    protocol: i32,
+    app_name: Option<&'a str>,
+    local_ports: Option<&'a str>,
+    remote_addresses: Option<&'a str>,
+}
+
+struct FirewallTracker {
+    enabled_profiles: i32,
+    blocking_profiles: i32,
+    block_all_profiles: i32,
+    allowed_tcp: i32,
+    allowed_udp: i32,
+    problems: Vec<String>,
+}
+
+impl FirewallTracker {
+    fn new(enabled_profiles: i32, blocking_profiles: i32, block_all_profiles: i32) -> Self {
+        Self {
+            enabled_profiles,
+            blocking_profiles,
+            block_all_profiles,
+            allowed_tcp: 0,
+            allowed_udp: 0,
+            problems: Vec::new(),
+        }
+    }
+
+    fn record(&mut self, rule: RuleSummary<'_>, program_lower: &str) {
+        let matched_profiles = rule.profiles & self.enabled_profiles;
+        if rule.direction != NET_FW_RULE_DIR_IN || !rule.enabled || matched_profiles == 0 {
+            return;
+        }
+        let (covers_tcp, covers_udp) = protocol_mask(rule.protocol);
+        if !covers_tcp && !covers_udp {
+            return;
+        }
+        if !rule_applies(
+            rule.app_name,
+            rule.local_ports,
+            rule.remote_addresses,
+            rule.action,
+            program_lower,
+        ) {
+            return;
+        }
+        match rule.action {
+            NET_FW_ACTION_BLOCK => self.problems.push(format!(
+                "Windows Firewall rule \"{}\" blocks incoming connections to the host",
+                rule.name
+            )),
+            NET_FW_ACTION_ALLOW => {
+                let allowable = matched_profiles & !self.block_all_profiles;
+                if covers_tcp {
+                    self.allowed_tcp |= allowable;
+                }
+                if covers_udp {
+                    self.allowed_udp |= allowable;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn finish(mut self) -> Vec<String> {
+        let missing_allow = (self.allowed_tcp & self.blocking_profiles) != self.blocking_profiles
+            || (self.allowed_udp & self.blocking_profiles) != self.blocking_profiles;
+        if missing_allow && self.problems.is_empty() {
+            self.problems.push(
+                "no Windows Firewall rule allows incoming connections to the host on this network"
+                    .into(),
+            );
+        }
+        self.problems
+    }
+}
+
+/// Extracts an [`INetFwRule`] only when `variant` carries a `VT_DISPATCH` object.
+///
+/// # Safety
+/// `variant` must be an initialized Win32 `VARIANT`.
+unsafe fn variant_rule(variant: &VARIANT) -> Option<INetFwRule> {
+    // SAFETY: Reading the tag `vt` on a valid `VARIANT` is always safe; `pdispVal` is read only
+    // when `vt == VT_DISPATCH`.
+    unsafe {
+        if variant.Anonymous.Anonymous.vt != VT_DISPATCH {
+            return None;
+        }
+        variant
+            .Anonymous
+            .Anonymous
+            .Anonymous
+            .pdispVal
+            .as_ref()
+            .and_then(|dispatch| dispatch.cast::<INetFwRule>().ok())
+    }
+}
+
 /// What Windows Firewall does to inbound traffic for `program` on the networks
 /// the PC is on now: each enabled block rule naming it, or the absence of any
 /// allow rule. Empty when nothing stands in the way or the firewall is off.
 pub fn problems(program: &std::path::Path) -> Result<Vec<String>> {
     // SAFETY: COM is initialised on this thread (and uninitialised strictly when CoInitializeEx
-    // returned S_OK or S_FALSE), and the enumerator yields VT_DISPATCH variants read before
-    // VariantClear.
+    // returned S_OK or S_FALSE), and each enumerated VARIANT is tag-checked before VariantClear.
     unsafe {
         let init = CoInitializeEx(None, COINIT_MULTITHREADED);
         let _com = ComUninit(
@@ -93,80 +207,74 @@ pub fn problems(program: &std::path::Path) -> Result<Vec<String>> {
         );
         let policy: INetFwPolicy2 = CoCreateInstance(&NetFwPolicy2, None, CLSCTX_INPROC_SERVER)?;
         let active = policy.CurrentProfileTypes()?;
-        let mut enabled = false;
-        let mut default_block = false;
+        let mut enabled_profiles = 0i32;
+        let mut blocking_profiles = 0i32;
+        let mut block_all_profiles = 0i32;
         for profile in [
             NET_FW_PROFILE2_DOMAIN,
             NET_FW_PROFILE2_PRIVATE,
             NET_FW_PROFILE2_PUBLIC,
         ] {
             if active & profile.0 != 0 && policy.get_FirewallEnabled(profile)?.as_bool() {
-                enabled = true;
-                if policy.get_DefaultInboundAction(profile) == Ok(NET_FW_ACTION_BLOCK) {
-                    default_block = true;
+                enabled_profiles |= profile.0;
+                if policy
+                    .get_BlockAllInboundTraffic(profile)
+                    .is_ok_and(|b| b.as_bool())
+                {
+                    block_all_profiles |= profile.0;
+                    blocking_profiles |= profile.0;
+                } else if policy.get_DefaultInboundAction(profile) == Ok(NET_FW_ACTION_BLOCK) {
+                    blocking_profiles |= profile.0;
                 }
             }
         }
-        if !enabled {
+        if enabled_profiles == 0 {
             return Ok(vec![]);
         }
         let program = program.to_string_lossy().to_lowercase();
         let items: IEnumVARIANT = policy.Rules()?._NewEnum()?.cast()?;
-        let (mut problems, mut allowed) = (Vec::new(), !default_block);
+        let mut tracker =
+            FirewallTracker::new(enabled_profiles, blocking_profiles, block_all_profiles);
         loop {
             let mut item = [VARIANT::default()];
             let mut fetched = 0;
             if items.Next(&mut item, &mut fetched).is_err() || fetched == 0 {
                 break;
             }
-            let rule = item[0]
-                .Anonymous
-                .Anonymous
-                .Anonymous
-                .pdispVal
-                .as_ref()
-                .and_then(|dispatch| dispatch.cast::<INetFwRule>().ok());
+            let rule = variant_rule(&item[0]);
             let _ = VariantClear(&mut item[0]);
             let Some(rule) = rule else {
                 continue;
             };
-            let active_rule = rule.Direction().is_ok_and(|d| d == NET_FW_RULE_DIR_IN)
-                && rule.Enabled().is_ok_and(|e| e.as_bool())
-                && rule.Profiles().is_ok_and(|p| p & active != 0);
-            if !active_rule {
-                continue;
-            }
-            let Ok(action) = rule.Action() else {
+            let (Ok(direction), Ok(enabled), Ok(profiles), Ok(action), Ok(protocol)) = (
+                rule.Direction(),
+                rule.Enabled(),
+                rule.Profiles(),
+                rule.Action(),
+                rule.Protocol(),
+            ) else {
                 continue;
             };
+            let name = rule.Name().map(|n| n.to_string()).unwrap_or_default();
             let app_name = rule.ApplicationName().ok().map(|b| b.to_string());
             let local_ports = rule.LocalPorts().ok().map(|b| b.to_string());
             let remote_addrs = rule.RemoteAddresses().ok().map(|b| b.to_string());
-            if !rule_applies(
-                app_name.as_deref(),
-                local_ports.as_deref(),
-                remote_addrs.as_deref(),
-                action,
+            tracker.record(
+                RuleSummary {
+                    name: &name,
+                    direction,
+                    enabled: enabled.as_bool(),
+                    profiles,
+                    action,
+                    protocol,
+                    app_name: app_name.as_deref(),
+                    local_ports: local_ports.as_deref(),
+                    remote_addresses: remote_addrs.as_deref(),
+                },
                 &program,
-            ) {
-                continue;
-            }
-            match action {
-                NET_FW_ACTION_BLOCK => problems.push(format!(
-                    "Windows Firewall rule \"{}\" blocks incoming connections to the host",
-                    rule.Name().map(|n| n.to_string()).unwrap_or_default()
-                )),
-                NET_FW_ACTION_ALLOW => allowed = true,
-                _ => {}
-            }
-        }
-        if !allowed && problems.is_empty() {
-            problems.push(
-                "no Windows Firewall rule allows incoming connections to the host on this network"
-                    .into(),
             );
         }
-        Ok(problems)
+        Ok(tracker.finish())
     }
 }
 
@@ -219,5 +327,109 @@ mod tests {
                 .iter()
                 .all(|p| p.starts_with("no Windows Firewall rule"))
         );
+    }
+
+    #[test]
+    fn tracker_ignores_disabled_profiles_and_requires_both_tcp_and_udp_across_blocking_profiles() {
+        let prog = r"c:\program files\butterpollo\butterpollo.exe";
+        let allow_rule = |profiles, protocol| RuleSummary {
+            name: "Rubylight",
+            direction: NET_FW_RULE_DIR_IN,
+            enabled: true,
+            profiles,
+            action: NET_FW_ACTION_ALLOW,
+            protocol,
+            app_name: Some(prog),
+            local_ports: Some("*"),
+            remote_addresses: Some("*"),
+        };
+
+        // Only Public is enabled and blocking; a Private-only allow rule must NOT hide Public block.
+        let mut tracker =
+            FirewallTracker::new(NET_FW_PROFILE2_PUBLIC.0, NET_FW_PROFILE2_PUBLIC.0, 0);
+        tracker.record(
+            allow_rule(NET_FW_PROFILE2_PRIVATE.0, NET_FW_IP_PROTOCOL_ANY.0),
+            prog,
+        );
+        assert_eq!(tracker.finish().len(), 1);
+
+        // TCP-only allow rule leaves UDP uncovered.
+        let mut tracker =
+            FirewallTracker::new(NET_FW_PROFILE2_PUBLIC.0, NET_FW_PROFILE2_PUBLIC.0, 0);
+        tracker.record(
+            allow_rule(NET_FW_PROFILE2_PUBLIC.0, NET_FW_IP_PROTOCOL_TCP.0),
+            prog,
+        );
+        assert_eq!(tracker.finish().len(), 1);
+
+        // Separate TCP + UDP rules cover Public; Private-only missing if both are blocking.
+        let mut tracker = FirewallTracker::new(
+            NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_PUBLIC.0,
+            NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_PUBLIC.0,
+            0,
+        );
+        tracker.record(
+            allow_rule(NET_FW_PROFILE2_PUBLIC.0, NET_FW_IP_PROTOCOL_TCP.0),
+            prog,
+        );
+        tracker.record(
+            allow_rule(NET_FW_PROFILE2_PUBLIC.0, NET_FW_IP_PROTOCOL_UDP.0),
+            prog,
+        );
+        assert_eq!(tracker.finish().len(), 1);
+
+        // Adding Private ANY covers both Private and Public.
+        let mut tracker = FirewallTracker::new(
+            NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_PUBLIC.0,
+            NET_FW_PROFILE2_PRIVATE.0 | NET_FW_PROFILE2_PUBLIC.0,
+            0,
+        );
+        tracker.record(
+            allow_rule(NET_FW_PROFILE2_PUBLIC.0, NET_FW_IP_PROTOCOL_TCP.0),
+            prog,
+        );
+        tracker.record(
+            allow_rule(NET_FW_PROFILE2_PUBLIC.0, NET_FW_IP_PROTOCOL_UDP.0),
+            prog,
+        );
+        tracker.record(
+            allow_rule(NET_FW_PROFILE2_PRIVATE.0, NET_FW_IP_PROTOCOL_ANY.0),
+            prog,
+        );
+        assert!(tracker.finish().is_empty());
+
+        // ICMP-only block rule does not block TCP/UDP streaming, while UDP block rule does.
+        let mut tracker = FirewallTracker::new(NET_FW_PROFILE2_PUBLIC.0, 0, 0);
+        tracker.record(
+            RuleSummary {
+                name: "Block ICMP",
+                action: NET_FW_ACTION_BLOCK,
+                ..allow_rule(NET_FW_PROFILE2_PUBLIC.0, 1)
+            },
+            prog,
+        );
+        assert!(tracker.finish().is_empty());
+
+        let mut tracker = FirewallTracker::new(NET_FW_PROFILE2_PUBLIC.0, 0, 0);
+        tracker.record(
+            RuleSummary {
+                name: "Block UDP",
+                action: NET_FW_ACTION_BLOCK,
+                ..allow_rule(NET_FW_PROFILE2_PUBLIC.0, NET_FW_IP_PROTOCOL_UDP.0)
+            },
+            prog,
+        );
+        assert_eq!(tracker.finish().len(), 1);
+    }
+
+    #[test]
+    fn variant_rule_ignores_non_dispatch_variants() {
+        let mut variant = VARIANT::default();
+        // SAFETY: Setting the integer variant tag and value on a fresh local VARIANT is safe.
+        unsafe {
+            (*variant.Anonymous.Anonymous).vt = VT_I4;
+            (*variant.Anonymous.Anonymous).Anonymous.lVal = 42;
+            assert!(variant_rule(&variant).is_none());
+        }
     }
 }

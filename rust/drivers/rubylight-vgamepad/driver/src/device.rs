@@ -68,6 +68,41 @@ struct VhfTargetState {
     open: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct SubmitTracker {
+    active: bool,
+    deferred_ready: bool,
+}
+
+impl SubmitTracker {
+    fn begin(&mut self) {
+        self.active = true;
+    }
+
+    /// Returns `true` when no submit is active and the ready callback may dequeue immediately,
+    /// or `false` when it was deferred until the active submit completes.
+    fn on_ready(&mut self) -> bool {
+        if self.active {
+            self.deferred_ready = true;
+            false
+        } else {
+            true
+        }
+    }
+
+    /// Clears `active` and returns whether a ready callback arrived while the submit was active.
+    fn finish(&mut self) -> bool {
+        self.active = false;
+        core::mem::take(&mut self.deferred_ready)
+    }
+}
+
+#[derive(Debug, Default)]
+struct SubmitTrackers {
+    slots: [SubmitTracker; MAX_CONTROLLERS as usize],
+    vhid: [SubmitTracker; 3],
+}
+
 pub struct DeviceContext {
     /// Outer lifecycle lock: read by IOCTLs and file cleanup, write by PnP/power stop/cleanup.
     /// Never acquired from `EvtVhf*` callbacks (which `VhfDelete` waits on).
@@ -75,6 +110,9 @@ pub struct DeviceContext {
     /// Serializes controller create/destroy/file-cleanup and VHF target open without blocking submits.
     control_lock: Mutex<()>,
     state_lock: Mutex<DeviceState>,
+    /// Leaf lock tracking in-flight `VhfReadReportSubmit` calls and deferred ready callbacks
+    /// (always acquired after `state_lock`, never held across VHF calls).
+    active_submits: Mutex<SubmitTrackers>,
     vhf_target: Mutex<VhfTargetState>,
     submits_cv: Condvar,
     transfer_slots: [Mutex<Box<SlotTransfer>>; MAX_CONTROLLERS as usize],
@@ -89,6 +127,7 @@ impl DeviceContext {
             lifetime_gate: RwLock::new(()),
             control_lock: Mutex::new(()),
             state_lock: Mutex::new(DeviceState::new()),
+            active_submits: Mutex::new(SubmitTrackers::default()),
             vhf_target: Mutex::new(VhfTargetState {
                 target: local_vhf_target as usize,
                 file_handle: 0,
@@ -145,6 +184,9 @@ impl DeviceContext {
 
     pub fn on_prepare_hardware(&self) {
         let _gate = self.lifetime_gate.write().unwrap();
+        // A reused context may still hold children retired on the EvtVhfReady
+        // path; delete them before reopening the target, as on VHID open.
+        self.drain_retired_vhid();
         self.state_lock.lock().unwrap().stopping = false;
         // Best effort on start; IOCTL_CREATE_CONTROLLER retries opening if VHF wasn't ready yet.
         let _ = self.ensure_vhf_target_open();
@@ -156,6 +198,7 @@ impl DeviceContext {
         state: &DeviceState,
         pending: &PendingSubmit,
     ) -> *mut HID_XFER_PACKET {
+        self.active_submits.lock().unwrap().slots[pending.controller_id as usize].begin();
         let slot = &state.slots[pending.controller_id as usize];
         let mut xfer = self.transfer_slots[pending.controller_id as usize]
             .lock()
@@ -195,14 +238,36 @@ impl DeviceContext {
         state.sc26_timer_parked = false;
     }
 
-    /// Submit `pkt_ptr` to VHF outside `state_lock`, then release `submits_in_flight` and notify waiters.
+    /// Submit `pkt_ptr` to VHF outside `state_lock`, then release `submits_in_flight`, notify
+    /// waiters, and drain any ready callback deferred while the submit was active.
     pub fn finish_submit(&self, pending: PendingSubmit, pkt_ptr: *mut HID_XFER_PACKET) {
-        // SAFETY: `pending.vhf` stays live until `submits_in_flight` drops to zero; `pkt_ptr` stays valid while ready == false.
-        let st = unsafe { vhf::submit_read_report(pending.vhf as VHFHANDLE, pkt_ptr) };
-        let mut state = self.state_lock.lock().unwrap();
-        state.submit_finish(pending.controller_id, nt_success(st));
-        if state.slots[pending.controller_id as usize].submits_in_flight == 0 {
-            self.submits_cv.notify_all();
+        let mut cur_opt = Some((pending, pkt_ptr));
+        while let Some((cur, cur_pkt)) = cur_opt.take() {
+            // SAFETY: `cur.vhf` stays live until `submits_in_flight` drops to zero; `cur_pkt`
+            // stays valid while `active_submits.slots[id].active == true`.
+            let st = unsafe { vhf::submit_read_report(cur.vhf as VHFHANDLE, cur_pkt) };
+            let ok = nt_success(st);
+            let arm_delay = {
+                let mut state = self.state_lock.lock().unwrap();
+                state.submit_finish(cur.controller_id, ok);
+                if state.slots[cur.controller_id as usize].submits_in_flight == 0 {
+                    self.submits_cv.notify_all();
+                }
+                let deferred =
+                    self.active_submits.lock().unwrap().slots[cur.controller_id as usize].finish();
+                if ok && deferred {
+                    let now = now_us();
+                    let (next, unpark) = state.on_vhf_ready_for_next_report(cur.controller_id, now);
+                    let (prepared, delay) = self.prepare_submit_locked(&state, next, now, unpark);
+                    cur_opt = prepared;
+                    delay
+                } else {
+                    None
+                }
+            };
+            if let Some(delay_us) = arm_delay {
+                self.sc26_keepalive.arm(delay_us);
+            }
         }
     }
 
@@ -238,6 +303,7 @@ impl DeviceContext {
         state: &DeviceState,
         pending: &VhidPendingSubmit,
     ) -> *mut HID_XFER_PACKET {
+        self.active_submits.lock().unwrap().vhid[pending.kind.index()].begin();
         let hdr = state.vhid.header(pending.kind);
         let mut xfer = self.vhid_transfers[pending.kind.index()].lock().unwrap();
         xfer.prepare(
@@ -247,13 +313,71 @@ impl DeviceContext {
         )
     }
 
-    fn vhid_finish_submit(&self, pending: VhidPendingSubmit, pkt_ptr: *mut HID_XFER_PACKET) {
-        // SAFETY: `pending.vhf` stays live until `submits_in_flight` drops to zero; `pkt_ptr` stays valid while ready == false.
-        let st = unsafe { vhf::submit_read_report(pending.vhf as VHFHANDLE, pkt_ptr) };
-        let mut state = self.state_lock.lock().unwrap();
-        state.vhid_submit_finish(pending.kind, nt_success(st));
-        if state.vhid.header(pending.kind).submits_in_flight == 0 {
-            self.submits_cv.notify_all();
+    fn vhid_finish_submit(
+        &self,
+        pending: VhidPendingSubmit,
+        pkt_ptr: *mut HID_XFER_PACKET,
+        from_ready: bool,
+    ) -> NTSTATUS {
+        let mut first_status: Option<NTSTATUS> = None;
+        let mut cur_opt = Some((pending, pkt_ptr, from_ready));
+        while let Some((cur, cur_pkt, cur_from_ready)) = cur_opt.take() {
+            // SAFETY: `cur.vhf` stays live until `submits_in_flight` drops to zero; `cur_pkt`
+            // stays valid while `active_submits.vhid[kind].active == true`.
+            let st = unsafe { vhf::submit_read_report(cur.vhf as VHFHANDLE, cur_pkt) };
+            let ok = nt_success(st);
+            let retired = {
+                let mut state = self.state_lock.lock().unwrap();
+                let retired = state.vhid_submit_finish(cur.kind, cur.vhf, ok, cur_from_ready);
+                if state.vhid.header(cur.kind).submits_in_flight == 0 {
+                    self.submits_cv.notify_all();
+                }
+                let deferred = self.active_submits.lock().unwrap().vhid[cur.kind.index()].finish();
+                if ok && deferred && retired.is_none() {
+                    cur_opt = state.vhid_on_ready(cur.kind).map(|p| {
+                        let pkt = self.vhid_prepare_transfer_locked(&state, &p);
+                        (p, pkt, true)
+                    });
+                }
+                retired
+            };
+            // A write that retires the child is the first failure the host learns
+            // of: fail its IOCTL with the write status so the host falls back to
+            // SendInput for this very key at once, instead of completing SUCCESS
+            // and losing it. The EvtVhfReady caller has no IOCTL to fail and
+            // ignores the status (its delete stays deferred under `state_lock`).
+            let status = if retired.is_some() {
+                st
+            } else {
+                STATUS_SUCCESS
+            };
+            if first_status.is_none() {
+                first_status = Some(status);
+            }
+            if let Some(token) = retired
+                && !cur_from_ready
+            {
+                dbglog!(
+                    "VHF write failed for {:?}; child retired for recreation",
+                    cur.kind
+                );
+                self.drain_and_delete_vhid(cur.kind, token as VHFHANDLE);
+                self.state_lock.lock().unwrap().vhid_finish_retire(cur.kind);
+            }
+        }
+        first_status.unwrap_or(STATUS_SUCCESS)
+    }
+
+    /// Deletes children retired by failed writes on the EvtVhfReady path. Call only at
+    /// PASSIVE_LEVEL with `lifetime_gate` held (IOCTL open/close, file cleanup,
+    /// PnP/power stop, and hardware prepare on a reused context).
+    fn drain_retired_vhid(&self) {
+        let retired = self.state_lock.lock().unwrap().vhid_take_retired();
+        for (kind, token) in VhidKind::ALL.into_iter().zip(retired) {
+            if let Some(token) = token {
+                self.drain_and_delete_vhid(kind, token as VHFHANDLE);
+                self.state_lock.lock().unwrap().vhid_finish_retire(kind);
+            }
         }
     }
 
@@ -306,6 +430,9 @@ impl DeviceContext {
                 self.drain_and_delete_vhid(kind, vhf as VHFHANDLE);
             }
         }
+        // Deferred EvtVhfReady retirees hold tokens disjoint from the snapshot
+        // above (their state tokens were already taken), so no double delete.
+        self.drain_retired_vhid();
         let mut state = self.state_lock.lock().unwrap();
         state.finish_power_down(&retired);
         state.vhid_finish_power_down(&vhid_retired);
@@ -340,6 +467,10 @@ impl DeviceContext {
                 state.vhid_finish_stop(kind);
             }
         }
+        // Deferred EvtVhfReady retirees hold tokens disjoint from the snapshot
+        // above (their state tokens were already taken), so no double delete.
+        // They must go before the target closes, or their handles leak.
+        self.drain_retired_vhid();
         let close_target = {
             let mut guard = self.vhf_target.lock().unwrap();
             guard.file_handle = 0;
@@ -391,12 +522,23 @@ impl DeviceContext {
                 state.vhid_finish_close_owned(kind, owner);
             }
         }
+        self.drain_retired_vhid();
     }
 
     pub fn handle_vhf_ready(&self, controller_id: u32) {
         let now = now_us();
         let (prepared, arm_delay) = {
             let mut state = self.state_lock.lock().unwrap();
+            let proceed = self
+                .active_submits
+                .lock()
+                .unwrap()
+                .slots
+                .get_mut(controller_id as usize)
+                .is_some_and(SubmitTracker::on_ready);
+            if !proceed {
+                return;
+            }
             let (pending, unpark) = state.on_vhf_ready_for_next_report(controller_id, now);
             self.prepare_submit_locked(&state, pending, now, unpark)
         };
@@ -406,13 +548,17 @@ impl DeviceContext {
     pub fn handle_vhid_ready(&self, kind: VhidKind) {
         let prepared = {
             let mut state = self.state_lock.lock().unwrap();
+            let proceed = self.active_submits.lock().unwrap().vhid[kind.index()].on_ready();
+            if !proceed {
+                return;
+            }
             state.vhid_on_ready(kind).map(|p| {
                 let pkt = self.vhid_prepare_transfer_locked(&state, &p);
                 (p, pkt)
             })
         };
         if let Some((p, pkt)) = prepared {
-            self.vhid_finish_submit(p, pkt);
+            let _ = self.vhid_finish_submit(p, pkt, true);
         }
     }
 
@@ -590,30 +736,27 @@ impl DeviceContext {
             request.complete(st);
             return;
         }
-        let (bytes, len) = match request.input_bytes(ControllerIdRequest::WIRE_SIZE) {
-            Ok(v) => v,
-            Err(st) => {
-                request.complete(st);
-                return;
+        let resp = match request.with_input_bytes(|bytes| {
+            if bytes.len() == QueryInfoRequest::WIRE_SIZE {
+                let Some(_req) = QueryInfoRequest::from_bytes(bytes) else {
+                    return Err(DriverStatus::InvalidBufferSize.ntstatus());
+                };
+                let state = self.state_lock.lock().unwrap();
+                Ok(state.fill_query_info())
+            } else if bytes.len() == ControllerIdRequest::WIRE_SIZE {
+                let Some(req) = ControllerIdRequest::from_bytes(bytes) else {
+                    return Err(DriverStatus::InvalidBufferSize.ntstatus());
+                };
+                let state = self.state_lock.lock().unwrap();
+                state
+                    .query_controller_info(owner, &req)
+                    .map_err(DriverStatus::ntstatus)
+            } else {
+                Err(DriverStatus::InvalidBufferSize.ntstatus())
             }
-        };
-        let resp = if len == QueryInfoRequest::WIRE_SIZE {
-            let Some(_req) = QueryInfoRequest::from_bytes(&bytes) else {
-                request.complete(DriverStatus::InvalidBufferSize.ntstatus());
-                return;
-            };
-            let state = self.state_lock.lock().unwrap();
-            Ok(state.fill_query_info())
-        } else if len == ControllerIdRequest::WIRE_SIZE {
-            let Some(req) = ControllerIdRequest::from_bytes(&bytes) else {
-                request.complete(DriverStatus::InvalidBufferSize.ntstatus());
-                return;
-            };
-            let state = self.state_lock.lock().unwrap();
-            state.query_controller_info(owner, &req)
-        } else {
-            request.complete(DriverStatus::InvalidBufferSize.ntstatus());
-            return;
+        }) {
+            Ok(inner) => inner,
+            Err(st) => Err(st),
         };
 
         match resp {
@@ -621,7 +764,7 @@ impl DeviceContext {
                 Ok(written) => request.complete_with_info(STATUS_SUCCESS, written),
                 Err(st) => request.complete(st),
             },
-            Err(ds) => request.complete(ds.ntstatus()),
+            Err(st) => request.complete(st),
         }
     }
 
@@ -924,6 +1067,7 @@ impl DeviceContext {
 
         let _gate = self.lifetime_gate.read().unwrap();
         let _control = self.control_lock.lock().unwrap();
+        self.drain_retired_vhid();
         let file_handle = match self.ensure_vhf_target_open() {
             Ok(h) => h,
             Err(st) => {
@@ -931,18 +1075,25 @@ impl DeviceContext {
                 return;
             }
         };
-        let (plan, descriptor) = {
-            let mut state = self.state_lock.lock().unwrap();
-            match state.vhid_begin_open(owner, kind, touchpad_dims) {
-                Ok(plan) => {
-                    let desc = state.vhid.descriptor_bytes(kind).to_vec();
-                    (plan, desc)
-                }
-                Err(ds) => {
-                    request.complete(ds.ntstatus());
-                    return;
+        let mut drained_retry = false;
+        let (plan, descriptor) = loop {
+            {
+                let mut state = self.state_lock.lock().unwrap();
+                match state.vhid_begin_open(owner, kind, touchpad_dims) {
+                    Ok(plan) => {
+                        let desc = state.vhid.descriptor_bytes(kind).to_vec();
+                        break (plan, desc);
+                    }
+                    Err(DriverStatus::DeviceBusy)
+                        if !drained_retry && state.vhid.header(kind).retired_vhf.is_some() => {}
+                    Err(ds) => {
+                        request.complete(ds.ntstatus());
+                        return;
+                    }
                 }
             }
+            drained_retry = true;
+            self.drain_retired_vhid();
         };
 
         match vhf::create_and_start_vhid(file_handle, self, &plan, &descriptor) {
@@ -985,6 +1136,7 @@ impl DeviceContext {
         }
         let _gate = self.lifetime_gate.read().unwrap();
         let _control = self.control_lock.lock().unwrap();
+        self.drain_retired_vhid();
         let vhf = {
             let mut state = self.state_lock.lock().unwrap();
             match state.vhid_begin_close_checked(owner, kind) {
@@ -999,6 +1151,8 @@ impl DeviceContext {
             self.drain_and_delete_vhid(kind, vhf as VHFHANDLE);
             let mut state = self.state_lock.lock().unwrap();
             state.vhid_finish_close_owned(kind, owner);
+        } else {
+            self.drain_retired_vhid();
         }
         request.complete(STATUS_SUCCESS);
     }
@@ -1028,10 +1182,11 @@ impl DeviceContext {
         };
         match prepared {
             Ok(pkt) => {
-                if let Some((p, pkt_ptr)) = pkt {
-                    self.vhid_finish_submit(p, pkt_ptr);
-                }
-                request.complete(STATUS_SUCCESS);
+                let status = match pkt {
+                    Some((p, pkt_ptr)) => self.vhid_finish_submit(p, pkt_ptr, false),
+                    None => STATUS_SUCCESS,
+                };
+                request.complete(status);
             }
             Err(st) => request.complete(st),
         }
@@ -1062,10 +1217,11 @@ impl DeviceContext {
         };
         match prepared {
             Ok(pkt) => {
-                if let Some((p, pkt_ptr)) = pkt {
-                    self.vhid_finish_submit(p, pkt_ptr);
-                }
-                request.complete(STATUS_SUCCESS);
+                let status = match pkt {
+                    Some((p, pkt_ptr)) => self.vhid_finish_submit(p, pkt_ptr, false),
+                    None => STATUS_SUCCESS,
+                };
+                request.complete(status);
             }
             Err(st) => request.complete(st),
         }
@@ -1096,10 +1252,11 @@ impl DeviceContext {
         };
         match prepared {
             Ok(pkt) => {
-                if let Some((p, pkt_ptr)) = pkt {
-                    self.vhid_finish_submit(p, pkt_ptr);
-                }
-                request.complete(STATUS_SUCCESS);
+                let status = match pkt {
+                    Some((p, pkt_ptr)) => self.vhid_finish_submit(p, pkt_ptr, false),
+                    None => STATUS_SUCCESS,
+                };
+                request.complete(status);
             }
             Err(st) => request.complete(st),
         }
@@ -1139,11 +1296,12 @@ fn read_exact<T>(
     size: usize,
     decode: impl FnOnce(&[u8]) -> Option<T>,
 ) -> Result<T, NTSTATUS> {
-    let (bytes, len) = request.input_bytes(size)?;
-    if len != size {
-        return Err(DriverStatus::InvalidBufferSize.ntstatus());
-    }
-    decode(&bytes).ok_or_else(|| DriverStatus::InvalidBufferSize.ntstatus())
+    request.with_input_bytes(|bytes| {
+        if bytes.len() != size {
+            return Err(DriverStatus::InvalidBufferSize.ntstatus());
+        }
+        decode(bytes).ok_or_else(|| DriverStatus::InvalidBufferSize.ntstatus())
+    })?
 }
 
 fn cm_child_exists_for_slot(controller_id: u32) -> bool {
@@ -1169,4 +1327,23 @@ fn cm_child_exists_for_slot(controller_id: u32) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SubmitTracker;
+
+    #[test]
+    fn ready_during_active_submit_is_deferred_until_finish() {
+        let mut tracker = SubmitTracker::default();
+        assert!(tracker.on_ready());
+
+        tracker.begin();
+        assert!(!tracker.on_ready());
+        assert!(!tracker.on_ready());
+
+        assert!(tracker.finish());
+        assert!(!tracker.finish());
+        assert!(tracker.on_ready());
+    }
 }

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import Button from '../components/Button.svelte';
   import CopyButton from '../components/CopyButton.svelte';
   import EmptyState from '../components/EmptyState.svelte';
@@ -21,6 +21,7 @@
     'session.ended': 'A stream ended',
     'power.restart': 'A device restarted the PC',
     'power.shutdown': 'A device shut down the PC',
+    'power.hibernate': 'A device hibernated the PC',
     'update.started': 'A device started an update',
   };
 
@@ -38,11 +39,21 @@
 
   const full = $derived(list !== null && list.hooks.length >= list.max);
 
+  let alive = true;
+  let latestLoad = 0;
+  onDestroy(() => {
+    alive = false;
+  });
+
   async function load() {
+    const id = ++latestLoad;
     try {
-      list = await api.webhooks.list();
+      const next = await api.webhooks.list();
+      if (!alive || id !== latestLoad) return;
+      list = next;
       error = '';
     } catch (failure) {
+      if (!alive || id !== latestLoad) return;
       error = failure instanceof Error ? failure.message : String(failure);
     }
   }
@@ -51,6 +62,12 @@
     editing = hook?.url ?? '';
     url = hook?.url ?? '';
     events = hook ? [...hook.events] : [];
+    // Bring the form into view and put the keyboard in its first field.
+    void tick().then(() => {
+      const input = document.getElementById(`${uid}-url`);
+      input?.scrollIntoView({ block: 'center' });
+      input?.focus({ preventScroll: true });
+    });
   }
 
   function toggle(event: string, on: boolean) {
@@ -59,7 +76,7 @@
 
   async function save(event: SubmitEvent, rotate = false) {
     event.preventDefault();
-    if (editing === null) return;
+    if (editing === null || busy) return;
     busy = true;
     try {
       const target = url.trim();
@@ -69,68 +86,75 @@
         ...(editing ? { previous: editing } : {}),
         ...(rotate ? { rotate_secret: true } : {}),
       });
+      if (!alive) return;
       if (result.secret) secret = { url: target, value: result.secret };
       notify(editing ? 'Webhook saved.' : 'Webhook added.', 'ok');
       editing = null;
       await load();
     } catch (failure) {
-      failed('Saving the webhook failed', failure);
+      if (alive) failed('Saving the webhook failed', failure, 'danger');
     } finally {
-      busy = false;
+      if (alive) busy = false;
     }
   }
 
   async function rotate(hook: WebhookEntry) {
+    if (busy) return;
     const ok = await confirm({
       title: 'Replace the secret?',
       message: 'The receiver must use the new secret to check signatures. Deliveries signed with the old one stop verifying.',
       confirm: 'Replace',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !alive || busy) return;
     busy = true;
     try {
       const result = await api.webhooks.save({ url: hook.url, events: hook.events, previous: hook.url, rotate_secret: true });
+      if (!alive) return;
       if (result.secret) secret = { url: hook.url, value: result.secret };
     } catch (failure) {
-      failed('Replacing the secret failed', failure);
+      if (alive) failed('Replacing the secret failed', failure, 'danger');
     } finally {
-      busy = false;
+      if (alive) busy = false;
     }
   }
 
   async function remove(hook: WebhookEntry) {
+    if (busy) return;
     const ok = await confirm({
       title: 'Delete this webhook?',
       message: `${hook.url} stops getting events.`,
       confirm: 'Delete',
       danger: true,
     });
-    if (!ok) return;
+    if (!ok || !alive || busy) return;
     busy = true;
     try {
       await api.webhooks.remove(hook.url);
+      if (!alive) return;
       if (secret?.url === hook.url) secret = null;
       notify('Webhook deleted.', 'ok');
       await load();
     } catch (failure) {
-      failed('Deleting the webhook failed', failure);
+      if (alive) failed('Deleting the webhook failed', failure, 'danger');
     } finally {
-      busy = false;
+      if (alive) busy = false;
     }
   }
 
   async function test(hook: WebhookEntry) {
+    if (testing !== null) return;
     testing = hook.url;
     try {
       const { result } = await api.webhooks.test(hook.url);
+      if (!alive) return;
       if (result.ok) notify('The receiver accepted the test event.', 'ok');
       else failed('The test event failed', new Error(describe(result)));
       await load();
     } catch (failure) {
-      failed('Sending the test event failed', failure);
+      if (alive) failed('Sending the test event failed', failure);
     } finally {
-      testing = null;
+      if (alive) testing = null;
     }
   }
 
@@ -218,10 +242,26 @@
             <Button type="submit" variant="primary" {busy} disabled={!url.trim() || events.length === 0}>{editing ? 'Save' : 'Add webhook'}</Button>
             <Button onclick={() => (editing = null)}>Cancel</Button>
           </div>
+          {#if !url.trim() || events.length === 0}
+            <p class="muted hint" role="status">
+              {!url.trim() && events.length === 0
+                ? 'Enter the URL to deliver events to, and choose at least one event.'
+                : !url.trim()
+                  ? 'Enter the URL to deliver events to.'
+                  : 'Choose at least one event to send.'}
+            </p>
+          {/if}
         </form>
       </Panel>
     {:else if list}
-      <div><Button icon="plus" disabled={full || Boolean(list.error)} onclick={() => edit(null)}>Add a webhook</Button></div>
+      <div>
+        <Button icon="plus" disabled={full || Boolean(list.error)} onclick={() => edit(null)}>Add a webhook</Button>
+        {#if full}
+          <p class="muted hint">The maximum of {list.max} webhooks is reached. Delete one to add another.</p>
+        {:else if list.error}
+          <p class="muted hint">Webhooks cannot be added until the saved ones can be read above.</p>
+        {/if}
+      </div>
     {/if}
   </div>
 </div>
@@ -327,5 +367,8 @@
     display: flex;
     align-items: center;
     gap: var(--space-2);
+  }
+  .hint {
+    font-size: var(--text-sm);
   }
 </style>

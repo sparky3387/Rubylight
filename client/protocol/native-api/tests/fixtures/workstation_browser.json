@@ -1,0 +1,15 @@
+{
+  "revision": 2,
+  "generation": 2,
+  "request_id": 3,
+  "grants": [
+    {
+      "expires_unix_ms": 1792389600000,
+      "last_used_unix_ms": 1792303200000
+    }
+  ],
+  "issued": {
+    "token": "opaque-browser-token",
+    "expires_unix_ms": 1792476000000
+  }
+}

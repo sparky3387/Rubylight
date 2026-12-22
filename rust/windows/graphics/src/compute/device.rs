@@ -22,6 +22,13 @@ pub(super) const OPENED_CACHE_CAPACITY: usize = 16;
 /// promptly even when steady-state capture hits the cache every frame.
 pub(super) const OPENED_CACHE_IDLE: u64 = 120;
 
+/// Maximum number of foreign (another process's shared) texture pairs
+/// retained in [`Compute::foreign`]. Sized above realistic multi-monitor
+/// `idd-push` (8 slots × 2 during reshape) + WGC helper (4 slots) topologies
+/// with no idle eviction so live caller-owned imports are never evicted while
+/// another monitor churns, yet still bounded against forgotten entries.
+pub(super) const FOREIGN_CACHE_CAPACITY: usize = 64;
+
 /// Bounded single-eviction LRU map keyed by raw COM pointer (`usize`), with
 /// idle-age eviction matching `gpu_color::view_cache`.
 pub(super) struct OpenedCache<V> {
@@ -57,6 +64,10 @@ impl<V> OpenedCache<V> {
     #[cfg(test)]
     pub(super) fn contains_key(&self, key: &usize) -> bool {
         self.entries.contains_key(key)
+    }
+
+    pub(super) fn keys(&self) -> HashSet<usize> {
+        self.entries.keys().copied().collect()
     }
 
     pub(super) fn get(&mut self, key: &usize) -> Option<&V> {
@@ -128,10 +139,6 @@ impl<V> OpenedCache<V> {
         self.entries.remove(key).map(|(v, _)| v)
     }
 
-    pub(super) fn retain(&mut self, mut f: impl FnMut(&usize, &mut V) -> bool) {
-        self.entries.retain(|k, (v, _)| f(k, v));
-    }
-
     pub(super) fn drain(&mut self) -> impl Iterator<Item = (usize, V)> + '_ {
         self.entries.drain().map(|(k, (v, _))| (k, v))
     }
@@ -146,8 +153,9 @@ pub struct Compute {
     /// D3D11 textures already opened here, by their COM pointer (bounded LRU).
     pub(super) opened: Mutex<OpenedCache<(ID3D11Texture2D, ID3D12Resource)>>,
     /// Textures another process created and shared, opened from its handle
-    /// (CreateSharedHandle cannot share them again); kept until forgotten.
-    pub(super) foreign: Mutex<HashMap<usize, (ID3D11Texture2D, ID3D12Resource)>>,
+    /// (CreateSharedHandle cannot share them again); kept until forgotten
+    /// or evicted from the bounded LRU cache.
+    pub(super) foreign: Mutex<OpenedCache<(ID3D11Texture2D, ID3D12Resource)>>,
     /// Fast path for [`Self::open`]: skip locking `foreign` while empty.
     pub(super) has_foreign: std::sync::atomic::AtomicBool,
     /// Incremented whenever an entry is removed from `opened` or `foreign`,
@@ -350,7 +358,10 @@ impl Compute {
                 fence,
                 next: Mutex::new(0),
                 opened: Mutex::new(OpenedCache::new(OPENED_CACHE_CAPACITY)),
-                foreign: Mutex::new(HashMap::new()),
+                foreign: Mutex::new(OpenedCache::with_idle_limit(
+                    FOREIGN_CACHE_CAPACITY,
+                    u64::MAX,
+                )),
                 has_foreign: std::sync::atomic::AtomicBool::new(false),
                 cache_epoch: AtomicU64::new(0),
                 priority,
@@ -471,25 +482,33 @@ impl Compute {
     pub fn open(&self, texture: &ID3D11Texture2D) -> Result<ID3D12Resource> {
         self.ensure_active()?;
         let key = texture.as_raw() as usize;
-        if self.has_foreign.load(Ordering::Acquire)
-            && let Some((_, resource)) = self.foreign.lock().unwrap().get(&key)
-        {
-            return Ok(resource.clone());
-        }
-        let mut opened = self.opened.lock().unwrap();
-        if let Some((_, resource)) = opened.get(&key) {
-            let resource = resource.clone();
-            let evicted = opened.evict_idle(Some(key));
-            if !evicted.is_empty() {
-                self.cache_epoch.fetch_add(1, Ordering::Release);
+        if self.has_foreign.load(Ordering::Acquire) {
+            let mut foreign = self.foreign.lock().unwrap();
+            if let Some((_, resource)) = foreign.get(&key) {
+                return Ok(resource.clone());
             }
-            drop(opened);
-            drop(evicted);
-            return Ok(resource);
         }
+        {
+            let mut opened = self.opened.lock().unwrap();
+            if let Some((_, resource)) = opened.get(&key) {
+                let resource = resource.clone();
+                let evicted = opened.evict_idle(Some(key));
+                if !evicted.is_empty() {
+                    self.cache_epoch.fetch_add(1, Ordering::Release);
+                }
+                drop(opened);
+                drop(evicted);
+                return Ok(resource);
+            }
+        }
+        // Create and open the shared handle without holding `opened`: the
+        // driver calls can block, and every other converter would wait
+        // behind them. A concurrent opener for the same texture then wins
+        // the double-checked insert below and this copy is dropped outside
+        // the lock.
         // SAFETY: `texture` is a live D3D11 texture on this GPU, the NT handle is closed exactly
         // once after OpenSharedHandle has used it, and `resource` is a live local.
-        unsafe {
+        let resource = unsafe {
             let shared: IDXGIResource1 = texture.cast()?;
             let handle = shared
                 .CreateSharedHandle(
@@ -502,22 +521,29 @@ impl Compute {
             let result = self.device.OpenSharedHandle(handle, &mut resource);
             let _ = CloseHandle(handle);
             result?;
-            let resource = resource.context("no shared resource")?;
-            // Captures recycle a pool of textures; evict only the single
-            // least-recently-used entry when full so active converters never
-            // thrash SRVs, while keeping stale 4K HDR textures from pinning
-            // gigabytes of video memory. Increment `cache_epoch` only when an
-            // entry is actually evicted so COM pointer reuse cannot alias an
-            // older cached SRV, and release the evicted COM references strictly
-            // after advancing `cache_epoch` and unlocking `opened`.
-            insert_opened_and_release(
-                opened,
-                &self.cache_epoch,
-                key,
-                (texture.clone(), resource.clone()),
-            );
-            Ok(resource)
+            resource.context("no shared resource")?
+        };
+        let mut opened = self.opened.lock().unwrap();
+        if let Some((_, existing)) = opened.get(&key) {
+            let existing = existing.clone();
+            drop(opened);
+            drop(resource);
+            return Ok(existing);
         }
+        // Captures recycle a pool of textures; evict only the single
+        // least-recently-used entry when full so active converters never
+        // thrash SRVs, while keeping stale 4K HDR textures from pinning
+        // gigabytes of video memory. Increment `cache_epoch` only when an
+        // entry is actually evicted so COM pointer reuse cannot alias an
+        // older cached SRV, and release the evicted COM references strictly
+        // after advancing `cache_epoch` and unlocking `opened`.
+        insert_opened_and_release(
+            opened,
+            &self.cache_epoch,
+            key,
+            (texture.clone(), resource.clone()),
+        );
+        Ok(resource)
     }
 }
 
@@ -532,18 +558,30 @@ impl Compute {
         unsafe {
             self.device.OpenSharedHandle(handle, &mut resource)?;
         }
-        {
-            let mut foreign = self.foreign.lock().unwrap();
-            foreign.insert(
-                texture.as_raw() as usize,
-                (
-                    texture.clone(),
-                    resource.context("no imported shared resource")?,
-                ),
-            );
-            self.has_foreign.store(true, Ordering::Release);
-        }
+        self.insert_foreign(
+            texture.as_raw() as usize,
+            (
+                texture.clone(),
+                resource.context("no imported shared resource")?,
+            ),
+        );
         Ok(())
+    }
+    /// Remember a foreign texture pair in the bounded cache, evicting the
+    /// least-recently-used entry when full exactly as `opened` does: the
+    /// evicted pair is dropped outside the lock, after `cache_epoch`
+    /// advances. `has_foreign` is set while the lock is held, so a
+    /// concurrent `open` fast-path check that sees it waits for the entry.
+    pub(super) fn insert_foreign(&self, key: usize, pair: (ID3D11Texture2D, ID3D12Resource)) {
+        let foreign = self.foreign.lock().unwrap();
+        self.has_foreign.store(true, Ordering::Release);
+        insert_opened_and_release(foreign, &self.cache_epoch, key, pair);
+    }
+    /// Keys of textures currently in the bounded `opened` cache, for
+    /// callers remembering opened textures (`Handoff`) to drop keys the
+    /// cache has already evicted instead of remembering them all session.
+    pub(super) fn opened_keys(&self) -> HashSet<usize> {
+        self.opened.lock().unwrap().keys()
     }
     pub(crate) fn forget(&self, texture: &ID3D11Texture2D) {
         let _ = self.take_forgotten(texture);
@@ -571,8 +609,7 @@ impl Compute {
             if let Some(pair) = foreign.remove(&key) {
                 removed.push(pair);
             }
-            self.has_foreign
-                .store(!foreign.is_empty(), Ordering::Release);
+            self.has_foreign.store(foreign.len() > 0, Ordering::Release);
         }
         if !removed.is_empty() {
             self.cache_epoch.fetch_add(1, Ordering::Release);
@@ -867,6 +904,24 @@ mod shared_cache_tests {
         );
         assert_eq!(cache_epoch.load(Ordering::Acquire), 1);
         assert!(checked.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn foreign_cache_holds_multi_monitor_working_sets_without_evicting_active_entries() {
+        const { assert!(FOREIGN_CACHE_CAPACITY >= 48) };
+        let mut cache = OpenedCache::with_idle_limit(FOREIGN_CACHE_CAPACITY, u64::MAX);
+        for key in 1..=FOREIGN_CACHE_CAPACITY {
+            assert!(cache.insert_and_evict(key, key).is_empty());
+        }
+        assert_eq!(cache.len(), FOREIGN_CACHE_CAPACITY);
+        assert_eq!(
+            cache.insert_and_evict(FOREIGN_CACHE_CAPACITY + 1, FOREIGN_CACHE_CAPACITY + 1),
+            vec![(1, 1)],
+            "only the least-recently-used foreign entry is evicted past capacity"
+        );
+        assert_eq!(cache.len(), FOREIGN_CACHE_CAPACITY);
+        assert!(!cache.contains_key(&1));
+        assert!(cache.contains_key(&(FOREIGN_CACHE_CAPACITY + 1)));
     }
 
     #[test]

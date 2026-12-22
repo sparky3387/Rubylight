@@ -12,11 +12,12 @@ pub use registry::{
     Value, delete_key, delete_value, registry_dword, registry_string, registry_string_view,
     subkeys, values, write_key,
 };
+pub(crate) use security::other_writer;
 #[cfg(test)]
-pub(crate) use security::INHERIT_OPERATIONS;
+pub(crate) use security::{INHERIT_OPERATIONS, trusted_folder};
 pub use security::{
-    Untrusted, create_restricted, inherit_contents, no_reparse_points, restrict, restrict_except,
-    trusted_ancestors, trusted_folder, trusted_parents, trusted_tree,
+    Untrusted, create_restricted, inherit_contents, no_reparse_ancestors, no_reparse_points,
+    restrict, restrict_except, trusted_ancestors, trusted_parents, trusted_tree,
 };
 pub use services::{
     delete_service, install_service, service_program, service_running, set_service_display_name,
@@ -52,9 +53,63 @@ pub fn run(program: &str, args: &[&str], timeout: Duration) -> Result<(i32, Stri
     command.args(args);
     finish(command, program, timeout)
 }
+/// Run `program` directly via `CreateProcessW` (no `cmd.exe` shell parsing)
+/// with `raw_args` appended verbatim to the command line. Used for legacy
+/// uninstallers (including NSIS `_?=<folder>` with spaces or `&` in paths).
+pub fn run_raw(program: &str, raw_args: &str, timeout: Duration) -> Result<(i32, String)> {
+    line(format!("> {program} {raw_args}"));
+    let mut command = Command::new(program);
+    if !raw_args.is_empty() {
+        command.raw_arg(raw_args);
+    }
+    finish(command, program, timeout)
+}
+/// Split a registry uninstall command line into `(executable, raw_arguments)`
+/// without invoking `cmd.exe`. Relative `msiexec.exe` names are pinned to
+/// `System32` so a planted `msiexec.exe` in Downloads is never executed.
+pub fn split_command_line(command: &str) -> Option<(String, &str)> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (program, rest) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let close = after_quote.find('"')?;
+        let prog = after_quote[..close].trim();
+        let rest = after_quote[close + 1..].trim_start();
+        (prog, rest)
+    } else {
+        let lower = trimmed.to_ascii_lowercase();
+        let exe_end = lower.match_indices(".exe").find_map(|(pos, _)| {
+            let end = pos + 4;
+            let boundary = trimmed[end..]
+                .chars()
+                .next()
+                .is_none_or(char::is_whitespace);
+            boundary.then_some(end)
+        });
+        if let Some(end) = exe_end {
+            (trimmed[..end].trim(), trimmed[end..].trim_start())
+        } else if let Some(space) = trimmed.find(char::is_whitespace) {
+            (&trimmed[..space], trimmed[space..].trim_start())
+        } else {
+            (trimmed, "")
+        }
+    };
+    if program.is_empty() {
+        return None;
+    }
+    let resolved =
+        if program.eq_ignore_ascii_case("msiexec.exe") || program.eq_ignore_ascii_case("msiexec") {
+            system32("msiexec.exe")
+        } else {
+            program.to_owned()
+        };
+    Some((resolved, rest))
+}
 /// Run `cmd.exe /D /S /C "<line>"` with `line` passed through untouched, so
 /// the quoted paths inside it reach cmd as written. `run` escapes embedded
 /// quotes as `\"`, which cmd does not understand.
+#[cfg(test)]
 pub fn run_cmd(line_text: &str, timeout: Duration) -> Result<(i32, String)> {
     let program = system32("cmd.exe");
     line(format!("> {program} /D /S /C \"{line_text}\""));
@@ -82,7 +137,12 @@ fn finish(mut command: Command, program: &str, timeout: Duration) -> Result<(i32
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .with_context(|| format!("starting {program}"))?;
-    let readers: Vec<_> = [
+    // Readers report over a channel instead of being joined: a grandchild that inherited
+    // stdout/stderr keeps the pipe open after the child dies (or is killed at the deadline),
+    // and an unbounded join would hang setup forever past its own timeout. Collection below
+    // is bounded by a short grace period; a still-blocked reader is abandoned.
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, String)>();
+    let streams: Vec<Box<dyn Read + Send>> = [
         child
             .stdout
             .take()
@@ -94,14 +154,21 @@ fn finish(mut command: Command, program: &str, timeout: Duration) -> Result<(i32
     ]
     .into_iter()
     .flatten()
-    .map(|mut stream| {
+    .collect();
+    let reader_count = streams.len();
+    for (index, mut stream) in streams.into_iter().enumerate() {
+        let tx = tx.clone();
         std::thread::spawn(move || {
             let mut bytes = Vec::new();
-            let _ = stream.read_to_end(&mut bytes);
-            String::from_utf8_lossy(&bytes).into_owned()
-        })
-    })
-    .collect();
+            // Bounded: an abandoned reader (pipe held by a grandchild) must not buffer without limit.
+            let _ = stream
+                .by_ref()
+                .take(4 * 1024 * 1024)
+                .read_to_end(&mut bytes);
+            let _ = tx.send((index, String::from_utf8_lossy(&bytes).into_owned()));
+        });
+    }
+    drop(tx);
     let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -114,11 +181,21 @@ fn finish(mut command: Command, program: &str, timeout: Duration) -> Result<(i32
         }
         std::thread::sleep(Duration::from_millis(100));
     };
+    let mut outputs: Vec<(usize, String)> = Vec::new();
+    let grace_deadline = Instant::now() + Duration::from_secs(2);
+    while outputs.len() < reader_count {
+        let Some(remaining) = grace_deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match rx.recv_timeout(remaining) {
+            Ok(output) => outputs.push(output),
+            Err(_) => break,
+        }
+    }
+    outputs.sort_by_key(|(index, _)| *index);
     let mut text = String::new();
-    for reader in readers {
-        if let Ok(output) = reader.join()
-            && !output.trim().is_empty()
-        {
+    for (_, output) in outputs {
+        if !output.trim().is_empty() {
             line(output.trim_end());
             text.push_str(output.trim_end());
             text.push('\n');
@@ -190,9 +267,12 @@ pub fn is_local_system() -> bool {
     let mut needed = 0u32;
     // SAFETY: querying the required `TOKEN_USER` buffer byte count into `needed`.
     let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
-    let mut buf = vec![0u8; needed as usize];
+    const { assert!(std::mem::align_of::<TOKEN_USER>() <= std::mem::align_of::<u64>()) };
+    let mut buf = vec![0u64; (needed as usize).div_ceil(std::mem::size_of::<u64>())];
+    let cap_bytes = buf.len() * std::mem::size_of::<u64>();
     let result = if needed as usize >= std::mem::size_of::<TOKEN_USER>()
-        // SAFETY: `buf` holds at least `needed` bytes for `TOKEN_USER`.
+        && cap_bytes >= needed as usize
+        // SAFETY: `buf` is 8-byte aligned and holds at least `needed` bytes for `TOKEN_USER`.
         && unsafe {
             GetTokenInformation(
                 token,
@@ -204,7 +284,7 @@ pub fn is_local_system() -> bool {
         }
         .is_ok()
     {
-        // SAFETY: `GetTokenInformation(TokenUser, ...)` succeeded and wrote a valid `TOKEN_USER`.
+        // SAFETY: `GetTokenInformation(TokenUser, ...)` succeeded and wrote a properly aligned `TOKEN_USER`.
         let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
         // SAFETY: `user.User.Sid` points into `buf` for the duration of this call.
         unsafe { IsWellKnownSid(user.User.Sid, WinLocalSystemSid) }.as_bool()
@@ -263,13 +343,20 @@ pub fn run_as_system(
     let root = program_data();
     let ephemeral = create_ephemeral_task_root(&root)?;
     let result = run_as_system_in(&ephemeral, program, args, timeout);
-    let _ = std::fs::remove_dir_all(&ephemeral);
+    // A task that is still running reads its script incrementally; deleting its folder
+    // would corrupt the run in the background. Keep it, as run_as_system_in keeps run_dir.
+    if !result
+        .as_ref()
+        .is_err_and(|error| error.is::<StillRunning>())
+    {
+        let _ = std::fs::remove_dir_all(&ephemeral);
+    }
     result
 }
 /// Non-recursive trust check for an existing directory: must be a real
 /// directory (no reparse point), owned by SYSTEM/Administrators/TrustedInstaller,
 /// and writable by no other account.
-fn trusted_dir_only(folder: &Path) -> Result<()> {
+pub(crate) fn trusted_dir_only(folder: &Path) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
     let metadata = std::fs::symlink_metadata(folder)?;
     if metadata.file_attributes() & 0x400 != 0 {
@@ -301,7 +388,11 @@ fn prepare_task_root(work: &Path) -> Result<()> {
     if let Ok(entries) = std::fs::read_dir(work) {
         for entry in entries.flatten() {
             let name = entry.file_name();
-            if name.to_string_lossy().starts_with("ButterpolloSetup-") {
+            if name.to_string_lossy().starts_with("ButterpolloSetup-")
+                && task_log_completed(&entry.path())
+            {
+                // Only finished runs are purged: a still-running task reads its script
+                // incrementally, and deleting it would corrupt that background run.
                 let _ = std::fs::remove_dir_all(entry.path());
             }
         }
@@ -347,6 +438,7 @@ fn run_as_system_in(
     let script = run_dir.join("run.cmd");
     let definition = run_dir.join("task.xml");
     let result = (|| -> Result<(i32, String)> {
+        validate_task_inputs(program, args, &log)?;
         write_new_file(&script, task_script(program, args, &log).as_bytes())?;
         write_new_file(&definition, &task_definition(&script))?;
         line(format!("as SYSTEM> {program} {args:?}"));
@@ -408,6 +500,27 @@ fn run_as_system_in(
     result
 }
 
+/// Whether the task run in `dir` has finished, per its log's completion marker.
+fn task_log_completed(dir: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if dir_meta.file_attributes() & 0x400 != 0 || !dir_meta.is_dir() {
+        return false;
+    }
+    let log_path = dir.join("run.log");
+    let Ok(log_meta) = std::fs::symlink_metadata(&log_path) else {
+        return false;
+    };
+    if log_meta.file_attributes() & 0x400 != 0 || !log_meta.is_file() {
+        return false;
+    }
+    std::fs::read(&log_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .is_ok_and(|text| parse_completed_task_log(&text).is_some())
+}
+
 fn parse_completed_task_log(text: &str) -> Option<(&str, i32)> {
     let index = text.rfind("BUTTERPOLLO-EXIT=")?;
     let after = &text[index + "BUTTERPOLLO-EXIT=".len()..];
@@ -446,6 +559,18 @@ fn task_definition(script: &Path) -> Vec<u8> {
         .chain(text.encode_utf16())
         .flat_map(u16::to_le_bytes)
         .collect()
+}
+fn validate_task_inputs(program: &str, args: &[&str], log: &Path) -> Result<()> {
+    let log_str = log.to_string_lossy();
+    for value in std::iter::once(program)
+        .chain(args.iter().copied())
+        .chain(std::iter::once(log_str.as_ref()))
+    {
+        if value.contains(['\r', '\n', '\0', '"']) {
+            bail!("unsafe character in SYSTEM task command: {value:?}");
+        }
+    }
+    Ok(())
 }
 fn task_script(program: &str, args: &[&str], log: &Path) -> String {
     let quote = |value: &str| format!("\"{}\"", value.replace('%', "%%"));
@@ -518,14 +643,213 @@ pub fn relaunch_elevated() -> Result<i32> {
             return Err(error.into());
         }
         let process = info.hProcess;
-        WaitForSingleObject(process, INFINITE);
+        // Finite, generously: an elevated install may run the driver
+        // scripts and a previous host's uninstaller for a long while, but
+        // the non-elevated parent must not wait forever on a wedged child.
+        // WAIT_OBJECT_0 (0) and WAIT_ABANDONED (128) mean it finished.
+        let waited = WaitForSingleObject(process, 2 * 60 * 60 * 1000);
+        if waited.0 != 0 && waited.0 != 128 {
+            let _ = CloseHandle(process);
+            bail!(
+                "the elevated setup did not finish within 2 hours; it may still be running — check for a Rubylight setup window before running setup again"
+            );
+        }
         let mut code = 0u32;
-        GetExitCodeProcess(process, &mut code)?;
+        let exit = GetExitCodeProcess(process, &mut code);
         let _ = CloseHandle(process);
+        exit?;
         Ok(code as i32)
     }
 }
 
+/// Whether `error` means another setup holds the setup-wide lock:
+/// `ERROR_SHARING_VIOLATION` (32) from the share-mode-0 lock file, or
+/// `ERROR_LOCK_VIOLATION` (33).
+pub fn setup_lock_contended(error: &std::io::Error) -> bool {
+    matches!(error.raw_os_error(), Some(32 | 33))
+}
+/// Held for a whole setup run (install, update, move, uninstall, repairs).
+/// Backed by a named kernel mutex in `Global\` restricted to SYSTEM and
+/// Administrators so unprivileged users (who lack `SeCreateGlobalPrivilege`)
+/// cannot squat, symlink, or DoS the setup lock in `%ProgramData%`.
+pub struct SetupLock(windows::Win32::Foundation::HANDLE);
+
+impl Drop for SetupLock {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is owned by this guard and was acquired in `try_setup_lock`.
+        unsafe {
+            let _ = ReleaseMutex(self.0);
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
+/// Take the one setup at a time for a whole run (install, update, move,
+/// uninstall, repairs). Held by `main` from dispatch to exit, so two setups
+/// never stage, switch or remove under each other; the service's unattended
+/// driver repair instead skips quietly when this is taken.
+pub fn try_setup_lock() -> std::io::Result<SetupLock> {
+    use windows::{
+        Win32::{
+            Foundation::{HLOCAL, LocalFree, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
+            Security::{
+                Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+            },
+        },
+        core::w,
+    };
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `descriptor` is freed via `LocalFree` after `CreateMutexW`, which copies the
+    // descriptor; `handle` is either transferred to `SetupLock` or closed before returning.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            w!("D:P(A;;GA;;;SY)(A;;GA;;;BA)"),
+            1,
+            &mut descriptor,
+            None,
+        )
+        .map_err(std::io::Error::from)?;
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: false.into(),
+        };
+        let created = CreateMutexW(Some(&attributes), false, w!("Global\\RubylightSetup"));
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        let handle = created.map_err(std::io::Error::from)?;
+        let waited = WaitForSingleObject(handle, 0);
+        if waited == WAIT_OBJECT_0 || waited == WAIT_ABANDONED {
+            return Ok(SetupLock(handle));
+        }
+        let err = if waited == WAIT_TIMEOUT {
+            std::io::Error::from_raw_os_error(32)
+        } else {
+            std::io::Error::last_os_error()
+        };
+        let _ = CloseHandle(handle);
+        Err(err)
+    }
+}
+/// The `ButterpolloSetup-<guid>` task names in `schtasks /Query /FO CSV`
+/// output (the first quoted field of each row, a root task path).
+pub(crate) fn setup_task_names(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let name = line.split(',').next()?.trim().trim_matches('"');
+            let name = name.strip_prefix('\\').unwrap_or(name);
+            name.starts_with("ButterpolloSetup-")
+                .then(|| name.to_owned())
+        })
+        .collect()
+}
+/// Whether a task folder (or, for an ephemeral root, the run folder inside
+/// it) holds a completed run log.
+fn task_folder_completed(dir: &Path) -> bool {
+    if trusted_dir_only(dir).is_err() {
+        return false;
+    }
+    if task_log_completed(dir) {
+        return true;
+    }
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            trusted_dir_only(&path).is_ok() && task_log_completed(&path)
+        })
+    })
+}
+/// Sweep scheduled tasks and ephemeral folders an interrupted setup left
+/// behind: `ButterpolloSetup-<guid>` tasks are deleted and their folders
+/// removed, except a task whose run has not finished (its folder log has
+/// no completion marker — a driver script may still be reading it in the
+/// background). Called once at setup start, while this run holds the
+/// setup-wide lock, so no live setup owns a task it could delete. Best
+/// effort throughout: a listing failure never stops setup.
+pub fn sweep_stale_setup_tasks() {
+    let mut roots = vec![program_data()];
+    if let Some(current) = crate::detect::scan().current().map(Path::to_path_buf) {
+        roots.push(crate::install::staging_root(&current).join("tasks"));
+    }
+    let find_folder = |name: &str| -> Option<PathBuf> {
+        for root in &roots {
+            let direct = root.join(name);
+            if trusted_dir_only(&direct).is_ok() {
+                return Some(direct);
+            }
+            // An ephemeral root wraps the run folder: <root>\ButterpolloSetup-<id>\<name>.
+            if let Ok(entries) = std::fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    if !entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("ButterpolloSetup-")
+                    {
+                        continue;
+                    }
+                    let outer = entry.path();
+                    if trusted_dir_only(&outer).is_err() {
+                        continue;
+                    }
+                    let nested = outer.join(name);
+                    if trusted_dir_only(&nested).is_ok() {
+                        return Some(outer);
+                    }
+                }
+            }
+        }
+        None
+    };
+    let schtasks = system32("schtasks.exe");
+    match run(
+        &schtasks,
+        &["/Query", "/FO", "CSV", "/NH"],
+        Duration::from_secs(60),
+    ) {
+        Ok((_, output)) => {
+            for name in setup_task_names(&output) {
+                if let Some(folder) = find_folder(&name)
+                    && !task_folder_completed(&folder)
+                {
+                    line(format!(
+                        "keeping the ButterpolloSetup task {name}: its run in {} has not finished",
+                        folder.display()
+                    ));
+                    continue;
+                }
+                let _ = run(
+                    &schtasks,
+                    &["/Delete", "/TN", &name, "/F"],
+                    Duration::from_secs(30),
+                );
+                if let Some(folder) = find_folder(&name)
+                    && trusted_tree(&folder, &[]).is_ok()
+                {
+                    let _ = std::fs::remove_dir_all(&folder);
+                }
+            }
+        }
+        Err(error) => line(format!(
+            "note: the leftover setup tasks could not be listed: {error:#}"
+        )),
+    }
+    // Ephemeral roots whose task is already gone from the scheduler but
+    // whose finished run left the folder behind.
+    if let Ok(entries) = std::fs::read_dir(program_data()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let path = entry.path();
+            if name.to_string_lossy().starts_with("ButterpolloSetup-")
+                && trusted_dir_only(&path).is_ok()
+                && task_folder_completed(&path)
+                && trusted_tree(&path, &[]).is_ok()
+            {
+                let _ = std::fs::remove_dir_all(&path);
+            }
+        }
+    }
+}
 /// End every process with this executable name (all sessions).
 pub fn kill(names: &[&str]) {
     let taskkill = system32("taskkill.exe");
@@ -573,29 +897,59 @@ pub(crate) fn live_process_listed(output: &str, name: &str, gone: impl Fn(u32) -
     })
 }
 /// Whether Windows no longer lists this session (or lists it as down). A list
-/// that cannot be read says the session is still there.
+/// that cannot be read says the session is still there. Loads `wtsapi32.dll`
+/// strictly from System32 so a planted DLL beside setup.exe in Downloads is
+/// never loaded elevated (`wtsapi32.dll` is not a KnownDLL).
 fn session_gone(session: u32) -> bool {
-    use windows::Win32::System::RemoteDesktop::{
-        WTS_SESSION_INFOW, WTSDown, WTSEnumerateSessionsW, WTSFreeMemory,
+    use windows::{
+        Win32::{
+            Foundation::{FreeLibrary, HANDLE},
+            System::{
+                LibraryLoader::{GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW},
+                RemoteDesktop::{WTS_SESSION_INFOW, WTSDown},
+            },
+        },
+        core::{BOOL, s, w},
     };
+    type EnumerateSessionsW =
+        unsafe extern "system" fn(HANDLE, u32, u32, *mut *mut WTS_SESSION_INFOW, *mut u32) -> BOOL;
+    type FreeMemory = unsafe extern "system" fn(*mut std::ffi::c_void);
     let mut info: *mut WTS_SESSION_INFOW = std::ptr::null_mut();
-    let mut count = 0;
-    // SAFETY: WTS allocates `info` with `count` entries. Only the ID and state are
-    // copied out, and the buffer is freed exactly once afterwards.
+    let mut count = 0u32;
+    // SAFETY: `wtsapi32.dll` is loaded from System32; WTS allocates `info` with `count`
+    // entries which are copied out and freed once before freeing the library handle.
     let sessions = unsafe {
-        if WTSEnumerateSessionsW(None, 0, 1, &mut info, &mut count).is_err() {
+        let Ok(wtsapi) = LoadLibraryExW(w!("wtsapi32.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else {
             return false;
-        }
-        let sessions = if info.is_null() {
-            Vec::new()
-        } else {
-            std::slice::from_raw_parts(info, count as usize)
-                .iter()
-                .map(|listed| (listed.SessionId, listed.State))
-                .collect::<Vec<_>>()
         };
-        WTSFreeMemory(info.cast());
-        sessions
+        let result = (|| {
+            let enumerate = std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                EnumerateSessionsW,
+            >(GetProcAddress(wtsapi, s!("WTSEnumerateSessionsW"))?);
+            let free = std::mem::transmute::<unsafe extern "system" fn() -> isize, FreeMemory>(
+                GetProcAddress(wtsapi, s!("WTSFreeMemory"))?,
+            );
+            if !enumerate(HANDLE::default(), 0, 1, &mut info, &mut count).as_bool() {
+                return None;
+            }
+            let sessions = if info.is_null() {
+                Vec::new()
+            } else {
+                std::slice::from_raw_parts(info, count as usize)
+                    .iter()
+                    .map(|listed| (listed.SessionId, listed.State))
+                    .collect::<Vec<_>>()
+            };
+            free(info.cast());
+            Some(sessions)
+        })();
+        let _ = FreeLibrary(wtsapi);
+        match result {
+            Some(sessions) => sessions,
+            None => return false,
+        }
     };
     sessions_lack(&sessions, session, WTSDown)
 }
@@ -786,7 +1140,7 @@ pub fn program_files() -> PathBuf {
 
 #[cfg(test)]
 use security::{
-    administrator_account, not_found, other_writer, system_drive_root, trusted_owner, vanished,
+    administrator_account, not_found, parent_mutator, system_drive_root, trusted_owner, vanished,
 };
 #[cfg(test)]
 use services::{StartupPlan, open_service, service_start_type, startup_plan};

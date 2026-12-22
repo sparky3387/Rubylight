@@ -251,6 +251,9 @@ pub const NEAR_BAD_PERCENT: u64 = 90;
 pub const CONFIRM_AFTER: Duration = EVIDENCE_WINDOW;
 /// `bad` is forgotten after this long clean at 95 % of it or more.
 pub const FORGET_BAD_AFTER: Duration = Duration::from_secs(60);
+/// `encoder_floor` expires after this long so transient complex-scene overshoots
+/// do not permanently block lower cuts if link capacity later drops.
+pub const ENCODER_FLOOR_HOLD: Duration = Duration::from_secs(60);
 /// `Full` again after this long clean at the ceiling.
 pub const FULL_AFTER: Duration = Duration::from_secs(10);
 /// A control ping this recent counts as fresh feedback.
@@ -329,7 +332,7 @@ pub struct Change {
     /// `unrecoverable_frames`, `fec_loss_share`, `send_losses` (the PC's own
     /// socket refused frames, the RTT flat), `send_losses_queued` (refusals
     /// with a queue in the path: the network's), `keyframe_requests`,
-    /// `probe`, `recovered`.
+    /// `probe`, `verification_loss`, `recovered`.
     pub reason: &'static str,
     pub from_kbps: u32,
     pub to_kbps: u32,
@@ -388,7 +391,7 @@ pub(super) struct Events {
     pub(super) refused: Vec<(Instant, u32)>,
     pub(super) requests: Vec<Instant>,
     /// Uncovered `0x0301` RFI incidents whose sent frames had zero `0x5502` loss
-    /// while RTT was elevated (whole-frame drops or dropped unreliable `0x5502`).
+    /// while RTT was elevated or a probe was being tested.
     pub(super) uncovered_requests: Vec<Instant>,
     pub(super) window: Option<Instant>,
     /// Packets reported missing and packets sent in the current E2 window.
@@ -410,6 +413,16 @@ pub(super) struct Events {
     pub(super) latch_failed: bool,
 }
 impl Events {
+    pub(super) fn evidence(&self) -> Evidence {
+        Evidence {
+            unrecoverable_frames: self.unrecoverable.len(),
+            send_losses: self.send_losses.len(),
+            keyframe_requests: self.requests.len(),
+            loss_windows: self.hot,
+            loss_share: 0.,
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.unrecoverable.clear();
         self.send_losses.clear();
@@ -480,12 +493,15 @@ impl Events {
 #[derive(Clone, Copy)]
 pub(super) struct Step {
     pub(super) rate: u64,
-    pub(super) at: Instant,
+    /// Start of the uninterrupted confirmation window, if running.
+    pub(super) clean_since: Option<Instant>,
     /// How long it must stay clean ([`LinkRate::confirm_window`]).
     pub(super) confirm: Duration,
     /// The RTT when it was sent: on a path that has shown a queue, a step
     /// confirms only while the RTT stays within [`QUEUE_MARGIN`] of this.
     pub(super) rtt: Duration,
+    /// A tentative higher RTT floor, accepted only after this step stays flat.
+    pub(super) verify_floor: Option<Duration>,
     /// It went past the learned ceiling.
     pub(super) retry: bool,
 }

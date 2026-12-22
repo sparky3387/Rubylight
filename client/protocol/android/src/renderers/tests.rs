@@ -166,7 +166,7 @@ fn early_push_finishes_a_frame_handed_over_in_place() {
     let picture = contiguous_picture(&[buffer(BufferType::PicData, 0..data.len())]).unwrap();
     let mut records = Records::default();
     let mut early = EarlyPush::default();
-    let mut batch = ChunkBatch::default();
+    let mut batch = ChunkScratch::default();
     for (i, (flags, payload)) in packets.iter().enumerate() {
         if batch.push(i == 0, *flags, payload) {
             early.chunks(&mut records, &batch.bytes, batch.first, |_| true);
@@ -182,7 +182,7 @@ fn early_push_finishes_a_frame_handed_over_in_place() {
 #[test]
 fn chunks_go_in_envelope_batches_that_end_with_the_frame() {
     let packets = records_frame(3, 24);
-    let mut batch = ChunkBatch::default();
+    let mut batch = ChunkScratch::default();
     assert!(!batch.push(true, packets[0].0, &packets[0].1));
     assert!(!batch.push(false, packets[1].0, &packets[1].1));
     assert!(batch.first);
@@ -231,7 +231,7 @@ fn forwarded_batches_give_the_renderer_the_frame_whole_frame_push_gives() {
         let (mut records, mut early, mut batch) = (
             Records::default(),
             EarlyPush::default(),
-            ChunkBatch::default(),
+            ChunkScratch::default(),
         );
         let mut pushed = Vec::new();
         let mut calls = 0;
@@ -336,7 +336,10 @@ fn audio_stream_stats_tracks_codec_format_and_resets_cleanly() {
     };
     record_audio_setup(&opus_setup);
     AUDIO_BYTES.fetch_add(160, Ordering::Relaxed);
-    assert_eq!(audio_stream_stats(), [i64::from(CODEC_OPUS), 2, 48_000, 16, 160]);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_OPUS), 2, 48_000, 16, 160]
+    );
 
     let pcm_setup = AudioSetup {
         configuration: AudioConfiguration::SURROUND_51,
@@ -347,7 +350,10 @@ fn audio_stream_stats_tracks_codec_format_and_resets_cleanly() {
         pcm_format: None,
     };
     record_audio_setup(&pcm_setup);
-    assert_eq!(audio_stream_stats(), [i64::from(CODEC_PCM), 6, 48_000, 16, 0]);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_PCM), 6, 48_000, 16, 0]
+    );
 
     let eac3_setup = AudioSetup {
         configuration: AudioConfiguration::SURROUND_51,
@@ -358,8 +364,321 @@ fn audio_stream_stats_tracks_codec_format_and_resets_cleanly() {
         pcm_format: None,
     };
     record_audio_setup(&eac3_setup);
-    assert_eq!(audio_stream_stats(), [i64::from(CODEC_EAC3), 6, 48_000, 0, 0]);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_EAC3), 6, 48_000, 0, 0]
+    );
 
     reset_audio_stream_stats();
     assert_eq!(audio_stream_stats(), [0, 0, 0, 0, 0]);
+
+    let hires_pcm = AudioSetup {
+        configuration: AudioConfiguration::SURROUND_71,
+        opus: OpusConfig {
+            sample_rate: 48_000,
+            channel_count: 8,
+            ..OpusConfig::default()
+        },
+        codec: CODEC_PCM,
+        packet_duration_ms: 2,
+        samples_per_frame: 192,
+        pcm_format: Some(rubylight_protocol::audio_ext::PcmFormat {
+            rate_hz: 96_000,
+            bits: 24,
+        }),
+    };
+    assert_eq!(resolved_audio_sample_rate(&hires_pcm), 96_000);
+    record_audio_setup(&hires_pcm);
+    assert_eq!(
+        audio_stream_stats(),
+        [i64::from(CODEC_PCM), 8, 96_000, 24, 0]
+    );
+
+    let legacy_pcm_default_opus = AudioSetup {
+        configuration: AudioConfiguration::STEREO,
+        opus: OpusConfig::default(),
+        codec: CODEC_PCM,
+        packet_duration_ms: 5,
+        samples_per_frame: 240,
+        pcm_format: None,
+    };
+    assert_eq!(resolved_audio_sample_rate(&legacy_pcm_default_opus), 48_000);
+
+    reset_audio_stream_stats();
+    assert_eq!(audio_stream_stats(), [0, 0, 0, 0, 0]);
+}
+
+/// Builds a staged core batch from (first, flags, payload) packets.
+fn staged_batch(packets: &[(bool, u32, Vec<u8>)]) -> ChunkBatch {
+    let mut batch = ChunkBatch::default();
+    for (first, flags, payload) in packets {
+        batch.push(*first, *flags, payload);
+    }
+    batch
+}
+
+/// The batches `Video::chunk` + `submit`'s final flush would send for `packets`.
+fn chunk_batches(packets: &[(bool, u32, Vec<u8>)]) -> Vec<(Vec<u8>, bool)> {
+    let mut batch = ChunkScratch::default();
+    let mut out = Vec::new();
+    for (first, flags, payload) in packets {
+        if batch.push(*first, *flags, payload) {
+            out.push((batch.bytes.clone(), batch.first));
+            batch.clear();
+        }
+    }
+    if !batch.bytes.is_empty() {
+        out.push((batch.bytes.clone(), batch.first));
+        batch.clear();
+    }
+    out
+}
+
+/// Runs `dispatch_batch` over consecutive staged batches of `packets` split by `batch_sizes`,
+/// then flushes any leftover as `submit()` does.
+fn dispatch_in_batches(
+    packets: &[(bool, u32, Vec<u8>)],
+    batch_sizes: &[usize],
+    mut flush: impl FnMut(&[u8], bool),
+) -> ChunkScratch {
+    let mut scratch = ChunkScratch::default();
+    let mut start = 0;
+    for &size in batch_sizes {
+        let end = (start + size).min(packets.len());
+        if start < end {
+            dispatch_batch(
+                &staged_batch(&packets[start..end]),
+                &mut scratch,
+                &mut flush,
+            );
+        }
+        start = end;
+        if start >= packets.len() {
+            break;
+        }
+    }
+    if start < packets.len() {
+        dispatch_batch(&staged_batch(&packets[start..]), &mut scratch, &mut flush);
+    }
+    if !scratch.bytes.is_empty() {
+        flush(&scratch.bytes, scratch.first);
+        scratch.clear();
+    }
+    scratch
+}
+
+fn records_packets(count: u32, size: usize) -> Vec<(bool, u32, Vec<u8>)> {
+    records_frame(count, size)
+        .into_iter()
+        .enumerate()
+        .map(|(i, (flags, payload))| (i == 0, flags, payload))
+        .collect()
+}
+
+#[test]
+fn chunks_are_byte_equivalent_to_chunk_calls_across_batch_splits() {
+    for size in [24, 64, 1400] {
+        let packets = records_packets(40, size);
+        let expected = chunk_batches(&packets);
+        for splits in [
+            vec![packets.len()],
+            vec![1, 1, 3, 5, 17, 100],
+            vec![23, 24, 25, 1000],
+        ] {
+            let mut got = Vec::new();
+            dispatch_in_batches(&packets, &splits, |bytes, first| {
+                got.push((bytes.to_vec(), first));
+            });
+            assert_eq!(got, expected, "{size}-byte packets split {splits:?}");
+        }
+    }
+}
+
+#[test]
+fn chunk_slice_dispatch_copies_framed_bytes_and_matches_chunk_calls() {
+    for size in [24, 1400] {
+        let packets = records_packets(40, size);
+        let expected = chunk_batches(&packets);
+        let batch = staged_batch(&packets);
+        let chunks: Vec<VideoChunk<'_>> = batch.chunks().collect();
+        let mut scratch = ChunkScratch::default();
+        let mut got = Vec::new();
+        let taken = dispatch_chunks(&chunks, &mut scratch, |bytes, first| {
+            got.push((bytes.to_vec(), first));
+        });
+        assert_eq!(taken, chunks.len() as i32);
+        assert!(scratch.bytes.is_empty());
+        assert_eq!(got, expected, "{size}-byte packets");
+    }
+}
+
+#[test]
+fn chunks_hand_the_frame_run_over_in_place_on_frame_end_and_overflow() {
+    // One frame ending at its third packet: the whole run is handed to the bridge in place.
+    let packets = records_packets(3, 64);
+    let batch = staged_batch(&packets);
+    let mut scratch = ChunkScratch::default();
+    let mut flushes = Vec::new();
+    let taken = dispatch_batch(&batch, &mut scratch, |bytes, first| {
+        flushes.push((bytes.as_ptr() as usize, bytes.len(), first));
+    });
+    assert_eq!(taken, batch.len() as i32);
+    assert_eq!(flushes.len(), 1);
+    assert_eq!(
+        flushes[0].0,
+        batch.framed_bytes().as_ptr() as usize,
+        "zero-copy run"
+    );
+    assert_eq!(flushes[0].1, batch.framed_bytes().len());
+    assert!(flushes[0].2);
+    assert!(scratch.bytes.is_empty());
+
+    // Two frames back to back, each ending with PACKET_FRAME_END: two in-place batches.
+    let first = records_packets(3, 64);
+    let first_len = staged_batch(&first).framed_bytes().len();
+    let mut two = first;
+    two.extend(records_packets(2, 64));
+    let batch2 = staged_batch(&two);
+    let mut scratch = ChunkScratch::default();
+    let mut origins = Vec::new();
+    dispatch_batch(&batch2, &mut scratch, |bytes, first| {
+        origins.push((bytes.as_ptr() as usize, bytes.len(), first));
+    });
+    assert_eq!(origins.len(), 2);
+    assert_eq!(origins[0].0, batch2.framed_bytes().as_ptr() as usize);
+    assert!(origins[0].2 && origins[1].2);
+    assert_eq!(
+        origins[1].0,
+        batch2.framed_bytes().as_ptr() as usize + first_len
+    );
+
+    // More than CHUNK_BATCH_BYTES: each full batch still comes straight from the staged bytes;
+    // only the incomplete tail is copied into the scratch buffer for the next call.
+    let large: Vec<(bool, u32, Vec<u8>)> = (0..50)
+        .map(|i| (i == 0, PACKET_CONTIGUOUS, vec![0x5A; 1400]))
+        .collect();
+    let large_batch = staged_batch(&large);
+    let batch_chunks = CHUNK_BATCH_BYTES.div_ceil(8 + 1400);
+    let expected_full = batch_chunks * 1408;
+    let base = large_batch.framed_bytes().as_ptr() as usize;
+    let end = base + large_batch.framed_bytes().len();
+    let mut scratch = ChunkScratch::default();
+    let mut direct = Vec::new();
+    let mut copied = Vec::new();
+    dispatch_batch(&large_batch, &mut scratch, |bytes, first| {
+        let start = bytes.as_ptr() as usize;
+        if start >= base && start < end {
+            direct.push((start, bytes.len(), first));
+        } else {
+            copied.push(bytes.to_vec());
+        }
+    });
+    assert_eq!(direct.len(), 2);
+    assert_eq!(direct[0].0, base);
+    assert_eq!(direct[0].1, expected_full);
+    assert_eq!(direct[1].0, base + expected_full);
+    assert_eq!(direct[1].1, expected_full);
+    assert!(copied.is_empty(), "no direct batch is copied");
+    assert_eq!(
+        scratch.bytes.len(),
+        large_batch.framed_bytes().len() - 2 * expected_full
+    );
+    assert_eq!(
+        scratch.bytes,
+        large_batch.framed_bytes()[2 * expected_full..],
+        "the tail is buffered for the next call"
+    );
+    // Flattening every flush and the carried tail is the whole staged envelope.
+    let mut flattened = Vec::new();
+    for d in &direct {
+        flattened.extend_from_slice(&large_batch.framed_bytes()[d.0 - base..][..d.1]);
+    }
+    flattened.extend_from_slice(&scratch.bytes);
+    assert_eq!(flattened, large_batch.framed_bytes());
+    assert!(!scratch.first);
+}
+
+#[test]
+fn chunks_drop_an_unfinished_run_at_a_first_boundary() {
+    let packets = vec![
+        (true, PACKET_CONTIGUOUS, vec![1; 16]),
+        (true, PACKET_FRAME_END, vec![2; 24]),
+    ];
+    let batch = staged_batch(&packets);
+    let second = batch.framed_range(1..2).expect("second chunk").to_vec();
+    let mut got = Vec::new();
+    dispatch_batch(&batch, &mut ChunkScratch::default(), |bytes, first| {
+        got.push((bytes.to_vec(), first));
+    });
+    assert_eq!(got.len(), 1);
+    assert!(got[0].1);
+    assert_eq!(got[0].0, second);
+    assert_eq!(got, chunk_batches(&packets));
+
+    // Carry-over from an earlier batch is dropped too, never flushed or appended.
+    let mut got = Vec::new();
+    dispatch_in_batches(&packets, &[1, 1], |bytes, first| {
+        got.push((bytes.to_vec(), first));
+    });
+    assert_eq!(got, chunk_batches(&packets));
+
+    // A continuation chunk without `first` keeps the batch's first flag false.
+    let continuation = vec![(false, PACKET_FRAME_END, vec![7; 8])];
+    let batch = staged_batch(&continuation);
+    let mut got = Vec::new();
+    dispatch_in_batches(&continuation, &[1], |bytes, first| {
+        got.push((bytes.to_vec(), first));
+    });
+    assert_eq!(got, vec![(batch.framed_bytes().to_vec(), false)]);
+    assert_eq!(got, chunk_batches(&continuation));
+
+    // Empty batches touch nothing.
+    let mut scratch = ChunkScratch::default();
+    let mut flushes = 0;
+    assert_eq!(
+        dispatch_batch(&ChunkBatch::default(), &mut scratch, |_, _| flushes += 1),
+        0
+    );
+    assert_eq!(flushes, 0);
+    assert!(scratch.bytes.is_empty());
+}
+
+#[test]
+fn direct_audio_outcome_decodes_played_echo_ms_and_fallback_codes() {
+    assert_eq!(
+        direct_audio_outcome(Some(1)),
+        DirectAudioOutcome::Played {
+            echo_output_ms: None
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some((42 << 2) | 3)),
+        DirectAudioOutcome::Played {
+            echo_output_ms: Some(42)
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some(3)),
+        DirectAudioOutcome::Played {
+            echo_output_ms: Some(0)
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some(0)),
+        DirectAudioOutcome::FallbackToArray {
+            disable_direct: false
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(Some(-1)),
+        DirectAudioOutcome::FallbackToArray {
+            disable_direct: true
+        }
+    );
+    assert_eq!(
+        direct_audio_outcome(None),
+        DirectAudioOutcome::FallbackToArray {
+            disable_direct: false
+        }
+    );
 }

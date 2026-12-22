@@ -8,6 +8,10 @@ import android.os.Build;
 import android.provider.Settings;
 import android.util.AttributeSet;
 
+/**
+ * Language preference row that opens Android 13+ per-app locale settings when available and
+ * falls back to the in-app picker otherwise.
+ */
 public class LanguagePreference extends MaterialListPreference {
     public LanguagePreference(Context context, AttributeSet attrs) {
         super(context, attrs);

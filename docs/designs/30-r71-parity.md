@@ -1,8 +1,8 @@
 # Item 30: Rubylight 7.1 parity: transport, displays, peripherals, presentation and control (Waves 1–5)
 
-[Rubylight docs](../README.md) › [Engineering notes](../README.md#engineering-notes) · [Reservations](00-protocol-reservations.md#9-rubylight-71-parity-reservations-30-r71-paritymd)
+[Rubylight docs](../README.md) › [Engineering notes](../README.md#engineering-notes) · [Reservations](00-protocol-reservations.md#10-rubylight-74-parity-reservations-30-r71-paritymd)
 
-Status: engineering design, written 2026-11-29. Wave 1 is being implemented in parallel (§6.1); Waves 2–5 are design only. Every wire name, id and route below is reserved in [`00-protocol-reservations.md` §9](00-protocol-reservations.md#9-rubylight-71-parity-reservations-30-r71-paritymd); implementers allocate nothing outside it.
+Status: engineering design, written 2026-11-29. Wave 1 is being implemented in parallel (§6.1); Waves 2–5 are design only. Every wire name, id and route below is reserved in [`00-protocol-reservations.md` §10](00-protocol-reservations.md#10-rubylight-74-parity-reservations-30-r71-paritymd); implementers allocate nothing outside it.
 
 Depth bar: [`docs/encoder-focus-design.md`](../encoder-focus-design.md). Each feature that touches the capture, encode, send, receive, decode or present path ships **off or opt-in** until its measurement gate (§6.3) passes on our own release builds; turning a default on is a separate change that quotes the numbers in `rust/PERFORMANCE.md`.
 

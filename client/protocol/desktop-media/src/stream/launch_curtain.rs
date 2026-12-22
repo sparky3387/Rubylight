@@ -87,10 +87,12 @@ pub(super) fn pad_input(kind: SDL_EventType) -> bool {
 /// failure the PC's own words follow on a line of their own.
 pub(super) fn lift_toast(lift: &Lift) -> Option<String> {
     let line = tr(lift.notice()?.en);
-    Some(match lift.reason().filter(|_| matches!(lift, Lift::Failed(_))) {
-        Some(reason) => format!("{line}\n{reason}"),
-        None => line.to_owned(),
-    })
+    Some(
+        match lift.reason().filter(|_| matches!(lift, Lift::Failed(_))) {
+            Some(reason) => format!("{line}\n{reason}"),
+            None => line.to_owned(),
+        },
+    )
 }
 
 impl Streaming {
@@ -101,7 +103,10 @@ impl Streaming {
 
     /// What the curtain shows, while it is down.
     pub fn curtain_view(&self) -> Option<View> {
-        self.curtain.as_ref().filter(|c| c.curtain.down()).map(|c| c.curtain.view())
+        self.curtain
+            .as_ref()
+            .filter(|c| c.curtain.down())
+            .map(|c| c.curtain.view())
     }
 
     /// Whether the window's pointer goes to the curtain's buttons: it is down and the stream has
@@ -122,21 +127,28 @@ impl Streaming {
     /// when the host went quiet, and a lift (however it came) shows its toast and gives the
     /// stream the pointer, as its start would have.
     pub fn follow_curtain(&mut self, window: *mut SDL_Window, pads: &mut crate::gamepad::Gamepads) {
-        let Some(c) = self.curtain.as_mut() else { return };
+        let Some(c) = self.curtain.as_mut() else {
+            return;
+        };
         let now = Instant::now();
         if self.first_frame {
             c.curtain.picture(now);
         }
         c.curtain.tick(now);
-        let Some(lift) = c.curtain.lifted().cloned() else { return };
+        let Some(lift) = c.curtain.lifted().cloned() else {
+            return;
+        };
         self.curtain = None;
         pads.clear_curtain_state();
         eprintln!("nightjar: launch curtain: lifted, {lift:?}");
         if let Some(toast) = lift_toast(&lift) {
             self.add_toast(toast);
         }
-        // An open stream menu takes the pointer itself as it closes.
-        if !self.menu_visible {
+        // An open overlay (Control Center, PC virtual keyboard, or MCP agent banner cursor hold)
+        // restores capture itself once all overlays close.
+        if self.overlay_capture.any_open() {
+            self.overlay_capture.on_curtain_lifted();
+        } else {
             // SAFETY: a live window.
             let focused = unsafe { SDL_GetWindowFlags(window) & SDL_WINDOW_INPUT_FOCUS != 0 };
             if focused {
@@ -157,19 +169,27 @@ impl Streaming {
     /// Show PC screen: the curtain lifts at once. A PC that takes it hears so on a worker, which
     /// never holds the stream up; a failure there changes nothing here.
     pub fn curtain_show_screen(&mut self, pads: &mut crate::gamepad::Gamepads) {
-        let Some(c) = self.curtain.as_mut() else { return };
+        let Some(c) = self.curtain.as_mut() else {
+            return;
+        };
         let tell = c.native && c.curtain.host_dismissible();
         if c.curtain.dismiss().is_none() {
             return;
         }
         pads.clear_curtain_state();
         self.needs_redraw = true;
-        let Some(client) = lock(&self.shared.host_client).clone().filter(|_| tell) else { return };
-        let spawned = std::thread::Builder::new().name("nightjar curtain".into()).spawn(move || {
-            if let Err(error) = client.dismiss_launch_curtain() {
-                eprintln!("nightjar: launch curtain: the PC did not take Show PC screen: {error}");
-            }
-        });
+        let Some(client) = lock(&self.shared.host_client).clone().filter(|_| tell) else {
+            return;
+        };
+        let spawned = std::thread::Builder::new()
+            .name("nightjar curtain".into())
+            .spawn(move || {
+                if let Err(error) = client.dismiss_launch_curtain() {
+                    eprintln!(
+                        "nightjar: launch curtain: the PC did not take Show PC screen: {error}"
+                    );
+                }
+            });
         if let Err(error) = spawned {
             eprintln!("nightjar: launch curtain: could not tell the PC: {error}");
         }
@@ -185,8 +205,15 @@ impl Streaming {
     /// A key or button of the curtain's (`key_press`, `pad_press`) while it is down; true when it
     /// acted, so it goes no further. Show PC screen waits for the picture, as its button does; an
     /// open stream menu keeps its keys.
-    pub(super) fn curtain_press(&mut self, press: Option<Press>, pads: &mut crate::gamepad::Gamepads) -> bool {
-        let (Some(press), Some(view), false) = (press, self.curtain_view(), self.menu_visible) else { return false };
+    pub(super) fn curtain_press(
+        &mut self,
+        press: Option<Press>,
+        pads: &mut crate::gamepad::Gamepads,
+    ) -> bool {
+        let (Some(press), Some(view), false) = (press, self.curtain_view(), self.menu_visible)
+        else {
+            return false;
+        };
         match press {
             Press::ShowScreen if view.dismissible => self.curtain_show_screen(pads),
             // Before the first picture there is no PC screen to show; let controller chords proceed.
@@ -200,19 +227,30 @@ impl Streaming {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strings::{with_lang, Lang};
+    use crate::strings::{Lang, with_lang};
     use nightjar_policy::launch_curtain::{FAILED, QUIET, STILL_STARTING};
     use rubylight_protocol::launch_curtain::Phase;
 
     fn state(sequence: u32, phase: Phase, reason: &str) -> CurtainState {
-        CurtainState { phase, sequence, reason: reason.into(), ..Default::default() }
+        CurtainState {
+            phase,
+            sequence,
+            reason: reason.into(),
+            ..Default::default()
+        }
     }
 
     #[test]
     fn no_curtain_unless_the_launch_asked_and_the_stream_offered_it() {
         let now = Instant::now();
-        assert!(StreamCurtain::start(false, true, true, now).is_none(), "a launch that did not ask");
-        assert!(StreamCurtain::start(true, false, true, now).is_none(), "a PC whose setting is off");
+        assert!(
+            StreamCurtain::start(false, true, true, now).is_none(),
+            "a launch that did not ask"
+        );
+        assert!(
+            StreamCurtain::start(true, false, true, now).is_none(),
+            "a PC whose setting is off"
+        );
         let down = StreamCurtain::start(true, true, false, now).expect("asked and offered");
         assert!(down.curtain.down() && !down.native);
     }
@@ -224,33 +262,54 @@ mod tests {
             assert_eq!(lift_toast(&Lift::Dismissed), None);
             assert_eq!(lift_toast(&Lift::NotOffered), None);
             assert_eq!(lift_toast(&Lift::Quiet).as_deref(), Some(STILL_STARTING.en));
-            assert_eq!(lift_toast(&Lift::TimedOut("Still waiting.".into())).as_deref(), Some(STILL_STARTING.en));
-            assert_eq!(lift_toast(&Lift::Failed(String::new())).as_deref(), Some(FAILED.en));
+            assert_eq!(
+                lift_toast(&Lift::TimedOut("Still waiting.".into())).as_deref(),
+                Some(STILL_STARTING.en)
+            );
+            assert_eq!(
+                lift_toast(&Lift::Failed(String::new())).as_deref(),
+                Some(FAILED.en)
+            );
             assert_eq!(
                 lift_toast(&Lift::Failed("The game closed.".into())),
                 Some(format!("{}\nThe game closed.", FAILED.en))
             );
         });
         let german = with_lang(Lang::De, || lift_toast(&Lift::Quiet)).unwrap();
-        assert_ne!(german, STILL_STARTING.en, "the toast is in the user's language");
+        assert_ne!(
+            german, STILL_STARTING.en,
+            "the toast is in the user's language"
+        );
     }
 
     #[test]
     fn the_host_and_the_quiet_watch_lift_the_curtain_with_their_toast() {
         let start = Instant::now();
         let mut c = StreamCurtain::start(true, true, true, start).unwrap();
-        assert!(c.curtain.heard(start, state(1, Phase::WaitingWindow, "")).is_none());
+        assert!(
+            c.curtain
+                .heard(start, state(1, Phase::WaitingWindow, ""))
+                .is_none()
+        );
         c.curtain.picture(start);
         let due = c.curtain.due().expect("the watch runs while it is down");
         assert_eq!(due, start + QUIET);
         assert_eq!(c.curtain.tick(due), Some(Lift::Quiet));
-        assert_eq!(with_lang(Lang::En, || lift_toast(&Lift::Quiet)).as_deref(), Some(STILL_STARTING.en));
+        assert_eq!(
+            with_lang(Lang::En, || lift_toast(&Lift::Quiet)).as_deref(),
+            Some(STILL_STARTING.en)
+        );
 
         let mut c = StreamCurtain::start(true, true, true, start).unwrap();
-        let lift = c.curtain.heard(start, state(1, Phase::Failed, "Steam closed it."));
+        let lift = c
+            .curtain
+            .heard(start, state(1, Phase::Failed, "Steam closed it."));
         let toast = with_lang(Lang::En, || lift_toast(lift.as_ref().unwrap()));
         assert_eq!(toast, Some(format!("{}\nSteam closed it.", FAILED.en)));
-        assert!(c.curtain.due().is_none(), "nothing wakes the loop once it lifted");
+        assert!(
+            c.curtain.due().is_none(),
+            "nothing wakes the loop once it lifted"
+        );
     }
 
     #[test]
@@ -259,10 +318,17 @@ mod tests {
         assert_eq!(key_press(SDL_SCANCODE_KP_ENTER), Some(Press::ShowScreen));
         assert_eq!(key_press(SDL_SCANCODE_ESCAPE), Some(Press::Cancel));
         assert_eq!(key_press(SDL_SCANCODE_W), None);
-        let (south, east) = (SDL_GAMEPAD_BUTTON_SOUTH.0 as u8, SDL_GAMEPAD_BUTTON_EAST.0 as u8);
+        let (south, east) = (
+            SDL_GAMEPAD_BUTTON_SOUTH.0 as u8,
+            SDL_GAMEPAD_BUTTON_EAST.0 as u8,
+        );
         assert_eq!(pad_press(south, false), Some(Press::ShowScreen));
         assert_eq!(pad_press(east, false), Some(Press::Cancel));
-        assert_eq!(pad_press(south, true), Some(Press::Cancel), "swapped face buttons");
+        assert_eq!(
+            pad_press(south, true),
+            Some(Press::Cancel),
+            "swapped face buttons"
+        );
         assert_eq!(pad_press(east, true), Some(Press::ShowScreen));
         assert_eq!(pad_press(SDL_GAMEPAD_BUTTON_NORTH.0 as u8, false), None);
     }

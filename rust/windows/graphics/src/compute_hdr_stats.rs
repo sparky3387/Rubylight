@@ -30,14 +30,24 @@ pub(crate) fn grid(width: u32, height: u32) -> (u32, u32) {
     (width.clamp(1, GRID.0), height.clamp(1, GRID.1))
 }
 
-/// A slot's `Slot::stats` once [`Compute::execute`] ran its pass, or failed
-/// to. A failed pass leaves no fence value for the slot's next conversion to
-/// wait for, and the shared queue that conversion also uses stays as
-/// `execute` left it: `execute` retires it itself only when the queue's
-/// ordering broke (a failed signal), as for any conversion.
-fn executed(stats: &mut u64, executed: Result<u64>) -> Result<u64> {
-    *stats = *executed.as_ref().unwrap_or(&0);
-    executed
+/// Update `Slot::stats` once [`Compute::execute`] ran its pass or failed to.
+/// When `stuck` is true (`Signal` failed after `ExecuteCommandLists` retired the
+/// queue), `stats` stays `u64::MAX` so `release_completed` and
+/// `reclaim_stopped_hdr_stats` keep the slot's resources alive until `Converter`
+/// drains via `RetainedWork`; otherwise `stats` resets to `0`.
+fn executed(stats: &mut u64, executed: Result<u64>, stuck: bool) -> Result<u64> {
+    match executed {
+        Ok(fence) => {
+            *stats = fence;
+            Ok(fence)
+        }
+        Err(error) => {
+            if !stuck {
+                *stats = 0;
+            }
+            Err(error)
+        }
+    }
 }
 
 /// One finished statistics pass over a converted frame.
@@ -464,6 +474,7 @@ impl Converter {
             else {
                 return Ok(());
             };
+            self.compute.ensure_active()?;
             stats.slots[slot].queued = None;
             self.slots[slot].stats = 0;
             let StatsSlot {
@@ -487,7 +498,8 @@ impl Converter {
                 list.Close()?;
             }
             self.slots[slot].stats = u64::MAX;
-            let fence = executed(&mut self.slots[slot].stats, self.compute.execute(list))?;
+            let result = self.compute.execute(list);
+            let fence = executed(&mut self.slots[slot].stats, result, self.compute.is_stuck())?;
             stats.slots[slot].measured = Some((conversion, u64::from(grid.0) * u64::from(grid.1)));
             // The capture's pool copy must not overwrite the source before the pass has read it.
             if let Some(ready) = self.slots[slot]

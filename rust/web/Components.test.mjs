@@ -106,6 +106,19 @@ test('a pairing request from the internet asks the owner to expect it', async ()
   assert.doesNotMatch(local, /internet|expect/);
 });
 
+test('only a distinct PIN wait offers Decline, on both pairing surfaces', async () => {
+  const plain = { uniqueid: 'tv', name: 'Den TV', age_seconds: 2, webrtc: true };
+  const request = { ...plain, request_id: '4ccb916c-6ae5-4d86-b59c-d2b286a6305a' };
+  for (const show of [item => body('PairingBanner', { requests: [item] }), item => body('devices/PendingRequest', { request: item })]) {
+    assert.doesNotMatch(await show(plain), /Decline/);
+    assert.doesNotMatch(await show({ ...plain, request_id: '' }), /Decline/);
+    const form = (await show(request)).replaceAll(/<!--.*?-->/g, '');
+    assert.match(form, /<button [^>]*type="button"[^>]*>\s*Decline</);
+    assert.match(form, /Paired devices keep their access/);
+    assert.doesNotMatch(form, new RegExp(request.request_id));
+  }
+});
+
 test('a linked card is one named link', async () => {
   const out = await body('Card', { href: '/devices/pixel', label: 'Pixel 9 settings', children: html('Pixel 9') });
   assert.match(out, /<a [^>]*href="\/devices\/pixel"[^>]*aria-label="Pixel 9 settings"|<a [^>]*aria-label="Pixel 9 settings"[^>]*href="\/devices\/pixel"/);

@@ -1,5 +1,5 @@
 <script lang="ts">
-  /** The shell's theme choice: System, Light and Dark in one pill. The shell keeps the choice. */
+  /** The shell's theme choice: System, Light and Dark as a segmented control. The shell keeps the choice. */
   import Icon, { type IconName } from '../Icon.svelte';
   import type { Theme } from '../../lib/theme';
 
@@ -38,23 +38,24 @@
     padding: 0;
     overflow: hidden;
     border: 1px solid var(--line);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius);
     background: var(--panel);
-    box-shadow: var(--edge);
   }
   button {
     display: grid;
     place-items: center;
-    height: calc(var(--control-height) - 2px);
+    height: var(--control-height);
     padding: 0;
     border: 0;
-    border-radius: var(--radius-pill);
     background: none;
     color: var(--muted);
     cursor: pointer;
     transition:
       background var(--duration-fast),
       color var(--duration-fast);
+  }
+  button + button {
+    border-inline-start: 1px solid var(--line);
   }
   button:hover {
     color: var(--ink);

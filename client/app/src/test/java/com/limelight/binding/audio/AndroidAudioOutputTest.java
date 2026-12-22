@@ -51,6 +51,12 @@ public class AndroidAudioOutputTest {
             return attached;
         }
 
+        int measuredLatencyMs;
+
+        @Override int measuredLatencyMillis() {
+            return measuredLatencyMs;
+        }
+
         // Thrown once a track exists, as when the framework fails it before it plays.
         RuntimeException trackFailure;
 
@@ -418,6 +424,34 @@ public class AndroidAudioOutputTest {
         renderer.refreshRoute(0);
         assertEquals("unknown (attached: speaker+usb-headset)", ReflectionHelpers.getField(renderer, "routes"));
         ReflectionHelpers.setField(renderer, "nativeAudio", 0L);
+    }
+
+    @Test public void bluetoothRoutePushesItsMeasuredAvOffsetAndWiredAndCleanupClearIt() {
+        UnavailableOutput renderer = new UnavailableOutput(RuntimeEnvironment.getApplication());
+        renderer.attached = new int[][] {{1, AudioDeviceInfo.TYPE_BUILTIN_SPEAKER},
+                {7, AudioDeviceInfo.TYPE_BLUETOOTH_A2DP}, {9, AudioDeviceInfo.TYPE_WIRED_HEADPHONES}};
+        ReflectionHelpers.setField(renderer, "nativeAudio", 1L);
+        renderer.measuredLatencyMs = 150;
+        renderer.refreshRoute(7);
+        assertEquals(130, AvSyncOffset.currentOffsetMs());
+
+        // A wired route pushes no delay, whatever was measured there.
+        renderer.refreshRoute(9);
+        assertEquals(0, AvSyncOffset.currentOffsetMs());
+
+        // Unmeasured Bluetooth (the fallback answer today) also pushes none.
+        renderer.measuredLatencyMs = 0;
+        renderer.refreshRoute(7);
+        assertEquals(0, AvSyncOffset.currentOffsetMs());
+
+        renderer.refreshRoute(9);
+        renderer.measuredLatencyMs = 150;
+        renderer.refreshRoute(7);
+        assertEquals(130, AvSyncOffset.currentOffsetMs());
+        // The fake native handle must go before cleanup closes a stream that never opened.
+        ReflectionHelpers.setField(renderer, "nativeAudio", 0L);
+        renderer.cleanup();
+        assertEquals(0, AvSyncOffset.currentOffsetMs());
     }
 
     private static final class EncodedRenderer extends AndroidAudioRenderer {

@@ -113,7 +113,7 @@ fn run() -> i32 {
         Some(_) => usage_error("BUTTERPOLLO_TEST_EXPECT_HDR_CONTROL must be auto, 0 or 1"),
     };
     let expected_hdr_messages =
-        env("BUTTERPOLLO_TEST_EXPECT_HDR_CONTROL_COUNT").map_or(0, |v| atoi(&v) as i32);
+        env("BUTTERPOLLO_TEST_EXPECT_HDR_CONTROL_COUNT").map_or(0, |v| atoi_i32(&v));
     let duration = arg(6).map_or(0, atoi);
     if roam_at.is_some_and(|r| r.seconds >= duration as f64) {
         usage_error("--roam-at needs an explicit duration longer than it");
@@ -217,20 +217,20 @@ fn run() -> i32 {
     });
     let sent = Arc::new(SentMouse::default());
     if let Some(v) = arg(3) {
-        stream.width = atoi(v) as i32;
+        stream.width = atoi_i32(v);
     }
     if let Some(v) = arg(4) {
-        stream.height = atoi(v) as i32;
+        stream.height = atoi_i32(v);
     }
     if let Some(v) = arg(5) {
-        stream.fps = atoi(v) as i32;
+        stream.fps = atoi_i32(v);
     }
     if let Some(v) = arg(7) {
-        stream.bitrate_kbps = atoi(v) as i32;
+        stream.bitrate_kbps = atoi_i32(v);
     }
-    let decoder_threads = arg(8).map_or(1, |v| atoi(v) as i32);
+    let decoder_threads = arg(8).map_or(1, atoi_i32);
     if let Some(v) = env("BUTTERPOLLO_TEST_REFRESH_X100") {
-        stream.client_refresh_rate_x100 = atoi(&v) as i32;
+        stream.client_refresh_rate_x100 = atoi_i32(&v);
     }
     // The wired link speed an app reports for its port, sent for every codec (0 sends none).
     if let Some(v) = env("BUTTERPOLLO_TEST_LINK_MBPS") {
@@ -302,7 +302,7 @@ fn run() -> i32 {
         first_frame_dump: env("BUTTERPOLLO_TEST_FIRST_FRAME"),
         bitstream: env("BUTTERPOLLO_TEST_BITSTREAM"),
         frame_dump: env("BUTTERPOLLO_TEST_FRAME_DUMP"),
-        frame_dump_at: env("BUTTERPOLLO_TEST_FRAME_DUMP_AT").map_or(600, |v| atoi(&v) as i32),
+        frame_dump_at: env("BUTTERPOLLO_TEST_FRAME_DUMP_AT").map_or(600, |v| atoi_i32(&v)),
         host: host.clone(),
         audio_tone: env("BUTTERPOLLO_TEST_AUDIO_TONE").is_some(),
     };
@@ -659,12 +659,17 @@ fn run() -> i32 {
         let host_sum: f64 = m.host_latency.iter().sum();
         let decode_sum: f64 = m.decode_ms.iter().sum();
         m.host_latency.sort_by(f64::total_cmp);
+        let (received_fps, decoded_fps) = if seconds > 0.0 {
+            (f64::from(frames) / seconds, f64::from(decoded) / seconds)
+        } else {
+            (0.0, 0.0)
+        };
         let _ = writeln!(
             out,
             "PERFORMANCE seconds={:.3} received_fps={:.2} decoded_fps={:.2} host_mean_ms={:.3} host_p50_ms={:.3} host_p95_ms={:.3} decoder_mean_ms={:.3}",
             seconds,
-            f64::from(frames) / seconds,
-            f64::from(decoded) / seconds,
+            received_fps,
+            decoded_fps,
             host_sum / count as f64,
             m.host_latency[(count - 1) / 2],
             m.host_latency[(count - 1) * 95 / 100],

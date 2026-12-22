@@ -1,13 +1,13 @@
 //! File transfer under the native API (`/api/native/v1/files`): HostClient calls.
 //! Wire DTOs live in `nightjar_policy::http`.
 
+use super::native::error_of;
+use super::native_api::PREFIX;
+use super::transport::{self, Request, Timeouts, Upload, encode_query};
+use super::{Error, HostClient, LONG_CONNECT_TIMEOUT, READ_TIMEOUT};
 pub use nightjar_policy::http::{
     FileError, FileList, FileRefusal, RemoteFile, TransferCancel, Uploaded,
 };
-use super::native::error_of;
-use super::native_api::PREFIX;
-use super::transport::{self, encode_query, Request, Timeouts, Upload};
-use super::{Error, HostClient, LONG_CONNECT_TIMEOUT, READ_TIMEOUT};
 use serde::Deserialize;
 use std::io::{ErrorKind, Read, Write};
 use std::sync::Arc;
@@ -34,7 +34,8 @@ struct RawError {
 /// A non-2xx answer: a documented refusal, or the native API's error for anything else.
 fn refusal(response: transport::Response, path: &str) -> FileError {
     if let Ok(ErrorBody { error }) = serde_json::from_slice(&response.body)
-        && let Some(refusal) = nightjar_policy::http::FileRefusal::from_answer(response.status, &error.code)
+        && let Some(refusal) =
+            nightjar_policy::http::FileRefusal::from_answer(response.status, &error.code)
     {
         return FileError::Refused {
             refusal,
@@ -66,7 +67,11 @@ pub(super) fn decode<T: serde::de::DeserializeOwned>(
 }
 
 /// Reads an upload's answer: 201, and the host stored as many bytes as were sent.
-pub(super) fn uploaded(response: transport::Response, path: &str, length: u64) -> Result<Uploaded, FileError> {
+pub(super) fn uploaded(
+    response: transport::Response,
+    path: &str,
+    length: u64,
+) -> Result<Uploaded, FileError> {
     let uploaded: Uploaded = decode(response, path, 201)?;
     if uploaded.size != length {
         return Err(Error::Malformed(format!(
@@ -79,7 +84,11 @@ pub(super) fn uploaded(response: transport::Response, path: &str, length: u64) -
 }
 
 /// Reads a download's answer: only a 200 delivered the `length` bytes in the sink.
-pub(super) fn downloaded(response: transport::Response, path: &str, length: u64) -> Result<u64, FileError> {
+pub(super) fn downloaded(
+    response: transport::Response,
+    path: &str,
+    length: u64,
+) -> Result<u64, FileError> {
     match response.status {
         200 => Ok(length),
         201..=299 => Err(Error::Status {
@@ -194,7 +203,10 @@ impl HostClient {
             method: "POST",
         };
         let cancel = Arc::new(transport::Cancel::default());
-        let hook = stop.register_hook(Arc::new({ let cancel = cancel.clone(); move || cancel.cancel() }))?;
+        let hook = stop.register_hook(Arc::new({
+            let cancel = cancel.clone();
+            move || cancel.cancel()
+        }))?;
         let res = transport::upload(&request, &self.cancel, upload, progress, &cancel);
         stop.unregister_hook(hook);
         match res {
@@ -270,7 +282,10 @@ pub(super) fn download_listed(
         progress(done, total);
     };
     let stop_cancel = Arc::new(transport::Cancel::default());
-    let hook = stop.register_hook(Arc::new({ let stop_cancel = stop_cancel.clone(); move || stop_cancel.cancel() }))?;
+    let hook = stop.register_hook(Arc::new({
+        let stop_cancel = stop_cancel.clone();
+        move || stop_cancel.cancel()
+    }))?;
     let res = transport::download(request, cancel, &mut sink, &mut counted, &stop_cancel);
     stop.unregister_hook(hook);
     match res {
@@ -293,7 +308,15 @@ pub(super) fn download_stream_optional(
     stop: &TransferCancel,
 ) -> Result<u64, FileError> {
     if let Some(limit) = listed {
-        return download_listed(request, cancel, path, limit, sink, &mut |done, total| progress(done, Some(total)), stop);
+        return download_listed(
+            request,
+            cancel,
+            path,
+            limit,
+            sink,
+            &mut |done, total| progress(done, Some(total)),
+            stop,
+        );
     }
     let mut sink = Local::new(sink);
     let mut length = 0u64;

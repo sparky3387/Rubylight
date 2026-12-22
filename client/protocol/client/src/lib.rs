@@ -37,6 +37,14 @@ pub mod usb;
 pub mod video;
 pub mod wake_relay;
 pub mod wol;
+pub mod work_audio;
+pub mod work_clipboard;
+pub mod work_connection;
+pub mod work_files;
+pub mod work_input;
+pub mod work_video;
+pub mod work_webauthn;
+pub mod workspaces;
 
 #[cfg(test)]
 mod fuzz_tests;

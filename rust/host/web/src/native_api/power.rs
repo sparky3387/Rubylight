@@ -57,20 +57,23 @@ pub async fn read(State(h): State<Shared>, Extension(c): Extension<Connection>) 
     Ok(json(StatusCode::OK, &power))
 }
 fn offer(h: &Shared, client: &Client, local: IpAddr) -> Power {
-    let offer = h.power.power_tokens.lock().unwrap().offer(
+    let hibernate_unavailable = h.power.hibernate_unavailable();
+    let offer = h.power.power_tokens.lock().unwrap().offer_actions(
         &authority(client),
+        hibernate_unavailable.as_deref(),
         || idle_or_busy(h),
         Instant::now(),
         power_action::os_random,
     );
-    let availability = || Availability {
-        available: offer.reason.is_none(),
-        reason: offer.reason.clone(),
+    let to_avail = |reason: &Option<String>| Availability {
+        available: reason.is_none(),
+        reason: reason.clone(),
     };
     let refusal = h.power.last_refusal(&client.uuid, Instant::now());
     Power {
-        restart: availability(),
-        shutdown: availability(),
+        restart: to_avail(&offer.restart_shutdown_reason),
+        shutdown: to_avail(&offer.restart_shutdown_reason),
+        hibernate: to_avail(&offer.hibernate_reason),
         token: offer.token.clone(),
         token_lifetime_s: power_action::TOKEN_LIFETIME.as_secs() as u32,
         wake_from_off: wake_from_off(h, local),
@@ -107,6 +110,14 @@ pub async fn shutdown(
     request: Request,
 ) -> Reply {
     power(h, c, end, request, Action::Shutdown).await
+}
+pub async fn hibernate(
+    State(h): State<Shared>,
+    Extension(c): Extension<Connection>,
+    Extension(end): Extension<ConnectionEnd>,
+    request: Request,
+) -> Reply {
+    power(h, c, end, request, Action::Hibernate).await
 }
 async fn power(
     h: Shared,
@@ -171,8 +182,13 @@ fn power_blocking(
             return;
         }
     };
-    let decision = h.power.power_tokens.lock().unwrap().power(
+    let hibernate_unavailable = (action == Action::Hibernate)
+        .then(|| h.power.hibernate_unavailable())
+        .flatten();
+    let decision = h.power.power_tokens.lock().unwrap().power_action(
+        action,
         &authority(&client),
+        hibernate_unavailable.as_deref(),
         token,
         || idle_or_busy(h),
         Instant::now(),
@@ -181,7 +197,10 @@ fn power_blocking(
         Ok(gate) => gate,
         Err(refusal) => {
             let failure = match refusal {
-                Refused::NotAllowed => permission_required("Restart and shut down PC"),
+                Refused::NotAllowed => permission_required(action.permission_label()),
+                Refused::Unavailable(reason) => {
+                    Failure::new(ErrorCode::TemporarilyUnavailable, format!("{reason}."))
+                }
                 Refused::Busy(busy) => Failure::new(ErrorCode::HostInUse, busy.message()),
                 Refused::Token => Failure::new(ErrorCode::TokenExpired, TOKEN_EXPIRED),
             };
@@ -217,12 +236,12 @@ fn power_blocking(
         return;
     }
     // A grant revoked meanwhile is obeyed.
-    if !caller(h, connection).is_ok_and(|c| c.uuid == client.uuid && c.allows_restart_shutdown()) {
+    if !caller(h, connection)
+        .is_ok_and(|c| c.uuid == client.uuid && action.allowed_by(&authority(&c)))
+    {
         tracing::warn!(what, client = name, %peer, "power: the grant was revoked; not going ahead");
-        h.power.set_last_refusal(
-            &client.uuid,
-            Some(power_action::RESTART_SHUTDOWN_OFF.into()),
-        );
+        h.power
+            .set_last_refusal(&client.uuid, Some(action.off_message().into()));
         return;
     }
     // A browser guest or a controller session doesn't wait for the gate.
@@ -292,37 +311,54 @@ pub async fn install(
     if let Err(failure) = checked.await {
         return Err(refused("update", &c, Some(&client), failure));
     }
-    tokio::task::spawn_blocking(move || match install_blocking(&h, &client) {
-        Ok(update) => Ok(json(StatusCode::ACCEPTED, &update)),
-        Err(failure) => Err(refused("update", &c, Some(&client), failure)),
-    })
-    .await
-    .map_err(|error| Failure::internal("install the update", error))?
+    tokio::task::spawn_blocking(move || install_blocking(&h, &c))
+        .await
+        .map_err(|error| Failure::internal("install the update", error))?
 }
-fn install_blocking(h: &Shared, client: &Client) -> Result<Update, Failure> {
+fn install_blocking(h: &Shared, c: &Connection) -> Reply {
     // The gate keeps a launch from starting between the check and the queue.
     let _gate = h.launch_transition.try_lock().map_err(|_| {
-        Failure::new(
-            ErrorCode::HostInUse,
-            power_action::Busy::Transition.message(),
+        refused(
+            "update",
+            c,
+            None,
+            Failure::new(
+                ErrorCode::HostInUse,
+                power_action::Busy::Transition.message(),
+            ),
         )
     })?;
+    // Recheck live pairing and Host control right before queuing the install.
+    let client = caller(h, c).map_err(|failure| refused("update", c, None, failure))?;
+    require_host_control(&client)
+        .map_err(|failure| refused("update", c, Some(&client), failure))?;
     if let Some(busy) = streaming(h, Some(&client.uuid)) {
-        return Err(Failure::new(ErrorCode::HostInUse, busy.message()));
+        return Err(refused(
+            "update",
+            c,
+            Some(&client),
+            Failure::new(ErrorCode::HostInUse, busy.message()),
+        ));
     }
-    let queued = updater::queue(h, false, true, Some(&client.uuid))
-        .map_err(|error| Failure::new(ErrorCode::UpdateUnavailable, format!("{error:#}.")))?;
+    let queued = updater::queue(h, false, true, Some(&client.uuid)).map_err(|error| {
+        refused(
+            "update",
+            c,
+            Some(&client),
+            Failure::new(ErrorCode::UpdateUnavailable, format!("{error:#}.")),
+        )
+    })?;
     let update = update_of(h);
     let version =
         h.updates.lock().unwrap_or_else(PoisonError::into_inner)["queued_version"].clone();
     tracing::warn!(client = %client.name, %version, queued, "native API: update install requested");
     // A second tap while it already installs now raises no second event.
     if !queued {
-        return Ok(update);
+        return Ok(json(StatusCode::ACCEPTED, &update));
     }
     h.webhook(
         "update.started",
         serde_json::json!({"device": h.webhook_device(&client.uuid), "version": version}),
     );
-    Ok(update)
+    Ok(json(StatusCode::ACCEPTED, &update))
 }

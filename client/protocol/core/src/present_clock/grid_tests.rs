@@ -7,7 +7,10 @@ struct Lcg(u64);
 
 impl Lcg {
     fn next(&mut self, range: i64) -> i64 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.0 >> 33) % range as u64) as i64
     }
 }
@@ -17,7 +20,12 @@ fn rtp(host_us: i64) -> u32 {
 }
 
 fn grid(interval_us: i64, anchor_us: i64) -> Grid {
-    Grid { anchor_us, interval_us, lead_us: interval_us / 4, slack_us: interval_us / 2 }
+    Grid {
+        anchor_us,
+        interval_us,
+        lead_us: interval_us / 4,
+        slack_us: interval_us / 2,
+    }
 }
 
 /// The grid as a display reports it: the latest vsync before the frame is ready, with a few
@@ -45,10 +53,19 @@ fn run_grid(
             let host = (i as i64 + 1) * period;
             let ready = host + 20_000 + jitter(i) + offset;
             let anchor = nearest_anchor(interval, 3_333, ready, noise.next(21) - 10);
-            let g = Grid { slack_us, ..grid(interval, anchor) };
+            let g = Grid {
+                slack_us,
+                ..grid(interval, anchor)
+            };
             let s = clock.schedule_on_grid(rtp(host), ready as u64, g);
-            assert!(s.release_us as i64 >= ready, "never released before it is ready");
-            assert!(s.vsync_us as i64 >= ready, "never planned for a vsync it cannot make");
+            assert!(
+                s.release_us as i64 >= ready,
+                "never released before it is ready"
+            );
+            assert!(
+                s.vsync_us as i64 >= ready,
+                "never planned for a vsync it cannot make"
+            );
             (ready, s)
         })
         .collect()
@@ -58,7 +75,9 @@ fn run_grid(
 fn vsync_steps(shown: &[(i64, GridSchedule)], interval: i64) -> Vec<i64> {
     shown
         .windows(2)
-        .map(|w| (w[1].1.vsync_us as i64 - w[0].1.vsync_us as i64 + interval / 2).div_euclid(interval))
+        .map(|w| {
+            (w[1].1.vsync_us as i64 - w[0].1.vsync_us as i64 + interval / 2).div_euclid(interval)
+        })
         .collect()
 }
 
@@ -73,16 +92,32 @@ fn a_frame_behind_in_the_decode_queue_takes_the_first_vsync_and_is_not_learnt() 
     let ready = shown[299].0 + 16_666 + 40_000;
     let g = grid(16_667, ready - 1_000);
     let s = clock.schedule_on_grid_behind(rtp(host + 16_666), ready as u64, g);
-    assert_eq!((s.release_us as i64, s.hold_us), (ready, 0), "released as soon as it is ready");
-    assert_eq!(s.vsync_us as i64, ready - 1_000 + 16_667, "the first vsync it can make");
+    assert_eq!(
+        (s.release_us as i64, s.hold_us),
+        (ready, 0),
+        "released as soon as it is ready"
+    );
+    assert_eq!(
+        s.vsync_us as i64,
+        ready - 1_000 + 16_667,
+        "the first vsync it can make"
+    );
     assert!(s.late && s.late_by_us >= 39_000, "{s:?}");
-    assert_eq!((clock.window, clock.len, clock.next, clock.delay_us()), (window, len, next, delay), "the window is unchanged");
+    assert_eq!(
+        (clock.window, clock.len, clock.next, clock.delay_us()),
+        (window, len, next, delay),
+        "the window is unchanged"
+    );
 }
 
 #[test]
 fn snap_takes_the_first_vsync_at_or_after() {
     assert_eq!(snap(1_000, 0, 16_667), (16_667, 1));
-    assert_eq!(snap(16_667, 0, 16_667), (16_667, 1), "on a vsync stays on it");
+    assert_eq!(
+        snap(16_667, 0, 16_667),
+        (16_667, 1),
+        "on a vsync stays on it"
+    );
     assert_eq!(snap(16_668, 0, 16_667), (33_334, 2));
     assert_eq!(snap(0, 0, 8_333), (0, 0));
     // An anchor in the future: indices are negative.
@@ -109,7 +144,11 @@ fn without_a_grid_the_schedule_is_unchanged() {
         assert_eq!(gridless.late, plain.late);
         assert_eq!(gridless.hold_us, plain.hold_us);
         assert_eq!(gridless.latency_us, plain.latency_us);
-        assert_eq!(a.delay_us(), b.delay_us(), "the delay is learned the same way");
+        assert_eq!(
+            a.delay_us(),
+            b.delay_us(),
+            "the delay is learned the same way"
+        );
     }
     assert_eq!((a.frames, a.late_frames), (b.frames, b.late_frames));
 }
@@ -117,7 +156,10 @@ fn without_a_grid_the_schedule_is_unchanged() {
 #[test]
 fn a_grid_learns_the_delay_of_a_lower_percentile() {
     let mut plain = PresentClock::default();
-    let mut lower = PresentClock::new(Settings { percentile: GRID_PERCENTILE, ..Settings::default() });
+    let mut lower = PresentClock::new(Settings {
+        percentile: GRID_PERCENTILE,
+        ..Settings::default()
+    });
     let mut on_grid = PresentClock::default();
     let mut noise = Lcg(11);
     for i in 0..1500 {
@@ -127,12 +169,22 @@ fn a_grid_learns_the_delay_of_a_lower_percentile() {
         lower.schedule(rtp(host), ready);
         on_grid.schedule_on_grid(rtp(host), ready, grid(16_667, 1_000));
     }
-    assert_eq!(on_grid.delay_us(), lower.delay_us(), "the same rule with the grid's percentile");
-    // Lateness is uniform over 8 ms (on the clocks' offset of 7 s and 20 ms of path): the 75th
-    // percentile is near 6 ms above the path, the 97th near 7.8 ms (a window of 128 frames is noisy).
+    assert_eq!(
+        on_grid.delay_us(),
+        lower.delay_us(),
+        "the same rule with the grid's percentile"
+    );
+    // Lateness is uniform over 8 ms (on the clocks' offset of 7 s and 20 ms of path): the 60th
+    // percentile is near 4.8 ms above the path, the 97th near 7.8 ms (a window of 128 frames is noisy).
     let (grid_delay, plain_delay) = (on_grid.delay_us().unwrap(), plain.delay_us().unwrap());
-    assert!(plain_delay - grid_delay > 1_000, "{plain_delay} against {grid_delay}");
-    assert!((grid_delay - 7_000_000 - 20_000 - 6_000 - 500).abs() < 700, "{grid_delay}");
+    assert!(
+        plain_delay - grid_delay > 1_000,
+        "{plain_delay} against {grid_delay}"
+    );
+    assert!(
+        (grid_delay - 7_000_000 - 20_000 - 4_800 - 250).abs() < 700,
+        "{grid_delay}"
+    );
 }
 
 #[test]
@@ -152,9 +204,15 @@ fn a_frame_that_is_only_scheduled_does_not_lift_the_grids_delay() {
         }
     }
     let (mixed_delay, grid_delay) = (mixed.delay_us().unwrap(), only_grid.delay_us().unwrap());
-    // Not the same frames, so not the same window; both are the 75th percentile, not the 97th.
-    assert!((mixed_delay - grid_delay).abs() < 700, "{mixed_delay} against {grid_delay}");
-    assert!((mixed_delay - 7_000_000 - 20_000 - 6_000 - 500).abs() < 700, "{mixed_delay}");
+    // Not the same frames, so not the same window; both are the 60th percentile, not the 97th.
+    assert!(
+        (mixed_delay - grid_delay).abs() < 700,
+        "{mixed_delay} against {grid_delay}"
+    );
+    assert!(
+        (mixed_delay - 7_000_000 - 20_000 - 4_800 - 250).abs() < 700,
+        "{mixed_delay}"
+    );
 }
 
 #[test]
@@ -166,7 +224,14 @@ fn a_grid_with_no_interval_keeps_the_plain_percentile() {
         let host = i * 11_111;
         let ready = (host + 20_000 + noise.next(8_000) + 7_000_000) as u64;
         plain.schedule(rtp(host), ready);
-        gridless.schedule_on_grid(rtp(host), ready, Grid { interval_us: 0, ..grid(0, 0) });
+        gridless.schedule_on_grid(
+            rtp(host),
+            ready,
+            Grid {
+                interval_us: 0,
+                ..grid(0, 0)
+            },
+        );
     }
     assert_eq!(plain.delay_us(), gridless.delay_us());
 }
@@ -193,19 +258,36 @@ fn an_even_game_lands_one_vsync_apart_on_a_matching_panel() {
     let steps = vsync_steps(settled, 16_667);
     // Frames are ready anywhere in a 6 ms window; the vsync they get is the panel's own.
     let exact = steps.iter().filter(|s| **s == 1).count();
-    assert!(exact * 100 >= steps.len() * 96, "{exact} of {} one vsync apart", steps.len());
-    assert!(settled.iter().all(|(_, s)| !s.shares_vsync || s.late), "no frame shares at equal rates");
+    assert!(
+        exact * 100 >= steps.len() * 96,
+        "{exact} of {} one vsync apart",
+        steps.len()
+    );
+    assert!(
+        settled.iter().all(|(_, s)| !s.shares_vsync || s.late),
+        "no frame shares at equal rates"
+    );
 }
 
 #[test]
 fn a_frame_is_never_held_past_the_vsync_it_would_have_had_by_more_than_one() {
     // Released at once, a frame is shown at the first vsync after it is ready. The scheduler
     // may use a later one only to keep the cadence, and at most one later.
-    for (fps, hz) in [(60, 60), (90, 90), (90, 120), (72, 120), (120, 120), (45, 90), (30, 60)] {
+    for (fps, hz) in [
+        (60, 60),
+        (90, 90),
+        (90, 120),
+        (72, 120),
+        (120, 120),
+        (45, 90),
+        (30, 60),
+    ] {
         let mut clock = PresentClock::default();
         let mut noise = Lcg(fps as u64 * 31 + hz as u64);
         let interval = 1_000_000 / hz;
-        let shown = run_grid(&mut clock, fps, hz, 1500, interval / 2, |_| noise.next(8_000));
+        let shown = run_grid(&mut clock, fps, hz, 1500, interval / 2, |_| {
+            noise.next(8_000)
+        });
         let mut worst = 0;
         for (ready, s) in &shown[150..] {
             let anchor = s.vsync_us as i64 - s.vsync_index * interval;
@@ -226,8 +308,15 @@ fn ninety_on_a_120_panel_follows_the_four_three_pattern() {
     // 120 / 90 = 4/3 vsyncs a frame: one in three intervals is two vsyncs long.
     let twos = steps.iter().filter(|s| **s == 2).count();
     let expected = steps.len() / 3;
-    assert!(twos.abs_diff(expected) <= 2, "{twos} long intervals of {}", steps.len());
-    assert!(shown[200..].iter().all(|(_, s)| !s.shares_vsync), "no frame is lost");
+    assert!(
+        twos.abs_diff(expected) <= 2,
+        "{twos} long intervals of {}",
+        steps.len()
+    );
+    assert!(
+        shown[200..].iter().all(|(_, s)| !s.shares_vsync),
+        "no frame is lost"
+    );
 }
 
 #[test]
@@ -237,23 +326,46 @@ fn content_faster_than_the_panel_shares_vsyncs_and_says_so() {
     let settled = &shown[200..];
     let shared = settled.iter().filter(|(_, s)| s.shares_vsync).count();
     // 30 of every 90 frames cannot be shown.
-    assert!(shared.abs_diff(settled.len() / 3) <= settled.len() / 20, "{shared} of {}", settled.len());
+    assert!(
+        shared.abs_diff(settled.len() / 3) <= settled.len() / 20,
+        "{shared} of {}",
+        settled.len()
+    );
     // The cadence does not run behind for good: a frame waits for at most two vsyncs.
-    let longest = settled.iter().map(|(ready, s)| s.vsync_us as i64 - ready).max().unwrap();
-    assert!(longest <= 2 * 16_667, "a frame waited {longest} us for its vsync");
+    let longest = settled
+        .iter()
+        .map(|(ready, s)| s.vsync_us as i64 - ready)
+        .max()
+        .unwrap();
+    assert!(
+        longest <= 2 * 16_667,
+        "a frame waited {longest} us for its vsync"
+    );
 }
 
 #[test]
 fn a_frame_ready_inside_the_lead_is_released_at_once() {
     let mut clock = PresentClock::default();
-    let g = Grid { anchor_us: 1_000_000, interval_us: 16_667, lead_us: 4_000, slack_us: 0 };
+    let g = Grid {
+        anchor_us: 1_000_000,
+        interval_us: 16_667,
+        lead_us: 4_000,
+        slack_us: 0,
+    };
     // Ready 1 ms before the vsync at 1_016_667: inside the 4 ms lead, so no wait.
     let s = clock.schedule_on_grid(rtp(0), 1_015_667, g);
     assert_eq!(s.vsync_us, 1_016_667);
     assert_eq!(s.release_us, 1_015_667);
     assert_eq!(s.hold_us, 0);
     // Ready 10 ms before the next one: released 4 ms before that vsync.
-    let s = clock.schedule_on_grid(rtp(1_000), 1_023_000, Grid { anchor_us: 1_016_667, ..g });
+    let s = clock.schedule_on_grid(
+        rtp(1_000),
+        1_023_000,
+        Grid {
+            anchor_us: 1_016_667,
+            ..g
+        },
+    );
     assert_eq!(s.vsync_us, 1_033_334);
     assert_eq!(s.release_us, 1_033_334 - 4_000);
     assert_eq!(s.hold_us, 1_033_334 - 4_000 - 1_023_000);
@@ -287,7 +399,11 @@ fn brief_keyframe_spikes_do_not_lift_the_grids_delay() {
     let g = grid(8_333, 0);
     for _ in 0..300 {
         host += 8_333;
-        clock.schedule_on_grid(rtp(host), (host + 20_000 + noise.next(500) + 9_000_000) as u64, g);
+        clock.schedule_on_grid(
+            rtp(host),
+            (host + 20_000 + noise.next(500) + 9_000_000) as u64,
+            g,
+        );
     }
     let settled = clock.delay_us().unwrap();
     for _ in 0..2 {
@@ -298,7 +414,7 @@ fn brief_keyframe_spikes_do_not_lift_the_grids_delay() {
     let after_spikes = clock.delay_us().unwrap();
     assert!(
         (after_spikes - settled).abs() <= 100,
-        "128-sample p75 ignores 2-frame keyframe spikes: {settled} -> {after_spikes}"
+        "128-sample p60 ignores 2-frame keyframe spikes: {settled} -> {after_spikes}"
     );
 }
 
@@ -391,7 +507,10 @@ fn a_new_rate_is_reported_only_after_it_holds() {
     assert!(clock.content_rate_mhz().unwrap().abs_diff(90_000) <= 50);
     // The game drops to 30 fps: at first the old rate stays reported.
     host = feed(&mut clock, host, 30_000, 1);
-    assert!(clock.content_rate_mhz().unwrap().abs_diff(90_000) <= 50, "not yet");
+    assert!(
+        clock.content_rate_mhz().unwrap().abs_diff(90_000) <= 50,
+        "not yet"
+    );
     feed(&mut clock, host, 30_000, 3);
     let rate = clock.content_rate_mhz().unwrap();
     assert!(rate.abs_diff(30_000) <= 50, "{rate}");
@@ -414,7 +533,10 @@ fn a_pause_keeps_the_rate_until_the_new_one_holds() {
     let host = feed(&mut clock, 0, 60_000, 3);
     // A 5 s pause, then 120 fps.
     let end = feed(&mut clock, host + 5_000_000, 120_000, 1);
-    assert!(clock.content_rate_mhz().unwrap().abs_diff(60_000) <= 100, "kept until the new rate holds");
+    assert!(
+        clock.content_rate_mhz().unwrap().abs_diff(60_000) <= 100,
+        "kept until the new rate holds"
+    );
     feed(&mut clock, end, 120_000, 3);
     assert!(clock.content_rate_mhz().unwrap().abs_diff(120_000) <= 200);
     clock.reset();
@@ -431,7 +553,11 @@ fn a_rate_the_game_leaves_without_settling_is_withdrawn() {
         host = feed(&mut clock, host, 90_000, 1);
         host = feed(&mut clock, host, 120_000, 1);
     }
-    assert_eq!(clock.content_rate_mhz(), None, "unsteady content has no rate");
+    assert_eq!(
+        clock.content_rate_mhz(),
+        None,
+        "unsteady content has no rate"
+    );
     // It settles: the new rate is reported again after it holds.
     feed(&mut clock, host, 90_000, 4);
     assert!(clock.content_rate_mhz().unwrap().abs_diff(90_000) <= 100);
@@ -465,7 +591,10 @@ fn the_content_rate_survives_rtp_wrap_and_counts_a_repeated_stamp_once() {
 /// Returns the settled frames' hold, how many vsyncs past their first possible one they went,
 /// and whether they shared a vsync.
 fn sixty_fps_on(interval_us: i64) -> Vec<(i64, i64, bool)> {
-    let mut clock = PresentClock::new(Settings { min_interval_us: interval_us, ..Settings::default() });
+    let mut clock = PresentClock::new(Settings {
+        min_interval_us: interval_us,
+        ..Settings::default()
+    });
     let mut noise = Lcg(11);
     let period = 16_667;
     (0..6_000i64)
@@ -473,7 +602,10 @@ fn sixty_fps_on(interval_us: i64) -> Vec<(i64, i64, bool)> {
             let host = (i + 1) * period + noise.next(2_000) - 1_000;
             let ready = host + 20_000 + noise.next(6_000) + 5_000_000;
             let anchor = nearest_anchor(interval_us, 3_333, ready, noise.next(21) - 10);
-            let g = Grid { slack_us: interval_us / 2, ..grid(interval_us, anchor) };
+            let g = Grid {
+                slack_us: interval_us / 2,
+                ..grid(interval_us, anchor)
+            };
             let s = clock.schedule_on_grid(rtp(host), ready as u64, g);
             let first = snap(ready, anchor, interval_us).1;
             (s.hold_us, s.vsync_index - first, s.shares_vsync)
@@ -493,13 +625,21 @@ fn a_panel_a_little_off_the_stream_rate_neither_builds_up_a_hold_nor_drops_frame
     for interval in [16_600, 16_650, 16_666, 16_675, 16_683, 16_700] {
         let frames = sixty_fps_on(interval);
         let worst = frames.iter().map(|f| f.1).max().unwrap();
-        assert!(worst <= 1, "{interval} us: a frame went {worst} vsyncs past its first");
+        assert!(
+            worst <= 1,
+            "{interval} us: a frame went {worst} vsyncs past its first"
+        );
         let mean = frames.iter().map(|f| f.0).sum::<i64>() / frames.len() as i64;
         assert!(mean < interval / 2, "{interval} us: average hold {mean} us");
         // A stream faster than the panel must lose one frame per refresh it gains (one in
-        // 500 at 0.2%); one slower loses none.
+        // 500 at 0.2%); the 250 us margin lets rounding shares reach about one in 180 (25 at
+        // 0.1-0.2% off), not the 3% the display interval floor used to drop.
         let shared = frames.iter().filter(|f| f.2).count();
-        assert!(shared * 400 <= frames.len(), "{interval} us: {shared} of {} shared", frames.len());
+        assert!(
+            shared * 180 <= frames.len(),
+            "{interval} us: {shared} of {} shared",
+            frames.len()
+        );
     }
 }
 
@@ -514,9 +654,16 @@ fn the_display_floor_does_not_change_a_matching_panel() {
             let host = (i + 1) * 16_667 + noise.next(2_000) - 1_000;
             let ready = host + 20_000 + noise.next(6_000) + 5_000_000;
             let anchor = nearest_anchor(16_666, 3_333, ready, noise.next(21) - 10);
-            let g = Grid { slack_us: 8_333, ..grid(16_666, anchor) };
+            let g = Grid {
+                slack_us: 8_333,
+                ..grid(16_666, anchor)
+            };
             let s = clock.schedule_on_grid(rtp(host), ready as u64, g);
-            (s.hold_us, s.vsync_index - snap(ready, anchor, 16_666).1, s.shares_vsync)
+            (
+                s.hold_us,
+                s.vsync_index - snap(ready, anchor, 16_666).1,
+                s.shares_vsync,
+            )
         })
         .skip(1_200)
         .collect();

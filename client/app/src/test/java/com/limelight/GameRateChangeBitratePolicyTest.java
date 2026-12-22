@@ -264,6 +264,7 @@ public class GameRateChangeBitratePolicyTest {
 
     @Test
     public void aTakeoverThePcRefusedOrNeverAnsweredIsNotKept() {
+        h.prefs.disableWarnings = false;
         h.prefs.keepBitrate = true;
         h.prefs.enablePerfOverlay = false;
         h.startStream(h.recording());

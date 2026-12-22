@@ -4,7 +4,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use nightjar_core::control::ClientMessage;
@@ -96,6 +96,56 @@ impl CaptureLatencyState {
     }
 }
 
+/// Serializes phase-lock report collection, dispatch, reset, and explicit VRR/ARR release so a
+/// concurrent flush can never transmit an obsolete report after `Report::RELEASE`. Locked before
+/// `ENGINE.session` when both are held (same lock order as `clipboard`).
+#[derive(Default)]
+struct PhaseLockState {
+    reports: PhaseLockReports,
+    reported: bool,
+}
+
+impl PhaseLockState {
+    fn reset(&mut self) {
+        self.reports.reset();
+    }
+
+    fn clear_all(&mut self) {
+        self.reports.reset();
+        self.reported = false;
+    }
+
+    fn flush_with(&mut self, now_ms: u64, mut send_fn: impl FnMut(ClientMessage) -> bool) -> bool {
+        let Some(report) = self.reports.take(now_ms) else {
+            return false;
+        };
+        if send_fn(ClientMessage::PhaseLockReport(report)) {
+            self.reported = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn release_with(
+        &mut self,
+        supported: bool,
+        mut send_fn: impl FnMut(ClientMessage) -> bool,
+    ) -> bool {
+        self.reports.reset();
+        if supported
+            && self.reported
+            && send_fn(ClientMessage::PhaseLockReport(
+                rubylight_protocol::phase_lock::Report::RELEASE,
+            ))
+        {
+            self.reported = false;
+            return true;
+        }
+        false
+    }
+}
+
 struct Engine {
     /// Held only for one short call (a query, a send, microphone). Stop takes the session out
     /// before tearing it down, so callbacks that query it while threads join cannot deadlock.
@@ -107,8 +157,15 @@ struct Engine {
     input: RwLock<Option<(u64, InputHandle)>>,
     sessions: AtomicU64,
     active_session_id: AtomicU64,
+    /// Bumped by every [`stop`]; a start captures it on entry and refuses to publish when
+    /// it moved, so a stop that landed during the handshake cannot be overwritten by the
+    /// publish that follows it.
+    stop_generation: AtomicU64,
+    /// Held across a publish (and across `stop`'s clear), so generation check, input,
+    /// session and active id move together with stop's clear — never interleaved.
+    publish: Mutex<()>,
     interrupt: Mutex<Interrupt>,
-    phase_lock: Mutex<PhaseLockReports>,
+    phase_lock: Mutex<PhaseLockState>,
     phase_lock_lead_us: AtomicI32,
     microphone: Mutex<Option<Microphone>>,
     microphone_state: AtomicI32,
@@ -120,9 +177,9 @@ struct Engine {
     /// The session's video gauges, for the decoder's own calls: MediaCodec's submit runs on the
     /// receive thread under the receiver's lock, so it must not take `session` (another thread
     /// may hold it while it waits for that lock). Never held across another lock.
-    video_gauges: Mutex<Option<VideoGauges>>,
+    video_gauges: RwLock<Option<VideoGauges>>,
     /// Lock-free audio backlog gauge, mirrored with `video_gauges` so per-packet queries skip `session`.
-    audio_gauges: Mutex<Option<AudioGauges>>,
+    audio_gauges: RwLock<Option<AudioGauges>>,
     /// The control message types the host announced, set by the handshake before the video
     /// renderer starts. The session is stored only after every stage ran, and the renderer's
     /// `start` already asks what the host supports (to run the clock sync for the timing CSV).
@@ -145,8 +202,13 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| Engine {
     input: RwLock::new(None),
     sessions: AtomicU64::new(0),
     active_session_id: AtomicU64::new(0),
+    stop_generation: AtomicU64::new(0),
+    publish: Mutex::new(()),
     interrupt: Mutex::new(Interrupt::default()),
-    phase_lock: Mutex::new(PhaseLockReports::default()),
+    phase_lock: Mutex::new(PhaseLockState {
+        reports: PhaseLockReports::default(),
+        reported: false,
+    }),
     phase_lock_lead_us: AtomicI32::new(i32::MIN),
     microphone: Mutex::new(None),
     microphone_state: AtomicI32::new(MIC_STATE_OFF),
@@ -159,8 +221,8 @@ static ENGINE: LazyLock<Engine> = LazyLock::new(|| Engine {
         recent_captures: VecDeque::new(),
         last_clock_sync_probe_us: 0,
     }),
-    video_gauges: Mutex::new(None),
-    audio_gauges: Mutex::new(None),
+    video_gauges: RwLock::new(None),
+    audio_gauges: RwLock::new(None),
     host_messages: Mutex::new(Vec::new()),
     phase_lock_supported: AtomicBool::new(false),
     host_packed444_modes: AtomicI32::new(-1),
@@ -187,10 +249,7 @@ pub fn with_session<R>(default: R, f: impl FnOnce(&Session) -> R) -> R {
 
 /// Runs `f` on the running session's input queue under a shared read lock without taking
 /// `ENGINE.session`, or returns `default` without an active stream.
-pub fn with_input<R>(
-    default: R,
-    f: impl FnOnce(&mut nightjar_core::input::InputQueue) -> R,
-) -> R {
+pub fn with_input<R>(default: R, f: impl FnOnce(&mut nightjar_core::input::InputQueue) -> R) -> R {
     let guard = ENGINE.input.read().unwrap_or_else(|p| p.into_inner());
     match guard.as_ref() {
         Some((_, handle)) => handle.input(f),
@@ -228,6 +287,10 @@ pub struct StartParams {
     pub codec_direct: bool,
     /// The host takes controller identities and the C button (`ControllerIdentityVersion`).
     pub controller_identity: bool,
+    /// The host takes pen barrel roll (`PenBarrelRollVersion`, serverinfo).
+    /// The queue sends a roll only when the DESCRIBE offer agrees too
+    /// (`outcome.host_pen_barrel_roll`), as on desktop.
+    pub pen_barrel_roll: bool,
 }
 
 /// Builds the stream as `callbacks.c` fills STREAM_CONFIGURATION.
@@ -277,7 +340,10 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
     // A stream still stored here was never stopped; stop it first like a new C start would
     // find a stopped core.
     stop();
-    *lock(&ENGINE.phase_lock) = PhaseLockReports::default();
+    // Captured after that stop: any stop from here on bumps the generation, and the
+    // publish below refuses (and stops the just-started session) when it moved.
+    let start_generation = ENGINE.stop_generation.load(Ordering::SeqCst);
+    lock(&ENGINE.phase_lock).clear_all();
     ENGINE.phase_lock_lead_us.store(i32::MIN, Ordering::SeqCst);
     *lock(&ENGINE.microphone) = None;
     ENGINE
@@ -305,7 +371,11 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
 
     let microphone_requested = params.config.stream.microphone;
     let controller_identity = params.controller_identity;
+    let pen_barrel_roll = params.pen_barrel_roll;
     let audio_passthrough = params.config.stream.audio_passthrough;
+    // Bound right after the session starts, so per-packet audio reads take the session's
+    // lock-free gauge instead of `ENGINE.audio_gauges`.
+    let audio_gauges_slot = Arc::new(OnceLock::new());
     let id = ENGINE.sessions.fetch_add(1, Ordering::SeqCst) + 1;
     let events = Arc::new(Events::new(Arc::clone(&bridge), id));
     platform::info(&format!(
@@ -324,7 +394,11 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
             params.early_records,
             params.codec_direct,
         )),
-        Box::new(Audio::new(Arc::clone(&bridge), audio_passthrough)),
+        Box::new(Audio::new(
+            Arc::clone(&bridge),
+            audio_passthrough,
+            Arc::clone(&audio_gauges_slot),
+        )),
         events.clone(),
         &interrupt,
     ) {
@@ -346,15 +420,18 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
         }
     };
 
+    let gauges = session.audio_gauges();
+    let _ = audio_gauges_slot.set(gauges.clone());
     let outcome = session.outcome();
     let query_quick_suspend = should_query_quick_suspend(&outcome.host_control_messages);
     platform::info(&format!(
-        "Stream negotiated: format=0x{:x} {}x{} packet={} encryption=0x{:x} control messages {:x?}",
+        "Stream negotiated: format=0x{:x} {}x{} packet={} encryption=0x{:x} wifi_keepawake_ms={} control messages {:x?}",
         outcome.negotiated_video_format,
         outcome.config.width,
         outcome.config.height,
         outcome.config.packet_size,
         outcome.encryption_enabled,
+        outcome.wifi_keepawake_ms,
         outcome.host_control_messages
     ));
     let microphone_state = match outcome.microphone {
@@ -387,12 +464,44 @@ pub fn start(bridge: Arc<Bridge>, params: StartParams) -> i32 {
         .store(microphone_state, Ordering::SeqCst);
     // Before the session is published: no controller arrives before the queue knows.
     session.input(|q| q.set_controller_identity(controller_identity));
+    // Both gates, as on desktop: serverinfo's `PenBarrelRollVersion` (passed
+    // in `StartParams`) and the DESCRIBE host capability from the handshake.
+    // Android pens carry no roll axis today (`jni_input` sends
+    // `ROLL_UNKNOWN`), so this wires the capability without sending rolls.
+    session.input(|q| q.set_pen_barrel_roll(pen_barrel_roll && outcome.host_pen_barrel_roll));
     let input_handle = session.input_handle();
-    *lock(&ENGINE.video_gauges) = session.video_gauges();
-    *lock(&ENGINE.audio_gauges) = Some(session.audio_gauges());
-    *ENGINE.input.write().unwrap_or_else(|p| p.into_inner()) = Some((id, input_handle));
-    *lock(&ENGINE.session) = Some((id, session));
-    ENGINE.active_session_id.store(id, Ordering::SeqCst);
+    *ENGINE
+        .video_gauges
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = session.video_gauges();
+    *ENGINE
+        .audio_gauges
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = Some(gauges);
+    // One publish, under the lock `stop` clears under: `stop` either lands wholly before
+    // this (the generation moved, and the just-started session is stopped here instead
+    // of being orphaned live) or wholly after it (and takes this session out itself).
+    let replaced = {
+        let publish = lock(&ENGINE.publish);
+        if ENGINE.stop_generation.load(Ordering::SeqCst) != start_generation {
+            drop(publish);
+            platform::warn(
+                "Stream start finished after stop landed; stopping the just-started \
+                 session instead of publishing it",
+            );
+            session.stop();
+            crate::frame_warp::end();
+            return -1;
+        }
+        *ENGINE.input.write().unwrap_or_else(|p| p.into_inner()) = Some((id, input_handle));
+        let replaced = lock(&ENGINE.session).replace((id, session));
+        ENGINE.active_session_id.store(id, Ordering::SeqCst);
+        replaced
+    };
+    if let Some((old_id, old_session)) = replaced {
+        crate::usb::end(old_id);
+        old_session.stop();
+    }
     crate::frame_warp::after_start();
     if events.started.load(Ordering::SeqCst) {
         bridge.post(bridge.m.connection_started, &[]);
@@ -417,11 +526,24 @@ pub(crate) fn is_current_session(session_id: u64) -> bool {
 
 /// `LiStopConnection`.
 pub fn stop() {
-    ENGINE.active_session_id.store(0, Ordering::SeqCst);
-    *ENGINE.input.write().unwrap_or_else(|p| p.into_inner()) = None;
-    let session = lock(&ENGINE.session).take();
-    *lock(&ENGINE.video_gauges) = None;
-    *lock(&ENGINE.audio_gauges) = None;
+    // Bumped before the publish lock: a start holding it publishes first and this stop
+    // then takes that session out; a start that reaches it afterwards sees the moved
+    // generation and stops its own session instead of publishing.
+    ENGINE.stop_generation.fetch_add(1, Ordering::SeqCst);
+    let session = {
+        let _publish = lock(&ENGINE.publish);
+        ENGINE.active_session_id.store(0, Ordering::SeqCst);
+        *ENGINE.input.write().unwrap_or_else(|p| p.into_inner()) = None;
+        lock(&ENGINE.session).take()
+    };
+    *ENGINE
+        .video_gauges
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = None;
+    *ENGINE
+        .audio_gauges
+        .write()
+        .unwrap_or_else(|p| p.into_inner()) = None;
     *lock(&ENGINE.clipboard) = None;
     set_host_messages(&[]);
     crate::frame_warp::end();
@@ -513,21 +635,30 @@ pub fn report_frame_slack(slack_ns: i64, period_ns: i64) -> bool {
     if !ENGINE.phase_lock_supported.load(Ordering::SeqCst) {
         return false;
     }
-    let mut reports = lock(&ENGINE.phase_lock);
-    let ready = reports.push(slack_ns, period_ns, now_ms());
-    if ready {
-        ENGINE
-            .phase_lock_lead_us
-            .store(reports.lead_us(), Ordering::SeqCst);
+    let mut state = lock(&ENGINE.phase_lock);
+    let ready = state.reports.push(slack_ns, period_ns, now_ms());
+    let lead = state.reports.lead_us();
+    if ready || lead == i32::MIN {
+        ENGINE.phase_lock_lead_us.store(lead, Ordering::SeqCst);
     }
     ready
 }
 
+pub fn reset_phase_lock() {
+    lock(&ENGINE.phase_lock).reset();
+    ENGINE.phase_lock_lead_us.store(i32::MIN, Ordering::SeqCst);
+}
+
+pub fn release_phase_lock() {
+    let mut state = lock(&ENGINE.phase_lock);
+    ENGINE.phase_lock_lead_us.store(i32::MIN, Ordering::SeqCst);
+    let supported = ENGINE.phase_lock_supported.load(Ordering::SeqCst);
+    state.release_with(supported, send);
+}
+
 pub fn flush_phase_lock_report() {
-    let report = lock(&ENGINE.phase_lock).take(now_ms());
-    if let Some(report) = report {
-        send(ClientMessage::PhaseLockReport(report));
-    }
+    let mut state = lock(&ENGINE.phase_lock);
+    state.flush_with(now_ms(), send);
 }
 
 pub fn phase_lock_lead_us() -> i32 {
@@ -618,7 +749,10 @@ pub fn decode_queue_len() -> usize {
 
 /// Milliseconds of audio queued for the renderer, read without taking `ENGINE.session`.
 pub fn pending_audio_ms() -> u32 {
-    lock(&ENGINE.audio_gauges)
+    ENGINE
+        .audio_gauges
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
         .as_ref()
         .map_or(0, |g| g.pending_audio_ms())
 }
@@ -630,7 +764,12 @@ pub fn decoder_drops() -> u64 {
 }
 
 fn video_gauges<R>(default: R, f: impl FnOnce(&VideoGauges) -> R) -> R {
-    lock(&ENGINE.video_gauges).as_ref().map_or(default, f)
+    ENGINE
+        .video_gauges
+        .read()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_ref()
+        .map_or(default, f)
 }
 
 pub fn present_clock_schedule(rtp: u32, ready_us: u64) -> Option<Schedule> {
@@ -833,8 +972,7 @@ pub fn record_frame_capture_host_us(
 /// Sends a clock-sync (`0x5537`) or capture-clock (`0x5510`) probe if one is due.
 pub fn tick_capture_clock_probe() -> bool {
     let now_us = platform::monotonic_us();
-    let supports_clock_sync =
-        host_supports(rubylight_protocol::control::CLOCK_SYNC_MESSAGE_TYPE);
+    let supports_clock_sync = host_supports(rubylight_protocol::control::CLOCK_SYNC_MESSAGE_TYPE);
     if supports_clock_sync {
         let should_send = {
             let mut state = lock(&ENGINE.capture_latency);
@@ -876,9 +1014,12 @@ pub fn capture_latency_record_submit(frame_number: u32, submit_us: u64) {
     let Some(estimate) = state.clock.estimate(now_us, host_capture_us) else {
         return;
     };
-    state
-        .tracker
-        .record_submit(Some(u64::from(frame_number)), submit_us, host_capture_us, estimate);
+    state.tracker.record_submit(
+        Some(u64::from(frame_number)),
+        submit_us,
+        host_capture_us,
+        estimate,
+    );
 }
 
 /// Records display confirmation for `frame_number` at `display_us` (`CLOCK_MONOTONIC` microseconds).

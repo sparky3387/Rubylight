@@ -645,6 +645,41 @@ fn a_full_queue_drops_new_transitions_but_still_merges() {
 }
 
 #[test]
+fn enqueue_preserves_same_controller_order_across_trackpad_touch() {
+    let mut events = VecDeque::new();
+    let touch_up = |id| Event::ControllerTouch {
+        id,
+        event: 2,
+        touchpad: 1,
+        pointer: 1,
+        x: 0.6,
+        y: 0.5,
+        pressure: 0.0,
+    };
+    assert!(enqueue(&mut events, state(0, 0b11, 0, 4000)));
+    assert!(enqueue(&mut events, touch_up(0)));
+    assert!(enqueue(&mut events, state(0, 0b11, 0, 6000)));
+    assert_eq!(
+        events,
+        VecDeque::from([
+            state(0, 0b11, 0, 4000),
+            touch_up(0),
+            state(0, 0b11, 0, 6000)
+        ])
+    );
+
+    // Another controller's touch does not block controller 0 coalescing.
+    let mut other = VecDeque::new();
+    assert!(enqueue(&mut other, state(0, 0b11, 0, 4000)));
+    assert!(enqueue(&mut other, touch_up(1)));
+    assert!(enqueue(&mut other, state(0, 0b11, 0, 6000)));
+    assert_eq!(
+        other,
+        VecDeque::from([state(0, 0b11, 0, 6000), touch_up(1)])
+    );
+}
+
+#[test]
 fn idle_reports_fast_path_skips_mutexes_and_audio_input_wakes_outside_poll_interval() {
     let gate = Arc::new(Gate::default());
     gate.open();

@@ -4,7 +4,7 @@
   import Button from '../Button.svelte';
   import Panel from '../Panel.svelte';
   import { api } from '../../lib/api';
-  import { confirm, failed, notify } from '../../lib/feedback.svelte';
+  import { confirm, failed } from '../../lib/feedback.svelte';
   import { backAfterRestart, confirmRestart } from './host';
 
   let phase = $state<'running' | 'restarting' | 'late' | 'stopped'>('running');
@@ -31,7 +31,6 @@
     action = null;
     if (back) {
       phase = 'running';
-      notify('Rubylight restarted.', 'ok');
     } else if (alive) {
       phase = 'late';
     }

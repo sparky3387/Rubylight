@@ -29,7 +29,7 @@ concurrency:
 
 jobs:
   mirror:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push'
+    if: github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -74,10 +74,25 @@ jobs:
           }
           if ! check nightjar-android.yml client ':!client/*.md' ':!client/docs' ':!client/fastlane' ':!client/store-assets' \
             ':!client/LICENSE.txt' ':!client/.github' .config/nextest.toml .github/workflows/nightjar-android.yml || \
-             ! check nightjar-macos.yml client/protocol client/scripts client/packaging/homebrew client/app/build.gradle client/app/src/main/assets \
-            client/app/src/main/res .config/nextest.toml .github/workflows/nightjar-macos.yml || \
-             ! check nightjar-ios.yml client/protocol client/scripts client/app/build.gradle client/app/src/main/assets \
-            client/app/src/main/res .github/workflows/nightjar-ios.yml; then
+             ! check nightjar-macos.yml client/protocol client/scripts client/packaging/homebrew client/app/build.gradle \
+            client/app/src/main/assets/pyrowave_notices.txt client/app/src/main/assets/NOTICE-FSR1.txt \
+            client/app/src/main/assets/NOTICE-SGSR1.txt client/app/src/main/assets/bench \
+            client/app/src/main/assets/packed444 client/app/src/main/jni/pyrowave-renderer/patches \
+            client/app/src/main/java/com/limelight/binding/video/FrameLatencyStats.java \
+            ':(glob)client/app/src/main/res/values*/strings.xml' \
+            ':(glob)client/app/src/main/res/values*/strings_stream_menu.xml' \
+            ':(glob)client/app/src/main/res/values*/strings_stream_hotkeys.xml' \
+            client/app/src/main/res/values/settings_tiers.xml client/app/src/main/res/values/arrays.xml \
+            client/app/src/main/res/values/quick_suspend.xml client/app/src/main/res/values/stream_menu_buttons.xml \
+            client/app/src/main/res/values/launch_curtain.xml \
+            client/app/src/main/res/xml/preferences.xml \
+            client/app/src/debug/assets/demo/art client/app/src/debug/java/com/limelight/demo/DemoConsole.java \
+            client/app/src/test/resources/protocol rust/codec-patches/pyrowave .config/nextest.toml \
+            .github/workflows/nightjar-macos.yml || \
+             ! check nightjar-ios.yml client/protocol client/scripts client/app/build.gradle \
+            client/app/src/main/assets/pyrowave_notices.txt client/app/src/main/assets/NOTICE-FSR1.txt \
+            client/app/src/main/assets/NOTICE-SGSR1.txt client/app/src/main/assets/bench \
+            .github/workflows/nightjar-ios.yml; then
             exit 0
           fi
       - if: steps.gate.outputs.skip != 'true'

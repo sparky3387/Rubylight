@@ -4,29 +4,25 @@
 //! `cargo test -p nightjar-desktop -- --ignored --test-threads=1 stream::pyrowave::gpu_tests`.
 
 use std::path::PathBuf;
-use std::ptr;
-use std::sync::{Mutex, MutexGuard};
 
-use nightjar_core::sdp::{VIDEO_FORMAT_PYROWAVE, VIDEO_FORMAT_PYROWAVE_444, VIDEO_FORMAT_PYROWAVE_MAIN10, VIDEO_FORMAT_PYROWAVE_MAIN10_444};
 use nightjar_core::session::VideoSetup;
 use sdl3_sys::everything::*;
-use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
+use windows::core::Interface;
 
+use super::tests::gpu_common::{
+    self, Case, bounds, cases, compare, decoded, encode, gpu_lock, setup,
+};
 use super::*;
 use crate::stream::pipeline::Decoded;
 use crate::stream::present::VideoTexture;
-use crate::stream::pyrowave_sdk::{Api, DLL_NAME};
-
-static GPU: Mutex<()> = Mutex::new(());
-
-fn gpu_lock() -> MutexGuard<'static, ()> {
-    GPU.lock().unwrap_or_else(|e| e.into_inner())
-}
+use crate::stream::pyrowave_sdk::Api;
 
 fn sdk() -> std::sync::Arc<Api> {
-    let dir = std::env::var_os("NIGHTJAR_PYROWAVE_SDK").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\src\butterpollo-release\nj-pyrowave-sdk"));
-    Api::load_from(&dir.join(DLL_NAME)).unwrap_or_else(|e| panic!("{e}\nbuild it with scripts/build-pyrowave-sdk.ps1"))
+    gpu_common::load_sdk(
+        PathBuf::from(r"C:\src\butterpollo-release\nj-pyrowave-sdk"),
+        "scripts/build-pyrowave-sdk.ps1",
+    )
 }
 
 /// A hidden Direct3D 11 renderer, the presenter's own kind of device.
@@ -42,7 +38,8 @@ impl Rig {
             assert!(SDL_Init(SDL_INIT_VIDEO), "{}", crate::sdl::error());
             SDL_SetHint(SDL_HINT_RENDER_DRIVER, c"direct3d11".as_ptr());
             SDL_SetHint(SDL_HINT_RENDER_DIRECT3D_THREADSAFE, c"1".as_ptr());
-            let window = SDL_CreateWindow(c"PyroWave GPU decode".as_ptr(), 640, 360, SDL_WINDOW_HIDDEN);
+            let window =
+                SDL_CreateWindow(c"PyroWave GPU decode".as_ptr(), 640, 360, SDL_WINDOW_HIDDEN);
             let renderer = crate::sdl::create_renderer(window, true);
             assert!(!renderer.is_null(), "{}", crate::sdl::error());
             Self { window, renderer }
@@ -50,92 +47,42 @@ impl Rig {
     }
 
     fn device(&self) -> ID3D11Device {
-        let raw = crate::sdl::renderer_pointer(self.renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
+        let raw =
+            crate::sdl::renderer_pointer(self.renderer, SDL_PROP_RENDERER_D3D11_DEVICE_POINTER);
         // SAFETY: The renderer's live device, cloned (AddRef) here.
-        unsafe { ID3D11Device::from_raw_borrowed(&raw) }.expect("the renderer has a Direct3D 11 device").clone()
+        unsafe { ID3D11Device::from_raw_borrowed(&raw) }
+            .expect("the renderer has a Direct3D 11 device")
+            .clone()
     }
 }
 
 impl Drop for Rig {
     fn drop(&mut self) {
         // SAFETY: Objects made in `new`.
-        unsafe { SDL_DestroyRenderer(self.renderer); SDL_DestroyWindow(self.window); SDL_Quit(); }
+        unsafe {
+            SDL_DestroyRenderer(self.renderer);
+            SDL_DestroyWindow(self.window);
+            SDL_Quit();
+        }
     }
 }
 
-struct Case {
-    bin: &'static [u8],
-    width: usize,
-    height: usize,
-    full: bool,
-    ten: bool,
-}
-
-fn cases() -> [Case; 4] {
-    let c = |bin, width, height, full, ten| Case { bin, width, height, full, ten };
-    [
-        c(&include_bytes!("../../../tests/fixtures/pyrowave-420-8.bin")[..], 132, 98, false, false),
-        c(&include_bytes!("../../../tests/fixtures/pyrowave-420-10.bin")[..], 132, 98, false, true),
-        c(&include_bytes!("../../../tests/fixtures/pyrowave-444-8.bin")[..], 131, 97, true, false),
-        c(&include_bytes!("../../../tests/fixtures/pyrowave-444-10.bin")[..], 131, 97, true, true),
-    ]
-}
-
-fn setup(width: usize, height: usize, full: bool, ten: bool, range: i32) -> VideoSetup {
-    let format = match (full, ten) {
-        (false, false) => VIDEO_FORMAT_PYROWAVE,
-        (true, false) => VIDEO_FORMAT_PYROWAVE_444,
-        (false, true) => VIDEO_FORMAT_PYROWAVE_MAIN10,
-        (true, true) => VIDEO_FORMAT_PYROWAVE_MAIN10_444,
-    };
-    VideoSetup { format, width: width as i32, height: height as i32, fps: 60, chroma_packing: 0, logical_width: width as i32, logical_height: height as i32, color_space: 1, color_range: range }
-}
-
-fn decoded(output: Output, setup: VideoSetup) -> Decoded {
-    Decoded { picture: output.picture, setup, rtp: 0, number: 0, receive_us: 0, enqueue_us: 0, input_us: 0, ready_us: 0, host_latency: 0, capture_start_host_us: 0, early: 0, first_block_us: 0, visible: None }
-}
-
 fn gpu_decoder(rig: &Rig, case: &Case, slots: usize) -> Pyrowave {
-    let config = GpuConfig { width: case.width as u32, height: case.height as u32, chroma444: case.full, ten_bit: case.ten, slots };
-    let decoder = GpuDecoder::with_api(sdk(), &rig.device(), config).unwrap_or_else(|e| panic!("GPU decoder: {e}"));
+    let config = GpuConfig {
+        width: case.width as u32,
+        height: case.height as u32,
+        chroma444: case.full,
+        ten_bit: case.ten,
+        slots,
+    };
+    let decoder = GpuDecoder::with_api(sdk(), &rig.device(), config)
+        .unwrap_or_else(|e| panic!("GPU decoder: {e}"));
     Pyrowave::Gpu(Box::new(GpuStream::with_decoder(decoder)))
 }
 
 /// Uploads `decoded` the way the presenter does and reads the texture back as RGBA32F.
 fn present(rig: &Rig, texture: &mut VideoTexture, decoded: &Decoded) -> Vec<f32> {
-    assert!(texture.upload(rig.renderer, decoded), "upload failed: {:?} {}", texture.failure, crate::sdl::error());
-    // SAFETY: The texture belongs to the live renderer; the surfaces are destroyed here.
-    unsafe {
-        assert!(SDL_SetRenderTarget(rig.renderer, texture.texture), "{}", crate::sdl::error());
-        let readback = SDL_RenderReadPixels(rig.renderer, ptr::null());
-        assert!(!readback.is_null(), "{}", crate::sdl::error());
-        let pixels = SDL_ConvertSurface(readback, SDL_PIXELFORMAT_RGBA128_FLOAT);
-        SDL_DestroySurface(readback);
-        assert!(!pixels.is_null());
-        let mut out = Vec::new();
-        for y in 0..(*pixels).h as usize {
-            let row = std::slice::from_raw_parts(((*pixels).pixels as *const u8).add(y * (*pixels).pitch as usize).cast::<f32>(), (*pixels).w as usize * 4);
-            out.extend_from_slice(row);
-        }
-        SDL_DestroySurface(pixels);
-        SDL_SetRenderTarget(rig.renderer, ptr::null_mut());
-        out
-    }
-}
-
-/// The sRGB encoding of a linear value: what an 8-bit display code is made of.
-fn encode(linear: f32) -> f32 {
-    let v = linear.clamp(0.0, 1.0);
-    if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
-}
-
-/// The most the GPU picture may differ from the CPU one, as (largest, root-mean-square) of encoded
-/// RGB. 10-bit pictures meet the GPU-wavelet tests' own bounds (one 8-bit code, 0.001 rms). The SDK
-/// writes 8-bit pictures as R8 codes where the CPU path keeps floats, so each plane is rounded by up
-/// to half a code (0.29 code rms) and the decoders agree to 1.1 codes (`pyrowave_sdk` tests); through
-/// the YCbCr matrix that is 2.1 codes at most and 0.002 rms on the fixtures, hence the 8-bit bounds.
-fn bounds(ten: bool) -> (f32, f64) {
-    if ten { (1.0 / 255.0, 0.001) } else { (2.5 / 255.0, 0.0025) }
+    gpu_common::upload_and_readback(rig.renderer, texture, decoded, false)
 }
 
 /// The most the GPU picture may be brighter or darker than the CPU one on average (encoded RGB):
@@ -149,37 +96,18 @@ const MEAN_LIMIT: f64 = 0.05 / 255.0;
 /// dark parts of the picture came out 0.34 code too bright (`storedHalf` in pyrowave.hlsl).
 const REAL_MEAN_LIMIT: f64 = 0.1 / 255.0;
 
-/// Largest, root-mean-square and signed mean (GPU minus CPU) difference of the colour channels, as
-/// encoded 0..1 values.
-fn compare(cpu: &[f32], gpu: &[f32]) -> (f32, f64, f64) {
-    assert_eq!(cpu.len(), gpu.len());
-    let (mut max, mut squares, mut sum, mut n) = (0.0f32, 0.0f64, 0.0f64, 0usize);
-    for (c, g) in cpu.chunks(4).zip(gpu.chunks(4)) {
-        for k in 0..3 {
-            let signed = encode(g[k]) - encode(c[k]);
-            max = max.max(signed.abs());
-            squares += f64::from(signed).powi(2);
-            sum += f64::from(signed);
-            n += 1;
-        }
-    }
-    (max, (squares / n as f64).sqrt(), sum / n as f64)
-}
-
 fn cpu_picture(rig: &Rig, case: &Case, data: &[u8], setup: VideoSetup, hdr: bool) -> Vec<f32> {
-    let mut cpu = Pyrowave::cpu(case.width, case.height, case.full).unwrap();
-    let output = cpu.frame(data, &mut || false).unwrap_or_else(|e| panic!("CPU decode: {e:?}"));
-    let mut texture = VideoTexture::default();
-    texture.set_hdr_mode(hdr, None);
-    present(rig, &mut texture, &decoded(output, setup))
+    gpu_common::cpu_picture(rig.renderer, case, data, setup, hdr, false)
 }
 
-fn gpu_picture(rig: &Rig, gpu: &mut Pyrowave, data: &[u8], setup: VideoSetup, hdr: bool) -> Vec<f32> {
-    let output = gpu.frame(data, &mut || false).unwrap_or_else(|e| panic!("GPU decode: {e:?}"));
-    assert!(matches!(output.picture, Picture::GpuPlanes { .. }), "the GPU decoder makes plane pictures");
-    let mut texture = VideoTexture::default();
-    texture.set_hdr_mode(hdr, None);
-    present(rig, &mut texture, &decoded(output, setup))
+fn gpu_picture(
+    rig: &Rig,
+    gpu: &mut Pyrowave,
+    data: &[u8],
+    setup: VideoSetup,
+    hdr: bool,
+) -> Vec<f32> {
+    gpu_common::gpu_picture(rig.renderer, gpu, data, setup, hdr, false)
 }
 
 #[test]
@@ -191,11 +119,29 @@ fn the_gpu_picture_matches_the_cpu_picture_on_the_fixtures() {
         let mut gpu = gpu_decoder(&rig, case, 2);
         for range in [0, 1] {
             let setup = setup(case.width, case.height, case.full, case.ten, range);
-            let (max, rms, mean) = compare(&cpu_picture(&rig, case, case.bin, setup, false), &gpu_picture(&rig, &mut gpu, case.bin, setup, false));
-            println!("fixture {n} ({}x{} 444={} 10-bit={} range={range}): max {:.5} ({:.2} codes), rms {rms:.6}, mean {:+.2e} (encoded RGB, GPU against CPU)", case.width, case.height, case.full, case.ten, max, max * 255.0, mean);
+            let (max, rms, mean) = compare(
+                &cpu_picture(&rig, case, case.bin, setup, false),
+                &gpu_picture(&rig, &mut gpu, case.bin, setup, false),
+            );
+            println!(
+                "fixture {n} ({}x{} 444={} 10-bit={} range={range}): max {:.5} ({:.2} codes), rms {rms:.6}, mean {:+.2e} (encoded RGB, GPU against CPU)",
+                case.width,
+                case.height,
+                case.full,
+                case.ten,
+                max,
+                max * 255.0,
+                mean
+            );
             let (limit, rms_limit) = bounds(case.ten);
-            assert!(max < limit && rms < rms_limit, "fixture {n} range {range}: GPU picture differs from the CPU picture: max {max} (limit {limit}), rms {rms} (limit {rms_limit})");
-            assert!(mean.abs() < MEAN_LIMIT, "fixture {n} range {range}: the GPU picture is {mean:+.2e} off the CPU picture on average (limit {MEAN_LIMIT:.2e})");
+            assert!(
+                max < limit && rms < rms_limit,
+                "fixture {n} range {range}: GPU picture differs from the CPU picture: max {max} (limit {limit}), rms {rms} (limit {rms_limit})"
+            );
+            assert!(
+                mean.abs() < MEAN_LIMIT,
+                "fixture {n} range {range}: the GPU picture is {mean:+.2e} off the CPU picture on average (limit {MEAN_LIMIT:.2e})"
+            );
         }
     }
 }
@@ -203,13 +149,24 @@ fn the_gpu_picture_matches_the_cpu_picture_on_the_fixtures() {
 #[test]
 #[ignore = "needs the PyroWave SDK, a GPU, a display and NIGHTJAR_PYROWAVE_FRAMES"]
 fn the_gpu_picture_matches_the_cpu_picture_on_dumped_real_frames() {
-    let Some(dir) = crate::sdl::test_input("NIGHTJAR_PYROWAVE_FRAMES", "a NIGHTJAR_PYROWAVE_DUMP directory") else { return };
+    let Some(dir) = crate::sdl::test_input(
+        "NIGHTJAR_PYROWAVE_FRAMES",
+        "a NIGHTJAR_PYROWAVE_DUMP directory",
+    ) else {
+        return;
+    };
     let _lock = gpu_lock();
     let frames = super::tests::dumped_frames(std::path::Path::new(&dir));
     assert!(!frames.is_empty(), "no frame-*.bin envelopes in {dir:?}");
     let (width, height, full, _) = frames[0];
     let rig = Rig::new();
-    let case = Case { bin: &[], width, height, full, ten: false };
+    let case = Case {
+        bin: &[],
+        width,
+        height,
+        full,
+        ten: false,
+    };
     let mut gpu = gpu_decoder(&rig, &case, 2);
     let mut cpu = Pyrowave::cpu(width, height, full).unwrap();
     let setup = setup(width, height, full, false, 0);
@@ -224,30 +181,66 @@ fn the_gpu_picture_matches_the_cpu_picture_on_dumped_real_frames() {
         let a = present(&rig, &mut cpu_texture, &decoded(cpu_out, setup));
         let b = present(&rig, &mut gpu_texture, &decoded(gpu_out, setup));
         let (max, rms, mean) = compare(&a, &b);
-        if n % 6 == 0 { println!("frame {n}: max {:.5} ({:.2} codes), rms {rms:.6}, mean {mean:+.2e}", max, max * 255.0); }
+        if n % 6 == 0 {
+            println!(
+                "frame {n}: max {:.5} ({:.2} codes), rms {rms:.6}, mean {mean:+.2e}",
+                max,
+                max * 255.0
+            );
+        }
         worst = (worst.0.max(max), worst.1.max(rms));
         means += mean;
     }
-    println!("{} real frames {width}x{height} 444={full}: worst max {:.5} ({:.2} codes), worst rms {:.6}", frames.len().min(24), worst.0, worst.0 * 255.0, worst.1);
+    println!(
+        "{} real frames {width}x{height} 444={full}: worst max {:.5} ({:.2} codes), worst rms {:.6}",
+        frames.len().min(24),
+        worst.0,
+        worst.0 * 255.0,
+        worst.1
+    );
     let mean = means / frames.len().min(24) as f64;
-    assert!(mean.abs() < REAL_MEAN_LIMIT, "the GPU pictures are {mean:+.2e} off the CPU pictures on average over real frames (limit {REAL_MEAN_LIMIT:.2e})");
+    assert!(
+        mean.abs() < REAL_MEAN_LIMIT,
+        "the GPU pictures are {mean:+.2e} off the CPU pictures on average over real frames (limit {REAL_MEAN_LIMIT:.2e})"
+    );
     let (limit, rms_limit) = bounds(false);
-    assert!(worst.0 < limit && worst.1 < rms_limit, "GPU picture differs from the CPU picture on real frames: max {} (limit {limit}), rms {} (limit {rms_limit})", worst.0, worst.1);
+    assert!(
+        worst.0 < limit && worst.1 < rms_limit,
+        "GPU picture differs from the CPU picture on real frames: max {} (limit {limit}), rms {} (limit {rms_limit})",
+        worst.0,
+        worst.1
+    );
 }
 
 use super::tests::{arrived, bitstream, envelope, fixture, host_packets, spanning_packets};
 
 fn fixture_case(which: usize) -> Case {
     let (bin, width, height, full) = fixture(which);
-    Case { bin, width, height, full, ten: which % 2 == 1 }
+    Case {
+        bin,
+        width,
+        height,
+        full,
+        ten: which % 2 == 1,
+    }
 }
 
 /// The picture the stream draws for one frame of `packets`: whole, or chunk by chunk first.
-fn frame_picture(rig: &Rig, gpu: &mut Pyrowave, packets: &[(u32, Vec<u8>)], early: bool, case: &Case) -> (Vec<f32>, Source) {
+fn frame_picture(
+    rig: &Rig,
+    gpu: &mut Pyrowave,
+    packets: &[(u32, Vec<u8>)],
+    early: bool,
+    case: &Case,
+) -> (Vec<f32>, Source) {
     if early {
-        for (i, (flags, payload)) in packets.iter().enumerate() { gpu.chunk(i == 0, *flags, payload); }
+        for (i, (flags, payload)) in packets.iter().enumerate() {
+            gpu.chunk(i == 0, *flags, payload);
+        }
     }
-    let output = gpu.frame(&envelope(packets), &mut || false).unwrap_or_else(|e| panic!("GPU decode: {e:?}"));
+    let output = gpu
+        .frame(&envelope(packets), &mut || false)
+        .unwrap_or_else(|e| panic!("GPU decode: {e:?}"));
     let source = gpu.source();
     let setup = setup(case.width, case.height, case.full, case.ten, 0);
     let mut texture = VideoTexture::default();
@@ -269,8 +262,15 @@ fn gpu_early_chunks_give_the_whole_frames_picture_with_and_without_lost_packets(
         // Frames in sequence: a complete one, then ones that lack packets (their blocks stay as the
         // decoder had them) and one whose records span packets.
         let mut sequences = vec![vec![arrived(&whole_packets, &[]), arrived(&spanning, &[])]];
-        for lost in [vec![1], vec![count - 1], (1..count - 1).step_by(2).collect::<Vec<_>>()] {
-            sequences.push(vec![arrived(&whole_packets, &[]), arrived(&whole_packets, &lost)]);
+        for lost in [
+            vec![1],
+            vec![count - 1],
+            (1..count - 1).step_by(2).collect::<Vec<_>>(),
+        ] {
+            sequences.push(vec![
+                arrived(&whole_packets, &[]),
+                arrived(&whole_packets, &lost),
+            ]);
         }
         for (s, frames) in sequences.iter().enumerate() {
             let mut whole = gpu_decoder(&rig, &case, 2);
@@ -279,8 +279,15 @@ fn gpu_early_chunks_give_the_whole_frames_picture_with_and_without_lost_packets(
                 let (a, source_a) = frame_picture(&rig, &mut whole, packets, false, &case);
                 let (b, source_b) = frame_picture(&rig, &mut early, packets, true, &case);
                 assert_eq!(source_a, Source::Frame);
-                assert_eq!(source_b, Source::Early, "fixture {which} sequence {s} frame {n}: the chunks were used");
-                assert!(a == b, "fixture {which} sequence {s} frame {n}: the early picture differs from the whole frame's");
+                assert_eq!(
+                    source_b,
+                    Source::Early,
+                    "fixture {which} sequence {s} frame {n}: the chunks were used"
+                );
+                assert!(
+                    a == b,
+                    "fixture {which} sequence {s} frame {n}: the early picture differs from the whole frame's"
+                );
             }
         }
     }
@@ -300,14 +307,32 @@ fn gpu_frames_that_do_not_decode_are_frame_failures_and_the_next_frame_decodes()
     let mut bad = packets.clone();
     bad[0].1[8] ^= 1;
     let whole = gpu.frame(&envelope(&bad), &mut || false);
-    assert!(matches!(whole, Err(Failure::Frame(_))), "whole: {:?}", whole.err());
-    for (i, (flags, payload)) in bad.iter().enumerate() { gpu.chunk(i == 0, *flags, payload); }
+    assert!(
+        matches!(whole, Err(Failure::Frame(_))),
+        "whole: {:?}",
+        whole.err()
+    );
+    for (i, (flags, payload)) in bad.iter().enumerate() {
+        gpu.chunk(i == 0, *flags, payload);
+    }
     let early = gpu.frame(&envelope(&bad), &mut || false);
-    assert!(matches!(early, Err(Failure::Frame(_))), "early: {:?}", early.err());
+    assert!(
+        matches!(early, Err(Failure::Frame(_))),
+        "early: {:?}",
+        early.err()
+    );
     // A container that is not one, and a frame over the packet budget.
-    for junk in [vec![1u8, 2, 3], vec![0u8; rubylight_protocol::pyrowave::MAX_FRAME_BYTES + 1]] {
+    for junk in [
+        vec![1u8, 2, 3],
+        vec![0u8; rubylight_protocol::pyrowave::MAX_FRAME_BYTES + 1],
+    ] {
         let result = gpu.frame(&junk, &mut || false);
-        assert!(matches!(result, Err(Failure::Frame(_))), "junk of {} bytes: {:?}", junk.len(), result.err());
+        assert!(
+            matches!(result, Err(Failure::Frame(_))),
+            "junk of {} bytes: {:?}",
+            junk.len(),
+            result.err()
+        );
     }
     // Nothing was kept from the failures: the next frame is the picture it was before.
     let (after, source) = frame_picture(&rig, &mut gpu, &packets, false, &case);
@@ -324,18 +349,30 @@ fn gpu_frames_wait_for_a_free_plane_set_by_dropping_the_oldest_picture() {
     let packets = arrived(&host_packets(&bitstream(case.bin)), &[]);
     let data = envelope(&packets);
     let mut gpu = gpu_decoder(&rig, &case, 2);
-    let Pyrowave::Gpu(stream) = &gpu else { unreachable!() };
+    let Pyrowave::Gpu(stream) = &gpu else {
+        unreachable!()
+    };
     let planes = stream.planes().clone();
     assert_eq!(planes.set_count(), 2);
     let mut held = std::collections::VecDeque::new();
-    for _ in 0..2 { held.push_back(gpu.frame(&data, &mut || false).unwrap()); }
+    for _ in 0..2 {
+        held.push_back(gpu.frame(&data, &mut || false).unwrap());
+    }
     assert_eq!(planes.free_count(), 0, "both sets are held by pictures");
 
     // No picture to give up: the frame is dropped and the decoder keeps working afterwards.
-    assert_eq!(gpu.frame(&data, &mut || false).err(), Some(Failure::NoPlanes));
+    assert_eq!(
+        gpu.frame(&data, &mut || false).err(),
+        Some(Failure::NoPlanes)
+    );
     // The queue gives up its oldest picture: its set is decoded into at once.
     let mut evicted = 0;
-    let newest = gpu.frame(&data, &mut || { evicted += 1; held.pop_front().is_some() }).unwrap();
+    let newest = gpu
+        .frame(&data, &mut || {
+            evicted += 1;
+            held.pop_front().is_some()
+        })
+        .unwrap();
     assert_eq!(evicted, 1);
     assert_eq!(planes.free_count(), 0);
     held.push_back(newest);
@@ -351,9 +388,16 @@ fn gpu_frames_wait_for_a_free_plane_set_by_dropping_the_oldest_picture() {
         shown.push(present(&rig, &mut texture, &decoded(output, setup)));
         held.push_back(gpu.frame(&data, &mut || false).unwrap());
     }
-    assert!(shown.windows(2).all(|pair| pair[0] == pair[1]), "a reused plane set changed the picture");
+    assert!(
+        shown.windows(2).all(|pair| pair[0] == pair[1]),
+        "a reused plane set changed the picture"
+    );
     drop(held);
-    assert_eq!(planes.free_count(), 2, "dropped pictures give their sets back");
+    assert_eq!(
+        planes.free_count(),
+        2,
+        "dropped pictures give their sets back"
+    );
 }
 
 #[test]
@@ -366,7 +410,9 @@ fn a_decode_that_never_finishes_is_a_loud_presenter_error() {
     let mut gpu = gpu_decoder(&rig, &case, 2);
     let mut output = gpu.frame(&envelope(&packets), &mut || false).unwrap();
     // A fence value the decoder will never signal, as after a lost device.
-    let Picture::GpuPlanes { fence_value, .. } = &mut output.picture else { panic!("a plane picture") };
+    let Picture::GpuPlanes { fence_value, .. } = &mut output.picture else {
+        panic!("a plane picture")
+    };
     *fence_value += 1_000_000;
     let setup = setup(case.width, case.height, case.full, case.ten, 0);
     let mut texture = VideoTexture::default();
@@ -374,16 +420,33 @@ fn a_decode_that_never_finishes_is_a_loud_presenter_error() {
     let started = std::time::Instant::now();
     assert!(!texture.upload(rig.renderer, &decoded(output, setup)));
     let failure = texture.failure.take().expect("the presenter says why");
-    assert!(failure.contains("PyroWave GPU decoding failed"), "{failure}");
-    assert!(started.elapsed() < std::time::Duration::from_secs(5), "the wait has a deadline");
+    assert!(
+        failure.contains("PyroWave GPU decoding failed"),
+        "{failure}"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "the wait has a deadline"
+    );
 }
 
 /// The codes of plane `plane` as the SDK wrote them (R16 UNORM), read back through a staging copy
 /// once the decode is done.
-fn read_plane16(rig: &Rig, gpu: &Pyrowave, lease: &crate::stream::gpu_planes::Lease, fence_value: u64, plane: usize) -> (usize, usize, Vec<u16>) {
+fn read_plane16(
+    rig: &Rig,
+    gpu: &Pyrowave,
+    lease: &crate::stream::gpu_planes::Lease,
+    fence_value: u64,
+    plane: usize,
+) -> (usize, usize, Vec<u16>) {
     use windows::Win32::Graphics::Direct3D11::*;
-    let Pyrowave::Gpu(stream) = gpu else { unreachable!() };
-    stream.gpu.wait(fence_value, std::time::Duration::from_secs(5)).expect("the decode finishes");
+    let Pyrowave::Gpu(stream) = gpu else {
+        unreachable!()
+    };
+    stream
+        .gpu
+        .wait(fence_value, std::time::Duration::from_secs(5))
+        .expect("the decode finishes");
     let device = rig.device();
     // SAFETY: Plain D3D11 calls on live objects; the mapped rows are read before `Unmap`.
     unsafe {
@@ -394,17 +457,30 @@ fn read_plane16(rig: &Rig, gpu: &Pyrowave, lease: &crate::stream::gpu_planes::Le
         desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
         desc.MiscFlags = 0;
         let mut staging = None;
-        device.CreateTexture2D(&desc, None, Some(&mut staging)).unwrap();
+        device
+            .CreateTexture2D(&desc, None, Some(&mut staging))
+            .unwrap();
         let staging = staging.unwrap();
         let context = device.GetImmediateContext().unwrap();
-        context.cast::<ID3D11DeviceContext4>().unwrap().Wait(lease.decode_fence(), fence_value).unwrap();
+        context
+            .cast::<ID3D11DeviceContext4>()
+            .unwrap()
+            .Wait(lease.decode_fence(), fence_value)
+            .unwrap();
         context.CopyResource(&staging, &lease.textures()[plane]);
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        context.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .unwrap();
         let (width, height) = (desc.Width as usize, desc.Height as usize);
         let mut codes = Vec::with_capacity(width * height);
         for y in 0..height {
-            codes.extend_from_slice(std::slice::from_raw_parts((mapped.pData as *const u8).add(y * mapped.RowPitch as usize).cast::<u16>(), width));
+            codes.extend_from_slice(std::slice::from_raw_parts(
+                (mapped.pData as *const u8)
+                    .add(y * mapped.RowPitch as usize)
+                    .cast::<u16>(),
+                width,
+            ));
         }
         context.Unmap(&staging, 0);
         (width, height, codes)
@@ -421,7 +497,9 @@ fn ten_bit_planes_are_unorm16_of_the_code_over_1023_not_the_code_shifted() {
         assert!(case.ten);
         let mut gpu = gpu_decoder(&rig, &case, 2);
         let output = gpu.frame(case.bin, &mut || false).unwrap();
-        let Picture::GpuPlanes { lease, fence_value } = &output.picture else { panic!("a plane picture") };
+        let Picture::GpuPlanes { lease, fence_value } = &output.picture else {
+            panic!("a plane picture")
+        };
         let mut cpu = Decoder::new(case.width, case.height, case.full).unwrap();
         cpu.decode(case.bin).unwrap();
         // The luma plane: the SDK's UNORM16 value is the CPU decoder's sample (code/1023 in 0..1).
@@ -439,12 +517,23 @@ fn ten_bit_planes_are_unorm16_of_the_code_over_1023_not_the_code_shifted() {
             }
         }
         let mean = sum / n as f64;
-        println!("fixture {which}: luma codes, SDK minus CPU decoder: mean {mean:+.3}, worst {worst:.3}, brightest {top:.1}");
+        println!(
+            "fixture {which}: luma codes, SDK minus CPU decoder: mean {mean:+.3}, worst {worst:.3}, brightest {top:.1}"
+        );
         // Shifting the code left by six instead (code * 64 of 65535) would be 0.1 % darker: half a
         // code on average over these ramps, and a missing code at the top.
-        assert!(mean.abs() < 0.15, "fixture {which}: the SDK's luma is {mean:+.3} codes off the CPU decoder's on average");
-        assert!(worst < 1.6, "fixture {which}: worst luma difference {worst:.3} codes");
-        assert!(top > 1000.0, "fixture {which}: the fixture should reach the top of the range (brightest {top:.1})");
+        assert!(
+            mean.abs() < 0.15,
+            "fixture {which}: the SDK's luma is {mean:+.3} codes off the CPU decoder's on average"
+        );
+        assert!(
+            worst < 1.6,
+            "fixture {which}: worst luma difference {worst:.3} codes"
+        );
+        assert!(
+            top > 1000.0,
+            "fixture {which}: the fixture should reach the top of the range (brightest {top:.1})"
+        );
     }
 }
 
@@ -463,11 +552,23 @@ fn a_pacer_backlog_never_starves_the_decoder() {
     // HostTimes: the presenter's queue is empty and both plane sets wait in the pacer.
     for n in 0..2 {
         let output = gpu.frame(&data, &mut || false).unwrap();
-        crate::stream::pipeline::lock(&shared.pacer_backlog).push_back(Pending { decoded: decoded(output, setup), present_us: n, hold_us: 0, late: false, uploaded: false });
+        crate::stream::pipeline::lock(&shared.pacer_backlog).push_back(Pending {
+            decoded: decoded(output, setup),
+            present_us: n,
+            hold_us: 0,
+            late: false,
+            uploaded: false,
+            phase_sampled: false,
+        });
     }
     assert!(crate::stream::pipeline::lock(&shared.frames).is_empty());
-    let output = gpu.frame(&data, &mut || shared.evict_oldest()).unwrap_or_else(|e| panic!("the backlog starved the decoder: {e:?}"));
-    let left: Vec<u64> = crate::stream::pipeline::lock(&shared.pacer_backlog).iter().map(|p| p.present_us).collect();
+    let output = gpu
+        .frame(&data, &mut || shared.evict_oldest())
+        .unwrap_or_else(|e| panic!("the backlog starved the decoder: {e:?}"));
+    let left: Vec<u64> = crate::stream::pipeline::lock(&shared.pacer_backlog)
+        .iter()
+        .map(|p| p.present_us)
+        .collect();
     assert_eq!(left, [1], "the oldest queued picture went");
     drop(output);
 }
@@ -480,15 +581,28 @@ fn a_failed_signal_still_gives_the_plane_set_back() {
     let case = fixture_case(0);
     let data = envelope(&arrived(&host_packets(&bitstream(case.bin)), &[]));
     let mut gpu = gpu_decoder(&rig, &case, 2);
-    let Pyrowave::Gpu(stream) = &gpu else { unreachable!() };
+    let Pyrowave::Gpu(stream) = &gpu else {
+        unreachable!()
+    };
     let planes = stream.planes().clone();
     let output = gpu.frame(&data, &mut || false).unwrap();
-    let Picture::GpuPlanes { lease, .. } = &output.picture else { panic!("a plane picture") };
+    let Picture::GpuPlanes { lease, .. } = &output.picture else {
+        panic!("a plane picture")
+    };
     assert_eq!(planes.free_count(), 1);
     let value = planes.next_reuse_value();
-    let result = crate::stream::d3d11::hand_back(lease, value, || Err("cannot release the PyroWave planes: device removed".into()));
-    assert!(result.unwrap_err().contains("device removed"), "the error still reaches the caller");
-    assert_eq!(planes.free_count(), 2, "the set is not held by a failed draw");
+    let result = crate::stream::d3d11::hand_back(lease, value, || {
+        Err("cannot release the PyroWave planes: device removed".into())
+    });
+    assert!(
+        result.unwrap_err().contains("device removed"),
+        "the error still reaches the caller"
+    );
+    assert_eq!(
+        planes.free_count(),
+        2,
+        "the set is not held by a failed draw"
+    );
     drop(output);
     assert_eq!(planes.free_count(), 2, "and it is not given back twice");
 }
@@ -504,29 +618,54 @@ fn a_new_decoders_first_draw_lets_go_of_the_old_decoders_planes() {
     let mut texture = VideoTexture::default();
     texture.set_hdr_mode(false, None);
     let mut first = gpu_decoder(&rig, &case, 2);
-    let Pyrowave::Gpu(stream) = &first else { unreachable!() };
+    let Pyrowave::Gpu(stream) = &first else {
+        unreachable!()
+    };
     let old = stream.planes().clone();
-    present(&rig, &mut texture, &decoded(first.frame(&data, &mut || false).unwrap(), setup));
-    assert_eq!(std::sync::Arc::strong_count(&old), 3, "the decoder, this test and the pass that drew from it");
+    present(
+        &rig,
+        &mut texture,
+        &decoded(first.frame(&data, &mut || false).unwrap(), setup),
+    );
+    assert_eq!(
+        std::sync::Arc::strong_count(&old),
+        3,
+        "the decoder, this test and the pass that drew from it"
+    );
     // The same picture format again, from a new decoder (a restarted stream): the pass keeps its
     // shader state but must not keep the old sets alive.
     let mut second = gpu_decoder(&rig, &case, 2);
-    present(&rig, &mut texture, &decoded(second.frame(&data, &mut || false).unwrap(), setup));
-    assert_eq!(std::sync::Arc::strong_count(&old), 2, "only the decoder and this test hold the old sets now");
+    present(
+        &rig,
+        &mut texture,
+        &decoded(second.frame(&data, &mut || false).unwrap(), setup),
+    );
+    assert_eq!(
+        std::sync::Arc::strong_count(&old),
+        2,
+        "only the decoder and this test hold the old sets now"
+    );
 }
 
 /// The encoded RGB the shader should make of the CPU decoder's own float planes (limited range,
 /// BT.709, 4:2:0, chroma bilinear where the shader samples it).
 fn reference_rgb(cpu: &Decoder, width: usize, height: usize) -> Vec<f32> {
     let (cw, ch) = (width.div_ceil(2), height.div_ceil(2));
-    let chroma = |plane: usize, tx: i64, ty: i64| f64::from(cpu.sample(plane, (tx.clamp(0, cw as i64 - 1) as usize) << 1, (ty.clamp(0, ch as i64 - 1) as usize) << 1));
+    let chroma = |plane: usize, tx: i64, ty: i64| {
+        f64::from(cpu.sample(
+            plane,
+            (tx.clamp(0, cw as i64 - 1) as usize) << 1,
+            (ty.clamp(0, ch as i64 - 1) as usize) << 1,
+        ))
+    };
     let bilinear = |plane: usize, x: usize, y: usize| {
         let fx = ((x as f64 + 0.5) * 0.5).clamp(0.5, width as f64 * 0.5 - 0.5) - 0.5;
         let fy = ((y as f64 + 0.5) * 0.5).clamp(0.5, height as f64 * 0.5 - 0.5) - 0.5;
         let (x0, y0) = (fx.floor(), fy.floor());
         let (ax, ay) = (fx - x0, fy - y0);
         let (x0, y0) = (x0 as i64, y0 as i64);
-        (chroma(plane, x0, y0) * (1.0 - ax) + chroma(plane, x0 + 1, y0) * ax) * (1.0 - ay) + (chroma(plane, x0, y0 + 1) * (1.0 - ax) + chroma(plane, x0 + 1, y0 + 1) * ax) * ay
+        (chroma(plane, x0, y0) * (1.0 - ax) + chroma(plane, x0 + 1, y0) * ax) * (1.0 - ay)
+            + (chroma(plane, x0, y0 + 1) * (1.0 - ax) + chroma(plane, x0 + 1, y0 + 1) * ax) * ay
     };
     let mut out = Vec::with_capacity(width * height * 4);
     for y in 0..height {
@@ -537,7 +676,12 @@ fn reference_rgb(cpu: &Decoder, width: usize, height: usize) -> Vec<f32> {
             let r = yy + 2.0 * (1.0 - 0.2126) * v;
             let b = yy + 2.0 * (1.0 - 0.0722) * u;
             let g = (yy - 0.2126 * r - 0.0722 * b) / 0.7152;
-            out.extend_from_slice(&[r.clamp(0.0, 1.0) as f32, g.clamp(0.0, 1.0) as f32, b.clamp(0.0, 1.0) as f32, 1.0]);
+            out.extend_from_slice(&[
+                r.clamp(0.0, 1.0) as f32,
+                g.clamp(0.0, 1.0) as f32,
+                b.clamp(0.0, 1.0) as f32,
+                1.0,
+            ]);
         }
     }
     out
@@ -551,13 +695,24 @@ const FLOAT_PLANES_MEAN_LIMIT: f64 = 0.1;
 #[test]
 #[ignore = "needs the PyroWave SDK, a GPU, a display and NIGHTJAR_PYROWAVE_FRAMES"]
 fn both_pictures_match_the_float_planes_on_average_on_dumped_real_frames() {
-    let Some(dir) = crate::sdl::test_input("NIGHTJAR_PYROWAVE_FRAMES", "a NIGHTJAR_PYROWAVE_DUMP directory") else { return };
+    let Some(dir) = crate::sdl::test_input(
+        "NIGHTJAR_PYROWAVE_FRAMES",
+        "a NIGHTJAR_PYROWAVE_DUMP directory",
+    ) else {
+        return;
+    };
     let _lock = gpu_lock();
     let frames = super::tests::dumped_frames(std::path::Path::new(&dir));
     let (width, height, full, _) = frames[0];
     assert!(!full, "the reference is 4:2:0");
     let rig = Rig::new();
-    let case = Case { bin: &[], width, height, full, ten: false };
+    let case = Case {
+        bin: &[],
+        width,
+        height,
+        full,
+        ten: false,
+    };
     let mut gpu = gpu_decoder(&rig, &case, 2);
     let mut cpu_path = Pyrowave::cpu(width, height, full).unwrap();
     let setup = setup(width, height, full, false, 0);
@@ -573,14 +728,25 @@ fn both_pictures_match_the_float_planes_on_average_on_dumped_real_frames() {
         let mean = |picture: &[f32]| {
             let (mut sum, mut n) = (0.0f64, 0usize);
             for (p, r) in picture.chunks(4).zip(reference.chunks(4)) {
-                for k in 0..3 { sum += f64::from(encode(p[k]) - r[k]); n += 1; }
+                for k in 0..3 {
+                    sum += f64::from(encode(p[k]) - r[k]);
+                    n += 1;
+                }
             }
             sum / n as f64 * 255.0
         };
         let (cpu_mean, gpu_mean) = (mean(&a), mean(&b));
-        println!("frame {n}: mean against the float planes, in codes: cpu path {cpu_mean:+.3}, gpu path {gpu_mean:+.3}");
-        assert!(cpu_mean.abs() < FLOAT_PLANES_MEAN_LIMIT, "frame {n}: the CPU path is {cpu_mean:+.3} codes off the float planes on average");
-        assert!(gpu_mean.abs() < FLOAT_PLANES_MEAN_LIMIT, "frame {n}: the GPU path is {gpu_mean:+.3} codes off the float planes on average");
+        println!(
+            "frame {n}: mean against the float planes, in codes: cpu path {cpu_mean:+.3}, gpu path {gpu_mean:+.3}"
+        );
+        assert!(
+            cpu_mean.abs() < FLOAT_PLANES_MEAN_LIMIT,
+            "frame {n}: the CPU path is {cpu_mean:+.3} codes off the float planes on average"
+        );
+        assert!(
+            gpu_mean.abs() < FLOAT_PLANES_MEAN_LIMIT,
+            "frame {n}: the GPU path is {gpu_mean:+.3} codes off the float planes on average"
+        );
     }
 }
 
@@ -598,11 +764,27 @@ fn decoder_creation_costs() {
     let mut times: Vec<f64> = Vec::new();
     for _ in 0..5 {
         let started = std::time::Instant::now();
-        drop(GpuDecoder::with_api(api.clone(), &device, GpuConfig { width: 3840, height: 2160, chroma444: false, ten_bit: true, slots: 8 }).expect("the 4K 10-bit GPU decoder"));
+        drop(
+            GpuDecoder::with_api(
+                api.clone(),
+                &device,
+                GpuConfig {
+                    width: 3840,
+                    height: 2160,
+                    chroma444: false,
+                    ten_bit: true,
+                    slots: 8,
+                },
+            )
+            .expect("the 4K 10-bit GPU decoder"),
+        );
         times.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     times.sort_by(f64::total_cmp);
-    eprintln!("nightjar: PyroWave SDK decoder 3840x2160 10-bit, 8 plane sets: median {:.2} ms, min {:.2} ms, max {:.2} ms", times[2], times[0], times[4]);
+    eprintln!(
+        "nightjar: PyroWave SDK decoder 3840x2160 10-bit, 8 plane sets: median {:.2} ms, min {:.2} ms, max {:.2} ms",
+        times[2], times[0], times[4]
+    );
     times.clear();
     for _ in 0..10 {
         let started = std::time::Instant::now();
@@ -610,5 +792,8 @@ fn decoder_creation_costs() {
         times.push(started.elapsed().as_secs_f64() * 1000.0);
     }
     times.sort_by(f64::total_cmp);
-    eprintln!("nightjar: PyroWave CPU decoder 3840x2160: median {:.2} ms, p10 {:.2} ms, p90 {:.2} ms", times[5], times[1], times[9]);
+    eprintln!(
+        "nightjar: PyroWave CPU decoder 3840x2160: median {:.2} ms, p10 {:.2} ms, p90 {:.2} ms",
+        times[5], times[1], times[9]
+    );
 }

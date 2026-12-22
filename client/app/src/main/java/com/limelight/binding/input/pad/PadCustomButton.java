@@ -14,7 +14,8 @@ import java.util.Locale;
  * Aim-while-holding modes and {@code >= 48dp} bounds.
  */
 public final class PadCustomButton {
-    public static final int MAX_CUSTOM_BUTTONS = 24;
+    /** Defensive safety ceiling (>2x a full desktop keyboard) so heavy layouts are not artificially capped (#400). */
+    public static final int MAX_CUSTOM_BUTTONS = 256;
     public static final int MAX_CHORD_KEYS = 4;
     public static final int MAX_LABEL_LENGTH = 16;
     public static final int MIN_OPACITY = 0, MAX_OPACITY = 100, DEFAULT_OPACITY = 90;

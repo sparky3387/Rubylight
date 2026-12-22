@@ -2,6 +2,62 @@
 //! grace-period reaping.
 
 use super::*;
+use crate::library::legacy_cleanup::{
+    ExclusiveAppsHandle, open_exclusive_apps_handle, rewrite_exclusive_with_backup,
+};
+
+#[cfg(test)]
+type AfterAttemptHook = Arc<dyn Fn(usize) + Send + Sync>;
+
+/// Per-host background legacy cleanup retry state keyed by `Host` allocation
+/// address (with pointer-identity validation and fresh atomics per host
+/// registration so dropped hosts and reused addresses never collide).
+struct LegacyCleanupRetrySlot {
+    host: std::sync::Weak<Host>,
+    running: Arc<std::sync::atomic::AtomicBool>,
+    pending_generation: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    retry_interval: Duration,
+    #[cfg(test)]
+    retry_max_attempts: usize,
+    #[cfg(test)]
+    after_attempt_hook: Option<AfterAttemptHook>,
+}
+
+static LEGACY_CLEANUP_RETRY: std::sync::LazyLock<Mutex<HashMap<usize, LegacyCleanupRetrySlot>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// RAII guard clearing the host's `legacy_cleanup_retry_running` flag when a
+/// retry worker exits, and respawning once if entries arrived during a clean
+/// drain OR if `pending_generation` advanced between loop exit and clearing
+/// `running` (SeqCst-paired with `bump_legacy_cleanup_pending_generation`).
+struct LegacyCleanupRetryGuard {
+    host: std::sync::Weak<Host>,
+    running: Arc<std::sync::atomic::AtomicBool>,
+    pending_generation: Arc<std::sync::atomic::AtomicU64>,
+    seen_generation: u64,
+    interval: Duration,
+    max_attempts: usize,
+    recheck_on_drop: bool,
+}
+
+impl Drop for LegacyCleanupRetryGuard {
+    fn drop(&mut self) {
+        self.running
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let generation_changed = self
+            .pending_generation
+            .load(std::sync::atomic::Ordering::SeqCst)
+            != self.seen_generation;
+        if (self.recheck_on_drop || generation_changed)
+            && let Some(host) = self.host.upgrade()
+            && !host.stop.load(std::sync::atomic::Ordering::Acquire)
+            && crate::library::legacy_cleanup::has_pending(&host.app_document.read().unwrap())
+        {
+            host.ensure_legacy_cleanup_retry_with(self.interval, self.max_attempts);
+        }
+    }
+}
 
 /// How long the audio route may hold while the game closes, counted from the
 /// stop's call; main's passed deadline can make it shorter. Past it the route
@@ -48,6 +104,9 @@ pub enum AppStop<'a> {
     Exited,
     /// Every stream disconnected while `terminate-on-pause` is enabled.
     Paused,
+    /// A stream teardown wedged past its bound and was reaped by the
+    /// session tick; the app it streamed is stopped so the session settles.
+    TeardownWedged,
     /// The deferred app failed to start.
     LaunchFailed,
     /// The host shuts down; `deadline` is the end of its stop wait, less the
@@ -68,6 +127,7 @@ impl<'a> AppStop<'a> {
             Self::Tray => "tray",
             Self::Exited => "exited",
             Self::Paused => "paused",
+            Self::TeardownWedged => "wedged stream teardown",
             Self::LaunchFailed => "launch failed",
             Self::Shutdown { .. } => "shutdown",
             #[cfg(any(test, feature = "test-support"))]
@@ -99,8 +159,52 @@ pub(crate) fn drop_displays_then_audio<D, A>(
     drop(audio);
 }
 
+/// The fields that say which launch a running app is: the app, its owning
+/// client and the per-launch generation. A new launch of even the same app
+/// by the same client gets a fresh generation, so equality means "the same
+/// app slot, untouched".
+pub(crate) type AppIdentity = (u32, String, String);
+
+pub(crate) fn app_identity(app: &crate::process::RunningApp) -> AppIdentity {
+    (app.id, app.owner.clone(), app.generation.clone())
+}
+
+/// Which running app a stop may end: any, or exactly the one identified when
+/// the stop was decided (a reaped wedged teardown must not stop a new
+/// launch's game that replaced it while the stop settled).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum ExpectedApp {
+    Any,
+    Identity(Option<AppIdentity>),
+}
+
 impl Host {
     pub fn stop_app(&self, why: AppStop<'_>) {
+        self.stop_app_expected(why, ExpectedApp::Any);
+    }
+
+    /// [`stop_app`] that only ends the app still identified by `expected`:
+    /// checked before anything is torn down, and rechecked where the app is
+    /// taken, after the settle and party-audio teardown that precede it.
+    /// Returns whether the stop went ahead.
+    pub(crate) fn stop_app_if(&self, why: AppStop<'_>, expected: Option<AppIdentity>) -> bool {
+        self.stop_app_expected(why, ExpectedApp::Identity(expected))
+    }
+
+    fn stop_app_expected(&self, why: AppStop<'_>, expected: ExpectedApp) -> bool {
+        // A guarded stop whose app has already been replaced must not reach
+        // the settle, party-audio teardown or session teardown below: those
+        // belong to the new launch. Peek first; the take below rechecks.
+        if let ExpectedApp::Identity(want) = &expected {
+            let current = self.current_app.lock().unwrap().as_ref().map(app_identity);
+            if current.as_ref() != want.as_ref() {
+                tracing::warn!(
+                    reason = why.reason(),
+                    "the running app changed before it could be stopped; leaving the new app alone"
+                );
+                return false;
+            }
+        }
         // Shutdown's whole stop runs under main's wait: the audio route may hold
         // only the earlier of its own wait and the deadline main passed, which
         // already leaves main's margin for the route to go back.
@@ -119,11 +223,35 @@ impl Host {
         let teardown = self.session_teardown(crate::session_control::Scope::Game);
         // Stopping the app waits for it to exit, up to its exit timeout and
         // undo commands: never under the lock every serverinfo request takes.
-        let mut app = self.current_app.lock().unwrap().take();
-        // The launcher watch is over with the app it watched: its prompt
-        // notice goes here rather than waiting for a tick to notice the app
-        // slot is empty, which on a resting host never comes.
+        // A guarded stop rechecks the app it meant to stop here, after the
+        // settle above: a new launch may have replaced it meanwhile, and
+        // stopping that game would kill the new launch's game.
+        let mut app = {
+            let mut slot = self.current_app.lock().unwrap();
+            let mismatch = match &expected {
+                ExpectedApp::Any => false,
+                ExpectedApp::Identity(want) => {
+                    want.as_ref() != slot.as_ref().map(app_identity).as_ref()
+                }
+            };
+            let taken = (!mismatch).then(|| slot.take()).flatten();
+            drop(slot);
+            if mismatch {
+                tracing::warn!(
+                    reason = why.reason(),
+                    "the running app changed before it could be stopped; leaving the new app alone"
+                );
+                drop(teardown);
+                self.device_guests.wake_sweeper();
+                return false;
+            }
+            taken
+        };
+        // The launcher watch and launch curtain are over with the app they watched:
+        // clear them here rather than waiting for a tick to notice the app slot is
+        // empty, which on a resting host never comes.
         self.notes.end_launch();
+        self.curtain.end_app();
         // At shutdown the wait runs under a budget. The display layout goes
         // back before the game is asked to close; its audio route stays until
         // its processes have stopped (before its undo commands), or until its
@@ -149,7 +277,7 @@ impl Host {
             }
             drop(teardown);
             self.device_guests.wake_sweeper();
-            return;
+            return true;
         }
         self.end_app(app, why);
         drop_displays_then_audio(
@@ -158,6 +286,7 @@ impl Host {
         );
         drop(teardown);
         self.device_guests.wake_sweeper();
+        true
     }
 
     /// Releases the app's audio route once its processes have stopped, or at
@@ -525,6 +654,7 @@ impl Host {
             butterpollo_crypto::crypto::ConsoleCertificate::load(&directory.join("credentials"))?;
         let credentials = Credentials::load(&credentials_path)?;
         let credentials_stamp = file_stamp(&credentials_path);
+        let initial_apps_stamp = file_stamp(&apps_path);
         let mut app_document = load_library(
             &apps_path,
             // Vibepollo's default library.
@@ -534,10 +664,19 @@ impl Host {
                  "detached":["steam://open/bigpicture"],"image-path":"steam.png"}
             ]}),
         )?;
-        if normalize_library(&mut app_document) {
-            butterpollo_session::state::write_json(&apps_path, &app_document)?;
-        }
-        let apps_stamp = file_stamp(&apps_path);
+        let legacy_migration = crate::library::legacy_cleanup::migrate_startup(
+            &directory,
+            &apps_path,
+            &mut app_document,
+            normalize_library,
+        );
+        // Revalidate and merge latest `apps.json` through one exclusive handle
+        // before committing, and remove legacy `neural.json` via its open handle
+        // ONLY after `apps.json` has been durably written.
+        let apps_stamp = legacy_migration
+            .commit(&mut app_document)?
+            .unwrap_or(initial_apps_stamp);
+        let pending_legacy_cleanup = crate::library::legacy_cleanup::has_pending(&app_document);
         let mut apps: Vec<App> =
             serde_json::from_value(app_document.get("apps").cloned().unwrap_or(json!([])))?;
         butterpollo_session::catalog::assign(
@@ -557,6 +696,7 @@ impl Host {
         let session = crate::session_control::Control::new(&directory);
         let session_history = crate::session_history::History::load(&directory);
         let hub = crate::hub_store::HubStore::load(&directory, &warnings);
+        let work_access = butterpollo_session::workstation::access::AccessStore::new(&directory);
         if let Err(error) = butterpollo_win_io::audio_party_route::recover(&directory) {
             tracing::warn!(%error, "party-audio startup speaker recovery failed");
         }
@@ -605,9 +745,9 @@ impl Host {
                 guest_wake();
             }
         });
-        Ok(Arc::new(Self {
+        let host = Arc::new(Self {
             #[cfg(any(test, feature = "test-support"))]
-            reconnect_fixture: None,
+            reconnect_fixture: std::sync::OnceLock::new(),
             directory,
             config_path,
             paired_path,
@@ -687,6 +827,11 @@ impl Host {
             session: Mutex::new(session),
             session_history,
             hub,
+            work_access,
+            workspaces: Default::default(),
+            work_runtime: Default::default(),
+            work_setup: Default::default(),
+            background_games: Default::default(),
             party_audio: Arc::new(crate::stream::party_audio::PartyHub::new()),
             confirmations: Mutex::new(Default::default()),
             app_audio: Mutex::new(None),
@@ -713,10 +858,678 @@ impl Host {
             wake: Default::default(),
             webhooks: crate::webhooks::Webhooks::new(crate::webhooks::Policy::DEFAULT)?,
             nucleus: crate::nucleus::Registry::on_pc(),
-            neural: Default::default(),
             nvidia_component: Default::default(),
             device_guests,
-        }))
+        });
+        Self::register_legacy_cleanup_retry(&host);
+        if pending_legacy_cleanup {
+            host.ensure_legacy_cleanup_retry();
+        }
+        Ok(host)
+    }
+
+    fn register_legacy_cleanup_retry(host: &Arc<Self>) {
+        let key = Arc::as_ptr(host) as usize;
+        let mut slots = LEGACY_CLEANUP_RETRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots.retain(|_, slot| {
+            slot.host.strong_count() > 0 || slot.running.load(std::sync::atomic::Ordering::Acquire)
+        });
+        slots.insert(
+            key,
+            LegacyCleanupRetrySlot {
+                host: Arc::downgrade(host),
+                running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                pending_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                #[cfg(test)]
+                retry_interval: crate::library::legacy_cleanup::RETRY_INTERVAL,
+                #[cfg(test)]
+                retry_max_attempts: crate::library::legacy_cleanup::RETRY_MAX_ATTEMPTS,
+                #[cfg(test)]
+                after_attempt_hook: None,
+            },
+        );
+    }
+
+    /// Advance this host's monotonic pending-cleanup generation so an already
+    /// running background retry worker (even on its final attempt) knows newly
+    /// arrived unresolved entries need a fresh retry budget.
+    pub(super) fn bump_legacy_cleanup_pending_generation(&self) {
+        let key = std::ptr::from_ref(self) as usize;
+        let generation = {
+            let slots = LEGACY_CLEANUP_RETRY
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots
+                .get(&key)
+                .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
+                .map(|slot| slot.pending_generation.clone())
+        };
+        if let Some(generation) = generation {
+            generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Idempotently ensure a bounded background legacy cleanup retry worker is
+    /// running for this host whenever unresolved pending removals exist — both
+    /// at startup and whenever an external `apps.json` reload introduces new
+    /// unresolved entries after an empty startup or after a previous worker
+    /// drained and exited.
+    pub(crate) fn ensure_legacy_cleanup_retry(&self) -> bool {
+        #[cfg(test)]
+        let (interval, max_attempts) = {
+            let key = std::ptr::from_ref(self) as usize;
+            let slots = LEGACY_CLEANUP_RETRY
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots
+                .get(&key)
+                .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
+                .map(|slot| (slot.retry_interval, slot.retry_max_attempts))
+                .unwrap_or((
+                    crate::library::legacy_cleanup::RETRY_INTERVAL,
+                    crate::library::legacy_cleanup::RETRY_MAX_ATTEMPTS,
+                ))
+        };
+        #[cfg(not(test))]
+        let (interval, max_attempts) = (
+            crate::library::legacy_cleanup::RETRY_INTERVAL,
+            crate::library::legacy_cleanup::RETRY_MAX_ATTEMPTS,
+        );
+        self.ensure_legacy_cleanup_retry_with(interval, max_attempts)
+    }
+
+    pub(crate) fn ensure_legacy_cleanup_retry_with(
+        &self,
+        interval: Duration,
+        max_attempts: usize,
+    ) -> bool {
+        if self.stop.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        if !crate::library::legacy_cleanup::has_pending(&self.app_document.read().unwrap()) {
+            return false;
+        }
+        let key = std::ptr::from_ref(self) as usize;
+        let Some((weak, running, pending_generation)) = ({
+            let slots = LEGACY_CLEANUP_RETRY
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            slots
+                .get(&key)
+                .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
+                .map(|slot| {
+                    (
+                        slot.host.clone(),
+                        slot.running.clone(),
+                        slot.pending_generation.clone(),
+                    )
+                })
+        }) else {
+            return false;
+        };
+        if running
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        Self::spawn_legacy_cleanup_retry(weak, running, pending_generation, interval, max_attempts)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_legacy_cleanup_retry_policy(&self, interval: Duration, max_attempts: usize) {
+        let key = std::ptr::from_ref(self) as usize;
+        let mut slots = LEGACY_CLEANUP_RETRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = slots
+            .get_mut(&key)
+            .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
+        {
+            slot.retry_interval = interval;
+            slot.retry_max_attempts = max_attempts;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_legacy_cleanup_after_attempt_hook(&self, hook: Option<AfterAttemptHook>) {
+        let key = std::ptr::from_ref(self) as usize;
+        let mut slots = LEGACY_CLEANUP_RETRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = slots
+            .get_mut(&key)
+            .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
+        {
+            slot.after_attempt_hook = hook;
+        }
+    }
+
+    #[cfg(test)]
+    fn legacy_cleanup_after_attempt_hook(&self) -> Option<AfterAttemptHook> {
+        let key = std::ptr::from_ref(self) as usize;
+        let slots = LEGACY_CLEANUP_RETRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots
+            .get(&key)
+            .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
+            .and_then(|slot| slot.after_attempt_hook.clone())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn legacy_cleanup_retry_running(&self) -> bool {
+        let key = std::ptr::from_ref(self) as usize;
+        let slots = LEGACY_CLEANUP_RETRY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slots
+            .get(&key)
+            .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(self))
+            .is_some_and(|slot| slot.running.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// Run one unlocked pass over pending legacy game-folder removals and
+    /// persist any resolved entries under `apps.write()` through a single
+    /// non-write-shared open file handle (`open_for_verified_rewrite`),
+    /// eliminating the read-to-replace TOCTOU window completely.
+    pub(crate) fn retry_legacy_cleanup(&self) -> crate::library::legacy_cleanup::RetryOutcome {
+        self.retry_legacy_cleanup_with(
+            crate::library::legacy_cleanup::attempt_entries,
+            open_exclusive_apps_handle,
+        )
+    }
+
+    pub(crate) fn retry_legacy_cleanup_with<H: ExclusiveAppsHandle>(
+        &self,
+        attempt: impl FnOnce(&[Value]) -> Vec<Value>,
+        open_exclusive: impl FnOnce(&std::path::Path) -> std::io::Result<H>,
+    ) -> crate::library::legacy_cleanup::RetryOutcome {
+        use crate::library::legacy_cleanup::{self, RetryOutcome};
+        if self.stop.load(std::sync::atomic::Ordering::Acquire) {
+            return RetryOutcome::Stopped;
+        }
+        if let Err(error) = self.reload_apps_checked() {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                file = %self.apps_path.display(),
+                "aborting legacy game-folder cleanup pass because apps.json could not be reloaded"
+            );
+            return RetryOutcome::StillPending;
+        }
+        let pending = {
+            let document = self.app_document.read().unwrap();
+            legacy_cleanup::pending_entries(&document)
+        };
+        if pending.is_empty() {
+            return RetryOutcome::Drained;
+        }
+        // Run filesystem / user-impersonated cleanup with no Host locks held.
+        let resolved = attempt(&pending);
+        if resolved.is_empty() {
+            return if self.stop.load(std::sync::atomic::Ordering::Acquire) {
+                RetryOutcome::Stopped
+            } else {
+                RetryOutcome::StillPending
+            };
+        }
+        // Acquire `apps.write()` and open `apps.json` through ONE exclusive
+        // handle (`FILE_SHARE_READ` only — no `FILE_SHARE_WRITE`, no
+        // `FILE_SHARE_DELETE`, `FILE_FLAG_OPEN_REPARSE_POINT`). Hold that exact
+        // handle across read, JSON parse/validation, merge, in-place rewrite +
+        // `sync_all`, stamp refresh, and in-memory update so no concurrent
+        // external editor or atomic rename can slip in between read and commit.
+        let mut apps = self.apps.write().unwrap();
+        let in_memory_doc = self.app_document.read().unwrap().clone();
+        let in_memory_pending = legacy_cleanup::pending_entries(&in_memory_doc);
+        let mut handle = match open_exclusive(&self.apps_path) {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    kind = ?error.kind(),
+                    file = %self.apps_path.display(),
+                    "aborting legacy cleanup save because apps.json could not be opened exclusively"
+                );
+                return RetryOutcome::StillPending;
+            }
+        };
+        struct PersistedApps {
+            document: Value,
+            apps: Vec<App>,
+            stamp: Option<FileStamp>,
+            still_pending: bool,
+            has_new_pending: bool,
+        }
+        let persisted = (|| -> Result<PersistedApps> {
+            let original_bytes = handle
+                .read_to_end()
+                .with_context(|| format!("reading {}", self.apps_path.display()))?;
+            let json = butterpollo_session::state::json_bytes(&original_bytes)
+                .context("the app library is empty or not text")?;
+            let disk_doc: Value = serde_json::from_slice(json)
+                .with_context(|| format!("parsing {}", self.apps_path.display()))?;
+            if !disk_doc.is_object() {
+                anyhow::bail!("the app library must be a JSON object");
+            }
+            let _: Vec<App> =
+                serde_json::from_value(disk_doc.get("apps").cloned().unwrap_or(json!([])))?;
+
+            let mut document = disk_doc.clone();
+            let _ = legacy_cleanup::preserve_pending_without_io(
+                &mut document,
+                &in_memory_pending,
+                normalize_library,
+            );
+            let _ = legacy_cleanup::apply_resolved(&mut document, &resolved);
+            let still_pending = legacy_cleanup::has_pending(&document);
+            let has_new_pending = legacy_cleanup::pending_entries(&document)
+                .iter()
+                .any(|entry| !in_memory_pending.contains(entry));
+            let disk_changed = document != disk_doc;
+            let memory_changed = document != in_memory_doc;
+
+            let mut next: Vec<App> =
+                serde_json::from_value(document.get("apps").cloned().unwrap_or(json!([])))?;
+            if disk_changed || memory_changed {
+                let serialized = if disk_changed {
+                    Some(serde_json::to_vec_pretty(&document)?)
+                } else {
+                    None
+                };
+                self.assign_apps(&mut next)?;
+                if let Some(new_bytes) = serialized {
+                    rewrite_exclusive_with_backup(
+                        &self.apps_path,
+                        &mut handle,
+                        &original_bytes,
+                        &new_bytes,
+                    )?;
+                }
+            }
+            let stamp = handle.current_stamp(&self.apps_path);
+            Ok(PersistedApps {
+                document,
+                apps: next,
+                stamp,
+                still_pending,
+                has_new_pending,
+            })
+        })();
+
+        match persisted {
+            Ok(PersistedApps {
+                document,
+                apps: next,
+                stamp,
+                still_pending,
+                has_new_pending,
+            }) => {
+                if document != in_memory_doc {
+                    *apps = next;
+                    *self.app_document.write().unwrap() = document;
+                    self.config_version
+                        .fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                self.note_apps_persisted(stamp);
+                drop(handle);
+                drop(apps);
+                if has_new_pending {
+                    self.bump_legacy_cleanup_pending_generation();
+                }
+                if self.stop.load(std::sync::atomic::Ordering::Acquire) {
+                    RetryOutcome::Stopped
+                } else if still_pending {
+                    RetryOutcome::StillPending
+                } else {
+                    RetryOutcome::Drained
+                }
+            }
+            Err(error) => {
+                drop(handle);
+                drop(apps);
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    file = %self.apps_path.display(),
+                    "could not persist drained legacy game-folder cleanup state"
+                );
+                RetryOutcome::StillPending
+            }
+        }
+    }
+
+    fn spawn_legacy_cleanup_retry(
+        host: std::sync::Weak<Self>,
+        running: Arc<std::sync::atomic::AtomicBool>,
+        pending_generation: Arc<std::sync::atomic::AtomicU64>,
+        interval: Duration,
+        max_attempts: usize,
+    ) -> bool {
+        let seen_generation = pending_generation.load(std::sync::atomic::Ordering::SeqCst);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let guard = LegacyCleanupRetryGuard {
+                host: host.clone(),
+                running,
+                pending_generation: pending_generation.clone(),
+                seen_generation,
+                interval,
+                max_attempts,
+                recheck_on_drop: false,
+            };
+            handle.spawn(Self::run_legacy_cleanup_retry_async_inner(
+                host,
+                pending_generation,
+                interval,
+                max_attempts,
+                Some(guard),
+            ));
+            true
+        } else {
+            let thread_running = running.clone();
+            let thread_generation = pending_generation.clone();
+            match std::thread::Builder::new()
+                .name("legacy-cleanup-retry".into())
+                .spawn(move || {
+                    let guard = LegacyCleanupRetryGuard {
+                        host: host.clone(),
+                        running: thread_running,
+                        pending_generation: thread_generation.clone(),
+                        seen_generation,
+                        interval,
+                        max_attempts,
+                        recheck_on_drop: false,
+                    };
+                    Self::run_legacy_cleanup_retry_blocking_inner(
+                        host,
+                        thread_generation,
+                        interval,
+                        max_attempts,
+                        Some(guard),
+                    );
+                }) {
+                Ok(_) => true,
+                Err(error) => {
+                    running.store(false, std::sync::atomic::Ordering::SeqCst);
+                    tracing::warn!(
+                        %error,
+                        "could not start legacy game-folder cleanup retry thread"
+                    );
+                    false
+                }
+            }
+        }
+    }
+
+    async fn run_legacy_cleanup_retry_async_inner(
+        host: std::sync::Weak<Self>,
+        pending_generation: Arc<std::sync::atomic::AtomicU64>,
+        interval: Duration,
+        max_attempts: usize,
+        mut guard: Option<LegacyCleanupRetryGuard>,
+    ) {
+        use crate::library::legacy_cleanup::{self, RetryOutcome};
+        use std::sync::atomic::Ordering;
+        const POLL_STEP: Duration = Duration::from_millis(500);
+        let step = interval.min(POLL_STEP).max(Duration::from_millis(1));
+        #[cfg(test)]
+        let mut total_attempts = 0usize;
+        loop {
+            let seen_gen = pending_generation.load(Ordering::SeqCst);
+            if let Some(g) = guard.as_mut() {
+                g.seen_generation = seen_gen;
+            }
+            for attempt in 1..=max_attempts {
+                let mut slept = Duration::ZERO;
+                while slept < interval {
+                    let Some(h) = host.upgrade() else { return };
+                    if h.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if !legacy_cleanup::has_pending(&h.app_document.read().unwrap()) {
+                        if let Some(g) = guard.as_mut() {
+                            g.recheck_on_drop = true;
+                        }
+                        return;
+                    }
+                    drop(h);
+                    let chunk = (interval - slept).min(step);
+                    tokio::time::sleep(chunk).await;
+                    slept += chunk;
+                }
+                let Some(h) = host.upgrade() else { return };
+                if h.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                #[cfg(test)]
+                {
+                    total_attempts += 1;
+                }
+                #[cfg(test)]
+                let attempt_number = total_attempts;
+                let outcome = tokio::task::spawn_blocking(move || {
+                    let outcome = h.retry_legacy_cleanup();
+                    #[cfg(test)]
+                    if outcome == RetryOutcome::StillPending
+                        && let Some(hook) = h.legacy_cleanup_after_attempt_hook()
+                    {
+                        hook(attempt_number);
+                    }
+                    outcome
+                })
+                .await
+                .unwrap_or(RetryOutcome::Stopped);
+                match outcome {
+                    RetryOutcome::Drained => {
+                        tracing::info!(attempt, "pending legacy game-folder cleanup drained");
+                        if let Some(g) = guard.as_mut() {
+                            g.recheck_on_drop = true;
+                        }
+                        return;
+                    }
+                    RetryOutcome::Stopped => return,
+                    RetryOutcome::StillPending => {}
+                }
+            }
+            let Some(h) = host.upgrade() else { return };
+            if h.stop.load(Ordering::Acquire) {
+                return;
+            }
+            if pending_generation.load(Ordering::SeqCst) == seen_gen {
+                let reload_host = Arc::clone(&h);
+                let _ =
+                    tokio::task::spawn_blocking(move || reload_host.reload_apps_checked()).await;
+            }
+            let current_gen = pending_generation.load(Ordering::SeqCst);
+            if current_gen != seen_gen
+                && legacy_cleanup::has_pending(&h.app_document.read().unwrap())
+            {
+                tracing::info!(
+                    previous_generation = seen_gen,
+                    current_generation = current_gen,
+                    "new pending legacy game-folder removals arrived; starting fresh retry budget"
+                );
+                continue;
+            }
+            tracing::info!(
+                attempts = max_attempts,
+                "pending legacy game-folder cleanup retry budget exhausted; remaining entries stay persisted for next startup"
+            );
+            return;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_legacy_cleanup_retry_blocking(
+        host: std::sync::Weak<Self>,
+        interval: Duration,
+        max_attempts: usize,
+    ) {
+        let pending_generation = host
+            .upgrade()
+            .and_then(|h| {
+                let key = std::ptr::from_ref(h.as_ref()) as usize;
+                let slots = LEGACY_CLEANUP_RETRY
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                slots
+                    .get(&key)
+                    .filter(|slot| slot.host.as_ptr() == std::ptr::from_ref(h.as_ref()))
+                    .map(|slot| slot.pending_generation.clone())
+            })
+            .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicU64::new(0)));
+        Self::run_legacy_cleanup_retry_blocking_inner(
+            host,
+            pending_generation,
+            interval,
+            max_attempts,
+            None,
+        );
+    }
+
+    fn run_legacy_cleanup_retry_blocking_inner(
+        host: std::sync::Weak<Self>,
+        pending_generation: Arc<std::sync::atomic::AtomicU64>,
+        interval: Duration,
+        max_attempts: usize,
+        mut guard: Option<LegacyCleanupRetryGuard>,
+    ) {
+        use crate::library::legacy_cleanup::{self, RetryOutcome};
+        use std::sync::atomic::Ordering;
+        const POLL_STEP: Duration = Duration::from_millis(500);
+        let step = interval.min(POLL_STEP).max(Duration::from_millis(1));
+        #[cfg(test)]
+        let mut total_attempts = 0usize;
+        loop {
+            let seen_gen = pending_generation.load(Ordering::SeqCst);
+            if let Some(g) = guard.as_mut() {
+                g.seen_generation = seen_gen;
+            }
+            for attempt in 1..=max_attempts {
+                let mut slept = Duration::ZERO;
+                while slept < interval {
+                    let Some(h) = host.upgrade() else { return };
+                    if h.stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    if !legacy_cleanup::has_pending(&h.app_document.read().unwrap()) {
+                        if let Some(g) = guard.as_mut() {
+                            g.recheck_on_drop = true;
+                        }
+                        return;
+                    }
+                    drop(h);
+                    let chunk = (interval - slept).min(step);
+                    std::thread::sleep(chunk);
+                    slept += chunk;
+                }
+                let Some(h) = host.upgrade() else { return };
+                if h.stop.load(Ordering::Acquire) {
+                    return;
+                }
+                #[cfg(test)]
+                {
+                    total_attempts += 1;
+                }
+                let outcome = h.retry_legacy_cleanup();
+                #[cfg(test)]
+                if outcome == RetryOutcome::StillPending
+                    && let Some(hook) = h.legacy_cleanup_after_attempt_hook()
+                {
+                    hook(total_attempts);
+                }
+                match outcome {
+                    RetryOutcome::Drained => {
+                        tracing::info!(attempt, "pending legacy game-folder cleanup drained");
+                        if let Some(g) = guard.as_mut() {
+                            g.recheck_on_drop = true;
+                        }
+                        return;
+                    }
+                    RetryOutcome::Stopped => return,
+                    RetryOutcome::StillPending => {}
+                }
+            }
+            let Some(h) = host.upgrade() else { return };
+            if h.stop.load(Ordering::Acquire) {
+                return;
+            }
+            if pending_generation.load(Ordering::SeqCst) == seen_gen {
+                let _ = h.reload_apps_checked();
+            }
+            let current_gen = pending_generation.load(Ordering::SeqCst);
+            if current_gen != seen_gen
+                && legacy_cleanup::has_pending(&h.app_document.read().unwrap())
+            {
+                tracing::info!(
+                    previous_generation = seen_gen,
+                    current_generation = current_gen,
+                    "new pending legacy game-folder removals arrived; starting fresh retry budget"
+                );
+                continue;
+            }
+            tracing::info!(
+                attempts = max_attempts,
+                "pending legacy game-folder cleanup retry budget exhausted; remaining entries stay persisted for next startup"
+            );
+            return;
+        }
+    }
+
+    /// Reset only web console credentials and persisted browser/API token revocations
+    /// inside `directory` without running full [`Host::load`] startup recovery, staged
+    /// backup restoration, Big Picture close, privacy-curtain cleanup, or party-audio
+    /// recovery against a live host.
+    pub fn reset_credentials_in_profile(
+        directory: &std::path::Path,
+        username: String,
+        password: &str,
+    ) -> Result<()> {
+        let credentials = Credentials::new(username, password)?;
+        std::fs::create_dir_all(directory)?;
+        let config = Config::load(&directory.join("sunshine.conf"))?;
+        let files = ProfileFiles::new(&config, directory);
+
+        // Clear browser sessions and API tokens in `aliases` before updating
+        // `credentials` so a running host polling `reload_credentials` observes
+        // the revocation in the same order as `Host::revoke_sign_ins`.
+        let mut aliases =
+            butterpollo_session::state::load_json(&files.aliases, json!({"root":{}}))?;
+        if !aliases.is_object() {
+            aliases = json!({"root":{}});
+        }
+        if !aliases["root"].is_object() {
+            aliases["root"] = json!({});
+        }
+        aliases["root"]["session_tokens"] = json!([]);
+        aliases["root"]["api_tokens"] = json!([]);
+        butterpollo_session::state::write_json(&files.aliases, &aliases)?;
+
+        let default_credentials = if files.credentials == files.paired {
+            json!({"root":{"uniqueid": uuid::Uuid::new_v4().to_string(), "named_devices": []}})
+        } else {
+            json!({})
+        };
+        let mut document =
+            butterpollo_session::state::load_json(&files.credentials, default_credentials)?;
+        let target = document
+            .as_object_mut()
+            .context("credentials file must be a JSON object")?;
+        let values = serde_json::to_value(&credentials)?;
+        for (key, value) in values
+            .as_object()
+            .context("serialized credentials must be a JSON object")?
+        {
+            target.insert(key.clone(), value.clone());
+        }
+        butterpollo_session::state::write_json(&files.credentials, &document)?;
+        Ok(())
     }
 }
 
@@ -898,6 +1711,59 @@ mod drop_outside_lock_tests {
         assert!(f.host.app_audio.lock().unwrap().is_some());
         *f.host.current_app.lock().unwrap() = None;
         f.host.reap_paused_display();
+        assert!(f.host.app_audio.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_guarded_stop_leaves_a_replaced_app_and_its_audio_alone() {
+        let f = crate::state::test_support::Fixture::new();
+        let mut running = crate::process::RunningApp::with_environment(
+            &butterpollo_session::state::App::desktop(),
+            Default::default(),
+        )
+        .unwrap();
+        running.owner = "owner".into();
+        running.generation = "new-launch".into();
+        let expected = app_identity(&running);
+        *f.host.app_audio.lock().unwrap() = Some(Arc::new(
+            butterpollo_win_io::audio_route::Route::detached(&f.host.directory),
+        ));
+        *f.host.current_app.lock().unwrap() = Some(running);
+        // A party-audio recovery journal is only consumed by party teardown's
+        // speaker recovery: its survival proves a mismatched guarded stop
+        // returned before reaching that teardown.
+        let journal = butterpollo_win_io::audio_party_route::journal_path(&f.host.directory);
+        std::fs::write(&journal, "not a journal").unwrap();
+        // The reaper decided on the previous launch's app: a new launch's
+        // app (same app and owner, fresh generation) is not stopped, and
+        // its audio route is not released under it.
+        let stale = (expected.0, expected.1.clone(), "old-launch".to_string());
+        assert!(!f.host.stop_app_if(AppStop::Test, Some(stale)));
+        assert!(
+            journal.exists(),
+            "a mismatched guarded stop must not reach party-audio teardown"
+        );
+        assert_eq!(
+            f.host
+                .current_app
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(app_identity),
+            Some(expected.clone())
+        );
+        assert!(f.host.app_audio.lock().unwrap().is_some());
+        // Expecting no app does not stop one either.
+        assert!(!f.host.stop_app_if(AppStop::Test, None));
+        assert!(journal.exists());
+        assert!(f.host.current_app.lock().unwrap().is_some());
+        // The app the stop was decided on is stopped, with its route.
+        assert!(f.host.stop_app_if(AppStop::Test, Some(expected)));
+        assert!(
+            !journal.exists(),
+            "party-audio teardown consumes the journal on a stop that goes ahead"
+        );
+        assert!(f.host.current_app.lock().unwrap().is_none());
         assert!(f.host.app_audio.lock().unwrap().is_none());
     }
 

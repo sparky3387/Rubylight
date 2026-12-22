@@ -19,11 +19,21 @@ pub fn refused(key: &str, value: &str, error: &str) {
     }
 }
 pub fn first_report(key: &str, value: &str) -> bool {
-    static SEEN: std::sync::Mutex<std::collections::BTreeSet<(String, String)>> =
-        std::sync::Mutex::new(std::collections::BTreeSet::new());
-    SEEN.lock()
-        .unwrap()
-        .insert((key.to_owned(), value.to_owned()))
+    static SEEN: std::sync::Mutex<
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+    > = std::sync::Mutex::new(std::collections::BTreeMap::new());
+    let mut seen = SEEN.lock().unwrap();
+    if let Some(values) = seen.get_mut(key) {
+        if values.contains(value) {
+            return false;
+        }
+        values.insert(value.to_owned())
+    } else {
+        let mut values = std::collections::BTreeSet::new();
+        values.insert(value.to_owned());
+        seen.insert(key.to_owned(), values);
+        true
+    }
 }
 /// Report `value` unless it is the default the caller falls back to.
 pub fn fallback(key: &str, value: &str, default: &str) {
@@ -44,9 +54,44 @@ pub fn number_text(value: &str) -> &str {
 }
 /// A boolean setting's text as the host reads it, `None` when it is neither.
 pub fn parse_boolean(value: &str) -> Option<bool> {
-    match unquote(value.trim()).to_ascii_lowercase().as_str() {
-        "true" | "yes" | "1" | "enable" | "enabled" | "on" => Some(true),
-        "false" | "no" | "0" | "disable" | "disabled" | "off" => Some(false),
+    let s = unquote(value.trim());
+    match s.len() {
+        1 => match s.as_bytes()[0] {
+            b'1' => Some(true),
+            b'0' => Some(false),
+            _ => None,
+        },
+        2 => {
+            if s.eq_ignore_ascii_case("on") {
+                Some(true)
+            } else if s.eq_ignore_ascii_case("no") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        3 => {
+            if s.eq_ignore_ascii_case("yes") {
+                Some(true)
+            } else if s.eq_ignore_ascii_case("off") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        4 => s.eq_ignore_ascii_case("true").then_some(true),
+        5 => s.eq_ignore_ascii_case("false").then_some(false),
+        6 => s.eq_ignore_ascii_case("enable").then_some(true),
+        7 => {
+            if s.eq_ignore_ascii_case("enabled") {
+                Some(true)
+            } else if s.eq_ignore_ascii_case("disable") {
+                Some(false)
+            } else {
+                None
+            }
+        }
+        8 => s.eq_ignore_ascii_case("disabled").then_some(false),
         _ => None,
     }
 }

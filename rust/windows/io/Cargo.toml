@@ -9,7 +9,9 @@ license.workspace = true
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 tracing.workspace = true
+zeroize = "1"
 butterpollo-config = { path = "../../core/config" }
 butterpollo-input-policy = { path = "../../core/input-policy" }
 butterpollo-media-policy = { path = "../../core/media-policy" }
@@ -26,8 +28,12 @@ windows-core = "0.62.2"
 windows-service = "=0.8.1"
 windows = { version = "0.62.2", features = [
     "ApplicationModel",
+    "ApplicationModel_DataTransfer",
+    "Foundation",
     "Management_Deployment",
     "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_Dwm",
@@ -80,6 +86,7 @@ windows = { version = "0.62.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Input_Pointer",
     "Win32_UI_Input_Touch",
+    "Win32_UI_Input_XboxController",
     "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",

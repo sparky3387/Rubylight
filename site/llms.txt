@@ -1,0 +1,46 @@
+# Rubylight
+
+> Rubylight is a free, open-source Windows host for low-latency game streaming to Nightjar, Moonlight-compatible clients and modern browsers. It supports 4K120 HDR, Workstation Mode for isolated background sessions, and optional MCP computer use for AI agents.
+
+Rubylight is licensed under GPL-3.0. It was called Butterpollo until October 2026; the executable, profile folder and `BUTTERPOLLO_*` environment variables keep that name. Nightjar is the matching client, developed in `client/` and released from the separate [nightjar repository](https://github.com/RamazanKara/nightjar).
+
+## Requirements
+
+- Windows x64 host. Development on `main` targets AMD Radeon GPUs (AMF), NVIDIA GPUs (NVENC) and Intel GPUs (Quick Sync).
+- Network: local network, private VPN or direct internet play. Ethernet is recommended for the host.
+- Client: any Moonlight-compatible client or a modern WebRTC browser.
+
+## Key features
+
+- 4K120 HDR streaming with PyroWave 4:4:4, Real VRR, Frame Warp 2 and Direct-UDP input.
+- Workstation Mode: runs approved apps or a full desktop in an isolated background session with pinned input, private clipboard, scoped files and timed audio.
+- MCP computer use: a standalone `rubylight-mcp` server with explicit local approval, a live audit feed and `Ctrl+Alt+Esc` panic takeover.
+- Browser streaming: zero-install `/play` and `/guest` pages, plus the isolated `/work/` client.
+- Host-drawn Couch Menu, Couch Party Audio, Quick Suspend, Instant Replay DVR and Away Wake Relay.
+
+## Documentation
+
+- [Documentation index](https://github.com/RamazanKara/Rubylight/blob/main/docs/README.md)
+- [Getting started](https://github.com/RamazanKara/Rubylight/blob/main/docs/getting-started.md)
+- [Workstation Mode](https://github.com/RamazanKara/Rubylight/blob/main/docs/workstation-mode.md)
+- [MCP Computer Use](https://github.com/RamazanKara/Rubylight/blob/main/docs/mcp-computer-use.md)
+- [Configuration](https://github.com/RamazanKara/Rubylight/blob/main/docs/configuration.md)
+- [Troubleshooting](https://github.com/RamazanKara/Rubylight/blob/main/docs/troubleshooting.md)
+- [Features](https://github.com/RamazanKara/Rubylight/blob/main/docs/features.md)
+- [Play over the internet](https://github.com/RamazanKara/Rubylight/blob/main/docs/internet-play.md)
+- [Performance](https://github.com/RamazanKara/Rubylight/blob/main/docs/performance.md)
+- [Hardware matrix](https://github.com/RamazanKara/Rubylight/blob/main/docs/hardware-matrix.md)
+- [Architecture](https://github.com/RamazanKara/Rubylight/blob/main/docs/architecture.md)
+- [Privacy](https://github.com/RamazanKara/Rubylight/blob/main/docs/privacy.md)
+- [HTTP API](https://github.com/RamazanKara/Rubylight/blob/main/docs/api.md)
+- [Native API](https://github.com/RamazanKara/Rubylight/blob/main/docs/native-api.md)
+- [Webhooks](https://github.com/RamazanKara/Rubylight/blob/main/docs/webhooks.md)
+- [Release notes](https://github.com/RamazanKara/Rubylight/blob/main/rust/RELEASE_NOTES.md)
+
+## Links
+
+- [Rubylight website](https://ramazankara.github.io/Rubylight/)
+- [Nightjar client repository](https://github.com/RamazanKara/nightjar)
+- [Building from source](https://github.com/RamazanKara/Rubylight/blob/main/docs/building.md)
+- [Issues](https://github.com/RamazanKara/Rubylight/issues)
+- [License](https://github.com/RamazanKara/Rubylight/blob/main/LICENSE)

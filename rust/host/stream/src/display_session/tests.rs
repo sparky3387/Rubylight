@@ -29,7 +29,9 @@ use std::{
     time::Duration,
 };
 
-pub(crate) use super::test_support::{retained_display, retained_on, test_prepared};
+pub(crate) use super::test_support::{
+    retained_display, retained_headless, retained_on, retained_physical, test_prepared,
+};
 
 thread_local! {
     /// How often this thread held off the watch over a woken display.

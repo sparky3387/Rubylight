@@ -186,6 +186,13 @@ public final class WaveformHapticsSheet {
         focusables.put(KEY_FALLBACK, fallbackToggle);
         sheet.addNote(root, context.getString(R.string.waveform_haptics_fallback_note), false);
 
+        for (View focusable : focusables.values()) {
+            if (focusable instanceof MaterialButton) {
+                sheet.setFirstAction((MaterialButton) focusable);
+                break;
+            }
+        }
+
         if (restoreKey != null) {
             View target = focusables.get(restoreKey);
             if (target != null) {

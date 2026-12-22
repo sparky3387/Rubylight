@@ -104,20 +104,80 @@ class Stale(unittest.TestCase):
                 '| --- | --- | --- |',
                 '| Settings | `config.rs`, `config/`, `Config` | `state.rs`, `web.rs` |',
                 '| Words | `lost.rs` and `rust/host/src/state.rs` | none |',
-                '| A folder named like one of the tree | | `rust/own.rs`, `rust/none.rs` |',
+                '| A folder named like one of the tree | | `rust/own.rs`, `rust/none.rs`, `rust/{own, gone}.rs` |',
                 '',
                 'After the table `config.rs` is only a word again.'))
             self.assertEqual(code_map.stale(text, folder / 'docs'), [
                 (1, 'rust/core/src/gone.rs', 'no such file'), (5, 'rust/host/src/web.rs', 'no such file'),
-                (6, 'rust/core/src/lost.rs', 'no such file'), (7, 'rust/none.rs', 'no such file')])
+                (6, 'rust/core/src/lost.rs', 'no such file'), (7, 'rust/none.rs', 'no such file'),
+                (7, 'rust/gone.rs', 'no such file')])
+
+    def test_brace_and_wildcard_table_column_headers_are_expanded_and_checked(self):
+        with tempfile.TemporaryDirectory() as temp:
+            folder = pathlib.Path(temp)
+            for name in ('docs', 'rust/windows/abi/src', 'rust/windows/io/src', 'protocol/desktop/src', 'protocol/desktop-ui/src/ui'):
+                (folder / name).mkdir(parents=True)
+            for name in ('rust/windows/io/src/audio.rs', 'protocol/desktop/src/main.rs', 'protocol/desktop-ui/src/ui/home.rs'):
+                (folder / name).write_text('', encoding='utf-8')
+            text = chr(10).join((
+                '| Area | `rust/windows/{abi, io}/src/` | `protocol/desktop*/src/` |',
+                '| --- | --- | --- |',
+                '| Good | `io/src/audio.rs`, `audio.rs`, `runtime.json` | `desktop/src/main.rs`, `ui/home.rs`, `ui/{home}.rs` |',
+                '| Bad | `io/src/missing.rs`, `gone.rs` | `desktop/src/nope.rs`, `ui/{home,missing}.rs` |',
+            ))
+            self.assertEqual(code_map.stale(text, folder / 'docs'), [
+                (4, 'rust/windows/abi/src/io/src/missing.rs', 'no such file'),
+                (4, 'rust/windows/abi/src/gone.rs', 'no such file'),
+                (4, 'protocol/desktop/src/desktop/src/nope.rs', 'no such file'),
+                (4, 'protocol/desktop/src/ui/missing.rs', 'no such file'),
+            ])
 
 
 class Repository(unittest.TestCase):
     def test_the_maps_name_only_what_exists(self):
         for name in code_map.MAPS:
             with self.subTest(map=name):
-                path = code_map.ROOT / name
-                self.assertEqual(code_map.stale(path.read_text(encoding='utf-8'), path.parent), [])
+                self.assertEqual(code_map.check_doc(name), [])
+
+    def test_agent_docs_name_only_what_exists(self):
+        docs = code_map.agent_docs()
+        self.assertIn('AGENTS.md', docs)
+        self.assertIn('client/AGENTS.md', docs)
+        self.assertIn('.agents/skills/merge-pr/SKILL.md', docs)
+        for name in docs:
+            with self.subTest(doc=name):
+                self.assertEqual(code_map.check_doc(name), [])
+
+    def test_stale_skips_fenced_blocks_and_checks_braces_and_extra_roots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for rel in ('client/scripts', 'client/docs', 'tools', 'rust/core/src'):
+                (root / rel).mkdir(parents=True)
+            for rel in ('client/scripts/gen.py', 'client/docs/settings.md', 'tools/dev.py',
+                        'rust/core/src/a.rs', 'rust/core/src/b.rs'):
+                (root / rel).write_text('', encoding='utf-8')
+            text = '\n'.join((
+                'Valid: `scripts/gen.py`, `tools/dev.py`, `rust/core/src/{a,b}.rs`.',
+                '```powershell',
+                'python `rust/core/src/not_checked.rs`',
+                '```',
+                'Missing: `rust/core/src/{a,gone}.rs`, `{tools,client}/does-not-exist.py`, `client/docs/{settings.md,missing.md}`.',
+                '',
+                '| Tool (`tools/`) | Docs (`docs/`) |',
+                '| --- | --- |',
+                '| `dev.py` | `settings.md`, `tools/dev.py` |',
+            ))
+            problems = code_map.stale(text, root / 'client', root=root / 'client', extra_roots=(root,))
+            self.assertEqual(problems, [
+                (5, 'rust/core/src/gone.rs', 'no such file'),
+                (5, 'tools/does-not-exist.py', 'no such file'),
+                (5, 'client/does-not-exist.py', 'no such file'),
+                (5, 'client/docs/missing.md', 'no such file'),
+            ])
+            self.assertTrue(code_map.is_checked_doc('AGENTS.md'))
+            self.assertTrue(code_map.is_checked_doc('client/AGENTS.md'))
+            self.assertTrue(code_map.is_checked_doc('.agents/skills/merge-pr/SKILL.md'))
+            self.assertFalse(code_map.is_checked_doc('docs/building.md'))
 
     def test_index_reads_this_tree(self):
         rows = {path: (lines, tests, text) for path, lines, tests, text in code_map.index(['tools'])}
@@ -144,6 +204,51 @@ class Repository(unittest.TestCase):
         self.assertFalse(code_map.ours('client/protocol/vendor/x/src/lib.rs'))
         self.assertFalse(code_map.ours('docs/configuration.md'))
         self.assertTrue(code_map.ours('rust/host/src/stream.rs'))
+
+    def test_malformed_brace_header_fails_with_diagnostic_and_never_hangs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            docs = root / 'docs'
+            docs.mkdir()
+            for bad in ('`rust/windows/{}/src/`', '`rust/windows/{,}/src/`', '`rust/windows/{a/src/`'):
+                text = f'| Col ({bad}) |\n| --- |\n| `lib.rs` |\n'
+                problems = code_map.stale(text, docs)
+                self.assertTrue(
+                    any('malformed brace pattern' in reason for _, _, reason in problems),
+                    (bad, problems),
+                )
+
+    def test_hot_keeps_live_grouped_wildcard_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            strings = root / 'client/protocol/desktop-config/src/strings'
+            strings.mkdir(parents=True)
+            (strings / 'de.jsonl').write_text('{}\n', encoding='utf-8')
+            (strings / 'tests.rs').write_text('//! Tests.\n', encoding='utf-8')
+            res_values = root / 'client/app/src/main/res/values-de'
+            res_values.mkdir(parents=True)
+            (res_values / 'strings_home.xml').write_text('<resources/>\n', encoding='utf-8')
+            self.assertEqual(
+                code_map.grouped('client/protocol/desktop-config/src/strings/tests.rs'),
+                'client/protocol/desktop-config/src/strings/tests.rs',
+            )
+            self.assertTrue(code_map._exists_on_disk('client/protocol/desktop-config/src/strings/*.jsonl', root=root))
+            self.assertFalse(code_map._exists_on_disk('client/protocol/desktop-config/src/strings/*.rs', root=root))
+            history = [
+                ('fix: translation', {
+                    code_map.grouped('client/protocol/desktop-config/src/strings/de.jsonl'),
+                    code_map.grouped('client/app/src/main/res/values-de/strings_home.xml'),
+                    code_map.grouped('client/protocol/desktop-config/src/strings/de.rs'),
+                    code_map.grouped('client/protocol/desktop-config/src/strings/tests.rs'),
+                }),
+            ]
+            live_paths = [row[2] for row in code_map._hot_rows(history, include_deleted=False, root=root)]
+            self.assertIn('client/protocol/desktop-config/src/strings/*.jsonl', live_paths)
+            self.assertIn('client/app/src/main/res/values*/strings_home.xml', live_paths)
+            self.assertIn('client/protocol/desktop-config/src/strings/tests.rs', live_paths)
+            self.assertNotIn('client/protocol/desktop-config/src/strings/*.rs', live_paths)
+            all_paths = [row[2] for row in code_map._hot_rows(history, include_deleted=True, root=root)]
+            self.assertIn('client/protocol/desktop-config/src/strings/*.rs', all_paths)
 
     def test_command_line(self):
         out = io.StringIO()

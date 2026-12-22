@@ -10,7 +10,9 @@ use butterpollo_win_graphics::capture::{GpuImage, Pixel};
 /// `display_in_hdr` is the capture's reading of the output's colour space (HDR10 or not); the
 /// frames' pixel format cannot stand in for it, since FP16 frames come from SDR outputs too.
 /// GameStream keeps its own behaviour for this case. `running` tells a display that left HDR
-/// from one that never was in it.
+/// from one that never was in it. Mid-stream, [`Media::webrtc_hdr_gate`] is the sustained-SDR
+/// version of this check; this one-shot form is the startup path, where a display that never
+/// entered HDR fails at once, as GameStream's startup fallback does.
 pub(crate) fn require_hdr_source(
     s: &Session,
     display_in_hdr: impl FnOnce() -> Option<bool>,
@@ -56,6 +58,47 @@ pub(crate) fn should_fallback_hdr_to_sdr(
 }
 
 impl Media {
+    /// Mid-stream WebRTC HDR gate: `Ok(true)` holds the frame back (the
+    /// client keeps the last HDR picture) while SDR is only transient,
+    /// inside `HDR_FALLBACK_GRACE`; `Ok(false)` proceeds. Sustained SDR
+    /// past the grace ends the session, as a user turning HDR off mid-stream
+    /// must, while a mode-switch blink no longer kills the stream on its
+    /// first SDR frame. Non-WebRTC and SDR streams are never gated here:
+    /// GameStream falls back to ten-bit SDR through [`Self::sync_hdr_state`].
+    pub(super) fn webrtc_hdr_gate(
+        &self,
+        s: &Session,
+        tracker: &mut HdrFallback,
+        display_in_hdr: Option<bool>,
+        rtx_hdr_active: bool,
+        now: Instant,
+    ) -> Result<bool> {
+        if s.launch.transport != Transport::WebRtc || !s.config.hdr {
+            return Ok(false);
+        }
+        // RTX HDR generates the HDR picture from an SDR panel: the display
+        // reading SDR is not the stream leaving HDR.
+        if rtx_hdr_active {
+            let _ = tracker.sustained_sdr(Some(true), now);
+            return Ok(false);
+        }
+        match display_in_hdr {
+            Some(true) => {
+                let _ = tracker.sustained_sdr(Some(true), now);
+                Ok(false)
+            }
+            Some(false) => {
+                if tracker.sustained_sdr(Some(false), now) {
+                    bail!(
+                        "the display left HDR during the stream; the HDR stream ended instead of showing SDR as HDR. Keep Windows HDR on for this display, or start an SDR stream"
+                    )
+                }
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     pub(super) fn set_display_hdr_metadata(
         &self,
         s: &Session,
@@ -115,8 +158,9 @@ impl Media {
         tracker: &mut HdrFallback,
         now: Instant,
     ) -> bool {
+        let webrtc = s.launch.transport == Transport::WebRtc;
         match tracker.observe_for_encoder(
-            s.launch.transport == Transport::WebRtc,
+            webrtc,
             s.config.hdr,
             stream.hdr,
             image.pixel == Pixel::Bgra8,
@@ -126,6 +170,9 @@ impl Media {
             now,
         ) {
             HdrTransition::None => false,
+            // WebRTC never falls back to SDR: the gate in the run loop holds
+            // transient SDR frames and ends the session on sustained SDR.
+            HdrTransition::FallbackToSdr if webrtc => false,
             HdrTransition::FallbackToSdr => {
                 self.apply_hdr_fallback(
                     s,
@@ -136,6 +183,7 @@ impl Media {
                 prepared.note_hdr_fallback();
                 true
             }
+            HdrTransition::RestoreHdr if webrtc => false,
             HdrTransition::RestoreHdr => {
                 restore_hdr(stream, &s.config);
                 let display_metadata = image.gpu.hdr_metadata();
@@ -297,5 +345,114 @@ mod tests {
             HdrTransition::FallbackToSdr
         );
         assert!(fallback_is_mid_stream(&recovered, true));
+    }
+
+    /// A `Media` on free loopback ports for this test process.
+    ///
+    /// `Media::new` synchronously binds the configured video/audio ports and
+    /// the fixture host keeps the defaults (video 47998, audio 48000): a
+    /// running installed host or a parallel test process holding them, or a
+    /// Windows excluded-port range (Hyper-V/WinNAT) covering them, fails the
+    /// bind (WSAEACCES 10013) before the gate under test ever runs. Probe a
+    /// pid-staggered port slot instead — every UDP port `Media::new` binds,
+    /// plus the spare claim port held until `Media::new` returns, as
+    /// `reconnect_harness::claim_slot` does — then point the fixture config
+    /// at it, as the rtsp_server and WebRTC session tests do.
+    fn media_fixture(f: &crate::state::test_support::Fixture) -> std::sync::Arc<Media> {
+        static NEXT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+        const SLOTS: u16 = (40000 - 22000) / 32;
+        let bind: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let start = (std::process::id() % u32::from(SLOTS)) as u16;
+        let mut chosen = None;
+        for _ in 0..SLOTS {
+            let index = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let base = 22000 + (start.wrapping_add(index) % SLOTS) * 32;
+            let ports = butterpollo_config::config::Ports::from_base(base);
+            let Ok(claim) = std::net::UdpSocket::bind((bind, base + 22)) else {
+                continue;
+            };
+            let free = [ports.video, ports.control, ports.audio, ports.mic]
+                .into_iter()
+                .all(|port| std::net::UdpSocket::bind((bind, port)).is_ok());
+            if !free {
+                continue;
+            }
+            chosen = Some((base, ports, claim));
+            break;
+        }
+        let (base, ports, _claim) =
+            chosen.expect("media fixture: no free loopback UDP port slot in 22000..40000");
+        *f.host.config.write().unwrap() =
+            butterpollo_config::config::Config::parse(&format!("port = {base}\n")).unwrap();
+        let attempted = format!(
+            "media fixture bind {bind}:{} (video), {bind}:{} (audio) from port setting {base}",
+            ports.video, ports.audio
+        );
+        Media::new(f.host.clone(), bind).expect(&attempted)
+    }
+
+    #[test]
+    fn webrtc_gate_holds_transient_sdr_and_ends_only_on_sustained_sdr() {
+        let f = crate::state::test_support::Fixture::new();
+        let mut launch = f.launch(f.client(u32::MAX), Role::Stream);
+        launch.transport = Transport::WebRtc;
+        let session = Session::new(
+            launch,
+            butterpollo_media_policy::rtsp::Negotiated {
+                hdr: true,
+                ..Default::default()
+            },
+        );
+        let media = media_fixture(&f);
+        let now = Instant::now();
+        let grace = butterpollo_media_policy::hdr::HDR_FALLBACK_GRACE;
+        let mut tracker = HdrFallback::default();
+        // Transient SDR inside the grace is held back, not fatal.
+        assert!(
+            media
+                .webrtc_hdr_gate(&session, &mut tracker, Some(false), false, now)
+                .unwrap()
+        );
+        assert!(
+            media
+                .webrtc_hdr_gate(
+                    &session,
+                    &mut tracker,
+                    Some(false),
+                    false,
+                    now + grace - Duration::from_millis(1),
+                )
+                .unwrap()
+        );
+        // HDR returns: the window resets and the frame proceeds.
+        assert!(
+            !media
+                .webrtc_hdr_gate(&session, &mut tracker, Some(true), false, now + grace)
+                .unwrap()
+        );
+        // Sustained SDR past the grace ends the stream.
+        let sdr_at = now + grace + Duration::from_millis(100);
+        assert!(
+            media
+                .webrtc_hdr_gate(&session, &mut tracker, Some(false), false, sdr_at)
+                .unwrap()
+        );
+        assert!(
+            media
+                .webrtc_hdr_gate(&session, &mut tracker, Some(false), false, sdr_at + grace)
+                .is_err()
+        );
+        // RTX HDR generating HDR from an SDR panel is never gated.
+        let mut tracker = HdrFallback::default();
+        assert!(
+            !media
+                .webrtc_hdr_gate(&session, &mut tracker, Some(false), true, now)
+                .unwrap()
+        );
+        assert!(
+            !media
+                .webrtc_hdr_gate(&session, &mut tracker, Some(false), true, now + grace * 2)
+                .unwrap()
+        );
     }
 }

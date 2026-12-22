@@ -30,10 +30,10 @@ use std::time::{Duration, Instant};
 
 pub use audio::AUDIO_QUEUE_BOUND;
 pub use gauges::{AudioGauges, VideoGauges};
-pub use net::{is_nat64_with, is_private, ReceiveBuffer};
+pub use net::{is_nat64_with, is_on_link, is_private, ReceiveBuffer};
 pub use roam::{NetworkChange, NetworkHint, RoamingConfig};
 pub(crate) use shared::Shared;
-pub use video::DECODE_UNIT_QUEUE_BOUND;
+pub use video::{ChunkBatch, DECODE_UNIT_QUEUE_BOUND, VideoChunk};
 
 use shared::{io_code, HostWatch, Microphone, Parts};
 use start::start;
@@ -227,6 +227,41 @@ pub trait VideoDecoder: Send {
     /// [`crate::video::VideoSink::chunk`]. Chunks the decoder never sees (a full queue) are
     /// caught by the frame itself, which carries them all.
     fn chunk(&mut self, _first: bool, _flags: u32, _payload: &[u8]) {}
+    /// The early chunks of one batch in arrival order, when the receiver collected several
+    /// between two frames: the default hands them to [`VideoDecoder::chunk`] one at a time. A
+    /// decoder that takes a run of records at once overrides this and reads each chunk's
+    /// [`VideoChunk::framed`] bytes where they were staged, copying nothing; the batch's
+    /// [`ChunkBatch::framed_bytes`] is a whole run in the records envelope's layout. Returns how
+    /// many of the batch's chunks it took: the rest are dropped and counted, which the frame
+    /// itself makes harmless.
+    fn chunks(&mut self, chunks: &[VideoChunk<'_>]) -> i32 {
+        for chunk in chunks {
+            self.chunk(chunk.first, chunk.flags, chunk.data);
+        }
+        chunks.len() as i32
+    }
+    /// All the early chunks of one staged [`ChunkBatch`] in arrival order, the unit the decoder
+    /// thread drains from the queue. The default splits the batch into descriptor slices of up
+    /// to the receive batch size and hands each to [`VideoDecoder::chunks`]. A decoder that
+    /// wants zero-copy runs overrides this and uses [`ChunkBatch::framed_range`] to slice a
+    /// checked run straight out of the batch's single backing buffer, copying only what carries
+    /// over to a later submit. Returns how many of the batch's chunks it took: the rest are
+    /// dropped and counted, which the frame itself makes harmless.
+    fn chunk_batch(&mut self, batch: &ChunkBatch) -> i32 {
+        let mut taken = 0usize;
+        let mut slices = [VideoChunk::default(); net::RECEIVE_BATCH];
+        let mut start = 0;
+        while start < batch.len() {
+            let count = batch.fill_slices(start, &mut slices);
+            if count == 0 {
+                break;
+            }
+            let got = self.chunks(&slices[..count]);
+            taken += got.clamp(0, count as i32) as usize;
+            start += count;
+        }
+        taken.min(batch.len()) as i32
+    }
     /// Every frame decodes without the one before it (PyroWave), so a frame the decoder is
     /// behind on may give way to a newer one already queued: it then goes to
     /// [`VideoDecoder::skip`] instead of [`VideoDecoder::submit`], and early chunks of a frame
@@ -402,6 +437,9 @@ pub struct StartError {
     pub stage: Stage,
     pub code: i32,
     pub message: String,
+    /// True if rolling back a partially-started session had to abandon a wedged video thread
+    /// that may still borrow the decoder / GPU device.
+    pub video_abandoned: bool,
 }
 
 impl std::fmt::Display for StartError {
@@ -492,7 +530,7 @@ impl Session {
                 parts.shared.started();
                 Ok(Session { parts })
             }
-            Err(error) => {
+            Err(mut error) => {
                 // One report per attempt: the stage failure, never a termination beside it.
                 if let Some(code) = parts.shared.start_failed() {
                     listener.log(&format!(
@@ -500,7 +538,7 @@ impl Session {
                     ));
                 }
                 listener.stage_failed(error.stage, error.code);
-                parts.teardown();
+                error.video_abandoned = !parts.teardown();
                 Err(error)
             }
         }
@@ -509,7 +547,7 @@ impl Session {
     /// Whether the connection ended with this session's host's disconnect rather than a silence
     /// ([`ControlHandle::said_goodbye`]).
     pub fn host_said_goodbye(&self) -> bool {
-        self.control().said_goodbye()
+        self.control_opt().is_some_and(|control| control.said_goodbye())
     }
 
     /// Readies the check after the host's goodbye ([`crate::host_loss`]): `port` is the PC's HTTPS
@@ -528,14 +566,23 @@ impl Session {
         });
     }
 
+    fn control_opt(&self) -> Option<&ControlHandle> {
+        self.parts.control.as_ref()
+    }
+
+    /// The control stream. Invariant, not a reachable panic: a `Session` is constructed
+    /// only at the end of [`Session::start`], after `start` has stored the control handle,
+    /// and teardown stops it without ever clearing the field. Callers that have a
+    /// no-control answer use [`Session::control_opt`] instead.
     fn control(&self) -> &ControlHandle {
-        self.parts
-            .control
-            .as_ref()
+        self.control_opt()
             .expect("a started session has a control stream")
     }
 
     /// The negotiated stream: format, ports, encryption, host control messages and more.
+    /// Invariant, not a reachable panic: `start` stores the outcome before the session is
+    /// constructed and nothing ever clears it; the `&RtspOutcome` return has no `None`
+    /// form for the apps that read it right after a successful start.
     pub fn outcome(&self) -> &RtspOutcome {
         self.parts
             .outcome
@@ -562,11 +609,25 @@ impl Session {
         self.parts.audio_shared.pending_ms()
     }
 
-    /// The host's resolved address.
-    pub fn remote_address(&self) -> SocketAddr {
-        self.parts
-            .remote
-            .expect("a started session has resolved the host")
+    /// The host's resolved address, or `None` if none was resolved.
+    pub fn remote_address(&self) -> Option<SocketAddr> {
+        self.parts.remote
+    }
+
+    /// Toggles client-to-host uplink `RLKA` Wi-Fi keep-awake datagrams on the video socket live
+    /// (for Stream Doctor apply/undo parity with the host's downlink gap-fill).
+    pub fn set_wifi_keepawake_uplink(&self, enabled: bool) {
+        let interval = enabled.then_some(Duration::from_millis(u64::from(
+            rubylight_protocol::wifi_keepawake::UPLINK_INTERVAL_MS,
+        )));
+        if let Some(handle) = self
+            .parts
+            .video
+            .as_ref()
+            .and_then(video::VideoStream::ping_handle)
+        {
+            handle.set_keepawake(interval);
+        }
     }
 
     /// Runs `f` on the input queue (`LiSend*`): keyboard, mouse, controllers, touch, pen,
@@ -582,32 +643,43 @@ impl Session {
 
     /// `LiRequestIdrFrame`: drops pending invalidations and asks for a key frame.
     pub fn request_idr_frame(&self) {
-        self.control().with_session(|s| s.request_idr_frame());
+        if let Some(control) = self.control_opt() {
+            control.with_session(|s| s.request_idr_frame());
+        }
     }
 
     /// Sends a control message, such as Rubylight's 0x55xx messages (phase lock reports,
     /// display caps, reconfigure, host timing requests, cursor shape requests, controller
     /// audio).
     pub fn send(&self, message: ClientMessage) -> Result<(), SendError> {
-        self.control().send(message)
+        match self.control_opt() {
+            Some(control) => control.send(message),
+            None => Err(SendError::Stopped),
+        }
     }
 
     /// Sends a clock sync probe (0x5537) stamped `client_us` and returns its sequence.
     pub fn send_clock_sync_probe(&self, client_us: u64) -> Result<u32, SendError> {
-        self.control()
-            .with_session(|s| s.send_clock_sync_probe(client_us))
+        match self.control_opt() {
+            Some(control) => control.with_session(|s| s.send_clock_sync_probe(client_us)),
+            None => Err(SendError::Stopped),
+        }
     }
 
     /// Sends a Vibepollo / Rubylight capture-clock probe (0x5510) stamped `client_us`.
     pub fn send_capture_clock_probe(&self, client_us: u64) -> Result<(), SendError> {
-        self.control()
-            .with_session(|s| s.send_capture_clock_probe(client_us))
+        match self.control_opt() {
+            Some(control) => control.with_session(|s| s.send_capture_clock_probe(client_us)),
+            None => Err(SendError::Stopped),
+        }
     }
 
     /// The host display's HDR state and metadata (`LiGetHdrMetadata`).
     pub fn hdr(&self) -> (bool, Option<HdrMetadata>) {
-        self.control()
-            .with_session_quiet(|s| (s.hdr_enabled(), s.hdr_metadata()))
+        match self.control_opt() {
+            Some(control) => control.with_session_quiet(|s| (s.hdr_enabled(), s.hdr_metadata())),
+            None => (false, None),
+        }
     }
 
     /// Whether a microphone stream was negotiated with encryption.
@@ -721,7 +793,7 @@ impl Session {
 
     /// ENet's round-trip time and its variance, while connected.
     pub fn rtt(&self) -> Option<(Duration, Duration)> {
-        self.control().round_trip_time()
+        self.control_opt().and_then(|control| control.round_trip_time())
     }
 
     /// The video figures a decoder may read while it decodes, None without video. They never
@@ -736,11 +808,12 @@ impl Session {
     }
 
     pub fn stats(&self) -> SessionStats {
-        let control = self.control();
+        let control = self.control_opt();
         let mut stats = SessionStats {
-            rtt: control.round_trip_time(),
-            input_contact_lost: control.contact_lost(),
-            connection_status: Some(control.with_session_quiet(|s| s.connection_status())),
+            rtt: control.and_then(|control| control.round_trip_time()),
+            input_contact_lost: control.is_some_and(|control| control.contact_lost()),
+            connection_status: control
+                .map(|control| control.with_session_quiet(|s| s.connection_status())),
             audio: *self
                 .parts
                 .audio_shared
@@ -772,13 +845,20 @@ impl Session {
 
     /// `LiStopConnection`: stops every stream; no termination is reported afterwards.
     pub fn stop(mut self) {
-        self.parts.teardown();
+        let _ = self.parts.teardown();
+    }
+
+    /// Like [`Self::stop`], returning `true` when video threads stopped cleanly or `false` if a
+    /// wedged video thread was abandoned past the teardown deadline and may still hold the
+    /// decoder / GPU device.
+    pub fn stop_checked(mut self) -> bool {
+        self.parts.teardown()
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        self.parts.teardown();
+        let _ = self.parts.teardown();
     }
 }
 

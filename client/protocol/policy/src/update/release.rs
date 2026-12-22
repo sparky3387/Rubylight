@@ -378,7 +378,10 @@ mod tests {
             Some(apk)
         );
         let comment_at_64 = format!("# {}  ignored\n", "é".repeat(40));
-        assert_eq!(ChecksumFile::find(&comment_at_64, "nightjar-0.7.0.apk"), None);
+        assert_eq!(
+            ChecksumFile::find(&comment_at_64, "nightjar-0.7.0.apk"),
+            None
+        );
         assert_eq!(ChecksumFile::hex(&[0, 0xff, 0x10]), "00ff10");
     }
 

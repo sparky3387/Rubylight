@@ -17,7 +17,10 @@ fn bodies_by_length_chunks_and_close() {
     let r = parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;x=1\r\nhello\r\n1\r\n!\r\n0\r\n\r\n").unwrap();
     assert_eq!(r.body, b"hello!");
     // A chunk size is hex digits only, with no sign.
-    assert!(parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n").is_err());
+    assert!(
+        parse(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n")
+            .is_err()
+    );
     let r = parse(b"HTTP/1.0 404 Not Found\r\nX-A: b\r\n\r\nrest").unwrap();
     assert_eq!(
         (r.status, r.reason.as_str(), r.body.as_slice()),
@@ -27,7 +30,9 @@ fn bodies_by_length_chunks_and_close() {
     assert!(parse(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhel").is_err());
     assert!(parse(b"garbage\r\n\r\n").is_err());
     // 304 Not Modified returns an empty body immediately even with non-zero Content-Length.
-    let not_mod = parse(b"HTTP/1.1 304 Not Modified\r\nETag: \"rev:42\"\r\nContent-Length: 999\r\n\r\n").unwrap();
+    let not_mod =
+        parse(b"HTTP/1.1 304 Not Modified\r\nETag: \"rev:42\"\r\nContent-Length: 999\r\n\r\n")
+            .unwrap();
     assert_eq!(not_mod.status, 304);
     assert!(not_mod.body.is_empty());
     assert_eq!(not_mod.header("etag"), Some("\"rev:42\""));
@@ -37,15 +42,33 @@ fn bodies_by_length_chunks_and_close() {
 fn a_content_length_is_digits_and_given_once() {
     let r = parse(b"HTTP/1.1 200 OK\r\ncontent-length: 05\r\n\r\nhello").unwrap();
     assert_eq!(r.body, b"hello");
-    for length in ["+5", "-1", "", " ", "5, 5", "0x5", "5 5", "99999999999999999999999"] {
+    for length in [
+        "+5",
+        "-1",
+        "",
+        " ",
+        "5, 5",
+        "0x5",
+        "5 5",
+        "99999999999999999999999",
+    ] {
         let raw = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\nhello");
         let result = parse(raw.as_bytes());
-        assert!(matches!(&result, Err(Error::Malformed(m)) if m == "invalid Content-Length"), "{length:?}: {result:?}");
+        assert!(
+            matches!(&result, Err(Error::Malformed(m)) if m == "invalid Content-Length"),
+            "{length:?}: {result:?}"
+        );
     }
-    for lengths in ["Content-Length: 5\r\nContent-Length: 5", "Content-Length: 5\r\ncontent-length: 3"] {
+    for lengths in [
+        "Content-Length: 5\r\nContent-Length: 5",
+        "Content-Length: 5\r\ncontent-length: 3",
+    ] {
         let raw = format!("HTTP/1.1 200 OK\r\n{lengths}\r\n\r\nhello");
         let result = parse(raw.as_bytes());
-        assert!(matches!(&result, Err(Error::Malformed(m)) if m == "more than one Content-Length"), "{lengths:?}: {result:?}");
+        assert!(
+            matches!(&result, Err(Error::Malformed(m)) if m == "more than one Content-Length"),
+            "{lengths:?}: {result:?}"
+        );
     }
 }
 
@@ -61,45 +84,91 @@ fn probe_deadline_closes_a_stalled_body() {
         socket.set_read_timeout(Some(hang_guard)).unwrap();
         let mut head = Vec::new();
         while !head.ends_with(b"\r\n\r\n") {
-            let mut byte = [0]; socket.read_exact(&mut byte).unwrap(); head.push(byte[0]);
+            let mut byte = [0];
+            socket.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
         }
-        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n").unwrap();
+        socket
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n")
+            .unwrap();
         let _ = socket.read(&mut [0]);
     });
     let host = Host::parse("127.0.0.1").unwrap();
     let mut headers_seen = false;
     let started = std::time::Instant::now();
     // Long enough that a loaded PC still gets the headers in; 150 ms was not.
-    let result = probe(&Request { host: &host, port, target: "probe", tls: None,
-        timeouts: Timeouts { connect: Duration::from_secs(1), read: None }, body_limit: 1 },
-        &Cancel::default(), Duration::from_secs(2), &mut |_, _, _| { headers_seen = true; Ok(()) });
-    assert!(headers_seen, "the headers came after the probe's deadline: {result:?}");
+    let result = probe(
+        &Request {
+            host: &host,
+            port,
+            target: "probe",
+            tls: None,
+            timeouts: Timeouts {
+                connect: Duration::from_secs(1),
+                read: None,
+            },
+            body_limit: 1,
+        },
+        &Cancel::default(),
+        Duration::from_secs(2),
+        &mut |_, _, _| {
+            headers_seen = true;
+            Ok(())
+        },
+    );
+    assert!(
+        headers_seen,
+        "the headers came after the probe's deadline: {result:?}"
+    );
     assert!(result.is_err(), "{result:?}");
-    assert!(started.elapsed() < hang_guard / 2, "the probe waited for the server: {:?}", started.elapsed());
+    assert!(
+        started.elapsed() < hang_guard / 2,
+        "the probe waited for the server: {:?}",
+        started.elapsed()
+    );
     server.join().unwrap();
 }
 
 #[test]
 fn connect_attempts_share_the_probe_deadline() {
     // Two addresses that never answer: each attempt spends its whole budget.
-    let addresses: [SocketAddr; 2] = ["192.0.2.1:47984".parse().unwrap(), "192.0.2.2:47984".parse().unwrap()];
+    let addresses: [SocketAddr; 2] = [
+        "192.0.2.1:47984".parse().unwrap(),
+        "192.0.2.2:47984".parse().unwrap(),
+    ];
     let mut budgets = Vec::new();
     let started = std::time::Instant::now();
     let deadline = started + Duration::from_millis(150);
-    let result = connect_each(&addresses, Duration::from_secs(3), Some(deadline), |_, budget| -> std::io::Result<()> {
-        budgets.push(budget);
-        std::thread::sleep(budget);
-        Err(ErrorKind::TimedOut.into())
-    });
-    assert!(matches!(&result, Err(Error::Io(e)) if e.kind() == ErrorKind::TimedOut), "{result:?}");
-    assert!(budgets.iter().sum::<Duration>() <= Duration::from_millis(150), "{budgets:?}");
+    let result = connect_each(
+        &addresses,
+        Duration::from_secs(3),
+        Some(deadline),
+        |_, budget| -> std::io::Result<()> {
+            budgets.push(budget);
+            std::thread::sleep(budget);
+            Err(ErrorKind::TimedOut.into())
+        },
+    );
+    assert!(
+        matches!(&result, Err(Error::Io(e)) if e.kind() == ErrorKind::TimedOut),
+        "{result:?}"
+    );
+    assert!(
+        budgets.iter().sum::<Duration>() <= Duration::from_millis(150),
+        "{budgets:?}"
+    );
     assert!(started.elapsed() < Duration::from_secs(1));
     // Without a deadline every address gets the connect timeout.
     let mut budgets = Vec::new();
-    let result = connect_each(&addresses, Duration::from_secs(3), None, |_, budget| -> std::io::Result<()> {
-        budgets.push(budget);
-        Err(ErrorKind::ConnectionRefused.into())
-    });
+    let result = connect_each(
+        &addresses,
+        Duration::from_secs(3),
+        None,
+        |_, budget| -> std::io::Result<()> {
+            budgets.push(budget);
+            Err(ErrorKind::ConnectionRefused.into())
+        },
+    );
     assert!(matches!(&result, Err(Error::Io(e)) if e.kind() == ErrorKind::ConnectionRefused));
     assert_eq!(budgets, [Duration::from_secs(3); 2]);
 }
@@ -133,11 +202,10 @@ fn hosts_and_queries() {
 }
 
 #[test]
-fn the_user_agent_names_the_app_version() {
-    assert_eq!(user_agent_for("3.2.3"), "Nightjar/3.2.3");
-    assert_eq!(user_agent_for("3.0.0-rc.3"), "Nightjar/3.0.0-rc.3");
-    // A version that would end the header or split the product token is cut down to it.
-    assert_eq!(user_agent_for("3.2\r\nX-Injected: 1"), "Nightjar/3.2X-Injected:1");
+fn the_user_agent_never_names_the_app_version() {
+    assert_eq!(user_agent_for("3.2.3"), "Nightjar");
+    assert_eq!(user_agent_for("3.0.0-rc.3"), "Nightjar");
+    assert_eq!(user_agent_for("3.2\r\nX-Injected: 1"), "Nightjar");
     assert_eq!(user_agent_for(" "), "Nightjar");
     assert_eq!(user_agent_for(""), "Nightjar");
 }
@@ -145,24 +213,50 @@ fn the_user_agent_names_the_app_version() {
 #[test]
 fn an_empty_post_has_a_zero_length_and_no_media_type() {
     let host = Host::parse("127.0.0.1").unwrap();
-    let request = Request { host: &host, port: 47984, target: "power-actions/v1/sleep?token=ab", tls: None,
-        timeouts: Timeouts { connect: Duration::from_secs(1), read: None }, body_limit: 1 };
-    assert_eq!(request_head(&request, Some(Body::empty())),
+    let request = Request {
+        host: &host,
+        port: 47984,
+        target: "power-actions/v1/sleep?token=ab",
+        tls: None,
+        timeouts: Timeouts {
+            connect: Duration::from_secs(1),
+            read: None,
+        },
+        body_limit: 1,
+    };
+    assert_eq!(
+        request_head(&request, Some(Body::empty())),
         "POST /power-actions/v1/sleep?token=ab HTTP/1.1\r\nHost: 127.0.0.1:47984\r\nConnection: close\r\n\
-             User-Agent: Nightjar\r\nContent-Length: 0\r\n\r\n");
+             User-Agent: Nightjar\r\nContent-Length: 0\r\n\r\n"
+    );
     let head = request_head(&request, Some(Body::json(b"{}")));
-    assert!(head.ends_with("Content-Type: application/json\r\nContent-Length: 2\r\n\r\n"), "{head}");
-    assert!(request_head(&request, None).starts_with("GET /power-actions/v1/sleep?token=ab HTTP/1.1\r\n"));
+    assert!(
+        head.ends_with("Content-Type: application/json\r\nContent-Length: 2\r\n\r\n"),
+        "{head}"
+    );
+    assert!(
+        request_head(&request, None)
+            .starts_with("GET /power-actions/v1/sleep?token=ab HTTP/1.1\r\n")
+    );
     // A shared folder's upload.
     let head = head_with("PUT", &request, Some(("application/octet-stream", 3)));
-    assert!(head.starts_with("PUT /power-actions/v1/sleep?token=ab HTTP/1.1\r\n"), "{head}");
-    assert!(head.ends_with("Content-Type: application/octet-stream\r\nContent-Length: 3\r\n\r\n"), "{head}");
+    assert!(
+        head.starts_with("PUT /power-actions/v1/sleep?token=ab HTTP/1.1\r\n"),
+        "{head}"
+    );
+    assert!(
+        head.ends_with("Content-Type: application/octet-stream\r\nContent-Length: 3\r\n\r\n"),
+        "{head}"
+    );
 }
 
 #[test]
 fn clipboard_response_type_and_unframed_limit_are_preserved() {
     let response = parse(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\n\r\nabc").unwrap();
-    assert_eq!(response.content_type.as_deref(), Some("text/plain; charset=utf-8"));
+    assert_eq!(
+        response.content_type.as_deref(),
+        Some("text/plain; charset=utf-8")
+    );
     let mut bytes = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
     bytes.extend_from_slice(&[b'x'; 1025]);
     assert!(read_response(&mut bytes.as_slice(), 1024).is_err());
@@ -174,14 +268,21 @@ fn file(length: usize) -> Vec<u8> {
 }
 
 /// A plain-TCP host that hands its one connection to `serve`, which returns what it got.
-fn host<T: Send + 'static>(serve: impl FnOnce(std::net::TcpStream) -> T + Send + 'static) -> (u16, std::thread::JoinHandle<T>) {
+fn host<T: Send + 'static>(
+    serve: impl FnOnce(std::net::TcpStream) -> T + Send + 'static,
+) -> (u16, std::thread::JoinHandle<T>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
-    (port, std::thread::spawn(move || {
-        let (socket, _) = listener.accept().unwrap();
-        socket.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-        serve(socket)
-    }))
+    (
+        port,
+        std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(10)))
+                .unwrap();
+            serve(socket)
+        }),
+    )
 }
 
 /// Reads a request head and, like the host, lets an upload that expects it go on.
@@ -197,7 +298,9 @@ fn read_head_of(socket: &mut (impl Read + Write)) -> String {
 fn read_head_only(socket: &mut impl Read) -> String {
     let mut head = Vec::new();
     while !head.ends_with(b"\r\n\r\n") {
-        let mut byte = [0]; socket.read_exact(&mut byte).unwrap(); head.push(byte[0]);
+        let mut byte = [0];
+        socket.read_exact(&mut byte).unwrap();
+        head.push(byte[0]);
     }
     String::from_utf8(head).unwrap()
 }
@@ -206,13 +309,24 @@ fn read_head_only(socket: &mut impl Read) -> String {
 fn read_rest(socket: &mut std::net::TcpStream) -> Vec<u8> {
     let mut body = Vec::new();
     let mut chunk = [0; 64 * 1024];
-    while let Ok(n @ 1..) = socket.read(&mut chunk) { body.extend_from_slice(&chunk[..n]); }
+    while let Ok(n @ 1..) = socket.read(&mut chunk) {
+        body.extend_from_slice(&chunk[..n]);
+    }
     body
 }
 
 fn transfer<'a>(host: &'a Host, port: u16, target: &'a str) -> Request<'a> {
-    Request { host, port, target, tls: None,
-        timeouts: Timeouts { connect: Duration::from_secs(1), read: Some(Duration::from_secs(10)) }, body_limit: 1024 }
+    Request {
+        host,
+        port,
+        target,
+        tls: None,
+        timeouts: Timeouts {
+            connect: Duration::from_secs(1),
+            read: Some(Duration::from_secs(10)),
+        },
+        body_limit: 1024,
+    }
 }
 
 /// Records every progress call.
@@ -226,7 +340,12 @@ fn assert_progress(calls: &[(u64, u64)], total: u64) {
     assert_eq!(calls.last(), Some(&(total, total)));
     assert!(calls.iter().all(|call| call.1 == total), "{calls:?}");
     assert!(calls.windows(2).all(|w| w[0].0 < w[1].0), "{calls:?}");
-    assert!(calls[1..calls.len() - 1].windows(2).all(|w| w[1].0 - w[0].0 >= PROGRESS_BYTES), "{calls:?}");
+    assert!(
+        calls[1..calls.len() - 1]
+            .windows(2)
+            .all(|w| w[1].0 - w[0].0 >= PROGRESS_BYTES),
+        "{calls:?}"
+    );
 }
 
 #[test]
@@ -262,11 +381,21 @@ struct Trip<T, F: FnMut()> {
 }
 
 impl<T, F: FnMut()> Trip<T, F> {
-    fn new(inner: T, after: usize, trip: F) -> Self { Self { inner, after, trip: Some(trip) } }
+    fn new(inner: T, after: usize, trip: F) -> Self {
+        Self {
+            inner,
+            after,
+            trip: Some(trip),
+        }
+    }
 
     fn count(&mut self, n: usize) {
         self.after = self.after.saturating_sub(n);
-        if self.after == 0 && let Some(mut trip) = self.trip.take() { trip(); }
+        if self.after == 0
+            && let Some(mut trip) = self.trip.take()
+        {
+            trip();
+        }
     }
 }
 
@@ -284,28 +413,52 @@ impl<T: Write, F: FnMut()> Write for Trip<T, F> {
         self.count(n);
         Ok(n)
     }
-    fn flush(&mut self) -> std::io::Result<()> { self.inner.flush() }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Cancels `transfer` from another thread after `after`.
 fn cancel_later(transfer: &Arc<Cancel>, after: Duration) -> std::thread::JoinHandle<()> {
     let transfer = transfer.clone();
-    std::thread::spawn(move || { std::thread::sleep(after); transfer.cancel(); })
+    std::thread::spawn(move || {
+        std::thread::sleep(after);
+        transfer.cancel();
+    })
 }
 
 /// A TLS host with the test identity's certificate, and the client config that pins it.
-fn tls_host<T: Send + 'static>(serve: impl FnOnce(StreamOwned<rustls::ServerConnection, std::net::TcpStream>) -> T + Send + 'static)
-    -> (u16, Arc<ClientConfig>, std::thread::JoinHandle<T>) {
+fn tls_host<T: Send + 'static>(
+    serve: impl FnOnce(StreamOwned<rustls::ServerConnection, std::net::TcpStream>) -> T + Send + 'static,
+) -> (u16, Arc<ClientConfig>, std::thread::JoinHandle<T>) {
     let identity = crate::http::identity::tests::fixture();
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-        .with_safe_default_protocol_versions().unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![CertificateDer::from(identity.certificate_der().to_vec())],
-            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(identity.private_key_pkcs8().to_vec()))).unwrap();
-    let client = tls_config(identity.certificate_der(), identity.certificate_der(), identity.private_key_pkcs8()).unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(
+        vec![CertificateDer::from(identity.certificate_der().to_vec())],
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            identity.private_key_pkcs8().to_vec(),
+        )),
+    )
+    .unwrap();
+    let client = tls_config(
+        identity.certificate_der(),
+        identity.certificate_der(),
+        identity.private_key_pkcs8(),
+    )
+    .unwrap();
     let (port, server) = host(move |socket| {
-        let mut tls = StreamOwned::new(rustls::ServerConnection::new(Arc::new(config)).unwrap(), socket);
-        while tls.conn.is_handshaking() { tls.conn.complete_io(&mut tls.sock).unwrap(); }
+        let mut tls = StreamOwned::new(
+            rustls::ServerConnection::new(Arc::new(config)).unwrap(),
+            socket,
+        );
+        while tls.conn.is_handshaking() {
+            tls.conn.complete_io(&mut tls.sock).unwrap();
+        }
         serve(tls)
     });
     (port, client, server)
@@ -317,7 +470,9 @@ fn serve_download(head: String, body: Vec<u8>) -> (u16, std::thread::JoinHandle<
         let request = read_head_of(&mut socket);
         socket.write_all(head.as_bytes()).unwrap();
         for piece in body.chunks(9973) {
-            if socket.write_all(piece).is_err() { break; }
+            if socket.write_all(piece).is_err() {
+                break;
+            }
         }
         request
     })
@@ -335,7 +490,10 @@ fn an_upgraded_connection_carries_writes_larger_than_the_tls_buffer() {
             tls.read_exact(&mut byte).unwrap();
             head.push(byte[0]);
         }
-        tls.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test/1\r\n\r\n").unwrap();
+        tls.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test/1\r\n\r\n",
+        )
+        .unwrap();
         let mut got = vec![0; length];
         tls.read_exact(&mut got).unwrap();
         // And back, as large.
@@ -343,13 +501,27 @@ fn an_upgraded_connection_carries_writes_larger_than_the_tls_buffer() {
         tls.flush().unwrap();
         got
     });
-    let request = Request { host: &host_name, port, target: "tunnel", tls: Some(config),
-        timeouts: Timeouts { connect: Duration::from_secs(1), read: Some(Duration::from_secs(10)) }, body_limit: 1024 };
-    let Ok(Ok(upgraded)) = upgrade(&request, &Cancel::default(), "test/1", &[]) else { panic!("no upgrade") };
+    let request = Request {
+        host: &host_name,
+        port,
+        target: "tunnel",
+        tls: Some(config),
+        timeouts: Timeouts {
+            connect: Duration::from_secs(1),
+            read: Some(Duration::from_secs(10)),
+        },
+        body_limit: 1024,
+    };
+    let Ok(Ok(upgraded)) = upgrade(&request, &Cancel::default(), "test/1", &[]) else {
+        panic!("no upgrade")
+    };
     upgraded.write_all(&sent).unwrap();
     let mut back = vec![0; length];
     upgraded.read_exact(&mut back).unwrap();
-    assert!(server.join().unwrap() == sent, "the host got all of it in order");
+    assert!(
+        server.join().unwrap() == sent,
+        "the host got all of it in order"
+    );
     assert!(back == sent, "and the client all of its answer");
 }
 
@@ -359,23 +531,42 @@ fn an_upgraded_connection_reads_while_a_write_waits_for_the_host() {
     let (done, finished) = std::sync::mpsc::channel::<()>();
     let (port, config, server) = tls_host(move |mut tls| {
         read_head_of(&mut tls);
-        tls.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test/1\r\n\r\n").unwrap();
+        tls.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test/1\r\n\r\n",
+        )
+        .unwrap();
         tls.flush().unwrap();
         // Reads nothing more, so the client's large write fills the buffers and blocks; once
         // that write has started (its bytes arrive), sends while it waits.
-        tls.sock.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        tls.sock
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         let started = std::time::Instant::now();
         while tls.sock.peek(&mut [0]).unwrap_or(0) == 0 {
-            assert!(started.elapsed() < Duration::from_secs(3), "the client never wrote");
+            assert!(
+                started.elapsed() < Duration::from_secs(3),
+                "the client never wrote"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
         tls.write_all(b"hello").unwrap();
         tls.flush().unwrap();
         let _ = finished.recv_timeout(Duration::from_secs(10));
     });
-    let request = Request { host: &host_name, port, target: "tunnel", tls: Some(config),
-        timeouts: Timeouts { connect: Duration::from_secs(1), read: Some(Duration::from_secs(10)) }, body_limit: 1024 };
-    let Ok(Ok(upgraded)) = upgrade(&request, &Cancel::default(), "test/1", &[]) else { panic!("no upgrade") };
+    let request = Request {
+        host: &host_name,
+        port,
+        target: "tunnel",
+        tls: Some(config),
+        timeouts: Timeouts {
+            connect: Duration::from_secs(1),
+            read: Some(Duration::from_secs(10)),
+        },
+        body_limit: 1024,
+    };
+    let Ok(Ok(upgraded)) = upgrade(&request, &Cancel::default(), "test/1", &[]) else {
+        panic!("no upgrade")
+    };
     let upgraded = Arc::new(upgraded);
     let writing = upgraded.clone();
     let writer = std::thread::spawn(move || writing.write_all(&vec![7; 64 << 20]));
@@ -388,9 +579,16 @@ fn an_upgraded_connection_reads_while_a_write_waits_for_the_host() {
     let read = read.recv_timeout(Duration::from_secs(3));
     upgraded.close();
     let _ = done.send(());
-    assert!(writer.join().unwrap().is_err(), "the host never read the write");
+    assert!(
+        writer.join().unwrap().is_err(),
+        "the host never read the write"
+    );
     server.join().unwrap();
-    assert_eq!(read.expect("the read waited behind the blocked write").unwrap(), *b"hello");
+    assert_eq!(
+        read.expect("the read waited behind the blocked write")
+            .unwrap(),
+        *b"hello"
+    );
 }
 
 #[test]
@@ -403,22 +601,94 @@ fn closing_an_upgraded_connection_ends_its_tls_cleanly_and_wakes_a_read() {
             tls.read_exact(&mut byte).unwrap();
             head.push(byte[0]);
         }
-        tls.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test/1\r\n\r\n").unwrap();
+        tls.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test/1\r\n\r\n",
+        )
+        .unwrap();
         // A host that sees the end as an error tells the client its device failed.
         tls.read(&mut [0; 16]).map_err(|e| e.kind())
     });
-    let request = Request { host: &host_name, port, target: "tunnel", tls: Some(config),
-        timeouts: Timeouts { connect: Duration::from_secs(1), read: Some(Duration::from_secs(10)) }, body_limit: 1024 };
-    let Ok(Ok(upgraded)) = upgrade(&request, &Cancel::default(), "test/1", &[]) else { panic!("no upgrade") };
+    let request = Request {
+        host: &host_name,
+        port,
+        target: "tunnel",
+        tls: Some(config),
+        timeouts: Timeouts {
+            connect: Duration::from_secs(1),
+            read: Some(Duration::from_secs(10)),
+        },
+        body_limit: 1024,
+    };
+    let Ok(Ok(upgraded)) = upgrade(&request, &Cancel::default(), "test/1", &[]) else {
+        panic!("no upgrade")
+    };
     let upgraded = Arc::new(upgraded);
     let reading = upgraded.clone();
     let reader = std::thread::spawn(move || reading.read(&mut [0; 16]).map_err(|e| e.kind()));
     std::thread::sleep(Duration::from_millis(100));
     let started = std::time::Instant::now();
     upgraded.close();
-    assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
-    assert_eq!(server.join().unwrap(), Ok(0), "the host reads a close_notify");
-    assert!(matches!(reader.join().unwrap(), Ok(0) | Err(_)), "the blocked read returns");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        server.join().unwrap(),
+        Ok(0),
+        "the host reads a close_notify"
+    );
+    assert!(
+        matches!(reader.join().unwrap(), Ok(0) | Err(_)),
+        "the blocked read returns"
+    );
+}
+
+#[test]
+fn an_upgraded_connection_handles_small_reads_across_multi_record_chunks() {
+    let host_name = Host::parse("127.0.0.1").unwrap();
+    let payload: Vec<u8> = (0..40_000usize).map(|i| (i * 17 % 251) as u8).collect();
+    let expected = payload.clone();
+    let (port, config, server) = tls_host(move |mut tls| {
+        read_head_of(&mut tls);
+        tls.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: test/1\r\n\r\n",
+        )
+        .unwrap();
+        tls.write_all(&payload).unwrap();
+        tls.flush().unwrap();
+        let mut echo = vec![0u8; payload.len()];
+        tls.read_exact(&mut echo).unwrap();
+        echo
+    });
+    let request = Request {
+        host: &host_name,
+        port,
+        target: "tunnel",
+        tls: Some(config),
+        timeouts: Timeouts {
+            connect: Duration::from_secs(1),
+            read: Some(Duration::from_secs(10)),
+        },
+        body_limit: 1024,
+    };
+    let Ok(Ok(upgraded)) = upgrade(&request, &Cancel::default(), "test/1", &[]) else {
+        panic!("no upgrade")
+    };
+    let mut got = Vec::with_capacity(expected.len());
+    let mut small = [0u8; 48];
+    while got.len() < expected.len() {
+        let max_read = (expected.len() - got.len()).min(small.len());
+        let n = upgraded.read(&mut small[..max_read]).unwrap();
+        assert!(n > 0);
+        got.extend_from_slice(&small[..n]);
+    }
+    assert_eq!(got, expected);
+    // Multiple small writes reuse the per-connection ciphertext buffer cleanly.
+    for chunk in expected.chunks(333) {
+        upgraded.write_all(chunk).unwrap();
+    }
+    assert_eq!(server.join().unwrap(), expected);
 }
 
 #[test]
@@ -480,7 +750,10 @@ fn tls_server_name_falls_back_to_peer_ip_for_non_dns_lan_names() {
     .unwrap();
     stream.flush().unwrap();
     let response = read_response(&mut *stream, 1024).unwrap();
-    assert_eq!((response.status, response.body.as_slice()), (200, &b"ok"[..]));
+    assert_eq!(
+        (response.status, response.body.as_slice()),
+        (200, &b"ok"[..])
+    );
     assert!(server.join().unwrap().contains("Host: -bad_host:"));
 }
 
@@ -495,7 +768,8 @@ fn cancellable_connect_handles_loopback_refusal_and_cancellation() {
     });
     let host = Host::parse("127.0.0.1").unwrap();
     let cancel = Cancel::default();
-    let mut tcp = connect_with_cancels(&host, port, Duration::from_secs(2), None, &[&cancel]).unwrap();
+    let mut tcp =
+        connect_with_cancels(&host, port, Duration::from_secs(2), None, &[&cancel]).unwrap();
     let mut buf = [0u8; 2];
     tcp.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"hi");
@@ -503,7 +777,8 @@ fn cancellable_connect_handles_loopback_refusal_and_cancellation() {
 
     // 2. Pre-cancelled token aborts immediately without blocking.
     cancel.cancel();
-    let err = connect_with_cancels(&host, port, Duration::from_secs(5), None, &[&cancel]).unwrap_err();
+    let err =
+        connect_with_cancels(&host, port, Duration::from_secs(5), None, &[&cancel]).unwrap_err();
     assert!(matches!(err, Error::Cancelled), "{err:?}");
 
     // 3. Closed loopback port fails with ConnectionRefused (not TimedOut) and can be cancelled
@@ -514,8 +789,14 @@ fn cancellable_connect_handles_loopback_refusal_and_cancellation() {
     let mid_cancel = Arc::new(Cancel::default());
     let trigger = cancel_later(&mid_cancel, Duration::from_millis(50));
     let started = std::time::Instant::now();
-    let err = connect_with_cancels(&host, closed_port, Duration::from_secs(5), None, &[&mid_cancel])
-        .unwrap_err();
+    let err = connect_with_cancels(
+        &host,
+        closed_port,
+        Duration::from_secs(5),
+        None,
+        &[&mid_cancel],
+    )
+    .unwrap_err();
     trigger.join().unwrap();
     assert!(
         started.elapsed() < Duration::from_millis(600),
@@ -548,7 +829,10 @@ fn happy_eyeballs_falls_back_after_stagger_and_interleaves_families() {
     let v6_a: SocketAddr = "[2001:db8::1]:47984".parse().unwrap();
     let v6_b: SocketAddr = "[2001:db8::2]:47984".parse().unwrap();
     let v4_a: SocketAddr = "192.0.2.1:47984".parse().unwrap();
-    assert_eq!(interleave_address_families(&[v6_a, v6_b, v4_a]), vec![v6_a, v4_a, v6_b]);
+    assert_eq!(
+        interleave_address_families(&[v6_a, v6_b, v4_a]),
+        vec![v6_a, v4_a, v6_b]
+    );
 
     // 1. Stalled primary (v6_a) triggers staggered fallback to v4_a after HAPPY_EYEBALLS_DELAY
     //    instead of waiting for the full 3 s connect timeout, and cancels the losing v6_a attempt.
@@ -591,7 +875,10 @@ fn happy_eyeballs_falls_back_after_stagger_and_interleaves_families() {
     {
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(v6_cancelled.load(Ordering::SeqCst), "losing attempt must be cancelled");
+    assert!(
+        v6_cancelled.load(Ordering::SeqCst),
+        "losing attempt must be cancelled"
+    );
 
     // 2. Fast error on primary launches secondary immediately without waiting 250 ms.
     let started = std::time::Instant::now();

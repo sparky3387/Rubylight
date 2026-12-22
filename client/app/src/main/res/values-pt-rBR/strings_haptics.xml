@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">Controle</string>
     <string name="audio_haptics_target_both">Ambos</string>
     <string name="title_seekbar_audio_haptics_intensity">Intensidade de áudio para háptica</string>
-    <string name="summary_seekbar_audio_haptics_intensity">Ajusta a força da vibração de 10% a 200%.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">Ajusta a força da vibração de 10% a 200%.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">Corte de ruído de áudio para háptica</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">Ignora sons baixos de fundo abaixo desse limite para manter diálogos e ambiente calmos.</string>
     <string name="stream_audio_haptics_menu">Áudio para háptica</string>

@@ -182,6 +182,17 @@ fn static_capture_sleeps_longer_only_without_a_pending_gpu_handoff() {
         notification_wait_interval(Duration::from_secs(1), true, poll),
         poll
     );
+    // A signal-less polling backend rechecks an idle source every millisecond.
+    assert_eq!(polling_wait_interval(Duration::ZERO, poll), poll);
+    assert_eq!(polling_wait_interval(Duration::from_millis(99), poll), poll);
+    assert_eq!(
+        polling_wait_interval(Duration::from_millis(100), poll),
+        Duration::from_millis(1)
+    );
+    assert_eq!(
+        polling_wait_interval(Duration::from_secs(1), Duration::from_millis(5)),
+        Duration::from_millis(1)
+    );
     assert_eq!(
         event_driven_wait_interval(false, poll),
         Duration::from_millis(10)
@@ -579,6 +590,17 @@ fn pointer_only_updates_on_animating_desktop_do_not_split_pictures() {
     let idle_cursor = 1_000_000_000 + 20 * frame_ns + 80_000_000;
     cadence.observe_capture(idle_cursor, 100_000, None, false);
     assert!(cadence.new_source_picture());
+}
+
+#[test]
+fn cursor_publications_keep_unsubmitted_desktops_fresh_per_stream() {
+    // Desktop 8 was replaced by a pointer snapshot of 8. Only the faster
+    // consumer already encoded it. A dropped submission doesn't advance 7.
+    assert!(desktop_changed(false, 8, 7));
+    assert!(!desktop_changed(false, 8, 8));
+    assert!(desktop_changed(false, 8, 0));
+    assert!(desktop_changed(false, 0, 0));
+    assert!(desktop_changed(true, 8, 8));
 }
 
 #[test]

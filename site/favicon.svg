@@ -1,1 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#c41242"/><text x="32" y="46" text-anchor="middle" font-family="Segoe UI, system-ui, -apple-system, Helvetica, Arial, sans-serif" font-size="40" font-weight="800" fill="#ffffff">R</text></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+  <path fill="#ce1e49" d="M16 0 32 16 16 32 0 16Z"/>
+  <g fill="#fff">
+    <path opacity=".15" d="M0 16 16 0V16Z"/>
+    <path opacity=".24" d="M16 0 12 16H5Z"/>
+    <path opacity=".09" d="M16 0 32 16H20Z"/>
+  </g>
+  <path opacity=".15" d="M0 16H16V32Z"/>
+  <path opacity=".3" d="M16 16H32L16 32Z"/>
+  <path opacity=".24" d="M16 32 20 16H26Z"/>
+  <path fill="#fff" opacity=".18" d="m16 0 1 16-1 16Z"/>
+</svg>

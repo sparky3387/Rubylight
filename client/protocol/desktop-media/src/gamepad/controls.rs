@@ -36,6 +36,33 @@ impl Gamepads {
         self.sc26.release(mask, queue);
     }
 
+    /// Cancels pending local controller chords (Hold-Guide, Back-waiting, Start-hold controller
+    /// mouse toggle) when window focus is lost while background controllers keep running, so a
+    /// partial chord started while focused cannot fire after refocus. When `clear_curtain_buttons`
+    /// is true (the Launch Curtain is down, so unfocused button releases are dropped), also clears
+    /// tracked curtain button masks on SDL and SC26 controllers.
+    pub fn clear_local_chords(&mut self, clear_curtain_buttons: bool) {
+        for pad in &mut self.pads {
+            pad.back_waiting = false;
+            pad.mouse.cancel_hold();
+            if clear_curtain_buttons || !matches!(pad.guide, Guide::Tapped(_)) {
+                pad.guide = Guide::Up;
+            }
+            if clear_curtain_buttons {
+                pad.raw_buttons = 0;
+            }
+        }
+        for sc in self.sc26.controllers_mut() {
+            sc.chord.back_waiting = false;
+            if clear_curtain_buttons || !matches!(sc.chord.guide, Guide::Tapped(_)) {
+                sc.chord.guide = Guide::Up;
+            }
+            if clear_curtain_buttons {
+                sc.chord.raw_buttons = 0;
+            }
+        }
+    }
+
     /// Tracks local escape chords (Menu, Quit, Hold-Guide) while the Launch Curtain hides the PC
     /// screen, without sending controller state or short Guide taps to the host.
     pub fn handle_curtain(&mut self, event: &SDL_Event) -> Option<Action> {
@@ -188,7 +215,12 @@ impl Gamepads {
     }
 
     pub fn update_mouse(&mut self, queue: &mut InputQueue) -> bool {
-        let now = std::time::Instant::now();
+        self.update_mouse_at(std::time::Instant::now(), queue)
+    }
+
+    /// Advances controller-emulated mouse ticks at the caller-supplied monotonic timestamp `now`
+    /// so both the poller thread and deterministic unit tests share one clock reading per tick.
+    pub fn update_mouse_at(&mut self, now: std::time::Instant, queue: &mut InputQueue) -> bool {
         let mut active = false;
         for pad in &mut self.pads {
             active |= pad.mouse.active;
@@ -202,6 +234,59 @@ impl Gamepads {
             );
         }
         active
+    }
+
+    /// Remaining time until the next 250 Hz controller-mouse tick, or `None` when inactive.
+    pub fn mouse_next_tick_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        self.pads
+            .iter()
+            .filter_map(|pad| pad.mouse.next_tick_in(now))
+            .min()
+    }
+
+    /// Test-only: pushes a synthetic gamepad with active controller mouse emulation and preset
+    /// stick deflection (no SDL handle) for `direct_motion` poller tests.
+    #[cfg(test)]
+    pub(crate) fn push_test_mouse_pad(&mut self, ls: (i16, i16), rs: (i16, i16)) {
+        use super::pad::{Guide, Pad};
+        use crate::gamepad_types::Mapping;
+        use sdl3_sys::everything::{SDL_GAMEPAD_BUTTON_GUIDE, SDL_JoystickID};
+        let mut mouse = crate::controller_mouse::Mouse::default();
+        mouse.active = true;
+        self.pads.push(Pad {
+            audio: None,
+            bt_audio: None,
+            id: SDL_JoystickID(self.pads.len() as u32 + 1),
+            handle: std::ptr::null_mut(),
+            index: self.pads.len() as u8,
+            sent_as: 0,
+            key: "test-pad".into(),
+            name: "Test Pad".into(),
+            mapping: Mapping::default(),
+            raw_buttons: 0,
+            raw_axes: [0; 6],
+            usb_id: (0, 0),
+            steam_virtual: false,
+            c_down: false,
+            mouse,
+            touchpad: crate::controller_mouse::Touchpad::default(),
+            buttons: 0,
+            lt: 0,
+            rt: 0,
+            ls,
+            rs,
+            motion_rates: Default::default(),
+            announced: true,
+            refused: false,
+            has_touchpad_click: false,
+            clickpad_swallowed: 0,
+            back_waiting: false,
+            guide: Guide::Up,
+            guide_bit: 1 << SDL_GAMEPAD_BUTTON_GUIDE.0,
+            touchpad_contacts: Vec::new(),
+            deck_imu: None,
+            rumble_failed: false,
+        });
     }
 
     /// What the user chose for the controller's buttons in the stream menu.
@@ -258,6 +343,39 @@ impl Gamepads {
             pad.cancel_touchpad_contacts_for(forced_ctype, queue);
         }
     }
+
+    /// Whether any button other than `exclude` is currently held on the controller identified by
+    /// `id` (checks both tracked `raw_buttons` and live SDL button state when available), so
+    /// chords pressed before Start (such as Select+Start or Select+LB+RB+Start) pass through
+    /// immediately instead of being withheld by the Hold-Start radial wheel.
+    pub fn has_other_button_held(&self, id: SDL_JoystickID, exclude: SDL_GamepadButton) -> bool {
+        let exclude_bit = if exclude.0 >= 0 && exclude.0 < 32 {
+            1u32 << (exclude.0 as u32)
+        } else {
+            0
+        };
+        if let Some(pad) = self.pads.iter().find(|p| p.id == id) {
+            if pad.raw_buttons & !exclude_bit != 0 {
+                return true;
+            }
+            if !pad.handle.is_null() {
+                // SAFETY: `pad.handle` is an open gamepad on the UI thread.
+                unsafe {
+                    for b in 0..SDL_GAMEPAD_BUTTON_COUNT.0 {
+                        if b != exclude.0 && SDL_GetGamepadButton(pad.handle, SDL_GamepadButton(b))
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        if let Some(sc) = self.sc26.find_by_synthetic_id(id) {
+            return sc.chord.raw_buttons & !exclude_bit != 0;
+        }
+        false
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -302,7 +420,8 @@ fn step_curtain_chord(
         }
         let held = *raw_buttons | flag;
         if held != quit && held != menu && held != menu_combo {
-            *back_waiting = *raw_buttons != 0 && (held & !quit == 0 || super::waits_for(held, menu_combo));
+            *back_waiting =
+                *raw_buttons != 0 && (held & !quit == 0 || super::waits_for(held, menu_combo));
             return (!*back_waiting).then_some(Action::Menu);
         }
         *back_waiting = true;

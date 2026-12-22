@@ -160,6 +160,7 @@ fn a_host_without_wake_targets_gets_serverinfos_mac_only() {
 
 #[test]
 fn no_usable_mac_is_no_plan() {
+    assert!(!host(Some("00:00:00:00:00:00"), &["nope"], &[]).can_wake());
     assert_eq!(
         plan(&host(None, &[], &["10.0.0.255"]), &links())
             .err()

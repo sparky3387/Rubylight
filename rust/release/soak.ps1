@@ -16,12 +16,18 @@ param(
     # Comma-separated case names to run alone, e.g. 'hevc-60-load,hevc-120-load'.
     [string] $Only = '',
     # Host settings for an A/B arm, e.g. 'amd_ltr_frames=0'.
-    [string[]] $Config = @()
+    [string[]] $Config = @(),
+    # Pass a shared pool build of butterpollo.exe for the debug-only fault cases.
+    [string] $DebugHost = ''
 )
 $ErrorActionPreference = 'Stop'
 $python = if ($env:BUTTERPOLLO_TEST_PYTHON) { $env:BUTTERPOLLO_TEST_PYTHON } else { 'python' }
 # The load cases add their own GPU load; other sessions' builds would add CPU load.
 & $python "$PSScriptRoot/machine_load.py"
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
-& $python "$PSScriptRoot/soak.py" --mode $Mode --package $Package --client $Client --gpu-load $GpuLoad --work $Work @(if ($Only) { '--only', $Only }) @($Config | ForEach-Object { '--config', $_ })
+$extra = @()
+if ($Only) { $extra += '--only', $Only }
+if ($DebugHost) { $extra += '--debug-host', $DebugHost }
+foreach ($setting in $Config) { $extra += '--config', $setting }
+& $python "$PSScriptRoot/soak.py" --mode $Mode --package $Package --client $Client --gpu-load $GpuLoad --work $Work @extra
 exit $LASTEXITCODE

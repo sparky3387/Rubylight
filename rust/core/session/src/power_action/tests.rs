@@ -432,6 +432,7 @@ fn every_busy_state_says_what_it_is() {
         Busy::Ending,
         Busy::Guest,
         Busy::Controller,
+        Busy::Work,
     ]
     .iter()
     .map(Busy::message)
@@ -447,6 +448,7 @@ fn every_busy_state_says_what_it_is() {
             "A stream is still ending.",
             "A browser guest is connected.",
             "A controller session is in use.",
+            "A Work session is active on this PC.",
         ]
     );
     assert_eq!(
@@ -460,4 +462,139 @@ fn random_tokens_are_64_lowercase_hex() {
     let mut tokens = Tokens::default();
     let r = tokens.capabilities(Some(&phone(true)), true, idle, Instant::now(), os_random);
     assert!(valid_token(&r.token), "{}", r.token);
+}
+
+#[test]
+fn hibernate_reuses_sleep_grant_and_isolates_token_scope_from_restart_shutdown() {
+    let mut tokens = Tokens::default();
+    let now = Instant::now();
+    let sleep_only = Authority {
+        uuid: "tv".into(),
+        allow_sleep: true,
+        allow_restart_shutdown: false,
+    };
+    let rs_only = Authority {
+        uuid: "phone".into(),
+        allow_sleep: false,
+        allow_restart_shutdown: true,
+    };
+
+    // Sleep-only device gets a token scoped only to hibernate when hibernation is supported.
+    let offer = tokens.offer_actions(&sleep_only, None, free, now, || bytes(0x11));
+    assert_eq!(
+        offer.restart_shutdown_reason.as_deref(),
+        Some(RESTART_SHUTDOWN_OFF)
+    );
+    assert_eq!(offer.hibernate_reason, None);
+    let tok = offer.token.expect("hibernate token");
+    assert_eq!(
+        tokens.power_action(Action::Restart, &sleep_only, None, &tok, free, now),
+        Err(Refused::NotAllowed)
+    );
+    assert_eq!(
+        tokens.power_action(Action::Shutdown, &sleep_only, None, &tok, free, now),
+        Err(Refused::NotAllowed)
+    );
+    // Even if restart/shutdown were granted later, a hibernate-scoped token cannot restart.
+    let upgraded = Authority {
+        allow_restart_shutdown: true,
+        ..sleep_only.clone()
+    };
+    assert_eq!(
+        tokens.power_action(Action::Restart, &upgraded, None, &tok, free, now),
+        Err(Refused::Token)
+    );
+    // Hibernate spends the token once.
+    assert_eq!(
+        tokens.power_action(Action::Hibernate, &sleep_only, None, &tok, free, now),
+        Ok(())
+    );
+    assert_eq!(
+        tokens.power_action(Action::Hibernate, &sleep_only, None, &tok, free, now),
+        Err(Refused::Token)
+    );
+
+    // Restart/shutdown-only device cannot hibernate with its token.
+    let offer_rs = tokens.offer_actions(&rs_only, None, free, now, || bytes(0x22));
+    assert_eq!(offer_rs.restart_shutdown_reason, None);
+    assert_eq!(offer_rs.hibernate_reason.as_deref(), Some(SLEEP_OFF));
+    let rs_tok = offer_rs.token.expect("restart/shutdown token");
+    assert_eq!(
+        tokens.power_action(Action::Hibernate, &rs_only, None, &rs_tok, free, now),
+        Err(Refused::NotAllowed)
+    );
+    // Hibernation unavailable on host refuses cleanly.
+    let hib_off = tokens.offer_actions(
+        &sleep_only,
+        Some("hibernation is off on this PC"),
+        free,
+        now,
+        || bytes(0x33),
+    );
+    assert_eq!(hib_off.token, None);
+    assert_eq!(
+        hib_off.hibernate_reason.as_deref(),
+        Some("hibernation is off on this PC")
+    );
+    assert_eq!(
+        tokens.power_action(
+            Action::Hibernate,
+            &sleep_only,
+            Some("hibernation is off on this PC"),
+            &rs_tok,
+            free,
+            now
+        ),
+        Err(Refused::Unavailable("hibernation is off on this PC".into()))
+    );
+    assert_eq!(Action::Hibernate.name(), "hibernate");
+    assert_eq!(Action::Hibernate.event(), "power.hibernate");
+    assert_eq!(
+        SleepStates {
+            hibernate: true,
+            ..Default::default()
+        }
+        .hibernate_unavailable(),
+        None
+    );
+    assert!(
+        SleepStates {
+            hibernate: false,
+            ..Default::default()
+        }
+        .hibernate_unavailable()
+        .is_some()
+    );
+}
+
+#[test]
+fn single_char_token_mismatches_are_rejected_without_spending_the_live_token() {
+    let mut tokens = Tokens::default();
+    let now = Instant::now();
+    let sleeper = phone(true);
+    let sleep_tok = token(&mut tokens, &sleeper, now);
+    let mut wrong_tail = sleep_tok.clone();
+    wrong_tail.pop();
+    wrong_tail.push(if sleep_tok.ends_with('0') { '1' } else { '0' });
+    assert_eq!(
+        sleep(&mut tokens, &post(&wrong_tail), Some(&sleeper), now).status,
+        409
+    );
+    assert_eq!(
+        sleep(&mut tokens, &post(&sleep_tok), Some(&sleeper), now).status,
+        202
+    );
+
+    let restarter = granted(true);
+    let power_tok = tokens
+        .offer(&restarter, free, now, || bytes(0xcd))
+        .token
+        .unwrap();
+    let mut wrong_head = power_tok.clone();
+    wrong_head.replace_range(0..1, if power_tok.starts_with('0') { "1" } else { "0" });
+    assert_eq!(
+        tokens.power(&restarter, &wrong_head, free, now),
+        Err(Refused::Token)
+    );
+    assert_eq!(tokens.power(&restarter, &power_tok, free, now), Ok(()));
 }

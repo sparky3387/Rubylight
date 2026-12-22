@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">步进式手柄鼠标</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">在手柄鼠标模式下，按住 X 可按固定像素步长微调光标以点选极小界面。按 Y 切换步长（1-128 px）。</string>
-    <string name="stream_mouse_step">鼠标步长：%1$d 像素</string>
     <string name="title_checkbox_capture_system_keys">发送系统按键</string>
     <string name="title_checkbox_back_as_meta">键盘返回键发送 Windows 键</string>
     <string name="summary_checkbox_back_as_meta">将实体键盘的 Back 键映射为 Windows 键而非 Esc。Android 返回手势和控制中心快捷键仍正常可用。</string>

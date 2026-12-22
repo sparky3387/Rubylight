@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="simple_reset_title">Redefinir configurações de transmissão?</string>
+    <string name="simple_reset_message">Isso substitui os ajustes de resolução, taxa de quadros, taxa de bits, codec, HDR, fluidez e qualidade de imagem. Também remove as preferências de taxa de bits automática de cada PC. O modo console não muda.</string>
+</resources>

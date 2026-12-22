@@ -1,17 +1,17 @@
 package com.limelight.console;
 
 import com.limelight.nativeapi.ConsoleRepository;
-import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.NativeApiFixtures;
 import com.limelight.nativeapi.RecentsStore;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.Json;
-import com.limelight.nvstream.jni.NightjarConsoleJni;
 
 import java.io.File;
 import java.util.AbstractList;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -30,8 +30,30 @@ final class ConsoleRig {
         this.baseDir = cacheDirectory;
         this.recents = new RecentsList(cacheDirectory);
         this.repository = new ConsoleRepository(cacheDirectory, transport,
-                computer -> HostEndpoint.of(computer, "unique", NativeApiFixtures.crypto()),
+                computer -> NativeApiFixtures.endpoint(computer, "unique", NativeApiFixtures.crypto()),
                 computer -> classicApps.get(computer.uuid), () -> 5000L, null);
+    }
+
+    /** Seeds the standard two-game tower library and idle session used by favourites tests. */
+    void seedTower() {
+        transport.reply("tower", "library", NativeApiFixtures.ok(NativeApiFixtures.library("t1",
+                NativeApiFixtures.game("t-portal", 11, "Portal", "steam:400", false),
+                NativeApiFixtures.game("t-zelda", 12, "Zelda", null, false))));
+        transport.reply("tower", "session", NativeApiFixtures.ok(NativeApiFixtures.IDLE));
+    }
+
+    HomeModel towerModel() throws Exception {
+        return HomeModel.of(
+                repository.refresh(Collections.singletonList(NativeApiFixtures.nativeHost("tower", "Tower", true))),
+                new HashSet<>(Collections.singletonList("tower")));
+    }
+
+    static List<String> titles(List<HomeModel.GameCard> cards) {
+        List<String> titles = new ArrayList<>();
+        for (HomeModel.GameCard card : cards) {
+            titles.add(card.title);
+        }
+        return titles;
     }
 
     void close() {

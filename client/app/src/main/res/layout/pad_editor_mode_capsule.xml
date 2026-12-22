@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+    Compact baked Obsidian Ruby floating capsule anchored at bottom-center of PadEditor,
+    providing instant 1-tap Live Test / Play Mode and Redo without widening the 480 dp editing dock.
+-->
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/pad_editor_mode_capsule"
+    android:layout_width="wrap_content"
+    android:layout_height="wrap_content"
+    android:background="@drawable/bg_pad_studio_inspector"
+    android:gravity="center_vertical"
+    android:orientation="horizontal"
+    android:paddingStart="@dimen/space_xs"
+    android:paddingTop="2dp"
+    android:paddingEnd="@dimen/space_xs"
+    android:paddingBottom="2dp">
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/pad_studio_test"
+        style="@style/Widget.Material3.Button.TextButton"
+        android:layout_width="wrap_content"
+        android:layout_height="48dp"
+        android:checkable="true"
+        android:contentDescription="@string/controller_live_start"
+        android:minWidth="48dp"
+        android:minHeight="48dp"
+        android:paddingStart="12dp"
+        android:paddingEnd="14dp"
+        android:singleLine="true"
+        android:text="@string/controller_live_start"
+        android:textAllCaps="false"
+        android:textAppearance="@style/TextAppearance.Nightjar.Label"
+        android:textColor="@color/night_on_surface"
+        app:backgroundTint="@color/pad_studio_tool_fill"
+        app:cornerRadius="12dp"
+        app:icon="@drawable/ic_glass_play"
+        app:iconGravity="textStart"
+        app:iconPadding="6dp"
+        app:iconTint="@color/pad_studio_tool_tint" />
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/pad_studio_redo"
+        style="@style/Widget.Material3.Button.IconButton"
+        android:layout_width="48dp"
+        android:layout_height="48dp"
+        android:contentDescription="@string/stylus_action_key_ctrl_y"
+        android:scaleX="-1"
+        app:icon="@drawable/ic_pad_undo"
+        app:iconTint="@color/pad_studio_tool_tint" />
+</LinearLayout>

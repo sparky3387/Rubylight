@@ -9,9 +9,10 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{
-            ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING,
+            ERROR_INSUFFICIENT_BUFFER, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
             ERROR_SERVICE_MARKED_FOR_DELETE,
         },
+        Storage::FileSystem::DELETE,
         System::{Registry::HKEY_LOCAL_MACHINE, Services::*},
     },
     core::{PCWSTR, PWSTR},
@@ -26,25 +27,41 @@ impl Drop for ServiceHandle {
         }
     }
 }
-fn manager() -> Result<ServiceHandle> {
+fn manager_with(access: u32) -> Result<ServiceHandle> {
     // SAFETY: null machine and database names select the local service manager.
     unsafe {
         Ok(ServiceHandle(OpenSCManagerW(
             PCWSTR::null(),
             PCWSTR::null(),
-            SC_MANAGER_ALL_ACCESS,
+            access,
         )?))
     }
 }
-pub(super) fn open_service(name: &str) -> Option<ServiceHandle> {
-    let manager = manager().ok()?;
-    let name = wide(name);
-    // SAFETY: `manager` is a live handle and `name` is NUL-terminated UTF-16 that outlives the call.
-    unsafe {
-        OpenServiceW(manager.0, PCWSTR(name.as_ptr()), SERVICE_ALL_ACCESS)
-            .ok()
-            .map(ServiceHandle)
+fn manager() -> Result<ServiceHandle> {
+    manager_with(SC_MANAGER_ALL_ACCESS)
+}
+/// Open `name` with the minimum required access. Returns `Ok(None)` ONLY when
+/// Windows reports `ERROR_SERVICE_DOES_NOT_EXIST`; access-denied and other SCM
+/// errors propagate so callers never mistake a protected/locked service for absent.
+fn open_service_with(
+    name: &str,
+    manager_access: u32,
+    service_access: u32,
+) -> Result<Option<ServiceHandle>> {
+    let manager = manager_with(manager_access).context("opening the Windows service manager")?;
+    let wide_name = wide(name);
+    // SAFETY: `manager` is a live handle and `wide_name` is NUL-terminated UTF-16 that outlives the call.
+    match unsafe { OpenServiceW(manager.0, PCWSTR(wide_name.as_ptr()), service_access) } {
+        Ok(handle) => Ok(Some(ServiceHandle(handle))),
+        Err(error) if error.code() == ERROR_SERVICE_DOES_NOT_EXIST.to_hresult() => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("opening service {name}")),
     }
+}
+#[cfg(test)]
+pub(super) fn open_service(name: &str) -> Option<ServiceHandle> {
+    open_service_with(name, SC_MANAGER_ALL_ACCESS, SERVICE_ALL_ACCESS)
+        .ok()
+        .flatten()
 }
 /// The service's program path (without quotes or arguments), if installed.
 pub fn service_program(name: &str) -> Option<PathBuf> {
@@ -64,13 +81,20 @@ fn service_state(service: &ServiceHandle) -> Option<SERVICE_STATUS_CURRENT_STATE
 }
 /// Whether the service is installed and running or starting.
 pub fn service_running(name: &str) -> bool {
-    open_service(name)
+    open_service_with(name, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS)
+        .ok()
+        .flatten()
         .and_then(|service| service_state(&service))
         .is_some_and(|state| state != SERVICE_STOPPED && state != SERVICE_STOP_PENDING)
 }
 /// Stop the service if it is running and wait for it (up to 90 s, then fail).
 pub fn stop_service(name: &str) -> Result<()> {
-    let Some(service) = open_service(name) else {
+    let Some(service) = open_service_with(
+        name,
+        SC_MANAGER_CONNECT,
+        SERVICE_QUERY_STATUS | SERVICE_STOP,
+    )?
+    else {
         return Ok(());
     };
     if service_state(&service) == Some(SERVICE_STOPPED) {
@@ -102,10 +126,12 @@ pub fn stop_service(name: &str) -> Result<()> {
     bail!("the {name} service did not stop")
 }
 /// Wait until the service has stopped; false if it is still running at
-/// `timeout`.
+/// `timeout` (or if SCM refused to query it).
 pub fn wait_stopped(name: &str, timeout: Duration) -> bool {
-    let Some(service) = open_service(name) else {
-        return true;
+    let service = match open_service_with(name, SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS) {
+        Ok(Some(service)) => service,
+        Ok(None) => return true,
+        Err(_) => return false,
     };
     let deadline = Instant::now() + timeout;
     loop {
@@ -119,7 +145,8 @@ pub fn wait_stopped(name: &str, timeout: Duration) -> bool {
     }
 }
 pub fn start_service(name: &str) -> Result<()> {
-    let service = open_service(name).with_context(|| format!("the {name} service is missing"))?;
+    let service = open_service_with(name, SC_MANAGER_CONNECT, SERVICE_START)?
+        .with_context(|| format!("the {name} service is missing"))?;
     line(format!("starting service {name}"));
     // SAFETY: `service` is a live handle; no start arguments are passed.
     match unsafe { StartServiceW(service.0, None) } {
@@ -129,7 +156,7 @@ pub fn start_service(name: &str) -> Result<()> {
     }
 }
 pub fn delete_service(name: &str) -> Result<()> {
-    let Some(service) = open_service(name) else {
+    let Some(service) = open_service_with(name, SC_MANAGER_CONNECT, DELETE.0)? else {
         return Ok(());
     };
     line(format!("deleting service {name}"));
@@ -168,11 +195,14 @@ pub(super) fn service_start_type(service: &ServiceHandle) -> Result<SERVICE_STAR
             return Err(error.into());
         }
     }
-    ensure!(needed > 0, "the service configuration could not be read");
+    ensure!(
+        needed as usize >= std::mem::size_of::<QUERY_SERVICE_CONFIGW>(),
+        "the service configuration could not be read"
+    );
     // u64 elements keep the buffer aligned for QUERY_SERVICE_CONFIGW.
     let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
     let config = buffer.as_mut_ptr().cast::<QUERY_SERVICE_CONFIGW>();
-    // SAFETY: `config` points at `needed` writable, aligned bytes; Windows fills them.
+    // SAFETY: `config` points at `needed >= size_of::<QUERY_SERVICE_CONFIGW>()` writable, aligned bytes; Windows fills them.
     unsafe {
         QueryServiceConfigW(service.0, Some(config), needed, &mut needed)
             .context("reading the service configuration")?;
@@ -182,7 +212,12 @@ pub(super) fn service_start_type(service: &ServiceHandle) -> Result<SERVICE_STAR
 /// Start the service unless it is disabled, which setup leaves as the user
 /// set it. Returns whether it was started.
 pub fn start_service_unless_disabled(name: &str) -> Result<bool> {
-    let service = open_service(name).with_context(|| format!("the {name} service is missing"))?;
+    let service = open_service_with(
+        name,
+        SC_MANAGER_CONNECT,
+        SERVICE_QUERY_CONFIG | SERVICE_START,
+    )?
+    .with_context(|| format!("the {name} service is missing"))?;
     if !startup_plan(Some(service_start_type(&service)?)).start {
         line(format!(
             "service {name} is disabled and stays disabled, so it was not started; set its startup type to Manual or Automatic in Services, then start it"
@@ -326,6 +361,9 @@ fn install_service_once(
         cActions: actions.len() as u32,
         lpsaActions: actions.as_mut_ptr(),
     };
+    let preshutdown = SERVICE_PRESHUTDOWN_INFO {
+        dwPreshutdownTimeout: 60_000,
+    };
     // SAFETY: `service` is a live handle and each info structure, with the strings and actions it points at, outlives its call.
     unsafe {
         ChangeServiceConfig2W(
@@ -338,6 +376,15 @@ fn install_service_once(
             SERVICE_CONFIG_FAILURE_ACTIONS,
             Some((&failure as *const SERVICE_FAILURE_ACTIONSW).cast()),
         )?;
+        if let Err(error) = ChangeServiceConfig2W(
+            service.0,
+            SERVICE_CONFIG_PRESHUTDOWN_INFO,
+            Some((&preshutdown as *const SERVICE_PRESHUTDOWN_INFO).cast()),
+        ) {
+            line(format!(
+                "note: setting preshutdown timeout for {name} failed: {error}"
+            ));
+        }
     }
     Ok(())
 }

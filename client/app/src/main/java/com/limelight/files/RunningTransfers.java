@@ -13,6 +13,8 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 /**
  * The Files page's transfers after the page closed with some unfinished, as on desktop: they go on while the app
@@ -26,6 +28,27 @@ public final class RunningTransfers {
     private static final List<Runnable> listeners = new ArrayList<>();
 
     private RunningTransfers() {}
+
+    // Several Files pages can exist in separate tasks. Keep tracking them across configuration changes.
+    private static final Set<FileTransferActivity.Keeper> pages = Collections.newSetFromMap(new WeakHashMap<>());
+
+    static void attach(FileTransferActivity.Keeper page) {
+        pages.add(page);
+    }
+
+    static void detach(FileTransferActivity.Keeper page) {
+        pages.remove(page);
+    }
+
+    /** A separate foreground operation must leave held work and active Files pages alone. */
+    public static boolean busy() {
+        if (held != null) return true;
+        for (FileTransferActivity.Keeper page : pages) {
+            FileTransferActivity.TransferWork work = page.work;
+            if (work != null && (work.running() || work.pendingDescribes > 0 || !work.waiting.isEmpty())) return true;
+        }
+        return false;
+    }
 
     static void hold(FileTransferActivity.TransferWork work) {
         held = work;

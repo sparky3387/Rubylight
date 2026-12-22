@@ -237,8 +237,8 @@ function checkAbsolute(events, screens, stream, tolerance = 3) {
 }
 
 // Each button goes down and up once, in the order of the script. Different buttons may interleave:
-// after absolute input the host holds a left release back 10 ms, as Sunshine does, so a later
-// button's events can overtake it.
+// after absolute input the host holds a left release back a couple of ms, so a later button's
+// events can overtake it.
 function checkButtons(events) {
   const name = 'button numbers 0-4 are left, middle, right, back, forward';
   const all = ll(events, 'bd', 'bu').map(e => [e.ev, e.button]);

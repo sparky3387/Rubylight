@@ -501,3 +501,256 @@ fn sdr_white_scale_constants_follow_windows_nits() {
     assert_eq!(c280[9], 3.5f32.to_bits());
     assert_eq!(c480[9], 6.0f32.to_bits());
 }
+
+#[test]
+fn shader_preserves_cursor_order_pq_transparency_linear_resize_and_pyro_444_fast_path() {
+    let pws_start = SHADER
+        .find("float pointer_white_scale()")
+        .expect("pointer_white_scale");
+    let pws_end = SHADER[pws_start..]
+        .find("float3 pointer_srgb(")
+        .map(|o| pws_start + o)
+        .expect("end of pointer_white_scale");
+    assert!(
+        SHADER[pws_start..pws_end].contains("if (hdr == 0 && sdrDesktop != 0) return 1.0;"),
+        "pointer_white_scale must pin to 1.0 only for SDR streams on an SDR FP16 desktop"
+    );
+
+    let load_start = SHADER.find("float3 load_pixel(").expect("load_pixel");
+    let load_end = SHADER[load_start..]
+        .find("float3 load(")
+        .map(|o| load_start + o)
+        .expect("end of load_pixel");
+    let load_body = &SHADER[load_start..load_end];
+    let hdr_scale_at = load_body
+        .find("if (hdr != 0 && pixel == 1) rgb *= hdrScale;")
+        .expect("hdrScale in load_pixel");
+    let bgra_hdr_at = load_body
+        .find("if (hdr != 0 && pixel == 0)")
+        .expect("BGRA8->HDR conversion in load_pixel");
+    let pointer_at = load_body
+        .find("p - pointerPosition")
+        .expect("pointer compositing in load_pixel");
+    assert!(
+        hdr_scale_at < pointer_at,
+        "hdrScale must scale FP16 desktop pixels before pointer compositing"
+    );
+    assert!(
+        bgra_hdr_at < pointer_at,
+        "BGRA8->HDR must linearize desktop pixels before pointer compositing"
+    );
+    assert!(
+        load_body.contains("else if (c.a > 0.0)"),
+        "transparent cursor pixels must skip PQ depq/pq round-trip"
+    );
+    assert!(
+        !load_body.contains("gamma(saturate(rgb))"),
+        "FP16->SDR gamma must run in sdr_signal after linear-light resizing"
+    );
+
+    let sdr_start = SHADER.find("float3 sdr_signal(").expect("sdr_signal");
+    let sdr_end = SHADER[sdr_start..]
+        .find("float3 nonlinear(")
+        .map(|o| sdr_start + o)
+        .expect("end of sdr_signal");
+    assert!(
+        SHADER[sdr_start..sdr_end].contains("gamma(saturate(rgb))"),
+        "sdr_signal must apply sRGB gamma after linear-light resizing"
+    );
+
+    let pyro_start = SHADER.find("void pyroBlocks(").expect("pyroBlocks");
+    let pyro_end = SHADER[pyro_start..]
+        .find("void pyro_cs(")
+        .map(|o| pyro_start + o)
+        .expect("end of pyroBlocks");
+    let pyro_body = &SHADER[pyro_start..pyro_end];
+    let pad_at = pyro_body
+        .find("if (padding != 0)")
+        .expect("4:4:4 branch in pyroBlocks");
+    let rgb_at = pyro_body.find("rgb_at(").expect("rgb_at in pyroBlocks");
+    let pal_at = pyro_body
+        .find("pixel_and_light(")
+        .expect("pixel_and_light in pyroBlocks");
+    assert!(
+        pad_at < rgb_at && rgb_at < pal_at,
+        "PyroWave 4:4:4 must branch to rgb_at before 4:2:0 pixel_and_light"
+    );
+}
+
+#[test]
+#[ignore = "requires a D3D11 GPU with native P010 render views"]
+fn gpu_hdr_cursor_is_not_double_scaled_and_bgra_honors_cursor_white_nits() -> Result<()> {
+    let _com = ComGuard::new()?;
+    let gpu = Device::new("")?;
+    let pq_code = |nits: f64| -> u16 {
+        let p = (nits / 10000.).powf(2610. / 16384.);
+        let s = ((3424. / 4096. + 2413. / 128. * p) / (1. + 2392. / 128. * p)).powf(2523. / 32.);
+        (64. + 876. * s).round() as u16
+    };
+
+    // FP16 desktop at 100 nits (scRGB 1.25) with RTX HDR luminance [200 nits, hdrScale = 2.0]:
+    // desktop scales to 200 nits, cursor without override stays 200 nits (NOT 400 nits!),
+    // and cursor with 300-nit override stays 300 nits (NOT 600 nits!).
+    let fp16_img = make_image(&[[1.25; 3]], 64, 64);
+    let config = butterpollo_media_policy::rtsp::Negotiated {
+        width: 64,
+        height: 64,
+        codec: 1,
+        hdr: true,
+        ..Default::default()
+    };
+    let mut converter = Converter::new(&gpu, &config, (64, 64, Pixel::RgbaF16))?;
+    converter.set_luminance([200., 2.]);
+    for (override_nits, expected_cursor_nits) in [(None, 200.), (Some(300.), 300.)] {
+        let mut uploaded = GpuImage::upload_settled(&gpu, &fp16_img)?;
+        uploaded.cursor = Some(crate::cursor::Cursor::test_rgba(
+            &gpu,
+            [16, 16],
+            override_nits,
+        )?);
+        let output = readback(&gpu, converter.convert(&uploaded)?.as_ref())?;
+        let desktop_y = output[0];
+        let cursor_y = output[16 * 64 + 16];
+        assert!(
+            desktop_y.abs_diff(pq_code(200.)) <= 2,
+            "FP16 desktop {desktop_y} != {} (200 nits)",
+            pq_code(200.)
+        );
+        assert!(
+            cursor_y.abs_diff(pq_code(expected_cursor_nits)) <= 2,
+            "FP16 cursor override={override_nits:?}: {cursor_y} != {} ({expected_cursor_nits} nits)",
+            pq_code(expected_cursor_nits)
+        );
+    }
+
+    // BGRA8 SDR capture streamed as HDR (`pixel == 0 && hdr != 0`) with 200-nit desktop white
+    // and a 360-nit per-cursor override: desktop stays 200 nits while cursor renders at 360 nits.
+    let bgra_img = Image {
+        width: 64,
+        height: 64,
+        stride: 256,
+        bytes: vec![255; 64 * 256],
+        captured: Instant::now(),
+        pixel: Pixel::Bgra8,
+    };
+    let mut bgra_converter = Converter::new(&gpu, &config, (64, 64, Pixel::Bgra8))?;
+    bgra_converter.set_luminance([200., 1.]);
+    let mut uploaded = GpuImage::upload_settled(&gpu, &bgra_img)?;
+    uploaded.cursor = Some(crate::cursor::Cursor::test_rgba(
+        &gpu,
+        [16, 16],
+        Some(360.),
+    )?);
+    let output = readback(&gpu, bgra_converter.convert(&uploaded)?.as_ref())?;
+    assert!(
+        output[0].abs_diff(pq_code(200.)) <= 2,
+        "BGRA8->HDR desktop {} != {} (200 nits)",
+        output[0],
+        pq_code(200.)
+    );
+    assert!(
+        output[16 * 64 + 16].abs_diff(pq_code(360.)) <= 2,
+        "BGRA8->HDR cursor {} != {} (360 nits)",
+        output[16 * 64 + 16],
+        pq_code(360.)
+    );
+
+    // Transparent cursor pixels over a 10-bit PQ capture must be bit-identical to no cursor.
+    let pq_pixel = 512u32 | (256 << 10) | (768 << 20) | (3 << 30);
+    let pq_img = Image {
+        width: 64,
+        height: 64,
+        stride: 256,
+        bytes: pq_pixel
+            .to_le_bytes()
+            .into_iter()
+            .cycle()
+            .take(64 * 256)
+            .collect(),
+        captured: Instant::now(),
+        pixel: Pixel::Rgba10Pq,
+    };
+    let mut pq_converter = Converter::new(&gpu, &config, (64, 64, Pixel::Rgba10Pq))?;
+    let base = GpuImage::upload_settled(&gpu, &pq_img)?;
+    let without_cursor = readback(&gpu, pq_converter.convert(&base)?.as_ref())?;
+    let shape = windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+        Type: windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32,
+        Width: 4,
+        Height: 2,
+        Pitch: 1,
+        ..Default::default()
+    };
+    // Pixel 2 of this monochrome cursor has AND=1, XOR=0 (alpha = 0, transparent).
+    let mut cursor = crate::cursor::Cursor::new(&gpu, &shape, &[0b00110000, 0b01010000])?;
+    cursor.position = [16, 16];
+    let mut with_cursor_img = base;
+    with_cursor_img.cursor = Some(cursor);
+    let with_cursor = readback(&gpu, pq_converter.convert(&with_cursor_img)?.as_ref())?;
+    assert_eq!(
+        with_cursor[16 * 64 + 18],
+        without_cursor[16 * 64 + 18],
+        "transparent PQ cursor pixel must not suffer depq/pq drift"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a D3D11 GPU with native P010 render views and D3D12 compute"]
+fn gpu_hdr10_pq_resize_interpolates_linear_light() -> Result<()> {
+    let _com = ComGuard::new()?;
+    let gpu = Device::new("")?;
+    let compute = crate::compute::Compute::for_device(&gpu.device)?;
+    let pack = |codes: [u16; 3]| -> [u8; 4] {
+        let [r, g, b] = codes.map(u32::from);
+        (r | (g << 10) | (b << 20) | (3 << 30)).to_le_bytes()
+    };
+    let black = pack(crate::color::scrgb_pq10([0.; 3]));
+    let bright = pack(crate::color::scrgb_pq10([25.; 3]));
+    let mut bytes = Vec::with_capacity(4 * 4 * 4);
+    for _ in 0..4 {
+        for x in 0..4 {
+            bytes.extend_from_slice(if x % 2 == 0 { &black } else { &bright });
+        }
+    }
+    let image = Image {
+        width: 4,
+        height: 4,
+        stride: 16,
+        bytes,
+        captured: Instant::now(),
+        pixel: Pixel::Rgba10Pq,
+    };
+    let uploaded = GpuImage::upload_settled(&gpu, &image)?;
+    for (hdr_format, expected_y) in [(0u8, 723u16), (2u8, 940u16)] {
+        let config = butterpollo_media_policy::rtsp::Negotiated {
+            width: 2,
+            height: 2,
+            codec: 1,
+            hdr: true,
+            hdr_format,
+            ..Default::default()
+        };
+        let mut d3d11 = Converter::new(&gpu, &config, (4, 4, Pixel::Rgba10Pq))?;
+        let d3d11_out = readback(&gpu, d3d11.convert(&uploaded)?.as_ref())?;
+        let mut d3d12 = crate::compute::Converter::new(compute.clone(), 2, 2, true)?;
+        d3d12.values = constants(&config, (4, 4, Pixel::Rgba10Pq), [100., 1.], None);
+        let opened = compute.open(&uploaded.texture)?;
+        let converted = d3d12.convert(
+            &opened,
+            crate::compute::format(Pixel::Rgba10Pq),
+            None,
+            &uploaded,
+        )?;
+        converted.wait()?;
+        let d3d12_out = readback_compute(&compute, &converted.texture)?;
+        for (path, out) in [("D3D11", d3d11_out), ("D3D12", d3d12_out)] {
+            for &y in &out[..4] {
+                assert!(
+                    y.abs_diff(expected_y) <= 2,
+                    "{path} hdr_format={hdr_format}: 1000-nit linear PQ average {y} != {expected_y}"
+                );
+            }
+        }
+    }
+    Ok(())
+}

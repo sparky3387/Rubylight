@@ -1,6 +1,7 @@
 //! Unit tests for the RTP video queue (`RtpQueue`).
 
 use super::*;
+use crate::video::MAX_RTP_HEADER_SIZE;
 use crate::video::tests::config;
 
 /// More packets than a test block uses, so one word covers it whichever way it wraps.
@@ -191,6 +192,7 @@ fn multi_fec_block_0_loss_emits_no_stale_fec_status_and_notifies_frame_lost() {
 
     let frame2_block1 = av1_block_datagrams(2, 1, 1, 2, 110, 2, 20);
     rx.receive(&frame2_block1[0], 2000, &mut events);
+    rx.expire_reorder(3000, &mut events);
     assert!(
         !events
             .iter()
@@ -221,6 +223,7 @@ fn multi_fec_block_0_loss_emits_no_stale_fec_status_and_notifies_frame_lost() {
     let frame2 = av1_block_datagrams(2, 1, 0, 1, 110, 4, 20);
     rx.receive(&frame2[0], 3000, &mut events);
     rx.receive(&frame2[3], 3001, &mut events);
+    rx.expire_reorder(4001, &mut events);
     assert!(events.iter().any(|e| matches!(
         e,
         VideoEvent::Signal(VideoSignal::InvalidateFrames { first: 2, last: 2 })
@@ -228,7 +231,8 @@ fn multi_fec_block_0_loss_emits_no_stale_fec_status_and_notifies_frame_lost() {
     events.clear();
 
     let frame3_block1 = av1_block_datagrams(3, 1, 1, 2, 120, 2, 20);
-    rx.receive(&frame3_block1[0], 4000, &mut events);
+    rx.receive(&frame3_block1[0], 4100, &mut events);
+    rx.expire_reorder(5100, &mut events);
     let fec_statuses: Vec<_> = events
         .iter()
         .filter_map(|e| match e {

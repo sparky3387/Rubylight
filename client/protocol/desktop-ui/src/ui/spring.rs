@@ -13,6 +13,7 @@ pub struct Tune {
     pub ratio: f32,
 }
 
+#[cfg(test)]
 pub const PRESS: Tune = Tune {
     stiffness: t::MOTION_PRESS_STIFFNESS,
     ratio: t::MOTION_PRESS_RATIO,
@@ -21,6 +22,7 @@ pub const FOCUS: Tune = Tune {
     stiffness: t::MOTION_FOCUS_STIFFNESS,
     ratio: t::MOTION_FOCUS_RATIO,
 };
+#[cfg(test)]
 pub const TAB_PILL: Tune = Tune {
     stiffness: t::MOTION_TAB_PILL_STIFFNESS,
     ratio: t::MOTION_TAB_PILL_RATIO,
@@ -90,6 +92,56 @@ pub fn motion(ctx: &Context) -> bool {
     ctx.global_style().animation_time > 0.0
 }
 
+pub(super) const GLIDE_SECONDS: f32 = 0.18;
+
+/// Finite chrome transitions. Retarget from the current sample, including when a key
+/// repeats or a resize moves the destination. Never interpolate hit boxes or focus ownership.
+#[derive(Clone, Copy)]
+struct Glide {
+    from: f32,
+    to: f32,
+    start: f64,
+}
+
+impl Glide {
+    fn sample(self, now: f64) -> f32 {
+        if self.from == self.to {
+            return self.to;
+        }
+        let t = ((now - self.start) / f64::from(GLIDE_SECONDS)).clamp(0.0, 1.0) as f32;
+        if t >= 1.0 {
+            self.to
+        } else {
+            egui::lerp(self.from..=self.to, 1.0 - (1.0 - t).powi(3))
+        }
+    }
+}
+
+pub(super) fn glide(ctx: &Context, id: Id, to: f32) -> f32 {
+    let now = ctx.input(|i| i.time);
+    let still = !motion(ctx);
+    let value = ctx.data_mut(|d| {
+        let state = d.get_temp_mut_or_insert_with(id, || Glide {
+            from: to,
+            to,
+            start: now,
+        });
+        if still || state.to != to {
+            let from = if still { to } else { state.sample(now) };
+            *state = Glide {
+                from,
+                to,
+                start: now,
+            };
+        }
+        state.sample(now)
+    });
+    if value != to {
+        ctx.request_repaint();
+    }
+    value
+}
+
 /// The value of the spring `id` this frame, moving toward `target`. The first call starts at the
 /// target. Asks for the next frame only while it moves.
 pub fn animate(ctx: &Context, id: Id, target: f32, tune: Tune) -> f32 {
@@ -116,6 +168,37 @@ pub fn animate(ctx: &Context, id: Id, target: f32, tune: Tune) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chrome_glides_finish_and_can_reverse_without_a_jump() {
+        let slide = Glide {
+            from: 0.0,
+            to: 1.0,
+            start: 0.0,
+        };
+        assert_eq!(slide.sample(0.0), 0.0);
+        let halfway = slide.sample(0.09);
+        assert!(halfway > 0.5 && halfway < 1.0);
+        assert_eq!(slide.sample(0.18), 1.0);
+        let back = Glide {
+            from: halfway,
+            to: 0.0,
+            start: 0.09,
+        };
+        assert_eq!(back.sample(0.09), halfway);
+        assert_eq!(back.sample(0.27), 0.0);
+    }
+
+    #[test]
+    fn reduced_motion_finishes_a_glide_immediately() {
+        let ctx = Context::default();
+        let id = Id::unique("reduced-glide");
+        assert_eq!(glide(&ctx, id, 0.0), 0.0);
+        assert_eq!(glide(&ctx, id, 1.0), 0.0);
+        ctx.global_style_mut(|style| style.animation_time = 0.0);
+        assert_eq!(glide(&ctx, id, 1.0), 1.0);
+        assert_eq!(glide(&ctx, id, 0.0), 0.0);
+    }
 
     #[test]
     fn a_spring_arrives_and_rests_exactly_on_its_target() {

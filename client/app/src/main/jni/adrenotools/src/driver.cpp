@@ -37,12 +37,20 @@ struct CachedCustomDriver {
 void *adrenotools_open_libvulkan(int dlopenFlags, int featureFlags, const char *tmpLibDir, const char *hookLibDir, const char *customDriverDir, const char *customDriverName, const char *fileRedirectDir, void **userMappingHandle, uint32_t *customDriverLoaded, char *customDriverError, size_t customDriverErrorSize) {
     std::lock_guard<std::mutex> lock(gOpenMutex);
     // Bail out if linkernsbypass failed to load, this probably means we're on api < 28
-    if (!linkernsbypass_load_status())
+    if (!linkernsbypass_load_status()) {
+        if (customDriverError && customDriverErrorSize)
+            snprintf(customDriverError, customDriverErrorSize, "linker namespace bypass failed to initialize");
+        if (customDriverLoaded)
+            __atomic_store_n(customDriverLoaded, 3U, __ATOMIC_RELEASE);
         return nullptr;
+    }
 
-    // Always use memfd on Q+ since it's guaranteed to work
+    // Always use memfd on Q+ since it's guaranteed to work; on API < 29 fall back to customDriverDir
+    // when no explicit tmpLibDir was given.
     if (android_get_device_api_level() >= 29)
         tmpLibDir = nullptr;
+    else if (!tmpLibDir && customDriverDir && customDriverDir[0] != '\0')
+        tmpLibDir = customDriverDir;
 
     // Verify that params for specific features are only passed if they are enabled
     if (!(featureFlags & ADRENOTOOLS_DRIVER_FILE_REDIRECT) && fileRedirectDir)
@@ -134,10 +142,14 @@ __attribute__((visibility("default"))) bool adrenotools_open_cached_custom_libvu
     auto &entry = cache[key];
     if (!entry) {
         entry = std::make_unique<CachedCustomDriver>();
+    }
+    if (!entry->library) {
+        entry->error[0] = '\0';
+        __atomic_store_n(&entry->loaded, 0U, __ATOMIC_RELEASE);
         entry->library = adrenotools_open_libvulkan(
                 dlopenMode,
                 ADRENOTOOLS_DRIVER_CUSTOM,
-                nullptr,
+                customDriverDir,
                 hookLibDir,
                 customDriverDir,
                 customDriverName,
@@ -146,9 +158,12 @@ __attribute__((visibility("default"))) bool adrenotools_open_cached_custom_libvu
                 &entry->loaded,
                 entry->error,
                 sizeof(entry->error));
-        if (!entry->library && entry->error[0] == '\0') {
-            snprintf(entry->error, sizeof(entry->error),
-                     "adrenotools could not open the system Vulkan loader with its hooks");
+        if (!entry->library) {
+            if (entry->error[0] == '\0') {
+                snprintf(entry->error, sizeof(entry->error),
+                         "adrenotools could not open the system Vulkan loader with its hooks");
+            }
+            __atomic_store_n(&entry->loaded, 3U, __ATOMIC_RELEASE);
         }
     }
     out->library = entry->library;

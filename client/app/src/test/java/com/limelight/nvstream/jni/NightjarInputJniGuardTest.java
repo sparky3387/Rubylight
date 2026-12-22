@@ -52,4 +52,26 @@ public class NightjarInputJniGuardTest {
         assertFalse(NightjarInputJni.gyroLivenessStep(1_000_000L, 0.0f, 0.0f, 0.0f, 2_000_000L, new long[0]));
         assertFalse(NightjarInputJni.gyroLivenessStep(1_000_000L, 0.0f, 0.0f, 0.0f, 2_000_000L, new long[2]));
     }
+
+    @Test
+    public void sendTouchEventsShortOrNullArraysNeverThrow() {
+        NightjarJni.ensureLibraryLoaded();
+        byte[] emptyBytes = new byte[0];
+        int[] emptyInts = new int[0];
+        float[] emptyFloats = new float[0];
+        short[] emptyShorts = new short[0];
+        // Without a session the call returns -2 before reading any array, never an
+        // ArrayIndexOutOfBoundsException or a crash.
+        assertEquals(-2, NightjarJni.sendTouchEvents(
+                emptyBytes, emptyInts, emptyFloats, emptyFloats, emptyFloats, emptyFloats,
+                emptyFloats, emptyShorts, 4));
+        assertEquals(-2, NightjarJni.sendTouchEvents(
+                null, null, null, null, null, null, null, null, 4));
+        assertEquals(-2, NightjarJni.sendTouchEvents(
+                emptyBytes, emptyInts, emptyFloats, emptyFloats, emptyFloats, emptyFloats,
+                emptyFloats, emptyShorts, -1));
+        assertEquals(-2, NightjarJni.sendTouchEvents(
+                emptyBytes, emptyInts, emptyFloats, emptyFloats, emptyFloats, emptyFloats,
+                emptyFloats, emptyShorts, 0));
+    }
 }

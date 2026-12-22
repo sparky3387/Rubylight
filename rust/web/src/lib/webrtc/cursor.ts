@@ -76,16 +76,22 @@ export type CursorEncoder = (image: CursorImageData) => EncodedCursor | null;
 export function decodeCursorFrame(data: ArrayBuffer | Uint8Array): CursorMessage | null {
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   if (bytes.byteLength < 2) return null;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const msgType = view.getUint16(0, true);
-  const payload = bytes.subarray(2);
-  if (msgType === CURSOR_SHAPE_MESSAGE_TYPE) {
-    const shape = decodeCursorShape(payload);
-    return shape ? { kind: 'shape', shape } : null;
-  }
+  const msgType = bytes[0]! | (bytes[1]! << 8);
   if (msgType === CURSOR_POSITION_MESSAGE_TYPE) {
-    const position = decodeCursorPosition(payload);
-    return position ? { kind: 'position', position } : null;
+    if (bytes.byteLength < 14 || bytes[2] === 0) return null;
+    return {
+      kind: 'position',
+      position: {
+        visible: (bytes[3]! & 1) !== 0,
+        xNorm: bytes[4]! | (bytes[5]! << 8),
+        yNorm: bytes[6]! | (bytes[7]! << 8),
+        seq: (bytes[10]! | (bytes[11]! << 8) | (bytes[12]! << 16) | (bytes[13]! << 24)) >>> 0,
+      },
+    };
+  }
+  if (msgType === CURSOR_SHAPE_MESSAGE_TYPE) {
+    const shape = decodeCursorShape(bytes.subarray(2));
+    return shape ? { kind: 'shape', shape } : null;
   }
   return null;
 }
@@ -93,18 +99,17 @@ export function decodeCursorFrame(data: ArrayBuffer | Uint8Array): CursorMessage
 /** Decodes a `rubylight_protocol::cursor_shape::CursorShape` (`0x5541`) payload. */
 export function decodeCursorShape(payload: Uint8Array): CursorShapeMessage | null {
   if (payload.byteLength < 8 || payload[0] === 0) return null;
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   const kind = payload[1]!;
-  const id = view.getUint32(4, true);
+  const id = (payload[4]! | (payload[5]! << 8) | (payload[6]! << 16) | (payload[7]! << 24)) >>> 0;
   if (kind === 0) return id === 0 ? { type: 'hide' } : null;
   if (kind === 1) return id === 0 ? { type: 'default' } : null;
   if (kind === 2) return id !== 0 ? { type: 'show', id } : null;
   if (kind !== 3 || id === 0 || payload.byteLength < 20 || payload[16] !== FORMAT_RGBA) return null;
-  const width = view.getUint16(8, true);
-  const height = view.getUint16(10, true);
-  const hotspotX = view.getUint16(12, true);
-  const hotspotY = view.getUint16(14, true);
-  const scale = view.getUint16(18, true);
+  const width = payload[8]! | (payload[9]! << 8);
+  const height = payload[10]! | (payload[11]! << 8);
+  const hotspotX = payload[12]! | (payload[13]! << 8);
+  const hotspotY = payload[14]! | (payload[15]! << 8);
+  const scale = payload[18]! | (payload[19]! << 8);
   if (
     width < 1 ||
     width > CURSOR_MAX_EDGE ||
@@ -136,12 +141,11 @@ export function decodeCursorShape(payload: Uint8Array): CursorShapeMessage | nul
 /** Decodes a `rubylight_protocol::cursor_shape::CursorPosition` (`0x5542`) payload. */
 export function decodeCursorPosition(payload: Uint8Array): CursorPositionMessage | null {
   if (payload.byteLength < 12 || payload[0] === 0) return null;
-  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   return {
     visible: (payload[1]! & 1) !== 0,
-    xNorm: view.getUint16(2, true),
-    yNorm: view.getUint16(4, true),
-    seq: view.getUint32(8, true),
+    xNorm: payload[2]! | (payload[3]! << 8),
+    yNorm: payload[4]! | (payload[5]! << 8),
+    seq: (payload[8]! | (payload[9]! << 8) | (payload[10]! << 16) | (payload[11]! << 24)) >>> 0,
   };
 }
 
@@ -264,10 +268,35 @@ export class CursorController {
 
   /** Applies one binary `control` DataChannel frame; returns true when visible state changed. */
   apply(data: ArrayBuffer | Uint8Array): boolean {
-    const message = decodeCursorFrame(data);
-    if (!message) return false;
-    if (message.kind === 'shape') return this.applyShape(message.shape);
-    return this.applyPosition(message.position);
+    const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
+    if (bytes.byteLength < 2) return false;
+    const msgType = bytes[0]! | (bytes[1]! << 8);
+    if (msgType === CURSOR_POSITION_MESSAGE_TYPE) {
+      if (bytes.byteLength < 14 || bytes[2] === 0) return false;
+      const seq = (bytes[10]! | (bytes[11]! << 8) | (bytes[12]! << 16) | (bytes[13]! << 24)) >>> 0;
+      const prev = this.lastPos;
+      if (prev && !isNewerSeq(seq, prev.seq)) return false;
+      const visible = (bytes[3]! & 1) !== 0;
+      const xNorm = bytes[4]! | (bytes[5]! << 8);
+      const yNorm = bytes[6]! | (bytes[7]! << 8);
+      if (prev) {
+        const changed = prev.visible !== visible || prev.xNorm !== xNorm || prev.yNorm !== yNorm;
+        prev.visible = visible;
+        prev.xNorm = xNorm;
+        prev.yNorm = yNorm;
+        prev.seq = seq;
+        if (changed) this.onchange?.();
+        return changed;
+      }
+      this.lastPos = { visible, xNorm, yNorm, seq };
+      this.onchange?.();
+      return true;
+    }
+    if (msgType === CURSOR_SHAPE_MESSAGE_TYPE) {
+      const shape = decodeCursorShape(bytes.subarray(2));
+      return shape ? this.applyShape(shape) : false;
+    }
+    return false;
   }
 
   private applyShape(shape: CursorShapeMessage): boolean {
@@ -333,16 +362,6 @@ export class CursorController {
     this.css = cached.css;
     this.onchange?.();
     return true;
-  }
-
-  private applyPosition(position: CursorPositionMessage): boolean {
-    if (this.lastPos && !isNewerSeq(position.seq, this.lastPos.seq)) return false;
-    const prev = this.lastPos;
-    this.lastPos = position;
-    const changed =
-      !prev || prev.visible !== position.visible || prev.xNorm !== position.xNorm || prev.yNorm !== position.yNorm;
-    if (changed) this.onchange?.();
-    return changed;
   }
 
   /** Resets cursor state and cancels any pending hide timer (call on stream stop or unmount). */

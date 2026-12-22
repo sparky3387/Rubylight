@@ -360,3 +360,155 @@ fn height_channel_7_1_4_downmix_and_binaural_level_preserve_balance_and_loudness
     let db = 10. * (power(&surround) / power(&down)).log10();
     assert!(db.abs() < 0.5, "7.1.4 loudness mismatch: {db} dB");
 }
+
+mod mid_side_tests {
+    use super::super::*;
+
+    #[test]
+    fn mid_side_and_center_decomposition_matches_direct_convolution_within_1e_5() {
+        for (channels, mask, expected_pairs, expected_centers) in
+            [(8, 0x63f, 3, 1), (6, 0x3f, 2, 1), (6, 0x60f, 2, 1)]
+        {
+            let layout = Layout::new(channels, mask).unwrap();
+            let level = layout.level();
+            let mut binaural = Binaural::new(&layout, level);
+            assert_eq!(binaural.pairs.len(), expected_pairs);
+            assert_eq!(binaural.centers.len(), expected_centers);
+            assert!(binaural.unpaired.is_empty());
+            for pair in &binaural.pairs {
+                for &v in pair
+                    .taps_mid
+                    .iter()
+                    .chain(pair.taps_side.iter())
+                    .chain(pair.taps_near.iter())
+                    .chain(pair.taps_far.iter())
+                {
+                    assert!(v == 0. || v.abs() >= TAP_FLOOR, "{v:e}");
+                }
+            }
+            for center in &binaural.centers {
+                for &v in center.taps.iter() {
+                    assert!(v == 0. || v.abs() >= TAP_FLOOR, "{v:e}");
+                }
+            }
+            // Deterministic pseudo-random multi-channel input across 1200 frames.
+            let frames = 1200;
+            let mut state = 0x9e37_79b9_7f4a_7c15u64 ^ u64::from(mask);
+            let input: Vec<f32> = (0..frames * 8)
+                .map(|_| {
+                    state = state
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+                })
+                .collect();
+            let mut direct_speakers: Vec<Speaker> = layout
+                .directions()
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, az)| {
+                    Some(Speaker {
+                        slot,
+                        taps: build_taps(hrir::pair((*az)?), level),
+                        line: vec![0.; TAPS - 1],
+                    })
+                })
+                .collect();
+            let mut direct_l = vec![0f32; frames];
+            let mut direct_r = vec![0f32; frames];
+            if layout.present[LFE] {
+                for (i, frame) in input.as_chunks::<8>().0.iter().enumerate() {
+                    let v = frame[LFE] * LFE_GAIN * level;
+                    direct_l[i] = v;
+                    direct_r[i] = v;
+                }
+            }
+            for sp in &mut direct_speakers {
+                sp.feed(&input);
+                convolve_dual(
+                    &sp.line,
+                    &sp.taps[0],
+                    &sp.taps[1],
+                    frames,
+                    &mut direct_l,
+                    &mut direct_r,
+                );
+            }
+            let mut got = vec![0f32; frames * 2];
+            for (in_chunk, out_chunk) in input.chunks(240 * 8).zip(got.chunks_mut(240 * 2)) {
+                binaural.render(in_chunk, out_chunk);
+            }
+            let mut max_err = 0f32;
+            for i in 0..frames {
+                max_err = max_err
+                    .max((got[i * 2] - direct_l[i]).abs())
+                    .max((got[i * 2 + 1] - direct_r[i]).abs());
+            }
+            assert!(max_err < 1e-5, "{channels}ch {mask:#x}: max_err={max_err}");
+        }
+    }
+
+    #[test]
+    fn simd_fir_kernels_match_scalar_reference_across_frame_lengths() {
+        let layout = Layout::new(8, super::SEVEN_ONE).unwrap();
+        let level = layout.level();
+        let pair_hrir = hrir::pair(30);
+        let center_hrir = hrir::pair(0);
+        let mut taps_l = [0f32; TAPS];
+        let mut taps_r = [0f32; TAPS];
+        let mut taps_mid = [0f32; TAPS];
+        let mut taps_side = [0f32; TAPS];
+        let mut taps_c = [0f32; TAPS];
+        for k in 0..TAPS {
+            let near = flush_tap(pair_hrir[0][TAPS - 1 - k] * level);
+            let far = flush_tap(pair_hrir[1][TAPS - 1 - k] * level);
+            taps_l[k] = near;
+            taps_r[k] = far;
+            taps_mid[k] = flush_tap(0.5 * (near + far));
+            taps_side[k] = flush_tap(0.5 * (near - far));
+            taps_c[k] = flush_tap(center_hrir[0][TAPS - 1 - k] * level);
+        }
+        let raw = super::noise(600, 0xfeed_face);
+        for frames in [1usize, 7, 8, 15, 16, 23, 31, 32, 33, 100, 240, 255] {
+            let line_a: Vec<f32> = (0..frames + TAPS).map(|i| raw[i * 8]).collect();
+            let line_b: Vec<f32> = (0..frames + TAPS).map(|i| raw[i * 8 + 1]).collect();
+
+            let (mut sl, mut sr) = (vec![0.1f32; frames], vec![-0.2f32; frames]);
+            let (mut vl, mut vr) = (sl.clone(), sr.clone());
+            convolve_mid_side_scalar(
+                &line_a, &line_b, &taps_mid, &taps_side, frames, &mut sl, &mut sr,
+            );
+            convolve_mid_side(
+                &line_a, &line_b, &taps_mid, &taps_side, frames, &mut vl, &mut vr,
+            );
+            for i in 0..frames {
+                assert!(
+                    (sl[i] - vl[i]).abs() < 1e-6,
+                    "mid_side L frames={frames} i={i}"
+                );
+                assert!(
+                    (sr[i] - vr[i]).abs() < 1e-6,
+                    "mid_side R frames={frames} i={i}"
+                );
+            }
+
+            let (mut sl, mut sr) = (vec![0.1f32; frames], vec![-0.2f32; frames]);
+            let (mut vl, mut vr) = (sl.clone(), sr.clone());
+            convolve_dual_scalar(&line_a, &taps_l, &taps_r, frames, &mut sl, &mut sr);
+            convolve_dual(&line_a, &taps_l, &taps_r, frames, &mut vl, &mut vr);
+            for i in 0..frames {
+                assert!((sl[i] - vl[i]).abs() < 1e-6, "dual L frames={frames} i={i}");
+                assert!((sr[i] - vr[i]).abs() < 1e-6, "dual R frames={frames} i={i}");
+            }
+
+            let (mut sl, mut sr) = (vec![0.1f32; frames], vec![-0.2f32; frames]);
+            let (mut vl, mut vr) = (sl.clone(), sr.clone());
+            convolve_mono_scalar(&line_a, &taps_c, frames, &mut sl, &mut sr);
+            convolve_mono(&line_a, &taps_c, frames, &mut vl, &mut vr);
+            for i in 0..frames {
+                assert!((sl[i] - vl[i]).abs() < 1e-6, "mono L frames={frames} i={i}");
+                assert!((sr[i] - vr[i]).abs() < 1e-6, "mono R frames={frames} i={i}");
+            }
+        }
+    }
+}

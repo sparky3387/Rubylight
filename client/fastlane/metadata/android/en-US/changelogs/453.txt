@@ -1,0 +1,4 @@
+• Added an opt-in Keep Wi-Fi awake setting (Streaming → Connection) and Stream Doctor toggle for smoother Wi-Fi pacing.
+• Faster Android decoder stall recovery and cleaner post-loss frame recovery ordering.
+• Fixed Packed 4:4:4 SDR superwhite clamping on Android so bright whites stay clean on 10-bit surfaces.
+• Extended Stream Doctor's repeating-stall window to 35 minutes to catch 7–10 minute Wi-Fi scan rhythms.

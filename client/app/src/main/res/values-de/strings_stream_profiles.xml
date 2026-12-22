@@ -29,7 +29,6 @@
     <string name="profiles_copy_name">%1$s (Kopie)</string>
     <string name="profiles_delete_title">%1$s löschen?</string>
     <string name="profiles_delete_message">Streams, die dieses Profil genutzt haben, nutzen stattdessen die Haupteinstellungen. Das lässt sich nicht rückgängig machen.</string>
-    <string name="profiles_deleted">Profil gelöscht</string>
     <string name="profiles_in_use">Aktives Profil</string>
     <string name="profiles_none">Keins (Haupteinstellungen)</string>
     <string name="profiles_main_settings">Haupteinstellungen</string>
@@ -85,12 +84,10 @@
     <string name="layers_saved_context">Änderungen gelten nach dem Speichern ab dem nächsten Stream.</string>
     <string name="layers_unsaved_context">Ungespeicherte Änderungen</string>
     <string name="layers_unsaved_message">Deine Änderungen an diesen Stream-Einstellungen sind noch nicht gespeichert.</string>
-    <string name="layers_reset">Alle Werte löschen</string>
     <string name="layers_reset_message">Alle Werte werden auf „Nicht gesetzt“ zurückgesetzt. Speichere, um das zu übernehmen.</string>
     <string name="layers_status_empty">Hier ist nichts gesetzt: Alle Werte kommen von den Ebenen darunter.</string>
     <string name="layers_status_custom">Setzt alle Werte auf „Nicht gesetzt“ zurück.</string>
     <string name="layers_footer">Speichere vor dem Verlassen. Änderungen gelten ab dem nächsten Stream, nie für einen bereits laufenden.</string>
-    <string name="layers_not_set_value">Nicht gesetzt (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">aus den Haupteinstellungen</string>
     <string name="layers_from_profile">aus Profil %1$s</string>

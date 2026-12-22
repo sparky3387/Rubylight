@@ -8,12 +8,10 @@ import com.limelight.R;
 import com.limelight.nvstream.http.ComputerDetails;
 
 /**
- * How a card of a PC that is away looks: dimmed, and "PC asleep" on its second line and in what a screen reader says.
+ * A failed poll tells us the PC is offline. It cannot tell us whether it is asleep.
  * The card stays focusable and clickable; a game on it opens its page, where it can wake the PC and play.
  */
 final class OfflineLook {
-    static final float DIMMED = 0.55f;
-
     private OfflineLook() {
     }
 
@@ -35,10 +33,10 @@ final class OfflineLook {
         return true;
     }
 
-    /** "On Tower" becomes "On Tower, PC asleep"; an empty line becomes "PC asleep". */
+    /** Keep the device name when it is present and keep recovery actions at full contrast. */
     static String withLabel(Context context, CharSequence line) {
-        if (line == null || line.length() == 0) return context.getString(R.string.console_badge_asleep);
-        return context.getString(R.string.console_card_asleep, line);
+        String offline = context.getString(R.string.console_host_offline);
+        return line == null || line.length() == 0 ? offline : context.getString(R.string.settings_joined, line, offline);
     }
 
     /**
@@ -46,7 +44,6 @@ final class OfflineLook {
      * and description are set. A card without a second line (a poster on a TV) says it on its badge instead.
      */
     static void bind(View card, TextView subtitle, TextView badge, boolean away) {
-        card.setAlpha(away ? DIMMED : 1f);
         if (!away) {
             return;
         }
@@ -54,12 +51,12 @@ final class OfflineLook {
         if (subtitle != null) {
             subtitle.setText(withLabel(context, subtitle.getText()));
         } else if (badge != null && badge.getVisibility() != View.VISIBLE) {
-            badge.setText(R.string.console_badge_asleep);
+            badge.setText(R.string.console_host_offline);
             badge.setVisibility(View.VISIBLE);
         }
         CharSequence description = card.getContentDescription();
         if (description != null) {
-            card.setContentDescription(withLabel(context, description));
+            card.setContentDescription(description + ", " + context.getString(R.string.console_host_offline));
         }
     }
 }

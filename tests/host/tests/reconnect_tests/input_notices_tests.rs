@@ -26,6 +26,10 @@ async fn link_notices_reach_only_a_client_that_asks() -> Result<()> {
     let h = Harness::new(10_000, 1).await?;
     let launch = h.launch(0, false).await?;
     let (session, client) = h.play(&launch).await?;
+    // The fixture client's heartbeat IDR requests are loss evidence to the
+    // live link-rate controller; quiet them (plain pings, as a real client
+    // sends) so only the notices noted below can reach the client.
+    client.quiet_heartbeat().await;
 
     // Nobody asked: a lowered bitrate is the host's business.
     session.link_notices.note(limited(75_000));
@@ -92,6 +96,8 @@ fn text_field(
             text: "hello world".into(),
             selection: Some((5, 5)),
         }),
+        bounds: None,
+        rect: None,
     }
 }
 
@@ -133,6 +139,7 @@ async fn text_input_notices_reach_only_a_client_that_asks() -> Result<()> {
         notices,
         surrounding_text: true,
         element_ids: false,
+        field_rect: false,
         max_text: 64,
     };
     client.send_control(TEXT_INPUT_MESSAGE_TYPE, &ask(true).encode());
@@ -198,6 +205,7 @@ async fn text_input_sends_surrounding_text_only_over_encrypted_control() -> Resu
         notices: true,
         surrounding_text: true,
         element_ids: true,
+        field_rect: false,
         max_text: 64,
     };
     client
@@ -264,6 +272,7 @@ async fn text_input_needs_the_keyboard_permission_and_the_setting() -> Result<()
             notices: true,
             surrounding_text: false,
             element_ids: false,
+            field_rect: false,
             max_text: 0,
         };
         client.send_control(TEXT_INPUT_MESSAGE_TYPE, &request.encode());
@@ -349,6 +358,7 @@ async fn keyboard_layout_reports_need_the_keyboard_permission() -> Result<()> {
         notices: true,
         surrounding_text: false,
         element_ids: false,
+        field_rect: false,
         max_text: 0,
     };
     client.send_control(TEXT_INPUT_MESSAGE_TYPE, &request.encode());

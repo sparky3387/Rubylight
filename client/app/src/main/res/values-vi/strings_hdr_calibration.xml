@@ -21,8 +21,6 @@
     <string name="hdr_calibration_reset_step">Đặt lại bước</string>
     <string name="hdr_calibration_clear_saved">Xóa bản đã lưu</string>
     <string name="hdr_calibration_controls_hint">Trái/Phải: tinh · Giữ, L1/R1 hoặc −−/++: nhanh · OK/A: tiếp · Quay lại/B: trước</string>
-    <string name="hdr_calibration_saved_toast">Đã lưu hiệu chỉnh HDR: %1$s</string>
-    <string name="hdr_calibration_cleared_toast">Đã xóa hiệu chỉnh HDR đã lưu</string>
     <string name="hdr_calibration_coarse_down_cd">Giảm nhiều</string>
     <string name="hdr_calibration_fine_down_cd">Giảm</string>
     <string name="hdr_calibration_fine_up_cd">Tăng</string>

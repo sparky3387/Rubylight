@@ -514,3 +514,50 @@ fn capture_clock_0x5510_is_gated_on_capture_timing_and_mutually_exclusive_with_f
         }]
     );
 }
+
+#[test]
+fn out_of_order_ltr_frame_complete_queues_ack_without_regressing_last_good_frame() {
+    let mut s = session(SessionOptions {
+        reference_frame_invalidation: true,
+        ..Default::default()
+    });
+    let t0 = Instant::now();
+    s.start(t0);
+    s.poll(t0);
+    host_reads(&mut s);
+
+    s.frame_complete(10, false);
+    assert_eq!(s.last_good_frame(), 10);
+    s.frame_complete(11, false);
+    assert_eq!(s.last_good_frame(), 11);
+
+    // Delayed decode_loop LTR completion for frame 10 arrives after frame 11 was reassembled:
+    // must still queue 0x0350 Acknowledge(10) while keeping last_good_frame at 11.
+    s.frame_complete(10, true);
+    assert_eq!(s.last_good_frame(), 11);
+    s.poll(t0);
+    let sent = host_reads(&mut s);
+    assert_eq!(sent.len(), 1);
+    assert_eq!((sent[0].0, sent[0].2), (channel::URGENT, 0x0350));
+    assert_eq!(&sent[0].3[..4], &10u32.to_le_bytes());
+
+    // Wraparound across u32::MAX -> 0 advances cleanly and ignores older wrap frame acks.
+    let mut s_wrap = session(SessionOptions {
+        reference_frame_invalidation: true,
+        ..Default::default()
+    });
+    s_wrap.start(t0);
+    s_wrap.poll(t0);
+    host_reads(&mut s_wrap);
+    s_wrap.frame_complete(u32::MAX, false);
+    assert_eq!(s_wrap.last_good_frame(), u32::MAX);
+    s_wrap.frame_complete(0, false);
+    assert_eq!(s_wrap.last_good_frame(), 0);
+    s_wrap.frame_complete(u32::MAX, true);
+    assert_eq!(s_wrap.last_good_frame(), 0);
+    s_wrap.poll(t0);
+    let wrapped = host_reads(&mut s_wrap);
+    assert_eq!(wrapped.len(), 1);
+    assert_eq!((wrapped[0].0, wrapped[0].2), (channel::URGENT, 0x0350));
+    assert_eq!(&wrapped[0].3[..4], &u32::MAX.to_le_bytes());
+}

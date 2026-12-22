@@ -8,6 +8,7 @@ import plistlib
 import subprocess
 import tempfile
 
+USB_HELPER = "nightjar-usb-helper"
 ARM64_ONLY_RUNTIME_DYLIBS = frozenset(
     {
         "libvulkan.1.dylib",
@@ -15,6 +16,37 @@ ARM64_ONLY_RUNTIME_DYLIBS = frozenset(
         "libpyrowave-shared.dylib",
     }
 )
+
+# The TCC usage descriptions package-macos.py writes into Info.plist (its `info` dict):
+# without one, macOS silently denies the matching grant (Local Network discovery, the
+# microphone, Bluetooth controllers, Input Monitoring HID) instead of prompting.
+TCC_USAGE_KEYS = frozenset(
+    {
+        "NSLocalNetworkUsageDescription",
+        "NSMicrophoneUsageDescription",
+        "NSBluetoothAlwaysUsageDescription",
+        "NSInputMonitoringUsageDescription",
+    }
+)
+
+
+def validate_info_plist(info):
+    """Validates TCC usage descriptions and ensures macOS Game Mode is disabled (`nightjar#420`)."""
+    missing_tcc = sorted(key for key in TCC_USAGE_KEYS if not str(info.get(key, "")).strip())
+    if missing_tcc:
+        raise ValueError(
+            f"Info.plist is missing TCC usage descriptions the packager sets: {', '.join(missing_tcc)}"
+        )
+    category = info.get("LSApplicationCategoryType")
+    if category == "public.app-category.games" or (isinstance(category, str) and category.endswith(".games")):
+        raise ValueError(
+            f"Info.plist must not declare a games LSApplicationCategoryType ({category!r}); "
+            "macOS Game Mode throttles background audio and disrupts Bluetooth input in fullscreen"
+        )
+    if info.get("LSSupportsGameMode") is not False:
+        raise ValueError("Info.plist must set LSSupportsGameMode=False so macOS Game Mode stays off")
+    if info.get("GCSupportsGameMode") is not False:
+        raise ValueError("Info.plist must set GCSupportsGameMode=False so macOS Game Mode stays off")
 
 
 def expected_slices(item_name, arch, *, executable):
@@ -45,13 +77,45 @@ def check_links(binary, frameworks, *, executable, arch_slice=None):
             raise ValueError(f"{binary.name} references a missing bundled library: {name}")
 
 
-def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
+def check_usb_helper(helper, *, arch):
+    """The USB helper beside Nightjar: root runs a copy of it from outside the bundle, so every
+    slice may load the system's libraries only."""
+    if not helper.is_file():
+        raise ValueError(f"{helper.name} is missing beside Nightjar")
+    slices = subprocess.check_output(["lipo", "-archs", str(helper)], text=True).split()
+    want = expected_slices(helper.name, arch, executable=True)
+    if set(slices) != want or len(slices) != len(want):
+        raise ValueError(f"{helper.name}: expected {sorted(want)}, found {slices}")
+    for arch_slice in sorted(want):
+        lines = subprocess.check_output(["otool", "-arch", arch_slice, "-L", str(helper)], text=True).splitlines()
+        for line in lines[1:]:
+            name = line.strip().rsplit(" (compatibility version ", 1)[0]
+            if not name.startswith(("/usr/lib/", "/System/Library/")):
+                raise ValueError(f"{helper.name} ({arch_slice}) loads {name}, which is not part of macOS")
+
+
+def check_pyrowave_metal(binary, folder):
+    report = Path(folder) / "metal.txt"
+    result = subprocess.run([str(binary), "--check-pyrowave", str(report)], cwd=folder)
+    lines = report.read_text().splitlines()
+    # A virtual Mac may return PYROWAVE_ERROR_UNSUPPORTED_DEVICE (-5).
+    unsupported = "probe: the processor decodes: the PyroWave Metal decoder did not start (error -5)"
+    if result.returncode == 0 and lines == ["load: ok", "probe: ok"]:
+        print("PyroWave Metal decoder started")
+    elif result.returncode == 2 and lines == ["load: ok", unsupported]:
+        print(unsupported)
+    else:
+        raise ValueError(f"PyroWave Metal check exited {result.returncode}: {lines}")
+
+
+def verify_app(app_source, *, arch, kosmickrisp, pyrowave_metal, inspect_only):
     with tempfile.TemporaryDirectory(prefix="Nightjar relocation ") as folder:
         app = Path(folder) / "Nightjar.app"
         subprocess.run(["ditto", str(app_source), str(app)], check=True)
         subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app)], check=True)
         contents = app / "Contents"
         info = plistlib.loads((contents / "Info.plist").read_bytes())
+        validate_info_plist(info)
         icns_path = contents / "Resources" / info["CFBundleIconFile"]
         icns = icns_path.read_bytes()
         if not icns.startswith(b"icns") or b"ic10" not in icns:
@@ -69,8 +133,9 @@ def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
                     check_links(item, frameworks, executable=is_exec, arch_slice=arch_slice)
             else:
                 check_links(item, frameworks, executable=is_exec)
-        # The executable opens Vulkan and the PyroWave SDK at run time only, so a Mac without them
-        # (Intel, macOS before 26) starts.
+        helper = binary.with_name(USB_HELPER)
+        check_usb_helper(helper, arch=arch)
+        # Vulkan builds open the loader and SDK at run time so the app starts without them.
         for arch_slice in sorted(expected_slices(binary.name, arch, executable=True)):
             linked = subprocess.check_output(["otool", "-arch", arch_slice, "-L", str(binary)], text=True)
             for name in ("libvulkan", "libpyrowave"):
@@ -79,6 +144,12 @@ def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
                         f"{binary.name} ({arch_slice}) links {name}; it must open it at run time"
                     )
         icd = contents / "Resources/vulkan/icd.d/kosmickrisp_icd.json"
+        if pyrowave_metal:
+            notice = contents / "Resources/Licenses/PyroWave-SDK-MIT"
+            if not notice.is_file() or not notice.stat().st_size:
+                raise ValueError("PyroWave Metal is missing its SDK license")
+            if icd.exists() or any((frameworks / name).exists() for name in ARM64_ONLY_RUNTIME_DYLIBS):
+                raise ValueError("PyroWave Metal was packaged with the Vulkan runtime")
         if kosmickrisp and not icd.exists():
             raise ValueError(f"KosmicKrisp was asked for but {icd} is missing")
         # The bundled FFmpeg is patched (ffmpeg-patches/macos); the LGPL wants the changes shipped.
@@ -87,6 +158,9 @@ def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
                    if not (contents / "Resources/Licenses/FFmpeg" / change.name).is_file()]
         if missing:
             raise ValueError(f"FFmpeg is bundled without its patches: {', '.join(missing)}")
+        for notice in ("NOTICE-DECODERS.txt", "libde265/COPYING"):
+            if not (contents / "Resources/Licenses" / notice).is_file():
+                raise ValueError(f"{contents} is missing Resources/Licenses/{notice}")
         if kosmickrisp:
             # macos-vulkan.sh copies these from the sources it builds; the app must carry them.
             missing = [name for name in (
@@ -111,10 +185,15 @@ def verify_app(app_source, *, arch, kosmickrisp, inspect_only):
         version = subprocess.check_output([str(binary), "--version"], cwd=folder, text=True).strip()
         if version != "Nightjar " + info["CFBundleShortVersionString"]:
             raise ValueError(f"Unexpected version from relocated app: {version}")
+        # It runs where it is, and says which version of it Nightjar would install.
+        if not subprocess.check_output([str(helper), "--version"], cwd=folder, text=True).strip().isdigit():
+            raise ValueError(f"{helper.name} did not report its version")
+        if pyrowave_metal:
+            check_pyrowave_metal(binary, folder)
         print(f"{version} launched from a relocated, signed {arch} bundle")
 
 
-def verify_dmg(dmg_path, *, arch, kosmickrisp, inspect_only):
+def verify_dmg(dmg_path, **checks):
     subprocess.run(["hdiutil", "verify", str(dmg_path)], check=True)
     with tempfile.TemporaryDirectory(prefix="Nightjar dmg mount ") as mount_dir:
         mount = Path(mount_dir)
@@ -129,7 +208,7 @@ def verify_dmg(dmg_path, *, arch, kosmickrisp, inspect_only):
             app_inside = mount / "Nightjar.app"
             if not app_inside.is_dir():
                 raise ValueError(f"{dmg_path.name} does not contain Nightjar.app at the volume root")
-            verify_app(app_inside, arch=arch, kosmickrisp=kosmickrisp, inspect_only=inspect_only)
+            verify_app(app_inside, **checks)
         finally:
             subprocess.run(["hdiutil", "detach", "-force", str(mount)], check=False)
 
@@ -139,15 +218,17 @@ def main():
     parser.add_argument("target", type=Path, help="path to Nightjar.app or a packaged .dmg")
     parser.add_argument("--arch", choices=["arm64", "x86_64", "universal"], default=platform.machine(),
                         help="architecture expected in the executable and bundled dylibs")
-    parser.add_argument("--kosmickrisp", action="store_true",
-                        help="the app was packaged with --vulkan: the driver, its manifest and the loader must be there")
+    decoder = parser.add_mutually_exclusive_group()
+    decoder.add_argument("--pyrowave-metal", action="store_true",
+                         help="check the native Metal PyroWave decoder on Apple silicon")
+    decoder.add_argument("--kosmickrisp", action="store_true",
+                         help="the app was packaged with --vulkan: the driver, its manifest and the loader must be there")
     parser.add_argument("--inspect-only", action="store_true",
                         help="check a cross build on a Mac that cannot execute it")
     args = parser.parse_args()
-    if args.target.suffix.lower() == ".dmg":
-        verify_dmg(args.target, arch=args.arch, kosmickrisp=args.kosmickrisp, inspect_only=args.inspect_only)
-    else:
-        verify_app(args.target, arch=args.arch, kosmickrisp=args.kosmickrisp, inspect_only=args.inspect_only)
+    verify = verify_dmg if args.target.suffix.lower() == ".dmg" else verify_app
+    verify(args.target, arch=args.arch, kosmickrisp=args.kosmickrisp,
+           pyrowave_metal=args.pyrowave_metal, inspect_only=args.inspect_only)
 
 
 if __name__ == "__main__":

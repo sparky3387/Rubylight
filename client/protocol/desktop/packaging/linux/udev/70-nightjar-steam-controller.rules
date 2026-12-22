@@ -1,0 +1,6 @@
+# Nightjar: allow local users to open Valve Steam Controller (2026) hidraw nodes so direct HID
+# mode can take the controller out of lizard mode. Prefix 70 runs before 73-seat-late.rules for
+# TAG+="uaccess" on desktop sessions; GROUP="input" covers headless --kms setups without a seat.
+KERNEL=="hidraw*", ATTRS{idVendor}=="28de", ATTRS{idProduct}=="1302", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", KERNELS=="*:28DE:1303.*", MODE="0660", GROUP="input", TAG+="uaccess"
+KERNEL=="hidraw*", ATTRS{idVendor}=="28de", ATTRS{idProduct}=="1304", MODE="0660", GROUP="input", TAG+="uaccess"

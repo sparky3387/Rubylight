@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">步進式控制器滑鼠</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">在控制器滑鼠模式下，按住 X 可依固定像素步距微調游標以點選細小介面。按 Y 切換步距大小（1-128 px）。</string>
-    <string name="stream_mouse_step">滑鼠步距：%1$d 像素</string>
     <string name="title_checkbox_capture_system_keys">傳送系統按鍵</string>
     <string name="title_checkbox_back_as_meta">鍵盤返回鍵傳送 Windows 鍵</string>
     <string name="summary_checkbox_back_as_meta">將實體鍵盤的 Back 鍵對應為 Windows 鍵而非 Esc。Android 返回手勢與控制中心快速鍵仍會正常運作。</string>

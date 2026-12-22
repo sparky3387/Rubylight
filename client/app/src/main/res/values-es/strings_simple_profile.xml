@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="simple_reset_title">¿Restablecer los ajustes de transmisión?</string>
+    <string name="simple_reset_message">Se sustituirán los ajustes personalizados de resolución, fotogramas por segundo, tasa de bits, códec, HDR, fluidez y calidad de imagen. También se borrarán las preferencias de tasa de bits automática de cada PC. El modo consola no cambia.</string>
+</resources>

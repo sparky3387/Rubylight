@@ -7,6 +7,7 @@ import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -14,6 +15,7 @@ import android.widget.FrameLayout;
 import androidx.core.view.ViewCompat;
 
 import com.limelight.R;
+import com.limelight.binding.input.ControllerHandler;
 import com.limelight.binding.input.HeldInputState;
 import com.limelight.binding.input.LayoutGamepad;
 import com.limelight.binding.input.touch.PointerAcceleration;
@@ -26,6 +28,7 @@ import java.util.EnumMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.function.BooleanSupplier;
 
 /**
  * The modern on-screen controller: analog sticks that float or stay put, a D-pad, the face cluster,
@@ -43,7 +46,8 @@ public final class ModernController {
     static final String PREFS = "osc_modern";
     static final String GLOBAL_KEY = PadLayoutKeys.ROOT;
     /** The classic controller's resends: some hosts drop a report that follows another closely. */
-    private static final long[] RESEND_MS = {25, 50, 75};
+    private static final long RESEND_INTERVAL_MS = 25L;
+    private static final int RESEND_COUNT = 3;
 
     private final Context context;
     private final FrameLayout frame;
@@ -60,6 +64,9 @@ public final class ModernController {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Map<PadLayout.Control, PadControlView> views = new EnumMap<>(PadLayout.Control.class);
     private final Runnable resend;
+    private boolean resendScheduled;
+    private long lastChangedUptimeMs;
+    private int resendsSentForChange;
     private final View.OnLayoutChangeListener resize;
     private PadLayout layout;
     private boolean perGame, shown = true, landscape;
@@ -109,14 +116,32 @@ public final class ModernController {
         this.gameKey = gameKey == null || gameKey.isEmpty() ? null : gameKey;
         this.store = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         this.gamepad = new LayoutGamepad(sink,
-                PadLayout.Control.values().length + PadCustomButton.MAX_CUSTOM_BUTTONS * 2);
+                PadLayout.Control.values().length + 48);
         this.heldInputs = new PadHeldInputs(sink);
         this.keys = heldInputs.asWasdKeys();
         this.painter = new PadPainter(context);
         this.overlay = new PadCustomOverlay(context, frame, painter.skin, heldInputs, gamepad, this::changed);
         this.overlay.setLayoutSwitchListener(this::switchToPreset);
         this.landscape = landscape();
-        resend = gamepad::resend;
+        resend = new Runnable() {
+            @Override
+            public void run() {
+                resendScheduled = false;
+                long now = SystemClock.uptimeMillis();
+                long elapsed = now - lastChangedUptimeMs;
+                if (elapsed < RESEND_INTERVAL_MS) {
+                    resendScheduled = true;
+                    handler.postDelayed(this, RESEND_INTERVAL_MS - elapsed);
+                    return;
+                }
+                gamepad.resend();
+                resendsSentForChange++;
+                if (resendsSentForChange < RESEND_COUNT) {
+                    resendScheduled = true;
+                    handler.postDelayed(this, RESEND_INTERVAL_MS);
+                }
+            }
+        };
         resize = (v, l, t, r, b, ol, ot, or, ob) -> {
             if (r - l != or - ol || b - t != ob - ot
                     || frame.getPaddingLeft() != lastPadL || frame.getPaddingTop() != lastPadT
@@ -133,6 +158,17 @@ public final class ModernController {
     }
 
     private void load() {
+        loadLayout();
+        // Buttons and zones can fall back to the other orientation. Sensor opt-in cannot.
+        if (PadGyroConfig.owner(layout) == null) return;
+        String preset = activePresetId();
+        String key = preset != null ? PadNamedPresets.layoutKey(preset, landscape)
+                : controllerModel != null ? PadControllerLayouts.key(landscape, controllerModel, perGame ? gameKey : null)
+                : PadLayoutKeys.key(landscape, perGame ? gameKey : null);
+        if (!store.contains(key)) PadGyroConfig.select(layout, null, null);
+    }
+
+    private void loadLayout() {
         // 1. Transient runtime preset override (SWITCH_LAYOUT or quick switcher; cleared on exit).
         if (transientPresetId != null) {
             String presetText = PadNamedPresets.read(store, transientPresetId, landscape);
@@ -263,6 +299,16 @@ public final class ModernController {
         overlay.setPointerSink(sink);
     }
 
+    /** Supply the stream's sensor owner and live input gate before the first layout refresh. */
+    public void setGyroInput(ControllerHandler handler, BooleanSupplier playing) {
+        overlay.controller = handler;
+        overlay.playing = playing;
+    }
+
+    public void refreshGyro() {
+        if (overlay.gyro != null) overlay.gyro.setVisible(shown && editor == null);
+    }
+
     /** Repositions custom buttons and edge-to-edge touch zones when Safe Fit or cutout padding flips. */
     public void setSafeInsets(int left, int top, int right, int bottom) {
         if (overlay.setSafeInsets(left, top, right, bottom)) {
@@ -293,12 +339,17 @@ public final class ModernController {
         // The acceleration curve and the Trackpad speed reach the pointer touchpad's motion model, here and in
         // applyAppearance; the speed sets how far Camera mode turns, PointerMove applies it to the pointer.
         String curve = prefs.trackpadAcceleration ? prefs.trackpadAccelerationCurve : PointerAcceleration.LINEAR;
+        overlay.setDefaultStickAimConfig(curve, prefs.trackpadSpeed);
         for (PadLayout.Control control : PadLayout.Control.values()) {
             if (forcedHidden(control)) continue;
             PadControlView view = new PadControlView(context, control, painter, gamepad, this::changed, keys);
             view.configureStick(prefs.oscFloatingSticks, prefs.oscStickDeadzone / 100f);
             view.setHaptics(prefs.vibrateOsc);
             view.setHapticStyle(layout.spec(control).haptic);
+            view.setDragAim(layout.spec(control).dragAim);
+            view.setAimForwarder(overlay.aimForwarder(),
+                    PadCustomOverlay.CONTROL_TOKEN_BASE + control.ordinal(),
+                    () -> overlay.prepareButtonAim(true));
             view.setStickTouch(prefs.oscSteamControls);
             view.setTouchSink(this::touch);
             view.setPointerSink(pointerSink);
@@ -330,6 +381,7 @@ public final class ModernController {
         overlay.setHaptics(prefs.vibrateOsc);
         overlay.setPointerSink(pointerSink);
         overlay.sync(layout, shown, editor != null, prefs.oscOpacity / 100f);
+        applyPassiveFrameRateCategory();
         frame.setTag(R.id.pad_safe_insets_observer, safeInsetsListener);
         frame.addOnLayoutChangeListener(resize);
         place();
@@ -359,6 +411,9 @@ public final class ModernController {
             // glows and so under every control; at the default the frame holds what it always held.
             int under = frame.indexOfChild(view.haloLayer());
             if (reaching && area.getParent() == null && under >= 0) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                    area.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+                }
                 frame.addView(area, under, new FrameLayout.LayoutParams(0, 0, Gravity.TOP | Gravity.START));
             }
             area.setVisibility(reaching ? View.VISIBLE : View.GONE);
@@ -501,8 +556,12 @@ public final class ModernController {
     }
 
     private void changed() {
-        handler.removeCallbacks(resend);
-        for (long delay : RESEND_MS) handler.postDelayed(resend, delay);
+        lastChangedUptimeMs = SystemClock.uptimeMillis();
+        resendsSentForChange = 0;
+        if (!resendScheduled) {
+            resendScheduled = true;
+            handler.postDelayed(resend, RESEND_INTERVAL_MS);
+        }
     }
 
     public void show() {
@@ -541,9 +600,12 @@ public final class ModernController {
         painter.setGlyph(layout.glyph());
         painter.setFacesSwapped(layout.facesSwapped());
         String curve = prefs.trackpadAcceleration ? prefs.trackpadAccelerationCurve : PointerAcceleration.LINEAR;
+        overlay.setDefaultStickAimConfig(curve, prefs.trackpadSpeed);
         for (Map.Entry<PadLayout.Control, PadControlView> entry : views.entrySet()) {
             PadControlView view = entry.getValue();
-            view.setHapticStyle(layout.spec(entry.getKey()).haptic);
+            PadLayout.Spec spec = layout.spec(entry.getKey());
+            view.setHapticStyle(spec.haptic);
+            view.setDragAim(spec.dragAim);
             if (entry.getKey() == PadLayout.Control.POINTER_PAD) {
                 view.configurePointer(layout.pointerMode() == PadLayout.PointerMode.CAMERA, curve, prefs.trackpadSpeed);
             }
@@ -552,10 +614,13 @@ public final class ModernController {
     }
 
     public void releaseInput() {
+        // Neutralize the combined report before individual controls (including gyro) let go.
+        gamepad.releaseAll();
         for (PadControlView view : views.values()) view.release();
         overlay.releaseInput();
         handler.removeCallbacks(resend);
-        gamepad.releaseAll();
+        resendScheduled = false;
+        resendsSentForChange = 0;
         heldInputs.releaseAll();
     }
 
@@ -718,6 +783,23 @@ public final class ModernController {
         overlay.collectVisibleBounds(out);
     }
 
+    /** Keeps passive on-screen controller views from casting Android 15+ frame-rate votes. */
+    public void applyPassiveFrameRateCategory() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+            return;
+        }
+        for (PadControlView view : views.values()) {
+            view.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+            view.haloLayer().setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+            view.reachLayer().setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+            View knob = view.knobLayer();
+            if (knob != null) {
+                knob.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_NO_PREFERENCE);
+            }
+        }
+        overlay.applyPassiveFrameRateCategory();
+    }
+
     /**
      * The bottom of the top row (View, Home, Menu, and the Touchpad below them) in the frame's pixels, so the microphone button can sit
      * below it; NaN when none of them shows.
@@ -778,6 +860,11 @@ public final class ModernController {
         place();
         frame.addView(editor, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT));
+    }
+
+    /** Active named preset bound to this stream's game in storage, or null. */
+    String boundPresetForCurrentGame() {
+        return gameKey == null ? null : PadNamedPresets.boundPresetForGame(store, gameKey);
     }
 
     /** Closes the editor, keeping its layout when {@code save} is true. */

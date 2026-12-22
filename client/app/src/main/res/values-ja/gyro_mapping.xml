@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 と Vader 4 Pro（Switch モード）</string>
     <string name="gyro_choice_custom">%1$s（カスタム）</string>
     <string name="gyro_choice_new">新しいカスタムプロファイル…</string>
-    <string name="gyro_mapping_saved">保存しました。次のストリームから適用されます。</string>
     <string name="gyro_profiles_title">カスタムプロファイル</string>
     <string name="gyro_profile_new">新しいプロファイル…</string>
     <string name="gyro_profile_edit">編集</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">%1$s のコピー</string>
     <string name="gyro_profile_delete_title">このプロファイルを削除しますか？</string>
     <string name="gyro_profile_delete_message">%1$s を使うコントローラは標準に戻ります。</string>
-    <string name="gyro_profile_deleted">プロファイルを削除しました</string>
     <string name="gyro_profile_create_title">新しいジャイロプロファイル</string>
     <string name="gyro_profile_edit_title">ジャイロプロファイルを編集</string>
     <string name="gyro_profile_help">ゲームが読み取る方向ごとに、それを動かすコントローラの軸を選び、逆向きなら反転します。各軸は一度ずつ使ってください。感度はモーションの照準を速くしたり遅くしたりします。</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">反転</string>
     <string name="gyro_profile_horizontal">左右の感度</string>
     <string name="gyro_profile_vertical">上下の感度</string>
-    <string name="gyro_profile_saved">プロファイルを保存しました。次のストリームから適用されます。</string>
 
     <!-- 設定 › 詳細 › 診断 › モーションの値を表示 (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">モーションの値を表示</string>

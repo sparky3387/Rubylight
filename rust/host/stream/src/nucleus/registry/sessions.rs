@@ -88,6 +88,14 @@ impl Registry {
     /// the entry, unless the device streams it now. Returns the slot and the
     /// entry's app id.
     pub fn join(&self, session: u32, client: &Client) -> Result<(usize, u32), JoinError> {
+        // A device's second screen is the same player as its first and can never be
+        // admitted to a co-op launch; refuse before taking a slot for `coop::GRACE`.
+        if client
+            .uuid
+            .ends_with(butterpollo_session::state::SECOND_SCREEN_SUFFIX)
+        {
+            return Err(JoinError::Refused(Refused::NotPermitted));
+        }
         stop(self.reap());
         let state = self.lock();
         let entry = state.sessions.get(&session).ok_or(JoinError::NoSession)?;

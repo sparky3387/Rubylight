@@ -37,7 +37,8 @@ import type {
   GameSettingsStatus,
   GoldenStatus,
   LimiterStatus,
-  NeuralStatus,
+  PrivacyCurtainMode,
+  PrivacyCurtainStatus,
   QuickSuspendStatus,
   SessionHistory,
   SessionStatus,
@@ -70,6 +71,7 @@ import type {
   WebhookSave,
   WebhookStatus,
 } from './api/types-network';
+import { parseWorkstationsJson, workstationsEndpoints } from './workstations';
 import { dvrEndpoints } from './api/dvr';
 
 import { neutral } from './neutral';
@@ -125,6 +127,19 @@ async function exchange(path: string, init: RequestInit, timeout: number): Promi
 
 let csrfToken = '';
 let onSignedOut: (() => void) | null = null;
+let sessionGeneration = 0;
+let loggingOut = false;
+
+/** Delayed replies belong to the sign-in that made the request, even on a quick return. */
+export function watchSession() {
+  const generation = sessionGeneration;
+  return () => generation === sessionGeneration && !loggingOut;
+}
+
+export function forgetSession() {
+  sessionGeneration++;
+  csrfToken = '';
+}
 
 /** Called when the session can no longer be refreshed. */
 export function setSignedOutHandler(handler: () => void) {
@@ -135,7 +150,9 @@ export function setCsrfToken(token: string) {
 }
 
 async function refreshCsrf(): Promise<void> {
+  const generation = sessionGeneration;
   const { response, text } = await exchange('/api/csrf-token', {}, REQUEST_TIMEOUT_MS);
+  if (generation !== sessionGeneration) throw new ApiError(401, 'The session has ended.');
   if (response.ok) {
     const body = JSON.parse(text) as { csrf_token: string };
     csrfToken = body.csrf_token;
@@ -160,18 +177,21 @@ export async function sessionCsrfToken(): Promise<string> {
 let refreshing: Promise<boolean> | null = null;
 function refreshSession(): Promise<boolean> {
   refreshing ??= (async () => {
+    const generation = sessionGeneration;
     // The refresh cookie goes with every request to the console, so the host wants the page's
     // CSRF token with it: the session's, or after a reload the anonymous one /api/csrf-token gives.
     const attempt = () =>
       exchange('/api/auth/refresh', { method: 'POST', headers: { 'X-CSRF-Token': csrfToken } }, REQUEST_TIMEOUT_MS);
     const run = async (): Promise<boolean> => {
+      if (generation !== sessionGeneration) return false;
       if (!csrfToken) await refreshCsrf();
       let { response, text } = await attempt();
+      if (generation !== sessionGeneration) return false;
       if (response.status === 400 && text.includes('CSRF token required')) {
         await refreshCsrf();
         ({ response, text } = await attempt());
       }
-      if (!response.ok) return false;
+      if (generation !== sessionGeneration || !response.ok) return false;
       let body: IssuedSession;
       try {
         body = JSON.parse(text) as IssuedSession;
@@ -199,10 +219,13 @@ async function send(
   retried = false,
   background = polled(),
 ): Promise<{ response: Response; text: string }> {
+  const current = watchSession();
+  const logout = path === '/api/auth/logout';
   const headers: Record<string, string> = {};
   if (background) headers['X-Rubylight-Poll'] = '1';
   if (method !== 'GET') {
     if (!csrfToken) await refreshCsrf();
+    if (!logout && !current()) throw new ApiError(401, 'The session has ended.');
     headers['X-CSRF-Token'] = csrfToken;
   }
   if (body !== undefined) headers['Content-Type'] = 'application/json';
@@ -212,6 +235,7 @@ async function send(
     timeout,
   );
   if (
+    (!logout && !current()) ||
     retried ||
     path === '/api/auth/login' ||
     path === '/api/auth/refresh' ||
@@ -220,13 +244,16 @@ async function send(
     return reply;
   }
   if (reply.response.status === 401) {
-    if (await refreshSession()) return send(method, path, body, timeout, true, background);
+    const renewed = await refreshSession();
+    if (!logout && !current()) return reply;
+    if (renewed) return send(method, path, body, timeout, true, background);
     onSignedOut?.();
     return reply;
   }
   // CSRF tokens are regenerated when the host restarts.
   if (reply.response.status === 400 && method !== 'GET' && reply.text.includes('CSRF token required')) {
     await refreshCsrf();
+    if (!logout && !current()) return reply;
     return send(method, path, body, timeout, true, background);
   }
   return reply;
@@ -253,7 +280,9 @@ async function json<T>(method: Method, path: string, body?: unknown, timeout = R
  * after a refreshed session or CSRF token, as `send` does.
  */
 async function binary(path: string, body: BodyInit, contentType: string, timeout: number, retried = false): Promise<Blob> {
+  const current = watchSession();
   if (!csrfToken) await refreshCsrf();
+  if (!current()) throw new ApiError(401, 'The session has ended.');
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeout);
   let response: Response;
@@ -273,14 +302,18 @@ async function binary(path: string, body: BodyInit, contentType: string, timeout
   } finally {
     clearTimeout(timer);
   }
+  if (!current()) throw new ApiError(401, 'The session has ended.');
   if (response.ok) return blob;
   const text = await blob.text();
-  if (!retried && response.status === 401) {
-    if (await refreshSession()) return binary(path, body, contentType, timeout, true);
+  if (!retried && current() && response.status === 401) {
+    const renewed = await refreshSession();
+    if (!current()) throw new ApiError(401, 'The session has ended.');
+    if (renewed) return binary(path, body, contentType, timeout, true);
     onSignedOut?.();
   }
-  if (!retried && response.status === 400 && text.includes('CSRF token required')) {
+  if (!retried && current() && response.status === 400 && text.includes('CSRF token required')) {
     await refreshCsrf();
+    if (!current()) throw new ApiError(401, 'The session has ended.');
     return binary(path, body, contentType, timeout, true);
   }
   let message = text || `${response.status} ${response.statusText}`;
@@ -290,6 +323,27 @@ async function binary(path: string, body: BodyInit, contentType: string, timeout
     // Some errors are plain text.
   }
   throw new ApiError(response.status, message);
+}
+
+async function workstationsJson<T>(
+  method: Method,
+  path: string,
+  body?: unknown,
+  timeout = REQUEST_TIMEOUT_MS,
+): Promise<T> {
+  const { response, text } = await send(method, path, body, timeout);
+  let parsed: unknown = undefined;
+  try {
+    parsed = text ? parseWorkstationsJson(text) : undefined;
+  } catch {
+    // Some errors are plain text.
+  }
+  if (!response.ok) {
+    const refusal = parsed as { error?: string; reason?: string } | undefined;
+    const message = refusal?.error ?? (text || `${response.status} ${response.statusText}`);
+    throw new ApiError(response.status, message, typeof refusal?.reason === 'string' ? refusal.reason : undefined);
+  }
+  return parsed as T;
 }
 
 const get = <T>(path: string, timeout = REQUEST_TIMEOUT_MS) => json<T>('GET', path, undefined, timeout);
@@ -303,10 +357,32 @@ export const api = {
     async login(username: string, password: string, rememberMe: boolean) {
       await refreshCsrf();
       const session = await post<IssuedSession>('/api/auth/login', { username, password, remember_me: rememberMe });
+      sessionGeneration++;
       csrfToken = session.csrf_token;
       return session;
     },
-    logout: () => post<Ok>('/api/auth/logout'),
+    async logout() {
+      if (loggingOut) throw new ApiError(409, 'Sign out is already in progress.');
+      loggingOut = true;
+      try {
+        // Let an existing rotation settle before asking the host to end the session.
+        if (refreshing) await refreshing.catch(() => false);
+        try {
+          const reply = await post<Ok>('/api/auth/logout');
+          forgetSession();
+          return reply;
+        } catch (error) {
+          // A session that already expired on the host is signed out: clear local state quietly.
+          if (error instanceof ApiError && error.status === 401) {
+            forgetSession();
+            return { status: true as const };
+          }
+          throw error;
+        }
+      } finally {
+        loggingOut = false;
+      }
+    },
     async resume() {
       await refreshCsrf();
     },
@@ -336,10 +412,7 @@ export const api = {
     /** Replaces the whole record; start from the object returned by list(). */
     save: (app: App) => post<{ status: true; uuid: string }>('/api/apps', app),
     remove: (uuid: string) => json<Ok>('DELETE', `/api/apps/${encodeURIComponent(uuid)}`),
-    /**
-     * Several apps in one save; uuids already gone are skipped. Taking Neural Rendering out of
-     * a game's folder can take minutes; an app whose mod stays is kept and named in `kept`.
-     */
+    /** Several apps in one save; uuids already gone are skipped. */
     removeMany: (uuids: string[]) =>
       post<{ status: true; deleted: number; kept: { name: string; error: string }[] }>(
         '/api/apps/delete',
@@ -385,9 +458,16 @@ export const api = {
     launch: () => post<Ok>('/api/playnite/launch', {}, ACTION_TIMEOUT_MS),
   },
   clients: {
-    /** `sleep_unavailable`: why this PC offers no Sleep PC, null when it does. */
-    list: () => get<{ status: true; clients: Client[]; sleep_unavailable?: string | null }>('/api/clients/list'),
+    /** `sleep_unavailable` / `hibernate_unavailable`: why this PC offers no Sleep or Hibernate PC, null when it does. */
+    list: () => get<{
+      status: true;
+      clients: Client[];
+      sleep_unavailable?: string | null;
+      hibernate_unavailable?: string | null;
+    }>('/api/clients/list'),
     pending: () => get<{ status: true; requests: PendingPairing[] }>('/api/clients/pending'),
+    denyPending: (uniqueid: string, request_id: string) =>
+      post<Ok>('/api/clients/pending/deny', { uniqueid, request_id }),
     update: (client: Partial<Client> & { uuid: string }) => {
       const { connected: _connected, ...rest } = client;
       return post<Ok>('/api/clients/update', rest, ACTION_TIMEOUT_MS);
@@ -397,7 +477,8 @@ export const api = {
     disconnect: (uuid: string) => post<Ok>('/api/clients/disconnect', { uuid }, ACTION_TIMEOUT_MS),
     resetNetworkHistory: (uuid: string) => post<Ok>('/api/clients/reset-network-history', { uuid }, ACTION_TIMEOUT_MS),
     /** `access` is what a Moonlight device may do once paired; WebRTC requests take none. */
-    pin: (pin: string, uniqueid?: string, name?: string, access?: PairingAccess) => post<Ok>('/api/pin', { pin, uniqueid, name, access }),
+    pin: (pin: string, uniqueid?: string, name?: string, access?: PairingAccess, request_id?: string) =>
+      post<Ok>('/api/pin', { pin, uniqueid, name, access, request_id }),
     otp: (passphrase: string, deviceName: string, access?: PairingAccess) =>
       post<{ status: true; otp: string; ip: string; name: string }>('/api/otp', { passphrase, deviceName, access }),
     hdrProfiles: () => get<{ status: true; profiles: { filename: string }[] }>('/api/clients/hdr-profiles'),
@@ -437,6 +518,12 @@ export const api = {
     deleteGolden: () => json<Ok>('DELETE', '/api/display/golden'),
     disconnectVirtual: () => post<Ok>('/api/display/terminate_virtual', {}, ACTION_TIMEOUT_MS),
     resetPersistence: () => post<Ok>('/api/reset-display-device-persistence', {}, ACTION_TIMEOUT_MS),
+  },
+  privacyCurtain: {
+    status: () => get<PrivacyCurtainStatus>('/api/privacy-curtain'),
+    setMode: (mode: PrivacyCurtainMode) =>
+      post<PrivacyCurtainStatus>('/api/privacy-curtain/mode', { mode }, ACTION_TIMEOUT_MS),
+    dismiss: () => post<PrivacyCurtainStatus>('/api/privacy-curtain/dismiss', {}, ACTION_TIMEOUT_MS),
   },
   guests: {
     status: () => get<GuestsStatus>('/api/guests'),
@@ -498,15 +585,6 @@ export const api = {
     /** Stops Nucleus Co-op and every instance, and ends each player's stream. */
     end: (session: number) => post<Record<string, never>>('/api/coop/end', { session }, ACTION_TIMEOUT_MS),
   },
-  neural: {
-    status: (uuid: string) => get<NeuralStatus>(`/api/neural?uuid=${encodeURIComponent(uuid)}`),
-    /** Records the notice's acceptance; the host refuses a download before it. */
-    accept: () => post<Ok>('/api/neural/accept', {}),
-    /** Downloads unless cached and installs; progress and a refusal show in `status`. */
-    enable: (uuid: string, exe?: string) => post<Ok>('/api/neural/enable', exe ? { uuid, exe } : { uuid }),
-    /** Removes exactly what was installed. */
-    disable: (uuid: string, earlier = false) => post<Ok>('/api/neural/disable', earlier ? { uuid, earlier } : { uuid }),
-  },
   gameSettings: {
     status: (uuid: string) => get<GameSettingsStatus>(`/api/game-settings?uuid=${encodeURIComponent(uuid)}`),
     /** Puts a waiting swap's files and registry keys back without waiting for the process it waits for. */
@@ -560,6 +638,7 @@ export const api = {
   },
   /** Stream DVR: instant replay, recording and the saved clips (`lib/api/dvr.ts`). */
   dvr: dvrEndpoints(json),
+  workstations: workstationsEndpoints(workstationsJson),
   updates: {
     state: () => get<UpdatesState>('/api/updates'),
     check: () => post<Ok>('/api/updates/check'),
@@ -588,7 +667,7 @@ export const api = {
   },
   tokens: {
     list: () => get<{ status: true; tokens: ApiToken[] }>('/api/tokens'),
-    routes: () => get<{ status: true; routes: TokenScope[] }>('/api/token/routes'),
+    routes: () => get<{ status: true; routes: TokenScope[]; session_only?: string[] }>('/api/token/routes'),
     create: (scopes: TokenScope[]) => post<{ status: true; token: string }>('/api/token', { scopes }),
     revoke: (hash: string) => json<Ok>('DELETE', `/api/token/${encodeURIComponent(hash)}`),
   },

@@ -18,16 +18,98 @@ const ACTION_H: f32 = 48.0;
 const HOVER_RISE: f32 = 2.0;
 /// Where the PCs' cards start below the page's title.
 const TITLE_GAP: f32 = 18.0;
-/// Art on a PC's screen sits a little below its middle, where a cover's picture is.
-const FACE_ART_Y: f32 = 0.58;
+/// Centre of the icon and label in a PC-generated cover, measured from its top.
+const APP_ART_Y: f32 = 0.41;
+/// What is left out at each side of such a cover: at its very edge the far side is mixed in.
+const APP_ART_SIDE: f32 = 0.015;
 /// An asleep PC's dark screen, what the stage shows through it.
 const FACE_OFF: Color32 = Color32::from_rgba_premultiplied(26, 27, 31, 56);
 const MORE_DOTS_R: f32 = 1.9;
 const MORE_DOTS_APART: f32 = 6.0;
 
+/// A manual retry remains associated with the selected PC through discovery and
+/// reordering. A manually entered address may learn its unique ID on first contact.
+pub(super) struct Recheck {
+    id: u64,
+    uid: String,
+    result: Option<(Reach, f64)>,
+}
+
+impl Launcher {
+    /// Called only when the desktop has actually scheduled an offline retry.
+    /// A fast refusal can arrive before any frame has drawn Checking….
+    pub fn pc_recheck_started(&mut self, id: u64, uid: &str) {
+        self.pc_rechecks.retain(|check| check.id != id);
+        self.pc_rechecks.push(Recheck {
+            id,
+            uid: uid.to_owned(),
+            result: None,
+        });
+    }
+
+    pub(super) fn update_pc_rechecks(&mut self, ctx: &egui::Context, hosts: &Hosts) {
+        if self.pc_rechecks.is_empty() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        self.pc_rechecks.retain_mut(|check| {
+            let Some(host) = hosts.get(check.id) else {
+                return false;
+            };
+            if !check.uid.is_empty() && check.uid != host.record.unique_id {
+                return false;
+            }
+            if host.checking || host.reach == Reach::Unknown {
+                return check.result.is_none();
+            }
+            let (answer, until) = *check.result.get_or_insert_with(|| {
+                check.uid.clone_from(&host.record.unique_id);
+                (host.reach, now + 5.0)
+            });
+            if host.reach != answer || now >= until {
+                return false;
+            }
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(until - now));
+            true
+        });
+    }
+
+    pub(super) fn draw_pc_recheck(&self, ctx: &egui::Context, hosts: &Hosts) {
+        let latest = self
+            .pc_rechecks
+            .iter()
+            .filter_map(|c| c.result.map(|(answer, until)| (c.id, answer, until)))
+            .max_by(|a, b| a.2.total_cmp(&b.2));
+        if let Some((id, answer, _)) = latest
+            && let Some(host) = hosts.get(id)
+        {
+            let name = short_device_name(host.display_name());
+            let message = if answer == Reach::Offline {
+                trf("{} is still offline.", &[&name])
+            } else {
+                trf("{} is online.", &[&name])
+            };
+            Self::paint_toast(ctx, &message);
+        }
+    }
+
+    pub(super) fn pc_status<'a>(&self, id: u64, line: &'a PcLine) -> &'a str {
+        if matches!(line, PcLine::Offline)
+            && self
+                .pc_rechecks
+                .iter()
+                .any(|c| c.id == id && c.result.is_some())
+        {
+            tr("Still offline")
+        } else {
+            line.words()
+        }
+    }
+}
+
 /// The one thing a PC's card offers. Selecting the card itself does what it always did
 /// ([`host_clicked`]), so a quick resume or a look at an asleep PC's covers stays a click away.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub(super) enum PcAction {
     Resume(i32),
     Open,
@@ -36,16 +118,23 @@ pub(super) enum PcAction {
     Pair,
 }
 
-pub(super) fn pc_action(host: &Host) -> PcAction {
-    match (host.reach, host.paired()) {
-        (Reach::Offline, _) if host.record.can_wake() => PcAction::Wake,
-        (Reach::Offline, _) => PcAction::TryAgain,
-        (_, false) => PcAction::Pair,
-        (_, true) => running_entry(host).map_or(PcAction::Open, |app| PcAction::Resume(app.id)),
+impl Launcher {
+    pub(super) fn pc_action(&self, host: &Host) -> PcAction {
+        match (host.reach, host.paired()) {
+            (Reach::Offline, _) if self.can_wake(host) => PcAction::Wake,
+            (Reach::Offline, _) => PcAction::TryAgain,
+            (Reach::Unknown, false) => PcAction::TryAgain,
+            (Reach::Online, false) => PcAction::Pair,
+            (_, true) => running_entry(host).map_or(PcAction::Open, |app| PcAction::Resume(app.id)),
+        }
     }
 }
 
 impl PcAction {
+    pub(super) fn checking(self, host: &Host) -> bool {
+        self == Self::TryAgain && host.checking
+    }
+
     pub(super) fn words(self) -> &'static str {
         match self {
             Self::Resume(_) => tr("Resume"),
@@ -111,12 +200,20 @@ pub(super) fn pc_line_of(host: &Host) -> PcLine {
     }
 }
 
-/// Why an offline PC did not answer (the last check's error, with its next step), while it is not
-/// being checked again.
-pub(super) fn offline_reason(host: &Host) -> Option<&str> {
-    (host.reach == Reach::Offline && !host.checking)
-        .then_some(host.error.as_deref())
-        .flatten()
+/// PC cards and menus give a next step. The worker's exact error belongs in View details.
+pub(super) fn offline_guidance(host: &Host) -> Option<&'static str> {
+    (host.reach == Reach::Offline && !host.checking).then(|| {
+        if host.paired() {
+            tr("Check that the PC is awake, connected and running its streaming app.")
+        } else {
+            tr("Check the PC’s address and make sure its streaming app is running.")
+        }
+    })
+}
+
+/// Selecting the body of a paired PC still opens its saved library during a check.
+pub(super) fn card_checking(host: &Host) -> bool {
+    !host.paired() && host.reach != Reach::Online && host.checking
 }
 
 /// The words for a path to a PC (`nightjar_core::internet`), to translate where shown.
@@ -142,11 +239,48 @@ impl PcLine {
     }
 }
 
-/// The part of art of size `art` a PC's screen shows: all it can, a little below the art's middle.
-pub(super) fn face_uv(art: Vec2, face: Vec2) -> Rect {
-    let uv = cover_uv(art, face);
-    let spare = 1.0 - uv.height();
-    uv.translate(vec2(0.0, spare * FACE_ART_Y - uv.top()))
+/// Fit an entire poster or landscape image on the PC screen.
+fn fitted_cover(art: Vec2, face: Rect) -> Rect {
+    let scale = (face.width() / art.x).min(face.height() / art.y);
+    Rect::from_center_size(face.center(), art * scale)
+}
+
+/// Fit the icon and up to two lines of text into a square in the middle. Extend only
+/// the plain edges of the background to fill the rest of the monitor or Home banner.
+fn app_face(art: Vec2, face: Rect) -> [(Rect, Rect); 3] {
+    let width = face.height().min(0.82 * face.width());
+    let middle = Rect::from_center_size(face.center(), vec2(width, face.height()));
+    let whole = cover_uv(art, middle.size());
+    let mut uv = Rect::from_center_size(whole.center(), whole.size() * (1.0 - 2.0 * APP_ART_SIDE));
+    let top = (APP_ART_Y - uv.height() / 2.0).clamp(0.0, 1.0 - uv.height());
+    uv = uv.translate(vec2(0.0, top - uv.top()));
+    let x = face.center().x;
+    let edge = |u: f32| Rect::from_min_max(pos2(u, uv.top()), pos2(u, uv.bottom()));
+    [
+        (
+            Rect::from_min_max(face.min, pos2(x, face.bottom())),
+            edge(uv.left()),
+        ),
+        (
+            Rect::from_min_max(pos2(x, face.top()), face.max),
+            edge(uv.right()),
+        ),
+        (middle, uv),
+    ]
+}
+
+pub(super) fn paint_app_cover(
+    out: &mut Vec<Shape>,
+    ctx: &egui::Context,
+    face: Rect,
+    r: f32,
+    texture: &egui::TextureHandle,
+    tint: Color32,
+) {
+    let [left, right, middle] = app_face(texture.size_vec2(), face);
+    for ((part, uv), radius) in [(left, r), (right, r), (middle, 0.0)] {
+        glass::image(out, ctx, part, radius, texture.id(), uv, tint);
+    }
 }
 
 /// Keeps a point inside a rounded rect: the nearest point of it, for a point outside.
@@ -206,16 +340,7 @@ fn monitor(
     let r = (w * 0.075).max(5.0);
     let offline = host.reach == Reach::Offline;
     let flat = high_contrast();
-    if !offline && !flat {
-        glass::soft(
-            out,
-            ctx,
-            face.translate(vec2(0.0, 6.0)),
-            r,
-            16.0,
-            Color32::from_black_alpha(71),
-        );
-    }
+
     let art = game
         .filter(|_| !offline && host.paired())
         .and_then(|app| host.art.get(&app))
@@ -261,15 +386,34 @@ fn monitor(
         };
         let reveal = ctx.animate_bool_with_time(reveal_id, true, seconds);
         let tint = Color32::WHITE.gamma_multiply(reveal);
-        glass::image(
-            out,
-            ctx,
-            face,
-            r,
-            texture.id(),
-            face_uv(texture.size_vec2(), face.size()),
-            tint,
-        );
+        let size = texture.size_vec2();
+        if crate::ambient::is_app_cover(ctx, texture) {
+            paint_app_cover(out, ctx, face, r, texture, tint);
+        } else {
+            // The cover worker already supplies the blurred colours for the sides.
+            if !flat && let Some(back) = game.and_then(|app| host.ambient.get(&app)) {
+                glass::image(
+                    out,
+                    ctx,
+                    face,
+                    r,
+                    back.id(),
+                    cover_uv(back.size_vec2(), face.size()),
+                    tint,
+                );
+            }
+            let poster = fitted_cover(size, face);
+            let inset = (face.size() - poster.size()).max_elem() * 0.5;
+            glass::image(
+                out,
+                ctx,
+                poster,
+                (r - inset).max(0.0),
+                texture.id(),
+                Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)),
+                tint,
+            );
+        }
     } else {
         ctx.animate_bool_with_time(reveal_id, false, 0.0);
     }
@@ -380,13 +524,21 @@ pub(super) fn action_button(
     id: Id,
     action: PcAction,
     said: &str,
+    checking: bool,
 ) -> Response {
-    let response = ui.interact(rect, id, Sense::click());
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), said));
+    let sense = if checking {
+        Sense::focusable_noninteractive()
+    } else {
+        Sense::click()
+    };
+    let response = ui.interact(rect, id, sense);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled() && !checking, said)
+    });
     let ctx = ui.ctx().clone();
     let feel = glass::feel(&ctx, &response, t::FOCUS_SCALE_CONTROL, 1.0);
     let shown = glass::scaled_rect(rect, feel.scale);
-    let r = shown.height() / 2.0;
+    let r = t::RADIUS_CONTROL;
     let solid = matches!(action, PcAction::Resume(_));
     let mut out = Vec::new();
     if solid {
@@ -394,18 +546,21 @@ pub(super) fn action_button(
     } else {
         glass::control(&mut out, &ctx, shown, r);
     }
-    lift_shapes(&mut out, &ctx, shown, r, feel.hovered, feel.pressed);
+    if !checking {
+        paint_lift(&mut out, &ctx, shown, r, feel.lift);
+    }
     let ink = match action {
         PcAction::Resume(_) => glass::on_play(),
         // The one PC action in ruby text accent, on a smoked surface: never a second filled Play CTA.
         PcAction::Pair => *ACCENT_TEXT,
+        _ if checking => *ON_SURFACE_VARIANT,
         _ => *ON_SURFACE,
     };
     action_words(ui, &mut out, shown, action.icon(), action.words(), ink);
     ui.painter().extend(out);
-    if feel.focused {
+    if let Some(bounds) = focus_bounds(&ctx, shown, &response) {
         let mut ring = Vec::new();
-        glass::focus(&mut ring, &ctx, shown, r, solid);
+        glass::focus(&mut ring, &ctx, bounds, r, solid);
         glass::defer_focused(ui, ring);
     }
     response
@@ -424,7 +579,7 @@ fn update_host_button(ui: &mut Ui, rect: Rect, id: Id, words: &str, said: &str) 
     let mut out = Vec::new();
     let fill = *crate::theme::MOON_CONTAINER;
     glass::solid(&mut out, &ctx, shown, r, fill);
-    lift_shapes(&mut out, &ctx, shown, r, feel.hovered, feel.pressed);
+    paint_lift(&mut out, &ctx, shown, r, feel.lift);
     let rim_color = if high {
         t::HC_COLOR_RIM
     } else {
@@ -435,9 +590,9 @@ fn update_host_button(ui: &mut Ui, rect: Rect, id: Id, words: &str, said: &str) 
     let ink = *crate::theme::ON_MOON_CONTAINER;
     action_words(ui, &mut out, shown, Some(Icon::Download), words, ink);
     ui.painter().extend(out);
-    if feel.focused {
+    if let Some(bounds) = focus_bounds(&ctx, shown, &response) {
         let mut ring = Vec::new();
-        glass::focus(&mut ring, &ctx, shown, r, false);
+        glass::focus(&mut ring, &ctx, bounds, r, false);
         glass::defer_focused(ui, ring);
     }
     response = response.on_hover_text(said);
@@ -458,7 +613,7 @@ fn update_pill_width(ui: &Ui, words: &str, most: f32) -> f32 {
     (2.0 * space::M + 18.0 + 8.0 + text_w + 4.0).min(most)
 }
 
-/// The round More at a card's end.
+/// The More button at a card's end.
 fn more_button(ui: &mut Ui, rect: Rect, id: Id, said: &str) -> Response {
     let response = ui
         .interact(rect, id, Sense::click())
@@ -467,10 +622,10 @@ fn more_button(ui: &mut Ui, rect: Rect, id: Id, said: &str) -> Response {
     let ctx = ui.ctx().clone();
     let feel = glass::feel(&ctx, &response, t::FOCUS_SCALE_CONTROL, 1.0);
     let shown = glass::scaled_rect(rect, feel.scale);
-    let r = shown.height() / 2.0;
+    let r = t::RADIUS_CONTROL;
     let mut out = Vec::new();
     glass::control(&mut out, &ctx, shown, r);
-    lift_shapes(&mut out, &ctx, shown, r, feel.hovered, feel.pressed);
+    paint_lift(&mut out, &ctx, shown, r, feel.lift);
     for step in [-1.0, 0.0, 1.0] {
         out.push(Shape::circle_filled(
             shown.center() + vec2(step * MORE_DOTS_APART, 0.0),
@@ -479,20 +634,15 @@ fn more_button(ui: &mut Ui, rect: Rect, id: Id, said: &str) -> Response {
         ));
     }
     ui.painter().extend(out);
-    if feel.focused {
+    if let Some(bounds) = focus_bounds(&ctx, shown, &response) {
         let mut ring = Vec::new();
-        glass::focus(&mut ring, &ctx, shown, r, false);
+        glass::focus(&mut ring, &ctx, bounds, r, false);
         glass::defer_focused(ui, ring);
     }
     response
 }
 
-/// The dot, or the lock of a PC not paired yet, and the line beside it. True when the line was cut.
-fn status_line(ui: &Ui, out: &mut Vec<Shape>, at: Pos2, room: f32, line: &PcLine) -> bool {
-    status_words(ui, out, at, room, line, line.words())
-}
-
-/// [`status_line`] saying `words`: the line's own, or more after them (where the PC is).
+/// The dot or lock and its status, sometimes with the PC's address. True when the line was cut.
 pub(super) fn status_words(
     ui: &Ui,
     out: &mut Vec<Shape>,
@@ -502,7 +652,6 @@ pub(super) fn status_words(
     words: &str,
 ) -> bool {
     const FONT: f32 = 15.0;
-    let ctx = ui.ctx();
     let ink: Color32 = match line {
         PcLine::Running(_) | PcLine::Online | PcLine::Away(_) => *ON_SURFACE,
         PcLine::Offline | PcLine::NotPaired | PcLine::Checking => *ON_SURFACE_VARIANT,
@@ -518,16 +667,7 @@ pub(super) fn status_words(
         }
         PcLine::Running(_) | PcLine::Online | PcLine::Away(_) => {
             let dot = pos2(at.x + 4.5, at.y);
-            if !high_contrast() {
-                glass::soft(
-                    out,
-                    ctx,
-                    Rect::from_center_size(dot, Vec2::splat(9.0)),
-                    4.5,
-                    8.0,
-                    shade::COLOR_OK.get(),
-                );
-            }
+
             out.push(Shape::circle_filled(dot, 4.5, *OK));
             9.0
         }
@@ -558,33 +698,67 @@ impl Launcher {
             self.first_run(ui, view, state, commands);
             return;
         }
+        if self.found_shown
+            && self.restore_key.is_none()
+            && self
+                .focused_key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("host:"))
+        {
+            self.restore_key.clone_from(&self.focused_key);
+        }
         self.found_shown = false;
-        ui.horizontal(|ui| {
-            ui.set_min_height(44.0);
-            ui.label(
-                RichText::new(tr("PCs"))
-                    .font(bold(text::LARGE_TITLE))
-                    .color(ON_SURFACE),
-            );
-        });
-        ui.add_space(TITLE_GAP - ui.spacing().item_spacing.y);
-        let (columns, width) = card_grid(ui.available_width(), CARD_GAP);
+        if ui.ctx().content_rect().height() >= 540.0 {
+            ui.horizontal(|ui| {
+                ui.set_min_height(44.0);
+                ui.label(
+                    RichText::new(tr("PCs"))
+                        .font(bold(text::LARGE_TITLE))
+                        .color(ON_SURFACE),
+                );
+            });
+            ui.add_space(TITLE_GAP - ui.spacing().item_spacing.y);
+        }
+        let (columns, width) = card_grid_on(ui, CARD_GAP);
         for (row, chunk) in view.hosts.list.chunks(columns).enumerate() {
             let (band, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), PC_CARD_H), Sense::hover());
+            // iPhone Duo held sideways: a card at each side of the fold, none across it.
+            let halves = (columns == 2)
+                .then(|| super::safe_area::duo_columns(ui.ctx(), band.left(), band.right()))
+                .flatten();
             for (i, host) in chunk.iter().enumerate() {
-                let slot = Rect::from_min_size(
-                    band.min + vec2(i as f32 * (width + CARD_GAP), 0.0),
-                    vec2(width, PC_CARD_H),
-                );
+                let slot = match halves {
+                    Some(halves) => Rect::from_x_y_ranges(halves[i], band.y_range()),
+                    None => Rect::from_min_size(
+                        band.min + vec2(i as f32 * (width + CARD_GAP), 0.0),
+                        vec2(width, PC_CARD_H),
+                    ),
+                };
                 self.pc_card(ui, view, host, slot, row == 0 && i == 0, commands);
             }
             ui.add_space(CARD_GAP - ui.spacing().item_spacing.y);
         }
+        if let [host] = view.hosts.list.as_slice()
+            && host.reach == Reach::Offline
+            && !host.paired()
+        {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = space::S;
+                let advice =
+                    tr("Check the PC’s address and make sure its streaming app is running.");
+                ui.label(RichText::new(advice).color(ON_SURFACE));
+                let details = link_button(ui, "View details");
+                self.focus_item(&details, "pc-details", false);
+                if clicked_for(&details, (host.id, &host.record.unique_id)) {
+                    self.open(Screen::HostDetails(host.id));
+                }
+            });
+        }
         // A short list may not be all of them: say whether the search goes on (or offer it again
         // when it could not start) and where help is.
         if view.hosts.list.len() <= columns {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = space::S;
                 let words = if view.hosts.discovering {
                     tr("Looking for other PCs on this network")
@@ -619,13 +793,24 @@ impl Launcher {
     ) {
         let id = Id::unique(("pc-card", host.id));
         let line = pc_line_of(host);
-        let action = pc_action(host);
+        let status = self.pc_status(host.id, &line);
+        let action = self.pc_action(host);
+        let checking = action.checking(host);
         let name = host.display_name();
         let ctx = ui.ctx().clone();
         // Clicking the card itself does what it always did; only its action and More take focus.
-        let card = ui.interact(slot, id, Sense::CLICK);
-        let said = format!("{name}, {}", line.words());
-        card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, said.clone()));
+        let clickable = !card_checking(host);
+        let card = ui.interact(
+            slot,
+            id,
+            if clickable {
+                Sense::CLICK
+            } else {
+                Sense::hover()
+            },
+        );
+        let said = format!("{name}, {status}");
+        card.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, clickable, said.clone()));
         // Over its action the card is still pointed at.
         let hovered = card.contains_pointer() && ui.is_enabled();
         let rise = if spring::motion(&ctx) {
@@ -646,26 +831,24 @@ impl Launcher {
             request_cover_unseen(ui, view, host.id, app as u32, commands);
         }
         let inner = rect.shrink(PC_CARD_PAD);
-        let face = Rect::from_min_size(inner.min, vec2(SCREEN_W, (0.62 * SCREEN_W).round()));
+        // Keep the address and result legible on a handheld. Shrink the monitor
+        // before taking space from the text, then omit it on the narrowest cards.
+        let monitor_w = (inner.width() - 166.0).clamp(0.0, SCREEN_W);
+        let face = Rect::from_min_size(inner.min, vec2(monitor_w, (0.62 * monitor_w).round()));
         let stand = 0.07 * SCREEN_W + (0.028 * SCREEN_W).max(2.0);
-        let words_left = face.right() + 18.0;
+        let words_left = if monitor_w >= 48.0 {
+            face.right() + 18.0
+        } else {
+            inner.left()
+        };
         let words_room = inner.right() - words_left;
-        let name_center = face.top() + (face.height() + stand) / 2.0 - 25.0 + 13.0;
+        let name_center = face.top() + ((0.62 * SCREEN_W).round() + stand) / 2.0 - 25.0 + 13.0;
         let line_center = name_center + 13.0 + 4.0 + 10.0;
         let mut name_cut = false;
         let mut line_cut = false;
         if ui.is_rect_visible(slot.expand(40.0)) {
             let mut out = Vec::new();
-            if rise > 0.01 && !high_contrast() {
-                glass::soft(
-                    &mut out,
-                    &ctx,
-                    rect.translate(vec2(0.0, 14.0)),
-                    r,
-                    34.0,
-                    Color32::from_black_alpha(102).gamma_multiply(rise / HOVER_RISE),
-                );
-            }
+
             glass::group(&mut out, &ctx, rect, r, group_fill());
             lift_shapes(
                 &mut out,
@@ -675,7 +858,17 @@ impl Launcher {
                 hovered,
                 card.is_pointer_button_down_on(),
             );
-            monitor(ui, &mut out, host, game, face, id.with("art-in"));
+            if monitor_w >= 48.0 {
+                let dy = ((0.62 * SCREEN_W).round() - face.height()) / 2.0;
+                monitor(
+                    ui,
+                    &mut out,
+                    host,
+                    game,
+                    face.translate(vec2(0., dy)),
+                    id.with("art-in"),
+                );
+            }
             // The name takes two lines before it is cut: the card has room above its action, and
             // two similar names stay apart. The status line moves down by what the second adds.
             let font = bold(t::TYPE_SECTION_SIZE);
@@ -699,17 +892,18 @@ impl Launcher {
                 galley,
                 *ON_SURFACE,
             ));
-            line_cut = status_line(
+            line_cut = status_words(
                 ui,
                 &mut out,
                 pos2(words_left, line_center + extra / 2.0),
                 words_room,
                 &line,
+                status,
             );
             ui.painter().extend(out);
         }
         // Why an offline PC did not answer, with its next step, where the card has no room for it.
-        let why = offline_reason(host);
+        let why = offline_guidance(host);
         if name_cut || line_cut || why.is_some() {
             let _ = card.clone().on_hover_text(match why {
                 Some(why) => format!("{said}\n{why}"),
@@ -753,12 +947,18 @@ impl Launcher {
         };
         let action_rect = Rect::from_min_size(foot, vec2(action_w, ACTION_H));
         let action_id = Id::unique(("pc-action", host.id));
+        ui.painter().hline(
+            inner.x_range(),
+            foot.y - 12.0,
+            Stroke::new(1.0, *OUTLINE_VARIANT),
+        );
         let action_response = action_button(
             ui,
             action_rect,
             action_id,
             action,
-            &format!("{}, {name}, {}", action.words(), line.words()),
+            &format!("{}, {name}, {status}", action.words()),
+            checking,
         );
         let update_response = match (
             update_rect,
@@ -774,6 +974,37 @@ impl Launcher {
             )),
             _ => None,
         };
+        // A host update keeps priority in a narrow footer. The menu always has
+        // the same scoped route for cards without room for a dedicated shortcut.
+        let gear = more_rect.translate(vec2(-ACTION_H - space::S, 0.0));
+        if host.paired() && update_rect.unwrap_or(action_rect).right() + space::S <= gear.left() {
+            let label = tr("Customize for this PC");
+            let settings = ui
+                .interact(gear, action_id.with("settings"), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text(label);
+            settings.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{label}, {name}"))
+            });
+            let feel = glass::feel(ui.ctx(), &settings, 1.0, 1.0);
+            chrome::hover_lift(ui, gear, design_tokens::RADIUS_CONTROL, feel);
+            icons::paint(
+                ui.painter(),
+                Icon::Gear,
+                gear.shrink(14.0),
+                *ON_SURFACE_VARIANT,
+            );
+            focus_ring(ui, gear, &settings, radius::CONTROL);
+            let mut whole_settings = settings.clone();
+            whole_settings.rect = slot;
+            self.focus_item(&whole_settings, &format!("pc-settings:{}", host.id), false);
+            if settings.has_focus() {
+                hint_here(ui.ctx(), label);
+            }
+            if clicked_for(&settings, (host.id, &host.record.unique_id)) {
+                commands.push(Command::HostSettings(host.id));
+            }
+        }
         let more = more_button(
             ui,
             more_rect,
@@ -810,15 +1041,15 @@ impl Launcher {
                 self.focus_dialog = true;
             }
         }
-        if action_response.clicked() {
+        if clicked_for(&action_response, (action, checking, running_target(host))) && !checking {
             commands.push(action.command(host.id));
-        } else if card.clicked() {
+        } else if pc_card_clicked(&card, host, self.settings.quick_resume) {
             host_clicked(host, self.settings.quick_resume, commands);
         }
         let anchor = menu_request(ui, &card, Some(&more))
             .or_else(|| menu_request(ui, &action_response, None));
         if action_response.has_focus() {
-            hint_here(ui.ctx(), pc_action(host).words());
+            hint_here(ui.ctx(), action.words());
         }
         if let Some(anchor) = anchor {
             let beside_card = if matches!(anchor, Anchor::Beside(_)) {
@@ -831,27 +1062,656 @@ impl Launcher {
     }
 }
 
+/// Host DVR clip API calls for the Host Details Clips browser; implemented for `HostClient` in
+/// `nightjar-desktop` and fakes in unit tests.
+pub trait DvrClipSource: Send + Sync {
+    fn list(
+        &self,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<rubylight_native_api::dvr::ClipList, String>;
+    fn download(
+        &self,
+        id: &str,
+        dest: &std::path::Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(std::path::PathBuf, u64), String>;
+    fn delete(&self, id: &str) -> Result<(), String>;
+    fn cancel(&self);
+}
+
+/// Live atomic byte progress of an in-flight DVR clip download.
+#[derive(Default)]
+pub struct ClipDownloadProgress {
+    done: std::sync::atomic::AtomicU64,
+    total: std::sync::atomic::AtomicU64,
+}
+
+impl ClipDownloadProgress {
+    pub fn get(&self) -> (u64, u64) {
+        use std::sync::atomic::Ordering;
+        (
+            self.done.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn set(&self, done: u64, total: u64) {
+        use std::sync::atomic::Ordering;
+        self.done.store(done, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+}
+
+/// Active clip download shown with a progress bar on Host Details.
+pub struct ActiveClipDownload {
+    pub id: String,
+    pub title: String,
+    pub progress: std::sync::Arc<ClipDownloadProgress>,
+}
+
+enum ClipAnswer {
+    Listed {
+        ask: u64,
+        append: bool,
+        result: Result<rubylight_native_api::dvr::ClipList, String>,
+    },
+    Downloaded {
+        id: String,
+        result: Result<(std::path::PathBuf, u64), String>,
+    },
+    Deleted {
+        id: String,
+        result: Result<(), String>,
+    },
+}
+
+/// Async Host Details browser for Stream DVR clips (list, Save to device, Delete).
+#[derive(Default)]
+pub struct DvrClips {
+    open: Option<OpenDvrClips>,
+    failed: Option<(u64, String)>,
+}
+
+pub struct OpenDvrClips {
+    pub host: u64,
+    source: std::sync::Arc<dyn DvrClipSource>,
+    dest_dir: Result<std::path::PathBuf, String>,
+    waker: crate::hosts::Waker,
+    pub clips: Vec<rubylight_native_api::dvr::ClipSummary>,
+    pub next_cursor: Option<String>,
+    pub quota_used_bytes: u64,
+    pub quota_limit_bytes: u64,
+    pub loading: bool,
+    ask: u64,
+    pub downloading: Option<ActiveClipDownload>,
+    pub deleting_id: Option<String>,
+    pub confirm_delete_id: Option<String>,
+    pub error: Option<String>,
+    pub action_error: Option<String>,
+    pub done: Option<String>,
+    sender: std::sync::mpsc::Sender<ClipAnswer>,
+    answers: std::sync::mpsc::Receiver<ClipAnswer>,
+}
+
+impl Drop for OpenDvrClips {
+    fn drop(&mut self) {
+        self.source.cancel();
+    }
+}
+
+impl DvrClips {
+    const PAGE_LIMIT: u32 = 50;
+
+    /// Opens the Clips browser for `host` and fetches the first page asynchronously.
+    pub fn open(
+        &mut self,
+        host: u64,
+        source: std::sync::Arc<dyn DvrClipSource>,
+        dest_dir: Result<std::path::PathBuf, String>,
+        waker: crate::hosts::Waker,
+    ) {
+        let (sender, answers) = std::sync::mpsc::channel();
+        self.failed = None;
+        self.open = Some(OpenDvrClips {
+            host,
+            source,
+            dest_dir,
+            waker,
+            clips: Vec::new(),
+            next_cursor: None,
+            quota_used_bytes: 0,
+            quota_limit_bytes: 0,
+            loading: false,
+            ask: 0,
+            downloading: None,
+            deleting_id: None,
+            confirm_delete_id: None,
+            error: None,
+            action_error: None,
+            done: None,
+            sender,
+            answers,
+        });
+        self.list(false);
+    }
+
+    pub fn fail(&mut self, host: u64, error: String) {
+        self.open = None;
+        self.failed = Some((host, error));
+    }
+
+    pub fn close(&mut self) {
+        self.open = None;
+        self.failed = None;
+    }
+
+    pub fn failure_for(&self, host: u64) -> Option<&str> {
+        self.failed
+            .as_ref()
+            .filter(|(h, _)| *h == host)
+            .map(|(_, e)| e.as_str())
+    }
+
+    pub fn state_for(&self, host: u64) -> Option<&OpenDvrClips> {
+        self.open.as_ref().filter(|open| open.host == host)
+    }
+
+    pub fn request_confirm_delete(&mut self, host: u64, clip_id: Option<String>) {
+        if let Some(open) = self.open.as_mut().filter(|o| o.host == host) {
+            open.confirm_delete_id = clip_id;
+        }
+    }
+
+    pub fn list(&mut self, append: bool) {
+        let Some(open) = &mut self.open else { return };
+        let cursor = if append {
+            match open.next_cursor.clone() {
+                Some(c) if !c.is_empty() => Some(c),
+                _ => return,
+            }
+        } else {
+            None
+        };
+        open.ask += 1;
+        open.loading = true;
+        open.error = None;
+        let (ask, source, sender, waker) = (
+            open.ask,
+            open.source.clone(),
+            open.sender.clone(),
+            open.waker.clone(),
+        );
+        if let Err(e) = std::thread::Builder::new()
+            .name("dvr-clips-list".into())
+            .spawn(move || {
+                let result = source.list(Self::PAGE_LIMIT, cursor.as_deref());
+                let _ = sender.send(ClipAnswer::Listed {
+                    ask,
+                    append,
+                    result,
+                });
+                waker();
+            })
+        {
+            open.loading = false;
+            open.error = Some(e.to_string());
+        }
+    }
+
+    /// Downloads `clip` into OS Videos/`Nightjar Clips` on a background thread.
+    pub fn save_clip(&mut self, host: u64, clip: &rubylight_native_api::dvr::ClipSummary) {
+        let Some(open) = self.open.as_mut().filter(|o| o.host == host) else {
+            return;
+        };
+        if open.downloading.is_some() {
+            return;
+        }
+        let dir = match &open.dest_dir {
+            Ok(dir) => dir.clone(),
+            Err(why) => {
+                open.action_error = Some(why.clone());
+                return;
+            }
+        };
+        let dest = clip_destination_path(&dir, clip);
+        let progress = std::sync::Arc::new(ClipDownloadProgress::default());
+        progress.set(0, clip.size_bytes);
+        let id = clip.id.clone();
+        let title = if clip.app_title.trim().is_empty() {
+            tr("Desktop").to_owned()
+        } else {
+            clip.app_title.clone()
+        };
+        open.downloading = Some(ActiveClipDownload {
+            id: id.clone(),
+            title,
+            progress: progress.clone(),
+        });
+        open.action_error = None;
+        open.done = None;
+        let (source, sender, waker) =
+            (open.source.clone(), open.sender.clone(), open.waker.clone());
+        if let Err(e) = std::thread::Builder::new()
+            .name("dvr-clip-download".into())
+            .spawn(move || {
+                let mut on_progress = |done: u64, total: u64| {
+                    progress.set(done, total);
+                    waker();
+                };
+                let result = source.download(&id, &dest, &mut on_progress);
+                let _ = sender.send(ClipAnswer::Downloaded { id, result });
+                waker();
+            })
+        {
+            open.downloading = None;
+            open.action_error = Some(e.to_string());
+        }
+    }
+
+    /// Deletes a saved DVR clip on the host asynchronously (caller checks `host_control`).
+    pub fn delete_clip(&mut self, host: u64, id: String) {
+        let Some(open) = self.open.as_mut().filter(|o| o.host == host) else {
+            return;
+        };
+        if open.deleting_id.is_some() {
+            return;
+        }
+        open.confirm_delete_id = None;
+        open.deleting_id = Some(id.clone());
+        open.action_error = None;
+        open.done = None;
+        let (source, sender, waker) =
+            (open.source.clone(), open.sender.clone(), open.waker.clone());
+        if let Err(e) = std::thread::Builder::new()
+            .name("dvr-clip-delete".into())
+            .spawn(move || {
+                let result = source.delete(&id);
+                let _ = sender.send(ClipAnswer::Deleted { id, result });
+                waker();
+            })
+        {
+            open.deleting_id = None;
+            open.action_error = Some(e.to_string());
+        }
+    }
+
+    /// Polls async results and closes the browser cleanly when leaving its Host Details page.
+    /// Returns an optional toast message for completed saves or deletes.
+    pub fn poll(&mut self, page: Option<u64>) -> Option<String> {
+        if self
+            .open
+            .as_ref()
+            .is_some_and(|open| page != Some(open.host))
+        {
+            self.open = None;
+        }
+        if self.failed.as_ref().is_some_and(|(h, _)| page != Some(*h)) {
+            self.failed = None;
+        }
+        let Some(open) = &mut self.open else {
+            return None;
+        };
+        let mut toast = None;
+        while let Ok(answer) = open.answers.try_recv() {
+            match answer {
+                ClipAnswer::Listed {
+                    ask,
+                    append,
+                    result,
+                } => {
+                    if ask != open.ask {
+                        continue;
+                    }
+                    open.loading = false;
+                    match result {
+                        Ok(list) => {
+                            if append {
+                                for clip in list.clips {
+                                    if !open.clips.iter().any(|c| c.id == clip.id) {
+                                        open.clips.push(clip);
+                                    }
+                                }
+                            } else {
+                                open.clips = list.clips;
+                            }
+                            open.next_cursor = list.next_cursor;
+                            open.quota_used_bytes = list.quota_used_bytes;
+                            open.quota_limit_bytes = list.quota_limit_bytes;
+                            open.error = None;
+                        }
+                        Err(e) => {
+                            open.error = Some(e);
+                        }
+                    }
+                }
+                ClipAnswer::Downloaded { id, result } => {
+                    if open.downloading.as_ref().is_some_and(|d| d.id == id) {
+                        open.downloading = None;
+                    }
+                    match result {
+                        Ok((saved_path, _)) => {
+                            let msg = trf(en("Saved clip to {}"), &[&saved_path.display()]);
+                            open.done = Some(msg.clone());
+                            open.action_error = None;
+                            toast = Some(msg);
+                        }
+                        Err(e) => {
+                            open.action_error = Some(trf(en("Could not save clip: {}"), &[&e]));
+                        }
+                    }
+                }
+                ClipAnswer::Deleted { id, result } => {
+                    if open.deleting_id.as_deref() == Some(id.as_str()) {
+                        open.deleting_id = None;
+                    }
+                    match result {
+                        Ok(()) => {
+                            if let Some(pos) = open.clips.iter().position(|c| c.id == id) {
+                                let removed = open.clips.remove(pos);
+                                open.quota_used_bytes =
+                                    open.quota_used_bytes.saturating_sub(removed.size_bytes);
+                            }
+                            let msg = tr(en("Clip deleted.")).to_owned();
+                            open.done = Some(msg.clone());
+                            open.action_error = None;
+                            toast = Some(msg);
+                        }
+                        Err(e) => {
+                            open.action_error = Some(trf(en("Could not delete clip: {}"), &[&e]));
+                        }
+                    }
+                }
+            }
+        }
+        toast
+    }
+}
+
+/// Builds a sanitized, non-clobbering local destination path inside `dir` for a saved DVR clip.
+pub(crate) fn clip_destination_path(
+    dir: &std::path::Path,
+    clip: &rubylight_native_api::dvr::ClipSummary,
+) -> std::path::PathBuf {
+    let mut stem: String = clip
+        .app_title
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = stem.trim().trim_matches('_');
+    stem = if trimmed.is_empty() {
+        "clip".to_owned()
+    } else {
+        trimmed.chars().take(48).collect()
+    };
+    let ext = match clip.container.trim().to_ascii_lowercase().as_str() {
+        "mkv" => "mkv",
+        "webm" => "webm",
+        _ => "mp4",
+    };
+    let base = format!("{stem}-{}", clip.id);
+    let candidate = dir.join(format!("{base}.{ext}"));
+    if !candidate.exists() {
+        return candidate;
+    }
+    (2u64..)
+        .map(|n| dir.join(format!("{base} ({n}).{ext}")))
+        .find(|p| !p.exists())
+        .unwrap_or_else(|| dir.join(format!("{base}-{}.{ext}", std::process::id())))
+}
+
+/// Formats clip duration from milliseconds (`00:30` or `1:02:14`).
+pub(crate) fn format_clip_duration(duration_ms: u64) -> String {
+    let secs = duration_ms.div_ceil(1000);
+    let h = secs / 3600;
+    let m = (secs / 60) % 60;
+    let s = secs % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
+    }
+}
+
+/// Formats a UTC Unix-ms timestamp into `YYYY-MM-DD HH:MM UTC` without external date crates.
+pub(crate) fn format_clip_timestamp(unix_ms: u64) -> String {
+    if unix_ms == 0 {
+        return String::new();
+    }
+    let total_secs = (unix_ms / 1000) as i64;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400);
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    // Howard Hinnant's civil_from_days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    struct FakeClipSource {
+        list: std::sync::Mutex<Result<rubylight_native_api::dvr::ClipList, String>>,
+        deleted: std::sync::Mutex<Vec<String>>,
+        downloaded: std::sync::Mutex<Vec<(String, std::path::PathBuf)>>,
+    }
+
+    impl DvrClipSource for FakeClipSource {
+        fn list(
+            &self,
+            _limit: u32,
+            _cursor: Option<&str>,
+        ) -> Result<rubylight_native_api::dvr::ClipList, String> {
+            self.list.lock().unwrap().clone()
+        }
+        fn download(
+            &self,
+            id: &str,
+            dest: &std::path::Path,
+            progress: &mut dyn FnMut(u64, u64),
+        ) -> Result<(std::path::PathBuf, u64), String> {
+            progress(512, 1024);
+            progress(1024, 1024);
+            self.downloaded
+                .lock()
+                .unwrap()
+                .push((id.to_owned(), dest.to_path_buf()));
+            Ok((dest.to_path_buf(), 1024))
+        }
+        fn delete(&self, id: &str) -> Result<(), String> {
+            self.deleted.lock().unwrap().push(id.to_owned());
+            Ok(())
+        }
+        fn cancel(&self) {}
+    }
+
     #[test]
-    fn a_screen_shows_art_a_little_below_its_middle_and_never_outside_it() {
-        // A 3:4 cover on a screen of 1:0.62: the height is what gets cut.
-        let uv = face_uv(vec2(300.0, 400.0), vec2(132.0, 82.0));
-        assert!(
-            uv.left().abs() < 1e-3 && (uv.right() - 1.0).abs() < 1e-3,
-            "{uv:?}"
+    fn dvr_clips_lists_downloads_and_deletes_with_sanitized_filenames() {
+        use rubylight_native_api::dvr::{ClipKind, ClipList, ClipSummary};
+        let clip = ClipSummary {
+            id: "20261126-120000-replay-ab12".into(),
+            app_title: "Cyber: Drift / 2099".into(),
+            created_unix_ms: 1_764_158_400_000, // 2025-11-26 12:00 UTC
+            duration_ms: 30_000,
+            width: 2560,
+            height: 1440,
+            fps: 120.0,
+            codec: "hevc".into(),
+            hdr: true,
+            container: "mp4".into(),
+            size_bytes: 42_000_000,
+            kind: ClipKind::Replay,
+            recovered: false,
+        };
+        assert_eq!(format_clip_duration(30_000), "00:30");
+        assert_eq!(format_clip_duration(3_734_000), "1:02:14");
+        assert_eq!(format_clip_timestamp(1_764_158_400_000), "2025-11-26 12:00");
+        let dest = clip_destination_path(std::path::Path::new("/tmp/Nightjar Clips"), &clip);
+        assert_eq!(
+            dest.file_name().and_then(|n| n.to_str()),
+            Some("Cyber_ Drift _ 2099-20261126-120000-replay-ab12.mp4")
         );
-        let spare = 1.0 - uv.height();
-        assert!((uv.top() - spare * FACE_ART_Y).abs() < 1e-3, "{uv:?}");
-        assert!(uv.bottom() <= 1.0 + 1e-3);
-        // Wide art fills the height whatever the place: nothing to shift.
-        let wide = face_uv(vec2(1600.0, 400.0), vec2(132.0, 82.0));
-        assert!(
-            wide.top().abs() < 1e-3 && (wide.bottom() - 1.0).abs() < 1e-3,
-            "{wide:?}"
+
+        let src = std::sync::Arc::new(FakeClipSource {
+            list: std::sync::Mutex::new(Ok(ClipList {
+                clips: vec![clip.clone()],
+                next_cursor: None,
+                quota_used_bytes: 42_000_000,
+                quota_limit_bytes: 20_000_000_000,
+            })),
+            deleted: Default::default(),
+            downloaded: Default::default(),
+        });
+        let mut browser = DvrClips::default();
+        browser.open(
+            7,
+            src.clone(),
+            Ok(std::path::PathBuf::from("/tmp/Nightjar Clips")),
+            std::sync::Arc::new(|| {}),
         );
+        for _ in 0..100 {
+            let _ = browser.poll(Some(7));
+            if browser
+                .state_for(7)
+                .is_some_and(|s| !s.loading && !s.clips.is_empty())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(browser.state_for(7).unwrap().clips.len(), 1);
+
+        browser.save_clip(7, &clip);
+        let mut save_toast = None;
+        for _ in 0..100 {
+            if let Some(t) = browser.poll(Some(7)) {
+                save_toast = Some(t);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(save_toast.is_some());
+        assert_eq!(src.downloaded.lock().unwrap().len(), 1);
+
+        browser.delete_clip(7, clip.id.clone());
+        let mut del_toast = None;
+        for _ in 0..100 {
+            if let Some(t) = browser.poll(Some(7)) {
+                del_toast = Some(t);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(del_toast.is_some());
+        assert!(browser.state_for(7).unwrap().clips.is_empty());
+        assert_eq!(src.deleted.lock().unwrap().as_slice(), &[clip.id]);
+
+        // Leaving Host Details closes the browser cleanly.
+        let _ = browser.poll(None);
+        assert!(browser.state_for(7).is_none());
+    }
+
+    #[test]
+    fn clip_destination_path_never_returns_existing_file_on_collision() {
+        use rubylight_native_api::dvr::{ClipKind, ClipSummary};
+        let dir =
+            std::env::temp_dir().join(format!("nightjar-pcs-clip-dest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = ClipSummary {
+            id: "20261126-120000-replay-ab12".into(),
+            app_title: "Game".into(),
+            created_unix_ms: 1_764_158_400_000,
+            duration_ms: 10_000,
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            codec: "hevc".into(),
+            hdr: false,
+            container: "mp4".into(),
+            size_bytes: 1024,
+            kind: ClipKind::Replay,
+            recovered: false,
+        };
+        let first = clip_destination_path(&dir, &clip);
+        std::fs::write(&first, b"1").unwrap();
+        let second = clip_destination_path(&dir, &clip);
+        assert_ne!(second, first);
+        assert!(!second.exists());
+        assert_eq!(
+            second.file_name().and_then(|n| n.to_str()),
+            Some("Game-20261126-120000-replay-ab12 (2).mp4")
+        );
+        std::fs::write(&second, b"2").unwrap();
+        let third = clip_destination_path(&dir, &clip);
+        assert!(!third.exists());
+        assert_eq!(
+            third.file_name().and_then(|n| n.to_str()),
+            Some("Game-20261126-120000-replay-ab12 (3).mp4")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Desktop's and Steam's covers, as the PC makes them (600 x 800), show whole icons
+    /// and names with room above and below, and the cover covers the side parts' round inner corners.
+    #[test]
+    fn an_apps_cover_shows_its_whole_picture_in_the_middle_of_the_screen() {
+        let face = Rect::from_min_size(pos2(10.0, 20.0), vec2(132.0, 82.0));
+        let [left, right, (middle, uv)] = app_face(vec2(600.0, 800.0), face);
+        for (top, bottom) in [(0.209, 0.623), (0.182, 0.623)] {
+            let at = |v: f32| (v - uv.top()) / uv.height();
+            assert!(at(top) > 0.08 && at(bottom) < 0.92, "{uv:?}");
+            assert!(
+                (at(top) + at(bottom) - 1.0).abs() < 0.06,
+                "in the middle: {uv:?}"
+            );
+        }
+        assert!(
+            (uv.width() * 600.0 / (uv.height() * 800.0) - middle.width() / middle.height()).abs()
+                < 1e-3,
+            "not stretched"
+        );
+        assert_eq!(
+            (left.0.left(), right.0.right()),
+            (face.left(), face.right())
+        );
+        assert!(left.0.right() == right.0.left() && middle.contains(left.0.right_top()));
+        assert!(
+            middle.left() - face.left() > (0.075 * face.width()).max(5.0),
+            "clear of the round corners"
+        );
+        for (_, uv) in [left, right] {
+            assert!(uv.left() > 0.0 && uv.right() < 1.0 && uv.top() >= 0.0 && uv.bottom() <= 1.0);
+        }
+    }
+
+    #[test]
+    fn a_pc_screen_fits_posters_and_wide_app_art_without_stretching() {
+        let face = Rect::from_min_size(pos2(10.0, 20.0), vec2(132.0, 82.0));
+        for size in [vec2(400.0, 600.0), vec2(1600.0, 400.0), Vec2::splat(300.0)] {
+            let poster = fitted_cover(size, face);
+            assert!(face.contains_rect(poster));
+            assert_eq!(poster.center(), face.center());
+            assert!(poster.width() == face.width() || poster.height() == face.height());
+            assert!((poster.aspect_ratio() - size.x / size.y).abs() < 1e-4);
+        }
     }
 
     #[test]

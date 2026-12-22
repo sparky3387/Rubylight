@@ -114,11 +114,13 @@ pub fn timing(
     epoch: Instant,
 ) -> Option<(HostTiming, HostTimingExtra)> {
     let [
+        _delivery,
         capture,
         hold,
         claim,
         convert,
-        encode,
+        encode_hw,
+        collect,
         _queue,
         _packetize,
         _send_queue,
@@ -130,7 +132,7 @@ pub fn timing(
         frame,
         host_us,
         queue_us,
-        encode_us: u32::try_from(encode).ok()?,
+        encode_us: u32::try_from(encode_hw + collect).ok()?,
         send_us: u32::try_from(send).ok()?,
     };
     let extra = HostTimingExtra {
@@ -156,10 +158,12 @@ mod tests {
         let ms = |tenths: u64| at + Duration::from_micros(tenths * 100);
         Stamps {
             presented: at,
+            detected: at,
             acquired: ms(2),
             published: ms(3),
             claimed: ms(4),
             submitted: ms(6),
+            ready: ms(6),
             encoded: ms(31),
             packetized: ms(32),
             prepared: ms(33),

@@ -22,7 +22,7 @@
 //! in `async`; `complete` only waits on the fence and copies, which consult neither), so the wait
 //! thread needs no setup of its own: its first job's `async` does it for the thread's life.
 
-use std::ffi::{c_char, c_void, CStr};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -79,7 +79,8 @@ fn pci_ids_of(
 ) -> Option<(u32, u32)> {
     // SAFETY: `sdl.instance` and `sdl.physical_device` belong to the live SDL GPU device.
     unsafe {
-        let proc_fn = get_instance_proc_addr(sdl.instance, c"vkGetPhysicalDeviceProperties".as_ptr())?;
+        let proc_fn =
+            get_instance_proc_addr(sdl.instance, c"vkGetPhysicalDeviceProperties".as_ptr())?;
         let get_props = std::mem::transmute::<
             unsafe extern "system" fn(),
             unsafe extern "system" fn(vk::PhysicalDevice, *mut vk::PhysicalDeviceProperties),
@@ -124,7 +125,11 @@ impl Drop for QueueHeld<'_> {
 ///
 /// # Safety
 /// As `pyrowave_create_device`, with `info`'s lock live.
-unsafe fn create_shared(create: unsafe extern "C" fn(*const SharedDeviceCreateInfo, *mut RawDevice) -> PyroResult, info: &SharedDeviceCreateInfo, device: &mut RawDevice) -> PyroResult {
+unsafe fn create_shared(
+    create: unsafe extern "C" fn(*const SharedDeviceCreateInfo, *mut RawDevice) -> PyroResult,
+    info: &SharedDeviceCreateInfo,
+    device: &mut RawDevice,
+) -> PyroResult {
     // SAFETY: Caller guarantees `info`'s lock is live and `create` arguments match `pyrowave_create_device`.
     unsafe {
         let _held = QueueHeld::new(info);
@@ -176,11 +181,36 @@ impl SharedDecode {
     /// of the set), signalling `value` on the decode timeline; the presenter waits on the GPU.
     fn run(self) -> Result<(), String> {
         let (decode, reuse) = self.images.semaphores();
-        let acquire = GpuSyncOperation { images: ptr::null(), num_images: 0, sync: SyncPoint { semaphore: reuse, value: self.after } };
-        let release = GpuSyncOperation { images: ptr::null(), num_images: 0, sync: SyncPoint { semaphore: decode, value: self.value } };
+        let acquire = GpuSyncOperation {
+            images: ptr::null(),
+            num_images: 0,
+            sync: SyncPoint {
+                semaphore: reuse,
+                value: self.after,
+            },
+        };
+        let release = GpuSyncOperation {
+            images: ptr::null(),
+            num_images: 0,
+            sync: SyncPoint {
+                semaphore: decode,
+                value: self.value,
+            },
+        };
         // SAFETY: The decoder is live, the images outlive the job, and the owner thread does not
         // call the SDK while it waits on this job.
-        let result = unsafe { (self.api.decoder_decode_gpu_buffer)(self.decoder, if self.after > 0 { &acquire } else { ptr::null() }, &release, &self.buffers) };
+        let result = unsafe {
+            (self.api.decoder_decode_gpu_buffer)(
+                self.decoder,
+                if self.after > 0 {
+                    &acquire
+                } else {
+                    ptr::null()
+                },
+                &release,
+                &self.buffers,
+            )
+        };
         check(result, "decoding PyroWave into the renderer's planes")?;
         mark_submitted(&self.submitted);
         self.images.decode_queued(self.value);
@@ -214,9 +244,15 @@ impl Pending {
         // that stay borrowed until this returns, or are leaked if it does not. The owner thread
         // does not call the SDK while it waits on this job.
         unsafe {
-            check((self.api.decoder_decode_cpu_buffer_async)(self.decoder, &self.buffer, 0), "submitting the PyroWave decode")?;
+            check(
+                (self.api.decoder_decode_cpu_buffer_async)(self.decoder, &self.buffer, 0),
+                "submitting the PyroWave decode",
+            )?;
             mark_submitted(&self.submitted);
-            check((self.api.decoder_decode_cpu_buffer_complete)(self.decoder, &self.buffer, 0), "completing the PyroWave decode")
+            check(
+                (self.api.decoder_decode_cpu_buffer_complete)(self.decoder, &self.buffer, 0),
+                "completing the PyroWave decode",
+            )
         }
     }
 }
@@ -261,19 +297,27 @@ impl GpuDecoder {
     pub fn for_renderer(device: *mut c_void, config: GpuConfig) -> Result<Self, String> {
         let api = Api::shared()?;
         let async_compute = queue::async_compute();
-        let shared = if zero_copy::readback_forced(std::env::var_os(zero_copy::FORCE_READBACK).as_deref()) {
-            Err(format!("{}=1", zero_copy::FORCE_READBACK))
-        } else {
-            Self::share(api.clone(), device, config, async_compute)
-        };
+        let shared =
+            if zero_copy::readback_forced(std::env::var_os(zero_copy::FORCE_READBACK).as_deref()) {
+                Err(format!("{}=1", zero_copy::FORCE_READBACK))
+            } else {
+                Self::share(api.clone(), device, config, async_compute)
+            };
         let decoder = match shared {
             Ok(decoder) => {
-                let handoff = decoder.images().map_or(zero_copy::PlaneHandoff::Copy, |images| images.handoff());
-                zero_copy::note(&format!("PyroWave GPU decoding shares the renderer's Vulkan device, without a plane readback; {}", handoff.line()));
+                let handoff = decoder
+                    .images()
+                    .map_or(zero_copy::PlaneHandoff::Copy, |images| images.handoff());
+                zero_copy::note(&format!(
+                    "PyroWave GPU decoding shares the renderer's Vulkan device, without a plane readback; {}",
+                    handoff.line()
+                ));
                 decoder
             }
             Err(reason) => {
-                zero_copy::note(&format!("PyroWave GPU decoding reads its planes back through the CPU: {reason}"));
+                zero_copy::note(&format!(
+                    "PyroWave GPU decoding reads its planes back through the CPU: {reason}"
+                ));
                 Self::with_queue(api, config, async_compute)?
             }
         };
@@ -291,14 +335,34 @@ impl GpuDecoder {
     /// `zero_copy::PlaneHandoff`), the decodes on the compute queue SDL made beside its own
     /// with `async_compute` (`queue::shared_device_queue`). Errors say why the device cannot be
     /// shared.
-    pub fn share(api: Arc<Api>, device: *mut c_void, config: GpuConfig, async_compute: bool) -> Result<Self, String> {
-        Self::share_with(api, device, config, async_compute, zero_copy::PlaneHandoff::from_environment())
+    pub fn share(
+        api: Arc<Api>,
+        device: *mut c_void,
+        config: GpuConfig,
+        async_compute: bool,
+    ) -> Result<Self, String> {
+        Self::share_with(
+            api,
+            device,
+            config,
+            async_compute,
+            zero_copy::PlaneHandoff::from_environment(),
+        )
     }
 
     /// `share` for a presenter that reads the planes as `handoff` says, whatever the environment.
-    pub fn share_with(api: Arc<Api>, device: *mut c_void, config: GpuConfig, async_compute: bool, handoff: zero_copy::PlaneHandoff) -> Result<Self, String> {
+    pub fn share_with(
+        api: Arc<Api>,
+        device: *mut c_void,
+        config: GpuConfig,
+        async_compute: bool,
+        handoff: zero_copy::PlaneHandoff,
+    ) -> Result<Self, String> {
         check_config(config)?;
-        let config = GpuConfig { slots: handoff.sets(config.slots), ..config };
+        let config = GpuConfig {
+            slots: handoff.sets(config.slots),
+            ..config
+        };
         // SAFETY: `device` is the renderer's live GPU device, which outlives the stream; `s` owns
         // every handle made, so Drop releases them on any early return, the SDK device before the
         // structs it points into.
@@ -308,30 +372,67 @@ impl GpuDecoder {
             let get_instance_proc_addr = zero_copy::get_instance_proc_addr()?;
             let decode_queue = queue::shared_device_queue(async_compute, sdl.compute);
             let compute = match (&decode_queue, sdl.compute) {
-                (queue::DecodeQueue::Compute(_), queue::RendererCompute::Queue(handle, slot)) => Some((handle, slot)),
+                (queue::DecodeQueue::Compute(_), queue::RendererCompute::Queue(handle, slot)) => {
+                    Some((handle, slot))
+                }
                 _ => None,
             };
             // On another family the planes are shared by both (CONCURRENT), so the presenter's
             // copy on SDL's queue reads what the decode wrote without an ownership transfer.
-            let images = SharedImages::with_handoff(&sdl, get_instance_proc_addr, config, compute.map(|(_, slot)| slot.family), handoff)?;
+            let images = SharedImages::with_handoff(
+                &sdl,
+                get_instance_proc_addr,
+                config,
+                compute.map(|(_, slot)| slot.family),
+                handoff,
+            )?;
             let info = ShareInfo::new(&sdl, get_instance_proc_addr, compute);
             let pci_ids = pci_ids_of(&sdl, get_instance_proc_addr);
             let watchdog = Watchdog::new()?;
-            let mut s = Self { api, config, device: ptr::null_mut(), decoder: ptr::null_mut(), watchdog, timeout: crate::stream::pyrowave::GPU_DECODE_TIMEOUT, shared: None, decode_value: 0, queue: queue::DecodeQueue::Graphics(queue::SETTING_OFF.into()), submitted: Arc::default(), #[cfg(target_os = "macos")] own: None };
+            let mut s = Self {
+                api,
+                config,
+                device: ptr::null_mut(),
+                decoder: ptr::null_mut(),
+                watchdog,
+                timeout: crate::stream::pyrowave::GPU_DECODE_TIMEOUT,
+                shared: None,
+                decode_value: 0,
+                queue: queue::DecodeQueue::Graphics(queue::SETTING_OFF.into()),
+                submitted: Arc::default(),
+                #[cfg(target_os = "macos")]
+                own: None,
+            };
             let result = create_shared(s.api.create_device, &info.create, &mut s.device);
-            s.shared = Some(Shared { images, info, pci_ids });
+            s.shared = Some(Shared {
+                images,
+                info,
+                pci_ids,
+            });
             if result != SUCCESS {
-                return Err(format!("the SDK cannot share the renderer's Vulkan device (PyroWave error {result}, {})", result_name(result)));
+                return Err(format!(
+                    "the SDK cannot share the renderer's Vulkan device (PyroWave error {result}, {})",
+                    result_name(result)
+                ));
             }
             // Before the decoder. The decode waits for the reuse timeline SDL's queue signals and
             // signals the decode timeline, which the decoder waits for before the presenter copies.
             s.queue = queue::apply(&s.api, s.device, decode_queue);
             let result = (s.api.decoder_create)(
-                &DecoderCreateInfo { device: s.device, width: config.width as i32, height: config.height as i32, chroma: i32::from(config.chroma444), fragment_path: false },
+                &DecoderCreateInfo {
+                    device: s.device,
+                    width: config.width as i32,
+                    height: config.height as i32,
+                    chroma: i32::from(config.chroma444),
+                    fragment_path: false,
+                },
                 &mut s.decoder,
             );
             if result != SUCCESS {
-                return Err(format!("the SDK's decoder does not run on the renderer's Vulkan device (PyroWave error {result}, {})", result_name(result)));
+                return Err(format!(
+                    "the SDK's decoder does not run on the renderer's Vulkan device (PyroWave error {result}, {})",
+                    result_name(result)
+                ));
             }
             Ok(s)
         }
@@ -368,23 +469,63 @@ impl GpuDecoder {
     /// path), the decodes on a separate compute queue with `async_compute` where the device has one
     /// (`queue::own_device_queue`). `config.slots` is only the number of plane sets the stream
     /// keeps; the buffers are the caller's. Errors name the step that failed.
-    pub fn with_queue(api: Arc<Api>, config: GpuConfig, async_compute: bool) -> Result<Self, String> {
+    pub fn with_queue(
+        api: Arc<Api>,
+        config: GpuConfig,
+        async_compute: bool,
+    ) -> Result<Self, String> {
         check_config(config)?;
         let watchdog = Watchdog::new()?;
-        let mut s = Self { api, config, device: ptr::null_mut(), decoder: ptr::null_mut(), watchdog, timeout: crate::stream::pyrowave::GPU_DECODE_TIMEOUT, shared: None, decode_value: 0, queue: queue::DecodeQueue::Graphics(queue::SETTING_OFF.into()), submitted: Arc::default(), #[cfg(target_os = "macos")] own: None };
+        let mut s = Self {
+            api,
+            config,
+            device: ptr::null_mut(),
+            decoder: ptr::null_mut(),
+            watchdog,
+            timeout: crate::stream::pyrowave::GPU_DECODE_TIMEOUT,
+            shared: None,
+            decode_value: 0,
+            queue: queue::DecodeQueue::Graphics(queue::SETTING_OFF.into()),
+            submitted: Arc::default(),
+            #[cfg(target_os = "macos")]
+            own: None,
+        };
         // SAFETY: The out-pointers outlive each call, and `s` owns every handle made so Drop
         // releases them on any early return.
         unsafe {
-            let queue_priority = priority::compat_queue_priority(crate::sdl::gpu_priority_from_env());
-            let result = (s.api.create_device_by_compat)(0, 0, ptr::null(), ptr::null(), ptr::null(), queue_priority, &mut s.device);
+            let queue_priority =
+                priority::compat_queue_priority(crate::sdl::gpu_priority_from_env());
+            let result = (s.api.create_device_by_compat)(
+                0,
+                0,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+                queue_priority,
+                &mut s.device,
+            );
             if result != SUCCESS {
-                return Err(format!("no PyroWave Vulkan device (PyroWave error {result}, {}): {}", result_name(result), diagnose_vulkan()));
+                return Err(format!(
+                    "no PyroWave Vulkan device (PyroWave error {result}, {}): {}",
+                    result_name(result),
+                    diagnose_vulkan()
+                ));
             }
             // Before the decoder; the SDK reads the planes back after its own fence, on either queue.
             let (api, device) = (s.api.clone(), s.device);
-            s.queue = queue::apply(&api, device, queue::own_device_queue(async_compute, || queue::sdk_families(&api, device)));
+            s.queue = queue::apply(
+                &api,
+                device,
+                queue::own_device_queue(async_compute, || queue::sdk_families(&api, device)),
+            );
             let result = (s.api.decoder_create)(
-                &DecoderCreateInfo { device: s.device, width: config.width as i32, height: config.height as i32, chroma: i32::from(config.chroma444), fragment_path: false },
+                &DecoderCreateInfo {
+                    device: s.device,
+                    width: config.width as i32,
+                    height: config.height as i32,
+                    chroma: i32::from(config.chroma444),
+                    fragment_path: false,
+                },
                 &mut s.decoder,
             );
             if result != SUCCESS {
@@ -405,26 +546,55 @@ impl GpuDecoder {
         let driver = vulkan.driver();
         let info = ShareInfo::new(&vulkan.as_sdl(), vulkan.get_instance_proc_addr(), None);
         let watchdog = Watchdog::new()?;
-        let mut s = Self { api, config, device: ptr::null_mut(), decoder: ptr::null_mut(), watchdog, timeout: crate::stream::pyrowave::GPU_DECODE_TIMEOUT, shared: None, decode_value: 0, queue: queue::DecodeQueue::Graphics(queue::SETTING_OFF.into()), submitted: Arc::default(), own: None };
+        let mut s = Self {
+            api,
+            config,
+            device: ptr::null_mut(),
+            decoder: ptr::null_mut(),
+            watchdog,
+            timeout: crate::stream::pyrowave::GPU_DECODE_TIMEOUT,
+            shared: None,
+            decode_value: 0,
+            queue: queue::DecodeQueue::Graphics(queue::SETTING_OFF.into()),
+            submitted: Arc::default(),
+            own: None,
+        };
         let name = vulkan.name.clone();
-        s.own = Some(Own { info, _vulkan: vulkan });
+        s.own = Some(Own {
+            info,
+            _vulkan: vulkan,
+        });
         // SAFETY: The create info points into `s.own`, which outlives the SDK device; `s` owns every
         // handle made, so Drop releases them on any early return, the SDK device before `own`.
         unsafe {
             let create = &s.own.as_ref().expect("set above").info.create;
             let result = create_shared(s.api.create_device, create, &mut s.device);
             if result != SUCCESS {
-                return Err(format!("the PyroWave SDK does not run on {name} ({driver}): PyroWave error {result}, {}", result_name(result)));
+                return Err(format!(
+                    "the PyroWave SDK does not run on {name} ({driver}): PyroWave error {result}, {}",
+                    result_name(result)
+                ));
             }
             let result = (s.api.decoder_create)(
-                &DecoderCreateInfo { device: s.device, width: config.width as i32, height: config.height as i32, chroma: i32::from(config.chroma444), fragment_path: false },
+                &DecoderCreateInfo {
+                    device: s.device,
+                    width: config.width as i32,
+                    height: config.height as i32,
+                    chroma: i32::from(config.chroma444),
+                    fragment_path: false,
+                },
                 &mut s.decoder,
             );
             if result != SUCCESS {
-                return Err(format!("the PyroWave decoder does not build on {name} ({driver}): PyroWave error {result}, {}", result_name(result)));
+                return Err(format!(
+                    "the PyroWave decoder does not build on {name} ({driver}): PyroWave error {result}, {}",
+                    result_name(result)
+                ));
             }
         }
-        zero_copy::note(&format!("PyroWave GPU decoding runs on {name} ({driver}) through the bundled Vulkan driver and reads its planes back through the CPU"));
+        zero_copy::note(&format!(
+            "PyroWave GPU decoding runs on {name} ({driver}) through the bundled Vulkan driver and reads its planes back through the CPU"
+        ));
         Ok(s)
     }
 
@@ -438,21 +608,32 @@ impl GpuDecoder {
 
     /// Throws away the packets queued for the frame in progress.
     pub fn clear(&mut self) {
-        if self.stalled() { return; }
+        if self.stalled() {
+            return;
+        }
         // SAFETY: `decoder` is live while self is.
         unsafe { (self.api.decoder_clear)(self.decoder) }
     }
 
     /// Queues one record (or container packet) of the frame. CPU only: it copies into SDK staging.
     pub fn push_packet(&mut self, data: &[u8]) -> Result<(), String> {
-        if self.stalled() { return Err("the PyroWave decoder is stalled".into()); }
+        if self.stalled() {
+            return Err("the PyroWave decoder is stalled".into());
+        }
         // SAFETY: `data` is a live slice for the call, which copies it.
-        check(unsafe { (self.api.decoder_push_packet)(self.decoder, data.as_ptr().cast(), data.len()) }, "pushing a PyroWave packet")
+        check(
+            unsafe {
+                (self.api.decoder_push_packet)(self.decoder, data.as_ptr().cast(), data.len())
+            },
+            "pushing a PyroWave packet",
+        )
     }
 
     /// Whether every block of the frame has been pushed (or, with `allow_partial`, enough of them).
     pub fn is_ready(&self, allow_partial: bool) -> bool {
-        if self.stalled() { return false; }
+        if self.stalled() {
+            return false;
+        }
         // SAFETY: `decoder` is live while self is.
         unsafe { (self.api.decoder_decode_is_ready)(self.decoder, allow_partial) }
     }
@@ -462,7 +643,9 @@ impl GpuDecoder {
     /// timeout (then `stalled`). Missing blocks decode as zero, so a partial frame blurs and never
     /// corrupts.
     pub fn decode(&mut self, planes: [&mut [u8]; 3]) -> Result<(), String> {
-        if self.stalled() { return Err("the PyroWave decoder is stalled: an earlier decode never finished".into()); }
+        if self.stalled() {
+            return Err("the PyroWave decoder is stalled: an earlier decode never finished".into());
+        }
         let config = self.config;
         let mut buffer = CpuBuffer {
             data: [ptr::null_mut(); 3],
@@ -475,7 +658,11 @@ impl GpuDecoder {
         for (index, plane) in planes.into_iter().enumerate() {
             let (width, _) = config.plane_size(index);
             if plane.len() < config.plane_bytes(index) {
-                return Err(format!("PyroWave plane {index} buffer holds {} bytes, the decode needs {}", plane.len(), config.plane_bytes(index)));
+                return Err(format!(
+                    "PyroWave plane {index} buffer holds {} bytes, the decode needs {}",
+                    plane.len(),
+                    config.plane_bytes(index)
+                ));
             }
             buffer.data[index] = plane.as_mut_ptr().cast();
             buffer.row_stride_in_bytes[index] = width as usize * config.sample_bytes();
@@ -483,21 +670,37 @@ impl GpuDecoder {
         }
         // `buffer` points into the three live slices, which stay borrowed until the decode ends
         // (or are leaked by the caller when `stalled`).
-        let pending = Pending { api: self.api.clone(), decoder: self.decoder, buffer, submitted: self.unmarked() };
+        let pending = Pending {
+            api: self.api.clone(),
+            decoder: self.decoder,
+            buffer,
+            submitted: self.unmarked(),
+        };
         self.watchdog.run(self.timeout, move || pending.run())
     }
 
     /// Submits a decode of the pushed records into plane set `set` of `images` once the reuse
     /// timeline reaches `after` (0: none), returning the decode timeline value the presenter waits on.
     pub fn decode_into(&mut self, set: usize, after: u64) -> Result<u64, String> {
-        if self.stalled() { return Err("the PyroWave decoder is stalled: an earlier decode never finished".into()); }
-        let Some(shared) = &self.shared else { return Err("the PyroWave decoder does not share the renderer's device".into()) };
-        if set >= self.config.slots { return Err(format!("PyroWave plane set {set} of {}", self.config.slots)); }
+        if self.stalled() {
+            return Err("the PyroWave decoder is stalled: an earlier decode never finished".into());
+        }
+        let Some(shared) = &self.shared else {
+            return Err("the PyroWave decoder does not share the renderer's device".into());
+        };
+        if set >= self.config.slots {
+            return Err(format!("PyroWave plane set {set} of {}", self.config.slots));
+        }
         self.decode_value += 1;
         let value = self.decode_value;
         let job = SharedDecode {
-            api: self.api.clone(), decoder: self.decoder, images: shared.images.clone(), buffers: shared.images.views(set),
-            after, value, submitted: self.unmarked(),
+            api: self.api.clone(),
+            decoder: self.decoder,
+            images: shared.images.clone(),
+            buffers: shared.images.views(set),
+            after,
+            value,
+            submitted: self.unmarked(),
         };
         self.watchdog.run(self.timeout, move || job.run())?;
         Ok(value)
@@ -506,12 +709,18 @@ impl GpuDecoder {
     /// When the submit of the last decode returned (after which `decode` also waits for the GPU,
     /// while `decode_into` only submits), None if the submit failed.
     pub fn submitted_at(&self) -> Option<Instant> {
-        *self.submitted.lock().unwrap_or_else(PoisonError::into_inner)
+        *self
+            .submitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The submit time of the next decode, cleared, for its job to set.
     fn unmarked(&self) -> Arc<Mutex<Option<Instant>>> {
-        *self.submitted.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        *self
+            .submitted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         self.submitted.clone()
     }
 
@@ -520,12 +729,22 @@ impl GpuDecoder {
         unsafe extern "C" fn collect(userdata: *mut c_void, message: *const c_char) {
             if !message.is_null() {
                 // SAFETY: `userdata` is the Vec below and `message` a NUL-terminated string.
-                unsafe { (*userdata.cast::<Vec<String>>()).push(CStr::from_ptr(message).to_string_lossy().into_owned()) };
+                unsafe {
+                    (*userdata.cast::<Vec<String>>())
+                        .push(CStr::from_ptr(message).to_string_lossy().into_owned())
+                };
             }
         }
         let mut lines: Vec<String> = Vec::new();
         // SAFETY: The callback runs inside this call, with `lines` alive.
-        unsafe { (self.api.device_report_performance_stats)(self.device, collect, (&raw mut lines).cast(), reset) };
+        unsafe {
+            (self.api.device_report_performance_stats)(
+                self.device,
+                collect,
+                (&raw mut lines).cast(),
+                reset,
+            )
+        };
         lines
     }
 }
@@ -547,14 +766,28 @@ impl Drop for GpuDecoder {
             let shared = self.shared.as_ref().map(|shared| &shared.info.create);
             #[cfg(target_os = "macos")]
             let shared = shared.or(self.own.as_ref().map(|own| &own.info.create));
-            release(self.api.decoder_destroy, self.api.device_destroy, self.decoder, self.device, shared);
+            release(
+                self.api.decoder_destroy,
+                self.api.device_destroy,
+                self.decoder,
+                self.device,
+                shared,
+            );
         }
     }
 }
 
 fn check_config(config: GpuConfig) -> Result<(), String> {
-    if config.slots == 0 || config.width == 0 || config.height == 0 || (!config.chroma444 && (!config.width.is_multiple_of(2) || !config.height.is_multiple_of(2))) {
-        return Err(format!("PyroWave GPU decoding: bad picture {}x{} with {} plane sets", config.width, config.height, config.slots));
+    if config.slots == 0
+        || config.width == 0
+        || config.height == 0
+        || (!config.chroma444
+            && (!config.width.is_multiple_of(2) || !config.height.is_multiple_of(2)))
+    {
+        return Err(format!(
+            "PyroWave GPU decoding: bad picture {}x{} with {} plane sets",
+            config.width, config.height, config.slots
+        ));
     }
     Ok(())
 }
@@ -577,7 +810,13 @@ pub fn probe_in(path: &Path, ten_bit: bool) -> Result<(), String> {
 }
 
 fn probe_once(api: Arc<Api>, ten_bit: bool) -> Result<(), String> {
-    let config = GpuConfig { width: 128, height: 128, chroma444: false, ten_bit, slots: 1 };
+    let config = GpuConfig {
+        width: 128,
+        height: 128,
+        chroma444: false,
+        ten_bit,
+        slots: 1,
+    };
     #[cfg(target_os = "macos")]
     return GpuDecoder::on_own_vulkan(api, config).map(drop);
     #[cfg(not(target_os = "macos"))]
@@ -597,10 +836,17 @@ pub fn diagnose_vulkan() -> String {
         #[cfg(not(target_os = "macos"))]
         let entry = match ash::Entry::load() {
             Ok(entry) => entry,
-            Err(e) => return format!("libvulkan.so.1 cannot be loaded, so there is no Vulkan driver (install the Vulkan loader and your GPU's Vulkan driver, e.g. mesa-vulkan-drivers): {e}"),
+            Err(e) => {
+                return format!(
+                    "libvulkan.so.1 cannot be loaded, so there is no Vulkan driver (install the Vulkan loader and your GPU's Vulkan driver, e.g. mesa-vulkan-drivers): {e}"
+                );
+            }
         };
         let app = vk::ApplicationInfo::default().api_version(vk::make_api_version(0, 1, 3, 0));
-        let instance = match entry.create_instance(&vk::InstanceCreateInfo::default().application_info(&app), None) {
+        let instance = match entry.create_instance(
+            &vk::InstanceCreateInfo::default().application_info(&app),
+            None,
+        ) {
             Ok(instance) => instance,
             Err(e) => return format!("the Vulkan loader cannot create an instance ({e})"),
         };
@@ -626,10 +872,17 @@ unsafe fn describe_devices(instance: &ash::Instance) -> String {
         // SAFETY: `device` is an enumerated physical device of `instance`.
         unsafe { instance.get_physical_device_properties2(device, &mut properties) };
         let properties = properties.properties;
-        let name = properties.device_name_as_c_str().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = properties
+            .device_name_as_c_str()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let version = properties.api_version;
         if version < vk::make_api_version(0, 1, 3, 0) {
-            verdicts.push(format!("{name} supports Vulkan {}.{}, the decoder needs 1.3", vk::api_version_major(version), vk::api_version_minor(version)));
+            verdicts.push(format!(
+                "{name} supports Vulkan {}.{}, the decoder needs 1.3",
+                vk::api_version_major(version),
+                vk::api_version_minor(version)
+            ));
             continue;
         }
         let needed = vk::SubgroupFeatureFlags::BASIC
@@ -640,7 +893,10 @@ unsafe fn describe_devices(instance: &ash::Instance) -> String {
             | vk::SubgroupFeatureFlags::SHUFFLE_RELATIVE;
         let missing = needed & !subgroup.supported_operations;
         if !missing.is_empty() {
-            verdicts.push(format!("{name} lacks subgroup operations (missing bits {:#x} of VkSubgroupFeatureFlags)", missing.as_raw()));
+            verdicts.push(format!(
+                "{name} lacks subgroup operations (missing bits {:#x} of VkSubgroupFeatureFlags)",
+                missing.as_raw()
+            ));
             continue;
         }
         let mut v13 = vk::PhysicalDeviceVulkan13Features::default();
@@ -662,13 +918,46 @@ mod tests {
 
     #[test]
     fn cpu_planes_follow_the_chroma_format_and_sample_size() {
-        let config = GpuConfig { width: 132, height: 98, chroma444: false, ten_bit: false, slots: 3 };
-        assert_eq!([0, 1, 2].map(|p| config.plane_bytes(p)), [132 * 98, 66 * 49, 66 * 49]);
-        let config = GpuConfig { width: 131, height: 97, chroma444: true, ten_bit: true, slots: 3 };
+        let config = GpuConfig {
+            width: 132,
+            height: 98,
+            chroma444: false,
+            ten_bit: false,
+            slots: 3,
+        };
+        assert_eq!(
+            [0, 1, 2].map(|p| config.plane_bytes(p)),
+            [132 * 98, 66 * 49, 66 * 49]
+        );
+        let config = GpuConfig {
+            width: 131,
+            height: 97,
+            chroma444: true,
+            ten_bit: true,
+            slots: 3,
+        };
         assert_eq!([0, 1, 2].map(|p| config.plane_bytes(p)), [131 * 97 * 2; 3]);
-        let formats = [(false, false), (true, false), (false, true), (true, true)]
-            .map(|(chroma444, ten_bit)| GpuConfig { width: 8, height: 8, chroma444, ten_bit, slots: 1 }.cpu_format());
-        assert_eq!(formats, [CPU_FORMAT_YUV420P, CPU_FORMAT_YUV444P, CPU_FORMAT_YUV420P16, CPU_FORMAT_YUV444P16]);
+        let formats = [(false, false), (true, false), (false, true), (true, true)].map(
+            |(chroma444, ten_bit)| {
+                GpuConfig {
+                    width: 8,
+                    height: 8,
+                    chroma444,
+                    ten_bit,
+                    slots: 1,
+                }
+                .cpu_format()
+            },
+        );
+        assert_eq!(
+            formats,
+            [
+                CPU_FORMAT_YUV420P,
+                CPU_FORMAT_YUV444P,
+                CPU_FORMAT_YUV420P16,
+                CPU_FORMAT_YUV444P16
+            ]
+        );
     }
 
     thread_local! {
@@ -688,18 +977,29 @@ mod tests {
     }
 
     fn record(call: &'static str) {
-        CALLS.with(|calls| calls.borrow_mut().push((call, DEPTH.with(|depth| depth.get()))));
+        CALLS.with(|calls| {
+            calls
+                .borrow_mut()
+                .push((call, DEPTH.with(|depth| depth.get())))
+        });
     }
 
-    unsafe extern "C" fn fake_create(_: *const SharedDeviceCreateInfo, device: *mut RawDevice) -> PyroResult {
+    unsafe extern "C" fn fake_create(
+        _: *const SharedDeviceCreateInfo,
+        device: *mut RawDevice,
+    ) -> PyroResult {
         record("create_device");
         // SAFETY: Test caller passes a valid `&mut RawDevice` pointer.
         unsafe { *device = 0x1 as RawDevice };
         SUCCESS
     }
 
-    unsafe extern "C" fn fake_decoder_destroy(_: RawDecoder) { record("decoder_destroy"); }
-    unsafe extern "C" fn fake_device_destroy(_: RawDevice) { record("device_destroy"); }
+    unsafe extern "C" fn fake_decoder_destroy(_: RawDecoder) {
+        record("decoder_destroy");
+    }
+    unsafe extern "C" fn fake_device_destroy(_: RawDevice) {
+        record("device_destroy");
+    }
 
     fn calls() -> Vec<(&'static str, i32)> {
         CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()))
@@ -709,7 +1009,12 @@ mod tests {
     // (Granite's init_frame_contexts and Context::destroy_device): both must run under SDL's lock.
     #[test]
     fn the_shared_device_is_created_and_destroyed_under_the_queue_lock() {
-        unsafe extern "system" fn loader(_: vk::Instance, _: *const c_char) -> vk::PFN_vkVoidFunction { None }
+        unsafe extern "system" fn loader(
+            _: vk::Instance,
+            _: *const c_char,
+        ) -> vk::PFN_vkVoidFunction {
+            None
+        }
         let info = SharedDeviceCreateInfo {
             get_instance_proc_addr: loader,
             instance: vk::Instance::null(),
@@ -727,15 +1032,44 @@ mod tests {
         unsafe {
             assert_eq!(create_shared(fake_create, &info, &mut device), SUCCESS);
             assert!(!device.is_null());
-            release(fake_decoder_destroy, fake_device_destroy, 0x2 as RawDecoder, device, Some(&info));
+            release(
+                fake_decoder_destroy,
+                fake_device_destroy,
+                0x2 as RawDecoder,
+                device,
+                Some(&info),
+            );
         }
-        assert_eq!(calls(), [("create_device", 1), ("decoder_destroy", 1), ("device_destroy", 1)]);
-        assert_eq!(DEPTH.with(|depth| depth.get()), 0, "the lock is released after each");
+        assert_eq!(
+            calls(),
+            [
+                ("create_device", 1),
+                ("decoder_destroy", 1),
+                ("device_destroy", 1)
+            ]
+        );
+        assert_eq!(
+            DEPTH.with(|depth| depth.get()),
+            0,
+            "the lock is released after each"
+        );
 
         // A device of the SDK's own has no lock to take; null handles are skipped.
         unsafe {
-            release(fake_decoder_destroy, fake_device_destroy, 0x2 as RawDecoder, 0x1 as RawDevice, None);
-            release(fake_decoder_destroy, fake_device_destroy, ptr::null_mut(), ptr::null_mut(), Some(&info));
+            release(
+                fake_decoder_destroy,
+                fake_device_destroy,
+                0x2 as RawDecoder,
+                0x1 as RawDevice,
+                None,
+            );
+            release(
+                fake_decoder_destroy,
+                fake_device_destroy,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                Some(&info),
+            );
         }
         assert_eq!(calls(), [("decoder_destroy", 0), ("device_destroy", 0)]);
         assert_eq!(DEPTH.with(|depth| depth.get()), 0);
@@ -744,6 +1078,9 @@ mod tests {
     #[test]
     fn a_probe_without_the_library_names_the_file_and_where_it_was_expected() {
         let error = probe_in(Path::new("/nonexistent/libpyrowave-shared.so"), false).unwrap_err();
-        assert!(error.contains("libpyrowave-shared.so") && error.contains("/nonexistent"), "{error}");
+        assert!(
+            error.contains("libpyrowave-shared.so") && error.contains("/nonexistent"),
+            "{error}"
+        );
     }
 }

@@ -73,6 +73,8 @@ pub enum Refusal {
     Capped,
     /// The bitrate moved between reading it and setting it.
     Moved,
+    /// Wi-Fi keep-awake is already active on this stream.
+    AlreadyActive,
 }
 
 impl Refusal {
@@ -90,6 +92,7 @@ impl Refusal {
             Refusal::NoPermission => "permission_required",
             Refusal::Capped => "capped",
             Refusal::Moved => "bitrate_changed",
+            Refusal::AlreadyActive => "already_active",
         }
     }
 
@@ -112,6 +115,7 @@ impl Refusal {
                 "The PC's bitrate limit is now below the bitrate from before the trial, so it cannot go back."
             }
             Refusal::Moved => "The bitrate changed just now. Look again and retry.",
+            Refusal::AlreadyActive => "Keep Wi-Fi awake is already active on this stream.",
         }
     }
 
@@ -126,7 +130,8 @@ impl Refusal {
             | Refusal::BitrateUnknown
             | Refusal::Replaced
             | Refusal::Capped
-            | Refusal::Moved => ErrorCode::NotWritable,
+            | Refusal::Moved
+            | Refusal::AlreadyActive => ErrorCode::NotWritable,
         }
     }
 }
@@ -145,11 +150,19 @@ struct BitrateTrial {
     applied_kbps: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KeepAwakeTrial {
+    id: String,
+    previous_ms: u16,
+    applied_ms: u16,
+}
+
 /// A stream's trials. It lives in the session, so they end with the stream.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Trials {
     issued: u32,
     bitrate: Option<BitrateTrial>,
+    wifi_keepawake: Option<KeepAwakeTrial>,
 }
 
 impl Trials {
@@ -160,17 +173,33 @@ impl Trials {
             .filter(|trial| trial.applied_kbps == live_kbps)
     }
 
-    pub fn active(&self, live_kbps: u32) -> Vec<ActiveTrial> {
-        self.bitrate
-            .iter()
-            .map(|trial| ActiveTrial {
+    fn live_keepawake_trial(&self, live_keepawake_ms: u16) -> Option<&KeepAwakeTrial> {
+        self.wifi_keepawake
+            .as_ref()
+            .filter(|trial| trial.applied_ms == live_keepawake_ms)
+    }
+
+    pub fn active(&self, live_kbps: u32, live_keepawake_ms: u16) -> Vec<ActiveTrial> {
+        let mut trials = Vec::new();
+        if let Some(trial) = &self.bitrate {
+            trials.push(ActiveTrial {
                 trial_id: trial.id.clone(),
                 remedy: RemedyId::BitrateStepdown,
                 applied_value: trial.applied_kbps,
                 previous_value: trial.previous_kbps,
                 can_undo: trial.applied_kbps == live_kbps,
-            })
-            .collect()
+            });
+        }
+        if let Some(trial) = &self.wifi_keepawake {
+            trials.push(ActiveTrial {
+                trial_id: trial.id.clone(),
+                remedy: RemedyId::WifiKeepAwake,
+                applied_value: u32::from(trial.applied_ms),
+                previous_value: u32::from(trial.previous_ms),
+                can_undo: trial.applied_ms == live_keepawake_ms,
+            });
+        }
+        trials
     }
 
     /// What a step-down would ask for, or why not. `ceiling_kbps` is the most
@@ -200,6 +229,24 @@ impl Trials {
         Ok(stepdown_kbps(live_kbps).min(ceiling_kbps))
     }
 
+    /// Whether the Wi-Fi keep-awake trial can be applied now, returning its target interval in ms.
+    pub fn check_apply_keepawake(
+        &self,
+        owner: bool,
+        live_keepawake_ms: u16,
+    ) -> Result<u16, Refusal> {
+        if !owner {
+            return Err(Refusal::NotOwner);
+        }
+        if self.live_keepawake_trial(live_keepawake_ms).is_some() {
+            return Err(Refusal::TrialActive);
+        }
+        if live_keepawake_ms > 0 {
+            return Err(Refusal::AlreadyActive);
+        }
+        Ok(rubylight_protocol::wifi_keepawake::DEFAULT_INTERVAL_MS)
+    }
+
     /// The remedies on offer; `may_change` is the caller's Launch permission.
     pub fn eligible(
         &self,
@@ -207,13 +254,14 @@ impl Trials {
         owner: bool,
         live_kbps: u32,
         ceiling_kbps: u32,
+        live_keepawake_ms: u16,
     ) -> Vec<EligibleRemedy> {
         let offer = if may_change {
             self.check_apply(owner, RemedyId::BitrateStepdown, live_kbps, ceiling_kbps)
         } else {
             Err(Refusal::NoPermission)
         };
-        let remedy = match offer {
+        let bitrate = match offer {
             Ok(target) => EligibleRemedy {
                 id: RemedyId::BitrateStepdown,
                 configurable: true,
@@ -229,7 +277,28 @@ impl Trials {
                 message: Some(refusal.message().into()),
             },
         };
-        vec![remedy]
+        let keepawake_offer = if may_change {
+            self.check_apply_keepawake(owner, live_keepawake_ms)
+        } else {
+            Err(Refusal::NoPermission)
+        };
+        let keepawake = match keepawake_offer {
+            Ok(_) => EligibleRemedy {
+                id: RemedyId::WifiKeepAwake,
+                configurable: true,
+                target_kbps: None,
+                reason: None,
+                message: None,
+            },
+            Err(refusal) => EligibleRemedy {
+                id: RemedyId::WifiKeepAwake,
+                configurable: false,
+                target_kbps: None,
+                reason: Some(refusal.reason().into()),
+                message: Some(refusal.message().into()),
+            },
+        };
+        vec![bitrate, keepawake]
     }
 
     /// Records the step-down the host applied, from `previous_kbps` with the
@@ -248,6 +317,18 @@ impl Trials {
             previous_kbps,
             previous_share,
             applied_kbps,
+        });
+        id
+    }
+
+    /// Records the Wi-Fi keep-awake trial the host applied. Returns its ID.
+    pub fn applied_keepawake(&mut self, previous_ms: u16, applied_ms: u16) -> String {
+        self.issued += 1;
+        let id = format!("t-{}", self.issued);
+        self.wifi_keepawake = Some(KeepAwakeTrial {
+            id: id.clone(),
+            previous_ms,
+            applied_ms,
         });
         id
     }
@@ -285,9 +366,36 @@ impl Trials {
         Ok((trial.previous_kbps, trial.previous_share))
     }
 
-    /// The undo went through.
+    /// The keep-awake interval an undo returns to (0 when it was off before the trial).
+    pub fn begin_undo_keepawake(
+        &mut self,
+        owner: bool,
+        trial_id: Option<&str>,
+        live_keepawake_ms: u16,
+    ) -> Result<u16, Refusal> {
+        if !owner {
+            return Err(Refusal::NotOwner);
+        }
+        let trial = self
+            .wifi_keepawake
+            .as_ref()
+            .filter(|trial| trial_id.is_none_or(|id| id == trial.id))
+            .ok_or(Refusal::NoTrial)?;
+        if trial.applied_ms != live_keepawake_ms {
+            self.wifi_keepawake = None;
+            return Err(Refusal::Replaced);
+        }
+        Ok(trial.previous_ms)
+    }
+
+    /// The bitrate undo went through.
     pub fn undone(&mut self) {
         self.bitrate = None;
+    }
+
+    /// The keep-awake undo went through.
+    pub fn undone_keepawake(&mut self) {
+        self.wifi_keepawake = None;
     }
 }
 
@@ -299,6 +407,8 @@ pub struct Facts {
     pub may_change: bool,
     /// The most a client may set now (`max_bitrate` and the codec's runtime cap).
     pub ceiling_kbps: u32,
+    /// Active Wi-Fi keep-awake gap-fill interval in milliseconds (`0` when off).
+    pub live_keepawake_ms: u16,
     pub encoder: Option<EncoderFacts>,
     pub stages: Option<HostStages>,
 }
@@ -318,12 +428,18 @@ pub fn snapshot(facts: Facts, trials: &Trials) -> DoctorSnapshot {
         encoder: facts.encoder,
         host_stages: facts.stages,
         active_trials: if streaming {
-            trials.active(live)
+            trials.active(live, facts.live_keepawake_ms)
         } else {
             Vec::new()
         },
         eligible_remedies: if streaming {
-            trials.eligible(facts.may_change, facts.owner, live, facts.ceiling_kbps)
+            trials.eligible(
+                facts.may_change,
+                facts.owner,
+                live,
+                facts.ceiling_kbps,
+                facts.live_keepawake_ms,
+            )
         } else {
             Vec::new()
         },

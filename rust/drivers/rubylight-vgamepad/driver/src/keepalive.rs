@@ -193,7 +193,8 @@ impl Sc26Keepalive {
         let Some(timer) = &self.timer else {
             return false;
         };
-        let due_100ns = -(i64::try_from(delay_us.max(1)).unwrap_or(4_000) * 10);
+        let clamped_us = delay_us.clamp(1, (i64::MAX / 10) as u64) as i64;
+        let due_100ns = -(clamped_us * 10);
         // SAFETY: `timer.0` lives until `Self::drop` (worker joined before drop).
         unsafe { SetWaitableTimer(timer.0, &due_100ns, 0, None, None, false).is_ok() }
     }
@@ -266,6 +267,11 @@ fn sc26_loop(dev: Arc<DeviceContext>, stop_raw: usize, timer_raw: usize) {
         // SAFETY: Both handles belong to `dev.sc26_keepalive`, which waits for this thread to join before closing them.
         let wait = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
         if wait == WAIT_OBJECT_0 {
+            break;
+        }
+        if wait.0 != WAIT_OBJECT_0.0 + 1 {
+            dbglog!("sc26 keepalive wait failed ({:#x}); stopping", wait.0);
+            dev.clear_sc26_timer_running();
             break;
         }
         if !dev.on_sc26_keepalive_tick() {

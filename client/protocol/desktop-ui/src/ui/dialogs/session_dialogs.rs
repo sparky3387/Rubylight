@@ -2,6 +2,79 @@
 
 use super::*;
 
+/// A poll can change both games while the player reads a replacement question.
+/// Keep only a local fingerprint of what was on screen when the prompt opened.
+fn quit_target<'a>(
+    ui: &Ui,
+    view: &'a View<'_>,
+    host: u64,
+    start: Option<i32>,
+) -> Result<&'a Host, &'static str> {
+    let pc = view
+        .hosts
+        .get(host)
+        .ok_or_else(|| tr("This PC is no longer in your list."))?;
+    if pc.reach != Reach::Online {
+        return Err(tr("The PC is offline"));
+    }
+    if !pc.paired() {
+        return Err(tr("Pair with this PC first"));
+    }
+    if !library::has_list_access(pc) {
+        return Err(tr("Library access required"));
+    }
+    let active = pc
+        .native
+        .session
+        .as_ref()
+        .and_then(|s| s.app.as_ref())
+        .map(|app| (app.app_id, &app.install_id))
+        .or_else(|| {
+            pc.library()?
+                .games
+                .iter()
+                .find(|g| g.running)
+                .map(|g| (g.app_id, &g.install_id))
+        });
+    let replacement = if let Some(id) = start {
+        let Apps::Loaded(apps) = &pc.apps else {
+            return Err(tr("Library unavailable"));
+        };
+        let Some(app) = apps
+            .iter()
+            .find(|a| a.id == id && a.control == nightjar_policy::http::AppControl::None)
+        else {
+            return Err(tr("This game is no longer in the PC’s library."));
+        };
+        Some((app.id, &app.uuid, &app.name))
+    } else {
+        None
+    };
+    let target = egui::util::hash((running_target(pc), active, replacement));
+    let layer = ui.layer_id();
+    let same = ui.memory_mut(|memory| {
+        // A controller can request initial focus again while this very prompt stays open.
+        let key = layer.id.with("quit-game-target");
+        if !memory.areas().visible_last_frame(&layer) {
+            memory.data.insert_temp(key, target);
+        }
+        memory.data.get_temp::<u64>(key) == Some(target)
+    });
+    if !same {
+        return Err(tr(
+            "The PC runs another app now. Check the screen and try again.",
+        ));
+    }
+    Ok(pc)
+}
+
+fn action_failed(title: &'static str, body: &'static str) -> Dialog {
+    Dialog::Message {
+        title: title.into(),
+        body: body.into(),
+    }
+}
+
 impl Launcher {
     pub(super) fn draw_session_dialog(
         &self,
@@ -18,8 +91,8 @@ impl Launcher {
         match dialog {
             Dialog::ConfirmReplace { app, running } => {
                 modal(ctx, "confirm-replace", |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new(trf("Close {} and start {}?", &[&running, &app])).font(semibold(text::SECTION)));
+                    dialog_width(ui, 440.0);
+                    dialog_title(ui, trf("Close {} and start {}?", &[&running, &app]));
                     ui.label(RichText::new(tr("The PC asks before it closes the running app. Unsaved progress in it is lost.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
                         if danger_button(ui, "Close and start").clicked() {
@@ -32,15 +105,24 @@ impl Launcher {
                             cancel.request_focus();
                             focused = true;
                         }
-                        if cancel.clicked() { close = true; }
+                        if cancel.clicked() {
+                            close = true;
+                        }
                     });
                 });
             }
-            Dialog::ContinueHere { host, app, resume, name, device, join } => {
+            Dialog::ContinueHere {
+                host,
+                app,
+                resume,
+                name,
+                device,
+                join,
+            } => {
                 let (host, app, resume, join) = (*host, *app, *resume, *join);
                 modal(ctx, "continue-here", |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new(trf("{} is playing on {}", &[&name, &device])).font(semibold(text::SECTION)));
+                    dialog_width(ui, 440.0);
+                    dialog_title(ui, trf("{} is playing on {}", &[&name, &device]));
                     dialog_buttons(ui, |ui| {
                         let here = primary_button(ui, "Continue here");
                         if focus_first {
@@ -51,27 +133,35 @@ impl Launcher {
                             commands.push(Command::ContinueHere { host, app });
                             close = true;
                         }
-                        let too = if join { quiet_button(ui, "Join") } else { quiet_button(ui, "Stream here too") };
+                        let too = if join {
+                            quiet_button(ui, "Join")
+                        } else {
+                            quiet_button(ui, "Stream here too")
+                        };
                         if too.clicked() {
                             commands.push(Command::StreamHereToo { host, app, resume });
                             close = true;
                         }
-                        if quiet_button(ui, "Cancel").clicked() { close = true; }
+                        if quiet_button(ui, "Cancel").clicked() {
+                            close = true;
+                        }
                     });
                 });
             }
             Dialog::NowPlaying { host, app, device } => {
                 let (host, app) = (*host, *app);
                 modal(ctx, "now-playing", |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new(now_playing_title(device)).font(semibold(text::SECTION)));
+                    dialog_width(ui, 440.0);
+                    dialog_title(ui, now_playing_title(device));
                     dialog_buttons(ui, |ui| {
                         let ok = primary_button(ui, "OK");
                         if focus_first {
                             ok.request_focus();
                             focused = true;
                         }
-                        if ok.clicked() { close = true; }
+                        if ok.clicked() {
+                            close = true;
+                        }
                         if quiet_button(ui, "Continue here").clicked() {
                             commands.push(Command::ContinueHere { host, app });
                             close = true;
@@ -82,8 +172,8 @@ impl Launcher {
             Dialog::GameCameBack { host, app } => {
                 let (host, app) = (*host, *app);
                 modal(ctx, "game-came-back", |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new(tr("The game came back to this device")).font(semibold(text::SECTION)));
+                    dialog_width(ui, 440.0);
+                    dialog_title(ui, tr("The game came back to this device"));
                     dialog_buttons(ui, |ui| {
                         let resume = primary_button(ui, "Resume");
                         if focus_first {
@@ -93,18 +183,24 @@ impl Launcher {
                         // The start asks for the PIN where the lock covers this PC, and asks
                         // again who plays: the game may have moved on since.
                         if resume.clicked() {
-                            commands.push(Command::Launch { host, app, resume: true });
+                            commands.push(Command::Launch {
+                                host,
+                                app,
+                                resume: true,
+                            });
                             close = true;
                         }
-                        if quiet_button(ui, "OK").clicked() { close = true; }
+                        if quiet_button(ui, "OK").clicked() {
+                            close = true;
+                        }
                     });
                 });
             }
             Dialog::MoveFailed { host, app } => {
                 let (host, app) = (*host, *app);
                 modal(ctx, "move-failed", |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new(tr("The game did not move to the other device")).font(semibold(text::SECTION)));
+                    dialog_width(ui, 440.0);
+                    dialog_title(ui, tr("The game did not move to the other device"));
                     dialog_buttons(ui, |ui| {
                         let too = primary_button(ui, "Stream here too");
                         if focus_first {
@@ -115,18 +211,23 @@ impl Launcher {
                             commands.push(Command::StreamTooAfterFailedMove { host, app });
                             close = true;
                         }
-                        if quiet_button(ui, "OK").clicked() { close = true; }
+                        if quiet_button(ui, "OK").clicked() {
+                            close = true;
+                        }
                     });
                 });
             }
             Dialog::ConfirmAction { host, app, name } => {
                 modal(ctx, "host-action", |ui| {
-                    ui.set_width(420.0);
-                    ui.label(RichText::new(format!("{name}?")).font(semibold(text::SECTION)));
+                    dialog_width(ui, 420.0);
+                    dialog_title(ui, format!("{name}?"));
                     ui.label(RichText::new(tr("This changes the session running on the PC. Ending an app can lose unsaved progress.")).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
                         if primary_button(ui, "Continue").clicked() {
-                            commands.push(Command::ControlAction { host: *host, app: *app });
+                            commands.push(Command::ControlAction {
+                                host: *host,
+                                app: *app,
+                            });
                             close = true;
                         }
                         let button = quiet_button(ui, "Cancel");
@@ -134,35 +235,115 @@ impl Launcher {
                             button.request_focus();
                             focused = true;
                         }
-                        if button.clicked() { close = true; }
+                        if button.clicked() {
+                            close = true;
+                        }
                     });
                 });
             }
-            Dialog::Otp { host, pin, passphrase, error } => {
+            Dialog::Otp {
+                host,
+                pin,
+                passphrase,
+                error,
+            } => {
                 modal(ctx, "otp", |ui| {
-                    ui.set_width(420.0);
-                    ui.label(RichText::new(tr("Pair with one-time PIN")).font(semibold(text::SECTION)));
-                    ui.label(RichText::new(tr("Enter the PIN and passphrase created on the PC.")).color(ON_SURFACE_VARIANT));
+                    pairing_panel::fit_width(ui, 420.0);
+                    let pc = view.hosts.get(*host);
+                    if let Some(pc) = pc {
+                        let name = pc.display_name();
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(name)
+                                    .font(semibold(text::LABEL))
+                                    .color(ACCENT_TEXT),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(name);
+                    }
+                    // A change of PC at the same address invalidates this form and
+                    // its typed passphrase, even after the next frame has settled.
+                    let target = pc.map(|pc| egui::util::hash((pc.id, &pc.record.unique_id)));
+                    let layer = ui.layer_id();
+                    let same = ui.memory_mut(|memory| {
+                        let key = layer.id.with("otp-target");
+                        if !memory.areas().visible_last_frame(&layer) {
+                            memory.data.insert_temp(key, target);
+                        }
+                        memory.data.get_temp::<Option<u64>>(key) == Some(target)
+                    });
+                    let ready =
+                        same && pc.is_some_and(|pc| pc.reach == Reach::Online && !pc.paired());
+                    name_dialog(ui.heading(
+                        RichText::new(tr("Pair with one-time PIN")).font(bold(text::TITLE)),
+                    ));
+                    let advice = match pc {
+                        Some(_) if ready => {
+                            tr("Enter the PIN and passphrase created on the PC.").to_owned()
+                        }
+                        Some(_) if !same => tr(crate::hosts::ANOTHER_PC_ANSWERS).to_owned(),
+                        Some(pc) if pc.paired() => trf("{} is paired", &[&pc.display_name()]),
+                        _ => tr("The PC is not online.").to_owned(),
+                    };
+                    ui.label(RichText::new(advice).color(ON_SURFACE_VARIANT));
                     ui.add_space(space::S);
-                    let edit = dialog_field(ui, egui::TextEdit::singleline(pin).hint_text(hint(tr("PIN"), regular(text::BODY))));
-                    let pass = dialog_field(ui, egui::TextEdit::singleline(passphrase).password(true).hint_text(hint(tr("Passphrase"), regular(text::BODY))));
+                    let edit = dialog_field(
+                        ui,
+                        egui::TextEdit::singleline(pin)
+                            .hint_text(hint(tr("PIN"), regular(text::BODY))),
+                    )
+                    .accessible_name(tr("PIN"));
+                    let pass = dialog_field(
+                        ui,
+                        egui::TextEdit::singleline(passphrase)
+                            .password(true)
+                            .hint_text(hint(tr("Passphrase"), regular(text::BODY))),
+                    )
+                    .accessible_name(tr("Passphrase"));
+                    if edit.changed() || pass.changed() {
+                        *error = None;
+                    }
                     let pad_target_id = Id::unique("otp-pad-target");
                     let mut target = ui.data(|d| d.get_temp::<u8>(pad_target_id)).unwrap_or(0);
-                    if edit.gained_focus() || edit.clicked() {
+                    if focus_first || edit.has_focus() || edit.clicked() {
                         target = 0;
-                    }
-                    if pass.gained_focus() || pass.clicked() {
+                    } else if pass.has_focus() || pass.clicked() {
                         target = 1;
                     }
-                    ui.data_mut(|d| d.insert_temp(pad_target_id, target));
+                    if let Some(error) = error {
+                        ui.label(RichText::new(error.as_str()).color(ERROR));
+                    }
                     if keys_on_screen {
+                        // Keep the destination visible while focus is on a key.
+                        // D-pad arrows need to leave the editor as well as enter it.
+                        let field = if target == 0 { &edit } else { &pass };
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(field.id, egui::EventFilter::default())
+                        });
+                        ui.painter().rect_stroke(
+                            field.rect,
+                            radius::CONTROL,
+                            Stroke::new(2.0, *ACCENT_TEXT),
+                            egui::StrokeKind::Inside,
+                        );
                         ui.add_space(space::S);
+                        let before = (pin.len(), passphrase.len());
                         let first = if target == 0 {
-                            text_pad(ui, pin, Some(4))
+                            pairing_panel::form_pad(ui, pin, Some(4), 1, focus_first)
                         } else {
-                            text_pad(ui, passphrase, None)
+                            pairing_panel::form_pad(ui, passphrase, None, 1, focus_first)
                         };
-                        if focus_first {
+                        if before != (pin.len(), passphrase.len()) {
+                            *error = None;
+                        }
+                        if before.0 < 4 && pin.len() == 4 && pin.bytes().all(|b| b.is_ascii_digit())
+                        {
+                            target = 1;
+                        }
+                        if focus_first
+                            || (field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                        {
                             first.request_focus();
                             focused = true;
                         }
@@ -170,12 +351,14 @@ impl Launcher {
                         edit.request_focus();
                         focused = true;
                     }
-                    if let Some(error) = error {
-                        ui.label(RichText::new(error.as_str()).color(ERROR));
-                    }
-                    dialog_buttons(ui, |ui| {
-                        if primary_button(ui, "Pair").clicked() {
-                            if pin.len() != 4 || !pin.bytes().all(|b| b.is_ascii_digit()) || passphrase.chars().count() < 4 {
+                    ui.data_mut(|d| d.insert_temp(pad_target_id, target));
+                    pairing_panel::form_actions(ui, |ui| {
+                        let pair = pairing_panel::form_button(ui, tr("Pair"), Tone::Primary, ready);
+                        if clicked_for(&pair, (target, ready)) && ready {
+                            if pin.len() != 4
+                                || !pin.bytes().all(|b| b.is_ascii_digit())
+                                || passphrase.chars().count() < 4
+                            {
                                 *error = Some(tr("Enter four PIN digits and a passphrase of at least four characters.").into());
                             } else {
                                 commands.push(Command::PairOtp {
@@ -186,7 +369,8 @@ impl Launcher {
                                 close = true;
                             }
                         }
-                        if quiet_button(ui, "Cancel").clicked() {
+                        if pairing_panel::form_button(ui, tr("Cancel"), Tone::Quiet, true).clicked()
+                        {
                             close = true;
                         }
                     });
@@ -194,22 +378,46 @@ impl Launcher {
             }
             Dialog::AddHost { text, error } => {
                 modal(ctx, "add-host", |ui| {
-                    ui.set_width(420.0);
-                    let title = ui.label(RichText::new(tr("Add a PC")).font(semibold(text::SECTION)));
-                    ui.add_space(8.0);
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(text)
-                            .hint_text(hint(tr("IP address or name"), regular(text::BODY)))
-                            .desired_width(f32::INFINITY)
-                            .margin(Margin::symmetric(12, 10)),
-                    )
-                    .labelled_by(title.id);
+                    pairing_panel::fit_width(ui, 420.0);
+                    name_dialog(ui.heading(RichText::new(tr("Add a PC")).font(bold(text::TITLE))));
+                    // Keep the address and all buttons in reach above a controller keyboard.
+                    if !keys_on_screen && ui.ctx().content_rect().height() >= 400.0 {
+                        ui.add_space(space::S);
+                        ui.label(RichText::new(tr("Start the streaming app on your PC and connect both devices to the same network."))
+                            .font(regular(text::BODY)).color(ON_SURFACE_VARIANT));
+                    }
+                    ui.add_space(space::M);
+                    let edit = ui
+                        .add(
+                            egui::TextEdit::singleline(text)
+                                .hint_text(hint(tr("IP address or name"), regular(text::BODY)))
+                                .desired_width(f32::INFINITY)
+                                .margin(Margin::symmetric(12, 10)),
+                        )
+                        .accessible_name(tr("IP address or name"));
+                    if edit.changed() {
+                        *error = None;
+                    }
                     if let Some(e) = error {
                         ui.label(RichText::new(e.as_str()).color(ERROR));
                     }
+                    let separate_paste = pairing_panel::separate_paste(ui);
                     if keys_on_screen {
+                        ui.memory_mut(|m| {
+                            m.set_focus_lock_filter(edit.id, egui::EventFilter::default())
+                        });
                         ui.add_space(space::S);
-                        let first = text_pad(ui, text, None);
+                        let before = text.len();
+                        let first = pairing_panel::form_pad(
+                            ui,
+                            text,
+                            None,
+                            if separate_paste { 2 } else { 1 },
+                            focus_first,
+                        );
+                        if text.len() != before {
+                            *error = None;
+                        }
                         if focus_first {
                             first.request_focus();
                             focused = true;
@@ -219,8 +427,17 @@ impl Launcher {
                         focused = true;
                     }
                     let submitted = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    dialog_buttons(ui, |ui| {
-                        if (primary_button(ui, "Add").clicked() || submitted) && !text.trim().is_empty() {
+                    if separate_paste && pairing_panel::paste_row(ui).clicked() {
+                        commands.push(Command::AddFromClipboard);
+                        close = true;
+                    }
+                    pairing_panel::form_actions(ui, |ui| {
+                        let ready = !text.trim().is_empty();
+                        if (pairing_panel::form_button(ui, tr("Add"), Tone::Primary, ready)
+                            .clicked()
+                            || submitted)
+                            && ready
+                        {
                             // An entry that does not read stays here with its reason, so a typo is
                             // corrected rather than typed again.
                             match crate::hosts::parse_entry(text) {
@@ -234,21 +451,33 @@ impl Launcher {
                                 }
                             }
                         }
-                        if quiet_button(ui, "Paste link").clicked() {
+                        if crate::device::HAS_CLIPBOARD
+                            && !separate_paste
+                            && pairing_panel::form_button(ui, tr("Paste link"), Tone::Quiet, true)
+                                .clicked()
+                        {
                             commands.push(Command::AddFromClipboard);
                             close = true;
                         }
-                        if quiet_button(ui, "Cancel").clicked() {
+                        if pairing_panel::form_button(ui, tr("Cancel"), Tone::Quiet, true).clicked()
+                        {
                             close = true;
                         }
                     });
                 });
             }
             Dialog::Pairing { host, pin } => {
-                let name = view.hosts.get(*host).map_or(tr("the PC"), |h| h.display_name()).to_owned();
-                let pin = pin.clone();
+                let pc = view.hosts.get(*host);
+                let name = pc.map_or(tr("the PC"), |h| h.display_name());
+                let guide = pc
+                    .filter(|h| h.reach == Reach::Online)
+                    .and_then(|h| h.info.as_ref())
+                    .is_some_and(|info| {
+                        info.capabilities
+                            .has(nightjar_policy::http::Feature::PairingGuide)
+                    });
                 modal(ctx, "pairing", |ui| {
-                    let cancel = pairing_panel::waiting(ui, &name, &pin);
+                    let cancel = pairing_panel::waiting(ui, name, pin, guide, focus_first);
                     if focus_first {
                         cancel.request_focus();
                         focused = true;
@@ -261,8 +490,8 @@ impl Launcher {
             }
             Dialog::Message { title, body } => {
                 modal(ctx, "message", |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new(title.as_str()).font(semibold(text::SECTION)));
+                    dialog_width(ui, 440.0);
+                    dialog_title(ui, title.as_str());
                     ui.label(RichText::new(tr(body.as_str())).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
                         let r = primary_button(ui, "OK");
@@ -278,21 +507,38 @@ impl Launcher {
             }
             Dialog::WakeFailed { host, title, body } => {
                 let host = *host;
+                // A failed relay can be retried even without a local wake address.
+                // Recheck the target and its settings after the network round trip.
+                let target = view.hosts.get(host).filter(|pc| {
+                    pc.reach != Reach::Online && self.wake_enabled_for(Some(&pc.record))
+                });
                 modal(ctx, "wake-failed", |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new(title.as_str()).font(semibold(text::SECTION)));
-                    ui.add(egui::Label::new(RichText::new(body.as_str()).color(ON_SURFACE_VARIANT)).wrap());
+                    dialog_width(ui, 440.0);
+                    dialog_title(ui, title.as_str());
+                    ui.add(
+                        egui::Label::new(RichText::new(body.as_str()).color(ON_SURFACE_VARIANT))
+                            .wrap(),
+                    );
                     dialog_buttons(ui, |ui| {
-                        let retry = primary_button(ui, "Retry");
-                        if focus_first {
-                            retry.request_focus();
-                            focused = true;
-                        }
-                        if retry.clicked() {
-                            commands.push(Command::Wake(host));
-                            close = true;
-                        }
-                        let ok = quiet_button(ui, "OK");
+                        let ok = if let Some(pc) = target {
+                            let retry = primary_button(ui, "Retry");
+                            if focus_first {
+                                retry.request_focus();
+                                focused = true;
+                            }
+                            if clicked_for(&retry, (host, &pc.record.unique_id)) {
+                                commands.push(Command::Wake(host));
+                                close = true;
+                            }
+                            quiet_button(ui, "OK")
+                        } else {
+                            let ok = primary_button(ui, "OK");
+                            if focus_first {
+                                ok.request_focus();
+                                focused = true;
+                            }
+                            ok
+                        };
                         if ok.clicked() {
                             close = true;
                         }
@@ -302,13 +548,39 @@ impl Launcher {
             Dialog::ConfirmClose { host, name } => {
                 let (host, name) = (*host, name.clone());
                 modal(ctx, "confirm-close", |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new(tr("Quit the game on the PC?")).font(semibold(text::SECTION)));
-                    ui.label(RichText::new(trf("{} quits on the PC. Unsaved progress is lost.", &[&name])).color(ON_SURFACE_VARIANT));
+                    let target = quit_target(ui, view, host, None);
+                    dialog_width(ui, 440.0);
+                    dialog_title(ui, tr("Quit the game on the PC?"));
+                    ui.label(
+                        RichText::new(trf(
+                            "{} quits on the PC. Unsaved progress is lost.",
+                            &[&name],
+                        ))
+                        .color(ON_SURFACE_VARIANT),
+                    );
                     dialog_buttons(ui, |ui| {
                         let r = danger_button(ui, "Quit game");
                         if r.clicked() {
-                            commands.push(Command::CloseGame(host));
+                            let checked = target.and_then(|pc| {
+                                if !Source::of(pc).host_control {
+                                    return Err(tr("Turn on Host control for this device in the PC’s web UI to close games."));
+                                }
+                                // The native action closes whichever game is running. Recheck
+                                // the exact title and action, including live session ownership.
+                                let allowed = pc.library().is_some_and(|library| library.games.iter().any(|g| {
+                                    g.title == name && matches!(self.end_game_prompt(pc, GameTarget::Library {
+                                        app: g.app_id, favourite: false,
+                                    }), Some(Dialog::ConfirmClose { .. }))
+                                }));
+                                allowed.then_some(()).ok_or_else(|| tr("The PC runs another app now. Check the screen and try again."))
+                            });
+                            match checked {
+                                Ok(()) => commands.push(Command::CloseGame(host)),
+                                Err(why) => {
+                                    flow.next =
+                                        Some(action_failed(tr("Could not quit the game"), why))
+                                }
+                            }
                             close = true;
                         }
                         // Cancel has focus: two A presses must not lose the game's unsaved progress.
@@ -323,25 +595,60 @@ impl Launcher {
                     });
                 });
             }
-            Dialog::ConfirmQuit { host, start, running, resume, named } => {
-                let (host, start, running, resume, named) = (*host, start.clone(), running.clone(), *resume, *named);
+            Dialog::ConfirmQuit {
+                host,
+                start,
+                running,
+                resume,
+                named,
+            } => {
+                let (host, start, running, resume, named) =
+                    (*host, start.clone(), running.clone(), *resume, *named);
                 modal(ctx, "confirm-quit", |ui| {
-                    ui.set_width(440.0);
+                    let target = quit_target(ui, view, host, start.as_ref().map(|(id, _)| *id))
+                        .and_then(|pc| {
+                            if pc.running_app() != named
+                                || resume.is_some_and(|id| resume_target(pc) != Some(id))
+                            {
+                                Err(tr(
+                                    "The PC runs another app now. Check the screen and try again.",
+                                ))
+                            } else {
+                                Ok(())
+                            }
+                        });
+                    dialog_width(ui, 440.0);
                     let title = match &start {
                         Some((_, name)) => trf("Quit {} and start {}?", &[&running, &name]),
                         None => trf("Quit {}?", &[&running]),
                     };
-                    ui.label(RichText::new(title).font(semibold(text::SECTION)));
-                    ui.label(RichText::new(tr("Unsaved progress in the running game is lost.")).color(ON_SURFACE_VARIANT));
+                    dialog_title(ui, title);
+                    ui.label(
+                        RichText::new(tr("Unsaved progress in the running game is lost."))
+                            .color(ON_SURFACE_VARIANT),
+                    );
                     dialog_buttons(ui, |ui| {
-                        let r = danger_button(ui, if start.is_some() { en("Quit and start") } else { en("Quit game") });
+                        let r = danger_button(
+                            ui,
+                            if start.is_some() {
+                                en("Quit and start")
+                            } else {
+                                en("Quit game")
+                            },
+                        );
                         // The question starts on the safe choice (Resume, else Cancel), never on the
                         // button that closes the game.
                         if r.clicked() {
-                            commands.push(match start {
-                                Some((app, _)) => Command::QuitAndLaunch { host, app, named },
-                                None => Command::QuitApp { host, named },
-                            });
+                            match target {
+                                Ok(()) => commands.push(match start {
+                                    Some((app, _)) => Command::QuitAndLaunch { host, app, named },
+                                    None => Command::QuitApp { host, named },
+                                }),
+                                Err(why) => {
+                                    flow.next =
+                                        Some(action_failed(tr("Could not quit the game"), why))
+                                }
+                            }
                             close = true;
                         }
                         // Starting another game replaces the running one: carry on with it instead.
@@ -352,7 +659,19 @@ impl Launcher {
                                 focused = true;
                             }
                             if r.clicked() {
-                                commands.push(Command::Launch { host, app, resume: true });
+                                match target {
+                                    Ok(()) => commands.push(Command::Launch {
+                                        host,
+                                        app,
+                                        resume: true,
+                                    }),
+                                    Err(why) => {
+                                        flow.next = Some(action_failed(
+                                            tr("The stream could not start"),
+                                            why,
+                                        ))
+                                    }
+                                }
                                 close = true;
                             }
                         }
@@ -370,8 +689,8 @@ impl Launcher {
             Dialog::ConfirmUsbGiveBack { count } => {
                 let count = *count;
                 modal(ctx, "confirm-usb-give-back", |ui| {
-                    ui.set_width(440.0);
-                    ui.label(RichText::new(tr("Give USB devices back to Windows?")).font(semibold(text::SECTION)));
+                    dialog_width(ui, 440.0);
+                    dialog_title(ui, tr("Give USB devices back to Windows?"));
                     ui.label(RichText::new(trf("When Nightjar closed, it was still sharing USB devices through usbipd-win ({}). Windows asks for administrator rights to give them back to their own drivers. Not now leaves them shared; the Control Center’s USB devices section offers this again.", &[&count])).color(ON_SURFACE_VARIANT));
                     dialog_buttons(ui, |ui| {
                         let give = primary_button(ui, "Give back");

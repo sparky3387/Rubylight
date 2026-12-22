@@ -39,6 +39,10 @@ import com.limelight.ui.VideoScaling;
 
 import java.io.IOException;
 
+/**
+ * Offline demo stream activity playing bundled video samples with scripted metrics, overlays,
+ * on-screen controls, and stream menus.
+ */
 public final class DemoGameActivity extends Activity implements SurfaceHolder.Callback, PerfOverlayListener,
         StreamWindow {
     static volatile boolean forceH264;

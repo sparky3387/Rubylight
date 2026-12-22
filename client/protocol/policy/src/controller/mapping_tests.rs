@@ -257,7 +257,10 @@ fn button_map_connect_as_accepts_steam_and_rejects_unknown_values() {
 
     let unknown = ButtonMap::deserialize(Some("98:96,131072:5,131072:bad"));
     assert_eq!(unknown.connect_as, controller_type::UNKNOWN);
-    assert_eq!(unknown.mappings.get(&keycode::BUTTON_C), Some(&keycode::BUTTON_A));
+    assert_eq!(
+        unknown.mappings.get(&keycode::BUTTON_C),
+        Some(&keycode::BUTTON_A)
+    );
 }
 
 #[test]

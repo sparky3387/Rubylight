@@ -1,11 +1,12 @@
-//! Setup's 7.0 look: whether Windows is in dark app mode, best-effort dark
-//! mode opt-in and title bar, Per-Monitor-V2 DPI awareness and the brand
-//! icon task dialogs show. Everything here is best effort: a failure leaves
-//! Windows' default look and never stops setup.
+//! Setup's 8.0 look: whether Windows is in dark app mode, best-effort dark
+//! mode opt-in and title bar, Per-Monitor-V2 DPI awareness, DPI-matched brand
+//! icons (32/48/64 px at 100%/150%/200%), and the brand icon resource task
+//! dialogs show. Everything here is best effort: a failure leaves Windows'
+//! default look and never stops setup.
 use windows::{
     Win32::{
-        Foundation::{HMODULE, HWND},
-        Graphics::Dwm::{DWMWINDOWATTRIBUTE, DwmSetWindowAttribute},
+        Foundation::{HINSTANCE, HMODULE, HWND},
+        Graphics::Dwm::DWMWINDOWATTRIBUTE,
         System::{
             LibraryLoader::{
                 GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -14,6 +15,10 @@ use windows::{
                 HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
                 RegGetValueW,
             },
+        },
+        UI::WindowsAndMessaging::{
+            DestroyIcon, GetForegroundWindow, HICON, IMAGE_ICON, LR_DEFAULTCOLOR, LoadImageW,
+            SM_CXICON, SYSTEM_METRICS_INDEX,
         },
     },
     core::{BOOL, PCSTR, PCWSTR, s, w},
@@ -100,25 +105,126 @@ pub fn dark_mode() -> bool {
 /// 1809 to 1909.
 const DARK_TITLE_BAR: [DWMWINDOWATTRIBUTE; 2] = [DWMWINDOWATTRIBUTE(20), DWMWINDOWATTRIBUTE(19)];
 
-/// Give `window` a dark title bar when `dark`; ignored where Windows can't.
+/// Give `window` a dark or light title bar matching `dark`; ignored where Windows can't.
 pub fn title_bar(window: HWND, dark: bool) {
-    if !dark {
+    if window.is_invalid() {
         return;
     }
-    let on = BOOL::from(true);
+    type SetWindowAttribute = unsafe extern "system" fn(
+        HWND,
+        u32,
+        *const std::ffi::c_void,
+        u32,
+    ) -> windows::core::HRESULT;
+    // Load `dwmapi.dll` strictly from System32 so a planted DLL beside setup.exe in
+    // Downloads is never loaded elevated (dwmapi.dll is not a KnownDLL).
+    // SAFETY: `dwmapi.dll` is loaded from System32 and `DwmSetWindowAttribute` matches its Win32 ABI.
+    let set_attr: SetWindowAttribute = unsafe {
+        let Ok(dwmapi) = GetModuleHandleW(w!("dwmapi.dll"))
+            .or_else(|_| LoadLibraryExW(w!("dwmapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32))
+        else {
+            return;
+        };
+        let Some(proc) = GetProcAddress(dwmapi, s!("DwmSetWindowAttribute")) else {
+            return;
+        };
+        std::mem::transmute::<unsafe extern "system" fn() -> isize, SetWindowAttribute>(proc)
+    };
+    let on = BOOL::from(dark);
     for attribute in DARK_TITLE_BAR {
         // SAFETY: `on` is a BOOL that outlives the synchronous call; a window that is
         // gone or an attribute Windows does not know only fails.
         let set = unsafe {
-            DwmSetWindowAttribute(
+            set_attr(
                 window,
-                attribute,
+                attribute.0 as u32,
                 (&on as *const BOOL).cast(),
                 size_of::<BOOL>() as u32,
             )
         };
         if set.is_ok() {
             return;
+        }
+    }
+}
+
+/// DPI of `window` (Windows 10 1607+ `GetDpiForWindow`), or 96 when unavailable.
+pub fn dpi_for_window(window: HWND) -> u32 {
+    if window.is_invalid() {
+        return 96;
+    }
+    type GetDpiForWindow = unsafe extern "system" fn(HWND) -> u32;
+    // SAFETY: `user32.dll` stays loaded; `GetDpiForWindow` validates `window` and returns 0 on error.
+    unsafe {
+        if let Ok(user32) = GetModuleHandleW(w!("user32.dll"))
+            && let Some(proc) = GetProcAddress(user32, s!("GetDpiForWindow"))
+        {
+            let get_dpi =
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, GetDpiForWindow>(proc);
+            let dpi = get_dpi(window);
+            if dpi > 0 {
+                return dpi;
+            }
+        }
+    }
+    96
+}
+
+/// Best-effort DPI of the monitor where a new setup dialog will appear.
+pub fn active_dpi() -> u32 {
+    // SAFETY: `GetForegroundWindow` takes no pointers and may return an invalid HWND.
+    let fg = unsafe { GetForegroundWindow() };
+    dpi_for_window(fg)
+}
+
+/// Standard main icon pixel size at `dpi` (32 px at 100%, 48 px at 150%, 64 px at 200%).
+pub fn main_icon_size_for_dpi(dpi: u32) -> i32 {
+    let dpi = dpi.max(96);
+    type GetMetricsForDpi = unsafe extern "system" fn(SYSTEM_METRICS_INDEX, u32) -> i32;
+    // SAFETY: `user32.dll` stays loaded; `GetSystemMetricsForDpi` takes plain integers.
+    unsafe {
+        if let Ok(user32) = GetModuleHandleW(w!("user32.dll"))
+            && let Some(proc) = GetProcAddress(user32, s!("GetSystemMetricsForDpi"))
+        {
+            let get_metric =
+                std::mem::transmute::<unsafe extern "system" fn() -> isize, GetMetricsForDpi>(proc);
+            let size = get_metric(SM_CXICON, dpi);
+            if size > 0 {
+                return size;
+            }
+        }
+    }
+    ((32 * dpi + 48) / 96).max(32) as i32
+}
+
+/// Loads the executable's Rubylight brand icon at the native pixel size for `dpi`
+/// (32/48/64 px) so high-DPI task dialogs never upscale a 32 px icon.
+pub fn load_brand_icon(dpi: u32) -> Option<HICON> {
+    let module = module()?;
+    let size = main_icon_size_for_dpi(dpi);
+    // SAFETY: resource 1 of the running executable is read synchronously at `size`×`size`;
+    // the returned HICON is owned by the caller and freed via `destroy_icon`.
+    let handle = unsafe {
+        LoadImageW(
+            Some(HINSTANCE(module.0)),
+            BRAND_ICON,
+            IMAGE_ICON,
+            size,
+            size,
+            LR_DEFAULTCOLOR,
+        )
+    }
+    .ok()?;
+    let icon = HICON(handle.0);
+    (!icon.is_invalid()).then_some(icon)
+}
+
+/// Destroys an icon returned by [`load_brand_icon`].
+pub fn destroy_icon(icon: HICON) {
+    if !icon.is_invalid() {
+        // SAFETY: caller passes an owned HICON from `load_brand_icon` exactly once.
+        unsafe {
+            let _ = DestroyIcon(icon);
         }
     }
 }
@@ -164,5 +270,18 @@ mod tests {
         title_bar(HWND::default(), true);
         title_bar(HWND::default(), false);
         assert!(module().is_some());
+        assert!(active_dpi() >= 96);
+    }
+
+    #[test]
+    fn main_icon_size_scales_cleanly_across_100_150_and_200_percent_dpi() {
+        assert_eq!(main_icon_size_for_dpi(96), 32);
+        assert_eq!(main_icon_size_for_dpi(144), 48);
+        assert_eq!(main_icon_size_for_dpi(192), 64);
+        for dpi in [96, 144, 192] {
+            if let Some(icon) = load_brand_icon(dpi) {
+                destroy_icon(icon);
+            }
+        }
     }
 }

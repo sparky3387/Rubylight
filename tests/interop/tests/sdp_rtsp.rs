@@ -1,5 +1,4 @@
 //! SDP and RTSP handshake interop between Nightjar and butterpollo-core's RTSP/mic helpers.
-mod common;
 
 use butterpollo_crypto::crypto;
 use butterpollo_media_policy::rtsp as host_rtsp;
@@ -47,6 +46,7 @@ fn sdp_for(
         fec_gf16_offered: false,
         hires_pcm_offered: None,
         cipher_mask_offered: 0,
+        wifi_keepawake_offered: false,
     })
     .text
 }
@@ -656,4 +656,63 @@ fn encrypted_rtsp_handshake_with_the_host() {
 #[test]
 fn rtsp_handshake_negotiates_single_pkcs7_microphone_framing() {
     handshake_against(Some(core::array::from_fn(|i| i as u8 * 5 + 1)), true);
+}
+
+#[test]
+fn wifi_keepawake_negotiates_end_to_end_when_offered_and_opted_in() {
+    use butterpollo_media_policy::extensions::Offered;
+    use rubylight_protocol::wifi_keepawake;
+
+    let mut offered = Offered::NONE;
+    offered.wifi_keepawake = true;
+    let mut describe = host_rtsp::describe(0, 7, 1, true, false, false, false, false);
+    describe.push_str(&offered.describe_lines());
+    let info = DescribeInfo::parse(&describe);
+    assert!(info.wifi_keepawake);
+
+    let config = StreamConfig {
+        wifi_keepawake: true,
+        ..Default::default()
+    };
+    let sdp = generate(&SdpParams {
+        config: &config,
+        app_version: SUNSHINE,
+        address: "192.168.1.20".parse().unwrap(),
+        video_port: 47998,
+        negotiated_video_format: VIDEO_FORMAT_H264,
+        video_capabilities: config.video_capabilities,
+        encryption_supported: 7,
+        encryption_requested: 1,
+        mic_port: 0,
+        mic_single_pkcs7: false,
+        high_quality_surround_supported: true,
+        pyrowave_records_enabled: false,
+        hdr_format: 0,
+        hdr_formats_offered: 0,
+        audio_codec: 0,
+        audio_codecs_offered: 0,
+        audio_codec_accept: None,
+        video_fec_percentage: None,
+        max_video_packet: 0,
+        capture_timing: false,
+        host_control_messages: &[],
+        host_feature_flags: 0,
+        fec_gf16_offered: false,
+        hires_pcm_offered: None,
+        cipher_mask_offered: 0,
+        wifi_keepawake_offered: info.wifi_keepawake,
+    })
+    .text;
+    let negotiated = host_rtsp::Negotiated::from_sdp(sdp.as_bytes()).unwrap();
+    assert_eq!(
+        negotiated.wifi_keepawake_ms,
+        wifi_keepawake::DEFAULT_INTERVAL_MS
+    );
+    assert!(offered.check_announce(&negotiated).is_ok());
+    assert!(Offered::NONE.check_announce(&negotiated).is_err());
+
+    // Without host offer (or with opt-in disabled), the client never requests keep-awake.
+    let unoffered = sdp_for(&config, SUNSHINE, VIDEO_FORMAT_H264, 7, 0);
+    let negotiated_unoffered = host_rtsp::Negotiated::from_sdp(unoffered.as_bytes()).unwrap();
+    assert_eq!(negotiated_unoffered.wifi_keepawake_ms, 0);
 }

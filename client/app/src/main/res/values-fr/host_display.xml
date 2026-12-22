@@ -10,7 +10,6 @@
     <string name="host_display_extended_isolated">Étendu et séparé — le PC reste principal</string>
     <string name="host_display_extended_primary_isolated">Étendu et séparé — écran virtuel principal</string>
     <string name="host_display_physical">Écran physique (sans écran virtuel)</string>
-    <string name="host_display_saved">Choix d’affichage enregistré. Il s’applique à partir du prochain stream.</string>
     <string name="host_display_save">Enregistrer le mode d’affichage</string>
     <string name="host_display_explanation">Choisissez un mode et appuyez sur Enregistrer le mode d’affichage ; les changements s’appliquent au prochain flux.\n\nUtiliser le réglage du PC suit la configuration de l’hôte. Exclusif éteint les écrans physiques pendant le flux. Étendre laisse les écrans physiques allumés ; choisissez si l’écran virtuel ou l’écran du PC est principal (où s’ouvrent les jeux). Les modes séparés placent l’écran virtuel hors de portée du curseur. Écran physique diffuse votre moniteur directement.\n\nNécessite la prise en charge de l’hôte ; sur les autres PC, Écran virtuel contrôle ce comportement.</string>
     <string name="host_administration_menu">Ouvrir l’interface Web du PC</string>

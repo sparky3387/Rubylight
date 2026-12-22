@@ -2,4 +2,11 @@
 <resources>
     <string name="title_checkbox_audio_passthrough">Passthrough audio</string>
     <string name="summary_checkbox_audio_passthrough">Envoie Dolby natif ou PCM multicanal directement vers les TV, barres de son ou amplis compatibles. Dolby ajoute jusqu’à ~30 ms de délai ; nécessite la prise en charge du PC.</string>
+    <string name="title_list_audio_passthrough_format">Format du passthrough</string>
+    <string name="summary_list_audio_passthrough_format">Le mode automatique privilégie le PCM. Choisissez Dolby pour la stéréo ou le 5.1 à la prochaine session. Si ce format est indisponible, Opus sera utilisé.</string>
+    <string name="audio_passthrough_auto">Automatique</string>
+    <string name="audio_passthrough_ac3">Dolby Digital (AC3) uniquement</string>
+    <string name="audio_passthrough_eac3">Dolby Digital Plus (E-AC3) uniquement</string>
+    <string name="audio_passthrough_output_fallback">Cette sortie ou configuration des enceintes ne prend pas en charge %1$s. Opus sera utilisé.</string>
+    <string name="audio_passthrough_host_fallback">Le PC n’a pas confirmé %1$s. Opus sera utilisé.</string>
 </resources>

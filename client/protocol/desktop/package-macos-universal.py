@@ -2,9 +2,8 @@
 """Merge arm64 and x86_64 Nightjar.app bundles into a single Universal macOS .dmg.
 
 Combines shared Mach-O binaries (`Nightjar.app/Contents/MacOS/nightjar` and all linked dylibs)
-via `lipo -create`, preserves arm64-only runtime libraries (KosmicKrisp Vulkan driver/loader,
-PyroWave SDK, ICD manifest and license texts) so Intel Macs stay lean while Apple Silicon keeps
-KosmicKrisp PyroWave, re-signs the universal bundle inside out, and wraps `Nightjar.app` plus an
+via `lipo -create`, preserves the arm64-only PyroWave license and any optional Vulkan runtime,
+re-signs the universal bundle inside out, and wraps `Nightjar.app` plus an
 `/Applications` symlink into a compressed Finder `.dmg` using stock macOS `hdiutil`.
 
 The universal Mach-O merge structure and Info.plist provenance handling follow Moonlight V+ PC
@@ -25,7 +24,12 @@ import subprocess
 import sys
 import tempfile
 
+from macos_dmg import create_dmg
+
 REQUIRED_ARCHS = frozenset({"arm64", "x86_64"})
+# The USB helper beside Nightjar and the name it is signed under (package-macos.py).
+USB_HELPER = "nightjar-usb-helper"
+USB_HELPER_ID = "io.github.ramazankara.nightjar.usb-helper"
 MACH_MAGIC = frozenset(
     bytes.fromhex(magic)
     for magic in (
@@ -296,6 +300,11 @@ def merge_bundles(
             if frameworks.is_dir():
                 for dylib in sorted(frameworks.glob("*.dylib")):
                     run_cmd(["codesign", "--force", "--sign", sign_identity, str(dylib)])
+            # The USB helper is code of its own beside Nightjar, signed before the bundle as
+            # package-macos.py signs it: its installed copy runs as root on this signature.
+            helper = staged / "Contents" / "MacOS" / USB_HELPER
+            if helper.is_file():
+                run_cmd(["codesign", "--force", "--sign", sign_identity, "--identifier", USB_HELPER_ID, str(helper)])
             run_cmd(["codesign", "--force", "--sign", sign_identity, str(staged)])
             run_cmd(["codesign", "--verify", "--deep", "--strict", str(staged)])
 
@@ -307,60 +316,6 @@ def merge_bundles(
         "universal_macho": universal_macho,
         "arm64_only_macho": arm64_only_macho,
     }
-
-
-def create_dmg(
-    app: Path,
-    dmg_path: Path,
-    *,
-    volume_name: str = "Nightjar",
-    run_cmd=_default_run,
-    symlink_fn=os.symlink,
-    setfile_bin: Path | None = Path("/usr/bin/SetFile"),
-) -> Path:
-    """Packages `app` and an `/Applications` symlink into a compressed UDZO `.dmg` via `hdiutil`."""
-    if not app.is_dir() or not (app / "Contents/Info.plist").is_file():
-        raise ValueError(f"{app}: expected a valid macOS .app bundle")
-    dmg_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(dir=dmg_path.parent, prefix=".nightjar-dmg-") as temp:
-        stage = Path(temp) / "stage"
-        stage.mkdir()
-        staged_app = stage / app.name
-        # Use ditto on macOS to preserve resource forks/symlinks/code signatures cleanly.
-        run_cmd(["ditto", str(app), str(staged_app)])
-        symlink_fn("/Applications", stage / "Applications")
-
-        icns = app / "Contents/Resources/Nightjar.icns"
-        if icns.is_file():
-            shutil.copy2(icns, stage / ".VolumeIcon.icns")
-            if setfile_bin is not None and setfile_bin.is_file():
-                try:
-                    run_cmd([str(setfile_bin), "-a", "C", str(stage)])
-                except subprocess.CalledProcessError:
-                    pass
-
-        staged_dmg = Path(temp) / dmg_path.name
-        run_cmd(
-            [
-                "hdiutil",
-                "create",
-                "-volname",
-                volume_name,
-                "-srcfolder",
-                str(stage),
-                "-ov",
-                "-format",
-                "UDZO",
-                "-imagekey",
-                "zlib-level=9",
-                str(staged_dmg),
-            ]
-        )
-        run_cmd(["hdiutil", "verify", str(staged_dmg)])
-        if dmg_path.exists():
-            dmg_path.unlink()
-        staged_dmg.replace(dmg_path)
-    return dmg_path
 
 
 def main(argv: list[str] | None = None) -> None:

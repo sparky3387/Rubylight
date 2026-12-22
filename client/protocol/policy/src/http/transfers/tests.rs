@@ -327,10 +327,12 @@ fn long_names_keep_their_extension() {
     // Shortening must not recreate a Windows reserved device name.
     let reserved = format!("CON{}a.txt", " ".repeat(197));
     let name = upload_name(&reserved);
-    assert!(name.starts_with("_CON"), "expected _CON prefix, got {name:?}");
+    assert!(
+        name.starts_with("_CON"),
+        "expected _CON prefix, got {name:?}"
+    );
     assert!(name.encode_utf16().count() <= MAX_NAME_UNITS);
 }
-
 
 #[test]
 fn the_partial_file_sits_beside_the_destination() {

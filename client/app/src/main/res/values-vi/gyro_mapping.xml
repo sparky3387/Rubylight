@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 và Vader 4 Pro (chế độ Switch)</string>
     <string name="gyro_choice_custom">%1$s (tùy chỉnh)</string>
     <string name="gyro_choice_new">Hồ sơ tùy chỉnh mới…</string>
-    <string name="gyro_mapping_saved">Đã lưu. Áp dụng từ stream tiếp theo.</string>
     <string name="gyro_profiles_title">Hồ sơ tùy chỉnh</string>
     <string name="gyro_profile_new">Hồ sơ mới…</string>
     <string name="gyro_profile_edit">Sửa</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">Bản sao của %1$s</string>
     <string name="gyro_profile_delete_title">Xóa hồ sơ này?</string>
     <string name="gyro_profile_delete_message">Tay cầm dùng %1$s sẽ quay lại Mặc định.</string>
-    <string name="gyro_profile_deleted">Đã xóa hồ sơ</string>
     <string name="gyro_profile_create_title">Hồ sơ con quay mới</string>
     <string name="gyro_profile_edit_title">Sửa hồ sơ con quay</string>
     <string name="gyro_profile_help">Với mỗi hướng mà trò chơi đọc, hãy chọn trục tay cầm điều khiển hướng đó và đảo lại nếu nó đi sai chiều. Dùng mỗi trục một lần. Các độ nhạy tăng hoặc giảm tốc độ ngắm bằng chuyển động.</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">Đảo chiều</string>
     <string name="gyro_profile_horizontal">Độ nhạy trái và phải</string>
     <string name="gyro_profile_vertical">Độ nhạy lên và xuống</string>
-    <string name="gyro_profile_saved">Đã lưu hồ sơ. Áp dụng từ stream tiếp theo.</string>
 
     <!-- Cài đặt › Nâng cao › Chẩn đoán › Hiện các giá trị chuyển động (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">Hiện các giá trị chuyển động</string>

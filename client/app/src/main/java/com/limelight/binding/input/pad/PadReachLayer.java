@@ -77,7 +77,7 @@ final class PadReachLayer extends View {
         int pointer = event.getPointerId(index);
         targets.put(pointer, target);
         float localX = x - target.getLeft(), localY = y - target.getTop();
-        if (target.control.shape == PadLayout.Shape.TOUCHPAD) {
+        if (target.control.shape == PadLayout.Shape.TOUCHPAD || target.isDragAim()) {
             target.down(pointer, localX, localY, event.getEventTime());
             return;
         }
@@ -93,13 +93,14 @@ final class PadReachLayer extends View {
         PadControlView target = targets.get(pointer);
         if (target == null) return;
         float dx = getLeft() - target.getLeft(), dy = getTop() - target.getTop();
-        if (target.control.shape == PadLayout.Shape.TOUCHPAD) {
-            // As on the box: the historical samples carry their own times, so the pointer's speed stays smooth.
+        if (target.control.shape == PadLayout.Shape.TOUCHPAD || target.isDragAim()) {
+            // As on the box: historical samples carry their own times so pointer/camera speed stays smooth.
             for (int history = 0; history < event.getHistorySize(); history++) {
                 target.move(pointer, event.getHistoricalX(index, history) + dx, event.getHistoricalY(index, history) + dy,
-                        PadControlView.eventTimeNs(event, history));
+                        PadControlView.eventTimeNs(event, history), true);
             }
-            target.move(pointer, event.getX(index) + dx, event.getY(index) + dy, PadControlView.eventTimeNs(event, -1));
+            target.move(pointer, event.getX(index) + dx, event.getY(index) + dy,
+                    PadControlView.eventTimeNs(event, -1), false);
             return;
         }
         float x = event.getX(index) + dx, y = event.getY(index) + dy;

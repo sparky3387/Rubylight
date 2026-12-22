@@ -1,6 +1,6 @@
-export function reason(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+import { errorMessage } from '../../lib/errors';
+
+export { errorMessage as reason };
 
 export function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

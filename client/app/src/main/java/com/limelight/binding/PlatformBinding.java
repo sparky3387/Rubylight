@@ -7,6 +7,10 @@ import com.limelight.binding.crypto.AndroidCryptoProvider;
 import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.http.LimelightCryptoProvider;
 
+/**
+ * Platform factory supplying Android-specific implementations such as
+ * {@link LimelightCryptoProvider}.
+ */
 public class PlatformBinding {
     public static LimelightCryptoProvider getCryptoProvider(Context c) {
         return new AndroidCryptoProvider(c);

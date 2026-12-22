@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- At the standard 960 x 540dp there is room above and below the artwork. -->
+    <dimen name="tile_pad_top">20dp</dimen>
+    <dimen name="tile_pad_bottom">@dimen/space_l</dimen>
+    <dimen name="tile_name_top">14dp</dimen>
+    <integer name="tile_name_lines">2</integer>
+    <dimen name="pcs_hero_title">34sp</dimen>
+</resources>

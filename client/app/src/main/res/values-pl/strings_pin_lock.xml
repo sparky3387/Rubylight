@@ -23,13 +23,16 @@
     <string name="pin_pcs_empty">Nie dodano jeszcze żadnych komputerów.</string>
     <string name="pin_grace_title">Zapytaj ponownie po</string>
     <string name="pin_grace_always">Za każdym razem po wyjściu z Nightjar</string>
-    <string name="pin_grace_minutes">%d min</string>
+    <plurals name="pin_grace_minutes">
+        <item quantity="one">%d min</item>
+        <item quantity="few">%d min</item>
+        <item quantity="many">%d min</item>
+        <item quantity="other">%d min</item>
+    </plurals>
     <string name="pin_grace_hour">1 godzina</string>
     <string name="pin_remove_title">Usunąć PIN?</string>
     <string name="pin_remove_message">Nightjar przestanie prosić o PIN.</string>
     <string name="pin_footer">Jeśli zapomnisz PIN-u, możesz go zresetować tylko przez wyczyszczenie danych aplikacji Nightjar w ustawieniach Androida. To usuwa też sparowane komputery, więc trzeba będzie sparować je ponownie.</string>
-    <string name="pin_saved">Zapisano PIN</string>
-    <string name="pin_removed">Usunięto PIN</string>
     <string name="pin_title_app">Nightjar jest zablokowany</string>
     <string name="pin_title_enter">Podaj PIN</string>
     <string name="pin_title_choose">Wybierz PIN</string>
@@ -53,4 +56,9 @@
     <string name="pin_dots_description">Wpisano cyfr: %1$d z %2$d</string>
     <string name="pin_pcs_none_off">Nie wybrano żadnych komputerów; blokada została wyłączona.</string>
     <string name="pin_save_failed">Nie udało się zapisać kodu PIN. Spróbuj ponownie.</string>
+    <string name="pin_hint">Góra i Dół wybierają rząd. Lewo, OK i Prawo naciskają jego klawisze.</string>
+    <string name="pin_row_1">Rząd 1: 1, 2, 3</string>
+    <string name="pin_row_2">Rząd 2: 4, 5, 6</string>
+    <string name="pin_row_3">Rząd 3: 7, 8, 9</string>
+    <string name="pin_row_4">Rząd 4: Usuń, 0, Potwierdź</string>
 </resources>

@@ -1,18 +1,13 @@
 // Optional Playwright runtime, with every API request isolated from a real host.
 const assert = require('node:assert/strict');
 const { before, after, test } = require('node:test');
-const { warmUp } = require('./browser-warmup.cjs');
+const { startViteServer, warmUp } = require('./browser-warmup.cjs');
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || 'playwright');
 const path = require('node:path');
 
 let server, browser, base;
 before(async () => {
-  const { createServer } = await import('vite');
-  const { svelte } = await import('@sveltejs/vite-plugin-svelte');
-  server = await createServer({ root: __dirname, configFile: false, plugins: [svelte()],
-    server: { host: '127.0.0.1', port: 0, hmr: false } });
-  await server.listen();
-  base = `http://127.0.0.1:${server.httpServer.address().port}`;
+  ({ server, base } = await startViteServer(__dirname));
   browser = await chromium.launch({ headless: true,
     ...(process.env.CHROMIUM_EXECUTABLE ? { executablePath: process.env.CHROMIUM_EXECUTABLE } : {}) });
   await warmUp(browser, base, ['/', '/library', '/troubleshoot']);
@@ -111,6 +106,7 @@ test('Troubleshoot panels recover failed loads without reloading the console', a
   }
   // Updates and wake are on the Settings home; signed-in browsers in All settings › Advanced.
   await page.goto(base + '/settings');
+  await page.locator('summary', { hasText: 'Wake & updates' }).click();
   for (const what of ['the update status', 'the wake status']) {
     const retry = page.getByRole('button', { name: `Retry ${what}`, exact: true });
     await retry.click();
@@ -212,7 +208,7 @@ test('pairing that is off can be turned on from Devices with the Settings call',
   await page.goto(base + '/devices');
   await page.getByText('Pairing is turned off', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Allow pairing', exact: true }).click();
-  await page.getByText('Waiting for a device.', { exact: false }).waitFor();
+  await page.getByText('Waiting for a request', { exact: true }).waitFor();
   assert.deepEqual(writes.filter(write => write.path === '/api/config').map(write => write.body), [{ enable_pairing: true }]);
 });
 
@@ -234,8 +230,9 @@ test('a device action locks other device actions until completion', async t => {
   for (const name of ['Unpair all', 'Unpair First device', 'Settings First device', 'Unpair Second device', 'Settings Second device']) {
     assert.equal(await page.getByRole('button', { name, exact: true, includeHidden: true }).isDisabled(), true);
   }
+  const refreshed = page.waitForResponse(response => response.url().endsWith('/api/clients/list'));
   held.resolve();
-  await page.getByText('Disconnected First device.', { exact: true }).waitFor();
+  await refreshed;
   await page.getByRole('button', { name: 'Settings Second device', exact: true }).click();
   await page.getByRole('form', { name: 'Edit Second device', exact: true }).waitFor();
   assert.equal(writes.filter(write => write.path === '/api/clients/disconnect').length, 1);
@@ -244,11 +241,13 @@ test('a device action locks other device actions until completion', async t => {
 test('a host that stops answering cannot keep the device actions locked', async t => {
   const held = deferred();
   t.after(() => held.resolve());
+  const refreshing = deferred();
   let disconnected = false;
   const { page } = await fixture(t, async (route, url) => {
     if (url.pathname === '/api/clients/disconnect') disconnected = true;
     if (url.pathname !== '/api/clients/list' || !disconnected) return false;
     // The refresh after the action never gets an answer.
+    refreshing.resolve();
     await held.promise;
     await route.fulfill({ json: { status: true, clients: [] } }).catch(() => {});
     return true;
@@ -258,7 +257,7 @@ test('a host that stops answering cannot keep the device actions locked', async 
   await deviceActions(page);
   await page.getByRole('button', { name: 'Disconnect First device', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Disconnect', exact: true }).click();
-  await page.getByText('Disconnected First device.', { exact: true }).waitFor();
+  await refreshing.promise;
   const unpair = page.getByRole('button', { name: 'Unpair Second device', exact: true, includeHidden: true });
   assert.equal(await unpair.isDisabled(), true);
   await page.clock.runFor(21_000);
@@ -281,7 +280,7 @@ test('the global close-on-disconnect default saves and survives a reload', async
   const messages = [];
   page.on('console', message => { if (['error', 'warning'].includes(message.type())) messages.push(message.text()); });
   t.after(() => assert.deepEqual(messages, []));
-  const label = 'Close the app when the last device disconnects';
+  const label = 'Close app on disconnect';
   await page.goto(base + '/settings/games');
   const toggle = page.getByRole('switch', { name: label, exact: true });
   await toggle.waitFor();
@@ -293,7 +292,7 @@ test('the global close-on-disconnect default saves and survives a reload', async
   await page.reload();
   await toggle.waitFor();
   assert.equal(await toggle.isChecked(), true);
-  assert.equal(await page.title(), 'Rubylight');
+  assert.equal(await page.title(), 'All settings · Rubylight');
   assert.equal(page.url(), base + '/settings/games');
   if (process.env.BUTTERPOLLO_TEST_ARTIFACTS) {
     await page.screenshot({ path: path.join(process.env.BUTTERPOLLO_TEST_ARTIFACTS, 'disconnect-global-desktop.png') });
@@ -321,7 +320,7 @@ test('app disconnect overrides preserve explicit Off and can return to inheritan
   t.after(() => assert.deepEqual(messages, []));
   await page.goto(base + '/library/one');
   await page.locator('summary', { hasText: /^Behavior/ }).click();
-  const select = page.getByLabel('Close the app when the last device disconnects', { exact: true });
+  const select = page.getByLabel('Close app on disconnect', { exact: true });
   await select.waitFor();
   assert.equal(await select.inputValue(), '');
   await select.scrollIntoViewIfNeeded();
@@ -368,12 +367,18 @@ test('an app launch that waits on preparation commands is not cut short by the r
   });
   await page.clock.install();
   await page.goto(base + '/library/one');
-  await page.getByRole('button', { name: 'Launch on PC', exact: true }).click();
+  const launch = page.getByRole('button', { name: 'Launch on PC', exact: true });
+  await launch.click();
   await started.promise;
-  // Each preparation command may run for two minutes.
+  // Each preparation command may run for two minutes. The request must still be
+  // pending here, then finish with the successful response and unlock Launch.
   await page.clock.runFor(3 * 60_000);
+  assert.equal(await launch.getAttribute('aria-busy'), 'true');
+  const launched = page.waitForResponse(response => response.url().endsWith('/api/apps/launch'));
   held.resolve();
-  await page.getByText('Started One.', { exact: true }).waitFor();
+  assert.equal((await launched).ok(), true);
+  await page.waitForFunction(() => !document.querySelector('main button[aria-busy="true"]'));
+  assert.equal(await launch.isEnabled(), true);
 });
 
 test('saving a device keeps its editor open and blocks conflicting actions', async t => {
@@ -504,18 +509,19 @@ test('a rejected PIN removes the expired request at once instead of on the next 
 test('the Settings home shows the main settings as outcomes, saves only changed keys and finds every setting', async t => {
   const { page, writes } = await fixture(t);
   await page.goto(base + '/settings');
-  await page.getByRole('heading', { name: 'Settings', exact: true, level: 1 }).waitFor();
+  await page.getByRole('heading', { name: 'Blanket host defaults', exact: true, level: 1 }).waitFor();
   assert.deepEqual(await page.locator('main').getByRole('heading', { level: 2 }).allInnerTexts(),
-    ['This PC', 'Picture', 'Sound & controls', 'Games']);
+    ['General', 'Picture', 'Audio', 'Network & access']);
   await page.locator('[data-setting="sunshine_name"]').waitFor();
-  assert.equal(await page.locator('main [data-setting]').count(), 9);
-  // Wake is one row; its detail, sign-in and pairing are in All settings.
-  await page.locator('[data-wake]').waitFor();
-  assert.equal(await page.locator('main [data-setting="enable_pairing"]').count(), 0);
+  assert.equal(await page.locator('main [data-setting]:visible').count(), 6);
+  assert.equal(await page.locator('[data-wake]').isVisible(), false);
+  assert.equal(await page.locator('main [data-setting="enable_pairing"]').isVisible(), true);
   assert.equal(await page.getByRole('heading', { name: 'Sign-in and security' }).count(), 0);
-  // Each section links to its All settings tab.
-  assert.equal(await page.getByRole('link', { name: 'More settings for Picture', exact: true }).getAttribute('href'), '/settings/picture');
-  const monitors = page.getByLabel('While streaming, your monitors', { exact: true });
+  await page.locator('summary', { hasText: 'Advanced settings' }).click();
+  assert.equal(await page.getByRole('link', { name: 'Video encoder', exact: true }).getAttribute('href'), '/settings/picture?setting=encoder');
+  await page.locator('summary', { hasText: 'Wake & updates' }).click();
+  await page.locator('[data-wake]').waitFor();
+  const monitors = page.getByLabel('Monitors while streaming', { exact: true });
   assert.deepEqual(await monitors.locator('option').allInnerTexts(), ['Turn off', 'Stay on']);
   await monitors.selectOption('extended');
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
@@ -523,7 +529,7 @@ test('the Settings home shows the main settings as outcomes, saves only changed 
   assert.deepEqual(writes, [{ path: '/api/config', body: { virtual_display_layout: 'extended' } }]);
   // Search covers every key and opens it in All settings, its folded group open.
   await page.getByRole('searchbox', { name: 'Search all settings' }).fill('phase_lock');
-  await page.getByRole('link', { name: /Phase lock/ }).click();
+  await page.getByRole('link', { name: /Display phase lock/ }).click();
   await page.waitForURL(base + '/settings/picture?setting=phase_lock');
   const fold = page.locator('details.disclosure', { has: page.locator(':scope > summary', { hasText: 'Frame pacing' }) });
   assert.equal(await fold.evaluate(node => node.open), true);
@@ -539,7 +545,7 @@ test('Troubleshoot is grouped into sections and every destructive action looks a
   await page.goto(base + '/troubleshoot');
   await page.getByRole('button', { name: 'Restore saved layout', exact: true }).waitFor();
   assert.deepEqual(await page.locator('main').getByRole('heading', { level: 2 }).allInnerTexts(),
-    ['Rubylight', 'Displays and Windows session', 'Co-op', 'Crash reports']);
+    ['Rubylight', 'Displays and Windows session', 'USB and controllers', 'Co-op', 'Crash reports', 'Settings backup']);
   for (const [name, title, confirmName] of [
     ['Quit', 'Quit Rubylight?', 'Quit'],
     ['Delete saved layout', 'Delete the saved layout?', 'Delete'],
@@ -599,7 +605,6 @@ test('Wake-on-LAN changes apply in one click, exactly as listed, and a stale lis
   await panel.getByText(now[1], { exact: true }).waitFor();
   await panel.getByText('Also turn off Fast Startup', { exact: true }).click();
   await apply.click();
-  await page.getByText('Wake-on-LAN changes applied.', { exact: true }).waitFor();
   await panel.getByText(/Applied 2 changes just now\.\s+Restarted: Realtek PCIe GbE\./).waitFor();
   // What the administrator saw, the first time and after checking again.
   assert.deepEqual(writes.map(write => write.body), [
@@ -652,6 +657,7 @@ test('an update action spins only its own button, and update settings open insid
     return true;
   });
   await page.goto(base + '/settings');
+  await page.locator('summary', { hasText: 'Wake & updates' }).click();
   const install = page.getByRole('button', { name: 'Install when idle', exact: true });
   await install.click();
   await started.promise;
@@ -678,6 +684,7 @@ test('an update that setup refused shows setup\'s reason once', async t => {
     return true;
   });
   await page.goto(base + '/settings');
+  await page.locator('summary', { hasText: 'Wake & updates' }).click();
   const panel = page.locator('section', { has: page.getByRole('heading', { name: 'Updates', exact: true }) });
   const shown = panel.getByText(reason, { exact: true });
   await shown.waitFor();
@@ -746,16 +753,22 @@ test('API tokens can select every offered permission beyond 64 paths, clear and 
   const consoleErrors = [];
   page.on('console', message => { if (['error', 'warning'].includes(message.type())) consoleErrors.push(message.text()); });
   await page.goto(base + '/tokens');
-  const all = page.getByRole('button', { name: 'Select all permissions', exact: true });
+  const all = page.getByRole('button', { name: 'Select all shown', exact: true });
   const clear = page.getByRole('button', { name: 'Clear selection', exact: true });
   const create = page.getByRole('button', { name: 'Create token', exact: true });
   await all.waitFor();
   assert.equal(await create.isDisabled(), true);
-  await page.getByRole('searchbox', { name: 'Search API paths' }).fill('/api/fixture/79');
+  await page.getByRole('searchbox', { name: 'Search what a token can do' }).fill('/api/fixture/79');
   assert.equal(await page.getByRole('checkbox').count(), 2);
   await all.click();
-  await page.getByText('160 permissions on 80 paths', { exact: true }).waitFor();
+  // Select-all-shown stops at the search filter: hidden paths stay unselected.
+  await page.getByText('2 permissions on 1 path', { exact: true }).waitFor();
   assert.equal(await create.isEnabled(), true);
+  assert.equal(await all.isDisabled(), true);
+  await page.getByRole('searchbox', { name: 'Search what a token can do' }).fill('');
+  assert.equal(await all.isEnabled(), true);
+  await all.click();
+  await page.getByText('160 permissions on 80 paths', { exact: true }).waitFor();
   assert.equal(await all.isDisabled(), true);
   await clear.click();
   assert.equal(await create.isDisabled(), true);
@@ -773,9 +786,9 @@ test('API tokens can select every offered permission beyond 64 paths, clear and 
     await page.screenshot({ path: path.join(process.env.BUTTERPOLLO_TEST_ARTIFACTS, 'token-all-mobile.png'), fullPage: true });
   }
   await create.click();
-  await page.getByLabel('New token', { exact: true }).waitFor();
+  await page.locator('code[aria-label="New token"]').waitFor();
   assert.deepEqual(writes, [{ path: '/api/token', body: { scopes: routes } }]);
-  assert.equal(await page.title(), 'Rubylight');
+  assert.equal(await page.title(), 'API tokens · Rubylight');
   assert.equal(await page.locator('vite-error-overlay').count(), 0);
   assert.deepEqual(consoleErrors, []);
 });
@@ -787,9 +800,9 @@ test('deleting an app with unsaved edits returns to the library without a second
   await page.getByRole('button', { name: 'Delete', exact: true }).click();
   await page.getByRole('dialog').getByRole('button', { name: 'Delete', exact: true }).click();
   await page.waitForURL(base + '/library');
-  await page.getByText('Deleted One.', { exact: true }).waitFor();
+  await page.getByRole('heading', { name: 'Games', exact: true, level: 1 }).waitFor();
   assert.equal(await page.getByRole('dialog').isVisible(), false);
-  assert.equal(writes.filter(write => write.path.startsWith('/api/apps/') && write.path !== '/api/apps/reorder').length, 1);
+  assert.deepEqual(writes.filter(write => write.path.startsWith('/api/apps/')).map(write => write.path), ['/api/apps/one']);
 });
 
 test('a long list of signed-in browsers starts short, with this browser first', async t => {
@@ -893,8 +906,8 @@ test('a host with no token paths says so instead of a search with no words, and 
   assert.doesNotMatch(await create.getAttribute('class'), /\bprimary\b/);
   await page.getByRole('checkbox', { name: 'GET /api/apps', exact: true }).check();
   assert.match(await create.getAttribute('class'), /\bprimary\b/);
-  await page.getByPlaceholder('Search API paths').fill('zzz');
-  await page.getByText('No API paths match “zzz”. Search looks at paths and methods.', { exact: true }).waitFor();
+  await page.getByPlaceholder(/Search — for example games/).fill('zzz');
+  await page.getByText('No API paths match “zzz”. Search looks at names, groups, paths and methods.', { exact: true }).waitFor();
 });
 
 test('Return to console is offered only when Windows allows it, and the reason shows when it does not', async t => {
@@ -988,11 +1001,14 @@ test('Ctrl+K finds a game, a device and an action from any page, and the old Hel
   await search.fill('sync games');
   await page.keyboard.press('Enter');
   await page.getByText('Nothing new: your library already has every game.').first().waitFor();
-  assert.deepEqual(writes.map(write => write.path).filter(path => path.endsWith('sync')).sort(), ['/api/library/sync', '/api/steam/force_sync']);
+  assert.deepEqual(writes.map(write => write.path).filter(path => path.endsWith('sync')).sort(), ['/api/library/sync']);
   assert.equal(new URL(page.url()).pathname, '/devices');
   // On a phone the button keeps a 44 px target and the dialog fits.
   await page.setViewportSize({ width: 390, height: 844 });
-  const button = await page.getByRole('button', { name: 'Search', exact: true }).boundingBox();
+  // The compact header mounts its own button after the viewport change.
+  const phoneSearch = page.locator('aside').getByRole('button', { name: 'Search', exact: true });
+  await phoneSearch.waitFor();
+  const button = await phoneSearch.boundingBox();
   assert.ok(button.width >= 44 && button.height >= 44, JSON.stringify(button));
   await page.keyboard.press('Control+k');
   await search.fill('a');

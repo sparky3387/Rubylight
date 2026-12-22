@@ -172,6 +172,7 @@ async fn a_connection_task_that_panics_or_is_aborted_frees_its_slots() {
         let (request_id, entered) = clients.begin_pairing(h, "4321", "TV", ip);
         state.pairing = Some(Pairing {
             request_id,
+            sealed_to: None,
             entered,
             deadline: tokio::time::Instant::now() + Duration::from_secs(60),
         });
@@ -204,6 +205,155 @@ async fn a_connection_task_that_panics_or_is_aborted_frees_its_slots() {
     // The peer has its whole share again.
     let held: Vec<_> = (0..4).map(|_| clients.open(ip).unwrap()).collect();
     assert_eq!(held.len(), 4);
+}
+
+#[tokio::test]
+async fn pairing_over_plain_ws_from_the_network_is_refused_before_a_pin_is_asked() {
+    let f = Fixture::new();
+    let h = f.host.clone();
+    let clients = crate::WebRtcRuntime::for_host(&h).clients;
+    let request = r#"{"version":2,"type":"request-pairing","pin":"4321","clientName":"TV"}"#;
+    // A plain-`ws://` connection from a LAN device: the `paired` reply would carry
+    // the new long-term secret in the clear, so the request is refused at once and
+    // no PIN request (or console prompt) is created.
+    let peer = Peer {
+        address: ([192, 168, 1, 9], 5000).into(),
+        local: ([192, 168, 1, 2], 8000).into(),
+        this_pc: false,
+        opened: Opened::PlainApp,
+    };
+    let Registered {
+        id,
+        closed: _closed,
+    } = clients.open(peer.address.ip()).unwrap();
+    let mut state = Connection::new(h.clone(), clients.clone(), Limits::default(), peer, id);
+    let mut out = Vec::new();
+    state.handle(request, &mut out).await;
+    assert!(state.pairing.is_none(), "{out:?}");
+    assert!(h.pins.lock().unwrap().is_empty());
+    assert!(matches!(
+        out.as_slice(),
+        [ServerMessage::Error {
+            request_type,
+            code: butterpollo_session::webrtc::protocol::ErrorCode::PairingFailed,
+            ..
+        }] if request_type == "request-pairing"
+    ));
+    drop(state);
+    // The same connection from this PC over loopback never crosses a network, so
+    // its pairing still starts and waits for the PIN.
+    let peer = Peer {
+        address: ([127, 0, 0, 1], 5000).into(),
+        local: ([127, 0, 0, 1], 8000).into(),
+        this_pc: true,
+        opened: Opened::PlainApp,
+    };
+    let Registered {
+        id,
+        closed: _closed,
+    } = clients.open(peer.address.ip()).unwrap();
+    let mut state = Connection::new(h.clone(), clients.clone(), Limits::default(), peer, id);
+    let mut out = Vec::new();
+    state.handle(request, &mut out).await;
+    assert!(state.pairing.is_some(), "{out:?}");
+    assert!(out.is_empty(), "{out:?}");
+}
+
+#[tokio::test]
+async fn pairing_with_an_ephemeral_key_seals_the_secret_over_plain_ws() {
+    let f = Fixture::new();
+    let h = f.host.clone();
+    let clients = crate::WebRtcRuntime::for_host(&h).clients;
+    let client_key = butterpollo_crypto::pairing_seal::PairingEphemeralKey::generate().unwrap();
+    let request = format!(
+        r#"{{"version":2,"type":"request-pairing","pin":"4321","clientName":"TV","pairingPublicKey":"{}"}}"#,
+        client_key.public_key_hex().unwrap()
+    );
+    // A plain-`ws://` connection from a LAN device, but with an ephemeral key:
+    // pairing starts, and the reply carries the secret only sealed to it.
+    let peer = Peer {
+        address: ([192, 168, 1, 9], 5000).into(),
+        local: ([192, 168, 1, 2], 8000).into(),
+        this_pc: false,
+        opened: Opened::PlainApp,
+    };
+    let Registered {
+        id,
+        closed: _closed,
+    } = clients.open(peer.address.ip()).unwrap();
+    let mut state = Connection::new(h.clone(), clients.clone(), Limits::default(), peer, id);
+    let mut out = Vec::new();
+    state.handle(&request, &mut out).await;
+    assert!(state.pairing.is_some(), "{out:?}");
+    assert!(out.is_empty(), "{out:?}");
+    let nonce = state.challenge.nonce().unwrap().to_owned();
+    let outcome = Outcome::Entered(Ok(("4321".into(), "TV".into(), None, None)));
+    state.finish_pairing(outcome, &mut out).await;
+    assert!(state.client.is_some(), "{out:?}");
+    let paired = out
+        .iter()
+        .find(|m| matches!(m, ServerMessage::Paired { .. }));
+    let Some(ServerMessage::Paired {
+        client_id,
+        client_secret,
+        paired_sealed: Some(blob),
+    }) = paired
+    else {
+        panic!("expected a sealed paired reply, got {out:?}");
+    };
+    assert_eq!(*client_secret, None, "no secret in the clear");
+    // Another ephemeral key cannot open it; the client's own can.
+    let other = butterpollo_crypto::pairing_seal::PairingEphemeralKey::generate().unwrap();
+    assert!(other.unseal_paired(client_id, &nonce, blob).is_none());
+    let opened = client_key
+        .unseal_paired(client_id, &nonce, blob)
+        .expect("the client's ephemeral key opens its sealed reply");
+    assert_eq!(opened.client_id, *client_id);
+    assert_eq!(opened.secret.len(), 64);
+    assert!(
+        !paired.unwrap().to_json().contains(&opened.secret),
+        "the wire form must not carry the secret it sealed"
+    );
+}
+
+#[tokio::test]
+async fn pairing_with_a_garbage_ephemeral_key_is_refused_before_a_pin_is_asked() {
+    let f = Fixture::new();
+    let h = f.host.clone();
+    let clients = crate::WebRtcRuntime::for_host(&h).clients;
+    // Well-shaped hex, but 0x04 followed by zeroes is not a curve point, so
+    // no reply could ever be sealed to it.
+    let garbage_key = format!("04{}", "00".repeat(64));
+    let request = format!(
+        r#"{{"version":2,"type":"request-pairing","pin":"4321","clientName":"TV","pairingPublicKey":"{}"}}"#,
+        garbage_key
+    );
+    let peer = Peer {
+        address: ([192, 168, 1, 9], 5000).into(),
+        local: ([192, 168, 1, 2], 8000).into(),
+        this_pc: false,
+        opened: Opened::PlainApp,
+    };
+    let Registered {
+        id,
+        closed: _closed,
+    } = clients.open(peer.address.ip()).unwrap();
+    let mut state = Connection::new(h.clone(), clients.clone(), Limits::default(), peer, id);
+    let mut out = Vec::new();
+    state.handle(&request, &mut out).await;
+    assert!(state.pairing.is_none(), "{out:?}");
+    assert!(h.pins.lock().unwrap().is_empty());
+    assert!(
+        matches!(
+            out.as_slice(),
+            [ServerMessage::Error {
+                request_type,
+                code: butterpollo_session::webrtc::protocol::ErrorCode::InvalidMessage,
+                message,
+            }] if request_type == "request-pairing" && message.contains("pairingPublicKey")
+        ),
+        "{out:?}"
+    );
 }
 
 #[tokio::test]

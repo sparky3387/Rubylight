@@ -1,26 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="280" height="56" viewBox="0 0 280 56" role="img" aria-label="Download for Windows — 64-bit installer · Windows 10 &amp; 11">
-  <defs>
-    <linearGradient id="rubyBtn" x1="0" y1="0" x2="0" y2="56" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#DA2452"/>
-      <stop offset="0.48" stop-color="#CE1E49"/>
-      <stop offset="1" stop-color="#A61439"/>
-    </linearGradient>
-    <radialGradient id="topSheen" cx="80" cy="0" r="190" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.18"/>
-      <stop offset="0.6" stop-color="#FFFFFF" stop-opacity="0.04"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
-    </radialGradient>
-  </defs>
-  <rect x="0.5" y="0.5" width="279" height="55" rx="12" fill="url(#rubyBtn)" stroke="#8A0E2E"/>
-  <rect x="1" y="1" width="278" height="54" rx="11.5" fill="url(#topSheen)"/>
-  <path d="M13 1.5H267" stroke="#FFFFFF" stroke-opacity="0.32" stroke-width="1" stroke-linecap="round"/>
-
-  <!-- Recessed Obsidian Studio Icon Well -->
-  <rect x="10" y="10" width="36" height="36" rx="9" fill="#090A0D" fill-opacity="0.3" stroke="#FFFFFF" stroke-opacity="0.18"/>
-  <g fill="none" stroke="#FFFFFF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-    <path d="M28 17.5v13m-5.2-5 5.2 5.2 5.2-5.2M20.5 34.5h15"/>
-  </g>
-
-  <text x="56" y="25.5" fill="#FFFFFF" font-family="Segoe UI Variable Text, Figtree, Segoe UI, system-ui, sans-serif" font-size="16.5" font-weight="700" letter-spacing="-0.2">Download for Windows</text>
-  <text x="56" y="42" fill="#FFE6EE" font-family="Segoe UI Variable Text, Figtree, Segoe UI, system-ui, sans-serif" font-size="11.5" font-weight="500" letter-spacing="0.1">64-bit installer · Windows 10 &amp; 11</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="228" height="44" viewBox="0 0 228 44" role="img" aria-label="Download for Windows">
+  <rect width="100%" height="100%" fill="#bf163d" rx="9"/>
+  <path d="M25 12v13m-5-5 5 5 5-5m-13 6v5h16v-5" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="44" y="27.5" font-family="Arial, Helvetica, sans-serif" font-weight="700" font-size="15" fill="#fff">Download for Windows</text>
 </svg>

@@ -335,6 +335,21 @@ fn rom_game_sets_launch_working_dir_and_handles_missing_emulator() {
 }
 
 #[test]
+fn emulator_working_directory_keeps_drive_roots_and_accepts_mixed_separators() {
+    let mut profile = sample_profile();
+    for (exe, parent) in [
+        (r"C:\run.exe", r"C:\"),
+        (r"C:/Tools\run.exe", "C:/Tools"),
+        (r"C:\Tools/run.exe", r"C:\Tools"),
+    ] {
+        profile.emulator = exe.into();
+        let game = rom_game(&profile, Path::new(r"D:\ROMs\Title.nsp"), true).unwrap();
+        assert_eq!(game.working_dir, Path::new(parent));
+        assert_eq!(game.name, "Title");
+    }
+}
+
+#[test]
 fn rom_games_reconcile_dedup_and_merge_cleanly_with_other_sources() {
     let profile = sample_profile();
     let rom_a = Path::new(r"D:\ROMs\Handheld\Metroid Dread (USA).nsp");

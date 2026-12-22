@@ -226,4 +226,32 @@ public class GlassFilterPopoverTest {
         assertEquals("grid filtered to the 1 RPG game", 1, rv.getAdapter().getItemCount());
         assertEquals("Cyberpunk 2077", ((ShelfAdapter) rv.getAdapter()).item(0).game.title);
     }
+
+    @Test
+    public void dropdownTriggersMeet48dpFloorAndExposeFocusStates() throws Exception {
+        AllGamesScreenTest.Grid grid = openPhoneLibrary();
+        int touchTarget = grid.getResources().getDimensionPixelSize(R.dimen.touch_target);
+        for (int id : new int[] {
+                R.id.all_games_platform_trigger,
+                R.id.all_games_sort_trigger,
+                R.id.all_games_genre_trigger,
+                R.id.all_games_length_trigger
+        }) {
+            View trigger = grid.findViewById(id);
+            assertTrue("dropdown trigger minHeight >= 48dp", trigger.getMinimumHeight() >= touchTarget);
+        }
+        View platformTrigger = grid.findViewById(R.id.all_games_platform_trigger);
+        assertTrue("resting trigger carries stateful focus ring drawable",
+                platformTrigger.getBackground() instanceof android.graphics.drawable.StateListDrawable);
+
+        grid.openPlatformPopover();
+        shadowOf(Looper.getMainLooper()).idle();
+        assertTrue("active open trigger carries stateful focus ring drawable",
+                platformTrigger.getBackground() instanceof android.graphics.drawable.StateListDrawable);
+        View overlay = grid.findViewById(R.id.glass_filter_popover_overlay);
+        View allRow = overlay.findViewWithTag(HomeModel.FILTER_ALL);
+        assertNotNull(allRow);
+        assertTrue("popover row uses stateful RippleDrawable with focused ring state",
+                allRow.getBackground() instanceof android.graphics.drawable.RippleDrawable);
+    }
 }

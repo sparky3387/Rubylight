@@ -184,4 +184,65 @@ public class VideoRendererChoiceTest {
         assertFalse(offered.frameWarp);
         assertEquals(VideoRendererChoice.FrameWarpReason.NONE, offered.frameWarpReason);
     }
+
+    @Test
+    public void colorLutRoutesToVulkanAndPreservesGlesUpscaling() {
+        // Native SDR with LUT routes to Vulkan on API 29+ when supported.
+        VideoRendererChoice sdrVk = VideoRendererChoice.choose(false, false, 34, () -> true, false,
+                Mode.OFF, false, false, true);
+        assertEquals(Renderer.VULKAN, sdrVk.renderer);
+        assertTrue(sdrVk.colorLut);
+        assertEquals(VideoRendererChoice.ColorLutReason.NONE, sdrVk.colorLutReason);
+
+        // SDR with FSR1 upscaling + LUT stays on GLES without probing Vulkan or overriding upscaling.
+        VideoRendererChoice sdrFsr = VideoRendererChoice.choose(false, false, 34, () -> {
+            throw new AssertionError("SDR upscaling + LUT must stay on GLES without probing Vulkan");
+        }, false, Mode.FSR1, false, false, true);
+        assertEquals(Renderer.GLES, sdrFsr.renderer);
+        assertTrue(sdrFsr.colorLut);
+        assertFalse(sdrFsr.upscalingOverridden);
+
+        // SDR without Vulkan falls back to GLES LUT-only bilinear.
+        VideoRendererChoice sdrGles = VideoRendererChoice.choose(false, false, 28, () -> false, false,
+                Mode.OFF, false, false, true);
+        assertEquals(Renderer.GLES, sdrGles.renderer);
+        assertTrue(sdrGles.colorLut);
+
+        // HDR without Vulkan stays Direct and reports UNSUPPORTED_HDR.
+        VideoRendererChoice hdrNoVk = VideoRendererChoice.choose(false, false, 34, () -> false, false,
+                Mode.OFF, false, true, true);
+        assertEquals(Renderer.DIRECT, hdrNoVk.renderer);
+        assertFalse(hdrNoVk.colorLut);
+        assertEquals(VideoRendererChoice.ColorLutReason.UNSUPPORTED_HDR, hdrNoVk.colorLutReason);
+    }
+
+    @Test
+    public void nativeResolutionSdrLutOverridesNoOpUpscalingPreference() {
+        // 1080p stream on 1080p display with FSR1/SGSR1 selected and SDR LUT enabled:
+        // upscaling would decline with NO_UPSCALE, so effective mode drops to OFF for renderer choice.
+        UpscalingPolicy.Mode nativeFsrWithLut = MediaCodecVulkanHelper.effectiveUpscalingForChoice(
+                UpscalingPolicy.Mode.FSR1, 1920, 1080, 1920, 1080, false, false, false, false, true);
+        assertEquals(UpscalingPolicy.Mode.OFF, nativeFsrWithLut);
+
+        // With Vulkan available, native-res SDR LUT selects Vulkan; without Vulkan, GLES LUT-only.
+        VideoRendererChoice withVk = VideoRendererChoice.choose(
+                false, false, 34, () -> true, false, nativeFsrWithLut, false, false, true);
+        assertEquals(VideoRendererChoice.Renderer.VULKAN, withVk.renderer);
+        assertTrue(withVk.colorLut);
+
+        VideoRendererChoice noVk = VideoRendererChoice.choose(
+                false, false, 34, () -> false, false, nativeFsrWithLut, false, false, true);
+        assertEquals(VideoRendererChoice.Renderer.GLES, noVk.renderer);
+        assertTrue(noVk.colorLut);
+
+        // Actual upscaling (720p -> 1080p) preserves FSR1 so RCAS + LUT runs in GLES.
+        UpscalingPolicy.Mode scaledFsrWithLut = MediaCodecVulkanHelper.effectiveUpscalingForChoice(
+                UpscalingPolicy.Mode.FSR1, 1280, 720, 1920, 1080, false, false, false, false, true);
+        assertEquals(UpscalingPolicy.Mode.FSR1, scaledFsrWithLut);
+
+        // Without a LUT requested, native-res preference is untouched (zero extra Vulkan probes).
+        UpscalingPolicy.Mode nativeFsrNoLut = MediaCodecVulkanHelper.effectiveUpscalingForChoice(
+                UpscalingPolicy.Mode.FSR1, 1920, 1080, 1920, 1080, false, false, false, false, false);
+        assertEquals(UpscalingPolicy.Mode.FSR1, nativeFsrNoLut);
+    }
 }

@@ -37,12 +37,12 @@ public class ScanPulseViewTest {
         return out;
     }
 
-    /** How many separate rings a line from the middle to the right edge crosses, and the strongest alpha on it. */
+    /** How many separate rings a line from outside the mark to the right edge crosses, and their strongest alpha. */
     private static int[] crossed(Bitmap picture) {
         int rings = 0;
         int most = 0;
         boolean inside = false;
-        for (int x = SIZE / 2; x < SIZE; x++) {
+        for (int x = SIZE * 3 / 4; x < SIZE; x++) {
             int alpha = picture.getPixel(x, SIZE / 2) >>> 24;
             most = Math.max(most, alpha);
             if (alpha > 8 && !inside) rings++;
@@ -103,7 +103,9 @@ public class ScanPulseViewTest {
     public void atRestThreeRingsStandStill() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup()) {
             ScanPulseView pulse = new ScanPulseView(controller.get());
-            int[] crossed = crossed(drawn(pulse));
+            Bitmap image = drawn(pulse);
+            assertEquals("the centre of the mark is solid", 255, image.getPixel(SIZE / 2, SIZE / 2) >>> 24);
+            int[] crossed = crossed(image);
             assertEquals(3, crossed[0]);
             assertTrue("thin and faint: " + crossed[1], crossed[1] > 30 && crossed[1] <= Math.round(255 * ScanPulseView.PEAK) + 2);
             assertFalse(pulse.isPulsing());

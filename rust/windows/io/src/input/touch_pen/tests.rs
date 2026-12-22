@@ -564,3 +564,27 @@ fn eraser_sets_inverted_on_hover_and_adds_eraser_flag_on_contact() {
     .unwrap();
     assert_eq!(down.penFlags, PEN_FLAG_INVERTED | PEN_FLAG_ERASER);
 }
+
+#[test]
+fn pen_rejects_idle_or_hover_moves_and_keeps_90_degree_tilt_in_range() {
+    let idle = POINTER_PEN_INFO::default();
+    let location = POINT { x: 10, y: 20 };
+    // Idle pen ignores non-start events (UP, MOVE, CANCEL, BUTTON, LEAVE, CANCEL_ALL).
+    for event in [2, 3, 4, 5, 6, 7] {
+        assert!(pen_event(idle, event, 0.5).is_none(), "idle event {event}");
+    }
+    // Hovering pen without contact ignores MOVE (must DOWN first).
+    let hovering = pen_after(pen_event(idle, 0, 0.).unwrap(), 0, false);
+    assert!(pen_event(hovering, 3, 0.5).is_none());
+
+    // Extreme tilt (90..=180) stays within Windows' [-90, 90] bounds across all rotations.
+    for rotation in (0..360u16).step_by(15) {
+        let frame = pen_frame(idle, 1, 1, 0, location, 0.5, rotation, 90, u16::MAX).unwrap();
+        assert!(
+            (-90..=90).contains(&frame.tiltX) && (-90..=90).contains(&frame.tiltY),
+            "rotation {rotation} produced out-of-range tilt ({}, {})",
+            frame.tiltX,
+            frame.tiltY
+        );
+    }
+}

@@ -6,6 +6,7 @@ import android.graphics.Canvas;
 import android.graphics.Rect;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Looper;
+import android.preference.PreferenceManager;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
@@ -13,6 +14,7 @@ import android.widget.FrameLayout;
 
 import com.limelight.binding.input.HeldInputState;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.ui.AppTheme;
 import com.limelight.ui.MicButton;
 import com.limelight.ui.UiNavigationTest;
 
@@ -54,6 +56,18 @@ public class ModernControllerPreviewTest {
 
     @Test @Config(qualifiers = "w800dp-h360dp-land-night-xhdpi")
     public void phoneLandscapeDark() throws IOException { capture("phone-land-dark"); }
+
+    @Test @Config(qualifiers = "de-w800dp-h360dp-land-night-xhdpi")
+    public void phoneLandscapeHighContrast() throws IOException {
+        android.content.SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication());
+        boolean previous = prefs.getBoolean(AppTheme.HIGH_CONTRAST, false);
+        prefs.edit().putBoolean(AppTheme.HIGH_CONTRAST, true).commit();
+        try {
+            capture("phone-land-contrast-de");
+        } finally {
+            prefs.edit().putBoolean(AppTheme.HIGH_CONTRAST, previous).commit();
+        }
+    }
 
     @Test @Config(qualifiers = "w360dp-h800dp-port-notnight-xhdpi")
     public void phonePortraitLight() throws IOException { capture("phone-port-light"); }
@@ -156,9 +170,15 @@ public class ModernControllerPreviewTest {
         editor.select(PadLayout.Control.DPAD);
         editor.findViewById(com.limelight.R.id.pad_studio_mirror).performClick();
         layout(frame, width, height);
+        Shadows.shadowOf(Looper.getMainLooper()).idle();
+        layout(frame, width, height);
         touchTargets(editor, metrics.density, problems);
         write(frame, width, height, new File(directory, name + "-4-editor-picked.png"));
         panelInside(editor, "picked", problems);
+        editor.select(PadLayout.Control.LB);
+        editor.setReach(150);
+        layout(frame, width, height);
+        write(frame, width, height, new File(directory, name + "-10-editor-reach.png"));
         controller.finishEditing(false);
 
         // Stealth: at 0 % the pad draws nothing, and the microphone button is all that stands on the video, muted

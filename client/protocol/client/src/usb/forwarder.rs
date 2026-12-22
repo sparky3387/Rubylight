@@ -151,6 +151,10 @@ struct Cleanup {
 }
 
 impl Cleanup {
+    fn needs_background(&self) -> bool {
+        self.tunnel.is_some() || self.wait_served.is_some()
+    }
+
     fn run(self) {
         if let Some(tunnel) = self.tunnel {
             tunnel.close();
@@ -211,11 +215,81 @@ struct Inner {
     /// Session-scoped cancel fired by [`Forwarder::end`] to abort in-flight `open(&token)` calls.
     cancel: Arc<crate::http::transport::Cancel>,
     table: Mutex<Table>,
+    /// Active background cleanups + in-progress `end()` teardown guards, waited on by `end()`.
+    cleanups: Mutex<usize>,
+    cleanups_idle: Condvar,
+}
+
+struct CleanupGuard(Arc<Inner>);
+
+impl Drop for CleanupGuard {
+    fn drop(&mut self) {
+        self.0.finish_cleanup();
+    }
 }
 
 impl Inner {
     fn table(&self) -> MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn begin_cleanup(&self) {
+        let mut count = self.cleanups.lock().unwrap_or_else(PoisonError::into_inner);
+        *count += 1;
+    }
+
+    fn finish_cleanup(&self) {
+        let mut count = self.cleanups.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            self.cleanups_idle.notify_all();
+        }
+    }
+
+    fn wait_cleanups(&self) {
+        let mut count = self.cleanups.lock().unwrap_or_else(PoisonError::into_inner);
+        while *count > 0 {
+            count = self
+                .cleanups_idle
+                .wait(count)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+    }
+
+    /// Runs `cleanup` off the caller thread (e.g. ENet control thread) whenever a tunnel or
+    /// serving thread teardown can block for seconds, while tracking completion for `end()`.
+    fn run_cleanup_background(self: &Arc<Self>, request_id: u32, cleanup: Cleanup) {
+        if !cleanup.needs_background() {
+            cleanup.run();
+            return;
+        }
+        self.begin_cleanup();
+        let slot = Arc::new(Mutex::new(Some(cleanup)));
+        let worker_slot = Arc::clone(&slot);
+        let worker_inner = Arc::clone(self);
+        if std::thread::Builder::new()
+            .name(format!("usb-cleanup-{request_id}"))
+            .spawn(move || {
+                let _guard = CleanupGuard(worker_inner);
+                if let Some(cleanup) = worker_slot
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+                {
+                    cleanup.run();
+                }
+            })
+            .is_err()
+        {
+            let _guard = CleanupGuard(Arc::clone(self));
+            if let Some(cleanup) = slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take()
+            {
+                cleanup.run();
+            }
+        }
     }
 
     /// Tells the host an attachment ended here. The stream may have ended first, when the
@@ -317,6 +391,8 @@ impl Forwarder {
                 changed: Box::new(changed),
                 cancel,
                 table: Mutex::new(Table::default()),
+                cleanups: Mutex::new(0),
+                cleanups_idle: Condvar::new(),
             }),
         }
     }
@@ -507,7 +583,7 @@ impl Forwarder {
         };
         drop(table);
         if let Some(cleanup) = cleanup {
-            cleanup.run();
+            self.inner.run_cleanup_background(request_id, cleanup);
         }
         (self.inner.changed)();
     }
@@ -530,28 +606,35 @@ impl Forwarder {
     /// The stream ended or dropped: everything detaches here (the host detaches its side
     /// itself) and nothing attaches any more.
     pub fn end(&self) {
-        let cleanups: Vec<Cleanup> = {
+        let (cleanups, end_guard) = {
             let mut table = self.inner.table();
             if table.ended {
+                drop(table);
+                self.inner.wait_cleanups();
                 return;
             }
             table.ended = true;
+            self.inner.begin_cleanup();
+            let guard = CleanupGuard(Arc::clone(&self.inner));
             let active: Vec<u32> = table
                 .entries
                 .iter()
                 .filter(|e| e.attachment.is_active())
                 .map(|e| e.attachment.request_id)
                 .collect();
-            active
+            let cleanups: Vec<Cleanup> = active
                 .into_iter()
                 .filter_map(|id| table.end(id, UsbState::Detached, UsbReason::SessionEnd, None))
-                .collect()
+                .collect();
+            (cleanups, guard)
         };
         // Abort any in-flight `open(&token)` TLS/HTTP upgrades promptly.
         self.inner.cancel.cancel();
         for cleanup in cleanups {
             cleanup.run();
         }
+        drop(end_guard);
+        self.inner.wait_cleanups();
         (self.inner.changed)();
     }
 }

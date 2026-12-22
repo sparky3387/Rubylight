@@ -9,7 +9,10 @@
 //! Night-locked and **zero stream-time blur**: never installs a blur boundary or samples
 //! `LIVE_BACKDROP`; closed, it costs the stream nothing.
 
-use egui::{pos2, vec2, Color32, Context, CornerRadius, Id, Key, Modifiers, Order, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder};
+use egui::{
+    Color32, Context, CornerRadius, Id, Key, Modifiers, Order, Rect, Sense, Stroke, StrokeKind, Ui,
+    UiBuilder, pos2, vec2,
+};
 use nightjar_policy::control_center::{self as model, Dock, Module, Placement, Surface};
 use nightjar_policy::ui_feedback_contract::Event;
 use nightjar_policy::viewport_scale::FormFactor;
@@ -26,8 +29,8 @@ use crate::theme::{bold, obsidian_ruby as ob, regular, semibold, text};
 pub const RADIUS: f32 = 24.0;
 /// Around the page inside the dock.
 pub const MARGIN: f32 = 16.0;
-/// A window narrower than this takes the dock's compact width.
-pub const COMPACT_BELOW: f32 = 960.0;
+/// The compact dock fits the 960 × 540 TV canvas, including a 1080p window at 200%.
+pub const COMPACT_BELOW: f32 = tokens::LAYOUT_TV_CANVAS_W;
 /// How much of the window the sheet takes, where `placement` gives the sheet.
 const SHEET_PART: f32 = 0.72;
 /// Height of the 4-pill top tab bar.
@@ -68,11 +71,21 @@ pub struct State {
     /// Horizontal arrow started from this page widget; keep it inside the page if focus strays
     /// into the footer on an odd-card row.
     horiz_from: Option<Id>,
+    /// Where the scrolling page showed last frame, for Up and Down ([`vertical_target`]).
+    page_area: Option<Rect>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { tab: DrawerTab::Quick, focus: None, open: false, on_tabs: false, step: None, horiz_from: None }
+        Self {
+            tab: DrawerTab::Quick,
+            focus: None,
+            open: false,
+            on_tabs: false,
+            step: None,
+            horiz_from: None,
+            page_area: None,
+        }
     }
 }
 
@@ -143,37 +156,107 @@ pub struct Geometry {
 /// The dock at the right edge over the window's whole height (full width for content — no narrow
 /// vertical left rail), compact in a narrow window; bottom sheet only on tall narrow portrait.
 pub fn geometry(screen: Rect) -> Geometry {
-    geometry_for(screen, FormFactor::Desktop, super::safe_area::SafeAreaInsets::ZERO)
+    geometry_for(
+        screen,
+        FormFactor::Desktop,
+        super::safe_area::SafeAreaInsets::ZERO,
+    )
 }
 
 /// [`geometry`] with explicit [`FormFactor`] and [`SafeAreaInsets`] so portrait iPhones use a
 /// bottom sheet and landscape iPhones/iPads keep content clear of notches and home indicators.
-pub fn geometry_for(screen: Rect, form: FormFactor, safe: super::safe_area::SafeAreaInsets) -> Geometry {
+pub fn geometry_for(
+    screen: Rect,
+    form: FormFactor,
+    safe: super::safe_area::SafeAreaInsets,
+) -> Geometry {
     let placement = model::placement(form, screen.width(), screen.height());
     match placement {
         Placement::Dock => {
-            let width = if screen.width() < COMPACT_BELOW {
-                tokens::SIZE_CONTROL_CENTER_WIDTH_COMPACT
+            // Grow smoothly from the TV width. A single pixel of rounding at 200% zoom
+            // mustn't make the panel jump from 352 to 408 points over the video.
+            let compact = tokens::SIZE_CONTROL_CENTER_WIDTH_COMPACT;
+            let width = (screen.width() * compact / COMPACT_BELOW)
+                .round()
+                .clamp(compact, tokens::SIZE_CONTROL_CENTER_WIDTH);
+            let margin = if screen.height() <= tokens::LAYOUT_TV_CANVAS_H {
+                super::space::M
             } else {
-                tokens::SIZE_CONTROL_CENTER_WIDTH
+                MARGIN
             };
             let panel_w = (width + safe.right).min(screen.width());
-            let panel = Rect::from_min_max(pos2(screen.right() - panel_w, screen.top()), screen.max);
+            let panel =
+                Rect::from_min_max(pos2(screen.right() - panel_w, screen.top()), screen.max);
             let content = Rect::from_min_max(
-                pos2(panel.left() + MARGIN, panel.top() + MARGIN + safe.top),
-                pos2(panel.right() - MARGIN - safe.right, panel.bottom() - MARGIN - safe.bottom),
+                pos2(panel.left() + margin, panel.top() + margin + safe.top),
+                pos2(
+                    panel.right() - margin - safe.right,
+                    panel.bottom() - margin - safe.bottom,
+                ),
             );
-            Geometry { placement, panel, content }
+            Geometry {
+                placement,
+                panel,
+                content,
+            }
         }
         Placement::Sheet => {
-            let panel = Rect::from_min_max(pos2(screen.left(), screen.bottom() - (screen.height() * SHEET_PART).round()), screen.max);
+            let panel = Rect::from_min_max(
+                pos2(
+                    screen.left(),
+                    screen.bottom() - (screen.height() * SHEET_PART).round(),
+                ),
+                screen.max,
+            );
             let content = Rect::from_min_max(
                 pos2(panel.left() + MARGIN + safe.left, panel.top() + MARGIN),
-                pos2(panel.right() - MARGIN - safe.right, panel.bottom() - MARGIN - safe.bottom),
+                pos2(
+                    panel.right() - MARGIN - safe.right,
+                    panel.bottom() - MARGIN - safe.bottom,
+                ),
             );
-            Geometry { placement, panel, content }
+            Geometry {
+                placement,
+                panel,
+                content,
+            }
         }
     }
+}
+
+/// iPhone Duo half open: the Control Center keeps to one side of the fold, the pane below it while the
+/// phone stands with the picture above, else the pane at its right. `None` when flat or closed.
+fn duo_geometry(
+    screen: Rect,
+    safe: super::safe_area::SafeAreaInsets,
+    duo: super::safe_area::Duo,
+) -> Option<Geometry> {
+    let (placement, panel) = match duo.lower_pane(screen) {
+        Some(pane) => (Placement::Sheet, pane),
+        None => (Placement::Dock, duo.right_pane(screen)?),
+    };
+    let left = if placement == Placement::Sheet {
+        safe.left
+    } else {
+        0.0
+    };
+    let top = if placement == Placement::Dock {
+        safe.top
+    } else {
+        0.0
+    };
+    let content = Rect::from_min_max(
+        pos2(panel.left() + MARGIN + left, panel.top() + MARGIN + top),
+        pos2(
+            panel.right() - MARGIN - safe.right,
+            panel.bottom() - MARGIN - safe.bottom,
+        ),
+    );
+    Some(Geometry {
+        placement,
+        panel,
+        content,
+    })
 }
 
 /// What one frame of the Control Center shows around its page.
@@ -225,25 +308,42 @@ fn paint_panel(ui: &Ui, g: &Geometry, _surface: Surface) {
     };
     let r = RADIUS as u8;
     let corners = if dock {
-        CornerRadius { nw: r, sw: r, ne: 0, se: 0 }
+        CornerRadius {
+            nw: r,
+            sw: r,
+            ne: 0,
+            se: 0,
+        }
     } else {
-        CornerRadius { nw: r, ne: r, sw: 0, se: 0 }
+        CornerRadius {
+            nw: r,
+            ne: r,
+            sw: 0,
+            se: 0,
+        }
     };
-    let fill = if high { ob::GLASS_SOLID_FILL } else { ob::DRAWER_PANEL_FILL };
+    let fill = if high {
+        ob::GLASS_SOLID_FILL
+    } else {
+        ob::DRAWER_PANEL_FILL
+    };
     ui.painter().rect_filled(g.panel, corners, fill);
     let mut shapes = Vec::new();
     if high {
-        glass::rim(&mut shapes, ctx, outer, RADIUS, 2.0, &|_| ob::GLASS_SOLID_RIM);
-    } else {
-        // Luminous 1 px top-to-bottom specular rim over Smoked Obsidian (zero stream-time blur).
-        let top_y = outer.top();
-        let h = outer.height().max(1.0);
-        let rim_top = ob::DRAWER_PANEL_RIM_TOP;
-        let rim_bot = ob::DRAWER_PANEL_RIM;
-        glass::rim(&mut shapes, ctx, outer, RADIUS, 1.0, &|p| {
-            let t = ((p.y - top_y) / h).clamp(0.0, 1.0);
-            rim_top.lerp_to_gamma(rim_bot, t)
+        glass::rim(&mut shapes, ctx, outer, RADIUS, 2.0, &|_| {
+            ob::GLASS_SOLID_RIM
         });
+    } else {
+        let rim_grad = glass::gradient(
+            outer,
+            180.0,
+            &[
+                (0.0, ob::DRAWER_PANEL_RIM_TOP),
+                (0.35, ob::DRAWER_PANEL_RIM),
+                (1.0, ob::DRAWER_PANEL_RIM),
+            ],
+        );
+        glass::rim(&mut shapes, ctx, outer, RADIUS, 1.0, &rim_grad);
     }
     ui.painter().extend(shapes);
 }
@@ -265,15 +365,49 @@ fn header(ui: &mut Ui, rect: Rect, frame: &Frame<'_>) -> f32 {
             }
             InputSource::Keyboard => {
                 let keys = crate::shortcuts::Chord::ctrl(crate::shortcuts::Key::Tab).text();
-                let g = line(ui, &keys, regular(11.0), quiet, 96.0);
-                let w = g.size().x;
-                ui.painter().galley(pos2(rect.right() - w, rect.top() + 4.0), g, quiet);
-                w + 10.0
+                let g = line(ui, &keys, semibold(11.0), quiet, 96.0);
+                let pill_w = g.size().x + 12.0;
+                let pill = Rect::from_min_size(
+                    pos2(rect.right() - pill_w, rect.top() + 1.0),
+                    vec2(pill_w, 20.0),
+                );
+                let high = crate::theme::high_contrast();
+                ui.painter().rect_filled(
+                    pill,
+                    6,
+                    if high {
+                        Color32::BLACK
+                    } else {
+                        ob::DRAWER_CARD_FILL
+                    },
+                );
+                ui.painter().rect_stroke(
+                    pill,
+                    6,
+                    Stroke::new(
+                        if high { 1.5 } else { 1.0 },
+                        if high {
+                            ob::HC_RIM
+                        } else {
+                            ob::NIGHT_OUTLINE_VARIANT
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                ui.painter()
+                    .galley(crate::glyphs::centred_on_ink(&g, pill.center()), g, quiet);
+                pill_w + 10.0
             }
-            InputSource::None => 0.0,
+            InputSource::None | InputSource::Remote => 0.0,
         }
     };
-    let title = line(ui, frame.title, bold(text::CARD_TITLE), ink, (rect.width() - hint_w).max(80.0));
+    let title = line(
+        ui,
+        frame.title,
+        bold(text::CARD_TITLE),
+        ink,
+        (rect.width() - hint_w).max(80.0),
+    );
     let top = rect.top() + 1.0;
     let mode_top = top + title.size().y + 3.0;
     ui.painter().galley(pos2(rect.left(), top), title, ink);
@@ -282,12 +416,23 @@ fn header(ui: &mut Ui, rect: Rect, frame: &Frame<'_>) -> f32 {
         Some([r, g, b]) => (13.0, Some(Color32::from_rgb(r, g, b))),
         None => (0.0, None),
     };
-    let mode = line(ui, frame.line, regular(text::CAPTION), quiet, (rect.width() - dot_offset).max(60.0));
+    let mode = line(
+        ui,
+        frame.line,
+        regular(text::CAPTION),
+        quiet,
+        (rect.width() - dot_offset).max(60.0),
+    );
     if let Some(color) = dot_color {
-        ui.painter().circle_filled(pos2(rect.left() + 3.5, mode_top + mode.size().y / 2.0), 3.5, color);
+        ui.painter().circle_filled(
+            pos2(rect.left() + 3.5, mode_top + mode.size().y / 2.0),
+            3.5,
+            color,
+        );
     }
     let bottom = mode_top + mode.size().y;
-    ui.painter().galley(pos2(rect.left() + dot_offset, mode_top), mode, quiet);
+    ui.painter()
+        .galley(pos2(rect.left() + dot_offset, mode_top), mode, quiet);
     bottom
 }
 
@@ -308,7 +453,12 @@ fn tab_widths(measured: &[f32], avail: f32) -> Vec<f32> {
     loop {
         let locked_count = locked.iter().filter(|&&l| l).count();
         let remaining_avail = (avail - floor * locked_count as f32).max(0.0);
-        let remaining_sum: f32 = measured.iter().zip(&locked).filter(|(_, l)| !**l).map(|(w, _)| *w).sum();
+        let remaining_sum: f32 = measured
+            .iter()
+            .zip(&locked)
+            .filter(|(_, l)| !**l)
+            .map(|(w, _)| *w)
+            .sum();
         if remaining_sum <= 0.0 {
             for (i, is_locked) in locked.iter().enumerate() {
                 if !*is_locked {
@@ -340,14 +490,24 @@ fn tab_widths(measured: &[f32], avail: f32) -> Vec<f32> {
 }
 
 /// 4-pill top tab bar (`Quick` | `Picture` | `Audio` | `Controls & PC`) directly under the header.
-fn tab_bar(ui: &mut Ui, state: &mut State, tabs: &[DrawerTab], frame: &Frame<'_>, bar: Rect, allow_focus: bool) {
+fn tab_bar(
+    ui: &mut Ui,
+    state: &mut State,
+    tabs: &[DrawerTab],
+    frame: &Frame<'_>,
+    bar: Rect,
+    allow_focus: bool,
+) {
     let ctx = ui.ctx().clone();
     let (ink, quiet) = inks();
     let high = crate::theme::high_contrast();
 
     if !frame.sub_page {
         let focused = ctx.memory(|m| m.focused());
-        let on = tabs.iter().copied().find(|tab| Some(tab_id(*tab)) == focused);
+        let on = tabs
+            .iter()
+            .copied()
+            .find(|tab| Some(tab_id(*tab)) == focused);
         if let Some(tab) = on.filter(|tab| *tab != state.tab) {
             if state.on_tabs {
                 // Moving Left/Right along the 4-pill tab bar turns the pages immediately.
@@ -369,7 +529,12 @@ fn tab_bar(ui: &mut Ui, state: &mut State, tabs: &[DrawerTab], frame: &Frame<'_>
         (ob::DRAWER_TAB_BAR_FILL, ob::DRAWER_PANEL_RIM, 1.0)
     };
     ui.painter().rect_filled(bar, TAB_BAR_RADIUS, track_fill);
-    ui.painter().rect_stroke(bar, TAB_BAR_RADIUS, Stroke::new(track_w, track_rim), StrokeKind::Inside);
+    ui.painter().rect_stroke(
+        bar,
+        TAB_BAR_RADIUS,
+        Stroke::new(track_w, track_rim),
+        StrokeKind::Inside,
+    );
 
     if tabs.is_empty() {
         return;
@@ -382,7 +547,13 @@ fn tab_bar(ui: &mut Ui, state: &mut State, tabs: &[DrawerTab], frame: &Frame<'_>
     let avail = (inner.width() - total_gaps).max(40.0);
     let measured: Vec<f32> = tabs
         .iter()
-        .map(|tab| ui.painter().layout_no_wrap(tab_label(*tab).to_owned(), semibold(text::CAPTION), ink).size().x + 16.0)
+        .map(|tab| {
+            ui.painter()
+                .layout_no_wrap(tab_label(*tab).to_owned(), semibold(text::CAPTION), ink)
+                .size()
+                .x
+                + 16.0
+        })
         .collect();
     let widths = tab_widths(&measured, avail);
 
@@ -398,8 +569,14 @@ fn tab_bar(ui: &mut Ui, state: &mut State, tabs: &[DrawerTab], frame: &Frame<'_>
 
         let selected = tab == state.tab;
         let label = tab_label(tab);
-        let sense = if !frame.sub_page && allow_focus { Sense::click() } else { Sense::hover() };
-        let mut response = ui.interact(pill, tab_id(tab), sense);
+        let sense = if !frame.sub_page && allow_focus {
+            Sense::click()
+        } else {
+            Sense::hover()
+        };
+        // The gaps above and below the track are available for taps.
+        let hit = Rect::from_center_size(pill.center(), vec2(w, tokens::LAYOUT_TOUCH_MIN));
+        let mut response = ui.interact(hit, tab_id(tab), sense);
         if response.clicked() && !selected {
             state.tab = tab;
             state.focus = None;
@@ -410,14 +587,24 @@ fn tab_bar(ui: &mut Ui, state: &mut State, tabs: &[DrawerTab], frame: &Frame<'_>
             let fill = ruby_fill();
             ui.painter().rect_filled(pill, TAB_RADIUS, fill);
             if high {
-                ui.painter().rect_stroke(pill, TAB_RADIUS, Stroke::new(1.5, ob::HC_RIM), StrokeKind::Inside);
+                ui.painter().rect_stroke(
+                    pill,
+                    TAB_RADIUS,
+                    Stroke::new(1.5, ob::HC_RIM),
+                    StrokeKind::Inside,
+                );
             }
         } else if response.hovered() && !frame.sub_page {
-            ui.painter().rect_filled(pill, TAB_RADIUS, ob::DRAWER_CARD_FILL);
+            ui.painter()
+                .rect_filled(pill, TAB_RADIUS, ob::DRAWER_CARD_FILL);
         }
 
         super::focus_ring(ui, pill, &response, TAB_RADIUS);
-        let dim = if frame.sub_page && !selected { 0.45 } else { 1.0 };
+        let dim = if frame.sub_page && !selected {
+            0.45
+        } else {
+            1.0
+        };
         let label_ink = if selected {
             ob::RUBY_ON_FILL
         } else if response.hovered() && !frame.sub_page {
@@ -425,14 +612,23 @@ fn tab_bar(ui: &mut Ui, state: &mut State, tabs: &[DrawerTab], frame: &Frame<'_>
         } else {
             quiet.gamma_multiply(dim)
         };
-        let galley = line(ui, label, semibold(text::CAPTION), label_ink, (pill.width() - 8.0).max(16.0));
+        let galley = line(
+            ui,
+            label,
+            semibold(text::CAPTION),
+            label_ink,
+            (pill.width() - 8.0).max(16.0),
+        );
         let elided = galley.elided;
-        ui.painter().galley(pill.center() - galley.size() / 2.0, galley, label_ink);
+        ui.painter()
+            .galley(pill.center() - galley.size() / 2.0, galley, label_ink);
         if elided {
             response = response.on_hover_text(label);
         }
         let (enabled, said) = (!frame.sub_page, label.to_owned());
-        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, &said));
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, selected, &said)
+        });
     }
 
     // Nothing on the page took focus: the active tab pill takes it so a controller always has a handle.
@@ -453,7 +649,10 @@ pub fn show(
     footer: impl FnOnce(&mut Ui),
 ) -> Shown {
     let screen = ctx.content_rect();
-    let g = geometry_for(screen, super::safe_area::form_factor(ctx), super::safe_area::safe_area(ctx));
+    let safe = super::safe_area::safe_area(ctx);
+    let g = super::safe_area::duo(ctx)
+        .and_then(|duo| duo_geometry(screen, safe, duo))
+        .unwrap_or_else(|| geometry_for(screen, super::safe_area::form_factor(ctx), safe));
     if !state.open {
         state.open = true;
         if let Some(id) = state.focus {
@@ -499,6 +698,43 @@ pub fn show(
                     )
                 })
         });
+    // Up and Down go by the page's rows first, scrolled out of sight or not (`vertical_target`).
+    let down = ctx.input(|i| {
+        if i.pointer.any_pressed() || i.pointer.any_released() {
+            return None;
+        }
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::Key {
+                key: Key::ArrowUp,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.any() => Some(false),
+            egui::Event::Key {
+                key: Key::ArrowDown,
+                pressed: true,
+                modifiers,
+                ..
+            } if !modifiers.any() => Some(true),
+            _ => None,
+        })
+    });
+    if let Some(down) = down
+        && let Some(page) = state.page_area
+        && !ctx.text_edit_focused()
+        && !egui::Popup::is_any_open(ctx)
+        && let Some(focused) = ctx.memory(|m| m.focused())
+        && let Some(target) = vertical_target(ctx, focused, down, page)
+    {
+        ctx.memory_mut(|m| {
+            if let Some(id) = target {
+                m.request_focus(id);
+            }
+            // egui's own pick (end of the pass) would undo this one.
+            m.move_focus(egui::FocusDirection::None);
+        });
+        ctx.request_repaint();
+    }
     let mut shown = Shown::default();
     let mut footer_area = Rect::NOTHING;
     let mut page_area = Rect::NOTHING;
@@ -514,7 +750,9 @@ pub fn show(
             } else {
                 screen.with_max_y(g.panel.top())
             };
-            shown.scrim_clicked = ui.interact(beside, Id::unique("control-center-scrim"), Sense::CLICK).clicked();
+            shown.scrim_clicked = ui
+                .interact(beside, Id::unique("control-center-scrim"), Sense::CLICK)
+                .clicked();
             ui.interact(g.panel, Id::unique("control-center-panel"), Sense::CLICK);
             paint_panel(ui, &g, frame.surface);
 
@@ -525,7 +763,10 @@ pub fn show(
             );
             let footer_id = Id::unique("control-center-footer-height");
             let footer_height: f32 = ctx.data(|d| d.get_temp(footer_id)).unwrap_or(108.0);
-            let footer_rect = Rect::from_min_max(pos2(g.content.left(), g.content.bottom() - footer_height), g.content.max);
+            let footer_rect = Rect::from_min_max(
+                pos2(g.content.left(), g.content.bottom() - footer_height),
+                g.content.max,
+            );
             let ring = 6.0;
             let page_rect = Rect::from_min_max(
                 pos2(g.content.left() - ring, tabs_rect.bottom() + 12.0 - ring),
@@ -536,7 +777,9 @@ pub fn show(
             if let Some(from) = state.horiz_from.take()
                 && let Some(focused) = ctx.memory(|m| m.focused())
                 && focused != from
-                && ctx.read_response(focused).is_some_and(|r| footer_rect.intersects(r.rect))
+                && ctx
+                    .read_response(focused)
+                    .is_some_and(|r| footer_rect.intersects(r.rect))
             {
                 ctx.memory_mut(|m| m.request_focus(from));
                 ctx.request_repaint();
@@ -556,21 +799,45 @@ pub fn show(
                     };
                     let list = egui::ScrollArea::vertical()
                         .id_salt(("control-center-page", active_tab.key(), frame.sub_page))
+                        // At high zoom even egui's 64-point minimum can cross into the footer.
+                        .min_scrolled_height(0.0)
                         .auto_shrink(false)
                         .show(ui, |ui| {
-                            egui::Frame::new().inner_margin(egui::Margin::same(ring as i8)).show(ui, |ui| {
-                                let w = ui.available_width().max(80.0);
-                                ui.set_width(w);
-                                ui.set_max_width(w);
-                                page(ui, active_tab);
-                                ui.add_space(super::space::M);
-                            });
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin::same(ring as i8))
+                                .show(ui, |ui| {
+                                    let w = ui.available_width().max(80.0);
+                                    ui.set_width(w);
+                                    ui.set_max_width(w);
+                                    if screen.height() <= tokens::LAYOUT_TV_CANVAS_H {
+                                        ui.spacing_mut().item_spacing.y = super::space::XS;
+                                    }
+                                    page(ui, active_tab);
+                                    // The ordinary focus scroll brings the widget just inside
+                                    // the viewport. Keep its outline and text out of the fades.
+                                    if let Some(id) = ctx.memory(|m| m.focused())
+                                        && let Some(r) = ctx.read_response(id)
+                                        && r.gained_focus()
+                                        && r.layer_id == ui.layer_id()
+                                        && (!r.interact_rect.is_positive()
+                                            || page_rect.contains(r.interact_rect.center()))
+                                    {
+                                        let room = (page_rect.height() - r.rect.height()) / 2.0;
+                                        let pad = room.clamp(0.0, super::space::XL);
+                                        ui.scroll_to_rect(r.rect.expand2(vec2(0.0, pad)), None);
+                                    }
+                                    ui.add_space(super::space::M);
+                                });
                         });
                     super::widgets::scroll_fades(ui, &list, fade_fill);
                 });
             }
             footer_area = footer_rect;
-            let used = ui.scope_builder(UiBuilder::new().max_rect(footer_rect), footer).response.rect.height();
+            let used = ui
+                .scope_builder(UiBuilder::new().max_rect(footer_rect), footer)
+                .response
+                .rect
+                .height();
             if (used - footer_height).abs() > 0.5 {
                 ctx.data_mut(|d| d.insert_temp(footer_id, used));
                 ctx.request_repaint();
@@ -584,17 +851,116 @@ pub fn show(
     if horiz_key
         && !state.on_tabs
         && let Some(id) = ctx.memory(|m| m.focused())
-        && ctx.read_response(id).is_some_and(|r| page_area.contains(r.rect.center()))
+        && ctx
+            .read_response(id)
+            .is_some_and(|r| page_area.contains(r.rect.center()))
     {
         state.horiz_from = Some(id);
         ctx.request_repaint();
     }
 
-    if !frame.sub_page && let Some(id) = ctx.memory(|m| m.focused()) {
-        let leaving = ctx.read_response(id).is_some_and(|r| footer_area.intersects(r.rect));
+    if !frame.sub_page
+        && let Some(id) = ctx.memory(|m| m.focused())
+    {
+        let leaving = ctx
+            .read_response(id)
+            .is_some_and(|r| footer_area.intersects(r.rect));
         state.focus = (!leaving).then_some(id);
     }
+    state.page_area = (page_area.height() > 8.0).then_some(page_area);
     shown
+}
+
+/// Where Up (`down` false) or Down goes from `focused`, by last frame's layout: Some(None) to stay,
+/// None when `focused` is not the Control Center's. egui's own pick weighs a page row scrolled out
+/// of sight where it is laid out, beyond the page's visible part: from the last row in sight,
+/// Return to stream scored nearer than the next row; and from Return to stream that row, laid
+/// out under it, scored as the way down, so Down went back into the page. Here a page row goes to
+/// the page's next row, in sight or not (the page scrolls to it), and leaves the page only past
+/// its first or last row; from the tab bar or the footer only what shows counts.
+fn vertical_target(ctx: &Context, focused: Id, down: bool, page: Rect) -> Option<Option<Id>> {
+    let (from, widgets) = ctx.viewport(|v| {
+        let from = *v.prev_pass.widgets.get(focused)?;
+        let widgets: Vec<egui::WidgetRect> = v
+            .prev_pass
+            .widgets
+            .get_layer(from.layer_id)
+            .copied()
+            .collect();
+        Some((from, widgets))
+    })?;
+    if from.layer_id.id != Id::unique("control-center") {
+        return None;
+    }
+    // A row the page's scroll hides entirely is clipped to nothing; only the page clips.
+    let in_page = |w: &egui::WidgetRect| {
+        !w.interact_rect.is_positive() || page.contains(w.interact_rect.center())
+    };
+    let candidates = || {
+        widgets
+            .iter()
+            .filter(|w| w.id != focused && w.visible && w.enabled && w.sense.is_focusable())
+    };
+    let shown_outside = || {
+        candidates()
+            .filter(|w| w.interact_rect.is_positive() && !in_page(w))
+            .map(|w| (w.id, w.interact_rect))
+    };
+    Some(if in_page(&from) {
+        nearest(
+            from.rect,
+            down,
+            candidates().filter(|w| in_page(w)).map(|w| (w.id, w.rect)),
+        )
+        .or_else(|| nearest(from.interact_rect, down, shown_outside()))
+    } else {
+        let shown_in_page = candidates()
+            .filter(|w| w.interact_rect.is_positive() && in_page(w))
+            .map(|w| (w.id, w.interact_rect));
+        nearest(
+            from.interact_rect,
+            down,
+            shown_in_page.chain(shown_outside()),
+        )
+    })
+}
+
+/// The nearest of `candidates` below `from` (above it unless `down`), scored as egui scores its
+/// own moves; of two equally near, the one more in line, then the left one (Disconnect before Quit
+/// game under Return to stream).
+fn nearest(from: Rect, down: bool, candidates: impl Iterator<Item = (Id, Rect)>) -> Option<Id> {
+    // As egui: ranges that overlap by half the shorter are level.
+    fn range_diff(a: egui::Rangef, b: egui::Rangef) -> f32 {
+        if a.intersection(b).span() >= 0.5 * b.span().min(a.span()) {
+            0.0
+        } else {
+            a.center() - b.center()
+        }
+    }
+    let way = if down { 1.0 } else { -1.0 };
+    candidates
+        .filter_map(|(id, rect)| {
+            let to = vec2(
+                range_diff(rect.x_range(), from.x_range()),
+                range_diff(rect.y_range(), from.y_range()),
+            );
+            let cos = to.normalized().y * way;
+            // Within 45° of straight up or down (a NaN, for a candidate level both ways, is not).
+            (cos >= std::f32::consts::FRAC_1_SQRT_2).then(|| {
+                (
+                    to.length() / (cos * cos),
+                    (rect.center().x - from.center().x).abs(),
+                    rect.left(),
+                    id,
+                )
+            })
+        })
+        .min_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then(a.1.total_cmp(&b.1))
+                .then(a.2.total_cmp(&b.2))
+        })
+        .map(|(.., id)| id)
 }
 
 #[cfg(test)]

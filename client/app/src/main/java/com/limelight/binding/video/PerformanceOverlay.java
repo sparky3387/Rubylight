@@ -19,6 +19,10 @@ import java.util.ArrayList;
 import java.util.Locale;
 import java.util.Map;
 
+/**
+ * Formats compact, micro, statistics, and debug performance-overlay text, stream health badges,
+ * and host hardware metrics for display over a stream.
+ */
 public final class PerformanceOverlay {
     /** One line: rendered FPS, network round trip and frame loss behind a health dot. The default. */
     public static final String MODE_COMPACT = "compact";
@@ -261,8 +265,8 @@ public final class PerformanceOverlay {
     /**
      * Formats clock-synced end-to-end capture-to-display (or capture-to-submit) latency with a
      * conservative upward-rounded uncertainty bound matching desktop's {@code CaptureLatencyStats::format_hud}.
-     * When {@code context != null} and {@code !includeP95} (Statistics mode), uses localized strings
-     * and the context's {@link Locale} decimal formatting; Debug mode ({@code includeP95}) keeps the
+     * The detailed custom HUD uses localized strings and the context's {@link Locale} decimal
+     * formatting. Debug mode ({@code includeP95}) keeps the
      * concise diagnostic English format with p95.
      */
     public static String captureLatencyLine(Context context, boolean displayConfirmed, long medianUs, long p95Us,
@@ -296,12 +300,6 @@ public final class PerformanceOverlay {
     public static String captureLatencyLine(boolean displayConfirmed, long medianUs, long p95Us,
                                             long uncertaintyUs, boolean includeP95) {
         return captureLatencyLine(null, displayConfirmed, medianUs, p95Us, uncertaintyUs, includeP95);
-    }
-
-    /** Appends the clock-synced capture-to-display latency line to the Statistics overlay when present. */
-    public static CharSequence withCaptureLatency(CharSequence statistics, String line) {
-        if (line == null || line.isEmpty()) return statistics;
-        return TextUtils.concat(statistics, "\n", line);
     }
 
     public static Health health(float shownFps, float receivedFps, float networkMs, float frameLossPercent,
@@ -532,13 +530,20 @@ public final class PerformanceOverlay {
             hardware.append('\n').append(context.getString(R.string.hardware_sample,
                     metrics.sampledAtUnixMs, metrics.intervalMs));
         }
-        for (HardwareMetrics.Gpu gpu : metrics.gpus) {
+        for (int i = 0; i < metrics.gpus.size(); i++) {
+            HardwareMetrics.Gpu gpu = metrics.gpus.get(i);
             Map<String, Double> values = gpu.metrics;
             if (!debug) {
-                hardware.append('\n').append(context.getString(R.string.hardware_gpu_summary, gpu.id,
-                        hardwareValue(locale, values, "gpu_usage_percent", "%.1f"),
-                        hardwareValue(locale, values, "gpu_temperature_c", "%.1f"),
-                        hardwareValue(locale, values, "gpu_power_w", "%.1f")));
+                String usage = hardwareValue(locale, values, "gpu_usage_percent", "%.1f");
+                String temp = hardwareValue(locale, values, "gpu_temperature_c", "%.1f");
+                String power = hardwareValue(locale, values, "gpu_power_w", "%.1f");
+                if (!gpu.label.isEmpty()) {
+                    hardware.append('\n').append(context.getString(R.string.hardware_gpu_summary_named,
+                            gpu.label, usage, temp, power));
+                } else {
+                    hardware.append('\n').append(context.getString(R.string.hardware_gpu_summary,
+                            i + 1, usage, temp, power));
+                }
                 // The encoder load is left out where the PC sends none, as older PCs do.
                 if (values.containsKey("gpu_encoder_percent")) {
                     hardware.append(" · ").append(context.getString(R.string.hardware_gpu_encoder_summary,

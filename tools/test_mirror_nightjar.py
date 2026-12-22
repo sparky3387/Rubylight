@@ -2,6 +2,7 @@
 import contextlib
 import io
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -41,14 +42,33 @@ class Repo:
 
 
 class MirrorTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._template_tmp = tempfile.TemporaryDirectory()
+        nj = Repo(os.path.join(cls._template_tmp.name, 'nj'))
+        nj.commit('app/a.txt', '1', 'nj one')
+        nj.commit('app/b.txt', '2', 'nj two')
+        mono = Repo(os.path.join(cls._template_tmp.name, 'mono'))
+        mono.commit('rust/r.txt', 'r', 'host one')
+        mono.git('subtree', 'add', '-q', '--prefix', 'client', nj.path, 'main')
+        cls._template_n = max(nj.n, mono.n)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._template_tmp.cleanup()
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.nj = Repo(os.path.join(self.tmp.name, 'nj'))
-        self.nj.commit('app/a.txt', '1', 'nj one')
-        self.nj.commit('app/b.txt', '2', 'nj two')
-        self.mono = Repo(os.path.join(self.tmp.name, 'mono'))
-        self.mono.commit('rust/r.txt', 'r', 'host one')
-        self.mono.git('subtree', 'add', '-q', '--prefix', 'client', self.nj.path, 'main')
+        shutil.copytree(os.path.join(self._template_tmp.name, 'nj'), os.path.join(self.tmp.name, 'nj'))
+        shutil.copytree(os.path.join(self._template_tmp.name, 'mono'), os.path.join(self.tmp.name, 'mono'))
+        self.nj = Repo.__new__(Repo)
+        self.nj.path = os.path.join(self.tmp.name, 'nj')
+        self.nj.n = self._template_n
+        self.mono = Repo.__new__(Repo)
+        self.mono.path = os.path.join(self.tmp.name, 'mono')
+        self.mono.n = self._template_n
+        self.nj.git('update-index', '-q', '--refresh')
+        self.mono.git('update-index', '-q', '--refresh')
         self.git = m.Git(self.mono.path)
 
     def tearDown(self):
@@ -210,6 +230,35 @@ class MirrorTest(unittest.TestCase):
         self.mono.git('revert', '--no-edit', c_un)
         result = m.split(self.git, 'HEAD', pub)
         self.check(result, pub, ['unmirrored client', 'pull nj', 'Revert "unmirrored client"'])
+
+
+class MirrorGatePathspecTests(unittest.TestCase):
+    def test_mirror_gate_matches_apple_workflow_push_paths(self):
+        import pathlib
+        import shlex
+        import yaml
+
+        root = pathlib.Path(__file__).resolve().parents[1]
+        mirror = yaml.safe_load((root / '.github/workflows/nightjar-mirror.yml').read_text(encoding='utf-8'))
+        gate = next(s['run'] for s in mirror['jobs']['mirror']['steps'] if s.get('id') == 'gate')
+        start = gate.index('if ! check nightjar-android.yml')
+        block = gate[start : gate.index('; then', start)].replace('\\\n', ' ')
+        calls = {}
+        for part in block.split('||'):
+            tokens = shlex.split(part.replace('if ! ', '').replace('! ', '').strip())
+            self.assertEqual(tokens[0], 'check', tokens)
+            calls[tokens[1]] = tokens[2:]
+
+        for wf_name in ('nightjar-macos.yml', 'nightjar-ios.yml'):
+            wf = yaml.safe_load((root / '.github/workflows' / wf_name).read_text(encoding='utf-8'))
+            on_cfg = wf.get('on') or wf.get(True)
+            push_paths = on_cfg['push']['paths']
+            expected = {
+                p[:-3] if p.endswith('/**') else (f':(glob){p}' if '*' in p else p)
+                for p in push_paths
+            }
+            actual = set(calls[wf_name])
+            self.assertEqual(actual, expected, f'{wf_name} gate pathspecs drifted from push.paths')
 
 
 if __name__ == '__main__':

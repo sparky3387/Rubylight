@@ -3,7 +3,38 @@
 
 use super::*;
 
+/// Whether `slot` currently holds a live NVENC input or D3D12 output mapping.
+fn slot_mapped(slot: &Slot) -> bool {
+    !slot.mapped.is_null()
+        || slot
+            .d3d12
+            .as_ref()
+            .is_some_and(|resources| !resources.mapped.is_null())
+}
+
 impl Session {
+    /// Whether any non-pending slot still holds an NVENC input or D3D12 output
+    /// mapping after a failed `nvEncUnmapInputResource`. Per `nvEncodeAPI.h:4134`,
+    /// the client must not access or remap a surface while it remains mapped by
+    /// the encoder, so any failed unmap is fatal for the session.
+    pub(super) fn has_unmap_failure(&self) -> bool {
+        self.slots.iter().enumerate().any(|(index, slot)| {
+            slot_mapped(slot) && !self.pending.iter().any(|pending| pending.slot == index)
+        })
+    }
+
+    /// Refuse all further submissions or polls once any `nvEncUnmapInputResource`
+    /// call has failed so no surface can be written to or remapped while the
+    /// driver may still hold it (`nvEncodeAPI.h:4134`).
+    pub(super) fn check_unmap_healthy(&self) -> Result<()> {
+        if self.has_unmap_failure() {
+            bail!(
+                "NVENC failed to unmap a previously mapped surface; refusing to reuse or remap surfaces until the encoder is recreated"
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn submit(
         &mut self,
         slot: usize,
@@ -22,13 +53,17 @@ impl Session {
         again: Option<Again>,
         skip_cuda_copy: bool,
     ) -> Result<()> {
+        self.check_unmap_healthy()?;
         if again.is_none() && self.d3d12.is_some() {
             self.ensure_d3d12_overlap()?;
         }
         let guard = self.guard()?;
         let frame = again.map_or(self.next, |again| again.frame);
         self.check_d3d12_slot_capacity()?;
-        if self.pending.len() >= MAX_PENDING || self.pending.iter().any(|p| p.slot == slot) {
+        if self.pending.len() >= MAX_PENDING
+            || self.pending.iter().any(|p| p.slot == slot)
+            || slot_mapped(&self.slots[slot])
+        {
             bail!("NVENC input is still in flight");
         }
         // A D3D12 picture waits on the GPU for its conversion's fence.
@@ -57,18 +92,26 @@ impl Session {
         // SAFETY: `registered` is this slot's live registration and no pending frame has it mapped
         // (checked above).
         let status = unsafe { (self.functions.nvEncMapInputResource.unwrap())(self.raw, &mut map) };
-        self.slots[slot].mapped = map.mappedResource;
         self.check(status, "map encoder input")?;
+        self.slots[slot].mapped = map.mappedResource;
         if map.mappedResource.is_null() || map.mappedBufferFmt != self.input_buffer_format() {
             if !self.slots[slot].mapped.is_null() {
                 // SAFETY: `mapped` was just mapped above and no picture consumed it.
-                let _ = unsafe {
+                let unmap_status = unsafe {
                     (self.functions.nvEncUnmapInputResource.unwrap())(
                         self.raw,
                         self.slots[slot].mapped,
                     )
                 };
-                self.slots[slot].mapped = ptr::null_mut();
+                if unmap_status == SUCCESS {
+                    self.slots[slot].mapped = ptr::null_mut();
+                } else {
+                    tracing::error!(
+                        status = unmap_status,
+                        "NVENC failed to unmap incompatible input; session must be recreated"
+                    );
+                    self.check(unmap_status, "unmap incompatible input")?;
+                }
             }
             bail!("NVENC mapped an incompatible input");
         }
@@ -86,13 +129,21 @@ impl Session {
                 unsafe { (self.functions.nvEncMapInputResource.unwrap())(self.raw, &mut output) };
             if status != SUCCESS || output.mappedResource.is_null() {
                 // SAFETY: `mapped` is the input mapping made above, which no picture took.
-                let _ = unsafe {
+                let unmap_status = unsafe {
                     (self.functions.nvEncUnmapInputResource.unwrap())(
                         self.raw,
                         self.slots[slot].mapped,
                     )
                 };
-                self.slots[slot].mapped = ptr::null_mut();
+                if unmap_status == SUCCESS {
+                    self.slots[slot].mapped = ptr::null_mut();
+                } else {
+                    tracing::error!(
+                        status = unmap_status,
+                        "NVENC failed to unmap input after D3D12 output map failure; session must be recreated"
+                    );
+                    self.check(unmap_status, "unmap input after D3D12 output map failure")?;
+                }
                 self.check(status, "map D3D12 output")?;
                 bail!("NVENC mapped no D3D12 output");
             }
@@ -112,10 +163,11 @@ impl Session {
             );
         }
         let metadata = self.encoded_metadata();
+        let metadata_changed = metadata != self.submitted_metadata;
         let rollover_idr = again.is_none()
             && !idr
             && !self.force_idr
-            && metadata == self.submitted_metadata
+            && !metadata_changed
             && self.needs_idr_rollover(frame);
         if rollover_idr {
             tracing::info!(
@@ -123,11 +175,7 @@ impl Session {
                 "forcing HEVC keyframe rollover before 2^15 picture order count"
             );
         }
-        let idr = if again.is_some() {
-            idr || self.force_idr || metadata != self.submitted_metadata
-        } else {
-            self.keyframe(idr)
-        };
+        let idr = idr || self.force_idr || metadata_changed || rollover_idr;
         // The session's picture parameters, zeroed once at open: this resets
         // the fields that change per frame and leaves the rest -- the
         // reserved areas NV_ENC_PIC_PARAMS requires to stay zero included --
@@ -155,7 +203,7 @@ impl Session {
         };
         self.picture.qpDeltaMap = ptr::null_mut();
         self.picture.qpDeltaMapSize = 0;
-        if self.stream.hdr && self.api >= ApiVersion(13, 0) {
+        if self.stream.hdr && !self.stream.hlg() && self.api >= ApiVersion(13, 0) {
             *self.slots[slot].metadata.mastering = *self.metadata.mastering;
             *self.slots[slot].metadata.light = *self.metadata.light;
             let mastering_ptr = if self.slots[slot].metadata.mastering.maxLuma != 0 {
@@ -212,18 +260,44 @@ impl Session {
         if status != SUCCESS && status != _NVENCSTATUS_NV_ENC_ERR_NEED_MORE_INPUT {
             self.force_idr |= idr;
             // The input stays registered; only this frame's mapping goes.
+            // Keep handles set if unmapping fails so cleanup retries them and
+            // `has_unmap_failure()` fatally blocks any subsequent surface reuse
+            // or remap (`nvEncodeAPI.h:4134`).
             // SAFETY: `mapped` is the mapping made above, which the rejected picture never took.
-            let _ = unsafe {
+            let input_unmap = unsafe {
                 (self.functions.nvEncUnmapInputResource.unwrap())(self.raw, self.slots[slot].mapped)
             };
-            self.slots[slot].mapped = ptr::null_mut();
-            if let Some(resources) = self.slots[slot].d3d12.as_mut() {
+            if input_unmap == SUCCESS {
+                self.slots[slot].mapped = ptr::null_mut();
+            } else {
+                tracing::error!(
+                    status = input_unmap,
+                    "NVENC failed to unmap input after rejected submit; session must be recreated"
+                );
+            }
+            let output_unmap = if let Some(resources) = self.slots[slot].d3d12.as_mut() {
                 // SAFETY: The D3D12 output mapping made above, which the rejected picture never
                 // took.
-                let _ = unsafe {
+                let unmap = unsafe {
                     (self.functions.nvEncUnmapInputResource.unwrap())(self.raw, resources.mapped)
                 };
-                resources.mapped = ptr::null_mut();
+                if unmap == SUCCESS {
+                    resources.mapped = ptr::null_mut();
+                } else {
+                    tracing::error!(
+                        status = unmap,
+                        "NVENC failed to unmap D3D12 output after rejected submit; session must be recreated"
+                    );
+                }
+                unmap
+            } else {
+                SUCCESS
+            };
+            if input_unmap != SUCCESS {
+                self.check(input_unmap, "unmap input after rejected submit")?;
+            }
+            if output_unmap != SUCCESS {
+                self.check(output_unmap, "unmap D3D12 output after rejected submit")?;
             }
             self.check(status, "submit picture")?;
         }

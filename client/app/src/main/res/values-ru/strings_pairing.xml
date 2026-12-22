@@ -7,7 +7,13 @@
     <string name="pair_otp_invalid_pin">Введите четырёхзначный PIN-код с ПК.</string>
     <string name="pair_otp_invalid_passphrase">Введите кодовую фразу ПК (не менее четырёх символов).</string>
     <string name="guide_title">Подключение к ПК</string>
-    <string name="guide_text">Nightjar находит ПК в этой сети, на которых работает совместимое с Moonlight приложение для трансляции. Выберите свой, затем введите PIN-код, показанный на этом устройстве, в настройках или веб-интерфейсе ПК.</string>
+    <string name="guide_text">Запустите приложение для трансляции на ПК. Выберите ПК в Nightjar и введите PIN-код в приложении на ПК.</string>
     <string name="guide_done">ОК</string>
     <string name="guide_troubleshooting">Справка</string>
+    <string name="pair_guide_devices">На ПК откройте консоль приложения для трансляции и выберите «Devices».</string>
+    <string name="pair_guide_generic">На ПК откройте приложение для трансляции и найдите запрос на сопряжение.</string>
+    <string name="pair_guide_enter">Выберите это устройство и введите PIN-код выше.</string>
+    <string name="pair_success_named">Выполнено сопряжение с %1$s</string>
+    <string name="discovery_start">Запустите приложение для трансляции на ПК и подключите оба устройства к одной сети.</string>
+    <string name="pair_guide_enter_named">Выберите %1$s и введите PIN-код выше.</string>
 </resources>

@@ -452,6 +452,41 @@ fn couch_menu_select_chord_warns_when_back_button_timeout_fires_first() {
         ),
         None
     );
+    // And when read from Config via Policy::back_button_timeout:
+    let from_cfg = |text: &str| {
+        let config = Config::parse(text).unwrap();
+        OpenWith::from_config(&config)
+            .select_conflict(crate::input_policy::back_button_timeout(&config))
+    };
+    assert_eq!(from_cfg(select), None);
+    assert_eq!(
+        from_cfg(&format!("{select}back_button_timeout = -1\n")),
+        None
+    );
+    assert!(from_cfg(&format!("{select}back_button_timeout = 500\n")).is_some());
+    assert_eq!(
+        from_cfg(&format!("{select}back_button_timeout = 1000\n")),
+        None
+    );
+
+    // Custom guide_button_chord conflicts only when the Couch Menu chord holds all guide chord buttons.
+    let l3r3_guide = crate::input_policy::GuideButtonChord::parse("l3+r3").unwrap();
+    let quad_guide = crate::input_policy::GuideButtonChord::parse("lb+rb+start+select").unwrap();
+    let default_menu = OpenWith::from_config(&Config::default());
+    let warn = default_menu
+        .guide_conflict(Some(Duration::from_millis(500)), l3r3_guide)
+        .expect("l3+r3 guide chord fires before default l3+r3 couch menu");
+    assert!(warn.contains("holds l3+r3 for 1000 ms"), "{warn}");
+    assert_eq!(
+        default_menu.guide_conflict(Some(Duration::from_millis(500)), quad_guide),
+        None
+    );
+    let select_menu = OpenWith::from_config(&Config::parse(select).unwrap());
+    assert_eq!(
+        select_menu.guide_conflict(Some(Duration::from_millis(500)), quad_guide),
+        None,
+        "select alone does not trigger a 4-button guide chord"
+    );
 }
 
 #[test]

@@ -65,11 +65,17 @@ fn retire_unreturned_state(
     }
     references.disable();
     match unreturned_notice(probe, Some(stale_pts)) {
-        Unreturned::Warning(message) => warnings.event(
-            "encoder_dropped",
-            &message,
-            butterpollo_media_policy::EVENT_PERIOD,
-        ),
+        Unreturned::Warning(message) => {
+            tracing::warn!(
+                pts = stale_pts,
+                "AMF returned no output for a frame within two seconds; dropping it and requesting a keyframe"
+            );
+            warnings.event(
+                "encoder_dropped",
+                &message,
+                butterpollo_media_policy::EVENT_PERIOD,
+            );
+        }
         Unreturned::Probe(message) => tracing::info!("{message}"),
     }
     *recover = true;
@@ -139,6 +145,12 @@ impl Encoder {
     /// Finished output.
     pub fn poll(&mut self) -> Result<Vec<Encoded>> {
         self.poll_now()
+    }
+    /// The last poll consumed a slice of a joined frame or resubmitted a
+    /// scene cut as an IDR. Both need another output event before a complete
+    /// frame can be sent. A poll of an empty queue clears this flag.
+    pub(crate) fn output_held(&self) -> bool {
+        self.unit_held
     }
     /// An event set while the output thread has output queued, to end the
     /// caller's wait for output; `None` while nothing is in flight.
@@ -219,6 +231,12 @@ impl Encoder {
                     (output_thread::QueuedOutput::Raw(code, data as usize), false)
                 }
             };
+            // The hardware's completion: the output thread's push, or this
+            // thread's own query when it extracts nothing.
+            let ready_at = match &queued {
+                output_thread::QueuedOutput::Extracted(ex) => ex.ready_at,
+                output_thread::QueuedOutput::Raw(..) => Instant::now(),
+            };
             let (pts, kind, picture_type, mut extracted_bytes, raw_buffer) = match queued {
                 output_thread::QueuedOutput::Extracted(ex) => {
                     self.last_query = Some(AMF_RESULT_AMF_OK);
@@ -232,23 +250,45 @@ impl Encoder {
                 }
                 output_thread::QueuedOutput::Raw(code, data_addr) => {
                     let data = data_addr as *mut AMFData;
+                    let release_data = |ptr: *mut AMFData| {
+                        if !ptr.is_null()
+                            && !(*ptr).pVtbl.is_null()
+                            && let Some(release) = (*(*ptr).pVtbl).Release
+                        {
+                            release(ptr);
+                        }
+                    };
                     self.last_query = Some(code);
                     if code == AMF_RESULT_AMF_REPEAT
                         || code == AMF_RESULT_AMF_EOF
                         || code == AMF_RESULT_AMF_NEED_MORE_INPUT
                     {
+                        // Release any unexpected buffer returned alongside an
+                        // empty-output status so the driver never leaks a slot.
+                        release_data(data);
                         // A late caller does not mean the GPU stopped producing.
                         // Query first, preserving ready pictures and their timestamps;
                         // only an empty query can retire an unanswered submission.
                         self.expire_unreturned();
                         return Ok(more);
                     }
-                    check(code)?;
+                    if let Err(error) = check(code) {
+                        release_data(data);
+                        return Err(error);
+                    }
                     if data.is_null() {
                         self.expire_unreturned();
                         return Ok(more);
                     }
                     let buffer = data as *mut AMFBuffer;
+                    // Checked acquisition before the data/buffer slots
+                    // below are called.
+                    if let Err(error) = validate_data(data, "AMF encoder output")
+                        .and_then(|()| validate_buffer(buffer, "AMF encoder output"))
+                    {
+                        release_data(data);
+                        return Err(error);
+                    }
                     let pts = ((*(*data).pVtbl).GetPts.unwrap())(data);
                     if self.unit_log.is_some() && self.log_unit(buffer, pts) {
                         return Ok(more);
@@ -267,13 +307,23 @@ impl Encoder {
                     };
                     let _ =
                         (v.GetProperty.unwrap())(buffer, static_wide(prop).as_ptr(), &mut picture);
-                    self.focus_feedback(buffer, pts, kind != Some(1));
+                    if self.in_flight.iter().any(|s| s.pts == pts) {
+                        self.focus_feedback(buffer, pts, kind != Some(1));
+                    }
                     let picture_type = if picture.type_ == AMF_VARIANT_TYPE_AMF_VARIANT_INT64 {
                         Some(picture.__bindgen_anon_1.int64Value)
                     } else {
                         None
                     };
                     (pts, kind, picture_type, None, buffer)
+                }
+            };
+            let release_raw = |raw_buffer: *mut AMFBuffer| {
+                if !raw_buffer.is_null()
+                    && !(*raw_buffer).pVtbl.is_null()
+                    && let Some(release) = (*(*raw_buffer).pVtbl).Release
+                {
+                    release(raw_buffer);
                 }
             };
             // In slice output mode a frame stays in flight until its last unit.
@@ -299,24 +349,31 @@ impl Encoder {
                     );
                 },
             );
-            let latency = submission.as_ref().map(|s| s.started.elapsed());
-            let presentation = submission.as_ref().map(|s| s.presentation);
-            let timing = submission
-                .as_ref()
-                .map(|s| (s.accepted, s.accepted.duration_since(s.started)));
-            let requested_idr = submission.as_ref().is_some_and(|s| s.idr);
-            let frame_cap_bytes = submission.as_ref().and_then(|s| s.frame_cap_bytes);
-            let frame_cap_target = submission.as_ref().and_then(|s| s.frame_cap_target);
-            let reencoded = submission.as_ref().is_some_and(|s| s.reencoded);
-            let after_invalidation = submission.is_some_and(|s| s.after_invalidation);
-            let ltr_marked = submission.is_some_and(|s| s.ltr_marked);
-            let skipped = submission.map_or(0, |s| s.skipped);
-            let release_raw = |raw_buffer: *mut AMFBuffer| {
-                if !raw_buffer.is_null() {
-                    let v = &*(*raw_buffer).pVtbl;
-                    (v.Release.unwrap())(raw_buffer);
+            let Some(submission) = submission else {
+                tracing::warn!(
+                    pts,
+                    in_flight = self.in_flight.len(),
+                    "dropping unmatched or already-retired AMF output buffer"
+                );
+                release_raw(raw_buffer);
+                if let Some(bytes) = extracted_bytes.take() {
+                    crate::frame_pool::give(bytes);
                 }
+                return Ok(more);
             };
+            let latency = Some(submission.started.elapsed());
+            let presentation = Some(submission.presentation);
+            let timing = Some((
+                submission.accepted,
+                submission.accepted.duration_since(submission.started),
+            ));
+            let requested_idr = submission.idr;
+            let frame_cap_bytes = submission.frame_cap_bytes;
+            let frame_cap_target = submission.frame_cap_target;
+            let reencoded = submission.reencoded;
+            let after_invalidation = submission.after_invalidation;
+            let ltr_marked = submission.ltr_marked;
+            let skipped = submission.skipped;
             let (raw_slice_ptr, size) = if let Some(ref bytes) = extracted_bytes {
                 (bytes.as_ptr(), bytes.len())
             } else {
@@ -356,7 +413,7 @@ impl Encoder {
                     Err(error) => {
                         self.reencode_failures += 1;
                         tracing::error!(error = %format!("{error:#}"), pts, bytes = size, failures = self.reencode_failures, "AMF could not encode an oversize scene cut again as a keyframe; sending the inter frame, which loses its FEC. Report this with the host log.");
-                        self.warnings.event("encoder_reencode", &format!("AMF could not encode an oversize scene cut again as a keyframe ({error:#}); the frame goes without full FEC and may freeze the picture briefly. Report this with the host log."), butterpollo_media_policy::EVENT_PERIOD);
+                        self.warnings.event("encoder_reencode", "AMF could not encode an oversize scene cut again as a keyframe; the frame goes without full FEC and may freeze the picture briefly. Report this with the host log.", butterpollo_media_policy::EVENT_PERIOD);
                     }
                 }
             }
@@ -409,6 +466,17 @@ impl Encoder {
                 }
                 self.references.encoded(idr, frame_bytes);
             }
+            // Move the already-extracted pooled buffer directly when header repair
+            // left the bytes untouched, avoiding a second copy on the session thread
+            // in both slice delivery and whole-frame mode.
+            let sent = match (sent, extracted_bytes.take()) {
+                (std::borrow::Cow::Borrowed(_), Some(owned)) => std::borrow::Cow::Owned(owned),
+                (std::borrow::Cow::Owned(rewritten), Some(unused)) => {
+                    crate::frame_pool::give(unused);
+                    std::borrow::Cow::Owned(rewritten)
+                }
+                (sent, None) => sent,
+            };
             if self.slice_blocks > 0 {
                 let streamable = !self.slices_joined
                     && !idr
@@ -425,9 +493,6 @@ impl Encoder {
                         idr,
                     });
                 release_raw(raw_buffer);
-                if let Some(bytes) = extracted_bytes.take() {
-                    crate::frame_pool::give(bytes);
-                }
                 // Whether a frame is a keyframe is read from its first slice.
                 // If a later one says otherwise, that assumption is wrong for
                 // this driver: say so, once, rather than stream a keyframe.
@@ -490,20 +555,11 @@ impl Encoder {
                     reencoded: whole && reencoded,
                     frame_cap_target,
                     latency,
+                    ready_at: Some(ready_at),
                     presentation,
                 });
                 return Ok(more);
             }
-            // Move the already-extracted pooled buffer directly when header repair
-            // left the bytes untouched, avoiding a second copy on the session thread.
-            let sent = match (sent, extracted_bytes.take()) {
-                (std::borrow::Cow::Borrowed(_), Some(owned)) => std::borrow::Cow::Owned(owned),
-                (std::borrow::Cow::Owned(rewritten), Some(unused)) => {
-                    crate::frame_pool::give(unused);
-                    std::borrow::Cow::Owned(rewritten)
-                }
-                (sent, None) => sent,
-            };
             let (bytes, frame_cap_bytes) = if self.codec == 0 && idr && self.references.enabled() {
                 let mut recovered = crate::frame_pool::take(sent.len());
                 butterpollo_media_policy::bitstream::h264_reference_recovery_into(
@@ -536,6 +592,7 @@ impl Encoder {
                 reencoded,
                 frame_cap_target,
                 latency,
+                ready_at: Some(ready_at),
                 presentation,
             });
             Ok(more)
@@ -609,26 +666,49 @@ impl Encoder {
             .as_deref()
             .map_or(0, dynamic::Dynamic::headroom);
         let result = match self.repair_headers.as_mut() {
-            // HEVC's rewrite of every P-frame goes into a pooled buffer with
-            // headroom for widened slice headers and dynamic HDR metadata,
-            // returned to the pool when nothing in the frame changed.
+            // HEVC's POC widening plans before taking a pooled buffer, so
+            // unchanged units (e.g. already-wide streams, standalone IDR/PPS
+            // NALs, or dependent slices) avoid acquiring and copying a buffer.
             Some(butterpollo_media_policy::bitstream::RepairHeaders::Hevc(order)) => {
-                let mut pooled = crate::frame_pool::take(
-                    bytes.len().saturating_add(64).saturating_add(headroom),
-                );
-                match order.rewrite_into(bytes, &mut pooled) {
-                    Ok(true) => Ok(std::borrow::Cow::Owned(pooled)),
-                    Ok(false) => {
-                        crate::frame_pool::give(pooled);
-                        Ok(std::borrow::Cow::Borrowed(bytes))
+                match order.plan_rewrite(bytes) {
+                    Ok(false) => Ok(std::borrow::Cow::Borrowed(bytes)),
+                    Ok(true) => {
+                        let mut pooled = crate::frame_pool::take(
+                            bytes.len().saturating_add(64).saturating_add(headroom),
+                        );
+                        match order.apply_planned_into(bytes, &mut pooled) {
+                            Ok(()) => Ok(std::borrow::Cow::Owned(pooled)),
+                            Err(error) => {
+                                crate::frame_pool::give(pooled);
+                                Err(error)
+                            }
+                        }
                     }
-                    Err(error) => {
-                        crate::frame_pool::give(pooled);
-                        Err(error)
-                    }
+                    Err(error) => Err(error),
                 }
             }
-            headers => butterpollo_media_policy::bitstream::repaired(headers, bytes, skipped),
+            // H.264's frame_num renumbering plans before taking a pooled buffer,
+            // so unchanged frames (e.g. ordinary P-frames with skipped == 0)
+            // avoid acquiring and immediately freeing one.
+            Some(butterpollo_media_policy::bitstream::RepairHeaders::H264(numbers)) => {
+                match numbers.plan_rewrite(bytes, skipped) {
+                    Ok(false) => Ok(std::borrow::Cow::Borrowed(bytes)),
+                    Ok(true) => {
+                        let mut pooled = crate::frame_pool::take(
+                            bytes.len().saturating_add(64).saturating_add(headroom),
+                        );
+                        match numbers.apply_planned_into(bytes, &mut pooled) {
+                            Ok(()) => Ok(std::borrow::Cow::Owned(pooled)),
+                            Err(error) => {
+                                crate::frame_pool::give(pooled);
+                                Err(error)
+                            }
+                        }
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            None => Ok(std::borrow::Cow::Borrowed(bytes)),
         };
         match result {
             Ok(bytes) => Some(bytes),
@@ -645,7 +725,11 @@ impl Encoder {
     /// Slice output of a frame that never got its last unit: the sender may
     /// have started it, so the next frame is a keyframe.
     fn lost_frame(&mut self, pts: i64) {
-        self.warnings.event("encoder_dropped", &format!("AMF returned frame {pts} in slices and never finished it; requesting a keyframe. You may see a pause; lower game GPU load or update the AMD driver if this repeats."), butterpollo_media_policy::EVENT_PERIOD);
+        tracing::warn!(
+            pts,
+            "AMF returned a frame in slices and never finished it; requesting a keyframe"
+        );
+        self.warnings.event("encoder_dropped", "AMF returned a frame in slices and never finished it; requesting a keyframe. You may see a pause; lower game GPU load or update the AMD driver if this repeats.", butterpollo_media_policy::EVENT_PERIOD);
         self.recover = true;
     }
     /// Blocks a P-frame is sent in, as its slices leave the encoder; 0 when
@@ -714,9 +798,9 @@ pub(super) fn unreturned_notice(probe: bool, pts: Option<i64>) -> Unreturned {
             "AMF returned no output for the probe's frame {pts:?} within two seconds; the driver was probably still starting up. The probe goes on with a keyframe and counts the codec by what it returns."
         ))
     } else {
-        Unreturned::Warning(format!(
-            "AMF returned no output for frame {pts:?} within two seconds; dropping it and requesting a keyframe. You may see a pause; lower game GPU load or update the AMD driver if this repeats."
-        ))
+        Unreturned::Warning(
+            "AMF returned no output for a frame within two seconds; dropping it and requesting a keyframe. You may see a pause; lower game GPU load or update the AMD driver if this repeats.".to_owned()
+        )
     }
 }
 

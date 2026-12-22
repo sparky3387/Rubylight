@@ -28,6 +28,7 @@ import com.limelight.nvstream.http.PairingManager;
 import com.limelight.nvstream.wol.WakeOnLanSender;
 import com.limelight.nvstream.wol.WakeTargets;
 import com.limelight.preferences.PreferenceConfiguration;
+import com.limelight.ui.AdaptiveGridView;
 import com.limelight.ui.AppTheme;
 import com.limelight.ui.GlassButton;
 import com.limelight.ui.GlassForm;
@@ -41,6 +42,10 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 
+/**
+ * Grid adapter presenting paired and discovered PCs grouped by live status, with phone/card
+ * layouts, running-game labels, and primary actions.
+ */
 public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
     /** What a PC row says, in the order rows are listed. */
     public enum RowState {
@@ -270,6 +275,8 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
         boolean away = state == RowState.OFFLINE || state == RowState.WAKING;
         boolean card = !(parentView instanceof PcRow);
         boolean running = state == RowState.RUNNING;
+        boolean tv = card && GlassForm.of(context) == GlassForm.TELEVISION;
+        boolean wide = tv && AdaptiveGridView.widePcCard(context.getResources().getConfiguration());
 
         // The glyph on the screen: the standby mark while away, a lock until paired, a spinner while looking.
         int glyph = away ? R.drawable.ic_glass_power : state == RowState.NOT_PAIRED ? R.drawable.ic_glass_lock : 0;
@@ -282,7 +289,9 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
 
         String status = statusText(context, obj);
         TextView statusView = parentView.findViewById(R.id.grid_status);
-        statusView.setText(shortStatus(context, obj));
+        // The entire game title has its own line above the TV grid.
+        if (tv && running && obj.runningGame != null) statusView.setText(R.string.console_badge_running);
+        else statusView.setText(shortStatus(context, obj));
         statusView.setCompoundDrawablesRelativeWithIntrinsicBounds(statusDot(state), 0, 0, 0);
 
         PcScreen screen = parentView.findViewById(R.id.grid_screen);
@@ -290,8 +299,9 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
         if (tiles == null) tiles = new TileBackdrops(context);
         ImageView face = parentView.findViewById(R.id.grid_backdrop);
         if (card) {
-            size(parentView.findViewById(R.id.grid_card), R.dimen.tile_height);
             MaterialCardView cardView = parentView.findViewById(R.id.grid_card);
+            if (wide) layOutWideCard(cardView);
+            size(cardView, tv);
             cardView.setCardBackgroundColor(StageView.groupFill(context));
             // The panel's lit edge; high contrast draws it solid.
             boolean solid = AppTheme.isHighContrast(context);
@@ -299,7 +309,7 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
                     : MaterialColors.getColor(cardView, R.attr.glassGroupRim));
             cardView.setStrokeWidth(solid ? context.getResources().getDimensionPixelSize(R.dimen.nj_glass_chrome_solid_rim_width)
                     : Math.max(1, Math.round(context.getResources().getDisplayMetrics().density * .75f)));
-            tiles.show(face, obj.details.uuid, obj.runningGame, state, TileBackdrops.Cut.SCREEN);
+            tiles.show(face, obj.details.uuid, obj.runningGame, state, tv ? TileBackdrops.Cut.COVER : TileBackdrops.Cut.SCREEN);
         } else {
             bindRow((PcRow) parentView, obj, running);
             ImageView cover = parentView.findViewById(R.id.grid_cover);
@@ -319,8 +329,13 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
                 ? installable
                 : HostUpdateChecker.availableVersion(context, obj.details.uuid, obj.details.caps);
         TextView updateView = parentView.findViewById(R.id.grid_update);
-        updateView.setVisibility(update == null ? View.GONE : View.VISIBLE);
-        if (update != null) {
+        updateView.setVisibility(update == null || wide ? View.GONE : View.VISIBLE);
+        if (update != null && wide) {
+            // At maximum type and UI sizes a third line would be clipped. Keep the version in the spoken description.
+            statusView.setText(context.getString(R.string.settings_joined, statusView.getText(),
+                    context.getString(R.string.update_available_title)));
+            status += ". " + context.getString(R.string.host_update_available, update);
+        } else if (update != null) {
             bindUpdatePill(parentView, updateView, obj, update, installable != null, card);
             status += ". " + updateView.getText();
         } else {
@@ -532,10 +547,35 @@ public class PcGridAdapter extends GenericGridAdapter<PcView.ComputerObject> {
                 + Math.round((scale - 1f) * resources.getDimension(R.dimen.tile_text_stack));
     }
 
-    private void size(View view, int dimen) {
-        if (view == null) return;
+    /** Keep the artwork beside the labels when they already fill a short TV card. */
+    private void layOutWideCard(View card) {
+        LinearLayout row = card.findViewById(R.id.grid_row);
+        if (row.getOrientation() == LinearLayout.HORIZONTAL) return;
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        View art = row.findViewById(R.id.grid_screen);
+        int width = Math.round(context.getResources().getDisplayMetrics().widthPixels * .15f);
+        art.setLayoutParams(new LinearLayout.LayoutParams(width, ViewGroup.LayoutParams.MATCH_PARENT));
+        View labels = row.findViewById(R.id.grid_labels);
+        LinearLayout.LayoutParams words = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        words.setMarginStart(context.getResources().getDimensionPixelSize(R.dimen.space_s));
+        words.setMarginEnd(context.getResources().getDimensionPixelSize(R.dimen.pc_more_inset));
+        labels.setLayoutParams(words);
+        TextView name = labels.findViewById(R.id.grid_text);
+        ((LinearLayout.LayoutParams) name.getLayoutParams()).topMargin = 0;
+        name.setIncludeFontPadding(false);
+        ((TextView) labels.findViewById(R.id.grid_status)).setIncludeFontPadding(false);
+    }
+
+    private void size(View view, boolean tv) {
         ViewGroup.LayoutParams params = view.getLayoutParams();
-        int height = tileHeight(context, dimen);
+        int height = tileHeight(context, R.dimen.tile_height);
+        if (tv && list != null && list.getMeasuredHeight() > 0) {
+            int reach = context.getResources().getDimensionPixelSize(R.dimen.tile_glow);
+            int room = list.getMeasuredHeight() - list.getPaddingTop() - list.getPaddingBottom() - 2 * reach;
+            // Fit a complete row between the title and the hints, including the ring on the last row.
+            if (room > 0) height = room;
+        }
         if (params.height != height) {
             params.height = height;
             view.setLayoutParams(params);

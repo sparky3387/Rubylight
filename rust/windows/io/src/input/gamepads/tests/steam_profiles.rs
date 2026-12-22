@@ -15,14 +15,13 @@ fn a_pad_that_will_not_unplug_at_session_end_keeps_its_slot_until_it_does() {
     assert!(SLOTS.lock().unwrap()[global as usize], "still reserved");
     assert!(STRANDED.lock().unwrap().contains(&global));
     // Still refused: it stays reserved.
-    let mut slots = *SLOTS.lock().unwrap();
-    reclaim(&mut slots, |_| anyhow::bail!("busy"));
-    assert!(slots[global as usize]);
+    let test_slots = std::sync::Mutex::new(*SLOTS.lock().unwrap());
+    reclaim(&test_slots, |_| anyhow::bail!("busy"));
+    assert!(test_slots.lock().unwrap()[global as usize]);
     assert!(STRANDED.lock().unwrap().contains(&global));
     // Unplugged at last: free again.
-    let mut slots = SLOTS.lock().unwrap();
     let mut tried = Vec::new();
-    reclaim(&mut slots, |g| {
+    reclaim(&SLOTS, |g| {
         tried.push(g);
         if g == u32::from(global) {
             Ok(())
@@ -31,7 +30,7 @@ fn a_pad_that_will_not_unplug_at_session_end_keeps_its_slot_until_it_does() {
         }
     });
     assert!(tried.contains(&u32::from(global)));
-    assert!(!slots[global as usize]);
+    assert!(!SLOTS.lock().unwrap()[global as usize]);
     assert!(!STRANDED.lock().unwrap().contains(&global));
 }
 
@@ -168,9 +167,12 @@ fn a_vigem_pad_that_will_not_unplug_frees_its_slot_with_its_client() {
 #[test]
 fn a_nintendo_controller_without_the_switch_profile_is_warned_about() {
     use butterpollo_input_policy::input_policy::{
-        VHF_DS4, VHF_DUALSENSE, VHF_SWITCH, VHF_XBOX_SERIES,
+        VHF_DS4, VHF_DUALSENSE, VHF_SWITCH, VHF_SWITCH_JOYCON_LEFT, VHF_SWITCH_JOYCON_RIGHT,
+        VHF_XBOX_SERIES,
     };
     assert_eq!(switch_fallback(0, 3, 0x30, VHF_SWITCH), None);
+    assert_eq!(switch_fallback(0, 3, 0x30, VHF_SWITCH_JOYCON_LEFT), None);
+    assert_eq!(switch_fallback(0, 3, 0x30, VHF_SWITCH_JOYCON_RIGHT), None);
     assert_eq!(
         switch_fallback(0, 1, 0x30, VHF_DUALSENSE),
         None,
@@ -608,4 +610,406 @@ fn attached_steam_deck_requests_motion_at_250hz_even_without_arrival_motion_caps
     // Non-Deck slots keep their arrival capabilities and default 200 Hz rate.
     assert_eq!(pads.motion_capabilities(1, 0x07), 0x07);
     assert_eq!(pads.motion_rate_hz(1), DEFAULT_MOTION_RATE_HZ);
+}
+
+/// nightjar#395: A physical Steam Controller (2026) under Automatic must never trigger
+/// Steam Deck USB/IP attachment, must select `VHF_STEAM_CONTROLLER` whenever Steam is
+/// running (on Desktop as well as Steam apps), and must report clear fallback warnings
+/// when Steam is not running or the installed driver predates profile 9.
+#[test]
+fn physical_steam_controller_2026_selects_vhf_steam_instead_of_steam_deck_on_desktop() {
+    use butterpollo_input_policy::input_policy::{
+        CTYPE_STEAM, VHF_DUALSENSE, VHF_STEAM_CONTROLLER,
+    };
+    use rubylight_protocol::controller_identity::{
+        ControllerIdentity, STEAM_CONTROLLER_2026_PUCK, VALVE,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    fn running() -> bool {
+        ASKED.fetch_add(1, Ordering::SeqCst);
+        RUNNING.load(Ordering::SeqCst)
+    }
+
+    let _stranded = stranded_slots();
+    // Desktop stream (`steam_app = false`), Automatic profile, Steam Deck Auto mode.
+    let mut pads = steam_controls_pads(false, running);
+    pads.available |= 1 << (VHF_DUALSENSE - 1);
+    pads.test_attach_hook = Some(std::sync::Arc::new(|_kind, _id| Ok(())));
+    let identity = Event::ControllerIdentity(ControllerIdentity {
+        controller: 0,
+        vendor: VALVE,
+        product: STEAM_CONTROLLER_2026_PUCK,
+    });
+    let arrival = Event::Arrival {
+        id: 0,
+        kind: CTYPE_STEAM,
+        capabilities: 0x7f7b,
+        buttons: 0x3fff_ffff,
+    };
+
+    // 1. Steam not running: no Steam Deck attach attempt; falls back to DualSense with warning.
+    pads.apply(&identity).unwrap();
+    pads.apply(&arrival).unwrap();
+    assert!(
+        !pads.attaching.contains_key(&(attach::AttachKind::Deck, 0)),
+        "physical SC26 must never attach as Steam Deck under Auto"
+    );
+    assert_eq!(pads.profiles[&0], VHF_DUALSENSE);
+    assert_eq!(ASKED.load(Ordering::SeqCst), 1);
+    let warnings = pads.warnings.snapshot();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings[0].code, "input_steam_controls");
+    assert!(
+        warnings[0]
+            .message
+            .contains("Steam was not running when the Steam Controller connected"),
+        "{}",
+        warnings[0].message
+    );
+
+    // 2. Steam starts and controller reconnects: selects VHF_STEAM_CONTROLLER, clears warning.
+    RUNNING.store(true, Ordering::SeqCst);
+    pads.apply(&identity).unwrap();
+    pads.apply(&arrival).unwrap();
+    assert!(!pads.attaching.contains_key(&(attach::AttachKind::Deck, 0)));
+    assert_eq!(pads.profiles[&0], VHF_STEAM_CONTROLLER);
+    assert_eq!(pads.steam_pads(), 1);
+    assert_eq!(ASKED.load(Ordering::SeqCst), 2);
+    assert!(pads.warnings.snapshot().is_empty());
+
+    // 3. Disconnecting SC26 clears its stored identity so a subsequent Steam Deck arrival
+    //    without ControllerIdentity attaches as Steam Deck as expected.
+    pads.apply(&state(0, 0)).unwrap();
+    assert!(!pads.identities.contains_key(&0));
+    pads.apply(&Event::Arrival {
+        id: 0,
+        kind: CTYPE_STEAM,
+        capabilities: 0x0138,
+        buttons: 0x0f_0000,
+    })
+    .unwrap();
+    assert!(
+        pads.attaching.contains_key(&(attach::AttachKind::Deck, 0)),
+        "Steam Deck arrival after SC26 disconnect must still attach as Steam Deck"
+    );
+
+    // 4. Pre-arrival identity for slot 1 survives an active-controller state packet for slot 0.
+    pads.apply(&Event::ControllerIdentity(ControllerIdentity {
+        controller: 1,
+        vendor: VALVE,
+        product: STEAM_CONTROLLER_2026_PUCK,
+    }))
+    .unwrap();
+    pads.apply(&state(0, 0b01)).unwrap();
+    assert_eq!(
+        pads.identities.get(&1),
+        Some(&(VALVE, STEAM_CONTROLLER_2026_PUCK))
+    );
+
+    // 5. Fallback warning helper distinguishes physical SC26 (even on Desktop) from Steam Deck.
+    let driver_no_steam = 1 << (VHF_DUALSENSE - 1);
+    let old_driver = steam_controller_fallback(
+        0,
+        CTYPE_STEAM,
+        0x7f7b,
+        Some((VALVE, STEAM_CONTROLLER_2026_PUCK)),
+        false,
+        driver_no_steam,
+        VHF_DUALSENSE,
+    )
+    .unwrap();
+    assert!(
+        old_driver.contains("so the Steam Controller plays as a DualSense"),
+        "{old_driver}"
+    );
+    assert_eq!(
+        steam_controller_fallback(
+            0,
+            CTYPE_STEAM,
+            0x0138,
+            None,
+            false,
+            driver_no_steam,
+            VHF_DUALSENSE,
+        ),
+        None
+    );
+
+    // 6. Late SC26 identity arriving after a sparse Steam arrival cancels the pending Deck
+    //    attach and immediately re-evaluates the profile and Steam-unavailable warning.
+    //    Gate the async attach hook so finish_attaches cannot race ahead of identity handling.
+    let gate = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    struct OpenOnDrop(std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for OpenOnDrop {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cvar.notify_all();
+        }
+    }
+    let _open_gate = OpenOnDrop(std::sync::Arc::clone(&gate));
+    let gated_hook: TestAttachHook = {
+        let gate = std::sync::Arc::clone(&gate);
+        std::sync::Arc::new(move |_kind, _id| {
+            let (lock, cvar) = &*gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+            Ok(())
+        })
+    };
+    RUNNING.store(false, Ordering::SeqCst);
+    let mut late = steam_controls_pads(false, running);
+    late.available |= 1 << (VHF_DUALSENSE - 1);
+    late.test_attach_hook = Some(std::sync::Arc::clone(&gated_hook));
+    late.apply(&Event::Arrival {
+        id: 0,
+        kind: CTYPE_STEAM,
+        capabilities: 0x0138,
+        buttons: 0x0f_0000,
+    })
+    .unwrap();
+    assert!(late.attaching.contains_key(&(attach::AttachKind::Deck, 0)));
+    late.apply(&identity).unwrap();
+    assert!(!late.attaching.contains_key(&(attach::AttachKind::Deck, 0)));
+    assert_eq!(late.profiles.get(&0), Some(&VHF_DUALSENSE));
+    assert_eq!(late.warnings.snapshot().len(), 1);
+    assert_eq!(late.warnings.snapshot()[0].code, "input_steam_controls");
+
+    // 7. Replayed sparse Arrival -> late SC26 identity after #138 recovery preserves the
+    //    carried Steam answer even if Steam started meanwhile.
+    RUNNING.store(true, Ordering::SeqCst);
+    let mut replay = steam_controls_pads(false, running);
+    replay.available |= 1 << (VHF_DUALSENSE - 1);
+    replay.test_attach_hook = Some(gated_hook);
+    replay.remember(PadMemory {
+        steam_at_arrival: [(0, false)].into(),
+        ..Default::default()
+    });
+    let asked_before = ASKED.load(Ordering::SeqCst);
+    replay
+        .apply(&Event::Arrival {
+            id: 0,
+            kind: CTYPE_STEAM,
+            capabilities: 0x0138,
+            buttons: 0x0f_0000,
+        })
+        .unwrap();
+    assert!(
+        replay
+            .attaching
+            .contains_key(&(attach::AttachKind::Deck, 0))
+    );
+    replay.apply(&identity).unwrap();
+    assert!(
+        !replay
+            .attaching
+            .contains_key(&(attach::AttachKind::Deck, 0))
+    );
+    assert_eq!(
+        replay.profiles.get(&0),
+        Some(&VHF_DUALSENSE),
+        "carried Steam=false must prevent mid-stream profile swap"
+    );
+    assert_eq!(ASKED.load(Ordering::SeqCst), asked_before);
+
+    drop(_open_gate);
+}
+
+/// nightjar#395: Identical unchanged `Event::Controller` reports on `VHF_STEAM_CONTROLLER`
+/// must not invoke `backend.submit`, preventing stale-coordinate HID reports ~50 us before
+/// trackpad move/release events while still submitting initial, changed, recreated, and
+/// `release_all` states immediately.
+#[test]
+fn vhf_steam_controller_suppresses_unchanged_controller_submits_during_trackpad_use() {
+    use butterpollo_input_policy::input_policy::{CTYPE_STEAM, VHF_STEAM_CONTROLLER};
+
+    let _stranded = stranded_slots();
+    let mut pads = scripted_pads();
+    pads.profile = VHF_STEAM_CONTROLLER;
+    pads.available |= 1 << (VHF_STEAM_CONTROLLER - 1);
+
+    pads.apply(&Event::Arrival {
+        id: 0,
+        kind: CTYPE_STEAM,
+        capabilities: 0x7f7b,
+        buttons: 0x3fff_ffff,
+    })
+    .unwrap();
+    let slot = pads.active[&0];
+    script(&mut pads).calls.clear();
+
+    let submit_call = format!("submit {slot}");
+    let neutral = Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: 0,
+        left_trigger: 0,
+        right_trigger: 0,
+        sticks: [0; 4],
+    };
+
+    // First report after arrival submits (primes driver have_last_input + keepalive).
+    pads.apply(&neutral).unwrap();
+    assert_eq!(script(&mut pads).calls, [submit_call.as_str()]);
+
+    // Touch DOWN + repeated unchanged Controller + Touch MOVE + unchanged Controller + Touch UP:
+    // touches update `pointers` while zero duplicate `submit` calls interrupt the trackpad stream.
+    pads.apply(&touch(0, 1, 1, 1)).unwrap();
+    assert_eq!(pads.pointers.len(), 1);
+    pads.apply(&neutral).unwrap();
+    pads.apply(&touch(0, 1, 3, 1)).unwrap();
+    pads.apply(&neutral).unwrap();
+    pads.apply(&touch(0, 1, 2, 1)).unwrap();
+    assert!(pads.pointers.is_empty());
+    assert_eq!(script(&mut pads).calls, [submit_call.as_str()]);
+
+    // Any real button, pad click, trigger, or stick change submits immediately.
+    script(&mut pads).calls.clear();
+    let clicked = Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: 0x0800_0000, // RIGHT_PAD_CLICK
+        left_trigger: 0,
+        right_trigger: 0,
+        sticks: [0; 4],
+    };
+    pads.apply(&clicked).unwrap();
+    pads.apply(&clicked).unwrap();
+    pads.apply(&neutral).unwrap();
+    assert_eq!(
+        script(&mut pads).calls,
+        [submit_call.as_str(), submit_call.as_str()]
+    );
+
+    // After recreate (e.g. sleep resume) or release_all, neutral state submits again explicitly.
+    script(&mut pads).calls.clear();
+    pads.recreate(0).unwrap();
+    pads.apply(&neutral).unwrap();
+    assert!(
+        script(&mut pads)
+            .calls
+            .iter()
+            .any(|call| call == &submit_call),
+        "recreate must clear last_submitted_state: {:?}",
+        script(&mut pads).calls
+    );
+
+    script(&mut pads).calls.clear();
+    pads.release_all().unwrap();
+    assert!(
+        script(&mut pads)
+            .calls
+            .iter()
+            .any(|call| call == &submit_call),
+        "release_all must always submit neutral report: {:?}",
+        script(&mut pads).calls
+    );
+}
+
+#[test]
+fn individual_joycon_supports_motion_battery_and_preserves_sl_sr_paddles() {
+    let _stranded = stranded_slots();
+    use butterpollo_input_policy::input_policy::{
+        GripTarget, PADDLES, VHF_SWITCH, VHF_SWITCH_JOYCON_LEFT, VHF_SWITCH_JOYCON_RIGHT,
+    };
+    use rubylight_protocol::controller_identity::{
+        ControllerIdentity, NINTENDO, SWITCH_JOYCON_LEFT, SWITCH_JOYCON_PAIR, SWITCH_JOYCON_RIGHT,
+    };
+
+    let mut pads = scripted_pads();
+    pads.profile = 0;
+    pads.available |= (1 << (VHF_SWITCH - 1))
+        | (1 << (VHF_SWITCH_JOYCON_LEFT - 1))
+        | (1 << (VHF_SWITCH_JOYCON_RIGHT - 1));
+    // Even if Steam Deck back_grip_* settings remap paddles, individual Joy-Con SL/SR survive.
+    pads.policy.back_grips = [Some(GripTarget::Buttons(0x1000)); 4];
+
+    pads.apply(&Event::ControllerIdentity(ControllerIdentity {
+        controller: 0,
+        vendor: NINTENDO,
+        product: SWITCH_JOYCON_RIGHT,
+    }))
+    .unwrap();
+    pads.apply(&Event::Arrival {
+        id: 0,
+        kind: 3,
+        capabilities: 0x30,
+        buttons: 0x05_0200 | 0xF000,
+    })
+    .unwrap();
+    assert_eq!(pads.profiles.get(&0), Some(&VHF_SWITCH_JOYCON_RIGHT));
+    assert!(pads.motion_supported(0));
+
+    // Motion and battery events forward to the driver rather than dropping.
+    script(&mut pads).motion_calls.clear();
+    script(&mut pads).battery_calls.clear();
+    pads.apply(&Event::Motion {
+        id: 0,
+        kind: 2,
+        xyz: [10.0, -5.0, 2.0],
+    })
+    .unwrap();
+    pads.apply(&Event::Battery {
+        id: 0,
+        state: 2,
+        percent: 80,
+    })
+    .unwrap();
+    assert_eq!(script(&mut pads).motion_calls.len(), 1);
+    assert_eq!(script(&mut pads).motion_calls[0].1, 2);
+    assert_eq!(script(&mut pads).battery_calls.len(), 1);
+    assert_eq!(
+        (
+            script(&mut pads).battery_calls[0].1,
+            script(&mut pads).battery_calls[0].2
+        ),
+        (2, 80)
+    );
+
+    // SL/SR paddle bits on Joy-Con (R) are NOT stripped by back_grip_* mapping.
+    pads.apply(&Event::Controller {
+        id: 0,
+        active: 1,
+        buttons: PADDLES[0] | PADDLES[2],
+        left_trigger: 0,
+        right_trigger: 255,
+        sticks: [0; 4],
+    })
+    .unwrap();
+    assert_eq!(
+        script(&mut pads).last_buttons,
+        Some(PADDLES[0] | PADDLES[2])
+    );
+
+    // Pairing updates identity to SWITCH_JOYCON_PAIR -> switches slot to Switch Pro AND seeds
+    // held state immediately onto the replacement pad.
+    script(&mut pads).last_buttons = None;
+    pads.apply(&Event::ControllerIdentity(ControllerIdentity {
+        controller: 0,
+        vendor: NINTENDO,
+        product: SWITCH_JOYCON_PAIR,
+    }))
+    .unwrap();
+    assert_eq!(pads.profiles.get(&0), Some(&VHF_SWITCH));
+    // On Switch Pro (with back_grips mapped to A=0x1000), seeded held paddles map to A.
+    assert_eq!(script(&mut pads).last_buttons, Some(0x1000));
+
+    // Unpairing to Joy-Con (L) switches slot to VHF_SWITCH_JOYCON_LEFT and seeds native paddles.
+    script(&mut pads).last_buttons = None;
+    pads.apply(&Event::ControllerIdentity(ControllerIdentity {
+        controller: 0,
+        vendor: NINTENDO,
+        product: SWITCH_JOYCON_LEFT,
+    }))
+    .unwrap();
+    assert_eq!(pads.profiles.get(&0), Some(&VHF_SWITCH_JOYCON_LEFT));
+    assert!(pads.motion_supported(0));
+    assert_eq!(
+        script(&mut pads).last_buttons,
+        Some(PADDLES[0] | PADDLES[2])
+    );
 }

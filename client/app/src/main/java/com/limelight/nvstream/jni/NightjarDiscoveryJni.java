@@ -20,8 +20,9 @@ public final class NightjarDiscoveryJni {
     public static native int[] mdnsSelectIpv6(String addrsJson);
     public static native int mdnsBeginCandidate(
             long handle, String name, int port, String localAddr, String v6Addr, long generation);
-    public static native void mdnsMarkAnswered(
-            long handle, String name, int port, String localAddr, String v6Addr);
+    public static native void mdnsFinishCandidate(
+            long handle, String name, int port, String localAddr, String v6Addr, long generation, boolean answered);
+    public static native void mdnsServiceLost(long handle, String name, long generation);
     public static native void mdnsForgetAnswered(long handle);
     public static native String mdnsComputers(long handle);
 

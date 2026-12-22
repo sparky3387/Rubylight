@@ -105,15 +105,27 @@ impl PingWait {
 /// placing packets by their position hears a gap exactly where audio was lost and nowhere else.
 /// It never reads a clock: the sound card's drifts against wall time, and a stall that lost
 /// nothing is no gap.
-#[derive(Default)]
 pub(super) struct AudioClock {
+    rate_hz: u32,
     position: u64,
     /// The idle endpoint's silence has started: its first packet already counted the wait.
     silent: bool,
 }
 
+impl Default for AudioClock {
+    fn default() -> Self {
+        Self::with_rate(48_000)
+    }
+}
+
 impl AudioClock {
-    const RATE: u128 = 48_000;
+    pub(super) fn with_rate(rate_hz: u32) -> Self {
+        Self {
+            rate_hz: rate_hz.max(1),
+            position: 0,
+            silent: false,
+        }
+    }
 
     /// The start of the next packet of `frames` samples; the clock moves past it, sent or not.
     pub(super) fn packet(&mut self, frames: usize) -> u64 {
@@ -122,20 +134,20 @@ impl AudioClock {
         at
     }
 
-    /// `span` as 48 kHz samples. Whole nanoseconds, so 90 ms is 4320 samples and not 4319.99.
-    fn samples(span: Duration) -> u64 {
-        (span.as_nanos() * Self::RATE / 1_000_000_000) as u64
+    /// `span` as stream-rate samples. Whole nanoseconds, so 90 ms at 48 kHz is 4320 samples and not 4319.99.
+    fn samples(&self, span: Duration) -> u64 {
+        (span.as_nanos() * u128::from(self.rate_hz) / 1_000_000_000) as u64
     }
 
     /// `lost` of audio that never became a packet, before the packets about to be read. Returns
-    /// it in samples.
+    /// it in samples at `rate_hz`.
     pub(super) fn lost(&mut self, lost: Duration) -> u64 {
-        let samples = Self::samples(lost);
+        let samples = self.samples(lost);
         self.position += samples;
         samples
     }
 
-    /// The same, counted in 48 kHz samples.
+    /// The same, counted in stream-rate samples.
     pub(super) fn lost_samples(&mut self, samples: u64) {
         self.position += samples;
     }
@@ -152,7 +164,7 @@ impl AudioClock {
     pub(super) fn idle(&mut self, waited: Duration, counted: u64) -> bool {
         let first = !std::mem::replace(&mut self.silent, true);
         if first {
-            self.position += Self::samples(waited).saturating_sub(counted);
+            self.position += self.samples(waited).saturating_sub(counted);
         }
         first
     }
@@ -184,9 +196,14 @@ pub(super) struct AudioPace {
 }
 
 impl AudioPace {
+    #[cfg(test)]
     pub(super) fn new(now: Instant, interval: Duration, frames: usize) -> Self {
+        Self::with_rate(now, interval, frames, 48_000)
+    }
+
+    pub(super) fn with_rate(now: Instant, interval: Duration, frames: usize, rate_hz: u32) -> Self {
         Self {
-            clock: AudioClock::default(),
+            clock: AudioClock::with_rate(rate_hz),
             interval,
             frames,
             heard: now,
@@ -223,10 +240,11 @@ impl AudioPace {
         }
     }
 
-    /// This host discarded `samples` (48 kHz) of audio Windows had delivered.
+    /// This host discarded `samples` (normalized to 48 kHz) of audio Windows had delivered.
     pub(super) fn host_dropped(&mut self, samples: u64) {
-        self.clock.lost_samples(samples);
-        self.counted += samples;
+        let scaled = (u128::from(samples) * u128::from(self.clock.rate_hz) / 48_000) as u64;
+        self.clock.lost_samples(scaled);
+        self.counted += scaled;
     }
 
     /// The capture went away at `now` (a reopen, a failed read). Until audio or silence follows,
@@ -333,6 +351,11 @@ pub(super) trait AudioCapture {
     fn take_trimmed(&mut self) -> u64;
     /// The same, plus whatever was still queued: what a capture that is being dropped loses.
     fn take_discarded(&mut self) -> u64;
+    /// Pulls whatever the kernel still holds for this capture into the host's
+    /// queue, so retiring it counts that audio as lost instead of dropping it
+    /// uncounted with the capture. Best effort: a capture being retired for
+    /// failing may refuse, and what it held stays uncounted.
+    fn drain_pending(&mut self) {}
 }
 
 impl AudioCapture for Loopback {
@@ -353,6 +376,9 @@ impl AudioCapture for Loopback {
     }
     fn take_discarded(&mut self) -> u64 {
         Loopback::take_discarded(self)
+    }
+    fn drain_pending(&mut self) {
+        Loopback::drain_pending(self)
     }
 }
 
@@ -379,6 +405,9 @@ fn retire_read<C: AudioCapture>(
     pace: &mut AudioPace,
     now: Instant,
 ) -> u64 {
+    // First take what the kernel still holds, so its frames count below (trimmed
+    // while draining, or queued) and a skip it reveals is in `take_delivered`.
+    old.drain_pending();
     let delivered = old.take_delivered();
     if let Some(waited) = waited {
         let lost = loss.read(waited, delivered, old.buffer());
@@ -403,7 +432,7 @@ pub(super) fn reopen_check(check: Instant, opened: Instant) -> Instant {
 /// How often the audio thread reads a capture that sends no events: WASAPI
 /// shared mode delivers in periods, and the read takes whatever is queued, so
 /// no packet waits longer for its read than this.
-pub(super) const READ_POLL: Duration = Duration::from_millis(5);
+pub(super) const READ_POLL: Duration = Duration::from_millis(2);
 
 /// How long the audio thread waits before its next pass: until the earliest of
 /// the next packet deadline `due` and the next housekeeping deadline `check`,
@@ -421,6 +450,26 @@ pub(super) fn audio_wait(
     let wait = due.saturating_duration_since(now);
     poll.map_or(wait, |poll| wait.min(poll))
         .max(Duration::from_millis(1))
+}
+
+/// When packet `index` of a pass that read `packets` packets at once may go
+/// out without bursting the socket: the pass start plus one packet interval
+/// per earlier packet. None for an ordinary pass of one or two packets, and
+/// none when the burst spans more than 25 ms (audio that old is not paced
+/// back to life; the positions already name where it belongs).
+pub(super) fn burst_send_at(
+    pass_start: Instant,
+    interval: Duration,
+    index: usize,
+    packets: usize,
+) -> Option<Instant> {
+    let span_ok = interval
+        .checked_mul((packets - 1) as u32)
+        .is_some_and(|span| span <= Duration::from_millis(25));
+    if packets < 3 || !span_ok {
+        return None;
+    }
+    pass_start.checked_add(interval * index as u32)
 }
 
 /// [`collect_into`] for packets of their own.
@@ -626,6 +675,10 @@ pub(super) fn collect_chunked_into<C: AudioCapture>(
 }
 
 /// RTP with FEC on the client's audio port.
+/// Re-check `Peers` at least this often even without a control-plane roam so
+/// silent NAT UDP port rebinds are picked up without per-packet mutex locking.
+const PEER_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+
 pub(super) struct GameStreamAudio<'a> {
     socket: &'a Arc<ReplySocket>,
     peers: &'a Mutex<super::Peers>,
@@ -634,6 +687,9 @@ pub(super) struct GameStreamAudio<'a> {
     qos: Tagged,
     use_qos: bool,
     peer: Option<SocketAddr>,
+    session: Option<&'a Session>,
+    last_roams: u32,
+    peer_checked_at: Option<Instant>,
     /// The last call's packets, handed back to the packetizer next call: no
     /// packet of a stream allocates its own buffer.
     packets: Vec<Vec<u8>>,
@@ -656,17 +712,40 @@ impl<'a> GameStreamAudio<'a> {
             qos: Tagged::default(),
             use_qos,
             peer: None,
+            session: None,
+            last_roams: 0,
+            peer_checked_at: None,
             packets: Vec::new(),
             pass: butterpollo_win_io::net::DatagramPass::new(
                 butterpollo_win_io::net::AUDIO_ENOBUFS_WAIT,
             ),
         }
     }
+
+    pub(super) fn with_session(mut self, session: &'a Session) -> Self {
+        self.last_roams = session.roams();
+        self.session = Some(session);
+        self
+    }
 }
 
 impl AudioSink for GameStreamAudio<'_> {
     fn ready(&mut self) -> bool {
-        self.peer = self.peers.lock().unwrap().get(self.launch, true);
+        if let Some(session) = self.session {
+            let roams = session.roams();
+            if self.peer.is_none()
+                || roams != self.last_roams
+                || self
+                    .peer_checked_at
+                    .is_none_or(|at| at.elapsed() >= PEER_REFRESH_INTERVAL)
+            {
+                self.peer = self.peers.lock().unwrap().get(self.launch, true);
+                self.last_roams = roams;
+                self.peer_checked_at = Some(Instant::now());
+            }
+        } else {
+            self.peer = self.peers.lock().unwrap().get(self.launch, true);
+        }
         if let (Some(peer), true) = (self.peer, self.use_qos) {
             self.qos.follow(self.socket, peer, true);
         }

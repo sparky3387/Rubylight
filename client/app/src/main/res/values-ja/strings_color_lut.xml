@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="color_lut_title">カラーキャリブレーション (3D LUT)</string>
+    <string name="color_lut_summary">ディスプレイごとに SDR・HDR10 用の Adobe .cube 3D LUT を読み込む</string>
+    <string name="color_lut_off">オフ</string>
+    <string name="color_lut_disabled">無効</string>
+    <string name="color_lut_display_header">ディスプレイ: %1$s</string>
+    <string name="color_lut_explanation">このディスプレイ用に SDR と HDR10 それぞれの Adobe .cube 3D LUT ファイル（最大 65×65×65）を読み込めます。トーンマッピング、スケーリング、Frame Warp の後に適用され、オーバーレイには影響しません。</string>
+    <string name="color_lut_inherited_note">この画面専用の LUT を読み込むまで、内蔵ディスプレイ共通のキャリブレーションを使用します。</string>
+    <string name="color_lut_sdr_title">SDR カラー LUT</string>
+    <string name="color_lut_hdr_title">HDR10 カラー LUT</string>
+    <string name="color_lut_not_assigned">未設定</string>
+    <string name="color_lut_status_enabled">有効</string>
+    <string name="color_lut_status_disabled">無効</string>
+    <string name="color_lut_status_missing">ファイルが見つかりません — .cube を再読み込みしてください</string>
+    <string name="color_lut_enable_toggle">このディスプレイで有効にする</string>
+    <string name="color_lut_import">.cube を読み込む</string>
+    <string name="color_lut_remove">削除</string>
+    <string name="color_lut_working">LUT を検証中…</string>
+    <string name="color_lut_imported">%1$s (%2$s) を読み込みました</string>
+    <string name="color_lut_import_failed">LUT を読み込めませんでした: %1$s</string>
+    <string name="color_lut_removed">カラー LUT を削除しました</string>
+    <string name="color_lut_no_picker">このデバイスではファイル選択画面を利用できません</string>
+    <string name="color_lut_bypass_dolby_vision">Dolby Vision では 3D LUT をバイパスしています</string>
+    <string name="color_lut_bypass_hlg">HLG HDR では 3D LUT をバイパスしています</string>
+    <string name="color_lut_unavailable_hdr">HDR10 3D LUT には Vulkan レンダラーが必要です</string>
+    <string name="color_lut_missing_file_notice">保存された 3D LUT ファイルが見つかりません。設定から再読み込みしてください</string>
+    <string name="color_lut_corrupt_notice">保存された 3D LUT ファイルを読み込めませんでした。設定から再読み込みしてください</string>
+    <string name="color_lut_reconnect_required">このディスプレイの 3D LUT を適用するにはストリームに再接続してください</string>
+    <string name="stream_color_lut">カラー LUT</string>
+    <string name="color_lut_gpu_failed_notice">この GPU では 3D LUT キャリブレーションを適用できませんでした</string>
+    <string name="color_lut_direct_fallback_notice">ダイレクト出力への切り替えにより 3D LUT キャリブレーションを一時停止しました</string>
+    <string name="color_lut_unknown_display">外部ディスプレイを識別できないため、この画面ではカラー LUT キャリブレーションが無効です。</string>
+    <string name="color_lut_save_failed">カラー LUT 設定を保存できませんでした</string>
+</resources>

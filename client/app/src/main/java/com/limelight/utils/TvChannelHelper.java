@@ -37,6 +37,10 @@ import java.io.OutputStream;
 import java.io.StringReader;
 import java.util.List;
 
+/**
+ * Creates and maintains Android TV home-screen preview channels, game programs, and resolved
+ * poster art URIs for paired hosts.
+ */
 public class TvChannelHelper {
 
     private static final int ASPECT_RATIO_MOVIE_POSTER = 5;
@@ -63,7 +67,7 @@ public class TvChannelHelper {
             }
 
             Intent intent = new Intent(TvContract.ACTION_REQUEST_CHANNEL_BROWSABLE);
-            intent.putExtra(TvContract.EXTRA_CHANNEL_ID, getChannelId(computer.uuid));
+            intent.putExtra(TvContract.EXTRA_CHANNEL_ID, channelId.longValue());
             try {
                 context.startActivityForResult(intent, 0);
             } catch (Exception ignored) {
@@ -532,11 +536,6 @@ public class TvChannelHelper {
 
         public PreviewProgramBuilder setIntent(Intent intent) {
             mValues.put(TvContract.PreviewPrograms.COLUMN_INTENT_URI, toUriString(intent));
-            return this;
-        }
-
-        public PreviewProgramBuilder setIntentUri(Uri uri) {
-            mValues.put(TvContract.PreviewPrograms.COLUMN_INTENT_URI, toValueString(uri));
             return this;
         }
 

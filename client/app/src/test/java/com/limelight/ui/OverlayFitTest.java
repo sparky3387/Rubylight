@@ -190,4 +190,30 @@ public class OverlayFitTest {
         OverlayFit.show(first, second, scroll, red, 13, false, true);
         assertEquals(0xFFFF0000, ((Spanned) first.getText()).getSpans(0, 1, android.text.style.ForegroundColorSpan.class)[0].getForegroundColor());
     }
+
+    @Test
+    public void hiddenOverlaySkipsLayoutAndTextMutation() {
+        android.content.Context ctx = RuntimeEnvironment.getApplication();
+        android.widget.FrameLayout parent = new android.widget.FrameLayout(ctx);
+        android.widget.ScrollView scroll = new android.widget.ScrollView(ctx);
+        android.widget.LinearLayout stack = new android.widget.LinearLayout(ctx);
+        TextView first = view();
+        TextView second = view();
+        stack.addView(first);
+        stack.addView(second);
+        scroll.addView(stack);
+        parent.addView(scroll);
+
+        first.setText("initial");
+        second.setVisibility(android.view.View.GONE);
+        scroll.setVisibility(android.view.View.GONE);
+        OverlayFit.show(first, second, scroll, "new-line\nsecond-line", 12, true, true);
+        assertEquals("hidden scroll must skip OverlayFit updates", "initial", first.getText().toString());
+        assertEquals(android.view.View.GONE, second.getVisibility());
+
+        scroll.setVisibility(android.view.View.VISIBLE);
+        first.setVisibility(android.view.View.GONE);
+        OverlayFit.show(first, second, scroll, "new-line\nsecond-line", 12, true, true);
+        assertEquals("hidden first TextView must skip OverlayFit updates", "initial", first.getText().toString());
+    }
 }

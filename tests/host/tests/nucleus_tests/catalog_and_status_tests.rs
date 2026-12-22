@@ -291,19 +291,25 @@ fn the_consoles_answer_for_an_exe_is_kept_until_it_changes_or_ages() {
     };
     assert!(streams(status()));
     // Anti-cheat added beside it: the console asks again within the
-    // minute and gets the kept answer, without a scan.
+    // minute and gets the kept answer, without a scan or impersonation stat.
     std::fs::create_dir(dir.join("Ice").join("EasyAntiCheat")).unwrap();
     assert!(streams(status()));
-    // The .exe changed: read again.
+    // Changing the .exe within OWN_STATUS_TTL still reuses the cached answer
+    // without running a user-impersonated metadata probe on every poll (HSC-22).
     let file = std::fs::File::options().write(true).open(&exe).unwrap();
     file.set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000))
         .unwrap();
     drop(file);
+    assert!(streams(status()));
+    // Once OWN_STATUS_TTL ages out: read again and detect the anti-cheat folder.
+    for kept in registry.own_statuses.lock().unwrap().values_mut() {
+        kept.at = Instant::now() - OWN_STATUS_TTL;
+    }
     assert!(matches!(
         status(),
         GameStatus::Missing(Missing::AntiCheat { .. })
     ));
-    // Aged out: read again.
+    // Removing anti-cheat stays cached until OWN_STATUS_TTL ages out again.
     std::fs::remove_dir(dir.join("Ice").join("EasyAntiCheat")).unwrap();
     assert!(matches!(
         status(),

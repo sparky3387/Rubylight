@@ -14,4 +14,20 @@
         <item name="android:paddingStart">14dp</item>
         <item name="android:paddingEnd">16dp</item>
     </style>
+    <style name="Widget.Nightjar.HomeDestination" parent="Widget.Nightjar.ShellItem">
+        <item name="backgroundTint">@color/home_destination_fill</item>
+        <item name="android:textColor">@color/home_destination_text</item>
+        <item name="android:textSize">18sp</item>
+        <item name="android:letterSpacing">-0.01</item>
+        <item name="android:paddingBottom">9dp</item>
+        <item name="strokeColor">@color/home_destination_stroke</item>
+        <item name="strokeWidth">@dimen/glass_ring_width</item>
+        <item name="cornerRadius">@dimen/nj_radius_control</item>
+        <item name="android:insetTop">0dp</item>
+        <item name="android:insetBottom">0dp</item>
+        <item name="android:paddingStart">@dimen/space_s</item>
+        <item name="android:paddingEnd">@dimen/space_s</item>
+        <item name="android:paddingTop">0dp</item>
+        <item name="android:fontFamily">?attr/nightjarFaceStrong</item>
+    </style>
 </resources>

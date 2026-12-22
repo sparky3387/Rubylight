@@ -183,4 +183,49 @@ public class FolderBrowserActivityTest {
             Thread.sleep(10);
         }
     }
+
+    @Test
+    public void onServiceConnectedDefersComputerLookupOffUiThreadWhileHostManagerInitializes() throws Exception {
+        java.util.concurrent.CountDownLatch lookupEntered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.CountDownLatch releaseLookup = new java.util.concurrent.CountDownLatch(1);
+        com.limelight.computers.ComputerManagerService serviceInstance = new com.limelight.computers.ComputerManagerService();
+        com.limelight.computers.ComputerManagerService.ComputerManagerBinder blockingBinder =
+                serviceInstance.new ComputerManagerBinder() {
+                    @Override public ComputerDetails getComputer(String uuid) {
+                        lookupEntered.countDown();
+                        try {
+                            releaseLookup.await(5, java.util.concurrent.TimeUnit.SECONDS);
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        return null;
+                    }
+
+                    @Override public String getUniqueId() {
+                        return "uid";
+                    }
+                };
+
+        android.content.Intent intent = new android.content.Intent(RuntimeEnvironment.getApplication(), FolderBrowserActivity.class)
+                .putExtra(FolderBrowserActivity.EXTRA_PC_UUID, "test-pc")
+                .putExtra(FolderBrowserActivity.EXTRA_PC_NAME, "Desktop");
+        try (org.robolectric.android.controller.ActivityController<FolderBrowserActivity> controller =
+                     org.robolectric.Robolectric.buildActivity(FolderBrowserActivity.class, intent).setup()) {
+            FolderBrowserActivity activity = controller.get();
+            android.content.ServiceConnection conn = org.robolectric.util.ReflectionHelpers.getField(activity, "service");
+
+            long startNs = System.nanoTime();
+            conn.onServiceConnected(null, blockingBinder);
+            long elapsedMs = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+            assertTrue("onServiceConnected must not block UI thread (took " + elapsedMs + "ms)", elapsedMs < 300);
+            assertTrue("background lookup started", lookupEntered.await(2, java.util.concurrent.TimeUnit.SECONDS));
+
+            FolderBrowserActivity.FolderWork work = org.robolectric.util.ReflectionHelpers.getField(activity, "work");
+            assertTrue("loading state shown while waiting for host lookup", work.loading);
+
+            releaseLookup.countDown();
+            settle(() -> !work.loading && work.error != null);
+            assertEquals(activity.getString(R.string.folders_pair_first), work.error);
+        }
+    }
 }

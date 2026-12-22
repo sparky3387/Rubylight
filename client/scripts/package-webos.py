@@ -15,10 +15,61 @@ import argparse
 import gzip
 import io
 import json
+import re
+import subprocess
 import tarfile
 from pathlib import Path
 
 EPOCH = 1262304000  # 2010-01-01, a fixed time old opkg builds accept
+GLIBC_SYM_RE = re.compile(r"GLIBC_([0-9]+)\.([0-9]+)")
+
+
+def parse_glibc_version(text: str) -> tuple[int, int]:
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)", text.strip())
+    if not match:
+        raise ValueError(f"invalid glibc version {text!r}; expected MAJOR.MINOR (e.g. 2.24)")
+    return int(match.group(1)), int(match.group(2))
+
+
+def verify_max_glibc(paths: list[Path], max_glibc: str, *, runner=subprocess.run) -> None:
+    """Verify every ELF in `paths` exists, inspects cleanly with `readelf -V`,
+    declares at least one `GLIBC_X.Y` version, and references none above `max_glibc`."""
+    ceiling = parse_glibc_version(max_glibc)
+    for path in paths:
+        if not path.is_file():
+            raise RuntimeError(f"cannot verify glibc ceiling: missing binary {path}")
+        result = runner(
+            ["readelf", "-V", str(path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise RuntimeError(
+                f"readelf -V failed for {path} (exit {result.returncode}): {detail}"
+            )
+        versions = sorted(
+            {(int(maj), int(min_)) for maj, min_ in GLIBC_SYM_RE.findall(result.stdout)}
+        )
+        if not versions:
+            raise RuntimeError(
+                f"readelf -V found no GLIBC_* symbols in {path}; refusing to assume compatibility"
+            )
+        highest = versions[-1]
+        if highest > ceiling:
+            found = ", ".join(f"GLIBC_{maj}.{min_}" for maj, min_ in versions)
+            raise RuntimeError(
+                f"{path} references GLIBC_{highest[0]}.{highest[1]}, which exceeds "
+                f"ceiling GLIBC_{ceiling[0]}.{ceiling[1]} (found: {found})"
+            )
+
+
+def glibc_check_paths(binary: Path, libs: list[Path], sdl: Path | None) -> list[Path]:
+    paths = [binary, *libs]
+    if sdl is not None:
+        paths.append(sdl)
+    return paths
 
 
 def tar_gz(entries):
@@ -72,7 +123,14 @@ def main():
                         help="a library to ship in the app's lib/ folder")
     parser.add_argument("--sdl", type=Path,
                         help="an SDL2 build to use instead of the TV's (lib/backports/)")
+    parser.add_argument("--notice", action="append", default=[], type=Path,
+                        help="a license notice to ship in the app's licenses/ folder")
+    parser.add_argument("--max-glibc",
+                        help="verify --binary, --lib, and --sdl files reference no GLIBC symbol newer than MAJOR.MINOR")
     args = parser.parse_args()
+
+    if args.max_glibc:
+        verify_max_glibc(glibc_check_paths(args.binary, args.lib, args.sdl), args.max_glibc)
 
     appinfo = json.loads((args.package_dir / "appinfo.json").read_text())
     appinfo["version"] = args.version
@@ -92,6 +150,8 @@ def main():
         files.append((f"{app_dir}/lib/{lib.name}", lib.read_bytes(), 0o755))
     if args.sdl:
         files.append((f"{app_dir}/lib/backports/libSDL2-2.0.so.0", args.sdl.read_bytes(), 0o755))
+    for notice in args.notice:
+        files.append((f"{app_dir}/licenses/{notice.name}", notice.read_bytes(), 0o644))
     packageinfo = {
         "app": app_id,
         "id": app_id,
@@ -107,9 +167,8 @@ def main():
         parts = path.split("/")[:-1]
         for i in range(1, len(parts) + 1):
             dirs.add("/".join(parts[:i]))
-    entries = [("./", None, 0o755)]
-    entries += [(f"./{d}/", None, 0o755) for d in sorted(dirs)]
-    entries += [(f"./{p}", data, mode) for p, data, mode in sorted(files)]
+    entries = [(f"{d}/", None, 0o755) for d in sorted(dirs)]
+    entries += [(p, data, mode) for p, data, mode in sorted(files)]
     data_tar = tar_gz(entries)
 
     installed_kib = (sum(len(d) for _, d, _ in files) + 1023) // 1024
@@ -125,7 +184,7 @@ def main():
         "webOS-Package-Format-Version: 2\n"
         "webOS-Packager-Version: nightjar-package-webos\n"
     )
-    control_tar = tar_gz([("./", None, 0o755), ("./control", control.encode(), 0o644)])
+    control_tar = tar_gz([("control", control.encode(), 0o644)])
 
     ipk = ar([
         ("debian-binary", b"2.0\n"),

@@ -5,13 +5,13 @@ mod tls;
 mod transfer;
 
 pub(crate) use tls::{io_tls_error, tls_config, tls_config_observe_server_cert, tls_error};
-pub(crate) use transfer::{Upload, download, download_optional, upload};
 use transfer::{CONTINUE_WAIT, ContinueBy, continue_elapsed};
 #[cfg(test)]
 use transfer::{PROGRESS_BYTES, Throttle, is_continue_elapsed, send_upload};
+pub(crate) use transfer::{Upload, download, download_optional, upload};
 
-use super::wire::{read_response_with_headers, Reader};
 use super::Error;
+use super::wire::{Reader, read_response_with_headers};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 use std::io::{ErrorKind, Read, Write};
@@ -22,20 +22,16 @@ use std::time::Duration;
 
 static USER_AGENT: OnceLock<String> = OnceLock::new();
 
-/// Names the app's version in every request's `User-Agent`, `Nightjar/<version>`; until it is
-/// set (tools and tests) the header is plain `Nightjar`. The first call wins.
+/// Every request's `User-Agent` is plain `Nightjar`, with no version: hosts and GitHub learn
+/// nothing about which Nightjar version asked. `version` is accepted (and ignored) so existing
+/// callers keep their shape. The first call wins.
 pub fn set_app_version(version: &str) {
     let _ = USER_AGENT.set(user_agent_for(version));
 }
 
-/// `Nightjar/<version>` with only printable ASCII kept, so a version can never end the header.
-fn user_agent_for(version: &str) -> String {
-    let version: String = version.chars().filter(|c| c.is_ascii_graphic()).collect();
-    if version.is_empty() {
-        "Nightjar".into()
-    } else {
-        format!("Nightjar/{version}")
-    }
+/// Plain `Nightjar`, whatever version was offered: the version itself is never sent.
+fn user_agent_for(_version: &str) -> String {
+    "Nightjar".into()
 }
 
 pub(super) fn user_agent() -> &'static str {
@@ -140,7 +136,11 @@ pub(crate) struct Response {
 
 impl Response {
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().rev().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        self.headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
     }
 }
 
@@ -219,7 +219,11 @@ const ABORT_WAIT: Duration = Duration::from_secs(1);
 
 impl Abort {
     pub(crate) fn new(socket: &TcpStream) -> Result<Arc<Self>, Error> {
-        Ok(Arc::new(Self { socket: socket.try_clone()?, aborted: AtomicBool::new(false), busy: AtomicBool::new(false) }))
+        Ok(Arc::new(Self {
+            socket: socket.try_clone()?,
+            aborted: AtomicBool::new(false),
+            busy: AtomicBool::new(false),
+        }))
     }
 
     /// Shuts the socket, so any later call fails at once, and aborts the call in progress. A
@@ -245,7 +249,10 @@ impl Abort {
     pub(crate) fn guard<T>(&self, call: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
         self.busy.store(true, Ordering::SeqCst);
         let result = if self.aborted.load(Ordering::SeqCst) {
-            Err(std::io::Error::new(ErrorKind::ConnectionAborted, "the request was cancelled"))
+            Err(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "the request was cancelled",
+            ))
         } else {
             call()
         };
@@ -265,7 +272,10 @@ pub(super) fn abort_blocked_io(socket: &TcpStream) {
     }
     // SAFETY: `socket` keeps the handle open; a null OVERLAPPED cancels all of its I/O.
     unsafe {
-        CancelIoEx(socket.as_raw_socket() as *mut std::ffi::c_void, std::ptr::null_mut());
+        CancelIoEx(
+            socket.as_raw_socket() as *mut std::ffi::c_void,
+            std::ptr::null_mut(),
+        );
     }
 }
 
@@ -293,27 +303,123 @@ pub(crate) struct Body<'a> {
 impl<'a> Body<'a> {
     /// The clipboard and the other classic actions send plain text.
     pub fn text(bytes: &'a [u8]) -> Self {
-        Self { bytes, content_type: "text/plain; charset=utf-8" }
+        Self {
+            bytes,
+            content_type: "text/plain; charset=utf-8",
+        }
     }
 
     /// The native API.
     pub fn json(bytes: &'a [u8]) -> Self {
-        Self { bytes, content_type: "application/json" }
+        Self {
+            bytes,
+            content_type: "application/json",
+        }
     }
 
     /// A POST without a body or a media type, `Content-Length: 0`: the sleep route refuses
     /// anything else.
     pub fn empty() -> Self {
-        Self { bytes: &[], content_type: "" }
+        Self {
+            bytes: &[],
+            content_type: "",
+        }
     }
 }
 
-pub(crate) fn send(request: &Request<'_>, cancel: &Cancel, body: Option<Body<'_>>) -> Result<Response, Error> {
-    send_inner(None, request, cancel, &[], body, None, &mut |_, _, _| Ok(()))
+pub(crate) fn send(
+    request: &Request<'_>,
+    cancel: &Cancel,
+    body: Option<Body<'_>>,
+) -> Result<Response, Error> {
+    send_inner(
+        None,
+        request,
+        cancel,
+        &[],
+        body,
+        None,
+        &mut |_, _, _| Ok(()),
+    )
 }
 
-pub(crate) fn send_request(method: &str, request: &Request<'_>, cancel: &Cancel, extra_headers: &[(&str, &str)], body: Option<Body<'_>>) -> Result<Response, Error> {
-    send_inner(Some(method), request, cancel, extra_headers, body, None, &mut |_, _, _| Ok(()))
+pub(crate) fn send_request(
+    method: &str,
+    request: &Request<'_>,
+    cancel: &Cancel,
+    extra_headers: &[(&str, &str)],
+    body: Option<Body<'_>>,
+) -> Result<Response, Error> {
+    send_inner(
+        Some(method),
+        request,
+        cancel,
+        extra_headers,
+        body,
+        None,
+        &mut |_, _, _| Ok(()),
+    )
+}
+
+/// Wraps `&mut TcpStream` during certificate probing so every read/write is guarded by `Abort`
+/// (enabling prompt Windows `CancelIoEx` wakeup) and bounded by a single overall handshake
+/// deadline rather than resetting per-syscall timeouts on slow-loris 1-byte trickles.
+struct ProbeSocket<'a> {
+    tcp: &'a mut TcpStream,
+    abort: &'a Abort,
+    cancel: &'a Cancel,
+    deadline: std::time::Instant,
+}
+
+impl ProbeSocket<'_> {
+    fn prepare(&mut self) -> std::io::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Err(std::io::Error::new(
+                ErrorKind::ConnectionAborted,
+                "the request was cancelled",
+            ));
+        }
+        let Some(remaining) = self
+            .deadline
+            .checked_duration_since(std::time::Instant::now())
+        else {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "TLS certificate probe timed out",
+            ));
+        };
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                ErrorKind::TimedOut,
+                "TLS certificate probe timed out",
+            ));
+        }
+        let _ = self.tcp.set_read_timeout(Some(remaining));
+        let _ = self.tcp.set_write_timeout(Some(remaining));
+        Ok(())
+    }
+}
+
+impl Read for ProbeSocket<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.prepare()?;
+        let tcp = &mut *self.tcp;
+        self.abort.guard(|| tcp.read(buf))
+    }
+}
+
+impl Write for ProbeSocket<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.prepare()?;
+        let tcp = &mut *self.tcp;
+        self.abort.guard(|| tcp.write(buf))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.prepare()?;
+        let tcp = &mut *self.tcp;
+        self.abort.guard(|| tcp.flush())
+    }
 }
 
 /// Performs a TLS handshake against `host:port` to observe the peer server certificate DER
@@ -330,18 +436,23 @@ pub(crate) fn probe_server_certificate(
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
+    let deadline = std::time::Instant::now() + timeout;
     let (tls, observed) =
         tls_config_observe_server_cert(expected_fingerprint, client_certificate, client_key_pkcs8)?;
     let mut tcp = connect_with_cancels(host, port, timeout, None, &[cancel])?;
-    let _ = tcp.set_read_timeout(Some(timeout));
-    let _ = tcp.set_write_timeout(Some(timeout));
     let abort = Abort::new(&tcp)?;
     let id = cancel.register(&abort)?;
     let server_name = ServerName::try_from("moonlight").expect("static server name");
     let result = (|| -> Result<Vec<u8>, Error> {
         let mut conn = ClientConnection::new(tls, server_name).map_err(tls_error)?;
+        let mut socket = ProbeSocket {
+            tcp: &mut tcp,
+            abort: &abort,
+            cancel,
+            deadline,
+        };
         while conn.is_handshaking() {
-            conn.complete_io(&mut tcp).map_err(io_tls_error)?;
+            conn.complete_io(&mut socket).map_err(io_tls_error)?;
         }
         observed
             .lock()
@@ -358,7 +469,12 @@ pub(crate) fn probe_server_certificate(
 
 type HeaderHook<'a> = dyn FnMut(u16, &[(String, String)], SocketAddr) -> Result<(), Error> + 'a;
 
-pub(crate) fn probe(request: &Request<'_>, cancel: &Cancel, timeout: Duration, headers: &mut HeaderHook<'_>) -> Result<Response, Error> {
+pub(crate) fn probe(
+    request: &Request<'_>,
+    cancel: &Cancel,
+    timeout: Duration,
+    headers: &mut HeaderHook<'_>,
+) -> Result<Response, Error> {
     send_inner(None, request, cancel, &[], None, Some(timeout), headers)
 }
 
@@ -371,71 +487,147 @@ pub(crate) fn probe_stream(
 ) -> Result<u64, Error> {
     let deadline = Deadline::At(std::time::Instant::now() + timeout);
     let head_str = request_head(request, None);
-    let too_large = || Error::Malformed(format!("host response exceeds the {} byte limit", request.body_limit));
-    connection(request, &[cancel], deadline, Some(write_timeout(request)), &head_str, None, |stream, peer| {
-        stream.flush().map_err(io_tls_error)?;
-        let mut reader = Reader { stream, buffer: Vec::new(), eof: false };
-        let head = super::wire::read_final_head(&mut reader)?;
-        headers(head.status, &head.headers, peer)?;
-        let mut total = 0usize;
-        if head.header("Transfer-Encoding").is_some_and(|t| t.eq_ignore_ascii_case("chunked")) {
-            loop {
-                let line = reader.line()?;
-                let size_text = line.split(';').next().unwrap_or_default().trim();
-                let mut left = size_text.bytes().all(|b| b.is_ascii_hexdigit())
-                    .then(|| usize::from_str_radix(size_text, 16).ok()).flatten()
-                    .ok_or_else(|| Error::Malformed("invalid chunk size".into()))?;
-                if left == 0 { break; }
-                if left > request.body_limit.saturating_sub(total) { return Err(too_large()); }
-                while left > 0 {
-                    if reader.buffer.is_empty() && !reader.fill()? {
-                        return Err(Error::Malformed("connection closed before the HTTP body ended".into()));
+    let too_large = || {
+        Error::Malformed(format!(
+            "host response exceeds the {} byte limit",
+            request.body_limit
+        ))
+    };
+    connection(
+        request,
+        &[cancel],
+        deadline,
+        Some(write_timeout(request)),
+        &head_str,
+        None,
+        |stream, peer| {
+            stream.flush().map_err(io_tls_error)?;
+            let mut reader = Reader {
+                stream,
+                buffer: Vec::new(),
+                eof: false,
+            };
+            let head = super::wire::read_final_head(&mut reader)?;
+            headers(head.status, &head.headers, peer)?;
+            let mut total = 0usize;
+            if head
+                .header("Transfer-Encoding")
+                .is_some_and(|t| t.eq_ignore_ascii_case("chunked"))
+            {
+                loop {
+                    let line = reader.line()?;
+                    let size_text = line.split(';').next().unwrap_or_default().trim();
+                    let mut left = size_text
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit())
+                        .then(|| usize::from_str_radix(size_text, 16).ok())
+                        .flatten()
+                        .ok_or_else(|| Error::Malformed("invalid chunk size".into()))?;
+                    if left == 0 {
+                        break;
                     }
-                    let take = left.min(reader.buffer.len());
+                    if left > request.body_limit.saturating_sub(total) {
+                        return Err(too_large());
+                    }
+                    while left > 0 {
+                        if reader.buffer.is_empty() && !reader.fill()? {
+                            return Err(Error::Malformed(
+                                "connection closed before the HTTP body ended".into(),
+                            ));
+                        }
+                        let take = left.min(reader.buffer.len());
+                        on_chunk(&reader.buffer[..take])?;
+                        reader.buffer.drain(..take);
+                        total += take;
+                        left -= take;
+                    }
+                    if !reader.line()?.is_empty() {
+                        return Err(Error::Malformed("invalid chunk terminator".into()));
+                    }
+                }
+            } else if let Some(len) = head.content_length()? {
+                let len = usize::try_from(len)
+                    .ok()
+                    .filter(|l| *l <= request.body_limit)
+                    .ok_or_else(too_large)?;
+                while total < len {
+                    if reader.buffer.is_empty() && !reader.fill()? {
+                        return Err(Error::Malformed(
+                            "connection closed before the HTTP body ended".into(),
+                        ));
+                    }
+                    let take = (len - total).min(reader.buffer.len());
                     on_chunk(&reader.buffer[..take])?;
                     reader.buffer.drain(..take);
                     total += take;
-                    left -= take;
                 }
-                if !reader.line()?.is_empty() { return Err(Error::Malformed("invalid chunk terminator".into())); }
-            }
-        } else if let Some(len) = head.content_length()? {
-            let len = usize::try_from(len).ok().filter(|l| *l <= request.body_limit).ok_or_else(too_large)?;
-            while total < len {
-                if reader.buffer.is_empty() && !reader.fill()? {
-                    return Err(Error::Malformed("connection closed before the HTTP body ended".into()));
+            } else {
+                loop {
+                    if !reader.buffer.is_empty() {
+                        let take = reader.buffer.len();
+                        if take > request.body_limit.saturating_sub(total) {
+                            return Err(too_large());
+                        }
+                        let chunk = std::mem::take(&mut reader.buffer);
+                        on_chunk(&chunk)?;
+                        total += take;
+                    }
+                    if !reader.fill()? {
+                        break;
+                    }
                 }
-                let take = (len - total).min(reader.buffer.len());
-                on_chunk(&reader.buffer[..take])?;
-                reader.buffer.drain(..take);
-                total += take;
             }
-        } else {
-            loop {
-                if !reader.buffer.is_empty() {
-                    let take = reader.buffer.len();
-                    if take > request.body_limit.saturating_sub(total) { return Err(too_large()); }
-                    let chunk = std::mem::take(&mut reader.buffer);
-                    on_chunk(&chunk)?;
-                    total += take;
-                }
-                if !reader.fill()? { break; }
-            }
-        }
-        Ok(total as u64)
-    })
+            Ok(total as u64)
+        },
+    )
 }
 
-fn send_inner(method: Option<&str>, request: &Request<'_>, cancel: &Cancel, extra_headers: &[(&str, &str)], body: Option<Body<'_>>, timeout: Option<Duration>, headers: &mut HeaderHook<'_>) -> Result<Response, Error> {
+fn send_inner(
+    method: Option<&str>,
+    request: &Request<'_>,
+    cancel: &Cancel,
+    extra_headers: &[(&str, &str)],
+    body: Option<Body<'_>>,
+    timeout: Option<Duration>,
+    headers: &mut HeaderHook<'_>,
+) -> Result<Response, Error> {
     let deadline = timeout
-        .or_else(|| request.timeouts.read.map(|read| request.timeouts.connect.saturating_add(read)))
-        .map_or(Deadline::None, |limit| Deadline::At(std::time::Instant::now() + limit));
-    let head = head_with_headers(method.unwrap_or(if body.is_some() { "POST" } else { "GET" }), request, extra_headers, body.map(|b| (b.content_type, b.bytes.len() as u64)))?;
-    connection(request, &[cancel], deadline, Some(write_timeout(request)), &head, None, |stream, peer| {
-        if let Some(body) = body { stream.write_all(body.bytes).map_err(io_tls_error)?; }
-        stream.flush().map_err(io_tls_error)?;
-        read_response_with_headers(stream, request.body_limit, &mut |status, fields: &[(String, String)]| headers(status, fields, peer))
-    })
+        .or_else(|| {
+            request
+                .timeouts
+                .read
+                .map(|read| request.timeouts.connect.saturating_add(read))
+        })
+        .map_or(Deadline::None, |limit| {
+            Deadline::At(std::time::Instant::now() + limit)
+        });
+    let head = head_with_headers(
+        method.unwrap_or(if body.is_some() { "POST" } else { "GET" }),
+        request,
+        extra_headers,
+        body.map(|b| (b.content_type, b.bytes.len() as u64)),
+    )?;
+    connection(
+        request,
+        &[cancel],
+        deadline,
+        Some(write_timeout(request)),
+        &head,
+        None,
+        |stream, peer| {
+            if let Some(body) = body {
+                stream.write_all(body.bytes).map_err(io_tls_error)?;
+            }
+            stream.flush().map_err(io_tls_error)?;
+            read_response_with_headers(stream, request.body_limit, &mut |status,
+                                                                         fields: &[(
+                String,
+                String,
+            )]| {
+                headers(status, fields, peer)
+            })
+        },
+    )
 }
 
 /// How long one write may block on the buffered requests.
@@ -468,20 +660,47 @@ impl Deadline {
 /// Connects, sends `head` and hands the stream to `exchange`, which writes any body and reads
 /// the answer; any of `cancels` can abort it from another thread. Whatever fails once one is
 /// set (a reset, or a body cut short by the shutdown) is `Error::Cancelled`.
-fn connection<T>(request: &Request<'_>, cancels: &[&Cancel], deadline: Deadline, write_timeout: Option<Duration>,
-    head: &str, continue_by: Option<&ContinueBy>, exchange: impl FnOnce(&mut dyn Stream, SocketAddr) -> Result<T, Error>) -> Result<T, Error> {
+fn connection<T>(
+    request: &Request<'_>,
+    cancels: &[&Cancel],
+    deadline: Deadline,
+    write_timeout: Option<Duration>,
+    head: &str,
+    continue_by: Option<&ContinueBy>,
+    exchange: impl FnOnce(&mut dyn Stream, SocketAddr) -> Result<T, Error>,
+) -> Result<T, Error> {
     let cancelled = || cancels.iter().any(|cancel| cancel.is_cancelled());
     if cancelled() {
         return Err(Error::Cancelled);
     }
-    let connect_by = match deadline { Deadline::At(at) => Some(at), _ => None };
-    let result = connect_with_cancels(request.host, request.port, request.timeouts.connect, connect_by, cancels).and_then(|tcp| {
+    let connect_by = match deadline {
+        Deadline::At(at) => Some(at),
+        _ => None,
+    };
+    let result = connect_with_cancels(
+        request.host,
+        request.port,
+        request.timeouts.connect,
+        connect_by,
+        cancels,
+    )
+    .and_then(|tcp| {
         let abort = Abort::new(&tcp)?;
         let mut ids = Vec::with_capacity(cancels.len());
         let result = cancels
             .iter()
             .try_for_each(|cancel| cancel.register(&abort).map(|id| ids.push(id)))
-            .and_then(|()| open(request, tcp, abort, deadline, write_timeout, head, continue_by))
+            .and_then(|()| {
+                open(
+                    request,
+                    tcp,
+                    abort,
+                    deadline,
+                    write_timeout,
+                    head,
+                    continue_by,
+                )
+            })
             .and_then(|(mut stream, peer)| exchange(&mut *stream, peer));
         for (cancel, id) in cancels.iter().zip(ids) {
             cancel.unregister(id);
@@ -494,11 +713,22 @@ fn connection<T>(request: &Request<'_>, cancels: &[&Cancel], deadline: Deadline,
     }
 }
 
-pub(crate) fn connect(host: &Host, port: u16, timeout: Duration, deadline: Option<std::time::Instant>) -> Result<TcpStream, Error> {
+pub(crate) fn connect(
+    host: &Host,
+    port: u16,
+    timeout: Duration,
+    deadline: Option<std::time::Instant>,
+) -> Result<TcpStream, Error> {
     connect_with_cancels(host, port, timeout, deadline, &[])
 }
 
-pub(crate) fn connect_with_cancels(host: &Host, port: u16, timeout: Duration, deadline: Option<std::time::Instant>, cancels: &[&Cancel]) -> Result<TcpStream, Error> {
+pub(crate) fn connect_with_cancels(
+    host: &Host,
+    port: u16,
+    timeout: Duration,
+    deadline: Option<std::time::Instant>,
+    cancels: &[&Cancel],
+) -> Result<TcpStream, Error> {
     let addresses = host.socket_addrs(port)?;
     if addresses.len() > 1 {
         connect_happy_eyeballs(&addresses, timeout, deadline, cancels)
@@ -521,7 +751,11 @@ fn connect_timeout_cancellable(
     if is_cancelled() {
         return Err(std::io::Error::new(ErrorKind::Interrupted, "cancelled"));
     }
-    let socket = Socket::new(Domain::for_address(*address), Type::STREAM, Some(Protocol::TCP))?;
+    let socket = Socket::new(
+        Domain::for_address(*address),
+        Type::STREAM,
+        Some(Protocol::TCP),
+    )?;
     socket.set_nonblocking(true)?;
     match socket.connect(&SockAddr::from(*address)) {
         Ok(()) => {}
@@ -577,10 +811,12 @@ fn is_connect_in_progress(err: &std::io::Error) -> bool {
         use windows_sys::Win32::Networking::WinSock::{WSAEINPROGRESS, WSAEWOULDBLOCK};
         matches!(err.raw_os_error(), Some(code) if code == WSAEWOULDBLOCK || code == WSAEINPROGRESS)
     }
+    // POSIX/Unix (Linux, Android, macOS, iOS): non-blocking TCP connect returns EINPROGRESS.
     #[cfg(unix)]
     {
         err.raw_os_error() == Some(libc::EINPROGRESS)
     }
+    // Non-Windows, non-Unix targets rely solely on ErrorKind::WouldBlock above.
     #[cfg(not(any(windows, unix)))]
     {
         false
@@ -623,6 +859,7 @@ fn poll_connect_ready(socket: &socket2::Socket, timeout: Duration) -> std::io::R
     }
 }
 
+// POSIX/Unix (Linux, Android, macOS, iOS): poll(POLLOUT) waits for non-blocking TCP connect.
 #[cfg(unix)]
 fn poll_connect_ready(socket: &socket2::Socket, timeout: Duration) -> std::io::Result<ConnectPoll> {
     use std::os::unix::io::AsRawFd;
@@ -650,8 +887,12 @@ fn poll_connect_ready(socket: &socket2::Socket, timeout: Duration) -> std::io::R
     }
 }
 
+// Other platforms without WinSock select or POSIX poll fall back to sleeping before retry.
 #[cfg(not(any(windows, unix)))]
-fn poll_connect_ready(_socket: &socket2::Socket, timeout: Duration) -> std::io::Result<ConnectPoll> {
+fn poll_connect_ready(
+    _socket: &socket2::Socket,
+    timeout: Duration,
+) -> std::io::Result<ConnectPoll> {
     std::thread::sleep(timeout);
     Ok(ConnectPoll::Ready)
 }
@@ -674,8 +915,14 @@ fn interleave_address_families(addresses: &[SocketAddr]) -> Vec<SocketAddr> {
         return Vec::new();
     };
     let first_is_v6 = first.is_ipv6();
-    let mut primary = addresses.iter().copied().filter(|a| a.is_ipv6() == first_is_v6);
-    let mut secondary = addresses.iter().copied().filter(|a| a.is_ipv6() != first_is_v6);
+    let mut primary = addresses
+        .iter()
+        .copied()
+        .filter(|a| a.is_ipv6() == first_is_v6);
+    let mut secondary = addresses
+        .iter()
+        .copied()
+        .filter(|a| a.is_ipv6() != first_is_v6);
     let mut out = Vec::with_capacity(addresses.len());
     loop {
         let a = primary.next();
@@ -705,7 +952,9 @@ fn connect_happy_eyeballs(
         deadline,
         cancels,
         HAPPY_EYEBALLS_DELAY,
-        |address, budget, race_cancel| connect_timeout_cancellable(&address, budget, &[race_cancel]),
+        |address, budget, race_cancel| {
+            connect_timeout_cancellable(&address, budget, &[race_cancel])
+        },
     )
 }
 
@@ -751,9 +1000,7 @@ where
             race_cancel.cancel();
             return Err(Error::Io(ErrorKind::TimedOut.into()));
         }
-        if next_idx < ordered.len()
-            && (in_flight == 0 || next_launch.is_some_and(|at| now >= at))
-        {
+        if next_idx < ordered.len() && (in_flight == 0 || next_launch.is_some_and(|at| now >= at)) {
             let budget = match deadline {
                 None => timeout,
                 Some(dl) => match dl
@@ -830,13 +1077,22 @@ where
 /// Tries the addresses in turn, each for `timeout` but never past `deadline`; a deadline that
 /// runs out before an address answers fails with `TimedOut`.
 #[cfg(test)]
-fn connect_each<S>(addresses: &[SocketAddr], timeout: Duration, deadline: Option<std::time::Instant>,
-    attempt: impl FnMut(&SocketAddr, Duration) -> std::io::Result<S>) -> Result<S, Error> {
+fn connect_each<S>(
+    addresses: &[SocketAddr],
+    timeout: Duration,
+    deadline: Option<std::time::Instant>,
+    attempt: impl FnMut(&SocketAddr, Duration) -> std::io::Result<S>,
+) -> Result<S, Error> {
     connect_each_with(addresses, timeout, deadline, &[], attempt)
 }
 
-fn connect_each_with<S>(addresses: &[SocketAddr], timeout: Duration, deadline: Option<std::time::Instant>, cancels: &[&Cancel],
-    mut attempt: impl FnMut(&SocketAddr, Duration) -> std::io::Result<S>) -> Result<S, Error> {
+fn connect_each_with<S>(
+    addresses: &[SocketAddr],
+    timeout: Duration,
+    deadline: Option<std::time::Instant>,
+    cancels: &[&Cancel],
+    mut attempt: impl FnMut(&SocketAddr, Duration) -> std::io::Result<S>,
+) -> Result<S, Error> {
     let mut last = None;
     for address in addresses {
         if cancels.iter().any(|cancel| cancel.is_cancelled()) {
@@ -844,7 +1100,10 @@ fn connect_each_with<S>(addresses: &[SocketAddr], timeout: Duration, deadline: O
         }
         let budget = match deadline {
             None => timeout,
-            Some(deadline) => match deadline.checked_duration_since(std::time::Instant::now()).filter(|left| !left.is_zero()) {
+            Some(deadline) => match deadline
+                .checked_duration_since(std::time::Instant::now())
+                .filter(|left| !left.is_zero())
+            {
                 Some(left) => timeout.min(left),
                 None => return Err(Error::Io(ErrorKind::TimedOut.into())),
             },
@@ -863,8 +1122,15 @@ fn connect_each_with<S>(addresses: &[SocketAddr], timeout: Duration, deadline: O
 }
 
 /// Sets the timeouts, completes any TLS handshake, writes `head` and arms `continue_by`.
-fn open(request: &Request<'_>, tcp: TcpStream, abort: Arc<Abort>, deadline: Deadline, write_timeout: Option<Duration>,
-    head: &str, continue_by: Option<&ContinueBy>) -> Result<(Box<dyn Stream>, SocketAddr), Error> {
+fn open(
+    request: &Request<'_>,
+    tcp: TcpStream,
+    abort: Arc<Abort>,
+    deadline: Deadline,
+    write_timeout: Option<Duration>,
+    head: &str,
+    continue_by: Option<&ContinueBy>,
+) -> Result<(Box<dyn Stream>, SocketAddr), Error> {
     let peer = tcp.peer_addr()?;
     tcp.set_read_timeout(request.timeouts.read)?;
     tcp.set_write_timeout(write_timeout)?;
@@ -874,8 +1140,16 @@ fn open(request: &Request<'_>, tcp: TcpStream, abort: Arc<Abort>, deadline: Dead
         Deadline::At(at) => (Some(at), None),
         Deadline::Idle(idle) => (Some(std::time::Instant::now() + idle), Some(idle)),
     };
-    let tcp = DeadlineSocket { socket: tcp, abort, deadline, idle, read_timeout: request.timeouts.read, write_timeout,
-        continue_by: continue_by.cloned(), capped: false };
+    let tcp = DeadlineSocket {
+        socket: tcp,
+        abort,
+        deadline,
+        idle,
+        read_timeout: request.timeouts.read,
+        write_timeout,
+        continue_by: continue_by.cloned(),
+        capped: false,
+    };
     let mut stream: Box<dyn Stream> = match &request.tls {
         None => Box::new(tcp),
         Some(config) => {
@@ -899,7 +1173,10 @@ fn open(request: &Request<'_>, tcp: TcpStream, abort: Arc<Abort>, deadline: Dead
 }
 
 fn request_head(request: &Request<'_>, body: Option<Body<'_>>) -> String {
-    head(request, body.map(|body| (body.content_type, body.bytes.len() as u64)))
+    head(
+        request,
+        body.map(|body| (body.content_type, body.bytes.len() as u64)),
+    )
 }
 
 /// A GET, or a POST of `(media type, length)`.
@@ -911,7 +1188,12 @@ fn head_with(method: &str, request: &Request<'_>, body: Option<(&str, u64)>) -> 
     head_with_headers(method, request, &[], body).expect("standard request headers contain no CRLF")
 }
 
-fn head_with_headers(method: &str, request: &Request<'_>, extra_headers: &[(&str, &str)], body: Option<(&str, u64)>) -> Result<String, Error> {
+fn head_with_headers(
+    method: &str,
+    request: &Request<'_>,
+    extra_headers: &[(&str, &str)],
+    body: Option<(&str, u64)>,
+) -> Result<String, Error> {
     let mut head = format!(
         "{method} /{} HTTP/1.1\r\nHost: {}:{}\r\nConnection: close\r\nUser-Agent: {}\r\n",
         request.target,
@@ -952,8 +1234,14 @@ struct DeadlineSocket {
 
 impl DeadlineSocket {
     fn remaining(&self) -> std::io::Result<Option<Duration>> {
-        self.deadline.map(|deadline| deadline.checked_duration_since(std::time::Instant::now())
-            .filter(|duration| !duration.is_zero()).ok_or_else(|| ErrorKind::TimedOut.into())).transpose()
+        self.deadline
+            .map(|deadline| {
+                deadline
+                    .checked_duration_since(std::time::Instant::now())
+                    .filter(|duration| !duration.is_zero())
+                    .ok_or_else(|| ErrorKind::TimedOut.into())
+            })
+            .transpose()
     }
 
     /// Moves the idle deadline once a call moved at least `whole` bytes: any read, but only a
@@ -975,7 +1263,10 @@ impl DeadlineSocket {
 impl Read for DeadlineSocket {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
         let left = self.remaining()?;
-        let wait = self.continue_by.as_ref().and_then(|by| by.get())
+        let wait = self
+            .continue_by
+            .as_ref()
+            .and_then(|by| by.get())
             .map(|by| by.saturating_duration_since(std::time::Instant::now()));
         if wait.is_some_and(|wait| wait.is_zero()) {
             return Err(continue_elapsed());
@@ -987,7 +1278,9 @@ impl Read for DeadlineSocket {
             self.capped = capped.is_some();
         }
         let read = self.abort.guard(|| self.socket.read(bytes));
-        if capped.is_some() && matches!(&read, Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)) {
+        if capped.is_some()
+            && matches!(&read, Err(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock))
+        {
             return Err(continue_elapsed());
         }
         self.moved(read, 1)
@@ -997,12 +1290,16 @@ impl Read for DeadlineSocket {
 impl Write for DeadlineSocket {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         if let Some(left) = self.remaining()? {
-            self.socket.set_write_timeout(Some(self.write_timeout.map_or(left, |timeout| timeout.min(left))))?;
+            self.socket.set_write_timeout(Some(
+                self.write_timeout.map_or(left, |timeout| timeout.min(left)),
+            ))?;
         }
         let written = self.abort.guard(|| self.socket.write(bytes));
         self.moved(written, bytes.len())
     }
-    fn flush(&mut self) -> std::io::Result<()> { self.socket.flush() }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.socket.flush()
+    }
 }
 
 pub use super::upgrade::Upgraded;

@@ -63,7 +63,16 @@ impl Permission {
     }
 
     pub fn parse(text: &str) -> Option<Self> {
-        serde_json::from_value(serde_json::Value::String(text.into())).ok()
+        match butterpollo_config::config::unquote(text.trim())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "view" => Some(Self::View),
+            "controller" => Some(Self::Controller),
+            "controller-keyboard-mouse" => Some(Self::ControllerKeyboardMouse),
+            _ => None,
+        }
     }
 
     pub fn as_str(self) -> &'static str {
@@ -500,8 +509,13 @@ mod tests {
             assert_eq!(permission.gamepads(), gamepads);
             assert_eq!(permission.keyboard_mouse(), keyboard_mouse);
             assert_eq!(Permission::parse(permission.as_str()), Some(permission));
+            assert_eq!(
+                Permission::parse(&format!(" \" {} \" ", permission.as_str().to_uppercase())),
+                Some(permission)
+            );
         }
         assert_eq!(Permission::parse("admin"), None);
+        assert_eq!(Permission::parse("\"\""), None);
     }
 
     #[test]

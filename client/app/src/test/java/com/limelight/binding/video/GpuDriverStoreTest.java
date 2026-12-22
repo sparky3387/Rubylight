@@ -509,6 +509,100 @@ public class GpuDriverStoreTest {
         }
     }
 
+    @Test
+    public void selectClearsCustomDriverReadinessCache() throws Exception {
+        GpuDriverStore.Driver first = install(packageFiles());
+        Map<String, byte[]> secondFiles = packageFiles();
+        secondFiles.put("meta.json", METADATA.replace("\"Turnip test\"", "\"Turnip second\"")
+                .getBytes(StandardCharsets.UTF_8));
+        GpuDriverStore.Driver second = install(secondFiles);
+        GpuDriverStore.select(context, first);
+
+        String cacheKey = first.id + ":0";
+        java.util.Map<String, Integer> cache = org.robolectric.util.ReflectionHelpers.getStaticField(
+                PyroWaveDecoderRenderer.class, "CUSTOM_DRIVER_READINESS_CACHE");
+        try {
+            cache.put(cacheKey, PyroWaveDecoderRenderer.DRIVER_NOT_LOADED);
+            org.robolectric.util.ReflectionHelpers.setStaticField(
+                    PyroWaveDecoderRenderer.class, "loggedDriverFailure", "stale");
+
+            GpuDriverStore.select(context, second);
+            assertTrue("switching custom drivers must clear PyroWave readiness cache", cache.isEmpty());
+            assertNull("switching custom drivers must clear loggedDriverFailure",
+                    org.robolectric.util.ReflectionHelpers.getStaticField(
+                            PyroWaveDecoderRenderer.class, "loggedDriverFailure"));
+
+            cache.put(second.id + ":1", 0);
+            GpuDriverStore.select(context, null);
+            assertTrue("switching back to system driver must clear PyroWave readiness cache", cache.isEmpty());
+        } finally {
+            cache.clear();
+            org.robolectric.util.ReflectionHelpers.setStaticField(
+                    PyroWaveDecoderRenderer.class, "loggedDriverFailure", null);
+        }
+    }
+
+    @Test
+    public void selectedAndListCacheDriverMetadataAndInvalidateOnChanges() throws Exception {
+        GpuDriverStore.Driver first = install(packageFiles());
+        GpuDriverStore.select(context, first);
+
+        GpuDriverStore.diskReadsForTest.set(0);
+        assertEquals(first.id, GpuDriverStore.selected(context).id);
+        assertEquals("first selected() populates cache with one disk read per driver",
+                1, GpuDriverStore.diskReadsForTest.get());
+
+        for (int i = 0; i < 10; i++) {
+            assertEquals(first.id, GpuDriverStore.selected(context).id);
+            assertEquals(1, GpuDriverStore.list(context).size());
+        }
+        assertEquals("repeated selected() and list() calls must hit in-memory metadata cache",
+                1, GpuDriverStore.diskReadsForTest.get());
+
+        // Installing another driver invalidates the cache so list() sees both.
+        Map<String, byte[]> secondFiles = packageFiles();
+        secondFiles.put("meta.json", METADATA.replace("\"Turnip test\"", "\"Turnip second\"")
+                .getBytes(StandardCharsets.UTF_8));
+        GpuDriverStore.Driver second = install(secondFiles);
+        GpuDriverStore.diskReadsForTest.set(0);
+        assertEquals(2, GpuDriverStore.list(context).size());
+        assertEquals(2, GpuDriverStore.diskReadsForTest.get());
+        assertEquals(first.id, GpuDriverStore.selected(context).id);
+        assertEquals("selected() reuses list() cache without additional disk reads",
+                2, GpuDriverStore.diskReadsForTest.get());
+
+        // Selecting a different driver invalidates cache and picks up the new selection.
+        GpuDriverStore.select(context, second);
+        GpuDriverStore.diskReadsForTest.set(0);
+        assertEquals(second.id, GpuDriverStore.selected(context).id);
+        assertEquals(2, GpuDriverStore.diskReadsForTest.get());
+        assertEquals(second.id, GpuDriverStore.selected(context).id);
+        assertEquals(2, GpuDriverStore.diskReadsForTest.get());
+
+        // Removing a driver invalidates cache.
+        GpuDriverStore.remove(context, second);
+        assertNull(GpuDriverStore.selected(context));
+        assertEquals(1, GpuDriverStore.list(context).size());
+
+        // External directory deletion invalidates cache even within the same mtime tick.
+        GpuDriverStore.select(context, first);
+        assertEquals(first.id, GpuDriverStore.selected(context).id);
+        deleteRecursively(first.directory);
+        assertNull("external directory removal must invalidate cached selected driver",
+                GpuDriverStore.selected(context));
+        assertTrue(GpuDriverStore.list(context).isEmpty());
+    }
+
+    private static void deleteRecursively(File file) {
+        File[] children = file.listFiles();
+        if (children != null) {
+            for (File child : children) {
+                deleteRecursively(child);
+            }
+        }
+        assertTrue("failed to delete " + file, file.delete());
+    }
+
     private static byte[] elf() {
         byte[] bytes = new byte[64];
         bytes[0] = 0x7f;

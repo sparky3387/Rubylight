@@ -139,9 +139,15 @@ pub async fn join(
             format!("The body is not a co-op join: {error}."),
         )
     })?;
-    let joined = tokio::task::spawn_blocking(move || h.nucleus.join(session, &client))
-        .await
-        .map_err(|error| Failure::internal("join the co-op session", error))?;
+    let joined = tokio::task::spawn_blocking(move || -> Result<_, Failure> {
+        // Recheck live pairing, Launch, and co-op permissions right before joining.
+        let client = caller(&h, &c)?;
+        unavailable(&h)?;
+        require(&client, LAUNCH, "Launch applications")?;
+        Ok(h.nucleus.join(session, &client))
+    })
+    .await
+    .map_err(|error| Failure::internal("join the co-op session", error))??;
     match joined {
         Ok((slot, app_id)) => Ok(json(
             StatusCode::OK,

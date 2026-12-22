@@ -288,4 +288,36 @@ public class MediaCodecDiagnosticsTest {
                         com.limelight.nvstream.jni.MoonBridge.AUDIO_CODEC_EAC3, 640, 6, 48_000, 0));
         assertEquals(null, MediaCodecOverlayReport.formatAudioDiagnosticsLine(0, 0, 0, 0, 0));
     }
+
+    @Test
+    public void liveLatencyCsvCachesDebugSwitchAcrossTicksWhileKeepingOverlayToggleLive() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            ReflectionHelpers.setStaticField(MediaCodecHelper.class, "initialized", true);
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.enablePerfOverlay = false;
+            MediaCodecDecoderRenderer renderer = new MediaCodecDecoderRenderer(activity.get(), prefs,
+                    null, 0, false, false, "", null);
+            try {
+                org.robolectric.shadows.ShadowSystemProperties.override("debug.nightjar.latency_csv", "0");
+                assertFalse(renderer.telemetry.liveLatencyCsvEnabled());
+
+                // Changing the system property mid-stream must not take effect at 1 Hz once cached.
+                org.robolectric.shadows.ShadowSystemProperties.override("debug.nightjar.latency_csv", "1");
+                assertFalse(renderer.telemetry.liveLatencyCsvEnabled());
+
+                // Toggling the user overlay preference mid-stream still takes effect immediately.
+                prefs.enablePerfOverlay = true;
+                assertTrue(renderer.telemetry.liveLatencyCsvEnabled());
+                prefs.enablePerfOverlay = false;
+                assertFalse(renderer.telemetry.liveLatencyCsvEnabled());
+
+                // A new stream start re-reads debug.nightjar.latency_csv once.
+                renderer.telemetry.startLatencyThread();
+                assertTrue(renderer.telemetry.liveLatencyCsvEnabled());
+            } finally {
+                renderer.telemetry.stopLatencyThread();
+                org.robolectric.shadows.ShadowSystemProperties.reset();
+            }
+        }
+    }
 }

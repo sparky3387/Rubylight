@@ -29,9 +29,9 @@ import java.util.Map;
 
 /**
  * The settings whose choices are easier to see than to read, and their preview cards (SettingsPreviewCard): Frame
- * pacing, HDR and Video size. Their rows use settings_preference_preview, which shows
- * the picture of the current choice; their pickers show one card per choice. The settings, their keys and their
- * values are unchanged: only the control is new.
+ * pacing, HDR and Video size. Their pickers show one card per choice, where the pictures are most useful to compare.
+ * The list keeps compact value rows for the choices with a preview picker; only HDR, a switch with no picker, keeps
+ * its small contextual picture in its row. The settings, their keys and their values are unchanged.
  */
 final class SettingsPreviews {
     static final String FRAME_PACING = "frame_pacing", HDR = "checkbox_enable_hdr";
@@ -63,6 +63,11 @@ final class SettingsPreviews {
 
     static boolean has(String key) {
         return kindOf(key) != SettingsPreviewCard.NONE;
+    }
+
+    /** Only a switch with no preview picker (HDR) keeps a contextual picture in its row. */
+    static boolean showsInRow(Preference preference) {
+        return preference instanceof TwoStatePreference && HDR.equals(preference.getKey());
     }
 
     /** The picture's state for each of a list's values, or for each mode of Video size (which has no values). */

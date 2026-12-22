@@ -122,7 +122,7 @@ public class PadCustomButtonCodecTest {
         for (int i = 0; i < 10; i++) {
             layout.addTouchZone(new PadTouchZone("z" + i, PadTouchZone.Kind.LOOK_MOUSE, 0.5f, 0f, 1f, 1f));
         }
-        for (int i = 0; i < 30; i++) {
+        for (int i = 0; i < PadCustomButton.MAX_CUSTOM_BUTTONS + 10; i++) {
             layout.addCustomButton(PadCustomButton.key("b" + i, 0x41 + (i % 26), "", 0.5f, 0.5f));
         }
         assertEquals(PadTouchZone.MAX_ZONES, layout.touchZones().size());
@@ -135,6 +135,23 @@ public class PadCustomButtonCodecTest {
         assertEquals(PadCustomButton.MAX_CUSTOM_BUTTONS, imported.customButtons().size());
         assertEquals("b0", imported.customButtons().get(0).id);
         assertFalse(PadCustomButtonCodec.applyJson(imported, "{bad"));
+    }
+
+    @Test public void supportsMoreThanTwentyFourCustomButtonsThroughWireAndJson() {
+        PadLayout layout = new PadLayout();
+        for (int i = 0; i < 40; i++) {
+            layout.addCustomButton(PadCustomButton.key("k" + i, 0x41 + (i % 26), "K" + i, 0.5f, 0.5f));
+        }
+        assertEquals(40, layout.customButtons().size());
+
+        PadLayout fromWire = PadLayout.parse(layout.serialize());
+        assertEquals(40, fromWire.customButtons().size());
+        assertEquals("K39", fromWire.customButton("k39").effectiveLabel());
+
+        PadLayout fromJson = new PadLayout();
+        assertTrue(PadCustomButtonCodec.applyJson(fromJson, PadCustomButtonCodec.toJson(layout)));
+        assertEquals(40, fromJson.customButtons().size());
+        assertEquals("K39", fromJson.customButton("k39").effectiveLabel());
     }
 
     @Test public void gamepadButtonsRoundTripThroughWireAndJson() {

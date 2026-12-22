@@ -187,13 +187,29 @@ fn the_worker_learns_from_thumbnails_and_the_model_goes_out() {
     let _ = warp.take_outgoing();
     let mut measurer = Measurer::default();
     let h = thumbnail_height((1920, 1080));
+    let max_offset = ((16 * 375 - 16 * 5) as f32 * 0.125) as usize;
+    let strip_w = 256 + max_offset;
+    let strip = scene(strip_w, h, 0.0, 0.0, 0);
     // The camera pans 2 thumbnail pixels per 8 ms frame, for 40 ms of mouse input each.
     let (mut t, mut sum, mut learned) = (0u64, 0, Learned::default());
     while t < 3_000_000 {
         warp.on_mouse(16, 0, epoch + Duration::from_micros(t));
         sum += 16;
         let offset = (sum as f32 - 16.0 * 5.0).max(0.0) * 0.125;
-        learned = warp.on_thumbnail(&mut measurer, scene(256, h, offset, 0.0, t), t);
+        let off = offset as usize;
+        debug_assert_eq!(off as f32, offset);
+        let mut luma = Vec::with_capacity(256 * h);
+        for y in 0..h {
+            let row = y * strip_w + off;
+            luma.extend_from_slice(&strip.luma[row..row + 256]);
+        }
+        let thumb = Thumbnail {
+            width: 256,
+            height: h,
+            luma,
+            at_us: t,
+        };
+        learned = warp.on_thumbnail(&mut measurer, thumb, t);
         t += 8_000;
     }
     let model = learned.model.expect("a model");
@@ -332,4 +348,90 @@ fn the_pointer_is_queued_only_when_it_changes() {
         warp.on_cursor(true);
         assert_eq!(lock(&warp.inbox).len(), 1);
     });
+}
+
+#[test]
+fn on_thumbnail_learns_model_via_staged_off_lock_fit_job() {
+    let (epoch, warp) = state();
+    assert_eq!(warp.on_request(&request(true, None, 0)), Some(true));
+    let _ = warp.take_outgoing();
+
+    let h = thumbnail_height((1920, 1080));
+    let mut measurer = Measurer::default();
+    let lag_us = 40_000u64;
+    let gain = 0.4f32;
+    let mut ox = 0.0f32;
+    let mut history: Vec<(u64, i16)> = Vec::new();
+    let mut applied_idx = 0usize;
+
+    for step in 0..80u64 {
+        let t_us = step * 16_667;
+        let dx = if (step / 6).is_multiple_of(2) {
+            8i16
+        } else {
+            -6i16
+        };
+        let input_at = epoch + Duration::from_micros(t_us + 2_000);
+        warp.on_mouse(dx, 0, input_at);
+        history.push((t_us + 2_000, dx));
+
+        let cap_us = t_us + 10_000;
+        while applied_idx < history.len() && history[applied_idx].0 <= cap_us.saturating_sub(lag_us)
+        {
+            ox -= f32::from(history[applied_idx].1) * gain;
+            applied_idx += 1;
+        }
+        let thumb = scene(256, h, ox, 0.0, cap_us);
+        let _learned = warp.on_thumbnail(&mut measurer, thumb, cap_us);
+        if let Some(m) = warp.take_outgoing().model
+            && Model::decode(&m).is_some_and(|m| m.mouse_locked)
+        {
+            return;
+        }
+    }
+    panic!("on_thumbnail with stage_measured + FitJob failed to lock mouse");
+}
+
+mod fast_path_tests {
+    use super::super::*;
+    use butterpollo_media_policy::frame_warp::{FrameWarpRequest, Tags};
+    use std::time::Duration;
+
+    #[test]
+    fn uncontended_input_skips_inbox_outbox_and_params_locks() {
+        let epoch = Instant::now();
+        let warp = FrameWarpState::new((1920, 1080), epoch);
+        let req = RequestV2 {
+            gyro: true,
+            gyro_controller: Some(0),
+            ..RequestV2::new(FrameWarpRequest {
+                enabled: true,
+                controller: Some(0),
+                mask_max_width: 0,
+                lens: true,
+            })
+        };
+        assert_eq!(warp.on_request(&req.encode()), Some(true));
+        let _ = warp.take_outgoing();
+
+        // Hold `inbox`, `outbox`, and `params` on this same thread: if `on_mouse`,
+        // `on_controller`, or `on_motion` attempted to lock any of them while `host` is free,
+        // the non-reentrant `std::sync::Mutex` would deadlock immediately.
+        let _inbox = lock(&warp.inbox);
+        let _outbox = lock(&warp.outbox);
+        let _params = lock(&warp.params);
+        warp.on_mouse(12, -4, epoch + Duration::from_millis(1));
+        warp.on_controller(0, (500, -250), epoch + Duration::from_millis(2));
+        warp.on_motion(0, 2, [0.0, 25.0, 0.0], epoch + Duration::from_millis(3));
+        drop((_inbox, _outbox, _params));
+
+        warp.tag(9, Some(epoch + Duration::from_millis(200)));
+        let sent = warp.take_outgoing();
+        let tags = Tags::decode(sent.tags.last().expect("tags")).unwrap();
+        let tag = tags.tags.last().unwrap();
+        assert_eq!(
+            (tag.frame, tag.mouse_x, tag.mouse_y, tag.controller_seq),
+            (9, 12, -4, 1)
+        );
+    }
 }

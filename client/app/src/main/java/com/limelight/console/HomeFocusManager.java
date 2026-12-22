@@ -94,26 +94,32 @@ final class HomeFocusManager {
 
     /** Wires Home's in-page search and search buttons, falling back to All games when the layout has no field. */
     HomeSearch setUpSearch(androidx.activity.ComponentActivity activity, ShelfAdapter.Env searchEnv,
-                           java.util.function.Supplier<HomeModel> model, Runnable openAllGames) {
+                           java.util.function.Supplier<HomeModel> model, HomeDestinations destinations, Runnable openAllGames) {
         HomeSearch search = HomeSearch.of(activity, searchEnv, model, () -> {
+            destinations.tabs().setVisibility(View.GONE);
+            View empty = activity.findViewById(R.id.console_empty);
+            if (empty.getVisibility() == View.VISIBLE) empty.setVisibility(View.INVISIBLE);
             if (host.hints() != null) host.hints().onFocus(null, null);
             host.chrome().fitSetupCard();
         }, () -> {
+            View empty = activity.findViewById(R.id.console_empty);
+            if (empty.getVisibility() == View.INVISIBLE) {
+                empty.setVisibility(View.VISIBLE);
+                host.list().setVisibility(View.INVISIBLE);
+            }
+            host.chrome().placeDestinations();
             host.chrome().fitSetupCard();
             if (host.chrome().form() == com.limelight.ui.GlassForm.PHONE) {
                 activity.findViewById(R.id.home_bottom_row).setVisibility(View.VISIBLE);
-                activity.findViewById(R.id.home_foot_fade).setVisibility(View.VISIBLE);
             }
         });
         host.chrome().setSearch(search);
         View.OnClickListener open = v -> {
+            destinations.searchGames();
             if (search != null) search.open(v);
             else openAllGames.run();
         };
-        for (int id : new int[] {R.id.home_search, R.id.home_search_top}) {
-            View button = activity.findViewById(id);
-            if (button != null) button.setOnClickListener(open);
-        }
+        activity.findViewById(R.id.home_search).setOnClickListener(open);
         return search;
     }
 
@@ -148,6 +154,7 @@ final class HomeFocusManager {
         ConsoleHomeListAdapter adapter = new ConsoleHomeListAdapter(
                 activity, null, host.feed()::host, listener, host.isTelevision());
         adapter.setListLayout(host.view().layout == HomeView.Layout.LIST);
+        adapter.setPcInFooter(com.limelight.ui.GlassForm.of(activity) == com.limelight.ui.GlassForm.PHONE);
         host.setAdapter(adapter);
         list.setAdapter(adapter);
     }
@@ -161,8 +168,9 @@ final class HomeFocusManager {
         ShelfLayoutManager rows = new ShelfLayoutManager(activity, LinearLayoutManager.VERTICAL,
                 () -> host.shelves().isFastTravel() || Motion.reduced(activity));
         rows.setRowFocus(shelves);
-        shelves.setAboveHero(from -> ShellBar.nearestInTopRow(activity, from,
-                R.id.home_pc, R.id.console_view, R.id.home_search, R.id.home_search_top));
+        shelves.setAboveHero(from -> activity.findViewById(R.id.home_destinations).isShown()
+                ? activity.findViewById(R.id.home_games)
+                : ShellBar.nearestInTopRow(activity, from, R.id.home_pc, R.id.console_view, R.id.home_search));
         list.setLayoutManager(rows);
         list.setItemAnimator(null);
         list.setItemViewCacheSize(2);
@@ -192,9 +200,11 @@ final class HomeFocusManager {
         backdrop.setOnCovered(() -> activity.getWindow().setBackgroundDrawable(null));
         BooleanSupplier fast = () -> host.shelves() != null
                 ? host.shelves().isFastTravel() : host.adapter().isFastTravel();
-        HomeAmbience ambience = new HomeAmbience(activity, backdrop, hero, host.feed()::host, host::covers, fast);
+        HomeAmbience ambience = new HomeAmbience(activity, host.isTelevision() ? backdrop : null, hero, host.feed()::host, host::covers, fast);
         host.setAmbience(ambience);
-        ambience.setStage(new HomeHeroStage(activity, backdrop, list, host.chrome().form(), canvas, host.feed()::host, host::covers));
+        if (host.isTelevision()) {
+            ambience.setStage(new HomeHeroStage(activity, backdrop, canvas, host.feed()::host, host::covers));
+        }
         InputSource start = InputSource.last() != null ? InputSource.last() : host.isTelevision()
                 ? (StreamMenuHint.hasGamepad() ? InputSource.PAD : InputSource.REMOTE) : InputSource.NONE;
         ambience.setInput(start, 0);
@@ -274,7 +284,8 @@ final class HomeFocusManager {
         }
         if (emptyShown) {
             host.setFocusPending(false);
-            host.activity().findViewById(R.id.console_empty_hosts).requestFocus();
+            LibraryRecovery recovery = host.activity().findViewById(R.id.library_recovery);
+            recovery.firstAction().requestFocus();
             return;
         }
         RecyclerView list = host.list();
@@ -347,8 +358,8 @@ final class HomeFocusManager {
             if (close != null && close.isFocusable() && close.requestFocus()) return true;
         }
         if (empty != null && empty.getVisibility() == View.VISIBLE) {
-            View hosts = host.activity().findViewById(R.id.console_empty_hosts);
-            if (hosts != null && hosts.requestFocus()) return true;
+            LibraryRecovery recovery = empty.findViewById(R.id.library_recovery);
+            if (recovery.firstAction().requestFocus()) return true;
         }
         RecyclerView list = host.list();
         if (list == null || list.getVisibility() != View.VISIBLE) return false;

@@ -22,7 +22,7 @@ const { ACCESS_PERM } = access;
 const PAGE = 'https://github.com/SplitScreen-Me/splitscreenme-nucleus/releases/tag/v2.4.2';
 /** `GET /api/coop` as the host answers it: Nucleus Co-op available, set up, Portal 2 ready. */
 const status = (overrides = {}, game = {}) => ({
-  mode: { setting: '', mode: 'nucleus', label: 'Background streaming (Nucleus Co-op)', reason: 'Nucleus Co-op runs background streams' },
+  mode: { setting: 'coop_helper', mode: 'nucleus', label: 'Background streaming (Nucleus Co-op)', reason: 'Nucleus Co-op runs background streams' },
   install: {
     state: 'installed',
     path: 'C:\\ProgramData\\Butterpollo\\nucleus\\2.4.2',
@@ -676,7 +676,7 @@ test('Home polls the co-op sessions alone, not every app’s co-op status', asyn
   // Home's cards read the sessions-only reply as they read the full status.
   assert.deepEqual(home.homeSessions(reply).map((session) => session.id), [running.id]);
   const overview = readFileSync(new URL('./src/pages/Overview.svelte', import.meta.url), 'utf8');
-  assert.match(overview, /coop = await api\.coop\.sessions\(\);/);
+  assert.match(overview, /await api\.coop\.sessions\(\);[\s\S]*?coop = /);
   assert.doesNotMatch(overview, /api\.coop\.status\(\)/);
   assert.match(overview, /poll\(refreshCoop, 3000\)/);
 });
@@ -798,4 +798,21 @@ test('every co-op text names the permission the way the device page does', () =>
   assert.match(home.COOP_LIMITS, /“Can join co-op games”/);
   assert.doesNotMatch(home.COOP_LIMITS, /Join co-op is/);
   assert.doesNotMatch(card(), /Experimental|untested|child session/i);
+});
+
+test('helper status cannot promise background delivery with the isolated default', () => {
+  for (const mode of ['workstation', null, 'nucleus']) {
+    const chosen = { mode: { mode, label: '', reason: '', setting: '' } };
+    const setup = html({ ...fixtures.setup, ...chosen });
+    assert.match(setup, /Workstation is the default/);
+    assert.match(setup, /select Co-op helper in <a [^>]*background_mode/);
+    assert.doesNotMatch(setup, /play it while someone uses this PC/);
+    const handler = playTogether(status(chosen, { status: 'no_handler' }), 'portal');
+    assert.equal(handler.kind, 'handler');
+    assert.doesNotMatch(handler.text, /streams in the background/);
+    assert.equal(handler.runs, null);
+    const ready = playTogether(status(chosen), 'portal');
+    assert.equal(ready.kind, 'ready');
+    assert.equal(ready.runs, null);
+  }
 });

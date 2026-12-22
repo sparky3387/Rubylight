@@ -24,6 +24,10 @@ import com.limelight.utils.UiHelper;
 import java.util.Locale;
 
 // Based on a Stack Overflow example: http://stackoverflow.com/questions/1974193/slider-on-my-preferencescreen
+/**
+ * Numeric slider {@link DialogPreference} supporting linear or logarithmic scales, preset chips,
+ * D-pad stepping, and throttled haptic ticks.
+ */
 public class SeekBarPreference extends DialogPreference
 {
     private static final String ANDROID_SCHEMA_URL = "http://schemas.android.com/apk/res/android";
@@ -88,6 +92,36 @@ public class SeekBarPreference extends DialogPreference
         presets = presetsId == 0 ? new int[0] : context.getResources().getIntArray(presetsId);
     }
 
+    @Override
+    protected void onBindView(View view) {
+        super.onBindView(view);
+        // The explanation is the dialog's message; TalkBack reaches it from the row itself,
+        // as on a switch (MaterialSwitchPreference).
+        Runnable showExplanation = dialogMessage == null ? null : () -> UiHelper.showDialog(context,
+                new NavigationDialogBuilder(context).setTitle(getTitle()).setMessage(dialogMessage)
+                        .setPositiveButton(android.R.string.ok, null).create());
+        view.setTag(R.id.preference_help, showExplanation);
+        androidx.core.view.ViewCompat.setAccessibilityDelegate(view, new androidx.core.view.AccessibilityDelegateCompat() {
+            @Override
+            public void onInitializeAccessibilityNodeInfo(View host,
+                    androidx.core.view.accessibility.AccessibilityNodeInfoCompat info) {
+                super.onInitializeAccessibilityNodeInfo(host, info);
+                if (showExplanation != null) {
+                    info.addAction(new androidx.core.view.accessibility.AccessibilityNodeInfoCompat.AccessibilityActionCompat(
+                            R.id.preference_help, context.getString(R.string.setting_help, getTitle())));
+                }
+            }
+
+            @Override public boolean performAccessibilityAction(View host, int action, Bundle args) {
+                if (action == R.id.preference_help && showExplanation != null) {
+                    showExplanation.run();
+                    return true;
+                }
+                return super.performAccessibilityAction(host, action, args);
+            }
+        });
+    }
+
     private int dp(int value) {
         return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, value,
                 context.getResources().getDisplayMetrics()));
@@ -95,10 +129,6 @@ public class SeekBarPreference extends DialogPreference
 
     public void setMaxValue(int maxValue) {
         this.maxValue = Math.max(minValue, maxValue);
-    }
-
-    public int getMaxValue() {
-        return maxValue;
     }
 
     // Logarithmic values snap to a step that stays fine where most streams sit (1 Mbps below 100 Mbps)

@@ -13,22 +13,15 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
-import android.app.Application;
-
 import com.limelight.nvstream.http.ComputerDetails;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.http.PairingManager;
-import com.limelight.nvstream.wol.WakeTargets;
 
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Rule;
 import org.junit.Test;
 import org.junit.rules.TemporaryFolder;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.RuntimeEnvironment;
-import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.util.ArrayList;
@@ -38,8 +31,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class ConsoleRepositoryTest {
     @Rule public TemporaryFolder temporary = new TemporaryFolder();
 
@@ -446,33 +437,10 @@ public class ConsoleRepositoryTest {
         assertEquals(Collections.singleton("library"), unanswered.host("tower").features);
     }
 
-    @Test
-    public void aHostThatListsWakeHasItsTargetsStoredWhenItsFeaturesAreRead() throws Exception {
-        WakeTargets wakeTargets = new WakeTargets(RuntimeEnvironment.getApplication());
-        ConsoleRepository waking = new ConsoleRepository(repoDir, transport,
-                computer -> HostEndpoint.of(computer, "unique", NativeApiFixtures.crypto()),
-                computer -> classicApps.get(computer.uuid), () -> now, wakeTargets);
-        tower();
-        transport.reply("tower", "capabilities", ok("{\"api_version\":1,\"features\":[\"library\",\"wake\"],"
-                + "\"permissions\":{\"list\":true}}"));
-        transport.reply("tower", "wake", ok("{\"revision\":1,\"primary\":\"02:7c:16:b4:13:4f\",\"targets\":["
-                + "{\"mac\":\"02:e0:4c:68:00:01\",\"broadcasts\":[\"192.168.4.255\"]}]}"));
-        List<ComputerDetails> hosts = Collections.singletonList(nativeHost("tower", "Tower", true));
-        waking.refresh(hosts);
-        waking.refresh(hosts);
-
-        assertEquals(Arrays.asList("02:7c:16:b4:13:4f", "02:e0:4c:68:00:01"), wakeTargets.load("tower").macs);
-        // Read along with the features, once per repository.
-        assertEquals(1, Collections.frequency(transport.calls, "tower|wake"));
-
-        ConsoleRepository.forgetHost(RuntimeEnvironment.getApplication(), "tower");
-        assertSame(WakeTargets.Targets.NONE, wakeTargets.load("tower"));
-    }
-
     private ConsoleRepository freshRepository() {
         ConsoleRepository.resetForTests();
         return new ConsoleRepository(repoDir, transport,
-                computer -> HostEndpoint.of(computer, "unique", NativeApiFixtures.crypto()),
+                computer -> NativeApiFixtures.endpoint(computer, "unique", NativeApiFixtures.crypto()),
                 computer -> classicApps.get(computer.uuid), () -> now, null);
     }
 

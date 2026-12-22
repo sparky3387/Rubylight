@@ -71,6 +71,26 @@ fn ffmpeg_is_loaded_by_its_absolute_path() {
 }
 
 #[test]
+fn packet_bytes_rejects_negative_sizes_and_null_non_empty_pointers() {
+    // SAFETY: zero-length and error paths never dereference null; the valid slice points to `payload`.
+    unsafe {
+        assert!(
+            packet_bytes("AC3 encoder", std::ptr::null(), 0)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(packet_bytes("AC3 encoder", std::ptr::null(), -1).is_err());
+        assert!(packet_bytes("AC3 encoder", std::ptr::null(), 4).is_err());
+        let payload = [1u8, 2, 3, 4];
+        assert_eq!(
+            packet_bytes("AC3 encoder", payload.as_ptr(), 4).unwrap(),
+            &payload
+        );
+        assert!(packet_bytes("AC3 encoder", payload.as_ptr(), -5).is_err());
+    }
+}
+
+#[test]
 #[ignore = "needs BUTTERPOLLO_TEST_FFMPEG_ROOT"]
 fn ffmpeg_loads_from_a_folder_named_without_its_drive() {
     // `\src\...` is relative on Windows (no drive), and loads only once made absolute.

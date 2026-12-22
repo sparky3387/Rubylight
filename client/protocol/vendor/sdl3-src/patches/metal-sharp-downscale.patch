@@ -1,0 +1,85 @@
+--- a/src/render/metal/SDL_shaders_metal.metal
++++ b/src/render/metal/SDL_shaders_metal.metal
+@@ -341,6 +341,57 @@
+     return GetOutputColor(rgba, c) * vert.color;
+ }
+ 
++/* Nightjar: a video picture's brightness at `uv`. Drawn smaller, linear filtering reads only the four
++   nearest texels and small text loses strokes; there a Catmull-Rom filter as wide as the pixel reads
++   the 6x6 texels around it, for pictures down to two thirds of their size (a smaller one gets the
++   filter of two thirds). Drawn up to a tenth larger, linear filtering blurs small text, and the same
++   filter at its plain width keeps it sharper. The result stays between the four nearest texels, so
++   edges get no halo. Drawn at its own size or larger still, the sampler's own filter is right. */
++half3 CatmullRom(half3 x)
++{
++    x = abs(x);
++    half3 near = (1.5h * x - 2.5h) * x * x + 1.0h;
++    half3 far = ((-0.5h * x + 2.5h) * x - 4.0h) * x + 2.0h;
++    return select(select(half3(0.0h), far, x < 2.0h), near, x < 1.0h);
++}
++
++float SampleVideoLuma(texture2d<float> tex, sampler s, float2 uv)
++{
++    float2 size = float2(tex.get_width(), tex.get_height());
++    float2 across = fwidth(uv) * size;
++    float step = max(across.x, across.y);
++    if (step < 0.9 || (step > 0.98 && step < 1.02)) {
++        return tex.sample(s, uv).r;
++    }
++    half2 narrow = half2(1.0 / clamp(across, 1.0, 1.5));
++    float2 at = uv * size - 0.5;
++    float2 base = floor(at);
++    half2 part = half2(at - base);
++    /* The texels left of each pair, then those right of it, from two before the nearest to three after. */
++    half3 xl = CatmullRom((half3(-2.0h, 0.0h, 2.0h) - part.x) * narrow.x);
++    half3 xr = CatmullRom((half3(-1.0h, 1.0h, 3.0h) - part.x) * narrow.x);
++    half3 yl = CatmullRom((half3(-2.0h, 0.0h, 2.0h) - part.y) * narrow.y);
++    half3 yr = CatmullRom((half3(-1.0h, 1.0h, 3.0h) - part.y) * narrow.y);
++    float2 texel = 1.0 / size;
++    float2 middle = (base + 1.0) * texel;
++    float sum = 0.0;
++    float4 nearest = 0.0;
++    for (int y = 0; y < 3; ++y) {
++        for (int x = 0; x < 3; ++x) {
++            /* Four texels at once: (0,1) (1,1) (1,0) (0,0). */
++            float4 four = tex.gather(s, middle + float2(x - 1, y - 1) * 2.0 * texel);
++            sum += dot(four, float4(half4(xl[x], xr[x], xr[x], xl[x]) * half4(yr[y], yr[y], yl[y], yl[y])));
++            if (x == 1 && y == 1) {
++                nearest = four;
++            }
++        }
++    }
++    float total = dot(float3(xl + xr), float3(1.0)) * dot(float3(yl + yr), float3(1.0));
++    float low = min(min(nearest.x, nearest.y), min(nearest.z, nearest.w));
++    float high = max(max(nearest.x, nearest.y), max(nearest.z, nearest.w));
++    return clamp(sum / total, low, high);
++}
++
+ fragment float4 SDL_YUV_fragment(CopyVertexOutput vert [[stage_in]],
+                                  constant ShaderConstants &c [[buffer(0)]],
+                                  constant YUVDecode &decode [[buffer(1)]],
+@@ -349,7 +400,7 @@
+                                  sampler s [[sampler(0)]])
+ {
+     float3 yuv;
+-    yuv.x = texY.sample(s, vert.texcoord).r;
++    yuv.x = SampleVideoLuma(texY, s, vert.texcoord);
+     yuv.y = texUV.sample(s, vert.texcoord, 0).r;
+     yuv.z = texUV.sample(s, vert.texcoord, 1).r;
+ 
+@@ -370,13 +421,13 @@
+     float4 rgba;
+     if (c.texture_type == TEXTURETYPE_NV12) {
+         float3 yuv;
+-        yuv.x = texY.sample(s, vert.texcoord).r;
++        yuv.x = SampleVideoLuma(texY, s, vert.texcoord);
+         yuv.yz = texUV.sample(s, vert.texcoord).rg;
+ 
+         rgba.rgb = (yuv + decode.offset) * decode.matrix;
+     } else if (c.texture_type == TEXTURETYPE_NV21) {
+         float3 yuv;
+-        yuv.x = texY.sample(s, vert.texcoord).r;
++        yuv.x = SampleVideoLuma(texY, s, vert.texcoord);
+         yuv.yz = texUV.sample(s, vert.texcoord).gr;
+ 
+         rgba.rgb = (yuv + decode.offset) * decode.matrix;

@@ -49,6 +49,54 @@ fn picture(frame: &Frame) -> Vec<u8> {
 }
 
 #[test]
+fn large_prefix_sei_can_push_the_key_slice_into_another_packet() {
+    for (format, sei_header, slice_header) in [
+        (HEVC, &[0x4e, 0x01][..], &[0x26, 0x01][..]),
+        (0x1, &[0x06][..], &[0x65][..]),
+    ] {
+        let mut sets = Vec::new();
+        if format == HEVC {
+            nal(&mut sets, &[0x40, 0x01], 20);
+            nal(&mut sets, &[0x42, 0x01], 30);
+            nal(&mut sets, &[0x44, 0x01], 6);
+        } else {
+            nal(&mut sets, &[0x67], 20);
+            nal(&mut sets, &[0x68], 6);
+        }
+        // Include start codes straddling a packet boundary as well as a multi-packet SEI.
+        let boundary = PACKET_SIZE - 16 - 8;
+        for slice_start in [boundary - 2, boundary, 2500] {
+            let mut idr = sets.clone();
+            let body = slice_start - sets.len() - 4 - sei_header.len();
+            nal(&mut idr, sei_header, body);
+            nal(&mut idr, slice_header, 100);
+            let events = receive(format, &[(&idr, 2)]);
+            let decoded = frames(&events);
+            assert_eq!(decoded.len(), 1, "format {format}, slice at {slice_start}");
+            assert_eq!(decoded[0].frame_type, FrameType::Idr);
+            assert_eq!(
+                &picture(decoded[0])[..idr.len() - sets.len()],
+                &idr[sets.len()..]
+            );
+        }
+    }
+}
+
+#[test]
+fn large_prefix_sei_does_not_make_an_inter_slice_a_recovery_frame() {
+    let mut payload = Vec::new();
+    nal(&mut payload, &[0x40, 0x01], 20);
+    nal(&mut payload, &[0x42, 0x01], 30);
+    nal(&mut payload, &[0x44, 0x01], 6);
+    nal(&mut payload, &[0x4e, 0x01], 2500);
+    nal(&mut payload, &[0x02, 0x01], 100);
+    let events = receive(HEVC, &[(&payload, 2), (&hevc_idr(), 2)]);
+    let decoded = frames(&events);
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].number, 2);
+}
+
+#[test]
 fn hevc_p_frames_keep_their_prefix_sei() {
     let mut p = Vec::new();
     hevc_aud(&mut p);

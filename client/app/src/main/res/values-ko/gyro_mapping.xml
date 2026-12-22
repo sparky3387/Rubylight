@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 및 Vader 4 Pro(Switch 모드)</string>
     <string name="gyro_choice_custom">%1$s(사용자 지정)</string>
     <string name="gyro_choice_new">새 사용자 지정 프로필…</string>
-    <string name="gyro_mapping_saved">저장했습니다. 다음 스트림부터 적용됩니다.</string>
     <string name="gyro_profiles_title">사용자 지정 프로필</string>
     <string name="gyro_profile_new">새 프로필…</string>
     <string name="gyro_profile_edit">편집</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">%1$s 사본</string>
     <string name="gyro_profile_delete_title">이 프로필을 삭제할까요?</string>
     <string name="gyro_profile_delete_message">%1$s을(를) 사용하는 컨트롤러는 표준으로 돌아갑니다.</string>
-    <string name="gyro_profile_deleted">프로필 삭제됨</string>
     <string name="gyro_profile_create_title">새 자이로 프로필</string>
     <string name="gyro_profile_edit_title">자이로 프로필 편집</string>
     <string name="gyro_profile_help">게임이 읽는 방향마다 이를 움직이는 컨트롤러 축을 고르고, 반대로 움직이면 반전하세요. 각 축은 한 번씩 사용하세요. 감도는 모션 조준을 빠르게 또는 느리게 합니다.</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">반전</string>
     <string name="gyro_profile_horizontal">좌우 감도</string>
     <string name="gyro_profile_vertical">위아래 감도</string>
-    <string name="gyro_profile_saved">프로필을 저장했습니다. 다음 스트림부터 적용됩니다.</string>
 
     <!-- 설정 › 고급 › 진단 › 모션 값 표시 (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">모션 값 표시</string>

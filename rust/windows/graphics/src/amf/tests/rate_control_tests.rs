@@ -80,6 +80,7 @@ impl FakeRateProperties {
         state.update(
             codec,
             bitrate,
+            Instant::now(),
             warnings,
             |name| {
                 let mut driver = driver.borrow_mut();
@@ -112,7 +113,7 @@ fn frame_size_rejection_or_readback_mismatch_warns_without_blocking_streams() ->
             codec,
             ..Default::default()
         };
-        for text in ["", "stream_preset=balanced", "stream_preset=lowest_latency"] {
+        for text in ["", "amd_max_frame_size=2", "amd_max_frame_size=1"] {
             let config = butterpollo_config::config::Config::parse(text)?;
             let properties =
                 butterpollo_media_policy::encoder_policy::amf_rate_control(&config, &stream)?;
@@ -134,6 +135,22 @@ fn frame_size_rejection_or_readback_mismatch_warns_without_blocking_streams() ->
                 assert!(messages[0].message.contains(&properties[0].name));
                 assert!(messages[0].message.contains("streaming continues"));
             }
+        }
+        for key in ["amd_peak_bitrate_ratio", "amd_vbv_buffer_frames"] {
+            let config = butterpollo_config::config::Config::parse(&format!("{key}=1"))?;
+            let properties =
+                butterpollo_media_policy::encoder_policy::amf_rate_control(&config, &stream)?;
+            let warnings = butterpollo_media_policy::RecordedWarnings::default();
+            assert!(
+                rate_control::configure(&properties, &warnings, |_| {
+                    bail!("mock AMF_NOT_SUPPORTED")
+                })
+                .is_err()
+            );
+            assert!(
+                warnings.snapshot().is_empty(),
+                "explicit peak/VBV stay strict"
+            );
         }
     }
     Ok(())
@@ -168,13 +185,13 @@ fn rate_control_keeps_each_failed_property_on_its_own_applied_bitrate() {
 }
 
 #[test]
-fn only_fixed_frame_caps_scale_with_bitrate_and_reference_stays_disabled() -> Result<()> {
+fn only_explicit_frame_caps_scale_with_bitrate_and_driver_default_stays_disabled() -> Result<()> {
     for codec in 0..=2 {
         for text in [
             "",
-            "stream_preset=balanced",
-            "stream_preset=lowest_latency",
-            "stream_preset=reference",
+            "amd_max_frame_size=auto",
+            "amd_max_frame_size=2",
+            "amd_max_frame_size=0",
         ] {
             let stream = butterpollo_media_policy::rtsp::Negotiated {
                 codec,
@@ -203,17 +220,10 @@ fn only_fixed_frame_caps_scale_with_bitrate_and_reference_stays_disabled() -> Re
                 driver.values.get_mut(&property.name).unwrap().value = value;
                 Ok(())
             })?;
-            let disabled = text.ends_with("=reference");
-            let lowest = text.ends_with("=lowest_latency");
+            let disabled = text.ends_with("=0");
             assert_eq!(
                 driver.values[cap].value,
-                if disabled {
-                    0
-                } else if lowest {
-                    666_667
-                } else {
-                    1_333_333
-                }
+                if disabled { 0 } else { 1_333_333 }
             );
             let automatic =
                 butterpollo_media_policy::encoder_policy::amf_frame_cap_automatic(&config);
@@ -226,7 +236,7 @@ fn only_fixed_frame_caps_scale_with_bitrate_and_reference_stays_disabled() -> Re
                 } else if automatic {
                     1_333_333
                 } else {
-                    333_333
+                    666_666
                 }
             );
             assert_eq!(
@@ -327,6 +337,85 @@ fn rate_control_target_rejection_preserves_limits_and_existing_buffer_warning() 
 }
 
 #[test]
+fn small_bitrate_increases_coalesce_until_five_percent_or_a_quarter_second() {
+    let warnings = butterpollo_media_policy::RecordedWarnings::default();
+    let mut state = rate_control::State::new(100_000, true);
+    let t0 = Instant::now();
+    // A plain fn taking `writes` mutably per call, not a closure capturing
+    // it: the borrow then ends with each call, so the assertions below can
+    // read `writes` between applies.
+    fn apply(
+        state: &mut rate_control::State,
+        warnings: &dyn butterpollo_media_policy::WarningSink,
+        writes: &mut Vec<(String, i64)>,
+        bitrate: u32,
+        now: Instant,
+    ) {
+        state.update(
+            1,
+            bitrate,
+            now,
+            warnings,
+            |_| None,
+            |name, value| {
+                writes.push((name.to_string(), value));
+                Ok(())
+            },
+        );
+    }
+    let mut writes: Vec<(String, i64)> = Vec::new();
+    // A 1% rise right after start is deferred, and stays deferred at 100 ms:
+    // AIMD asks for a little more on every tick, and each write costs the
+    // driver several calls. The requested latch is not taken, so the rise is
+    // re-evaluated until it is due.
+    apply(&mut state, &warnings, &mut writes, 101_000, t0);
+    assert!(writes.is_empty());
+    apply(
+        &mut state,
+        &warnings,
+        &mut writes,
+        104_000,
+        t0 + Duration::from_millis(100),
+    );
+    assert!(writes.is_empty());
+    // Once 250 ms have passed since the last applied change, it lands.
+    apply(
+        &mut state,
+        &warnings,
+        &mut writes,
+        104_000,
+        t0 + Duration::from_millis(300),
+    );
+    assert_eq!(
+        writes.first().map(|(name, _)| name.as_str()),
+        Some("HevcTargetBitrate")
+    );
+    writes.clear();
+    // From the new applied rate, another sub-5% rise coalesces again.
+    apply(
+        &mut state,
+        &warnings,
+        &mut writes,
+        105_000,
+        t0 + Duration::from_millis(301),
+    );
+    assert!(writes.is_empty());
+    // A decrease is never coalesced.
+    apply(
+        &mut state,
+        &warnings,
+        &mut writes,
+        103_000,
+        t0 + Duration::from_millis(302),
+    );
+    assert_eq!(
+        writes.first().map(|(name, _)| name.as_str()),
+        Some("HevcTargetBitrate")
+    );
+    assert_eq!(state.requested(), 103_000);
+}
+
+#[test]
 fn bitrate_ceiling_takes_the_lower_driver_report_and_ignores_nonpositive_ones() {
     // The range and the MaxBitrate cap: an RX 7900 XT refuses above the cap.
     assert_eq!(
@@ -398,6 +487,39 @@ fn start_up_peak_and_vbv_limits_are_held_to_their_property_ranges() {
     );
     let mut under = vec![property("Av1PeakBitrate", 600_000_000)];
     assert!(rate_control::hold_to_ranges(&mut under, Some(1_000_000_000), |_| None).is_empty());
+}
+
+#[test]
+#[ignore = "requires an AMD adapter with pre-analysis and H.264, HEVC and AV1 encoding"]
+fn native_explicit_encoder_settings_survive_driver_initialization() -> Result<()> {
+    let _com = crate::capture::ComGuard::new()?;
+    let gpu = Device::new("")?;
+    let options = butterpollo_config::config::Config::parse(
+        "amd_rc=cbr\namd_preanalysis=true\namd_ltr_frames=0\namd_av1_latency_mode=lowest\n",
+    )?;
+    for (codec, prefix, cbr) in [(0, "", 1), (1, "Hevc", 3), (2, "Av1", 3)] {
+        let config = butterpollo_media_policy::rtsp::Negotiated {
+            codec,
+            width: 1920,
+            height: 1080,
+            fps: 60,
+            references: 4,
+            intra_refresh: false,
+            ..Default::default()
+        };
+        let encoder = Encoder::new_gpu(&config, gpu.clone(), &options, None)
+            .with_context(|| format!("explicit AMF settings for codec {codec}"))?;
+        assert_eq!(
+            encoder.read(&format!("{prefix}RateControlMethod")),
+            Some(cbr)
+        );
+        assert_eq!(encoder.read(&format!("{prefix}EnablePreAnalysis")), Some(1));
+        assert!(!encoder.supports_invalidation());
+        if codec == 2 {
+            assert_eq!(encoder.read("Av1EncodingLatencyMode"), Some(3));
+        }
+    }
+    Ok(())
 }
 
 #[test]

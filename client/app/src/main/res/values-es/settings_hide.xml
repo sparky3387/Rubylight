@@ -7,6 +7,5 @@
     <string name="tag_unused_no_mouse">No se usa: no hay ningún ratón conectado</string>
     <string name="tag_unused_no_mouse_or_touchpad">No se usa: no hay ningún ratón ni panel táctil conectado</string>
     <string name="tag_unused_no_keyboard">No se usa: no hay ningún teclado conectado</string>
-    <string name="tag_unused_no_fold">No se usa: este dispositivo no se pliega y Orientación no está en Girar con el dispositivo</string>
     <string name="tag_unused_no_touchscreen">No se usa: este dispositivo no tiene pantalla táctil</string>
 </resources>

@@ -4,6 +4,7 @@
  */
 package com.limelight.nvstream.jni;
 
+import java.math.BigInteger;
 import java.util.ArrayList;
 import java.util.Iterator;
 import java.util.LinkedHashMap;
@@ -21,15 +22,24 @@ public final class Json {
     public static Arr arr() { return new Arr(); }
 
     public static Obj parseObject(String raw) {
+        return parseObject(raw, false);
+    }
+
+    /** Preserve opaque unsigned 64-bit IDs, including inside nested arrays, on signed Java hosts. */
+    public static Obj parseObjectWithUnsignedLongs(String raw) {
+        return parseObject(raw, true);
+    }
+
+    private static Obj parseObject(String raw, boolean unsignedLongs) {
         if (raw == null) throw new SyntaxException("Null JSON");
-        Object v = new Parser(raw).parseRoot();
+        Object v = new Parser(raw, unsignedLongs).parseRoot();
         if (!(v instanceof Obj)) throw new SyntaxException("Expected JSON object");
         return (Obj) v;
     }
 
     public static Arr parseArray(String raw) {
         if (raw == null) throw new SyntaxException("Null JSON");
-        Object v = new Parser(raw).parseRoot();
+        Object v = new Parser(raw, false).parseRoot();
         if (!(v instanceof Arr)) throw new SyntaxException("Expected JSON array");
         return (Arr) v;
     }
@@ -68,6 +78,17 @@ public final class Json {
         }
 
         public long getLong(String key) { return asNumber(req(key)).longValue(); }
+
+        /** Return the raw 64 bits. Reject negatives, floating point and string coercion. */
+        public long getUnsignedLong(String key) {
+            Object value = req(key);
+            if (value instanceof Long && (Long) value >= 0) return (Long) value;
+            if (value instanceof BigInteger) {
+                BigInteger n = (BigInteger) value;
+                if (n.signum() >= 0 && n.bitLength() <= 64) return n.longValue();
+            }
+            throw new SyntaxException("Expected unsigned integer for " + key);
+        }
         public long optLong(String key) { return optLong(key, 0L); }
         public long optLong(String key, long fallback) {
             Object v = map.get(key);
@@ -228,7 +249,12 @@ public final class Json {
         private final String s;
         private int p;
 
-        Parser(String s) { this.s = s; }
+        private final boolean unsignedLongs;
+
+        Parser(String s, boolean unsignedLongs) {
+            this.s = s;
+            this.unsignedLongs = unsignedLongs;
+        }
 
         Object parseRoot() {
             Object v = value();
@@ -375,7 +401,15 @@ public final class Json {
             }
             String raw = s.substring(start, p);
             try {
-                if (!fp) return Long.parseLong(raw);
+                if (!fp) {
+                    if (unsignedLongs && raw.charAt(0) != '-' && raw.length() >= 19) {
+                        if (raw.length() > 20) throw new SyntaxException("Integer exceeds 64 bits");
+                        BigInteger exact = new BigInteger(raw);
+                        if (exact.bitLength() > 64) throw new SyntaxException("Integer exceeds 64 bits");
+                        return exact;
+                    }
+                    return Long.parseLong(raw);
+                }
                 double d = Double.parseDouble(raw);
                 if (!Double.isFinite(d)) throw new SyntaxException("Non-finite number: " + raw);
                 return d;

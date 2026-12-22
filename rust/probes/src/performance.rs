@@ -37,7 +37,7 @@ fn main() -> anyhow::Result<()> {
                 "Rubylight encoder performance probe\n\
 Repeat-frame throughput excludes capture, network, decoding and display latency.\n\
 --width 1920 --height 1080 --fps 120 --seconds 8 --bitrate 20000\n\
---encoder amf|auto (accepted for older commands; 3.0 is AMF-only)\n\
+--encoder auto|amf|nvenc|qsv (select the matching GPU with --config)\n\
 --codec hevc (h264/hevc/av1/pyrowave) --capture wgc --display NAME\n\
 --synthetic 16: moving pictures; --idr-interval N: request a recovery keyframe every N measured submissions (0: none)\n\
 --hdr: HDR10 output; --sdr-10bit; --yuv444; --slices N: slices (AV1 tiles) a client asks for; --intra-refresh; --records: PyroWave record framing; --cpu: CPU conversion/readback path; --paced: requested frame cadence; --live-capture: keep the shared capture device active; --arrival: with --live-capture, encode each new picture as it arrives"
@@ -127,19 +127,30 @@ Repeat-frame throughput excludes capture, network, decoding and display latency.
     let _scope = butterpollo_win_graphics::timing::StreamingScope::enter();
     let _com = ComGuard::new()?;
     let _priority = Priority::new();
-    let tuning = if let Some(path) = fields.get("--config") {
+    let mut tuning = if let Some(path) = fields.get("--config") {
         butterpollo_config::config::Config::load(std::path::Path::new(path))?
     } else {
         Default::default()
     };
+    // A named backend is a requirement. Never report a measurement from
+    // Automatic when the caller explicitly requested another encoder.
+    if let Some(requested) = fields.get("--encoder") {
+        if config.codec == 3 && requested != "auto" {
+            bail!("PyroWave uses its own encoder; use --encoder auto");
+        }
+        tuning.values.insert("encoder".into(), requested.clone());
+    }
     // --synthetic N: N different moving pictures at the stream size instead
     // of a captured desktop, so every frame has new detail and motion.
     let synthetic: Vec<butterpollo_win_graphics::capture::GpuImage> =
         match fields.get("--synthetic").map(|n| n.parse::<usize>()) {
             Some(count) => {
                 let count = count?.clamp(2, 64);
-                let device =
-                    butterpollo_win_graphics::capture::Device::new(&option("--display", ""))?;
+                let device = butterpollo_win_graphics::capture::Device::new_adapter(
+                    &option("--display", ""),
+                    tuning.get("adapter_name", ""),
+                    tuning.get("adapter_pnp_id", ""),
+                )?;
                 // As a stream's capture device is configured.
                 if fields.contains_key("--priority") {
                     butterpollo_win_graphics::gpu_priority::configure(&device, &tuning)?;
@@ -216,6 +227,12 @@ Repeat-frame throughput excludes capture, network, decoding and display latency.
     } else {
         Encoder::new_gpu_options(&config, &image, &tuning)?
     };
+    if let Some(requested) = fields.get("--encoder")
+        && requested != "auto"
+        && requested != encoder.backend()
+    {
+        bail!("requested {requested}, got {}", encoder.backend());
+    }
     let mut picture = 0usize;
     let mut encode = |encoder: &mut Encoder, idr| {
         if let Some(image) = readback.as_ref() {
@@ -354,7 +371,7 @@ Repeat-frame throughput excludes capture, network, decoding and display latency.
     };
     println!(
         "{}",
-        json!({"scope":if fields.contains_key("--live-capture") { "live capture encoder probe; timing begins at encoder submission, excludes capture age, network, decode and display latency" } else { "repeat-frame encoder throughput; excludes capture, network, decode and display latency" }, "capture_backend":capture_backend,"live_capture":fields.contains_key("--live-capture"),"capture_width":image.width,"capture_height":image.height,"adapter":image.gpu.display.adapter,"width":config.width,"height":config.height,"fps":config.fps,"codec":config.codec,"hdr":config.hdr,"cpu":cpu,"paced":paced,"seconds":elapsed,"submits":submits,"completed_frames":frames,"encoded_fps":frames as f64 / elapsed,"bytes":bytes,"bitrate_kbps":config.bitrate_kbps,"intra_refresh":config.intra_refresh,"idr_interval":idr_interval,"warmup_frames":warmup_frames,"startup_idr_bytes":startup_idr_bytes,"idr_bytes":idr_bytes,"steady_frame_size":steady_size,"encode_call":stats(calls),"submission_to_observed_output":stats(latencies),"present_to_output":if live_capture_requested { stats(present) } else { serde_json::Value::Null }})
+        json!({"scope":if fields.contains_key("--live-capture") { "live capture encoder probe; timing begins at encoder submission, excludes capture age, network, decode and display latency" } else { "repeat-frame encoder throughput; excludes capture, network, decode and display latency" }, "capture_backend":capture_backend,"live_capture":fields.contains_key("--live-capture"),"capture_width":image.width,"capture_height":image.height,"encoder":encoder.backend(),"adapter":encoder.adapter().unwrap_or(&image.gpu.display.adapter),"width":config.width,"height":config.height,"fps":config.fps,"codec":config.codec,"hdr":config.hdr,"cpu":cpu,"paced":paced,"seconds":elapsed,"submits":submits,"completed_frames":frames,"encoded_fps":frames as f64 / elapsed,"bytes":bytes,"bitrate_kbps":config.bitrate_kbps,"intra_refresh":config.intra_refresh,"idr_interval":idr_interval,"warmup_frames":warmup_frames,"startup_idr_bytes":startup_idr_bytes,"idr_bytes":idr_bytes,"steady_frame_size":steady_size,"encode_call":stats(calls),"submission_to_observed_output":stats(latencies),"present_to_output":if live_capture_requested { stats(present) } else { serde_json::Value::Null }})
     );
     Ok(())
 }

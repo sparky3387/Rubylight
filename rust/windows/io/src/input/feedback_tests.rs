@@ -108,6 +108,29 @@ fn only_the_driver_refusing_its_handle_is_a_lost_driver() {
         ERROR_NO_MORE_ITEMS.to_hresult()
     );
     assert!(driver_lost(&plug_error(E_HANDLE.into())));
+    // #310: ERROR_DRIVER_PROCESS_TERMINATED (0x8007050B) means WUDFHost.exe crashed;
+    // both regular IOCTLs and create_controller must treat it as a lost driver handle.
+    let crashed = driver_error(ERROR_DRIVER_PROCESS_TERMINATED.into());
+    assert!(driver_lost(&crashed), "{crashed:#}");
+    assert_eq!(
+        crashed
+            .downcast_ref::<windows::core::Error>()
+            .unwrap()
+            .code(),
+        ERROR_DRIVER_PROCESS_TERMINATED.to_hresult()
+    );
+    let crashed_feedback =
+        decode_feedback(Err(ERROR_DRIVER_PROCESS_TERMINATED.into())).unwrap_err();
+    assert!(driver_lost(&crashed_feedback), "{crashed_feedback:#}");
+    let crashed_plug = plug_error(ERROR_DRIVER_PROCESS_TERMINATED.into());
+    assert!(driver_lost(&crashed_plug), "{crashed_plug:#}");
+    assert_eq!(
+        crashed_plug
+            .downcast_ref::<windows::core::Error>()
+            .unwrap()
+            .code(),
+        ERROR_DRIVER_PROCESS_TERMINATED.to_hresult()
+    );
     assert!(!driver_lost(&plug_error(ERROR_DEVICE_REMOVED.into())));
 }
 

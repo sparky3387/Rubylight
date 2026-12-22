@@ -102,8 +102,9 @@ public class FramePacingPolicyTest {
         int frames = 0;
         for (int tick = 0; tick < 1200; tick++) {
             long vsync = 1_000_000_000L + Math.round(tick * 1_000_000_000.0 / 120) +
-                    (tick % 2 == 0 ? 5000 : -5000);
+                    (tick % 3 == 0 ? -5000 : 5000);
             if (FramePacingPolicy.isFrameDue(due, vsync, 1_000_000_000L / 120)) {
+                assertEquals("refresh for frame " + frames, frames * 2, tick);
                 frames++;
                 due = FramePacingPolicy.nextFrameTimeNs(due, vsync, 60);
             }

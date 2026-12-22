@@ -454,4 +454,27 @@ mod tests {
         assert_eq!(st.device.accel[1], 32767);
         assert_eq!(st.device.accel[2], -32768);
     }
+
+    #[test]
+    fn sc26_get_feature_never_writes_past_feature_report_size() {
+        let mut st = Sc26State::default();
+        let mut buf = [0xA5u8; 128];
+        assert_eq!(
+            get_feature(FEATURES_REPORT_ID, &mut buf, &st),
+            FEATURE_REPORT_SIZE
+        );
+        assert_eq!(buf[0], FEATURES_REPORT_ID);
+        assert!(buf[1..FEATURE_REPORT_SIZE].iter().all(|&b| b == 0));
+        assert!(buf[FEATURE_REPORT_SIZE..].iter().all(|&b| b == 0xA5));
+
+        let cmd = hex_cmd("018300");
+        assert!(set_feature(FEATURES_REPORT_ID, &cmd, &mut st));
+        buf.fill(0xA5);
+        assert_eq!(
+            get_feature(FEATURES_REPORT_ID, &mut buf, &st),
+            FEATURE_REPORT_SIZE
+        );
+        assert_eq!(buf[1], cmd[1]);
+        assert!(buf[FEATURE_REPORT_SIZE..].iter().all(|&b| b == 0xA5));
+    }
 }

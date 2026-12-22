@@ -291,7 +291,8 @@ final class PcViewTestSupport {
                 ReflectionHelpers.ClassParameter.from(boolean.class, paired),
                 ReflectionHelpers.ClassParameter.from(String.class, failure),
                 ReflectionHelpers.ClassParameter.from(ComputerDetails.class, computer),
-                ReflectionHelpers.ClassParameter.from(String.class, null));
+                ReflectionHelpers.ClassParameter.from(boolean.class, false),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false));
     }
 
     static void findByText(android.view.View view, String text, java.util.List<android.view.View> found) {

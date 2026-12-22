@@ -31,7 +31,11 @@ const TIERS: [(Duration, Duration); 3] = [
 
 /// The step after a direction has been held this long.
 pub fn step(held: Duration) -> Duration {
-    TIERS.iter().rev().find(|(from, _)| held >= *from).map_or(TIERS[0].1, |t| t.1)
+    TIERS
+        .iter()
+        .rev()
+        .find(|(from, _)| held >= *from)
+        .map_or(TIERS[0].1, |t| t.1)
 }
 
 #[derive(Default)]
@@ -43,11 +47,18 @@ impl NavRepeat {
     /// A direction went down and was sent once already: it repeats from now while held.
     pub fn hold(&mut self, pad: u32, input: Input, key: egui::Key, now: Instant) {
         self.release(pad, input);
-        self.holds.push(Hold { pad, input, key, since: now, last: now });
+        self.holds.push(Hold {
+            pad,
+            input,
+            key,
+            since: now,
+            last: now,
+        });
     }
 
     pub fn release(&mut self, pad: u32, input: Input) {
-        self.holds.retain(|h| !(h.pad == pad && same_source(h.input, input)));
+        self.holds
+            .retain(|h| !(h.pad == pad && same_source(h.input, input)));
     }
 
     pub fn remove_pad(&mut self, pad: u32) {
@@ -64,7 +75,8 @@ impl NavRepeat {
         self.holds.retain(|h| held(h.pad, h.input));
         let mut keys = Vec::new();
         for h in &mut self.holds {
-            if now.saturating_duration_since(h.last) >= step(now.saturating_duration_since(h.since)) {
+            if now.saturating_duration_since(h.last) >= step(now.saturating_duration_since(h.since))
+            {
                 h.last = now;
                 keys.push(h.key);
             }
@@ -74,7 +86,10 @@ impl NavRepeat {
 
     /// How long until the next step is due, if anything is held.
     pub fn next(&self, now: Instant) -> Option<Duration> {
-        self.holds.iter().map(|h| next_step(h.since, h.last).saturating_duration_since(now)).min()
+        self.holds
+            .iter()
+            .map(|h| next_step(h.since, h.last).saturating_duration_since(now))
+            .min()
     }
 }
 
@@ -109,7 +124,9 @@ mod tests {
         let start = Instant::now();
         let mut nav = NavRepeat::default();
         nav.hold(1, Input::Button(11), egui::Key::ArrowUp, start);
-        (1..=ms).filter(|t| !nav.due(start + MS(*t), |_, _| true).is_empty()).collect()
+        (1..=ms)
+            .filter(|t| !nav.due(start + MS(*t), |_, _| true).is_empty())
+            .collect()
     }
 
     #[test]
@@ -121,7 +138,12 @@ mod tests {
         assert_eq!(step(MS(1600)), MS(75));
         let steps = steps_over(2000);
         // 400, then every 150 ms to 1600 (where 75 ms takes over), then every 75 ms.
-        assert_eq!(steps, [400, 550, 700, 850, 1000, 1150, 1300, 1450, 1600, 1675, 1750, 1825, 1900, 1975]);
+        assert_eq!(
+            steps,
+            [
+                400, 550, 700, 850, 1000, 1150, 1300, 1450, 1600, 1675, 1750, 1825, 1900, 1975
+            ]
+        );
     }
 
     #[test]
@@ -134,10 +156,18 @@ mod tests {
         let mut steps = Vec::new();
         while now < start + MS(2000) {
             now += nav.next(now).unwrap();
-            assert_eq!(nav.due(now, |_, _| true), [egui::Key::ArrowDown], "woken at {:?}", now - start);
+            assert_eq!(
+                nav.due(now, |_, _| true),
+                [egui::Key::ArrowDown],
+                "woken at {:?}",
+                now - start
+            );
             steps.push((now - start).as_millis() as u64);
         }
-        assert_eq!(steps, steps_over(now.duration_since(start).as_millis() as u64));
+        assert_eq!(
+            steps,
+            steps_over(now.duration_since(start).as_millis() as u64)
+        );
     }
 
     #[test]
@@ -157,8 +187,16 @@ mod tests {
         let start = Instant::now();
         let mut nav = NavRepeat::default();
         nav.hold(1, Input::Axis(0, false), egui::Key::ArrowLeft, start);
-        nav.hold(1, Input::Axis(0, true), egui::Key::ArrowRight, start + MS(100));
-        assert_eq!(nav.due(start + MS(500), |_, _| true), [egui::Key::ArrowRight]);
+        nav.hold(
+            1,
+            Input::Axis(0, true),
+            egui::Key::ArrowRight,
+            start + MS(100),
+        );
+        assert_eq!(
+            nav.due(start + MS(500), |_, _| true),
+            [egui::Key::ArrowRight]
+        );
         nav.release(1, Input::Axis(0, true));
         assert_eq!(nav.next(start), None);
     }

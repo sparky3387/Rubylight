@@ -108,3 +108,73 @@ fn no_frame_or_an_empty_box_leaves_the_whole_frame() {
     assert_eq!(client_box(frame, at(800, 10), (100, 100), (800, 600)), None);
     assert_eq!(client_box(frame, at(10, 600), (100, 100), (800, 600)), None);
 }
+
+#[test]
+fn client_crop_cache_skips_dwm_queries_until_dimensions_change_or_ttl_expires() {
+    use std::time::{Duration, Instant};
+
+    let mut cache = ClientCropCache::default();
+    let t0 = Instant::now();
+    let crop_1080 = Some(Crop {
+        left: 8,
+        top: 31,
+        right: 1912,
+        bottom: 1072,
+    });
+    let mut calls = 0u32;
+
+    // First query fills the cache.
+    let got = cache.get_or_update_with(1, (1920, 1080), t0, |_, _| {
+        calls += 1;
+        crop_1080
+    });
+    assert_eq!(got, crop_1080);
+    assert_eq!(calls, 1);
+
+    // Steady-state frames with identical surface dimensions within TTL do not call DWM.
+    let got = cache.get_or_update_with(1, (1920, 1080), t0 + Duration::from_millis(8), |_, _| {
+        panic!("DWM must not be queried on steady-state frame");
+    });
+    assert_eq!(got, crop_1080);
+
+    // Surface dimension change invalidates immediately before TTL expires.
+    let crop_720 = Some(Crop {
+        left: 8,
+        top: 31,
+        right: 1272,
+        bottom: 712,
+    });
+    let got = cache.get_or_update_with(1, (1280, 720), t0 + Duration::from_millis(16), |_, _| {
+        calls += 1;
+        crop_720
+    });
+    assert_eq!(got, crop_720);
+    assert_eq!(calls, 2);
+
+    // Once the 250 ms refresh TTL elapses, the next frame refreshes even at the same dimensions.
+    let got = cache.get_or_update_with(
+        1,
+        (1280, 720),
+        t0 + Duration::from_millis(16) + CLIENT_CROP_REFRESH,
+        |_, _| {
+            calls += 1;
+            None
+        },
+    );
+    assert_eq!(got, None);
+    assert_eq!(calls, 3);
+
+    // Clear forces immediate refresh on the very next call.
+    cache.clear();
+    let got = cache.get_or_update_with(
+        1,
+        (1280, 720),
+        t0 + Duration::from_millis(20) + CLIENT_CROP_REFRESH,
+        |_, _| {
+            calls += 1;
+            crop_720
+        },
+    );
+    assert_eq!(got, crop_720);
+    assert_eq!(calls, 4);
+}

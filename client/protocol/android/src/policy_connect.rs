@@ -36,17 +36,14 @@ pub(crate) fn role_from_ordinal(ordinal: jint) -> Role {
 }
 
 fn read_bool_array(env: &JNIEnv, arr: &JBooleanArray) -> Vec<bool> {
-    if arr.is_null() {
-        return Vec::new();
-    }
-    let Ok(len) = env.get_array_length(arr) else {
+    let Some(len) = crate::bridge::array_len(env, arr) else {
         return Vec::new();
     };
-    if len <= 0 {
+    if len == 0 {
         return Vec::new();
     }
-    let mut buf = vec![0u8; len as usize];
-    if env.get_boolean_array_region(arr, 0, &mut buf).is_err() {
+    let mut buf = vec![0u8; len];
+    if crate::bridge::clear_err(env, env.get_boolean_array_region(arr, 0, &mut buf)).is_none() {
         return Vec::new();
     }
     buf.into_iter().map(|b| b != 0).collect()

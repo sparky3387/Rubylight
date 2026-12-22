@@ -180,6 +180,12 @@ pub struct Playout {
     /// the next packet fades in, and the last sample it got (0 for silence).
     fade_in: bool,
     last: f32,
+    /// Room for the provisional concealment one `push_batch` crossfades from,
+    /// kept from packet to packet instead of allocated per packet.
+    scratch: Vec<f32>,
+    /// Reusable buffer for `conceal`, avoiding heap allocation on underruns
+    /// under the raised-priority render thread's lock.
+    conceal_scratch: Vec<f32>,
 }
 impl Playout {
     pub fn push(&mut self, samples: &[f32]) {
@@ -201,7 +207,8 @@ impl Playout {
         }
         self.packet = packet_frames;
         let start = self.queue.len() - self.provisional;
-        let mut ahead: Vec<f32> = self.queue.drain(start..).collect();
+        let mut ahead = std::mem::take(&mut self.scratch);
+        ahead.extend(self.queue.drain(start..));
         let fade = if ahead.is_empty() && !self.fade_in {
             0
         } else {
@@ -229,6 +236,8 @@ impl Playout {
                 s
             }
         }));
+        ahead.clear();
+        self.scratch = ahead;
         let limit = (2 * self.gap()).min(CAP).max(3 * packet_frames).max(ms(60));
         if self.queue.len() > limit {
             self.cut(self.queue.len().saturating_sub(self.depth()));
@@ -389,7 +398,7 @@ impl Playout {
     /// within the spell's budget, faded out towards its end.
     fn conceal(&mut self, needed: usize, conceal: &mut Conceal) {
         let budget = CONCEAL_FULL + CONCEAL_FADE;
-        let mut frame = Vec::new();
+        let mut frame = std::mem::take(&mut self.conceal_scratch);
         let mut added = 0;
         while added < needed && self.concealed < budget {
             frame.clear();
@@ -413,6 +422,8 @@ impl Playout {
             added += frame.len();
             self.provisional += frame.len();
         }
+        frame.clear();
+        self.conceal_scratch = frame;
     }
     pub fn len(&self) -> usize {
         self.queue.len()
@@ -451,3 +462,29 @@ pub fn render_plan(buffer: usize, padding: usize, period: usize, queued: usize) 
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod conceal_scratch_tests {
+    use super::*;
+
+    #[test]
+    fn conceal_reuses_scratch_buffer_without_reallocating() {
+        let mut playout = Playout::default();
+        playout.conceal(480, &mut |frame| {
+            frame.extend(std::iter::repeat_n(0.25f32, 480));
+            Ok(480)
+        });
+        let ptr = playout.conceal_scratch.as_ptr();
+        let cap = playout.conceal_scratch.capacity();
+        assert!(cap >= 480);
+        playout.conceal(480, &mut |frame| {
+            assert_eq!(frame.as_ptr(), ptr);
+            assert_eq!(frame.capacity(), cap);
+            frame.extend(std::iter::repeat_n(0.1f32, 480));
+            Ok(480)
+        });
+        assert_eq!(playout.conceal_scratch.as_ptr(), ptr);
+        assert_eq!(playout.conceal_scratch.capacity(), cap);
+        assert!(playout.conceal_scratch.is_empty());
+    }
+}

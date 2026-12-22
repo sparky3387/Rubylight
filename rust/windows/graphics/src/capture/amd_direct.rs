@@ -15,20 +15,39 @@ use crate::{amf::check, text::static_wide};
 use anyhow::{Context, Result, bail};
 use butterpollo_win_abi::amf::*;
 use std::{ptr, time::Instant};
-use windows::{Win32::Graphics::Direct3D11::*, core::Interface};
+use windows::{
+    Win32::Graphics::{Direct3D11::*, Dxgi::Common::*},
+    core::Interface,
+};
 
 /// AMD Direct Capture needs AMF 1.4.30 or newer (Foundation Sunshine's floor).
 const MINIMUM_VERSION: u64 = (1 << 48) | (4 << 32) | (30 << 16);
 /// AMD's PCI vendor ID.
 const AMD: u32 = 0x1002;
 
+/// Returned when AMD Direct Capture delivers a surface format that cannot be safely
+/// classified for encoding (e.g. 10-bit SDR `R10G10B10A2_UNORM` on a non-HDR display),
+/// signalling the capture worker to fall back to Windows Graphics Capture instead of
+/// reopening AMD Direct Capture in a loop.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnsupportedSurfaceFormat(pub String);
+
+impl std::fmt::Display for UnsupportedSurfaceFormat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedSurfaceFormat {}
+
 /// When the driver presented a captured picture, from the surface's properties.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Presented {
     /// `FrameIndex`: pictures the display presented since capture started.
     pub index: i64,
-    /// `FlipTimesamp` (sic): the driver's flip time, in AMF's 100 ns units.
-    pub flip: i64,
+    // `FlipTimesamp` is deliberately not read: the in-tree DisplayCapture.h
+    // documents it only as the "flip timestmap of presented frame", with no
+    // epoch or unit, and the captured time stays `Instant::now()` at the copy.
 }
 
 pub struct Session {
@@ -39,12 +58,18 @@ pub struct Session {
     /// The picture last copied, kept until the next so AMF does not reuse it
     /// while the copy may still read it.
     held: *mut AMFSurface,
+    /// D3D12 compute fence for the copy reading `held`, waited on before
+    /// releasing `held` so AMF cannot overwrite the surface mid-read.
+    held_ready: Option<crate::compute::Ready>,
     pub(crate) owned: GpuPool,
     staging: Option<ID3D11Texture2D>,
-    /// The last picture's present index and flip time.
+    /// The last picture's present index.
     pub last: Option<Presented>,
     /// Presents the capture skipped (`FrameIndex` gaps).
     pub skipped: u64,
+    /// Last observed D3D11 surface format, so colour metadata refreshes on format transitions
+    /// instead of locking the watcher cache on every steady-state frame.
+    last_format: Option<DXGI_FORMAT>,
 }
 // SAFETY: The AMF objects are used only through `&mut self` on the capture thread; the D3D11
 // device is multithread-protected (`Device::create`).
@@ -99,6 +124,28 @@ fn frame_rate(refresh_hz: u32) -> (u32, bool) {
     (hz.clamp(1, MAX_FRAME_RATE), hz > MAX_FRAME_RATE)
 }
 
+/// Whether `next_gpu` should refresh DXGI colour state synchronously before validating
+/// `format`: on surface-format transitions (including the first frame) and before rejecting
+/// a non-HDR `R10G10B10A2_UNORM` surface. Steady-state frames use the lock-free published state.
+fn should_refresh_color(
+    format: DXGI_FORMAT,
+    last_format: Option<DXGI_FORMAT>,
+    in_hdr: Option<bool>,
+) -> bool {
+    last_format != Some(format) || (format == DXGI_FORMAT_R10G10B10A2_UNORM && in_hdr != Some(true))
+}
+
+/// Guards against misclassifying a 10-bit SDR (`R10G10B10A2_UNORM` gamma-2.2) swapchain as
+/// `Pixel::Rgba10Pq` (BT.2020 ST.2084 PQ), mirroring Desktop Duplication's HDR guard.
+fn validate_surface_format(format: DXGI_FORMAT, in_hdr: Option<bool>) -> Result<()> {
+    if format == DXGI_FORMAT_R10G10B10A2_UNORM && in_hdr != Some(true) {
+        return Err(anyhow::Error::new(UnsupportedSurfaceFormat(
+            "AMD Direct Capture returned 10-bit R10G10B10A2_UNORM on a non-HDR display, which cannot be encoded as HDR10 PQ".into(),
+        )));
+    }
+    Ok(())
+}
+
 /// What the stream's warning tells the user when AMD Direct Capture could not start with
 /// `error` and WGC captures instead: a driver update only when the driver is too old.
 pub(super) fn fallback_advice(error: &str) -> &'static str {
@@ -111,6 +158,87 @@ pub(super) fn fallback_advice(error: &str) -> &'static str {
     } else {
         "Choose another capture method."
     }
+}
+
+struct DataGuard(*mut AMFData);
+
+impl Drop for DataGuard {
+    fn drop(&mut self) {
+        if self.0.is_null() {
+            return;
+        }
+        // SAFETY: `self.0` is an owned interface from `QueryOutput`; check `pVtbl` and `Release`
+        // so an incomplete driver vtable never panics or dereferences null on error cleanup.
+        unsafe {
+            let vtbl = (*self.0).pVtbl;
+            if !vtbl.is_null()
+                && let Some(release) = (*vtbl).Release
+            {
+                release(self.0);
+            }
+        }
+    }
+}
+
+struct SurfaceGuard(*mut AMFSurface);
+
+impl SurfaceGuard {
+    fn take(&mut self) -> *mut AMFSurface {
+        std::mem::replace(&mut self.0, ptr::null_mut())
+    }
+}
+
+impl Drop for SurfaceGuard {
+    fn drop(&mut self) {
+        if self.0.is_null() {
+            return;
+        }
+        // SAFETY: `self.0` is an owned surface from `QueryInterface` not yet transferred to
+        // `Session::held`; check `pVtbl` and `Release` before calling.
+        unsafe {
+            let vtbl = (*self.0).pVtbl;
+            if !vtbl.is_null()
+                && let Some(release) = (*vtbl).Release
+            {
+                release(self.0);
+            }
+        }
+    }
+}
+
+/// Validate `data`, query its [`AMFSurface`] interface, release `data`, and validate the surface;
+/// releases any owned interface with a `Release` slot if validation or `QueryInterface` fails.
+///
+/// # Safety
+/// `data` must be a non-null owned [`AMFData`] pointer from `QueryOutput`.
+unsafe fn acquire_validated_surface(data: *mut AMFData) -> Result<SurfaceGuard> {
+    let mut queried = ptr::null_mut();
+    let data_guard = DataGuard(data);
+    // Checked acquisition: a driver without these data slots
+    // fails the capture here instead of panicking mid-stream.
+    // SAFETY: caller guarantees `data` is a live `AMFData` interface.
+    unsafe {
+        crate::amf::validate_data(data_guard.0, "AMD Direct Capture output")?;
+    }
+    // SAFETY: `validate_data` verified `pVtbl` and `QueryInterface`.
+    let result = unsafe {
+        ((*(*data_guard.0).pVtbl).QueryInterface.unwrap())(
+            data_guard.0,
+            &crate::amf::focus::SURFACE_IID,
+            &mut queried,
+        )
+    };
+    drop(data_guard);
+    check(result).context("AMD Direct Capture output is not a surface")?;
+    if queried.is_null() {
+        bail!("AMD Direct Capture returned no surface");
+    }
+    let surface_guard = SurfaceGuard(queried.cast());
+    // SAFETY: `queried` was returned by `QueryInterface` for `SURFACE_IID`.
+    unsafe {
+        crate::amf::validate_surface(surface_guard.0, "AMD Direct Capture surface")?;
+    }
+    Ok(surface_guard)
 }
 
 impl Session {
@@ -159,6 +287,7 @@ impl Session {
             if factory.is_null() {
                 bail!("AMF returned no factory");
             }
+            crate::amf::validate_factory(factory)?;
             let mut context = ptr::null_mut();
             check(((*(*factory).pVtbl).CreateContext.unwrap())(
                 factory,
@@ -170,11 +299,14 @@ impl Session {
                 context,
                 component: ptr::null_mut(),
                 held: ptr::null_mut(),
+                held_ready: None,
                 owned: GpuPool::default(),
                 staging: None,
                 last: None,
                 skipped: 0,
+                last_format: None,
             };
+            crate::amf::validate_context(context)?;
             check(((*(*context).pVtbl).InitDX11.unwrap())(
                 context,
                 session.gpu.device.as_raw(),
@@ -191,6 +323,7 @@ impl Session {
             if session.component.is_null() {
                 bail!("AMF returned no display capture");
             }
+            crate::amf::validate_component(session.component, "AMD Direct Capture")?;
             let c = session.component;
             set(
                 c,
@@ -233,6 +366,11 @@ impl Session {
         }
     }
     fn release_held(&mut self) {
+        if let Some(ready) = self.held_ready.take()
+            && let Err(error) = ready.wait()
+        {
+            tracing::warn!(%error, "waiting for AMD Direct Capture compute copy failed before releasing surface");
+        }
         if !self.held.is_null() {
             // SAFETY: `held` is the one reference this session took in `next_gpu`.
             unsafe {
@@ -244,6 +382,13 @@ impl Session {
     /// The newest presented picture, copied into a texture the stream owns,
     /// or `None` when nothing was presented since the last call.
     pub fn next_gpu(&mut self, origin: u64) -> Result<Option<std::sync::Arc<GpuImage>>> {
+        // Backpressure (a full pool, or AMF with nothing new to hand over
+        // below) must not hide a removed device while consumers still own
+        // its snapshots: probe before either early return, as Desktop
+        // Duplication does under backpressure.
+        if let Some(loss) = crate::device_loss::DeviceLost::d3d11(&self.gpu.device) {
+            return Err(loss.into());
+        }
         if !self.owned.has_capacity() {
             return Ok(None);
         }
@@ -261,21 +406,11 @@ impl Session {
                 check(result).context("AMD Direct Capture QueryOutput")?;
                 return Ok(None);
             }
-            let mut queried = ptr::null_mut();
-            let result = ((*(*data).pVtbl).QueryInterface.unwrap())(
-                data,
-                &crate::amf::focus::SURFACE_IID,
-                &mut queried,
-            );
-            ((*(*data).pVtbl).Release.unwrap())(data);
-            check(result).context("AMD Direct Capture output is not a surface")?;
-            if queried.is_null() {
-                bail!("AMD Direct Capture returned no surface");
-            }
-            let surface: *mut AMFSurface = queried.cast();
+            let mut surface_guard = acquire_validated_surface(data)?;
+            let surface = surface_guard.0;
+            let detected = Instant::now();
             let presented = Presented {
                 index: surface_int(surface, "FrameIndex").unwrap_or(0),
-                flip: surface_int(surface, "FlipTimesamp").unwrap_or(0),
             };
             if let Some(last) = self.last
                 && presented.index > last.index + 1
@@ -285,11 +420,12 @@ impl Session {
             self.last = Some(presented);
             // The previous picture's copy was queued before this one.
             self.release_held();
-            self.held = surface;
+            self.held = surface_guard.take();
             let plane = ((*(*surface).pVtbl).GetPlaneAt.unwrap())(surface, 0);
             if plane.is_null() {
                 bail!("AMD Direct Capture surface has no plane");
             }
+            crate::amf::validate_plane(plane, "AMD Direct Capture plane")?;
             let raw = ((*(*plane).pVtbl).GetNative.unwrap())(plane);
             let texture = ID3D11Texture2D::from_raw_borrowed(&raw)
                 .context("AMD Direct Capture surface has no D3D11 texture")?;
@@ -301,9 +437,20 @@ impl Session {
                     desc.ArraySize
                 );
             }
+            if should_refresh_color(desc.Format, self.last_format, self.gpu.display_in_hdr()) {
+                self.gpu.refresh_color();
+            }
+            self.last_format = Some(desc.Format);
+            validate_surface_format(desc.Format, self.gpu.display_in_hdr())?;
             let image = self.owned.copy(&self.gpu, texture, None)?;
+            if self.owned.compute.is_some()
+                && let Some(ref img) = image
+            {
+                self.held_ready = img.ready.clone();
+            }
             Ok(image.map(|mut image| {
                 image.captured = Instant::now();
+                image.detected = detected;
                 image.published = Instant::now();
                 image.origin = origin;
                 std::sync::Arc::new(image)
@@ -340,13 +487,25 @@ impl Drop for Session {
         // SAFETY: Self owns the component and context references; the component terminates
         // before the context, and the library outlives both.
         unsafe {
-            if !self.component.is_null() {
-                ((*(*self.component).pVtbl).Terminate.unwrap())(self.component);
-                ((*(*self.component).pVtbl).Release.unwrap())(self.component);
+            // A component that failed open-time vtable validation may lack
+            // these slots; leaking it beats panicking in Drop.
+            if !self.component.is_null() && !(*self.component).pVtbl.is_null() {
+                let vtable = &*(*self.component).pVtbl;
+                if let Some(terminate) = vtable.Terminate {
+                    terminate(self.component);
+                }
+                if let Some(release) = vtable.Release {
+                    release(self.component);
+                }
             }
-            if !self.context.is_null() {
-                ((*(*self.context).pVtbl).Terminate.unwrap())(self.context);
-                ((*(*self.context).pVtbl).Release.unwrap())(self.context);
+            if !self.context.is_null() && !(*self.context).pVtbl.is_null() {
+                let vtable = &*(*self.context).pVtbl;
+                if let Some(terminate) = vtable.Terminate {
+                    terminate(self.context);
+                }
+                if let Some(release) = vtable.Release {
+                    release(self.context);
+                }
             }
         }
     }
@@ -386,6 +545,55 @@ mod tests {
     }
 
     #[test]
+    fn non_hdr_10bit_surface_is_rejected_instead_of_tagged_pq() {
+        assert!(validate_surface_format(DXGI_FORMAT_R10G10B10A2_UNORM, Some(true)).is_ok());
+        for in_hdr in [Some(false), None] {
+            let err = validate_surface_format(DXGI_FORMAT_R10G10B10A2_UNORM, in_hdr)
+                .expect_err("non-HDR 10-bit surface must be rejected");
+            assert!(
+                err.downcast_ref::<UnsupportedSurfaceFormat>().is_some(),
+                "error must carry UnsupportedSurfaceFormat for WGC fallback"
+            );
+        }
+        for in_hdr in [Some(true), Some(false), None] {
+            assert!(validate_surface_format(DXGI_FORMAT_B8G8R8A8_UNORM, in_hdr).is_ok());
+            assert!(validate_surface_format(DXGI_FORMAT_R16G16B16A16_FLOAT, in_hdr).is_ok());
+        }
+    }
+
+    #[test]
+    fn color_refresh_runs_on_format_transition_not_steady_state() {
+        // First frame and format transitions refresh synchronously.
+        assert!(should_refresh_color(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            None,
+            Some(true)
+        ));
+        assert!(should_refresh_color(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Some(DXGI_FORMAT_B8G8R8A8_UNORM),
+            Some(false)
+        ));
+        // Steady-state FP16 / HDR R10 frames skip synchronous DXGI locking.
+        assert!(!should_refresh_color(
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+            Some(false)
+        ));
+        assert!(!should_refresh_color(
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            Some(DXGI_FORMAT_R10G10B10A2_UNORM),
+            Some(true)
+        ));
+        // Non-HDR R10 always refreshes once before rejecting.
+        assert!(should_refresh_color(
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            Some(DXGI_FORMAT_R10G10B10A2_UNORM),
+            Some(false)
+        ));
+    }
+
+    #[test]
     fn the_capture_mode_waits_for_each_present() {
         assert_eq!(
             AMF_DISPLAYCAPTURE_MODE_ENUM_AMF_DISPLAYCAPTURE_MODE_WAIT_FOR_PRESENT,
@@ -402,5 +610,63 @@ mod tests {
         assert!(!prod.contains("DESC_CACHE"));
         assert!(!prod.contains("descs:"));
         assert!(!prod.contains("ID3D11Texture2D, D3D11_TEXTURE2D_DESC"));
+    }
+
+    #[test]
+    fn acquire_validated_surface_releases_surface_when_validation_fails() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DATA_RELEASED: AtomicUsize = AtomicUsize::new(0);
+        static SURFACE_RELEASED: AtomicUsize = AtomicUsize::new(0);
+        static SURFACE_PTR: AtomicUsize = AtomicUsize::new(0);
+
+        unsafe extern "C" fn data_release(_: *mut AMFData) -> amf_long {
+            DATA_RELEASED.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        unsafe extern "C" fn data_pts(_: *mut AMFData) -> amf_pts {
+            0
+        }
+        unsafe extern "C" fn data_qi(
+            _: *mut AMFData,
+            _: *const AMFGuid,
+            out: *mut *mut std::ffi::c_void,
+        ) -> AMF_RESULT {
+            // SAFETY: caller provides valid out-pointer; `SURFACE_PTR` holds a live mock surface.
+            unsafe { *out = SURFACE_PTR.load(Ordering::Relaxed) as *mut std::ffi::c_void };
+            AMF_RESULT_AMF_OK
+        }
+        unsafe extern "C" fn surface_release(_: *mut AMFSurface) -> amf_long {
+            SURFACE_RELEASED.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+
+        DATA_RELEASED.store(0, Ordering::Relaxed);
+        SURFACE_RELEASED.store(0, Ordering::Relaxed);
+
+        // SAFETY: zeroed vtables leave omitted slots as `None`.
+        let mut surface_vtbl: AMFSurfaceVtbl = unsafe { std::mem::zeroed() };
+        surface_vtbl.Release = Some(surface_release);
+        // Leave `Convert` / `Acquire` / etc. as `None` so `validate_surface` fails.
+        let mut surface = AMFSurface {
+            pVtbl: &surface_vtbl,
+        };
+        SURFACE_PTR.store((&raw mut surface) as usize, Ordering::Relaxed);
+
+        // SAFETY: zeroed vtable leaves omitted slots as `None`.
+        let mut data_vtbl: AMFDataVtbl = unsafe { std::mem::zeroed() };
+        data_vtbl.QueryInterface = Some(data_qi);
+        data_vtbl.Release = Some(data_release);
+        data_vtbl.GetPts = Some(data_pts);
+        let mut data = AMFData { pVtbl: &data_vtbl };
+
+        // SAFETY: `data` and `surface` point to live stack mocks for this call.
+        let err = unsafe { acquire_validated_surface(&raw mut data) }
+            .err()
+            .expect("incomplete surface vtable must fail validation");
+        assert!(err.to_string().contains("surface"), "{err:#}");
+        assert_eq!(DATA_RELEASED.load(Ordering::Relaxed), 1);
+        assert_eq!(SURFACE_RELEASED.load(Ordering::Relaxed), 1);
+        SURFACE_PTR.store(0, Ordering::Relaxed);
     }
 }

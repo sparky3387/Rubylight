@@ -59,6 +59,11 @@ pub fn tunnelled(peer: SocketAddr) -> bool {
     rubylight_traverse::peers::is_tunnelled(peer)
 }
 
+/// Whether any tunnelled peer uses `ip`, whatever its port (shared-address mode).
+pub fn tunnelled_ip(ip: IpAddr) -> bool {
+    rubylight_traverse::peers::is_tunnelled_ip(ip)
+}
+
 /// Whether a connection from `peer` is a program on this PC: over loopback, and not through an
 /// internet play tunnel.
 pub fn from_this_pc(peer: SocketAddr) -> bool {
@@ -172,15 +177,22 @@ pub fn this_pc_address() -> Option<IpAddr> {
     addresses
         .iter()
         .find_map(|address| address.parse().ok())
-        // `lan_addresses` lists IPv4 only. A UDP connect sends nothing; it only picks the route.
+        // `lan_addresses` lists IPv4 only. Fall back to physical-LAN IPv6 addresses
+        // from `advertise_addresses()` (IP-Helper table lookup; avoids wildcard UDP binds
+        // and strictly excludes VPN/tunnel/virtual adapters).
         .or_else(|| {
-            let probe = UdpSocket::bind((IpAddr::from([0u16; 8]), 0)).ok()?;
-            probe.connect(("2001:4860:4860::8888", 9)).ok()?;
-            let address = probe.local_addr().ok()?.ip();
-            let usable = !address.is_loopback()
-                && !address.is_unspecified()
-                && !matches!(address, IpAddr::V6(ip) if ip.is_unicast_link_local());
-            usable.then_some(address)
+            butterpollo_win_io::net::advertise_addresses()
+                .ok()?
+                .into_iter()
+                .find(|address| {
+                    matches!(
+                        address,
+                        IpAddr::V6(ip)
+                            if !ip.is_loopback()
+                                && !ip.is_unspecified()
+                                && !ip.is_unicast_link_local()
+                    )
+                })
         })
 }
 
@@ -243,7 +255,7 @@ pub fn web_reach(config: &Config) -> Reach {
 
 /// Carrier-grade NAT space, 100.64.0.0/10: Tailscale's addresses, and also the WAN side of a
 /// router behind an ISP's NAT, whose other customers connect from it.
-fn shared_address_space(address: IpAddr) -> bool {
+pub(crate) fn shared_address_space(address: IpAddr) -> bool {
     matches!(address.to_canonical(), IpAddr::V4(ip) if ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64)
 }
 
@@ -369,7 +381,7 @@ pub fn unencrypted_internet_warning(
         && encryption & 6 != 6
         && !tunnelled(peer)
         && !rubylight_traverse::peers::tunnel_range(ip)
-        && reach(ip) == Reach::Wan)
+        && peer_reach(peer) == Reach::Wan)
         .then_some(
             "This device streams over the internet unencrypted: it cannot encrypt video and audio. Update its Moonlight app, or set Internet encryption to Required to turn such devices away.",
         )
@@ -399,9 +411,15 @@ fn pc_name() -> Option<String> {
     Some(NAME.get_or_init(|| name).clone())
 }
 
-pub fn bind_address(config: &Config, override_address: Option<IpAddr>) -> Result<IpAddr> {
+/// Set by [`bind_address`] when `address_family = ipv6`: a `::` bind then takes
+/// IPv6 only ([`socket`]). `both` binds the same `::` dual-stack.
+static ONLY_V6: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Pure resolution of the configured bind address and whether `::` should be IPv6-only,
+/// without mutating process-global socket state.
+pub fn resolve_bind_address(config: &Config, override_address: Option<IpAddr>) -> (IpAddr, bool) {
     if let Some(address) = override_address {
-        return Ok(address);
+        return (address, false);
     }
     let configured = config.get("bind_address", "");
     if !configured.is_empty() {
@@ -409,34 +427,49 @@ pub fn bind_address(config: &Config, override_address: Option<IpAddr>) -> Result
         // the host, and the console to fix it, down: this PC only until it is
         // corrected. A valid address that is not up yet, as at boot, is kept:
         // the service retries until the network has it.
-        return Ok(
-            match configured.trim().trim_matches('"').parse::<IpAddr>() {
-                Ok(address) => address,
-                Err(_) => {
-                    let fallback = IpAddr::from([127, 0, 0, 1]);
-                    tracing::warn!(
-                        bind_address = configured,
-                        %fallback,
-                        "bind_address is not an IP address; listening on this PC only"
-                    );
-                    fallback
-                }
-            },
-        );
+        let address = match configured.trim().trim_matches('"').parse::<IpAddr>() {
+            Ok(address) => address,
+            Err(_) => {
+                let fallback = IpAddr::from([127, 0, 0, 1]);
+                tracing::warn!(
+                    bind_address = configured,
+                    %fallback,
+                    "bind_address is not an IP address; listening on this PC only"
+                );
+                fallback
+            }
+        };
+        return (address, false);
     }
     match config.get("address_family", "ipv4") {
-        "both" => Ok(IpAddr::from([0u16; 8])),
+        "both" => (IpAddr::from([0u16; 8]), false),
+        // IPv6 only: the same `::` bind, taken IPv6-only in `socket`.
+        "ipv6" => (IpAddr::from([0u16; 8]), true),
         other => {
             butterpollo_config::config::fallback("address_family", other, "ipv4");
-            Ok(IpAddr::from([0, 0, 0, 0]))
+            (IpAddr::from([0, 0, 0, 0]), false)
         }
     }
+}
+
+/// Whether sockets bound to `bind` also accept IPv4 traffic (either IPv4 bind or dual-stack `::`).
+pub(crate) fn listens_ipv4(bind: IpAddr) -> bool {
+    bind.is_ipv4() || (bind.is_unspecified() && !ONLY_V6.load(Ordering::Acquire))
+}
+
+pub fn bind_address(config: &Config, override_address: Option<IpAddr>) -> Result<IpAddr> {
+    let (address, only_v6) = resolve_bind_address(config, override_address);
+    ONLY_V6.store(only_v6, Ordering::Release);
+    Ok(address)
 }
 
 fn socket(address: SocketAddr, kind: Type) -> Result<Socket> {
     let socket = Socket::new(Domain::for_address(address), kind, None)?;
     if address.is_ipv6() {
-        socket.set_only_v6(false)?;
+        // `address_family = ipv6` binds `::` IPv6-only; every other IPv6 bind
+        // (dual-stack `both`, a specific address) keeps v4-mapped clients.
+        let only_v6 = address.ip().is_unspecified() && ONLY_V6.load(Ordering::Acquire);
+        socket.set_only_v6(only_v6)?;
     }
     socket.bind(&address.into())?;
     socket.set_nonblocking(true)?;

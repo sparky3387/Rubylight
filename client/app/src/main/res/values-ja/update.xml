@@ -7,7 +7,6 @@
     <string name="summary_check_updates">起動時に更新を自動確認します（自動でインストールは行いません）。</string>
     <string name="title_check_updates_now">今すぐアップデートを確認</string>
     <string name="summary_check_updates_now">新しい Nightjar のリリースがないか今すぐ確認します。</string>
-    <string name="update_checking">アップデートを確認中…</string>
     <string name="update_up_to_date">最新バージョンです</string>
     <string name="update_check_failed">アップデートを確認できませんでした</string>
     <string name="update_available_title">アップデートがあります</string>

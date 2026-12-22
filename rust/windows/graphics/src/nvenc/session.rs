@@ -125,6 +125,7 @@ impl Session {
             config: Box::default(),
             initialize: Box::default(),
             stream: stream.clone(),
+            av1_nv12: None,
             chroma_packing: stream.chroma_packing | chroma_packing,
             metadata: Metadata::new(stream.codec),
             hdr_metadata: butterpollo_media_policy::hdr::Metadata::default(),
@@ -142,6 +143,8 @@ impl Session {
             vbv_increase: 0,
             cap_requested: None,
             cap_refused: false,
+            bitrate_requested: None,
+            bitrate_changed_at: None,
             frame_cap_target: None,
             frame_cap_floor: 0,
             frame_cap_scaled: None,
@@ -149,6 +152,7 @@ impl Session {
             cap_scale_applied: 1.,
             cut_limit: None,
             reencoded_cuts: 0,
+            output_held: false,
             keyframes_over_cap: 0,
             rfi_fallbacks: 0,
             oversize_warned: None,
@@ -200,7 +204,21 @@ impl Session {
             bail!("NVENC returned no session");
         }
         session.configure(tuning)?;
+        // The negotiated output stays 10-bit. NVENC handles the upconversion
+        // when this API accepted 8-bit input (nvEncodeAPI.h:2116-2119).
+        if stream.sdr_10bit
+            && session.input_buffer_format() == _NV_ENC_BUFFER_FORMAT_NV_ENC_BUFFER_FORMAT_NV12
+        {
+            let mut input = stream.clone();
+            input.sdr_10bit = false;
+            session.av1_nv12 = Some(Box::new(input));
+        }
         Ok(session)
+    }
+    /// Borrow the original, unpacked settings for the conversion shaders
+    /// except when the encoder itself converts 8-bit NV12 to 10-bit AV1.
+    pub(super) fn conversion_config<'a>(&'a self, original: &'a Negotiated) -> &'a Negotiated {
+        self.av1_nv12.as_deref().unwrap_or(original)
     }
     pub(super) fn input_buffer_format(&self) -> NV_ENC_BUFFER_FORMAT {
         input_buffer_format(&self.stream, self.api, self.chroma_packing)
@@ -316,12 +334,14 @@ impl Session {
         Ok(true)
     }
     /// Static HDR10 metadata for the next picture's bitstream (HEVC and AV1;
-    /// emitted natively by NVENC on API >= 13.0 or spliced onto PQ IDRs below 13.0).
+    /// emitted natively by NVENC on API >= 13.0 or spliced onto PQ IDRs below 13.0;
+    /// never emitted on HLG / Dolby Vision 8.4).
     pub(super) fn encoded_metadata(&self) -> Option<EncodedMetadata> {
         (self.stream.hdr
+            && !self.stream.hlg()
             && self.stream.codec != 0
-            && (self.api >= ApiVersion(13, 0) || (!self.stream.sdr_10bit && !self.stream.hlg())))
-        .then(|| self.metadata.encoded())
+            && (self.api >= ApiVersion(13, 0) || !self.stream.sdr_10bit))
+            .then(|| self.metadata.encoded())
     }
     /// Whether `frame` should force a fresh keyframe to reset HEVC
     /// `PicOrderCntVal` before signed 16-bit rollover (`2^15`), matching AMF

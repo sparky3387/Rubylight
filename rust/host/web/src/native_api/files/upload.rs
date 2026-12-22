@@ -3,7 +3,7 @@ use super::{
     PACE_CHECK, QUEUE, Recheck, UploadSlot, allowed, begin_upload, failure, name_of, open_folder,
     paced, transfer_dir,
 };
-use crate::native_api::{ApiFailure, Failure, Reply, caller, json};
+use crate::native_api::{ApiFailure, Failure, Reply, json};
 use axum::{
     Extension,
     body::{Body, Bytes, HttpBody},
@@ -11,7 +11,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use butterpollo_session::native::FILE_UPLOAD;
+use butterpollo_session::{native::FILE_UPLOAD, state::Client};
 use butterpollo_stream::{state::Shared, tls::Connection};
 use butterpollo_win_io::user_folder::{PartFile, UserFolderError};
 use rubylight_native_api::{error::ErrorCode, files::Uploaded};
@@ -21,25 +21,43 @@ use std::{
     sync::PoisonError,
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc, oneshot};
 
-/// `POST /files?name=`. A caller that isn't a paired device is answered and
-/// the connection closed at once. Any other refusal answers at once too;
-/// the rest of the body is then read and dropped in the background for a
-/// while ([`drain`]), so the client, which sends all of it before it reads
-/// the answer, gets the answer rather than a reset.
+/// Maximum concurrent background body drains for refused authorized uploads.
+const MAX_DRAINS: usize = 4;
+static DRAIN_SLOTS: Semaphore = Semaphore::const_new(MAX_DRAINS);
+
+/// `POST /files?name=`. A caller that isn't a paired device, lacks upload
+/// permission, or hits disabled file transfer is answered and the connection
+/// closed at once without draining. Any other refusal for an authorized
+/// uploader answers at once too; the rest of the body is then read and dropped
+/// in the background for a while ([`drain`]), bounded by [`DRAIN_SLOTS`], so
+/// the client gets the answer rather than a reset.
 pub(in crate::native_api) async fn upload(
     State(h): State<Shared>,
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Response {
     let (parts, mut body) = request.into_parts();
-    if let Err(refusal) = caller(&h, &c) {
-        // Reading on would let anyone send the host data.
-        refused_upload(&c, &refusal);
-        return closing(ApiFailure(refusal).into_response());
-    }
-    let mut response = match receive(&h, &c, parts.uri.query(), &parts.headers, &mut body).await {
+    let client = match allowed(&h, &c, FILE_UPLOAD, "Upload files") {
+        Ok(client) => client,
+        Err(refusal) => {
+            // Reading on without pairing, feature enablement, or upload permission
+            // would let any paired client spend pacer tokens and spawn drains.
+            refused_upload(&c, &refusal);
+            return closing(ApiFailure(refusal).into_response());
+        }
+    };
+    let mut response = match receive(
+        &h,
+        &c,
+        &client,
+        parts.uri.query(),
+        &parts.headers,
+        &mut body,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(failure) => {
             refused_upload(&c, &failure.0);
@@ -47,7 +65,7 @@ pub(in crate::native_api) async fn upload(
         }
     };
     if !body.is_end_stream() {
-        tokio::spawn(drain(h, body));
+        spawn_drain(h, body);
         response = closing(response);
     }
     response
@@ -69,10 +87,25 @@ pub(in crate::native_api) fn closing(mut response: Response) -> Response {
     response
 }
 
+/// Spawns a bounded background drain only when one of [`DRAIN_SLOTS`] is free.
+pub(in crate::native_api) fn spawn_drain(h: Shared, body: Body) {
+    if let Ok(permit) = DRAIN_SLOTS.try_acquire() {
+        tokio::spawn(drain_held(h, body, permit));
+    }
+}
+
 /// Reads and drops the rest of a refused upload, through the pacer, for at
-/// most `drain_bytes` or `drain_time`. Dropping the body then closes the
-/// connection, as its answer said.
-pub(in crate::native_api) async fn drain(h: Shared, mut body: Body) {
+/// most `drain_bytes` or `drain_time`, bounded by [`DRAIN_SLOTS`]. Dropping
+/// the body then closes the connection, as its answer said.
+#[cfg(test)]
+async fn drain(h: Shared, body: Body) {
+    let Ok(permit) = DRAIN_SLOTS.try_acquire() else {
+        return;
+    };
+    drain_held(h, body, permit).await;
+}
+
+async fn drain_held(h: Shared, mut body: Body, _permit: SemaphorePermit<'static>) {
     let limits = h.file_transfers.limits();
     let until = tokio::time::Instant::now() + limits.drain_time;
     let mut drained = 0u64;
@@ -131,11 +164,11 @@ fn incomplete(message: impl Into<String>) -> Failure {
 async fn receive(
     h: &Shared,
     c: &Connection,
+    client: &Client,
     query: Option<&str>,
     headers: &HeaderMap,
     body: &mut Body,
 ) -> Reply {
-    let client = allowed(h, c, FILE_UPLOAD, "Upload files")?;
     let name = name_of(query)?;
     butterpollo_session::file_transfer::check_name(&name)
         .map_err(|error| failure("check the name", error.into()))?;
@@ -192,6 +225,8 @@ pub(in crate::native_api) async fn accept(
             ),
         ));
     }
+    // Recheck live permission before creating the `.part` file.
+    recheck.force_check()?;
     let slot = begin_upload(h, device)?;
     let (ready_tx, ready) = oneshot::channel();
     let (tx, rx) = mpsc::channel(QUEUE);
@@ -274,6 +309,13 @@ pub(in crate::native_api) async fn accept(
         last = Instant::now();
         held += last - holding;
     };
+    // Recheck live permission before renaming `.part` into the destination folder so a fast
+    // upload completed inside `PACE_CHECK` cannot commit after revocation.
+    let read = if read.is_ok() {
+        recheck.force_check()
+    } else {
+        read
+    };
     if read.is_ok() {
         // A writer gone already has its error.
         let _ = tx.send(ToDisk::Finish).await;
@@ -352,4 +394,112 @@ fn discard(part: PartFile) -> Result<Option<String>, UserFolderError> {
         tracing::warn!("File transfer could not delete an incomplete upload: {error}");
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use butterpollo_stream::state::test_support::Fixture;
+    use tokio::io::AsyncWriteExt;
+    use tokio_util::io::ReaderStream;
+
+    #[tokio::test]
+    async fn unauthorized_or_disabled_uploads_skip_drain_and_drain_slots_are_bounded() {
+        let f = Fixture::new();
+        let h = &f.host;
+        h.config
+            .write()
+            .unwrap()
+            .values
+            .insert("file_transfer_stream_mbps".into(), "1".into());
+        let client = f.client(0);
+        f.session(client, butterpollo_session::session::Role::Stream);
+        let conn = f.connection(true);
+
+        // 1. file_transfer disabled: skips drain and leaves pacer untouched.
+        let (reader, mut writer) = tokio::io::duplex(4096);
+        writer.write_all(&[1u8; 1024]).await.unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/native/v1/files?name=a.bin")
+            .header(header::CONTENT_LENGTH, "1048576")
+            .body(Body::from_stream(ReaderStream::new(reader)))
+            .unwrap();
+        let resp = upload(State(h.clone()), Extension(conn.clone()), req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
+        );
+        tokio::task::yield_now().await;
+        assert!(writer.write_all(b"more").await.is_err());
+
+        // 2. file_transfer enabled, caller lacks FILE_UPLOAD: skips drain too.
+        h.config
+            .write()
+            .unwrap()
+            .values
+            .insert("file_transfer".into(), "enabled".into());
+        let (reader, mut writer) = tokio::io::duplex(4096);
+        writer.write_all(&[2u8; 1024]).await.unwrap();
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/native/v1/files?name=a.bin")
+            .header(header::CONTENT_LENGTH, "1048576")
+            .body(Body::from_stream(ReaderStream::new(reader)))
+            .unwrap();
+        let resp = upload(State(h.clone()), Extension(conn), req).await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            resp.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
+        );
+        tokio::task::yield_now().await;
+        assert!(writer.write_all(b"more").await.is_err());
+
+        // Pacer burst tokens were never spent by the refused uploads.
+        h.file_transfers.clear_pacing_check_for_test();
+        assert!(
+            h.file_transfers
+                .pace(h, butterpollo_stream::file_transfers::PACE_BURST)
+                .is_zero()
+        );
+
+        // 3. Semaphore bounds concurrent drains to MAX_DRAINS.
+        let permits: Vec<_> = (0..MAX_DRAINS)
+            .map(|_| DRAIN_SLOTS.try_acquire().expect("slot available"))
+            .collect();
+        let (reader, mut writer) = tokio::io::duplex(4096);
+        writer.write_all(&[3u8; 1024]).await.unwrap();
+        drain(h.clone(), Body::from_stream(ReaderStream::new(reader))).await;
+        assert!(writer.write_all(b"more").await.is_err());
+        drop(permits);
+    }
+
+    #[tokio::test]
+    async fn accept_force_checks_permission_before_creating_part() {
+        let f = Fixture::new();
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CONTENT_LENGTH, HeaderValue::from_static("4"));
+        let mut body = Body::from("test");
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_flag = called.clone();
+        let recheck = Recheck::with(|| Err(Failure::new(ErrorCode::Forbidden, "revoked")));
+        let err = accept(
+            &f.host,
+            "dev",
+            &headers,
+            &mut body,
+            recheck,
+            failure,
+            move |_, _| {
+                called_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Err(UserFolderError::NoConsoleUser)
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Forbidden);
+        assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
+    }
 }

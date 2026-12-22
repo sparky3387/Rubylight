@@ -2,7 +2,6 @@ package com.limelight.binding.video;
 
 import org.junit.Test;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 
@@ -67,8 +66,8 @@ public class HostProcessingStatsTest {
     // native renderer cannot run in a JVM test, so this pins the wiring: the count comes first.
     @Test
     public void pyroWaveFramesAreCountedBeforeTheBranchCanReturn() throws Exception {
-        String source = new String(Files.readAllBytes(
-                Paths.get("src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java")), StandardCharsets.UTF_8);
+        String source = Files.readString(Paths.get(
+                "src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java")).replace("\r\n", "\n");
         // submitDecodeUnit only times queueDecodeUnit, which holds the frame path.
         int method = source.indexOf("private int queueDecodeUnit(");
         assertTrue(method > 0);

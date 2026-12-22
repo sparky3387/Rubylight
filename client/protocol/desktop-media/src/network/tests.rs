@@ -422,3 +422,49 @@ fn the_watcher_hands_over_every_answer_and_wakes_the_launcher_only_for_news() {
     }
     drop(notice);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_dbus_transport_errors_are_distinguished_from_missing_services() {
+    use std::sync::Arc;
+    let closed = zbus::Error::InputOutput(Arc::new(std::io::Error::new(
+        std::io::ErrorKind::BrokenPipe,
+        "broken pipe",
+    )));
+    assert!(is_dbus_transport_error(&closed));
+    assert!(is_dbus_transport_error(&zbus::Error::Address("invalid".into())));
+    assert!(is_dbus_transport_error(&zbus::Error::Handshake("auth".into())));
+    assert!(!is_dbus_transport_error(&zbus::Error::InterfaceNotFound));
+    assert!(!is_dbus_transport_error(&zbus::Error::InvalidReply));
+    assert!(!is_dbus_transport_error(&zbus::Error::Unsupported));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_netlink_told_uses_idle_pace_and_stops_cleanly() {
+    let (tx, _rx) = channel();
+    let guard = told(tx);
+    assert!(guard.is_some(), "Linux should listen on NETLINK_ROUTE for network changes");
+    let now = std::time::Instant::now();
+    let mut plan = Plan::new(guard.is_some(), now);
+    plan.read(&on_wifi(866), now);
+    assert_eq!(plan.due, Some(now + IDLE_EVERY));
+
+    let started = std::time::Instant::now();
+    drop(guard);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "dropping Linux netlink watcher must wake poll and join immediately"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_sysfs_fallback_reads_loopback_route_without_network_manager() {
+    let net = read_sysfs_toward(SocketAddr::from((Ipv4Addr::LOCALHOST, 9)))
+        .expect("loopback route should resolve via sysfs without NetworkManager");
+    assert!(!net.wifi);
+    assert!(!net.cellular);
+    assert!(net.ssid.is_none());
+    assert!(!net.metered);
+}

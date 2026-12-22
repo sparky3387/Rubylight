@@ -433,3 +433,157 @@ fn sparse_post_silence_rtt_sample_does_not_rebaseline_minimum_rtt() {
     assert_eq!(rig.lr.minimum_rtt, Some(Duration::from_millis(3)));
     assert!(rig.lr.rtt_elevated());
 }
+
+fn shifted_after_loss() -> Rig {
+    let mut rig = Rig::new(100_000);
+    rig.rtt = Duration::from_millis(3);
+    rig.clean(10_000);
+    rig.lose_three();
+    rig.clean(200);
+    assert_eq!(rig.lr.state(), State::Limited);
+    rig.rtt = Duration::from_millis(12);
+    rig
+}
+
+#[test]
+fn a_small_flat_rtt_shift_after_loss_needs_one_clean_verification_step() {
+    let mut rig = shifted_after_loss();
+    for second in 0..29 {
+        rig.rtt = Duration::from_millis(12 + second % 2);
+        rig.clean(1_000);
+    }
+    assert_eq!(rig.probes(), 0);
+    let probe = rig.until_probe();
+    assert!(probe.to_kbps <= probe.from_kbps * 106 / 100);
+    assert_eq!(rig.lr.minimum_rtt, Some(Duration::from_millis(3)));
+    rig.clean(1_900);
+    assert_eq!(rig.probes(), 1);
+    rig.clean(30_000);
+    assert_eq!(rig.lr.state(), State::Full);
+    assert_eq!(rig.kbps, 100_000);
+    assert!(queue_changes(&rig).is_empty());
+}
+
+#[test]
+fn a_capped_verification_step_neither_confirms_nor_blames_an_rtt_spike() {
+    let mut rig = shifted_after_loss();
+    let probe = rig.until_probe();
+    let good = rig.lr.good;
+    for tick in 1..=100 {
+        let now = rig.now() + Duration::from_millis(tick * 100);
+        rig.lr.on_ping(now, &[4, 0, 0, 0, 0, 0, 0, 0]);
+        let rtt = Duration::from_millis(if tick == 10 { 15 } else { 12 });
+        assert_eq!(
+            rig.lr.tick(now, rtt, 20, PERIOD, 68_216, true),
+            Some(probe.to_kbps)
+        );
+    }
+    assert_eq!(rig.lr.good, good);
+    assert_eq!(rig.lr.minimum_rtt, Some(Duration::from_millis(3)));
+    rig.ms += 10_000;
+    rig.clean(1_500);
+    assert_eq!(rig.lr.good, good);
+    rig.clean(30_000);
+    assert_eq!(rig.lr.state(), State::Full);
+}
+
+#[test]
+fn an_idle_rtt_spike_during_verification_does_not_teach_a_ceiling() {
+    let mut rig = shifted_after_loss();
+    let probe = rig.until_probe();
+    rig.busy = false;
+    rig.picture_percent = 1;
+    rig.rtt = Duration::from_millis(15);
+    rig.clean(200);
+    assert_eq!(rig.kbps, probe.to_kbps);
+    assert!(queue_changes(&rig).is_empty());
+    assert_eq!(rig.lr.minimum_rtt, Some(Duration::from_millis(3)));
+
+    rig.rtt = Duration::from_millis(12);
+    rig.busy = true;
+    rig.picture_percent = 100;
+    rig.clean(120_000);
+    assert_eq!(rig.lr.state(), State::Full);
+    assert_eq!(rig.kbps, 100_000);
+}
+
+#[test]
+fn recurring_uncovered_invalidations_restart_the_flat_rtt_window() {
+    let mut rig = shifted_after_loss();
+    rig.clean(1_000);
+    for _ in 0..12 {
+        // A whole frame disappeared without a corresponding FEC report.
+        // Four seconds apart, the incidents never accumulate into a cut.
+        let frame = u64::from(rig.frame);
+        rig.lr.on_invalidation(frame, frame, true, rig.now());
+        assert_eq!(rig.lr.events.uncovered_requests.len(), 1);
+        rig.clean(4_000);
+        assert_eq!(rig.probes(), 0);
+    }
+    assert_eq!(rig.lr.minimum_rtt, Some(Duration::from_millis(3)));
+    assert_eq!(rig.cuts(), 1);
+    rig.clean(60_000);
+    assert_eq!(rig.lr.state(), State::Full);
+}
+
+#[test]
+fn recurring_invalidations_during_verification_require_a_new_clean_window() {
+    let mut rig = shifted_after_loss();
+    let before = rig.kbps;
+    rig.until_probe();
+    let probe_at = rig.changes.last().unwrap().0;
+    // Inject just before the feedback tick, as the control loop does.
+    rig.clean(probe_at + 1_048 - 8 - rig.ms);
+    for incident in 1..=24 {
+        let frame = u64::from(rig.frame);
+        rig.lr
+            .on_invalidation(frame, frame, true, rig.now() + Duration::from_millis(8));
+        rig.clean(4_000);
+        assert_eq!(rig.probes(), 1, "incident {incident}: {:?}", rig.changes);
+        assert_eq!(rig.lr.state(), State::Limited);
+        assert_eq!(rig.lr.minimum_rtt, Some(Duration::from_millis(3)));
+    }
+    assert_eq!(rig.kbps, before);
+    assert_eq!(rig.lr.learned, None);
+    rig.clean(25_000);
+    assert_eq!(rig.probes(), 1);
+    rig.clean(40_000);
+    assert_eq!(rig.lr.state(), State::Full);
+}
+
+#[test]
+fn a_small_standing_queue_that_rises_on_verification_keeps_the_old_floor() {
+    let mut rig = shifted_after_loss();
+    let before = rig.kbps;
+    rig.until_probe();
+    // An extra 3 ms after a small step is enough to reject this floor,
+    // even below the usual 15 ms standing-queue threshold.
+    rig.rtt = Duration::from_millis(15);
+    rig.clean(120_000);
+    assert_eq!(rig.probes(), 1);
+    assert_eq!(queue_changes(&rig).len(), 1);
+    assert!(rig.kbps <= before);
+    assert_eq!(rig.lr.minimum_rtt, Some(Duration::from_millis(3)));
+}
+
+#[test]
+fn idle_gaps_jitter_and_repairs_do_not_verify_a_higher_rtt_floor() {
+    let mut rig = shifted_after_loss();
+    rig.clean(20_000);
+    rig.ms += 40_000;
+    rig.clean(15_000);
+    rig.busy = false;
+    rig.clean(35_000);
+    rig.busy = true;
+    for second in 0..35 {
+        rig.rtt = Duration::from_millis(12 + 3 * (second % 2));
+        rig.clean(1_000);
+    }
+    for _ in 0..4 {
+        rig.clean(15_000);
+        let now = rig.now();
+        repaired(&mut rig.lr, rig.frame, 1, now);
+    }
+    assert_eq!(rig.probes(), 0);
+    assert_eq!(rig.lr.minimum_rtt, Some(Duration::from_millis(3)));
+}

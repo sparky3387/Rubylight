@@ -5,7 +5,7 @@
 //! runs only when asked, on its own thread, never during a stream.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 pub use nightjar_desktop_ui::conn_test::Outcome;
@@ -29,10 +29,12 @@ const PROBE_GAP: Duration = Duration::from_millis(50);
 /// Runs the test on its own thread; `waker` runs once the answer is in.
 pub fn start(waker: crate::hosts::Waker) -> Receiver<Outcome> {
     let (tx, rx) = channel();
-    let spawned = std::thread::Builder::new().name("Network test".into()).spawn(move || {
-        let _ = tx.send(run(SERVER));
-        waker();
-    });
+    let spawned = std::thread::Builder::new()
+        .name("Network test".into())
+        .spawn(move || {
+            let _ = tx.send(run(SERVER));
+            waker();
+        });
     if let Err(e) = spawned {
         eprintln!("nightjar: the network test could not start: {e}");
     }
@@ -44,26 +46,46 @@ pub fn run(server: &str) -> Outcome {
     let Some(address) = reachable(server) else {
         return Outcome::Unknown;
     };
-    let tcp = TCP_PORTS.map(|port| std::thread::spawn(move || TcpStream::connect_timeout(&SocketAddr::new(address, port), TIMEOUT).is_ok()));
-    let udp = UDP_PORTS.map(|port| std::thread::spawn(move || udp_answers(SocketAddr::new(address, port))));
-    let open: Vec<bool> = tcp.into_iter().chain(udp).map(|probe| probe.join().unwrap_or(false)).collect();
+    let tcp = TCP_PORTS.map(|port| {
+        std::thread::spawn(move || {
+            TcpStream::connect_timeout(&SocketAddr::new(address, port), TIMEOUT).is_ok()
+        })
+    });
+    let udp = UDP_PORTS
+        .map(|port| std::thread::spawn(move || udp_answers(SocketAddr::new(address, port))));
+    let open: Vec<bool> = tcp
+        .into_iter()
+        .chain(udp)
+        .map(|probe| probe.join().unwrap_or(false))
+        .collect();
     outcome(&open)
 }
 
 /// All ports open is clear; any closed one, blocked.
 fn outcome(open: &[bool]) -> Outcome {
-    if open.iter().all(|&o| o) { Outcome::Clear } else { Outcome::Blocked }
+    if open.iter().all(|&o| o) {
+        Outcome::Clear
+    } else {
+        Outcome::Blocked
+    }
 }
 
 /// The first of the server's addresses that takes a connection on the reference port.
 fn reachable(server: &str) -> Option<IpAddr> {
     let addresses = (server, REFERENCE_PORT).to_socket_addrs().ok()?;
-    addresses.into_iter().find(|address| TcpStream::connect_timeout(address, TIMEOUT).is_ok()).map(|address| address.ip())
+    addresses
+        .into_iter()
+        .find(|address| TcpStream::connect_timeout(address, TIMEOUT).is_ok())
+        .map(|address| address.ip())
 }
 
 /// Sends the probe a few times and waits for any answer.
 fn udp_answers(to: SocketAddr) -> bool {
-    let local: IpAddr = if to.is_ipv4() { Ipv4Addr::UNSPECIFIED.into() } else { Ipv6Addr::UNSPECIFIED.into() };
+    let local: IpAddr = if to.is_ipv4() {
+        Ipv4Addr::UNSPECIFIED.into()
+    } else {
+        Ipv6Addr::UNSPECIFIED.into()
+    };
     let Ok(socket) = UdpSocket::bind(SocketAddr::new(local, 0)) else {
         return false;
     };
@@ -112,7 +134,10 @@ mod tests {
     #[test]
     fn one_closed_port_is_enough_to_say_blocked() {
         assert_eq!(outcome(&[true; 7]), Outcome::Clear);
-        assert_eq!(outcome(&[true, true, true, true, false, true, true]), Outcome::Blocked);
+        assert_eq!(
+            outcome(&[true, true, true, true, false, true, true]),
+            Outcome::Blocked
+        );
     }
 
     #[test]

@@ -83,4 +83,32 @@ public class PadCustomGamepadDispatchTest {
             up.recycle();
         }
     }
+
+    @Test
+    public void dynamicSlotGrowthDispatchesPressAndReleasePastSlotTwentyFour() {
+        Application app = RuntimeEnvironment.getApplication();
+        RecordingSink sink = new RecordingSink();
+        int base = PadLayout.Control.values().length;
+        // Start smaller than 40 custom slots and dynamically grow via ensureSlotCount (#400).
+        LayoutGamepad gamepad = new LayoutGamepad(sink, base + 24);
+        gamepad.ensureSlotCount(base + 40);
+        PadSkin70 skin = new PadSkin70(app);
+        PadHeldInputs held = new PadHeldInputs(sink);
+
+        PadCustomButton highBtn = PadCustomButton.gamepad("btn35", PadCustomButton.GamepadInput.A, "A35", 0.5f, 0.5f);
+        PadCustomButtonView highView = new PadCustomButtonView(app, highBtn, skin, held, null, 36);
+        highView.setGamepad(gamepad, base + 35, null);
+
+        MotionEvent down = MotionEvent.obtain(0, 10, MotionEvent.ACTION_DOWN, 10f, 10f, 0);
+        MotionEvent up = MotionEvent.obtain(0, 20, MotionEvent.ACTION_UP, 10f, 10f, 0);
+        try {
+            highView.onTouchEvent(down);
+            assertEquals(ControllerPacket.A_FLAG, sink.buttons);
+            highView.onTouchEvent(up);
+            assertEquals(0, sink.buttons);
+        } finally {
+            down.recycle();
+            up.recycle();
+        }
+    }
 }

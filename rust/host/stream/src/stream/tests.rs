@@ -6,3 +6,4 @@ mod control_and_input;
 mod input_queue;
 mod monitor_switch;
 mod ps_speaker;
+mod roam_pacing;

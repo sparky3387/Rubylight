@@ -45,12 +45,12 @@ impl Injector {
         self.cursor_wake = true;
         if self.policy.mouse_mode.wants_virtual() {
             match vhf_input::VHF_MOUSE.acquire() {
-                virtual_hid::Availability::Ready => {
+                virtual_hid::Availability::Ready | virtual_hid::Availability::Plugging => {
                     self.vhf_mouse = true;
                     self.virtual_mouse = true;
                     tracing::info!(
                         mode = ?self.policy.mouse_mode,
-                        "mouse input uses the first-party VHF virtual mouse"
+                        "mouse input uses the first-party VHF virtual mouse once ready"
                     );
                 }
                 _ => {
@@ -130,9 +130,11 @@ impl Injector {
         if self.virtual_mouse
             && self
                 .virtual_mouse_routed
-                .swap(routed, std::sync::atomic::Ordering::Relaxed)
+                .load(std::sync::atomic::Ordering::Relaxed)
                 != routed
         {
+            self.virtual_mouse_routed
+                .store(routed, std::sync::atomic::Ordering::Relaxed);
             if routed {
                 tracing::info!("mouse input goes to the virtual mouse");
             } else {
@@ -153,7 +155,21 @@ impl Injector {
                 MouseRoute::Auto
             }
         };
-        let any_virtual = kb_routed
+        let mut key_routes = HELD_KEY_ROUTES.lock().unwrap();
+        // A key pressed via VHF by any client must release through `deliver_virtual`
+        // (either releasing on VHF or dropping without an unmatched SendInput up),
+        // even if this releasing injector does not have `vhf_keyboard` enabled.
+        let has_vhf_key_release = !key_routes.is_empty()
+            && forced != Some(MouseRoute::Injection)
+            && inputs.iter().any(|input| {
+                input.r#type == INPUT_KEYBOARD
+                    // SAFETY: `input.Anonymous.ki` is valid for `INPUT_KEYBOARD`.
+                    && vhf_keyboard_event(unsafe { &input.Anonymous.ki }).is_some_and(
+                        |(hid_key, down)| !down && key_routes.get(&hid_key) == Some(&true),
+                    )
+            });
+        let any_virtual = has_vhf_key_release
+            || (kb_routed && forced != Some(MouseRoute::Injection))
             || match forced {
                 Some(MouseRoute::Virtual) => true,
                 Some(MouseRoute::Injection) => false,
@@ -163,21 +179,19 @@ impl Injector {
             };
         if !any_virtual {
             let sent = (self.inject)(inputs);
-            if self.vhf_keyboard && sent > 0 {
-                record_sendinput_keys(&inputs[..sent], &mut self.vhf_key_routes.borrow_mut());
+            if sent > 0 {
+                record_sendinput_keys(&inputs[..sent], &mut key_routes);
             }
+            drop(key_routes);
             if self.cursor_wake && sent > 0 {
-                self.vanish_wake_pending
-                    .set(virtual_hid::update_vanish_wake_pending(
-                        self.vanish_wake_pending.get(),
-                        &inputs[..sent],
-                        Instant::now(),
-                    ));
-                if virtual_hid::has_absolute_mouse_move(&inputs[..sent])
-                    && !virtual_hid::has_relative_mouse_move(&inputs[..sent])
-                {
+                let (next_vanish, has_abs, has_rel) = virtual_hid::scan_delivered_cursor_wake(
+                    self.vanish_wake_pending.get(),
+                    &inputs[..sent],
+                );
+                self.vanish_wake_pending.set(next_vanish);
+                if has_abs && !has_rel {
                     virtual_hid::wake_suppressed_cursor_for_absolute(&self.vanish_wake_pending);
-                } else if virtual_hid::has_mouse_move(&inputs[..sent]) {
+                } else if has_abs || has_rel {
                     virtual_hid::wake_suppressed_cursor_if_needed();
                 }
             }
@@ -198,17 +212,18 @@ impl Injector {
             sent
         };
         let vhf_mouse = self.vhf_mouse;
-        let apply_mouse = |ops: &[virtual_hid::Op]| -> bool {
+        let apply_mouse = |ops: &[virtual_hid::Op]| -> usize {
             if vhf_mouse {
                 vhf_input::VHF_MOUSE.apply(ops)
+            } else if virtual_hid::apply(ops) {
+                ops.len()
             } else {
-                virtual_hid::apply(ops)
+                0
             }
         };
         let apply_key = |key: butterpollo_input_policy::hid_keymap::HidKey, down: bool| -> bool {
             vhf_input::VHF_KEYBOARD.submit_key(key, down)
         };
-        let mut key_routes = self.vhf_key_routes.borrow_mut();
         let sent = deliver_virtual(
             inputs,
             routed,
@@ -220,16 +235,14 @@ impl Injector {
             apply_mouse,
             apply_key,
         );
+        drop(key_routes);
         if self.cursor_wake && sent > 0 {
-            self.vanish_wake_pending
-                .set(virtual_hid::update_vanish_wake_pending(
-                    self.vanish_wake_pending.get(),
-                    &inputs[..sent],
-                    Instant::now(),
-                ));
-            if virtual_hid::has_absolute_mouse_move(&inputs[..sent])
-                && !virtual_hid::has_relative_mouse_move(&inputs[..sent])
-            {
+            let (next_vanish, has_abs, has_rel) = virtual_hid::scan_delivered_cursor_wake(
+                self.vanish_wake_pending.get(),
+                &inputs[..sent],
+            );
+            self.vanish_wake_pending.set(next_vanish);
+            if has_abs && !has_rel {
                 virtual_hid::wake_suppressed_cursor_for_absolute(&self.vanish_wake_pending);
             }
         }
@@ -259,6 +272,7 @@ impl Injector {
         let now = Instant::now();
         if self.vhf_touchpad {
             if let Some((active, early)) = vhf_input::VHF_TOUCHPAD.apply(contacts, buttons, now) {
+                self.vhf_touchpad_recovery_since = None;
                 if active {
                     return;
                 }
@@ -272,6 +286,7 @@ impl Injector {
             }
             match vhf_input::VHF_TOUCHPAD.open(width_mm, height_mm) {
                 Availability::Ready | Availability::Plugging => {
+                    self.vhf_touchpad_recovery_since = None;
                     if !self.touchpad_reported {
                         self.touchpad_reported = true;
                         tracing::info!(
@@ -284,7 +299,15 @@ impl Injector {
                     return;
                 }
                 Availability::NoDriver | Availability::Failed(_) => {
-                    // Seamlessly fall back to usbip-win2 Precision Touchpad if VHF failed.
+                    if should_wait_for_vhf_touchpad_recovery(
+                        self.touchpad_reported,
+                        &mut self.vhf_touchpad_recovery_since,
+                        now,
+                    ) {
+                        return;
+                    }
+                    // Seamlessly fall back to usbip-win2 Precision Touchpad if VHF failed
+                    // initially or stayed unavailable past the PnP recovery grace window.
                     vhf_input::VHF_TOUCHPAD.release();
                     self.vhf_touchpad = false;
                     virtual_hid::TOUCHPAD.acquire();
@@ -362,9 +385,31 @@ pub(super) fn is_vhf_keyboard_input(ki: &KEYBDINPUT) -> bool {
     vhf_keyboard_event(ki).is_some()
 }
 
+const VHF_TOUCHPAD_RECOVERY_GRACE: Duration = Duration::from_secs(3);
+
+/// Keeps `vhf_touchpad` active while VHF PnP restarts (e.g. sleep/resume) instead of
+/// immediately downgrading to `usbip-win2`, falling back only on first-open failure or
+/// after [`VHF_TOUCHPAD_RECOVERY_GRACE`] expires.
+fn should_wait_for_vhf_touchpad_recovery(
+    reported: bool,
+    recovery_since: &mut Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !reported {
+        *recovery_since = None;
+        return false;
+    }
+    let started = *recovery_since.get_or_insert(now);
+    if now.saturating_duration_since(started) < VHF_TOUCHPAD_RECOVERY_GRACE {
+        return true;
+    }
+    *recovery_since = None;
+    false
+}
+
 /// Converts a non-Unicode `KEYBDINPUT` to `(HidKey, down)` when it maps cleanly onto the
 /// first-party VHF virtual keyboard.
-fn vhf_keyboard_event(
+pub(super) fn vhf_keyboard_event(
     ki: &KEYBDINPUT,
 ) -> Option<(butterpollo_input_policy::hid_keymap::HidKey, bool)> {
     if ki.dwFlags.contains(KEYEVENTF_UNICODE) {
@@ -399,6 +444,51 @@ fn record_sendinput_keys(
     }
 }
 
+fn inject_op_suffix(
+    ops: &[virtual_hid::Op],
+    original: &INPUT,
+    inject: &mut dyn FnMut(&[INPUT]) -> usize,
+) -> bool {
+    let mut fallback = [INPUT::default(); virtual_hid::MAX_OPS];
+    let mut count = 0usize;
+    for op in ops {
+        let input = match *op {
+            virtual_hid::Op::Motion(dx, dy) => Injector::mouse(dx, dy, 0, MOUSEEVENTF_MOVE),
+            virtual_hid::Op::Absolute(_, _) => {
+                // SAFETY: `original` is a mouse INPUT staged for this op slice.
+                let mi = unsafe { original.Anonymous.mi };
+                let move_flags = mi.dwFlags
+                    & (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK);
+                Injector::mouse(mi.dx, mi.dy, 0, move_flags)
+            }
+            virtual_hid::Op::Button(bit, down) => {
+                let button = match bit {
+                    butterpollo_input_policy::virtual_hid::button::LEFT => 1,
+                    butterpollo_input_policy::virtual_hid::button::RIGHT => 3,
+                    butterpollo_input_policy::virtual_hid::button::MIDDLE => 2,
+                    butterpollo_input_policy::virtual_hid::button::BACK => 4,
+                    butterpollo_input_policy::virtual_hid::button::FORWARD => 5,
+                    _ => continue,
+                };
+                Injector::button(button, down)
+            }
+            virtual_hid::Op::Scroll(amount, horizontal) => Injector::mouse(
+                0,
+                0,
+                i32::from(amount) as u32,
+                if horizontal {
+                    MOUSEEVENTF_HWHEEL
+                } else {
+                    MOUSEEVENTF_WHEEL
+                },
+            ),
+        };
+        fallback[count] = input;
+        count += 1;
+    }
+    count == 0 || inject(&fallback[..count]) == count
+}
+
 /// Routes a batch of `INPUT`s across `SendInput` (`inject`), the virtual HID mouse
 /// (`apply_ops`), and the first-party VHF virtual keyboard (`apply_key`), preserving exact
 /// relative event order, querying `single_display` lazily only when an absolute move is
@@ -412,9 +502,28 @@ fn deliver_virtual(
     route_of: impl Fn(usize) -> MouseRoute,
     mut inject: impl FnMut(&[INPUT]) -> usize,
     mut single_display: impl FnMut() -> bool,
-    mut apply_ops: impl FnMut(&[virtual_hid::Op]) -> bool,
+    mut apply_ops: impl FnMut(&[virtual_hid::Op]) -> usize,
     mut apply_key: impl FnMut(butterpollo_input_policy::hid_keymap::HidKey, bool) -> bool,
 ) -> usize {
+    // 1000 Hz gaming fast path: a lone relative mouse move avoids zeroing the
+    // 64-entry batch arrays on the stack.
+    if inputs.len() == 1 && routed && inputs[0].r#type == INPUT_MOUSE {
+        let route = route_of(0);
+        if route != MouseRoute::Injection {
+            // SAFETY: `inputs[0].Anonymous.mi` is valid for `INPUT_MOUSE`.
+            let mi = unsafe { inputs[0].Anonymous.mi };
+            if mi.dwFlags == MOUSEEVENTF_MOVE {
+                let op = [virtual_hid::Op::Motion(mi.dx, mi.dy)];
+                if apply_ops(&op) == 1 {
+                    return 1;
+                }
+                if route != MouseRoute::Virtual {
+                    return inject(inputs);
+                }
+                return 0;
+            }
+        }
+    }
     const BATCH_OPS: usize = 64;
     let mut single: Option<bool> = None;
     // One mouse input's steps, on the stack and reused across the pass.
@@ -433,27 +542,34 @@ fn deliver_virtual(
                      run_len: &mut usize,
                      sent: &mut usize,
                      inject: &mut dyn FnMut(&[INPUT]) -> usize,
-                     apply_ops: &mut dyn FnMut(&[virtual_hid::Op]) -> bool|
+                     apply_ops: &mut dyn FnMut(&[virtual_hid::Op]) -> usize|
      -> bool {
         let items = *run_len;
         if items == 0 {
             return true;
         }
         let ops_slice = &batch_ops[..*batch_len];
-        let applied = apply_ops(ops_slice);
+        let applied = apply_ops(ops_slice).min(ops_slice.len());
         *batch_len = 0;
         *run_len = 0;
-        if applied {
+        if applied == ops_slice.len() {
             *sent += items;
             return true;
         }
         for &(idx, route, op_start, op_end) in &run_items[..items] {
+            if op_end <= applied {
+                *sent += 1;
+                continue;
+            }
+            let rem_start = applied.max(op_start);
             let ok = if route == MouseRoute::Virtual {
-                ops_slice[op_start..op_end]
+                ops_slice[rem_start..op_end]
                     .iter()
                     .all(|op| matches!(op, virtual_hid::Op::Button(_, false)))
-            } else {
+            } else if rem_start == op_start {
                 inject(std::slice::from_ref(&inputs[idx])) == 1
+            } else {
+                inject_op_suffix(&ops_slice[rem_start..op_end], &inputs[idx], inject)
             };
             if !ok {
                 return false;
@@ -464,7 +580,7 @@ fn deliver_virtual(
     };
 
     for (i, input) in inputs.iter().enumerate() {
-        if input.r#type == INPUT_KEYBOARD {
+        if input.r#type == INPUT_KEYBOARD && route_of(i) != MouseRoute::Injection {
             // SAFETY: a keyboard INPUT holds its KEYBDINPUT in the union.
             let ki = unsafe { input.Anonymous.ki };
             if let Some((hid_key, down)) = vhf_keyboard_event(&ki) {
@@ -472,7 +588,7 @@ fn deliver_virtual(
                     kb_routed && key_routes.get(&hid_key) != Some(&false)
                 } else {
                     match key_routes.get(&hid_key).copied() {
-                        Some(true) => kb_routed,
+                        Some(true) => true,
                         Some(false) => false,
                         None => kb_routed,
                     }
@@ -678,7 +794,7 @@ mod tests {
             },
             |ops| {
                 applied_batches.push(ops.to_vec());
-                true
+                ops.len()
             },
             |_, _| false,
         );
@@ -726,7 +842,7 @@ mod tests {
             },
             |ops| {
                 applied_batches.push(ops.to_vec());
-                true
+                ops.len()
             },
             |_, _| false,
         );
@@ -786,7 +902,7 @@ mod tests {
             || true,
             |ops| {
                 order.borrow_mut().push(format!("mouse:{}", ops.len()));
-                true
+                ops.len()
             },
             |key, down| {
                 order.borrow_mut().push(format!("vhf:{key:?}:{down}"));
@@ -832,7 +948,7 @@ mod tests {
                 slice.len()
             },
             || true,
-            |_| false,
+            |_| 0,
             |_, _| false, // simulated VHF drop mid-stream
         );
         assert_eq!(sent, 1);
@@ -891,7 +1007,7 @@ mod tests {
                 |_| MouseRoute::Auto,
                 |_| panic!("F-keys must not fall back to SendInput when VHF keyboard is ready"),
                 || true,
-                |_| false,
+                |_| 0,
                 |key, down| {
                     got.push((key, down));
                     true
@@ -948,7 +1064,7 @@ mod tests {
                 slice.len()
             },
             || true,
-            |_| false,
+            |_| 0,
             |_, _| panic!("VHF must not be called when kb_routed is false"),
         );
         assert_eq!(sent, 1);
@@ -968,7 +1084,7 @@ mod tests {
                 slice.len()
             },
             || true,
-            |_| false,
+            |_| 0,
             |_, _| panic!("SendInput-pressed key release must not route to VHF"),
         );
         assert_eq!(sent, 1);
@@ -1008,5 +1124,183 @@ mod tests {
         assert_eq!(injector.deliver(&inputs), 2);
         injector.note_client_cursor_enabled();
         drop(injector);
+    }
+
+    #[test]
+    fn partial_virtual_mouse_failure_falls_back_only_for_unapplied_suffix() {
+        let wheel = |amount: i32| INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: amount as u32,
+                    dwFlags: MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let inputs = [
+            mouse_input(MOUSEEVENTF_MOVE, 3, -2),
+            wheel(120),
+            mouse_input(MOUSEEVENTF_MOVE, 9, 4),
+        ];
+        let mut injected = Vec::new();
+        let sent = deliver_virtual(
+            &inputs,
+            true,
+            false,
+            &mut BTreeMap::new(),
+            |_| MouseRoute::Auto,
+            |slice| {
+                for input in slice {
+                    // SAFETY: test inputs here are mouse inputs.
+                    let mi = unsafe { input.Anonymous.mi };
+                    injected.push((mi.dx, mi.dy, mi.mouseData as i32, mi.dwFlags));
+                }
+                slice.len()
+            },
+            || true,
+            |ops| {
+                assert_eq!(ops.len(), 3);
+                // First two ops succeeded before the handle dropped on the third.
+                2
+            },
+            |_, _| false,
+        );
+        assert_eq!(sent, 3);
+        assert_eq!(
+            injected,
+            vec![(9, 4, 0, MOUSEEVENTF_MOVE)],
+            "already-applied move and wheel must not be replayed via SendInput"
+        );
+
+        // Partial failure inside a single multi-op INPUT (`MOVE | WHEEL`) replays only the unapplied op.
+        let combined = [INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 7,
+                    dy: -5,
+                    mouseData: 120,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_WHEEL,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }];
+        let mut suffix_injected = Vec::new();
+        let sent = deliver_virtual(
+            &combined,
+            true,
+            false,
+            &mut BTreeMap::new(),
+            |_| MouseRoute::Auto,
+            |slice| {
+                for input in slice {
+                    // SAFETY: test inputs here are mouse inputs.
+                    let mi = unsafe { input.Anonymous.mi };
+                    suffix_injected.push((mi.dx, mi.dy, mi.mouseData as i32, mi.dwFlags));
+                }
+                slice.len()
+            },
+            || true,
+            |ops| {
+                assert_eq!(ops.len(), 2);
+                1
+            },
+            |_, _| false,
+        );
+        assert_eq!(sent, 1);
+        assert_eq!(suffix_injected, vec![(0, 0, 120, MOUSEEVENTF_WHEEL)]);
+    }
+
+    #[test]
+    fn injection_routed_modifier_group_sends_atomically_via_sendinput_with_vhf_ready() {
+        use butterpollo_input_policy::hid_keymap::HidKey;
+        let unicode_target = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: 0x00E9,
+                    dwFlags: KEYEVENTF_UNICODE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        let mut wrapped = Injector::with_modifiers(unicode_target, 0x01, false);
+        wrapped.push(key_input(0x70)); // trailing VHF-capable F1 (`Auto`)
+        let routes = [
+            MouseRoute::Injection,
+            MouseRoute::Injection,
+            MouseRoute::Injection,
+            MouseRoute::Auto,
+        ];
+        let mut key_routes = BTreeMap::new();
+        let order = std::cell::RefCell::new(Vec::new());
+        let sent = deliver_virtual(
+            &wrapped,
+            false,
+            true,
+            &mut key_routes,
+            |i| routes[i],
+            |slice| {
+                order
+                    .borrow_mut()
+                    .push(format!("sendinput:{}", slice.len()));
+                slice.len()
+            },
+            || true,
+            |_| 0,
+            |key, down| {
+                order.borrow_mut().push(format!("vhf:{key:?}:{down}"));
+                true
+            },
+        );
+        assert_eq!(sent, 4);
+        assert_eq!(
+            *order.borrow(),
+            vec![
+                "sendinput:3".to_owned(),
+                format!("vhf:{:?}:true", HidKey::Keyboard(0x3A)),
+            ]
+        );
+        assert_eq!(key_routes, BTreeMap::from([(HidKey::Keyboard(0x3A), true)]));
+    }
+
+    #[test]
+    fn vhf_touchpad_recovery_grace_waits_after_reported_open_and_falls_back_after_timeout() {
+        let t0 = Instant::now();
+        let mut recovery = None;
+        // Initial open failure (never opened yet): falls back immediately.
+        assert!(!should_wait_for_vhf_touchpad_recovery(
+            false,
+            &mut recovery,
+            t0
+        ));
+        assert!(recovery.is_none());
+
+        // Mid-stream loss after VHF was active: waits inside 3 s grace window.
+        assert!(should_wait_for_vhf_touchpad_recovery(
+            true,
+            &mut recovery,
+            t0
+        ));
+        assert_eq!(recovery, Some(t0));
+        assert!(should_wait_for_vhf_touchpad_recovery(
+            true,
+            &mut recovery,
+            t0 + Duration::from_secs(2)
+        ));
+        // Once the 3 s grace window expires, falls back cleanly.
+        assert!(!should_wait_for_vhf_touchpad_recovery(
+            true,
+            &mut recovery,
+            t0 + VHF_TOUCHPAD_RECOVERY_GRACE
+        ));
+        assert!(recovery.is_none());
     }
 }

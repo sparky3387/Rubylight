@@ -8,6 +8,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.widget.Toast;
 
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
@@ -20,11 +22,15 @@ import com.limelight.utils.FrontendExportStore;
 import com.limelight.utils.FrontendExporter;
 import com.limelight.utils.FrontendLauncher;
 import com.limelight.utils.FrontendSync;
+import com.limelight.utils.UiHelper;
 
 import java.io.IOException;
+import java.lang.ref.WeakReference;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Frontend launcher export and folder-sync workflow controller for {@link HostStreamSettings}.
@@ -45,11 +51,13 @@ final class HostFrontendExporter {
         }
     }
 
-    private static final java.util.Map<String, PendingResult> PENDING_RESULTS =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    private static final Map<String, PendingResult> PENDING_RESULTS = new ConcurrentHashMap<>();
+    private static final Map<String, WeakReference<HostFrontendExporter>> ACTIVE_BY_HOST = new ConcurrentHashMap<>();
+    private static final Set<String> RUNNING_HOSTS = ConcurrentHashMap.newKeySet();
 
     private final HostStreamSettings activity;
     private final Runnable refreshActions;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private Uri exportRomsTree;
     private boolean exporting;
     private boolean exportRunning;
@@ -60,23 +68,51 @@ final class HostFrontendExporter {
         this.refreshActions = refreshActions;
     }
 
+    /** Registers this live exporter for {@code activity.computer.uuid} and drains any buffered export result. */
+    void bind() {
+        String hostUuid = activity.computer != null ? activity.computer.uuid : null;
+        if (hostUuid == null) return;
+        ACTIVE_BY_HOST.put(hostUuid, new WeakReference<>(this));
+        PendingResult pending = PENDING_RESULTS.remove(hostUuid);
+        if (pending != null) {
+            exportLauncher = pending.launcher;
+            mainHandler.post(() -> {
+                if (!activity.isFinishing() && !activity.isDestroyed()) {
+                    deliverResult(pending.launcher, pending.result, pending.success);
+                }
+            });
+        }
+    }
+
+    /** Unregisters this instance when its owning Activity is torn down. */
+    void destroy() {
+        String hostUuid = activity.computer != null ? activity.computer.uuid : null;
+        if (hostUuid != null) {
+            ACTIVE_BY_HOST.computeIfPresent(hostUuid, (k, ref) -> ref.get() == this ? null : ref);
+        }
+    }
+
+    private static HostFrontendExporter resolveLiveExporter(String hostUuid, HostFrontendExporter fallback) {
+        if (hostUuid != null) {
+            WeakReference<HostFrontendExporter> ref = ACTIVE_BY_HOST.get(hostUuid);
+            HostFrontendExporter live = ref != null ? ref.get() : null;
+            if (live != null && !live.activity.isFinishing() && !live.activity.isDestroyed()) {
+                return live;
+            }
+        }
+        if (fallback != null && !fallback.activity.isFinishing() && !fallback.activity.isDestroyed()) {
+            return fallback;
+        }
+        return null;
+    }
+
     void restoreState(Bundle state) {
         exporting = state.getBoolean("exporting");
         String launcher = state.getString("export_launcher");
         if (launcher != null) exportLauncher = FrontendLauncher.valueOf(launcher);
         String romsTree = state.getString("export_roms_tree");
         exportRomsTree = romsTree != null ? Uri.parse(romsTree) : null;
-        if (activity.computer != null && activity.computer.uuid != null) {
-            PendingResult pending = PENDING_RESULTS.remove(activity.computer.uuid);
-            if (pending != null) {
-                exportLauncher = pending.launcher;
-                new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
-                    if (!activity.isFinishing() && !activity.isDestroyed()) {
-                        deliverResult(pending.launcher, pending.result, pending.success);
-                    }
-                });
-            }
-        }
+        bind();
     }
 
     void saveState(Bundle state) {
@@ -86,16 +122,17 @@ final class HostFrontendExporter {
     }
 
     void start() {
-        if (exportRunning) return;
+        String hostUuid = activity.computer != null ? activity.computer.uuid : null;
+        if (exportRunning || (hostUuid != null && RUNNING_HOSTS.contains(hostUuid))) return;
         FrontendLauncher[] launchers = FrontendLauncher.values();
         String[] labels = new String[launchers.length];
         for (int i = 0; i < labels.length; i++) labels[i] = launchers[i].label;
-        new NavigationDialogBuilder(activity)
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                 .setTitle(R.string.frontend_export_menu)
                 .setItems(labels, (dialog, which) -> {
                     exportLauncher = launchers[which];
                     showFrontendActions();
-                }).show();
+                }).create());
     }
 
     private FrontendExportStore frontendStore() {
@@ -109,15 +146,15 @@ final class HostFrontendExporter {
             return;
         }
         if (store.failed()) {
-            new NavigationDialogBuilder(activity)
+            UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                     .setTitle(exportLauncher.label)
                     .setMessage(R.string.frontend_sync_failed_message)
                     .setPositiveButton(R.string.frontend_export_pick, (dialog, which) -> chooseFrontendFolder())
                     .setNeutralButton(R.string.frontend_sync_stop, (dialog, which) -> stopFrontendSync(store))
-                    .setNegativeButton(android.R.string.cancel, null).show();
+                    .setNegativeButton(android.R.string.cancel, null).create());
             return;
         }
-        new NavigationDialogBuilder(activity)
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                 .setTitle(activity.getString(R.string.frontend_sync_title, exportLauncher.label))
                 .setItems(new String[] {activity.getString(R.string.frontend_export_update),
                         activity.getString(R.string.frontend_export_pick),
@@ -130,7 +167,7 @@ final class HostFrontendExporter {
                             } else if (which == 1) chooseFrontendFolder();
                             else if (which == 2) showFrontendSetup(null);
                             else stopFrontendSync(store);
-                        }).show();
+                        }).create());
     }
 
     private void stopFrontendSync(FrontendExportStore store) {
@@ -145,13 +182,13 @@ final class HostFrontendExporter {
         }
         exporting = true;
         exportRomsTree = null;
-        new NavigationDialogBuilder(activity)
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                 .setTitle(R.string.frontend_export_roms_title)
                 .setMessage(R.string.frontend_export_roms_message)
                 .setPositiveButton(R.string.frontend_export_pick, (dialog, which) -> pickFolder(PICK_ROMS_REQUEST))
                 .setNegativeButton(android.R.string.cancel, (dialog, which) -> exporting = false)
                 .setOnCancelListener(dialog -> exporting = false)
-                .show();
+                .create());
     }
 
     private void pickFolder(int request) {
@@ -191,21 +228,22 @@ final class HostFrontendExporter {
                 runFrontendExport(null);
                 return;
             }
-            new NavigationDialogBuilder(activity)
+            UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                     .setTitle(R.string.frontend_export_esde_title)
                     .setMessage(activity.getString(R.string.frontend_export_esde_message, activity.getString(R.string.app_name)))
                     .setPositiveButton(R.string.frontend_export_pick, (dialog, which) -> pickFolder(PICK_ESDE_REQUEST))
                     .setNegativeButton(R.string.frontend_export_skip, (dialog, which) -> runFrontendExport(null))
                     .setOnCancelListener(dialog -> runFrontendExport(null))
-                    .show();
+                    .create());
         } else if (requestCode == PICK_ESDE_REQUEST && exportRomsTree != null) {
             runFrontendExport(picked);
         }
     }
 
     private void runFrontendExport(final Uri esdeTree) {
-        if (exportRunning) return;
         final ComputerDetails target = activity.computer;
+        final String hostUuid = target != null ? target.uuid : null;
+        if (exportRunning || (hostUuid != null && RUNNING_HOSTS.contains(hostUuid))) return;
         final Uri romsTree = exportRomsTree;
         final FrontendLauncher launcher = exportLauncher;
         final FrontendExportStore store = frontendStore();
@@ -214,20 +252,22 @@ final class HostFrontendExporter {
         if (romsTree == null) {
             return;
         }
+        if (hostUuid != null) RUNNING_HOSTS.add(hostUuid);
         exportRunning = true;
-        Toast.makeText(activity, R.string.frontend_export_working, Toast.LENGTH_SHORT).show();
+        final Context appContext = activity.getApplicationContext();
+        Toast.makeText(appContext, R.string.frontend_export_working, Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             String message;
             boolean succeeded = false;
             try {
-                FrontendExporter exporter = new FrontendExporter(activity, target);
-                exporter.downloadMissingCovers(new IdentityManager(activity).getUniqueId());
+                FrontendExporter exporter = new FrontendExporter(appContext, target);
+                exporter.downloadMissingCovers(new IdentityManager(appContext).getUniqueId());
                 List<com.limelight.nvstream.http.NvApp> apps = exporter.loadApps();
-                if (apps.isEmpty()) message = activity.getString(R.string.frontend_export_no_apps);
+                if (apps.isEmpty()) message = appContext.getString(R.string.frontend_export_no_apps);
                 else {
                     int count;
-                    boolean lasting = FrontendSync.hasAccess(activity, romsTree) &&
-                            (esdeTree == null || FrontendSync.hasAccess(activity, esdeTree));
+                    boolean lasting = FrontendSync.hasAccess(appContext, romsTree) &&
+                            (esdeTree == null || FrontendSync.hasAccess(appContext, esdeTree));
                     synchronized (FrontendSync.EXPORT_LOCK) {
                         Map<String, String> covers = store.covers(esdeTree);
                         count = exporter.export(apps, romsTree, esdeTree, covers);
@@ -235,26 +275,29 @@ final class HostFrontendExporter {
                         if (!lasting) store.markFailed(romsTree, esdeTree);
                     }
                     succeeded = true;
-                    message = activity.getResources().getQuantityString(R.plurals.frontend_export_done, count, count) +
-                            "\n" + activity.getString(lasting ? R.string.frontend_sync_note : R.string.frontend_sync_unavailable,
-                            activity.getString(R.string.app_name));
+                    message = appContext.getResources().getQuantityString(R.plurals.frontend_export_done, count, count) +
+                            "\n" + appContext.getString(lasting ? R.string.frontend_sync_note : R.string.frontend_sync_unavailable,
+                            appContext.getString(R.string.app_name));
                 }
             } catch (IOException | RuntimeException e) {
                 LimeLog.warning("Frontend export failed: " + e);
-                message = activity.getString(R.string.frontend_export_failed);
+                message = appContext.getString(R.string.frontend_export_failed);
             }
             final String result = message;
             final boolean success = succeeded;
             final FrontendLauncher usedLauncher = launcher;
-            final String hostUuid = target.uuid;
-            activity.runOnUiThread(() -> {
+            new Handler(Looper.getMainLooper()).post(() -> {
+                if (hostUuid != null) RUNNING_HOSTS.remove(hostUuid);
                 exportRunning = false;
-                if (!activity.isFinishing() && activity.isDestroyed() && hostUuid != null) {
-                    PENDING_RESULTS.put(hostUuid, new PendingResult(usedLauncher, result, success));
+                HostFrontendExporter targetExporter = resolveLiveExporter(hostUuid, HostFrontendExporter.this);
+                if (targetExporter != null) {
+                    targetExporter.exportRunning = false;
+                    targetExporter.deliverResult(usedLauncher, result, success);
                     return;
                 }
-                if (activity.isFinishing() || activity.isDestroyed()) return;
-                deliverResult(usedLauncher, result, success);
+                if (!activity.isFinishing() && hostUuid != null) {
+                    PENDING_RESULTS.put(hostUuid, new PendingResult(usedLauncher, result, success));
+                }
             });
         }, "Frontend export").start();
     }
@@ -263,9 +306,9 @@ final class HostFrontendExporter {
         refreshActions.run();
         exportLauncher = launcher;
         if (success) showFrontendSetup(result);
-        else new NavigationDialogBuilder(activity).setTitle(launcher.label).setMessage(result)
+        else UiHelper.showDialog(activity, new NavigationDialogBuilder(activity).setTitle(launcher.label).setMessage(result)
                 .setPositiveButton(R.string.frontend_export_pick, (dialog, which) -> chooseFrontendFolder())
-                .setNegativeButton(android.R.string.cancel, null).show();
+                .setNegativeButton(android.R.string.cancel, null).create());
     }
 
     private void showFrontendSetup(String result) {
@@ -282,7 +325,7 @@ final class HostFrontendExporter {
                 clipboard.setPrimaryClip(ClipData.newPlainText(exportLauncher.label, command));
             });
         }
-        dialog.show();
+        UiHelper.showDialog(activity, dialog.create());
     }
 
     static String exportSummary(HostStreamSettings activity, ComputerDetails pc) {

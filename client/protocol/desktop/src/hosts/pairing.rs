@@ -33,7 +33,10 @@ pub(super) fn shared_pool_for(identity: &Arc<ClientIdentity>) -> Arc<HostClientP
 
 /// Whether this record is paired with a certificate other than `certificate`.
 pub(super) fn pins_another(record: &HostRecord, certificate: &[u8; 32]) -> bool {
-    nightjar_core::hosts::pairing::pins_another_pem(record.server_certificate.as_deref(), certificate)
+    nightjar_core::hosts::pairing::pins_another_pem(
+        record.server_certificate.as_deref(),
+        certificate,
+    )
 }
 
 fn format_pair_failure(kind: PairFailureKind) -> String {
@@ -96,7 +99,10 @@ impl Hosts {
     /// Pairs with a QR pairing link (Experimental): its one-time PIN, refused when the PC's
     /// certificate is not the link's.
     pub fn pair_link(&mut self, id: u64, link: PairingUri) {
-        if self.get(id).is_some_and(|host| pins_another(&host.record, &link.cert_sha256)) {
+        if self
+            .get(id)
+            .is_some_and(|host| pins_another(&host.record, &link.cert_sha256))
+        {
             self.refuse_link(id);
             return;
         }
@@ -118,7 +124,11 @@ impl Hosts {
 
     pub(super) fn drop_link_claiming_known_pc(&mut self, id: u64) {
         eprintln!("nightjar: a pairing link's address claims a known PC with another certificate");
-        if self.pairing.as_ref().is_some_and(|(pairing, _)| *pairing == id) {
+        if self
+            .pairing
+            .as_ref()
+            .is_some_and(|(pairing, _)| *pairing == id)
+        {
             self.refuse_link(id);
         }
         self.remove(id);
@@ -183,13 +193,20 @@ impl Hosts {
             Secret::Link(link) => nightjar_core::hosts::pairing::PairSecret::Link(link),
         };
         self.spawn("pair", move || {
-            let result =
-                nightjar_core::hosts::pairing::execute_pair(&client, &core_secret, &known_otherwise)
-                    .map_err(|err| match err {
-                        Ok(kind) => format_pair_failure(kind),
-                        Err(e) => describe(&e),
-                    });
-            Some(Event::Paired { id, request, result })
+            let result = nightjar_core::hosts::pairing::execute_pair(
+                &client,
+                &core_secret,
+                &known_otherwise,
+            )
+            .map_err(|err| match err {
+                Ok(kind) => format_pair_failure(kind),
+                Err(e) => describe(&e),
+            });
+            Some(Event::Paired {
+                id,
+                request,
+                result,
+            })
         });
     }
 
@@ -283,7 +300,12 @@ impl Hosts {
             host.native_epoch += 1;
             host.record.unique_id.clone()
         };
-        if !uid.is_empty() && !self.list.iter().any(|h| h.id != id && h.paired() && h.record.unique_id == uid) {
+        if !uid.is_empty()
+            && !self
+                .list
+                .iter()
+                .any(|h| h.id != id && h.paired() && h.record.unique_id == uid)
+        {
             self.wake_relay_keys.forget(&uid);
         }
         if let Some(dir) = store_dir.filter(|_| !uid.is_empty()) {

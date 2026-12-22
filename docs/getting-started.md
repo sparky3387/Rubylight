@@ -2,15 +2,15 @@
 
 [Rubylight docs](README.md) › [Get started](README.md#get-started) · [Configuration](configuration.md) · [Troubleshooting](troubleshooting.md)
 
-Rubylight runs on the Windows PC that has the games; a Moonlight-compatible client runs on the device you play from. This guide installs the host, pairs one device and starts a desktop stream. Get a 1080p60 SDR stream working first, then add HDR, higher frame rates or other devices.
+Install Rubylight on the Windows PC that runs your games. Install a Moonlight-compatible client on the device you play from. Start with **Desktop** at 1080p60 in SDR to check the picture, sound and controls before turning on HDR or higher frame rates.
 
-**On this page:** [Before you start](#before-you-start) · [Install](#install-or-run-portable) · [Coming from another host](#coming-from-another-host) · [Open the console](#open-the-console) · [Pair a device](#pair-a-device-and-start-desktop) · [Stream formats](#choose-your-stream-format) · [Displays and updates](#virtual-displays-and-updates) · [Import a profile](#bring-an-existing-profile) · [Upgrading](#upgrading)
+[Before you start](#before-you-start) · [Install](#install-or-run-portable) · [Coming from another host](#coming-from-another-host) · [Open the console](#open-the-console) · [Pair a device](#pair-a-device-and-start-desktop) · [Stream formats](#choose-your-stream-format) · [Displays and updates](#virtual-displays-and-updates) · [Import a profile](#bring-an-existing-profile) · [Upgrading](#upgrading)
 
 ## Before you start
 
 | Requirement | Details |
 | --- | --- |
-| **Host PC** | Windows 10 or 11 x64 with an **AMD Radeon GPU** that has a working AMF video encoder, and AMD Software, or an **NVIDIA GPU** with NVENC and the NVIDIA driver. The stream formats on offer depend on the GPU's encoder: AV1 needs a VCN 4.0 or 5.0 engine on Radeon (RX 7000 and RX 9000 series, Radeon 780M and 890M), and the RX 6300, 6400 and 6500 have no video encoder. The [hardware matrix](hardware-matrix.md) lists each generation. Rubylight 3 and later do not run on Intel graphics, and setup stops and says so; those PCs use [Rubylight 2.6.x](https://github.com/RamazanKara/Rubylight/releases/tag/v2.6.0). |
+| **Host PC** | Windows 10 or 11 x64 (Windows Pro, Education, or Enterprise for [Workstation Mode](workstation-mode.md)) with a hardware video encoder and its graphics driver. Choose **AMD Radeon** with AMF or **NVIDIA** with NVENC; [Intel Quick Sync](quick-sync.md) codec detection is also available for Intel GPUs. The stream formats on offer depend on the GPU's encoder: AV1 needs a VCN 4.0 or 5.0 engine on Radeon (RX 7000 and RX 9000 series, Radeon 780M and 890M), and the RX 6300, 6400 and 6500 have no video encoder. The [hardware matrix](hardware-matrix.md) lists each generation and verification status. On a hybrid PC, Automatic keeps AMD or NVIDIA preferred; choose the Intel adapter under **Graphics card** to use Quick Sync. |
 | **Client** | [Nightjar](https://github.com/RamazanKara/nightjar), Moonlight or another Sunshine-compatible client on the device you play from. |
 | **Network** | Both devices on the same local network for the first pairing and stream. Close any other streaming host that uses the default ports, or [install alongside it](#keep-another-host-and-install-alongside). |
 | **A display to stream** | An active monitor, or the virtual display the installer sets up (Windows 11 23H2 or later). The portable package streams a monitor unless the drivers are installed separately. |
@@ -19,12 +19,12 @@ Upgrading an existing host: see [Upgrading](#upgrading). Moving a portable Apoll
 
 ## Install or run portable
 
-Download a package from the [release](https://github.com/RamazanKara/Rubylight/releases/tag/v7.8.4):
+Choose the installer or ZIP from the [latest stable download](https://github.com/RamazanKara/Rubylight/releases/latest). Match the version number to your download. The examples below use the [release](https://github.com/RamazanKara/Rubylight/releases/tag/v8.0.1) that matches this source tree.
 
 | Package | How to start | Use |
 | --- | --- | --- |
-| `rubylight-setup-7.8.4.exe` | Run the installer, then open **Rubylight** from the Start menu. | Normal use: the Windows service, start with Windows, virtual displays and virtual controllers. |
-| `rubylight-7.8.4-windows-x64.zip` | Extract the whole archive and open **Start Rubylight.exe**. | Trying the host on a physical display without installing anything. |
+| `rubylight-setup-8.0.1.exe` | Run the installer, then open **Rubylight** from the Start menu. | Normal use: the Windows service, start with Windows, virtual displays and virtual controllers. |
+| `rubylight-8.0.1-windows-x64.zip` | Extract the whole archive and open **Start Rubylight.exe**. | Trying the host on a physical display without installing anything. |
 
 The installer sets up the host, the Windows service, Rubylight's virtual display driver and, unless you clear its box, the virtual gamepad driver for controllers. Two optional pages follow: **Install USB audio and haptics support** adds DualSense and Steam Deck USB audio and haptics through usbip-win2 (it can reconnect USB devices and may need a restart; see [DualSense USB audio and haptics](dualsense-haptics.md)), and **Turn on Wake-on-LAN** sets up the wired network adapters so a client can wake the PC. Both are off by default and keep their choice for updates. If setup finds Vibepollo, Apollo or Sunshine, it asks: **replace** it, which imports its settings and paired devices and uninstalls it (the default), or [**keep it and install alongside**](#keep-another-host-and-install-alongside).
 
@@ -74,9 +74,11 @@ Create the administrator account when asked; the first account must be created o
 & "C:\Program Files\Rubylight\butterpollo.exe" --creds NAME PASSWORD
 ```
 
-Use a password of at least 8 characters. Browsers that are signed in must sign in again. A host upgraded from Butterpollo keeps its original install folder.
+Use a password of at least 8 characters. This minimum applies even when console access is limited to this PC (`origin_web_ui_allowed = pc`), so widening console access to the local network or internet later cannot leave a weak password in place. Browsers that are signed in must sign in again. A host upgraded from Butterpollo keeps its original install folder.
 
-**Home** starts with pairing: until a device is paired it shows the QR code and the PIN entry side by side, with **Connection help**. After that it shows whether the PC is ready to play, where to start a game (open Nightjar or Moonlight on the device and choose this PC), the current stream and your games. **PC details** opens the checks of the video encoder, virtual display, audio, screen capture and wake from a device; a check that fails shows without it. An encoder and an active monitor are enough for a first desktop stream; a virtual display showing **Off** is normal when you stream a monitor.
+**Home** shows a QR code, PIN entry and **Connection help** until the first device pairs. After pairing it shows the PC's readiness, current streams and games. Start a game from Nightjar or Moonlight on the paired device.
+
+Open **PC details** for checks of the encoder, display, audio, capture and wake settings. A failed check also appears on Home. An active monitor and encoder are enough for a desktop stream. A virtual display marked **Off** is normal when streaming a monitor.
 
 A new installation gives each device its own virtual display on Windows 11 23H2 and later; **Settings → Picture** says which one this PC does. To stream a monitor instead, set **Settings → Picture → Virtual display** to **Off, stream a monitor**. With a virtual display, **While streaming, your monitors** decides whether the other monitors turn off (the default) or stay on. **Stream resolution** matches the device; **Keep the current resolution** applies to a streamed monitor only, and a virtual display follows the device unless a fixed resolution is set. A fixed resolution or refresh rate is under **All settings → Picture → Resolution and refresh rate**.
 
@@ -95,7 +97,9 @@ Leave **All settings → Picture → Capture method** on **Automatic**. It uses 
 
 ![The Devices page: what a new device may do (Play games, Watch only or Everything) above the list of paired devices, each with its access level.](media/showcase/console-devices.webp)
 
-Once that works, raise the resolution and frame rate in the client, then turn on HDR if both the client and the streamed display support it. The stream card on **Home** shows what was negotiated. With Nightjar, turn on **Frame Warp** under its Video settings to see camera turns on the device's next screen refresh ([Frame Warp](frame-warp.md)).
+On **Home**, check the active device, negotiated format and stream health. Open **Stream details** for graphs and timing. Try a higher resolution or frame rate, then enable HDR if the client and streamed display support it. With Nightjar, try [Frame Warp](frame-warp.md) to see camera turns on the device's next screen refresh.
+
+**Desktop** shares the current Windows session, including windows visible on that display. To stream isolated Windows apps while someone else uses the PC (Windows Pro, Education, or Enterprise), open **Workstations** in the console and follow the guided setup — see the [Workstation Mode guide](workstation-mode.md). **Workstations** manages [separate access settings](everyday-use.md#workstations); every device starts with no Work access.
 
 If the client does not find the host, see [discovery and pairing](troubleshooting.md#moonlight-cannot-find-or-pair-with-the-pc). If Desktop shows a black picture, see [capture and displays](troubleshooting.md#black-picture-no-display-or-wgc-fails). If pairing works but launching is refused, check that the device is enabled and has **List apps**, **View streams** and **Launch apps** under **Devices**.
 
@@ -152,6 +156,6 @@ If you play on the host PC itself, install between gaming sessions. **Install wh
 - **From Butterpollo.** Rubylight was called Butterpollo up to 2.0.0-rc.29, and releases up to 2.0.1 also carried a `butterpollo-setup-<version>.exe`. Upgrading renames what Windows shows (the Start menu, Apps, the service's display name and the firewall rule) and keeps everything else: the install folder, the `ApolloService` service (`RubylightService` only [alongside another host](#keep-another-host-and-install-alongside)), the profile folders and file names such as `butterpollo.exe`. The launcher is **Start Rubylight.exe**, which replaces **Start Butterpollo.exe**.
 - **Another host's profile.** If setup cannot tell which profile to import, or Rubylight already has settings next to another host's profile, settle that before removing either host. Imports keep recognised files and unknown fields; old logs and oversized or linked optional files can be skipped, so keep the original backup.
 - **Check the result.** The console opens, existing clients connect, apps and covers appear, and display and controller settings still apply. Restart Playnite if its plugin was updated. If an update fails, keep the `.staging` folder in the Rubylight folder (it holds the update's backup) and the profile's `update-result.json`. Installer downgrades are refused.
-- **Uninstalling.** A normal uninstall keeps the profile and the drivers. A factory reset (`--factory-reset` in a quiet uninstall) deletes the profile, and `--remove-drivers` removes the virtual display and gamepad drivers. usbip-win2 stays installed; remove it in Windows Settings if nothing else uses it.
+- **Uninstalling.** A normal uninstall keeps the profile and the drivers, Rubylight's own included. A factory reset (`--factory-reset` in a quiet uninstall) deletes the whole data folder (`%PROGRAMDATA%\Butterpollo`), settings, paired devices, logs, clips, backups and Nucleus user copies included, plus any `.untrusted-*` copies setup moved aside beside it. `--remove-drivers` removes the virtual display and gamepad drivers. usbip-win2 stays installed; remove it in Windows Settings if nothing else uses it.
 
 [Features](features.md) lists everything Rubylight does, and [Performance](performance.md) how it is measured.

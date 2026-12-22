@@ -124,7 +124,7 @@ public class GameDetailOpenPlayRecoveryTest extends GameDetailOpenPlayCase {
         controller.pause();
         shadowOf(connectivity).setActiveNetworkInfo(network);
         pass(70_000);
-        Thread.sleep(200);
+        readsDone();
         pass(100);
         assertFalse(OpenPlay.armed(context));
         assertTrue(GameDetailWakeTest.Detail.played.isEmpty());
@@ -156,9 +156,9 @@ public class GameDetailOpenPlayRecoveryTest extends GameDetailOpenPlayCase {
         unknown();
         Dialog countdown = shown();
         pass(3100);
-        Thread.sleep(200);
+        readsDone();
         pass(10_000);
-        Thread.sleep(200);
+        readsDone();
         pass(10_000);
         assertTrue("no failure yet", ShadowDialog.getLatestDialog() == countdown);
         assertTrue(GameDetailWakeTest.Detail.played.isEmpty());
@@ -172,7 +172,7 @@ public class GameDetailOpenPlayRecoveryTest extends GameDetailOpenPlayCase {
         unknown();
         Dialog countdown = shown();
         pass(3100);
-        Thread.sleep(200);
+        readsDone();
         pass(44_000);
         assertTrue("within the limit", ShadowDialog.getLatestDialog() == countdown);
         pass(1_100);
@@ -188,9 +188,9 @@ public class GameDetailOpenPlayRecoveryTest extends GameDetailOpenPlayCase {
         open(true, null, null);
         Dialog countdown = shown();
         pass(3100);
-        Thread.sleep(300);
+        readsDone();
         pass(100);
-        Thread.sleep(300);
+        readsDone();
         pass(100);
         assertTrue("not read as free", GameDetailWakeTest.Detail.played.isEmpty());
         rig.transport.reply("tower", "session", ok(NativeApiFixtures.session("streaming", "other_device", ZELDA_APP, "[]")));
@@ -222,7 +222,7 @@ public class GameDetailOpenPlayRecoveryTest extends GameDetailOpenPlayCase {
         sessionThere = SESSION_FAILS;
         open(true, null, null);
         pass(3100);
-        Thread.sleep(300);
+        readsDone();
         pass(100);
         assertTrue("a failed read is not a free PC", GameDetailWakeTest.Detail.played.isEmpty());
         rig.transport.reply("tower", "session", ok(NativeApiFixtures.IDLE));
@@ -370,7 +370,7 @@ public class GameDetailOpenPlayRecoveryTest extends GameDetailOpenPlayCase {
         pass(3100);
         // Nothing is read from here on: the service is gone, so the reload stops at its first line.
         ReflectionHelpers.setField(feed, "binder", null);
-        Thread.sleep(300);
+        readsDone();
         pass(100);
         ReflectionHelpers.callInstanceMethod(screen, "stopAutoLimit");
         ReflectionHelpers.callInstanceMethod(screen, "wakeAndPlay");

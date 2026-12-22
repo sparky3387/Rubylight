@@ -325,6 +325,18 @@ impl VideoPacketizer {
         (shards * slice).saturating_sub(header_bytes)
     }
 
+    /// Rejects packetizer parameters that would divide by zero or underflow
+    /// in FEC planning, before any plan is computed.
+    fn validate_packetizer_parameters(&self) -> Result<()> {
+        if !(256..=usize::from(rubylight_protocol::video_packet::MAX_VIDEO_PACKET))
+            .contains(&self.packet_size)
+            || self.fec_percent > 100
+        {
+            bail!("invalid packetizer parameters");
+        }
+        Ok(())
+    }
+
     pub fn encode(
         &mut self,
         payload: &[u8],
@@ -702,6 +714,120 @@ impl VideoPacketizer {
         )?;
         Ok((count, next))
     }
+    /// Conventional GF(2^8) framing into contiguous [`PacketSlab`]s, matching
+    /// [`Self::conventional_blocks_planned_with_options`]. Returns
+    /// `(packet_count, next)` where `next(&mut slab)` fills the next FEC block
+    /// into the caller's slab and returns its packet count (`0` when the frame
+    /// is complete). The caller's `plan` gives every block's `(data, parity)`
+    /// counts before block 0 is built.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conventional_blocks_slab_planned_with_options<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+        idr: bool,
+        after_invalidation: bool,
+        timestamp: u32,
+        latency_us: u64,
+        plan: &ConventionalPlan,
+        options: FrameOptions,
+    ) -> Result<(usize, impl FnMut(&mut PacketSlab) -> Result<usize> + 'a)> {
+        self.validate_packetizer_parameters()?;
+        let (count, _, next) = self.frame_slab_blocks_with_options(
+            payload.into(),
+            idr,
+            after_invalidation,
+            timestamp,
+            latency_us,
+            None,
+            Some(plan.clone()),
+            options,
+        )?;
+        Ok((count, next))
+    }
+    /// [`Self::conventional_blocks_slab_planned_with_options`] computing and
+    /// returning the frame's [`ConventionalPlan`] before block 0 is built, so
+    /// callers that do not plan separately still get the block layout and
+    /// planned packet counts up front.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conventional_blocks_slab_with_options<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+        idr: bool,
+        after_invalidation: bool,
+        timestamp: u32,
+        latency_us: u64,
+        options: FrameOptions,
+    ) -> Result<(
+        usize,
+        ConventionalPlan,
+        impl FnMut(&mut PacketSlab) -> Result<usize> + 'a,
+    )> {
+        self.validate_packetizer_parameters()?;
+        let header_len = crate::pyrowave::frame_header_bytes(options.capture_start_us.is_some());
+        let plan = self.conventional_plan_for_header(payload.len(), header_len);
+        let (count, _, next) = self.frame_slab_blocks_with_options(
+            payload.into(),
+            idr,
+            after_invalidation,
+            timestamp,
+            latency_us,
+            None,
+            Some(plan.clone()),
+            options,
+        )?;
+        Ok((count, plan, next))
+    }
+    /// Pooled iterator over conventional GF(2^8) FEC blocks writing into
+    /// contiguous [`PacketSlab`]s, returning `(packet_count, plan, blocks)`.
+    /// The plan metadata is available before the first block is pulled.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conventional_blocks_slab_pooled_with_options<'a>(
+        &'a mut self,
+        payload: &'a [u8],
+        idr: bool,
+        after_invalidation: bool,
+        timestamp: u32,
+        latency_us: u64,
+        options: FrameOptions,
+        pool: Option<&'a SlabPool>,
+    ) -> Result<(
+        usize,
+        ConventionalPlan,
+        impl Iterator<Item = Result<PacketSlab>> + 'a,
+    )> {
+        self.validate_packetizer_parameters()?;
+        let header_len = crate::pyrowave::frame_header_bytes(options.capture_start_us.is_some());
+        let plan = self.conventional_plan_for_header(payload.len(), header_len);
+        let (count, _, mut next) = self.frame_slab_blocks_with_options(
+            payload.into(),
+            idr,
+            after_invalidation,
+            timestamp,
+            latency_us,
+            None,
+            Some(plan.clone()),
+            options,
+        )?;
+        let blocks = std::iter::from_fn(move || {
+            let mut slab = pool.map(SlabPool::take).unwrap_or_default();
+            match next(&mut slab) {
+                Ok(0) => {
+                    if let Some(pool) = pool {
+                        pool.unused(slab);
+                    }
+                    None
+                }
+                Ok(_) => Some(Ok(slab)),
+                Err(error) => {
+                    if let Some(pool) = pool {
+                        pool.give(slab);
+                    }
+                    Some(Err(error))
+                }
+            }
+        });
+        Ok((count, plan, blocks))
+    }
     #[allow(clippy::too_many_arguments)]
     fn encode_frame(
         &mut self,
@@ -797,12 +923,7 @@ impl VideoPacketizer {
         bool,
         impl FnMut(&mut PacketBlock) -> Result<usize> + 'a,
     )> {
-        if !(256..=usize::from(rubylight_protocol::video_packet::MAX_VIDEO_PACKET))
-            .contains(&self.packet_size)
-            || self.fec_percent > 100
-        {
-            bail!("invalid packetizer parameters");
-        }
+        self.validate_packetizer_parameters()?;
         let header_len = crate::pyrowave::frame_header_bytes(options.capture_start_us.is_some());
         let block_size = self.packet_size + 16;
         let slice = block_size - 32;
@@ -983,19 +1104,14 @@ impl VideoPacketizer {
         timestamp: u32,
         latency_us: u64,
         pyrowave: Option<PyrowaveFec>,
-        conventional: Option<&ConventionalPlan>,
+        conventional: Option<ConventionalPlan>,
         options: FrameOptions,
     ) -> Result<(
         usize,
         bool,
         impl FnMut(&mut PacketSlab) -> Result<usize> + 'a,
     )> {
-        if !(256..=usize::from(rubylight_protocol::video_packet::MAX_VIDEO_PACKET))
-            .contains(&self.packet_size)
-            || self.fec_percent > 100
-        {
-            bail!("invalid packetizer parameters");
-        }
+        self.validate_packetizer_parameters()?;
         let header_len = crate::pyrowave::frame_header_bytes(options.capture_start_us.is_some());
         let block_size = self.packet_size + 16;
         let slice = block_size - 32;
@@ -1253,7 +1369,10 @@ impl VideoPacketizer {
             }
             Ok(())
         };
-        if sealer.is_some() && total_packets >= 96 {
+        // When FEC is disabled (`fec == 0`), `ring` AES-GCM sealing alone is fast enough that
+        // waking the parallel pool only pays off past 192 packets; keep 96 when FEC is active.
+        let parallel_threshold = if fec == 0 { 192 } else { 96 };
+        if sealer.is_some() && total_packets >= parallel_threshold {
             let chunks = (total_packets / 64)
                 .clamp(2, parallel::concurrency())
                 .min(total_packets);
@@ -1404,7 +1523,8 @@ impl VideoPacketizer {
             }
             Ok(())
         };
-        if sealer.is_some() && total_packets >= 96 {
+        let parallel_threshold = if fec == 0 { 192 } else { 96 };
+        if sealer.is_some() && total_packets >= parallel_threshold {
             let chunks = (total_packets / 64)
                 .clamp(2, parallel::concurrency())
                 .min(total_packets);

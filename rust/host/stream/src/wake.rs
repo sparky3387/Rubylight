@@ -364,7 +364,10 @@ fn holding(h: &Host) -> (bool, bool) {
         || !sessions.pending.is_empty()
         || !sessions.teardown.is_empty();
     drop(sessions);
-    let streaming = streaming || !h.webrtc_links.is_empty() || h.controller_sessions.in_use();
+    let streaming = streaming
+        || !h.webrtc_links.is_empty()
+        || h.controller_sessions.in_use()
+        || h.workstation_busy();
     let suspended = locked(&h.current_app).is_some() || !locked(&h.monitors).is_empty();
     (streaming, suspended)
 }

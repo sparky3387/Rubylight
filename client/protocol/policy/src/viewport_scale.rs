@@ -96,7 +96,11 @@ fn user(viewport: &Viewport) -> f32 {
 }
 
 fn finite(value: f32, fallback: f32) -> f32 {
-    if value.is_finite() && value > 0.0 { value } else { fallback }
+    if value.is_finite() && value > 0.0 {
+        value
+    } else {
+        fallback
+    }
 }
 
 /// The factor on the system's density.
@@ -119,7 +123,10 @@ fn ui(viewport: &Viewport, width: f32, height: f32) -> f32 {
                 user
             } else if height > DESKTOP_UNSCALED_HEIGHT {
                 // #146: a 4K screen at the system's 100 % draws at the size 1080p has.
-                ((height / DESKTOP_FIT_HEIGHT) * 20.0).round().clamp(20.0, 60.0) / 20.0
+                ((height / DESKTOP_FIT_HEIGHT) * 20.0)
+                    .round()
+                    .clamp(20.0, 60.0)
+                    / 20.0
             } else {
                 1.0
             }
@@ -149,7 +156,11 @@ pub fn scale(viewport: &Viewport) -> Scale {
     let margin_dp = match viewport.form {
         FormFactor::Phone => 16.0,
         FormFactor::Handheld => {
-            if stage_h >= 400.0 { 24.0 } else { 16.0 }
+            if stage_h >= 400.0 {
+                24.0
+            } else {
+                16.0
+            }
         }
         FormFactor::Tv => 48.0,
         FormFactor::Desktop => {
@@ -167,7 +178,11 @@ pub fn scale(viewport: &Viewport) -> Scale {
         FormFactor::Phone => 0.62,
         FormFactor::Handheld => 0.58,
         FormFactor::Tv => {
-            if viewport.tv_compact { 0.5 } else { 0.56 }
+            if viewport.tv_compact {
+                0.5
+            } else {
+                0.56
+            }
         }
         // A tall window does not need a taller hero: about 400 dp of it.
         FormFactor::Desktop => (400.0 / stage_h).clamp(0.36, 0.56),
@@ -184,7 +199,11 @@ pub fn scale(viewport: &Viewport) -> Scale {
     let columns = match viewport.form {
         // A TV's grid is the reference's seven, eight where the screen lays out compact.
         FormFactor::Tv => {
-            if viewport.tv_compact { 8 } else { 7 }
+            if viewport.tv_compact {
+                8
+            } else {
+                7
+            }
         }
         _ => fit.clamp(floor, MAX_COLUMNS),
     };
@@ -211,7 +230,14 @@ mod tests {
     use super::*;
 
     fn view(form: FormFactor, width_dp: f32, height_dp: f32) -> Viewport {
-        Viewport { width_dp, height_dp, dpi: 0.0, form, user_scale_pct: 100, tv_compact: false }
+        Viewport {
+            width_dp,
+            height_dp,
+            dpi: 0.0,
+            form,
+            user_scale_pct: 100,
+            tv_compact: false,
+        }
     }
 
     /// The lines of a 1080-line picture a 48 dp target covers on a TV.
@@ -223,11 +249,20 @@ mod tests {
     #[test]
     fn a_tv_is_one_canvas_whatever_density_it_reports() {
         // 1080p at xhdpi, 4K reported as 1920x1080 dp, 720p at tvdpi, 4K at xxxhdpi.
-        for (w, h) in [(960.0, 540.0), (1920.0, 1080.0), (961.5, 540.8), (960.0, 540.0), (1280.0, 720.0)] {
+        for (w, h) in [
+            (960.0, 540.0),
+            (1920.0, 1080.0),
+            (961.5, 540.8),
+            (960.0, 540.0),
+            (1280.0, 720.0),
+        ] {
             let viewport = view(FormFactor::Tv, w, h);
             let s = scale(&viewport);
             let (stage_w, stage_h) = s.stage(&viewport);
-            assert!((stage_w - 960.0).abs() < 2.0 && (stage_h - 540.0).abs() < 2.0, "{w}x{h}: {stage_w}x{stage_h}");
+            assert!(
+                (stage_w - 960.0).abs() < 2.0 && (stage_h - 540.0).abs() < 2.0,
+                "{w}x{h}: {stage_w}x{stage_h}"
+            );
             assert_eq!(s.margin_dp, 48.0, "overscan-safe");
             assert_eq!(s.columns, 7);
             assert!((tv_target_lines(&viewport) - 96.0).abs() < 0.5);
@@ -238,13 +273,29 @@ mod tests {
     fn a_tv_target_never_drops_under_72_lines_of_1080() {
         for pct in [50, 75, 85, 100, 115, 150] {
             for compact in [false, true] {
-                for (w, h) in [(960.0, 540.0), (1920.0, 1080.0), (1280.0, 720.0), (1280.0, 540.0)] {
-                    let viewport = Viewport { user_scale_pct: pct, tv_compact: compact, ..view(FormFactor::Tv, w, h) };
-                    assert!(tv_target_lines(&viewport) >= 72.0 - 0.01, "{pct}% compact={compact} {w}x{h}: {}", tv_target_lines(&viewport));
+                for (w, h) in [
+                    (960.0, 540.0),
+                    (1920.0, 1080.0),
+                    (1280.0, 720.0),
+                    (1280.0, 540.0),
+                ] {
+                    let viewport = Viewport {
+                        user_scale_pct: pct,
+                        tv_compact: compact,
+                        ..view(FormFactor::Tv, w, h)
+                    };
+                    assert!(
+                        tv_target_lines(&viewport) >= 72.0 - 0.01,
+                        "{pct}% compact={compact} {w}x{h}: {}",
+                        tv_target_lines(&viewport)
+                    );
                 }
             }
         }
-        let compact = scale(&Viewport { tv_compact: true, ..view(FormFactor::Tv, 960.0, 540.0) });
+        let compact = scale(&Viewport {
+            tv_compact: true,
+            ..view(FormFactor::Tv, 960.0, 540.0)
+        });
         assert!((compact.ui - TV_COMPACT).abs() < 1e-6);
         assert_eq!(compact.columns, 8);
     }
@@ -253,10 +304,25 @@ mod tests {
     fn a_target_is_48_system_dp_or_more_under_every_hand() {
         for form in [FormFactor::Phone, FormFactor::Handheld, FormFactor::Desktop] {
             for pct in [50, 75, 85, 100, 125, 200] {
-                for (w, h) in [(360.0, 640.0), (640.0, 360.0), (853.0, 480.0), (1280.0, 720.0), (1280.0, 800.0), (3840.0, 2160.0), (5120.0, 1440.0)] {
-                    let viewport = Viewport { user_scale_pct: pct, ..view(form, w, h) };
+                for (w, h) in [
+                    (360.0, 640.0),
+                    (640.0, 360.0),
+                    (853.0, 480.0),
+                    (1280.0, 720.0),
+                    (1280.0, 800.0),
+                    (3840.0, 2160.0),
+                    (5120.0, 1440.0),
+                ] {
+                    let viewport = Viewport {
+                        user_scale_pct: pct,
+                        ..view(form, w, h)
+                    };
                     let s = scale(&viewport);
-                    assert!(s.touch_min_system_dp() >= TOUCH_MIN_DP - 0.01, "{form:?} {pct}% {w}x{h}: {}", s.touch_min_system_dp());
+                    assert!(
+                        s.touch_min_system_dp() >= TOUCH_MIN_DP - 0.01,
+                        "{form:?} {pct}% {w}x{h}: {}",
+                        s.touch_min_system_dp()
+                    );
                 }
             }
         }
@@ -289,21 +355,39 @@ mod tests {
             assert_eq!(s.ui, 1.0);
         }
         assert!(scale(&view(FormFactor::Phone, 320.0, 640.0)).type_scale < 1.0);
-        assert_eq!(scale(&view(FormFactor::Phone, 673.0, 841.0)).columns, 5, "an unfolded pane");
+        assert_eq!(
+            scale(&view(FormFactor::Phone, 673.0, 841.0)).columns,
+            5,
+            "an unfolded pane"
+        );
     }
 
     #[test]
     fn a_desktop_at_its_default_size_fits_an_unscaled_4k_screen() {
         assert_eq!(scale(&view(FormFactor::Desktop, 1280.0, 800.0)).ui, 1.0);
         assert_eq!(scale(&view(FormFactor::Desktop, 1920.0, 1080.0)).ui, 1.0);
-        assert_eq!(scale(&view(FormFactor::Desktop, 2560.0, 1440.0)).ui, 1.0, "a 1440p monitor is not a TV");
+        assert_eq!(
+            scale(&view(FormFactor::Desktop, 2560.0, 1440.0)).ui,
+            1.0,
+            "a 1440p monitor is not a TV"
+        );
         assert_eq!(scale(&view(FormFactor::Desktop, 2560.0, 1600.0)).ui, 1.0);
-        assert_eq!(scale(&view(FormFactor::Desktop, 3840.0, 2160.0)).ui, 2.0, "#146");
+        assert_eq!(
+            scale(&view(FormFactor::Desktop, 3840.0, 2160.0)).ui,
+            2.0,
+            "#146"
+        );
         assert_eq!(scale(&view(FormFactor::Desktop, 5120.0, 2880.0)).ui, 2.65);
         // The user's own size is exact, on any screen.
-        let own = Viewport { user_scale_pct: 150, ..view(FormFactor::Desktop, 3840.0, 2160.0) };
+        let own = Viewport {
+            user_scale_pct: 150,
+            ..view(FormFactor::Desktop, 3840.0, 2160.0)
+        };
         assert_eq!(scale(&own).ui, 1.5);
-        let small = Viewport { user_scale_pct: 85, ..view(FormFactor::Desktop, 1280.0, 800.0) };
+        let small = Viewport {
+            user_scale_pct: 85,
+            ..view(FormFactor::Desktop, 1280.0, 800.0)
+        };
         assert_eq!(scale(&small).ui, 0.85);
     }
 
@@ -326,8 +410,16 @@ mod tests {
     #[test]
     fn nonsense_from_the_system_still_gives_a_layout() {
         for (w, h) in [(0.0, 0.0), (f32::NAN, 500.0), (-10.0, f32::INFINITY)] {
-            for form in [FormFactor::Phone, FormFactor::Handheld, FormFactor::Tv, FormFactor::Desktop] {
-                let s = scale(&Viewport { user_scale_pct: 0, ..view(form, w, h) });
+            for form in [
+                FormFactor::Phone,
+                FormFactor::Handheld,
+                FormFactor::Tv,
+                FormFactor::Desktop,
+            ] {
+                let s = scale(&Viewport {
+                    user_scale_pct: 0,
+                    ..view(form, w, h)
+                });
                 assert!(s.ui.is_finite() && s.ui > 0.0);
                 assert!(s.columns >= 1 && s.columns <= MAX_COLUMNS);
                 assert!(s.text_max_width_dp >= 240.0);

@@ -62,11 +62,13 @@ impl StreamPreparation {
         let explicit = butterpollo_media_policy::framegen::limiter_mode(config)
             == butterpollo_media_policy::framegen::LimiterMode::Always;
         let framegen = self.display.framegen.lock().unwrap().clone();
-        if let Some(message) = self._limiter.warning(&framegen, explicit) {
-            warnings.set("display_limiter", message);
-        } else {
-            warnings.clear("display_limiter");
-        }
+        crate::runtime::with_limiter_warning_lock(|| {
+            if let Some(message) = self._limiter.warning(&framegen, explicit) {
+                warnings.set("display_limiter", message);
+            } else {
+                warnings.clear("display_limiter");
+            }
+        });
     }
 }
 
@@ -82,11 +84,11 @@ impl Drop for StreamPreparation {
             debug_assert_eq!(prev_active == 1, detach.capture_chosen_preferences);
             debug_assert_eq!(prev_active.saturating_sub(1), detach.phase.active_streams());
             if detach.capture_chosen_preferences {
-                prepared.keep_chosen_layout();
-                prepared.keep_chosen_resolution();
-                prepared.keep_chosen_scale();
-                if self.display.clears_override_on_drop.load(Ordering::Acquire) {
-                    self.display.clear_monitor_override();
+                prepared.keep_chosen_preferences();
+                let mut membership = self.display.override_membership.lock().unwrap();
+                membership.generation = next_override_generation(membership.generation);
+                if let Some(attached) = membership.attached.take() {
+                    attached.detach_owner();
                 }
             }
         }
@@ -94,6 +96,21 @@ impl Drop for StreamPreparation {
             retained.stream_stopped();
         }
     }
+}
+
+fn next_override_generation(current: u64) -> u64 {
+    let next = current.wrapping_add(1);
+    if next == 0 { 1 } else { next }
+}
+
+/// Tracks whether this `Ready` participates as an active owner of its bound
+/// [`MonitorOverride`] so shared scopes clear only when the last active owner leaves.
+struct OverrideMembership {
+    is_owner: bool,
+    attached: Option<Arc<MonitorOverride>>,
+    /// Monotonic non-zero token bumped on detach, resume, and rebind so an in-flight
+    /// monitor switch from an earlier session cannot cross a disconnect/resume boundary.
+    generation: u64,
 }
 
 /// A game may keep its display across transport disconnects. The heartbeat
@@ -107,8 +124,15 @@ pub struct Ready {
     /// Effective refresh rate in millihertz (initialized from `mode.2` and updated by `retime`
     /// so subsequent `/resume` calls match a retimed display without retiming again).
     effective_rate: std::sync::atomic::AtomicU32,
+    /// Stream refresh rate (millihertz) that `framegen` / the RTSS limiter was resolved for.
+    /// Checked in [`Self::matches`] so a reconnect whose `/resume` rate differed from the
+    /// retained display's `effective_rate` never skips reconciling the limiter.
+    framegen_rate: std::sync::atomic::AtomicU32,
+    /// Per-display generation token for asynchronous live FPS retiming.
+    live_retime_gen: AtomicU64,
     display_hdr: Option<bool>,
     virtual_mode: bool,
+    headless_fallback: bool,
     client_display: Option<HostDisplay>,
     virtual_layout: Option<String>,
     pub(super) exclusive_layout: bool,
@@ -119,9 +143,9 @@ pub struct Ready {
     /// One game window's stream (`Ready::window`): never kept for a
     /// reconnect, whose launch prepares and checks the window again.
     game_window: bool,
-    /// Whether detaching this display's last transport clears its shared monitor override
-    /// (`true` for owners, `false` for joined guests sharing the owner's override slot).
-    clears_override_on_drop: AtomicBool,
+    /// Whether this `Ready` owns an active slot on its bound [`MonitorOverride`]
+    /// (`is_owner = true` for primary/shared owners, `false` for joined non-owners/guests).
+    override_membership: Mutex<OverrideMembership>,
     /// The launch's policy, or the stream request's once `retime` raised it.
     pub(super) framegen: Mutex<Policy>,
     mode_report: ModeReport,
@@ -139,6 +163,7 @@ impl Ready {
         let mode = prepared.mode;
         let display_hdr = prepared.display_hdr;
         let virtual_mode = prepared.virtual_mode;
+        let headless_fallback = prepared.headless_fallback;
         let client_display = prepared.client_display;
         let virtual_layout = prepared.virtual_layout.clone();
         let exclusive_layout = prepared
@@ -214,20 +239,30 @@ impl Ready {
         if let Some(retained) = &retained {
             retained.stream_started();
         }
+        let initial_override = target.override_state();
+        initial_override.attach_owner(false);
+        let override_membership = Mutex::new(OverrideMembership {
+            is_owner: true,
+            attached: Some(initial_override),
+            generation: 1,
+        });
         let display = Arc::new(Self {
             _state: state,
             target,
             mode,
             effective_rate: std::sync::atomic::AtomicU32::new(mode.2),
+            framegen_rate: std::sync::atomic::AtomicU32::new(mode.2),
+            live_retime_gen: AtomicU64::new(0),
             display_hdr,
             virtual_mode,
+            headless_fallback,
             client_display,
             virtual_layout,
             exclusive_layout,
             identity,
             joined,
             game_window: false,
-            clears_override_on_drop: AtomicBool::new(true),
+            override_membership,
             framegen: Mutex::new(framegen),
             mode_report,
             turned,
@@ -298,20 +333,30 @@ impl Ready {
                 }
             })?;
         let mode = stream_mode(stream);
+        let initial_override = target.override_state();
+        initial_override.attach_owner(false);
+        let override_membership = Mutex::new(OverrideMembership {
+            is_owner: true,
+            attached: Some(initial_override),
+            generation: 1,
+        });
         let display = Arc::new(Self {
             _state: Arc::new(Mutex::new(prepared)),
             target,
             mode,
             effective_rate: std::sync::atomic::AtomicU32::new(mode.2),
+            framegen_rate: std::sync::atomic::AtomicU32::new(mode.2),
+            live_retime_gen: AtomicU64::new(0),
             display_hdr,
             virtual_mode: false,
+            headless_fallback: false,
             client_display: None,
             virtual_layout: None,
             exclusive_layout: false,
             identity: None,
             joined: false,
             game_window: true,
-            clears_override_on_drop: AtomicBool::new(true),
+            override_membership,
             framegen: Mutex::new(framegen),
             mode_report,
             turned: Arc::new(Mutex::new(None)),
@@ -359,12 +404,18 @@ impl Ready {
                         prepared.put_scale_back()
                     },
                 )?;
-                if self.clears_override_on_drop.load(Ordering::Acquire) {
-                    self.target.set_monitor_override(None);
+                let prev_active = self.active.fetch_add(1, Ordering::AcqRel);
+                prepared.machine.attach_stream();
+                if prev_active == 0 {
+                    let mut membership = self.override_membership.lock().unwrap();
+                    membership.generation = next_override_generation(membership.generation);
+                    if membership.is_owner && membership.attached.is_none() {
+                        let current = self.target.override_state();
+                        current.attach_owner(true);
+                        membership.attached = Some(current);
+                    }
                 }
                 self.target.publish(prepared.capture_target());
-                self.active.fetch_add(1, Ordering::AcqRel);
-                prepared.machine.attach_stream();
                 Ok(())
             })
         })?;
@@ -421,6 +472,26 @@ impl Ready {
         self.mode_report.publish(actual);
     }
 
+    /// Like [`Self::follow_settings`], but preserves a retained display's exact
+    /// fractional `effective_rate` (e.g. `59.940` Hz) when `/resume` only carries
+    /// the rounded integer rate (`60` fps), so `resume()` does not briefly
+    /// reacquire RTSS at `60.000` before RTSP `ANNOUNCE` confirms `59.940`.
+    pub fn follow_resume_settings(
+        &self,
+        app: Option<&butterpollo_session::state::App>,
+        launch: &Launch,
+        stream: &Negotiated,
+        config: &Config,
+    ) -> Result<()> {
+        let effective = self.effective_rate.load(Ordering::Acquire);
+        if keeps_fractional_launch_rate(effective, stream) {
+            let mut preserved = stream.clone();
+            preserved.rate_millihz = effective;
+            return self.follow_settings(app, launch, &preserved, config);
+        }
+        self.follow_settings(app, launch, stream, config)
+    }
+
     pub fn follow_settings(
         &self,
         app: Option<&butterpollo_session::state::App>,
@@ -434,6 +505,8 @@ impl Ready {
         let mut prepared = self._state.lock().unwrap();
         prepared.framegen = framegen.clone();
         *self.framegen.lock().unwrap() = framegen;
+        self.framegen_rate
+            .store(stream.fps_millihz(), Ordering::Release);
         prepared.machine.hold_layout_while_paused = holds_layout_while_paused(
             config,
             prepared
@@ -488,7 +561,9 @@ impl Ready {
             self.mode.3,
             self.mode.4,
         );
-        mode == stream_mode(stream) && self.matches_display_hdr(stream, config)
+        mode == stream_mode(stream)
+            && self.framegen_rate.load(Ordering::Acquire) == stream.fps_millihz()
+            && self.matches_display_hdr(stream, config)
     }
 
     pub fn resumes(&self, stream: &Negotiated, config: &Config) -> bool {
@@ -506,6 +581,18 @@ impl Ready {
 
     pub fn shows(&self, game: Option<&str>) -> bool {
         display_shows_game(self.identity.as_deref(), game)
+    }
+
+    pub fn display_identity(&self) -> Option<&str> {
+        self.identity.as_deref()
+    }
+
+    pub fn is_joined(&self) -> bool {
+        self.joined
+    }
+
+    pub fn is_headless_fallback(&self) -> bool {
+        self.headless_fallback
     }
 
     pub fn output(&self) -> String {
@@ -544,18 +631,208 @@ impl Ready {
         self.target.set_monitor_override(display)
     }
 
-    pub fn clear_monitor_override(&self) -> bool {
-        self.target.set_monitor_override(None)
+    /// Returns the current non-zero ownership generation when this `Ready` is actively
+    /// attached as an owner of its bound [`MonitorOverride`].
+    pub fn monitor_override_generation(&self) -> Option<u64> {
+        let membership = self.override_membership.lock().unwrap();
+        membership
+            .attached
+            .is_some()
+            .then_some(membership.generation)
+    }
+
+    /// Atomically executes a live monitor switch transaction for `expected_generation`:
+    /// serializes against all concurrent switches targeting the same shared [`MonitorOverride`],
+    /// verifies ownership and `still_active()` under the membership lock, updates the override,
+    /// reads the resulting [`Self::output`], and invokes `publish(output, changed)` before
+    /// releasing the per-target transaction lock.
+    ///
+    /// Returns `None` if this owner disconnected, stopped, or was resumed by a newer session so
+    /// an in-flight switch cannot cross a disconnect/resume boundary or publish stale outputs
+    /// out of order.
+    pub fn commit_monitor_override_if_owned<R>(
+        &self,
+        expected_generation: u64,
+        display: Option<String>,
+        mut still_active: impl FnMut() -> bool,
+        publish: impl FnOnce(String, bool) -> R,
+    ) -> Option<R> {
+        if expected_generation == 0 {
+            return None;
+        }
+        let attached = {
+            let membership = self.override_membership.lock().unwrap();
+            if membership.generation != expected_generation {
+                return None;
+            }
+            membership.attached.clone()?
+        };
+        let tx_lock = switch_transaction_lock(&attached);
+        let _tx = tx_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (changed, output) = {
+            let membership = self.override_membership.lock().unwrap();
+            if membership.generation != expected_generation || !still_active() {
+                return None;
+            }
+            let current = membership.attached.as_ref()?;
+            if !Arc::ptr_eq(current, &attached) {
+                return None;
+            }
+            let changed = current.set_if_owned(display)?;
+            let output = self.output();
+            (changed, output)
+        };
+        if !still_active() {
+            return None;
+        }
+        Some(publish(output, changed))
+    }
+
+    /// Sets or clears the live monitor override only while this `Ready` still holds the
+    /// exact `expected_generation` ownership token and `still_active()` holds under the
+    /// membership lock. Serializes on the shared display target's transaction lock so it
+    /// cannot interleave with an in-flight [`Self::commit_monitor_override_if_owned`] call.
+    pub fn set_monitor_override_if_owned(
+        &self,
+        expected_generation: u64,
+        display: Option<String>,
+        still_active: impl FnOnce() -> bool,
+    ) -> Option<bool> {
+        let mut still_active = Some(still_active);
+        self.commit_monitor_override_if_owned(
+            expected_generation,
+            display,
+            || still_active.take().is_none_or(|f| f()),
+            |_, changed| changed,
+        )
+    }
+
+    /// Serializes a full live monitor switch transaction for `s` targeting `selected`:
+    /// validates ownership, updates the shared [`MonitorOverride`], reads the resolved
+    /// [`Self::output`], and publishes the new target to `s` and all bound followers before
+    /// releasing the per-target transaction lock.
+    ///
+    /// Returns `Some((resolved_output, changed))` on success, or `None` if `s` stopped or lost
+    /// display ownership.
+    pub fn apply_monitor_switch(
+        &self,
+        h: &Shared,
+        s: &Arc<crate::state::Session>,
+        selected: &str,
+    ) -> Option<(String, bool)> {
+        let expected_gen = s.monitor_switch_generation.load(Ordering::Acquire);
+        let prepared_display = self.prepared_display_target().0;
+        let next_override = butterpollo_media_policy::monitor_switch::override_for_selection(
+            selected,
+            &prepared_display,
+        );
+        self.commit_monitor_override_if_owned(
+            expected_gen,
+            next_override,
+            || !s.stopping() && s.monitor_switch_generation.load(Ordering::Acquire) == expected_gen,
+            |output, changed| {
+                Self::publish_monitor_switch_outputs(h, s, &output, selected);
+                (output, changed)
+            },
+        )
+    }
+
+    /// Publishes a resolved monitor switch output and cursor target to `s` and any active
+    /// follower sessions sharing its switch scope (or legacy guest sessions following the
+    /// owner's game).
+    pub fn publish_monitor_switch_outputs(
+        h: &Shared,
+        s: &Arc<crate::state::Session>,
+        target_output: &str,
+        cursor_display: &str,
+    ) {
+        *s.output
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = target_output.to_owned();
+        s.client_cursor.follow_output(cursor_display);
+        let scope = s
+            .switch_scope
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let legacy_guest_fallback = scope.is_none() && owns_guest_game(h, s);
+        let followers: Vec<Arc<crate::state::Session>> = if scope.is_some() || legacy_guest_fallback
+        {
+            h.sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active
+                .values()
+                .filter(|other| {
+                    other.launch.id != s.launch.id
+                        && !other.stopping()
+                        && match &scope {
+                            Some(scope) => {
+                                other
+                                    .switch_scope
+                                    .read()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .as_deref()
+                                    == Some(scope)
+                            }
+                            None => other.launch.guest().is_some(),
+                        }
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+        for follower in followers {
+            *follower
+                .output
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = target_output.to_owned();
+            follower.client_cursor.follow_output(cursor_display);
+        }
     }
 
     pub fn clear_monitor_override_if(&self, expected: &str) -> bool {
         self.target.clear_monitor_override_if(expected)
     }
 
-    pub fn bind_monitor_override(&self, shared: Arc<MonitorOverride>, clears_on_drop: bool) {
-        self.clears_override_on_drop
-            .store(clears_on_drop, Ordering::Release);
-        self.target.bind_monitor_override(shared);
+    pub fn bind_monitor_override(
+        &self,
+        shared: Arc<MonitorOverride>,
+        is_owner: bool,
+    ) -> Option<u64> {
+        let mut membership = self.override_membership.lock().unwrap();
+        if membership
+            .attached
+            .as_ref()
+            .is_some_and(|prev| Arc::ptr_eq(prev, &shared))
+        {
+            membership.is_owner = is_owner;
+            if !is_owner && let Some(prev) = membership.attached.take() {
+                membership.generation = next_override_generation(membership.generation);
+                prev.detach_owner();
+            }
+            return membership
+                .attached
+                .is_some()
+                .then_some(membership.generation);
+        }
+        if let Some(prev) = membership.attached.take() {
+            prev.detach_owner();
+        }
+        self.target.bind_monitor_override(shared.clone());
+        membership.is_owner = is_owner;
+        membership.generation = next_override_generation(membership.generation);
+        if is_owner && self.active.load(Ordering::Acquire) > 0 {
+            shared.attach_owner(false);
+            membership.attached = Some(shared);
+        }
+        membership
+            .attached
+            .is_some()
+            .then_some(membership.generation)
     }
 
     pub fn has_monitor_override(&self) -> bool {
@@ -566,12 +843,66 @@ impl Ready {
         self.target.revision()
     }
 
+    pub(crate) fn target_revision_watch(
+        &self,
+    ) -> (Arc<AtomicU64>, u64, std::sync::Weak<MonitorOverride>) {
+        self.target.revision_watch()
+    }
+
     pub fn show_app_window(&self, window: Option<String>) -> bool {
         self.target.show_window(window)
     }
 
     pub fn capture(&self) -> String {
         self.framegen.lock().unwrap().capture.clone()
+    }
+
+    pub fn framegen(&self) -> Policy {
+        self.framegen.lock().unwrap().clone()
+    }
+
+    pub fn next_live_retime_gen(&self) -> u64 {
+        self.live_retime_gen.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn live_retime_gen(&self) -> u64 {
+        self.live_retime_gen.load(Ordering::Acquire)
+    }
+
+    /// Retime this stream's exclusively owned virtual display in place during a
+    /// live FPS change, going through the virtual display lease so missing
+    /// driver modes are offered, `VirtualDisplay` mode state stays synchronized,
+    /// actual current dimensions are preserved, and shared leases are never lowered.
+    pub fn retime_virtual_live(
+        &self,
+        rate: Rate,
+        stream_rate: u32,
+        requested_hdr: Option<bool>,
+    ) -> Option<u32> {
+        if self.has_monitor_override() || self.active.load(Ordering::Acquire) > 1 {
+            return None;
+        }
+        let prepared = self._state.lock().unwrap();
+        if prepared.joined || !prepared.virtual_mode {
+            return None;
+        }
+        let guard = prepared.display.as_ref()?;
+        if !guard.is_virtual() {
+            return None;
+        }
+        let (width, height) = guard
+            .virtual_current_mode()
+            .map_or(prepared.recovery_dimensions, |(w, h, _)| (w, h));
+        let applied = guard.retime_virtual_rate(rate);
+        prepared.mode_report.retime(
+            (Some((width, height)), Some(rate.0), requested_hdr),
+            stream_rate,
+        );
+        prepared.mode_report.publish(applied_mode(&prepared.output));
+        if applied.is_some() {
+            self.effective_rate.store(stream_rate, Ordering::Release);
+        }
+        applied
     }
 }
 
@@ -911,10 +1242,24 @@ impl CaptureTarget {
             .load(Ordering::Acquire)
             .wrapping_add(self.override_state().revision())
     }
+    pub(super) fn revision_watch(&self) -> (Arc<AtomicU64>, u64, std::sync::Weak<MonitorOverride>) {
+        let ov = self.monitor_override.lock().unwrap().clone();
+        let rev = self.revision.load(Ordering::Acquire);
+        (self.revision.clone(), rev, Arc::downgrade(&ov))
+    }
 }
 
 impl Drop for Ready {
     fn drop(&mut self) {
+        if let Some(attached) = self
+            .override_membership
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .attached
+            .take()
+        {
+            attached.detach_owner();
+        }
         self.stop.store(true, Ordering::Release);
         if let Some(worker) = self.worker.take() {
             worker.thread().unpark();
@@ -952,6 +1297,25 @@ pub(super) fn refines_integer_launch_rate(launch_rate: u32, stream: &Negotiated)
         && stream_rate.saturating_add(500) / 1000 == launch_rate / 1000
 }
 
+/// Whether `retime` may lower an exclusively owned virtual display's refresh
+/// from `current_display_mhz` to `target_display_mhz` during integer-to-fractional
+/// RTSP refinement (e.g. `120_000 -> 119_880`, `60_000 -> 59_940`, `240_000 -> 239_760`).
+/// Preserves faster retained displays, fixed 480 Hz / VRR modes, and explicit
+/// per-device display overrides.
+pub(super) fn should_retime_virtual_downward(
+    launch_rate: u32,
+    stream: &Negotiated,
+    device_mode_override: bool,
+    current_display_mhz: u32,
+    target_display_mhz: u32,
+) -> bool {
+    !device_mode_override
+        && refines_integer_launch_rate(launch_rate, stream)
+        && target_display_mhz < current_display_mhz
+        && current_display_mhz.is_multiple_of(1000)
+        && target_display_mhz.saturating_add(500) / 1000 == current_display_mhz / 1000
+}
+
 pub fn retime(
     preparation: StreamPreparation,
     h: &Shared,
@@ -968,7 +1332,9 @@ pub fn retime(
         );
         return Ok(Err(preparation));
     }
-    if keeps_fractional_launch_rate(launch_rate, stream) {
+    if keeps_fractional_launch_rate(launch_rate, stream)
+        && display.framegen_rate.load(Ordering::Acquire) == launch_rate
+    {
         return Ok(Ok(preparation));
     }
     let (virtual_mode, joined) = {
@@ -989,7 +1355,11 @@ pub fn retime(
         {
             return Ok(Raise::NotOwned);
         }
-        let (display_width, display_height) = prepared.recovery_dimensions;
+        let (display_width, display_height) = prepared
+            .display
+            .as_ref()
+            .and_then(Guard::virtual_current_mode)
+            .map_or(prepared.recovery_dimensions, |(w, h, _)| (w, h));
         let request = butterpollo_media_policy::display_policy::display_request_rate(
             config,
             display_width,
@@ -1010,14 +1380,43 @@ pub fn retime(
             let Some(guard) = &prepared.display else {
                 return Ok(Raise::NotOwned);
             };
-            let Some(applied) = guard.raise_virtual_rate(rate) else {
+            let allow_downward = !display.has_monitor_override()
+                && display.active.load(Ordering::Acquire) <= 1
+                && guard.virtual_current_mode().is_some_and(|(_, _, current)| {
+                    should_retime_virtual_downward(
+                        launch_rate,
+                        stream,
+                        device_mode.is_some(),
+                        current,
+                        rate.0,
+                    )
+                });
+            let result = if allow_downward {
+                guard.retime_virtual_rate(rate)
+            } else {
+                guard.raise_virtual_rate(rate)
+            };
+            let Some(applied) = result else {
+                prepared.mode_report.retime(
+                    (
+                        Some((display_width, display_height)),
+                        Some(rate.0),
+                        request.hdr,
+                    ),
+                    stream.fps_millihz(),
+                );
+                prepared.mode_report.publish(applied_mode(&prepared.output));
+                if refines_integer_launch_rate(launch_rate, stream) {
+                    prepared.framegen = framegen.clone();
+                }
                 return Ok(Raise::Refused(rate));
             };
+            let reported_rate = if allow_downward { rate.0 } else { applied };
             (
                 applied,
                 (
                     Some((display_width, display_height)),
-                    Some(applied),
+                    Some(reported_rate),
                     request.hdr,
                 ),
             )
@@ -1056,6 +1455,22 @@ pub fn retime(
             );
             return Ok(Err(preparation));
         }
+        Raise::Refused(rate) if refines_integer_launch_rate(launch_rate, stream) => {
+            // Keep the virtual display at its launch refresh when Windows refuses
+            // the fractional refinement, but still align the frame limiter to the
+            // negotiated stream rate so RTSS does not stay stuck at integer 60/120.
+            tracing::warn!(
+                client = %launch.client.name,
+                launch_millihz = launch_rate,
+                stream_millihz = stream.fps_millihz(),
+                wanted = %rate,
+                "the virtual display could not be retimed to the stream's fractional rate; keeping its current refresh while the frame limiter follows the negotiated rate"
+            );
+            display
+                .effective_rate
+                .store(stream.fps_millihz(), Ordering::Release);
+            applied_mode(&display.output()).map_or(launch_rate, |m| m.2)
+        }
         Raise::Refused(rate) => {
             tracing::warn!(
                 client = %launch.client.name,
@@ -1077,6 +1492,9 @@ pub fn retime(
         "the stream asks for another rate than its launch; the display and the frame limiter follow it"
     );
     *display.framegen.lock().unwrap() = framegen.clone();
+    display
+        .framegen_rate
+        .store(stream.fps_millihz(), Ordering::Release);
     {
         let mut prepared = display._state.lock().unwrap();
         display.active.fetch_add(1, Ordering::AcqRel);
@@ -1095,12 +1513,202 @@ pub fn retime(
             {
                 let mut prepared = display._state.lock().unwrap();
                 display.active.fetch_sub(1, Ordering::AcqRel);
-                let _ = prepared.machine.detach_stream();
+                let detach = prepared.machine.detach_stream();
+                if detach.capture_chosen_preferences {
+                    let mut membership = display.override_membership.lock().unwrap();
+                    membership.generation = next_override_generation(membership.generation);
+                    if let Some(attached) = membership.attached.take() {
+                        attached.detach_owner();
+                    }
+                }
             }
             if let Some(retained) = &display.retained {
                 retained.stream_stopped();
             }
             Err(error)
         }
+    }
+}
+
+/// Per-shared-target transaction lock so concurrent monitor switches targeting the same
+/// [`MonitorOverride`] (including multiple owners sharing a display target) serialize their
+/// override mutation, output read, and session/follower publication as one atomic unit.
+fn switch_transaction_lock(target: &Arc<MonitorOverride>) -> Arc<Mutex<()>> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, Weak};
+
+    type LockTable = Mutex<HashMap<usize, Weak<Mutex<()>>>>;
+    static LOCKS: OnceLock<LockTable> = OnceLock::new();
+    let key = Arc::as_ptr(target) as usize;
+    let mut map = LOCKS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|_, lock| lock.strong_count() > 0);
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let created = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&created));
+    created
+}
+
+fn owns_guest_game(h: &Shared, s: &crate::state::Session) -> bool {
+    if butterpollo_session::state::device_uuid(&s.launch.client.uuid) != s.launch.client.uuid {
+        return false;
+    }
+    let current = h
+        .current_app
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match current.as_ref() {
+        Some(app) => {
+            !app.background
+                && butterpollo_session::state::device_uuid(&app.owner) == s.launch.client.uuid
+        }
+        None => true,
+    }
+}
+
+#[cfg(test)]
+mod monitor_switch_tests {
+    use super::*;
+    use crate::state::Session;
+    use butterpollo_session::session::Role;
+    use std::sync::mpsc;
+
+    #[test]
+    fn concurrent_monitor_switches_serialize_override_read_and_publish_across_shared_target() {
+        let f = crate::state::test_support::Fixture::new();
+        let shared = Arc::new(MonitorOverride::default());
+        let prep_a =
+            super::super::test_support::active_output(&f.host, &Config::default(), r"\\.\DISPLAY1");
+        let prep_b =
+            super::super::test_support::active_output(&f.host, &Config::default(), r"\\.\DISPLAY1");
+        let ready_a = prep_a.display.clone();
+        let ready_b = prep_b.display.clone();
+        let gen_a = ready_a.bind_monitor_override(shared.clone(), true).unwrap();
+        let gen_b = ready_b.bind_monitor_override(shared.clone(), true).unwrap();
+
+        let published = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let ready_a_thread = ready_a.clone();
+        let pub_a = published.clone();
+        let thread_a = std::thread::spawn(move || {
+            ready_a_thread.commit_monitor_override_if_owned(
+                gen_a,
+                Some(r"\\.\DISPLAY2".into()),
+                || true,
+                |output, changed| {
+                    assert!(changed);
+                    assert_eq!(output, r"\\.\DISPLAY2");
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    pub_a.lock().unwrap().push(output);
+                },
+            )
+        });
+
+        // Wait until switch A has updated the shared override and entered its publish callback.
+        entered_rx.recv().unwrap();
+
+        // Start switch B concurrently on the second owner Ready sharing the same MonitorOverride.
+        // Because the transaction lock spans override + output read + publish, B must block until
+        // A finishes publishing DISPLAY2, preventing A-then-B from publishing B-then-A.
+        let ready_b_thread = ready_b.clone();
+        let pub_b = published.clone();
+        let (b_done_tx, b_done_rx) = mpsc::channel();
+        let thread_b = std::thread::spawn(move || {
+            let res = ready_b_thread.commit_monitor_override_if_owned(
+                gen_b,
+                Some(r"\\.\DISPLAY3".into()),
+                || true,
+                |output, changed| {
+                    assert!(changed);
+                    assert_eq!(output, r"\\.\DISPLAY3");
+                    pub_b.lock().unwrap().push(output);
+                },
+            );
+            let _ = b_done_tx.send(());
+            res
+        });
+
+        assert!(
+            b_done_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "concurrent switch B must wait until switch A finishes publishing"
+        );
+        assert_eq!(
+            ready_a.output(),
+            r"\\.\DISPLAY2",
+            "override must stay on DISPLAY2 while switch A holds the transaction"
+        );
+
+        release_tx.send(()).unwrap();
+        assert!(thread_a.join().unwrap().is_some());
+        assert!(thread_b.join().unwrap().is_some());
+
+        let order = published.lock().unwrap().clone();
+        assert_eq!(
+            order,
+            vec![r"\\.\DISPLAY2".to_owned(), r"\\.\DISPLAY3".to_owned()]
+        );
+        assert_eq!(ready_a.output(), r"\\.\DISPLAY3");
+        assert_eq!(ready_b.output(), r"\\.\DISPLAY3");
+    }
+
+    #[test]
+    fn apply_monitor_switch_keeps_owner_and_follower_outputs_in_sync_under_concurrency() {
+        let f = crate::state::test_support::Fixture::new();
+        let owner_client = f.client(u32::MAX);
+        let mut guest_client = owner_client.clone();
+        guest_client.uuid = "guest-device".into();
+        let owner = f.session(owner_client, Role::Stream);
+
+        let mut guest_launch = f.launch(guest_client, Role::Stream);
+        guest_launch.options.insert(
+            butterpollo_session::multiclient::LAUNCH_OPTION.into(),
+            "1".into(),
+        );
+        let guest = Session::new(guest_launch.clone(), Default::default());
+        f.host
+            .sessions
+            .lock()
+            .unwrap()
+            .active
+            .insert(guest_launch.id.clone(), guest.clone());
+
+        let shared = Arc::new(MonitorOverride::default());
+        let prep =
+            super::super::test_support::active_output(&f.host, &Config::default(), r"\\.\DISPLAY1");
+        let ready = prep.display.clone();
+        let owner_gen = ready.bind_monitor_override(shared, true).unwrap();
+        owner
+            .monitor_switch_generation
+            .store(owner_gen, Ordering::Release);
+        *owner.output.write().unwrap() = r"\\.\DISPLAY1".into();
+        *guest.output.write().unwrap() = r"\\.\DISPLAY1".into();
+
+        let targets = [r"\\.\DISPLAY1", r"\\.\DISPLAY2", r"\\.\DISPLAY3"];
+        let mut handles = Vec::new();
+        for worker in 0..4usize {
+            let h = f.host.clone();
+            let s = owner.clone();
+            let r = ready.clone();
+            handles.push(std::thread::spawn(move || {
+                for step in 0..25usize {
+                    let target = targets[(worker + step) % targets.len()];
+                    assert!(r.apply_monitor_switch(&h, &s, target).is_some());
+                }
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let live = ready.output();
+        assert_eq!(*owner.output.read().unwrap(), live);
+        assert_eq!(*guest.output.read().unwrap(), live);
     }
 }

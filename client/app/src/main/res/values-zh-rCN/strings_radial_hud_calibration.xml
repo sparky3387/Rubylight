@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="title_gamepad_radial_wheel">长按 Start 快捷轮盘</string>
-    <string name="summary_gamepad_radial_wheel">长按 Start 打开 8 扇区快捷轮盘，快速调用控制中心、鼠标模式、键盘、HUD 切换、快捷键、麦克风/录屏及可取消断开。短按仍正常传给游戏，关闭时零额外延迟。</string>
+    <string name="summary_gamepad_radial_wheel">长按 Start 打开 8 扇区快捷轮盘，快速调用控制中心、鼠标模式、键盘、HUD 切换、截图、保存片段、麦克风静音及可取消断开。短按仍正常传给游戏，关闭时零额外延迟。</string>
     <string name="radial_wheel_control_center">控制\n中心</string>
     <string name="radial_wheel_mouse">鼠标</string>
     <string name="radial_wheel_keyboard">键盘</string>
@@ -48,4 +48,6 @@
     <string name="stick_calibration_reset_done">摇杆校准已重置</string>
     <string name="stick_calibration_left_stick">左摇杆</string>
     <string name="stick_calibration_right_stick">右摇杆</string>
+    <string name="radial_wheel_screenshot">截图</string>
+    <string name="radial_wheel_unavailable">不可用</string>
 </resources>

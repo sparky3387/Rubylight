@@ -7,11 +7,11 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
 
-use rubylight_native_api::library::{Artwork, Game, Library, Store};
 use nightjar_policy::http::{
     App, AppControl, Error, FileError, FileList, NativeCapabilities, RemoteFile, ServerInfo,
     TransferCancel, Uploaded,
 };
+use rubylight_native_api::library::{Artwork, Game, Library, Store};
 
 use super::files::FileHost;
 use super::{Launcher, Screen};
@@ -171,7 +171,7 @@ pub fn fill(hosts: &mut Hosts, launcher: &mut Launcher, ctx: &egui::Context) {
         (crate::strings::en("Close window"), "Alt+F4"),
         (crate::strings::en("Fullscreen"), "F11"),
         (crate::strings::en("Desktop"), "Win+D"),
-        ("Screenshot", "Win+PrintScreen"),
+        (crate::strings::en("Screenshot"), "Win+PrintScreen"),
     ] {
         if let Err(why) = crate::shortcuts::save(&mut launcher.shortcuts, None, name, chord) {
             eprintln!("nightjar: demo shortcut {name}: {why}");
@@ -232,8 +232,7 @@ pub fn covers(hosts: &mut Hosts, ctx: &egui::Context) {
             &image,
         );
         let ambient = crate::ambient::bake(&image);
-        Arc::make_mut(&mut pc.ambient_glow)
-            .insert(app, crate::ambient::glow_of(&ambient));
+        Arc::make_mut(&mut pc.ambient_glow).insert(app, crate::ambient::glow_of(&ambient));
         let ambient_tex = ctx.load_texture(
             format!("demo-ambient-{n}"),
             ambient,
@@ -487,7 +486,7 @@ impl FileHost for DemoFiles {
 
 mod driver;
 mod hero_art;
-pub use driver::{parse, DemoDialog, DemoMenu, Page, Step};
+pub use driver::{DemoDialog, DemoMenu, Page, Step, parse};
 
 #[cfg(test)]
 mod tests {
@@ -547,9 +546,8 @@ mod tests {
             "no default features"
         );
         assert!(
-            manifest
-                .lines()
-                .any(|line| line.trim() == r#"demo-library = ["nightjar-desktop-config/demo-library", "dep:image"]"#),
+            manifest.lines().any(|line| line.trim()
+                == r#"demo-library = ["nightjar-desktop-config/demo-library", "dep:image"]"#),
             "the feature adds only desktop-config's demo-library and image"
         );
         let workflow = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -593,12 +591,18 @@ mod tests {
             })
         );
         assert_eq!(parse("contrast on"), Ok(Step::Contrast(true)));
+        assert_eq!(parse("work-offer on"), Ok(Step::WorkOffer(true)));
+        assert_eq!(parse("work-offer off"), Ok(Step::WorkOffer(false)));
+        assert!(parse("work-offer start").is_err());
         assert_eq!(
             parse("stats C:\\s.txt"),
             Ok(Step::Stats("C:\\s.txt".into()))
         );
         assert_eq!(parse("quit"), Ok(Step::Quit));
-        assert_eq!(parse("setting renderer \"Gpu\""), Ok(Step::Setting("renderer".into(), serde_json::json!("Gpu"))));
+        assert_eq!(
+            parse("setting renderer \"Gpu\""),
+            Ok(Step::Setting("renderer".into(), serde_json::json!("Gpu")))
+        );
         assert_eq!(parse("launch"), Ok(Step::Launch));
         for bad in [
             "setting hdr",

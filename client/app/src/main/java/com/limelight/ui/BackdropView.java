@@ -343,7 +343,11 @@ public class BackdropView extends FrameLayout {
         String key = cacheKey(asked, wantedCover);
         // Every call invalidates what is in flight, also when the wanted game is the one already shown.
         int id = ++request;
-        if (key.equals(shownKey)) return;
+        if (key.equals(shownKey)) {
+            // The cover can be unchanged while separate wide art has arrived on the game page.
+            if (coverListener != null) coverListener.onCover(asked, wantedCover, false);
+            return;
+        }
         Baked cached = cache.get(key);
         if (cached != null && cached.forWidth == w && cached.forHeight == h) {
             display(key, cached, asked, wantedCover);
@@ -359,12 +363,19 @@ public class BackdropView extends FrameLayout {
             Bitmap raw = cached != null ? cached.raw : BackdropBlur.make(cover, canvas, bakeDay, bakePortrait);
             Baked made = bakeFor(raw, w, h, colors, stops, dim);
             handler.post(() -> {
-                if (made.forWidth > 0 && made.forHeight > 0
-                        && made.forWidth == getWidth() && made.forHeight == getHeight()) {
-                    cache.put(key, made);
+                int nowW = getWidth();
+                int nowH = getHeight();
+                Baked toShow = made;
+                // The view may have resized while this bake ran on the worker: rebake the fade
+                // for the current size instead of resting on the stale-size bake.
+                if (nowW > 0 && nowH > 0 && (made.forWidth != nowW || made.forHeight != nowH)) {
+                    toShow = bakeFor(made.raw, nowW, nowH, colors, stops, dim);
+                }
+                if (nowW > 0 && nowH > 0 && toShow.forWidth == nowW && toShow.forHeight == nowH) {
+                    cache.put(key, toShow);
                 }
                 // A newer request, even one still waiting out its settle time, has the say.
-                if (id == request) display(key, made, asked, cover);
+                if (id == request) display(key, toShow, asked, cover);
             });
         });
     }
@@ -417,8 +428,17 @@ public class BackdropView extends FrameLayout {
 
     /** The incoming layer becomes the resting one, and the front layer is free for the next change. */
     private void commit(Baked baked) {
-        back.setImageBitmap(baked.show);
-        shown = baked;
+        // A resize during the fade leaves the incoming bake sized for the old view
+        // (onSizeChanged skips a live transition): rebake the fade for the current size as
+        // it comes to rest.
+        Baked resting = baked;
+        int w = getWidth();
+        int h = getHeight();
+        if (w > 0 && h > 0 && (baked.forWidth != w || baked.forHeight != h)) {
+            resting = bakeFor(baked.raw, w, h, fadeColors, fadeStops, dimmed);
+        }
+        back.setImageBitmap(resting.show);
+        shown = resting;
         incoming = null;
         front.setVisibility(GONE);
         front.setImageDrawable(null);

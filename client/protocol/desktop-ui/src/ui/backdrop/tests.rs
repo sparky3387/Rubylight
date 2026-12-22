@@ -69,21 +69,40 @@ fn a_page_without_art_stands_on_the_stage_in_every_look() {
         let shapes = frame(&ctx, &mut ambient, Want::Stage, 5.0);
         let screen = ctx.content_rect();
         assert_eq!(ambient.shows, Some(Shows::Stage), "{look:?}");
-        assert_eq!(shapes.len(), 3, "{look:?}: the canvas, the stage, the page colour: {shapes:?}");
+        assert_eq!(
+            shapes.len(),
+            3,
+            "{look:?}: the canvas, the stage, the page colour: {shapes:?}"
+        );
         let Shape::Rect(canvas) = &shapes[0] else {
             panic!("{look:?}: the canvas")
         };
-        assert_eq!((canvas.rect, canvas.fill), (screen, shade::COLOR_CANVAS.get()), "{look:?}");
+        assert_eq!(
+            (canvas.rect, canvas.fill),
+            (screen, shade::COLOR_CANVAS.get()),
+            "{look:?}"
+        );
         let (Shape::Mesh(stage), Shape::Mesh(ground)) = (&shapes[1], &shapes[2]) else {
             panic!("{look:?}: two meshes")
         };
         let baked = ambient.stage.as_ref().expect("the stage is baked");
-        assert_eq!((baked.0, stage.texture_id), (look, baked.1.id()), "{look:?}");
+        assert_eq!(
+            (baked.0, stage.texture_id),
+            (look, baked.1.id()),
+            "{look:?}"
+        );
         let covers = stage.calc_bounds();
-        assert!(covers.contains_rect(screen) && covers.width() > screen.width(), "{look:?}: {covers:?}");
+        assert!(
+            covers.contains_rect(screen) && covers.width() > screen.width(),
+            "{look:?}: {covers:?}"
+        );
         assert_eq!(ground.texture_id, TextureId::default(), "{look:?}");
         let foot = ground.vertices.last().expect("the ground's foot");
-        assert_eq!((foot.pos.y, foot.color), (screen.bottom(), shade::TINT_FADE.get()), "{look:?}");
+        assert_eq!(
+            (foot.pos.y, foot.color),
+            (screen.bottom(), shade::TINT_FADE.get()),
+            "{look:?}"
+        );
     }
 }
 
@@ -103,24 +122,50 @@ fn the_stage_light_comes_from_the_top_centre_in_each_look() {
     assert!(lit[2] > lit[0] + 6.0, "cool: {lit:?}");
     assert!(lit[1] > rgb(night_canvas)[1] + 14.0, "it shows: {lit:?}");
     assert!(lit[1] < 60.0, "and stays a matte stage, no lamp: {lit:?}");
-    assert!(stage_at(&night, side)[1] < lit[1] - 6.0, "less to the sides");
-    assert!(near(stage_at(&night, middle), rgb(night_canvas), 3.5), "{:?}", stage_at(&night, middle));
+    assert!(
+        stage_at(&night, side)[1] < lit[1] - 6.0,
+        "less to the sides"
+    );
+    assert!(
+        near(stage_at(&night, middle), rgb(night_canvas), 3.5),
+        "{:?}",
+        stage_at(&night, middle)
+    );
 
     crate::theme::own_look(Look::Oled);
     let oled = stage_bake(Look::Oled);
     let faint = stage_at(&oled, top);
-    assert!(faint[1] > 3.0 && faint[1] < lit[1] * 0.6, "fainter on black: {faint:?} to {lit:?}");
-    assert!(near(stage_at(&oled, [0.5, 0.75]), [0.0; 3], 0.5), "true black below it");
-    assert!(near(stage_at(&oled, [0.02, 0.98]), [0.0; 3], 0.5), "and in its corners");
+    assert!(
+        faint[1] > 3.0 && faint[1] < lit[1] * 0.6,
+        "fainter on black: {faint:?} to {lit:?}"
+    );
+    assert!(
+        near(stage_at(&oled, [0.5, 0.75]), [0.0; 3], 0.5),
+        "true black below it"
+    );
+    assert!(
+        near(stage_at(&oled, [0.02, 0.98]), [0.0; 3], 0.5),
+        "and in its corners"
+    );
 
     crate::theme::own_look(Look::Day);
     let day = stage_bake(Look::Day);
     let page = rgb(shade::COLOR_CANVAS.get());
     assert!(page[1] > 200.0, "a light page: {page:?}");
     let lightest = stage_at(&day, top);
-    assert!(lightest[1] >= page[1] + 4.0, "lightest at the top: {lightest:?}");
-    assert!(stage_at(&day, side)[1] <= lightest[1] + 0.5, "never lighter at the sides");
-    assert!(near(stage_at(&day, middle), page, 4.0), "{:?}", stage_at(&day, middle));
+    assert!(
+        lightest[1] >= page[1] + 4.0,
+        "lightest at the top: {lightest:?}"
+    );
+    assert!(
+        stage_at(&day, side)[1] <= lightest[1] + 0.5,
+        "never lighter at the sides"
+    );
+    assert!(
+        near(stage_at(&day, middle), page, 4.0),
+        "{:?}",
+        stage_at(&day, middle)
+    );
 }
 
 /// From one page without art to the next nothing changes behind them, a stage that is kept stays,
@@ -134,11 +179,28 @@ fn the_stage_is_one_for_every_page_and_rests() {
     frame(&ctx, &mut ambient, Want::Stage, 3.0);
     frame(&ctx, &mut ambient, Want::Stage, 4.0);
     let key = ambient.key;
-    for (n, want) in [Want::Stage, Want::Keep, Want::Stage, Want::Keep].into_iter().enumerate() {
+    for (n, want) in [Want::Stage, Want::Keep, Want::Stage, Want::Keep]
+        .into_iter()
+        .enumerate()
+    {
         let shapes = frame(&ctx, &mut ambient, want, 5.0 + n as f64);
-        assert_eq!((ambient.key, shapes.len()), (key, 3), "frame {n}: the same stage, whole");
-        assert!(!ctx.has_requested_repaint(), "frame {n}: the stage at rest asks for no frame");
-        assert_eq!(painted(&ctx), Painted { along: 1.0, fading: false }, "frame {n}");
+        assert_eq!(
+            (ambient.key, shapes.len()),
+            (key, 3),
+            "frame {n}: the same stage, whole"
+        );
+        assert!(
+            !ctx.has_requested_repaint(),
+            "frame {n}: the stage at rest asks for no frame"
+        );
+        assert_eq!(
+            painted(&ctx),
+            Painted {
+                along: 1.0,
+                fading: false
+            },
+            "frame {n}"
+        );
     }
 }
 
@@ -162,9 +224,19 @@ fn another_look_bakes_the_stage_again_and_fades_to_it() {
     let night = ambient.stage.as_ref().map(|(_, texture)| texture.id());
     crate::theme::own_look(Look::Day);
     let during = frame(&ctx, &mut ambient, Want::Keep, 6.0);
-    assert_eq!(ambient.stage.as_ref().map(|(look, _)| *look), Some(Look::Day));
-    assert_ne!(ambient.stage.as_ref().map(|(_, texture)| texture.id()), night);
-    assert_eq!(during.len(), 4, "the night's stage under the day's: {during:?}");
+    assert_eq!(
+        ambient.stage.as_ref().map(|(look, _)| *look),
+        Some(Look::Day)
+    );
+    assert_ne!(
+        ambient.stage.as_ref().map(|(_, texture)| texture.id()),
+        night
+    );
+    assert_eq!(
+        during.len(),
+        4,
+        "the night's stage under the day's: {during:?}"
+    );
     assert!(ctx.has_requested_repaint(), "the fade runs");
 }
 
@@ -175,7 +247,11 @@ fn the_glow_comes_with_the_ambient_and_rests_when_it_does() {
     let mut ambient = Ambient::default();
     let a = texture(&ctx, 10);
     frame(&ctx, &mut ambient, Want::Stage, 0.0);
-    assert_eq!(ambient.glow(), Color32::TRANSPARENT, "no cover on the stage");
+    assert_eq!(
+        ambient.glow(),
+        Color32::TRANSPARENT,
+        "no cover on the stage"
+    );
     frame(&ctx, &mut ambient, Want::Stage, 5.0);
     frame(&ctx, &mut ambient, art("a", &a), 6.0);
     let midway = 6.0 + f64::from(t::MOTION_AMBIENT_MS) / 2000.0;
@@ -209,6 +285,8 @@ fn a_new_hero_cross_fades_and_then_asks_for_no_more_frames() {
     let done = 2.0 + f64::from(t::MOTION_AMBIENT_MS) / 1000.0 + 0.01;
     let after = frame(&ctx, &mut ambient, art("b", &b), done);
     assert_eq!(during.len(), after.len() + 1, "the old layer is let go");
+    ambient.renderer_changed(&ctx);
+    assert!(!ambient.shows_art());
 }
 
 #[test]
@@ -257,7 +335,11 @@ fn art_and_stage_cross_fade_both_ways_and_rest_afterwards() {
     frame(&ctx, &mut ambient, art("a", &a), 0.0);
     let on_art = frame(&ctx, &mut ambient, art("a", &a), 0.9);
     let ground = |shapes: &[Shape]| match shapes.last() {
-        Some(Shape::Mesh(mesh)) => mesh.vertices.iter().map(|v| (v.pos, v.color)).collect::<Vec<_>>(),
+        Some(Shape::Mesh(mesh)) => mesh
+            .vertices
+            .iter()
+            .map(|v| (v.pos, v.color))
+            .collect::<Vec<_>>(),
         other => panic!("the page colour last: {other:?}"),
     };
     let layers = |shapes: &[Shape]| -> Vec<(TextureId, u8)> {
@@ -279,9 +361,16 @@ fn art_and_stage_cross_fade_both_ways_and_rest_afterwards() {
     let both = layers(&during);
     assert_eq!(both.len(), 2, "the art under the stage: {during:?}");
     assert_eq!((both[0], both[1].0), ((a.id(), 255), stage));
-    assert!(both[1].1 > 40 && both[1].1 < 215, "the stage half in: {both:?}");
+    assert!(
+        both[1].1 > 40 && both[1].1 < 215,
+        "the stage half in: {both:?}"
+    );
     assert!(painted(&ctx).fading);
-    assert_eq!(ground(&during), ground(&on_art), "the page colour holds still");
+    assert_eq!(
+        ground(&during),
+        ground(&on_art),
+        "the page colour holds still"
+    );
     frame(&ctx, &mut ambient, Want::Stage, 2.0);
     let rests = frame(&ctx, &mut ambient, Want::Stage, 2.1);
     assert_eq!(layers(&rests), vec![(stage, 255)], "the stage alone");
@@ -316,10 +405,15 @@ fn by_day_the_wash_lies_over_art_and_never_over_the_stage() {
         })
     };
     frame(&ctx, &mut ambient, Want::Stage, 0.0);
-    assert_eq!(wash(&frame(&ctx, &mut ambient, Want::Stage, 1.0)), None, "none on the stage");
+    assert_eq!(
+        wash(&frame(&ctx, &mut ambient, Want::Stage, 1.0)),
+        None,
+        "none on the stage"
+    );
     frame(&ctx, &mut ambient, art("a", &a), 2.0);
     let midway = 2.0 + f64::from(t::MOTION_AMBIENT_MS) / 2000.0;
-    let half = wash(&frame(&ctx, &mut ambient, art("a", &a), midway)).expect("it comes with the art");
+    let half =
+        wash(&frame(&ctx, &mut ambient, art("a", &a), midway)).expect("it comes with the art");
     let whole = wash(&frame(&ctx, &mut ambient, art("a", &a), 3.0)).expect("over the art");
     assert_eq!(whole, (DAY_WASH * 255.0).round() as u8);
     assert!(half > 20 && half < whole - 20, "{half} of {whole}");
@@ -342,7 +436,11 @@ fn by_day_the_wash_lies_over_art_and_never_over_the_stage() {
         },
         10.0,
     );
-    assert_eq!(wash(&day_shapes), None, "true Day-baked cover needs no DAY_WASH rect");
+    assert_eq!(
+        wash(&day_shapes),
+        None,
+        "true Day-baked cover needs no DAY_WASH rect"
+    );
     let day_layers: Vec<(TextureId, u8)> = day_shapes
         .iter()
         .filter_map(|shape| match shape {
@@ -353,7 +451,11 @@ fn by_day_the_wash_lies_over_art_and_never_over_the_stage() {
         })
         .collect();
     assert_eq!(day_layers.len(), 1);
-    assert_ne!(day_layers[0].0, night_tex.id(), "selects the Day-baked texture, not Night");
+    assert_ne!(
+        day_layers[0].0,
+        night_tex.id(),
+        "selects the Day-baked texture, not Night"
+    );
     let tile_shapes = frame(
         &ctx,
         &mut day_ambient,
@@ -362,7 +464,11 @@ fn by_day_the_wash_lies_over_art_and_never_over_the_stage() {
         },
         12.0,
     );
-    assert_eq!(wash(&tile_shapes), None, "Day tile uses bake_tile_day with no wash");
+    assert_eq!(
+        wash(&tile_shapes),
+        None,
+        "Day tile uses bake_tile_day with no wash"
+    );
 }
 
 fn veil_of(ctx: &Context, ambient: &Ambient, scrolled: f32) -> Vec<Shape> {
@@ -390,7 +496,11 @@ fn the_veil_is_the_backdrop_itself_in_its_own_place_and_nothing_at_the_top() {
         let Shape::Mesh(layer) = &shapes[1] else {
             panic!("{what}: the layer")
         };
-        let shown = if stage { ambient.stage.as_ref().expect("the stage").1.id() } else { a.id() };
+        let shown = if stage {
+            ambient.stage.as_ref().expect("the stage").1.id()
+        } else {
+            a.id()
+        };
         assert_eq!(layer.texture_id, shown, "{what}");
         let first = layer.vertices[0];
         let last = layer.vertices[layer.vertices.len() - 1];
@@ -401,7 +511,10 @@ fn the_veil_is_the_backdrop_itself_in_its_own_place_and_nothing_at_the_top() {
             )
         };
         let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            assert!(veil_of(ui.ctx(), &ambient, 0.0).is_empty(), "{what}: at the top");
+            assert!(
+                veil_of(ui.ctx(), &ambient, 0.0).is_empty(),
+                "{what}: at the top"
+            );
             let veil = veil_of(ui.ctx(), &ambient, 200.0);
             assert_eq!(veil.len(), 1, "{what}: one layer, no dark fill: {veil:?}");
             let Shape::Mesh(mesh) = &veil[0] else {
@@ -413,7 +526,10 @@ fn the_veil_is_the_backdrop_itself_in_its_own_place_and_nothing_at_the_top() {
             let mut whole = 0;
             for v in &mesh.vertices {
                 let want = uv(v.pos);
-                assert!((v.uv - want).length() < 1e-3, "{what}: {v:?} wants {want:?}");
+                assert!(
+                    (v.uv - want).length() < 1e-3,
+                    "{what}: {v:?} wants {want:?}"
+                );
                 if v.pos.y >= foot - 0.01 {
                     assert_eq!(v.color.a(), 0, "{what}: no edge at its foot: {v:?}");
                 }
@@ -422,7 +538,10 @@ fn the_veil_is_the_backdrop_itself_in_its_own_place_and_nothing_at_the_top() {
                     whole += 1;
                 }
             }
-            assert!(whole > 20, "{what}: the band behind the chrome has its rows");
+            assert!(
+                whole > 20,
+                "{what}: the band behind the chrome has its rows"
+            );
         });
         let mut delta = output.textures_delta;
         delta.clear();
@@ -446,11 +565,17 @@ fn the_band_behind_the_chrome_is_whole_and_then_eases_away() {
         let mut last = at(800.0, 0.0);
         for y in 1..250 {
             let here = at(800.0, y as f32);
-            assert!(here <= last && last - here < 0.035, "{height} at {y}: {last} to {here}");
+            assert!(
+                here <= last && last - here < 0.035,
+                "{height} at {y}: {last} to {here}"
+            );
             last = here;
         }
         assert_eq!(at(800.0, veil_height(screen)), 0.0);
-        assert!(band_foot(screen) + 40.0 <= veil_height(screen), "{height}: an ease, not an edge");
+        assert!(
+            band_foot(screen) + 40.0 <= veil_height(screen),
+            "{height}: an ease, not an edge"
+        );
     }
 }
 
@@ -488,7 +613,17 @@ fn high_contrast_paints_solid_black_with_no_light_and_no_backdrop_to_sample() {
     crate::theme::own_look(Look::HighContrast);
     let ctx = Context::default();
     let a = texture(&ctx, 200);
-    for (n, want) in [Want::Stage, Want::Keep, art("a", &a), Want::Tile { title: "Game".into() }].into_iter().enumerate() {
+    for (n, want) in [
+        Want::Stage,
+        Want::Keep,
+        art("a", &a),
+        Want::Tile {
+            title: "Game".into(),
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let mut ambient = Ambient::default();
         let from = n as f64 * 10.0;
         frame(&ctx, &mut ambient, want, from);
@@ -499,10 +634,17 @@ fn high_contrast_paints_solid_black_with_no_light_and_no_backdrop_to_sample() {
         let Shape::Rect(black) = &shapes[0] else {
             panic!("want {n}: a rect")
         };
-        assert_eq!((black.rect, black.fill), (screen, Color32::BLACK), "want {n}");
+        assert_eq!(
+            (black.rect, black.fill),
+            (screen, Color32::BLACK),
+            "want {n}"
+        );
         assert!(ambient.stage.is_none(), "want {n}: no light is baked");
         let behind = glass::backdrop_of(&ctx);
-        assert!(behind.base.is_none() && behind.top.is_none(), "want {n}: nothing to sample");
+        assert!(
+            behind.base.is_none() && behind.top.is_none(),
+            "want {n}: nothing to sample"
+        );
         assert_eq!(ambient.glow(), Color32::TRANSPARENT, "want {n}");
         assert!(!ctx.has_requested_repaint(), "want {n}: and it rests");
     }

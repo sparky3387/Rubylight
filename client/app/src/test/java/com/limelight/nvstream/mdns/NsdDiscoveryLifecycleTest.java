@@ -161,6 +161,54 @@ public class NsdDiscoveryLifecycleTest {
     }
 
     @Test
+    public void aPcReturningFromSleepIsProbedAgainWithoutRestartingDiscovery() throws Exception {
+        Application application = RuntimeEnvironment.getApplication();
+        RecordingNsdManager manager = Shadow.extract(application.getSystemService(NsdManager.class));
+        List<String> probes = new ArrayList<>();
+        NsdManagerDiscoveryAgent agent = new NsdManagerDiscoveryAgent(application, new MdnsDiscoveryListener() {
+            @Override public boolean notifyComputerAdded(MdnsComputer computer) {
+                probes.add(computer.getName());
+                return true;
+            }
+            @Override public void notifyDiscoveryFailure(Exception e) { throw new AssertionError(e); }
+        });
+        NsdServiceInfo pc = new NsdServiceInfo();
+        pc.setServiceName("PC");
+        pc.setPort(47989);
+        pc.setHostAddresses(Collections.singletonList(InetAddress.getByName("192.0.2.1")));
+        NsdServiceInfo other = new NsdServiceInfo();
+        other.setServiceName("Other");
+        other.setPort(47989);
+        other.setHostAddresses(Collections.singletonList(InetAddress.getByName("192.0.2.2")));
+        try {
+            agent.startDiscovery(1000);
+            manager.discovery.onDiscoveryStarted("_nvstream._tcp");
+            manager.discovery.onServiceFound(other);
+            NsdManager.ServiceInfoCallback otherCallback = manager.callback;
+            otherCallback.onServiceUpdated(other);
+            manager.discovery.onServiceFound(pc);
+            for (int pass = 0; pass < 3; pass++) {
+                NsdManager.ServiceInfoCallback callback = manager.callback;
+                callback.onServiceUpdated(pc);
+                callback.onServiceUpdated(pc);
+                otherCallback.onServiceUpdated(other);
+                assertEquals(2, agent.getComputerSet().size());
+                if (pass == 0) {
+                    callback.onServiceLost();
+                } else {
+                    manager.discovery.onServiceLost(pc);
+                    callback.onServiceUpdated(pc); // stale after unregistering
+                    manager.discovery.onServiceFound(pc);
+                }
+                assertEquals(1, agent.getComputerSet().size());
+            }
+            assertEquals(Arrays.asList("Other", "PC", "PC", "PC"), probes);
+        } finally {
+            agent.stopDiscovery();
+        }
+    }
+
+    @Test
     public void restartingDiscoveryDoesNotProbeAHostThatAlreadyAnswered() throws Exception {
         Application application = RuntimeEnvironment.getApplication();
         RecordingNsdManager manager = Shadow.extract(application.getSystemService(NsdManager.class));
@@ -193,6 +241,23 @@ public class NsdDiscoveryLifecycleTest {
             info.setHostAddresses(Collections.singletonList(InetAddress.getByName("192.0.2.2")));
             manager.callback.onServiceUpdated(info);
             assertEquals(Arrays.asList("192.0.2.1", "192.0.2.2"), probes);
+
+            // NSD can change the address list in place, without a service-lost callback.
+            // A lease returning to the first address must move polling back there too.
+            info.setHostAddresses(Collections.singletonList(InetAddress.getByName("192.0.2.1")));
+            manager.callback.onServiceUpdated(info);
+            manager.callback.onServiceUpdated(info);
+            assertEquals(Arrays.asList("192.0.2.1", "192.0.2.2", "192.0.2.1"), probes);
+            assertEquals(1, agent.getComputerSet().size());
+
+            // Address order alone does not mean either adapter disappeared.
+            InetAddress first = InetAddress.getByName("192.0.2.1");
+            InetAddress second = InetAddress.getByName("192.0.2.2");
+            info.setHostAddresses(Arrays.asList(first, second));
+            manager.callback.onServiceUpdated(info);
+            info.setHostAddresses(Arrays.asList(second, first));
+            manager.callback.onServiceUpdated(info);
+            assertEquals(Arrays.asList("192.0.2.1", "192.0.2.2", "192.0.2.1", "192.0.2.2"), probes);
         } finally {
             agent.stopDiscovery();
         }

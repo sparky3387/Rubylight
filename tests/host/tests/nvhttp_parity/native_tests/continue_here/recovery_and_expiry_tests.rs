@@ -42,13 +42,7 @@ async fn after_a_failed_press_the_session_reads_as_the_first_devices_own_again()
     let phone = s.streaming();
     let (_, tv_connection) = device(&s, "tv", "TV", ALL);
     press(&s, &tv_connection).await.session();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     // What the phone's open prompt watches: still moved.
     let moved = s.get("/session").await.session();
     assert!(moved.moved_to.is_some() && !moved.owns_game);
@@ -69,13 +63,7 @@ async fn after_a_failed_press_the_session_reads_as_the_first_devices_own_again()
     let phone = s.stream_as(s.client.clone());
     let (_, tv_connection) = device(&s, "tv", "TV", ALL);
     press(&s, &tv_connection).await.session();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     s.host().moves.expire_claim();
     s.host().settle_move();
     let back = s.get("/session").await.session();
@@ -90,12 +78,7 @@ async fn a_note_that_runs_out_or_a_game_that_ended_does_not_read_as_coming_back(
     let (tv, tv_connection) = device(&s, "tv", "TV", ALL);
     press(&s, &tv_connection).await.session();
     let _tv = s.stream_as(tv);
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
+    detach_stream(&s, &phone);
     s.host().settle_move();
     s.host().moves.expire_notes();
     let read = s.get("/session").await.session();
@@ -110,13 +93,7 @@ async fn a_note_that_runs_out_or_a_game_that_ended_does_not_read_as_coming_back(
     let phone = s.streaming();
     let (_, tv_connection) = device(&s, "tv", "TV", ALL);
     press(&s, &tv_connection).await.session();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     s.host().moves.expire_claim();
     s.host().settle_move();
     s.host()
@@ -131,13 +108,7 @@ async fn a_note_that_runs_out_or_a_game_that_ended_does_not_read_as_coming_back(
 #[tokio::test]
 async fn a_late_stream_leaves_a_first_device_that_came_back_its_game_and_tells_one_that_did_not() {
     let expired = |s: &Setup, phone: Arc<Session>| {
-        s.host()
-            .sessions
-            .lock()
-            .unwrap()
-            .active
-            .remove(&phone.launch.id);
-        drop(phone);
+        drop_stream(s, phone);
         s.host().moves.expire_claim();
         s.host().settle_move();
     };
@@ -149,13 +120,7 @@ async fn a_late_stream_leaves_a_first_device_that_came_back_its_game_and_tells_o
     expired(&s, phone);
     let back = s.stream_as(s.client.clone());
     s.host().settle_move();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&back.launch.id);
-    drop(back);
+    drop_stream(&s, back);
     let stream = s.stream_as(tv);
     s.host().settle_move();
     assert_eq!(game_owner(&s), s.client.uuid);
@@ -210,12 +175,7 @@ async fn a_device_a_failed_press_displaced_without_owning_the_game_hears_that_no
             "while the press is live"
         );
         for stream in [phone, beside] {
-            s.host()
-                .sessions
-                .lock()
-                .unwrap()
-                .active
-                .remove(&stream.launch.id);
+            drop_stream(&s, stream);
         }
         s.host().moves.expire_claim();
         s.host().settle_move();
@@ -260,13 +220,7 @@ async fn press_that_ran_out(s: &Setup, tv_connection: &Connection, phone: Arc<Se
     set_game_display(s, "phone-display");
     press(s, tv_connection).await.session();
     set_game_display(s, "tv-display");
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(s, phone);
     s.host().moves.expire_claim();
     s.host().settle_move();
 }
@@ -322,13 +276,7 @@ async fn a_late_stream_moves_the_games_display_with_it_unless_it_joined() {
 #[tokio::test]
 async fn a_stream_that_arrives_after_the_press_expired_takes_the_game() {
     let expired = |s: &Setup, phone: Arc<Session>| {
-        s.host()
-            .sessions
-            .lock()
-            .unwrap()
-            .active
-            .remove(&phone.launch.id);
-        drop(phone);
+        drop_stream(s, phone);
         s.host().moves.expire_claim();
         s.host().settle_move();
     };
@@ -379,13 +327,7 @@ async fn the_displaced_device_cannot_close_the_game_while_the_press_is_live() {
     let phone = s.streaming();
     let (_, tv_connection) = device(&s, "tv", "TV", ALL);
     press(&s, &tv_connection).await.session();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     s.post("/session/close-game")
         .await
         .assert_error(409, "session_busy");
@@ -424,13 +366,7 @@ async fn a_press_never_followed_by_a_stream_gives_the_game_back() {
     let phone = s.streaming();
     let (_, tv_connection) = device(&s, "tv", "TV", ALL);
     press(&s, &tv_connection).await.session();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     // Still in time: the display and the claim stay.
     s.host().reap_paused_display();
     assert!(s.host().claim_live());
@@ -462,28 +398,6 @@ async fn an_ordinary_webrtc_stream_moves_but_one_guests_watch_is_refused() {
     guests.left(seated);
     press(&s, &tv_connection).await.session();
     assert!(console.stopping());
-}
-
-/// A kept display that would otherwise stay for hours; the phone's stream ended with the press.
-async fn pressed_with_kept_display() -> (Setup, Client) {
-    let s = Setup::new();
-    let phone = s.streaming();
-    s.host()
-        .config
-        .write()
-        .unwrap()
-        .values
-        .insert("dd_disconnect_behavior".into(), "keep_while_paused".into());
-    let (tv, tv_connection) = device(&s, "tv", "TV", ALL);
-    press(&s, &tv_connection).await.session();
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
-    (s, tv)
 }
 
 #[tokio::test]
@@ -579,12 +493,7 @@ async fn an_owner_whose_resume_was_refused_has_not_returned() {
         &s.client.uuid,
         true,
     ));
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&back.launch.id);
+    detach_stream(&s, &back);
     let stream = s.stream_as(tv);
     s.host().settle_move();
     assert_eq!(game_owner(&s), s.client.uuid, "it still streamed");
@@ -601,12 +510,7 @@ async fn what_a_failed_press_says_to_a_device_beside_it_ends() {
         let (_, tv_connection) = device(&s, "tv", "TV", ALL);
         press(&s, &tv_connection).await.session();
         for stream in [phone, beside] {
-            s.host()
-                .sessions
-                .lock()
-                .unwrap()
-                .active
-                .remove(&stream.launch.id);
+            drop_stream(&s, stream);
         }
         s.host().moves.expire_claim();
         s.host().settle_move();
@@ -636,13 +540,7 @@ async fn an_owner_that_presses_fails_and_then_arrives_gets_no_note_to_itself() {
     let phone = s.streaming();
     let (laptop, _) = device(&s, "laptop", "Laptop", ALL);
     let beside = s.stream_as(laptop);
-    s.host()
-        .sessions
-        .lock()
-        .unwrap()
-        .active
-        .remove(&phone.launch.id);
-    drop(phone);
+    drop_stream(&s, phone);
     press(&s, &s.f.connection(true)).await.session();
     assert!(s.host().claim_live());
     assert!(beside.stopping());

@@ -3,17 +3,24 @@
 //! ones (about 150 ms, measured per computer) run on a worker thread while the screen says so.
 
 use std::path::Path;
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use egui::{vec2, Align, Key, Layout, Rect, RichText, Ui, Vec2};
+use egui::{Align, Key, Layout, Rect, RichText, Ui, Vec2, vec2};
 
-use crate::pin_lock::{Mode, Outcome, PinGate, PinStoreBackend, Problem, GRACE_CHOICES, MAX_DIGITS, MIN_DIGITS};
+use crate::pin_lock::{
+    GRACE_CHOICES, MAX_DIGITS, MIN_DIGITS, Mode, Outcome, PinGate, PinStoreBackend, Problem,
+};
 use crate::strings::{en, tr, trf};
-use crate::ui::{design_tokens, glass, glass_behind, pin_key, pin_slots, round_button, Icon, Tone, DIALOG_MARGIN};
 use crate::theme::*;
-use crate::ui::{column, group_row, page_scroll_from, primary_button, quiet_button, row, section, toggle, Combo, Command, ToTop, BACK_SIZE, PAGE_TITLE, SETTINGS_W};
+use crate::ui::{
+    BACK_SIZE, Combo, Command, PAGE_TITLE, SETTINGS_W, ToTop, column, group_row, page_scroll_from,
+    primary_button, quiet_button, row, section, toggle,
+};
+use crate::ui::{
+    DIALOG_MARGIN, Icon, Tone, design_tokens, glass, glass_behind, pin_key, pin_slots, round_button,
+};
 
 /// What the PIN screen is up for.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,7 +28,10 @@ enum Purpose {
     /// The app is locked; the screen covers it and only closing Nightjar gets past it.
     App,
     /// Starting a stream on the PC with the key `key` (pin_lock::stream_key), called `pc`.
-    Stream { key: String, pc: String },
+    Stream {
+        key: String,
+        pc: String,
+    },
     /// The current PIN, before the settings page opens or the PIN changes or goes.
     Verify(After),
     Choose,
@@ -46,7 +56,12 @@ struct Pad {
 
 impl Pad {
     fn new(purpose: Purpose, store: &dyn PinStoreBackend) -> Self {
-        let mut pad = Self { purpose, digits: Vec::new(), error: None, locked_until: None };
+        let mut pad = Self {
+            purpose,
+            digits: Vec::new(),
+            error: None,
+            locked_until: None,
+        };
         if pad.checks() {
             pad.lock_for(store.locked_for_ms());
         }
@@ -55,7 +70,10 @@ impl Pad {
 
     /// Whether this screen checks the stored PIN (rather than choosing a new one).
     fn checks(&self) -> bool {
-        matches!(self.purpose, Purpose::App | Purpose::Stream { .. } | Purpose::Verify(_))
+        matches!(
+            self.purpose,
+            Purpose::App | Purpose::Stream { .. } | Purpose::Verify(_)
+        )
     }
 
     fn lock_for(&mut self, ms: i64) {
@@ -101,9 +119,15 @@ struct DisabledPinStore(std::path::PathBuf);
 
 #[cfg(not(any(test, feature = "demo-library", feature = "test-support")))]
 impl PinStoreBackend for DisabledPinStore {
-    fn path(&self) -> &Path { &self.0 }
-    fn problem(&self) -> Option<Problem> { None }
-    fn has_pin(&self) -> bool { false }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+    fn problem(&self) -> Option<Problem> {
+        None
+    }
+    fn has_pin(&self) -> bool {
+        false
+    }
     fn view(&self) -> crate::pin_lock::View {
         crate::pin_lock::View {
             has_pin: false,
@@ -112,27 +136,51 @@ impl PinStoreBackend for DisabledPinStore {
             grace_minutes: crate::pin_lock::DEFAULT_GRACE_MINUTES,
         }
     }
-    fn pin_length(&self) -> usize { 0 }
-    fn mode(&self) -> Mode { Mode::Off }
+    fn pin_length(&self) -> usize {
+        0
+    }
+    fn mode(&self) -> Mode {
+        Mode::Off
+    }
     fn set_mode(&self, _mode: Mode) {}
     fn set_pcs(&self, _pcs: Vec<String>) {}
-    fn grace_minutes(&self) -> u32 { crate::pin_lock::DEFAULT_GRACE_MINUTES }
+    fn grace_minutes(&self) -> u32 {
+        crate::pin_lock::DEFAULT_GRACE_MINUTES
+    }
     fn set_grace_minutes(&self, _minutes: u32) {}
     fn set_pin(&self, _pin: &[u8]) -> Result<(), String> {
         Err("PIN lock backend is not available on this platform".into())
     }
     fn remove_pin(&self) {}
-    fn locked_for_ms(&self) -> i64 { 0 }
-    fn try_pin(&self, _pin: &[u8]) -> Outcome { Outcome::Unavailable }
+    fn locked_for_ms(&self) -> i64 {
+        0
+    }
+    fn try_pin(&self, _pin: &[u8]) -> Outcome {
+        Outcome::Unavailable
+    }
     fn set_active(&self, _elapsed: i64, _boot: i64) {}
-    fn active_at(&self) -> i64 { 0 }
-    fn active_boot(&self) -> i64 { 0 }
-    fn is_this_boot(&self, _stored: i64) -> bool { false }
-    fn hand_over(&self) -> Result<Option<String>, String> { Ok(None) }
+    fn active_at(&self) -> i64 {
+        0
+    }
+    fn active_boot(&self) -> i64 {
+        0
+    }
+    fn is_this_boot(&self, _stored: i64) -> bool {
+        false
+    }
+    fn hand_over(&self) -> Result<Option<String>, String> {
+        Ok(None)
+    }
     fn end_hand_over(&self) {}
-    fn handed_over(&self, _token: &str) -> bool { false }
-    fn elapsed(&self) -> i64 { 0 }
-    fn boot(&self) -> i64 { 0 }
+    fn handed_over(&self, _token: &str) -> bool {
+        false
+    }
+    fn elapsed(&self) -> i64 {
+        0
+    }
+    fn boot(&self) -> i64 {
+        0
+    }
     fn flush(&self) {}
 }
 
@@ -157,7 +205,14 @@ impl PinLock {
     #[cfg(any(test, feature = "demo-library"))]
     pub fn demo(dir: &Path, choose: bool, pc: &str) -> Self {
         let mut lock = Self::open(dir);
-        let purpose = if choose { Purpose::Choose } else { Purpose::Stream { key: String::new(), pc: pc.to_owned() } };
+        let purpose = if choose {
+            Purpose::Choose
+        } else {
+            Purpose::Stream {
+                key: String::new(),
+                pc: pc.to_owned(),
+            }
+        };
         lock.pad = Some(Pad::new(purpose, lock.store.as_ref()));
         lock
     }
@@ -188,8 +243,12 @@ impl PinLock {
         match hand_over {
             Some(token) if store.handed_over(token) => gate.hand_over(),
             _ if !store.has_pin() => {}
-            Some(token) if !token.is_empty() => eprintln!("nightjar: second screen: the first screen's hand-over of the PIN lock is not valid (late or rewritten); the lock asks for the PIN"),
-            _ => eprintln!("nightjar: second screen: the first screen handed over no PIN lock; the lock asks for the PIN"),
+            Some(token) if !token.is_empty() => eprintln!(
+                "nightjar: second screen: the first screen's hand-over of the PIN lock is not valid (late or rewritten); the lock asks for the PIN"
+            ),
+            _ => eprintln!(
+                "nightjar: second screen: the first screen handed over no PIN lock; the lock asks for the PIN"
+            ),
         }
         Self::with_gate(store, gate)
     }
@@ -200,13 +259,23 @@ impl PinLock {
     }
 
     fn with_gate(store: Arc<dyn PinStoreBackend>, gate: PinGate) -> Self {
-        let mut lock = Self { store, gate, pad: None, page: false, focus_page: false, job: None, notice: None };
+        let mut lock = Self {
+            store,
+            gate,
+            pad: None,
+            page: false,
+            focus_page: false,
+            job: None,
+            notice: None,
+        };
         lock.lock_app_if_needed();
         lock
     }
 
     fn lock_app_if_needed(&mut self) {
-        if self.gate.needs_pin_for_app(self.store.as_ref()) && !matches!(self.pad.as_ref().map(|p| &p.purpose), Some(Purpose::App)) {
+        if self.gate.needs_pin_for_app(self.store.as_ref())
+            && !matches!(self.pad.as_ref().map(|p| &p.purpose), Some(Purpose::App))
+        {
             self.page = false;
             self.pad = Some(Pad::new(Purpose::App, self.store.as_ref()));
         }
@@ -269,7 +338,13 @@ impl PinLock {
     /// screen asks already, and unlocking the app lets the start go on.
     pub fn ask_for_stream(&mut self, key: &str, pc: &str) {
         if !self.app_locked() {
-            self.pad = Some(Pad::new(Purpose::Stream { key: key.to_owned(), pc: pc.to_owned() }, self.store.as_ref()));
+            self.pad = Some(Pad::new(
+                Purpose::Stream {
+                    key: key.to_owned(),
+                    pc: pc.to_owned(),
+                },
+                self.store.as_ref(),
+            ));
         }
     }
 
@@ -290,11 +365,19 @@ impl PinLock {
 
     /// Draws the PIN screen or the settings page when one is up, over everything else, and says
     /// whether it did. `pcs` are the saved PCs as (unique id, name).
-    pub fn ui(&mut self, ui: &mut Ui, pcs: &[(String, String)], commands: &mut Vec<Command>) -> bool {
+    pub fn ui(
+        &mut self,
+        ui: &mut Ui,
+        pcs: &[(String, String)],
+        commands: &mut Vec<Command>,
+    ) -> bool {
         self.poll(commands);
         // A lock file that could not be read, read again and found without the app lock, or
         // deleted as the lock screen said, opens the app.
-        if self.app_locked() && self.job.is_none() && !self.gate.needs_pin_for_app(self.store.as_ref()) {
+        if self.app_locked()
+            && self.job.is_none()
+            && !self.gate.needs_pin_for_app(self.store.as_ref())
+        {
             self.pad = None;
             commands.push(Command::PinPassed);
         }
@@ -315,7 +398,9 @@ impl PinLock {
     }
 
     fn poll(&mut self, commands: &mut Vec<Command>) {
-        let Some(done) = self.job.as_ref().and_then(|job| job.try_recv().ok()) else { return };
+        let Some(done) = self.job.as_ref().and_then(|job| job.try_recv().ok()) else {
+            return;
+        };
         self.job = None;
         let Some(pad) = self.pad.as_mut() else { return };
         match done {
@@ -332,7 +417,9 @@ impl PinLock {
                         commands.push(Command::PinPassed);
                     }
                     Purpose::Verify(After::Open) => self.show_page(),
-                    Purpose::Verify(After::Change) => self.pad = Some(Pad::new(Purpose::Choose, self.store.as_ref())),
+                    Purpose::Verify(After::Change) => {
+                        self.pad = Some(Pad::new(Purpose::Choose, self.store.as_ref()))
+                    }
                     Purpose::Verify(After::Remove) => {
                         self.store.remove_pin();
                         self.notice = Some(en("PIN removed"));
@@ -402,7 +489,8 @@ impl PinLock {
                 if pad.digits != *first {
                     self.pad = Some(Pad::new(Purpose::Choose, self.store.as_ref()));
                     if let Some(pad) = self.pad.as_mut() {
-                        pad.error = Some(tr("The PINs did not match. Choose a PIN again.").to_owned());
+                        pad.error =
+                            Some(tr("The PINs did not match. Choose a PIN again.").to_owned());
                     }
                     return;
                 }
@@ -421,7 +509,12 @@ impl PinLock {
     fn cancel(&mut self, commands: &mut Vec<Command>) {
         // A PIN being saved is saved either way; the pad stays for its result, which
         // turns the lock on and says so.
-        if self.job.is_some() && self.pad.as_ref().is_some_and(|pad| matches!(pad.purpose, Purpose::Confirm(_))) {
+        if self.job.is_some()
+            && self
+                .pad
+                .as_ref()
+                .is_some_and(|pad| matches!(pad.purpose, Purpose::Confirm(_)))
+        {
             return;
         }
         let Some(pad) = self.pad.take() else { return };
@@ -477,14 +570,38 @@ impl PinLock {
             Purpose::Choose => (tr("Choose a PIN").to_owned(), Some(tr("Use 4 to 8 digits"))),
             Purpose::Confirm(_) => (tr("Confirm your PIN").to_owned(), None),
         };
-        let problem = if pad.checks() { self.store.problem() } else { None };
+        let problem = if pad.checks() {
+            self.store.problem()
+        } else {
+            None
+        };
         let status = if self.job.is_some() {
-            Some((if pad.checks() { tr("Checking…") } else { tr("Saving…") }.to_owned(), false))
+            Some((
+                if pad.checks() {
+                    tr("Checking…")
+                } else {
+                    tr("Saving…")
+                }
+                .to_owned(),
+                false,
+            ))
         } else if let Some(problem) = &problem {
             Some((problem_text(problem, self.store.path()), true))
         } else if let Some(until) = pad.locked_until {
-            let left = until.saturating_duration_since(Instant::now()).as_secs() + 1;
-            Some((trf("Too many wrong tries. Try again in {}.", &[&format!("{}:{:02}", left / 60, left % 60)]), true))
+            let remaining = until.saturating_duration_since(Instant::now());
+            ui.ctx().request_repaint_after(
+                Duration::from_millis(500)
+                    .min(remaining)
+                    .max(Duration::from_millis(1)),
+            );
+            let left = remaining.as_secs() + 1;
+            Some((
+                trf(
+                    "Too many wrong tries. Try again in {}.",
+                    &[&format!("{}:{:02}", left / 60, left % 60)],
+                ),
+                true,
+            ))
         } else {
             pad.error.clone().map(|e| (e, true))
         };
@@ -501,7 +618,13 @@ impl PinLock {
         let mut typed = Vec::new();
         ui.input(|i| {
             for event in &i.events {
-                if let egui::Event::Key { key, pressed: true, modifiers, .. } = event {
+                if let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                {
                     // Reject shortcut modifiers, but allow Shift so layouts whose number row
                     // requires Shift (AZERTY, Czech, Belgian) can type PIN digits.
                     if modifiers.ctrl || modifiers.alt || modifiers.command || modifiers.mac_cmd {
@@ -514,7 +637,11 @@ impl PinLock {
                         (Key::Backspace, _) => typed.push(PadKey::Delete),
                         (Key::Enter, _) if focused.is_none() => typed.push(PadKey::Confirm),
                         (Key::Escape, _) if can_cancel => typed.push(PadKey::Cancel),
-                        (Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight, _) if focused.is_none() => typed.push(PadKey::FocusFirst),
+                        (Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight, _)
+                            if focused.is_none() =>
+                        {
+                            typed.push(PadKey::FocusFirst)
+                        }
                         _ => {}
                     }
                 }
@@ -525,7 +652,13 @@ impl PinLock {
         let screen = ui.max_rect();
         glass::boundary(ui.painter(), vec![ui.ctx().content_rect()]);
         let edge = DIALOG_MARGIN + space::M;
-        let head = TITLE_ROW + if subtitle.is_some() { SUBTITLE_ROW } else { 0.0 } + space::M;
+        let head = TITLE_ROW
+            + if subtitle.is_some() {
+                SUBTITLE_ROW
+            } else {
+                0.0
+            }
+            + space::M;
         let spare = screen.height() - 2.0 * edge - head - STATUS_ROW;
         let slot_height = (spare * 0.2).clamp(52.0, 76.0);
         let key_height = ((spare - slot_height - 3.0 * KEY_GAP) / 4.0).clamp(40.0, 64.0);
@@ -534,70 +667,143 @@ impl PinLock {
         let inner = Rect::from_center_size(screen.center(), vec2(width, height));
         let mut pressed = Vec::new();
         let mut first_key = None;
-        let mut panel = ui.new_child(egui::UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Center)));
-        glass_behind(&mut panel, glass::Material::Panel, design_tokens::RADIUS_PANEL, DIALOG_MARGIN, |ui| {
-            ui.set_min_width(inner.width());
-            ui.spacing_mut().item_spacing.y = 0.0;
-            // Clear of the round close at the panel's corner.
-            let clear = inner.width() - 2.0 * CLOSE_SIZE.max(space::XL);
-            ui.allocate_ui_with_layout(vec2(clear, TITLE_ROW), Layout::top_down(Align::Center), |ui| {
-                ui.add(egui::Label::new(RichText::new(title).font(semibold(text::SECTION)).color(ON_SURFACE)).truncate());
-            });
-            if let Some(subtitle) = subtitle {
-                ui.allocate_ui_with_layout(vec2(clear, SUBTITLE_ROW), Layout::top_down(Align::Center), |ui| {
-                    ui.label(RichText::new(subtitle).font(regular(text::BODY)).color(ON_SURFACE_VARIANT));
-                });
-            }
-            ui.add_space(space::M);
-            let digits = vec!['*'; entered];
-            pin_slots(ui, &digits, full, true, slot_height, &trf("{} of {} digits entered", &[&entered, &full]));
-            ui.add_space(STATUS_GAP);
-            let (words, error) = status.unwrap_or_default();
-            ui.allocate_ui_with_layout(vec2(inner.width(), STATUS_ROW - 2.0 * STATUS_GAP), Layout::top_down(Align::Center), |ui| {
-                ui.label(RichText::new(words).font(regular(text::LABEL)).color(if error { ERROR } else { ON_SURFACE_VARIANT }));
-            });
-            ui.add_space(STATUS_GAP);
-            let key_width = (inner.width() - 2.0 * KEY_GAP) / 3.0;
-            let key_size = vec2(key_width, key_height);
-            let rows: [[PadKey; 3]; 4] = [
-                [PadKey::Digit(1), PadKey::Digit(2), PadKey::Digit(3)],
-                [PadKey::Digit(4), PadKey::Digit(5), PadKey::Digit(6)],
-                [PadKey::Digit(7), PadKey::Digit(8), PadKey::Digit(9)],
-                [PadKey::Confirm, PadKey::Digit(0), PadKey::Delete],
-            ];
-            for (n, row) in rows.into_iter().enumerate() {
-                if n > 0 {
-                    ui.add_space(KEY_GAP);
+        let mut panel = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(Layout::top_down(Align::Center)),
+        );
+        glass_behind(
+            &mut panel,
+            glass::Material::Panel,
+            design_tokens::RADIUS_PANEL,
+            DIALOG_MARGIN,
+            |ui| {
+                ui.set_min_width(inner.width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                // Clear of the round close at the panel's corner.
+                let clear = inner.width() - 2.0 * CLOSE_SIZE.max(space::XL);
+                ui.allocate_ui_with_layout(
+                    vec2(clear, TITLE_ROW),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title)
+                                    .font(semibold(text::SECTION))
+                                    .color(ON_SURFACE),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                if let Some(subtitle) = subtitle {
+                    ui.allocate_ui_with_layout(
+                        vec2(clear, SUBTITLE_ROW),
+                        Layout::top_down(Align::Center),
+                        |ui| {
+                            ui.label(
+                                RichText::new(subtitle)
+                                    .font(regular(text::BODY))
+                                    .color(ON_SURFACE_VARIANT),
+                            );
+                        },
+                    );
                 }
-                ui.allocate_ui_with_layout(vec2(inner.width(), key_height), Layout::left_to_right(Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = KEY_GAP;
-                    for key in row {
-                        let response = match key {
-                            PadKey::Digit(d) => {
-                                let word = d.to_string();
-                                pin_key(ui, None, &word, &word, Tone::Quiet, key_size)
-                            }
-                            PadKey::Delete => pin_key(ui, Some(Icon::Backspace), "", tr("Delete"), Tone::Quiet, key_size),
-                            // The one primary, once there is a PIN to confirm.
-                            PadKey::Confirm => {
-                                let tone = if entered >= full { Tone::Primary } else { Tone::Quiet };
-                                pin_key(ui, Some(Icon::Check), "", tr("Confirm"), tone, key_size)
-                            }
-                            PadKey::Cancel | PadKey::FocusFirst => unreachable!("not on the pad"),
-                        };
-                        if key == PadKey::Digit(1) {
-                            first_key = Some(response.id);
-                        }
-                        if response.clicked() {
-                            pressed.push(key);
-                        }
+                ui.add_space(space::M);
+                let digits = vec!['*'; entered];
+                pin_slots(
+                    ui,
+                    &digits,
+                    full,
+                    true,
+                    slot_height,
+                    &trf("{} of {} digits entered", &[&entered, &full]),
+                );
+                ui.add_space(STATUS_GAP);
+                let (words, error) = status.unwrap_or_default();
+                ui.allocate_ui_with_layout(
+                    vec2(inner.width(), STATUS_ROW - 2.0 * STATUS_GAP),
+                    Layout::top_down(Align::Center),
+                    |ui| {
+                        ui.label(
+                            RichText::new(words)
+                                .font(regular(text::LABEL))
+                                .color(if error { ERROR } else { ON_SURFACE_VARIANT }),
+                        );
+                    },
+                );
+                ui.add_space(STATUS_GAP);
+                let key_width = (inner.width() - 2.0 * KEY_GAP) / 3.0;
+                let key_size = vec2(key_width, key_height);
+                let rows: [[PadKey; 3]; 4] = [
+                    [PadKey::Digit(1), PadKey::Digit(2), PadKey::Digit(3)],
+                    [PadKey::Digit(4), PadKey::Digit(5), PadKey::Digit(6)],
+                    [PadKey::Digit(7), PadKey::Digit(8), PadKey::Digit(9)],
+                    [PadKey::Confirm, PadKey::Digit(0), PadKey::Delete],
+                ];
+                for (n, row) in rows.into_iter().enumerate() {
+                    if n > 0 {
+                        ui.add_space(KEY_GAP);
                     }
-                });
-            }
-        });
-        let corner = panel.min_rect().expand(DIALOG_MARGIN).right_top() + vec2(-CLOSE_INSET - CLOSE_SIZE, CLOSE_INSET);
+                    ui.allocate_ui_with_layout(
+                        vec2(inner.width(), key_height),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.x = KEY_GAP;
+                            for key in row {
+                                let response = match key {
+                                    PadKey::Digit(d) => {
+                                        let word = d.to_string();
+                                        pin_key(ui, None, &word, &word, Tone::Quiet, key_size)
+                                    }
+                                    PadKey::Delete => pin_key(
+                                        ui,
+                                        Some(Icon::Backspace),
+                                        "",
+                                        tr("Delete"),
+                                        Tone::Quiet,
+                                        key_size,
+                                    ),
+                                    // The one primary, once there is a PIN to confirm.
+                                    PadKey::Confirm => {
+                                        let tone = if entered >= full {
+                                            Tone::Primary
+                                        } else {
+                                            Tone::Quiet
+                                        };
+                                        pin_key(
+                                            ui,
+                                            Some(Icon::Check),
+                                            "",
+                                            tr("Confirm"),
+                                            tone,
+                                            key_size,
+                                        )
+                                    }
+                                    PadKey::Cancel | PadKey::FocusFirst => {
+                                        unreachable!("not on the pad")
+                                    }
+                                };
+                                if key == PadKey::Digit(1) {
+                                    first_key = Some(response.id);
+                                }
+                                if response.clicked() {
+                                    pressed.push(key);
+                                }
+                            }
+                        },
+                    );
+                }
+            },
+        );
+        let corner = panel.min_rect().expand(DIALOG_MARGIN).right_top()
+            + vec2(-CLOSE_INSET - CLOSE_SIZE, CLOSE_INSET);
         let close = Rect::from_min_size(corner, Vec2::splat(CLOSE_SIZE));
-        let said = if can_cancel { tr("Cancel") } else { tr("Close Nightjar") };
+        let said = if can_cancel {
+            tr("Cancel")
+        } else {
+            tr("Close Nightjar")
+        };
         if round_button(ui, close, Icon::Close, said).clicked() {
             if can_cancel {
                 pressed.push(PadKey::Cancel);
@@ -623,22 +829,32 @@ impl PinLock {
     fn page_ui(&mut self, ui: &mut Ui, pcs: &[(String, String)]) {
         let view = self.store.view();
         // With a list open, Escape (B) only closes the list.
-        let mut close = ui.input(|i| i.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ui.ctx());
+        let mut close =
+            ui.input(|i| i.key_pressed(Key::Escape)) && !egui::Popup::is_any_open(ui.ctx());
         let focus = std::mem::take(&mut self.focus_page);
         page_scroll_from(ui, "pin-lock-page", ToTop::No, PAGE_HEAD_TOP, |ui| {
             column(ui, SETTINGS_W, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
                     ui.set_min_height(BACK_SIZE);
-                    let (slot, _) = ui.allocate_exact_size(Vec2::splat(BACK_SIZE), egui::Sense::hover());
+                    let (slot, _) =
+                        ui.allocate_exact_size(Vec2::splat(BACK_SIZE), egui::Sense::hover());
                     if round_button(ui, slot, Icon::Back, tr("Back to Settings")).clicked() {
                         close = true;
                     }
-                    ui.label(RichText::new(tr("PIN lock")).font(semibold(PAGE_TITLE)).color(PAPER));
+                    ui.label(
+                        RichText::new(tr("PIN lock"))
+                            .font(semibold(PAGE_TITLE))
+                            .color(PAPER),
+                    );
                 });
                 ui.add_space(space::L);
                 if let Some(notice) = self.notice {
-                    ui.label(RichText::new(tr(notice)).font(regular(text::LABEL)).color(OK));
+                    ui.label(
+                        RichText::new(tr(notice))
+                            .font(regular(text::LABEL))
+                            .color(OK),
+                    );
                     ui.add_space(space::S);
                 }
                 self.pin_row(ui, view.has_pin, focus);
@@ -657,7 +873,11 @@ impl PinLock {
 
     /// The PIN itself: setting one, or changing and removing it.
     fn pin_row(&mut self, ui: &mut Ui, has_pin: bool, focus: bool) {
-        let about = if has_pin { NO_LINE } else { en("4 to 8 digits") };
+        let about = if has_pin {
+            NO_LINE
+        } else {
+            en("4 to 8 digits")
+        };
         row(ui, "PIN", about, |ui| {
             ui.horizontal(|ui| {
                 if !has_pin {
@@ -677,12 +897,18 @@ impl PinLock {
                 }
                 if change.clicked() {
                     self.notice = None;
-                    self.pad = Some(Pad::new(Purpose::Verify(After::Change), self.store.as_ref()));
+                    self.pad = Some(Pad::new(
+                        Purpose::Verify(After::Change),
+                        self.store.as_ref(),
+                    ));
                 }
                 let remove = quiet_button(ui, "Remove PIN");
                 if remove.clicked() {
                     self.notice = None;
-                    self.pad = Some(Pad::new(Purpose::Verify(After::Remove), self.store.as_ref()));
+                    self.pad = Some(Pad::new(
+                        Purpose::Verify(After::Remove),
+                        self.store.as_ref(),
+                    ));
                 }
                 remove
             })
@@ -694,11 +920,13 @@ impl PinLock {
     fn lock_rows(&mut self, ui: &mut Ui, view: &crate::pin_lock::View, pcs: &[(String, String)]) {
         row(ui, "Lock", NO_LINE, |ui| {
             let mut mode = view.mode;
-            let shown = Combo::from_id_salt("pin-mode").selected_text(tr(mode_label(mode))).show_ui(ui, |ui| {
-                for choice in Mode::ALL {
-                    ui.selectable_value(&mut mode, choice, tr(mode_label(choice)));
-                }
-            });
+            let shown = Combo::from_id_salt("pin-mode")
+                .selected_text(tr(mode_label(mode)))
+                .show_ui(ui, |ui| {
+                    for choice in Mode::ALL {
+                        ui.selectable_value(&mut mode, choice, tr(mode_label(choice)));
+                    }
+                });
             if mode != view.mode {
                 self.store.set_mode(mode);
                 // Turning the app lock on while using the app must not lock it on the spot.
@@ -709,11 +937,13 @@ impl PinLock {
         if view.mode == Mode::App {
             row(ui, "Ask again after", NO_LINE, |ui| {
                 let mut grace = view.grace_minutes;
-                let shown = Combo::from_id_salt("pin-grace").selected_text(grace_label(grace)).show_ui(ui, |ui| {
-                    for choice in GRACE_CHOICES {
-                        ui.selectable_value(&mut grace, choice, grace_label(choice));
-                    }
-                });
+                let shown = Combo::from_id_salt("pin-grace")
+                    .selected_text(grace_label(grace))
+                    .show_ui(ui, |ui| {
+                        for choice in GRACE_CHOICES {
+                            ui.selectable_value(&mut grace, choice, grace_label(choice));
+                        }
+                    });
                 if grace != view.grace_minutes {
                     self.store.set_grace_minutes(grace);
                 }
@@ -725,7 +955,11 @@ impl PinLock {
             let named: Vec<_> = pcs.iter().filter(|(uuid, _)| !uuid.is_empty()).collect();
             if named.is_empty() {
                 group_row(ui, |ui| {
-                    ui.label(RichText::new(tr("No PCs added yet.")).font(regular(text::BODY)).color(ON_SURFACE_VARIANT));
+                    ui.label(
+                        RichText::new(tr("No PCs added yet."))
+                            .font(regular(text::BODY))
+                            .color(ON_SURFACE_VARIANT),
+                    );
                 });
             }
             for (uuid, name) in named {
@@ -733,7 +967,12 @@ impl PinLock {
                     let mut on = crate::pin_lock::contains(&view.pcs, uuid);
                     let switch = toggle(ui, &mut on);
                     if switch.changed() {
-                        let mut chosen: Vec<String> = view.pcs.iter().filter(|pc| !pc.eq_ignore_ascii_case(uuid)).cloned().collect();
+                        let mut chosen: Vec<String> = view
+                            .pcs
+                            .iter()
+                            .filter(|pc| !pc.eq_ignore_ascii_case(uuid))
+                            .cloned()
+                            .collect();
                         if on {
                             chosen.push(uuid.clone());
                         }
@@ -775,8 +1014,14 @@ const CLOSE_INSET: f32 = 14.0;
 fn problem_text(problem: &Problem, path: &Path) -> String {
     let path = path.display().to_string();
     match problem {
-        Problem::Damaged(_) => trf("The PIN lock file is damaged: {}. Delete this file to remove the PIN lock.", &[&path]),
-        Problem::Unreadable(why) => trf("The PIN lock file cannot be read right now ({}): {}. Nightjar tries again; delete this file to remove the PIN lock.", &[why, &path]),
+        Problem::Damaged(_) => trf(
+            "The PIN lock file is damaged: {}. Delete this file to remove the PIN lock.",
+            &[&path],
+        ),
+        Problem::Unreadable(why) => trf(
+            "The PIN lock file cannot be read right now ({}): {}. Nightjar tries again; delete this file to remove the PIN lock.",
+            &[why, &path],
+        ),
     }
 }
 

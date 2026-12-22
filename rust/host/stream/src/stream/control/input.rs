@@ -107,6 +107,7 @@ pub(super) fn handle_input_packet(
         // the mouse go only to their one holder (`multiclient`).
         Ok(event) if !h.device_guests.admits(s, required_permission(&event)) => None,
         Ok(mut event) => {
+            s.note_input(&event, p.seen);
             let notice = reliable_direct_input_notice(&event);
             super::ps_speaker::input(p, &mut event, speaker);
             p.audio_haptics
@@ -202,8 +203,7 @@ pub(super) fn ensure_input_ready(
     // does. Making it with the first input held that input up.
     #[cfg(any(test, feature = "test-support"))]
     if s.launch.nucleus.is_none()
-        && h.reconnect_fixture
-            .as_ref()
+        && h.reconnect_fixture()
             .is_some_and(|f| f.record_inputs.load(Ordering::Acquire))
     {
         p.injector_tried = true;
@@ -337,7 +337,7 @@ pub(super) fn apply_input(
     } else {
         super::monitor_switch::filter_input(h, p, s, monitor_switches);
         #[cfg(any(test, feature = "test-support"))]
-        if let Some(fixture) = &h.reconnect_fixture
+        if let Some(fixture) = h.reconnect_fixture()
             && fixture.record_inputs.load(Ordering::Acquire)
             && !butterpollo_input_policy::couch_menu::Shared::is_open(s.couch_menu.load())
             && !p.inputs.is_empty()
@@ -373,6 +373,9 @@ pub(super) fn apply_input(
             reason,
             butterpollo_session::session::EVENT_PERIOD,
         );
+    }
+    if batch.tick {
+        s.couch_menu.request_tick();
     }
     menus.send(h, s, batch.nav);
     for e in batch.errors {
@@ -439,8 +442,7 @@ pub(super) fn inject_pending_inputs(
         }
         if !is_ready(p) {
             #[cfg(any(test, feature = "test-support"))]
-            if h.reconnect_fixture
-                .as_ref()
+            if h.reconnect_fixture()
                 .is_some_and(|f| f.record_inputs.load(Ordering::Acquire))
             {
                 apply_input(h, p, &s, menus, monitor_switches, received);
@@ -523,6 +525,7 @@ pub(in crate::stream) fn queue_input(inputs: &mut Vec<input::Input>, event: inpu
                 input::Batch::Stop => {
                     if incoming_gamepad {
                         if is_gamepad_barrier(prior)
+                            || input::Input::blocks_controller_reorder(prior, &event)
                             || std::mem::discriminant(&*prior) == std::mem::discriminant(&event)
                         {
                             break;
@@ -542,7 +545,7 @@ pub(in crate::stream) fn queue_input(inputs: &mut Vec<input::Input>, event: inpu
 }
 
 /// How often an injector made without the controllers tries for them again.
-const PADS_RETRY: Duration = Duration::from_millis(100);
+const PADS_RETRY: Duration = Duration::from_millis(25);
 
 /// The controllers could not be had (the previous stream's are still closing): the stream's
 /// card says keyboard and mouse work meanwhile.

@@ -159,7 +159,7 @@ fn a_background_stream_without_a_hub_handler_on_this_pc() -> Result<()> {
         done: false,
     };
     let owner = client("hw-case", false);
-    let config = Config::default();
+    let config = Config::parse("background_mode = coop_helper").unwrap();
     let warnings = Arc::new(Warnings::default());
     let mut desktop = butterpollo_win_io::nucleus::desktop::Win32::default();
     let boxes_before = windows_boxes(&mut desktop)?;

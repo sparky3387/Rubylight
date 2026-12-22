@@ -22,6 +22,8 @@ pub(super) struct ExtractedOutput {
     pub(super) kind: Option<i64>,
     pub(super) picture_type: Option<i64>,
     pub(super) bytes: Vec<u8>,
+    /// When QueryOutput returned the finished picture: the hardware was done.
+    pub(super) ready_at: Instant,
 }
 
 /// One queued item produced by [`OutputThread`].
@@ -91,10 +93,25 @@ unsafe fn extract_and_release(
     read_kind: bool,
     data: *mut AMFData,
 ) -> Result<ExtractedOutput, AMF_RESULT> {
+    let ready_at = Instant::now();
     // SAFETY: `data` is an owned `AMFBuffer` (inherits `AMFData`) returned by `QueryOutput`.
     // We validate size and native pointer before copying, and always Release before returning.
     unsafe {
         let buffer = data as *mut AMFBuffer;
+        // Checked acquisition: a driver without these slots fails the
+        // extraction instead of panicking the output thread; still release
+        // `data` when the base `Release` slot is present.
+        if super::validate_data(data, "AMF encoder output").is_err()
+            || super::validate_buffer(buffer, "AMF encoder output").is_err()
+        {
+            if !data.is_null()
+                && !(*data).pVtbl.is_null()
+                && let Some(release) = (*(*data).pVtbl).Release
+            {
+                release(data);
+            }
+            return Err(AMF_RESULT_AMF_FAIL);
+        }
         let pts = ((*(*data).pVtbl).GetPts.unwrap())(data);
         let kind = if read_kind {
             read_buffer_kind(codec, buffer)
@@ -131,6 +148,7 @@ unsafe fn extract_and_release(
             kind,
             picture_type,
             bytes,
+            ready_at,
         })
     }
 }
@@ -199,14 +217,23 @@ impl OutputThread {
                     let started = Instant::now();
                     let mut data = ptr::null_mut();
                     let code = query(&mut data);
-                    let nothing = data.is_null()
-                        && matches!(
-                            code,
-                            AMF_RESULT_AMF_OK
-                                | AMF_RESULT_AMF_REPEAT
-                                | AMF_RESULT_AMF_EOF
-                                | AMF_RESULT_AMF_NEED_MORE_INPUT
-                        );
+                    let empty_code = matches!(
+                        code,
+                        AMF_RESULT_AMF_REPEAT | AMF_RESULT_AMF_EOF | AMF_RESULT_AMF_NEED_MORE_INPUT
+                    );
+                    if empty_code && !data.is_null() {
+                        // SAFETY: `data` is an unexpected non-null interface returned alongside
+                        // an empty-output status; release it so no driver buffer leaks.
+                        unsafe {
+                            if !(*data).pVtbl.is_null()
+                                && let Some(release) = (*(*data).pVtbl).Release
+                            {
+                                release(data);
+                            }
+                        }
+                        data = ptr::null_mut();
+                    }
+                    let nothing = data.is_null() && (code == AMF_RESULT_AMF_OK || empty_code);
                     if nothing {
                         if started.elapsed() < UNWAITED {
                             match &timer {

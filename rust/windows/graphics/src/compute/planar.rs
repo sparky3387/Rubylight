@@ -133,8 +133,8 @@ impl Converter {
         }
         self.slots[slot].waits.push(target.fence.clone());
         self.slots[slot].pointer_uploads.clear();
-        if let Some((_, copies)) = &pointer_uploads {
-            for copy in copies {
+        if let Some(uploads) = &pointer_uploads {
+            for copy in &uploads.copies {
                 self.slots[slot].pointer_uploads.push(copy.texture.clone());
             }
         }
@@ -178,8 +178,8 @@ impl Converter {
             } = &self.slots[slot];
             allocator.Reset()?;
             list.Reset(allocator, &planar)?;
-            if let Some((upload, copies)) = &pointer_uploads {
-                Self::record_pointer_uploads(list, upload, copies);
+            if let Some(uploads) = &pointer_uploads {
+                Self::record_pointer_uploads(list, &uploads.buffer, &uploads.copies);
             }
             if let Some(menu) = &menu {
                 menu.copy(list);
@@ -234,30 +234,29 @@ impl Converter {
                     .map_err(Into::into)
             });
         let Slot { fence, list, .. } = &mut self.slots[slot];
-        let (compute, overlay, pointer_upload, pending_pointers) = (
+        let (compute, overlay, pointer_uploads_ring, pending_pointers) = (
             &self.compute,
             &mut self.menu,
-            &mut self.pointer_upload,
+            &mut self.pointer_uploads,
             &mut self.pending_pointers,
         );
-        let has_pointer_uploads = pointer_uploads.is_some();
+        let pointer_upload_index = pointer_uploads.as_ref().map(|uploads| uploads.upload_index);
         submit_slot(
             fence,
             ordered,
             || {
                 overlay.submitting(menu.as_ref());
-                if has_pointer_uploads {
-                    if let Some(upload) = pointer_upload.as_mut() {
-                        upload.fence = u64::MAX;
-                    }
+                if let Some(upload_index) = pointer_upload_index {
+                    pointer_uploads_ring.submitting(upload_index);
                     pending_pointers.clear();
                 }
             },
             || compute.execute(list).inspect_err(|_| compute.retire()),
         )?;
         let submitted_fence = self.slots[slot].fence;
-        if has_pointer_uploads && let Some(upload) = self.pointer_upload.as_mut() {
-            upload.fence = submitted_fence;
+        if let Some(upload_index) = pointer_upload_index {
+            self.pointer_uploads
+                .mark_submitted(upload_index, submitted_fence);
         }
         if let Some(menu) = &menu {
             self.menu_submitted(menu, submitted_fence);

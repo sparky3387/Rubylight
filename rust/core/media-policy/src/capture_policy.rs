@@ -12,6 +12,16 @@ pub fn notification_wait_interval(idle: Duration, pending: bool, poll: Duration)
     }
 }
 
+/// Wait interval for capture backends that poll nonblocking and have no frame
+/// signal (Desktop Duplication, AMD Direct): the recent-frame poll while frames
+/// flow, then at most 1 ms once the source has been idle, so a new picture is
+/// picked up on the next millisecond instead of being held back up to 10 ms by
+/// [`notification_wait_interval`]. The 1 ms recheck still avoids the 2000 Hz
+/// wakeups of an uncapped poll on a static desktop.
+pub fn polling_wait_interval(idle: Duration, poll: Duration) -> Duration {
+    notification_wait_interval(idle, false, poll).min(Duration::from_millis(1))
+}
+
 /// Wait interval for capture backends whose kernel event is signaled synchronously
 /// on every published frame or cursor update (e.g. `idd-push`), where the event is
 /// reset before reading. Sleeps up to 10 ms when nothing is pending so the capture
@@ -165,10 +175,22 @@ pub struct Freshness {
     /// at most `FOCUS_ANIMATING` after the one before (`FOCUS_SUSTAINED`).
     focus_run: Option<u64>,
     extends: bool,
+    /// Consecutive distinct-timestamp captures that fell inside `PICTURE_GAP`
+    /// without extending an animating focus window. Once this reaches
+    /// `STALE_PICTURE_RUN`, prior picture-interval statistics expire so
+    /// switching from a capped cadence to uninterrupted sub-2-ms arrivals
+    /// does not retain stale picture medians/means forever.
+    same_picture_run: usize,
 }
 impl Freshness {
     /// A capture this soon after the previous one belongs to the same picture.
     const PICTURE_GAP: u64 = 2_000_000;
+    /// Consecutive uninterrupted sub-`PICTURE_GAP` arrivals without a new
+    /// picture boundary or background focus-extension after which stale
+    /// picture-interval statistics expire. Above short WGC/cursor duplicate
+    /// bursts (typically 1–4 rapid compositions) while expiring within ~8 ms
+    /// once a source uncaps past 500 Hz.
+    const STALE_PICTURE_RUN: usize = 8;
     /// The focus window animates while its pictures come at least this often
     /// and have come so for `FOCUS_SUSTAINED`; other windows' updates then
     /// extend its latest picture for twice its latest interval, and at least
@@ -414,6 +436,7 @@ impl Freshness {
                 self.focus_at = None;
                 self.focus_start = None;
                 self.focus_interval = None;
+                self.same_picture_run = 0;
                 if captured != previous {
                     self.source_picture = None;
                 }
@@ -423,8 +446,10 @@ impl Freshness {
     }
     /// Account for one publication, once its picture is known.
     fn published(&mut self, captured: u64, same_picture: bool) {
+        let same_timestamp = self.last == Some(captured);
         self.last = Some(captured);
         if !same_picture {
+            self.same_picture_run = 0;
             match self.picture {
                 Some(start) if captured - start <= 500_000_000 => {
                     self.pictures[self.picture_next] = captured - start;
@@ -447,6 +472,21 @@ impl Freshness {
                 self.picture_median = Some(median);
                 self.picture_late = Some(pictures[self.picture_count * 7 / 8]);
                 self.picture_mean = self.whole_picture_mean(median);
+            }
+        } else if self.extends {
+            self.same_picture_run = 0;
+        } else if !same_timestamp {
+            self.same_picture_run = self.same_picture_run.saturating_add(1);
+            if self.same_picture_run >= Self::STALE_PICTURE_RUN {
+                self.picture = None;
+                self.picture_count = 0;
+                self.picture_next = 0;
+                self.picture_median = None;
+                self.picture_mean = None;
+                self.picture_late = None;
+                self.focus_start = None;
+                self.focus_interval = None;
+                self.focus_run = None;
             }
         }
         // Polling reads the same history many times between frames. Recompute
@@ -573,6 +613,13 @@ pub fn merge_focus(earlier: Option<bool>, later: Option<bool>) -> Option<bool> {
         _ => None,
     }
 }
+/// A cursor publication can replace a new desktop in the capture slot
+/// before this stream sees it. Only a known desktop already submitted by
+/// this consumer is safe to treat as unchanged (idd-push and duplication).
+pub fn desktop_changed(desktop_updated: bool, origin: u64, submitted_origin: u64) -> bool {
+    desktop_updated || origin == 0 || origin != submitted_origin
+}
+
 /// Whether `idd-push` may opt into `rubylight-vdisplay` hardware cursor separation based on
 /// static config (`client_cursor` enabled).
 pub fn idd_hardware_cursor(config: &butterpollo_config::config::Config) -> bool {
@@ -596,3 +643,189 @@ pub const fn idd_hardware_cursor_for_stream(
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod stale_picture_tests {
+    use super::*;
+    use crate::phase_sync::PhaseSync;
+    use rubylight_protocol::phase_lock::{PhaseLock, Report};
+
+    const SIXTY_NS: u64 = 16_666_667;
+
+    fn report(period_ns: u32, lead_ns: i32) -> [u8; 16] {
+        Report {
+            frames: 30,
+            period_ns,
+            lead_ns,
+            spread_ns: 200_000,
+        }
+        .encode()
+    }
+
+    #[test]
+    fn short_sub_gap_duplicate_bursts_preserve_picture_cadence() {
+        let mut cadence = Freshness::default();
+        let mut at = 1_000_000_000u64;
+        for frame in 0..30u64 {
+            at += SIXTY_NS;
+            cadence.observe(at, 100_000);
+            // Inject short bursts of 2–4 rapid duplicate/sub-frame compositions
+            // (0.3 ms apart) after establishing 60 Hz history.
+            if frame >= 15 {
+                let burst = 2 + (frame % 3); // 2, 3, or 4 sub-2-ms arrivals
+                for k in 1..=burst {
+                    cadence.observe(at + k * 300_000, 100_000);
+                }
+            }
+            if frame >= 6 {
+                assert_eq!(cadence.picture_start(), Some(at), "frame {frame}");
+                assert_eq!(cadence.picture_interval(), Some(SIXTY_NS), "frame {frame}");
+                assert_eq!(
+                    cadence.picture_mean_interval(),
+                    Some(SIXTY_NS),
+                    "frame {frame}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn background_focus_extension_does_not_expire_focus_picture_cadence() {
+        let ms = 1_000_000u64;
+        let mut cadence = Freshness::default();
+        // Establish an animating 60 Hz focus window for >500 ms.
+        for frame in 0..40u64 {
+            cadence.observe_focus((1000 + 16 * frame) * ms, 100_000, Some(true));
+        }
+        let anchor = cadence.picture_start();
+        assert_eq!(cadence.picture_interval(), Some(16 * ms));
+        // Even 12 rapid background updates (1 ms apart) while extending the focus
+        // picture must not expire the focus window's 60 Hz picture statistics.
+        for offset in 1..=12u64 {
+            cadence.observe_focus((1000 + 16 * 39 + offset) * ms, 100_000, Some(false));
+            assert!(cadence.extends_picture());
+            assert_eq!(cadence.picture_start(), anchor);
+            assert_eq!(cadence.picture_interval(), Some(16 * ms));
+            assert_eq!(cadence.picture_mean_interval(), Some(16 * ms));
+        }
+    }
+
+    #[test]
+    fn fixed_grid_phase_lock_exits_stand_aside_when_capped_60hz_uncaps_to_1ms_arrivals() {
+        let sixty = Duration::from_nanos(SIXTY_NS);
+        let margin = PhaseLock::DEFAULT_MARGIN_NS as i32;
+        let early = (SIXTY_NS / 2) as i32;
+
+        for focus in [None, Some(true)] {
+            let mut now = Instant::now();
+            let mut cadence = Freshness::default();
+            let mut sync = PhaseSync::default();
+            sync.on_payload(now, &report(SIXTY_NS as u32, early));
+
+            // 1) 60 Hz capped gameplay establishes 60 Hz picture statistics and puts
+            // Fixed Grid Phase Lock into stand-aside.
+            let mut ts = 1_000_000_000u64;
+            for frame in 0..45u64 {
+                ts += SIXTY_NS;
+                cadence.observe_focus(ts, 100_000, focus);
+                let (picture, mean) = PhaseSync::grid_source_cadence(
+                    cadence.picture_interval().map(Duration::from_nanos),
+                    cadence.picture_mean_interval().map(Duration::from_nanos),
+                    cadence.median_interval().map(Duration::from_nanos),
+                    cadence.mean_interval().map(Duration::from_nanos),
+                );
+                sync.set_grid_source(picture, mean, sixty);
+                if frame % 30 == 0 {
+                    now += Duration::from_millis(500);
+                    sync.on_payload(now, &report(SIXTY_NS as u32, early));
+                }
+                let _ = sync.interval(now, sixty);
+            }
+            assert_eq!(cadence.picture_interval(), Some(SIXTY_NS));
+            assert_eq!(cadence.picture_mean_interval(), Some(SIXTY_NS));
+            assert!(
+                sync.standing_aside(),
+                "focus={focus:?}: 60 Hz capped source must stand aside"
+            );
+            assert_eq!(sync.interval(now, sixty), None);
+
+            // 2) Source uncaps to uninterrupted 1 ms (1000 Hz) arrivals. Feed 16
+            // captures per 60 Hz stream frame, just like an uncapped source sampled
+            // on a 60 Hz Fixed Grid.
+            let mut exited_stand_aside = false;
+            for stream_frame in 0..140u32 {
+                for _ in 0..16u64 {
+                    ts += 1_000_000;
+                    cadence.observe_focus(ts, 100_000, focus);
+                }
+                // After the first 16 uncapped 1 ms captures, stale 60 Hz picture stats
+                // must have expired and raw capture cadence must fall back to 1 ms.
+                assert_eq!(
+                    cadence.picture_interval(),
+                    None,
+                    "focus={focus:?} stream_frame={stream_frame}"
+                );
+                assert_eq!(
+                    cadence.picture_mean_interval(),
+                    None,
+                    "focus={focus:?} stream_frame={stream_frame}"
+                );
+                let (picture, mean) = PhaseSync::grid_source_cadence(
+                    cadence.picture_interval().map(Duration::from_nanos),
+                    cadence.picture_mean_interval().map(Duration::from_nanos),
+                    cadence.median_interval().map(Duration::from_nanos),
+                    cadence.mean_interval().map(Duration::from_nanos),
+                );
+                assert_eq!(
+                    (picture, mean),
+                    (
+                        Some(Duration::from_millis(1)),
+                        Some(Duration::from_millis(1))
+                    ),
+                    "focus={focus:?} stream_frame={stream_frame}"
+                );
+                sync.set_grid_source(picture, mean, sixty);
+                if stream_frame % 30 == 0 {
+                    now += Duration::from_millis(500);
+                    sync.on_payload(now, &report(SIXTY_NS as u32, margin));
+                }
+                let _ = sync.interval(now, sixty);
+                if !sync.standing_aside() {
+                    exited_stand_aside = true;
+                }
+            }
+            assert!(
+                exited_stand_aside && !sync.standing_aside(),
+                "focus={focus:?}: Phase Lock must exit stand-aside after uncapping to 1 ms arrivals"
+            );
+            // Next client report relocks cleanly at nominal 60 Hz without carried-over drift.
+            now += Duration::from_millis(500);
+            sync.on_payload(now, &report(SIXTY_NS as u32, margin));
+            assert_eq!(sync.interval(now, sixty), Some(sixty));
+
+            // 3) Re-capping back to 60 Hz re-learns clean 60 Hz picture intervals
+            // (no huge stale gap from pre-uncap) and re-enters stand-aside cleanly.
+            for frame in 0..45u64 {
+                ts += SIXTY_NS;
+                cadence.observe_focus(ts, 100_000, focus);
+                let (picture, mean) = PhaseSync::grid_source_cadence(
+                    cadence.picture_interval().map(Duration::from_nanos),
+                    cadence.picture_mean_interval().map(Duration::from_nanos),
+                    cadence.median_interval().map(Duration::from_nanos),
+                    cadence.mean_interval().map(Duration::from_nanos),
+                );
+                sync.set_grid_source(picture, mean, sixty);
+                if frame % 30 == 0 {
+                    now += Duration::from_millis(500);
+                    sync.on_payload(now, &report(SIXTY_NS as u32, early));
+                }
+                let _ = sync.interval(now, sixty);
+            }
+            assert_eq!(cadence.picture_interval(), Some(SIXTY_NS));
+            assert!(
+                sync.standing_aside(),
+                "focus={focus:?}: re-capping to 60 Hz must re-enter stand-aside"
+            );
+        }
+    }
+}

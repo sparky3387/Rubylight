@@ -46,9 +46,12 @@ async fn until(what: &str, ready: impl Fn() -> bool) {
         tokio::task::yield_now().await;
     }
 }
-/// A device asking to pair: its certificate request waits for the PIN.
-async fn asking(f: &Fixture, name: &str) -> (crypto::Identity, String) {
-    let client = Identity::generate().unwrap();
+/// A device asking to pair with a caller-supplied identity: its certificate request waits for the PIN.
+async fn asking_with(
+    f: &Fixture,
+    name: &str,
+    client: crypto::Identity,
+) -> (crypto::Identity, String) {
     let request = device_request(&client, name, None);
     let host = f.host.clone();
     tokio::spawn(async move { do_pair(host, &request, PEER.parse().unwrap()).await });
@@ -58,6 +61,15 @@ async fn asking(f: &Fixture, name: &str) -> (crypto::Identity, String) {
     })
     .await;
     (client, id)
+}
+/// A device asking to pair: its certificate request waits for the PIN.
+async fn asking(f: &Fixture, name: &str) -> (crypto::Identity, String) {
+    let client = match name {
+        "TV" | "LivingRoomTV" => test_client_identity(),
+        "Console" => test_extra_identity(),
+        _ => unused_test_identity(&f.host),
+    };
+    asking_with(f, name, client).await
 }
 fn saved(f: &Fixture, name: &str) -> Option<Client> {
     f.host

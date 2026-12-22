@@ -1,4 +1,4 @@
-import contextlib, hashlib, importlib.util, io, json, os, pathlib, re, shutil, subprocess, sys, tempfile, textwrap, tomllib, unittest
+import base64, contextlib, hashlib, importlib.util, io, json, os, pathlib, re, shutil, subprocess, sys, tempfile, textwrap, tomllib, unittest
 import urllib.error, urllib.request, zipfile
 import xml.etree.ElementTree as ET
 from unittest import mock
@@ -777,7 +777,7 @@ class Signing(unittest.TestCase):
         # the release publish made, without signing anything.
         job = lambda name: re.search(rf'(?ms)^  {name}:\n(.*?)(?=^  \S)', self.workflow)[1]
         publish = job('publish')
-        self.assertIn('    needs: [tag, test, lint, windows, certum]\n', publish)
+        self.assertIn('    needs: [tag, test, lint, web-lint, windows, certum]\n', publish)
         self.assertNotIn('nvidia', publish)
         self.assertNotIn('nvidia', job('certum').split('steps:')[0])
         assets = job('nvidia-assets')
@@ -833,10 +833,10 @@ class Signing(unittest.TestCase):
         self.assertIn('.\\client\\scripts\\certum-login.ps1', certum)
         self.assertIn('.\\rust\\release\\sign-local.ps1 -Tag "v$env:VERSION" -From unsigned -NoUpload', certum)
         self.assertIn('name: rubylight-signed', certum)
-        for other in ('tag', 'test', 'lint', 'windows', 'nvidia', 'publish', 'nvidia-assets'):
+        for other in ('tag', 'test', 'lint', 'web-lint', 'windows', 'nvidia', 'publish', 'nvidia-assets'):
             self.assertNotIn('CERTUM_TOTP_SECRET', job(other), other)
         publish = job('publish')
-        self.assertIn('needs: [tag, test, lint, windows, certum]', publish)
+        self.assertIn('needs: [tag, test, lint, web-lint, windows, certum]', publish)
         self.assertIn("(vars.CERTUM_SIGNING != 'true' || needs.tag.outputs.sign == 'true' || needs.certum.result == 'success')", publish)
         self.assertIn("CERTUM_SIGNED: ${{ needs.certum.result == 'success' }}", publish)
         self.assertIn('gh run download "$GITHUB_RUN_ID" -n rubylight-signed -D out', publish)
@@ -956,8 +956,9 @@ class Signing(unittest.TestCase):
         # own-process service gives, so it runs under either.
         supervisor = (ROOT / 'rust/service/src/supervisor.rs').read_text(encoding='utf-8')
         self.assertEqual(supervisor.count('NAME'), 4)  # Its comment, the constant and these:
-        self.assertIn('service_dispatcher::start(NAME, ffi_main)', supervisor)
-        self.assertIn('service_control_handler::register(NAME,', supervisor)
+        self.assertIn('SERVICE_WIN32_OWN_PROCESS', supervisor)
+        self.assertIn('StartServiceCtrlDispatcherW(table.as_ptr())', supervisor)
+        self.assertIn('RegisterServiceCtrlHandlerExW(PCWSTR(service_name.as_ptr()),', supervisor)
 
     def test_the_display_driver_is_packaged_where_setup_and_signing_look(self):
         # rust/build.ps1 lays the package out; setup and the signing steps
@@ -982,6 +983,8 @@ class Signing(unittest.TestCase):
         # A default build number lost to an installed development build: the
         # packaged driver carries the release version.
         self.assertIn("'build-package.ps1') -Version $driverVersion", build)
+        for folder, driver in (('displayDriver', 'vdisplay'), ('gamepadDriver', 'vgamepad')):
+            self.assertIn(fr'Assert-DriverVersion "${folder}\rubylight_{driver}.inf" $driverVersion', build)
         script = r'drivers\\rubylight-display\\install-local.ps1'
         self.assertIn(f'"{script}"', install)
         # The service sets the driver up again only when it is missing
@@ -1072,43 +1075,132 @@ class Signing(unittest.TestCase):
         self.assertNotIn('-Class System', get_device)
 
 
+@unittest.skipUnless(shutil.which('pwsh'), 'PowerShell 7')
+class DriverPackageVersion(unittest.TestCase):
+    def test_driver_version_survives_a_cold_or_warm_header_cache(self):
+        # Exercise the actual environment handoff, without downloading a kit,
+        # loading a driver or entering a Visual Studio developer shell.
+        env = (ROOT / 'rust/drivers/rubylight-vdisplay/driver-env.ps1').read_text(encoding='utf-8')
+        handoff = env[env.index('Remove-Item Env:CARGO_TARGET_DIR'):]
+        build = (ROOT / 'rust/build.ps1').read_text(encoding='utf-8')
+        start = build.index('function Assert-DriverVersion')
+        guard = build[start:build.index('\n}\n', start) + 3]
+        with tempfile.TemporaryDirectory() as work:
+            path = pathlib.Path(work)
+            (path / 'driver-env.ps1').write_text(handoff, encoding='utf-8')
+            (path / 'fetch-iddcx.ps1').write_text(r"""
+                $iddcxRoot = Join-Path $PSScriptRoot 'headers'
+                if (!(Test-Path $iddcxRoot)) {
+                    $version = '10.0.28000.2526'
+                    $package = 'kit'
+                    New-Item -ItemType Directory -Path $iddcxRoot | Out-Null
+                }
+            """, encoding='utf-8')
+            (path / 'verify.ps1').write_text(guard + r"""
+                $ErrorActionPreference = 'Stop'
+                foreach ($phase in 'cold', 'warm') {
+                    $Version = '7.9.5.8405'
+                    $package = 'display'
+                    . ./driver-env.ps1
+                    if ($Version -ne '7.9.5.8405' -or $package -ne 'display' -or
+                        $env:RLVD_IDDCX_ROOT -ne (Join-Path $PSScriptRoot 'headers')) {
+                        throw "driver version changed during $phase fetch"
+                    }
+                }
+                $good = "DriverVer = 12/17/2026,$Version"
+                $good | Set-Content driver.inf -Encoding Unicode
+                Assert-DriverVersion ./driver.inf $Version
+                foreach ($bad in 'DriverVer=12/17/2026,10.0.28000.2526', "$good.1", "$good`n$good", 'DriverVer=', '[Version]') {
+                    $bad | Set-Content driver.inf
+                    try { Assert-DriverVersion ./driver.inf $Version }
+                    catch {
+                        if ($_.Exception.Message -like 'Expected DriverVer *') { continue }
+                        throw
+                    }
+                    throw 'wrong or ambiguous version accepted'
+                }
+            """, encoding='utf-8')
+            subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', 'verify.ps1'],
+                           cwd=work, check=True, timeout=30)
+
+
+_DRIVER_POLICY_CASES = (
+    ('sac_on', 1, 0, 0),
+    ('sac_evaluating', 2, 0, 0),
+    ('s_mode', 0, 1, 0),
+    ('umci_enforced', 0, 0, 2),
+    ('hvci_only', 0, 0, 0),
+)
+
+
+def _driver_policy_script(driver):
+    installer = (ROOT / 'rust/drivers' / driver / 'install-local.ps1').read_text(encoding='utf-8')
+    start = installer.index('function Get-Refusal {')
+    function = installer[start:installer.index('\n}\n', start) + 3]
+    rows = ',\n            '.join(
+        f"@{{ name = '{name}'; sac = {sac}; sku = {sku}; umci = {umci} }}"
+        for name, sac, sku, umci in _DRIVER_POLICY_CASES
+    )
+    return textwrap.dedent("""\
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+        $script:mockPolicy = $null
+        $script:mockGuard = $null
+        function Get-ItemProperty { $script:mockPolicy }
+        function Get-CimInstance { $script:mockGuard }
+        """) + function + textwrap.dedent(f"""
+        $cases = @(
+            {rows}
+        )
+        $results = @{{}}
+        foreach ($case in $cases) {{
+            $script:mockPolicy = [pscustomobject]@{{ VerifiedAndReputablePolicyState = $case.sac; SkuPolicyRequired = $case.sku }}
+            $script:mockGuard = [pscustomobject]@{{ UsermodeCodeIntegrityPolicyEnforcementStatus = $case.umci; CodeIntegrityPolicyEnforcementStatus = 2 }}
+            $r = Get-Refusal
+            $results[$case.name] = if ($r) {{ [string]$r }} else {{ 'NONE' }}
+        }}
+        $results | ConvertTo-Json -Compress
+        """)
+
+
+def _run_driver_policy_cases(driver):
+    script = _driver_policy_script(driver)
+    encoded = base64.b64encode(script.encode('utf-16le')).decode('ascii')
+    result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-EncodedCommand', encoded],
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        raise AssertionError(f'{driver} Get-Refusal policy check failed: {result.stderr or result.stdout}')
+    return json.loads(result.stdout.strip())
+
+
 @unittest.skipUnless(os.name == 'nt', 'Windows PowerShell')
 class DisplayDriverPolicy(unittest.TestCase):
     """install-local.ps1's Get-Refusal against the policies that refuse a
     driver signed on the PC, with the registry and WMI answers mocked."""
 
-    def refusal(self, sac=0, sku=0, umci=0):
-        installer = (ROOT / 'rust/drivers/rubylight-vdisplay/install-local.ps1').read_text(encoding='utf-8')
-        start = installer.index('function Get-Refusal {')
-        function = installer[start:installer.index('\n}\n', start) + 3]
-        script = textwrap.dedent(f"""
-            function Get-ItemProperty {{ [pscustomobject]@{{ VerifiedAndReputablePolicyState = {sac}; SkuPolicyRequired = {sku} }} }}
-            function Get-CimInstance {{ [pscustomobject]@{{ UsermodeCodeIntegrityPolicyEnforcementStatus = {umci}; CodeIntegrityPolicyEnforcementStatus = 2 }} }}
-            """) + function + "\n$r = Get-Refusal\nif ($r) { $r } else { 'NONE' }\n"
-        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', '-'],
-                                input=script, capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout.strip()
+    @classmethod
+    def setUpClass(cls):
+        cls.results = _run_driver_policy_cases('rubylight-vdisplay')
 
     def test_smart_app_control_on_refuses_and_says_what_to_do(self):
-        text = self.refusal(sac=1)
+        text = self.results['sac_on']
         self.assertTrue(text.startswith('Smart App Control is on'), text)
         self.assertIn('signed Rubylight release', text)
         self.assertIn('physical display', text)
 
     def test_smart_app_control_evaluating_does_not_refuse(self):
-        self.assertEqual(self.refusal(sac=2), 'NONE')
+        self.assertEqual(self.results['sac_evaluating'], 'NONE')
 
     def test_s_mode_refuses(self):
-        self.assertTrue(self.refusal(sku=1).startswith('Windows runs in S mode'))
+        self.assertTrue(self.results['s_mode'].startswith('Windows runs in S mode'))
 
     def test_an_enforced_app_control_policy_refuses(self):
-        self.assertTrue(self.refusal(umci=2).startswith('An App Control policy'))
+        self.assertTrue(self.results['umci_enforced'].startswith('An App Control policy'))
 
     def test_memory_integrity_alone_does_not_refuse(self):
         # Kernel-mode code integrity (HVCI) is on in the mock; the driver
         # installs there, as on the development PC.
-        self.assertEqual(self.refusal(), 'NONE')
+        self.assertEqual(self.results['hvci_only'], 'NONE')
 
 
 @unittest.skipUnless(os.name == 'nt', 'Windows PowerShell')
@@ -1116,36 +1208,27 @@ class GamepadDriverPolicy(unittest.TestCase):
     """install-local.ps1's Get-Refusal for the virtual gamepad driver against the
     policies that refuse a driver signed on the PC."""
 
-    def refusal(self, sac=0, sku=0, umci=0):
-        installer = (ROOT / 'rust/drivers/rubylight-vgamepad/install-local.ps1').read_text(encoding='utf-8')
-        start = installer.index('function Get-Refusal {')
-        function = installer[start:installer.index('\n}\n', start) + 3]
-        script = textwrap.dedent(f"""
-            function Get-ItemProperty {{ [pscustomobject]@{{ VerifiedAndReputablePolicyState = {sac}; SkuPolicyRequired = {sku} }} }}
-            function Get-CimInstance {{ [pscustomobject]@{{ UsermodeCodeIntegrityPolicyEnforcementStatus = {umci}; CodeIntegrityPolicyEnforcementStatus = 2 }} }}
-            """) + function + "\n$r = Get-Refusal\nif ($r) { $r } else { 'NONE' }\n"
-        result = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', '-'],
-                                input=script, capture_output=True, text=True, timeout=60)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        return result.stdout.strip()
+    @classmethod
+    def setUpClass(cls):
+        cls.results = _run_driver_policy_cases('rubylight-vgamepad')
 
     def test_smart_app_control_on_refuses_and_says_what_to_do(self):
-        text = self.refusal(sac=1)
+        text = self.results['sac_on']
         self.assertTrue(text.startswith('Smart App Control is on'), text)
         self.assertIn('signed Rubylight release', text)
         self.assertIn('controller input', text)
 
     def test_smart_app_control_evaluating_does_not_refuse(self):
-        self.assertEqual(self.refusal(sac=2), 'NONE')
+        self.assertEqual(self.results['sac_evaluating'], 'NONE')
 
     def test_s_mode_refuses(self):
-        self.assertTrue(self.refusal(sku=1).startswith('Windows runs in S mode'))
+        self.assertTrue(self.results['s_mode'].startswith('Windows runs in S mode'))
 
     def test_an_enforced_app_control_policy_refuses(self):
-        self.assertTrue(self.refusal(umci=2).startswith('An App Control policy'))
+        self.assertTrue(self.results['umci_enforced'].startswith('An App Control policy'))
 
     def test_memory_integrity_alone_does_not_refuse(self):
-        self.assertEqual(self.refusal(), 'NONE')
+        self.assertEqual(self.results['hvci_only'], 'NONE')
 
 
 class LinkCompare(unittest.TestCase):
@@ -1419,6 +1502,21 @@ class PortedCredits(unittest.TestCase):
                 self.assertNotIn(name, text, path)
 
 
+@unittest.skipUnless(sys.platform == 'win32', 'the stream fixtures use Windows')
+class StreamArguments(unittest.TestCase):
+    def test_help_formats_gpu_load_without_starting_a_stream(self):
+        import runpy
+        tool = ROOT / 'rust/release/e2e.py'
+        output = io.StringIO()
+        with mock.patch.object(sys, 'path', [str(tool.parent), *sys.path]), \
+                mock.patch.object(sys, 'argv', [str(tool), '--help']), \
+                mock.patch.dict(sys.modules, requests=mock.Mock()), \
+                contextlib.redirect_stdout(output), self.assertRaises(SystemExit) as stopped:
+            runpy.run_path(str(tool), run_name='__main__')
+        self.assertEqual(stopped.exception.code, 0)
+        self.assertIn('99% 3D GPU load', ' '.join(output.getvalue().split()))
+
+
 class ReceiverPath(unittest.TestCase):
     """The receiver finds the FFmpeg it was built with, not the package's minimal one."""
 
@@ -1555,6 +1653,40 @@ class DemoContent(unittest.TestCase):
         self.assertFalse(self.evaluate(client.replace('fps=60.000', 'fps=50.000'), 0, 'hevc', '1920x1080x60', content=kept)['passed'])
         self.assertFalse(self.evaluate(client, 0, 'pyrowave', '1920x1080x60', content=kept)['passed'])
 
+    def test_player_closes_log_and_kills_stalled_process_on_failure_and_stop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            clip = root / 'clip.y4m'
+            clip.write_bytes(b'YUV4MPEG2 W1920 H1080 F60:1 C420jpeg\nFRAME\n' + b'\x00' * (1920 * 1080 * 3 // 2))
+            log1 = root / 'spawn-fail.log'
+            with mock.patch.object(self.content._user32, 'GetForegroundWindow', return_value=42), \
+                    mock.patch.object(self.content.subprocess, 'Popen', side_effect=FileNotFoundError('no ffplay')):
+                with self.assertRaises(FileNotFoundError):
+                    self.content.Player('ffplay', clip, 1920, 1080, 0, 0, log1)
+            # File must be unlocked/closed so another open/unlink succeeds.
+            log1.unlink()
+
+            log2 = root / 'stalled.log'
+            proc = mock.Mock(pid=4321)
+            proc.poll.return_value = None
+            proc.wait.side_effect = [subprocess.TimeoutExpired('ffplay', 10), 0]
+            with mock.patch.object(self.content._user32, 'GetForegroundWindow', return_value=42), \
+                    mock.patch.object(self.content.subprocess, 'Popen', return_value=proc), \
+                    mock.patch.object(self.content, 'end_with_this_process', return_value=99), \
+                    mock.patch.object(self.content, 'keep_timer_resolution'), \
+                    mock.patch.object(self.content, 'find_window', return_value=77), \
+                    mock.patch.object(self.content, 'toggle_pause'), \
+                    mock.patch.object(self.content, 'send_to_back'), \
+                    mock.patch.object(self.content, 'give_focus_back'), \
+                    mock.patch.object(self.content._kernel32, 'CloseHandle') as close_handle:
+                player = self.content.Player('ffplay', clip, 1920, 1080, 0, 0, log2)
+                player.stop()
+            proc.terminate.assert_called_once_with()
+            proc.kill.assert_called_once_with()
+            close_handle.assert_called_once_with(99)
+            self.assertTrue(player.log_file.closed)
+            log2.unlink()
+
 
 class SinkVolume(unittest.TestCase):
     """rc.4's tone checks ran into Steam Streaming Speakers at 2 % volume: the result says so, the check never changes it."""
@@ -1661,6 +1793,7 @@ class MachineLoad(unittest.TestCase):
         self.assertTrue(0 <= load['cpu_percent'] <= 100, load)
         self.assertIsInstance(load['busy_tools'], list)
 
+    @unittest.skipUnless(os.name == 'nt', 'Windows CPU counters')
     def test_the_verdict_is_written_for_e2e(self):
         with tempfile.TemporaryDirectory() as temp:
             out = pathlib.Path(temp) / 'quiet.json'
@@ -1704,6 +1837,9 @@ if os.environ.get('FAKE_STEAL'):
 case = work / 'e2e-hevc'
 case.mkdir(exist_ok=True)
 result = dict(passed=code == 0, failures=[] if code == 0 else ['frame delivery has excessive gaps'], quiet_wait=quiet)
+if code == 3 and os.environ.get('FAKE_REPORT_FAILURE'):
+    (case / 'result.json').write_text('{')
+    sys.exit(code)
 if code == 3:
     result['gpu_hang'] = 'slow encoder call call="AMF QueryOutput" elapsed_ms=3000'
 (case / 'result.json').write_text(json.dumps(result))
@@ -1716,7 +1852,7 @@ $python = $env:FAKE_PYTHON
 $tools = $env:FAKE_TOOLS
 . $env:CHECK_STREAMS
 Initialize-CheckLocks $Locks -GpuLockHeld:$GpuLockHeld
-$CheckLockPause = 0; $CheckLockBackoff = 0.2; $CheckLockPoll = 0.1
+$CheckLockPause = 0; $CheckLockBackoff = if ($env:FAKE_LOCK_BACKOFF) { [double] $env:FAKE_LOCK_BACKOFF } else { 0.2 }; $CheckLockPoll = 0.1
 if ($env:FAKE_GPU_DEADLINE) { $CheckGpuDeadline = [double] $env:FAKE_GPU_DEADLINE; $CheckGpuWarning = 0.3 }
 if ($env:FAKE_BUILD_DEADLINE) { $CheckBuildDeadline = [double] $env:FAKE_BUILD_DEADLINE }
 Invoke-StreamCase 'hevc' @('--work', $Run) $Run
@@ -1812,6 +1948,11 @@ class CheckStreams(unittest.TestCase):
                 self.assertIn('AMD video engine hang: slow encoder call', run.stdout)
                 self.assertReleased()
 
+    def test_unreadable_hang_report_with_lock_loss_still_exits_three_without_retry(self):
+        run, held, _ = self.stream('3,0', FAKE_REPORT_FAILURE='1', FAKE_STEAL='1')
+        self.assertEqual((run.returncode, len(held)), (3, 1), run.stdout + run.stderr)
+        self.assertIn('result.json unavailable', run.stdout)
+
     def test_a_lock_held_by_a_parent_or_the_caller_is_used_not_waited_for(self):
         batch = f'tools/hw/run.py --batch desktop pid {os.getpid()} since 2026-10-29 02:00'
         (self.locks / 'GPU-LOCK').write_text(batch)
@@ -1828,27 +1969,39 @@ class CheckStreams(unittest.TestCase):
     def test_a_busy_build_lock_gives_the_gpu_back_and_tries_again(self):
         import threading, time
         (self.locks / 'BUILD-LOCK').write_text('pacing2 narrow 2026-10-29T02:00:00 pid=4242')
-        gpu_while_waiting = []
+        gpu = self.locks / 'GPU-LOCK'
+        give_backs = []
         def builder():
-            # From the check's first try on, as PowerShell takes a while to start.
+            # Release BUILD-LOCK only after the check has given GPU-LOCK back three
+            # times (held->free transitions), not after a fixed wall-clock window.
+            # The old form sampled every 0.1 s for 2 s and required a majority free:
+            # under heavy CPU load PowerShell's per-try work (process and file
+            # queries between GPU-LOCK create and delete) stretches while the
+            # backoff sleep does not, so the held duty cycle flips with load --
+            # gate round 14 saw 15 of 20 samples held (5 free, threshold 10).
+            # Transitions cannot be invented by load, a missed poll only waits for
+            # a later retry, and every counted give-back happens while this thread
+            # still holds BUILD-LOCK, so it cannot be the check's final release.
+            # The 0.5 s test backoff (production: 20 s, check_streams.ps1) keeps
+            # each free window far above the 10 ms poll interval.
+            seen_held = False
             deadline = time.monotonic() + 60
-            while not (self.locks / 'GPU-LOCK').exists() and time.monotonic() < deadline:
+            while len(give_backs) < 3 and time.monotonic() < deadline:
+                if gpu.exists():
+                    seen_held = True
+                elif seen_held:
+                    give_backs.append(True)
+                    seen_held = False
                 time.sleep(.01)
-            for _ in range(20):
-                time.sleep(.1)
-                gpu_while_waiting.append((self.locks / 'GPU-LOCK').exists())
-            (self.locks / 'BUILD-LOCK').unlink()
+            (self.locks / 'BUILD-LOCK').unlink(missing_ok=True)
         thread = threading.Thread(target=builder)
         thread.start()
-        run, held, _ = self.stream('0')
+        run, held, _ = self.stream('0', FAKE_LOCK_BACKOFF='0.5')
         thread.join()
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('waiting for the build lock', run.stdout)
         self.assertTrue(held[0]['GPU-LOCK'] and held[0]['BUILD-LOCK'].startswith('check '), held)
-        # Held only for the instant of each try while the build runs. A check that kept the
-        # GPU lock while it waited would show none free; a slow runner's first try held it
-        # for half a second (5 of the 20 samples).
-        self.assertGreater(gpu_while_waiting.count(False), 10, gpu_while_waiting)
+        self.assertGreaterEqual(len(give_backs), 3, f'GPU give-backs while BUILD-LOCK was busy: {len(give_backs)}')
         self.assertReleased()
 
     def test_a_lock_taken_over_by_another_session_is_left_alone_and_reported(self):
@@ -2010,23 +2163,28 @@ try { throw 'synthetic check failure' } finally { Lock-Release $CheckRunLock $wr
         host_sha = hashlib.sha256(b'host').hexdigest()
         (work / 'e2e-1').mkdir()
         (work / 'e2e-2').mkdir()
-        cases = [('h264', False, False, '1920x1080x60', 'h264-1'), ('hevc', False, False, '1920x1080x60', 'hevc-base'),
-                 ('av1', False, False, '1920x1080x60', 'av1-1'), ('hevc', True, False, '1920x1080x60', 'hevc-vrr'),
+        cases = [('h264', False, False, '1920x1080x60', 'h264'), ('hevc', False, False, '1920x1080x60', 'hevc'),
+                 ('av1', False, False, '1920x1080x60', 'av1'), ('hevc', True, False, '1920x1080x60', 'hevc-vrr'),
                  ('hevc', False, True, '1920x1080x60', 'hevc-recovery'),
                  ('hevc', False, False, '2560x1440x120', 'hevc-120'),
+                 ('hevc', False, False, '2560x1440x144', 'hevc-144'),
                  ('hevc', False, False, '2560x1440x120', 'hevc-warp'),
                  ('hevc', False, False, '1920x1080x60', 'hevc-behind'),
-                 ('pyrowave', False, False, '1920x1080x60', 'pyro'),
-                 ('pyrowave-hdr-444', False, False, '1920x1080x60', 'pyro-hdr')]
-        for i, (codec, vrr, rec, mode, case) in enumerate(cases):
-            d = work / f'e2e-{i:02d}'
+                 ('pyrowave', False, False, '1920x1080x60', 'pyrowave'),
+                 ('pyrowave-hdr-444', False, False, '1920x1080x60', 'pyrowave-hdr-444')]
+        for codec, vrr, rec, mode, case in cases:
+            d = work / f'e2e-{case}'
             d.mkdir(exist_ok=True)
             (d / 'result.json').write_text(json.dumps({
                 'passed': True, 'codec': codec, 'vrr': vrr, 'recovery_requests': rec,
                 'mode': mode, 'case': case, 'audio_continuous': 1, 'motion_coverage': 1.0,
+                'virtual_display': codec == 'pyrowave-hdr-444',
             }), encoding='utf-8')
         (work / 'protocol').mkdir()
-        (work / 'protocol' / 'result.json').write_text(json.dumps({'passed': True, 'checks': []}), encoding='utf-8')
+        (work / 'protocol' / 'result.json').write_text(json.dumps({'passed': True, 'checks': {
+            'pairing after an abandoned attempt': True, 're-pairing keeps one renamed entry': True,
+            'odd size launch accepted': True, '/launch on the Resume tile replies gamesession': True,
+        }}), encoding='utf-8')
         (work / 'elevated').mkdir()
         (work / 'elevated' / 'installed.json').write_text(json.dumps({
             'setup': 'rubylight-rc-setup-6.4.1-rc.5.exe --quiet over the running host',
@@ -2037,6 +2195,9 @@ try { throw 'synthetic check failure' } finally { Lock-Release $CheckRunLock $wr
                              '--version', '6.4.1-rc.5', '--package', str(pkg), '--work', str(work),
                              '--out', str(out), '--installed'], capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stderr)
+        scope = json.loads(out.read_text(encoding='utf-8'))['end_to_end']['scope']
+        self.assertIn('virtual display for pyrowave-hdr-444', scope)
+        self.assertIn('physical desktop', scope)
         (work / 'elevated' / 'installed.json').write_text(json.dumps({
             'setup': 'rubylight-setup-6.4.1-rc.5.exe --quiet over the running host',
             'setup_exit': 0, 'reported_version': '6.4.1', 'host_sha256': host_sha,
@@ -2094,6 +2255,209 @@ try { throw 'synthetic check failure' } finally { Lock-Release $CheckRunLock $wr
         self.assertIn('machine_load.py', calls[0])
 
 
+class ValidationEvidence(unittest.TestCase):
+    def test_only_selected_cases_and_current_retries_count_and_144_needs_evidence(self):
+        from e2e_result import LAUNCH_CHECKS, PAIRING_CHECKS
+        with tempfile.TemporaryDirectory() as td:
+            work = pathlib.Path(td)
+            output = work / 'VALIDATION.json'
+            (work / 'butterpollo.exe').write_bytes(b'host')
+
+            def save(folder, **result):
+                path = work / folder
+                path.mkdir(exist_ok=True)
+                (path / 'result.json').write_text(json.dumps(result))
+
+            save('protocol', passed=True, checks=dict.fromkeys(PAIRING_CHECKS | LAUNCH_CHECKS, True))
+            save('e2e-hevc', passed=True, case='hevc', codec='hevc', mode='1920x1080x60',
+                 audio_continuous=1, motion_coverage=1)
+            save('e2e-hevc-failed', passed=False, case='hevc', failures=['prior attempt'])
+            save('e2e-av1', passed=False, case='av1')
+            save('e2e-unrelated', passed=False)
+            cmd = [sys.executable, str(ROOT / 'rust/release/validation.py'), '--package', td, '--work', td,
+                   '--version', '7.9.5', '--out', str(output), '--stream', 'hevc']
+            for name in ('h264', 'av1', 'hevc-vrr', 'hevc-recovery', 'hevc-120', 'hevc-warp',
+                         'hevc-behind', 'pyrowave', 'pyrowave-hdr-444'):
+                cmd += ['--skipped', name]
+
+            def validate(*args, missing=False):
+                run = subprocess.run(cmd + list(args), capture_output=True, text=True)
+                if missing:
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn('144 FPS', run.stderr)
+                else:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    return json.loads(output.read_text())['end_to_end']
+
+            validate('--stream', 'hevc-144', missing=True)
+            save('e2e-hevc-144', case='hevc-144', codec='hevc', mode='2560x1440x144',
+                 passed=True, skipped='60 Hz display')
+            validate(missing=True)  # stale evidence from a case outside the invocation
+            evidence = validate('--skipped', 'hevc-144')
+            self.assertEqual([s['case'] for s in evidence['streams']], ['hevc'])
+            self.assertNotIn('first_attempt_failed', evidence['streams'][0])
+            self.assertEqual(evidence['skipped_for_display'], [])
+            self.assertIn('hevc-144', evidence['skipped_streams'])
+            evidence = validate('--stream', 'hevc-144', '--retried', 'hevc')
+            self.assertEqual(evidence['skipped_for_display'][0]['case'], 'hevc-144')
+            self.assertEqual(evidence['streams'][0]['first_attempt_failed']['failures'], ['prior attempt'])
+
+    def test_validation_fast_profile_records_profile_and_combines_skips(self):
+        from e2e_result import LAUNCH_CHECKS, PAIRING_CHECKS
+        with tempfile.TemporaryDirectory() as td:
+            work = pathlib.Path(td)
+            output = work / 'VALIDATION.json'
+            (work / 'butterpollo.exe').write_bytes(b'host')
+
+            def save(folder, **result):
+                path = work / folder
+                path.mkdir(exist_ok=True)
+                (path / 'result.json').write_text(json.dumps(result), encoding='utf-8')
+
+            save('protocol', passed=True, checks=dict.fromkeys(PAIRING_CHECKS | LAUNCH_CHECKS, True))
+            core = (
+                ('h264', 'h264', False),
+                ('hevc', 'hevc', False),
+                ('av1', 'av1', False),
+                ('hevc-recovery', 'hevc', True),
+                ('pyrowave', 'pyrowave', False),
+            )
+            for case, codec, rec in core:
+                save(f'e2e-{case}', passed=True, case=case, codec=codec, vrr=False,
+                     recovery_requests=rec, mode='1920x1080x60', audio_continuous=1, motion_coverage=1.0)
+            # Stale failing extended case from an earlier run must be ignored under --profile fast.
+            save('e2e-hevc-vrr', passed=False, case='hevc-vrr', codec='hevc', vrr=True)
+
+            base = [sys.executable, str(ROOT / 'rust/release/validation.py'), '--package', td,
+                    '--work', td, '--version', '7.9.5', '--out', str(output)]
+            ok = subprocess.run(base + ['--profile', 'fast'], capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+            doc = json.loads(output.read_text(encoding='utf-8'))
+            self.assertEqual(doc['profile'], 'fast')
+            self.assertEqual([s['case'] for s in doc['end_to_end']['streams']], [c[0] for c in core])
+            expected_omitted = ['hevc-120', 'hevc-144', 'hevc-behind', 'hevc-vrr', 'hevc-warp', 'pyrowave-hdr-444']
+            self.assertEqual(doc['end_to_end']['skipped_streams'], expected_omitted)
+
+            # User --skipped combines cleanly with --profile fast.
+            combo = subprocess.run(base + ['--profile', 'fast', '--skipped', 'PyroWave'], capture_output=True, text=True)
+            self.assertEqual(combo.returncode, 0, combo.stderr)
+            doc_combo = json.loads(output.read_text(encoding='utf-8'))
+            self.assertEqual(doc_combo['profile'], 'fast')
+            self.assertEqual(doc_combo['end_to_end']['skipped_streams'], sorted(expected_omitted + ['pyrowave']))
+            self.assertEqual(len(doc_combo['end_to_end']['streams']), 4)
+
+            # Missing core stream still fails under --profile fast.
+            (work / 'e2e-hevc-recovery' / 'result.json').unlink()
+            bad = subprocess.run(base + ['--profile', 'fast'], capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+
+            # Default profile remains 'full' and still requires extended cases.
+            full_bad = subprocess.run(base, capture_output=True, text=True)
+            self.assertNotEqual(full_bad.returncode, 0)
+
+    def test_check_ps1_fast_switch_selects_core_five_and_combines_skip_streams(self):
+        script = (ROOT / 'rust/release/check.ps1').read_text(encoding='utf-8')
+        params = re.search(r'(?ms)^param\((.*?)^\)', script)[1]
+        self.assertIn('[switch] $Fast', params)
+        self.assertIn("--profile', $(if ($Fast) { 'fast' } else { 'full' })", script)
+        self.assertIn('foreach ($skip in $effectiveSkipStreams)', script)
+        self.assertIn("$reportName = if ($Fast) { 'VALIDATION-FAST.json' } else { 'VALIDATION.json' }", script)
+        # -Fast must write VALIDATION-FAST.json and return before gh release upload so it can
+        # never clobber canonical VALIDATION.json on a published release.
+        fast_return = script.index('if ($Fast) {\n    Step "done (fast profile')
+        upload_idx = script.index('gh release upload $tag -R $repo --clobber $reportPath')
+        self.assertLess(fast_return, upload_idx)
+        block = script[script.index('$fullMatrix = @('):script.index('$reportName = if ($Fast)')]
+        self.assertIn("'h264', 'hevc', 'av1', 'hevc-recovery', 'pyrowave'", block)
+        if not shutil.which('pwsh'):
+            return
+        driver = (
+            "function Run([bool] $Fast, [string[]] $SkipStreams, [bool] $VirtualHdr = $false) {\n"
+            "  $script:warnings = @()\n"
+            "  function Write-Warning([string] $m) { $script:warnings += $m }\n"
+            + block +
+            "  @{ skipped = @($effectiveSkipStreams | Sort-Object); warnings = @($script:warnings) }\n"
+            "}\n"
+            "$full = Run $false @()\n"
+            "$fast = Run $true @() $true\n"
+            "$combo = Run $true @('PyroWave', 'hevc-vrr')\n"
+            "@{ full = $full; fast = $fast; combo = $combo } | ConvertTo-Json -Depth 4\n"
+        )
+        res = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-Command',
+                              "$ErrorActionPreference = 'Stop'\n" + driver],
+                             capture_output=True, text=True, timeout=30, check=True)
+        parsed = json.loads(res.stdout)
+        self.assertEqual(parsed['full']['skipped'], [])
+        self.assertEqual(parsed['fast']['skipped'],
+                         ['hevc-120', 'hevc-144', 'hevc-behind', 'hevc-vrr', 'hevc-warp', 'pyrowave-hdr-444'])
+        self.assertTrue(any('-VirtualHdr has no effect with -Fast' in w for w in parsed['fast']['warnings']))
+        self.assertEqual(parsed['combo']['skipped'],
+                         ['hevc-120', 'hevc-144', 'hevc-behind', 'hevc-vrr', 'hevc-warp', 'pyrowave', 'pyrowave-hdr-444'])
+
+
+@unittest.skipUnless(shutil.which('pwsh'), 'PowerShell 7')
+class ReleasePowerShell(unittest.TestCase):
+    def execute(self, script):
+        run = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-Command',
+                              "$ErrorActionPreference = 'Stop'\n" + script], capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
+    def test_both_release_artifacts_require_one_valid_hash_each(self):
+        script = (ROOT / 'rust/release/check.ps1').read_text(encoding='utf-8')
+        check = script[script.index('function Assert-ReleaseHashes'):script.index('\nAssert-ReleaseHashes')]
+        self.assertLess(script.index('\nAssert-ReleaseHashes'), script.index('Expand-Archive'))
+        self.execute(check + r"""
+function Get-Content { $script:lines }
+function Get-FileHash { @{ Hash = 'a' * 64 } }
+$exe = ('a' * 64) + '  setup.exe'
+$zip = ('a' * 64) + ' *release.zip'
+function Verify([bool] $pass, [string[]] $manifest) {
+    $script:lines = $manifest
+    $accepted = $true
+    try { Assert-ReleaseHashes 'SHA256SUMS' @('setup.exe', 'release.zip') }
+    catch { $accepted = $false }
+    if ($accepted -ne $pass) { throw "unexpected hash verdict for [$manifest]" }
+}
+Verify $true @($exe, $zip)
+Verify $false @()
+Verify $false @($exe)
+Verify $false @($zip)
+Verify $false @($exe, $exe, $zip)
+Verify $false @($exe, $zip, $zip)
+Verify $false @($exe, 'bad  release.zip')
+Verify $false @($exe, (('b' * 64) + '  release.zip'))
+""")
+
+    def test_smoke_rejects_early_exit_kill_and_nonzero_exit_even_with_good_stats(self):
+        script = (ROOT / 'rust/release/smoke.ps1').read_text(encoding='utf-8')
+        body = script[script.index('    $process = Start-Process $Moonlight'):script.index('    Write-Host ("[$codec] "')]
+        self.execute(r"""
+$Seconds = 60
+$MinFps = 115
+$MaxHostMs = 5
+$started = Get-Date
+function Start-Process { $script:fake }
+function Get-ChildItem { [pscustomobject]@{ LastWriteTime = Get-Date; FullName = 'log' } }
+function Get-Content { 'stats' }
+function Read-Stats { @{ incoming_fps = 120; host_avg_ms = 1 } }
+foreach ($scenario in 'early', 'kill', 'bad', 'clean') {
+    $script:fake = [pscustomobject]@{ ExitCode = [int]($scenario -eq 'bad'); killed = $false }
+    $fake | Add-Member ScriptMethod WaitForExit {
+        if ($args.Count -eq 0) { return }
+        if ($args[0] -eq 60000) { return $scenario -eq 'early' }
+        return $scenario -ne 'kill'
+    }
+    $fake | Add-Member ScriptMethod Kill { $this.killed = $true }
+    $fake | Add-Member ScriptMethod CloseMainWindow { return $true }
+""" + body + r"""
+    if ($run.passed -ne ($scenario -eq 'clean')) { throw "wrong verdict for $scenario" }
+    if ([bool]$run.stats -ne $run.passed) { throw "wrong stats for $scenario" }
+    if ($run.seconds -ge $Seconds) { throw 'reported the requested duration' }
+    if ($fake.killed -ne ($scenario -eq 'kill')) { throw "wrong kill for $scenario" }
+}
+""")
+
+
 class SmokeDefaults(unittest.TestCase):
     """The real-client smoke test's defaults: a 30 s session average missed 115 fps on every release check."""
 
@@ -2130,6 +2494,7 @@ class SmokeDefaults(unittest.TestCase):
         self.assertIn('Remove-Item $laptopLock', finally_part)
         self.assertIn('-eq $laptopLockText', finally_part)
 
+    @unittest.skipUnless(shutil.which('pwsh'), 'no pwsh')
     def test_session0_smoke_wrapper_writes_exit_file_on_throw(self):
         script = (ROOT / 'rust/release/smoke.ps1').read_text(encoding='utf-8')
         block = script[script.index('(Get-Process -Id $PID).SessionId -eq 0'):script.index('$tag = $Version')]
@@ -2146,6 +2511,80 @@ class SmokeDefaults(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stderr)
             self.assertEqual(exit_file.read_text(encoding='utf-8').strip(), '1')
             self.assertIn('smoke boom', out.read_text(encoding='utf-8'))
+
+    def test_upload_verifies_remote_real_client_asset_and_supports_no_upload(self):
+        script = (ROOT / 'rust/release/smoke.ps1').read_text(encoding='utf-8')
+        params = re.search(r'(?ms)^param\((.*?)^\)', script)[1]
+        self.assertIn('[switch] $NoUpload', params)
+        # Session 0 forwarding must preserve switch parameters like -NoUpload.
+        relaunch = script[script.index('(Get-Process -Id $PID).SessionId -eq 0'):script.index('$tag = $Version')]
+        self.assertIn('$value -is [switch]', relaunch)
+        # Upload section must fail non-zero rather than merely warning.
+        tail = script[script.index('$uploadFailed = $false'):]
+        self.assertNotIn('Write-Warning "not uploaded', tail)
+        self.assertIn('if ($Version -and -not $NoUpload)', tail)
+        self.assertIn('& gh release upload $tag -R RamazanKara/Rubylight --clobber $upload', tail)
+        self.assertIn('& gh release view $tag -R RamazanKara/Rubylight --json assets', tail)
+        self.assertIn("_.name -eq 'REAL-CLIENT.json'", tail)
+        self.assertIn('if (-not $result.passed -or $uploadFailed) { exit 1 }', tail)
+
+    @unittest.skipUnless(shutil.which('pwsh'), 'no pwsh')
+    def test_upload_verification_block_exits_nonzero_on_missing_or_failed_asset(self):
+        script = (ROOT / 'rust/release/smoke.ps1').read_text(encoding='utf-8')
+        tail = script[script.index('$uploadFailed = $false'):]
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            out_json = d / 'smoke.json'
+            out_json.write_text('{"passed": true}\n', encoding='utf-8')
+            cases = [
+                # (no_upload, upload_rc, view_rc, view_json, expected_rc)
+                (False, 0, 0, '{"assets":[{"name":"REAL-CLIENT.json"}]}', 0),
+                (False, 1, 0, '{"assets":[{"name":"REAL-CLIENT.json"}]}', 1),
+                (False, 0, 1, '{}', 1),
+                (False, 0, 0, '{"assets":[{"name":"VALIDATION.json"}]}', 1),
+                (True, 1, 1, '{}', 0),
+            ]
+            for no_upload, upload_rc, view_rc, view_json, expected_rc in cases:
+                with self.subTest(no_upload=no_upload, upload_rc=upload_rc, view_rc=view_rc, view_json=view_json):
+                    driver = d / 'driver.ps1'
+                    driver.write_text(
+                        f"$Version = '7.8.9'\n"
+                        f"$tag = 'v7.8.9'\n"
+                        f"$Out = '{out_json}'\n"
+                        f"$NoUpload = ${str(no_upload).lower()}\n"
+                        f"$result = @{{ passed = $true }}\n"
+                        "function gh {\n"
+                        "    if ($args[1] -eq 'upload') {\n"
+                        f"        $global:LASTEXITCODE = {upload_rc}\n"
+                        "        return\n"
+                        "    }\n"
+                        "    if ($args[1] -eq 'view') {\n"
+                        f"        $global:LASTEXITCODE = {view_rc}\n"
+                        f"        Write-Output '{view_json}'\n"
+                        "        return\n"
+                        "    }\n"
+                        "    $global:LASTEXITCODE = 1\n"
+                        "}\n"
+                        + tail,
+                        encoding='utf-8',
+                    )
+                    res = subprocess.run(
+                        ['pwsh', '-NoProfile', '-File', str(driver)],
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(res.returncode, expected_rc, res.stdout + res.stderr)
+
+class CheckStreamsGpuHang(unittest.TestCase):
+    def test_gpu_hang_exit_code_is_never_masked_by_lock_loss_in_finally(self):
+        script = (ROOT / 'rust/release/check_streams.ps1').read_text(encoding='utf-8')
+        stop = script[script.index('function Stop-AtHang'):script.index('function Invoke-StreamCase')]
+        invoke = script[script.index('function Invoke-StreamCase'):]
+        self.assertIn('$script:StoppedAtGpuHang = $true', stop)
+        self.assertIn('exit $EXIT_GPU_HANG', stop)
+        self.assertIn('$script:StoppedAtGpuHang = $false', invoke)
+        finally_block = invoke[invoke.index('} finally {'):]
+        self.assertIn('$script:CheckLockLost.Count -and -not $script:StoppedAtGpuHang', finally_block)
+
 
 if __name__ == '__main__':
     unittest.main()

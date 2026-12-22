@@ -9,6 +9,7 @@
     <string name="stream_presets_help_title">사전 설정 정보</string>
     <string name="settings_version">버전 %1$s</string>
     <string name="settings_source">소스 및 라이선스</string>
+    <string name="settings_support_development">개발 후원</string>
     <string name="settings_csv_summary">최근 지연 벤치마크 결과를 CSV 파일로 내보냅니다.</string>
     <string name="host_profile_footer">나가기 전에 스트림 설정을 저장하세요. 디스플레이 모드는 해당 대화상자의 디스플레이 모드 저장으로 따로 저장됩니다. 변경 사항은 다음 스트림부터 적용됩니다.</string>
     <string name="stream_overlay_menu">오버레이</string>

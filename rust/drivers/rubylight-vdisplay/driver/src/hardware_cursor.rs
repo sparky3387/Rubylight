@@ -108,12 +108,21 @@ impl CursorHandles {
         assert!(slot < cursor::SHAPE_SLOTS);
         assert!(bytes.len() <= cursor::SLOT_BYTES);
         let offset = cursor::slot_pixel_offset(slot);
-        // SAFETY: `self.view` maps `cursor::SECTION_BYTES` read-write, `offset + bytes.len()`
-        // stays within `SECTION_BYTES`, and only the single cursor worker writes pixel slots.
-        unsafe {
-            let dst = self.view.base().cast::<u8>().add(offset);
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
-        }
+        // SAFETY: `self.view` maps page-aligned `cursor::SECTION_BYTES` read-write, `offset`
+        // is a multiple of 4096 (8-byte aligned), `offset + cursor::SLOT_BYTES <= SECTION_BYTES`,
+        // and atomic stores avoid non-atomic data races with concurrent seqlock readers.
+        let words = unsafe {
+            #[allow(clippy::cast_ptr_alignment)]
+            let ptr = self
+                .view
+                .base()
+                .cast::<u8>()
+                .add(offset)
+                .cast::<AtomicU64>()
+                .cast_const();
+            core::slice::from_raw_parts(ptr, cursor::SLOT_DATA_WORDS)
+        };
+        cursor::write_slot_atomic(words, bytes);
     }
 
     pub fn signal(&self) {
@@ -577,6 +586,9 @@ fn sync_arm(
                 dbglog!(
                     "[rlvd] initial hardware cursor query interrupted on inactive path ({st:#x})"
                 );
+                if !is_path_inactive_status(st) && !monitor.is_gone() {
+                    let _ = disarm_ddi(monitor, iddcx_event);
+                }
                 header.set_state(cursor::State::Inactive);
             } else {
                 dbglog!(

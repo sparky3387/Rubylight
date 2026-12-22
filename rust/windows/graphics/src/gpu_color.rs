@@ -65,7 +65,7 @@ unsafe fn compile(entry: &'static [u8], target: &'static [u8]) -> Result<Cow<'st
 
 struct Target {
     texture: Arc<ID3D11Texture2D>,
-    unordered: (ID3D11UnorderedAccessView, Option<ID3D11UnorderedAccessView>),
+    unordered: [Option<ID3D11UnorderedAccessView>; 2],
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Layout {
@@ -124,7 +124,7 @@ pub(crate) struct Converter {
     /// The context's multithread lock, held across each conversion.
     lock: ID3D11Multithread,
     compute: ID3D11ComputeShader,
-    constants: ID3D11Buffer,
+    constants: [Option<ID3D11Buffer>; 1],
     luminance: [f32; 2],
     values: [u32; 20],
     dirty: bool,
@@ -196,12 +196,29 @@ pub(crate) fn frame_constants(
     image: &GpuImage,
     luminance: [f32; 2],
 ) -> [u32; 20] {
+    let display_in_hdr = image.gpu.display_in_hdr();
+    let hdr_max_nits = source_max_nits(config.sdr_tone_map && !config.hdr, image);
+    frame_constants_for(config, image, luminance, display_in_hdr, hdr_max_nits)
+}
+/// [`frame_constants`] using pre-read `display_in_hdr` and `hdr_max_nits` so
+/// repeat-cache checks avoid re-reading display metadata or computing `log2`.
+pub(crate) fn frame_constants_for(
+    config: &butterpollo_media_policy::rtsp::Negotiated,
+    image: &GpuImage,
+    luminance: [f32; 2],
+    display_in_hdr: Option<bool>,
+    hdr_max_nits: u16,
+) -> [u32; 20] {
     let source = (image.width, image.height, image.pixel);
-    let sdr = sdr_desktop(image.pixel, image.gpu.display_in_hdr());
+    let sdr = sdr_desktop(image.pixel, display_in_hdr);
     let effective = effective_luminance(config.hdr, sdr != 0, luminance);
     let mut values = constants(config, source, effective, image.cursor.as_ref());
     values[18] = sdr;
-    values[19] = source_peak(config.sdr_tone_map && !config.hdr, image);
+    values[19] = if config.sdr_tone_map && !config.hdr && image.pixel != Pixel::Bgra8 {
+        tone_map_peak(hdr_max_nits)
+    } else {
+        tone_map_peak(0)
+    };
     values
 }
 /// On an SDR FP16 desktop (Win11 ACM / 10-bit SDR, `Pixel::RgbaF16` with
@@ -231,14 +248,19 @@ pub(crate) fn tone_map_peak(maximum_nits: u16) -> u32 {
     };
     nits.log2().to_bits()
 }
+/// Display maximum luminance read only for an SDR stream with tone mapping on
+/// (`tone_mapped`) of an HDR capture.
+pub(crate) fn source_max_nits(tone_mapped: bool, image: &GpuImage) -> u16 {
+    if tone_mapped && image.pixel != Pixel::Bgra8 {
+        image.gpu.hdr_metadata().maximum_nits
+    } else {
+        0
+    }
+}
 /// [`tone_map_peak`] of `image`'s display, read only for an SDR stream with
 /// the tone mapping on (`tone_mapped`) of an HDR capture.
 fn source_peak(tone_mapped: bool, image: &GpuImage) -> u32 {
-    if tone_mapped && image.pixel != Pixel::Bgra8 {
-        tone_map_peak(image.gpu.hdr_metadata().maximum_nits)
-    } else {
-        tone_map_peak(0)
-    }
+    tone_map_peak(source_max_nits(tone_mapped, image))
 }
 /// Windows hands over FP16 for some SDR displays too (advanced colour, beside
 /// a virtual display); those keep their SDR codes instead of being tone-mapped.
@@ -394,7 +416,7 @@ impl Converter {
                 gpu: gpu.clone(),
                 lock: windows::core::Interface::cast(&gpu.context)?,
                 compute: compute.context("no compute shader")?,
-                constants: constants.unwrap(),
+                constants: [Some(constants.unwrap())],
                 luminance: [100., 1.],
                 values,
                 dirty: false,
@@ -473,12 +495,12 @@ impl Converter {
                 )?;
                 view.context("no GPU conversion UAV")
             };
-            let unordered = (
-                make_uav(luma_view).context("GPU YUV luma UAV")?,
+            let unordered = [
+                Some(make_uav(luma_view).context("GPU YUV luma UAV")?),
                 chroma_view
                     .map(|f| make_uav(f).context("GPU YUV chroma UAV"))
                     .transpose()?,
-            );
+            ];
             self.targets.push(Target {
                 texture: Arc::new(texture),
                 unordered,
@@ -525,7 +547,7 @@ impl Converter {
             lock.Enter();
             if self.dirty {
                 context.UpdateSubresource(
-                    &self.constants,
+                    self.constants[0].as_ref().unwrap(),
                     0,
                     None,
                     self.values.as_ptr().cast(),
@@ -538,13 +560,11 @@ impl Converter {
                 menu.update(context);
             }
             let target = &self.targets[index];
-            let (u0, u1) = &target.unordered;
             context.CSSetShader(&self.compute, None);
             context.CSSetShaderResources(0, Some(&source));
-            context.CSSetConstantBuffers(0, Some(&[Some(self.constants.clone())]));
-            let uavs = [Some(u0.clone()), u1.clone()];
-            let count = if u1.is_some() { 2 } else { 1 };
-            context.CSSetUnorderedAccessViews(0, count, Some(uavs.as_ptr()), None);
+            context.CSSetConstantBuffers(0, Some(&self.constants));
+            let count = if target.unordered[1].is_some() { 2 } else { 1 };
+            context.CSSetUnorderedAccessViews(0, count, Some(target.unordered.as_ptr()), None);
             let groups_x = self.width.div_ceil(16);
             let groups_y =
                 if !matches!(self.layout, Layout::Ayuv | Layout::Planes444) && packing == 2 {
@@ -567,23 +587,6 @@ impl Converter {
 }
 mod hdr_stats;
 mod menu;
-
-#[cfg(test)]
-mod pointer_mode_tests {
-    use super::pack_pointer_mode;
-
-    #[test]
-    fn pack_pointer_mode_encodes_mode_and_clamped_hdr_white_nits() {
-        assert_eq!(pack_pointer_mode(false, None), 1);
-        assert_eq!(pack_pointer_mode(true, None), 2);
-        assert_eq!(pack_pointer_mode(false, Some(240.0)), 1 | (240 << 16));
-        assert_eq!(pack_pointer_mode(true, Some(300.4)), 2 | (300 << 16));
-        assert_eq!(pack_pointer_mode(false, Some(40.0)), 1 | (80 << 16));
-        assert_eq!(pack_pointer_mode(false, Some(2500.0)), 1 | (1000 << 16));
-        assert_eq!(pack_pointer_mode(false, Some(0.0)), 1);
-        assert_eq!(pack_pointer_mode(false, Some(f32::NAN)), 1);
-    }
-}
 mod planar;
 mod view_cache;
 pub(crate) use hdr_stats::HdrStats;

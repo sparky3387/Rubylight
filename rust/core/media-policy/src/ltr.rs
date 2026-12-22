@@ -162,6 +162,10 @@ impl Counter {
 /// Repairs since the IDR whose skipped frames are remembered: a loss whose
 /// last shown frame is older gets a keyframe.
 const REPAIRS: usize = 64;
+/// Normal spacing (in frames) between long-term reference slot marks.
+const DEFAULT_MARK_EVERY: u64 = 4;
+/// Upper bound on adaptive LTR mark spacing when ACKs lag at high frame rates.
+const MAX_MARK_EVERY: u64 = 32;
 /// Maximum frames after an IDR before forcing a fresh HEVC keyframe.
 ///
 /// Some hardware decoders (e.g., LG webOS NDL DirectMedia) wrap or store
@@ -207,6 +211,8 @@ pub struct References {
     acked: Vec<bool>,
     /// Repairs anchor on a confirmed slot when one is old enough ([`Self::acknowledge_all`]).
     prefer_acked: bool,
+    /// Adaptive mark interval while `prefer_acked` is active so rotating slots outlive RTT ACKs.
+    mark_every: u64,
 }
 impl References {
     pub fn new(count: usize, counter: Counter) -> Self {
@@ -259,15 +265,39 @@ impl References {
     /// it; a confirmation of a frame since replaced is dropped.
     pub fn acknowledge(&mut self, frame: u64) -> bool {
         let Some(slot) = self.slots.iter().position(|held| *held == Some(frame)) else {
+            if self.prefer_acked
+                && self.slots.len() > 2
+                && frame > self.last_idr
+                && frame > self.recovered
+                && self.submitted > frame
+            {
+                let age = self.submitted - frame;
+                let rotating = (self.slots.len() - 1) as u64;
+                let needed = age
+                    .saturating_add(1)
+                    .div_ceil(rotating)
+                    .next_multiple_of(DEFAULT_MARK_EVERY)
+                    .clamp(DEFAULT_MARK_EVERY, MAX_MARK_EVERY);
+                self.mark_every = self.mark_every.max(needed);
+            }
             return false;
         };
         self.acked[slot] = true;
+        if slot > 0 && self.mark_every > DEFAULT_MARK_EVERY {
+            let age = self.submitted.saturating_sub(frame);
+            if age < self.mark_every / 2 {
+                self.mark_every = (self.mark_every / 2).max(DEFAULT_MARK_EVERY);
+            }
+        }
         true
     }
     /// Hands over [`AckedRefs::for_repair`]: the confirmations since the last repair, and
     /// whether repairs prefer a confirmed anchor (loss within [`ACKED_HOLD`]).
     pub fn acknowledge_all(&mut self, repair: &Repair) {
         self.prefer_acked = repair.engaged;
+        if !self.prefer_acked {
+            self.mark_every = DEFAULT_MARK_EVERY;
+        }
         for frame in &repair.confirmed {
             self.acknowledge(*frame);
         }
@@ -313,6 +343,38 @@ impl References {
                 .map_or(self.skipped_base.1, |&(_, skipped)| skipped),
         )
     }
+    fn mark_every(&self) -> u64 {
+        self.mark_every.max(DEFAULT_MARK_EVERY)
+    }
+    fn worth_repair(&self, anchor: u64, recovery: u64) -> bool {
+        self.whatever_it_costs
+            || self.keyframe_bytes == 0
+            || self
+                .inter_bytes
+                .saturating_mul(recovery.saturating_sub(anchor))
+                < self.keyframe_bytes
+    }
+    /// While `prefer_acked` is active and multiple rotating slots exist, preserve the newest
+    /// confirmed rotating slot as long as it remains cheaper to repair from than a keyframe.
+    fn protected_slot(&self, recovery: u64) -> Option<usize> {
+        if !self.prefer_acked || self.slots.len() <= 2 {
+            return None;
+        }
+        self.slots
+            .iter()
+            .zip(&self.acked)
+            .enumerate()
+            .skip(1)
+            .filter_map(|(slot, (frame, acked))| {
+                (*acked)
+                    .then_some(*frame)
+                    .flatten()
+                    .filter(|&f| self.worth_repair(f, recovery))
+                    .map(|f| (slot, f))
+            })
+            .max_by_key(|(_, f)| *f)
+            .map(|(slot, _)| slot)
+    }
     fn next_slot(&self, slot: usize) -> usize {
         if self.slots.len() <= 1 {
             0
@@ -345,9 +407,13 @@ impl References {
             if self.slots.len() > 1 && plan.next == reference {
                 plan.next = self.next_slot(reference);
             }
-        } else if frame.is_multiple_of(4) {
-            plan.mark = Some(self.next);
-            plan.next = self.next_slot(self.next);
+        } else if frame.is_multiple_of(self.mark_every()) {
+            let mut mark = self.next;
+            if self.protected_slot(frame.saturating_add(1)) == Some(mark) {
+                mark = self.next_slot(mark);
+            }
+            plan.mark = Some(mark);
+            plan.next = self.next_slot(mark);
         }
         plan
     }
@@ -401,6 +467,7 @@ impl References {
     /// frames `first..=last`. False asks for a keyframe instead.
     pub fn invalidate(&mut self, first: u64, last: u64) -> bool {
         if first == 0 || first > last || first > self.submitted {
+            self.pending = None;
             return false;
         }
         // Feedback can still be in flight when an IDR or LTR repair is sent.
@@ -429,6 +496,7 @@ impl References {
                     "reference invalidation answered with a keyframe: the client's decoder cannot order a recovery frame this long after the last frame it showed"
                 );
             }
+            self.pending = None;
             return false;
         }
         let newest_before = |acked_only: bool| {
@@ -438,13 +506,17 @@ impl References {
                 .enumerate()
                 .filter_map(|(slot, (frame, acked))| {
                     frame
-                        .filter(|frame| *frame < first && (*acked || !acked_only))
+                        .filter(|&frame| {
+                            frame < first
+                                && (!acked_only || (*acked && self.worth_repair(frame, recovery)))
+                        })
                         .map(|frame| (slot, frame))
                 })
                 .max_by_key(|(_, frame)| *frame)
         };
         // After recent loss a reference the client only received may have been concealed:
-        // anchor on one it confirmed decoding, when one is old enough, else as before.
+        // anchor on an affordable one it confirmed decoding, when one is old enough, else
+        // fall back to the newest slot before the loss (never trapping on an ancient Slot 0).
         let reference = if self.prefer_acked {
             newest_before(true).or_else(|| newest_before(false))
         } else {
@@ -458,6 +530,7 @@ impl References {
                     "reference invalidation answered with a keyframe: no long-term reference is older than the lost frames"
                 );
             }
+            self.pending = None;
             return false;
         };
         let Some(skipped) = self.skipped_at(first - 1) else {
@@ -466,14 +539,15 @@ impl References {
                 last,
                 "reference invalidation answered with a keyframe: the client's last frame is older than the repairs the host remembers"
             );
+            self.pending = None;
             return false;
         };
         // Each frame since the anchor has changed the picture about as much
         // as an inter frame codes: a repair from further back than a
         // keyframe's worth of them is the larger frame.
-        let age = recovery - anchor;
-        let estimate = self.inter_bytes.saturating_mul(age);
-        if !self.whatever_it_costs && self.keyframe_bytes > 0 && estimate >= self.keyframe_bytes {
+        if !self.worth_repair(anchor, recovery) {
+            let age = recovery - anchor;
+            let estimate = self.inter_bytes.saturating_mul(age);
             tracing::info!(
                 first,
                 last,
@@ -482,6 +556,7 @@ impl References {
                 keyframe_bytes = self.keyframe_bytes,
                 "reference invalidation answered with a keyframe: a repair from a long-term reference this old would be the larger frame"
             );
+            self.pending = None;
             return false;
         }
         let newest = last.max(self.submitted);
@@ -496,3 +571,55 @@ impl References {
 }
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod mark_every_decay_tests {
+    use super::*;
+
+    #[test]
+    fn mark_every_rises_on_high_jitter_and_decays_on_fresh_acks() {
+        let mut refs = References::new(4, Counter::Explicit);
+        let idr = refs.plan(1, true);
+        refs.accepted(1, &idr);
+        refs.acknowledge_all(&Repair {
+            engaged: true,
+            confirmed: Vec::new(),
+        });
+        assert_eq!(refs.mark_every(), DEFAULT_MARK_EVERY);
+
+        // Populate rotating slots and advance submission counter so an evicted
+        // ACK arrives with high jitter age.
+        for frame in 2..=100 {
+            let plan = refs.plan(frame, false);
+            refs.accepted(frame, &plan);
+        }
+        assert!(!refs.acknowledge(10));
+        assert_eq!(refs.mark_every(), MAX_MARK_EVERY);
+
+        // Live ACK on slot 0 (IDR) must not decay mark_every.
+        assert!(refs.acknowledge(1));
+        assert_eq!(refs.mark_every(), MAX_MARK_EVERY);
+
+        // Advance to the next mark at spacing 32 (frame 128), then acknowledge
+        // it with small ages (< mark_every / 2) to step 32 -> 16 -> 8 -> 4.
+        for frame in 101..=128 {
+            let plan = refs.plan(frame, false);
+            refs.accepted(frame, &plan);
+        }
+        let slot_128 = refs
+            .slots
+            .iter()
+            .position(|held| *held == Some(128))
+            .expect("frame 128 should occupy a rotating slot");
+        assert!(slot_128 > 0);
+        assert!(refs.acknowledge(128)); // age 0 < 16 -> 16
+        assert_eq!(refs.mark_every(), 16);
+        assert!(refs.acknowledge(128)); // age 0 < 8 -> 8
+        assert_eq!(refs.mark_every(), 8);
+        assert!(refs.acknowledge(128)); // age 0 < 4 -> 4
+        assert_eq!(refs.mark_every(), DEFAULT_MARK_EVERY);
+        // Never decays below DEFAULT_MARK_EVERY.
+        assert!(refs.acknowledge(128));
+        assert_eq!(refs.mark_every(), DEFAULT_MARK_EVERY);
+    }
+}

@@ -93,7 +93,7 @@ pub(super) fn readback_size(stream: &Negotiated, vbv_increase: u32) -> u32 {
 /// Extra buffer headroom reserved for static HDR10 SEI/OBU fallback when
 /// dynamic HDR metadata is disabled (64 bytes comfortably covers Mastering
 /// Display + Content Light Level units).
-fn static_hdr_headroom(stream: &Negotiated) -> usize {
+pub(super) fn static_hdr_headroom(stream: &Negotiated) -> usize {
     if stream.hdr && !stream.sdr_10bit && !stream.hlg() && stream.codec != 0 {
         64
     } else {
@@ -151,6 +151,21 @@ pub(super) fn splice(dynamic: Option<&mut crate::amf::dynamic::Dynamic>, frame: 
     );
     frame.bytes = bytes;
     frame.frame_cap_bytes = cap;
+}
+
+/// Whether an arming failure should warn now: once per failure episode. The
+/// latch (`warned`) sets on the first failure and clears only when arming
+/// actually succeeds (`Ok(true)`); no frame pending (`Ok(false)`) neither
+/// warns nor clears it, mirroring PyroWave's output-event latch.
+fn output_event_should_warn(warned: &std::cell::Cell<bool>, armed: &anyhow::Result<bool>) -> bool {
+    match armed {
+        Ok(true) => {
+            warned.set(false);
+            false
+        }
+        Ok(false) => false,
+        Err(_) => !warned.replace(true),
+    }
 }
 
 impl Encoder {
@@ -280,17 +295,13 @@ impl Encoder {
         )?;
         // If `Session::open` negotiated an API below 12.2 after we built an 8-bit
         // NV12 compute converter for AV1 10-bit SDR, rebuild it as 10-bit P010.
-        let actual_av1_8_to_10 = butterpollo_media_policy::nvenc::av1_hw_8_to_10_input(
-            coded.codec,
-            session.api,
-            coded.sdr_10bit,
-            coded.hdr,
-            coded.yuv444,
-            config.chroma_packing,
-        );
+        let actual_av1_8_to_10 = session.av1_nv12.is_some();
         let converter = if planned_av1_8_to_10 != actual_av1_8_to_10
             && let Some(compute) = compute
         {
+            // Release the previous converter's D3D12 descriptor heaps and YUV pools
+            // before allocating the rebuilt one so both are never live at once.
+            drop(converter);
             let mut rebuilt = crate::compute::Converter::new(
                 compute,
                 coded.width,
@@ -338,6 +349,7 @@ impl Encoder {
             repeat: false,
             last_converted: None,
             rtx_pool: format_444_rtx::RtxPoolTransition::default(),
+            output_event_warned: std::cell::Cell::new(false),
             output_event: OutputEvent::Off,
         };
         if encoder.session.d3d12.is_some() {
@@ -517,6 +529,10 @@ impl Encoder {
     pub fn join_slices(&mut self) {
         self.session.slices_joined = true;
     }
+    /// A failed fence read cannot justify postponing stall recovery.
+    pub(crate) fn input_pending(&self) -> bool {
+        self.session.input_pending(|fence| fence?.completed().ok())
+    }
     /// Snapshot only at failure/recreation, before dropping the driver state.
     pub fn log_stall(&self) {
         let oldest = self.session.pending.front();
@@ -556,6 +572,9 @@ impl Encoder {
     pub fn poll(&mut self) -> Result<Vec<Encoded>> {
         self.finish_poll(true)
     }
+    pub(crate) fn output_held(&self) -> bool {
+        self.session.output_held
+    }
     fn finish_poll(&mut self, collect: bool) -> Result<Vec<Encoded>> {
         if let Some(converter) = self.compute.as_deref_mut() {
             converter.release_completed();
@@ -568,7 +587,8 @@ impl Encoder {
         };
         self.focus_feedback();
         if let Some(error) = self.session.reencode_failure.take() {
-            self.warnings.event("encoder_reencode", &format!("NVENC could not encode an oversize scene cut again as a keyframe ({error}); the frame goes without full FEC and may freeze the picture briefly. Report this with the host log."), butterpollo_media_policy::EVENT_PERIOD);
+            tracing::warn!(error = %error, "NVENC could not encode an oversize scene cut again as a keyframe");
+            self.warnings.event("encoder_reencode", "NVENC could not encode an oversize scene cut again as a keyframe; the frame goes without full FEC and may freeze the picture briefly. Report this with the host log.", butterpollo_media_policy::EVENT_PERIOD);
         }
         for frame in &mut frames {
             splice(self.dynamic.as_deref_mut(), frame);
@@ -583,17 +603,23 @@ impl Encoder {
         match &self.output_event {
             OutputEvent::Off => None,
             OutputEvent::Async => self.session.async_output_event(),
-            OutputEvent::D3d12(event) => match self.session.arm_output(event) {
-                Ok(armed) => armed.then_some(event),
-                Err(error) => {
+            OutputEvent::D3d12(event) => {
+                let armed = self.session.arm_output(event);
+                if output_event_should_warn(&self.output_event_warned, &armed)
+                    && let Err(error) = &armed
+                {
+                    tracing::warn!(error = %format!("{error:#}"), "NVENC could not arm its output event; polling for output instead");
                     self.warnings.event(
                         "encoder_output_event",
-                        &format!("NVENC could not arm its output event ({error:#}); polling for output instead. Report this with the host log."),
+                        "NVENC could not arm its output event; polling for output instead. Report this with the host log.",
                         butterpollo_media_policy::EVENT_PERIOD,
                     );
-                    None
                 }
-            },
+                match armed {
+                    Ok(armed) => armed.then_some(event),
+                    Err(_) => None,
+                }
+            }
         }
     }
     pub fn accepts_gpu_device(&self, image: &GpuImage) -> bool {
@@ -644,14 +670,30 @@ impl Encoder {
         idr: bool,
         bitrate: u32,
     ) -> Result<Vec<Encoded>> {
+        self.session.check_unmap_healthy()?;
         let repeat = std::mem::take(&mut self.repeat);
         if self.gpu.device.as_raw() != image.gpu.device.as_raw() {
             bail!("NVENC capture device changed; recreate the encoder");
         }
-        let shareable = crate::compute::shareable(&image.texture);
+        // Only the D3D12 queue opens NT handles. D3D11 conversion can skip
+        // the texture GetDesc call even when the RTX pool rotates surfaces;
+        // static repeats of the exact cached texture also reuse its immutable
+        // shareability flag without calling GetDesc.
+        let on_compute = self.compute.is_some();
+        let shareable = if on_compute {
+            let cached = (repeat || !image.desktop_updated)
+                .then_some(self.last_converted.as_ref())
+                .flatten()
+                .and_then(|cached| cached.shareable_if_same(image));
+            super::cache::cached_shareable(cached.is_some(), cached.unwrap_or(false), || {
+                crate::compute::shareable(&image.texture)
+            })
+        } else {
+            false
+        };
         let pool_action = self.rtx_pool.evaluate(
             format_444_rtx::PoolSurfaceDesc::from_image(image, shareable),
-            self.compute.is_some(),
+            on_compute,
         );
         if pool_action == format_444_rtx::PoolAction::DrainAndRebuildSession {
             self.last_converted = None;
@@ -663,27 +705,57 @@ impl Encoder {
         if !self.session.pending.is_empty() {
             self.session.collect()?;
         }
+        let clamped = bitrate.min(butterpollo_media_policy::rtsp::MAX_BITRATE_KBPS);
         match self.session.apply_bitrate(bitrate, true)? {
-            Ok(()) => {
+            BitrateOutcome::Applied => {
+                if !self.session.cap_refused && std::mem::take(&mut self.cap_warned) {
+                    self.warnings.clear("encoder_frame_size");
+                }
+                if self.session.stream.bitrate_kbps == clamped {
+                    self.warnings.clear("encoder_bitrate");
+                }
+            }
+            BitrateOutcome::Deferred => {
+                // Latched or coalesced: the bitrate was already reported
+                // when it was refused or deferred; only a cap that holds
+                // again clears its warning.
                 if !self.session.cap_refused && std::mem::take(&mut self.cap_warned) {
                     self.warnings.clear("encoder_frame_size");
                 }
             }
-            Err(error) => {
+            BitrateOutcome::CapFailed(error) => {
+                // A frame-cap failure however the bitrate call went: say
+                // so, never as a bitrate refusal.
                 let bytes = self.session.frame_cap_target.unwrap_or(0);
                 self.cap_warned = true;
                 tracing::warn!(error = %format!("{error:#}"), bytes, "NVENC could not hold frames to the frame cap; keeping its one-frame VBV");
-                self.warnings.set("encoder_frame_size", &format!("NVENC could not lower its frame size limit to {bytes} bytes ({error:#}); large frames may leave without full FEC. Update the NVIDIA driver."));
+                self.warnings.set("encoder_frame_size", &format!("NVENC could not lower its frame size limit to {bytes} bytes; large frames may leave without full FEC. Update the NVIDIA driver."));
+                if self.session.stream.bitrate_kbps == clamped {
+                    self.warnings.clear("encoder_bitrate");
+                }
+            }
+            BitrateOutcome::Refused(error) => {
+                if self.session.stream.bitrate_kbps != clamped {
+                    // The bitrate itself was refused (and is latched in the
+                    // session): say so, at the rate that stays in force, not
+                    // as a frame-cap failure.
+                    let applied = self.session.stream.bitrate_kbps;
+                    tracing::warn!(error = %format!("{error:#}"), bitrate = clamped, applied, "NVENC refused a bitrate change; continuing at the previous bitrate");
+                    self.warnings.set("encoder_bitrate", &format!("NVENC refused the requested bitrate {clamped} Kbps; the encoder keeps its previous rate of {applied} Kbps, so the displayed target is not the applied bitrate. Reconnect at the desired bitrate or update the NVIDIA driver."));
+                }
             }
         }
         self.session.enforce_pending_bound()?;
+        let conversion = self.session.conversion_config(&self.config);
+        let hdr_max_nits =
+            crate::gpu_color::source_max_nits(conversion.sdr_tone_map && !conversion.hdr, image);
         let focus_active = self.focus.settings.is_some() || self.focus.fixed.is_some();
         let format_changed = pool_action == format_444_rtx::PoolAction::DrainAndRebuildConverter;
         let cached_hit = if (repeat || !image.desktop_updated)
             && !focus_active
             && !format_changed
             && let Some(cached) = &self.last_converted
-            && cached.matches(image, self.luminance, self.overlay.as_ref())
+            && cached.matches(image, self.luminance, self.overlay.as_ref(), hdr_max_nits)
             && !self.session.slot_pending(cached.slot)
             && self.session.slot_has_key(cached.slot, cached.slot_key)
         {
@@ -724,26 +796,17 @@ impl Encoder {
                 self.session.drain()?;
             }
             let converter = self.compute.as_deref_mut().unwrap();
-            let compute = converter.compute().clone();
-            let texture = compute.open(&image.texture)?;
+            let texture = converter.compute().open(&image.texture)?;
             let pointer = image
                 .cursor
                 .as_ref()
                 .map(|cursor| converter.pointer(cursor))
                 .transpose()?;
-            let mut converter_config = self.config.clone();
-            if butterpollo_media_policy::nvenc::av1_hw_8_to_10_input(
-                self.session.stream.codec,
-                self.session.api,
-                self.session.stream.sdr_10bit,
-                self.session.stream.hdr,
-                self.session.stream.yuv444,
-                self.config.chroma_packing,
-            ) {
-                converter_config.sdr_10bit = false;
-            }
-            converter.values =
-                crate::gpu_color::frame_constants(&converter_config, image, self.luminance);
+            converter.values = crate::gpu_color::frame_constants(
+                self.session.conversion_config(&self.config),
+                image,
+                self.luminance,
+            );
             converter.set_overlay(self.overlay.as_ref());
             let converted = converter.convert(
                 &texture,
@@ -751,20 +814,18 @@ impl Encoder {
                 pointer.as_ref(),
                 image,
             )?;
-            let size = readback_size(&self.session.stream, self.session.vbv_increase);
             let slot_key = converted.texture.as_raw() as usize;
             let slot = self.session.resource_slot(
                 &converted.texture,
                 Some((converted.fence.as_raw(), converted.value)),
-                || {
-                    let buffer = crate::compute::focus_buffer(
-                        &compute.device,
+                |size| {
+                    crate::compute::focus_buffer(
+                        &converter.compute().device,
                         D3D12_HEAP_TYPE_READBACK,
                         u64::from(size),
                         D3D12_RESOURCE_STATE_COPY_DEST,
                     )
-                    .context("NVENC D3D12 output buffer")?;
-                    Ok((buffer, size))
+                    .context("NVENC D3D12 output buffer")
                 },
             )?;
             let kept = Kept::D3d12 {
@@ -781,6 +842,8 @@ impl Encoder {
                     image,
                     self.luminance,
                     self.overlay.as_ref(),
+                    hdr_max_nits,
+                    shareable,
                     slot,
                     slot_key,
                     kept,
@@ -806,20 +869,9 @@ impl Encoder {
         }
         if format_changed || self.source != Some(source) {
             self.session.clear_inputs()?;
-            let mut converter_config = self.config.clone();
-            if butterpollo_media_policy::nvenc::av1_hw_8_to_10_input(
-                self.session.stream.codec,
-                self.session.api,
-                self.session.stream.sdr_10bit,
-                self.session.stream.hdr,
-                self.session.stream.yuv444,
-                self.config.chroma_packing,
-            ) {
-                converter_config.sdr_10bit = false;
-            }
             self.converter = Some(crate::gpu_color::Converter::new(
                 &self.gpu,
-                &converter_config,
+                self.session.conversion_config(&self.config),
                 source,
             )?);
             self.source = Some(source);
@@ -850,6 +902,8 @@ impl Encoder {
                 image,
                 self.luminance,
                 self.overlay.as_ref(),
+                hdr_max_nits,
+                shareable,
                 slot,
                 slot_key,
                 kept,
@@ -912,6 +966,23 @@ mod repeat_dynamic_tests {
                 .filter(|r| r.conversion > newer_than))
         }
         fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn an_output_event_arming_failure_warns_once_until_arming_succeeds_again() {
+        let warned = std::cell::Cell::new(false);
+        let failed: anyhow::Result<bool> = Err(anyhow::anyhow!("no event"));
+        assert!(super::output_event_should_warn(&warned, &failed));
+        assert!(
+            !super::output_event_should_warn(&warned, &failed),
+            "latched: no warning per frame"
+        );
+        // Nothing pending neither warns nor clears the latch.
+        assert!(!super::output_event_should_warn(&warned, &Ok(false)));
+        assert!(!super::output_event_should_warn(&warned, &failed));
+        // A successful arm clears it, so a later failure warns again.
+        assert!(!super::output_event_should_warn(&warned, &Ok(true)));
+        assert!(super::output_event_should_warn(&warned, &failed));
     }
 
     #[test]
@@ -1130,6 +1201,7 @@ mod repeat_dynamic_tests {
             reencoded: false,
             frame_cap_target: None,
             latency: None,
+            ready_at: None,
             presentation: None,
         };
 

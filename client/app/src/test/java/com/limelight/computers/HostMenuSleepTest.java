@@ -1,12 +1,11 @@
 package com.limelight.computers;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 import android.app.Application;
 import android.os.Looper;
-import android.view.View;
-import android.view.ViewGroup;
 
 import com.limelight.R;
 import com.limelight.computers.HostMenu.SleepEntry;
@@ -96,24 +95,8 @@ public class HostMenuSleepTest {
         assertEquals(SleepEntry.HIDDEN, HostMenu.sleepEntry(pc(null, ComputerDetails.State.ONLINE)));
     }
 
-    private static MaterialButton sleepRow(ViewGroup group, String label) {
-        for (int i = 0; i < group.getChildCount(); i++) {
-            View child = group.getChildAt(i);
-            if (child instanceof MaterialButton && ((MaterialButton) child).getText().toString().startsWith(label)) {
-                return (MaterialButton) child;
-            }
-            if (child instanceof ViewGroup) {
-                MaterialButton found = sleepRow((ViewGroup) child, label);
-                if (found != null) {
-                    return found;
-                }
-            }
-        }
-        return null;
-    }
-
     @Test
-    public void aWithheldSleepRowIsDimmedYetReachableAndAsksTheHostAgain() {
+    public void aWithheldSleepRowIsReadableAndAsksTheHostAgain() {
         try (ActivityController<ToolbarIconTintTest.Screen> controller =
                      Robolectric.buildActivity(ToolbarIconTintTest.Screen.class).setup().visible()) {
             ToolbarIconTintTest.Screen screen = controller.get();
@@ -123,11 +106,12 @@ public class HostMenuSleepTest {
             ActionSheet withheld = HostMenu.build(screen, pc(power(1, 0), ComputerDetails.State.ONLINE),
                     PcGridAdapter.RowState.READY, null, chosen::add);
             withheld.show();
-            MaterialButton row = sleepRow((ViewGroup) withheld.findViewById(android.R.id.content), label);
+            HostMenuFixture.open(withheld, R.string.control_center_power);
+            MaterialButton row = HostMenuFixture.button(withheld, R.string.host_menu_sleep);
             assertEquals(label + "\n" + screen.getString(R.string.host_feature_reason_sleep_permission),
                     row.getText().toString());
             assertTrue("D-pad and TalkBack reach it", row.isEnabled() && row.isFocusable() && row.isClickable());
-            assertEquals(HostMenu.DISABLED_ALPHA, row.getAlpha(), 0f);
+            assertEquals(1f, row.getAlpha(), 0f);
             row.performClick();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             assertEquals(List.of(HostMenu.SLEEP), chosen);
@@ -135,7 +119,8 @@ public class HostMenuSleepTest {
             ActionSheet allowed = HostMenu.build(screen, pc(power(1, 1), ComputerDetails.State.ONLINE),
                     PcGridAdapter.RowState.READY, null, chosen::add);
             allowed.show();
-            assertEquals(1f, sleepRow((ViewGroup) allowed.findViewById(android.R.id.content), label).getAlpha(), 0f);
+            HostMenuFixture.open(allowed, R.string.control_center_power);
+            assertEquals(1f, HostMenuFixture.button(allowed, R.string.host_menu_sleep).getAlpha(), 0f);
             allowed.dismiss();
         }
     }
@@ -150,8 +135,7 @@ public class HostMenuSleepTest {
             ActionSheet menu = HostMenu.build(screen, pc(power(1, 1), ComputerDetails.State.OFFLINE),
                     PcGridAdapter.RowState.OFFLINE, null, chosen::add);
             menu.show();
-            MaterialButton wake = sleepRow((ViewGroup) menu.findViewById(android.R.id.content),
-                    screen.getString(R.string.pcview_menu_send_wol));
+            MaterialButton wake = HostMenuFixture.button(menu, R.string.pcview_menu_send_wol);
             wake.performClick();
             Shadows.shadowOf(Looper.getMainLooper()).idle();
             assertEquals(List.of(HostMenu.WAKE), chosen);
@@ -172,8 +156,7 @@ public class HostMenuSleepTest {
                 ComputerDetails offline = pc(power(1, 1), ComputerDetails.State.OFFLINE);
                 ActionSheet menu = HostMenu.build(screen, offline, PcGridAdapter.RowState.OFFLINE, null, chosen::add);
                 menu.show();
-                assertEquals(null, sleepRow((ViewGroup) menu.findViewById(android.R.id.content),
-                        screen.getString(R.string.pcview_menu_send_wol)));
+                assertNull(HostMenuFixture.button(menu, R.string.pcview_menu_send_wol));
                 menu.dismiss();
                 com.limelight.PcView.ComputerObject obj = new com.limelight.PcView.ComputerObject(offline);
                 assertEquals(0, PcGridAdapter.actionWord(screen, obj));

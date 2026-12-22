@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "rubylight": {
+      "command": "python3",
+      "args": ["tools/mcp.py", "run", "--target", "auto"]
+    },
+    "rubylight-dev": {
+      "command": "python3",
+      "args": ["tools/mcp.py", "run", "--target", "auto", "--dev"],
+      "disabled": true
+    }
+  }
+}

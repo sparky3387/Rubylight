@@ -21,6 +21,7 @@ use std::{
 };
 
 pub(super) struct GameAudio {
+    display: bool,
     target: Arc<Mutex<std::result::Result<AudioProcess, String>>>,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
@@ -29,6 +30,9 @@ pub(super) struct GameAudio {
 }
 impl GameAudio {
     pub fn start(h: Shared, s: Arc<Session>, config: Config) -> Result<Self> {
+        let display = super::config::audio_capture_mode_setting(&config) == "display";
+        let restricted = s.launch.role == butterpollo_session::session::Role::InputOnly
+            || butterpollo_media_policy::app_window::settings(&config).is_some();
         let generation = h
             .current_app
             .lock()
@@ -55,6 +59,10 @@ impl GameAudio {
                         // A co-op player hears its own slot's game instance.
                         let selected = match s.launch.nucleus {
                             Some(seat) => crate::nucleus::audio(&h, seat),
+                            None if display && restricted => Err(anyhow::anyhow!(
+                                "Display app requires a whole display stream"
+                            )),
+                            None if display => display_process(&s),
                             None => launched_game(
                                 &h,
                                 s.launch.app_id,
@@ -63,15 +71,22 @@ impl GameAudio {
                             ),
                         }
                         .map_err(|error| format!("{error:#}"));
-                        if !super::plays_host_audio(&config, &s.launch) {
+                        // Display app never reroutes arbitrary foreground programs or
+                        // changes another stream's playback device.
+                        if !display && !super::plays_host_audio(&config, &s.launch) {
                             routes.update(&h, &s, &config, selected.as_ref().ok());
                         }
                         *target.lock().unwrap() = selected;
-                        thread::park_timeout(Duration::from_secs(1));
+                        thread::park_timeout(if display {
+                            Duration::from_millis(250)
+                        } else {
+                            Duration::from_secs(1)
+                        });
                     }
                 }
             })?;
         Ok(Self {
+            display,
             target,
             stop,
             worker: Some(worker),
@@ -80,7 +95,11 @@ impl GameAudio {
         })
     }
     fn failed(&mut self, s: &Session, message: &str) {
-        s.launch.warnings.set("audio_game_only", format!("Game-only audio is unavailable ({message}); sending silence. No other application audio is captured. Check the game's launch entry and the Windows Audio service. Process capture requires Windows build 20348 or newer."));
+        if self.display {
+            s.launch.warnings.set("audio_game_only", format!("Display app is sending silence ({message}). Use a separate app on each display. Process capture requires Windows build 20348 or newer."));
+        } else {
+            s.launch.warnings.set("audio_game_only", format!("Game-only audio is unavailable ({message}); sending silence. No other application audio is captured. Check the game's launch entry and the Windows Audio service. Process capture requires Windows build 20348 or newer."));
+        }
         self.pending = None;
         self.check = Instant::now() + Duration::from_secs(5);
     }
@@ -91,8 +110,13 @@ impl GameAudio {
         capture: &mut Option<Loopback>,
         retire: &mut dyn FnMut(Loopback),
     ) {
+        let interval = if self.display {
+            Duration::from_millis(50)
+        } else {
+            Duration::from_secs(1)
+        };
         if Instant::now() >= self.check {
-            self.check = Instant::now() + Duration::from_secs(1);
+            self.check = Instant::now() + interval;
             let selected = self.target.lock().unwrap().clone();
             match selected {
                 Ok(target) => {
@@ -117,7 +141,7 @@ impl GameAudio {
                     self.failed(s, &error);
                     // A newly started game should become audible promptly.
                     // Only native activation failures need the longer backoff.
-                    self.check = Instant::now() + Duration::from_secs(1);
+                    self.check = Instant::now() + interval;
                 }
             }
         }
@@ -136,7 +160,7 @@ impl GameAudio {
                     s.launch.warnings.clear("audio_game_only");
                     s.launch.warnings.clear("audio_capture");
                     if s.config.audio_channels > 2 {
-                        s.launch.warnings.set("audio_surround", "Game-only audio currently captures stereo and maps it into the negotiated surround layout. Choose stereo for this mode.");
+                        s.launch.warnings.set("audio_surround", "Application audio currently captures stereo and maps it into the negotiated surround layout. Choose stereo for this mode.");
                     }
                 }
                 Ok(None) => {}
@@ -145,6 +169,26 @@ impl GameAudio {
         }
     }
 }
+/// Enumerate processes first so a window whose PID has just been reused
+/// cannot select the new process. AudioProcess::open checks creation time
+/// and session again, then keeps a handle until capture ends.
+fn display_process(s: &Session) -> Result<AudioProcess> {
+    let output = s.output.read().unwrap().clone();
+    let processes = butterpollo_win_io::process::processes()?;
+    let windows = butterpollo_win_io::window_list::audio_windows()?;
+    let id = butterpollo_session::audio_scope::display_app(&output, &windows, &processes)?;
+    anyhow::ensure!(
+        id.pid != std::process::id() && routable(id.pid),
+        "the front window belongs to Windows or the host"
+    );
+    let target = AudioProcess::open(id)?;
+    anyhow::ensure!(
+        *s.output.read().unwrap() == output,
+        "the streamed display changed"
+    );
+    Ok(target)
+}
+
 /// The audio process of the game launched as `app_id` in `generation`, among
 /// the processes `list` gives. They are listed only while that game runs,
 /// and outside `current_app`'s lock: that takes milliseconds once a second,
@@ -209,8 +253,8 @@ pub(super) fn routable(pid: u32) -> bool {
 /// Whether a stream of `config` moves its game's sound off the PC: game-only
 /// audio it streams, and doesn't also play on the PC.
 pub(super) fn moves_game_sound(config: &Config, host_audio: bool) -> bool {
-    config.get("audio_capture_mode", "system") == "game"
-        && config.boolean("stream_audio", true)
+    super::config::audio_capture_mode_is_game(config)
+        && super::config::audio_stream_enabled(config)
         && !host_audio
 }
 /// Where the game's sound reaches the PC.

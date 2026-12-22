@@ -53,9 +53,15 @@ pub(super) struct Shared {
     pub(super) pending_datagrams: AtomicUsize,
     /// Live video bitrate (kbps) the media thread's [`SendQueue`] paces against.
     pub(super) stream_kbps: AtomicU32,
-    /// No frame may go out but a keyframe: nothing has been sent yet, or one was dropped, so the
-    /// decoder has no reference.
-    pub(super) need_keyframe: AtomicBool,
+    /// Monotonically incremented whenever a video frame is dropped or fails to send (starting at
+    /// `1` because a stream begins needing a keyframe). Compared separately against
+    /// `producer_epoch` and `worker_epoch` so queueing a recovery keyframe never lets stale
+    /// P-frames already in the channel pass the media thread ahead of that keyframe.
+    pub(super) drop_epoch: AtomicU64,
+    /// Highest `drop_epoch` for which the producer has queued a recovery keyframe.
+    pub(super) producer_epoch: AtomicU64,
+    /// Highest `drop_epoch` for which the media thread has written a recovery keyframe.
+    pub(super) worker_epoch: AtomicU64,
     pub(super) last_idr_ms: AtomicU64,
     pub(super) epoch: Instant,
     pub(super) counters: Counters,
@@ -79,9 +85,30 @@ impl Shared {
         }
     }
 
+    pub(super) fn mark_drop(&self) -> u64 {
+        self.drop_epoch.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    #[cfg(test)]
+    pub(super) fn need_keyframe(&self) -> bool {
+        self.worker_epoch.load(Ordering::Acquire) < self.drop_epoch.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn producer_needs_keyframe(&self) -> bool {
+        self.producer_epoch.load(Ordering::Acquire) < self.drop_epoch.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(super) fn clear_keyframe_for_test(&self) {
+        let epoch = self.drop_epoch.load(Ordering::Acquire);
+        self.producer_epoch.fetch_max(epoch, Ordering::AcqRel);
+        self.worker_epoch.fetch_max(epoch, Ordering::AcqRel);
+    }
+
     pub(super) fn drop_video(&self, reason: IdrReason) -> Submit {
         self.counters.video_dropped.fetch_add(1, Ordering::Relaxed);
-        self.need_keyframe.store(true, Ordering::Release);
+        self.mark_drop();
         self.last_idr_ms
             .store(self.epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
         self.request_idr(reason);
@@ -136,6 +163,10 @@ type FirstAttachHook = Arc<dyn Fn() + Send + Sync>;
 #[derive(Default)]
 pub struct Followers {
     feeds: std::sync::Mutex<Arc<[(u64, Feed)]>>,
+    /// Latest BWE estimate (kbps) per guest transport, for the shared egress budget.
+    bwe: std::sync::Mutex<std::collections::HashMap<u64, u32>>,
+    /// The aggregate uplink estimate (kbps) every transport shares; 0 when unknown.
+    uplink_kbps: AtomicU64,
     /// `feeds`' length, read without the lock: with nobody following, a frame takes no lock.
     count: AtomicUsize,
     /// Wakes parked video threads immediately when the first follower attaches (`0 -> 1`).
@@ -184,7 +215,37 @@ impl Followers {
         let before = feeds.len();
         *feeds = feeds.iter().filter(|(i, _)| *i != id).cloned().collect();
         self.count.store(feeds.len(), Ordering::Release);
+        self.bwe.lock().unwrap().remove(&id);
         feeds.len() != before
+    }
+
+    /// Record guest `id`'s latest BWE estimate (kbps); returns the smallest across guests.
+    pub fn note_bwe(&self, id: u64, kbps: u32) -> Option<u32> {
+        let mut bwe = self.bwe.lock().unwrap();
+        bwe.insert(id, kbps);
+        bwe.values().copied().min()
+    }
+
+    /// The smallest guest BWE estimate recorded; None when none has.
+    pub fn min_bwe(&self) -> Option<u32> {
+        self.bwe.lock().unwrap().values().copied().min()
+    }
+
+    /// The aggregate uplink estimate (kbps) the transports share; 0 when unknown.
+    pub fn set_uplink_kbps(&self, kbps: u64) {
+        self.uplink_kbps.store(kbps, Ordering::Release);
+    }
+
+    pub fn uplink_kbps(&self) -> u64 {
+        self.uplink_kbps.load(Ordering::Acquire)
+    }
+
+    /// The bitrate one follower transport may pace at when the shared uplink estimate caps the
+    /// encode: the uplink split over the followers plus the owner's own transport when it has
+    /// one (a PC-owned guest room has none). Unknown uplink leaves the encode untouched.
+    pub fn capped_bitrate(&self, encode_kbps: u32, owner_present: bool) -> u32 {
+        let streams = self.len() as u32 + u32::from(owner_present);
+        crate::bwe::egress_capped_kbps(encode_kbps, self.uplink_kbps(), streams)
     }
 
     pub fn len(&self) -> usize {
@@ -229,7 +290,7 @@ pub(super) enum Command {
         from: SocketAddr,
         data: Vec<u8>,
     },
-    Video(VideoFrame),
+    Video(VideoFrame, u64),
     Audio(AudioPacket),
     Control {
         data: Vec<u8>,
@@ -318,7 +379,8 @@ fn queue_audio_followed(
 /// Never blocks. A full queue drops the frame and requests an IDR, and until a keyframe goes
 /// through nothing else is queued: it would reference the dropped frame.
 fn queue_video(shared: &Shared, tx: &Sender<Command>, frame: VideoFrame) -> Submit {
-    if shared.need_keyframe.load(Ordering::Acquire) && !frame.keyframe {
+    let drop_epoch = shared.drop_epoch.load(Ordering::Acquire);
+    if !frame.keyframe && shared.producer_epoch.load(Ordering::Acquire) < drop_epoch {
         shared
             .counters
             .video_dropped
@@ -339,14 +401,18 @@ fn queue_video(shared: &Shared, tx: &Sender<Command>, frame: VideoFrame) -> Subm
         shared.pending_video.fetch_sub(1, Ordering::AcqRel);
         return shared.drop_video(IdrReason::QueueFull);
     }
-    // Cleared before the send: the media thread may drop this very keyframe at once and set
-    // the flag again, and that must win over this store.
-    if frame.keyframe {
-        shared.need_keyframe.store(false, Ordering::Release);
-    }
-    if tx.send(Command::Video(frame)).is_err() {
+    // Advance only the producer's epoch here; the media thread advances `worker_epoch` only once
+    // this keyframe is actually written, so older P-frames still in the channel stay gated.
+    let epoch = if frame.keyframe {
+        let current = shared.drop_epoch.load(Ordering::Acquire);
+        shared.producer_epoch.fetch_max(current, Ordering::AcqRel);
+        current
+    } else {
+        drop_epoch
+    };
+    if tx.send(Command::Video(frame, epoch)).is_err() {
         shared.pending_video.fetch_sub(1, Ordering::AcqRel);
-        shared.need_keyframe.store(true, Ordering::Release);
+        shared.mark_drop();
         shared
             .counters
             .video_dropped
@@ -460,7 +526,9 @@ impl MediaHandle {
             pending_audio: AtomicUsize::new(0),
             pending_datagrams: AtomicUsize::new(0),
             stream_kbps: AtomicU32::new(spec.video.bitrate_kbps),
-            need_keyframe: AtomicBool::new(true),
+            drop_epoch: AtomicU64::new(1),
+            producer_epoch: AtomicU64::new(0),
+            worker_epoch: AtomicU64::new(0),
             last_idr_ms: AtomicU64::new(0),
             epoch,
             counters: Counters::default(),
@@ -482,7 +550,8 @@ impl MediaHandle {
             local.is_ipv6(),
             Instant::now(),
         )
-        .with_loss(options.loss_permille);
+        .with_loss(options.loss_permille)
+        .with_bitrate_adaptation(options.bitrate_adaptation);
         let (shared_rx, tx_rx) = (shared.clone(), tx.clone());
         let shared_media = shared.clone();
         let threads = start_threads(
@@ -592,8 +661,11 @@ impl MediaHandle {
     pub fn set_bitrate_kbps(&self, bitrate_kbps: u32) {
         set_stream_kbps(&self.shared, bitrate_kbps);
         if let Some(followers) = self.followers.snapshot() {
+            // The followers share one uplink with this transport: each paces at its share of
+            // the aggregate budget, not at the whole encode copy each.
+            let capped = self.followers.capped_bitrate(bitrate_kbps, true);
             for (_, feed) in followers.iter() {
-                feed.set_bitrate_kbps(bitrate_kbps);
+                feed.set_bitrate_kbps(capped);
             }
         }
     }

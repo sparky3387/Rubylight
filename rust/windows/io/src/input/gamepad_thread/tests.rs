@@ -2,11 +2,8 @@
 
 use super::*;
 
-#[path = "tests/async_attach_tests.rs"]
 mod async_attach_tests;
-#[path = "tests/audio_lifecycle.rs"]
 mod audio_lifecycle;
-#[path = "tests/refusal_tests.rs"]
 mod refusal_tests;
 
 #[test]
@@ -614,6 +611,37 @@ fn guide_override_opens_driver_on_demand_and_releases_cleanly() {
         std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(*calls.lock().unwrap(), vec![true, false]);
+    pads.stop_within(Duration::from_secs(5)).unwrap();
+}
+
+#[test]
+fn unmapped_back_grip_warning_skips_redundant_warning_locks_within_cooldown() {
+    let warnings = Arc::new(butterpollo_session::session::Warnings::default());
+    let (pads, gate, _log) = fake();
+    pads.set_warnings(warnings.clone());
+    // Force an unmapped grip mask without requiring policy resolution.
+    let paddle_bit = 1u32 << 20;
+    pads.unmapped_grips.store(paddle_bit, Ordering::Release);
+
+    pads.send(state(0, 1, paddle_bit, 0));
+    assert!(!pads.back_grip_warning_due());
+    assert_eq!(warnings.snapshot().len(), 1);
+
+    // Clear the recorded warnings directly on `Warnings`; while within cooldown,
+    // repeated packets must not re-acquire `warnings` to re-emit the hint.
+    warnings.clear("input_back_grips");
+    for _ in 0..10 {
+        pads.send(state(0, 1, paddle_bit, 0));
+    }
+    assert!(warnings.snapshot().is_empty());
+
+    // Switching the sink via `set_warnings` resets the cooldown for the new stream.
+    let next_warnings = Arc::new(butterpollo_session::session::Warnings::default());
+    pads.set_warnings(next_warnings.clone());
+    assert!(pads.back_grip_warning_due());
+    pads.send(state(0, 1, paddle_bit, 0));
+    assert_eq!(next_warnings.snapshot().len(), 1);
+    gate.open();
     pads.stop_within(Duration::from_secs(5)).unwrap();
 }
 

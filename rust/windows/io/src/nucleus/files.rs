@@ -676,7 +676,8 @@ pub fn remove_own(folder: &Path, own: &Handler) -> Result<()> {
 /// Nucleus Co-op 2.4.2 never reads that list. Returns how many went; none
 /// once they are gone.
 pub fn forget_appdata_games(appdata: &Path) -> Result<usize> {
-    crate::user_folder::as_session_user(|| forget_games(appdata))
+    as_signed_in_user_if_system(|| forget_games(appdata))
+        .map_err(anyhow::Error::msg)
         .context("acting as the signed-in user")?
 }
 

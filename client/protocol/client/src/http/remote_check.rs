@@ -4,12 +4,13 @@
 
 use super::transport::{self, Request, Timeouts};
 use super::{
-    Error, HostApiError, HostClient, NetworkPath, ServerInfo, READ_TIMEOUT,
-    SHORT_CONNECT_TIMEOUT,
+    Error, HostApiError, HostClient, NetworkPath, READ_TIMEOUT, SHORT_CONNECT_TIMEOUT, ServerInfo,
 };
 use std::time::{Duration, Instant};
 
-pub use nightjar_policy::http::{ConnectionTestStats, RemoteCheck, RemoteOutcome, REMOTE_CHECK_PROBES, verification_problem};
+pub use nightjar_policy::http::{
+    ConnectionTestStats, REMOTE_CHECK_PROBES, RemoteCheck, RemoteOutcome, verification_problem,
+};
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(150);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);

@@ -92,7 +92,7 @@ fn launch_error_says_what_happened_and_what_to_do_with_a_signed_exit_code() {
         launch_error_notice("Game", 1),
         (
             "Launch failed",
-            "Game closed right after it started (exit code 1). Click to end the stream.".into()
+            "Game closed right after it started (exit code 1). Open the tray menu to end the stream.".into()
         )
     );
     assert!(
@@ -122,6 +122,78 @@ fn a_failed_launch_shows_while_its_app_still_runs() {
     );
     assert_eq!(shown(None, Some("Game")).status(), Status::Idle);
     assert_eq!(shown(Some("Game"), None).status(), Status::Streaming);
+}
+
+#[test]
+fn fixed_menu_items_carry_mnemonics_and_app_names_escape() {
+    assert_eq!(
+        with_mnemonic("Open Rubylight", Action::Open),
+        "&Open Rubylight"
+    );
+    assert_eq!(
+        with_mnemonic("Quit Tom & Jerry", Action::QuitApp),
+        "&Quit Tom && Jerry"
+    );
+    assert_eq!(
+        with_mnemonic("Restart Rubylight", Action::Restart),
+        "Res&tart Rubylight"
+    );
+    assert_eq!(
+        with_mnemonic("Quit Rubylight", Action::Quit),
+        "Q&uit Rubylight"
+    );
+    assert_eq!(
+        with_mnemonic("50 Mbps", Action::SetBitrateKbps(50_000)),
+        "50 Mbps"
+    );
+
+    // Every top-level menu entry across all host states must carry a unique mnemonic.
+    let work = WorkStatus {
+        controller: true,
+        viewers: 1,
+        shortcut: true,
+        ..Default::default()
+    };
+    let items = status::menu_with_work(
+        Status::Streaming,
+        Some("Portal 2"),
+        false,
+        Some(status::LiveBitrate {
+            current_kbps: 50_000,
+            ceiling_kbps: 100_000,
+        }),
+        Some(work),
+    );
+    let mut seen = std::collections::HashSet::new();
+    for item in &items {
+        if let Item::Entry { action, label, .. } = item {
+            let formatted = with_mnemonic(label, *action);
+            let mut chars = formatted.chars().peekable();
+            let mut mnemonic = None;
+            while let Some(c) = chars.next() {
+                if c == '&' {
+                    if chars.peek() == Some(&'&') {
+                        chars.next();
+                    } else {
+                        mnemonic = chars.next().map(|m| m.to_ascii_lowercase());
+                        break;
+                    }
+                }
+            }
+            let key = mnemonic.unwrap_or_else(|| panic!("missing mnemonic for {label:?}"));
+            assert!(
+                seen.insert(key),
+                "duplicate tray menu mnemonic '&{key}' on {label:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn tray_small_icon_scales_cleanly_at_100_150_and_200_percent_dpi() {
+    assert_eq!(icon::small_icon_size_for_dpi(96), (16, 16));
+    assert_eq!(icon::small_icon_size_for_dpi(144), (24, 24));
+    assert_eq!(icon::small_icon_size_for_dpi(192), (32, 32));
 }
 
 #[test]

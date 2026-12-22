@@ -8,24 +8,54 @@ use super::*;
 #[test]
 fn presets_ask_first_set_their_values_and_read_custom_once_changed() {
     let mut f = settings_with(Settings::default());
-    assert!(shows(&f, "Presets") && shows(&f, "Native (recommended)") && shows(&f, "Battery saver"), "{:?}", f.drawn);
-    assert!(shows(&f, "Native"), "the defaults are Native: {:?}", f.drawn);
+    assert!(
+        shows(&f, "Presets") && shows(&f, "Native (recommended)") && shows(&f, "Battery saver"),
+        "{:?}",
+        f.drawn
+    );
+    assert!(
+        shows(&f, "Native"),
+        "the defaults are Native: {:?}",
+        f.drawn
+    );
     click_text(&mut f, "Battery saver");
-    assert!(matches!(f.l.dialog, Dialog::ConfirmPreset(Preset::BatterySaver)));
-    assert!(shows(&f, "This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are."));
+    assert!(matches!(
+        f.l.dialog,
+        Dialog::ConfirmPreset(Preset::BatterySaver)
+    ));
+    assert!(shows(
+        &f,
+        "This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are."
+    ));
     click_text(&mut f, "Cancel");
-    assert!(matches!(f.l.dialog, Dialog::None) && f.l.settings == Settings::default(), "Cancel changes nothing");
+    assert!(
+        matches!(f.l.dialog, Dialog::None) && f.l.settings == Settings::default(),
+        "Cancel changes nothing"
+    );
     f.l.settings.codec = CodecPreference::Hevc;
     f.l.settings.hdr = true;
     f.settle();
     click_text(&mut f, "Battery saver");
     let commands = click_text(&mut f, "OK");
-    assert!(commands.iter().any(|c| matches!(c, Command::SaveSettings)), "saved at once");
+    assert!(
+        commands.iter().any(|c| matches!(c, Command::SaveSettings)),
+        "saved at once"
+    );
     let s = &f.l.settings;
-    assert_eq!((s.width, s.height, s.fps, s.bitrate_kbps, s.frame_pacing), (0, 0, 30, 0, crate::config::FramePacing::CapFps));
-    assert!(s.codec == CodecPreference::Hevc && s.hdr, "codec and HDR stay");
+    assert_eq!(
+        (s.width, s.height, s.fps, s.bitrate_kbps, s.frame_pacing),
+        (0, 0, 30, 0, crate::config::FramePacing::CapFps)
+    );
+    assert!(
+        s.codec == CodecPreference::Hevc && s.hdr,
+        "codec and HDR stay"
+    );
     f.settle();
-    assert!(shows(&f, "Battery saver") && !shows(&f, "Custom"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "Battery saver") && !shows(&f, "Custom"),
+        "{:?}",
+        f.drawn
+    );
     f.l.settings.bitrate_kbps = 20_000;
     f.settle();
     assert!(shows(&f, "Custom"), "{:?}", f.drawn);
@@ -43,17 +73,44 @@ fn presets_ask_first_set_their_values_and_read_custom_once_changed() {
 /// whichever is chosen.
 #[test]
 fn presets_show_only_on_the_sections_they_change_with_chips_of_one_size() {
-    let changed: Vec<&str> = SETTINGS_SECTIONS.iter().copied().filter(|s| preset_section(s)).collect();
+    let changed: Vec<&str> = SETTINGS_SECTIONS
+        .iter()
+        .copied()
+        .filter(|s| preset_section(s))
+        .collect();
     assert_eq!(changed, ["Video", "Display & image"]);
     let mut f = settings_with(Settings::default());
     let height = |f: &Frames, label: &str| {
-        f.placed.iter().find(|(t, ..)| t == label).map(|p| p.1.height()).unwrap_or_else(|| panic!("{label}: {:?}", f.drawn))
+        f.placed
+            .iter()
+            .find(|(t, ..)| t == label)
+            .map(|p| p.1.height())
+            .unwrap_or_else(|| panic!("{label}: {:?}", f.drawn))
     };
-    assert_eq!(height(&f, "Native (recommended)"), height(&f, "Battery saver"), "the chosen chip's type is the other's");
-    for section in ["Controller", "Mouse & keyboard", "Audio", "Streaming", "App", "Advanced"] {
-        f.l.settings_view.section = SETTINGS_SECTIONS.iter().copied().find(|s| *s == section).unwrap();
+    assert_eq!(
+        height(&f, "Native (recommended)"),
+        height(&f, "Battery saver"),
+        "the chosen chip's type is the other's"
+    );
+    for section in [
+        "Controller",
+        "Mouse & keyboard",
+        "Audio",
+        "Streaming",
+        "App",
+        "Advanced",
+    ] {
+        f.l.settings_view.section = SETTINGS_SECTIONS
+            .iter()
+            .copied()
+            .find(|s| *s == section)
+            .unwrap();
         f.settle();
-        assert!(!shows(&f, "Presets") && !shows(&f, "Battery saver"), "{section}: {:?}", f.drawn);
+        assert!(
+            !shows(&f, "Presets") && !shows(&f, "Battery saver"),
+            "{section}: {:?}",
+            f.drawn
+        );
     }
     f.l.settings_view.section = SETTINGS_SECTIONS[1];
     f.settle();
@@ -65,32 +122,73 @@ fn presets_show_only_on_the_sections_they_change_with_chips_of_one_size() {
 /// whose second chips start under each other, as on a phone, and no chip leaves the window.
 #[test]
 fn the_presets_are_one_line_at_900_points_and_two_lines_of_two_in_a_narrow_window() {
-    const CHIPS: [&str; 5] = ["Native (recommended)", "Enthusiast", "Smooth TV", "Wi-Fi / Away", "Battery saver"];
+    const CHIPS: [&str; 5] = [
+        "Native (recommended)",
+        "Enthusiast",
+        "Smooth TV",
+        "Wi-Fi / Away",
+        "Battery saver",
+    ];
     let chips_at = |width: f32| {
         let mut f = settings_with(Settings::default());
         f.size = vec2(width, 800.0);
         f.settle();
         f.settle();
-        let at = |label: &str| f.placed.iter().find(|(t, ..)| t == label).map(|p| p.1).unwrap_or_else(|| panic!("{width}: {label}: {:?}", f.drawn));
+        let at = |label: &str| {
+            f.placed
+                .iter()
+                .find(|(t, ..)| t == label)
+                .map(|p| p.1)
+                .unwrap_or_else(|| panic!("{width}: {label}: {:?}", f.drawn))
+        };
         let chips = CHIPS.map(at);
-        assert!(chips.iter().all(|chip| chip.left() >= 0.0 && chip.right() <= width), "{width}: a chip leaves the window: {chips:?}");
+        assert!(
+            chips
+                .iter()
+                .all(|chip| chip.left() >= 0.0 && chip.right() <= width),
+            "{width}: a chip leaves the window: {chips:?}"
+        );
         (chips, at("Presets"))
     };
-    let one_line = |chips: &[Rect]| chips.windows(2).all(|pair| (pair[0].center().y - pair[1].center().y).abs() < 1.0 && pair[0].right() < pair[1].left());
+    let one_line = |chips: &[Rect]| {
+        chips.windows(2).all(|pair| {
+            (pair[0].center().y - pair[1].center().y).abs() < 1.0
+                && pair[0].right() < pair[1].left()
+        })
+    };
     // The chips' words start under the label's last line when they are under it.
     let under = |chips: &[Rect; 5], label: Rect| chips[0].top() > label.bottom() + 12.0;
     for width in [1280.0, 960.0] {
         let (chips, label) = chips_at(width);
         assert!(one_line(&chips), "{width}: one line, in order: {chips:?}");
-        assert!(chips[0].left() > label.right() && !under(&chips, label), "{width}: beside the label: {chips:?} {label:?}");
+        assert!(
+            chips[0].left() > label.right() && !under(&chips, label),
+            "{width}: beside the label: {chips:?} {label:?}"
+        );
     }
     let (chips, label) = chips_at(760.0);
-    assert!(one_line(&chips) && under(&chips, label), "one line under the label: {chips:?} {label:?}");
+    assert!(
+        one_line(&chips) && under(&chips, label),
+        "one line under the label: {chips:?} {label:?}"
+    );
     let (chips, label) = chips_at(520.0);
-    assert!(under(&chips, label) && one_line(&chips[..2]) && one_line(&chips[2..4]), "two columns under the label: {chips:?} {label:?}");
-    assert!(chips[2].top() > chips[0].bottom(), "the second line is under the first: {chips:?}");
-    assert!(chips[4].top() > chips[2].bottom(), "the third line is under the second: {chips:?}");
-    assert!((chips[0].left() - chips[2].left()).abs() < 1.0 && (chips[1].left() - chips[3].left()).abs() < 1.0, "in two columns: {chips:?}");
+    assert!(
+        under(&chips, label) && one_line(&chips[..2]) && one_line(&chips[2..4]),
+        "two columns under the label: {chips:?} {label:?}"
+    );
+    assert!(
+        chips[2].top() > chips[0].bottom(),
+        "the second line is under the first: {chips:?}"
+    );
+    assert!(
+        chips[4].top() > chips[2].bottom(),
+        "the third line is under the second: {chips:?}"
+    );
+    assert!(
+        (chips[0].left() - chips[2].left()).abs() < 1.0
+            && (chips[1].left() - chips[3].left()).abs() < 1.0,
+        "in two columns: {chips:?}"
+    );
 }
 
 /// Native puts back what the presets set, the desktop's defaults among them, and turns on every
@@ -99,22 +197,57 @@ fn the_presets_are_one_line_at_900_points_and_two_lines_of_two_in_a_narrow_windo
 #[test]
 fn a_preset_sets_and_reads_the_desktops_settings() {
     let mut s = Settings {
-        width: 1280, height: 720, fps: 144, bitrate_kbps: 50_000, vrr: false,
-        upscaling: crate::config::Upscaling::Fsr1, frame_pacing: crate::config::FramePacing::Smoothness,
-        codec: CodecPreference::Av1, prefer_yuv444: true,
+        width: 1280,
+        height: 720,
+        fps: 144,
+        bitrate_kbps: 50_000,
+        vrr: false,
+        upscaling: crate::config::Upscaling::Fsr1,
+        frame_pacing: crate::config::FramePacing::Smoothness,
+        codec: CodecPreference::Av1,
+        prefer_yuv444: true,
         ..Settings::default()
     };
     assert_eq!(presets::chosen(&preset_current(&s, true)), None);
     apply_preset(&mut s, Preset::Native);
-    assert_eq!(presets::chosen(&preset_current(&s, true)), Some(Preset::Native));
-    assert_eq!(s, Settings { codec: CodecPreference::Av1, prefer_yuv444: true, ..Settings::default() }, "the rest are the defaults");
-    assert_eq!(presets::chosen(&preset_current(&Settings::default(), true)), Some(Preset::Native), "the defaults are Native");
+    assert_eq!(
+        presets::chosen(&preset_current(&s, true)),
+        Some(Preset::Native)
+    );
+    assert_eq!(
+        s,
+        Settings {
+            codec: CodecPreference::Av1,
+            prefer_yuv444: true,
+            ..Settings::default()
+        },
+        "the rest are the defaults"
+    );
+    assert_eq!(
+        presets::chosen(&preset_current(&Settings::default(), true)),
+        Some(Preset::Native),
+        "the defaults are Native"
+    );
     apply_preset(&mut s, Preset::BatterySaver);
-    assert!(!s.vrr, "Battery saver turns VRR off so FPS-capped pacing takes effect");
-    assert_eq!(presets::chosen(&preset_current(&s, true)), Some(Preset::BatterySaver));
+    assert!(
+        !s.vrr,
+        "Battery saver turns VRR off so FPS-capped pacing takes effect"
+    );
+    assert_eq!(
+        presets::chosen(&preset_current(&s, true)),
+        Some(Preset::BatterySaver)
+    );
     s.vrr = true;
-    assert_eq!(presets::chosen(&preset_current(&s, true)), None, "VRR on for Battery saver where VRR is offered is Custom");
-    assert_eq!(presets::chosen(&preset_current(&s, false)), Some(Preset::BatterySaver), "VRR the screen lacks does not affect the preset");
+    assert_eq!(
+        presets::chosen(&preset_current(&s, true)),
+        None,
+        "VRR on for Battery saver where VRR is offered is Custom"
+    );
+    assert_eq!(
+        presets::chosen(&preset_current(&s, false)),
+        Some(Preset::BatterySaver),
+        "VRR the screen lacks does not affect the preset"
+    );
     assert_eq!(preset_value(Preset::Native), "Native");
     assert_eq!(preset_value(Preset::BatterySaver), "Battery saver");
 }
@@ -128,28 +261,67 @@ fn the_four_presets_set_their_own_values_and_read_as_themselves() {
     for preset in Preset::ALL {
         let mut s = start.clone();
         apply_preset(&mut s, preset);
-        assert_eq!(presets::chosen(&preset_current(&s, true)), Some(preset), "{preset:?}: {s:?}");
+        assert_eq!(
+            presets::chosen(&preset_current(&s, true)),
+            Some(preset),
+            "{preset:?}: {s:?}"
+        );
         for other in Preset::ALL.into_iter().filter(|o| *o != preset) {
-            assert!(!other.matches(&preset_current(&s, true)), "{other:?} reads {preset:?}'s values");
+            assert!(
+                !other.matches(&preset_current(&s, true)),
+                "{other:?} reads {preset:?}'s values"
+            );
         }
-        assert!(s.bitrate_kbps == 0 && (s.width, s.height) == (0, 0), "{preset:?}");
+        assert!(
+            s.bitrate_kbps == 0 && (s.width, s.height) == (0, 0),
+            "{preset:?}"
+        );
     }
     let set = |preset| {
         let mut s = start.clone();
         apply_preset(&mut s, preset);
-        (s.native_scale, s.fps, s.frame_pacing, s.vrr, s.vsync, s.fractional_vsync)
+        (
+            s.native_scale,
+            s.fps,
+            s.frame_pacing,
+            s.vrr,
+            s.vsync,
+            s.fractional_vsync,
+        )
     };
-    assert_eq!(set(Preset::Native), (100, 0, FramePacing::Latency, true, true, true));
-    assert_eq!(set(Preset::Enthusiast), (100, 0, FramePacing::Latency, false, false, false));
-    assert_eq!(set(Preset::SmoothTv), (100, 0, FramePacing::Smoothness, false, true, true));
-    assert_eq!(set(Preset::WifiAway), (67, 60, FramePacing::Balanced, false, true, true));
-    assert_eq!(set(Preset::BatterySaver), (100, 30, FramePacing::CapFps, false, true, true));
+    assert_eq!(
+        set(Preset::Native),
+        (100, 0, FramePacing::Latency, true, true, true)
+    );
+    assert_eq!(
+        set(Preset::Enthusiast),
+        (100, 0, FramePacing::Latency, false, false, false)
+    );
+    assert_eq!(
+        set(Preset::SmoothTv),
+        (100, 0, FramePacing::Smoothness, false, true, true)
+    );
+    assert_eq!(
+        set(Preset::WifiAway),
+        (67, 60, FramePacing::Balanced, false, true, true)
+    );
+    assert_eq!(
+        set(Preset::BatterySaver),
+        (100, 30, FramePacing::CapFps, false, true, true)
+    );
     // Wi-Fi / Away's 67 % is two thirds of the display (the Native picker's step).
-    assert_eq!(nightjar_policy::resolution_scale::scaled(1920, 1080, 67), (1280, 720));
+    assert_eq!(
+        nightjar_policy::resolution_scale::scaled(1920, 1080, 67),
+        (1280, 720)
+    );
     let mut s = start.clone();
     apply_preset(&mut s, Preset::WifiAway);
     s.native_scale = 75;
-    assert_eq!(presets::chosen(&preset_current(&s, true)), None, "another step is Custom");
+    assert_eq!(
+        presets::chosen(&preset_current(&s, true)),
+        None,
+        "another step is Custom"
+    );
     assert_eq!(preset_value(Preset::SmoothTv), "Smooth TV");
     assert_eq!(preset_value(Preset::WifiAway), "Wi-Fi / Away");
 }
@@ -162,8 +334,18 @@ fn frame_pacing_is_one_row_when_vrr_is_off() {
         (false, crate::config::FramePacing::Balanced, true, true),
         (true, crate::config::FramePacing::Latency, false, true),
     ] {
-        let mut f = settings_with(Settings { vrr, frame_pacing: pacing, ..Settings::default() });
+        let mut f = settings_with(Settings {
+            vrr,
+            frame_pacing: pacing,
+            ..Settings::default()
+        });
         f.l.tearing_supported = true;
+        f.l.settings_view.section = "Essentials";
+        f.settle();
+        assert_eq!(
+            setting_keys(&f).contains(&"frame_pacing"),
+            frame_pacing_shown
+        );
         open_folds(&mut f);
         f.l.settings_view.section = "Display & image";
         f.settle();
@@ -177,12 +359,20 @@ fn frame_pacing_is_one_row_when_vrr_is_off() {
         }
     }
     // In Windowed mode VRR falls back to V-Sync + frame pacing, so Frame pacing must stay visible.
-    let mut windowed = settings_with(Settings { vrr: true, window_mode: WindowMode::Windowed, ..Settings::default() });
+    let mut windowed = settings_with(Settings {
+        vrr: true,
+        window_mode: WindowMode::Windowed,
+        ..Settings::default()
+    });
     windowed.l.tearing_supported = true;
     open_folds(&mut windowed);
     windowed.l.settings_view.section = "Display & image";
     windowed.settle();
-    assert!(shows(&windowed, "Frame pacing"), "Windowed VRR fallback exposes Frame pacing: {:?}", windowed.drawn);
+    assert!(
+        shows(&windowed, "Frame pacing"),
+        "Windowed VRR fallback exposes Frame pacing: {:?}",
+        windowed.drawn
+    );
 }
 
 /// Noise suppression and Automatic gain follow the microphone, after Echo cancellation.
@@ -192,13 +382,24 @@ fn the_microphones_noise_suppression_and_gain_follow_it() {
     open_folds(&mut f);
     f.l.settings_view.section = "Audio";
     f.settle();
-    assert!(!shows(&f, "Noise suppression") && !shows(&f, "Automatic gain"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "Noise suppression") && !shows(&f, "Automatic gain"),
+        "{:?}",
+        f.drawn
+    );
     f.l.settings.microphone = true;
     f.settle();
     let keys = setting_keys(&f);
     let at = keys.iter().position(|k| *k == "mic_echo_cancel").unwrap();
-    assert_eq!(&keys[at + 1..at + 3], ["mic_noise_suppression", "mic_auto_gain"], "{keys:?}");
-    assert!(Settings::default().mic_noise_suppression && !Settings::default().mic_auto_gain, "Android's defaults");
+    assert_eq!(
+        &keys[at + 1..at + 3],
+        ["mic_noise_suppression", "mic_auto_gain"],
+        "{keys:?}"
+    );
+    assert!(
+        Settings::default().mic_noise_suppression && !Settings::default().mic_auto_gain,
+        "Android's defaults"
+    );
 }
 
 /// App: Theme first; Check for updates now where this copy checks; Use small box art is the
@@ -210,41 +411,107 @@ fn the_app_and_diagnostics_rows_from_android_do_what_they_say() {
     open_folds(&mut f);
     f.l.settings_view.section = "App";
     f.settle();
-    assert_eq!(setting_keys(&f).first(), Some(&"theme"), "Theme comes first");
+    assert_eq!(
+        setting_keys(&f).first(),
+        Some(&"theme"),
+        "Theme comes first"
+    );
     assert_eq!(row_words(&f, "Theme"), ["Dark"]);
-    assert_eq!(shows(&f, "Check for updates now"), (crate::platform_hooks::hooks().self_update_checks)());
+    assert_eq!(
+        shows(&f, "Check for updates now"),
+        (crate::platform_hooks::hooks().self_update_checks)()
+    );
     if (crate::platform_hooks::hooks().self_update_checks)() {
         let commands = click_text(&mut f, "Check now");
-        assert!(matches!(commands[..], [Command::CheckUpdatesNow]), "{} commands", commands.len());
+        assert!(
+            matches!(commands[..], [Command::CheckUpdatesNow]),
+            "{} commands",
+            commands.len()
+        );
     }
     assert_eq!(f.l.settings.home_card_size, crate::config::CardSize::Medium);
     let small_box_art = |f: &Frames| {
-        f.access.as_ref().expect("AccessKit is on").nodes.iter()
+        f.access
+            .as_ref()
+            .expect("AccessKit is on")
+            .nodes
+            .iter()
             .find(|(_, n)| n.label() == Some("Compact game grid") && n.toggled().is_some())
             .map(|(_, n)| (n.toggled(), n.bounds().expect("laid out")))
             .expect("the Use small box art switch")
     };
     let (toggled, bounds) = small_box_art(&f);
     assert_eq!(toggled, Some(egui::accesskit::Toggled::False));
-    let at = Pos2::new(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+    let at = Pos2::new(
+        ((bounds.x0 + bounds.x1) / 2.0) as f32,
+        ((bounds.y0 + bounds.y1) / 2.0) as f32,
+    );
     f.click_at(at, egui::PointerButton::Primary);
-    assert_eq!(f.l.settings.home_card_size, crate::config::CardSize::Small, "on is Home's Small cards");
+    assert_eq!(
+        f.l.settings.home_card_size,
+        crate::config::CardSize::Small,
+        "on is Home's Small cards"
+    );
     f.click_at(at, egui::PointerButton::Primary);
-    assert_eq!(f.l.settings.home_card_size, crate::config::CardSize::Medium, "off is Medium");
+    assert_eq!(
+        f.l.settings.home_card_size,
+        crate::config::CardSize::Medium,
+        "off is Medium"
+    );
     f.l.settings.home_card_size = crate::config::CardSize::Large;
     f.settle();
-    assert_eq!(small_box_art(&f).0, Some(egui::accesskit::Toggled::False), "Large is not small");
+    assert_eq!(
+        small_box_art(&f).0,
+        Some(egui::accesskit::Toggled::False),
+        "Large is not small"
+    );
     f.l.settings.home_card_size = crate::config::CardSize::Medium;
     f.settle();
-    let about = f.placed.iter().find(|(t, ..)| t == "About").expect("the About row").1;
-    let open = f.placed.iter().find(|(t, r, _)| t == "Open" && (r.center().y - about.center().y).abs() < 24.0).expect("its button").1.center();
+    let about = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == "About")
+        .expect("the About row")
+        .1;
+    let open = f
+        .placed
+        .iter()
+        .find(|(t, r, _)| t == "Open" && (r.center().y - about.center().y).abs() < 24.0)
+        .expect("its button")
+        .1
+        .center();
     f.click_at(open, egui::PointerButton::Primary);
     f.settle();
     assert_eq!(f.l.screen, Screen::About);
-    assert!(shows(&f, &format!("Version {} · Based on Moonlight (GPL-3.0)", crate::VERSION)) && shows(&f, "Source and licenses"), "{:?}", f.drawn);
-    assert!(shows(&f, "Moonlight Android") && shows(&f, "Cameron Gutman, Diego Waxemberg, Aaron Neyer, Andrew Hennessy and contributors · GPL-3.0"), "{:?}", f.drawn);
+    assert!(
+        shows(
+            &f,
+            &format!("Version {} · Based on Moonlight (GPL-3.0)", crate::VERSION)
+        ) && shows(&f, "Source and licenses"),
+        "{:?}",
+        f.drawn
+    );
+    assert!(
+        shows(&f, "Moonlight Android")
+            && shows(
+                &f,
+                "Cameron Gutman, Diego Waxemberg, Aaron Neyer, Andrew Hennessy and contributors · GPL-3.0"
+            ),
+        "{:?}",
+        f.drawn
+    );
     let commands = click_text(&mut f, "Source and licenses");
-    assert!(matches!(commands[..], [Command::OpenSource]), "{} commands", commands.len());
+    assert!(
+        matches!(commands[..], [Command::OpenSource]),
+        "{} commands",
+        commands.len()
+    );
+    let commands = click_text(&mut f, "Support development");
+    assert!(
+        matches!(&commands[..], [Command::OpenWebUi(url)] if url == crate::ui::about::SUPPORT),
+        "{} commands",
+        commands.len()
+    );
     f.l.back(&mut Vec::new(), false);
     f.settle();
     assert_eq!(f.l.screen, Screen::Settings);
@@ -252,9 +519,24 @@ fn the_app_and_diagnostics_rows_from_android_do_what_they_say() {
     f.l.settings_view.section = "Debug";
     f.settle();
     let commands = click_text(&mut f, "Export");
-    assert!(matches!(commands[..], [Command::ExportLatencyCsv]), "{} commands", commands.len());
-    let bench = f.placed.iter().find(|(t, ..)| t == "Latency benchmark").expect("the row").1;
-    let open = f.placed.iter().find(|(t, r, _)| t == "Open" && (r.center().y - bench.center().y).abs() < 24.0).expect("its button").1.center();
+    assert!(
+        matches!(commands[..], [Command::ExportLatencyCsv]),
+        "{} commands",
+        commands.len()
+    );
+    let bench = f
+        .placed
+        .iter()
+        .find(|(t, ..)| t == "Latency benchmark")
+        .expect("the row")
+        .1;
+    let open = f
+        .placed
+        .iter()
+        .find(|(t, r, _)| t == "Open" && (r.center().y - bench.center().y).abs() < 24.0)
+        .expect("its button")
+        .1
+        .center();
     f.click_at(open, egui::PointerButton::Primary);
     f.settle();
     assert_eq!(f.l.screen, Screen::LatencyBenchmark);
@@ -265,7 +547,11 @@ fn the_app_and_diagnostics_rows_from_android_do_what_they_say() {
     f.l.open_host_settings(id, &f.hosts.list[0]);
     f.l.settings_view.section = "Debug";
     f.settle();
-    assert!(!shows(&f, "Latency benchmark") && !shows(&f, "Export latency CSV"), "{:?}", f.drawn);
+    assert!(
+        !shows(&f, "Latency benchmark") && !shows(&f, "Export latency CSV"),
+        "{:?}",
+        f.drawn
+    );
 }
 
 /// A game's own settings offer the PC's image enhancements as the PC's own settings do, and
@@ -275,10 +561,17 @@ fn a_games_settings_offer_the_rtx_enhancements_its_host_reports() {
     let mut f = Frames::new(record("PC", true, false), Reach::Online);
     f.size = vec2(1280.0, 4000.0);
     let id = f.hosts.list[0].id;
-    let at = SECTION_KEYS.iter().position(|keys| keys.iter().any(|k| k[0] == "rtx_hdr")).unwrap();
+    let at = SECTION_KEYS
+        .iter()
+        .position(|keys| keys.iter().any(|k| k[0] == "rtx_hdr"))
+        .unwrap();
     let rows = |f: &mut Frames, page: Screen| {
         f.l.go(Screen::Apps(id));
-        if page == Screen::HostSettings(id) { f.l.open_host_settings(id, &f.hosts.list[0]) } else { f.l.open_app_settings(id, &f.hosts.list[0], game(7)) }
+        if page == Screen::HostSettings(id) {
+            f.l.open_host_settings(id, &f.hosts.list[0])
+        } else {
+            f.l.open_app_settings(id, &f.hosts.list[0], game(7))
+        }
         f.l.settings_view.section = SETTINGS_SECTIONS[at];
         open_folds(f);
         f.settle();
@@ -286,20 +579,44 @@ fn a_games_settings_offer_the_rtx_enhancements_its_host_reports() {
         (keys.contains(&"rtx_hdr"), keys.contains(&"rtx_video"))
     };
     let mut info = answer(true, 0);
-    info.capabilities = nightjar_policy::http::HostCapabilities::from_evidence(nightjar_policy::http::Evidence { nvidia_enhancements: 0, ..Default::default() });
+    info.capabilities =
+        nightjar_policy::http::HostCapabilities::from_evidence(nightjar_policy::http::Evidence {
+            nvidia_enhancements: 0,
+            ..Default::default()
+        });
     f.hosts.list[0].info = Some(info.clone());
-    assert_eq!(rows(&mut f, Screen::AppSettings(id)), (false, false), "a host without them offers neither");
-    info.capabilities = nightjar_policy::http::HostCapabilities::from_evidence(nightjar_policy::http::Evidence { nvidia_enhancements: rubylight_protocol::nvidia_enhance::ALL, ..Default::default() });
+    assert_eq!(
+        rows(&mut f, Screen::AppSettings(id)),
+        (false, false),
+        "a host without them offers neither"
+    );
+    info.capabilities =
+        nightjar_policy::http::HostCapabilities::from_evidence(nightjar_policy::http::Evidence {
+            nvidia_enhancements: rubylight_protocol::nvidia_enhance::ALL,
+            ..Default::default()
+        });
     f.hosts.list[0].info = Some(info);
-    for page in [Screen::Settings, Screen::HostSettings(id), Screen::AppSettings(id)] {
+    for page in [
+        Screen::Settings,
+        Screen::HostSettings(id),
+        Screen::AppSettings(id),
+    ] {
         if page == Screen::Settings {
             f.l.go(Screen::Settings);
             open_folds(&mut f);
             in_section(&mut f, SETTINGS_SECTIONS[at]);
             let keys = setting_keys(&f);
-            assert_eq!((keys.contains(&"rtx_hdr"), keys.contains(&"rtx_video")), (true, true), "Settings offers RTX HDR and RTX Video when a paired host supports them");
+            assert_eq!(
+                (keys.contains(&"rtx_hdr"), keys.contains(&"rtx_video")),
+                (true, true),
+                "Settings offers RTX HDR and RTX Video when a paired host supports them"
+            );
         } else {
-            assert_eq!(rows(&mut f, page), (true, true), "{page:?} offers RTX HDR and RTX Video");
+            assert_eq!(
+                rows(&mut f, page),
+                (true, true),
+                "{page:?} offers RTX HDR and RTX Video"
+            );
         }
     }
 }
@@ -308,123 +625,368 @@ fn a_games_settings_offer_the_rtx_enhancements_its_host_reports() {
 /// desktop without presentation feedback leaves them unused.
 #[test]
 fn the_even_cadence_says_why_where_it_holds_nothing() {
-    let mut f = settings_with(Settings { vsync: true, vrr: false, ..Settings::default() });
+    let mut f = settings_with(Settings {
+        vsync: true,
+        vrr: false,
+        ..Settings::default()
+    });
     f.l.tearing_supported = true;
     open_folds(&mut f);
     in_section(&mut f, "Display & image");
-    assert!(shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync") && shows(&f, "Display phase lock"),
+        "{:?}",
+        f.drawn
+    );
     let keys = setting_keys(&f);
     let vsync_pos = keys.iter().position(|k| *k == "vsync").expect("vsync row");
-    assert_eq!(keys.get(vsync_pos + 1), Some(&"fractional_vsync"), "Fractional V-Sync sits right next to V-Sync: {keys:?}");
+    assert_eq!(
+        keys.get(vsync_pos + 1),
+        Some(&"fractional_vsync"),
+        "Fractional V-Sync sits right next to V-Sync: {keys:?}"
+    );
+    assert_eq!(
+        keys.get(vsync_pos + 2),
+        Some(&"phase_lock"),
+        "Display phase lock sits right next to V-Sync and Fractional V-Sync: {keys:?}"
+    );
     let desktop_note = !fractional_vsync_applies(&video_driver());
-    assert_eq!(shows(&f, "Not used: this desktop doesn’t report when pictures are shown"), desktop_note, "{:?}", f.drawn);
+    assert_eq!(
+        shows(
+            &f,
+            "Not used: this desktop doesn’t report when pictures are shown"
+        ),
+        desktop_note,
+        "{:?}",
+        f.drawn
+    );
     f.l.settings.vrr = true;
     f.settle();
-    assert!(shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync") && shows(&f, "Not used with Variable refresh rate"), "{:?}", f.drawn);
+    assert!(
+        shows(&f, "V-Sync")
+            && shows(&f, "Fractional V-Sync")
+            && shows(&f, "Display phase lock")
+            && shows(&f, "Not used with Variable refresh rate"),
+        "{:?}",
+        f.drawn
+    );
     f.l.settings.vrr = false;
     f.l.settings.vsync = false;
     f.settle();
-    assert!(shows(&f, "V-Sync") && shows(&f, "Fractional V-Sync") && shows(&f, "Not used without V-Sync"), "V-Sync off marks Fractional V-Sync unused: {:?}", f.drawn);
-    assert!(!shows(&f, "Not used: this desktop doesn’t report when pictures are shown"), "V-Sync off: no desktop cadence note: {:?}", f.drawn);
+    assert!(
+        shows(&f, "V-Sync")
+            && shows(&f, "Fractional V-Sync")
+            && shows(&f, "Display phase lock")
+            && shows(&f, "Not used without V-Sync"),
+        "V-Sync off marks Fractional V-Sync and Display phase lock unused: {:?}",
+        f.drawn
+    );
+    assert!(
+        !shows(
+            &f,
+            "Not used: this desktop doesn’t report when pictures are shown"
+        ),
+        "V-Sync off: no desktop cadence note: {:?}",
+        f.drawn
+    );
 }
 
-/// V-Sync and Fractional V-Sync are independent user-overridable switches next to each other.
+/// V-Sync, Fractional V-Sync, and Display phase lock are independent user-overridable switches next to each other.
 /// Picking a refresh-paced Frame pacing turns V-Sync on as a default, and flipping V-Sync off
-/// afterwards overrides it cleanly without reverting or disabling either toggle.
+/// afterwards overrides it cleanly without reverting or disabling any toggle.
 #[test]
 fn vsync_and_fractional_vsync_are_independent_overridable_switches() {
-    let mut f = settings_read_with(Settings { vrr: false, vsync: false, fractional_vsync: false, frame_pacing: crate::config::FramePacing::Latency, ..Settings::default() });
+    let mut f = settings_read_with(Settings {
+        vrr: false,
+        vsync: false,
+        fractional_vsync: false,
+        phase_lock: false,
+        frame_pacing: crate::config::FramePacing::Latency,
+        ..Settings::default()
+    });
     f.l.tearing_supported = true;
     open_folds(&mut f);
     in_section(&mut f, "Display & image");
-    assert_eq!(value_text("vsync", &f.l.settings, &f.l.display, crate::glyphs::Style::Xbox), "Off");
-    assert_eq!(value_text("fractional_vsync", &f.l.settings, &f.l.display, crate::glyphs::Style::Xbox), "Off");
+    assert_eq!(
+        value_text(
+            "vsync",
+            &f.l.settings,
+            &f.l.display,
+            crate::glyphs::Style::Xbox
+        ),
+        "Off"
+    );
+    assert_eq!(
+        value_text(
+            "fractional_vsync",
+            &f.l.settings,
+            &f.l.display,
+            crate::glyphs::Style::Xbox
+        ),
+        "Off"
+    );
+    assert_eq!(
+        value_text(
+            "phase_lock",
+            &f.l.settings,
+            &f.l.display,
+            crate::glyphs::Style::Xbox
+        ),
+        "Off"
+    );
 
-    // Picking Balanced turns V-Sync on automatically while keeping the user's Fractional V-Sync.
+    // Picking Balanced turns V-Sync on automatically while keeping the user's Fractional V-Sync and Display phase lock.
     click_value(&mut f, "Frame pacing", "Lowest latency");
     click_last(&mut f, "Balanced");
     f.settle();
-    assert_eq!(f.l.settings.frame_pacing, crate::config::FramePacing::Balanced);
-    assert!(f.l.settings.vsync, "selecting Balanced turns V-Sync on as default");
-    assert!(!f.l.settings.fractional_vsync, "Fractional V-Sync stays as user set it");
+    assert_eq!(
+        f.l.settings.frame_pacing,
+        crate::config::FramePacing::Balanced
+    );
+    assert!(
+        f.l.settings.vsync,
+        "selecting Balanced turns V-Sync on as default"
+    );
+    assert!(
+        !f.l.settings.fractional_vsync,
+        "Fractional V-Sync stays as user set it"
+    );
+    assert!(
+        !f.l.settings.phase_lock,
+        "Display phase lock stays as user set it"
+    );
 
-    // User can still toggle V-Sync off to override Balanced (and toggle Fractional V-Sync independently).
+    // User can still toggle V-Sync off to override Balanced (and toggle Fractional V-Sync / Display phase lock independently).
     let click_switch = |f: &mut Frames, label: &str| {
-        let bounds = f.access.as_ref().expect("AccessKit is on").nodes.iter()
+        let bounds = f
+            .access
+            .as_ref()
+            .expect("AccessKit is on")
+            .nodes
+            .iter()
             .find(|(_, n)| n.label() == Some(label) && n.toggled().is_some())
             .map(|(_, n)| n.bounds().expect("laid out"))
             .unwrap_or_else(|| panic!("switch {label} not found"));
-        let at = Pos2::new(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+        let at = Pos2::new(
+            ((bounds.x0 + bounds.x1) / 2.0) as f32,
+            ((bounds.y0 + bounds.y1) / 2.0) as f32,
+        );
         f.click_at(at, egui::PointerButton::Primary);
         f.settle();
     };
     click_switch(&mut f, "V-Sync");
-    assert!(!f.l.settings.vsync, "user can override V-Sync off even with Balanced selected");
-    assert!(shows(&f, "Not used without V-Sync"), "note explains Frame pacing / Fractional V-Sync are unused: {:?}", f.drawn);
+    assert!(
+        !f.l.settings.vsync,
+        "user can override V-Sync off even with Balanced selected"
+    );
+    assert!(
+        shows(&f, "Not used without V-Sync"),
+        "note explains Frame pacing / Fractional V-Sync / Display phase lock are unused: {:?}",
+        f.drawn
+    );
     click_switch(&mut f, "Fractional V-Sync");
-    assert!(f.l.settings.fractional_vsync, "user can toggle Fractional V-Sync independently");
+    assert!(
+        f.l.settings.fractional_vsync,
+        "user can toggle Fractional V-Sync independently"
+    );
+    click_switch(&mut f, "Display phase lock");
+    assert!(
+        f.l.settings.phase_lock,
+        "user can toggle Display phase lock independently"
+    );
 }
 
 /// The display's refresh has to be 2 to 4 times the frame rate, and Windows' Fullscreen without VRR
 /// switches the display to the stream's rate where it has a mode at it.
 #[test]
 fn fractional_vsync_names_the_refresh_where_it_holds_nothing() {
-    let at = |hz: f32| crate::stream_types::Display { width: 1920, height: 1080, refresh_hz: hz, refresh_reported: true };
-    let s = |fps: u32, window_mode: WindowMode| Settings { fps, window_mode, ..Settings::default() };
+    let at = |hz: f32| crate::stream_types::Display {
+        width: 1920,
+        height: 1080,
+        refresh_hz: hz,
+        refresh_reported: true,
+    };
+    let s = |fps: u32, window_mode: WindowMode| Settings {
+        fps,
+        window_mode,
+        ..Settings::default()
+    };
     let borderless = WindowMode::Borderless;
-    assert_eq!(fractional_vsync_display_reason(&s(60, borderless), &at(120.0), &[], true, false), None, "twice");
-    assert_eq!(fractional_vsync_display_reason(&s(30, borderless), &at(119.88), &[], true, false), None, "four times, within the tolerance");
-    assert_eq!(fractional_vsync_display_reason(&s(60, borderless), &at(144.0), &[], true, false).as_deref(),
-        Some("Not used at this display’s 144 Hz: that isn’t 2 to 4 times the frame rate"));
-    assert!(fractional_vsync_display_reason(&s(60, borderless), &at(60.0), &[], true, false).is_some(), "the stream's own rate");
-    assert!(fractional_vsync_display_reason(&s(0, borderless), &at(120.0), &[], true, false).is_some(), "Display: the display's rate");
-    assert!(fractional_vsync_display_reason(&s(24, borderless), &at(120.0), &[], true, false).is_some(), "five times is past the hold's 4");
-    let unreported = crate::stream_types::Display { refresh_reported: false, ..at(144.0) };
-    assert_eq!(fractional_vsync_display_reason(&s(60, borderless), &unreported, &[], true, false), None, "no refresh known");
+    assert_eq!(
+        fractional_vsync_display_reason(&s(60, borderless), &at(120.0), &[], true, false),
+        None,
+        "twice"
+    );
+    assert_eq!(
+        fractional_vsync_display_reason(&s(30, borderless), &at(119.88), &[], true, false),
+        None,
+        "four times, within the tolerance"
+    );
+    assert_eq!(
+        fractional_vsync_display_reason(&s(60, borderless), &at(144.0), &[], true, false)
+            .as_deref(),
+        Some("Not used at this display’s 144 Hz: that isn’t 2 to 4 times the frame rate")
+    );
+    assert!(
+        fractional_vsync_display_reason(&s(60, borderless), &at(60.0), &[], true, false).is_some(),
+        "the stream's own rate"
+    );
+    assert!(
+        fractional_vsync_display_reason(&s(0, borderless), &at(120.0), &[], true, false).is_some(),
+        "Display: the display's rate"
+    );
+    assert!(
+        fractional_vsync_display_reason(&s(24, borderless), &at(120.0), &[], true, false).is_some(),
+        "five times is past the hold's 4"
+    );
+    let unreported = crate::stream_types::Display {
+        refresh_reported: false,
+        ..at(144.0)
+    };
+    assert_eq!(
+        fractional_vsync_display_reason(&s(60, borderless), &unreported, &[], true, false),
+        None,
+        "no refresh known"
+    );
 
     // Windows' Fullscreen takes the mode closest to the stream's size and rate (SDL's order).
     let full = WindowMode::Fullscreen;
-    let modes = |w: i32, h: i32, rates: &[f32]| rates.iter().map(|&refresh_hz| FullscreenMode { w, h, refresh_hz, bytes_per_pixel: 4 }).collect::<Vec<_>>();
+    let modes = |w: i32, h: i32, rates: &[f32]| {
+        rates
+            .iter()
+            .map(|&refresh_hz| FullscreenMode {
+                w,
+                h,
+                refresh_hz,
+                bytes_per_pixel: 4,
+            })
+            .collect::<Vec<_>>()
+    };
     let fhd = |rates: &[f32]| modes(1920, 1080, rates);
     let reason = |fps, desktop: f32, list: &[FullscreenMode], windows, kms| {
         fractional_vsync_display_reason(&s(fps, full), &at(desktop), list, windows, kms)
     };
-    assert_eq!(reason(60, 120.0, &fhd(&[120.0, 60.0]), true, false).as_deref(),
-        Some("Not used at the 60 Hz Fullscreen switches to: that isn’t 2 to 4 times the frame rate"));
-    assert_eq!(reason(30, 120.0, &fhd(&[120.0, 60.0]), true, false), None, "no 30 Hz mode: the closest, 60 Hz, holds 2");
-    assert_eq!(reason(30, 144.0, &fhd(&[144.0, 120.0, 60.0]), true, false), None, "60 Hz, the closest to 30, holds 2");
-    assert_eq!(reason(40, 120.0, &fhd(&[120.0, 60.0, 50.0]), true, false).as_deref(),
-        Some("Not used at the 50 Hz Fullscreen switches to: that isn’t 2 to 4 times the frame rate"), "50 Hz, the closest to 40");
-    assert_eq!(reason(50, 144.0, &fhd(&[60.0, 40.0]), true, false).as_deref(),
-        Some("Not used at the 40 Hz Fullscreen switches to: that isn’t 2 to 4 times the frame rate"), "a tie goes to the later, slower mode");
-    assert_eq!(reason(60, 120.0, &fhd(&[120.0]), true, false), None, "the closest is the desktop's own 120 Hz, which holds 2");
+    assert_eq!(
+        reason(60, 120.0, &fhd(&[120.0, 60.0]), true, false).as_deref(),
+        Some(
+            "Not used at the 60 Hz Fullscreen switches to: that isn’t 2 to 4 times the frame rate"
+        )
+    );
+    assert_eq!(
+        reason(30, 120.0, &fhd(&[120.0, 60.0]), true, false),
+        None,
+        "no 30 Hz mode: the closest, 60 Hz, holds 2"
+    );
+    assert_eq!(
+        reason(30, 144.0, &fhd(&[144.0, 120.0, 60.0]), true, false),
+        None,
+        "60 Hz, the closest to 30, holds 2"
+    );
+    assert_eq!(
+        reason(40, 120.0, &fhd(&[120.0, 60.0, 50.0]), true, false).as_deref(),
+        Some(
+            "Not used at the 50 Hz Fullscreen switches to: that isn’t 2 to 4 times the frame rate"
+        ),
+        "50 Hz, the closest to 40"
+    );
+    assert_eq!(
+        reason(50, 144.0, &fhd(&[60.0, 40.0]), true, false).as_deref(),
+        Some(
+            "Not used at the 40 Hz Fullscreen switches to: that isn’t 2 to 4 times the frame rate"
+        ),
+        "a tie goes to the later, slower mode"
+    );
+    assert_eq!(
+        reason(60, 120.0, &fhd(&[120.0]), true, false),
+        None,
+        "the closest is the desktop's own 120 Hz, which holds 2"
+    );
     // The size comes first: the smallest that holds the stream, its rates alone.
     let sizes = [modes(2560, 1440, &[144.0, 60.0, 30.0]), fhd(&[60.0])].concat();
-    assert_eq!(reason(30, 144.0, &sizes, true, false), None, "1080p's 60 Hz, not 1440p's 30 Hz");
+    assert_eq!(
+        reason(30, 144.0, &sizes, true, false),
+        None,
+        "1080p's 60 Hz, not 1440p's 30 Hz"
+    );
     // No mode holds the stream: SDL keeps the desktop's mode.
     let small = modes(1280, 720, &[60.0]);
-    assert_eq!(reason(60, 144.0, &small, true, false).as_deref(), Some("Not used at this display’s 144 Hz: that isn’t 2 to 4 times the frame rate"));
+    assert_eq!(
+        reason(60, 144.0, &small, true, false).as_deref(),
+        Some("Not used at this display’s 144 Hz: that isn’t 2 to 4 times the frame rate")
+    );
     assert_eq!(reason(60, 120.0, &small, true, false), None);
-    assert_eq!(reason(60, 120.0, &fhd(&[120.0, 60.0]), false, false), None, "Wayland's Fullscreen keeps the display's refresh");
+    assert_eq!(
+        reason(60, 120.0, &fhd(&[120.0, 60.0]), false, false),
+        None,
+        "Wayland's Fullscreen keeps the display's refresh"
+    );
     // KMS's planes switch to a mode of the connector's, which the settings can't list.
-    let borderless_kms = fractional_vsync_display_reason(&s(60, borderless), &at(144.0), &fhd(&[144.0, 120.0]), false, true);
-    assert_eq!(borderless_kms, None, "KMS: 144 Hz now, but the planes may switch to 120 Hz and hold");
+    let borderless_kms = fractional_vsync_display_reason(
+        &s(60, borderless),
+        &at(144.0),
+        &fhd(&[144.0, 120.0]),
+        false,
+        true,
+    );
+    assert_eq!(
+        borderless_kms, None,
+        "KMS: 144 Hz now, but the planes may switch to 120 Hz and hold"
+    );
 }
 
 /// SDL's own choice (`SDL_GetClosestFullscreenDisplayMode`), mode for mode.
 #[test]
 fn the_closest_fullscreen_mode_is_sdls() {
-    let m = |w, h, refresh_hz, bytes_per_pixel| FullscreenMode { w, h, refresh_hz, bytes_per_pixel };
-    let list = [m(3840, 2160, 60.0, 4), m(2560, 1440, 144.0, 4), m(2560, 1440, 60.0, 4), m(1920, 1080, 120.0, 4), m(1920, 1080, 60.0, 4), m(1920, 1080, 60.0, 2)];
-    assert_eq!(closest_fullscreen_mode(&list, 1920, 1080, 60.0, 144.0), Some(list[4]), "the deeper format of two at 60 Hz");
-    assert_eq!(closest_fullscreen_mode(&list, 1920, 1080, 90.0, 144.0), Some(list[4]), "equally close: the later");
-    assert_eq!(closest_fullscreen_mode(&list, 1920, 1080, 0.0, 144.0), Some(list[3]), "0 asks for the desktop's rate");
-    assert_eq!(closest_fullscreen_mode(&list, 2000, 1100, 60.0, 144.0), Some(list[2]), "the smallest size that holds it");
-    assert_eq!(closest_fullscreen_mode(&list, 1920, 1200, 60.0, 144.0), Some(list[2]), "taller than 1080: 1440p");
-    assert_eq!(closest_fullscreen_mode(&list, 5120, 2880, 60.0, 144.0), None, "none holds it");
+    let m = |w, h, refresh_hz, bytes_per_pixel| FullscreenMode {
+        w,
+        h,
+        refresh_hz,
+        bytes_per_pixel,
+    };
+    let list = [
+        m(3840, 2160, 60.0, 4),
+        m(2560, 1440, 144.0, 4),
+        m(2560, 1440, 60.0, 4),
+        m(1920, 1080, 120.0, 4),
+        m(1920, 1080, 60.0, 4),
+        m(1920, 1080, 60.0, 2),
+    ];
+    assert_eq!(
+        closest_fullscreen_mode(&list, 1920, 1080, 60.0, 144.0),
+        Some(list[4]),
+        "the deeper format of two at 60 Hz"
+    );
+    assert_eq!(
+        closest_fullscreen_mode(&list, 1920, 1080, 90.0, 144.0),
+        Some(list[4]),
+        "equally close: the later"
+    );
+    assert_eq!(
+        closest_fullscreen_mode(&list, 1920, 1080, 0.0, 144.0),
+        Some(list[3]),
+        "0 asks for the desktop's rate"
+    );
+    assert_eq!(
+        closest_fullscreen_mode(&list, 2000, 1100, 60.0, 144.0),
+        Some(list[2]),
+        "the smallest size that holds it"
+    );
+    assert_eq!(
+        closest_fullscreen_mode(&list, 1920, 1200, 60.0, 144.0),
+        Some(list[2]),
+        "taller than 1080: 1440p"
+    );
+    assert_eq!(
+        closest_fullscreen_mode(&list, 5120, 2880, 60.0, 144.0),
+        None,
+        "none holds it"
+    );
     // A wider ratio's mode that holds the stream gives way to one closer to the stream's.
     let ratios = [m(3440, 1440, 100.0, 4), m(2560, 1440, 144.0, 4)];
-    assert_eq!(closest_fullscreen_mode(&ratios, 2560, 1440, 60.0, 144.0), Some(ratios[1]));
+    assert_eq!(
+        closest_fullscreen_mode(&ratios, 2560, 1440, 60.0, 144.0),
+        Some(ratios[1])
+    );
 }
 
 #[test]
@@ -434,7 +996,10 @@ fn fractional_vsync_is_offered_only_where_it_holds_pictures() {
         assert_eq!(fractional_vsync_applies(driver), expected, "{driver}");
     }
     if cfg!(target_os = "linux") {
-        assert!(!fractional_vsync_applies("x11"), "X11 tells no time a picture was shown");
+        assert!(
+            !fractional_vsync_applies("x11"),
+            "X11 tells no time a picture was shown"
+        );
         assert!(fractional_vsync_applies("wayland"));
     }
 }
@@ -442,31 +1007,70 @@ fn fractional_vsync_is_offered_only_where_it_holds_pictures() {
 #[test]
 fn display_arrangement_shows_every_saved_pair_as_the_choice_that_streams_the_same() {
     use crate::config::HostDisplay;
-    let sent = |(mode, virtual_display): (HostDisplay, bool)| nightjar_policy::http::HostDisplay::from(mode).requests_virtual_display(virtual_display);
-    for mode in [HostDisplay::HostDefault, HostDisplay::Exclusive, HostDisplay::ExtendedPrimary, HostDisplay::Extended,
-        HostDisplay::ExtendedIsolated, HostDisplay::ExtendedPrimaryIsolated, HostDisplay::Physical] {
+    let sent = |(mode, virtual_display): (HostDisplay, bool)| {
+        nightjar_policy::http::HostDisplay::from(mode).requests_virtual_display(virtual_display)
+    };
+    for mode in [
+        HostDisplay::HostDefault,
+        HostDisplay::Exclusive,
+        HostDisplay::ExtendedPrimary,
+        HostDisplay::Extended,
+        HostDisplay::ExtendedIsolated,
+        HostDisplay::ExtendedPrimaryIsolated,
+        HostDisplay::Physical,
+    ] {
         for virtual_display in [false, true] {
-            let s = Settings { host_display: mode, virtual_display, ..Settings::default() };
+            let s = Settings {
+                host_display: mode,
+                virtual_display,
+                ..Settings::default()
+            };
             // With display modes the arrangement is sent, and the switch only counts with the PC's own setting.
             let shown = display_choice(&s, true);
-            assert!(DISPLAY_CHOICES.contains(&shown), "{mode:?}/{virtual_display}");
+            assert!(
+                DISPLAY_CHOICES.contains(&shown),
+                "{mode:?}/{virtual_display}"
+            );
             assert_eq!(shown.0, mode, "{mode:?}/{virtual_display}");
-            assert_eq!(sent(shown), sent((mode, virtual_display)), "{mode:?}/{virtual_display}");
+            assert_eq!(
+                sent(shown),
+                sent((mode, virtual_display)),
+                "{mode:?}/{virtual_display}"
+            );
             // Without display modes only the switch is sent.
-            assert_eq!(display_choice(&s, false), (HostDisplay::HostDefault, virtual_display));
+            assert_eq!(
+                display_choice(&s, false),
+                (HostDisplay::HostDefault, virtual_display)
+            );
         }
     }
     // Each choice reads back as itself; only the PC's own setting and Virtual display set the switch.
     for before in [false, true] {
         for choice in DISPLAY_CHOICES {
-            let mut s = Settings { virtual_display: before, ..Settings::default() };
+            let mut s = Settings {
+                virtual_display: before,
+                ..Settings::default()
+            };
             pick_display_choice(&mut s, choice);
             assert_eq!(display_choice(&s, true), choice);
-            assert_eq!(s.virtual_display, if choice.0 == HostDisplay::HostDefault { choice.1 } else { before });
+            assert_eq!(
+                s.virtual_display,
+                if choice.0 == HostDisplay::HostDefault {
+                    choice.1
+                } else {
+                    before
+                }
+            );
         }
     }
-    assert_eq!(display_choice_name((HostDisplay::HostDefault, true)), "Virtual display");
-    assert_eq!(display_choice_name((HostDisplay::HostDefault, false)), "Use PC setting");
+    assert_eq!(
+        display_choice_name((HostDisplay::HostDefault, true)),
+        "Virtual display"
+    );
+    assert_eq!(
+        display_choice_name((HostDisplay::HostDefault, false)),
+        "Use PC setting"
+    );
 }
 
 #[test]
@@ -504,7 +1108,10 @@ fn desktop_ux_controls_settings_rows_and_tv_hiding() {
     ] {
         f.l.settings_view.section = section;
         f.settle();
-        assert!(!setting_keys(&f).contains(&key), "TV hides {key} in {section}");
+        assert!(
+            !setting_keys(&f).contains(&key),
+            "TV hides {key} in {section}"
+        );
     }
 }
 
@@ -534,7 +1141,11 @@ fn update_check_status_shows_live_feedback_in_settings_and_about() {
 
     f.l.update_status = UpdateCheckStatus::Failed("rate limit".into());
     f.settle();
-    assert!(f.drawn.iter().any(|t| t.contains("Couldn’t check for updates") && t.contains("rate limit")));
+    assert!(
+        f.drawn
+            .iter()
+            .any(|t| t.contains("Couldn’t check for updates") && t.contains("rate limit"))
+    );
 
     // About page also surfaces manual update check button + live status feedback.
     f.l.go(Screen::About);

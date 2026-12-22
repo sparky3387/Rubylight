@@ -95,6 +95,7 @@ public class FileTransferRecreationTest {
                 .setup();
         FileTransferActivity.TransferWork work = screen.get().work;
         assertEquals(1, work.waiting.size());
+        assertTrue(RunningTransfers.busy());
         Engine engine = new Engine();
         work.engine = engine;
         work.controller = new FileTransferController(engine, HOST, work.workers, work.handler::post, work);
@@ -107,6 +108,7 @@ public class FileTransferRecreationTest {
         assertEquals("nothing was cancelled", 0, engine.cancelAlls);
         assertFalse(engine.destroyed);
         assertEquals("the share is not taken again", 1, work.waiting.size());
+        assertTrue(RunningTransfers.busy());
 
         // Leaving the screen for good cancels what has not finished.
         screen.get().finish();
@@ -114,6 +116,7 @@ public class FileTransferRecreationTest {
         assertEquals(1, engine.cancelAlls);
         assertTrue(engine.destroyed);
         assertTrue(work.workers.isShutdown());
+        assertFalse(RunningTransfers.busy());
     }
 
     @Test

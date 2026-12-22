@@ -5,7 +5,7 @@
 use super::{Error, Feature, HostApiError, HostCapabilities, HostClient};
 use std::time::Duration;
 
-pub use nightjar_policy::http::{NetworkPath, MAX_NETWORK_PATH_BYTES};
+pub use nightjar_policy::http::{MAX_NETWORK_PATH_BYTES, NetworkPath};
 
 const CALL_TIMEOUT: Duration = Duration::from_secs(4);
 

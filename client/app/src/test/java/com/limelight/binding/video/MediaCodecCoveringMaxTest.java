@@ -2,7 +2,6 @@ package com.limelight.binding.video;
 
 import org.junit.Test;
 
-import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 
@@ -64,8 +63,8 @@ public class MediaCodecCoveringMaxTest {
     // try); only when every try failed does the ladder run again at the stream's own maximum.
     @Test
     public void aCoveringMaximumIsOffByDefaultAndOnlyAWhollyRefusedLadderDropsIt() throws Exception {
-        String source = new String(Files.readAllBytes(
-                Paths.get("src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java")), StandardCharsets.UTF_8);
+        String source = Files.readString(Paths.get(
+                "src/main/java/com/limelight/binding/video/MediaCodecDecoderRenderer.java")).replace("\r\n", "\n");
         assertEquals("covering_max", MediaCodecDecoderRenderer.COVERING_SWITCH);
         assertTrue("off by default, which the property overrides",
                 source.contains("MediaCodecHelper.debugSwitch(COVERING_SWITCH, false)"));

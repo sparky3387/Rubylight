@@ -482,4 +482,30 @@ public class GameKeyboardOverlayTest {
             keys.add(new int[] {key & 0xffff, direction, modifiers});
         }
     }
+
+    /** AAU-19: stopConnection releases held keys while input can still send and cancels pending shortcut release. */
+    @Test
+    public void stopConnectionReleasesHeldShortcutKeysAndCancelsPendingRelease() {
+        RecordingConnection connection = new RecordingConnection();
+        Game game = game(connection);
+        try {
+            sendShortcut(game, KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_TAB);
+            assertEquals(2, connection.keys.size());
+            assertNotNull(ReflectionHelpers.getField(game.keyboardInput, "pendingShortcutRelease"));
+
+            game.streamConnection.stopConnection();
+            assertNull("pending shortcut release cleared on stop",
+                    ReflectionHelpers.getField(game.keyboardInput, "pendingShortcutRelease"));
+            assertEquals("KEY_UP sent for both ALT and TAB before teardown closes input", 4, connection.keys.size());
+            assertEquals(KeyboardPacket.KEY_UP, connection.keys.get(2)[1]);
+            assertEquals(KeyboardPacket.KEY_UP, connection.keys.get(3)[1]);
+
+            connection.inputAllowed = false;
+            ReflectionHelpers.setField(game, "conn", null);
+            holdShortcut(250);
+            assertEquals("no delayed KEY_UP fires after stopConnection", 4, connection.keys.size());
+        } finally {
+            ReflectionHelpers.setField(game, "conn", null);
+        }
+    }
 }

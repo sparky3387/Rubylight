@@ -13,10 +13,11 @@
 //! The text around the cursor goes out only when the client asked for it,
 //! `text_input_surrounding_text` is on and the field is not a password or otherwise
 //! sensitive field, cut to the client's `max_text` around the cursor ([`bound`]). The focused
-//! element's id goes out only to a client that asked for element ids (`TextInputVersion` 2);
-//! every other client gets the version 1 notice, byte for byte.
+//! element's id goes out only to a client that asked for element ids (`TextInputVersion` 2), and
+//! the focused field's normalized bounding rectangle goes out only to a client that asked for
+//! field rects (`TextInputVersion` 3); every other client gets the earlier notice byte for byte.
 pub use rubylight_protocol::text_input::{
-    InputType, MAX_TEXT_BYTES, NoticeKind, SELECTION_UNKNOWN, TEXT_INPUT_MESSAGE_TYPE,
+    FieldRect, InputType, MAX_TEXT_BYTES, NoticeKind, SELECTION_UNKNOWN, TEXT_INPUT_MESSAGE_TYPE,
     TextInputNotice, TextInputRequest,
 };
 use std::sync::Mutex;
@@ -83,9 +84,8 @@ pub fn classify(element: &FocusedElement) -> Option<Field> {
     let role = element.aria_role.to_ascii_lowercase();
     let editable = match element.control_type {
         control_type::EDIT => true,
-        control_type::DOCUMENT | control_type::COMBO_BOX | control_type::SPINNER => {
-            element.read_only == Some(false)
-        }
+        control_type::COMBO_BOX => element.read_only == Some(false) || element.text_pattern,
+        control_type::DOCUMENT | control_type::SPINNER => element.read_only == Some(false),
         _ => {
             matches!(role.as_str(), "textbox" | "searchbox" | "spinbutton")
                 && (element.read_only == Some(false) || element.text_pattern)
@@ -203,7 +203,7 @@ pub struct Surrounding {
     pub selection: Option<(usize, usize)>,
 }
 
-/// The focused text field and, when the watcher read it, its text.
+/// The focused text field and, when the watcher read it, its text and desktop bounds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Focused {
     pub field: Field,
@@ -214,6 +214,65 @@ pub struct Focused {
     /// for the field the user closed it on.
     pub element: u32,
     pub surrounding: Option<Surrounding>,
+    /// Raw desktop pixel bounding rectangle (`[left, top, right, bottom]`) from UI Automation,
+    /// when reported and non-empty.
+    pub bounds: Option<[i32; 4]>,
+    /// Normalized bounding rectangle within the streamed display, computed from `bounds` and the
+    /// streamed monitor's desktop rectangle ([`normalize_field_rect`]).
+    pub rect: Option<FieldRect>,
+}
+
+/// Maps a focused field's desktop bounding rectangle (`[left, top, right, bottom]`) into
+/// normalized `0..=65535` stream coordinates relative to `monitor` (`[left, top, right, bottom]`).
+/// Returns `None` if either rectangle has non-positive area or they do not overlap.
+pub fn normalize_field_rect(field: [i32; 4], monitor: [i32; 4]) -> Option<FieldRect> {
+    let mon_w = i64::from(monitor[2]).checked_sub(i64::from(monitor[0]))?;
+    let mon_h = i64::from(monitor[3]).checked_sub(i64::from(monitor[1]))?;
+    if mon_w <= 0 || mon_h <= 0 || field[2] <= field[0] || field[3] <= field[1] {
+        return None;
+    }
+    let inter_l = i64::from(field[0]).max(i64::from(monitor[0]));
+    let inter_t = i64::from(field[1]).max(i64::from(monitor[1]));
+    let inter_r = i64::from(field[2]).min(i64::from(monitor[2]));
+    let inter_b = i64::from(field[3]).min(i64::from(monitor[3]));
+    if inter_r <= inter_l || inter_b <= inter_t {
+        return None;
+    }
+    let scale = |pos: i64, origin: i64, span: i64| -> u16 {
+        let rel = u128::try_from(pos - origin).unwrap_or(0);
+        let span = u128::try_from(span).unwrap_or(1);
+        let scaled = (rel * u128::from(FieldRect::MAX) + span / 2) / span;
+        scaled.min(u128::from(FieldRect::MAX)) as u16
+    };
+    let (mut left, mut right) = (
+        scale(inter_l, i64::from(monitor[0]), mon_w),
+        scale(inter_r, i64::from(monitor[0]), mon_w),
+    );
+    let (mut top, mut bottom) = (
+        scale(inter_t, i64::from(monitor[1]), mon_h),
+        scale(inter_b, i64::from(monitor[1]), mon_h),
+    );
+    if left == right {
+        if right < FieldRect::MAX {
+            right += 1;
+        } else {
+            left -= 1;
+        }
+    }
+    if top == bottom {
+        if bottom < FieldRect::MAX {
+            bottom += 1;
+        } else {
+            top -= 1;
+        }
+    }
+    let rect = FieldRect {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    rect.is_valid().then_some(rect)
 }
 
 /// The [`Focused::element`] of an element with this UI Automation runtime id, never 0: the
@@ -311,6 +370,7 @@ pub enum Watch {
 struct Context {
     field: Field,
     element: u32,
+    rect: Option<FieldRect>,
     text: String,
     selection: (u16, u16),
 }
@@ -324,6 +384,9 @@ pub struct TextInputs {
     /// focus and request, and cleared under it by `take` once nothing is left
     /// to tell, so a focus cannot land behind the clear.
     queued: AtomicBool,
+    /// Whether the active request asked for normalized field bounding rectangles (`field_rect`),
+    /// readable without locking so the focus watcher skips monitor rect lookups for older clients.
+    field_rect: AtomicBool,
     inner: Mutex<Fields>,
 }
 
@@ -365,6 +428,10 @@ impl TextInputs {
             inner.latest = None;
             inner.left_at = None;
         }
+        self.field_rect.store(
+            inner.request.notices && inner.request.field_rect,
+            Ordering::Release,
+        );
         self.queued.store(true, Ordering::Release);
         if inner.request.notices {
             Some(Watch::On {
@@ -378,6 +445,11 @@ impl TextInputs {
     /// Whether the client asked and the host offers it.
     pub fn watching(&self) -> bool {
         self.inner.lock().unwrap().request.notices
+    }
+
+    /// Whether the active client request negotiated normalized field bounding rectangles.
+    pub fn wants_field_rect(&self) -> bool {
+        self.field_rect.load(Ordering::Acquire)
     }
 
     /// The watcher's newest focus: a text field, or `None` when the focus left them.
@@ -451,12 +523,14 @@ impl Fields {
         self.serial = self.serial.wrapping_add(1);
         self.sent_at = Some(now);
         self.raised = context.clone();
-        // A client that did not ask gets version 1 notices, without the id.
+        // A client that did not ask gets earlier notices, without the id or rect.
         let ids = self.request.element_ids;
+        let rects = self.request.field_rect;
         let notice = match context {
             Some(Context {
                 field,
                 element,
+                rect,
                 text,
                 selection,
             }) => TextInputNotice {
@@ -471,6 +545,7 @@ impl Fields {
                 selection_end: selection.1,
                 text,
                 element: if ids { element } else { 0 },
+                rect: if rects { rect } else { None },
             },
             None => TextInputNotice {
                 kind,
@@ -484,6 +559,7 @@ impl Fields {
                 selection_end: SELECTION_UNKNOWN,
                 text: String::new(),
                 element: 0,
+                rect: None,
             },
         };
         // `context` leaves out the text of sensitive fields and bounds the rest, so the
@@ -508,12 +584,14 @@ impl Fields {
     fn context(&self, focused: &Focused) -> Context {
         let max_text = self.max_text();
         let private = focused.field.sensitive || focused.field.input_type == InputType::Password;
+        let rect = self.request.field_rect.then_some(focused.rect).flatten();
         match &focused.surrounding {
             Some(surrounding) if max_text > 0 && !private => {
                 let (text, start, end) = bound(surrounding, max_text);
                 Context {
                     field: focused.field,
                     element: focused.element,
+                    rect,
                     text,
                     selection: (start, end),
                 }
@@ -521,6 +599,7 @@ impl Fields {
             _ => Context {
                 field: focused.field,
                 element: focused.element,
+                rect,
                 text: String::new(),
                 selection: (SELECTION_UNKNOWN, SELECTION_UNKNOWN),
             },

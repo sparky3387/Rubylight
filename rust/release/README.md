@@ -12,7 +12,7 @@ git push origin <commit>:refs/tags/v<version>   # the commit whose main run is g
 
 Before the tag, review the whole release: the range from the previous release tag to the commit to be tagged, with its `## New in <version>` notes (Nightjar's too, when its release goes with it), and validate the green `main` release candidate on real hardware (`pwsh rust/release/check.ps1 <rc-tag> -NoInstall -NoUpload` plus laptop/device checks). Fix any findings first so a public tag is never burned on an unvalidated build. After the signed `v<version>` release publishes, run `check.ps1 v<version>` and `smoke.ps1 -Version v<version>` to verify the signed upgrade and upload `VALIDATION.json` and `REAL-CLIENT.json`.
 
-The workflow runs for tags `v2.*` to `v9.*` (`v[2-9].*`). Push the tag by commit: a clone that pulled Nightjar's subtree holds Nightjar's own `v4.x` tags, so a local `git tag v4.0.1` can collide with one of them.
+The workflow runs for tags matching `v[0-9]*` (a `v` followed by a version number). Push the tag by commit: a clone that pulled Nightjar's subtree holds Nightjar's own `v4.x` tags, so a local `git tag v4.0.1` can collide with one of them.
 
 Without git, the same release is one click: **Actions → Rubylight Windows → Run workflow** on `main` with **Publish** ticked. It releases the version in `Cargo.toml` at main's head and creates its `v<version>` tag. An existing tag with or without `v` prevents publishing that version again. Package filenames keep the bare version. **Notes** instead of **Publish** only rewrites the published release's text from `rust/RELEASE_NOTES.md` on main, keeping its assets and its link to the run that built it.
 
@@ -54,6 +54,8 @@ The only part GitHub's runners cannot do needs the Radeon release workstation, w
 pwsh rust/release/check.ps1 v<version>-rc.<N> -NoInstall -NoUpload   # pre-release RC hardware validation (before tagging)
 pwsh rust/release/check.ps1 v<version>                                # post-publish signed upgrade + VALIDATION.json upload
 ```
+
+If the workstation display is in SDR, add `-VirtualHdr` to both commands. This runs only the PyroWave HDR 4:4:4 case on a temporary HDR virtual display and leaves Windows HDR on the physical monitor unchanged. It requires the Rubylight virtual display driver. The other cases still use the physical display.
 
 `-SkipStreams` leaves named stream cases out (recorded in `VALIDATION.json`), `-RealClient` adds a `smoke.ps1` result, `-Work` and `-Settings` move the work folder and machine settings, and `-LockDirectory` and `-GpuLockHeld` are described under the locks below.
 
@@ -110,6 +112,16 @@ python tools/dev.py cargo -- build --release -p butterpollo-probes --bin udp_sha
 
 `--rate-kbps 0` relays without shaping, the control. `--loss-percent P` drops that share of video datagrams at random, and `--loss-seconds S` stops the loss S seconds after the first video datagram, a path that heals mid-stream. `udp_shaper --selftest` checks the shaper on loopback first: what it forwards must stay within 2% of the queue model fed with the sender's own send times, and back-to-back departures within 2% of the link's spacing. Its link thread runs at game priority, so other load on the machine does not slow the link.
 
+## Reconnect and recovery
+
+Use [soak.ps1](soak.ps1) with a packaged host and fresh receiver fixtures on an idle, interactive Windows worker. Supply the matching debug host for fault injection. Keep the results for each case as well as the run summary. A skipped case provides no evidence for that path. As in the hardware check, stop immediately on exit code 3.
+
+The short and long runs each include 26 three-second launch and resume pairs. To repeat a pair, select both members with `-Only 'churn-01,churn-02'`. A failed or missing launch leaves its resume untested. The next launch starts independently. A small subset can check the receiver and timing but cannot establish resource stability.
+
+- **Time to picture.** Every resume must show a fresh decoded motion marker within two seconds of the previous receiver starting to disconnect. This includes the pause, HTTP reply, RTSP negotiation and decoder startup. `resume_dispatch_seconds` measures only the time until the request starts. Keep old results that measured dispatch alone separate.
+- **Picture and sound.** Each case checks its own capture backend and source, including the physical monitor's dimensions, refresh rate and pixel format before scaling. The receiver checks the moving strip after warmup and through disconnect. A frozen tail, a gap longer than three video frames, less than 90% of the requested fresh frame rate or less than 95% motion coverage fails a short pair. The stereo test checks both channels, packet and sample counts, gaps and accumulated timing error. The limit for gaps and timing error is 50 ms. This checks delivery to the test client. It cannot establish that the workstation has a private audio route.
+- **Resources.** Compare settled measurements after the first five cycles. The GPU check pairs each process counter with the same adapter throughout the run. Review growth in process commitment or adapter memory above the 64 MiB budget. Other apps can affect adapter counters. The report keeps process usage that grows in isolation under `uncorroborated_process_growth`. Missing or changed targets leave the GPU check inconclusive.
+
 ## Timing record
 
 `timing_report.py` joins a host timing record (`BUTTERPOLLO_TIMING_RECORD`) with a receiver's `frames.csv` or a Nightjar latency CSV and prints per-stage median, p95 and p99 with the join mode (`clock_sync`, `shared_clock` or `min_owd`) and its error bound, `--json PATH` for a file and `--check-bound` to compare a nightjar-cli clock sync with the shared QPC. `e2e.py --record` writes the record and `frames.csv` into the case and the stage table into `result.json` as `timing`. The formats are in [docs/timing-record.md](../../docs/timing-record.md); the tests are `test_timing_report.py` with fixtures in `fixtures/timing/`.
@@ -122,7 +134,7 @@ python tools/dev.py cargo -- build --release -p butterpollo-probes --bin udp_sha
 
 | Script | Purpose |
 | --- | --- |
-| `e2e.py`, `protocol.py` | Stream a packaged host end to end, and check pairing and launch, on an isolated profile and ports. |
+| `e2e.py`, `protocol.py` | Stream a packaged host and check pairing and launch on an isolated profile and ports. For 8.0 and later, `check.ps1` also passes `--workstations` to check the default background mode, separate Work permissions, stale edits after device changes and revocation before a normal game launch. The separate `--pairing-only` check works without an active display and writes to `pairing-only/`. Release validation still requires the launch and Resume checks on the matching executable. |
 | `soak.ps1`, `soak.py` | Bounded stream, reconnect and fault checks against one test-owned host, without changing the service. |
 | `linkspeed.py`, `linkcompare.py`, `linkshape.sh` | The client link-speed measurements in [PERFORMANCE.md](../PERFORMANCE.md): an isolated LAN host and a shaped Linux client. |
 | `cadence_matrix.py`, `claims_summary.py` | The host's cadence error across stream rate, codec and game cadence, and a summary of a host log's per-claim pacing trace. |

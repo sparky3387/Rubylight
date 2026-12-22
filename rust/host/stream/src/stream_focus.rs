@@ -23,11 +23,6 @@ pub(crate) struct Focus {
     refused: bool,
 }
 
-/// AMF pre-analysis is always off in low-latency streaming.
-pub(crate) fn preanalysis(_config: &Config, _ten_bit: bool) -> bool {
-    false
-}
-
 impl Focus {
     /// Reads `encoder_focus` and `encoder_focus_levels` into `requested`. An
     /// unknown value is a WARN and the session warning, and focus stays off.

@@ -7,6 +7,7 @@ import android.content.Intent;
 import android.hardware.usb.UsbManager;
 import android.hardware.input.InputManager;
 import android.view.InputDevice;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import com.limelight.binding.input.driver.AbstractController;
 import com.limelight.binding.input.driver.UsbDriverService;
@@ -274,6 +275,85 @@ public class ControllerPreparationTest {
                 handler.onInputDeviceAdded(2);
                 assertFalse("Reconnecting TV remote must not claim a controller slot", contexts.containsKey(2));
                 assertEquals(1, connection.activeMask);
+            } finally { handler.destroy(); }
+        }
+    }
+
+    private static void addRemoteWithGamepadButton(Activity activity) {
+        addInputDeviceWithKeys(activity, 3, true, InputDevice.SOURCE_DPAD | InputDevice.SOURCE_GAMEPAD,
+                "Composite", 0, 0, InputDevice.KEYBOARD_TYPE_NON_ALPHABETIC,
+                KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_TV_INPUT, KeyEvent.KEYCODE_BUTTON_A);
+    }
+
+    @Test public void sharedPlayerModeStillAcceptsCompositeButtonOnlyPadsAtLaunch() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            addRemoteWithGamepadButton(activity.get());
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.multiController = false;
+            ControllerHandler handler = new ControllerHandler(activity.get(), new Connection(73), null, prefs);
+            try {
+                assertTrue(handler.hasExternalControllers());
+                assertTrue(handler.prepareControllersForLaunch().startsWith("0:"));
+                assertEquals(0, contexts(handler).get(3).controllerNumber);
+            } finally { handler.destroy(); }
+        }
+    }
+
+    @Test public void remoteWithAdvertisedGamepadButtonLeavesBothPlayersToPads() {
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            addRemoteWithGamepadButton(activity.get());
+            PreferenceConfiguration prefs = new PreferenceConfiguration();
+            prefs.multiController = true;
+            Connection connection = new Connection(73);
+            ControllerHandler handler = new ControllerHandler(activity.get(), connection, null, prefs);
+            try {
+                assertFalse(handler.hasExternalControllers());
+                assertTrue(handler.classifier.externalControllerModels().isEmpty());
+                assertTrue(com.limelight.LimeLog.getRedactedLog().contains("face=true center=true tv=true assist=false volume=false deferred=true"));
+                addInputDevice(activity.get(), 2, true, JOYPAD);
+                assertEquals(1, handler.prepareControllersForLaunch().split(",").length);
+                handler.resendControllerArrivals();
+                handler.onInputDeviceAdded(3);
+                addInputDevice(activity.get(), 4, true, JOYPAD);
+                handler.onInputDeviceAdded(4);
+                assertEquals(2, handler.prepareControllersForLaunch().split(",").length);
+                handler.resendControllerArrivals();
+                assertEquals(3, connection.activeMask);
+                assertEquals(0, contexts(handler).get(2).controllerNumber);
+                assertEquals(1, contexts(handler).get(4).controllerNumber);
+                assertFalse(contexts(handler).containsKey(3));
+
+                MotionEvent hat = MotionEvent.obtain(90, 90, MotionEvent.ACTION_MOVE, 0, 0, 0, 1, 1, 0, 0, 3, 0);
+                org.robolectric.Shadows.shadowOf((android.view.InputEvent) hat).setDevice(InputDevice.getDevice(3));
+                try {
+                    handler.handleMotionEvent(hat);
+                    assertFalse(contexts(handler).containsKey(3));
+                } finally { hat.recycle(); }
+
+                // A genuine pad with the same layout can join on its first gamepad button.
+                KeyEvent button = new KeyEvent(100, 100, KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BUTTON_A,
+                        0, 0, 3, 0, 0, InputDevice.SOURCE_GAMEPAD);
+                org.robolectric.Shadows.shadowOf(button).setDevice(InputDevice.getDevice(3));
+                KeyEvent fallback = KeyEvent.changeFlags(button, KeyEvent.FLAG_FALLBACK);
+                org.robolectric.Shadows.shadowOf(fallback).setDevice(InputDevice.getDevice(3));
+                handler.handleButtonDown(fallback);
+                assertFalse(contexts(handler).containsKey(3));
+                KeyEvent repeat = KeyEvent.changeTimeRepeat(button, 150, 1);
+                org.robolectric.Shadows.shadowOf(repeat).setDevice(InputDevice.getDevice(3));
+                handler.handleButtonDown(repeat);
+                KeyEvent release = KeyEvent.changeAction(button, KeyEvent.ACTION_UP);
+                org.robolectric.Shadows.shadowOf(release).setDevice(InputDevice.getDevice(3));
+                handler.handleButtonUp(release);
+                assertFalse(contexts(handler).containsKey(3));
+                assertTrue(handler.handleButtonDown(button));
+                assertEquals(2, contexts(handler).get(3).controllerNumber);
+                assertEquals(7, connection.activeMask);
+                assertTrue(connection.events.contains("input 2 " + ControllerPacket.A_FLAG));
+                handler.onInputDeviceRemoved(3);
+                handler.onInputDeviceAdded(3);
+                handler.handleButtonDown(repeat);
+                assertFalse(contexts(handler).containsKey(3));
+                assertEquals(3, connection.activeMask);
             } finally { handler.destroy(); }
         }
     }

@@ -1,13 +1,9 @@
 package com.limelight.utils;
 
-import android.app.Application;
-
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.After;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.lang.reflect.Field;
@@ -26,8 +22,6 @@ import static org.junit.Assert.assertTrue;
  * so it stays equal to nightjar-core's report::redact (cargo replays the same files). org.json
  * is only real under Robolectric.
  */
-@RunWith(org.robolectric.RobolectricTestRunner.class)
-@Config(sdk = 28, application = Application.class)
 public class RedactedLogContractTest {
     // Gradle runs unit tests in the app module.
     private static final File CASES = new File("../protocol/client/tests/fixtures/redact");

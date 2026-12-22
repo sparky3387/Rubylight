@@ -75,7 +75,6 @@ final class HomeAmbience implements ShelfAdapter.FocusListener, Choreographer.Fr
     /** The hero of a phone or a handheld is about this game now: the ambient is that game's, and so is the art. */
     void heroShown(HomeModel.GameCard card) {
         refresh(new ShelfAdapter.Item(card.key, card, null));
-        if (stage != null) stage.hero(card);
     }
 
     /** The hero's art: it is told the covers that arrive and the words this writes. */
@@ -120,11 +119,16 @@ final class HomeAmbience implements ShelfAdapter.FocusListener, Choreographer.Fr
     void onArt(com.limelight.nvstream.http.NvApp app) {
         ShelfAdapter.Item item = pending;
         if (item != null && item.game != null && item.game.appId == app.getAppId()) askBackdrop(item);
-        if (stage != null) stage.onArt(app);
     }
 
     private void askBackdrop(ShelfAdapter.Item item) {
         if (backdrop == null) return;
+        if (!com.limelight.ui.AppTheme.isHomeArtworkEnabled(context)) {
+            if (stage != null) stage.tvFocus(null);
+            backdrop.focus("home:plain", null, true, fast.getAsBoolean());
+            return;
+        }
+        if (stage != null) stage.tvFocus(item.game);
         if (item.game == null) {
             // A PC and an "All N" tile have no art: the canvas, with no waiting for a cover.
             backdrop.focus(item.host != null ? "host:" + item.host.uuid : item.key, null, true, fast.getAsBoolean());
@@ -142,6 +146,7 @@ final class HomeAmbience implements ShelfAdapter.FocusListener, Choreographer.Fr
     void clear() {
         pending = null;
         shown = null;
+        if (stage != null) stage.tvFocus(null);
         if (title != null) title.setText("");
         if (meta != null) meta.setText("");
         if (hints != null) hints.setText("");
@@ -157,7 +162,7 @@ final class HomeAmbience implements ShelfAdapter.FocusListener, Choreographer.Fr
         boolean first = shown == null;
         shown = item.key;
         write(item);
-        if (!first && !fast.getAsBoolean() && !Motion.reduced(context)) enter();
+        if (!first && !fast.getAsBoolean() && Motion.canAnimate(context)) enter();
         else {
             hero.animate().cancel();
             hero.setAlpha(1f);
@@ -209,7 +214,10 @@ final class HomeAmbience implements ShelfAdapter.FocusListener, Choreographer.Fr
         String facts = item.game == null ? null : factsOf(context, item.game, cachedGenres.get(item.key), System.currentTimeMillis());
         if (facts == null) return line == null ? "" : line;
         android.text.SpannableStringBuilder text = new android.text.SpannableStringBuilder(facts);
-        text.setSpan(new android.text.style.ForegroundColorSpan(androidx.core.content.ContextCompat.getColor(context, R.color.nj_color_label_secondary)),
+        int factsInk = com.google.android.material.color.MaterialColors.getColor(context,
+                com.google.android.material.R.attr.colorOnSurfaceVariant,
+                androidx.core.content.ContextCompat.getColor(context, R.color.nj_color_label_secondary));
+        text.setSpan(new android.text.style.ForegroundColorSpan(factsInk),
                 0, facts.length(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
         return line == null ? text : text.append("    ").append(line);
     }
@@ -338,13 +346,13 @@ final class HomeAmbience implements ShelfAdapter.FocusListener, Choreographer.Fr
         if (view != null && !text.toString().contentEquals(view.getText())) view.setText(text);
     }
 
-    /** The new text comes in from a little to the side over 140 ms. */
+    /** A short shift keeps the title legible even when the selection changes rapidly. */
     private void enter() {
         float offset = 8 * context.getResources().getDisplayMetrics().density;
         hero.animate().cancel();
-        hero.setAlpha(0f);
+        hero.setAlpha(0.84f);
         hero.setTranslationX(offset);
-        hero.animate().alpha(1f).translationX(0f).setDuration(140)
+        hero.animate().alpha(1f).translationX(0f).setDuration(180)
                 .setInterpolator(AnimationUtils.loadInterpolator(context, R.interpolator.tv_emph_dec)).start();
     }
 }

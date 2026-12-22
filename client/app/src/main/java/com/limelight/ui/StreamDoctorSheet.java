@@ -118,6 +118,9 @@ public final class StreamDoctorSheet implements StreamDoctorController.View {
                 if (StreamDoctorVerdict.BITRATE_STEPDOWN.equals(remedy.kind)) {
                     lines.add(new Line("bitrate", context.getString(R.string.doctor_remedy_bitrate, mbps(remedy.targetKbps)),
                             false, R.drawable.ic_speed, () -> controller.apply(remedy)));
+                } else if (StreamDoctorVerdict.WIFI_KEEP_AWAKE.equals(remedy.kind)) {
+                    lines.add(new Line("wifi_keepawake", context.getString(R.string.doctor_remedy_wifi_keepawake),
+                            false, R.drawable.ic_network, () -> controller.apply(remedy)));
                 } else if (StreamDoctorVerdict.RESOLUTION_STEPDOWN.equals(remedy.kind)) {
                     lines.add(new Line("resolution", context.getString(R.string.doctor_remedy_resolution, remedy.width,
                             remedy.height), false, R.drawable.ic_monitor, () -> controller.apply(remedy)));
@@ -126,6 +129,10 @@ public final class StreamDoctorSheet implements StreamDoctorController.View {
             }
             if (card.guest && wantsRemedy(v)) note(lines, context.getString(R.string.doctor_host_only), false);
             if (card.hostNote != null && !card.guest && wantsBitrate(v)) note(lines, card.hostNote, false);
+        }
+        if (card.undoWifiKeepAwake) {
+            lines.add(new Line("undo_wifi_keepawake", context.getString(R.string.doctor_undo_wifi_keepawake), false,
+                    R.drawable.ic_arrow_back, controller::undoWifiKeepAwake));
         }
         if (card.undoKbps > 0) {
             lines.add(new Line("undo_bitrate", context.getString(R.string.doctor_undo_bitrate, mbps(card.undoKbps)), false,
@@ -237,7 +244,7 @@ public final class StreamDoctorSheet implements StreamDoctorController.View {
     private String keyLine(StreamDoctorVerdict.Key k) {
         switch (k.kind) {
             case "loss_percent": return finite(k.percent) ? context.getString(R.string.doctor_key_loss, k.percent) : null;
-            case "late_seconds": return context.getString(R.string.doctor_key_late, (int) k.late, (int) k.of);
+            case "late_seconds": return context.getResources().getQuantityString(R.plurals.doctor_key_late, (int) k.of, (int) k.late, (int) k.of);
             case "host_lost":
                 return finite(k.lostMs) ? context.getString(R.string.doctor_key_host_lost, (int) k.late, (int) k.pictures,
                         stageName(k.hostStage), k.lostMs) : null;
@@ -271,6 +278,7 @@ public final class StreamDoctorSheet implements StreamDoctorController.View {
     private String advice(StreamDoctorVerdict.Advice a) {
         switch (a.kind) {
             case "wired_or_quieter_wifi": return context.getString(R.string.doctor_advice_wifi);
+            case "wifi_keep_awake": return context.getString(R.string.doctor_advice_wifi_keepawake);
             case "periodic_scans":
                 return context.getString(R.string.doctor_advice_scans, WifiDiagnostics.period(context, a.periodMs));
             case "raise_receive_buffer": return context.getString(R.string.doctor_advice_receive_buffer);

@@ -226,9 +226,15 @@ public final class CompositorHeartbeat {
         return isSurfaceControlMode(mode);
     }
 
+    /** Short diagnostic description of the active layer mode and tick interval. */
+    public String describe() {
+        return mode.name().toLowerCase(java.util.Locale.ROOT)
+                + (useChoreographer ? " (choreographer)" : " (" + intervalMs + " ms)");
+    }
+
     /** True if this heartbeat already targets the same stream {@link SurfaceView} / mode state. */
     public boolean matchesStreamTarget(ViewGroup targetHolder, SurfaceView surfaceView) {
-        return matchesStreamTarget(targetHolder, surfaceView, false);
+        return matchesStreamTarget(targetHolder, surfaceView, false, STREAM_INTERVAL_MS);
     }
 
     /**
@@ -236,13 +242,22 @@ public final class CompositorHeartbeat {
      * opaque 1 dp HWUI {@link View} keepalive is required ({@code preferViewKeepalive}).
      */
     public boolean matchesStreamTarget(ViewGroup targetHolder, SurfaceView surfaceView, boolean preferViewKeepalive) {
+        return matchesStreamTarget(targetHolder, surfaceView, preferViewKeepalive, STREAM_INTERVAL_MS);
+    }
+
+    /** As above with an explicit stream keepalive tick interval in milliseconds. */
+    public boolean matchesStreamTarget(ViewGroup targetHolder, SurfaceView surfaceView,
+                                       boolean preferViewKeepalive, long desiredIntervalMs) {
         if (stopped || this.holder != targetHolder) {
             return false;
         }
         if (preferViewKeepalive) {
             return mode == Mode.VIEW_BLACK && intervalMs == INTERVAL_MS;
         }
-        if (this.targetSurfaceView != surfaceView || (mode == Mode.VIEW_BLACK && intervalMs == INTERVAL_MS)) {
+        long resolvedInterval = desiredIntervalMs > 0 ? desiredIntervalMs : STREAM_INTERVAL_MS;
+        if (this.targetSurfaceView != surfaceView
+                || this.intervalMs != resolvedInterval
+                || (mode == Mode.VIEW_BLACK && intervalMs == INTERVAL_MS)) {
             return false;
         }
         // Upgrade from fallback View once SurfaceView's SurfaceControl becomes valid after surfaceCreated().

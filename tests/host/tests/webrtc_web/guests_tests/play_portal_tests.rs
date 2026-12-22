@@ -322,7 +322,10 @@ async fn the_play_socket_needs_its_page_origin_and_subprotocol() {
             with("origin", Some("https://evil.example")),
             StatusCode::FORBIDDEN,
         ),
-        (with("origin", Some("http://test")), StatusCode::FORBIDDEN),
+        (
+            with("origin", Some("http://localhost")),
+            StatusCode::FORBIDDEN,
+        ),
         (
             with("sec-websocket-protocol", None),
             StatusCode::BAD_REQUEST,
@@ -349,7 +352,9 @@ async fn play_socket(address: SocketAddr, extra: &str) -> (Ws, String) {
     let mut ws = Ws::connect_with(
         address,
         "/play/signal",
-        &format!("Origin: https://test\r\nSec-WebSocket-Protocol: rubylight.play.v2\r\n{extra}"),
+        &format!(
+            "Origin: https://localhost\r\nSec-WebSocket-Protocol: rubylight.play.v2\r\n{extra}"
+        ),
     )
     .await;
     assert!(

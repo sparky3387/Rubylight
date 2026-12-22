@@ -37,11 +37,14 @@ public class VendorLowLatencyKeysTest {
                 "vendor.foo.lowlatency.mode",
                 "vendor.foo.low-latency.disable",
                 "vendor.foo.ultra-low-latency.enable",
+                "vendor.START.low-latency.enable",
                 "vendor.hisi-ext-low-latency-video-dec.video-scene-for-low-latency-rdy",
                 "vendor.foo.low-latency.status"));
         assertEquals(2, keys.size());
         assertTrue(keys.containsKey("vendor.sprd-dec-low-latency.enable"));
         assertTrue(keys.containsKey("vendor.foo.lowlatency.mode"));
+        assertFalse(keys.containsKey("vendor.START.low-latency.enable"));
+        assertFalse(VendorLowLatencyKeys.looksLikeLowLatencySwitch("vendor.START.low-latency.enable"));
     }
 
     @Test public void coreSwitchesSurviveTheLastFallback() {
@@ -103,5 +106,40 @@ public class VendorLowLatencyKeysTest {
         }
         assertTrue(VendorLowLatencyKeys.isQualcommDecoder("OMX.qcom.video.decoder.hevc"));
         assertFalse(VendorLowLatencyKeys.isQualcommDecoder("c2.dolby.decoder.hevc"));
+    }
+
+    @Test public void detectsMediaTekTvCodec2ParameterFamilyOnlyWithoutMobileLowLatencyKeys() {
+        assertFalse(VendorLowLatencyKeys.isMediaTekTvCodec2(null));
+        assertFalse(VendorLowLatencyKeys.isMediaTekTvCodec2(Arrays.<String>asList()));
+        assertFalse(VendorLowLatencyKeys.isMediaTekTvCodec2(Arrays.asList(
+                "vendor.mtk.vdec.low-latency.mode",
+                "vendor.mtk.vdec.cpu.boost.mode")));
+        assertFalse(VendorLowLatencyKeys.isMediaTekTvCodec2(Arrays.asList(
+                "vendor.mtk-codec2.low-latency-mode",
+                "vendor.mtk.vdec.low-latency.mode")));
+        assertTrue(VendorLowLatencyKeys.isMediaTekTvCodec2(Arrays.asList(
+                "vendor.START.low-latency.enable",
+                "vendor.mtk-codec2.low-latency-mode",
+                "vendor.mtk-codec2.color-range",
+                "vendor.mtk.vdec.thumbnail.mode.value")));
+    }
+
+    @Test public void detectsMediaTekTvLowLatencyCapabilityWithoutWritingKeys() {
+        List<String> tvParams = Arrays.asList(
+                "vendor.START.low-latency.enable",
+                "vendor.mtk-codec2.low-latency-mode",
+                "vendor.mtk-codec2.color-range");
+        assertTrue(VendorLowLatencyKeys.forSupported("c2.mtk.av1.decoder", tvParams).isEmpty());
+        assertEquals("vendor.mtk-codec2.low-latency-mode",
+                VendorLowLatencyKeys.detectLowLatencyParameter("c2.mtk.av1.decoder", tvParams));
+        assertEquals(Arrays.asList("vendor.mtk-codec2.low-latency-mode"),
+                VendorLowLatencyKeys.reportedCapabilities("c2.mtk.av1.decoder", tvParams));
+        assertEquals(Arrays.asList("vendor.low-latency.enable", "vendor.mtk-codec2.low-latency-mode"),
+                VendorLowLatencyKeys.reportedCapabilities("c2.mtk.av1.decoder", Arrays.asList(
+                        "vendor.START.low-latency.enable",
+                        "vendor.low-latency.enable",
+                        "vendor.mtk-codec2.low-latency-mode")));
+        assertNull(VendorLowLatencyKeys.detectLowLatencyParameter("c2.mtk.av1.decoder",
+                Arrays.asList("vendor.START.low-latency.enable", "vendor.mtk-codec2.color-range")));
     }
 }

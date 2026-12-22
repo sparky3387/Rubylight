@@ -65,6 +65,9 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeCreate(
         jboolean hlg, jfloat displayRefreshHz, jstring codec, jstring decoderName, jstring traceDirectory,
         jboolean frontBuffer, jlong frameWarpApi,
         jstring customHooksDir, jstring customDriverDir, jstring customDriverName) {
+    if (!outputSurface) {
+        return 0;
+    }
     ANativeWindow* output = ANativeWindow_fromSurface(env, outputSurface);
     if (!output) {
         return 0;
@@ -120,8 +123,10 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetHdrMode(
     if (metadata) {
         jsize length = env->GetArrayLength(metadata);
         jbyte* bytes = env->GetByteArrayElements(metadata, nullptr);
-        renderer->setHdrMode(enabled, reinterpret_cast<const uint8_t*>(bytes), static_cast<size_t>(length));
-        env->ReleaseByteArrayElements(metadata, bytes, JNI_ABORT);
+        if (bytes) {
+            renderer->setHdrMode(enabled, reinterpret_cast<const uint8_t*>(bytes), static_cast<size_t>(length));
+            env->ReleaseByteArrayElements(metadata, bytes, JNI_ABORT);
+        }
     }
     else {
         renderer->setHdrMode(enabled, nullptr, 0);
@@ -142,6 +147,15 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetAdaptiveRefresh(J
     VulkanRenderer* renderer = fromHandle(handle);
     if (renderer) {
         renderer->setAdaptiveRefresh(adaptive);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetStreamFrameRateMilliHz(JNIEnv*, jclass, jlong handle,
+                                                                                      jint fpsMilliHz) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (renderer) {
+        renderer->setStreamFrameRateMilliHz(fpsMilliHz);
     }
 }
 
@@ -172,12 +186,21 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeNoteHdr10Plus(
     if (!renderer) {
         return;
     }
-    // Called only when the metadata changes
-    std::vector<uint8_t> bytes(t35 ? static_cast<size_t>(env->GetArrayLength(t35)) : 0);
-    if (!bytes.empty()) {
-        env->GetByteArrayRegion(t35, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+    // Called only when the metadata changes; avoid heap allocation for typical T.35 payloads.
+    const jsize len = t35 ? env->GetArrayLength(t35) : 0;
+    uint8_t stackBuf[256];
+    std::vector<uint8_t> heapBuf;
+    uint8_t* bytes = nullptr;
+    if (len > 0) {
+        if (len <= static_cast<jsize>(sizeof(stackBuf))) {
+            bytes = stackBuf;
+        } else {
+            heapBuf.resize(static_cast<size_t>(len));
+            bytes = heapBuf.data();
+        }
+        env->GetByteArrayRegion(t35, 0, len, reinterpret_cast<jbyte*>(bytes));
     }
-    renderer->noteHdr10Plus(hostPtsUs * 1000, bytes.data(), bytes.size());
+    renderer->noteHdr10Plus(hostPtsUs * 1000, bytes, static_cast<size_t>(len > 0 ? len : 0));
 }
 
 extern "C" JNIEXPORT jint JNICALL
@@ -205,6 +228,13 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeIsFrontBufferActive(
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeIsFrontBufferCompressionUnconfirmed(
+        JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer && renderer->frontBufferCompressionUnconfirmed() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
 Java_com_limelight_binding_video_VulkanRendererBridge_nativeIsHdrToneMapped(JNIEnv*, jclass, jlong handle) {
     VulkanRenderer* renderer = fromHandle(handle);
     return renderer && renderer->hdrToneMapped() ? JNI_TRUE : JNI_FALSE;
@@ -217,10 +247,94 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeDrawsFrameWarp(JNIEn
 }
 
 extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetColorLut(
+        JNIEnv* env, jclass, jlong handle, jint size, jfloatArray domainMin, jfloatArray domainMax,
+        jbyteArray rgba16f, jboolean forHdr, jboolean enabled, jlong revision) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (!renderer) {
+        return;
+    }
+    if (!domainMin || !domainMax || !rgba16f ||
+            env->GetArrayLength(domainMin) < 3 || env->GetArrayLength(domainMax) < 3) {
+        renderer->setColorLut(0, nullptr, nullptr, nullptr, 0, forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+        return;
+    }
+    float dMin[3] {};
+    float dMax[3] {};
+    env->GetFloatArrayRegion(domainMin, 0, 3, dMin);
+    env->GetFloatArrayRegion(domainMax, 0, 3, dMax);
+    const jsize byteLen = env->GetArrayLength(rgba16f);
+    jbyte* bytes = env->GetByteArrayElements(rgba16f, nullptr);
+    if (bytes) {
+        renderer->setColorLut(static_cast<uint32_t>(size), dMin, dMax,
+                              reinterpret_cast<const uint8_t*>(bytes), static_cast<size_t>(byteLen),
+                              forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+        env->ReleaseByteArrayElements(rgba16f, bytes, JNI_ABORT);
+    }
+    else {
+        renderer->setColorLut(0, nullptr, nullptr, nullptr, 0, forHdr == JNI_TRUE, enabled == JNI_TRUE, revision);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeSetColorLutEnabled(
+        JNIEnv*, jclass, jlong handle, jboolean enabled) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (renderer) {
+        renderer->setColorLutEnabled(enabled == JNI_TRUE);
+    }
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeClearColorLut(
+        JNIEnv*, jclass, jlong handle, jlong revision) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    if (renderer) {
+        renderer->clearColorLut(revision);
+    }
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeColorLutStatusPacked(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer ? static_cast<jlong>(renderer->colorLutStatusPacked()) : 0;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeColorLutStatusRevision(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer ? renderer->colorLutStatusRevision() : 0;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeColorLutStatusState(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer ? renderer->colorLutStatusState() : VulkanRenderer::kLutStatusNone;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeIsColorLutActive(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer && renderer->colorLutActive() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeIsOutputHdr(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer && renderer->outputHdr() ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT jlong JNICALL
+Java_com_limelight_binding_video_VulkanRendererBridge_nativeOutputDomainEpoch(JNIEnv*, jclass, jlong handle) {
+    VulkanRenderer* renderer = fromHandle(handle);
+    return renderer ? static_cast<jlong>(renderer->outputDomainEpoch()) : 0;
+}
+
+extern "C" JNIEXPORT void JNICALL
 Java_com_limelight_binding_video_VulkanRendererBridge_nativeTakeCaptureLatency(JNIEnv* env, jclass, jlong handle,
                                                                               jlongArray out) {
     VulkanRenderer* renderer = fromHandle(handle);
-    if (!renderer) {
+    if (!renderer || !out || env->GetArrayLength(out) < 6) {
         return;
     }
     const VulkanRenderer::CaptureLatency latency = renderer->takeCaptureLatency();
@@ -245,10 +359,20 @@ Java_com_limelight_binding_video_VulkanRendererBridge_nativeTakePresentReports(J
         return 0;
     }
     const jsize capacity = env->GetArrayLength(out) / 3;
-    std::vector<int64_t> reports(static_cast<size_t>(capacity) * 3);
-    const size_t n = renderer->takePresentReports(reports.data(), static_cast<size_t>(capacity));
+    if (capacity <= 0) {
+        return 0;
+    }
+    constexpr jsize kStackCapacity = 64;
+    int64_t stackBuf[kStackCapacity * 3];
+    std::vector<int64_t> heapBuf;
+    int64_t* reports = stackBuf;
+    if (capacity > kStackCapacity) {
+        heapBuf.resize(static_cast<size_t>(capacity) * 3);
+        reports = heapBuf.data();
+    }
+    const size_t n = renderer->takePresentReports(reports, static_cast<size_t>(capacity));
     if (n > 0) {
-        env->SetLongArrayRegion(out, 0, static_cast<jsize>(n * 3), reinterpret_cast<const jlong*>(reports.data()));
+        env->SetLongArrayRegion(out, 0, static_cast<jsize>(n * 3), reinterpret_cast<const jlong*>(reports));
     }
     return static_cast<jint>(n);
 }

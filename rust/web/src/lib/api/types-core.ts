@@ -355,6 +355,8 @@ export interface UsbipRepairOutcome {
 }
 export interface PendingPairing {
   uniqueid: string;
+  /** One PIN wait, even when the same device retries. Older hosts omit this. */
+  request_id?: string;
   name: string;
   /** Where the request came from: the name is the device's to choose, the address is not. */
   address?: string;

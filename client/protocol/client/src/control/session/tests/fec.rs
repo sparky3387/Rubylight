@@ -1,6 +1,7 @@
 //! Unit tests for FEC reporting, FEC summaries and transport feedback on [`ControlSession`].
 
 use super::*;
+use crate::control::FrameFecStatus;
 use rubylight_protocol::fec_report::FecReport;
 
 #[test]
@@ -8,7 +9,7 @@ fn fec_reports_ride_with_the_ping_and_are_bounded() {
     let mut s = session(SessionOptions::default());
     let t0 = Instant::now();
     s.start(t0);
-    for frame in 0..10 {
+    for frame in 0..FEC_STATUS_QUEUE_BOUND as u32 + 2 {
         s.frame_fec_status(FrameFecStatus {
             frame_index: frame,
             multi_fec_block_count: 1,
@@ -19,8 +20,102 @@ fn fec_reports_ride_with_the_ping_and_are_bounded() {
     let sent = host_reads(&mut s);
     let fec: Vec<_> = sent.iter().filter(|m| m.2 == 0x5502).collect();
     assert_eq!(fec.len(), FEC_STATUS_QUEUE_BOUND);
+    assert_eq!(s.fec_status_overflow(), (2, 0));
     assert!(fec.iter().all(|m| m.1 == Delivery::Unsequenced));
     assert_eq!(sent.last().unwrap().2, 0x0200);
+}
+
+fn loss_status(frame: u32, failed: bool) -> FrameFecStatus {
+    FrameFecStatus {
+        total_parity_packets: 2,
+        received_parity_packets: 1,
+        missing_before_highest_received: if failed { 3 } else { 1 },
+        fec_percentage: 20,
+        multi_fec_block_count: 1,
+        ..final_status(frame, 0, 10, if failed { 7 } else { 9 })
+    }
+}
+
+#[test]
+fn high_refresh_repairs_and_failures_reach_the_host_between_pings() {
+    for hz in [120, 144, 240] {
+        let mut s = session(SessionOptions::default());
+        let start = Instant::now();
+        s.start(start);
+        s.poll(start);
+        host_reads(&mut s);
+        let mut frames = Vec::new();
+        for frame in 1..=hz {
+            let failed = frame % 11 == 0;
+            s.frame_fec_status(loss_status(frame, failed));
+            s.poll(start + Duration::from_secs_f64(f64::from(frame) / f64::from(hz)));
+            let sent = host_reads(&mut s);
+            let mut statuses = sent
+                .iter()
+                .filter(|m| m.2 == 0x5502)
+                .map(|m| rubylight_wire::fec_status::Status::parse(&m.3).unwrap());
+            if failed {
+                let first = statuses.next().unwrap();
+                assert_eq!(first.frame, frame);
+                assert!(first.received_data + first.received_parity < first.data);
+                frames.push(first.frame);
+            }
+            frames.extend(statuses.map(|status| status.frame));
+            if frame == 8 {
+                assert_eq!(frames.len(), 8);
+            }
+        }
+        s.poll(start + Duration::from_millis(1100));
+        frames.extend(
+            host_reads(&mut s)
+                .iter()
+                .filter(|m| m.2 == 0x5502)
+                .map(|m| {
+                    rubylight_wire::fec_status::Status::parse(&m.3)
+                        .unwrap()
+                        .frame
+                }),
+        );
+        frames.sort_unstable();
+        assert_eq!(frames, (1..=hz).collect::<Vec<_>>());
+        assert_eq!(s.fec_status_overflow(), (0, 0));
+    }
+}
+
+#[test]
+fn a_stalled_poll_keeps_failures_and_all_repairs_in_the_aggregate() {
+    let mut s = fec_reporting();
+    let t = Instant::now();
+    s.start(t);
+    s.poll(t);
+    host_reads(&mut s);
+    let count = FEC_STATUS_QUEUE_BOUND as u32 + 10;
+    for frame in 1..=count {
+        s.frame_fec_status(loss_status(frame, false));
+        s.fec_block(
+            FecBlock {
+                frame,
+                ..block(1, false)
+            },
+            t,
+        );
+    }
+    s.frame_fec_status(loss_status(count + 1, true));
+    s.poll(t + Duration::from_secs(1));
+    let sent = host_reads(&mut s);
+    assert_eq!(sent[0].2, 0x5502);
+    assert_eq!(sent[0].3, loss_status(count + 1, true).encode());
+    assert_eq!(s.fec_status_overflow(), (11, 0));
+    let aggregate = sent.iter().find(|m| m.2 == 0x5539).unwrap();
+    assert_eq!(
+        FecReport::decode(&aggregate.3).unwrap().missing_shards,
+        count
+    );
+    for frame in 1..=count {
+        s.frame_fec_status(loss_status(frame, true));
+    }
+    s.frame_fec_status(loss_status(count + 1, false));
+    assert_eq!(s.fec_status_overflow(), (12, 10));
 }
 
 /// Ten data and two parity shards of one frame, `missing` of them lost.

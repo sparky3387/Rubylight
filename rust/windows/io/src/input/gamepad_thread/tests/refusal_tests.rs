@@ -584,3 +584,82 @@ fn the_setup_replayed_on_reopened_pads_keeps_only_connected_controllers() {
     keep_setup(&mut setup, &state(0, 1, 0, 0));
     assert_eq!(setup, [arrival(0, 2)], "no controller beyond 16");
 }
+
+/// nightjar#395: Disconnecting an SC26 must also drop its stored ControllerIdentity from
+/// the driver-reopen replay log so a subsequent identity-less Steam Deck in that slot never
+/// inherits `28de:1304`, while genuinely pending pre-arrival identities survive other pads'
+/// states and recovery memory clears departed/reconnected Steam answers.
+#[test]
+fn setup_replay_clears_departed_identities_and_obsolete_recovery_memory() {
+    use rubylight_protocol::controller_identity::{
+        ControllerIdentity, STEAM_CONTROLLER_2026_PUCK, VALVE,
+    };
+
+    let mut setup = Vec::new();
+    let sc26_id = Event::ControllerIdentity(ControllerIdentity {
+        controller: 0,
+        vendor: VALVE,
+        product: STEAM_CONTROLLER_2026_PUCK,
+    });
+    let sc26_arrival = Event::Arrival {
+        id: 0,
+        kind: 4,
+        capabilities: 0x7f7b,
+        buttons: 0x3fff_ffff,
+    };
+    let deck_arrival = Event::Arrival {
+        id: 0,
+        kind: 4,
+        capabilities: 0x0138,
+        buttons: 0x0f_0000,
+    };
+
+    // 1. Connect SC26 puck in slot 0, disconnect it, then connect an identity-less Steam Deck.
+    keep_setup(&mut setup, &sc26_id);
+    keep_setup(&mut setup, &sc26_arrival);
+    keep_setup(&mut setup, &state(0, 0, 0, 0));
+    assert!(
+        setup.is_empty(),
+        "departed SC26 identity must be cleared: {setup:?}"
+    );
+    keep_setup(&mut setup, &deck_arrival);
+    assert_eq!(setup, std::slice::from_ref(&deck_arrival));
+
+    // 2. A pending pre-arrival ControllerIdentity for slot 1 survives slot 0's active state.
+    let slot1_id = Event::ControllerIdentity(ControllerIdentity {
+        controller: 1,
+        vendor: VALVE,
+        product: STEAM_CONTROLLER_2026_PUCK,
+    });
+    keep_setup(&mut setup, &slot1_id);
+    keep_setup(&mut setup, &state(0, 0b01, 0, 0));
+    assert_eq!(setup, [deck_arrival, slot1_id]);
+
+    // 3. During #138 recovery while pads are closed, departing or freshly reconnecting
+    //    clears obsolete carried Steam answers while keeping steam_fallbacks for reopened pads.
+    let mut losses = Losses {
+        memory: Some(crate::input::gamepads::PadMemory {
+            steam_at_arrival: [(0, false), (1, false)].into(),
+            steam_fallbacks: [0].into(),
+        }),
+        ..Default::default()
+    };
+    // Slot 0 disconnects while slot 1 stays connected.
+    prune_recovery_memory(&mut losses, &state(0, 0b10, 0, 0));
+    let mem = losses.memory.as_ref().unwrap();
+    assert!(!mem.steam_at_arrival.contains_key(&0));
+    assert_eq!(mem.steam_at_arrival.get(&1), Some(&false));
+    assert_eq!(mem.steam_fallbacks, [0].into());
+
+    // Slot 1 sends a fresh Arrival during recovery: its stale carried Steam answer clears.
+    prune_recovery_memory(
+        &mut losses,
+        &Event::Arrival {
+            id: 1,
+            kind: 4,
+            capabilities: 0x7f7b,
+            buttons: 0,
+        },
+    );
+    assert!(losses.memory.as_ref().unwrap().steam_at_arrival.is_empty());
+}

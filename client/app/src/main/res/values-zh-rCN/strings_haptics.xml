@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">手柄</string>
     <string name="audio_haptics_target_both">两者同时</string>
     <string name="title_seekbar_audio_haptics_intensity">音频转触觉强度</string>
-    <string name="summary_seekbar_audio_haptics_intensity">在 10% 至 200% 之间缩放振动强度。</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">在 10% 至 200% 之间缩放振动强度。</string>
     <string name="title_seekbar_audio_haptics_noise_gate">音频转触觉噪声门限</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">忽略低于此门限的轻柔背景音，避免对话和环境音持续触发振动。</string>
     <string name="stream_audio_haptics_menu">音频转触觉振动</string>

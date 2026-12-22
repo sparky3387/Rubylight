@@ -17,6 +17,9 @@ fn lan_defaults_and_explicit_binding_keep_legacy_semantics() {
         bind_address(&config, Some("127.0.0.1".parse().unwrap())).unwrap(),
         "127.0.0.1".parse::<IpAddr>().unwrap()
     );
+    // address_family=ipv6 binds :: (socket() then takes it IPv6-only), not IPv4.
+    let v6 = Config::parse("address_family=ipv6\n").unwrap();
+    assert_eq!(bind_address(&v6, None).unwrap(), IpAddr::from([0u16; 8]));
     // An interface name instead of an address: this PC only, not down.
     let named = Config::parse("bind_address=Ethernet\n").unwrap();
     assert_eq!(

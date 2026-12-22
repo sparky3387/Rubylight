@@ -254,7 +254,7 @@ fn submit_touch_on(
     dual: bool,
 ) -> Option<Vec<u8>> {
     let update = gamepad_touch_request(pointers, profile, global, input, dual)?;
-    let packet = update.packet.clone();
+    let packet = update.packet.to_vec();
     update.submitted(pointers);
     Some(packet)
 }
@@ -262,11 +262,11 @@ fn submit_touch_on(
 #[test]
 fn failed_touch_submission_does_not_acquire_or_release_contact_slots() {
     let mut pointers = BTreeMap::new();
-    drop(gamepad_touch_request(&pointers, 6, 2, &touch(2, 0, 1, 17), false).unwrap());
+    let _ = gamepad_touch_request(&pointers, 6, 2, &touch(2, 0, 1, 17), false).unwrap();
     assert!(pointers.is_empty());
     submit_touch(&mut pointers, 6, 2, &touch(2, 0, 1, 17)).unwrap();
     for event in [2, 4, 6, 7] {
-        drop(gamepad_touch_request(&pointers, 6, 2, &touch(2, 0, event, 17), false).unwrap());
+        let _ = gamepad_touch_request(&pointers, 6, 2, &touch(2, 0, event, 17), false).unwrap();
         assert_eq!(pointers, BTreeMap::from([((2, 17), 0)]));
     }
 }

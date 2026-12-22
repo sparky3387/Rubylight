@@ -50,7 +50,7 @@ pub fn after_update(
         apply(notes);
     }
     if let Err(error) = remember(profile, enabled) {
-        notes.push(format!(
+        crate::log::line(format!(
             "The Wake-on-LAN choice could not be saved: {error:#}"
         ));
     }
@@ -184,16 +184,12 @@ mod tests {
         assert_eq!(applied, 1);
         assert!(selected(profile, None));
         assert_eq!(notes, ["Wake-on-LAN is set up"]);
-        // A choice that can't be saved is a note, not a failed update.
+        // A choice that can't be saved is logged, not a note or a failed update.
         let blocked = profile.join("blocked");
         std::fs::write(&blocked, b"a file where the profile folder should be")?;
         after_update(&blocked, Some(true), &mut notes, |_| applied += 1);
         assert_eq!(applied, 2);
-        assert_eq!(notes.len(), 2);
-        assert!(
-            notes[1].starts_with("The Wake-on-LAN choice could not be saved: "),
-            "{notes:?}"
-        );
+        assert_eq!(notes, ["Wake-on-LAN is set up"]);
         Ok(())
     }
 

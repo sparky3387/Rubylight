@@ -14,7 +14,18 @@ function block(selector, from = 0) {
 const light = block(':root');
 const dark = block(":root[data-theme='dark']");
 const systemDark = block(":root[data-theme='system']", css.indexOf('prefers-color-scheme: dark'));
-const themes = { light, dark };
+// Verify the console's aliases as rendered, alongside the base palette the players use.
+const aliases = readFileSync(new URL('./src/styles/console.css', import.meta.url), 'utf8');
+function consoleTheme(base) {
+  const resolved = { ...base };
+  for (const [, token, value] of aliases.matchAll(/(--[\w-]+): var\((--(?:home|console)-[\w-]+)\);/g)) {
+    assert.ok(base[value], `missing ${value}`);
+    resolved[token] = base[value];
+  }
+  assert.equal(resolved['--bg'], base['--home-bg']);
+  return resolved;
+}
+const themes = { light, dark, 'console light': consoleTheme(light), 'console dark': consoleTheme(dark) };
 
 function luminance(hex) {
   assert.match(hex, /^#[0-9a-f]{6}$/i, `${hex} is not a #rrggbb colour`);
@@ -28,13 +39,15 @@ function contrast(theme, fg, bg) {
   return (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05);
 }
 
-const surfaces = ['--bg', '--panel', '--panel-raised', '--sunken', '--field'];
+const surfaces = ['--home-bg', '--bg', '--panel', '--panel-raised', '--sunken', '--field'];
 const tints = ['--accent-soft', '--ok-soft', '--warn-soft', '--danger-soft'];
 // Every pair the console draws text with. Status colours sit on surfaces and on their own tint.
 const textPairs = [
   ...['--ink', '--ink-2', '--muted'].flatMap((fg) => [...surfaces, ...tints].map((bg) => [fg, bg])),
   ...['--ok', '--warn', '--danger', '--accent-text', '--live'].flatMap((fg) => surfaces.map((bg) => [fg, bg])),
   ['--ok', '--ok-soft'], ['--warn', '--warn-soft'], ['--danger', '--danger-soft'], ['--accent-text', '--accent-soft'],
+  ['--danger', '--accent-soft'], // Retry messages in the PIN request.
+  ['--home-ink', '--home-bg'], ['--home-ink', '--panel'],
   ['--accent-ink', '--accent'], ['--accent-ink', '--accent-strong'], ['--brand-ink', '--brand'],
   ...['--media-ink', '--media-ink-2', '--media-idle', '--media-accent-text', '--media-danger']
     .flatMap((fg) => ['--media-bg', '--media-panel', '--media-panel-raised'].map((bg) => [fg, bg])),
@@ -44,6 +57,7 @@ const textPairs = [
 // Non-text UI: focus rings, the off switch outline and the on switch track need 3:1 (WCAG 1.4.11).
 const uiPairs = [
   ...surfaces.map((bg) => ['--focus', bg]),
+  ['--focus', '--accent-soft'],
   ...surfaces.map((bg) => ['--muted', bg]),
   ['--accent', '--panel'], ['--accent', '--bg'],
   ...['--media-ok', '--media-warn', '--media-focus', '--media-accent',
@@ -59,6 +73,7 @@ for (const [name, theme] of Object.entries(themes)) {
   test(`${name} theme focus rings and control outlines meet 3:1`, () => {
     const failures = uiPairs.map(([fg, bg]) => [fg, bg, contrast(theme, fg, bg)]).filter(([, , ratio]) => ratio < 3);
     assert.deepEqual(failures.map(([fg, bg, ratio]) => `${fg} on ${bg}: ${ratio.toFixed(2)}`), []);
+    if (name.startsWith('console')) assert.ok(contrast(theme, '--line-strong', '--field') >= 3, 'field outlines');
   });
 }
 

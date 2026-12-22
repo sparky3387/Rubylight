@@ -325,10 +325,22 @@ fn failed_bitrate_reconfigure_keeps_the_config_and_a_rise_needs_no_keyframe() ->
     let mut encoder = session(&stream, ApiVersion(13, 0))?;
     let before = encoder.config.rcParams.averageBitRate;
     state(|d| d.reject_reconfigure = true);
-    assert!(encoder.bitrate(40000).is_err());
+    // A refused bitrate is attempted once per distinct value and streaming
+    // continues at the old rate, instead of reconfiguring every frame.
+    encoder.bitrate(40000)?;
     assert_eq!(encoder.config.rcParams.averageBitRate, before);
     assert_eq!(encoder.stream.bitrate_kbps, 20000);
+    let attempts = state(|d| d.reconfigure_count);
+    encoder.bitrate(40000)?;
+    assert_eq!(
+        state(|d| d.reconfigure_count),
+        attempts,
+        "a refused bitrate is not asked for again"
+    );
     state(|d| d.reject_reconfigure = false);
+    // A distinct value gets its own attempt.
+    encoder.bitrate(45000)?;
+    assert_eq!(encoder.stream.bitrate_kbps, 45000);
     encoder.bitrate(40000)?;
     assert_eq!(encoder.config.rcParams.averageBitRate, 40_000_000);
     assert_eq!(
@@ -357,6 +369,12 @@ fn failed_bitrate_reconfigure_keeps_the_config_and_a_rise_needs_no_keyframe() ->
     assert!(!encoder.poll()?[0].idr, "a bitrate rise forces no keyframe");
     encoder.bitrate(10000)?;
     assert!(!encoder.force_idr);
+    // A sub-5% rise right after a change is coalesced, not reconfigured;
+    // the next applied change (the 1.5 Gbit/s below) anchors the interval.
+    let reconfigures = state(|d| d.reconfigure_count);
+    encoder.bitrate(10050)?;
+    assert_eq!(encoder.stream.bitrate_kbps, 10000);
+    assert_eq!(state(|d| d.reconfigure_count), reconfigures);
     assert!(encoder.bitrate(0).is_err());
     // The reconfigure ceiling is the stream's own: 2 Gbit/s, not 800 Mbit/s.
     encoder.bitrate(1_500_000)?;

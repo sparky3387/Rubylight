@@ -6,6 +6,9 @@ This is the dated measurement record. For a guided comparison, start with the [p
 
 | Find a result | Recorded evidence |
 | --- | --- |
+| Nightjar PyroWave on Apple silicon | [December 16, contributor measurements on an M6 at 4K120](../client/docs/pyrowave-decode.md#apple-silicon-with-native-metal) · CPU, KosmicKrisp and native Metal across two client builds |
+| AMF keyframe recovery while waiting for the next capture | [December 16, AMF output wakes](#december-16-amf-output-wakes) |
+| Packet workers that wake after all chunks have been taken | [December 16, packet worker waits](#december-16-packet-worker-waits) |
 | Enthusiast host performance (dual-mode IddCx 1.11 D3D12 copy-engine virtual display, AMD/D3D12 realtime priority retest, parallel AVX-512+GFNI/AVX2 FEC + `PacketSlab` GSO, PyroWave realtime Vulkan + adaptive depth, and NVENC SDK 13.0) | [December 8, enthusiast host performance](#december-8-enthusiast-host-performance-d3d12-copy-engine-vdd-amd-realtime-priority-parallel-transport-pyrowave-and-nvenc-sdk-130) |
 | Automatic mouse mode's cursor state: the control thread's read of Windows' cursor and clip, and the encode loop before and after on an RTX 4070 | [December 2, automatic mouse mode's cursor state](#december-2-automatic-mouse-modes-cursor-state-control-thread-and-encode-loop) |
 | HDR desktop streamed as SDR with BT.2446 Method B: GPU cost of the conversion with `hdr_sdr_tone_map` on and off, grey and saturated 4K, 1:1 and 1080p, 8 and 10-bit, compute and graphics paths, and the cheaper gamut step's error | [November 26, HDR desktop to SDR stream](#november-26-hdr-desktop-to-sdr-stream-bt2446-method-b-conversion-cost) |
@@ -87,6 +90,90 @@ This is the dated measurement record. For a guided comparison, start with the [p
 | PyroWave encode overlap, send buffer, Nightjar receive path | [November 10, PyroWave at 1.4 Gbps](#november-10-pyrowave-at-14-gbps-to-a-780m-laptop) |
 | Temporal upscaler for Nightjar (SGSR 2 adaptation), not landed | [November 16, temporal upscaler](#november-16-a-temporal-upscaler-for-nightjar-measured-offline-not-landed) |
 | A capped path and a busy PC | [November 17, a capped path holds its learned rate](#november-17-a-capped-path-holds-its-learned-rate-and-a-busy-pc-is-not-the-network) |
+
+## December 16, AMF output wakes
+
+AMF returns a large HEVC picture in slices. A keyframe is sent whole, so
+the first slice can wake the video loop without giving it anything to send.
+The loop treated that wake as spurious and stopped listening for output
+until the next capture or the deadline. It now keeps the event in the wait
+when AMF made progress, including when a scene cut was resubmitted as an
+IDR. An empty queue still takes the existing sleep path. The Windows test
+`admission_capture_wait_drains_joined_slices_without_another_capture` failed
+before the change and passed after it.
+
+RX 7900 XT, isolated Windows release builds from the same working tree
+based on `8bcb36c5f6`, with the packet worker change below in both. The
+host executable SHA-256 prefixes were `57bf090475c3ed64` before and
+`8a44d09ff20d3fdc` after. The test receiver decoded on the same GPU over
+loopback. Four 18 s runs in ABBA order with the following `e2e.py` options
+and `BUTTERPOLLO_E2E_RUST_LOG=info,pacing=trace,idd_push=trace` all passed.
+
+```text
+--codec hevc --mode 3840x2160x120 --bitrate 100000 --seconds 18 --skip-first 3
+--vrr --hw-decoder d3d11va --record --recovery 24 --config dd_hdr_option=auto
+--config virtual_display_mode=per_client --config virtual_display_refresh=vrr --config capture=idd-push
+```
+
+| Measurement | Before | After |
+| --- | ---: | ---: |
+| Requested keyframes decoded | 48/48 | 48/48 |
+| Mean claim to last packet for requested keyframes | 12.31 ms | 9.74 ms |
+| Mean receiver request to arrival | 16.68 ms | 13.69 ms |
+| Mean receiver request to decode completion | 21.48 ms | 18.33 ms |
+| Steady arrival gaps over 12.5 ms, all frames | 46 | 11 |
+
+Joined `frames.csv.idr.csv` to the host record by wire frame. The two
+before runs had 23 long gaps each, the after runs 7 and 4. All four
+delivered 120 distinct pictures/s to within 0.01 fps. The motion probe
+lost focus during virtual display removal, over 1.8 s after the last
+decode in every run. The harness now saves `motion-stream.log` after the
+receiver exits, retaining the full `motion.log` through cleanup. A loss
+during playback still fails the check.
+
+With the changed build, a separate AV1 run using `--motion-script 120
+--config minimum_fps_target=20` in place of `--recovery 24` passed at
+120.005 distinct pictures/s with zero long gaps. Capture timestamp to
+last packet was 5.45 ms median and 5.90 ms p99 after warmup. This run
+showed no steady-state fresh-frame pacing or encoder/sender pressure
+waits. AV1 uses whole frames. The HEVC result applies to keyframe
+recovery and excludes client display time.
+
+## December 16, packet worker waits
+
+The packetizer used to wait for every worker it woke, even when the caller
+had already processed all the chunks. It now closes the job to new claims
+after taking the last available chunk and waits only for workers that took
+a reference to the job. The same pool serves parity and packet encryption.
+
+The video packet probe's `--slab` mode times the paced sender's contiguous
+blocks, including borrowing and returning each buffer. The original mode
+times individual packet vectors. Both check the first frame's wire bytes
+against the other layout before timing.
+
+```sh
+python3 tools/dev.py cargo -- run --release --locked -p butterpollo-probes --bin butterpollo-video-packet-performance -- --slab
+```
+
+Linux, Ryzen 7 H 255, AVX-512 + GFNI, Rust 1.98.1, release profile. The
+same probe ran against the worker pool at `611e7c3f69` and the change above.
+Pinning the probe and its worker to one logical CPU with `taskset -c 0`
+exercised delayed worker scheduling. Each number is the median of 14 round
+averages per build in an ABBA run (seven 250 ms rounds per leg), in µs per
+frame with 1392-byte packets, 20% FEC and AES-GCM.
+
+| Data shards | Before | After |
+| --- | ---: | ---: |
+| 64 (serial) | 20.76 | 19.67 |
+| 96 | 45.44 | 38.29 |
+| 128 | 73.52 | 58.42 |
+| 192 | 115.43 | 98.03 |
+| 576 | 333.84 | 304.77 |
+
+The serial case also varied with machine load. Multicore runs showed mixed
+results, so the evidence supports avoiding a delayed wake only. First-frame
+SHA-256 hashes matched across builds and layouts in all 14 slab cases.
+The probe excludes capture, encoding and UDP transmission.
 
 ## December 8: enthusiast host performance (D3D12 copy-engine VDD, AMD realtime priority, parallel transport, PyroWave, and NVENC SDK 13.0)
 

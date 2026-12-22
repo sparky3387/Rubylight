@@ -156,8 +156,8 @@ pub fn rescale_stick_deadzone(
 /// out-of-range axes instead of wrapping modulo 65536.
 pub fn scale_stick(x: f32, y: f32) -> (i16, i16) {
     let clamp_axis = |v: f32| {
-        ((v.clamp(-1.0, 1.0) * STICK_SCALE) as i32)
-            .clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
+        ((v.clamp(-1.0, 1.0) * STICK_SCALE) as i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX))
+            as i16
     };
     (clamp_axis(x), clamp_axis(-y))
 }
@@ -291,49 +291,6 @@ pub struct AxisSetOutput {
     pub right_trigger_used: bool,
     pub hat_x_used: bool,
     pub hat_y_used: bool,
-}
-
-/// Normalizes one Android `MotionEvent` axis set matching `ControllerHandler.handleAxisSet`.
-#[allow(clippy::too_many_arguments)]
-pub fn normalize_axis_set(
-    ls_x: f32,
-    ls_y: f32,
-    rs_x: f32,
-    rs_y: f32,
-    lt: f32,
-    rt: f32,
-    hat_x: f32,
-    hat_y: f32,
-    has_left_stick: bool,
-    has_right_stick: bool,
-    has_triggers: bool,
-    has_hat: bool,
-    left_deadzone: f32,
-    right_deadzone: f32,
-    trigger_deadzone: f32,
-    triggers_idle_negative: bool,
-    state: AxisSetOutput,
-) -> AxisSetOutput {
-    normalize_axis_set_with_outer(
-        ls_x,
-        ls_y,
-        rs_x,
-        rs_y,
-        lt,
-        rt,
-        hat_x,
-        hat_y,
-        has_left_stick,
-        has_right_stick,
-        has_triggers,
-        has_hat,
-        left_deadzone,
-        right_deadzone,
-        0.0,
-        trigger_deadzone,
-        triggers_idle_negative,
-        state,
-    )
 }
 
 /// Normalizes one Android `MotionEvent` axis set with an outer stick deadzone fraction.

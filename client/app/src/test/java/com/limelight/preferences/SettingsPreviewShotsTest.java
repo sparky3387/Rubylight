@@ -168,7 +168,7 @@ public class SettingsPreviewShotsTest {
         int edge = Math.round(12 * density);
         sheet.setPadding(edge, edge, edge, edge);
         row(sheet, screen.getString(R.string.title_frame_pacing), pacing[0], SettingsPreviewCard.PACING, PreviewPacing.LATENCY);
-        row(sheet, screen.getString(R.string.title_frame_pacing), pacing[4], SettingsPreviewCard.PACING, PreviewPacing.SMOOTHNESS);
+        row(sheet, screen.getString(R.string.title_frame_pacing), pacing[pacing.length - 1], SettingsPreviewCard.PACING, PreviewPacing.SMOOTHNESS);
         row(sheet, screen.getString(R.string.title_enable_hdr), null, SettingsPreviewCard.TONE, PreviewTone.SDR);
         row(sheet, screen.getString(R.string.title_enable_hdr), null, SettingsPreviewCard.TONE, PreviewTone.HDR);
         row(sheet, screen.getString(R.string.title_enable_hdr), "Tone mapped (desktop)", SettingsPreviewCard.TONE, PreviewTone.TONE_MAPPED);
@@ -179,9 +179,10 @@ public class SettingsPreviewShotsTest {
         write(sheet, width, new File(directory, name + "-1-rows.png"));
 
         // The pickers: one card per choice.
-        float[] six = {0, 1, 2, 3, 4, 5};
+        float[] pacingStates = new float[pacing.length];
+        for (int i = 0; i < pacing.length; i++) pacingStates[i] = i;
         picker(SettingsPreviews.pick(screen, screen.getString(R.string.title_frame_pacing), SettingsPreviewCard.PACING,
-                pacing, six, 1, () -> { }, which -> { }), width, new File(directory, name + "-2-pick-pacing.png"));
+                pacing, pacingStates, 1, () -> { }, which -> { }), width, new File(directory, name + "-2-pick-pacing.png"));
         picker(SettingsPreviews.pick(screen, screen.getString(R.string.video_scaling_title), SettingsPreviewCard.SCALING,
                 sizes, new float[] {0, 1, 2, 3, 4}, 0, null, which -> { }), width, new File(directory, name + "-4-pick-size.png"));
 

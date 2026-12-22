@@ -79,13 +79,11 @@ fn couch_menu_model_changes_go_out_as_native_api_changes() {
     };
     *value = 100;
     assert_eq!(run.nav(Nav::Right), None, "the top stops Right");
-    assert_eq!(
-        run.nav(Nav::Accept),
-        change(radeon, sharp, Value::Integer(0)),
-        "Accept wraps"
-    );
+    assert_eq!(run.nav(Nav::Accept), None, "Accept saturates at the top");
     run.menu.finish(Ok(()));
     run.focus("Restore Radeon settings");
+    assert_eq!(run.nav(Nav::Accept), None, "Restore needs a confirm");
+    assert_eq!(run.message(), "Press again within 5 s to confirm");
     assert_eq!(run.nav(Nav::Accept), Some(Action::RestoreRadeon { gpu: 0 }));
 }
 
@@ -93,29 +91,37 @@ fn couch_menu_model_changes_go_out_as_native_api_changes() {
 fn couch_menu_model_working_and_failures() {
     let mut run = Run::new(snapshot());
     run.focus("Disconnect");
+    assert_eq!(run.nav(Nav::Accept), None, "Disconnect needs a confirm");
     assert_eq!(run.nav(Nav::Accept), Some(Action::Disconnect));
     assert!(run.menu.busy());
     assert_eq!(run.focused(), "Disconnect (game kee... Working...");
     assert_eq!(run.nav(Nav::Accept), None, "accepts wait for the action");
-    run.focus("Night mode");
+    assert_eq!(run.nav(Nav::Down), None, "focus moves wait too");
+    assert!(run.focused().starts_with("Disconnect"), "nothing queued");
     assert_eq!(run.nav(Nav::Right), None);
+    assert_eq!(run.nav(Nav::Back), None, "Back cannot cancel mid-action");
     run.menu
         .finish(Err("access denied by the session owner".into()));
     assert!(!run.menu.busy());
-    assert_eq!(run.message(), "Failed: access denied by the se...");
+    assert_eq!(
+        run.message(),
+        "Failed: access denied by the session owner",
+        "wrapped over two lines, nothing cut"
+    );
     run.nav(Nav::Down);
     assert_eq!(
         run.message(),
-        "Failed: access denied by the se...",
+        "Failed: access denied by the session owner",
         "until the next action"
     );
     run.nav(Nav::Up);
+    assert_eq!(run.nav(Nav::Accept), None, "Disconnect arms again");
     assert!(run.nav(Nav::Accept).is_some());
     assert_eq!(run.message(), "");
 }
 
 #[test]
-fn couch_menu_model_a_tap_focuses_and_accepts_its_row() {
+fn couch_menu_model_a_tap_focuses_then_activates_its_row() {
     let mut run = Run::new(snapshot());
     let lines = run.text();
     let rect = layout().panel(lines.len() as u32);
@@ -127,13 +133,25 @@ fn couch_menu_model_a_tap_focuses_and_accepts_its_row() {
         .iter()
         .position(|l| l.starts_with("Disconnect"))
         .unwrap();
-    assert_eq!(run.nav(at(disconnect)), Some(Action::Disconnect));
+    assert_eq!(run.nav(at(disconnect)), None, "a first tap only focuses");
     assert!(run.focused().starts_with("Disconnect"));
+    assert_eq!(
+        run.nav(at(disconnect)),
+        None,
+        "a tap on the focused row arms its confirm"
+    );
+    assert_eq!(
+        run.nav(at(disconnect)),
+        Some(Action::Disconnect),
+        "the third tap confirms"
+    );
     run.menu.finish(Ok(()));
     let note = lines
         .iter()
         .position(|l| l.starts_with("  Applies"))
         .unwrap();
+    assert_eq!(run.nav(at(note)), None, "the note's row only focuses");
+    assert!(run.focused().starts_with("Stream preset"));
     let balanced = Value::Choice("reference".into());
     assert_eq!(
         run.nav(at(note)),
@@ -148,13 +166,37 @@ fn couch_menu_model_a_tap_focuses_and_accepts_its_row() {
     );
     run.menu.finish(Ok(()));
     let end = lines.iter().position(|l| l == "End session").unwrap();
-    assert_eq!(run.nav(at(end)), None);
+    assert_eq!(run.nav(at(end)), None, "first tap focuses");
+    assert_eq!(run.nav(at(end)), None, "second tap arms");
     assert_eq!(
         run.nav(at(end)),
         Some(Action::EndSession),
-        "two taps confirm"
+        "third tap confirms"
     );
     assert_eq!(run.nav(at(0)), None, "the title is no row");
+}
+
+#[test]
+fn couch_menu_model_page_jumps_move_by_a_page() {
+    let mut snap = snapshot();
+    snap.items = (0..20)
+        .map(|i| toggle(&format!("item{i}"), &format!("Item {i}"), false))
+        .collect();
+    let mut run = Run::new(snap);
+    assert_eq!(run.nav(Nav::End), None);
+    assert!(run.focused().starts_with("Quit game"));
+    assert_eq!(run.nav(Nav::PageUp), None);
+    assert!(!run.focused().starts_with("Quit game"));
+    let page_up_focus = run.focused().to_owned();
+    assert_eq!(run.nav(Nav::PageDown), None);
+    assert!(run.focused().starts_with("Quit game"));
+    assert_eq!(run.nav(Nav::Home), None);
+    assert!(run.focused().starts_with("Back to game"));
+    assert_eq!(run.nav(Nav::PageDown), None);
+    assert!(run.focused().starts_with("Item"));
+    let _ = page_up_focus;
+    assert_eq!(run.nav(Nav::PageUp), None);
+    assert!(run.focused().starts_with("Back to game"));
 }
 
 #[test]
@@ -310,6 +352,11 @@ fn couch_menu_model_pc_commands_run_by_index_after_a_confirm() {
         run.focused().trim_end(),
         "Desktop pet                    Run"
     );
+    assert_eq!(
+        run.message(),
+        "Desktop pet",
+        "the focused command's full name shows above its confirm"
+    );
     assert_eq!(run.nav(Nav::Accept), None, "a command needs a confirm");
     assert_eq!(run.message(), "Press again within 5 s to confirm");
     assert_eq!(
@@ -329,4 +376,49 @@ fn couch_menu_model_pc_commands_run_by_index_after_a_confirm() {
     // Without commands there are no rows.
     let run = Run::new(snapshot());
     assert!(!run.text().iter().any(|line| line.ends_with("Run")));
+}
+
+#[test]
+fn couch_menu_model_action_item_triggers_on_accept_without_chevrons() {
+    let mut snap = snapshot();
+    snap.items.push(Setting {
+        id: items::SAVE_CLIP.into(),
+        label: "Save clip".into(),
+        control: Control::Action("30 s".into()),
+        availability: Availability::Ready,
+        applies: Applies::Live,
+        needs_host_control: false,
+    });
+    let mut run = Run::new(snap);
+    run.focus("Save clip");
+    assert_eq!(
+        run.focused().trim_end(),
+        "Save clip                     30 s",
+        "action rows show their right-aligned status without choice chevrons"
+    );
+    assert_eq!(run.nav(Nav::Left), None);
+    assert_eq!(run.nav(Nav::Right), None);
+    assert_eq!(
+        run.nav(Nav::Accept),
+        Some(Action::Change {
+            target: Target::Item,
+            change: Change {
+                id: items::SAVE_CLIP.into(),
+                value: Value::Bool(true),
+            },
+        })
+    );
+    assert!(run.menu.busy());
+    assert_eq!(
+        run.focused().trim_end(),
+        "Save clip               Working..."
+    );
+    run.menu.finish(Ok(()));
+    assert!(!run.menu.busy());
+
+    // A locked action item refuses Accept and shows its reason.
+    run.snap.items.last_mut().unwrap().availability =
+        Availability::Locked("Another clip is being saved.".into());
+    assert_eq!(run.nav(Nav::Accept), None);
+    assert_eq!(run.message(), "Another clip is being saved.");
 }

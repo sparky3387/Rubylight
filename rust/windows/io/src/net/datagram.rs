@@ -1,6 +1,7 @@
 //! UDP socket configuration, readiness polling, transient-error retry budgets, and single-datagram sends.
 use super::{batch::send_from, reply::ReplySocket};
 use anyhow::Result;
+use butterpollo_media_policy::network_pacing::FrameRetryBudget;
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
     os::windows::io::AsRawSocket,
@@ -143,12 +144,13 @@ pub fn datagram_lost(error: &std::io::Error) -> bool {
 
 /// How long one send, or all of one batch's sends together, wait for room in
 /// a full socket buffer before dropping. Per datagram, 64 refused datagrams
-/// would hold the sender for 256 ms. Within a video frame
-/// ([`super::Batch::begin_frame`]) all its batches share one deadline: the later of
-/// the frame's own (about a frame period from its start, at most 20 ms) and
-/// this long after the frame's first refusal.
+/// would hold the sender for 256 ms. Video instead counts the time waiting
+/// for socket space across all batches of a frame ([`super::Batch::begin_frame`]).
 pub const WRITABLE_WAIT: std::time::Duration = std::time::Duration::from_millis(4);
 pub(super) const BUFFER_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(1);
+/// High-resolution retry step for a socket that is not yet writable within the
+/// sub-millisecond tail of its budget, or on the first refusal.
+pub(super) const WRITABLE_RETRY_DELAY: std::time::Duration = std::time::Duration::from_micros(200);
 /// Default shared transient `WSAENOBUFS` retry budget for one audio send pass.
 pub const AUDIO_ENOBUFS_WAIT: std::time::Duration = std::time::Duration::from_millis(12);
 
@@ -202,35 +204,25 @@ impl DatagramPass {
 /// The writable wait left to one send call, started at its first full buffer.
 #[derive(Default)]
 pub(super) struct WaitBudget<'a> {
+    /// Video counts only time blocked inside `buffer_available`. Audio
+    /// passes and standalone datagrams keep their absolute deadlines below.
+    pub(super) frame: Option<FrameRetryBudget>,
     pub(super) deadline: Option<std::time::Instant>,
-    /// The frame's own deadline ([`super::Batch::begin_frame`]), if one is in flight.
-    pub(super) frame_until: Option<std::time::Instant>,
-    /// Optional separate retry window for transient `WSAENOBUFS` pressure so
-    /// startup bursts and high-refresh frames recover without slowing down
-    /// `WSAEWOULDBLOCK` waits or adding latency to successful sends.
+    /// Absolute deadline of an audio send pass, if one is active.
+    pub(super) pass_until: Option<std::time::Instant>,
+    /// Optional wider window for transient driver pressure on audio sends.
     pub(super) enobufs_deadline: Option<std::time::Instant>,
     pub(super) enobufs_until: Option<std::time::Instant>,
     /// Full-buffer refusals seen by this send call.
     pub(super) refusals: u32,
-    /// Borrowed reusable timer owned by [`super::Batch`] or [`DatagramPass`], so
-    /// congested batches do not create and close a kernel waitable timer each time.
+    /// Borrowed reusable timer owned by [`DatagramPass`].
     pub(super) backoff_timer: Option<&'a mut Option<crate::os_helpers::Timer>>,
-    /// Fallback owned timer when no caller-owned slot was borrowed (e.g. [`DatagramWait`]).
+    /// Owned timer, returned to [`super::Batch`] for reuse after each video send.
     pub(super) owned_timer: Option<crate::os_helpers::Timer>,
 }
 impl<'a> WaitBudget<'a> {
-    /// A budget shared by every batch of the frame in flight: `deadline` is
-    /// the frame's, once a batch of it met a full socket, so a socket that
-    /// stays full is not waited on again for each batch and the rest of that
-    /// frame is abandoned instead; `until` is the frame's own deadline.
-    #[cfg(test)]
-    pub(super) fn for_frame(
-        until: Option<std::time::Instant>,
-        deadline: Option<std::time::Instant>,
-    ) -> Self {
-        Self::for_frame_with_enobufs(until, deadline, None, None, None)
-    }
-    pub(super) fn for_frame_with_enobufs(
+    /// The absolute deadlines and reusable timer of an audio send pass.
+    pub(super) fn for_pass(
         until: Option<std::time::Instant>,
         deadline: Option<std::time::Instant>,
         enobufs_until: Option<std::time::Instant>,
@@ -239,7 +231,7 @@ impl<'a> WaitBudget<'a> {
     ) -> Self {
         Self {
             deadline,
-            frame_until: until,
+            pass_until: until,
             enobufs_deadline,
             enobufs_until,
             backoff_timer,
@@ -263,21 +255,21 @@ impl<'a> WaitBudget<'a> {
             None => self.owned_timer.is_some(),
         }
     }
-    /// The deadline, set at the first full buffer: [`WRITABLE_WAIT`] from
-    /// then, or the frame's own deadline if that is later. A frame that took
-    /// most of its period to pace out still gets the usual wait.
+    /// Standalone datagrams get one short wait from the first refusal.
     fn deadline_at(&mut self, now: std::time::Instant) -> std::time::Instant {
         let wait = now + WRITABLE_WAIT;
         *self
             .deadline
-            .get_or_insert(self.frame_until.map_or(wait, |until| until.max(wait)))
+            .get_or_insert(self.pass_until.map_or(wait, |until| until.max(wait)))
     }
     pub(super) fn deadline_for(
         &mut self,
         now: std::time::Instant,
         enobufs: bool,
     ) -> std::time::Instant {
-        if enobufs && (self.enobufs_until.is_some() || self.enobufs_deadline.is_some()) {
+        if let Some(frame) = &mut self.frame {
+            frame.deadline(now, enobufs)
+        } else if enobufs && (self.enobufs_until.is_some() || self.enobufs_deadline.is_some()) {
             let wait = now + WRITABLE_WAIT;
             *self
                 .enobufs_deadline
@@ -295,12 +287,26 @@ impl<'a> WaitBudget<'a> {
     }
     /// Milliseconds to wait for a full buffer now; 0 once the budget is spent.
     pub(super) fn take(&mut self, now: std::time::Instant) -> i32 {
-        let left = self.deadline_at(now).saturating_duration_since(now);
-        left.as_micros().div_ceil(1000) as i32
+        let left = self.remaining(now, false);
+        if self.frame.is_some() {
+            // WSAPoll takes whole milliseconds. Never round a video retry
+            // beyond what is left. Shorter waits use writable_tail.
+            left.as_millis() as i32
+        } else {
+            left.as_micros().div_ceil(1000) as i32
+        }
     }
-    /// Reserve a short pause only when it leaves time for the retry. All
-    /// datagrams in a batch share this deadline, including time already spent
-    /// polling a full socket or sending earlier datagrams.
+    /// Time left in the wait budget for the next retry (`enobufs` chooses the
+    /// separate transient no-buffer window).
+    pub(super) fn remaining(
+        &mut self,
+        now: std::time::Instant,
+        enobufs: bool,
+    ) -> std::time::Duration {
+        self.deadline_for(now, enobufs)
+            .saturating_duration_since(now)
+    }
+    /// Reserve a short pause only when it leaves time for the retry.
     pub(super) fn backoff_for(
         &mut self,
         now: std::time::Instant,
@@ -387,14 +393,16 @@ pub(super) fn buffer_available(
         trace.last_error = error.0;
     }
     let again = budget.refused_again();
-    if error == WSAEWOULDBLOCK {
-        if again && !pause(budget, false, trace.as_deref_mut()) {
-            return false;
-        }
-        return writable(socket, budget, trace);
+    let ready = if error == WSAEWOULDBLOCK {
+        (!again || pause(budget, false, trace.as_deref_mut())) && writable(socket, budget, trace)
+    } else {
+        debug_assert_eq!(error, WSAENOBUFS);
+        pause(budget, true, trace)
+    };
+    if let Some(frame) = &mut budget.frame {
+        frame.finish_wait(std::time::Instant::now());
     }
-    debug_assert_eq!(error, WSAENOBUFS);
-    pause(budget, true, trace)
+    ready
 }
 
 /// Wait [`BUFFER_RETRY_DELAY`] if the budget leaves time for a retry after
@@ -435,16 +443,8 @@ pub(super) fn send_with_retry<T>(
     }
 }
 
-pub(super) fn writable(
-    socket: &UdpSocket,
-    budget: &mut WaitBudget<'_>,
-    trace: Option<&mut WritableWaits>,
-) -> bool {
-    let timeout_ms = budget.take(std::time::Instant::now());
-    if timeout_ms == 0 {
-        return false;
-    }
-    let started = trace.as_ref().map(|_| std::time::Instant::now());
+/// Poll `socket` for writability up to `timeout_ms`; 0 probes readiness once.
+fn poll_writable(socket: &UdpSocket, timeout_ms: i32) -> bool {
     let mut poll = [WSAPOLLFD {
         fd: SOCKET(socket.as_raw_socket() as usize),
         events: POLLWRNORM,
@@ -452,8 +452,67 @@ pub(super) fn writable(
     }];
     // SAFETY: `poll` is a one-element array that outlives the call, for a socket the borrow keeps
     // open.
-    let ready = (unsafe { WSAPoll(poll.as_mut_ptr(), 1, timeout_ms) }) > 0
-        && poll[0].revents.0 & POLLWRNORM.0 != 0;
+    (unsafe { WSAPoll(poll.as_mut_ptr(), 1, timeout_ms) }) > 0
+        && poll[0].revents.0 & POLLWRNORM.0 != 0
+}
+
+/// Poll writability in the sub-millisecond (or first-refusal) tail. `clock`
+/// is injected as a test seam so a delayed timer wake past the deadline can be
+/// simulated without sleeping past the budget.
+pub(super) fn writable_tail(
+    budget: &mut WaitBudget<'_>,
+    mut now: std::time::Instant,
+    mut remaining: std::time::Duration,
+    mut clock: impl FnMut() -> std::time::Instant,
+    mut poll: impl FnMut() -> bool,
+) -> bool {
+    loop {
+        // Check expiry before every poll: a late timer wake must not revive a
+        // spent budget by polling a now-writable socket again.
+        if remaining.is_zero() {
+            return false;
+        }
+        if poll() {
+            // Even a poll that returns ready after the deadline has expired
+            // must not authorize a retry past the budget.
+            return !budget.remaining(clock(), false).is_zero();
+        }
+        let wait = WRITABLE_RETRY_DELAY.min(remaining);
+        match budget.timer() {
+            Some(timer) => timer.until(now + wait),
+            None => std::thread::sleep(wait),
+        }
+        now = clock();
+        remaining = budget.remaining(now, false);
+    }
+}
+
+pub(super) fn writable(
+    socket: &UdpSocket,
+    budget: &mut WaitBudget<'_>,
+    trace: Option<&mut WritableWaits>,
+) -> bool {
+    let now = std::time::Instant::now();
+    let remaining = budget.remaining(now, false);
+    if remaining.is_zero() {
+        return false;
+    }
+    let started = trace.as_ref().map(|_| std::time::Instant::now());
+    let ready = if remaining < BUFFER_RETRY_DELAY || budget.refusals == 1 {
+        // A sub-millisecond tail (or the first refusal, before the repeated
+        // refusal backoff starts) must not round up to a full 1 ms WSAPoll:
+        // probe readiness at once and wait in bounded sub-millisecond steps on
+        // the high-resolution timer while the socket stays full.
+        writable_tail(budget, now, remaining, std::time::Instant::now, || {
+            poll_writable(socket, 0)
+        })
+    } else {
+        let timeout_ms = budget.take(now);
+        timeout_ms != 0
+            && budget.remaining(now, false) != std::time::Duration::ZERO
+            && poll_writable(socket, timeout_ms)
+            && budget.remaining(std::time::Instant::now(), false) != std::time::Duration::ZERO
+    };
     if let (Some(trace), Some(started)) = (trace, started) {
         trace.count += 1;
         trace.elapsed += started.elapsed();
@@ -547,7 +606,7 @@ pub fn send_datagram_pass_outcome(
     peer: SocketAddr,
     pass: &mut DatagramPass,
 ) -> Result<DatagramSend> {
-    let mut budget = WaitBudget::for_frame_with_enobufs(
+    let mut budget = WaitBudget::for_pass(
         Some(pass.until),
         pass.deadline,
         Some(pass.enobufs_until),

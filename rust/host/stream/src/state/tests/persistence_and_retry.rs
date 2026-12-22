@@ -15,7 +15,7 @@ fn packed_modes_are_logged_by_name() {
     );
 }
 #[test]
-fn settings_of_removed_encoders_and_limiters_migrate_with_one_warning() {
+fn quick_sync_and_nvenc_settings_stay_while_removed_knobs_migrate() {
     use super::super::test_support::Fixture;
     let directory = Fixture::profile();
     let path = directory.join("sunshine.conf");
@@ -27,10 +27,11 @@ fn settings_of_removed_encoders_and_limiters_migrate_with_one_warning() {
     let first = Fixture::load(directory.clone());
     {
         let config = first.host.config.read().unwrap();
-        assert_eq!(config.get("encoder", ""), "auto");
+        // Quick Sync is a native encoder again; its old FFmpeg tuning knob is
+        // retired, while NVENC's tuning stays.
+        assert_eq!(config.get("encoder", ""), "quicksync");
         assert!(!config.values.contains_key("frame_limiter_provider"));
         assert!(!config.values.contains_key("qsv_preset"));
-        // NVENC is an encoder again: its settings stay.
         assert_eq!(config.get("nvenc_preset", ""), "4");
         assert_eq!(config.get("sunshine_name", ""), "Host");
     }
@@ -38,13 +39,16 @@ fn settings_of_removed_encoders_and_limiters_migrate_with_one_warning() {
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert_eq!(warnings[0].code, "settings_retired");
     assert!(
-        warnings[0]
-            .message
-            .contains("encoder quicksync is now auto")
+        warnings[0].message.contains("qsv_preset slow was removed"),
+        "{warnings:?}"
+    );
+    assert!(
+        !warnings[0].message.contains("encoder quicksync"),
+        "{warnings:?}"
     );
     let saved = std::fs::read_to_string(&path).unwrap();
-    assert!(saved.contains("encoder = auto"), "{saved}");
-    assert!(!saved.contains("qsv"), "{saved}");
+    assert!(saved.contains("encoder = quicksync"), "{saved}");
+    assert!(!saved.contains("qsv_preset"), "{saved}");
     // The next start reads the migrated file; the notice stays until dismissed.
     let second = Fixture::load(directory.clone());
     let warnings = second.host.warnings.snapshot();
@@ -60,7 +64,7 @@ fn settings_of_removed_encoders_and_limiters_migrate_with_one_warning() {
     );
     assert_eq!(
         second.host.config.read().unwrap().get("encoder", ""),
-        "auto"
+        "quicksync"
     );
 }
 
@@ -316,6 +320,47 @@ fn a_sign_in_set_while_the_host_runs_is_taken_up_and_not_written_back() {
     h.reload_credentials();
     assert!(h.credentials.read().unwrap().is_none());
     assert!(h.paired.read().unwrap().document.get("username").is_none());
+}
+
+#[test]
+fn an_unreadable_sign_in_file_is_not_retried_until_it_changes() {
+    use super::super::test_support::Fixture;
+    use butterpollo_session::state::write_json;
+    let f = Fixture::new();
+    let h = &f.host;
+    let old = Credentials::new("apollo".into(), "old-password").unwrap();
+    h.save_credentials(&old).unwrap();
+    *h.credentials.write().unwrap() = Some(old);
+    // A damaged sign-in file keeps the current sign-in, and its stamp is
+    // taken (negative caching): a second reload of the unchanged file
+    // does not re-read and re-warn.
+    std::fs::write(&h.credentials_path, b"{").unwrap();
+    h.reload_credentials();
+    assert_eq!(
+        *h.credentials_stamp.lock().unwrap(),
+        file_stamp(&h.credentials_path)
+    );
+    let current = h.credentials.read().unwrap().clone().unwrap();
+    assert!(current.verifies("apollo", "old-password"));
+    h.reload_credentials();
+    let current = h.credentials.read().unwrap().clone().unwrap();
+    assert!(current.verifies("apollo", "old-password"));
+    // A repaired file (a new stamp) is taken up again.
+    let new = Credentials::new("apollo".into(), "new-password").unwrap();
+    let mut document = serde_json::json!({});
+    if let Some(values) = document.as_object_mut() {
+        values.extend(
+            serde_json::to_value(&new)
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+    }
+    write_json(&h.credentials_path, &document).unwrap();
+    h.reload_credentials();
+    let current = h.credentials.read().unwrap().clone().unwrap();
+    assert!(current.verifies("apollo", "new-password"));
 }
 #[test]
 fn host_load_reuses_the_shared_virtual_display_guid_without_replacing_an_existing_one() {
@@ -641,13 +686,30 @@ fn concurrent_web_session_refresh_uses_short_rotation_grace_until_revoked() {
 fn reload_apps_retries_after_transient_read_error() {
     let f = super::super::test_support::Fixture::new();
     let h = &f.host;
-    // Truncated/invalid JSON does not burn the stamp, so a later valid read succeeds
-    // even if mtime/size check sees the updated write or retry.
+    // A damaged library keeps the apps in memory, and its stamp is taken
+    // anyway (negative caching): an unchanged damaged file is not
+    // re-read, re-parsed and re-warned on every call; only a changed
+    // file is retried.
     let before = h.apps.read().unwrap().len();
     std::fs::write(&h.apps_path, b"{").unwrap();
     h.reload_apps();
     assert_eq!(h.apps.read().unwrap().len(), before);
-    // Keep same size & clear cached stamp? Instead ensure file_stamp only updated on success:
     let failed_stamp = file_stamp(&h.apps_path);
-    assert_ne!(*h.apps_stamp.lock().unwrap(), failed_stamp);
+    assert_eq!(*h.apps_stamp.lock().unwrap(), failed_stamp);
+    // An unchanged poll of the damaged file is deduped by that stamp.
+    h.reload_apps();
+    assert_eq!(h.apps.read().unwrap().len(), before);
+    assert_eq!(*h.apps_stamp.lock().unwrap(), failed_stamp);
+    // Repairing the file on disk directly (a different size and stamp) is
+    // retried and taken up at once, even inside the failed attempt's 2s
+    // reload-throttle window: a changed stamp always reloads.
+    std::fs::write(&h.apps_path, br#"{"apps":[]}"#).unwrap();
+    h.reload_apps();
+    assert_eq!(h.apps.read().unwrap().len(), 0);
+    // An unchanged poll after the repair is deduped by the new stamp.
+    let repaired_stamp = file_stamp(&h.apps_path);
+    assert_eq!(*h.apps_stamp.lock().unwrap(), repaired_stamp);
+    h.reload_apps();
+    assert_eq!(h.apps.read().unwrap().len(), 0);
+    assert_eq!(*h.apps_stamp.lock().unwrap(), repaired_stamp);
 }

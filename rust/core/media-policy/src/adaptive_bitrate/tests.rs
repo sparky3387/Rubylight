@@ -21,6 +21,31 @@ fn fec_rounding_audio_encryption_and_headers_fit_the_same_wire_ceiling() {
 }
 
 #[test]
+fn capture_timing_can_add_a_shard_to_the_wire_budget() {
+    // At 8 ms a kbps buys one byte. Both header sizes cross a different
+    // boundary for the very same encoder rate.
+    let period = Duration::from_millis(8);
+    let stream = Negotiated {
+        packet_size: 1392,
+        min_fec: 2,
+        ..Default::default()
+    };
+    let base = WireBudget::of(&stream);
+    let timed = WireBudget::of(&Negotiated {
+        capture_timing: true,
+        ..stream
+    });
+    let rate = 100 * 1376 - 8;
+    let packet_bps = (1392 + 16 + 86) * 1000;
+    assert_eq!(base.video_bps(rate, 20, period), 120 * packet_bps);
+    assert_eq!(timed.video_bps(rate, 20, period), 122 * packet_bps);
+    assert_eq!(
+        timed.encoder_kbps(base.total_bps(rate, 20, period), rate, 20, period),
+        rate - 8
+    );
+}
+
+#[test]
 fn wire_budget_accounts_for_passthrough_audio_codecs() {
     use rubylight_protocol::audio_ext::{CODEC_AC3, CODEC_EAC3, CODEC_OPUS, CODEC_PCM};
     let budget_for = |audio_codec, audio_channels, audio_quality| {
@@ -107,6 +132,36 @@ fn wire_budget_encoder_kbps_crosses_the_four_block_fec_off_cliff() {
 }
 
 #[test]
+fn gf8_round_trips_every_parity_step_to_the_highest_affordable_rate() {
+    // At 8 Hz one kbps adds 15.625 bytes. Sweep every rate once to build
+    // an independent maximum for each distinct wire cost, including dips.
+    for (packet_size, fec) in [(1024, 50), (768, 50), (1392, 20)] {
+        let budget = WireBudget::of(&Negotiated {
+            packet_size,
+            min_fec: 2,
+            encryption: 2,
+            ..Default::default()
+        });
+        let period = Duration::from_millis(125);
+        let top = 100_000;
+        let mut costs = std::collections::BTreeMap::new();
+        for kbps in 1..=top {
+            costs.insert(budget.total_bps(kbps, fec, period), kbps);
+        }
+        let mut best = 0;
+        for (total, kbps) in costs {
+            best = best.max(kbps);
+            let chosen = budget.encoder_kbps(total, top, fec, period);
+            assert_eq!(
+                chosen, best,
+                "packet={packet_size}, fec={fec}, total={total}"
+            );
+            assert!(budget.total_bps(chosen, fec, period) <= total);
+        }
+    }
+}
+
+#[test]
 fn wire_budget_with_gf16_stays_monotonic_past_four_block_threshold() {
     let stream = Negotiated {
         codec: 1,
@@ -133,4 +188,53 @@ fn wire_budget_with_gf16_stays_monotonic_past_four_block_threshold() {
         "expected highest packet-quantized bitrate matching 670 Mbps budget, got {chosen}"
     );
     assert!(budget.video_bps(chosen, 20, period) + budget.audio_bps <= total);
+}
+
+#[test]
+fn pyrowave_minimum_encoder_kbps_respects_fec_gf16() {
+    let period = Duration::from_secs_f64(1. / 60.);
+    let base = Negotiated {
+        codec: 3,
+        pyrowave_records: true,
+        packet_size: 1392,
+        min_fec: 2,
+        fec_gf16: false,
+        ..Default::default()
+    };
+    let gf8 = WireBudget::of(&base);
+    let gf16 = WireBudget::of(&Negotiated {
+        fec_gf16: true,
+        ..base
+    });
+    let min_gf8 = gf8.minimum_encoder_kbps(100_000, 20, period).unwrap();
+    let min_gf16 = gf16.minimum_encoder_kbps(100_000, 20, period).unwrap();
+    assert!(
+        crate::pyrowave::budget_with_minimum_for(
+            min_gf16,
+            period,
+            1392,
+            true,
+            20,
+            2,
+            crate::fec_gf16::FecScheme::Gf16,
+        ) >= 16
+    );
+    assert!(
+        crate::pyrowave::budget_with_minimum_for(
+            min_gf16 - 1,
+            period,
+            1392,
+            true,
+            20,
+            2,
+            crate::fec_gf16::FecScheme::Gf16,
+        ) < 16
+    );
+    assert!(
+        min_gf16 > min_gf8,
+        "GF(2^16) needs an extra parity-covered packet at minimum: gf16={min_gf16} gf8={min_gf8}"
+    );
+    // A ceiling between the GF8 and GF16 floors is viable for GF8 but not GF16.
+    assert!(gf8.minimum_encoder_kbps(min_gf16 - 1, 20, period).is_some());
+    assert_eq!(gf16.minimum_encoder_kbps(min_gf16 - 1, 20, period), None);
 }

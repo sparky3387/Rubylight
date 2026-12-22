@@ -13,8 +13,8 @@ use super::{
 };
 use crate::profiles::pid_ff;
 use crate::profiles::{
-    dualsense, dualshock4, generic, is_playstation, is_steam_controller, is_xbox, steam_controller,
-    switch_pro, xbox_one, xbox_series,
+    dualsense, dualshock4, generic, is_playstation, is_steam_controller, is_switch, is_xbox,
+    steam_controller, switch_pro, xbox_one, xbox_series,
 };
 use crate::protocol::{
     FeedbackEvent, FeedbackType, GenericRumbleRgbFeedback, MAX_CONTROLLERS,
@@ -34,7 +34,10 @@ impl DeviceState {
     ) -> Result<usize, DriverStatus> {
         let stopping = self.stopping;
         let powered = self.powered;
-        let slot = &mut self.slots[controller_id as usize];
+        let slot = self
+            .slots
+            .get_mut(controller_id as usize)
+            .ok_or(DriverStatus::InvalidParameter)?;
         if !slot.accepts_vhf_callbacks(stopping, powered) {
             return Err(DriverStatus::DeviceNotReady);
         }
@@ -51,7 +54,7 @@ impl DeviceState {
                 buf[..r.len()].copy_from_slice(&r);
                 (r.len(), dualsense::INPUT_REPORT_ID)
             }
-            Profile::SwitchPro => {
+            Profile::SwitchPro | Profile::SwitchJoyConLeft | Profile::SwitchJoyConRight => {
                 let r = switch_pro::encode_input(&slot.last_input, Some(&mut slot.switch_pro));
                 buf[..r.len()].copy_from_slice(&r);
                 (r.len(), switch_pro::INPUT_REPORT_ID)
@@ -103,7 +106,10 @@ impl DeviceState {
         report_id: u8,
         out: &mut [u8],
     ) -> Result<usize, DriverStatus> {
-        let slot = &self.slots[controller_id as usize];
+        let slot = self
+            .slots
+            .get(controller_id as usize)
+            .ok_or(DriverStatus::InvalidParameter)?;
         if !slot.accepts_vhf_callbacks(self.stopping, self.powered) {
             return Err(DriverStatus::DeviceNotReady);
         }
@@ -121,6 +127,17 @@ impl DeviceState {
             };
         }
         if is_playstation(profile) {
+            let expected_len = if profile == Profile::DualShock4 {
+                dualshock4::feature_report_len(report_id)
+            } else {
+                dualsense::feature_report_len(report_id)
+            };
+            let Some(expected_len) = expected_len else {
+                return Err(DriverStatus::InvalidDeviceRequest);
+            };
+            if out.len() < expected_len {
+                return Err(DriverStatus::BufferTooSmall);
+            }
             let written = if profile == Profile::DualShock4 {
                 dualshock4::get_feature(report_id, out, &slot.ds4.features)
             } else {
@@ -160,7 +177,9 @@ impl DeviceState {
     ) -> DriverStatus {
         let stopping = self.stopping;
         let powered = self.powered;
-        let slot = &mut self.slots[controller_id as usize];
+        let Some(slot) = self.slots.get_mut(controller_id as usize) else {
+            return DriverStatus::InvalidParameter;
+        };
         if !slot.accepts_vhf_callbacks(stopping, powered) {
             return DriverStatus::DeviceNotReady;
         }
@@ -215,7 +234,9 @@ impl DeviceState {
     ) -> (DriverStatus, Option<PendingSubmit>, bool) {
         let stopping = self.stopping;
         let powered = self.powered;
-        let slot = &mut self.slots[controller_id as usize];
+        let Some(slot) = self.slots.get_mut(controller_id as usize) else {
+            return (DriverStatus::InvalidParameter, None, false);
+        };
         if !slot.accepts_vhf_callbacks(stopping, powered) {
             return (DriverStatus::DeviceNotReady, None, false);
         }
@@ -254,7 +275,7 @@ impl DeviceState {
             return (DriverStatus::InvalidParameter, None, false);
         }
 
-        if profile == Profile::SwitchPro {
+        if is_switch(profile) {
             let mut rumble = PlayStationOutputFeedback::default();
             if switch_pro::decode_rumble(data, &mut rumble) {
                 slot.feedback =

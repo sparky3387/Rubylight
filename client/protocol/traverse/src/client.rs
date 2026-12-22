@@ -2,19 +2,20 @@
 //! host's ports on a loopback address once the path is through.
 
 use crate::{
+    Millis,
     crypto::Key,
-    node::{any_ipv4, unix_now, Node, LOOKUP_DEADLINE, STUN_WAIT},
+    node::{LOOKUP_DEADLINE, Node, STUN_WAIT, any_dual_stack, unix_now},
     punch,
     record::{self, Keys, Nat, Ports, Record, Role},
     stun,
     tunnel::{self, Bridge, State, Tunnel},
-    Millis,
 };
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc, Mutex,
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -30,7 +31,7 @@ pub struct HostInfo {
     pub ports: Ports,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ClientConfig {
     /// The host's unique id: names the loopback address the tunnel binds.
     pub host_id: String,
@@ -38,6 +39,17 @@ pub struct ClientConfig {
     pub known: Option<HostInfo>,
     pub stun_servers: Vec<String>,
     pub bootstrap: Vec<String>,
+}
+
+impl std::fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("host_id", &self.host_id)
+            .field("known", &self.known)
+            .field("stun_servers", &self.stun_servers)
+            .field("bootstrap", &self.bootstrap)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,11 +76,7 @@ const COLD_START_RETRY_DELAY: Millis = 3_000;
 const COLD_START_RETRY_WAIT: Millis = 10_000;
 
 const fn max(a: Millis, b: Millis) -> Millis {
-    if a > b {
-        a
-    } else {
-        b
-    }
+    if a > b { a } else { b }
 }
 
 /// The longest [`ClientTunnel`] takes to connect or fail: STUN beside the PC's record in two
@@ -124,7 +132,8 @@ struct Path {
 /// This device's record on its way into the DHT, and how long punching may go on.
 struct Publication {
     stored: mpsc::Receiver<usize>,
-    /// How many DHT nodes took the record, once the put returned.
+    /// How many DHT nodes took the record's copies (bucketed and legacy), once the puts
+    /// returned; zero only when neither copy was stored anywhere.
     confirmed: Option<usize>,
     /// The record's time, also its DHT sequence number.
     time: u64,
@@ -149,26 +158,31 @@ impl Publication {
     }
 }
 
-/// Looks the PC's record up on a thread of its own, in this window and the previous one. The
-/// answer is None when there is none, or when the thread could not start.
+/// Looks the PC's record up on a thread of its own, concurrently across bucketed and legacy keys
+/// in this window and the previous one. Cancels remaining lookups once a current-window record
+/// answers. The answer is None when there is none, or when the thread could not start.
 fn look_up(node: &Node, keys: &Keys) -> mpsc::Receiver<Option<Record>> {
     let (sender, receiver) = mpsc::channel();
     let (node, keys) = (node.clone(), keys.clone());
     let _ = thread::Builder::new()
         .name("internet play lookup".into())
         .spawn(move || {
-            let window = record::window(unix_now());
-            let mut found = None;
-            for window in [window, window.saturating_sub(1)] {
-                if node.is_stopped() {
-                    break;
-                }
-                let (item, _) = node.get(&keys.public(Role::Host), &keys.salt(Role::Host, window));
-                found = item.and_then(|item| Record::from_item(&keys, Role::Host, window, &item));
-                if found.is_some() {
-                    break;
-                }
-            }
+            let queries = keys.lookup_queries(Role::Host, unix_now(), false);
+            let targets: Vec<(&[u8; 32], &[u8])> = queries
+                .iter()
+                .map(|(_, public, salt)| (public, salt.as_slice()))
+                .collect();
+            let current_window = queries[0].0;
+            let found = node
+                .get_concurrent(
+                    &targets,
+                    None,
+                    |index, item| Record::from_item(&keys, Role::Host, queries[index].0, &item),
+                    |index, _| queries[index].0 == current_window,
+                )
+                .into_iter()
+                .flatten()
+                .next();
             let _ = sender.send(found);
         });
     receiver
@@ -224,9 +238,7 @@ impl ClientTunnel {
             && let Some(tunnel) = self.shared.tunnel.lock().unwrap().as_ref()
             && let State::Closed(reason) = tunnel.state()
         {
-            return Status::Failed(format!(
-                "the connection over the internet ended: {reason}"
-            ));
+            return Status::Failed(format!("the connection over the internet ended: {reason}"));
         }
         status
     }
@@ -276,7 +288,7 @@ impl ClientTunnel {
     }
 
     fn connect(&self, config: ClientConfig) -> Result<(), String> {
-        let node = Node::bind(any_ipv4(), config.bootstrap.clone())
+        let node = Node::bind(any_dual_stack(), config.bootstrap.clone())
             .map_err(|error| format!("no UDP socket for the internet path: {error}"))?;
         *self.shared.node.lock().unwrap() = Some(node.clone());
         let keys = Keys::new(config.secret);
@@ -288,11 +300,17 @@ impl ClientTunnel {
         // session, replaces it.
         let known = match config.known.as_ref().and_then(Target::known) {
             Some(target) => {
+                if self.stopped() {
+                    return Ok(());
+                }
                 Some(self.open_path_retrying(&node, &keys, client_session, local, target)?)
             }
             None => None,
         };
 
+        if self.stopped() {
+            return Ok(());
+        }
         let answers = node.stun(&config.stun_servers);
         let mut own: Vec<SocketAddr> = Vec::new();
         for answer in &answers {
@@ -375,6 +393,9 @@ impl ClientTunnel {
                 )?
             }
         };
+        if self.stopped() {
+            return Ok(());
+        }
         let mut publication = self.publish(&node, &keys, &path, client_session, nat, &own, 0);
 
         let mut closed_reason = None;
@@ -559,8 +580,15 @@ impl ClientTunnel {
         let _ = thread::Builder::new()
             .name("internet play publish".into())
             .spawn(move || {
-                let item = record.item(&keys, record::window(record.time), crate::crypto::random());
-                let _ = sender.send(node.put(&item));
+                let [bucketed, legacy] =
+                    record.items(&keys, record::window(record.time), crate::crypto::random());
+                // Dual-publish compat: a host that has not upgraded looks up only the legacy
+                // static name, so the same record goes out under it concurrently too. Neither put
+                // stands in the other's way; the count sent back totals both, so it is zero only
+                // when neither copy was stored anywhere.
+                let (bucketed_stored, legacy_stored) = node.put_both(&bucketed, &legacy);
+                let stored = bucketed_stored + legacy_stored;
+                let _ = sender.send(stored);
             });
         Publication {
             stored,

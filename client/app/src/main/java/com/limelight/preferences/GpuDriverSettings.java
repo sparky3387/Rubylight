@@ -35,6 +35,10 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
+/**
+ * Settings activity for importing, selecting, and removing custom Vulkan GPU driver packages
+ * stored in {@link GpuDriverStore}.
+ */
 public class GpuDriverSettings extends NightjarActivity {
     /** A TV lays out Settings' screens at {@link com.limelight.ui.AppTheme#TV_COMPACT_PERCENT} of the interface size. */
     @Override
@@ -58,7 +62,6 @@ public class GpuDriverSettings extends NightjarActivity {
         work = new ViewModelProvider(this).get(DriverWork.class);
         work.busy.observe(this, ignored -> refresh());
         work.message.observe(this, ignored -> refresh());
-        refresh();
         UiHelper.notifyNewRootView(this);
         View root = findViewById(android.R.id.content);
         View content = findViewById(R.id.gpu_driver_root);

@@ -390,12 +390,14 @@ mod tests {
                 x: 0,
                 y: 0,
                 primary: Some(true),
+                clone_of: None,
             },
             ProposedPosition {
                 device_id: "mon2".into(),
                 x: -1920,
                 y: 180,
                 primary: Some(false),
+                clone_of: None,
             },
         ];
 
@@ -435,12 +437,14 @@ mod tests {
                 x: 0,
                 y: 0,
                 primary: Some(true),
+                clone_of: None,
             },
             ProposedPosition {
                 device_id: "mon2".into(),
                 x: 1000,
                 y: 0,
                 primary: Some(false),
+                clone_of: None,
             },
         ];
         assert!(
@@ -485,6 +489,58 @@ mod tests {
         assert!(remembered.get());
         assert_eq!(reply["status"], true);
         assert_eq!(reply["saved_client_placements"], 1);
+    }
+
+    #[test]
+    fn arrange_accepts_a_kept_clone_group() {
+        let f = Fixture::new();
+        // mon1 and its clone share today's rectangle; mon2 sits beside them.
+        let current = vec![
+            test_node("mon1", 0, 0, 1920, 1080, true),
+            test_node("montwin", 0, 0, 1920, 1080, false),
+            test_node("mon2", 1920, 0, 1920, 1080, false),
+        ];
+        let proposed = vec![
+            ProposedPosition {
+                device_id: "mon1".into(),
+                x: 0,
+                y: 0,
+                primary: Some(true),
+                clone_of: None,
+            },
+            ProposedPosition {
+                device_id: "montwin".into(),
+                x: 0,
+                y: 0,
+                primary: Some(false),
+                clone_of: Some("mon1".into()),
+            },
+            ProposedPosition {
+                device_id: "mon2".into(),
+                x: 1920,
+                y: 0,
+                primary: Some(false),
+                clone_of: None,
+            },
+        ];
+        let applied = std::cell::Cell::new(false);
+        let reply = arrange_displays_with(
+            &f.host,
+            &proposed,
+            false,
+            || Ok(current.clone()),
+            |_| {
+                applied.set(true);
+                Ok((json!([]), ()))
+            },
+            |_, _| Ok(0),
+        )
+        .unwrap();
+        assert!(
+            applied.get(),
+            "a kept clone group must reach apply_positions"
+        );
+        assert_eq!(reply["status"], true);
     }
 
     #[test]

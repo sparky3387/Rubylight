@@ -13,25 +13,46 @@ const until = async (condition, ms = 10000) => { for (const end = Date.now() + m
 
 test('leftovers of a killed run are stopped by path and port, and nothing else', async () => {
   const hostDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rl-leftover-'));
+  const siblingDir = `${hostDir}-sibling`;
   const port = 48599;
   const idle = '-e', forever = 'setInterval(() => {}, 1000)';
+  let host, server, bystander, sibling;
   try {
     // A stand-in test host (any exe in the staging directory), a stand-in browser client server on
-    // the harness's port, and a bystander in another directory.
+    // the harness's port, a bystander in another directory, and a sibling-prefix directory.
+    fs.mkdirSync(siblingDir);
     fs.copyFileSync(process.execPath, path.join(hostDir, 'butterpollo.exe'));
-    const host = spawn(path.join(hostDir, 'butterpollo.exe'), [idle, forever], {stdio: 'ignore'});
-    const server = spawn(process.execPath, [idle, `require('net').createServer().listen(${port}, '127.0.0.1'); ${forever}`], {stdio: 'ignore'});
-    const bystander = spawn(process.execPath, [idle, forever], {stdio: 'ignore'});
+    fs.copyFileSync(process.execPath, path.join(siblingDir, 'butterpollo.exe'));
+    host = spawn(path.join(hostDir, 'butterpollo.exe'), [idle, forever], {stdio: 'ignore'});
+    server = spawn(process.execPath, [idle, `require('net').createServer().listen(${port}, '127.0.0.1'); ${forever}`], {stdio: 'ignore'});
+    bystander = spawn(process.execPath, [idle, forever], {stdio: 'ignore'});
+    sibling = spawn(path.join(siblingDir, 'butterpollo.exe'), [idle, forever], {stdio: 'ignore'});
     await support.waitForPort(port);
-    assert(alive(host.pid) && alive(server.pid) && alive(bystander.pid));
-    const killed = support.killLeftovers({hostDir, toneExe: path.join(hostDir, 'webrtc_tone.exe'), webPort: port});
+    assert(alive(host.pid) && alive(server.pid) && alive(bystander.pid) && alive(sibling.pid));
+    const killed = support.killLeftovers({hostDir: `${hostDir}\\`, toneExe: path.join(hostDir, 'webrtc_tone.exe'), webPort: port});
     assert(killed.includes('butterpollo.exe') && killed.includes(`port ${port}`), killed.join());
     assert(await until(() => !alive(host.pid) && !alive(server.pid)), 'the leftovers are still running');
     assert(alive(bystander.pid), 'a process outside the staging directory was stopped');
-    bystander.kill();
+    assert(alive(sibling.pid), 'a sibling directory sharing a path prefix was stopped');
   } finally {
+    for (const proc of [host, server, bystander, sibling]) {
+      if (proc?.pid && alive(proc.pid)) proc.kill();
+    }
     fs.rmSync(hostDir, {recursive: true, force: true});
+    fs.rmSync(siblingDir, {recursive: true, force: true});
   }
+});
+
+test('killLeftoversScript strips trailing slashes and anchors directory prefix match', () => {
+  const script = support.killLeftoversScript({
+    hostDir: 'C:\\tests\\webrtc-host\\\\',
+    toneExe: 'C:\\tests\\webrtc-host\\webrtc_tone.exe',
+    webPort: 48599,
+  });
+  assert(script.includes("$hostDir = 'C:\\tests\\webrtc-host';"), script);
+  assert(script.includes("StartsWith($hostDir + '\\',"), script);
+  assert(script.includes('-LocalPort 48599 -State Listen'), script);
+  assert.throws(() => support.killLeftoversScript({hostDir: 'C:\\tests\\host', toneExe: 't.exe', webPort: 'bad'}), RangeError);
 });
 
 test('a directory that only shares a prefix with the served one is outside it', () => {
@@ -87,4 +108,22 @@ test('the probe splits each glass-to-glass sample at the frame arrival', () => {
   // A browser without receiveTime leaves the split empty, which the comparison refuses.
   probe.g2g.length = 0; probe.g2g.push({ms: 20, wait: undefined});
   assert.equal(probe.g2gSummary().arrival_median_ms, null);
+});
+
+test('hostLog slices by byte offset rather than UTF-16 code units', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'rl-hostlog-'));
+  const log = path.join(dir, 'butterpollo.log');
+  try {
+    const prefix = 'INFO — café 🚀 initial\n';
+    const tail = 'INFO WebRTC input summary count=7\n';
+    fs.writeFileSync(log, prefix + tail, 'utf8');
+    const byteOffset = Buffer.byteLength(prefix, 'utf8');
+    assert.notEqual(byteOffset, prefix.length);
+    const sliced = support.hostLog(log, byteOffset);
+    assert.equal(sliced.text, tail);
+    assert.deepEqual(sliced.inputs, [{count: 7}]);
+    assert.equal(support.hostLog(log).text, prefix + tail);
+  } finally {
+    fs.rmSync(dir, {recursive: true, force: true});
+  }
 });

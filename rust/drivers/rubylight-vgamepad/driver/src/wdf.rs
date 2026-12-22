@@ -43,8 +43,9 @@ impl Request {
         };
     }
 
-    /// Read the input buffer up to `cap` bytes, returning `(bytes, total_input_len)`.
-    pub fn input_bytes(&self, cap: usize) -> Result<(Vec<u8>, usize), NTSTATUS> {
+    /// Borrow the request's input buffer without allocating, invoking `f` with the raw input
+    /// slice while `self` remains uncompleted.
+    pub fn with_input_bytes<R>(&self, f: impl FnOnce(&[u8]) -> R) -> Result<R, NTSTATUS> {
         let mut mem: WDFMEMORY = core::ptr::null_mut();
         // SAFETY: `self.0` is the live callback request; `mem` receives the input handle.
         let st = unsafe {
@@ -58,13 +59,14 @@ impl Request {
         let ptr = unsafe { call_unsafe_wdf_function_binding!(WdfMemoryGetBuffer, mem, &mut len) }
             .cast_const()
             .cast::<u8>();
-        if ptr.is_null() {
-            return Ok((Vec::new(), 0));
-        }
-        let take = len.min(cap);
-        // SAFETY: `ptr` points to `len` readable bytes while `self.0` stays uncompleted.
-        let bytes = unsafe { core::slice::from_raw_parts(ptr, take) }.to_vec();
-        Ok((bytes, len))
+        let slice = if ptr.is_null() || len == 0 {
+            &[][..]
+        } else {
+            // SAFETY: `ptr` points to `len` readable bytes owned by the framework while `self.0`
+            // stays uncompleted (prevented by `&self` vs `complete(self)`).
+            unsafe { core::slice::from_raw_parts(ptr, len) }
+        };
+        Ok(f(slice))
     }
 
     /// Verify that the request's output buffer can hold at least `min_len` bytes.

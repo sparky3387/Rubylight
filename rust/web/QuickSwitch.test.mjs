@@ -31,7 +31,7 @@ const labels = (groups, id) => groups.find((group) => group.id === id)?.entries.
 test('with nothing typed it offers the everyday pages and the actions', () => {
   const groups = results('  ', found);
   assert.deepEqual(titles(groups), ['Pages', 'Actions']);
-  assert.deepEqual(labels(groups, 'pages'), ['Home', 'Games', 'Devices', 'Settings', 'Help']);
+  assert.deepEqual(labels(groups, 'pages'), ['Home', 'Games', 'Workstations', 'Devices', 'Settings', 'Help']);
   assert.deepEqual(labels(groups, 'actions'), ['Pair a device', 'Sync games now', 'Restart Rubylight', 'Download support bundle']);
   assert.equal(ACTIONS.find((entry) => entry.label === 'Pair a device').href, '/devices?pair=qr');
 });
@@ -142,11 +142,12 @@ test('the switcher is a combobox over a listbox, its first result marked, on the
   const out = render(QuickSwitcher, { props: { open: true } }).body;
   assert.match(out, /<dialog/);
   assert.match(out, /role="combobox"/);
+  assert.doesNotMatch(out, /aria-activedescendant=/);
   assert.match(out, /aria-label="Search games, devices, settings and actions"/);
   assert.match(out, /aria-autocomplete="list"/);
   assert.match(out, /role="listbox"/);
-  // Five pages, six host actions and four diagnostics (QuickSwitch70.test.mjs has the palette's own tests).
-  assert.equal((out.match(/role="option"/g) ?? []).length, 15);
+  // Six pages, six host actions and four diagnostics (QuickSwitch70.test.mjs has the palette's own tests).
+  assert.equal((out.match(/role="option"/g) ?? []).length, 16);
   assert.equal((out.match(/aria-selected="true"/g) ?? []).length, 1);
   assert.match(out, /role="status"/);
 });
@@ -160,7 +161,7 @@ test('the shell mounts the switcher behind Ctrl+K or ⌘K and a Search button, a
   assert.match(app, /if \(!switcherOpen && document\.querySelector\('dialog\[open\]'\)\) return;/);
   // Page changes fade, the shell stays put, a cover morphs. Nothing taller than the window
   // carries a name: Firefox snapshots it as a cut-off slice that shrinks and jumps back.
-  assert.match(app, /::view-transition-new\(root\)\) \{\s*animation: var\(--duration-slow\)/);
+  assert.match(app, /::view-transition-new\(root\)\) \{\s*animation: var\(--duration-fast\)/);
   assert.match(app, /\.side \{\s*view-transition-name: shell;/);
   assert.doesNotMatch(app, /view-transition-name: page;/);
   assert.match(app, /::view-transition-group\(game-cover\)/);

@@ -12,10 +12,12 @@ fn each_queued_frame_carries_its_pictures_claim_and_repeats_carry_none() {
         Claim {
             key: at,
             presented: at,
+            detected: at,
             acquired: at,
             published: at,
             claimed: at,
             submitted: at,
+            ready: at,
         }
     };
     let mut claims = Claims::default();
@@ -48,7 +50,7 @@ fn each_queued_frame_carries_its_pictures_claim_and_repeats_carry_none() {
         }
         assert_eq!(seen, [Some(claim(1)), None, Some(claim(2))]);
         let mut claims = producer.join().unwrap();
-        assert_eq!(claims.take(Some(claim(2).key)), None);
+        assert_eq!(claims.take(Some(claim(2).key), None), None);
     });
 }
 
@@ -64,6 +66,7 @@ fn a_keyframe_waiting_for_the_sender_also_blocks_the_next_claim() {
             latency: Duration::ZERO,
             processing_started: now,
             skipped: 0,
+            dvr_discontinuity: false,
             claim: None,
             slice_blocks: 0,
         }),
@@ -71,14 +74,18 @@ fn a_keyframe_waiting_for_the_sender_also_blocks_the_next_claim() {
         sending_keyframe: false,
         ready: None,
         transmitting: false,
+        transmitting_frame: None,
         transmitting_keyframe: false,
         transmitting_remaining: None,
         recovery_lead: None,
         recycled: Vec::new(),
         streaming: false,
         whole_open: false,
+        whole_open_frame: None,
         next_wire_frame: 1,
         skipped: 0,
+        dvr_discontinuity: false,
+        wake_idle: false,
         error: None,
     };
     assert_eq!(state.backlog().unwrap(), 1);
@@ -146,6 +153,7 @@ fn recovery_progress_opens_one_slot_without_changing_order_or_skipping_a_frame()
         state.sending = false;
         state.sending_keyframe = false;
         state.transmitting = true;
+        state.transmitting_frame = Some(1);
         state.transmitting_keyframe = true;
     }
     let lead = Some(Duration::from_millis(4));
@@ -205,6 +213,7 @@ fn recovery_progress_wakes_capacity_wait_before_the_keyframe_finishes() {
         state.sending = false;
         state.sending_keyframe = false;
         state.transmitting = true;
+        state.transmitting_frame = Some(1);
         state.transmitting_keyframe = true;
     }
     thread::scope(|scope| {
@@ -651,7 +660,7 @@ fn finish_on_drop_wakes_blocked_enqueue_when_transport_panics() {
     let make_prepared = || {
         let now = Instant::now();
         Prepared {
-            blocks: InlineBlocks::new(),
+            blocks: PreparedBlocks::Blocks(InlineBlocks::new()),
             counts: InlineBlocks::new(),
             layout: InlineBlocks::new(),
             packetizer: packetizer(None),
@@ -683,9 +692,13 @@ fn finish_on_drop_wakes_blocked_enqueue_when_transport_panics() {
     };
     let slot = Arc::new(Slot {
         state: Mutex::new(empty_state()),
+        recovery_lead_nanos: AtomicU64::new(slot::NO_RECOVERY_LEAD),
+        slabs: SlabPool::default(),
         changed: Condvar::new(),
         ready_changed: Condvar::new(),
+        ready_signal: butterpollo_win_graphics::timing::Signal::new().unwrap(),
         stop: AtomicBool::new(false),
+        stop_signal: butterpollo_win_graphics::timing::Signal::new().unwrap(),
         stream_id: "panic-transport".into(),
     });
     // Fill the single prepared slot so the next `enqueue` blocks on `ready_changed`.

@@ -1,6 +1,6 @@
 //! Installer download, range resumption, staging folder security, and cleanup.
 
-use super::{Installer, busy, client_with, held_for_others, now, supported};
+use super::{Installer, busy, client_with, now, supported};
 use crate::state::Shared;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::AsyncWriteExt;
 
@@ -61,14 +61,22 @@ pub(super) fn verify(size: u64, digest: &str, candidate: &Installer) -> Result<(
 }
 
 pub(super) async fn download(h: &Shared, id: &str, candidate: &Installer) -> Result<PathBuf> {
-    check_recovery(&h.directory)?;
-    // No record names a backup still to be restored.
-    remove_legacy_downloads(&h.directory.join("updates"));
-    // A transfer of the same installer that paused or broke off goes on where it stopped.
-    let kept = h.updates.lock().unwrap()["partial"].take();
-    let path = match resumable(&kept, candidate) {
-        Some(path) => path,
-        None => prepare_download(&install_folder()?, id)?.join("setup.exe"),
+    let path = {
+        let h = h.clone();
+        let id = id.to_owned();
+        let candidate = candidate.clone();
+        tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+            check_recovery(&h.directory)?;
+            // No record names a backup still to be restored.
+            remove_legacy_downloads(&h.directory.join("updates"));
+            // A transfer of the same installer that paused or broke off goes on where it stopped.
+            let kept = h.updates.lock().unwrap()["partial"].take();
+            match resumable(&kept, &candidate) {
+                Some(path) => Ok(path),
+                None => Ok(prepare_download(&install_folder()?, &id)?.join("setup.exe")),
+            }
+        })
+        .await??
     };
     let directory = path
         .parent()
@@ -76,18 +84,28 @@ pub(super) async fn download(h: &Shared, id: &str, candidate: &Installer) -> Res
         .to_path_buf();
     let result = transfer(h, id, candidate, &path).await;
     if let Err(error) = &result {
-        let mut state = h.updates.lock().unwrap();
-        // Not a cancelled download, nor an installer refused for its release.
-        if state["download_id"] == id && !error.is::<InstallerRejected>() {
-            state["partial"] = json!({
-                "path": path,
-                "url": candidate.url,
-                "size": candidate.size,
-                "digest": candidate.digest,
+        let keep_partial = !error.is::<InstallerRejected>()
+            && tokio::fs::metadata(&path).await.is_ok_and(|metadata| {
+                metadata.is_file() && metadata.len() > 0 && metadata.len() < candidate.size
             });
-        } else {
-            drop(state);
-            remove_download(&directory);
+        let should_remove = {
+            let mut state = h.updates.lock().unwrap();
+            // Not a cancelled download, an installer refused for its release,
+            // or a file that was removed, never created, or already full size.
+            if state["download_id"] == id && keep_partial {
+                state["partial"] = json!({
+                    "path": path,
+                    "url": candidate.url,
+                    "size": candidate.size,
+                    "digest": candidate.digest,
+                });
+                false
+            } else {
+                true
+            }
+        };
+        if should_remove {
+            let _ = tokio::task::spawn_blocking(move || remove_download(&directory)).await;
         }
     }
     result
@@ -284,30 +302,82 @@ pub(super) fn stale_transactions(names: &[String]) -> Vec<&str> {
     dated.into_iter().skip(2).map(|(_, name)| name).collect()
 }
 
+const PROGRESS_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+const PROGRESS_CHECK_BYTES: u64 = 512 * 1024;
+
+fn should_flush_progress(elapsed: Duration, delta_bytes: u64) -> bool {
+    delta_bytes >= PROGRESS_CHECK_BYTES || elapsed >= PROGRESS_CHECK_INTERVAL
+}
+
+/// Reads update control flags and optionally updates `downloaded_bytes` under a single
+/// `h.updates` lock acquisition, releasing it before checking host-busy state.
+fn poll_download_control(
+    h: &Shared,
+    id: &str,
+    check_cancel: bool,
+    downloaded_bytes: Option<u64>,
+) -> (bool, Option<String>, bool) {
+    let mut state = h.updates.lock().unwrap();
+    if let Some(bytes) = downloaded_bytes {
+        state["downloaded_bytes"] = json!(bytes);
+    }
+    let now = state["now"] == true;
+    let held_by = (now
+        && matches!(
+            state["phase"].as_str(),
+            Some("waiting" | "downloading" | "ready")
+        ))
+    .then(|| state["now_by"].as_str().map(str::to_owned))
+    .flatten();
+    let cancelled = check_cancel && state["download_id"] != id;
+    (now, held_by, cancelled)
+}
+
+fn ensure_download_active(
+    h: &Shared,
+    id: &str,
+    check_cancel: bool,
+    downloaded_bytes: Option<u64>,
+) -> Result<()> {
+    let (now, held_by, cancelled) = poll_download_control(h, id, check_cancel, downloaded_bytes);
+    if cancelled {
+        bail!("Download cancelled");
+    }
+    let held_other = held_by.as_deref().is_some_and(|by| {
+        crate::power_action::streaming(h, Some(by)).is_some() || h.workstation_busy()
+    });
+    if (!now && busy(h)) || held_other {
+        return Err(DownloadPaused.into());
+    }
+    Ok(())
+}
+
 pub(super) async fn transfer(
     h: &Shared,
     id: &str,
     candidate: &Installer,
     path: &std::path::Path,
 ) -> Result<PathBuf> {
+    let client = client_with(None)?;
+    transfer_with(h, id, candidate, path, &client).await
+}
+
+async fn transfer_with(
+    h: &Shared,
+    id: &str,
+    candidate: &Installer,
+    path: &std::path::Path,
+    client: &reqwest::Client,
+) -> Result<PathBuf> {
     // A download for "Install now" carries on beside the stream, but not beside
     // another device's when a device asked.
-    let paused = || {
-        // Its own statement: the updates lock is free again before
-        // `held_for_others` takes it.
-        let now = h.updates.lock().unwrap()["now"] == true;
-        (busy(h) && !now) || held_for_others(h).is_some()
-    };
-    if paused() {
-        return Err(DownloadPaused.into());
-    }
+    ensure_download_active(h, id, false, None)?;
     // What a paused or broken-off transfer of this installer left (`download` checked it is
     // the same installer): asked for from there on.
     let kept = match tokio::fs::metadata(path).await {
         Ok(metadata) if metadata.len() < candidate.size => metadata.len(),
         _ => 0,
     };
-    let client = client_with(None)?;
     let mut request = client.get(&candidate.url);
     if kept > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={kept}-"));
@@ -350,21 +420,22 @@ pub(super) async fn transfer(
         (0, Sha256::new())
     };
     h.updates.lock().unwrap()["downloaded_bytes"] = json!(size);
+    let mut last_flush = Instant::now();
+    let mut last_flushed_size = size;
     while let Some(chunk) = idle(response.chunk()).await?? {
-        if paused() {
-            return Err(DownloadPaused.into());
-        }
-        if h.updates.lock().unwrap()["download_id"] != id {
-            bail!("Download cancelled");
-        }
         size += chunk.len() as u64;
         if size > candidate.size {
             return Err(InstallerRejected("Installer exceeds its advertised size").into());
         }
         file.write_all(&chunk).await?;
         hash.update(&chunk);
-        h.updates.lock().unwrap()["downloaded_bytes"] = json!(size);
+        if should_flush_progress(last_flush.elapsed(), size.saturating_sub(last_flushed_size)) {
+            ensure_download_active(h, id, true, Some(size))?;
+            last_flush = Instant::now();
+            last_flushed_size = size;
+        }
     }
+    ensure_download_active(h, id, true, Some(size))?;
     file.sync_all().await?;
     drop(file);
     arrived(size, candidate)?;
@@ -429,3 +500,100 @@ impl std::fmt::Display for InstallerRejected {
     }
 }
 impl std::error::Error for InstallerRejected {}
+
+#[cfg(test)]
+mod hsc23_tests {
+    use super::*;
+    use crate::state::test_support::Fixture;
+
+    #[test]
+    fn progress_flush_throttles_by_time_or_bytes_and_poll_control_coalesces_checks() {
+        assert!(!should_flush_progress(
+            Duration::from_millis(249),
+            PROGRESS_CHECK_BYTES - 1
+        ));
+        assert!(should_flush_progress(Duration::from_millis(250), 1024));
+        assert!(should_flush_progress(
+            Duration::from_millis(1),
+            PROGRESS_CHECK_BYTES
+        ));
+
+        let f = Fixture::new();
+        *f.host.updates.lock().unwrap() = json!({
+            "phase": "downloading",
+            "download_id": "dl-1",
+            "now": true,
+            "now_by": "phone",
+            "downloaded_bytes": 0
+        });
+        assert!(ensure_download_active(&f.host, "dl-1", true, Some(4096)).is_ok());
+        assert_eq!(f.host.updates.lock().unwrap()["downloaded_bytes"], 4096);
+
+        let err = ensure_download_active(&f.host, "dl-other", true, Some(8192)).unwrap_err();
+        assert!(err.to_string().contains("Download cancelled"));
+
+        // Work busy pauses a device-initiated Install now download too, while cancellation
+        // still wins over DownloadPaused when both apply.
+        f.host.work_setup.set_busy_for_test(true);
+        let paused = ensure_download_active(&f.host, "dl-1", true, None).unwrap_err();
+        assert!(paused.is::<DownloadPaused>());
+        let cancelled = ensure_download_active(&f.host, "dl-other", true, None).unwrap_err();
+        assert!(cancelled.to_string().contains("Download cancelled"));
+        f.host.work_setup.set_busy_for_test(false);
+    }
+
+    #[tokio::test]
+    async fn transfer_flushes_final_bytes_across_chunked_http_stream() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let payload = vec![b'x'; 8 * 1024];
+        let digest = hex::encode(Sha256::digest(&payload));
+        let body_bytes = payload.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = [0u8; 1024];
+                let _ = stream.read(&mut req).await;
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body_bytes.len()
+                );
+                stream.write_all(header.as_bytes()).await.unwrap();
+                for chunk in body_bytes.chunks(1024) {
+                    stream.write_all(chunk).await.unwrap();
+                    stream.flush().await.unwrap();
+                }
+            }
+        });
+
+        let f = Fixture::new();
+        *f.host.updates.lock().unwrap() = json!({
+            "phase": "downloading",
+            "download_id": "dl-chunked",
+            "downloaded_bytes": 0
+        });
+        let candidate = Installer {
+            version: "9.9.9".into(),
+            url: format!("http://{addr}/setup.exe"),
+            digest,
+            size: payload.len() as u64,
+        };
+        let dest = f.host.directory.join("setup.exe");
+        let saved = transfer_with(
+            &f.host,
+            "dl-chunked",
+            &candidate,
+            &dest,
+            &reqwest::Client::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved, dest);
+        assert_eq!(
+            f.host.updates.lock().unwrap()["downloaded_bytes"],
+            payload.len() as u64
+        );
+        let _ = server.await;
+    }
+}

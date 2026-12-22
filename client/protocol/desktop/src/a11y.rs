@@ -44,7 +44,11 @@ struct Actions {
 
 impl ActionHandler for Actions {
     fn do_action(&mut self, request: ActionRequest) {
-        self.shared.actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(request);
+        self.shared
+            .actions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(request);
         (self.wake)();
     }
 }
@@ -108,13 +112,23 @@ impl Accessibility {
     /// adapter must be in place before the first WM_GETOBJECT).
     pub fn attach(window: *mut SDL_Window, wake: Waker) -> Result<Self, String> {
         let shared = Arc::new(Shared::default());
-        let activation = Activation { shared: shared.clone(), wake: wake.clone() };
-        let actions = Actions { shared: shared.clone(), wake };
+        let activation = Activation {
+            shared: shared.clone(),
+            wake: wake.clone(),
+        };
+        let actions = Actions {
+            shared: shared.clone(),
+            wake,
+        };
         #[cfg(windows)]
         {
             // SAFETY: a live window; the property is SDL's HWND for it.
             let hwnd = unsafe {
-                SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_WIN32_HWND_POINTER, std::ptr::null_mut())
+                SDL_GetPointerProperty(
+                    SDL_GetWindowProperties(window),
+                    SDL_PROP_WINDOW_WIN32_HWND_POINTER,
+                    std::ptr::null_mut(),
+                )
             };
             if hwnd.is_null() {
                 return Err(format!("the window has no HWND: {}", crate::sdl::error()));
@@ -123,32 +137,59 @@ impl Accessibility {
             if unsafe { SDL_GetWindowFlags(window) } & SDL_WINDOW_HIDDEN == 0 {
                 return Err("the window is already shown".into());
             }
-            let adapter = accesskit_windows::SubclassingAdapter::new(windows::Win32::Foundation::HWND(hwnd), activation, actions);
-            Ok(Self { shared, switch: Switch::default(), adapter })
+            let adapter = accesskit_windows::SubclassingAdapter::new(
+                windows::Win32::Foundation::HWND(hwnd),
+                activation,
+                actions,
+            );
+            Ok(Self {
+                shared,
+                switch: Switch::default(),
+                adapter,
+            })
         }
         #[cfg(target_os = "macos")]
         {
             // SDL owns this NSWindow and its content view. The adapter retains the view.
             let cocoa = unsafe {
-                SDL_GetPointerProperty(SDL_GetWindowProperties(window), SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, std::ptr::null_mut())
+                SDL_GetPointerProperty(
+                    SDL_GetWindowProperties(window),
+                    SDL_PROP_WINDOW_COCOA_WINDOW_POINTER,
+                    std::ptr::null_mut(),
+                )
             };
             if cocoa.is_null() {
                 return Err("SDL has no Cocoa window for VoiceOver".into());
             }
-            let adapter = unsafe { accesskit_macos::SubclassingAdapter::for_window(cocoa, activation, actions) };
-            Ok(Self { shared, switch: Switch::default(), adapter })
+            let adapter = unsafe {
+                accesskit_macos::SubclassingAdapter::for_window(cocoa, activation, actions)
+            };
+            Ok(Self {
+                shared,
+                switch: Switch::default(),
+                adapter,
+            })
         }
         #[cfg(target_os = "linux")]
         {
             let _ = window;
-            let deactivation = Deactivation { shared: shared.clone() };
+            let deactivation = Deactivation {
+                shared: shared.clone(),
+            };
             let adapter = accesskit_unix::Adapter::new(activation, actions, deactivation);
-            Ok(Self { shared, switch: Switch::default(), adapter })
+            Ok(Self {
+                shared,
+                switch: Switch::default(),
+                adapter,
+            })
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = (window, activation, actions);
-            Ok(Self { shared, switch: Switch::default() })
+            Ok(Self {
+                shared,
+                switch: Switch::default(),
+            })
         }
     }
 
@@ -163,8 +204,18 @@ impl Accessibility {
             Some(false) => ctx.disable_accesskit(),
             None => {}
         }
-        let requests = std::mem::take(&mut *self.shared.actions.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
-        events.extend(requests.into_iter().map(egui::Event::AccessKitActionRequest));
+        let requests = std::mem::take(
+            &mut *self
+                .shared
+                .actions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        events.extend(
+            requests
+                .into_iter()
+                .map(egui::Event::AccessKitActionRequest),
+        );
     }
 
     /// After an egui pass: the tree it built goes to the screen reader.
@@ -190,13 +241,20 @@ impl Accessibility {
                 SDL_GetWindowSizeInPixels(window, &mut w, &mut h);
                 SDL_GetWindowBordersSize(window, &mut top, &mut left, &mut bottom, &mut right);
             }
-            let rect = |x0: i32, y0: i32, x1: i32, y1: i32| egui::accesskit::Rect::new(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
+            let rect = |x0: i32, y0: i32, x1: i32, y1: i32| {
+                egui::accesskit::Rect::new(
+                    f64::from(x0),
+                    f64::from(y0),
+                    f64::from(x1),
+                    f64::from(y1),
+                )
+            };
             let inner = rect(x, y, x + w, y + h);
             let outer = rect(x - left, y - top, x + w + right, y + h + bottom);
             self.adapter.set_root_window_bounds(outer, inner);
             self.adapter.update_if_active(|| update.clone());
         }
-        #[cfg(target_os = "ios")]
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
         {
             let _ = (window, update);
         }
@@ -210,7 +268,7 @@ impl Accessibility {
         if let Some(events) = self.adapter.update_view_focus_state(focused) {
             events.raise();
         }
-        #[cfg(any(windows, target_os = "ios"))]
+        #[cfg(any(windows, target_os = "ios", target_os = "tvos"))]
         let _ = focused;
     }
 }
@@ -223,16 +281,44 @@ mod tests {
     fn the_tree_is_built_only_for_a_reader_and_never_for_a_bare_stream() {
         let mut switch = Switch::default();
         assert_eq!(switch.pass(false, false, true), None, "no reader: no tree");
-        assert_eq!(switch.pass(true, false, true), Some(true), "a reader asks: the launcher's tree");
-        assert_eq!(switch.pass(false, false, true), None, "built every pass meanwhile");
-        assert_eq!(switch.pass(false, false, false), Some(false), "a stream without its menu builds none");
+        assert_eq!(
+            switch.pass(true, false, true),
+            Some(true),
+            "a reader asks: the launcher's tree"
+        );
+        assert_eq!(
+            switch.pass(false, false, true),
+            None,
+            "built every pass meanwhile"
+        );
+        assert_eq!(
+            switch.pass(false, false, false),
+            Some(false),
+            "a stream without its menu builds none"
+        );
         assert_eq!(switch.pass(false, false, false), None);
-        assert_eq!(switch.pass(false, false, true), Some(true), "its menu opens: the tree again");
+        assert_eq!(
+            switch.pass(false, false, true),
+            Some(true),
+            "its menu opens: the tree again"
+        );
         switch.no_reader();
-        assert_eq!(switch.pass(false, false, true), Some(false), "the adapter had no reader: off");
-        assert_eq!(switch.pass(false, false, true), None, "until one asks again");
+        assert_eq!(
+            switch.pass(false, false, true),
+            Some(false),
+            "the adapter had no reader: off"
+        );
+        assert_eq!(
+            switch.pass(false, false, true),
+            None,
+            "until one asks again"
+        );
         assert_eq!(switch.pass(true, false, true), Some(true));
-        assert_eq!(switch.pass(false, true, true), Some(false), "the last reader went away (AT-SPI)");
+        assert_eq!(
+            switch.pass(false, true, true),
+            Some(false),
+            "the last reader went away (AT-SPI)"
+        );
     }
 
     /// What building the tree costs one egui pass of a stream-menu-sized UI. Run with
@@ -263,7 +349,11 @@ mod tests {
             for _ in 0..1000 {
                 pass(&ctx);
             }
-            println!("accesskit {}: {:.1} µs a pass", if on { "on" } else { "off" }, start.elapsed().as_secs_f64() * 1e3);
+            println!(
+                "accesskit {}: {:.1} µs a pass",
+                if on { "on" } else { "off" },
+                start.elapsed().as_secs_f64() * 1e3
+            );
         }
     }
 }

@@ -131,7 +131,9 @@ async fn a_launch_a_wake_and_a_tray_action_wake_the_idle_loop() {
     assert!(woken(&wake, none).await);
     // A tray click is handed on, then wakes it.
     let (tray, clicks) = std::sync::mpsc::channel();
-    let actions = forward_actions(clicks, wake.clone());
+    let actions = forward_actions(clicks, wake.clone(), &f.host);
+    // The local emergency action bypasses the gaming queue, even on a host without Work.
+    tray.send(Action::DisconnectWork).unwrap();
     tray.send(Action::Open).unwrap();
     assert!(woken(&wake, Duration::from_secs(5)).await);
     assert!(matches!(actions.try_recv(), Ok(Action::Open)));
@@ -645,4 +647,259 @@ fn tray_live_bitrate_adjusts_active_stream_and_is_idle_when_no_stream_runs() {
     let capped = apply_tray_bitrate(&f.host, TrayBitrateChange::Delta(100_000)).unwrap();
     assert_eq!(capped.current_kbps, 100_000);
     assert_eq!(session.bitrate.load(Ordering::Acquire), 100_000);
+}
+
+#[test]
+fn display_recovery_retry_skips_session_check_while_backed_off_or_idle() {
+    let mut retry = DisplayRecoveryRetry::default();
+    let t0 = Instant::now();
+
+    assert!(!retry.needs_session_check(t0, false, true));
+    assert!(!retry.needs_session_check(t0, true, false));
+    assert!(retry.needs_session_check(t0, true, true));
+
+    // After launching and receiving an error, backoff suppresses session checks until `next_at`.
+    retry.poll(
+        t0,
+        true,
+        true,
+        || true,
+        |_, result| {
+            *result.lock().unwrap() = Some(Err("transient".into()));
+        },
+    );
+    retry.drain_result(t0);
+    let due = retry.due(true).unwrap();
+    assert!(!retry.needs_session_check(due - Duration::from_millis(1), true, true));
+    assert!(retry.needs_session_check(due, true, true));
+
+    retry.reset();
+    assert_eq!(retry.due(true), None);
+    assert!(retry.needs_session_check(t0, true, true));
+}
+
+#[test]
+fn prechecked_adopted_throttles_to_one_hz_and_exited_prechecked_skips_syscalls_under_lock() {
+    let f = Fixture::new();
+    let folder = f.host.directory.join("game");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Settings.ini"), "pc").unwrap();
+    let app: butterpollo_session::state::App = serde_json::from_value(serde_json::json!({
+        "name": "Game",
+        "uuid": "adopted-precheck-1",
+        "game-settings-files": ["%GameDir%\\Settings.ini"],
+    }))
+    .unwrap();
+    let args = std::collections::HashMap::from([("clientUuid".to_owned(), "owner".to_owned())]);
+    let environment = std::collections::BTreeMap::from([(
+        "GAMEDIR".to_owned(),
+        folder.to_string_lossy().into_owned(),
+    )]);
+    let mut swap = crate::game_settings::launching(&f.host, &app, &args, &environment)
+        .unwrap()
+        .expect("app lists a game settings file");
+    swap.released();
+    let mut adopted = crate::process::RunningApp::adopted(
+        &app,
+        "owner".into(),
+        std::collections::BTreeMap::from([(999_999_999, 42)]),
+        swap,
+    );
+    // Immediately after creation, < 1s elapsed -> precheck_adopted throttles cleanly.
+    assert!(adopted.precheck_adopted().is_none());
+    assert!(!adopted.exited_prechecked(None, None, None).unwrap());
+    assert!(!adopted.exited_prechecked(None, None, Some(true)).unwrap());
+    assert!(adopted.exited_prechecked(None, None, Some(false)).unwrap());
+
+    // While throttled, `application_finished_with` waits 1s after adoption without blocking.
+    *f.host.current_app.lock().unwrap() = Some(adopted);
+    assert!(
+        application_finished_with(&f.host, || Ok(Vec::new()), |_| None).is_none(),
+        "throttled adopted check waits 1s after adoption"
+    );
+}
+
+#[test]
+fn deferred_limiter_polls_once_per_second_only_when_pending_and_not_running() {
+    let mut watcher = DeferredLimiter::default();
+    let t0 = Instant::now();
+    let mut spawns = 0usize;
+
+    // Idle when nothing is pending.
+    watcher.poll_with(t0, false, |_| spawns += 1);
+    assert_eq!(spawns, 0);
+
+    // First pending poll runs immediately, then throttles for CHECK_INTERVAL.
+    watcher.poll_with(t0, true, |_| spawns += 1);
+    assert_eq!(spawns, 1);
+    watcher.poll_with(
+        t0 + DeferredLimiter::CHECK_INTERVAL - Duration::from_millis(1),
+        true,
+        |_| spawns += 1,
+    );
+    assert_eq!(spawns, 1);
+
+    // While an attempt is already in flight, skip even past CHECK_INTERVAL.
+    watcher.active.store(true, Ordering::Release);
+    watcher.poll_with(t0 + DeferredLimiter::CHECK_INTERVAL, true, |_| spawns += 1);
+    assert_eq!(spawns, 1);
+    watcher.active.store(false, Ordering::Release);
+
+    // Once free and interval elapsed, poll again.
+    watcher.poll_with(t0 + DeferredLimiter::CHECK_INTERVAL, true, |_| spawns += 1);
+    assert_eq!(spawns, 2);
+
+    // Clearing pending resets the cadence so a later deferral runs immediately.
+    watcher.poll_with(t0 + DeferredLimiter::CHECK_INTERVAL, false, |_| spawns += 1);
+    watcher.poll_with(t0 + DeferredLimiter::CHECK_INTERVAL, true, |_| spawns += 1);
+    assert_eq!(spawns, 3);
+}
+
+#[test]
+fn refresh_limiter_warnings_evaluates_each_session_policy_including_remote_monitors_and_pending() {
+    use butterpollo_media_policy::framegen::{Policy, Rate};
+
+    let f = Fixture::new();
+    let owner = f.session(f.client(u32::MAX), Role::Stream);
+    let monitor = f.session(f.client(u32::MAX), Role::RemoteMonitor);
+    let input = f.session(f.client(u32::MAX), Role::InputOnly);
+    let pending = f.launch(f.client(u32::MAX), Role::Stream);
+
+    let cfg = butterpollo_config::config::Config::default();
+    let policy_120 = Policy::resolve(&cfg, Rate(120_000), true, "none", false).unwrap();
+    let policy_60 = Policy::resolve(&cfg, Rate(60_000), true, "none", false).unwrap();
+
+    *owner.launch.limiter_policy.lock().unwrap() = Some(policy_120.clone());
+    *monitor.launch.limiter_policy.lock().unwrap() = Some(policy_60.clone());
+    *pending.limiter_policy.lock().unwrap() = Some(policy_60.clone());
+
+    let pending_for_start = pending.clone();
+    let pending_id = pending.id.clone();
+    let pending_warnings = pending.warnings.clone();
+    owner.launch.warnings.set("display_limiter", "stale owner");
+    monitor
+        .launch
+        .warnings
+        .set("display_limiter", "stale monitor");
+    input
+        .launch
+        .warnings
+        .set("display_limiter", "untouched input");
+    pending_warnings.set("display_limiter", "stale pending");
+    {
+        let mut sessions = f.host.sessions.lock().unwrap();
+        sessions.active.insert("owner".into(), owner.clone());
+        sessions.active.insert("monitor".into(), monitor.clone());
+        sessions.active.insert("input".into(), input.clone());
+        sessions.pending.insert(pending_id, pending);
+    }
+
+    // Owner applied a 120 fps cap: owner clears its warning, while a 60 fps remote monitor
+    // and 60 fps pending launch each receive their own cap-mismatch warning.
+    refresh_limiter_warnings_with(&f.host, |policy, _| {
+        (policy.rate != Rate(120_000)).then(|| {
+            "Another stream owns the frame limiter at 120 fps; this session did not apply its requested cap."
+                .to_owned()
+        })
+    });
+    assert!(
+        owner
+            .launch
+            .warnings
+            .snapshot()
+            .iter()
+            .all(|w| w.code != "display_limiter")
+    );
+    assert!(
+        monitor
+            .launch
+            .warnings
+            .snapshot()
+            .iter()
+            .any(|w| w.code == "display_limiter" && w.message.contains("120 fps"))
+    );
+    assert!(
+        pending_warnings
+            .snapshot()
+            .iter()
+            .any(|w| w.code == "display_limiter" && w.message.contains("120 fps"))
+    );
+    assert!(
+        input
+            .launch
+            .warnings
+            .snapshot()
+            .iter()
+            .any(|w| w.code == "display_limiter" && w.message == "untouched input")
+    );
+
+    // Warning recorded on the pending launch survives activation into an active session.
+    let active = f
+        .host
+        .sessions
+        .lock()
+        .unwrap()
+        .start(pending_for_start, Default::default())
+        .unwrap();
+    assert!(
+        active
+            .launch
+            .warnings
+            .snapshot()
+            .iter()
+            .any(|w| w.code == "display_limiter" && w.message.contains("120 fps"))
+    );
+}
+
+#[test]
+fn refresh_limiter_warnings_clears_transient_mismatch_after_retarget_completes() {
+    use butterpollo_media_policy::framegen::{Policy, Rate};
+
+    let f = Fixture::new();
+    let owner = f.session(f.client(u32::MAX), Role::Stream);
+    let cfg = butterpollo_config::config::Config::default();
+    let policy_60 = Policy::resolve(&cfg, Rate(60_000), true, "none", false).unwrap();
+
+    // Live 120 -> 60 fps reconfigure updated `limiter_policy` while deferred sign-in was
+    // finishing 120 fps.
+    *owner.launch.limiter_policy.lock().unwrap() = Some(policy_60);
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .active
+        .insert("owner".into(), owner.clone());
+
+    // 1. Deferred sign-in completes at 120 fps and refreshes against the new 60 fps policy,
+    //    temporarily recording a mismatch warning.
+    refresh_limiter_warnings_with(&f.host, |policy, _| {
+        (policy.rate != Rate(120_000)).then(|| {
+            "Another stream owns the frame limiter at 120 fps; this session did not apply its requested cap."
+                .to_owned()
+        })
+    });
+    assert!(
+        owner
+            .launch
+            .warnings
+            .snapshot()
+            .iter()
+            .any(|w| w.code == "display_limiter" && w.message.contains("120 fps"))
+    );
+
+    // 2. Queued retarget applies 60 fps and refreshes warnings via `on_done`, clearing it.
+    refresh_limiter_warnings_with(&f.host, |policy, _| {
+        (policy.rate != Rate(60_000)).then(|| {
+            "Another stream owns the frame limiter at 60 fps; this session did not apply its requested cap."
+                .to_owned()
+        })
+    });
+    assert!(
+        owner
+            .launch
+            .warnings
+            .snapshot()
+            .iter()
+            .all(|w| w.code != "display_limiter")
+    );
 }

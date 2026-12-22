@@ -455,4 +455,35 @@ public class HomeSetupCardTest {
     public void onATvUpFromTheFirstRowReachesTheCloseButton() {
         upFromTheFirstRowReachesTheCloseButton();
     }
+
+    /** AAU-29: NightjarApplication startup checks paired PCs asynchronously off the UI thread while offer waits cleanly. */
+    @Test
+    public void applicationStartupRunsSetupCardCheckOffMainThread() throws Exception {
+        ComputerDetails paired = new ComputerDetails();
+        paired.uuid = "tower";
+        paired.name = "Tower";
+        paired.serverCert = com.limelight.nativeapi.NativeApiFixtures.certificate();
+        com.limelight.computers.ComputerDatabaseManager database = new com.limelight.computers.ComputerDatabaseManager(context);
+        try {
+            database.updateComputer(paired);
+        } finally {
+            database.close();
+        }
+        try {
+            android.os.StrictMode.ThreadPolicy oldPolicy = android.os.StrictMode.getThreadPolicy();
+            android.os.StrictMode.setThreadPolicy(new android.os.StrictMode.ThreadPolicy.Builder()
+                    .detectDiskReads().detectDiskWrites().penaltyDeath().build());
+            try {
+                com.limelight.console.SetupCard.atStartAsync(context);
+            } finally {
+                android.os.StrictMode.setThreadPolicy(oldPolicy);
+            }
+            SetupCard.awaitStartForTest();
+            SetupCard.offer(context, "tower", 0);
+            assertNull("already-paired PC never triggers first-pairing card", SetupCard.host(context));
+        } finally {
+            context.deleteDatabase("computers4.db");
+            for (String name : context.databaseList()) context.deleteDatabase(name);
+        }
+    }
 }

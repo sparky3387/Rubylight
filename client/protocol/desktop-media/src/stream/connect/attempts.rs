@@ -38,7 +38,9 @@ impl Connecting {
                 self.reap_late_result();
                 return false;
             }
-            if let Some(worker) = self.worker.take() && worker.join().is_err() {
+            if let Some(worker) = self.worker.take()
+                && worker.join().is_err()
+            {
                 eprintln!("nightjar: the connect thread panicked");
             }
             joined_worker = true;
@@ -100,7 +102,9 @@ impl Attempts {
     /// The player cancelled the start: the PC list is back now, and the worker, which may be
     /// inside a call that cannot be stopped, ends on its own. True when there was a start to end.
     pub fn cancel(&mut self) -> bool {
-        let Some(connecting) = self.take() else { return false };
+        let Some(connecting) = self.take() else {
+            return false;
+        };
         self.end(connecting);
         true
     }
@@ -114,7 +118,9 @@ impl Attempts {
 
     /// Whether the attempt on the screen has shown no progress for [`CONNECT_TIMEOUT`].
     pub fn overdue(&self, now: Instant) -> bool {
-        self.current.as_ref().is_some_and(|connecting| connecting.overdue(now))
+        self.current
+            .as_ref()
+            .is_some_and(|connecting| connecting.overdue(now))
     }
 
     /// Drops the ending attempts whose workers ended, stopping any stream one made late and
@@ -138,7 +144,10 @@ impl Attempts {
     /// The device holds of every attempt, for the renderer's remake (`App::launch_devices`).
     #[cfg(windows)]
     pub fn devices(&self) -> impl Iterator<Item = &crate::media::DeviceRef> {
-        self.current.iter().chain(self.ending.iter()).map(|attempt| &attempt.plan.device)
+        self.current
+            .iter()
+            .chain(self.ending.iter())
+            .map(|attempt| &attempt.plan.device)
     }
 
     /// Sessions the attempts set aside to stop (a recovery that gave up, a previous session's
@@ -165,8 +174,8 @@ impl Attempts {
 
 #[cfg(test)]
 mod ended_tests {
-    use super::*;
     use super::super::replace_tests::connecting;
+    use super::*;
 
     #[test]
     fn ended_waits_for_worker_to_finish_even_after_result_was_sent() {
@@ -181,11 +190,19 @@ mod ended_tests {
         let mut attempts = Attempts::default();
         attempts.begin(connecting(result, Some(worker)));
         assert!(attempts.cancel());
-        sent_rx.recv_timeout(Duration::from_secs(5)).expect("worker sent result");
+        sent_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker sent result");
 
         // Result arrived, but the worker thread has not exited yet: must stay busy.
-        assert!(!attempts.reap(), "ended() stays false while worker is still running");
-        assert!(attempts.is_busy(), "Attempts::is_busy() must remain true while worker runs");
+        assert!(
+            !attempts.reap(),
+            "ended() stays false while worker is still running"
+        );
+        assert!(
+            attempts.is_busy(),
+            "Attempts::is_busy() must remain true while worker runs"
+        );
 
         // Let the worker finish; once exited, ended() joins it and returns true.
         let _ = release_tx.send(());

@@ -459,7 +459,10 @@ mod tests {
 
     fn key_press_input(key: Key) -> egui::RawInput {
         egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(452.0, 480.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(452.0, 480.0),
+            )),
             events: vec![egui::Event::Key {
                 key,
                 physical_key: None,
@@ -484,23 +487,43 @@ mod tests {
         run(
             &ctx,
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(452.0, 480.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(452.0, 480.0),
+                )),
                 ..Default::default()
             },
             &mut |ui| {
-                let res = percent_slider(ui, "test-vol", "Game volume", &mut vol, 0..=100, true, true);
+                let res =
+                    percent_slider(ui, "test-vol", "Game volume", &mut vol, 0..=100, true, true);
                 assert_eq!(res, (false, false));
             },
         );
         // Frame 2: single ArrowRight steps 85 -> 90 discretely (not 95).
         run(&ctx, key_press_input(Key::ArrowRight), &mut |ui| {
-            let res = percent_slider(ui, "test-vol", "Game volume", &mut vol, 0..=100, true, false);
+            let res = percent_slider(
+                ui,
+                "test-vol",
+                "Game volume",
+                &mut vol,
+                0..=100,
+                true,
+                false,
+            );
             assert_eq!(res, (false, true));
         });
         assert_eq!(vol, 90);
         // Frame 3: single ArrowLeft steps 90 -> 85 discretely (not 80).
         run(&ctx, key_press_input(Key::ArrowLeft), &mut |ui| {
-            let res = percent_slider(ui, "test-vol", "Game volume", &mut vol, 0..=100, true, false);
+            let res = percent_slider(
+                ui,
+                "test-vol",
+                "Game volume",
+                &mut vol,
+                0..=100,
+                true,
+                false,
+            );
             assert_eq!(res, (false, true));
         });
         assert_eq!(vol, 85);
@@ -510,7 +533,10 @@ mod tests {
         // Frame 1: draw pan slider; Frame 2: Tab focuses the sole slider.
         for input in [
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(452.0, 480.0))),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(452.0, 480.0),
+                )),
                 ..Default::default()
             },
             key_press_input(Key::Tab),

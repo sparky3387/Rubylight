@@ -50,6 +50,11 @@ public class AddComputerInputTest {
             field.setText("pc.local:65536");
             assertNull(input.getError());
             field.onEditorAction(EditorInfo.IME_ACTION_DONE);
+            assertEquals(activity.getString(R.string.add_pc_port_error), input.getError());
+            assertEquals("pc.local:65536", field.getText().toString());
+            field.setText("bad host");
+            assertNull(input.getError());
+            field.onEditorAction(EditorInfo.IME_ACTION_DONE);
             assertEquals(activity.getString(R.string.add_pc_address_error), input.getError());
             LinkedBlockingQueue<?> queue = ReflectionHelpers.getField(activity, "computersToAdd");
             assertTrue(queue.isEmpty());
@@ -76,6 +81,24 @@ public class AddComputerInputTest {
 
     private static Intent fromLink() {
         return new Intent(RuntimeEnvironment.getApplication(), Screen.class).putExtra(AddComputerManually.EXTRA_FROM_LINK, true);
+    }
+
+    @Test public void restoringTheFormKeepsOnlyThePcAddress() {
+        for (String entered : new String[] {"desk.local:47989", LINK, "Pair this PC " + LINK,
+                com.limelight.nvstream.http.InviteLink.PREFIX + "one-time-code"}) {
+            android.os.Bundle state = new android.os.Bundle();
+            try (var controller = Robolectric.buildActivity(Screen.class).setup()) {
+                TextView field = controller.get().findViewById(R.id.hostTextView);
+                field.setText(entered);
+                assertFalse(field.isSaveEnabled());
+                controller.saveInstanceState(state);
+            }
+            try (var restored = Robolectric.buildActivity(Screen.class).setup(state)) {
+                TextView field = restored.get().findViewById(R.id.hostTextView);
+                assertEquals(entered.equals("desk.local:47989") ? entered : "", field.getText().toString());
+                assertTrue(queue(restored.get()).isEmpty());
+            }
+        }
     }
 
     private static LinkedBlockingQueue<?> queue(Screen activity) {

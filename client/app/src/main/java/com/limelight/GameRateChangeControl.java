@@ -456,6 +456,7 @@ final class GameRateChangeControl {
 
     // The PC reports it holds the bitrate down for the network (a limited or floor notice).
     void noteLinkLowered(LinkNoticeStatus status) {
+        if (game.prefConfig != null && game.prefConfig.disableWarnings) return;
         // The overlay shows when its view is visible (GameOverlays.togglePerformanceOverlay).
         boolean overlayShowing = game.performanceOverlayScroll != null
                 && game.performanceOverlayScroll.getVisibility() == android.view.View.VISIBLE;

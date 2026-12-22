@@ -461,7 +461,11 @@ fn parses_trackpads_and_back_grips_with_exact_host_roundtrip() {
     assert!(sample.pads[0].touching);
     assert!(sample.pads[1].touching);
     // Roundtrip against `rust/core/input-policy/src/steam_deck.rs::pad_axis`.
-    let pad_axis = |v: f32| ((v.clamp(0.0, 1.0) - 0.5) * 65536.0).round().clamp(-32768.0, 32767.0) as i16;
+    let pad_axis = |v: f32| {
+        ((v.clamp(0.0, 1.0) - 0.5) * 65536.0)
+            .round()
+            .clamp(-32768.0, 32767.0) as i16
+    };
     assert_eq!(pad_axis(sample.pads[0].x), -16384);
     assert_eq!(pad_axis(1.0 - sample.pads[0].y), -16384);
     assert_eq!((sample.pads[0].pressure * 32767.0).round() as u16, 16383);
@@ -522,7 +526,10 @@ fn host_requested_automatic_mode_emits_motion_trackpads_and_back_grips() {
     let third = shared
         .prepare_hid(&moved, 8_000, &mut ag, &mut gg, &mut tracker)
         .unwrap();
-    assert!(third.touches[1].is_none(), "unchanged touch omits redundant MOVE");
+    assert!(
+        third.touches[1].is_none(),
+        "unchanged touch omits redundant MOVE"
+    );
 
     // `touchpad_as_mouse` suppresses raw trackpad touches (cancelling active) and right-pad click,
     // while keeping motion and back grips active.
@@ -593,7 +600,10 @@ fn on_demand_attach_keeps_xbox_arrival_and_clears_on_reset() {
         }));
         assert!(pads.pads[0].has_deck_imu());
         pads.refresh_deck_imu();
-        assert!(pads.pads[0].has_deck_imu(), "host-requested DeckImu stays attached");
+        assert!(
+            pads.pads[0].has_deck_imu(),
+            "host-requested DeckImu stays attached"
+        );
         pads.set_motion(0, motion_type::GYRO, 250, None);
         assert_eq!(pads.pads[0].motion_rates[1].get(), 250);
 
@@ -603,7 +613,10 @@ fn on_demand_attach_keeps_xbox_arrival_and_clears_on_reset() {
             .unwrap()
             .shared
             .update_extra_buttons(button::PADDLE2);
-        assert_eq!(pads.pads[0].report().buttons & button::PADDLE2, button::PADDLE2);
+        assert_eq!(
+            pads.pads[0].report().buttons & button::PADDLE2,
+            button::PADDLE2
+        );
 
         pads.reset();
         assert!(
@@ -636,7 +649,12 @@ fn extra_buttons_preserve_brief_taps_wake_loop_and_cancel_gen_resets_touches() {
     // Touch cancel generation resets the reader's local DeckTouchTracker cleanly.
     let mut touches = DeckTouchTracker::default();
     let active = [
-        DeckPadTouch { touching: true, x: 0.5, y: 0.5, pressure: 1.0 },
+        DeckPadTouch {
+            touching: true,
+            x: 0.5,
+            y: 0.5,
+            pressure: 1.0,
+        },
         DeckPadTouch::default(),
     ];
     let _ = touches.update(active, true);
@@ -646,4 +664,36 @@ fn extra_buttons_preserve_brief_taps_wake_loop_and_cancel_gen_resets_touches() {
     assert!(imu.shared.sync_touch_cancel(&mut last_gen, &mut touches));
     assert_eq!(touches.active_mask(), 0);
     assert!(!imu.shared.sync_touch_cancel(&mut last_gen, &mut touches));
+}
+
+#[test]
+fn send_hid_if_current_drops_stale_touches_after_cancel_bump() {
+    let shared = DeckImuShared::default();
+    let gen_before = shared.touch_cancel_gen.load(Ordering::Acquire);
+    shared.touch_cancel_gen.fetch_add(1, Ordering::AcqRel);
+    let mut queue = InputQueue::new(&nightjar_core::control::HostCapabilities {
+        app_version: [7, 1, 431, -1],
+        feature_flags: 0x03,
+        ..Default::default()
+    });
+    let hid = ReadyHid {
+        sent_as: 0,
+        accel: Some([0.0, 9.8, 0.0]),
+        gyro: None,
+        touches: [
+            Some(DeckTouchEvent {
+                event: touch_event::DOWN,
+                touchpad: 0,
+                x: 0.5,
+                y: 0.5,
+                pressure: 1.0,
+            }),
+            None,
+        ],
+    };
+    let before = queue.len();
+    assert!(!shared.send_hid_if_current(&mut queue, gen_before, hid, 1));
+    assert_eq!(shared.active_touches.load(Ordering::Acquire), 0);
+    // Only the accel motion packet should be queued (no stale touch DOWN after CANCEL).
+    assert_eq!(queue.len(), before + 1);
 }

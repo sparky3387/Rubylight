@@ -197,11 +197,7 @@ impl Compute {
             let texture: ID3D11Texture2D = device
                 .OpenSharedResource1(HANDLE(handle.as_raw_handle()))
                 .context("opening a D3D12 texture on the capture device")?;
-            {
-                let mut foreign = self.foreign.lock().unwrap();
-                foreign.insert(texture.as_raw() as usize, (texture.clone(), resource));
-                self.has_foreign.store(true, Ordering::Release);
-            }
+            self.insert_foreign(texture.as_raw() as usize, (texture.clone(), resource));
             Ok((texture, handle))
         }
     }
@@ -409,6 +405,9 @@ impl Returns {
             compute_read,
         ))
     }
+    pub(crate) fn is_stuck(&self) -> bool {
+        self.compute.is_stuck()
+    }
     /// Release `mutex` with `key`. When `compute_read` is true, waits for all
     /// compute work submitted so far before releasing; otherwise no compute
     /// work read the texture, so D3D11 releases the mutex without queueing a
@@ -447,10 +446,13 @@ impl Returns {
                     .and_then(|()| self.context.Wait(&self.drained.1, value))
                     .context("order shared texture return after GPU readers")
             },
-            || unsafe {
-                mutex
-                    .ReleaseSync(key)
-                    .context("return shared texture mutex")
+            || {
+                // SAFETY: Caller holds `mutex` and releases it exactly once here.
+                unsafe {
+                    mutex
+                        .ReleaseSync(key)
+                        .context("return shared texture mutex")
+                }
             },
         );
         // SAFETY: The context is live and multithread-protected. Flush an enqueued
@@ -525,6 +527,55 @@ impl Drop for Returns {
 /// Fence waits and signals take no time on the graphics engine, and nothing
 /// blocks the capture thread: blocking it until DWM finished held the frame
 /// from DWM meanwhile and halved the frame rate beside a game.
+/// Above this many remembered source keys, [`Handoff::open`] prunes keys
+/// the adapter-wide `Compute::opened` cache (capacity 16) no longer holds:
+/// at `Handoff` drop those keys need no cleanup because the cache already
+/// released them, so remembering them only grew the set for the session.
+const OPENED_KEYS_PRUNE_BOUND: usize = 32;
+
+/// Drop `remembered` keys absent from `live`; returns how many were dropped.
+fn prune_opened_keys(remembered: &mut HashSet<usize>, live: &HashSet<usize>) -> usize {
+    let before = remembered.len();
+    remembered.retain(|key| live.contains(key));
+    before - remembered.len()
+}
+
+/// Remove `key` from `Handoff`'s per-capture maps (`imported`, `readers`, `opened`).
+fn forget_local_key<I, R>(
+    imported: &mut HashMap<usize, I>,
+    readers: &mut HashMap<usize, R>,
+    opened: &mut HashSet<usize>,
+    key: usize,
+) -> Option<I> {
+    readers.remove(&key);
+    opened.remove(&key);
+    imported.remove(&key)
+}
+
+/// Remove `keys` from `opened`, advance `epoch` when any entry was evicted, and
+/// return the evicted values so COM references drop strictly outside the
+/// `opened` lock and after `epoch` advances.
+fn take_opened_keys<V>(
+    opened: &Mutex<OpenedCache<V>>,
+    epoch: &AtomicU64,
+    keys: &HashSet<usize>,
+) -> Vec<V> {
+    if keys.is_empty() {
+        return Vec::new();
+    }
+    let mut guard = opened.lock().unwrap();
+    let mut evicted = Vec::with_capacity(keys.len().min(guard.len()));
+    for key in keys {
+        if let Some(pair) = guard.remove(key) {
+            evicted.push(pair);
+        }
+    }
+    if !evicted.is_empty() {
+        epoch.fetch_add(1, Ordering::Release);
+    }
+    evicted
+}
+
 pub struct Handoff {
     compute: Arc<Compute>,
     pub(super) queue: ID3D12CommandQueue,
@@ -559,9 +610,11 @@ impl Handoff {
         self.forget_key(texture.as_raw() as usize);
     }
     pub(crate) fn forget_key(&mut self, key: usize) {
-        self.readers.remove(&key);
-        self.opened.remove(&key);
+        let _ = forget_local_key(&mut self.imported, &mut self.readers, &mut self.opened, key);
         self.compute.forget_key(key);
+    }
+    pub(crate) fn is_stuck(&self) -> bool {
+        self.compute.is_stuck()
     }
     pub(crate) fn device_removed(&self) -> Option<crate::device_loss::DeviceLost> {
         crate::device_loss::DeviceLost::d3d12(&self.compute.device)
@@ -595,6 +648,13 @@ impl Handoff {
         if let Some((_, resource)) = self.imported.get(&(texture.as_raw() as usize)) {
             Ok(resource.clone())
         } else {
+            // Prune before inserting this key, so the key about to be
+            // opened is remembered while it lives in `Compute::opened`;
+            // keys the bounded cache already evicted need no drop-time
+            // cleanup (see `OPENED_KEYS_PRUNE_BOUND`).
+            if self.opened.len() > OPENED_KEYS_PRUNE_BOUND {
+                prune_opened_keys(&mut self.opened, &self.compute.opened_keys());
+            }
             self.opened.insert(texture.as_raw() as usize);
             self.compute.open(texture)
         }
@@ -779,14 +839,121 @@ impl Drop for Handoff {
                 work.keep(&d3d12);
             }
         }
-        if !self.opened.is_empty() {
-            let mut opened = self.compute.opened.lock().unwrap();
-            let before = opened.len();
-            opened.retain(|key, _| !self.opened.contains(key));
-            if opened.len() != before {
-                self.compute.cache_epoch.fetch_add(1, Ordering::Release);
-            }
+        for (d3d11, d3d12) in take_opened_keys(
+            &self.compute.opened,
+            &self.compute.cache_epoch,
+            &self.opened,
+        ) {
+            work.keep(&d3d11);
+            work.keep(&d3d12);
         }
         work.finish(&self.compute);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        OPENED_KEYS_PRUNE_BOUND, OpenedCache, forget_local_key, prune_opened_keys, take_opened_keys,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn pruning_remembers_only_keys_still_in_compute_opened_cache() {
+        assert_eq!(OPENED_KEYS_PRUNE_BOUND, 32);
+        let mut remembered: HashSet<usize> = (0..100).collect();
+        let live: HashSet<usize> = [3, 41, 99].into_iter().collect();
+        assert_eq!(prune_opened_keys(&mut remembered, &live), 97);
+        assert_eq!(remembered, live);
+        // Pruning again against the same live set drops nothing.
+        assert_eq!(prune_opened_keys(&mut remembered, &live), 0);
+        assert_eq!(remembered, live);
+    }
+
+    #[test]
+    fn forget_local_key_evicts_imported_readers_and_opened() {
+        let mut imported = HashMap::from([(10usize, "tex10"), (20, "tex20")]);
+        let mut readers = HashMap::from([(10usize, "r10"), (20, "r20")]);
+        let mut opened = HashSet::from([10usize, 20]);
+        assert_eq!(
+            forget_local_key(&mut imported, &mut readers, &mut opened, 10),
+            Some("tex10")
+        );
+        assert!(!imported.contains_key(&10));
+        assert!(!readers.contains_key(&10));
+        assert!(!opened.contains(&10));
+        assert!(imported.contains_key(&20));
+    }
+
+    #[test]
+    fn take_opened_keys_advances_epoch_and_unlocks_before_dropping_entries() {
+        struct DropCheck {
+            opened: Arc<Mutex<OpenedCache<DropCheck>>>,
+            epoch: Arc<AtomicU64>,
+            expected_epoch: Arc<AtomicU64>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl Drop for DropCheck {
+            fn drop(&mut self) {
+                assert!(
+                    self.opened.try_lock().is_ok(),
+                    "COM references must drop outside Compute::opened lock"
+                );
+                assert_eq!(
+                    self.epoch.load(Ordering::Acquire),
+                    self.expected_epoch.load(Ordering::Acquire),
+                    "cache_epoch must advance before COM references drop"
+                );
+                self.drops.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let opened = Arc::new(Mutex::new(OpenedCache::new(16)));
+        let epoch = Arc::new(AtomicU64::new(0));
+        let expected_epoch = Arc::new(AtomicU64::new(1));
+        let drops = Arc::new(AtomicUsize::new(0));
+        {
+            let mut guard = opened.lock().unwrap();
+            let _ = guard.insert_and_evict(
+                1,
+                DropCheck {
+                    opened: opened.clone(),
+                    epoch: epoch.clone(),
+                    expected_epoch: expected_epoch.clone(),
+                    drops: drops.clone(),
+                },
+            );
+            let _ = guard.insert_and_evict(
+                2,
+                DropCheck {
+                    opened: opened.clone(),
+                    epoch: epoch.clone(),
+                    expected_epoch: expected_epoch.clone(),
+                    drops: drops.clone(),
+                },
+            );
+        }
+        let keys = HashSet::from([1usize, 999]);
+        let evicted = take_opened_keys(&opened, &epoch, &keys);
+        assert_eq!(evicted.len(), 1);
+        assert_eq!(epoch.load(Ordering::Acquire), 1);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        drop(evicted);
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+        assert_eq!(opened.lock().unwrap().len(), 1);
+        // Removing missing keys does not bump `cache_epoch`.
+        let missing = HashSet::from([555usize]);
+        assert!(take_opened_keys(&opened, &epoch, &missing).is_empty());
+        assert_eq!(epoch.load(Ordering::Acquire), 1);
+        // Evict remaining entry outside the lock before `opened` drops.
+        expected_epoch.store(2, Ordering::Release);
+        let rest = take_opened_keys(&opened, &epoch, &HashSet::from([2usize]));
+        assert_eq!(rest.len(), 1);
+        drop(rest);
+        assert_eq!(drops.load(Ordering::Relaxed), 2);
     }
 }

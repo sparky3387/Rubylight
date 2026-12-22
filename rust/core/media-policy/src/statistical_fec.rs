@@ -99,7 +99,7 @@ impl PendingEstimate {
 }
 
 /// A loss estimate with its parity tables, for [`StatisticalFec::install`].
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Estimate {
     loss: f64,
     required: Vec<[u8; MAX_BLOCK_SHARDS + 1]>,
@@ -110,7 +110,8 @@ pub struct StatisticalFec {
     maximum: u8,
     fallback: u8,
     minimum_parity: usize,
-    origin: Instant,
+    bucket_start: Instant,
+    bucket_epoch: u64,
     buckets: [Bucket; WINDOW_SECONDS],
     /// Sequence number and arrival of the last accepted report.
     last: Option<(u32, Instant)>,
@@ -136,7 +137,8 @@ impl StatisticalFec {
             maximum,
             fallback,
             minimum_parity,
-            origin: now,
+            bucket_start: now,
+            bucket_epoch: 0,
             buckets: [Bucket::default(); WINDOW_SECONDS],
             last: None,
             resumed: None,
@@ -213,6 +215,7 @@ impl StatisticalFec {
             return Err(Rejected::Implausible);
         }
         let mut gap = false;
+        let was_empty = self.last.is_none();
         if let Some((seq, at)) = self.last {
             let delta = report.seq.wrapping_sub(seq);
             if delta == 0 || delta >= 1 << 31 {
@@ -226,7 +229,23 @@ impl StatisticalFec {
             }
         }
         self.last = Some((report.seq, now));
-        let second = now.saturating_duration_since(self.origin).as_secs();
+        if was_empty || gap {
+            self.bucket_start = now;
+            self.bucket_epoch = 0;
+        } else {
+            let elapsed = now.saturating_duration_since(self.bucket_start);
+            if elapsed >= Duration::from_millis(750) {
+                let steps = (elapsed + Duration::from_millis(250)).as_secs().max(1);
+                self.bucket_epoch = self.bucket_epoch.saturating_add(steps);
+                let next_nominal = self.bucket_start + Duration::from_secs(steps);
+                self.bucket_start = if now >= next_nominal {
+                    next_nominal + (now - next_nominal) / 4
+                } else {
+                    next_nominal - (next_nominal - now) / 4
+                };
+            }
+        }
+        let second = self.bucket_epoch;
         let bucket = &mut self.buckets[second as usize % WINDOW_SECONDS];
         if bucket.second != Some(second) {
             *bucket = Bucket {
@@ -256,6 +275,9 @@ impl StatisticalFec {
             .reduce(f64::max);
         if loss == self.loss {
             self.pending = None;
+            return Ok(None);
+        }
+        if loss.is_some() && loss == self.pending {
             return Ok(None);
         }
         match loss {
@@ -364,20 +386,36 @@ fn required_parity(loss: f64) -> Vec<[u8; MAX_BLOCK_SHARDS + 1]> {
 
 /// P(X > k) for X ~ Binomial(n, p).
 fn tail(n: usize, k: usize, p: f64) -> f64 {
-    if k >= n {
+    if k >= n || p <= 0. || p.is_nan() {
         return 0.;
     }
     if p >= 1. {
         return 1.;
     }
-    let odds = p / (1. - p);
-    let mut term = (1. - p).powi(n as i32);
-    let mut cdf = term;
-    for i in 0..k {
-        term *= (n - i) as f64 / (i + 1) as f64 * odds;
-        cdf += term;
+    let ln_p = p.ln();
+    let ln_q = (1. - p).ln();
+    if p <= 0.5 {
+        let ln_odds = ln_p - ln_q;
+        let mut ln_term = (n as f64) * ln_q;
+        let mut cdf = ln_term.exp();
+        for i in 0..k {
+            ln_term += ((n - i) as f64 / (i + 1) as f64).ln() + ln_odds;
+            cdf += ln_term.exp();
+        }
+        (1. - cdf).clamp(0., 1.)
+    } else {
+        // Complement Y = n - X ~ Binomial(n, 1 - p): P(X > k) = P(Y <= n - k - 1).
+        // Starts from p^n (never underflows for p > 0.5) and sums upper terms directly.
+        let ln_inv_odds = ln_q - ln_p;
+        let mut ln_term = (n as f64) * ln_p;
+        let mut upper = ln_term.exp();
+        let limit = n - k - 1;
+        for j in 0..limit {
+            ln_term += ((n - j) as f64 / (j + 1) as f64).ln() + ln_inv_odds;
+            upper += ln_term.exp();
+        }
+        upper.clamp(0., 1.)
     }
-    (1. - cdf).max(0.)
 }
 
 /// Host-driven adaptive video FEC for stock Moonlight clients (`FecChoice::Host` with
@@ -392,7 +430,7 @@ pub struct HostAdaptiveFec {
     base: usize,
     max: usize,
     current: usize,
-    unrecoverable: std::collections::VecDeque<Instant>,
+    unrecoverable: std::collections::VecDeque<(u32, Instant)>,
     last_step_up: Option<Instant>,
     clean_since: Option<Instant>,
     sent_at_clean: u64,
@@ -434,42 +472,52 @@ impl HostAdaptiveFec {
     }
 
     /// Records a validated `0x5502` unrecoverable frame; returns `Some((old, new))` if FEC stepped up.
-    pub fn on_unrecoverable(&mut self, now: Instant, sent_packets: u64) -> Option<(usize, usize)> {
-        self.clean_since = Some(now);
-        self.sent_at_clean = sent_packets;
-        while self
-            .unrecoverable
-            .front()
-            .is_some_and(|at| now.saturating_duration_since(*at) > Self::WINDOW)
-        {
-            self.unrecoverable.pop_front();
-        }
-        self.unrecoverable.push_back(now);
-        if self.current >= self.max || self.unrecoverable.len() < Self::UNRECOVERABLE_TRIGGER {
+    pub fn on_unrecoverable(
+        &mut self,
+        frame: u32,
+        now: Instant,
+        sent_packets: u64,
+    ) -> Option<(usize, usize)> {
+        self.expire_losses(now);
+        // Reports are per block. Keep frame IDs through a boost so another
+        // block of the frame that triggered it cannot start the next burst.
+        if self.unrecoverable.iter().any(|&(id, _)| id == frame) {
             return None;
         }
-        if self
-            .last_step_up
-            .is_some_and(|at| now.saturating_duration_since(at) < Self::STEP_UP_COOLDOWN)
+        self.clean_since = Some(now);
+        self.sent_at_clean = sent_packets;
+        self.unrecoverable.push_back((frame, now));
+        let &(_, first) = self
+            .unrecoverable
+            .iter()
+            .rev()
+            .nth(Self::UNRECOVERABLE_TRIGGER - 1)?;
+        if self.current >= self.max
+            || self.last_step_up.is_some_and(|at| {
+                first <= at || now.saturating_duration_since(at) < Self::STEP_UP_COOLDOWN
+            })
         {
             return None;
         }
         let old = self.current;
         self.current = (self.current + Self::STEP_UP).min(self.max);
         self.last_step_up = Some(now);
-        self.unrecoverable.clear();
         (self.current != old).then_some((old, self.current))
+    }
+
+    fn expire_losses(&mut self, now: Instant) {
+        while self
+            .unrecoverable
+            .front()
+            .is_some_and(|&(_, at)| now.saturating_duration_since(at) > Self::WINDOW)
+        {
+            self.unrecoverable.pop_front();
+        }
     }
 
     /// Periodic tick: steps boosted FEC back down toward `base` after sustained clean delivery.
     pub fn tick(&mut self, now: Instant, sent_packets: u64) -> Option<(usize, usize)> {
-        while self
-            .unrecoverable
-            .front()
-            .is_some_and(|at| now.saturating_duration_since(*at) > Self::WINDOW)
-        {
-            self.unrecoverable.pop_front();
-        }
+        self.expire_losses(now);
         if self.current <= self.base {
             self.clean_since = None;
             return None;
@@ -478,13 +526,13 @@ impl HostAdaptiveFec {
             self.sent_at_clean = sent_packets;
             now
         });
-        if now.saturating_duration_since(since) < Self::CLEAN_HOLD {
+        if sent_packets < self.sent_at_clean {
+            self.sent_at_clean = sent_packets;
             return None;
         }
-        if sent_packets.saturating_sub(self.sent_at_clean) < Self::CLEAN_MIN_PACKETS {
-            // Static/idle stream: hold current protection until active frames prove clean.
-            self.clean_since = Some(now);
-            self.sent_at_clean = sent_packets;
+        if now.saturating_duration_since(since) < Self::CLEAN_HOLD
+            || sent_packets.saturating_sub(self.sent_at_clean) < Self::CLEAN_MIN_PACKETS
+        {
             return None;
         }
         let old = self.current;
@@ -497,3 +545,82 @@ impl HostAdaptiveFec {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    fn tail_reference(n: usize, k: usize, p: f64) -> f64 {
+        if k >= n || p <= 0. || p.is_nan() {
+            return 0.;
+        }
+        if p >= 1. {
+            return 1.;
+        }
+        if p <= 0.5 {
+            let ln_odds = (p / (1. - p)).ln();
+            let mut ln_term = (n as f64) * (1. - p).ln();
+            let mut cdf = ln_term.exp();
+            for i in 0..k {
+                ln_term += ((n - i) as f64 / (i + 1) as f64).ln() + ln_odds;
+                cdf += ln_term.exp();
+            }
+            (1. - cdf).clamp(0., 1.)
+        } else {
+            let q = 1. - p;
+            let ln_inv_odds = (q / p).ln();
+            let mut ln_term = (n as f64) * p.ln();
+            let mut upper = ln_term.exp();
+            let limit = n - k - 1;
+            for j in 0..limit {
+                ln_term += ((n - j) as f64 / (j + 1) as f64).ln() + ln_inv_odds;
+                upper += ln_term.exp();
+            }
+            upper.clamp(0., 1.)
+        }
+    }
+
+    #[test]
+    fn tail_with_hoisted_logs_matches_reference_within_epsilon() {
+        for p in [0.001, 0.01, 0.05, 0.1, 0.25, 0.5, 0.6, 0.85, 0.99] {
+            for n in [1usize, 10, 50, 120, 255] {
+                for k in [0, n / 4, n / 2, (3 * n) / 4, n.saturating_sub(1), n] {
+                    let actual = tail(n, k, p);
+                    let expected = tail_reference(n, k, p);
+                    assert!(
+                        (actual - expected).abs() <= 1e-12,
+                        "mismatch for n={n}, k={k}, p={p}: actual={actual}, expected={expected}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn observe_short_circuits_duplicate_pending_loss() {
+        let start = Instant::now();
+        let mut fec = StatisticalFec::new(50, 20, 2, start);
+        let r1 = FecReport {
+            seq: 1,
+            interval_ms: 1000,
+            data_shards: 90,
+            parity_shards: 10,
+            missing_shards: 5,
+            ..Default::default()
+        };
+        let r2 = FecReport { seq: 2, ..r1 };
+        let pending = fec
+            .observe(start, &r1)
+            .unwrap()
+            .expect("first loss pending");
+        assert!(
+            fec.observe(start + Duration::from_secs(1), &r2)
+                .unwrap()
+                .is_none(),
+            "same loss already pending must not trigger a duplicate build"
+        );
+        // The original pending estimate must remain installable.
+        fec.install(pending.build());
+        assert_eq!(fec.loss(), Some(0.05));
+    }
+}

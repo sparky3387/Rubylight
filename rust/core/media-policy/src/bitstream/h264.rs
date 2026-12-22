@@ -9,7 +9,9 @@
 //! client skipped since the last IDR, so it writes each later frame_num as if
 //! they had never existed. References name long-term pictures by index and
 //! short-term ones by difference, so the pictures stay as they were.
-use super::rbsp::{Reader, Replacement, Result, Unsupported, assemble, escape, unescape, units};
+use super::rbsp::{Reader, Result, Scratch, Unsupported, splice_into};
+#[cfg(test)]
+use super::rbsp::{escape, unescape, units};
 
 /// RBSP bytes unescaped before looking further: frame_num comes within the
 /// first few.
@@ -20,6 +22,8 @@ pub struct FrameNumbers {
     /// log2_max_frame_num and separate_colour_plane_flag by SPS id.
     sps: Vec<Option<(u32, bool)>>,
     pps: Vec<Option<usize>>,
+    /// Reusable scratch buffers so steady-state slice rewriting allocates nothing.
+    rbsp: Scratch,
 }
 
 impl FrameNumbers {
@@ -27,32 +31,82 @@ impl FrameNumbers {
     /// last IDR that the client's decoder never saw; `None` when nothing in
     /// it changes. An error leaves the stream unrenumberable.
     pub fn rewrite(&mut self, bytes: &[u8], skipped: u64) -> Result<Option<Vec<u8>>> {
-        let mut edits = Vec::new();
-        for (start, end) in units(bytes) {
-            if let Some(nal) = self.unit(&bytes[start..end], skipped)? {
-                edits.push(((start, end), nal));
-            }
-        }
-        Ok((!edits.is_empty()).then(|| assemble(bytes, edits)))
+        let mut output = Vec::new();
+        Ok(self
+            .rewrite_into(bytes, skipped, &mut output)?
+            .then_some(output))
     }
 
-    fn unit(&mut self, nal: &[u8], skipped: u64) -> Result<Option<Replacement>> {
+    /// Parses `bytes` and records the edits needed to lower its frame numbers,
+    /// without assembling an output buffer. Returns `false` when nothing in
+    /// the frame changes (so no output buffer needs to be acquired); when
+    /// `true`, [`apply_planned_into`](Self::apply_planned_into) writes the
+    /// rewritten frame. Parameter sets are always parsed and remembered.
+    pub fn plan_rewrite(&mut self, bytes: &[u8], skipped: u64) -> Result<bool> {
+        self.rbsp.begin(bytes);
+        for index in 0..self.rbsp.nals.len() {
+            let (start, end) = self.rbsp.nals[index];
+            if let Some((head, rest)) = self.unit_into(&bytes[start..end], skipped)? {
+                self.rbsp.push_edit(start, end, head, rest);
+            }
+        }
+        Ok(!self.rbsp.edits.is_empty())
+    }
+
+    /// Assembles the edits planned by [`plan_rewrite`](Self::plan_rewrite)
+    /// into `output`, which is cleared first and keeps its capacity, so a
+    /// pooled buffer takes a frame without a new allocation. `bytes` must be
+    /// the same frame passed to `plan_rewrite`; when nothing was planned,
+    /// `output` is left empty.
+    pub fn apply_planned_into(&mut self, bytes: &[u8], output: &mut Vec<u8>) -> Result<()> {
+        output.clear();
+        if !self.rbsp.edits.is_empty() {
+            self.rbsp.assemble(bytes, output);
+        }
+        Ok(())
+    }
+
+    /// [`rewrite`](Self::rewrite) into `output`, which is cleared first and
+    /// keeps its capacity, so a pooled buffer takes a frame without a new
+    /// allocation. `false` when nothing changes, with `output` left empty.
+    pub fn rewrite_into(
+        &mut self,
+        bytes: &[u8],
+        skipped: u64,
+        output: &mut Vec<u8>,
+    ) -> Result<bool> {
+        output.clear();
+        if !self.plan_rewrite(bytes, skipped)? {
+            return Ok(false);
+        }
+        self.apply_planned_into(bytes, output)?;
+        Ok(true)
+    }
+
+    fn unit_into(
+        &mut self,
+        nal: &[u8],
+        skipped: u64,
+    ) -> Result<Option<(std::ops::Range<usize>, usize)>> {
         if nal.len() < 2 {
             return Ok(None);
         }
         match nal[0] & 31 {
             7 => {
-                let (rbsp, _) = unescape(&nal[1..], usize::MAX);
-                let (id, sps) = sequence_parameter_set(&rbsp)?;
+                self.rbsp.unescape(&nal[1..], usize::MAX);
+                let (id, sps) = sequence_parameter_set(&self.rbsp.rbsp)?;
                 self.sps.resize(self.sps.len().max(id + 1), None);
                 self.sps[id] = Some(sps);
                 Ok(None)
             }
             8 => {
-                let (rbsp, _) = unescape(&nal[1..], PREFIX);
-                let mut reader = Reader::new(&rbsp);
-                let id = reader.ue_max(255, "PPS id")? as usize;
-                let sps = reader.ue_max(31, "SPS id")? as usize;
+                self.rbsp.unescape(&nal[1..], PREFIX);
+                let (id, sps) = {
+                    let mut reader = Reader::new(&self.rbsp.rbsp);
+                    let id = reader.ue_max(255, "PPS id")? as usize;
+                    let sps = reader.ue_max(31, "SPS id")? as usize;
+                    (id, sps)
+                };
                 self.pps.resize(self.pps.len().max(id + 1), None);
                 self.pps[id] = Some(sps);
                 Ok(None)
@@ -64,48 +118,56 @@ impl FrameNumbers {
                 if kind == 5 {
                     return Ok(None);
                 }
-                self.slice(nal, skipped)
+                self.slice_into(nal, skipped)
             }
             2..=4 | 14 | 20 => Err(Unsupported("H.264 data partitions or layers")),
             _ => Ok(None),
         }
     }
 
-    fn slice(&self, nal: &[u8], skipped: u64) -> Result<Option<Replacement>> {
-        let (mut rbsp, mut from) = unescape(&nal[1..], PREFIX);
-        let mut reader = Reader::new(&rbsp);
-        reader.ue()?;
-        reader.ue()?;
-        let pps = reader.ue_max(255, "PPS id")? as usize;
-        let &(bits, separate_colour_plane) = self
-            .pps
-            .get(pps)
-            .copied()
-            .flatten()
-            .and_then(|sps| self.sps.get(sps))
-            .and_then(Option::as_ref)
-            .ok_or(Unsupported("slice before its parameter sets"))?;
+    fn slice_into(
+        &mut self,
+        nal: &[u8],
+        skipped: u64,
+    ) -> Result<Option<(std::ops::Range<usize>, usize)>> {
+        self.rbsp.unescape(&nal[1..], PREFIX);
+        let (bits, at, number) = {
+            let mut reader = Reader::new(&self.rbsp.rbsp);
+            reader.ue()?;
+            reader.ue()?;
+            let pps = reader.ue_max(255, "PPS id")? as usize;
+            let &(bits, separate_colour_plane) = self
+                .pps
+                .get(pps)
+                .copied()
+                .flatten()
+                .and_then(|sps| self.sps.get(sps))
+                .and_then(Option::as_ref)
+                .ok_or(Unsupported("slice before its parameter sets"))?;
+            let period = 1u64 << bits;
+            if skipped.is_multiple_of(period) {
+                return Ok(None);
+            }
+            if separate_colour_plane {
+                reader.skip(2)?;
+            }
+            let at = reader.at;
+            let number = u64::from(reader.bits(bits)?);
+            (bits, at, number)
+        };
         let period = 1u64 << bits;
-        if skipped.is_multiple_of(period) {
-            return Ok(None);
-        }
-        if separate_colour_plane {
-            reader.skip(2)?;
-        }
-        let at = reader.at;
-        let number = u64::from(reader.bits(bits)?);
         let renumbered = (number + period - skipped % period) % period;
         let edit_from = at / 8;
         let edit_to = (at + bits as usize).saturating_sub(1) / 8;
         let edit_len = (edit_to - edit_from + 1).min(8);
         let mut orig_slice = [0u8; 8];
-        orig_slice[..edit_len].copy_from_slice(&rbsp[edit_from..edit_from + edit_len]);
+        orig_slice[..edit_len].copy_from_slice(&self.rbsp.rbsp[edit_from..edit_from + edit_len]);
         for bit in 0..bits as usize {
             let (byte, mask) = ((at + bit) / 8, 0x80u8 >> ((at + bit) % 8));
             if (renumbered >> (bits as usize - 1 - bit)) & 1 == 1 {
-                rbsp[byte] |= mask;
+                self.rbsp.rbsp[byte] |= mask;
             } else {
-                rbsp[byte] &= !mask;
+                self.rbsp.rbsp[byte] &= !mask;
             }
         }
         // Re-escape up to a byte that is non-zero before and after the edit,
@@ -117,25 +179,31 @@ impl FrameNumbers {
                 fallback[idx]
             }
         };
-        let end = match ((at + bits as usize).div_ceil(8)..=rbsp.len())
-            .find(|&end| end > 0 && rbsp[end - 1] != 0 && orig_at(end - 1, &rbsp) != 0)
-        {
+        let seam = |rbsp: &[u8]| -> Option<usize> {
+            ((at + bits as usize).div_ceil(8)..=rbsp.len())
+                .find(|&end| end > 0 && rbsp[end - 1] != 0 && orig_at(end - 1, rbsp) != 0)
+        };
+        let end = match seam(&self.rbsp.rbsp) {
             Some(end) => end,
             None => {
-                let (full, map) = unescape(&nal[1..], usize::MAX);
-                let mut edited = full.clone();
-                edited[..rbsp.len()].copy_from_slice(&rbsp);
-                let end = ((at + bits as usize).div_ceil(8)..=edited.len())
-                    .find(|&end| end > 0 && edited[end - 1] != 0 && full[end - 1] != 0)
-                    .ok_or(Unsupported("H.264 slice of zero bytes"))?;
-                (rbsp, from) = (edited, map);
-                end
+                let prefix_len = self.rbsp.rbsp.len();
+                debug_assert!(prefix_len <= PREFIX);
+                let mut edited_prefix = [0u8; PREFIX];
+                edited_prefix[..prefix_len].copy_from_slice(&self.rbsp.rbsp);
+                self.rbsp.unescape(&nal[1..], usize::MAX);
+                self.rbsp.rbsp[..prefix_len].copy_from_slice(&edited_prefix[..prefix_len]);
+                seam(&self.rbsp.rbsp).ok_or(Unsupported("H.264 slice of zero bytes"))?
             }
         };
-        let mut head = Vec::with_capacity(end + end / 2 + 1);
-        head.push(nal[0]);
-        escape(&rbsp[..end], &mut head);
-        Ok(Some((head, 1 + from[end - 1] + 1)))
+        let (head, rest) = splice_into(
+            nal,
+            1,
+            &self.rbsp.rbsp[..end],
+            &self.rbsp.from,
+            end,
+            &mut self.rbsp.heads,
+        );
+        Ok(Some((head, rest)))
     }
 }
 
@@ -231,5 +299,7 @@ fn sequence_parameter_set(rbsp: &[u8]) -> Result<(usize, (u32, bool))> {
     Ok((sps.id, (sps.log2_max_frame_num, sps.separate_colour_plane)))
 }
 
+#[cfg(test)]
+mod scratch_tests;
 #[cfg(test)]
 mod tests;

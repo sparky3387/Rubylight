@@ -64,6 +64,7 @@ public final class ControlCenterDock extends Dialog implements ControlCenterFram
     private String placement;
     private boolean compact;
     private MaterialButton primary;
+    private CharSequence primaryLabel;
     private Runnable backHandler, onClosed, onClosing;
     private IntPredicate keyHandler;
     private Consumer<String> onSelect;
@@ -190,9 +191,12 @@ public final class ControlCenterDock extends Dialog implements ControlCenterFram
         float r = res.getDimension(sheet ? R.dimen.nj_radius_sheet : R.dimen.nj_radius_panel);
         float[] radii = sheet ? new float[] {r, r, r, r, 0, 0, 0, 0} : new float[] {r, r, r, r, r, r, r, r};
         glass.setRadii(radii);
-        // On low-height handheld windows (< 480dp) and 1080p TVs (444dp inside overscan), tighten outer chrome so 2+ card rows stay visible above the footer.
-        int headerTop = low ? Math.round(6 * density) : television ? Math.round(12 * density) : edge;
-        int headerBottom = low ? Math.round(2 * density) : television ? Math.round(4 * density) : spacing;
+        int headerTop = low ? spacing : television ? Math.round(12 * density) : edge;
+        int headerBottom = low ? 0 : television ? Math.round(4 * density) : spacing;
+        LinearLayout.LayoutParams art = (LinearLayout.LayoutParams) header.cover.getLayoutParams();
+        art.width = low ? Math.round(30 * density) : res.getDimensionPixelSize(R.dimen.stream_menu_cover_width);
+        art.height = low ? Math.round(45 * density) : res.getDimensionPixelSize(R.dimen.stream_menu_cover_height);
+        header.cover.setLayoutParams(art);
         header.header.setPaddingRelative(edge, headerTop, edge, headerBottom);
         tabs.setCompactChrome(low || television, edge, spacing);
         int footerTop = low ? Math.round(4 * density) : television ? Math.round(4 * density) : spacing;
@@ -200,7 +204,7 @@ public final class ControlCenterDock extends Dialog implements ControlCenterFram
         footer.setPadding(edge, footerTop, edge, footerBottom);
         if (sheet) ActionSheetRows.addGrabber(panel, context, spacing);
         panel.addView(column, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
-        markExits();
+        placeActions();
         frame.place(sheet, compact, television, radii, page.scroll());
     }
 
@@ -326,27 +330,43 @@ public final class ControlCenterDock extends Dialog implements ControlCenterFram
         tabs.setCapsShown(shown);
     }
 
-    /**
-     * Pinned footer: Rubylight Ruby Return to stream capsule above smoked obsidian Disconnect and outlined soft-danger Quit game.
-     */
+    /** The exit buttons keep their names even in landscape, where Return to stream becomes a play button. */
     MaterialButton setPrimary(CharSequence label) {
         boolean had = primary != null && primary.hasFocus();
         footer.removeAllViews();
         exits.removeAllViews();
         exitMarks.clear();
+        primaryLabel = label;
         primary = ControlCenterCards.primary(context, label, capsShown ? "B" : null);
         primary.setOnClickListener(view -> dismiss());
-        footer.addView(primary, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT));
-        LinearLayout.LayoutParams under = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT);
-        boolean low = ControlCenterCards.isLowWindow(context, windowHeightDp);
-        under.topMargin = low ? Math.round(4 * context.getResources().getDisplayMetrics().density)
-                : television ? Math.round(6 * context.getResources().getDisplayMetrics().density)
-                : context.getResources().getDimensionPixelSize(R.dimen.control_center_gap);
-        footer.addView(exits, under);
+        footer.addView(primary);
+        footer.addView(exits);
+        placeActions();
         if (had) primary.requestFocus();
         return primary;
+    }
+
+    private void placeActions() {
+        if (primary == null) return;
+        boolean inline = !isSheet() && ControlCenterCards.isLowWindow(context, windowHeightDp);
+        Resources res = context.getResources();
+        int gap = res.getDimensionPixelSize(R.dimen.control_center_gap);
+        int touch = res.getDimensionPixelSize(R.dimen.nj_size_touch_min);
+        int full = LinearLayout.LayoutParams.MATCH_PARENT, wrap = LinearLayout.LayoutParams.WRAP_CONTENT;
+        footer.setOrientation(inline ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        footer.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        footer.setBaselineAligned(false);
+        primary.setText(inline ? null : primaryLabel);
+        ViewCompat.setTooltipText(primary, inline ? primaryLabel : null);
+        primary.setIconPadding(inline ? 0 : gap);
+        int primaryPadH = inline ? 0 : gap * 2;
+        primary.setPaddingRelative(primaryPadH, 0, primaryPadH, 0);
+        primary.setLayoutParams(new LinearLayout.LayoutParams(inline ? touch : full, inline ? touch : wrap));
+        LinearLayout.LayoutParams actions = new LinearLayout.LayoutParams(inline ? 0 : full, wrap, inline ? 1f : 0f);
+        if (inline) actions.setMarginStart(gap);
+        else actions.topMargin = television ? Math.round(6 * res.getDisplayMetrics().density) : gap;
+        exits.setLayoutParams(actions);
+        markExits();
     }
 
     /** A way out under Return to stream; {@code destructive} uses outlined soft-danger styling. */
@@ -516,6 +536,20 @@ public final class ControlCenterDock extends Dialog implements ControlCenterFram
         if (!capsShown) {
             capsShown = true;
             tabs.setCapsShown(true);
+            page.setCapsShown(true);
+            if (primary != null && primaryLabel != null) {
+                primary.setContentDescription(primaryLabel + ", B");
+            }
+            for (int i = 0; i < exits.getChildCount(); i++) {
+                View child = exits.getChildAt(i);
+                if (child instanceof TileGrid.Tile) {
+                    TileGrid.Tile tile = (TileGrid.Tile) child;
+                    tile.setCapShown(true);
+                    if (tile.hotkey() != null && tile.getText() != null) {
+                        tile.setContentDescription(tile.getText() + ", " + tile.hotkey());
+                    }
+                }
+            }
         }
     }
 

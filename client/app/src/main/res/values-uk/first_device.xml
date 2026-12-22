@@ -55,7 +55,6 @@
     <string name="connection_test_failed">Швидкість не виміряно: тест не вдався</string>
     <string name="pair_connection_fix">Підключіться до тієї самої мережі й запустіть на ПК застосунок для трансляції.\nПеревірте брандмауер ПК і спробуйте ще раз.</string>
     <string name="pair_try_again">Спробувати ще раз</string>
-    <string name="discovery_add">Додати ПК вручну</string>
     <string name="discovery_help">Довідка зі сполучення</string>
     <string name="wol_help_title">Налаштування Wake-on-LAN</string>
     <string name="wol_help_text">Пробуджує сплячий ПК із цього пристрою. ПК потрібні увімкнений Wake-on-LAN і дротове підключення до мережі, а цей пристрій має хоча б раз підключитися до нього, поки він не спав.</string>

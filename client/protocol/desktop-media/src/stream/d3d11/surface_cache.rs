@@ -1,14 +1,21 @@
 //! Ring caches for D3D11 4:4:4 surface descriptions and slice shader-resource views.
 
 use std::collections::HashMap;
-use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D::D3D11_SRV_DIMENSION_TEXTURE2DARRAY;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::core::Interface;
 
 use super::surface_view;
 
 const MAX_CACHED_TEXTURES: usize = 32;
+
+fn touch_lru<T>(entries: &mut Vec<T>, pos: usize) {
+    if pos + 1 < entries.len() {
+        let entry = entries.remove(pos);
+        entries.push(entry);
+    }
+}
 
 struct SurfaceFacts {
     key: usize,
@@ -39,8 +46,10 @@ impl SurfaceCache {
         #[cfg(test)] queries: &mut u32,
     ) -> Result<D3D11_TEXTURE2D_DESC, String> {
         let key = source.as_raw() as usize;
-        if let Some(facts) = self.facts.iter().find(|f| f.key == key) {
-            return Ok(facts.desc);
+        if let Some(pos) = self.facts.iter().position(|f| f.key == key) {
+            let desc = self.facts[pos].desc;
+            touch_lru(&mut self.facts, pos);
+            return Ok(desc);
         }
         #[cfg(test)]
         {
@@ -81,8 +90,15 @@ impl SurfaceCache {
         lock: &mut dyn FnMut(&mut dyn FnMut()),
     ) -> Result<ID3D11ShaderResourceView, String> {
         let (view_format, _) = surface_view(format).ok_or("not a 4:4:4 format")?;
-        let pos = match self.views.iter().position(|(texture, _, _)| *texture == key) {
-            Some(pos) => pos,
+        let pos = match self
+            .views
+            .iter()
+            .position(|(texture, _, _)| *texture == key)
+        {
+            Some(pos) => {
+                touch_lru(&mut self.views, pos);
+                self.views.len() - 1
+            }
             None => {
                 if self.views.len() >= MAX_CACHED_TEXTURES {
                     self.views.remove(0);
@@ -124,5 +140,19 @@ impl SurfaceCache {
         let view = made?;
         views.insert((slice, format.0), view.clone());
         Ok(view)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::touch_lru;
+
+    #[test]
+    fn touch_lru_promotes_hit_so_hot_entries_survive_eviction() {
+        let mut ring = vec![10usize, 20, 30];
+        touch_lru(&mut ring, 0);
+        assert_eq!(ring, vec![20, 30, 10]);
+        touch_lru(&mut ring, 2);
+        assert_eq!(ring, vec![20, 30, 10], "MRU entry stays at the tail");
     }
 }

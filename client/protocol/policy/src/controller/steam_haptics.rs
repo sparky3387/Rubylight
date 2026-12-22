@@ -136,16 +136,17 @@ pub fn decode_steam_haptic(report: &[u8]) -> Option<DecodedSteamHaptic> {
             let period = on + off;
             let mag = ((on * 65535) / period) as u16;
             let train_us = repeat.saturating_mul(period);
-            let motor_hold_ms =
-                (train_us / 1000).clamp(u64::from(MIN_MOTOR_HOLD_MS), u64::from(MAX_HOLD_MS))
-                    as u32;
+            let motor_hold_ms = (train_us / 1000)
+                .clamp(u64::from(MIN_MOTOR_HOLD_MS), u64::from(MAX_HOLD_MS))
+                as u32;
             let low = if mask & LEFT != 0 { mag } else { 0 };
             let high = if mask & RIGHT != 0 { mag } else { 0 };
             let amplitude = u16_to_amplitude(mag.max(1));
             let device = if train_us <= DEVICE_SHORT_PULSE_MAX_US {
                 let duration_ms = train_us
                     .div_ceil(1000)
-                    .clamp(u64::from(DEVICE_MIN_PULSE_MS), 80) as u16;
+                    .clamp(u64::from(DEVICE_MIN_PULSE_MS), 80)
+                    as u16;
                 DeviceHapticEvent::Pulse {
                     duration_ms,
                     amplitude,
@@ -476,7 +477,10 @@ mod tests {
         let mut rumble = SteamRumble::default();
         assert_eq!(rumble.apply(&report, now), LEFT | RIGHT);
         assert_eq!(rumble.rumble(now), (0x1234, 0xabcd));
-        assert_eq!(rumble.deadline_ms(now), Some(now + u64::from(RUMBLE_TIMEOUT_MS)));
+        assert_eq!(
+            rumble.deadline_ms(now),
+            Some(now + u64::from(RUMBLE_TIMEOUT_MS))
+        );
         let late = now + u64::from(RUMBLE_TIMEOUT_MS) - 1;
         assert_eq!(rumble.rumble(late), (0x1234, 0xabcd));
         assert_eq!(rumble.rumble(now + u64::from(RUMBLE_TIMEOUT_MS)), (0, 0));
@@ -556,7 +560,10 @@ mod tests {
         rumble.apply(&long_train, now);
         rumble.apply(&short_ui, now);
         assert_eq!(rumble.rumble(now), (16383, u16::MAX));
-        assert_eq!(rumble.deadline_ms(now), Some(now + u64::from(MIN_MOTOR_HOLD_MS)));
+        assert_eq!(
+            rumble.deadline_ms(now),
+            Some(now + u64::from(MIN_MOTOR_HOLD_MS))
+        );
         let stop_left = [0x81, 1, 0x90, 0x01, 0, 0, 0, 0];
         assert_eq!(
             decode_steam_haptic(&stop_left).unwrap().device,
@@ -685,7 +692,10 @@ mod tests {
             vec![(0, u16::MAX, u16::MAX), (1, u16::MAX, u16::MAX)]
         );
         assert_eq!(pads.changes(now), vec![]);
-        assert_eq!(pads.next_deadline_ms(now), Some(now + u64::from(MAX_HOLD_MS)));
+        assert_eq!(
+            pads.next_deadline_ms(now),
+            Some(now + u64::from(MAX_HOLD_MS))
+        );
         pads.retain(1);
         assert_eq!(pads.changes(now), vec![(1, 0, 0)]);
         pads.clear();

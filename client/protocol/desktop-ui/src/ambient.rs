@@ -4,10 +4,10 @@
 //! ghost cover typography. Pure CPU work on small images; `hosts/covers.rs` runs [`bake`] off
 //! the UI thread beside the cover's decode.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use egui::{Color32, ColorImage, Context, Id, TextureHandle, TextureId, TextureOptions};
+use egui::{Color32, ColorImage, Context, Id, TextureId};
 
 use crate::theme::shade;
 use crate::ui::design_tokens as t;
@@ -28,15 +28,18 @@ pub const HERO_SIZE: [usize; 2] = [96, 144];
 /// Separable Gaussian sigma per pass on [`HERO_SIZE`] (two passes give effective sigma ~22.6 px,
 /// kernel support radius 48 px per pass, dissolving cover lettering completely).
 const HERO_BLUR_SIGMA: f32 = 16.0;
-/// Bounded GPU texture ring for hero directional washes per [`Context`].
-const HERO_WASHES_KEPT: usize = 32;
+/// The grid the hero blur is actually computed and kept on: a quarter of [`HERO_SIZE`] per
+/// side, upscaled back when the wash is graded. Sigma scales with the grid, so the apparent
+/// blur radius is unchanged.
+const HERO_QUARTER_SIZE: [usize; 2] = [HERO_SIZE[0] / 4, HERO_SIZE[1] / 4];
 
-/// Worker-computed `HERO_SIZE` thumbnail and pre-blurred hero wash base so cover registration and
-/// hero directional washes avoid cloning full covers or running 97-tap Gaussian passes on the UI
-/// thread.
+/// Keep the thumbnail and a quarter-resolution blur from the cover worker so the UI
+/// can grade the wash for either theme without rerunning the Gaussian passes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PreparedCover {
     thumb: Arc<[[u8; 3]]>,
+    plain_margins: bool,
+    /// Quarter-size (`HERO_SIZE / 4`) double-blurred hero wash base.
     hero_blur: Option<Arc<[[u16; 3]]>>,
 }
 
@@ -48,13 +51,12 @@ impl PreparedCover {
             .iter()
             .map(|c| c.map(|v| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8))
             .collect();
-        let pass1 = gaussian(&small, HERO_SIZE, HERO_BLUR_SIGMA);
-        let pass2 = gaussian(&pass1, HERO_SIZE, HERO_BLUR_SIGMA);
-        let hero_blur: Vec<[u16; 3]> = pass2
+        let hero_blur: Vec<[u16; 3]> = hero_blur_quarter(&small)
             .into_iter()
             .map(|c| c.map(|v| (v * 65535.0 + 0.5).clamp(0.0, 65535.0) as u16))
             .collect();
         Self {
+            plain_margins: plain_margins(&thumb),
             thumb: thumb.into(),
             hero_blur: Some(hero_blur.into()),
         }
@@ -62,23 +64,56 @@ impl PreparedCover {
 
     #[cfg(any(test, feature = "demo-library"))]
     fn thumb_only(cover: &ColorImage) -> Self {
+        let thumb = thumb_bytes(cover);
         Self {
-            thumb: thumb_bytes(cover),
+            plain_margins: plain_margins(&thumb),
+            thumb,
             hero_blur: None,
         }
     }
 
     fn hero_wash(&self, day: bool) -> ColorImage {
         if let Some(blur) = &self.hero_blur {
-            let map_fn: fn([f32; 3]) -> [f32; 3] = if day { grade_day } else { grade };
-            let graded: Vec<[f32; 3]> = blur
+            let quarter: Vec<[f32; 3]> = blur
                 .iter()
-                .map(|c| map_fn(c.map(|v| f32::from(v) / 65535.0)))
+                .map(|c| c.map(|v| f32::from(v) / 65535.0))
+                .collect();
+            let map_fn: fn([f32; 3]) -> [f32; 3] = if day { grade_day } else { grade };
+            let graded: Vec<[f32; 3]> = upscale(&quarter, HERO_QUARTER_SIZE, HERO_SIZE)
+                .into_iter()
+                .map(map_fn)
                 .collect();
             return finish(&graded, HERO_SIZE);
         }
         bake_hero(&thumb_image(&self.thumb), day)
     }
+}
+
+/// Only extend a cover's background if the sides and the bands we would crop
+/// are smooth. Test the existing thumbnail once, off the rendering path.
+fn plain_margins(thumb: &[[u8; 3]]) -> bool {
+    let [w, h] = HERO_SIZE;
+    let smooth = |a: [u8; 3], b: [u8; 3]| a.into_iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8);
+    thumb.iter().enumerate().all(|(i, &color)| {
+        let (x, y) = (i % w, i / w);
+        if (w / 12..w - w / 12).contains(&x) && (h / 8..3 * h / 4).contains(&y) {
+            return true;
+        }
+        (x == 0 || smooth(color, thumb[i - 1])) && (y == 0 || smooth(color, thumb[i - w]))
+    })
+}
+
+/// Desktop and the other generated icon covers are 3:4. Custom posters can
+/// have that shape too, so require known plain margins before stretching them.
+pub(crate) fn is_app_cover(ctx: &Context, texture: &egui::TextureHandle) -> bool {
+    let size = texture.size_vec2();
+    (size.x / size.y - 0.75).abs() < 0.01
+        && cover_cache(ctx)
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_art
+            .get(&texture.id())
+            .is_some_and(|cover| cover.plain_margins)
 }
 
 #[derive(Default)]
@@ -87,9 +122,6 @@ struct CoverThumbs {
     by_art: HashMap<TextureId, Arc<PreparedCover>>,
     /// Squashed `HERO_SIZE` thumbnail (and optional worker-blurred hero wash) by Night ambient `TextureId`.
     by_ambient: HashMap<TextureId, Arc<PreparedCover>>,
-    /// Bounded FIFO cache of uploaded `HERO_SIZE` hero wash GPU textures keyed by `(source_id, day)`.
-    hero_washes: HashMap<(TextureId, bool), TextureHandle>,
-    hero_wash_order: VecDeque<(TextureId, bool)>,
 }
 
 fn cover_cache(ctx: &Context) -> Arc<Mutex<CoverThumbs>> {
@@ -182,24 +214,15 @@ pub fn register_cover(
     register_prepared(ctx, art_id, ambient_id, PreparedCover::thumb_only(cover));
 }
 
-/// Retains only registered cover/ambient thumbnails and cached hero washes in `ctx` whose
-/// `TextureId` satisfies `keep`.
+/// Retains only registered cover/ambient thumbnails in `ctx` whose `TextureId` satisfies `keep`.
 pub fn retain_covers(ctx: &Context, mut keep: impl FnMut(TextureId) -> bool) {
     let cache = cover_cache(ctx);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    let CoverThumbs {
-        by_art,
-        by_ambient,
-        hero_washes,
-        hero_wash_order,
-    } = &mut *guard;
-    by_art.retain(|&id, _| keep(id));
-    by_ambient.retain(|&id, _| keep(id));
-    hero_washes.retain(|&(id, _), _| keep(id));
-    hero_wash_order.retain(|key| hero_washes.contains_key(key));
+    guard.by_art.retain(|&id, _| keep(id));
+    guard.by_ambient.retain(|&id, _| keep(id));
 }
 
-/// Clears all registered cover thumbnails and cached hero wash textures in `ctx` (e.g. on renderer swap).
+/// Clears all registered cover thumbnails in `ctx` (e.g. on renderer swap).
 pub fn clear_covers(ctx: &Context) {
     let cache = cover_cache(ctx);
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -235,38 +258,6 @@ pub fn hero_for(
             .cloned()?
     };
     Some(prepared.hero_wash(day))
-}
-
-/// Returns a bounded-FIFO GPU `TextureHandle` for the blurred hero directional wash in `ctx`.
-pub fn hero_wash_texture(
-    ctx: &Context,
-    name: &str,
-    source_id: TextureId,
-    ambient_id: Option<TextureId>,
-    glow: Option<Color32>,
-    day: bool,
-) -> Option<TextureHandle> {
-    let key = (source_id, day);
-    let cache = cover_cache(ctx);
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(found) = guard.hero_washes.get(&key) {
-            return Some(found.clone());
-        }
-    }
-    let baked = hero_for(ctx, source_id, ambient_id, glow, day)?;
-    let handle = ctx.load_texture(name, baked, TextureOptions::LINEAR);
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    while guard.hero_washes.len() >= HERO_WASHES_KEPT {
-        let Some(old) = guard.hero_wash_order.pop_front() else {
-            guard.hero_washes.clear();
-            break;
-        };
-        guard.hero_washes.remove(&old);
-    }
-    guard.hero_wash_order.push_back(key);
-    guard.hero_washes.insert(key, handle.clone());
-    Some(handle)
 }
 
 fn to_linear(c: f32) -> f32 {
@@ -432,6 +423,79 @@ fn gaussian(pixels: &[[f32; 3]], [w, h]: [usize; 2], sigma: f32) -> Vec<[f32; 3]
     down
 }
 
+/// Block-averages a grid down by `factor` per side. The grid must divide evenly, which the
+/// cover grids here do (`HERO_SIZE` by 4, `SIZE` by 3).
+fn downsample(pixels: &[[f32; 3]], [w, h]: [usize; 2], factor: usize) -> Vec<[f32; 3]> {
+    debug_assert!(w.is_multiple_of(factor) && h.is_multiple_of(factor) && pixels.len() == w * h);
+    let (tw, th) = (w / factor, h / factor);
+    let area = (factor * factor) as f32;
+    let mut out = vec![[0.0f32; 3]; tw * th];
+    for ty in 0..th {
+        for tx in 0..tw {
+            let mut sum = [0.0f32; 3];
+            for dy in 0..factor {
+                for dx in 0..factor {
+                    let c = pixels[(ty * factor + dy) * w + tx * factor + dx];
+                    sum[0] += c[0];
+                    sum[1] += c[1];
+                    sum[2] += c[2];
+                }
+            }
+            out[ty * tw + tx] = sum.map(|v| v / area);
+        }
+    }
+    out
+}
+
+/// Bilinear interpolation at pixel centres, repeating the edge pixels like `gaussian`.
+fn upscale(pixels: &[[f32; 3]], [w, h]: [usize; 2], [tw, th]: [usize; 2]) -> Vec<[f32; 3]> {
+    if w == 0 || h == 0 || pixels.is_empty() {
+        return vec![[0.0f32; 3]; tw * th];
+    }
+    let mut out = vec![[0.0f32; 3]; tw * th];
+    for y in 0..th {
+        let sy = ((y as f32 + 0.5) * h as f32 / th as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(h - 1);
+        let fy = sy - y0 as f32;
+        for x in 0..tw {
+            let sx = ((x as f32 + 0.5) * w as f32 / tw as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(w - 1);
+            let fx = sx - x0 as f32;
+            let top = pixels[y0 * w + x0];
+            let top_right = pixels[y0 * w + x1];
+            let bottom = pixels[y1 * w + x0];
+            let bottom_right = pixels[y1 * w + x1];
+            out[y * tw + x] = std::array::from_fn(|i| {
+                let upper = top[i] + (top_right[i] - top[i]) * fx;
+                let lower = bottom[i] + (bottom_right[i] - bottom[i]) * fx;
+                upper + (lower - upper) * fy
+            });
+        }
+    }
+    out
+}
+
+/// The hero wash's double Gaussian, computed on the quarter grid from a `HERO_SIZE` squash:
+/// same effective sigma, a small fraction of the taps.
+fn hero_blur_quarter(small: &[[f32; 3]]) -> Vec<[f32; 3]> {
+    let quarter = downsample(small, HERO_SIZE, 4);
+    let sigma = HERO_BLUR_SIGMA / 4.0;
+    let pass1 = gaussian(&quarter, HERO_QUARTER_SIZE, sigma);
+    gaussian(&pass1, HERO_QUARTER_SIZE, sigma)
+}
+
+/// The ambient backdrop's Gaussian, computed on a third-size grid and stretched back: sigma
+/// scales with the grid, so the apparent blur is the one `SIZE` always had.
+fn ambient_blurred(cover: &ColorImage) -> Vec<[f32; 3]> {
+    let small = squash(cover);
+    let tiny = downsample(&small, SIZE, 3);
+    let tiny_size = [SIZE[0] / 3, SIZE[1] / 3];
+    let soft = gaussian(&tiny, tiny_size, tiny_size[0] as f32 / 8.0);
+    upscale(&soft, tiny_size, SIZE)
+}
+
 /// To bytes with one level of ordered noise, so wide dark gradients do not band.
 fn finish(pixels: &[[f32; 3]], size: [usize; 2]) -> ColorImage {
     let mut image = ColorImage::filled(size, Color32::BLACK);
@@ -445,18 +509,14 @@ fn finish(pixels: &[[f32; 3]], size: [usize; 2]) -> ColorImage {
 
 /// The Night ambient of a cover: one call per cover, off the UI thread.
 pub fn bake(cover: &ColorImage) -> ColorImage {
-    let small = squash(cover);
-    let soft = gaussian(&small, SIZE, SIZE[0] as f32 / 8.0);
-    let graded: Vec<[f32; 3]> = soft.into_iter().map(grade).collect();
+    let graded: Vec<[f32; 3]> = ambient_blurred(cover).into_iter().map(grade).collect();
     finish(&graded, SIZE)
 }
 
 /// The Day-mode ambient of a cover: lifted pastel Alabaster luminance (`>= 0.56`) with `1.3x`
 /// saturation so dark text reads cleanly with zero muddy grey wash.
 pub fn bake_day(cover: &ColorImage) -> ColorImage {
-    let small = squash(cover);
-    let soft = gaussian(&small, SIZE, SIZE[0] as f32 / 8.0);
-    let graded: Vec<[f32; 3]> = soft.into_iter().map(grade_day).collect();
+    let graded: Vec<[f32; 3]> = ambient_blurred(cover).into_iter().map(grade_day).collect();
     finish(&graded, SIZE)
 }
 
@@ -464,10 +524,9 @@ pub fn bake_day(cover: &ColorImage) -> ColorImage {
 /// or lifted Alabaster Day (`day == true`) so box-art lettering dissolves completely into colour.
 pub fn bake_hero(cover: &ColorImage, day: bool) -> ColorImage {
     let small = squash_to(cover, HERO_SIZE);
-    let pass1 = gaussian(&small, HERO_SIZE, HERO_BLUR_SIGMA);
-    let pass2 = gaussian(&pass1, HERO_SIZE, HERO_BLUR_SIGMA);
+    let blurred = upscale(&hero_blur_quarter(&small), HERO_QUARTER_SIZE, HERO_SIZE);
     let map_fn: fn([f32; 3]) -> [f32; 3] = if day { grade_day } else { grade };
-    let graded: Vec<[f32; 3]> = pass2.into_iter().map(map_fn).collect();
+    let graded: Vec<[f32; 3]> = blurred.into_iter().map(map_fn).collect();
     finish(&graded, HERO_SIZE)
 }
 
@@ -506,11 +565,7 @@ pub fn bake_tile_day(top: Color32, bottom: Color32) -> ColorImage {
     bake_tile_with(top, bottom, grade_day)
 }
 
-fn bake_tile_with(
-    top: Color32,
-    bottom: Color32,
-    grade_fn: fn([f32; 3]) -> [f32; 3],
-) -> ColorImage {
+fn bake_tile_with(top: Color32, bottom: Color32, grade_fn: fn([f32; 3]) -> [f32; 3]) -> ColorImage {
     let [w, h] = SIZE;
     let channel = |c: Color32| [c.r(), c.g(), c.b()].map(|v| f32::from(v) / 255.0);
     let (top, bottom) = (channel(top), channel(bottom));

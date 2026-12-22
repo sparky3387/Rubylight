@@ -65,11 +65,13 @@ pub async fn enroll(
     let action: RelayEnroll = serde_json::from_slice(&body).map_err(|error| {
         Failure::new(ErrorCode::InvalidRequest, format!("Invalid body: {error}."))
     })?;
-    let peer = c.peer;
-    let enrolled =
-        tokio::task::spawn_blocking(move || wake_relay::enroll(&h, &client, peer, action))
-            .await
-            .map_err(|error| Failure::internal("update its wake relays", error))?
-            .map_err(failure)?;
+    let enrolled = tokio::task::spawn_blocking(move || {
+        // Recheck live pairing and Host control right before enrolling.
+        let client = caller(&h, &c)?;
+        require_host_control(&client)?;
+        wake_relay::enroll(&h, &client, c.peer, action).map_err(failure)
+    })
+    .await
+    .map_err(|error| Failure::internal("update its wake relays", error))??;
     Ok(json(StatusCode::OK, &enrolled))
 }

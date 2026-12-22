@@ -23,19 +23,17 @@ use windows::Win32::{
     System::Threading::{CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects},
 };
 
-#[path = "gamepad_thread/losses.rs"]
 mod losses;
-#[path = "gamepad_thread/state.rs"]
 mod state;
-#[path = "gamepad_thread/worker.rs"]
 mod worker;
 
-#[allow(unused_imports)]
-use losses::{Losses, count_refusal, forget_lost, lost_warning, open_driver, reopen_at};
-use state::{AudioQueue, Polling, Queue, Stats, enqueue};
 #[cfg(test)]
-use worker::keep_setup;
+use losses::lost_warning;
+use losses::{Losses, forget_lost, open_driver, reopen_at};
+use state::{AudioQueue, Polling, Queue, Stats, enqueue};
 use worker::run;
+#[cfg(test)]
+use worker::{keep_setup, prune_recovery_memory};
 
 /// How often feedback is polled and the back button emulated while a pad is
 /// plugged in (4 ms halves worst-case VHF rumble/trigger-rumble feedback delay).
@@ -142,6 +140,10 @@ pub(super) trait Pads {
     fn steam_pads(&self) -> u16 {
         0
     }
+    /// VHF Xbox slots at controller arrival, for launch preparation.
+    fn vhf_xbox_pads(&self) -> u16 {
+        0
+    }
     fn motion_supported(&self, id: u16) -> bool;
     /// Effective motion capabilities to request on `Arrival` for controller `id`.
     fn motion_capabilities(&self, _id: u16, arrival_capabilities: u16) -> u16 {
@@ -242,6 +244,9 @@ impl Pads for Gamepads {
     fn steam_pads(&self) -> u16 {
         Gamepads::steam_pads(self)
     }
+    fn vhf_xbox_pads(&self) -> u16 {
+        Gamepads::vhf_xbox_pads(self)
+    }
     fn motion_supported(&self, id: u16) -> bool {
         Gamepads::motion_supported(self, id)
     }
@@ -321,6 +326,8 @@ struct Shared {
     /// The client's Haptics setting, which Steam Controller rumble follows.
     haptics_on: AtomicBool,
     ready: AtomicU16,
+    /// Published before `ready` on each successful arrival, including reuse of a parked slot.
+    prepared_vhf_xbox: AtomicU16,
     audio_ready: AtomicU16,
     /// [`Pads::steam_pads`] as the thread last saw it, for the back grip hint.
     steam_pads: AtomicU16,
@@ -359,6 +366,11 @@ pub struct GamepadThread {
     /// ([`butterpollo_input_policy::input_policy::pad_back_grips`]).
     profile: u16,
     identities: Mutex<std::collections::BTreeMap<u16, (u16, u16)>>,
+    /// Monotonic baseline for lock-free back-grip warning cooldown checks.
+    created_at: Instant,
+    /// Milliseconds since `created_at` (plus 1; `0` = never warned) of the last
+    /// `input_back_grips` warning posted to the current `Warnings` sink.
+    back_grip_warned_ms: AtomicU64,
 }
 impl GamepadThread {
     /// The driver is opened with the first controller event, on the thread.
@@ -409,7 +421,7 @@ impl GamepadThread {
     }
     /// Test pads, polled as the VHF pads are by default.
     #[cfg(test)]
-    fn spawn_reported<P: Pads + 'static>(
+    pub(super) fn spawn_reported<P: Pads + 'static>(
         open: impl FnMut() -> Result<P> + Send + 'static,
         warnings: Arc<butterpollo_session::session::Warnings>,
     ) -> std::io::Result<Self> {
@@ -455,6 +467,7 @@ impl GamepadThread {
             parked: AtomicBool::new(false),
             haptics_on: AtomicBool::new(true),
             ready: AtomicU16::new(0),
+            prepared_vhf_xbox: AtomicU16::new(0),
             audio_ready: AtomicU16::new(0),
             steam_pads: AtomicU16::new(0),
             fresh: AtomicBool::new(false),
@@ -473,6 +486,8 @@ impl GamepadThread {
             open_policy: None,
             profile: 0,
             identities: Mutex::default(),
+            created_at: Instant::now(),
+            back_grip_warned_ms: AtomicU64::new(0),
         })
     }
     /// The back grips controller `id`'s pad has itself: every one on a Steam Controller,
@@ -493,6 +508,7 @@ impl GamepadThread {
     pub fn set_warnings(&self, warnings: Arc<butterpollo_session::session::Warnings>) {
         let mut guard = self.shared.warnings.lock().unwrap();
         *guard = warnings;
+        self.back_grip_warned_ms.store(0, Ordering::Release);
         self.shared.warnings_version.fetch_add(1, Ordering::Release);
     }
     /// Updates a retained thread's policy without tearing down its virtual pads.
@@ -513,6 +529,21 @@ impl GamepadThread {
             .as_ref()
             .is_none_or(JoinHandle::is_finished)
     }
+    fn back_grip_warning_due(&self) -> bool {
+        let last = self.back_grip_warned_ms.load(Ordering::Acquire);
+        if last == 0 {
+            return true;
+        }
+        let now_ms = (self.created_at.elapsed().as_millis() as u64).saturating_add(1);
+        let period_ms = butterpollo_session::session::EVENT_PERIOD.as_millis() as u64;
+        now_ms.saturating_sub(last) >= period_ms
+    }
+
+    fn mark_back_grip_warned(&self) {
+        let now_ms = (self.created_at.elapsed().as_millis() as u64).saturating_add(1);
+        self.back_grip_warned_ms.store(now_ms, Ordering::Release);
+    }
+
     fn record_event_metadata(&self, event: &Event, unmapped_grips: u32) {
         if let Event::Arrival { id, .. } = event
             && *id < 16
@@ -527,8 +558,10 @@ impl GamepadThread {
         }
         if let Event::Controller { id, buttons, .. } = event
             && buttons & unmapped_grips != 0
+            && self.back_grip_warning_due()
             && buttons & unmapped_grips & !self.pad_back_grips(*id) != 0
         {
+            self.mark_back_grip_warned();
             self.shared.warnings.lock().unwrap().event(
                 "input_back_grips",
                 butterpollo_input_policy::input_policy::BACK_GRIP_HINT,
@@ -685,6 +718,11 @@ impl GamepadThread {
         }
         true
     }
+    /// After [`Self::wait_ready`], how many of this launch's controllers got VHF Xbox pads.
+    pub fn prepared_vhf_xbox(&self, mask: u16) -> u32 {
+        let ready = self.shared.ready.load(Ordering::Acquire) & mask;
+        (ready & self.shared.prepared_vhf_xbox.load(Ordering::Acquire)).count_ones()
+    }
     /// How many of its pads are plugged in.
     pub fn plugged_pads(&self) -> u32 {
         self.shared.ready.load(Ordering::Acquire).count_ones()
@@ -753,8 +791,6 @@ impl Drop for GamepadThread {
 }
 
 #[cfg(test)]
-#[path = "gamepad_thread/recovery_tests.rs"]
 mod recovery_tests;
 #[cfg(test)]
-#[path = "gamepad_thread/tests.rs"]
 pub(crate) mod tests;

@@ -416,9 +416,9 @@ public class HomeViewScreenTest {
             TextView badge = line.findViewById(R.id.console_badge);
             TextView subtitle = line.findViewById(R.id.console_subtitle);
             if (away) {
-                assertEquals("no separator before it", home.getString(R.string.console_badge_asleep), subtitle.getText().toString());
+                assertEquals("no separator before it", home.getString(R.string.console_host_offline), subtitle.getText().toString());
                 assertEquals("nothing runs on a PC that is away", View.GONE, badge.getVisibility());
-                assertEquals("Desktop, " + home.getString(R.string.console_badge_asleep), line.getContentDescription().toString());
+                assertEquals("Desktop, " + home.getString(R.string.console_host_offline), line.getContentDescription().toString());
             } else {
                 assertEquals("", subtitle.getText().toString());
                 assertEquals(home.getString(R.string.console_badge_running), badge.getText().toString());

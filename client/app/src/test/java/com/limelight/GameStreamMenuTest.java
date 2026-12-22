@@ -257,14 +257,28 @@ public class GameStreamMenuTest {
         com.limelight.binding.input.KeyboardShortcuts.save(game, java.util.Collections.singletonList(new com.limelight.binding.input.KeyboardShortcuts.Shortcut(
                 "a", "Switch", com.limelight.binding.input.KeyboardShortcuts.parseChord("ALT+TAB"))));
         StreamMenu menu = open(game);
-        // Status cells of the model are rows, so a cell's index is not its tile's: the tile goes by its name.
+        // The library puts saved chords first. Opening it alone must never send one.
+        menu.reveal(StreamMenu.Item.SHORTCUTS).performClick();
+        assertEquals(StreamMenu.Page.SHORTCUTS, menu.page());
+        assertTrue(keys.isEmpty());
+        java.util.ArrayDeque<View> pending = new java.util.ArrayDeque<>();
+        pending.add(menu.sheet().getWindow().getDecorView());
         View tile = null;
-        for (int i = 0; i < menu.grid().getChildCount(); i++) {
-            View child = menu.grid().getChildAt(i);
-            if (((android.widget.TextView) child).getText().toString().contains("Switch")) tile = child;
+        while (!pending.isEmpty()) {
+            View child = pending.remove();
+            // The edit row bears the same saved name but opens the editor.
+            if (child instanceof com.limelight.ui.TileGrid.Tile button
+                    && button.getText().toString().startsWith("Switch")) {
+                tile = child;
+                break;
+            }
+            if (child instanceof android.view.ViewGroup) {
+                android.view.ViewGroup group = (android.view.ViewGroup) child;
+                for (int i = 0; i < group.getChildCount(); i++) pending.add(group.getChildAt(i));
+            }
         }
-        assertNotNull("the saved shortcut is a tile", tile);
-        tile.performClick();
+        assertNotNull("the saved shortcut is a tile in Shortcuts", tile);
+        assertTrue(tile.performClick());
         assertFalse(menu.sheet().isShowing());
         assertTrue("nothing goes out while the menu is up", keys.isEmpty());
         runMenuAction(game);
@@ -403,6 +417,58 @@ public class GameStreamMenuTest {
             assertNotNull("open Control Center switches back to Suspend game", menu.reveal(StreamMenu.Item.SUSPEND_GAME));
             assertFalse("paused status clears on resume",
                     game.messages.notes().contains(game.getString(R.string.quick_suspend_paused)));
+        } finally {
+            com.limelight.nvstream.jni.MoonBridge.cleanupBridge();
+            menu.sheet().dismiss();
+            idle();
+        }
+    }
+
+    @Test
+    public void oneHzStreamDvrStateTickUsesTextOnlyRefreshWithoutRebuildingStreamMenu() {
+        Game game = streamingGame("rubylight-serverinfo.xml");
+        game.streamDvr = new com.limelight.ui.StreamMenuDvrSection(
+                game, (id, op, dur) -> true, text -> { }, android.os.SystemClock::elapsedRealtime);
+        game.streamDvr.setOnChange(game.menuActions::refreshStreamMenu);
+        StreamMenu menu = open(game);
+        try {
+            com.limelight.nvstream.jni.MoonBridge.setupBridge(null, null, game, null);
+            // StreamMenuDvrSection.RECORDING = 2, NONE = 0
+            com.limelight.nvstream.jni.MoonBridge.bridgeClDvrState(0, 2, 0, 30, 0, 5, 0L, 0L);
+            idle();
+
+            com.google.android.material.button.MaterialButton saveBefore = menu.reveal(StreamMenu.Item.SAVE_CLIP);
+            com.google.android.material.button.MaterialButton recordBefore = menu.reveal(StreamMenu.Item.RECORD);
+            assertNotNull(saveBefore);
+            assertNotNull(recordBefore);
+            saveBefore.requestFocus();
+            assertTrue(saveBefore.hasFocus());
+
+            // 1 Hz timer tick while still recording updates labels in-place without rebuilding views or losing focus.
+            com.limelight.nvstream.jni.MoonBridge.bridgeClDvrState(0, 2, 0, 30, 0, 6, 0L, 0L);
+            idle();
+
+            assertSame("Save clip view must be retained across 1 Hz ticks", saveBefore, menu.reveal(StreamMenu.Item.SAVE_CLIP));
+            assertSame("Record view must be retained across 1 Hz ticks", recordBefore, menu.reveal(StreamMenu.Item.RECORD));
+            assertTrue("Focus must remain on Save clip across 1 Hz ticks", saveBefore.hasFocus());
+            assertFalse("notifyingTextOnly flag resets cleanly", game.streamDvr.isNotifyingTextOnly());
+
+            java.util.List<String> shownTexts = new java.util.ArrayList<>();
+            java.util.ArrayDeque<View> queue = new java.util.ArrayDeque<>();
+            queue.add(menu.sheet().getWindow().getDecorView());
+            while (!queue.isEmpty()) {
+                View v = queue.pop();
+                if (v instanceof android.widget.TextView) {
+                    shownTexts.add(((android.widget.TextView) v).getText().toString());
+                }
+                if (v instanceof android.view.ViewGroup) {
+                    for (int i = 0; i < ((android.view.ViewGroup) v).getChildCount(); i++) {
+                        queue.add(((android.view.ViewGroup) v).getChildAt(i));
+                    }
+                }
+            }
+            assertTrue(shownTexts.toString(), shownTexts.contains("Recording 00:06"));
+            assertTrue(shownTexts.toString(), shownTexts.contains("Last 30 s ready"));
         } finally {
             com.limelight.nvstream.jni.MoonBridge.cleanupBridge();
             menu.sheet().dismiss();

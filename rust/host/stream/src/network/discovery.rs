@@ -5,7 +5,7 @@ use butterpollo_config::config::Config;
 use mdns_sd::{IfKind, ServiceDaemon, ServiceInfo};
 use std::{
     net::IpAddr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Condvar, Mutex, PoisonError},
     time::Duration,
 };
 
@@ -20,16 +20,25 @@ const DISCOVERY_SOON: u32 = 1;
 const SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 /// Pause before retrying a failed restart once Windows finishes settling an interface transition.
 const RETRY_DELAY: Duration = Duration::from_millis(250);
+/// Backoff schedule when mDNS restart fails after a network/sleep transition so discovery
+/// does not stay permanently offline until another OS interface notification fires.
+const RECOVERY_BACKOFFS: &[Duration] = &[
+    Duration::from_secs(2),
+    Duration::from_secs(5),
+    Duration::from_secs(15),
+    Duration::from_secs(30),
+];
 
 #[derive(Clone)]
 struct DiscoverySpec {
     bind: IpAddr,
+    only_v6: bool,
     hostname: String,
     instance: String,
     http_port: u16,
 }
 
-fn filter_addresses(bind: IpAddr, addrs: Vec<IpAddr>) -> Vec<IpAddr> {
+fn filter_addresses_for(bind: IpAddr, only_v6: bool, addrs: Vec<IpAddr>) -> Vec<IpAddr> {
     let bind = bind.to_canonical();
     let mut filtered: Vec<IpAddr> = addrs
         .into_iter()
@@ -39,6 +48,8 @@ fn filter_addresses(bind: IpAddr, addrs: Vec<IpAddr>) -> Vec<IpAddr> {
                 *ip == bind
             } else if bind.is_ipv4() {
                 ip.is_ipv4()
+            } else if only_v6 {
+                ip.is_ipv6()
             } else {
                 true
             }
@@ -49,10 +60,45 @@ fn filter_addresses(bind: IpAddr, addrs: Vec<IpAddr>) -> Vec<IpAddr> {
     filtered
 }
 
-fn current_addresses(bind: IpAddr) -> Option<Vec<IpAddr>> {
+#[cfg(test)]
+fn filter_addresses(bind: IpAddr, addrs: Vec<IpAddr>) -> Vec<IpAddr> {
+    filter_addresses_for(bind, false, addrs)
+}
+
+/// The addresses to advertise for an unspecified bind: the physical
+/// Ethernet/Wi-Fi ones, or every address when this PC has none (an overlay-only
+/// machine must still advertise something). A client on the LAN then picks the
+/// LAN address instead of a Tailscale/WireGuard one; a client that reaches this
+/// PC only through the overlay finds it by the LAN address while on the same LAN,
+/// or by an address the user adds by hand.
+fn pick_advertise_for(
+    bind: IpAddr,
+    only_v6: bool,
+    physical: &[IpAddr],
+    all: &[IpAddr],
+) -> Vec<IpAddr> {
+    let chosen = filter_addresses_for(bind, only_v6, physical.to_vec());
+    if chosen.is_empty() {
+        filter_addresses_for(bind, only_v6, all.to_vec())
+    } else {
+        chosen
+    }
+}
+
+#[cfg(test)]
+fn pick_advertise(bind: IpAddr, physical: &[IpAddr], all: &[IpAddr]) -> Vec<IpAddr> {
+    pick_advertise_for(bind, false, physical, all)
+}
+
+fn current_addresses(bind: IpAddr, only_v6: bool) -> Option<Vec<IpAddr>> {
+    if bind.is_unspecified() {
+        let physical = butterpollo_win_io::net::advertise_addresses().unwrap_or_default();
+        let all = butterpollo_win_io::net::unicast_addresses().ok()?;
+        return Some(pick_advertise_for(bind, only_v6, &physical, &all));
+    }
     butterpollo_win_io::net::unicast_addresses()
         .ok()
-        .map(|addrs| filter_addresses(bind, addrs))
+        .map(|addrs| filter_addresses_for(bind, only_v6, addrs))
 }
 
 trait DaemonBackend {
@@ -79,15 +125,37 @@ impl DaemonBackend for MdnsBackend {
             daemon.disable_interface(IfKind::LoopbackV6)?;
             if self.spec.bind.is_ipv4() {
                 daemon.disable_interface(IfKind::IPv6)?;
+            } else if self.spec.only_v6 {
+                daemon.disable_interface(IfKind::IPv4)?;
             }
+            // An unspecified bind advertises the physical LAN addresses only
+            // (`pick_advertise`): mdns-sd's own auto list would also publish
+            // overlay addresses (Tailscale, WireGuard, PPP, Docker). With none —
+            // or an explicit bind — the previous behaviour stands.
+            let advertise = if self.spec.bind.is_unspecified() {
+                current_addresses(self.spec.bind, self.spec.only_v6).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
             if !self.spec.bind.is_unspecified() {
                 daemon.disable_interface(IfKind::All)?;
                 daemon.enable_interface(IfKind::Addr(self.spec.bind))?;
+            } else if !advertise.is_empty() {
+                daemon.disable_interface(IfKind::All)?;
+                for address in &advertise {
+                    daemon.enable_interface(IfKind::Addr(*address))?;
+                }
             }
-            let addresses = if self.spec.bind.is_unspecified() {
+            let addresses = if !self.spec.bind.is_unspecified() {
+                self.spec.bind.to_string()
+            } else if advertise.is_empty() {
                 String::new()
             } else {
-                self.spec.bind.to_string()
+                advertise
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
             };
             let service = ServiceInfo::new(
                 "_nvstream._tcp.local.",
@@ -97,7 +165,7 @@ impl DaemonBackend for MdnsBackend {
                 self.spec.http_port,
                 None,
             )?;
-            let service = if self.spec.bind.is_unspecified() {
+            let service = if self.spec.bind.is_unspecified() && advertise.is_empty() {
                 service.enable_addr_auto()
             } else {
                 service
@@ -126,7 +194,7 @@ impl DaemonBackend for MdnsBackend {
     }
 
     fn addresses(&self) -> Option<Vec<IpAddr>> {
-        current_addresses(self.spec.bind)
+        current_addresses(self.spec.bind, self.spec.only_v6)
     }
 
     fn retry_pause(&self) {
@@ -148,25 +216,27 @@ impl<B: DaemonBackend> Reloader<B> {
         }
     }
 
-    fn on_quiet(&mut self) {
+    /// Reconciles the mDNS daemon with the current addresses. Returns `true` when
+    /// restarting failed while addresses exist and a delayed recovery retry is needed.
+    fn on_quiet(&mut self) -> bool {
         let Some(now_addrs) = self.backend.addresses() else {
             if let Some(daemon) = &self.daemon {
                 self.backend.set_interval(daemon, DISCOVERY_FALLBACK);
             }
-            return;
+            return self.daemon.is_none();
         };
         if self.daemon.is_some() && self.addresses.as_ref() == Some(&now_addrs) {
             if let Some(daemon) = &self.daemon {
                 self.backend.set_interval(daemon, DISCOVERY_FALLBACK);
             }
-            return;
+            return false;
         }
         if now_addrs.is_empty() {
             self.addresses = Some(now_addrs);
             if let Some(daemon) = &self.daemon {
                 self.backend.set_interval(daemon, DISCOVERY_FALLBACK);
             }
-            return;
+            return false;
         }
         // Shut the previous daemon down completely before starting its replacement so goodbye
         // packets never follow the new announcement.
@@ -186,14 +256,16 @@ impl<B: DaemonBackend> Reloader<B> {
                     addresses = ?self.addresses.as_deref().unwrap_or(&[]),
                     "restarted Moonlight discovery after network address change"
                 );
+                false
             }
             Err(error) => {
                 self.addresses = None;
                 tracing::warn!(
                     instance = %self.instance,
                     %error,
-                    "could not restart Moonlight discovery after network address change"
+                    "could not restart Moonlight discovery after network address change; scheduling retry"
                 );
+                true
             }
         }
     }
@@ -205,11 +277,139 @@ impl<B: DaemonBackend> Reloader<B> {
     }
 }
 
+#[derive(Default)]
+struct RetryState {
+    stop: bool,
+    pending: bool,
+    running: bool,
+    generation: u64,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+struct RecoveryRetry {
+    state: Mutex<RetryState>,
+    wake: Condvar,
+}
+
+impl RecoveryRetry {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+        })
+    }
+
+    fn cancel_pending(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.pending = false;
+        state.generation = state.generation.wrapping_add(1);
+        self.wake.notify_all();
+    }
+
+    fn schedule(self: &Arc<Self>, reloader: Arc<Mutex<Reloader<MdnsBackend>>>) {
+        let prev_thread = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if state.stop {
+                return;
+            }
+            state.pending = true;
+            state.generation = state.generation.wrapping_add(1);
+            if state.running {
+                // Wake the already-running retry loop to reset its backoff schedule.
+                self.wake.notify_all();
+                return;
+            }
+            state.running = true;
+            state.thread.take()
+        };
+        if let Some(prev) = prev_thread {
+            let _ = prev.join();
+        }
+        let retry = Arc::clone(self);
+        let spawned = std::thread::Builder::new()
+            .name("mdns-recovery".into())
+            .spawn(move || {
+                let mut step = 0usize;
+                loop {
+                    let current_gen = {
+                        let mut state = retry.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if state.stop || !state.pending {
+                            state.running = false;
+                            return;
+                        }
+                        let observed_gen = state.generation;
+                        let delay = RECOVERY_BACKOFFS[step.min(RECOVERY_BACKOFFS.len() - 1)];
+                        let (guard, _) = retry
+                            .wake
+                            .wait_timeout_while(state, delay, |s| {
+                                !s.stop && s.pending && s.generation == observed_gen
+                            })
+                            .unwrap_or_else(PoisonError::into_inner);
+                        state = guard;
+                        if state.stop || !state.pending {
+                            state.running = false;
+                            return;
+                        }
+                        if state.generation != observed_gen {
+                            step = 0;
+                            continue;
+                        }
+                        observed_gen
+                    };
+                    let needs_more = reloader
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .on_quiet();
+                    if !needs_more {
+                        let mut state = retry.state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if state.generation == current_gen {
+                            state.pending = false;
+                            state.running = false;
+                            return;
+                        }
+                        step = 0;
+                    } else {
+                        step = step.saturating_add(1);
+                    }
+                }
+            });
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        match spawned {
+            Ok(handle) => {
+                if state.stop {
+                    drop(state);
+                    let _ = handle.join();
+                } else {
+                    state.thread = Some(handle);
+                }
+            }
+            Err(_) => {
+                state.running = false;
+                state.pending = false;
+            }
+        }
+    }
+
+    fn shutdown(&self) {
+        let thread = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.stop = true;
+            state.pending = false;
+            self.wake.notify_all();
+            state.thread.take()
+        };
+        if let Some(thread) = thread {
+            let _ = thread.join();
+        }
+    }
+}
+
 pub struct Discovery {
     /// Windows' interface change notification: `None` when Windows refused it, and the daemon's
     /// own interval is the fallback. Dropped before the reloader shuts down, so its worker thread
     /// cannot race or wake a shut-down daemon.
     watch: Option<butterpollo_win_io::net::InterfaceChanges>,
+    retry: Arc<RecoveryRetry>,
     reloader: Arc<Mutex<Reloader<MdnsBackend>>>,
 }
 
@@ -226,6 +426,7 @@ impl Discovery {
         let instance = super::host_name(config);
         let spec = DiscoverySpec {
             bind,
+            only_v6: !super::listens_ipv4(bind),
             hostname,
             instance: instance.clone(),
             http_port: config.ports()?.http,
@@ -239,10 +440,13 @@ impl Discovery {
             addresses: initial_addrs,
             instance,
         }));
+        let retry = RecoveryRetry::new();
         let watch = butterpollo_win_io::net::InterfaceChanges::register(
             {
                 let reloader = Arc::clone(&reloader);
+                let retry = Arc::clone(&retry);
                 move || {
+                    retry.cancel_pending();
                     reloader
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
@@ -251,11 +455,17 @@ impl Discovery {
             },
             {
                 let reloader = Arc::clone(&reloader);
+                let retry = Arc::clone(&retry);
                 move || {
-                    reloader
+                    let needs_retry = reloader
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)
                         .on_quiet();
+                    if needs_retry {
+                        retry.schedule(Arc::clone(&reloader));
+                    } else {
+                        retry.cancel_pending();
+                    }
                 }
             },
         );
@@ -264,15 +474,20 @@ impl Discovery {
                 "interface change notifications are unavailable; Moonlight discovery re-reads the interfaces on its own timer instead"
             );
         }
-        Ok(Some(Self { watch, reloader }))
+        Ok(Some(Self {
+            watch,
+            retry,
+            reloader,
+        }))
     }
 }
 
 impl Drop for Discovery {
     fn drop(&mut self) {
-        // Drop the interface watcher first so its thread finishes before locking and shutting down
-        // the daemon.
+        // Drop the interface watcher first so no new retries can be scheduled, then stop any
+        // active recovery thread before locking and shutting down the daemon.
         self.watch = None;
+        self.retry.shutdown();
         self.reloader
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -493,6 +708,46 @@ mod tests {
         assert_eq!(
             Some(filter_addresses("172.31.225.121".parse().unwrap(), raw)),
             ips(&["172.31.225.121"])
+        );
+    }
+
+    #[test]
+    fn advertise_prefers_physical_and_falls_back_when_there_is_none() {
+        let all: Vec<IpAddr> = vec![
+            "192.168.1.5".parse().unwrap(),
+            "100.64.0.5".parse().unwrap(),
+            "2001:db8::5".parse().unwrap(),
+        ];
+        let physical: Vec<IpAddr> = vec![
+            "192.168.1.5".parse().unwrap(),
+            "2001:db8::5".parse().unwrap(),
+        ];
+        // Physical addresses win over the overlay one.
+        assert_eq!(
+            pick_advertise("::".parse().unwrap(), &physical, &all),
+            vec![
+                "192.168.1.5".parse::<IpAddr>().unwrap(),
+                "2001:db8::5".parse().unwrap()
+            ]
+        );
+        // An IPv4 bind keeps IPv6 physical addresses out.
+        assert_eq!(
+            pick_advertise("0.0.0.0".parse().unwrap(), &physical, &all),
+            vec!["192.168.1.5".parse::<IpAddr>().unwrap()]
+        );
+        // No physical adapter: everything, as before.
+        assert_eq!(
+            pick_advertise("::".parse().unwrap(), &[], &all),
+            vec![
+                "100.64.0.5".parse::<IpAddr>().unwrap(),
+                "192.168.1.5".parse().unwrap(),
+                "2001:db8::5".parse().unwrap()
+            ]
+        );
+        // An explicit bind still narrows to itself.
+        assert_eq!(
+            pick_advertise("100.64.0.5".parse().unwrap(), &physical, &all),
+            vec!["100.64.0.5".parse::<IpAddr>().unwrap()]
         );
     }
 }

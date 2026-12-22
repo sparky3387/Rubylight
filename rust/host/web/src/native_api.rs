@@ -11,13 +11,13 @@ mod audio;
 pub mod coop;
 mod core_routes;
 mod curtain;
+mod displays;
 mod doctor;
 pub mod dvr;
 pub mod files;
 mod folders;
 mod guests;
 mod hub;
-mod neural;
 pub mod pairing;
 mod party_audio;
 mod power;
@@ -26,6 +26,9 @@ mod quick_suspend;
 pub mod radeon;
 pub mod wake;
 mod wake_relay;
+mod workstation;
+mod workstation_agent;
+mod workstation_workspaces;
 
 use axum::{
     Extension, Router,
@@ -43,9 +46,7 @@ pub use butterpollo_stream::session_actions::{
     Action, Failure, permission_required, require, require_host_control, require_view_or_launch,
     session_action,
 };
-use butterpollo_stream::{
-    extensions, network, neural as stream_neural, state::Shared, stream, tls::Connection, updater,
-};
+use butterpollo_stream::{extensions, network, state::Shared, stream, tls::Connection, updater};
 use rubylight_native_api as native_api;
 use rubylight_native_api::{
     capabilities::{Capabilities, HostInfo, Permissions},
@@ -166,6 +167,14 @@ pub fn router() -> Router<Shared> {
                 .post(privacy_curtain::toggle)
                 .fallback(unknown),
         )
+        .route(
+            &path("/session/displays"),
+            get(displays::list).fallback(unknown),
+        )
+        .route(
+            &path("/session/displays/switch"),
+            post(displays::switch).fallback(unknown),
+        )
         .route(&path("/radeon"), get(radeon::read).fallback(unknown))
         .route(
             &path("/radeon/settings"),
@@ -174,11 +183,6 @@ pub fn router() -> Router<Shared> {
         .route(
             &path("/radeon/restore"),
             post(radeon::restore).fallback(unknown),
-        )
-        .route(&path("/neural"), get(neural::read).fallback(unknown))
-        .route(
-            &path("/neural/settings"),
-            post(neural::write).fallback(unknown),
         )
         // An upload streams to disk: the inner limit replaces the 1 MiB one
         // `nvhttp::router` sets, and the route checks Content-Length itself.
@@ -218,6 +222,10 @@ pub fn router() -> Router<Shared> {
             axum::routing::delete(dvr::delete).fallback(unknown),
         )
         .route(
+            &path("/dvr/clips/{id}/content"),
+            get(dvr::content).fallback(unknown),
+        )
+        .route(
             &path("/wake/relay"),
             get(wake_relay::read).fallback(unknown),
         )
@@ -244,6 +252,10 @@ pub fn router() -> Router<Shared> {
         .route(
             &path("/power/shutdown"),
             post(power::shutdown).fallback(unknown),
+        )
+        .route(
+            &path("/power/hibernate"),
+            post(power::hibernate).fallback(unknown),
         )
         .route(&path("/update"), get(power::update).fallback(unknown))
         .route(
@@ -300,6 +312,48 @@ pub fn router() -> Router<Shared> {
         )
         .route(&path("/coop"), get(coop::list).fallback(unknown))
         .route(&path("/coop/join"), post(coop::join).fallback(unknown))
+        .route(
+            &path(native_api::workstation_workspaces::PATH),
+            post(workstation_workspaces::write).fallback(unknown),
+        )
+        .route(
+            &path(native_api::workstation::STATUS_PATH),
+            get(workstation::status).fallback(unknown),
+        )
+        .route(
+            &path(native_api::workstation::SESSION_PATH),
+            post(workstation::session).fallback(unknown),
+        )
+        .route(
+            &path(native_api::workstation::VIEWERS_PATH),
+            post(workstation::viewers).fallback(unknown),
+        )
+        .route(
+            &path(native_api::workstation::DISPLAYS_PATH),
+            post(workstation::displays).fallback(unknown),
+        )
+        .route(
+            &path(native_api::workstation::APPS_PATH),
+            post(workstation::apps).fallback(unknown),
+        )
+        .route(
+            &path(native_api::workstation::FILES_PATH),
+            post(workstation::files).fallback(unknown),
+        )
+        .route(
+            &path(native_api::workstation::MANAGE_PATH),
+            post(workstation::manage).fallback(unknown),
+        )
+        .route(
+            &path(native_api::workstation::BROWSER_PATH),
+            post(workstation::browser).fallback(unknown),
+        )
+        .route(
+            &path(native_api::workstation_agent::PATH),
+            get(workstation_agent::read)
+                .post(workstation_agent::act)
+                .fallback(unknown),
+        )
         .route(&path("/hub/snapshot"), get(hub::snapshot).fallback(unknown))
         .route(
             &path("/hub/profiles/{id}"),
@@ -443,7 +497,24 @@ pub(super) async fn expect_empty_body(request: Request) -> Result<(), Failure> {
 
 async fn capabilities(State(h): State<Shared>, Extension(c): Extension<Connection>) -> Reply {
     let client = caller(&h, &c)?;
-    let caps = build_capabilities(&h, &client).await;
+    let mut caps = build_capabilities(&h, &client).await;
+    if h.workspaces.get().is_some() && client.allows(VIEW) && !c.second_screen {
+        let (catalog, control) = tokio::task::spawn_blocking(move || {
+            (
+                workstation_workspaces::offered(&h, &c),
+                workstation::offered(&h, &c),
+            )
+        })
+        .await
+        .unwrap_or_default();
+        if catalog {
+            caps.features
+                .push(feature::WORKSTATION_WORKSPACES.to_owned());
+        }
+        if control {
+            caps.features.push(feature::WORKSTATION_CONTROL.to_owned());
+        }
+    }
     Ok(json(StatusCode::OK, &caps))
 }
 
@@ -472,20 +543,18 @@ pub(super) async fn build_capabilities(h: &Shared, client: &Client) -> Capabilit
         )
     };
     let coop = h.nucleus.unavailable().is_none();
-    // `install_supported` (Win32 token + canonicalize), `stream_neural::offered` (DXGI vendor
-    // check), and `host_diag::cached` (OS + primary GPU/driver) are all cached after first check
-    // and run off the Tokio worker.
-    let (update, neural, sys) = {
+    // `install_supported` (Win32 token + canonicalize) and `host_diag::cached` (OS + primary
+    // GPU/driver) are cached after first check and run off the Tokio worker.
+    let (update, sys) = {
         let h = h.clone();
         tokio::task::spawn_blocking(move || {
             (
                 updater::install_supported(&h),
-                stream_neural::offered(&h),
                 butterpollo_win_graphics::host_diag::cached().clone(),
             )
         })
         .await
-        .unwrap_or((false, true, Default::default()))
+        .unwrap_or((false, Default::default()))
     };
     let git_commit = option_env!("RUBYLIGHT_GIT_SHA")
         .map(str::trim)
@@ -527,10 +596,6 @@ pub(super) async fn build_capabilities(h: &Shared, client: &Client) -> Capabilit
             feature::HUB_SYNC,
         ]
         .into_iter()
-        // A game's frame generation; reading needs View streams, a write
-        // Host control too. Whether this PC's GPU can run it is in the
-        // answer, which the first time of a host start asks.
-        .chain(neural.then_some(feature::NEURAL_FRAME_GENERATION))
         // The Radeon endpoints answer only where the host started its Radeon worker.
         .chain(
             h.radeon
@@ -560,6 +625,21 @@ pub(super) async fn build_capabilities(h: &Shared, client: &Client) -> Capabilit
         .chain((client.allows(VIEW) || client.allows(LAUNCH)).then_some(feature::STREAM_DOCTOR_V2))
         // Physical monitor privacy curtain read/toggle, for a device that may view or launch.
         .chain((client.allows(VIEW) || client.allows(LAUNCH)).then_some(feature::PRIVACY_CURTAIN))
+        // Live mid-stream monitor switching, for a device that may view or launch.
+        .chain((client.allows(VIEW) || client.allows(LAUNCH)).then_some(feature::MONITOR_SWITCH))
+        // Stream DVR clip download (`GET /dvr/clips/{id}/content`), for a device that may view or launch.
+        .chain((client.allows(VIEW) || client.allows(LAUNCH)).then_some(feature::DVR_DOWNLOAD))
+        // Workstation AI agent safety HUD and remote takeover, for a device with View, Launch, or Host control.
+        .chain(
+            (client.allows(VIEW) || client.allows(LAUNCH) || native::host_control(client))
+                .then_some(feature::WORKSTATION_AGENT),
+        )
+        // While full hibernation (S4 + full hiberfile) is enabled on this PC.
+        .chain(
+            h.power
+                .hibernate_supported()
+                .then_some(feature::POWER_HIBERNATE),
+        )
         // While this host can run Nucleus Co-op sessions.
         .chain(coop.then_some(feature::COOP))
         // Where the host installs its own updates; installing needs Host control.
@@ -584,6 +664,7 @@ pub(super) async fn build_capabilities(h: &Shared, client: &Client) -> Capabilit
             coop_join: client.allows_coop_join(),
             restart_shutdown: client.allows_restart_shutdown(),
             pairing_approve: client.allows_pairing_approve(),
+            sleep: client.allows_sleep(),
         },
     }
 }

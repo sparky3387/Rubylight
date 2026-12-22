@@ -14,6 +14,9 @@ impl VideoTexture {
     ) -> Option<[u32; 8]> {
         let ten = setup.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_10BIT != 0;
         let hdr = self.hdr_mode.unwrap_or(self.hdr_stream);
+        self.hdr_frame = hdr;
+        self.hlg_frame = false;
+        self.dolby_vision_frame = false;
         // SAFETY: The live renderer belongs to the presenting thread.
         let white_level = if hdr {
             unsafe { hdr_white_level(renderer) }
@@ -131,6 +134,7 @@ impl VideoTexture {
     /// place (the pass holds the set until the next picture replaces it) or copied, or from CPU
     /// plane buffers, uploaded; converted into the texture, or at present time into the back
     /// buffer (`draw_direct`).
+    // Linux (Vulkan) and macOS (MoltenVK): shared SDL_GPU PyroWave plane presentation.
     #[cfg(unix)]
     pub(super) fn upload_planes(
         &mut self,
@@ -141,6 +145,9 @@ impl VideoTexture {
     ) -> bool {
         let ten = setup.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_10BIT != 0;
         let hdr = self.hdr_mode.unwrap_or(self.hdr_stream);
+        self.hdr_frame = hdr;
+        self.hlg_frame = false;
+        self.dolby_vision_frame = false;
         // SAFETY: The live renderer belongs to the presenting thread.
         let white_level = if hdr {
             unsafe { hdr_white_level(renderer) }
@@ -189,7 +196,10 @@ impl VideoTexture {
                 .is_some_and(|pass| !pass.suits(lease.planes()))
         {
             self.planes = None;
-            self.vulkan = None;
+            #[cfg(target_os = "linux")]
+            {
+                self.vulkan = None;
+            }
             self.planes_mode = None;
             self.planes_invalidated = true;
         }
@@ -366,7 +376,7 @@ impl VideoTexture {
 
     /// Draws a software-decoded planar picture (4:4:4, or 10-bit) with the plane shader into an
     /// RGBA64F texture, as the GPU decoder's planes are drawn: SDL has no texture formats for them.
-    pub(super) fn upload_planar(
+    pub(in crate::stream) fn upload_planar(
         &mut self,
         renderer: *mut SDL_Renderer,
         info: &FrameInfo,
@@ -375,7 +385,7 @@ impl VideoTexture {
     ) -> bool {
         let semi = (cfg!(target_os = "linux")
             || cfg!(target_os = "macos")
-            || cfg!(target_os = "ios"))
+            || cfg!(any(target_os = "ios", target_os = "tvos")))
             && matches!(info.kind, media::FRAME_NV12 | media::FRAME_P010);
         let Some(parameters) = self.planar_target(renderer, info, layout, white_level, semi) else {
             return false;
@@ -430,6 +440,7 @@ impl VideoTexture {
                 self.planes.as_mut().unwrap().draw_frame(info, &parameters)
             }
         };
+        // Linux (Vulkan) and macOS/iOS (Metal): shared SDL_GPU planar and semi-planar pass.
         #[cfg(unix)]
         let drawn = {
             let wanted_mode = if semi {
@@ -439,7 +450,10 @@ impl VideoTexture {
             };
             if planes_mode_mismatch(self.planes_mode, wanted_mode) {
                 self.planes = None;
-                self.vulkan = None;
+                #[cfg(target_os = "linux")]
+                {
+                    self.vulkan = None;
+                }
                 self.planes_mode = None;
                 self.planes_invalidated = true;
             }
@@ -481,6 +495,7 @@ impl VideoTexture {
             }
             drawn
         };
+        // Platforms other than Windows and Unix have no plane shader pass.
         #[cfg(not(any(windows, unix)))]
         let drawn: Result<(), String> = Err("this platform has no plane shader pass".into());
         match drawn {
@@ -501,7 +516,8 @@ impl VideoTexture {
     /// The plane shader's constants for `info` drawn as `layout`, with the RGBA64F texture made for
     /// them (and a pass made for other constants gone); None, the reason said, when the picture
     /// cannot be drawn. `vulkan`: from Vulkan video's copied planes (flag 256 in place of 64).
-    fn planar_target(
+    /// `pub(super)` so the D3D12VA 4:4:4 branch in `upload` makes its target the same way.
+    pub(super) fn planar_target(
         &mut self,
         renderer: *mut SDL_Renderer,
         info: &FrameInfo,
@@ -548,13 +564,13 @@ impl VideoTexture {
         );
         if self
             .pyrowave_format
-            .is_some_and(|previous| previous != parameters)
+            .is_some_and(|previous| planar_format_changed(previous, parameters))
         {
             self.destroy();
         }
         // The HLG picture's own peak over its white, which SDL tone maps down to an output with less.
         let texture_headroom = hlg.map(|display| display.peak / display.white);
-        self.ensure_with(
+        if !self.ensure_with(
             renderer,
             SDL_PIXELFORMAT_RGBA64_FLOAT,
             info.width,
@@ -563,8 +579,13 @@ impl VideoTexture {
             white_level,
             texture_headroom,
             std::ptr::null_mut(),
-        )
-        .then_some(parameters)
+        ) {
+            return None;
+        }
+        if self.planes.is_some() {
+            self.pyrowave_format = Some(parameters);
+        }
+        Some(parameters)
     }
 
     /// Draws a Vulkan video picture (`crate::vulkan_video`) as a planar picture of its depth and
@@ -572,7 +593,7 @@ impl VideoTexture {
     /// the picture back to the decoder), and the plane shader draws them with the colour handling
     /// of software-decoded pictures (range, matrix, 10-bit SDR, HDR10, HLG). Nothing goes through
     /// memory.
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(super) fn upload_vulkan(
         &mut self,
         renderer: *mut SDL_Renderer,
@@ -593,8 +614,24 @@ impl VideoTexture {
             )
         };
         if planes_mode_mismatch(self.planes_mode, PlanesMode::Vulkan) {
+            // Drop `planes` before `vulkan` so every SDL render state referencing wrapped
+            // textures is destroyed before the sampled-only or previous Vulkan backing goes.
             self.planes = None;
             self.planes_mode = None;
+            self.vulkan = None;
+            self.planes_invalidated = true;
+        }
+        if self
+            .vulkan
+            .as_ref()
+            .is_some_and(|planes| !planes.has_copy_planes())
+        {
+            // Native Vulkan left a sampled-only backing; drop any pass referencing it first and
+            // recreate full copy-capable planes for packed 4:4:4 reconstruction.
+            self.planes = None;
+            self.planes_mode = None;
+            self.packed = None;
+            self.vulkan = None;
             self.planes_invalidated = true;
         }
         if self.vulkan.is_none() {
@@ -672,14 +709,8 @@ impl VideoTexture {
         let (drawn, invalidated) = unsafe {
             // A VA-API picture is sampled where VA-API wrote it when it can be (the route is logged
             // once); any other, or a surface the driver does not sample, is copied.
-            #[cfg(target_os = "linux")]
             let sampled = planes.sample(renderer, raw);
-            #[cfg(not(target_os = "linux"))]
-            let sampled: Result<Option<[*mut SDL_GPUTexture; 2]>, String> = Ok(None);
-            #[cfg(target_os = "linux")]
             let evicted = planes.take_wrapped_evicted();
-            #[cfg(not(target_os = "linux"))]
-            let evicted = false;
             if evicted {
                 pass.clear_sampled_states();
             }
@@ -718,7 +749,7 @@ impl VideoTexture {
     /// The packed 4:4:4 counterpart of `upload_vulkan`: a packed picture mapped into Vulkan (or
     /// Vulkan video's) is copied into planes of its coded size and rebuilt from them into the
     /// target; nothing goes through memory (#80).
-    #[cfg(unix)]
+    #[cfg(target_os = "linux")]
     pub(super) fn draw_packed_planes(
         &mut self,
         renderer: *mut SDL_Renderer,
@@ -734,6 +765,19 @@ impl VideoTexture {
                 if coded.ten_bit { 10 } else { 8 }
             )
         };
+        if self
+            .vulkan
+            .as_ref()
+            .is_some_and(|planes| !planes.has_copy_planes())
+        {
+            // Native Vulkan left a sampled-only backing; drop any pass referencing it first and
+            // recreate full copy-capable planes for packed 4:4:4 reconstruction.
+            self.planes = None;
+            self.planes_mode = None;
+            self.packed = None;
+            self.vulkan = None;
+            self.planes_invalidated = true;
+        }
         if self.vulkan.is_none() {
             let device =
                 crate::sdl::renderer_pointer(renderer, SDL_PROP_RENDERER_GPU_DEVICE_POINTER);
@@ -809,7 +853,7 @@ impl VideoTexture {
     }
 
     /// A packed picture was rebuilt from Vulkan planes (`draw_packed_planes`), not from memory.
-    #[cfg(all(test, unix))]
+    #[cfg(all(test, target_os = "linux"))]
     pub(in super::super) fn packed_from_planes(&self) -> bool {
         self.packed.is_some() && self.vulkan.is_some()
     }

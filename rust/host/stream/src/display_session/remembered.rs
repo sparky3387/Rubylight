@@ -8,6 +8,29 @@ use super::*;
 use anyhow::Result;
 use butterpollo_session::state::{device_uuid, screen_setting};
 
+struct ChosenLayout {
+    uuid: String,
+    planned: String,
+    chosen: String,
+    inherited: Option<String>,
+}
+
+struct ChosenResolution {
+    uuid: String,
+    width: u32,
+    height: u32,
+}
+
+struct ChosenScale {
+    uuid: String,
+    scale: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PREFERENCE_SAVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Prepared {
     pub(super) fn active_layout(&self) -> Result<Vec<(String, bool)>> {
         #[cfg(any(test, feature = "test-support"))]
@@ -19,15 +42,11 @@ impl Prepared {
             .map(|m| (m.display_name, m.primary))
             .collect())
     }
-    /// Keep the layout the user chose for the stream's display (Windows' "Show
-    /// only on 2", say) as the device's own, when its last stream disconnects.
-    /// A paused lease's eventual destruction must never learn a local layout.
-    pub(super) fn keep_chosen_layout(&self) {
+    /// Prepares the layout the user chose for the stream's display (Windows' "Show
+    /// only on 2", say) without taking the paired-state write lock yet.
+    fn prepare_chosen_layout(&self) -> Option<ChosenLayout> {
         let (Some(uuid), Some(planned)) = (&self.layout_owner, &self.virtual_layout) else {
-            return;
-        };
-        let Some(h) = self.host.upgrade() else {
-            return;
+            return None;
         };
         // Another stream's display has just left and Windows' recall is not put back
         // yet: what is on now is an entry from the database, nobody's choice.
@@ -36,12 +55,12 @@ impl Prepared {
             .departure_unsettled(display_arrangement::departures())
         {
             tracing::debug!(output = %self.output, "a display has just left; not learning the layout the stream ended with");
-            return;
+            return None;
         }
         // The stream's display alone with the monitor still away is no one's choice either.
         if self.began_as_a_monitor_woke() {
             tracing::debug!(output = %self.output, "this stream began as a monitor woke; not learning the layout it ended with");
-            return;
+            return None;
         }
         // A transient display recovery, lock/UAC screen, or exclusive layout must
         // never pollute `paired.json` with an unintended "extended" override (#216).
@@ -53,51 +72,30 @@ impl Prepared {
             || self.machine.secure_desktop
         {
             tracing::debug!(output = %self.output, "display recovery or secure desktop was active; not learning the layout the stream ended with");
-            return;
+            return None;
         }
         let active = match self.active_layout() {
             Ok(monitors) => monitors,
             Err(error) => {
                 tracing::debug!(%error, "the layout at the end of the stream could not be read");
-                return;
+                return None;
             }
         };
-        let Some(chosen) =
-            butterpollo_media_policy::display_policy::chosen_layout(planned, &self.output, &active)
-        else {
-            return;
-        };
+        let chosen = butterpollo_media_policy::display_policy::chosen_layout(
+            planned,
+            &self.output,
+            &active,
+        )?;
         if chosen == "extended" {
             tracing::debug!(output = %self.output, planned = %planned, "refusing to learn transient extended layout over configured policy");
-            return;
+            return None;
         }
-        let mut paired = h.paired.write().unwrap();
-        let Some(client) = paired.clients.iter_mut().find(|c| c.uuid == *uuid) else {
-            return;
-        };
-        // The layout the user set for the device, before or during the stream, is
-        // theirs to change in the console; what the stream ended with (a game's
-        // mode switch, Windows moving the primary) never replaces it (issue #40).
-        if has_user_layout(client) {
-            tracing::debug!(client = %client.name, planned = %planned, chosen, "the device has a display layout of its own; not learning the one the stream ended with");
-            return;
-        }
-        tracing::info!(client = %client.name, planned = %planned, chosen, "keeping the display layout chosen during the stream for this device");
-        client
-            .extra
-            .insert("virtual_display_layout".into(), serde_json::json!(chosen));
-        client.extra.remove(SET_BY_USER);
-        if let Some(inherited) = &self.inherited_layout {
-            client
-                .extra
-                .insert(LEARNED_OVER.into(), serde_json::json!(inherited));
-        }
-        // Written after the lock: every authenticated request reads the paired state.
-        let snapshot = paired.snapshot();
-        drop(paired);
-        if let Err(error) = snapshot.save(&h.paired_path) {
-            tracing::warn!(%error, "the device's display layout could not be saved");
-        }
+        Some(ChosenLayout {
+            uuid: uuid.clone(),
+            planned: planned.clone(),
+            chosen: chosen.to_owned(),
+            inherited: self.inherited_layout.clone(),
+        })
     }
     fn began_as_a_monitor_woke(&self) -> bool {
         #[cfg(test)]
@@ -124,50 +122,24 @@ impl Prepared {
             }
         }
     }
-    /// Keep the resolution the user chose for the stream's display in Windows
-    /// (1440p under a 4K stream, say) for the device when its last stream
-    /// disconnects, and put it back on resume and recovery from now on. The
-    /// refresh is not kept: it stays the stream's, so VRR and the virtual
-    /// refresh multipliers keep working.
-    pub(super) fn keep_chosen_resolution(&mut self) {
-        let Some(uuid) = self.resolution_owner.clone() else {
-            return;
-        };
-        let Some(h) = self.host.upgrade() else {
-            return;
-        };
-        let Some((set, (width, height))) = self.size_change() else {
-            return;
-        };
+    /// Prepares the resolution the user chose for the stream's display in Windows
+    /// (1440p under a 4K stream, say) and adopts it on the virtual display lease.
+    fn prepare_chosen_resolution(&mut self) -> Option<ChosenResolution> {
+        let uuid = self.resolution_owner.clone()?;
+        let (set, (width, height)) = self.size_change()?;
         if (width, height) == set || width == 0 || height == 0 {
-            return;
+            return None;
         }
         if let Some(display) = &self.display {
             display.adopt_virtual_size(width, height);
         }
         self.recovery_dimensions = (width, height);
         self.mode_report.adopt((width, height));
-        let mut paired = h.paired.write().unwrap();
-        // Kept for the screen it was chosen on: a device's second screen keeps its own.
-        let Some(client) = paired
-            .clients
-            .iter_mut()
-            .find(|c| c.uuid == device_uuid(&uuid))
-        else {
-            return;
-        };
-        let chosen = format!("{width}x{height}");
-        tracing::info!(client = %client.name, resolution = %chosen, "keeping the display resolution chosen during the stream for this device");
-        client.extra.insert(
-            screen_setting(&uuid, REMEMBERED_RESOLUTION),
-            serde_json::json!(chosen),
-        );
-        // Written after the lock: every authenticated request reads the paired state.
-        let snapshot = paired.snapshot();
-        drop(paired);
-        if let Err(error) = snapshot.save(&h.paired_path) {
-            tracing::warn!(%error, "the device's display resolution could not be saved");
-        }
+        Some(ChosenResolution {
+            uuid,
+            width,
+            height,
+        })
     }
     /// Puts the display's scale back as the stream left it, as resume does for the layout and
     /// the mode: the baseline a scale picked during the stream is compared with, else the
@@ -205,48 +177,121 @@ impl Prepared {
         }
         butterpollo_win_display::display::output_scale(&self.output)
     }
-    /// Keep the scale the user chose for the stream's display in Windows for the
-    /// device when its last stream disconnects, and put it back on recovery from
-    /// now on. Only a scale Windows shows is kept, so one it refused never is.
-    /// The refresh is not kept: the stream's rate always wins over a kept one.
-    pub(super) fn keep_chosen_scale(&mut self) {
+    /// Prepares the scale the user chose for the stream's display in Windows.
+    fn prepare_chosen_scale(&mut self) -> Option<ChosenScale> {
         let (Some(uuid), Some(baseline)) = (self.resolution_owner.clone(), self.scale_baseline)
         else {
-            return;
-        };
-        let Some(h) = self.host.upgrade() else {
-            return;
+            return None;
         };
         let chosen = match self.scale_now() {
             Ok(chosen) => chosen,
             Err(error) => {
                 tracing::debug!(%error, "the display scale at the end of the stream could not be read");
-                return;
+                return None;
             }
         };
         if chosen == baseline || chosen == 0 {
-            return;
+            return None;
         }
         self.scale_baseline = Some(chosen);
         self.recovery_scale = i64::from(chosen);
-        let mut paired = h.paired.write().unwrap();
-        let Some(client) = paired
-            .clients
-            .iter_mut()
-            .find(|c| c.uuid == device_uuid(&uuid))
-        else {
+        Some(ChosenScale {
+            uuid,
+            scale: chosen,
+        })
+    }
+    /// Keeps the device's chosen display layout, resolution, and scale in a
+    /// single paired-state update and one atomic write of `paired.json`.
+    pub(super) fn keep_chosen_preferences(&mut self) {
+        let layout = self.prepare_chosen_layout();
+        let resolution = self.prepare_chosen_resolution();
+        let scale = self.prepare_chosen_scale();
+        if layout.is_none() && resolution.is_none() && scale.is_none() {
+            return;
+        }
+        let Some(h) = self.host.upgrade() else {
             return;
         };
-        tracing::info!(client = %client.name, scale = chosen, "keeping the display scale chosen during the stream for this device");
-        client.extra.insert(
-            screen_setting(&uuid, REMEMBERED_SCALE),
-            serde_json::json!(chosen),
-        );
+        let mut paired = h.paired.write().unwrap();
+        let mut changed = false;
+        if let Some(layout) = layout
+            && let Some(client) = paired.clients.iter_mut().find(|c| c.uuid == layout.uuid)
+        {
+            // The layout the user set for the device, before or during the stream, is
+            // theirs to change in the console; what the stream ended with (a game's
+            // mode switch, Windows moving the primary) never replaces it (issue #40).
+            if has_user_layout(client) {
+                tracing::debug!(
+                    client = %client.name,
+                    planned = %layout.planned,
+                    chosen = %layout.chosen,
+                    "the device has a display layout of its own; not learning the one the stream ended with"
+                );
+            } else {
+                tracing::info!(
+                    client = %client.name,
+                    planned = %layout.planned,
+                    chosen = %layout.chosen,
+                    "keeping the display layout chosen during the stream for this device"
+                );
+                client.extra.insert(
+                    "virtual_display_layout".into(),
+                    serde_json::json!(layout.chosen),
+                );
+                client.extra.remove(SET_BY_USER);
+                if let Some(inherited) = layout.inherited {
+                    client
+                        .extra
+                        .insert(LEARNED_OVER.into(), serde_json::json!(inherited));
+                }
+                changed = true;
+            }
+        }
+        if let Some(res) = resolution
+            && let Some(client) = paired
+                .clients
+                .iter_mut()
+                .find(|c| c.uuid == device_uuid(&res.uuid))
+        {
+            let chosen = format!("{}x{}", res.width, res.height);
+            tracing::info!(
+                client = %client.name,
+                resolution = %chosen,
+                "keeping the display resolution chosen during the stream for this device"
+            );
+            client.extra.insert(
+                screen_setting(&res.uuid, REMEMBERED_RESOLUTION),
+                serde_json::json!(chosen),
+            );
+            changed = true;
+        }
+        if let Some(scale) = scale
+            && let Some(client) = paired
+                .clients
+                .iter_mut()
+                .find(|c| c.uuid == device_uuid(&scale.uuid))
+        {
+            tracing::info!(
+                client = %client.name,
+                scale = scale.scale,
+                "keeping the display scale chosen during the stream for this device"
+            );
+            client.extra.insert(
+                screen_setting(&scale.uuid, REMEMBERED_SCALE),
+                serde_json::json!(scale.scale),
+            );
+            changed = true;
+        }
+        if !changed {
+            return;
+        }
         // Written after the lock: every authenticated request reads the paired state.
         let snapshot = paired.snapshot();
         drop(paired);
+        #[cfg(test)]
+        PREFERENCE_SAVES.with(|saves| saves.set(saves.get() + 1));
         if let Err(error) = snapshot.save(&h.paired_path) {
-            tracing::warn!(%error, "the device's display scale could not be saved");
+            tracing::warn!(%error, "the device's display preferences could not be saved");
         }
     }
 }
@@ -289,5 +334,44 @@ mod tests {
                 "must not learn layout during {case}"
             );
         }
+    }
+
+    #[test]
+    fn keep_chosen_preferences_batches_layout_resolution_and_scale_into_one_save() {
+        let fixture = crate::state::test_support::Fixture::new();
+        let client = fixture.client(u32::MAX);
+        let config = Config::parse("dd_config_revert_delay=0").unwrap();
+        *fixture.host.config.write().unwrap() = config.clone();
+
+        let mut prepared = super::super::tests::test_prepared(&fixture.host);
+        prepared.output = r"\\.\DISPLAY9".into();
+        prepared.virtual_layout = Some("extended".into());
+        prepared.inherited_layout = Some("extended".into());
+        prepared.layout_owner = Some(client.uuid.clone());
+        prepared.layout_snapshot = Some(vec![(prepared.output.clone(), true)]);
+        prepared.recovery_dimensions = (3840, 2160);
+        prepared.resolution_owner = Some(client.uuid.clone());
+        prepared.size_snapshot = Some(((3840, 2160), (2560, 1440)));
+        prepared.scale_baseline = Some(100);
+        prepared.scale_snapshot = Some(150);
+
+        let limiter =
+            limiter::Lease::acquire(&fixture.host.directory, &config, &prepared.framegen).unwrap();
+        let stream = Ready::prepare((prepared, limiter)).unwrap();
+        PREFERENCE_SAVES.with(|saves| saves.set(0));
+        drop(stream);
+
+        assert_eq!(PREFERENCE_SAVES.with(std::cell::Cell::get), 1);
+        let paired = fixture.host.paired.read().unwrap();
+        let extra = &paired.clients[0].extra;
+        assert_eq!(
+            extra.get("virtual_display_layout"),
+            Some(&serde_json::json!("exclusive"))
+        );
+        assert_eq!(
+            extra.get(REMEMBERED_RESOLUTION),
+            Some(&serde_json::json!("2560x1440"))
+        );
+        assert_eq!(extra.get(REMEMBERED_SCALE), Some(&serde_json::json!(150)));
     }
 }

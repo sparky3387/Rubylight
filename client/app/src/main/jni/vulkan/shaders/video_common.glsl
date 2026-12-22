@@ -95,14 +95,37 @@ vec3 hlgToSdr(vec3 e) {
     return linearToSdr(hlgToNits(e) / pc.params2.x);
 }
 
-vec4 outputColor(vec3 color) {
+#ifdef LUT3D
+#ifdef LUT3D_SET2
+#define LUT_SET 2
+#else
+#define LUT_SET 1
+#endif
+layout(set = LUT_SET, binding = 0) uniform sampler3D uLut3d;
+layout(set = LUT_SET, binding = 1) uniform LutParams {
+    vec4 domainMinSize; // xyz = domainMin, w = lutSize
+    vec4 domainInvSpan; // xyz = 1.0 / (domainMax - domainMin), w = reserved
+} lutParams;
+
+vec3 applyLut3D(vec3 c) {
+    vec3 norm = clamp((c - lutParams.domainMinSize.xyz) * lutParams.domainInvSpan.xyz, 0.0, 1.0);
+    float n = lutParams.domainMinSize.w;
+    vec3 uvw = norm * ((n - 1.0) / n) + (0.5 / n);
+    return clamp(texture(uLut3d, uvw).rgb, 0.0, 1.0);
+}
+#endif
+
+vec3 toneMapColor(vec3 color) {
     if (pc.params.z == OUTPUT_PQ_TO_SDR) {
         color = pqToSdr(color);
     }
     else if (pc.params.z == OUTPUT_HLG_TO_SDR) {
         color = hlgToSdr(color);
     }
+    return color;
+}
 
+vec4 ditherAndEmit(vec3 color) {
     float amplitude = pc.params.x;
     if (amplitude > 0.0) {
         // Triangular dither of +/- 1 LSB from two decorrelated noise samples, moved each
@@ -113,4 +136,12 @@ vec4 outputColor(vec3 color) {
     }
 
     return vec4(color, 1.0);
+}
+
+vec4 outputColor(vec3 color) {
+    color = toneMapColor(color);
+#ifdef LUT3D
+    color = applyLut3D(color);
+#endif
+    return ditherAndEmit(color);
 }

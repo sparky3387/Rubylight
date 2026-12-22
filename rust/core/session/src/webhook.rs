@@ -28,6 +28,7 @@ pub const EVENTS: &[&str] = &[
     "session.ended",
     "power.restart",
     "power.shutdown",
+    "power.hibernate",
     "update.started",
 ];
 pub const HEADER_EVENT: &str = "X-Rubylight-Event";
@@ -125,10 +126,19 @@ pub fn encode_secrets(secrets: &BTreeMap<String, String>) -> Result<Vec<u8>> {
     })?)
 }
 
+static SECRETS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic counter incremented whenever [`save_secrets`] persists updated webhook secrets.
+pub fn secrets_epoch() -> u64 {
+    SECRETS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Persists webhook secrets keyed by URL atomically inside the protected
 /// credentials folder.
 pub fn save_secrets(path: &Path, secrets: &BTreeMap<String, String>) -> Result<()> {
-    crate::state::atomic_write(path, &encode_secrets(secrets)?)
+    crate::state::atomic_write(path, &encode_secrets(secrets)?)?;
+    SECRETS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
 /// Reads hooks from `config` merged with secrets from `secrets_path(directory)`.
@@ -137,7 +147,11 @@ pub fn load_from_profile(
     config: &butterpollo_config::config::Config,
     directory: &Path,
 ) -> Vec<Webhook> {
-    let text = config.get("webhooks", "[]");
+    load_from_profile_raw(config.get("webhooks", "[]"), directory)
+}
+
+/// Parses serialized `webhooks` config text merged with secrets from `secrets_path(directory)`.
+pub fn load_from_profile_raw(text: &str, directory: &Path) -> Vec<Webhook> {
     let mut hooks = match parse_webhooks_with(text, false) {
         Ok(hooks) => hooks,
         Err(error) => {
@@ -476,5 +490,13 @@ mod tests {
         )
         .unwrap();
         assert!(load_from_profile(&missing_cfg, dir.path()).is_empty());
+
+        let before = secrets_epoch();
+        let secrets = BTreeMap::from([("https://example.test/hook".into(), "rotated-val".into())]);
+        save_secrets(&secrets_path(dir.path()), &secrets).unwrap();
+        assert!(secrets_epoch() > before);
+        let raw_loaded = load_from_profile_raw(config.get("webhooks", "[]"), dir.path());
+        assert_eq!(raw_loaded.len(), 1);
+        assert_eq!(raw_loaded[0].secret, "rotated-val");
     }
 }

@@ -7,7 +7,6 @@
     <string name="summary_check_updates">Автоматически проверять обновления при запуске без самостоятельной установки.</string>
     <string name="title_check_updates_now">Проверить обновления сейчас</string>
     <string name="summary_check_updates_now">Проверить прямо сейчас наличие новой версии Nightjar.</string>
-    <string name="update_checking">Проверка обновлений…</string>
     <string name="update_up_to_date">Установлена последняя версия</string>
     <string name="update_check_failed">Не удалось проверить обновления</string>
     <string name="update_available_title">Доступно обновление</string>

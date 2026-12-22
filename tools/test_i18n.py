@@ -100,7 +100,10 @@ class LiveRepoCheckTests(unittest.TestCase):
         self.assertTrue(data['ok'])
         self.assertEqual(data['surfaces']['host']['locales'], 22)
         self.assertEqual(data['surfaces']['desktop']['locales'], 14)
-        self.assertEqual(data['surfaces']['android']['folders'], 42)
+        # Size qualifiers can be added without adding a translation. Every
+        # existing resource folder must still be included in the XML checks.
+        resource_dirs = (ROOT / i18n.ANDROID_REL).glob('values*')
+        self.assertEqual(data['surfaces']['android']['folders'], sum(d.is_dir() for d in resource_dirs))
         self.assertEqual(data['surfaces']['android']['base_locales'], 14)
         self.assertEqual(data['surfaces']['android']['tv_locales'], 14)
 

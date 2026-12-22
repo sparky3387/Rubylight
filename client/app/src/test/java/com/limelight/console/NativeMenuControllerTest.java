@@ -9,26 +9,18 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
-import android.app.Application;
-
 import com.limelight.R;
-import com.limelight.nativeapi.HostEndpoint;
 import com.limelight.nativeapi.NativeApiClient;
 import com.limelight.nativeapi.NativeApiFixtures;
 
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.List;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NativeMenuControllerTest {
     /** Virtual time: tasks run in due order, as the one background thread would. */
     private static final class Clock implements NativeMenuController.Scheduler {
@@ -85,7 +77,8 @@ public class NativeMenuControllerTest {
             return null;
         }
         return new NativeApiClient(transport,
-                HostEndpoint.of(NativeApiFixtures.nativeHost("pc", "PC", true), "unique", NativeApiFixtures.crypto()));
+                NativeApiFixtures.endpoint(NativeApiFixtures.nativeHost("pc", "PC", true), "unique",
+                        NativeApiFixtures.crypto()));
     }
 
     private int calls(String op) {
@@ -126,7 +119,8 @@ public class NativeMenuControllerTest {
         NativeMenuController slow = new NativeMenuController(() -> new NativeApiClient((host, op, argument) -> {
             clock.now += 700;
             return transport.request(host, op, argument);
-        }, HostEndpoint.of(NativeApiFixtures.nativeHost("pc", "PC", true), "unique", NativeApiFixtures.crypto())),
+        }, NativeApiFixtures.endpoint(NativeApiFixtures.nativeHost("pc", "PC", true), "unique",
+                NativeApiFixtures.crypto())),
                 clock, Runnable::run);
         slow.start(states::add);
         clock.advanceTo(0);

@@ -184,6 +184,26 @@ pub fn warning_for(vrr_active: bool, state: OverlayState) -> Option<String> {
     (vrr_active && state == OverlayState::Off).then(|| tr(OVERLAY_VRR_HINT_EN).to_owned())
 }
 
+#[cfg(target_os = "linux")]
+fn is_steamos() -> bool {
+    static STEAMOS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STEAMOS.get_or_init(|| {
+        std::env::var("SteamOS").ok().as_deref() == Some("1")
+            || std::fs::read_to_string("/run/host/os-release")
+                .ok()
+                .is_some_and(|text| is_steamos_os_release(&text))
+            || std::fs::read_to_string("/etc/os-release")
+                .ok()
+                .is_some_and(|text| is_steamos_os_release(&text))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn is_flatpak() -> bool {
+    static FLATPAK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FLATPAK.get_or_init(|| Path::new("/.flatpak-info").exists())
+}
+
 /// Runs the live read-only SteamOS Gamescope Performance Overlay check for a VRR stream.
 /// Returns `None` on non-Linux systems, when VRR is off, outside SteamOS Gamescope, or whenever
 /// telemetry is unavailable or ambiguous.
@@ -197,19 +217,13 @@ pub fn live_vrr_overlay_warning(vrr_active: bool) -> Option<String> {
         if !gamescope {
             return None;
         }
-        let steamos = std::env::var("SteamOS").ok().as_deref() == Some("1")
-            || std::fs::read_to_string("/run/host/os-release")
-                .ok()
-                .is_some_and(|text| is_steamos_os_release(&text))
-            || std::fs::read_to_string("/etc/os-release")
-                .ok()
-                .is_some_and(|text| is_steamos_os_release(&text));
+        let steamos = is_steamos();
         let config_file = std::env::var_os("MANGOHUD_CONFIGFILE").map(std::path::PathBuf::from);
         let config_env = std::env::var("MANGOHUD_CONFIG").ok();
         let runtime_dir = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
         let gamescope_stats = std::env::var("GAMESCOPE_STATS").ok();
         let steam_use_mangoapp = std::env::var("STEAM_USE_MANGOAPP").ok().as_deref() == Some("1");
-        let in_flatpak = Path::new("/.flatpak-info").exists();
+        let in_flatpak = is_flatpak();
         let env = ProbeEnv {
             steamos,
             gamescope,

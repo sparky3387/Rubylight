@@ -58,9 +58,29 @@ mod tests {
         };
         assert!(odd.token_for(PcPower::Restart).is_err());
         assert_eq!(
-            (PcPower::Restart.path(), PcPower::ShutDown.feature()),
-            ("power/restart", "power.shutdown")
+            (
+                PcPower::Restart.path(),
+                PcPower::ShutDown.feature(),
+                PcPower::Hibernate.path(),
+                PcPower::Hibernate.feature()
+            ),
+            (
+                "power/restart",
+                "power.shutdown",
+                "power/hibernate",
+                "power.hibernate"
+            )
         );
+        // Older hosts omit `hibernate`, which decodes as unavailable; newer hosts populate it.
+        assert!(offer.token_for(PcPower::Hibernate).is_err());
+        let with_hib: PcPowerOffer = serde_json::from_str(
+            r#"{"restart":{"available":false,"reason":"Restart and shut down PC is off for this device."},
+                "shutdown":{"available":false,"reason":"Restart and shut down PC is off for this device."},
+                "hibernate":{"available":true,"reason":null},"token":"cd","wake_from_off":true}"#,
+        )
+        .unwrap();
+        assert_eq!(with_hib.token_for(PcPower::Hibernate), Ok("cd"));
+        assert!(with_hib.token_for(PcPower::Restart).is_err());
     }
 
     #[test]

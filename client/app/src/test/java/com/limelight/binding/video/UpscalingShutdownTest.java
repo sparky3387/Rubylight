@@ -23,9 +23,21 @@ import static org.junit.Assert.*;
 
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 29, application = Application.class,
-        shadows = com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
+        shadows = {com.limelight.PcViewLifecycleTest.NoNativeMoonBridge.class,
+                UpscalingShutdownTest.FastSubmitHandoffClose.class},
         instrumentedPackages = {"com.limelight.nvstream.jni", "com.limelight.binding.video"})
 public class UpscalingShutdownTest {
+    /** Shortens each 1 s poll in {@link MediaCodecDecodeLoop#awaitSubmitWorker} so all 30 retries run in ~150 ms. */
+    @org.robolectric.annotation.Implements(value = SubmitHandoff.class, isInAndroidSdk = false)
+    public static class FastSubmitHandoffClose {
+        @org.robolectric.annotation.RealObject private SubmitHandoff<?> real;
+
+        @org.robolectric.annotation.Implementation
+        public boolean close(long joinMs) {
+            return org.robolectric.shadow.api.Shadow.directlyOn(real, SubmitHandoff.class, "close",
+                    ReflectionHelpers.ClassParameter.from(long.class, joinMs > 10 ? 5L : joinMs));
+        }
+    }
     private static GlesUpscaler allocateStubUpscaler(boolean frameWarp) {
         GlesUpscaler upscaler = Shadow.newInstanceOf(GlesUpscaler.class);
         ReflectionHelpers.setField(upscaler, "frameWarp", frameWarp);

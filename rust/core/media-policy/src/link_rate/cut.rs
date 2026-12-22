@@ -31,7 +31,7 @@ impl LinkRate {
             && self
                 .failed_at
                 .is_some_and(|at| failed * 100 <= at * (100 + EDGE_PERCENT));
-        let repeat = retry_failed || same_edge || lower_probe_edge;
+        let repeat = retry_failed || same_edge || lower_probe_edge || self.queue_steps >= 2;
         self.retry_wait = if repeat {
             (self.retry_wait * 2).clamp(RETRY_FIRST, RETRY_MAX)
         } else {
@@ -56,6 +56,7 @@ impl LinkRate {
         period: Duration,
         current_kbps: u32,
     ) {
+        self.expire_encoder_floor(now);
         let from_kbps = if self.state == State::Full {
             current_kbps.min(self.ceiling_kbps)
         } else {
@@ -150,6 +151,7 @@ impl LinkRate {
         self.overshoots = 0;
         let observed = offered.min(self.ceiling_total(fec, period));
         self.encoder_floor = Some(observed);
+        self.encoder_floor_at = Some(now);
         self.current = observed.max(cur);
         self.good = self.current;
         self.confirmed = None;
@@ -249,6 +251,11 @@ impl LinkRate {
             .is_some_and(|at| now.saturating_duration_since(at) < EVIDENCE_WINDOW);
         let lowest = if repeat {
             REPEAT_CUT_FLOOR_BPS
+        } else if holdable && held.is_none() && self.isolated_burst(now, period) {
+            // All three frames in a short gap failed, but that tiny sample
+            // cannot estimate sustained throughput. Still make the ordinary
+            // unknown-share cut immediately, with no change to repeat cuts.
+            from * UNKNOWN_SHARE_PERCENT / 100
         } else {
             from * MIN_CUT_PERCENT / 100
         };
@@ -358,6 +365,7 @@ impl LinkRate {
         period: Duration,
         current_kbps: u32,
     ) {
+        self.expire_encoder_floor(now);
         let from_kbps = if self.state == State::Full {
             current_kbps.min(self.ceiling_kbps)
         } else {
@@ -406,7 +414,8 @@ impl LinkRate {
         self.learn(target, failed, now, retry, failing.is_some());
         let knee = self
             .bad
-            .is_some_and(|bad| cur * 100 >= bad * KNEE_CUT_PERCENT);
+            .is_some_and(|bad| cur * 100 >= bad * KNEE_CUT_PERCENT)
+            || self.queue_steps >= 2;
         self.bad = Some(self.bad.map_or(cur, |bad| bad.min(cur)));
         self.current = target;
         self.good = target;
@@ -469,5 +478,46 @@ impl LinkRate {
     pub(super) fn forget_knee(&mut self) {
         self.knee = HOLD;
         self.knee_until = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtsp::Negotiated;
+
+    #[test]
+    fn repeated_queue_cuts_back_off_instead_of_resetting_hold_and_retry_wait() {
+        let now = Instant::now();
+        let stream = Negotiated {
+            bitrate_kbps: 50_000,
+            ..Default::default()
+        };
+        let mut rate = LinkRate::new(true, &stream, 0, 20);
+        let period = Duration::from_micros(16_667);
+
+        // First standing-queue cut (12 % step down) starts at HOLD.
+        rate.queue_cut(now, 20, period, 50_000);
+        assert_eq!(rate.queue_steps, 1);
+        assert_eq!(rate.retry_wait, HOLD);
+        assert_eq!(rate.hold, HOLD);
+
+        // Second consecutive standing-queue cut (12 % lower, outside EDGE_PERCENT = 10 %)
+        // must be recognized as a repeat edge so retry_wait and hold back off.
+        let t2 = now + Duration::from_secs(3);
+        let cur_kbps = rate.encoder_kbps(20, period);
+        rate.queue_cut(t2, 20, period, cur_kbps);
+        assert_eq!(rate.queue_steps, 2);
+        assert!(rate.learned.is_some());
+        assert_eq!(rate.retry_wait, RETRY_FIRST);
+        assert_eq!(rate.hold, HOLD * 2);
+
+        // Third consecutive standing-queue cut doubles both waits again.
+        let t3 = t2 + Duration::from_secs(3);
+        let cur_kbps = rate.encoder_kbps(20, period);
+        rate.queue_cut(t3, 20, period, cur_kbps);
+        assert_eq!(rate.queue_steps, 3);
+        assert_eq!(rate.retry_wait, RETRY_FIRST * 2);
+        assert_eq!(rate.hold, HOLD * 4);
     }
 }

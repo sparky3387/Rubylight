@@ -7,6 +7,30 @@ use anyhow::{Context, Result};
 use butterpollo_session::state::{App, PrepCommand};
 use std::collections::{BTreeMap, HashMap};
 
+/// Sanitizes an application display name before placing it in `SUNSHINE_APP_NAME` /
+/// `APOLLO_APP_NAME`, which `expand()` substitutes into `cmd.exe` command templates.
+/// Matches `butterpollo_crypto::pairing::command_device_name` by replacing shell
+/// metacharacters (`&`, `|`, `"`, `(`, `)`, `%`, `^`, `<`, `>`, `;`, `\r`, `\n`, etc.)
+/// while keeping normal letters, digits, spaces, and benign punctuation intact.
+fn command_app_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | ':') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Sanitizes an application UUID before placing it in `APOLLO_APP_UUID`.
+fn command_app_uuid(uuid: &str) -> String {
+    uuid.chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect()
+}
+
 /// Whether starting the app runs any command, which needs the user's
 /// environment and token.
 fn runs_commands(h: &crate::state::Shared, app: &App) -> bool {
@@ -32,6 +56,29 @@ pub const BACKGROUND_ARG: &str = "rubylightBackgroundStream";
 /// The launch argument the host sets when stream-scoped Steam Big Picture is enabled for
 /// this launch's effective configuration (never accepted from client query parameters).
 pub const STEAM_BIG_PICTURE_ARG: &str = "rubylightSteamBigPicture";
+/// Host-only launch decision. HTTPS launches always replace the query value.
+pub(crate) const SDL_GAMEPAD_ARG: &str = "rubylightSdlGamepadCompatibility";
+
+/// Pass the SDL hint to the game and its children only. Keep the environment used
+/// by preparation, undo and client commands intact, including explicit user hints.
+pub(super) fn game_environment(
+    environment: &BTreeMap<String, String>,
+    sdl_gamepad: bool,
+) -> std::borrow::Cow<'_, BTreeMap<String, String>> {
+    const RAW_INPUT: &str = "SDL_JOYSTICK_RAWINPUT";
+    let mut game = std::borrow::Cow::Borrowed(environment);
+    if sdl_gamepad
+        && !environment.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case(RAW_INPUT)
+                || (key.eq_ignore_ascii_case("SDL_XINPUT_ENABLED")
+                    && butterpollo_config::config::parse_boolean(value) == Some(false))
+        })
+    {
+        game.to_mut().insert(RAW_INPUT.into(), "0".into());
+    }
+    game
+}
+
 /// A failed preparation command as the device shows it: the app, which command (counted
 /// across the global ones and the app's own, in the order they run), what went wrong and
 /// where to look.
@@ -117,6 +164,13 @@ pub(super) fn launch_with_environment(
             placeholder.prep.clear();
             placeholder.extra.remove("detached");
             placeholder.extra.remove("state-cmd");
+            placeholder.extra.remove("steam-id");
+            placeholder.extra.remove("steam-install-dir");
+            placeholder.extra.remove("launcher-install-dir");
+            placeholder.extra.remove("launcher-launch");
+            placeholder.extra.remove("launcher-command");
+            placeholder.extra.remove("playnite-id");
+            placeholder.extra.remove("playnite-fullscreen");
             placeholder
                 .extra
                 .insert("exclude-global-prep-cmd".into(), true.into());
@@ -147,8 +201,6 @@ pub(super) fn launch_with_environment(
             return Ok(running);
         }
     };
-    // A broken or outdated mod install fails the launch here, loudly.
-    crate::neural::before_launch(h, app)?;
     let mut app = app.clone();
     let document = h.app_document.read().unwrap();
     if let Some(values) = document.get("env").and_then(serde_json::Value::as_object) {
@@ -203,7 +255,7 @@ pub(super) fn launch_with_environment(
     );
     for (name, value) in [
         ("SUNSHINE_APP_ID", app.id().to_string()),
-        ("SUNSHINE_APP_NAME", app.name.clone()),
+        ("SUNSHINE_APP_NAME", command_app_name(&app.name)),
         ("SUNSHINE_CLIENT_WIDTH", render_width.to_string()),
         ("SUNSHINE_CLIENT_HEIGHT", render_height.to_string()),
         (
@@ -273,11 +325,12 @@ pub(super) fn launch_with_environment(
     for (name, value) in [
         (
             "APOLLO_APP_UUID",
-            app.extra
-                .get("uuid")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default()
-                .to_owned(),
+            command_app_uuid(
+                app.extra
+                    .get("uuid")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default(),
+            ),
         ),
         (
             "APOLLO_CLIENT_RENDER_WIDTH",
@@ -360,6 +413,12 @@ pub(super) fn launch_with_environment(
         .map(str::to_owned);
     let fullscreen = app.cmd.trim().is_empty() && playnite_fullscreen(&app);
     let config = h.config.read().unwrap().clone();
+    let sdl_gamepad = !fullscreen
+        && playnite_id.is_none()
+        && match args.get(SDL_GAMEPAD_ARG) {
+            Some(value) => value == "1",
+            None => crate::stream::console_sdl_gamepad(&config, &app)?,
+        };
     // Lossless Scaling scales the focused window; it would pull the game in
     // front of the person using the PC.
     let lossless = if fullscreen || background {
@@ -406,6 +465,7 @@ pub(super) fn launch_with_environment(
         cancellation.as_deref(),
         exit_grace,
         steam_big_picture.then(|| h.directory.clone()),
+        sdl_gamepad,
     ) {
         Ok(running) => running,
         Err(error) => {
@@ -496,6 +556,45 @@ fn playnite_fullscreen(app: &App) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sdl_gamepad_hint_preserves_user_choices_and_background_input() {
+        let raw = "SDL_JOYSTICK_RAWINPUT";
+        let background = "SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS";
+        let base = BTreeMap::from([(background.into(), "1".into())]);
+        assert_eq!(*game_environment(&base, false), base);
+        let game = game_environment(&base, true);
+        assert_eq!(game[raw], "0");
+        assert_eq!(game[background], "1");
+        assert!(!base.contains_key(raw));
+        for (key, value) in [
+            (raw, "1"),
+            ("Sdl_Joystick_RawInput", "0"),
+            ("sdl_joystick_rawinput", ""),
+            ("SDL_XINPUT_ENABLED", "0"),
+            ("sdl_xinput_enabled", "false"),
+        ] {
+            let env = BTreeMap::from([(key.into(), value.into())]);
+            assert_eq!(*game_environment(&env, true), env);
+        }
+    }
+
+    #[test]
+    fn console_sdl_gamepad_requires_explicit_on_and_honors_the_app_override() {
+        let mut app: App = serde_json::from_value(serde_json::json!({"name":"Console"})).unwrap();
+        let mut config = butterpollo_config::config::Config::default();
+        assert!(!crate::stream::console_sdl_gamepad(&config, &app).unwrap());
+        config
+            .values
+            .insert("sdl_gamepad_compatibility".into(), "on".into());
+        assert!(crate::stream::console_sdl_gamepad(&config, &app).unwrap());
+        app.extra.insert(
+            "config-overrides".into(),
+            serde_json::json!({"sdl_gamepad_compatibility":"off"}),
+        );
+        assert!(!crate::stream::console_sdl_gamepad(&config, &app).unwrap());
+        assert_eq!(config.get("sdl_gamepad_compatibility", ""), "on");
+    }
 
     #[test]
     fn explicit_zero_arg_overrides_global_steam_big_picture_true() {

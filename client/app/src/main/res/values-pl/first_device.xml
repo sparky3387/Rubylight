@@ -55,7 +55,6 @@
     <string name="connection_test_failed">Szybkość niezmierzona: test się nie powiódł</string>
     <string name="pair_connection_fix">Użyj tej samej sieci i uruchom aplikację do strumieniowania na komputerze.\nSprawdź jego zaporę, a potem spróbuj ponownie.</string>
     <string name="pair_try_again">Spróbuj ponownie</string>
-    <string name="discovery_add">Dodaj komputer ręcznie</string>
     <string name="discovery_help">Pomoc w parowaniu</string>
     <string name="wol_help_title">Skonfiguruj Wake-on-LAN</string>
     <string name="wol_help_text">Wybudza uśpiony komputer z tego urządzenia. Komputer musi mieć włączone Wake-on-LAN i przewodowe połączenie z siecią, a to urządzenie musiało już raz połączyć się z nim, gdy był wybudzony.</string>

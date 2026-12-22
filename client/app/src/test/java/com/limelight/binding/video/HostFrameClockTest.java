@@ -25,21 +25,34 @@ public class HostFrameClockTest {
     private static final class FakeBridge implements HostFrameClock.Bridge {
         final java.util.concurrent.CountDownLatch probes = new java.util.concurrent.CountDownLatch(2);
         volatile int starts, schedules, stops;
+        volatile boolean running;
+        volatile long statsFrames, statsLate;
         volatile boolean adaptive;
         @Override public void start(int minIntervalUs, boolean adaptive) {
             starts++;
+            running = true;
             this.adaptive = adaptive;
         }
-        @Override public void stop() { stops++; }
+        @Override public void stop() {
+            stops++;
+            running = false;
+        }
         @Override public void reset() { }
         @Override public boolean schedule(long hostUs, long readyNs, long[] out) {
             schedules++;
+            statsFrames++;
             out[0] = readyNs + 5_000_000L;
             out[1] = 5_000;
             out[2] = -1;
             return true;
         }
-        @Override public boolean stats(long[] out) { return false; }
+        @Override public boolean stats(long[] out) {
+            if (!running || statsFrames == 0) return false;
+            out[0] = statsFrames;
+            out[1] = statsLate;
+            out[2] = -1;
+            return true;
+        }
         @Override public boolean offset(long[] out) { out[0] = -3955; out[1] = 90; return true; }
         @Override public void probe() { probes.countDown(); }
         long[] lastGridCall;
@@ -49,6 +62,8 @@ public class HostFrameClockTest {
         @Override public boolean scheduleOnGrid(long hostUs, long readyNs, long anchorNs, long intervalNs,
                 long leadNs, long slackNs, long[] out) {
             gridCalls++;
+            statsFrames++;
+            statsLate++;
             lastGridCall = new long[] {hostUs, readyNs, anchorNs, intervalNs, leadNs, slackNs};
             out[0] = readyNs + 2_000_000L;
             out[1] = anchorNs + 3 * intervalNs;
@@ -221,5 +236,26 @@ public class HostFrameClockTest {
         } finally {
             clock.stop();
         }
+    }
+
+    @Test public void summarySurvivesStopAfterNativeClockIsCleared() {
+        FakeBridge bridge = new FakeBridge();
+        HostFrameClock clock = new HostFrameClock(bridge, 60_000);
+        assertNull(clock.summary());
+        clock.start(120, true, false);
+        clock.onQueued(1_000, 90_000_000L);
+        clock.onQueued(1_001, 90_011_111L);
+        clock.presentNs(1_000, 1_000_000_000L);
+        clock.presentOnGrid(1_001, 1_011_111_000L, 1_000_000_000L, 8_333_333L, 2_000_000L, 0L,
+                new HostFrameClock.GridPlan());
+        assertEquals("avg hold 3.5 ms, late 1/2", clock.summary());
+        clock.stop();
+        assertEquals("stop snapshots before clearing the native clock", "avg hold 3.5 ms, late 1/2", clock.summary());
+        clock.stop();
+        assertEquals("a second stop preserves the snapshot", "avg hold 3.5 ms, late 1/2", clock.summary());
+        bridge.statsFrames = 0;
+        bridge.statsLate = 0;
+        clock.start(120, false, false);
+        assertNull("a new stream clears the previous summary", clock.summary());
     }
 }

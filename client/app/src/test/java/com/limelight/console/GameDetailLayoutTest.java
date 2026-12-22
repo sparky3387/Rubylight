@@ -9,6 +9,7 @@ import android.app.Application;
 import android.content.Context;
 import android.content.Intent;
 import android.content.res.TypedArray;
+import android.graphics.Bitmap;
 import android.os.Build;
 import android.preference.PreferenceManager;
 import android.util.TypedValue;
@@ -37,6 +38,7 @@ import org.robolectric.android.controller.ActivityController;
 import org.robolectric.annotation.Config;
 import org.robolectric.annotation.GraphicsMode;
 import org.robolectric.shadows.ShadowLooper;
+import org.robolectric.util.ReflectionHelpers;
 
 import java.io.File;
 import java.util.Collections;
@@ -140,6 +142,64 @@ public class GameDetailLayoutTest {
                 bottomOnScreen(play) <= bottomOnScreen(scroller));
     }
 
+    @Test
+    @Config(qualifiers = "es-w320dp-h640dp-port-xhdpi")
+    public void narrowOfflinePhoneKeepsTheWakeAndCheckLabels() {
+        assertOfflineActionsFit();
+    }
+
+    @Test
+    @Config(qualifiers = "es-w640dp-h320dp-land-xhdpi")
+    public void shortOfflineLandscapeWrapsTheWakeAndCheckButtons() {
+        assertOfflineActionsFit();
+    }
+
+    @Test
+    @Config(qualifiers = "es-w960dp-h540dp-land-television-xhdpi")
+    public void offlineTelevisionKeepsBothActionsFocusableAtLargeText() {
+        assertOfflineActionsFit();
+    }
+
+    private void assertOfflineActionsFit() {
+        try (ActivityController<GameDetailShellTest.Detail> controller = open(1.5f)) {
+            GameDetailShellTest.Detail page = controller.get();
+            page.covers = new CoverLoaders(page, "test-device", 200);
+            ComputerDetails pc = NativeApiFixtures.nativeHost("tower", "Tower", false);
+            pc.macAddress = "aa:bb:cc:dd:ee:ff";
+            HostFeed feed = ReflectionHelpers.getField(page, "feed");
+            feed.update(pc);
+            page.render(GameDetailModel.of(ConsoleSnapshot.empty(), pc.uuid, 11, LONG_TITLE,
+                    pc.name, false, false, false), pc);
+            View root = page.getWindow().getDecorView();
+            int width = page.getResources().getDisplayMetrics().widthPixels;
+            int height = page.getResources().getDisplayMetrics().heightPixels;
+            root.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
+                    View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
+            root.layout(0, 0, width, height);
+            for (int id : new int[]{R.id.detail_play, R.id.detail_stream_options, R.id.detail_favourite}) {
+                TextView action = page.findViewById(id);
+                assertTrue(action.isShown() && action.isFocusable() && action.isEnabled());
+                assertTrue(action.getLeft() >= 0 && action.getRight() <= ((View) action.getParent()).getWidth());
+                int lastLine = action.getLineCount() - 1;
+                assertTrue(lastLine >= 0);
+                assertEquals(0, action.getLayout().getEllipsisCount(lastLine));
+                assertEquals(action.getText().length(), action.getLayout().getLineEnd(lastLine));
+            }
+            assertEquals(page.getString(R.string.console_wake_and_play),
+                    ((TextView) page.findViewById(R.id.detail_play)).getText().toString());
+            assertEquals(page.getString(R.string.files_refresh),
+                    ((TextView) page.findViewById(R.id.detail_stream_options)).getText().toString());
+            if (page.findViewById(R.id.detail_sheet) != null) {
+                View check = page.findViewById(R.id.detail_stream_options);
+                View star = page.findViewById(R.id.detail_favourite);
+                assertTrue(check.getTop() > star.getBottom());
+                assertEquals(star.getWidth(), check.getWidth());
+                assertEquals(star.getId(), check.getNextFocusUpId());
+            }
+            assertTrue(page.findViewById(R.id.detail_profile).isFocusable());
+        }
+    }
+
     /**
      * A phone 360 dp across held sideways leaves 336 dp under its status bar. The title takes two lines and the text is
      * at the largest size Android's slider had for years (1.3): Play still shows without scrolling.
@@ -185,7 +245,9 @@ public class GameDetailLayoutTest {
             View play = page.findViewById(R.id.detail_play);
             assertNotNull(spacer);
             assertNotNull(sheet);
-            assertTrue("unobstructed sharp hero art sits above the sheet", spacer.getHeight() > 0);
+            assertTrue("the toolbar clears the title", spacer.getHeight() >= page.findViewById(R.id.detail_top_bar).getHeight());
+            assertEquals("a missing wide image reserves only enough room for Back", 76f,
+                    spacer.getHeight() / page.getResources().getDisplayMetrics().density, 1f);
             assertTrue("hero spacer is above the sheet", bottomOnScreen(spacer) <= bottomOnScreen(sheet) - sheet.getHeight() + 2);
             assertTrue("compact horizontal cover stands beside the title inside the sheet",
                     cover.getRight() <= title.getLeft() + cover.getWidth());
@@ -200,6 +262,35 @@ public class GameDetailLayoutTest {
         } finally {
             controller.pause().stop().destroy();
         }
+    }
+
+    @Test
+    @Config(qualifiers = "w412dp-h915dp-port-xhdpi")
+    public void onlyWideArtworkBeforeInteractionCanMoveThePrimaryAction() throws Exception {
+        Bitmap wide = Bitmap.createBitmap(640, 360, Bitmap.Config.ARGB_8888);
+        Bitmap portrait = Bitmap.createBitmap(120, 180, Bitmap.Config.ARGB_8888);
+        for (boolean pressed : new boolean[]{true, false}) {
+            try (ActivityController<GameDetailShellTest.Detail> controller = open(1f)) {
+                GameDetailShellTest.Detail page = page(controller, 1f);
+                page.heroStageForTest().setWorker(Runnable::run);
+                View spacer = page.findViewById(R.id.detail_hero_spacer);
+                int compact = spacer.getLayoutParams().height;
+                GameDetailView view = ReflectionHelpers.getField(page, "views");
+                arrive(view, portrait);
+                assertEquals(compact, spacer.getLayoutParams().height);
+                if (pressed) page.onUserInteraction();
+                arrive(view, wide);
+                assertEquals(!pressed, page.heroStageForTest().hasArt());
+                if (pressed) assertEquals(compact, spacer.getLayoutParams().height);
+                else assertTrue(spacer.getLayoutParams().height > compact * 2);
+            }
+        }
+    }
+
+    private static void arrive(GameDetailView view, Bitmap bitmap) {
+        ReflectionHelpers.callInstanceMethod(view, "showHeader",
+                ReflectionHelpers.ClassParameter.from(Bitmap.class, bitmap),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false));
     }
 
     /**

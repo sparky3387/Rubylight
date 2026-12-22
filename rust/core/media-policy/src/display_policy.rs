@@ -72,6 +72,34 @@ impl VirtualDisplayRequest<'_> {
     }
 }
 
+/// Tolerance (millihertz) for exact refresh-rate comparisons: covers rational
+/// NTSC rounding (`60000/1001 ≈ 59940.06` vs `59940`, and `24000/1001 ≈ 23976.02`
+/// vs `clientRefreshRateX100:2398` → `23980`) while distinguishing every
+/// fractional rate from its integer neighbor (`23.98` vs `24` = 20 mHz,
+/// `29.97` vs `30` = 30 mHz, `59.94` vs `60` = 60 mHz, `119.88` vs `120` = 120 mHz).
+pub const EXACT_RATE_TOLERANCE_MHZ: u32 = 5;
+
+/// Tolerance (millihertz) when an integer display request lands on a physical
+/// monitor's nominal rational timing (e.g. requesting `60.000` on a `59.940` Hz TV).
+pub const NOMINAL_RATE_TOLERANCE_MHZ: u32 = 500;
+
+/// Strict, symmetric refresh match used for exact fractional targets,
+/// recorded-mode restoration, and settle-drift detection.
+pub fn refresh_matches_exact(expected_mhz: u32, actual_mhz: u32) -> bool {
+    expected_mhz.abs_diff(actual_mhz) <= EXACT_RATE_TOLERANCE_MHZ
+}
+
+/// Whether `actual_mhz` satisfies `requested_mhz`: explicit fractional requests
+/// (`59_940`, `119_880`, `23_976`, ...) require [`refresh_matches_exact`], while
+/// integer requests tolerate nominal rational panel timings within half a hertz.
+pub fn refresh_matches(requested_mhz: u32, actual_mhz: u32) -> bool {
+    if requested_mhz.is_multiple_of(1000) {
+        requested_mhz.abs_diff(actual_mhz) <= NOMINAL_RATE_TOLERANCE_MHZ
+    } else {
+        refresh_matches_exact(requested_mhz, actual_mhz)
+    }
+}
+
 /// The physical display mode to apply for a stream, given the modes the display
 /// supports as (width, height, refresh Hz), the requested resolution and refresh
 /// (millihertz), and the current mode.
@@ -86,7 +114,14 @@ pub fn physical_mode(
     current: (u32, u32, u32),
 ) -> (u32, u32, u32) {
     let (current_width, current_height, current_rate) = current;
-    let hz = |millihertz: u32| millihertz.saturating_add(500) / 1000;
+    // Windows GDI truncates fractional NTSC rates (59.94 -> 59, 119.88 -> 119),
+    // while some panels expose only the rounded integer label; accept either as
+    // a candidate when the request is fractional and verify via CCD after apply.
+    let gdi_matches = |gdi_hz: u32, millihertz: u32| {
+        let rounded = millihertz.saturating_add(500) / 1000;
+        let truncated = millihertz / 1000;
+        gdi_hz == rounded || (!millihertz.is_multiple_of(1000) && gdi_hz == truncated)
+    };
     let (width, height) = requested
         .0
         .filter(|(w, h)| supported.iter().any(|m| m.0 == *w && m.1 == *h))
@@ -96,7 +131,7 @@ pub fn physical_mode(
         .filter(|rate| {
             supported
                 .iter()
-                .any(|m| m.0 == width && m.1 == height && m.2 == hz(*rate))
+                .any(|m| m.0 == width && m.1 == height && gdi_matches(m.2, *rate))
         })
         .or_else(|| {
             // Keep the current refresh when it exists at the chosen resolution;
@@ -104,7 +139,7 @@ pub fn physical_mode(
             let at = |rate: u32| {
                 supported
                     .iter()
-                    .any(|m| m.0 == width && m.1 == height && m.2 == hz(rate))
+                    .any(|m| m.0 == width && m.1 == height && gdi_matches(m.2, rate))
             };
             if at(current_rate) {
                 Some(current_rate)
@@ -155,8 +190,8 @@ fn report_mode_with(
     }
     if requested
         .1
-        .is_some_and(|rate| rate.abs_diff(actual.2) > 500)
-        || actual.2.saturating_add(500) < stream_rate
+        .is_some_and(|rate| !refresh_matches(rate, actual.2))
+        || actual.2.saturating_add(NOMINAL_RATE_TOLERANCE_MHZ) < stream_rate
     {
         warnings.set("display_refresh", &format!("Display refresh is {:.3} Hz for a {:.3} fps stream; the requested rate may be unsupported or held by another stream. Fresh frames cannot exceed the display rate. Select a supported refresh or a virtual display.", f64::from(actual.2) / 1000., f64::from(stream_rate) / 1000.));
     } else {

@@ -466,7 +466,7 @@ fn make_junction(link: &Path, target: &Path) {
 
 #[test]
 fn trust_verdict_accepts_only_administrators_and_rejects_links_and_non_admins() {
-    use butterpollo_session::neural::{ADMINISTRATORS, Security};
+    use butterpollo_session::acl::{ADMINISTRATORS, Security};
     let path = Path::new(r"C:\Program Files (x86)\RivaTuner Statistics Server");
     for owner in ADMINISTRATORS {
         let sec = Security {
@@ -511,6 +511,43 @@ fn trust_verdict_accepts_only_administrators_and_rejects_links_and_non_admins() 
         let err = trust::check_security(path, &linked, mode).unwrap_err();
         assert!(err.to_string().contains("link"), "{mode:?}: {err}");
     }
+    // Windows 11 AppContainer package and capability SIDs on C:\ never grant
+    // access on their own, so they must not block RTSS, while still failing as
+    // owner or when paired with a real non-admin writer.
+    const C_CAPABILITY: &str = "S-1-15-3-65536-1888954469-739942743-1668119174-2468466756-4239452838-1296943325-355587736-700089176";
+    let cap_writer = Security {
+        link: false,
+        owner: "S-1-5-32-544".into(),
+        writers: vec!["S-1-5-18".into(), C_CAPABILITY.into(), "S-1-15-2-1".into()],
+    };
+    trust::check_security(
+        Path::new(r"C:\"),
+        &cap_writer,
+        TrustMode::AdministratorsOnly,
+    )
+    .unwrap();
+    let cap_owner = Security {
+        link: false,
+        owner: C_CAPABILITY.into(),
+        writers: vec!["S-1-5-18".into()],
+    };
+    assert!(
+        trust::check_security(Path::new(r"C:\"), &cap_owner, TrustMode::AdministratorsOnly)
+            .is_err()
+    );
+    let cap_plus_user = Security {
+        link: false,
+        owner: "S-1-5-32-544".into(),
+        writers: vec![C_CAPABILITY.into(), "S-1-5-11".into()],
+    };
+    assert!(
+        trust::check_security(
+            Path::new(r"C:\"),
+            &cap_plus_user,
+            TrustMode::AdministratorsOnly
+        )
+        .is_err()
+    );
 }
 
 #[test]
@@ -630,7 +667,7 @@ fn unc_and_device_paths_are_rejected_before_opening_handles() {
 
 #[test]
 fn trust_check_accepts_program_files_and_validates_second_drive_roots() {
-    use butterpollo_session::neural::{ADMINISTRATORS, Security};
+    use butterpollo_session::acl::{ADMINISTRATORS, Security};
     let admin = || Security {
         link: false,
         owner: ADMINISTRATORS[1].into(),
@@ -859,4 +896,139 @@ fn wait_ready_retries_until_probe_succeeds_and_surfaces_last_error_on_expiry() {
     })
     .unwrap_err();
     assert!(err.to_string().contains("UpdateProfiles"), "{err}");
+}
+
+mod ipc_tests {
+    use super::super::*;
+
+    #[test]
+    fn overlapped_rtss_pipe_round_trips_messages_and_times_out_cleanly() {
+        let (server, name) = RtssPipe::server(PIPE_PREFIX).unwrap();
+        let pid = std::process::id();
+        let client_name = name.clone();
+        let client = std::thread::spawn(move || {
+            let client = RtssPipe::client(&client_name, pid, PIPE_PREFIX).unwrap();
+            let now = Instant::now();
+            let req: Request = client
+                .receive(&PipeWait {
+                    started: now,
+                    deadline: now + Duration::from_secs(2),
+                    step: "client read",
+                    peer: None,
+                })
+                .unwrap();
+            assert!(req.reload);
+            client
+                .send(
+                    &Response::Step {
+                        step: "SaveProfile".into(),
+                    },
+                    &PipeWait {
+                        started: now,
+                        deadline: now + Duration::from_secs(2),
+                        step: "client step",
+                        peer: None,
+                    },
+                )
+                .unwrap();
+            client
+                .send(
+                    &Response::Done {
+                        reply: Reply {
+                            flags: 0,
+                            values: BTreeMap::new(),
+                        },
+                    },
+                    &PipeWait {
+                        started: now,
+                        deadline: now + Duration::from_secs(2),
+                        step: "client reply",
+                        peer: None,
+                    },
+                )
+                .unwrap();
+            let _: () = client
+                .receive(&PipeWait {
+                    started: now,
+                    deadline: now + Duration::from_secs(2),
+                    step: "client ack",
+                    peer: None,
+                })
+                .unwrap();
+        });
+
+        let now = Instant::now();
+        server
+            .connect(
+                pid,
+                &PipeWait {
+                    started: now,
+                    deadline: now + Duration::from_secs(2),
+                    step: "starting",
+                    peer: None,
+                },
+            )
+            .unwrap();
+        server
+            .send(
+                &Request {
+                    root: PathBuf::from(r"C:\RTSS"),
+                    set: BTreeMap::new(),
+                    disabled: Some(false),
+                    reload: true,
+                },
+                &PipeWait {
+                    started: now,
+                    deadline: now + Duration::from_secs(2),
+                    step: "sending request",
+                    peer: None,
+                },
+            )
+            .unwrap();
+        let step: Response = server
+            .receive(&PipeWait {
+                started: now,
+                deadline: now + Duration::from_secs(2),
+                step: "reading request",
+                peer: None,
+            })
+            .unwrap();
+        assert!(matches!(step, Response::Step { step } if step == "SaveProfile"));
+        let done: Response = server
+            .receive(&PipeWait {
+                started: now,
+                deadline: now + Duration::from_secs(2),
+                step: "SaveProfile",
+                peer: None,
+            })
+            .unwrap();
+        assert!(matches!(done, Response::Done { .. }));
+        server
+            .send(
+                &(),
+                &PipeWait {
+                    started: now,
+                    deadline: now + Duration::from_secs(2),
+                    step: "server ack",
+                    peer: None,
+                },
+            )
+            .unwrap();
+        client.join().unwrap();
+
+        // A second server with no client must return `HelperTimeout` cleanly on deadline.
+        let (idle_server, _) = RtssPipe::server(PIPE_PREFIX).unwrap();
+        let err = idle_server
+            .connect(
+                pid,
+                &PipeWait {
+                    started: Instant::now(),
+                    deadline: Instant::now() + Duration::from_millis(20),
+                    step: "starting",
+                    peer: None,
+                },
+            )
+            .unwrap_err();
+        assert!(err.downcast_ref::<HelperTimeout>().is_some(), "{err:#}");
+    }
 }

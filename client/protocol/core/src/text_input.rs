@@ -9,12 +9,14 @@
 //! field is not sensitive.
 //!
 //! Request, little-endian: version u8, flags u8 (bit 0 notices, bit 1 surrounding text, bit 2
-//! element ids), max_text u16 (0-4096 bytes). Notice: version u8, kind u8, input_type u8,
-//! flags u8, serial u32, selection_start u16, selection_end u16 (UTF-16 code units, 0xFFFF
-//! unknown), text_len u16, reserved u16, then the UTF-8 text. From version 2 (`TextInputVersion`
-//! 2, only to a client that set bit 2) a u32 element id follows the text: the same for one
-//! focused element as long as it lives, another for another element. A host before 2 ignores
-//! bit 2 and a client before 2 the bytes past the text.
+//! element ids, bit 3 field bounding rect), max_text u16 (0-4096 bytes). Notice: version u8,
+//! kind u8, input_type u8, flags u8, serial u32, selection_start u16, selection_end u16 (UTF-16
+//! code units, 0xFFFF unknown), text_len u16, reserved u16, then the UTF-8 text. From version 2
+//! (`TextInputVersion` 2, only to a client that set bit 2) a u32 element id follows the text: the
+//! same for one focused element as long as it lives, another for another element. From version 3
+//! (`TextInputVersion` 3, only to a client that set bit 3) four u16 normalized stream coordinates
+//! (`left`, `top`, `right`, `bottom` in `0..=65535`) follow the u32 element id. An older host
+//! ignores bits it does not know and an older client ignores bytes past the fields it reads.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -31,14 +33,44 @@ pub const MAX_TEXT_BYTES: u16 = 4096;
 pub const SELECTION_UNKNOWN: u16 = 0xFFFF;
 /// Serverinfo element: the host sends notices.
 pub const SERVERINFO_FIELD: &str = "TextInputVersion";
-/// The [`SERVERINFO_FIELD`] value of a host that sends element ids on request; 1 sends none.
-pub const SERVERINFO_VERSION: u8 = 2;
+/// The [`SERVERINFO_FIELD`] value of a host that supports element ids (v2) and normalized field
+/// bounding rectangles (v3) on request; 1 sends neither, 2 sends element ids only.
+pub const SERVERINFO_VERSION: u8 = 3;
 
 const VERSION: u8 = 1;
 /// The notice version that carries an element id.
 const ELEMENT_VERSION: u8 = 2;
+/// The notice version that carries an element id and normalized field bounding rectangle.
+const FIELD_RECT_VERSION: u8 = 3;
 /// Bytes of the element id after a version 2 notice's text.
 const ELEMENT_BYTES: usize = 4;
+/// Bytes of the normalized field rectangle (`left, top, right, bottom` as four `u16`s).
+const FIELD_RECT_BYTES: usize = 8;
+
+/// Normalized bounding rectangle of the focused text field within the streamed display, where
+/// `0` is the left/top edge and [`FieldRect::MAX`] (`65535`) is the right/bottom edge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FieldRect {
+    pub left: u16,
+    pub top: u16,
+    pub right: u16,
+    pub bottom: u16,
+}
+
+impl FieldRect {
+    /// Coordinate value representing 1.0 (right or bottom edge of the streamed display).
+    pub const MAX: u16 = u16::MAX;
+
+    /// Whether the rectangle has positive width and height (`left < right && top < bottom`).
+    pub fn is_valid(self) -> bool {
+        self.left < self.right && self.top < self.bottom
+    }
+
+    /// Bottom edge as a fraction of the streamed display's height in `(0.0, 1.0]`.
+    pub fn bottom_fraction(self) -> f32 {
+        f32::from(self.bottom) / f32::from(Self::MAX)
+    }
+}
 
 /// Client to host: start or stop notices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +81,8 @@ pub struct TextInputRequest {
     pub surrounding_text: bool,
     /// The client reads version 2 notices, with the focused element's id.
     pub element_ids: bool,
+    /// The client reads version 3 notices, with the focused field's normalized bounding rect.
+    pub field_rect: bool,
     /// Most text per notice, in bytes; the host cuts at a UTF-8 boundary.
     pub max_text: u16,
 }
@@ -57,12 +91,14 @@ impl TextInputRequest {
     const NOTICES: u8 = 1;
     const SURROUNDING_TEXT: u8 = 2;
     const ELEMENT_IDS: u8 = 4;
+    const FIELD_RECT: u8 = 8;
 
     pub fn encode(&self) -> [u8; TEXT_INPUT_REQUEST_BYTES] {
         let flags = [
             (self.notices, Self::NOTICES),
             (self.surrounding_text, Self::SURROUNDING_TEXT),
             (self.element_ids, Self::ELEMENT_IDS),
+            (self.field_rect, Self::FIELD_RECT),
         ]
         .iter()
         .filter(|(set, _)| *set)
@@ -81,6 +117,7 @@ impl TextInputRequest {
             notices: data[1] & Self::NOTICES != 0,
             surrounding_text: data[1] & Self::SURROUNDING_TEXT != 0,
             element_ids: data[1] & Self::ELEMENT_IDS != 0,
+            field_rect: data[1] & Self::FIELD_RECT != 0,
             max_text,
         })
     }
@@ -170,9 +207,12 @@ pub struct TextInputNotice {
     pub selection_end: u16,
     /// Surrounding text, empty unless allowed.
     pub text: String,
-    /// The focused element's id, 0 when unknown: a lower, or a version 1 notice. Not 0, the
-    /// notice is encoded as version 2.
+    /// The focused element's id, 0 when unknown: a lower, or a version 1 notice. Not 0 (without a
+    /// field rect), the notice is encoded as version 2.
     pub element: u32,
+    /// The focused field's normalized bounding rectangle within the streamed display (`Some`
+    /// encodes as version 3, carrying both `element` and the 8-byte rectangle).
+    pub rect: Option<FieldRect>,
 }
 
 impl TextInputNotice {
@@ -188,9 +228,10 @@ impl TextInputNotice {
                 && self.text.len() <= usize::from(MAX_TEXT_BYTES))
     }
 
-    /// The wire form, or `None` for text in a sensitive or password field or past 4096 bytes.
+    /// The wire form, or `None` for text in a sensitive or password field, past 4096 bytes, or an
+    /// invalid (zero-area/inverted) [`FieldRect`].
     pub fn encode(&self) -> Option<Vec<u8>> {
-        if !self.text_allowed() {
+        if !self.text_allowed() || !self.rect.is_none_or(FieldRect::is_valid) {
             return None;
         }
         let flags = [
@@ -202,13 +243,19 @@ impl TextInputNotice {
         .iter()
         .filter(|(set, _)| *set)
         .fold(0, |flags, (_, bit)| flags | bit);
-        let version = if self.element == 0 {
-            VERSION
-        } else {
+        let version = if self.rect.is_some() {
+            FIELD_RECT_VERSION
+        } else if self.element != 0 {
             ELEMENT_VERSION
+        } else {
+            VERSION
         };
-        let mut out =
-            Vec::with_capacity(TEXT_INPUT_NOTICE_HEADER_BYTES + self.text.len() + ELEMENT_BYTES);
+        let extra = match version {
+            FIELD_RECT_VERSION => ELEMENT_BYTES + FIELD_RECT_BYTES,
+            ELEMENT_VERSION => ELEMENT_BYTES,
+            _ => 0,
+        };
+        let mut out = Vec::with_capacity(TEXT_INPUT_NOTICE_HEADER_BYTES + self.text.len() + extra);
         out.extend_from_slice(&[version, self.kind.wire(), self.input_type.wire(), flags]);
         out.extend_from_slice(&self.serial.to_le_bytes());
         out.extend_from_slice(&self.selection_start.to_le_bytes());
@@ -216,15 +263,22 @@ impl TextInputNotice {
         out.extend_from_slice(&(self.text.len() as u16).to_le_bytes());
         out.extend_from_slice(&[0, 0]);
         out.extend_from_slice(self.text.as_bytes());
-        if self.element != 0 {
+        if version >= ELEMENT_VERSION {
             out.extend_from_slice(&self.element.to_le_bytes());
+        }
+        if let Some(rect) = self.rect {
+            out.extend_from_slice(&rect.left.to_le_bytes());
+            out.extend_from_slice(&rect.top.to_le_bytes());
+            out.extend_from_slice(&rect.right.to_le_bytes());
+            out.extend_from_slice(&rect.bottom.to_le_bytes());
         }
         Some(out)
     }
 
     /// Parses a notice. Version 0, an unknown kind or input type, text that is not UTF-8,
-    /// past 4096 bytes or in a sensitive or password field, a short message and, from
-    /// version 2, a missing element id reject it. Bytes past those are ignored.
+    /// past 4096 bytes or in a sensitive or password field, a short message, a missing element id
+    /// from version 2, and a missing or invalid non-zero field rectangle from version 3 reject it.
+    /// Bytes past those are ignored.
     pub fn decode(data: &[u8]) -> Option<Self> {
         if data.len() < TEXT_INPUT_NOTICE_HEADER_BYTES || data[0] == 0 {
             return None;
@@ -239,6 +293,25 @@ impl TextInputNotice {
         } else {
             0
         };
+        let rect = if data[0] >= FIELD_RECT_VERSION {
+            let rect_start = text_end + ELEMENT_BYTES;
+            let raw = data.get(rect_start..rect_start + FIELD_RECT_BYTES)?;
+            let rect = FieldRect {
+                left: u16::from_le_bytes([raw[0], raw[1]]),
+                top: u16::from_le_bytes([raw[2], raw[3]]),
+                right: u16::from_le_bytes([raw[4], raw[5]]),
+                bottom: u16::from_le_bytes([raw[6], raw[7]]),
+            };
+            if rect.left == 0 && rect.top == 0 && rect.right == 0 && rect.bottom == 0 {
+                None
+            } else if rect.is_valid() {
+                Some(rect)
+            } else {
+                return None;
+            }
+        } else {
+            None
+        };
         let notice = Self {
             kind: NoticeKind::from_wire(data[1])?,
             input_type: InputType::from_wire(data[2])?,
@@ -251,6 +324,7 @@ impl TextInputNotice {
             selection_end: u16_at(10),
             text: String::from_utf8(text.to_vec()).ok()?,
             element,
+            rect,
         };
         notice.text_allowed().then_some(notice)
     }
@@ -278,6 +352,7 @@ mod tests {
             selection_end: 3,
             text: "zoë@".into(),
             element: 0,
+            rect: None,
         }
     }
 
@@ -287,6 +362,7 @@ mod tests {
             notices: true,
             surrounding_text: true,
             element_ids: false,
+            field_rect: false,
             max_text: 4096,
         };
         assert_eq!(request.encode(), [1, 3, 0x00, 0x10]);
@@ -297,6 +373,16 @@ mod tests {
         };
         assert_eq!(ids.encode(), [1, 7, 0x00, 0x10]);
         assert_eq!(TextInputRequest::decode(&ids.encode()), Some(ids));
+        let with_rect = TextInputRequest {
+            element_ids: true,
+            field_rect: true,
+            ..request
+        };
+        assert_eq!(with_rect.encode(), [1, 15, 0x00, 0x10]);
+        assert_eq!(
+            TextInputRequest::decode(&with_rect.encode()),
+            Some(with_rect)
+        );
         let stop = TextInputRequest::default();
         assert_eq!(stop.encode(), [1, 0, 0, 0]);
         assert_eq!(
@@ -305,6 +391,7 @@ mod tests {
                 notices: true,
                 surrounding_text: false,
                 element_ids: false,
+                field_rect: false,
                 max_text: 256,
             })
         );
@@ -325,15 +412,26 @@ mod tests {
         assert_eq!(wire[4..8], 41u32.to_le_bytes());
         assert_eq!(wire[12..16], [5, 0, 0, 0]);
         assert_eq!(TextInputNotice::decode(&wire), Some(notice()));
-        // A later version: the element id after the text, then bytes this one ignores.
+        // A later version: the element id and rect after the text, then bytes this one ignores.
+        let sample_rect = FieldRect {
+            left: 1000,
+            top: 2000,
+            right: 5000,
+            bottom: 3000,
+        };
         let mut longer = wire.clone();
-        longer[0] = 3;
+        longer[0] = 4;
         longer.extend_from_slice(&7u32.to_le_bytes());
+        longer.extend_from_slice(&sample_rect.left.to_le_bytes());
+        longer.extend_from_slice(&sample_rect.top.to_le_bytes());
+        longer.extend_from_slice(&sample_rect.right.to_le_bytes());
+        longer.extend_from_slice(&sample_rect.bottom.to_le_bytes());
         longer.extend_from_slice(b"tail");
         assert_eq!(
             TextInputNotice::decode(&longer),
             Some(TextInputNotice {
                 element: 7,
+                rect: Some(sample_rect),
                 ..notice()
             })
         );
@@ -398,6 +496,92 @@ mod tests {
         assert_eq!(lower.encode().unwrap()[0], 1);
     }
 
+    /// A notice carrying a field bounding rectangle encodes as version 3 with the 8-byte
+    /// rectangle after the 4-byte element id; version 1 and 2 readers still parse the prefix
+    /// cleanly and reject truncated or inverted version 3 payloads.
+    #[test]
+    fn field_rect_follows_element_id_from_version_3() {
+        let rect = FieldRect {
+            left: 6554,
+            top: 32768,
+            right: 58982,
+            bottom: 39321,
+        };
+        let with_rect = TextInputNotice {
+            element: 0x0102_0304,
+            rect: Some(rect),
+            ..notice()
+        };
+        let v3 = with_rect.encode().unwrap();
+        assert_eq!(v3[0], 3);
+        assert_eq!(v3.len(), TEXT_INPUT_NOTICE_HEADER_BYTES + 5 + 4 + 8);
+        assert_eq!(TextInputNotice::decode(&v3), Some(with_rect));
+
+        // Version 3 with element = 0 (client asked for rect without element_ids) still works.
+        let rect_only = TextInputNotice {
+            element: 0,
+            rect: Some(rect),
+            ..notice()
+        };
+        let v3_no_id = rect_only.encode().unwrap();
+        assert_eq!(v3_no_id[0], 3);
+        assert_eq!(TextInputNotice::decode(&v3_no_id), Some(rect_only));
+
+        // Truncated v3 payload is rejected.
+        assert_eq!(TextInputNotice::decode(&v3[..v3.len() - 1]), None);
+
+        // Inverted or zero-area rect is rejected on both encode and decode.
+        for bad in [
+            FieldRect {
+                left: 100,
+                top: 100,
+                right: 100,
+                bottom: 200,
+            },
+            FieldRect {
+                left: 200,
+                top: 100,
+                right: 100,
+                bottom: 200,
+            },
+            FieldRect {
+                left: 100,
+                top: 200,
+                right: 200,
+                bottom: 100,
+            },
+        ] {
+            assert_eq!(
+                TextInputNotice {
+                    rect: Some(bad),
+                    ..notice()
+                }
+                .encode(),
+                None
+            );
+            let mut mutated = v3.clone();
+            let at = TEXT_INPUT_NOTICE_HEADER_BYTES + 5 + 4;
+            mutated[at..at + 2].copy_from_slice(&bad.left.to_le_bytes());
+            mutated[at + 2..at + 4].copy_from_slice(&bad.top.to_le_bytes());
+            mutated[at + 4..at + 6].copy_from_slice(&bad.right.to_le_bytes());
+            mutated[at + 6..at + 8].copy_from_slice(&bad.bottom.to_le_bytes());
+            assert_eq!(TextInputNotice::decode(&mutated), None);
+        }
+
+        // All-zero rect bytes in a v3 payload decode as `rect: None`.
+        let mut zero_rect = v3.clone();
+        let at = TEXT_INPUT_NOTICE_HEADER_BYTES + 5 + 4;
+        zero_rect[at..at + 8].fill(0);
+        assert_eq!(
+            TextInputNotice::decode(&zero_rect),
+            Some(TextInputNotice {
+                element: 0x0102_0304,
+                rect: None,
+                ..notice()
+            })
+        );
+    }
+
     #[test]
     fn private_or_bad_notices_are_refused() {
         let password = TextInputNotice {
@@ -416,12 +600,14 @@ mod tests {
         for refused in [&password, &sensitive, &long] {
             assert_eq!(refused.encode(), None, "{:?}", refused.input_type);
         }
-        assert!(TextInputNotice {
-            text: "a".repeat(4096),
-            ..notice()
-        }
-        .encode()
-        .is_some());
+        assert!(
+            TextInputNotice {
+                text: "a".repeat(4096),
+                ..notice()
+            }
+            .encode()
+            .is_some()
+        );
         // The same refusals on the way in.
         let wire = notice().encode().unwrap();
         let patched = |at: usize, byte: u8| {

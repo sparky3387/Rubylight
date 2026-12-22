@@ -95,7 +95,7 @@ impl Drop for Files {
 
 /// Another paired device, `uuid`, with `perm`.
 fn device(f: &Fixture, uuid: &str, perm: u32) -> Connection {
-    let identity = Identity::generate().unwrap();
+    let identity = unused_test_identity(&f.host);
     let client = Client {
         name: uuid.into(),
         cert: identity.certificate.clone(),

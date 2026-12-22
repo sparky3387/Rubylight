@@ -2,17 +2,14 @@
 <resources>
     <string name="host_profile_status_global">Mọi giá trị đều theo cài đặt cho tất cả PC.</string>
     <string name="host_profile_status_custom">Đưa mọi giá trị về cài đặt cho tất cả PC.</string>
-    <string name="host_profile_explanation">Các giá trị bạn đặt ở đây chỉ áp dụng cho PC này. Mọi mục được đánh dấu “Giống tất cả PC” sẽ theo cài đặt Stream chính, kể cả các thay đổi sau này.</string>
     <string name="host_profile_width">Chiều rộng</string>
     <string name="host_profile_height">Chiều cao</string>
-    <string name="host_profile_match_screen">Dùng màn hình này</string>
     <string name="host_profile_native">Kích thước màn hình (theo màn hình này)</string>
     <string name="host_profile_refresh">Tốc độ khung hình (FPS)</string>
     <string name="host_profile_bitrate">Tốc độ bit (Mbps)</string>
     <string name="host_profile_scale">Độ phân giải kết xuất trên PC (%)</string>
     <string name="host_profile_hdr">HDR</string>
     <string name="host_profile_save">Lưu</string>
-    <string name="host_profile_reset">Giống tất cả PC cho mọi mục</string>
     <string name="host_profile_saved">Đã lưu cài đặt stream của PC</string>
     <string name="host_profile_reset_done">PC này hiện dùng cài đặt cho tất cả PC</string>
     <string name="host_profile_invalid_number">Nhập số nguyên từ %1$d đến %2$d</string>
@@ -25,8 +22,6 @@
         <item>@string/videoformat_h264always</item>
         <item>@string/videoformat_pyrowave</item>
     </string-array>
-    <string name="host_profile_follows">Giống tất cả PC · %1$s</string>
-    <string name="host_profile_same_as_all_value">Giống tất cả PC (%1$s)</string>
     <string name="host_profile_on">Bật</string>
     <string name="host_profile_off">Tắt</string>
 </resources>

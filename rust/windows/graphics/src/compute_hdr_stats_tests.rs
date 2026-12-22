@@ -132,7 +132,7 @@ fn readout_rejects_inconsistent_words() {
 fn a_pass_that_failed_to_run_leaves_its_slot_no_fence_to_wait_for() {
     // `submit_hdr_stats` marks the pass in flight before `execute`.
     let mut stats = u64::MAX;
-    let error = executed(&mut stats, Err(anyhow::anyhow!("execute failed"))).unwrap_err();
+    let error = executed(&mut stats, Err(anyhow::anyhow!("execute failed")), false).unwrap_err();
     assert_eq!(
         format!("{error:#}"),
         "execute failed",
@@ -142,8 +142,14 @@ fn a_pass_that_failed_to_run_leaves_its_slot_no_fence_to_wait_for() {
         stats, 0,
         "the slot's next conversion would wait for a value nothing signals"
     );
+    // When `execute` retired the queue (`Signal` failed after `ExecuteCommandLists`),
+    // `stats` must stay `u64::MAX` so cleanup retains the live capture and stats buffers.
     let mut stats = u64::MAX;
-    assert_eq!(executed(&mut stats, Ok(42)).unwrap(), 42);
+    let error = executed(&mut stats, Err(anyhow::anyhow!("signal failed")), true).unwrap_err();
+    assert_eq!(format!("{error:#}"), "signal failed");
+    assert_eq!(stats, u64::MAX);
+    let mut stats = u64::MAX;
+    assert_eq!(executed(&mut stats, Ok(42), false).unwrap(), 42);
     assert_eq!(stats, 42);
 }
 

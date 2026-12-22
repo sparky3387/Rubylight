@@ -6,7 +6,7 @@ use super::*;
 // The driver has one touch surface and two contact slots. Keep this mapping
 // independent of device IO so unsupported surfaces cannot change slot state.
 pub(in crate::input) struct GamepadTouchRequest {
-    pub(in crate::input) packet: Vec<u8>,
+    pub(in crate::input) packet: [u8; 22],
     pub(super) id: u8,
     pub(super) pointer: u32,
     pub(in crate::input) slot: u8,
@@ -95,8 +95,12 @@ pub(super) fn gamepad_touch_request(
     } else {
         return None;
     };
-    let mut b = request(22, Some(u32::from(global)));
-    b.extend_from_slice(&[slot, event]);
+    let mut b = [0u8; 22];
+    b[0..4].copy_from_slice(&22u32.to_le_bytes());
+    b[4..6].copy_from_slice(&2u16.to_le_bytes());
+    b[8..12].copy_from_slice(&u32::from(global).to_le_bytes());
+    b[12] = slot;
+    b[13] = event;
     let x = if steam {
         steam_pad::touch_x(*x, slot, dual)
     } else if dual {
@@ -104,10 +108,9 @@ pub(super) fn gamepad_touch_request(
     } else {
         *x
     };
-    for f in [x, *y, *pressure] {
-        b.extend_from_slice(&((f.clamp(0., 1.) * 65535.) as u16).to_le_bytes());
-    }
-    b.extend_from_slice(&[0, 0]);
+    b[14..16].copy_from_slice(&((x.clamp(0., 1.) * 65535.) as u16).to_le_bytes());
+    b[16..18].copy_from_slice(&((y.clamp(0., 1.) * 65535.) as u16).to_le_bytes());
+    b[18..20].copy_from_slice(&((pressure.clamp(0., 1.) * 65535.) as u16).to_le_bytes());
     Some(GamepadTouchRequest {
         packet: b,
         id: *id,

@@ -220,6 +220,7 @@ fn stuck(copy: &Path) -> Option<String> {
     let mut files = vec![
         list.with_extension("json.rubylight"),
         list,
+        settings.with_extension("ini.rubylight"),
         settings.with_extension("rubylight.tmp"),
         settings,
     ];

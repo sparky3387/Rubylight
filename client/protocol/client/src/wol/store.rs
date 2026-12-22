@@ -139,6 +139,11 @@ impl WakeTargetsStore {
         targets: impl IntoIterator<Item = (&'a str, &'a [String])>,
     ) -> io::Result<()> {
         let (macs, broadcasts) = extract_targets(primary, targets);
+        // An adapter scan can be empty during resume. Loss of the wake feature
+        // and explicit removal have their own forget paths.
+        if macs.is_empty() {
+            return Ok(());
+        }
         self.store_normalized(uuid, macs, broadcasts)
     }
 
@@ -190,7 +195,8 @@ impl WakeTargetsStore {
     }
 
     pub fn has_mac(&self, uuid: &str, primary_mac: Option<&str>) -> bool {
-        primary_mac.is_some() || !self.load(uuid).macs.is_empty()
+        primary_mac.is_some_and(nightjar_policy::wol::usable_mac)
+            || !self.load(uuid).macs.is_empty()
     }
 
     /// Idempotent one-time import from legacy `SharedPreferences("wake_targets")`: preserves any

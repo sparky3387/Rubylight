@@ -5,7 +5,10 @@
     <string name="pc_status_waking">正在喚醒…</string>
     <string name="discovery_connect_help">如何連線</string>
     <string name="pc_list_searching">正在尋找此網路中的其他電腦</string>
-    <string name="pc_menu_settings">電腦設定…</string>
+    <string name="pc_menu_settings">為這部電腦自訂</string>
     <string name="pc_menu_resume_game">繼續 %1$s</string>
     <string name="pc_menu_quit_game">結束 %1$s</string>
+    <string name="discovery_still_looking">仍在尋找電腦。請檢查電腦是否已開機、是否在同一網路上，以及它的串流應用是否正在執行。</string>
+    <string name="pc_settings_wake_needs_mac">在電腦開機時連線，然後檢查電腦上的網路喚醒設定。</string>
+    <string name="host_wake_needs_mac">在電腦開機時連線，讓 Nightjar 取得喚醒位址。</string>
 </resources>

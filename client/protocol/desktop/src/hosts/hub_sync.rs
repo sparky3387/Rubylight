@@ -2,16 +2,16 @@
 //! and manual resolution, and SHA-256 ETag cover download handoff to `hosts/covers.rs`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nightjar_core::http::native_api::error::ErrorCode;
 use nightjar_core::http::native_api::hub::ProfileWrite;
 use nightjar_core::http::{
-    Error as HttpError, Feature, HostClient, HubCoverResult, HubDeleteResult, HubPutResult,
-    HubSnapshotResult,
+    ClientIdentity, Error as HttpError, Feature, HostClient, HubCoverResult, HubDeleteResult,
+    HubPutResult, HubSnapshotResult,
 };
 use nightjar_desktop_ui::hosts_model::HubStateView;
 use nightjar_desktop_ui::ui::HubConflictChoice;
@@ -20,8 +20,90 @@ use nightjar_policy::hub_sync::{
 };
 
 use super::hub_cache;
-use super::{Event, Host, Hosts, Lane, client_for};
-use crate::config::Store;
+use super::{Event, Host, Hosts, Lane, Waker, client_for};
+use crate::config::{HostRecord, Store};
+
+const COVER_EVENT_BATCH_SIZE: usize = 8;
+
+struct CoverJob {
+    identity: Arc<ClientIdentity>,
+    record: HostRecord,
+    addr: String,
+    unique_id: String,
+    store_dir: Option<PathBuf>,
+    epoch: u64,
+    persist_epoch: Arc<AtomicU64>,
+    expected_epoch: u64,
+    cover_versions: HashMap<u32, String>,
+    missing: Vec<u32>,
+    local_etags: BTreeMap<u32, String>,
+}
+
+#[derive(Default)]
+struct CoverEtagState {
+    epoch: u64,
+    etags: BTreeMap<u32, String>,
+}
+
+type CoverCacheKey = (PathBuf, String);
+
+fn active_cover_hosts() -> &'static Mutex<HashMap<usize, Option<CoverJob>>> {
+    static ACTIVE: OnceLock<Mutex<HashMap<usize, Option<CoverJob>>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cover_etag_states() -> &'static Mutex<HashMap<CoverCacheKey, CoverEtagState>> {
+    static STATES: OnceLock<Mutex<HashMap<CoverCacheKey, CoverEtagState>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+struct ActiveCoverGuard {
+    key: usize,
+    armed: bool,
+}
+
+impl ActiveCoverGuard {
+    fn new(key: usize) -> Self {
+        Self { key, armed: true }
+    }
+}
+
+impl Drop for ActiveCoverGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut map = active_cover_hosts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            map.remove(&self.key);
+        }
+    }
+}
+
+fn enqueue_cover_job(key: usize, job: CoverJob) -> Option<CoverJob> {
+    let mut active = active_cover_hosts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(pending_slot) = active.get_mut(&key) {
+        *pending_slot = Some(job);
+        return None;
+    }
+    active.insert(key, None);
+    Some(job)
+}
+
+fn next_cover_job(key: usize, guard: &mut ActiveCoverGuard) -> Option<CoverJob> {
+    let mut active = active_cover_hosts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    match active.get_mut(&key) {
+        Some(slot) if slot.is_some() => slot.take(),
+        _ => {
+            active.remove(&key);
+            guard.armed = false;
+            None
+        }
+    }
+}
 
 fn now_unix_ms() -> u64 {
     SystemTime::now()
@@ -185,6 +267,76 @@ impl Hosts {
         }
     }
 
+    /// Downloads missing Hub covers onto [`Hosts::art_pool`] without blocking `Lane::Asked`.
+    /// Deduplicated per host; newer snapshots replace any pending queue for the running worker.
+    pub(super) fn sync_hub_covers(&mut self, id: u64) {
+        if cfg!(feature = "demo-library") {
+            return;
+        }
+        let Some(identity) = self.identity.clone() else {
+            return;
+        };
+        let store_dir = self.store_dir.clone();
+        let Some(host) = self.get(id) else {
+            return;
+        };
+        let supported = host
+            .info
+            .as_ref()
+            .is_some_and(|info| info.capabilities.has(Feature::HubSync));
+        if !supported
+            || host.record.server_certificate.is_none()
+            || matches!(
+                host.hub_engine.status,
+                SyncStatus::OfflineDegraded | SyncStatus::PermissionDenied
+            )
+        {
+            return;
+        }
+        let Some(snap) = host.hub_engine.snapshot.as_ref() else {
+            return;
+        };
+        let missing: Vec<u32> = covers_to_fetch(&snap.covers, &host.hub_cover_etags)
+            .into_iter()
+            .map(|c| c.app_id)
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        let persist_epoch = Arc::clone(&host.hub_persist_epoch);
+        let key = Arc::as_ptr(&persist_epoch) as usize;
+        let expected_epoch = persist_epoch.load(Ordering::Acquire);
+        let job = CoverJob {
+            identity,
+            record: host.connect_record(),
+            addr: host.connect_address().to_owned(),
+            unique_id: host.record.unique_id.clone(),
+            store_dir,
+            epoch: host.native_epoch,
+            persist_epoch,
+            expected_epoch,
+            cover_versions: host.app_cover_versions(),
+            missing,
+            local_etags: host.hub_cover_etags.clone(),
+        };
+        let Some(job) = enqueue_cover_job(key, job) else {
+            return;
+        };
+        let sender = self.sender.clone();
+        let waker = self.waker.clone();
+        self.art_pool.run(move || {
+            let mut current = job;
+            let mut guard = ActiveCoverGuard::new(key);
+            loop {
+                run_cover_sync_job(id, &current, &sender, &waker);
+                match next_cover_job(key, &mut guard) {
+                    Some(next_job) => current = next_job,
+                    None => break,
+                }
+            }
+        });
+    }
+
     /// Queues a local profile write (`PUT`) to disk immediately and syncs if online.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn queue_hub_put(&mut self, id: u64, profile_id: String, write: ProfileWrite) {
@@ -274,12 +426,12 @@ pub(crate) fn sync_hub_cycle(
     cover_etags: &mut BTreeMap<u32, String>,
     store_dir: Option<&Path>,
     unique_id: &str,
-    cover_versions: &HashMap<u32, String>,
+    _cover_versions: &HashMap<u32, String>,
     _now_ms: u64,
     persist_epoch: &AtomicU64,
     expected_epoch: u64,
 ) -> Vec<u32> {
-    let mut updated_covers = Vec::new();
+    let updated_covers = Vec::new();
     match client.hub_snapshot(engine.snapshot_etag.as_deref(), false) {
         Ok(HubSnapshotResult::Modified { snapshot, etag }) => {
             engine.apply_snapshot_200(snapshot, etag);
@@ -338,52 +490,15 @@ pub(crate) fn sync_hub_cycle(
         }
     }
 
-    // Sync any changed covers when connected and permitted.
+    // Prune stale local cover ETags; missing covers themselves are fetched asynchronously on
+    // `art_pool` by `Hosts::sync_hub_covers` so `Lane::Asked` never head-of-line blocks.
     if !matches!(
         engine.status,
         SyncStatus::OfflineDegraded | SyncStatus::PermissionDenied
-    ) && let Some(snap) = engine.snapshot.clone()
+    ) && let Some(snap) = engine.snapshot.as_ref()
     {
         for stale in stale_local_cover_ids(&snap.covers, cover_etags) {
             cover_etags.remove(&stale);
-        }
-        let missing: Vec<(u32, String)> = covers_to_fetch(&snap.covers, cover_etags)
-            .into_iter()
-            .map(|c| (c.app_id, c.etag.clone()))
-            .collect();
-        for (app_id, _expected_etag) in missing {
-            if persist_epoch.load(Ordering::Acquire) != expected_epoch {
-                return updated_covers;
-            }
-            let local_etag = cover_etags.get(&app_id).map(String::as_str);
-            match client.hub_cover(app_id, local_etag) {
-                Ok(HubCoverResult::Image { etag, bytes, .. }) => {
-                    let version = cover_versions
-                        .get(&app_id)
-                        .map(String::as_str)
-                        .unwrap_or("");
-                    let written = if let Some(dir) = store_dir.filter(|_| {
-                        !unique_id.is_empty()
-                            && persist_epoch.load(Ordering::Acquire) == expected_epoch
-                    }) {
-                        hub_cache::save_cover_to_art(dir, unique_id, app_id, version, &bytes)
-                            .unwrap_or(false)
-                    } else {
-                        true
-                    };
-                    if written {
-                        if let Some(new_etag) = etag {
-                            let clean = nightjar_policy::hub_sync::normalize_etag(&new_etag);
-                            if !clean.is_empty() {
-                                cover_etags.insert(app_id, clean.to_owned());
-                            }
-                        }
-                        updated_covers.push(app_id);
-                    }
-                }
-                Ok(HubCoverResult::NotModified) => {}
-                Err(_) => break,
-            }
         }
     }
 
@@ -395,7 +510,7 @@ pub(crate) fn sync_hub_cycle(
         persist_epoch,
         expected_epoch,
     );
-    updated_covers
+    Vec::new()
 }
 
 fn refresh_snapshot_for_conflict(client: &HostClient, engine: &mut SyncEngine) -> bool {
@@ -597,8 +712,177 @@ fn persist_engine(
     if let Some(dir) = store_dir.filter(|_| !unique_id.is_empty()) {
         let _ = hub_cache::save_snapshot(dir, unique_id, engine.snapshot.as_ref());
         let _ = hub_cache::save_outbox(dir, unique_id, &engine.outbox);
-        let _ = hub_cache::save_cover_etags(dir, unique_id, cover_etags);
+        let mut states = cover_etag_states()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if persist_epoch.load(Ordering::Acquire) != expected_epoch {
+            return;
+        }
+        let key = (dir.to_path_buf(), unique_id.to_owned());
+        let mut merged = cover_etags.clone();
+        if let Some(prev) = states.get(&key)
+            && prev.epoch == expected_epoch
+            && let Some(snap) = engine.snapshot.as_ref()
+        {
+            for (&app_id, prev_etag) in &prev.etags {
+                if snap
+                    .covers
+                    .iter()
+                    .any(|c| c.app_id == app_id && c.etag == *prev_etag)
+                {
+                    merged.insert(app_id, prev_etag.clone());
+                }
+            }
+        }
+        states.insert(
+            key,
+            CoverEtagState {
+                epoch: expected_epoch,
+                etags: merged.clone(),
+            },
+        );
+        let _ = hub_cache::save_cover_etags(dir, unique_id, &merged);
     }
+}
+
+fn persist_cover_etag_batch(
+    store_dir: Option<&Path>,
+    unique_id: &str,
+    baseline_etags: &BTreeMap<u32, String>,
+    batch_etags: &BTreeMap<u32, String>,
+    persist_epoch: &AtomicU64,
+    expected_epoch: u64,
+) {
+    if batch_etags.is_empty() || persist_epoch.load(Ordering::Acquire) != expected_epoch {
+        return;
+    }
+    let Some(dir) = store_dir.filter(|_| !unique_id.is_empty()) else {
+        return;
+    };
+    let mut states = cover_etag_states()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if persist_epoch.load(Ordering::Acquire) != expected_epoch {
+        return;
+    }
+    let key = (dir.to_path_buf(), unique_id.to_owned());
+    let state = states.entry(key).or_default();
+    if state.epoch != expected_epoch {
+        state.epoch = expected_epoch;
+        state.etags = baseline_etags.clone();
+    }
+    for (&app_id, etag) in batch_etags {
+        state.etags.insert(app_id, etag.clone());
+    }
+    let _ = hub_cache::save_cover_etags(dir, unique_id, &state.etags);
+}
+
+fn flush_cover_batch(
+    host_id: u64,
+    job: &CoverJob,
+    local_etags: &mut BTreeMap<u32, String>,
+    batch_etags: &mut BTreeMap<u32, String>,
+    batch_updated: &mut Vec<u32>,
+    sender: &std::sync::mpsc::Sender<Event>,
+    waker: &Waker,
+) {
+    if batch_updated.is_empty() {
+        return;
+    }
+    persist_cover_etag_batch(
+        job.store_dir.as_deref(),
+        &job.unique_id,
+        local_etags,
+        batch_etags,
+        &job.persist_epoch,
+        job.expected_epoch,
+    );
+    for (&app_id, etag) in batch_etags.iter() {
+        local_etags.insert(app_id, etag.clone());
+    }
+    let sent = sender.send(Event::HubSync {
+        id: host_id,
+        epoch: job.epoch,
+        seq: 0,
+        engine: Box::new(SyncEngine::default()),
+        cover_etags: std::mem::take(batch_etags),
+        updated_covers: std::mem::take(batch_updated),
+    });
+    if sent.is_ok() {
+        (waker)();
+    }
+}
+
+fn run_cover_sync_job(
+    host_id: u64,
+    job: &CoverJob,
+    sender: &std::sync::mpsc::Sender<Event>,
+    waker: &Waker,
+) {
+    if job.persist_epoch.load(Ordering::Acquire) != job.expected_epoch {
+        return;
+    }
+    let Ok(client) = client_for(&job.identity, &job.record, &job.addr) else {
+        return;
+    };
+    let mut local_etags = job.local_etags.clone();
+    let mut batch_etags = BTreeMap::new();
+    let mut batch_updated = Vec::new();
+    for &app_id in &job.missing {
+        if job.persist_epoch.load(Ordering::Acquire) != job.expected_epoch {
+            return;
+        }
+        let local_etag = local_etags.get(&app_id).map(String::as_str);
+        match client.hub_cover(app_id, local_etag) {
+            Ok(HubCoverResult::Image { etag, bytes, .. }) => {
+                let version = job
+                    .cover_versions
+                    .get(&app_id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let written = if let Some(dir) = job.store_dir.as_deref().filter(|_| {
+                    !job.unique_id.is_empty()
+                        && job.persist_epoch.load(Ordering::Acquire) == job.expected_epoch
+                }) {
+                    hub_cache::save_cover_to_art(dir, &job.unique_id, app_id, version, &bytes)
+                        .unwrap_or(false)
+                } else {
+                    true
+                };
+                if written {
+                    if let Some(new_etag) = etag {
+                        let clean = nightjar_policy::hub_sync::normalize_etag(&new_etag);
+                        if !clean.is_empty() {
+                            batch_etags.insert(app_id, clean.to_owned());
+                        }
+                    }
+                    batch_updated.push(app_id);
+                    if batch_updated.len() >= COVER_EVENT_BATCH_SIZE {
+                        flush_cover_batch(
+                            host_id,
+                            job,
+                            &mut local_etags,
+                            &mut batch_etags,
+                            &mut batch_updated,
+                            sender,
+                            waker,
+                        );
+                    }
+                }
+            }
+            Ok(HubCoverResult::NotModified) => {}
+            Err(_) => break,
+        }
+    }
+    flush_cover_batch(
+        host_id,
+        job,
+        &mut local_etags,
+        &mut batch_etags,
+        &mut batch_updated,
+        sender,
+        waker,
+    );
 }
 
 #[cfg(test)]
@@ -633,5 +917,147 @@ mod copy_id_tests {
         }
         assert_eq!(copy_profile_id("---!!!", 42), "profile-42");
         assert_eq!(copy_profile_id("My_Profile", 42), "my_profile-42");
+    }
+}
+
+#[cfg(test)]
+mod cover_handoff_tests {
+    use super::*;
+    use nightjar_core::http::native_api::hub::{CoverEntry, HubSnapshot};
+
+    fn cover_entry(app_id: u32, etag: &str) -> CoverEntry {
+        CoverEntry {
+            app_id,
+            app_uuid: format!("app-{app_id}"),
+            etag: etag.into(),
+            bytes: 128,
+            width: 600,
+            height: 900,
+            mime: "image/png".into(),
+            updated_unix_ms: 0,
+        }
+    }
+
+    #[test]
+    fn persist_engine_and_cover_batches_merge_without_clobbering_or_stale_resurrection() {
+        let dir =
+            std::env::temp_dir().join(format!("nightjar-hub-cover-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let epoch = AtomicU64::new(7);
+        let mut engine = SyncEngine::default();
+        engine.apply_snapshot_200(
+            HubSnapshot {
+                snapshot_revision: 1,
+                covers: vec![
+                    cover_entry(10, "sha256:ten"),
+                    cover_entry(20, "sha256:twenty"),
+                ],
+                ..Default::default()
+            },
+            Some("\"r1\"".into()),
+        );
+
+        let mut base = BTreeMap::new();
+        base.insert(20, "sha256:twenty".into());
+        let mut batch = BTreeMap::new();
+        batch.insert(10, "sha256:ten".into());
+        persist_cover_etag_batch(Some(&dir), "pc-1", &base, &batch, &epoch, 7);
+
+        // `persist_engine` from Lane::Asked with only `[20]` in its clone preserves `10` because
+        // `10`'s cached ETag matches `snap.covers[10]`.
+        persist_engine(Some(&dir), "pc-1", &engine, &base, &epoch, 7);
+        let disk = hub_cache::load_host_cache(&dir, "pc-1").cover_etags;
+        assert_eq!(disk.get(&10).map(String::as_str), Some("sha256:ten"));
+        assert_eq!(disk.get(&20).map(String::as_str), Some("sha256:twenty"));
+
+        // Advancing persist_epoch (e.g. unpair) prevents stale cover batches from writing disk.
+        epoch.fetch_add(1, Ordering::AcqRel);
+        let mut stale = BTreeMap::new();
+        stale.insert(30, "sha256:stale".into());
+        persist_cover_etag_batch(Some(&dir), "pc-1", &base, &stale, &epoch, 7);
+        let disk_after = hub_cache::load_host_cache(&dir, "pc-1").cover_etags;
+        assert!(!disk_after.contains_key(&30));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dummy_cover_job(
+        identity: &Arc<ClientIdentity>,
+        persist_epoch: &Arc<AtomicU64>,
+        missing: Vec<u32>,
+    ) -> CoverJob {
+        CoverJob {
+            identity: Arc::clone(identity),
+            record: HostRecord {
+                unique_id: "host-cover-race".into(),
+                name: "PC".into(),
+                address: "127.0.0.1".into(),
+                ..Default::default()
+            },
+            addr: "127.0.0.1".into(),
+            unique_id: "host-cover-race".into(),
+            store_dir: None,
+            epoch: 1,
+            persist_epoch: Arc::clone(persist_epoch),
+            expected_epoch: 1,
+            cover_versions: HashMap::new(),
+            missing,
+            local_etags: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn disarmed_cover_guard_drop_does_not_evict_newer_worker_or_queued_job() {
+        let identity = Arc::new(ClientIdentity::generate().expect("test identity"));
+        let epoch = Arc::new(AtomicU64::new(1));
+        let key = Arc::as_ptr(&epoch) as usize;
+
+        // Worker 1 claims the host slot and finishes its first job with no queued follow-up.
+        assert!(enqueue_cover_job(key, dummy_cover_job(&identity, &epoch, vec![1])).is_some());
+        let mut guard1 = ActiveCoverGuard::new(key);
+        assert!(next_cover_job(key, &mut guard1).is_none());
+        assert!(!guard1.armed);
+
+        // Before `guard1` drops, main thread registers Worker 2 and queues `job3` onto it.
+        assert!(enqueue_cover_job(key, dummy_cover_job(&identity, &epoch, vec![2])).is_some());
+        let mut guard2 = ActiveCoverGuard::new(key);
+        assert!(enqueue_cover_job(key, dummy_cover_job(&identity, &epoch, vec![3])).is_none());
+
+        // Worker 1's disarmed guard dropping must NOT remove Worker 2's registration or `job3`.
+        drop(guard1);
+        {
+            let active = active_cover_hosts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(active.get(&key).is_some_and(|slot| slot.is_some()));
+        }
+
+        // Worker 2 pops `job3`, finishes, and cleans up cleanly.
+        let job3 = next_cover_job(key, &mut guard2).expect("queued job3 must survive guard1 drop");
+        assert_eq!(job3.missing, vec![3]);
+        assert!(guard2.armed);
+        assert!(next_cover_job(key, &mut guard2).is_none());
+        assert!(!guard2.armed);
+        drop(guard2);
+        assert!(
+            !active_cover_hosts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+        );
+
+        // An armed guard (e.g. early exit / unwind before `next_cover_job` disarms) still removes `key`.
+        assert!(enqueue_cover_job(key, dummy_cover_job(&identity, &epoch, vec![4])).is_some());
+        let guard3 = ActiveCoverGuard::new(key);
+        assert!(guard3.armed);
+        drop(guard3);
+        assert!(
+            !active_cover_hosts()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&key)
+        );
     }
 }

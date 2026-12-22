@@ -97,11 +97,11 @@ fn couch_menu_render_golden_hash_per_page() {
     let golden = [
         (
             [1280, 720],
-            [16_611_423_062_435_694_303, 4_764_675_009_040_935_426],
+            [11_324_275_776_465_790_975, 16_603_045_605_840_376_324],
         ),
         (
             [3840, 2160],
-            [11_330_281_601_596_965_250, 12_983_685_394_941_064_539],
+            [6_808_969_862_877_415_706, 712_660_038_470_432_837],
         ),
     ];
     let mut got = Vec::new();
@@ -155,62 +155,114 @@ fn couch_menu_render_draws_cards_switches_sliders_and_markers() {
     let mid = |line: u32| top(line) + 16;
     let frame = run.frame();
     let width = frame.size[0];
-    // The focused first row is a ruby card, the others are cards, the
-    // gaps between them stage.
+    // The focused first row is a ruby card with a luminous top rim; the
+    // others are framed cards separated by STAGE gutters.
     let back = run.line("Back to game");
-    assert_eq!(colour(&frame, width / 2, top(back) + 2), FOCUS);
+    assert_eq!(colour(&frame, width / 2, top(back) + 1), FOCUS_RIM);
     assert_eq!(colour(&frame, width / 2, mid(back)), FOCUS);
     let end = run.line("End session");
+    assert_eq!(colour(&frame, width / 2, top(end) + 1), CARD_RIM);
     assert_eq!(colour(&frame, width / 2, mid(end)), CARD);
     assert_eq!(colour(&frame, width / 2, top(end)), STAGE);
     assert_eq!(colour(&frame, width / 2, top(end) + 31), STAGE);
-    // The card's rounded corner blends from stage to card.
-    let corner = colour(&frame, pad_x / 2 + 1, top(end) + 3);
+    // The card's 7-px rounded corner blends cleanly across its outer rim.
+    let corner = colour(&frame, pad_x / 2 + 2, top(end) + 3);
     assert!(corner != STAGE && corner != CARD, "{corner:?}");
     // The header badge: ruby with a white mark, under it the rule.
     assert_eq!(colour(&frame, pad_x + 12, pad_y + 4 + 12), FOCUS_INK);
-    assert_eq!(colour(&frame, pad_x + 12, pad_y + 4 + 1), BRAND);
+    assert_eq!(colour(&frame, pad_x + 12, pad_y + 4 + 2), BRAND);
     assert_eq!(colour(&frame, width / 2, pad_y + 31), HAIRLINE);
-    // Night mode, off: a track pill with a muted knob on the left.
+    // Night mode, off: a framed track pill with an INK_2 knob on the left.
     let night = run.line("Night mode");
-    assert_eq!(colour(&frame, right - 28, mid(night)), MUTED);
+    assert_eq!(colour(&frame, right - 28, mid(night)), INK_2);
     assert_eq!(colour(&frame, right - 6, mid(night)), TRACK);
-    // Focused, off: a strong ruby pill with a white knob.
+    // Focused, off: a high-contrast recessed ruby trough with a white knob.
     run.focus("Night mode");
     let frame = run.frame();
     assert_eq!(colour(&frame, right - 28, mid(night)), FOCUS_INK);
-    assert_eq!(colour(&frame, right - 6, mid(night)), FOCUS_STRONG);
+    assert_eq!(colour(&frame, right - 6, mid(night)), FOCUS_TROUGH);
 
     // The Radeon page: Anti-Lag on, an OK pill with a stage knob on the right.
     run.focus("Radeon settings");
     run.nav(Nav::Accept);
     let frame = run.frame();
     let anti_lag = run.line("Anti-Lag");
-    assert_eq!(colour(&frame, right - 12, mid(anti_lag)), STAGE);
-    assert_eq!(colour(&frame, right - 34, mid(anti_lag)), OK);
+    assert_eq!(colour(&frame, right - 10, mid(anti_lag)), STAGE);
+    assert_eq!(colour(&frame, right - 32, mid(anti_lag)), OK);
     // Image sharpening at 80 of 0..100: rail of 5 columns before "80 %".
     let rail = pad_x + (COLUMNS - 4 - 1 - 5) * 16;
     let sharpening = run.line("Image sharpening");
     assert_eq!(colour(&frame, rail + 4, mid(sharpening)), INK_2, "fill");
     assert_eq!(colour(&frame, rail + 76, mid(sharpening)), TRACK, "rail");
-    assert_eq!(colour(&frame, rail + 8 + 51, mid(sharpening)), INK, "knob");
+    assert_eq!(colour(&frame, rail + 8 + 52, mid(sharpening)), INK, "knob");
     run.focus("Image sharpening");
     let frame = run.frame();
     assert_eq!(colour(&frame, rail + 4, mid(sharpening)), FOCUS_INK);
-    assert_eq!(colour(&frame, rail + 76, mid(sharpening)), FOCUS_STRONG);
-    assert_eq!(colour(&frame, rail + 8 + 51, mid(sharpening)), FOCUS_INK);
-    // The locked Radeon Chill keeps a card and takes a ruby marker.
+    assert_eq!(
+        colour(&frame, rail + 76, mid(sharpening)),
+        FOCUS_TROUGH,
+        "focused unfilled rail stays high-contrast"
+    );
+    assert_eq!(colour(&frame, rail + 8 + 52, mid(sharpening)), FOCUS_INK);
+    // The locked Radeon Chill keeps a card with a crisp 2-px ruby focus ring
+    // and left accent marker that never collides with its toggle switch.
     run.focus("Radeon Chill");
     let frame = run.frame();
     let chill = run.line("Radeon Chill");
     assert_eq!(colour(&frame, width / 2, mid(chill)), CARD);
-    assert_eq!(colour(&frame, pad_x / 2 + 4, mid(chill)), FOCUS, "marker");
+    assert_eq!(
+        colour(&frame, pad_x / 2 + 5, mid(chill)),
+        FOCUS_RIM,
+        "marker"
+    );
     assert_eq!(colour(&frame, width / 2, top(chill) + 2), FOCUS, "outline");
-    assert_eq!(colour(&frame, width / 2, top(chill) + 4), CARD);
+    assert_eq!(
+        colour(&frame, width / 2, top(chill) + 5),
+        CARD,
+        "inside the 2 px outline"
+    );
+    // Clear CARD margin between the 2-px focus outline and the 20-px switch pill.
+    assert_eq!(
+        colour(&frame, right - 18, top(chill) + 4),
+        CARD,
+        "switch clears top outline"
+    );
     assert_eq!(
         colour(&frame, right - 28, mid(chill)),
         MUTED,
         "locked switch"
+    );
+}
+
+#[test]
+fn couch_menu_render_single_space_localized_hints_render_keycap_pills() {
+    // Single-space localized first-open hints (de, fr, it, pt, sv) must parse
+    // into individual keycap pills rather than falling back to plain text.
+    for raw in [
+        "Chord: beenden A: wählen B: zurück",
+        "Chord: fermer A: choisir B: retour",
+        "Chord: esci A: scegli B: indietro",
+        "Chord: sair A: escolher B: voltar",
+        "Chord: avsluta A: välj B: tillbaka",
+        "Enter/A: wählen  Esc/B: zurück",
+        "A: select  B: back  Chord: close",
+    ] {
+        let parsed = parse_hint_segments(raw);
+        assert!(parsed.len() >= 2, "failed to parse hint segments: {raw:?}");
+    }
+    let layout = Layout::for_stream(1920, 1080).unwrap();
+    let mut de_strings = strings(true);
+    de_strings.hint_first = "Chord: beenden A: wählen B: zurück".into();
+    let run = Driver::new(Menu::new(de_strings), snapshot(), layout);
+    let frame = run.frame();
+    let [pad_x, pad_y] = layout.padding();
+    let lines = run.menu.lines(&run.snap);
+    let hint_y = pad_y + (lines.len() as u32 - 1) * 32;
+    // Keycap pill border (`EDGE_TOP`) must be drawn around `Chord` at the left of the footer.
+    assert_eq!(
+        colour(&frame, pad_x + 12, hint_y + 3),
+        EDGE_TOP,
+        "German single-space hint_first must draw keycap pills"
     );
 }
 

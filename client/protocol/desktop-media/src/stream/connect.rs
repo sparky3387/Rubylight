@@ -79,6 +79,12 @@ fn stage_text(stage: Stage) -> &'static str {
 }
 
 pub fn termination_text(code: i32) -> Option<String> {
+    // nightjar-core reports a lost connection with DISCONNECTED (-1, also passed as FAILED),
+    // while the shared classifier's Disconnected case is -105: read the core code here, or a
+    // real disconnect falls through to the generic "(error -1)" text.
+    if code == nightjar_core::session::error::DISCONNECTED {
+        return Some(en("The connection to the PC was lost.").into());
+    }
     Some(match connect_text::classify_termination(code) {
         TerminationTextKey::Graceful => return None,
         TerminationTextKey::NoVideoTraffic => {
@@ -93,10 +99,22 @@ pub fn termination_text(code: i32) -> Option<String> {
         TerminationTextKey::ProtectedContent => en("The PC stopped streaming protected content.").into(),
         TerminationTextKey::FrameConversion => en("The PC could not convert the picture for streaming.").into(),
         TerminationTextKey::HostGone | TerminationTextKey::Disconnected => {
+            // Android has no disconnected case and falls back to its generic text with the
+            // code; desktop keeps the explicit words (the follow-up is Android's case).
             en("The connection to the PC was lost.").into()
         }
-        TerminationTextKey::VulkanRenderer | TerminationTextKey::Decoder | TerminationTextKey::Unexpected(_) => {
-            let other = code;
+        TerminationTextKey::VulkanRenderer => {
+            // The renderer's own failure reason is not in this code-only text's reach on
+            // desktop (Android reads it from its renderer); the code itself is.
+            let other = connect_text::format_error_code(code);
+            trf("The video renderer failed on this device (error {}).", &[&other])
+        }
+        TerminationTextKey::Decoder => {
+            let other = connect_text::format_error_code(code);
+            trf("The video decoder failed on this device (error {}).", &[&other])
+        }
+        TerminationTextKey::Unexpected(_) => {
+            let other = connect_text::format_error_code(code);
             trf("The stream ended unexpectedly (error {}).", &[&other])
         }
     })
@@ -177,8 +195,7 @@ fn check_resume(
     core_launch::check_resume(join, paired, running, offered, read).map_err(map_connect_error)
 }
 
-const APP_GONE: &str =
-    "The original app is no longer running on the PC. Choose an app to start a new stream.";
+use nightjar_policy::continue_here::APP_GONE;
 
 fn resume_refused(join: bool, code: i32, message: &str) -> Option<String> {
     use nightjar_policy::continue_here::{ResumeRefusal, resume_refusal};
@@ -283,14 +300,10 @@ fn wait_for_route(
 
 pub(super) fn tells_host_wireless(
     setting: bool,
-    family: nightjar_core::http::Family,
+    host_supports_wireless_hint: bool,
     wireless: bool,
 ) -> bool {
-    core_preflight::tells_host_wireless(
-        setting,
-        family == nightjar_core::http::Family::Rubylight,
-        wireless,
-    )
+    core_preflight::tells_host_wireless(setting, host_supports_wireless_hint, wireless)
 }
 
 pub(super) fn hint_env(name: &str) -> Option<u32> {

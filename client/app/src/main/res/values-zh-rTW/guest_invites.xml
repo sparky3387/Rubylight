@@ -13,13 +13,12 @@
     <string name="invite_connecting_hint">這可能需要最多一分鐘。</string>
     <string name="invite_accepted_title">已接受邀請</string>
     <string name="invite_accepted">%1$s 已加入你的清單。加入有人在那裡玩的遊戲，對方會讓你進入。</string>
-    <string name="invite_make_failed">無法建立邀請：%1$s</string>
     <string name="invite_title">透過網際網路邀請朋友</string>
-    <string name="invite_making">正在建立邀請…</string>
     <string name="invite_made">請只把此邀請傳給一個人。它會將對方的 Nightjar 以訪客身分配對一次，有效期為一天。</string>
     <string name="invite_copy">複製邀請</string>
     <string name="invite_copied">已複製邀請</string>
     <string name="invite_share_text">用 Nightjar 加入我的遊戲：在 Nightjar 中開啟此連結，或複製後貼到「新增電腦」中。\n%1$s</string>
     <string name="invite_share">分享邀請</string>
     <string name="invite_this_pc">電腦</string>
+    <string name="invite_make_failed_generic">無法建立邀請。請檢查電腦是否已開機並在線上，然後再試一次。</string>
 </resources>

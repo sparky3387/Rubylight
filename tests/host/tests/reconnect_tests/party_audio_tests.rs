@@ -229,12 +229,12 @@ async fn opted_in_party_audio_control_syncs_mix_and_blocks_guest_host_output() -
     .await;
 
     // Voice activity edge on guest's mic broadcasts live `SPEAKING | MIC_ACTIVE` to owner.
-    let (guest_bus, guest_slot_id) =
+    let (guest_bus, guest_slot_id, guest_generation) =
         h.h.party_audio
             .slot_for_launch(&guest_session.launch.id)
             .expect("guest slot registered");
     h.h.party_audio
-        .push_voice_pcm(guest_bus, guest_slot_id, &[0.5f32; 240]);
+        .push_voice_pcm(guest_bus, guest_slot_id, guest_generation, &[0.5f32; 240]);
     until("owner receives live speaking StateSync", WAIT, || {
         decoded_states(&owner_client).last().is_some_and(|s| {
             s.slots.iter().any(|slot| {

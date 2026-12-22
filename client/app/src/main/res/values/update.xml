@@ -13,7 +13,6 @@
     <string name="summary_check_updates">Check for updates automatically at startup without installing anything on its own.</string>
     <string name="title_check_updates_now">Check for updates now</string>
     <string name="summary_check_updates_now">Check immediately for a newer Nightjar release.</string>
-    <string name="update_checking">Checking for updates…</string>
     <string name="update_up_to_date">You have the latest version</string>
     <string name="update_check_failed">Couldn’t check for updates</string>
     <string name="update_available_title">Update available</string>

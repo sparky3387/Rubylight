@@ -2,10 +2,10 @@
 <link rel="stylesheet" href="tokens.css"><link rel="stylesheet" href="glass.css"><script src="lib.js"></script><body><script>
 // Loud, in words and with an icon, where the action happened. The app's own strings. One moon action.
 mount(`
-${ambient('racing-game', { fade: 'linear-gradient(180deg,rgba(9,10,13,.1),rgba(9,10,13,.4) 30%,rgba(9,10,13,.9) 60%,#090a0d)' })}
+
 ${statusBar()}
 <div style="position:absolute;left:131px;top:70px;width:150px;filter:saturate(.55) brightness(.8)">${cover('racing-game', { w: 150 })}</div>
-${glass('panel', { style: 'position:absolute;left:0;right:0;top:330px;bottom:-40px;border-radius:32px 32px 0 0;z-index:5' }, `
+${glass('panel', { style: 'position:absolute;left:0;right:0;top:330px;bottom:-40px;border-radius:var(--radius-sheet) var(--radius-sheet) 0 0;z-index:5' }, `
   <div style="height:625px;position:relative;padding:44px 24px 0">
     <div style="position:absolute;left:50%;top:8px;width:38px;height:5px;margin-left:-19px;border-radius:3px;background:var(--tint-track-fill)"></div>
     <div style="display:flex;align-items:center;gap:14px">

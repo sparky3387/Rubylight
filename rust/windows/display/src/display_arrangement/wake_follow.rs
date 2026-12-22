@@ -1,10 +1,10 @@
 //! In-stream follow-up after a launch cuts a background wake watch short.
 
 use super::{
-    State, Wake, WakeLook, WakeLooks, active_ids, all_listed, apply, arriving_displays, connected,
-    failed_repair, forget_saved_layout, isolated, physical_displays, strays, with_kept,
+    State, Wake, WakeLook, WakeLooks, active_ids, all_listed, apply, arriving_displays,
+    failed_repair, forget_saved_layout, isolated, strays, with_kept,
 };
-use crate::display::Snapshot;
+use crate::display::{Snapshot, Topology};
 use anyhow::Result;
 use butterpollo_media_policy::{display_policy::Arrangement, topology::Node};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -228,8 +228,8 @@ pub(super) fn lay_out_after_wake(
     let Some(target) = targets.first() else {
         return Ok((false, None));
     };
-    let current = Snapshot::capture()?.nodes;
-    let physical = physical_displays()?;
+    let current = Topology::query()?.nodes()?;
+    let (connected_ids, physical) = super::connected_and_physical()?;
     let (keep, arrives) = beside_the_streams(
         state,
         &current,
@@ -239,7 +239,7 @@ pub(super) fn lay_out_after_wake(
     let wrong = wake_layout_wrong(
         &before.nodes,
         &current,
-        &connected()?,
+        &connected_ids,
         &physical,
         &targets,
         &keep,

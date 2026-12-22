@@ -15,7 +15,7 @@ use std::{
     net::UdpSocket,
     path::PathBuf,
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
@@ -146,8 +146,11 @@ struct Receiver {
     native: bool,
     directory: PathBuf,
     speaker: Option<Speaker>,
-    /// The session the last packet resolved to, and its pre-expanded key.
-    cached: Option<Cached>,
+    /// Per-session pre-expanded AES-128-CBC keys for legacy microphone packets.
+    cbc_openers: std::collections::HashMap<String, Cached>,
+    /// Launch id of the last CBC session a packet matched, tried first before scanning
+    /// other cached openers or locking `h.sessions`.
+    cached_cbc: Option<String>,
     /// Per-session AEAD openers with sliding replay windows for `x-rl-audio.aead:1` sessions.
     aead_openers: std::collections::HashMap<String, (Weak<Session>, MicAeadOpener)>,
     /// Launch id of the last AEAD session a packet matched, tried first before scanning
@@ -165,7 +168,7 @@ struct Receiver {
 impl Receiver {
     fn new(h: Shared, counters: Arc<Counters>, directory: PathBuf) -> Self {
         #[cfg(any(test, feature = "test-support"))]
-        let native = h.reconnect_fixture.is_none();
+        let native = h.reconnect_fixture().is_none();
         #[cfg(not(any(test, feature = "test-support")))]
         let native = true;
         Self {
@@ -174,7 +177,8 @@ impl Receiver {
             native,
             directory,
             speaker: None,
-            cached: None,
+            cbc_openers: std::collections::HashMap::new(),
+            cached_cbc: None,
             aead_openers: std::collections::HashMap::new(),
             cached_aead: None,
             decoder: Default::default(),
@@ -257,24 +261,23 @@ impl Receiver {
         self.finish();
     }
     /// The session `packet` belongs to and its Opus payload, trying the last
-    /// session a packet matched before the sessions map: one microphone
-    /// speaks at a time, so its key opens the next packet too, and the map's
-    /// lock and the trial decrypt of every candidate run only when it does
-    /// not. The checks the full lookup filters with are repeated on the
-    /// cached session, so a packet of another client, or one from a session
-    /// that has ended or moved away, falls back to the full lookup and is
-    /// answered exactly as before.
+    /// session a packet matched and any other live cached opener before locking
+    /// `h.sessions`: cached CBC keys avoid re-expanding AES schedules on every
+    /// packet even when concurrent clients alternate on the same port/IP.
     fn resolve(
         &mut self,
         packet: &mic::Packet<'_>,
         peer: std::net::IpAddr,
     ) -> Option<Arc<Session>> {
-        if let Some(cached) = self.cached.as_ref()
+        // Fast path 1: try the last matched CBC session without locking `h.sessions`.
+        if let Some(cached_id) = self.cached_cbc.as_deref()
+            && let Some(cached) = self.cbc_openers.get(cached_id)
             && let Some(session) = cached.session.upgrade()
             && session.config.mic
             && !session.config.audio_aead
             && !session.stopping()
             && session.client_ip() == peer
+            && cached.key_id == session.launch.key_id
             && cached.single_pkcs7 == session.config.mic_single_pkcs7
             && open_packet(
                 &cached.cbc,
@@ -286,6 +289,50 @@ impl Receiver {
             .is_ok()
         {
             return Some(session);
+        }
+        // Fast path 2: try any other live cached CBC opener for `peer` without locking.
+        let mut matched = None;
+        for (id, cached) in &self.cbc_openers {
+            if self.cached_cbc.as_deref() == Some(id.as_str()) {
+                continue;
+            }
+            let Some(session) = cached.session.upgrade() else {
+                continue;
+            };
+            if session.config.mic
+                && !session.config.audio_aead
+                && !session.stopping()
+                && session.client_ip() == peer
+                && cached.key_id == session.launch.key_id
+                && cached.single_pkcs7 == session.config.mic_single_pkcs7
+                && open_packet(
+                    &cached.cbc,
+                    cached.key_id,
+                    cached.single_pkcs7,
+                    packet,
+                    &mut self.opus,
+                )
+                .is_ok()
+            {
+                matched = Some(session);
+                break;
+            }
+        }
+        if let Some(session) = matched {
+            let slot = self.cached_cbc.get_or_insert_with(String::new);
+            slot.clear();
+            slot.push_str(&session.launch.id);
+            return Some(session);
+        }
+        // Slow path: prune dead/stopping openers and inspect active sessions in `h.sessions`.
+        self.cbc_openers
+            .retain(|_, cached| cached.session.upgrade().is_some_and(|s| !s.stopping()));
+        if self
+            .cached_cbc
+            .as_deref()
+            .is_some_and(|id| !self.cbc_openers.contains_key(id))
+        {
+            self.cached_cbc = None;
         }
         let candidates: Vec<_> = self
             .h
@@ -299,25 +346,44 @@ impl Receiver {
             })
             .cloned()
             .collect();
-        let (session, cbc) = candidates.into_iter().find_map(|s| {
-            let cbc = CbcKey::new(&s.launch.key);
-            open_packet(
-                &cbc,
-                s.launch.key_id,
-                s.config.mic_single_pkcs7,
+        for session in candidates {
+            let entry = self
+                .cbc_openers
+                .entry(session.launch.id.clone())
+                .or_insert_with(|| Cached {
+                    session: Arc::downgrade(&session),
+                    cbc: CbcKey::new(&session.launch.key),
+                    key_id: session.launch.key_id,
+                    single_pkcs7: session.config.mic_single_pkcs7,
+                });
+            if !entry
+                .session
+                .upgrade()
+                .is_some_and(|existing| Arc::ptr_eq(&existing, &session))
+                || entry.key_id != session.launch.key_id
+                || entry.single_pkcs7 != session.config.mic_single_pkcs7
+            {
+                *entry = Cached {
+                    session: Arc::downgrade(&session),
+                    cbc: CbcKey::new(&session.launch.key),
+                    key_id: session.launch.key_id,
+                    single_pkcs7: session.config.mic_single_pkcs7,
+                };
+            }
+            if open_packet(
+                &entry.cbc,
+                entry.key_id,
+                entry.single_pkcs7,
                 packet,
                 &mut self.opus,
             )
-            .ok()?;
-            Some((s, cbc))
-        })?;
-        self.cached = Some(Cached {
-            session: Arc::downgrade(&session),
-            cbc,
-            key_id: session.launch.key_id,
-            single_pkcs7: session.config.mic_single_pkcs7,
-        });
-        Some(session)
+            .is_ok()
+            {
+                self.cached_cbc = Some(session.launch.id.clone());
+                return Some(session);
+            }
+        }
+        None
     }
 
     fn resolve_aead(
@@ -338,7 +404,6 @@ impl Receiver {
             return Some((session, seq64 as u16));
         }
         // Fast path 2: try any other live cached AEAD opener for `peer` (e.g. concurrent party talkers).
-        let mut matched_id = None;
         let mut matched = None;
         for (id, (weak, opener)) in &mut self.aead_openers {
             if self.cached_aead.as_deref() == Some(id.as_str()) {
@@ -353,14 +418,15 @@ impl Receiver {
                 && session.client_ip() == peer
                 && let Ok((seq64, _ts, _plain)) = opener.open_opus(datagram, &mut self.opus)
             {
-                matched_id = Some(id.clone());
                 matched = Some((session, seq64 as u16));
                 break;
             }
         }
-        if let Some(found) = matched {
-            self.cached_aead = matched_id;
-            return Some(found);
+        if let Some((session, seq)) = matched {
+            let slot = self.cached_aead.get_or_insert_with(String::new);
+            slot.clear();
+            slot.push_str(&session.launch.id);
+            return Some((session, seq));
         }
         // Slow path: prune dead/stopping openers and look up active AEAD sessions from `h.sessions`.
         self.aead_openers
@@ -736,9 +802,13 @@ impl Output {
 }
 
 impl Drop for Output {
-    /// At shutdown, a stopped thread still gets to put the microphone
-    /// defaults back.
+    /// At shutdown or unwind, signal and join both an active and a retiring
+    /// render thread so neither leaks holding `MicrophoneRoute` defaults.
     fn drop(&mut self) {
+        if let Some((stop, thread)) = self.thread.take() {
+            stop.store(true, Ordering::Release);
+            let _ = thread.join();
+        }
         if let Some(thread) = self.stopping.take() {
             let _ = thread.join();
         }
@@ -799,28 +869,32 @@ fn render(
     opened.store(true, Ordering::Release);
     // The level checks are calls into Windows' audio service, which can
     // stall: they run beside the render loop, never in it.
-    let done = AtomicBool::new(false);
+    struct DoneGuard<'a>(&'a (Mutex<bool>, Condvar));
+    impl Drop for DoneGuard<'_> {
+        fn drop(&mut self) {
+            *self.0.0.lock().unwrap() = true;
+            self.0.1.notify_all();
+        }
+    }
+    let done = (Mutex::new(false), Condvar::new());
     thread::scope(|scope| {
         thread::Builder::new()
             .name("microphone level".into())
             .spawn_scoped(scope, || keep_gain(warnings, stop, &done))
             .map_err(|error| tracing::warn!(%error, "microphone level thread could not start"))
             .ok();
-        let played = (|| -> Result<()> {
-            let mut warned = None;
-            while !stop.load(Ordering::Acquire) {
-                render.wait(Duration::from_millis(50));
-                // A dry spell plays the decoder's concealment, not silence.
-                // The playout is locked for the pull only, and the decoder
-                // only inside it, without waiting.
-                render.fill_concealing(playout, &mut |out| {
-                    conceal_frame(decoder, out, &mut warned, Instant::now())
-                })?;
-            }
-            Ok(())
-        })();
-        done.store(true, Ordering::Release);
-        played
+        let _done_guard = DoneGuard(&done);
+        let mut warned = None;
+        while !stop.load(Ordering::Acquire) {
+            render.wait(Duration::from_millis(50));
+            // A dry spell plays the decoder's concealment, not silence.
+            // The playout is locked for the pull only, and the decoder
+            // only inside it, without waiting.
+            render.fill_concealing(playout, &mut |out| {
+                conceal_frame(decoder, out, &mut warned, Instant::now())
+            })?;
+        }
+        Ok(())
     })
 }
 /// How often a failing concealment is logged.
@@ -858,20 +932,41 @@ fn warning_due(warned: &mut Option<Instant>, now: Instant) -> bool {
     }
     due
 }
-/// The level thread: `GainCap` until the render thread stops.
+/// Waits until `done` or `stop` is signaled, or `wait` elapses; returns `true` when stopped.
+fn wait_gain_step(done: &(Mutex<bool>, Condvar), stop: &AtomicBool, wait: Duration) -> bool {
+    if stop.load(Ordering::Acquire) {
+        return true;
+    }
+    let guard = done.0.lock().unwrap();
+    let (guard, _) = done
+        .1
+        .wait_timeout_while(guard, wait, |finished| {
+            !*finished && !stop.load(Ordering::Acquire)
+        })
+        .unwrap();
+    *guard || stop.load(Ordering::Acquire)
+}
+
+/// The level thread: `GainCap` until disabled or the render thread stops.
 fn keep_gain(
     warnings: &butterpollo_session::session::Warnings,
     stop: &AtomicBool,
-    done: &AtomicBool,
+    done: &(Mutex<bool>, Condvar),
 ) {
     let _com = match ComGuard::new() {
         Ok(com) => com,
         Err(error) => return gain_failed(&error, warnings, stop),
     };
     let mut gain = GainCap::open(warnings, stop);
-    while !stop.load(Ordering::Acquire) && !done.load(Ordering::Acquire) {
+    while gain.active() && !stop.load(Ordering::Acquire) {
         gain.check(Instant::now(), warnings, stop);
-        thread::sleep(Duration::from_millis(50));
+        if !gain.active() {
+            break;
+        }
+        let wait = gain.until_due(Instant::now());
+        if wait_gain_step(done, stop, wait) {
+            break;
+        }
     }
 }
 /// How often the level thread checks that no app (an automatic gain, as in
@@ -890,6 +985,13 @@ impl GainCap {
             .inspect_err(|error| gain_failed(error, warnings, stop))
             .ok();
         Self { gain, next: None }
+    }
+    fn active(&self) -> bool {
+        self.gain.is_some()
+    }
+    fn until_due(&self, now: Instant) -> Duration {
+        self.next
+            .map_or(Duration::ZERO, |next| next.saturating_duration_since(now))
     }
     /// Whether a check is due at `now`; each one schedules the next.
     fn due(&mut self, now: Instant) -> bool {

@@ -68,9 +68,9 @@ mod tests {
     }
 
     #[test]
-    fn there_are_10_unique_settings() {
+    fn there_are_11_unique_settings() {
         let keys: std::collections::BTreeSet<_> = SETTINGS_30.iter().map(|(k, _)| k).collect();
-        assert_eq!((SETTINGS_30.len(), keys.len()), (10, 10));
+        assert_eq!((SETTINGS_30.len(), keys.len()), (11, 11));
     }
 
     #[test]
@@ -189,7 +189,8 @@ mod tests {
         "touch_mode",
         "touch_sensitivity",
         "touch_gestures",
-        // Nucleus Co-op.
+        // Background games and co-op.
+        "background_mode",
         "nucleus_path",
         "nucleus_coop_players",
     ];

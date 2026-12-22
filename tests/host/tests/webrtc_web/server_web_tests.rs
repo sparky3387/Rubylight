@@ -1,5 +1,6 @@
 //! WebRTC signalling server tests that pair/manage devices via `butterpollo-web` console APIs.
 
+use butterpollo_crypto::pairing_seal::PairingEphemeralKey;
 use butterpollo_session::webrtc::auth::proof_hex;
 use butterpollo_stream::state::test_support::Fixture;
 use butterpollo_web::web::update_clients;
@@ -53,9 +54,9 @@ impl Server {
 
     /// Pair a device the way a TV does, approving through the console API.
     async fn pair(&self, name: &str) -> (String, String) {
-        let (mut ws, _) = self.connect().await;
-        ws.send(json!({"version":2,"type":"request-pairing","pin":"4321","clientName":name}))
-            .await;
+        let (mut ws, nonce) = self.connect().await;
+        let (key, message) = pairing_attempt("4321", name);
+        ws.send(message).await;
         let request = self.pending_request().await;
         update_clients(
             &self.f.host,
@@ -65,10 +66,7 @@ impl Server {
         )
         .unwrap();
         let paired = ws.expect("paired").await;
-        (
-            paired["clientId"].as_str().unwrap().to_owned(),
-            paired["clientSecret"].as_str().unwrap().to_owned(),
-        )
+        sealed_credentials(&paired, key, &nonce)
     }
 
     async fn pending_request(&self) -> String {
@@ -98,6 +96,43 @@ fn proof(secret: &str, nonce: &str) -> String {
     proof_hex(secret, nonce).unwrap()
 }
 
+/// A `request-pairing` message carrying a fresh ephemeral public key, with the
+/// key that can open its sealed reply. Plain pairing over `ws://` is refused
+/// unless the client is on this PC or sends such a key, and this harness's
+/// loopback peer does not count as this PC (its `Host: test` header names
+/// another machine), so every request here pairs the way updated clients do.
+fn pairing_attempt(pin: &str, name: &str) -> (PairingEphemeralKey, Value) {
+    let key = PairingEphemeralKey::generate().expect("an ephemeral pairing key");
+    let message = json!({
+        "version": 2,
+        "type": "request-pairing",
+        "pin": pin,
+        "clientName": name,
+        "pairingPublicKey": key
+            .public_key_hex()
+            .expect("the ephemeral public key"),
+    });
+    (key, message)
+}
+
+/// The credentials in a `paired` reply to a keyed request: sealed to that
+/// attempt's ephemeral key and bound to this connection's nonce, so they are
+/// unsealed here, never read off the wire in the clear.
+fn sealed_credentials(paired: &Value, key: PairingEphemeralKey, nonce: &str) -> (String, String) {
+    let client_id = paired["clientId"]
+        .as_str()
+        .expect("paired carries clientId")
+        .to_owned();
+    let blob = paired["pairedSealed"]
+        .as_str()
+        .expect("the reply to a keyed request is sealed");
+    let opened = key
+        .unseal_paired(&client_id, nonce, blob)
+        .expect("the attempt's key opens its sealed reply");
+    assert_eq!(opened.client_id, client_id);
+    (client_id, opened.secret.clone())
+}
+
 async fn sign_in(server: &Server, client_id: &str, secret: &str) -> Ws {
     let (mut ws, nonce) = server.connect().await;
     ws.send(json!({"version":2,"type":"authenticate","clientId":client_id,"proof":proof(secret, &nonce)}))
@@ -111,11 +146,9 @@ async fn sign_in(server: &Server, client_id: &str, secret: &str) -> Ws {
 #[tokio::test]
 async fn a_tv_pairs_through_the_console_pin_page_and_signs_in_with_its_secret() {
     let server = Server::start();
-    let (mut ws, _) = server.connect().await;
-    ws.send(
-        json!({"version":2,"type":"request-pairing","pin":"4321","clientName":"Living room TV"}),
-    )
-    .await;
+    let (mut ws, nonce) = server.connect().await;
+    let (_key, message) = pairing_attempt("4321", "Living room TV");
+    ws.send(message).await;
     let request = server.pending_request().await;
     // A wrong PIN is refused, once; the request is spent.
     update_clients(
@@ -129,10 +162,8 @@ async fn a_tv_pairs_through_the_console_pin_page_and_signs_in_with_its_secret() 
     assert_eq!(refused["code"], "incorrect-pin");
     assert_eq!(refused["requestType"], "request-pairing");
     assert!(server.f.host.paired.read().unwrap().clients.is_empty());
-    ws.send(
-        json!({"version":2,"type":"request-pairing","pin":"4321","clientName":"Living room TV"}),
-    )
-    .await;
+    let (key, message) = pairing_attempt("4321", "Living room TV");
+    ws.send(message).await;
     let request = server.pending_request().await;
     update_clients(
         &server.f.host,
@@ -144,8 +175,11 @@ async fn a_tv_pairs_through_the_console_pin_page_and_signs_in_with_its_secret() 
     let paired = ws.expect("paired").await;
     ws.expect("gateway-status").await;
     ws.expect("capabilities").await;
-    let client_id = paired["clientId"].as_str().unwrap();
-    let secret = paired["clientSecret"].as_str().unwrap();
+    let (client_id, secret) = sealed_credentials(&paired, key, &nonce);
+    assert!(
+        paired["clientSecret"].is_null(),
+        "the secret travels sealed, not in the clear: {paired}"
+    );
     assert_eq!(client_id.len(), 32);
     assert_eq!(secret.len(), 64);
     {
@@ -153,14 +187,17 @@ async fn a_tv_pairs_through_the_console_pin_page_and_signs_in_with_its_secret() 
         let client = &state.clients[0];
         assert_eq!(client.name, "Den TV");
         assert!(client.cert.is_empty());
-        assert_eq!(client.webrtc(), Some((client_id, secret)));
+        assert_eq!(client.webrtc(), Some((client_id.as_str(), secret.as_str())));
     }
     // The credentials never reach the console.
     let list = server.api("/api/clients/list", Value::Null);
-    assert_eq!(list["clients"][0]["webrtc"], json!({"clientId": client_id}));
-    assert!(!list.to_string().contains(secret));
+    assert_eq!(
+        list["clients"][0]["webrtc"],
+        json!({"clientId": &client_id})
+    );
+    assert!(!list.to_string().contains(&secret));
     // The same device signs in on a new connection.
-    let mut again = sign_in(&server, client_id, secret).await;
+    let mut again = sign_in(&server, &client_id, &secret).await;
     again.send(json!({"version":2,"type":"get-apps"})).await;
     let apps = again.expect("apps").await;
     assert!(!apps["apps"].as_array().unwrap().is_empty(), "{apps}");
@@ -174,7 +211,7 @@ async fn a_tv_pairs_through_the_console_pin_page_and_signs_in_with_its_secret() 
 }
 
 #[tokio::test]
-async fn a_wrong_proof_fails_but_the_connection_can_still_ask_to_pair() {
+async fn a_wrong_proof_spends_the_nonce_so_keyed_pairing_must_reconnect() {
     let server = Server::start();
     let (client_id, secret) = server.pair("TV").await;
     let (mut ws, nonce) = server.connect().await;
@@ -197,10 +234,22 @@ async fn a_wrong_proof_fails_but_the_connection_can_still_ask_to_pair() {
     // Nothing but pairing works before signing in.
     unknown.send(json!({"version":2,"type":"get-apps"})).await;
     assert_eq!(unknown.expect("error").await["code"], "not-authenticated");
-    unknown
-        .send(json!({"version":2,"type":"request-pairing","pin":"1234","clientName":"Other"}))
-        .await;
-    server.pending_request().await;
+    // A keyed pairing attempt on this spent-nonce connection is refused before
+    // any PIN: the sealed reply is bound to the (already spent) challenge nonce,
+    // so the client must reconnect for a fresh one and pair again there.
+    let (_key, message) = pairing_attempt("1234", "Other");
+    unknown.send(message).await;
+    let refused = unknown.expect("error").await;
+    assert_eq!(refused["code"], "pairing-failed");
+    assert_eq!(refused["requestType"], "request-pairing");
+    assert!(
+        refused["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Reconnect and pair again"),
+        "{refused}"
+    );
+    assert!(server.f.host.pins.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -314,8 +363,8 @@ async fn a_paired_connection_outlives_the_handshake_and_idle_limits() {
 async fn a_pairing_request_keeps_its_socket_until_it_expires_and_then_says_so() {
     let server = Server::start_with(short(10_000, 200, 700));
     let (mut ws, _) = server.connect().await;
-    ws.send(json!({"version":2,"type":"request-pairing","pin":"4321","clientName":"TV"}))
-        .await;
+    let (_key, message) = pairing_attempt("4321", "TV");
+    ws.send(message).await;
     server.pending_request().await;
     // Past the idle limit, the request holds the socket open.
     let error = ws.expect("error").await;
@@ -337,8 +386,8 @@ async fn pairing_turned_off_refuses_a_request_without_a_console_entry_or_notice(
         .values
         .insert("enable_pairing".into(), "false".into());
     let (mut ws, _) = server.connect().await;
-    ws.send(json!({"version":2,"type":"request-pairing","pin":"4321","clientName":"TV"}))
-        .await;
+    let (_key, message) = pairing_attempt("4321", "TV");
+    ws.send(message).await;
     let error = ws.expect("error").await;
     assert_eq!(error["code"], "pairing-failed");
     assert!(server.f.host.pins.lock().unwrap().is_empty());
@@ -355,8 +404,8 @@ async fn pairing_turned_off_refuses_a_request_without_a_console_entry_or_notice(
         .unwrap()
         .values
         .insert("enable_pairing".into(), "true".into());
-    ws.send(json!({"version":2,"type":"request-pairing","pin":"4321","clientName":"TV"}))
-        .await;
+    let (_key, message) = pairing_attempt("4321", "TV");
+    ws.send(message).await;
     server.pending_request().await;
 }
 
@@ -368,12 +417,12 @@ async fn asking_again_does_not_raise_another_notice() {
     let clients = WebRtcRuntime::for_host(&server.f.host).clients;
     clients.set_notify_every(Duration::ZERO);
     let (mut ws, _) = server.connect().await;
-    ws.send(json!({"version":2,"type":"request-pairing","pin":"4321","clientName":"TV"}))
-        .await;
+    let (_key, message) = pairing_attempt("4321", "TV");
+    ws.send(message).await;
     server.pending_request().await;
     assert_eq!(clients.notices(), 1);
-    ws.send(json!({"version":2,"type":"request-pairing","pin":"8765","clientName":"TV"}))
-        .await;
+    let (_key, message) = pairing_attempt("8765", "TV");
+    ws.send(message).await;
     ws.send(json!({"version":2,"type":"get-apps"})).await;
     assert_eq!(ws.expect("error").await["code"], "not-authenticated");
     assert_eq!(server.f.host.pins.lock().unwrap().len(), 1);
@@ -385,11 +434,11 @@ async fn a_sixth_pairing_request_in_a_minute_is_refused_with_no_console_entry() 
     let server = Server::start();
     let (mut ws, _) = server.connect().await;
     for n in 0..MAX_PAIRING_REQUESTS {
-        ws.send(json!({"version":2,"type":"request-pairing","pin":format!("{:04}", 1000 + n),"clientName":"TV"}))
-            .await;
+        let (_key, message) = pairing_attempt(&format!("{:04}", 1000 + n), "TV");
+        ws.send(message).await;
     }
-    ws.send(json!({"version":2,"type":"request-pairing","pin":"9999","clientName":"TV"}))
-        .await;
+    let (_key, message) = pairing_attempt("9999", "TV");
+    ws.send(message).await;
     let refused = ws.expect("error").await;
     assert_eq!(refused["code"], "pairing-failed");
     assert_eq!(refused["requestType"], "request-pairing");
@@ -403,9 +452,8 @@ async fn a_sixth_pairing_request_in_a_minute_is_refused_with_no_console_entry() 
     let request = server.pending_request().await;
     // A new socket of the same peer is refused too; the request already waiting still works.
     let (mut again, _) = server.connect().await;
-    again
-        .send(json!({"version":2,"type":"request-pairing","pin":"4321","clientName":"TV"}))
-        .await;
+    let (_key, message) = pairing_attempt("4321", "TV");
+    again.send(message).await;
     assert_eq!(again.expect("error").await["code"], "pairing-failed");
     let pins = server
         .f
@@ -533,8 +581,8 @@ async fn a_server_without_a_stream_pipeline_refuses_session_requests_and_bad_mes
 async fn an_unanswered_pairing_request_leaves_the_console_when_the_tv_goes() {
     let server = Server::start();
     let (mut ws, _) = server.connect().await;
-    ws.send(json!({"version":2,"type":"request-pairing","pin":"4321","clientName":"TV"}))
-        .await;
+    let (_key, message) = pairing_attempt("4321", "TV");
+    ws.send(message).await;
     server.pending_request().await;
     drop(ws);
     for _ in 0..200 {

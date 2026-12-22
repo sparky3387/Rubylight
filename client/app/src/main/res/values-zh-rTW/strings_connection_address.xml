@@ -2,4 +2,5 @@
 <resources>
     <string name="host_menu_connection_address">連線位址</string>
     <string name="host_address_automatic">自動</string>
+    <string name="host_address_unavailable">這部電腦無法使用此位址。請選擇其他位址或「自動」。</string>
 </resources>

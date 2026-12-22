@@ -1,6 +1,4 @@
-//! Immersive full-viewport Library Search stage over a deep midnight-indigo sky gradient with
-//! ONE magnified luminous liquid-glass search capsule, bright specular top bevel, optional
-//! controller badge, and crisp focus hand-off into results.
+//! Library search, result count and keyboard or controller hand-off into the results.
 
 use egui::epaint::{Mesh, Vertex, WHITE_UV};
 use egui::{
@@ -11,9 +9,7 @@ use super::design_tokens as t;
 use super::glass::{self, Material};
 use super::icons::{self, Icon};
 use crate::input_source::InputSource;
-use crate::theme::{
-    Look, ON_SURFACE, ON_SURFACE_VARIANT, bold, high_contrast, look, regular, semibold,
-};
+use crate::theme::{ON_SURFACE, ON_SURFACE_VARIANT, bold, regular, semibold};
 
 /// Stable widget ID of the single active Search `TextEdit`.
 pub(super) const STAGE_SEARCH_ID: &str = "stage-search-input";
@@ -33,73 +29,27 @@ pub(super) struct StageBarOutcome {
     pub close_empty_enter: bool,
 }
 
-/// Full-viewport deep midnight-indigo radial+linear sky gradient backdrop for the active Search stage.
-pub(super) fn backdrop_shapes(screen: Rect) -> Vec<Shape> {
-    if high_contrast() {
-        return vec![Shape::rect_filled(screen, 0.0, *crate::theme::NIGHT)];
-    }
-    let day = look() == Look::Day;
-    let (top, mid, bottom) = if day {
-        (t::DAY_SEARCH_SKY_TOP, t::DAY_SEARCH_SKY_BOTTOM, t::DAY_SEARCH_SKY_BOTTOM)
-    } else {
-        (
-            Color32::from_rgb(0x13, 0x13, 0x3A),
-            Color32::from_rgb(0x0B, 0x0C, 0x22),
-            Color32::from_rgb(0x07, 0x08, 0x11),
-        )
-    };
+/// The edge of a horizontally scrolled filter row fades into the page color.
+pub(super) fn dissolve_right(_screen: Rect, rect: Rect) -> Vec<Shape> {
+    let color = *crate::theme::NIGHT;
     let mut mesh = Mesh::with_texture(egui::TextureId::default());
-    let rows = 16usize;
-    let cols = 12usize;
-    let mix = |a: Color32, b: Color32, t_val: f32| -> Color32 {
-        let ch =
-            |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t_val).round() as u8;
-        Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
-    };
-    for row in 0..=rows {
-        let ty = row as f32 / rows as f32;
-        for col in 0..=cols {
-            let tx = col as f32 / cols as f32;
-            let p = screen.min + vec2(screen.width() * tx, screen.height() * ty);
-            let mut c = if ty < 0.45 {
-                mix(top, mid, ty / 0.45)
-            } else {
-                mix(mid, bottom, (ty - 0.45) / 0.55)
-            };
-            // Luminous indigo-violet crown glow centered behind the Search title and glass capsule.
-            if !day {
-                let dx = (tx - 0.42) * 1.45;
-                let dy = (ty - 0.16) * 2.1;
-                let glow = (1.0 - (dx * dx + dy * dy).sqrt()).clamp(0.0, 1.0).powi(2);
-                let r_lift = (glow * 30.0).round() as u8;
-                let g_lift = (glow * 24.0).round() as u8;
-                let b_lift = (glow * 74.0).round() as u8;
-                c = Color32::from_rgb(
-                    c.r().saturating_add(r_lift),
-                    c.g().saturating_add(g_lift),
-                    c.b().saturating_add(b_lift),
-                );
-            }
-            mesh.vertices.push(Vertex {
-                pos: p,
-                uv: WHITE_UV,
-                color: c,
-            });
-        }
+    for (pos, color) in [
+        (rect.left_top(), Color32::TRANSPARENT),
+        (rect.right_top(), color),
+        (rect.right_bottom(), color),
+        (rect.left_bottom(), Color32::TRANSPARENT),
+    ] {
+        mesh.vertices.push(Vertex {
+            pos,
+            uv: WHITE_UV,
+            color,
+        });
     }
-    let stride = (cols + 1) as u32;
-    for row in 0..rows as u32 {
-        for col in 0..cols as u32 {
-            let a = row * stride + col;
-            mesh.indices
-                .extend([a, a + 1, a + stride + 1, a, a + stride + 1, a + stride]);
-        }
-    }
+    mesh.indices.extend([0, 1, 2, 0, 2, 3]);
     vec![Shape::mesh(mesh)]
 }
 
-/// Renders the circular close pill, bold `"Search"` title, live count, and ONE dramatic `58 pt`
-/// luminous liquid-glass search capsule.
+/// One search field with results and a way back.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn stage_bar(
     ui: &mut Ui,
@@ -119,8 +69,9 @@ pub(super) fn stage_bar(
         ui.set_min_height(42.0);
         ui.spacing_mut().item_spacing.x = 14.0;
 
-        // Circular frosted glass close button.
-        let (close_slot, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+        // Back returns to the place that opened search.
+        let (close_slot, _) =
+            ui.allocate_exact_size(Vec2::splat(t::SIZE_TOUCH_MIN), Sense::hover());
         let close_resp = ui.interact(
             close_slot,
             Id::unique("stage-search-close"),
@@ -131,14 +82,10 @@ pub(super) fn stage_bar(
             },
         );
         close_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                !blocked,
-                crate::strings::tr("Back"),
-            )
+            egui::WidgetInfo::labeled(egui::Role::Button, !blocked, crate::strings::tr("Back"))
         });
         let feel = glass::feel(&ctx, &close_resp, 1.0, 1.0);
-        let r = close_slot.height() / 2.0;
+        let r = t::RADIUS_CONTROL;
         let mut shapes = Vec::new();
         glass::without_backdrop(&mut shapes, &ctx, close_slot, r, Material::Chrome);
         super::lift_shapes(&mut shapes, &ctx, close_slot, r, feel.hovered, feel.pressed);
@@ -157,7 +104,7 @@ pub(super) fn stage_bar(
 
         ui.label(
             egui::RichText::new(labels.title)
-                .font(bold(30.0))
+                .font(bold(24.0))
                 .color(*ON_SURFACE),
         );
 
@@ -172,86 +119,26 @@ pub(super) fn stage_bar(
 
     ui.add_space(14.0);
 
-    // ONE dramatic 58 pt luminous liquid-glass magnified Search capsule with bright specular top bevel.
-    let pill_h = 58.0;
+    let pill_h = t::SIZE_TOUCH_MIN;
     let (pill_rect, _) = ui.allocate_exact_size(vec2(bar_w, pill_h), Sense::hover());
-    let r = pill_h / 2.0;
+    let r = t::RADIUS_CONTROL;
     let mut bg = Vec::new();
-    if high_contrast() {
-        glass::solid(&mut bg, &ctx, pill_rect, r, crate::theme::obsidian_ruby::HC_SURFACE);
-        glass::rim(
-            &mut bg,
-            &ctx,
-            pill_rect,
-            r,
-            2.0,
-            &|_| crate::theme::obsidian_ruby::HC_RIM,
-        );
-    } else if look() == Look::Day {
-        glass::without_backdrop(&mut bg, &ctx, pill_rect, r, Material::Chrome);
-    } else {
-        // Deep outer ambient shadow.
-        glass::soft(
-            &mut bg,
-            &ctx,
-            pill_rect.translate(vec2(0.0, 10.0)),
-            r,
-            34.0,
-            Color32::from_black_alpha(158),
-        );
-        // Translucent indigo-smoked glass body.
-        glass::solid(
-            &mut bg,
-            &ctx,
-            pill_rect,
-            r,
-            Color32::from_rgba_premultiplied(18, 22, 38, 186),
-        );
-        // Convex liquid-glass specular top highlight sheen + subtle bottom bounce.
-        let inner_sheen = glass::gradient(
-            pill_rect,
-            180.0,
-            &[
-                (0.0, Color32::from_rgba_premultiplied(68, 74, 92, 68)),
-                (0.16, Color32::from_rgba_premultiplied(28, 32, 46, 28)),
-                (0.46, Color32::TRANSPARENT),
-                (0.84, Color32::TRANSPARENT),
-                (1.0, Color32::from_rgba_premultiplied(24, 28, 44, 26)),
-            ],
-        );
-        glass::shaded(&mut bg, &ctx, pill_rect, r, &[0.16, 0.46, 0.84], &inner_sheen);
-        // Prominent luminous specular top bevel tapering around pill shoulders.
-        let glow_rim = glass::gradient(
-            pill_rect,
-            180.0,
-            &[
-                (0.0, Color32::from_rgba_unmultiplied(255, 255, 255, 172)),
-                (0.22, Color32::from_rgba_unmultiplied(210, 220, 255, 52)),
-                (0.75, Color32::from_rgba_unmultiplied(210, 220, 255, 38)),
-                (1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 84)),
-            ],
-        );
-        glass::rim(&mut bg, &ctx, pill_rect, r, 1.5, &glow_rim);
-    }
+    glass::control(&mut bg, &ctx, pill_rect, r);
     ui.painter().extend(bg);
-
     let icon_rect = Rect::from_center_size(
         pos2(pill_rect.left() + 29.0, pill_rect.center().y),
         Vec2::splat(22.0),
     );
     icons::paint(ui.painter(), Icon::Search, icon_rect, *ON_SURFACE);
 
-    // Right-side controls: controller glyph pill ONLY when Pad input is active + clear button.
+    // Keep a full touch target for clearing text, even beside the controller hint.
     let mut right_edge = pill_rect.right() - 16.0;
     if matches!(source, InputSource::Pad(_)) {
-        let badge_w = 34.0;
+        let badge_w = 28.0;
         let badge_rect = Rect::from_center_size(
             pos2(right_edge - badge_w / 2.0, pill_rect.center().y),
-            vec2(badge_w, 30.0),
+            vec2(badge_w, 28.0),
         );
-        let mut badge_shapes = Vec::new();
-        glass::control(&mut badge_shapes, &ctx, badge_rect, 15.0);
-        ui.painter().extend(badge_shapes);
         ui.scope_builder(egui::UiBuilder::new().max_rect(badge_rect), |ui| {
             ui.centered_and_justified(|ui| {
                 crate::glyphs::show(ui, &source.more(swap_face_buttons));
@@ -261,11 +148,15 @@ pub(super) fn stage_bar(
     }
 
     if !query.is_empty() && !blocked {
+        let target = t::SIZE_TOUCH_MIN;
         let clear_rect = Rect::from_center_size(
-            pos2(right_edge - 14.0, pill_rect.center().y),
-            Vec2::splat(28.0),
+            pos2(right_edge + 4.0 - target / 2.0, pill_rect.center().y),
+            Vec2::splat(target),
         );
         let clear_resp = ui.interact(clear_rect, Id::unique("stage-search-clear"), Sense::click());
+        clear_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, true, crate::strings::tr("Clear search"))
+        });
         let feel = glass::feel(&ctx, &clear_resp, 1.0, 1.0);
         if feel.hovered || feel.pressed {
             let mut hl = Vec::new();
@@ -278,8 +169,12 @@ pub(super) fn stage_bar(
             Rect::from_center_size(clear_rect.center(), Vec2::splat(14.0)),
             *ON_SURFACE_VARIANT,
         );
+        if clear_resp.has_focus() {
+            super::widgets::paint_focus_ring(ui.painter(), clear_rect.shrink(5.0), r as u8);
+        }
         if clear_resp.clicked() {
             query.clear();
+            *focus_request = true;
         }
         right_edge = clear_rect.left() - 8.0;
     }
@@ -295,10 +190,7 @@ pub(super) fn stage_bar(
 
     // Intercept ArrowDown before TextEdit consumes it so D-pad / keyboard steps cleanly into results.
     let had_focus = ctx.memory(|m| m.has_focus(field_id));
-    if !blocked
-        && had_focus
-        && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown))
-    {
+    if !blocked && had_focus && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
         ui.memory_mut(|m| m.surrender_focus(field_id));
         outcome.step_to_results = true;
     }
@@ -315,6 +207,7 @@ pub(super) fn stage_bar(
         .min_size(field_rect.size())
         .desired_width(field_rect.width());
     let resp = ui.put(field_rect, edit);
+    ctx.accesskit_node_builder(resp.id, |node| node.set_label(labels.hint));
     if !blocked && std::mem::take(focus_request) {
         resp.request_focus();
     }

@@ -1,21 +1,52 @@
-# Nightjar design: Obsidian Ruby (7.0)
+# Nightjar design tokens and fixtures
 
-The spec for Nightjar 7.0's interface on phone, handheld, TV and desktop. Numbers live in [tokens.json](tokens.json), the single source (flat dotted keys). `python scripts/gen_design_tokens.py` from `client/` emits Android XML, Rust constants and CSS; `python scripts/test_gen_design_tokens.py` fails if they are stale. Decisions both apps make (which tier, which glyph, how big, what the Control Center holds) live in `nightjar-policy` and are named where they apply. This file says how to build the rest.
+[Tokens](tokens.json) are the shared source for Android resources, desktop Rust constants and site CSS. Run the following from `client/` after changing a token.
 
-The prototype is in [prototype/](prototype/) (`index.html` lists every screen; `?theme=day|oled`, `?tier=lens|live|baked`, `?hc=1`, `?motion=reduce`, `?stress=1`, `?lang=de`, on TV `?input=remote|pad`). To run it, from `client/design/prototype`:
-
-```
-npm install
-python ambient.py                    # bakes ambient/, night and day
-node tokens-css.mjs                  # tokens.css from tokens.json
-node check-tokens.mjs                # fails on any contrast or spring miss, writes nothing
-node shoot.mjs [name...]             # shots/
-python check-contrast.py             # measures the worst pixel in the shots
+```sh
+python3 scripts/gen_design_tokens.py
+python3 scripts/gen_design_tokens.py --check
+python3 -m unittest scripts/test_gen_design_tokens.py
 ```
 
-`covers/` and `frames/` are not in the repository, so a fresh checkout shows empty cover slots. To see art, point `coverSrc` in `lib.js` at the fixtures in `app/src/debug/assets/demo/art/`.
+Android looks up some resource names at runtime. Keep public names stable, including `glass.*` and `day.glass.*`. Desktop defines its material recipes separately in [obsidian_ruby.rs](../protocol/desktop-ui/src/theme/obsidian_ruby.rs). The generator skips those two prefixes for Rust.
 
-`shots/`, `covers/`, `frames/`, `ambient/`, `tokens.css` and `node_modules/` are generated and ignored. Figtree comes from `client/protocol/desktop/assets`.
+## Home
+
+The [folded Nightjar](../site/assets/nightjar.svg) is the in-app mark. The token generator also builds its Android vector and desktop polygons. Keep the system launcher icon recognizable for existing installations.
+
+The [phone](prototype/phone-home.html), [handheld](prototype/handheld-home.html), [desktop](prototype/desktop-home.html) and [TV](prototype/tv-home.html) fixtures share one layout. Games and Work sit side by side when the selected PC supports Work. A dot marks the current destination. On a games-only PC, omit both tabs.
+
+**Games** gives the running game one title, one line for the PC and status, and one Resume button. A small ribbon marks the running session. The cover fills the width on a phone. At wider sizes the title and controls move alongside the landscape crop. Keep the text on the canvas so even solid white or black art stays legible. Favourite and Quit game are in More.
+
+The library uses square crops and captions. A phone shows three games at a time and a 1280-pixel window shows six. Browse with touch, the shelf arrows or arrow keys. Search or Ctrl+K filters the demo library. Escape dismisses the active layer. PC selection and Settings stay at the bottom on phones and beside Search on wide screens.
+
+**Work** uses the same navigation. `?view=work` shows the PC online with no attached workspace session. It shows connection guidance and no saved names or workspace controls. `?work=0&view=work` exercises the fallback to Games. In the apps, [shared policy](../protocol/policy/src/workstation/home.rs) resolves the saved destination for the selected PC against live availability. Choosing a destination never launches a stream.
+
+The [prototype](prototype/index.html) uses local example data. It can switch views, filter games and open options. Launching, changing favourites, managing workspaces and quitting a game are outside this fixture. It makes no host requests and saves no preferences.
+
+## Render and review
+
+The fixtures read [demo covers](../app/src/debug/assets/demo/art/) and Figtree fonts from this checkout. From `client/design/prototype/`, use Node, Chrome and Python with Pillow installed. To use an existing local Chromium build, set `CHROMIUM_EXECUTABLE` to its executable path before running the screenshot script.
+
+```sh
+npm ci
+node tokens-css.mjs
+node check-tokens.mjs
+node shoot.mjs
+python3 check-contrast.py
+```
+
+The token check covers text contrast (4.5:1, or 7:1 in high contrast), focus contrast (3:1), minimum targets, motion budgets and the flat material recipes. All tiers use zero blur and no halo, sheen or shadow. Panels use opaque fills. The stream HUD retains its adjustable opacity, and the touch controller uses a dark keyline for legibility on bright frames. Neither requires an additional compositing layer.
+
+The screenshot checks cover missing images, empty screens, the visible destination, overflowing controls, undersized targets and text contrast on sampled backgrounds. Keep the samples in `check-contrast.py` aligned with each layout. Review the rendered images in `shots/` as well. For a quick comparison, `node shoot.mjs phone-home desktop-home phone-work desktop-work` refreshes just those four views. Run the full matrix before measuring contrast.
+
+- Try `?theme=day|oled`, `?hc=1`, `?motion=reduce`, `?lang=de|ja`, `?stress=1` or `?input=remote|pad`. The legacy `?tier=lens` link resolves to the same flat recipe as `live`. The `baked` and `solid` fixtures also remain available.
+- `shots/`, `tokens.css` and `node_modules/` are generated and ignored. The old ambient bake is no longer needed for these fixtures.
+
+<details>
+<summary>Historical 7.0 design reference</summary>
+
+The sections below document the original Obsidian Ruby design. Current tokens and fixtures supersede its glass effects, lighting, banner layouts and measurements.
 
 ## Principles
 
@@ -148,7 +179,7 @@ All have default, hover, focus, pressed and disabled, on `solid` too. Touch targ
 - **Top capsule**: `chrome`, `size.topCapsuleHeight`. Status dot, PC name, chevron.
 - **Cover card**: 2:3 fixed (`cover.aspect`), `radius.cover`, rim and top sheen, shadow. Status dot on a dark disc at the bottom right for the running game. Label below on phone, only on focus on TV.
 - **No-art tile**: see below. Same slot, rim, sheen and shadow as a cover.
-- **PC card**: a small screen on a stand, then name, status and one action. Flat `tint.groupOnSky`, never glass.
+- **PC card** shows a small screen on a stand, the PC name and its status on a flat `tint.groupOnSky` panel. On Android TV, the running app’s full cover replaces the screen. The selected app’s title sits above the cards and button hints sit below them. At large text sizes on a short TV screen, the artwork sits beside the labels.
 - **Button hint**: a key cap plus the word, following the input device. See "Button hints".
 - **Play button**: solid `play.*` gradient, lit rim, soft glow, dark text. One per screen. Says Play, or Resume when running.
 - **Sheet**: `panel`, `radius.sheet`, grabber, drag between detents, flick to close. Scroll hands over to drag at the top edge.
@@ -215,8 +246,8 @@ With the Nintendo layout setting on, Go and Back trade places. A remote has no Y
   | Unpaired | Hash gradient with a lock | Lock, "Not paired" | Pair (`pcview_menu_pair_pc`), in ruby text, no second ruby fill |
 
 - **App grid**: 3 columns on phone, up to 8 on TV and desktop. Fixed slots, covers and no-art tiles side by side. A PC with no apps shows one line and a Refresh action.
-- **Connecting and launching**: one screen. The cover (or tile) sits in the middle of its ambient with one thin ring turning around it and one word: "Connecting" (`conn_establishing_title`), then "Starting" (`conn_starting`). The word changes when the protocol stage does; there is no fake progress bar. The ring stops on the first decoded frame, with nothing held back for it. Cancel, or Back, stops it.
-- **Error**: loud, in words with an icon, in the place the action happened. Never a silent fallback. A failed connection is a sheet over the page it came from: "Connection Error" (`conn_error_title`), the app's real message unshortened, a ruby Try again, and Test the network as the second action.
+- **Connection progress** follows the actual stream. Show the selected PC and app, then Connecting or Starting as the protocol advances. During recovery keep the retry count visible when the stage changes. Give Cancel and Back a predictable way out. Show the first decoded frame as soon as it arrives.
+- **Connection errors** distinguish a failed start (“Couldn’t connect”) from a lost session (“Stream ended”). Keep the next useful action above long explanations and make the complete message reachable with touch, keyboard and D-pad. A successful port check still leaves the PC’s availability to verify.
 
 ## Motion
 
@@ -258,3 +289,5 @@ These files have Latin-1 only (`input_glyphs::figtree_covers`): en, de, es, fr, 
 - Cross-window blur has no colour filter, and devices or battery saver can refuse it.
 - Day has only been judged on screenshots so far, not on a real phone in daylight or a real TV panel.
 - Both the shipping apps (Android and Desktop) and `prototype/` support all four 7.0 Obsidian Ruby looks (`night`, `day`, `oled`, and `hc`) with smoked obsidian surfaces (`#090A0D` Night, `#F5F7FA` Day, `#000000` OLED/HC), Rubylight Ruby (`#CE1E49` / `#AB153B` / `#FF7596`) accent, crisp white luminous focus rings (`#F5F7FA` / `#111318` / `#FFFFFF`), and zero 6.x starry skies or moon-orbit rings.
+
+</details>

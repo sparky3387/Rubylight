@@ -29,20 +29,28 @@ It also fails when the assets, excluding video, exceed 6 MB.
 
 ## Media
 
+- `assets/nightjar.svg` is the folded bird in the site header. The app launcher
+  and favicon files stay separate.
+- `assets/redline.webp` is original sample artwork. The homepage reuses it
+  behind the custom `assets/handheld.svg` frame and on its display. Keep the
+  display inset aligned with the frame when changing the illustration.
+- `assets/home-preview.webp` shows the Android Home development fixture with
+  Studio PC, Redline and a simulated session. Keep its caption and Work
+  availability note in both languages when updating the capture.
 - `assets/shot-library.webp`, `shot-pcs.webp`, `shot-presets.webp` and
   `shot-upscaling.webp`: dark-theme demo-mode captures from `docs/screenshots/demo/`
   (`library.png`, `pc-list.png`, `settings-presets.png`,
-  `upscaling-options.png`), resized to 720 px wide. Dark shows the night and
-  amber identity and matches the site's dark phone frames in both page themes.
+  `upscaling-options.png`), resized to 720 px wide. Both homepages link these
+  as examples from an earlier version alongside the archived trailer.
 - `assets/shot-stream.webp`: `docs/screenshots/demo/landscape-compact.png`
   cropped to 16:9 (x 150 to 2070, so the compact overlay in the screen's
   top-left corner stays whole) and resized to 1600 × 900.
 - `assets/launcher.png` (192 × 192) and `assets/favicon.png` (32 × 32): the
   launcher icon `app/src/main/res/mipmap-anydpi/ic_launcher.xml` (night circle,
   amber moon, bird), rendered as SVG with a transparent background outside the circle.
-- `assets/og.png`: the 1200 × 630 social card, rendered with the README banner and the
-  Play feature graphic and TV banner by `scripts/demo/brand.py` (the trailer's sky and
-  mark, with the published TV and handheld captures).
+- `assets/og.png` is the 1200 × 630 social card. The [renderer](../scripts/demo/social-card.mjs)
+  opens the English homepage offline in dark mode. It keeps the wordmark, headline,
+  description and handheld and hides the navigation and buttons.
 - `assets/trailer-16x9.mp4` and `assets/trailer-9x16.mp4`: the 54 s trailer (Home
   on a TV and a game's page, a handheld stream with the performance overlay, the
   stream menu, Radeon settings, PC keyboard and picture-in-picture, the feature
@@ -59,6 +67,25 @@ autoplays and no video bytes are fetched before play. The markup carries the
 16:9 source. `site.js` swaps in a fresh element with the 9:16 source and
 poster on screens up to 600 px wide, and only before playback starts.
 
+### Regenerate the social card
+
+Run these commands from the Nightjar root (`client/` in Rubylight) with Chrome
+installed. The first command installs the demo tools if needed.
+
+```sh
+npm ci --prefix scripts/demo
+node scripts/demo/social-card.mjs
+node site/check-links.mjs
+```
+
+For an existing Playwright installation, set `PLAYWRIGHT_MODULE` to its package
+directory and `PLAYWRIGHT_BROWSERS_PATH` to its local browser cache. You can also
+point `CHROMIUM_EXECUTABLE` at a specific browser. Pass an output path such as
+`site/_review/preview.png` to inspect the result before replacing the card.
+`scripts/demo/brand.py` still renders the README and store graphics separately.
+
+## Privacy
+
 The privacy page follows `docs/PRIVACY.md`, including public network checks,
 local diagnostics, report sharing and Android backups. Endpoint names stay
 in the linked source policy. Update both documents together when policy changes.
@@ -67,7 +94,7 @@ in the linked source policy. Update both documents together when policy changes.
 
 `devices.html` renders `data/device-results.json` with `assets/devices.js`: one
 row per measured decoder, sortable by every column and filterable by codec.
-The data file starts empty. To add a report posted with the
+To add a report posted with the
 [device results issue form](../.github/ISSUE_TEMPLATE/device-results.yml), save
 the pasted text from the issue to a file and run, from the repository root:
 
@@ -90,7 +117,7 @@ HTML pages at 360, 768 and 1440 CSS pixels, in light and dark mode.
 - No clipped text, broken images, blurry screenshots or unfinished copy.
 - Consistent spacing, readable line lengths and visible keyboard focus.
 - Navigation, language links, skip links and in-page links work.
-- Reduced motion disables smooth scrolling.
+- Anchor navigation is immediate, including with reduced motion.
 - Videos show their poster and expose working controls; narrow screens get the 9:16 tour.
 
 ## Publish an orphan gh-pages branch

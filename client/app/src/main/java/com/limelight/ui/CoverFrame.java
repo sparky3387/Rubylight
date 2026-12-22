@@ -1,6 +1,9 @@
 package com.limelight.ui;
 
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.Path;
+import android.graphics.drawable.GradientDrawable;
 import android.util.AttributeSet;
 import android.view.View;
 import android.widget.FrameLayout;
@@ -15,6 +18,8 @@ import com.limelight.R;
  * where no opaque art covers it.
  */
 public class CoverFrame extends FrameLayout {
+    private Path softwareClip;
+
     public CoverFrame(Context context) {
         super(context);
     }
@@ -26,6 +31,23 @@ public class CoverFrame extends FrameLayout {
     @Override
     public boolean hasOverlappingRendering() {
         return false;
+    }
+
+    /** A software canvas ignores the outline clip on a small cover. Match its rounded background there too. */
+    @Override
+    protected void dispatchDraw(Canvas canvas) {
+        if (canvas.isHardwareAccelerated() || !getClipToOutline() || !(getBackground() instanceof GradientDrawable)) {
+            super.dispatchDraw(canvas);
+            return;
+        }
+        float radius = ((GradientDrawable) getBackground()).getCornerRadius();
+        if (softwareClip == null) softwareClip = new Path();
+        softwareClip.rewind();
+        softwareClip.addRoundRect(0, 0, getWidth(), getHeight(), radius, radius, Path.Direction.CW);
+        int save = canvas.save();
+        canvas.clipPath(softwareClip);
+        super.dispatchDraw(canvas);
+        canvas.restoreToCount(save);
     }
 
     @Override

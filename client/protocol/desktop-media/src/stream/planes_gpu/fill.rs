@@ -4,7 +4,10 @@ use std::ptr;
 
 /// Whether a picture's chroma is one interleaved plane (NV12, P010).
 pub(super) fn semi_planar(info: &crate::media::FrameInfo) -> bool {
-    matches!(info.kind, crate::media::FRAME_NV12 | crate::media::FRAME_P010)
+    matches!(
+        info.kind,
+        crate::media::FRAME_NV12 | crate::media::FRAME_P010
+    )
 }
 
 /// Whether a planar picture's 16-bit samples hold its 10-bit codes in their high bits, as P010's
@@ -75,8 +78,15 @@ pub(super) unsafe fn fill_planes(
                     if high_bits {
                         let source = std::slice::from_raw_parts(source, row);
                         let target = std::slice::from_raw_parts_mut(target, row);
-                        for (target, source) in target.as_chunks_mut::<2>().0.iter_mut().zip(source.as_chunks::<2>().0) {
-                            target.copy_from_slice(&(u16::from_le_bytes([source[0], source[1]]) >> 6).to_le_bytes());
+                        for (target, source) in target
+                            .as_chunks_mut::<2>()
+                            .0
+                            .iter_mut()
+                            .zip(source.as_chunks::<2>().0)
+                        {
+                            target.copy_from_slice(
+                                &(u16::from_le_bytes([source[0], source[1]]) >> 6).to_le_bytes(),
+                            );
                         }
                     } else {
                         ptr::copy_nonoverlapping(source, target, row);
@@ -89,7 +99,8 @@ pub(super) unsafe fn fill_planes(
     let p010 = info.kind == crate::media::FRAME_P010;
     let put = |target: &mut [u8], source: &[u8]| {
         if p010 {
-            target.copy_from_slice(&(u16::from_le_bytes([source[0], source[1]]) >> 6).to_le_bytes());
+            target
+                .copy_from_slice(&(u16::from_le_bytes([source[0], source[1]]) >> 6).to_le_bytes());
         } else {
             target.copy_from_slice(source);
         }
@@ -105,7 +116,12 @@ pub(super) unsafe fn fill_planes(
             )
         };
         if p010 {
-            target.as_chunks_mut::<2>().0.iter_mut().zip(source.as_chunks::<2>().0).for_each(|(target, source)| put(target, source));
+            target
+                .as_chunks_mut::<2>()
+                .0
+                .iter_mut()
+                .zip(source.as_chunks::<2>().0)
+                .for_each(|(target, source)| put(target, source));
         } else {
             target.copy_from_slice(source);
         }
@@ -116,12 +132,18 @@ pub(super) unsafe fn fill_planes(
         // SAFETY: Caller guarantees `info.data[1]` and `mapped` cover chroma `sizes[1]`/`sizes[2]` at `linesize[1]`/`offsets`.
         let (source, cb, cr) = unsafe {
             (
-                std::slice::from_raw_parts(info.data[1].add(y * info.linesize[1] as usize), 2 * row),
+                std::slice::from_raw_parts(
+                    info.data[1].add(y * info.linesize[1] as usize),
+                    2 * row,
+                ),
                 std::slice::from_raw_parts_mut(mapped.add(offsets[1] + y * row), row),
                 std::slice::from_raw_parts_mut(mapped.add(offsets[2] + y * row), row),
             )
         };
-        for (pair, (cb, cr)) in source.chunks_exact(2 * sample_bytes).zip(cb.chunks_exact_mut(sample_bytes).zip(cr.chunks_exact_mut(sample_bytes))) {
+        for (pair, (cb, cr)) in source.chunks_exact(2 * sample_bytes).zip(
+            cb.chunks_exact_mut(sample_bytes)
+                .zip(cr.chunks_exact_mut(sample_bytes)),
+        ) {
             put(cb, &pair[..sample_bytes]);
             put(cr, &pair[sample_bytes..]);
         }
@@ -135,12 +157,18 @@ mod tests {
     #[test]
     fn fill_semi_planar_copies_p010_rows_without_shifting_or_deinterleaving() {
         let mut y_src = vec![0xAAu8; 2 * 16];
-        for (i, w) in [64u16 << 6, 512 << 6, 940 << 6, 1023 << 6].into_iter().enumerate() {
+        for (i, w) in [64u16 << 6, 512 << 6, 940 << 6, 1023 << 6]
+            .into_iter()
+            .enumerate()
+        {
             y_src[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
             y_src[16 + i * 2..16 + i * 2 + 2].copy_from_slice(&(w ^ 0x40).to_le_bytes());
         }
         let mut uv_src = vec![0xBBu8; 16];
-        for (i, w) in [256u16 << 6, 768 << 6, 400 << 6, 600 << 6].into_iter().enumerate() {
+        for (i, w) in [256u16 << 6, 768 << 6, 400 << 6, 600 << 6]
+            .into_iter()
+            .enumerate()
+        {
             uv_src[i * 2..i * 2 + 2].copy_from_slice(&w.to_le_bytes());
         }
         let mut info: crate::media::FrameInfo = unsafe { std::mem::zeroed() };

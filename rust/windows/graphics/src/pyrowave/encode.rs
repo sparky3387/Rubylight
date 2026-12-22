@@ -41,6 +41,17 @@ impl Encoder {
     pub fn last_submitted(&self) -> Option<Instant> {
         self.submitted
     }
+    /// Whether the last `encode_gpu` deliberately dropped its picture on the
+    /// frame-budget guard (its interval bought fewer bytes than a frame
+    /// header plus critical FEC needs) instead of encoding it. A drop
+    /// consumes the picture: the submission stamp advanced exactly as on
+    /// acceptance, and this flag is how the caller tells the two apart --
+    /// a refused picture (AMF's queue-full shed) advances neither, and the
+    /// host offers it again, which here would only reset [`pyrowave::Interval`]
+    /// and keep the budget starved.
+    pub fn take_budget_dropped(&mut self) -> bool {
+        std::mem::take(&mut self.budget_dropped)
+    }
     /// An event set once the oldest frame in flight is done, armed by this
     /// call; `None` when nothing is in flight or there is no event, and the
     /// caller keeps its output poll, which stays the bound of any wait.
@@ -192,6 +203,9 @@ impl Encoder {
                 }
             }
             self.repeat_cache.clear();
+            for flight in &mut self.flights.queue {
+                flight.cache_repeat = None;
+            }
         }
         self.source = Some(source);
         let repeat = std::mem::take(&mut self.repeat);
@@ -209,6 +223,13 @@ impl Encoder {
         );
         if budget < 16 {
             frames.extend(self.collect(false)?);
+            // Deliberate drop, consumed: stamp it like an acceptance and
+            // flag it, so the host counts it dropped (never re-offered)
+            // rather than refused-and-retried. An instant retry would call
+            // `interval.next` again at the same instant, collapsing the
+            // next budget with it forever.
+            self.submitted = Some(Instant::now());
+            self.budget_dropped = true;
             return Ok(frames);
         }
         let limit = pyrowave::max_frame_bytes_for_header_and_scheme(
@@ -219,6 +240,11 @@ impl Encoder {
         );
         let cache_repeat = if !repeat {
             self.repeat_cache.clear();
+            // Do not let an earlier in-flight repeat frame re-populate the
+            // cache after a non-repeat frame invalidated it.
+            for flight in &mut self.flights.queue {
+                flight.cache_repeat = None;
+            }
             None
         } else if self.config.pyrowave_records {
             let meta = RepeatKey::meta_for(image, self.luminance, self.overlay.as_ref(), kbps);
@@ -246,6 +272,7 @@ impl Encoder {
                     reencoded: false,
                     frame_cap_target: None,
                     latency: Some(begin.elapsed()),
+                    ready_at: Some(Instant::now()),
                     presentation: Some(image.captured),
                 });
                 return Ok(frames);
@@ -631,6 +658,7 @@ impl Encoder {
             reencoded: false,
             frame_cap_target: None,
             latency: Some(frame.begin.elapsed()),
+            ready_at: Some(Instant::now()),
             presentation: Some(frame.captured),
         };
         if encoded.wire_len() > limit {

@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">ゾーンの不透明度に合わせる</string>
     <string name="pad_zone_indicator_match_value">連動 (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">スティックの不透明度</string>
+    <string name="pad_preset_overwrite">上書き</string>
+    <string name="pad_preset_overwrite_title">プリセットを上書き</string>
+    <string name="pad_preset_overwrite_confirm">「%1$s」を現在のレイアウトで置き換えますか？以前のバージョンは履歴に残ります。</string>
+    <string name="pad_preset_overwrite_exists">「%1$s」というプリセットは既に存在します。現在のレイアウトで置き換えますか？以前のバージョンは履歴に残ります。</string>
+    <string name="pad_preset_save_as_new">新規として保存</string>
+    <string name="pad_preset_history">履歴 (%1$d)</string>
+    <string name="pad_preset_history_title">以前のバージョンを復元</string>
+    <string name="pad_preset_history_item">バージョン %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">横向き</string>
+    <string name="pad_preset_history_portrait">縦向き</string>
+    <string name="pad_preset_undo_delete">「%1$s」の削除を取り消す</string>
 </resources>

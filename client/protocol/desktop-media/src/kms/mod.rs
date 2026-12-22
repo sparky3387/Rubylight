@@ -47,17 +47,35 @@ pub struct Session {
 }
 
 impl Session {
-    /// Read through `var` and `exists` (the environment and the filesystem; tests give their own).
-    pub fn read(var: impl Fn(&str) -> Option<OsString>, exists: impl Fn(&std::path::Path) -> bool) -> Self {
+    /// Read through `var` and `connectable` (the environment and a socket probe; tests give
+    /// their own). The default-socket branch probes by connecting, not by existence: socket
+    /// files outlive their compositor across session switches, so a leftover `wayland-0`
+    /// file must not read as a live Wayland session.
+    pub fn read(var: impl Fn(&str) -> Option<OsString>, connectable: impl Fn(&std::path::Path) -> bool) -> Self {
         let set = |name: &str| var(name).is_some_and(|value| !value.is_empty());
         let wayland = set("WAYLAND_DISPLAY")
-            || var("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()).is_some_and(|dir| exists(&std::path::Path::new(&dir).join("wayland-0")));
+            || var("XDG_RUNTIME_DIR").filter(|dir| !dir.is_empty()).is_some_and(|dir| connectable(&std::path::Path::new(&dir).join("wayland-0")));
         Self { wayland, x11: set("DISPLAY") }
     }
 
     pub fn any(self) -> bool {
         self.wayland || self.x11
     }
+}
+
+/// Whether a Unix socket at `path` accepts a connection: a live compositor, not the file it
+/// leaves behind when it dies. Off Unix there is no such socket to probe.
+// Linux/Unix: DRM KMS sessions live behind Unix sockets; probe them live.
+#[cfg(unix)]
+pub fn socket_connectable(path: &std::path::Path) -> bool {
+    std::os::unix::net::UnixStream::connect(path).is_ok()
+}
+
+/// [`socket_connectable`] off Unix, where the default-socket branch never runs a session.
+// Non-Unix (Windows/macOS): no KMS Unix socket exists to probe.
+#[cfg(not(unix))]
+pub fn socket_connectable(path: &std::path::Path) -> bool {
+    path.exists()
 }
 
 /// Where Nightjar shows itself.
@@ -190,6 +208,11 @@ pub fn active() -> bool {
     BACKEND.get() == Some(&Backend::Kms)
 }
 
+/// Opt in to the Raspberry Pi request decoder for eligible HEVC streams.
+pub fn hevc_drm_prime() -> bool {
+    cfg!(target_os = "linux") && active() && std::env::var("NIGHTJAR_HEVC_DRM_PRIME").as_deref() == Ok("1")
+}
+
 /// Whether SDL's cursor can't reach the display: straight to the display on the GPU renderer,
 /// the Vulkan driver holds DRM master, so SDL cannot set the display's cursor plane. The
 /// launcher then draws its pointer itself, and a stream asks the host to keep its cursor in the
@@ -224,7 +247,7 @@ mod tests {
         assert_eq!(Session::read(env(&[("DISPLAY", "")]), none), session(false, false), "an empty variable is none");
         let socket = |path: &std::path::Path| path == std::path::Path::new("/run/user/1000/wayland-0");
         assert_eq!(Session::read(env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]), socket), session(true, false), "SDL connects to wayland-0 by default");
-        assert_eq!(Session::read(env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]), none), session(false, false), "a console login has the directory without a socket");
+        assert_eq!(Session::read(env(&[("XDG_RUNTIME_DIR", "/run/user/1000")]), none), session(false, false), "a leftover socket file that accepts no connection is no session");
     }
 
     #[test]

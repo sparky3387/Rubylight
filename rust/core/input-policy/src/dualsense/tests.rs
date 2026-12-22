@@ -118,68 +118,17 @@ fn composite_enumeration_exposes_native_usb_features_and_fixed_audio() {
 }
 
 #[test]
-fn the_haptics_gain_scales_the_games_actuators_and_leaves_rumble_and_speaker_alone() {
-    // The game's four channels: two speaker, two actuators, as S16LE.
-    let mut data = Vec::new();
-    for n in 0..48i16 {
-        for sample in [0x1111, 0x2222, 3000, -7000i16] {
-            data.extend_from_slice(&sample.wrapping_add(n).to_le_bytes());
-        }
-    }
-    let frames = |gain: u16| {
-        let mut pad = DualSense::new(0, 2);
-        pad.capabilities(haptics::CAPABILITY);
-        pad.set_haptics_gain(gain);
-        // The client's audio status: speaker playback and headset on.
-        pad.audio(controller_audio::CONTROL, &[1, 1, 2, 0, 7, 0, 0, 0]);
-        let start = Instant::now();
-        for _ in 0..5 {
-            pad.iso(1, false, &data, data.len()).unwrap();
-        }
-        let pcm: Vec<_> = pad.pcm.drain(start).collect();
-        let speaker: Vec<_> = pad.speaker.drain(start).collect();
-        (pcm[0].samples.clone(), speaker[0].samples.clone())
-    };
-    let (plain, plain_speaker) = frames(HAPTICS_GAIN_DEFAULT);
-    // 100 % is the game's own samples, byte for byte, as before the setting.
-    let expected: Vec<_> = (0..5)
-        .flat_map(|_| {
-            (0..48i16).flat_map(|n| [(3000 + n).to_le_bytes(), (-7000 + n).to_le_bytes()].concat())
-        })
-        .collect();
-    assert_eq!(plain, expected);
-    let (louder, louder_speaker) = frames(200);
-    let expected_louder: Vec<_> = (0..5)
-        .flat_map(|_| {
-            (0..48i16).flat_map(|n| {
-                [(6000 + 2 * n).to_le_bytes(), (-14000 + 2 * n).to_le_bytes()].concat()
-            })
-        })
-        .collect();
-    assert_eq!(louder, expected_louder);
-    // Speaker sound and ordinary feedback are not the game's haptics gain.
-    assert_eq!(plain_speaker, louder_speaker);
-    let (silent, _) = frames(0);
-    assert!(silent.iter().all(|byte| *byte == 0));
-    // Full-scale samples clip instead of wrapping.
-    let loud = [0xff, 0x7f, 0x00, 0x80, 0xff, 0x7f, 0x00, 0x80].repeat(48);
+fn full_scale_actuator_samples_and_ordinary_feedback_pass_through_unchanged() {
     let mut pad = DualSense::new(0, 2);
     pad.capabilities(haptics::CAPABILITY);
-    pad.set_haptics_gain(400);
+    let data = [0, 0, 0, 0, 0xff, 0x7f, 0x00, 0x80].repeat(48);
     let start = Instant::now();
     for _ in 0..5 {
-        pad.iso(1, false, &loud, loud.len()).unwrap();
+        pad.iso(1, false, &data, data.len()).unwrap();
     }
-    let clipped: Vec<_> = pad.pcm.drain(start).collect();
-    assert!(
-        clipped[0]
-            .samples
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .all(|frame| frame[..2] == [0xff, 0x7f] && frame[2..] == [0x00, 0x80])
-    );
-    // Rumble and trigger feedback pass through the gain untouched.
+    let frame = pad.pcm.drain(start).next().unwrap();
+    assert_eq!(frame.samples, [0xff, 0x7f, 0x00, 0x80].repeat(240));
+
     let mut report = [0; 48];
     report[0] = 2;
     report[1] = 0x09;
@@ -198,21 +147,6 @@ fn the_haptics_gain_scales_the_games_actuators_and_leaves_rumble_and_speaker_alo
             .iter()
             .any(|(kind, p)| *kind == 0x5503 && p[1] == 1)
     );
-}
-
-#[test]
-fn the_haptics_gain_accepts_zero_to_four_and_reports_others() {
-    for (value, percent) in [("1", 100), ("1.0", 100), ("0", 0), ("0.35", 35), ("4", 400)] {
-        assert_eq!(parse_haptics_gain(value), Some(percent), "{value}");
-    }
-    for refused in ["5", "-1", "big", "", "1x", "4.01"] {
-        assert_eq!(parse_haptics_gain(refused), None, "{refused}");
-        assert!(check_haptics_gain(refused).is_err(), "{refused}");
-    }
-    // Retired setting is dropped from Config so haptics_gain stays at the default.
-    let config =
-        butterpollo_config::config::Config::parse("dualsense_haptics_gain = 2.5\n").unwrap();
-    assert_eq!(haptics_gain(&config), HAPTICS_GAIN_DEFAULT);
 }
 
 #[test]
@@ -460,4 +394,162 @@ fn audio_wake_fires_when_speaker_or_haptics_frames_are_produced() {
     assert!(ready.load(Ordering::Acquire), "pcm still queued");
     assert_eq!(pad.take_pcm_at(start).len(), 1);
     assert!(!ready.load(Ordering::Acquire));
+}
+
+#[test]
+fn repeated_identical_audio_output_reports_are_deduplicated() {
+    let mut pad = DualSense::new(0, 2);
+    pad.capabilities(haptics::CAPABILITY);
+    pad.audio(controller_audio::CONTROL, &[1, 1, 2, 0, 7, 0, 0, 0]);
+    // Drain initial capability replay.
+    let _ = pad.take_feedback();
+
+    // DualSense SDK / SDL3 style full 0x02 report with all audio validity bits set.
+    let mut report = [0u8; 48];
+    report[0] = 2;
+    report[1] = 0xF0;
+    report[2] = 0x03;
+    report[5] = 10;
+    report[6] = 20;
+    report[7] = 30;
+    report[8] = 40;
+    report[9] = 50;
+    report[10] = 60;
+
+    // First report emits one 0x5533 control message.
+    assert!(pad.output(3, &report));
+    let first = pad.take_feedback();
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].0, controller_audio::CONTROL);
+    assert_eq!(&first[0].1[4..], &[0xF0, 0x03, 10, 20, 30, 40, 50, 60]);
+
+    // 250 identical reports emit zero messages.
+    for _ in 0..250 {
+        assert!(pad.output(3, &report));
+        assert!(pad.take_feedback().is_empty());
+    }
+
+    // Coalesce multiple audio changes before one take_feedback, then deduplicate again.
+    report[7] = 31;
+    assert!(pad.output(3, &report));
+    report[10] = 61;
+    assert!(pad.output(3, &report));
+    let changed = pad.take_feedback();
+    assert_eq!(changed.len(), 1);
+    assert_eq!(changed[0].0, controller_audio::CONTROL);
+    assert_eq!(&changed[0].1[4..], &[0xF0, 0x03, 10, 20, 31, 40, 50, 61]);
+    assert!(pad.output(3, &report));
+    assert!(pad.take_feedback().is_empty());
+}
+
+#[test]
+fn uac_volume_cache_and_chunked_iso_zero_alloc_paths_preserve_samples() {
+    let mut pad = DualSense::new(0, 3);
+    pad.capabilities(crate::haptics::CAPABILITY);
+
+    // Build 384 frames (8 * 48-frame 1 ms ISO packets) so Packetizer emits at least one full packet.
+    let mut iso_buf = Vec::with_capacity(384 * 8);
+    for i in 0..384i16 {
+        let spk = (i + 1) * 50;
+        let hap = (i + 1) * 25;
+        iso_buf.extend_from_slice(&spk.to_le_bytes());
+        iso_buf.extend_from_slice(&(-spk).to_le_bytes());
+        iso_buf.extend_from_slice(&hap.to_le_bytes());
+        iso_buf.extend_from_slice(&(-hap).to_le_bytes());
+    }
+    // Enable speaker playback and waveform haptics, and set left speaker gain to -6 dB.
+    pad.audio_flags = controller_audio::PLAYBACK;
+    pad.waveform = true;
+    let minus_6db = (-6i16 * 256).to_le_bytes();
+    assert_eq!(
+        pad.control(
+            &crate::usbip::Setup {
+                request_type: 0x21,
+                request: 0x01,
+                value: 0x0201,
+                index: 0x0200,
+                length: 2,
+            },
+            &minus_6db,
+        ),
+        Some(vec![])
+    );
+
+    // Send 48-frame (384-byte) ISO packets (within DualSense's <=392-byte HS ISO packet limit).
+    for chunk in iso_buf.chunks(384) {
+        assert_eq!(pad.iso(1, false, chunk, chunk.len()), Some(vec![]));
+    }
+    let spk = pad.take_speaker();
+    assert!(
+        !spk.is_empty(),
+        "384 speaker frames must emit at least one speaker packet"
+    );
+    let spk_pkt = &spk[0].samples;
+    let first_left = i16::from_le_bytes([spk_pkt[0], spk_pkt[1]]);
+    let first_right = i16::from_le_bytes([spk_pkt[2], spk_pkt[3]]);
+    assert!(
+        (first_left - 25).abs() <= 1,
+        "left speaker expected ~25 after -6 dB attenuation, got {first_left}"
+    );
+    assert_eq!(first_right, -50, "right speaker untouched at 0 dB");
+
+    let pcm = pad.take_pcm();
+    assert!(
+        !pcm.is_empty(),
+        "waveform haptics must emit at least one packet"
+    );
+    assert_eq!(
+        i16::from_le_bytes([pcm[0].samples[0], pcm[0].samples[1]]),
+        25
+    );
+    assert_eq!(
+        i16::from_le_bytes([pcm[0].samples[2], pcm[0].samples[3]]),
+        -25
+    );
+
+    // Master mute control zeros speaker output cleanly.
+    let mute = [1u8];
+    assert_eq!(
+        pad.control(
+            &crate::usbip::Setup {
+                request_type: 0x21,
+                request: 0x01,
+                value: 0x0100,
+                index: 0x0200,
+                length: 1,
+            },
+            &mute,
+        ),
+        Some(vec![])
+    );
+    // Push 2 full packets (480 frames) after mute so the second packet comes solely from post-mute samples
+    // even with 144 unmuted frames carried over in `speaker_packetizer.pending`.
+    for chunk in iso_buf.chunks(384) {
+        assert_eq!(pad.iso(1, false, chunk, chunk.len()), Some(vec![]));
+    }
+    for chunk in iso_buf[..240 * 8].chunks(384) {
+        assert_eq!(pad.iso(1, false, chunk, chunk.len()), Some(vec![]));
+    }
+    let muted_spk = pad.take_speaker();
+    assert!(muted_spk.len() >= 2);
+    assert!(muted_spk.last().unwrap().samples.iter().all(|&b| b == 0));
+}
+
+#[test]
+fn sensor_timestamp_advances_at_3_mhz() {
+    let mut pad = DualSense::new(0, 0);
+    let r1 = pad.input_report();
+    let t1 = u32::from_le_bytes(r1[28..32].try_into().unwrap());
+    let before = Instant::now();
+    std::thread::sleep(Duration::from_millis(10));
+    let elapsed_us = before.elapsed().as_micros();
+    let r2 = pad.input_report();
+    let t2 = u32::from_le_bytes(r2[28..32].try_into().unwrap());
+    let delta_ticks = t2.wrapping_sub(t1);
+    // At 3 MHz (3 ticks/us), >= 10 ms produces >= 30_000 ticks (previously /3 gave ~3_333).
+    assert!(
+        u128::from(delta_ticks) >= elapsed_us * 2,
+        "expected ~3 ticks/us ({} us elapsed), got {delta_ticks} ticks",
+        elapsed_us
+    );
 }

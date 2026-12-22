@@ -130,7 +130,7 @@ async fn send_on(
     let mut request = Request::builder()
         .method(method)
         .uri(path)
-        .header(header::HOST, "test");
+        .header(header::HOST, "localhost");
     for (name, value) in headers {
         request = request.header(*name, value);
     }
@@ -164,7 +164,7 @@ fn console(cookie: &str, csrf: &str) -> Vec<(&'static str, String)> {
     vec![
         ("cookie", cookie.to_owned()),
         ("x-csrf-token", csrf.to_owned()),
-        ("origin", "https://test".into()),
+        ("origin", "https://localhost".into()),
     ]
 }
 
@@ -196,7 +196,7 @@ fn guest_upgrade() -> Vec<(&'static str, String)> {
         ("upgrade", "websocket".into()),
         ("sec-websocket-version", "13".into()),
         ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==".into()),
-        ("origin", "https://test".into()),
+        ("origin", "https://localhost".into()),
         ("sec-websocket-protocol", "rubylight.guest.v1".into()),
     ]
 }

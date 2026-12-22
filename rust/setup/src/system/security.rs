@@ -30,7 +30,15 @@ pub fn trusted_folder(folder: &Path) -> Result<()> {
         };
     }
     no_reparse_points(folder)?;
-    trusted_owner(folder, false)
+    trusted_owner(folder, false)?;
+    if let Some(writer) = other_writer(folder)? {
+        return Err(Untrusted(format!(
+            "{} may be changed by {writer}, not only Administrators, SYSTEM or TrustedInstaller",
+            folder.display()
+        ))
+        .into());
+    }
+    Ok(())
 }
 /// [`trusted_folder`] for an existing `folder` and everything in it, which
 /// also no one else may change or add to: the owner of any entry can change
@@ -129,7 +137,7 @@ fn denied_is_untrusted(error: anyhow::Error, path: &Path) -> anyhow::Error {
 /// The first account other than SYSTEM, Administrators or TrustedInstaller
 /// (or the creator or owner, both trusted here) that `path`'s permissions
 /// let change it or add to it.
-pub(super) fn other_writer(path: &Path) -> Result<Option<String>> {
+pub(crate) fn other_writer(path: &Path) -> Result<Option<String>> {
     use windows::Win32::{
         Foundation::{HLOCAL, LocalFree},
         Security::{Authorization::*, *},
@@ -165,28 +173,27 @@ pub(super) fn other_writer(path: &Path) -> Result<Option<String>> {
             for index in 0..size.AceCount {
                 let mut ace = std::ptr::null_mut();
                 GetAce(dacl, index, &mut ace)?;
-                match (*ace.cast::<ACE_HEADER>()).AceType {
+                let header = &*ace.cast::<ACE_HEADER>();
+                match header.AceType {
                     // Allowed.
                     0 => {}
                     // Denied, plainly or for an object or a callback.
                     1 | 6 | 10 | 12 => continue,
                     other => return Ok(Some(format!("an access entry of type {other}"))),
                 }
-                let allowed = &*ace.cast::<ACCESS_ALLOWED_ACE>();
-                if allowed.Mask & !READING == 0 {
+                if usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                    return Ok(Some("a truncated access entry".into()));
+                }
+                let mask = (&raw const (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask).read();
+                if mask & !READING == 0 {
                     continue;
                 }
-                let sid = PSID((&raw const allowed.SidStart).cast_mut().cast());
-                let trusted = [
-                    WinLocalSystemSid,
-                    WinBuiltinAdministratorsSid,
-                    WinCreatorOwnerSid,
-                    WinCreatorOwnerRightsSid,
-                ]
-                .into_iter()
-                .any(|known| IsWellKnownSid(sid, known).as_bool())
-                    || trusted_installer(sid);
-                if !trusted {
+                let sid = PSID(
+                    ace.cast::<u8>()
+                        .add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                        .cast(),
+                );
+                if !trusted_dacl_sid(sid) {
                     return Ok(Some(account_name(sid)));
                 }
             }
@@ -196,23 +203,60 @@ pub(super) fn other_writer(path: &Path) -> Result<Option<String>> {
         result.with_context(|| format!("reading the permissions of {}", path.display()))
     }
 }
-/// Whether `sid` is TrustedInstaller's service SID.
-fn trusted_installer(sid: PSID) -> bool {
+/// `sid` in string form (`S-1-...`), if Windows can format it.
+///
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn sid_string(sid: PSID) -> Option<String> {
     use windows::Win32::{
         Foundation::{HLOCAL, LocalFree},
         Security::Authorization::ConvertSidToStringSidW,
     };
     let mut text = PWSTR::null();
-    // SAFETY: text is freed once below after it is read.
+    // SAFETY: the caller ensures `sid` is valid; `text` is freed once below after it is read.
     unsafe {
-        let installer = ConvertSidToStringSidW(sid, &mut text).is_ok()
-            && text.to_string().is_ok_and(|sid| {
-                sid == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
-            });
+        let formatted = ConvertSidToStringSidW(sid, &mut text)
+            .ok()
+            .and_then(|()| text.to_string().ok());
         if !text.is_null() {
             let _ = LocalFree(Some(HLOCAL(text.0.cast())));
         }
-        installer
+        formatted
+    }
+}
+/// Whether `sid` is TrustedInstaller's service SID.
+///
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn trusted_installer(sid: PSID) -> bool {
+    // SAFETY: the caller ensures `sid` is valid.
+    unsafe { sid_string(sid) }.is_some_and(|sid| sid == crate::acl::TRUSTED_INSTALLER)
+}
+/// Whether an allow ACE for `sid` is acceptable in a restricted folder or
+/// ancestor DACL: SYSTEM, Administrators, Creator Owner/Rights,
+/// TrustedInstaller, or an AppContainer package/capability SID
+/// (`S-1-15-2-…`, `S-1-15-3-…`), which never grants rights on its own.
+///
+/// # Safety
+/// `sid` must point to a valid SID.
+unsafe fn trusted_dacl_sid(sid: PSID) -> bool {
+    use windows::Win32::Security::{
+        IsWellKnownSid, WinBuiltinAdministratorsSid, WinCreatorOwnerRightsSid, WinCreatorOwnerSid,
+        WinLocalSystemSid,
+    };
+    // SAFETY: the caller ensures `sid` is valid.
+    unsafe {
+        [
+            WinLocalSystemSid,
+            WinBuiltinAdministratorsSid,
+            WinCreatorOwnerSid,
+            WinCreatorOwnerRightsSid,
+        ]
+        .into_iter()
+        .any(|known| IsWellKnownSid(sid, known).as_bool())
+            || sid_string(sid).is_some_and(|text| {
+                text == crate::acl::TRUSTED_INSTALLER || !crate::acl::grants_alone(&text)
+            })
     }
 }
 pub fn trusted_ancestors(folder: &Path) -> Result<()> {
@@ -236,9 +280,115 @@ pub fn trusted_parents(folder: &Path) -> Result<()> {
             "{} is a reparse point",
             ancestor.display()
         );
-        trusted_owner(ancestor, system_drive_root(ancestor))?;
+        let drive_root = ancestor.parent().is_none();
+        let sys_root = system_drive_root(ancestor);
+        trusted_owner(ancestor, sys_root)?;
+        if let Some(writer) = parent_mutator(ancestor, drive_root, sys_root)? {
+            return Err(Untrusted(format!(
+                "{} may be renamed or modified by {writer}, not only Administrators, SYSTEM or TrustedInstaller",
+                ancestor.display()
+            ))
+            .into());
+        }
     }
     Ok(())
+}
+
+/// Checks whether a non-trusted principal holds effective rights on an ancestor
+/// directory that allow renaming/deleting the ancestor or its children, or
+/// taking over its ACL. Skips `INHERIT_ONLY_ACE` entries (such as `C:\`'s
+/// `(OI)(CI)(IO)(M)` for Authenticated Users, which do not apply to `C:\` itself),
+/// allows `C:\ProgramData`'s `FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY` grants, and
+/// skips AppContainer package/capability SIDs (`S-1-15-2-…`, `S-1-15-3-…`),
+/// which Windows 11 places on `C:\` and which never grant rights on their own.
+pub(super) fn parent_mutator(
+    path: &Path,
+    drive_root: bool,
+    administrator_accounts: bool,
+) -> Result<Option<String>> {
+    use windows::Win32::{
+        Foundation::{HLOCAL, LocalFree},
+        Security::{Authorization::*, *},
+    };
+    const FILE_DELETE_CHILD: u32 = 0x0000_0040;
+    const DELETE_RIGHT: u32 = 0x0001_0000;
+    const WRITE_DAC_RIGHT: u32 = 0x0004_0000;
+    const WRITE_OWNER_RIGHT: u32 = 0x0008_0000;
+    const GENERIC_WRITE_RIGHT: u32 = 0x4000_0000;
+    const GENERIC_ALL_RIGHT: u32 = 0x1000_0000;
+    let dangerous = if drive_root {
+        FILE_DELETE_CHILD | WRITE_DAC_RIGHT | WRITE_OWNER_RIGHT | GENERIC_ALL_RIGHT
+    } else {
+        DELETE_RIGHT
+            | FILE_DELETE_CHILD
+            | WRITE_DAC_RIGHT
+            | WRITE_OWNER_RIGHT
+            | GENERIC_WRITE_RIGHT
+            | GENERIC_ALL_RIGHT
+    };
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `dacl` and its entries point into `descriptor` until `LocalFree` runs below.
+    unsafe {
+        GetNamedSecurityInfoW(
+            &HSTRING::from(path.as_os_str()),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            None,
+            None,
+            Some(&mut dacl),
+            None,
+            &mut descriptor,
+        )
+        .ok()?;
+        let result = (|| -> Result<Option<String>> {
+            if dacl.is_null() {
+                return Ok(Some("everyone (it has no permission list)".into()));
+            }
+            let mut size = ACL_SIZE_INFORMATION::default();
+            GetAclInformation(
+                dacl,
+                (&raw mut size).cast(),
+                std::mem::size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )?;
+            for index in 0..size.AceCount {
+                let mut ace = std::ptr::null_mut();
+                GetAce(dacl, index, &mut ace)?;
+                let header = &*ace.cast::<ACE_HEADER>();
+                if header.AceFlags & (INHERIT_ONLY_ACE.0 as u8) != 0 {
+                    continue;
+                }
+                match header.AceType {
+                    // ACCESS_ALLOWED_ACE_TYPE
+                    0 => {}
+                    // Deny ACEs
+                    1 | 6 | 10 | 12 => continue,
+                    other => return Ok(Some(format!("an access entry of type {other}"))),
+                }
+                if usize::from(header.AceSize) < std::mem::size_of::<ACCESS_ALLOWED_ACE>() {
+                    return Ok(Some("a truncated access entry".into()));
+                }
+                let mask = (&raw const (*ace.cast::<ACCESS_ALLOWED_ACE>()).Mask).read();
+                if mask & dangerous == 0 {
+                    continue;
+                }
+                let sid = PSID(
+                    ace.cast::<u8>()
+                        .add(std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart))
+                        .cast(),
+                );
+                let trusted = trusted_dacl_sid(sid)
+                    || (administrator_accounts && administrator_account(sid).unwrap_or(false));
+                if !trusted {
+                    return Ok(Some(account_name(sid)));
+                }
+            }
+            Ok(None)
+        })();
+        let _ = LocalFree(Some(HLOCAL(descriptor.0)));
+        result.with_context(|| format!("reading the permissions of {}", path.display()))
+    }
 }
 /// Whether `folder` belongs to Administrators, SYSTEM or TrustedInstaller,
 /// or, with `administrator_accounts`, to an account in the local
@@ -470,6 +620,28 @@ unsafe fn lookup_account(account: PSID) -> Result<(String, String)> {
 pub fn no_reparse_points(folder: &Path) -> Result<()> {
     no_reparse_points_except(folder, &[])
 }
+/// Ensure no existing ancestor directory of `path` is a reparse point.
+pub fn no_reparse_ancestors(path: &Path) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
+    for ancestor in path
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                if metadata.file_attributes() & 0x400 != 0 {
+                    return Err(
+                        Untrusted(format!("{} is a reparse point", ancestor.display())).into(),
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
 /// [`no_reparse_points`], looking at each folder in `opaque` but not into it.
 fn no_reparse_points_except(folder: &Path, opaque: &[PathBuf]) -> Result<()> {
     use std::os::windows::fs::MetadataExt;
@@ -492,19 +664,169 @@ fn no_reparse_points_except(folder: &Path, opaque: &[PathBuf]) -> Result<()> {
 pub fn restrict(folder: &Path, users_read: bool) -> Result<()> {
     restrict_except(folder, users_read, &[])
 }
+/// Enable `SeTakeOwnershipPrivilege`, `SeBackupPrivilege`, and `SeRestorePrivilege`
+/// on the current process token for the duration of this guard, restoring any
+/// privilege that transitioned from disabled to enabled on drop so child processes
+/// never inherit extra privileges.
+struct ScopedPrivileges {
+    token: Option<windows::Win32::Foundation::HANDLE>,
+    restore_disabled: Vec<windows::Win32::Foundation::LUID>,
+}
+
+impl ScopedPrivileges {
+    fn acquire() -> Self {
+        use windows::Win32::{
+            Foundation::{CloseHandle, HANDLE, LUID},
+            Security::{
+                AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, SE_BACKUP_NAME,
+                SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_TAKE_OWNERSHIP_NAME,
+                TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        };
+        let mut token = HANDLE::default();
+        // SAFETY: `GetCurrentProcess()` is a pseudo-handle; `token` is closed in `Drop`.
+        unsafe {
+            if OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+                &mut token,
+            )
+            .is_err()
+            {
+                return Self {
+                    token: None,
+                    restore_disabled: Vec::new(),
+                };
+            }
+            let mut restore_disabled = Vec::new();
+            for name in [SE_TAKE_OWNERSHIP_NAME, SE_BACKUP_NAME, SE_RESTORE_NAME] {
+                let mut luid = LUID::default();
+                if LookupPrivilegeValueW(PCWSTR::null(), name, &mut luid).is_err() {
+                    continue;
+                }
+                let privileges = TOKEN_PRIVILEGES {
+                    PrivilegeCount: 1,
+                    Privileges: [LUID_AND_ATTRIBUTES {
+                        Luid: luid,
+                        Attributes: SE_PRIVILEGE_ENABLED,
+                    }],
+                };
+                let mut previous = TOKEN_PRIVILEGES::default();
+                let mut return_len = 0u32;
+                if AdjustTokenPrivileges(
+                    token,
+                    false,
+                    Some(&privileges),
+                    std::mem::size_of::<TOKEN_PRIVILEGES>() as u32,
+                    Some(&mut previous),
+                    Some(&mut return_len),
+                )
+                .is_ok()
+                    && previous.PrivilegeCount == 1
+                    && (previous.Privileges[0].Attributes.0 & SE_PRIVILEGE_ENABLED.0) == 0
+                {
+                    restore_disabled.push(luid);
+                }
+            }
+            if restore_disabled.is_empty() {
+                let _ = CloseHandle(token);
+                return Self {
+                    token: None,
+                    restore_disabled,
+                };
+            }
+            Self {
+                token: Some(token),
+                restore_disabled,
+            }
+        }
+    }
+}
+
+impl Drop for ScopedPrivileges {
+    fn drop(&mut self) {
+        use windows::Win32::{
+            Foundation::CloseHandle,
+            Security::{
+                AdjustTokenPrivileges, LUID_AND_ATTRIBUTES, TOKEN_PRIVILEGES,
+                TOKEN_PRIVILEGES_ATTRIBUTES,
+            },
+        };
+        if let Some(token) = self.token.take() {
+            // SAFETY: `token` came from `OpenProcessToken` and each LUID was enabled above;
+            // disable them before closing `token` once.
+            unsafe {
+                for luid in self.restore_disabled.drain(..) {
+                    let privileges = TOKEN_PRIVILEGES {
+                        PrivilegeCount: 1,
+                        Privileges: [LUID_AND_ATTRIBUTES {
+                            Luid: luid,
+                            Attributes: TOKEN_PRIVILEGES_ATTRIBUTES(0),
+                        }],
+                    };
+                    let _ = AdjustTokenPrivileges(token, false, Some(&privileges), 0, None, None);
+                }
+                let _ = CloseHandle(token);
+            }
+        }
+    }
+}
+
+fn is_permission_denied(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+            || cause
+                .downcast_ref::<windows::core::Error>()
+                .is_some_and(|e| e.code() == windows::Win32::Foundation::E_ACCESSDENIED)
+    })
+}
+
 /// [`restrict`] for a folder holding the folders in `opaque`, which the host
 /// lets users write into: links in them are no error, only a link in their
 /// place. The new permissions reach no further than a folder with its own,
 /// as the host gives these, and Windows carries them through no link either
 /// (measured on Windows 11 with junctions and folder symbolic links).
 pub fn restrict_except(folder: &Path, users_read: bool, opaque: &[PathBuf]) -> Result<()> {
-    no_reparse_points_except(folder, opaque)?;
+    use std::os::windows::fs::MetadataExt;
+    let mut deferred_reparse_check = false;
+    if let Err(error) = no_reparse_points_except(folder, opaque) {
+        if is_permission_denied(&error) {
+            // Administrators were removed from `folder`'s DACL: ensure `folder`
+            // itself is not a reparse point before taking ownership and fixing
+            // its DACL, then verify its children immediately afterwards.
+            let meta = std::fs::symlink_metadata(folder)?;
+            if meta.file_attributes() & 0x400 != 0 {
+                return Err(Untrusted(format!("{} is a reparse point", folder.display())).into());
+            }
+            deferred_reparse_check = true;
+        } else {
+            return Err(error);
+        }
+    }
     use windows::Win32::{
-        Foundation::{HLOCAL, LocalFree},
+        Foundation::{CloseHandle, HANDLE, HLOCAL, LocalFree},
         Security::{Authorization::*, *},
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+            READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+        },
     };
+    struct OwnedWinHandle(HANDLE);
+    impl Drop for OwnedWinHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` came from `CreateFileW` and is closed once here.
+            let _ = unsafe { CloseHandle(self.0) };
+        }
+    }
+    let _priv_guard = ScopedPrivileges::acquire();
     let sddl = restricted_sddl(users_read);
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    let target = HSTRING::from(folder.as_os_str());
     // SAFETY: descriptor owns the SID and ACL until LocalFree after the last call.
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
@@ -520,23 +842,91 @@ pub fn restrict_except(folder: &Path, users_read: bool, opaque: &[PathBuf]) -> R
             let mut dacl = std::ptr::null_mut();
             GetSecurityDescriptorOwner(descriptor, &mut owner, &mut defaulted)?;
             GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted)?;
-            SetNamedSecurityInfoW(
-                &HSTRING::from(folder.as_os_str()),
+            let share = FILE_SHARE_READ | FILE_SHARE_WRITE;
+            let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+            // Pin `folder` without `FILE_SHARE_DELETE` and with `FILE_FLAG_OPEN_REPARSE_POINT`
+            // so a non-admin owner cannot swap `folder` for a junction between inspection and
+            // owner/DACL updates.
+            let owner_handle = OwnedWinHandle(CreateFileW(
+                &target,
+                WRITE_OWNER.0 | FILE_READ_ATTRIBUTES.0,
+                share,
+                None,
+                OPEN_EXISTING,
+                flags,
+                None,
+            )?);
+            let mut owner_info = BY_HANDLE_FILE_INFORMATION::default();
+            GetFileInformationByHandle(owner_handle.0, &mut owner_info)?;
+            if owner_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(Untrusted(format!("{} is a reparse point", folder.display())).into());
+            }
+            let file_id = (
+                owner_info.dwVolumeSerialNumber,
+                owner_info.nFileIndexHigh,
+                owner_info.nFileIndexLow,
+            );
+            // Take ownership first (using SeTakeOwnershipPrivilege) so Administrators
+            // gain implicit WRITE_DAC even when stripped from the existing DACL.
+            SetSecurityInfo(
+                owner_handle.0,
                 SE_FILE_OBJECT,
-                OWNER_SECURITY_INFORMATION
-                    | DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                OWNER_SECURITY_INFORMATION,
                 Some(owner),
                 None,
-                Some(dacl),
+                None,
+                None,
+            )
+            .ok()?;
+            // Keep `owner_handle` open (no `FILE_SHARE_DELETE`) while opening the `WRITE_DAC`
+            // handle and confirm both handles refer to the exact same non-reparse object.
+            // `READ_CONTROL` is required by `SetSecurityInfo` on `SE_FILE_OBJECT` when setting
+            // a protected DACL so Windows can read the existing control bits/ACEs for
+            // inheritance propagation; as the new owner, Administrators implicitly hold both
+            // `READ_CONTROL` and `WRITE_DAC`.
+            let dacl_handle = OwnedWinHandle(CreateFileW(
+                &target,
+                WRITE_DAC.0 | READ_CONTROL.0 | FILE_READ_ATTRIBUTES.0,
+                share,
+                None,
+                OPEN_EXISTING,
+                flags,
+                None,
+            )?);
+            let mut dacl_info = BY_HANDLE_FILE_INFORMATION::default();
+            GetFileInformationByHandle(dacl_handle.0, &mut dacl_info)?;
+            if dacl_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 {
+                return Err(Untrusted(format!("{} is a reparse point", folder.display())).into());
+            }
+            let dacl_id = (
+                dacl_info.dwVolumeSerialNumber,
+                dacl_info.nFileIndexHigh,
+                dacl_info.nFileIndexLow,
+            );
+            ensure!(
+                dacl_id == file_id,
+                "{} changed while applying permissions",
+                folder.display()
+            );
+            SetSecurityInfo(
+                dacl_handle.0,
+                SE_FILE_OBJECT,
+                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                None,
+                None,
+                Some(dacl.cast_const()),
                 None,
             )
             .ok()?;
             Ok(())
         })();
         let _ = LocalFree(Some(HLOCAL(descriptor.0)));
-        result.with_context(|| format!("setting permissions on {}", folder.display()))
+        result.with_context(|| format!("setting permissions on {}", folder.display()))?;
     }
+    if deferred_reparse_check {
+        no_reparse_points_except(folder, opaque)?;
+    }
+    Ok(())
 }
 fn restricted_sddl(users_read: bool) -> &'static str {
     if users_read {

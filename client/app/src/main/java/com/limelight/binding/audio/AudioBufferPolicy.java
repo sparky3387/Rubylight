@@ -1,5 +1,9 @@
 package com.limelight.binding.audio;
 
+/**
+ * Adaptive audio buffer sizing, underrun/drift control, late-packet dropping, and AAudio
+ * eligibility rules for Android audio playback.
+ */
 final class AudioBufferPolicy {
     // Mirrors AudioTrack.PERFORMANCE_MODE_*; the constants only exist from Android 8.0.
     static final int PERF_NONE = 0, PERF_LOW_LATENCY = 1, PERF_POWER_SAVING = 2;
@@ -10,6 +14,7 @@ final class AudioBufferPolicy {
     // The most a reserve grows for network jitter. A longer stall, such as the TCL C6K's Wi-Fi going quiet
     // for up to 130 ms every 1.2 s, is concealed (aaudio_output.c) rather than buffered for.
     static final int MAX_RESERVE_MS = 40;
+    private static final long CLEAN_MS = 30_000;
     // How often a host sends audio: Windows hands its loopback capture over every 10 ms, and the
     // packets of that period go out at once (Sunshine and Rubylight alike).
     static final int HOST_PERIOD_MS = 10;
@@ -21,6 +26,7 @@ final class AudioBufferPolicy {
     private int lastUnderruns;
     private long lastSampleMs;
     private long cleanSinceMs;
+    private long lastStarvationMs = -CLEAN_MS;
     private int limitUnderruns;
 
     AudioBufferPolicy(int burst, int capacity, int initial, int underruns, long nowMs) {
@@ -49,23 +55,20 @@ final class AudioBufferPolicy {
     }
 
     /**
-     * AAudio jitter reserve in the ring ahead of the stream: initial, at least two bursts, growing a burst
-     * at a time on starvation up to eight bursts or two above the start, whichever is more, within
-     * MAX_RESERVE_MS (never below the start) and the ring. The renderer counts only jitter gaps as
-     * starvation here; stalls are concealed instead.
+     * The network reserve is separate from the hardware buffer. Its growth budget is time based:
+     * eight 2 ms callbacks allowed only 4 ms of growth beyond the 12 ms start. Count only gaps the
+     * ring can cover within MAX_RESERVE_MS. Longer stalls still use concealment.
      */
     static AudioBufferPolicy forReserve(int burst, int capacity, int initial, int underruns, long nowMs,
                                         int sampleRate) {
         int start = Math.max(2 * burst, initial);
-        // From the start, not from two bursts: a 1 ms burst starts at 11 of them, above eight.
-        int limit = Math.max(start, Math.min(maxReserveFrames(sampleRate) / burst * burst,
-                Math.max(8 * burst, start + 2 * burst)));
-        return new AudioBufferPolicy(burst, Math.min(capacity, Math.max(burst * 2, initial)), initial, underruns,
+        int limit = Math.max(start, maxReserveFrames(sampleRate) / burst * burst);
+        return new AudioBufferPolicy(burst, Math.min(capacity, 2 * burst), start, underruns,
                 nowMs, Math.min(capacity / burst * burst, limit));
     }
 
     /**
-     * The AAudio reserve a stream starts with, and never shrinks below: one host delivery period
+     * The AAudio reserve a stream starts with before clean playback can shrink it: one host delivery period
      * (HOST_PERIOD_MS) plus one burst, at least two bursts. Hosts send the packets of each capture
      * period together, so a 5 ms packet can come 5 ms after its pair, and the callback takes a whole
      * burst at once; two 4 ms bursts held 1 to 3 ms of jitter and underran within a second of the
@@ -181,16 +184,35 @@ final class AudioBufferPolicy {
     }
 
     int sample(int underruns, long nowMs) {
+        return sample(underruns, nowMs, 0);
+    }
+
+    /**
+     * One isolated gap costs one burst. When jitter repeats before a clean interval has passed,
+     * use the reserve that would have covered the latest gap, rounded up to a callback boundary.
+     * Only the AAudio ring supplies this measurement. Hardware buffers keep their single step.
+     */
+    int sample(int underruns, long nowMs, int jitterTargetFrames) {
         if (nowMs - lastSampleMs < 1000) return frames;
         lastSampleMs = nowMs;
         if (underruns < 0 || lastUnderruns < 0 || underruns < lastUnderruns) {
             limitUnderruns = 0;
+            lastStarvationMs = -CLEAN_MS;
             cleanSinceMs = nowMs;
         } else if (underruns > lastUnderruns) {
             if (frames >= maximum) limitUnderruns++;
-            frames = Math.min(maximum, frames + burst);
-            cleanSinceMs = nowMs;
-        } else if (nowMs - cleanSinceMs >= 30000) {
+            int next = frames + burst;
+            boolean repeated = underruns - lastUnderruns > 1 || nowMs - lastStarvationMs < CLEAN_MS;
+            if (jitterTargetFrames > 0 && jitterTargetFrames <= frames) {
+                // A short refill ran dry before reaching the target. Native playback now waits
+                // for the full reserve, which already covers this measured gap.
+                next = frames;
+            } else if (repeated && jitterTargetFrames > next) {
+                next = (Math.min(jitterTargetFrames, maximum) + burst - 1) / burst * burst;
+            }
+            frames = Math.min(maximum, next);
+            lastStarvationMs = cleanSinceMs = nowMs;
+        } else if (nowMs - cleanSinceMs >= CLEAN_MS) {
             limitUnderruns = 0;
             frames = Math.max(minimum, frames - burst);
             cleanSinceMs = nowMs;

@@ -322,7 +322,8 @@ fn a_stalled_connection_bounds_queued_bytes_and_closes_receive_window() {
     assert!(matches!(device.state(), State::Connected(_)));
 
     let mut tcp = TcpStream::connect((local, ports.http)).unwrap();
-    tcp.set_write_timeout(Some(Duration::from_millis(250))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_millis(250)))
+        .unwrap();
     let mut server_conn = accepted_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
     // Flood ~1.6 MiB while server_conn reads nothing: host queued bytes must remain bounded.
@@ -347,7 +348,9 @@ fn a_stalled_connection_bounds_queued_bytes_and_closes_receive_window() {
     );
 
     let mut got = Vec::new();
-    server_conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    server_conn
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
     let _ = server_conn.read_to_end(&mut got);
     let sent_total = sender.join().unwrap();
     assert_eq!(got.len(), sent_total);
@@ -418,8 +421,20 @@ fn closing_a_device_tunnel_releases_media_ports_promptly_and_reconnect_retries()
 
     let local = bindable_loopback(loopback_for(78, "net02-restart-host"));
     // Pick unused ports on `local` so the test never collides with a running host.
-    let probe_tcp = || TcpListener::bind((local, 0)).unwrap().local_addr().unwrap().port();
-    let probe_udp = || UdpSocket::bind((local, 0)).unwrap().local_addr().unwrap().port();
+    let probe_tcp = || {
+        TcpListener::bind((local, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
+    let probe_udp = || {
+        UdpSocket::bind((local, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    };
     let ports = Ports {
         http: probe_tcp(),
         https: probe_tcp(),
@@ -566,6 +581,11 @@ fn atomic_addr_concurrent_v6_v4_transitions_never_return_phantom_none() {
                     matches!(got, Some(a) if a == v4_a || a == v4_b || a == v6_a || a == v6_b),
                     "concurrent v6<->v4 transitions produced invalid/phantom address: {got:?}"
                 );
+                let family = addr.family();
+                assert!(
+                    family == 4 || family == 6,
+                    "concurrent transitions produced unknown outer family {family}"
+                );
                 loads += 1;
             }
             loads
@@ -699,5 +719,299 @@ fn opened_enforces_connection_cap_and_rejects_duplicate_stream_ids() {
     );
 
     tunnel.close("test done");
+    node.stop();
+}
+
+#[test]
+fn media_receive_error_backoff_distinguishes_timeouts_and_fatal_errors() {
+    let mut consecutive = 0;
+    assert_eq!(
+        node::recv_error_backoff(
+            &io::Error::from(io::ErrorKind::WouldBlock),
+            &mut consecutive
+        ),
+        None
+    );
+    assert_eq!(consecutive, 0);
+
+    // Persistent errors (e.g. EBADF/ENETDOWN) back off immediately instead of hot-spinning.
+    let fatal = io::Error::from(io::ErrorKind::InvalidInput);
+    assert!(node::recv_error_backoff(&fatal, &mut consecutive).is_some());
+    assert_eq!(consecutive, 1);
+}
+
+/// A burst of independently sealed mixed-size media datagrams crosses both tunnel forwards
+/// (sealed in place, sendmmsg-batched where available), the nonblocking node receive batch,
+/// and the bounded media drain: every datagram arrives and opens to its original payload.
+#[test]
+fn burst_of_mixed_size_media_datagrams_through_tunnel_all_arrive_intact() {
+    let service = UdpSocket::bind("127.0.0.1:0").unwrap();
+    // 96 mixed-size datagrams up to 9 KiB (~236 KiB total) exceed Windows' default 64 KiB
+    // loopback UDP receive buffer when the burst runs under heavy parallel test load.
+    let _ = socket2::SockRef::from(&service).set_recv_buffer_size(2 << 20);
+    service
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let ports = Ports {
+        video: service.local_addr().unwrap().port(),
+        ..Ports::default()
+    };
+    let local = bindable_loopback("127.0.0.5".parse().unwrap());
+    if local == IpAddr::from([127, 0, 0, 1]) {
+        return; // A system without 127/8 (macOS): nothing to test here.
+    }
+    let keys = Keys::new([0x61; 32]).path(&[1; 16], &[2; 16]);
+    let host_node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+    let device_node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+    let host = Tunnel::start(
+        host_node.clone(),
+        Role::Host,
+        keys,
+        [2; 16],
+        vec![device_node.local_addr().unwrap()],
+        Bridge::Host {
+            service: "127.0.0.1".parse().unwrap(),
+            source: "127.0.0.1".parse().unwrap(),
+            ports,
+            device: "burst device".into(),
+        },
+    )
+    .unwrap();
+    let device = Tunnel::start(
+        device_node.clone(),
+        Role::Client,
+        keys,
+        [2; 16],
+        vec![host_node.local_addr().unwrap()],
+        Bridge::Device { local, ports },
+    )
+    .unwrap();
+    let (h, d) = (host.clone(), device.clone());
+    host_node.set_handler(Box::new(move |datagram, from| h.receive(datagram, from)));
+    device_node.set_handler(Box::new(move |datagram, from| d.receive(datagram, from)));
+    for _ in 0..100 {
+        if matches!(device.state(), State::Connected(_))
+            && matches!(host.state(), State::Connected(_))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        matches!(device.state(), State::Connected(_)),
+        "device state: {:?}",
+        device.state()
+    );
+    assert!(
+        matches!(host.state(), State::Connected(_)),
+        "host state: {:?}",
+        host.state()
+    );
+
+    let sizes = [16usize, 64, 300, 1200, 4200, 9000];
+    let payloads: Vec<Vec<u8>> = (0..96)
+        .map(|index| {
+            let size = sizes[index % sizes.len()];
+            let mut payload = vec![0u8; size];
+            payload[..4].copy_from_slice(&(index as u32).to_be_bytes());
+            for (offset, byte) in payload[4..].iter_mut().enumerate() {
+                *byte = (index * 31 + offset * 17) as u8;
+            }
+            payload
+        })
+        .collect();
+    let expected = payloads.clone();
+    let receiver = thread::spawn(move || {
+        let mut seen = vec![false; expected.len()];
+        let mut malformed = 0usize;
+        let mut timed_out = false;
+        let mut buffer = vec![0u8; 65_536];
+        for _ in 0..expected.len() {
+            let Ok((length, _)) = service.recv_from(&mut buffer) else {
+                timed_out = true;
+                break;
+            };
+            if length < 4 {
+                malformed += 1;
+                continue;
+            }
+            let index = u32::from_be_bytes(buffer[..4].try_into().unwrap()) as usize;
+            if index >= expected.len()
+                || seen[index]
+                || expected[index].as_slice() != &buffer[..length]
+            {
+                malformed += 1;
+                continue;
+            }
+            seen[index] = true;
+        }
+        (
+            seen.iter().filter(|seen| **seen).count(),
+            malformed,
+            timed_out,
+        )
+    });
+
+    let client = UdpSocket::bind((local, 0)).unwrap();
+    let _ = socket2::SockRef::from(&client).set_send_buffer_size(2 << 20);
+    for payload in &payloads {
+        client.send_to(payload, (local, ports.video)).unwrap();
+    }
+    let (received, malformed, timed_out) = receiver.join().unwrap();
+    assert_eq!(malformed, 0, "malformed or duplicate media datagrams");
+    assert!(
+        !timed_out && received == payloads.len(),
+        "missing media datagrams in burst (received {received}/{}, timed_out={timed_out})",
+        payloads.len()
+    );
+
+    device.close("burst test over");
+    host.close("burst test over");
+    host_node.stop();
+    device_node.stop();
+}
+
+#[test]
+fn host_bridge_skips_zero_ports_and_drops_unauthorized_udp_injections() {
+    let service = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let ports = Ports {
+        http: 0,
+        https: 0,
+        rtsp: 0,
+        video: service.local_addr().unwrap().port(),
+        audio: 0,
+        control: 0,
+        mic: 0,
+    };
+    let local = bindable_loopback("127.0.0.6".parse().unwrap());
+    if local == IpAddr::from([127, 0, 0, 1]) {
+        return;
+    }
+    let keys = Keys::new([0x71; 32]).path(&[1; 16], &[2; 16]);
+    let host_node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+    let device_node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+    let host = Tunnel::start(
+        host_node.clone(),
+        Role::Host,
+        keys,
+        [2; 16],
+        vec![device_node.local_addr().unwrap()],
+        Bridge::Host {
+            service: "127.0.0.1".parse().unwrap(),
+            source: "127.0.0.1".parse().unwrap(),
+            ports,
+            device: "udp-filter-test".into(),
+        },
+    )
+    .unwrap();
+    let device = Tunnel::start(
+        device_node.clone(),
+        Role::Client,
+        keys,
+        [2; 16],
+        vec![host_node.local_addr().unwrap()],
+        Bridge::Device { local, ports },
+    )
+    .unwrap();
+    let (h, d) = (host.clone(), device.clone());
+    host_node.set_handler(Box::new(move |datagram, from| h.receive(datagram, from)));
+    device_node.set_handler(Box::new(move |datagram, from| d.receive(datagram, from)));
+    for _ in 0..100 {
+        if matches!(device.state(), State::Connected(_))
+            && matches!(host.state(), State::Connected(_))
+        {
+            break;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    assert!(matches!(device.state(), State::Connected(_)));
+    assert!(matches!(host.state(), State::Connected(_)));
+
+    // Zero ports (audio=1, control=2, mic=3) must not allocate host media sockets.
+    assert!(host.shared.media[0].read().unwrap().is_some());
+    assert!(host.shared.media[1].read().unwrap().is_none());
+    assert!(host.shared.media[2].read().unwrap().is_none());
+    assert!(host.shared.media[3].read().unwrap().is_none());
+
+    // Register client's local UDP address by sending one video datagram through the device side.
+    let client_udp = UdpSocket::bind((local, 0)).unwrap();
+    client_udp
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    client_udp.send_to(b"hello", (local, ports.video)).unwrap();
+    let mut buf = [0u8; 256];
+    service
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (n, host_media_addr) = service.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"hello");
+
+    // A spoofed local UDP sender on an unrelated port must NOT be forwarded to the remote client.
+    let attacker = UdpSocket::bind("127.0.0.1:0").unwrap();
+    assert_ne!(attacker.local_addr().unwrap().port(), ports.video);
+    attacker.send_to(b"spoofed", host_media_addr).unwrap();
+    assert!(
+        client_udp.recv_from(&mut buf).is_err(),
+        "unauthorized UDP sender was forwarded through host media bridge"
+    );
+
+    // Legitimate packet from the configured service port IS forwarded to the client.
+    service.send_to(b"legit", host_media_addr).unwrap();
+    let (n, _) = client_udp
+        .recv_from(&mut buf)
+        .expect("legitimate service packet should arrive");
+    assert_eq!(&buf[..n], b"legit");
+
+    device.close("test over");
+    host.close("test over");
+    host_node.stop();
+    device_node.stop();
+}
+
+#[test]
+fn dead_reliable_layer_closes_tunnel_even_under_full_receive_backpressure() {
+    let node = Node::bind("127.0.0.1:0".parse().unwrap(), Vec::new()).unwrap();
+    let keys = Keys::new([0x72; 32]).path(&[1; 16], &[2; 16]);
+    let tunnel = Tunnel::start(
+        node.clone(),
+        Role::Host,
+        keys,
+        [2; 16],
+        Vec::new(),
+        Bridge::Host {
+            service: "127.0.0.1".parse().unwrap(),
+            source: "127.0.0.1".parse().unwrap(),
+            ports: Ports::default(),
+            device: "dead-bp".into(),
+        },
+    )
+    .unwrap();
+
+    // Saturate receive backpressure AND drive the reliable layer to Dead.
+    tunnel
+        .shared
+        .queued
+        .store(MAX_RECEIVE_QUEUE, Ordering::Release);
+    {
+        let mut inner = tunnel.shared.inner.lock().unwrap();
+        inner.reliable.open(1);
+        for t in (0..120_000u64).step_by(200) {
+            while inner.reliable.poll_transmit(t).is_some() {}
+            if inner.reliable.is_dead() {
+                break;
+            }
+        }
+        assert!(inner.reliable.is_dead());
+    }
+    tunnel.wake_by(0);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !tunnel.is_closed() && std::time::Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        tunnel.is_closed(),
+        "tunnel must close promptly when reliable is dead even at MAX_RECEIVE_QUEUE"
+    );
     node.stop();
 }

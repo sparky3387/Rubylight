@@ -27,6 +27,8 @@ pub const MAX_REQUESTS: usize = 8;
 /// How long a join waits for the owner's answer. Moonlight and Nightjar wait 120 s for a launch's
 /// reply; this stays well inside that.
 pub const APPROVAL_WAIT: Duration = Duration::from_secs(45);
+/// How long an already-answered join request stays readable by [`Guests::outcome`] before cleanup.
+pub const ANSWERED_GRACE: Duration = Duration::from_secs(15);
 /// How long the keyboard and mouse must have been left alone before a guest who may use them
 /// picks them up.
 pub const HANDOFF_IDLE: Duration = Duration::from_secs(2);
@@ -51,7 +53,11 @@ pub enum JoinPolicy {
 
 impl JoinPolicy {
     pub fn parse(text: &str) -> Option<Self> {
-        match text {
+        match butterpollo_config::config::unquote(text.trim())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
             "off" => Some(Self::Off),
             "ask" => Some(Self::Ask),
             "allow" => Some(Self::Allow),
@@ -123,12 +129,14 @@ pub struct Request {
     pub name: String,
     pub asked: Instant,
     answer: Option<Answer>,
+    answered: Option<Instant>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
     Approved,
     Denied,
+    Revoked,
 }
 
 /// Why a join was refused.
@@ -391,6 +399,7 @@ impl Guests {
                     name: name.to_owned(),
                     asked: instant,
                     answer: None,
+                    answered: None,
                 });
                 self.changed();
                 Admission::Waiting { id }
@@ -407,7 +416,17 @@ impl Guests {
         expires: Option<u64>,
         now: u64,
     ) {
-        self.guests.push(Guest {
+        let mut kept = Vec::with_capacity(self.guests.len() + 1);
+        for existing in self.guests.drain(..) {
+            if existing.device == device {
+                if let Some(launch) = existing.launch {
+                    self.expired_launches.push(launch);
+                }
+            } else {
+                kept.push(existing);
+            }
+        }
+        kept.push(Guest {
             id,
             device: device.to_owned(),
             name: name.to_owned(),
@@ -416,14 +435,21 @@ impl Guests {
             expires,
             launch: None,
         });
+        self.guests = kept;
         self.changed();
     }
 
-    /// Requests nobody answered within [`APPROVAL_WAIT`], and answers nobody collected.
+    /// Requests nobody answered within [`APPROVAL_WAIT`], and answered requests whose
+    /// [`ANSWERED_GRACE`] elapsed without being collected by [`Self::outcome`].
     fn forget_unanswered(&mut self, now: Instant) {
         let before = self.requests.len();
-        self.requests
-            .retain(|r| now.saturating_duration_since(r.asked) < APPROVAL_WAIT);
+        self.requests.retain(|r| match (r.answer, r.answered) {
+            (None, _) => now.saturating_duration_since(r.asked) < APPROVAL_WAIT,
+            (Some(_), Some(answered)) => now.saturating_duration_since(answered) < ANSWERED_GRACE,
+            (Some(_), None) => {
+                now.saturating_duration_since(r.asked) < APPROVAL_WAIT + ANSWERED_GRACE
+            }
+        });
         if self.requests.len() != before {
             self.changed();
         }
@@ -453,6 +479,10 @@ impl Guests {
                 self.requests.remove(index);
                 Admission::Refused(Refusal::Denied)
             }
+            Some(Answer::Revoked) => {
+                self.requests.remove(index);
+                Admission::Refused(Refusal::Revoked)
+            }
             None if now.saturating_duration_since(request.asked) >= APPROVAL_WAIT => {
                 self.requests.remove(index);
                 self.changed();
@@ -463,8 +493,8 @@ impl Guests {
     }
 
     /// The owner lets request `id` in with `permission`, for `lifetime` or until the game ends.
-    /// False when nothing waits under that id, the session is full or the lifetime is out of
-    /// bounds.
+    /// False when nothing waits under that id, the request already expired after [`APPROVAL_WAIT`],
+    /// the session is full or the lifetime is out of bounds.
     pub fn approve(
         &mut self,
         id: u32,
@@ -472,27 +502,45 @@ impl Guests {
         lifetime: Option<Duration>,
         now: u64,
     ) -> bool {
+        self.approve_at(id, permission, lifetime, now, Instant::now())
+    }
+
+    /// Like [`Self::approve`], using `instant` as the monotonic clock for [`APPROVAL_WAIT`] expiry
+    /// and [`ANSWERED_GRACE`] tracking.
+    pub fn approve_at(
+        &mut self,
+        id: u32,
+        permission: Permission,
+        lifetime: Option<Duration>,
+        now: u64,
+        instant: Instant,
+    ) -> bool {
         self.prune_expired(now);
-        if lifetime.is_some_and(|l| !(MIN_LIFETIME..=MAX_LIFETIME).contains(&l))
-            || self.guests.len() >= MAX_GUESTS
-        {
+        self.forget_unanswered(instant);
+        if lifetime.is_some_and(|l| !(MIN_LIFETIME..=MAX_LIFETIME).contains(&l)) {
             return false;
         }
-        let Some(request) = self
+        let Some(index) = self
             .requests
-            .iter_mut()
-            .find(|r| r.id == id && r.answer.is_none())
+            .iter()
+            .position(|r| r.id == id && r.answer.is_none())
         else {
             return false;
         };
-        request.answer = Some(Answer::Approved);
-        let (device, name) = (request.device.clone(), request.name.clone());
+        let device = self.requests[index].device.clone();
+        let replacing = self.guests.iter().any(|g| g.device == device);
+        if !replacing && self.guests.len() >= MAX_GUESTS {
+            return false;
+        }
+        let name = self.requests[index].name.clone();
+        self.requests[index].answer = Some(Answer::Approved);
+        self.requests[index].answered = Some(instant);
         self.grant(
             id,
             &device,
             &name,
             permission,
-            lifetime.map(|l| now + l.as_secs()),
+            lifetime.map(|l| now.saturating_add(l.as_secs())),
             now,
         );
         true
@@ -500,6 +548,13 @@ impl Guests {
 
     /// The owner turns request `id` down.
     pub fn deny(&mut self, id: u32) -> bool {
+        self.deny_at(id, Instant::now())
+    }
+
+    /// Like [`Self::deny`], using `instant` as the monotonic clock for [`APPROVAL_WAIT`] expiry
+    /// and [`ANSWERED_GRACE`] tracking.
+    pub fn deny_at(&mut self, id: u32, instant: Instant) -> bool {
+        self.forget_unanswered(instant);
         let Some(request) = self
             .requests
             .iter_mut()
@@ -508,6 +563,7 @@ impl Guests {
             return false;
         };
         request.answer = Some(Answer::Denied);
+        request.answered = Some(instant);
         self.changed();
         true
     }
@@ -565,14 +621,16 @@ impl Guests {
             self.changed();
             return Ok(guest.launch);
         }
-        let device = self
+        if let Some(request) = self
             .requests
-            .iter()
+            .iter_mut()
             .find(|r| r.id == id && r.answer.is_none())
-            .map(|r| r.device.clone());
-        if let Some(device) = device {
-            self.deny(id);
+        {
+            let device = request.device.clone();
+            request.answer = Some(Answer::Revoked);
+            request.answered = Some(Instant::now());
             self.revoked.push(device);
+            self.changed();
             return Ok(None);
         }
         Err(NoSuchGuest)
@@ -587,9 +645,11 @@ impl Guests {
     /// device is unpaired or disabled). Returns `(guest_id, launch)` pairs for removed guests.
     pub fn remove_device(&mut self, device: &str) -> Vec<(u32, Option<String>)> {
         let mut changed = false;
+        let now = Instant::now();
         for req in &mut self.requests {
             if req.device == device && req.answer.is_none() {
                 req.answer = Some(Answer::Denied);
+                req.answered = Some(now);
                 changed = true;
             }
         }
@@ -613,9 +673,11 @@ impl Guests {
     /// Removes all guest places and denies all waiting join requests (on unpair-all).
     pub fn remove_all(&mut self) -> Vec<(u32, Option<String>)> {
         let mut changed = false;
+        let now = Instant::now();
         for req in &mut self.requests {
             if req.answer.is_none() {
                 req.answer = Some(Answer::Denied);
+                req.answered = Some(now);
                 changed = true;
             }
         }
@@ -756,100 +818,3 @@ mod tests;
 
 #[cfg(test)]
 mod expire_tests;
-
-#[cfg(test)]
-mod owner_promotion_tests {
-    use super::*;
-
-    #[test]
-    fn follow_game_returns_promoted_guest_launch_id_on_owner_change() {
-        let mut guests = Guests::default();
-        let now = 1_700_000_000;
-        let instant = Instant::now();
-        assert!(guests.follow_game(Some(("gen-1", "owner-a"))).is_empty());
-        let Admission::Granted { id: guest_b, .. } = guests.admit(
-            "guest-b",
-            "Guest B",
-            JoinPolicy::Allow,
-            Permission::Controller,
-            now,
-            instant,
-        ) else {
-            panic!("expected immediate grant");
-        };
-        assert!(guests.joined(guest_b, "launch-guest-b"));
-        let Admission::Granted { id: guest_c, .. } = guests.admit(
-            "guest-c",
-            "Guest C",
-            JoinPolicy::Allow,
-            Permission::View,
-            now,
-            instant,
-        ) else {
-            panic!("expected immediate grant");
-        };
-        assert!(guests.joined(guest_c, "launch-guest-c"));
-
-        let ended = guests.follow_game(Some(("gen-1", "guest-b")));
-        assert_eq!(ended, vec!["launch-guest-b".to_owned()]);
-        assert_eq!(guests.owner(), Some("guest-b"));
-        assert_eq!(guests.guests().len(), 1);
-        assert_eq!(guests.guests()[0].device, "guest-c");
-    }
-
-    #[test]
-    fn remove_device_and_remove_all_clear_guests_and_deny_waiting_requests() {
-        let mut guests = Guests::default();
-        let now = 1_700_000_000;
-        let instant = Instant::now();
-        assert!(guests.follow_game(Some(("gen-1", "owner-a"))).is_empty());
-        let Admission::Granted { id: guest_b, .. } = guests.admit(
-            "guest-b",
-            "Guest B",
-            JoinPolicy::Allow,
-            Permission::Controller,
-            now,
-            instant,
-        ) else {
-            panic!("expected immediate grant");
-        };
-        assert!(guests.joined(guest_b, "launch-b"));
-        let Admission::Waiting { id: req_c } = guests.admit(
-            "guest-c",
-            "Guest C",
-            JoinPolicy::Ask,
-            Permission::View,
-            now,
-            instant,
-        ) else {
-            panic!("expected waiting request");
-        };
-        let Admission::Granted { id: guest_d, .. } = guests.admit(
-            "guest-d",
-            "Guest D",
-            JoinPolicy::Allow,
-            Permission::View,
-            now,
-            instant,
-        ) else {
-            panic!("expected immediate grant");
-        };
-        assert!(guests.joined(guest_d, "launch-d"));
-
-        let removed_b = guests.remove_device("guest-b");
-        assert_eq!(removed_b, vec![(guest_b, Some("launch-b".to_owned()))]);
-        assert!(guests.get(guest_b).is_none());
-
-        let removed_c = guests.remove_device("guest-c");
-        assert!(removed_c.is_empty());
-        assert_eq!(
-            guests.outcome(req_c, instant),
-            Admission::Refused(Refusal::Denied)
-        );
-
-        let removed_rest = guests.remove_all();
-        assert_eq!(removed_rest, vec![(guest_d, Some("launch-d".to_owned()))]);
-        assert!(guests.guests().is_empty());
-        assert_eq!(guests.waiting().count(), 0);
-    }
-}

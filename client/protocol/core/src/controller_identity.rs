@@ -28,8 +28,28 @@ pub const VERSION: u32 = 1;
 pub const BUTTON_C: u32 = 0x40_0000;
 /// Nintendo's USB vendor ID.
 pub const NINTENDO: u16 = 0x057E;
+/// The Switch Joy-Con (L)'s Bluetooth/USB product ID.
+pub const SWITCH_JOYCON_LEFT: u16 = 0x2006;
+/// The Switch Joy-Con (R)'s Bluetooth/USB product ID.
+pub const SWITCH_JOYCON_RIGHT: u16 = 0x2007;
+/// Combined Switch Joy-Con (L/R) pair product ID (SDL / joycond / Android combined pairing).
+pub const SWITCH_JOYCON_PAIR: u16 = 0x2008;
+/// The Switch 2 Joy-Con (R)'s Bluetooth/USB product ID.
+pub const SWITCH2_JOYCON_RIGHT: u16 = 0x2066;
+/// The Switch 2 Joy-Con (L)'s Bluetooth/USB product ID.
+pub const SWITCH2_JOYCON_LEFT: u16 = 0x2067;
 /// The Switch 2 Pro Controller's USB product ID.
 pub const SWITCH2_PRO: u16 = 0x2069;
+/// Valve's USB vendor ID.
+pub const VALVE: u16 = 0x28DE;
+/// The Steam Deck's integrated controller USB product ID.
+pub const STEAM_DECK: u16 = 0x1205;
+/// The Steam Controller (2026)'s wired USB product ID.
+pub const STEAM_CONTROLLER_2026_USB: u16 = 0x1302;
+/// The Steam Controller (2026)'s Bluetooth LE product ID.
+pub const STEAM_CONTROLLER_2026_BLE: u16 = 0x1303;
+/// The Steam Controller (2026)'s 2.4 GHz wireless puck USB product ID.
+pub const STEAM_CONTROLLER_2026_PUCK: u16 = 0x1304;
 /// Controller numbers the protocol has.
 const MAX_CONTROLLERS: u8 = 16;
 
@@ -56,6 +76,16 @@ impl ControllerIdentity {
     /// Whether this is a Switch 2 Pro Controller.
     pub fn is_switch2_pro(&self) -> bool {
         is_switch2_pro(self.vendor, self.product)
+    }
+
+    /// Whether this is a Steam Deck's integrated controller.
+    pub fn is_steam_deck(&self) -> bool {
+        is_steam_deck(self.vendor, self.product)
+    }
+
+    /// Whether this is a physical Steam Controller (2026) over USB, BLE, or its wireless puck.
+    pub fn is_steam_controller_2026(&self) -> bool {
+        is_steam_controller_2026(self.vendor, self.product)
     }
 
     pub fn encode(&self) -> [u8; CONTROLLER_IDENTITY_BYTES] {
@@ -95,6 +125,33 @@ pub fn is_switch2_pro(vendor: u16, product: u16) -> bool {
     vendor == NINTENDO && product == SWITCH2_PRO
 }
 
+/// Whether USB/Bluetooth `vendor` and `product` are an individual Nintendo Joy-Con (L)
+/// (Switch 1 `0x2006` or Switch 2 `0x2067`).
+pub fn is_switch_joycon_left(vendor: u16, product: u16) -> bool {
+    vendor == NINTENDO && matches!(product, SWITCH_JOYCON_LEFT | SWITCH2_JOYCON_LEFT)
+}
+
+/// Whether USB/Bluetooth `vendor` and `product` are an individual Nintendo Joy-Con (R)
+/// (Switch 1 `0x2007` or Switch 2 `0x2066`).
+pub fn is_switch_joycon_right(vendor: u16, product: u16) -> bool {
+    vendor == NINTENDO && matches!(product, SWITCH_JOYCON_RIGHT | SWITCH2_JOYCON_RIGHT)
+}
+
+/// Whether USB `vendor` and `product` are a Steam Deck's integrated controller.
+pub fn is_steam_deck(vendor: u16, product: u16) -> bool {
+    vendor == VALVE && product == STEAM_DECK
+}
+
+/// Whether USB `vendor` and `product` are a physical Steam Controller (2026)
+/// over USB (`0x1302`), Bluetooth LE (`0x1303`), or its 2.4 GHz wireless puck (`0x1304`).
+pub fn is_steam_controller_2026(vendor: u16, product: u16) -> bool {
+    vendor == VALVE
+        && matches!(
+            product,
+            STEAM_CONTROLLER_2026_USB | STEAM_CONTROLLER_2026_BLE | STEAM_CONTROLLER_2026_PUCK
+        )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +174,40 @@ mod tests {
         assert!(identity.is_switch2_pro());
         assert!(!is_switch2_pro(NINTENDO, 0x2009));
         assert!(!is_switch2_pro(0x054c, SWITCH2_PRO));
+    }
+
+    #[test]
+    fn valve_steam_deck_and_steam_controller_2026_identities_are_distinct() {
+        let deck = ControllerIdentity {
+            controller: 0,
+            vendor: VALVE,
+            product: STEAM_DECK,
+        };
+        assert!(deck.is_steam_deck());
+        assert!(!deck.is_steam_controller_2026());
+        for pid in [
+            STEAM_CONTROLLER_2026_USB,
+            STEAM_CONTROLLER_2026_BLE,
+            STEAM_CONTROLLER_2026_PUCK,
+        ] {
+            let sc26 = ControllerIdentity {
+                controller: 0,
+                vendor: VALVE,
+                product: pid,
+            };
+            assert!(sc26.is_steam_controller_2026(), "pid {pid:#x}");
+            assert!(!sc26.is_steam_deck(), "pid {pid:#x}");
+        }
+        // Legacy 2015 Steam Controller (wired 0x1102 / dongle 0x1142) and non-Valve IDs are neither.
+        for (vendor, product) in [
+            (VALVE, 0x1102),
+            (VALVE, 0x1142),
+            (0x054C, STEAM_CONTROLLER_2026_PUCK),
+            (NINTENDO, STEAM_DECK),
+        ] {
+            assert!(!is_steam_controller_2026(vendor, product));
+            assert!(!is_steam_deck(vendor, product));
+        }
     }
 
     #[test]
@@ -148,6 +239,21 @@ mod tests {
         reserved[9] = 1;
         reserved[15] = 1;
         assert!(ControllerIdentity::decode(&reserved).is_ok());
+    }
+
+    #[test]
+    fn individual_nintendo_joycon_identities_are_distinct_from_pro_and_pair() {
+        assert!(is_switch_joycon_left(NINTENDO, SWITCH_JOYCON_LEFT));
+        assert!(is_switch_joycon_left(NINTENDO, SWITCH2_JOYCON_LEFT));
+        assert!(!is_switch_joycon_left(NINTENDO, SWITCH_JOYCON_RIGHT));
+        assert!(!is_switch_joycon_left(NINTENDO, SWITCH_JOYCON_PAIR));
+        assert!(!is_switch_joycon_left(NINTENDO, 0x2009));
+
+        assert!(is_switch_joycon_right(NINTENDO, SWITCH_JOYCON_RIGHT));
+        assert!(is_switch_joycon_right(NINTENDO, SWITCH2_JOYCON_RIGHT));
+        assert!(!is_switch_joycon_right(NINTENDO, SWITCH_JOYCON_LEFT));
+        assert!(!is_switch_joycon_right(NINTENDO, SWITCH_JOYCON_PAIR));
+        assert!(!is_switch_joycon_right(0x054C, SWITCH_JOYCON_RIGHT));
     }
 
     #[test]

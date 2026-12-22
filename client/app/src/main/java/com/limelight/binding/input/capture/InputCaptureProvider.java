@@ -2,6 +2,10 @@ package com.limelight.binding.input.capture;
 
 import android.view.MotionEvent;
 
+/**
+ * Base abstraction for hiding the system cursor and reading relative mouse motion axes across
+ * Android input-capture backends.
+ */
 public abstract class InputCaptureProvider {
     protected boolean isCapturing;
     protected boolean isCursorVisible;

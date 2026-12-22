@@ -71,13 +71,15 @@ pub fn next_vsync_time_ns(now_ns: i64, vsync_ns: i64, interval_ns: i64, deadline
     }
 }
 
+/// Time from decoder readiness to its next latch, even if a newer display
+/// callback arrived during the codec handoff. Unlike a scheduled presentation,
+/// a measurement can refer to a refresh before the latest callback.
 pub fn latch_slack_ns(ready_ns: i64, vsync_ns: i64, interval_ns: i64, deadline_ns: i64) -> i64 {
     if vsync_ns == 0 || interval_ns <= 0 {
         return -1;
     }
-    next_vsync_time_ns(ready_ns, vsync_ns, interval_ns, deadline_ns)
-        .saturating_sub(deadline_ns)
-        .saturating_sub(ready_ns)
+    let since = i128::from(ready_ns) + i128::from(deadline_ns.max(0)) - i128::from(vsync_ns);
+    interval_ns - since.rem_euclid(i128::from(interval_ns)) as i64
 }
 
 pub fn held_target_ns(
@@ -295,10 +297,17 @@ mod tests {
             vsync + 1_000
         );
         assert_eq!(latch_slack_ns(vsync + 1_000, 0, interval, deadline), -1);
-        assert_eq!(
-            latch_slack_ns(vsync + 5_000_000, vsync, 10_000_000, deadline),
-            3_000_000
-        );
+        for advance in 0..=3 {
+            let latest = vsync + advance * 10_000_000;
+            assert_eq!(
+                latch_slack_ns(vsync + 5_000_000, latest, 10_000_000, deadline),
+                3_000_000
+            );
+            assert_eq!(
+                latch_slack_ns(vsync + 8_000_000, latest, 10_000_000, deadline),
+                10_000_000
+            );
+        }
 
         let last = vsync + 10 * interval;
         let earliest = last + 6 * interval;

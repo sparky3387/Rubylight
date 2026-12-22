@@ -10,64 +10,22 @@ public final class NativePcPower {
     /** The native features that offer them. */
     public static final String FEATURE_RESTART = "power.restart";
     public static final String FEATURE_SHUTDOWN = "power.shutdown";
+    public static final String FEATURE_HIBERNATE = "power.hibernate";
     public static final String FEATURE_UPDATE = "update";
 
     private NativePcPower() {
     }
 
-    /** What the person asks the PC to do, with the JNI op that does it. */
+    /** What the person asks the PC to do, with the JNI code that runs it. */
     public enum Action {
-        RESTART("pc_power.restart"),
-        SHUT_DOWN("pc_power.shutdown");
+        RESTART(0),
+        SHUT_DOWN(1),
+        HIBERNATE(2);
 
-        final String op;
+        public final int code;
 
-        Action(String op) {
-            this.op = op;
-        }
-    }
-
-    /** GET /power: whether each action can run now, the host's reason when not, and the token to confirm with. */
-    public static final class Offer {
-        public final boolean restartAvailable;
-        public final String restartReason;
-        public final boolean shutdownAvailable;
-        public final String shutdownReason;
-        /** Null when the host handed out none. */
-        public final String token;
-        /** A wired wake target is ready; without it a PC that is off may not wake again. */
-        public final boolean wakeFromOff;
-        /** Why this device's last accepted request did not go ahead after all, in the host's words; or null. */
-        public final String lastRefusal;
-        /**
-         * {@link #lastRefusal} is no refusal: Windows did not confirm the request in time, so the PC may still go
-         * down. False from an older host, which never says.
-         */
-        public final boolean lastRefusalUnconfirmed;
-
-        Offer(Json.Obj json) {
-            Json.Obj restart = json.optObject("restart");
-            Json.Obj shutdown = json.optObject("shutdown");
-            restartAvailable = restart != null && restart.optBoolean("available");
-            restartReason = text(restart, "reason");
-            shutdownAvailable = shutdown != null && shutdown.optBoolean("available");
-            shutdownReason = text(shutdown, "reason");
-            token = text(json, "token");
-            wakeFromOff = json.optBoolean("wake_from_off");
-            String refusal = text(json, "last_refusal");
-            lastRefusal = refusal == null || refusal.isEmpty() ? null : refusal;
-            lastRefusalUnconfirmed = lastRefusal != null && json.optBoolean("last_refusal_unconfirmed");
-        }
-
-        /** The token to confirm {@code action} with; null when the host says it can't run now. */
-        public String tokenFor(Action action) {
-            return (action == Action.RESTART ? restartAvailable : shutdownAvailable) ? token : null;
-        }
-
-        /** The host's words for why {@code action} can't run, or "" when it gave none. */
-        public String reason(Action action) {
-            String reason = action == Action.RESTART ? restartReason : shutdownReason;
-            return reason == null ? "" : reason;
+        Action(int code) {
+            this.code = code;
         }
     }
 
@@ -136,11 +94,6 @@ public final class NativePcPower {
             return new Update(currentVersion, latestVersion, "installing", installSupported, waitingFor, error,
                     offered, true, true, failed, failure, arrived, gaveUp);
         }
-    }
-
-    static Offer parseOffer(Json.Obj json) {
-        if (json == null) throw new Json.SyntaxException("no power object");
-        return new Offer(json);
     }
 
     static Update parseUpdate(Json.Obj json) {

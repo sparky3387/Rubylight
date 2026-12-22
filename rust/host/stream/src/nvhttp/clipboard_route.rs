@@ -489,7 +489,7 @@ pub(super) async fn file_transfer_download(
     else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let Ok(_read_permit) = FILE_TRANSFER_READS.acquire().await else {
+    let Ok(read_permit) = FILE_TRANSFER_READS.acquire().await else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
     let range_hdr = headers
@@ -498,14 +498,22 @@ pub(super) async fn file_transfer_download(
         .map(str::to_owned);
     let read_res = tokio::task::spawn_blocking(
         move || -> std::result::Result<(StatusCode, Vec<u8>, Option<String>), StatusCode> {
-            // Re-validate immediately before opening to close any TOCTOU symlink swap window.
-            let link_meta = std::fs::symlink_metadata(&path).map_err(|_| StatusCode::NOT_FOUND)?;
-            if crate::stream::clipboard_blobs::is_reparse_or_symlink(&link_meta)
-                || !link_meta.is_file()
-            {
-                return Err(StatusCode::FORBIDDEN);
-            }
-            let mut file = std::fs::File::open(&path).map_err(|_| StatusCode::NOT_FOUND)?;
+            // Keep the semaphore permit alive for the full duration of the blocking read so
+            // disconnecting HTTP clients cannot cancel the request future and release the slot
+            // while a 64 MiB read is still running on Tokio's blocking pool.
+            let _read_permit = read_permit;
+            // Open under signed-in user impersonation with FILE_FLAG_OPEN_REPARSE_POINT and
+            // handle verification to prevent SYSTEM privilege disclosure and symlink TOCTOU.
+            let mut file = crate::stream::clipboard_blobs::open_host_offer_file(&path).map_err(
+                |err| match err {
+                    crate::stream::clipboard_blobs::HostFileOpenError::NotFound => {
+                        StatusCode::NOT_FOUND
+                    }
+                    crate::stream::clipboard_blobs::HostFileOpenError::Forbidden => {
+                        StatusCode::FORBIDDEN
+                    }
+                },
+            )?;
             let actual_len = file
                 .metadata()
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -534,6 +542,9 @@ pub(super) async fn file_transfer_download(
                     (0, actual_len.saturating_sub(1), false)
                 };
             if actual_len == 0 {
+                if partial {
+                    return Err(StatusCode::RANGE_NOT_SATISFIABLE);
+                }
                 return Ok((StatusCode::OK, Vec::new(), None));
             }
             let to_read = (end - start + 1) as usize;
@@ -592,27 +603,22 @@ pub(super) async fn file_transfer_chunk_upload(
     let Ok(device) = active_clipboard_device(&h, &c, perm, true) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if let Some(err_hdr) = request
+    let err_hdr = request
         .headers()
         .get("x-file-transfer-error")
         .and_then(|v| v.to_str().ok())
-    {
-        let _ = crate::stream::clipboard_blobs::CLIPBOARD_BLOBS.complete_chunk_ticket(
-            &device,
-            &ticket,
-            Err(err_hdr.to_owned()),
-        );
-        return StatusCode::OK.into_response();
-    }
-    let body = match body_within(request.into_body(), MAX_FILE_CHUNK_BYTES).await {
-        Ok(b) => b,
-        Err(status) => return status.into_response(),
+        .map(str::to_owned);
+    let result = if let Some(err_hdr) = err_hdr {
+        Err(err_hdr)
+    } else {
+        match body_within(request.into_body(), MAX_FILE_CHUNK_BYTES).await {
+            Ok(b) => Ok(b),
+            Err(status) => return status.into_response(),
+        }
     };
-    match crate::stream::clipboard_blobs::CLIPBOARD_BLOBS.complete_chunk_ticket(
-        &device,
-        &ticket,
-        Ok(body),
-    ) {
+    match crate::stream::clipboard_blobs::CLIPBOARD_BLOBS
+        .complete_chunk_ticket(&device, &ticket, result)
+    {
         Ok(()) => StatusCode::OK.into_response(),
         Err("not_found") => StatusCode::NOT_FOUND.into_response(),
         Err("forbidden") => StatusCode::FORBIDDEN.into_response(),

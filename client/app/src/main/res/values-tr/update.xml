@@ -7,7 +7,6 @@
     <string name="summary_check_updates">Kendi kendine yükleme yapmadan açılışta güncellemeleri otomatik denetleyin.</string>
     <string name="title_check_updates_now">Güncellemeleri şimdi denetle</string>
     <string name="summary_check_updates_now">Daha yeni bir Nightjar sürümü olup olmadığını hemen denetleyin.</string>
-    <string name="update_checking">Güncellemeler denetleniyor…</string>
     <string name="update_up_to_date">En son sürümü kullanıyorsunuz</string>
     <string name="update_check_failed">Güncellemeler denetlenemedi</string>
     <string name="update_available_title">Güncelleme var</string>

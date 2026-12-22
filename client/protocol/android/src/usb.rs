@@ -294,11 +294,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarJni_usbAttach(
     client_certificate_der: JByteArray,
     client_private_key_pkcs8: JByteArray,
 ) -> jint {
-    let bytes = |array: &JByteArray| {
-        (!array.is_null())
-            .then(|| env.convert_byte_array(array).ok())
-            .flatten()
-    };
+    let bytes = |array: &JByteArray| crate::bridge::byte_array_vec(&env, array);
     let (certificate, key) = (
         bytes(&client_certificate_der),
         bytes(&client_private_key_pkcs8),

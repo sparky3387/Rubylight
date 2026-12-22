@@ -1,7 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Portrait Home 3-across Recently Played cover card: clean edge-to-edge poster with branded circular corner
-     store badge, and an inline bottom scrim revealing bold white title + circular Rubylight Ruby quick-play button
-     when active. -->
+<!-- A game in the phone or handheld hero. The whole row is one D-pad stop. -->
 <com.limelight.ui.CoverCard xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent" android:layout_height="wrap_content"
@@ -9,42 +7,58 @@
     android:layout_marginTop="2dp" android:layout_marginBottom="4dp"
     android:focusable="true" android:clickable="true"
     android:defaultFocusHighlightEnabled="false" android:descendantFocusability="blocksDescendants">
-    <com.limelight.ui.CoverFrame android:id="@+id/console_cover_frame" android:layout_width="match_parent" android:layout_height="168dp">
-        <com.limelight.ui.PosterImageView android:id="@+id/console_cover" android:layout_width="match_parent" android:layout_height="match_parent"
-            android:scaleType="centerCrop" android:importantForAccessibility="no" />
-        <com.limelight.ui.NoArtTile android:id="@+id/console_cover_text" android:layout_width="match_parent" android:layout_height="match_parent" android:importantForAccessibility="no" />
-        <com.limelight.ui.StatusDisc android:id="@+id/console_badge" android:layout_width="wrap_content" android:layout_height="wrap_content"
-            android:layout_gravity="top|end" android:layout_margin="8dp" android:visibility="gone" android:importantForAccessibility="no" />
+    <LinearLayout android:id="@+id/console_cover_frame"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="horizontal" android:gravity="center_vertical"
+        android:clipChildren="false" android:clipToPadding="false"
+        android:padding="8dp" android:background="@drawable/bg_recent_game">
+        <com.limelight.ui.CoverFrame android:layout_width="76dp" android:layout_height="114dp"
+            android:background="@drawable/glass_thumb">
+            <com.limelight.ui.PosterImageView android:id="@+id/console_cover"
+                android:layout_width="match_parent" android:layout_height="match_parent"
+                android:scaleType="centerCrop" android:importantForAccessibility="no" />
+            <com.limelight.ui.NoArtTile android:id="@+id/console_cover_text"
+                android:layout_width="match_parent" android:layout_height="match_parent"
+                android:importantForAccessibility="no" />
+            <com.limelight.ui.StatusDisc android:id="@+id/console_badge"
+                android:layout_width="wrap_content" android:layout_height="wrap_content"
+                android:layout_gravity="top|end" android:layout_margin="4dp"
+                android:visibility="gone" android:importantForAccessibility="no" />
+        </com.limelight.ui.CoverFrame>
 
-        <!-- Active card inline bottom scrim: bold white game title + circular Rubylight Ruby quick-play CTA. -->
-        <LinearLayout android:id="@+id/hero_card_scrim"
-            android:layout_width="match_parent" android:layout_height="wrap_content"
-            android:layout_gravity="bottom" android:orientation="vertical"
-            android:background="@drawable/bg_hero_card_scrim"
-            android:paddingStart="9dp" android:paddingEnd="9dp" android:paddingTop="28dp" android:paddingBottom="9dp"
-            android:visibility="gone">
+        <LinearLayout android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:layout_marginStart="12dp" android:orientation="vertical" android:clipChildren="false">
             <TextView android:id="@+id/hero_card_title"
                 android:layout_width="match_parent" android:layout_height="wrap_content"
                 android:maxLines="2" android:ellipsize="end"
-                android:textAppearance="@style/TextAppearance.Nightjar.Label"
-                android:fontFamily="?attr/nightjarFaceBold" android:textColor="#FFFFFFFF"
-                android:shadowColor="#B3000000" android:shadowRadius="4" android:shadowDy="1" />
+                android:textAppearance="@style/TextAppearance.Nightjar.Glass.Size17"
+                android:fontFamily="?attr/nightjarFaceBold" android:textColor="?attr/colorOnSurface" />
             <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-                android:layout_marginTop="6dp" android:orientation="horizontal" android:gravity="center_vertical">
-                <ImageView android:id="@+id/hero_card_play"
-                    android:layout_width="30dp" android:layout_height="30dp"
-                    android:padding="7dp" android:scaleType="fitCenter"
-                    android:background="@drawable/bg_hero_quick_play"
-                    android:src="@drawable/ic_glass_play" app:tint="#FFFFFFFF"
-                    android:clickable="true" android:focusable="false" android:elevation="3dp"
-                    android:contentDescription="@string/library_play" />
+                android:orientation="horizontal" android:gravity="center_vertical" android:layout_marginTop="3dp">
+                <ImageView android:id="@+id/console_store_badge" android:layout_width="18dp" android:layout_height="18dp"
+                    android:padding="3dp" android:scaleType="fitCenter" android:importantForAccessibility="no" />
+                <TextView android:id="@+id/console_subtitle"
+                    android:layout_width="match_parent" android:layout_height="wrap_content"
+                    android:layout_marginStart="5dp" android:maxLines="1" android:ellipsize="end"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Caption" android:textColor="?attr/colorOnSurfaceVariant" />
+            </LinearLayout>
+            <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                android:layout_marginTop="6dp" android:orientation="horizontal" android:gravity="center_vertical"
+                android:clipChildren="false">
+                <com.limelight.ui.GlassButton android:id="@+id/hero_card_play"
+                    style="@style/Widget.Nightjar.Glass.QuickPlay"
+                    android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                    android:minHeight="48dp" android:minWidth="48dp"
+                    android:paddingStart="8dp" android:paddingEnd="8dp" android:paddingTop="0dp" android:paddingBottom="0dp"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Glass.Hint"
+                    android:maxLines="1" app:icon="@drawable/ic_glass_play" app:iconSize="17dp" app:iconPadding="5dp"
+                    android:focusable="false" android:importantForAccessibility="yes" />
+                <ImageButton android:id="@+id/hero_card_more"
+                    android:layout_width="48dp" android:layout_height="48dp"
+                    android:background="?attr/selectableItemBackgroundBorderless"
+                    android:src="@drawable/ic_glass_more" app:tint="?attr/colorOnSurface"
+                    android:focusable="false" android:importantForAccessibility="yes" />
             </LinearLayout>
         </LinearLayout>
-
-        <ImageView android:id="@+id/console_store_badge" android:layout_width="23dp" android:layout_height="23dp"
-            android:layout_gravity="bottom|end" android:layout_margin="8dp" android:padding="4.5dp"
-            android:background="@drawable/bg_store_micro_badge" app:tint="#FFFFFFFF"
-            android:elevation="3dp" android:scaleType="fitCenter" android:visibility="gone"
-            android:importantForAccessibility="no" />
-    </com.limelight.ui.CoverFrame>
+    </LinearLayout>
 </com.limelight.ui.CoverCard>

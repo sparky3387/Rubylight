@@ -1,0 +1,17 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="32dp" android:height="32dp" android:viewportWidth="64" android:viewportHeight="64">
+    <!-- Generated from site/assets/nightjar.svg by scripts/gen_design_tokens.py. -->
+    <path android:fillColor="#C61943" android:pathData="M1 3 39 24 48 16 54 18 63 25 52 24 46 41 36 45 4 61 24 39Z" />
+    <path android:fillColor="#F64260" android:pathData="M1 3 39 24 25 23Z" />
+    <path android:fillColor="#DC2047" android:pathData="M1 3 25 23 24 39Z" />
+    <path android:fillColor="#A70E30" android:pathData="M25 23 46 41 24 39Z" />
+    <path android:fillColor="#F33556" android:pathData="M25 23 39 24 46 41Z" />
+    <path android:fillColor="#920E32" android:pathData="M24 39 46 41 36 45Z" />
+    <path android:fillColor="#EE2851" android:pathData="M24 39 36 45 4 61Z" />
+    <path android:fillColor="#A0103B" android:pathData="M4 61 24 39 25 45Z" />
+    <path android:fillColor="#EE3152" android:pathData="M39 24 48 16 52 24Z" />
+    <path android:fillColor="#FE6884" android:pathData="M48 16 54 18 52 24Z" />
+    <path android:fillColor="#CD133D" android:pathData="M52 24 54 18 63 25Z" />
+    <path android:fillColor="#800E2C" android:pathData="M39 24 52 24 46 41Z" />
+    <path android:fillColor="#C61843" android:pathData="M39 24 52 24 46 30Z" />
+</vector>

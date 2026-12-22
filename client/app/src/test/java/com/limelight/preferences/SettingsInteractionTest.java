@@ -64,9 +64,9 @@ public class SettingsInteractionTest {
         try {
             HostStreamSettings.SettingsFragment fragment = (HostStreamSettings.SettingsFragment)
                     controller.get().getFragmentManager().findFragmentById(R.id.host_profile_settings);
-            // The PC's own stream values come first; the display on the PC follows as its own group.
+            // The PC controls are close to the top, then display mode leads its own group.
             android.preference.PreferenceGroup display = (android.preference.PreferenceGroup)
-                    fragment.getPreferenceScreen().getPreference(1);
+                    fragment.getPreferenceScreen().getPreference(3);
             assertEquals(app.getString(R.string.pc_settings_display), display.getTitle().toString());
             assertEquals("host_display", display.getPreference(0).getKey());
             assertTrue(fragment.findPreference("host_display").getSummary().toString()
@@ -442,12 +442,8 @@ public class SettingsInteractionTest {
             decor.layout(0, 0, 1920, 1080);
             android.view.ViewGroup content = screen.findViewById(android.R.id.content);
             assertTrue("the TV margin is there", content.getPaddingLeft() > 0);
-            android.view.View sky = content.getChildAt(0);
-            assertTrue(sky instanceof com.limelight.ui.NightSkyView);
-            assertEquals("the sky runs past the margin", 0, sky.getLeft());
-            assertEquals(0, sky.getTop());
-            assertEquals(content.getWidth(), sky.getRight());
-            assertEquals(content.getHeight(), sky.getBottom());
+            assertNotNull("the page has a flat neutral background", content.getBackground());
+            assertFalse("no sky glow behind the page", content.getChildAt(0) instanceof com.limelight.ui.StageView);
 
             HostStreamSettings.SettingsFragment fragment = (HostStreamSettings.SettingsFragment)
                     screen.getFragmentManager().findFragmentById(R.id.host_profile_settings);

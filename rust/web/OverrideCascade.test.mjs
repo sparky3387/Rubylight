@@ -44,12 +44,25 @@ test('every card is a setting the catalog lets a layer override, and the #140 ke
   for (const key of ['dd_resolution_option', 'dd_refresh_rate_option', 'dd_hdr_option', 'virtual_display_refresh', 'dd_activate_virtual_display',
     'hdr_peak_brightness', 'rtx_hdr', 'rtx_hdr_sdr_brightness', 'rtx_hdr_contrast', 'rtx_hdr_saturation', 'rtx_hdr_middle_gray',
     'max_bitrate', 'fec_percentage', 'hevc_mode', 'av1_mode', 'phase_lock', 'frame_limiter_enable', 'frame_limiter_fps_limit',
-    'virtual_sink', 'audio_capture_mode', 'stream_mic', 'mouse_mode', 'controller']) {
+    'virtual_sink', 'audio_capture_mode', 'stream_mic', 'mouse_mode', 'controller', 'sdl_gamepad_compatibility']) {
     assert.ok(lib.CASCADE_KEYS.includes(key), key);
   }
   // A host-wide key gets no card, whatever a page asks for.
   assert.equal(lib.cascadeSetting('sunshine_name'), undefined);
   assert.equal(allowed.includes('sunshine_name'), false);
+});
+
+test('Desktop on one TV can set a still-picture rate or return to automatic pacing', () => {
+  const key = 'minimum_fps_target';
+  assert.ok(lib.CASCADE_GROUPS.find(group => group.id === 'stream').keys.includes(key));
+  const rate = lib.cascadeSetting(key);
+  const effective = text => lib.resolve(rate, layers({ pair: { [key]: lib.storedValue(rate, text) }, app: { [key]: 20 } }));
+  assert.equal(lib.shown(rate, lib.resolve(rate, layers()).value), 'Automatic');
+  assert.equal(lib.rangeError(rate, '48'), '');
+  assert.equal(lib.shown(rate, effective('48').value), '48 fps');
+  assert.equal(lib.shown(rate, effective('0').value), 'Automatic');
+  assert.equal(effective('').owner, 'app');
+  assert.equal(effective('').value, 20);
 });
 
 test('the deciding layer is the first that sets a value: game on device, game, device, then the host', () => {
@@ -93,8 +106,8 @@ test('values read in words, and a control stores what the host reads', () => {
   assert.equal(lib.storedValue(bitrate, ' 40000 '), 40000);
   assert.equal(lib.storedValue(hdr, 'force_on'), 'force_on');
   assert.equal(lib.storedValue(hdr, ''), undefined, 'empty clears the layer');
-  assert.equal(lib.rangeError(fec, '250'), 'Enter a number from 0 to 100.');
-  assert.equal(lib.rangeError(fec, '-1'), 'Enter a number from 0 to 100.');
+  assert.equal(lib.rangeError(fec, '250'), 'Enter a number from 0 to 80.');
+  assert.equal(lib.rangeError(fec, '-1'), 'Enter a number from 0 to 80.');
   assert.equal(lib.rangeError(fec, '15.5'), 'Enter a whole number.');
   assert.equal(lib.rangeError(fec, 'abc'), 'Enter a valid number.');
   assert.equal(lib.rangeError(fec, ''), '');
@@ -206,9 +219,9 @@ test('the game page opens with a cover-lit header: launcher, name, state, stream
   assert.match(out, /Steam/);
   assert.match(out, /Running/);
   assert.match(out, /<ul class="facts[^"]*" aria-label="Stream profile">/);
-  // The art first, its wash after it and hidden: the router morphs the first cover it finds.
-  assert.ok(out.indexOf('class="art') < out.indexOf('class="wash'));
-  assert.match(out, /<div class="wash[^"]*" aria-hidden="true">/);
+  // One thumbnail for the router to morph, with no second cover behind the controls.
+  assert.equal((out.match(/data-cover="steam-620"/g) ?? []).length, 1);
+  assert.doesNotMatch(out, /class="wash/);
   assert.match(render(Header, { props: { name: 'Notepad' } }).body, /Your own app/);
   const page = source('library/AppEditor.svelte');
   assert.match(page, /\{#if isNew\}\s*<PageHeader title="New app"/);

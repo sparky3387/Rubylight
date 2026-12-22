@@ -1,8 +1,6 @@
 //! User-session process creation with ownership of the complete Windows job.
 
-#[allow(unused_imports)]
 use anyhow::{Context, Result, bail};
-#[allow(unused_imports)]
 use std::{
     mem::size_of,
     os::windows::{
@@ -11,7 +9,6 @@ use std::{
     },
     path::Path,
 };
-#[allow(unused_imports)]
 use windows::{
     Win32::{
         Foundation::*,
@@ -41,6 +38,7 @@ pub use inspect::{
 };
 pub use security::*;
 pub use session::*;
+pub(crate) use spawn::ApplicationJob;
 pub use spawn::{PipedChild, user_environment};
 
 /// Whether `path` is an existing directory from the signed-in user's namespace when the host
@@ -60,18 +58,22 @@ pub fn directory_exists(path: &Path, elevated: bool) -> bool {
 
 /// Create `path` (and its parents) in the signed-in user's namespace when running as SYSTEM
 /// so app output paths on mapped network drives succeed (issue #198).
+/// Fails closed when running as SYSTEM if user impersonation cannot be established.
 pub fn create_dir_all_for_user(path: &Path, elevated: bool) -> std::io::Result<()> {
     if !is_system() {
         return std::fs::create_dir_all(path);
     }
-    if let Ok(token) = tokens::target_token(&Target::User { elevated })
-        && let Ok(_guard) = crate::user_folder::Impersonation::begin(token.as_ref())
-    {
-        return std::fs::create_dir_all(path);
-    }
+    let token = tokens::target_token(&Target::User { elevated })
+        .map_err(|error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, error))?;
+    let Some(token) = token else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "missing signed-in user token for directory creation",
+        ));
+    };
+    let _guard = crate::user_folder::Impersonation::begin(Some(&token))?;
     std::fs::create_dir_all(path)
 }
-#[allow(unused_imports)]
 use tokens::token;
 #[cfg(test)]
 pub(crate) use tokens::token_elevated;

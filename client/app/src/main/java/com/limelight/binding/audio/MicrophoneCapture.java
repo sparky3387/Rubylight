@@ -12,11 +12,12 @@ import com.limelight.LimeLog;
 import java.util.ArrayList;
 import java.util.List;
 
-// Records this device's microphone on its own thread and hands 20 ms frames of 48 kHz mono PCM
-// to a sink (MoonBridge.sendMicrophonePcm encodes them as Opus and sends them to the host).
-// While muted, recording stops entirely, so the system's microphone indicator goes out too; muting
-// and unmuting never touch the stream itself. Echo cancellation, noise suppression and automatic
-// gain follow MicProcessing; the manual gain is applied to each frame before it is sent.
+/**
+ * Records this device's microphone on its own thread and delivers 20 ms frames of 48 kHz mono PCM
+ * to a {@link FrameSink} for Opus encoding. While muted, recording stops completely so the system
+ * microphone indicator turns off without touching the stream; echo cancellation, noise
+ * suppression, automatic gain, and manual gain follow {@link MicProcessing}.
+ */
 public class MicrophoneCapture {
     public static final int SAMPLE_RATE = 48000;
     public static final int FRAME_MS = 20;
@@ -45,6 +46,7 @@ public class MicrophoneCapture {
     private final MicRoute route;
     private final EffectsListener effectsListener;
     private final FailureListener failureListener;
+    private volatile Runnable captureStartListener;
     // Set when an output device came or went; the capture thread checks the route at its next frame.
     private volatile boolean routeChanged;
     private final Object lock = new Object();
@@ -78,6 +80,18 @@ public class MicrophoneCapture {
         return processing;
     }
 
+    /** Registers a callback invoked when capture starts or opens its hardware recorder. */
+    public void setCaptureStartListener(Runnable listener) {
+        this.captureStartListener = listener;
+    }
+
+    private void notifyCaptureStarted() {
+        Runnable listener = captureStartListener;
+        if (listener != null) {
+            listener.run();
+        }
+    }
+
     /** Updates the live microphone input device selection and wakes the capture thread. */
     public void setInputSelection(MicRoute.InputMode mode, boolean allowBluetoothMic) {
         if (route != null) {
@@ -89,31 +103,47 @@ public class MicrophoneCapture {
         }
     }
 
-    /** Returns the active input route resolution, or null if no {@link MicRoute} was attached. */
-    public MicRoute.Resolution getRouteResolution() {
-        return route != null ? route.resolveCurrentInput() : null;
-    }
-
-    public synchronized void start() {
-        if (thread != null) {
-            return;
+    public void start() {
+        boolean startedNow = false;
+        synchronized (this) {
+            if (thread != null) {
+                if (thread.isAlive()) {
+                    // Revive the still-running thread from a timed-out stop(): without
+                    // running = true its loop would exit at the next check and capture
+                    // would silently stay off for the stream.
+                    synchronized (lock) {
+                        running = true;
+                        lock.notifyAll();
+                    }
+                    startedNow = true;
+                } else {
+                    // A previous capture thread that outlived its stop() join and has now ended
+                    // (or one that ended on its own): its slot is free to reuse.
+                    thread = null;
+                }
+            }
+            if (!startedNow) {
+                synchronized (lock) {
+                    running = true;
+                }
+                // Automatic echo cancellation and the microphone choice depend on the route.
+                if (route != null) {
+                    route.watch(() -> routeChanged = true);
+                }
+                thread = new Thread(this::run, "Microphone");
+                thread.start();
+                startedNow = true;
+            }
         }
-        synchronized (lock) {
-            running = true;
+        if (startedNow) {
+            notifyCaptureStarted();
         }
-        // Automatic echo cancellation and the microphone choice depend on the route.
-        if (route != null) {
-            route.watch(() -> routeChanged = true);
-        }
-        thread = new Thread(this::run, "Microphone");
-        thread.start();
     }
 
     public void stop() {
         Thread capture;
         synchronized (this) {
             capture = thread;
-            thread = null;
         }
         if (capture == null) {
             return;
@@ -125,11 +155,22 @@ public class MicrophoneCapture {
             running = false;
             lock.notifyAll();
         }
+        capture.interrupt();
         try {
             // A blocking read returns within one frame.
             capture.join(1000);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
+        }
+        // Only a thread that actually ended gives up its slot. Clearing the reference
+        // while a timed-out join left it blocked in read/send would let start() spawn a
+        // second capture thread feeding the same sink (garbled, interleaved voice).
+        if (!capture.isAlive()) {
+            synchronized (this) {
+                if (thread == capture) {
+                    thread = null;
+                }
+            }
         }
     }
 
@@ -176,6 +217,8 @@ public class MicrophoneCapture {
         // Recheck under the lock: an unmute that came while stopping is not waited on.
         synchronized (lock) {
             while (running && muted) {
+                // Clear any stale interrupt left by a timed-out stop() that start() later revived.
+                Thread.interrupted();
                 lock.wait();
             }
             return running;
@@ -185,8 +228,15 @@ public class MicrophoneCapture {
     void awaitZeroReadBackoff(int backoffMs) throws InterruptedException {
         synchronized (lock) {
             if (running && !muted) {
+                Thread.interrupted();
                 lock.wait(backoffMs);
             }
+        }
+    }
+
+    private boolean isRunning() {
+        synchronized (lock) {
+            return running;
         }
     }
 
@@ -362,6 +412,9 @@ public class MicrophoneCapture {
             if (initialRoute != null && initialRoute.needsBluetoothSco && !isMuted()) {
                 AudioDeviceInfo scoDev = route.findInputDevice(initialRoute.deviceId);
                 scoActive[0] = route.activateBluetoothSco(scoDev);
+                if (!isRunning()) {
+                    return null;
+                }
                 if (!scoActive[0]) {
                     scoFailed = true;
                     failedScoDeviceId = initialRoute.deviceId;
@@ -426,6 +479,9 @@ public class MicrophoneCapture {
                 }
                 if (activeNeedsSco && !scoActive[0] && route != null) {
                     scoActive[0] = route.activateBluetoothSco(route.findInputDevice(activePreferredDeviceId));
+                    if (!isRunning()) {
+                        return null;
+                    }
                     if (!scoActive[0]) {
                         scoFailed = true;
                         failedScoDeviceId = activePreferredDeviceId;
@@ -443,6 +499,7 @@ public class MicrophoneCapture {
                     if (!routedLogged) {
                         routedLogged = true;
                         reportRoutedInput(record, audioSource, applied, scoActive[0]);
+                        notifyCaptureStarted();
                     }
                     if (canceller != null) canceller.restart();
                 }

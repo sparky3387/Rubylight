@@ -161,26 +161,57 @@ fn a_capture_reopens_on_its_own_backend_unless_the_fullscreen_fallback_moved_it(
     // An ordinary reopen such as the secure desktop's tries the stream's own
     // backend again: Rubylight's display push and AMD Direct Capture, which
     // fell back while they were unavailable, get their next try.
-    assert_eq!(reopen_backend("wgc", false), "wgc");
-    assert_eq!(reopen_backend("idd-push", false), "idd-push");
-    assert_eq!(reopen_backend("amd", false), "amd");
+    assert_eq!(reopen_backend("wgc", false, false), "wgc");
+    assert_eq!(reopen_backend("idd-push", false, false), "idd-push");
+    assert_eq!(reopen_backend("amd", false, false), "amd");
     // The fullscreen fallback's Desktop Duplication shows the game a frozen
     // WGC picture could not, so it keeps it for the session.
-    assert_eq!(reopen_backend("wgc", true), "ddx");
-    assert_eq!(reopen_backend("idd-push", true), "ddx");
+    assert_eq!(reopen_backend("wgc", true, false), "ddx");
+    assert_eq!(reopen_backend("idd-push", true, false), "ddx");
     // Switching capture to another output clears sticky DDX fallback so the
     // new monitor opens on the stream's preferred backend.
     assert_eq!(
-        reopen_backend_for_output("wgc", true, r"\\.\DISPLAY2", r"\\.\DISPLAY1"),
+        reopen_backend_for_output("wgc", true, false, r"\\.\DISPLAY2", r"\\.\DISPLAY1"),
         "wgc"
     );
     assert_eq!(
-        reopen_backend_for_output("idd-push", true, r"\\.\DISPLAY2", r"\\.\DISPLAY1"),
+        reopen_backend_for_output("idd-push", true, false, r"\\.\DISPLAY2", r"\\.\DISPLAY1"),
         "idd-push"
     );
     assert_eq!(
-        reopen_backend_for_output("wgc", true, r"\\.\DISPLAY1", r"\\.\DISPLAY1"),
+        reopen_backend_for_output("wgc", true, false, r"\\.\DISPLAY1", r"\\.\DISPLAY1"),
         "ddx"
+    );
+    // Persistent unsupported AMD Direct Capture surfaces (e.g. 10-bit SDR R10G10B10A2) fall
+    // back to WGC instead of reopening AMD in a loop, and clear on monitor switch.
+    assert_eq!(reopen_backend("amd", false, true), "wgc");
+    assert_eq!(reopen_backend("amd", true, true), "ddx");
+    assert_eq!(reopen_backend("wgc", false, true), "wgc");
+    assert_eq!(
+        reopen_backend_for_output("amd", false, true, r"\\.\DISPLAY1", r"\\.\DISPLAY1"),
+        "wgc"
+    );
+    assert_eq!(
+        reopen_backend_for_output("amd", false, true, r"\\.\DISPLAY2", r"\\.\DISPLAY1"),
+        "amd"
+    );
+    // Active-output AMD rejection keeps WGC even when the requested display (DISPLAY1)
+    // disappeared and capture fell back to a distinct primary display (DISPLAY2).
+    assert_eq!(
+        apply_amd_rejection("amd", "amd", Some(r"\\.\DISPLAY2"), r"\\.\display2"),
+        "wgc"
+    );
+    assert_eq!(
+        apply_amd_rejection("amd", "amd", Some(r"\\.\DISPLAY2"), r"\\.\DISPLAY1"),
+        "amd"
+    );
+    assert_eq!(
+        apply_amd_rejection("ddx", "amd", Some(r"\\.\DISPLAY2"), r"\\.\DISPLAY2"),
+        "ddx"
+    );
+    assert_eq!(
+        apply_amd_rejection("wgc", "wgc", Some(r"\\.\DISPLAY2"), r"\\.\DISPLAY2"),
+        "wgc"
     );
 }
 #[test]
@@ -446,6 +477,20 @@ fn shared_capture_separates_explicit_wgc_intervals_without_splitting_ddx() {
         assert_eq!(key(kind, ""), key(kind, "wgc_high_rate_capture=false"));
         assert_eq!(key(kind, ""), key(kind, "wgc_drain_to_newest=true"));
         assert_eq!(key(kind, ""), key(kind, "wgc_helper_streaming_scope=true"));
+    }
+    // The zero-copy transports are keyed where they apply and ignored elsewhere, so a
+    // second stream cannot silently inherit the first opener's in-place-vs-copy choice.
+    assert_ne!(
+        key("idd-push", ""),
+        key("idd-push", "idd_push_zero_copy=false")
+    );
+    assert_eq!(
+        key("idd-push", ""),
+        key("idd-push", "wgc_helper_zero_copy=false")
+    );
+    for kind in ["wgc", "auto"] {
+        assert_ne!(key(kind, ""), key(kind, "wgc_helper_zero_copy=false"));
+        assert_eq!(key(kind, ""), key(kind, "idd_push_zero_copy=false"));
     }
 }
 #[test]

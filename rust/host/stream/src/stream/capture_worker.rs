@@ -1,116 +1,15 @@
 //! Shared capture worker thread, capture key deduplication, device recovery, and
 //! exclusive-fullscreen fallback for streaming sessions.
 
+mod single_flight;
+mod stall;
 mod state;
 
 use super::*;
+use single_flight::{IN_FLIGHT_CAPTURES, SingleFlight, acquire_single_flight};
+use stall::{PHYSICAL_WGC_DUPLICATION_WARNING, PhysicalWgcRecovery, PhysicalWgcStall};
 pub(super) use state::{CaptureKey, CursorPolicy};
 use state::{ClaimGridTracker, CursorPolicyTracker, Targets};
-
-/// How long a physical display's Windows Graphics Capture may deliver at most
-/// two frames after opening before recovery runs (first a clean WGC reopen,
-/// then Desktop Duplication when automatic capture permits). Chosen >=
-/// `FULLSCREEN_STALL` so an exclusive-fullscreen game takes its own reversible
-/// fallback first.
-const PHYSICAL_WGC_STALL: Duration = Duration::from_secs(2);
-/// How often a stalled physical monitor WGC logs empty-poll diagnostics while
-/// waiting for frames after opening.
-const PHYSICAL_WGC_DIAG_INTERVAL: Duration = Duration::from_millis(500);
-const PHYSICAL_WGC_DUPLICATION_WARNING: &str = "Windows Graphics Capture delivered no new frames after opening, so this display is captured with Desktop Duplication for this session. Desktop Duplication costs what it always costs: HDR and capture timing can differ, and a turned monitor or a display another GPU drives cannot be captured that way. The next stream starts on the Capture method setting again.";
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct PhysicalWgcDiag {
-    frames: u64,
-    empty_polls: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PhysicalWgcRecovery {
-    None,
-    ReopenWgc,
-    FallbackDdx,
-}
-
-#[derive(Debug)]
-struct PhysicalWgcStall {
-    frames_since_open: u64,
-    empty_polls: u64,
-    next_diag_at: Duration,
-    reopen_tried: bool,
-    ddx_tried: bool,
-    switched_to_ddx: bool,
-}
-
-impl Default for PhysicalWgcStall {
-    fn default() -> Self {
-        Self {
-            frames_since_open: 0,
-            empty_polls: 0,
-            next_diag_at: PHYSICAL_WGC_DIAG_INTERVAL,
-            reopen_tried: false,
-            ddx_tried: false,
-            switched_to_ddx: false,
-        }
-    }
-}
-
-impl PhysicalWgcStall {
-    fn on_open(&mut self) {
-        self.frames_since_open = 0;
-        self.empty_polls = 0;
-        self.next_diag_at = PHYSICAL_WGC_DIAG_INTERVAL;
-    }
-
-    fn reset_all(&mut self) {
-        *self = Self::default();
-    }
-
-    fn on_frame(&mut self) {
-        self.frames_since_open = self.frames_since_open.saturating_add(1);
-        if self.frames_since_open > 2 {
-            self.empty_polls = 0;
-            self.reopen_tried = false;
-            self.ddx_tried = false;
-        }
-    }
-
-    fn on_empty_poll(
-        &mut self,
-        idle: Duration,
-        is_physical_display: bool,
-        backend: &str,
-        automatic: bool,
-    ) -> (Option<PhysicalWgcDiag>, PhysicalWgcRecovery) {
-        if !is_physical_display || backend != "wgc" || self.frames_since_open > 2 {
-            return (None, PhysicalWgcRecovery::None);
-        }
-        self.empty_polls = self.empty_polls.saturating_add(1);
-        let recovery_pending = !self.reopen_tried || (automatic && !self.ddx_tried);
-        let diag = if recovery_pending && idle >= self.next_diag_at {
-            while self.next_diag_at <= idle {
-                self.next_diag_at = self.next_diag_at.saturating_add(PHYSICAL_WGC_DIAG_INTERVAL);
-            }
-            Some(PhysicalWgcDiag {
-                frames: self.frames_since_open,
-                empty_polls: self.empty_polls,
-            })
-        } else {
-            None
-        };
-        let recovery = if idle < PHYSICAL_WGC_STALL {
-            PhysicalWgcRecovery::None
-        } else if !self.reopen_tried {
-            self.reopen_tried = true;
-            PhysicalWgcRecovery::ReopenWgc
-        } else if automatic && !self.ddx_tried {
-            self.ddx_tried = true;
-            PhysicalWgcRecovery::FallbackDdx
-        } else {
-            PhysicalWgcRecovery::None
-        };
-        (diag, recovery)
-    }
-}
 
 pub(super) struct Source {
     pub(super) warnings: Arc<butterpollo_session::session::Warnings>,
@@ -227,6 +126,9 @@ fn apply_cursor_policy(
     last_rev: &mut u64,
     force: bool,
 ) {
+    if !force && policies.revision() == *last_rev {
+        return;
+    }
     let (rev, desired) = policies.snapshot();
     if !force && rev == *last_rev {
         return;
@@ -334,17 +236,16 @@ impl Media {
         let capture_config = capture_config(config);
         let key = CaptureKey::new(&kind, &output, hdr, &capture_config, phase)
             .with_switch_scope(switch_scope);
-        {
-            let mut captures = self.captures.lock().unwrap();
-            captures.retain(|_, source| source.strong_count() > 0);
-            if let Some(existing) = captures.get(&key).and_then(Weak::upgrade)
-                && existing.check().is_ok()
-            {
-                drop(captures);
-                existing.attach_target(&prepared);
-                return Ok(existing);
-            }
-        }
+        let flight = match acquire_single_flight(
+            &self.captures,
+            &IN_FLIGHT_CAPTURES,
+            key,
+            |source| source.check().is_ok(),
+            |source| source.attach_target(&prepared),
+        )? {
+            SingleFlight::Ready(existing) => return Ok(existing),
+            SingleFlight::Leader(flight) => flight,
+        };
         let targets = Arc::new(Targets::new(&prepared));
         let worker_targets = targets.clone();
         let latest = Arc::new(Latest::new());
@@ -452,7 +353,8 @@ impl Media {
                 let mut reopen = |lost: Capture,
                                   target: &(String, u64),
                                   previous_output: &str,
-                                  chosen: &str|
+                                  chosen: &str,
+                                  amd_rejected_output: Option<&str>|
                  -> Result<(Capture, bool, (String, u64), u64)> {
                     let recovery_started = Instant::now();
                     // Desktop Duplication reports the pointer's shape only
@@ -538,47 +440,68 @@ impl Media {
                                 thread::sleep(RECOVERY_RETRY);
                                 continue;
                             }
-                            ReopenOn::Stream => match wb::open_capture(
-                                &next.0,
-                                chosen,
-                                hdr,
-                                &capture_config,
-                                capture_warnings.clone(),
-                            ) {
-                                Ok(opened) => Ok((opened, next.0.clone())),
-                                // Keep the backend that was working: Desktop
-                                // Duplication cannot capture this display (another
-                                // vendor's GPU drives it, or it is turned), and a
-                                // frozen picture is worse than a picture. The
-                                // warning says so after the reopen: opening the
-                                // stream's own backend clears it otherwise.
-                                Err(error) if chosen != kind.as_str() => {
-                                    match wb::open_capture(
-                                        &next.0,
-                                        &kind,
-                                        hdr,
-                                        &capture_config,
-                                        capture_warnings.clone(),
-                                    ) {
-                                        Ok(opened) => {
-                                            if opened.backend() == "wgc" {
-                                                capture_warnings.set("capture_backend", format!("Capturing with Windows Graphics Capture: Desktop Duplication cannot capture this display ({error:#})."));
+                            ReopenOn::Stream => {
+                                let stream_kind = apply_amd_rejection(
+                                    chosen,
+                                    &kind,
+                                    amd_rejected_output,
+                                    &next.0,
+                                );
+                                match wb::open_capture(
+                                    &next.0,
+                                    stream_kind,
+                                    hdr,
+                                    &capture_config,
+                                    capture_warnings.clone(),
+                                ) {
+                                    Ok(opened) => Ok((opened, next.0.clone())),
+                                    // Keep the backend that was working: Desktop
+                                    // Duplication cannot capture this display (another
+                                    // vendor's GPU drives it, or it is turned), and a
+                                    // frozen picture is worse than a picture. Only fall
+                                    // back to `kind` from an intentional DDX switch so
+                                    // an AMD->WGC unsupported-surface fallback never
+                                    // reopens AMD in a loop.
+                                    Err(error) if stream_kind == "ddx" && kind != "ddx" => {
+                                        let fallback_kind = apply_amd_rejection(
+                                            &kind,
+                                            &kind,
+                                            amd_rejected_output,
+                                            &next.0,
+                                        );
+                                        match wb::open_capture(
+                                            &next.0,
+                                            fallback_kind,
+                                            hdr,
+                                            &capture_config,
+                                            capture_warnings.clone(),
+                                        ) {
+                                            Ok(opened) => {
+                                                if opened.backend() == "wgc" {
+                                                    capture_warnings.set("capture_backend", format!("Capturing with Windows Graphics Capture: Desktop Duplication cannot capture this display ({error:#})."));
+                                                }
+                                                Ok((opened, next.0.clone()))
                                             }
-                                            Ok((opened, next.0.clone()))
+                                            Err(failure) => Err(failure),
                                         }
-                                        Err(failure) => Err(failure),
                                     }
+                                    Err(error) => Err(error),
                                 }
-                                Err(error) => Err(error),
-                            },
+                            }
                             // By name: the WGC helper checks it opened the display asked for.
                             ReopenOn::Primary => {
                                 butterpollo_win_graphics::capture::primary_display()
                                     .context("no display is on the desktop")
                                     .and_then(|primary| {
+                                        let primary_kind = apply_amd_rejection(
+                                            &kind,
+                                            &kind,
+                                            amd_rejected_output,
+                                            &primary,
+                                        );
                                         wb::open_capture(
                                             &primary,
-                                            &kind,
+                                            primary_kind,
                                             hdr,
                                             &capture_config,
                                             capture_warnings.clone(),
@@ -645,7 +568,8 @@ impl Media {
                 }
                 let progress = crate::stall_watch::register("capture", &output, None);
                 let mut check_target = Instant::now();
-                let mut target_rev = worker_targets.target_revision();
+                let mut target_watch = worker_targets.watch();
+                let mut target_rev = target_watch.revision(&worker_targets);
                 let mut user_desktop = kind == "wgc"
                     && butterpollo_win_graphics::capture::wgc_desktop_available();
                 let mut on_primary = false;
@@ -659,6 +583,8 @@ impl Media {
                 // in front; clears once the display exits exclusive fullscreen.
                 let mut duplication_tried = false;
                 let mut switched_to_duplication = false;
+                // `(rejected_active_output, warning)` when AMD Direct Capture rejected a surface.
+                let mut amd_fallback_warning: Option<(String, String)> = None;
                 let mut fullscreen_exited_since: Option<Instant> = None;
                 let mut stall = PhysicalWgcStall::default();
                 let mut origin = 0u64;
@@ -670,10 +596,19 @@ impl Media {
                         false,
                     );
                     if Instant::now() >= check_target
-                        || worker_targets.target_revision() != target_rev
+                        || target_watch.revision(&worker_targets) != target_rev
                     {
                         check_target = Instant::now() + Duration::from_millis(100);
-                        let next_rev = worker_targets.target_revision();
+                        worker_targets.prune();
+                        if worker_cursor_policies.prune() {
+                            apply_cursor_policy(
+                                active_capture.as_mut().expect("active capture"),
+                                &worker_cursor_policies,
+                                &mut cursor_policy_rev,
+                                false,
+                            );
+                        }
+                        let next_rev = target_watch.revision(&worker_targets);
                         let next = worker_targets.capture_target();
                         let available = kind == "wgc"
                             && butterpollo_win_graphics::capture::wgc_desktop_available();
@@ -794,6 +729,9 @@ impl Media {
                             let want_duplication = (switched_to_duplication
                                 || stall.switched_to_ddx)
                                 && next.0 == previous_output;
+                            let amd_rejected = amd_fallback_warning
+                                .as_ref()
+                                .map(|(out, _)| out.as_str());
                             let lost = active_capture.take().expect("active capture");
                             progress.mark(crate::stall_watch::Phase::Reopen);
                             let (reopened, reopened_rev);
@@ -804,15 +742,25 @@ impl Media {
                                 reopen_backend_for_output(
                                     &kind,
                                     switched_to_duplication || stall.switched_to_ddx,
+                                    amd_rejected
+                                        .is_some_and(|r| next.0.eq_ignore_ascii_case(r)),
                                     &next.0,
                                     &previous_output,
                                 ),
+                                amd_rejected,
                             ) {
                                 Ok(capture) => capture,
                                 Err(_) if worker_stop.load(Ordering::Acquire) => return Ok(()),
                                 Err(error) => return Err(error),
                             };
                             let capture = active_capture.insert(reopened);
+                            let active_output = worker_active_output.read().unwrap().clone();
+                            if amd_fallback_warning
+                                .as_ref()
+                                .is_some_and(|(r, _)| !active_output.eq_ignore_ascii_case(r))
+                            {
+                                amd_fallback_warning = None;
+                            }
                             if target.0 != previous_output {
                                 switched_to_duplication = false;
                                 duplication_tried = false;
@@ -834,6 +782,11 @@ impl Media {
                                 fullscreen_exited_since = None;
                                 stall.reset_all();
                                 capture_warnings.clear("capture_backend");
+                            } else if capture.backend() == "wgc"
+                                && let Some((_, warning)) = &amd_fallback_warning
+                            {
+                                capture_warnings.set("capture_backend", warning.clone());
+                                stall.on_open();
                             } else {
                                 stall.on_open();
                             }
@@ -848,6 +801,7 @@ impl Media {
                             *worker_backend.lock().unwrap() = capture.backend();
                             last_frame = Instant::now();
                             target_rev = reopened_rev;
+                            let _ = target_watch.refresh(&worker_targets);
                         } else {
                             target_rev = next_rev;
                         }
@@ -887,6 +841,10 @@ impl Media {
                             if desktop_updated || image.origin == publication {
                                 origin = publication;
                             }
+                            // Publish every newest snapshot before the stream loop can
+                            // skip a cursor-only encode: `client_cursor.note_frame` needs
+                            // it. `Latest` coalesces only a redundant wakeup when an
+                            // unclaimed pending cursor-only slot is overwritten.
                             worker.publish_capture(image, captured, focus, desktop_updated)?;
                         }
                         Ok(None) => {
@@ -937,18 +895,33 @@ impl Media {
                                     duplication_tried = true;
                                     tracing::info!(idle_ms = idle.as_millis(), output = %target.0, "an exclusive-fullscreen app is in front and no picture came; capturing the display with Desktop Duplication");
                                     let previous_output = target.0.clone();
+                                    let amd_rejected = amd_fallback_warning
+                                        .as_ref()
+                                        .map(|(out, _)| out.as_str());
                                     let lost = active_capture.take().expect("active capture");
                                     progress.mark(crate::stall_watch::Phase::Reopen);
                                     let reopened;
-                                    (reopened, on_primary, target, target_rev) =
-                                        match reopen(lost, &target, &previous_output, "ddx") {
-                                            Ok(capture) => capture,
-                                            Err(_) if worker_stop.load(Ordering::Acquire) => {
-                                                return Ok(());
-                                            }
-                                            Err(error) => return Err(error),
-                                        };
+                                    (reopened, on_primary, target, target_rev) = match reopen(
+                                        lost,
+                                        &target,
+                                        &previous_output,
+                                        "ddx",
+                                        amd_rejected,
+                                    ) {
+                                        Ok(capture) => capture,
+                                        Err(_) if worker_stop.load(Ordering::Acquire) => {
+                                            return Ok(());
+                                        }
+                                        Err(error) => return Err(error),
+                                    };
                                     let capture = active_capture.insert(reopened);
+                                    let active_output =
+                                        worker_active_output.read().unwrap().clone();
+                                    if amd_fallback_warning.as_ref().is_some_and(|(r, _)| {
+                                        !active_output.eq_ignore_ascii_case(r)
+                                    }) {
+                                        amd_fallback_warning = None;
+                                    }
                                     if target.0 != previous_output {
                                         switched_to_duplication = false;
                                         duplication_tried = false;
@@ -960,6 +933,11 @@ impl Media {
                                         fullscreen_exited_since = None;
                                         stall.on_open();
                                         capture_warnings.set("capture_backend", DUPLICATION_WARNING);
+                                    } else if capture.backend() == "wgc"
+                                        && let Some((_, warning)) = &amd_fallback_warning
+                                    {
+                                        capture_warnings.set("capture_backend", warning.clone());
+                                        stall.on_open();
                                     } else {
                                         stall.on_open();
                                     }
@@ -1018,18 +996,33 @@ impl Media {
                                     PhysicalWgcRecovery::None => unreachable!(),
                                 };
                                 let previous_output = target.0.clone();
+                                let amd_rejected = amd_fallback_warning
+                                    .as_ref()
+                                    .map(|(out, _)| out.as_str());
                                 let lost = active_capture.take().expect("active capture");
                                 progress.mark(crate::stall_watch::Phase::Reopen);
                                 let reopened;
-                                (reopened, on_primary, target, target_rev) =
-                                    match reopen(lost, &target, &previous_output, chosen) {
-                                        Ok(capture) => capture,
-                                        Err(_) if worker_stop.load(Ordering::Acquire) => {
-                                            return Ok(());
-                                        }
-                                        Err(error) => return Err(error),
-                                    };
+                                (reopened, on_primary, target, target_rev) = match reopen(
+                                    lost,
+                                    &target,
+                                    &previous_output,
+                                    chosen,
+                                    amd_rejected,
+                                ) {
+                                    Ok(capture) => capture,
+                                    Err(_) if worker_stop.load(Ordering::Acquire) => {
+                                        return Ok(());
+                                    }
+                                    Err(error) => return Err(error),
+                                };
                                 let capture = active_capture.insert(reopened);
+                                let active_output = worker_active_output.read().unwrap().clone();
+                                if amd_fallback_warning
+                                    .as_ref()
+                                    .is_some_and(|(r, _)| !active_output.eq_ignore_ascii_case(r))
+                                {
+                                    amd_fallback_warning = None;
+                                }
                                 if target.0 != previous_output {
                                     switched_to_duplication = false;
                                     duplication_tried = false;
@@ -1043,6 +1036,11 @@ impl Media {
                                     stall.on_open();
                                     capture_warnings
                                         .set("capture_backend", PHYSICAL_WGC_DUPLICATION_WARNING);
+                                } else if capture.backend() == "wgc"
+                                    && let Some((_, warning)) = &amd_fallback_warning
+                                {
+                                    capture_warnings.set("capture_backend", warning.clone());
+                                    stall.on_open();
                                 } else {
                                     stall.on_open();
                                 }
@@ -1059,7 +1057,23 @@ impl Media {
                                 continue;
                             }
                             let capture = active_capture.as_ref().expect("active capture");
-                            let interval = capture.wait_interval(last_frame.elapsed(), poll_interval);
+                            // Backends with a frame signal back off on their
+                            // own (`wait_interval`); the rest (Desktop
+                            // Duplication, AMD Direct) poll nonblocking by
+                            // design, so mirror the same idle backoff here,
+                            // capped at 1 ms: the 500 µs poll while a frame is
+                            // recent, then a 1 ms recheck once the source has
+                            // been idle 100 ms, instead of waking 2000 times a
+                            // second on a static desktop forever or holding a
+                            // new frame back up to 10 ms.
+                            let interval = if capture.frame_signal().is_some() {
+                                capture.wait_interval(last_frame.elapsed(), poll_interval)
+                            } else {
+                                butterpollo_media_policy::capture_policy::polling_wait_interval(
+                                    last_frame.elapsed(),
+                                    poll_interval,
+                                )
+                            };
                             let now = Instant::now();
                             let deadline = now + interval;
                             let until = capture
@@ -1103,6 +1117,23 @@ impl Media {
                             if let Some(loss) = DeviceLost::from_error(&e) {
                                 worker.device_lost(loss, &capture_warnings, Instant::now())?;
                                 worker.take_device_restart()?;
+                            } else if e
+                                .downcast_ref::<butterpollo_win_graphics::capture::UnsupportedSurfaceFormat>()
+                                .is_some()
+                                && active_capture
+                                    .as_ref()
+                                    .is_some_and(|c| c.backend() == "amd")
+                            {
+                                let active_output = worker_active_output.read().unwrap().clone();
+                                let warning = format!(
+                                    "Capturing with Windows Graphics Capture: {e}. Choose another capture method or enable HDR."
+                                );
+                                tracing::warn!(
+                                    output = %active_output,
+                                    error = %format!("{e:#}"),
+                                    "AMD Direct Capture delivered an unsupported surface format; falling back to WGC"
+                                );
+                                amd_fallback_warning = Some((active_output, warning));
                             } else {
                                 capture_warnings.set("capture_recovery", format!("Capture interrupted ({e:#}); reopening capture, with a frozen picture until frames resume. If this repeats, keep the display mode stable and check the WGC helper and graphics driver."));
                             }
@@ -1135,6 +1166,9 @@ impl Media {
                                 }
                             }
                             let previous_output = target.0.clone();
+                            let amd_rejected = amd_fallback_warning
+                                .as_ref()
+                                .map(|(out, _)| out.as_str());
                             let lost = active_capture.take().expect("active capture");
                             progress.mark(crate::stall_watch::Phase::Reopen);
                             let reopened;
@@ -1142,13 +1176,26 @@ impl Media {
                                 lost,
                                 &target,
                                 &previous_output,
-                                reopen_backend(&kind, switched_to_duplication || stall.switched_to_ddx),
+                                reopen_backend(
+                                    &kind,
+                                    switched_to_duplication || stall.switched_to_ddx,
+                                    amd_rejected
+                                        .is_some_and(|r| target.0.eq_ignore_ascii_case(r)),
+                                ),
+                                amd_rejected,
                             ) {
                                 Ok(capture) => capture,
                                 Err(_) if worker_stop.load(Ordering::Acquire) => return Ok(()),
                                 Err(error) => return Err(error),
                             };
                             let capture = active_capture.insert(reopened);
+                            let active_output = worker_active_output.read().unwrap().clone();
+                            if amd_fallback_warning
+                                .as_ref()
+                                .is_some_and(|(r, _)| !active_output.eq_ignore_ascii_case(r))
+                            {
+                                amd_fallback_warning = None;
+                            }
                             if target.0 != previous_output {
                                 switched_to_duplication = false;
                                 duplication_tried = false;
@@ -1172,6 +1219,11 @@ impl Media {
                                 fullscreen_exited_since = None;
                                 stall.reset_all();
                                 capture_warnings.clear("capture_backend");
+                            } else if capture.backend() == "wgc"
+                                && let Some((_, warning)) = &amd_fallback_warning
+                            {
+                                capture_warnings.set("capture_backend", warning.clone());
+                                stall.on_open();
                             } else {
                                 stall.on_open();
                             }
@@ -1225,327 +1277,17 @@ impl Media {
             .and_then(|res| res.map_err(|e| anyhow::anyhow!(e)))
         {
             drop(latest);
+            flight.fail(&error);
             return Err(error);
         }
-        let existing = {
-            let mut captures = self.captures.lock().unwrap();
-            captures.retain(|_, source| source.strong_count() > 0);
-            if let Some(existing) = captures.get(&key).and_then(Weak::upgrade)
-                && existing.check().is_ok()
-            {
-                Some(existing)
-            } else {
-                captures.insert(key, Arc::downgrade(&latest));
-                None
-            }
-        };
-        if let Some(existing) = existing {
-            drop(latest);
-            existing.attach_target(&prepared);
-            return Ok(existing);
-        }
-        Ok(latest)
+        Ok(flight.complete(
+            &self.captures,
+            latest,
+            |source| source.check().is_ok(),
+            |source| source.attach_target(&prepared),
+        ))
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A lost capture whose drop the test can see.
-    #[derive(Debug)]
-    struct Capture(Arc<AtomicBool>);
-    impl Drop for Capture {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::Release);
-        }
-    }
-
-    #[test]
-    fn a_lost_capture_drops_only_after_its_consumers_released_it() -> Result<()> {
-        let alive = Arc::new(AtomicBool::new(true));
-        let checked = std::cell::Cell::new(0u32);
-        let probe = alive.clone();
-        let kept = keep_until_consumers_released(
-            Capture(alive.clone()),
-            || {
-                checked.set(checked.get() + 1);
-                Ok(checked.get() > 2)
-            },
-            || {
-                assert!(
-                    probe.load(Ordering::Acquire),
-                    "the lost capture dropped before a consumer released its frames"
-                );
-                Ok(())
-            },
-            || false,
-            || {},
-            Instant::now() + Duration::from_secs(5),
-        )
-        .expect("the capture is kept until its consumers released it");
-        assert_eq!(checked.get(), 3);
-        assert!(alive.load(Ordering::Acquire));
-        drop(kept);
-        assert!(!alive.load(Ordering::Acquire));
-        Ok(())
-    }
-
-    /// A failed recovery keeps its capture alive until the consumer that holds
-    /// its lent texture releases it, then drops it.
-    fn failure_keeps_capture_until_release(failure: (Capture, anyhow::Error), expected: &str) {
-        let (capture, error) = failure;
-        assert!(error.to_string().contains(expected), "{error}");
-        let alive = capture.0.clone();
-        assert!(
-            alive.load(Ordering::Acquire),
-            "the capture dropped on the failed recovery"
-        );
-        let calls = std::cell::Cell::new(0u32);
-        let probe = alive.clone();
-        release_deferred_capture(
-            || {
-                calls.set(calls.get() + 1);
-                assert!(
-                    probe.load(Ordering::Acquire),
-                    "the capture dropped before its consumer released it"
-                );
-                calls.get() > 1
-            },
-            Some(capture),
-        );
-        assert!(
-            !alive.load(Ordering::Acquire),
-            "the capture stayed after its consumer released it"
-        );
-    }
-
-    #[test]
-    fn a_lost_capture_stays_alive_on_every_failed_recovery_path_until_consumers_release() {
-        let stopped = keep_until_consumers_released(
-            Capture(Arc::new(AtomicBool::new(true))),
-            || Ok(false),
-            || Ok(()),
-            || true,
-            || {},
-            Instant::now() + Duration::from_secs(5),
-        )
-        .unwrap_err();
-        failure_keeps_capture_until_release(stopped, "capture stopped while releasing resources");
-
-        let check_failed = keep_until_consumers_released(
-            Capture(Arc::new(AtomicBool::new(true))),
-            || Ok(false),
-            || -> Result<()> { anyhow::bail!("capture failed") },
-            || false,
-            || {},
-            Instant::now() + Duration::from_secs(5),
-        )
-        .unwrap_err();
-        failure_keeps_capture_until_release(check_failed, "capture failed");
-
-        let released_failed = keep_until_consumers_released(
-            Capture(Arc::new(AtomicBool::new(true))),
-            || -> Result<bool> { anyhow::bail!("acknowledgement failed") },
-            || Ok(()),
-            || false,
-            || {},
-            Instant::now() + Duration::from_secs(5),
-        )
-        .unwrap_err();
-        failure_keeps_capture_until_release(released_failed, "acknowledgement failed");
-
-        let expired = keep_until_consumers_released(
-            Capture(Arc::new(AtomicBool::new(true))),
-            || Ok(false),
-            || Ok(()),
-            || false,
-            || {},
-            Instant::now(),
-        )
-        .unwrap_err();
-        failure_keeps_capture_until_release(expired, "did not release the lost capture device");
-    }
-
-    #[test]
-    fn physical_wgc_stall_reopens_then_falls_back_to_ddx_without_disrupting_active_or_window_streams()
-     {
-        let mut stall = PhysicalWgcStall::default();
-        // Window capture, non-WGC backends, and sessions where >= 3 frames have flowed never trigger.
-        assert_eq!(
-            stall.on_empty_poll(Duration::from_secs(5), false, "wgc", true),
-            (None, PhysicalWgcRecovery::None)
-        );
-        assert_eq!(
-            stall.on_empty_poll(Duration::from_secs(5), true, "ddx", true),
-            (None, PhysicalWgcRecovery::None)
-        );
-
-        // Deliver 2 frames then stall (Laptop 780M OLED CreateForMonitor behavior).
-        stall.on_frame();
-        stall.on_frame();
-        assert_eq!(
-            stall.on_empty_poll(Duration::from_millis(400), true, "wgc", true),
-            (None, PhysicalWgcRecovery::None)
-        );
-        let (diag, recovery) = stall.on_empty_poll(Duration::from_millis(500), true, "wgc", true);
-        assert_eq!(
-            diag,
-            Some(PhysicalWgcDiag {
-                frames: 2,
-                empty_polls: 2,
-            })
-        );
-        assert_eq!(recovery, PhysicalWgcRecovery::None);
-
-        // At 2s with <= 2 frames: first recovery attempts clean WGC reopen.
-        let (diag, recovery) = stall.on_empty_poll(PHYSICAL_WGC_STALL, true, "wgc", true);
-        assert!(diag.is_some());
-        assert_eq!(recovery, PhysicalWgcRecovery::ReopenWgc);
-
-        // After reopen, if still <= 2 frames for >= 2s under automatic capture: fallback to DDX.
-        stall.on_open();
-        stall.on_frame();
-        let (_, recovery) = stall.on_empty_poll(PHYSICAL_WGC_STALL, true, "wgc", true);
-        assert_eq!(recovery, PhysicalWgcRecovery::FallbackDdx);
-
-        // Once DDX fallback has been tried (or DDX wasn't viable and WGC remained), no loop.
-        stall.on_open();
-        let (diag, recovery) = stall.on_empty_poll(PHYSICAL_WGC_STALL, true, "wgc", true);
-        assert_eq!((diag, recovery), (None, PhysicalWgcRecovery::None));
-
-        // Explicit `capture = wgc` (`automatic = false`) reopens once but never switches to DDX.
-        let mut explicit = PhysicalWgcStall::default();
-        explicit.on_frame();
-        assert_eq!(
-            explicit
-                .on_empty_poll(PHYSICAL_WGC_STALL, true, "wgc", false)
-                .1,
-            PhysicalWgcRecovery::ReopenWgc
-        );
-        explicit.on_open();
-        explicit.on_frame();
-        assert_eq!(
-            explicit.on_empty_poll(PHYSICAL_WGC_STALL, true, "wgc", false),
-            (None, PhysicalWgcRecovery::None)
-        );
-
-        // Once 3+ frames flow, static-screen idle (hours of zero damage) never triggers recovery.
-        let mut flowing = PhysicalWgcStall::default();
-        flowing.on_frame();
-        flowing.on_frame();
-        flowing.on_frame();
-        assert_eq!(
-            flowing.on_empty_poll(Duration::from_secs(3600), true, "wgc", true),
-            (None, PhysicalWgcRecovery::None)
-        );
-    }
-
-    #[test]
-    fn apply_cursor_policy_reapplies_unchanged_revision_when_forced_after_reopen() {
-        #[derive(Debug, PartialEq, Eq)]
-        struct FakeCapture {
-            wgc_cursor_capture: bool,
-            idd_hardware_cursor: bool,
-        }
-        impl CursorPolicyTarget for FakeCapture {
-            fn set_cursor_capture(&mut self, enabled: bool) -> Result<()> {
-                self.wgc_cursor_capture = enabled;
-                Ok(())
-            }
-            fn set_hardware_cursor(&mut self, enabled: bool) {
-                self.idd_hardware_cursor = enabled;
-            }
-        }
-
-        let latest = Latest::new();
-        let consumer = latest.subscribe(Weak::new()).unwrap();
-        let tracker = CursorPolicyTracker::default();
-        tracker.update(
-            &consumer,
-            state::CursorPolicy {
-                idd_hardware_cursor: false,
-                wgc_cursor_capture: true,
-            },
-        );
-
-        let mut last_rev = 0u64;
-        let mut initial = FakeCapture {
-            wgc_cursor_capture: false,
-            idd_hardware_cursor: true,
-        };
-        apply_cursor_policy(&mut initial, &tracker, &mut last_rev, true);
-        assert_eq!(last_rev, 1);
-        assert_eq!(
-            initial,
-            FakeCapture {
-                wgc_cursor_capture: true,
-                idd_hardware_cursor: false,
-            }
-        );
-
-        // Simulate reopen / in-place switch: a fresh Capture starts from static config defaults
-        // while `CursorPolicyTracker` revision has not changed.
-        let mut reopened = FakeCapture {
-            wgc_cursor_capture: false,
-            idd_hardware_cursor: true,
-        };
-        apply_cursor_policy(&mut reopened, &tracker, &mut last_rev, false);
-        assert_eq!(
-            reopened,
-            FakeCapture {
-                wgc_cursor_capture: false,
-                idd_hardware_cursor: true,
-            },
-            "non-forced poll skips unchanged revision"
-        );
-
-        apply_cursor_policy(&mut reopened, &tracker, &mut last_rev, true);
-        assert_eq!(
-            reopened,
-            FakeCapture {
-                wgc_cursor_capture: true,
-                idd_hardware_cursor: false,
-            },
-            "forced apply after reopen must re-apply unchanged revision"
-        );
-    }
-
-    #[test]
-    fn every_set_claim_grid_in_capture_worker_reapplies_cursor_policy() {
-        let source = include_str!("capture_worker.rs").replace("\r\n", "\n");
-        let prod = &source[..source
-            .find("#[cfg(test)]")
-            .expect("capture_worker.rs test module")];
-        assert_eq!(
-            prod.matches("let mut cursor_policy_rev = 0u64;").count(),
-            1,
-            "cursor_policy_rev must be declared once without inner loop shadowing"
-        );
-        let needle = "capture.set_claim_grid(worker_grid.clone());";
-        let mut start = 0usize;
-        let mut count = 0usize;
-        while let Some(offset) = prod[start..].find(needle) {
-            count += 1;
-            let after = &prod[start + offset + needle.len()..];
-            let compact: String = after
-                .chars()
-                .filter(|c| !c.is_whitespace())
-                .take(100)
-                .collect();
-            assert!(
-                compact.starts_with(
-                    "apply_cursor_policy(capture,&worker_cursor_policies,&mutcursor_policy_rev,true,);"
-                ) || compact.starts_with(
-                    "apply_cursor_policy(capture,&worker_cursor_policies,&mutcursor_policy_rev,true);"
-                ),
-                "set_claim_grid site #{count} must immediately call apply_cursor_policy(..., true), found: {compact}"
-            );
-            start += offset + needle.len();
-        }
-        assert_eq!(
-            count, 6,
-            "expected initial open + 5 reopen/switch set_claim_grid sites"
-        );
-    }
-}
+mod tests;

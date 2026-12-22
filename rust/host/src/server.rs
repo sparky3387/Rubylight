@@ -3,9 +3,9 @@ use crate::service_tasks;
 use anyhow::{Context, Result};
 use butterpollo_stream::{
     dsu, game_files, game_settings, host_warnings, internet_play, invites, library, logging,
-    multiclient, network, nvhttp, nvidia_component, radeon_session, remote_display, rtsp_server,
-    runtime, session_end, state, steamgriddb, stream, tls, webrtc_bridge::WebRtcWebService,
-    win_bridge,
+    mcp_bridge, multiclient, network, nvhttp, nvidia_component, radeon_session, remote_display,
+    rtsp_server, runtime, session_end, state, steamgriddb, stream, tls,
+    webrtc_bridge::WebRtcWebService, win_bridge,
 };
 use butterpollo_web::{native_api, web};
 use butterpollo_webrtc::WebRtcRuntime;
@@ -24,9 +24,91 @@ fn log_encoder_gpu_check() {
         Ok(()) => {}
         // No driver may only mean the GPU is not up yet, as at boot.
         Err(refusal @ Refusal::NoGpu) => {
-            tracing::warn!(%refusal, "no graphics adapter yet; streams wait for an AMD or NVIDIA GPU");
+            tracing::warn!(%refusal, "no graphics adapter yet; streams wait for an AMD, NVIDIA or Intel GPU");
         }
-        Err(refusal) => tracing::error!(%refusal, "this PC cannot stream; no AMD or NVIDIA GPU"),
+        Err(refusal) => {
+            tracing::error!(%refusal, "this PC cannot stream; no AMD, NVIDIA or Intel GPU");
+        }
+    }
+}
+
+enum StartupSink {
+    Buffer(Vec<u8>),
+    Live(tracing_appender::non_blocking::NonBlocking),
+}
+
+const STARTUP_LOG_BUFFER_MAX: usize = 1024 * 1024;
+
+#[derive(Clone)]
+struct StartupWriter(Arc<std::sync::Mutex<StartupSink>>);
+
+struct StartupWriterGuard(Arc<std::sync::Mutex<StartupSink>>);
+
+impl StartupWriter {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(StartupSink::Buffer(
+            Vec::new(),
+        ))))
+    }
+
+    fn attach(
+        &self,
+        shared_log: &SharedLogFile,
+        writer: tracing_appender::non_blocking::NonBlocking,
+    ) {
+        let mut sink = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let StartupSink::Buffer(buffered) = &*sink
+            && !buffered.is_empty()
+        {
+            use std::io::Write;
+            let mut file = shared_log
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = file.write_all(buffered);
+            let _ = file.flush();
+        }
+        *sink = StartupSink::Live(writer);
+    }
+}
+
+impl std::io::Write for StartupWriterGuard {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut sink = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *sink {
+            StartupSink::Buffer(pending) => {
+                let room = STARTUP_LOG_BUFFER_MAX.saturating_sub(pending.len());
+                let take = buf.len().min(room);
+                pending.extend_from_slice(&buf[..take]);
+                Ok(buf.len())
+            }
+            StartupSink::Live(writer) => writer.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut sink = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *sink {
+            StartupSink::Buffer(_) => Ok(()),
+            StartupSink::Live(writer) => writer.flush(),
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for StartupWriter {
+    type Writer = StartupWriterGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        StartupWriterGuard(self.0.clone())
     }
 }
 
@@ -146,6 +228,55 @@ fn install_panic_hook(log: SharedLogFile) {
     }));
 }
 
+/// Host warning code for a service give-up episode
+/// (`butterpollo_stream::host_warnings` codes live alongside this pattern).
+const SERVICE_RESTART_LIMIT: &str = "service_restart_limit";
+/// The supervisor's restart-limit marker file in the profile directory; the
+/// name must match `restart_limit_marker` in the service's `supervisor.rs`
+/// exactly (the service writes it in this host's `--config-dir`).
+const SERVICE_RESTART_LIMIT_MARKER: &str = "service-restart-limit.json";
+
+/// The restart-limit marker at startup, if the service gave up restarting
+/// this host in an earlier episode: its path and body, still on disk. The
+/// caller surfaces it first and deletes it after (see
+/// [`surface_service_restart_limit`]), so it shows once per episode. An
+/// unreadable marker still surfaces, with an empty body.
+fn read_restart_limit_marker(directory: &std::path::Path) -> Option<(PathBuf, String)> {
+    let marker = directory.join(SERVICE_RESTART_LIMIT_MARKER);
+    if !marker.is_file() {
+        return None;
+    }
+    let body = std::fs::read_to_string(&marker).unwrap_or_default();
+    Some((marker, body))
+}
+
+fn delete_restart_limit_marker(marker: &std::path::Path) {
+    if let Err(error) = std::fs::remove_file(marker) {
+        // It surfaces again at the next start; say why in the log.
+        tracing::warn!(%error, "the restart-limit marker could not be deleted; it will be shown again at the next start");
+    }
+}
+
+/// Surface a previous service give-up episode (the marker the supervisor
+/// wrote when it stopped restarting the host) as a host warning, then
+/// delete the marker so it shows once. Only restarting the service (or
+/// Windows) revives hosting after a give-up.
+fn surface_service_restart_limit(h: &state::Shared) {
+    let Some((marker, body)) = read_restart_limit_marker(&h.directory) else {
+        return;
+    };
+    tracing::error!(
+        marker = %marker.display(),
+        marker_body = %body.trim(),
+        "the service gave up restarting the host after repeated failures; hosting stopped until the service is restarted"
+    );
+    h.warnings.set(
+        SERVICE_RESTART_LIMIT,
+        "Rubylight stopped hosting: the service gave up restarting the host after repeated failures. Restart the Rubylight service in Windows Services (or restart Windows) to host again; the host log has the details.",
+    );
+    delete_restart_limit_marker(&marker);
+}
+
 enum ExitAction {
     Return,
     Exit(i32),
@@ -159,6 +290,35 @@ pub(crate) async fn run(args: crate::cli::Args, assets: PathBuf) -> Result<()> {
         Some(directory) => directory.clone(),
         None => butterpollo_session::paths::portable_profile()?,
     };
+    if let Some(dir) = &args.timing_record {
+        let resolved = if dir == std::path::Path::new("@parent") {
+            directory.parent().unwrap_or(&directory).join("record")
+        } else {
+            dir.clone()
+        };
+        butterpollo_stream::timing_record::set_directory(resolved);
+    }
+    let startup_writer = StartupWriter::new();
+    {
+        use tracing_subscriber::prelude::*;
+        // Initialize tracing before `Host::load` so startup diagnostics are
+        // buffered until the configured log file is opened and attached.
+        // The service host has no console; formatting every event a second
+        // time for a stdout nobody reads is wasted work.
+        let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
+        tracing_subscriber::registry()
+            .with(logging::layer_with_override(
+                "info",
+                args.rust_log.as_deref(),
+            ))
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_writer(startup_writer.clone())
+                    .with_ansi(false),
+            )
+            .with(terminal.then(tracing_subscriber::fmt::layer))
+            .init();
+    }
     let h = state::Host::load(directory, assets, args.port)?;
     butterpollo_stream::dvr_store::recover_at_start(&h);
     // Crash reporting must not keep the host from starting, e.g. when the
@@ -204,19 +364,8 @@ pub(crate) async fn run(args: crate::cli::Args, assets: PathBuf) -> Result<()> {
         .buffered_lines_limit(8192)
         .lossy(true)
         .finish(shared_log.clone());
-    use tracing_subscriber::prelude::*;
-    // The service host has no console; formatting every event a second time
-    // for a stdout nobody reads is wasted work.
-    let terminal = std::io::IsTerminal::is_terminal(&std::io::stdout());
-    tracing_subscriber::registry()
-        .with(logging::layer(log_level))
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_writer(writer)
-                .with_ansi(false),
-        )
-        .with(terminal.then(tracing_subscriber::fmt::layer))
-        .init();
+    startup_writer.attach(&shared_log, writer);
+    logging::apply(log_level);
     install_panic_hook(shared_log);
     let action = match run_logged(
         &args,
@@ -277,6 +426,8 @@ async fn run_logged(
             "display settings from an interrupted stream were not all restored"
         );
     }
+    // A service give-up episode from an earlier run shows once here.
+    surface_service_restart_limit(&h);
     // Games a host that stopped mid-suspend left frozen run again first.
     crate::suspend_recovery::at_start(&h.directory);
     // Once logging runs: an unreadable file says so.
@@ -462,6 +613,66 @@ async fn run_logged(
     };
     // None when the setting is off or the port is taken; the console says which.
     let webrtc = butterpollo_webrtc::server::start(h.clone(), bind, Some(media.clone()));
+    butterpollo_stream::workstation::services::start(
+        &h,
+        bind,
+        Arc::new(butterpollo_webrtc::workstation::Peers::new(bind)),
+    );
+    // Start the local MCP bridge when opted in via CLI flags or host config,
+    // and track config_version so guard settings apply live without restart.
+    let mcp_watcher = {
+        use butterpollo_session::config_ext::ConfigExt;
+        let read_guard_cfg = |host: &state::Shared, force_control: bool| {
+            let mut cfg = host.config.read().unwrap().mcp_guard_config();
+            if force_control {
+                cfg.enabled = true;
+            }
+            cfg
+        };
+        let force_start = args.enable_mcp_bridge || args.mcp_allow_control || args.mcp_allow_dev;
+        let force_control = args.mcp_allow_control;
+        let allow_dev = args.mcp_allow_dev;
+        let endpoint_override = args.mcp_socket.clone();
+        let initial_cfg = read_guard_cfg(&h, force_control);
+        if (force_start || initial_cfg.enabled)
+            && let Err(err) = mcp_bridge::StreamMcpBridge::start_server(
+                h.clone(),
+                initial_cfg,
+                allow_dev,
+                endpoint_override.clone(),
+            )
+        {
+            tracing::error!(%err, "host MCP bridge failed to start");
+        }
+        let host_watch = h.clone();
+        let mut last_ver = h.config_version.load(Ordering::Acquire);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if host_watch.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let ver = host_watch.config_version.load(Ordering::Acquire);
+                if ver == last_ver {
+                    continue;
+                }
+                last_ver = ver;
+                let next_cfg = read_guard_cfg(&host_watch, force_control);
+                if let Some(bridge) = mcp_bridge::active_bridge(&host_watch) {
+                    let _ = bridge.update_config(next_cfg);
+                } else if next_cfg.enabled
+                    && let Err(err) = mcp_bridge::StreamMcpBridge::start_server(
+                        host_watch.clone(),
+                        next_cfg,
+                        allow_dev,
+                        endpoint_override.clone(),
+                    )
+                {
+                    tracing::error!(%err, "host MCP bridge failed to start after config update");
+                }
+            }
+        })
+    };
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         web_port = ports.web,
@@ -586,6 +797,20 @@ async fn run_logged(
         port_forward.stop();
     }
     // Nothing waits on a monitor's wake on the way out; the next start puts back what is left.
+    mcp_watcher.abort();
+    if let Some(bridge) = mcp_bridge::remove_bridge(&h) {
+        let _ = within(
+            left(Duration::from_secs(2)),
+            "mcp bridge shutdown",
+            move || {
+                bridge.shutdown();
+            },
+        )
+        .await;
+    }
+    if let Some(work) = h.work_runtime.get() {
+        work.interrupt();
+    }
     butterpollo_win_display::display_arrangement::close_wake_watch();
     let canceled = h.sessions.lock().unwrap().request_stop(None);
     drop(canceled);
@@ -636,7 +861,24 @@ async fn run_logged(
     drop(webrtc);
     guest_listener.abort();
     tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
+    // Bounded drain: a listener task that ignores its abort must not hold
+    // the shutdown past the service's 20 s kill window. What is left is
+    // aborted again when the set drops.
+    let drain_deadline = Instant::now() + left(Duration::from_secs(2));
+    loop {
+        let remaining_time = drain_deadline.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(remaining_time, tasks.join_next()).await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                tracing::warn!(
+                    remaining = tasks.len(),
+                    "host listener tasks had not ended within the shutdown wait"
+                );
+                break;
+            }
+        }
+    }
     // Tunnelled devices are told the host stops; their streams ended above.
     invite_sweep.abort();
     if let Some(internet_play) = internet_play {
@@ -667,6 +909,15 @@ async fn run_logged(
         move || resetting.session_shutdown(),
     )
     .await;
+    // Wait for any USB/IP detach relays woken by `h.usb.disable()` (or started right
+    // before HTTP listeners aborted) to unplug from `usbip-win2` before the Tokio
+    // runtime drops.
+    h.usb.disable();
+    if !h.usb.wait_drained(left(Duration::from_secs(6))).await {
+        tracing::warn!(
+            "USB forwarding devices had not finished detaching when the host's shutdown wait ran out"
+        );
+    }
     // Whatever a session changed goes back before the host exits; the restore thread has had the
     // work since the start of the shutdown. The wait is blocking, so it leaves the async executor.
     // It is shorter than the worker's 150 s limit on one driver call: a restore still stuck
@@ -690,7 +941,21 @@ async fn run_logged(
     if let Some(port_forward) = port_forward {
         port_forward.finish(left(Duration::from_secs(10))).await;
     }
-    drop(tray);
+    if let Some(tray) = tray {
+        // The tray's own drop joins its worker without a bound; run it on
+        // a thread and wait only within the shutdown budget, as the other
+        // shutdown steps do. A tray worker still running then ends with
+        // the host process.
+        if !within(
+            left(Duration::from_secs(2)),
+            "tray at shutdown",
+            move || drop(tray),
+        )
+        .await
+        {
+            tracing::warn!("the tray had not ended when the host's shutdown wait ran out");
+        }
+    }
     drop(session_end_watch);
     let reason = stop_source.or_else(|| h.stop_reason()).unwrap_or("unknown");
     if let Some(code) = session_end::exit_code(supervised, session_ended) {
@@ -766,6 +1031,29 @@ mod shutdown_tests {
     }
 
     #[test]
+    fn the_restart_limit_marker_is_read_then_deleted_so_it_surfaces_once() {
+        let dir = std::env::temp_dir().join(format!(
+            "butterpollo-restart-limit-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            read_restart_limit_marker(&dir).is_none(),
+            "no marker, nothing to surface"
+        );
+        let marker = dir.join(SERVICE_RESTART_LIMIT_MARKER);
+        std::fs::write(&marker, "{\"failures\":5,\"cause\":\"host exit\"}\n").unwrap();
+        let (path, body) = read_restart_limit_marker(&dir).expect("the marker is there");
+        assert_eq!(path, marker);
+        assert!(body.contains("\"failures\":5"), "{body}");
+        assert!(marker.exists(), "still on disk until surfaced and deleted");
+        delete_restart_limit_marker(&marker);
+        assert!(!marker.exists());
+        assert!(read_restart_limit_marker(&dir).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn panic_line_is_written_and_flushed_to_rotating_log() {
         let dir = std::env::temp_dir().join(format!(
             "butterpollo-panic-log-test-{}",
@@ -824,5 +1112,49 @@ mod shutdown_tests {
         assert_eq!(host.stop_reason(), Some("tray_restart"));
         assert!(host.stop.load(Ordering::Acquire));
         assert!(host.restart.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn startup_writer_buffers_early_events_and_flushes_them_before_live_writes() {
+        use std::io::Write;
+        use tracing_subscriber::fmt::MakeWriter;
+
+        let dir = std::env::temp_dir().join(format!(
+            "butterpollo-startup-writer-test-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("butterpollo.log");
+
+        let startup = StartupWriter::new();
+        {
+            let mut w = startup.make_writer();
+            w.write_all(b"early startup line\n").unwrap();
+            w.flush().unwrap();
+        }
+
+        let file = butterpollo_session::logfile::RotatingFile::open_default(&path).unwrap();
+        let shared = SharedLogFile::new(file);
+        let (writer, guard) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+            .buffered_lines_limit(1024)
+            .lossy(false)
+            .finish(shared.clone());
+        startup.attach(&shared, writer);
+        {
+            let mut w = startup.make_writer();
+            w.write_all(b"live line\n").unwrap();
+            w.flush().unwrap();
+        }
+        drop(guard);
+        drop(shared);
+
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let early = contents.find("early startup line").expect(&contents);
+        let live = contents.find("live line").expect(&contents);
+        assert!(
+            early < live,
+            "early line must precede live line: {contents}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

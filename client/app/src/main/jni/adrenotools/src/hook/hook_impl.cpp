@@ -36,10 +36,15 @@ __attribute__((visibility("default"))) void init_gsl(void *alloc, void *alloc64,
 }
 
 // Nightjar: keeps why the custom driver did not load, for the app's notice.
-static void record_custom_driver_error(const char *error) {
-    if (hook_params && (hook_params->featureFlags & ADRENOTOOLS_DRIVER_CUSTOM) && hook_params->customDriverError &&
-        hook_params->customDriverErrorSize)
-        snprintf(hook_params->customDriverError, hook_params->customDriverErrorSize, "%s", error ? error : "unknown error");
+static void record_custom_driver_error(const char *error, uint32_t state = 3U) {
+    if (hook_params && (hook_params->featureFlags & ADRENOTOOLS_DRIVER_CUSTOM)) {
+        if (hook_params->customDriverError && hook_params->customDriverErrorSize) {
+            snprintf(hook_params->customDriverError, hook_params->customDriverErrorSize, "%s", error ? error : "unknown error");
+        }
+        if (hook_params->customDriverLoaded) {
+            __atomic_store_n(hook_params->customDriverLoaded, state, __ATOMIC_RELEASE);
+        }
+    }
 }
 
 __attribute__((visibility("default"))) void *hook_android_dlopen_ext(const char *filename, int flags, const android_dlextinfo *extinfo) {
@@ -152,10 +157,8 @@ __attribute__((visibility("default"))) void *hook_android_dlopen_ext(const char 
         // it the loader quietly uses a stub with no GPUs, so name the wrong build here instead.
         if (!dlsym(handle, "HMI")) {
             LOGI("hook_android_dlopen_ext: hook failed: custom driver has no HMI symbol!");
-            record_custom_driver_error("the library has no HMI symbol, so it is not built as an Android Vulkan driver");
+            record_custom_driver_error("the library has no HMI symbol, so it is not built as an Android Vulkan driver", 2U);
             dlclose(handle);
-            if (hook_params->customDriverLoaded)
-                __atomic_store_n(hook_params->customDriverLoaded, 2U, __ATOMIC_RELEASE);
             return fallback();
         }
 

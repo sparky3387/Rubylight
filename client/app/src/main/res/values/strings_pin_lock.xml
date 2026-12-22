@@ -25,14 +25,15 @@
     <string name="pin_pcs_none_off">No PCs selected; lock turned off.</string>
     <string name="pin_grace_title">Ask again after</string>
     <string name="pin_grace_always">Every time Nightjar is left</string>
-    <string name="pin_grace_minutes">%d minutes</string>
+    <plurals name="pin_grace_minutes">
+        <item quantity="one">%d minute</item>
+        <item quantity="other">%d minutes</item>
+    </plurals>
     <string name="pin_grace_hour">1 hour</string>
     <string name="pin_remove_title">Remove the PIN?</string>
     <string name="pin_remove_message">Nightjar will stop asking for a PIN.</string>
     <string name="pin_footer">If you forget the PIN, the only way to reset it is to clear Nightjar’s app data in Android’s settings. That also removes your paired PCs, so you have to pair them again.</string>
-    <string name="pin_saved">PIN saved</string>
     <string name="pin_save_failed">Could not save the PIN. Try again.</string>
-    <string name="pin_removed">PIN removed</string>
 
     <!-- The PIN screen -->
     <string name="pin_title_app">Nightjar is locked</string>
@@ -56,4 +57,9 @@
     <string name="pin_key_delete">Delete</string>
     <string name="pin_key_confirm">Confirm</string>
     <string name="pin_dots_description">%1$d of %2$d digits entered</string>
+    <string name="pin_hint">Up and Down choose a row. Left, Select and Right press its keys.</string>
+    <string name="pin_row_1">Row 1: 1, 2, 3</string>
+    <string name="pin_row_2">Row 2: 4, 5, 6</string>
+    <string name="pin_row_3">Row 3: 7, 8, 9</string>
+    <string name="pin_row_4">Row 4: Delete, 0, Confirm</string>
 </resources>

@@ -15,17 +15,22 @@ import android.os.Process;
 import android.os.SystemClock;
 
 import com.limelight.LimeLog;
+import com.limelight.R;
+import com.limelight.binding.audio.AndroidAudioRenderer;
 import com.limelight.binding.audio.AudioPassthrough;
 import com.limelight.binding.audio.MicProcessing;
 import com.limelight.binding.audio.MicRoute;
 import com.limelight.binding.audio.MicrophoneCapture;
 import com.limelight.binding.audio.MicrophoneStatus;
+import com.limelight.binding.audio.SilentAudioRenderer;
+import com.limelight.nvstream.av.audio.AudioRenderer;
 import com.limelight.nvstream.http.NvApp;
 import com.limelight.nvstream.jni.MoonBridge;
 import com.limelight.nvstream.jni.NightjarSessionJni;
 import com.limelight.preferences.PreferenceConfiguration;
 
 import java.util.Collection;
+import java.util.function.IntUnaryOperator;
 
 final class NvConnectionAudio {
     private static final int RECORD_AUDIO_CHECK = 0;
@@ -159,22 +164,39 @@ final class NvConnectionAudio {
                 conn.micMuted);
     }
 
+    static void notifyMicrophoneStateChanged(NvConnection conn) {
+        Runnable listener = conn.micStateListener;
+        if (listener != null) listener.run();
+    }
+
+    private static boolean sameControllerMicState(
+            NvConnection.ControllerMicrophoneState a, NvConnection.ControllerMicrophoneState b) {
+        if (a == b) return true;
+        if (a == null || b == null) return false;
+        return a.allowed == b.allowed && a.ready == b.ready && a.hostMuted == b.hostMuted;
+    }
+
     static void updateControllerMicrophone(
             NvConnection conn, Object owner, NvConnection.ControllerMicrophoneState state) {
         if (owner == null) return;
         MicrophoneCapture previousCapture = null;
         boolean fallback;
+        boolean changed;
         synchronized (conn) {
             if (!conn.canSendControllerInput()) state = null;
             NvConnection.ControllerMicrophoneState previous = conn.controllerMicrophones.get(owner);
+            boolean hostMutedChanged = false;
             if (state == null && previous != null && previous.hostMuted) {
+                hostMutedChanged = !conn.micMuted;
                 conn.micMuted = true;
             }
             if (state == null) conn.controllerMicrophones.remove(owner);
             else conn.controllerMicrophones.put(owner, state);
+            changed = hostMutedChanged || !sameControllerMicState(previous, state);
             if (controllerMicrophoneOwnsRoute(conn)) {
                 previousCapture = conn.microphone;
                 conn.microphone = null;
+                if (previousCapture != null) changed = true;
             }
             fallback =
                     !controllerMicrophoneOwnsRoute(conn)
@@ -184,6 +206,7 @@ final class NvConnectionAudio {
         }
         if (previousCapture != null) previousCapture.stop();
         if (fallback) startMicrophone(conn, true);
+        if (changed) notifyMicrophoneStateChanged(conn);
     }
 
     static void startMicrophone(NvConnection conn, boolean fallback) {
@@ -207,6 +230,7 @@ final class NvConnectionAudio {
             }
             return;
         }
+        MicrophoneCapture started = null;
         synchronized (conn) {
             if (conn.stopRequested
                     || controllerMicrophoneOwnsRoute(conn)
@@ -214,9 +238,29 @@ final class NvConnectionAudio {
                     || (fallback && (conn.micMuted || !conn.microphoneCapturePermitted()))) {
                 return;
             }
-            conn.microphone = conn.createMicrophoneCapture(conn.micMuted, c -> microphoneFailed(conn, c));
-            conn.microphone.start();
+            started = conn.createMicrophoneCapture(conn.micMuted, c -> microphoneFailed(conn, c));
+            started.setCaptureStartListener(() -> notifyMicrophoneStateChanged(conn));
+            conn.microphone = started;
         }
+        // Start outside synchronized (conn) so captureStartListener never fires under the connection lock.
+        started.start();
+        boolean orphaned;
+        boolean cleared = false;
+        synchronized (conn) {
+            orphaned = conn.microphone != started || conn.stopRequested;
+            if (orphaned && conn.microphone == started) {
+                conn.microphone = null;
+                cleared = true;
+            }
+        }
+        if (orphaned) {
+            started.stop();
+            if (cleared) {
+                notifyMicrophoneStateChanged(conn);
+            }
+            return;
+        }
+        notifyMicrophoneStateChanged(conn);
     }
 
     static MicrophoneCapture createMicrophoneCapture(
@@ -239,6 +283,7 @@ final class NvConnectionAudio {
         conn.micFailed.set(true);
         Runnable listener = conn.micNoticeListener;
         if (listener != null) listener.run();
+        notifyMicrophoneStateChanged(conn);
     }
 
     static void stopMicrophone(NvConnection conn) {
@@ -249,12 +294,41 @@ final class NvConnectionAudio {
         }
         if (capture != null) {
             capture.stop();
+            notifyMicrophoneStateChanged(conn);
         }
     }
 
-    static int audioPassthroughCodecs(boolean enabled, boolean muted, int channels) {
-        if (!enabled || muted) return 0;
-        int codecs = AudioPassthrough.playableCodecs(channels);
+    /** Local to one start, including a resume. A zero mask must also replace the last bridge request. */
+    record Passthrough(int selected, int codecs) {
+        int fallbackMessage(long activeCodec) {
+            if (selected == 0 || activeCodec != MoonBridge.AUDIO_CODEC_OPUS) return 0;
+            return codecs == 0 ? R.string.audio_passthrough_output_fallback : R.string.audio_passthrough_host_fallback;
+        }
+
+        void afterStart(Context context, NvConnectionListener listener) {
+            if (selected == 0) return;
+            long[] stats = new long[MoonBridge.AUDIO_STATS_FIELDS];
+            if (!MoonBridge.getAudioStreamStats(stats)) return;
+            int message = fallbackMessage(stats[MoonBridge.AUDIO_STAT_CODEC]);
+            if (message != 0) {
+                listener.audioPassthroughFallback(context.getString(message, AudioPassthrough.names(selected)));
+            }
+        }
+    }
+
+    static Passthrough passthrough(PreferenceConfiguration prefs, NvApp app, AudioRenderer renderer,
+            int channels, IntUnaryOperator playableCodecs) {
+        // GameConnection selected this renderer after applying PC and game mute overrides.
+        if (!prefs.audioPassthrough || app.getRole() == NvApp.Role.INPUT_ONLY || renderer instanceof SilentAudioRenderer) {
+            return new Passthrough(0, 0);
+        }
+        int selected = prefs.audioPassthroughCodec;
+        int codecs = AudioPassthrough.requestedCodecs(playableCodecs.applyAsInt(channels), selected, channels);
+        if (selected != 0) {
+            if (codecs != 0 && renderer instanceof AndroidAudioRenderer output
+                    && !output.preferredOutputSupports(selected, channels)) codecs = 0;
+            return new Passthrough(selected, codecs);
+        }
         if (codecs != 0) {
             LimeLog.info(
                     "Audio passthrough: the audio output plays "
@@ -264,16 +338,12 @@ final class NvConnectionAudio {
                             + " channels");
         } else if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
             LimeLog.warning("Audio passthrough: needs Android 10 or later; this stream plays Opus");
-            MoonBridge.bridgeClDisplayMessage(
-                    "Audio passthrough needs Android 10 or later. This stream plays Opus.");
         } else {
             LimeLog.warning(
                     "Audio passthrough: the audio output plays no passthrough format with "
                             + channels
                             + " channels; this stream plays Opus");
-            MoonBridge.bridgeClDisplayMessage(
-                    "This audio output plays no passthrough format. This stream plays Opus.");
         }
-        return codecs;
+        return new Passthrough(0, codecs);
     }
 }

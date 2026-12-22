@@ -50,13 +50,16 @@ pub fn show(ctx: &egui::Context, state: &UpdateBannerState) -> Option<UpdateBann
                         return;
                     }
                     ui.label(trf("Nightjar {} is available.", &[&state.version]));
+                    ui.weak(trf("You’re using version {}.", &[&crate::VERSION]));
                     if let Some(failure) = &state.failure_text {
                         ui.colored_label(ui.visuals().error_fg_color, failure);
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if state.can_install
                             && ui
-                                .add_enabled_ui(!state.held, |ui| crate::ui::primary_button(ui, "Update now"))
+                                .add_enabled_ui(!state.held, |ui| {
+                                    crate::ui::primary_button(ui, "Update now")
+                                })
                                 .inner
                                 .clicked()
                         {
@@ -65,11 +68,11 @@ pub fn show(ctx: &egui::Context, state: &UpdateBannerState) -> Option<UpdateBann
                         if crate::ui::quiet_button(ui, "Open download page").clicked() {
                             action = Some(UpdateBannerAction::OpenDownloadPage(state.url.clone()));
                         }
+                    });
+                    ui.horizontal_wrapped(|ui| {
                         if crate::ui::quiet_button(ui, "Not now").clicked() {
                             action = Some(UpdateBannerAction::Close);
                         }
-                    });
-                    ui.horizontal(|ui| {
                         if crate::ui::quiet_button(ui, "Skip this version").clicked() {
                             action = Some(UpdateBannerAction::SkipVersion);
                         }

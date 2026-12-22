@@ -286,6 +286,7 @@ pub fn reach(
             if probe(at) {
                 Ok(at)
             } else {
+                stop_taken(take(host_id));
                 Err(Outcome::Failed(
                     "the PC did not answer over the direct path".into(),
                 ))
@@ -359,10 +360,16 @@ pub fn punch_cancellable(
     if !enabled() || !reply.enabled || reply.secret.is_none() {
         return Err(unreachable(reply, tried, None));
     }
-    tunnel(host_id, reply)
-        .and_then(|tunnel| wait_while(&tunnel, PUNCH_WAIT, &mut cancelled))
-        .map(|ip| SocketAddr::new(ip, reply.ports.http))
-        .map_err(|reason| unreachable(reply, tried, Some(reason)))
+    let tunnel =
+        tunnel(host_id, reply).map_err(|reason| unreachable(reply, tried, Some(reason)))?;
+    match wait_while(&tunnel, PUNCH_WAIT, &mut cancelled) {
+        Ok(ip) => Ok(SocketAddr::new(ip, reply.ports.http)),
+        Err(reason) if reason == "cancelled" || cancelled() => {
+            stop_taken(take(host_id));
+            Err("cancelled".into())
+        }
+        Err(reason) => Err(unreachable(reply, tried, Some(reason))),
+    }
 }
 
 /// One JSON request in, one JSON answer out, for Android's `com.limelight.computers.InternetPlay`
@@ -712,5 +719,30 @@ mod tests {
 
         stop(host_id);
         assert!(!t2.is_active());
+    }
+
+    #[test]
+    fn punch_cancellable_returns_cancelled_directly_and_stops_tunnel() {
+        let _guard = test_lock_enabled(true);
+        let host_id = "test-cancel-stops-tunnel";
+        stop(host_id);
+        let mut info = InternetPlay::parse(REPLY).unwrap();
+        info.secret = Some([0x33; 32]);
+        let start_offline = |mut cfg: ClientConfig| {
+            cfg.stun_servers.clear();
+            cfg.bootstrap.clear();
+            ClientTunnel::start(cfg)
+        };
+        let t = tunnel_with(host_id, &info, start_offline).expect("tunnel started");
+        assert!(active(host_id));
+        let mut checks = 0;
+        let err = punch_cancellable(host_id, &info, Tried::default(), || {
+            checks += 1;
+            checks >= 2
+        })
+        .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert!(!active(host_id));
+        assert!(!t.is_active());
     }
 }

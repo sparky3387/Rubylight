@@ -492,7 +492,7 @@ fn a_lease_ending_clears_what_it_followed() {
     }
     let lease = Lease {
         arrangement: Arrangement::Extended,
-        target: Mutex::new("a".to_owned()),
+        target: Arc::new(Mutex::new("a".to_owned())),
         repair_failure: None,
         remains: Mutex::default(),
         after_cut: true,

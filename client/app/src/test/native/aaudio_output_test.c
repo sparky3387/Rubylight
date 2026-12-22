@@ -4,7 +4,7 @@
 #include <stdio.h>
 
 static int hardwareFrames = 384;
-static jint stats[13];
+static jint stats[14];
 static int concealCalls, concealResult = -1;
 
 static int32_t burst(AAudioStream* stream) { (void)stream; return 192; }
@@ -19,7 +19,7 @@ static int32_t setSize(AAudioStream* stream, int32_t frames) {
 }
 static jintArray newStats(JNIEnv* env, jsize length) {
     (void)env;
-    assert(length <= 13);
+    assert(length == 14);
     return stats;
 }
 // Opus concealment stand-in: 2.5 ms units, each sample 1000, or concealResult frames when that is set.
@@ -83,14 +83,14 @@ static void stallsAreConcealedAndTheirPacketsSkipped(void) {
         } else {
             refilled += audioQueueWrite(&output.queue, input, 240);
             if (++kept == 1) {
-                // Refilling: the ring is not empty, so the decoder is left to the stalled packets; silence until primed.
+                // Refilling: the ring is not empty, so the decoder is left to the stalled packets; smooth fade-out to silence until primed.
                 audioFill(&output, pcm, 864);
-                assert(concealCalls == calls && allEqual(pcm, 864 * 2, 0));
+                assert(concealCalls == calls && pcm[0] <= 1000 && pcm[0] > 0 && pcm[2 * 15] < pcm[0] && pcm[2 * 31] == 0 && allEqual(pcm + 32 * 2, (864 - 32) * 2, 0));
             }
         }
         now += 200000;
     }
-    assert(skipped == 25 && kept == 8 && refilled == 1728);
+    assert(skipped == 25 && kept == 8 && refilled == 1920);
     assert(atomic_load(&output.skippedFrames) == (uint32_t)skipped * 240);
     assert(atomic_load(&output.skippedFrames) <= atomic_load(&output.concealedFrames));
     // A packet at its own pace is never skipped, even with time still late and the ring full.
@@ -98,12 +98,12 @@ static void stallsAreConcealedAndTheirPacketsSkipped(void) {
     now += 5000000;
     assert(!audioSkipLate(&output, now, 240, 0));
 
-    // Primed again: the ring plays, faded in from silence over 5 ms, and late frames left are dropped.
+    // Primed again: the ring plays, faded in from silence over 5 ms, and late frames drain by played per callback.
     audioFill(&output, pcm, 864);
     assert(pcm[0] == 0 && pcm[2 * 120] == 1000 && pcm[2 * 240] == 2000 && pcm[2 * 863] == 2000);
-    assert(!output.concealing && atomic_load(&output.lateFrames) == 0);
+    assert(!output.concealing && atomic_load(&output.lateFrames) == 48);
     audioFill(&output, pcm, 864);
-    assert(allEqual(pcm, 864 * 2, 0) == false);
+    assert(allEqual(pcm, 864 * 2, 0) == false && atomic_load(&output.lateFrames) == 0);
 
     // A long outage: concealment stops at 200 ms, then silence; late frames stop there too.
     audioFill(&output, pcm, 864);
@@ -125,7 +125,7 @@ static void stallsAreConcealedAndTheirPacketsSkipped(void) {
     audioFill(&refused, pcm, 864);
     audioFill(&refused, pcm, 864);
     audioFill(&refused, pcm, 864);
-    assert(allEqual(pcm, 864 * 2, 0) && atomic_load(&refused.concealedFrames) == 0);
+    assert(pcm[0] <= 2000 && pcm[0] > 0 && pcm[2 * 15] < pcm[0] && pcm[2 * 31] == 0 && allEqual(pcm + 32 * 2, (864 - 32) * 2, 0) && atomic_load(&refused.concealedFrames) == 0);
     assert(atomic_load(&refused.lateFrames) == 864);
     concealResult = -1;
 }
@@ -144,7 +144,69 @@ static uint32_t gap(AudioOutput* output, int16_t* pcm, const int16_t* input, int
     return dry;
 }
 
-// Retroid: 192-frame callbacks, a 672-frame reserve that grows up to 1536. A gap counts as jitter, which
+// With 2 ms callbacks, 12 ms of queued audio leave 18 ms of a 30 ms delivery gap uncovered.
+// The measured target must cover the same gap once the ring has refilled.
+static void smallBurstsCoverRepeatedGaps(void) {
+    AudioOutput output = {0};
+    int16_t ring[4096 * 2], input[1440 * 2] = {0}, pcm[768 * 2];
+    output.rate = 48000;
+    audioQueueInit(&output.queue, ring, 4096, 576);
+    atomic_store(&output.limitFrames, 1920);
+    assert(audioQueueWrite(&output.queue, input, 576) == 576);
+    for (int i = 0; i < 15; i++) audioFill(&output, pcm, 96);
+    assert(output.dryRun == 864 && atomic_load(&output.queue.underruns) == 1);
+    // The first packet is back. Waiting for the other two must not count towards the gap.
+    assert(audioQueueWrite(&output.queue, input, 240) == 240);
+    audioFill(&output, pcm, 96);
+    assert(audioQueueWrite(&output.queue, input, 480) == 480);
+    audioFill(&output, pcm, 96);
+    assert(atomic_load(&output.jitterGaps) == 1 && atomic_load(&output.stallGaps) == 0);
+    uint32_t target = atomic_load(&output.jitterTargetFrames);
+    assert(target == 1440);
+    atomic_store(&output.queue.targetFrames, target);
+    uint32_t refill = target - (720 - 96);
+    assert(audioQueueWrite(&output.queue, input, refill) == refill);
+    for (int i = 0; i < 15; i++) audioFill(&output, pcm, 96);
+    assert(!output.concealing && atomic_load(&output.queue.underruns) == 1);
+    // A longer outage may end with only part of the target ready. Do not extend the silence
+    // to 30 ms when the same 12 ms that started clean playback is ready again.
+    audioFill(&output, pcm, 96);
+    assert(output.concealing);
+    assert(audioQueueWrite(&output.queue, input, 480) == 480);
+    audioFill(&output, pcm, 96);
+    assert(output.concealing);
+    assert(audioQueueWrite(&output.queue, input, 96) == 96);
+    // A variable-size callback larger than the 576 available must not restart with a partial read.
+    audioFill(&output, pcm, 768);
+    assert(output.concealing && atomic_load(&output.queue.underruns) == 2);
+    audioFill(&output, pcm, 96);
+    assert(!output.concealing && atomic_load(&output.queue.targetFrames) == target);
+    assert(atomic_load(&output.queue.writtenFrames) - atomic_load(&output.queue.readFrames) == 480);
+    // Steady delivery keeps just 12 ms queued. A further 30 ms gap should be classified from
+    // that actual depth, and force a full refill so the next equal gap is covered.
+    for (int i = 0; i < 10; i++) {
+        assert(audioQueueWrite(&output.queue, input, 96) == 96);
+        audioFill(&output, pcm, 96);
+    }
+    for (int i = 0; i < 14; i++) audioFill(&output, pcm, 96);
+    assert(output.concealing && output.dryRun == 864);
+    assert(audioQueueWrite(&output.queue, input, 576) == 576);
+    audioFill(&output, pcm, 96);
+    assert(output.concealing);
+    assert(audioQueueWrite(&output.queue, input, 864) == 864);
+    for (int i = 0; i < 15; i++) audioFill(&output, pcm, 96);
+    assert(!output.concealing && atomic_load(&output.queue.underruns) == 3);
+    assert(atomic_load(&output.stallGaps) == 0 && atomic_load(&output.jitterTargetFrames) == 1440);
+    // A clean spell can still shrink the target below the startup reserve.
+    atomic_store(&output.queue.targetFrames, 192);
+    audioFill(&output, pcm, 96);
+    assert(output.concealing);
+    assert(audioQueueWrite(&output.queue, input, 192) == 192);
+    audioFill(&output, pcm, 96);
+    assert(!output.concealing);
+}
+
+// 192-frame callbacks, a 672-frame reserve with a test limit of 1536. A gap counts as jitter, which
 // grows the reserve, while the reserve can still grow to cover it: the ring dry for at most the limit less
 // the reserve. A longer one is a stall, concealed. The wait for the reserve to fill again once audio is
 // back is not part of the gap.
@@ -164,10 +226,11 @@ static void gapsAreJitterOrStalls(void) {
     for (int i = 0; i < 3; i++) audioFill(&output, pcm, 192);
     assert(output.dryRun == 96);
     assert(atomic_load(&output.jitterGaps) == 0 && atomic_load(&output.stallGaps) == 0);
-    assert(audioQueueWrite(&output.queue, input, 480) == 432);
+    assert(audioQueueWrite(&output.queue, input, 432) == 432);
     audioFill(&output, pcm, 192);
     assert(!output.concealing);
     assert(atomic_load(&output.jitterGaps) == 1 && atomic_load(&output.stallGaps) == 0);
+    assert(atomic_load(&output.jitterTargetFrames) == 672 + 96);
 
     // Wi-Fi quiet for 44 ms: the reserve lasts 10 ms of it, then the ring is dry for 34 ms.
     for (int i = 0; i < 11; i++) audioFill(&output, pcm, 192);
@@ -175,11 +238,13 @@ static void gapsAreJitterOrStalls(void) {
     assert(audioQueueWrite(&output.queue, input, 672) == 672);
     audioFill(&output, pcm, 192);
     assert(atomic_load(&output.jitterGaps) == 1 && atomic_load(&output.stallGaps) == 1);
+    assert(atomic_load(&output.jitterTargetFrames) == 768);
     assert(atomic_load(&output.queue.underruns) == 2);
 
     // The boundary at a 672-frame reserve: 864 frames of room. Dry for 18 ms is jitter, a burst more a stall.
     assert(gap(&output, pcm, input, 4) == 96 + 4 * 192);
     assert(atomic_load(&output.jitterGaps) == 2 && atomic_load(&output.stallGaps) == 1);
+    assert(atomic_load(&output.jitterTargetFrames) == 1536);
     assert(gap(&output, pcm, input, 5) == 96 + 5 * 192);
     assert(atomic_load(&output.jitterGaps) == 2 && atomic_load(&output.stallGaps) == 2);
     // Grown to 1344, one burst of room is left: an empty callback is jitter, two are a stall.
@@ -266,9 +331,9 @@ static void writesComeOverInPieces(void) {
     // A ring with room for 100 frames takes them, waits out its 100 ms for the rest, and calls the
     // output stalled: nothing says it stopped, so it is not reopened.
     static AudioOutput full;
-    static int16_t smallRing[256 * 2];
+    static int16_t smallRing[100 * 2];
     memset(&full, 0, sizeof(full));
-    audioQueueInit(&full.queue, smallRing, 256, 100);
+    audioQueueInit(&full.queue, smallRing, 100, 100);
     jlong fullHandle = (jlong)(intptr_t)&full;
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudio(&env, NULL, fullHandle, (jshortArray)&small, 240 * 2) == AUDIO_WRITE_STALLED);
     assert(atomic_load(&full.queue.writtenFrames) == 100);
@@ -276,7 +341,7 @@ static void writesComeOverInPieces(void) {
 
     // A stopped output takes nothing.
     atomic_store(&full.stopped, true);
-    audioQueueInit(&full.queue, smallRing, 256, 256);
+    audioQueueInit(&full.queue, smallRing, 100, 100);
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudio(&env, NULL, fullHandle, (jshortArray)&small, 240 * 2) == AUDIO_WRITE_STOPPED);
     assert(atomic_load(&full.queue.writtenFrames) == 0);
 }
@@ -340,7 +405,9 @@ static void surroundWritesAndFadesKeepEveryChannel(void) {
         audioFill(&stalled, pcm, 864);
         assert(!stalled.concealing && pcm[0] == 1000 && pcm[channels - 1] == (int16_t)(1000 * channels));
         audioFill(&stalled, pcm, 864);
-        assert(stalled.concealing && allEqual(pcm, 864 * channels, 0));
+        assert(stalled.concealing && pcm[0] == 1000 && pcm[channels - 1] == (int16_t)(1000 * channels) &&
+                pcm[31 * channels] == 0 && pcm[31 * channels + channels - 1] == 0 &&
+                allEqual(pcm + 32 * channels, (864 - 32) * channels, 0));
         assert(audioQueueWrite(&stalled.queue, input, 864) == 864);
         audioFill(&stalled, pcm, 864);
         assert(!stalled.concealing);
@@ -371,7 +438,7 @@ static void* slowCallback(void* context) {
 // still reports the stream running, and a stopped stream only once it no longer does.
 static void stallsAreToldApartFromStoppedStreams(void) {
     static AudioOutput output;
-    static int16_t ring[256 * 2], input[240 * 2];
+    static int16_t ring[100 * 2], input[240 * 2];
     FakeShorts packet = {240 * 2, input};
     const struct JNINativeInterface functions = {
         .GetArrayLength = arrayLength,
@@ -383,7 +450,7 @@ static void stallsAreToldApartFromStoppedStreams(void) {
     output.stream = (AAudioStream*)&output;
     output.AAudioStream_getState = fakeState;
 
-    audioQueueInit(&output.queue, ring, 256, 100);
+    audioQueueInit(&output.queue, ring, 100, 100);
     pthread_t callback;
     assert(pthread_create(&callback, NULL, slowCallback, &output) == 0);
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudio(&env, NULL, handle, (jshortArray)&packet, 240 * 2) == AUDIO_WRITE_DONE);
@@ -391,7 +458,7 @@ static void stallsAreToldApartFromStoppedStreams(void) {
     assert(atomic_load(&output.queue.writtenFrames) == 240);
 
     // The callback paused past the write's 100 ms: stalled, the rest dropped, the stream kept.
-    audioQueueInit(&output.queue, ring, 256, 100);
+    audioQueueInit(&output.queue, ring, 100, 100);
     streamState = AAUDIO_STREAM_STATE_STARTED;
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudio(&env, NULL, handle, (jshortArray)&packet, 240 * 2) == AUDIO_WRITE_STALLED);
     assert(atomic_load(&output.queue.writtenFrames) == 100);
@@ -408,11 +475,11 @@ static void* abortAfterAWhile(void* context) {
     return NULL;
 }
 
-// stop() and cleanup() abort a write waiting on a full ring from their own thread: it returns at
-// its next 1 ms step as stopped, long before its 100 ms, with the rest of the packet unwritten.
+// stop() and cleanup() abort a write waiting on a full ring from their own thread: it wakes
+// immediately via futex as stopped, long before its 100 ms, with the rest of the packet unwritten.
 static void anAbortEndsAWriteWaitingOnAFullRing(void) {
     static AudioOutput output;
-    static int16_t ring[256 * 2], input[240 * 2];
+    static int16_t ring[100 * 2], input[240 * 2];
     FakeShorts packet = {240 * 2, input};
     const struct JNINativeInterface functions = {
         .GetArrayLength = arrayLength,
@@ -423,7 +490,7 @@ static void anAbortEndsAWriteWaitingOnAFullRing(void) {
     memset(&output, 0, sizeof(output));
     output.stream = (AAudioStream*)&output;
     output.AAudioStream_getState = fakeState;
-    audioQueueInit(&output.queue, ring, 256, 100);
+    audioQueueInit(&output.queue, ring, 100, 100);
     pthread_t aborter;
     struct timespec start, end;
     clock_gettime(CLOCK_MONOTONIC, &start);
@@ -434,6 +501,769 @@ static void anAbortEndsAWriteWaitingOnAFullRing(void) {
     long elapsedMs = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
     assert(elapsedMs < AUDIO_WRITE_STALL_WAITS);
     assert(atomic_load(&output.queue.writtenFrames) == 100);
+}
+
+static int setShortRegionCalls;
+
+static void setShortRegion(JNIEnv* env, jshortArray array, jsize start, jsize length, const jshort* buf) {
+    (void)env;
+    FakeShorts* shorts = (FakeShorts*)array;
+    assert(start >= 0 && length >= 0 && start + length <= shorts->length);
+    memcpy(shorts->data + start, buf, (size_t)length * sizeof(jshort));
+    setShortRegionCalls++;
+}
+
+static jshort* failGetShortElements(JNIEnv* env, jshortArray array, jboolean* copy) {
+    (void)env;
+    (void)array;
+    (void)copy;
+    assert(0 && "nativeCopyShorts must not call GetShortArrayElements");
+    return NULL;
+}
+
+static void writesPastTargetFramesAndCopyShortsWithoutPinning(void) {
+    // 96-frame HAL where targetFrames = 192 < 240-frame Opus packet: writes complete immediately.
+    static AudioOutput output;
+    static int16_t ring[2048 * 2], input[480 * 2];
+    for (int i = 0; i < 480 * 2; i++) input[i] = (int16_t)(i - 300);
+    memset(&output, 0, sizeof(output));
+    output.stream = (AAudioStream*)&output;
+    output.AAudioStream_getState = fakeState;
+    audioQueueInit(&output.queue, ring, 2048, 192);
+    jlong handle = (jlong)(intptr_t)&output;
+
+    struct timespec start, end;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudioDirect(NULL, NULL,
+            handle, (jlong)(intptr_t)input, 240) == AUDIO_WRITE_DONE);
+    assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeWriteAudioDirect(NULL, NULL,
+            handle, (jlong)(intptr_t)(input + 240 * 2), 240) == AUDIO_WRITE_DONE);
+    clock_gettime(CLOCK_MONOTONIC, &end);
+    long elapsedMs = (end.tv_sec - start.tv_sec) * 1000 + (end.tv_nsec - start.tv_nsec) / 1000000;
+    assert(elapsedMs < 20);
+    assert(atomic_load(&output.queue.writtenFrames) == 480);
+    assert(memcmp(ring, input, sizeof(input)) == 0);
+
+    // nativeCopyShorts uses SetShortArrayRegion rather than GetShortArrayElements.
+    int16_t dstBuf[16] = {0};
+    FakeShorts dst = {16, dstBuf};
+    const struct JNINativeInterface functions = {
+        .GetArrayLength = arrayLength,
+        .GetShortArrayElements = failGetShortElements,
+        .SetShortArrayRegion = setShortRegion,
+    };
+    JNIEnv env = &functions;
+    setShortRegionCalls = 0;
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeCopyShorts(&env, NULL,
+            (jlong)(intptr_t)input, (jshortArray)&dst, 8);
+    assert(setShortRegionCalls == 1);
+    assert(memcmp(dstBuf, input, 8 * sizeof(int16_t)) == 0);
+    // Out-of-bounds count is safely ignored.
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeCopyShorts(&env, NULL,
+            (jlong)(intptr_t)input, (jshortArray)&dst, 17);
+    assert(setShortRegionCalls == 1);
+}
+
+// nativeAudioDirectSubmit's packed jlong: status (bits 0-7), queued frames (bits 8-39), echo ms
+// (bits 40-63), matching the constants in aaudio_output.c.
+static uint32_t directStatus(jlong result) {
+    return (uint32_t)((uint64_t)result & AUDIO_DIRECT_STATUS_MASK);
+}
+
+static uint32_t directQueued(jlong result) {
+    return (uint32_t)(((uint64_t)result >> AUDIO_DIRECT_QUEUED_SHIFT) & 0xFFFFFFFFull);
+}
+
+static uint32_t directEchoMs(jlong result) {
+    return (uint32_t)(((uint64_t)result >> AUDIO_DIRECT_ECHO_MS_SHIFT) & AUDIO_DIRECT_ECHO_MS_MAX);
+}
+
+static void initDirectStereo(AudioOutput* output, int16_t* ring, uint32_t capacity, uint32_t target,
+        uint32_t rate) {
+    memset(output, 0, sizeof(*output));
+    memset(ring, 0, (size_t)capacity * 2 * sizeof(int16_t));
+    output->stream = (AAudioStream*)output;
+    output->AAudioStream_getState = fakeState;
+    output->rate = rate;
+    streamState = AAUDIO_STREAM_STATE_STARTED;
+    audioQueueInit(&output->queue, ring, capacity, target);
+}
+
+static jlong submitDirect(AudioOutput* output, const int16_t* pcm, int frames, int pendingMs,
+        int reserveFrames, jboolean wantEchoMs, jboolean needsFallback) {
+    return Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioDirectSubmit(NULL, NULL,
+            (jlong)(intptr_t)output, (jlong)(intptr_t)pcm, frames, pendingMs, reserveFrames,
+            40, 2000, wantEchoMs, needsFallback);
+}
+
+static void setDirectQueued(AudioOutput* output, uint32_t queued) {
+    atomic_store(&output->queue.readFrames, 0);
+    atomic_store(&output->queue.writtenFrames, queued);
+}
+
+// One consolidated direct-submit write from native memory: the pre-write queued snapshot is
+// returned for the Java echo code and logs, and echo output ms is computed only when requested.
+static void directSubmitWritesAndPacksQueuedAndEcho(void) {
+    static AudioOutput output;
+    static int16_t ring[4096 * 2], pending[500 * 2], packet[240 * 2];
+    for (int i = 0; i < 500 * 2; i++) pending[i] = (int16_t)(1000 + i);
+    for (int i = 0; i < 240 * 2; i++) packet[i] = (int16_t)(-2000 - i);
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    assert(audioQueueWrite(&output.queue, pending, 500) == 500);
+
+    // 500 queued at 48 kHz is 10 ms (floor of 10.41 ms), the Java framesToMs math.
+    jlong result = submitDirect(&output, packet, 240, 0, 672, JNI_TRUE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(directQueued(result) == 500);
+    assert(directEchoMs(result) == 10);
+    assert(atomic_load(&output.queue.writtenFrames) == 740);
+    assert(memcmp(ring, pending, sizeof(pending)) == 0);
+    assert(memcmp(ring + 500 * 2, packet, sizeof(packet)) == 0);
+    assert(output.lastPacketNs > 0);
+
+    // Next packet: queued snapshot is 740 (15 ms, floor of 15.41 ms), then the packet is appended.
+    result = submitDirect(&output, packet, 240, 0, 672, JNI_TRUE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(directQueued(result) == 740);
+    assert(directEchoMs(result) == 15);
+    assert(atomic_load(&output.queue.writtenFrames) == 980);
+    assert(memcmp(ring + 740 * 2, packet, sizeof(packet)) == 0);
+
+    // Without wantEchoMs the echo field is zero while queued frames and the write still work.
+    result = submitDirect(&output, packet, 240, 0, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(directQueued(result) == 980);
+    assert(directEchoMs(result) == 0);
+    assert(atomic_load(&output.queue.writtenFrames) == 1220);
+}
+
+// Late skip (audioSkipLateWithQueued), late drop, their accounting, and the exact dropLate
+// predicate boundaries from AudioBufferPolicyTest; none of them writes the packet's PCM.
+static void directSubmitLateSkipDropAndBoundaries(void) {
+    static AudioOutput output;
+    static int16_t ring[4096 * 2], input[960 * 2], packet[240 * 2];
+    for (int i = 0; i < 960 * 2; i++) input[i] = (int16_t)(i + 7);
+    for (int i = 0; i < 240 * 2; i++) packet[i] = (int16_t)0x5A5A;
+
+    // Skip-late: pendingFrames (240 at 5 ms) already covers the packet's time and the ring + pending
+    // fill the reserve; lateFrames covers the packet, so only the accounting changes.
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    assert(audioQueueWrite(&output.queue, input, 672) == 672);
+    atomic_store(&output.lateFrames, 240);
+    output.lastPacketNs = 12345;
+    jlong result = submitDirect(&output, packet, 240, 5, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_LATE_SKIPPED);
+    assert(directQueued(result) == 672);
+    assert(directEchoMs(result) == 0);
+    assert(atomic_load(&output.queue.writtenFrames) == 672);
+    assert(atomic_load(&output.lateFrames) == 0);
+    assert(atomic_load(&output.skippedFrames) == 240);
+    assert(atomic_load(&output.lateDroppedFrames) == 0);
+    assert(output.lastPacketNs != 12345 && output.lastPacketNs > 0);
+    assert(allEqual(ring + 672 * 2, 240 * 2, 0));
+
+    // Late drop: 100 ms pending exceeds reserve + 40 ms; nothing is written and the drop is counted.
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    result = submitDirect(&output, packet, 240, 100, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_LATE_DROPPED);
+    assert(directQueued(result) == 0);
+    assert(atomic_load(&output.queue.writtenFrames) == 0);
+    assert(atomic_load(&output.lateDroppedFrames) == 240);
+    assert(allEqual(ring, 240 * 2, 0));
+
+    // AudioBufferPolicyTest.aFullOutputKeepsTheOldFortyMillisecondBound: 960 queued is 20 ms and
+    // 480 reserve is 10 ms, so 29 ms pending (49 < 50) plays and 30 ms pending (50 >= 50) drops.
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    assert(audioQueueWrite(&output.queue, input, 960) == 960);
+    result = submitDirect(&output, packet, 240, 29, 480, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(directQueued(result) == 960);
+    assert(atomic_load(&output.queue.writtenFrames) == 1200);
+
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    assert(audioQueueWrite(&output.queue, input, 960) == 960);
+    result = submitDirect(&output, packet, 240, 30, 480, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_LATE_DROPPED);
+    assert(atomic_load(&output.queue.writtenFrames) == 960);
+    assert(atomic_load(&output.lateDroppedFrames) == 240);
+
+    // No rate: dropLate falls back to pendingMs >= lateBoundMs, matching AudioBufferPolicy.
+    initDirectStereo(&output, ring, 4096, 672, 0);
+    result = submitDirect(&output, packet, 240, 40, 0, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_LATE_DROPPED);
+    assert(atomic_load(&output.queue.writtenFrames) == 0);
+    initDirectStereo(&output, ring, 4096, 672, 0);
+    result = submitDirect(&output, packet, 240, 39, 0, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(atomic_load(&output.queue.writtenFrames) == 240);
+}
+
+// Mirrors AudioBufferPolicyTest.theTrimNeedsTwoSecondsAboveTheLineInARow on the native per-output
+// DriftTrim state: 400 packets of 5 ms above the line trim the 400th, a packet within one packet of
+// the reserve resets the count, a trim starts it over, and a fresh output starts at zero.
+static void directSubmitDriftTrimMatchesPolicy(void) {
+    static AudioOutput output;
+    static int16_t ring[4096 * 2], packet[240 * 2];
+    for (int i = 0; i < 240 * 2; i++) packet[i] = (int16_t)i;
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    assert(output.driftAboveFrames == 0);
+
+    // pendingMs 11 -> 528 pending frames; queued 672, reserve 672 => excess 528 > 240 above line.
+    for (int i = 1; i < 400; i++) {
+        setDirectQueued(&output, 672);
+        jlong result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+        assert(directStatus(result) == AUDIO_DIRECT_DONE);
+        assert(atomic_load(&output.queue.writtenFrames) == 912);
+    }
+    assert(output.driftAboveFrames == (int64_t)399 * 240);
+
+    // "one packet above the reserve is not surplus": pendingMs 5 -> 240 pending frames; excess 240.
+    setDirectQueued(&output, 672);
+    jlong result = submitDirect(&output, packet, 240, 5, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(output.driftAboveFrames == 0);
+
+    for (int i = 1; i < 400; i++) {
+        setDirectQueued(&output, 672);
+        result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+        assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    }
+    setDirectQueued(&output, 672);
+    result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DRIFT_TRIMMED);
+    assert(directQueued(result) == 672);
+    assert(atomic_load(&output.queue.writtenFrames) == 672);
+    assert(output.driftAboveFrames == 0);
+
+    // "starts over after a trim"
+    setDirectQueued(&output, 672);
+    result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(output.driftAboveFrames == 240);
+
+    // packetFrames <= 0 and sampleRate <= 0 leave the counter alone, as in AudioBufferPolicy.DriftTrim.
+    setDirectQueued(&output, 672);
+    result = submitDirect(&output, packet, 0, 11, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(output.driftAboveFrames == 240);
+    output.rate = 0;
+    setDirectQueued(&output, 672);
+    result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(output.driftAboveFrames == 240);
+
+    // A fresh AudioOutput (open/reopen) starts the trim counter at zero again.
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    assert(output.driftAboveFrames == 0);
+    for (int i = 1; i < 400; i++) {
+        setDirectQueued(&output, 672);
+        result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+        assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    }
+    setDirectQueued(&output, 672);
+    result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DRIFT_TRIMMED);
+}
+
+// Invalid handles/pointers and the stopped, stalled/full-ring, disconnected and fallback answers.
+static void directSubmitStatusAndSafety(void) {
+    static AudioOutput output, zeroChannels;
+    static int16_t ring[100 * 2], packet[240 * 2];
+    for (int i = 0; i < 240 * 2; i++) packet[i] = (int16_t)(i + 1);
+    initDirectStereo(&output, ring, 100, 100, 48000);
+
+    jlong result = submitDirect(NULL, packet, 240, 0, 100, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED && directQueued(result) == 0 && directEchoMs(result) == 0);
+    result = submitDirect(&output, NULL, 240, 0, 100, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED && directQueued(result) == 0 && directEchoMs(result) == 0);
+    result = submitDirect(&output, packet, -1, 0, 100, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED);
+    memset(&zeroChannels, 0, sizeof(zeroChannels));
+    result = submitDirect(&zeroChannels, packet, 240, 0, 100, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED && directQueued(result) == 0);
+
+    // Stopped output: nothing is written and STOPPED is returned.
+    initDirectStereo(&output, ring, 100, 100, 48000);
+    atomic_store(&output.stopped, true);
+    result = submitDirect(&output, packet, 240, 0, 100, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED);
+    assert(atomic_load(&output.queue.writtenFrames) == 0);
+
+    // Full ring: 100 frames fit, then the write waits its 100 ms and answers STALLED while running.
+    initDirectStereo(&output, ring, 100, 100, 48000);
+    result = submitDirect(&output, packet, 240, 0, 100, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STALLED);
+    assert(directQueued(result) == 0);
+    assert(atomic_load(&output.queue.writtenFrames) == 100);
+    assert(memcmp(ring, packet, 100 * 2 * sizeof(int16_t)) == 0);
+
+    // A stream AAudio no longer reports running: STOPPED, so Java reopens or falls back.
+    initDirectStereo(&output, ring, 100, 100, 48000);
+    streamState = AAUDIO_STREAM_STATE_DISCONNECTED;
+    result = submitDirect(&output, packet, 240, 0, 100, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED);
+    assert(atomic_load(&output.queue.writtenFrames) == 100);
+    streamState = AAUDIO_STREAM_STATE_STARTED;
+
+    // needsFallback returns FALLBACK after skip/drop/trim and before writing; late drop still wins.
+    initDirectStereo(&output, ring, 100, 100, 48000);
+    result = submitDirect(&output, packet, 240, 0, 100, JNI_FALSE, JNI_TRUE);
+    assert(directStatus(result) == AUDIO_DIRECT_FALLBACK);
+    assert(atomic_load(&output.queue.writtenFrames) == 0);
+    result = submitDirect(&output, packet, 240, 100, 100, JNI_FALSE, JNI_TRUE);
+    assert(directStatus(result) == AUDIO_DIRECT_LATE_DROPPED);
+    assert(atomic_load(&output.queue.writtenFrames) == 0);
+}
+
+static jlong submitArray(JNIEnv* env, AudioOutput* output, jshortArray samples, int length,
+        int pendingMs, int reserveFrames, jboolean needsFallback) {
+    return Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioArraySubmit(env, NULL,
+            (jlong)(intptr_t)output, samples, length, pendingMs, reserveFrames, 40, 2000,
+            needsFallback);
+}
+
+// The shared precheck on the array path: late-skip, late drop, queued snapshot, fallback and
+// validation match nativeAudioDirectSubmit, and the array is copied into the ring only when written.
+static void arraySubmitUsesSharedPrecheckAndWrites(void) {
+    static AudioOutput output;
+    static int16_t ring[4096 * 2], input[960 * 2], packet[240 * 2];
+    for (int i = 0; i < 960 * 2; i++) input[i] = (int16_t)(i + 3);
+    for (int i = 0; i < 240 * 2; i++) packet[i] = (int16_t)(0x5A5A - i);
+    FakeShorts shorts = {240 * 2, packet};
+    const struct JNINativeInterface functions = {
+        .GetArrayLength = arrayLength,
+        .GetShortArrayRegion = shortRegion,
+    };
+    JNIEnv env = &functions;
+
+    // A valid write snapshots the pre-write queue and appends the array PCM.
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    assert(audioQueueWrite(&output.queue, input, 960) == 960);
+    regionCalls = 0;
+    jlong result = submitArray(&env, &output, (jshortArray)&shorts, 480, 29, 480, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(directQueued(result) == 960);
+    assert(atomic_load(&output.queue.writtenFrames) == 1200);
+    assert(regionCalls == 1);
+    assert(memcmp(ring + 960 * 2, packet, sizeof(packet)) == 0);
+
+    // Late skip: exactly one skip evaluation, no array region read and no write.
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    assert(audioQueueWrite(&output.queue, input, 672) == 672);
+    atomic_store(&output.lateFrames, 240);
+    output.lastPacketNs = 12345;
+    regionCalls = 0;
+    result = submitArray(&env, &output, (jshortArray)&shorts, 480, 5, 672, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_LATE_SKIPPED);
+    assert(directQueued(result) == 672);
+    assert(atomic_load(&output.queue.writtenFrames) == 672);
+    assert(atomic_load(&output.lateFrames) == 0);
+    assert(atomic_load(&output.skippedFrames) == 240);
+    assert(output.lastPacketNs != 12345 && output.lastPacketNs > 0);
+    assert(regionCalls == 0);
+
+    // Late drop: counted by frames and nothing written or read.
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    regionCalls = 0;
+    result = submitArray(&env, &output, (jshortArray)&shorts, 480, 100, 672, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_LATE_DROPPED);
+    assert(directQueued(result) == 0);
+    assert(atomic_load(&output.queue.writtenFrames) == 0);
+    assert(atomic_load(&output.lateDroppedFrames) == 240);
+    assert(regionCalls == 0);
+
+    // Fallback decision runs after skip/drop/trim and before reading the array.
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    regionCalls = 0;
+    result = submitArray(&env, &output, (jshortArray)&shorts, 480, 0, 672, JNI_TRUE);
+    assert(directStatus(result) == AUDIO_DIRECT_FALLBACK);
+    assert(directQueued(result) == 0);
+    assert(atomic_load(&output.queue.writtenFrames) == 0);
+    assert(regionCalls == 0);
+
+    // Invalid type, array length, frame alignment and channels are refused as stopped.
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    result = submitArray(&env, &output, NULL, 480, 0, 672, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED && directQueued(result) == 0);
+    result = submitArray(&env, &output, (jshortArray)&shorts, 481, 0, 672, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED);
+    result = submitArray(&env, &output, (jshortArray)&shorts, 3, 0, 672, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED);
+    result = submitArray(&env, NULL, (jshortArray)&shorts, 480, 0, 672, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED);
+    FakeShorts tooLong = {479, packet};
+    result = submitArray(&env, &output, (jshortArray)&tooLong, 480, 0, 672, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED);
+    static AudioOutput zeroChannels;
+    memset(&zeroChannels, 0, sizeof(zeroChannels));
+    result = submitArray(&env, &zeroChannels, (jshortArray)&shorts, 480, 0, 672, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_STOPPED);
+}
+
+// Direct -> crossfade array -> direct: both submission paths accumulate on the same native
+// driftAboveFrames counter, trimming exactly at packets 400 and 800 (not 801).
+static void directAndArraySubmitShareDriftHistory(void) {
+    static AudioOutput output;
+    static int16_t ring[4096 * 2], packet[240 * 2];
+    for (int i = 0; i < 240 * 2; i++) packet[i] = (int16_t)i;
+    FakeShorts shorts = {240 * 2, packet};
+    const struct JNINativeInterface functions = {
+        .GetArrayLength = arrayLength,
+        .GetShortArrayRegion = shortRegion,
+    };
+    JNIEnv env = &functions;
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+    assert(output.driftAboveFrames == 0);
+
+    for (int packetIndex = 1; packetIndex < 400; packetIndex++) {
+        setDirectQueued(&output, 672);
+        jlong result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+        assert(directStatus(result) == AUDIO_DIRECT_DONE);
+        assert(atomic_load(&output.queue.writtenFrames) == 912);
+    }
+    assert(output.driftAboveFrames == (int64_t)399 * 240);
+
+    // Packet 400 trims on the direct path and resets the shared history.
+    setDirectQueued(&output, 672);
+    jlong result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DRIFT_TRIMMED);
+    assert(directQueued(result) == 672);
+    assert(atomic_load(&output.queue.writtenFrames) == 672);
+    assert(output.driftAboveFrames == 0);
+
+    // Packet 401 is the crossfade array packet: it advances the same counter to one packet.
+    setDirectQueued(&output, 672);
+    regionCalls = 0;
+    result = submitArray(&env, &output, (jshortArray)&shorts, 480, 11, 672, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(directQueued(result) == 672);
+    assert(atomic_load(&output.queue.writtenFrames) == 912);
+    assert(regionCalls == 1);
+    assert(memcmp(ring + 672 * 2, packet, sizeof(packet)) == 0);
+    assert(output.driftAboveFrames == 240);
+
+    // Packets 402..799 accumulate to 399 packets since 401.
+    for (int packetIndex = 402; packetIndex < 800; packetIndex++) {
+        setDirectQueued(&output, 672);
+        result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+        assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    }
+    assert(output.driftAboveFrames == (int64_t)399 * 240);
+
+    // Packet 800, the 400th above-line packet since 401, trims; it is not deferred to 801.
+    setDirectQueued(&output, 672);
+    result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DRIFT_TRIMMED);
+    assert(output.driftAboveFrames == 0);
+}
+
+// An array packet whose queued audio drops below the trim line resets the shared counter, so the
+// following direct packets start over instead of trimming on stale accumulation.
+static void arraySubmitResetsSharedDriftHistory(void) {
+    static AudioOutput output;
+    static int16_t ring[4096 * 2], packet[240 * 2];
+    for (int i = 0; i < 240 * 2; i++) packet[i] = (int16_t)i;
+    FakeShorts shorts = {240 * 2, packet};
+    const struct JNINativeInterface functions = {
+        .GetArrayLength = arrayLength,
+        .GetShortArrayRegion = shortRegion,
+    };
+    JNIEnv env = &functions;
+    initDirectStereo(&output, ring, 4096, 672, 48000);
+
+    for (int packetIndex = 1; packetIndex < 400; packetIndex++) {
+        setDirectQueued(&output, 672);
+        jlong result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+        assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    }
+    assert(output.driftAboveFrames == (int64_t)399 * 240);
+
+    // Pending 11 ms = 528 frames, queued 384, reserve 672: excess 240 <= one packet, so reset.
+    setDirectQueued(&output, 384);
+    jlong result = submitArray(&env, &output, (jshortArray)&shorts, 480, 11, 672, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(directQueued(result) == 384);
+    assert(output.driftAboveFrames == 0);
+
+    // Next direct packet starts the count over instead of trimming on stale 399 packets.
+    setDirectQueued(&output, 672);
+    result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    assert(output.driftAboveFrames == 240);
+    for (int packetIndex = 2; packetIndex < 400; packetIndex++) {
+        setDirectQueued(&output, 672);
+        result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+        assert(directStatus(result) == AUDIO_DIRECT_DONE);
+    }
+    assert(output.driftAboveFrames == (int64_t)399 * 240);
+    setDirectQueued(&output, 672);
+    result = submitDirect(&output, packet, 240, 11, 672, JNI_FALSE, JNI_FALSE);
+    assert(directStatus(result) == AUDIO_DIRECT_DRIFT_TRIMMED);
+    assert(output.driftAboveFrames == 0);
+}
+
+// The 24-bit echo field lives in bits 40-63 of the packed jlong; bit 63 can be set and Java
+// extracts the field unsigned with >>> 40 and a 24-bit mask.
+static void echoOutputMsHighBitPacksUnsigned(void) {
+    const uint32_t ms = 0x800001u;
+    assert(audioEchoOutputMs(0x800001u, 1000) == ms);
+    jlong packed = packAudioDirectResult(AUDIO_DIRECT_DONE, 480, ms);
+    assert(((uint64_t)packed & (1ull << 63)) != 0);
+    assert(packed < 0);
+    assert(directStatus(packed) == AUDIO_DIRECT_DONE);
+    assert(directQueued(packed) == 480);
+    assert(directEchoMs(packed) == ms);
+    assert((jlong)((uint64_t)packed >> 40) == (jlong)ms);
+}
+
+// H1: locally muted stereo AAudio must emit all zeros during stalls (without leaking Opus PLC or
+// pre-mute lastFrame/retained concealment tails on recovery crossfade), and fractional gain must
+// cleanly attenuate both concealment output and recovery crossfade tails.
+static void mutedAndAttenuatedConcealmentRespectsLocalGain(void) {
+    static AudioOutput output;
+    static int16_t ring[16384 * 2], loudInput[1728 * 2], silentInput[1728 * 2], halfInput[1728 * 2], pcm[864 * 2];
+    for (int i = 0; i < 1728 * 2; i++) {
+        loudInput[i] = 2000;
+        silentInput[i] = 0;
+        halfInput[i] = 500;
+    }
+
+    // 1) Audible playback followed by local mute -> stall must emit all zeros (no Opus PLC, no lastFrame ramp).
+    memset(&output, 0, sizeof(output));
+    audioQueueInit(&output.queue, ring, 16384, 1728);
+    output.rate = 48000;
+    output.conceal = fakeConceal;
+    jlong handle = (jlong)(intptr_t)&output;
+    concealCalls = 0;
+    concealResult = -1;
+
+    assert(audioQueueWrite(&output.queue, loudInput, 1728) == 1728);
+    audioFill(&output, pcm, 864);
+    audioFill(&output, pcm, 864);
+    assert(allEqual(pcm, 864 * 2, 2000));
+    assert(output.lastFrame[0] == 2000 && output.lastFrame[1] == 2000);
+
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.0f);
+    assert(audioLocalGainQ15(&output) == 0u);
+    for (int i = 0; i < 4; i++) {
+        audioFill(&output, pcm, 864);
+        assert(allEqual(pcm, 864 * 2, 0));
+    }
+    assert(concealCalls == 0);
+    assert(atomic_load(&output.concealedFrames) == 0);
+    assert(atomic_load(&output.lateFrames) == 4 * 864);
+    assert(output.lastFrame[0] == 0 && output.lastFrame[1] == 0);
+
+    // Recovery while muted with muted ring packets stays all zeros.
+    assert(audioQueueWrite(&output.queue, silentInput, 1728) == 1728);
+    audioFill(&output, pcm, 864);
+    assert(!output.concealing);
+    assert(allEqual(pcm, 864 * 2, 0));
+    audioFill(&output, pcm, 864);
+    assert(allEqual(pcm, 864 * 2, 0));
+
+    // 2) Stall begins while unmuted (retaining 96 samples in concealPcm), then user mutes RIGHT BEFORE recovery.
+    // Recovery crossfade must NOT leak retained pre-mute concealPcm samples!
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 1.0f);
+    assert(audioLocalGainQ15(&output) == LOCAL_GAIN_UNITY_Q15);
+    audioFill(&output, pcm, 864);
+    assert(concealCalls == 1);
+    assert(allEqual(pcm, 864 * 2, 1000));
+    assert(output.concealCount == 96); // 960 (8 * 120) - 864 = 96 retained pre-mute samples
+
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.0f);
+    assert(audioQueueWrite(&output.queue, silentInput, 1728) == 1728);
+    audioFill(&output, pcm, 864);
+    assert(!output.concealing);
+    assert(output.concealCount == 0);
+    assert(allEqual(pcm, 864 * 2, 0));
+    audioFill(&output, pcm, 864);
+    assert(allEqual(pcm, 864 * 2, 0));
+
+    // 3) Stall begins while unmuted (96 retained samples), then muted mid-stall -> next stall callback is all zeros.
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 1.0f);
+    audioFill(&output, pcm, 864);
+    assert(allEqual(pcm, 864 * 2, 1000));
+    assert(output.concealCount == 96);
+    int callsBeforeMute = concealCalls;
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.0f);
+    audioFill(&output, pcm, 864);
+    assert(allEqual(pcm, 864 * 2, 0));
+    assert(output.concealCount == 0);
+    assert(concealCalls == callsBeforeMute);
+
+    // 4) Fractional local gain (0.5f): concealment outputs 500 (half of 1000), and recovery crossfade tail is scaled to 500 too.
+    assert(audioQueueWrite(&output.queue, halfInput, 1728) == 1728);
+    audioFill(&output, pcm, 864);
+    audioFill(&output, pcm, 864);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.5f);
+    assert(audioLocalGainQ15(&output) == LOCAL_GAIN_UNITY_Q15 / 2u);
+    audioFill(&output, pcm, 864);
+    assert(allEqual(pcm, 864 * 2, 500));
+    assert(output.concealCount == 96);
+    // Refill with zeros so recovery crossfade isolates the retained tail contribution (must be 500 -> 0, never 1000).
+    assert(audioQueueWrite(&output.queue, silentInput, 1728) == 1728);
+    audioFill(&output, pcm, 864);
+    assert(!output.concealing);
+    assert(pcm[0] == 500 && pcm[1] == 500);
+    assert(pcm[48 * 2] == 400 && pcm[48 * 2 + 1] == 400);
+    assert(pcm[96 * 2] == 0 && pcm[96 * 2 + 1] == 0);
+    audioFill(&output, pcm, 864); // drain remaining 864 frames from ring
+
+    // 5) fade == 1 edge case with muted and attenuated gain.
+    assert(audioQueueWrite(&output.queue, halfInput, 1728) == 1728);
+    audioFill(&output, pcm, 864);
+    audioFill(&output, pcm, 864);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 1.0f);
+    audioFill(&output, pcm, 864);
+    assert(output.concealCount == 96);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.5f);
+    assert(audioQueueWrite(&output.queue, silentInput, 1728) == 1728);
+    audioFill(&output, pcm, 1);
+    assert(pcm[0] == 500 && pcm[1] == 500);
+
+    // Also verify fade == 1 with muted gain (0.0f) emits silence without tail leak.
+    audioFill(&output, pcm, 864);
+    audioFill(&output, pcm, 863);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 1.0f);
+    audioFill(&output, pcm, 864);
+    assert(output.concealCount == 96);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.0f);
+    assert(audioQueueWrite(&output.queue, silentInput, 1728) == 1728);
+    audioFill(&output, pcm, 1);
+    assert(pcm[0] == 0 && pcm[1] == 0);
+
+    // 6) Invalid inputs (null handle, NaN, out-of-range) clamp/ignore safely.
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, 0, 0.0f);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.5f);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.0f / 0.0f);
+    assert(audioLocalGainQ15(&output) == LOCAL_GAIN_UNITY_Q15 / 2u);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, -0.5f);
+    assert(audioLocalGainQ15(&output) == 0u);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 2.5f);
+    assert(audioLocalGainQ15(&output) == LOCAL_GAIN_UNITY_Q15);
+    assert(audioScaleSampleQ15(INT16_MIN, LOCAL_GAIN_UNITY_Q15 / 2u) == -16384);
+    assert(audioScaleSampleQ15(INT16_MAX, LOCAL_GAIN_UNITY_Q15 - 1u) == 32766);
+}
+
+// H1 regression: muting while nonzero pre-mute PCM is already queued in the ring (during recovery
+// from concealment, partial read + underrun, fade == 1, surround, or steady-state playback) must
+// immediately emit all zeros and zero lastFrame while preserving queue/gap/starvation accounting.
+static void mutedRecoveryAndSteadyStateSilenceQueuedAudio(void) {
+    static AudioOutput output;
+    static int16_t ring[16384 * 2], loudInput[1728 * 2], pcm[864 * 2];
+    for (int i = 0; i < 1728 * 2; i++) loudInput[i] = 2000;
+
+    memset(&output, 0, sizeof(output));
+    audioQueueInit(&output.queue, ring, 16384, 1728);
+    output.rate = 48000;
+    output.conceal = fakeConceal;
+    jlong handle = (jlong)(intptr_t)&output;
+    concealCalls = 0;
+    concealResult = -1;
+
+    // 1) Concealment -> refill ring with nonzero pre-mute PCM (2000) -> mute -> recovery callback.
+    assert(audioQueueWrite(&output.queue, loudInput, 1728) == 1728);
+    audioFill(&output, pcm, 864);
+    audioFill(&output, pcm, 864);
+    assert(allEqual(pcm, 864 * 2, 2000));
+    assert(output.lastFrame[0] == 2000 && output.lastFrame[1] == 2000);
+
+    // Enter concealment while unmuted so both concealPcm tail and lastFrame are non-zero.
+    audioFill(&output, pcm, 864);
+    assert(output.concealing);
+    assert(output.concealCount == 96);
+    assert(allEqual(pcm, 864 * 2, 1000));
+    assert(output.lastFrame[0] == 1000 && output.lastFrame[1] == 1000);
+    assert(atomic_load(&output.lateFrames) == 864);
+
+    // Refill ring with amplitude 2000, then mute before the recovery callback runs.
+    assert(audioQueueWrite(&output.queue, loudInput, 1728) == 1728);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.0f);
+    assert(audioLocalGainQ15(&output) == 0u);
+
+    uint32_t readBefore = atomic_load(&output.queue.readFrames);
+    uint32_t gapsBefore = atomic_load(&output.jitterGaps) + atomic_load(&output.stallGaps);
+    audioFill(&output, pcm, 864);
+    assert(!output.concealing);
+    assert(output.concealCount == 0 && output.concealStart == 0);
+    assert(atomic_load(&output.queue.readFrames) == readBefore + 864);
+    assert(atomic_load(&output.jitterGaps) + atomic_load(&output.stallGaps) == gapsBefore + 1);
+    assert(atomic_load(&output.lateFrames) == 0);
+    for (uint32_t f = 0; f < 864; f++) {
+        assert(pcm[f * 2] == 0 && pcm[f * 2 + 1] == 0);
+    }
+    assert(output.lastFrame[0] == 0 && output.lastFrame[1] == 0);
+
+    // Second callback consumes the remaining 864 pre-mute frames silently too.
+    audioFill(&output, pcm, 864);
+    assert(atomic_load(&output.queue.readFrames) == readBefore + 1728);
+    assert(allEqual(pcm, 864 * 2, 0));
+    assert(output.lastFrame[0] == 0 && output.lastFrame[1] == 0);
+
+    // 2) Steady-state playback: mute while pre-mute PCM is already queued -> instant silence on next callback.
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 1.0f);
+    assert(audioQueueWrite(&output.queue, loudInput, 1728) == 1728);
+    audioFill(&output, pcm, 864);
+    assert(allEqual(pcm, 864 * 2, 2000));
+    assert(output.lastFrame[0] == 2000 && output.lastFrame[1] == 2000);
+
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.0f);
+    readBefore = atomic_load(&output.queue.readFrames);
+    audioFill(&output, pcm, 864);
+    assert(atomic_load(&output.queue.readFrames) == readBefore + 864);
+    assert(allEqual(pcm, 864 * 2, 0));
+    assert(output.lastFrame[0] == 0 && output.lastFrame[1] == 0);
+
+    // 3) fade == 1 muted recovery with nonzero pre-mute PCM (2000) emits silence and zero lastFrame.
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 1.0f);
+    audioFill(&output, pcm, 864);
+    assert(output.concealing && output.concealCount == 96);
+    assert(audioQueueWrite(&output.queue, loudInput, 1728) == 1728);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.0f);
+    audioFill(&output, pcm, 1);
+    assert(!output.concealing && output.concealCount == 0);
+    assert(pcm[0] == 0 && pcm[1] == 0);
+    assert(output.lastFrame[0] == 0 && output.lastFrame[1] == 0);
+
+    // 4) Partial-read (0 < played < frames) muted recovery with nonzero pre-mute PCM preserves starvation accounting.
+    memset(&output, 0, sizeof(output));
+    audioQueueInit(&output.queue, ring, 16384, 432);
+    output.rate = 48000;
+    output.conceal = fakeConceal;
+    assert(audioQueueWrite(&output.queue, loudInput, 864) == 864);
+    audioFill(&output, pcm, 864);
+    assert(allEqual(pcm, 864 * 2, 2000));
+    audioFill(&output, pcm, 864);
+    assert(output.concealing);
+    assert(audioQueueWrite(&output.queue, loudInput, 432) == 432);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.0f);
+    readBefore = atomic_load(&output.queue.readFrames);
+    uint32_t underrunsBefore = atomic_load(&output.queue.underruns);
+    audioFill(&output, pcm, 864);
+    assert(output.concealing);
+    assert(atomic_load(&output.queue.readFrames) == readBefore + 432);
+    assert(atomic_load(&output.queue.underruns) == underrunsBefore + 1);
+    assert(allEqual(pcm, 864 * 2, 0));
+    assert(output.lastFrame[0] == 0 && output.lastFrame[1] == 0);
+
+    // 5) Surround (6ch) muted recovery and steady-state playback silence all 6 channels.
+    static int16_t surroundRing[4096 * 6], surroundLoud[1728 * 6], surroundPcm[864 * 6];
+    for (int i = 0; i < 1728 * 6; i++) surroundLoud[i] = 2000;
+    memset(&output, 0, sizeof(output));
+    audioQueueInitChannels(&output.queue, surroundRing, 4096, 1728, 6);
+    output.rate = 48000;
+    assert(audioQueueWrite(&output.queue, surroundLoud, 1728) == 1728);
+    audioFill(&output, surroundPcm, 864);
+    audioFill(&output, surroundPcm, 864);
+    audioFill(&output, surroundPcm, 864); // enter concealment
+    assert(output.concealing);
+    assert(audioQueueWrite(&output.queue, surroundLoud, 1728) == 1728);
+    Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioSetLocalGain(NULL, NULL, handle, 0.0f);
+    audioFill(&output, surroundPcm, 864);
+    assert(!output.concealing);
+    assert(allEqual(surroundPcm, 864 * 6, 0));
+    for (int ch = 0; ch < 6; ch++) assert(output.lastFrame[ch] == 0);
 }
 
 int main(void) {
@@ -465,6 +1295,8 @@ int main(void) {
     assert(stats[8] == 384);
     assert(stats[9] == 0 && stats[10] == 0);
     assert(stats[11] == 0 && stats[12] == 0);
+    assert(stats[13] == 0);
+    atomic_store(&output.jitterTargetFrames, 1440);
     // The device buffer and the jitter reserve are sized apart: a larger device buffer only adds latency.
     hardwareFrames = 192;
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioBuffer(NULL, NULL, handle, 768) == 384);
@@ -480,6 +1312,7 @@ int main(void) {
     Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioStats(&env, NULL, handle);
     assert(stats[2] == 768);
     assert(stats[4] == 384);
+    assert(stats[13] == 1440);
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioQueued(NULL, NULL, handle) == 0);
     assert(audioQueueWrite(&output.queue, input, 500) == 500);
     assert(Java_com_limelight_binding_audio_AndroidAudioRenderer_nativeAudioQueued(NULL, NULL, handle) == 500);
@@ -508,10 +1341,22 @@ int main(void) {
     assert(atomic_load(&output.queue.underruns) == 0);
     stallsAreConcealedAndTheirPacketsSkipped();
     gapsAreJitterOrStalls();
+    smallBurstsCoverRepeatedGaps();
     writesComeOverInPieces();
     surroundWritesAndFadesKeepEveryChannel();
     stallsAreToldApartFromStoppedStreams();
     anAbortEndsAWriteWaitingOnAFullRing();
+    writesPastTargetFramesAndCopyShortsWithoutPinning();
+    directSubmitWritesAndPacksQueuedAndEcho();
+    directSubmitLateSkipDropAndBoundaries();
+    directSubmitDriftTrimMatchesPolicy();
+    directSubmitStatusAndSafety();
+    arraySubmitUsesSharedPrecheckAndWrites();
+    directAndArraySubmitShareDriftHistory();
+    arraySubmitResetsSharedDriftHistory();
+    echoOutputMsHighBitPacksUnsigned();
+    mutedAndAttenuatedConcealmentRespectsLocalGain();
+    mutedRecoveryAndSteadyStateSilenceQueuedAudio();
     puts("AAudio output tests passed");
     return 0;
 }

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { gameOverrides } from './game-overrides';
   import Badge from '../Badge.svelte';
   import Button from '../Button.svelte';
   import Icon from '../Icon.svelte';
@@ -7,7 +8,20 @@
   import { confirm, failed, notify } from '../../lib/feedback.svelte';
   import { link } from '../../lib/router.svelte';
   import { closeApp, confirmClose, coverPath, coverStyle, isRunningApp, launchApp, runningName } from './app';
-  import { AppSelection, counted, launcherCounts, type Launcher } from './selection.svelte';
+  import {
+    AppSelection,
+    availableFilters,
+    counted,
+    filterApps,
+    lastPlayedApps,
+    LAUNCHER_NAMES,
+    launcherCounts,
+    launcherOf,
+    mostRecentUuid,
+    type Launcher,
+    type LibraryFilter,
+    type LibrarySort,
+  } from './selection.svelte';
 
   let {
     apps,
@@ -29,8 +43,26 @@
   } = $props();
 
   const uid = $props.id();
+  const VIEW_KEY = 'rubylight.library.view';
+  function savedView(): 'grid' | 'list' {
+    try {
+      return localStorage.getItem(VIEW_KEY) === 'list' ? 'list' : 'grid';
+    } catch {
+      return 'grid';
+    }
+  }
+  let view = $state<'grid' | 'list'>(savedView());
+  function setView(next: 'grid' | 'list') {
+    view = next;
+    try {
+      localStorage.setItem(VIEW_KEY, next);
+    } catch {
+      // Ignore storage errors in private browsing.
+    }
+  }
   let query = $state('');
-  let sort = $state<'order' | 'name'>('order');
+  let filter = $state<LibraryFilter>('all');
+  let sort = $state<LibrarySort>('order');
   /** `launch:uuid`, `remove:uuid`, `remove-selected` or `close` while a request is out. */
   let busy = $state('');
   /** Select mode: a card picks its app for Remove instead of opening it. */
@@ -44,18 +76,36 @@
   const running = $derived(runningName(status));
   const needle = $derived(query.trim().toLowerCase());
   const missingIds = $derived(apps.some((app) => !app.uuid));
-  const canReorder = $derived(!selecting && !reordering && sort === 'order' && !needle && !missingIds && apps.length > 1);
+  const recentApps = $derived(lastPlayedApps(apps, 4));
+  const latestUuid = $derived(mostRecentUuid(apps));
+  const filterOptions = $derived(availableFilters(apps));
+  const activeFilterOption = $derived(filterOptions.find((option) => option.id === filter));
+  const filterPhrase = $derived.by(() => {
+    if (!activeFilterOption || filter === 'all') return '';
+    if (filter === 'recent' || filter === 'not-installed' || filter === 'custom') {
+      return activeFilterOption.label.toLowerCase();
+    }
+    return activeFilterOption.label;
+  });
+  const hasFilters = $derived(Boolean(needle) || filter !== 'all');
+  const hasActiveView = $derived(hasFilters || sort !== 'order');
+  const canReorder = $derived(
+    !selecting && !reordering && filter === 'all' && sort === 'order' && !needle && !missingIds && apps.length > 1,
+  );
   const chosen = $derived(selection.chosen(apps));
   const launchers = $derived(launcherCounts(apps));
 
-  const shown = $derived.by(() => {
-    let list = preview ?? apps;
-    if (needle) list = list.filter((app) => app.name.toLowerCase().includes(needle));
-    if (sort === 'name') {
-      list = [...list].sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }));
+  // Drop stale filter/sort states if the library changed under us (sync or removal).
+  $effect(() => {
+    if (filter !== 'all' && !filterOptions.some((option) => option.id === filter)) {
+      filter = 'all';
     }
-    return list;
+    if (sort === 'recent' && recentApps.length === 0) {
+      sort = 'order';
+    }
   });
+
+  const shown = $derived(filterApps(preview ?? apps, { query, filter, sort }));
 
   // Only a state the grid is in; how to drag needs no sentence (a cover under the pointer says it
   // can be moved, and a game's page has Move earlier and Move later).
@@ -64,6 +114,12 @@
     if (missingIds && apps.length > 1 && !selecting) return 'The order is fixed until Rubylight restarts.';
     return '';
   });
+
+  function clearFilters() {
+    query = '';
+    filter = 'all';
+    sort = 'order';
+  }
 
   async function launch(app: App) {
     busy = `launch:${app.uuid}`;
@@ -88,10 +144,9 @@
     busy = `remove:${app.uuid}`;
     try {
       await api.apps.remove(app.uuid);
-      notify(`Removed ${name}.`, 'ok');
       onremoved?.();
     } catch (error) {
-      failed('Removing the game failed', error);
+      failed('Removing the game failed', error, 'danger');
     } finally {
       busy = '';
     }
@@ -113,7 +168,7 @@
       const message = await selection.remove(apps, api.apps.removeMany);
       notify(message.text, message.tone);
     } catch (error) {
-      failed('Removing the games failed', error);
+      failed('Removing the games failed', error, 'danger');
     } finally {
       busy = '';
       // Also after a failure: the host may have removed some before it gave up.
@@ -199,21 +254,62 @@
         autocomplete="off"
         spellcheck="false"
         bind:value={query}
+        onkeydown={(event) => {
+          if (event.key === 'Escape' && query) {
+            event.preventDefault();
+            query = '';
+          }
+        }}
       />
     </div>
-    <div class="sort">
-      <label for="{uid}-sort">Sort</label>
-      <select id="{uid}-sort" class="select" bind:value={sort}>
-        <option value="order">Library order</option>
-        <option value="name">Name</option>
-      </select>
+    <div class="filters">
+      {#if filterOptions.length}
+        <select class="select source-filter" aria-label="Filter games" bind:value={filter}>
+          {#each filterOptions as option (option.id)}
+            <option value={option.id}>{option.id === 'all' ? 'All games' : option.label} ({option.count})</option>
+          {/each}
+        </select>
+      {/if}
+      <div class="sort">
+        <label for="{uid}-sort">Sort</label>
+        <select id="{uid}-sort" class="select" bind:value={sort}>
+          <option value="order">Library order</option>
+          {#if recentApps.length > 0}<option value="recent">Recently played</option>{/if}
+          <option value="name">Name</option>
+        </select>
+      </div>
     </div>
     {#if !selecting}
       <span class="push">
-      <Button size="sm" icon="check" disabled={busy !== '' || !apps.some((app) => app.uuid)} onclick={() => selection.start()}>Select</Button>
+        <div class="view-switch" role="group" aria-label="Library layout">
+          <button
+            type="button"
+            class="view-btn"
+            class:active={view === 'grid'}
+            aria-pressed={view === 'grid'}
+            aria-label="Cover grid"
+            title="Cover grid"
+            onclick={() => setView('grid')}
+          >
+            <Icon name="library" size={16} />
+          </button>
+          <button
+            type="button"
+            class="view-btn"
+            class:active={view === 'list'}
+            aria-pressed={view === 'list'}
+            aria-label="Compact list"
+            title="Compact list"
+            onclick={() => setView('list')}
+          >
+            <Icon name="menu" size={16} />
+          </button>
+        </div>
+        <Button size="sm" icon="check" disabled={busy !== '' || !apps.some((app) => app.uuid)} onclick={() => selection.start()}>Select</Button>
       </span>
     {/if}
   </div>
+
   {#if selecting}
     <div class="selectbar" role="group" aria-label="Selected games">
       <span class="picked-count" role="status">{chosen.length} selected</span>
@@ -249,17 +345,57 @@
       </span>
     </div>
   {/if}
-  <p class="muted summary" role="status">
-    <span class="count">{needle ? `${shown.length} of ${apps.length}` : apps.length} {apps.length === 1 ? 'game' : 'games'}</span>
-    {#if hint}<span class="dot" aria-hidden="true">·</span> <span>{hint}</span>{/if}
-  </p>
+
+  <div class="summary-row">
+    <p class="muted summary" role="status">
+      {#key shown.length}
+        <span class="count">{hasFilters ? `${shown.length} of ${apps.length}` : apps.length} {apps.length === 1 ? 'game' : 'games'}</span>
+      {/key}
+      {#if filterPhrase}<span>· {activeFilterOption?.label}</span>{/if}
+      {#if hint}<span class="dot" aria-hidden="true">·</span> <span>{hint}</span>{/if}
+    </p>
+    {#if hasActiveView && !selecting && shown.length > 0}
+      <button type="button" class="text-action clear-link" onclick={clearFilters}>Clear filters</button>
+    {/if}
+  </div>
 
   {#if shown.length === 0}
-    <p class="muted none">No games match “{query.trim()}”.</p>
+    <div class="empty-match">
+      <p class="none">
+        {#if query.trim() && filterPhrase}
+          No {filterPhrase} games match “{query.trim()}”.
+        {:else if query.trim()}
+          No games match “{query.trim()}”.
+        {:else if filterPhrase}
+          No {filterPhrase} games found.
+        {:else}
+          No matching games.
+        {/if}
+      </p>
+      <Button size="sm" onclick={clearFilters}>Clear filters</Button>
+    </div>
   {:else}
-    <ul class="grid" aria-label="Games" {@attach sortable}>
+    <ul class="grid" class:covers-grid={view === 'grid'} aria-label="Games" {@attach sortable}>
       {#each shown as app (app.uuid ?? app)}
         {@const isRunning = isRunningApp(status, app)}
+        {@const launcher = launcherOf(app)}
+        {@const isLatest = app.uuid !== undefined && app.uuid === latestUuid}
+        {#snippet title()}
+          <span class="title">
+            <span class="name">{app.name || 'Unnamed game'}</span>
+            {#if !app.uuid}
+              <span class="note">Editable after a restart</span>
+            {:else if isRunning}
+              {#if status?.paused}<Badge tone="warn">Paused</Badge>{:else}<Badge tone="live">Running</Badge>{/if}
+            {:else if notInstalled(app)}
+              <Badge>Not installed</Badge>
+            {:else if isLatest}
+              <span class="note"><span class="recent-accent">Last played</span>{#if launcher}{' · '}{LAUNCHER_NAMES[launcher]}{/if}</span>
+            {:else if launcher}
+              <span class="note">{LAUNCHER_NAMES[launcher]}</span>
+            {/if}
+          </span>
+        {/snippet}
         <li
           class="card"
           class:dragging={dragging !== null && app.uuid === dragging}
@@ -269,31 +405,25 @@
           {#if selecting && app.uuid}
             {@const uuid = app.uuid}
             <label class="open pick" class:picked={selection.selected.has(uuid)}>
-              <span class="art">
-                <AppCover name={app.name} {uuid} path={coverPath(app)} style={coverStyle(app)} />
-                <input class="tick" type="checkbox" checked={selection.selected.has(uuid)} onchange={() => selection.toggle(uuid)} />
-              </span>
-              <span class="name">{app.name || 'Unnamed game'}</span>
+              <span class="art"><AppCover name={app.name} {uuid} path={coverPath(app)} style={coverStyle(app)} /></span>
+              {@render title()}
+              <input class="tick" type="checkbox" aria-label={app.name || 'Unnamed game'} checked={selection.selected.has(uuid)} onchange={() => selection.toggle(uuid)} />
             </label>
           {:else if app.uuid}
             <a class="open" href="/library/{encodeURIComponent(app.uuid)}" use:link draggable="false">
-              <div class="art">
-                <AppCover name={app.name} uuid={app.uuid} path={coverPath(app)} style={coverStyle(app)} />
-                {#if isRunning}
-                  <span class="state">
-                    {#if status?.paused}<Badge tone="warn">Paused</Badge>{:else}<Badge tone="live">Running</Badge>{/if}
-                  </span>
-                {:else if notInstalled(app)}
-                  <span class="state"><Badge>Not installed</Badge></span>
-                {/if}
-              </div>
-              <span class="name">{app.name || 'Unnamed game'}</span>
+              <span class="art"><AppCover name={app.name} uuid={app.uuid} path={coverPath(app)} style={coverStyle(app)} /></span>
+              {@render title()}
+            </a>
+            {@const overrides = gameOverrides(app)}
+            <a class="overrides" class:custom={overrides.count > 0}
+              href="/library/{encodeURIComponent(app.uuid)}?edit=overrides" use:link draggable="false"
+              aria-label="{overrides.label} · Edit stream overrides for {app.name}">
+              {overrides.label} <Icon name="chevron" size={15} />
             </a>
           {:else}
             <div class="open" title="Editable once Rubylight restarts.">
-              <div class="art"><AppCover name={app.name} style={coverStyle(app)} /></div>
-              <span class="name">{app.name || 'Unnamed game'}</span>
-              <span class="muted note">Editable after a restart</span>
+              <span class="art"><AppCover name={app.name} style={coverStyle(app)} /></span>
+              {@render title()}
             </div>
           {/if}
           <div class="actions">
@@ -339,8 +469,28 @@
 
 <style>
   .library {
+    container-type: inline-size;
+    min-width: 0;
     display: grid;
-    gap: var(--space-3);
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--space-2);
+  }
+  .text-action {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-1);
+    min-height: var(--control-height);
+    padding: 0 var(--space-1);
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--accent-text);
+    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
+    cursor: pointer;
+  }
+  .text-action:hover {
+    text-decoration: underline;
   }
   .toolbar {
     display: flex;
@@ -351,18 +501,18 @@
   .search {
     position: relative;
     flex: 1 1 240px;
-    max-width: 380px;
+    min-width: 0;
   }
   .search-icon {
     position: absolute;
-    left: var(--space-3);
+    inset-inline-start: var(--space-3);
     top: 50%;
     transform: translateY(-50%);
     color: var(--muted);
     pointer-events: none;
   }
   .search .input {
-    padding-left: calc(var(--space-7) - 10px);
+    padding-inline-start: calc(var(--space-7) - 10px);
   }
   .sort {
     display: flex;
@@ -376,7 +526,38 @@
   .sort .select {
     width: auto;
   }
+  .filters { display: contents; }
+  .source-filter { flex: 0 1 16rem; }
+  @container (max-width: 800px) {
+    .toolbar { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2); }
+    .filters {
+      grid-column: 1 / -1;
+      grid-row: 2;
+      display: grid;
+      grid-auto-flow: column;
+      grid-auto-columns: minmax(0, 1fr);
+      gap: var(--space-2);
+    }
+    .filters:has(.source-filter) .sort label { position: absolute; clip-path: inset(50%); }
+    .sort .select { width: 100%; }
+    .toolbar:not(:has(.push)) .search { grid-column: 1 / -1; }
+  }
+  @container (max-width: 520px) {
+    .toolbar .search { grid-column: 1 / -1; grid-row: 1; }
+    .toolbar .push {
+      grid-column: 1 / -1;
+      grid-row: 3;
+      justify-content: space-between;
+      margin-inline-start: 0;
+    }
+  }
+  @container (max-width: 330px) {
+    .filters { grid-auto-flow: row; }
+  }
   .selectbar {
+    position: sticky;
+    top: var(--space-2);
+    z-index: var(--z-raised);
     display: flex;
     flex-wrap: wrap;
     align-items: center;
@@ -385,7 +566,12 @@
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
     background: var(--panel);
-    box-shadow: var(--shadow);
+  }
+  @media (max-width: 860px) {
+    .selectbar { top: var(--bar-height); }
+  }
+  @media (max-height: 600px) {
+    .selectbar { position: static; }
   }
   .selectbar .select {
     width: auto;
@@ -393,13 +579,54 @@
   .picked-count {
     font-size: var(--text-sm);
     font-weight: var(--weight-semibold);
-    margin-right: var(--space-2);
+    margin-inline-end: var(--space-2);
   }
   .push {
     display: flex;
     flex-wrap: wrap;
+    align-items: center;
     gap: var(--space-2);
-    margin-left: auto;
+    margin-inline-start: auto;
+  }
+  .view-switch {
+    display: inline-flex;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    overflow: hidden;
+  }
+  .view-btn {
+    display: inline-grid;
+    place-items: center;
+    min-width: var(--control-height);
+    min-height: var(--control-height);
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--muted);
+    cursor: pointer;
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      color var(--duration-fast) var(--ease-standard);
+  }
+  .view-btn + .view-btn {
+    border-inline-start: 1px solid var(--line);
+  }
+  .view-btn:hover:not(.active) {
+    background: var(--sunken);
+    color: var(--ink);
+  }
+  .view-btn.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+  }
+  .summary-row {
+    min-height: var(--control-height);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-2);
   }
   .summary {
     display: flex;
@@ -408,8 +635,12 @@
     font-size: var(--text-xs);
   }
   .count {
+    animation: console-fade var(--duration-fast) var(--ease-enter);
     color: var(--ink-2);
     font-weight: var(--weight-medium);
+  }
+  .clear-link {
+    font-size: var(--text-xs);
   }
   /* On a phone the hint gets its own line rather than a separator left hanging. */
   @media (max-width: 520px) {
@@ -420,30 +651,63 @@
       display: none;
     }
   }
+  .empty-match {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: var(--space-3);
+    padding: var(--space-5) 0;
+    border-top: 1px solid var(--line);
+  }
   .none {
     font-size: var(--text-sm);
+    color: var(--ink-2);
   }
   .grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(144px, 1fr));
-    gap: var(--space-5) var(--space-4);
-    margin: var(--space-1) 0 0;
+    grid-template-columns: minmax(0, 1fr);
+    margin: 0;
     padding: 0;
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--edge), var(--shadow);
     list-style: none;
-  }
-  /* Three across on a phone: covers stay recognisable and the list stays short. */
-  @media (max-width: 520px) {
-    .grid {
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: var(--space-4) var(--space-3);
-    }
   }
   .card {
     position: relative;
     display: grid;
-    gap: var(--space-2);
-    align-content: start;
+    grid-template-columns: minmax(0, 1fr) auto var(--control-height);
+    align-items: center;
+    column-gap: var(--space-5);
     min-width: 0;
+    padding: var(--space-2) var(--space-5);
+    transition: background-color var(--duration-fast) var(--ease-standard);
+    animation: console-fade var(--duration-fast) var(--ease-enter);
+  }
+  .card + .card { border-top: 1px solid var(--line); }
+  .card:first-child { border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
+  .card:last-child { border-end-start-radius: var(--radius-lg); border-end-end-radius: var(--radius-lg); }
+  .overrides {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-2);
+    min-height: var(--control-height);
+    border-radius: var(--radius-sm);
+    font-size: var(--text-sm);
+    color: var(--muted);
+    text-decoration: none;
+  }
+  .overrides.custom, .overrides:is(:hover, :focus-visible) { color: var(--accent-text); }
+  .overrides.custom { font-weight: var(--weight-semibold); }
+  .overrides :global(svg) { flex: none; transition: transform var(--duration-fast) var(--ease-standard); }
+  @media (prefers-reduced-motion: no-preference) {
+    .overrides:is(:hover, :focus-visible) :global(svg) { transform: translateX(2px); }
+    .overrides:active, .open:active { translate: 0 1px; }
+  }
+  .card:is(:hover, :focus-within) {
+    background: var(--sunken);
   }
   .card[draggable='true'] {
     cursor: grab;
@@ -454,79 +718,175 @@
     outline-offset: 2px;
   }
   .open {
-    display: grid;
-    gap: var(--space-2);
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
     min-width: 0;
+    min-height: var(--control-height);
+    border-radius: var(--radius);
     color: inherit;
     text-decoration: none;
-    border-radius: var(--radius);
+  }
+  .open:focus-visible {
+    outline-offset: -3px;
   }
   .art {
-    position: relative;
-    display: block;
-    border-radius: var(--radius);
-    transition:
-      transform var(--duration-fast) var(--ease-standard),
-      box-shadow var(--duration-fast) var(--ease-standard);
+    flex: none;
+    width: 44px;
+    --radius: var(--radius-sm);
   }
-  /* A cover's one hover, as AppCover draws it on Home: the frame rises (the badges ride along). */
-  a.open:is(:hover, :focus-visible) .art,
-  .pick:hover .art {
-    transform: translateY(-2px);
-    box-shadow: var(--shadow-raised);
+  .title {
+    display: grid;
+    justify-items: start;
+    gap: 2px;
+    min-width: 0;
   }
   a.open:is(:hover, :focus-visible) .name {
     color: var(--accent-text);
   }
   .pick {
+    grid-column: 1 / -1;
     cursor: pointer;
+    padding-inline-end: var(--space-3);
   }
-  .picked .art,
-  .picked:hover .art {
-    outline: 3px solid var(--accent);
-    outline-offset: 2px;
+  .picked {
+    box-shadow: var(--mark-accent);
+    background: var(--accent-soft);
   }
   .tick {
-    position: absolute;
-    top: var(--space-2);
-    right: var(--space-2);
-    width: 22px;
-    height: 22px;
+    flex: none;
+    width: 20px;
+    height: 20px;
     margin: 0;
-    accent-color: var(--accent);
+    margin-inline-start: auto;
     cursor: pointer;
   }
-  .state {
-    position: absolute;
-    top: var(--space-2);
-    left: var(--space-2);
-  }
   .name {
-    font-weight: var(--weight-medium);
-    font-size: var(--text-sm);
+    font-weight: var(--weight-semibold);
+    font-size: var(--text);
     line-height: var(--leading-snug);
     overflow-wrap: anywhere;
-    display: -webkit-box;
-    -webkit-box-orient: vertical;
-    -webkit-line-clamp: 2;
-    line-clamp: 2;
-    overflow: hidden;
-    transition: color var(--duration-fast) var(--ease-standard);
   }
   .note {
     font-size: var(--text-xs);
+    color: var(--muted);
   }
-  /* The card's one action sits on its cover's lower corner. A percentage margin
-     counts from the card's width, so 150% is the 2:3 cover's height. */
-  .actions {
+  .recent-accent {
+    color: var(--accent-text);
+    font-weight: var(--weight-medium);
+  }
+  .actions { grid-column: 3; display: flex; }
+  .actions:empty { display: none; }
+  @container (max-width: 610px) {
+    .grid:not(.covers-grid) .card { column-gap: var(--space-2); padding-inline: var(--space-3); }
+    .grid:not(.covers-grid) .card:has(.overrides) {
+      grid-template-columns: minmax(0, 1fr) var(--control-height);
+      grid-template-rows: auto auto;
+    }
+    .grid:not(.covers-grid) .card:has(.overrides) .open { align-items: end; padding-inline-start: calc(44px + var(--space-3)); }
+    .grid:not(.covers-grid) .card:has(.overrides) .art { position: absolute; inset-inline-start: var(--space-3); top: 50%; transform: translateY(-50%); }
+    .grid:not(.covers-grid) .overrides { grid-column: 1; margin-inline-start: calc(44px + var(--space-3)); font-size: var(--text-xs); justify-self: start; }
+    .grid:not(.covers-grid) .card:has(.overrides) .actions { grid-column: 2; grid-row: 1 / span 2; }
+  }
+  /* Cover-lit poster grid: 2:3 game art leads, with crisp console cards and hover Play FAB. */
+  .grid.covers-grid {
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 190px), 1fr));
+    gap: var(--space-4);
+    background: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+  }
+  .covers-grid .card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: 1fr auto;
+    align-items: stretch;
+    gap: 0;
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    background: var(--panel);
+    box-shadow: var(--edge), var(--shadow);
+    overflow: hidden;
+    transition:
+      border-color var(--duration-fast) var(--ease-standard),
+      background-color var(--duration-fast) var(--ease-standard),
+      box-shadow var(--duration-fast) var(--ease-standard),
+      transform var(--duration-fast) var(--ease-standard);
+  }
+  .covers-grid .card + .card {
+    border-top: 1px solid var(--line);
+  }
+  .covers-grid .card:first-child,
+  .covers-grid .card:last-child {
+    border-radius: var(--radius-lg);
+  }
+  .covers-grid .card:is(:hover, :focus-within) {
+    background: var(--panel);
+    border-color: var(--line-strong);
+    box-shadow: var(--edge), var(--shadow-raised);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .covers-grid .card:is(:hover, :focus-within) {
+      transform: translateY(-2px);
+    }
+  }
+  .covers-grid .open {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0;
+    border-radius: 0;
+  }
+  .covers-grid .art {
+    position: relative;
+    width: 100%;
+    --radius: 0;
+    border-bottom: 1px solid var(--line);
+  }
+  .covers-grid .title {
+    padding: var(--space-3) var(--space-3) var(--space-2);
+  }
+  .covers-grid .name {
+    font-size: var(--text-sm);
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+  }
+  .covers-grid .overrides {
+    padding: 0 var(--space-3);
+    min-height: var(--control-height);
+    font-size: var(--text-xs);
+    border-top: 1px solid var(--line);
+    justify-content: space-between;
+  }
+  .covers-grid .actions {
     position: absolute;
-    top: 0;
-    right: var(--space-2);
-    margin-top: calc(150% - var(--control-height) - var(--space-2));
-    display: flex;
+    top: var(--space-2);
+    inset-inline-end: var(--space-2);
+    z-index: var(--z-raised);
+    grid-column: auto;
   }
-  .actions:empty {
-    display: none;
+  .covers-grid .fab {
+    box-shadow: var(--shadow-raised);
+  }
+  .covers-grid .pick {
+    position: relative;
+    padding-inline-end: 0;
+  }
+  .covers-grid .tick {
+    position: absolute;
+    top: var(--space-3);
+    inset-inline-end: var(--space-3);
+    z-index: var(--z-raised);
+  }
+  @container (max-width: 520px) {
+    .grid.covers-grid {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: var(--space-3);
+    }
   }
   .fab {
     display: grid;
@@ -534,19 +894,17 @@
     width: var(--control-height);
     height: var(--control-height);
     padding: 0;
-    border: 1px solid var(--media-line);
-    border-radius: var(--radius-pill);
-    background: var(--media-bg);
-    color: var(--media-ink);
-    box-shadow: var(--shadow-raised);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--panel);
+    color: var(--ink-2);
     cursor: pointer;
-    transition:
-      opacity var(--duration-fast) var(--ease-standard),
-      transform var(--duration-fast) var(--ease-standard),
-      background-color var(--duration-fast) var(--ease-standard);
+    transition: opacity var(--duration-fast), background-color var(--duration-fast),
+      border-color var(--duration-fast), translate var(--duration-fast) var(--ease-standard);
   }
   .fab:hover:not(:disabled) {
-    transform: scale(1.06);
+    border-color: var(--line-strong);
+    color: var(--ink);
   }
   /* Solid play and stop shapes read better than outlines at this size. */
   .launch :global(path),
@@ -561,10 +919,11 @@
   }
   .fab:disabled {
     cursor: not-allowed;
-    color: var(--media-idle);
+    color: var(--muted);
   }
+  .fab.launch:disabled:not(.busy) :global(svg) { opacity: 0.5; }
   .fab.busy:disabled {
-    color: var(--media-ink);
+    color: var(--ink);
   }
   /* With a mouse, Launch shows when the card is pointed at or focused; on touch it
      always shows. Hidden, it takes no taps; a touch laptop (any coarse pointer)
@@ -572,19 +931,20 @@
   @media (hover: hover) and (pointer: fine) and (not (any-pointer: coarse)) {
     .reveal {
       opacity: 0;
-      transform: translateY(4px);
       pointer-events: none;
     }
     .card:hover .reveal,
     .card:focus-within .reveal,
     .reveal.busy {
       opacity: 1;
-      transform: none;
       pointer-events: auto;
     }
     .card:hover .reveal:disabled:not(.busy) {
       opacity: 0.7;
     }
+  }
+  @media (max-width: 860px) {
+    .reveal { opacity: 1; pointer-events: auto; }
   }
   .spinner {
     width: 16px;

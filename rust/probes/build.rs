@@ -18,25 +18,26 @@ fn main() {
             .manifest_optional()
             .unwrap();
     }
-    let rc = write_resource("probes", None, "", "Rubylight diagnostic tool", false);
-    embed_resource::compile_for(
-        &rc,
-        [
+    let mut bins = vec![
+        "input_latency_probe",
+        "look_probe",
+        "motion_probe",
+        "system_launch",
+        "udp_shaper",
+        "workstation_probe",
+    ];
+    if std::env::var_os("CARGO_FEATURE_DEV_PROBES").is_some() {
+        bins.extend([
             "amf_quality",
             "audio_probe",
             "gpu_load",
-            "input_latency_probe",
-            "look_probe",
-            "motion_probe",
-            "pyrowave_compatibility",
             "radeon_probe",
-            "system_launch",
             "udp_pacing_probe",
-            "udp_shaper",
             "webrtc_tone",
-        ],
-        embed_resource::NONE,
-    )
-    .manifest_optional()
-    .unwrap();
+        ]);
+    }
+    let rc = write_resource("probes", None, "", "Rubylight diagnostic tool", false);
+    embed_resource::compile_for(&rc, bins, embed_resource::NONE)
+        .manifest_optional()
+        .unwrap();
 }

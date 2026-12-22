@@ -179,17 +179,54 @@ fn self_signed_certificate(pkcs8: &[u8], spki: &[u8], now: i64) -> Result<Vec<u8
 pub(crate) mod tests {
     use super::*;
 
-    /// Generated once; RSA key generation is slow in unoptimized test builds.
+    /// Pre-generated RSA-2048 test identity; RSA key generation is slow in unoptimized test builds.
     pub(crate) fn fixture() -> ClientIdentity {
         static IDENTITY: std::sync::OnceLock<ClientIdentity> = std::sync::OnceLock::new();
         IDENTITY
-            .get_or_init(|| ClientIdentity::generate().unwrap())
+            .get_or_init(|| {
+                ClientIdentity::from_pem(
+                    "0123456789abcdef",
+                    include_str!("../../tests/fixtures/tls/client.pem"),
+                    include_str!("../../tests/fixtures/tls/client.key"),
+                )
+                .unwrap()
+            })
+            .clone()
+    }
+
+    /// Second distinct pre-generated RSA-2048 test identity (host role).
+    pub(crate) fn fixture_host() -> ClientIdentity {
+        static IDENTITY: std::sync::OnceLock<ClientIdentity> = std::sync::OnceLock::new();
+        IDENTITY
+            .get_or_init(|| {
+                ClientIdentity::from_pem(
+                    "fedcba9876543210",
+                    include_str!("../../tests/fixtures/tls/host.pem"),
+                    include_str!("../../tests/fixtures/tls/host.key"),
+                )
+                .unwrap()
+            })
+            .clone()
+    }
+
+    /// Third distinct pre-generated RSA-2048 test identity (wrong-peer / attacker role).
+    pub(crate) fn fixture_other() -> ClientIdentity {
+        static IDENTITY: std::sync::OnceLock<ClientIdentity> = std::sync::OnceLock::new();
+        IDENTITY
+            .get_or_init(|| {
+                ClientIdentity::from_pem(
+                    "1122334455667788",
+                    include_str!("../../tests/fixtures/tls/other.pem"),
+                    include_str!("../../tests/fixtures/tls/other.key"),
+                )
+                .unwrap()
+            })
             .clone()
     }
 
     #[test]
     fn generated_certificates_are_self_signed_and_reload() {
-        let identity = fixture();
+        let identity = ClientIdentity::generate().unwrap();
         assert_eq!(identity.unique_id().len(), 16);
         assert!(
             identity
@@ -228,8 +265,7 @@ pub(crate) mod tests {
             )
             .is_err()
         );
-        let other = rsa::RsaPrivateKey::new(&mut rand_core::OsRng, 1024).unwrap();
-        let other = other.to_pkcs8_der().unwrap().as_bytes().to_vec();
+        let other = fixture_other().private_key_pkcs8().to_vec();
         assert!(
             ClientIdentity::from_der("id".into(), identity.certificate_der().to_vec(), other)
                 .is_err()

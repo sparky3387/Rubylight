@@ -2,4 +2,11 @@
 <resources>
     <string name="title_checkbox_audio_passthrough">音訊直通</string>
     <string name="summary_checkbox_audio_passthrough">將原生 Dolby 或多聲道 PCM 直接傳送至相容的電視、聲霸或擴大機。Dolby 最多增加約 30 ms 延遲；需要電腦支援。</string>
+    <string name="title_list_audio_passthrough_format">音訊直通格式</string>
+    <string name="summary_list_audio_passthrough_format">自動模式優先使用 PCM。下次串流時可為立體聲或 5.1 聲道選擇 Dolby 格式，若無法使用則改用 Opus。</string>
+    <string name="audio_passthrough_auto">自動</string>
+    <string name="audio_passthrough_ac3">僅限 Dolby Digital (AC3)</string>
+    <string name="audio_passthrough_eac3">僅限 Dolby Digital Plus (E-AC3)</string>
+    <string name="audio_passthrough_output_fallback">此音訊輸出或喇叭配置不支援 %1$s，已改用 Opus。</string>
+    <string name="audio_passthrough_host_fallback">電腦未確認 %1$s，已改用 Opus。</string>
 </resources>

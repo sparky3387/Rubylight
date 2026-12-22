@@ -21,8 +21,6 @@
     <string name="hdr_calibration_reset_step">Réinitialiser l’étape</string>
     <string name="hdr_calibration_clear_saved">Effacer l’étalonnage</string>
     <string name="hdr_calibration_controls_hint">Gauche/Droite : fin · Maintenir, L1/R1 ou −−/++ : rapide · OK/A : suivant · Retour/B : précédent</string>
-    <string name="hdr_calibration_saved_toast">Étalonnage HDR enregistré : %1$s</string>
-    <string name="hdr_calibration_cleared_toast">Étalonnage HDR enregistré effacé</string>
     <string name="hdr_calibration_coarse_down_cd">Diminuer fortement</string>
     <string name="hdr_calibration_fine_down_cd">Diminuer</string>
     <string name="hdr_calibration_fine_up_cd">Augmenter</string>

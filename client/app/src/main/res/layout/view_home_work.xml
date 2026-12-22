@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/home_work_area" android:layout_width="match_parent" android:layout_height="match_parent"
+    android:background="?attr/glassCanvas" android:visibility="gone" android:saveEnabled="false">
+    <ScrollView android:id="@+id/home_work_status" android:layout_width="match_parent" android:layout_height="match_parent"
+        android:saveEnabled="false" />
+</FrameLayout>

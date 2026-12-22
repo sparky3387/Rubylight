@@ -35,6 +35,7 @@
       <include path="butterpollo-performance.exe" />
       <include path="butterpollo-protocol-performance.exe" />
       <include path="butterpollo-video-packet-performance.exe" />
+      <include path="rubylight-mcp.exe" />
       <include path="vulkan-layer/butterpollo_vulkan_layer.dll" />
       <!--
         Rubylight's display and virtual gamepad driver DLLs, once the package

@@ -13,6 +13,7 @@ import android.annotation.SuppressLint;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
+import android.bluetooth.BluetoothProfile;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -139,7 +140,7 @@ public final class SteamControllerBleManager {
                         }
                         synchronized (SteamControllerBleManager.this) {
                             if (aclReceiver != null) {
-                                startDriver(device);
+                                startDriver(device, true);
                             }
                         }
                     }
@@ -177,9 +178,11 @@ public final class SteamControllerBleManager {
         try {
             Set<BluetoothDevice> bonded = adapter.getBondedDevices();
             if (bonded != null) {
+                boolean anyInputDevice = hasConnectedSteamControllerInputDevice();
                 for (BluetoothDevice device : bonded) {
                     if (looksLikeSteamController(device)) {
-                        startDriver(device);
+                        boolean connected = anyInputDevice || isGattConnected(manager, device);
+                        startDriver(device, connected);
                     }
                 }
             }
@@ -188,21 +191,40 @@ public final class SteamControllerBleManager {
         }
     }
 
-    private void startDriver(BluetoothDevice device) {
+    @SuppressLint("MissingPermission")
+    private static boolean isGattConnected(BluetoothManager manager, BluetoothDevice device) {
+        if (manager == null || device == null) {
+            return false;
+        }
+        try {
+            return manager.getConnectionState(device, BluetoothProfile.GATT) == BluetoothProfile.STATE_CONNECTED;
+        } catch (SecurityException | IllegalArgumentException | UnsupportedOperationException ignored) {
+            return false;
+        }
+    }
+
+    private void startDriver(BluetoothDevice device, boolean knownConnected) {
         String address = device.getAddress();
         SteamControllerBleDriver existing = drivers.get(address);
         if (existing != null) {
-            if (!existing.isLinkUp()) {
-                existing.start();
+            if (knownConnected) {
+                existing.markKnownConnected();
+            }
+            if (!existing.isLinkUp() && !existing.start() && knownConnected) {
+                existing.scheduleInitialRetry();
             }
             return;
         }
         SteamControllerBleDriver driver = new SteamControllerBleDriver(
-                nextDeviceId++, listener, context, device, motionAllowed);
+                nextDeviceId++, listener, context, device, motionAllowed, knownConnected);
         drivers.put(address, driver);
         if (!driver.start()) {
-            drivers.remove(address);
-            driver.stop();
+            if (knownConnected) {
+                driver.scheduleInitialRetry();
+            } else {
+                drivers.remove(address);
+                driver.stop();
+            }
         }
     }
 

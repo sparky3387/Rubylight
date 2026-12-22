@@ -464,119 +464,30 @@ fn removing_several_apps_at_once_keeps_every_synced_game_out_in_one_save() {
     assert!(stored(&f, "kept").is_some());
 }
 
+/// Legacy app records carrying retired Neural Rendering fields parse and save cleanly.
 #[test]
-fn a_busy_or_failed_neural_rendering_removal_keeps_its_app_and_touches_nothing_early() {
-    use std::cell::Cell;
+fn saving_an_app_with_retired_neural_keys_succeeds_and_drops_them() {
     let f = Fixture::new();
-    for app in [
-        json!({"name": "Portal 2", "uuid": "portal", "steam-id": "620"}),
-        json!({"name": "Mirage", "uuid": "mirage", "launcher-source": "ubisoft",
-            "launcher-id": "13504"}),
-        json!({"name": "Fortnite", "uuid": "fortnite", "launcher-source": "epic",
-            "launcher-id": "f"}),
-        json!({"name": "Installing", "uuid": "busy", "launcher-source": "gog",
-            "launcher-id": "b"}),
-    ] {
-        handle(&f.host, "POST", "/api/apps", &app).unwrap();
-    }
-    let removals = Cell::new(0);
-    let count = |_: &butterpollo_stream::neural::Removing, _: &butterpollo_session::state::App| {
-        removals.set(removals.get() + 1);
-        Ok(())
-    };
-    // An install still running: refused before any app's mod is taken out.
-    butterpollo_stream::neural::start_job(&f.host, "busy", "install", "download").unwrap();
-    let busy = super::delete_apps_with(&f.host, &["portal", "busy"], count).unwrap_err();
-    assert!(
-        format!("{busy:#}").contains("busy with Installing"),
-        "{busy:#}"
-    );
-    assert_eq!(removals.get(), 0);
-    assert!(stored(&f, "portal").is_some() && stored(&f, "busy").is_some());
-    // Mirage's mod stays in its folder partway through: Mirage stays, the others go.
-    let deleted = super::delete_apps_with(&f.host, &["portal", "mirage", "fortnite"], |_, app| {
-        if app.name == "Mirage" {
-            anyhow::bail!("a file is in use");
-        }
-        Ok(())
-    })
+    handle(
+        &f.host,
+        "POST",
+        "/api/apps",
+        &json!({
+            "name": "Legacy Game",
+            "uuid": "legacy-neural",
+            "neural": true,
+            "neural-anr": {"exe": "C:\\Games\\Legacy\\Game.exe", "release": "FG-V.B16"},
+            "neural-rendering": {"exe": "C:\\Games\\Legacy\\Game.exe", "release": "0.3.5.8R2"}
+        }),
+    )
     .unwrap();
-    assert_eq!(deleted.count, 2);
-    assert_eq!(
-        deleted.kept,
-        [json!({"name": "Mirage", "error": "a file is in use"})]
-    );
-    assert!(stored(&f, "mirage").is_some());
-    assert!(stored(&f, "portal").is_none() && stored(&f, "fortnite").is_none());
-    assert_eq!(
-        f.host.app_document.read().unwrap()["launcher-dismissed"],
-        json!(["steam:620", "epic:f"])
-    );
-    // Every removal failing is the error itself, and the app stays.
-    let failed =
-        super::delete_apps_with(&f.host, &["mirage"], |_, _| anyhow::bail!("still in use"))
-            .unwrap_err();
-    assert_eq!(failed.to_string(), "still in use");
-    assert!(stored(&f, "mirage").is_some());
+    let saved = stored(&f, "legacy-neural").unwrap();
+    assert!(saved.get("neural-anr").is_none());
+    assert!(saved.get("neural-rendering").is_none());
 }
 
-/// A delete while a stream runs keeps an app with Neural Rendering placed and
-/// touches none of its folder: the streamed game may hold the mod loaded. Both
-/// delete routes answer 409, as every refusal while a stream runs.
-#[tokio::test(flavor = "current_thread")]
-async fn a_delete_while_a_stream_runs_keeps_an_app_with_neural_rendering() {
-    use crate::test_support::{request, value};
-    use axum::http::StatusCode;
-    let f = Fixture::new();
-    let folder =
-        std::env::temp_dir().join(format!("rubylight-delete-stream-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&folder).unwrap();
-    let exe = folder.join("Game.exe");
-    std::fs::write(&exe, b"game").unwrap();
-    std::fs::write(folder.join("OptiScaler.ini"), b"[user]").unwrap();
-    let files = || {
-        let mut files: Vec<_> = std::fs::read_dir(&folder)
-            .unwrap()
-            .map(|entry| {
-                let path = entry.unwrap().path();
-                (path.clone(), std::fs::read(path).unwrap())
-            })
-            .collect();
-        files.sort();
-        files
-    };
-    let before = files();
-    butterpollo_stream::steam::update_library(&f.host, |apps, _| {
-        apps.push(json!({"name": "Game", "uuid": "game",
-            butterpollo_stream::neural::KEY: {"exe": exe, "release": "Alpha0.3.5.8", "proxy": "winmm.dll"}}));
-        true
-    })
-    .unwrap();
-    f.session(
-        f.client(u32::MAX),
-        butterpollo_session::session::Role::Stream,
-    );
-    for (method, path, data) in [
-        ("POST", "/api/apps/delete", json!({"uuids": ["game"]})),
-        ("DELETE", "/api/apps/game", serde_json::Value::Null),
-    ] {
-        let refused = value(request(&f, method, path, data).await, StatusCode::CONFLICT).await;
-        assert!(
-            refused["error"]
-                .as_str()
-                .unwrap()
-                .contains("no stream is running"),
-            "{refused}"
-        );
-    }
-    assert!(stored(&f, "game").is_some());
-    assert_eq!(files(), before);
-    std::fs::remove_dir_all(&folder).unwrap();
-}
-
-/// Purging synced apps waits on a worker, so the web server answers
-/// meanwhile: a game it drops loses Neural Rendering through a helper
-/// process, which can take minutes.
+/// Purging synced apps runs on a blocking worker so the web server answers
+/// meanwhile even while another reader holds the apps lock.
 #[tokio::test(flavor = "current_thread")]
 async fn purging_synced_apps_never_blocks_the_web_server() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -819,4 +730,58 @@ fn cover_style_accepts_known_templates_clears_auto_and_refuses_unknown() {
     );
     // Unknown template is refused.
     assert!(save(json!("neon-glitter")).is_err());
+}
+
+mod image_mime_tests {
+    use super::super::{StatusCode, header, read_image, sniff_image_mime};
+
+    #[test]
+    fn sniff_image_mime_detects_png_jpeg_and_webp_and_rejects_other_bytes() {
+        assert_eq!(
+            sniff_image_mime(b"\x89PNG\r\n\x1a\nrest"),
+            Some("image/png")
+        );
+        assert_eq!(
+            sniff_image_mime(b"\xff\xd8\xff\xe0jpeg"),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            sniff_image_mime(b"RIFF\x12\x00\x00\x00WEBPVP8 "),
+            Some("image/webp")
+        );
+        assert_eq!(sniff_image_mime(b"fallback"), None);
+        assert_eq!(sniff_image_mime(b"<svg></svg>"), None);
+        assert_eq!(sniff_image_mime(b""), None);
+    }
+
+    #[test]
+    fn read_image_enforces_size_limit_and_rejects_non_image_magic() {
+        let dir =
+            std::env::temp_dir().join(format!("rubylight-read-image-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let png = dir.join("icon.png");
+        let png_bytes = b"\x89PNG\r\n\x1a\n01234567";
+        std::fs::write(&png, png_bytes).unwrap();
+        let resp = read_image(&png, png_bytes.len() as u64, None).unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
+        assert!(read_image(&png, (png_bytes.len() - 1) as u64, None).is_none());
+
+        let jpeg = dir.join("icon.jpg");
+        std::fs::write(&jpeg, b"\xff\xd8\xff\xe0body").unwrap();
+        let resp = read_image(&jpeg, 64, None).unwrap();
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/jpeg");
+
+        let webp = dir.join("icon.webp");
+        std::fs::write(&webp, b"RIFF\x04\x00\x00\x00WEBPVP8 ").unwrap();
+        let resp = read_image(&webp, 64, None).unwrap();
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/webp");
+
+        let html = dir.join("fake.png");
+        std::fs::write(&html, b"<html>not an image</html>").unwrap();
+        assert!(read_image(&html, 64, None).is_none());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

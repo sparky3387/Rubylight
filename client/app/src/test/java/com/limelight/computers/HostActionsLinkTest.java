@@ -20,14 +20,19 @@ import static org.junit.Assert.*;
 
 public class HostActionsLinkTest {
     @Test
+    public void onlyReadableModelsAreNamedInThePairingInstructions() {
+        assertEquals("moto g(60)", HostFlowRoutes.pairingModel("moto g(60)"));
+        assertEquals("遊戲機 2", HostFlowRoutes.pairingModel("遊戲機 2"));
+        for (String model : new String[] {null, "", "   ", " Unknown ", "\u00a0", "A\nB", "A\u2028B",
+                "A\u202eB", "A<B", "A%B", "A`B", "A\\B", "A".repeat(65)}) {
+            assertNull(model, HostFlowRoutes.pairingModel(model));
+        }
+    }
+
+    @Test
     public void aLinkPairsAgainUntilACertificateIsPinned() throws Exception {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        KeyPair keys = generator.generateKeyPair();
-        X500Name name = new X500Name("CN=Host actions link test");
-        X509Certificate pinned = new JcaX509CertificateConverter().getCertificate(new JcaX509v3CertificateBuilder(
-                name, BigInteger.ONE, new Date(0), new Date(4102444800000L), name, keys.getPublic())
-                .build(new JcaContentSignerBuilder("SHA256withRSA").build(keys.getPrivate())));
+        com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+        X509Certificate pinned = com.limelight.nvstream.http.TestHttpServer.hostCert();
         PairingLink link = PairingLink.parse("rubylight://pair?v=1&host=pc&port=47989&otp=1234&fp=" + "00".repeat(32));
         assertNotNull(link);
 

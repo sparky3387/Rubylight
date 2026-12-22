@@ -1,4 +1,4 @@
-# Application.mk for Moonlight
+# Application.mk for Nightjar's slim libmoonlight-core native audio/controller helper
 
 # Our minimum version is Android 7.1
 APP_PLATFORM := android-25

@@ -16,9 +16,10 @@ use nightjar_core::sdp::*;
 use nightjar_core::session::{
     HostInfo, Interrupt, Listener, Location, Session, SessionConfig, Stage,
 };
-use nightjar_policy::http::{App, AppControl, AppRole, Feature, ServerInfo};
+use nightjar_policy::http::{App, AppControl, AppRole, Feature};
 
 use crate::app::{Event, send_event};
+use crate::hosts::SelectedClient;
 use crate::logf;
 use crate::media::{self, MediaShared};
 use crate::settings::{Codec, StreamOptions};
@@ -202,7 +203,11 @@ impl Listener for EventListener {
     }
 
     fn host_control_messages(&self, messages: &[u16]) {
-        *self.media.control_messages.lock().unwrap_or_else(|p| p.into_inner()) = messages.to_vec();
+        *self
+            .media
+            .control_messages
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = messages.to_vec();
     }
 
     fn stage_failed(&self, stage: Stage, error: i32) {
@@ -380,10 +385,16 @@ fn offered_formats(codec: Codec, hdr: bool) -> u32 {
 
 /// Starts `request` on a worker thread; the result arrives as `Event::StreamStarted`,
 /// `Event::ConfirmReplace`, or `Event::StreamFailed`.
-pub fn start(client: Result<HostClient, String>, request: Request, events: Sender<Event>, interrupt: Interrupt) {
+pub fn start(
+    client: Result<SelectedClient, String>,
+    request: Request,
+    events: Sender<Event>,
+    interrupt: Interrupt,
+) {
     let session_id = request.session_id;
     let connect_guard = connect_gate().begin_stop();
-    std::thread::Builder::new()
+    let spawn_events = events.clone();
+    if let Err(e) = std::thread::Builder::new()
         .name("connect".into())
         .spawn(move || {
             let _connect_guard = connect_guard;
@@ -414,22 +425,49 @@ pub fn start(client: Result<HostClient, String>, request: Request, events: Sende
                     send_event(&events, Event::ConfirmReplace { session_id });
                 }
                 Err(ConnectError::Message(message)) => {
-                    send_event(&events, Event::StreamFailed { session_id, message });
+                    send_event(
+                        &events,
+                        Event::StreamFailed {
+                            session_id,
+                            message,
+                        },
+                    );
                 }
             }
         })
-        .expect("connect thread");
+    {
+        send_event(
+            &spawn_events,
+            Event::StreamFailed {
+                session_id,
+                message: format!("The stream could not start: {e}"),
+            },
+        );
+    }
 }
 
 fn connect(
-    client: Result<HostClient, String>,
+    client: Result<SelectedClient, String>,
     request: Request,
     events: &Sender<Event>,
     interrupt: &Interrupt,
 ) -> Result<Running, ConnectError> {
     let session_id = request.session_id;
     let client = client?;
-    let settings = &request.options;
+    // A legacy TV (NDL v1, webOS 4 and earlier) decodes H.264 through 1080p60 stereo only;
+    // cap the negotiation itself so explicit settings above that still stream.
+    let mut options = request.options.clone();
+    if crate::ndl::media_path() == crate::ndl::MediaPath::Legacy {
+        options.limit_to_legacy();
+        logf!(
+            "legacy NDL v1 path: negotiating {}x{}@{} H.264 stereo at {} kbps",
+            options.width,
+            options.height,
+            options.fps,
+            options.bitrate_kbps
+        );
+    }
+    let settings = &options;
     // Wait for any previous detached `stop()` to finish tearing down its session and unloading NDL
     // before launching/loading the new stream.
     if !stop_gate().wait_until_idle(interrupt) {
@@ -442,12 +480,7 @@ fn connect(
             stage: "Contacting the PC…".into(),
         },
     );
-    let info: ServerInfo = client
-        .server_info_https()
-        .map_err(|e| format!("The PC could not be reached: {e}"))?;
-    if !info.paired {
-        return Err("This TV is no longer paired with the PC. Pair it again.".to_owned().into());
-    }
+    let (client, info) = client.verify()?;
     if request.intent.continue_here {
         send_event(
             events,
@@ -563,7 +596,11 @@ fn connect(
         audio,
         supported_video_formats: formats,
         client_refresh_rate_x100: (fps * 100) as i32,
-        color_space: if hdr { COLORSPACE_REC_2020 } else { COLORSPACE_REC_709 },
+        color_space: if hdr {
+            COLORSPACE_REC_2020
+        } else {
+            COLORSPACE_REC_709
+        },
         color_range: COLOR_RANGE_LIMITED,
         // Remote input is always encrypted; video stays in the clear as Moonlight's default, which
         // spares the TV's CPU from decrypting tens of megabits a second.
@@ -652,22 +689,48 @@ fn connect(
     })
 }
 
-/// Ends a stream; with `quit`, also closes the game on the PC. Registers with [`stop_gate`]
-/// before returning so an immediate reconnect waits for NDL teardown before loading again.
-pub fn stop(running: Running, quit: Option<HostClient>) {
-    let guard = stop_gate().begin_stop();
+/// Runs `task` on a detached worker thread registered with [`stop_gate`] before returning, so an
+/// immediate [`start`] or [`wait_for_stops`] on shutdown waits for host teardown to complete.
+pub(crate) fn spawn_host_teardown(task: impl FnOnce() + Send + 'static) {
+    spawn_stop_on_gate(stop_gate(), task);
+}
+
+fn spawn_stop_on_gate(gate: &'static StopGate, task: impl FnOnce() + Send + 'static) {
+    let guard = gate.begin_stop();
     std::thread::spawn(move || {
-        {
-            let _guard = guard;
+        let _guard = guard;
+        task();
+    });
+}
+
+fn stop_on_gate(
+    gate: &'static StopGate,
+    stop_media: impl FnOnce() + Send + 'static,
+    cancel_host: impl FnOnce() + Send + 'static,
+) {
+    spawn_stop_on_gate(gate, move || {
+        stop_media();
+        cancel_host();
+    });
+}
+
+/// Ends a stream; with `quit`, also closes the game on the PC. Registers with [`stop_gate`]
+/// before returning so an immediate reconnect waits for NDL teardown and any host `/cancel`
+/// request before loading again. Both quit paths report the result as [`Event::Quit`].
+pub fn stop(running: Running, quit: Option<(HostClient, Sender<Event>, String)>) {
+    stop_on_gate(
+        stop_gate(),
+        move || {
             running.session.stop();
             running.media.unload();
-        }
-        if let Some(client) = quit
-            && let Err(e) = client.cancel()
-        {
-            logf!("quit after stream: {e}");
-        }
-    });
+        },
+        move || {
+            if let Some((client, events, uuid)) = quit {
+                let result = crate::quit::quit_app(client);
+                send_event(&events, Event::Quit { uuid, result });
+            }
+        },
+    );
 }
 
 #[cfg(test)]
@@ -748,6 +811,55 @@ mod tests {
     }
 
     #[test]
+    fn stop_keeps_gate_locked_until_host_cancel_completes() {
+        let gate: &'static StopGate = Box::leak(Box::new(StopGate::default()));
+        let (media_tx, media_rx) = std::sync::mpsc::channel();
+        let (cancel_tx, cancel_rx) = std::sync::mpsc::channel();
+        stop_on_gate(
+            gate,
+            move || {
+                let _ = media_tx.send(());
+            },
+            move || {
+                let _ = cancel_rx.recv();
+            },
+        );
+        media_rx.recv().expect("media unload finished");
+        // Rapid relaunch/shutdown must stay blocked while `/cancel` is still in flight.
+        assert!(!gate.wait_until_idle_until(Instant::now() + Duration::from_millis(25)));
+        let _ = cancel_tx.send(());
+        assert!(gate.wait_until_idle_until(Instant::now() + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn spawn_host_teardown_and_stop_keep_gate_locked_across_both() {
+        let gate: &'static StopGate = Box::leak(Box::new(StopGate::default()));
+        let (action_tx, action_rx) = std::sync::mpsc::channel();
+        let (stop_done_tx, stop_done_rx) = std::sync::mpsc::channel();
+        spawn_host_teardown_on_test_gate(gate, move || {
+            let _ = action_rx.recv();
+        });
+        stop_on_gate(
+            gate,
+            || {},
+            move || {
+                let _ = stop_done_tx.send(());
+            },
+        );
+        stop_done_rx.recv().expect("stream stop finished");
+        assert!(!gate.wait_until_idle_until(Instant::now() + Duration::from_millis(25)));
+        let _ = action_tx.send(());
+        assert!(gate.wait_until_idle(&Interrupt::default()));
+    }
+
+    fn spawn_host_teardown_on_test_gate(
+        gate: &'static StopGate,
+        task: impl FnOnce() + Send + 'static,
+    ) {
+        spawn_stop_on_gate(gate, task);
+    }
+
+    #[test]
     fn launch_intent_maps_options_and_replace_policy_safely() {
         // Default Launch never replaces silently.
         let default_intent = LaunchIntent::default();
@@ -756,7 +868,10 @@ mod tests {
         assert!(!default_opts.resume_only);
         assert!(default_opts.never_replace);
         assert_eq!(
-            ReplacePolicy { allow: default_intent.confirm_replace }.confirm_replace(false),
+            ReplacePolicy {
+                allow: default_intent.confirm_replace
+            }
+            .confirm_replace(false),
             ConfirmChoice::Rejected
         );
 
@@ -780,9 +895,11 @@ mod tests {
         let replace_opts = launch_flow_options(replace_intent, false);
         assert!(!replace_opts.never_replace);
         assert_eq!(
-            ReplacePolicy { allow: replace_intent.confirm_replace }.confirm_replace(false),
+            ReplacePolicy {
+                allow: replace_intent.confirm_replace
+            }
+            .confirm_replace(false),
             ConfirmChoice::Confirmed
         );
     }
 }
-

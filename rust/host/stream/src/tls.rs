@@ -1,3 +1,5 @@
+//! TLS listener, client-certificate verification, and connection delivery tracking for host HTTP servers.
+
 use anyhow::Result;
 use axum::body::Bytes;
 use axum::{Extension, Router};
@@ -185,6 +187,10 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for TimedWrite<S> {
 struct Delivery<S> {
     inner: S,
     end: ConnectionEnd,
+    /// Keeps the listener's connection-cap permit alive across HTTP/1 WebSocket upgrades:
+    /// `hyper::server::conn::http1` moves the IO wrapper into `hyper::upgrade::Upgraded`
+    /// and resolves `serve_connection()` immediately on 101 Switching Protocols.
+    _admitted: Option<Admitted>,
 }
 impl<S: AsyncRead + Unpin> AsyncRead for Delivery<S> {
     fn poll_read(
@@ -230,6 +236,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Delivery<S> {
 /// require one exact enabled pairing record; a self-signed certificate is not authorization.
 #[derive(Debug)]
 struct ClientProof {
+    work: Option<std::sync::Weak<crate::state::Host>>,
     provider: Arc<rustls::crypto::CryptoProvider>,
 }
 /// rustls's own signature checks parse the certificate with webpki, which
@@ -245,7 +252,7 @@ fn client_key<'a>(
 }
 impl ClientCertVerifier for ClientProof {
     fn client_auth_mandatory(&self) -> bool {
-        false
+        self.work.is_some()
     }
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
@@ -258,6 +265,18 @@ impl ClientCertVerifier for ClientProof {
     ) -> std::result::Result<ClientCertVerified, Error> {
         if end.is_empty() || end.len() > 16384 {
             return Err(Error::General("invalid client certificate size".into()));
+        }
+        if let Some(host) = &self.work {
+            let paired = host.upgrade().is_some_and(|host| {
+                host.paired.read().is_ok_and(|pairs| {
+                    pairs
+                        .client_by_certificate(end)
+                        .is_some_and(|client| !crate::invites::invited_expired(client))
+                })
+            });
+            if !paired {
+                return Err(CertificateError::ApplicationVerificationFailure.into());
+            }
         }
         Ok(ClientCertVerified::assertion())
     }
@@ -314,7 +333,10 @@ pub fn acceptor(
     let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;
     let builder = if client_auth {
-        builder.with_client_cert_verifier(Arc::new(ClientProof { provider }))
+        builder.with_client_cert_verifier(Arc::new(ClientProof {
+            provider,
+            work: None,
+        }))
     } else {
         builder.with_no_client_auth()
     };
@@ -324,6 +346,27 @@ pub fn acceptor(
     let config = builder.with_single_cert(vec![CertificateDer::from(identity.der.clone())], key)?;
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
+/// Independent paired Work listener. Never share HTTP session tickets,
+/// a client-auth-optional verifier, or an ALPN fallback with this endpoint.
+pub(crate) fn work_config(host: &crate::state::Shared) -> Result<Arc<rustls::ServerConfig>> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let verifier = ClientProof {
+        provider: provider.clone(),
+        work: Some(Arc::downgrade(host)),
+    };
+    let key = rustls_pemfile::private_key(&mut host.identity.private_pem.as_bytes())?
+        .ok_or_else(|| anyhow::anyhow!("empty server private key"))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_client_cert_verifier(Arc::new(verifier))
+        .with_single_cert(vec![CertificateDer::from(host.identity.der.clone())], key)?;
+    config.alpn_protocols = vec![rubylight_wire::work_bind::ALPN.to_vec()];
+    config.send_tls13_tickets = 0;
+    config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
+    config.max_early_data_size = 0;
+    Ok(Arc::new(config))
+}
+
 /// The console's listener presents its own certificate, which browsers trust
 /// once setup has trusted its root, instead of the self-signed pairing one.
 pub fn console_acceptor(
@@ -402,8 +445,16 @@ async fn serve_listener(
         let local = SocketAddr::new(local.ip().to_canonical(), local.port());
         let (router, acceptor) = (router.clone(), acceptor.clone());
         tokio::spawn(async move {
-            let _admitted = admitted;
-            serve_connection_with(socket, peer, local, router, acceptor, limits).await;
+            serve_connection_with(
+                socket,
+                peer,
+                local,
+                router,
+                acceptor,
+                limits,
+                Some(admitted),
+            )
+            .await;
         });
     }
 }
@@ -535,7 +586,16 @@ pub async fn serve_connection<S>(
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    serve_connection_with(socket, peer, local, router, acceptor, Limits::LISTENER).await;
+    serve_connection_with(
+        socket,
+        peer,
+        local,
+        router,
+        acceptor,
+        Limits::LISTENER,
+        None,
+    )
+    .await;
 }
 /// Serves one accepted connection, over TLS with an acceptor, within
 /// `limits`, and tells the handlers' [`ConnectionEnd`] how it ended.
@@ -546,6 +606,7 @@ async fn serve_connection_with<S>(
     router: Router,
     acceptor: Option<TlsAcceptor>,
     limits: Limits,
+    admitted: Option<Admitted>,
 ) where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -589,13 +650,11 @@ async fn serve_connection_with<S>(
                 .layer(Extension(end.clone())),
             bodies,
         ));
-        let stream = TimedWrite::new(
-            Delivery {
-                inner: stream,
-                end: end.clone(),
-            },
-            limits.write_idle,
-        );
+        let stream = Delivery {
+            inner: TimedWrite::new(stream, limits.write_idle),
+            end: end.clone(),
+            _admitted: admitted,
+        };
         builder
             .serve_connection(TokioIo::new(stream), service)
             .with_upgrades()
@@ -613,13 +672,11 @@ async fn serve_connection_with<S>(
                 .layer(Extension(end.clone())),
             bodies,
         ));
-        let socket = TimedWrite::new(
-            Delivery {
-                inner: socket,
-                end: end.clone(),
-            },
-            limits.write_idle,
-        );
+        let socket = Delivery {
+            inner: TimedWrite::new(socket, limits.write_idle),
+            end: end.clone(),
+            _admitted: admitted,
+        };
         builder
             .serve_connection(TokioIo::new(socket), service)
             .with_upgrades()

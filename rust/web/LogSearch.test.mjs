@@ -6,6 +6,7 @@ const server = await createTestServer();
 const { MAX_MARKS, countMatches, indexOfId, markedRange, parse, pieces, searchPattern } = await server.ssrLoadModule(
   '/src/components/logs/logtext.ts',
 );
+const { displayWidth, visibleWindow } = await server.ssrLoadModule('/src/components/logs/LogView.svelte');
 
 test('a line is cut at its matches, the timestamp apart', () => {
   const [line] = parse(['2026-11-12T16:00:10.1Z  INFO stream: frame 16 of 16'], null);
@@ -48,6 +49,37 @@ test('matches are marked around the line in view, not in all 5000 lines', () => 
   assert.equal(indexOfId(errors, id(4999) + 50), errors.length - 1);
   assert.deepEqual(markedRange(errors, id(970), 3), { from: id(7 * 97), to: id(13 * 97) });
   assert.deepEqual(markedRange([], 5, 200), { from: 0, to: -1 });
+});
+
+test('shrinking the log while scrolled down keeps visible lines rendered', () => {
+  const row = 20.8;
+  const height = 480;
+  const full = parse(Array.from({ length: 5000 }, (_, i) => `line ${i}`), null);
+  const scrolledTop = full.length * row - height;
+
+  // Simulates follow = false when a filter shrinks `lines` while scrolled near the bottom.
+  const medium = full.slice(0, 200);
+  const mediumWin = visibleWindow(medium.length, scrolledTop, height, row, false);
+  const mediumDrawn = medium.slice(mediumWin.start, mediumWin.end);
+  assert.ok(mediumDrawn.length > 0);
+  assert.equal(mediumWin.viewTop, mediumWin.maxTop);
+  assert.equal(mediumWin.end, medium.length);
+
+  const small = full.slice(0, 12);
+  const smallWin = visibleWindow(small.length, scrolledTop, height, row, false);
+  assert.equal(smallWin.maxTop, 0);
+  assert.equal(smallWin.viewTop, 0);
+  assert.deepEqual(small.slice(smallWin.start, smallWin.end), small);
+
+  const emptyWin = visibleWindow(0, scrolledTop, height, row, false);
+  assert.deepEqual([emptyWin.start, emptyWin.end], [0, 0]);
+});
+
+test('displayWidth counts tabs as 4 and wide symbols/dingbats as 2', () => {
+  assert.equal(displayWidth('abc'), 3);
+  assert.equal(displayWidth('a\tb'), 6);
+  assert.equal(displayWidth('☀⚠✅✨'), 8);
+  assert.equal(displayWidth('中文'), 4);
 });
 
 test.after(() => server.close());

@@ -387,6 +387,9 @@ fn learns_from_thumbnails_and_flags_the_camera_moving() {
     let mut measurer = Measurer::default();
     host.take_model();
     let h = thumbnail_height((1920, 1080));
+    let max_offset = ((16 * 375 - 16 * 5) as f32 * 0.125) as usize;
+    let strip_w = 256 + max_offset;
+    let strip = scene(strip_w, h, 0.0, 0.0, 0);
     // The camera pans 2 thumbnail pixels per 8 ms frame, for 40 ms of mouse input each.
     let mut t = 0u64;
     let mut offset = 0.0;
@@ -396,7 +399,24 @@ fn learns_from_thumbnails_and_flags_the_camera_moving() {
         sum += 16;
         let shown = (sum as f32 - 16.0 * 5.0).max(0.0);
         offset = shown * 0.125;
-        learn(&mut host, &mut measurer, scene(256, h, offset, 0.0, t), t);
+        let off = offset as usize;
+        debug_assert_eq!(off as f32, offset);
+        let mut luma = Vec::with_capacity(256 * h);
+        for y in 0..h {
+            let row = y * strip_w + off;
+            luma.extend_from_slice(&strip.luma[row..row + 256]);
+        }
+        learn(
+            &mut host,
+            &mut measurer,
+            Thumbnail {
+                width: 256,
+                height: h,
+                luma,
+                at_us: t,
+            },
+            t,
+        );
         t += 8_000;
     }
     assert!(offset > 100.0);
@@ -623,4 +643,157 @@ fn a_narrower_or_zero_request_resends_within_its_limit() {
     );
     let narrowed = Mask::decode(&host.take_mask().unwrap()).unwrap();
     assert_eq!((narrowed.width, narrowed.height), (240, 135));
+}
+
+#[test]
+fn stage_measured_defers_lens_fitting_to_fit_job_and_discards_stale_epoch() {
+    let mut host = enabled((1920, 1080));
+    let mut measurer = Measurer::default();
+    let h = thumbnail_height((1920, 1080));
+    let _ = measurer.measure(&scene(256, h, 0.0, 0.0, 0));
+
+    // Synthesize turning frames with strong perspective pincushion geometry so both LensFast
+    // and Lens see a clear non-flat lens candidate.
+    let layout = *host.calibrator.layout();
+    let focal = 1920.0 * 0.5; // 90 deg horizontal FOV: tangent = 1.0
+    let lens_tan = layout.tangent(focal);
+    let mut last_t = 0u64;
+    for i in 1..=20u64 {
+        let t = i * 16_667;
+        host.on_mouse(20, 0, last_t + 2_000);
+        let mut cells = [None; motion::CELLS];
+        // Build cells matching `1 + lens_tan * x^2` expansion toward horizontal edges.
+        for row in 0..motion::GRID {
+            for col in 0..motion::GRID {
+                let idx = row * motion::GRID + col;
+                let nx = ((col as f64 + 0.5) / motion::GRID as f64 - 0.5) * 2.0;
+                let ny = ((row as f64 + 0.5) / motion::GRID as f64 - 0.5) * (2.0 * 9.0 / 16.0);
+                cells[idx] = Some(motion::CellShift {
+                    dx: (8.0 * (1.0 + lens_tan * nx * nx)) as f32,
+                    dy: (8.0 * lens_tan * nx * ny) as f32,
+                    correlation: 0.95,
+                    place: None,
+                });
+            }
+        }
+        let motion = Motion {
+            dx: 8.5,
+            dy: 0.0,
+            confidence: 0.95,
+            cells,
+        };
+        let measured = Measured {
+            size: (256, h),
+            at_us: t,
+            shift: Some((last_t, motion)),
+            resets: host.resets.thumbnail,
+            scene: None,
+        };
+        assert!(host.stage_measured(&measured, t));
+        // Neither fast lens nor legacy lens updated synchronously during stage_measured.
+        assert_eq!(host.lens.tangent(), None);
+        last_t = t;
+    }
+
+    assert!(!host.pending_lens.is_empty());
+    let job = host
+        .fit_job(last_t + 50_000)
+        .expect("staged lens triggers FitJob");
+    assert!(host.pending_lens.is_empty());
+    let fitted = job.run();
+    // Stale fit_epoch discards the fitted result cleanly.
+    host.fit_epoch += 1;
+    let stale_check_epoch = host.fit_epoch;
+    host.publish_fit(fitted);
+    assert_eq!(host.fit_epoch, stale_check_epoch);
+    assert_eq!(host.lens.tangent(), None);
+
+    // Now stage one more batch and publish at matching epoch: LensFast decides a perspective
+    // lens inside FitJob::run() and publishes it.
+    let t = last_t + 16_667;
+    host.on_mouse(20, 0, last_t + 2_000);
+    let mut cells = [None; motion::CELLS];
+    for row in 0..motion::GRID {
+        for col in 0..motion::GRID {
+            let idx = row * motion::GRID + col;
+            let nx = ((col as f64 + 0.5) / motion::GRID as f64 - 0.5) * 2.0;
+            let ny = ((row as f64 + 0.5) / motion::GRID as f64 - 0.5) * (2.0 * 9.0 / 16.0);
+            cells[idx] = Some(motion::CellShift {
+                dx: (8.0 * (1.0 + lens_tan * nx * nx)) as f32,
+                dy: (8.0 * lens_tan * nx * ny) as f32,
+                correlation: 0.95,
+                place: None,
+            });
+        }
+    }
+    let measured = Measured {
+        size: (256, h),
+        at_us: t,
+        shift: Some((
+            last_t,
+            Motion {
+                dx: 8.5,
+                dy: 0.0,
+                confidence: 0.95,
+                cells,
+            },
+        )),
+        resets: host.resets.thumbnail,
+        scene: None,
+    };
+    host.pending_lens.clear();
+    // Re-queue 10 moves and run FitJob -> publish_fit at valid epoch.
+    for k in 0..10 {
+        let mut s = measured;
+        s.shift.as_mut().unwrap().0 = last_t + k;
+        s.at_us = t + k;
+        host.on_mouse(20, 0, last_t + k);
+        assert!(host.stage_measured(&s, t + k));
+    }
+    let job = host.fit_job(t + 300_000).expect("fit job due");
+    let fitted = job.run();
+    host.publish_fit(fitted);
+    assert!(
+        host.lens.tangent().is_some(),
+        "LensFast/Lens must learn via off-lock FitJob and apply on publish_fit"
+    );
+}
+
+#[test]
+fn measurer_reuses_and_invalidates_cached_thumbnail_stats() {
+    let mut measurer = Measurer::default();
+    assert!(measurer.previous_stats.is_none());
+    let f1 = scene(128, 72, 0.0, 0.0, 0);
+    let m1 = measurer.measure(&f1);
+    assert!(m1.shift.is_none());
+    measurer.keep(f1.clone(), true, Resets::default());
+    assert!(
+        measurer.previous_stats.is_some(),
+        "kept baseline must retain cached thumbnail stats"
+    );
+
+    let f2 = scene(128, 72, 2.0, 0.0, 16_667);
+    let m2 = measurer.measure(&f2);
+    assert!(m2.shift.is_some());
+    assert!(m2.scene.is_some());
+    assert_eq!(m2.scene, confidence::scene_change(&f1, &f2));
+
+    // Rejecting clears cached stats; re-keeping restores them; advancing resets clears them.
+    measurer.keep(f2.clone(), false, Resets::default());
+    assert!(
+        measurer.previous_stats.is_none(),
+        "rejected measurement must clear cached baseline stats"
+    );
+    measurer.measure(&f2);
+    measurer.keep(f2.clone(), true, Resets::default());
+    assert!(measurer.previous_stats.is_some());
+    let reset = Resets {
+        thumbnail: 1,
+        ..Resets::default()
+    };
+    measurer.keep(f2, true, reset);
+    assert!(
+        measurer.previous_stats.is_none(),
+        "reset must invalidate cached thumbnail stats"
+    );
 }

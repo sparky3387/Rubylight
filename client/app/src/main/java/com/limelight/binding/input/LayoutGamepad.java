@@ -6,11 +6,11 @@ package com.limelight.binding.input;
  */
 public final class LayoutGamepad {
     private final HeldInputState.Sink sink;
-    private final int[] flags;
-    private final int[] stickSide;
-    private final float[] stickX, stickY;
-    private final int[] triggerSide;
-    private final float[] trigger;
+    private int[] flags;
+    private int[] stickSide;
+    private float[] stickX, stickY;
+    private int[] triggerSide;
+    private float[] trigger;
     private int sentButtons;
     private short sentLx, sentLy, sentRx, sentRy;
     private byte sentLt, sentRt;
@@ -29,11 +29,27 @@ public final class LayoutGamepad {
         this.stickY = new float[slots];
         this.triggerSide = new int[slots];
         this.trigger = new float[slots];
-        clearSlots();
+        clearSlots(0);
     }
 
-    private void clearSlots() {
-        for (int i = 0; i < flags.length; i++) {
+    /**
+     * Ensures at least {@code slotCount} control slots exist, growing backing arrays on layout
+     * sync while preserving active slot state and keeping hot input updates allocation-free.
+     */
+    public void ensureSlotCount(int slotCount) {
+        if (slotCount <= flags.length) return;
+        int prev = flags.length;
+        flags = java.util.Arrays.copyOf(flags, slotCount);
+        stickSide = java.util.Arrays.copyOf(stickSide, slotCount);
+        stickX = java.util.Arrays.copyOf(stickX, slotCount);
+        stickY = java.util.Arrays.copyOf(stickY, slotCount);
+        triggerSide = java.util.Arrays.copyOf(triggerSide, slotCount);
+        trigger = java.util.Arrays.copyOf(trigger, slotCount);
+        clearSlots(prev);
+    }
+
+    private void clearSlots(int from) {
+        for (int i = from; i < flags.length; i++) {
             flags[i] = 0; stickSide[i] = -1; stickX[i] = 0; stickY[i] = 0; triggerSide[i] = -1; trigger[i] = 0;
         }
     }
@@ -68,7 +84,7 @@ public final class LayoutGamepad {
 
     /** Recenters every stick, lets go of every button and trigger, and reports the neutral state once. */
     public void releaseAll() {
-        clearSlots();
+        clearSlots(0);
         if (sent && (sentButtons != 0 || sentLx != 0 || sentLy != 0 || sentRx != 0 || sentRy != 0 || sentLt != 0 || sentRt != 0)) {
             report();
         }

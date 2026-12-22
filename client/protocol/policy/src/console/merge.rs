@@ -1,12 +1,13 @@
 //! Cross-host library merging (`merge_library`, `merge_rich_library`), classic-list
 //! synthesis, and merged `Entry` / `Copy` models.
 
-use super::ClassicApps;
+use super::{ClassicApps, Favourite};
+use crate::http::GameExtra;
 use crate::http::native_api::library::{Artwork, Game, Library, Store};
 use crate::http::native_api::session::{Session, State};
-use crate::http::GameExtra;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 pub const CLASSIC_REVISION: &str = "classic";
 
@@ -220,13 +221,23 @@ impl Entry {
         self.copies.iter().find_map(|c| c.store_name.as_deref())
     }
 
+    /// Nonempty names in copy order. A collection on multiple PCs can occur more than once.
+    pub fn collection_names(&self) -> impl Iterator<Item = &str> {
+        self.copies
+            .iter()
+            .flat_map(|copy| &copy.collections)
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+    }
+
     pub fn collections(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        for copy in &self.copies {
-            for name in &copy.collections {
-                if !out.contains(name) {
-                    out.push(name.clone());
-                }
+        let mut out = Vec::<String>::new();
+        for name in self.collection_names() {
+            if !out
+                .iter()
+                .any(|existing| super::filters::same_collection(existing, name))
+            {
+                out.push(name.to_owned());
             }
         }
         out
@@ -252,14 +263,33 @@ impl Entry {
 /// Merged library snapshot split into `all`, `shown`, and `hidden`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Merged {
-    all: Vec<Entry>,
-    shown: Vec<Entry>,
-    hidden: Vec<Entry>,
+    all: Arc<Vec<Entry>>,
+    shown: Arc<Vec<Entry>>,
+    hidden: Arc<Vec<Entry>>,
 }
 
 impl Merged {
+    /// Share the complete list with the visible view when there is nothing to hide.
+    pub fn of(sources: &[Source<'_>], hidden: &[Favourite]) -> Self {
+        let all = merge_library(sources);
+        if hidden.is_empty() {
+            let all = Arc::new(all);
+            return Self {
+                shown: Arc::clone(&all),
+                all,
+                hidden: Arc::default(),
+            };
+        }
+        let (shown, away) = super::hidden::split_hidden(all.clone(), sources, hidden);
+        Self::from_parts(all, shown, away)
+    }
+
     pub fn from_parts(all: Vec<Entry>, shown: Vec<Entry>, hidden: Vec<Entry>) -> Self {
-        Self { all, shown, hidden }
+        Self {
+            all: Arc::new(all),
+            shown: Arc::new(shown),
+            hidden: Arc::new(hidden),
+        }
     }
 
     pub fn all(&self) -> &[Entry] {
@@ -283,35 +313,10 @@ fn normalized_store(store: Option<&Store>) -> (Option<String>, Option<String>, O
     if source.is_empty() {
         return (None, None, None);
     }
-    let name = s.name.trim();
-    let display = if name.is_empty() {
-        default_store_name(&source)
-    } else {
-        name.to_owned()
-    };
+    let display = super::filters::store_name(&source, &s.name);
     let id = s.id.trim();
     let store_id = (!id.is_empty()).then(|| id.to_owned());
     (Some(source), Some(display), store_id)
-}
-
-fn default_store_name(source: &str) -> String {
-    match source {
-        "steam" => "Steam".to_owned(),
-        "epic" => "Epic Games".to_owned(),
-        "gog" => "GOG".to_owned(),
-        "ea" => "EA".to_owned(),
-        "ubisoft" => "Ubisoft Connect".to_owned(),
-        "microsoft" | "xbox" => "Xbox".to_owned(),
-        "battlenet" => "Battle.net".to_owned(),
-        "playnite" => "Playnite".to_owned(),
-        _ => {
-            let mut chars = source.chars();
-            match chars.next() {
-                None => String::new(),
-                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-            }
-        }
-    }
 }
 
 /// Merges games across `sources` (without extra per-game metadata).
@@ -329,8 +334,14 @@ pub fn merge_library(sources: &[Source<'_>]) -> Vec<Entry> {
 
 /// Merges games across `RichSource`s (preserving `added`, `launchable`, and extended artwork).
 pub fn merge_rich_library(sources: &[RichSource<'_>]) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = Vec::new();
-    let mut by_key: HashMap<String, usize> = HashMap::new();
+    let capacity = sources
+        .iter()
+        .filter_map(|s| s.source.library)
+        .map(|lib| lib.games.len())
+        .max()
+        .unwrap_or(0);
+    let mut entries: Vec<Entry> = Vec::with_capacity(capacity);
+    let mut by_key: HashMap<String, usize> = HashMap::with_capacity(capacity);
 
     for rich in sources {
         let source = &rich.source;
@@ -390,7 +401,12 @@ pub fn merge_rich_library(sources: &[RichSource<'_>]) -> Vec<Entry> {
                         .then(|| m.get(&game.install_id).copied())
                         .flatten()
                 })
-                .or_else(|| rich.extra.is_some().then_some(game.playtime_minutes).flatten());
+                .or_else(|| {
+                    rich.extra
+                        .is_some()
+                        .then_some(game.playtime_minutes)
+                        .flatten()
+                });
             let collections = if let Some(cols) = source.collections {
                 if game.install_id.is_empty() {
                     Vec::new()
@@ -406,7 +422,12 @@ pub fn merge_rich_library(sources: &[RichSource<'_>]) -> Vec<Entry> {
                         .unwrap_or_default()
                 }
             } else if rich.extra.is_some() {
-                game.collections.clone()
+                game.collections
+                    .iter()
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
             } else {
                 Vec::new()
             };
@@ -442,7 +463,11 @@ pub fn merge_rich_library(sources: &[RichSource<'_>]) -> Vec<Entry> {
                 store_id,
                 game_id,
                 has_cover,
-                cover_path: rich.extra.is_some().then(|| game.artwork.cover.clone()).flatten(),
+                cover_path: rich
+                    .extra
+                    .is_some()
+                    .then(|| game.artwork.cover.clone())
+                    .flatten(),
                 cover_version: if rich.extra.is_some() {
                     game.artwork.version.clone()
                 } else {
@@ -456,15 +481,18 @@ pub fn merge_rich_library(sources: &[RichSource<'_>]) -> Vec<Entry> {
                 collections,
             };
 
-            if let Some(&pos) = by_key.get(&key) {
-                entries[pos].copies.push(copy);
-            } else {
-                by_key.insert(key.clone(), entries.len());
-                entries.push(Entry {
-                    key,
-                    title: game.title.clone(),
-                    copies: vec![copy],
-                });
+            match by_key.entry(key) {
+                std::collections::hash_map::Entry::Occupied(slot) => {
+                    entries[*slot.get()].copies.push(copy)
+                }
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    entries.push(Entry {
+                        key: slot.key().clone(),
+                        title: game.title.clone(),
+                        copies: vec![copy],
+                    });
+                    slot.insert(entries.len() - 1);
+                }
             }
         }
     }
@@ -485,6 +513,6 @@ pub fn merge_rich_library(sources: &[RichSource<'_>]) -> Vec<Entry> {
             entry.title = first.title.clone();
         }
     }
-    entries.sort_by_key(|a| a.title.to_lowercase());
+    entries.sort_by_cached_key(|a| a.title.to_lowercase());
     entries
 }

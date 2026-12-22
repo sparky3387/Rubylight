@@ -12,7 +12,7 @@ Rubylight has several ways for more than one person to use the PC. They differ i
 | A friend far away plays along with Nightjar, with no PIN and no port forwarding | [Invite a friend over the internet](#invite-a-friend-over-the-internet) | The same picture | Nightjar and your link |
 | A friend watches or plays along without installing anything | [Guests in the browser](#guests-in-the-browser) | The same picture | A browser and your link |
 | Each player has their own picture in a split-screen game | [Co-op with Nucleus Co-op](#split-screen-co-op) | Their own instance of the game | A paired device each, and a Nucleus Co-op handler for the game |
-| You play on a device while someone else uses the PC | [Background streaming](#background-streaming) | You your game, they the desktop | A paired device |
+| You play a supported game while someone else uses the PC | [Background streaming](#background-streaming) | You see the game and they see the desktop | A controller, paired device and the explicitly selected co-op helper |
 | You move your game to another of your devices, or add a second screen | [Your own devices](#your-own-devices) | Your game | Your paired devices |
 
 ## Guests from other devices
@@ -43,7 +43,9 @@ Every instance runs the whole game, so co-op needs a PC that can run the game se
 
 ## Background streaming
 
-A device plays its own instance of a game while someone else keeps using the PC: the PC's displays, focus, keyboard and mouse stay with the person at the PC, the game's sound leaves the PC's speakers, and only the device's controllers reach the game. A Windows notification tells the person at the PC which device started which game. Games with anti-cheat can't run this way. See [Background streams](nucleus-coop.md#background-streams) and [Background streaming](configuration.md#background-streaming).
+**Workstation** is the default background game mode. This build cannot verify isolated game audio and controllers, so it leaves the game closed. For a supported game, [select and save Co-op helper](nucleus-coop.md#background-streams) explicitly. Rubylight never switches automatically.
+
+The helper runs one game instance with controller input. The person at the PC keeps the desktop, keyboard and mouse and sees a notification when the game starts. Audio may still play on the PC if no virtual playback device is available. Games with anti-cheat cannot use this mode. See [Background streaming](configuration.md#background-streaming).
 
 ## Couch Party Audio
 

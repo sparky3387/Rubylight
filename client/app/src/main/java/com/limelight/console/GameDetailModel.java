@@ -3,8 +3,11 @@ package com.limelight.console;
 import androidx.annotation.StringRes;
 
 import com.limelight.R;
+import com.limelight.computers.GameAction;
 import com.limelight.nativeapi.ConsoleSnapshot;
 import com.limelight.nativeapi.NativeSession;
+import com.limelight.nvstream.http.ComputerDetails;
+import com.limelight.nvstream.http.NvApp;
 
 /**
  * What a game's detail screen offers, from the host's last library and session: play or resume, and how
@@ -69,6 +72,16 @@ public final class GameDetailModel {
         return state != State.IDLE;
     }
 
+    NvApp app() {
+        return CoverLoaders.appOf(title, appId, source);
+    }
+
+    /** A suspended native session can be absent from serverinfo. A different reported game always wins. */
+    boolean stillRunning(NvApp expected, ComputerDetails pc) {
+        return resumes() && GameAction.sameApp(expected, app())
+                && (!pc.hasRunningGame() || expected.matchesRunningApp(pc.runningGameId, pc.runningGameUuid));
+    }
+
     /** Why a host that answers cannot start the game: its library says it is not installed, or not startable. */
     public enum Blocked { NONE, NOT_INSTALLED, NOT_LAUNCHABLE }
 
@@ -114,6 +127,23 @@ public final class GameDetailModel {
     public static GameDetailModel of(ConsoleSnapshot snapshot, String hostUuid, int appId, String fallbackTitle,
                                      String fallbackHostName, boolean hostOnline, boolean nativeHost,
                                      boolean hostControl) {
+        return of(snapshot, hostUuid, appId, fallbackTitle, fallbackHostName, hostOnline, nativeHost, hostControl, null);
+    }
+
+    /**
+     * @param fallbackTitle      shown when the host's library does not list the game
+     * @param hostOnline         whether the host answers now
+     * @param nativeHost         whether the host has the native API
+     * @param hostControl        whether this device has host control there; unknown (not read) counts as no
+     * @param hostReportsRunning whether {@code serverinfo} reports a running game to this device, or null when
+     *                           {@code serverinfo} has not been read. On a native host, {@code /library} marks the
+     *                           current game running for every device while {@code serverinfo} names it only to its
+     *                           owner; when {@code serverinfo} reports nothing and no session is active here, the
+     *                           page offers Play (joining or taking it over) instead of Resume, while keeping Quit game.
+     */
+    public static GameDetailModel of(ConsoleSnapshot snapshot, String hostUuid, int appId, String fallbackTitle,
+                                     String fallbackHostName, boolean hostOnline, boolean nativeHost,
+                                     boolean hostControl, Boolean hostReportsRunning) {
         ConsoleSnapshot.Host host = snapshot.host(hostUuid);
         ConsoleSnapshot.Source source = null;
         String otherRunning = null;
@@ -132,6 +162,7 @@ public final class GameDetailModel {
         }
         State state = State.IDLE;
         NativeSession session = host == null ? null : host.session;
+        boolean runsForOtherDevice = false;
         if (session != null && session.isActive()) {
             if (session.app.appId == appId) {
                 state = session.state == NativeSession.State.SUSPENDED ? State.SUSPENDED : State.RUNNING;
@@ -147,17 +178,26 @@ public final class GameDetailModel {
                 }
             }
         } else if (source != null && source.running) {
-            state = State.RUNNING;
+            // /library marks the host's current game running for every device, while serverinfo
+            // names it only to its owner and /session hides another device's app. Offer Play
+            // (joining or taking it over on the PC) instead of Resume, while keeping Quit game.
+            runsForOtherDevice = hostOnline
+                    && ((session != null && session.heldByOtherDevice())
+                        || (nativeHost && Boolean.FALSE.equals(hostReportsRunning)));
+            if (!runsForOtherDevice) {
+                state = State.RUNNING;
+            }
         }
         if (!hostOnline) {
             // A saved library's running flag is old news; nothing can be resumed or closed on a host that is away.
             state = State.IDLE;
+            runsForOtherDevice = false;
             otherRunning = null;
         }
-        if (state != State.IDLE) {
+        if (state != State.IDLE || runsForOtherDevice) {
             otherRunning = null;
         }
-        EndAction end = state == State.IDLE ? EndAction.NONE
+        EndAction end = (state == State.IDLE && !runsForOtherDevice) ? EndAction.NONE
                 : nativeHost && hostControl ? EndAction.CLOSE_GAME : EndAction.QUIT;
         return new GameDetailModel(hostUuid, host != null ? host.name : fallbackHostName,
                 source != null ? source.title : fallbackTitle, appId, source, state, hostOnline, end, otherRunning,

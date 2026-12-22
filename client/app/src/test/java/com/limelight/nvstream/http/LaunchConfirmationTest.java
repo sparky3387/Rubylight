@@ -1,19 +1,12 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import com.limelight.nvstream.ConnectionContext;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import static com.limelight.nvstream.http.LaunchConfirmation.State.*;
 import static org.junit.Assert.*;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class LaunchConfirmationTest {
     @Test
     public void onlyHostConfirmationMessagesAllowASecondLaunch() throws Exception {

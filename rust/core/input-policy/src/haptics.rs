@@ -108,9 +108,15 @@ impl Packetizer {
         }
     }
     pub fn push(&mut self, stereo: &[u8], now: Instant) -> Vec<Vec<u8>> {
+        let mut result = vec![];
+        self.push_with(stereo, now, |packet| result.push(packet));
+        result
+    }
+
+    pub(crate) fn push_with(&mut self, stereo: &[u8], now: Instant, mut emit: impl FnMut(Vec<u8>)) {
         if !stereo.len().is_multiple_of(4) {
             self.clear();
-            return vec![];
+            return;
         }
         if self
             .last
@@ -119,14 +125,28 @@ impl Packetizer {
             self.pending.clear();
         }
         self.last = Some(now);
-        let mut result = vec![];
-        for frame in stereo.as_chunks::<4>().0 {
-            self.pending.extend_from_slice(frame);
-            if self.pending.len() == FRAMES * 4 {
-                result.push(std::mem::take(&mut self.pending));
+        let packet_bytes = FRAMES * 4;
+        let mut rest = stereo;
+        if !self.pending.is_empty() {
+            let need = packet_bytes - self.pending.len();
+            let take = rest.len().min(need);
+            if self.pending.capacity() < packet_bytes {
+                self.pending.reserve_exact(need);
+            }
+            self.pending.extend_from_slice(&rest[..take]);
+            rest = &rest[take..];
+            if self.pending.len() == packet_bytes {
+                emit(std::mem::take(&mut self.pending));
             }
         }
-        result
+        while rest.len() >= packet_bytes {
+            emit(rest[..packet_bytes].to_vec());
+            rest = &rest[packet_bytes..];
+        }
+        if !rest.is_empty() {
+            self.pending.reserve_exact(packet_bytes);
+            self.pending.extend_from_slice(rest);
+        }
     }
 }
 
@@ -253,5 +273,54 @@ mod tests {
         }
         assert_eq!(frames[95], [0, 0]);
         assert!(frames[96..].iter().all(|&f| f == [0, 0]));
+    }
+
+    #[test]
+    fn bulk_packetizer_matches_multi_packet_framing_and_tail_recombination() {
+        let mut p = Packetizer::default();
+        let t0 = Instant::now();
+        let frame = |i: u16| -> [u8; 4] {
+            let [lo, hi] = i.to_le_bytes();
+            [lo, hi, lo ^ 0xff, hi]
+        };
+
+        // 2.5 packets pushed at once (2 * FRAMES + half buffered frames).
+        let n = FRAMES as u16;
+        let half = (FRAMES / 2) as u16;
+        let first_batch: Vec<u8> = (0..(2 * n + half)).flat_map(frame).collect();
+        let out1 = p.push(&first_batch, t0);
+        assert_eq!(out1.len(), 2);
+        assert_eq!(out1[0].len(), FRAMES * 4);
+        assert_eq!(out1[1].len(), FRAMES * 4);
+        assert_eq!(&out1[0][..4], &frame(0));
+        assert_eq!(&out1[1][..4], &frame(n));
+
+        // Completing the buffered packet plus another full packet + 4 leftover frames.
+        let need = n - half;
+        let end = 2 * n + half + need + n + 4;
+        let second_batch: Vec<u8> = ((2 * n + half)..end).flat_map(frame).collect();
+        let mut out2 = Vec::new();
+        p.push_with(&second_batch, t0 + Duration::from_millis(5), |pkt| {
+            out2.push(pkt)
+        });
+        assert_eq!(out2.len(), 2);
+        assert_eq!(&out2[0][..4], &frame(2 * n));
+        assert_eq!(
+            &out2[0][(half as usize) * 4..((half as usize) + 1) * 4],
+            &frame(2 * n + half)
+        );
+        assert_eq!(&out2[1][..4], &frame(3 * n));
+
+        // Odd-byte push clears partial state cleanly; stale pending expires on MAX_AGE.
+        assert!(p.push(&[1, 2, 3], t0 + Duration::from_millis(6)).is_empty());
+        assert!(p.flush_tail().is_none());
+        let tail_seed: Vec<u8> = (0..10u16).flat_map(frame).collect();
+        assert!(p.push(&tail_seed, t0 + Duration::from_millis(8)).is_empty());
+        let stale: Vec<u8> = (10..100u16).flat_map(frame).collect();
+        assert!(
+            p.push(&stale, t0 + MAX_AGE + Duration::from_millis(10))
+                .is_empty(),
+            "stale tail must be cleared before buffering the new chunk"
+        );
     }
 }

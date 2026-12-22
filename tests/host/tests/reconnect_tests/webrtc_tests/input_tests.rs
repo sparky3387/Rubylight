@@ -184,7 +184,16 @@ async fn gamepad_mouse_mode_moves_the_pointer_and_lets_go_of_its_buttons() -> Re
             .any(|e| matches!(e, Input::Controller { buttons, .. } if *buttons != 0))
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(850)).await;
+    poll_while(
+        "Start held across 750 ms mouse-mode threshold",
+        WAIT,
+        Duration::from_millis(800),
+        || {
+            send(START, 0.);
+            true
+        },
+    )
+    .await;
     until("mouse mode on", WAIT, || {
         send(0, 0.);
         peer.heard("mouse-mode")
@@ -210,11 +219,22 @@ async fn gamepad_mouse_mode_moves_the_pointer_and_lets_go_of_its_buttons() -> Re
     })
     .await;
     injected(&rec, button_event(1, false)).await;
-    // The pointer stops with the mode.
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    // Drain any in-flight tick at disconnect, then confirm the 50 ms tick stays stopped.
+    wait_settled(
+        "in-flight pointer events drained after disconnect",
+        Duration::from_millis(500),
+        Duration::from_millis(80),
+        || rec.events().len(),
+    )
+    .await;
     let before = rec.events().len();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(rec.events().len(), before, "the tick kept running");
+    poll_while(
+        "pointer tick stopped after disconnect",
+        Duration::from_millis(300),
+        Duration::from_millis(160),
+        || rec.events().len() == before,
+    )
+    .await;
     assert_eq!(
         buttons_of(&rec.events(), true),
         buttons_of(&rec.events(), false)
@@ -401,10 +421,22 @@ async fn a_device_without_the_controller_bit_gets_no_pad_and_no_mouse_mode() -> 
     let (_ws, peer) = live(&web, !(PAD | KEYBOARD)).await;
     peer.gamepad(&connected(0));
     peer.gamepad(&state(0, 1, START, 0.));
-    tokio::time::sleep(Duration::from_millis(850)).await;
+    poll_while(
+        "Start hold ignored without controller permission",
+        WAIT,
+        Duration::from_millis(800),
+        || peer.heard("mouse-mode").is_empty() && peer.heard("rumble").is_empty(),
+    )
+    .await;
     peer.gamepad(&state(0, 2, START, 1.));
     peer.gamepad(&state(0, 3, 0, 1.));
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    poll_while(
+        "released Start without controller permission stays ignored",
+        Duration::from_millis(300),
+        Duration::from_millis(150),
+        || rec.events().is_empty() && peer.heard("mouse-mode").is_empty(),
+    )
+    .await;
     // The mouse it may use works, so the gamepad frames had their chance to arrive.
     peer.input(r#"{"v":1,"type":"mouse-move","dx":5,"dy":0}"#);
     injected(&rec, Input::Relative { x: 5, y: 0 }).await;
@@ -412,6 +444,52 @@ async fn a_device_without_the_controller_bit_gets_no_pad_and_no_mouse_mode() -> 
     assert!(peer.heard("mouse-mode").is_empty());
     assert!(peer.heard("rumble").is_empty());
     Ok(())
+}
+
+/// Polls `invariant` every 25 ms up to `max_wait`, failing at once if it becomes false and
+/// returning once it has held continuously for `min_hold`.
+async fn poll_while(
+    what: &str,
+    max_wait: Duration,
+    min_hold: Duration,
+    mut invariant: impl FnMut() -> bool,
+) {
+    let start = Instant::now();
+    let deadline = start + max_wait;
+    loop {
+        assert!(invariant(), "invariant failed while waiting: {what}");
+        if start.elapsed() >= min_hold {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out holding invariant: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// Waits until `sample()` stops changing across `stable_for`, bounded by `timeout`.
+async fn wait_settled<T: Eq + Copy>(
+    what: &str,
+    timeout: Duration,
+    stable_for: Duration,
+    mut sample: impl FnMut() -> T,
+) {
+    let deadline = Instant::now() + timeout;
+    let mut last = sample();
+    let mut stable_since = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let current = sample();
+        if current != last {
+            last = current;
+            stable_since = Instant::now();
+        } else if stable_since.elapsed() >= stable_for {
+            return;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

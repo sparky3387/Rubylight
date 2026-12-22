@@ -43,8 +43,8 @@ public class SettingsRowCountTest {
         context().getSharedPreferences("SettingsScreenState", Context.MODE_PRIVATE).edit().clear().commit();
     }
 
-    /** Settings' rows at the defaults, every More row open (+audio_output_device, +hdr_calibration, +radial_wheel, +stick_calibration, +hud_customize, +audio_haptics, +backup_and_sync, +mute_on_focus_loss, +wake_on_lan, +checkbox_auto_quick_suspend, +list_steam_haptics_target, +list_emulated_controller, +list_hevc_low_latency_mode, +checkbox_ui_sounds; category_usb_controllers is hidden without USB host and HDR rows are hidden without HDR10). */
-    static final int ROWS_AT_DEFAULTS = 128;
+    /** Settings' rows at the defaults, every More row open (+audio_output_device, +hdr_calibration, +radial_wheel, +stick_calibration, +hud_customize, +audio_haptics, +backup_and_sync, +mute_on_focus_loss, +wake_on_lan, +checkbox_auto_quick_suspend, +list_steam_haptics_target, +list_emulated_controller, +list_hevc_low_latency_mode, +list_low_latency_release_mode, +checkbox_ui_sounds, +checkbox_home_artwork, +conntest_auto, +color_lut, +checkbox_vulkan_front_buffer, +checkbox_wifi_keepawake, +list_work_shortcut_mode; category_usb_controllers is hidden without USB host, list_mtk_low_latency_mode is hidden without MediaTek decoders, and HDR rows are hidden without HDR10; the waveform fallback counts here since it lives in Audio, not the hidden USB category). */
+    static final int ROWS_AT_DEFAULTS = 136;
 
     @Test
     public void rowCountsAtTheDefaults() {

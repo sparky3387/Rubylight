@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">Adımlı kumanda faresi</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">Kumanda fare modunda küçük arayüz hedefleri için imleci sabit piksel adımlarıyla kaydırmak üzere X\'i basılı tutun. Adım boyutunu (1-128 px) değiştirmek için Y\'ye basın.</string>
-    <string name="stream_mouse_step">Fare adımı: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">Sistem tuşlarını gönder</string>
     <string name="title_checkbox_back_as_meta">Klavyedeki Geri tuşu Windows tuşu gönderir</string>
     <string name="summary_checkbox_back_as_meta">Fiziksel klavyedeki Back tuşunu Esc yerine Windows tuşuna eşler. Android\'in Geri hareketi ve Kontrol Merkezi kısayolu çalışmaya devam eder.</string>

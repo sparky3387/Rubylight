@@ -15,6 +15,7 @@ fn join_ask<'a>() -> JoinAsk<'a> {
         identity: "b",
         claim_live: false,
         second_screen: false,
+        guest: false,
     }
 }
 
@@ -178,11 +179,25 @@ fn roam_continue_here_and_multiclient_join_rules() {
         ),
         None
     );
-    // Explicitly joining Desktop shares the running Desktop's virtual display,
-    // while a plain non-resuming stream of Desktop keeps a display of its own.
+    // Under per_client, another paired device streaming Desktop (even via Stream
+    // here too / `/resume`) gets its own virtual display, while an admitted guest
+    // joining Desktop mirrors the owner's virtual display (#297).
     assert_eq!(
         joined_display(
             &join_ask(),
+            Some(JoinedGame {
+                desktop: true,
+                ..joined_game(Some("a")).unwrap()
+            })
+        ),
+        None
+    );
+    assert_eq!(
+        joined_display(
+            &JoinAsk {
+                guest: true,
+                ..join_ask()
+            },
             Some(JoinedGame {
                 desktop: true,
                 ..joined_game(Some("a")).unwrap()
@@ -328,16 +343,75 @@ fn recovery_retries_layout_every_second_but_sets_mode_once() {
     assert_eq!(machine.phase, SessionPhase::Recovering { streams: 1 });
     assert_eq!(machine.phase.active_streams(), 1);
     assert!(machine.recovery.due(start));
+    assert!(machine.recovery.layout_pending());
+    // The layout failed once and must be tried again.
+    assert!(machine.recovery.due(start + Duration::from_secs(1)));
+    assert!(machine.recovery.layout_pending());
     assert!(machine.recovery.take_mode());
 
-    // Retry cadence is 1s; mode is not retried after first attempt.
-    assert!(!machine.recovery.due(start + Duration::from_millis(200)));
-    assert!(machine.recovery.due(start + Duration::from_secs(1)));
-    assert!(!machine.recovery.take_mode());
+    // Repeated HDR failures must never switch a returning monitor back off.
+    assert!(!machine.recovery.due(start + Duration::from_millis(1200)));
+    for secs in 2..5 {
+        assert!(machine.recovery.due(start + Duration::from_secs(secs)));
+        assert!(!machine.recovery.layout_pending());
+        assert!(!machine.recovery.take_mode());
+    }
 
     machine.finish_recovery();
     assert_eq!(machine.phase, SessionPhase::Active { streams: 1 });
     assert!(!machine.recovery.due(start + Duration::from_secs(5)));
+}
+
+#[test]
+fn a_departure_during_hdr_retries_still_gets_a_layout_repair() {
+    let start = Instant::now();
+    let mut machine = DisplaySessionMachine::launch(start, 0, 0, false, false);
+    machine.begin_recovery(start);
+    assert!(!machine.layout_check_due(start));
+    assert!(machine.recovery.due(start));
+    assert!(machine.recovery.take_mode());
+
+    let next = start + Duration::from_secs(1);
+    assert!(machine.layout_check_due(next));
+    assert!(machine.notice_departure(1, next));
+    assert!(machine.recovery.due(next));
+    assert!(!machine.recovery.layout_pending());
+    let settled = next + LayoutWatch::DEPARTURE_SETTLE;
+    assert!(machine.layout_check_due(settled));
+    assert!(machine.layout_watch.departure_due(settled));
+    assert!(machine.recovery.pending);
+}
+
+#[test]
+fn recovery_tracks_the_first_live_layout_through_retries_and_unlock() {
+    let start = Instant::now();
+    let mut machine = DisplaySessionMachine::launch(start, 0, 0, false, false);
+    let monitor = vec!["monitor".to_string()];
+    machine.begin_recovery(start);
+    machine.recovery.live_layout = true;
+    assert!(machine.recovery.due(start));
+    machine.observe_desktop_change(true, 1, false, false, start);
+    // Scale/layout has been refused for longer than the ordinary grace period.
+    let unlock = start + LayoutWatch::EXCUSE * 2;
+    assert!(machine.recovery.due(unlock));
+    assert!(machine.recovery.live_layout);
+    assert_eq!(
+        machine.observe_desktop_change(false, 1, false, false, unlock),
+        Some(PrimaryChange::Secure)
+    );
+    for i in 1..=4 {
+        let now = unlock + Duration::from_secs(i);
+        machine.layout_watch.observe_recovery(&monitor, now, false);
+        machine.layout_watch.reapplied(&monitor, now);
+    }
+    assert!(machine.layout_watch.kept().is_empty());
+    assert!(machine.recovery.take_mode());
+    assert!(machine.recovery.due(unlock + Duration::from_secs(5)));
+    assert!(!machine.recovery.live_layout, "HDR retry");
+    machine.finish_recovery();
+    machine.detach_stream();
+    machine.begin_recovery(unlock + Duration::from_secs(6));
+    assert!(!machine.recovery.live_layout, "resume");
 }
 
 #[test]
@@ -508,7 +582,10 @@ fn browser_layout_and_mode_compatibility_decisions() {
     ));
     assert!(display_shows_game(Some("a"), Some("a")));
     assert!(!display_shows_game(Some("b"), Some("a")));
+    // Guest-to-independent reconnect: a retained display on "a" does not satisfy target "b".
+    assert!(!display_shows_game(Some("a"), Some("b")));
     assert!(display_shows_game(None, Some("a")));
+    assert!(display_shows_game(Some("a"), None));
 
     assert_eq!(
         display_changes(false, true, true),
@@ -549,4 +626,151 @@ fn browser_layout_and_mode_compatibility_decisions() {
     assert!(brings_back_game(false, true));
     assert!(!brings_back_game(true, true));
     assert!(!brings_back_game(false, false));
+}
+
+#[test]
+fn retained_display_matches_covers_physical_virtual_and_joined_transitions() {
+    // Physical guest -> physical guest reuses the retained physical guest lease.
+    assert!(retained_display_matches(
+        None, true, true, false, false, None
+    ));
+    // Owned physical -> physical guest must drop so the guest lease starts with joined=true.
+    assert!(!retained_display_matches(
+        None, false, true, false, false, None
+    ));
+    // Virtual -> physical guest must drop to join the physical display instead.
+    assert!(!retained_display_matches(
+        Some("b"),
+        false,
+        true,
+        false,
+        false,
+        None
+    ));
+    assert!(!retained_display_matches(
+        Some("a"),
+        true,
+        true,
+        false,
+        false,
+        None
+    ));
+
+    // Physical guest -> independent virtual Desktop under per_client must drop so fresh
+    // preparation creates this device's own virtual display with joined=false.
+    assert!(!retained_display_matches(
+        None,
+        true,
+        false,
+        true,
+        false,
+        Some("b")
+    ));
+    // Physical guest -> independent physical Desktop must also drop to clear joined=true
+    // and reapply the physical display mode/authority.
+    assert!(retained_display_matches(
+        None, false, false, false, false, None
+    ));
+    assert!(!retained_display_matches(
+        None, true, false, false, false, None
+    ));
+
+    // Owned physical (e.g. lock-screen fallback or earlier hostDisplay=physical) ->
+    // independent virtual Desktop must drop to try creating the requested virtual display.
+    assert!(!retained_display_matches(
+        None,
+        false,
+        false,
+        true,
+        false,
+        Some("b")
+    ));
+    // Retained virtual display -> independent physical Desktop must drop to switch to physical.
+    assert!(!retained_display_matches(
+        Some("b"),
+        false,
+        false,
+        false,
+        false,
+        None
+    ));
+
+    // Virtual guest on "a" -> virtual guest on "a" reuses; -> independent Desktop on "b" drops.
+    assert!(retained_display_matches(
+        Some("a"),
+        true,
+        false,
+        true,
+        true,
+        Some("a")
+    ));
+    assert!(!retained_display_matches(
+        Some("a"),
+        true,
+        false,
+        true,
+        false,
+        Some("b")
+    ));
+    // A stale joined=true virtual lease on "a" must not be reused for a non-joining launch on "a".
+    assert!(!retained_display_matches(
+        Some("a"),
+        true,
+        false,
+        true,
+        false,
+        Some("a")
+    ));
+    // Virtual owner on "a" reuses when reconnecting to its own running game or Desktop.
+    assert!(retained_display_matches(
+        Some("a"),
+        false,
+        false,
+        true,
+        true,
+        Some("a")
+    ));
+    assert!(retained_display_matches(
+        Some("a"),
+        false,
+        false,
+        true,
+        false,
+        Some("a")
+    ));
+    // Own display on "b" drops when joining a live running game on "a".
+    assert!(!retained_display_matches(
+        Some("b"),
+        false,
+        false,
+        true,
+        true,
+        Some("a")
+    ));
+    // Shared mode: rejects before a shared GUID exists (expected=None) and when identity differs,
+    // and reuses only when identity matches the shared GUID.
+    assert!(!retained_display_matches(
+        Some("b"),
+        false,
+        false,
+        true,
+        false,
+        None
+    ));
+    assert!(!retained_display_matches(
+        Some("b"),
+        false,
+        false,
+        true,
+        false,
+        Some("shared-guid")
+    ));
+    assert!(retained_display_matches(
+        Some("shared-guid"),
+        false,
+        false,
+        true,
+        false,
+        Some("shared-guid")
+    ));
 }

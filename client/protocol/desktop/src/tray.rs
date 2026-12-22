@@ -46,6 +46,56 @@ pub fn should_hide_on_close(
         && !closes_app
 }
 
+/// Whether a tray watcher is actually present to show the icon: `SDL_CreateTray` succeeding
+/// (Windows/macOS native, and SDL's Linux StatusNotifier backend) does not prove a Linux
+/// desktop has an `org.kde.StatusNotifierWatcher` to render it — hiding then would trap the
+/// window with no way back. The app gate must hide only when this holds:
+/// `tray::should_hide_on_close(..., self.tray.is_active() && tray::tray_available(), ...)`
+/// in `can_hide_to_tray` (app.rs). On non-Linux the native tray has no watcher to ask.
+/// A failed query answers `false` (never hide on a guess). The D-Bus round trip (≤2 s) is
+/// cached for the process: watcher presence at startup decides hide-to-tray for the session.
+pub fn tray_available() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *AVAILABLE.get_or_init(query_tray_watcher)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_tray_watcher() -> bool {
+    {
+        use zbus::blocking::{Proxy, connection::Builder};
+        let query = || -> zbus::Result<bool> {
+            let connection = Builder::session()?
+                .method_timeout(std::time::Duration::from_secs(2))
+                .build()?;
+            let dbus = Proxy::new(
+                &connection,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            )?;
+            dbus.call::<_, _, bool>("NameHasOwner", &("org.kde.StatusNotifierWatcher",))
+        };
+        match query() {
+            Ok(present) => present,
+            Err(e) => {
+                eprintln!("nightjar: tray watcher check failed, not offering hide-to-tray: {e}");
+                false
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
 /// Formats the live Wake relay status line shown inside the tray menu when the LAN wake relay is
 /// enabled or active; returns `None` when the wake relay is completely off.
 pub fn wake_relay_tray_label(enabled: bool, status: &WakeRelayView) -> Option<String> {
@@ -102,13 +152,63 @@ impl MenuCopy {
     }
 }
 
+/// Lightweight snapshot of the inputs that drive `MenuCopy` so steady-state `SystemTray::sync`
+/// calls at 60–240+ Hz do zero heap allocations and skip redundant backend updates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TraySyncKey {
+    wake_enabled: bool,
+    running: bool,
+    paused_for_stream: bool,
+    conflict: bool,
+    targets: usize,
+    show_label: &'static str,
+}
+
+impl TraySyncKey {
+    fn current(wake_enabled: bool, wake_status: &WakeRelayView) -> Self {
+        Self {
+            wake_enabled,
+            running: wake_status.running,
+            paused_for_stream: wake_status.paused_for_stream,
+            conflict: wake_status.conflict,
+            targets: wake_status.targets,
+            show_label: tr("Show Nightjar"),
+        }
+    }
+}
+
+enum TrayBackend {
+    Live(PlatformTray),
+    #[cfg(test)]
+    Fake(std::sync::Arc<std::sync::Mutex<Vec<MenuCopy>>>),
+}
+
+impl TrayBackend {
+    fn update(&mut self, copy: MenuCopy) {
+        match self {
+            Self::Live(platform) => platform.update(copy),
+            #[cfg(test)]
+            Self::Fake(updates) => updates.lock().unwrap().push(copy),
+        }
+    }
+
+    fn destroy(self) {
+        match self {
+            Self::Live(platform) => platform.destroy(),
+            #[cfg(test)]
+            Self::Fake(_) => {}
+        }
+    }
+}
+
 /// Cross-platform system tray owner managed by `App`.
 pub struct SystemTray {
-    backend: Option<PlatformTray>,
+    backend: Option<TrayBackend>,
     rx: Receiver<TrayEvent>,
     tx: Sender<TrayEvent>,
     waker: Waker,
     last_copy: Option<MenuCopy>,
+    last_sync: Option<TraySyncKey>,
     /// Set once `PlatformTray::create` fails while `want_active` stays true so we log once
     /// instead of retrying at 60–240 Hz; cleared when `want_active` toggles back to `false`.
     create_failed: bool,
@@ -123,6 +223,7 @@ impl SystemTray {
             tx,
             waker,
             last_copy: None,
+            last_sync: None,
             create_failed: false,
         }
     }
@@ -134,7 +235,9 @@ impl SystemTray {
 
     /// Synchronizes tray presence and menu/tooltip text with `want_active` and wake relay status.
     pub fn sync(&mut self, want_active: bool, wake_enabled: bool, wake_status: &WakeRelayView) {
-        self.sync_with(want_active, wake_enabled, wake_status, PlatformTray::create);
+        self.sync_with(want_active, wake_enabled, wake_status, |copy, tx, waker| {
+            PlatformTray::create(copy, tx, waker).map(TrayBackend::Live)
+        });
     }
 
     fn sync_with<F>(
@@ -144,22 +247,27 @@ impl SystemTray {
         wake_status: &WakeRelayView,
         create: F,
     ) where
-        F: FnOnce(MenuCopy, Sender<TrayEvent>, Waker) -> Result<PlatformTray, String>,
+        F: FnOnce(MenuCopy, Sender<TrayEvent>, Waker) -> Result<TrayBackend, String>,
     {
         if !want_active {
             self.destroy();
             self.create_failed = false;
             return;
         }
+        if self.backend.is_none() && self.create_failed {
+            return;
+        }
+        let key = TraySyncKey::current(wake_enabled, wake_status);
+        if self.backend.is_some() && self.last_sync == Some(key) {
+            return;
+        }
         let copy = MenuCopy::current(wake_enabled, wake_status);
         if self.backend.is_none() {
-            if self.create_failed {
-                return;
-            }
             match create(copy.clone(), self.tx.clone(), self.waker.clone()) {
                 Ok(backend) => {
                     self.backend = Some(backend);
                     self.last_copy = Some(copy);
+                    self.last_sync = Some(key);
                 }
                 Err(why) => {
                     self.create_failed = true;
@@ -174,6 +282,7 @@ impl SystemTray {
             }
             self.last_copy = Some(copy);
         }
+        self.last_sync = Some(key);
     }
 
     /// Drains any pending tray events (`Show` / `Quit`).
@@ -192,6 +301,7 @@ impl SystemTray {
             backend.destroy();
         }
         self.last_copy = None;
+        self.last_sync = None;
     }
 }
 
@@ -283,7 +393,7 @@ mod platform {
                 .name("nightjar-tray".into())
                 .spawn(move || run_tray_thread(state_for_thread, ready_tx))
                 .map_err(|e| format!("could not spawn tray thread: {e}"))?;
-            match ready_rx.recv() {
+            match ready_rx.recv_timeout(std::time::Duration::from_secs(10)) {
                 Ok(Ok(hwnd)) => Ok(Self {
                     hwnd,
                     shared,
@@ -294,7 +404,12 @@ mod platform {
                     let _ = thread.join();
                     Err(why)
                 }
-                Err(_) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // Let the stuck thread go, as voice capture does: joining here
+                    // could wait as long as it is stuck.
+                    Err("the tray thread (nightjar-tray) did not start within 10 s".into())
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     let _ = thread.join();
                     Err("tray thread exited before initializing".into())
                 }
@@ -423,7 +538,7 @@ mod platform {
             let _ = ready.send(Ok(hwnd.0 as isize));
 
             let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            while should_continue_message_loop(GetMessageW(&mut msg, None, 0, 0).0) {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
@@ -447,6 +562,8 @@ mod platform {
         // in `run_tray_thread` until after `GetMessageW` exits on this exact thread.
         let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const WindowState;
         if !ptr.is_null() {
+            // SAFETY: `ptr` was checked non-null and points to the live `WindowState` owned by
+            // `run_tray_thread` until after `GetMessageW` exits on this thread.
             let win_state = unsafe { &*ptr };
             let state = &win_state.shared;
             if msg == WM_TRAYICON {
@@ -458,6 +575,7 @@ mod platform {
                         return LRESULT(0);
                     }
                     WM_RBUTTONUP | WM_CONTEXTMENU => {
+                        // SAFETY: `hwnd` is our live tray window on the tray thread and `state` is borrowed from its `WindowState`.
                         unsafe { show_context_menu(hwnd, state) };
                         return LRESULT(0);
                     }
@@ -470,6 +588,7 @@ mod platform {
                 {
                     write_tip(&mut nid.szTip, &copy.tooltip);
                     nid.uFlags = NIF_TIP;
+                    // SAFETY: `nid` is a valid initialized `NOTIFYICONDATAW` for our live tray icon.
                     let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, nid) };
                     nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 }
@@ -478,24 +597,30 @@ mod platform {
                 if let Ok(mut nid_guard) = win_state.nid.try_borrow_mut()
                     && let Some(nid) = nid_guard.take()
                 {
+                    // SAFETY: `nid` is the registered `NOTIFYICONDATAW` for our live tray icon.
                     let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
                 }
+                // SAFETY: `hwnd` is our tray window being closed on its owning thread.
                 let _ = unsafe { DestroyWindow(hwnd) };
+                // SAFETY: posts `WM_QUIT` to this tray thread's message queue to exit `GetMessageW`.
                 unsafe { PostQuitMessage(0) };
                 return LRESULT(0);
             } else if state.taskbar_created != 0 && msg == state.taskbar_created {
                 if let Ok(nid_guard) = win_state.nid.try_borrow()
                     && let Some(nid) = nid_guard.as_ref()
                 {
+                    // SAFETY: `nid` is our initialized `NOTIFYICONDATAW` being re-registered after Explorer restart.
                     let _ = unsafe { Shell_NotifyIconW(NIM_ADD, nid) };
                 }
                 return LRESULT(0);
             }
         }
+        // SAFETY: forwards unhandled window messages to the default Win32 window procedure.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }
 
     unsafe fn show_context_menu(hwnd: HWND, state: &SharedState) {
+        // SAFETY: creates a Win32 popup menu handle on the tray thread, destroyed before return.
         let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
             return;
         };
@@ -511,6 +636,8 @@ mod platform {
             });
         let show_w = wide_null(&copy.show);
         let quit_w = wide_null(&copy.quit);
+        // SAFETY: `menu` is a live HMENU created above, `hwnd` is the tray window on this thread,
+        // and every wide string buffer stays alive across its `AppendMenuW` call.
         unsafe {
             let _ = AppendMenuW(menu, MF_STRING, CMD_SHOW, PCWSTR(show_w.as_ptr()));
             let _ = SetMenuDefaultItem(menu, CMD_SHOW as u32, 0);
@@ -554,7 +681,7 @@ mod platform {
     }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 mod platform {
     use super::*;
 
@@ -575,7 +702,7 @@ mod platform {
     }
 }
 
-#[cfg(not(any(windows, target_os = "ios")))]
+#[cfg(not(any(windows, target_os = "ios", target_os = "tvos")))]
 mod platform {
     use super::*;
     use sdl3_sys::everything::*;
@@ -643,13 +770,16 @@ mod platform {
             if tray.is_null() {
                 return Err(crate::sdl::error());
             }
+            // SAFETY: `tray` is a live non-null `SDL_Tray` created on the main thread above.
             let menu = unsafe { SDL_CreateTrayMenu(tray) };
             if menu.is_null() {
+                // SAFETY: `tray` was created above and is cleaned up on menu creation failure.
                 unsafe { SDL_DestroyTray(tray) };
                 return Err(crate::sdl::error());
             }
             let mut callbacks = Vec::with_capacity(2);
             let show_c = CString::new(copy.show.as_str()).unwrap_or_default();
+            // SAFETY: `menu` is a live `SDL_TrayMenu` and `show_c` is a NUL-terminated C string.
             let show_entry =
                 unsafe { SDL_InsertTrayEntryAt(menu, -1, show_c.as_ptr(), SDL_TRAYENTRY_BUTTON) };
             if !show_entry.is_null() {
@@ -658,6 +788,8 @@ mod platform {
                     tx: tx.clone(),
                     waker: waker.clone(),
                 }));
+                // SAFETY: `show_entry` is non-null; `ptr` is owned by `callbacks` and reclaimed
+                // only after `SDL_DestroyTray`.
                 unsafe {
                     SDL_SetTrayEntryCallback(show_entry, Some(on_entry), ptr.cast::<c_void>())
                 };
@@ -665,6 +797,7 @@ mod platform {
             }
             let wake_entry = if let Some(wake) = &copy.wake_relay {
                 let wake_c = CString::new(wake.as_str()).unwrap_or_default();
+                // SAFETY: `menu` is a live `SDL_TrayMenu` and `wake_c` is a NUL-terminated C string.
                 unsafe {
                     SDL_InsertTrayEntryAt(
                         menu,
@@ -676,10 +809,12 @@ mod platform {
             } else {
                 std::ptr::null_mut()
             };
+            // SAFETY: `menu` is a live `SDL_TrayMenu`; a null label inserts a separator entry.
             unsafe {
                 let _ = SDL_InsertTrayEntryAt(menu, -1, std::ptr::null(), SDL_TrayEntryFlags(0));
             }
             let quit_c = CString::new(copy.quit.as_str()).unwrap_or_default();
+            // SAFETY: `menu` is a live `SDL_TrayMenu` and `quit_c` is a NUL-terminated C string.
             let quit_entry =
                 unsafe { SDL_InsertTrayEntryAt(menu, -1, quit_c.as_ptr(), SDL_TRAYENTRY_BUTTON) };
             if !quit_entry.is_null() {
@@ -688,6 +823,8 @@ mod platform {
                     tx,
                     waker,
                 }));
+                // SAFETY: `quit_entry` is non-null; `ptr` is owned by `callbacks` and reclaimed
+                // only after `SDL_DestroyTray`.
                 unsafe {
                     SDL_SetTrayEntryCallback(quit_entry, Some(on_entry), ptr.cast::<c_void>())
                 };
@@ -768,6 +905,11 @@ mod platform {
 }
 
 use platform::PlatformTray;
+
+#[cfg(windows)]
+fn should_continue_message_loop(get_message_ret: i32) -> bool {
+    get_message_ret > 0
+}
 
 #[cfg(test)]
 mod tests {
@@ -881,5 +1023,54 @@ mod tests {
         }
         assert_eq!(attempts, 2);
         assert!(!tray.is_active());
+    }
+
+    #[test]
+    fn steady_state_tray_sync_skips_redundant_updates_until_state_changes() {
+        let waker: Waker = std::sync::Arc::new(|| {});
+        let mut tray = SystemTray::new(waker);
+        let mut status = WakeRelayView::default();
+        let updates = std::sync::Arc::new(std::sync::Mutex::new(Vec::<MenuCopy>::new()));
+        let mut creates = 0usize;
+
+        for _ in 0..10 {
+            let updates = updates.clone();
+            tray.sync_with(true, true, &status, |copy, _, _| {
+                creates += 1;
+                assert_eq!(copy.wake_relay.as_deref(), Some("Wake relay: starting…"));
+                Ok(TrayBackend::Fake(updates))
+            });
+        }
+        assert_eq!(creates, 1);
+        assert!(tray.is_active());
+        assert!(updates.lock().unwrap().is_empty());
+
+        // Real wake-relay state change triggers exactly one update.
+        status.running = true;
+        status.targets = 2;
+        tray.sync_with(true, true, &status, |_, _, _| Err("unexpected".into()));
+        assert_eq!(updates.lock().unwrap().len(), 1);
+        assert_eq!(
+            updates.lock().unwrap()[0].wake_relay.as_deref(),
+            Some("Wake relay: active (2 PCs)")
+        );
+
+        // Repeated steady-state ticks with unchanged status perform zero updates.
+        for _ in 0..10 {
+            tray.sync_with(true, true, &status, |_, _, _| Err("unexpected".into()));
+        }
+        assert_eq!(updates.lock().unwrap().len(), 1);
+
+        tray.destroy();
+        assert!(!tray.is_active());
+        assert!(tray.last_sync.is_none());
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn message_loop_exits_on_zero_and_error() {
+        assert!(should_continue_message_loop(1));
+        assert!(!should_continue_message_loop(0));
+        assert!(!should_continue_message_loop(-1));
     }
 }

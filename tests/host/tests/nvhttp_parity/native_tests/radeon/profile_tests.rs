@@ -130,7 +130,8 @@ async fn a_resume_of_the_same_app_does_not_write_again_but_a_new_session_does() 
     let writes = rig.fake.writes().len();
     rig.launched(&app, Some(60));
     rig.launched(&app, Some(60));
-    std::thread::sleep(Duration::from_millis(200));
+    drop(rig.host().radeon.profiles.lock().unwrap());
+    rig.flush();
     assert_eq!(rig.fake.writes().len(), writes, "a resume writes nothing");
 
     // After the session ended the settings went back, and the next launch applies them again.
@@ -194,7 +195,8 @@ async fn an_app_without_a_profile_never_touches_the_driver() {
     let reads = rig.fake.reads();
     let app = rig.app_with(json!({}));
     rig.launched(&app, Some(60));
-    std::thread::sleep(Duration::from_millis(100));
+    drop(rig.host().radeon.profiles.lock().unwrap());
+    rig.flush();
     assert_eq!(rig.fake.writes(), Vec::<String>::new());
     assert_eq!(rig.fake.reads(), reads);
     assert!(rig.get("/session").await.session().radeon_profile.is_none());
@@ -291,7 +293,13 @@ async fn a_takeover_waits_for_a_restore_that_is_already_queued() {
     rig.game_owned_by("other-device");
     let app = custom_pacing(&rig, 210);
     rig.launched_by("other-device", &app, Some(60));
-    std::thread::sleep(Duration::from_millis(300));
+    until("other-device profile queued behind paused restore", || {
+        rig.host()
+            .notes
+            .profile("other-device")
+            .is_some_and(|p| p.status.state == ProfileState::Applying)
+            && rig.host().radeon.profiles.try_lock().is_err()
+    });
     assert_eq!(
         rig.host()
             .notes
@@ -378,7 +386,13 @@ async fn a_newer_launch_supersedes_an_older_profile_that_was_still_applying() {
     // The first profile's thread is stuck behind a slow driver when the next launch comes.
     rig.fake.with(|d| d.hold = true);
     rig.launched(&first, Some(60));
-    std::thread::sleep(Duration::from_millis(100));
+    until("first profile reached held driver", || {
+        rig.host()
+            .notes
+            .profile(&rig.client.uuid)
+            .is_some_and(|p| p.status.state == ProfileState::Applying)
+            && rig.host().radeon.profiles.try_lock().is_err()
+    });
     let second = custom_pacing(&rig, 210);
     rig.launched(&second, Some(60));
     rig.fake.with(|d| d.hold = false);
@@ -414,7 +428,13 @@ async fn a_profile_still_writing_when_the_session_ends_is_put_back_and_its_note_
     let app = rig.app_with(json!({"radeon-profile": "competitive"}));
     rig.fake.with(|d| d.hold = true);
     rig.launched(&app, Some(60));
-    std::thread::sleep(Duration::from_millis(150));
+    until("profile applying thread reached held driver", || {
+        rig.host()
+            .notes
+            .profile(&rig.client.uuid)
+            .is_some_and(|p| p.status.state == ProfileState::Applying)
+            && rig.host().radeon.profiles.try_lock().is_err()
+    });
     // The session ends while the driver is still busy with the first call.
     rig.post("/session/end").await.session();
     rig.fake.with(|d| d.hold = false);

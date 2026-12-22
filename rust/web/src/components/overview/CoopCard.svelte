@@ -6,7 +6,7 @@
   import Panel from '../Panel.svelte';
   import type { Client, CoopSession } from '../../lib/api';
   import { headcount, invitees, joinSteps, seats } from '../../lib/coop-view';
-  import { failed, notify } from '../../lib/feedback.svelte';
+  import { failed } from '../../lib/feedback.svelte';
   import { cardActions } from './card-actions';
   import { link } from '../../lib/router.svelte';
 
@@ -45,11 +45,10 @@
   const invite = $derived(clients ? invitees(session, clients) : []);
   const hasFree = $derived(!background && session.players.some((player) => !player.device));
 
-  async function run(action: string, task: () => Promise<unknown>, done: string, failure: string) {
+  async function run(action: string, task: () => Promise<unknown>, failure: string) {
     running = action;
     try {
       await task();
-      notify(done, 'ok');
     } catch (error) {
       failed(failure, error);
     } finally {

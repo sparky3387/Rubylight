@@ -21,11 +21,11 @@ fn failed_unplug_retains_the_targets_feedback() -> Result<()> {
         serial: 1,
         notification: Some(Notification {
             bus,
-            event: event()?,
-            pending: Box::new(Pending {
+            event: Some(event()?),
+            pending: Some(Box::new(Pending {
                 overlapped: OVERLAPPED::default(),
                 data: [0; 16],
-            }),
+            })),
             running: false,
             kind: Kind::X360,
             lightbar: None,
@@ -209,15 +209,15 @@ fn a_notification_that_will_not_re_arm_keeps_the_report_that_arrived() -> Result
     data[..12].copy_from_slice(&[12, 0, 0, 0, 1, 0, 0, 0, 255, 128, 0, 0]);
     let mut notification = Notification {
         bus,
-        event: event()?,
-        pending: Box::new(Pending {
+        event: Some(event()?),
+        pending: Some(Box::new(Pending {
             overlapped: OVERLAPPED {
                 Internal: 0,
                 InternalHigh: 12,
                 ..Default::default()
             },
             data,
-        }),
+        })),
         running: true,
         kind: Kind::X360,
         lightbar: None,
@@ -230,6 +230,76 @@ fn a_notification_that_will_not_re_arm_keeps_the_report_that_arrived() -> Result
     assert!(!notification.running);
     // The next poll starts it again and reports why it will not start.
     assert!(notification.poll().is_err());
+    Ok(())
+}
+
+#[test]
+fn notification_drop_bounds_wait_and_hands_wedged_irp_to_reaper() -> Result<()> {
+    // 1. Unsignaled event simulates a wedged ViGEmBus driver where CancelIoEx never completes:
+    // `cancel_running_with` returns promptly after `wait_ms` and parks buffer+event in reaper.
+    let ev = event()?;
+    let ev_raw = handle(&ev);
+    let mut notification = Notification {
+        bus: INVALID_HANDLE_VALUE,
+        event: Some(ev),
+        pending: Some(Box::new(Pending {
+            overlapped: OVERLAPPED::default(),
+            data: [0; 16],
+        })),
+        running: true,
+        kind: Kind::X360,
+        lightbar: None,
+    };
+    let mut reaper = None;
+    notification.cancel_running_with(10, |task| {
+        reaper = Some(std::thread::spawn(task));
+        Ok(())
+    });
+    assert!(!notification.running);
+    assert!(notification.pending.is_none());
+    assert!(notification.event.is_none());
+    // Event handle stays valid and reaper stays blocked until the wedged IRP signals.
+    // SAFETY: `ev_raw` is owned by the spawned reaper thread until `SetEvent` below.
+    assert_eq!(unsafe { WaitForSingleObject(ev_raw, 0) }, WAIT_TIMEOUT);
+    // SAFETY: signals the reaper thread so it frees the abandoned buffer and closes `ev_raw`.
+    unsafe { SetEvent(ev_raw)? };
+    reaper.unwrap().join().unwrap();
+
+    // 2. Spawn failure when wedged leaks safely without freeing in-flight kernel buffers.
+    let ev = event()?;
+    let ev_raw = handle(&ev);
+    let mut notification = Notification {
+        bus: INVALID_HANDLE_VALUE,
+        event: Some(ev),
+        pending: Some(Box::new(Pending {
+            overlapped: OVERLAPPED::default(),
+            data: [0; 16],
+        })),
+        running: true,
+        kind: Kind::X360,
+        lightbar: None,
+    };
+    notification.cancel_running_with(0, |_| Err(std::io::Error::other("thread limit")));
+    // SAFETY: intentionally leaked on spawn failure + timed-out cancel retry; handle stays valid.
+    assert_eq!(unsafe { WaitForSingleObject(ev_raw, 0) }, WAIT_TIMEOUT);
+
+    // 3. Signaled event completes synchronously without spawning a reaper thread.
+    let ev = event()?;
+    // SAFETY: `ev` is a live event handle owned here.
+    unsafe { SetEvent(handle(&ev))? };
+    let mut notification = Notification {
+        bus: INVALID_HANDLE_VALUE,
+        event: Some(ev),
+        pending: Some(Box::new(Pending {
+            overlapped: OVERLAPPED::default(),
+            data: [0; 16],
+        })),
+        running: true,
+        kind: Kind::X360,
+        lightbar: None,
+    };
+    notification.cancel_running_with(10, |_| panic!("signaled cancel must not spawn reaper"));
+    assert!(!notification.running);
     Ok(())
 }
 

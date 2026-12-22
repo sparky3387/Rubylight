@@ -44,9 +44,13 @@ final class DisplayQueueWatch implements AutoCloseable {
         configure(enabled, refreshNs, false);
     }
 
+    private boolean pendingEvent;
+
     /** Called with each frame's state; {@code relativeOnly} skips the startup probe (Smoothest mode). */
     synchronized void configure(boolean enabled, long refreshNs, boolean relativeOnly) {
-        NightjarPolicyJni.displayQueueOp(0, handle, refreshNs, relativeOnly ? 1L : 0L, enabled);
+        if (NightjarPolicyJni.displayQueueOp(0, handle, refreshNs, relativeOnly ? 1L : 0L, enabled) != 0) {
+            pendingEvent = true;
+        }
     }
 
     /**
@@ -54,16 +58,26 @@ final class DisplayQueueWatch implements AutoCloseable {
      * {@code renderNs} (the platform's, so callback batching does not matter).
      */
     synchronized void onRendered(long waitNs, long renderNs) {
-        NightjarPolicyJni.displayQueueOp(1, handle, waitNs, renderNs, false);
+        if (NightjarPolicyJni.displayQueueOp(1, handle, waitNs, renderNs, false) != 0) {
+            pendingEvent = true;
+        }
     }
 
     /** Whether the frame about to be shown is dropped instead; true once per decision. */
     synchronized boolean takeDrop(long nowNs) {
-        return NightjarPolicyJni.displayQueueOp(2, handle, nowNs, 0, false) != 0;
+        long res = NightjarPolicyJni.displayQueueOp(2, handle, nowNs, 0, false);
+        if ((res & 2L) != 0) {
+            pendingEvent = true;
+        }
+        return (res & 1L) != 0;
     }
 
     /** The line to log about the last decision, once, or null. */
     synchronized String takeEvent() {
+        if (!pendingEvent) {
+            return null;
+        }
+        pendingEvent = false;
         return NightjarPolicyJni.displayQueueTakeEvent(handle);
     }
 }

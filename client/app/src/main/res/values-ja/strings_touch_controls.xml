@@ -41,6 +41,5 @@
     <string name="library_import_controls_note">Nightjar レイアウト、または Artemis のキーボードレイアウトとカスタムキーファイル</string>
     <string name="library_import_controls_title">%1$s の操作</string>
     <string name="library_import_controls_replace">この PC のこのゲームのオンスクリーンコントロールを置き換えますか？</string>
-    <string name="library_import_controls_saved">操作を保存しました。このゲームの次のストリームで表示されます。</string>
     <string name="library_import_controls_error">ファイルを読み込めませんでした。</string>
 </resources>

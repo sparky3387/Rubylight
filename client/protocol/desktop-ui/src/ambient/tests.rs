@@ -29,10 +29,12 @@ fn a_dark_cover_keeps_its_colour_and_a_black_one_stays_black() {
     let c = bake(&dark).pixels[500];
     assert!(c.b() > c.r() && c.r() > c.g(), "{c:?}");
     let black = bake(&ColorImage::filled([300, 450], Color32::BLACK));
-    assert!(black
-        .pixels
-        .iter()
-        .all(|p| p.r() <= 1 && p.g() <= 1 && p.b() <= 1));
+    assert!(
+        black
+            .pixels
+            .iter()
+            .all(|p| p.r() <= 1 && p.g() <= 1 && p.b() <= 1)
+    );
 }
 
 #[test]
@@ -60,9 +62,15 @@ fn a_warm_cover_glows_warm_a_blue_one_blue_and_a_black_one_not_at_all() {
         [200, 300],
         Color32::from_rgb(200, 70, 50),
     )));
-    assert!(warm.r() > warm.g() * 2 && warm.r() > warm.b() * 2, "{warm:?}");
+    assert!(
+        warm.r() > warm.g() * 2 && warm.r() > warm.b() * 2,
+        "{warm:?}"
+    );
     let alpha = f32::from(warm.a()) / 255.0;
-    assert!((alpha - GLOW_ALPHA).abs() < 0.02, "the spec's strength: {alpha}");
+    assert!(
+        (alpha - GLOW_ALPHA).abs() < 0.02,
+        "the spec's strength: {alpha}"
+    );
     let blue = glow_of(&bake(&ColorImage::filled(
         [200, 300],
         Color32::from_rgb(30, 60, 200),
@@ -79,10 +87,11 @@ fn a_tile_gradient_stays_under_the_cap() {
         (t::TILE_PAIR0_TOP, t::TILE_PAIR0_BOTTOM),
     ] {
         let out = bake_tile(top, bottom);
-        assert!(out
-            .pixels
-            .iter()
-            .all(|p| luma(*p) <= t::AMBIENT_TEXT_ZONE_MAX_LUMA + 0.003));
+        assert!(
+            out.pixels
+                .iter()
+                .all(|p| luma(*p) <= t::AMBIENT_TEXT_ZONE_MAX_LUMA + 0.003)
+        );
     }
 }
 
@@ -100,12 +109,22 @@ fn the_stage_light_falls_off_with_no_edge_and_leaves_the_floor() {
     let smooth = |x: usize, y: usize| (0..16).map(|k| at(x + k, y)).sum::<f32>() / 16.0;
     let middle = w / 2 - 8;
     let lit = smooth(middle, 0);
-    assert!(lit > f32::from(shade::SKY_TOP.get().g()) + 8.0, "the light shows: {lit}");
-    assert!(lit > smooth(0, 0) + 4.0, "less to the sides: {lit} and {}", smooth(0, 0));
+    assert!(
+        lit > f32::from(shade::SKY_TOP.get().g()) + 8.0,
+        "the light shows: {lit}"
+    );
+    assert!(
+        lit > smooth(0, 0) + 4.0,
+        "less to the sides: {lit} and {}",
+        smooth(0, 0)
+    );
     let mut last = lit;
     for y in 1..h {
         let here = smooth(middle, y);
-        assert!(here <= last + 0.5, "row {y}: it only falls, {last} to {here}");
+        assert!(
+            here <= last + 0.5,
+            "row {y}: it only falls, {last} to {here}"
+        );
         last = here;
     }
     for y in 0..h {
@@ -120,7 +139,10 @@ fn the_stage_light_falls_off_with_no_edge_and_leaves_the_floor() {
         }
     }
     let floor = f32::from(shade::SKY_BOTTOM.get().g());
-    assert!((smooth(middle, h - 1) - floor).abs() <= 1.0, "the floor at the foot");
+    assert!(
+        (smooth(middle, h - 1) - floor).abs() <= 1.0,
+        "the floor at the foot"
+    );
     assert_eq!(stage_light(1.0), 0.0);
     assert_eq!(stage_light(0.0), 1.0);
 }
@@ -181,10 +203,16 @@ fn bake_hero_dissolves_high_contrast_lettering_into_smooth_wash() {
                     .abs()
                     .max((i32::from(p.g()) - i32::from(next.g())).abs())
                     .max((i32::from(p.b()) - i32::from(next.b())).abs());
-                assert!(step <= 4, "no sharp letter edge survives at ({x},{y}): step={step}");
+                assert!(
+                    step <= 4,
+                    "no sharp letter edge survives at ({x},{y}): step={step}"
+                );
             }
             let dp = day.pixels[y * w + x];
-            assert!(luma(dp) >= t::DAY_AMBIENT_TEXT_ZONE_MIN_LUMA - 0.01, "{dp:?}");
+            assert!(
+                luma(dp) >= t::DAY_AMBIENT_TEXT_ZONE_MIN_LUMA - 0.01,
+                "{dp:?}"
+            );
         }
     }
 }
@@ -222,11 +250,22 @@ fn dark_covers_and_large_libraries_resolve_by_texture_id_without_collision_or_ev
     // Separate `egui::Context` never sees `ctx`'s `Managed(0..1)` entries.
     assert!(day_for(&other_ctx, amb_a, Color32::TRANSPARENT).is_none());
     assert!(day_for(&ctx, TextureId::User(999_999), Color32::TRANSPARENT).is_none());
-    assert!(hero_for(&ctx, TextureId::User(999_998), None, Some(Color32::TRANSPARENT), false).is_none());
+    assert!(
+        hero_for(
+            &ctx,
+            TextureId::User(999_998),
+            None,
+            Some(Color32::TRANSPARENT),
+            false
+        )
+        .is_none()
+    );
 
     // `cover_a` survives >256 later registrations and keeps its neutral top-lit wash (not `cover_b`'s red bottom).
-    let hero_a = hero_for(&ctx, art_a, Some(amb_a), Some(Color32::TRANSPARENT), false).expect("hero_a");
-    let hero_b = hero_for(&ctx, art_b, Some(amb_b), Some(Color32::TRANSPARENT), false).expect("hero_b");
+    let hero_a =
+        hero_for(&ctx, art_a, Some(amb_a), Some(Color32::TRANSPARENT), false).expect("hero_a");
+    let hero_b =
+        hero_for(&ctx, art_b, Some(amb_b), Some(Color32::TRANSPARENT), false).expect("hero_b");
     let bottom_idx = HERO_SIZE[0] * (HERO_SIZE[1] - 8) + HERO_SIZE[0] / 2;
     assert!(
         hero_b.pixels[bottom_idx].r() > hero_b.pixels[bottom_idx].b() + 15,
@@ -234,11 +273,15 @@ fn dark_covers_and_large_libraries_resolve_by_texture_id_without_collision_or_ev
         hero_b.pixels[bottom_idx]
     );
     assert!(
-        (i32::from(hero_a.pixels[bottom_idx].r()) - i32::from(hero_a.pixels[bottom_idx].b())).abs() <= 2,
+        (i32::from(hero_a.pixels[bottom_idx].r()) - i32::from(hero_a.pixels[bottom_idx].b())).abs()
+            <= 2,
         "cover_a stays neutral rather than colliding with cover_b: {:?}",
         hero_a.pixels[bottom_idx]
     );
-    assert!(day_for(&ctx, amb_a, Color32::TRANSPARENT).is_some(), "day_for survives >256 covers");
+    assert!(
+        day_for(&ctx, amb_a, Color32::TRANSPARENT).is_some(),
+        "day_for survives >256 covers"
+    );
 
     // Even if `art_a` is dropped (`Art::Dropped`), `amb_a` still resolves `hero_for`.
     retain_covers(&ctx, |id| id == amb_a || id == art_b || id == amb_b);
@@ -249,13 +292,25 @@ fn dark_covers_and_large_libraries_resolve_by_texture_id_without_collision_or_ev
 }
 
 #[test]
+fn smaller_blur_grids_keep_block_averages_and_interpolate_at_pixel_centres() {
+    let source = [0., 2., 4., 6., 2., 4., 6., 8.].map(|v| [v; 3]);
+    let small = downsample(&source, [4, 2], 2);
+    assert_eq!(small, [[2.; 3], [6.; 3]]);
+    let output = upscale(&small, [2, 1], [4, 2]);
+    assert_eq!(output, [2., 3., 5., 6., 2., 3., 5., 6.].map(|v| [v; 3]));
+}
+
+#[test]
 fn prepared_cover_and_rebind_art_match_direct_bake_hero_for_night_and_day() {
     let mut cover = ColorImage::filled([120, 180], Color32::from_rgb(200, 40, 30));
     for p in &mut cover.pixels[120 * 90..] {
         *p = Color32::from_rgb(20, 60, 210);
     }
     let prepared = PreparedCover::from_cover(&cover);
-    assert!(prepared.hero_blur.is_some());
+    assert_eq!(
+        prepared.hero_blur.as_ref().unwrap().len(),
+        HERO_SIZE[0] * HERO_SIZE[1] / 16
+    );
 
     let ctx = Context::default();
     let art_id = TextureId::Managed(10);

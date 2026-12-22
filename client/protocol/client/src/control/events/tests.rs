@@ -355,3 +355,59 @@ fn steam_load_defaults_with_triples_is_rejected() {
         }
     );
 }
+
+#[test]
+fn coalesce_compacts_runs_in_place_preserving_order_across_kinds() {
+    let mut events = Vec::new();
+    for i in 0..1000u16 {
+        events.push(ControlEvent::Rumble {
+            controller: 0,
+            low_frequency: i,
+            high_frequency: i,
+        });
+    }
+    events.push(ControlEvent::HdrMode {
+        enabled: false,
+        metadata: Default::default(),
+    });
+    events.push(ControlEvent::HdrMode {
+        enabled: true,
+        metadata: Default::default(),
+    });
+    events.push(ControlEvent::Rumble {
+        controller: 1,
+        low_frequency: 42,
+        high_frequency: 99,
+    });
+    events.push(ControlEvent::Rumble {
+        controller: 0,
+        low_frequency: 7,
+        high_frequency: 8,
+    });
+
+    coalesce(&mut events);
+    assert_eq!(
+        events,
+        vec![
+            ControlEvent::Rumble {
+                controller: 0,
+                low_frequency: 999,
+                high_frequency: 999,
+            },
+            ControlEvent::HdrMode {
+                enabled: true,
+                metadata: Default::default(),
+            },
+            ControlEvent::Rumble {
+                controller: 1,
+                low_frequency: 42,
+                high_frequency: 99,
+            },
+            ControlEvent::Rumble {
+                controller: 0,
+                low_frequency: 7,
+                high_frequency: 8,
+            },
+        ]
+    );
+}

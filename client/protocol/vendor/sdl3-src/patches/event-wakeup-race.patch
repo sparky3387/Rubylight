@@ -1,0 +1,20 @@
+--- a/src/events/SDL_events.c
++++ b/src/events/SDL_events.c
+@@ -1632,6 +1632,17 @@
+             }
+         }
+         SDL_SetAtomicPointer(&_this->wakeup_window, wakeup_window);
++        // Re-check after publishing wakeup_window so a push on another thread
++        // that raced before the store cannot strand the render thread in
++        // WaitEventTimeout until the timeout expires.
++        status = SDL_PeepEvents(event, 1, SDL_GETEVENT, SDL_EVENT_FIRST, SDL_EVENT_LAST);
++        if (status != 0) {
++            SDL_SetAtomicPointer(&_this->wakeup_window, NULL);
++            if (status < 0) {
++                break;
++            }
++            return 1;
++        }
+         status = _this->WaitEventTimeout(_this, loop_timeoutNS);
+         SDL_SetAtomicPointer(&_this->wakeup_window, NULL);
+         if (status == 0 && poll_intervalNS != SDL_MAX_SINT64 && loop_timeoutNS == poll_intervalNS) {

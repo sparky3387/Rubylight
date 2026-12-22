@@ -407,3 +407,12 @@ fn a_tunnelled_lan_peer_is_refused_for_enroll_and_refresh_but_may_revoke() {
     .unwrap();
     assert!(load(&f.host).unwrap().relays.is_empty());
 }
+
+#[test]
+fn repeated_save_ensures_credentials_dir_without_failing() {
+    let f = host();
+    let dir = f.host.directory.clone();
+    let folder = ensure_credentials_dir(&dir).unwrap();
+    assert!(folder.is_dir());
+    assert_eq!(ensure_credentials_dir(&dir).unwrap(), folder);
+}

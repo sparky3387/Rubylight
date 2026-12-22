@@ -6,7 +6,10 @@ import android.os.Build;
 import com.limelight.binding.video.DisplayFrameRatePolicy;
 import com.limelight.binding.video.MediaCodecHelper;
 
-// The chips' order, as nightjar_policy::presets::Preset::ALL; matching takes the first that fits.
+/**
+ * Built-in stream presets applied from Settings chips, ordered like
+ * {@code nightjar_policy::presets::Preset::ALL} so matching takes the first preset that fits.
+ */
 public enum StreamPreset {
     // The phone's own resolution at the panel's top refresh rate, with every latency switch on.
     NATIVE,

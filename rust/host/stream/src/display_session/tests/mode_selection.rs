@@ -242,6 +242,7 @@ fn a_faster_stream_request_keeps_only_a_display_that_can_follow_it() {
         recovery_dimensions: (2560, 1440),
         recovery_profile: None,
         virtual_mode: false,
+        headless_fallback: false,
         profile_choice: None,
         host: Arc::downgrade(&fixture.host),
     };
@@ -362,4 +363,174 @@ fn retime_recognizes_integer_launch_rate_refined_to_fractional_sdp_rate() {
         59_940,
         &exact_same
     ));
+}
+
+#[test]
+fn downward_virtual_refinement_allows_ntsc_multiples_and_preserves_faster_or_fixed_modes() {
+    let refined_5994 = Negotiated {
+        fps: 60,
+        rate_millihz: 59_940,
+        ..Default::default()
+    };
+    let refined_11988 = Negotiated {
+        fps: 120,
+        rate_millihz: 119_880,
+        ..Default::default()
+    };
+    let refined_23976 = Negotiated {
+        fps: 24,
+        rate_millihz: 23_976,
+        ..Default::default()
+    };
+    // Disabled (1x), Legacy (2x), Enabled (4x) integer launch rates all refine cleanly.
+    for (launch_rate, stream, current_display, target_display) in [
+        (60_000, &refined_5994, 60_000, 59_940),
+        (60_000, &refined_5994, 120_000, 119_880),
+        (60_000, &refined_5994, 240_000, 239_760),
+        (120_000, &refined_11988, 120_000, 119_880),
+        (120_000, &refined_11988, 240_000, 239_760),
+        (120_000, &refined_11988, 480_000, 479_520),
+        (24_000, &refined_23976, 48_000, 47_952),
+        (24_000, &refined_23976, 96_000, 95_904),
+    ] {
+        assert!(
+            super::lifecycle::should_retime_virtual_downward(
+                launch_rate,
+                stream,
+                false,
+                current_display,
+                target_display,
+            ),
+            "expected downward retime for {launch_rate} -> {target_display} (current {current_display})"
+        );
+    }
+    // Fixed 480 Hz / VRR 1000 Hz stay untouched.
+    assert!(!super::lifecycle::should_retime_virtual_downward(
+        60_000,
+        &refined_5994,
+        false,
+        480_000,
+        480_000,
+    ));
+    assert!(!super::lifecycle::should_retime_virtual_downward(
+        60_000,
+        &refined_5994,
+        false,
+        1_000_000,
+        1_000_000,
+    ));
+    // Deliberately faster retained display (e.g. 240 Hz kept from an earlier 120 fps stream)
+    // is NOT stepped down to 119.88 Hz.
+    assert!(!super::lifecycle::should_retime_virtual_downward(
+        60_000,
+        &refined_5994,
+        false,
+        240_000,
+        119_880,
+    ));
+    // Explicit device display override is respected.
+    assert!(!super::lifecycle::should_retime_virtual_downward(
+        60_000,
+        &refined_5994,
+        true,
+        120_000,
+        119_880,
+    ));
+    // Non-refinement downward moves (120 -> 60) are not fractional refinements.
+    let slower_integer = Negotiated {
+        fps: 60,
+        rate_millihz: 60_000,
+        ..Default::default()
+    };
+    assert!(!super::lifecycle::should_retime_virtual_downward(
+        120_000,
+        &slower_integer,
+        false,
+        240_000,
+        120_000,
+    ));
+}
+
+#[test]
+fn reconnect_preserves_retained_fractional_limiter_rate_and_detects_framegen_mismatch() {
+    let fixture = crate::state::test_support::Fixture::new();
+    let config = Config::parse("frame_limiter_provider = none\n").unwrap();
+    let launched = Negotiated {
+        width: 2560,
+        height: 1440,
+        fps: 60,
+        rate_millihz: 59_940,
+        ..Default::default()
+    };
+    let policy = Policy::resolve(&config, Rate(59_940), true, "none", false).unwrap();
+    let prepared = Prepared {
+        display: None,
+        output: String::new(),
+        framegen: policy.clone(),
+        _arrangement: None,
+        _activation: None,
+        _profile: None,
+        _retained: None,
+        _vulkan: None,
+        mode: stream_mode(&launched),
+        display_hdr: butterpollo_media_policy::display_policy::requested_display_hdr(
+            &config,
+            launched.hdr,
+            true,
+        ),
+        client_display: None,
+        virtual_layout: None,
+        layout_owner: None,
+        inherited_layout: None,
+        resolution_owner: None,
+        scale_baseline: None,
+        follow: None,
+        identity: None,
+        joined: false,
+        layout_snapshot: None,
+        size_snapshot: None,
+        scale_snapshot: None,
+        scales_set: std::sync::Mutex::new(Vec::new()),
+        revision: 0,
+        machine: DisplaySessionMachine::bare(std::time::Instant::now()),
+        mode_report: ModeReport::new(Arc::new(Warnings::default()), (None, None, None), 59_940),
+        recovery_scale: 0,
+        recovery_dimensions: (2560, 1440),
+        recovery_profile: None,
+        virtual_mode: true,
+        headless_fallback: false,
+        profile_choice: None,
+        host: Arc::downgrade(&fixture.host),
+    };
+    let limiter = limiter::Lease::acquire(&fixture.host.directory, &config, &policy).unwrap();
+    let preparation = Ready::prepare((prepared, limiter)).unwrap();
+    let display = preparation.display.clone();
+    let launch = fixture.launch(fixture.client(u32::MAX), Role::Stream);
+
+    // Reconnect `/resume?mode=2560x1440x60` carries integer 60000 while the retained
+    // display has `effective_rate = 59940`: `follow_resume_settings` must keep 59940.
+    let integer_resume = Negotiated {
+        fps: 60,
+        rate_millihz: 60_000,
+        ..launched.clone()
+    };
+    display
+        .follow_resume_settings(None, &launch, &integer_resume, &config)
+        .unwrap();
+    assert_eq!(display.framegen.lock().unwrap().rate, Rate(59_940));
+    assert!(display.matches(&launched, &config));
+
+    // If `follow_settings` ever updates `framegen` to a different rate (e.g. 120000),
+    // `matches` must reject the old `effective_rate` so `retime()` reconciles RTSS.
+    let faster = Negotiated {
+        fps: 120,
+        rate_millihz: 120_000,
+        ..launched.clone()
+    };
+    display
+        .follow_settings(None, &launch, &faster, &config)
+        .unwrap();
+    assert_eq!(display.framegen.lock().unwrap().rate, Rate(120_000));
+    assert!(!display.matches(&launched, &config));
+    drop(preparation);
 }

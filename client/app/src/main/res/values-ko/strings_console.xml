@@ -23,7 +23,7 @@
     <string name="console_host_no_library">게임을 아직 불러오지 않았습니다</string>
     <string name="console_empty_title">아직 PC가 없습니다</string>
     <string name="console_empty_body">Nightjar를 PC와 페어링하면 여기에 게임이 표시됩니다.</string>
-    <string name="console_empty_open_hosts">PC 열기</string>
+    <string name="console_empty_open_hosts">PC로 이동</string>
     <string name="console_detail_profile">스트림 설정</string>
     <string name="console_detail_replaces">%1$s이(가) 실행 중입니다. 이 게임을 시작하면 종료됩니다.</string>
     <string name="console_profile_values">%1$d × %2$d, %3$d FPS, %4$s Mbps</string>
@@ -54,15 +54,17 @@
     </plurals>
     <!-- tv-redesign-5 -->
     <string name="console_detail_installed">설치됨</string>
-    <string name="console_card_asleep">%1$s, PC 절전 중</string>
     <string name="console_wake_and_play">PC 절전 해제 후 플레이</string>
     <string name="console_wake_waiting">%1$s의 절전 해제를 기다리는 중…</string>
     <string name="console_wake_timeout">%1$s의 절전이 제때 해제되지 않았습니다. Wake-on-LAN이 설정되어 있는지 확인한 뒤 다시 시도하세요.</string>
     <string name="console_choose_pc">어느 PC에서 플레이할까요?</string>
-    <string name="console_badge_asleep">PC 절전 중</string>
     <string name="pc_status_online">온라인</string>
     <string name="pc_status_not_paired">페어링 안 됨</string>
     <string name="pc_action_wake">절전 해제</string>
-    <string name="console_filter_only_pc">이 PC의 게임만 표시</string>
-    <string name="console_filter_all_pcs">모든 PC의 게임 표시</string>
+    <string name="console_filter_only_pc">홈에 이 PC만 표시</string>
+    <string name="console_filter_all_pcs">홈에 모든 PC 표시</string>
+    <string name="console_empty_wake_pc">절전 해제</string>
+    <string name="console_pc_off_body">PC가 절전 모드가 아니고 네트워크에 연결되어 있으며 스트리밍 앱이 실행 중인지 확인하세요.</string>
+    <string name="console_pc_off_title">PC에 연결할 수 없음</string>
+    <string name="console_host_cached_games">저장된 게임: %1$d</string>
 </resources>

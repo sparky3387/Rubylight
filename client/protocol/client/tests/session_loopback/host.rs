@@ -35,6 +35,8 @@ pub(crate) struct MediaState {
     pub(crate) peers: [Option<SocketAddr>; 2],
     /// The pings taken: stream, sender, sequence number.
     pub(crate) pings: Vec<(Media, SocketAddr, u32)>,
+    /// Padded Wi-Fi returns on each socket, counted separately from media pings.
+    pub(crate) keepawake: [usize; 2],
     /// Receive errors that ended a media socket's thread.
     pub(crate) errors: Vec<String>,
 }
@@ -53,6 +55,10 @@ fn serve_media(socket: UdpSocket, media: Media, state: Arc<Mutex<MediaState>>) {
                     return;
                 }
             };
+            if buffer[..n] == rubylight_protocol::wifi_keepawake::UPLINK_DATAGRAM {
+                state.lock().unwrap().keepawake[media as usize] += 1;
+                continue;
+            }
             if n != 20 || &buffer[..16] != PING {
                 continue;
             }
@@ -303,6 +309,7 @@ fn start_host_options(
                         roaming,
                         roaming,
                     );
+                    describe.push_str("a=x-rl-video.wifiKeepAwake:1\r\n");
                     if transport_feedback {
                         describe.push_str("a=x-rl-control:0x5547\r\n");
                     }

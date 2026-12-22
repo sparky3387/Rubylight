@@ -240,13 +240,25 @@ fn restore(backup: &Path, install: &Path) -> Result<()> {
             bail!("the update backup lacks {name}");
         }
     }
+    // As setup's restore: one file that cannot be put back (permanently locked) must not
+    // stop the others from being restored on every service start.
+    let mut errors = Vec::new();
     for (name, existed) in &files {
-        let target = install.join(relative(name)?);
-        if *existed {
-            replace(&backup.join(relative(name)?), &target)?;
-        } else if target.exists() {
-            std::fs::remove_file(&target)?;
+        let outcome = (|| -> Result<()> {
+            let target = install.join(relative(name)?);
+            if *existed {
+                replace(&backup.join(relative(name)?), &target)?;
+            } else if target.exists() {
+                std::fs::remove_file(&target)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = outcome {
+            errors.push(format!("{name}: {error:#}"));
         }
+    }
+    if !errors.is_empty() {
+        bail!("some files could not be restored: {}", errors.join("; "));
     }
     Ok(())
 }
@@ -349,6 +361,30 @@ mod tests {
         std::fs::write(backup.join("assets/web.js"), "previous web")?;
         assert!(recover(&profile, &install)?.is_some());
         assert_eq!(std::fs::read(install.join("butterpollo.exe"))?, b"previous");
+        Ok(())
+    }
+    #[cfg(windows)]
+    #[test]
+    fn restore_continues_past_a_file_it_cannot_put_back() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let backup = root.path().join("previous");
+        let install = root.path().join("Butterpollo");
+        std::fs::create_dir_all(&backup)?;
+        std::fs::create_dir_all(&install)?;
+        std::fs::write(backup.join("a.dll"), "previous a")?;
+        std::fs::write(backup.join("locked.dll"), "previous locked")?;
+        std::fs::write(install.join("a.dll"), "half a")?;
+        // A directory where the file belongs can never be replaced by the restore.
+        std::fs::create_dir(install.join("locked.dll"))?;
+        std::fs::write(install.join("added.dll"), "added")?;
+        std::fs::write(
+            backup.join("backup.json"),
+            r#"[["a.dll",true],["locked.dll",true],["added.dll",false]]"#,
+        )?;
+        let error = restore(&backup, &install).unwrap_err();
+        assert!(error.to_string().contains("locked.dll"), "{error:#}");
+        assert_eq!(std::fs::read(install.join("a.dll"))?, b"previous a");
+        assert!(!install.join("added.dll").exists());
         Ok(())
     }
     #[cfg(windows)]

@@ -1,21 +1,14 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import com.limelight.nativeapi.NativeApiFixtures;
 
 import org.junit.BeforeClass;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.IOException;
 
 import static org.junit.Assert.*;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class PairingManagerTest {
     @BeforeClass
     public static void createIdentity() throws Exception {

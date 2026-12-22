@@ -9,6 +9,7 @@
     <string name="stream_presets_help_title">Про пресети</string>
     <string name="settings_version">Версія %1$s</string>
     <string name="settings_source">Вихідний код і ліцензії</string>
+    <string name="settings_support_development">Підтримати розробку</string>
     <string name="settings_csv_summary">Експортувати останні результати тесту затримки як файл CSV.</string>
     <string name="host_profile_footer">Збережіть налаштування трансляції, перш ніж вийти. Режим дисплея зберігається окремо кнопкою «Зберегти режим дисплея» в його діалоговому вікні. Зміни застосуються до наступної трансляції.</string>
     <string name="stream_overlay_menu">Оверлей</string>

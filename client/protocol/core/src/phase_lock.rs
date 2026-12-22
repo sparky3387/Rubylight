@@ -33,6 +33,30 @@ pub struct Report {
 }
 
 impl Report {
+    /// Explicit release sentinel (`frames = 0, period_ns = 0`): tells a host that understands it
+    /// to drop Phase Lock at once (e.g. when a VRR-launched client restores active adaptive sync)
+    /// without waiting for the 3 s report timeout. Older hosts reject `period_ns == 0` in
+    /// [`Self::decode`] and fall back to their normal timeout.
+    pub const RELEASE: Self = Self {
+        frames: 0,
+        period_ns: 0,
+        lead_ns: 0,
+        spread_ns: 0,
+    };
+
+    /// True when `data` is the explicit [`Self::RELEASE`] payload.
+    pub fn is_release(data: &[u8]) -> bool {
+        data.len() >= REPORT_BYTES
+            && data[0] == REPORT_VERSION
+            && data[1] == 0
+            && data[2..REPORT_BYTES].iter().all(|&b| b == 0)
+    }
+
+    /// True when this struct equals the explicit [`Self::RELEASE`] sentinel.
+    pub const fn is_release_report(&self) -> bool {
+        self.frames == 0 && self.period_ns == 0 && self.lead_ns == 0 && self.spread_ns == 0
+    }
+
     /// Little-endian wire form: version, reserved, frames, period, lead, spread.
     pub fn encode(&self) -> [u8; REPORT_BYTES] {
         let mut out = [0; REPORT_BYTES];
@@ -50,7 +74,8 @@ impl Report {
         if data.len() < REPORT_BYTES || data[0] != REPORT_VERSION {
             return None;
         }
-        let u32_at = |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
+        let u32_at =
+            |at: usize| u32::from_le_bytes([data[at], data[at + 1], data[at + 2], data[at + 3]]);
         let report = Self {
             frames: u16::from_le_bytes([data[2], data[3]]),
             period_ns: u32_at(4),
@@ -76,7 +101,11 @@ pub struct SlackWindow {
 
 impl Default for SlackWindow {
     fn default() -> Self {
-        Self { samples: [0; Self::CAPACITY], count: 0, period_ns: 0 }
+        Self {
+            samples: [0; Self::CAPACITY],
+            count: 0,
+            period_ns: 0,
+        }
     }
 }
 
@@ -96,7 +125,8 @@ impl SlackWindow {
             self.period_ns = period_ns;
         }
         if self.count < Self::CAPACITY {
-            self.samples[self.count] = slack_ns.rem_euclid(period_ns);
+            let value = i128::from(slack_ns).rem_euclid(i128::from(period_ns)) as i64;
+            self.samples[self.count] = value;
             self.count += 1;
         }
     }
@@ -124,7 +154,9 @@ impl SlackWindow {
         let frames = self.count as i64;
         let period = self.period_ns;
         let mut report = self.report(min_frames)?;
-        if elapsed_ns > 0 && frames * period * 10 >= elapsed_ns * 9 {
+        if elapsed_ns > 0
+            && i128::from(frames) * i128::from(period) * 10 >= i128::from(elapsed_ns) * 9
+        {
             // The host keeps the edge at its margin or a quarter of the spread (capped at a third
             // of the refresh); with the extra room the whole cluster must still fit in half a
             // refresh, or its earliest frames would read as late ones across the wrap and the lock
@@ -132,8 +164,8 @@ impl SlackWindow {
             let spread = i64::from(report.spread_ns);
             let target = PhaseLock::target_ns(PhaseLock::DEFAULT_MARGIN_NS, spread, period);
             let room = (period / 2 - spread - target).max(0);
-            let lead = i64::from(report.lead_ns) - (spread / 4).min(room);
-            report.lead_ns = wrap_half(lead, period) as i32;
+            let lead = i128::from(report.lead_ns) - i128::from((spread / 4).min(room));
+            report.lead_ns = wrap_half_i128(lead, i128::from(period)) as i32;
         }
         Some(report)
     }
@@ -151,11 +183,12 @@ impl SlackWindow {
             return None;
         }
         let period = self.period_ns;
+        let period_wide = i128::from(period);
         let samples = &mut self.samples[..count];
         let centre = circular_mean(samples, period);
         for sample in samples.iter_mut() {
             // Deviation from the centre, in (-period/2, period/2].
-            *sample = wrap_half(*sample - centre, period);
+            *sample = wrap_half_i128(i128::from(*sample) - i128::from(centre), period_wide) as i64;
         }
         samples.sort_unstable();
         let percentile = |p: usize| samples[(count - 1) * p / 100];
@@ -163,23 +196,28 @@ impl SlackWindow {
         let high = percentile(90);
         // The centre itself is ambiguous by whole periods; express the low tail as slack in
         // (-period/2, period/2] so a cluster straddling the latch reads as slightly late.
-        let lead = wrap_half(centre + low, period);
+        let lead = wrap_half_i128(i128::from(centre) + i128::from(low), period_wide);
         Some(Report {
             frames: count.min(u16::MAX as usize) as u16,
             period_ns: period.clamp(0, u32::MAX as i64) as u32,
-            lead_ns: lead as i32,
-            spread_ns: (high - low).clamp(0, u32::MAX as i64) as u32,
+            lead_ns: lead.clamp(i128::from(i32::MIN), i128::from(i32::MAX)) as i32,
+            spread_ns: (i128::from(high) - i128::from(low)).clamp(0, i128::from(u32::MAX)) as u32,
         })
     }
 }
 
-/// Wraps `value` into `(-period / 2, period / 2]`.
-fn wrap_half(value: i64, period: i64) -> i64 {
+/// Wraps `value` into `(-period / 2, period / 2]` without intermediate `i64` overflow.
+fn wrap_half_i128(value: i128, period: i128) -> i128 {
     let mut wrapped = value.rem_euclid(period);
     if wrapped > period / 2 {
         wrapped -= period;
     }
     wrapped
+}
+
+/// Wraps `value` into `(-period / 2, period / 2]`.
+fn wrap_half(value: i64, period: i64) -> i64 {
+    wrap_half_i128(i128::from(value), i128::from(period)) as i64
 }
 
 /// Circular mean of values in [0, period), without floating-point trigonometry: the mean of
@@ -192,17 +230,22 @@ fn circular_mean(samples: &[i64], period: i64) -> i64 {
     // The largest gap between neighbours (including the wrap from last to first) marks
     // where the cluster ends; start counting just after it.
     let mut start = 0;
-    let mut widest = sorted[0] + period - sorted[sorted.len() - 1];
+    let mut widest =
+        i128::from(sorted[0]) + i128::from(period) - i128::from(sorted[sorted.len() - 1]);
     for i in 1..sorted.len() {
-        let gap = sorted[i] - sorted[i - 1];
+        let gap = i128::from(sorted[i]) - i128::from(sorted[i - 1]);
         if gap > widest {
             widest = gap;
             start = i;
         }
     }
     let origin = sorted[start];
-    let total: i64 = sorted.iter().map(|&value| (value - origin).rem_euclid(period)).sum();
-    (origin + total / sorted.len() as i64).rem_euclid(period)
+    let period_wide = i128::from(period);
+    let total: i128 = sorted
+        .iter()
+        .map(|&value| (i128::from(value) - i128::from(origin)).rem_euclid(period_wide))
+        .sum();
+    ((i128::from(origin) + total / sorted.len() as i128).rem_euclid(period_wide)) as i64
 }
 
 /// Host side: turns reports into the interval between the frames the host captures.
@@ -221,20 +264,31 @@ pub struct PhaseLock {
     /// How far frames move when the host takes a later picture of the source, when it cannot
     /// take an earlier one; 0 when frames move by any amount ([`Self::set_step`]).
     step_ns: i64,
+    /// Upper bound on pictures moved in one discrete step (so a multi-refresh client never moves
+    /// a whole stream frame or more in one correction); `i64::MAX` when unbounded.
+    max_step_count: i64,
     /// Frames before [`Self::pending_ns`] applies, so a picture move lands when it is due.
     hold_frames: i64,
     /// Frames since the last move of a picture.
     since_move: i64,
+    /// Lead just before a picture moved. A fractional hold can move the latch
+    /// with the picture, leaving the lead unchanged.
+    lead_before_move_ns: Option<i64>,
     locked: bool,
     /// How much earlier frames reach the client each frame at an interval of exactly the
     /// client's period: the trim that holds them in place. Measured from report to report and
     /// smoothed; `None` until two narrow windows in a row.
     drift_ns: Option<i64>,
-    /// The early edge of the last report the drift was measured from, and the frames and the
-    /// interval past the period given since.
+    /// The early edge of the last report the drift was measured from, and the frames, elapsed
+    /// nominal time, and interval past the period given since.
     drift_lead_ns: Option<i64>,
     drift_frames: i64,
+    drift_elapsed_ns: i64,
     drift_shift_ns: i64,
+    /// Phase-step portion (excluding trim) applied since `drift_lead_ns`, used to defer one
+    /// drift update across a large negative pull whose pre-correction tail still pins the 10th
+    /// percentile.
+    drift_step_ns: i64,
     /// Consecutive wrapped or wide-spread reports whose trim update was skipped.
     skipped_trim: u8,
 }
@@ -260,6 +314,13 @@ impl PhaseLock {
     const FOLLOW_DEN: i64 = 4;
     /// Weight of a new sample in the measured drift.
     const DRIFT_DEN: i64 = 4;
+    /// Maximum physical display refreshes across a skipped/suppressed multi-window drift span
+    /// before half-refresh aliasing is possible under plausible clock drift (~2,500 ppm -> 133
+    /// refreshes <= 1/3 refresh, regardless of stream FPS vs display Hz ratio).
+    const MAX_SKIPPED_DRIFT_REFRESHES: i64 = 133;
+    /// Maximum physical display refreshes in a single consecutive report span (covers 480 Hz
+    /// 500 ms + 25% jitter).
+    const MAX_CONSECUTIVE_DRIFT_REFRESHES: i64 = 300;
 
     pub fn new(margin_ns: i64) -> Self {
         Self {
@@ -269,13 +330,17 @@ impl PhaseLock {
             pending_ns: 0,
             error_ns: 0,
             step_ns: 0,
+            max_step_count: i64::MAX,
             hold_frames: 0,
             since_move: i64::MAX,
+            lead_before_move_ns: None,
             locked: false,
             drift_ns: None,
             drift_lead_ns: None,
             drift_frames: 0,
+            drift_elapsed_ns: 0,
             drift_shift_ns: 0,
+            drift_step_ns: 0,
             skipped_trim: 0,
         }
     }
@@ -285,19 +350,32 @@ impl PhaseLock {
     /// 60 fps moves a whole picture later or not at all. 0 when frames move by any amount, the
     /// default. The host's `PhaseSync` decides; call once per frame.
     pub fn set_step(&mut self, step_ns: i64) {
+        self.set_step_with_max(step_ns, i64::MAX);
+    }
+
+    /// Like [`Self::set_step`], also capping the number of source pictures a single discrete move
+    /// may advance (`max_steps`, e.g. `pictures - 1` so a move never spans a full stream frame).
+    pub fn set_step_with_max(&mut self, step_ns: i64, max_steps: i64) {
         let step_ns = step_ns.max(0);
-        // A correction left from the other mode is dropped: a plain lock's microseconds would
-        // apply at once in step mode, and a picture move would trickle out 250 us a frame. Step
-        // mode has no trim (the source sets the rate), from the first frame on, not only from
-        // the next report.
-        if (step_ns > 0) != (self.step_ns > 0) {
+        let max_steps = if step_ns > 0 {
+            max_steps.max(1)
+        } else {
+            i64::MAX
+        };
+        // Any change in step mode or step size (including 2x <-> 3x source transitions) drops
+        // in-flight corrections from the previous geometry so an 8.33 ms move cannot apply after
+        // switching to a 5.56 ms picture cadence. Step mode has no trim (the source sets the
+        // rate), from the first frame on, not only from the next report.
+        if self.step_ns != step_ns || self.max_step_count != max_steps {
             self.pending_ns = 0;
             self.hold_frames = 0;
+            self.lead_before_move_ns = None;
             if step_ns > 0 {
                 self.trim_ns = 0;
             }
         }
         self.step_ns = step_ns;
+        self.max_step_count = max_steps;
     }
 
     /// True once a plausible report has arrived.
@@ -308,6 +386,11 @@ impl PhaseLock {
     /// The client's refresh period, once known.
     pub fn period_ns(&self) -> Option<i64> {
         self.locked.then_some(self.period_ns)
+    }
+
+    /// Active discrete source-picture step size in nanoseconds, or `0` in continuous mode.
+    pub fn step_ns(&self) -> i64 {
+        self.step_ns
     }
 
     /// Target slack before the latch for a refresh `period_ns` and `spread_ns`.
@@ -336,7 +419,11 @@ impl PhaseLock {
         let restart = !self.locked || period != self.period_ns;
         if restart {
             // A new client refresh rate: start over.
-            *self = Self { step_ns: self.step_ns, ..Self::new(self.margin_ns) };
+            *self = Self {
+                step_ns: self.step_ns,
+                max_step_count: self.max_step_count,
+                ..Self::new(self.margin_ns)
+            };
         }
         self.period_ns = period;
         self.locked = true;
@@ -358,13 +445,54 @@ impl PhaseLock {
         let window = i64::from(report.frames);
         let frames = window.max(1);
         let limit = Self::trim_limit_ns(period, frames);
-        let across = self.since_move < window + window / 2 && spread > period / 4;
+        let recent_move = self.since_move < window + window / 2;
+        let across = recent_move && spread > period / 4;
+        if let Some(before) = self.lead_before_move_ns.filter(|_| !across) {
+            // A 120 fps game at 60 fps on 120 Hz can move its held turn one refresh
+            // later along with the picture. Spending another picture every report
+            // then gains no room before the latch. Allow a little jitter around
+            // the old lead (under 0.7 ms for a picture at 120 fps).
+            let distance = wrap_half(self.step_ns, period).abs();
+            if spread > period / 4 || wrap_half(lead - before, period).abs() >= distance / 12 {
+                self.lead_before_move_ns = None;
+            } else if recent_move {
+                // This report may still describe frames from before the move.
+                // Keep the expected shift for the next drift sample.
+                self.pending_ns = 0;
+                return;
+            } else {
+                // The latch moved too. The unchanged lead is not clock drift.
+                self.drift_shift_ns = 0;
+            }
+        }
+        let mut gap_rebased = false;
         if spread > period / 2 {
-            // Frames all over the refresh (a busy host): the drift learned before still holds for
-            // one bad window; measure it afresh from the next narrow window.
+            // Frames all over the refresh (a busy host): do not chase scattered noise with
+            // proportional or whole-picture moves, and measure drift afresh from the next
+            // concentrated window.
+            self.pending_ns = 0;
             self.drift_lead_ns = None;
-        } else if !across && !(jumped && self.step_ns == 0) {
-            self.measure_drift(lead, period, limit);
+            self.drift_frames = 0;
+            self.drift_elapsed_ns = 0;
+            self.drift_shift_ns = 0;
+            self.drift_step_ns = 0;
+        } else if !across {
+            let outlier_jump = jumped
+                && self.step_ns == 0
+                && self.drift_lead_ns.is_none_or(|prev| {
+                    wrap_half(lead - prev + self.drift_shift_ns, period).abs() > period / 4
+                });
+            // A substantial negative pull in continuous mode leaves pre-correction frames in the
+            // pipeline/RTT tail that can pin the next window's 10th percentile for one report;
+            // span across that single transition window so drift isn't biased negative.
+            let pull_lag = self.step_ns == 0
+                && self.drift_lead_ns.is_some()
+                && self.drift_frames > 0
+                && self.drift_frames <= frames.saturating_add(frames / 4)
+                && self.drift_step_ns < -(period / 16);
+            if !outlier_jump && !pull_lag {
+                gap_rebased = self.measure_drift(lead, period, limit, frames);
+            }
         }
         if self.step_ns > 0 {
             // Frames move only later, a picture at a time. Chased from below, the margin asked
@@ -377,10 +505,16 @@ impl PhaseLock {
             // margin on top keeps two places a picture apart from taking turns. With whole
             // refreshes per picture there is nothing to move. No trim either way: the source
             // sets the rate.
-            let step = self.step_ns % period;
+            let phase_step = self.step_ns % period;
             self.trim_ns = 0;
             self.pending_ns = 0;
-            if step < period / 16 || step > period - period / 16 || across {
+            if spread > period / 2
+                || phase_step == 0
+                || phase_step < period / 16
+                || phase_step > period - period / 16
+                || across
+                || self.lead_before_move_ns.is_some()
+            {
                 return;
             }
             // How far the early edge is past the target now, round the refresh (under the
@@ -388,11 +522,11 @@ impl PhaseLock {
             // half its window ago, and they drifted since.
             let drift = self.drift_ns.unwrap_or(0);
             let above = (lead - target + drift * window / 2).rem_euclid(period);
-            let room = self.margin_ns.min(period / 3) / 4;
-            let due = if above >= step + room {
+            let room = (self.margin_ns.min(period / 3) / 4).min((period - phase_step) / 2);
+            let due = if above >= phase_step + room {
                 0
             } else if drift > 0 {
-                (step + room - above + drift - 1) / drift
+                (phase_step + room - above + drift - 1) / drift
             } else if drift < 0 {
                 above / -drift + 1
             } else {
@@ -404,8 +538,16 @@ impl PhaseLock {
             if due > window / 2 {
                 return;
             }
+            // Translate circular phase displacement into an integer number of full source-picture
+            // intervals, bounded strictly below a full refresh and below `max_step_count` so
+            // fractional broadcast rates (e.g. 59.94 Hz vs 60 fps) or exact wrap boundaries never
+            // request a full-frame drop (`k == pictures`) or fractional non-picture intervals.
+            let pos = (above + drift * due).rem_euclid(period);
+            let max_period_steps = ((period - phase_step / 2) / phase_step).max(1);
+            let max_steps = max_period_steps.min(self.max_step_count);
+            let count = (pos.saturating_sub(room) / phase_step).clamp(1, max_steps);
             self.hold_frames = due;
-            self.pending_ns = (above + drift * due).rem_euclid(period) / step * step;
+            self.pending_ns = count.saturating_mul(self.step_ns);
             return;
         }
         if jumped || spread > period / 2 {
@@ -416,10 +558,21 @@ impl PhaseLock {
             if self.skipped_trim >= 3 {
                 self.trim_ns = (self.trim_ns / 2).clamp(-limit, limit);
                 self.drift_ns = None;
+                self.drift_lead_ns = None;
+                self.drift_frames = 0;
+                self.drift_elapsed_ns = 0;
+                self.drift_shift_ns = 0;
+                self.drift_step_ns = 0;
             }
             return;
         }
         self.skipped_trim = 0;
+        if gap_rebased {
+            // Resuming after a multi-window suppression or silence gap where circular phase may
+            // have wrapped past half a refresh: let proportional steering pull lead back without
+            // integrating the wrapped error into the long-term rate trim.
+            return;
+        }
         // The trim integrates the error and follows the measured drift. The error alone could
         // not catch frames that need a large trim: from a trim of 0 at 55 us a frame (a real
         // pair), the phase correction trailed them by more than half a refresh, where their
@@ -433,16 +586,45 @@ impl PhaseLock {
     }
 
     /// Takes a drift sample from the early edge's move since the last narrow window, less the
-    /// interval past the period the host gave meanwhile.
-    fn measure_drift(&mut self, lead: i64, period: i64, limit: i64) {
-        if let Some(previous) = self.drift_lead_ns.filter(|_| self.drift_frames > 0) {
-            let moved = wrap_half(lead - previous + self.drift_shift_ns, period);
+    /// interval past the period the host gave meanwhile. Returns `true` when an existing baseline
+    /// spanned a multi-window gap wide enough for half-refresh ambiguity and had to be rebaselined.
+    fn measure_drift(&mut self, lead: i64, period: i64, limit: i64, window_frames: i64) -> bool {
+        // Measure ambiguity in elapsed physical display refreshes (`drift_elapsed_ns / period`),
+        // not stream frames: a 60 fps or 120 fps stream on a 480 Hz panel spans 8 or 4 physical
+        // refreshes per stream frame, so one lost report spans 480 refreshes even with 60 frames.
+        // Also reject continuous-mode shifts landing in the near-antipode band (`|moved| > P/3`),
+        // where high drift (e.g. +2,250 ppm at 480 Hz) wraps past P/2 onto the opposite sign.
+        let elapsed_refreshes = if self.drift_elapsed_ns > 0 {
+            ((i128::from(self.drift_elapsed_ns) + i128::from(period) / 2) / i128::from(period))
+                .min(i128::from(i64::MAX)) as i64
+        } else {
+            self.drift_frames
+        };
+        let consecutive = self.drift_frames > 0
+            && self.drift_frames <= window_frames.saturating_add(window_frames / 4)
+            && elapsed_refreshes <= Self::MAX_CONSECUTIVE_DRIFT_REFRESHES;
+        let skipped_safe = self.drift_frames > 0
+            && self.drift_frames <= window_frames.saturating_mul(2)
+            && elapsed_refreshes <= Self::MAX_SKIPPED_DRIFT_REFRESHES;
+        let moved = self
+            .drift_lead_ns
+            .map(|prev| wrap_half(lead - prev + self.drift_shift_ns, period));
+        let near_antipode = moved.is_some_and(|m| m.abs() > period / 3);
+        let unambiguous = (consecutive || skipped_safe) && !near_antipode;
+        let gap_rebased = self.drift_lead_ns.is_some() && self.drift_frames > 0 && !unambiguous;
+        if let Some(moved) = moved.filter(|_| unambiguous) {
             let sample = (moved / self.drift_frames).clamp(-limit, limit);
-            self.drift_ns = Some(self.drift_ns.map_or(sample, |drift| drift + (sample - drift) / Self::DRIFT_DEN));
+            self.drift_ns = Some(
+                self.drift_ns
+                    .map_or(sample, |drift| drift + (sample - drift) / Self::DRIFT_DEN),
+            );
         }
         self.drift_lead_ns = Some(lead);
         self.drift_frames = 0;
+        self.drift_elapsed_ns = 0;
         self.drift_shift_ns = 0;
+        self.drift_step_ns = 0;
+        gap_rebased
     }
 
     /// Interval from this captured frame to the next, given the host's own nominal interval.
@@ -451,14 +633,39 @@ impl PhaseLock {
         if !self.locked {
             return nominal_ns;
         }
-        let max = if self.step_ns > 0 { i64::MAX } else { Self::MAX_STEP_NS };
-        let step = if self.hold_frames > 0 { 0 } else { self.pending_ns.clamp(-max, max) };
+        let max = if self.step_ns > 0 {
+            i64::MAX
+        } else {
+            Self::MAX_STEP_NS
+        };
+        let step = if self.hold_frames > 0 {
+            0
+        } else {
+            self.pending_ns.clamp(-max, max)
+        };
         self.hold_frames = (self.hold_frames - 1).max(0);
         self.pending_ns -= step;
-        self.since_move = if self.step_ns > 0 && step != 0 { 0 } else { self.since_move.saturating_add(1) };
+        if self.step_ns > 0 && step != 0 {
+            self.since_move = 0;
+            self.lead_before_move_ns = self.drift_lead_ns;
+        } else {
+            self.since_move = self.since_move.saturating_add(1);
+        }
         self.drift_frames += 1;
+        self.drift_elapsed_ns = self.drift_elapsed_ns.saturating_add(nominal_ns.max(0));
         self.drift_shift_ns += self.trim_ns + step;
+        self.drift_step_ns += step;
         self.period_ns + self.trim_ns + step
+    }
+
+    /// Forgets the client's learned lock/filter state while keeping the active source step mode
+    /// (for report timeout or stand-aside recovery).
+    pub fn reset_filter(&mut self) {
+        *self = Self {
+            step_ns: self.step_ns,
+            max_step_count: self.max_step_count,
+            ..Self::new(self.margin_ns)
+        };
     }
 
     /// Forgets the client, for example after it stops sending reports.

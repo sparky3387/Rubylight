@@ -295,7 +295,7 @@ fn poll_full_preserves_compute_fell_back_on_stall_and_device_loss() -> Result<()
     let limit = butterpollo_media_policy::stream_policy::encoder_stall_limit(0);
     // Stall recreation drops `*encoder = None` after latching `compute_fell_back`.
     let mut recovery = EncoderRecovery {
-        backlog_since: Some(start),
+        full_backlog: Some(encoder_backlog::StallTimer::new(start)),
         ..Default::default()
     };
     let mut encoder = Some(MockEncoder {
@@ -310,7 +310,7 @@ fn poll_full_preserves_compute_fell_back_on_stall_and_device_loss() -> Result<()
 
     // Device-loss branch in poll_full() also latches `compute_fell_back`.
     let mut recovery = EncoderRecovery {
-        backlog_since: Some(start),
+        full_backlog: Some(encoder_backlog::StallTimer::new(start)),
         ..Default::default()
     };
     let mut encoder = Some(MockEncoder {

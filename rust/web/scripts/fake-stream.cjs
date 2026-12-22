@@ -57,7 +57,12 @@ function install({ state, pad, stress = '' }) {
       ? 'リビングゲーム配信サーバー'
       : 'Gaming PC';
   const CAPABILITIES = {
-    videoModes: [{ width: 1920, height: 1080, frameRates: [60], codecs: ['h264', 'hevc', 'av1'], defaultBitrateKbps: 20000 }],
+    videoModes: [
+      { width: 1280, height: 720, frameRates: [30, 60, 120], codecs: ['h264', 'hevc', 'av1'], defaultBitrateKbps: 10000 },
+      { width: 1920, height: 1080, frameRates: [30, 60, 120], codecs: ['h264', 'hevc', 'av1'], defaultBitrateKbps: 20000 },
+      { width: 2560, height: 1440, frameRates: [30, 60, 120], codecs: ['h264', 'hevc', 'av1'], defaultBitrateKbps: 35000 },
+      { width: 3840, height: 2160, frameRates: [30, 60], codecs: ['hevc', 'av1'], defaultBitrateKbps: 60000 },
+    ],
     extensions: { input: { label: 'input', version: 1, keyboard: true, mouse: true } },
   };
 
@@ -127,7 +132,8 @@ function install({ state, pad, stress = '' }) {
           if (state === 'waiting') {
             return this.say({ type: 'error', code: 'not-streaming', message: 'The host is not streaming right now. This page joins when the stream starts.' });
           }
-          return this.say({ type: 'offer', sdp: 'v=0\r\n', name: message.name || 'Guest', permission: 'controller-keyboard-mouse', codec: 'HEVC', width: 1920, height: 1080, fps: 60 });
+          // Chromium’s headless build can receive AV1 without a hardware HEVC decoder.
+          return this.say({ type: 'offer', sdp: 'v=0\r\n', name: message.name || 'Guest', permission: 'controller-keyboard-mouse', codec: 'AV1', width: 1920, height: 1080, fps: 60 });
         case 'answer':
           if (this.guest) this.say({ type: 'streaming' });
           return;
@@ -177,7 +183,7 @@ function install({ state, pad, stress = '' }) {
       const seconds = performance.now() / 1000;
       return new Map([
         ['v', { type: 'inbound-rtp', kind: 'video', codecId: 'c', bytesReceived: Math.round(seconds * 2_350_000), framesDecoded: Math.round(seconds * 60), frameWidth: 1920, frameHeight: 1080 }],
-        ['c', { type: 'codec', id: 'c', mimeType: 'video/H265' }],
+        ['c', { type: 'codec', id: 'c', mimeType: location.pathname.startsWith('/guest/') ? 'video/AV1' : 'video/H265' }],
         ['p', { type: 'candidate-pair', state: 'succeeded', nominated: true, currentRoundTripTime: 0.004, responsesReceived: 3 }],
       ]);
     }
@@ -201,6 +207,7 @@ function install({ state, pad, stress = '' }) {
     localStorage.setItem('rubylight.play.device', JSON.stringify({ clientId: '00112233445566778899aabbccddeeff', secret: '0f'.repeat(32) }));
   }
   localStorage.setItem('rubylight.play.stats', '1');
+  localStorage.setItem('rubylight.guest.stats', '1');
   if (state !== 'name') {
     localStorage.setItem('rubylight.guest.name', stress === 'de' ? 'Maximilian-Alexander' : stress === 'cjk' ? '田中太郎（ゲスト）' : 'Sam');
   }

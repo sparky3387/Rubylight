@@ -45,6 +45,7 @@ fn launch(role: butterpollo_session::session::Role) -> crate::state::Launch {
         rtsp_counter: Default::default(),
         rtsp_received: Default::default(),
         preparation: Default::default(),
+        limiter_policy: Default::default(),
         vrr_requested: false,
         host_audio: false,
         requested_rate: 0,
@@ -280,7 +281,7 @@ fn disabling_automatic_updates_cancels_an_automatic_queue_only() {
         );
     }
     assert!(!status(h)["install_supported"].as_bool().unwrap());
-    assert_eq!(status(h)["update_check_interval"], 86400);
+    assert_eq!(status(h)["update_check_interval"], 3600);
     h.config
         .write()
         .unwrap()
@@ -361,10 +362,14 @@ fn repeated_failures_back_off_up_to_the_interval() {
 fn a_changed_interval_applies_without_a_restart_and_a_failed_check_is_retried() {
     let f = Fixture::new();
     let h = &f.host;
-    // Checked two hours ago with the default daily interval: not due.
+    // Checked two hours ago: due with the default hourly interval.
     let t = now();
     *h.updates.lock().unwrap() =
         json!({"checking":false,"check_failed":false,"checked_at":t - 7200});
+    assert!(check_due(h));
+    assert_eq!(status(h)["next_check_at"], t - 7200 + 3600);
+    // A daily interval is not due yet.
+    set_interval(h, "86400");
     assert!(!check_due(h));
     assert_eq!(status(h)["next_check_at"], t - 7200 + 86400);
     // The user picks the minimum: due now, same running host.
@@ -447,7 +452,8 @@ fn a_time_of_day_decides_the_check_in_place_of_the_interval() {
     };
     assert!(status(h)["update_check_time"].is_null());
     // The time was four hours ago and the last check eight hours ago: due,
-    // although the daily interval has not passed.
+    // although a daily interval has not passed.
+    set_interval(h, "86400");
     let time = hours_ago(4);
     set_time(h, &time);
     checked(8 * 3600);
@@ -544,4 +550,374 @@ async fn official_release_download_verifies_with_github_digest() -> Result<()> {
         candidate.version, candidate.size, candidate.digest
     );
     Ok(())
+}
+
+mod hsc16_tests {
+    use super::super::*;
+    use crate::state::test_support::Fixture;
+    use std::sync::Arc;
+
+    #[test]
+    fn updater_busy_includes_teardown_settling_and_guests_but_ignores_installing_phase() {
+        let f = Fixture::new();
+        assert!(!busy(&f.host));
+
+        f.host.webrtc_links.put(
+            "guest".into(),
+            Box::new(crate::webrtc_bridge::DummyMediaLink),
+        );
+        assert!(busy(&f.host), "active webrtc link must make updater busy");
+        f.host.webrtc_links.discard("guest");
+        assert!(!busy(&f.host));
+
+        *f.host.updates.lock().unwrap() = json!({ "phase": "installing" });
+        assert!(
+            !busy(&f.host),
+            "updater::busy excludes installing phase so install handoff does not block itself"
+        );
+    }
+
+    #[test]
+    fn automatic_updates_and_maintenance_block_on_all_work_states() {
+        use crate::workstation::{
+            WorkstationRuntime,
+            recovery::{Mutation, Outcome, Recovery},
+            runtime::{Management, Request},
+            services,
+            worker::{self, Action, Inventory},
+        };
+        use butterpollo_session::power_action::Busy;
+        use butterpollo_session::workstation::{
+            self as ws, AccessPath,
+            access::{Grant, Update},
+            child::{ChildDesktop, ChildSessions},
+            provider::{ProviderError, ProviderFrame, ProviderSession},
+        };
+        use rubylight_native_api::workstation as wire;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        fn evidence(sample: u64) -> ws::IsolationEvidence {
+            ws::IsolationEvidence {
+                sample,
+                session: ws::SessionEvidence {
+                    target: ws::SessionIdentity {
+                        provider: "test".into(),
+                        session_id: 2,
+                        account: "account".into(),
+                        logon_id: 7,
+                        desktop: "default".into(),
+                        worker_pid: 11,
+                        worker_created: 12,
+                    },
+                    console_session_id: 1,
+                    console_account: "account".into(),
+                    target_active: true,
+                    console_active: true,
+                },
+                media: ws::MediaBoundary {
+                    display_lease: 1,
+                    audio_lease: 2,
+                    display_bound: true,
+                    audio_bound: true,
+                },
+                input: ws::InputBoundary {
+                    desktop_lease: 3,
+                    targets_worker: true,
+                    console_isolated: true,
+                    supported: true,
+                },
+                clipboard: ws::ClipboardBoundary {
+                    clipboard_lease: 4,
+                    isolated: true,
+                },
+                device: ws::DeviceBoundary {
+                    device_lease: 5,
+                    isolated: true,
+                },
+            }
+        }
+
+        struct TestDesktop;
+        impl ChildDesktop for TestDesktop {
+            fn connect(&mut self, _: u64) -> worker::Result<ChildSessions> {
+                Ok(ChildSessions {
+                    parent: 1,
+                    child: 2,
+                })
+            }
+            fn recheck(&mut self, g: u64) -> worker::Result<ChildSessions> {
+                self.connect(g)
+            }
+            fn pinned_worker(&self, _: u64) -> worker::Result<Option<ws::SessionEvidence>> {
+                Ok(Some(evidence(1).session))
+            }
+            fn end(&mut self, _: u64) -> worker::Result<()> {
+                Ok(())
+            }
+        }
+
+        struct TestServices {
+            next: AtomicU64,
+            fail_effects: AtomicBool,
+        }
+        impl Recovery for TestServices {
+            fn restore_if_owned(&self, _: &Mutation) -> anyhow::Result<Outcome> {
+                Ok(Outcome::AlreadyReleased)
+            }
+        }
+        impl worker::Services for TestServices {
+            fn interrupt(&self) {}
+            fn approved(&self) -> Option<ws::catalog::Approved> {
+                Some(Default::default())
+            }
+            fn observe(&self, _: &ProviderSession) -> worker::Result<ws::IsolationEvidence> {
+                Ok(evidence(self.next.fetch_add(1, Ordering::Relaxed)))
+            }
+            fn first_frame(
+                &self,
+                s: &ProviderSession,
+                presentation: ws::PresentationId,
+            ) -> worker::Result<ProviderFrame> {
+                Ok(ProviderFrame {
+                    identity: s.identity.clone(),
+                    presentation,
+                    sequence: self.next.fetch_add(1, Ordering::Relaxed),
+                })
+            }
+            fn effects(&self, _: u64, _effects: ws::Effects) -> worker::Result<()> {
+                if self.fail_effects.load(Ordering::Acquire) {
+                    return Err(ProviderError::Unavailable);
+                }
+                Ok(())
+            }
+            fn shutdown(&self, _: u64) -> worker::Result<()> {
+                Ok(())
+            }
+            fn inventory(&self, _: &ProviderSession) -> worker::Result<Inventory> {
+                Ok(Inventory::default())
+            }
+            fn plan(&self, _: u64, _: &Action) -> worker::Result<Vec<Mutation>> {
+                Ok(vec![])
+            }
+            fn execute(
+                &self,
+                _: &ProviderSession,
+                _: &Action,
+                _: &dyn Fn() -> bool,
+            ) -> worker::Result<()> {
+                Ok(())
+            }
+        }
+
+        let assert_blocked = |h: &Shared, label: &str| {
+            assert!(h.workstation_busy(), "{label}: workstation_busy");
+            assert_eq!(
+                crate::power_action::busy_excluding_install(h),
+                Some(Busy::Work),
+                "{label}: power_action busy"
+            );
+            assert!(
+                crate::power_action::idle(h).is_none(),
+                "{label}: power_action::idle"
+            );
+            assert!(busy(h), "{label}: updater::busy");
+            for phase in ["waiting", "ready"] {
+                *h.updates.lock().unwrap() = json!({
+                    "phase": phase,
+                    "automatic": true,
+                    "idle_since": now() - 3600,
+                });
+                poll(h);
+                let st = h.updates.lock().unwrap();
+                assert_eq!(st["phase"], phase, "{label} ({phase}): must not advance");
+                assert_eq!(
+                    st["idle_since"], 0,
+                    "{label} ({phase}): must reset idle_since"
+                );
+            }
+        };
+
+        let f = Fixture::new();
+        let h = &f.host;
+        h.config
+            .write()
+            .unwrap()
+            .values
+            .insert("updates".into(), "install".into());
+        assert!(!h.workstation_busy());
+
+        // 1. Starting (startup measurement / configuration running).
+        h.work_setup.set_busy_for_test(true);
+        assert_blocked(h, "work_setup busy");
+        h.work_setup.set_busy_for_test(false);
+        assert!(!h.workstation_busy());
+
+        // 2. Pending cleanup reported by startup recovery.
+        services::set_cleanup_pending_for_test(&h.directory, true);
+        assert_blocked(h, "startup cleanup_pending");
+        services::set_cleanup_pending_for_test(&h.directory, false);
+        assert!(!h.workstation_busy());
+
+        // Register a live WorkstationRuntime and grant one paired client Work control.
+        let services_stub = Arc::new(TestServices {
+            next: AtomicU64::new(2),
+            fail_effects: AtomicBool::new(false),
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        WorkstationRuntime::register_test(
+            h,
+            &evidence(1),
+            services_stub.clone(),
+            listener,
+            TestDesktop,
+        )
+        .unwrap();
+        let runtime = h.work_runtime.get().expect("registered runtime");
+        assert!(
+            !h.workstation_busy(),
+            "idle registered runtime must not be busy"
+        );
+
+        // 3. Starting (admission gate held during Work start reservation).
+        {
+            let _admission = runtime.admission.lock().unwrap();
+            assert_blocked(h, "runtime admission starting");
+        }
+        assert!(!h.workstation_busy());
+
+        // Pair client and grant non-prompted LAN control so Start transitions directly to Active.
+        let client = f.client(u32::MAX);
+        let clients = h.paired.read().unwrap().clients.clone();
+        let snapshot = h.work_access.snapshot(&clients).unwrap();
+        let snap = h
+            .work_access
+            .update(
+                &clients,
+                Update::Grant {
+                    expected_revision: snapshot.revision,
+                    id: snapshot.devices[0].id.clone(),
+                    grant: Grant {
+                        view: true,
+                        control: true,
+                        require_approval: false,
+                        ..Default::default()
+                    },
+                },
+            )
+            .unwrap();
+        let rev = snap.revision;
+
+        // 4. Active Work session.
+        let cancel = AtomicBool::new(false);
+        let initial_status = runtime
+            .request(h, &client, AccessPath::Lan, Request::Status, &cancel)
+            .unwrap();
+        assert_eq!(initial_status["phase"], "ended", "{initial_status}");
+        assert_eq!(
+            initial_status["ready"], true,
+            "verified idle host must report ready=true so clients can Start: {initial_status}"
+        );
+        let expected_generation = initial_status["generation"].as_u64().unwrap_or(0);
+        let expected_revision = initial_status["revision"].as_u64().unwrap_or(0);
+        let started = runtime
+            .request(
+                h,
+                &client,
+                AccessPath::Lan,
+                Request::Session(wire::SessionRequest {
+                    attachment: String::new(),
+                    generation: expected_generation.max(1),
+                    request_id: 1,
+                    expected_generation,
+                    expected_revision,
+                    action: wire::SessionAction::Start {},
+                }),
+                &cancel,
+            )
+            .unwrap();
+        assert_eq!(started["result"], "ticket", "{started}");
+        let generation = started["ticket"]["generation"].as_u64().unwrap();
+        assert!(generation > 0);
+        let active_status = runtime
+            .request(h, &client, AccessPath::Lan, Request::Status, &cancel)
+            .unwrap();
+        assert_eq!(active_status["phase"], "active", "{active_status}");
+        assert_eq!(active_status["ready"], true, "{active_status}");
+        assert_blocked(h, "active Work session");
+
+        // 5. Detached Work session (controller disconnected; child apps still running).
+        let _ = runtime
+            .management(
+                h,
+                Management::DisconnectController {
+                    expected_revision: rev,
+                    generation,
+                },
+            )
+            .unwrap();
+        assert_blocked(h, "detached Work session");
+
+        // 6. Pending cleanup inside the live coordinator (cleanup failure on EndSession).
+        let detached_status = runtime
+            .request(h, &client, AccessPath::Lan, Request::Status, &cancel)
+            .unwrap();
+        assert_eq!(detached_status["phase"], "detached", "{detached_status}");
+        assert_eq!(
+            detached_status["ready"], true,
+            "verified detached session must report ready=true so clients can Resume: {detached_status}"
+        );
+        let detached_generation = detached_status["generation"].as_u64().unwrap();
+        assert!(detached_generation > generation);
+        let rev = h
+            .work_access
+            .snapshot(&h.paired.read().unwrap().clients)
+            .unwrap()
+            .revision;
+        services_stub.fail_effects.store(true, Ordering::Release);
+        let end_err = runtime
+            .management(
+                h,
+                Management::EndSession {
+                    expected_revision: rev,
+                    generation: detached_generation,
+                },
+            )
+            .expect_err("EndSession must fail and leave pending cleanup when effects fail");
+        assert_ne!(
+            end_err,
+            rubylight_native_api::error::ErrorCode::RevisionConflict,
+            "EndSession must reach cleanup failure, not fail with revision/generation conflict"
+        );
+        let blocked_status = runtime
+            .request(h, &client, AccessPath::Lan, Request::Status, &cancel)
+            .unwrap();
+        assert_eq!(
+            blocked_status["phase"], "blocked",
+            "pending cleanup must report phase=blocked: {blocked_status}"
+        );
+        assert_eq!(
+            blocked_status["ready"], false,
+            "pending cleanup must report ready=false: {blocked_status}"
+        );
+        assert_blocked(h, "runtime pending cleanup");
+
+        // Once cleanup succeeds, the ended session finishes shutting down and host returns to idle.
+        services_stub.fail_effects.store(false, Ordering::Release);
+        runtime.retry_cleanup().unwrap();
+        let ended_status = runtime
+            .request(h, &client, AccessPath::Lan, Request::Status, &cancel)
+            .unwrap();
+        assert_eq!(ended_status["phase"], "ended", "{ended_status}");
+        assert_eq!(
+            ended_status["ready"], true,
+            "cleanly ended session on a verified host must report ready=true: {ended_status}"
+        );
+        assert!(
+            !h.workstation_busy(),
+            "ended clean Work session must be idle"
+        );
+        assert!(crate::power_action::idle(h).is_some());
+        assert!(!busy(h));
+    }
 }

@@ -1,8 +1,9 @@
-//! `GET /power`, `POST /power/restart` and `POST /power/shutdown`: restart or
-//! shut down the PC, while the host lists [`crate::feature::POWER_RESTART`]
-//! and [`crate::feature::POWER_SHUTDOWN`]. `GET /update` and
-//! `POST /update/install`: install the host's pending update, while it lists
-//! [`crate::feature::UPDATE`].
+//! `GET /power`, `POST /power/restart`, `POST /power/shutdown` and
+//! `POST /power/hibernate`: restart, shut down or hibernate the PC, while the
+//! host lists [`crate::feature::POWER_RESTART`],
+//! [`crate::feature::POWER_SHUTDOWN`] and [`crate::feature::POWER_HIBERNATE`].
+//! `GET /update` and `POST /update/install`: install the host's pending update,
+//! while it lists [`crate::feature::UPDATE`].
 use serde::{Deserialize, Serialize};
 
 /// What the client asks the PC to do.
@@ -10,6 +11,7 @@ use serde::{Deserialize, Serialize};
 pub enum PcPower {
     Restart,
     ShutDown,
+    Hibernate,
 }
 
 impl PcPower {
@@ -18,6 +20,7 @@ impl PcPower {
         match self {
             PcPower::Restart => "power/restart",
             PcPower::ShutDown => "power/shutdown",
+            PcPower::Hibernate => "power/hibernate",
         }
     }
 
@@ -25,6 +28,7 @@ impl PcPower {
         match self {
             PcPower::Restart => crate::feature::POWER_RESTART,
             PcPower::ShutDown => crate::feature::POWER_SHUTDOWN,
+            PcPower::Hibernate => crate::feature::POWER_HIBERNATE,
         }
     }
 }
@@ -54,7 +58,9 @@ pub struct Power {
     pub restart: Availability,
     #[serde(default)]
     pub shutdown: Availability,
-    /// A single-use token for either POST, null when neither is available.
+    #[serde(default)]
+    pub hibernate: Availability,
+    /// A single-use token for an available POST, null when none is available.
     #[serde(default)]
     pub token: Option<String>,
     #[serde(default)]
@@ -80,6 +86,7 @@ impl Power {
         match action {
             PcPower::Restart => &self.restart,
             PcPower::ShutDown => &self.shutdown,
+            PcPower::Hibernate => &self.hibernate,
         }
     }
 
@@ -102,17 +109,17 @@ impl Power {
     }
 }
 
-/// The body of `POST /power/restart` and `POST /power/shutdown`.
+/// The body of `POST /power/restart`, `POST /power/shutdown` and `POST /power/hibernate`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PowerRequest {
     pub token: String,
 }
 
-/// The answer of an accepted (202) restart or shutdown.
+/// The answer of an accepted (202) restart, shutdown or hibernate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PowerAccepted {
-    /// `restart` or `shutdown`.
+    /// `restart`, `shutdown` or `hibernate`.
     pub action: String,
 }
 

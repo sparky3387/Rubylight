@@ -14,12 +14,52 @@
 //! settings are put back first, so its restore cannot run after the new write and undo it, and
 //! the journal takes the PC's own values as the originals. Changing profiles on one device puts
 //! back only the settings the earlier profile wrote, not the device's own panel writes.
-use crate::{radeon_session::READ_WAIT, session_notes::Held, state::Shared};
+use crate::{
+    radeon_session::{READ_WAIT, locked},
+    state::Shared,
+};
 use butterpollo_media_policy::radeon_profile::{self, Item, Selected};
 use butterpollo_session::state::App;
 use butterpollo_win_graphics::radeon::{Change, model::Value};
 use rubylight_native_api::session::{ProfileState, RadeonProfile};
-use std::{sync::PoisonError, time::Duration};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    time::Duration,
+};
+
+type ProfileJob = Box<dyn FnOnce(&Shared) + Send>;
+
+/// Single-threaded FIFO queue and actually-applied setting tracker for game
+/// Radeon profiles on one host.
+#[derive(Default)]
+pub(crate) struct ProfileQueue {
+    pending: VecDeque<ProfileJob>,
+    running: bool,
+    applied: BTreeMap<String, Vec<String>>,
+}
+
+impl ProfileQueue {
+    pub(crate) fn clear_device(&mut self, device: &str) {
+        self.applied.remove(device);
+    }
+
+    pub(crate) fn clear_all(&mut self) {
+        self.applied.clear();
+    }
+}
+
+struct WorkerGuard {
+    h: Shared,
+    finished: bool,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            locked(&self.h.radeon.profile_queue).running = false;
+        }
+    }
+}
 
 /// The stream's frame rate from a launch `mode` (`WIDTHxHEIGHTxFPS`, the rate may have
 /// decimals).
@@ -64,48 +104,75 @@ fn status(
 /// How long a new game's settings wait for the restores of a device that lost its session.
 const RELEASE_WAIT: Duration = Duration::from_secs(30);
 
-/// The setting ids a held profile asked to write.
-fn ids_of(held: &Held) -> Vec<String> {
-    held.wanted.iter().map(|item| item.id.clone()).collect()
-}
-
-/// Run `work` on a thread of its own, behind the other profile threads. A stream never waits for
-/// the driver: every call starts a helper process, and a restore can wait for the worker for
-/// minutes.
-fn background(h: &Shared, device: &str, work: impl FnOnce(&Shared) + Send + 'static) {
+/// Run `work` on the host's single FIFO profile worker thread. A stream never
+/// waits for the driver: every call starts a helper process, and a restore can
+/// wait for the worker for minutes. FIFO ordering prevents an older clear or
+/// restore from overtaking a newer profile apply.
+fn enqueue(h: &Shared, device: &str, work: impl FnOnce(&Shared) + Send + 'static) {
+    {
+        let mut queue = locked(&h.radeon.profile_queue);
+        queue.pending.push_back(Box::new(work));
+        if queue.running {
+            return;
+        }
+        queue.running = true;
+    }
     let spawned = std::thread::Builder::new()
         .name("radeon-profile".into())
         .spawn({
             let h = h.clone();
             move || {
-                // One profile thread at a time. A newer launch's thread waits for the older one,
-                // finds that it was superseded and writes nothing, or puts back what the older one
-                // wrote before it goes on. The lock is the host's, so each test host has its own.
-                {
-                    let _one_at_a_time = h
-                        .radeon
-                        .profiles
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    work(&h);
+                let mut guard = WorkerGuard {
+                    h: h.clone(),
+                    finished: false,
+                };
+                loop {
+                    let next = {
+                        let mut queue = locked(&h.radeon.profile_queue);
+                        match queue.pending.pop_front() {
+                            Some(job) => job,
+                            None => {
+                                queue.running = false;
+                                guard.finished = true;
+                                return;
+                            }
+                        }
+                    };
+                    {
+                        let _one_at_a_time = locked(&h.radeon.profiles);
+                        next(&h);
+                    }
+                    h.radeon.forget();
+                    // The session may have ended while the driver wrote.
+                    h.session_tick();
                 }
-                h.radeon.forget();
-                // The session may have ended while the driver wrote.
-                h.session_tick();
             }
         });
     if let Err(error) = spawned {
+        let mut queue = locked(&h.radeon.profile_queue);
+        queue.pending.clear();
+        queue.running = false;
         tracing::error!(device, %error, "the Radeon profile thread could not start; the settings stay journaled until the session ends");
     }
 }
 
 /// Put back an earlier profile's settings off the launch path.
-fn put_back_earlier(h: &Shared, device: &str, earlier: Vec<String>) {
-    if earlier.is_empty() {
+fn put_back_earlier(h: &Shared, device: &str) {
+    let owner = device.to_owned();
+    enqueue(h, device, move |h| restore_earlier(h, &owner));
+}
+
+fn record_applied(h: &Shared, device: &str, ids: &[String]) {
+    if ids.is_empty() {
         return;
     }
-    let owner = device.to_owned();
-    background(h, device, move |h| restore_earlier(h, &owner, &earlier));
+    let mut queue = locked(&h.radeon.profile_queue);
+    let entry = queue.applied.entry(device.to_owned()).or_default();
+    for id in ids {
+        if !entry.contains(id) {
+            entry.push(id.clone());
+        }
+    }
 }
 
 /// A stream of `device` launched or resumed `app` at `fps`: apply its Radeon profile, and put
@@ -116,12 +183,10 @@ pub fn launched(h: &Shared, device: &str, app: Option<&App>, fps: Option<u32>) {
         None => Ok(None),
     };
     let previous = h.notes.profile(device);
-    // What the earlier game's profile wrote, to put back before another is written.
-    let earlier: Vec<String> = previous.as_ref().map(ids_of).unwrap_or_default();
     let refuse = |profile: &str, message: String| {
         tracing::error!(profile, error = %message, "the app's Radeon profile is not applied");
         h.notes.fail_profile(device, profile, message);
-        put_back_earlier(h, device, earlier.clone());
+        put_back_earlier(h, device);
     };
     let selected = match wanted {
         Ok(selected) => selected,
@@ -139,9 +204,10 @@ pub fn launched(h: &Shared, device: &str, app: Option<&App>, fps: Option<u32>) {
     let nvidia = h.radeon.driver() == butterpollo_win_graphics::radeon::Driver::Nvidia;
     let selected = selected.map(|selected| selected.for_driver(nvidia));
     let Some(selected) = selected else {
-        if previous.is_some() {
+        let had_applied = locked(&h.radeon.profile_queue).applied.contains_key(device);
+        if previous.is_some() || had_applied {
             h.notes.clear_profile(device);
-            put_back_earlier(h, device, earlier);
+            put_back_earlier(h, device);
         }
         return;
     };
@@ -173,7 +239,7 @@ pub fn launched(h: &Shared, device: &str, app: Option<&App>, fps: Option<u32>) {
         changes.clone(),
     );
     let (device, profile) = (device.to_owned(), profile.id.clone());
-    background(h, &device.clone(), move |h| {
+    enqueue(h, &device.clone(), move |h| {
         // A newer launch, or the end of the session, came while this waited.
         if !h.notes.is_current(&device, generation) {
             tracing::info!(device = %device, profile = %profile, "the Radeon profile was superseded before it was written");
@@ -182,9 +248,7 @@ pub fn launched(h: &Shared, device: &str, app: Option<&App>, fps: Option<u32>) {
         // Another device's settings go back first: its restore must not run after this write
         // and undo it, and the journal must take the PC's own values as the originals.
         h.release_replaced_settings(&device, RELEASE_WAIT);
-        if !earlier.is_empty() {
-            restore_earlier(h, &device, &earlier);
-        }
+        restore_earlier(h, &device);
         if !h.notes.is_current(&device, generation) {
             return;
         }
@@ -202,20 +266,37 @@ pub fn launched(h: &Shared, device: &str, app: Option<&App>, fps: Option<u32>) {
     });
 }
 
-/// Put back what an earlier profile of `device` wrote, and nothing else of the device's.
-fn restore_earlier(h: &Shared, device: &str, ids: &[String]) {
-    match h.radeon.restore_settings(device, ids) {
-        Ok(report) if report.is_clean() => {}
-        Ok(_) => tracing::error!(
-            device,
-            "the Radeon settings of the earlier game were not all put back; they stay journaled"
-        ),
-        Err(error) => tracing::error!(
-            device,
-            error = format!("{error:#}"),
-            "the Radeon settings of the earlier game could not be put back; they stay journaled"
-        ),
+/// Put back what an earlier profile of `device` actually wrote, and nothing else
+/// of the device's. Any settings that failed to restore stay tracked so a later
+/// profile switch retries them.
+fn restore_earlier(h: &Shared, device: &str) {
+    let earlier = locked(&h.radeon.profile_queue)
+        .applied
+        .remove(device)
+        .unwrap_or_default();
+    if earlier.is_empty() {
+        return;
     }
+    let mut kept = Vec::new();
+    match h.radeon.restore_settings(device, &earlier) {
+        Ok(report) if report.is_clean() => {}
+        Ok(report) => {
+            kept = report.failed().map(|outcome| outcome.id.clone()).collect();
+            tracing::error!(
+                device,
+                "the Radeon settings of the earlier game were not all put back; they stay journaled"
+            );
+        }
+        Err(error) => {
+            kept = earlier;
+            tracing::error!(
+                device,
+                error = format!("{error:#}"),
+                "the Radeon settings of the earlier game could not be put back; they stay journaled"
+            );
+        }
+    }
+    record_applied(h, device, &kept);
 }
 
 fn apply(h: &Shared, device: &str, items: Vec<Item>) -> Result<(), String> {
@@ -223,25 +304,8 @@ fn apply(h: &Shared, device: &str, items: Vec<Item>) -> Result<(), String> {
         .radeon
         .worker()
         .ok_or("this host has no driver settings controls")?;
-    let adapter = h
-        .config
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get("adapter_name", "")
-        .to_owned();
-    let gpu = worker
-        .gpu(Some(&adapter), READ_WAIT)
-        .map_err(|error| {
-            format!(
-                "the {} driver could not be read: {error}",
-                h.radeon.driver().name()
-            )
-        })?
-        .ok_or("this PC has no GPU the driver settings controls can reach")?;
-    // As the panel's own write does: a setting this GPU does not list is refused before any
-    // write, and named.
     let (view, _) = crate::radeon_session::current_view(h);
-    if let Some(listed) = view.gpus.iter().find(|listed| listed.id == gpu.id) {
+    let gpu_id = if let Some(listed) = view.gpus.first() {
         let missing: Vec<&str> = items
             .iter()
             .map(|item| item.id.as_str())
@@ -254,12 +318,42 @@ fn apply(h: &Shared, device: &str, items: Vec<Item>) -> Result<(), String> {
                 missing.join(", ")
             ));
         }
-    }
+        listed.id
+    } else if view.reason.as_deref() == Some("recovering") {
+        let adapter = h
+            .config
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get("adapter_name", "")
+            .to_owned();
+        worker
+            .gpu(Some(&adapter), READ_WAIT)
+            .map_err(|error| {
+                format!(
+                    "the {} driver could not be read: {error}",
+                    h.radeon.driver().name()
+                )
+            })?
+            .ok_or("this PC has no GPU the driver settings controls can reach")?
+            .id
+    } else if matches!(
+        view.reason.as_deref(),
+        Some("adlx_unavailable" | "nvapi_unavailable")
+    ) {
+        return Err(view.message.clone().unwrap_or_else(|| {
+            format!("the {} driver could not be read", h.radeon.driver().name())
+        }));
+    } else {
+        return Err("this PC has no GPU the driver settings controls can reach".into());
+    };
     let changes = items.iter().map(change).collect::<Result<Vec<_>, _>>()?;
-    h.radeon
-        .apply(device, gpu.id, changes)
-        .map(drop)
-        .map_err(|error| error.to_string())
+    let ids: Vec<String> = changes.iter().map(|change| change.id.clone()).collect();
+    let applied = h.radeon.apply(device, gpu_id, changes);
+    // Record attempted setting IDs even on partial failure: any setting the
+    // driver accepted before failing stays journaled under `device`, and
+    // `restore_settings` skips IDs not in the journal cleanly.
+    record_applied(h, device, &ids);
+    applied.map(drop).map_err(|error| error.to_string())
 }
 
 #[cfg(test)]

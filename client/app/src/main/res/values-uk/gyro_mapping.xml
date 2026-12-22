@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 і Vader 4 Pro (режим Switch)</string>
     <string name="gyro_choice_custom">%1$s (власний)</string>
     <string name="gyro_choice_new">Новий власний профіль…</string>
-    <string name="gyro_mapping_saved">Збережено. Застосується з наступної трансляції.</string>
     <string name="gyro_profiles_title">Власні профілі</string>
     <string name="gyro_profile_new">Новий профіль…</string>
     <string name="gyro_profile_edit">Редагувати</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">Копія %1$s</string>
     <string name="gyro_profile_delete_title">Видалити цей профіль?</string>
     <string name="gyro_profile_delete_message">Контролери, що використовують %1$s, повернуться до «Стандарту».</string>
-    <string name="gyro_profile_deleted">Профіль видалено</string>
     <string name="gyro_profile_create_title">Новий профіль гіроскопа</string>
     <string name="gyro_profile_edit_title">Редагувати профіль гіроскопа</string>
     <string name="gyro_profile_help">Для кожного напрямку, який читає гра, виберіть вісь контролера, що ним керує, і переверніть її, якщо він іде не туди. Використайте кожну вісь по одному разу. Чутливості прискорюють або сповільнюють прицілювання рухом.</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">Перевернути</string>
     <string name="gyro_profile_horizontal">Чутливість вліво-вправо</string>
     <string name="gyro_profile_vertical">Чутливість вгору-вниз</string>
-    <string name="gyro_profile_saved">Профіль збережено. Застосується з наступної трансляції.</string>
 
     <!-- Налаштування › Додатково › Діагностика › Показувати показання руху (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">Показувати показання руху</string>

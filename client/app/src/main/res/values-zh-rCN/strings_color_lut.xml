@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="color_lut_title">色彩校准（3D LUT）</string>
+    <string name="color_lut_summary">为每个显示器导入用于 SDR 和 HDR10 色彩校准的 Adobe .cube 3D LUT</string>
+    <string name="color_lut_off">关闭</string>
+    <string name="color_lut_disabled">已停用</string>
+    <string name="color_lut_display_header">显示器：%1$s</string>
+    <string name="color_lut_explanation">为此显示器分别导入适用于 SDR 和 HDR10 的 Adobe .cube 3D LUT 文件（最高 65×65×65）。在色调映射、缩放和 Frame Warp 之后应用，不影响界面叠加层。</string>
+    <string name="color_lut_inherited_note">在为此屏幕导入专用 LUT 前，将使用通用的内置显示器校准。</string>
+    <string name="color_lut_sdr_title">SDR 色彩 LUT</string>
+    <string name="color_lut_hdr_title">HDR10 色彩 LUT</string>
+    <string name="color_lut_not_assigned">未指定</string>
+    <string name="color_lut_status_enabled">已启用</string>
+    <string name="color_lut_status_disabled">已停用</string>
+    <string name="color_lut_status_missing">文件缺失 — 请重新导入 .cube</string>
+    <string name="color_lut_enable_toggle">为此显示器启用</string>
+    <string name="color_lut_import">导入 .cube</string>
+    <string name="color_lut_remove">移除</string>
+    <string name="color_lut_working">正在校验 LUT…</string>
+    <string name="color_lut_imported">已导入 %1$s（%2$s）</string>
+    <string name="color_lut_import_failed">无法导入 LUT：%1$s</string>
+    <string name="color_lut_removed">已移除色彩 LUT</string>
+    <string name="color_lut_no_picker">此设备上没有可用的文件选择器</string>
+    <string name="color_lut_bypass_dolby_vision">Dolby Vision 下已旁路 3D LUT</string>
+    <string name="color_lut_bypass_hlg">HLG HDR 下已旁路 3D LUT</string>
+    <string name="color_lut_unavailable_hdr">HDR10 3D LUT 需要 Vulkan 渲染器</string>
+    <string name="color_lut_missing_file_notice">已保存的 3D LUT 文件缺失；请在设置中重新导入</string>
+    <string name="color_lut_corrupt_notice">无法加载已保存的 3D LUT 文件；请在设置中重新导入</string>
+    <string name="color_lut_reconnect_required">重新连接串流以应用此显示器的 3D LUT</string>
+    <string name="stream_color_lut">色彩 LUT</string>
+    <string name="color_lut_gpu_failed_notice">无法在此 GPU 上应用 3D LUT 校色</string>
+    <string name="color_lut_direct_fallback_notice">切换为直出模式后，3D LUT 校色已暂停</string>
+    <string name="color_lut_unknown_display">无法识别外接显示器；此屏幕已禁用色彩 LUT 校色。</string>
+    <string name="color_lut_save_failed">无法保存色彩 LUT 设置</string>
+</resources>

@@ -25,8 +25,8 @@ import java.util.function.Supplier;
 /**
  * The stream menu, shown as the Control Center over the stream ({@link ControlCenterDock}): the game over the stream's
  * mode in its header, a rail of modules, and the selected module's page of cards and rows as the shared model sorts
- * them ({@link ControlCenterModel}, the same one desktop Nightjar draws from), the user's shortcuts and Add at the end
- * of Quick. Return to stream and the ways out of the session stand under every page. The overlay, the host's page,
+ * them ({@link ControlCenterModel}, the same one desktop Nightjar draws from).
+ * Return to stream and the ways out of the session stand under every page. The overlay, the host's page,
  * the shortcuts and their editor open one level down, and Back there returns to the module. Y, X, LB and RB run the
  * cards that show them, on whichever module they are. Items a host or this stream cannot use are left out.
  */
@@ -35,10 +35,11 @@ public final class StreamMenu {
         KEYBOARD, PC_KEYBOARD, OVERLAY, MICROPHONE, NIGHT_MODE, HEADPHONE_SURROUND, PARTY_MIX,
         AUDIO_HAPTICS, MIC_INPUT_DEVICE, WAVEFORM_HAPTICS,
         TOUCH_MODE, MOUSE_CURSOR, CONTROLLER_MOUSE, ONSCREEN_CONTROLS, CONTROLS_LAYOUT, MIC_BUTTON, MENU_BUTTON, GAME_CONTROLS, KEYBOARD_KEYS,
-        VIDEO_SCALING, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
+        VIDEO_SCALING, COLOR_LUT, PICTURE_POSITION, FLIP_SCREEN, ZOOM, ZOOM_RESET, OVERLAY_PAGE, PICTURE_IN_PICTURE, VIDEO_OUTPUT,
         BITRATE, RATE_CHANGE, AUTOMATIC_QUALITY, AUTOMATIC_BITRATE,
         HOST_MENU, SERVER_COMMANDS, CLIPBOARD_SEND, CLIPBOARD_RECEIVE, IMAGE_CLIPBOARD_SEND, IMAGE_CLIPBOARD_RECEIVE,
         USB_DEVICES, CONTROLLER_SETTINGS, GUESTS, FILES, HOST_WEB_UI, HOST_STATUS, UPDATE_HOST,
+        PRIVACY_CURTAIN, STREAM_MUTE, SWITCH_DISPLAY, SCREENSHOT,
         RECONNECT, DISCONNECT, CONFIRM_DISCONNECT, QUIT_GAME, END_SESSION, END_HOST_SESSION, CLOSE_GAME,
         NATIVE_PAGE, NATIVE_RESUME, SUSPEND_GAME, RESUME_GAME, SAVE_CLIP, RECORD, SHORTCUTS, CLOSE,
         OVERLAY_OFF, OVERLAY_MICRO, OVERLAY_COMPACT, OVERLAY_STATISTICS, OVERLAY_DEBUG,
@@ -79,6 +80,8 @@ public final class StreamMenu {
     public static final class Options {
         public final NvApp.Role role;
         public final ComputerDetails host;
+        /** Computed for this connection, including the game preference and secondary display policy. */
+        public boolean disconnectQuits;
         /** The streamed app's name for the line under the title; null leaves only the PC's name. */
         public String appName;
         /** The game's cover for the header; null leaves it out. */
@@ -131,6 +134,8 @@ public final class StreamMenu {
         public Runnable padPresetSwitch;
         /** Stretching can change live: local MediaCodec video without an upscaler. */
         public boolean scalingAvailable;
+        /** Session-only 3D color LUT A/B toggle when a LUT-capable presenter has a LUT loaded. */
+        public boolean colorLutAvailable, colorLutEnabled;
         /** The picture can be moved by hand, and a landscape window flipped over: video on this phone's own screen. */
         public boolean picturePositionAvailable, flipAvailable;
         public boolean zoomEnabled;
@@ -178,6 +183,24 @@ public final class StreamMenu {
         public StreamMenuDvrSection dvr;
         /** Newer host version installable in-app ({@code Feature.HOST_UPDATE}); null leaves out the update banner. */
         public String hostUpdateVersion;
+        /** Live physical monitor privacy curtain ({@code HostCapabilities.Feature.PRIVACY_CURTAIN}). */
+        public boolean privacyCurtainOffered;
+        public com.limelight.nativeapi.NativePrivacyCurtain.Status privacyCurtainStatus;
+        public boolean privacyCurtainUnread;
+        public boolean privacyCurtainBusy;
+        /** Client-side local stream audio volume (0..100) and mute (works on every host). */
+        public int streamVolumePct = 100;
+        public boolean streamAudioMuted;
+        /** False when compressed AC-3/E-AC-3 passthrough is active (disables volume slider; mute still works). */
+        public boolean streamVolumeSupported = true;
+        /** Applies client-side local stream volume (0..100); null hides the Stream volume slider. */
+        public java.util.function.IntConsumer streamVolumeChange;
+        /** Enables client-side local stream mute card in the Audio tab. */
+        public boolean streamMuteAvailable;
+        /** Live mid-stream monitor switcher snapshot ({@code HostCapabilities.Feature.MONITOR_SWITCH}). */
+        public com.limelight.nativeapi.NativeDisplays.Response monitorDisplays;
+        /** Enables in-stream pure video surface screenshot card in the Quick tab (API 26+). */
+        public boolean screenshotAvailable;
 
         public Options(NvApp.Role role, ComputerDetails host) {
             this.role = role;
@@ -210,7 +233,9 @@ public final class StreamMenu {
 
         /** Quick toggles change in place; everything else closes the menu or opens a page. */
         public boolean keepsMenuOpen() {
-            return item == Item.OVERLAY || item == Item.MICROPHONE || item == Item.NIGHT_MODE || item == Item.HEADPHONE_SURROUND;
+            return item == Item.OVERLAY || item == Item.MICROPHONE || item == Item.NIGHT_MODE
+                    || item == Item.HEADPHONE_SURROUND || item == Item.COLOR_LUT
+                    || item == Item.PRIVACY_CURTAIN || item == Item.STREAM_MUTE;
         }
 
         public boolean opensPage() {
@@ -307,7 +332,7 @@ public final class StreamMenu {
 
     /**
      * {@code radeon} reads and writes the host's Radeon settings for the native page; null leaves the panel out.
-     * {@code shortcuts} puts the user's shortcuts on Quick; null leaves them and the Shortcuts card out. {@code session}
+     * {@code shortcuts} enables the Shortcuts page from Quick. Null leaves its card out. {@code session}
      * opens the Control Center on the module and card it was left on; null opens it on Quick.
      */
     public StreamMenu(Activity activity, Supplier<Options> options, Listener listener, NativeMenuController radeon,
@@ -396,12 +421,23 @@ public final class StreamMenu {
     public MaterialButton reveal(Item item) {
         if (rows.get(item) != null) return rows.get(item);
         String holder = model == null ? null : model.tabOf(StreamMenuCatalog.id(item));
+        if (holder == null) holder = localTabOf(item);
         if (holder == null || !modules.contains(holder)) return null;
         if (page != Page.MAIN || !holder.equals(module)) {
             module = holder;
             render(Page.MAIN, options.get(), null, false);
         }
         return rows.get(item);
+    }
+
+    private static String localTabOf(Item item) {
+        switch (item) {
+            case SCREENSHOT: return ControlCenterModel.QUICK;
+            case SWITCH_DISPLAY: return ControlCenterModel.PICTURE;
+            case STREAM_MUTE: return ControlCenterModel.AUDIO;
+            case PRIVACY_CURTAIN: return ControlCenterModel.CONTROLS_PC;
+            default: return null;
+        }
     }
 
     /** The Control Center as the shared model sorted it; null when the model failed. */
@@ -452,18 +488,14 @@ public final class StreamMenu {
 
     /** Steps across the shown 4-tab drawer tabs (LB/RB, triggers, tab arrows, swipe), clamping at both ends. */
     public void step(boolean forward) {
-        if (model == null) return;
-        try {
-            String next = model.stepTab(module, forward);
-            for (int guard = ControlCenterModel.TABS.size(); !modules.contains(next) && guard > 0; guard--) {
-                String further = model.stepTab(next, forward);
-                if (further.equals(next)) return;
-                next = further;
-            }
-            if (!next.equals(module)) select(next);
-        } catch (StreamMenuModel.Refused e) {
-            LimeLog.warning("Stream menu: the step failed: " + e.getMessage());
+        if (model == null || modules.isEmpty()) return;
+        int at = modules.indexOf(module);
+        if (at < 0) {
+            select(modules.get(0));
+            return;
         }
+        int to = forward ? Math.min(at + 1, modules.size() - 1) : Math.max(0, at - 1);
+        if (to != at) select(modules.get(to));
     }
 
     private void render(Page target, Options o, Item focus, boolean focusSlider) {
@@ -496,7 +528,7 @@ public final class StreamMenu {
         }
         modules = new ArrayList<>();
         if (model != null) {
-            for (String tab : model.tabs()) {
+            for (String tab : ControlCenterModel.TABS) {
                 if (StreamMenuModulePage.shows(model.tabPage(tab), offered, o)) modules.add(tab);
             }
         }
@@ -518,9 +550,9 @@ public final class StreamMenu {
         else if (target == Page.OVERLAY) renderOverlay(o);
         else renderList(nativePage(o));
         if (target == Page.NATIVE) addNativeFacts(o);
-        addFooter(offered, model == null ? FALLBACK_FOOTER : model.footer, labels);
+        addFooter(offered, model == null ? FALLBACK_FOOTER : model.footer, labels, o.disconnectQuits);
         dock.focusFirstAction();
-        StepSlider slider = modulePage.bitrateSlider();
+        StepSlider slider = modulePage.bitrateSlider() != null ? modulePage.bitrateSlider() : modulePage.volumeSlider();
         if (focusSlider && slider != null && !slider.isInTouchMode()) {
             slider.requestFocus();
         } else {
@@ -533,7 +565,7 @@ public final class StreamMenu {
     private List<Entry> offered(Options o) {
         List<Entry> list = StreamMenuCatalog.pageEntries(activity, Page.MAIN, o);
         if (shortcuts != null && o.canSendInput) {
-            list.add(StreamMenuCatalog.action(Section.QUICK, Item.SHORTCUTS, R.string.stream_menu_shortcuts, R.drawable.ic_keyboard));
+            list.add(StreamMenuCatalog.action(Section.QUICK, Item.SHORTCUTS, R.string.stream_menu_shortcuts, R.drawable.ic_shortcut));
         }
         return list;
     }
@@ -567,6 +599,11 @@ public final class StreamMenu {
         return modulePage.bitrateSlider();
     }
 
+    /** The local stream volume slider of the Audio page; null on other pages or when hidden. */
+    StepSlider volumeSlider() {
+        return modulePage.volumeSlider();
+    }
+
     /** The string for a label key of the shared model ({@code stream_menu::label}), or 0 for a key this client lacks. */
     public static int tileLabel(String key) {
         return StreamMenuCatalog.tileLabel(key);
@@ -586,17 +623,25 @@ public final class StreamMenu {
      * in this client's words, when it failed); the last that ends something is the one red control. A way out only
      * Android offers, a remote monitor's, keeps its own words.
      */
-    private void addFooter(List<Entry> offered, List<String> footer, Map<String, String> labels) {
+    private void addFooter(List<Entry> offered, List<String> footer, Map<String, String> labels, boolean disconnectQuits) {
         String back = labels != null ? StreamMenuCatalog.label(activity, labels, StreamMenuModel.CLOSE)
                 : activity.getString(R.string.stream_menu_return);
         rows.put(Item.CLOSE, dock.setPrimary(back));
         Entry red = null;
         for (Entry entry : offered) {
-            if (entry.section == Section.SESSION && entry.destructive && footer.contains(StreamMenuCatalog.id(entry.item))) red = entry;
+            if (entry.section == Section.SESSION && entry.destructive && footer.contains(StreamMenuCatalog.id(entry.item))
+                    && (!disconnectQuits || entry.item == Item.DISCONNECT)) red = entry;
         }
         for (Entry entry : offered) {
             if (entry.section != Section.SESSION || !footer.contains(StreamMenuCatalog.id(entry.item))) continue;
-            String name = labels != null && labels.containsKey(StreamMenuCatalog.id(entry.item))
+            if (disconnectQuits && (entry.item == Item.QUIT_GAME || entry.item == Item.CLOSE_GAME)) {
+                // Both buttons would quit the game. Keep the explicit controller
+                // shortcut available without repeating the action in the footer.
+                entries.add(entry);
+                continue;
+            }
+            String name = !(disconnectQuits && entry.item == Item.DISCONNECT)
+                    && labels != null && labels.containsKey(StreamMenuCatalog.id(entry.item))
                     ? StreamMenuCatalog.label(activity, labels, StreamMenuCatalog.id(entry.item)) : activity.getString(entry.label);
             int icon = entry == red ? R.drawable.ic_glass_power : entry.item == Item.DISCONNECT ? R.drawable.ic_stream_leave : entry.icon;
             MaterialButton button = dock.addExit(icon, name, entry == red,
@@ -669,10 +714,13 @@ public final class StreamMenu {
         String id = model.buttons.get(key);
         for (Entry entry : entries) {
             MaterialButton row = rows.get(entry.item);
-            if (row != null && StreamMenuCatalog.id(entry.item).equals(id)) {
+            if (StreamMenuCatalog.id(entry.item).equals(id)) {
                 // From a button Disconnect asks first, as Quit, Close and End always do: a stray press must not end the stream.
                 if (entry.item == Item.DISCONNECT) listener.onStreamMenuItem(Item.CONFIRM_DISCONNECT);
-                else row.performClick();
+                else if (row != null) row.performClick();
+                else if (entry.section == Section.SESSION && (entry.item == Item.QUIT_GAME || entry.item == Item.CLOSE_GAME)) {
+                    listener.onStreamMenuItem(entry.item);
+                } else return false;
                 return true;
             }
         }
@@ -757,20 +805,41 @@ public final class StreamMenu {
     public void refresh() {
         if (page != Page.MAIN || !dock.isShowing()) return;
         Options o = options.get();
+        List<Entry> currentOffered = offered(o);
         StepSlider slider = modulePage.bitrateSlider();
-        boolean sliding = slider != null && (slider.isTouching() || slider.isPressed());
-        if (StreamMenuCatalog.items(offered(o)).equals(offeredItems) && modulePage.notesMatch(module, o)) {
-            if (!sliding) refreshToggles(o);
+        StepSlider volSlider = modulePage.volumeSlider();
+        boolean sliding = (slider != null && (slider.isTouching() || slider.isPressed()))
+                || (volSlider != null && (volSlider.isTouching() || volSlider.isPressed()));
+        if (StreamMenuCatalog.items(currentOffered).equals(offeredItems) && modulePage.notesMatch(module, o)) {
+            if (!sliding) refreshToggles(currentOffered);
             showHeader(o);
             modulePage.showEncoderLoad(o.encoderLoad);
+            if (ControlCenterModel.QUICK.equals(module)) modulePage.showDvr(o.dvr);
+            if (ControlCenterModel.AUDIO.equals(module)) modulePage.showLocalAudio(o, sliding);
+            if (ControlCenterModel.PICTURE.equals(module)) modulePage.showMonitorSwitch(o);
+            if (ControlCenterModel.CONTROLS_PC.equals(module)) modulePage.showPrivacyCurtain(o);
         } else if (!sliding) {
             int scrollY = view.scroll().getScrollY();
             boolean onRail = dock.railFocused();
-            boolean focusSlider = slider != null && slider.hasFocus();
+            boolean focusSlider = (slider != null && slider.hasFocus()) || (volSlider != null && volSlider.hasFocus());
             render(page, o, focusSlider ? null : currentFocusedItem(), focusSlider);
             if (onRail) dock.focusRail();
             view.scroll().scrollTo(0, scrollY);
             view.scroll().post(() -> view.scroll().scrollTo(0, scrollY));
+        }
+    }
+
+    /**
+     * Updates dynamic Stream DVR status/timer labels in place without re-evaluating full menu options
+     * or rebuilding the Control Center page, falling back to {@link #refresh()} if structure changed.
+     */
+    public void refreshDvr(StreamMenuDvrSection dvr) {
+        if (page != Page.MAIN || !dock.isShowing() || dvr == null) return;
+        if (!ControlCenterModel.QUICK.equals(module)) return;
+        if (modulePage.dvrStructureMatches(dvr)) {
+            modulePage.showDvr(dvr);
+        } else {
+            refresh();
         }
     }
 
@@ -786,7 +855,8 @@ public final class StreamMenu {
     private void showHeader(Options o) {
         String[] header = header(o);
         if (!android.text.TextUtils.equals(dock.heading(), header[0])) dock.setHeading(header[0]);
-        dock.setSubtitle(header[1]);
+        CharSequence wantedSub = header[1] != null ? header[1] : "";
+        if (!android.text.TextUtils.equals(dock.subtitle().getText(), wantedSub)) dock.setSubtitle(header[1]);
     }
 
     /** The line saying the host's audio settings could not be read, or null when the page has none. */
@@ -813,8 +883,7 @@ public final class StreamMenu {
             }
         }
         if (radeon != null) {
-            // The panel builds its rows with a sheet's own calls: this sheet only makes them, into the page, and never shows.
-            radeonView = new RadeonPanelView(new ActionSheet(dock.getContext(), "", true), view.addGroup(), radeon::write);
+            radeonView = new RadeonPanelView(view.addGroup(), radeon::write);
             radeon.start(radeonView::show);
         }
     }
@@ -827,12 +896,18 @@ public final class StreamMenu {
             return;
         }
         listener.onStreamMenuItem(entry.item);
-        if (entry.keepsMenuOpen()) refreshToggles(options.get());
+        if (entry.keepsMenuOpen()) {
+            Options updated = options.get();
+            refreshToggles(offered(updated));
+            if (entry.item == Item.STREAM_MUTE) modulePage.showLocalAudio(updated, false);
+            else if (entry.item == Item.PRIVACY_CURTAIN) modulePage.showPrivacyCurtain(updated);
+        }
     }
 
     // A switch changes in place: show its new state without rebuilding the page or moving focus.
-    private void refreshToggles(Options o) {
-        for (Entry entry : mainPage(o)) {
+    private void refreshToggles(List<Entry> currentOffered) {
+        for (Entry entry : currentOffered) {
+            if (entry.section == Section.SESSION && entry.destructive) continue;
             MaterialButton button = rows.get(entry.item);
             if (entry.checked == null || button == null || modulePage.refresh(entry, button)) continue;
             boolean checked = Boolean.TRUE.equals(entry.checked);

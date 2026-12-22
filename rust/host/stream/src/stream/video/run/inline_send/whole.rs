@@ -28,14 +28,16 @@ where
 }
 
 impl InlineSender {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn send_whole_frame(
         &mut self,
         ctx: &SendContext<'_>,
-        frame: butterpollo_win_graphics::encoder::Encoded,
+        mut frame: butterpollo_win_graphics::encoder::Encoded,
         peer: SocketAddr,
         call_latency: Duration,
         processing_started: Instant,
         polled: Instant,
+        precomputed_pace: Option<super::RoutePace>,
     ) -> Result<()> {
         let micros = |d: Duration| d.as_micros().min(u128::from(u64::MAX)) as u64;
         let frame_started = Instant::now();
@@ -45,7 +47,10 @@ impl InlineSender {
         let claimed = polled.checked_sub(encode).unwrap_or(polled);
         let captured = frame.presentation.unwrap_or(claimed);
         let age = micros(claimed.saturating_duration_since(captured));
-        let claim = ctx.claims.borrow_mut().take(frame.presentation);
+        let claim = ctx
+            .claims
+            .borrow_mut()
+            .take(frame.presentation, frame.ready_at);
         let stamp_started = Instant::now();
         let stamp = self
             .present_stamper
@@ -63,9 +68,10 @@ impl InlineSender {
         if frame.bytes.is_empty() {
             return Ok(());
         }
+        let payload_bytes = frame.bytes.len();
         self.packetizer.fec_percent = ctx
             .s
-            .video_fec_percent(frame.idr || frame.after_invalidation, frame.bytes.len());
+            .video_fec_percent(frame.idr || frame.after_invalidation, payload_bytes);
         let wire_frame = self.packetizer.frame;
         // Frame Warp tags the frame by the number the client decodes it as.
         ctx.s
@@ -78,49 +84,14 @@ impl InlineSender {
         });
         let packet_bytes =
             self.packetizer.packet_size + 16 + if self.packetizer.key.is_some() { 32 } else { 0 };
-        // A client that roamed takes another route.
-        if crate::video_send::recovery::new_route(&mut self.routed, peer) {
-            self.link = None;
-        }
-        let first_link = self.link.is_none();
-        let link_started = Instant::now();
-        let route = self.link_watch.get(peer);
-        let link_time = link_started.elapsed();
-        self.link = Some(route);
-        if first_link {
-            crate::video_send::recovery::warn_if_client_link_below_stream(ctx.s, route);
-        }
-        let crate::video_send::recovery::Pace { bps, needed, safe } =
-            crate::video_send::recovery::pace_with(
-                ctx.s,
-                self.pacing_config,
-                &self.packetizer,
-                ctx.stream_period,
-                peer,
-                route,
-            );
-        let configured_kbps = self.pacing_config.manual_pacing_kbps;
-        let bps = ctx.s.keyframe_loss_bps(bps, safe, wire_frame, frame.idr);
-        if Instant::now() >= self.pacing_report_due {
-            self.pacing_report_due = Instant::now() + Duration::from_secs(2);
-            crate::video_send::recovery::report_selected_pacing(
-                ctx.s,
-                route,
-                bps,
-                needed,
-                configured_kbps,
-                &mut self.reported_pacing,
-            );
-        }
-        let bps = crate::video_send::recovery::apply_recovery_pace(
-            ctx.s,
-            route,
-            bps,
-            safe,
-            configured_kbps,
+        let (bps, link_time) = self.select_route_and_pace(
+            ctx,
+            peer,
+            wire_frame,
+            frame.idr,
             frame.idr || frame.after_invalidation,
+            precomputed_pace,
         );
-        self.inline_paced |= butterpollo_media_policy::network_pacing::paced(bps, needed);
         // A frame beyond Moonlight's packet limit (very high
         // bitrates) costs that frame and a keyframe, not the
         // session.
@@ -145,9 +116,11 @@ impl InlineSender {
                 options,
             );
             if let Err(error) = &built {
-                ctx.s.launch.warnings.event("network_frame", format!("Encoded video frame dropped ({error:#}); requesting a recovery frame. Lower bitrate or resolution to stay within the packet limit."), butterpollo_session::session::EVENT_PERIOD);
+                tracing::warn!(error = %format!("{error:#}"), "encoded video frame dropped; requesting a recovery frame");
+                ctx.s.launch.warnings.event("network_frame", "Encoded video frame dropped; requesting a recovery frame. Lower bitrate or resolution to stay within the packet limit.", butterpollo_session::session::EVENT_PERIOD);
                 ctx.s.request_host_keyframe();
                 drop(built);
+                crate::stream::dvr::tap_encoded_owned(ctx.s, &mut frame);
                 self.next_wire_frame.set(u64::from(self.packetizer.frame));
                 return Ok(());
             }
@@ -174,9 +147,11 @@ impl InlineSender {
                 options,
             );
             if let Err(error) = &prepared_blocks {
-                ctx.s.launch.warnings.event("network_frame", format!("Encoded video frame dropped ({error:#}); requesting a recovery frame. Lower bitrate or resolution to stay within Moonlight's packet limit."), butterpollo_session::session::EVENT_PERIOD);
+                tracing::warn!(error = %format!("{error:#}"), "encoded video frame dropped; requesting a recovery frame");
+                ctx.s.launch.warnings.event("network_frame", "Encoded video frame dropped; requesting a recovery frame. Lower bitrate or resolution to stay within Moonlight's packet limit.", butterpollo_session::session::EVENT_PERIOD);
                 ctx.s.request_host_keyframe();
                 drop(prepared_blocks);
+                crate::stream::dvr::tap_encoded_owned(ctx.s, &mut frame);
                 self.next_wire_frame.set(u64::from(self.packetizer.frame));
                 return Ok(());
             }
@@ -217,16 +192,34 @@ impl InlineSender {
         // The frame's batches share one wait for a full socket.
         self.batch.begin_frame_with_enobufs(
             butterpollo_media_policy::network_pacing::frame_send_wait(ctx.stream_period),
-            butterpollo_media_policy::network_pacing::enobufs_frame_wait(wire_frame),
+            butterpollo_media_policy::network_pacing::enobufs_frame_wait(
+                wire_frame,
+                ctx.stream_period,
+            ),
         );
+        let max_batch = butterpollo_media_policy::network_pacing::recv_buf_batch_cap(
+            ctx.s.config.client_recv_buf_kib,
+            self.batch_kb * 1024,
+        );
+        let budget =
+            butterpollo_media_policy::network_pacing::startup_batch_payload_limit_for_period(
+                wire_frame,
+                bps,
+                packet_bytes,
+                crate::video_send::peer_is_ipv6(peer.ip()),
+                max_batch,
+                ctx.stream_period,
+            );
         'blocks: loop {
             let block_started = Instant::now();
             let block_count = match next_block.next_block(&mut self.packets) {
                 Ok(count) => count,
                 Err(error) => {
-                    ctx.s.launch.warnings.event("network_frame", format!("Encoded video frame dropped ({error:#}); requesting a recovery frame. Lower bitrate or resolution to stay within Moonlight's packet limit."), butterpollo_session::session::EVENT_PERIOD);
+                    tracing::warn!(error = %format!("{error:#}"), "encoded video frame dropped; requesting a recovery frame");
+                    ctx.s.launch.warnings.event("network_frame", "Encoded video frame dropped; requesting a recovery frame. Lower bitrate or resolution to stay within Moonlight's packet limit.", butterpollo_session::session::EVENT_PERIOD);
                     ctx.s.request_host_keyframe();
                     drop(next_block);
+                    crate::stream::dvr::tap_encoded_owned(ctx.s, &mut frame);
                     self.next_wire_frame.set(u64::from(self.packetizer.frame));
                     return Ok(());
                 }
@@ -246,24 +239,16 @@ impl InlineSender {
                 if ctx.s.stopping() || ctx.h.stop.load(Ordering::Acquire) {
                     return Ok(());
                 }
-                let now = Instant::now();
-                if self.network_pacer.due() > now {
-                    ctx.timer.until_paced(self.network_pacer.due());
-                    pacing_wait += now.elapsed();
+                let pacer_due = self.network_pacer.due();
+                if pacer_due > Instant::now() {
+                    // Sliced waits, so a stop is honoured promptly instead
+                    // of at the pacer's deadline.
+                    let wait_started = Instant::now();
+                    if Self::wait_paced(ctx, &self.stop_signal, pacer_due)? {
+                        return Ok(());
+                    }
+                    pacing_wait += wait_started.elapsed();
                 }
-                let max_batch = butterpollo_media_policy::network_pacing::recv_buf_batch_cap(
-                    ctx.s.config.client_recv_buf_kib,
-                    self.batch_kb * 1024,
-                );
-                let budget =
-                    butterpollo_media_policy::network_pacing::startup_batch_payload_limit_for_period(
-                        wire_frame,
-                        bps,
-                        remaining[0].len(),
-                        peer.ip().to_canonical().is_ipv6(),
-                        max_batch,
-                        ctx.stream_period,
-                    );
                 let count = butterpollo_win_io::net::Batch::count(remaining, budget);
                 let send_started = Instant::now();
                 let batch_before = self.batch.drops();
@@ -299,14 +284,13 @@ impl InlineSender {
                         }
                     },
                 };
-                let ipv6 = peer.ip().to_canonical().is_ipv6();
                 let finished = Instant::now();
                 super::record_inline_sent(
                     ctx.s,
                     &mut self.network_pacer,
                     &remaining[..count],
                     (bytes, sent_count, sent_mask),
-                    ipv6,
+                    peer,
                     bps,
                     send_started,
                     finished,
@@ -352,15 +336,12 @@ impl InlineSender {
             }
         }
         drop(next_block);
+        crate::stream::dvr::tap_encoded_owned(ctx.s, &mut frame);
         butterpollo_media_policy::packet::trim_recycled_block(&mut self.packets);
         self.batch.end_frame();
         let frame_drops = self.batch.drops_since(drops_before);
-        let (link_packets, link_bytes) = crate::video_send::reached_socket(
-            sent_packets,
-            frame_drops.dropped,
-            sent_bytes,
-            peer.ip().to_canonical().is_ipv6(),
-        );
+        let (link_packets, link_bytes) =
+            super::link_sent(peer, sent_packets, frame_drops.dropped, sent_bytes);
         ctx.s.record_link_sent(wire_frame, link_packets, link_bytes);
         let non_route_unrecoverable = lost.unrecoverable();
         let unrecoverable = non_route_unrecoverable || frame_drops.route_unavailable > 0;
@@ -376,11 +357,8 @@ impl InlineSender {
                 drops: frame_drops,
             },
         );
-        let (frame_bytes, wire_bytes) = super::attempted_wire_bytes(
-            sent_packets,
-            packet_bytes,
-            peer.ip().to_canonical().is_ipv6(),
-        );
+        let (frame_bytes, wire_bytes) =
+            super::attempted_wire_bytes(sent_packets, packet_bytes, peer);
         crate::video_send::report_oversized(ctx.s, &self.batch, drops_before.oversized);
         ctx.s.stats.frames.fetch_add(1, Ordering::Relaxed);
         let sent = Instant::now();
@@ -391,7 +369,7 @@ impl InlineSender {
                 frame: wire_frame,
                 idr: frame.idr,
                 after_invalidation: frame.after_invalidation,
-                payload_bytes: frame.bytes.len(),
+                payload_bytes,
                 cap_bytes: frame.frame_cap_bytes,
                 cap_target_bytes: frame.frame_cap_target,
                 reencoded: frame.reencoded,

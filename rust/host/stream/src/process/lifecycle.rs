@@ -8,7 +8,77 @@ use butterpollo_session::state::App;
 use butterpollo_win_io::process::Process;
 use std::{collections::HashMap, time::Duration};
 
+pub(crate) type WatchGamePrecheck = (
+    String,
+    Vec<(u32, Option<u64>)>,
+    Vec<butterpollo_session::game_settings::Watched>,
+);
+
 impl RunningApp {
+    pub(crate) fn collect_watched_pids(
+        pids: &[(u32, Option<u64>)],
+        image_path: &impl Fn(u32) -> Option<String>,
+    ) -> Vec<butterpollo_session::game_settings::Watched> {
+        pids.iter()
+            .filter_map(|&(pid, expected_started)| {
+                let started = butterpollo_win_io::process::creation_time(pid);
+                if started == 0 || expected_started.is_some_and(|exp| exp != started) {
+                    return None;
+                }
+                let program = image_path(pid)?;
+                // Re-check creation time after reading `image_path` to guard against
+                // PID reuse between the two queries.
+                if butterpollo_win_io::process::creation_time(pid) != started {
+                    return None;
+                }
+                watches_program(&program).then_some(butterpollo_session::game_settings::Watched {
+                    pid,
+                    started,
+                    program,
+                })
+            })
+            .collect()
+    }
+
+    fn collect_watch_inputs(
+        &self,
+    ) -> (
+        Vec<(u32, Option<u64>)>,
+        Vec<butterpollo_session::game_settings::Watched>,
+    ) {
+        let mut pids: std::collections::BTreeMap<u32, Option<u64>> = self
+            .child
+            .as_ref()
+            .and_then(|child| child.process_ids().ok())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|pid| (pid, None))
+            .collect();
+        if let Some(tracker) = &self.steam {
+            for (&pid, &started) in &tracker.tracked {
+                pids.insert(pid, Some(started));
+            }
+        }
+        for (&pid, &started) in &self.foreign {
+            pids.insert(pid, Some(started));
+        }
+        pids.remove(&std::process::id());
+        // A game started through Playnite is no process of this app's: its launch finds
+        // them, in the game's folder (issue #82).
+        let extra = self
+            .playnite
+            .as_ref()
+            .map(|launch| {
+                launch
+                    .take_game_processes()
+                    .into_iter()
+                    .filter(|process| watches_program(&process.program))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (pids.into_iter().collect(), extra)
+    }
+
     /// Record the programs of the game as the host sees it (the app's processes, the Steam
     /// game, the game Playnite started, a store game it noticed) for its settings files: they
     /// stay while one of these still runs, also after a host crash. Launchers and store
@@ -18,54 +88,41 @@ impl RunningApp {
             return;
         }
         self.settings_watch = std::time::Instant::now();
-        let mut pids: std::collections::BTreeSet<u32> = self
-            .child
-            .as_ref()
-            .and_then(|child| child.process_ids().ok())
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        if let Some(tracker) = &self.steam {
-            pids.extend(tracker.tracked.keys());
-        }
-        pids.extend(self.foreign.keys());
-        pids.remove(&std::process::id());
+        let (pids, mut processes) = self.collect_watch_inputs();
         // By id and creation time: a shared helper or the same game started later at the desk
         // is a process of its own, and never holds the files.
-        let mut processes: Vec<butterpollo_session::game_settings::Watched> = pids
-            .into_iter()
-            .filter_map(|pid| {
-                let program = butterpollo_win_io::process::image_path(pid)?;
-                let started = butterpollo_win_io::process::creation_time(pid);
-                (started != 0 && watches_program(&program)).then_some(
-                    butterpollo_session::game_settings::Watched {
-                        pid,
-                        started,
-                        program,
-                    },
-                )
-            })
-            .collect();
-        // A game started through Playnite is no process of this app's: its launch finds
-        // them, in the game's folder (issue #82).
-        if let Some(launch) = &self.playnite {
-            processes.extend(
-                launch
-                    .take_game_processes()
-                    .into_iter()
-                    .filter(|process| watches_program(&process.program)),
-            );
-        }
+        processes.extend(Self::collect_watched_pids(&pids, &|pid| {
+            butterpollo_win_io::process::image_path(pid)
+        }));
         if let Some(swap) = &mut self.settings_swap {
             swap.watch(processes);
         }
     }
-    /// Whether a game adopted from an earlier host run still runs. Its recorded processes are
-    /// its identity (id and creation time, as for its settings files), so a later process with a
-    /// reused id is not taken for it.
-    fn adopted_running(&self) -> bool {
-        let processes: Vec<_> = self
-            .foreign
+
+    pub(crate) fn precheck_watch_game(&mut self) -> Option<WatchGamePrecheck> {
+        if self.adopted
+            || self.settings_swap.is_none()
+            || self.settings_watch.elapsed() < SETTINGS_WATCH
+        {
+            return None;
+        }
+        self.settings_watch = std::time::Instant::now();
+        let (pids, extra) = self.collect_watch_inputs();
+        Some((self.generation.clone(), pids, extra))
+    }
+
+    pub(crate) fn precheck_adopted(
+        &mut self,
+    ) -> Option<(String, Vec<butterpollo_session::game_settings::Watched>)> {
+        if !self.adopted || self.steam_check.elapsed() < Duration::from_secs(1) {
+            return None;
+        }
+        self.steam_check = std::time::Instant::now();
+        Some((self.generation.clone(), self.adopted_watched()))
+    }
+
+    fn adopted_watched(&self) -> Vec<butterpollo_session::game_settings::Watched> {
+        self.foreign
             .iter()
             .map(
                 |(&pid, &started)| butterpollo_session::game_settings::Watched {
@@ -74,7 +131,14 @@ impl RunningApp {
                     program: String::new(),
                 },
             )
-            .collect();
+            .collect()
+    }
+
+    /// Whether a game adopted from an earlier host run still runs. Its recorded processes are
+    /// its identity (id and creation time, as for its settings files), so a later process with a
+    /// reused id is not taken for it.
+    fn adopted_running(&self) -> bool {
+        let processes = self.adopted_watched();
         crate::game_settings::verified_running(&processes)
     }
     /// Tell `stopped` once this app's processes have stopped, before its undo
@@ -260,6 +324,28 @@ impl RunningApp {
         if self.settings_swap.is_some() && self.settings_watch.elapsed() >= SETTINGS_WATCH {
             self.watch_game();
         }
+        self.exited_after_watch(scan)
+    }
+
+    /// Exit check using `watched` / `adopted_running` pre-collected without holding `current_app`.
+    pub(crate) fn exited_prechecked(
+        &mut self,
+        scan: Option<&ProcessScan>,
+        watched: Option<Vec<butterpollo_session::game_settings::Watched>>,
+        adopted_running: Option<bool>,
+    ) -> Result<bool> {
+        if self.adopted {
+            return Ok(matches!(adopted_running, Some(false)));
+        }
+        if let Some(processes) = watched
+            && let Some(swap) = &mut self.settings_swap
+        {
+            swap.watch(processes);
+        }
+        self.exited_after_watch(scan)
+    }
+
+    fn exited_after_watch(&mut self, scan: Option<&ProcessScan>) -> Result<bool> {
         if let Some(launch) = &self.playnite {
             return Ok(launch.finished());
         }

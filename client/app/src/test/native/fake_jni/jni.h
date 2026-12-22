@@ -36,6 +36,7 @@ struct JNINativeInterface {
     jintArray (*NewIntArray)(JNIEnv* env, jsize length);
     void (*SetIntArrayRegion)(JNIEnv* env, jintArray array, jsize start, jsize length, const jint* buffer);
     void (*GetShortArrayRegion)(JNIEnv* env, jshortArray array, jsize start, jsize length, jshort* buffer);
+    void (*SetShortArrayRegion)(JNIEnv* env, jshortArray array, jsize start, jsize length, const jshort* buffer);
 };
 
 typedef struct {
@@ -60,5 +61,7 @@ static jboolean fakeExceptionCheck(JNIEnv* env) {
 }
 
 static const struct JNINativeInterface fakeJniInterface = {
-    fakeGetArrayLength, fakeGetByteArrayRegion, fakeExceptionCheck,
+    .GetArrayLength = fakeGetArrayLength,
+    .GetByteArrayRegion = fakeGetByteArrayRegion,
+    .ExceptionCheck = fakeExceptionCheck,
 };

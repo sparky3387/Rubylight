@@ -272,7 +272,11 @@ fn steam_watch_fingerprint_detects_manifest_and_settings_changes_without_waiting
     let mut settings = Settings::from_config(&Config::default());
     let first = fingerprint(&settings, &roots);
     assert_eq!(fingerprint(&settings, &roots), first);
+    // A download rewriting the manifest's content is not a library change.
     std::fs::write(&manifest, "changed size").unwrap();
+    assert_eq!(fingerprint(&settings, &roots), first);
+    // A manifest appearing (an install) is.
+    std::fs::write(library.join("appmanifest_730.acf"), "new game").unwrap();
     let changed = fingerprint(&settings, &roots);
     assert_ne!(changed, first);
     settings.sync_all_installed = !settings.sync_all_installed;
@@ -280,7 +284,18 @@ fn steam_watch_fingerprint_detects_manifest_and_settings_changes_without_waiting
 }
 
 #[test]
-fn a_library_folder_that_appears_later_is_listed_with_the_vdf_unchanged() {
+fn a_cover_budget_spends_its_downloads_and_stops_at_its_deadline() {
+    let budget = CoverBudget::new(1, Duration::from_secs(60));
+    assert!(!budget.expired());
+    assert!(budget.allow_download(), "the one download goes ahead");
+    assert!(!budget.allow_download(), "the pass's cap is spent");
+    let lapsed = CoverBudget::new(8, Duration::ZERO);
+    assert!(lapsed.expired());
+    assert!(!lapsed.allow_download(), "nothing starts past the deadline");
+}
+
+#[test]
+fn a_library_folder_that_appears_later_moves_the_fingerprint_with_the_vdf_unchanged() {
     let f = Fixture::new();
     let apps = f.host.directory.join("steamapps");
     std::fs::create_dir(&apps).unwrap();
@@ -293,10 +308,17 @@ fn a_library_folder_that_appears_later_is_listed_with_the_vdf_unchanged() {
         ),
     )
     .unwrap();
-    assert!(vdf_libraries(&apps).is_empty());
-    // The drive appears; the file is not rewritten.
+    let roots = [f.host.directory.clone()];
+    let settings = Settings::from_config(&Config::default());
+    let before = fingerprint(&settings, &roots);
+    // The drive appears, with a game in it; the file is not rewritten.
     std::fs::create_dir_all(missing.join("steamapps")).unwrap();
-    assert_eq!(vdf_libraries(&apps), [missing.join("steamapps")]);
+    std::fs::write(
+        missing.join("steamapps").join("appmanifest_570.acf"),
+        "game",
+    )
+    .unwrap();
+    assert_ne!(fingerprint(&settings, &roots), before);
 }
 
 #[test]
@@ -556,4 +578,309 @@ fn syncing_non_steam_shortcut_skips_store_portrait_and_writes_64bit_command() {
     assert_eq!(app["steam-app-type"], "shortcut");
     assert_eq!(app["cmd"], steam::launch_command_for(&games[0]));
     assert_eq!(app["image-path"], steam::FALLBACK_IMAGE);
+}
+
+mod hsc13_tests {
+    use super::super::*;
+    use crate::state::test_support::Fixture;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn make_bmp(width: u32, height: u32) -> Vec<u8> {
+        let mut bmp = vec![0u8; 54 + (width * height * 3) as usize];
+        let size = bmp.len() as u32;
+        bmp[..2].copy_from_slice(b"BM");
+        bmp[2..6].copy_from_slice(&size.to_le_bytes());
+        bmp[10..14].copy_from_slice(&54u32.to_le_bytes());
+        bmp[14..18].copy_from_slice(&40u32.to_le_bytes());
+        bmp[18..22].copy_from_slice(&width.to_le_bytes());
+        bmp[22..26].copy_from_slice(&height.to_le_bytes());
+        bmp[26..28].copy_from_slice(&1u16.to_le_bytes());
+        bmp[28..30].copy_from_slice(&24u16.to_le_bytes());
+        bmp
+    }
+
+    #[test]
+    fn cover_and_store_portrait_hit_meta_without_reading_or_decoding_image_bytes() {
+        let f = Fixture::new();
+        let grid = f.host.directory.join("grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let local_path = grid.join("local.bmp");
+        std::fs::write(&local_path, make_bmp(600, 900)).unwrap();
+
+        let game = Game {
+            appid: 777,
+            name: "Sample".into(),
+            portrait_path: Some(local_path.clone()),
+            installed: true,
+            ..Default::default()
+        };
+        let budget = CoverBudget::new(10, Duration::from_secs(60));
+        let reads = AtomicUsize::new(0);
+        let decodes = AtomicUsize::new(0);
+
+        let stat_user = |p: &Path| file_stat(p);
+        let read_user = |p: &Path| {
+            reads.fetch_add(1, Ordering::Relaxed);
+            std::fs::read(p).ok()
+        };
+        let dim_bytes = |b: &[u8]| {
+            decodes.fetch_add(1, Ordering::Relaxed);
+            butterpollo_win_graphics::image::dimensions_bytes(b).ok()
+        };
+
+        let png = cover_with(
+            &f.host,
+            &game,
+            &budget,
+            stat_user,
+            read_user,
+            dim_bytes,
+            |_, _, _, _| None,
+            |_, out| {
+                std::fs::create_dir_all(out.parent().unwrap())?;
+                std::fs::write(out, b"png")?;
+                Ok(())
+            },
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert!(png.is_file());
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(decodes.load(Ordering::Relaxed), 1);
+
+        // Second pass with unchanged source hits `.meta` before reading or decoding.
+        let png2 = cover_with(
+            &f.host,
+            &game,
+            &budget,
+            stat_user,
+            read_user,
+            dim_bytes,
+            |_, _, _, _| unreachable!("portrait fallback should not run on local meta hit"),
+            |_, _| unreachable!("should not re-encode on meta hit"),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(png2, png);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+        assert_eq!(decodes.load(Ordering::Relaxed), 1);
+
+        // Cached store portrait hits `.jpg.meta` without re-decoding image dimensions.
+        let covers = f.host.directory.join("covers");
+        let portrait_file = covers.join("steam_888_600x900_2x.jpg");
+        std::fs::write(&portrait_file, make_bmp(600, 900)).unwrap();
+        let valid_calls = AtomicUsize::new(0);
+        let first = store_portrait_with(&covers, 888, None, &budget, |_| {
+            valid_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+        .unwrap();
+        assert_eq!(first, portrait_file);
+        assert_eq!(valid_calls.load(Ordering::Relaxed), 1);
+        let second = store_portrait_with(&covers, 888, None, &budget, |_| {
+            valid_calls.fetch_add(1, Ordering::Relaxed);
+            true
+        })
+        .unwrap();
+        assert_eq!(second, portrait_file);
+        assert_eq!(
+            valid_calls.load(Ordering::Relaxed),
+            1,
+            "second portrait lookup must hit .meta without decoding dimensions"
+        );
+    }
+
+    #[test]
+    fn small_local_cover_keeps_portrait_pending_and_upgrades_on_later_pass() {
+        let f = Fixture::new();
+        let grid = f.host.directory.join("grid");
+        std::fs::create_dir_all(&grid).unwrap();
+        let header_path = grid.join("header.bmp");
+        std::fs::write(&header_path, make_bmp(460, 215)).unwrap();
+
+        let game = Game {
+            appid: 999,
+            name: "Game 9".into(),
+            header_path: Some(header_path.clone()),
+            installed: true,
+            ..Default::default()
+        };
+        let budget = CoverBudget::new(10, Duration::from_secs(60));
+        let stat_user = |p: &Path| file_stat(p);
+        let read_user = |p: &Path| std::fs::read(p).ok();
+        let dim_bytes = |b: &[u8]| butterpollo_win_graphics::image::dimensions_bytes(b).ok();
+
+        // Pass 1: portrait download unavailable (budget exhausted / offline); falls back to local header.
+        let portrait_tries = AtomicUsize::new(0);
+        let encodes = AtomicUsize::new(0);
+        let png = cover_with(
+            &f.host,
+            &game,
+            &budget,
+            stat_user,
+            read_user,
+            dim_bytes,
+            |_, _, _, _| {
+                portrait_tries.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+            |_, out| {
+                encodes.fetch_add(1, Ordering::Relaxed);
+                std::fs::create_dir_all(out.parent().unwrap())?;
+                std::fs::write(out, b"fallback-png")?;
+                Ok(())
+            },
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        let meta_path = f.host.directory.join("covers/steam_999.png.meta");
+        assert!(
+            std::fs::read_to_string(&meta_path)
+                .unwrap()
+                .contains("portrait=pending\n")
+        );
+        assert_eq!(portrait_tries.load(Ordering::Relaxed), 1);
+        assert_eq!(encodes.load(Ordering::Relaxed), 1);
+
+        // Pass 2: portrait=pending must NOT fast-return; retries portrait without re-encoding fallback PNG.
+        let png2 = cover_with(
+            &f.host,
+            &game,
+            &budget,
+            stat_user,
+            read_user,
+            dim_bytes,
+            |_, _, _, _| {
+                portrait_tries.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+            |_, _| unreachable!("unchanged pending fallback must skip redundant PNG re-encode"),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(png2, png);
+        assert_eq!(portrait_tries.load(Ordering::Relaxed), 2);
+
+        // Pass 3: Store portrait becomes available and upgrades the cover to portrait=ok.
+        let covers = f.host.directory.join("covers");
+        let portrait_file = covers.join("steam_999_600x900_2x.jpg");
+        std::fs::write(&portrait_file, make_bmp(600, 900)).unwrap();
+        let downloaded = store_portrait_with(&covers, 999, None, &budget, |_| true).unwrap();
+        let png3 = cover_with(
+            &f.host,
+            &game,
+            &budget,
+            stat_user,
+            read_user,
+            dim_bytes,
+            |_, _, _, _| {
+                portrait_tries.fetch_add(1, Ordering::Relaxed);
+                Some(downloaded.clone())
+            },
+            |_, _| unreachable!(),
+            |_, out| {
+                encodes.fetch_add(1, Ordering::Relaxed);
+                std::fs::write(out, b"store-portrait-png")?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(png3, png);
+        assert_eq!(portrait_tries.load(Ordering::Relaxed), 3);
+        assert_eq!(encodes.load(Ordering::Relaxed), 2);
+        assert_eq!(std::fs::read(&png3).unwrap(), b"store-portrait-png");
+        assert!(
+            std::fs::read_to_string(&meta_path)
+                .unwrap()
+                .contains("portrait=ok\n")
+        );
+
+        // Pass 4: upgraded cover with portrait=ok hits fast path without reading or probing portrait.
+        let png4 = cover_with(
+            &f.host,
+            &game,
+            &budget,
+            stat_user,
+            |_| unreachable!("portrait=ok fast path must skip local read"),
+            |_| unreachable!("portrait=ok fast path must skip decode"),
+            |_, _, _, _| unreachable!("portrait=ok fast path must skip portrait probe"),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(png4, png);
+
+        // Non-Steam shortcuts with small local art still mark portrait=ok immediately.
+        let shortcut = Game {
+            appid: 0x8000_0777,
+            name: "Shortcut".into(),
+            header_path: Some(header_path),
+            installed: true,
+            shortcut: true,
+            ..Default::default()
+        };
+        let sc_png = cover_with(
+            &f.host,
+            &shortcut,
+            &budget,
+            stat_user,
+            read_user,
+            |_| unreachable!("shortcut must not probe dimensions"),
+            |_, _, _, _| unreachable!("shortcut must not fetch store portrait"),
+            |_, out| {
+                std::fs::write(out, b"shortcut-png")?;
+                Ok(())
+            },
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert!(
+            std::fs::read_to_string(
+                f.host
+                    .directory
+                    .join("covers")
+                    .join(format!("steam_{}.png.meta", shortcut.appid))
+            )
+            .unwrap()
+            .contains("portrait=ok\n")
+        );
+        let sc_png2 = cover_with(
+            &f.host,
+            &shortcut,
+            &budget,
+            stat_user,
+            |_| unreachable!("shortcut with portrait=ok must hit fast path"),
+            |_| unreachable!(),
+            |_, _, _, _| unreachable!(),
+            |_, _| unreachable!(),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(sc_png2, sc_png);
+    }
+
+    #[test]
+    fn watch_backs_off_exponentially_on_error_and_resets_when_fingerprint_changes() {
+        let start = Instant::now();
+        let mut watch = Watch {
+            fingerprint: 0,
+            synced: None,
+            failed: None,
+        };
+        assert!(watch.is_due(11, start));
+        watch.record_err(11, start);
+        assert!(!watch.is_due(11, start + Duration::from_secs(29)));
+        assert!(watch.is_due(11, start + Duration::from_secs(30)));
+
+        watch.record_err(11, start + Duration::from_secs(30));
+        assert!(!watch.is_due(11, start + Duration::from_secs(89)));
+        assert!(watch.is_due(11, start + Duration::from_secs(90)));
+
+        // Different fingerprint bypasses backoff immediately.
+        assert!(watch.is_due(12, start + Duration::from_secs(31)));
+
+        watch.record_ok(12, start + Duration::from_secs(100));
+        assert!(!watch.is_due(12, start + Duration::from_secs(399)));
+        assert!(watch.is_due(12, start + Duration::from_secs(400)));
+    }
 }

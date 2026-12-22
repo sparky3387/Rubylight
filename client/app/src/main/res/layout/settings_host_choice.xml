@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Full-width choice text can wrap above 100% font scaling, including the inherited source and value. -->
+<CheckedTextView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/text1"
+    android:layout_width="match_parent" android:layout_height="wrap_content"
+    android:minHeight="@dimen/touch_target" android:gravity="center_vertical"
+    android:paddingStart="@dimen/space_xl" android:paddingEnd="@dimen/space_l"
+    android:paddingTop="@dimen/space_s" android:paddingBottom="@dimen/space_s"
+    android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurface"
+    android:checkMark="?android:attr/listChoiceIndicatorSingle" />

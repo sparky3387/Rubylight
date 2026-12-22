@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """Builds the pictures and short films of both READMEs from real captures.
 
-    python docs/media/build_readme_media.py <captures> [console] [nightjar]
+    python docs/media/build_readme_media.py <captures> [console] [browser] [couch] [mcp-demo] [nightjar] [mcp]
 
 <captures> holds what the capture steps wrote:
 
     console/stills/<page>-<dark|light>.png   node docs/media/capture_readme.cjs <captures>/console stills
+    console/browser/browser-{play,guest}.png node docs/media/capture_readme.cjs <captures>/console browser
     console/tour/frame-*.jpg, frames.txt     node docs/media/capture_readme.cjs <captures>/console tour
-    android/raw/<state>.png, clips/*.mp4     client/scripts/demo/readme-capture.sh <captures>/android
-                                             (stills and clips on a handheld, tv on an Android TV, phone on an
-                                             upright phone; emulators do)
-    desktop/<name>.png                       the desktop app's own screenshot tests: NIGHTJAR_SHOTS=<captures>/desktop
-                                             cargo test -p nightjar-desktop-ui --lib screenshots -- --ignored
+    console/mcp-demo/frame-*.jpg, frames.txt node docs/media/capture_readme.cjs <captures>/console mcp-demo
+    couch/1920x1080-switches-on-focused.png  RUBYLIGHT_COUCH_MENU_DUMP_DIR=<captures>/couch cargo test ...
+    android/                                 Android JVM previews with NIGHTJAR_PREVIEW_OUTPUT=<captures>/android
+    desktop/                                 NIGHTJAR_SHOTS=<captures>/desktop, desktop-ui screenshot tests
 
 Everything shown is a demo: the console runs against made-up answers (no host, no token, no address), Nightjar
 plays its bundled sample scene with a made-up library. Nothing here is a measurement.
@@ -22,7 +22,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFilter
 
 REPO = Path(__file__).resolve().parents[2]
 HOST_OUT = REPO / 'docs/media/readme'
@@ -30,38 +30,38 @@ NIGHTJAR_OUT = REPO / 'client/docs/assets/readme'
 
 # Console pages the README shows, each in the dark and the light theme.
 CONSOLE_STILLS = [
-    'home', 'games', 'game', 'add-games', 'settings', 'devices', 'displays', 'stream', 'sessions', 'clips', 'coop',
+    'home', 'stream', 'details', 'games', 'game', 'displays', 'settings',
+    'workstations', 'access', 'active', 'mcp-settings', 'mcp-active',
+    'devices', 'clips', 'coop', 'sessions',
 ]
+CONSOLE_BORDERS = {'dark': '#2b3140', 'light': '#d8dce4'}
 
-# Nightjar stills: output name -> (source, crop box or None, output width). The capture empties Android's status
-# bar, so the handheld, TV and stream shots stay whole; a 1080x2400 phone loses the empty strip above the app and
-# the gesture bar below it.
-PHONE = (0, 96, 1080, 2340)
 NIGHTJAR_STILLS = {
-    'tv-home': ('android/raw/tv-home.png', None, 1600),
-    'tv-game': ('android/raw/tv-detail.png', None, 1600),
-    'handheld-home': ('android/raw/home.png', None, 1600),
-    'handheld-light': ('android/raw/home-day.png', None, 1600),
-    'control-center': ('android/raw/control-center.png', None, 1600),
-    'stream-controls': ('android/raw/stream-modern.png', None, 1600),
-    'stream-keyboard': ('android/raw/stream-keyboard.png', None, 1600),
-    'stream-stats': ('android/raw/stream-stats.png', None, 1600),
-    'phone-home': ('android/raw/phone-home.png', PHONE, 720),
-    'phone-game': ('android/raw/phone-game.png', PHONE, 720),
-    'desktop-home': ('desktop/home-1280x800.png', None, 1600),
-    'desktop-game': ('desktop/game-1280x800.png', None, 1600),
-    'desktop-settings': ('desktop/settings-1280x800.png', None, 1600),
-    'desktop-controls': ('desktop/controls-1280x800.png', None, 1600),
-    'desktop-all-games': ('desktop/all-games-1280x800.png', None, 1600),
+    'desktop-home': 'desktop/games.png',
+    'desktop-work': 'desktop/work-attached.png',
+    'desktop-game': 'desktop/game-1280x800.png',
+    'desktop-pcs': 'desktop/pcs.png',
+    'desktop-settings': 'desktop/settings-1280x800.png',
+    'desktop-controls': 'desktop/settings-section-3-1280x800.png',
+    'desktop-center': 'desktop/control_center.png',
+    'tv-home': 'android/hero/tv.png',
+    'tablet-home': 'android/hero/tablet.png',
+    'handheld-home': 'android/hero/handheld.png',
+    'handheld-light': 'android/hero/day.png',
+    'phone-home': 'android/hero/home-phone-running.png',
+    'phone-game': 'android/game_detail.png',
+    'phone-settings': 'android/settings.png',
+    'phone-work': 'android/work/phone-fixture-workspace.png',
+    'control-center': 'android/hero/control-center.png',
 }
 
-# The Nightjar film: (clip, first second, last second or None for the end, seconds the last picture is held).
+# Use captures of the actual pages throughout. Keep their aspect ratios when switching devices.
 NIGHTJAR_FILM = [
-    ('android/clips/tv-home.mp4', 0.6, None, 1.6),
-    ('android/clips/control-center.mp4', 3.8, 12.6, 0.0),
-    ('android/clips/controls.mp4', 2.2, 9.2, 0.4),
+    'desktop-home', 'desktop-work', 'desktop-pcs', 'desktop-settings', 'desktop-controls',
+    'desktop-center', 'tablet-home', 'tv-home', 'handheld-home', 'control-center',
 ]
-CROSSFADE = 0.4
+HOLD = 2.65
+CROSSFADE = 0.32
 
 
 def ffmpeg(*args):
@@ -74,14 +74,22 @@ def duration(path):
     return float(out.strip())
 
 
-def still(source, target, crop, width, quality=88):
+MAX_LOSSLESS_STILL_BYTES = 185_000
+
+
+def still(source, target, width=1600, quality=91, *, border=None):
     image = Image.open(source).convert('RGB')
-    if crop:
-        image = image.crop(crop)
     if image.width > width:
         image = image.resize((width, round(image.height * width / image.width)), Image.LANCZOS)
+    if border:
+        ImageDraw.Draw(image).rectangle((0, 0, image.width - 1, image.height - 1), outline=border, width=1)
     target.parent.mkdir(parents=True, exist_ok=True)
-    image.save(target, 'WEBP', quality=quality, method=6)
+    if border is not None:
+        image.save(target, 'WEBP', quality=quality, method=6, lossless=True)
+        if target.stat().st_size > MAX_LOSSLESS_STILL_BYTES:
+            image.save(target, 'WEBP', quality=92, method=6, lossless=False)
+    else:
+        image.save(target, 'WEBP', quality=quality, method=6, lossless=False)
     print(f'{target.relative_to(REPO)}  {image.width}x{image.height}  {target.stat().st_size // 1024} KB')
 
 
@@ -95,64 +103,183 @@ def animated(source, target, width, fps, quality):
         (width, fps, max(42, quality - 12)),
         (min(width, 880), min(fps, 12), max(38, quality - 18)),
         (min(width, 800), min(fps, 12), 34),
+        (min(width, 720), min(fps, 10), 28),
     ):
         ffmpeg('-i', source, '-vf', f'fps={cur_fps},scale={cur_width}:-2:flags=lanczos', '-c:v', 'libwebp_anim',
                '-lossless', 0, '-q:v', cur_q, '-compression_level', 6, '-loop', 0, '-an', target)
         if target.stat().st_size <= MAX_ANIMATED_BYTES:
             break
-    print(f'{target.relative_to(REPO)}  {target.stat().st_size // 1024} KB')
+    size = target.stat().st_size
+    if size > MAX_ANIMATED_BYTES:
+        raise RuntimeError(
+            f'{target.relative_to(REPO)} is {size} bytes, exceeding MAX_ANIMATED_BYTES ({MAX_ANIMATED_BYTES})'
+        )
+    print(f'{target.relative_to(REPO)}  {size // 1024} KB')
+
+
+def encode_screencast(frames_txt, mp4_target, webp_target, *, webp_width=1000, webp_fps=10, webp_quality=64):
+    ffmpeg('-f', 'concat', '-safe', 0, '-i', frames_txt, '-vf', 'fps=30,format=yuv420p',
+           '-c:v', 'libx264', '-preset', 'slow', '-crf', 18, '-movflags', '+faststart', '-an', mp4_target)
+    print(f'{mp4_target.relative_to(REPO)}  {mp4_target.stat().st_size // 1024} KB  {duration(mp4_target):.1f} s')
+    animated(mp4_target, webp_target, webp_width, webp_fps, webp_quality)
 
 
 def console(captures):
     for name in CONSOLE_STILLS:
-        for theme in ('dark', 'light'):
-            still(captures / f'console/stills/{name}-{theme}.png', HOST_OUT / f'console-{name}-{theme}.webp', None, 1600)
-    film = HOST_OUT / 'console-tour.mp4'
-    # frames.txt lists each captured picture with the time it stayed on screen.
-    ffmpeg('-f', 'concat', '-safe', 0, '-i', captures / 'console/tour/frames.txt', '-vf', 'fps=30,format=yuv420p',
-           '-c:v', 'libx264', '-preset', 'veryslow', '-crf', 21, '-movflags', '+faststart', '-an', film)
-    print(f'{film.relative_to(REPO)}  {film.stat().st_size // 1024} KB  {duration(film):.1f} s')
-    animated(film, HOST_OUT / 'console-tour.webp', 1280, 12, 70)
+        for theme, border in CONSOLE_BORDERS.items():
+            src = captures / f'console/stills/{name}-{theme}.png'
+            if src.exists():
+                still(src, HOST_OUT / f'console-{name}-{theme}.webp', border=border)
+    tour_txt = captures / 'console/tour/frames.txt'
+    if tour_txt.exists():
+        encode_screencast(tour_txt, HOST_OUT / 'console-tour.mp4', HOST_OUT / 'console-tour.webp')
+
+
+def browser(captures):
+    for name in ('browser-play', 'browser-guest'):
+        src = captures / f'console/browser/{name}.png'
+        if src.exists():
+            still(src, HOST_OUT / f'{name}.webp', width=1600, quality=90)
+
+
+def couch(captures):
+    """Composites the real 8.0 CPU-rasterized Couch Menu panel over the 16:9 Redline backdrop."""
+    dump = captures / 'couch/1920x1080-switches-on-focused.png'
+    backdrop_path = REPO / 'client/site/assets/redline.webp'
+    if not dump.exists() or not backdrop_path.exists():
+        return
+    src_dump = Image.open(dump).convert('RGBA')
+    # Measure exact obsidian panel bounding box (produced deterministically by couch_menu_model).
+    w, h = src_dump.size
+    px = src_dump.load()
+    xs, ys = [], []
+    for y in range(h):
+        for x in range(w):
+            r, g, b, _ = px[x, y]
+            if r < 40 and g < 40 and b < 45:
+                xs.append(x)
+                ys.append(y)
+    box = (min(xs), min(ys), max(xs) + 1, max(ys) + 1)
+    panel = src_dump.crop(box)
+    # Build a crisp 8px rounded-rectangle mask matching render.rs corner geometry.
+    mask = Image.new('L', panel.size, 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, panel.width - 1, panel.height - 1), radius=8, fill=255)
+    panel.putalpha(mask)
+
+    # Prepare 1600x1000 16:10 backdrop cropped cleanly from client/site/assets/redline.webp
+    # so it sits flush beside 16:10 Console stills in the README.
+    canvas_w, canvas_h = 1600, 1000
+    bg = Image.open(backdrop_path).convert('RGBA')
+    scale = max(canvas_w / bg.width, canvas_h / bg.height)
+    bg_resized = bg.resize((round(bg.width * scale), round(bg.height * scale)), Image.LANCZOS)
+    left = (bg_resized.width - canvas_w) // 2
+    top = round((bg_resized.height - canvas_h) * 0.42)
+    canvas = bg_resized.crop((left, top, left + canvas_w, top + canvas_h))
+    # Subtle cinematic vignette so the centered Couch Menu pops with crisp contrast.
+    dim = Image.new('RGBA', canvas.size, (8, 10, 16, 62))
+    canvas = Image.alpha_composite(canvas, dim)
+
+    # Scale panel gently so every pixel-aligned glyph stays super legible at README display widths.
+    panel_w = round(panel.width * 1.18)
+    panel_h = round(panel.height * 1.18)
+    panel_scaled = panel.resize((panel_w, panel_h), Image.LANCZOS)
+
+    # Soft drop shadow under the rounded panel.
+    shadow = Image.new('RGBA', canvas.size, (0, 0, 0, 0))
+    px_x = (canvas_w - panel_w) // 2
+    px_y = (canvas_h - panel_h) // 2
+    ImageDraw.Draw(shadow).rounded_rectangle(
+        (px_x, px_y + 10, px_x + panel_w, px_y + panel_h + 10), radius=10, fill=(0, 0, 0, 175)
+    )
+    shadow = shadow.filter(ImageFilter.GaussianBlur(radius=22))
+    canvas = Image.alpha_composite(canvas, shadow)
+    canvas.paste(panel_scaled, (px_x, px_y), panel_scaled)
+
+    target = HOST_OUT / 'couch-menu.webp'
+    canvas.convert('RGB').save(target, 'WEBP', quality=91, method=6)
+    print(f'{target.relative_to(REPO)}  {canvas_w}x{canvas_h}  {target.stat().st_size // 1024} KB')
+
+
+def mcp_demo(captures):
+    """Encodes the Rubylight Host Console Workstation + MCP Computer Use lifecycle demo."""
+    demo_txt = captures / 'console/mcp-demo/frames.txt'
+    if demo_txt.exists():
+        encode_screencast(
+            demo_txt,
+            HOST_OUT / 'mcp-workstation-demo.mp4',
+            HOST_OUT / 'mcp-workstation-demo.webp',
+            webp_width=1000,
+            webp_fps=10,
+            webp_quality=64,
+        )
 
 
 def nightjar(captures):
-    for name, (source, crop, width) in NIGHTJAR_STILLS.items():
-        if name == 'desktop-controls' and not (captures / source).is_file():
-            continue
-        still(captures / source, NIGHTJAR_OUT / f'{name}.webp', crop, width)
-    inputs, filters, lengths = [], [], []
-    for index, (clip, first, last, hold) in enumerate(NIGHTJAR_FILM):
-        path = captures / clip
-        end = last if last is not None else duration(path)
-        inputs += ['-i', path]
-        length = end - first + hold
-        # screenrecord writes a picture only when the screen changes, so a clip's last picture can come well before
-        # its end: hold it, then cut to the exact length the crossfade offsets count on.
-        filters.append(f'[{index}:v]fps=30,trim={first}:{end},setpts=PTS-STARTPTS,scale=1280:720:flags=lanczos,'
-                       f'format=yuv420p,tpad=stop_mode=clone:stop_duration=30,trim=0:{length:.3f}[v{index}]')
-        lengths.append(length)
-    previous, offset = 'v0', 0.0
-    for index in range(1, len(NIGHTJAR_FILM)):
-        offset += lengths[index - 1] - CROSSFADE
-        filters.append(f'[{previous}][v{index}]xfade=transition=fade:duration={CROSSFADE}:offset={offset:.3f}[x{index}]')
-        previous = f'x{index}'
+    for name, source in NIGHTJAR_STILLS.items():
+        still(captures / source, NIGHTJAR_OUT / f'{name}.webp')
+
+    inputs, filters = [], []
+    previous = 'v0'
+    for i, name in enumerate(NIGHTJAR_FILM):
+        inputs += ['-loop', '1', '-framerate', '24', '-t', str(HOLD), '-i', captures / NIGHTJAR_STILLS[name]]
+        filters.append(f'[{i}:v]scale=1440:900:force_original_aspect_ratio=decrease:flags=lanczos,'
+                       f'pad=1440:900:(ow-iw)/2:(oh-ih)/2:color=0x090a0d,setsar=1,format=yuv420p[v{i}]')
+        if i:
+            offset = i * (HOLD - CROSSFADE)
+            filters.append(f'[{previous}][v{i}]xfade=transition=fade:duration={CROSSFADE}:offset={offset:.3f}[x{i}]')
+            previous = f'x{i}'
     film = NIGHTJAR_OUT / 'nightjar-tour.mp4'
-    film.parent.mkdir(parents=True, exist_ok=True)
-    ffmpeg(*inputs, '-filter_complex', ';'.join(filters), '-map', f'[{previous}]', '-c:v', 'libx264', '-preset',
-           'veryslow', '-crf', 23, '-movflags', '+faststart', '-an', film)
+    ffmpeg(*inputs, '-filter_complex_threads', 3, '-filter_complex', ';'.join(filters), '-map', f'[{previous}]',
+           '-pix_fmt', 'yuv420p', '-c:v', 'libx264', '-preset', 'slow', '-crf', 17, '-movflags', '+faststart', '-an', film)
     print(f'{film.relative_to(REPO)}  {film.stat().st_size // 1024} KB  {duration(film):.1f} s')
-    animated(film, NIGHTJAR_OUT / 'nightjar-tour.webp', 960, 15, 60)
+    animated(film, NIGHTJAR_OUT / 'nightjar-tour.webp', 1000, 10, 68)
+
+
+def mcp(captures):
+    """Encodes the flagship MCP Remote Computer Use stills, MP4, and dark/light animated WebPs."""
+    for name in ('mcp-settings', 'mcp-active'):
+        for theme, border in CONSOLE_BORDERS.items():
+            still(captures / f'console/stills/{name}-{theme}.png', HOST_OUT / f'console-{name}-{theme}.webp',
+                  border=border)
+
+    for theme in ('dark', 'light'):
+        for state in ('active', 'paused'):
+            still(captures / f'desktop/desktop-mcp-{state}-{theme}.png',
+                  NIGHTJAR_OUT / f'desktop-mcp-{state}-{theme}.webp', width=1280)
+            still(captures / f'android/work/android-mcp-{state}-{theme}.png',
+                  NIGHTJAR_OUT / f'android-mcp-{state}-{theme}.webp', width=1600)
+
+    film_dark = NIGHTJAR_OUT / 'mcp-takeover.mp4'
+    ffmpeg('-f', 'concat', '-safe', 0, '-i', captures / 'desktop/mcp-seq/dark/frames.txt',
+           '-vf', 'fps=30,format=yuv420p', '-c:v', 'libx264', '-preset', 'slow', '-crf', 18,
+           '-movflags', '+faststart', '-an', film_dark)
+    print(f'{film_dark.relative_to(REPO)}  {film_dark.stat().st_size // 1024} KB  {duration(film_dark):.1f} s')
+    animated(film_dark, NIGHTJAR_OUT / 'mcp-takeover.webp', 960, 12, 62)
+
+    film_light_tmp = captures / 'desktop/mcp-takeover-light.mp4'
+    ffmpeg('-f', 'concat', '-safe', 0, '-i', captures / 'desktop/mcp-seq/light/frames.txt',
+           '-vf', 'fps=30,format=yuv420p', '-c:v', 'libx264', '-preset', 'slow', '-crf', 18,
+           '-movflags', '+faststart', '-an', film_light_tmp)
+    animated(film_light_tmp, NIGHTJAR_OUT / 'mcp-takeover-light.webp', 960, 12, 62)
 
 
 def main():
     if len(sys.argv) < 2:
         sys.exit(__doc__)
     captures = Path(sys.argv[1])
-    parts = sys.argv[2:] or ['console', 'nightjar']
+    parts = sys.argv[2:] or ['console', 'browser', 'couch', 'mcp-demo']
     if 'console' in parts:
         console(captures)
+    if 'browser' in parts:
+        browser(captures)
+    if 'couch' in parts:
+        couch(captures)
+    if 'mcp-demo' in parts:
+        mcp_demo(captures)
     if 'nightjar' in parts:
         nightjar(captures)
+    if 'mcp' in parts:
+        mcp(captures)
 
 
 if __name__ == '__main__':

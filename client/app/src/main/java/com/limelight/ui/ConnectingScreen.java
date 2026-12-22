@@ -2,17 +2,25 @@ package com.limelight.ui;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.drawable.ColorDrawable;
 import android.os.Build;
 import android.text.TextUtils;
+import android.view.ContextThemeWrapper;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.ImageView;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.TextView;
+
+import androidx.core.view.OneShotPreDrawListener;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowInsetsCompat;
 
 import com.google.android.material.color.MaterialColors;
 import com.limelight.R;
@@ -25,7 +33,12 @@ import com.limelight.R;
 public final class ConnectingScreen {
     /** What a failed connection offers; each runs on the main thread. */
     public interface Failure {
+        /** Zero when repeating this request cannot fix the problem. */
+        default int retryLabel() { return R.string.pair_try_again; }
+
         void onTryAgain();
+
+        default boolean offerNetworkTest() { return true; }
 
         /** Tests the network on a worker and returns the words for the result. */
         CharSequence testNetwork();
@@ -59,6 +72,8 @@ public final class ConnectingScreen {
     private final View panel;
     private Runnable onMenu;
     private boolean failed;
+    private boolean failurePlaced;
+    private boolean testingNetwork;
     private volatile boolean dismissed;
 
     public void setOnMenuListener(Runnable onMenu) {
@@ -68,23 +83,47 @@ public final class ConnectingScreen {
     private ConnectingScreen(Activity activity, String title, String pc, Runnable onCancel) {
         this.activity = activity;
         this.title = title == null ? "" : title;
-        dialog = new Dialog(activity, R.style.ConnectingScreen);
-        // The app's own face: this is not over a stream yet.
+        // Stream text always uses the night palette. Match the panel and control resources to it
+        // even on a phone in light mode, retaining the activity's window token and locale.
+        ContextThemeWrapper context = new ContextThemeWrapper(activity, R.style.ConnectingScreen);
+        Configuration night = new Configuration();
+        night.uiMode = Configuration.UI_MODE_NIGHT_YES;
+        context.applyOverrideConfiguration(night);
+        dialog = new Dialog(context, R.style.ConnectingScreen) {
+            @Override public void cancel() {
+                if (dismissed || !isShowing()) return;
+                // Dialog's cancel listener posts to the looper. A queued hand-off could run first.
+                dismissed = true;
+                super.cancel();
+                onCancel.run();
+            }
+        };
         AppTheme.applyOverlays(activity, dialog.getContext().getTheme());
+        int canvas = MaterialColors.getColor(dialog.getContext(), R.attr.glassCanvas, 0xFF0B0C10);
         Window window = dialog.getWindow();
         dialog.setContentView(R.layout.connecting_screen);
         if (window != null) {
             window.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT);
-            int canvas = MaterialColors.getColor(activity, R.attr.glassCanvas, 0xFF0B0C10);
             window.setBackgroundDrawable(new ColorDrawable(canvas));
             window.addFlags(WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS | WindowManager.LayoutParams.FLAG_FULLSCREEN);
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                window.getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS;
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 window.getAttributes().layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
             }
             // The stream hides the bars; this window must not bring them back.
             window.getDecorView().setSystemUiVisibility(activity.getWindow().getDecorView().getSystemUiVisibility());
         }
         GlassHost host = dialog.findViewById(R.id.conn_host);
+        if (AppTheme.isHighContrast(activity)) host.setTier(GlassTier.SOLID);
+        View column = dialog.findViewById(R.id.conn_column);
+        int margin = column.getPaddingTop();
+        ViewCompat.setOnApplyWindowInsetsListener(host, (v, insets) -> {
+            var safe = insets.getInsets(WindowInsetsCompat.Type.displayCutout() | WindowInsetsCompat.Type.systemBars());
+            column.setPadding(margin + safe.left, margin + safe.top, margin + safe.right, margin + safe.bottom);
+            v.post(this::fit);
+            return insets;
+        });
         backdrop = dialog.findViewById(R.id.conn_backdrop);
         ring = dialog.findViewById(R.id.conn_ring);
         coverCard = dialog.findViewById(R.id.conn_cover);
@@ -93,16 +132,14 @@ public final class ConnectingScreen {
         word = dialog.findViewById(R.id.conn_word);
         line = dialog.findViewById(R.id.conn_line);
         cancel = dialog.findViewById(R.id.conn_cancel);
-        stage = dialog.findViewById(R.id.conn_stage);
+        stage = dialog.findViewById(R.id.conn_progress);
         panel = dialog.findViewById(R.id.conn_panel);
         ((TextView) dialog.findViewById(R.id.conn_title)).setText(this.title);
         TextView pcName = dialog.findViewById(R.id.conn_pc);
         pcName.setText(pc);
         pcName.setVisibility(pc == null || pc.isEmpty() ? View.GONE : View.VISIBLE);
         coverTile.setText(this.title);
-        coverCard.setContentDescription(this.title);
 
-        int canvas = MaterialColors.getColor(activity, R.attr.glassCanvas, 0xFF0B0C10);
         backdrop.setCanvasColor(canvas);
         backdrop.setBake(false, activity.getResources().getConfiguration().orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT);
         backdrop.setFade(canvas, new float[] {0f, 0.55f, 1f}, new float[] {0f, 0.2f, 0.92f});
@@ -111,7 +148,6 @@ public final class ConnectingScreen {
 
         dialog.setCancelable(true);
         dialog.setCanceledOnTouchOutside(false);
-        dialog.setOnCancelListener(ignored -> onCancel.run());
         cancel.setOnClickListener(v -> dialog.cancel());
         DpadEchoFilter echoes = new DpadEchoFilter();
         boolean[] touchShowArmed = {false};
@@ -131,6 +167,17 @@ public final class ConnectingScreen {
                 touchShowArmed[0] = false;
                 if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) onMenu.run();
                 return true;
+            }
+            if (!failed && event.getAction() == KeyEvent.ACTION_DOWN
+                    && (key == KeyEvent.KEYCODE_DPAD_UP || key == KeyEvent.KEYCODE_DPAD_DOWN)) {
+                // At large font sizes the explanation can scroll independently of the pinned buttons.
+                // Let Android move between stacked buttons first, and keep focus there while reading.
+                int direction = key == KeyEvent.KEYCODE_DPAD_UP ? View.FOCUS_UP : View.FOCUS_DOWN;
+                View focused = dialog.getCurrentFocus();
+                if (focused != null && focused.focusSearch(direction) == null) {
+                    ScrollView text = dialog.findViewById(R.id.conn_text_scroll);
+                    return text.executeKeyEvent(event);
+                }
             }
             if (!failed && (key == KeyEvent.KEYCODE_BUTTON_A || key == KeyEvent.KEYCODE_DPAD_CENTER
                     || key == KeyEvent.KEYCODE_ENTER || key == KeyEvent.KEYCODE_NUMPAD_ENTER)) {
@@ -177,9 +224,10 @@ public final class ConnectingScreen {
     private void focusCancelSoon() {
         cancel.setFocusable(false);
         cancel.postDelayed(() -> {
+            if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
             cancel.setFocusable(true);
             // A launch curtain's Show PC screen keeps the keys once it is offered.
-            if (!dismissed && dialog.findViewById(R.id.conn_show_screen).getVisibility() != View.VISIBLE) focusFirst(cancel);
+            if (dialog.findViewById(R.id.conn_show_screen).getVisibility() != View.VISIBLE) focusFirst(cancel);
         }, CANCEL_FOCUS_MS);
     }
 
@@ -218,10 +266,15 @@ public final class ConnectingScreen {
 
     /** Opens straight on a failure, with the cover of what failed. */
     public static ConnectingScreen failure(Activity activity, String title, String pc, Bitmap cover, CharSequence heading, CharSequence message, Failure actions) {
+        if (activity.isFinishing() || activity.isDestroyed()) return null;
         ConnectingScreen screen = new ConnectingScreen(activity, title, pc, actions::onBack);
         screen.showCover(cover);
         screen.fail(heading, message, actions);
         return screen;
+    }
+
+    public boolean isDismissed() {
+        return dismissed;
     }
 
     public Dialog dialog() {
@@ -239,13 +292,20 @@ public final class ConnectingScreen {
 
     /** The word changes when the protocol's stage does. The small line says only what the first word needs. */
     public void setWord(String text) {
-        activity.runOnUiThread(() -> word.setText(text));
+        if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
+        activity.runOnUiThread(() -> {
+            if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
+            if (setIfChanged(word, text)) fit();
+        });
     }
 
     public void setDetail(String text) {
+        if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
         activity.runOnUiThread(() -> {
-            line.setText(text);
+            if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
+            boolean changed = setIfChanged(line, text);
             line.setVisibility(text == null || text.isEmpty() ? View.GONE : View.VISIBLE);
+            if (changed) fit();
         });
     }
 
@@ -257,8 +317,9 @@ public final class ConnectingScreen {
 
     /** The cover, or null for the title's tile. The ambient comes from the same art. */
     public void showCover(Bitmap cover) {
+        if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
         activity.runOnUiThread(() -> {
-            if (dismissed) return;
+            if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
             coverImage.setImageBitmap(cover);
             coverImage.setVisibility(cover == null ? View.GONE : View.VISIBLE);
             coverTile.setVisibility(cover == null ? View.VISIBLE : View.GONE);
@@ -275,34 +336,44 @@ public final class ConnectingScreen {
         if (dismissed || failed) return;
         if (stageWord != null && !TextUtils.equals(word.getText(), stageWord)) setStage(stageWord);
         View card = dialog.findViewById(R.id.conn_attention);
-        boolean newCard = attention != null && card.getVisibility() != View.VISIBLE;
+        boolean cardToggled = (attention != null) != (card.getVisibility() == View.VISIBLE);
+        boolean cardChanged = cardToggled;
         card.setVisibility(attention == null ? View.GONE : View.VISIBLE);
         if (attention != null) {
             // The host's heartbeat repeats a state: unchanged words are not set again, so TalkBack says them once.
-            setIfChanged(dialog.findViewById(R.id.conn_attention_line), attention);
+            cardChanged |= setIfChanged(dialog.findViewById(R.id.conn_attention_line), attention);
             TextView titleView = dialog.findViewById(R.id.conn_attention_title);
-            setIfChanged(titleView, windowTitle);
-            titleView.setVisibility(windowTitle == null || windowTitle.length() == 0 ? View.GONE : View.VISIBLE);
+            cardChanged |= setIfChanged(titleView, windowTitle);
+            titleView.setVisibility(TextUtils.isEmpty(windowTitle) || TextUtils.equals(windowTitle, title)
+                    ? View.GONE : View.VISIBLE);
         }
         View show = dialog.findViewById(R.id.conn_show_screen);
-        boolean newButton = onShowScreen != null && show.getVisibility() != View.VISIBLE;
+        boolean buttonChanged = (onShowScreen != null) != (show.getVisibility() == View.VISIBLE);
         show.setVisibility(onShowScreen == null ? View.GONE : View.VISIBLE);
         show.setOnClickListener(onShowScreen == null ? null : v -> onShowScreen.run());
+        if (cardChanged || buttonChanged) fit();
         // Keys, OK and A land on Show PC screen as soon as it is offered, and again when a card asks the player to
         // act; Back and B still cancel.
-        if ((newCard || newButton) && onShowScreen != null) focusFirst(show);
+        if ((cardToggled || buttonChanged) && onShowScreen != null) focusFirst(show);
     }
 
-    private static void setIfChanged(TextView view, CharSequence text) {
+    private static boolean setIfChanged(TextView view, CharSequence text) {
         CharSequence now = text == null ? "" : text;
-        if (!TextUtils.equals(view.getText(), now)) view.setText(now);
+        if (TextUtils.equals(view.getText(), now)) return false;
+        view.setText(now);
+        return true;
     }
 
     public void dismiss() {
         dismissed = true;
         activity.runOnUiThread(() -> {
             ring.setMoving(false);
-            if (dialog.isShowing()) dialog.dismiss();
+            if (dialog.isShowing()) {
+                try {
+                    dialog.dismiss();
+                } catch (IllegalArgumentException ignored) {
+                }
+            }
         });
     }
 
@@ -311,6 +382,9 @@ public final class ConnectingScreen {
         failed = true;
         ring.setMoving(false);
         ring.setBare(true);
+        // The portrait-sized placeholder would steal most of a short window before fit() can
+        // measure it, forcing Android to scroll the heading away to reach the focused control.
+        ring.setVisibility(View.GONE);
         stage.setVisibility(View.GONE);
         cancel.setVisibility(View.GONE);
         dialog.findViewById(R.id.conn_show_screen).setVisibility(View.GONE);
@@ -318,61 +392,172 @@ public final class ConnectingScreen {
         ((TextView) dialog.findViewById(R.id.conn_error_title)).setText(heading);
         TextView what = dialog.findViewById(R.id.conn_error_what);
         TextView pc = dialog.findViewById(R.id.conn_pc);
-        what.setText(pc.getText().length() == 0 ? title : title + ", " + pc.getText());
+        what.setText(title.isEmpty() ? pc.getText() : pc.getText().length() == 0 ? title :
+                activity.getString(R.string.library_item_description, title, pc.getText()));
         what.setVisibility(what.getText().length() == 0 ? View.GONE : View.VISIBLE);
         ((TextView) dialog.findViewById(R.id.conn_error_message)).setText(message);
-        ActionSheet.styleRowGroup(dialog.findViewById(R.id.conn_rows));
         MenuRow settings = dialog.findViewById(R.id.conn_settings);
         CharSequence facts = actions.streamSettings();
         settings.setVisibility(facts == null ? View.GONE : View.VISIBLE);
         if (facts != null) {
             settings.setDetail(activity.getString(R.string.console_detail_profile), facts);
+            settings.setMaxLines(4);
             settings.setOnClickListener(v -> {
+                if (dismissed || !dialog.isShowing()) return;
                 dismiss();
                 actions.onStreamSettings();
             });
         }
-        View retry = dialog.findViewById(R.id.conn_retry);
-        retry.setOnClickListener(v -> {
-            dismiss();
-            actions.onTryAgain();
-        });
-        dialog.findViewById(R.id.conn_back).setOnClickListener(v -> dialog.cancel());
+        TextView retry = dialog.findViewById(R.id.conn_retry);
+        int retryLabel = actions.retryLabel();
+        retry.setVisibility(retryLabel == 0 ? View.GONE : View.VISIBLE);
+        if (retryLabel != 0) {
+            retry.setText(retryLabel);
+            retry.setOnClickListener(v -> {
+                if (dismissed || !dialog.isShowing()) return;
+                dismiss();
+                actions.onTryAgain();
+            });
+        }
+        View back = dialog.findViewById(R.id.conn_back);
+        back.setOnClickListener(v -> dialog.cancel());
+        boolean test = actions.offerNetworkTest();
+        dialog.findViewById(R.id.conn_test).setVisibility(test ? View.VISIBLE : View.GONE);
+        LinearLayout rows = dialog.findViewById(R.id.conn_rows);
+        int target = rows.getResources().getDimensionPixelSize(R.dimen.touch_target);
+        for (int i = 0; i < rows.getChildCount(); i++) {
+            View row = rows.getChildAt(i);
+            row.setMinimumHeight(Math.max(row.getMinimumHeight(), target));
+        }
+        rows.setVisibility(facts != null || test ? View.VISIBLE : View.GONE);
+        ActionSheet.styleRowGroup(rows);
+        if (test) offerTest(actions);
+        focusFirst(retryLabel != 0 ? retry : facts != null ? settings : back);
+    }
+
+    private void offerTest(Failure actions) {
         TextView result = dialog.findViewById(R.id.conn_test_result);
         View test = dialog.findViewById(R.id.conn_test);
         View working = dialog.findViewById(R.id.conn_test_working);
         test.setOnClickListener(v -> {
             // Stays enabled, a disabled row would hand a remote's focus to the row above it.
-            if (working.getVisibility() == View.VISIBLE) return;
-            working.setVisibility(View.VISIBLE);
-            result.setVisibility(View.GONE);
+            if (dismissed || !dialog.isShowing() || testingNetwork) return;
+            testingNetwork = true;
+            if (!Motion.reduced(activity)) working.setVisibility(View.VISIBLE);
+            showNetworkStatus(test, result, activity.getString(R.string.pc_checking));
             new Thread(() -> {
                 CharSequence words;
                 try {
                     words = actions.testNetwork();
                 } catch (RuntimeException e) {
-                    words = e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName();
+                    words = null;
                 }
                 CharSequence shown = words;
                 activity.runOnUiThread(() -> {
+                    if (dismissed || !dialog.isShowing() || activity.isFinishing() || activity.isDestroyed()) return;
+                    testingNetwork = false;
                     working.setVisibility(View.GONE);
-                    result.setText(shown);
-                    result.setVisibility(View.VISIBLE);
+                    showNetworkStatus(test, result, TextUtils.isEmpty(shown) ? activity.getString(R.string.nettest_text_unknown) : shown);
                 });
             }, "Network test").start();
         });
-        focusFirst(retry);
+    }
+
+    private void showNetworkStatus(View test, TextView result, CharSequence status) {
+        result.setText(status);
+        result.setVisibility(View.VISIBLE);
+        result.post(() -> {
+            if (!dismissed && dialog.isShowing() && (test.hasFocus() || dialog.getCurrentFocus() == null)) {
+                result.requestRectangleOnScreen(new android.graphics.Rect(0, 0, result.getWidth(), result.getHeight()),
+                        Motion.reduced(activity));
+            }
+        });
     }
 
     public void showFailure() {
+        if (dismissed || activity.isFinishing() || activity.isDestroyed()) return;
         dialog.show();
         fit();
     }
 
     /** A window starts in touch mode: one opened by keys asks the stream's window behind it which it was. */
     private void focusFirst(View view) {
-        boolean byKeys = !activity.getWindow().getDecorView().isInTouchMode() || InputSource.last() == InputSource.PAD || InputSource.last() == InputSource.REMOTE;
+        InputSource source = InputSource.last();
+        boolean byKeys = !activity.getWindow().getDecorView().isInTouchMode()
+                || source == InputSource.PAD || source == InputSource.REMOTE || source == InputSource.KEYBOARD;
         if (byKeys) view.post(view::requestFocusFromTouch);
+    }
+
+    /** A translated action can be wider than half the phone. Keep both controls intact. */
+    private void fitButtons(int width, float density) {
+        TextView show = dialog.findViewById(R.id.conn_show_screen);
+        if (show.getVisibility() != View.VISIBLE) return;
+        if (show.getMaxWidth() != width) show.setMaxWidth(width);
+        show.measure(0, 0);
+        cancel.measure(0, 0);
+        int gap = Math.round(density * 12);
+        boolean stack = show.getMeasuredWidth() + cancel.getMeasuredWidth() + gap > width;
+        LinearLayout buttons = dialog.findViewById(R.id.conn_actions);
+        buttons.setOrientation(stack ? LinearLayout.VERTICAL : LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams params = (LinearLayout.LayoutParams) show.getLayoutParams();
+        params.setMarginEnd(stack ? 0 : gap);
+        params.bottomMargin = stack ? gap : 0;
+        show.setLayoutParams(params);
+    }
+
+    private int contentHeight(int width, float density) {
+        View content = failed ? panel : stage;
+        ViewGroup.LayoutParams p = content.getLayoutParams();
+        p.width = Math.max(1, width);
+        content.setLayoutParams(p);
+        if (!failed) fitButtons(width, density);
+        content.measure(View.MeasureSpec.makeMeasureSpec(p.width, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+        return content.getMeasuredHeight();
+    }
+
+    /** A short landscape window can fit another control by spending less space between rows. */
+    private void spaceFailure(boolean compact, float density) {
+        View scroll = dialog.findViewById(R.id.conn_error_scroll);
+        View message = dialog.findViewById(R.id.conn_error_message);
+        View body = (View) message.getParent();
+        int edge = Math.round((compact ? 4 : 8) * density);
+        int gap = Math.round((compact ? 8 : 12) * density);
+        scroll.setPadding(0, edge, 0, edge);
+        body.setPadding(body.getPaddingLeft(), gap, body.getPaddingRight(), gap);
+        ((LinearLayout.LayoutParams) message.getLayoutParams()).topMargin = Math.round((compact ? 8 : 14) * density);
+        ((LinearLayout.LayoutParams) dialog.findViewById(R.id.conn_rows).getLayoutParams()).topMargin = gap;
+        ((LinearLayout.LayoutParams) dialog.findViewById(R.id.conn_back).getLayoutParams()).topMargin = gap;
+    }
+
+    /** Keep the primary action on screen when the detailed explanation alone would fill it. */
+    private void fitFailure(int height) {
+        View action = dialog.findViewById(R.id.conn_retry);
+        if (action.getVisibility() != View.VISIBLE) action = dialog.findViewById(R.id.conn_rows);
+        if (action.getVisibility() != View.VISIBLE) action = dialog.findViewById(R.id.conn_back);
+        View header = dialog.findViewById(R.id.conn_error_header);
+        View message = dialog.findViewById(R.id.conn_error_message);
+        LinearLayout body = (LinearLayout) message.getParent();
+        View scroll = dialog.findViewById(R.id.conn_error_scroll);
+        int needed = scroll.getPaddingTop() + scroll.getPaddingBottom() + body.getPaddingTop() + body.getPaddingBottom()
+                + header.getMeasuredHeight() + message.getMeasuredHeight() + action.getMeasuredHeight()
+                + ((LinearLayout.LayoutParams) message.getLayoutParams()).topMargin
+                + ((LinearLayout.LayoutParams) action.getLayoutParams()).topMargin;
+        // Move only the explanation so a keyboard user's focused control never detaches.
+        int current = body.indexOfChild(message);
+        int primary = body.indexOfChild(action);
+        int afterAction = current < primary ? primary : primary + 1;
+        int index = needed > height ? afterAction : 1;
+        if (current != index) {
+            body.removeView(message);
+            body.addView(message, index);
+        }
+        if (!failurePlaced) {
+            failurePlaced = true;
+            // Android can remember the scroll position of a preliminary focus pass. The primary
+            // control now fits beside its heading. Leave any later scrolling to the user.
+            OneShotPreDrawListener.add(scroll, () -> scroll.scrollTo(0, 0));
+        }
     }
 
     /** Sizes by what the window has. A phone in portrait stacks; anything wider puts the words beside the cover. */
@@ -381,22 +566,40 @@ public final class ConnectingScreen {
         int width = host.getWidth();
         int height = host.getHeight();
         if (width == 0 || height == 0) return;
-        boolean wide = width > height;
+        LinearLayout column = dialog.findViewById(R.id.conn_column);
         float density = host.getResources().getDisplayMetrics().density;
+        int room = Math.max(1, width - column.getPaddingLeft() - column.getPaddingRight());
+        int heightRoom = height - column.getPaddingTop() - column.getPaddingBottom();
+        float scale = Math.max(1f, host.getResources().getConfiguration().fontScale);
+        boolean wide = width > height && room >= 440 * density;
+        column.setOrientation(wide ? LinearLayout.HORIZONTAL : LinearLayout.VERTICAL);
+        if (failed) spaceFailure(wide && heightRoom < 420 * density, density);
+        // Give the actions enough space before sizing the artwork. A tiny split window can omit it.
+        int gap = Math.round(density * (wide ? 24 : 16));
         int ringSize;
-        int coverHeight;
         if (wide) {
-            ringSize = Math.round(height * (failed ? 0.72f : 0.82f));
-            coverHeight = Math.round(ringSize * (failed ? 0.96f : 0.68f));
-        } else if (failed) {
-            coverHeight = Math.round(Math.min(width * 0.55f, height * 0.27f));
-            ringSize = Math.round(coverHeight * 1.1f);
+            ringSize = Math.min(Math.round(Math.min(room * 0.45f, heightRoom * (failed ? 0.72f : 0.82f))),
+                    room - gap - Math.round(300 * density * scale));
         } else {
-            ringSize = Math.round(Math.min(width * 0.92f, height * 0.5f));
-            // The cover's corners keep clear of the ring.
-            coverHeight = Math.round(ringSize * 0.72f);
+            ringSize = Math.round(Math.min(room * 0.9f, heightRoom * (failed ? 0.27f : 0.48f)));
         }
-        ViewGroup.LayoutParams o = ring.getLayoutParams();
+        int maxWidth = Math.min(room, Math.round(456 * density * scale));
+        int contentWidth = wide && ringSize >= 96 * density ? Math.min(maxWidth, room - ringSize - gap) : maxWidth;
+        int needed = contentHeight(contentWidth, density);
+        if (!wide) {
+            ringSize = Math.min(ringSize, heightRoom - gap - needed);
+        } else if (needed > heightRoom && contentWidth < maxWidth) {
+            ringSize = 0;
+            contentHeight(maxWidth, density);
+        }
+        if (failed) fitFailure(heightRoom);
+        boolean showArt = ringSize >= 96 * density;
+        ring.setVisibility(showArt ? View.VISIBLE : View.GONE);
+        if (!showArt) return;
+        int coverHeight = Math.round(ringSize * (failed ? 0.96f : 0.70f));
+        LinearLayout.LayoutParams o = (LinearLayout.LayoutParams) ring.getLayoutParams();
+        o.setMarginEnd(wide ? gap : 0);
+        o.bottomMargin = wide ? 0 : gap;
         o.width = ringSize;
         o.height = ringSize;
         ring.setLayoutParams(o);
@@ -408,8 +611,5 @@ public final class ConnectingScreen {
         ViewGroup.LayoutParams c = coverCard.getLayoutParams();
         c.width = f.width;
         coverCard.setLayoutParams(c);
-        ViewGroup.LayoutParams p = panel.getLayoutParams();
-        p.width = wide ? Math.round(Math.min(density * 440, width * 0.55f)) : ViewGroup.LayoutParams.MATCH_PARENT;
-        panel.setLayoutParams(p);
     }
 }

@@ -68,16 +68,17 @@ public final class HostDetailsDialog {
         dialog.build(details);
         ScrollView scroll = new ScrollView(activity);
         scroll.addView(dialog.content);
-        new NavigationDialogBuilder(activity)
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(activity)
                 .setTitle(details.displayName())
                 .setView(scroll)
                 .setPositiveButton(R.string.host_details_close, null)
                 .setNeutralButton(R.string.host_details_copy, (d, which) -> {
                     ClipboardManager clipboard = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+                    if (clipboard == null) return;
                     clipboard.setPrimaryClip(ClipData.newPlainText(details.name, details.toString()));
                     Toast.makeText(activity, R.string.host_details_copied, Toast.LENGTH_SHORT).show();
                 })
-                .show();
+                .create());
     }
 
     private void build(ComputerDetails details) {

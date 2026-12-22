@@ -10,6 +10,7 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+zeroize = "1"
 log = "0.4"
 butterpollo-crypto = { path = "../../core/crypto" }
 butterpollo-config = { path = "../../core/config" }
@@ -18,11 +19,12 @@ butterpollo-input-policy = { path = "../../core/input-policy" }
 butterpollo-session = { path = "../../core/session" }
 rubylight-native-api = { path = "../../../client/protocol/native-api" }
 rubylight-protocol = { path = "../../../client/protocol/core" }
+rubylight-wire = { path = "../../../client/protocol/wire" }
 rubylight-traverse = { path = "../../../client/protocol/traverse" }
 butterpollo-win-display = { path = "../../windows/display" }
 butterpollo-win-graphics = { path = "../../windows/graphics" }
 butterpollo-win-io = { path = "../../windows/io" }
-tokio = { version = "1.48", features = ["full"] }
+tokio = { version = "1.48", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
 axum = { version = "0.8", features = ["ws"] }
 hyper = { version = "1", features = ["http1"] }
 hyper-util = { version = "0.1", features = ["server-auto", "tokio", "service"] }
@@ -51,6 +53,18 @@ xml-rs = "0.8"
 
 [features]
 test-support = ["butterpollo-win-io/test-folder", "butterpollo-win-io/test-route"]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [dev-dependencies]
 butterpollo-win-io = { path = "../../windows/io", features = ["test-folder", "test-route"] }

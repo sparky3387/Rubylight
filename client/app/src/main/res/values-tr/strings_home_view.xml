@@ -32,4 +32,7 @@
     <string name="home_view_order_ascending">Artan</string>
     <string name="home_view_order_descending">Azalan</string>
     <string name="home_view_sort_host_order">Ana bilgisayar sırası</string>
+    <string name="home_games">Oyunlar</string>
+    <string name="home_work">İş</string>
+    <string name="home_workspaces">Çalışma alanları</string>
 </resources>

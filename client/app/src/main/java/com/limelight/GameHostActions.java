@@ -16,6 +16,7 @@ import androidx.appcompat.app.AlertDialog;
 
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.limelight.binding.video.LatencyProbe;
+import com.limelight.nativeapi.NativePrivacyCurtain;
 import com.limelight.nvstream.NvConnection;
 import com.limelight.nvstream.http.ClipboardImageException;
 import com.limelight.nvstream.http.ComputerDetails;
@@ -53,6 +54,13 @@ final class GameHostActions {
     // Open Couch Party Audio sheet while shown over the stream; UI thread.
     private com.limelight.ui.PartyAudioSheet partyAudioSheet;
     private com.limelight.nativeapi.NativePartyAudio.State lastPartyAudioState;
+    // Live physical monitor privacy curtain state (Feature.PRIVACY_CURTAIN); UI thread.
+    private NativePrivacyCurtain.Status privacyCurtainStatus;
+    private boolean privacyCurtainUnread;
+    private boolean privacyCurtainBusy;
+    // Live mid-stream monitor switcher snapshot (Feature.MONITOR_SWITCH); UI thread.
+    private com.limelight.nativeapi.NativeDisplays.Response sessionDisplays;
+    private boolean switchingDisplay;
 
     GameHostActions(Game game, GameMenuActions menu) {
         this.game = game;
@@ -119,6 +127,278 @@ final class GameHostActions {
 
     boolean hostAudioUnread() {
         return hostAudioUnread;
+    }
+
+    boolean offersPrivacyCurtain() {
+        return game.conn != null && game.app.getRole() == NvApp.Role.STREAM
+                && NativePrivacyCurtain.hostOffers(game.conn.getHostDetails());
+    }
+
+    NativePrivacyCurtain.Status privacyCurtainStatus() {
+        return privacyCurtainStatus;
+    }
+
+    boolean privacyCurtainUnread() {
+        return privacyCurtainUnread;
+    }
+
+    boolean privacyCurtainBusy() {
+        return privacyCurtainBusy;
+    }
+
+    void resetPrivacyCurtain() {
+        privacyCurtainStatus = null;
+        privacyCurtainUnread = false;
+        privacyCurtainBusy = false;
+    }
+
+    /** Fetches current physical monitor privacy curtain state asynchronously when Control Center opens. */
+    void refreshPrivacyCurtain() {
+        if (!offersPrivacyCurtain() || game.conn == null) return;
+        com.limelight.nativeapi.NativeApiClient client = game.conn.nativeApiClient();
+        if (client == null) return;
+        privacyCurtainUnread = false;
+        int generation = game.foregroundGeneration;
+        try {
+            nativeMenuThread().execute(() -> {
+                NativePrivacyCurtain.Status fetched = null;
+                try {
+                    fetched = client.privacyCurtain();
+                } catch (com.limelight.nativeapi.NativeApiException | RuntimeException e) {
+                    LimeLog.warning("Privacy curtain not read: " + e.getMessage());
+                }
+                NativePrivacyCurtain.Status answer = fetched;
+                game.runOnUiThread(() -> {
+                    if (generation != game.foregroundGeneration || game.isFinishing()) return;
+                    if (answer != null) {
+                        privacyCurtainStatus = answer;
+                        privacyCurtainUnread = false;
+                    } else {
+                        privacyCurtainStatus = null;
+                        privacyCurtainUnread = true;
+                    }
+                    menu.refreshStreamMenu();
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // Stream ended.
+        }
+    }
+
+    /** Cycles the host's physical monitor privacy curtain ({@code Off -> Blank -> Poster -> Off}). */
+    void cyclePrivacyCurtain() {
+        if (!offersPrivacyCurtain() || privacyCurtainBusy || game.conn == null) return;
+        if (privacyCurtainStatus == null) {
+            // Never guess Off when the current host state is unknown; allow retrying a failed read.
+            if (privacyCurtainUnread) {
+                privacyCurtainUnread = false;
+                menu.refreshStreamMenu();
+                refreshPrivacyCurtain();
+            }
+            return;
+        }
+        if (!privacyCurtainStatus.canToggle) {
+            game.messages.alert(R.string.stream_privacy_curtain_unavailable, Toast.LENGTH_SHORT);
+            return;
+        }
+        com.limelight.nativeapi.NativeApiClient client = game.conn.nativeApiClient();
+        if (client == null) return;
+        NativePrivacyCurtain.Mode next = nextPrivacyCurtainMode(privacyCurtainStatus);
+        if (next == null) return;
+        int generation = game.foregroundGeneration;
+        privacyCurtainBusy = true;
+        menu.refreshStreamMenu();
+        try {
+            nativeMenuThread().execute(() -> {
+                NativePrivacyCurtain.Status updated = null;
+                Throwable failure = null;
+                try {
+                    updated = client.setPrivacyCurtain(next);
+                } catch (com.limelight.nativeapi.NativeApiException | RuntimeException e) {
+                    failure = e;
+                }
+                NativePrivacyCurtain.Status answer = updated;
+                Throwable error = failure;
+                game.runOnUiThread(() -> {
+                    privacyCurtainBusy = false;
+                    if (generation != game.foregroundGeneration || game.isFinishing()) return;
+                    if (error != null || answer == null) {
+                        String msg = error != null && error.getMessage() != null ? error.getMessage() : "";
+                        LimeLog.warning("Privacy curtain update failed: " + msg);
+                        privacyCurtainStatus = null;
+                        privacyCurtainUnread = true;
+                        menu.refreshStreamMenu();
+                        if (game.foreground && game.connected) {
+                            game.messages.alert(game.getString(R.string.stream_privacy_curtain_failed, msg),
+                                    Toast.LENGTH_LONG);
+                        }
+                        refreshPrivacyCurtain();
+                        return;
+                    }
+                    privacyCurtainStatus = answer;
+                    privacyCurtainUnread = false;
+                    menu.refreshStreamMenu();
+                    if (game.foreground && game.connected) {
+                        boolean confirmed = curtainConfirmed(next, answer);
+                        game.messages.alert(game.getString(confirmed ? R.string.stream_privacy_curtain_changed
+                                        : R.string.stream_privacy_curtain_failed,
+                                privacyCurtainLabel(next)),
+                                confirmed ? Toast.LENGTH_SHORT : Toast.LENGTH_LONG);
+                    }
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            privacyCurtainBusy = false;
+        }
+    }
+
+    /**
+     * Computes the next mode sent by {@link #cyclePrivacyCurtain()} so displayed tile state and
+     * next action stay consistent: confirmed {@code Off} advances to {@code Blank}, confirmed or
+     * unconfirmed {@code Blank} advances to {@code Poster}, confirmed or unconfirmed {@code Poster}
+     * explicitly clears the host override back to {@code Off}, and inconsistent active {@code Off}
+     * or {@code Unknown} states reset safely to {@code Off}.
+     */
+    static NativePrivacyCurtain.Mode nextPrivacyCurtainMode(NativePrivacyCurtain.Status status) {
+        if (status == null) return null;
+        if (status.mode == NativePrivacyCurtain.Mode.OFF) {
+            return (status.active || status.monitorsCovered > 0)
+                    ? NativePrivacyCurtain.Mode.OFF
+                    : NativePrivacyCurtain.Mode.BLANK;
+        }
+        return status.mode.next();
+    }
+
+    static boolean curtainConfirmed(NativePrivacyCurtain.Mode requested, NativePrivacyCurtain.Status answer) {
+        if (answer == null) return false;
+        if (requested == NativePrivacyCurtain.Mode.OFF) {
+            return answer.mode == NativePrivacyCurtain.Mode.OFF
+                    && !answer.active && answer.monitorsCovered == 0;
+        }
+        return answer.mode == requested && answer.active && answer.monitorsCovered > 0;
+    }
+
+    private String privacyCurtainLabel(NativePrivacyCurtain.Mode mode) {
+        if (mode == NativePrivacyCurtain.Mode.BLANK) {
+            return game.getString(R.string.stream_privacy_curtain_blank);
+        }
+        if (mode == NativePrivacyCurtain.Mode.POSTER) {
+            return game.getString(R.string.stream_privacy_curtain_poster);
+        }
+        return game.getString(R.string.stream_privacy_curtain_off);
+    }
+
+    boolean offersMonitorSwitch() {
+        return game.conn != null && game.app.getRole() == NvApp.Role.STREAM
+                && com.limelight.nativeapi.NativeDisplays.hostOffers(game.conn.getHostDetails());
+    }
+
+    com.limelight.nativeapi.NativeDisplays.Response sessionDisplays() {
+        return sessionDisplays;
+    }
+
+    void resetSessionDisplays() {
+        sessionDisplays = null;
+        switchingDisplay = false;
+    }
+
+    /** Fetches active host displays asynchronously when Control Center opens. */
+    void refreshSessionDisplays() {
+        if (!offersMonitorSwitch() || game.conn == null) return;
+        com.limelight.nativeapi.NativeApiClient client = game.conn.nativeApiClient();
+        if (client == null) return;
+        int generation = game.foregroundGeneration;
+        try {
+            nativeMenuThread().execute(() -> {
+                com.limelight.nativeapi.NativeDisplays.Response fetched = null;
+                try {
+                    fetched = client.sessionDisplays();
+                } catch (com.limelight.nativeapi.NativeApiException | RuntimeException e) {
+                    LimeLog.warning("Session displays not read: " + e.getMessage());
+                }
+                com.limelight.nativeapi.NativeDisplays.Response answer = fetched;
+                game.runOnUiThread(() -> {
+                    if (generation != game.foregroundGeneration || game.isFinishing()) return;
+                    if (answer != null) {
+                        sessionDisplays = answer;
+                        menu.refreshStreamMenu();
+                    }
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            // Stream ended.
+        }
+    }
+
+    /** Shows the live monitor picker when the host reports {@code canSwitch() && displays.size() >= 2}. */
+    void showSwitchDisplayPicker() {
+        com.limelight.nativeapi.NativeDisplays.Response snapshot = sessionDisplays;
+        if (!offersMonitorSwitch() || snapshot == null || !snapshot.canSwitch() || !game.connected) return;
+        java.util.List<com.limelight.nativeapi.NativeDisplays.DisplayInfo> displays = snapshot.displays;
+        CharSequence[] labels = new CharSequence[displays.size()];
+        int currentIndex = -1;
+        for (int i = 0; i < displays.size(); i++) {
+            com.limelight.nativeapi.NativeDisplays.DisplayInfo d = displays.get(i);
+            labels[i] = d.pickerLabel(game);
+            if (d.current || (snapshot.currentDisplay != null && d.name.equalsIgnoreCase(snapshot.currentDisplay))) {
+                currentIndex = i;
+            }
+        }
+        menu.showStreamDialog(new NavigationDialogBuilder(game)
+                .setTitle(R.string.stream_switch_display)
+                .setSingleChoiceItems(labels, currentIndex, (dialog, which) -> {
+                    dialog.dismiss();
+                    if (which >= 0 && which < displays.size()) {
+                        com.limelight.nativeapi.NativeDisplays.DisplayInfo picked = displays.get(which);
+                        if (!picked.current) {
+                            switchDisplay(picked);
+                        }
+                    }
+                })
+                .setNegativeButton(android.R.string.cancel, null)
+                .create());
+    }
+
+    private void switchDisplay(com.limelight.nativeapi.NativeDisplays.DisplayInfo target) {
+        if (switchingDisplay || game.conn == null || !game.connected) return;
+        com.limelight.nativeapi.NativeApiClient client = game.conn.nativeApiClient();
+        if (client == null) return;
+        int generation = game.foregroundGeneration;
+        switchingDisplay = true;
+        try {
+            nativeMenuThread().execute(() -> {
+                com.limelight.nativeapi.NativeDisplays.Response updated = null;
+                Throwable failure = null;
+                try {
+                    updated = client.switchSessionDisplay(target.name);
+                } catch (com.limelight.nativeapi.NativeApiException | RuntimeException e) {
+                    failure = e;
+                }
+                com.limelight.nativeapi.NativeDisplays.Response answer = updated;
+                Throwable error = failure;
+                game.runOnUiThread(() -> {
+                    switchingDisplay = false;
+                    if (generation != game.foregroundGeneration || game.isFinishing()) return;
+                    if (error != null || answer == null) {
+                        String msg = error != null && error.getMessage() != null ? error.getMessage() : "";
+                        LimeLog.warning("Switch display failed: " + msg);
+                        if (game.foreground && game.connected) {
+                            game.messages.alert(game.getString(R.string.stream_switch_display_failed, msg),
+                                    Toast.LENGTH_LONG);
+                        }
+                        return;
+                    }
+                    sessionDisplays = answer;
+                    menu.refreshStreamMenu();
+                    if (game.foreground && game.connected) {
+                        game.messages.alert(game.getString(R.string.stream_switch_display_done,
+                                target.shortLabel(game)), Toast.LENGTH_SHORT);
+                    }
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {
+            switchingDisplay = false;
+        }
     }
 
     private boolean offersHostAudio() {
@@ -478,9 +758,9 @@ final class GameHostActions {
     // A microphone that failed and was muted is said every time, since each unmute tries again.
     void showMicrophoneNotice() {
         if (game.conn == null || game.isFinishing() || game.isDestroyed()) return;
+        if (game.micButton != null) game.micButton.refresh();
         if (game.conn.takeMicrophoneFailure()) {
             game.messages.alert(game.getString(R.string.mic_failed), Toast.LENGTH_LONG);
-            if (game.micButton != null) game.micButton.refresh();
         }
         String text = microphoneNotice.next(com.limelight.binding.audio.MicNotice.text(game, game.conn.takeMicrophoneNotice()));
         if (text != null) game.messages.alert(text, Toast.LENGTH_LONG);
@@ -569,15 +849,21 @@ final class GameHostActions {
     void showUsbDevices() {
         if (!game.connected) return;
         com.limelight.binding.usb.UsbForwarding forwarding = usbForwarding();
+        java.util.List<android.hardware.usb.UsbDevice> allDevices = forwarding.allCandidates();
         java.util.List<android.hardware.usb.UsbDevice> devices = forwarding.candidates();
         com.google.android.material.dialog.MaterialAlertDialogBuilder builder = new NavigationDialogBuilder(game)
                 .setTitle(R.string.usb_forwarding_pick_title);
-        if (devices.isEmpty()) {
+        if (allDevices.isEmpty()) {
             builder.setMessage(R.string.usb_forwarding_none).setPositiveButton(android.R.string.ok, null);
+        } else if (devices.isEmpty()) {
+            builder.setMessage(R.string.usb_forwarding_all_hidden)
+                    .setPositiveButton(R.string.usb_forwarding_hidden_button, (dialog, which) -> showUsbIgnored(allDevices))
+                    .setNegativeButton(android.R.string.cancel, null);
         } else {
             CharSequence[] labels = new CharSequence[devices.size()];
             for (int i = 0; i < labels.length; i++) labels[i] = forwarding.label(devices.get(i));
             builder.setItems(labels, (dialog, which) -> forwarding.choose(devices.get(which)))
+                    .setPositiveButton(R.string.usb_forwarding_hidden_button, (dialog, which) -> showUsbIgnored(allDevices))
                     .setNeutralButton(R.string.usb_forwarding_auto_button, (dialog, which) -> showUsbAuto(devices))
                     .setNegativeButton(android.R.string.cancel, null);
         }
@@ -598,6 +884,29 @@ final class GameHostActions {
                 .setTitle(R.string.usb_forwarding_auto_title)
                 .setMultiChoiceItems(labels, ticked, (dialog, which, on) -> ticked[which] = on)
                 .setPositiveButton(android.R.string.ok, (dialog, which) -> forwarding.setAuto(devices, ticked))
+                .setNegativeButton(android.R.string.cancel, null)
+                .create());
+    }
+
+    // Ticks built-in or unwanted USB devices to hide from forwarding (deduplicated per vendor:product model).
+    private void showUsbIgnored(java.util.List<android.hardware.usb.UsbDevice> devices) {
+        if (!game.connected) return;
+        com.limelight.binding.usb.UsbForwarding forwarding = usbForwarding();
+        java.util.LinkedHashMap<String, android.hardware.usb.UsbDevice> uniqueByModel = new java.util.LinkedHashMap<>();
+        for (android.hardware.usb.UsbDevice device : devices) {
+            uniqueByModel.putIfAbsent(com.limelight.binding.usb.UsbForwarding.modelKey(device), device);
+        }
+        java.util.List<android.hardware.usb.UsbDevice> models = new java.util.ArrayList<>(uniqueByModel.values());
+        CharSequence[] labels = new CharSequence[models.size()];
+        boolean[] ticked = new boolean[models.size()];
+        for (int i = 0; i < labels.length; i++) {
+            labels[i] = com.limelight.binding.usb.UsbForwarding.name(models.get(i));
+            ticked[i] = forwarding.isIgnored(models.get(i));
+        }
+        menu.showStreamDialog(new NavigationDialogBuilder(game)
+                .setTitle(R.string.usb_forwarding_hidden_title)
+                .setMultiChoiceItems(labels, ticked, (dialog, which, on) -> ticked[which] = on)
+                .setPositiveButton(android.R.string.ok, (dialog, which) -> forwarding.setIgnored(models, ticked))
                 .setNegativeButton(android.R.string.cancel, null)
                 .create());
     }

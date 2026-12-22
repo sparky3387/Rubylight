@@ -19,6 +19,10 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
+/**
+ * Scripted host, app-list, and box-art fixtures used by offline demo activities for UI review
+ * and screenshot capture.
+ */
 public final class DemoFixtures {
     /** "--ez small false" on the launcher shows the large library tiles; "--ez roles true" adds the view-only and input-only tiles. */
     public static boolean smallTiles = true;

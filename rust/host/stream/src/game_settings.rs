@@ -294,7 +294,8 @@ impl Swap {
     }
     /// The console put the files back while the game ran ([`Store::release`], [`release`]): the
     /// journal no longer has the swap, so dropping it must not try to finish it again.
-    pub fn released(mut self) {
+    /// `&mut self`: the caller drops the swap after releasing the locks it held.
+    pub fn released(&mut self) {
         self.finished = true;
     }
     /// What [`hand_over`] needs, taken under the app's lock and used after it.
@@ -337,13 +338,15 @@ pub fn hand_over(handle: &Handle, device: &str, name: &str) {
 
 impl Drop for Swap {
     fn drop(&mut self) {
-        flush(Some(&self.id));
+        // A released swap is finished (the console put its files back): there is
+        // nothing left to journal for it, so it must not flush.
         if self.finished {
             locked(&LIVE).remove(&self.id);
             locked(&ADOPTED).remove(&self.id);
             locked(&RELEASED).remove(&self.id);
             return;
         }
+        flush(Some(&self.id));
         // Serialize with console `release()` so a concurrent Put back now cannot
         // release the swap between our check and `store.finish()`.
         let _adopting = locked(&ADOPT);
@@ -443,9 +446,12 @@ pub fn launching(
                 Ok((path.clone(), expanded))
             })
             .collect::<anyhow::Result<Vec<_>>>()?;
+        // Serialize with `adopt_locked`/`retry_locked`/`release` so stale-swap cleanup and
+        // `LIVE` registration cannot race background adoption.
+        let _adopting = locked(&ADOPT);
         // Live before it is journaled: the retry thread never takes it for a crash's.
         locked(&LIVE).insert(id.clone());
-        store(&h.directory)
+        let begun = store(&h.directory)
             .begin_with_registry(
                 &id,
                 &game_settings::app_key(app),
@@ -456,7 +462,11 @@ pub fn launching(
                 &reg_keys,
                 &active_swaps,
             )
-            .map(|begun| (begun, files.into_iter().map(|(_, path)| path).collect()))
+            .map(|begun| (begun, files.into_iter().map(|(_, path)| path).collect()));
+        if begun.is_err() {
+            locked(&LIVE).remove(&id);
+        }
+        begun
     })();
     match result {
         Ok((begun, files)) => {
@@ -507,7 +517,7 @@ pub fn adopt(h: &Shared) {
 
 /// [`adopt`] with [`ADOPT`] held, for the retry, which also reads the journal under it.
 fn adopt_locked(h: &Shared) -> bool {
-    if h.current_app.lock().unwrap().is_some() {
+    if h.current_app.lock().unwrap().is_some() || !locked(&LIVE).is_empty() {
         return false;
     }
     let journal = match store(&h.directory).journal() {
@@ -662,10 +672,28 @@ fn retrier(host: &Weak<Host>) {
             .directory
             .join(game_settings::FOLDER)
             .join(game_settings::JOURNAL_FILE);
-        if journal.exists() && !nobody_signed_in() {
-            retry(&h);
-        }
-        let needs_retry = journal.exists() || !locked(&PENDING).is_empty();
+        let has_swaps = if journal.exists() {
+            if !nobody_signed_in() {
+                if let Ok(_transition) = h.launch_transition.try_lock() {
+                    let left = retry(&h);
+                    drop(_transition);
+                    left || store(&h.directory)
+                        .journal()
+                        .map_or(true, |j| !j.swaps.is_empty())
+                } else {
+                    // A launch is in progress; retry on the next tick instead of adopting
+                    // or racing recovery while `launch_transition` is held.
+                    true
+                }
+            } else {
+                store(&h.directory)
+                    .journal()
+                    .map_or(true, |j| !j.swaps.is_empty())
+            }
+        } else {
+            false
+        };
+        let needs_retry = has_swaps || !locked(&PENDING).is_empty();
         let stopped = h.stop.load(std::sync::atomic::Ordering::Acquire);
         drop(h);
         if stopped {
@@ -712,9 +740,13 @@ pub fn release(h: &Shared, id: &str) -> anyhow::Result<Report> {
     if locked(&ADOPTED).remove(id) {
         locked(&RELEASED).insert(id.to_owned());
     }
-    if let Some(app) = h.current_app.lock().unwrap().as_mut() {
-        app.released_settings(id);
-    }
+    // Take the swap out under the lock, drop it after the lock goes: its drop
+    // touches the journal locks, which no caller should hold across it.
+    let swap = match h.current_app.lock().unwrap().as_mut() {
+        Some(app) => app.released_settings(id),
+        None => None,
+    };
+    drop(swap);
     log_finished("(put back from the console)", &report);
     retry_locked(h);
     Ok(report)

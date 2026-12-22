@@ -13,13 +13,12 @@
     <string name="invite_connecting_hint">Việc này có thể mất đến một phút.</string>
     <string name="invite_accepted_title">Đã nhận lời mời</string>
     <string name="invite_accepted">%1$s đã có trong danh sách của bạn. Hãy tham gia trò chơi ai đó đang chơi ở đó; họ sẽ cho bạn vào.</string>
-    <string name="invite_make_failed">Không thể tạo lời mời: %1$s</string>
     <string name="invite_title">Mời bạn bè qua internet</string>
-    <string name="invite_making">Đang tạo lời mời…</string>
     <string name="invite_made">Hãy gửi lời mời này cho một người. Nó ghép đôi Nightjar của họ với tư cách khách một lần và có hiệu lực trong một ngày.</string>
     <string name="invite_copy">Sao chép lời mời</string>
     <string name="invite_copied">Đã sao chép lời mời</string>
     <string name="invite_share_text">Tham gia trò chơi của mình bằng Nightjar: mở liên kết này trong Nightjar, hoặc sao chép rồi dán vào “Thêm PC”.\n%1$s</string>
     <string name="invite_share">Chia sẻ lời mời</string>
     <string name="invite_this_pc">PC</string>
+    <string name="invite_make_failed_generic">Không thể tạo lời mời. Hãy kiểm tra PC đang bật và trực tuyến, rồi thử lại.</string>
 </resources>

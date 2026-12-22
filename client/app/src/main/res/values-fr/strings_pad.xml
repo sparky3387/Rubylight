@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">Suivre l\'opacité de la zone</string>
     <string name="pad_zone_indicator_match_value">Identique (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">Opacité du stick</string>
+    <string name="pad_preset_overwrite">Remplacer</string>
+    <string name="pad_preset_overwrite_title">Remplacer le préréglage</string>
+    <string name="pad_preset_overwrite_confirm">Remplacer « %1$s » par la disposition actuelle ? La version précédente reste dans l\'historique.</string>
+    <string name="pad_preset_overwrite_exists">Un préréglage nommé « %1$s » existe déjà. Le remplacer par la disposition actuelle ? La version précédente reste dans l\'historique.</string>
+    <string name="pad_preset_save_as_new">Enregistrer comme nouveau</string>
+    <string name="pad_preset_history">Historique (%1$d)</string>
+    <string name="pad_preset_history_title">Restaurer une version précédente</string>
+    <string name="pad_preset_history_item">Version %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">Paysage</string>
+    <string name="pad_preset_history_portrait">Portrait</string>
+    <string name="pad_preset_undo_delete">Annuler la suppression de « %1$s »</string>
 </resources>

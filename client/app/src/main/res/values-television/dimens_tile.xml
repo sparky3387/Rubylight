@@ -2,4 +2,6 @@
 <resources>
     <!-- PCs on TV: no column cap. -->
     <dimen name="pcs_max_width">4096dp</dimen>
+    <dimen name="tile_glow">16dp</dimen>
+    <dimen name="tile_glow_back">-16dp</dimen>
 </resources>

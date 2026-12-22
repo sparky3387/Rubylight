@@ -113,7 +113,7 @@ impl Measurements {
                     s.repeats += 1;
                 } else {
                     s.unique += 1;
-                    if last_picture != 0 && picture > last_picture + 1 {
+                    if last_picture != 0 && picture.saturating_sub(last_picture) > 1 {
                         s.skips += picture - last_picture - 1;
                     }
                 }
@@ -167,10 +167,12 @@ impl IdrProbe {
         if self.sent >= self.count || self.pending != 0 || !decoded_any {
             return false;
         }
-        if ((now_us - started_us) as f64) < self.warmup_seconds * 1_000_000.0 {
+        if (now_us.saturating_sub(started_us) as f64) < self.warmup_seconds * 1_000_000.0 {
             return false;
         }
-        if self.sent != 0 && now_us - self.probes[self.sent - 1].request_us < self.interval_us {
+        if self.sent != 0
+            && now_us.saturating_sub(self.probes[self.sent - 1].request_us) < self.interval_us
+        {
             return false;
         }
         self.probes[self.sent].request_us = now_us;
@@ -310,7 +312,7 @@ impl AudioSignal {
     pub fn add(&mut self, samples: &[f32], channels: usize, tone: bool) -> (f64, f64) {
         let (mut minimum, mut maximum) = (f64::INFINITY, 0.0f64);
         let count = samples.len() / channels.max(1);
-        if tone && self.samples >= 48000 * 2 * channels as u64 {
+        if tone && channels > 0 && self.samples >= 48000 * 2 * channels as u64 {
             // Small windows catch inserted silence even across packet boundaries.
             let mut start = 0;
             while start + 120 <= count {
@@ -388,5 +390,24 @@ mod tests {
         assert!(String::from_utf8(out)
             .unwrap()
             .starts_with("IDR_PROBE samples=1 mean_ms=2.000"));
+    }
+
+    #[test]
+    fn probe_and_audio_signal_handle_clock_skew_u32_max_and_zero_channels() {
+        let mut p = IdrProbe::new(1, 500_000, 1.0);
+        // Clock skew backwards must not underflow/panic.
+        assert!(!p.poll(500, 1_000, true));
+
+        let mut m = Measurements::default();
+        m.push(10, 1.0, 1.0, 0.0, 0.0, -1.0, u32::MAX);
+        m.push(10, 1.0, 1.0, 16.0, 16.0, -1.0, u32::MAX);
+        let s = m.steady(0.0, 60);
+        assert_eq!(s.repeats, 1);
+        assert_eq!(s.skips, 0);
+
+        let mut audio = AudioSignal::default();
+        let (min_e, max_e) = audio.add(&[0.5; 240], 0, true);
+        assert!(min_e.is_infinite() && max_e == 0.0);
+        assert_eq!(audio.tone_blocks, 0);
     }
 }

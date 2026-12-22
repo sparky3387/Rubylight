@@ -14,7 +14,12 @@ fn screen(name: &str) -> DisplayMatcher {
 #[test]
 fn profiles_from_6_4_load_and_save_unchanged() {
     let profiles: Profiles = serde_json::from_str(PROFILES_64).unwrap();
-    assert!(profiles.entries.iter().all(|p| p.display_matcher.is_none() && p.resolution_scale_pct.is_none()));
+    assert!(
+        profiles
+            .entries
+            .iter()
+            .all(|p| p.display_matcher.is_none() && p.resolution_scale_pct.is_none())
+    );
     assert_eq!(serde_json::to_string(&profiles).unwrap(), PROFILES_64);
     // One screen, no profile kept for it: the choice is the one 6.4 made.
     let mut on_screen = profiles.clone();
@@ -29,13 +34,27 @@ fn profiles_from_6_4_load_and_save_unchanged() {
 #[test]
 fn the_screen_the_window_is_on_calls_up_its_profile() {
     let mut profiles: Profiles = serde_json::from_str(PROFILES_64).unwrap();
-    let laptop = profiles.create("Laptop panel", serde_json::from_str(r#"{"native_scale":75,"hdr":false}"#).unwrap()).unwrap();
-    let desk = profiles.create("Desk monitor", serde_json::from_str(r#"{"fps":144,"hdr":true}"#).unwrap()).unwrap();
+    let laptop = profiles
+        .create(
+            "Laptop panel",
+            serde_json::from_str(r#"{"native_scale":75,"hdr":false}"#).unwrap(),
+        )
+        .unwrap();
+    let desk = profiles
+        .create(
+            "Desk monitor",
+            serde_json::from_str(r#"{"fps":144,"hdr":true}"#).unwrap(),
+        )
+        .unwrap();
     profiles.keep_for_screen(laptop, Some(&screen("Built-in Retina Display")));
     profiles.keep_for_screen(desk, Some(&screen("DELL U2720Q")));
 
     profiles.screen = Some(screen("built-in retina display"));
-    assert_eq!(profiles.selected(Kind::Mobile), Some(laptop), "ahead of the network choice");
+    assert_eq!(
+        profiles.selected(Kind::Mobile),
+        Some(laptop),
+        "ahead of the network choice"
+    );
     let settings = profiles.settings(&Settings::default(), Kind::Other);
     assert_eq!((settings.native_scale, settings.hdr), (75, false));
 
@@ -66,7 +85,14 @@ fn a_screen_keeps_one_profile_and_deleting_a_profile_frees_its_screen() {
     let dell = screen("DELL U2720Q");
     profiles.keep_for_screen(a, Some(&dell));
     profiles.keep_for_screen(b, Some(&screen("dell u2720q")));
-    assert_eq!(profiles.entries.iter().filter(|p| p.display_matcher.is_some()).count(), 1);
+    assert_eq!(
+        profiles
+            .entries
+            .iter()
+            .filter(|p| p.display_matcher.is_some())
+            .count(),
+        1
+    );
     profiles.screen = Some(dell.clone());
     assert_eq!(profiles.for_screen(), Some(b));
     profiles.keep_for_screen(b, None);
@@ -82,5 +108,11 @@ fn a_profile_with_a_screen_reads_as_7_0_saved_it() {
     let saved = r#"{"entries":[{"id":3,"name":"TV","settings":{},"resolution_scale_pct":75,"display_matcher":{"id":"LG TV SSCR2","name":"LG TV SSCR2"}}]}"#;
     let profiles: Profiles = serde_json::from_str(saved).unwrap();
     assert_eq!(profiles.entries[0].resolution_scale_pct, Some(75));
-    assert_eq!(profiles.entries[0].display_matcher.as_ref().map(|m| m.id.as_str()), Some("LG TV SSCR2"));
+    assert_eq!(
+        profiles.entries[0]
+            .display_matcher
+            .as_ref()
+            .map(|m| m.id.as_str()),
+        Some("LG TV SSCR2")
+    );
 }

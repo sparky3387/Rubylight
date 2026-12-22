@@ -14,7 +14,7 @@ mod text;
 #[cfg(test)]
 use text::columns;
 pub(crate) use text::{Widget, fit};
-use text::{row_text, shown};
+use text::{row_text, shown, wrap2};
 
 /// How long End session and Close game wait for the second press.
 pub const CONFIRM: Duration = Duration::from_secs(5);
@@ -27,14 +27,18 @@ pub const ROW_LINES: usize = MAX_LINES as usize - 4;
 pub mod items {
     pub const AUDIO_NIGHT_MODE: &str = "audio_night_mode";
     pub const AUDIO_HEADPHONE_SURROUND: &str = "audio_headphone_surround";
+    pub const PRIVACY_CURTAIN: &str = "privacy_curtain";
+    pub const SAVE_CLIP: &str = "save_clip";
     /// Built from `native_api::stream_settings::read` with
     /// [`super::Setting::from_radeon`]; its change goes to
     /// `stream_settings::write`.
     pub const ENCODER_FOCUS: &str = "encoder_focus";
     pub const SLEEP_AFTER_IDLE_MINUTES: &str = "sleep_after_idle_minutes";
-    pub const ALL: [&str; 4] = [
+    pub const ALL: [&str; 6] = [
         AUDIO_NIGHT_MODE,
         AUDIO_HEADPHONE_SURROUND,
+        PRIVACY_CURTAIN,
+        SAVE_CLIP,
         ENCODER_FOCUS,
         SLEEP_AFTER_IDLE_MINUTES,
     ];
@@ -57,8 +61,9 @@ macro_rules! strings {
         impl Strings {
             pub const KEYS: &[&str] = &[$(stringify!($field)),*];
 
-            /// Reads every key from `lookup(path)`. Fails on a missing string
-            /// or one the atlas cannot draw: the catalogue must be Latin-1.
+            /// Reads every key from `lookup(path)`. A missing string, or one
+            /// the atlas cannot draw, falls back to its English text: one
+            /// bad translation must not refuse the whole menu.
             pub fn from_lookup(
                 mut lookup: impl FnMut(&str) -> Option<String>,
             ) -> Result<Self, String> {
@@ -105,17 +110,69 @@ strings! {
     on,
     /// "Off"
     off,
-    /// "Enter/A: select  Esc/B: back"
+    /// "A: select  B: back  Chord: close"
     hint,
+    /// "Chord: close  A: select  B: back", shown on the first open only.
+    hint_first,
+    /// "Confirm expired - press again"
+    confirm_expired,
+    /// "Not paired - re-pair in console"
+    fail_not_paired,
+    /// "That row is not in this menu"
+    fail_no_row,
+    /// "PC commands off for this device"
+    fail_command_permission,
+    /// "Command changed - reopen menu"
+    fail_command_changed,
+    /// "Command did not start - retry"
+    fail_command_start,
+    /// "Graphics settings not in menu"
+    fail_graphics_unavailable,
+}
+
+/// The English text a string falls back to when the catalogue has none the
+/// atlas can draw: one bad translation must not refuse the whole menu.
+fn fallback_for(key: &str) -> &'static str {
+    match key {
+        "title" => "Host menu",
+        "back_to_game" => "Back to game",
+        "radeon" => "Radeon settings",
+        "restore_radeon" => "Restore Radeon settings",
+        "back" => "Back",
+        "profile" => "Profile: ",
+        "disconnect" => "Disconnect (game keeps running)",
+        "end_session" => "End session",
+        "close_game" => "Quit game",
+        "run" => "Run",
+        "next_stream" => "Applies from the next stream",
+        "confirm" => "Press again within 5 s to confirm",
+        "working" => "Working...",
+        "failed" => "Failed: ",
+        "needs_host_control" => "Needs host control",
+        "on" => "On",
+        "off" => "Off",
+        "hint" => "A: select  B: back  Chord: close",
+        "hint_first" => "Chord: close  A: select  B: back",
+        "confirm_expired" => "Confirm expired - press again",
+        "fail_not_paired" => "Not paired - re-pair in console",
+        "fail_no_row" => "That row is not in this menu",
+        "fail_command_permission" => "PC commands off for this device",
+        "fail_command_changed" => "Command changed - reopen menu",
+        "fail_command_start" => "Command did not start - retry",
+        "fail_graphics_unavailable" => "Graphics settings not in menu",
+        _ => "Unavailable",
+    }
 }
 
 fn checked(lookup: &mut impl FnMut(&str) -> Option<String>, key: &str) -> Result<String, String> {
     let path = format!("couch_menu/{key}");
-    let text = lookup(&path).ok_or_else(|| format!("couch menu: string {path} is missing"))?;
+    let fallback = || fallback_for(key).to_owned();
+    let Some(text) = lookup(&path) else {
+        return Ok(fallback());
+    };
     if let Some(c) = font::uncovered(&text) {
-        return Err(format!(
-            "couch menu: string {path} has {c:?}, outside Latin-1"
-        ));
+        tracing::warn!(path, char = ?c, "couch menu: string outside Latin-1; using the English text");
+        return Ok(fallback());
     }
     Ok(text)
 }
@@ -150,6 +207,9 @@ pub enum Control {
         range: radeon::Range,
         unit: Option<String>,
     },
+    /// One-shot action row: Accept (or a tap) triggers it with `Value::Bool(true)`,
+    /// while Left and Right do nothing. The string is optional right-aligned status text.
+    Action(String),
     /// Shown, never changed: a value of a shape this version does not know.
     Text(String),
 }
@@ -338,6 +398,8 @@ pub(crate) struct Line {
 pub struct Menu {
     strings: Strings,
     state: State,
+    /// How often the menu opened, so the first open can show its hint.
+    opens: u32,
 }
 
 /// Page, focus, the pending confirm, the running action and the last failure.
@@ -346,6 +408,12 @@ struct State {
     page: Page,
     focus: Option<RowId>,
     confirm: Option<(RowId, Instant)>,
+    /// A confirm window just expired: the message says to press again.
+    confirm_expired: bool,
+    /// The first open's hint footer, until the next navigation.
+    first_hint: bool,
+    /// The relative-mouse cursor's stream position (`0..=1` per axis).
+    hover: Option<(f32, f32)>,
     busy: Option<RowId>,
     error: Option<String>,
 }
@@ -355,14 +423,57 @@ impl Menu {
         Self {
             strings,
             state: State::default(),
+            opens: 0,
         }
     }
     pub fn strings(&self) -> &Strings {
         &self.strings
     }
+    /// Replace the strings (a locale change mid-stream), keeping the page.
+    pub fn set_strings(&mut self, strings: Strings) {
+        self.strings = strings;
+    }
+    /// The relative-mouse cursor's stream position, if the menu has one.
+    pub(crate) fn hover(&self) -> Option<(f32, f32)> {
+        self.state.hover
+    }
+    /// Whether the status banner is showing an armed or expired confirmation prompt.
+    pub(crate) fn is_confirm_banner(&self) -> bool {
+        self.state.error.is_none() && (self.state.confirm.is_some() || self.state.confirm_expired)
+    }
     /// Back to the main page with nothing pending, as on open and close.
     pub fn reset(&mut self) {
         self.state = State::default();
+    }
+    /// [`Menu::reset`] for an open: the first open shows the chord hint.
+    pub fn reset_open(&mut self) {
+        let first_hint = self.opens == 0;
+        self.opens = self.opens.saturating_add(1);
+        self.state = State {
+            first_hint,
+            ..State::default()
+        };
+    }
+    /// A cheap digest of what a page would draw, so the worker can skip
+    /// rendering a page that did not change.
+    pub fn lines_digest(&self, snap: &Snapshot, layout: &Layout) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        layout.target.hash(&mut hasher);
+        format!("{:?}", layout.font).hash(&mut hasher);
+        layout.scale.hash(&mut hasher);
+        self.state
+            .hover
+            .map(|(x, y)| (x.to_bits(), y.to_bits()))
+            .hash(&mut hasher);
+        self.is_confirm_banner().hash(&mut hasher);
+        for line in self.lines(snap) {
+            line.text.hash(&mut hasher);
+            format!("{:?}", line.style).hash(&mut hasher);
+            format!("{:?}", line.widget).hash(&mut hasher);
+            line.value.hash(&mut hasher);
+        }
+        hasher.finish()
     }
     /// An action is running.
     pub fn busy(&self) -> bool {
@@ -377,7 +488,30 @@ impl Menu {
         layout: &Layout,
     ) -> Option<Action> {
         self.tick(now);
+        if matches!(nav, Nav::Opened) {
+            let first_hint = self.opens == 0;
+            self.opens = self.opens.saturating_add(1);
+            self.state = State {
+                first_hint,
+                ..State::default()
+            };
+            return None;
+        }
+        if matches!(nav, Nav::Closed) {
+            self.state = State::default();
+            return None;
+        }
+        // While an action runs, navigation pressed after it started is
+        // stale by the time it could run: drop it, Back included (a
+        // running CloseGame cannot be cancelled). The chord close still
+        // works: the filter closes the shared state directly.
+        if self.state.busy.is_some() && !matches!(nav, Nav::Hover { .. }) {
+            return None;
+        }
         let state = &mut self.state;
+        if !matches!(nav, Nav::Hover { .. }) {
+            state.first_hint = false;
+        }
         if state.page == Page::Radeon && snap.radeon.is_none() {
             state.page = Page::Main;
             state.focus = Some(RowId::Radeon);
@@ -386,9 +520,10 @@ impl Menu {
         let focus = state.focus_index(&rows);
         let mut index = focus;
         let action = match nav {
-            Nav::Opened | Nav::Closed => {
-                *state = State::default();
-                return None;
+            Nav::Opened | Nav::Closed => unreachable!("handled above"),
+            Nav::Hover { x, y } => {
+                state.hover = Some((x, y));
+                None
             }
             Nav::Up => {
                 index = (focus + rows.len() - 1) % rows.len();
@@ -396,6 +531,22 @@ impl Menu {
             }
             Nav::Down => {
                 index = (focus + 1) % rows.len();
+                None
+            }
+            Nav::PageUp => {
+                index = focus.saturating_sub(ROW_LINES);
+                None
+            }
+            Nav::PageDown => {
+                index = (focus + ROW_LINES).min(rows.len() - 1);
+                None
+            }
+            Nav::Home => {
+                index = 0;
+                None
+            }
+            Nav::End => {
+                index = rows.len() - 1;
                 None
             }
             Nav::Left => state.step(&rows[focus], -1, snap),
@@ -420,10 +571,15 @@ impl Menu {
                         Some(row) => {
                             index = row;
                             if row != focus {
+                                // A first tap on a row only focuses it; a
+                                // tap on the focused row activates it.
                                 state.confirm = None;
+                                state.confirm_expired = false;
                                 state.focus = Some(rows[row].id.clone());
+                                None
+                            } else {
+                                state.accept(&rows[row], now, snap)
                             }
-                            state.accept(&rows[row], now, snap)
                         }
                         None => None,
                     },
@@ -433,6 +589,7 @@ impl Menu {
         if index != focus && !matches!(nav, Nav::Point { .. }) {
             state.focus = Some(rows[index].id.clone());
             state.confirm = None;
+            state.confirm_expired = false;
         }
         if let Some(action) = &action
             && *action != Action::Close
@@ -448,12 +605,14 @@ impl Menu {
         self.state.busy = None;
         self.state.error = result.err();
     }
-    /// Expires a confirm that waited [`CONFIRM`]. `true` if the page changed.
+    /// Expires a confirm that waited [`CONFIRM`], saying so on the page.
+    /// `true` if the page changed.
     pub fn tick(&mut self, now: Instant) -> bool {
         if let Some((_, armed)) = &self.state.confirm
             && now >= *armed + CONFIRM
         {
             self.state.confirm = None;
+            self.state.confirm_expired = true;
             return true;
         }
         false
@@ -515,7 +674,7 @@ impl State {
                     .min(range.max);
                 (next != *value).then_some(Value::Integer(next))?
             }
-            Control::Text(_) => return None,
+            Control::Action(_) | Control::Text(_) => return None,
         };
         change(row, setting, value, snap)
     }
@@ -534,11 +693,13 @@ impl State {
                         .value
                         .clone(),
                 ),
-                Control::Integer { value, range, .. } => Value::Integer(if *value >= range.max {
-                    range.min
-                } else {
-                    value.saturating_add(range.step.max(1)).min(range.max)
-                }),
+                // Accept saturates at the top, like Right: it never wraps
+                // to the bottom and surprises with the minimum.
+                Control::Integer { value, range, .. } if *value >= range.max => return None,
+                Control::Integer { value, range, .. } => {
+                    Value::Integer(value.saturating_add(range.step.max(1)).min(range.max))
+                }
+                Control::Action(_) => Value::Bool(true),
                 Control::Text(_) => return None,
             };
             return change(row, setting, value, snap);
@@ -559,14 +720,21 @@ impl State {
                 };
                 None
             }
-            RowId::Disconnect => Some(Action::Disconnect),
-            RowId::End | RowId::CloseGame | RowId::Command(_) => {
+            RowId::Disconnect
+            | RowId::End
+            | RowId::CloseGame
+            | RowId::Command(_)
+            | RowId::Restore => {
                 if let Some((id, armed)) = &self.confirm
                     && *id == row.id
                     && now < *armed + CONFIRM
                 {
                     return Some(match row.id {
+                        RowId::Disconnect => Action::Disconnect,
                         RowId::End => Action::EndSession,
+                        RowId::Restore => Action::RestoreRadeon {
+                            gpu: snap.radeon.as_ref()?.gpu,
+                        },
                         RowId::Command(index) => Action::RunCommand {
                             index,
                             name: row.label.to_owned(),
@@ -575,11 +743,9 @@ impl State {
                     });
                 }
                 self.confirm = Some((row.id.clone(), now));
+                self.confirm_expired = false;
                 None
             }
-            RowId::Restore => Some(Action::RestoreRadeon {
-                gpu: snap.radeon.as_ref()?.gpu,
-            }),
             RowId::Preset | RowId::Item(_) | RowId::RadeonSetting(_) => None,
         }
     }
@@ -694,7 +860,11 @@ fn lines(s: &Strings, state: &State, snap: &Snapshot, rows: &[Row]) -> Vec<Line>
             match row.setting {
                 Some(setting) => {
                     let value = shown(s, &setting.control);
-                    if index == focus && row.locked.is_none() && !value.is_empty() {
+                    if index == focus
+                        && row.locked.is_none()
+                        && !value.is_empty()
+                        && !matches!(setting.control, Control::Action(_) | Control::Text(_))
+                    {
                         format!("< {value} >")
                     } else {
                         value
@@ -730,24 +900,45 @@ fn lines(s: &Strings, state: &State, snap: &Snapshot, rows: &[Row]) -> Vec<Line>
             focus_end = body.len();
         }
     }
-    let start = focus_end.saturating_sub(ROW_LINES);
-    let message = if let Some(error) = &state.error {
-        line(&format!("{}{error}", s.failed), Style::Error)
+    // The message area: a failure wraps to two lines, and a focused PC
+    // command shows its full name there (its row label may be cut).
+    let messages: Vec<Line> = if let Some(error) = &state.error {
+        wrap2(&format!("{}{error}", s.failed), COLUMNS as usize)
+            .iter()
+            .map(|text| line(text, Style::Error))
+            .collect()
     } else if state
         .confirm
         .as_ref()
         .is_some_and(|(id, _)| *id == rows[focus].id)
     {
-        line(&s.confirm, Style::Message)
+        vec![line(&s.confirm, Style::Message)]
+    } else if state.confirm_expired {
+        vec![line(&s.confirm_expired, Style::Message)]
     } else if let Some(reason) = rows[focus].locked {
-        line(reason, Style::Message)
+        wrap2(reason, COLUMNS as usize)
+            .iter()
+            .map(|text| line(text, Style::Message))
+            .collect()
+    } else if matches!(rows[focus].id, RowId::Command(_)) {
+        wrap2(rows[focus].label, COLUMNS as usize)
+            .iter()
+            .map(|text| line(text, Style::Message))
+            .collect()
     } else {
-        line("", Style::Message)
+        vec![line("", Style::Message)]
     };
+    let usable = ROW_LINES.saturating_sub(messages.len() - 1);
+    let start = focus_end.saturating_sub(usable);
     let mut lines = vec![line(title, Style::Title), line(&info, Style::Info)];
-    lines.extend(body.into_iter().skip(start).take(ROW_LINES));
-    lines.push(message);
-    lines.push(line(&s.hint, Style::Hint));
+    lines.extend(body.into_iter().skip(start).take(usable));
+    lines.extend(messages);
+    let hint = if state.first_hint {
+        &s.hint_first
+    } else {
+        &s.hint
+    };
+    lines.push(line(hint, Style::Hint));
     lines
 }
 

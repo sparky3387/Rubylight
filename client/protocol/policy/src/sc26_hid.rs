@@ -16,11 +16,10 @@ use rubylight_protocol::steam_controller::{
     self as sc, LI_CCAP_GRIP_SENSE, LI_CCAP_SC26_BUTTONS, LI_CCAP_STEAM_ATTRIBUTES,
     LI_CCAP_STEAM_HAPTIC, LI_CCAP_STEAM_SETTINGS, LI_CCAP_STICK_TOUCH, LI_CTYPE_STEAM,
     LI_SCATTR_BOARD_REVISION, LI_SCATTR_BOOTLOADER_BUILD_TIME, LI_SCATTR_BUILD_ID,
-    LI_SCATTR_CAPABILITIES, LI_SCATTR_DONGLE_FW_BUILD_TIME, LI_SCATTR_FIRMWARE_BUILD_TIME,
-    LI_SCATTR_RADIO_FW_BUILD_TIME, LI_SCATTR_SERIALS, LI_SCATTR_TRANSPORT_BLE,
-    LI_SCATTR_TRANSPORT_PUCK, LI_SCATTR_TRANSPORT_USB, STEAM_ATTRIBUTES_BYTES,
-    STEAM_HAPTIC_REPORT_MAX, STEAM_SETTINGS_LOAD_DEFAULTS, STEAM_SETTINGS_SET_VALUES,
-    SteamAttributes, SteamHaptic, SteamSettings,
+    LI_SCATTR_CAPABILITIES, LI_SCATTR_FIRMWARE_BUILD_TIME, LI_SCATTR_SERIALS,
+    LI_SCATTR_TRANSPORT_BLE, LI_SCATTR_TRANSPORT_PUCK, LI_SCATTR_TRANSPORT_USB,
+    STEAM_ATTRIBUTES_BYTES, STEAM_HAPTIC_REPORT_MAX, STEAM_SETTINGS_LOAD_DEFAULTS,
+    STEAM_SETTINGS_SET_VALUES, SteamAttributes, SteamHaptic, SteamSettings,
 };
 
 use crate::controller::controller_type;
@@ -867,14 +866,7 @@ pub fn build_link_settings_request(active: bool, imu_enabled: bool) -> [u8; FEAT
         .to_le_bytes();
         build_feature_request(
             CMD_SET_SETTINGS_VALUES,
-            &[
-                SETTING_LIZARD_MODE,
-                0,
-                0,
-                SETTING_IMU_MODE,
-                imu[0],
-                imu[1],
-            ],
+            &[SETTING_LIZARD_MODE, 0, 0, SETTING_IMU_MODE, imu[0], imu[1]],
         )
     } else {
         build_feature_request(
@@ -1042,18 +1034,6 @@ impl AttributesBuilder {
             self.attrs.valid_mask |= LI_SCATTR_SERIALS;
         }
         self.attrs.valid_mask != 0
-    }
-
-    pub fn with_radio_firmware_build_time(&mut self, build_time: u32) -> &mut Self {
-        self.attrs.radio_firmware_build_time = build_time;
-        self.attrs.valid_mask |= LI_SCATTR_RADIO_FW_BUILD_TIME;
-        self
-    }
-
-    pub fn with_dongle_firmware_build_time(&mut self, build_time: u32) -> &mut Self {
-        self.attrs.dongle_firmware_build_time = build_time;
-        self.attrs.valid_mask |= LI_SCATTR_DONGLE_FW_BUILD_TIME;
-        self
     }
 
     pub fn build(&self) -> SteamAttributes {
@@ -1577,7 +1557,10 @@ mod tests {
             &[SETTING_LIZARD_MODE, 0, 0, SETTING_IMU_MODE, 0x18, 0]
         );
         // Active link settings must never disable SETTING_STEAM_WATCHDOG_ENABLE (71).
-        for triple in keepalive[3..3 + usize::from(keepalive[2])].as_chunks::<3>().0 {
+        for triple in keepalive[3..3 + usize::from(keepalive[2])]
+            .as_chunks::<3>()
+            .0
+        {
             assert_ne!(
                 triple[0], SETTING_STEAM_WATCHDOG_ENABLE,
                 "active link settings must not clear firmware watchdog"

@@ -382,8 +382,8 @@ public class HostStreamProfileTest {
     public void everyFieldCanBeCopiedAloneAndFallsThroughWhenUnset() {
         HostStreamProfile full = HostStreamProfile.deserialize("v2;res=1920x1080;refresh=6000;bitrate=20000;" +
                 "scale=150;dpi=175;codec=FORCE_AV1;virtual=true;hdr=true;full_range=true;yuv444=true;vrr=false;" +
-                "upscaling=FSR1;sharpness=60;pacing=balanced;rtx_hdr=true;rtx_video=false;hdr_format=hdr10;host_audio=true;gamepad=steam;" +
-                "sdr10=true;frame_warp=true;osc=false;gyro_fallback=true;touch_mode=2;audio=51");
+                "upscaling=FSR1;sharpness=60;pacing=balanced;rtx_hdr=true;rtx_video=false;hdr_format=hdr10;host_audio=true;mute_audio=false;gamepad=steam;" +
+                "sdr10=true;frame_warp=true;vulkan_render=true;osc=false;gyro_fallback=true;touch_mode=2;audio=51");
         assertEquals(HostStreamProfile.Field.values().length, full.count());
         HostStreamProfile copy = new HostStreamProfile();
         for (HostStreamProfile.Field field : HostStreamProfile.Field.values()) {
@@ -430,6 +430,20 @@ public class HostStreamProfileTest {
         assertEquals(Boolean.TRUE, profile.playHostAudio);
         assertEquals("steam", profile.emulatedController);
         assertFalse(profile.clearVideoCrashFields());
+    }
+
+    @Test
+    public void muteOverrideCanUndoInheritedMuteWithoutChangingHostPlayback() {
+        PreferenceConfiguration config = new PreferenceConfiguration();
+        config.muteAudio = true;
+        config.playHostAudio = true;
+        HostStreamProfile own = HostStreamProfile.deserialize("v2;mute_audio=false");
+        assertEquals("v2;mute_audio=false", own.serialize());
+        own.applyTo(config);
+        assertFalse(config.muteAudio);
+        assertTrue(config.playHostAudio);
+        own.keepOnlyDifferencesFrom(config);
+        assertTrue(own.isEmpty());
     }
 
     @Test
@@ -539,5 +553,69 @@ public class HostStreamProfileTest {
 
         assertThrows(IllegalArgumentException.class, () -> HostStreamProfile.deserialize("v2;audio=99"));
         assertThrows(IllegalArgumentException.class, () -> HostStreamProfile.deserialize("v2;touch_mode=9"));
+    }
+
+    @Test
+    public void vulkanRenderOverridesRoundTripApplyPruneAndClearOnCrashReset() {
+        HostStreamProfile own = new HostStreamProfile();
+        assertNull(own.vulkanRender);
+        assertFalse(own.has(HostStreamProfile.Field.VULKAN_RENDER));
+
+        own.vulkanRender = true;
+        assertFalse(own.isEmpty());
+        assertTrue(own.has(HostStreamProfile.Field.VULKAN_RENDER));
+        assertEquals(1, own.count());
+        assertEquals("v2;vulkan_render=true", own.serialize());
+
+        HostStreamProfile restored = HostStreamProfile.deserialize(own.serialize());
+        assertEquals(Boolean.TRUE, restored.vulkanRender);
+
+        // Overrides global off -> on.
+        PreferenceConfiguration config = new PreferenceConfiguration();
+        config.vulkanRender = false;
+        restored.applyTo(config);
+        assertTrue(config.vulkanRender);
+
+        // Explicit false overrides global on -> off.
+        HostStreamProfile off = HostStreamProfile.deserialize("v2;vulkan_render=false");
+        assertEquals("v2;vulkan_render=false", off.serialize());
+        off.applyTo(config);
+        assertFalse(config.vulkanRender);
+
+        // Unset (null) inherits global setting untouched.
+        config.vulkanRender = true;
+        new HostStreamProfile().applyTo(config);
+        assertTrue(config.vulkanRender);
+
+        // take() copies both set and unset states.
+        HostStreamProfile taken = new HostStreamProfile();
+        taken.take(HostStreamProfile.Field.VULKAN_RENDER, restored);
+        assertEquals(Boolean.TRUE, taken.vulkanRender);
+        taken.take(HostStreamProfile.Field.VULKAN_RENDER, new HostStreamProfile());
+        assertNull(taken.vulkanRender);
+
+        // keepOnlyDifferencesFrom prunes matching global values and keeps differing ones.
+        PreferenceConfiguration global = new PreferenceConfiguration();
+        global.vulkanRender = false;
+        HostStreamProfile diff = HostStreamProfile.deserialize("v2;vulkan_render=true");
+        diff.keepOnlyDifferencesFrom(global);
+        assertEquals(Boolean.TRUE, diff.vulkanRender);
+        global.vulkanRender = true;
+        diff.keepOnlyDifferencesFrom(global);
+        assertNull(diff.vulkanRender);
+        assertTrue(diff.isEmpty());
+
+        // Invalid boolean is rejected strictly and skipped leniently.
+        assertThrows(IllegalArgumentException.class, () -> HostStreamProfile.deserialize("v2;vulkan_render=yes"));
+        HostStreamProfile lenient = HostStreamProfile.deserializeLenient("v2;bitrate=30000;vulkan_render=yes");
+        assertEquals(Integer.valueOf(30000), lenient.bitrate);
+        assertNull(lenient.vulkanRender);
+
+        // Crash reset clears vulkan_render while preserving non-video overrides.
+        HostStreamProfile crash = HostStreamProfile.deserialize("v2;vulkan_render=true;host_audio=true");
+        assertTrue(crash.clearVideoCrashFields());
+        assertNull(crash.vulkanRender);
+        assertEquals(Boolean.TRUE, crash.playHostAudio);
+        assertFalse(crash.clearVideoCrashFields());
     }
 }

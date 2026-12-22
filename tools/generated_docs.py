@@ -6,8 +6,9 @@ python tools/generated_docs.py install    # register the merge driver in this cl
 python tools/generated_docs.py merge %O %A %B %P   # the merge driver git calls
 
 Host settings live in rust/core/config/settings.toml (parsed with stdlib tomllib). From that
-single source of truth this tool generates the Rust config catalog, retired tables, fallback
-console tables, web console schema modules, and the All settings tables in docs/configuration.md.
+single source of truth this tool generates the Rust config catalog, retired tables, web console
+schema modules, and the All settings tables in docs/configuration.md. It also verifies Nightjar
+settings, Nightjar design tokens, device tables, and website CSS tokens.
 
 Two branches that both change what a generated file or table is made from conflict in the
 generated output, never in what it is made from. The merge driver (.gitattributes:
@@ -24,6 +25,9 @@ SETTINGS_TOML = 'rust/core/config/settings.toml'
 HOST_SETTINGS_INPUTS = (SETTINGS_TOML, 'tools/generated_docs.py')
 NIGHTJAR_SETTINGS_TOML = 'client/protocol/policy/settings.toml'
 NIGHTJAR_SETTINGS_INPUTS = (NIGHTJAR_SETTINGS_TOML, 'client/scripts/generate-settings.py')
+NIGHTJAR_DESIGN_TOKENS_INPUTS = ('client/design/tokens.json', 'client/site/assets/nightjar.svg',
+                                 'client/scripts/gen_design_tokens.py')
+SITE_TOKENS_INPUTS = ('rust/web/src/styles/tokens.css', 'tools/sync_site_tokens.py')
 SETTINGS_MARKERS = ('<!-- BEGIN GENERATED SETTINGS -->', '<!-- END GENERATED SETTINGS -->')
 
 
@@ -40,10 +44,46 @@ class Doc:
 
 # ---------- Host settings catalog loader & helpers ----------
 
+def validate_docs_sections(cat):
+    """Ensure every setting in settings.toml is accounted for in docs.sections or docs.outside_console."""
+    by_key = cat['_by_key']
+    docs = cat['docs']
+    section_keys = []
+    for sec in docs['sections']:
+        for key in sec['keys']:
+            if key not in by_key:
+                raise ValueError(f'Unknown key {key!r} in docs.sections ({sec["heading"]})')
+            section_keys.append(key)
+    dup_sections = sorted({k for k in section_keys if section_keys.count(k) > 1})
+    if dup_sections:
+        raise ValueError(f'Duplicate keys in docs.sections: {dup_sections}')
+
+    outside_keys = list(docs.get('outside_console', []))
+    for key in outside_keys:
+        if key not in by_key:
+            raise ValueError(f'Unknown key {key!r} in docs.outside_console')
+        if by_key[key].get('part') != 'outside_console':
+            raise ValueError(f'Key {key!r} in docs.outside_console must have part = "outside_console"')
+    dup_outside = sorted({k for k in outside_keys if outside_keys.count(k) > 1})
+    if dup_outside:
+        raise ValueError(f'Duplicate keys in docs.outside_console: {dup_outside}')
+
+    overlap = sorted(set(section_keys) & set(outside_keys))
+    if overlap:
+        raise ValueError(f'Keys listed in both docs.sections and docs.outside_console: {overlap}')
+
+    missing = sorted(set(by_key) - set(section_keys) - set(outside_keys))
+    if missing:
+        raise ValueError(
+            f'Settings missing from docs.sections and docs.outside_console in {SETTINGS_TOML}: {missing}'
+        )
+
+
 def load_catalog(root=ROOT):
     data = tomllib.loads((root / SETTINGS_TOML).read_text(encoding='utf-8'))
     by_key = {entry['key']: entry for entry in data['setting']}
     data['_by_key'] = by_key
+    validate_docs_sections(data)
     return data
 
 
@@ -213,6 +253,22 @@ def render_rust_catalog(cat, _existing):
         '',
         '/// Validate changed settings before saving (`Config::update_with`).',
         'pub(super) fn validate_changed(next: &Config, changed: &dyn Fn(&str) -> bool) -> Result<()> {',
+        '    let check_choice = |key: &str, choices: &[&str]| -> Result<()> {',
+        '        if changed(key) && !choices.contains(&unquote(next.values[key].trim())) {',
+        '            let choices = choices.join(", ");',
+        '            bail!("{key} must be one of {choices}");',
+        '        }',
+        '        Ok(())',
+        '    };',
+        '    let check_tristate = |key: &str| -> Result<()> {',
+        '        if changed(key) {',
+        '            let value = unquote(next.values[key].trim());',
+        '            if value != "auto" && parse_boolean(value).is_none() {',
+        '                bail!("{key} must be auto, enabled or disabled");',
+        '            }',
+        '        }',
+        '        Ok(())',
+        '    };',
     ])
     for entry in cat['setting']:
         v = entry.get('validate')
@@ -234,6 +290,25 @@ def render_rust_catalog(cat, _existing):
                 f'        bail!({rs_str(v["error"])});',
                 '    }',
             ])
+        elif kind == 'select':
+            # Accept exactly the choices and legacy spellings the console can display.
+            choices = [o['value'] for o in entry['control']['options']]
+            aliases = (cat['web']['shared_aliases'][entry['aliases_ref']]
+                       if 'aliases_ref' in entry else entry.get('aliases', {}))
+            choices.extend(aliases.get('spellings', {}))
+            literals = ', '.join(map(rs_str, choices))
+            line = f'    check_choice({rs_str(key)}, &[{literals}])?;'
+            if len(line) <= 100 and len(rs_str(key)) + len(literals) + 5 <= 60:
+                lines.append(line)
+            elif len(literals) <= 60:
+                lines.extend(['    check_choice(', f'        {rs_str(key)},',
+                              f'        &[{literals}],', '    )?;'])
+            else:
+                lines.extend(['    check_choice(', f'        {rs_str(key)},', '        &['])
+                lines.extend(f'            {rs_str(choice)},' for choice in choices)
+                lines.extend(['        ],', '    )?;'])
+        elif kind == 'tristate':
+            lines.append(f'    check_tristate({rs_str(key)})?;')
         elif kind == 'max_stream_resolution':
             lines.extend([
                 '    if changed(MAX_STREAM_RESOLUTION) {',
@@ -461,7 +536,7 @@ def render_rust_retired(cat, _existing):
     lines.extend([
         '];',
         '',
-        '/// Prefixes of removed Quick Sync and software encoders.',
+        '/// Prefixes of retired FFmpeg-only Quick Sync and software encoder knobs.',
         'pub const REMOVED_PREFIXES: &[&str] = &['
         + ', '.join(rs_str(p) for p in ret['removed_prefixes']) + '];',
         '',
@@ -470,6 +545,14 @@ def render_rust_retired(cat, _existing):
     ])
     for k in ret['folded']:
         lines.append(f'    {rs_str(k)},')
+    lines.extend([
+        '];',
+        '',
+        '/// Minimum QP keys and their old defaults when the retired switch was on.',
+        'pub const MIN_QP: &[(&str, i64)] = &[',
+    ])
+    for item in ret['min_qp']:
+        lines.append(f'    ({rs_str(item["key"])}, {item["default"]}),')
     lines.extend([
         '];',
         '',
@@ -546,7 +629,8 @@ def render_web_rules(cat, _existing):
         '  switch (name) {',
         "    case 'amdvce': case 'amdvce_experimental': case 'amdvce_ffmpeg': case 'amdvce_legacy': return 'amf';",
         "    case 'nvenc_experimental': case 'nvenc_legacy': return 'nvenc';",
-        "    case 'amf': case 'nvenc': return name;",
+        "    case 'quicksync': return 'qsv';",
+        "    case 'amf': case 'nvenc': case 'qsv': return name;",
         "    default: return 'auto';",
         '  }',
         '}',
@@ -559,6 +643,7 @@ def render_web_rules(cat, _existing):
         '',
         "export const amf = (values: Values): boolean => encoder(values) === 'amf' || automatic(values, 'amf', true);",
         "export const nvenc = (values: Values): boolean => encoder(values) === 'nvenc' || automatic(values, 'nvenc', false);",
+        "export const qsv = (values: Values): boolean => encoder(values) === 'qsv' || automatic(values, 'qsv', false);",
         "export const rtxVideo = (values: Values): boolean => offersEnhancement(values, 'rtx_video');",
         "export const rtxHdr = (values: Values): boolean => offersEnhancement(values, 'rtx_hdr');",
         'export const virtualDisplayOs = (values: Values): boolean => values[VIRTUAL_DISPLAY_OS] !== false;',
@@ -566,6 +651,19 @@ def render_web_rules(cat, _existing):
         '',
         'export function pyrowaveCustomFec(values: Values): boolean {',
         '  return values.pyrowave_critical_fec_percentage != null && Number(values.pyrowave_critical_fec_percentage) !== Number(values.fec_percentage ?? 20);',
+        '}',
+        '',
+        'export function amfUsageCaution(values: Values): string | undefined {',
+        "  switch (read(values, 'amd_usage', 'ultralowlatency')) {",
+        "    case 'lowlatency_high_quality':",
+        "      return 'Compared with Ultra low latency, adds about 0.4 ms more per HEVC frame and 0.9 ms per AV1 frame at 1440p120 (RX 7900 XT).';",
+        "    case 'auto':",
+        '      return "The driver\'s default is its transcoding profile, which leaves the low-latency modes off and queues frames at 4K.";',
+        "    case 'transcoding': case 'lowlatency': case 'high_quality':",
+        "      return 'This profile queues frames at 4K. Ultra low latency is the fastest.';",
+        '    default:',
+        '      return undefined;',
+        '  }',
         '}',
         '',
         'export function rtssReflexCaution(values: Values): string | undefined {',
@@ -887,6 +985,31 @@ DOCS = [
     Doc('rust/web/src/lib/schema/library.gen.ts', inputs=HOST_SETTINGS_INPUTS, render=render_web_part('library', export_launcher_groups=True)),
     Doc('rust/web/src/lib/schema/extensions.gen.ts', inputs=HOST_SETTINGS_INPUTS, render=render_web_part('extensions')),
     Doc('docs/configuration.md', markers=SETTINGS_MARKERS, inputs=HOST_SETTINGS_INPUTS, render=render_config_doc),
+    # Rubylight website design tokens synced from rust/web/src/styles/tokens.css
+    Doc('site/tokens.css', [sys.executable, 'tools/sync_site_tokens.py'], '.',
+        inputs=SITE_TOKENS_INPUTS,
+        check_command=[sys.executable, 'tools/sync_site_tokens.py', '--check']),
+    # Nightjar design tokens generated from client/design/tokens.json
+    Doc('client/app/src/main/res/drawable/ic_home_nightjar.xml',
+        [sys.executable, 'scripts/gen_design_tokens.py'], 'client',
+        inputs=NIGHTJAR_DESIGN_TOKENS_INPUTS,
+        check_command=[sys.executable, 'scripts/gen_design_tokens.py', '--check']),
+    Doc('client/app/src/main/res/values/design_tokens.xml',
+        [sys.executable, 'scripts/gen_design_tokens.py'], 'client',
+        inputs=NIGHTJAR_DESIGN_TOKENS_INPUTS,
+        check_command=[sys.executable, 'scripts/gen_design_tokens.py', '--check']),
+    Doc('client/protocol/desktop-ui/src/ui/design_tokens.rs',
+        [sys.executable, 'scripts/gen_design_tokens.py'], 'client',
+        inputs=NIGHTJAR_DESIGN_TOKENS_INPUTS,
+        check_command=[sys.executable, 'scripts/gen_design_tokens.py', '--check']),
+    Doc('client/protocol/desktop-ui/src/ui/design_tokens/looks.rs',
+        [sys.executable, 'scripts/gen_design_tokens.py'], 'client',
+        inputs=NIGHTJAR_DESIGN_TOKENS_INPUTS,
+        check_command=[sys.executable, 'scripts/gen_design_tokens.py', '--check']),
+    Doc('client/site/assets/design-tokens.css',
+        [sys.executable, 'scripts/gen_design_tokens.py'], 'client',
+        inputs=NIGHTJAR_DESIGN_TOKENS_INPUTS,
+        check_command=[sys.executable, 'scripts/gen_design_tokens.py', '--check']),
 ]
 
 
@@ -937,6 +1060,32 @@ def _is_nightjar_settings_doc(doc):
     return doc.render is None and NIGHTJAR_SETTINGS_TOML in doc.inputs
 
 
+def _is_nightjar_tokens_doc(doc):
+    return doc.render is None and 'client/design/tokens.json' in doc.inputs
+
+
+def _check_nightjar_tokens(root):
+    """Run gen_design_tokens.py --check once and return the set of stale repo-relative paths."""
+    out = subprocess.run(
+        [sys.executable, 'scripts/gen_design_tokens.py', '--check'],
+        cwd=root / 'client',
+        capture_output=True,
+        text=True,
+    )
+    if out.returncode == 0:
+        return set()
+    stale = set()
+    combined = (out.stdout or '') + '\n' + (out.stderr or '')
+    for line in combined.splitlines():
+        m = re.match(r'^\s*stale:\s+(.+?)\s+\(', line)
+        if m:
+            rel = m.group(1).strip().replace('\\', '/')
+            stale.add(f'client/{rel}')
+    if stale:
+        return stale
+    raise RuntimeError(f'gen_design_tokens.py --check failed: {combined.strip()}')
+
+
 def _run_check_command(doc, root):
     program = shutil.which(doc.check_command[0])
     if not program:
@@ -945,7 +1094,7 @@ def _run_check_command(doc, root):
     if out.returncode == 0:
         return False
     combined = (out.stderr or '') + '\n' + (out.stdout or '')
-    if 'out of date' in combined.lower() or 'stale' in combined.lower():
+    if 'out of date' in combined.lower() or 'out of sync' in combined.lower() or 'stale' in combined.lower():
         return True
     raise RuntimeError(f'{" ".join(doc.check_command)} failed for {doc.path}: {combined.strip()}')
 
@@ -960,6 +1109,8 @@ def run_all(check, docs=None, root=ROOT):
         gen = _load_nightjar_gen(root)
         rel_targets = [d.path.removeprefix('client/') for d in nightjar_docs]
         nightjar_stale = {f'client/{p}' for p in gen.run(targets=rel_targets, check=check, root=root / 'client')}
+    nightjar_token_docs = [d for d in targets if _is_nightjar_tokens_doc(d)]
+    nightjar_tokens_stale = _check_nightjar_tokens(root) if (check and nightjar_token_docs) else None
     for doc in targets:
         path = root / doc.path
         if doc.render is not None:
@@ -974,6 +1125,10 @@ def run_all(check, docs=None, root=ROOT):
             continue
         if _is_nightjar_settings_doc(doc):
             if doc.path in nightjar_stale:
+                stale.append(doc.path)
+            continue
+        if check and _is_nightjar_tokens_doc(doc):
+            if doc.path in nightjar_tokens_stale:
                 stale.append(doc.path)
             continue
         if check and doc.check_command is not None:
@@ -1019,9 +1174,13 @@ def conflicts_inside(text, markers):
 
 def merge(base, ours, theirs, name):
     """git's merge driver: 0 and the merged file in ours, or 1 and a conflicted file."""
+    def merge_file(*options):
+        # Git for Windows can invoke the driver without a valid stdin handle.
+        return subprocess.run(['git', 'merge-file', '-p', *options, ours, base, theirs],
+                              stdin=subprocess.DEVNULL, capture_output=True)
+
     doc = next((d for d in DOCS if d.path == name.replace('\\', '/')), None)
-    labels = ['-L', 'ours', '-L', 'base', '-L', 'theirs']
-    marked = subprocess.run(['git', 'merge-file', '-p', *labels, ours, base, theirs], capture_output=True)
+    marked = merge_file('-L', 'ours', '-L', 'base', '-L', 'theirs')
     if marked.returncode < 0 or marked.returncode > 127:
         return 1  # merge-file failed: git keeps this side's file as a conflict
     if marked.returncode == 0:
@@ -1030,7 +1189,9 @@ def merge(base, ours, theirs, name):
     if doc is None or not conflicts_inside(marked.stdout.decode('utf-8', 'replace'), doc.markers):
         pathlib.Path(ours).write_bytes(marked.stdout)
         return 1
-    resolved = subprocess.run(['git', 'merge-file', '-p', '--ours', ours, base, theirs], capture_output=True)
+    resolved = merge_file('--ours')
+    if resolved.returncode:
+        return 1
     pathlib.Path(ours).write_bytes(resolved.stdout)
     print(f'{name}: generated table merged as this side\'s; run `python tools/generated_docs.py` '
           'after the merge to regenerate it from the merged sources.', file=sys.stderr)

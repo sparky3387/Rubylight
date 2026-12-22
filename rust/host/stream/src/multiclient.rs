@@ -19,7 +19,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -130,8 +130,15 @@ pub struct DeviceGuests {
     /// Each guest's controllers in the pool (`controller_sessions::key` of its launch), to
     /// unplug when it may no longer play.
     pads: Mutex<std::collections::BTreeMap<u32, String>>,
+    /// Latest waiter ticket per pending join request id so retried HTTP requests supersede
+    /// abandoned blocking threads instead of racing on `Guests::outcome`.
+    waiters: Mutex<std::collections::HashMap<u32, u64>>,
+    next_waiter: AtomicU64,
     /// Wakes the parked `guests` sweeper thread when sessions, guests, or shutdown change.
     sweep_wake: Arc<SweepWake>,
+    /// Optional callback invoked when a holder must release input immediately (such as physical
+    /// mouse input preempting a guest), waking the control loop instead of waiting for a poll tick.
+    control_wake: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Drop for DeviceGuests {
@@ -277,9 +284,15 @@ pub(crate) fn sweep(h: &Shared) {
             tracing::info!(launch = %launch, "a guest's stream ended");
         }
         // A view-only guest's controllers, or those of a guest that is gone (kicked, revoked,
-        // its time or game over), are unplugged with its stream. A guest that may play and lost
-        // its connection keeps its place, its pads parked like any device's.
-        // Collect pad keys under lock and unplug outside `guests.state` (blocking up to 2 s).
+        // its time or game over), are evicted with its stream. A guest promoted to game owner
+        // via Continue Here keeps its controller key untouched so the new owner's pads are never
+        // unplugged. A guest that may play and lost its connection keeps its place, its pads
+        // parked like any device's.
+        // Collect pad keys under lock and evict outside `guests.state` (blocking up to 2 s).
+        let owner_pad_prefix = game
+            .as_ref()
+            .filter(|(_, owner)| !owner.is_empty())
+            .map(|(_, owner)| format!("{owner}:"));
         let unplug_pads: Vec<(u32, String)> = {
             let mut pads = locked(&guests.pads);
             let unplug: Vec<u32> = gone
@@ -290,7 +303,17 @@ pub(crate) fn sweep(h: &Shared) {
                 .collect();
             unplug
                 .into_iter()
-                .filter_map(|id| pads.remove(&id).map(|key| (id, key)))
+                .filter_map(|id| {
+                    let key = pads.remove(&id)?;
+                    // A guest promoted to the running game's owner keeps its controller session.
+                    if owner_pad_prefix
+                        .as_deref()
+                        .is_some_and(|prefix| key.starts_with(prefix))
+                    {
+                        return None;
+                    }
+                    Some((id, key))
+                })
                 .collect()
         };
         let streaming = state.streaming();
@@ -343,7 +366,7 @@ pub(crate) fn sweep(h: &Shared) {
     }
     follow_local_input(h, !keyboard_mouse.is_empty());
     for (id, key) in unplug_pads {
-        h.controller_sessions.unplug(&key);
+        h.controller_sessions.evict(&key);
         tracing::info!(
             guest = id,
             "a guest's controllers were unplugged with its stream"
@@ -406,6 +429,20 @@ impl DeviceGuests {
     pub(crate) fn sweeper_waker(&self) -> Arc<dyn Fn() + Send + Sync> {
         let wake = self.sweep_wake.clone();
         Arc::new(move || wake.notify())
+    }
+
+    /// Registers an optional callback invoked whenever a holder loses pointer or keyboard/mouse
+    /// ownership so the control loop wakes immediately instead of waiting for its next poll tick.
+    pub fn set_control_wake(&self, wake: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *locked(&self.control_wake) = wake;
+    }
+
+    /// Invokes the registered control-loop wake callback outside any mutex lock.
+    pub fn notify_wake(&self) {
+        let wake = locked(&self.control_wake).clone();
+        if let Some(wake) = wake {
+            wake();
+        }
     }
 
     /// Decides a join before the launch takes the launch lock: it may wait up to
@@ -501,14 +538,51 @@ impl DeviceGuests {
             }
         }
         let _notice = GuestNoticeGuard(notice_id);
+        let my_ticket = self.next_waiter.fetch_add(1, Ordering::AcqRel) + 1;
+        locked(&self.waiters).insert(id, my_ticket);
+        self.answered.notify_all();
+        struct WaiterGuard<'a> {
+            waiters: &'a Mutex<std::collections::HashMap<u32, u64>>,
+            id: u32,
+            ticket: u64,
+        }
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                let mut waiters = locked(self.waiters);
+                if waiters.get(&self.id).copied() == Some(self.ticket) {
+                    waiters.remove(&self.id);
+                }
+            }
+        }
+        let _waiter = WaiterGuard {
+            waiters: &self.waiters,
+            id,
+            ticket: my_ticket,
+        };
         let deadline = Instant::now() + APPROVAL_WAIT + Duration::from_secs(1);
         let mut state = locked(&self.state);
         loop {
+            if locked(&self.waiters).get(&id).copied() != Some(my_ticket) {
+                return Err(Refusal::Unanswered);
+            }
             match state.outcome(id, Instant::now()) {
                 Admission::Waiting { .. } => {}
                 Admission::Granted { id, permission } => {
                     tracing::info!(client = %join.client.name, guest = id, permission = permission.as_str(), "guest let in");
                     return Ok(Gate::Guest { id, permission });
+                }
+                Admission::Refused(Refusal::GameEnded) => {
+                    // Another waiter for the same request id may have already consumed the
+                    // answered entry on approval: honour the live guest instead of 409.
+                    if let Some(guest) = state.get(id).filter(|g| !g.expired(unix_now())) {
+                        tracing::info!(client = %join.client.name, guest = guest.id, permission = guest.permission.as_str(), "guest let in");
+                        return Ok(Gate::Guest {
+                            id: guest.id,
+                            permission: guest.permission,
+                        });
+                    }
+                    tracing::info!(client = %join.client.name, reason = Refusal::GameEnded.message(), "guest join refused");
+                    return Err(Refusal::GameEnded);
                 }
                 Admission::Refused(refusal) => {
                     tracing::info!(client = %join.client.name, reason = refusal.message(), "guest join refused");
@@ -538,6 +612,15 @@ impl DeviceGuests {
                     .map(|(generation, owner)| (generation.as_str(), owner.as_str())),
             );
             let expired = state.expire(now);
+            // If a guest was promoted to the running game's owner (Continue Here), drop its
+            // stale guest pad mapping without unplugging the new owner's controller session.
+            if let Some((_, owner)) = &game
+                && !owner.is_empty()
+            {
+                let prefix = format!("{owner}:");
+                locked(&self.pads)
+                    .retain(|gid, key| state.get(*gid).is_some() || !key.starts_with(&prefix));
+            }
             let live = state.get(id).is_some_and(|g| !g.expired(now));
             (ended, expired, live)
         };
@@ -550,10 +633,10 @@ impl DeviceGuests {
         live
     }
 
-    /// Removes and unplugs any controller slot recorded for guest `id`.
+    /// Removes and evicts any controller slot recorded for guest `id`.
     pub(crate) fn unplug_guest_pad(&self, h: &Host, id: u32) {
         if let Some(key) = locked(&self.pads).remove(&id) {
-            h.controller_sessions.unplug(&key);
+            h.controller_sessions.evict(&key);
         }
     }
 
@@ -686,6 +769,7 @@ impl DeviceGuests {
                 self.releasing.store(true, Ordering::Release);
             }
         }
+        self.notify_wake();
     }
 
     /// Prunes ended sessions from release tracking and restores the lock-free fast path once
@@ -728,7 +812,8 @@ impl DeviceGuests {
             Some(id) => {
                 let mut release = locked(&self.release);
                 let taken = release.remove(&id);
-                if release.is_empty() && !locked(&self.owner_release).pending {
+                let owner = locked(&self.owner_release);
+                if release.is_empty() && !owner.pending {
                     self.releasing.store(false, Ordering::Release);
                 }
                 taken
@@ -958,10 +1043,10 @@ impl DeviceGuests {
             }
             drop(kbm);
             for (id, launch) in removed {
-                self.unplug_guest_pad(h, id);
                 if let Some(launch) = launch {
                     end_stream(h, &launch, Ended::Revoked);
                 }
+                self.unplug_guest_pad(h, id);
             }
             let still_streaming = locked(&self.state).streaming();
             self.streaming.store(still_streaming, Ordering::Release);
@@ -977,3 +1062,30 @@ pub use view::{ActionError, GuestView, View, WaitingView};
 mod regression_tests;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod wake_tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn local_mouse_preemption_invokes_control_wake_immediately() {
+        let guests = DeviceGuests::default();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let wakes_cb = wakes.clone();
+        guests.set_control_wake(Some(Arc::new(move || {
+            wakes_cb.fetch_add(1, Ordering::SeqCst);
+        })));
+
+        // Hand pointer ownership to Guest(7), then trigger physical local mouse input.
+        let _ = locked(&guests.kbm).give(Source::Guest(7), Instant::now());
+        guests.local_input();
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(locked(&guests.release).get(&7), Some(&ReleaseKind::Mouse));
+
+        // Clearing the waker stops further notifications.
+        guests.set_control_wake(None);
+        guests.release_later(Source::Guest(7), ReleaseKind::KeyboardMouse);
+        assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    }
+}

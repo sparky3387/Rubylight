@@ -2,6 +2,7 @@
  * What the game page's header says about a game's stream profile: the settings the saved app
  * carries of its own, as short badges. Nothing is guessed: a badge names a stored value.
  */
+import { gameOverrides } from './game-overrides';
 import type { App } from '../../lib/api';
 import { presets } from '../../lib/stream-presets';
 import { PROFILE_KEY, profileOf, profiles } from './radeon';
@@ -28,6 +29,9 @@ export function studioFacts(app: App): StudioFact[] {
   if (app['capture-window'] === 'window') facts.push({ text: 'Streams its window', tone: 'neutral' });
   const devices = Object.keys(record(app['device-overrides']) ?? {}).length;
   if (devices) facts.push({ text: `${devices} device ${devices === 1 ? 'profile' : 'profiles'}`, tone: 'accent' });
-  if (!facts.length) facts.push({ text: 'Host stream settings', tone: 'neutral' });
+  if (!facts.length) {
+    const overrides = gameOverrides(app);
+    facts.push(overrides.count ? { text: overrides.label, tone: 'accent' } : { text: 'Host stream settings', tone: 'neutral' });
+  }
   return facts;
 }

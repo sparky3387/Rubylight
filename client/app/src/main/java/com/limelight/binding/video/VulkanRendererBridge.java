@@ -25,6 +25,15 @@ public class VulkanRendererBridge {
     /** The output window refused HDR10+, for the rest of the stream; HDR10's static metadata stays. */
     public static final int HDR10_PLUS_REFUSED = 2;
 
+    /** {@link #getColorLutStatusState()}: no 3D LUT resident. */
+    public static final int LUT_STATUS_NONE = 0;
+    /** 3D LUT texture uploaded and bound; pipeline pending first frame. */
+    public static final int LUT_STATUS_UPLOADED = 1;
+    /** 3D LUT texture and graphics pipeline are active on the GPU. */
+    public static final int LUT_STATUS_ACTIVE = 2;
+    /** 3D LUT upload or pipeline creation failed on the GPU. */
+    public static final int LUT_STATUS_FAILED = 3;
+
     interface NativeOps {
         void loadLibrary();
         boolean probe(String customHooksDir, String customDriverDir, String customDriverName);
@@ -88,11 +97,29 @@ public class VulkanRendererBridge {
 
     static volatile NativeOps nativeOps = DEFAULT_NATIVE_OPS;
 
-    private static Boolean supported;
-    private static boolean hdrColorSpaces;
-    private static String unsupportedReason;
-    private static boolean probedWithoutAppContext;
+    private static final class ProbeResult {
+        final boolean supported;
+        final boolean hdrColorSpaces;
+        final String unsupportedReason;
+        final boolean probedWithoutAppContext;
+
+        ProbeResult(boolean supported, boolean hdrColorSpaces, String unsupportedReason,
+                    boolean probedWithoutAppContext) {
+            this.supported = supported;
+            this.hdrColorSpaces = hdrColorSpaces;
+            this.unsupportedReason = unsupportedReason;
+            this.probedWithoutAppContext = probedWithoutAppContext;
+        }
+    }
+
+    // Lock order: PROBE_LOCK -> GpuDriverStore.class -> STATE_LOCK.
+    // STATE_LOCK is a pure leaf lock protecting appContext/probeResult/probeGeneration so
+    // setAppContext() and onCustomDriverChanged() never contend with in-flight GpuDriverStore probes.
+    private static final Object PROBE_LOCK = new Object();
+    private static final Object STATE_LOCK = new Object();
     private static volatile Context appContext;
+    private static volatile ProbeResult probeResult;
+    private static long probeGeneration;
 
     // handle and decoderSurface are used under the gate's lock once the renderer is running
     private final RendererGate gate = new RendererGate();
@@ -111,47 +138,67 @@ public class VulkanRendererBridge {
      * Supplies the application context so the Vulkan video renderer can use the user's selected
      * custom Vulkan driver from {@link GpuDriverStore} when one is configured.
      */
-    public static synchronized void setAppContext(Context context) {
+    public static void setAppContext(Context context) {
         if (context == null) return;
         Context app = context.getApplicationContext();
-        appContext = app != null ? app : context;
-        if (supported != null && probedWithoutAppContext) {
-            supported = null;
-            hdrColorSpaces = false;
-            unsupportedReason = null;
-            probedWithoutAppContext = false;
+        Context resolved = app != null ? app : context;
+        synchronized (STATE_LOCK) {
+            boolean wasNull = appContext == null;
+            appContext = resolved;
+            if (wasNull || (probeResult != null && probeResult.probedWithoutAppContext)) {
+                probeResult = null;
+                probeGeneration++;
+            }
         }
     }
 
-    static synchronized void setAppContextForTest(Context context) {
-        appContext = context;
-        if (context != null && supported != null && probedWithoutAppContext) {
-            supported = null;
-            hdrColorSpaces = false;
-            unsupportedReason = null;
-            probedWithoutAppContext = false;
+    static void setAppContextForTest(Context context) {
+        synchronized (STATE_LOCK) {
+            boolean wasNull = appContext == null;
+            appContext = context;
+            if (context != null && (wasNull || (probeResult != null && probeResult.probedWithoutAppContext))) {
+                probeResult = null;
+                probeGeneration++;
+            }
         }
     }
 
-    static synchronized void onCustomDriverChanged() {
-        supported = null;
-        hdrColorSpaces = false;
-        unsupportedReason = null;
-        probedWithoutAppContext = false;
+    static void onCustomDriverChanged() {
+        synchronized (STATE_LOCK) {
+            probeResult = null;
+            probeGeneration++;
+        }
     }
 
     /**
      * Whether this device can run the renderer. Needs Android 10 for the NDK APIs it uses,
      * plus Vulkan 1.1 with AHardwareBuffer import and YCbCr sampling.
      */
-    public static synchronized boolean isSupported() {
-        if (supported == null) {
+    public static boolean isSupported() {
+        return probe().supported;
+    }
+
+    private static ProbeResult probe() {
+        ProbeResult cached = probeResult;
+        if (cached != null) {
+            return cached;
+        }
+        synchronized (PROBE_LOCK) {
+            cached = probeResult;
+            if (cached != null) {
+                return cached;
+            }
             long startNs = System.nanoTime();
             boolean result = false;
             boolean hdr = false;
             String reason = null;
-            Context ctx = appContext;
-            probedWithoutAppContext = ctx == null;
+            Context ctx;
+            long startGeneration;
+            synchronized (STATE_LOCK) {
+                ctx = appContext;
+                startGeneration = probeGeneration;
+            }
+            boolean withoutAppContext = ctx == null;
             try {
                 nativeOps.loadLibrary();
                 GpuDriverStore.Driver custom = (ctx != null && GpuDriverStore.isSupported())
@@ -188,33 +235,40 @@ public class VulkanRendererBridge {
             } catch (UnsatisfiedLinkError e) {
                 reason = "native library unavailable: " + e.getMessage();
             }
-            hdrColorSpaces = hdr;
-            unsupportedReason = result ? null : reason;
+            String finalReason = result ? null : reason;
             LimeLog.info("Vulkan renderer supported: " + result + " (probe took " +
                     (System.nanoTime() - startNs) / 1000000 + " ms)" +
-                    (result ? ", HDR colour spaces: " + hdrColorSpaces : "") +
-                    (result || unsupportedReason == null ? "" : ", " + unsupportedReason));
-            supported = result;
+                    (result ? ", HDR colour spaces: " + hdr : "") +
+                    (result || finalReason == null ? "" : ", " + finalReason));
+            ProbeResult fresh = new ProbeResult(result, hdr, finalReason, withoutAppContext);
+            synchronized (STATE_LOCK) {
+                if (probeGeneration == startGeneration) {
+                    probeResult = fresh;
+                }
+            }
+            return fresh;
         }
-        return supported;
     }
 
     /**
      * Whether the renderer runs here and its instance has VK_EXT_swapchain_colorspace: it then shows
      * HLG as well as HDR10, through the HDR colour spaces (Android 15+) or the window dataspace.
      */
-    public static synchronized boolean drawsHlg() {
-        return isSupported() && hdrColorSpaces;
+    public static boolean drawsHlg() {
+        ProbeResult result = probe();
+        return result.supported && result.hdrColorSpaces;
     }
 
     /** Why {@link #isSupported()} is false, or null if it is true or not yet known. */
-    public static synchronized String getUnsupportedReason() {
-        return unsupportedReason;
+    public static String getUnsupportedReason() {
+        ProbeResult cached = probeResult;
+        return cached != null ? cached.unsupportedReason : null;
     }
 
     /** The native layer's last error text, or null; for the reason a start failed. */
-    public static synchronized String getLastError() {
-        return supported == null || !supported ? null : nativeOps.lastError();
+    public static String getLastError() {
+        ProbeResult cached = probeResult;
+        return cached == null || !cached.supported ? null : nativeOps.lastError();
     }
 
     /**
@@ -229,8 +283,7 @@ public class VulkanRendererBridge {
      * @param traceDirectory where frame pacing traces are written when switched on with
      *                       {@code adb shell setprop debug.moonlight.pacer_trace 1}, or null
      * @param hlg the stream's HDR is HLG rather than PQ
-     * @param frontBuffer draw into a front buffer the display reads directly, timed to each scan,
-     *                    where the device has one
+     * @param frontBuffer draw directly into a shared image on arrival where supported (may tear)
      * @param frameWarpApi MoonBridge.frameWarpApi(): draw Frame Warp with the table at this address, or 0 not to
      */
     public static VulkanRendererBridge create(Surface output, int streamWidth, int streamHeight, int streamFps,
@@ -410,6 +463,21 @@ public class VulkanRendererBridge {
     }
 
     /**
+     * Updates the stream's target frame rate mid-stream (e.g. host 0x553C rate change) so the
+     * native Vulkan pacer recalculates Balanced turn cadence, held multiples, and phase slots.
+     */
+    public void setStreamFrameRateMilliHz(int fpsMilliHz) {
+        if (!gate.enter()) return;
+        try {
+            if (handle != 0) {
+                nativeSetStreamFrameRateMilliHz(handle, fpsMilliHz);
+            }
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /**
      * How long after the display's vsync Choreographer's frame times are
      * ({@link android.view.Display#getAppVsyncOffsetNanos()}), which changes with the display mode
      */
@@ -469,6 +537,20 @@ public class VulkanRendererBridge {
     }
 
     /**
+     * Whether frames are drawn into a front buffer whose GPU driver did not confirm disabling
+     * framebuffer compression after it was requested (e.g. Adreno UBWC stayed active). Known once
+     * the first frame is drawn.
+     */
+    public boolean isFrontBufferCompressionUnconfirmed() {
+        if (!gate.enter()) return false;
+        try {
+            return handle != 0 && nativeIsFrontBufferCompressionUnconfirmed(handle);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /**
      * Whether the PC sends HDR but the surface took neither an HDR format nor the HDR window
      * dataspace, so the picture is tone mapped to SDR. Known once the HDR swapchain is made.
      */
@@ -486,6 +568,98 @@ public class VulkanRendererBridge {
         if (!gate.enter()) return false;
         try {
             return handle != 0 && nativeDrawsFrameWarp(handle);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public boolean setColorLut(int size, float[] domainMin, float[] domainMax, byte[] rgba16f,
+                               boolean forHdr, boolean enabled, long revision) {
+        if (!gate.enter()) return false;
+        try {
+            if (handle == 0) return false;
+            nativeSetColorLut(handle, size, domainMin, domainMax, rgba16f, forHdr, enabled, revision);
+            return true;
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public void setColorLutEnabled(boolean enabled) {
+        if (!gate.enter()) return;
+        try {
+            if (handle != 0) nativeSetColorLutEnabled(handle, enabled);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public boolean clearColorLut(long revision) {
+        if (!gate.enter()) return false;
+        try {
+            if (handle == 0) return false;
+            nativeClearColorLut(handle, revision);
+            return true;
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /**
+     * Instant atomic packed {@code (revision << 2) | (state & 3)} status read (never blocks),
+     * or {@code -1L} if the native presenter handle is closed.
+     */
+    public long getColorLutStatusPacked() {
+        if (!gate.enter()) return -1L;
+        try {
+            return handle != 0 ? nativeColorLutStatusPacked(handle) : -1L;
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public long getColorLutStatusRevision() {
+        if (!gate.enter()) return 0;
+        try {
+            return handle != 0 ? nativeColorLutStatusRevision(handle) : 0;
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public int getColorLutStatusState() {
+        if (!gate.enter()) return LUT_STATUS_NONE;
+        try {
+            return handle != 0 ? nativeColorLutStatusState(handle) : LUT_STATUS_NONE;
+        } finally {
+            gate.exit();
+        }
+    }
+
+    public boolean isColorLutActive() {
+        if (!gate.enter()) return false;
+        try {
+            return handle != 0 && nativeIsColorLutActive(handle);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /** Confirmed swapchain output domain (true = native HDR passthrough, false = SDR or tone-mapped). */
+    public boolean isOutputHdr() {
+        if (!gate.enter()) return false;
+        try {
+            return handle != 0 && nativeIsOutputHdr(handle);
+        } finally {
+            gate.exit();
+        }
+    }
+
+    /** Incremented whenever swapchain creation settles or changes {@link #isOutputHdr()}. */
+    public long getOutputDomainEpoch() {
+        if (!gate.enter()) return 0;
+        try {
+            return handle != 0 ? nativeOutputDomainEpoch(handle) : 0;
         } finally {
             gate.exit();
         }
@@ -523,7 +697,7 @@ public class VulkanRendererBridge {
 
     /**
      * How frames ended up since the last call. out gets triples of the timestamp a frame was queued
-     * to the decoder with (microseconds), the time vkQueuePresentKHR was called for it and the time
+     * to the decoder with (microseconds), the queue time (GPU submit for in-place draws) and the time
      * it reached the screen (both on the System.nanoTime() clock); the result is the number of
      * triples. A screen time of 0 means the frame never reached the screen (the queue time is 0
      * too), and {@link #NO_SCANOUT} that the screen could not tell.
@@ -672,12 +846,24 @@ public class VulkanRendererBridge {
     private static native int nativeHdr10PlusState(long handle);
     private static native void nativeSetJitterBuffer(long handle, int jitterBuffer);
     private static native void nativeSetAdaptiveRefresh(long handle, boolean adaptive);
+    private static native void nativeSetStreamFrameRateMilliHz(long handle, int fpsMilliHz);
     private static native void nativeSetVsyncOffset(long handle, long offsetNs);
     private static native int nativeTakePresentedFrames(long handle);
     private static native boolean nativeIsFrontBufferUnavailable(long handle);
     private static native boolean nativeIsFrontBufferActive(long handle);
+    private static native boolean nativeIsFrontBufferCompressionUnconfirmed(long handle);
     private static native boolean nativeIsHdrToneMapped(long handle);
     private static native boolean nativeDrawsFrameWarp(long handle);
+    private static native void nativeSetColorLut(long handle, int size, float[] domainMin, float[] domainMax,
+                                                 byte[] rgba16f, boolean forHdr, boolean enabled, long revision);
+    private static native void nativeSetColorLutEnabled(long handle, boolean enabled);
+    private static native void nativeClearColorLut(long handle, long revision);
+    private static native long nativeColorLutStatusPacked(long handle);
+    private static native long nativeColorLutStatusRevision(long handle);
+    private static native int nativeColorLutStatusState(long handle);
+    private static native boolean nativeIsColorLutActive(long handle);
+    private static native boolean nativeIsOutputHdr(long handle);
+    private static native long nativeOutputDomainEpoch(long handle);
     private static native void nativeTakeCaptureLatency(long handle, long[] out);
     private static native boolean nativeReportsPresentTimes(long handle);
     private static native int nativeTakePresentReports(long handle, long[] out);

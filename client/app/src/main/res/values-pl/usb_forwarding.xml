@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">to urządzenie nie mogło go otworzyć</string>
     <string name="usb_forwarding_code_invalid">nie można wysłać jego nazwy lub adresu</string>
     <string name="usb_forwarding_code_host">nie można połączyć się z PC</string>
+    <string name="usb_forwarding_hidden_button">Ukryte urządzenia</string>
+    <string name="usb_forwarding_hidden_title">Ukryj przed przekazywaniem USB</string>
+    <string name="usb_forwarding_all_hidden">Wszystkie podłączone urządzenia USB są ukryte. Otwórz Ukryte urządzenia, aby je ponownie wyświetlić.</string>
 </resources>

@@ -9,8 +9,8 @@ import java.util.List;
 public final class StreamHealth {
     public static final long HISTORY_MS = 30_000;
     private static final int MAX_SAMPLES = 30;
-    /** Stall starts are kept longer than samples so a rhythm of several minutes can show. */
-    public static final long STALL_HISTORY_MS = 20 * 60_000;
+    /** Stall starts are kept longer than samples so rhythms up to 10 minutes (4 beats) can show. */
+    public static final long STALL_HISTORY_MS = 35 * 60_000;
     private static final int MAX_STALLS = 64;
     public enum Finding { NETWORK, DECODER, HOST, PRESENTATION, HEAT, PERIODIC, BURSTS }
     /**

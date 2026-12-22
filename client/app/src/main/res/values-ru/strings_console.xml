@@ -23,7 +23,7 @@
     <string name="console_host_no_library">Игры ещё не загружены</string>
     <string name="console_empty_title">ПК пока нет</string>
     <string name="console_empty_body">Свяжите Nightjar с ПК, чтобы увидеть здесь его игры.</string>
-    <string name="console_empty_open_hosts">Открыть ПК</string>
+    <string name="console_empty_open_hosts">Перейти к ПК</string>
     <string name="console_detail_profile">Настройки трансляции</string>
     <string name="console_detail_replaces">%1$s запущена. Если начать эту игру, она закроется.</string>
     <string name="console_profile_values">%1$d × %2$d, %3$d FPS, %4$s Mbps</string>
@@ -63,15 +63,17 @@
     </plurals>
     <!-- tv-redesign-5 -->
     <string name="console_detail_installed">Установлена</string>
-    <string name="console_card_asleep">%1$s, ПК в спящем режиме</string>
     <string name="console_wake_and_play">Разбудить ПК и играть</string>
     <string name="console_wake_waiting">Ждём, пока %1$s проснётся…</string>
     <string name="console_wake_timeout">%1$s не проснулся вовремя. Проверьте, что Wake-on-LAN настроен, и попробуйте снова.</string>
     <string name="console_choose_pc">На каком ПК играть?</string>
-    <string name="console_badge_asleep">ПК в спящем режиме</string>
     <string name="pc_status_online">В сети</string>
     <string name="pc_status_not_paired">Не сопряжён</string>
     <string name="pc_action_wake">Разбудить</string>
-    <string name="console_filter_only_pc">Показывать только игры этого ПК</string>
-    <string name="console_filter_all_pcs">Показывать игры всех ПК</string>
+    <string name="console_filter_only_pc">Показывать на главной только этот ПК</string>
+    <string name="console_filter_all_pcs">Показывать на главной все ПК</string>
+    <string name="console_empty_wake_pc">Разбудить</string>
+    <string name="console_pc_off_body">Убедитесь, что ПК не в спящем режиме, подключён к сети и на нём запущена программа для трансляции.</string>
+    <string name="console_pc_off_title">ПК недоступен</string>
+    <string name="console_host_cached_games">Сохранённых игр: %1$d</string>
 </resources>

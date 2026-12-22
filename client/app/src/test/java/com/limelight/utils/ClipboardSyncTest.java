@@ -1,6 +1,8 @@
 package com.limelight.utils;
 
 import android.app.Application;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 
 import com.limelight.R;
@@ -112,6 +114,17 @@ public class ClipboardSyncTest {
         clipboard.listener.run();
         assertEquals(Collections.singletonList("copied"), bridge.sent);
         assertTrue(messages.isEmpty());
+    }
+
+    @Test
+    public void aBrowserInvitationStaysLocalWhenGameClipboardSyncRegainsFocus() {
+        ClipboardManager manager = context.getSystemService(ClipboardManager.class);
+        ClipboardSync.AndroidClipboard local = new ClipboardSync.AndroidClipboard(context);
+        assertTrue(BrowserInviteClipboard.copy(context, "sample-invitation"));
+        assertEquals("", local.read());
+        assertNull(local.readSnapshot(true).clip);
+        manager.setPrimaryClip(ClipData.newPlainText("Example", "ordinary text"));
+        assertEquals("ordinary text", local.read());
     }
 
     // Only a focused app may read the clipboard: the start waits for focus.
@@ -278,5 +291,63 @@ public class ClipboardSyncTest {
         assertTrue(messages.isEmpty());
 
         imgSync.stop();
+    }
+
+    @Test
+    public void backToBackIncomingImagesKeepLatestLiveFileWhenCleanupRunsOutOfOrder() {
+        byte[] png1 = new byte[] {(byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1};
+        byte[] png2 = new byte[] {(byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 2};
+        FakeBridge bridge = new FakeBridge();
+        FakeClipboard clipboard = new FakeClipboard();
+        List<Runnable> workerQueue = new ArrayList<>();
+        List<Runnable> uiQueue = new ArrayList<>();
+        ClipboardSync sync = new ClipboardSync(
+                context, bridge, clipboard, s -> {}, true, null, workerQueue::add, uiQueue::add);
+        sync.connectionStarted(true);
+
+        // Two images arrive back-to-back and stage onto disk on worker.
+        sync.receivedImage(png1, null);
+        sync.receivedImage(png2, null);
+        assertEquals(2, workerQueue.size());
+        workerQueue.remove(0).run();
+        workerQueue.remove(0).run();
+        assertEquals(2, uiQueue.size());
+
+        // UI places image 1 (enqueues cleanup #1), then immediately places image 2 BEFORE cleanup #1 runs!
+        uiQueue.remove(0).run();
+        uiQueue.remove(0).run();
+        assertEquals(2, clipboard.writtenImages.size());
+        java.io.File file1 = clipboard.writtenImages.get(0);
+        java.io.File file2 = clipboard.writtenImages.get(1);
+        assertTrue(file1.exists());
+        assertTrue(file2.exists());
+
+        // Now cleanup #1 and #2 execute: file2 MUST survive and file1 must be cleaned up.
+        assertEquals(2, workerQueue.size());
+        workerQueue.remove(0).run();
+        assertTrue("Stale cleanup #1 must never delete newer live clipboard image file2", file2.exists());
+        assertFalse("Old superseded file1 is cleaned up", file1.exists());
+        workerQueue.remove(0).run();
+        assertTrue(file2.exists());
+
+        // Reverse race: cleanup #1 runs while file2 is staged but NOT yet placed on UI thread.
+        workerQueue.clear();
+        uiQueue.clear();
+        sync.receivedImage(png1, null);
+        workerQueue.remove(0).run(); // stage file3
+        uiQueue.remove(0).run(); // place file3 (enqueues cleanup #3)
+        sync.receivedImage(png2, null);
+        workerQueue.remove(0).run(); // stage file4 (uiQueue has placeIncomingImage(file4))
+        java.io.File file3 = clipboard.writtenImages.get(2);
+        workerQueue.remove(0).run(); // cleanup #3 runs BEFORE placeIncomingImage(file4)!
+        assertTrue("file3 stays alive until file4 replaces it", file3.exists());
+        uiQueue.remove(0).run(); // place file4
+        java.io.File file4 = clipboard.writtenImages.get(3);
+        assertTrue("Staged file4 must survive earlier cleanup task", file4.exists());
+        workerQueue.remove(0).run(); // cleanup #4 runs
+        assertFalse(file3.exists());
+        assertTrue(file4.exists());
+
+        sync.stop();
     }
 }

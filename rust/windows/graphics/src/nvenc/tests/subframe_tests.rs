@@ -22,6 +22,7 @@ fn an_oversize_scene_cut_alone_in_flight_is_encoded_again_as_a_keyframe() -> Res
     assert_eq!(output[0].bytes, 2u64.to_le_bytes());
     assert_eq!(output[0].presentation, Some(presentation));
     assert_eq!(encoder.reencoded_cuts, 1);
+    assert!(!encoder.output_held);
     assert_eq!(encoder.next, 3);
     // A cut with a later frame in flight is sent: that frame references it.
     encoder.submit(slot, None, false, Instant::now())?;
@@ -55,8 +56,10 @@ fn a_reencoded_scene_cut_has_its_own_completion_deadline() -> Result<()> {
     // Its keyframe is not ready at the first lock; that is no timeout.
     state(|d| d.keyframe_busy = 1);
     assert!(encoder.poll()?.is_empty());
+    assert!(encoder.output_held);
     assert_eq!(encoder.pending.len(), 1);
     let output = encoder.poll()?;
+    assert!(!encoder.output_held);
     assert!(output[0].idr && output[0].reencoded);
     // Its encode time still counts from the first submission.
     assert!(output[0].latency.unwrap() >= slow);
@@ -79,6 +82,7 @@ fn a_failed_scene_cut_reencode_sends_the_inter_frame_and_says_so() -> Result<()>
     assert!(!output[0].idr && !output[0].reencoded);
     assert!(encoder.reencode_failure.take().is_some());
     assert_eq!(encoder.reencoded_cuts, 0);
+    assert!(!encoder.output_held);
     // The rejected keyframe left nothing mapped, and the next frame is one.
     state(|d| {
         assert!(d.mapped.is_empty());
@@ -88,6 +92,153 @@ fn a_failed_scene_cut_reencode_sends_the_inter_frame_and_says_so() -> Result<()>
     encoder.submit(slot, None, false, Instant::now())?;
     let output = encoder.poll()?;
     assert!(output[0].idr && !output[0].reencoded);
+    drop(encoder);
+    assert_clean();
+    Ok(())
+}
+#[test]
+fn failed_unmap_is_fatal_on_scene_cut_reencode_and_blocks_surface_reuse() -> Result<()> {
+    // 1. Scene-cut re-encode rejected submit + failed unmap MUST propagate as fatal
+    //    instead of being swallowed into `reencode_failure`, and MUST block any
+    //    subsequent reuse or remap of either slot (`nvEncodeAPI.h:4134`).
+    reset();
+    let mut encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
+    let slot = input(&mut encoder, 17)?;
+    let other_slot = input(&mut encoder, 18)?;
+    encoder.submit(slot, None, true, Instant::now())?;
+    encoder.poll()?;
+    encoder.cut_limit = Some(4);
+    encoder.submit(slot, None, false, Instant::now())?;
+    state(|d| {
+        d.reject_submit = true;
+        // Let the completed P-frame unmap succeed so `reencode` runs, then fail the
+        // rollback unmap inside `reencode`'s rejected submit.
+        d.reject_unmap = true;
+        d.reject_unmap_skip = 1;
+    });
+    let err = encoder.poll().map(|_| ()).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unmap"),
+        "scene-cut unmap failure must propagate: {err:#}"
+    );
+    assert!(encoder.has_unmap_failure());
+    assert!(encoder.reencode_failure.is_none());
+    state(|d| {
+        assert!(d.mapped.contains(&17), "failed mapping remains tracked");
+        d.reject_submit = false;
+    });
+    let map_calls_before = state(|d| d.calls.iter().filter(|&&c| c == "map input").count());
+    for attempt in [
+        encoder.submit(slot, None, false, Instant::now()),
+        encoder.submit(other_slot, None, false, Instant::now()),
+        encoder.poll().map(|_| ()),
+    ] {
+        let err = attempt.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("unmap"),
+            "poisoned session must reject reuse: {err:#}"
+        );
+    }
+    let map_calls_after = state(|d| d.calls.iter().filter(|&&c| c == "map input").count());
+    assert_eq!(
+        map_calls_after, map_calls_before,
+        "no surface may be remapped after a failed unmap"
+    );
+    state(|d| d.reject_unmap = false);
+    drop(encoder);
+    assert_clean();
+
+    // 2. Failed unmap during normal completed-frame collection poisons the session
+    //    and blocks subsequent submissions without remapping.
+    reset();
+    let mut encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
+    let slot = input(&mut encoder, 19)?;
+    encoder.submit(slot, None, true, Instant::now())?;
+    state(|d| {
+        d.reject_unmap = true;
+        d.reject_unmap_skip = 0;
+    });
+    assert!(encoder.poll().is_err());
+    assert!(encoder.has_unmap_failure());
+    assert!(encoder.pending.is_empty());
+    let map_calls_before = state(|d| d.calls.iter().filter(|&&c| c == "map input").count());
+    assert!(encoder.submit(slot, None, false, Instant::now()).is_err());
+    assert_eq!(
+        state(|d| d.calls.iter().filter(|&&c| c == "map input").count()),
+        map_calls_before
+    );
+    state(|d| d.reject_unmap = false);
+    drop(encoder);
+    assert_clean();
+
+    // 3. D3D12 session: input unmap succeeds but D3D12 output unmap fails after a
+    //    rejected submit; `has_unmap_failure()` still catches `d3d12.mapped` and
+    //    blocks surface reuse.
+    reset();
+    let mut encoder = d3d12_session(&Negotiated::default(), ApiVersion(13, 0), "")?;
+    let slot = d3d12_input(&mut encoder, 21)?;
+    encoder.submit(slot, converted(1), true, Instant::now())?;
+    assert_eq!(encoder.poll()?.len(), 1);
+    state(|d| {
+        d.reject_submit = true;
+        // Skip the input unmap (succeeds) and fail the D3D12 output unmap.
+        d.reject_unmap = true;
+        d.reject_unmap_skip = 1;
+    });
+    assert!(
+        encoder
+            .submit(slot, converted(2), false, Instant::now())
+            .is_err()
+    );
+    assert!(encoder.has_unmap_failure());
+    state(|d| d.reject_submit = false);
+    let map_calls_before = state(|d| d.calls.iter().filter(|&&c| c == "map input").count());
+    assert!(
+        encoder
+            .submit(slot, converted(3), false, Instant::now())
+            .is_err()
+    );
+    assert_eq!(
+        state(|d| d.calls.iter().filter(|&&c| c == "map input").count()),
+        map_calls_before
+    );
+    state(|d| d.reject_unmap = false);
+    drop(encoder);
+    assert_clean();
+
+    // 4. Async `nvenc-output` worker path (`collect_from_output_thread`): failed unmap
+    //    during scene-cut re-encode is fatal and blocks subsequent surface reuse.
+    reset();
+    state(|d| d.asynchronous = true);
+    let mut encoder = session(&Negotiated::default(), ApiVersion(13, 0))?;
+    assert!(encoder.start_output_thread()?);
+    let slot = input(&mut encoder, 23)?;
+    encoder.submit(slot, None, true, Instant::now())?;
+    encoder.drain()?;
+    assert_eq!(encoder.poll()?.len(), 1);
+    encoder.cut_limit = Some(4);
+    encoder.submit(slot, None, false, Instant::now())?;
+    state(|d| {
+        d.reject_submit = true;
+        d.reject_unmap = true;
+        d.reject_unmap_skip = 1;
+    });
+    let err = encoder.drain().unwrap_err();
+    assert!(
+        format!("{err:#}").contains("unmap"),
+        "async output-thread scene-cut unmap failure must propagate: {err:#}"
+    );
+    assert!(encoder.has_unmap_failure());
+    assert!(encoder.reencode_failure.is_none());
+    state(|d| d.reject_submit = false);
+    let map_calls_before = state(|d| d.calls.iter().filter(|&&c| c == "map input").count());
+    assert!(encoder.submit(slot, None, false, Instant::now()).is_err());
+    assert_eq!(
+        state(|d| d.calls.iter().filter(|&&c| c == "map input").count()),
+        map_calls_before
+    );
+    state(|d| d.reject_unmap = false);
+    assert!(encoder.close_with_wait(Duration::from_secs(2)));
     drop(encoder);
     assert_clean();
     Ok(())
@@ -354,13 +505,21 @@ fn without_subframe_readback_slice_delivery_stays_off_and_events_stay() -> Resul
     assert!(encoder.subframe);
     assert_eq!(initialized().0.splitEncodeMode(), SPLIT_DISABLED);
     drop(encoder);
-    // API 12.1 has no `splitEncodeMode` written by the session, so the
-    // driver's default applies: slices stay off on multi-engine GPUs.
     reset();
     state(|d| d.engines = 2);
-    let encoder = session_with(&hevc, ApiVersion(12, 1), "")?;
-    assert!(!encoder.subframe, "API 12.1 multi-engine");
+    let encoder = session_with(&hevc, ApiVersion(13, 0), "nvenc_split_encode = disabled\n")?;
+    assert!(encoder.subframe);
     drop(encoder);
+    // API 12.1 has no `splitEncodeMode` written by the session, so the
+    // driver's default applies: slices stay off for `auto` as before, and
+    // only disabled split encoding sends them.
+    for (setting, subframe) in [("", false), ("nvenc_split_encode = disabled\n", true)] {
+        reset();
+        state(|d| d.engines = 2);
+        let encoder = session_with(&hevc, ApiVersion(12, 1), setting)?;
+        assert_eq!(encoder.subframe, subframe, "API 12.1 {setting:?}");
+        drop(encoder);
+    }
     reset();
     state(|d| d.engines = 2);
     let uhd_h264 = Negotiated {

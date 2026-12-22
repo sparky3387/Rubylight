@@ -1,3 +1,4 @@
+import math
 import os
 import tempfile
 import unittest
@@ -23,6 +24,19 @@ class PercentileTests(unittest.TestCase):
 
 
 class LegTests(unittest.TestCase):
+    def test_android_request_echo_cannot_count_as_a_presentation(self):
+        for marker in ({"status": "render_time_unverified"},
+                       {"render_ns": "112", "release_timestamp_ns": "112", "callback_received_ns": "108"}):
+            leg = [{"render_ns": "100", "input_to_output_ms": "3", "receive_to_present_ms": "12"},
+                   {"render_ns": "112", "shown_fps": "120", **marker}]
+            result = ts.summarize(leg)
+            self.assertTrue(math.isnan(result["shown_fps"]))
+            self.assertTrue(math.isnan(result["receive_to_present_ms"][95]))
+            self.assertEqual(result["input_to_output_ms"][50], 3)
+            self.assertTrue(math.isnan(ts.pooled([leg, [{"shown_fps": "59"}]])["shown_fps"]))
+        self.assertFalse(ts.unverified_display_time(
+            {"render_ns": "112", "release_timestamp_ns": "112", "callback_received_ns": "115"}))
+
     def test_shown_fps_comes_from_the_render_stamps_when_the_column_is_empty(self):
         first = [{"render_ns": str(int(i * 1e9 / 60))} for i in range(61)]
         second = [{"render_ns": str(int(500e9 + i * 1e9 / 50))} for i in range(51)]

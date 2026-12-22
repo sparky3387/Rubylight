@@ -4,4 +4,5 @@
     <string name="add_pc_connecting">Подключение…</string>
     <string name="add_pc_service_unavailable">Не удалось запустить поиск ПК. Закройте этот экран и повторите попытку.</string>
     <string name="sheet_close">Закрыть меню</string>
+    <string name="add_pc_port_error">Укажите порт от 1 до 65535 или уберите номер порта, чтобы использовать порт по умолчанию.</string>
 </resources>

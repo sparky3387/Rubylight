@@ -8,6 +8,42 @@ use std::time::Duration;
 const PERM: u32 = 0x071f1f00;
 
 #[test]
+fn device_secrets_never_leave_in_the_client_list_and_cannot_be_planted() {
+    let f = Fixture::new();
+    let client = f.client(PERM);
+    {
+        let extra = &mut f.host.paired.write().unwrap().clients[0].extra;
+        extra.insert(
+            "internet_play_secret".into(),
+            json!("planted-rendezvous-secret"),
+        );
+        extra.insert(
+            "webrtc".into(),
+            json!({"clientId": "dev-1", "secret": "planted-webrtc-secret"}),
+        );
+    }
+    let listed = handle(&f.host, "GET", "/api/clients/list", &json!({})).unwrap();
+    let text = listed.to_string();
+    assert!(!text.contains("planted-rendezvous-secret"), "{text}");
+    assert!(!text.contains("planted-webrtc-secret"), "{text}");
+    assert!(!text.contains("internet_play_secret"), "{text}");
+    // And the update endpoint cannot plant the rendezvous secret either.
+    handle(
+        &f.host,
+        "POST",
+        "/api/clients/update",
+        &json!({"uuid": client.uuid, "internet_play_secret": "new-secret"}),
+    )
+    .unwrap();
+    let extra = &f.host.paired.read().unwrap().clients[0].extra;
+    assert_ne!(
+        extra.get("internet_play_secret"),
+        Some(&json!("new-secret")),
+        "the update must not plant the rendezvous secret"
+    );
+}
+
+#[test]
 fn turning_a_device_off_gives_up_its_radeon_settings_but_removing_a_permission_does_not() {
     let f = Fixture::new();
     let client = f.client(PERM);
@@ -638,6 +674,7 @@ fn the_console_pin_carries_the_chosen_access_to_moonlight_requests_only() {
         f.host.pins.lock().unwrap().insert(
             id.into(),
             butterpollo_stream::state::PendingPin {
+                request_id: uuid::Uuid::new_v4(),
                 name: id.into(),
                 certificate: certificate.into(),
                 address: [192, 168, 4, 20].into(),
@@ -682,4 +719,19 @@ fn a_qr_code_renders_as_dark_squares_on_white() {
         "{svg}"
     );
     assert!(svg.matches('M').count() > 50);
+}
+
+#[test]
+fn update_treats_masked_legacy_perm_bits_as_revoked() {
+    let f = Fixture::new();
+    let client = f.client(PERM | 0x1);
+    let updated = handle(
+        &f.host,
+        "POST",
+        "/api/clients/update",
+        &json!({"uuid": client.uuid, "perm": PERM | 0x1}),
+    )
+    .unwrap();
+    assert_eq!(updated["disconnected"], true);
+    assert_eq!(f.host.paired.read().unwrap().clients[0].perm, PERM);
 }

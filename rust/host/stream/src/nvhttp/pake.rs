@@ -203,15 +203,17 @@ pub(super) async fn pake_start(
     if let Err(e) = butterpollo_crypto::pairing::validate_device_name(&name) {
         return json_error(StatusCode::BAD_REQUEST, e.to_string());
     }
+    let client_fp = cert_fingerprint_der(client_der);
     let pid = pairing::pairing_id(&req.unique_id, peer);
     // Evict and strike any previously issued, unfinished SPAKE2 session for this pairing ID
-    // *before* awaiting a new approval so retrying `/pake/start` never kills the new attempt's
-    // live approval stored under the same deterministic `pid`.
+    // belonging to the same client certificate *before* awaiting a new approval so retrying
+    // `/pake/start` never kills the new attempt's live approval stored under the same
+    // deterministic `pid`, while another NAT peer with a different cert cannot abort it.
     let prior_abandoned = {
         let mut store = h.pake_sessions.lock().unwrap();
         let mut abandoned = Vec::new();
         store.sessions.retain(|_, s| {
-            let keep = s.pairing_id != pid;
+            let keep = !(s.pairing_id == pid && s.client_fp == client_fp);
             if !keep && s.approver.is_some() {
                 abandoned.push(s.pairing_id.clone());
             }
@@ -251,81 +253,14 @@ pub(super) async fn pake_start(
             }
         }
     } else {
-        let waiting = h.pins.lock().unwrap().get(&pid).map(|p| {
-            (
-                p.certificate.clone(),
-                p.created.elapsed() < SESSION_TTL && !p.sender.is_closed(),
-            )
-        });
-        if pairing::another_device_pairing(
-            waiting.as_ref().map(|(c, a)| (c.as_str(), *a)),
-            &cert_pem,
-        ) {
-            return json_error(
-                StatusCode::CONFLICT,
-                "another device is pairing with this PC; finish or cancel that first",
-            );
-        }
         let (sender, receiver) = tokio::sync::oneshot::channel();
-        let created = Instant::now();
-        {
-            let mut pins = h.pins.lock().unwrap();
-            pins.retain(|_, p| p.created.elapsed() < SESSION_TTL);
-            pins.remove(&pid);
-            if pins.len() >= MAX_SESSIONS {
-                return json_error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "pairing request limit reached",
-                );
-            }
-            if pins
-                .values()
-                .filter(|pending| pairing::is_same_peer(pending.address, peer))
-                .count()
-                >= 2
-            {
-                return json_error(
-                    StatusCode::TOO_MANY_REQUESTS,
-                    "pairing request limit reached for this address",
-                );
-            }
-            pins.insert(
-                pid.clone(),
-                PendingPin {
-                    name: name.clone(),
-                    certificate: cert_pem.clone(),
-                    address: peer,
-                    created,
-                    sender,
-                },
-            );
-        }
-        struct PinGuard {
-            h: Shared,
-            id: String,
-            created: Instant,
-        }
-        impl Drop for PinGuard {
-            fn drop(&mut self) {
-                let mut pins = self.h.pins.lock().unwrap_or_else(|e| e.into_inner());
-                if pins.get(&self.id).is_none_or(|p| p.created == self.created) {
-                    pins.remove(&self.id);
-                    butterpollo_win_io::tray::pairing_request_ended(&self.id);
-                    crate::state::dismiss_pairing_popup(Some(&self.id));
-                }
-            }
-        }
-        let guard = PinGuard {
-            h: h.clone(),
-            id: pid.clone(),
-            created,
+        let pending = PendingPin::new(name.clone(), cert_pem.clone(), peer, sender);
+        let guard = match pairing::PinGuard::install(&h, &pid, pending) {
+            Ok(guard) => guard,
+            Err((status, message)) => return json_error(status, message),
         };
         tracing::info!(client = %name, %peer, "SPAKE2 pairing PIN required");
-        if pairing::may_notify_peer(peer, Instant::now()) {
-            let (title, text) = crate::state::pairing_notice(&name, peer);
-            butterpollo_win_io::tray::notify_pairing(&pid, &title, &text);
-        }
-        crate::state::maybe_show_pairing_popup(&h, &pid, &name, connection.peer);
+        guard.notify(&name, connection.peer);
         let response = tokio::time::timeout(SESSION_TTL, receiver).await;
         drop(guard);
         let Ok(Ok((pin, approved_name, permission, approver))) = response else {
@@ -337,7 +272,6 @@ pub(super) async fn pake_start(
         (pin, approved_name, permission, approver, None)
     };
 
-    let client_fp = cert_fingerprint_der(client_der);
     let host_fp = identity_fingerprint(&h.identity);
     let mut pake = match HostSpake2Pairing::from_fingerprints(
         pid.clone(),
@@ -383,13 +317,11 @@ pub(super) async fn pake_start(
                 )),
             )
         } else {
-            // Count every issued SPAKE2 challenge against the peer's attempt budget immediately so
-            // abandoned /start attempts (e.g. client detects wrong PIN locally and skips /finish)
-            // still trigger the 5-attempt lockout. Cleared on successful /finish.
-            let (_, more) = store.record_attempt(peer);
-            abandoned.extend(more);
-            store.sessions.retain(|_, s| s.pairing_id != pid);
-            if store.sessions.len() >= MAX_SESSIONS {
+            let replacing = store
+                .sessions
+                .values()
+                .any(|s| s.pairing_id == pid && s.client_fp == client_fp);
+            if !replacing && store.sessions.len() >= MAX_SESSIONS {
                 (
                     abandoned,
                     Some((
@@ -398,6 +330,14 @@ pub(super) async fn pake_start(
                     )),
                 )
             } else {
+                // Count every issued SPAKE2 challenge against the peer's attempt budget immediately so
+                // abandoned /start attempts (e.g. client detects wrong PIN locally and skips /finish)
+                // still trigger the 5-attempt lockout. Cleared on successful /finish.
+                let (_, more) = store.record_attempt(peer);
+                abandoned.extend(more);
+                store
+                    .sessions
+                    .retain(|_, s| !(s.pairing_id == pid && s.client_fp == client_fp));
                 store.sessions.insert(
                     session_id.clone(),
                     ActivePake {
@@ -451,23 +391,41 @@ pub(super) async fn pake_finish(
         }
         _ => return json_error(StatusCode::BAD_REQUEST, "invalid client_confirm_hex"),
     };
-    let (active, locked, abandoned) = {
+    let (active, mismatch, locked, abandoned) = {
         let mut store = h.pake_sessions.lock().unwrap();
         let mut abandoned = store.expire();
-        // Gate lockout only when no already-issued session exists: the 5th attempt's
-        // `/pake/start` incremented the counter to `PAKE_MAX_ATTEMPTS` before issuing
-        // `session_id`, so rejecting here would brick a valid 5th pairing.
-        let active = store.sessions.remove(&req.session_id);
-        let locked = if active.is_none() {
-            let (locked, more) = store.locked_out(peer);
-            abandoned.extend(more);
-            locked
-        } else {
-            false
-        };
-        (active, locked, abandoned)
+        // Verify peer/certificate identity before removing so a mismatched caller cannot
+        // destroy another client's in-flight session. Gate lockout only when no session
+        // matched: the 5th attempt's `/pake/start` incremented the counter to
+        // `PAKE_MAX_ATTEMPTS` before issuing `session_id`, so rejecting here would brick
+        // a valid 5th pairing.
+        let identity_ok = store
+            .sessions
+            .get(&req.session_id)
+            .map(|entry| entry.client_fp == client_fp && pairing::is_same_peer(entry.peer, peer));
+        match identity_ok {
+            Some(false) => {
+                let (_, more) = store.record_attempt(peer);
+                abandoned.extend(more);
+                (None, true, false, abandoned)
+            }
+            Some(true) => (
+                store.sessions.remove(&req.session_id),
+                false,
+                false,
+                abandoned,
+            ),
+            None => {
+                let (locked, more) = store.locked_out(peer);
+                abandoned.extend(more);
+                (None, false, locked, abandoned)
+            }
+        }
     };
     strike_abandoned_approvals(&h, abandoned);
+    if mismatch {
+        return json_error(StatusCode::FORBIDDEN, "SPAKE2 session identity mismatch");
+    }
     let Some(mut active) = active else {
         if locked {
             return json_error(
@@ -477,105 +435,114 @@ pub(super) async fn pake_finish(
         }
         return json_error(StatusCode::NOT_FOUND, "unknown or expired SPAKE2 session");
     };
-    if active.client_fp != client_fp || !pairing::is_same_peer(active.peer, peer) {
-        let (_, abandoned) = h.pake_sessions.lock().unwrap().record_attempt(peer);
-        strike_abandoned_approvals(&h, abandoned);
-        return json_error(StatusCode::FORBIDDEN, "SPAKE2 session identity mismatch");
-    }
-    if let Err(e) = active.pake.finish(&confirm_bytes) {
-        // Attempt was already counted at /start; do not double-count here.
-        crate::pairing_approvals::failed(&h, &active.pairing_id);
-        tracing::warn!(client = %active.pake.name, "SPAKE2 confirmation failed");
-        return json_error(StatusCode::FORBIDDEN, e.to_string());
-    }
-    h.pake_sessions.lock().unwrap().clear_failures(peer);
-    if let Some(invite) = active.pake.invite {
-        if let Err(e) =
-            pairing::complete_invite_pairing(&h, invite, &active.pake.name, &active.cert_pem, peer)
-        {
-            tracing::warn!(error = %e, client = %active.pake.name, "SPAKE2 invite pairing failed");
-            return json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "invite pairing could not be completed",
-            );
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = active.pake.finish(&confirm_bytes) {
+            // Attempt was already counted at /start; do not double-count here.
+            crate::pairing_approvals::failed(&h, &active.pairing_id);
+            tracing::warn!(client = %active.pake.name, "SPAKE2 confirmation failed");
+            return json_error(StatusCode::FORBIDDEN, e.to_string());
         }
-        return Json(FinishResponse {
-            paired: true,
-            error: None,
-        })
-        .into_response();
-    }
-    let saved = (|| -> Result<()> {
-        let mut state = h.paired.write().unwrap();
-        let perm = state.paired_device_permission(active.permission);
-        let extra = state.paired_device_extra(perm, active.permission);
-        let crate::pairing_approvals::Granted {
-            perm,
-            extra,
-            approver,
-        } = crate::pairing_approvals::capped(&state, active.approver.as_deref(), perm, extra)?;
-        let uuid = uuid::Uuid::new_v4().to_string();
-        state.add(
-            &h.paired_path,
-            Client {
-                name: active.pake.name.clone(),
-                cert: active.cert_pem.clone(),
-                uuid: uuid.clone(),
-                perm,
-                enabled: true,
-                extra,
-            },
-        )?;
-        drop(state);
-        tracing::info!(client = %active.pake.name, "Client paired via SPAKE2 and saved");
-        let mut paired = serde_json::json!({
-            "device": crate::webhooks::device(&uuid, &active.pake.name),
-            "transport": "moonlight"
-        });
-        if let Some(approver) = &approver {
-            crate::pairing_approvals::paired(
+        h.pake_sessions.lock().unwrap().clear_failures(peer);
+        if let Some(invite) = active.pake.invite {
+            if let Err(e) = pairing::complete_invite_pairing(
                 &h,
-                &active.pairing_id,
-                approver,
+                invite,
                 &active.pake.name,
+                &active.cert_pem,
                 peer,
-            );
-            paired["approved_by"] = crate::webhooks::device(&approver.uuid, &approver.name);
-        } else {
-            crate::pairing_approvals::paired_by_owner(&h, peer);
-        }
-        h.webhook("pairing.paired", paired);
-        let (title, text) = match &approver {
-            Some(approver) => {
-                crate::state::pairing_approved_notice(&approver.name, &active.pake.name)
+            ) {
+                tracing::warn!(error = %e, client = %active.pake.name, "SPAKE2 invite pairing failed");
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "invite pairing could not be completed",
+                );
             }
-            None => (
-                "Device paired".to_owned(),
-                format!("{} can now stream from this PC.", active.pake.name),
-            ),
-        };
-        butterpollo_win_io::tray::notify(&title, &text);
-        Ok(())
-    })();
-    match saved {
-        Ok(()) => Json(FinishResponse {
-            paired: true,
-            error: None,
-        })
-        .into_response(),
-        Err(e) => {
-            if let Some(revoked) = e.downcast_ref::<crate::pairing_approvals::ApproverRevoked>() {
-                crate::pairing_approvals::approver_revoked(&h, &active.pairing_id, revoked.missing);
-                return json_error(StatusCode::FORBIDDEN, revoked.to_string());
-            }
-            tracing::warn!(error = %e, client = %active.pake.name, "SPAKE2 paired device could not be saved");
-            crate::pairing_approvals::not_saved(&h, &active.pairing_id);
-            json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "paired device could not be saved",
-            )
+            return Json(FinishResponse {
+                paired: true,
+                error: None,
+            })
+            .into_response();
         }
-    }
+        let saved = (|| -> Result<()> {
+            let mut state = h.paired.write().unwrap();
+            let perm = state.paired_device_permission(active.permission);
+            let extra = state.paired_device_extra(perm, active.permission);
+            let crate::pairing_approvals::Granted {
+                perm,
+                extra,
+                approver,
+            } = crate::pairing_approvals::capped(
+                &state,
+                active.approver.as_deref(),
+                perm,
+                extra,
+            )?;
+            let uuid = uuid::Uuid::new_v4().to_string();
+            state.add(
+                &h.paired_path,
+                Client {
+                    name: active.pake.name.clone(),
+                    cert: active.cert_pem.clone(),
+                    uuid: uuid.clone(),
+                    perm,
+                    enabled: true,
+                    extra,
+                },
+            )?;
+            drop(state);
+            tracing::info!(client = %active.pake.name, "Client paired via SPAKE2 and saved");
+            let mut paired = serde_json::json!({
+                "device": crate::webhooks::device(&uuid, &active.pake.name),
+                "transport": "moonlight"
+            });
+            if let Some(approver) = &approver {
+                crate::pairing_approvals::paired(
+                    &h,
+                    &active.pairing_id,
+                    approver,
+                    &active.pake.name,
+                    peer,
+                );
+                paired["approved_by"] = crate::webhooks::device(&approver.uuid, &approver.name);
+            } else {
+                crate::pairing_approvals::paired_by_owner(&h, peer);
+            }
+            h.webhook("pairing.paired", paired);
+            Ok(())
+        })();
+        match saved {
+            Ok(()) => Json(FinishResponse {
+                paired: true,
+                error: None,
+            })
+            .into_response(),
+            Err(e) => {
+                if let Some(revoked) =
+                    e.downcast_ref::<crate::pairing_approvals::ApproverRevoked>()
+                {
+                    crate::pairing_approvals::approver_revoked(
+                        &h,
+                        &active.pairing_id,
+                        revoked.missing,
+                    );
+                    return json_error(StatusCode::FORBIDDEN, revoked.to_string());
+                }
+                tracing::warn!(error = %e, client = %active.pake.name, "SPAKE2 paired device could not be saved");
+                crate::pairing_approvals::not_saved(&h, &active.pairing_id);
+                json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "paired device could not be saved",
+                )
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|e| {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("SPAKE2 pairing failed: {e}"),
+        )
+    })
 }
 
 #[cfg(test)]
@@ -583,6 +550,31 @@ mod tests {
     use super::*;
     use butterpollo_crypto::spake2::ClientPairing;
     use std::net::SocketAddr;
+
+    fn static_identity(cert_pem: &str, key_pem: &str) -> crypto::Identity {
+        crypto::Identity::from_pem(cert_pem.into(), key_pem.into()).unwrap()
+    }
+
+    fn test_client_identity() -> crypto::Identity {
+        static_identity(
+            include_str!("../../../../core/crypto/testdata/test-client.pem"),
+            include_str!("../../../../core/crypto/testdata/test-client.key"),
+        )
+    }
+
+    fn test_other_identity() -> crypto::Identity {
+        static_identity(
+            include_str!("../../../../core/crypto/testdata/test-other.pem"),
+            include_str!("../../../../core/crypto/testdata/test-other.key"),
+        )
+    }
+
+    fn test_fresh_identity() -> crypto::Identity {
+        static_identity(
+            include_str!("../../../../core/crypto/testdata/moonlight-tv-client.pem"),
+            include_str!("../../../../core/crypto/testdata/moonlight-tv-client.key"),
+        )
+    }
 
     fn test_connection(peer: SocketAddr, client_der: Vec<u8>) -> Connection {
         Connection {
@@ -614,7 +606,7 @@ mod tests {
     #[tokio::test]
     async fn fifth_valid_pake_attempt_succeeds_after_four_failures() {
         let f = crate::state::test_support::Fixture::new();
-        let client_id = crypto::Identity::generate().unwrap();
+        let client_id = test_client_identity();
         let client_fp = cert_fingerprint_der(&client_id.der);
         let host_fp = identity_fingerprint(&f.host.identity);
         let peer: SocketAddr = "192.168.1.50:54321".parse().unwrap();
@@ -741,7 +733,7 @@ mod tests {
     #[tokio::test]
     async fn pake_start_enforces_per_peer_pending_pin_cap() {
         let f = crate::state::test_support::Fixture::new();
-        let client_id = crypto::Identity::generate().unwrap();
+        let client_id = test_client_identity();
         let client_fp = cert_fingerprint_der(&client_id.der);
         let host_fp = identity_fingerprint(&f.host.identity);
         let peer: SocketAddr = "192.168.1.60:55555".parse().unwrap();
@@ -753,6 +745,7 @@ mod tests {
             f.host.pins.lock().unwrap().insert(
                 format!("existing-{idx}"),
                 PendingPin {
+                    request_id: uuid::Uuid::new_v4(),
                     name: format!("Device {idx}"),
                     certificate: "cert".into(),
                     address: peer.ip(),
@@ -776,5 +769,118 @@ mod tests {
         )
         .await;
         assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn pake_start_session_cap_does_not_lock_out_peer_and_mismatched_finish_preserves_session()
+    {
+        let f = crate::state::test_support::Fixture::new();
+        let owner_id = test_client_identity();
+        let other_id = test_other_identity();
+        let owner_fp = cert_fingerprint_der(&owner_id.der);
+        let host_fp = identity_fingerprint(&f.host.identity);
+        let peer: SocketAddr = "192.168.1.70:55555".parse().unwrap();
+        let owner_conn = test_connection(peer, owner_id.der.clone());
+        let other_conn = test_connection(peer, other_id.der.clone());
+        let salt_hex = "0102030405060708090a0b0c0d0e0f10";
+
+        // Start one valid session for `owner_id`.
+        set_otp(&f.host, "1234", "pass");
+        let (_, client_msg) = ClientPairing::begin("1234", &owner_fp, &host_fp).unwrap();
+        let start_resp = pake_start(
+            State(f.host.clone()),
+            Extension(owner_conn.clone()),
+            Json(StartRequest {
+                unique_id: "owner-dev".into(),
+                name: Some("Phone".into()),
+                client_msg_hex: hex::encode(&client_msg),
+                otp_auth: Some(otp_auth_hex("1234", salt_hex, "pass")),
+                salt_hex: Some(salt_hex.into()),
+            }),
+        )
+        .await;
+        assert_eq!(start_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(start_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let started: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let session_id = started["session_id"].as_str().unwrap().to_owned();
+
+        // A mismatched certificate calling `/pake/finish` must fail with 403 without evicting
+        // the owner's in-flight session.
+        let mismatch_resp = pake_finish(
+            State(f.host.clone()),
+            Extension(other_conn),
+            Json(FinishRequest {
+                session_id: session_id.clone(),
+                client_confirm_hex: hex::encode([0u8; CONFIRM_LEN]),
+            }),
+        )
+        .await;
+        assert_eq!(mismatch_resp.status(), StatusCode::FORBIDDEN);
+        assert!(
+            f.host
+                .pake_sessions
+                .lock()
+                .unwrap()
+                .sessions
+                .contains_key(&session_id),
+            "mismatched /pake/finish must not delete another client's session"
+        );
+
+        // Fill the remaining slots up to MAX_SESSIONS with unrelated peers.
+        {
+            let mut store = f.host.pake_sessions.lock().unwrap();
+            let mut idx = 0u32;
+            while store.sessions.len() < MAX_SESSIONS {
+                let pake = HostSpake2Pairing::from_fingerprints(
+                    format!("filler-{idx}"),
+                    "Filler".into(),
+                    [idx as u8; FINGERPRINT_LEN],
+                    host_fp,
+                    "1234",
+                    None,
+                )
+                .unwrap();
+                store.sessions.insert(
+                    format!("filler-sid-{idx}"),
+                    ActivePake {
+                        pake,
+                        pairing_id: format!("filler-{idx}"),
+                        cert_pem: String::new(),
+                        peer: "192.168.2.1".parse().unwrap(),
+                        client_fp: [idx as u8; FINGERPRINT_LEN],
+                        permission: None,
+                        approver: None,
+                        created: Instant::now(),
+                    },
+                );
+                idx += 1;
+            }
+        }
+
+        // A fresh peer rejected for global MAX_SESSIONS saturation must not burn its attempt budget.
+        let fresh_id = test_fresh_identity();
+        let fresh_fp = cert_fingerprint_der(&fresh_id.der);
+        let fresh_peer: SocketAddr = "192.168.1.99:55555".parse().unwrap();
+        let fresh_conn = test_connection(fresh_peer, fresh_id.der.clone());
+        set_otp(&f.host, "5678", "pass");
+        let (_, fresh_msg) = ClientPairing::begin("5678", &fresh_fp, &host_fp).unwrap();
+        let cap_resp = pake_start(
+            State(f.host.clone()),
+            Extension(fresh_conn),
+            Json(StartRequest {
+                unique_id: "fresh-dev".into(),
+                name: Some("Tablet".into()),
+                client_msg_hex: hex::encode(&fresh_msg),
+                otp_auth: Some(otp_auth_hex("5678", salt_hex, "pass")),
+                salt_hex: Some(salt_hex.into()),
+            }),
+        )
+        .await;
+        assert_eq!(cap_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let mut store = f.host.pake_sessions.lock().unwrap();
+        assert!(!store.attempts.contains_key(&fresh_peer.ip()));
+        assert!(!store.locked_out(fresh_peer.ip()).0);
     }
 }

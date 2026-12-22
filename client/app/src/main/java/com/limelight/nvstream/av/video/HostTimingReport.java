@@ -110,7 +110,6 @@ public final class HostTimingReport {
                 return null;
             }
             int frame = (int) u32(data, at);
-            records[i] = new Record(frame, hostUs, queueUs, encodeUs, sendUs);
             if (extended) {
                 int x = baseEnd + i * extra;
                 long captureUs = u32(data, x + 8);
@@ -118,8 +117,10 @@ public final class HostTimingReport {
                 if (captureUs + convertUs <= queueUs) {
                     records[i] = new Record(frame, hostUs, queueUs, encodeUs, sendUs,
                             u64(data, x), captureUs, convertUs);
+                    continue;
                 }
             }
+            records[i] = new Record(frame, hostUs, queueUs, encodeUs, sendUs);
         }
         return new HostTimingReport(records);
     }

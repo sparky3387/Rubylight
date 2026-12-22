@@ -11,7 +11,6 @@ import android.hardware.Sensor;
 import android.hardware.SensorManager;
 import android.view.InputDevice;
 import android.view.KeyEvent;
-import android.view.MotionEvent;
 
 import com.limelight.nvstream.input.ControllerPacket;
 import com.limelight.nvstream.jni.MoonBridge;
@@ -104,11 +103,6 @@ final class JoyConControllerSupport {
             return null;
         }
         return peer;
-    }
-
-    /** Returns the paired partner device ID from the current pairing table, or null. */
-    Integer partnerId(int deviceId) {
-        return pairing.partner(deviceId);
     }
 
     /** Prefers the Right Joy-Con's motion sensors when both halves share an active slot. */

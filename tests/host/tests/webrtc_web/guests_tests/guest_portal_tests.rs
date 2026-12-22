@@ -365,7 +365,7 @@ async fn the_guest_socket_needs_its_page_origin_its_subprotocol_and_the_server_o
             StatusCode::FORBIDDEN,
         ),
         (
-            without("origin", Some("http://test")),
+            without("origin", Some("http://localhost")),
             StatusCode::FORBIDDEN,
         ),
         (
@@ -391,7 +391,9 @@ async fn guest_socket(address: SocketAddr, extra: &str) -> Ws {
     let ws = Ws::connect_with(
         address,
         "/guest/signal",
-        &format!("Origin: https://test\r\nSec-WebSocket-Protocol: rubylight.guest.v1\r\n{extra}"),
+        &format!(
+            "Origin: https://localhost\r\nSec-WebSocket-Protocol: rubylight.guest.v1\r\n{extra}"
+        ),
     )
     .await;
     assert!(

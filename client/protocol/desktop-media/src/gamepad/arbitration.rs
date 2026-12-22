@@ -54,8 +54,10 @@ fn resolve_resume_identities(
     generation: u64,
 ) -> Vec<(SDL_JoystickID, PadIdentity)> {
     let mut unused_paused: Vec<PadIdentity> = prior_paused.to_vec();
-    let mut unused_suspended: Vec<(u16, u16, u64)> =
-        suspended.iter().map(|sp| (sp.usb_id.0, sp.usb_id.1, sp.seen)).collect();
+    let mut unused_suspended: Vec<(u16, u16, u64)> = suspended
+        .iter()
+        .map(|sp| (sp.usb_id.0, sp.usb_id.1, sp.seen))
+        .collect();
     enumerated
         .iter()
         .map(|(id, vid, pid, busid)| {
@@ -68,12 +70,23 @@ fn resolve_resume_identities(
                     }
             }) {
                 unused_paused.remove(pos).seen
-            } else if let Some(pos) = unused_suspended.iter().position(|(v, p, _)| (*v, *p) == (*vid, *pid)) {
+            } else if let Some(pos) = unused_suspended
+                .iter()
+                .position(|(v, p, _)| (*v, *p) == (*vid, *pid))
+            {
                 unused_suspended.remove(pos).2
             } else {
                 generation
             };
-            (*id, PadIdentity { vid: *vid, pid: *pid, busid: busid.clone(), seen })
+            (
+                *id,
+                PadIdentity {
+                    vid: *vid,
+                    pid: *pid,
+                    busid: busid.clone(),
+                    seen,
+                },
+            )
         })
         .collect()
 }
@@ -127,7 +140,11 @@ fn assign_restored_slots(
                 index: sp.index,
                 announced: sp.announced,
                 bt_audio_failed: sp.bt_audio_failed,
-                motion_rates: if sp.announced { sp.motion_rates } else { [0, 0] },
+                motion_rates: if sp.announced {
+                    sp.motion_rates
+                } else {
+                    [0, 0]
+                },
             });
             pending_meta.push((false, false, [0, 0]));
         } else {
@@ -189,7 +206,11 @@ fn pad_identity(id: SDL_JoystickID, seen: u64) -> PadIdentity {
     // SAFETY: SDL queries by instance id on the main thread; the path is copied at once.
     unsafe {
         let path = SDL_GetGamepadPathForID(id);
-        let path = (!path.is_null()).then(|| std::ffi::CStr::from_ptr(path).to_string_lossy().into_owned());
+        let path = (!path.is_null()).then(|| {
+            std::ffi::CStr::from_ptr(path)
+                .to_string_lossy()
+                .into_owned()
+        });
         PadIdentity {
             vid: SDL_GetGamepadVendorForID(id),
             pid: SDL_GetGamepadProductForID(id),
@@ -213,8 +234,16 @@ impl Gamepads {
 
     /// The open pads with what SDL tells of them.
     fn open_identities(&self) -> Vec<(SDL_JoystickID, PadIdentity)> {
-        let seen = |id| self.opened_at.iter().find(|(opened, _)| *opened == id).map_or(u64::MAX, |(_, at)| *at);
-        self.pads.iter().map(|pad| (pad.id, pad_identity(pad.id, seen(pad.id)))).collect()
+        let seen = |id| {
+            self.opened_at
+                .iter()
+                .find(|(opened, _)| *opened == id)
+                .map_or(u64::MAX, |(_, at)| *at)
+        };
+        self.pads
+            .iter()
+            .map(|pad| (pad.id, pad_identity(pad.id, seen(pad.id))))
+            .collect()
     }
 
     /// Whether `id`, being added, is a controller forwarded over USB: it is kept paused and
@@ -222,14 +251,32 @@ impl Gamepads {
     /// now, so no claim made before it pauses it on a guess.
     pub(super) fn forwarded_here(&mut self, id: SDL_JoystickID) -> bool {
         let forwarded = self.arbitration.forwarded();
-        if forwarded.is_empty() { return false; }
-        let seen = self.paused.iter().find(|(p, _)| *p == id).map_or_else(|| self.arbitration.generation(), |(_, identity)| identity.seen);
+        if forwarded.is_empty() {
+            return false;
+        }
+        let seen = self.paused.iter().find(|(p, _)| *p == id).map_or_else(
+            || self.arbitration.generation(),
+            |(_, identity)| identity.seen,
+        );
         let identity = pad_identity(id, seen);
         let mut open = self.open_identities();
         open.push((id, identity.clone()));
-        let paused: Vec<_> = self.paused.iter().filter(|(p, _)| *p != id).cloned().collect();
-        if !usb_arbitration::plan(&open, &paused, &forwarded).pause.contains(&id) { return false; }
-        eprintln!("nightjar: controller {}: forwarded over USB to the PC; not read here until that stops", id.0);
+        let paused: Vec<_> = self
+            .paused
+            .iter()
+            .filter(|(p, _)| *p != id)
+            .cloned()
+            .collect();
+        if !usb_arbitration::plan(&open, &paused, &forwarded)
+            .pause
+            .contains(&id)
+        {
+            return false;
+        }
+        eprintln!(
+            "nightjar: controller {}: forwarded over USB to the PC; not read here until that stops",
+            id.0
+        );
         self.paused.retain(|(p, _)| *p != id);
         self.paused.push((id, identity));
         true
@@ -252,16 +299,28 @@ impl Gamepads {
             let mut last = cache.borrow_mut();
             let count = self.pads.len() + self.paused.len() + {
                 #[cfg(windows)]
-                { self.suspended_pads.len() }
+                {
+                    self.suspended_pads.len()
+                }
                 #[cfg(not(windows))]
-                { 0 }
+                {
+                    0
+                }
             };
             let matches = last.len() == count && {
                 let mut iter = last.iter().copied();
                 let pads_ok = self.pads.iter().all(|p| iter.next() == Some(p.usb_id));
-                let paused_ok = pads_ok && self.paused.iter().all(|(_, id)| iter.next() == Some((id.vid, id.pid)));
+                let paused_ok = pads_ok
+                    && self
+                        .paused
+                        .iter()
+                        .all(|(_, id)| iter.next() == Some((id.vid, id.pid)));
                 #[cfg(windows)]
-                let susp_ok = paused_ok && self.suspended_pads.iter().all(|sp| iter.next() == Some(sp.usb_id));
+                let susp_ok = paused_ok
+                    && self
+                        .suspended_pads
+                        .iter()
+                        .all(|sp| iter.next() == Some(sp.usb_id));
                 #[cfg(not(windows))]
                 let susp_ok = paused_ok;
                 susp_ok
@@ -285,12 +344,13 @@ impl Gamepads {
         });
     }
 
-    /// Whether USB forwarding changed since [`Self::arbitrate`] last ran: an atomic load or two.
-    /// Calling it each loop tells claims that the gamepads look ([`usb_arbitration::Registry::watch`]).
+    /// Whether USB forwarding changed since [`Self::arbitrate`] last ran or an SC26 worker ACK is
+    /// still pending: atomic loads only. Calling it each loop tells claims that the gamepads look
+    /// ([`usb_arbitration::Registry::watch`]).
     pub fn arbitration_due(&self) -> bool {
         self.sync_attached_usb_ids();
         self.arbitration.watch();
-        self.arbitration.generation() != self.arbitrated
+        self.arbitration.generation() != self.arbitrated || self.sc26.has_pending_arbitration()
     }
 
     /// Pauses the open controllers that are now forwarded over USB and reopens the paused ones
@@ -310,14 +370,24 @@ impl Gamepads {
 
     fn arbitrate_inner(&mut self, mut sink: QueueSink<'_>, audio: bool) -> Vec<NotOpened> {
         let generation = self.arbitration.generation();
-        if generation == self.arbitrated { return Vec::new(); }
+        if generation == self.arbitrated {
+            if self.sc26.poll_arbitration_applied() {
+                self.arbitration.applied(generation);
+            }
+            return Vec::new();
+        }
         self.arbitrated = generation;
         let forwarded = self.arbitration.forwarded();
         let open = self.open_identities();
         let plan = usb_arbitration::plan(&open, &self.paused, &forwarded);
         for id in plan.pause {
-            let Some((_, identity)) = open.iter().find(|(p, _)| *p == id).cloned() else { continue };
-            eprintln!("nightjar: controller {}: forwarded over USB to the PC; paused here", id.0);
+            let Some((_, identity)) = open.iter().find(|(p, _)| *p == id).cloned() else {
+                continue;
+            };
+            eprintln!(
+                "nightjar: controller {}: forwarded over USB to the PC; paused here",
+                id.0
+            );
             sink.with(|q| self.release_mouse(id, q));
             let slot = self.removed(id);
             if let Some(slot) = slot {
@@ -339,7 +409,9 @@ impl Gamepads {
             #[cfg(not(windows))]
             let resumed = self.resume_paused_pads(&plan.resume, &mut failed);
             // Pausing dropped its USB audio (`removed`): it comes back before the arrival goes.
-            if resumed && audio { self.auto_audio(); }
+            if resumed && audio {
+                self.auto_audio();
+            }
         }
 
         let sdl_used: Vec<u8> = self.pads.iter().map(|p| p.index).collect();
@@ -353,19 +425,19 @@ impl Gamepads {
             if self.sc26_disabled && self.sc26.is_empty() && !self.sc26.has_worker() {
                 (Vec::new(), Vec::new())
             } else {
-                let res = self.sc26.arbitrate_hid(
-                    &self.arbitration,
-                    &sdl_used,
-                    one_player,
-                    limit,
-                );
+                let res = self
+                    .sc26
+                    .arbitrate_hid(&self.arbitration, &sdl_used, one_player, limit);
                 if !opening && !self.sc26_disabled {
                     self.sc26.probe_needed();
                 }
                 res
             };
         self.assign_slots();
-        if !sc26_cancelled.is_empty() || !sc26_removed.is_empty() || (!opening && self.has_unannounced()) {
+        if !sc26_cancelled.is_empty()
+            || !sc26_removed.is_empty()
+            || (!opening && self.has_unannounced())
+        {
             sink.with(|q| {
                 for (slot, ev) in &sc26_cancelled {
                     let _ = q.send_controller_touch(
@@ -390,19 +462,32 @@ impl Gamepads {
         if opening && !self.sdl_suspended {
             self.suspend_for_usb_open(&mut sink);
         }
-        self.arbitration.applied(generation);
+        if self.sc26.poll_arbitration_applied() {
+            self.arbitration.applied(generation);
+        }
         failed
     }
 
-    fn resume_paused_pads(&mut self, resume: &[SDL_JoystickID], failed: &mut Vec<NotOpened>) -> bool {
+    fn resume_paused_pads(
+        &mut self,
+        resume: &[SDL_JoystickID],
+        failed: &mut Vec<NotOpened>,
+    ) -> bool {
         let mut resumed = false;
         for &id in resume {
             self.paused.retain(|(p, _)| *p != id);
             // SAFETY: an SDL query by instance id. One unplugged meanwhile has nothing to reopen.
-            if !unsafe { SDL_IsGamepad(id) } { continue; }
-            eprintln!("nightjar: controller {}: no longer forwarded over USB; reading it here again", id.0);
+            if !unsafe { SDL_IsGamepad(id) } {
+                continue;
+            }
+            eprintln!(
+                "nightjar: controller {}: no longer forwarded over USB; reading it here again",
+                id.0
+            );
             resumed = true;
-            if let Err(why) = self.added(id) { failed.push(why); }
+            if let Err(why) = self.added(id) {
+                failed.push(why);
+            }
         }
         resumed
     }
@@ -422,10 +507,14 @@ impl Gamepads {
         crate::stream::direct_motion::begin_gamepad_subsystem_suspend();
         let forced_ctype = self.forced_ctype;
         for mut pad in self.pads.drain(..) {
+            let neutral_slot = (pad.announced && !pad.refused).then_some(pad.sent_as);
             sink.with(|q| {
                 pad.mouse.release(q);
                 pad.touchpad.release(q);
                 pad.cancel_touchpad_contacts_for(forced_ctype, q);
+                if let Some(slot) = neutral_slot {
+                    let _ = q.send_controller(u16::from(slot), 0, 0, 0, 0, (0, 0), (0, 0));
+                }
             });
             if let Some(audio) = &pad.audio {
                 audio.reset(pad.handle);
@@ -486,7 +575,10 @@ impl Gamepads {
         // has finished lets SDL re-enumerate only local non-forwarded gamepads.
         let ids: Vec<SDL_JoystickID> = unsafe {
             if !SDL_InitSubSystem(SDL_INIT_GAMEPAD) {
-                eprintln!("nightjar: SDL gamepad re-init failed: {}", crate::sdl::error());
+                eprintln!(
+                    "nightjar: SDL gamepad re-init failed: {}",
+                    crate::sdl::error()
+                );
                 return;
             }
             SDL_PumpEvents();
@@ -505,8 +597,14 @@ impl Gamepads {
             .into_iter()
             .filter_map(|id| {
                 // SAFETY: read-only SDL query by live joystick instance id.
-                let (vid, pid) = unsafe { (SDL_GetGamepadVendorForID(id), SDL_GetGamepadProductForID(id)) };
-                if nightjar_policy::sc26_hid::is_sc26(vid, pid) && super::sc26_direct_hid_allowed() {
+                let (vid, pid) = unsafe {
+                    (
+                        SDL_GetGamepadVendorForID(id),
+                        SDL_GetGamepadProductForID(id),
+                    )
+                };
+                if nightjar_policy::sc26_hid::is_sc26(vid, pid) && super::sc26_direct_hid_allowed()
+                {
                     return None;
                 }
                 let raw = pad_identity(id, 0);
@@ -525,7 +623,10 @@ impl Gamepads {
         let mut added_seen: Vec<(SDL_JoystickID, u64)> = Vec::new();
         for ((id, identity), should_pause) in resolved.into_iter().zip(pause_flags) {
             if should_pause {
-                eprintln!("nightjar: controller {}: forwarded over USB to the PC; not read here until that stops", id.0);
+                eprintln!(
+                    "nightjar: controller {}: forwarded over USB to the PC; not read here until that stops",
+                    id.0
+                );
                 self.paused.push((id, identity));
                 continue;
             }
@@ -545,12 +646,8 @@ impl Gamepads {
 
         let sc26_used: Vec<u8> = self.sc26.used_indices().collect();
         let keys: Vec<&str> = self.pads.iter().map(|p| p.key.as_str()).collect();
-        let restored = assign_restored_slots(
-            &keys,
-            &mut self.suspended_pads,
-            &sc26_used,
-            self.one_player,
-        );
+        let restored =
+            assign_restored_slots(&keys, &mut self.suspended_pads, &sc26_used, self.one_player);
         let mut restore_motion: Vec<(SDL_JoystickID, [u16; 2])> = Vec::new();
         for (pad, slot) in self.pads.iter_mut().zip(restored) {
             pad.index = slot.index;
@@ -568,8 +665,10 @@ impl Gamepads {
         // `set_motion` because `announced` stayed true.
         if self.motion {
             for (id, rates) in restore_motion {
-                let Some(pad) = self.pads.iter().find(|p| p.id == id) else { continue };
-                if pad.refused || !pad.exposes_motion() {
+                let Some(pad) = self.pads.iter().find(|p| p.id == id) else {
+                    continue;
+                };
+                if pad.refused || !pad.exposes_motion_for(self.forced_ctype) {
                     continue;
                 }
                 for (slot, sensor, rate) in [

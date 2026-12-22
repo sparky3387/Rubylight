@@ -112,7 +112,7 @@ impl FrameWarpHost {
         let mut base = self.prior();
         let mut gyro = self.v2_prior.unwrap_or_default();
         if let Some(v2) = self.v2.as_deref() {
-            let scale = v2.scale;
+            let scale = v2.scale();
             let picture = |g: [f64; 2]| [(g[0] * scale[0]) as f32, (g[1] * scale[1]) as f32];
             let [mouse, stick, gyro_fit] = v2.locked_fits();
             if mouse.is_some() || stick.is_some() {
@@ -121,12 +121,42 @@ impl FrameWarpHost {
                     picture_height: content.1,
                     ..Prior::default()
                 });
-                let same = (prior.picture_width, prior.picture_height) == content;
-                if let Some(fit) = mouse.filter(|_| same && prior.mouse_gain.is_none()) {
+                let new_mouse = mouse.filter(|_| prior.mouse_gain.is_none());
+                let new_stick = stick.filter(|_| prior.stick_gain.is_none());
+                if (new_mouse.is_some() || new_stick.is_some())
+                    && (prior.picture_width, prior.picture_height) != content
+                {
+                    if prior.picture_width > 0 && prior.picture_height > 0 {
+                        let ratio = [
+                            f64::from(content.0) / f64::from(prior.picture_width),
+                            f64::from(content.1) / f64::from(prior.picture_height),
+                        ];
+                        let rescale = |g: [f32; 2]| {
+                            [
+                                (f64::from(g[0]) * ratio[0]) as f32,
+                                (f64::from(g[1]) * ratio[1]) as f32,
+                            ]
+                        };
+                        prior.mouse_gain = prior.mouse_gain.map(rescale);
+                        prior.stick_gain = prior.stick_gain.map(rescale);
+                        prior.focal = prior.focal.map(|f| (f64::from(f) * ratio[0]) as f32);
+                    } else {
+                        prior.mouse_gain = None;
+                        prior.mouse_lag_us = None;
+                        prior.stick_gain = None;
+                        prior.stick_lag_us = None;
+                        prior.stick_deadzone = None;
+                        prior.stick_exponent = None;
+                        prior.focal = None;
+                    }
+                    prior.picture_width = content.0;
+                    prior.picture_height = content.1;
+                }
+                if let Some(fit) = mouse.filter(|_| prior.mouse_gain.is_none()) {
                     prior.mouse_gain = Some(picture(fit.gain));
                     prior.mouse_lag_us = Some(fit.lag_us);
                 }
-                if let Some(fit) = stick.filter(|_| same && prior.stick_gain.is_none()) {
+                if let Some(fit) = stick.filter(|_| prior.stick_gain.is_none()) {
                     prior.stick_gain = Some(picture(fit.gain));
                     prior.stick_lag_us = Some(fit.lag_us);
                     prior.stick_deadzone = Some(fit.deadzone);
@@ -137,7 +167,7 @@ impl FrameWarpHost {
                 gyro = GyroPrior {
                     gain: Some(picture(fit.gain)),
                     lag_us: Some(fit.lag_us),
-                    yaw_z: v2.yaw.decided().then(|| v2.yaw.yaw_z()),
+                    yaw_z: v2.yaw_z_decided(),
                     picture: content,
                 };
             }

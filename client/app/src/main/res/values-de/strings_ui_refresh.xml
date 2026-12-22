@@ -3,4 +3,5 @@
     <string name="add_pc_connecting">Verbindung wird hergestellt…</string>
     <string name="add_pc_service_unavailable">Die PC-Suche konnte nicht starten. Schließe diesen Bildschirm und versuche es erneut.</string>
     <string name="sheet_close">Menü schließen</string>
+    <string name="add_pc_port_error">Gib einen Port von 1 bis 65535 an oder lass den Port weg, um den Standardport zu verwenden.</string>
 </resources>

@@ -275,8 +275,9 @@ impl Locks {
     }
 
     /// The lock file of `journal`, open without sharing; None while another
-    /// handle has it open.
-    fn open(&self, journal: &Path) -> Result<Option<std::fs::File>> {
+    /// handle has it open. `restrict` applies `self.restrict` on the first
+    /// attempt so polling retries do not repeatedly re-walk folder ACLs.
+    fn open(&self, journal: &Path, restrict: bool) -> Result<Option<std::fs::File>> {
         use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
         use windows::Win32::Foundation::ERROR_SHARING_VIOLATION;
         use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
@@ -310,8 +311,10 @@ impl Locks {
             "{} is owned by {owner}, not by SYSTEM or Administrators, so another program may hold or replace its locks; Rubylight starts no co-op session until it is deleted",
             folder.display()
         );
-        // Also repairs the permissions of a lock file there already.
-        (self.restrict)(folder)?;
+        // Also repairs the permissions of a lock file there already on the first pass.
+        if restrict {
+            (self.restrict)(folder)?;
+        }
         let path = self.file(journal);
         let opened = std::fs::OpenOptions::new()
             .read(true)
@@ -370,13 +373,15 @@ impl Lock {
 
     fn acquire(locks: &Locks, journal: &Path, wait: Duration) -> Result<Option<Self>> {
         let started = std::time::Instant::now();
+        let mut restrict = true;
         loop {
-            let file = locks.open(journal).with_context(|| {
+            let file = locks.open(journal, restrict).with_context(|| {
                 format!(
                     "taking the lock on {}, which keeps what a session changed",
                     journal.display()
                 )
             })?;
+            restrict = false;
             if let Some(file) = file {
                 return Ok(Some(Self { _file: file }));
             }
@@ -646,3 +651,49 @@ fn waiting(folder: &Path) -> Result<Vec<PathBuf>> {
 
 #[cfg(test)]
 pub mod tests;
+
+#[cfg(test)]
+mod lock_retry_tests {
+    use super::*;
+
+    std::thread_local! {
+        static RESTRICT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count_restrict(_: &Path) -> Result<()> {
+        RESTRICT_CALLS.with(|calls| calls.set(calls.get() + 1));
+        Ok(())
+    }
+
+    fn create_test_dir(path: &Path) -> std::io::Result<()> {
+        std::fs::create_dir_all(path)
+    }
+
+    #[test]
+    fn polling_retries_apply_folder_acl_restriction_only_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut owners = vec![crate::process::default_owner().unwrap()];
+        owners.extend(crate::process::user_sid());
+        owners.sort();
+        owners.dedup();
+        let locks = Locks {
+            folder: dir.path().join("locks"),
+            owners,
+            create: create_test_dir,
+            restrict: count_restrict,
+        };
+        let journal = dir.path().join("Rubylight-layers-S-1-5-21-7.json");
+        let held = locks.open(&journal, false).unwrap().unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(130));
+            drop(held);
+        });
+        RESTRICT_CALLS.with(|calls| calls.set(0));
+        let acquired = Lock::acquire(&locks, &journal, Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        drop(acquired);
+        releaser.join().unwrap();
+        assert_eq!(RESTRICT_CALLS.with(|calls| calls.get()), 1);
+    }
+}

@@ -38,6 +38,11 @@ public final class CompositorWatch implements AutoCloseable {
         NightjarPolicyJni.compositorWatchOp(0, handle, 0, 0, false);
     }
 
+    /** True when the caller should start a one-time keepalive probe now, before the first poll. */
+    public synchronized boolean startRememberedProbe(long nowNs) {
+        return !closed && NightjarPolicyJni.compositorWatchOp(5, handle, nowNs, 0, false) != 0;
+    }
+
     /** Records a codec output release to the display surface ({@code render == true}). */
     public synchronized void onReleased(long releaseNs, boolean expectsRenderCallback) {
         if (closed) return;
@@ -48,6 +53,11 @@ public final class CompositorWatch implements AutoCloseable {
     public synchronized void onRendered(long handoffNs, long renderNs) {
         if (closed) return;
         NightjarPolicyJni.compositorWatchOp(2, handle, handoffNs, renderNs, false);
+    }
+
+    /** A callback arrived, but the codec supplied no independent presentation time. */
+    synchronized void onUntimedCallback(long releaseNs) {
+        if (!closed) NightjarPolicyJni.compositorWatchOp(7, handle, releaseNs, 0, false);
     }
 
     /** Polls once per second for keepalive action ({@link #ACTION_NONE}..{@link #ACTION_STOP}). */
@@ -61,6 +71,11 @@ public final class CompositorWatch implements AutoCloseable {
     public synchronized boolean isLockedOn() {
         if (closed) return false;
         return NightjarPolicyJni.compositorWatchOp(4, handle, 0, 0, false) != 0;
+    }
+
+    /** True only when the keepalive locked on after render callbacks recovered. */
+    public synchronized boolean isCallbackRecoveryLocked() {
+        return !closed && NightjarPolicyJni.compositorWatchOp(6, handle, 0, 0, false) != 0;
     }
 
     /** Drains one human-readable transition message for logging, or {@code null}. */

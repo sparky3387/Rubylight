@@ -9,38 +9,42 @@
 </script>
 
 <div class="idle">
-  <p class="lead">No device is streaming. To connect one:</p>
   <ol>
     <li>
       <span class="step num" aria-hidden="true">1</span>
-      <span>Open Moonlight or Artemis on the device{#if metadata}{' '}and select <strong>{metadata.host_name}</strong>{/if}.</span>
+      <span>Open Nightjar, Moonlight or Artemis on your device{#if metadata}{' '}and select <strong>{metadata.host_name}</strong>{/if}.</span>
     </li>
     <li>
       <span class="step num" aria-hidden="true">2</span>
       <span>
-        If this PC isn't listed, add it by address
-        {#if metadata}
+        {#if metadata?.pc_address}
+          If this PC isn’t listed, add it by address.
           <span class="address"><code>{metadata.pc_address}</code><CopyButton value={metadata.pc_address} label="Copy address" what="the address" /></span>
           {#if others.length}
             <span class="others">
-              On another network:
+              Other addresses
               {#each others as address, index}{index ? ', ' : ''}<code>{address}</code>{/each}
             </span>
           {/if}
         {:else}
-          <span class="muted">(loading…)</span>
+          Rubylight couldn’t read this PC’s address. Check the network connection and retry.
         {/if}
       </span>
     </li>
     <li>
       <span class="step num" aria-hidden="true">3</span>
-      <span>Pair with the PIN the device shows, then choose an app.</span>
+      <span>
+        {#if metadata?.paired_devices}
+          Choose a game on a paired device with Play games access. A new device needs to pair first.
+        {:else}
+          If the app shows a PIN, enter it on this PC. Choose a game on your device once it pairs.
+        {/if}
+      </span>
     </li>
   </ol>
   <div>
-    <Button href="/devices" icon="link" size="sm" variant={metadata?.paired_devices === 0 ? 'primary' : 'secondary'}>
-      Pair a device
-    </Button>
+    <Button href="/devices" icon="devices" size="sm">Open Devices</Button>
+    <Button href="/troubleshoot" variant="ghost" icon="help" size="sm">Troubleshoot</Button>
   </div>
 </div>
 
@@ -48,11 +52,7 @@
   .idle {
     display: grid;
     gap: var(--space-3);
-    padding: var(--space-4) var(--space-5) var(--space-5);
     font-size: var(--text-sm);
-  }
-  .lead {
-    color: var(--muted);
   }
   ol {
     display: grid;
@@ -107,10 +107,5 @@
     margin-top: 2px;
     font-size: var(--text-xs);
     color: var(--muted);
-  }
-  @media (max-width: 520px) {
-    .idle {
-      padding: var(--space-4);
-    }
   }
 </style>

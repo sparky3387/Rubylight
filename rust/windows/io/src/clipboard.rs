@@ -113,12 +113,25 @@ pub fn read() -> Result<String> {
         Ok(result)
     }
 }
-pub fn write(text: &str) -> Result<()> {
-    if text.len() > MAX_BYTES / 2 || text.contains('\0') {
+/// Encodes UTF-8 `text` as NUL-terminated UTF-16LE bytes within [`MAX_BYTES`], matching
+/// [`read`]'s `GlobalSize <= MAX_BYTES` check.
+fn encode_utf16_text(text: &str) -> Result<Vec<u8>> {
+    if text.contains('\0') {
         bail!("invalid clipboard text size or NUL character");
     }
-    let text: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let bytes: Vec<u8> = text.iter().flat_map(|unit| unit.to_le_bytes()).collect();
+    let utf16_units = text.encode_utf16().count();
+    if utf16_units.saturating_add(1).saturating_mul(2) > MAX_BYTES {
+        bail!("invalid clipboard text size or NUL character");
+    }
+    let mut bytes = Vec::with_capacity((utf16_units + 1) * 2);
+    for unit in text.encode_utf16().chain(Some(0)) {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    Ok(bytes)
+}
+
+pub fn write(text: &str) -> Result<()> {
+    let bytes = encode_utf16_text(text)?;
     let _lock = lock(&LOCK);
     let _open = Open::new()?;
     // SAFETY: the clipboard is open for `_open`.
@@ -188,35 +201,71 @@ fn with_data<T>(format: u32, read: impl FnOnce(&[u8]) -> Result<T>) -> Result<Op
 /// limits with [`ImageError::TooLarge`], one this can't read with
 /// [`ImageError::Unsupported`].
 pub fn read_png(max_bytes: usize) -> Result<Option<Vec<u8>>> {
-    image_png(png_format()?, max_bytes, copied)
+    image_png(png_format()?, max_bytes, with_clipboard_session)
 }
 
 /// Copies what is needed out of a format's bytes while the clipboard is open.
 type Take<'a> = &'a dyn Fn(&[u8]) -> Result<Vec<u8>>;
 
-/// The bytes `take` copies out of the clipboard's `format`, or `None` while
-/// it doesn't hold that format. The clipboard is open, and [`LOCK`] held,
-/// only while they are copied.
-fn copied(format: u32, take: Take<'_>) -> Result<Option<Vec<u8>>> {
+trait ClipboardAccess {
+    fn has_format(&mut self, format: u32) -> bool;
+    fn read_format(&mut self, format: u32, take: Take<'_>) -> Result<Option<Vec<u8>>>;
+}
+
+struct WinClipboard {
+    excluded: bool,
+}
+
+impl ClipboardAccess for WinClipboard {
+    fn has_format(&mut self, format: u32) -> bool {
+        if self.excluded {
+            return false;
+        }
+        // SAFETY: the clipboard is open for the lifetime of `WinClipboard`.
+        unsafe { IsClipboardFormatAvailable(format).is_ok() }
+    }
+
+    fn read_format(&mut self, format: u32, take: Take<'_>) -> Result<Option<Vec<u8>>> {
+        if self.excluded {
+            return Ok(None);
+        }
+        with_data(format, take)
+    }
+}
+
+/// Opens the Windows clipboard once under [`LOCK`], checks exclusion, and runs `work` before
+/// closing and unlocking the clipboard again.
+fn with_clipboard_session<R>(
+    work: &mut dyn FnMut(&mut dyn ClipboardAccess) -> Result<R>,
+) -> Result<R> {
     let _lock = lock(&LOCK);
     let _open = Open::new()?;
     // SAFETY: clipboard is open for `_open`; format name is static NUL-terminated.
-    unsafe {
+    let excluded = unsafe {
         let excluded = RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing"));
-        if excluded != 0 && IsClipboardFormatAvailable(excluded).is_ok() {
-            return Ok(None);
-        }
-    }
-    with_data(format, take)
+        excluded != 0 && IsClipboardFormatAvailable(excluded).is_ok()
+    };
+    let mut access = WinClipboard { excluded };
+    work(&mut access)
 }
 
-/// [`read_png`] with the clipboard's formats from `copy`, as [`copied`]
-/// returns them, so a bitmap is converted with the clipboard closed and
-/// unlocked again.
+enum FetchStep {
+    Done(Option<Vec<u8>>),
+    DecodeDib {
+        format: u32,
+        dib: Vec<u8>,
+        try_cf_dib: bool,
+    },
+}
+
+type ClipboardFetch<'a> = &'a mut dyn FnMut(&mut dyn ClipboardAccess) -> Result<FetchStep>;
+
+/// [`read_png`] probing formats inside a single open clipboard transaction before closing it
+/// to decode/re-encode any bitmap.
 fn image_png(
     png: u32,
     max_bytes: usize,
-    mut copy: impl FnMut(u32, Take<'_>) -> Result<Option<Vec<u8>>>,
+    mut with_open: impl FnMut(ClipboardFetch<'_>) -> Result<FetchStep>,
 ) -> Result<Option<Vec<u8>>> {
     let over = move |bytes: usize| ImageError::TooManyBytes {
         bytes,
@@ -229,63 +278,103 @@ fn image_png(
             Ok(bytes)
         }
     };
-    let passed = copy(png, &|bytes| {
-        let end = clipboard_image::png_extent(bytes)
-            .ok_or_else(|| ImageError::Malformed("the clipboard's PNG is cut short".into()))?;
-        if end > max_bytes {
-            return Err(over(end).into());
-        }
-        Ok(bytes[..end].to_vec())
-    });
     let too_large = |error: &anyhow::Error| {
         error
             .downcast_ref::<ImageError>()
             .is_some_and(ImageError::too_large)
     };
-    // What made a format unusable, failed with when no later one is there.
-    let mut unusable = None;
-    match passed {
-        Ok(Some(bytes)) => return Ok(Some(bytes)),
-        Ok(None) => {}
-        // A broken PNG is no reason to drop the bitmap beside it.
-        Err(error) if !too_large(&error) => {
-            tracing::warn!("clipboard: the PNG format is unusable, reading the bitmap: {error:#}");
-            unusable = Some(error);
-        }
-        Err(error) => return Err(error),
-    }
-    for format in [CF_DIBV5, CF_DIB] {
+    let read_dib = |access: &mut dyn ClipboardAccess, format: u32| -> Result<Option<Vec<u8>>> {
         // Longer than any bitmap within the limits: refused before a copy.
-        let read = copy(format, &|bytes| {
+        access.read_format(format, &|bytes| {
             if bytes.len() > clipboard_image::MAX_DIB_BYTES {
                 Err(ImageError::TooLarge.into())
             } else {
                 Ok(bytes.to_vec())
             }
         })
-        .and_then(|dib| {
-            dib.map(|dib| {
-                converting(move || {
-                    let image = clipboard_image::decode_dib(&dib)?;
-                    drop(dib);
-                    fits(clipboard_image::encode_png(&image)?)
-                })
-            })
-            .transpose()
+    };
+    let convert_dib = |dib: Vec<u8>| -> Result<Vec<u8>> {
+        converting(move || {
+            let image = clipboard_image::decode_dib(&dib)?;
+            drop(dib);
+            fits(clipboard_image::encode_png(&image)?)
+        })
+    };
+
+    let step = with_open(&mut |access| {
+        let mut unusable = None;
+        let passed = access.read_format(png, &|bytes| {
+            let end = clipboard_image::png_extent(bytes)
+                .ok_or_else(|| ImageError::Malformed("the clipboard's PNG is cut short".into()))?;
+            if end > max_bytes {
+                return Err(over(end).into());
+            }
+            Ok(bytes[..end].to_vec())
         });
-        match read {
-            Ok(Some(png)) => return Ok(Some(png)),
+        match passed {
+            Ok(Some(bytes)) => return Ok(FetchStep::Done(Some(bytes))),
             Ok(None) => {}
-            // Windows makes CF_DIB from CF_DIBV5 with another header, which
-            // can be one this reads.
-            Err(error) if format == CF_DIBV5 && !too_large(&error) => {
-                tracing::warn!("clipboard: CF_DIBV5 is unusable, reading CF_DIB: {error:#}");
+            // A broken PNG is no reason to drop the bitmap beside it.
+            Err(error) if !too_large(&error) => {
+                tracing::warn!(
+                    "clipboard: the PNG format is unusable, reading the bitmap: {error:#}"
+                );
                 unusable = Some(error);
             }
             Err(error) => return Err(error),
         }
+        for format in [CF_DIBV5, CF_DIB] {
+            match read_dib(access, format) {
+                Ok(Some(dib)) => {
+                    let try_cf_dib = format == CF_DIBV5 && access.has_format(CF_DIB);
+                    return Ok(FetchStep::DecodeDib {
+                        format,
+                        dib,
+                        try_cf_dib,
+                    });
+                }
+                Ok(None) => {}
+                // Windows makes CF_DIB from CF_DIBV5 with another header, which can be one this reads.
+                Err(error) if format == CF_DIBV5 && !too_large(&error) => {
+                    tracing::warn!("clipboard: CF_DIBV5 is unusable, reading CF_DIB: {error:#}");
+                    unusable = Some(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        match unusable {
+            Some(error) => Err(error),
+            None => Ok(FetchStep::Done(None)),
+        }
+    })?;
+
+    match step {
+        FetchStep::Done(bytes) => Ok(bytes),
+        FetchStep::DecodeDib {
+            format,
+            dib,
+            try_cf_dib,
+        } => match convert_dib(dib) {
+            Ok(png) => Ok(Some(png)),
+            Err(error) if format == CF_DIBV5 && !too_large(&error) && try_cf_dib => {
+                tracing::warn!("clipboard: CF_DIBV5 is unusable, reading CF_DIB: {error:#}");
+                let fallback = with_open(&mut |access| match read_dib(access, CF_DIB)? {
+                    Some(dib) => Ok(FetchStep::DecodeDib {
+                        format: CF_DIB,
+                        dib,
+                        try_cf_dib: false,
+                    }),
+                    None => Ok(FetchStep::Done(None)),
+                })?;
+                match fallback {
+                    FetchStep::DecodeDib { dib, .. } => convert_dib(dib).map(Some),
+                    FetchStep::Done(None) => Err(error),
+                    FetchStep::Done(Some(bytes)) => Ok(Some(bytes)),
+                }
+            }
+            Err(error) => Err(error),
+        },
     }
-    unusable.map_or(Ok(None), Err)
 }
 
 /// Puts the PNG `png` on the clipboard as a `CF_DIBV5` bitmap (Windows adds
@@ -311,14 +400,7 @@ pub fn write_png(png: &[u8]) -> Result<()> {
 /// clipboard in one atomic transaction so compound copies survive pasting into both
 /// plain-text and image targets.
 pub fn write_text_and_png(text: &str, png: &[u8]) -> Result<()> {
-    if text.len() > MAX_BYTES / 2 || text.contains('\0') {
-        bail!("invalid clipboard text size or NUL character");
-    }
-    let text_utf16: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-    let text_bytes: Vec<u8> = text_utf16
-        .iter()
-        .flat_map(|unit| unit.to_le_bytes())
-        .collect();
+    let text_bytes = encode_utf16_text(text)?;
     let (png, dib) = converting(|| -> Result<_> {
         let image = clipboard_image::decode_png(png)?;
         let png = clipboard_image::encode_png(&image)?;
@@ -381,41 +463,58 @@ pub(crate) fn decode_dropfiles(bytes: &[u8]) -> Result<Vec<PathBuf>> {
         bail!("invalid DROPFILES pFiles offset");
     }
     let data = &bytes[offset..];
+    // GlobalSize can include padding. Stop at the first double NUL, but
+    // never accept end-of-buffer in place of either terminator.
     let mut paths = Vec::new();
     if wide {
-        let mut units = Vec::with_capacity(data.len() / 2);
-        for &chunk in data.as_chunks::<2>().0 {
-            units.push(u16::from_le_bytes(chunk));
-        }
-        let mut start = 0usize;
-        while start < units.len() {
-            let rel_end = units[start..]
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(units.len() - start);
-            if rel_end == 0 {
+        let units: Vec<_> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        for path in units.split(|&unit| unit == 0) {
+            if path.is_empty() {
                 break;
             }
-            let s = String::from_utf16_lossy(&units[start..start + rel_end]);
-            paths.push(PathBuf::from(s));
-            start += rel_end + 1;
+            paths.push(PathBuf::from(String::from_utf16(path)?));
+        }
+        if !paths.is_empty() && units.windows(2).any(|p| p == [0, 0]) {
+            return Ok(paths);
         }
     } else {
-        let mut start = 0usize;
-        while start < data.len() {
-            let rel_end = data[start..]
-                .iter()
-                .position(|&b| b == 0)
-                .unwrap_or(data.len() - start);
-            if rel_end == 0 {
+        for path in data.split(|&byte| byte == 0) {
+            if path.is_empty() {
                 break;
             }
-            let s = String::from_utf8_lossy(&data[start..start + rel_end]).into_owned();
-            paths.push(PathBuf::from(s));
-            start += rel_end + 1;
+            paths.push(PathBuf::from(decode_codepage(
+                windows::Win32::Globalization::CP_ACP,
+                path,
+            )?));
+        }
+        if !paths.is_empty() && data.windows(2).any(|p| p == [0, 0]) {
+            return Ok(paths);
         }
     }
-    Ok(paths)
+    bail!("empty or unterminated DROPFILES list")
+}
+
+fn decode_codepage(codepage: u32, bytes: &[u8]) -> Result<String> {
+    use windows::Win32::Globalization::{MB_ERR_INVALID_CHARS, MultiByteToWideChar};
+    // SAFETY: query size first, then provide that many UTF-16 code units.
+    let needed = unsafe { MultiByteToWideChar(codepage, MB_ERR_INVALID_CHARS, bytes, None) };
+    if needed <= 0 {
+        bail!("invalid ANSI clipboard path");
+    }
+    let mut wide = vec![0u16; needed as usize];
+    // SAFETY: the live output slice has the length returned above.
+    let written =
+        unsafe { MultiByteToWideChar(codepage, MB_ERR_INVALID_CHARS, bytes, Some(&mut wide)) };
+    if written != needed {
+        bail!("incomplete ANSI clipboard path");
+    }
+    Ok(String::from_utf16(&wide)?)
 }
 
 /// Reads the `CF_HDROP` file list from the Windows clipboard, or returns an empty list
@@ -459,20 +558,41 @@ mod tests {
     use butterpollo_session::clipboard_image::Image;
     use std::sync::mpsc;
 
-    /// A clipboard of `formats`, copied out as [`copied`] would, with the
-    /// formats asked for in order.
-    fn fake(
-        formats: Vec<(u32, Vec<u8>)>,
-        asked: &mut Vec<u32>,
-    ) -> impl FnMut(u32, Take<'_>) -> Result<Option<Vec<u8>>> + '_ {
-        move |format, take| {
-            asked.push(format);
+    /// A clipboard of `formats`, opened per transaction as [`with_clipboard_session`]
+    /// would, recording the formats asked for in order and the number of opens.
+    struct FakeClipboard<'a> {
+        formats: &'a [(u32, Vec<u8>)],
+        asked: &'a mut Vec<u32>,
+    }
+
+    impl ClipboardAccess for FakeClipboard<'_> {
+        fn has_format(&mut self, format: u32) -> bool {
+            self.formats.iter().any(|(held, _)| *held == format)
+        }
+
+        fn read_format(&mut self, format: u32, take: Take<'_>) -> Result<Option<Vec<u8>>> {
+            self.asked.push(format);
             let _lock = lock(&LOCK);
-            formats
+            self.formats
                 .iter()
                 .find(|(held, _)| *held == format)
                 .map(|(_, bytes)| take(bytes))
                 .transpose()
+        }
+    }
+
+    fn fake<'a>(
+        formats: Vec<(u32, Vec<u8>)>,
+        asked: &'a mut Vec<u32>,
+        opens: &'a mut usize,
+    ) -> impl FnMut(ClipboardFetch<'_>) -> Result<FetchStep> + 'a {
+        move |work| {
+            *opens += 1;
+            let mut access = FakeClipboard {
+                formats: &formats,
+                asked,
+            };
+            work(&mut access)
         }
     }
     const PNG: u32 = 0xc000;
@@ -490,22 +610,37 @@ mod tests {
         let image = picture();
         let dib = clipboard_image::encode_dibv5(&image).unwrap();
         let mut asked = Vec::new();
-        let png = image_png(PNG, 1 << 20, fake(vec![(CF_DIBV5, dib)], &mut asked))
-            .unwrap()
-            .expect("an image");
+        let mut opens = 0;
+        let png = image_png(
+            PNG,
+            1 << 20,
+            fake(vec![(CF_DIBV5, dib)], &mut asked, &mut opens),
+        )
+        .unwrap()
+        .expect("an image");
         assert_eq!(clipboard_image::decode_png(&png).unwrap(), image);
         assert_eq!(asked, [PNG, CF_DIBV5]);
+        assert_eq!(opens, 1);
         // A PNG there passes without what follows it, within the limit.
         let held = clipboard_image::encode_png(&image).unwrap();
         let held_len = held.len();
         let mut padded = held.clone();
         padded.extend_from_slice(&[0; 64]);
         let mut asked = Vec::new();
-        let read = image_png(PNG, 1 << 20, fake(vec![(PNG, padded.clone())], &mut asked));
+        let mut opens = 0;
+        let read = image_png(
+            PNG,
+            1 << 20,
+            fake(vec![(PNG, padded.clone())], &mut asked, &mut opens),
+        );
         assert_eq!(read.unwrap(), Some(held));
+        assert_eq!(opens, 1);
         // Over the byte limit, the size and the limit are named, not the
         // pixel limits.
-        let too_large = image_png(PNG, 16, fake(vec![(PNG, padded)], &mut asked)).unwrap_err();
+        let mut opens = 0;
+        let too_large =
+            image_png(PNG, 16, fake(vec![(PNG, padded)], &mut asked, &mut opens)).unwrap_err();
+        assert_eq!(opens, 1);
         assert_eq!(
             too_large.downcast_ref(),
             Some(&ImageError::TooManyBytes {
@@ -518,11 +653,16 @@ mod tests {
         assert!(!message.contains("pixels"), "{message}");
         // So is a converted bitmap's PNG over it, without trying CF_DIB.
         let mut asked = Vec::new();
+        let mut opens = 0;
         let dib = clipboard_image::encode_dibv5(&image).unwrap();
         let converted = image_png(
             PNG,
             16,
-            fake(vec![(CF_DIBV5, dib.clone()), (CF_DIB, dib)], &mut asked),
+            fake(
+                vec![(CF_DIBV5, dib.clone()), (CF_DIB, dib)],
+                &mut asked,
+                &mut opens,
+            ),
         )
         .unwrap_err();
         assert!(matches!(
@@ -530,10 +670,27 @@ mod tests {
             Some(ImageError::TooManyBytes { max: 16, .. })
         ));
         assert_eq!(asked, [PNG, CF_DIBV5]);
+        assert_eq!(opens, 1);
+        let mut opens = 0;
         assert_eq!(
-            image_png(PNG, 1 << 20, fake(vec![], &mut asked)).unwrap(),
+            image_png(PNG, 1 << 20, fake(vec![], &mut asked, &mut opens)).unwrap(),
             None
         );
+        assert_eq!(opens, 1);
+        // CF_DIB alone is also read in a single clipboard open.
+        let mut asked = Vec::new();
+        let mut opens = 0;
+        let dib_only = clipboard_image::encode_dibv5(&image).unwrap();
+        let png = image_png(
+            PNG,
+            1 << 20,
+            fake(vec![(CF_DIB, dib_only)], &mut asked, &mut opens),
+        )
+        .unwrap()
+        .expect("a CF_DIB image");
+        assert_eq!(clipboard_image::decode_png(&png).unwrap(), image);
+        assert_eq!(asked, [PNG, CF_DIBV5, CF_DIB]);
+        assert_eq!(opens, 1);
     }
 
     #[test]
@@ -544,39 +701,64 @@ mod tests {
         let mut palette = dib.clone();
         palette[14] = 8;
         let mut asked = Vec::new();
+        let mut opens = 0;
         let png = image_png(
             PNG,
             1 << 20,
             fake(
                 vec![(CF_DIBV5, palette.clone()), (CF_DIB, dib.clone())],
                 &mut asked,
+                &mut opens,
             ),
         )
         .unwrap()
         .expect("the CF_DIB image");
         assert_eq!(clipboard_image::decode_png(&png).unwrap(), image);
         assert_eq!(asked, [PNG, CF_DIBV5, CF_DIB]);
-        // So does a CF_DIBV5 Windows fails to give.
-        let png = image_png(PNG, 1 << 20, |format, take: Take<'_>| match format {
-            CF_DIBV5 => bail!("GetClipboardData failed"),
-            CF_DIB => take(&dib).map(Some),
-            _ => Ok(None),
+        // So does a CF_DIBV5 Windows fails to give, in a single open.
+        struct ErroringDibV5<'a>(&'a [u8]);
+        impl ClipboardAccess for ErroringDibV5<'_> {
+            fn has_format(&mut self, format: u32) -> bool {
+                format == CF_DIBV5 || format == CF_DIB
+            }
+            fn read_format(&mut self, format: u32, take: Take<'_>) -> Result<Option<Vec<u8>>> {
+                match format {
+                    CF_DIBV5 => bail!("GetClipboardData failed"),
+                    CF_DIB => take(self.0).map(Some),
+                    _ => Ok(None),
+                }
+            }
+        }
+        let mut err_opens = 0usize;
+        let png = image_png(PNG, 1 << 20, |work| {
+            err_opens += 1;
+            let mut access = ErroringDibV5(&dib);
+            work(&mut access)
         })
         .unwrap();
         assert!(png.is_some());
+        assert_eq!(err_opens, 1);
         // With nothing after it, what was wrong is the answer, not "no image".
-        let error =
-            image_png(PNG, 1 << 20, fake(vec![(CF_DIBV5, palette)], &mut asked)).unwrap_err();
+        let mut opens = 0;
+        let error = image_png(
+            PNG,
+            1 << 20,
+            fake(vec![(CF_DIBV5, palette)], &mut asked, &mut opens),
+        )
+        .unwrap_err();
+        assert_eq!(opens, 1);
         assert!(matches!(
             error.downcast_ref(),
             Some(ImageError::Unsupported(_))
         ));
+        let mut opens = 0;
         let error = image_png(
             PNG,
             1 << 20,
-            fake(vec![(PNG, b"\x89PNG\r\n".to_vec())], &mut asked),
+            fake(vec![(PNG, b"\x89PNG\r\n".to_vec())], &mut asked, &mut opens),
         )
         .unwrap_err();
+        assert_eq!(opens, 1);
         assert!(matches!(
             error.downcast_ref(),
             Some(ImageError::Malformed(_))
@@ -587,13 +769,23 @@ mod tests {
     fn a_bitmap_longer_than_any_within_the_limits_is_not_copied() {
         let huge = vec![0u8; clipboard_image::MAX_DIB_BYTES + 1];
         let copied = std::cell::Cell::new(false);
-        let error = image_png(PNG, 1 << 20, |format, take: Take<'_>| {
-            if format != CF_DIBV5 {
-                return Ok(None);
+        struct HugeClipboard<'a>(&'a [u8], &'a std::cell::Cell<bool>);
+        impl ClipboardAccess for HugeClipboard<'_> {
+            fn has_format(&mut self, format: u32) -> bool {
+                format == CF_DIBV5
             }
-            let bytes = take(&huge)?;
-            copied.set(true);
-            Ok(Some(bytes))
+            fn read_format(&mut self, format: u32, take: Take<'_>) -> Result<Option<Vec<u8>>> {
+                if format != CF_DIBV5 {
+                    return Ok(None);
+                }
+                let bytes = take(self.0)?;
+                self.1.set(true);
+                Ok(Some(bytes))
+            }
+        }
+        let error = image_png(PNG, 1 << 20, |work| {
+            let mut access = HugeClipboard(&huge, &copied);
+            work(&mut access)
         })
         .unwrap_err();
         assert_eq!(error.downcast_ref(), Some(&ImageError::TooLarge));
@@ -632,11 +824,37 @@ mod tests {
             vec![PathBuf::from(r"C:\a.txt"), PathBuf::from(r"C:\b.txt")]
         );
 
+        assert!(decode_dropfiles(&encoded[..encoded.len() - 2]).is_err());
+        assert!(decode_dropfiles(&ansi[..ansi.len() - 1]).is_err());
+        let mut unpaired = encoded;
+        unpaired[20..22].copy_from_slice(&0xd800u16.to_le_bytes());
+        assert!(decode_dropfiles(&unpaired).is_err());
         assert!(encode_dropfiles(&[]).is_err());
         assert!(decode_dropfiles(&[0; 10]).is_err());
         let mut bad_offset = vec![0u8; 24];
         bad_offset[0..4].copy_from_slice(&100u32.to_le_bytes());
         assert!(decode_dropfiles(&bad_offset).is_err());
+
+        // Windows-1252 ANSI path decoding must preserve non-ASCII bytes via MultiByteToWideChar
+        // rather than substituting U+FFFD under UTF-8 lossy decoding.
+        assert_eq!(
+            decode_codepage(1252, b"C:\\Caf\xE9\\f\xF6\xF6.txt").unwrap(),
+            "C:\\Caf\u{00E9}\\f\u{00F6}\u{00F6}.txt"
+        );
+    }
+
+    #[test]
+    fn write_text_boundary_matches_read_max_bytes() {
+        // MAX_BYTES / 2 ASCII chars + NUL = MAX_BYTES + 2 bytes -> must be refused before write.
+        let too_long = "a".repeat(MAX_BYTES / 2);
+        assert!(encode_utf16_text(&too_long).is_err());
+
+        // Exact fit: (MAX_BYTES / 2 - 1) ASCII chars + NUL = MAX_BYTES bytes.
+        let exact_fit = "a".repeat(MAX_BYTES / 2 - 1);
+        let encoded = encode_utf16_text(&exact_fit).unwrap();
+        assert_eq!(encoded.len(), MAX_BYTES);
+
+        assert!(encode_utf16_text("hello\0world").is_err());
     }
 
     #[test]

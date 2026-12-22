@@ -53,18 +53,53 @@ pub struct Conditions {
     pub output: (i32, i32),
 }
 
+/// Caps a virtual HiDPI Metal drawable size (`drawable`, such as a 2x scaled `6880x2880` backing
+/// store on a `3440x1440` native panel) down to the display's physical panel resolution (`panel`),
+/// preserving aspect ratio so MetalFX never wastes GPU bandwidth upscaling past the panel only for
+/// WindowServer to downscale it back (nightjar#420).
+pub fn effective_output(drawable: (i32, i32), panel: (u32, u32)) -> (i32, i32) {
+    let (dw, dh) = drawable;
+    let (pw, ph) = (
+        i32::try_from(panel.0).unwrap_or(0),
+        i32::try_from(panel.1).unwrap_or(0),
+    );
+    if dw <= 0 || dh <= 0 || pw <= 0 || ph <= 0 || (dw <= pw && dh <= ph) {
+        return drawable;
+    }
+    let scale = (f64::from(pw) / f64::from(dw)).min(f64::from(ph) / f64::from(dh));
+    let w = ((f64::from(dw) * scale).round() as i32).clamp(1, pw);
+    let h = ((f64::from(dh) * scale).round() as i32).clamp(1, ph);
+    (w, h)
+}
+
 /// Why MetalFX does not draw the picture, as the overlay names it; None when it does.
 pub fn blocker(c: &Conditions) -> Option<&'static str> {
-    if c.failed { return Some("MetalFX unavailable"); }
-    if c.hdr { return Some("HDR"); }
-    if c.frame_warp { return Some("Frame Warp is on"); }
+    if c.failed {
+        return Some("MetalFX unavailable");
+    }
+    if c.hdr {
+        return Some("HDR");
+    }
+    if c.frame_warp {
+        return Some("Frame Warp is on");
+    }
     // Before the renderer: software decoding of 10-bit SDR also takes SDL's GPU renderer.
-    if !c.hardware { return Some("not a hardware-decoded picture"); }
-    if !c.metal_renderer { return Some("4:4:4 or PyroWave needs SDL's GPU renderer"); }
-    if c.bt2020 { return Some("BT.2020 colour"); }
+    if !c.hardware {
+        return Some("not a hardware-decoded picture");
+    }
+    if !c.metal_renderer {
+        return Some("4:4:4 or PyroWave needs SDL's GPU renderer");
+    }
+    if c.bt2020 {
+        return Some("BT.2020 colour");
+    }
     let (input, output) = (c.input, c.output);
-    if output.0 < input.0 || output.1 < input.1 || output == input { return Some("no upscale needed"); }
-    if output.0 > 16384 || output.1 > 16384 { return Some("output larger than 16384 pixels"); }
+    if output.0 < input.0 || output.1 < input.1 || output == input {
+        return Some("no upscale needed");
+    }
+    if output.0 > 16384 || output.1 > 16384 {
+        return Some("output larger than 16384 pixels");
+    }
     None
 }
 
@@ -251,20 +286,33 @@ mod tests {
     use super::*;
 
     fn info(color_space: i32, color_range: i32, ten_bit: i32) -> FrameInfo {
-        FrameInfo { color_space, color_range, ten_bit, ..unsafe { std::mem::zeroed() } }
+        FrameInfo {
+            color_space,
+            color_range,
+            ten_bit,
+            ..unsafe { std::mem::zeroed() }
+        }
     }
 
     /// The kernel's luma: (sample - offset) * scale.
-    fn luma(p: &[f32; 8], sample: f32) -> f32 { (sample - p[0]) * p[1] }
-    fn chroma(p: &[f32; 8], sample: f32) -> f32 { (sample - p[2]) * p[3] }
+    fn luma(p: &[f32; 8], sample: f32) -> f32 {
+        (sample - p[0]) * p[1]
+    }
+    fn chroma(p: &[f32; 8], sample: f32) -> f32 {
+        (sample - p[2]) * p[3]
+    }
 
-    fn close(a: f32, b: f32) -> bool { (a - b).abs() < 1e-3 }
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-3
+    }
 
     #[test]
     fn eight_bit_video_and_full_range_map_black_white_and_neutral_chroma() {
         let video = conversion(&info(1, 1, 0));
         assert!(close(luma(&video, 16.0 / 255.0), 0.0) && close(luma(&video, 235.0 / 255.0), 1.0));
-        assert!(close(chroma(&video, 128.0 / 255.0), 0.0) && close(chroma(&video, 240.0 / 255.0), 0.5));
+        assert!(
+            close(chroma(&video, 128.0 / 255.0), 0.0) && close(chroma(&video, 240.0 / 255.0), 0.5)
+        );
         let full = conversion(&info(1, 2, 0));
         assert!(close(luma(&full, 0.0), 0.0) && close(luma(&full, 1.0), 1.0));
         assert!(close(chroma(&full, 128.0 / 255.0), 0.0));
@@ -276,7 +324,9 @@ mod tests {
         let sample = |v: f32| v * 64.0 / 65535.0;
         let video = conversion(&info(1, 1, 1));
         assert!(close(luma(&video, sample(64.0)), 0.0) && close(luma(&video, sample(940.0)), 1.0));
-        assert!(close(chroma(&video, sample(512.0)), 0.0) && close(chroma(&video, sample(960.0)), 0.5));
+        assert!(
+            close(chroma(&video, sample(512.0)), 0.0) && close(chroma(&video, sample(960.0)), 0.5)
+        );
         let full = conversion(&info(1, 2, 1));
         assert!(close(luma(&full, sample(0.0)), 0.0) && close(luma(&full, sample(1023.0)), 1.0));
     }
@@ -284,36 +334,107 @@ mod tests {
     #[test]
     fn matrices_are_bt601_for_its_spaces_and_bt709_otherwise() {
         // [Cr->R, Cb->G, Cr->G, Cb->B] of each standard.
-        for (space, expected) in [(5, [1.402, -0.3441, -0.7141, 1.772]), (6, [1.402, -0.3441, -0.7141, 1.772]),
-            (1, [1.5748, -0.1873, -0.4681, 1.8556]), (2, [1.5748, -0.1873, -0.4681, 1.8556])] {
+        for (space, expected) in [
+            (5, [1.402, -0.3441, -0.7141, 1.772]),
+            (6, [1.402, -0.3441, -0.7141, 1.772]),
+            (1, [1.5748, -0.1873, -0.4681, 1.8556]),
+            (2, [1.5748, -0.1873, -0.4681, 1.8556]),
+        ] {
             let p = conversion(&info(space, 1, 0));
             for (got, want) in p[4..].iter().zip(expected) {
-                assert!(close(*got, want), "space {space}: {:?} against {expected:?}", &p[4..]);
+                assert!(
+                    close(*got, want),
+                    "space {space}: {:?} against {expected:?}",
+                    &p[4..]
+                );
             }
         }
     }
 
     fn drawable() -> Conditions {
-        Conditions { failed: false, hdr: false, frame_warp: false, metal_renderer: true, hardware: true, bt2020: false,
-            input: (1920, 1080), output: (2880, 1620) }
+        Conditions {
+            failed: false,
+            hdr: false,
+            frame_warp: false,
+            metal_renderer: true,
+            hardware: true,
+            bt2020: false,
+            input: (1920, 1080),
+            output: (2880, 1620),
+        }
     }
 
     #[test]
     fn an_enlarged_hardware_sdr_picture_is_drawn_and_each_exclusion_names_itself() {
         assert_eq!(blocker(&drawable()), None);
-        let named = |change: fn(&mut Conditions)| { let mut c = drawable(); change(&mut c); blocker(&c) };
+        let named = |change: fn(&mut Conditions)| {
+            let mut c = drawable();
+            change(&mut c);
+            blocker(&c)
+        };
         assert_eq!(named(|c| c.failed = true), Some("MetalFX unavailable"));
         assert_eq!(named(|c| c.hdr = true), Some("HDR"));
         assert_eq!(named(|c| c.frame_warp = true), Some("Frame Warp is on"));
-        assert_eq!(named(|c| c.metal_renderer = false), Some("4:4:4 or PyroWave needs SDL's GPU renderer"));
-        assert_eq!(named(|c| c.hardware = false), Some("not a hardware-decoded picture"));
+        assert_eq!(
+            named(|c| c.metal_renderer = false),
+            Some("4:4:4 or PyroWave needs SDL's GPU renderer")
+        );
+        assert_eq!(
+            named(|c| c.hardware = false),
+            Some("not a hardware-decoded picture")
+        );
         assert_eq!(named(|c| c.bt2020 = true), Some("BT.2020 colour"));
         // Software-decoded 10-bit SDR takes SDL's GPU renderer too; its decoding is the reason.
-        assert_eq!(named(|c| { c.hardware = false; c.metal_renderer = false; }), Some("not a hardware-decoded picture"));
+        assert_eq!(
+            named(|c| {
+                c.hardware = false;
+                c.metal_renderer = false;
+            }),
+            Some("not a hardware-decoded picture")
+        );
         assert_eq!(named(|c| c.output = c.input), Some("no upscale needed"));
         assert_eq!(named(|c| c.output = (1280, 720)), Some("no upscale needed"));
-        assert_eq!(named(|c| c.output = (2880, 1000)), Some("no upscale needed"));
-        assert_eq!(named(|c| c.output = (20000, 11250)), Some("output larger than 16384 pixels"));
+        assert_eq!(
+            named(|c| c.output = (2880, 1000)),
+            Some("no upscale needed")
+        );
+        assert_eq!(
+            named(|c| c.output = (20000, 11250)),
+            Some("output larger than 16384 pixels")
+        );
+    }
+
+    #[test]
+    fn effective_output_caps_virtual_hidpi_backing_to_physical_panel_pixels() {
+        // BetterDisplay / macOS 2x HiDPI on a 3440x1440 panel: 6880x2880 fullscreen and 6584x2756
+        // maximized window both cap to 3440x1440, so a native 3440x1440 stream needs no upscale.
+        let capped_fs = effective_output((6880, 2880), (3440, 1440));
+        assert_eq!(capped_fs, (3440, 1440));
+        assert_eq!(
+            blocker(&Conditions {
+                input: (3440, 1440),
+                output: capped_fs,
+                ..drawable()
+            }),
+            Some("no upscale needed")
+        );
+        let capped_max = effective_output((6584, 2756), (3440, 1440));
+        assert_eq!(capped_max, (3440, 1440));
+        assert_eq!(
+            blocker(&Conditions {
+                input: (3440, 1440),
+                output: capped_max,
+                ..drawable()
+            }),
+            Some("no upscale needed")
+        );
+        // 1080p stream pillarboxed inside a 2x HiDPI 3440x1440 panel (5120x2880 backing) upscales
+        // cleanly to the physical 1440p height (2560x1440) instead of 4x wasted pixels.
+        assert_eq!(effective_output((5120, 2880), (3440, 1440)), (2560, 1440));
+        // Real 5K Studio Display (5120x2880 native) keeps full 5K MetalFX upscaling unchanged.
+        assert_eq!(effective_output((5120, 2880), (5120, 2880)), (5120, 2880));
+        // Unknown panel size (0x0) leaves drawable dimensions untouched.
+        assert_eq!(effective_output((3840, 2160), (0, 0)), (3840, 2160));
     }
 
     #[test]
@@ -321,7 +442,10 @@ mod tests {
         let patch = include_str!("../../../vendor/sdl3-src/patches/metal-command-queue.patch");
         let prop = PROP_RENDERER_METAL_COMMAND_QUEUE_POINTER.to_str().unwrap();
         assert!(patch.contains("src/render/metal/SDL_render_metal.m"));
-        assert!(patch.contains(&format!("\"{prop}\"")), "patch must expose {prop}");
+        assert!(
+            patch.contains(&format!("\"{prop}\"")),
+            "patch must expose {prop}"
+        );
         assert!(patch.contains("data.mtlcmdqueue"));
     }
 }

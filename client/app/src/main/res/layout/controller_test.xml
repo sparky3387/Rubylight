@@ -6,13 +6,73 @@
     android:layout_width="match_parent" android:layout_height="wrap_content"
     android:orientation="vertical">
 
-    <TextView style="@style/HelpTopic.Body" android:text="@string/controller_test_hint" />
     <TextView android:id="@+id/controller_test_device"
         android:layout_width="match_parent" android:layout_height="wrap_content"
         android:layout_marginTop="@dimen/space_m"
         android:accessibilityLiveRegion="polite"
         android:textAppearance="@style/TextAppearance.Nightjar.Label"
         android:textColor="?attr/colorPrimary" />
+
+    <TextView android:id="@+id/controller_live_hint"
+        style="@style/HelpTopic.Body" android:accessibilityLiveRegion="polite"
+        android:text="@string/controller_test_hint" />
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/controller_live_toggle"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="@string/controller_live_start" />
+    <com.limelight.ui.ControllerStudioCardView
+        android:id="@+id/controller_live_card"
+        android:layout_width="match_parent" android:layout_height="wrap_content" />
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/controller_live_tune" style="?attr/nightjarButtonTonalStyle"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="@string/controller_live_tune" />
+    <LinearLayout android:id="@+id/controller_live_tuning"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:orientation="vertical" android:visibility="gone">
+
+        <TextView style="@style/HelpTopic.Body" android:text="@string/controller_live_tune_hint" />
+
+        <TextView android:id="@+id/controller_live_inner_label"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/space_s"
+            android:textAppearance="@style/TextAppearance.Nightjar.Label" />
+        <com.limelight.ui.StepSlider android:id="@+id/controller_live_inner"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:minHeight="48dp" android:saveEnabled="false" />
+
+        <TextView android:id="@+id/controller_live_outer_label"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/space_s"
+            android:textAppearance="@style/TextAppearance.Nightjar.Label" />
+        <com.limelight.ui.StepSlider android:id="@+id/controller_live_outer"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:minHeight="48dp" android:saveEnabled="false" />
+
+        <TextView android:id="@+id/controller_live_trigger_label"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:layout_marginTop="@dimen/space_s"
+            android:textAppearance="@style/TextAppearance.Nightjar.Label" />
+        <com.limelight.ui.StepSlider android:id="@+id/controller_live_trigger"
+            android:layout_width="match_parent" android:layout_height="wrap_content"
+            android:minHeight="48dp" android:saveEnabled="false" />
+
+        <LinearLayout android:orientation="horizontal"
+            android:layout_width="match_parent" android:layout_height="wrap_content">
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/controller_live_cancel" style="?attr/nightjarButtonTonalStyle"
+                android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                android:layout_marginEnd="@dimen/space_s"
+                android:text="@android:string/cancel" />
+            <com.google.android.material.button.MaterialButton android:id="@+id/controller_live_save"
+                android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+                android:text="@string/controller_live_save" />
+        </LinearLayout>
+    </LinearLayout>
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/controller_live_remap" style="?attr/nightjarButtonTonalStyle"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:text="@string/controller_mapping_title" />
 
     <TextView style="@style/HelpTopic.Heading" android:text="@string/controller_test_buttons"
         android:accessibilityHeading="true" tools:targetApi="p" />

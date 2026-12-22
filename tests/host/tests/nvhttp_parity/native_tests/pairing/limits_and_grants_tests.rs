@@ -8,8 +8,13 @@ async fn after_a_wrong_pin_the_address_waits_and_another_one_does_not() {
     run(&f, &approver, "TV", "1111", "2222")
         .await
         .assert_error(422, "wrong_pin");
-    // The look-alike asks again at once: the same PIN must not reach it.
-    let (_, id) = asking(&f, "TV").await;
+    // The look-alike asks again at once with a distinct certificate: the same PIN must not reach it.
+    let lookalike_identity = test_extra_identity();
+    assert_ne!(
+        lookalike_identity.certificate,
+        test_client_identity().certificate
+    );
+    let (_, id) = asking_with(&f, "TV", lookalike_identity).await;
     assert_eq!(listed(&f, &approver).await, ["TV"]);
     approve(&f, &approver, &id, "2222")
         .await
@@ -17,7 +22,7 @@ async fn after_a_wrong_pin_the_address_waits_and_another_one_does_not() {
     assert!(f.host.pins.lock().unwrap().contains_key(&id));
     assert!(f.host.approvals.lock().unwrap().is_idle());
     // Another address is not held up by it.
-    let client = Identity::generate().unwrap();
+    let client = unused_test_identity(&f.host);
     let request = device_request(&client, "Console", None);
     let host = f.host.clone();
     let elsewhere: std::net::IpAddr = "192.168.4.9".parse().unwrap();
@@ -160,7 +165,7 @@ async fn a_malformed_pin_or_body_leaves_the_request_waiting() {
 async fn deny_ends_the_devices_wait_and_answers_the_rest() {
     let f = Fixture::new();
     let approver = other_device(&f, ALL, true);
-    let client = Identity::generate().unwrap();
+    let client = test_client_identity();
     let request = device_request(&client, "TV", None);
     let host = f.host.clone();
     let waiting = tokio::spawn(async move { do_pair(host, &request, PEER.parse().unwrap()).await });
@@ -296,7 +301,11 @@ fn the_notices_name_both_devices_and_cut_long_names() {
 
 /// A device paired with the console's one-time PIN, nobody approving.
 async fn pair_from_the_console(f: &Fixture, name: &str) -> Client {
-    let client = Identity::generate().unwrap();
+    let client = match name {
+        "Phone" => test_client_identity(),
+        "Tablet" => test_other_identity(),
+        _ => unused_test_identity(&f.host),
+    };
     f.host.otp.lock().unwrap().typed = Some(one_time_pin("1234", "phrase", None));
     let request = device_request(&client, name, Some(("1234", "phrase")));
     do_pair(f.host.clone(), &request, PEER.parse().unwrap())
@@ -428,7 +437,10 @@ async fn approve_new_devices_lost_during_the_handshake_refuses_the_new_device() 
 async fn an_ipv6_prefix_holds_two_pending_requests_whatever_address_it_rotates_to() {
     let f = Fixture::new();
     for (name, address) in [("TV", "fd00:1:2:3::1"), ("Tablet", "fd00:1:2:3::2")] {
-        let client = Identity::generate().unwrap();
+        let client = match name {
+            "TV" => test_client_identity(),
+            _ => test_other_identity(),
+        };
         let request = device_request(&client, name, None);
         let host = f.host.clone();
         let peer: std::net::IpAddr = address.parse().unwrap();
@@ -440,7 +452,7 @@ async fn an_ipv6_prefix_holds_two_pending_requests_whatever_address_it_rotates_t
         .await;
     }
     // A third privacy address of the same /64 is refused at once instead of waiting for a PIN.
-    let client = Identity::generate().unwrap();
+    let client = test_extra_identity();
     let rotated: std::net::IpAddr = "fd00:1:2:3:aaaa:bbbb:cccc:3".parse().unwrap();
     let refused = tokio::time::timeout(
         Duration::from_secs(5),

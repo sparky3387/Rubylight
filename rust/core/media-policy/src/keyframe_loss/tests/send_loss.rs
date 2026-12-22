@@ -212,10 +212,8 @@ fn asking_again_for_a_keyframe_the_host_refused_does_not_confirm_a_send_latch() 
 
 #[test]
 fn a_refused_keyframe_stays_the_host_s_loss_past_the_abandoned_ring() {
-    // A 240 fps stream on a flapping adapter: after refused recovery
-    // keyframe 104, nine more frames are given up, more than the eight
-    // the abandoned ring holds, and the client asks again within
-    // DECODE_QUEUE frames of 104.
+    // The client asks again within DECODE_QUEUE sent frames of the
+    // refused recovery keyframe, despite a gap in wire frame numbers.
     let t0 = Instant::now();
     let mut loss = send_latched(t0);
     let t = t0 + Duration::from_millis(20);
@@ -227,6 +225,10 @@ fn a_refused_keyframe_stays_the_host_s_loss_past_the_abandoned_ring() {
         loss.sending_at(frame, false, sent);
         loss.abandoned(frame, PERIOD, sent);
     }
+    assert!(loss.is_abandoned(104));
+    let reused = 104 + FEC_WINDOW;
+    loss.sending_at(reused, false, sent);
+    loss.abandoned(reused, PERIOD, sent);
     assert!(!loss.is_abandoned(104));
     assert_eq!(loss.requested(t + Duration::from_millis(60)), None);
     assert_eq!(loss.kind(), Some(LatchKind::Send));

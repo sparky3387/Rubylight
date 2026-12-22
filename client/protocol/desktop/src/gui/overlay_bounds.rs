@@ -10,7 +10,11 @@ pub(super) fn primitive_bounds(primitives: &[ClippedPrimitive], ppp: f32) -> Opt
         return None;
     }
     let mut acc: Option<[i32; 4]> = None;
-    for ClippedPrimitive { clip_rect, primitive } in primitives {
+    for ClippedPrimitive {
+        clip_rect,
+        primitive,
+    } in primitives
+    {
         if !clip_rect.min.x.is_finite()
             || !clip_rect.min.y.is_finite()
             || !clip_rect.max.x.is_finite()
@@ -33,8 +37,12 @@ pub(super) fn primitive_bounds(primitives: &[ClippedPrimitive], ppp: f32) -> Opt
         ];
         let rect = match primitive {
             egui::epaint::Primitive::Mesh(mesh) => {
-                let Some(raw) = mesh_bounds(mesh, ppp) else { continue };
-                let Some(clipped) = intersect(raw, clip) else { continue };
+                let Some(raw) = mesh_bounds(mesh, ppp) else {
+                    continue;
+                };
+                let Some(clipped) = intersect(raw, clip) else {
+                    continue;
+                };
                 clipped
             }
             egui::epaint::Primitive::Callback(_) => clip,
@@ -76,12 +84,22 @@ fn mesh_bounds(mesh: &egui::epaint::Mesh, ppp: f32) -> Option<[i32; 4]> {
 }
 
 fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
-    let r = [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])];
+    let r = [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ];
     (r[0] < r[2] && r[1] < r[3]).then_some(r)
 }
 
 fn union(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
-    [a[0].min(b[0]), a[1].min(b[1]), a[2].max(b[2]), a[3].max(b[3])]
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
+    ]
 }
 
 #[cfg(test)]
@@ -95,10 +113,26 @@ mod tests {
         let uv = Pos2::ZERO;
         let c = Color32::WHITE;
         mesh.vertices = vec![
-            Vertex { pos: Pos2::new(min.0, min.1), uv, color: c },
-            Vertex { pos: Pos2::new(max.0, min.1), uv, color: c },
-            Vertex { pos: Pos2::new(max.0, max.1), uv, color: c },
-            Vertex { pos: Pos2::new(min.0, max.1), uv, color: c },
+            Vertex {
+                pos: Pos2::new(min.0, min.1),
+                uv,
+                color: c,
+            },
+            Vertex {
+                pos: Pos2::new(max.0, min.1),
+                uv,
+                color: c,
+            },
+            Vertex {
+                pos: Pos2::new(max.0, max.1),
+                uv,
+                color: c,
+            },
+            Vertex {
+                pos: Pos2::new(min.0, max.1),
+                uv,
+                color: c,
+            },
         ];
         mesh.indices = vec![0, 1, 2, 0, 2, 3];
         mesh
@@ -134,7 +168,13 @@ mod tests {
             clip_rect: Rect::from_min_max(Pos2::ZERO, Pos2::new(1920.0, 1080.0)),
             primitive: Primitive::Mesh(quad((800.0, 980.0), (1120.0, 1020.0))),
         };
-        assert_eq!(primitive_bounds(std::slice::from_ref(&clipped), 1.0), Some([19, 19, 101, 51]));
-        assert_eq!(primitive_bounds(&[clipped, toast], 1.0), Some([19, 19, 1122, 1022]));
+        assert_eq!(
+            primitive_bounds(std::slice::from_ref(&clipped), 1.0),
+            Some([19, 19, 101, 51])
+        );
+        assert_eq!(
+            primitive_bounds(&[clipped, toast], 1.0),
+            Some([19, 19, 1122, 1022])
+        );
     }
 }

@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The two destinations belong to the PC named immediately above them. -->
+<com.limelight.console.HomeTabBar xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/home_destinations" android:layout_width="match_parent"
+    android:layout_height="@dimen/home_destination_height" android:orientation="horizontal"
+    android:background="?attr/glassCanvas" android:visibility="gone" android:baselineAligned="false">
+    <com.google.android.material.button.MaterialButton android:id="@+id/home_games"
+        style="@style/Widget.Nightjar.HomeDestination"
+        android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1"
+        android:text="@string/home_games" android:nextFocusRight="@+id/home_work" />
+    <com.google.android.material.button.MaterialButton android:id="@id/home_work"
+        style="@style/Widget.Nightjar.HomeDestination"
+        android:layout_width="0dp" android:layout_height="match_parent" android:layout_weight="1"
+        android:layout_marginStart="@dimen/space_s" android:text="@string/home_work"
+        android:nextFocusLeft="@id/home_games" />
+</com.limelight.console.HomeTabBar>

@@ -57,7 +57,10 @@ async fn a_hook_is_added_edited_and_deleted_and_its_secret_shown_once() {
         json!([{"url": url, "events": ["app.started", "app.stopped"], "last": null}])
     );
     assert_eq!(listed["max"], butterpollo_stream::webhooks::MAX_HOOKS);
-    assert_eq!(listed["events"].as_array().unwrap().len(), 9);
+    assert_eq!(
+        listed["events"].as_array().unwrap().len(),
+        butterpollo_session::webhook::EVENTS.len()
+    );
     assert!(!listed.to_string().contains(&secret));
     // Nor through the settings API, which would show it as a custom key.
     let config = value(

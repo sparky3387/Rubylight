@@ -68,17 +68,10 @@ public class ApplistPollerLifecycleTest {
 
     private void assertLateResponseDiscarded(boolean restart) throws Exception {
         com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
-        KeyPairGenerator gen = KeyPairGenerator.getInstance("RSA");
-        gen.initialize(2048);
-        KeyPair keys = gen.generateKeyPair();
-        X500Name name = new X500Name("CN=ApplistFixture");
-        X509Certificate cert = new JcaX509CertificateConverter().getCertificate(
-                new JcaX509v3CertificateBuilder(
-                        name, BigInteger.ONE, new Date(0), new Date(4102444800000L), name, keys.getPublic())
-                        .build(new JcaContentSignerBuilder("SHA256withRSA").build(keys.getPrivate())));
+        X509Certificate cert = com.limelight.nvstream.http.TestHttpServer.hostCert();
         KeyStore ks = KeyStore.getInstance("PKCS12");
         ks.load(null, null);
-        ks.setKeyEntry("host", keys.getPrivate(), new char[0], new Certificate[] {cert});
+        ks.setKeyEntry("host", com.limelight.nvstream.http.TestHttpServer.hostKey(), new char[0], new Certificate[] {cert});
         KeyManagerFactory kmf = KeyManagerFactory.getInstance("SunX509", "SunJSSE");
         kmf.init(ks, new char[0]);
         SSLContext ssl = SSLContext.getInstance("TLS", "SunJSSE");

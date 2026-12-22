@@ -152,7 +152,7 @@ export interface Setting {
 
 /**
  * Not a setting: visibleWhen also gets the encoders Automatic would use on
- * this PC's GPUs ('amf', 'nvenc') under this name.
+ * this PC's GPUs ('amf', 'nvenc', 'qsv') under this name.
  */
 export const NATIVE_ENCODERS = '@native_encoders';
 

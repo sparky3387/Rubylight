@@ -1,0 +1,48 @@
+[package]
+name = "rubylight-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Standalone dual-mode MCP server for Rubylight and Nightjar Desktop."
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+base64 = "0.23"
+clap = { version = "4.6", features = ["derive"] }
+getrandom = "0.4"
+hex = "0.4"
+http = "1"
+http-body-util = "0.1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+rmcp = { version = "3.16.0", default-features = false, features = ["server", "macros", "base64", "transport-io", "transport-streamable-http-server"] }
+rubylight-native-api = { path = "../../client/protocol/native-api" }
+schemars = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.10"
+subtle = "2.6"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = "0.7"
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+
+# POSIX geteuid() and sysconf(_SC_CLK_TCK) for per-user default Unix socket paths and process identity on Linux/macOS.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+# Win32 process identity queries (OpenProcess, QueryFullProcessImageNameW, GetProcessTimes).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }
+
+[build-dependencies]
+embed-resource = "3.0.12"
+
+[dev-dependencies]
+butterpollo-session = { path = "../core/session" }
+tempfile = "3"

@@ -7,6 +7,10 @@ import com.limelight.preferences.HostDisplayChoice;
 import com.limelight.utils.HdrBrightness;
 import com.limelight.utils.HdrCalibrationStore;
 
+/**
+ * Stream launch configuration and {@link Builder} describing the target app, video mode,
+ * bitrate, codecs, HDR, audio, and display options.
+ */
 public class StreamConfiguration {
     public static final int INVALID_APP_ID = 0;
 
@@ -44,6 +48,8 @@ public class StreamConfiguration {
     private boolean clipboardSync;
     // The PC's display choice as saved for the PC the stream was started from; null: look it up.
     private HostDisplayChoice hostDisplay;
+    String hostKey;
+    String serverId;
     // The video FEC to ask a PC that lets the client choose; null sends nothing.
     private FecChoice fecChoice;
     private boolean hdrStaticOnly;
@@ -270,6 +276,12 @@ public class StreamConfiguration {
 
         public StreamConfiguration.Builder setClipboardSync(boolean enabled) {
             config.clipboardSync = enabled;
+            return this;
+        }
+
+        public StreamConfiguration.Builder setHostIdentity(String hostKey, String serverId) {
+            config.hostKey = hostKey;
+            config.serverId = serverId;
             return this;
         }
 

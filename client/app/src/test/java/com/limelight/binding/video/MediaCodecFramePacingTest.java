@@ -93,6 +93,34 @@ public class MediaCodecFramePacingTest {
     }
 
     @Test @Config(sdk = 30)
+    public void lowestLatencySkipsTheFractionalHoldUnlessTheHostLocksThePhase() {
+        long vsync = 1_000_000_000L;
+        long interval = 8_333_333L;
+        long release = vsync + 2 * interval + 1_000_000L;
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(activity.get(), FRAME_PACING_MIN_LATENCY);
+            PreferenceConfiguration prefs = ReflectionHelpers.getField(renderer, "prefs");
+            prefs.fractionalVsync = true;
+            renderer.setStreamFrameRateMilliHz(60_000);
+            ReflectionHelpers.setField(renderer, "outputHasArrSupport", false);
+            ReflectionHelpers.setField(renderer, "vsyncTimeNs", vsync);
+            ReflectionHelpers.setField(renderer, "vsyncIntervalNs", interval);
+            ReflectionHelpers.setField(renderer, "vsyncPresentationDeadlineNs", 2_000_000L);
+            int refreshes = ReflectionHelpers.callInstanceMethod(renderer, "heldRefreshes");
+            assertEquals("60 fps on a 90 Hz screen would hold two refreshes", 2, refreshes);
+            long display = ReflectionHelpers.callInstanceMethod(renderer, "heldDisplayNs",
+                    ReflectionHelpers.ClassParameter.from(long.class, release));
+            assertEquals("lowest latency without the host's phase lock waits for nothing",
+                    release, display);
+            // A host that locks the phase keeps the hold.
+            ReflectionHelpers.setField(renderer, "hostPhaseLock", true);
+            long held = ReflectionHelpers.callInstanceMethod(renderer, "heldDisplayNs",
+                    ReflectionHelpers.ClassParameter.from(long.class, release));
+            assertTrue("held for its turn: " + held, held > release);
+        }
+    }
+
+    @Test @Config(sdk = 30)
     public void codecCallbackDeliveryDelayIsRecordedSeparatelyFromItsRenderTimestamp() throws Exception {
         try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
             ShadowSystemClock.advanceBy(Duration.ofSeconds(2));
@@ -183,9 +211,13 @@ public class MediaCodecFramePacingTest {
         int vrrTrims = runCadenceGuardResidencyCase(true, false);
         assertEquals("VRR must skip mismatched-refresh cadence trimming", 0, vrrTrims);
 
-        // Android 16 ARR active (outputHasArrSupport && !arrFixedTiming) stands aside as well.
-        int arrTrims = runCadenceGuardResidencyCase(false, true);
-        assertEquals("ARR must skip mismatched-refresh cadence trimming", 0, arrTrims);
+        // VRR off on an Android 16 ARR panel pins a fixed display mode (nightjar#382): trims like fixed refresh.
+        int arrVrrOffTrims = runCadenceGuardResidencyCase(false, true);
+        assertEquals("ARR panel with VRR off uses fixed timing and should trim sustained residency debt", 1, arrVrrOffTrims);
+
+        // Active Android 16 ARR (VRR on + ARR panel) stands aside from mismatched-refresh residency trimming.
+        int arrVrrOnTrims = runCadenceGuardResidencyCase(true, true);
+        assertEquals("active ARR with VRR on must skip mismatched-refresh cadence trimming", 0, arrVrrOnTrims);
     }
 
     private static int runCadenceGuardResidencyCase(boolean vrr, boolean arrSupported) throws Exception {
@@ -229,7 +261,7 @@ public class MediaCodecFramePacingTest {
                     info.presentationTimeUs = ptsUs;
                     renderer.framePresenter.releaseNewestOutput(i, ptsUs, info, clockNs);
                 }
-                if (vrr || arrSupported) {
+                if (vrr) {
                     assertTrue("adaptive refresh must not drop frames via cadence_residency", result.dropped.isEmpty());
                 } else {
                     assertEquals("fixed mismatched refresh should drop exactly one frame", 1, result.dropped.size());
@@ -291,7 +323,48 @@ public class MediaCodecFramePacingTest {
         return new MediaCodecDecoderRenderer(activity, prefs, null, 0, false, false, "", null);
     }
 
+    @Test public void burstSkipsTwoAlreadyDecodedPicturesBeforeTheSurfaceOrVulkanHandoff() throws Exception {
+        for (boolean vulkan : new boolean[]{false, true}) {
+            Result result = runQueue(FRAME_PACING_MIN_LATENCY, new long[]{2, 1, 0}, true, false, vulkan);
+            assertEquals(Arrays.asList(0, 1), result.dropped);
+            assertEquals(Collections.singletonList(2), result.rendered);
+            assertEquals(3, result.outputs);
+            assertTrue(result.formatRead);
+            assertEquals("Vulkan keeps the decoder PTS, direct output is due now",
+                    vulkan ? 0L : QueuedCodec.clockNs, result.timestampNs);
+        }
+    }
+
+    @Test public void aLoneLatencyOutputNeedsNoSecondCodecCallEvenAfterAReset() throws Exception {
+        for (boolean vulkan : new boolean[]{false, true}) {
+            for (int base : new int[]{0, 3}) {
+                Result single = runQueue(FRAME_PACING_MIN_LATENCY, new long[]{0}, false, false, vulkan, base);
+                assertEquals(1, single.dequeues);
+                assertEquals(Collections.singletonList(0), single.rendered);
+            }
+        }
+    }
+
+    @Test public void vulkanLeavesPacedOutputsAlone() throws Exception {
+        for (int mode : new int[]{FRAME_PACING_BALANCED, FRAME_PACING_CAP_FPS, FRAME_PACING_MAX_SMOOTHNESS}) {
+            Result paced = runQueue(mode, new long[]{2, 1, 0}, false, false, true);
+            assertEquals(1, paced.dequeues);
+            assertTrue(paced.dropped.isEmpty());
+            assertEquals(Collections.singletonList(0), paced.rendered);
+        }
+    }
+
     private static Result runQueue(int mode, long[] agesMs, boolean formatChange, boolean stopOnDrop) throws Exception {
+        return runQueue(mode, agesMs, formatChange, stopOnDrop, false);
+    }
+
+    private static Result runQueue(int mode, long[] agesMs, boolean formatChange, boolean stopOnDrop,
+                                   boolean vulkan) throws Exception {
+        return runQueue(mode, agesMs, formatChange, stopOnDrop, vulkan, 0);
+    }
+
+    private static Result runQueue(int mode, long[] agesMs, boolean formatChange, boolean stopOnDrop,
+                                   boolean vulkan, int base) throws Exception {
         try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
             ShadowSystemClock.advanceBy(Duration.ofSeconds(2));
             MediaCodecDecoderRenderer renderer = renderer(activity.get(), mode);
@@ -300,6 +373,9 @@ public class MediaCodecFramePacingTest {
             // counted back from it, so a slow scheduler never ages a frame or cuts a drain short.
             long clockNs = System.nanoTime();
             renderer.testClockNs = clockNs;
+            renderer.decoderDepthBase = base;
+            renderer.numFramesIn = base + agesMs.length;
+            if (vulkan) renderer.vulkanRenderer = new VulkanRendererBridge(0);
             Result result = new Result();
             QueuedCodec.clockNs = clockNs;
             QueuedCodec.renderer = renderer;
@@ -315,6 +391,7 @@ public class MediaCodecFramePacingTest {
                 Thread thread = ReflectionHelpers.getField(renderer, "rendererThread");
                 thread.join(5000);
                 assertFalse("Renderer did not finish its output turn", thread.isAlive());
+                result.outputs = renderer.numFramesOut;
                 return result;
             } finally {
                 renderer.stop();
@@ -327,6 +404,8 @@ public class MediaCodecFramePacingTest {
         final List<Integer> dropped = new ArrayList<>();
         final List<Integer> rendered = new ArrayList<>();
         int dequeues;
+        int outputs;
+        long timestampNs;
         boolean formatRead;
     }
 
@@ -373,6 +452,7 @@ public class MediaCodecFramePacingTest {
         }
 
         @Implementation public void releaseOutputBuffer(int index, long timestampNs) {
+            result.timestampNs = timestampNs;
             result.rendered.add(index);
             ReflectionHelpers.setField(renderer, "stopping", true);
         }

@@ -152,7 +152,7 @@ enum WireCipher {
 pub struct Sealer {
     cipher: WireCipher,
     v2: bool,
-    next_sequence: u32,
+    next_sequence: Option<u32>,
 }
 
 impl Sealer {
@@ -160,7 +160,7 @@ impl Sealer {
         Self {
             cipher: WireCipher::Aes(Box::new(Gcm::new(key))),
             v2,
-            next_sequence: 0,
+            next_sequence: Some(0),
         }
     }
 
@@ -168,16 +168,21 @@ impl Sealer {
         Self {
             cipher: WireCipher::ChaCha(Box::new(ChaCha::new(key))),
             v2: true,
-            next_sequence: 0,
+            next_sequence: Some(0),
         }
     }
 
     pub fn next_sequence(&self) -> u32 {
-        self.next_sequence
+        self.next_sequence.unwrap_or(u32::MAX)
+    }
+
+    /// Whether all 2^32 control-stream sequence numbers have been used.
+    pub fn is_exhausted(&self) -> bool {
+        self.next_sequence.is_none()
     }
 
     /// The datagram for one message: envelope header, tag, then the encrypted V2 header and
-    /// payload. `None` when the payload does not fit the envelope.
+    /// payload. `None` when the payload does not fit the envelope or the sequence space is exhausted.
     pub fn seal(&mut self, message_type: u16, payload: &[u8]) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         self.seal_into(message_type, payload, &mut out)
@@ -185,12 +190,16 @@ impl Sealer {
     }
 
     /// Seals one message into `out` (replacing its contents), returning `false` without
-    /// advancing the sequence number when `payload` does not fit the envelope.
+    /// advancing the sequence number when `payload` does not fit the envelope, or when the
+    /// 32-bit sequence space is exhausted (preventing AEAD nonce reuse).
     pub fn seal_into(&mut self, message_type: u16, payload: &[u8], out: &mut Vec<u8>) -> bool {
+        let Some(sequence) = self.next_sequence else {
+            out.clear();
+            return false;
+        };
         if payload.len() > MAX_PAYLOAD {
             return false;
         }
-        let sequence = self.next_sequence;
         let iv = control_iv(sequence, self.v2, Origin::Client);
         let body = INNER_HEADER_BYTES + payload.len();
         out.clear();
@@ -215,7 +224,7 @@ impl Sealer {
             return false;
         };
         out[ENCRYPTED_HEADER_BYTES..start].copy_from_slice(&tag);
-        self.next_sequence = sequence.wrapping_add(1);
+        self.next_sequence = sequence.checked_add(1);
         true
     }
 }
@@ -372,5 +381,27 @@ mod tests {
         assert!(window.accept(100_000));
         assert!(window.accept(99_999));
         assert!(!window.accept(99_999));
+    }
+
+    #[test]
+    fn sealer_fails_closed_when_32_bit_sequence_space_is_exhausted() {
+        let mut sealer = Sealer::new(&KEY, true);
+        sealer.next_sequence = Some(u32::MAX - 1);
+        assert!(!sealer.is_exhausted());
+
+        let msg_a = sealer.seal(0x5531, b"a").expect("u32::MAX - 1 seals");
+        let (seq_a, _, _) = packet::decrypt_control(&KEY, &msg_a, true).unwrap();
+        assert_eq!(seq_a, u32::MAX - 1);
+        assert!(!sealer.is_exhausted());
+
+        let msg_b = sealer.seal(0x5531, b"b").expect("u32::MAX seals");
+        let (seq_b, _, _) = packet::decrypt_control(&KEY, &msg_b, true).unwrap();
+        assert_eq!(seq_b, u32::MAX);
+        assert!(sealer.is_exhausted());
+
+        let mut buf = vec![0xaa; 8];
+        assert!(!sealer.seal_into(0x5531, b"c", &mut buf));
+        assert!(buf.is_empty());
+        assert!(sealer.seal(0x5531, b"d").is_none());
     }
 }

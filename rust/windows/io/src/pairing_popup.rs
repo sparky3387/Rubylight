@@ -484,14 +484,40 @@ fn post_dismiss_hwnd(hwnd: isize) {
     }
 }
 
-/// Whether this process runs in an interactive user desktop session (not Session 0).
-/// Standard Windows Service installs launch the host as `LocalSystem` inside interactive
-/// Session 1+, so `LocalSystem` is eligible whenever a user is signed in to that session.
+/// Whether the interactive desktop is currently the unlocked user `"Default"` desktop
+/// (never the lock screen, sign-in screen, screen saver, or UAC secure desktop).
+fn on_unlocked_default_desktop() -> bool {
+    on_unlocked_default_desktop_with(
+        crate::process::is_system(),
+        crate::input::secure_desktop_shown,
+        crate::input::input_desktop_name,
+    )
+}
+
+fn on_unlocked_default_desktop_with(
+    is_system: bool,
+    secure_desktop_shown: impl FnOnce() -> bool,
+    input_desktop_name: impl FnOnce() -> Option<String>,
+) -> bool {
+    if secure_desktop_shown() {
+        return false;
+    }
+    if is_system {
+        return input_desktop_name().is_some_and(|name| name.eq_ignore_ascii_case("Default"));
+    }
+    true
+}
+
+/// Whether this process runs in an interactive user desktop session (not Session 0)
+/// on an unlocked `"Default"` desktop. Standard Windows Service installs launch the host
+/// as `LocalSystem` inside interactive Session 1+, so `LocalSystem` is eligible whenever
+/// a user is signed in to that session and the secure desktop is not shown.
 pub fn interactive_session() -> bool {
     interactive_session_with(
         crate::process::current_session().ok(),
         crate::process::is_system(),
         crate::process::user_signed_in,
+        on_unlocked_default_desktop,
     )
 }
 
@@ -499,8 +525,11 @@ fn interactive_session_with(
     session: Option<u32>,
     is_system: bool,
     user_signed_in: impl FnOnce() -> bool,
+    unlocked_default_desktop: impl FnOnce() -> bool,
 ) -> bool {
-    session.is_some_and(|s| s != 0) && (!is_system || user_signed_in())
+    session.is_some_and(|s| s != 0)
+        && (!is_system || user_signed_in())
+        && unlocked_default_desktop()
 }
 
 /// Dismiss the active pairing PIN popup (pending or open) if it matches `request_id`
@@ -568,9 +597,29 @@ fn run_popup_window(
         return;
     }
 
+    if !on_unlocked_default_desktop() {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_generation(generation);
+        on_done(PopupOutcome::Cancelled);
+        return;
+    }
+
     // Attach this dedicated UI thread to the active input desktop before creating any window
     // so service-hosted LocalSystem processes in Session 1+ display on the visible desktop.
     let _ = crate::input::follow_input_desktop();
+
+    // Re-check after attaching in case Windows switched to the lock screen or UAC desktop
+    // between the pre-check and `OpenInputDesktop`.
+    if !on_unlocked_default_desktop() {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_generation(generation);
+        on_done(PopupOutcome::Cancelled);
+        return;
+    }
 
     let class_name = w!("RubylightPairingPinPopup");
     // SAFETY: All Win32 handles, class registration, and boxed `WindowState` live on this
@@ -697,20 +746,24 @@ unsafe extern "system" fn wnd_proc(
                 WM_ERASEBKGND => return LRESULT(1),
                 WM_DISMISS_POPUP => state.dispatch(hwnd, PopupInput::ExternalCancel),
                 WM_TIMER if wparam.0 == POLL_TIMER_ID => {
-                    let has_digits = !state.model.is_empty();
-                    let events = state
-                        .gamepad
-                        .as_mut()
-                        .map(|g| g.poll(has_digits))
-                        .unwrap_or_default();
-                    let mut done = false;
-                    for ev in events {
-                        if state.dispatch(hwnd, ev) {
-                            done = true;
-                            break;
+                    if crate::input::secure_desktop_shown() {
+                        state.dispatch(hwnd, PopupInput::ExternalCancel)
+                    } else {
+                        let has_digits = !state.model.is_empty();
+                        let events = state
+                            .gamepad
+                            .as_mut()
+                            .map(|g| g.poll(has_digits))
+                            .unwrap_or_default();
+                        let mut done = false;
+                        for ev in events {
+                            if state.dispatch(hwnd, ev) {
+                                done = true;
+                                break;
+                            }
                         }
+                        done || state.dispatch(hwnd, PopupInput::Tick(Instant::now()))
                     }
-                    done || state.dispatch(hwnd, PopupInput::Tick(Instant::now()))
                 }
                 WM_KEYDOWN => {
                     let vk = wparam.0 as u16;
@@ -986,12 +1039,33 @@ mod tests {
 
     #[test]
     fn interactive_session_allows_service_host_in_signed_in_user_session() {
-        assert!(!interactive_session_with(Some(0), true, || true));
-        assert!(!interactive_session_with(Some(0), false, || true));
-        assert!(!interactive_session_with(None, false, || true));
-        assert!(interactive_session_with(Some(1), false, || false));
-        assert!(interactive_session_with(Some(1), true, || true));
-        assert!(!interactive_session_with(Some(1), true, || false));
+        assert!(!interactive_session_with(Some(0), true, || true, || true));
+        assert!(!interactive_session_with(Some(0), false, || true, || true));
+        assert!(!interactive_session_with(None, false, || true, || true));
+        assert!(interactive_session_with(Some(1), false, || false, || true));
+        assert!(interactive_session_with(Some(1), true, || true, || true));
+        assert!(!interactive_session_with(Some(1), true, || false, || true));
+        // Lock screen / UAC secure desktop must never allow the pairing popup.
+        assert!(!interactive_session_with(Some(1), false, || true, || false));
+        assert!(!interactive_session_with(Some(1), true, || true, || false));
+        assert!(!on_unlocked_default_desktop_with(
+            true,
+            || true,
+            || Some("Default".into())
+        ));
+        assert!(!on_unlocked_default_desktop_with(
+            true,
+            || false,
+            || Some("Winlogon".into())
+        ));
+        assert!(!on_unlocked_default_desktop_with(true, || false, || None));
+        assert!(on_unlocked_default_desktop_with(
+            true,
+            || false,
+            || Some("Default".into())
+        ));
+        assert!(!on_unlocked_default_desktop_with(false, || true, || None));
+        assert!(on_unlocked_default_desktop_with(false, || false, || None));
     }
 
     #[test]

@@ -45,6 +45,5 @@
     <string name="library_import_controls_note">Layout Nightjar, oppure layout tastiera e file di tasti personalizzati di Artemis</string>
     <string name="library_import_controls_title">Controlli per %1$s</string>
     <string name="library_import_controls_replace">Sostituire i controlli a schermo di questo gioco su questo PC?</string>
-    <string name="library_import_controls_saved">Controlli salvati. Compariranno nel prossimo streaming di questo gioco.</string>
     <string name="library_import_controls_error">Impossibile leggere il file.</string>
 </resources>

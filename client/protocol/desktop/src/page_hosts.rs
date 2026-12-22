@@ -1,5 +1,5 @@
 //! Bridges `nightjar-core::http::HostClient` to the pure UI page traits (`CoopSource`,
-//! `FolderSource`, `NeuralSource`, `RemoteProbe`, `session_page::Api`) via a thin local newtype,
+//! `FolderSource`, `RemoteProbe`, `session_page::Api`) via a thin local newtype,
 //! plus stream overlay `Session and graphics` host helpers.
 
 use std::io::Read;
@@ -12,8 +12,7 @@ use nightjar_core::http::native_api::radeon::{Radeon, SettingsWrite};
 use nightjar_core::http::native_api::session::{ActionId, Session};
 use nightjar_core::http::{
     ClientIdentity, Coop, CoopJoined, Error, FileError, FileList, FolderEntries, HostCapabilities,
-    HostClient, NativeCapabilities, Neural, NeuralWrite, RemoteCheck, SharedFolder, TransferCancel,
-    Uploaded,
+    HostClient, NativeCapabilities, RemoteCheck, SharedFolder, TransferCancel, Uploaded,
 };
 use nightjar_desktop_config::hosts_types::Waker;
 use nightjar_desktop_config::strings::tr;
@@ -21,12 +20,11 @@ use nightjar_desktop_media::stream;
 use nightjar_desktop_ui::coop_page::CoopSource;
 use nightjar_desktop_ui::folders_page::FolderSource;
 use nightjar_desktop_ui::host_page::{RemoteAccess, RemoteProbe};
-use nightjar_desktop_ui::neural_page::NeuralSource;
 use nightjar_desktop_ui::session_page::{self, Hints, HostExit};
 use nightjar_desktop_ui::ui;
 use nightjar_desktop_ui::ui::files::FileHost;
 
-use crate::hosts::{client_for, Host};
+use crate::hosts::{Host, client_for};
 
 /// Local orphan-rule newtype wrapping [`PooledHostClient`] for UI page worker traits.
 pub struct HostClientPage(pub PooledHostClient);
@@ -59,7 +57,8 @@ impl FolderSource for HostClientPage {
         progress: &mut dyn FnMut(u64, u64),
         stop: &TransferCancel,
     ) -> Result<PathBuf, FileError> {
-        self.0.save_folder_file(id, path, listed, dir, progress, stop)
+        self.0
+            .save_folder_file(id, path, listed, dir, progress, stop)
     }
     fn upload(
         &self,
@@ -70,20 +69,38 @@ impl FolderSource for HostClientPage {
         progress: &mut dyn FnMut(u64, u64),
         stop: &TransferCancel,
     ) -> Result<Uploaded, FileError> {
-        self.0.upload_folder_file(id, path, file, length, progress, stop)
+        self.0
+            .upload_folder_file(id, path, file, length, progress, stop)
     }
     fn cancel(&self) {
         self.0.cancel_pending_requests();
     }
 }
 
-impl NeuralSource for HostClientPage {
-    fn neural(&self, app: &str) -> Result<Neural, Error> {
-        self.0.neural(app)
+impl ui::DvrClipSource for HostClientPage {
+    fn list(
+        &self,
+        limit: u32,
+        cursor: Option<&str>,
+    ) -> Result<nightjar_core::http::native_api::dvr::ClipList, String> {
+        self.0.dvr_clips(limit, cursor).map_err(|e| e.to_string())
     }
-    fn write(&self, write: &NeuralWrite) -> Result<Neural, Error> {
-        self.0.write_neural(write)
+
+    fn download(
+        &self,
+        id: &str,
+        dest: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<(std::path::PathBuf, u64), String> {
+        self.0
+            .download_dvr_clip_unique(id, dest, progress)
+            .map_err(|e| e.to_string())
     }
+
+    fn delete(&self, id: &str) -> Result<(), String> {
+        self.0.delete_dvr_clip(id).map_err(|e| e.to_string())
+    }
+
     fn cancel(&self) {
         self.0.cancel_pending_requests();
     }
@@ -151,11 +168,17 @@ impl FileHost for HostClientPage {
     }
 }
 
-fn page_client(identity: Option<&Arc<ClientIdentity>>, host: &Host) -> Result<HostClientPage, String> {
+fn page_client(
+    identity: Option<&Arc<ClientIdentity>>,
+    host: &Host,
+) -> Result<HostClientPage, String> {
     match identity {
-        Some(identity) => client_for(identity, &host.record, host.connect_address())
-            .map(HostClientPage),
-        None => Err(tr("Nightjar has no client identity yet. Restart Nightjar and try again.").to_owned()),
+        Some(identity) => {
+            client_for(identity, &host.record, host.connect_address()).map(HostClientPage)
+        }
+        None => Err(
+            tr("Nightjar has no client identity yet. Restart Nightjar and try again.").to_owned(),
+        ),
     }
 }
 
@@ -194,6 +217,37 @@ pub fn start_folders(
     }
 }
 
+/// Destination folder for saved DVR clips: OS Videos/`Nightjar Clips` (falling back to Downloads
+/// when a headless environment exposes no Videos directory).
+pub fn clips_output_dir() -> Result<PathBuf, String> {
+    let base = directories::UserDirs::new()
+        .and_then(|dirs| dirs.video_dir().map(Path::to_path_buf))
+        .or_else(|| {
+            directories::UserDirs::new().and_then(|dirs| dirs.download_dir().map(Path::to_path_buf))
+        })
+        .or_else(nightjar_desktop_config::downloads_dir)
+        .ok_or_else(|| {
+            tr(nightjar_desktop_config::strings::en(
+                "This system names no Videos folder, so clips cannot be saved.",
+            ))
+            .to_owned()
+        })?;
+    Ok(base.join("Nightjar Clips"))
+}
+
+/// Command::DvrClips: opens the Host Details Clips browser for `host`, reporting why if it cannot.
+pub fn start_dvr_clips(
+    clips: &mut ui::DvrClips,
+    identity: Option<&Arc<ClientIdentity>>,
+    host: &Host,
+    waker: Waker,
+) {
+    match page_client(identity, host) {
+        Ok(client) => clips.open(host.id, Arc::new(client), clips_output_dir(), waker),
+        Err(error) => clips.fail(host.id, error),
+    }
+}
+
 /// Command::Coop: opens the co-op sessions page for `host`, reporting why if it cannot.
 pub fn start_coop(
     coop: &mut nightjar_desktop_ui::coop_page::CoopSessions,
@@ -207,21 +261,6 @@ pub fn start_coop(
     }
 }
 
-/// Command::Neural: opens the Neural settings panel for `(host, game, app)`.
-pub fn start_neural(
-    neural: &mut nightjar_desktop_ui::neural_page::NeuralPanel,
-    identity: Option<&Arc<ClientIdentity>>,
-    host: &Host,
-    game: u32,
-    app: String,
-    waker: Waker,
-) {
-    match page_client(identity, host) {
-        Ok(client) => neural.open(host.id, game, app, Arc::new(client), waker),
-        Err(error) => neural.fail(host.id, game, error),
-    }
-}
-
 /// Command::OpenFiles: opens the Files page for `host` unless another host is still transferring.
 pub fn open_files(
     launcher: &mut ui::Launcher,
@@ -229,7 +268,12 @@ pub fn open_files(
     host: &Host,
     waker: Waker,
 ) {
-    if launcher.files.page.as_ref().is_some_and(|p| p.host == host.id) {
+    if launcher
+        .files
+        .page
+        .as_ref()
+        .is_some_and(|p| p.host == host.id)
+    {
         launcher.open(ui::Screen::Files(host.id));
         return;
     }
@@ -269,10 +313,7 @@ pub fn open_session_page(
     let record = streaming.plan.record.clone();
     let address = record.address.clone();
     let page = session_page::Page::open(
-        move || {
-            client_for(&identity, &record, &address)
-                .map(HostClientPage)
-        },
+        move || client_for(&identity, &record, &address).map(HostClientPage),
         waker,
     );
     if let Some(exit) = pending_exit {
@@ -309,7 +350,11 @@ pub fn connection_lines(
     session_page::connection_lines(
         &streaming.facts.host_name,
         stream::codec_name(streaming.facts.format),
-        (streaming.facts.width, streaming.facts.height, streaming.facts.fps),
+        (
+            streaming.facts.width,
+            streaming.facts.height,
+            streaming.facts.fps,
+        ),
         streaming.facts.bitrate_kbps,
         session_link,
         network,
@@ -506,7 +551,10 @@ mod tests {
         println!("{state:#?}");
         println!(
             "actions: {:?}",
-            state.actions(Hints { launch: true, host_control: false })
+            state.actions(Hints {
+                launch: true,
+                host_control: false
+            })
         );
     }
 }

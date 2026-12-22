@@ -34,6 +34,21 @@ class NightjarSettingsCatalogTest(unittest.TestCase):
         self.assertGreaterEqual(len(cat["desktop_setting"]), 110)
         self.assertGreaterEqual(len(cat["retired"]), 70)
         self.assertGreaterEqual(len(cat["renamed"]), 1)
+        a_pairs = {(s["key"], s["desktop_key"]) for s in cat["android_setting"] if "desktop_key" in s}
+        d_pairs = {(s["android_key"], s["key"]) for s in cat["desktop_setting"] if "android_key" in s}
+        self.assertEqual(a_pairs, d_pairs)
+
+    def test_load_catalog_rejects_asymmetric_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            dst = root / "protocol/policy/settings.toml"
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            text = (CLIENT_ROOT / "protocol/policy/settings.toml").read_text(encoding="utf-8")
+            broken = text.replace('desktop_key = "touch_mode"\n', "", 1)
+            self.assertNotEqual(broken, text)
+            dst.write_text(broken, encoding="utf-8", newline="\n")
+            with self.assertRaisesRegex(ValueError, "Asymmetric mapping"):
+                GEN.load_catalog(root)
 
     def test_all_generated_targets_are_current_lf_and_headed(self):
         stale = GEN.run(check=True, root=CLIENT_ROOT)

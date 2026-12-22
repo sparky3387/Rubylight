@@ -29,7 +29,6 @@
     <string name="profiles_copy_name">%1$s (cópia)</string>
     <string name="profiles_delete_title">Excluir %1$s?</string>
     <string name="profiles_delete_message">As transmissões que usavam este perfil passam a usar as configurações principais. Não é possível desfazer.</string>
-    <string name="profiles_deleted">Perfil excluído</string>
     <string name="profiles_in_use">Perfil em uso</string>
     <string name="profiles_none">Nenhum (configurações principais)</string>
     <string name="profiles_main_settings">configurações principais</string>
@@ -85,12 +84,10 @@
     <string name="layers_saved_context">As alterações valem para a próxima transmissão depois que você salvar.</string>
     <string name="layers_unsaved_context">Alterações não salvas</string>
     <string name="layers_unsaved_message">Suas alterações nestas configurações de transmissão não foram salvas.</string>
-    <string name="layers_reset">Limpar todos os valores</string>
     <string name="layers_reset_message">Todos os valores voltam para Não definido. Salve para aplicar.</string>
     <string name="layers_status_empty">Nada está definido aqui: cada valor vem dos níveis abaixo.</string>
     <string name="layers_status_custom">Volta todos os valores para Não definido.</string>
     <string name="layers_footer">Salve antes de sair. As alterações valem para a próxima transmissão, nunca para uma já em andamento.</string>
-    <string name="layers_not_set_value">Não definido (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">das configurações principais</string>
     <string name="layers_from_profile">do perfil %1$s</string>

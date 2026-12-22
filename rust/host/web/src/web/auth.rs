@@ -15,6 +15,8 @@ use cache::SIGN_INS;
 pub(super) use cache::SignIns;
 pub(super) use cache::{BASIC_CACHE, BasicCache};
 use serde_json::{Value, json};
+use std::hash::Hasher;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub(crate) fn cookie(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -243,6 +245,39 @@ pub(crate) async fn authenticated(
     false
 }
 
+struct CachedTokens {
+    generation: u64,
+    count: usize,
+    fingerprint: u64,
+    compiled: Arc<auth::CompiledTokens>,
+}
+
+static TOKEN_CATALOG_CACHE: OnceLock<Vec<auth::Scope>> = OnceLock::new();
+static TOKEN_CACHE: Mutex<Vec<CachedTokens>> = Mutex::new(Vec::new());
+
+struct HashWriter<H>(H);
+
+impl<H: std::hash::Hasher> std::io::Write for HashWriter<H> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn token_fingerprint(raw: &Value) -> Option<(usize, u64)> {
+    let arr = raw.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let mut writer = HashWriter(std::collections::hash_map::DefaultHasher::new());
+    serde_json::to_writer(&mut writer, raw).ok()?;
+    Some((arr.len(), writer.0.finish()))
+}
+
 pub(super) fn token_authenticated(
     h: &Shared,
     headers: &HeaderMap,
@@ -257,26 +292,83 @@ pub(super) fn token_authenticated(
         return false;
     };
     let credentials = h.credentials.read().unwrap();
-    let Some(credentials) = credentials.as_ref() else {
+    let Some(username) = credentials.as_ref().map(|c| c.username.clone()) else {
         return false;
     };
+    drop(credentials);
     // A token reaches only what the catalogue offers now: a scope saved before its route left the
     // catalogue (`/api/password` and `/api/browse` did) no longer works.
-    let catalog = super::token_catalog();
-    auth::read(&h.aliases.lock().unwrap()).is_ok_and(|mut tokens| {
-        for token in &mut tokens {
-            token.scopes.retain_mut(|scope| {
-                catalog
-                    .iter()
-                    .find(|offered| offered.path == scope.path)
-                    .is_some_and(|offered| {
-                        scope.methods.retain(|m| offered.methods.contains(m));
-                        !scope.methods.is_empty()
-                    })
-            });
+    let catalog = TOKEN_CATALOG_CACHE.get_or_init(super::token_catalog);
+    let compiled = loop {
+        let (generation, count, fingerprint) = {
+            let aliases = h.aliases.lock().unwrap();
+            let raw = &aliases["root"]["api_tokens"];
+            if raw.is_null() || raw == "" {
+                return false;
+            }
+            let Some((count, fingerprint)) = token_fingerprint(raw) else {
+                return false;
+            };
+            (super::tokens::generation(), count, fingerprint)
+        };
+        let cached = TOKEN_CACHE
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|entry| {
+                entry.generation == generation
+                    && entry.count == count
+                    && entry.fingerprint == fingerprint
+            })
+            .map(|entry| Arc::clone(&entry.compiled));
+        if let Some(compiled) = cached {
+            if super::tokens::generation() == generation {
+                break compiled;
+            }
+            continue;
         }
-        auth::permits(&tokens, secret, &credentials.username, path, method)
-    })
+        let tokens = {
+            let aliases = h.aliases.lock().unwrap();
+            let raw = &aliases["root"]["api_tokens"];
+            if raw.is_null() || raw == "" {
+                return false;
+            }
+            let Some((now_count, now_fingerprint)) = token_fingerprint(raw) else {
+                return false;
+            };
+            if super::tokens::generation() != generation
+                || now_count != count
+                || now_fingerprint != fingerprint
+            {
+                continue;
+            }
+            let Ok(tokens) = auth::read(&aliases) else {
+                return false;
+            };
+            tokens
+        };
+        let compiled = Arc::new(auth::CompiledTokens::new(&tokens, catalog));
+        if super::tokens::generation() == generation {
+            let mut cache = TOKEN_CACHE.lock().unwrap();
+            if !cache.iter().any(|entry| {
+                entry.generation == generation
+                    && entry.count == count
+                    && entry.fingerprint == fingerprint
+            }) {
+                if cache.len() >= 8 {
+                    cache.remove(0);
+                }
+                cache.push(CachedTokens {
+                    generation,
+                    count,
+                    fingerprint,
+                    compiled: Arc::clone(&compiled),
+                });
+            }
+            break compiled;
+        }
+    };
+    compiled.permits(secret, &username, path, method)
 }
 
 /// A state-changing request with Basic credentials needs no CSRF token
@@ -308,16 +400,88 @@ pub(super) fn basic_auth_cross_site(headers: &HeaderMap) -> bool {
     basic && (cross_site || form)
 }
 
-/// Whether `origin` is the console's own (`https://` and the request's Host) or one of
-/// `csrf_allowed_origins`.
-pub(super) fn origin_allowed(h: &Shared, headers: &HeaderMap, origin: &str) -> bool {
-    let own = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(|host| format!("https://{host}"));
-    if own.as_deref() == Some(origin) {
+fn valid_host_authority(raw: &str) -> Option<axum::http::uri::Authority> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b <= b' ' || b == b'\x7f' || matches!(b, b'/' | b'?' | b'#' | b'\\' | b'@'))
+    {
+        return None;
+    }
+    let authority = raw.parse::<axum::http::uri::Authority>().ok()?;
+    if authority.as_str() != raw || authority.host().is_empty() {
+        return None;
+    }
+    let after_host = if raw.starts_with('[') {
+        raw.split_once(']')?.1
+    } else {
+        raw.strip_prefix(authority.host())?
+    };
+    if !after_host.is_empty() {
+        let port = after_host.strip_prefix(':')?;
+        if port.is_empty()
+            || port.starts_with('0')
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || authority.port_u16().is_none()
+        {
+            return None;
+        }
+    }
+    Some(authority)
+}
+
+fn local_host_allowed(host: &str, pc_name: Option<&str>) -> bool {
+    let bare = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        // IP literals cannot be DNS-rebound; allow loopback, private LAN, link-local,
+        // and RFC 6598 CGNAT (100.64.0.0/10, e.g. Tailscale/overlay VPNs).
+        let ip = ip.to_canonical();
+        return ip.is_loopback()
+            || match ip {
+                std::net::IpAddr::V4(v4) => {
+                    let octets = v4.octets();
+                    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 64;
+                    v4.is_private() || v4.is_link_local() || is_cgnat
+                }
+                std::net::IpAddr::V6(v6) => v6.is_unique_local() || v6.is_unicast_link_local(),
+            };
+    }
+    if bare == "localhost" {
         return true;
     }
+    pc_name.is_some_and(|name| {
+        let name = name.trim_end_matches('.').to_ascii_lowercase();
+        !name.is_empty() && (bare == name || bare.strip_suffix(".local") == Some(name.as_str()))
+    })
+}
+
+fn host_authority_matches_origin(
+    headers: &HeaderMap,
+    origin: &str,
+) -> Option<axum::http::uri::Authority> {
+    let origin_authority = origin.strip_prefix("https://")?;
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let host_value = hosts.next()?;
+    if hosts.next().is_some() {
+        return None;
+    }
+    let host_raw = host_value.to_str().ok()?;
+    let authority = valid_host_authority(host_raw)?;
+    origin_authority
+        .eq_ignore_ascii_case(host_raw)
+        .then_some(authority)
+}
+
+fn origin_matches_host(headers: &HeaderMap, origin: &str, pc_name: Option<&str>) -> bool {
+    host_authority_matches_origin(headers, origin)
+        .is_some_and(|authority| local_host_allowed(authority.host(), pc_name))
+}
+
+fn configured_origin_allowed(h: &Shared, origin: &str) -> bool {
     let configured = h
         .config
         .read()
@@ -329,6 +493,19 @@ pub(super) fn origin_allowed(h: &Shared, headers: &HeaderMap, origin: &str) -> b
         .unwrap_or_default()
         .iter()
         .any(|allowed| allowed == origin)
+}
+
+/// Whether `origin` is the console's own (`https://` and a valid local `Host` authority)
+/// or one of `csrf_allowed_origins`. Rejects untrusted `Host` names to block DNS rebinding.
+pub(super) fn origin_allowed(h: &Shared, headers: &HeaderMap, origin: &str) -> bool {
+    let pc_name = butterpollo_win_io::net::host_name();
+    origin_matches_host(headers, origin, pc_name.as_deref()) || configured_origin_allowed(h, origin)
+}
+
+/// Whether `origin` matches the single validated HTTPS `Host` authority for public guest links
+/// (which may arrive over the internet via a public IP or DDNS hostname) or `csrf_allowed_origins`.
+pub(super) fn public_origin_allowed(h: &Shared, headers: &HeaderMap, origin: &str) -> bool {
+    host_authority_matches_origin(headers, origin).is_some() || configured_origin_allowed(h, origin)
 }
 
 async fn issue_session(
@@ -698,6 +875,88 @@ pub(super) fn delete_session(h: &Shared, hash: &str) -> anyhow::Result<Value> {
     Ok(json!({"status":true,"deleted":true}))
 }
 
+fn save_new_password(
+    h: &Shared,
+    previous: Option<&Credentials>,
+    new_username: String,
+    new_password: &str,
+    confirm_password: &str,
+) -> anyhow::Result<Value> {
+    if new_password != confirm_password {
+        anyhow::bail!("password confirmation does not match");
+    }
+    if h.credentials.read().unwrap().as_ref() != previous {
+        anyhow::bail!("credentials changed; please try again");
+    }
+    let c = Credentials::new(new_username, new_password)?;
+    // Invalidate durable sessions and API tokens before changing
+    // the password. A failed credential write may require another
+    // login; it cannot resurrect what the previous password let in.
+    let mut sessions = h.web_sessions.lock().unwrap();
+    h.revoke_sign_ins()?;
+    super::tokens::bump_generation();
+    sessions.clear();
+    h.save_credentials(&c)?;
+    *h.credentials.write().unwrap() = Some(c);
+    if let Some(previous) = previous {
+        BASIC_CACHE.lock().unwrap().forget(previous);
+    }
+    Ok(json!({"status":true}))
+}
+
+/// HTTP handler for `POST /api/password`. Gates current-password PBKDF2 checks
+/// behind [`SIGN_INS`] and [`SIGN_IN_VERIFY`] (returning `429` on lockout) so a
+/// stolen session cookie cannot hammer parallel PBKDF2 verifications.
+pub(super) async fn change_password_http(
+    h: &Shared,
+    connection: &Connection,
+    data: &Value,
+) -> Response {
+    let text = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
+    let previous = h.credentials.read().unwrap().clone();
+    if let Some(stored) = previous.clone() {
+        let peer = connection.peer.ip();
+        if !SIGN_INS.lock().unwrap().allowed(peer, Instant::now()) {
+            return error(StatusCode::TOO_MANY_REQUESTS, "try again in one minute");
+        }
+        let _verify = SIGN_IN_VERIFY.lock().await;
+        if !SIGN_INS.lock().unwrap().allowed(peer, Instant::now()) {
+            return error(StatusCode::TOO_MANY_REQUESTS, "try again in one minute");
+        }
+        let current_user = text("currentUsername").to_owned();
+        let current_pass = text("currentPassword").to_owned();
+        let verified =
+            tokio::task::spawn_blocking(move || stored.verifies(&current_user, &current_pass))
+                .await
+                .unwrap_or(false);
+        if !verified {
+            SIGN_INS.lock().unwrap().failed(peer, Instant::now());
+            return error(StatusCode::BAD_REQUEST, "current credentials do not match");
+        }
+        SIGN_INS.lock().unwrap().succeeded(peer);
+    }
+    let host = h.clone();
+    let new_username = text("newUsername").to_owned();
+    let new_password = text("newPassword").to_owned();
+    let confirm_password = text("confirmNewPassword").to_owned();
+    let saved = tokio::task::spawn_blocking(move || {
+        save_new_password(
+            &host,
+            previous.as_ref(),
+            new_username,
+            &new_password,
+            &confirm_password,
+        )
+    })
+    .await
+    .unwrap_or_else(|e| Err(e.into()));
+    match saved {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, &e.to_string()),
+    }
+}
+
+#[cfg(test)]
 pub(super) fn change_password(h: &Shared, data: &Value) -> anyhow::Result<Value> {
     let text = |k: &str| data.get(k).and_then(Value::as_str).unwrap_or("");
     let previous = h.credentials.read().unwrap().clone();
@@ -706,23 +965,13 @@ pub(super) fn change_password(h: &Shared, data: &Value) -> anyhow::Result<Value>
     {
         anyhow::bail!("current credentials do not match");
     }
-    let password = text("newPassword");
-    if password != text("confirmNewPassword") {
-        anyhow::bail!("password confirmation does not match");
-    }
-    let c = Credentials::new(text("newUsername").into(), password)?;
-    // Invalidate durable sessions and API tokens before changing
-    // the password. A failed credential write may require another
-    // login; it cannot resurrect what the previous password let in.
-    let mut sessions = h.web_sessions.lock().unwrap();
-    h.revoke_sign_ins()?;
-    sessions.clear();
-    h.save_credentials(&c)?;
-    *h.credentials.write().unwrap() = Some(c);
-    if let Some(previous) = &previous {
-        BASIC_CACHE.lock().unwrap().forget(previous);
-    }
-    Ok(json!({"status":true}))
+    save_new_password(
+        h,
+        previous.as_ref(),
+        text("newUsername").into(),
+        text("newPassword"),
+        text("confirmNewPassword"),
+    )
 }
 
 #[cfg(test)]
@@ -884,5 +1133,210 @@ mod tests {
                 "logged-out session must never reappear on disk after concurrent authenticated()"
             );
         }
+    }
+
+    #[test]
+    fn origin_allowed_rejects_dns_rebinding_and_malformed_host_authorities() {
+        let headers_with = |host: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, host.parse().unwrap());
+            headers
+        };
+
+        // Loopback, private LAN IPs, and this PC's hostname pass.
+        for (host, origin) in [
+            ("127.0.0.1:47990", "https://127.0.0.1:47990"),
+            ("[::1]:47990", "https://[::1]:47990"),
+            ("localhost:47990", "https://localhost:47990"),
+            ("LOCALHOST:47990", "https://localhost:47990"),
+            ("192.168.1.50:47990", "https://192.168.1.50:47990"),
+            ("10.0.0.2:47990", "https://10.0.0.2:47990"),
+            ("100.64.1.2:47990", "https://100.64.1.2:47990"),
+            ("gaming-pc:47990", "https://gaming-pc:47990"),
+            ("gaming-pc.local:47990", "https://gaming-pc.local:47990"),
+            ("localhost", "https://localhost"),
+            ("[::1]", "https://[::1]"),
+        ] {
+            assert!(
+                origin_matches_host(&headers_with(host), origin, Some("GAMING-PC")),
+                "expected {host} / {origin} to be allowed"
+            );
+        }
+
+        // DNS-rebinding names, public IPs, wrong scheme/port, userinfo, paths, and whitespace fail.
+        for (host, origin) in [
+            ("evil.example:47990", "https://evil.example:47990"),
+            (
+                "localhost.evil.example:47990",
+                "https://localhost.evil.example:47990",
+            ),
+            ("8.8.8.8:47990", "https://8.8.8.8:47990"),
+            ("127.0.0.1:47990", "http://127.0.0.1:47990"),
+            ("127.0.0.1:47990", "https://127.0.0.1:47991"),
+            ("127.0.0.1:47990", "https://evil.example:47990"),
+            ("user@127.0.0.1:47990", "https://user@127.0.0.1:47990"),
+            ("127.0.0.1:47990/path", "https://127.0.0.1:47990/path"),
+            ("127.0.0.1:", "https://127.0.0.1:"),
+            ("127.0.0.1:0", "https://127.0.0.1:0"),
+            ("127.0.0.1:047990", "https://127.0.0.1:047990"),
+            (" 127.0.0.1:47990", "https:// 127.0.0.1:47990"),
+            ("127.0.0.1:47990 ", "https://127.0.0.1:47990 "),
+            ("other-pc.local:47990", "https://other-pc.local:47990"),
+        ] {
+            assert!(
+                !origin_matches_host(&headers_with(host), origin, Some("GAMING-PC")),
+                "expected {host} / {origin} to be rejected"
+            );
+        }
+
+        // Multiple Host headers are rejected as ambiguous.
+        let mut dup = headers_with("127.0.0.1:47990");
+        dup.append(header::HOST, "evil.example:47990".parse().unwrap());
+        assert!(!origin_matches_host(
+            &dup,
+            "https://127.0.0.1:47990",
+            Some("GAMING-PC")
+        ));
+
+        // Explicitly configured csrf_allowed_origins still works.
+        let f = Fixture::new();
+        *f.host.config.write().unwrap() = butterpollo_config::config::Config::parse(
+            "csrf_allowed_origins = [\"https://console.example\"]\n",
+        )
+        .unwrap();
+        assert!(origin_allowed(
+            &f.host,
+            &headers_with("console.example"),
+            "https://console.example"
+        ));
+        assert!(!origin_allowed(
+            &f.host,
+            &headers_with("evil.example"),
+            "https://evil.example"
+        ));
+
+        // Public guest links allow matching HTTPS public IPs and DDNS hosts, while still
+        // rejecting mismatched origins, plain HTTP, malformed authorities, and duplicate Host.
+        for (host, origin) in [
+            ("203.0.113.5:47991", "https://203.0.113.5:47991"),
+            (
+                "myhost.duckdns.org:47991",
+                "https://myhost.duckdns.org:47991",
+            ),
+        ] {
+            assert!(
+                public_origin_allowed(&f.host, &headers_with(host), origin),
+                "expected public guest {host} / {origin} to be allowed"
+            );
+        }
+        for (host, origin) in [
+            ("203.0.113.5:47991", "http://203.0.113.5:47991"),
+            ("203.0.113.5:47991", "https://evil.example:47991"),
+            ("user@203.0.113.5:47991", "https://user@203.0.113.5:47991"),
+        ] {
+            assert!(
+                !public_origin_allowed(&f.host, &headers_with(host), origin),
+                "expected invalid public guest {host} / {origin} to be rejected"
+            );
+        }
+        assert!(!public_origin_allowed(
+            &f.host,
+            &dup,
+            "https://127.0.0.1:47990"
+        ));
+    }
+
+    #[tokio::test]
+    async fn change_password_http_throttles_wrong_current_password_with_429() {
+        let f = Fixture::new();
+        let stored = Credentials::new("pw-user".into(), "right-pass").unwrap();
+        f.host.save_credentials(&stored).unwrap();
+        *f.host.credentials.write().unwrap() = Some(stored);
+        let peer: std::net::IpAddr = "203.0.113.77".parse().unwrap();
+        let mut conn = f.connection(true);
+        conn.peer = std::net::SocketAddr::new(peer, 50000);
+        let wrong = json!({
+            "currentUsername": "pw-user",
+            "currentPassword": "wrong",
+            "newUsername": "pw-user",
+            "newPassword": "new",
+            "confirmNewPassword": "new",
+        });
+        // Pre-fill limiter to one below lockout so we do not run 10x 600k PBKDF2 rounds in tests.
+        {
+            let mut sign_ins = SIGN_INS.lock().unwrap();
+            let now = Instant::now();
+            for _ in 0..9 {
+                sign_ins.failed(peer, now);
+            }
+        }
+        let first = change_password_http(&f.host, &conn, &wrong).await;
+        assert_eq!(first.status(), StatusCode::BAD_REQUEST);
+        let locked = change_password_http(&f.host, &conn, &wrong).await;
+        assert_eq!(locked.status(), StatusCode::TOO_MANY_REQUESTS);
+        SIGN_INS.lock().unwrap().succeeded(peer);
+    }
+
+    #[test]
+    fn token_authenticated_tracks_generation_and_direct_mutations() {
+        let f = Fixture::new();
+        let stored = Credentials::new("tok-user".into(), "test-password-1").unwrap();
+        f.host.save_credentials(&stored).unwrap();
+        *f.host.credentials.write().unwrap() = Some(stored);
+
+        let scope = auth::Scope {
+            path: "/api/apps".into(),
+            methods: vec!["GET".into()],
+        };
+        let (secret_1, token_1) = auth::issue(
+            "tok-user".into(),
+            vec![scope.clone()],
+            &super::super::token_catalog(),
+        )
+        .unwrap();
+        let (secret_2, token_2) = auth::issue(
+            "tok-user".into(),
+            vec![scope],
+            &super::super::token_catalog(),
+        )
+        .unwrap();
+
+        f.host.aliases.lock().unwrap()["root"]["api_tokens"] = json!([token_1]);
+        assert!(token_authenticated(
+            &f.host,
+            &bearer_headers(&secret_1),
+            "/api/apps",
+            "GET"
+        ));
+        assert!(!token_authenticated(
+            &f.host,
+            &bearer_headers(&secret_2),
+            "/api/apps",
+            "GET"
+        ));
+
+        // Direct in-place replacement (same array length) still invalidates cache.
+        f.host.aliases.lock().unwrap()["root"]["api_tokens"] = json!([token_2]);
+        assert!(!token_authenticated(
+            &f.host,
+            &bearer_headers(&secret_1),
+            "/api/apps",
+            "GET"
+        ));
+        assert!(token_authenticated(
+            &f.host,
+            &bearer_headers(&secret_2),
+            "/api/apps",
+            "GET"
+        ));
+
+        // Revocation via tokens::revoke bumps generation and rejects token.
+        super::super::tokens::revoke(&f.host, &token_2.hash).unwrap();
+        assert!(!token_authenticated(
+            &f.host,
+            &bearer_headers(&secret_2),
+            "/api/apps",
+            "GET"
+        ));
     }
 }

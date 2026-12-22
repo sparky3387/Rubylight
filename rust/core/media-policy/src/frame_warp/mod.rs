@@ -34,7 +34,7 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 
 pub use calibrate::{Calibrator, Prior};
-use confidence::{Scene, scene_change};
+use confidence::{Scene, ThumbnailStats, scene_change_stats, thumbnail_stats};
 pub use history::InputHistory;
 pub use lens::Lens;
 use mask::MaskTracker;
@@ -100,6 +100,8 @@ pub struct FrameWarpHost {
     calibrator: Calibrator,
     /// The game's field of view, from the moves the player's turns made.
     lens: Lens,
+    /// Turning moves queued by [`Self::stage_measured`] for off-lock fitting in [`FitJob`].
+    pending_lens: Vec<Motion>,
     /// What has cleared the worker's previous thumbnail and HUD pixels ([`Measurer`]).
     resets: Resets,
     /// Bumped by whatever changes what a running fit started from ([`FitJob`]).
@@ -134,6 +136,7 @@ impl FrameWarpHost {
             history: InputHistory::new(None),
             calibrator: Calibrator::new(picture, (THUMBNAIL_WIDTH, thumbnail_height(picture))),
             lens: Lens::default(),
+            pending_lens: Vec::new(),
             resets: Resets::default(),
             fit_epoch: 0,
             picture,
@@ -169,6 +172,7 @@ impl FrameWarpHost {
             self.calibrator.clear_samples();
             self.recent.clear();
             self.shifts.clear();
+            self.pending_lens.clear();
             self.resets.thumbnail += 1;
         } else if self.history.controller() != request.controller {
             // Another pad: its packets count from zero on both sides (the client's tracker
@@ -187,6 +191,7 @@ impl FrameWarpHost {
         } else {
             self.tags.clear();
             self.mask.clear_pending();
+            self.pending_lens.clear();
         }
         Some(self.enabled)
     }
@@ -209,6 +214,7 @@ impl FrameWarpHost {
         self.fit_epoch += 1;
         self.resets.thumbnail += 1;
         self.resets.hud += 1;
+        self.pending_lens.clear();
         self.v2_resized();
     }
 
@@ -255,12 +261,9 @@ impl FrameWarpHost {
         self.resets
     }
 
-    /// A capture's luma thumbnail, measured against the previous one outside the lock: learns
-    /// from the shift unless something cleared that previous thumbnail since. Returns whether
-    /// the worker keeps this one as the next one's previous.
-    pub fn on_measured(&mut self, measured: &Measured, now_us: u64) -> bool {
+    fn prepare_measured(&mut self, measured: &Measured) -> Option<bool> {
         if !self.enabled {
-            return false;
+            return Some(false);
         }
         if measured.size != self.thumbnail {
             self.thumbnail = measured.size;
@@ -272,16 +275,49 @@ impl FrameWarpHost {
             self.fit_epoch += 1;
             self.resets.thumbnail += 1;
             self.shifts.clear();
+            self.pending_lens.clear();
             self.v2_resized();
         }
         if measured.resets != self.resets.thumbnail {
-            return true;
+            return Some(true);
         }
         let motion = measured.shift.as_ref().map(|(_, motion)| motion);
-        self.v2_scene(measured.scene, motion, measured.at_us);
+        if self.v2_scene(measured.scene, motion, measured.at_us) {
+            // A scene cut invalidates motion between the old and new scenes: do not teach the
+            // lens, calibrator, RLS learners, or HUD motion detector from a cross-cut pair.
+            self.shifts.clear();
+            self.moving_until_us = None;
+            return Some(true);
+        }
+        None
+    }
+
+    fn qualifies_for_lens(&self, t0_us: u64, t1_us: u64, motion: &Motion) -> bool {
+        motion.cells.iter().flatten().count() >= lens::MIN_CELLS
+            && motion.dx.hypot(motion.dy) >= lens::MIN_MOVE
+            && (self.turning(t0_us, t1_us) || self.v2_turning(t0_us, t1_us))
+    }
+
+    /// Whether a visible, non-pinned OS pointer is currently pausing an already-locked model.
+    /// While true, menu cursor moves must not corrupt locked gains, lens estimates, or HUD masks;
+    /// prediction checks still run so pinned/recentering cursors can confirm and resume.
+    fn cursor_paused(&self) -> bool {
+        self.v2.as_deref().is_some_and(|v2| {
+            v2.confidence().cursor() && (self.calibrator.locked() || v2.any_locked())
+        })
+    }
+
+    /// A capture's luma thumbnail, measured against the previous one outside the lock: learns
+    /// from the shift unless something cleared that previous thumbnail since. Returns whether
+    /// the worker keeps this one as the next one's previous.
+    pub fn on_measured(&mut self, measured: &Measured, now_us: u64) -> bool {
+        if let Some(keep) = self.prepare_measured(measured) {
+            return keep;
+        }
         if let Some((t0_us, motion)) = measured.shift {
             self.samples += 1;
-            if self.turning(t0_us, measured.at_us) || self.v2_turning(t0_us, measured.at_us) {
+            let cursor_paused = self.cursor_paused();
+            if !cursor_paused && self.qualifies_for_lens(t0_us, measured.at_us, &motion) {
                 if self.lens.observe(self.calibrator.layout(), &motion) {
                     self.apply_lens();
                     self.fit_epoch += 1;
@@ -289,15 +325,45 @@ impl FrameWarpHost {
                 self.v2_lens(&motion);
             }
             let turn = self.calibrator.resolve(&motion);
-            if turn.confidence >= MOTION_CONFIDENCE {
+            if !cursor_paused && turn.confidence >= MOTION_CONFIDENCE {
                 self.add_shift((t0_us, measured.at_us, turn.dx, turn.dy), now_us);
             }
-            self.calibrator.add(calibrate::Sample {
-                t0_us,
-                t1_us: measured.at_us,
-                motion,
-            });
-            self.v2_turn((t0_us, measured.at_us), turn, now_us);
+            if !cursor_paused {
+                self.calibrator.add(calibrate::Sample {
+                    t0_us,
+                    t1_us: measured.at_us,
+                    motion,
+                });
+            }
+            self.v2_turn((t0_us, measured.at_us), turn, now_us, cursor_paused);
+        }
+        true
+    }
+
+    /// Like [`Self::on_measured`], but defers heavy lens solving and [`v2`] chunk fitting to
+    /// [`Self::fit_job`] so [`FitJob::run`] executes them outside the host lock.
+    pub fn stage_measured(&mut self, measured: &Measured, now_us: u64) -> bool {
+        if let Some(keep) = self.prepare_measured(measured) {
+            return keep;
+        }
+        if let Some((t0_us, motion)) = measured.shift {
+            self.samples += 1;
+            let cursor_paused = self.cursor_paused();
+            if !cursor_paused && self.qualifies_for_lens(t0_us, measured.at_us, &motion) {
+                self.pending_lens.push(motion);
+            }
+            let turn = self.calibrator.resolve(&motion);
+            if !cursor_paused && turn.confidence >= MOTION_CONFIDENCE {
+                self.add_shift((t0_us, measured.at_us, turn.dx, turn.dy), now_us);
+            }
+            if !cursor_paused {
+                self.calibrator.add(calibrate::Sample {
+                    t0_us,
+                    t1_us: measured.at_us,
+                    motion,
+                });
+            }
+            self.v2_stage_turn((t0_us, measured.at_us), turn, now_us, cursor_paused);
         }
         true
     }
@@ -316,30 +382,68 @@ impl FrameWarpHost {
         self.history.mouse_moved(m0, m1) || self.history.stick_active(s0, s1)
     }
 
-    /// The fit to run outside the lock, when one is due: copies of the calibrator and the
-    /// input history the fit reads (from the oldest sample less the largest lag on), 5 times a
-    /// second.
-    pub fn fit_job(&self, now_us: u64) -> Option<FitJob> {
-        (self.enabled && self.calibrator.due(now_us)).then(|| FitJob {
-            calibrator: self.calibrator.clone(),
-            history: self
-                .history
-                .since(self.calibrator.earliest_input_us().unwrap_or(now_us)),
+    /// The fit to run outside the lock, when one is due or staged: copies of the calibrator,
+    /// fast learners and lens, and the input history the fit reads.
+    pub fn fit_job(&mut self, now_us: u64) -> Option<FitJob> {
+        if !self.enabled {
+            return None;
+        }
+        let calibrator_due = self.calibrator.due(now_us);
+        let lens_pending = !self.pending_lens.is_empty();
+        let v2_chunks = self.v2.as_deref().is_some_and(v2::V2State::has_pending);
+        if !calibrator_due && !lens_pending && !v2_chunks {
+            return None;
+        }
+        let pending_lens = std::mem::take(&mut self.pending_lens);
+        let need_learners = !pending_lens.is_empty() && self.v2.is_some();
+        let v2 = self
+            .v2
+            .as_deref_mut()
+            .and_then(|v2| v2.take_fit_input(need_learners));
+        let cal_earliest =
+            calibrator_due.then(|| self.calibrator.earliest_input_us().unwrap_or(now_us));
+        let v2_earliest = v2.as_ref().and_then(v2::V2FitInput::earliest_input_us);
+        let earliest = match (cal_earliest, v2_earliest) {
+            (Some(a), Some(b)) => a.min(b),
+            (Some(a), None) | (None, Some(a)) => a,
+            (None, None) => now_us,
+        };
+        Some(FitJob {
+            calibrator: calibrator_due.then(|| self.calibrator.clone()),
+            layout: *self.calibrator.layout(),
+            lens: (!pending_lens.is_empty()).then(|| self.lens.clone()),
+            pending_lens,
+            v2,
+            history: self.history.since(earliest),
             now_us,
             epoch: self.fit_epoch,
         })
     }
 
     /// A fit's result. A request or a new picture size since the job was taken changed what it
-    /// started from, so it goes, and the next thumbnail fits again. Otherwise the calibrator is
-    /// as the job copied it (only the worker adds samples, and not while it fits).
+    /// started from, so it goes, and the next thumbnail fits again. Otherwise the calibrator,
+    /// lens and fast fits are as the job copied them (only the worker adds samples, and not while
+    /// it fits).
     pub fn publish_fit(&mut self, fitted: Fitted) {
         if fitted.epoch != self.fit_epoch {
             return;
         }
-        self.calibrator = fitted.calibrator;
+        if let Some(calibrator) = fitted.calibrator {
+            self.calibrator = calibrator;
+        }
         if let Some(model) = fitted.model {
             self.last_model = Some(model);
+        }
+        if let Some(lens) = fitted.lens {
+            self.lens = lens;
+            self.apply_lens();
+        }
+        if self.pending_lens.is_empty() {
+            self.pending_lens = fitted.pending_lens;
+        }
+        let calibrator_locked = self.calibrator.locked();
+        if let (Some(v2), Some(out)) = (self.v2.as_mut(), fitted.v2) {
+            v2.publish(out, calibrator_locked);
         }
     }
 
@@ -399,25 +503,30 @@ impl FrameWarpHost {
 
     /// How the GPU's HUD grid over the capture lies on the picture the client masks.
     pub fn placement(&self) -> Placement {
-        // The client's limit, halved from the picture's width until it fits.
-        let mut width = if self.enabled && self.mask_max_width > 0 {
+        let max_edge = rubylight_protocol::frame_warp::MAX_MASK_EDGE;
+        let max_width = self.mask_max_width.min(max_edge);
+        // The client's limit, halved from the picture's width until both dimensions fit the
+        // protocol edge bound (portrait streams can exceed MAX_MASK_EDGE vertically first).
+        let mut width = if self.enabled && max_width > 0 {
             self.picture.0
         } else {
             0
         };
-        while width > self.mask_max_width {
+        let height_for = |w: u16| -> u32 {
+            (u32::from(w) * u32::from(self.picture.1) + u32::from(self.picture.0.max(1)) / 2)
+                / u32::from(self.picture.0.max(1))
+        };
+        while width > 1 && (width > max_width || height_for(width) > u32::from(max_edge)) {
             width = width.div_ceil(2);
         }
-        let height = (u32::from(width) * u32::from(self.picture.1)
-            + u32::from(self.picture.0.max(1)) / 2)
-            / u32::from(self.picture.0.max(1));
+        let height = height_for(width).min(u32::from(max_edge));
         Placement {
             picture: self.picture,
             content: self.content,
             mask: (
                 width,
                 u16::try_from(height)
-                    .unwrap_or(u16::MAX)
+                    .unwrap_or(max_edge)
                     .max(u16::from(width > 0)),
             ),
         }
@@ -544,6 +653,8 @@ pub struct Measured {
 #[derive(Debug, Default)]
 pub struct Measurer {
     previous: Option<Thumbnail>,
+    previous_stats: Option<ThumbnailStats>,
+    last_stats: Option<ThumbnailStats>,
     /// [`Resets::thumbnail`] as of the last hold; `previous` was kept under it.
     previous_resets: u64,
     /// The HUD the GPU found, per thumbnail pixel, left out of the motion measurement.
@@ -562,11 +673,22 @@ impl Measurer {
     /// The shift from the previous thumbnail to `thumbnail`: the motion estimate, outside the
     /// lock.
     pub fn measure(&mut self, thumbnail: &Thumbnail) -> Measured {
+        let cur_stats = thumbnail_stats(thumbnail);
         let scene = self
             .previous
             .as_ref()
             .filter(|previous| thumbnail.at_us > previous.at_us)
-            .and_then(|previous| scene_change(previous, thumbnail));
+            .and_then(|previous| {
+                let prev_stats = self
+                    .previous_stats
+                    .as_ref()
+                    .filter(|stats| stats.matches(previous))
+                    .cloned()
+                    .or_else(|| thumbnail_stats(previous))?;
+                let cur_stats = cur_stats.as_ref()?;
+                scene_change_stats(&prev_stats, cur_stats)
+            });
+        self.last_stats = cur_stats;
         let shift = self
             .previous
             .as_ref()
@@ -596,7 +718,17 @@ impl Measurer {
     /// said to ([`FrameWarpHost::on_measured`]).
     pub fn keep(&mut self, thumbnail: Thumbnail, keep: bool, resets: Resets) {
         self.catch_up(resets);
-        self.previous = keep.then_some(thumbnail);
+        if keep {
+            self.previous_stats = self
+                .last_stats
+                .take()
+                .filter(|stats| stats.matches(&thumbnail));
+            self.previous = Some(thumbnail);
+        } else {
+            self.last_stats = None;
+            self.previous_stats = None;
+            self.previous = None;
+        }
     }
 
     /// After the host took a HUD mask ([`FrameWarpHost::on_hud`]): its pixels, as
@@ -611,6 +743,8 @@ impl Measurer {
     pub fn catch_up(&mut self, resets: Resets) {
         if resets.thumbnail != self.previous_resets {
             self.previous = None;
+            self.previous_stats = None;
+            self.last_stats = None;
             self.still.clear();
             self.both = None;
             self.previous_resets = resets.thumbnail;
@@ -639,7 +773,11 @@ fn both(hud: Option<&[bool]>, still: Option<&[bool]>) -> Option<Vec<bool>> {
 /// A fit that runs outside the host's lock ([`FrameWarpHost::fit_job`]).
 #[derive(Debug)]
 pub struct FitJob {
-    calibrator: Calibrator,
+    calibrator: Option<Calibrator>,
+    layout: lens::Layout,
+    lens: Option<Lens>,
+    pending_lens: Vec<Motion>,
+    v2: Option<v2::V2FitInput>,
     history: InputHistory,
     now_us: u64,
     epoch: u64,
@@ -647,10 +785,34 @@ pub struct FitJob {
 
 impl FitJob {
     pub fn run(mut self) -> Fitted {
-        let model = self.calibrator.update(&self.history, self.now_us);
+        if !self.pending_lens.is_empty() {
+            for motion in &self.pending_lens {
+                if let Some(v2) = self.v2.as_mut()
+                    && v2.learners.lens.observe(&self.layout, motion)
+                    && let Some(lens) = self.lens.as_mut()
+                {
+                    lens.set_prior(v2.learners.lens.tangent());
+                }
+                if let Some(lens) = self.lens.as_mut() {
+                    lens.observe(&self.layout, motion);
+                }
+            }
+            if let (Some(calibrator), Some(lens)) = (self.calibrator.as_mut(), self.lens.as_ref()) {
+                calibrator.set_lens(lens.tangent());
+            }
+        }
+        let v2 = self.v2.map(|input| input.run(&self.history));
+        let model = self
+            .calibrator
+            .as_mut()
+            .and_then(|cal| cal.update(&self.history, self.now_us));
+        self.pending_lens.clear();
         Fitted {
             calibrator: self.calibrator,
             model,
+            lens: self.lens,
+            pending_lens: self.pending_lens,
+            v2,
             epoch: self.epoch,
         }
     }
@@ -659,8 +821,11 @@ impl FitJob {
 /// A finished [`FitJob`], for [`FrameWarpHost::publish_fit`].
 #[derive(Debug)]
 pub struct Fitted {
-    calibrator: Calibrator,
+    calibrator: Option<Calibrator>,
     model: Option<Model>,
+    lens: Option<Lens>,
+    pending_lens: Vec<Motion>,
+    v2: Option<v2::V2FitOutput>,
     epoch: u64,
 }
 

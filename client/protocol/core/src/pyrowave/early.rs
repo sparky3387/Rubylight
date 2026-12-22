@@ -10,7 +10,7 @@
 
 use alloc::vec::Vec;
 
-use super::{le32, Records, HEADER_BIT};
+use super::{HEADER_BIT, Records, le32};
 
 /// What [`EarlyPush::finish`] did with a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,8 +52,8 @@ pub struct EarlyPush {
     /// The frame's first packet as the envelope has it (length, flags, payload): an earlier frame
     /// of the same length whose finish never came is not the frame.
     first_packet: Vec<u8>,
-    /// The records already pushed, one bit per block index.
-    pushed: Vec<u64>,
+    /// The records already pushed, sorted before [`Self::finish`] inspects them.
+    pushed: Vec<u32>,
     pub stats: EarlyStats,
 }
 
@@ -73,6 +73,9 @@ impl EarlyPush {
         if first {
             records.begin_frame();
             self.pushed.clear();
+            if self.pushed.capacity() > 4096 {
+                self.pushed.shrink_to(4096);
+            }
             self.state = State::Active;
             self.bytes = 4;
             self.missed_start = false;
@@ -103,11 +106,7 @@ impl EarlyPush {
                 failed = true;
                 return;
             }
-            let word = index as usize / 64;
-            if word >= pushed.len() {
-                pushed.resize(word + 1, 0);
-            }
-            pushed[word] |= 1 << (index % 64);
+            pushed.push(index);
         });
         if failed {
             self.state = State::Failed;
@@ -165,16 +164,19 @@ impl EarlyPush {
             && self.bytes == data.len()
             && first_packet == Some(&self.first_packet[..])
             && {
+                self.pushed.sort_unstable();
                 let pushed = &self.pushed;
                 records.finish_frame(|packet| {
                     let index = le32(packet, 4) >> 8;
-                    let early = le32(packet, 0) & HEADER_BIT == 0
-                        && pushed
-                            .get(index as usize / 64)
-                            .is_some_and(|word| word & (1 << (index % 64)) != 0);
+                    let early =
+                        le32(packet, 0) & HEADER_BIT == 0 && pushed.binary_search(&index).is_ok();
                     early || push(packet)
                 })
             };
+        self.pushed.clear();
+        if self.pushed.capacity() > 4096 {
+            self.pushed.shrink_to(4096);
+        }
         if done {
             self.stats.done += 1;
             Finish::Done
@@ -184,5 +186,10 @@ impl EarlyPush {
             self.stats.fallback += 1;
             Finish::Fallback
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn pushed_capacity(&self) -> usize {
+        self.pushed.capacity()
     }
 }

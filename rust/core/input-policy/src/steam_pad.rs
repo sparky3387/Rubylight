@@ -43,6 +43,39 @@ const DRIVER_ATTRIBUTES: u8 = LI_SCATTR_FIRMWARE_BUILD_TIME
     | LI_SCATTR_BUILD_ID
     | LI_SCATTR_SERIALS;
 
+/// Effective controller report fields submitted to the VHF driver for a slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ControllerState {
+    pub buttons: u32,
+    pub left_trigger: u8,
+    pub right_trigger: u8,
+    pub sticks: [i16; 4],
+}
+
+/// Whether an ordinary controller state submission can be skipped on a virtual
+/// Steam Controller (`VHF_STEAM_CONTROLLER`).
+///
+/// Once the first report has been submitted, the VHF driver's Steam Controller
+/// profile runs its own 4 ms keepalive timer, and every `submit_input_state`
+/// IOCTL immediately emits a fresh HID report carrying the *previous* trackpad
+/// coordinates. Physical Steam Controller clients send an ordinary controller
+/// report alongside every 250 Hz trackpad update; forwarding identical reports
+/// injects a stale-coordinate report ~50 us before each touch move or release,
+/// creating an artificial velocity spike that flings Steam Input's trackball
+/// cursor on release (nightjar#395).
+///
+/// Only exact matches against the last successfully submitted post-mapped state
+/// are skipped, so the first report after connect, profile switch, recreate, or
+/// `release_all` always runs, and any button, grip/stick touch, pad click,
+/// trigger, stick, Guide hotkey, or Back-to-Home change is submitted immediately.
+pub fn suppress_unchanged_state(
+    profile: Option<u16>,
+    last_submitted: Option<ControllerState>,
+    next: ControllerState,
+) -> bool {
+    profile == Some(crate::input_policy::VHF_STEAM_CONTROLLER) && last_submitted == Some(next)
+}
+
 /// The button word for the driver. The grip, stick-touch and click flags ride
 /// in the upper half as the client sent them; the explicit-click flag comes
 /// from the arrival capability alone, so an all-released first state is
@@ -370,5 +403,68 @@ mod tests {
         assert_eq!(touch_x(0.8, 0, false), 1.0);
         assert_eq!(touch_x(0.3, 1, false), 0.0);
         assert_eq!(touch_x(0.3, 1, true), 0.3);
+    }
+
+    #[test]
+    fn steam_controller_suppresses_only_unchanged_post_initial_states() {
+        use crate::input_policy::{VHF_DUALSENSE, VHF_STEAM_CONTROLLER, VHF_XBOX_SERIES};
+        let neutral = ControllerState {
+            buttons: BUTTONS_EXPLICIT,
+            left_trigger: 0,
+            right_trigger: 0,
+            sticks: [0; 4],
+        };
+        // First report after connect / recreate / profile swap always submits.
+        assert!(!suppress_unchanged_state(
+            Some(VHF_STEAM_CONTROLLER),
+            None,
+            neutral
+        ));
+        // Identical repeat on VHF_STEAM_CONTROLLER is suppressed.
+        assert!(suppress_unchanged_state(
+            Some(VHF_STEAM_CONTROLLER),
+            Some(neutral),
+            neutral
+        ));
+        // Non-Steam profiles are never suppressed by this guard.
+        for profile in [None, Some(VHF_XBOX_SERIES), Some(VHF_DUALSENSE)] {
+            assert!(!suppress_unchanged_state(profile, Some(neutral), neutral));
+        }
+        // Any button, grip/pad-click, trigger, or stick change submits immediately.
+        for changed in [
+            ControllerState {
+                buttons: BUTTONS_EXPLICIT | 0x1000,
+                ..neutral
+            },
+            ControllerState {
+                buttons: BUTTONS_EXPLICIT | 0x0800_0000, // RIGHT_PAD_CLICK
+                ..neutral
+            },
+            ControllerState {
+                buttons: 0, // BUTTONS_EXPLICIT cleared
+                ..neutral
+            },
+            ControllerState {
+                left_trigger: 1,
+                ..neutral
+            },
+            ControllerState {
+                right_trigger: 1,
+                ..neutral
+            },
+            ControllerState {
+                sticks: [1, 0, 0, 0],
+                ..neutral
+            },
+            ControllerState {
+                sticks: [0, 0, 0, -1],
+                ..neutral
+            },
+        ] {
+            assert!(
+                !suppress_unchanged_state(Some(VHF_STEAM_CONTROLLER), Some(neutral), changed),
+                "changed state {changed:?} must not be suppressed"
+            );
+        }
     }
 }

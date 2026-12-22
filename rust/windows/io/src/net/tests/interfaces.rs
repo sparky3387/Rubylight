@@ -86,7 +86,7 @@ fn interface_detection_keeps_physical_link_limits_separate_from_pacing_demand() 
                     link.wireless,
                     65_000_000
                 ),
-                100_000_000
+                150_000_000
             );
         }
     }

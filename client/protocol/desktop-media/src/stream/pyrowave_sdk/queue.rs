@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use ash::vk;
 
-use super::{result_name, Api, RawDevice, SUCCESS};
+use super::{Api, RawDevice, SUCCESS, result_name};
 
 /// The setting of the stream being set up (`use_async_compute`).
 static ASYNC_COMPUTE: AtomicBool = AtomicBool::new(false);
@@ -44,7 +44,12 @@ pub struct QueueFamily {
 
 impl std::fmt::Debug for QueueFamily {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "QueueFamily {{ flags: {:#x}, count: {} }}", self.flags.as_raw(), self.count)
+        write!(
+            f,
+            "QueueFamily {{ flags: {:#x}, count: {} }}",
+            self.flags.as_raw(),
+            self.count
+        )
     }
 }
 
@@ -59,7 +64,10 @@ pub struct QueueSlot {
 /// graphics and compute.
 pub fn graphics_family(families: &[QueueFamily]) -> Option<u32> {
     let both = vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE;
-    families.iter().position(|family| family.count > 0 && family.flags.contains(both)).map(|index| index as u32)
+    families
+        .iter()
+        .position(|family| family.count > 0 && family.flags.contains(both))
+        .map(|index| index as u32)
 }
 
 /// The compute queue for the decodes, `used[i]` queues of family i being taken already (the
@@ -74,7 +82,10 @@ pub fn compute_queue(families: &[QueueFamily], used: &[u32]) -> Option<QueueSlot
             let fits = family.flags.contains(vk::QueueFlags::COMPUTE)
                 && !(separate && family.flags.contains(vk::QueueFlags::GRAPHICS))
                 && family.count > taken(index);
-            fits.then(|| QueueSlot { family: index as u32, index: taken(index) })
+            fits.then(|| QueueSlot {
+                family: index as u32,
+                index: taken(index),
+            })
         })
     };
     pick(true).or_else(|| pick(false))
@@ -92,7 +103,10 @@ impl DecodeQueue {
     pub fn line(&self) -> String {
         match self {
             Self::Graphics(why) => format!("PyroWave decodes on the graphics queue: {why}"),
-            Self::Compute(slot) => format!("PyroWave decodes on a separate compute queue: family {}, queue {}", slot.family, slot.index),
+            Self::Compute(slot) => format!(
+                "PyroWave decodes on a separate compute queue: family {}, queue {}",
+                slot.family, slot.index
+            ),
         }
     }
 
@@ -105,22 +119,33 @@ impl DecodeQueue {
 pub const SETTING_OFF: &str = "the setting \"Decode PyroWave on a compute queue\" is off";
 
 /// The queue on a device of the SDK's own, whose queue `families` are read only with the setting on.
-pub fn own_device_queue(setting: bool, families: impl FnOnce() -> Result<Vec<QueueFamily>, String>) -> DecodeQueue {
+pub fn own_device_queue(
+    setting: bool,
+    families: impl FnOnce() -> Result<Vec<QueueFamily>, String>,
+) -> DecodeQueue {
     if !setting {
         return DecodeQueue::Graphics(SETTING_OFF.into());
     }
     let families = match families() {
         Ok(families) => families,
-        Err(why) => return DecodeQueue::Graphics(format!("the queue families of the SDK's Vulkan device cannot be read ({why})")),
+        Err(why) => {
+            return DecodeQueue::Graphics(format!(
+                "the queue families of the SDK's Vulkan device cannot be read ({why})"
+            ));
+        }
     };
     let Some(graphics) = graphics_family(&families) else {
-        return DecodeQueue::Graphics("the SDK's Vulkan device has no graphics and compute queue family".into());
+        return DecodeQueue::Graphics(
+            "the SDK's Vulkan device has no graphics and compute queue family".into(),
+        );
     };
     let mut used = vec![0; families.len()];
     used[graphics as usize] = 1;
     match compute_queue(&families, &used) {
         Some(slot) => DecodeQueue::Compute(slot),
-        None => DecodeQueue::Graphics("the GPU has no compute queue apart from the graphics one".into()),
+        None => {
+            DecodeQueue::Graphics("the GPU has no compute queue apart from the graphics one".into())
+        }
     }
 }
 
@@ -159,12 +184,16 @@ pub unsafe fn sdk_families(api: &Api, device: RawDevice) -> Result<Vec<QueueFami
             return Err("the SDK names no Vulkan instance or physical device".into());
         }
         // The same Vulkan loader the SDK loaded, so its instance is one of this loader's.
-        let entry = ash::Entry::load().map_err(|e| format!("the Vulkan loader cannot be loaded ({e})"))?;
+        let entry =
+            ash::Entry::load().map_err(|e| format!("the Vulkan loader cannot be loaded ({e})"))?;
         let instance = ash::Instance::load(entry.static_fn(), instance);
         Ok(instance
             .get_physical_device_queue_family_properties(physical)
             .iter()
-            .map(|family| QueueFamily { flags: family.queue_flags, count: family.queue_count })
+            .map(|family| QueueFamily {
+                flags: family.queue_flags,
+                count: family.queue_count,
+            })
             .collect())
     }
 }
@@ -184,7 +213,10 @@ pub unsafe fn apply(api: &Api, device: RawDevice, queue: DecodeQueue) -> DecodeQ
     if result == SUCCESS {
         queue
     } else {
-        DecodeQueue::Graphics(format!("the PyroWave SDK refused the compute queue (PyroWave error {result}, {})", result_name(result)))
+        DecodeQueue::Graphics(format!(
+            "the PyroWave SDK refused the compute queue (PyroWave error {result}, {})",
+            result_name(result)
+        ))
     }
 }
 
@@ -192,8 +224,14 @@ pub unsafe fn apply(api: &Api, device: RawDevice, queue: DecodeQueue) -> DecodeQ
 mod tests {
     use super::*;
 
-    const GRAPHICS: vk::QueueFlags = vk::QueueFlags::from_raw(vk::QueueFlags::GRAPHICS.as_raw() | vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw());
-    const COMPUTE: vk::QueueFlags = vk::QueueFlags::from_raw(vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw());
+    const GRAPHICS: vk::QueueFlags = vk::QueueFlags::from_raw(
+        vk::QueueFlags::GRAPHICS.as_raw()
+            | vk::QueueFlags::COMPUTE.as_raw()
+            | vk::QueueFlags::TRANSFER.as_raw(),
+    );
+    const COMPUTE: vk::QueueFlags = vk::QueueFlags::from_raw(
+        vk::QueueFlags::COMPUTE.as_raw() | vk::QueueFlags::TRANSFER.as_raw(),
+    );
 
     fn family(flags: vk::QueueFlags, count: u32) -> QueueFamily {
         QueueFamily { flags, count }
@@ -202,38 +240,94 @@ mod tests {
     /// RADV and AMD's driver: graphics, then a compute family; the decodes go to the compute family.
     #[test]
     fn a_family_with_compute_but_not_graphics_is_picked_first() {
-        let amd = [family(GRAPHICS, 1), family(COMPUTE, 4), family(vk::QueueFlags::TRANSFER, 2)];
+        let amd = [
+            family(GRAPHICS, 1),
+            family(COMPUTE, 4),
+            family(vk::QueueFlags::TRANSFER, 2),
+        ];
         assert_eq!(graphics_family(&amd), Some(0));
-        assert_eq!(compute_queue(&amd, &[1]), Some(QueueSlot { family: 1, index: 0 }));
+        assert_eq!(
+            compute_queue(&amd, &[1]),
+            Some(QueueSlot {
+                family: 1,
+                index: 0
+            })
+        );
         // NVIDIA: 16 graphics queues, then transfer, then compute; still the separate family.
-        let nvidia = [family(GRAPHICS, 16), family(vk::QueueFlags::TRANSFER, 2), family(COMPUTE, 8), family(vk::QueueFlags::VIDEO_DECODE_KHR, 4)];
-        assert_eq!(compute_queue(&nvidia, &[1]), Some(QueueSlot { family: 2, index: 0 }));
+        let nvidia = [
+            family(GRAPHICS, 16),
+            family(vk::QueueFlags::TRANSFER, 2),
+            family(COMPUTE, 8),
+            family(vk::QueueFlags::VIDEO_DECODE_KHR, 4),
+        ];
+        assert_eq!(
+            compute_queue(&nvidia, &[1]),
+            Some(QueueSlot {
+                family: 2,
+                index: 0
+            })
+        );
         // A taken queue of that family moves the pick to the next index.
-        assert_eq!(compute_queue(&amd, &[1, 1]), Some(QueueSlot { family: 1, index: 1 }));
+        assert_eq!(
+            compute_queue(&amd, &[1, 1]),
+            Some(QueueSlot {
+                family: 1,
+                index: 1
+            })
+        );
     }
 
     /// Without a separate family, a second queue of the graphics family; with one queue only, none.
     #[test]
     fn a_second_graphics_queue_serves_when_no_family_is_compute_only() {
-        let intel = [family(GRAPHICS, 2), family(vk::QueueFlags::VIDEO_DECODE_KHR, 1)];
-        assert_eq!(compute_queue(&intel, &[1]), Some(QueueSlot { family: 0, index: 1 }));
+        let intel = [
+            family(GRAPHICS, 2),
+            family(vk::QueueFlags::VIDEO_DECODE_KHR, 1),
+        ];
+        assert_eq!(
+            compute_queue(&intel, &[1]),
+            Some(QueueSlot {
+                family: 0,
+                index: 1
+            })
+        );
         let single = [family(GRAPHICS, 1), family(vk::QueueFlags::TRANSFER, 1)];
         assert_eq!(compute_queue(&single, &[1]), None);
         // A compute family with no queue left counts as none.
-        assert_eq!(compute_queue(&[family(GRAPHICS, 1), family(COMPUTE, 1)], &[1, 1]), None);
+        assert_eq!(
+            compute_queue(&[family(GRAPHICS, 1), family(COMPUTE, 1)], &[1, 1]),
+            None
+        );
         assert_eq!(compute_queue(&[], &[]), None);
         assert_eq!(graphics_family(&[family(COMPUTE, 1)]), None);
-        assert_eq!(graphics_family(&[family(COMPUTE, 1), family(GRAPHICS, 1)]), Some(1));
+        assert_eq!(
+            graphics_family(&[family(COMPUTE, 1), family(GRAPHICS, 1)]),
+            Some(1)
+        );
     }
 
     /// The setting off leaves the decodes where they always were and reads nothing.
     #[test]
     fn the_setting_off_keeps_the_graphics_queue_and_asks_nothing() {
-        let queue = own_device_queue(false, || panic!("the families are read only with the setting on"));
+        let queue = own_device_queue(false, || {
+            panic!("the families are read only with the setting on")
+        });
         assert_eq!(queue, DecodeQueue::Graphics(SETTING_OFF.into()));
-        assert_eq!(queue.line(), "PyroWave decodes on the graphics queue: the setting \"Decode PyroWave on a compute queue\" is off");
-        let renderer = RendererCompute::Queue(vk::Queue::null(), QueueSlot { family: 1, index: 0 });
-        assert_eq!(shared_device_queue(false, renderer), DecodeQueue::Graphics(SETTING_OFF.into()));
+        assert_eq!(
+            queue.line(),
+            "PyroWave decodes on the graphics queue: the setting \"Decode PyroWave on a compute queue\" is off"
+        );
+        let renderer = RendererCompute::Queue(
+            vk::Queue::null(),
+            QueueSlot {
+                family: 1,
+                index: 0,
+            },
+        );
+        assert_eq!(
+            shared_device_queue(false, renderer),
+            DecodeQueue::Graphics(SETTING_OFF.into())
+        );
     }
 
     /// With the setting on, each way the decodes stay on the graphics queue is named.
@@ -241,19 +335,47 @@ mod tests {
     fn with_the_setting_on_the_log_names_the_queue_or_why_there_is_none() {
         let amd = || Ok(vec![family(GRAPHICS, 1), family(COMPUTE, 4)]);
         let queue = own_device_queue(true, amd);
-        assert_eq!(queue.line(), "PyroWave decodes on a separate compute queue: family 1, queue 0");
+        assert_eq!(
+            queue.line(),
+            "PyroWave decodes on a separate compute queue: family 1, queue 0"
+        );
         assert!(queue.is_compute());
         let none = own_device_queue(true, || Ok(vec![family(GRAPHICS, 1)]));
-        assert_eq!(none.line(), "PyroWave decodes on the graphics queue: the GPU has no compute queue apart from the graphics one");
+        assert_eq!(
+            none.line(),
+            "PyroWave decodes on the graphics queue: the GPU has no compute queue apart from the graphics one"
+        );
         let unread = own_device_queue(true, || Err("no loader".into()));
-        assert!(unread.line().contains("cannot be read (no loader)"), "{}", unread.line());
+        assert!(
+            unread.line().contains("cannot be read (no loader)"),
+            "{}",
+            unread.line()
+        );
         let odd = own_device_queue(true, || Ok(vec![family(COMPUTE, 2)]));
-        assert!(odd.line().contains("no graphics and compute queue family"), "{}", odd.line());
+        assert!(
+            odd.line().contains("no graphics and compute queue family"),
+            "{}",
+            odd.line()
+        );
 
-        let slot = QueueSlot { family: 2, index: 0 };
-        assert_eq!(shared_device_queue(true, RendererCompute::Queue(vk::Queue::null(), slot)), DecodeQueue::Compute(slot));
-        assert!(shared_device_queue(true, RendererCompute::NotAsked).line().contains("made while the setting was off"));
-        assert!(shared_device_queue(true, RendererCompute::None).line().contains("no compute queue apart from the renderer's"));
+        let slot = QueueSlot {
+            family: 2,
+            index: 0,
+        };
+        assert_eq!(
+            shared_device_queue(true, RendererCompute::Queue(vk::Queue::null(), slot)),
+            DecodeQueue::Compute(slot)
+        );
+        assert!(
+            shared_device_queue(true, RendererCompute::NotAsked)
+                .line()
+                .contains("made while the setting was off")
+        );
+        assert!(
+            shared_device_queue(true, RendererCompute::None)
+                .line()
+                .contains("no compute queue apart from the renderer's")
+        );
     }
 
     #[test]

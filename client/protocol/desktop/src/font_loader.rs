@@ -2,16 +2,18 @@
 //! reduced-motion preference registered into `nightjar-desktop-ui::theme`.
 
 use egui::FontData;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(any(target_os = "linux", test))]
 use std::time::Instant;
 
 use nightjar_desktop_config::strings::Lang;
-use nightjar_desktop_ui::theme::{fallback_ahead, SystemFonts};
+use nightjar_desktop_ui::theme::{SystemFonts, fallback_ahead};
 
 #[cfg(windows)]
 pub fn os_reduces_motion() -> bool {
     use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
     };
     let mut animations = 1i32;
     // SAFETY: the pointer is to a live BOOL-sized integer, which this action writes.
@@ -28,11 +30,14 @@ pub fn os_reduces_motion() -> bool {
 
 #[cfg(target_os = "macos")]
 pub fn os_reduces_motion() -> bool {
-    // AppKit exposes this display preference without asking for accessibility control.
-    unsafe { objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion() }
+    // SAFETY: `NSWorkspace::sharedWorkspace()` returns the shared AppKit singleton and
+    // `accessibilityDisplayShouldReduceMotion` is a read-only display preference query.
+    unsafe {
+        objc2_app_kit::NSWorkspace::sharedWorkspace().accessibilityDisplayShouldReduceMotion()
+    }
 }
 
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub fn os_reduces_motion() -> bool {
     crate::ios_bridge::reduces_motion()
 }
@@ -49,10 +54,12 @@ pub fn os_reduces_motion() -> bool {
         return true;
     }
     use std::time::Duration;
-    use zbus::blocking::{connection::Builder, Proxy};
+    use zbus::blocking::{Proxy, connection::Builder};
     use zbus::zvariant::OwnedValue;
     let read = (|| -> zbus::Result<OwnedValue> {
-        let connection = Builder::session()?.method_timeout(Duration::from_millis(200)).build()?;
+        let connection = Builder::session()?
+            .method_timeout(Duration::from_millis(200))
+            .build()?;
         let portal = Proxy::new_owned(
             connection,
             "org.freedesktop.portal.Desktop",
@@ -61,7 +68,9 @@ pub fn os_reduces_motion() -> bool {
         )?;
         portal.call("ReadOne", &("org.freedesktop.appearance", "reduced-motion"))
     })();
-    read.ok().and_then(|v| u32::try_from(v).ok()).is_some_and(portal_reduces_motion)
+    read.ok()
+        .and_then(|v| u32::try_from(v).ok())
+        .is_some_and(portal_reduces_motion)
 }
 
 /// Validates a loaded font face with `skrifa` so egui never panics on WOFF2 or broken indices.
@@ -95,15 +104,23 @@ struct Fallback {
 fn fallback(lang: Lang) -> Option<Fallback> {
     let (ahead, regular, semibold, install) = match lang {
         Lang::En | Lang::De | Lang::Es | Lang::Fr | Lang::It | Lang::PtBr => return None,
-        Lang::Pl | Lang::Ru | Lang::Tr | Lang::Uk | Lang::Vi => {
-            (fallback_ahead(lang).unwrap_or(true), faces::SANS, faces::SANS_SEMIBOLD, 0)
-        }
+        Lang::Pl | Lang::Ru | Lang::Tr | Lang::Uk | Lang::Vi => (
+            fallback_ahead(lang).unwrap_or(true),
+            faces::SANS,
+            faces::SANS_SEMIBOLD,
+            0,
+        ),
         Lang::Ja => (false, faces::JA, faces::JA_SEMIBOLD, 1),
         Lang::Ko => (false, faces::KO, faces::KO_SEMIBOLD, 1),
         Lang::ZhHans => (false, faces::ZH_HANS, faces::ZH_HANS_SEMIBOLD, 1),
         Lang::ZhHant => (false, faces::ZH_HANT, faces::ZH_HANT_SEMIBOLD, 1),
     };
-    Some(Fallback { ahead, regular, semibold, install })
+    Some(Fallback {
+        ahead,
+        regular,
+        semibold,
+        install,
+    })
 }
 
 fn load_emoji() -> Option<FontData> {
@@ -117,13 +134,41 @@ fn load_emoji() -> Option<FontData> {
         .clone()
 }
 
+/// The one missing-font notice queued for the launcher to show once, beside the log line:
+/// a language whose letters no system font draws would otherwise only show boxes.
+static MISSING_FONT_NOTICE: Mutex<Option<String>> = Mutex::new(None);
+static MISSING_FONT_NOTICED: AtomicBool = AtomicBool::new(false);
+
+/// Queues the missing-font notice once a run.
+fn note_missing_font(lang_name: &str, install: &str) {
+    if MISSING_FONT_NOTICED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    if let Ok(mut slot) = MISSING_FONT_NOTICE.lock() {
+        *slot = Some(format!(
+            "No font on this system draws {lang_name}: its text may show as boxes. Install {install}"
+        ));
+    }
+}
+
+/// Takes the queued missing-font notice, once, so the launcher can show it as a toast.
+pub fn take_missing_font_notice() -> Option<String> {
+    MISSING_FONT_NOTICE
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
 /// The system faces for `lang`'s letters (and outline emoji fallback across all languages),
 /// the first found of each list. Says so in the log when a language that needs a text face
 /// finds none: its text then shows in boxes or in a mix of weights.
 pub fn system_fonts(lang: Lang) -> SystemFonts {
     let emoji = load_emoji();
     let Some(fallback) = fallback(lang) else {
-        return SystemFonts { emoji, ..SystemFonts::default() };
+        return SystemFonts {
+            emoji,
+            ..SystemFonts::default()
+        };
     };
     let regular = fallback.regular.iter().find_map(load);
     let semibold = fallback.semibold.iter().find_map(load);
@@ -133,8 +178,14 @@ pub fn system_fonts(lang: Lang) -> SystemFonts {
             lang.name(),
             faces::INSTALL[fallback.install]
         );
+        note_missing_font(lang.name(), faces::INSTALL[fallback.install]);
     }
-    SystemFonts { ahead: fallback.ahead, regular, semibold, emoji }
+    SystemFonts {
+        ahead: fallback.ahead,
+        regular,
+        semibold,
+        emoji,
+    }
 }
 
 /// A face in Windows' font folder: its file, and the family and style in its name table, which
@@ -167,21 +218,36 @@ mod faces {
     ];
     pub const KO: &[Face] = &[("malgun.ttf", "Malgun Gothic", "Regular")];
     pub const KO_SEMIBOLD: &[Face] = &[("malgunbd.ttf", "Malgun Gothic", "Bold")];
-    pub const ZH_HANS: &[Face] = &[("msyh.ttc", "Microsoft YaHei UI", "Regular"), ("msyh.ttc", "Microsoft YaHei", "Regular")];
-    pub const ZH_HANS_SEMIBOLD: &[Face] = &[("msyhbd.ttc", "Microsoft YaHei UI", "Bold"), ("msyhbd.ttc", "Microsoft YaHei", "Bold")];
-    pub const ZH_HANT: &[Face] = &[("msjh.ttc", "Microsoft JhengHei UI", "Regular"), ("msjh.ttc", "Microsoft JhengHei", "Regular")];
-    pub const ZH_HANT_SEMIBOLD: &[Face] = &[("msjhbd.ttc", "Microsoft JhengHei UI", "Bold"), ("msjhbd.ttc", "Microsoft JhengHei", "Bold")];
-    pub const EMOJI: &[Face] = &[("seguiemj.ttf", "Segoe UI Emoji", "Regular"), ("seguisym.ttf", "Segoe UI Symbol", "Regular")];
+    pub const ZH_HANS: &[Face] = &[
+        ("msyh.ttc", "Microsoft YaHei UI", "Regular"),
+        ("msyh.ttc", "Microsoft YaHei", "Regular"),
+    ];
+    pub const ZH_HANS_SEMIBOLD: &[Face] = &[
+        ("msyhbd.ttc", "Microsoft YaHei UI", "Bold"),
+        ("msyhbd.ttc", "Microsoft YaHei", "Bold"),
+    ];
+    pub const ZH_HANT: &[Face] = &[
+        ("msjh.ttc", "Microsoft JhengHei UI", "Regular"),
+        ("msjh.ttc", "Microsoft JhengHei", "Regular"),
+    ];
+    pub const ZH_HANT_SEMIBOLD: &[Face] = &[
+        ("msjhbd.ttc", "Microsoft JhengHei UI", "Bold"),
+        ("msjhbd.ttc", "Microsoft JhengHei", "Bold"),
+    ];
+    pub const EMOJI: &[Face] = &[
+        ("seguiemj.ttf", "Segoe UI Emoji", "Regular"),
+        ("seguisym.ttf", "Segoe UI Symbol", "Regular"),
+    ];
     pub const INSTALL: [&str; 2] = [
         "Segoe UI (Windows' own font).",
         "the language's supplemental fonts (Settings > Apps > Optional features).",
     ];
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 type Face = &'static str;
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 mod faces {
     use super::Face;
     pub const SANS: &[Face] = &["HelveticaNeue", "ArialMT"];
@@ -201,20 +267,23 @@ mod faces {
     ];
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 fn load(&name: &Face) -> Option<FontData> {
-    use skrifa::{string::StringId, MetadataProvider};
+    use skrifa::{MetadataProvider, string::StringId};
     let font = core_text::font::new_from_name(name, 14.0).ok()?;
     if font.postscript_name() != name {
         return None;
     }
     let bytes = std::fs::read(font.url()?.to_path()?).ok()?;
-    let index = skrifa::raw::FileRef::new(&bytes).ok()?.fonts().position(|face| {
-        face.is_ok_and(|face| {
-            face.localized_strings(StringId::POSTSCRIPT_NAME)
-                .any(|s| s.to_string() == name)
-        })
-    })?;
+    let index = skrifa::raw::FileRef::new(&bytes)
+        .ok()?
+        .fonts()
+        .position(|face| {
+            face.is_ok_and(|face| {
+                face.localized_strings(StringId::POSTSCRIPT_NAME)
+                    .any(|s| s.to_string() == name)
+            })
+        })?;
     face_data(bytes, index.try_into().ok()?)
 }
 
@@ -222,17 +291,50 @@ fn load(&name: &Face) -> Option<FontData> {
 #[cfg(target_os = "linux")]
 mod faces {
     use super::Face;
-    pub const SANS: &[Face] = &[("Noto Sans:style=Regular", "Noto Sans"), ("DejaVu Sans:style=Book", "DejaVu Sans")];
-    pub const SANS_SEMIBOLD: &[Face] = &[("Noto Sans:style=SemiBold", "Noto Sans"), ("DejaVu Sans:style=Bold", "DejaVu Sans")];
-    pub const JA: &[Face] = &[("Noto Sans CJK JP:style=Regular", "Noto Sans CJK JP"), ("Source Han Sans JP:style=Regular", "Source Han Sans JP")];
-    pub const JA_SEMIBOLD: &[Face] = &[("Noto Sans CJK JP:style=Bold", "Noto Sans CJK JP"), ("Source Han Sans JP:style=Bold", "Source Han Sans JP")];
-    pub const KO: &[Face] = &[("Noto Sans CJK KR:style=Regular", "Noto Sans CJK KR"), ("Source Han Sans KR:style=Regular", "Source Han Sans KR")];
-    pub const KO_SEMIBOLD: &[Face] = &[("Noto Sans CJK KR:style=Bold", "Noto Sans CJK KR"), ("Source Han Sans KR:style=Bold", "Source Han Sans KR")];
-    pub const ZH_HANS: &[Face] = &[("Noto Sans CJK SC:style=Regular", "Noto Sans CJK SC"), ("Source Han Sans SC:style=Regular", "Source Han Sans SC")];
-    pub const ZH_HANS_SEMIBOLD: &[Face] = &[("Noto Sans CJK SC:style=Bold", "Noto Sans CJK SC"), ("Source Han Sans SC:style=Bold", "Source Han Sans SC")];
-    pub const ZH_HANT: &[Face] = &[("Noto Sans CJK TC:style=Regular", "Noto Sans CJK TC"), ("Source Han Sans TC:style=Regular", "Source Han Sans TC")];
-    pub const ZH_HANT_SEMIBOLD: &[Face] = &[("Noto Sans CJK TC:style=Bold", "Noto Sans CJK TC"), ("Source Han Sans TC:style=Bold", "Source Han Sans TC")];
-    pub const EMOJI: &[Face] = &[("Noto Emoji:style=Regular", "Noto Emoji"), ("Symbola:style=Regular", "Symbola")];
+    pub const SANS: &[Face] = &[
+        ("Noto Sans:style=Regular", "Noto Sans"),
+        ("DejaVu Sans:style=Book", "DejaVu Sans"),
+    ];
+    pub const SANS_SEMIBOLD: &[Face] = &[
+        ("Noto Sans:style=SemiBold", "Noto Sans"),
+        ("DejaVu Sans:style=Bold", "DejaVu Sans"),
+    ];
+    pub const JA: &[Face] = &[
+        ("Noto Sans CJK JP:style=Regular", "Noto Sans CJK JP"),
+        ("Source Han Sans JP:style=Regular", "Source Han Sans JP"),
+    ];
+    pub const JA_SEMIBOLD: &[Face] = &[
+        ("Noto Sans CJK JP:style=Bold", "Noto Sans CJK JP"),
+        ("Source Han Sans JP:style=Bold", "Source Han Sans JP"),
+    ];
+    pub const KO: &[Face] = &[
+        ("Noto Sans CJK KR:style=Regular", "Noto Sans CJK KR"),
+        ("Source Han Sans KR:style=Regular", "Source Han Sans KR"),
+    ];
+    pub const KO_SEMIBOLD: &[Face] = &[
+        ("Noto Sans CJK KR:style=Bold", "Noto Sans CJK KR"),
+        ("Source Han Sans KR:style=Bold", "Source Han Sans KR"),
+    ];
+    pub const ZH_HANS: &[Face] = &[
+        ("Noto Sans CJK SC:style=Regular", "Noto Sans CJK SC"),
+        ("Source Han Sans SC:style=Regular", "Source Han Sans SC"),
+    ];
+    pub const ZH_HANS_SEMIBOLD: &[Face] = &[
+        ("Noto Sans CJK SC:style=Bold", "Noto Sans CJK SC"),
+        ("Source Han Sans SC:style=Bold", "Source Han Sans SC"),
+    ];
+    pub const ZH_HANT: &[Face] = &[
+        ("Noto Sans CJK TC:style=Regular", "Noto Sans CJK TC"),
+        ("Source Han Sans TC:style=Regular", "Source Han Sans TC"),
+    ];
+    pub const ZH_HANT_SEMIBOLD: &[Face] = &[
+        ("Noto Sans CJK TC:style=Bold", "Noto Sans CJK TC"),
+        ("Source Han Sans TC:style=Bold", "Source Han Sans TC"),
+    ];
+    pub const EMOJI: &[Face] = &[
+        ("Noto Emoji:style=Regular", "Noto Emoji"),
+        ("Symbola:style=Regular", "Symbola"),
+    ];
     pub const INSTALL: [&str; 2] = [
         "Noto Sans or DejaVu Sans (fonts-noto-core, fonts-dejavu-core).",
         "Noto Sans CJK (fonts-noto-cjk, noto-fonts-cjk, google-noto-sans-cjk-fonts).",
@@ -241,11 +343,15 @@ mod faces {
 
 #[cfg(windows)]
 fn load(&(file, family, style): &Face) -> Option<FontData> {
-    use skrifa::string::StringId;
     use skrifa::MetadataProvider;
+    use skrifa::string::StringId;
     let windows = std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into());
     let bytes = std::fs::read(std::path::Path::new(&windows).join("Fonts").join(file)).ok()?;
-    let name = |font: &skrifa::FontRef, id| font.localized_strings(id).english_or_first().map(|s| s.to_string());
+    let name = |font: &skrifa::FontRef, id| {
+        font.localized_strings(id)
+            .english_or_first()
+            .map(|s| s.to_string())
+    };
     let index = skrifa::raw::FileRef::new(&bytes)
         .ok()?
         .fonts()
@@ -274,18 +380,21 @@ fn load(&(pattern, family): &Face) -> Option<FontData> {
 #[cfg(target_os = "linux")]
 fn fc_match(pattern: &str) -> Option<String> {
     use std::io::Read;
-    let mut child = nightjar_desktop_media::amd_decode::for_child(&mut std::process::Command::new("fc-match"))
-        .args(["--format=%{file}\n%{index}\n%{family}\n", pattern])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok()?;
+    let mut child =
+        nightjar_desktop_media::amd_decode::for_child(&mut std::process::Command::new("fc-match"))
+            .args(["--format=%{file}\n%{index}\n%{family}\n", pattern])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok()?;
     let deadline = Instant::now() + std::time::Duration::from_secs(2);
     loop {
         match child.try_wait() {
             Ok(Some(status)) if status.success() => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10))
+            }
             Ok(None) => {
                 eprintln!("nightjar: fc-match did not answer for {pattern:?} within 2 s");
                 let _ = child.kill();
@@ -312,7 +421,10 @@ fn face_data(bytes: Vec<u8>, index: u32) -> Option<FontData> {
         .and_then(|i| font.named_instances().get(usize::try_from(i).ok()?))
         .map(|named| {
             egui::epaint::text::VariationCoords::new(
-                font.axes().iter().map(|axis| axis.tag()).zip(named.user_coords()),
+                font.axes()
+                    .iter()
+                    .map(|axis| axis.tag())
+                    .zip(named.user_coords()),
             )
         });
     let mut data = FontData::from_owned(bytes);
@@ -327,8 +439,8 @@ fn face_data(bytes: Vec<u8>, index: u32) -> Option<FontData> {
 mod tests {
     use super::*;
     use nightjar_desktop_ui::theme::{
-        apply, definitions, fonts_for, fonts_key, regular, semibold, text, FIGTREE,
-        FIGTREE_BOLD, FIGTREE_SEMIBOLD, LOADED, LOADING,
+        FIGTREE, FIGTREE_BOLD, FIGTREE_SEMIBOLD, LOADED, LOADING, apply, definitions, fonts_for,
+        fonts_key, regular, semibold, text,
     };
 
     /// Whether the face at `index` in `bytes` maps `c` to a glyph.
@@ -386,11 +498,16 @@ mod tests {
                     .flat_map(str::chars)
                     .filter(|c| c.is_alphabetic() && !covers(bytes, face.index, *c))
                     .collect();
-                assert!(lacking.is_empty(), "{lang:?}'s system face lacks {lacking:?}");
+                assert!(
+                    lacking.is_empty(),
+                    "{lang:?}'s system face lacks {lacking:?}"
+                );
             }
             let ctx = egui::Context::default();
             ctx.set_fonts(definitions(system));
-            ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+            ctx.run_ui(egui::RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
             for font in [regular(text::BODY), semibold(text::BODY)] {
                 let missing: std::collections::BTreeSet<char> = lang
                     .texts()
@@ -398,11 +515,32 @@ mod tests {
                     .flat_map(str::chars)
                     .filter(|c| !c.is_control() && !ctx.fonts_mut(|f| f.has_glyph(&font, *c)))
                     .collect();
-                assert!(missing.is_empty(), "{lang:?} draws {missing:?} as boxes in {font:?}");
+                assert!(
+                    missing.is_empty(),
+                    "{lang:?} draws {missing:?} as boxes in {font:?}"
+                );
             }
             checked += 1;
         }
         assert!(checked >= Lang::all().filter(|l| fallback(*l).is_none()).count());
+    }
+
+    #[test]
+    fn a_missing_font_notice_is_queued_once_and_taken_once() {
+        // Other tests share the statics, so reset them first and keep the words distinct.
+        *MISSING_FONT_NOTICE.lock().unwrap() = None;
+        MISSING_FONT_NOTICED.store(false, Ordering::Relaxed);
+        note_missing_font("Testish", "fonts-testish");
+        note_missing_font("Testish", "fonts-testish");
+        assert_eq!(
+            take_missing_font_notice().as_deref(),
+            Some(
+                "No font on this system draws Testish: its text may show as boxes. Install fonts-testish"
+            )
+        );
+        assert_eq!(take_missing_font_notice(), None, "taken once");
+        note_missing_font("Testish", "fonts-testish");
+        assert_eq!(take_missing_font_notice(), None, "queued once a run");
     }
 
     #[test]
@@ -418,7 +556,9 @@ mod tests {
         };
         let ctx = egui::Context::default();
         ctx.set_fonts(definitions(system));
-        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
         assert!(ctx.fonts_mut(|f| {
             f.has_glyph(&regular(text::BODY), 'A') && f.has_glyph(&semibold(text::BODY), 'A')
         }));
@@ -427,7 +567,10 @@ mod tests {
     #[test]
     fn fontconfig_s_named_instance_index_picks_the_face_and_its_axes() {
         assert_eq!(face_data(FIGTREE.to_vec(), 0).map(|d| d.index), Some(0));
-        assert_eq!(face_data(FIGTREE.to_vec(), 1 << 16).map(|d| d.index), Some(0));
+        assert_eq!(
+            face_data(FIGTREE.to_vec(), 1 << 16).map(|d| d.index),
+            Some(0)
+        );
         assert!(face_data(FIGTREE.to_vec(), 3).is_none());
         assert!(face_data(b"wOF2 not really".to_vec(), 0).is_none());
     }
@@ -440,14 +583,20 @@ mod tests {
         let started = Instant::now();
         fonts_for(&ctx, Lang::Ja);
         while ctx.data(|d| d.get_temp::<Lang>(fonts_key())) != Some(Lang::Ja) {
-            assert!(started.elapsed().as_secs() < 30, "the Japanese fonts never loaded");
+            assert!(
+                started.elapsed().as_secs() < 30,
+                "the Japanese fonts never loaded"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
             fonts_for(&ctx, Lang::Ja);
         }
         let started = Instant::now();
         fonts_for(&ctx, Lang::En);
         while ctx.data(|d| d.get_temp::<Lang>(fonts_key())) != Some(Lang::En) {
-            assert!(started.elapsed().as_secs() < 30, "the English emoji fallback never loaded");
+            assert!(
+                started.elapsed().as_secs() < 30,
+                "the English emoji fallback never loaded"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
             fonts_for(&ctx, Lang::En);
         }
@@ -483,13 +632,22 @@ mod tests {
         for bitmap_tag in [b"sbix", b"CBDT"] {
             let bitmap = sfnt_with_tables(&[*bitmap_tag]);
             assert!(is_usable_face(&bitmap), "SFNT header parses cleanly");
-            assert!(!is_usable_outline_face(&bitmap), "bitmap-only table {bitmap_tag:?} must be rejected");
-            let defs = definitions(SystemFonts { emoji: Some(bitmap), ..SystemFonts::default() });
+            assert!(
+                !is_usable_outline_face(&bitmap),
+                "bitmap-only table {bitmap_tag:?} must be rejected"
+            );
+            let defs = definitions(SystemFonts {
+                emoji: Some(bitmap),
+                ..SystemFonts::default()
+            });
             assert!(!defs.font_data.contains_key("system-emoji"));
         }
         for outline_tag in [b"glyf", b"CFF ", b"CFF2"] {
             let outline = sfnt_with_tables(&[*outline_tag]);
-            assert!(is_usable_outline_face(&outline), "outline table {outline_tag:?} must be accepted");
+            assert!(
+                is_usable_outline_face(&outline),
+                "outline table {outline_tag:?} must be accepted"
+            );
         }
     }
 
@@ -501,19 +659,28 @@ mod tests {
         let started = Instant::now();
         fonts_for(&ctx, Lang::En);
         while ctx.data(|d| d.get_temp::<Lang>(fonts_key())) != Some(Lang::En) {
-            assert!(started.elapsed().as_secs() < 30, "English emoji load timed out");
+            assert!(
+                started.elapsed().as_secs() < 30,
+                "English emoji load timed out"
+            );
             std::thread::sleep(std::time::Duration::from_millis(10));
             fonts_for(&ctx, Lang::En);
         }
         // Calling again stays cached and does not reload or panic.
         fonts_for(&ctx, Lang::En);
-        assert_eq!(ctx.data(|d| d.get_temp::<Lang>(fonts_key())), Some(Lang::En));
-        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        assert_eq!(
+            ctx.data(|d| d.get_temp::<Lang>(fonts_key())),
+            Some(Lang::En)
+        );
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
         if let Some(emoji) = load_emoji() {
             assert!(is_usable_outline_face(&emoji));
             if covers((*emoji.font).as_ref(), emoji.index, '🧠') {
                 assert!(ctx.fonts_mut(|f| {
-                    f.has_glyph(&regular(text::BODY), '🧠') && f.has_glyph(&semibold(text::BODY), '🧠')
+                    f.has_glyph(&regular(text::BODY), '🧠')
+                        && f.has_glyph(&semibold(text::BODY), '🧠')
                 }));
             }
         }

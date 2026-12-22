@@ -11,7 +11,9 @@
 //! The release is ad-hoc signed and not notarized, so no certificate vouches for it: the size and
 //! SHA-256 from GitHub's release answer do (self_update.rs), as for the AppImage. `codesign
 //! --verify` only says that the copied bundle is whole. Nightjar downloads the image itself, so it
-//! carries no quarantine flag and macOS asks nothing before the new version's first start.
+//! carries no quarantine flag — but whether macOS re-asks TCC grants (Microphone, Local Network,
+//! Input Monitoring, Bluetooth) for the swapped-in ad-hoc bundle is untested on a device: a
+//! changed code identity may reset them. Device test: grant each, Update now, retest each.
 //!
 //! The old bundle stays in the hidden folder, as Nightjar is still running from it. A later
 //! launch removes the folder (`remove_stale`), as it does one whose copy was never used: the
@@ -23,11 +25,14 @@ use std::ffi::{CString, OsStr};
 use std::path::Path;
 #[cfg(any(target_os = "macos", test))]
 use std::path::PathBuf;
-#[cfg(target_os = "macos")]
+// macOS production installer uses POSIX process groups and `poll`; Unix test builds also exercise `finish`.
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::process::{Command, Stdio};
-#[cfg(target_os = "macos")]
+// macOS production installer uses `AtomicBool` cancel flags; Unix test builds also exercise `finish`.
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "macos")]
+// macOS production installer enforces wall-clock deadlines; Unix test builds also exercise `finish`.
+#[cfg(any(target_os = "macos", all(test, unix)))]
 use std::time::{Duration, Instant};
 
 use super::CopyKind;
@@ -49,8 +54,9 @@ const OPEN_WATCH: Duration = Duration::from_secs(10);
 #[cfg(target_os = "macos")]
 const TOOL_PATIENCE: Duration = Duration::from_secs(60);
 /// Maximum bytes retained per stdout/stderr pipe when running a macOS system tool (`finish`).
-/// The reader threads still drain to EOF so a noisy tool can never deadlock on a full OS pipe.
-#[cfg(target_os = "macos")]
+/// The non-blocking poll loop still drains to EOF so a noisy tool never deadlocks on a full pipe.
+// macOS production installer drains tool pipes with this cap; Unix test builds also exercise `finish`.
+#[cfg(any(target_os = "macos", all(test, unix)))]
 const PIPE_CAP: usize = 64 * 1024;
 
 /// The release's one disk image, for both architectures.
@@ -80,14 +86,23 @@ pub(super) fn copy(exe: &Path, replaceable: impl Fn(&Path) -> bool) -> CopyKind 
 }
 
 fn bundle_of(exe: &Path) -> Option<&Path> {
-    let bundle = exe.parent().filter(|folder| folder.ends_with("Contents/MacOS"))?.parent()?.parent()?;
-    bundle.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("app")).then_some(bundle)
+    let bundle = exe
+        .parent()
+        .filter(|folder| folder.ends_with("Contents/MacOS"))?
+        .parent()?
+        .parent()?;
+    bundle
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("app"))
+        .then_some(bundle)
 }
 
 /// Gatekeeper runs a downloaded app that was never moved by hand from a read-only copy at a random
 /// path: that path is not where the app is.
 fn translocated(bundle: &Path) -> bool {
-    bundle.components().any(|part| part.as_os_str() == "AppTranslocation")
+    bundle
+        .components()
+        .any(|part| part.as_os_str() == "AppTranslocation")
 }
 
 /// Whether `path` is a real directory (not a symlink to one).
@@ -141,13 +156,17 @@ pub(super) fn replaceable(bundle: &Path) -> bool {
     // SAFETY: a NUL-terminated path that outlives the call, and `geteuid` takes nothing and cannot fail.
     let (writable, me) = unsafe {
         (
-            libc::faccessat(libc::AT_FDCWD, folder.as_ptr(), libc::W_OK, libc::AT_EACCESS) == 0,
+            libc::faccessat(
+                libc::AT_FDCWD,
+                folder.as_ptr(),
+                libc::W_OK,
+                libc::AT_EACCESS,
+            ) == 0,
             libc::geteuid(),
         )
     };
     writable
-        && std::fs::symlink_metadata(bundle)
-            .is_ok_and(|meta| meta.is_dir() && meta.uid() == me)
+        && std::fs::symlink_metadata(bundle).is_ok_and(|meta| meta.is_dir() && meta.uid() == me)
 }
 
 /// Only a Mac has bundles to replace.
@@ -162,14 +181,22 @@ pub(super) fn replaceable(_: &Path) -> bool {
 /// so nothing lists a second Nightjar.
 #[cfg(target_os = "macos")]
 fn work_dir(part: &Path, bundle: &Path) -> Option<PathBuf> {
-    bundle.parent().zip(part.file_stem()).map(|(folder, name)| folder.join(name))
+    bundle
+        .parent()
+        .zip(part.file_stem())
+        .map(|(folder, name)| folder.join(name))
 }
 
 /// On the download's thread, once the disk image `part` is verified: copies its bundle beside
 /// `bundle` and checks it. Afterwards the copy waits for `install`, or nothing of this attempt is
 /// left, the image included.
 #[cfg(target_os = "macos")]
-pub(super) fn prepare(part: &Path, asset: &Asset, bundle: &Path, cancel: &AtomicBool) -> Result<(), Failure> {
+pub(super) fn prepare(
+    part: &Path,
+    asset: &Asset,
+    bundle: &Path,
+    cancel: &AtomicBool,
+) -> Result<(), Failure> {
     let mut work_created = false;
     let prepared = match stage(part, &asset.name, bundle, cancel, &mut work_created) {
         _ if cancel.load(Ordering::SeqCst) => Err(Failure::Cancelled),
@@ -197,13 +224,19 @@ fn stage(
     if cancel.load(Ordering::SeqCst) {
         return Err("cancelled".into());
     }
-    let version = asset_version(asset_name).ok_or_else(|| format!("{asset_name} is not Nightjar's disk image"))?;
+    let version = asset_version(asset_name)
+        .ok_or_else(|| format!("{asset_name} is not Nightjar's disk image"))?;
     let work = work_dir(part, bundle).ok_or("no folder beside the app")?;
     create_private_dir(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     *work_created = true;
     // Mounted beside the download, in the user's own folder.
-    extract(part, &part.with_extension("mount"), &work.join("new"), cancel)
-        .and_then(|()| check(&work.join("new"), version, Some(cancel)))
+    extract(
+        part,
+        &part.with_extension("mount"),
+        &work.join("new"),
+        cancel,
+    )
+    .and_then(|()| check(&work.join("new"), version, Some(cancel)))
 }
 
 /// Removes what an attempt made: the image and the folder beside the bundle. Not that folder
@@ -245,9 +278,14 @@ pub(super) fn install(part: &Path, bundle: &Path) -> Result<(), Failure> {
     swapped.map_err(Failure::Apply)?;
     // `open`, not the program itself: the new version starts as an app of its own and not as this
     // one's child. -n because this one, which is still running, is the same app to macOS.
-    let mut arguments = vec!["-n".to_owned(), bundle.to_string_lossy().into_owned(), "--args".to_owned()];
+    let mut arguments = vec![
+        "-n".to_owned(),
+        bundle.to_string_lossy().into_owned(),
+        "--args".to_owned(),
+    ];
     arguments.extend(super::restart_arguments());
-    super::start_watched(Path::new("/usr/bin/open"), &arguments, OPEN_WATCH, || false).map_err(Failure::Restart)
+    super::start_watched(Path::new("/usr/bin/open"), &arguments, OPEN_WATCH, || false)
+        .map_err(Failure::Restart)
 }
 
 /// Returns whether `folder` sits on a different device than its parent (i.e. is a mountpoint), or
@@ -284,16 +322,29 @@ pub(super) fn unmounted(folder: &Path) -> bool {
         return false;
     }
     let mount_arg = hdiutil_path(folder);
-    run(Command::new("/usr/bin/hdiutil").args(["detach", "-force"]).arg(&mount_arg), None)
-        .map_err(|e| eprintln!("nightjar: update: leftover {}: {e}", folder.display()))
-        .is_ok()
+    run(
+        Command::new("/usr/bin/hdiutil")
+            .args(["detach", "-force"])
+            .arg(&mount_arg),
+        None,
+    )
+    .map_err(|e| eprintln!("nightjar: update: leftover {}: {e}", folder.display()))
+    .is_ok()
 }
 
 /// The process that named `folder`: a download and what is made of it are `<prefix><pid>-<count>`.
 /// None for a name that is not one of those, which is nothing of ours to unmount.
 #[cfg(target_os = "macos")]
 fn maker(folder: &Path) -> Option<libc::pid_t> {
-    folder.file_name()?.to_str()?.strip_prefix(super::PART_PREFIX)?.split('-').next()?.parse().ok().filter(|pid| *pid > 0)
+    folder
+        .file_name()?
+        .to_str()?
+        .strip_prefix(super::PART_PREFIX)?
+        .split('-')
+        .next()?
+        .parse()
+        .ok()
+        .filter(|pid| *pid > 0)
 }
 
 #[cfg(target_os = "macos")]
@@ -328,7 +379,13 @@ fn running(pid: libc::pid_t) -> bool {
 fn detach_mount(mount: &Path) {
     let mount_arg = hdiutil_path(mount);
     let detach = |force: &[&str]| {
-        run(Command::new("/usr/bin/hdiutil").arg("detach").args(force).arg(&mount_arg), None)
+        run(
+            Command::new("/usr/bin/hdiutil")
+                .arg("detach")
+                .args(force)
+                .arg(&mount_arg),
+            None,
+        )
     };
     if let Err(e) = detach(&[]).or_else(|_| detach(&["-force"])) {
         eprintln!("nightjar: update: the disk image stays mounted: {e}");
@@ -345,7 +402,13 @@ fn extract(image: &Path, mount: &Path, new: &Path, cancel: &AtomicBool) -> Resul
     let image_arg = hdiutil_path(image);
     let attached = run(
         Command::new("/usr/bin/hdiutil")
-            .args(["attach", "-nobrowse", "-readonly", "-noautoopen", "-mountpoint"])
+            .args([
+                "attach",
+                "-nobrowse",
+                "-readonly",
+                "-noautoopen",
+                "-mountpoint",
+            ])
             .arg(&mount_arg)
             .arg(&image_arg),
         Some(cancel),
@@ -355,7 +418,10 @@ fn extract(image: &Path, mount: &Path, new: &Path, cancel: &AtomicBool) -> Resul
             let source = mount.join(IMAGE_APP);
             let result = if is_real_dir(&source) {
                 run(
-                    Command::new("/usr/bin/ditto").arg("--").arg(&source).arg(new),
+                    Command::new("/usr/bin/ditto")
+                        .arg("--")
+                        .arg(&source)
+                        .arg(new),
                     Some(cancel),
                 )
             } else {
@@ -390,12 +456,19 @@ fn check(new: &Path, version: &str, cancel: Option<&AtomicBool>) -> Result<(), S
             cancel,
         )
     };
-    let (id, found) = (read("CFBundleIdentifier")?, read("CFBundleShortVersionString")?);
+    let (id, found) = (
+        read("CFBundleIdentifier")?,
+        read("CFBundleShortVersionString")?,
+    );
     if id != BUNDLE_ID || found != version {
-        return Err(format!("the disk image holds {id} {found}, not Nightjar {version}"));
+        return Err(format!(
+            "the disk image holds {id} {found}, not Nightjar {version}"
+        ));
     }
     run(
-        Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict", "--"]).arg(new),
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict", "--"])
+            .arg(new),
         cancel,
     )
 }
@@ -406,102 +479,253 @@ fn run(command: &mut Command, cancel: Option<&AtomicBool>) -> Result<(), String>
     finish(command.stdout(Stdio::null()), TOOL_PATIENCE, cancel).map(drop)
 }
 
-/// Drains `pipe` concurrently to EOF so the child never blocks on a full OS pipe buffer, retaining
-/// at most `PIPE_CAP` bytes (`keep_tail` keeps the final bytes for stderr error lines).
-#[cfg(target_os = "macos")]
-fn spawn_pipe_reader<R: std::io::Read + Send + 'static>(
-    pipe: Option<R>,
-    keep_tail: bool,
-) -> Option<std::thread::JoinHandle<Vec<u8>>> {
-    let mut pipe = pipe?;
-    Some(std::thread::spawn(move || {
-        let mut kept = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            match pipe.read(&mut chunk) {
-                Ok(0) | Err(_) => break,
-                Ok(n) => {
-                    let data = &chunk[..n];
-                    if keep_tail {
-                        if data.len() >= PIPE_CAP {
-                            kept.clear();
-                            kept.extend_from_slice(&data[data.len() - PIPE_CAP..]);
-                        } else {
-                            let total = kept.len() + data.len();
-                            if total > PIPE_CAP {
-                                kept.drain(..total - PIPE_CAP);
-                            }
-                            kept.extend_from_slice(data);
-                        }
-                    } else if kept.len() < PIPE_CAP {
-                        let take = (PIPE_CAP - kept.len()).min(data.len());
-                        kept.extend_from_slice(&data[..take]);
-                    }
-                }
+/// Sets `O_NONBLOCK` on a child pipe descriptor so the poll loop never stalls on pipe reads.
+// macOS production installer drains child pipes via POSIX non-blocking I/O; Unix tests verify it.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn set_nonblocking(fd: libc::c_int) {
+    // SAFETY: `fd` is an open pipe descriptor owned by `finish`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags >= 0 {
+        // SAFETY: `fd` is open and `flags | O_NONBLOCK` is a valid `F_SETFL` mask.
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
+    }
+}
+
+/// Appends `data` into `kept` with a 64 KiB cap (`keep_tail` retains the final bytes for stderr).
+// macOS production installer caps captured tool output; Unix tests verify the cap logic.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn append_capped(kept: &mut Vec<u8>, data: &[u8], keep_tail: bool) {
+    if keep_tail {
+        if data.len() >= PIPE_CAP {
+            kept.clear();
+            kept.extend_from_slice(&data[data.len() - PIPE_CAP..]);
+        } else {
+            let total = kept.len() + data.len();
+            if total > PIPE_CAP {
+                kept.drain(..total - PIPE_CAP);
+            }
+            kept.extend_from_slice(data);
+        }
+    } else if kept.len() < PIPE_CAP {
+        let take = (PIPE_CAP - kept.len()).min(data.len());
+        kept.extend_from_slice(&data[..take]);
+    }
+}
+
+/// Drains all currently buffered bytes from a non-blocking pipe `fd`.
+/// Returns `true` when the pipe reached EOF or an unrecoverable error (caller should close it).
+// macOS production installer drains pipes without background reader threads; Unix tests verify it.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn drain_nonblocking_fd(fd: libc::c_int, kept: &mut Vec<u8>, keep_tail: bool) -> bool {
+    let mut chunk = [0u8; 4096];
+    loop {
+        // SAFETY: `fd` is an open non-blocking pipe owned by `finish` and `chunk` is writable.
+        let n = unsafe { libc::read(fd, chunk.as_mut_ptr().cast(), chunk.len()) };
+        if n > 0 {
+            append_capped(kept, &chunk[..n as usize], keep_tail);
+        } else if n == 0 {
+            return true;
+        } else {
+            match std::io::Error::last_os_error().kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => return false,
+                _ => return true,
             }
         }
-        kept
-    }))
+    }
+}
+
+/// Polls active child stdout/stderr pipes for up to `timeout_ms` and drains any ready bytes.
+// macOS production installer uses `libc::poll` to drain stdout/stderr concurrently; Unix tests verify it.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn poll_and_drain_pipes(
+    out_pipe: &mut Option<std::process::ChildStdout>,
+    err_pipe: &mut Option<std::process::ChildStderr>,
+    out_buf: &mut Vec<u8>,
+    err_buf: &mut Vec<u8>,
+    timeout_ms: libc::c_int,
+) {
+    use std::os::unix::io::AsRawFd;
+
+    let mut pfds = [
+        libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: -1,
+            events: libc::POLLIN,
+            revents: 0,
+        },
+    ];
+    let mut out_slot = None;
+    let mut err_slot = None;
+    let mut nfds: libc::nfds_t = 0;
+    if let Some(p) = out_pipe.as_ref() {
+        out_slot = Some(nfds as usize);
+        pfds[nfds as usize].fd = p.as_raw_fd();
+        nfds += 1;
+    }
+    if let Some(p) = err_pipe.as_ref() {
+        err_slot = Some(nfds as usize);
+        pfds[nfds as usize].fd = p.as_raw_fd();
+        nfds += 1;
+    }
+    if nfds == 0 {
+        if timeout_ms > 0 {
+            std::thread::sleep(Duration::from_millis(timeout_ms as u64));
+        }
+        return;
+    }
+    // SAFETY: `pfds` holds `nfds` valid live file descriptors owned by `out_pipe`/`err_pipe`.
+    let ready = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+    if ready <= 0 {
+        return;
+    }
+    let ready_mask = libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
+    if let Some(slot) = out_slot
+        && (pfds[slot].revents & ready_mask) != 0
+        && drain_nonblocking_fd(pfds[slot].fd, out_buf, false)
+    {
+        *out_pipe = None;
+    }
+    if let Some(slot) = err_slot
+        && (pfds[slot].revents & ready_mask) != 0
+        && drain_nonblocking_fd(pfds[slot].fd, err_buf, true)
+    {
+        *err_pipe = None;
+    }
+}
+
+/// Terminates the child AND any grandchildren in its isolated process group cleanly.
+// macOS production installer isolates tool process groups so cancel/timeout reaps grandchildren.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn kill_process_group(child: &mut std::process::Child) {
+    let pid = child.id() as libc::pid_t;
+    if pid > 0 {
+        // SAFETY: `child` was spawned with `process_group(0)`, so `-pid` targets only its
+        // isolated process group and never Nightjar's own process group.
+        unsafe { libc::kill(-pid, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Runs one of the system's tools to its end, or stops it after `patience` or when `cancel` is
-/// set, draining stdout and stderr concurrently with a 64 KiB cap so verbose output can never
-/// deadlock on full OS pipes. A failure is the last line of its errors: on macOS 27 hdiutil first
-/// warns that `diskutil image` replaces it, which macOS 13 does not have.
-#[cfg(target_os = "macos")]
-fn finish(command: &mut Command, patience: Duration, cancel: Option<&AtomicBool>) -> Result<String, String> {
-    let name = Path::new(command.get_program()).file_name().unwrap_or_default().to_string_lossy().into_owned();
+/// set, draining stdout and stderr concurrently on the calling thread via non-blocking `poll`
+/// with a 64 KiB cap so verbose output never deadlocks on full OS pipes and cancel/timeout
+/// terminates the entire child process group without leaking detached reader threads. A failure
+/// is the last line of its errors: on macOS 27 hdiutil first warns that `diskutil image` replaces
+/// it, which macOS 13 does not have.
+// macOS production installer runs tools via POSIX `process_group` + `poll`; Unix tests verify it.
+#[cfg(any(target_os = "macos", all(test, unix)))]
+fn finish(
+    command: &mut Command,
+    patience: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let name = Path::new(command.get_program())
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
     if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
         return Err(format!("{name}: cancelled"));
     }
-    let mut child = command.stdin(Stdio::null()).stderr(Stdio::piped()).spawn().map_err(|e| format!("{name}: {e}"))?;
-    let out_reader = spawn_pipe_reader(child.stdout.take(), false);
-    let err_reader = spawn_pipe_reader(child.stderr.take(), true);
+    let mut child = command
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .map_err(|e| format!("{name}: {e}"))?;
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    if let Some(p) = out_pipe.as_ref() {
+        set_nonblocking(p.as_raw_fd());
+    }
+    if let Some(p) = err_pipe.as_ref() {
+        set_nonblocking(p.as_raw_fd());
+    }
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
     let started = Instant::now();
     let status = loop {
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_group(&mut child);
+            drop(out_pipe);
+            drop(err_pipe);
             return Err(format!("{name}: cancelled"));
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < patience => std::thread::sleep(Duration::from_millis(10)),
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{name}: no answer in {} s", patience.as_secs()));
+                let elapsed = started.elapsed();
+                if elapsed >= patience {
+                    kill_process_group(&mut child);
+                    drop(out_pipe);
+                    drop(err_pipe);
+                    return Err(format!("{name}: no answer in {} s", patience.as_secs()));
+                }
+                let remaining_ms =
+                    patience.saturating_sub(elapsed).as_millis().clamp(1, 10) as libc::c_int;
+                poll_and_drain_pipes(
+                    &mut out_pipe,
+                    &mut err_pipe,
+                    &mut out_buf,
+                    &mut err_buf,
+                    remaining_ms,
+                );
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_group(&mut child);
+                drop(out_pipe);
+                drop(err_pipe);
                 return Err(format!("{name}: {e}"));
             }
         }
     };
-    let printed = out_reader
-        .and_then(|h| h.join().ok())
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
-    let errors = err_reader
-        .and_then(|h| h.join().ok())
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
+    // Drain any already-buffered bytes left in the kernel pipe buffers after child exit without
+    // ever blocking if an escaped grandchild kept a write descriptor open.
+    if let Some(p) = out_pipe.as_ref() {
+        let _ = drain_nonblocking_fd(p.as_raw_fd(), &mut out_buf, false);
+    }
+    if let Some(p) = err_pipe.as_ref() {
+        let _ = drain_nonblocking_fd(p.as_raw_fd(), &mut err_buf, true);
+    }
+    drop(out_pipe);
+    drop(err_pipe);
+
+    let printed = String::from_utf8_lossy(&out_buf).into_owned();
+    let errors = String::from_utf8_lossy(&err_buf).into_owned();
     if status.success() {
         return Ok(printed.trim().to_owned());
     }
-    let why = errors.lines().map(str::trim).rfind(|line| !line.is_empty()).map_or_else(|| status.to_string(), str::to_owned);
-    Err(if why.starts_with(&name) { why } else { format!("{name}: {why}") })
+    let why = errors
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())
+        .map_or_else(|| status.to_string(), str::to_owned);
+    Err(if why.starts_with(&name) {
+        why
+    } else {
+        format!("{name}: {why}")
+    })
 }
 
 /// Atomically exchanges `new` and `bundle` on macOS using `renamex_np(..., RENAME_SWAP)`.
 #[cfg(target_os = "macos")]
 fn atomic_swap_paths(new: &Path, bundle: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
-    let c_new = CString::new(new.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
-    let c_bundle = CString::new(bundle.as_os_str().as_bytes())
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte"))?;
+    let c_new = CString::new(new.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte")
+    })?;
+    let c_bundle = CString::new(bundle.as_os_str().as_bytes()).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path contains NUL byte")
+    })?;
     // SAFETY: both pointers are valid NUL-terminated C strings that outlive the call.
     if unsafe { libc::renamex_np(c_new.as_ptr(), c_bundle.as_ptr(), libc::RENAME_SWAP) } == 0 {
         Ok(())
@@ -546,7 +770,13 @@ fn swap(new: &Path, bundle: &Path, old: &Path) -> Result<(), String> {
     std::fs::rename(bundle, old).map_err(failed)?;
     std::fs::rename(new, bundle).map_err(|e| {
         // Back where it was: Nightjar is running from it.
-        if let Err(back) = std::fs::rename(old, bundle) { eprintln!("nightjar: update: {} is left at {}: {back}", bundle.display(), old.display()); }
+        if let Err(back) = std::fs::rename(old, bundle) {
+            eprintln!(
+                "nightjar: update: {} is left at {}: {back}",
+                bundle.display(),
+                old.display()
+            );
+        }
         failed(e)
     })
 }

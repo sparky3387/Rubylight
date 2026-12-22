@@ -11,13 +11,15 @@ use std::sync::{Mutex, MutexGuard};
 #[cfg(windows)]
 use std::time::{Duration, Instant};
 
-use rubylight_protocol::pyrowave::{push_container, PACKET_CONTIGUOUS, PACKET_FRAME_END, PACKET_FRAME_START, PACKET_RECORD_START};
-#[cfg(windows)]
-use windows::core::Interface;
+use rubylight_protocol::pyrowave::{
+    PACKET_CONTIGUOUS, PACKET_FRAME_END, PACKET_FRAME_START, PACKET_RECORD_START, push_container,
+};
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::{
-    ID3D11Device, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence, D3D11_FENCE_FLAG_NONE,
+    D3D11_FENCE_FLAG_NONE, ID3D11Device, ID3D11Device5, ID3D11DeviceContext4, ID3D11Fence,
 };
+#[cfg(windows)]
+use windows::core::Interface;
 
 use super::*;
 use crate::stream::pyrowave::Decoder as Cpu;
@@ -40,42 +42,110 @@ fn word(data: &[u8], at: usize) -> u32 {
 fn structs_have_the_layout_of_the_c_header() {
     use std::mem::{offset_of, size_of};
     assert_eq!(size_of::<DecoderCreateInfo>(), 24);
-    assert_eq!((offset_of!(DecoderCreateInfo, width), offset_of!(DecoderCreateInfo, chroma), offset_of!(DecoderCreateInfo, fragment_path)), (8, 16, 20));
+    assert_eq!(
+        (
+            offset_of!(DecoderCreateInfo, width),
+            offset_of!(DecoderCreateInfo, chroma),
+            offset_of!(DecoderCreateInfo, fragment_path)
+        ),
+        (8, 16, 20)
+    );
     assert_eq!(size_of::<SyncObjectCreateInfo>(), 32);
     assert_eq!(
-        (offset_of!(SyncObjectCreateInfo, external_handle), offset_of!(SyncObjectCreateInfo, handle_type), offset_of!(SyncObjectCreateInfo, semaphore_type), offset_of!(SyncObjectCreateInfo, import_flags)),
+        (
+            offset_of!(SyncObjectCreateInfo, external_handle),
+            offset_of!(SyncObjectCreateInfo, handle_type),
+            offset_of!(SyncObjectCreateInfo, semaphore_type),
+            offset_of!(SyncObjectCreateInfo, import_flags)
+        ),
         (8, 16, 20, 24)
     );
     assert_eq!(size_of::<ImageCreateInfo>(), 32);
-    assert_eq!((offset_of!(ImageCreateInfo, handle_type), offset_of!(ImageCreateInfo, image_create_info)), (16, 24));
+    assert_eq!(
+        (
+            offset_of!(ImageCreateInfo, handle_type),
+            offset_of!(ImageCreateInfo, image_create_info)
+        ),
+        (16, 24)
+    );
     assert_eq!(size_of::<ImageView>(), 48);
     assert_eq!(
-        (offset_of!(ImageView, width), offset_of!(ImageView, image_format), offset_of!(ImageView, aspect), offset_of!(ImageView, swizzle), offset_of!(ImageView, layout)),
+        (
+            offset_of!(ImageView, width),
+            offset_of!(ImageView, image_format),
+            offset_of!(ImageView, aspect),
+            offset_of!(ImageView, swizzle),
+            offset_of!(ImageView, layout)
+        ),
         (8, 16, 32, 36, 40)
     );
     assert_eq!(size_of::<GpuBuffers>(), 144);
-    assert_eq!((size_of::<GpuExternalReference>(), offset_of!(GpuExternalReference, queue_family_index)), (16, 8));
-    assert_eq!((size_of::<SyncPoint>(), offset_of!(SyncPoint, value)), (16, 8));
+    assert_eq!(
+        (
+            size_of::<GpuExternalReference>(),
+            offset_of!(GpuExternalReference, queue_family_index)
+        ),
+        (16, 8)
+    );
+    assert_eq!(
+        (size_of::<SyncPoint>(), offset_of!(SyncPoint, value)),
+        (16, 8)
+    );
     // pyrowave_cpu_buffer (pyrowave.h): three pointers, three strides, three plane sizes, then
     // width, height and the format enum, padded to 8.
     assert_eq!(size_of::<CpuBuffer>(), 88);
     assert_eq!(
-        (offset_of!(CpuBuffer, data), offset_of!(CpuBuffer, row_stride_in_bytes), offset_of!(CpuBuffer, plane_size_in_bytes)),
+        (
+            offset_of!(CpuBuffer, data),
+            offset_of!(CpuBuffer, row_stride_in_bytes),
+            offset_of!(CpuBuffer, plane_size_in_bytes)
+        ),
         (0, 24, 48),
     );
-    assert_eq!((offset_of!(CpuBuffer, width), offset_of!(CpuBuffer, height), offset_of!(CpuBuffer, format)), (72, 76, 80));
-    assert_eq!((size_of::<GpuSyncOperation>(), offset_of!(GpuSyncOperation, num_images), offset_of!(GpuSyncOperation, sync)), (32, 8, 16));
+    assert_eq!(
+        (
+            offset_of!(CpuBuffer, width),
+            offset_of!(CpuBuffer, height),
+            offset_of!(CpuBuffer, format)
+        ),
+        (72, 76, 80)
+    );
+    assert_eq!(
+        (
+            size_of::<GpuSyncOperation>(),
+            offset_of!(GpuSyncOperation, num_images),
+            offset_of!(GpuSyncOperation, sync)
+        ),
+        (32, 8, 16)
+    );
     // pyrowave_device_create_queue_info and pyrowave_device_create_info (the shared device):
     // a queue and two indices; the loader entry, three handles, two create infos, the queue
     // list and its count (padded), the two lock callbacks and their userdata.
-    assert_eq!((size_of::<DeviceQueueInfo>(), offset_of!(DeviceQueueInfo, family_index), offset_of!(DeviceQueueInfo, index)), (16, 8, 12));
+    assert_eq!(
+        (
+            size_of::<DeviceQueueInfo>(),
+            offset_of!(DeviceQueueInfo, family_index),
+            offset_of!(DeviceQueueInfo, index)
+        ),
+        (16, 8, 12)
+    );
     assert_eq!(size_of::<SharedDeviceCreateInfo>(), 88);
     assert_eq!(
-        (offset_of!(SharedDeviceCreateInfo, instance), offset_of!(SharedDeviceCreateInfo, device), offset_of!(SharedDeviceCreateInfo, instance_create_info), offset_of!(SharedDeviceCreateInfo, queue_info)),
+        (
+            offset_of!(SharedDeviceCreateInfo, instance),
+            offset_of!(SharedDeviceCreateInfo, device),
+            offset_of!(SharedDeviceCreateInfo, instance_create_info),
+            offset_of!(SharedDeviceCreateInfo, queue_info)
+        ),
         (8, 24, 32, 48),
     );
     assert_eq!(
-        (offset_of!(SharedDeviceCreateInfo, queue_info_count), offset_of!(SharedDeviceCreateInfo, queue_lock_callback), offset_of!(SharedDeviceCreateInfo, queue_unlock_callback), offset_of!(SharedDeviceCreateInfo, userdata)),
+        (
+            offset_of!(SharedDeviceCreateInfo, queue_info_count),
+            offset_of!(SharedDeviceCreateInfo, queue_lock_callback),
+            offset_of!(SharedDeviceCreateInfo, queue_unlock_callback),
+            offset_of!(SharedDeviceCreateInfo, userdata)
+        ),
         (56, 64, 72, 80),
     );
 }
@@ -87,11 +157,20 @@ fn results_and_the_abi_rule_have_readable_errors() {
     assert_eq!(result_name(-7), "unsupported external handle");
     assert_eq!(result_name(-99), "unknown result");
     assert_eq!(check(0, "x"), Ok(()));
-    assert_eq!(check(-2, "pushing a PyroWave packet"), Err("pushing a PyroWave packet: PyroWave error -2 (invalid argument)".to_owned()));
+    assert_eq!(
+        check(-2, "pushing a PyroWave packet"),
+        Err("pushing a PyroWave packet: PyroWave error -2 (invalid argument)".to_owned())
+    );
     assert_eq!(check_abi(1, 0, 0), Ok(()));
     assert_eq!(check_abi(1, 7, 3), Ok(()));
-    assert_eq!(check_abi(2, 0, 0), Err("PyroWave SDK ABI 2.0.0 is not supported, this client needs 1.x".to_owned()));
-    assert_eq!(check_abi(0, 9, 1), Err("PyroWave SDK ABI 0.9.1 is not supported, this client needs 1.x".to_owned()));
+    assert_eq!(
+        check_abi(2, 0, 0),
+        Err("PyroWave SDK ABI 2.0.0 is not supported, this client needs 1.x".to_owned())
+    );
+    assert_eq!(
+        check_abi(0, 9, 1),
+        Err("PyroWave SDK ABI 0.9.1 is not supported, this client needs 1.x".to_owned())
+    );
 }
 
 /// The probe on the library at `path`, whichever platform's signature.
@@ -105,9 +184,14 @@ fn probe_at(path: &Path, ten_bit: bool) -> Result<(), String> {
 
 #[test]
 fn a_missing_dll_names_the_file_and_where_it_was_expected() {
-    let missing = std::env::temp_dir().join("nightjar-no-such-dir").join(DLL_NAME);
+    let missing = std::env::temp_dir()
+        .join("nightjar-no-such-dir")
+        .join(DLL_NAME);
     let error = probe_at(&missing, false).unwrap_err();
-    assert!(error.starts_with(&format!("{DLL_NAME} not found next to the executable (")), "{error}");
+    assert!(
+        error.starts_with(&format!("{DLL_NAME} not found next to the executable (")),
+        "{error}"
+    );
     assert!(error.contains("nightjar-no-such-dir"), "{error}");
     assert_eq!(Api::load_from(&missing).err(), Some(error));
 }
@@ -115,16 +199,27 @@ fn a_missing_dll_names_the_file_and_where_it_was_expected() {
 #[test]
 fn a_dll_that_is_no_pyrowave_sdk_is_named_as_such() {
     #[cfg(windows)]
-    let (other, name) = (Path::new(r"C:\Windows\System32\kernel32.dll"), "kernel32.dll");
+    let (other, name) = (
+        Path::new(r"C:\Windows\System32\kernel32.dll"),
+        "kernel32.dll",
+    );
     // Unix (Linux and macOS): system C library used as a non-SDK shared object (skipped if absent).
     #[cfg(unix)]
     let (other, name) = (Path::new("/lib/x86_64-linux-gnu/libc.so.6"), "libc.so.6");
     if !other.exists() {
-        eprintln!("skipped: {} does not exist on this machine", other.display());
+        eprintln!(
+            "skipped: {} does not exist on this machine",
+            other.display()
+        );
         return;
     }
     let error = probe_at(other, false).unwrap_err();
-    assert!(error.contains(&format!("{name} is not a PyroWave SDK: pyrowave_get_api_version is missing")), "{error}");
+    assert!(
+        error.contains(&format!(
+            "{name} is not a PyroWave SDK: pyrowave_get_api_version is missing"
+        )),
+        "{error}"
+    );
 }
 
 #[test]
@@ -133,25 +228,49 @@ fn a_dll_with_another_abi_is_refused_with_its_version() {
     let dir = std::env::temp_dir().join(format!("nightjar-abi-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let source = dir.join("fake.c");
-    let export = if cfg!(windows) { "__declspec(dllexport)" } else { "__attribute__((visibility(\"default\")))" };
+    let export = if cfg!(windows) {
+        "__declspec(dllexport)"
+    } else {
+        "__attribute__((visibility(\"default\")))"
+    };
     std::fs::write(&source, format!("{export} void pyrowave_get_api_version(unsigned *a, unsigned *b, unsigned *c) {{ *a = 2; *b = 1; *c = 4; }}\n")).unwrap();
     let dll = dir.join(if cfg!(windows) { "fake.dll" } else { "fake.so" });
     let mut compiler = std::process::Command::new("gcc");
     compiler.arg("-shared");
     // Unix (Linux and macOS): shared libraries require position-independent code.
-    if cfg!(unix) { compiler.arg("-fPIC"); }
+    if cfg!(unix) {
+        compiler.arg("-fPIC");
+    }
     let built = compiler.arg("-o").arg(&dll).arg(&source).status();
-    assert!(built.is_ok_and(|s| s.success()), "gcc is needed on PATH to build the stand-in library");
+    assert!(
+        built.is_ok_and(|s| s.success()),
+        "gcc is needed on PATH to build the stand-in library"
+    );
     let error = probe_at(&dll, true).unwrap_err();
-    assert_eq!(error, "PyroWave SDK ABI 2.1.4 is not supported, this client needs 1.x");
+    assert_eq!(
+        error,
+        "PyroWave SDK ABI 2.1.4 is not supported, this client needs 1.x"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn plane_sizes_follow_the_chroma_format() {
-    let config = |chroma444| GpuConfig { width: 132, height: 98, chroma444, ten_bit: false, slots: 1 };
-    assert_eq!([0, 1, 2].map(|p| config(false).plane_size(p)), [(132, 98), (66, 49), (66, 49)]);
-    assert_eq!([0, 1, 2].map(|p| config(true).plane_size(p)), [(132, 98); 3]);
+    let config = |chroma444| GpuConfig {
+        width: 132,
+        height: 98,
+        chroma444,
+        ten_bit: false,
+        slots: 1,
+    };
+    assert_eq!(
+        [0, 1, 2].map(|p| config(false).plane_size(p)),
+        [(132, 98), (66, 49), (66, 49)]
+    );
+    assert_eq!(
+        [0, 1, 2].map(|p| config(true).plane_size(p)),
+        [(132, 98); 3]
+    );
 }
 
 /// Queues a signal of `fence` on `device`'s immediate context and flushes it.
@@ -160,7 +279,11 @@ fn signal(device: &ID3D11Device, fence: &ID3D11Fence, value: u64) {
     // SAFETY: Plain D3D11 calls on the calling thread.
     unsafe {
         let context = device.GetImmediateContext().unwrap();
-        context.cast::<ID3D11DeviceContext4>().unwrap().Signal(fence, value).unwrap();
+        context
+            .cast::<ID3D11DeviceContext4>()
+            .unwrap()
+            .Signal(fence, value)
+            .unwrap();
         context.Flush();
     }
 }
@@ -182,7 +305,10 @@ fn a_probe_result_is_kept_per_adapter_and_plane_format() {
             result
         })
     };
-    assert_eq!(ask(first, false, Err("no subgroup size control".into())), Err("no subgroup size control".into()));
+    assert_eq!(
+        ask(first, false, Err("no subgroup size control".into())),
+        Err("no subgroup size control".into())
+    );
     // Transient probe errors are not cached so subsequent asks retry cleanly.
     assert_eq!(ask(first, false, Ok(())), Ok(()));
     // Once a probe succeeds it is remembered per adapter + plane format without re-probing.
@@ -225,13 +351,29 @@ fn a_stalled_fence_is_a_loud_error_after_the_deadline_and_a_signalled_one_is_rea
     assert_eq!(fence_ready_within(&fence, 0, Duration::ZERO), Ok(()));
     let start = Instant::now();
     let error = fence_ready_within(&fence, 1, Duration::from_millis(80)).unwrap_err();
-    assert!(start.elapsed() >= Duration::from_millis(70), "gave up after {:?}", start.elapsed());
-    assert!(error.contains("fence value 1") && error.contains("stands at 0") && error.contains("hung or lost"), "{error}");
+    assert!(
+        start.elapsed() >= Duration::from_millis(70),
+        "gave up after {:?}",
+        start.elapsed()
+    );
+    assert!(
+        error.contains("fence value 1")
+            && error.contains("stands at 0")
+            && error.contains("hung or lost"),
+        "{error}"
+    );
     // The GPU side signals (queued, then flushed): the wait ends at the signal, long before the deadline.
     signal(&device_of(&fence), &fence, 1);
     let start = Instant::now();
-    assert_eq!(fence_ready_within(&fence, 1, Duration::from_secs(5)), Ok(()));
-    assert!(start.elapsed() < Duration::from_secs(1), "woke after {:?}", start.elapsed());
+    assert_eq!(
+        fence_ready_within(&fence, 1, Duration::from_secs(5)),
+        Ok(())
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "woke after {:?}",
+        start.elapsed()
+    );
 }
 
 /// The SDK's per-decode GPU time in milliseconds from one report line, if it has one: the
@@ -244,15 +386,21 @@ fn parse_gpu_ms(line: &str) -> Option<f64> {
 #[test]
 fn gpu_time_is_read_from_the_pass_lines_only() {
     assert_eq!(parse_gpu_ms("iDWT: 0.051 ms per frame"), Some(0.051));
-    assert_eq!(super::pass_ms("Dequant: 0.020 ms per frame"), Some(("Dequant", 0.020)));
-    assert_eq!(parse_gpu_ms("Memory Heap 0 (HOST): MaxSize 16346.938 MiB, BudgetSize 15578.938 MiB"), None);
+    assert_eq!(
+        super::pass_ms("Dequant: 0.020 ms per frame"),
+        Some(("Dequant", 0.020))
+    );
+    assert_eq!(
+        parse_gpu_ms("Memory Heap 0 (HOST): MaxSize 16346.938 MiB, BudgetSize 15578.938 MiB"),
+        None
+    );
     assert_eq!(parse_gpu_ms("nothing here"), None);
 }
 
 #[cfg(windows)]
 #[test]
 fn interop_report_formats_supported_missing_extension_and_format_errors() {
-    use super::win32::{diagnose_interop, format_interop_report, InteropReport};
+    use super::win32::{InteropReport, diagnose_interop, format_interop_report};
     let ok = format_interop_report(&InteropReport {
         name: "Test GPU",
         major: 1,
@@ -268,7 +416,13 @@ fn interop_report_formats_supported_missing_extension_and_format_errors() {
         opaque_win32_binary: 0x3,
         opaque_win32_timeline: 0x3,
     });
-    assert!(ok.contains("Test GPU Vulkan 1.3 R8_UNORM") && ok.contains("VK_KHR_external_memory_win32=true") && ok.contains("D3D11_TEXTURE(STORAGE|TRANSFER_SRC)=0x6") && ok.contains("D3D12_FENCE(TIMELINE)=0x3"), "{ok}");
+    assert!(
+        ok.contains("Test GPU Vulkan 1.3 R8_UNORM")
+            && ok.contains("VK_KHR_external_memory_win32=true")
+            && ok.contains("D3D11_TEXTURE(STORAGE|TRANSFER_SRC)=0x6")
+            && ok.contains("D3D12_FENCE(TIMELINE)=0x3"),
+        "{ok}"
+    );
 
     let missing_ext = format_interop_report(&InteropReport {
         name: "Test GPU",
@@ -285,7 +439,16 @@ fn interop_report_formats_supported_missing_extension_and_format_errors() {
         opaque_win32_binary: 0x3,
         opaque_win32_timeline: 0,
     });
-    assert!(missing_ext.contains("R16_UNORM") && missing_ext.contains("VK_KHR_external_memory_win32=false") && missing_ext.contains("VK_KHR_external_semaphore_win32=false") && missing_ext.contains("D3D11_TEXTURE(STORAGE|TRANSFER_SRC)=Err(ERROR_FORMAT_NOT_SUPPORTED)") && missing_ext.contains("D3D11_TEXTURE_KMT(STORAGE|SAMPLED)=Err(ERROR_FORMAT_NOT_SUPPORTED)"), "{missing_ext}");
+    assert!(
+        missing_ext.contains("R16_UNORM")
+            && missing_ext.contains("VK_KHR_external_memory_win32=false")
+            && missing_ext.contains("VK_KHR_external_semaphore_win32=false")
+            && missing_ext
+                .contains("D3D11_TEXTURE(STORAGE|TRANSFER_SRC)=Err(ERROR_FORMAT_NOT_SUPPORTED)")
+            && missing_ext
+                .contains("D3D11_TEXTURE_KMT(STORAGE|SAMPLED)=Err(ERROR_FORMAT_NOT_SUPPORTED)"),
+        "{missing_ext}"
+    );
 
     let kmt_only_missing = format_interop_report(&InteropReport {
         name: "Intel GPU",
@@ -302,7 +465,12 @@ fn interop_report_formats_supported_missing_extension_and_format_errors() {
         opaque_win32_binary: 0x3,
         opaque_win32_timeline: 0x3,
     });
-    assert!(kmt_only_missing.contains("D3D11_TEXTURE(STORAGE|SAMPLED)=0x6") && kmt_only_missing.contains("D3D11_TEXTURE_KMT(STORAGE|SAMPLED)=Err(ERROR_FORMAT_NOT_SUPPORTED)"), "{kmt_only_missing}");
+    assert!(
+        kmt_only_missing.contains("D3D11_TEXTURE(STORAGE|SAMPLED)=0x6")
+            && kmt_only_missing
+                .contains("D3D11_TEXTURE_KMT(STORAGE|SAMPLED)=Err(ERROR_FORMAT_NOT_SUPPORTED)"),
+        "{kmt_only_missing}"
+    );
 
     let missing_luid = diagnose_interop(&Luid { luid: [0xff; 8] }, false);
     assert!(!missing_luid.is_empty());
@@ -310,17 +478,31 @@ fn interop_report_formats_supported_missing_extension_and_format_errors() {
 
 #[test]
 fn the_pass_summary_sums_the_passes_and_skips_the_heap_lines() {
-    let lines = ["Dequant: 0.020 ms per frame", "Memory Heap 0 (HOST): MaxSize 16346.938 MiB, BudgetSize 15578.938 MiB", "iDWT: 1.500 ms per frame"]
-        .map(String::from);
-    assert_eq!(super::pass_summary(&lines).as_deref(), Some("(SDK GPU timestamps, ms per frame): 1.52 in all; Dequant 0.020, iDWT 1.500"));
-    assert_eq!(super::pass_summary(&lines[1..2]), None, "no pass line, no summary");
+    let lines = [
+        "Dequant: 0.020 ms per frame",
+        "Memory Heap 0 (HOST): MaxSize 16346.938 MiB, BudgetSize 15578.938 MiB",
+        "iDWT: 1.500 ms per frame",
+    ]
+    .map(String::from);
+    assert_eq!(
+        super::pass_summary(&lines).as_deref(),
+        Some("(SDK GPU timestamps, ms per frame): 1.52 in all; Dequant 0.020, iDWT 1.500")
+    );
+    assert_eq!(
+        super::pass_summary(&lines[1..2]),
+        None,
+        "no pass line, no summary"
+    );
     assert_eq!(super::pass_summary(&[]), None);
 }
 
 #[test]
 fn the_device_is_asked_for_the_queue_priority_its_name_says() {
     // The decoder was run and measured at Vulkan's HIGH global queue priority; the name says so.
-    assert_eq!(PRIORITY_HIGH, ash::vk::QueueGlobalPriorityKHR::HIGH.as_raw());
+    assert_eq!(
+        PRIORITY_HIGH,
+        ash::vk::QueueGlobalPriorityKHR::HIGH.as_raw()
+    );
 }
 
 // ---- Shared GPU test helpers -----------------------------------------------------------------
@@ -337,12 +519,23 @@ fn sdk_dll() -> PathBuf {
     let default = PathBuf::from(r"C:\src\butterpollo-release\nj-pyrowave-sdk");
     // Unix (Linux and macOS): default SDK output directory under $HOME.
     #[cfg(unix)]
-    let default = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join("nj-pyrowave-sdk");
-    std::env::var_os("NIGHTJAR_PYROWAVE_SDK").map(PathBuf::from).unwrap_or(default).join(DLL_NAME)
+    let default = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("nj-pyrowave-sdk");
+    std::env::var_os("NIGHTJAR_PYROWAVE_SDK")
+        .map(PathBuf::from)
+        .unwrap_or(default)
+        .join(DLL_NAME)
 }
 
 fn sdk() -> Arc<Api> {
-    Api::load_from(&sdk_dll()).unwrap_or_else(|e| panic!("{e}\nbuild it with scripts/build-pyrowave-sdk.{}", if cfg!(windows) { "ps1" } else { "sh" }))
+    Api::load_from(&sdk_dll()).unwrap_or_else(|e| {
+        panic!(
+            "{e}\nbuild it with scripts/build-pyrowave-sdk.{}",
+            if cfg!(windows) { "ps1" } else { "sh" }
+        )
+    })
 }
 
 struct Fixture {
@@ -356,30 +549,78 @@ struct Fixture {
 
 impl Fixture {
     fn config(&self) -> GpuConfig {
-        GpuConfig { width: self.width, height: self.height, chroma444: self.full, ten_bit: self.ten, slots: 1 }
+        GpuConfig {
+            width: self.width,
+            height: self.height,
+            chroma444: self.full,
+            ten_bit: self.ten,
+            slots: 1,
+        }
     }
 
     /// The packets the SDK is given: the sequence header, then the blocks.
     fn packets(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
-        assert!(push_container(self.bin, |packet| { out.push(packet.to_vec()); true }));
+        assert!(push_container(self.bin, |packet| {
+            out.push(packet.to_vec());
+            true
+        }));
         out
     }
 }
 
 fn fixtures() -> [Fixture; 4] {
-    let f = |bin, yuv, width, height, full, ten| Fixture { bin, yuv, width, height, full, ten };
+    let f = |bin, yuv, width, height, full, ten| Fixture {
+        bin,
+        yuv,
+        width,
+        height,
+        full,
+        ten,
+    };
     [
-        f(&include_bytes!("../../../tests/fixtures/pyrowave-420-8.bin")[..], &include_bytes!("../../../tests/fixtures/pyrowave-420-8.yuv")[..], 132, 98, false, false),
-        f(&include_bytes!("../../../tests/fixtures/pyrowave-420-10.bin")[..], &include_bytes!("../../../tests/fixtures/pyrowave-420-10.yuv")[..], 132, 98, false, true),
-        f(&include_bytes!("../../../tests/fixtures/pyrowave-444-8.bin")[..], &include_bytes!("../../../tests/fixtures/pyrowave-444-8.yuv")[..], 131, 97, true, false),
-        f(&include_bytes!("../../../tests/fixtures/pyrowave-444-10.bin")[..], &include_bytes!("../../../tests/fixtures/pyrowave-444-10.yuv")[..], 131, 97, true, true),
+        f(
+            &include_bytes!("../../../tests/fixtures/pyrowave-420-8.bin")[..],
+            &include_bytes!("../../../tests/fixtures/pyrowave-420-8.yuv")[..],
+            132,
+            98,
+            false,
+            false,
+        ),
+        f(
+            &include_bytes!("../../../tests/fixtures/pyrowave-420-10.bin")[..],
+            &include_bytes!("../../../tests/fixtures/pyrowave-420-10.yuv")[..],
+            132,
+            98,
+            false,
+            true,
+        ),
+        f(
+            &include_bytes!("../../../tests/fixtures/pyrowave-444-8.bin")[..],
+            &include_bytes!("../../../tests/fixtures/pyrowave-444-8.yuv")[..],
+            131,
+            97,
+            true,
+            false,
+        ),
+        f(
+            &include_bytes!("../../../tests/fixtures/pyrowave-444-10.bin")[..],
+            &include_bytes!("../../../tests/fixtures/pyrowave-444-10.yuv")[..],
+            131,
+            97,
+            true,
+            true,
+        ),
     ]
 }
 
 /// A sample code as a value on the picture's 8 or 10-bit scale (R16 holds 10-bit pictures as UNORM16).
 fn code(raw: u16, ten: bool) -> f32 {
-    if ten { f32::from(raw) * 1023.0 / 65535.0 } else { f32::from(raw) }
+    if ten {
+        f32::from(raw) * 1023.0 / 65535.0
+    } else {
+        f32::from(raw)
+    }
 }
 
 /// The largest difference, in code values, between the GPU planes and the CPU decoder's picture.
@@ -402,7 +643,10 @@ fn max_error_vs_cpu(planes: &[Vec<u16>; 3], cpu: &Cpu, config: GpuConfig) -> f32
 // Packet builders for the lossy variants, as the CPU decoder's tests make them.
 fn bitstream(container: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    assert!(push_container(container, |packet| { out.extend_from_slice(packet); true }));
+    assert!(push_container(container, |packet| {
+        out.extend_from_slice(packet);
+        true
+    }));
     out
 }
 
@@ -413,11 +657,17 @@ fn host_packets(bitstream: &[u8]) -> Vec<(u32, Vec<u8>)> {
     while at < bitstream.len() {
         let length = ((word(bitstream, at) >> 16) & 0xfff) as usize * 4;
         let limit = if payloads.len() == 1 { 1400 - 16 } else { 1400 };
-        assert!(length <= limit, "the fixture has a record larger than a packet");
+        assert!(
+            length <= limit,
+            "the fixture has a record larger than a packet"
+        );
         if payloads.last().unwrap().len() + length > limit {
             payloads.push(Vec::new());
         }
-        payloads.last_mut().unwrap().extend_from_slice(&bitstream[at..at + length]);
+        payloads
+            .last_mut()
+            .unwrap()
+            .extend_from_slice(&bitstream[at..at + length]);
         at += length;
     }
     let last = payloads.last().unwrap().len() + if payloads.len() == 1 { 16 } else { 0 };
@@ -450,7 +700,11 @@ fn arrived(packets: &[(u32, Vec<u8>)], lost: &[usize]) -> Vec<(u32, Vec<u8>)> {
         if lost.contains(&i) {
             continue;
         }
-        let contiguous = if previous == Some(i.wrapping_sub(1)) { PACKET_CONTIGUOUS } else { 0 };
+        let contiguous = if previous == Some(i.wrapping_sub(1)) {
+            PACKET_CONTIGUOUS
+        } else {
+            0
+        };
         out.push((flags | contiguous, payload.clone()));
         previous = Some(i);
     }
@@ -488,14 +742,24 @@ fn block_count(width: usize, height: usize, full: bool) -> usize {
 /// A full frame of `width`x`height` (4:4:4 with `full`, else 4:2:0) as the SDK's packets: the sequence
 /// header and one record for every block, each a fixture record re-addressed. The records are picked for a frame about
 /// `bytes` long, which with Rubylight's link-speed rate (300 Mbps at 60 fps) is 0.3 byte per pixel.
-pub(crate) fn synthetic_frame(pool: &[Vec<u8>], width: usize, height: usize, full: bool, bytes: usize, sequence: u32) -> Vec<Vec<u8>> {
+pub(crate) fn synthetic_frame(
+    pool: &[Vec<u8>],
+    width: usize,
+    height: usize,
+    full: bool,
+    bytes: usize,
+    sequence: u32,
+) -> Vec<Vec<u8>> {
     let count = block_count(width, height, full);
     let average = bytes / count;
     let mut pool: Vec<&Vec<u8>> = pool.iter().collect();
     pool.sort_by_key(|record| record.len().abs_diff(average));
     pool.truncate(128);
     let mut header = vec![0u8; 8];
-    header[..4].copy_from_slice(&(HEADER_BIT | (width as u32 - 1) | ((height as u32 - 1) << 14) | (sequence << 28)).to_le_bytes());
+    header[..4].copy_from_slice(
+        &(HEADER_BIT | (width as u32 - 1) | ((height as u32 - 1) << 14) | (sequence << 28))
+            .to_le_bytes(),
+    );
     header[4..].copy_from_slice(&(count as u32 | u32::from(full) << 26).to_le_bytes());
     let mut out = vec![header];
     for index in 0..count {
@@ -533,6 +797,10 @@ pub(crate) fn percentile(values: &mut [f64], p: usize) -> f64 {
 /// The decode timing tests' pictures (name, width, height, 4:4:4, 10-bit): three sizes in 8-bit
 /// 4:2:0, and 4K once more in 4:4:4 and into the 16-bit planes of a 10-bit stream.
 const TIMING_SIZES: [(&str, usize, usize, bool, bool); 6] = [
-    ("1080p", 1920, 1080, false, false), ("1440p", 2560, 1440, false, false), ("4K", 3840, 2160, false, false),
-    ("4K 10-bit", 3840, 2160, false, true), ("4K 4:4:4", 3840, 2160, true, false), ("4K 4:4:4 10-bit", 3840, 2160, true, true),
+    ("1080p", 1920, 1080, false, false),
+    ("1440p", 2560, 1440, false, false),
+    ("4K", 3840, 2160, false, false),
+    ("4K 10-bit", 3840, 2160, false, true),
+    ("4K 4:4:4", 3840, 2160, true, false),
+    ("4K 4:4:4 10-bit", 3840, 2160, true, true),
 ];

@@ -304,3 +304,26 @@ fn a_444_launch_is_refused_with_the_probe_reason_or_a_plain_sentence() {
     // 4:2:0 refusals keep their own reasons.
     assert!(refusal_for(&missing, 1, true, false).contains("HEVC 10-bit HDR was not found"));
 }
+
+#[test]
+fn quick_sync_refusals_do_not_apply_radeon_capability_tables() {
+    for (backend, adapter) in [
+        ("qsv", "Radeon 680M"),
+        ("quicksync", ""),
+        ("", "Intel Iris Plus 655"),
+    ] {
+        let missing = explain_with_backend(
+            adapter,
+            backend,
+            AV1,
+            &Outcome::Failed("MFX_ERR_UNSUPPORTED".into()),
+        )
+        .unwrap();
+        assert!(
+            missing.reason.contains("Intel Quick Sync driver refused"),
+            "{}",
+            missing.reason
+        );
+        assert!(!missing.reason.contains("AMD's multimedia table"));
+    }
+}

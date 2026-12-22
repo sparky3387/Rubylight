@@ -2,6 +2,7 @@
 
 mod benchmark_and_mtu;
 mod early_blocks_and_pool;
+mod slab_handoff;
 mod slot_and_capacity;
 mod streamed_delivery;
 mod timing_and_fec;
@@ -28,6 +29,7 @@ pub(super) fn frame(index: u8) -> Encoded {
         reencoded: false,
         frame_cap_target: None,
         latency: None,
+        ready_at: None,
         presentation: None,
     }
 }
@@ -99,6 +101,7 @@ pub(super) fn unit(
         reencoded: false,
         frame_cap_target: None,
         latency: None,
+        ready_at: None,
         presentation: None,
     }
 }
@@ -179,14 +182,18 @@ pub(super) fn empty_state() -> State {
         sending_keyframe: false,
         ready: None,
         transmitting: false,
+        transmitting_frame: None,
         transmitting_keyframe: false,
         transmitting_remaining: None,
         recovery_lead: None,
         recycled: Vec::new(),
         streaming: false,
         whole_open: false,
+        whole_open_frame: None,
         next_wire_frame: 1,
         skipped: 0,
+        dvr_discontinuity: false,
+        wake_idle: false,
         error: None,
     }
 }

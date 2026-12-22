@@ -110,8 +110,8 @@ fn the_file_has_the_host_columns_from_the_report_and_the_offset() {
     assert_eq!(lines.len(), 3, "{text}");
     assert_eq!(format!("{}\n", lines[0]), header());
     let tail = |line: &str| line.split(',').skip(OWN_COLUMNS.len()).collect::<Vec<_>>().join(",");
-    assert_eq!(tail(lines[1]), "1000000,2000000,2000100,2000300,2000500,2000800,2000900,-5000,800,,,,,,,,,,1,1000900000,,,,,,,,,,,,,,");
-    assert_eq!(tail(lines[2]), "1000000,,,,,,,-5000,800,,,,,,,,,,1,1000900000,,,,,,,,,,,,,,");
+    assert_eq!(tail(lines[1]), "1000000,2000000,2000100,2000300,2000500,2000800,2000900,-5000,800,,,,,,,,,,6.000000,1,1000900000,,,,,,,,,,,,,,,");
+    assert_eq!(tail(lines[2]), "1000000,,,,,,,-5000,800,,,,,,,,,,6.000000,1,1000900000,,,,,,,,,,,,,,,");
     for line in &lines {
         assert_eq!(line.split(',').count(), header().trim_end().split(',').count());
     }
@@ -119,16 +119,33 @@ fn the_file_has_the_host_columns_from_the_report_and_the_offset() {
 
 #[test]
 fn the_early_columns_say_how_the_frame_was_decoded() {
-    assert_eq!(extra_fields(&Row { early: 0, first_block_us: 0, ..row() }), "0,,,,,,,,,,,,,,,");
-    assert_eq!(extra_fields(&Row { early: 2, first_block_us: 0, ..row() }), "2,,,,,,,,,,,,,,,");
-    assert_eq!(extra_fields(&row()), "1,1000900000,,,,,,,,,,,,,,");
+    assert_eq!(
+        extra_fields(&Row {
+            early: 0,
+            first_block_us: 0,
+            ..row()
+        }),
+        "0,,,,,,,,,,,,,,,,"
+    );
+    assert_eq!(
+        extra_fields(&Row {
+            early: 2,
+            first_block_us: 0,
+            ..row()
+        }),
+        "2,,,,,,,,,,,,,,,,"
+    );
+    assert_eq!(extra_fields(&row()), "1,1000900000,,,,,,,,,,,,,,,");
     let timed = Row {
         due_us: 1_008_000,
         begin_us: 1_008_100,
         flip: Flip { present_count: 7, stat_present_count: 6, stat_present_refresh: 100, stat_sync_refresh: 101, stat_sync_us: 1_009_500, ..Flip::default() },
         ..row()
     };
-    assert_eq!(extra_fields(&timed), "1,1000900000,1008000000,1008100000,7,6,100,101,1009500000,,,,,,,");
+    assert_eq!(
+        extra_fields(&timed),
+        "1,1000900000,1008000000,1008100000,7,6,100,101,1009500000,,,,,,,,"
+    );
     // Rows come back in the order they went in, each with its own columns.
     let path = std::env::temp_dir().join(format!("nightjar-timing-early-{}", std::process::id()));
     let csv = TimingCsv::create(&path).unwrap();
@@ -160,16 +177,56 @@ fn the_scan_columns_say_where_the_beam_was_and_the_display_check_verdict() {
 }
 
 /// The glass columns at the end.
-const GLASS: usize = 3;
+const GLASS: usize = 4;
 
 #[test]
 fn the_glass_columns_carry_the_newest_presentation_answer() {
+    use crate::stream::wl_presentation::{Outcome, Shown, VSYNC, ZERO_COPY};
+
     let tail = |row: &Row| extra_fields(row).split(',').skip(EXTRA_COLUMNS.len() - GLASS).collect::<Vec<_>>().join(",");
-    let glass = Glass { frame: Some(5), to_glass_us: Some(6_250), flags: Some(crate::stream::wl_presentation::VSYNC | crate::stream::wl_presentation::ZERO_COPY) };
-    assert_eq!(tail(&Row { glass, ..row() }), "5,6.250000,vsync|zero_copy");
-    assert_eq!(tail(&Row { glass: Glass { to_glass_us: None, ..glass }, ..row() }), "5,,vsync|zero_copy", "an untimed answer keeps its flags");
-    assert_eq!(tail(&row()), ",,", "no answer leaves the columns empty");
-    assert_eq!(&EXTRA_COLUMNS[EXTRA_COLUMNS.len() - GLASS..], ["glass_frame", "present_to_glass_ms", "presentation_flags"]);
+    // The request precedes the fractional V-Sync wait. The row with the answer
+    // belongs to a later present, so neither issue time can date this picture.
+    let answer = |to_glass_ns| Shown {
+        frame: 5,
+        ready_us: 950_000,
+        requested_us: 960_000,
+        refresh_ns: 8_333_333,
+        outcome: Outcome::Presented {
+            to_glass_ns,
+            flags: VSYNC | ZERO_COPY,
+        },
+    };
+    let glass = Glass::presented(&answer(Some(6_250_000))).unwrap();
+    assert_eq!(
+        tail(&Row { glass, ..row() }),
+        "5,6.250000,vsync|zero_copy,966250000"
+    );
+    let untimed = Glass::presented(&answer(None)).unwrap();
+    assert_eq!(
+        tail(&Row {
+            glass: untimed,
+            ..row()
+        }),
+        "5,,vsync|zero_copy,",
+        "an untimed answer keeps its flags"
+    );
+    assert_eq!(
+        Glass::presented(&Shown {
+            outcome: Outcome::Discarded,
+            ..answer(None)
+        }),
+        None
+    );
+    assert_eq!(tail(&row()), ",,,", "no answer leaves the columns empty");
+    assert_eq!(
+        &EXTRA_COLUMNS[EXTRA_COLUMNS.len() - GLASS..],
+        [
+            "glass_frame",
+            "present_to_glass_ms",
+            "presentation_flags",
+            "glass_ns"
+        ]
+    );
 }
 
 #[test]

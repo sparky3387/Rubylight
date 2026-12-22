@@ -488,3 +488,32 @@ fn a_release_matches_the_key_that_was_pressed() {
         }]
     );
 }
+
+#[test]
+fn direct_parser_accepts_reordered_and_escaped_keys_and_matches_all_virtual_keys() {
+    assert_eq!(
+        parse(r#"{"down":true,"code":"KeyA","t\u0079pe":"key","extra":{"nested":[1,2]},"v":1}"#),
+        Ok(InputMessage::Key {
+            code: "KeyA".into(),
+            down: true,
+        })
+    );
+    assert!(matches!(
+        parse(r#"{"v":1,"type":"key","code":"KeyA","down":true} trailing"#),
+        Err(MessageError::Malformed(_))
+    ));
+    for bad in [
+        r#"{"v":"bad","type":"key","code":123,"down":true}"#,
+        r#"{"v":null,"code":123}"#,
+    ] {
+        assert_eq!(parse(bad), Err(MessageError::Version(None)), "{bad}");
+    }
+    for (code, vk) in KEYS {
+        assert_eq!(
+            virtual_key(code),
+            Some((vk & 0xff, (vk & EXT) != 0)),
+            "{code}"
+        );
+    }
+    assert_eq!(virtual_key("Fn"), None);
+}

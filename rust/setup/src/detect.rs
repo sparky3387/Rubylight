@@ -6,7 +6,8 @@ use crate::{
 };
 use std::path::{Path, PathBuf};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_SAM_FLAGS,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_WOW64_32KEY, KEY_WOW64_64KEY,
+    REG_SAM_FLAGS,
 };
 
 pub const UNINSTALL: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
@@ -133,6 +134,11 @@ pub struct Found {
     pub other_service_folders: Vec<(&'static str, PathBuf)>,
     /// Whether the profile carries side by side's mark.
     pub side_by_side_profile: bool,
+    /// Hosts installed for another Windows user (their loaded hive under
+    /// `HKEY_USERS`), by name. Read-only: an elevated setup never removes
+    /// or imports from another user's per-user installation, it only
+    /// notes that one is there.
+    pub other_user_hosts: Vec<String>,
 }
 impl Found {
     /// Whether a Rubylight is installed here that keeps other hosts.
@@ -193,6 +199,16 @@ impl Found {
     pub fn check_version(&self) -> anyhow::Result<()> {
         if let Some(product) = &self.butterpollo {
             check_version(&product.version, env!("CARGO_PKG_VERSION"))?;
+        }
+        // The Apps entry is not the whole truth: a host whose entry is
+        // unreadable (or gone) still runs as a service, and installing an
+        // older setup over it is a downgrade all the same. Its own
+        // serverinfo answer says its version; a non-Rust host behind our
+        // service name answers with no RustHostVersion and is untouched.
+        if self.service_install.is_some()
+            && let Some(running) = crate::install::rust_host_version(&crate::install::profile())
+        {
+            check_version(&running, env!("CARGO_PKG_VERSION"))?;
         }
         Ok(())
     }
@@ -300,7 +316,10 @@ pub(crate) fn has_profile(root: &Path) -> bool {
 }
 
 fn read(root: HKEY, view: REG_SAM_FLAGS, key: &str) -> Option<Product> {
-    let path = format!("{UNINSTALL}\\{key}");
+    read_at(root, view, UNINSTALL, key)
+}
+fn read_at(root: HKEY, view: REG_SAM_FLAGS, base: &str, key: &str) -> Option<Product> {
+    let path = format!("{base}\\{key}");
     let name = registry_string_view(root, &path, "DisplayName", view)?;
     let uninstall = registry_string_view(root, &path, "UninstallString", view);
     let location = resolve_location(
@@ -374,6 +393,39 @@ pub(crate) fn finalize_vibepollo_entries(found: &mut Found) {
     }
 }
 
+/// Whether `HKEY_USERS` subkey `name` is a loaded user hive (a SID), as
+/// opposed to `.DEFAULT` or a `<sid>_Classes` hive.
+fn is_user_hive(name: &str) -> bool {
+    name.starts_with("S-1-5-") && !name.ends_with("_Classes")
+}
+/// Whether `found` already lists this key/name from HKLM or the current
+/// user's HKCU, so the same installation seen through its `HKEY_USERS`
+/// hive is not reported as another user's as well.
+fn found_elsewhere(found: &Found, key: &str, name: &str) -> bool {
+    let same = |product: &Product| {
+        product.key.eq_ignore_ascii_case(key) && product.name.eq_ignore_ascii_case(name)
+    };
+    found.butterpollo.as_ref().is_some_and(same)
+        || found
+            .packages
+            .iter()
+            .chain(&found.vibepollo_entries)
+            .chain(&found.legacy)
+            .any(same)
+}
+/// The name under which to note `product` as another user's host, if it is
+/// one setup would otherwise care about: Rubylight's own entry or a
+/// Vibepollo-family host, not already found for this user.
+fn other_user_host(found: &Found, product: &Product) -> Option<String> {
+    let name = product.name.to_ascii_lowercase();
+    let host = product.key.eq_ignore_ascii_case("Butterpollo")
+        || matches!(
+            name.as_str(),
+            "vibepollo" | "vibeshine" | "apollo" | "sunshine" | "rubylight"
+        );
+    (host && !found_elsewhere(found, &product.key, &product.name)).then(|| product.name.clone())
+}
+
 pub fn scan() -> Found {
     let mut found = Found::default();
     for (root, view) in [
@@ -386,6 +438,30 @@ pub fn scan() -> Found {
                 continue;
             };
             classify_product(&mut found, &key, product);
+        }
+    }
+    // Other users' per-user installations: the elevated token's HKCU is
+    // only the administrator's own hive, so a host installed (per-user)
+    // by another signed-in user is invisible above. Their loaded hives
+    // under HKEY_USERS are read-only here: noted in the summary, never
+    // removed or imported from by this elevated run.
+    for sid in subkeys(HKEY_USERS, "", KEY_WOW64_64KEY) {
+        if !is_user_hive(&sid) {
+            continue;
+        }
+        let base = format!("{sid}\\{UNINSTALL}");
+        for key in subkeys(HKEY_USERS, &base, KEY_WOW64_64KEY) {
+            let Some(product) = read_at(HKEY_USERS, KEY_WOW64_64KEY, &base, &key) else {
+                continue;
+            };
+            if let Some(name) = other_user_host(&found, &product)
+                && !found
+                    .other_user_hosts
+                    .iter()
+                    .any(|known| known.eq_ignore_ascii_case(&name))
+            {
+                found.other_user_hosts.push(name);
+            }
         }
     }
     // The hidden MSI entry has no location; take it from Vibepollo's entry.
@@ -546,6 +622,12 @@ pub fn summary(
             )
         });
     }
+    if !found.other_user_hosts.is_empty() {
+        lines.push(format!(
+            "{} installed for another Windows user on this PC. Setup cannot remove it while running as administrator; remove it from that user account in Settings > Apps.",
+            in_words(&found.other_user_hosts)
+        ));
+    }
     let hosts = in_words(&found.other_hosts());
     if side_by_side {
         lines.push(format!(
@@ -589,11 +671,57 @@ pub fn summary(
     // SignPath's conditions: say what changes on the system, and where the
     // privacy statement is, before installing.
     lines.push(String::new());
-    lines.push(SYSTEM_CHANGES.to_owned());
+    lines.push(system_changes(system::windows_build()));
     lines.join("\n")
 }
 /// What setup changes beyond the install folder, and what Rubylight sends.
-pub const SYSTEM_CHANGES: &str = "Setup installs the Rubylight service, a firewall rule for streaming, and virtual display and virtual gamepad drivers. It adds certificates to Windows so those drivers and the local web console are trusted; uninstalling removes them. Rubylight checks GitHub for updates once a day; you can turn that off in Settings. Privacy: ramazankara.github.io/Rubylight/docs/privacy.html";
+pub const SYSTEM_CHANGES: &str = "Setup installs the Rubylight service, a firewall rule for streaming, and virtual display and virtual gamepad drivers. It adds certificates to Windows so those drivers and the local web console are trusted; uninstalling removes them. Rubylight checks GitHub for updates once an hour; you can turn that off in Settings. Privacy: ramazankara.github.io/Rubylight/docs/privacy.html";
+/// [`SYSTEM_CHANGES`] for this Windows build. The virtual display driver is promised only
+/// where IddCx 1.10 ships (Windows 11 23H2, build 22631) — the same gate the driver install
+/// uses (`system::virtual_display_supported`, which records any skip as the host console's
+/// OS `Problem`) — so the confirmation dialog never promises a driver setup will not install
+/// and both sides explain an older Windows the same way.
+pub fn system_changes(build: Option<u32>) -> String {
+    if system::virtual_display_supported(build) {
+        return SYSTEM_CHANGES.to_owned();
+    }
+    format!(
+        "Setup installs the Rubylight service, a firewall rule for streaming, and the virtual gamepad driver. It adds certificates to Windows so those drivers and the local web console are trusted; uninstalling removes them. The virtual display driver needs Windows 11 23H2 or later (IddCx 1.10, build {}), and this PC is on build {}, so streams will use a physical display. Rubylight checks GitHub for updates once an hour; you can turn that off in Settings. Privacy: ramazankara.github.io/Rubylight/docs/privacy.html",
+        system::IDDCX_1_10_BUILD,
+        build.unwrap_or_default()
+    )
+}
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod system_changes_gate_tests {
+    use super::*;
+
+    #[test]
+    fn the_virtual_display_driver_is_only_promised_where_iddcx_1_10_ships() {
+        assert_eq!(
+            system_changes(Some(system::IDDCX_1_10_BUILD)),
+            SYSTEM_CHANGES
+        );
+        assert_eq!(system_changes(Some(26100)), SYSTEM_CHANGES);
+        assert_eq!(
+            system_changes(None),
+            SYSTEM_CHANGES,
+            "an unknown build fails open, like the driver gate"
+        );
+        let old = system_changes(Some(22621));
+        assert!(
+            !old.contains("virtual display and virtual gamepad drivers"),
+            "{old}"
+        );
+        assert!(old.contains("virtual gamepad driver"), "{old}");
+        assert!(
+            old.contains(&format!("IddCx 1.10, build {}", system::IDDCX_1_10_BUILD)),
+            "{old}"
+        );
+        assert!(old.contains("build 22621"), "{old}");
+        assert!(old.contains("physical display"), "{old}");
+    }
+}

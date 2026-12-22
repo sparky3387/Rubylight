@@ -41,7 +41,7 @@ export function readyCopy(hostName: string | undefined): string {
 
 /** The same for the device that paired just now, under the first-run hero. */
 export function pairedCopy(deviceName: string, hostName: string | undefined): string {
-  return `${deviceName} is paired. Open Nightjar or Moonlight on it and choose ${listedAs(hostName)} to play.`;
+  return `Open Nightjar or Moonlight on ${deviceName} and choose ${listedAs(hostName)} to play.`;
 }
 
 /** The PC's name as the client lists it: never broken between its own words. */

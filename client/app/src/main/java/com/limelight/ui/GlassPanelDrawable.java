@@ -3,14 +3,12 @@ package com.limelight.ui;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
-import android.graphics.LinearGradient;
 import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.RectF;
-import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 
 import androidx.core.content.res.ResourcesCompat;
@@ -18,22 +16,14 @@ import androidx.core.graphics.ColorUtils;
 
 import com.limelight.R;
 
-/**
- * The glass panel of a window of its own, a dialog or a sheet: the design's panel recipe over the page's canvas. There is no
- * backdrop to sample from another window, so the fill stands on the canvas, near-opaque, and the rim and sheen say glass.
- * Draws nothing per frame beyond its own three shapes: no blur, no layer.
- */
+/** Flat panels for sheets, dialogs and HUDs. Only HUDs honor the player’s opacity adjustment. */
 public final class GlassPanelDrawable extends Drawable {
     private GlassSpec spec;
     private final float[] radii;
     private final Paint fill = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint sheen = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint topHighlight = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint rim = new Paint(Paint.ANTI_ALIAS_FLAG);
-    private final Paint hairline = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Path shape = new Path();
     private final Path rimShape = new Path();
-    private final Path innerRimShape = new Path();
     // Set only for the stream menu, whose recipe can change while it is open.
     private Context menuContext;
     // Over a stream: the menu's recipes, or the HUD's.
@@ -41,7 +31,6 @@ public final class GlassPanelDrawable extends Drawable {
     private int baseFill;
     /** The user's opacity for the fill, or below 0 for the recipe's own. */
     private float fillOpacity = -1f;
-    /** What the whole panel's alpha is scaled by: fill, sheen, rim and hairline (1 leaves the recipe as it is). */
     private float opacityScale = 1f;
 
     private GlassPanelDrawable(Context context, float[] radii) {
@@ -52,11 +41,7 @@ public final class GlassPanelDrawable extends Drawable {
         fill.setColor(fillOn(canvas(context, look), spec.fill));
         rim.setStyle(Paint.Style.STROKE);
         rim.setStrokeWidth(spec.rimWidth);
-        topHighlight.setStyle(Paint.Style.STROKE);
-        topHighlight.setStrokeWidth(Math.max(1f, context.getResources().getDisplayMetrics().density * 0.75f));
-        hairline.setStyle(Paint.Style.STROKE);
-        hairline.setStrokeWidth(Math.max(1f, context.getResources().getDisplayMetrics().density * 0.5f));
-        hairline.setColor(spec.hairline);
+        rim.setColor(scaled(spec.rimTop));
     }
 
     private GlassPanelDrawable(Context context, float radius, boolean overBlur) {
@@ -65,9 +50,6 @@ public final class GlassPanelDrawable extends Drawable {
         overStream = true;
         useMenuRecipe(overBlur);
         rim.setStyle(Paint.Style.STROKE);
-        topHighlight.setStyle(Paint.Style.STROKE);
-        topHighlight.setStrokeWidth(Math.max(1f, context.getResources().getDisplayMetrics().density * 0.75f));
-        hairline.setStyle(Paint.Style.STROKE);
     }
 
     private GlassPanelDrawable(Context context, float[] radii, GlassSpec spec) {
@@ -77,11 +59,7 @@ public final class GlassPanelDrawable extends Drawable {
         setFill(spec.fill);
         rim.setStyle(Paint.Style.STROKE);
         rim.setStrokeWidth(spec.rimWidth);
-        topHighlight.setStyle(Paint.Style.STROKE);
-        topHighlight.setStrokeWidth(Math.max(1f, context.getResources().getDisplayMetrics().density * 0.75f));
-        hairline.setStyle(Paint.Style.STROKE);
-        hairline.setStrokeWidth(Math.max(1f, context.getResources().getDisplayMetrics().density * 0.5f));
-        hairline.setColor(spec.hairline);
+        rim.setColor(scaled(spec.rimTop));
     }
 
     /**
@@ -124,7 +102,6 @@ public final class GlassPanelDrawable extends Drawable {
     }
 
     /**
-     * Scales the whole panel's alpha, its fill, sheen, rim and hairline, by {@code scale} (0 to 1), so a HUD the player keeps
      * on can let more of the game through. 1 draws the recipe as it is. High Contrast ({@link GlassTier#SOLID}) ignores
      * reductions so its solid panel never drops below its 7:1 contrast floor.
      */
@@ -140,11 +117,7 @@ public final class GlassPanelDrawable extends Drawable {
 
     private void applyOpacityScale() {
         setFill(baseFill);
-        int alpha = Math.round(255 * effectiveOpacityScale());
-        sheen.setAlpha(alpha);
-        topHighlight.setAlpha(alpha);
-        rim.setAlpha(alpha);
-        if (spec != null) hairline.setColor(scaled(spec.hairline));
+        rim.setColor(scaled(spec.rimTop));
     }
 
     private int scaled(int color) {
@@ -175,6 +148,7 @@ public final class GlassPanelDrawable extends Drawable {
         baseFill = spec.fill;
         applyOpacityScale();
         rim.setStrokeWidth(spec.rimWidth);
+        rim.setColor(scaled(spec.rimTop));
     }
 
     /** What the panel is filled with now. */
@@ -243,44 +217,12 @@ public final class GlassPanelDrawable extends Drawable {
         rimShape.reset();
         rimShape.addRoundRect(new RectF(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset),
                 inner, Path.Direction.CW);
-        float innerInset = spec.rimWidth + Math.max(0.5f, topHighlight.getStrokeWidth() * 0.5f);
-        float[] innerHighlightRadii = new float[8];
-        for (int i = 0; i < 8; i++) innerHighlightRadii[i] = Math.max(0f, radii[i] - innerInset);
-        innerRimShape.reset();
-        if (bounds.width() > innerInset * 2f && bounds.height() > innerInset * 2f) {
-            innerRimShape.addRoundRect(new RectF(bounds.left + innerInset, bounds.top + innerInset,
-                    bounds.right - innerInset, bounds.bottom - innerInset), innerHighlightRadii, Path.Direction.CW);
-        }
-        int h = bounds.height();
-        if (h == 0) return;
-        boolean darkGlass = !spec.solid && spec.hairline == 0;
-        sheen.setShader(spec.sheenEnd <= 0f ? null : new LinearGradient(0, bounds.top, 0, bounds.bottom,
-                new int[] {darkGlass ? 0x22FFFFFF : spec.sheenTop, spec.sheenTop & 0xFFFFFF, spec.sheenTop & 0xFFFFFF},
-                new float[] {0f, darkGlass ? Math.max(0.28f, spec.sheenEnd) : spec.sheenEnd, 1f},
-                Shader.TileMode.CLAMP));
-        topHighlight.setShader(spec.solid ? null : new LinearGradient(0, bounds.top, 0, bounds.top + Math.max(1f, h * 0.24f),
-                new int[] {darkGlass ? 0x38FFFFFF : 0x55FFFFFF, 0x00FFFFFF}, new float[] {0f, 1f}, Shader.TileMode.CLAMP));
-        // Lit from above and slightly from the left, as the glass surfaces are.
-        double angle = Math.toRadians(168);
-        float dx = (float) Math.sin(angle);
-        float dy = (float) -Math.cos(angle);
-        float length = Math.abs(bounds.width() * dx) + Math.abs(h * dy);
-        float cx = bounds.exactCenterX();
-        float cy = bounds.exactCenterY();
-        int rTop = darkGlass ? 0x42FFFFFF : spec.rimTop;
-        int rMid = darkGlass ? 0x16FFFFFF : spec.rimMid;
-        int rBot = darkGlass ? 0x1EFFFFFF : spec.rimBottom;
-        rim.setShader(new LinearGradient(cx - dx * length / 2f, cy - dy * length / 2f, cx + dx * length / 2f, cy + dy * length / 2f,
-                new int[] {rTop, rMid, rMid, rBot}, new float[] {0f, 0.32f, 0.66f, 1f}, Shader.TileMode.CLAMP));
     }
 
     @Override
     public void draw(Canvas canvas) {
         canvas.drawPath(shape, fill);
-        if (spec.sheenEnd > 0f) canvas.drawPath(shape, sheen);
-        if (!spec.solid && topHighlight.getShader() != null) canvas.drawPath(innerRimShape, topHighlight);
         canvas.drawPath(rimShape, rim);
-        if (spec.hairline != 0) canvas.drawPath(shape, hairline);
     }
 
     /** The rim keeps a black panel apart from a black page. */

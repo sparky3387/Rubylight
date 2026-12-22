@@ -11,27 +11,27 @@ export interface MainSection {
 export const MAIN_SECTIONS: readonly MainSection[] = [
   {
     id: 'pc',
-    title: 'This PC',
-    description: 'PC name, Wake-on-LAN, and updates.',
-    keys: ['sunshine_name', 'updates'],
+    title: 'General',
+    description: 'PC name shown to paired devices.',
+    keys: ['sunshine_name'],
   },
   {
     id: 'picture',
     title: 'Picture',
-    description: 'Quality preset, resolution, and display behavior.',
-    keys: ['stream_preset', 'virtual_display_mode', 'dd_resolution_option', 'virtual_display_layout'],
+    description: 'Quality preset and display behavior.',
+    keys: ['stream_preset', 'virtual_display_mode', 'virtual_display_layout'],
   },
   {
     id: 'sound',
-    title: 'Sound & controls',
-    description: 'Audio, microphone, and controller access.',
-    keys: ['stream_audio', 'stream_mic', 'controller'],
+    title: 'Audio',
+    description: 'Stream audio to your device.',
+    keys: ['stream_audio'],
   },
   {
-    id: 'games',
-    title: 'Games',
-    description: 'App behavior when streaming ends.',
-    keys: ['terminate_on_pause'],
+    id: 'network',
+    title: 'Network & access',
+    description: 'Allow new devices to pair.',
+    keys: ['enable_pairing'],
   },
 ];
 

@@ -309,17 +309,16 @@ impl Session {
         // copy-mode rings never backpressure on their own `last_desktop` cache.
         if !self.zero_copy
             && !self.pool.has_capacity()
-            && self
-                .last_desktop
-                .as_ref()
-                .is_some_and(|image| Arc::strong_count(image) == 1)
+            && self.last_desktop.as_ref().is_some_and(|image| {
+                Arc::strong_count(image) == 1 && Arc::strong_count(&image.texture) == 2
+            })
         {
             self.last_desktop = None;
         }
         let next = self.take_newest()?;
         if let Some((frame, mut image)) = next {
             if let Some(channel) = &mut self.cursor {
-                match channel.sync(&self.gpu) {
+                match channel.sync(&self.gpu, Some(image.pixel)) {
                     Ok(sync) => {
                         image.cursor =
                             cursor::sanitize_cursor_for_surface(sync.cursor, image.pixel);
@@ -367,7 +366,8 @@ impl Session {
         // position, shape, or active state changes (skipping hidden-to-hidden mouse-look).
         if let Some(channel) = &mut self.cursor {
             let was_shown = channel.shown();
-            let sync = match channel.sync(&self.gpu) {
+            let pixel = self.last_desktop.as_ref().map(|image| image.pixel);
+            let sync = match channel.sync(&self.gpu, pixel) {
                 Ok(sync) => sync,
                 Err(error) => {
                     tracing::warn!(
@@ -447,6 +447,7 @@ impl Session {
             // publish wakes the next poll.
             return Ok(None);
         };
+        let detected = Instant::now();
         let taken = qpc_now().max(0) as u64;
         let meta = header.slot(index);
         let slot = &self.ring.slots[index];
@@ -462,20 +463,29 @@ impl Session {
             let ready =
                 crate::compute::Ready::on(&fences.compute, fences.written.clone(), u64::from(seq))
                     .with_compute_read(compute_read);
-            let image = lend_fenced_slot(&self.gpu, slot, index, lent, ready);
+            let mut image = lend_fenced_slot(&self.gpu, slot, index, lent, ready);
+            image.detected = detected;
             return Ok(Some((self.finish(&meta, taken), image)));
         }
         let copied = fences
             .order_d3d11(seq)
             .and_then(|()| self.pool.copy(&self.gpu, &slot.texture, None));
+        let image = match copied {
+            Ok(image) => image,
+            Err(error) => {
+                // Never signal `released11` after a failed order/copy: a post-submit
+                // compute handoff failure may still be reading `slot.texture`.
+                fences.mark_ordering_failed();
+                return Err(error);
+            }
+        };
         // The copy is queued on this device (or ordered before it by the compute handoff),
         // so freeing now cannot let the driver overwrite pixels still being read.
-        let freed = fences.free(index, seq, false, false);
-        let image = copied?;
-        freed?;
-        let Some(image) = image else {
+        fences.free(index, seq, false, false)?;
+        let Some(mut image) = image else {
             return Ok(None);
         };
+        image.detected = detected;
         Ok(Some((self.finish(&meta, taken), image)))
     }
 }
@@ -512,6 +522,7 @@ fn in_place_cached(
         height,
         pixel,
         captured: now,
+        detected: now,
         wgc_stamp: None,
         acquired: now,
         published: now,

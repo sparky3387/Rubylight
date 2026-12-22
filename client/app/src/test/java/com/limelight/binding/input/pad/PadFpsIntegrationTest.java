@@ -691,6 +691,130 @@ public class PadFpsIntegrationTest {
         mc.destroy();
     }
 
+    @Test public void controllerButtonDragAimDrivesRightStickWithoutZonesAndDecaysOnRelease() {
+        PadLayout layout = new PadLayout();
+        layout.setDragAim(PadLayout.Control.RT, true);
+        RecordingSink sink = new RecordingSink();
+        ModernController mc = setupGameController(sink, layout);
+        android.app.Activity host = Robolectric.buildActivity(android.app.Activity.class).setup().visible().get();
+        host.setContentView(mc.frame(), new FrameLayout.LayoutParams(1600, 720));
+        ShadowLooper.idleMainLooper();
+        com.limelight.binding.input.LayoutGamepad gamepad = ReflectionHelpers.getField(mc, "gamepad");
+        PadControlView rt = mc.view(PadLayout.Control.RT);
+        assertTrue(rt.isDragAim());
+
+        long t0 = 9000L;
+        MotionEvent down = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN,
+                rt.getWidth() / 2f, rt.getHeight() / 2f, 0);
+        rt.dispatchTouchEvent(down);
+        down.recycle();
+        assertEquals("RT must be pressed immediately", (byte) 0xFF,
+                (byte) ReflectionHelpers.getField(gamepad, "sentRt"));
+
+        MotionEvent m1 = MotionEvent.obtain(t0, t0 + 16, MotionEvent.ACTION_MOVE,
+                rt.getWidth() / 2f + 24f, rt.getHeight() / 2f, 0);
+        rt.dispatchTouchEvent(m1);
+        m1.recycle();
+        MotionEvent m2 = MotionEvent.obtain(t0, t0 + 32, MotionEvent.ACTION_MOVE,
+                rt.getWidth() / 2f + 80f, rt.getHeight() / 2f, 0);
+        rt.dispatchTouchEvent(m2);
+        m2.recycle();
+
+        assertTrue("Dragging RT with dragAim must deflect right stick",
+                Math.abs((int) (short) ReflectionHelpers.getField(gamepad, "sentRx")) > 0);
+        assertTrue("Mouse must not move for controller button without LOOK_MOUSE zone", sink.moves.isEmpty());
+
+        MotionEvent up = MotionEvent.obtain(t0, t0 + 40, MotionEvent.ACTION_UP,
+                rt.getWidth() / 2f + 80f, rt.getHeight() / 2f, 0);
+        rt.dispatchTouchEvent(up);
+        up.recycle();
+        assertEquals("RT must release on ACTION_UP", (byte) 0,
+                (byte) ReflectionHelpers.getField(gamepad, "sentRt"));
+
+        for (int i = 0; i < 40; i++) {
+            ShadowLooper.idleMainLooper(20, java.util.concurrent.TimeUnit.MILLISECONDS);
+        }
+        assertEquals(0, (int) (short) ReflectionHelpers.getField(gamepad, "sentRx"));
+        assertEquals(0, (int) (short) ReflectionHelpers.getField(gamepad, "sentRy"));
+        mc.destroy();
+    }
+
+    @Test public void controllerButtonDragAimUsesLookMouseZoneAndSplitsFaceButtonStaysHeld() {
+        PadLayout layout = new PadLayout();
+        layout.addTouchZone(new PadTouchZone("look", PadTouchZone.Kind.LOOK_MOUSE, 0.5f, 0f, 1f, 1f));
+        layout.split(PadLayout.Control.FACE, 1600f, 720f, 2f);
+        layout.setDragAim(PadLayout.Control.A, true);
+        layout.setReach(PadLayout.Control.RT, 2.0f);
+        layout.setDragAim(PadLayout.Control.RT, true);
+
+        RecordingSink sink = new RecordingSink();
+        ModernController mc = setupGameController(sink, layout);
+        mc.show();
+        layoutFrame(mc.frame(), 1600, 720);
+        com.limelight.binding.input.LayoutGamepad gamepad = ReflectionHelpers.getField(mc, "gamepad");
+        PadControlView aView = mc.view(PadLayout.Control.A);
+        PadControlView rtView = mc.view(PadLayout.Control.RT);
+        PadReachLayer rtReach = rtView.reachLayer();
+        assertEquals(View.VISIBLE, aView.getVisibility());
+        assertEquals(View.VISIBLE, rtReach.getVisibility());
+
+        // Split face button A stays held even when dragged far outside its box to aim the camera.
+        long t0 = 10000L;
+        MotionEvent aDown = MotionEvent.obtain(t0, t0, MotionEvent.ACTION_DOWN,
+                aView.getWidth() / 2f, aView.getHeight() / 2f, 0);
+        aView.dispatchTouchEvent(aDown);
+        aDown.recycle();
+        assertEquals(com.limelight.nvstream.input.ControllerPacket.A_FLAG,
+                (int) ReflectionHelpers.getField(gamepad, "sentButtons"));
+
+        MotionEvent aMove = MotionEvent.obtain(t0, t0 + 16, MotionEvent.ACTION_MOVE,
+                aView.getWidth() / 2f - 300f, aView.getHeight() / 2f - 200f, 0);
+        aView.dispatchTouchEvent(aMove);
+        aMove.recycle();
+        assertEquals("Split face button A must remain held while dragging outside its box",
+                com.limelight.nvstream.input.ControllerPacket.A_FLAG,
+                (int) ReflectionHelpers.getField(gamepad, "sentButtons"));
+        assertFalse("LOOK_MOUSE zone must receive mouse deltas from dragAim A button", sink.moves.isEmpty());
+
+        MotionEvent aUp = MotionEvent.obtain(t0, t0 + 32, MotionEvent.ACTION_UP,
+                aView.getWidth() / 2f - 300f, aView.getHeight() / 2f - 200f, 0);
+        aView.dispatchTouchEvent(aUp);
+        aUp.recycle();
+        assertEquals(0, (int) ReflectionHelpers.getField(gamepad, "sentButtons"));
+
+        // Touch area (reachLayer) on RT forwards unclamped drag-aim motion as well.
+        sink.moves.clear();
+        float rx = 2f;
+        float ry = 2f;
+        MotionEvent rDown = MotionEvent.obtain(t0 + 50, t0 + 50, MotionEvent.ACTION_DOWN, rx, ry, 0);
+        rtReach.dispatchTouchEvent(rDown);
+        rDown.recycle();
+        assertEquals((byte) 0xFF, (byte) ReflectionHelpers.getField(gamepad, "sentRt"));
+        MotionEvent rMove = MotionEvent.obtain(t0 + 50, t0 + 66, MotionEvent.ACTION_MOVE, rx - 80f, ry, 0);
+        rtReach.dispatchTouchEvent(rMove);
+        rMove.recycle();
+        assertFalse("Drag-aim through reachLayer must emit unclamped mouse moves", sink.moves.isEmpty());
+        MotionEvent rCancel = MotionEvent.obtain(t0 + 50, t0 + 80, MotionEvent.ACTION_CANCEL, rx - 80f, ry, 0);
+        rtReach.dispatchTouchEvent(rCancel);
+        rCancel.recycle();
+        assertEquals((byte) 0, (byte) ReflectionHelpers.getField(gamepad, "sentRt"));
+        mc.destroy();
+    }
+
+    @Test public void padDragAimHelperCancelsCleanlyOnRetarget() {
+        android.app.Application app = org.robolectric.RuntimeEnvironment.getApplication();
+        View host = new View(app);
+        PadTouchZoneHandler.AimForwarder aim = new PadTouchZoneHandler.AimForwarder();
+        PadDragAimHelper helper = new PadDragAimHelper(host, 2f, aim, 77);
+        assertFalse(helper.isAiming());
+        assertTrue(helper.begin(10f, 10f));
+        assertTrue(helper.isAiming());
+        assertEquals(1, aim.activeCount());
+        helper.setTarget(aim, 78, null);
+        assertFalse(helper.isAiming());
+        assertEquals(0, aim.activeCount());
+    }
+
     private static PadCustomButtonView findButton(ModernController mc, String id) {
         for (PadCustomButtonView bv : mc.customOverlay().buttonViews()) {
             if (id.equals(bv.button.id)) return bv;

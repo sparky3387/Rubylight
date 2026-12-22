@@ -1,15 +1,17 @@
 //! Windows Direct3D 11 / Vulkan interop `--ignored` GPU tests for the PyroWave SDK binding.
 
-use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use rubylight_protocol::pyrowave::Records;
-use windows::core::Interface;
 use windows::Win32::Graphics::Direct3D11::*;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_UNORM, DXGI_SAMPLE_DESC,
+};
+use windows::core::Interface;
 
 use super::*;
-use crate::stream::pyrowave::Decoder as Cpu;
+
+#[path = "gpu_common.rs"]
+mod gpu_common;
 
 /// Copies decoded planes to the CPU for comparison.
 struct Readback {
@@ -23,7 +25,12 @@ impl Readback {
     fn new(d3d: &ID3D11Device, config: GpuConfig) -> Self {
         // SAFETY: Plain D3D11 call.
         let context = unsafe { d3d.GetImmediateContext().unwrap() };
-        Self { context4: context.cast().expect("ID3D11DeviceContext4"), context, staging: Self::staging(d3d, config), config }
+        Self {
+            context4: context.cast().expect("ID3D11DeviceContext4"),
+            context,
+            staging: Self::staging(d3d, config),
+            config,
+        }
     }
 
     /// Three CPU-readable textures the size of the picture's planes.
@@ -40,8 +47,15 @@ impl Readback {
                             Height: height,
                             MipLevels: 1,
                             ArraySize: 1,
-                            Format: if config.ten_bit { DXGI_FORMAT_R16_UNORM } else { DXGI_FORMAT_R8_UNORM },
-                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Format: if config.ten_bit {
+                                DXGI_FORMAT_R16_UNORM
+                            } else {
+                                DXGI_FORMAT_R8_UNORM
+                            },
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
                             Usage: D3D11_USAGE_STAGING,
                             CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
                             ..Default::default()
@@ -64,7 +78,8 @@ impl Readback {
         unsafe {
             self.context4.Wait(gpu.fence(), value).unwrap();
             for plane in 0..3 {
-                self.context.CopyResource(&self.staging[plane], &gpu.planes(slot)[plane]);
+                self.context
+                    .CopyResource(&self.staging[plane], &gpu.planes(slot)[plane]);
             }
         }
         self.read(&self.staging)
@@ -79,11 +94,22 @@ impl Readback {
                 let (width, height) = self.config.plane_size(plane);
                 let (width, height) = (width as usize, height as usize);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                self.context.Map(&staging[plane], 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                self.context
+                    .Map(&staging[plane], 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                    .unwrap();
                 let mut out = Vec::with_capacity(width * height);
                 for y in 0..height {
-                    let row = std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize), width * bytes);
-                    out.extend(row.chunks(bytes).map(|c| if bytes == 2 { u16::from_le_bytes([c[0], c[1]]) } else { u16::from(c[0]) }));
+                    let row = std::slice::from_raw_parts(
+                        mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize),
+                        width * bytes,
+                    );
+                    out.extend(row.chunks(bytes).map(|c| {
+                        if bytes == 2 {
+                            u16::from_le_bytes([c[0], c[1]])
+                        } else {
+                            u16::from(c[0])
+                        }
+                    }));
                 }
                 self.context.Unmap(&staging[plane], 0);
                 out
@@ -102,7 +128,10 @@ fn push_and_decode_to(gpu: &mut GpuDecoder, packets: &[Vec<u8>], slot: usize, af
     for packet in packets {
         gpu.push_packet(packet).unwrap();
     }
-    assert!(gpu.is_ready(false), "the pushed packets did not complete the frame");
+    assert!(
+        gpu.is_ready(false),
+        "the pushed packets did not complete the frame"
+    );
     gpu.decode(slot, after).unwrap()
 }
 
@@ -112,42 +141,12 @@ fn fixtures_decode_on_the_gpu_like_the_reference_and_the_cpu_decoder() {
     let _gpu = gpu_lock();
     let api = sdk();
     let d3d = default_device().unwrap();
-    let mut failed = Vec::new();
-    for (n, fixture) in fixtures().iter().enumerate() {
-        let config = fixture.config();
+    gpu_common::verify_fixtures(|fixture, config| {
         let mut gpu = GpuDecoder::with_api(api.clone(), &d3d, config).unwrap();
         let readback = Readback::new(&d3d, config);
         let value = push_and_decode(&mut gpu, &fixture.packets());
-        let planes = readback.planes(&gpu, 0, value);
-
-        let mut offset = 0;
-        let (mut golden, mut rounded) = (0.0f32, 0.0f32);
-        for (p, samples) in planes.iter().enumerate() {
-            let (width, height) = config.plane_size(p);
-            assert_eq!(samples.len(), (width * height) as usize);
-            for raw in samples {
-                let expected = if fixture.ten { let v = u16::from_le_bytes([fixture.yuv[offset], fixture.yuv[offset + 1]]); offset += 2; v } else { let v = u16::from(fixture.yuv[offset]); offset += 1; v };
-                golden = golden.max((code(*raw, fixture.ten) - f32::from(expected)).abs());
-                rounded = rounded.max((code(*raw, fixture.ten).round() - f32::from(expected)).abs());
-            }
-        }
-        assert_eq!(offset, fixture.yuv.len());
-
-        let mut cpu = Cpu::new(fixture.width as usize, fixture.height as usize, fixture.full).unwrap();
-        cpu.decode(fixture.bin).unwrap();
-        let against_cpu = max_error_vs_cpu(&planes, &cpu, config);
-        println!(
-            "fixture {n} ({}x{} 444={} 10-bit={}): max error {golden:.3} code values against the .yuv ({rounded} once rounded to a code), {against_cpu:.3} against the CPU decoder",
-            fixture.width, fixture.height, fixture.full, fixture.ten
-        );
-        // A picture is shown as whole codes, so the reference is matched within 1 code once
-        // rounded; unrounded, the 10-bit planes stray a little past 1 from the reference, which was
-        // made with FP32 storage. The CPU decoder's own test allows 1.1 for the same fixtures.
-        if rounded > 1.0 || against_cpu >= 1.1 {
-            failed.push(format!("fixture {n}: {rounded} codes from the reference once rounded, {against_cpu} from the CPU decoder"));
-        }
-    }
-    assert!(failed.is_empty(), "{failed:?}");
+        readback.planes(&gpu, 0, value)
+    });
 }
 
 /// Frames with lost packets, decoded three ways, must give one picture: the CPU decoder, the SDK fed
@@ -159,57 +158,17 @@ fn lossy_frames_decode_on_the_gpu_like_the_cpu_decoder_whole_and_early() {
     let _gpu = gpu_lock();
     let api = sdk();
     let d3d = default_device().unwrap();
-    let fixtures = fixtures();
-    let (older, newer) = (&fixtures[0], &fixtures[1]);
     // Both are 132x98 4:2:0; the bit depth is the output's, so both decode to 8-bit planes here.
-    let config = GpuConfig { ten_bit: false, ..older.config() };
-    let first = host_packets(&bitstream(older.bin));
-    let second = host_packets(&bitstream(newer.bin));
-    let count = second.len();
+    let config = GpuConfig {
+        ten_bit: false,
+        ..fixtures()[0].config()
+    };
     let readback = Readback::new(&d3d, config);
     let mut gpu = GpuDecoder::with_api(api, &d3d, config).unwrap();
-    for lost in [vec![], vec![1], vec![1, count - 2], vec![count - 1], (1..count - 1).step_by(2).collect()] {
-        let frames = [arrived(&first, &[]), arrived(&second, &lost)];
-        let mut cpu = Cpu::new(132, 98, false).unwrap();
-        let mut whole = Records::with_geometry(132, 98, false);
-        let mut early = Records::with_geometry(132, 98, false);
-        for (n, packets) in frames.iter().enumerate() {
-            let data = envelope(packets);
-            cpu.decode(&data).unwrap();
-
-            gpu.clear();
-            assert!(whole.push_frame(&data, |packet| gpu.push_packet(packet).is_ok()));
-            assert!(gpu.is_ready(false));
-            let value = gpu.decode(0, 0).unwrap();
-            let whole_planes = readback.planes(&gpu, 0, value);
-            let whole_error = max_error_vs_cpu(&whole_planes, &cpu, config);
-
-            gpu.clear();
-            let mut pushed = HashSet::new();
-            early.begin_frame();
-            for (flags, payload) in packets {
-                assert!(early.feed_packet(*flags, payload));
-                early.drain_new(|index, record| {
-                    gpu.push_packet(record).unwrap();
-                    assert!(pushed.insert(index), "record {index} twice");
-                });
-            }
-            let early_pushed = pushed.len();
-            assert!(early.finish_frame(|packet| {
-                if word(packet, 0) & HEADER_BIT != 0 || !pushed.contains(&(word(packet, 4) >> 8)) {
-                    gpu.push_packet(packet).unwrap();
-                }
-                true
-            }));
-            assert!(gpu.is_ready(false));
-            let value = gpu.decode(0, 0).unwrap();
-            let early_planes = readback.planes(&gpu, 0, value);
-            let early_error = max_error_vs_cpu(&early_planes, &cpu, config);
-            assert!(early_planes == whole_planes, "lost {lost:?}, frame {n}: the early planes differ from the whole planes");
-            println!("lost {lost:?}, frame {n}: {early_pushed} records pushed early; max error {whole_error:.3} whole, {early_error:.3} early (code values from the CPU decoder)");
-            assert!(whole_error < 1.1 && early_error < 1.1, "lost {lost:?}, frame {n}: {whole_error} whole, {early_error} early");
-        }
-    }
+    gpu_common::verify_lossy_whole_and_early(&mut gpu, config, |gpu| {
+        let value = gpu.decode(0, 0).unwrap();
+        readback.planes(gpu, 0, value)
+    });
 }
 
 #[test]
@@ -249,7 +208,11 @@ fn decoder_lives_leave_a_few_handles_each() {
         handles()
     };
     let mut failed = Vec::new();
-    for (name, decode, own_device) in [("create, decode, drop", true, false), ("create, decode, drop, own D3D11 device", true, true), ("create and drop", false, false)] {
+    for (name, decode, own_device) in [
+        ("create, decode, drop", true, false),
+        ("create, decode, drop, own D3D11 device", true, true),
+        ("create and drop", false, false),
+    ] {
         // The loader, the driver and the SDK's thread pool settle over the first lives.
         for _ in 0..10 {
             life(decode, own_device);
@@ -265,7 +228,10 @@ fn decoder_lives_leave_a_few_handles_each() {
             failed.push(format!("{name}: {growth}"));
         }
     }
-    assert!(failed.is_empty(), "10 lives left more than 10 handles in all: {failed:?}");
+    assert!(
+        failed.is_empty(),
+        "10 lives left more than 10 handles in all: {failed:?}"
+    );
 }
 
 /// CPU time to push the records and submit, and the GPU's own time, per decode at three sizes.
@@ -277,26 +243,25 @@ fn decode_timing_at_1080p_1440p_and_4k() {
     let _gpu = gpu_lock();
     let api = sdk();
     let d3d = default_device().unwrap();
-    let mut pool = Vec::new();
-    for fixture in &fixtures()[..2] {
-        for packet in fixture.packets().into_iter().skip(1) {
-            let mut at = 0;
-            while at < packet.len() {
-                let length = ((word(&packet, at) >> 16) & 0xfff) as usize * 4;
-                pool.push(packet[at..at + length].to_vec());
-                at += length;
-            }
-        }
-    }
+    let pool = record_pool();
     // The same records into 16-bit planes: what a 10-bit stream's decode adds (its output).
     for (name, width, height, chroma444, ten_bit) in TIMING_SIZES {
-        let config = GpuConfig { width: width as u32, height: height as u32, chroma444, ten_bit, slots: 1 };
+        let config = GpuConfig {
+            width: width as u32,
+            height: height as u32,
+            chroma444,
+            ten_bit,
+            slots: 1,
+        };
         let mut gpu = GpuDecoder::with_api(api.clone(), &d3d, config).unwrap();
-        let frames: Vec<Vec<Vec<u8>>> = (0..8).map(|s| synthetic_frame(&pool, width, height, chroma444, width * height * 3 / 10, s)).collect();
+        let frames: Vec<Vec<Vec<u8>>> = (0..8)
+            .map(|s| synthetic_frame(&pool, width, height, chroma444, width * height * 3 / 10, s))
+            .collect();
         let size: usize = frames[0].iter().map(Vec::len).sum();
         let (mut submit, mut total, mut gpu_ms) = (Vec::new(), Vec::new(), Vec::new());
         let queue = Handoff::new(&d3d);
-        let (mut idle_event, mut wait_event, mut wait_extra, mut d3d_total, mut d3d_extra) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut idle_event, mut wait_event, mut wait_extra, mut d3d_total, mut d3d_extra) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for i in 0..320 {
             let start = Instant::now();
             let value = push_and_decode(&mut gpu, &frames[i % 8]);
@@ -334,11 +299,7 @@ fn decode_timing_at_1080p_1440p_and_4k() {
                 }
             }
         }
-        let gpu_text = if gpu_ms.is_empty() {
-            "no GPU time parsed".to_owned()
-        } else {
-            format!("GPU p50 {:.3} ms p95 {:.3} ms ({} samples)", percentile(&mut gpu_ms.clone(), 50), percentile(&mut gpu_ms, 95), gpu_ms.len())
-        };
+        let gpu_text = gpu_common::format_gpu_time(&mut gpu_ms);
         println!(
             "{name}: {size} bytes/frame; CPU push+submit p50 {:.3} ms p95 {:.3} ms; submit to signalled p50 {:.3} ms p95 {:.3} ms; {gpu_text}",
             percentile(&mut submit.clone(), 50),
@@ -346,7 +307,13 @@ fn decode_timing_at_1080p_1440p_and_4k() {
             percentile(&mut total.clone(), 50),
             percentile(&mut total, 95),
         );
-        let p = |v: &mut Vec<f64>| format!("p50 {:.3} ms p95 {:.3} ms", percentile(&mut v.clone(), 50), percentile(v, 95));
+        let p = |v: &mut Vec<f64>| {
+            format!(
+                "p50 {:.3} ms p95 {:.3} ms",
+                percentile(&mut v.clone(), 50),
+                percentile(v, 95)
+            )
+        };
         println!(
             "{name}: handoff to D3D11 (no copy on the D3D11 side; the shared textures are sampled in place): event query on an idle queue {}; fence wait on an already signalled value + event query {}; \
              so the wait adds {}; submit to D3D11-done with no CPU wait {}, which is {} after the CPU saw the signal",
@@ -372,8 +339,19 @@ impl Handoff {
         unsafe {
             let context = d3d.GetImmediateContext().unwrap();
             let mut query = None;
-            d3d.CreateQuery(&D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 }, Some(&mut query)).unwrap();
-            Self { context4: context.cast().unwrap(), context, query: query.unwrap() }
+            d3d.CreateQuery(
+                &D3D11_QUERY_DESC {
+                    Query: D3D11_QUERY_EVENT,
+                    MiscFlags: 0,
+                },
+                Some(&mut query),
+            )
+            .unwrap();
+            Self {
+                context4: context.cast().unwrap(),
+                context,
+                query: query.unwrap(),
+            }
         }
     }
 
@@ -391,7 +369,9 @@ impl Handoff {
             // S_FALSE (not yet) is also Ok, so the event's BOOL says when it has been reached.
             let mut reached = windows::core::BOOL(0);
             while !reached.as_bool() {
-                let _ = self.context.GetData(&self.query, Some((&raw mut reached).cast()), 4, 0);
+                let _ = self
+                    .context
+                    .GetData(&self.query, Some((&raw mut reached).cast()), 4, 0);
                 std::hint::spin_loop();
             }
         }
@@ -409,7 +389,10 @@ fn a_decode_into_a_plane_set_waits_for_the_reuse_fence() {
     let api = sdk();
     let d3d = default_device().unwrap();
     let fixture = &fixtures()[0];
-    let config = GpuConfig { slots: 2, ..fixture.config() };
+    let config = GpuConfig {
+        slots: 2,
+        ..fixture.config()
+    };
     let packets = fixture.packets();
     let mut gpu = GpuDecoder::with_api(api, &d3d, config).unwrap();
     let first = push_and_decode_to(&mut gpu, &packets, 0, 0);
@@ -422,7 +405,10 @@ fn a_decode_into_a_plane_set_waits_for_the_reuse_fence() {
     // Release before asserting: a failed assert must not leave the GPU waiting in Drop.
     signal(&d3d, gpu.reuse_fence(), 1);
     assert_eq!(early, 0);
-    assert!(held.as_ref().is_err_and(|e| e.contains("did not finish")), "the decode ran before the reuse fence reached its value: {held:?}");
+    assert!(
+        held.as_ref().is_err_and(|e| e.contains("did not finish")),
+        "the decode ran before the reuse fence reached its value: {held:?}"
+    );
     gpu.wait(second, Duration::from_secs(10)).unwrap();
     gpu.ready_within(second, Duration::from_secs(1)).unwrap();
 }
@@ -439,21 +425,12 @@ fn a_ring_of_plane_sets_decodes_a_sequence_without_cpu_waits() {
     let _gpu = gpu_lock();
     let api = sdk();
     let d3d = default_device().unwrap();
-    let fixtures = fixtures();
-    // Both are 132x98 4:2:0, decoded to 8-bit planes.
-    let config = GpuConfig { ten_bit: false, slots: SLOTS, ..fixtures[0].config() };
-    let packets = [fixtures[0].packets(), fixtures[1].packets()];
-    let cpu: Vec<Cpu> = fixtures[..2]
-        .iter()
-        .map(|f| {
-            let mut cpu = Cpu::new(132, 98, false).unwrap();
-            cpu.decode(f.bin).unwrap();
-            cpu
-        })
-        .collect();
+    let (config, packets, cpu) = gpu_common::ring_fixtures(SLOTS);
     let mut gpu = GpuDecoder::with_api(api, &d3d, config).unwrap();
     let readback = Readback::new(&d3d, config);
-    let staging: Vec<Vec<ID3D11Texture2D>> = (0..FRAMES).map(|_| Readback::staging(&d3d, config)).collect();
+    let staging: Vec<Vec<ID3D11Texture2D>> = (0..FRAMES)
+        .map(|_| Readback::staging(&d3d, config))
+        .collect();
     let mut reuse_after = [0u64; SLOTS];
     let mut signalled = 0u64;
     for k in 0..FRAMES {
@@ -466,7 +443,10 @@ fn a_ring_of_plane_sets_decodes_a_sequence_without_cpu_waits() {
                 readback.context.CopyResource(target, source);
             }
             signalled += 1;
-            readback.context4.Signal(gpu.reuse_fence(), signalled).unwrap();
+            readback
+                .context4
+                .Signal(gpu.reuse_fence(), signalled)
+                .unwrap();
             readback.context.Flush();
         }
         reuse_after[slot] = signalled;
@@ -474,13 +454,12 @@ fn a_ring_of_plane_sets_decodes_a_sequence_without_cpu_waits() {
     let mut worst = 0.0f32;
     for (k, staging) in staging.iter().enumerate() {
         let planes = readback.read(staging);
-        let own = max_error_vs_cpu(&planes, &cpu[k % 2], config);
-        let other = max_error_vs_cpu(&planes, &cpu[1 - k % 2], config);
-        assert!(own < 1.1, "frame {k} (picture {}, plane set {}) is {own} code values from its own fixture", k % 2, k % SLOTS);
-        assert!(other > 2.0, "frame {k}: the two fixtures are not told apart by this test ({other})");
+        let own = gpu_common::check_ring_frame(k, k % SLOTS, &planes, &cpu, config);
         worst = worst.max(own);
     }
-    println!("ring of {SLOTS} plane sets, {FRAMES} frames of two pictures with no CPU waits: worst error against each frame's own fixture {worst:.3} code values");
+    println!(
+        "ring of {SLOTS} plane sets, {FRAMES} frames of two pictures with no CPU waits: worst error against each frame's own fixture {worst:.3} code values"
+    );
 }
 
 /// The DLL loads once and a repeated probe answers from memory with the same result, for the
@@ -504,11 +483,25 @@ fn probing_twice_loads_the_sdk_once_and_gives_the_same_answer() {
     let second_ms = start.elapsed().as_secs_f64() * 1000.0;
     assert_eq!(first, Ok(()));
     assert_eq!(first, second);
-    assert_eq!(probe(Some(&d3d), true), Ok(()), "the 10-bit R16 planes must import");
+    assert_eq!(
+        probe(Some(&d3d), true),
+        Ok(()),
+        "the 10-bit R16 planes must import"
+    );
     assert_eq!(probe(None, true), Ok(()));
-    assert_eq!(Api::shared_loads() - before, 1, "the DLL was loaded more than once");
-    assert!(Arc::ptr_eq(&Api::shared().unwrap(), &Api::shared().unwrap()));
+    assert_eq!(
+        Api::shared_loads() - before,
+        1,
+        "the DLL was loaded more than once"
+    );
+    assert!(Arc::ptr_eq(
+        &Api::shared().unwrap(),
+        &Api::shared().unwrap()
+    ));
     assert_eq!(Api::shared_loads() - before, 1);
     println!("probe: first {first_ms:.1} ms, second {second_ms:.3} ms, one DLL load");
-    assert!(second_ms < first_ms, "the second probe was not answered from memory");
+    assert!(
+        second_ms < first_ms,
+        "the second probe was not answered from memory"
+    );
 }

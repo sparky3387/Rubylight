@@ -17,10 +17,10 @@ pub(super) enum AttachOutcome {
 }
 
 pub(in crate::input) struct CompletedAttach {
-    kind: AttachKind,
-    id: u16,
-    generation: u64,
-    outcome: AttachOutcome,
+    pub(super) kind: AttachKind,
+    pub(super) id: u16,
+    pub(super) generation: u64,
+    pub(super) outcome: AttachOutcome,
 }
 
 impl Gamepads {
@@ -29,38 +29,77 @@ impl Gamepads {
         self.next_attach_gen
     }
 
+    pub(super) fn cancel_attach(&mut self, kind: AttachKind, id: u16) {
+        self.attaching.remove(&(kind, id));
+        if let Some(cancel) = self.attach_cancels.remove(&(kind, id)) {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub(super) fn retain_attaching_active(&mut self, active: u16) {
+        self.attaching.retain(|(_, i), _| active & (1 << *i) != 0);
+        self.attach_cancels.retain(|(_, i), cancel| {
+            let keep = active & (1 << *i) != 0;
+            if !keep {
+                cancel.store(true, std::sync::atomic::Ordering::Release);
+            }
+            keep
+        });
+    }
+
+    pub(super) fn cancel_all_attaches(&mut self) {
+        self.attaching.clear();
+        for cancel in self.attach_cancels.values() {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.attach_cancels.clear();
+    }
+
     fn spawn_attach(
         &mut self,
         kind: AttachKind,
         id: u16,
-        work: impl FnOnce() -> AttachOutcome + Send + 'static,
+        work: impl FnOnce(std::sync::Arc<std::sync::atomic::AtomicBool>) -> AttachOutcome
+        + Send
+        + 'static,
     ) -> Result<()> {
+        self.cancel_attach(kind, id);
         let generation = self.next_generation();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.attaching.insert((kind, id), generation);
+        self.attach_cancels
+            .insert((kind, id), std::sync::Arc::clone(&cancel));
         let attaches = std::sync::Arc::clone(&self.attaches);
+        let attach_pending = std::sync::Arc::clone(&self.attach_pending);
         let wake = self.wake.clone();
         std::thread::Builder::new()
             .name("usbip-attach".into())
             .spawn(move || {
-                let outcome = work();
-                attaches.lock().unwrap().push_back(CompletedAttach {
-                    kind,
-                    id,
-                    generation,
-                    outcome,
-                });
+                let outcome = work(cancel);
+                {
+                    let mut queue = attaches.lock().unwrap();
+                    queue.push_back(CompletedAttach {
+                        kind,
+                        id,
+                        generation,
+                        outcome,
+                    });
+                    attach_pending.store(true, std::sync::atomic::Ordering::Release);
+                }
                 if let Some(wake) = wake {
                     wake();
                 }
             })
             .map(|_| ())
             .map_err(|error| {
-                self.attaching.remove(&(kind, id));
+                self.cancel_attach(kind, id);
                 anyhow::anyhow!(error).context("could not spawn USB/IP attachment thread")
             })
     }
 
     /// Removes controller `id`'s temporary VHF pad before switching to a USB/IP pad.
+    /// Preserves `self.states` so [`Self::finish_attaches`] can seed the newly attached
+    /// USB/IP pad with any controls already held across the handoff.
     /// A failed non-driver-lost unplug strands the VHF slot rather than failing
     /// and leaving the controller stuck in an attach/detach loop.
     pub(super) fn retire_vhf_for_usbip(&mut self, id: u16) {
@@ -70,9 +109,9 @@ impl Gamepads {
         let profile = self.profiles.remove(&id);
         self.log_and_reset_slot_feedback(id, global, profile);
         self.active.remove(&id);
+        self.last_submitted_state.remove(&id);
         self.recreated_at.remove(&id);
         self.dropped.remove(&id);
-        self.states.remove(&id);
         self.last_feedback.remove(&id);
         self.feedback_failures.remove(&id);
         self.pointers.retain(|(pad, _), _| u16::from(*pad) != id);
@@ -112,12 +151,84 @@ impl Gamepads {
         }
     }
 
+    /// A client may only send changes. Seed a newly attached pad with the
+    /// current controls (applying Guide chord emulation and optionally back-grip remapping),
+    /// without replaying old presses.
+    fn initial_pad_state(&mut self, id: u16, apply_grips: bool) -> Option<Event> {
+        let guide = self.guide_override == Some(id);
+        let mut state = if let Some((event, back)) = self.states.get_mut(&id) {
+            let mut state = event.clone();
+            if let Event::Controller {
+                buttons,
+                left_trigger,
+                right_trigger,
+                ..
+            } = &mut state
+            {
+                *buttons = back.update_with_chord(
+                    *buttons,
+                    self.started.elapsed(),
+                    self.policy.back_button_timeout,
+                    self.policy.guide_button_chord.buttons(),
+                );
+                if apply_grips {
+                    let (b, lt, rt) =
+                        self.policy
+                            .map_back_grips(*buttons, *left_trigger, *right_trigger);
+                    *buttons = b;
+                    *left_trigger = lt;
+                    *right_trigger = rt;
+                }
+            }
+            state
+        } else if guide {
+            Event::Controller {
+                id,
+                active: 1 << id,
+                buttons: 0,
+                left_trigger: 0,
+                right_trigger: 0,
+                sticks: [0; 4],
+            }
+        } else {
+            return None;
+        };
+        if guide && let Event::Controller { buttons, .. } = &mut state {
+            *buttons |= butterpollo_input_policy::guide_hotkey::GUIDE_BUTTON_BIT;
+        }
+        Some(state)
+    }
+
+    pub(super) fn initial_dualsense_state(&mut self, id: u16) -> Option<Event> {
+        self.initial_pad_state(id, true)
+    }
+
+    pub(super) fn initial_usb_state(&mut self, id: u16) -> Option<Event> {
+        self.initial_pad_state(id, false)
+    }
+
+    pub(super) fn initial_vhf_state(&mut self, id: u16) -> Option<Event> {
+        let apply_grips = !self.preserves_native_paddles(id);
+        self.initial_pad_state(id, apply_grips)
+    }
+
     /// Applies any USB/IP pads whose background attachment finished since the last tick.
     pub(super) fn finish_attaches(&mut self) -> Result<()> {
         use butterpollo_input_policy::input_policy::{
             USBIP_DUALSENSE, USBIP_SWITCH2, VHF_DUALSENSE,
         };
-        let completed: Vec<_> = self.attaches.lock().unwrap().drain(..).collect();
+        if !self
+            .attach_pending
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return Ok(());
+        }
+        let completed: Vec<_> = {
+            let mut queue = self.attaches.lock().unwrap();
+            self.attach_pending
+                .store(false, std::sync::atomic::Ordering::Release);
+            queue.drain(..).collect()
+        };
         let mut forced_error = None;
         for item in completed {
             let current = self.attaching.get(&(item.kind, item.id)).copied();
@@ -131,6 +242,7 @@ impl Gamepads {
                 continue;
             }
             self.attaching.remove(&(item.kind, item.id));
+            self.attach_cancels.remove(&(item.kind, item.id));
             let id = item.id;
             match item.outcome {
                 AttachOutcome::SteamNotRunning => {
@@ -149,7 +261,12 @@ impl Gamepads {
                     );
                     self.retire_vhf_for_usbip(id);
                     self.forget_steam_fallback(id);
-                    self.decks.insert(id, deck);
+                    if let Some(state) = self.initial_usb_state(id) {
+                        deck.apply(&state);
+                    }
+                    if let Some(old) = self.decks.insert(id, deck) {
+                        self.detach_usb_pad(id, old);
+                    }
                     self.queue_motion_request(id);
                 }
                 AttachOutcome::Deck(Err(error)) => {
@@ -165,7 +282,12 @@ impl Gamepads {
                     );
                     self.retire_vhf_for_usbip(id);
                     self.forget_steam_fallback(id);
-                    self.switch2s.insert(id, pad);
+                    if let Some(state) = self.initial_usb_state(id) {
+                        pad.apply(&state);
+                    }
+                    if let Some(old) = self.switch2s.insert(id, pad) {
+                        self.detach_usb_pad(id, old);
+                    }
                     self.queue_motion_request(id);
                 }
                 AttachOutcome::Switch2(Err(error)) => {
@@ -183,6 +305,7 @@ impl Gamepads {
                     );
                     self.warnings.set("input_switch2", format!("Switch 2 Pro Controller unavailable ({error:#}); {instead}. Install usbip-win2 on the host and check that it works, then reconnect."));
                     if forced {
+                        self.states.remove(&id);
                         forced_error.get_or_insert(error);
                     }
                 }
@@ -195,7 +318,12 @@ impl Gamepads {
                     if let Some(wake) = &self.wake {
                         pad.set_wake(std::sync::Arc::clone(wake));
                     }
-                    self.dualsenses.insert(id, pad);
+                    if let Some(state) = self.initial_dualsense_state(id) {
+                        pad.apply(&state);
+                    }
+                    if let Some(old) = self.dualsenses.insert(id, pad) {
+                        self.detach_usb_pad(id, old);
+                    }
                     self.queue_motion_request(id);
                     self.warnings.clear("input_dualsense");
                     tracing::info!(
@@ -208,6 +336,7 @@ impl Gamepads {
                     self.dualsense_failed.insert(id);
                     self.warnings.set("input_dualsense", format!("DualSense waveform haptics unavailable ({error:#}). Install usbip-win2 on the host and reconnect. Automatic controller selection keeps ordinary rumble and adaptive triggers through the VHF driver."));
                     if forced {
+                        self.states.remove(&id);
                         forced_error.get_or_insert(error);
                     }
                 }
@@ -221,7 +350,7 @@ impl Gamepads {
     /// whether controller `id` is one.
     pub(super) fn ensure_deck(&mut self, id: u16) -> Result<bool> {
         use butterpollo_input_policy::input_policy::{
-            CTYPE_STEAM, DeckPad, USBIP_DUALSENSE, USBIP_SWITCH2, VIGEM_X360,
+            DeckPad, USBIP_DUALSENSE, USBIP_SWITCH2, VIGEM_X360, wants_steam_deck,
         };
         // A pad chosen by name is the one every client gets.
         if matches!(
@@ -238,12 +367,12 @@ impl Gamepads {
             self.deck_failed.insert(id);
             return Ok(false);
         }
-        let steam = self
-            .arrivals
-            .get(&id)
-            .is_some_and(|(kind, _)| *kind == CTYPE_STEAM);
-        if (mode == DeckPad::Auto && !steam)
-            || self.deck_failed.contains(&id)
+        if !wants_steam_deck(
+            self.profile,
+            mode,
+            self.arrivals.get(&id).copied(),
+            self.identities.get(&id).copied(),
+        ) || self.deck_failed.contains(&id)
             || self.switch2s.contains_key(&id)
             || self.attaching.contains_key(&(AttachKind::Switch2, id))
             || self.attaching.contains_key(&(AttachKind::Deck, id))
@@ -254,7 +383,7 @@ impl Gamepads {
         #[cfg(test)]
         if let Some(hook) = &self.test_attach_hook {
             let hook = std::sync::Arc::clone(hook);
-            if let Err(error) = self.spawn_attach(AttachKind::Deck, id, move || {
+            if let Err(error) = self.spawn_attach(AttachKind::Deck, id, move |_cancel| {
                 AttachOutcome::Deck(
                     hook(AttachKind::Deck, id)
                         .and_then(|()| anyhow::bail!("simulated Deck attach hook")),
@@ -272,9 +401,19 @@ impl Gamepads {
             self.deck_failed.insert(id);
             return Ok(false);
         };
-        if let Err(error) = self.spawn_attach(AttachKind::Deck, id, move || {
+        if let Err(error) = self.spawn_attach(AttachKind::Deck, id, move |cancel| {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return AttachOutcome::Deck(Err(anyhow::anyhow!(
+                    "Steam Deck USB attachment cancelled"
+                )));
+            }
             if mode == DeckPad::Auto && !steam_deck_pad::steam_running() {
                 return AttachOutcome::SteamNotRunning;
+            }
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return AttachOutcome::Deck(Err(anyhow::anyhow!(
+                    "Steam Deck USB attachment cancelled"
+                )));
             }
             AttachOutcome::Deck(
                 Slot::reserve().and_then(|slot| steam_deck_pad::DeckPad::plug(&exe, slot)),
@@ -308,11 +447,21 @@ impl Gamepads {
         if self.attaching.contains_key(&(AttachKind::Switch2, id)) {
             return Ok(forced);
         }
+        // Switch 2 Pro takes precedence over any Deck/DualSense USB/IP pad or
+        // in-flight attach on the same slot so two USB/IP pads never coexist.
+        self.cancel_attach(AttachKind::Deck, id);
+        self.cancel_attach(AttachKind::DualSense, id);
+        if let Some(pad) = self.decks.remove(&id) {
+            self.detach_usb_pad(id, pad);
+        }
+        if let Some(pad) = self.dualsenses.remove(&id) {
+            self.detach_usb_pad(id, pad);
+        }
         self.wait_detach_before_plug(id);
         #[cfg(test)]
         if let Some(hook) = &self.test_attach_hook {
             let hook = std::sync::Arc::clone(hook);
-            if let Err(error) = self.spawn_attach(AttachKind::Switch2, id, move || {
+            if let Err(error) = self.spawn_attach(AttachKind::Switch2, id, move |_cancel| {
                 AttachOutcome::Switch2(
                     hook(AttachKind::Switch2, id)
                         .and_then(|()| anyhow::bail!("simulated Switch2 attach hook")),
@@ -344,7 +493,12 @@ impl Gamepads {
             }
             return Ok(false);
         };
-        if let Err(error) = self.spawn_attach(AttachKind::Switch2, id, move || {
+        if let Err(error) = self.spawn_attach(AttachKind::Switch2, id, move |cancel| {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return AttachOutcome::Switch2(Err(anyhow::anyhow!(
+                    "Switch 2 Pro Controller USB attachment cancelled"
+                )));
+            }
             AttachOutcome::Switch2(
                 Slot::reserve().and_then(|slot| switch2_pad::Switch2Pad::plug(&exe, slot)),
             )
@@ -357,14 +511,20 @@ impl Gamepads {
         Ok(forced)
     }
     /// Whether Steam was running when controller `id` connected, for the policy's choice of
-    /// pad. Asked once per connection, and only for on-screen Steam Controller controls under
-    /// Automatic, in an app started through Steam, on a driver that has the Steam Controller,
-    /// so the host's processes are not listed for every pad.
+    /// pad. Asked once per connection, and only under Automatic on a driver that has the Steam
+    /// Controller profile, for either a physical Steam Controller (2026) or on-screen Steam
+    /// Controller controls in an app started through Steam, so the host's processes are not
+    /// listed for every pad.
     fn steam_at_arrival(&mut self, id: u16, kind: u8, capabilities: u16) -> bool {
+        use butterpollo_input_policy::input_policy::{
+            is_physical_steam_controller, steam_controls,
+        };
+        let physical =
+            is_physical_steam_controller(kind, capabilities, self.identities.get(&id).copied());
+        let osc = self.policy.steam_app && steam_controls(kind, capabilities);
         if self.profile != 0
-            || !self.policy.steam_app
             || self.available & (1 << (VHF_STEAM_CONTROLLER - 1)) == 0
-            || !butterpollo_input_policy::input_policy::steam_controls(kind, capabilities)
+            || (!physical && !osc)
         {
             return false;
         }
@@ -372,9 +532,9 @@ impl Gamepads {
         *self.steam_at_arrival.entry(id).or_insert_with(running)
     }
     /// Once controller `id`'s arrival has its pad (`profile`; a USB/IP DualSense counts as the
-    /// DualSense): warns when its on-screen Steam Controller controls got another pad than the
-    /// Steam Controller in an app started through Steam, and clears the warning once no
-    /// controller is left so. Logs why, once per arrival.
+    /// DualSense): warns when a physical Steam Controller (2026), or on-screen Steam Controller
+    /// controls in an app started through Steam, got another pad than the Steam Controller, and
+    /// clears the warning once no controller is left so. Logs why, once per arrival.
     pub(super) fn note_steam_controls(
         &mut self,
         id: u16,
@@ -382,23 +542,31 @@ impl Gamepads {
         capabilities: u16,
         profile: u16,
     ) {
-        let fallback = steam_controls_fallback(
+        let identity = self.identities.get(&id).copied();
+        let fallback = steam_controller_fallback(
             self.profile,
             kind,
             capabilities,
+            identity,
             self.policy.steam_app,
             self.available,
             profile,
         );
         if let Some(warning) = fallback {
+            let physical = butterpollo_input_policy::input_policy::is_physical_steam_controller(
+                kind,
+                capabilities,
+                identity,
+            );
             tracing::info!(
                 controller = id,
+                physical_steam_controller = physical,
                 driver_has_steam_controller =
                     self.available & (1 << (VHF_STEAM_CONTROLLER - 1)) != 0,
                 // Asked only when the driver has the Steam Controller.
                 steam_running = ?self.steam_at_arrival.get(&id),
                 profile = profile_name(profile),
-                "on-screen Steam Controller controls got no Steam Controller"
+                "Steam Controller fell back to another virtual pad"
             );
             self.steam_fallbacks.insert(id);
             self.warnings.set("input_steam_controls", warning);
@@ -433,7 +601,28 @@ impl Gamepads {
             .filter(|id| *id < 16)
             .fold(0, |mask, id| mask | (1 << id))
     }
+    /// Controller slots with an attached Xbox One or Series pad, including under Automatic.
+    pub(in crate::input) fn vhf_xbox_pads(&self) -> u16 {
+        use butterpollo_input_policy::input_policy::{VHF_XBOX_ONE, VHF_XBOX_SERIES};
+        self.profiles
+            .iter()
+            .filter(|(id, profile)| {
+                **id < 16 && matches!(**profile, VHF_XBOX_ONE | VHF_XBOX_SERIES)
+            })
+            .fold(0, |mask, (&id, _)| mask | (1 << id))
+    }
     pub(super) fn ensure(&mut self, id: u16) -> Result<()> {
+        self.ensure_inner(id, false)
+    }
+
+    /// Like [`Self::ensure`], but when an already-plugged VHF pad is replaced with a different
+    /// profile (for example a Joy-Con combining/uncombining), immediately seeds the replacement
+    /// pad with any currently held controller state so held buttons and sticks are not lost.
+    pub(super) fn ensure_and_seed(&mut self, id: u16) -> Result<()> {
+        self.ensure_inner(id, true)
+    }
+
+    fn ensure_inner(&mut self, id: u16, seed_replaced: bool) -> Result<()> {
         if id >= 16 {
             bail!("controller ID out of range");
         }
@@ -445,17 +634,27 @@ impl Gamepads {
         let steam = self.steam_at_arrival(id, kind, capabilities);
         let profile = self
             .policy
-            .controller_profile(self.profile, kind, capabilities, self.available, steam)
+            .controller_profile_for(
+                self.profile,
+                kind,
+                capabilities,
+                self.identities.get(&id).copied(),
+                self.available,
+                steam,
+            )
             .ok_or_else(|| anyhow::anyhow!("gamepad driver has no supported controller profile"))?;
+        let mut replaced = false;
         if let Some(global) = self.active.get(&id).copied() {
             if self.profiles.get(&id) == Some(&profile) {
                 return Ok(());
             }
+            replaced = true;
             // Some clients send arrival capabilities after their first state.
+            self.backend.unplug(u32::from(global))?;
             let old_profile = self.profiles.remove(&id);
             self.log_and_reset_slot_feedback(id, global, old_profile);
-            self.backend.unplug(u32::from(global))?;
             self.active.remove(&id);
+            self.last_submitted_state.remove(&id);
             self.recreated_at.remove(&id);
             self.dropped.remove(&id);
             self.last_feedback.remove(&id);
@@ -463,9 +662,7 @@ impl Gamepads {
             self.pointers.retain(|(pad, _), _| u16::from(*pad) != id);
             SLOTS.lock().unwrap()[global as usize] = false;
         }
-        if let Some(error) = reclaim_until_lost(&mut SLOTS.lock().unwrap(), |global| {
-            self.backend.unplug(global)
-        }) {
+        if let Some(error) = reclaim_until_lost(&SLOTS, |global| self.backend.unplug(global)) {
             return Err(error);
         }
         let every_slot = self.backend.every_slot_differs();
@@ -502,6 +699,18 @@ impl Gamepads {
                 "virtual Steam Controller connected: never start a controller firmware update from Steam while streaming, it would target the virtual controller, not the real one"
             );
             self.send_steam_attributes(id);
+        }
+        if replaced
+            && seed_replaced
+            && let Some(Event::Controller {
+                buttons,
+                left_trigger,
+                right_trigger,
+                sticks,
+                ..
+            }) = self.initial_vhf_state(id)
+        {
+            self.submit_state(id, buttons, left_trigger, right_trigger, &sticks)?;
         }
         Ok(())
     }
@@ -587,9 +796,14 @@ impl Gamepads {
         }
         let (kind, caps) = self.arrivals.get(&id).copied().unwrap_or_default();
         let steam = self.steam_at_arrival(id, kind, caps);
-        let selected =
-            self.policy
-                .controller_profile(self.profile, kind, caps, self.available, steam);
+        let selected = self.policy.controller_profile_for(
+            self.profile,
+            kind,
+            caps,
+            self.identities.get(&id).copied(),
+            self.available,
+            steam,
+        );
         if !forced && (!wants_usb_dualsense(kind, caps) || selected != Some(VHF_DUALSENSE)) {
             return Ok(false);
         }
@@ -599,7 +813,7 @@ impl Gamepads {
         #[cfg(test)]
         if let Some(hook) = &self.test_attach_hook {
             let hook = std::sync::Arc::clone(hook);
-            if let Err(error) = self.spawn_attach(AttachKind::DualSense, id, move || {
+            if let Err(error) = self.spawn_attach(AttachKind::DualSense, id, move |_cancel| {
                 AttachOutcome::DualSense(
                     hook(AttachKind::DualSense, id)
                         .and_then(|()| anyhow::bail!("simulated DualSense attach hook")),
@@ -621,11 +835,15 @@ impl Gamepads {
             }
             return Ok(false);
         };
-        let gain = self.policy.dualsense_haptics_gain;
         let audio_wake = self.wake.clone();
-        if let Err(error) = self.spawn_attach(AttachKind::DualSense, id, move || {
+        if let Err(error) = self.spawn_attach(AttachKind::DualSense, id, move |cancel| {
+            if cancel.load(std::sync::atomic::Ordering::Acquire) {
+                return AttachOutcome::DualSense(Err(anyhow::anyhow!(
+                    "DualSense USB attachment cancelled"
+                )));
+            }
             AttachOutcome::DualSense(Slot::reserve().and_then(|slot| {
-                dualsense_pad::DualSensePad::plug(&exe, slot, id, caps, gain, audio_wake)
+                dualsense_pad::DualSensePad::plug(&exe, slot, id, caps, audio_wake, &cancel)
             }))
         }) {
             self.dualsense_failed.insert(id);
@@ -646,6 +864,8 @@ pub(super) fn profile_name(profile: u16) -> &'static str {
         5 => "vhf_ds4",
         6 => "vhf_ds5",
         7 => "vhf_switch",
+        butterpollo_input_policy::input_policy::VHF_SWITCH_JOYCON_LEFT => "vhf_joycon_left",
+        butterpollo_input_policy::input_policy::VHF_SWITCH_JOYCON_RIGHT => "vhf_joycon_right",
         VHF_STEAM_CONTROLLER => "vhf_steam",
         butterpollo_input_policy::input_policy::USBIP_SWITCH2 => "usbip_switch2",
         _ => "vhf",
@@ -660,8 +880,16 @@ pub(super) fn switch_fallback(
     capabilities: u16,
     profile: u16,
 ) -> Option<String> {
-    use butterpollo_input_policy::input_policy::{VHF_DS4, VHF_DUALSENSE, VHF_SWITCH};
-    if configured != 0 || kind != 3 || profile == VHF_SWITCH {
+    use butterpollo_input_policy::input_policy::{
+        VHF_DS4, VHF_DUALSENSE, VHF_SWITCH, VHF_SWITCH_JOYCON_LEFT, VHF_SWITCH_JOYCON_RIGHT,
+    };
+    if configured != 0
+        || kind != 3
+        || matches!(
+            profile,
+            VHF_SWITCH | VHF_SWITCH_JOYCON_LEFT | VHF_SWITCH_JOYCON_RIGHT
+        )
+    {
         return None;
     }
     let pad = match profile {
@@ -681,10 +909,49 @@ pub(super) fn switch_fallback(
     ))
 }
 
-/// The session warning for a controller carrying on-screen Steam Controller controls that
-/// automatic selection gave another pad (`profile`) although the stream's app starts through
-/// Steam (`steam_app`): the driver has no Steam Controller, or Steam was not running when the
-/// controller connected. Any other app keeps its Xbox-type pad without a word.
+/// The session warning for a physical Steam Controller (2026), or a controller carrying
+/// on-screen Steam Controller controls in an app started through Steam (`steam_app`), that
+/// automatic selection gave another pad (`profile`): the driver has no Steam Controller, or
+/// Steam was not running when the controller connected.
+pub(super) fn steam_controller_fallback(
+    configured: u16,
+    kind: u8,
+    capabilities: u16,
+    identity: Option<(u16, u16)>,
+    steam_app: bool,
+    available: u32,
+    profile: u16,
+) -> Option<String> {
+    use butterpollo_input_policy::input_policy::{
+        VHF_DS4, VHF_DUALSENSE, is_physical_steam_controller, steam_controls,
+    };
+    let physical = is_physical_steam_controller(kind, capabilities, identity);
+    let osc = steam_app && steam_controls(kind, capabilities);
+    if configured != 0 || profile == VHF_STEAM_CONTROLLER || (!physical && !osc) {
+        return None;
+    }
+    let pad = match profile {
+        VHF_DUALSENSE => "a DualSense, which has a touchpad but no back buttons or grips",
+        VHF_DS4 => "a DualShock 4, which has a touchpad but no back buttons or grips",
+        _ => "an Xbox controller, on which the trackpads, back buttons and grip touch do nothing",
+    };
+    let subject = if physical {
+        "the Steam Controller"
+    } else {
+        "the controller with the on-screen Steam Controller controls"
+    };
+    Some(if available & (1 << (VHF_STEAM_CONTROLLER - 1)) == 0 {
+        format!(
+            "Steam Controller unavailable: the gamepad driver has no Steam Controller profile, so {subject} plays as {pad}. Run Rubylight setup again to update the gamepad driver, then reconnect."
+        )
+    } else {
+        format!(
+            "Steam Controller unavailable: Steam was not running when {subject} connected, so it plays as {pad}. Start Steam, then reconnect."
+        )
+    })
+}
+
+#[cfg(test)]
 pub(super) fn steam_controls_fallback(
     configured: u16,
     kind: u8,
@@ -693,26 +960,13 @@ pub(super) fn steam_controls_fallback(
     available: u32,
     profile: u16,
 ) -> Option<String> {
-    use butterpollo_input_policy::input_policy::{VHF_DS4, VHF_DUALSENSE, steam_controls};
-    if configured != 0
-        || !steam_app
-        || profile == VHF_STEAM_CONTROLLER
-        || !steam_controls(kind, capabilities)
-    {
-        return None;
-    }
-    let pad = match profile {
-        VHF_DUALSENSE => "a DualSense, which has a touchpad but no back buttons or grips",
-        VHF_DS4 => "a DualShock 4, which has a touchpad but no back buttons or grips",
-        _ => "an Xbox controller, on which the trackpads, back buttons and grip touch do nothing",
-    };
-    Some(if available & (1 << (VHF_STEAM_CONTROLLER - 1)) == 0 {
-        format!(
-            "Steam Controller unavailable: the gamepad driver has no Steam Controller profile, so the controller with the on-screen Steam Controller controls plays as {pad}. Run Rubylight setup again to update the gamepad driver, then reconnect."
-        )
-    } else {
-        format!(
-            "Steam Controller unavailable: Steam was not running when the controller with the on-screen Steam Controller controls connected, so it plays as {pad}. Start Steam, then reconnect."
-        )
-    })
+    steam_controller_fallback(
+        configured,
+        kind,
+        capabilities,
+        None,
+        steam_app,
+        available,
+        profile,
+    )
 }

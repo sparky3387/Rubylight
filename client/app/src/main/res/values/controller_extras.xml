@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">Step-based controller mouse</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">In controller mouse mode, hold X to nudge the cursor in fixed pixel steps for tiny UI targets. Press Y to cycle step size (1-128 px).</string>
-    <string name="stream_mouse_step">Mouse step: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">Send system keys</string>
     <string name="title_checkbox_back_as_meta">Keyboard Back sends Windows key</string>
     <string name="summary_checkbox_back_as_meta">Map a physical keyboard\'s Back key to the Windows key instead of Esc. Android\'s Back gesture and Control Center hotkey still work.</string>

@@ -1,6 +1,38 @@
 use super::*;
 
 #[test]
+fn a_full_encoder_waiting_on_its_input_is_not_a_failed_encoder() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut timer = StallTimer::new(start);
+    assert!(!timer.expired(at(249), 0, || panic!("no fence read on the normal path")));
+    // #267: both conversion fences still trailed their input values when the
+    // first 250 ms expired. A late conversion needs time to encode afterwards.
+    for ms in [250, 327, 491] {
+        assert!(!timer.expired(at(ms), 0, || true));
+    }
+    assert!(!timer.expired(at(492), 0, || false));
+    assert!(!timer.expired(at(740), 0, || false));
+    assert!(timer.expired(at(741), 0, || false));
+}
+
+#[test]
+fn a_stuck_input_is_bounded_and_ready_inputs_keep_the_usual_backoff() {
+    let start = Instant::now();
+    for attempt in [0, 1, 2, 3, u32::MAX] {
+        let deadline = start + crate::stream_policy::encoder_stall_limit(attempt);
+        let mut ready = StallTimer::new(start);
+        assert!(!ready.expired(deadline - Duration::from_nanos(1), attempt, || false));
+        assert!(ready.expired(deadline, attempt, || false));
+        let mut blocked = StallTimer::new(start);
+        for ms in (0..2000).step_by(5) {
+            assert!(!blocked.expired(start + Duration::from_millis(ms), attempt, || true));
+        }
+        assert!(blocked.expired(start + Duration::from_secs(2), attempt, || true));
+    }
+}
+
+#[test]
 fn a_blocking_query_is_skipped_within_its_timeout_of_the_claim() {
     let now = Instant::now();
     assert!(query_fits(now, now + QUERY_TIMEOUT));
@@ -243,8 +275,7 @@ fn startup_can_prime_a_driver_that_needs_four_inputs() {
 fn preanalysis_keeps_its_lookahead_even_if_output_temporarily_drains() {
     for depth in 1..AMF_SURFACE_LIMIT {
         let mut queue = AmfBacklog::new(Some(depth));
-        assert!(queue.limit() > depth);
-        assert!(queue.limit() <= AMF_SURFACE_LIMIT);
+        assert_eq!(queue.limit(), (depth + 1).clamp(4, AMF_SURFACE_LIMIT));
         for _ in 0..=depth {
             queue.submitted();
         }
@@ -367,9 +398,149 @@ fn output_thread_tightens_timed_overlap_while_keeping_depth_one_latency() {
 }
 
 #[test]
+fn bitrate_increases_coalesce_below_five_percent_until_the_interval_elapses() {
+    let applied = 20_000;
+    assert!(bitrate_increase_due(applied, applied, Duration::ZERO));
+    assert!(
+        bitrate_increase_due(applied, 19_999, Duration::ZERO),
+        "decreases apply at once"
+    );
+    assert!(!bitrate_increase_due(applied, 20_001, Duration::ZERO));
+    assert!(!bitrate_increase_due(
+        applied,
+        20_999,
+        Duration::from_millis(249)
+    ));
+    assert!(
+        bitrate_increase_due(applied, 21_000, Duration::ZERO),
+        "exactly 5% is due"
+    );
+    assert!(bitrate_increase_due(
+        applied,
+        20_001,
+        Duration::from_millis(250)
+    ));
+    assert!(bitrate_increase_due(applied, 40_000, Duration::ZERO));
+    assert!(bitrate_increase_due(0, 1, Duration::ZERO));
+}
+
+#[test]
+fn resetting_decreases_coalesce_below_twenty_percent_until_the_interval_elapses() {
+    let applied = 20_000;
+    assert!(bitrate_decrease_due(applied, applied, Duration::ZERO, true));
+    assert!(!bitrate_decrease_due(applied, 19_000, Duration::ZERO, true));
+    assert!(!bitrate_decrease_due(
+        applied,
+        19_000,
+        Duration::from_millis(249),
+        true
+    ));
+    assert!(
+        bitrate_decrease_due(applied, 16_000, Duration::ZERO, true),
+        "exactly 20% is due"
+    );
+    assert!(bitrate_decrease_due(
+        applied,
+        19_000,
+        Duration::from_millis(250),
+        true
+    ));
+    assert!(bitrate_decrease_due(applied, 15_000, Duration::ZERO, true));
+    // In-place (dynamic bitrate) decreases never wait for the interval.
+    assert!(bitrate_decrease_due(applied, 19_999, Duration::ZERO, false));
+    assert!(bitrate_decrease_due(0, 0, Duration::ZERO, true));
+}
+
+#[test]
 fn repeat_frames_defer_while_encoder_is_busy_unless_recovering() {
-    assert!(defer_repeat_for_busy_encoder(true, false, true));
-    assert!(!defer_repeat_for_busy_encoder(true, true, true));
-    assert!(!defer_repeat_for_busy_encoder(true, false, false));
-    assert!(!defer_repeat_for_busy_encoder(false, false, true));
+    let age = Duration::from_millis(5);
+    assert!(defer_repeat_for_busy_encoder(false, 1, 2, age));
+    assert!(!defer_repeat_for_busy_encoder(true, 1, 2, age));
+    assert!(!defer_repeat_for_busy_encoder(false, 1, 1, age));
+}
+
+#[test]
+fn a_still_desktop_cannot_keep_a_stalled_encoder_out_of_recovery() {
+    let limit = crate::stream_policy::encoder_stall_limit(0);
+    let mut encoding = 1;
+    for since_submit in [limit - Duration::from_nanos(1), limit] {
+        if !defer_repeat_for_busy_encoder(false, encoding, DEFAULT_LIMIT, since_submit) {
+            encoding += 1;
+        }
+        assert_eq!(encoding, if since_submit < limit { 1 } else { 2 });
+    }
+    // The following tick must reach backpressure immediately, even though
+    // the repeat just reset the submission clock.
+    assert!(!defer_repeat_for_busy_encoder(
+        false,
+        encoding,
+        DEFAULT_LIMIT,
+        Duration::ZERO
+    ));
+    assert_eq!(
+        backpressure(encoding, 0, DEFAULT_LIMIT),
+        Backpressure::Encoder
+    );
+}
+
+#[test]
+fn preanalysis_lookahead_four_to_seven_primes_without_startup_starvation() {
+    for depth in 4..AMF_SURFACE_LIMIT {
+        let mut queue = AmfBacklog::new(Some(depth));
+        assert_eq!(queue.limit(), depth + 1);
+        for pending in 0..=depth {
+            assert_eq!(
+                backpressure(pending, 0, queue.limit()),
+                Backpressure::None,
+                "depth {depth} starved at pending {pending}"
+            );
+            queue.submitted();
+        }
+        assert_eq!(
+            backpressure(depth + 1, 0, queue.limit()),
+            Backpressure::Encoder
+        );
+        complete(&mut queue);
+        assert_eq!(queue.limit(), depth + 1);
+    }
+}
+
+#[test]
+fn fast_loading_frame_service_time_decays_out_of_rolling_window() {
+    let now = Instant::now();
+    let mut queue = AmfBacklog::new(Some(0)).with_output_thread(true);
+    // Steady 5 ms encode, 1 ms prep -> 3.5 ms overlap lead.
+    queue.submitted_at(now);
+    queue.completed(now, Duration::from_millis(5), Duration::from_millis(1));
+    assert_eq!(queue.overlap_lead, Some(Duration::from_micros(3_500)));
+
+    // A single 0.5 ms black/loading frame collapses overlap_lead to 0 temporarily.
+    queue.submitted_at(now);
+    queue.completed(now, Duration::from_micros(500), Duration::from_millis(1));
+    assert_eq!(queue.overlap_lead, Some(Duration::ZERO));
+    assert_eq!(queue.admission_limit(now), 2);
+
+    // One slow spike does not move the window min.
+    queue.submitted_at(now);
+    queue.completed(now, Duration::from_millis(15), Duration::from_millis(1));
+    assert_eq!(queue.overlap_lead, Some(Duration::ZERO));
+
+    // Once SERVICE_WINDOW steady 5 ms frames complete, the loading frame ages out
+    // and timed overlap recovers instead of double-queuing for the whole session.
+    for i in 0..SERVICE_WINDOW {
+        let t = now + Duration::from_millis(16 * (i as u64 + 1));
+        queue.submitted_at(t);
+        queue.completed(t, Duration::from_millis(5), Duration::from_millis(1));
+    }
+    assert_eq!(queue.overlap_lead, Some(Duration::from_micros(3_500)));
+    let probe_at = now + Duration::from_secs(2);
+    queue.submitted_at(probe_at);
+    assert_eq!(
+        queue.admission_limit(probe_at + Duration::from_millis(2)),
+        1
+    );
+    assert_eq!(
+        queue.admission_limit(probe_at + Duration::from_millis(4)),
+        2
+    );
 }

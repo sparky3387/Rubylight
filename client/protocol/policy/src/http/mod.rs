@@ -9,10 +9,10 @@ mod device_approval;
 mod files_types;
 mod folders_types;
 mod launch_types;
+mod library_json;
 mod luminance;
 mod native_types;
 mod network_path_types;
-mod neural;
 mod pc_power;
 mod remote_check_types;
 pub mod serverinfo;
@@ -20,54 +20,49 @@ mod session_guests;
 pub mod transfers;
 pub mod xml;
 
-pub use apps::{app_control, parse_app_list, App, AppControl, AppRole, LEGACY_ORDERING};
+pub use apps::{App, AppControl, AppRole, LEGACY_ORDERING, app_control, parse_app_list};
 pub use capabilities::{
-    parse_rubylight_version, Availability, Evidence, Family, Feature, HostCapabilities, Reason,
-    PERMISSION_CLIPBOARD_READ, PERMISSION_CLIPBOARD_SET, PERMISSION_CONTROLLER, PERMISSION_INPUT,
-    PERMISSION_LAUNCH, PERMISSION_LIST, PERMISSION_SERVER_COMMAND, PERMISSION_VIEW,
-    PYROWAVE_BANDWIDTH_PROBE_BYTES, PYROWAVE_CODEC_BITS,
+    Availability, Evidence, Family, Feature, HostCapabilities, PERMISSION_CLIPBOARD_READ,
+    PERMISSION_CLIPBOARD_SET, PERMISSION_CONTROLLER, PERMISSION_INPUT, PERMISSION_LAUNCH,
+    PERMISSION_LIST, PERMISSION_SERVER_COMMAND, PERMISSION_VIEW, PYROWAVE_BANDWIDTH_PROBE_BYTES,
+    PYROWAVE_CODEC_BITS, Reason, parse_rubylight_version,
 };
 pub use coop::{
     Coop, CoopEnd, CoopEndReason, CoopGame, CoopJoined, CoopPhase, CoopPlayer, CoopProblem,
     CoopSession, JoinRequest,
 };
 pub use device_approval::{
-    valid_pairing_pin, PairingApprove, PairingApproved, PairingDeny, PairingRequest,
-    PairingRequests, FEATURE_PAIRING_APPROVE,
+    FEATURE_PAIRING_APPROVE, PairingApprove, PairingApproved, PairingDeny, PairingRequest,
+    PairingRequests, valid_pairing_pin,
 };
-pub use files_types::{
-    FileError, FileList, FileRefusal, RemoteFile, TransferCancel, Uploaded,
-};
+pub use files_types::{FileError, FileList, FileRefusal, RemoteFile, TransferCancel, Uploaded};
 pub use folders_types::{
-    check_id, check_path, child_path, collision_name, file_name, has_part_suffix, parent_path,
-    EntryKind, FolderAccess, FolderEntries, FolderEntry, SharedFolder, MAX_FOLDER_DEPTH,
-    PART_SUFFIX,
+    EntryKind, FolderAccess, FolderEntries, FolderEntry, MAX_FOLDER_DEPTH, PART_SUFFIX,
+    SharedFolder, check_id, check_path, child_path, collision_name, file_name, has_part_suffix,
+    parent_path,
 };
 pub use launch_types::HostDisplay;
 pub use luminance::DisplayLuminance;
 pub use native_types::{
-    parse_added, session_held_by_other_device, session_is_active, session_is_suspended, AddedGame,
-    FilePermissions, GameExtra, MovedTo, NativeCapabilities, NativeLibrary, PlayingOn, StreamMove,
-    FEATURE_LIBRARY_ADD, FEATURE_LIBRARY_UNADDED, FEATURE_SESSION_CONTINUE_HERE, FEATURE_USB,
+    AddedGame, FEATURE_LIBRARY_ADD, FEATURE_LIBRARY_UNADDED, FEATURE_SESSION_CONTINUE_HERE,
+    FEATURE_USB, FilePermissions, GameExtra, MovedTo, NativeCapabilities, NativeLibrary, PlayingOn,
+    StreamMove, parse_added, session_held_by_other_device, session_is_active, session_is_suspended,
 };
-pub use network_path_types::{NetworkPath, MAX_NETWORK_PATH_BYTES};
-pub use neural::{
-    Neural, NeuralAction, NeuralJob, NeuralMode, NeuralPhase, NeuralSwitch, NeuralWhy, NeuralWrite,
-    FRAME_GENERATION,
-};
+pub use network_path_types::{MAX_NETWORK_PATH_BYTES, NetworkPath};
 pub use pc_power::{
-    host_words, update_arrived, HostUpdate, LateRefusal, PcPower, PcPowerOffer, PowerAvailability,
-    PowerRequest, FEATURE_RESTART, FEATURE_SHUTDOWN, FEATURE_UPDATE, POWER_TOKEN_REFRESH,
+    FEATURE_RESTART, FEATURE_SHUTDOWN, FEATURE_UPDATE, HostUpdate, LateRefusal,
+    POWER_TOKEN_REFRESH, PcPower, PcPowerOffer, PowerAvailability, PowerRequest, host_words,
+    update_arrived,
 };
 pub use remote_check_types::{
-    verification_problem, ConnectionTestStats, RemoteCheck, RemoteOutcome, REMOTE_CHECK_PROBES,
+    ConnectionTestStats, REMOTE_CHECK_PROBES, RemoteCheck, RemoteOutcome, verification_problem,
 };
-pub use serverinfo::{parse_version_quad, HostPlatform, ServerInfo};
+pub use serverinfo::{HostPlatform, ServerInfo, parse_version_quad};
 pub use session_guests::{
-    guest_ended, join_refused, GuestAction, GuestRequest, InviteCreate, InviteCreated,
-    SessionGuest, SessionGuests, EXPIRED, FEATURE_GUEST_INVITES, FEATURE_SESSION_GUESTS,
-    GAME_OVER, GUESTS_POLL_MS, GUEST_CONTROLLER, GUEST_KEYBOARD_MOUSE, GUEST_PERMISSIONS,
-    GUEST_VIEW, INVITED_JOINS_ONLY, KICKED, REVOKED,
+    EXPIRED, FEATURE_GUEST_INVITES, FEATURE_SESSION_GUESTS, GAME_OVER, GUEST_CONTROLLER,
+    GUEST_KEYBOARD_MOUSE, GUEST_PERMISSIONS, GUEST_VIEW, GUESTS_POLL_MS, GuestAction, GuestRequest,
+    INVITED_JOINS_ONLY, InviteCreate, InviteCreated, KICKED, REVOKED, SessionGuest, SessionGuests,
+    guest_ended, join_refused,
 };
 
 /// The Rubylight native API v1 wire types.
@@ -152,6 +147,19 @@ impl std::fmt::Display for LaunchUnanswered {
 impl std::error::Error for LaunchUnanswered {}
 
 impl Error {
+    /// A refreshed listing can revoke workspace access before we send the
+    /// attachment. Retire the client's private catalog just as for a POST refusal.
+    pub fn workspace_access_lost() -> Self {
+        use native_api::error::{ApiError, ErrorCode};
+        Self::Api {
+            status: 403,
+            error: Box::new(ApiError::new(
+                ErrorCode::PermissionRequired,
+                "This PC does not offer workstation workspaces.",
+            )),
+        }
+    }
+
     /// Whether this is a launch or resume the PC never answered ([`LaunchUnanswered`]).
     pub fn is_launch_unanswered(&self) -> bool {
         matches!(self, Error::Io(e) if e.get_ref().is_some_and(|inner| inner.is::<LaunchUnanswered>()))

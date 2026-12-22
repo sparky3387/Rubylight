@@ -550,11 +550,6 @@ public class AllGamesActivity extends NightjarActivity implements HostFeed.Liste
         if (searchBar != null) searchBar.open();
     }
 
-    /** All the filter's games again, and focus back on Search. */
-    void closeSearch() {
-        if (searchBar != null) searchBar.close();
-    }
-
     private boolean focusFirstMatch() {
         if (adapter.getItemCount() == 0) return false;
         focusCard(0, 0);
@@ -605,6 +600,9 @@ public class AllGamesActivity extends NightjarActivity implements HostFeed.Liste
 
     @Override
     protected void onDestroy() {
+        if (capsule != null) {
+            capsule.dismiss();
+        }
         if (sortSheet != null) {
             sortSheet.dismiss();
             sortSheet = null;
@@ -964,10 +962,5 @@ public class AllGamesActivity extends NightjarActivity implements HostFeed.Liste
     /** For tests: injects cached IGDB facts into the fact filter. */
     void putFactsForTest(java.util.Map<String, org.json.JSONObject> facts) {
         if (factFilter != null) factFilter.putFactsForTest(facts);
-    }
-
-    /** For tests: returns the active filter popover if open. */
-    GlassFilterPopover activePopoverForTest() {
-        return activePopover;
     }
 }

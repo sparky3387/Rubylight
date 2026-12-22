@@ -395,6 +395,13 @@ final class GameRecoveryTestSupport {
 
     static void cleanupRecovery(Game game) {
         ReflectionHelpers.callInstanceMethod(game.streamRecovery, "cancelAutomaticRecovery");
+        // The replacement activity is intercepted in these tests. Detach the
+        // connecting screen here so its pending artwork cannot animate in the
+        // next test's looper while Robolectric rebuilds the application.
+        if (game.spinner != null) {
+            game.spinner.dismiss();
+            game.spinner = null;
+        }
         android.app.Dialog dialog = ReflectionHelpers.getField(game, "streamMenu");
         if (dialog != null) dialog.dismiss();
         com.limelight.utils.SpinnerDialog.closeDialogs(game);

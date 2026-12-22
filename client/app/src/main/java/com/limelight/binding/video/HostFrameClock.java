@@ -6,6 +6,8 @@ import java.util.Locale;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Shows each decoded frame at the host's frame time plus a small delay that covers recent jitter
@@ -114,6 +116,11 @@ final class HostFrameClock {
     private volatile boolean trackingRate;
     private volatile long lastHoldUs = -1;
     private volatile long lastLatencyUs = -1;
+    private final AtomicLong totalHoldUs = new AtomicLong();
+    private final AtomicLong heldFrames = new AtomicLong();
+    private volatile long summaryFrames;
+    private volatile long summaryLate;
+    private volatile double summaryAvgHoldMs;
 
     HostFrameClock() {
         this(NATIVE, PROBE_INTERVAL_MS);
@@ -145,11 +152,17 @@ final class HostFrameClock {
      * it, while on a fixed vsync grid ([presentOnGrid]) every frame keeps the percentile delay.
      */
     void start(float maxRefreshHz, boolean schedule, boolean probe, boolean trackRate, boolean adaptive) {
+        totalHoldUs.set(0);
+        heldFrames.set(0);
+        summaryFrames = 0;
+        summaryLate = 0;
+        summaryAvgHoldMs = 0;
         if (!schedule && !probe && !trackRate) return;
         int minIntervalUs = maxRefreshHz > 0 ? (int) (1_000_000f / maxRefreshHz) : 0;
         scheduling = schedule;
-        trackingRate = trackRate;
         bridge.start(minIntervalUs, adaptive);
+        resetContentRateCache();
+        trackingRate = trackRate;
         started = true;
         clear();
         if (!probe) return;
@@ -174,12 +187,22 @@ final class HostFrameClock {
             }
             prober = null;
         }
+        if (started && scheduling) {
+            long[] snap = new long[3];
+            if (bridge.stats(snap) && snap[0] > 0) {
+                summaryFrames = snap[0];
+                summaryLate = snap[1];
+                long held = heldFrames.get();
+                summaryAvgHoldMs = held > 0 ? totalHoldUs.get() / (held * 1000.0) : 0.0;
+            }
+        }
         scheduling = false;
         trackingRate = false;
         if (started) {
             started = false;
             bridge.stop();
         }
+        resetContentRateCache();
     }
 
     /**
@@ -195,6 +218,13 @@ final class HostFrameClock {
     void reset() {
         clear();
         bridge.reset();
+        resetContentRateCache();
+    }
+
+    private void resetContentRateCache() {
+        int nextVer = contentRateVersion.incrementAndGet();
+        cachedContentRateMilliHz = 0;
+        cachedContentRateVersion = nextVer;
     }
 
     private synchronized void clear() {
@@ -203,9 +233,16 @@ final class HostFrameClock {
     }
 
     /** Remembers the host timestamp of the frame queued with the codec timestamp codecPtsUs. */
+    private final AtomicInteger contentRateVersion = new AtomicInteger();
+    private volatile int cachedContentRateVersion;
+    private volatile int cachedContentRateMilliHz;
+
     void onQueued(long codecPtsUs, long frameHostUs) {
         remember(codecPtsUs, frameHostUs);
-        if (trackingRate && frameHostUs >= 0) bridge.observe(frameHostUs);
+        if (trackingRate && frameHostUs >= 0) {
+            bridge.observe(frameHostUs);
+            contentRateVersion.incrementAndGet();
+        }
     }
 
     private synchronized void remember(long codecPtsUs, long frameHostUs) {
@@ -233,6 +270,10 @@ final class HostFrameClock {
         if (host < 0 || !bridge.schedule(host, readyNs, schedule)) return readyNs;
         lastHoldUs = schedule[1];
         lastLatencyUs = schedule[2];
+        if (schedule[1] >= 0) {
+            totalHoldUs.addAndGet(schedule[1]);
+            heldFrames.incrementAndGet();
+        }
         return schedule[0];
     }
 
@@ -270,6 +311,10 @@ final class HostFrameClock {
         out.lateByUs = grid[6];
         lastHoldUs = out.holdUs;
         lastLatencyUs = out.latencyUs;
+        if (out.holdUs >= 0) {
+            totalHoldUs.addAndGet(out.holdUs);
+            heldFrames.incrementAndGet();
+        }
         return true;
     }
 
@@ -279,7 +324,13 @@ final class HostFrameClock {
      * started with trackRate, or after it stopped. Fed by [onQueued].
      */
     int contentRateMilliHz() {
-        return trackingRate ? bridge.contentRate() : 0;
+        if (!trackingRate) return 0;
+        int ver = contentRateVersion.get();
+        if (ver != cachedContentRateVersion) {
+            cachedContentRateMilliHz = bridge.contentRate();
+            cachedContentRateVersion = ver;
+        }
+        return cachedContentRateMilliHz;
     }
 
     /** One overlay line, or null before the first scheduled frame. */
@@ -292,5 +343,23 @@ final class HostFrameClock {
             line.append(String.format(Locale.US, " | host to present (end to end) %.1f ms", lastLatencyUs / 1000.0));
         }
         return line.toString();
+    }
+
+    /** Compact summary for recent-stream problem reports, or null if no frames were scheduled. */
+    String summary() {
+        long frames = summaryFrames;
+        long late = summaryLate;
+        double avgHoldMs = summaryAvgHoldMs;
+        if (frames <= 0 && started && scheduling) {
+            long[] snap = new long[3];
+            if (bridge.stats(snap) && snap[0] > 0) {
+                frames = snap[0];
+                late = snap[1];
+                long held = heldFrames.get();
+                avgHoldMs = held > 0 ? totalHoldUs.get() / (held * 1000.0) : 0.0;
+            }
+        }
+        if (frames <= 0) return null;
+        return String.format(Locale.ROOT, "avg hold %.1f ms, late %d/%d", avgHoldMs, late, frames);
     }
 }

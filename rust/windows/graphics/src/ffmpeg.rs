@@ -253,11 +253,34 @@ impl Codec {
                 let packet = self.packet.cast::<u8>();
                 let data = *packet.add(PACKET_DATA).cast::<*const u8>();
                 let size = *packet.add(PACKET_SIZE).cast::<c_int>();
-                take(std::slice::from_raw_parts(data, size as usize));
+                let bytes = packet_bytes(self.name, data, size);
+                if let Ok(slice) = bytes {
+                    take(slice);
+                }
                 (self.ff.packet_unref)(self.packet);
+                bytes?;
             }
         }
     }
+}
+
+/// Borrows `AVPacket` payload bytes safely, rejecting negative sizes and non-empty null pointers.
+///
+/// # Safety
+/// When `size > 0` and `!data.is_null()`, `data` must point to at least `size as usize`
+/// readable bytes for lifetime `'a`.
+unsafe fn packet_bytes<'a>(name: &str, data: *const u8, size: c_int) -> Result<&'a [u8]> {
+    if size < 0 || (size > 0 && data.is_null()) {
+        bail!(
+            "{name} returned an invalid packet (size={size}, null={})",
+            data.is_null()
+        );
+    }
+    if size == 0 {
+        return Ok(&[]);
+    }
+    // SAFETY: caller guarantees `data` is valid for `size as usize` readable bytes.
+    Ok(unsafe { std::slice::from_raw_parts(data, size as usize) })
 }
 
 impl Drop for Codec {
@@ -419,10 +442,20 @@ impl Ac3Decoder {
         // decoded frame's fields are read at FFmpeg 8's offsets, `channels` planes of
         // `count` floats each.
         unsafe {
-            let code = (codec.ff.new_packet)(codec.packet, frame.len() as c_int);
+            let len: c_int = frame
+                .len()
+                .try_into()
+                .context("audio packet exceeds FFmpeg size limit")?;
+            let code = (codec.ff.new_packet)(codec.packet, len);
             codec.ff.check(code, "allocating a packet")?;
-            let data = *codec.packet.cast::<u8>().add(PACKET_DATA).cast::<*mut u8>();
-            std::ptr::copy_nonoverlapping(frame.as_ptr(), data, frame.len());
+            if !frame.is_empty() {
+                let data = *codec.packet.cast::<u8>().add(PACKET_DATA).cast::<*mut u8>();
+                if data.is_null() {
+                    (codec.ff.packet_unref)(codec.packet);
+                    bail!("FFmpeg allocated a null audio packet buffer");
+                }
+                std::ptr::copy_nonoverlapping(frame.as_ptr(), data, frame.len());
+            }
             let code = (codec.ff.send_packet)(codec.context, codec.packet);
             (codec.ff.packet_unref)(codec.packet);
             codec.ff.check(code, "decoder input")?;

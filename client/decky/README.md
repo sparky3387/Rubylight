@@ -17,7 +17,7 @@ A native SteamOS Quick Access Panel plugin for [Decky Loader](https://decky.xyz/
 
 ## Build
 
-Requires Node.js 18+ and npm:
+Requires Node.js 22.18+ or 23.6+ (for `npm test`) and npm:
 
 ```bash
 cd client/decky
@@ -44,6 +44,8 @@ sudo systemctl restart plugin_loader
 ```
 
 Open the Steam Quick Access menu (`...` button), open the Decky plug icon, and select **Nightjar**.
+
+In Gaming Mode, the plugin creates a Steam shortcut named **Nightjar (Decky)** on first launch so the stream opens in front of Steam. It updates that shortcut with your selected PC and game each time. If you rename or remove it, the plugin creates a new shortcut on the next launch.
 
 ## Development & Tests
 

@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">Mouse da controller a passi</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">In modalità mouse da controller, tieni premuto X per spostare il cursore a passi fissi in pixel su elementi piccoli. Premi Y per cambiare passo (1-128 px).</string>
-    <string name="stream_mouse_step">Passo del mouse: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">Invia i tasti di sistema</string>
     <string name="title_checkbox_back_as_meta">Indietro della tastiera invia il tasto Windows</string>
     <string name="summary_checkbox_back_as_meta">Mappa il tasto Indietro di una tastiera fisica sul tasto Windows invece di Esc. Il gesto Indietro di Android e la scorciatoia del Centro di controllo restano attivi.</string>

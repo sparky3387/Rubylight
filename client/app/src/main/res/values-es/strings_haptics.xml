@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">Mando</string>
     <string name="audio_haptics_target_both">Ambos</string>
     <string name="title_seekbar_audio_haptics_intensity">Intensidad de audio a háptica</string>
-    <string name="summary_seekbar_audio_haptics_intensity">Ajusta la intensidad de vibración del 10 % al 200 %.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">Ajusta la intensidad de vibración del 10 % al 200 %.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">Umbral de ruido de audio a háptica</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">Ignora el sonido de fondo suave por debajo de este umbral para que diálogos y ambiente no vibren.</string>
     <string name="stream_audio_haptics_menu">Audio a háptica</string>

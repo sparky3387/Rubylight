@@ -1,4 +1,4 @@
-//! Direct VideoToolbox hardware decode path for macOS: Annex-B to AVCC/HVCC/AV1 framing,
+//! Direct VideoToolbox hardware decode path for macOS and iOS: Annex-B to AVCC/HVCC/AV1 framing,
 //! parameter-set extraction, zero-reorder output queue (`depth <= 1`), pixel-format selection
 //! (4:2:0 and 4:4:4, 8-bit and 10-bit), and the `VTDecompressionSession` FFI bridge.
 //!
@@ -6,6 +6,8 @@
 //! VideoToolbox decoder without restarting the session.
 
 use std::sync::OnceLock;
+
+use crate::native_decode::{Codec, SeiMetadata, framing::nal_units, hdr};
 
 /// Environment switch to disable the direct VideoToolbox decode path (`=0`).
 pub const VT_DIRECT_ENV: &str = "NIGHTJAR_MACOS_VT_DIRECT";
@@ -55,19 +57,26 @@ pub const fn codec_for_format(format: u32) -> Option<VtCodec> {
 }
 
 /// Whether a stream may open the direct VideoToolbox decode path on macOS: enabled via
-/// [`vt_direct_enabled`], hardware decoding requested (`!software_only`), standard 4:2:0
-/// H.264/HEVC/AV1 (not PyroWave, not packed 4:4:4, not native 4:4:4).
+/// [`vt_direct_enabled`], hardware decoding requested (`!software_only`), and a format the
+/// [`select_pixel_format`] table covers — 4:2:0 or native 4:4:4, 8-bit or 10-bit
+/// H.264/HEVC/AV1. VideoToolbox delivers native 4:4:4 unpacked only, as biplanar
+/// CVPixelBuffers (`444v`/`444f` 8-bit, `x444`/`xf44` 10-bit: full-resolution luma in
+/// plane 0, full-resolution interleaved CbCr in plane 1), which the Metal biplanar
+/// presenter in `src/metal/vt444_presenter.m` draws (see [`vt_present_route`]); an
+/// HDR (PQ/HLG) 4:4:4 picture is refused by that presenter visibly and takes the
+/// sticky FFmpeg fallback, exactly as a format VideoToolbox refuses at session
+/// creation does — never a silent downconversion to 4:2:0. Packed 4:4:4
+/// (`chroma_packing != 0`) and PyroWave stay excluded: packed host 4:4:4 is not a
+/// plain CVPixelBuffer surface VideoToolbox can be asked for here (the VT rung has
+/// never handled packing, for 4:2:0 either), and FFmpeg's packed path decodes it;
+/// the pipeline says so once per stream.
 pub const fn direct_eligible(
     format: u32,
     chroma_packing: u8,
     software_only: bool,
     direct_enabled: bool,
 ) -> Option<VtCodec> {
-    if !direct_enabled
-        || software_only
-        || chroma_packing != 0
-        || format & nightjar_core::sdp::VIDEO_FORMAT_MASK_YUV444 != 0
-    {
+    if !direct_enabled || software_only || chroma_packing != 0 {
         return None;
     }
     codec_for_format(format)
@@ -111,7 +120,7 @@ pub fn parameter_set_key(codec: VtCodec, bitstream: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Per-buffer CoreVideo color attachments read from a decoded `CVPixelBufferRef` (`0` / `None`
+/// Per-buffer CoreVideo facts read from a decoded `CVPixelBufferRef` (`0` / `None`
 /// indicates the attachment was absent and the caller should fall back to `VideoSetup`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VtColorInfo {
@@ -119,11 +128,51 @@ pub struct VtColorInfo {
     pub color_range: i32,
     pub color_trc: i32,
     pub ten_bit: Option<i32>,
+    /// The buffer's actual pixel format (`OSType` FourCC,
+    /// `CVPixelBufferGetPixelFormatType`), or `0` when absent.
+    pub pixel_format: u32,
+}
+
+/// The parts of a Dolby Vision RPU the tone map takes, mirroring the Windows-only
+/// `media::DolbyVision` the FFmpeg path builds from `AVDOVIMetadata`: the frame's peak in
+/// nits (L1's maximum PQ, else the source display's maximum) and whether it is profile 5
+/// (IPT pictures without an HDR10 base layer).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VtDolbyVision {
+    /// The frame's peak in nits: L1's maximum PQ, else the source display's maximum.
+    pub peak: Option<f32>,
+    /// Profile 5: IPT pictures without an HDR10 base layer (FFmpeg's
+    /// `ff_dovi_guess_profile_hevc`: RPU profile 0 with a full-range base layer).
+    pub ipt: bool,
+}
+
+impl VtDolbyVision {
+    /// From the RPU's profile and base-layer range, and its L1 and source maximum in 12-bit
+    /// PQ, exactly as `media::DolbyVision::of` maps the FFmpeg-parsed values.
+    pub fn of(
+        vdr_rpu_profile: u8,
+        full_range_base: u8,
+        l1_max_pq: Option<u16>,
+        source_max_pq: u16,
+    ) -> Self {
+        let nits = |pq: u16| (pq > 0).then(|| pq_to_nits(f64::from(pq.min(4095)) / 4095.0) as f32);
+        Self {
+            peak: l1_max_pq.and_then(nits).or_else(|| nits(source_max_pq)),
+            ipt: vdr_rpu_profile == 0 && full_range_base != 0,
+        }
+    }
+}
+
+/// Nits of a PQ code value (SMPTE ST 2084), mirroring `stream::direct::pq_nits` so this
+/// module stays free of the presenting stack.
+fn pq_to_nits(code: f64) -> f64 {
+    let p = code.clamp(0.0, 1.0).powf(1.0 / 78.84375);
+    10000.0 * ((p - 0.8359375).max(0.0) / (18.8515625 - 18.6875 * p)).powf(1.0 / 0.1593017578125)
 }
 
 /// Thread-safe (`Send + Sync + Copy`) picture metadata for a direct VideoToolbox `CVPixelBuffer`,
 /// convertible into [`crate::media::FrameInfo`] on the presenting thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct VtFrameMeta {
     pub width: i32,
     pub height: i32,
@@ -132,6 +181,19 @@ pub struct VtFrameMeta {
     pub color_space: i32,
     pub color_range: i32,
     pub color_trc: i32,
+    /// CoreVideo pixel format (`OSType` FourCC, [`VtPixelFormat::fourcc`]) of this picture's
+    /// buffer: the buffer's actual `CVPixelBufferGetPixelFormatType`, read by the ObjC bridge
+    /// and stamped by the sink (which refuses a buffer whose actual format differs from the
+    /// session-requested one — see [`vt_actual_format_matches`]). `0` is the legacy unknown
+    /// value (presenters fall back to inferring NV12/P010 from `ten_bit`).
+    pub pixel_format: u32,
+    /// The picture's HDR10+ (ST 2094-40) scene peak in nits from its SEI message, as
+    /// `media::Frame::hdr10_plus_peak` reports for FFmpeg pictures. `None` without HDR10+
+    /// (SDR, static HDR10, or H.264/AV1, whose extraction is not implemented here).
+    pub hdr10_plus_peak: Option<f32>,
+    /// The picture's Dolby Vision RPU summary, as `media::Frame::dolby_vision` reports for
+    /// FFmpeg pictures. `None` without an RPU (or a profile this extractor cannot walk).
+    pub dolby_vision: Option<VtDolbyVision>,
 }
 
 impl VtFrameMeta {
@@ -157,12 +219,18 @@ impl VtFrameMeta {
         } else {
             1 // AVCOL_RANGE_MPEG
         };
+        // BT.2020 with 10 bits says nothing about the transfer: HDR10 pictures signal PQ in
+        // their bitstream (or the session negotiated HDR, which the presenter reads), and
+        // 10-bit SDR BT.2020 must not be dressed as PQ. Unspecified (0) keeps both apart;
+        // the presenter derives PQ from the negotiated HDR for HDR10 without a VUI transfer.
         let color_trc =
             if setup.color_space == nightjar_core::sdp::COLORSPACE_REC_2020 && ten_bit != 0 {
-                16 // AVCOL_TRC_SMPTE2084 (PQ)
+                0 // unspecified
             } else {
                 1 // AVCOL_TRC_BT709
             };
+        let full_range = setup.color_range == nightjar_core::sdp::COLOR_RANGE_FULL;
+        let yuv444 = setup.format & nightjar_core::sdp::VIDEO_FORMAT_MASK_YUV444 != 0;
         Self {
             width,
             height,
@@ -171,6 +239,9 @@ impl VtFrameMeta {
             color_space,
             color_range,
             color_trc,
+            pixel_format: select_pixel_format(ten_bit != 0, yuv444, full_range).fourcc(),
+            hdr10_plus_peak: None,
+            dolby_vision: None,
         }
     }
 
@@ -211,6 +282,15 @@ impl VtFrameMeta {
             color_space,
             color_range,
             color_trc,
+            // The buffer's actual format when the bridge reported one; the
+            // session-requested fallback otherwise.
+            pixel_format: if color.pixel_format != 0 {
+                color.pixel_format
+            } else {
+                fallback.pixel_format
+            },
+            hdr10_plus_peak: None,
+            dolby_vision: None,
         }
     }
 
@@ -268,6 +348,30 @@ impl VtPixelFormat {
         }
     }
 
+    /// The format with this CoreVideo `OSType` FourCC, or `None` for an unknown value
+    /// (including the legacy `0` in [`VtFrameMeta::pixel_format`]).
+    pub const fn from_fourcc(fourcc: u32) -> Option<Self> {
+        if fourcc == Self::Nv12Video.fourcc() {
+            Some(Self::Nv12Video)
+        } else if fourcc == Self::Nv12Full.fourcc() {
+            Some(Self::Nv12Full)
+        } else if fourcc == Self::P010Video.fourcc() {
+            Some(Self::P010Video)
+        } else if fourcc == Self::P010Full.fourcc() {
+            Some(Self::P010Full)
+        } else if fourcc == Self::Yuv444_8Video.fourcc() {
+            Some(Self::Yuv444_8Video)
+        } else if fourcc == Self::Yuv444_8Full.fourcc() {
+            Some(Self::Yuv444_8Full)
+        } else if fourcc == Self::Yuv444_10Video.fourcc() {
+            Some(Self::Yuv444_10Video)
+        } else if fourcc == Self::Yuv444_10Full.fourcc() {
+            Some(Self::Yuv444_10Full)
+        } else {
+            None
+        }
+    }
+
     /// Whether the surface carries 10-bit components.
     pub const fn is_ten_bit(self) -> bool {
         matches!(
@@ -300,72 +404,151 @@ pub const fn select_pixel_format(ten_bit: bool, yuv444: bool, full_range: bool) 
     }
 }
 
+/// Whether a decoded buffer's actual pixel format (`CVPixelBufferGetPixelFormatType` FourCC)
+/// is exactly the format the session was created with. `0` (absent/unknown) never matches: a
+/// buffer whose actual format differs from the requested one must be refused (visible
+/// fallback), never presented under the requested format's interpretation.
+pub const fn vt_actual_format_matches(requested: VtPixelFormat, actual_fourcc: u32) -> bool {
+    actual_fourcc != 0 && actual_fourcc == requested.fourcc()
+}
+
+/// AVCOL_TRC_SMPTE2084 (PQ) and AVCOL_TRC_ARIB_STD_B67 (HLG), as FFmpeg reports them in
+/// [`VtFrameMeta::color_trc`] (the ObjC bridge maps the same values in `macos_vt.m`).
+const VT_TRC_PQ: i32 = 16;
+const VT_TRC_HLG: i32 = 18;
+
+/// How the presenter shows one direct VideoToolbox picture, decided from the buffer's own
+/// stored format ([`VtFrameMeta::pixel_format`]), transfer and renderer kind: the SDL
+/// texture wrap every 4:2:0 picture takes, the Metal biplanar presenter an SDR native
+/// 4:4:4 picture takes on the `"metal"` renderer, the plane-shader presenter a native
+/// 4:4:4 picture takes on the `"gpu"` renderer (the renderer a 4:4:4 stream is given:
+/// its FFmpeg/software fallback presents through the plane shader there, so switching
+/// it to `"metal"` for VideoToolbox would break that fallback), or a visible refusal
+/// of an HDR 4:4:4 picture on the `"metal"` renderer (its kernel converts SDR only,
+/// like MetalFX's; FFmpeg then decodes the stream stickily). Pure, so the matrix tests
+/// on any host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VtPresentRoute {
+    /// SDL wraps the CVPixelBuffer itself (NV12/P010, or the legacy inference from the
+    /// bit depth when the meta carries no format): the 4:2:0 route, unchanged. Needs
+    /// the `"metal"` renderer.
+    SdlWrap,
+    /// A native 4:4:4 biplanar picture shown as SDR on the `"metal"` renderer: the
+    /// Metal presenter (`src/metal/vt444_presenter.m`) converts its two planes through
+    /// `CVMetalTextureCache` into an IOSurface the same SDL wrap then textures.
+    MetalBiplanar444,
+    /// A native 4:4:4 biplanar picture on the `"gpu"` renderer, any transfer: its
+    /// locked planes go through the plane shader (`PlanesPass`, flag 256), which
+    /// already converts HDR/HLG as it does for software-decoded 4:4:4.
+    GpuPlanes444,
+    /// A native 4:4:4 picture shown as HDR (PQ or HLG transfer, or an HDR session
+    /// without one) on the `"metal"` renderer: refused visibly instead of being drawn
+    /// through the SDR kernel.
+    RefuseHdr444,
+}
+
+/// The [`VtPresentRoute`] for a picture with this buffer FourCC and transfer, shown as
+/// HDR or not, on the `"gpu"` renderer or not. Only a known native 4:4:4 FourCC
+/// (`444v`/`444f`/`x444`/`xf44`) leaves the SDL wrap; the legacy unknown (`0`) and
+/// every 4:2:0 format stay on it.
+pub const fn vt_present_route(
+    pixel_format: u32,
+    color_trc: i32,
+    hdr_shown: bool,
+    gpu_renderer: bool,
+) -> VtPresentRoute {
+    match VtPixelFormat::from_fourcc(pixel_format) {
+        Some(format) if format.is_yuv444() => {
+            if gpu_renderer {
+                VtPresentRoute::GpuPlanes444
+            } else if hdr_shown || color_trc == VT_TRC_PQ || color_trc == VT_TRC_HLG {
+                VtPresentRoute::RefuseHdr444
+            } else {
+                VtPresentRoute::MetalBiplanar444
+            }
+        }
+        _ => VtPresentRoute::SdlWrap,
+    }
+}
+
+/// Whether the direct VideoToolbox rung may open on this renderer for a stream of
+/// `format`: the `"metal"` renderer admits every format its presenters cover
+/// ([`direct_eligible`] decides the rest), and the `"gpu"` renderer admits native
+/// 4:4:4 only — its presenter there is the plane shader, while a 4:2:0 picture has
+/// no route on it (SDL wraps CVPixelBuffers only on `"metal"`). Renderer selection
+/// is unchanged: a 4:4:4 stream keeps the `"gpu"` renderer its FFmpeg/software
+/// fallback needs, and a 4:2:0 stream keeps `"metal"`.
+pub const fn vt_rung_admits(metal_renderer: bool, gpu_renderer: bool, format: u32) -> bool {
+    metal_renderer || (gpu_renderer && format & nightjar_core::sdp::VIDEO_FORMAT_MASK_YUV444 != 0)
+}
+
+/// The conversion constants of the Metal biplanar presenter's kernel for `meta`'s colour
+/// description, in the layout `vt444_presenter.m` reads: luma offset and scale, chroma
+/// offset and scale, then the four YCbCr-to-RGB coefficients (Cr to R, Cb to G, Cr to G,
+/// Cb to B). The same formula as MetalFX's conversion (`stream::metalfx`), single-sourced
+/// here for the 4:4:4 presenter: plane extent never enters it, because both planes are
+/// sampled at the same normalized position — full-size chroma for 4:4:4, half-size for
+/// 4:2:0 — and 10-bit samples sit in the high ten bits of the 16-bit plane texture, as
+/// P010's do. SDR only, matching [`VtPresentRoute::RefuseHdr444`].
+pub fn vt444_kernel_parameters(meta: &VtFrameMeta) -> [f32; 8] {
+    let (kr, kb) = match meta.color_space {
+        5 | 6 => (0.299, 0.114),
+        9 | 10 => (0.2627, 0.0593),
+        _ => (0.2126, 0.0722),
+    };
+    let kg = 1.0 - kr - kb;
+    let unit = if meta.ten_bit != 0 {
+        64.0 / 65535.0
+    } else {
+        1.0 / 255.0
+    };
+    let scale = if meta.ten_bit != 0 { 4.0 } else { 1.0 };
+    let (offset, yscale, cscale) = if meta.color_range == 2 {
+        (
+            0.0,
+            1.0 / ((256.0 * scale - 1.0) * unit),
+            1.0 / ((256.0 * scale - 1.0) * unit),
+        )
+    } else {
+        (
+            16.0 * scale * unit,
+            1.0 / (219.0 * scale * unit),
+            1.0 / (224.0 * scale * unit),
+        )
+    };
+    [
+        offset,
+        yscale,
+        128.0 * scale * unit,
+        cscale,
+        2.0 * (1.0 - kr),
+        -2.0 * kb * (1.0 - kb) / kg,
+        -2.0 * kr * (1.0 - kr) / kg,
+        2.0 * (1.0 - kb),
+    ]
+}
+
+/// Whether `color_space` (`AVCOL_SPC_*` in [`VtFrameMeta::color_space`]) carries BT.2020
+/// primaries (`AVCOL_SPC_BT2020_NCL = 9` or `AVCOL_SPC_BT2020_CL = 10`) so the Metal
+/// biplanar 4:4:4 presenter inverts the BT.2020 10-bit OETF and converts primaries to sRGB.
+pub const fn vt444_is_bt2020(color_space: i32) -> bool {
+    matches!(color_space, 9 | 10)
+}
+
 /// One NAL unit slice extracted from an Annex-B bitstream (start code stripped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AnnexBUnit<'a> {
     pub payload: &'a [u8],
 }
 
-/// Zero-allocation Annex-B NAL unit scanner (`0x000001` / `0x00000001` start codes) returning the
-/// number of start codes found.
-fn for_each_annex_b_unit<'a>(
-    bitstream: &'a [u8],
-    mut visit: impl FnMut(&'a [u8]) -> Result<(), &'static str>,
-) -> Result<usize, &'static str> {
-    let mut count = 0usize;
-    let mut payload_start: Option<usize> = None;
-    let mut i = 0usize;
-    while i + 2 < bitstream.len() {
-        let sc_len = if bitstream[i] == 0 && bitstream[i + 1] == 0 {
-            if bitstream[i + 2] == 1 {
-                3
-            } else if i + 3 < bitstream.len() && bitstream[i + 2] == 0 && bitstream[i + 3] == 1 {
-                4
-            } else {
-                0
-            }
-        } else {
-            0
-        };
-        if sc_len > 0 {
-            if let Some(start) = payload_start {
-                let mut end = i;
-                // Trim Annex-B trailing_zero_8bits padding between NAL units.
-                while end > start && bitstream[end - 1] == 0 {
-                    end -= 1;
-                }
-                if start < end {
-                    visit(&bitstream[start..end])?;
-                }
-            }
-            count += 1;
-            payload_start = Some(i + sc_len);
-            i += sc_len;
-            continue;
-        }
-        i += 1;
-    }
-    if let Some(start) = payload_start {
-        let mut end = bitstream.len();
-        while end > start && bitstream[end - 1] == 0 {
-            end -= 1;
-        }
-        if start < end {
-            visit(&bitstream[start..end])?;
-        }
-    }
-    Ok(count)
-}
-
 /// Splits an Annex-B H.264/HEVC bitstream (`0x000001` or `0x00000001` start codes) into raw NAL
 /// payloads with start codes stripped and empty units ignored.
 pub fn split_annex_b(bitstream: &[u8]) -> Vec<AnnexBUnit<'_>> {
-    let mut units = Vec::new();
-    let _ = for_each_annex_b_unit(bitstream, |payload| {
-        units.push(AnnexBUnit { payload });
-        Ok(())
-    });
-    units
+    nal_units(bitstream)
+        .map(|unit| AnnexBUnit {
+            payload: unit.payload,
+        })
+        .collect()
 }
 
 /// Extracted H.264 parameter sets (`SPS` = NAL type 7, `PPS` = NAL type 8).
@@ -385,7 +568,7 @@ impl H264ParameterSets {
 /// Extracts H.264 SPS (7) and PPS (8) NAL units from an Annex-B access unit.
 pub fn extract_h264_parameter_sets(bitstream: &[u8]) -> H264ParameterSets {
     let mut sets = H264ParameterSets::default();
-    for unit in split_annex_b(bitstream) {
+    for unit in nal_units(bitstream) {
         match unit.payload[0] & 0x1F {
             7 => sets.sps.push(unit.payload.to_vec()),
             8 => sets.pps.push(unit.payload.to_vec()),
@@ -413,7 +596,7 @@ impl HevcParameterSets {
 /// Extracts HEVC VPS (32), SPS (33), and PPS (34) NAL units from an Annex-B access unit.
 pub fn extract_hevc_parameter_sets(bitstream: &[u8]) -> HevcParameterSets {
     let mut sets = HevcParameterSets::default();
-    for unit in split_annex_b(bitstream) {
+    for unit in nal_units(bitstream) {
         let nal_type = (unit.payload[0] >> 1) & 0x3F;
         match nal_type {
             32 => sets.vps.push(unit.payload.to_vec()),
@@ -434,40 +617,48 @@ pub fn annex_b_to_length_prefixed_au_into(
     strip_param_sets: bool,
     out: &mut Vec<u8>,
 ) -> Result<bool, &'static str> {
+    frame_annex_b(codec, bitstream, strip_param_sets, out, None)
+}
+
+/// Read dynamic metadata while framing the sample for VideoToolbox. Standalone
+/// framing callers can omit it.
+fn frame_annex_b(
+    codec: VtCodec,
+    bitstream: &[u8],
+    strip_param_sets: bool,
+    out: &mut Vec<u8>,
+    mut sei: Option<&mut SeiMetadata>,
+) -> Result<bool, &'static str> {
     if codec == VtCodec::Av1 {
         return Err("AV1 uses raw OBU framing rather than 4-byte length-prefixed NAL units");
     }
     out.clear();
     out.reserve(bitstream.len());
-    let mut saw_stripped = false;
     let mut saw_unit = false;
-    let count = for_each_annex_b_unit(bitstream, |payload| {
+    for unit in nal_units(bitstream) {
         saw_unit = true;
+        let payload = unit.payload;
         let is_param = match codec {
             VtCodec::H264 => matches!(payload[0] & 0x1F, 7..=9),
-            VtCodec::Hevc => matches!((payload[0] >> 1) & 0x3F, 32..=35),
-            VtCodec::Av1 => false,
+            VtCodec::Hevc => {
+                if let Some(metadata) = sei.as_deref_mut() {
+                    metadata.observe_hevc(payload);
+                }
+                matches!((payload[0] >> 1) & 0x3F, 32..=35)
+            }
+            VtCodec::Av1 => unreachable!(),
         };
         if strip_param_sets && is_param {
-            saw_stripped = true;
-            return Ok(());
+            continue;
         }
         let len = u32::try_from(payload.len()).map_err(|_| "NAL unit exceeds u32::MAX bytes")?;
         out.extend_from_slice(&len.to_be_bytes());
         out.extend_from_slice(payload);
-        Ok(())
-    })?;
-    if count == 0 || !saw_unit {
+    }
+    if !saw_unit {
         return Err("no Annex-B NAL start codes in access unit");
     }
-    if out.is_empty() {
-        return if saw_stripped {
-            Ok(false)
-        } else {
-            Err("access unit contained no decodable NAL units")
-        };
-    }
-    Ok(true)
+    Ok(!out.is_empty())
 }
 
 /// Converts an Annex-B H.264 or HEVC access unit into 4-byte big-endian length-prefixed AVCC/HVCC
@@ -487,7 +678,7 @@ pub fn annex_b_to_length_prefixed_au(
 }
 
 /// Converts an Annex-B H.264 or HEVC access unit into 4-byte big-endian length-prefixed AVCC/HVCC
-/// sample data, stripping in-band parameter sets and AUD/SEI prefixes when `strip_param_sets` is
+/// sample data, stripping in-band parameter sets and AUDs when `strip_param_sets` is
 /// set so `VTDecompressionSessionDecodeFrame` sees clean VCL slices.
 pub fn annex_b_to_length_prefixed(
     codec: VtCodec,
@@ -498,56 +689,105 @@ pub fn annex_b_to_length_prefixed(
         .ok_or("access unit contained only stripped parameter sets")
 }
 
+/// Per-frame dynamic HDR metadata extracted from an access unit before VideoToolbox submission:
+/// the HDR10+ scene peak and the Dolby Vision summary, mirroring what the FFmpeg path reads
+/// from frame side data (`media::Frame::hdr10_plus_peak` / `dolby_vision`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VtDynamicMetadata {
+    pub hdr10_plus_peak: Option<f32>,
+    pub dolby_vision: Option<VtDolbyVision>,
+}
+
+impl From<SeiMetadata> for VtDynamicMetadata {
+    fn from(sei: SeiMetadata) -> Self {
+        Self {
+            hdr10_plus_peak: sei.hdr10_plus_peak,
+            dolby_vision: sei.dolby_vision.map(|dv| {
+                VtDolbyVision::of(
+                    dv.vdr_rpu_profile,
+                    u8::from(dv.bl_video_full_range_flag),
+                    dv.l1_max_pq,
+                    dv.source_max_pq,
+                )
+            }),
+        }
+    }
+}
+
+/// Standalone HEVC metadata query. Live submissions fold this into sample framing.
+pub fn extract_dynamic_metadata(codec: VtCodec, bitstream: &[u8]) -> VtDynamicMetadata {
+    match codec {
+        VtCodec::Hevc => hdr::sei_metadata(Codec::Hevc, bitstream).into(),
+        _ => VtDynamicMetadata::default(),
+    }
+}
+
+/// CoreMedia copies these bytes during submission. AV1 usually needs only a
+/// borrowed slice, while H.264 and HEVC need their start codes rewritten.
+pub(super) fn prepare_sample<'a>(
+    codec: VtCodec,
+    bitstream: &'a [u8],
+    scratch: &'a mut Vec<u8>,
+) -> Result<(&'a [u8], VtDynamicMetadata), &'static str> {
+    if codec == VtCodec::Av1 {
+        let bytes = av1_sample(bitstream, scratch).unwrap_or(scratch);
+        return Ok((bytes, VtDynamicMetadata::default()));
+    }
+    let mut sei = SeiMetadata::default();
+    frame_annex_b(codec, bitstream, true, scratch, Some(&mut sei))?;
+    Ok((scratch, sei.into()))
+}
+
 /// Strips `OBU_TEMPORAL_DELIMITER` (`obu_type == 2`) OBUs from an AV1 temporal unit into a
 /// reusable `out` scratch buffer before wrapping in a CoreMedia `CMSampleBuffer`.
 pub fn strip_av1_temporal_delimiters_into(obu_stream: &[u8], out: &mut Vec<u8>) {
+    if let Some(bytes) = av1_sample(obu_stream, out) {
+        out.clear();
+        out.extend_from_slice(bytes);
+    }
+}
+
+/// Return a borrowed sample when contiguous. Only delimiters between payloads
+/// require gathering into `out` (None). Malformed streams pass through intact.
+fn av1_sample<'a>(stream: &'a [u8], out: &mut Vec<u8>) -> Option<&'a [u8]> {
     out.clear();
-    out.reserve(obu_stream.len());
-    let mut offset = 0usize;
-    while offset < obu_stream.len() {
-        let header = obu_stream[offset];
-        if header & 0x80 != 0 {
-            out.clear();
-            out.extend_from_slice(obu_stream);
-            return;
+    let mut run = stream.len()..stream.len();
+    let mut offset = 0;
+    while offset < stream.len() {
+        let header = stream[offset];
+        let mut cursor = offset + 1 + usize::from(header & 0x04 != 0);
+        if header & 0x80 != 0 || cursor > stream.len() {
+            return Some(stream);
         }
-        let obu_type = (header >> 3) & 0x0F;
-        let has_extension = (header & 0x04) != 0;
-        let has_size = (header & 0x02) != 0;
-        let mut cursor = offset + 1;
-        if has_extension {
-            if cursor >= obu_stream.len() {
-                out.clear();
-                out.extend_from_slice(obu_stream);
-                return;
-            }
-            cursor += 1;
-        }
-        let payload_len = if has_size {
-            let Some((len, used)) = read_leb128(&obu_stream[cursor..]) else {
-                out.clear();
-                out.extend_from_slice(obu_stream);
-                return;
+        let end = if header & 0x02 != 0 {
+            let Some((len, used)) = read_leb128(&stream[cursor..]) else {
+                return Some(stream);
             };
             cursor += used;
-            len
+            let Some(end) = cursor.checked_add(len).filter(|&end| end <= stream.len()) else {
+                return Some(stream);
+            };
+            end
         } else {
-            obu_stream.len() - cursor
+            stream.len()
         };
-        let Some(end) = cursor.checked_add(payload_len) else {
-            out.clear();
-            out.extend_from_slice(obu_stream);
-            return;
-        };
-        if end > obu_stream.len() {
-            out.clear();
-            out.extend_from_slice(obu_stream);
-            return;
-        }
-        if obu_type != 2 {
-            out.extend_from_slice(&obu_stream[offset..end]);
+        if (header >> 3) & 0x0F != 2 {
+            if run.end == offset {
+                run.end = end;
+            } else {
+                // Only commit the previous run once another payload follows.
+                // Leading and trailing delimiters need no copy.
+                out.extend_from_slice(&stream[run]);
+                run = offset..end;
+            }
         }
         offset = end;
+    }
+    if out.is_empty() {
+        Some(&stream[run])
+    } else {
+        out.extend_from_slice(&stream[run]);
+        None
     }
 }
 
@@ -574,6 +814,8 @@ pub struct Av1ConfigRecord {
     pub chroma_subsampling_x: bool,
     pub chroma_subsampling_y: bool,
     pub chroma_sample_position: u8,
+    /// The header's colour primaries, transfer and matrix (CICP codes; 2 where it names none).
+    pub color: [u8; 3],
     pub bytes: Vec<u8>,
 }
 
@@ -652,6 +894,7 @@ struct ParsedSeqHeader {
     chroma_subsampling_x: bool,
     chroma_subsampling_y: bool,
     chroma_sample_position: u8,
+    color: [u8; 3],
 }
 
 /// Parses an AV1 Sequence Header OBU payload per AV1 Bitstream Specification §5.5.1–§5.5.5.
@@ -707,8 +950,12 @@ fn parse_av1_sequence_header(payload: &[u8]) -> Option<ParsedSeqHeader> {
 
     let frame_width_bits_minus_1 = br.read_bits(4)? as usize;
     let frame_height_bits_minus_1 = br.read_bits(4)? as usize;
-    let max_frame_width = br.read_bits(frame_width_bits_minus_1 + 1)?.saturating_add(1);
-    let max_frame_height = br.read_bits(frame_height_bits_minus_1 + 1)?.saturating_add(1);
+    let max_frame_width = br
+        .read_bits(frame_width_bits_minus_1 + 1)?
+        .saturating_add(1);
+    let max_frame_height = br
+        .read_bits(frame_height_bits_minus_1 + 1)?
+        .saturating_add(1);
 
     let frame_id_numbers_present = if reduced_still { false } else { br.read_bit()? };
     if frame_id_numbers_present {
@@ -799,6 +1046,11 @@ fn parse_av1_sequence_header(payload: &[u8]) -> Option<ParsedSeqHeader> {
         chroma_subsampling_x,
         chroma_subsampling_y,
         chroma_sample_position,
+        color: [
+            color_primaries,
+            transfer_characteristics,
+            matrix_coefficients,
+        ],
     })
 }
 
@@ -867,6 +1119,7 @@ pub fn extract_av1c_config(obu_stream: &[u8]) -> Option<Av1ConfigRecord> {
                 chroma_subsampling_x: parsed.chroma_subsampling_x,
                 chroma_subsampling_y: parsed.chroma_subsampling_y,
                 chroma_sample_position: parsed.chroma_sample_position,
+                color: parsed.color,
                 bytes,
             });
         }
@@ -940,16 +1193,16 @@ pub const fn is_vt_session_invalidated(status: i32) -> bool {
 }
 
 /// Apple `VTDecompressionSession` FFI wrapper (`src/stream/macos_vt.m`).
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "tvos"))]
 pub mod native {
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
 
     use super::{
-        VtCodec, VtColorInfo, VtPixelFormat, ZeroReorderQueue, annex_b_to_length_prefixed_au_into,
+        VtCodec, VtColorInfo, VtDynamicMetadata, VtPixelFormat, ZeroReorderQueue,
         extract_av1c_config, extract_h264_parameter_sets, extract_hevc_parameter_sets,
-        is_vt_session_invalidated, strip_av1_temporal_delimiters_into,
+        is_vt_session_invalidated, prepare_sample,
     };
 
     /// Failure submitting an access unit to `VTDecompressionSessionDecodeFrame`.
@@ -1025,6 +1278,7 @@ pub mod native {
             height: i32,
             av1c: *const u8,
             av1c_len: usize,
+            color: *const u8,
             pixel_format: u32,
             require_hw: bool,
             cb: VtOutputCallback,
@@ -1045,9 +1299,107 @@ pub mod native {
             color_range: *mut i32,
             color_trc: *mut i32,
             ten_bit: *mut i32,
+            pixel_format: *mut u32,
         );
         fn nj_vt_release_pixel_buffer(pixel_buffer: *mut c_void);
         fn nj_vt_destroy(session: *mut c_void);
+        // The Metal biplanar 4:4:4 presenter (`src/metal/vt444_presenter.m`): converts one
+        // native 4:4:4 biplanar `CVPixelBufferRef` through `CVMetalTextureCache` into the
+        // presenter's next BGRA IOSurface ring slot, returning 0 with the slot's buffer in
+        // `out_slot_buffer` (owned by the presenter's ring, never released by the caller),
+        // or -1 when the picture or the conversion cannot be made.
+        fn nj_vt444_draw(
+            metal_layer: *mut c_void,
+            shared_queue: *mut c_void,
+            pixel_buffer: *mut c_void,
+            parameters: *const f32,
+            bt2020: bool,
+            out_slot_buffer: *mut *mut c_void,
+        ) -> i32;
+        // Read-only plane access for the `"gpu"` renderer's plane-shader presenter
+        // (`vt444_presenter.m`): locks the buffer (balanced by `nj_vt444_unlock` in
+        // the guard's drop) and returns both plane bases and row bytes, or -1.
+        fn nj_vt444_lock_planes(
+            pixel_buffer: *mut c_void,
+            plane0: *mut *mut c_void,
+            plane1: *mut *mut c_void,
+            row_bytes0: *mut i32,
+            row_bytes1: *mut i32,
+        ) -> i32;
+        fn nj_vt444_unlock(pixel_buffer: *mut c_void);
+    }
+
+    /// A native 4:4:4 biplanar picture locked read-only for the plane shader: both
+    /// plane bases and row bytes, valid until dropped (the drop unlocks). The plane
+    /// shader reads them synchronously into its transfer buffer, so the lock is held
+    /// only across that copy; CoreVideo may synchronize the IOSurface on lock.
+    pub struct Vt444LockedPlanes {
+        pub plane0: *mut u8,
+        pub plane1: *mut u8,
+        pub row_bytes: [i32; 2],
+        raw: *mut c_void,
+    }
+
+    /// Locks `buffer`'s planes read-only (see [`Vt444LockedPlanes`]), or `None` when
+    /// it is not a two-plane buffer or cannot be locked.
+    ///
+    /// # Safety
+    /// `buffer` must be a live retained `CVPixelBufferRef` of a native 4:4:4 biplanar
+    /// format, locked and read on the presenting thread while the guard lives.
+    pub unsafe fn lock_vt444_planes(buffer: *mut c_void) -> Option<Vt444LockedPlanes> {
+        let (mut plane0, mut plane1) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let (mut row0, mut row1) = (0, 0);
+        // SAFETY: the caller guarantees the live retained buffer above.
+        let locked =
+            unsafe { nj_vt444_lock_planes(buffer, &mut plane0, &mut plane1, &mut row0, &mut row1) };
+        (locked == 0 && !plane0.is_null() && !plane1.is_null()).then_some(Vt444LockedPlanes {
+            plane0: plane0.cast(),
+            plane1: plane1.cast(),
+            row_bytes: [row0, row1],
+            raw: buffer,
+        })
+    }
+
+    impl Drop for Vt444LockedPlanes {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                // SAFETY: locked by `lock_vt444_planes` for this guard, unlocked once here.
+                unsafe { nj_vt444_unlock(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    /// Converts one native 4:4:4 biplanar picture into the Metal presenter's next output
+    /// slot and returns that slot's `CVPixelBufferRef` (owned by the presenter's ring
+    /// until the slot is reused, so SDL's texture wraps it exactly as a MetalFX slot), or
+    /// `None` when the conversion cannot be made.
+    ///
+    /// # Safety
+    /// `layer` must be the live Metal renderer's `CAMetalLayer` (or null for the system
+    /// default device), `shared_queue` its shared `MTLCommandQueue` (or null for the
+    /// presenter's private, waited queue), and `buffer` a live retained `CVPixelBufferRef`
+    /// of a native 4:4:4 biplanar format, all on the presenting thread.
+    pub unsafe fn draw_vt444(
+        layer: *mut c_void,
+        shared_queue: *mut c_void,
+        buffer: *mut c_void,
+        parameters: &[f32; 8],
+        bt2020: bool,
+    ) -> Option<*mut c_void> {
+        let mut slot = std::ptr::null_mut();
+        // SAFETY: the caller guarantees the layer, queue, buffer and parameters above.
+        let drawn = unsafe {
+            nj_vt444_draw(
+                layer,
+                shared_queue,
+                buffer,
+                parameters.as_ptr(),
+                bt2020,
+                &mut slot,
+            )
+        };
+        (drawn == 0 && !slot.is_null()).then_some(slot)
     }
 
     /// Retained `CVPixelBufferRef` owned by Rust; releases via `CFRelease` on drop.
@@ -1087,10 +1439,11 @@ pub mod native {
             (width > 0 && height > 0).then_some((width, height))
         }
 
-        /// Per-buffer CoreVideo color attachments (`YCbCrMatrix`, `TransferFunction`,
-        /// `ColorPrimaries`, and pixel-format full-vs-video range / bit depth).
+        /// Per-buffer CoreVideo facts (`YCbCrMatrix`, `TransferFunction`, `ColorPrimaries`,
+        /// pixel-format full-vs-video range / bit depth, and the buffer's actual pixel format).
         pub fn color_info(&self) -> VtColorInfo {
             let (mut color_space, mut color_range, mut color_trc, mut ten_bit) = (0, 0, 0, -1);
+            let mut pixel_format = 0u32;
             // SAFETY: `self.raw` is a live retained `CVPixelBufferRef` and outputs are valid locals.
             unsafe {
                 nj_vt_pixel_buffer_color(
@@ -1099,6 +1452,7 @@ pub mod native {
                     &mut color_range,
                     &mut color_trc,
                     &mut ten_bit,
+                    &mut pixel_format,
                 );
             }
             VtColorInfo {
@@ -1106,6 +1460,7 @@ pub mod native {
                 color_range,
                 color_trc,
                 ten_bit: (ten_bit >= 0).then_some(ten_bit),
+                pixel_format,
             }
         }
     }
@@ -1146,9 +1501,7 @@ pub mod native {
         // SAFETY: `ctx` is an `Arc::as_ptr` kept alive by `VtSession` until `nj_vt_destroy`
         // completes `VTDecompressionSessionWaitForAsynchronousFrames` and invalidates the session.
         let state = unsafe { &*(ctx as *const CallbackState) };
-        if status == 0
-            && pixel_buffer.is_null()
-            && (info_flags & VT_DECODE_INFO_FRAME_DROPPED) != 0
+        if status == 0 && pixel_buffer.is_null() && (info_flags & VT_DECODE_INFO_FRAME_DROPPED) != 0
         {
             // Real-time frame drop reported with `noErr`: session is still responsive.
             state.dropped_frames.fetch_add(1, Ordering::Relaxed);
@@ -1293,13 +1646,22 @@ pub mod native {
                         .ok()
                         .filter(|&h| h > 0)
                         .unwrap_or(height);
-                    // SAFETY: `av1c.bytes` stays alive across `nj_vt_create_av1`; `state` outlives `raw`.
+                    // VideoToolbox does not read the colour from an AV1 stream: without a colour in
+                    // the format description it marks every picture as SDR (BT.601 or BT.709), so an
+                    // HDR stream was drawn gray. Told on iPhone Duo only so far; null leaves it out.
+                    let color = if crate::ios_bridge::known_foldable() {
+                        av1c.color.as_ptr()
+                    } else {
+                        std::ptr::null()
+                    };
+                    // SAFETY: `av1c` stays alive across `nj_vt_create_av1`; `state` outlives `raw`.
                     unsafe {
                         nj_vt_create_av1(
                             av1_width,
                             av1_height,
                             av1c.bytes.as_ptr(),
                             av1c.bytes.len(),
+                            color,
                             fourcc,
                             require_hw,
                             on_vt_output,
@@ -1323,30 +1685,26 @@ pub mod native {
         /// Returns `Ok(false)` when the access unit carried only stripped parameter sets /
         /// temporal delimiters and did not submit a picture.
         pub fn decode(&mut self, bitstream: &[u8], pts_us: u64) -> Result<bool, VtDecodeError> {
-            match self.codec {
-                VtCodec::Av1 => {
-                    strip_av1_temporal_delimiters_into(bitstream, &mut self.scratch);
-                    if self.scratch.is_empty() {
-                        return Ok(false);
-                    }
-                }
-                VtCodec::H264 | VtCodec::Hevc => {
-                    let has_vcl = annex_b_to_length_prefixed_au_into(
-                        self.codec,
-                        bitstream,
-                        true,
-                        &mut self.scratch,
-                    )
-                    .map_err(VtDecodeError::Bitstream)?;
-                    if !has_vcl {
-                        return Ok(false);
-                    }
-                }
+            self.decode_with_metadata(bitstream, pts_us, |_| {})
+        }
+
+        /// Publish the matching metadata just before submission: VideoToolbox can
+        /// deliver the output callback before `nj_vt_decode` returns.
+        pub(crate) fn decode_with_metadata(
+            &mut self,
+            bitstream: &[u8],
+            pts_us: u64,
+            before_submit: impl FnOnce(VtDynamicMetadata),
+        ) -> Result<bool, VtDecodeError> {
+            let (bytes, metadata) = prepare_sample(self.codec, bitstream, &mut self.scratch)
+                .map_err(VtDecodeError::Bitstream)?;
+            if bytes.is_empty() {
+                return Ok(false);
             }
-            // SAFETY: `self.raw` is a live session and `self.scratch` stays alive across the call.
-            let status = unsafe {
-                nj_vt_decode(self.raw, self.scratch.as_ptr(), self.scratch.len(), pts_us)
-            };
+            before_submit(metadata);
+            // SAFETY: the session and sample are live through the call. The bridge
+            // copies the sample into its own CMBlockBuffer before async decoding.
+            let status = unsafe { nj_vt_decode(self.raw, bytes.as_ptr(), bytes.len(), pts_us) };
             if status != 0 {
                 return Err(VtDecodeError::Status(status));
             }
@@ -1377,6 +1735,20 @@ pub mod native {
                 unsafe { nj_vt_destroy(self.raw) };
                 self.raw = std::ptr::null_mut();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod bt2020_tests {
+    use super::vt444_is_bt2020;
+
+    #[test]
+    fn vt444_bt2020_flag_matches_only_bt2020_color_spaces() {
+        assert!(vt444_is_bt2020(9), "AVCOL_SPC_BT2020_NCL");
+        assert!(vt444_is_bt2020(10), "AVCOL_SPC_BT2020_CL");
+        for other in [0, 1, 2, 5, 6, 7, 8, 11] {
+            assert!(!vt444_is_bt2020(other), "space {other} is not BT.2020");
         }
     }
 }

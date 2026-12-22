@@ -2,7 +2,11 @@
 
 use super::{Entry, Journal, Mode, dpi, hooks, put_back};
 use anyhow::{Context, Result, bail};
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 /// Keep the original value until restoration succeeds (or the operation
 /// establishes that the user has since changed it).
@@ -10,6 +14,71 @@ pub(super) fn restored<T>(pending: &mut Option<T>, result: Result<()>) -> Result
     result?;
     *pending = None;
     Ok(())
+}
+
+/// How long a physical display may be absent from every available target
+/// before its journal entry expires. A display still listed among the
+/// available targets keeps its entry; only one gone from all of them
+/// expires, after this grace. "Available" is driver-dependent: a
+/// powered-off HDMI display can drop its EDID, taking the DXGI enumeration
+/// path with it, and vanish from the available targets while staying
+/// cabled — connected-but-off does not always stay available.
+pub(super) const ABSENT_EXPIRY_GRACE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// Whether an entry for a display absent from all available targets has
+/// expired. A Rubylight virtual display expires on its second consecutive
+/// absence (the first-seen stamp records the first; a single absence may
+/// be a transient enumeration miss, and once the stamp exists the host
+/// that owned the device is gone, so no time grace applies). A physical
+/// one expires after [`ABSENT_EXPIRY_GRACE`] from its stamp.
+pub(super) fn expired_absent(
+    virtual_display: bool,
+    absent_since_unix_ms: Option<u64>,
+    now_unix_ms: u64,
+) -> bool {
+    let Some(since) = absent_since_unix_ms else {
+        return false;
+    };
+    if virtual_display {
+        return true;
+    }
+    let grace_ms = u64::try_from(ABSENT_EXPIRY_GRACE.as_millis()).unwrap_or(u64::MAX);
+    now_unix_ms.saturating_sub(since) >= grace_ms
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+/// Whether an entry carries per-display settings (as opposed to the global
+/// limiter/audio/arrangement/baseline entries recovery also keeps).
+fn is_display_entry(entry: &Entry) -> bool {
+    entry.profile.is_some()
+        || entry.hdr.is_some()
+        || entry.mode.is_some()
+        || entry.mode_rate.is_some()
+        || entry.position.is_some()
+        || entry.rotation.is_some()
+        || entry.scale.is_some()
+}
+
+/// Keep only the drifted displays in a DPI baseline: a baseline whose
+/// scales settled is cleared, one still drifting stays for the next retry,
+/// like every other entry a failed restore keeps.
+pub(crate) fn retain_drifted_baseline(
+    baseline: &mut Option<BTreeMap<String, u32>>,
+    drifted: &[String],
+) {
+    let Some(map) = baseline else {
+        return;
+    };
+    map.retain(|id, _| drifted.iter().any(|drifted| drifted == id));
+    if map.is_empty() {
+        *baseline = None;
+    }
 }
 
 /// The same for a restore that covers every entry at once, such as the
@@ -133,8 +202,23 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
         step("display list", Err(error));
         Vec::new()
     });
+    // Every available target (connected, switched off or not), so a display
+    // that is merely off keeps its entry while one gone from all targets
+    // can expire. A failed query expires nothing this round.
+    let available_ids: Option<BTreeSet<String>> =
+        crate::display::Topology::query_all().ok().map(|topology| {
+            topology
+                .available_basic_monitors()
+                .into_iter()
+                .map(|monitor| monitor.device_id)
+                .collect()
+        });
+    // Entries expired this round, quarantined aside below instead of
+    // silently vanishing from the rewritten journal.
+    let mut expired: Vec<(String, Entry)> = Vec::new();
     // Scales put back below, checked once the layout is restored.
     let mut scales = BTreeMap::new();
+    let has_pending_arrangements = !pending_arrangements.is_empty();
     for (id, (arrangement, stale)) in pending_arrangements {
         let kept_entry = kept.entries.entry(id).or_default();
         kept_entry.arrangement = arrangement;
@@ -154,23 +238,64 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
     for (id, entry) in journal
         .entries
         .iter()
-        .filter(|(_, e)| !stale_only || e.stale)
+        .filter(|(_, e)| !stale_only || e.has_stale_pending())
     {
         let Some(m) = monitors.iter().find(|m| &m.device_id == id) else {
-            // Each setting is restored later only if the display still has
-            // the value the stream applied.
+            // Absent from the active displays. Kept while it is still an
+            // available target, and for a grace after it vanishes from all
+            // of them; expired entries are quarantined aside below, never
+            // silently dropped. "Available" is driver-dependent — a
+            // powered-off HDMI display can drop its EDID/DXGI path and
+            // vanish from the targets while staying cabled. A virtual
+            // display's entry expires on its second consecutive absence:
+            // the stamp set on the first absence proves the driver took
+            // the device with it.
+            // Never expire an entry that still has a live non-stale subsystem.
+            if (!stale_only || !entry.has_live_subsystem())
+                && is_display_entry(entry)
+                && let Some(available) = &available_ids
+                && !available.contains(id)
+            {
+                let absent_since = kept
+                    .entries
+                    .get(id)
+                    .and_then(|pending| pending.absent_since_unix_ms);
+                if expired_absent(entry.virtual_display, absent_since, now_unix_ms()) {
+                    tracing::warn!(
+                        display = %entry.output,
+                        device_id = %id,
+                        virtual_display = entry.virtual_display,
+                        "display recovery entry expired: the display is absent from every available target"
+                    );
+                    expired.push((id.clone(), entry.clone()));
+                    kept.entries.remove(id);
+                } else if absent_since.is_none()
+                    && let Some(pending) = kept.entries.get_mut(id)
+                {
+                    pending.absent_since_unix_ms = Some(now_unix_ms());
+                }
+            }
+            // Each other setting is restored later only if the display still
+            // has the value the stream applied.
             continue;
         };
         let pending = kept.entries.get_mut(id).expect("copied display entry");
+        pending.absent_since_unix_ms = None;
         let what = |setting: &str| format!("{} {setting}", m.display_name);
-        if let Some((previous, applied, system)) = &entry.profile {
-            step(
-                &what("colour profile"),
-                restored(
-                    &mut pending.profile,
-                    crate::hdr_profile::restore(m, previous.as_deref(), applied, *system),
-                ),
+        if (!stale_only || entry.is_profile_stale())
+            && let Some((previous, applied, system)) = &entry.profile
+        {
+            let result = restored(
+                &mut pending.profile,
+                crate::hdr_profile::restore(m, previous.as_deref(), applied, *system),
             );
+            if result.is_ok() {
+                pending.profile_stale = None;
+            }
+            step(&what("colour profile"), result);
+        }
+        if stale_only && !entry.stale {
+            continue;
         }
         if let Some((previous, applied)) = entry.hdr {
             let result = if crate::display::hdr_matches_applied(
@@ -261,7 +386,7 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
                         if !restore_mode_needed(entry.mode_rate_requested, now, applied, previous) {
                             return Ok(());
                         }
-                        crate::display::Topology::set_mode_rate(
+                        crate::display::Topology::set_mode_rate_exact(
                             id,
                             previous.0,
                             previous.1,
@@ -298,7 +423,7 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
             let positions = journal
                 .entries
                 .iter()
-                .filter(|(_, entry)| !stale_only || entry.stale)
+                .filter(|(_, entry)| !stale_only || entry.is_position_stale())
                 .filter_map(|(id, entry)| {
                     let (before, applied) = entry.position?;
                     nodes
@@ -311,9 +436,11 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
                 topology.set_positions(&positions)?;
             }
             for (id, pending) in &mut kept.entries {
-                if (!stale_only || pending.stale) && nodes.iter().any(|node| &node.device_id == id)
+                if (!stale_only || pending.is_position_stale())
+                    && nodes.iter().any(|node| &node.device_id == id)
                 {
                     pending.position = None;
+                    pending.position_stale = None;
                 }
             }
             Ok(())
@@ -324,7 +451,11 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
         .iter()
         .filter(|(_, e)| !stale_only || e.stale)
     {
-        let pending = kept.entries.get_mut(id).expect("copied display entry");
+        // An entry expired above is no longer kept; its activation/baseline
+        // steps are not replayed for a display that is gone for good.
+        let Some(pending) = kept.entries.get_mut(id) else {
+            continue;
+        };
         if let Some((before, applied)) = &entry.activation {
             step(
                 "display activation",
@@ -362,10 +493,41 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
             dpi::wait_for_virtual_displays(dpi::LEAVE_AFTER_CRASH, || false);
         }
         let outcome = dpi::settle(&scales, |_, set| set());
-        // One attempt: a scale that will not stay is reported, not set again
-        // at every start.
+        // Preserve per-display `entry.scale` for any display whose scale drifted
+        // back during settle (previously cleared when `set_dpi_scale` succeeded).
+        for id in &outcome.drifted {
+            if let Some(orig) = journal.entries.get(id)
+                && (!stale_only || orig.stale)
+                && let Some(scale_pair) = orig.scale
+            {
+                let kept_entry = kept.entries.entry(id.clone()).or_default();
+                if kept_entry.output.is_empty() {
+                    kept_entry.output = orig.output.clone();
+                }
+                kept_entry.scale = Some(scale_pair);
+                kept_entry.scale_requested = orig.scale_requested;
+                kept_entry.virtual_display |= orig.virtual_display;
+                if orig.stale {
+                    kept_entry.stale = true;
+                }
+            }
+        }
+        // Keep `dpi_baseline` entries for displays that drifted AND for absent
+        // displays that are still connected (e.g. waking/inactive) or while an
+        // arrangement restore is still pending so their baseline is not wiped.
+        let mut keep_baseline = outcome.drifted.clone();
+        for id in &outcome.absent {
+            if (has_pending_arrangements
+                || available_ids
+                    .as_ref()
+                    .is_none_or(|available| available.contains(id)))
+                && !keep_baseline.contains(id)
+            {
+                keep_baseline.push(id.clone());
+            }
+        }
         for entry in kept.entries.values_mut().filter(|e| !stale_only || e.stale) {
-            entry.dpi_baseline = None;
+            retain_drifted_baseline(&mut entry.dpi_baseline, &keep_baseline);
         }
         if !outcome.drifted.is_empty() {
             step(
@@ -384,6 +546,40 @@ fn recover_inline(path: &Path, scope: RecoverScope) -> Result<()> {
     if !stale_only {
         for entry in kept.entries.values_mut() {
             entry.stale = false;
+            entry.profile_stale = None;
+            entry.position_stale = None;
+        }
+    } else {
+        for entry in kept.entries.values_mut() {
+            if !entry.guard_pending() {
+                if entry.is_profile_stale() {
+                    entry.profile_stale = Some(true);
+                }
+                if entry.is_position_stale() {
+                    entry.position_stale = Some(true);
+                }
+                entry.stale = false;
+            }
+        }
+    }
+    // Quarantine expired entries beside the journal, as corrupt journals
+    // are, instead of losing them with the rewrite. If the copy cannot be
+    // written the entries stay in the journal for a later recovery.
+    if !expired.is_empty() {
+        let aside = directory.join("display-recovery.expired.json");
+        let quarantined: BTreeMap<String, Entry> = expired.iter().cloned().collect();
+        match butterpollo_session::state::write_json(&aside, &quarantined) {
+            Ok(()) => tracing::warn!(
+                quarantined = %aside.display(),
+                displays = expired.len(),
+                "expired display recovery entries quarantined"
+            ),
+            Err(error) => {
+                tracing::warn!(error = %format!("{error:#}"), "could not quarantine expired display recovery entries; keeping them in the journal");
+                for (id, entry) in expired {
+                    kept.entries.entry(id).or_insert(entry);
+                }
+            }
         }
     }
     butterpollo_session::state::write_json(path, &kept)?;
@@ -416,14 +612,14 @@ pub(super) fn restore_scale_needed(
 /// is then the requested or the original one, so the original comes back only
 /// when the resolution and the refresh each are. Any other mode, such as one
 /// the user set by hand after the crash, stays.
-pub(super) fn restore_mode_needed(
+pub(crate) fn restore_mode_needed(
     requested: bool,
     current: Mode,
     applied: Mode,
     previous: Mode,
 ) -> bool {
     let size = |mode: Mode| (mode.0, mode.1);
-    let rate_matches = |a: u32, b: u32| a.abs_diff(b) <= 100;
+    let rate_matches = butterpollo_media_policy::display_policy::refresh_matches_exact;
     let mode_matches = |a: Mode, b: Mode| size(a) == size(b) && rate_matches(a.2, b.2);
     mode_matches(current, applied)
         || (requested

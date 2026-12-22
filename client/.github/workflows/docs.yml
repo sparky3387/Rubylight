@@ -22,6 +22,7 @@ jobs:
           python3 scripts/test_generate_settings.py
           python3 scripts/test_gen_design_tokens.py
           python3 scripts/test_gen_webos_repo.py
+          python3 scripts/test_gen_ios_source.py
           python3 scripts/test_gen_flatpak_repo_meta.py
           python3 scripts/test_gen_homebrew_cask.py
           node --test scripts/check-doc-links.test.mjs scripts/build-release.test.mjs scripts/add-device-results.test.mjs scripts/device-docs.test.mjs scripts/device-results-issue.test.mjs

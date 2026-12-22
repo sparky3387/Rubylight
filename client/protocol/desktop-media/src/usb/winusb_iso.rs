@@ -120,6 +120,9 @@ pub(in crate::usb) struct EndpointInfo {
 pub(in crate::usb) trait WinUsbPortReset {
     fn reset_pipe(&self, interface: u8, endpoint: u8) -> Result<(), i32>;
     fn set_alt(&self, interface: u8, setting: u8) -> Result<(), i32>;
+    fn current_alt(&self, _interface: u8) -> Option<u8> {
+        None
+    }
 }
 
 /// Alternate-setting endpoint descriptors: `(interface, alt_setting) -> [(endpoint, max_packet, max_bytes_per_interval)]`.
@@ -147,14 +150,19 @@ pub(in crate::usb) fn winusb_reset_port(
         }
     }
 
-    let (interfaces, old_pipes): (Vec<u8>, Vec<(u8, u8)>) = {
+    let (interfaces, old_pipes, has_nonzero_alt): (Vec<u8>, Vec<(u8, u8)>, Vec<bool>) = {
         let guard: MutexGuard<'_, ResettableState> = state.lock().unwrap_or_else(PoisonError::into_inner);
         let pipes = guard
             .endpoints
             .iter()
             .map(|(&ep, info)| (info.interface, ep))
             .collect();
-        (guard.interfaces.clone(), pipes)
+        let nonzero = guard
+            .interfaces
+            .iter()
+            .map(|&iface| guard.alt_endpoints.keys().any(|&(i, alt)| i == iface && alt != 0))
+            .collect();
+        (guard.interfaces.clone(), pipes, nonzero)
     };
 
     for (iface, ep) in old_pipes {
@@ -163,17 +171,36 @@ pub(in crate::usb) fn winusb_reset_port(
         }
     }
 
-    for &iface in &interfaces {
-        if let Err(errno) = ops.set_alt(iface, 0) {
-            return Reply::failed(errno);
+    let mut switched_or_alt0 = Vec::with_capacity(interfaces.len());
+    let mut first_err: Option<i32> = None;
+    for (&iface, &has_alt) in interfaces.iter().zip(&has_nonzero_alt) {
+        if !has_alt || ops.current_alt(iface) == Some(0) {
+            switched_or_alt0.push(iface);
+            continue;
+        }
+        match ops.set_alt(iface, 0) {
+            Ok(()) => switched_or_alt0.push(iface),
+            Err(errno) => {
+                if first_err.is_none() {
+                    first_err = Some(errno);
+                }
+            }
         }
     }
 
     let mut alt0_pipes = Vec::new();
     {
         let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-        guard.endpoints.clear();
-        for &iface in &interfaces {
+        if first_err.is_none() {
+            guard.endpoints.clear();
+        } else {
+            // Preserve endpoints for interfaces whose alt-setting reset failed while updating
+            // every interface that already switched to (or stayed on) alt 0.
+            guard
+                .endpoints
+                .retain(|_, info| !switched_or_alt0.contains(&info.interface));
+        }
+        for &iface in &switched_or_alt0 {
             if let Some(updated) = guard.alt_endpoints.get(&(iface, 0)).cloned() {
                 for (ep, max_packet, max_bytes_per_interval) in updated {
                     guard.endpoints.insert(
@@ -188,6 +215,10 @@ pub(in crate::usb) fn winusb_reset_port(
                 }
             }
         }
+    }
+
+    if let Some(errno) = first_err {
+        return Reply::failed(errno);
     }
 
     for (iface, ep) in alt0_pipes {

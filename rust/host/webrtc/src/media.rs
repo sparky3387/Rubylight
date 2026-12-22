@@ -21,6 +21,7 @@ mod handle;
 mod pacing;
 mod worker;
 
+use engine::share_av1_without_temporal_delimiters;
 pub use engine::{Engine, strip_av1_temporal_delimiters};
 pub use handle::{AudioSender, CandidateSender, ControlSender, Feed, Followers, MediaHandle};
 pub use pacing::{Batch, SendQueue};
@@ -34,7 +35,7 @@ use worker::{
     DATAGRAM_BUF_MAX_RETAINED_CAP, DATAGRAM_POOL_CAP, DatagramPool, MAX_COMMANDS_PER_PASS,
     RECV_ERROR_BACKOFF, RECV_ERRORS_BEFORE_BACKOFF, drain_commands, enforce_backlog,
     handle_command, note_channel_send, receive_loop, recv_error_backoff, send_due, start_threads,
-    sync_pacing_bitrate,
+    sync_pacing_bitrate, sync_pacing_destination,
 };
 
 /// Socket send buffer: a 4K keyframe is a few hundred KB sent in one pacing pass.
@@ -91,6 +92,9 @@ impl Pacing {
 #[derive(Clone, Copy, Debug)]
 pub struct TransportOptions {
     pub pacing: Pacing,
+    /// Whether host bitrate adaptation (`bitrate_adaptation != off`) is enabled; when off,
+    /// WebRTC BWE updates leave both the encoded bitrate and automatic WAN pacing unchanged.
+    pub bitrate_adaptation: bool,
     pub video_queue: usize,
     pub audio_queue: usize,
     pub datagram_queue: usize,
@@ -103,6 +107,7 @@ impl Default for TransportOptions {
     fn default() -> Self {
         Self {
             pacing: Pacing::DEFAULT,
+            bitrate_adaptation: true,
             video_queue: DEFAULT_VIDEO_QUEUE,
             audio_queue: DEFAULT_AUDIO_QUEUE,
             datagram_queue: DEFAULT_DATAGRAM_QUEUE,
@@ -217,7 +222,7 @@ impl FrameData {
     /// The buffer every transport sends from, ready for `codec`.
     pub(crate) fn share(self, codec: VideoCodec) -> Result<Arc<[u8]>> {
         Ok(match (self, codec) {
-            (Self::Owned(data), VideoCodec::Av1) => strip_av1_temporal_delimiters(data)?.into(),
+            (Self::Owned(data), VideoCodec::Av1) => share_av1_without_temporal_delimiters(data)?,
             (Self::Owned(data), _) => data.into(),
             (Self::Shared(data), _) => data,
         })

@@ -18,17 +18,126 @@ pub(super) use ffi::{
     validate_winusb_iso_out_table, win32_error_to_errno, UsbdIsoPacketDescriptor,
 };
 
+mod cancel {
+    use std::collections::{HashMap, HashSet};
+    use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+    use nightjar_core::usb::wire;
+
+    #[derive(Default)]
+    struct CancelState<E> {
+        closed: bool,
+        active: HashMap<u32, E>,
+        pending_unlinks: HashSet<u32>,
+    }
+
+    pub(super) struct CancelRegistry<E> {
+        state: Mutex<CancelState<E>>,
+    }
+
+    impl<E> Default for CancelRegistry<E> {
+        fn default() -> Self {
+            Self {
+                state: Mutex::new(CancelState {
+                    closed: false,
+                    active: HashMap::new(),
+                    pending_unlinks: HashSet::new(),
+                }),
+            }
+        }
+    }
+
+    impl<E: Clone> CancelRegistry<E> {
+        fn lock(&self) -> MutexGuard<'_, CancelState<E>> {
+            self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        }
+
+        pub(super) fn begin(
+            self: &Arc<Self>,
+            seqnum: u32,
+            event: E,
+        ) -> Result<InFlightCancel<E>, i32> {
+            let guard = {
+                let mut state = self.lock();
+                if state.closed || state.pending_unlinks.remove(&seqnum) {
+                    None
+                } else {
+                    state.active.insert(seqnum, event.clone());
+                    Some(InFlightCancel {
+                        registry: Arc::clone(self),
+                        seqnum,
+                        event: Some(event),
+                    })
+                }
+            };
+            // Drop `event` outside `state` lock when aborted so pooled handles return without lock nesting.
+            guard.ok_or(wire::ECONNRESET)
+        }
+
+        pub(super) fn request_unlink(&self, seqnum: u32) -> Option<E> {
+            let mut state = self.lock();
+            if let Some(ev) = state.active.get(&seqnum).cloned() {
+                return Some(ev);
+            }
+            if !state.closed {
+                state.pending_unlinks.insert(seqnum);
+            }
+            None
+        }
+
+        pub(super) fn finish_unlink(&self, seqnum: u32) {
+            self.lock().pending_unlinks.remove(&seqnum);
+        }
+
+        pub(super) fn close_all(&self) -> Vec<E> {
+            let mut state = self.lock();
+            state.closed = true;
+            state.pending_unlinks.clear();
+            state.active.values().cloned().collect()
+        }
+    }
+
+    pub(super) struct InFlightCancel<E: Clone> {
+        registry: Arc<CancelRegistry<E>>,
+        seqnum: u32,
+        event: Option<E>,
+    }
+
+    impl<E: Clone> InFlightCancel<E> {
+        pub(super) fn event(&self) -> &E {
+            self.event.as_ref().expect("cancel event valid until drop")
+        }
+    }
+
+    impl<E: Clone> Drop for InFlightCancel<E> {
+        fn drop(&mut self) {
+            let removed = {
+                let mut state = self.registry.lock();
+                state.active.remove(&self.seqnum)
+            };
+            drop(removed);
+            drop(self.event.take());
+        }
+    }
+}
+
 #[cfg(windows)]
 mod platform {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
-    use nightjar_core::usb::{wire, Blocking, BlockingDevice, Direction, Reply, Transfer, UsbDevice};
-    use windows::Win32::Foundation::{GetLastError, ERROR_IO_PENDING, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use nightjar_core::usb::{
+        wire, Blocking, BlockingDevice, Completion, Direction, Reply, Transfer, UsbDevice,
+    };
+    use windows::Win32::Foundation::{
+        GetLastError, ERROR_IO_PENDING, HANDLE, WAIT_EVENT, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows::Win32::System::IO::{CancelIoEx, OVERLAPPED};
-    use windows::Win32::System::Threading::WaitForSingleObject;
+    use windows::Win32::System::Threading::{SetEvent, WaitForMultipleObjects, INFINITE};
+
+    use super::cancel::CancelRegistry;
 
     use super::ffi::{
         api, control_target_endpoint, control_target_interface, overlapped_error_to_errno,
@@ -47,7 +156,6 @@ mod platform {
     const URB_ZERO_PACKET: u32 = 0x40;
     const CONTROL_TIMEOUT: Duration = Duration::from_secs(5);
     const ISO_TIMEOUT: Duration = Duration::from_secs(5);
-    const POLL_MS: u32 = 10;
 
     struct State {
         configuration: u8,
@@ -65,6 +173,53 @@ mod platform {
         iso_streams: Mutex<HashMap<u8, Arc<Mutex<IsoEndpointState>>>>,
         iso_pools: Mutex<IsoPoolState<IsoSlot>>,
         event_pool: Arc<Mutex<Vec<OwnedEvent>>>,
+        cancels: Arc<CancelRegistry<Arc<PooledEvent>>>,
+    }
+
+    struct CancelableWinUsb {
+        blocking: Blocking<WinUsbDevice>,
+        cancels: Arc<CancelRegistry<Arc<PooledEvent>>>,
+    }
+
+    impl UsbDevice for CancelableWinUsb {
+        fn describe(&self) -> wire::Device {
+            self.blocking.describe()
+        }
+
+        fn class(&self) -> u8 {
+            self.blocking.class()
+        }
+
+        fn submit(&self, transfer: Transfer, done: Completion) {
+            self.blocking.submit(transfer, done);
+        }
+
+        fn unlink(&self, seqnum: u32) {
+            if let Some(ev) = self.cancels.request_unlink(seqnum) {
+                // SAFETY: `ev.handle()` is an open manual-reset Win32 event kept alive by `Arc<PooledEvent>`.
+                unsafe {
+                    let _ = SetEvent(ev.handle());
+                }
+            }
+            self.blocking.unlink(seqnum);
+            self.cancels.finish_unlink(seqnum);
+        }
+
+        fn close(&self) {
+            for ev in self.cancels.close_all() {
+                // SAFETY: `ev.handle()` is an open manual-reset Win32 event kept alive by `Arc<PooledEvent>`.
+                unsafe {
+                    let _ = SetEvent(ev.handle());
+                }
+            }
+            self.blocking.close();
+        }
+    }
+
+    impl Drop for CancelableWinUsb {
+        fn drop(&mut self) {
+            UsbDevice::close(self);
+        }
     }
 
     impl WinUsbDevice {
@@ -126,6 +281,7 @@ mod platform {
             if ok != 0 {
                 Ok(transferred)
             } else {
+                // SAFETY: reads the calling thread's Win32 last-error code after `get_overlapped_result` failed.
                 let err = unsafe { GetLastError().0 };
                 Err(win32_error_to_errno(err))
             }
@@ -134,35 +290,39 @@ mod platform {
         /// Waits for an overlapped WinUSB call to complete, cancelling via `CancelIoEx` and
         /// draining `WinUsb_GetOverlappedResult(..., TRUE)` before returning so caller buffers
         /// and iso registrations are never touched after return.
+        ///
+        /// Blocks simultaneously on `overlapped.hEvent` and `cancel_handle` via
+        /// `WaitForMultipleObjects` so transfers neither wake periodically nor lag behind a
+        /// poll interval when `unlink()` or `close()` runs.
         fn wait_overlapped(
             &self,
             entry: InterfaceEntry,
             overlapped: &mut OVERLAPPED,
             timeout: Option<Duration>,
             cancelled: &AtomicBool,
+            cancel_handle: HANDLE,
         ) -> Result<u32, i32> {
-            let deadline = timeout.map(|d| Instant::now() + d);
             let mut cancel_reason: Option<i32> = None;
 
-            loop {
-                // SAFETY: `overlapped.hEvent` is a valid manual-reset event owned by caller.
-                let wait = unsafe { WaitForSingleObject(overlapped.hEvent, POLL_MS) };
+            if cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::Acquire) {
+                cancel_reason = Some(wire::ECONNRESET);
+            } else {
+                let wait_ms = match timeout {
+                    None => INFINITE,
+                    Some(d) => d.as_millis().min(u128::from(INFINITE - 1)) as u32,
+                };
+                let handles = [overlapped.hEvent, cancel_handle];
+                // SAFETY: `overlapped.hEvent` and `cancel_handle` are valid manual-reset Win32
+                // events owned by the caller's guards for the full duration of this wait.
+                let wait = unsafe { WaitForMultipleObjects(&handles, false, wait_ms) };
                 if wait == WAIT_OBJECT_0 {
-                    break;
-                }
-                if wait != WAIT_TIMEOUT {
-                    cancel_reason = Some(wire::EPROTO);
-                    break;
-                }
-                if cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::Acquire) {
+                    // I/O signaled completion.
+                } else if wait == WAIT_EVENT(WAIT_OBJECT_0.0 + 1) {
                     cancel_reason = Some(wire::ECONNRESET);
-                    break;
-                }
-                if let Some(limit) = deadline
-                    && Instant::now() >= limit
-                {
+                } else if wait == WAIT_TIMEOUT {
                     cancel_reason = Some(wire::ETIMEDOUT);
-                    break;
+                } else {
+                    cancel_reason = Some(wire::EPROTO);
                 }
             }
 
@@ -183,6 +343,7 @@ mod platform {
             if ok != 0 {
                 return Ok(transferred);
             }
+            // SAFETY: reads the calling thread's Win32 last-error code after `get_overlapped_result` failed.
             let err = unsafe { GetLastError().0 };
             let final_reason = if cancel_reason.is_none()
                 && (cancelled.load(Ordering::SeqCst) || self.closed.load(Ordering::Acquire))
@@ -214,6 +375,7 @@ mod platform {
             // SAFETY: `entry.winusb` is an open WinUSB handle for `interface`.
             let ok = unsafe { (self.api.set_alt)(entry.winusb, setting) };
             if ok == 0 {
+                // SAFETY: reads the calling thread's Win32 last-error code after `set_alt` failed.
                 let err = unsafe { GetLastError().0 };
                 self.invalidate_iso_pools(Some(interface));
                 return Reply::failed(win32_error_to_errno(err));
@@ -265,6 +427,7 @@ mod platform {
                 .unwrap_or_else(PoisonError::into_inner)
                 .reset();
             if ok == 0 {
+                // SAFETY: reads the calling thread's Win32 last-error code after `reset_pipe` failed.
                 let err = unsafe { GetLastError().0 };
                 Reply::failed(win32_error_to_errno(err))
             } else {
@@ -279,6 +442,7 @@ mod platform {
                     let Some(entry) = self.0.interface_handle(Some(interface)) else {
                         return Err(wire::ENODEV);
                     };
+                    // SAFETY: `entry.winusb` is an open WinUSB interface handle owned by `WinUsbDevice`.
                     unsafe {
                         let _ = (self.0.api.abort_pipe)(entry.winusb, endpoint);
                         if endpoint & 0x80 != 0 {
@@ -296,11 +460,24 @@ mod platform {
                     let Some(entry) = self.0.interface_handle(Some(interface)) else {
                         return Err(wire::ENODEV);
                     };
+                    // SAFETY: `entry.winusb` is an open WinUSB interface handle for `interface`.
                     if unsafe { (self.0.api.set_alt)(entry.winusb, setting) } == 0 {
+                        // SAFETY: reads the calling thread's Win32 last-error code after `set_alt` failed.
                         let err = unsafe { GetLastError().0 };
                         return Err(win32_error_to_errno(err));
                     }
                     Ok(())
+                }
+
+                fn current_alt(&self, interface: u8) -> Option<u8> {
+                    let entry = self.0.interface_handle(Some(interface))?;
+                    let mut alt = 0u8;
+                    // SAFETY: `entry.winusb` is an open WinUSB interface handle and `&mut alt` is valid.
+                    if unsafe { (self.0.api.get_alt)(entry.winusb, &mut alt) } != 0 {
+                        Some(alt)
+                    } else {
+                        None
+                    }
                 }
             }
 
@@ -312,7 +489,12 @@ mod platform {
             reply
         }
 
-        fn control(&self, transfer: &Transfer, cancelled: &AtomicBool) -> Reply {
+        fn control(
+            &self,
+            transfer: &Transfer,
+            cancelled: &AtomicBool,
+            cancel_handle: HANDLE,
+        ) -> Reply {
             let setup = &transfer.setup;
             match standard(setup) {
                 Some(Standard::SetConfiguration(value)) => {
@@ -386,9 +568,16 @@ mod platform {
             let moved = if ok != 0 {
                 self.complete_overlapped(entry, &mut overlapped)
             } else {
+                // SAFETY: reads the calling thread's Win32 last-error code after `control_transfer` failed.
                 let err = unsafe { GetLastError().0 };
                 if err == ERROR_IO_PENDING.0 {
-                    self.wait_overlapped(entry, &mut overlapped, Some(CONTROL_TIMEOUT), cancelled)
+                    self.wait_overlapped(
+                        entry,
+                        &mut overlapped,
+                        Some(CONTROL_TIMEOUT),
+                        cancelled,
+                        cancel_handle,
+                    )
                 } else {
                     Err(win32_error_to_errno(err))
                 }
@@ -410,6 +599,7 @@ mod platform {
             max_packet: u16,
             transfer: &Transfer,
             cancelled: &AtomicBool,
+            cancel_handle: HANDLE,
         ) -> Reply {
             let submit = |buf: *mut u8, len: u32, is_in: bool| -> Result<u32, i32> {
                 let event = PooledEvent::acquire(&self.event_pool)?;
@@ -423,9 +613,10 @@ mod platform {
                 if ok != 0 {
                     self.complete_overlapped(entry, &mut overlapped)
                 } else {
+                    // SAFETY: reads the calling thread's Win32 last-error code after `read_pipe`/`write_pipe` failed.
                     let err = unsafe { GetLastError().0 };
                     if err == ERROR_IO_PENDING.0 {
-                        self.wait_overlapped(entry, &mut overlapped, None, cancelled)
+                        self.wait_overlapped(entry, &mut overlapped, None, cancelled, cancel_handle)
                     } else {
                         Err(win32_error_to_errno(err))
                     }
@@ -465,7 +656,13 @@ mod platform {
             }
         }
 
-        fn isochronous(&self, address: u8, transfer: &Transfer, cancelled: &AtomicBool) -> Reply {
+        fn isochronous(
+            &self,
+            address: u8,
+            transfer: &Transfer,
+            cancelled: &AtomicBool,
+            cancel_handle: HANDLE,
+        ) -> Reply {
             let total = match iso_plan(transfer) {
                 Ok(total) => total,
                 Err(status) => return Reply::failed(status),
@@ -497,32 +694,53 @@ mod platform {
             let reply = match transfer.direction {
                 Direction::In => {
                     let mut descs = vec![UsbdIsoPacketDescriptor::default(); transfer.iso.len()];
-                    let result = self.submit_iso(entry, &ep_stream, cancelled, |try_cont, ov| unsafe {
-                        (self.api.read_isoch_pipe_asap)(
-                            slot.handle,
-                            0,
-                            total as u32,
-                            WinBool::from(try_cont),
-                            descs.len() as u32,
-                            descs.as_mut_ptr(),
-                            ov,
-                        )
-                    });
+                    let result = self.submit_iso(
+                        entry,
+                        &ep_stream,
+                        cancelled,
+                        cancel_handle,
+                        |try_cont, ov| {
+                            // SAFETY: `slot.handle` is a registered WinUSB isoch buffer covering
+                            // `total` bytes, `descs` is a valid writable array for this transfer,
+                            // and `submit_iso` drains `ov` before either buffer can drop.
+                            unsafe {
+                                (self.api.read_isoch_pipe_asap)(
+                                    slot.handle,
+                                    0,
+                                    total as u32,
+                                    WinBool::from(try_cont),
+                                    descs.len() as u32,
+                                    descs.as_mut_ptr(),
+                                    ov,
+                                )
+                            }
+                        },
+                    );
                     match result {
                         Ok(_) => pack_winusb_iso_in(transfer.length, &transfer.iso, &descs, &slot.buffer[..total]),
                         Err(status) => Reply::failed(status),
                     }
                 }
                 Direction::Out => {
-                    let result = self.submit_iso(entry, &ep_stream, cancelled, |try_cont, ov| unsafe {
-                        (self.api.write_isoch_pipe_asap)(
-                            slot.handle,
-                            0,
-                            total as u32,
-                            WinBool::from(try_cont),
-                            ov,
-                        )
-                    });
+                    let result = self.submit_iso(
+                        entry,
+                        &ep_stream,
+                        cancelled,
+                        cancel_handle,
+                        |try_cont, ov| {
+                            // SAFETY: `slot.handle` is a registered WinUSB isoch buffer covering
+                            // `total` bytes and `submit_iso` drains `ov` before `slot` is released.
+                            unsafe {
+                                (self.api.write_isoch_pipe_asap)(
+                                    slot.handle,
+                                    0,
+                                    total as u32,
+                                    WinBool::from(try_cont),
+                                    ov,
+                                )
+                            }
+                        },
+                    );
                     match result {
                         Ok(transferred) => pack_winusb_iso_out(transfer.length, &transfer.iso, transferred),
                         Err(status) => Reply::failed(status),
@@ -538,6 +756,7 @@ mod platform {
             entry: InterfaceEntry,
             ep_stream: &Arc<Mutex<IsoEndpointState>>,
             cancelled: &AtomicBool,
+            cancel_handle: HANDLE,
             mut issue: impl FnMut(bool, *mut OVERLAPPED) -> WinBool,
         ) -> Result<u32, i32> {
             let event = PooledEvent::acquire(&self.event_pool)?;
@@ -547,6 +766,7 @@ mod platform {
                 if issue(try_continue, &mut overlapped) != 0 {
                     Ok(true)
                 } else {
+                    // SAFETY: reads the calling thread's Win32 last-error code after the isoch submit failed.
                     let err = unsafe { GetLastError().0 };
                     if err == ERROR_IO_PENDING.0 {
                         Ok(false)
@@ -558,7 +778,13 @@ mod platform {
             let result = if immediate {
                 self.complete_overlapped(entry, &mut overlapped)
             } else {
-                self.wait_overlapped(entry, &mut overlapped, Some(ISO_TIMEOUT), cancelled)
+                self.wait_overlapped(
+                    entry,
+                    &mut overlapped,
+                    Some(ISO_TIMEOUT),
+                    cancelled,
+                    cancel_handle,
+                )
             };
             ep_stream
                 .lock()
@@ -571,6 +797,12 @@ mod platform {
     impl Drop for WinUsbDevice {
         fn drop(&mut self) {
             self.closed.store(true, Ordering::Release);
+            for ev in self.cancels.close_all() {
+                // SAFETY: `ev.handle()` is an open manual-reset Win32 event kept alive by `Arc<PooledEvent>`.
+                unsafe {
+                    let _ = SetEvent(ev.handle());
+                }
+            }
             self.invalidate_iso_pools(None);
             self.state().handles.close_all(self.api);
         }
@@ -592,21 +824,39 @@ mod platform {
             if self.closed.load(Ordering::Acquire) {
                 return Reply::failed(wire::ESHUTDOWN);
             }
+            if cancelled.load(Ordering::SeqCst) {
+                return Reply::failed(wire::ECONNRESET);
+            }
+            let event = match PooledEvent::acquire(&self.event_pool) {
+                Ok(ev) => Arc::new(ev),
+                Err(status) => return Reply::failed(status),
+            };
+            let cancel_guard = match self.cancels.begin(transfer.seqnum, event) {
+                Ok(guard) => guard,
+                Err(status) => return Reply::failed(status),
+            };
+            let cancel_handle = cancel_guard.event().handle();
             if transfer.is_control() {
-                return self.control(transfer, cancelled);
+                return self.control(transfer, cancelled, cancel_handle);
             }
             let address = transfer.endpoint | if transfer.direction == Direction::In { 0x80 } else { 0 };
             if transfer.is_isochronous() {
-                return self.isochronous(address, transfer, cancelled);
+                return self.isochronous(address, transfer, cancelled, cancel_handle);
             }
             let Some((entry, info)) = self.endpoint_entry(address) else {
                 return Reply::failed(wire::EPIPE);
             };
-            self.pipe_transfer(entry, address, info.max_packet, transfer, cancelled)
+            self.pipe_transfer(entry, address, info.max_packet, transfer, cancelled, cancel_handle)
         }
 
         fn close(&self) {
             self.closed.store(true, Ordering::Release);
+            for ev in self.cancels.close_all() {
+                // SAFETY: `ev.handle()` is an open manual-reset Win32 event kept alive by `Arc<PooledEvent>`.
+                unsafe {
+                    let _ = SetEvent(ev.handle());
+                }
+            }
             self.invalidate_iso_pools(None);
             self.state().handles.close_all(self.api);
         }
@@ -648,6 +898,7 @@ mod platform {
         let mut active_alts = HashMap::new();
         for (&num, &entry) in &handles.interfaces {
             let mut current_alt = 0u8;
+            // SAFETY: `entry.winusb` is a live WinUSB handle opened above and `&mut current_alt` is valid.
             if unsafe { (api.get_alt)(entry.winusb, &mut current_alt) } == 0 {
                 current_alt = 0;
             }
@@ -668,6 +919,7 @@ mod platform {
                 if let Some(entry) = entry {
                     for pipe_idx in 0..setting.num_endpoints() {
                         let mut pipe_info = WinUsbPipeInformationEx::default();
+                        // SAFETY: `entry.winusb` is a live WinUSB handle opened above and `&mut pipe_info` is valid.
                         if unsafe { (api.query_pipe_ex)(entry.winusb, alt, pipe_idx, &mut pipe_info) } != 0 {
                             pipe_ex_map.insert(pipe_info.pipe_id, pipe_info);
                         }
@@ -728,6 +980,7 @@ mod platform {
             interfaces: config.num_interfaces(),
         };
 
+        let cancels = Arc::new(CancelRegistry::default());
         let device = WinUsbDevice {
             api,
             described,
@@ -746,10 +999,56 @@ mod platform {
             iso_streams: Mutex::new(HashMap::new()),
             iso_pools: Mutex::new(IsoPoolState::default()),
             event_pool: Arc::new(Mutex::new(Vec::new())),
+            cancels: Arc::clone(&cancels),
         };
-        Ok(Arc::new(Blocking::new(device)))
+        Ok(Arc::new(CancelableWinUsb {
+            blocking: Blocking::new(device),
+            cancels,
+        }))
     }
 }
 
 #[cfg(windows)]
 pub(super) use platform::open_device;
+
+#[cfg(test)]
+mod cancel_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use nightjar_core::usb::wire;
+
+    use super::cancel::CancelRegistry;
+
+    #[test]
+    fn unlink_signals_active_transfer_and_cleans_up_pre_begin_races() {
+        let reg: Arc<CancelRegistry<Arc<AtomicBool>>> = Arc::new(CancelRegistry::default());
+
+        let ev1 = Arc::new(AtomicBool::new(false));
+        let g1 = reg.begin(10, Arc::clone(&ev1)).expect("active seqnum 10 registered");
+        assert!(!g1.event().load(Ordering::Acquire));
+
+        let signaled = reg.request_unlink(10).expect("active seqnum returns its cancel handle");
+        signaled.store(true, Ordering::Release);
+        assert!(g1.event().load(Ordering::Acquire));
+        drop(g1);
+        reg.finish_unlink(10);
+
+        // Pre-begin unlink aborts the transfer before it allocates/waits on I/O, and
+        // `finish_unlink` removes unconsumed queued unlinks cleanly.
+        assert!(reg.request_unlink(20).is_none());
+        let ev2 = Arc::new(AtomicBool::new(false));
+        assert!(matches!(reg.begin(20, ev2), Err(wire::ECONNRESET)));
+        reg.finish_unlink(20);
+
+        // Once closed, all active handles are returned for signaling and new begins fail.
+        let ev3 = Arc::new(AtomicBool::new(false));
+        let g3 = reg.begin(30, Arc::clone(&ev3)).expect("seqnum 30 registered before close");
+        for ev in reg.close_all() {
+            ev.store(true, Ordering::Release);
+        }
+        assert!(ev3.load(Ordering::Acquire));
+        drop(g3);
+        assert!(matches!(reg.begin(31, Arc::new(AtomicBool::new(false))), Err(wire::ECONNRESET)));
+    }
+}

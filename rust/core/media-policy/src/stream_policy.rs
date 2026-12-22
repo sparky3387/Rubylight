@@ -131,7 +131,13 @@ pub fn apply(stream: &mut Negotiated, launch_millihz: u32, config: &Config) {
     // where `limit_framerate` only aligns encoder timestamps to the launch
     // rate. Turned on here, the stream is encoded at the launch rate.
     let limit = config.boolean("limit_framerate", false);
-    if limit && (1..=4_000_000).contains(&launch_millihz) {
+    // Preserve an RTSP fractional refinement of an integer launch rate (e.g.
+    // launch=60000 refined by clientRefreshRateX100:5994 -> 59940) even when
+    // `limit_framerate` is enabled, while still clamping genuine rate jumps.
+    let refines_launch_fractional = launch_millihz.is_multiple_of(1000)
+        && !stream.fps_millihz().is_multiple_of(1000)
+        && stream.fps_millihz().saturating_add(500) / 1000 == launch_millihz / 1000;
+    if limit && (1..=4_000_000).contains(&launch_millihz) && !refines_launch_fractional {
         stream.rate_millihz = launch_millihz;
     } else if (1000..=4_000_000).contains(&launch_millihz)
         && stream.fps_millihz() == stream.fps.saturating_mul(1000)
@@ -143,12 +149,15 @@ pub fn apply(stream: &mut Negotiated, launch_millihz: u32, config: &Config) {
         // exact millihertz rate instead of snapping to the rounded integer.
         stream.rate_millihz = launch_millihz;
     }
+    // The host-wide FEC share stops at 80 (`fec_percentage`): saves refuse
+    // more, and a hand-edited file above it streams at 80, reported once,
+    // instead of silently dropping error correction to zero. The budget
+    // below and the packetizer both read this clamped share.
     let fec = config.integer("fec_percentage", 20);
-    stream.launch_fec = if (0..=80).contains(&fec) {
-        fec as u8
-    } else {
-        0
-    };
+    if !(0..=80).contains(&fec) {
+        butterpollo_config::config::invalid("fec_percentage", config.get("fec_percentage", ""));
+    }
+    stream.launch_fec = fec.clamp(0, 80) as u8;
     stream.bitrate_kbps = encoder_share_kbps(stream, bitrate_ceiling_kbps(config));
 }
 /// `max_bitrate` in Kbps, or the most a bitrate field holds.
@@ -194,7 +203,7 @@ fn share_breakdown(stream: &Negotiated, ceiling: u64) -> BitrateBudget {
             fec_reserved = budget.saturating_sub(after_fec);
             budget = after_fec;
         }
-        let audio = u64::from(stream.audio_channels) * if stream.audio_quality { 256 } else { 96 };
+        let audio = u64::from(crate::audio_passthrough::negotiated_audio_kbps(stream));
         if stream.codec == 3 {
             // PyroWave's bitrate is the stream's whole wire budget, as
             // Vibeshine takes it: audio with its 50% parity and control come

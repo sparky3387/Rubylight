@@ -504,9 +504,14 @@ def main(argv=None):
     summary.add_argument('dirs', nargs='+', type=pathlib.Path)
     summary.add_argument('--out', type=pathlib.Path)
     args = parser.parse_args(argv)
-    if getattr(args, 'work', None):
-        # Encoding and scoring run in each arm's folder, so every path they get must be absolute.
-        args.work = args.work.resolve()
+    # Encoding and scoring run in each arm's folder, so every path they get must be absolute.
+    for name in ('work', 'amf_quality', 'package', 'client'):
+        if getattr(args, name, None):
+            setattr(args, name, getattr(args, name).resolve())
+    if getattr(args, 'ffmpeg', None) and (len(args.ffmpeg.parts) > 1 or args.ffmpeg.exists()):
+        args.ffmpeg = args.ffmpeg.resolve()
+    if getattr(args, 'clips', None):
+        args.clips = [clip.resolve() for clip in args.clips]
     if args.action == 'estimate':
         print(json.dumps(estimate(args.plan, args.centre)))
         return 0

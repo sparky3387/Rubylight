@@ -21,10 +21,26 @@ impl PlanesPass {
         if state.is_null() {
             return Err("no picture's planes to draw".into());
         }
-        // SAFETY: `state` is a live SDL_GPURenderState on the calling thread and `uniforms` is valid.
-        if !unsafe { SDL_SetGPURenderStateFragmentUniforms(state, 0, (uniforms as *const Uniforms).cast(), std::mem::size_of::<Uniforms>() as u32) } {
-            return Err(format!("the plane constants cannot be set: {}", crate::sdl::error()));
+        let key = state as usize;
+        let bits = UniformsBits::of(uniforms);
+        if self.last_uniforms.get(&key) == Some(&bits) {
+            return Ok(());
         }
+        // SAFETY: `state` is a live SDL_GPURenderState on the calling thread and `uniforms` is valid.
+        if !unsafe {
+            SDL_SetGPURenderStateFragmentUniforms(
+                state,
+                0,
+                (uniforms as *const Uniforms).cast(),
+                std::mem::size_of::<Uniforms>() as u32,
+            )
+        } {
+            return Err(format!(
+                "the plane constants cannot be set: {}",
+                crate::sdl::error()
+            ));
+        }
+        self.last_uniforms.insert(key, bits);
         Ok(())
     }
 
@@ -37,9 +53,25 @@ impl PlanesPass {
     /// # Safety
     /// `renderer` must be live and the pass the one made on it, its planes copied for `parameters`.
     #[cfg(test)]
-    pub unsafe fn draw_direct(&mut self, renderer: *mut SDL_Renderer, parameters: &[u32; 8], destination: &SDL_FRect, visible: (i32, i32), look: SdlLook) -> Result<(), String> {
+    pub unsafe fn draw_direct(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        parameters: &[u32; 8],
+        destination: &SDL_FRect,
+        visible: (i32, i32),
+        look: SdlLook,
+    ) -> Result<(), String> {
         // SAFETY: Caller guarantees `renderer` is live and matches this pass.
-        unsafe { self.draw_direct_warped(renderer, parameters, destination, visible, look, &frame_warp::WarpDraw::default()) }
+        unsafe {
+            self.draw_direct_warped(
+                renderer,
+                parameters,
+                destination,
+                visible,
+                look,
+                &frame_warp::WarpDraw::default(),
+            )
+        }
     }
 
     /// `draw_direct` with the picture shifted by Frame Warp's `warp`, its HUD mask uploaded when
@@ -47,13 +79,26 @@ impl PlanesPass {
     ///
     /// # Safety
     /// As `draw_direct`.
-    pub unsafe fn draw_direct_warped(&mut self, renderer: *mut SDL_Renderer, parameters: &[u32; 8], destination: &SDL_FRect, visible: (i32, i32), look: SdlLook,
-        warp: &frame_warp::WarpDraw) -> Result<(), String> {
+    pub unsafe fn draw_direct_warped(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        parameters: &[u32; 8],
+        destination: &SDL_FRect,
+        visible: (i32, i32),
+        look: SdlLook,
+        warp: &frame_warp::WarpDraw,
+    ) -> Result<(), String> {
         let mut viewport = SDL_Rect::default();
         // SAFETY: Caller guarantees `renderer` is live on the calling thread.
         unsafe {
             SDL_GetRenderViewport(renderer, &mut viewport);
-            let mut uniforms = direct_uniforms(parameters, destination, (viewport.x, viewport.y), visible, look);
+            let mut uniforms = direct_uniforms(
+                parameters,
+                destination,
+                (viewport.x, viewport.y),
+                visible,
+                look,
+            );
             if !warp.is_identity() {
                 let mask = self.ready_mask(renderer, warp);
                 uniforms.warp = warp.row(mask);
@@ -61,20 +106,43 @@ impl PlanesPass {
                 uniforms.warp_v2 = warp.v2_row();
             }
             self.set_uniforms(&uniforms)?;
-            let drawn = SDL_SetGPURenderState(renderer, self.active_state()) && SDL_RenderFillRect(renderer, destination);
-            let error = if drawn { String::new() } else { crate::sdl::error() };
+            let drawn = SDL_SetGPURenderState(renderer, self.active_state())
+                && SDL_RenderFillRect(renderer, destination);
+            let error = if drawn {
+                String::new()
+            } else {
+                crate::sdl::error()
+            };
             SDL_SetGPURenderState(renderer, ptr::null_mut());
-            if drawn { Ok(()) } else { Err(format!("the planes cannot be drawn into the back buffer: {error}")) }
+            if drawn {
+                Ok(())
+            } else {
+                Err(format!(
+                    "the planes cannot be drawn into the back buffer: {error}"
+                ))
+            }
         }
     }
 
     /// Whether the mask texture holds `warp`'s HUD mask for the shader, uploading it when it
     /// changed. A mask that cannot be made or uploaded is said once and drawn as none from then
     /// on: the HUD moves with the picture.
-    unsafe fn ready_mask(&mut self, renderer: *mut SDL_Renderer, warp: &frame_warp::WarpDraw) -> bool {
+    unsafe fn ready_mask(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        warp: &frame_warp::WarpDraw,
+    ) -> bool {
         let Some(hud) = warp.mask() else { return false };
-        if self.mask_failed { return false; }
-        if self.mask_made.as_ref().is_some_and(|made| Arc::ptr_eq(made, hud)) { return true; }
+        if self.mask_failed {
+            return false;
+        }
+        if self
+            .mask_made
+            .as_ref()
+            .is_some_and(|made| Arc::ptr_eq(made, hud))
+        {
+            return true;
+        }
         // SAFETY: Caller guarantees `renderer` is live on the calling thread.
         match unsafe { self.upload_mask(renderer, &hud.mask) } {
             Ok(()) => {
@@ -82,7 +150,9 @@ impl PlanesPass {
                 true
             }
             Err(error) => {
-                eprintln!("nightjar: Frame Warp: the HUD mask cannot reach the GPU ({error}); the HUD moves with the picture");
+                eprintln!(
+                    "nightjar: Frame Warp: the HUD mask cannot reach the GPU ({error}); the HUD moves with the picture"
+                );
                 self.mask_failed = true;
                 false
             }
@@ -91,35 +161,69 @@ impl PlanesPass {
 
     /// Uploads `mask` (`frame_warp::mask_bytes`) into the top left of the mask texture, ahead of
     /// the renderer's next draws. The first upload makes the texture and binds it.
-    unsafe fn upload_mask(&mut self, renderer: *mut SDL_Renderer, mask: &nightjar_core::frame_warp::Mask) -> Result<(), String> {
+    unsafe fn upload_mask(
+        &mut self,
+        renderer: *mut SDL_Renderer,
+        mask: &nightjar_core::frame_warp::Mask,
+    ) -> Result<(), String> {
         let (row, bytes) = frame_warp::mask_bytes(mask);
         let rows = u32::from(mask.height);
         if bytes.is_empty() || row as u32 > MASK_ROW_BYTES || rows > MASK_ROWS {
-            return Err(format!("a {}x{} mask is larger than its texture", mask.width, mask.height));
+            return Err(format!(
+                "a {}x{} mask is larger than its texture",
+                mask.width, mask.height
+            ));
         }
         // SAFETY: Caller guarantees `renderer` is live on the calling thread.
         unsafe {
             if self.mask.is_null() {
-                self.mask = SDL_CreateGPUTexture(self.device, &SDL_GPUTextureCreateInfo {
-                    r#type: SDL_GPU_TEXTURETYPE_2D, format: SDL_GPU_TEXTUREFORMAT_R8_UNORM, usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
-                    width: MASK_ROW_BYTES, height: MASK_ROWS, layer_count_or_depth: 1, num_levels: 1, sample_count: SDL_GPU_SAMPLECOUNT_1, ..Default::default() });
+                self.mask = SDL_CreateGPUTexture(
+                    self.device,
+                    &SDL_GPUTextureCreateInfo {
+                        r#type: SDL_GPU_TEXTURETYPE_2D,
+                        format: SDL_GPU_TEXTUREFORMAT_R8_UNORM,
+                        usage: SDL_GPU_TEXTUREUSAGE_SAMPLER,
+                        width: MASK_ROW_BYTES,
+                        height: MASK_ROWS,
+                        layer_count_or_depth: 1,
+                        num_levels: 1,
+                        sample_count: SDL_GPU_SAMPLECOUNT_1,
+                        ..Default::default()
+                    },
+                );
                 if self.mask.is_null() {
-                    return Err(format!("its texture could not be made: {}", crate::sdl::error()));
+                    return Err(format!(
+                        "its texture could not be made: {}",
+                        crate::sdl::error()
+                    ));
                 }
-                self.rebind_mask().map_err(|error| format!("its texture cannot be bound: {error}"))?;
+                self.rebind_mask()
+                    .map_err(|error| format!("its texture cannot be bound: {error}"))?;
             }
             // The draws queued so far read the mask before this upload replaces it.
             if !SDL_FlushRenderer(renderer) {
-                return Err(format!("the renderer cannot flush: {}", crate::sdl::error()));
+                return Err(format!(
+                    "the renderer cannot flush: {}",
+                    crate::sdl::error()
+                ));
             }
-            let transfer = SDL_CreateGPUTransferBuffer(self.device, &SDL_GPUTransferBufferCreateInfo {
-                usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, size: bytes.len() as u32, ..Default::default() });
+            let transfer = SDL_CreateGPUTransferBuffer(
+                self.device,
+                &SDL_GPUTransferBufferCreateInfo {
+                    usage: SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                    size: bytes.len() as u32,
+                    ..Default::default()
+                },
+            );
             if transfer.is_null() {
                 return Err(format!("no transfer buffer: {}", crate::sdl::error()));
             }
             let mapped = SDL_MapGPUTransferBuffer(self.device, transfer, false).cast::<u8>();
             let result = if mapped.is_null() {
-                Err(format!("the transfer buffer cannot be mapped: {}", crate::sdl::error()))
+                Err(format!(
+                    "the transfer buffer cannot be mapped: {}",
+                    crate::sdl::error()
+                ))
             } else {
                 ptr::copy_nonoverlapping(bytes.as_ptr(), mapped, bytes.len());
                 SDL_UnmapGPUTransferBuffer(self.device, transfer);
@@ -128,12 +232,32 @@ impl PlanesPass {
                     Err(format!("no GPU command buffer: {}", crate::sdl::error()))
                 } else {
                     let copy = SDL_BeginGPUCopyPass(commands);
-                    SDL_UploadToGPUTexture(copy,
-                        &SDL_GPUTextureTransferInfo { transfer_buffer: transfer, offset: 0, pixels_per_row: row as u32, rows_per_layer: rows },
-                        &SDL_GPUTextureRegion { texture: self.mask, w: row as u32, h: rows, d: 1, ..Default::default() },
-                        true);
+                    SDL_UploadToGPUTexture(
+                        copy,
+                        &SDL_GPUTextureTransferInfo {
+                            transfer_buffer: transfer,
+                            offset: 0,
+                            pixels_per_row: row as u32,
+                            rows_per_layer: rows,
+                        },
+                        &SDL_GPUTextureRegion {
+                            texture: self.mask,
+                            w: row as u32,
+                            h: rows,
+                            d: 1,
+                            ..Default::default()
+                        },
+                        true,
+                    );
                     SDL_EndGPUCopyPass(copy);
-                    if SDL_SubmitGPUCommandBuffer(commands) { Ok(()) } else { Err(format!("the upload cannot be submitted: {}", crate::sdl::error())) }
+                    if SDL_SubmitGPUCommandBuffer(commands) {
+                        Ok(())
+                    } else {
+                        Err(format!(
+                            "the upload cannot be submitted: {}",
+                            crate::sdl::error()
+                        ))
+                    }
                 }
             };
             // SDL keeps the buffer until the GPU is done with it.
@@ -162,6 +286,40 @@ pub struct Uniforms {
     pub warp_lens: [f32; 4],
     /// Its edge fill and HUD probe (`WarpDraw::v2_row`), read only beside a row that shifts.
     pub warp_v2: [f32; 4],
+}
+
+/// Bitwise snapshot of [`Uniforms`] used to skip redundant `SDL_SetGPURenderStateFragmentUniforms`
+/// calls when constants are unchanged across frames (avoids float NaN/`-0.0` pitfalls without
+/// unsafe padding casts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct UniformsBits {
+    parameters: [u32; 8],
+    destination: [u32; 4],
+    picture: [u32; 4],
+    output_scale: u32,
+    tonemap: [u32; 2],
+    unused: u32,
+    encoding: [u32; 4],
+    warp: [u32; 4],
+    warp_lens: [u32; 4],
+    warp_v2: [u32; 4],
+}
+
+impl UniformsBits {
+    pub(super) fn of(u: &Uniforms) -> Self {
+        Self {
+            parameters: u.parameters,
+            destination: u.destination.map(f32::to_bits),
+            picture: u.picture.map(f32::to_bits),
+            output_scale: u.output_scale.to_bits(),
+            tonemap: u.tonemap.map(f32::to_bits),
+            unused: u.unused.to_bits(),
+            encoding: u.encoding.map(f32::to_bits),
+            warp: u.warp.map(f32::to_bits),
+            warp_lens: u.warp_lens.map(f32::to_bits),
+            warp_v2: u.warp_v2.map(f32::to_bits),
+        }
+    }
 }
 
 /// The shader's flag for a draw straight into the target rectangle.
@@ -208,18 +366,30 @@ impl SdlLook {
             let target = SDL_GetRenderTarget(renderer);
             let (output, colorspace, sdr_white, output_headroom) = if target.is_null() {
                 let props = SDL_GetRendererProperties(renderer);
-                (props, SDL_GetNumberProperty(props, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, 0),
-                    SDL_PROP_RENDERER_SDR_WHITE_POINT_FLOAT, SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT)
+                (
+                    props,
+                    SDL_GetNumberProperty(props, SDL_PROP_RENDERER_OUTPUT_COLORSPACE_NUMBER, 0),
+                    SDL_PROP_RENDERER_SDR_WHITE_POINT_FLOAT,
+                    SDL_PROP_RENDERER_HDR_HEADROOM_FLOAT,
+                )
             } else {
                 let props = SDL_GetTextureProperties(target);
-                (props, SDL_GetNumberProperty(props, SDL_PROP_TEXTURE_COLORSPACE_NUMBER, 0),
-                    SDL_PROP_TEXTURE_SDR_WHITE_POINT_FLOAT, SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT)
+                (
+                    props,
+                    SDL_GetNumberProperty(props, SDL_PROP_TEXTURE_COLORSPACE_NUMBER, 0),
+                    SDL_PROP_TEXTURE_SDR_WHITE_POINT_FLOAT,
+                    SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT,
+                )
             };
             let mut color_scale = 1.0;
             SDL_GetRenderColorScale(renderer, &mut color_scale);
             Self {
                 // SDL leaves a texture's headroom out when it is 0, its default for the linear format.
-                texture_headroom: SDL_GetFloatProperty(SDL_GetTextureProperties(texture), SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT, 0.0),
+                texture_headroom: SDL_GetFloatProperty(
+                    SDL_GetTextureProperties(texture),
+                    SDL_PROP_TEXTURE_HDR_HEADROOM_FLOAT,
+                    0.0,
+                ),
                 output_headroom: SDL_GetFloatProperty(output, output_headroom, 0.0),
                 sdr_white: SDL_GetFloatProperty(output, sdr_white, 1.0),
                 color_scale,
@@ -232,16 +402,33 @@ impl SdlLook {
 
     /// SDL's TONEMAP_CHROME factors (`CalculateAdvancedShaderConstants`), None without a tone map.
     pub fn tonemap(&self) -> Option<(f32, f32)> {
-        (self.texture_headroom > self.output_headroom && self.output_headroom > 0.0)
-            .then(|| (self.output_headroom / (self.texture_headroom * self.texture_headroom), 1.0 / self.output_headroom))
+        (self.texture_headroom > self.output_headroom && self.output_headroom > 0.0).then(|| {
+            (
+                self.output_headroom / (self.texture_headroom * self.texture_headroom),
+                1.0 / self.output_headroom,
+            )
+        })
     }
 }
 
 /// The constants of a `draw_direct` into `destination` (render coordinates) of a viewport at `origin`.
-pub fn direct_uniforms(parameters: &[u32; 8], destination: &SDL_FRect, origin: (i32, i32), visible: (i32, i32), look: SdlLook) -> Uniforms {
+pub fn direct_uniforms(
+    parameters: &[u32; 8],
+    destination: &SDL_FRect,
+    origin: (i32, i32),
+    visible: (i32, i32),
+    look: SdlLook,
+) -> Uniforms {
     let mut parameters = *parameters;
     // A PQ target takes the scRGB a linear one would, encoded: the output colorspace stays scRGB.
-    parameters[6] |= DIRECT_FLAG | if look.pq_target { PQ_TARGET_FLAG } else if look.linear_output { 0 } else { SRGB_TARGET_FLAG };
+    parameters[6] |= DIRECT_FLAG
+        | if look.pq_target {
+            PQ_TARGET_FLAG
+        } else if look.linear_output {
+            0
+        } else {
+            SRGB_TARGET_FLAG
+        };
     // The swapchain the present would draw in gamma 2.2 gets the same encode from this draw.
     let [mode, min_nits, inv_range, _] = look.target_encoding;
     let gamma22 = look.pq_target && mode == 1.0 && inv_range > 0.0;
@@ -251,12 +438,21 @@ pub fn direct_uniforms(parameters: &[u32; 8], destination: &SDL_FRect, origin: (
     let (tonemap1, tonemap2) = look.tonemap().unwrap_or((0.0, 0.0));
     Uniforms {
         parameters,
-        destination: [destination.x + origin.0 as f32, destination.y + origin.1 as f32, destination.w.max(1.0), destination.h.max(1.0)],
+        destination: [
+            destination.x + origin.0 as f32,
+            destination.y + origin.1 as f32,
+            destination.w.max(1.0),
+            destination.h.max(1.0),
+        ],
         picture: [visible.0 as f32, visible.1 as f32, 0.0, 0.0],
         output_scale: look.sdr_white * look.color_scale,
         tonemap: [tonemap1, tonemap2],
         unused: 0.0,
-        encoding: if gamma22 { [min_nits, inv_range, 0.0, 0.0] } else { [0.0; 4] },
+        encoding: if gamma22 {
+            [min_nits, inv_range, 0.0, 0.0]
+        } else {
+            [0.0; 4]
+        },
         warp: [0.0; 4],
         warp_lens: nightjar_core::frame_warp::FLAT,
         warp_v2: [0.0; 4],

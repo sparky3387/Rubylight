@@ -96,6 +96,16 @@ public class HomeHeroTest {
         assertFalse(new com.limelight.ui.GlassButton(themed, null).getDefaultFocusHighlightEnabled());
     }
 
+    @Test
+    public void handheldQuickPlayAndTheFullRecentShelfHaveDistinctHeadings() {
+        for (HomeHero.Source source : Arrays.asList(HomeHero.Source.CONTINUE, HomeHero.Source.RECENT)) {
+            assertEquals(R.string.console_section_continue, ConsoleHomeAdapter.heroHeading(source, false));
+            assertEquals(R.string.console_row_recent, ConsoleHomeAdapter.heroHeading(source, true));
+        }
+        assertEquals(R.string.console_section_favourites, ConsoleHomeAdapter.heroHeading(HomeHero.Source.FAVOURITES, false));
+        assertEquals(R.string.console_section_library, ConsoleHomeAdapter.heroHeading(HomeHero.Source.LIBRARY, true));
+    }
+
     /** A panel line pressed on a handheld swaps with the hero's game: neither shows twice or goes missing. */
     @Test
     public void thePanelHoldsTheHerosOtherGames() {
@@ -170,6 +180,22 @@ public class HomeHeroTest {
         assertEquals(Arrays.asList("Sim City", "Night Sim", "Space Sim"), titles(HomeSearch.matches(games, "sim")));
         assertEquals("an empty search has them all, by title", 4, HomeSearch.matches(games, "  ").size());
         assertTrue(HomeSearch.matches(games, "zelda").isEmpty());
+    }
+
+    @Test
+    public void searchCachesFoldedKeysAndRanksPrefixWordAndSubstring() {
+        String first = HomeSearch.folded("Pokémon Café");
+        String second = HomeSearch.folded("Pokémon Café");
+        assertEquals("pokemon cafe", first);
+        org.junit.Assert.assertSame("repeated folded() calls must hit the key cache", first, second);
+
+        List<HomeModel.GameCard> games = Arrays.asList(
+                card("Super Pokémon", HomeModel.Badge.NONE, null),
+                card("MyPokémonWorld", HomeModel.Badge.NONE, null),
+                card("Pokémon Café", HomeModel.Badge.NONE, null),
+                card("Pokémon Alpha", HomeModel.Badge.NONE, null));
+        assertEquals(Arrays.asList("Pokémon Alpha", "Pokémon Café", "Super Pokémon", "MyPokémonWorld"),
+                titles(HomeSearch.matches(games, "pokemon")));
     }
 
     /** The spec's stops, reaching full canvas opacity before the floating pill so scrolled shelves never read through it. */

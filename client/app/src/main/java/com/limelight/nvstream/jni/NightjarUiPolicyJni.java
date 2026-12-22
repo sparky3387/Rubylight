@@ -22,6 +22,10 @@ public final class NightjarUiPolicyJni {
     private NightjarUiPolicyJni() {
     }
 
+    /** Public Work page and the lifetime shared by its single-use invite and browser visit. */
+    public static native String workBrowserAddress(String address, int httpPort);
+    public static native int workBrowserSeconds();
+
     // glass_probe: tier
     /** Where a device lands; {@code stored} is the probe's kept verdict or null. Returns a tier key. */
     public static native String tierLand(boolean live, boolean lowRam, boolean powerSave,

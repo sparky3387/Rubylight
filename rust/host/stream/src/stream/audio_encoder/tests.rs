@@ -83,6 +83,15 @@ fn opus_and_pcm_need_no_ffmpeg_and_dolby_without_it_is_refused_by_name() {
     // More channels than the codec carries are refused before FFmpeg is looked for.
     let error = format!("{:#}", check(nowhere, CODEC_AC3, 8).unwrap_err());
     assert!(error.contains("cannot carry 8"), "{error}");
+    // FFmpeg's native E-AC3 encoder stops at 5.1: 7.1 is refused before touching FFmpeg (#299).
+    let error = format!("{:#}", check(nowhere, CODEC_EAC3, 8).unwrap_err());
+    assert!(
+        error
+            .starts_with("this host cannot encode Dolby Digital Plus (E-AC3) for 8 audio channels")
+            && error.contains("at most 6 channels")
+            && !error.contains("avutil-60.dll"),
+        "{error}"
+    );
     assert!(check(nowhere, CODEC_AC3 | CODEC_PCM, 2).is_err());
 }
 
@@ -155,9 +164,10 @@ fn a_launch_is_offered_only_the_dolby_codecs_that_open_for_its_channels() {
         Codec::Eac3 => CODEC_EAC3,
         other => panic!("{other:?} is not probed"),
     };
-    // Each codec is probed only for channels it can carry: AC3 up to 5.1, E-AC3 up to 7.1.
+    // FFmpeg's AC3 and E-AC3 encoders support at most 5.1 (6 channels): 7.1 and 7.1.4
+    // return 0 directly without probing FFmpeg or logging Invalid argument (-22) (#299).
     let both = CODEC_AC3 | CODEC_EAC3;
-    for (channels, fit) in [(2, both), (6, both), (8, CODEC_EAC3), (12, 0)] {
+    for (channels, fit) in [(2, both), (6, both), (8, 0), (12, 0)] {
         let mut probed = 0;
         let bits = dolby_bits(channels, |codec| {
             probed |= bit(codec);
@@ -165,7 +175,7 @@ fn a_launch_is_offered_only_the_dolby_codecs_that_open_for_its_channels() {
         });
         assert_eq!((bits, probed), (Some(fit), fit), "{channels} channels");
     }
-    // FFmpeg has no E-AC3 7.1: a 7.1 launch is offered neither, a 5.1 one AC3.
+    // 5.1 with only AC3 opening offers AC3; 7.1 never probes FFmpeg at all.
     let ac3_only = |codec| Some(codec == Codec::Ac3);
     assert_eq!(dolby_bits(8, ac3_only), Some(0));
     assert_eq!(dolby_bits(6, ac3_only), Some(CODEC_AC3));

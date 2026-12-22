@@ -67,13 +67,17 @@ cmake --build "$work/spirv-tools-build" --parallel "$jobs"
 cmake --install "$work/spirv-tools-build"
 
 # KosmicKrisp, as docs.mesa3d.org/drivers/kosmickrisp.html builds it, for Metal 4 (macOS 26).
-python3 -m venv "$work/venv"
-"$work/venv/bin/pip" install --quiet --require-hashes --requirement "$(cd "$(dirname "$0")" && pwd)/macos-vulkan-requirements.txt"
+# Build the temporary venv outside `$work` (like install-apple-build-tools.sh) so cached
+# `target/` restores never collide with a stale venv across runner Python upgrades.
+venv=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/macos-vulkan-venv.XXXXXX")
+trap 'rm -rf "$venv"' EXIT
+python3 -m venv "$venv"
+"$venv/bin/python" -m pip install --quiet --disable-pip-version-check --only-binary=:all: --require-hashes --requirement "$(cd "$(dirname "$0")" && pwd)/macos-vulkan-requirements.txt"
 # LLVM 23, the major the build was tested with, from Homebrew's pinned keg once its main formula
 # moves on (`llvm@23`); while `llvm` is 23, that is the one.
 llvm_prefix="$brew/opt/llvm@23"
 [[ -d $llvm_prefix ]] || llvm_prefix="$brew/opt/llvm"
-export PATH="$work/venv/bin:$llvm_prefix/bin:$brew/opt/bison/bin:$brew/opt/flex/bin:$PATH"
+export PATH="$venv/bin:$llvm_prefix/bin:$brew/opt/bison/bin:$brew/opt/flex/bin:$PATH"
 command -v llvm-config >/dev/null || { echo "Homebrew's LLVM 23 is required (llvm-config is not on the PATH): brew install llvm@23, or llvm while it is 23" >&2; exit 1; }
 # Mesa 26.2.7's KosmicKrisp build was tested with LLVM 23 (23.1.5 on the macOS 26 runner,
 # 2026-11-17); another major may compile different code into the driver, so a release says which
@@ -133,5 +137,11 @@ cp "$work/loader/LICENSE.txt" "$prefix/licenses/Vulkan-Loader/LICENSE.txt"
   echo "spirv_llvm_translator=$(brew list --versions spirv-llvm-translator | awk '{print $2}')"
   echo "xcode=$(xcodebuild -version | head -n1)"
 } > "$prefix/build-info.txt"
+# Remove intermediate source/build trees under `$work` so rust-cache does not archive them.
+rm -rf "$work/mesa" "$work/mesa-build" "$work/mesa-install" \
+  "$work/headers" "$work/headers-build" "$work/headers-install" \
+  "$work/loader" "$work/loader-build" "$work/loader-install" \
+  "$work/spirv-headers" "$work/spirv-tools" "$work/spirv-tools-build" "$work/spirv-install" \
+  "$work/venv"
 touch "$prefix/.complete"
 echo "$prefix"

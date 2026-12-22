@@ -310,3 +310,139 @@ fn nan_and_infinite_samples_become_zero_and_are_reported() {
     assert!(night.take_bad_samples());
     assert!(!night.take_bad_samples());
 }
+
+#[test]
+fn resume_under_near_cancelling_compressor_and_leveller_db_never_explodes_gain() {
+    for residual in [1e-7_f32, -1e-7, 5e-5, -5e-5, 0.0] {
+        let mut night = Night::default();
+        // Start with quiet speech so Night enters State::On and builds valid detector state.
+        let mut warmup = sine(-30., 440., 480, 2);
+        night.process(&mut warmup, 2, true);
+        // Set cancelling compressor_db and leveller_db such that total_db == residual.
+        night.compressor_db = -6.0;
+        night.leveller_db = 6.0 + residual;
+        night.leveller_lin = fast_exp2(night.leveller_db * LOG2_PER_DB20);
+
+        // Toggle off for 120 frames (inside the 480-frame off-ramp), then back on with a
+        // quiet 2-frame packet (below compressor threshold) so `gain()` stays right at unity.
+        let mut off = sine(-40., 440., 120, 2);
+        night.process(&mut off, 2, false);
+        let mut resume_pkt = sine(-40., 440., 2, 2);
+        night.process(&mut resume_pkt, 2, true);
+
+        assert!(night.leveller_db().is_finite());
+        assert!(
+            (LEVEL_MIN_DB..=LEVEL_MAX_DB).contains(&night.leveller_db()),
+            "leveller_db exploded for residual {residual}: {}",
+            night.leveller_db()
+        );
+        assert!(night.compressor_db().is_finite() && night.compressor_db() <= 0.0);
+        assert!(
+            night.gain().is_finite() && (night.gain() - 1.0).abs() < 0.01,
+            "unexpected gain after resume for residual {residual}: {}",
+            night.gain()
+        );
+        assert!(
+            resume_pkt
+                .iter()
+                .all(|s| s.is_finite() && s.abs() <= CLIP_CEILING)
+        );
+    }
+}
+
+mod fast_math_tests {
+    use super::super::*;
+
+    #[test]
+    fn fast_log2_and_fast_exp2_are_within_one_thousandth_db() {
+        assert_eq!(fast_log2(1.0), 0.0);
+        assert_eq!(fast_log2(2.0), 1.0);
+        assert_eq!(fast_exp2(0.0), 1.0);
+        assert_eq!(fast_exp2(1.0), 2.0);
+        assert_eq!(fast_exp2(-1.0), 0.5);
+        // Sweep 120 dB of amplitude / power range (`1e-12..=2.0`).
+        let mut max_log_db_err = 0f32;
+        for step in -240..=20 {
+            let db = step as f32 * 0.5;
+            let x = 10f32.powf(db / 20.0);
+            let exact = 20.0 * x.log10();
+            let approx = DB20_PER_LOG2 * fast_log2(x);
+            max_log_db_err = max_log_db_err.max((approx - exact).abs());
+        }
+        assert!(max_log_db_err < 0.001, "max log dB error: {max_log_db_err}");
+
+        let mut max_exp_db_err = 0f32;
+        for step in -120..=48 {
+            let db = step as f32 * 0.5;
+            let exact = 10f32.powf(db / 20.0);
+            let approx = fast_exp2(db * LOG2_PER_DB20);
+            let err_db = (20.0 * (approx / exact).log10()).abs();
+            max_exp_db_err = max_exp_db_err.max(err_db);
+        }
+        assert!(max_exp_db_err < 0.001, "max exp dB error: {max_exp_db_err}");
+    }
+
+    #[test]
+    fn fast_decimated_night_matches_libm_reference_within_0_05_db() {
+        // Exact per-sample libm reference model for comparison.
+        let (detect, attack, release, rms) = (
+            coefficient(DETECT_SECONDS),
+            coefficient(ATTACK_SECONDS),
+            coefficient(RELEASE_SECONDS),
+            coefficient(RMS_SECONDS),
+        );
+        let mut ref_detector = 0f32;
+        let mut ref_comp_db = 0f32;
+        let mut ref_ms = 10f32.powf(TARGET_DB / 10.);
+        let mut ref_lev_db = 0f32;
+
+        let frames = 48_000 * 6;
+        let mut signal = Vec::with_capacity(frames * 2);
+        for n in 0..frames {
+            let amp = if n < 48_000 * 2 {
+                10f32.powf(-36. / 20.)
+            } else if n < 48_000 * 4 {
+                10f32.powf(-8. / 20.)
+            } else {
+                10f32.powf(-24. / 20.)
+            };
+            let s = amp * (std::f32::consts::TAU * 440. * n as f32 / RATE).sin();
+            signal.push(s);
+            signal.push(s * 0.8);
+        }
+        let mut fast = Night::default();
+        let mut fast_out = signal.clone();
+        fast.process(&mut fast_out, 2, true);
+
+        let mut max_gain_err_db = 0f32;
+        for frame in signal.as_chunks::<2>().0 {
+            let peak = frame[0].abs().max(frame[1].abs());
+            ref_detector = flush(peak.max(ref_detector * detect));
+            let level_db = 20. * ref_detector.max(1e-6).log10();
+            let target = curve(level_db);
+            let coeff = if target < ref_comp_db {
+                attack
+            } else {
+                release
+            };
+            ref_comp_db = flush(target + coeff * (ref_comp_db - target));
+            if level_db >= HOLD_BELOW_DB {
+                let p = power(frame) * 10f32.powf(ref_comp_db / 10.);
+                ref_ms = p + rms * (ref_ms - p);
+                let rms_db = 10. * ref_ms.max(1e-12).log10();
+                let want = (TARGET_DB - rms_db).clamp(LEVEL_MIN_DB, LEVEL_MAX_DB);
+                let step = SLEW_DB_PER_SECOND / RATE;
+                ref_lev_db += (want - ref_lev_db).clamp(-step, step);
+            }
+        }
+        max_gain_err_db = max_gain_err_db
+            .max((fast.compressor_db() - ref_comp_db).abs())
+            .max((fast.leveller_db() - ref_lev_db).abs());
+        assert!(
+            max_gain_err_db < 0.05,
+            "night mode drift {max_gain_err_db} dB (fast comp={} lev={}, ref comp={ref_comp_db} lev={ref_lev_db})",
+            fast.compressor_db(),
+            fast.leveller_db()
+        );
+    }
+}

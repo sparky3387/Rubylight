@@ -62,7 +62,12 @@ fn a_game_folder_starts_its_game_not_its_installers_redistributables_or_crash_re
     let games = local_games();
     let found: Vec<_> = games
         .iter()
-        .map(|game| (game.name.as_str(), game.launch.as_ref().unwrap().command()))
+        .map(|game| {
+            (
+                game.name.as_str(),
+                game.launch.as_ref().unwrap().command().replace('/', "\\"),
+            )
+        })
         .collect();
     assert_eq!(
         found,
@@ -82,7 +87,7 @@ fn a_game_folder_starts_its_game_not_its_installers_redistributables_or_crash_re
     assert_eq!(witcher.install_dir, r"D:\Games\The Witcher 3");
     assert_eq!(
         witcher.working_dir,
-        Path::new(r"D:\Games\The Witcher 3\bin\x64")
+        Path::new(r"D:\Games\The Witcher 3").join("bin").join("x64")
     );
     assert!(witcher.unavailable_reason.is_none());
     // Known by its folder: a new program in it does not make it a new game.
@@ -112,7 +117,7 @@ fn a_game_folder_starts_its_game_not_its_installers_redistributables_or_crash_re
     )
     .unwrap();
     assert_eq!(
-        crashlands.launch.unwrap().command(),
+        crashlands.launch.unwrap().command().replace('/', "\\"),
         r#""D:\Games\Crashlands\Crashlands.exe""#
     );
 }
@@ -224,7 +229,10 @@ fn a_game_folder_import_starts_its_program_from_its_folder() {
         "added"
     );
     let app = &apps[0];
-    assert_eq!(app["cmd"], r#""D:\Games\Hades\Hades.exe""#);
+    assert_eq!(
+        app["cmd"].as_str().unwrap().replace('/', "\\"),
+        r#""D:\Games\Hades\Hades.exe""#
+    );
     assert_eq!(app["launcher-source"], "local");
     assert_eq!(app["launcher-id"], r"d:\games\hades");
     assert_eq!(app["working-dir"], r"D:\Games\Hades");

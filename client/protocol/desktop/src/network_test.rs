@@ -2,13 +2,13 @@
 //! frame-pace calibration, re-exporting pure UI verdict/line types from
 //! `nightjar-desktop-ui::network_test`.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
 use nightjar_core::hosts::client_pool::PooledHostClient;
-use nightjar_core::http::{pace, ConnectionTestStats, Family, Feature, HostClient, ServerInfo};
+use nightjar_core::http::{ConnectionTestStats, Family, Feature, HostClient, ServerInfo, pace};
 use nightjar_policy::connection_test::{self as plan, Speed, SpeedStep};
 
 pub use nightjar_desktop_ui::network_test::Connection;
@@ -301,10 +301,7 @@ mod tests {
             "Good for streaming",
             "no speed test: the delay decides"
         );
-        assert_eq!(
-            at(None, 0.0, 100.0, None).title,
-            "Can’t connect to this PC"
-        );
+        assert_eq!(at(None, 0.0, 100.0, None).title, "Can’t connect to this PC");
         assert_eq!(
             at(Some(4.0), 1.0, 100.0, None).title,
             "Can’t connect to this PC"
@@ -356,7 +353,10 @@ mod tests {
             "<appversion>7.1.431.-1</appversion><SunshineVersion>2025.1</SunshineVersion><VddCapabilityVersion>1</VddCapabilityVersion>",
             1
         )));
-        assert!(!has_foundation_probe(&info("<appversion>7.1.431.-1</appversion>", 0)), "unpaired");
+        assert!(
+            !has_foundation_probe(&info("<appversion>7.1.431.-1</appversion>", 0)),
+            "unpaired"
+        );
         assert!(
             !has_foundation_probe(&info("<RustHostVersion>3.0.0</RustHostVersion>", 1)),
             "Rubylight"
@@ -488,7 +488,14 @@ mod tests {
             "the lost probe breaks the sequence: 10 then six zeros over 7"
         );
         let cancelled = std::cell::Cell::new(false);
-        let stats = delay(|| { cancelled.set(true); Some(5.0) }, || {}, || cancelled.get());
+        let stats = delay(
+            || {
+                cancelled.set(true);
+                Some(5.0)
+            },
+            || {},
+            || cancelled.get(),
+        );
         assert_eq!(stats.attempts(), 1, "a cancel stops the probes");
     }
 
@@ -524,7 +531,8 @@ mod tests {
     }
 
     fn client(port: u16, paired: bool) -> HostClient {
-        let identity = Arc::new(nightjar_core::http::ClientIdentity::generate().expect("an identity"));
+        let identity =
+            Arc::new(nightjar_core::http::ClientIdentity::generate().expect("an identity"));
         let client = HostClient::new("127.0.0.1", port, identity.clone()).unwrap();
         if paired {
             client
@@ -548,7 +556,9 @@ mod tests {
         served.join().unwrap();
         assert_eq!(found.loss_percent, Some(0.0));
         assert!(
-            found.latency_ms.is_some_and(|ms| (0.0..2000.0).contains(&ms)),
+            found
+                .latency_ms
+                .is_some_and(|ms| (0.0..2000.0).contains(&ms)),
             "{found:?}"
         );
         assert!(found.jitter_ms.is_some());

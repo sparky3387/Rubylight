@@ -76,20 +76,12 @@ fn read_string(env: &mut JNIEnv, value: &JString) -> Option<String> {
 }
 
 fn new_jstring(env: &JNIEnv, text: &str) -> jstring {
-    match env.new_string(text) {
-        Ok(s) => s.into_raw(),
-        Err(_) => std::ptr::null_mut(),
-    }
+    crate::bridge::clear_err(env, env.new_string(text))
+        .map_or(std::ptr::null_mut(), |s| s.into_raw())
 }
 
 fn long_array(env: &mut JNIEnv, values: &[jlong]) -> jlongArray {
-    let Ok(arr) = env.new_long_array(values.len() as i32) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_long_array_region(&arr, 0, values).is_err() {
-        return std::ptr::null_mut();
-    }
-    arr.into_raw()
+    crate::bridge::new_long_array(env, values)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -208,9 +200,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPinJni_hasherPbkd
     if password.is_null() || salt.is_null() || iterations <= 0 || key_bytes < 0 {
         return std::ptr::null_mut();
     }
-    let (Ok(pw), Ok(salt_bytes)) = (
-        env.convert_byte_array(&password),
-        env.convert_byte_array(&salt),
+    let (Some(pw), Some(salt_bytes)) = (
+        crate::bridge::byte_array_vec(&env, &password),
+        crate::bridge::byte_array_vec(&env, &salt),
     ) else {
         return std::ptr::null_mut();
     };
@@ -232,7 +224,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPinJni_hasherCrea
     if pin.is_null() || iterations <= 0 {
         return std::ptr::null_mut();
     }
-    let Ok(bytes) = env.convert_byte_array(&pin) else {
+    let Some(bytes) = crate::bridge::byte_array_vec(&env, &pin) else {
         return std::ptr::null_mut();
     };
     match hasher::create(&bytes, iterations as u32) {
@@ -254,7 +246,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPinJni_hasherVeri
     if pin.is_null() {
         return JNI_FALSE;
     }
-    let Ok(bytes) = env.convert_byte_array(&pin) else {
+    let Some(bytes) = crate::bridge::byte_array_vec(&env, &pin) else {
         return JNI_FALSE;
     };
     jbool(hasher::verify(&stored, &bytes))
@@ -288,8 +280,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPinJni_hasherCons
     if a.is_null() || b.is_null() {
         return jbool(a.is_null() && b.is_null());
     }
-    let (Ok(a_bytes), Ok(b_bytes)) = (env.convert_byte_array(&a), env.convert_byte_array(&b))
-    else {
+    let (Some(a_bytes), Some(b_bytes)) = (
+        crate::bridge::byte_array_vec(&env, &a),
+        crate::bridge::byte_array_vec(&env, &b),
+    ) else {
         return JNI_FALSE;
     };
     jbool(hasher::constant_time_equals(&a_bytes, &b_bytes))

@@ -73,6 +73,17 @@ public class WakeOnLanSenderTest {
     }
 
     @Test
+    public void wakeIncludesPinnedAndLastActiveEndpointsOnTheirOwnPorts() throws Exception {
+        ComputerDetails pc = pc("02:7c:16:b4:13:4f");
+        pc.pinnedAddress = new ComputerDetails.AddressTuple("127.0.0.2", 48000);
+        pc.activeAddress = new ComputerDetails.AddressTuple("127.0.0.3", 49000);
+        WakeOnLanSender.Plan plan = WakeOnLanSender.plan(pc, WakeTargets.Targets.NONE,
+                Collections.emptySet(), Collections.emptySet());
+        assertTrue(plan.destinations.contains(new InetSocketAddress("127.0.0.2", 48009)));
+        assertTrue(plan.destinations.contains(new InetSocketAddress("127.0.0.3", 49009)));
+    }
+
+    @Test
     public void alternatePortsAreBoundedAndDuplicateSubnetsAreSentOnlyOnce() throws Exception {
         InetAddress wifi = InetAddress.getByName("192.168.1.255");
         InetAddress ethernet = InetAddress.getByName("10.2.255.255");

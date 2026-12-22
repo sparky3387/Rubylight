@@ -9,7 +9,9 @@ import com.limelight.LimeLog;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 /**
  * Decoders that took no input with their vendor low-latency keys, also after a reset, and then ran
@@ -18,9 +20,10 @@ import java.util.List;
  * update of either drops every record, so the keys are tried again once the keys we send or the
  * decoder may have changed. The vendor-keys setting does not clear them: its own switch, the
  * low-latency master switch, presets and profiles all write it, and turning it off and on again would
- * be no way back a user could know of.
+ * be no way back a user could know of. Users can inspect and clear records from Settings → Advanced
+ * → Compatibility when at least one decoder is recorded.
  */
-final class VendorKeyHangs {
+public final class VendorKeyHangs {
     static final String PREFS = "vendor-key-hangs";
     static final String STAMP = "stamp";
     private static final String SEPARATOR = ", ";
@@ -46,6 +49,30 @@ final class VendorKeyHangs {
         String keys = prefs(context).getString(key, null);
         if (keys == null) return null;
         return keys.isEmpty() ? new ArrayList<>() : new ArrayList<>(Arrays.asList(keys.split(SEPARATOR)));
+    }
+
+    /** Whether at least one decoder currently has vendor low-latency keys suppressed after a hang. */
+    public static boolean hasRecords(Context context) {
+        return !recordedDecoders(context).isEmpty();
+    }
+
+    /** Sorted {@code decoder|mime} keys currently suppressed after a hang. */
+    public static List<String> recordedDecoders(Context context) {
+        List<String> decoders = new ArrayList<>();
+        for (Map.Entry<String, ?> entry : prefs(context).getAll().entrySet()) {
+            String key = entry.getKey();
+            if (!STAMP.equals(key) && entry.getValue() instanceof String) {
+                decoders.add(key);
+            }
+        }
+        Collections.sort(decoders);
+        return decoders;
+    }
+
+    /** Clears all recorded hang quarantines so vendor low-latency keys are tried again on the next stream. */
+    public static void clear(Context context) {
+        SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        prefs.edit().clear().putString(STAMP, stamp()).apply();
     }
 
     /** Records that the decoder of this key took no input with these keys and ran well without them. */

@@ -171,7 +171,12 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_quality
 ) -> jintArray {
     let res = QUALITY_SLAB.with(handle, |e| {
         let now = shifted_u64(now_ms, e.shift_ms);
-        e.ctrl.resize_ceiling(non_neg_u32(width), non_neg_u32(height), non_neg_u32(fps), now)
+        e.ctrl.resize_ceiling(
+            non_neg_u32(width),
+            non_neg_u32(height),
+            non_neg_u32(fps),
+            now,
+        )
     });
     match res {
         Some(Ok(Some(t))) => int_array(&mut env, &[t.width as i32, t.height as i32, t.fps as i32]),
@@ -596,11 +601,9 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarPolicyJni_paceSum
     fps: jint,
     group_packets: jlong,
 ) -> jstring {
-    let arrived_vec = if arrived.is_null() {
-        Vec::new()
-    } else if let Ok(len) = env.get_array_length(&arrived) {
-        let mut buf = vec![0u8; len as usize];
-        if env.get_boolean_array_region(&arrived, 0, &mut buf).is_ok() {
+    let arrived_vec = if let Some(len) = crate::bridge::array_len(&env, &arrived) {
+        let mut buf = vec![0u8; len];
+        if len == 0 || crate::bridge::read_booleans(&env, &arrived, &mut buf) {
             buf.into_iter().map(|b| b != 0).collect()
         } else {
             Vec::new()

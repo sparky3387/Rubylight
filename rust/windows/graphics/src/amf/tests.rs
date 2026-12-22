@@ -38,6 +38,14 @@ fn output_within_for(
             break status;
         }
         if Instant::now() >= deadline {
+            // Kill the whole tree, not just the tool: a shell wrapper's child
+            // holds copies of the pipes and would outlive the wrapper.
+            let pid = child.id().to_string();
+            let _ = std::process::Command::new("taskkill")
+                .args(["/PID", pid.as_str(), "/T", "/F"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
             let _ = child.kill();
             let _ = child.wait();
             bail!("{program} did not finish within {timeout:?}");
@@ -71,6 +79,19 @@ fn a_tool_that_hangs_fails_the_test_instead_of_holding_it() {
         output_within(std::process::Command::new("cmd.exe").args(["/d", "/c", "echo hi"])).unwrap();
     assert!(done.status.success());
     assert_eq!(String::from_utf8_lossy(&done.stdout).trim(), "hi");
+}
+
+#[test]
+fn missing_slots_are_errors_not_panics_at_the_acquisition_validators() {
+    // SAFETY: null interfaces are the validators' documented rejection.
+    unsafe {
+        assert!(validate_surface(std::ptr::null_mut(), "test surface").is_err());
+        assert!(validate_plane(std::ptr::null_mut(), "test plane").is_err());
+        assert!(validate_buffer(std::ptr::null_mut(), "test buffer").is_err());
+        assert!(validate_data(std::ptr::null_mut(), "test data").is_err());
+    }
+    assert!(slot::<usize>(None, "test slot").is_err());
+    assert_eq!(slot(Some(7usize), "test slot").unwrap(), 7);
 }
 
 #[test]
@@ -384,6 +405,54 @@ fn output_range_preserves_optional_input_and_limited_driver_defaults() -> Result
         range.validate(None)?;
     }
     Ok(())
+}
+
+#[test]
+fn preanalysis_depth_is_only_set_while_the_component_is_active() {
+    for name in [
+        "EnablePreAnalysis",
+        "HevcEnablePreAnalysis",
+        "Av1EnablePreAnalysis",
+    ] {
+        for (requested, state) in [(false, Some(0)), (false, None), (true, Some(1))] {
+            let guard =
+                PreanalysisGuard::disable_if_unrequested(requested, name, state, |property, _| {
+                    panic!("unexpected write to {property} with pre-analysis {state:?}")
+                });
+            assert!(!guard.still_on(state));
+        }
+
+        // Even a driver rejecting the depth must get the disable request.
+        for refused in [None, Some("PALookAheadBufferDepth"), Some(name)] {
+            let mut writes = Vec::new();
+            let guard = PreanalysisGuard::disable_if_unrequested(
+                false,
+                name,
+                Some(1),
+                |property, value| {
+                    writes.push((property.to_string(), value.type_));
+                    if refused == Some(property) {
+                        bail!("mock rejected")
+                    }
+                    Ok(())
+                },
+            );
+            assert_eq!(
+                writes,
+                [
+                    (
+                        "PALookAheadBufferDepth".to_string(),
+                        AMF_VARIANT_TYPE_AMF_VARIANT_INT64
+                    ),
+                    (name.to_string(), AMF_VARIANT_TYPE_AMF_VARIANT_BOOL),
+                ]
+            );
+            // Driver readback decides whether the mitigation worked.
+            assert!(!guard.still_on(Some(0)));
+            assert!(guard.still_on(Some(1)));
+            assert!(guard.still_on(None));
+        }
+    }
 }
 
 #[test]

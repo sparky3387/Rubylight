@@ -65,15 +65,18 @@ const RUMBLE_AMP_MAX: f32 = 29000.0;
 /// cadence and timestamps step 4000 µs each.
 const CALIBRATION_REPORTS: u32 = 120;
 
-/// One Switch 2 Pro button: which byte and bit of report 0x05's button
-/// field and of report 0x09's.
+/// One Switch 2 Pro button: its bit mask packed into the little-endian 4-byte
+/// button field of report 0x05 (`common`) and the 3-byte field of report 0x09 (`pro`).
 #[derive(Clone, Copy)]
 struct Button {
-    common: (usize, u8),
-    pro: (usize, u8),
+    common: u32,
+    pro: u32,
 }
 const fn button(common: (usize, u8), pro: (usize, u8)) -> Button {
-    Button { common, pro }
+    Button {
+        common: (common.1 as u32) << (common.0 * 8),
+        pro: (pro.1 as u32) << (pro.0 * 8),
+    }
 }
 const B: Button = button((0, 0x04), (0, 0x01));
 const A: Button = button((0, 0x08), (0, 0x02));
@@ -101,7 +104,8 @@ const C: Button = button((1, 0x40), (2, 0x10));
 /// position, as Moonlight sends them: its A (south) is Nintendo's B. The
 /// upper back grips (paddles 1 and 2, a Steam Deck's R4 and L4) are GR and
 /// GL, as SDL 3 reports a Switch 2 Pro's; the touchpad click is Capture.
-const BUTTONS: [(u32, Button); 22] = [
+/// Trigger travel maps ZL and ZR separately.
+const FLAG_BUTTONS: [(u32, Button); 20] = [
     (0x1000, B),
     (0x2000, A),
     (0x4000, Y),
@@ -122,9 +126,6 @@ const BUTTONS: [(u32, Button); 22] = [
     (0x10_0000, CAPTURE),
     (0x20_0000, CAPTURE),
     (BUTTON_C, C),
-    // Trigger flags are never set by Moonlight; the triggers' travel is.
-    (0, ZL),
-    (0, ZR),
 ];
 
 /// What the controller reports. Moonlight sends buttons, sticks and triggers
@@ -183,10 +184,14 @@ fn gyro_raw(sdl: [f32; 3]) -> [i16; 3] {
     ]
 }
 /// A Moonlight stick axis as the controller's 12-bit value, larger up and right.
+#[inline]
 pub fn stick(v: i16) -> u16 {
-    (2048 + (f32::from(v) * 2047.0 / 32767.0).round() as i32).clamp(0, 4095) as u16
+    let v = i32::from(v);
+    let bias = if v >= 0 { 16_383 } else { -16_383 };
+    (2048 + (v * 2047 + bias) / 32_767).clamp(0, 4095) as u16
 }
 /// Two 12-bit values in three bytes, as the controller packs its sticks.
+#[inline]
 fn pack12(out: &mut [u8], x: u16, y: u16) {
     let (x, y) = (x.min(0xFFF), y.min(0xFFF));
     out[0] = x as u8;
@@ -197,7 +202,6 @@ impl State {
     /// Applies a Moonlight event for this controller. Returns whether the
     /// report changed; other kinds of event are ignored.
     pub fn apply(&mut self, event: &Input) -> bool {
-        let before = self.clone();
         match *event {
             Input::Controller {
                 buttons,
@@ -206,36 +210,80 @@ impl State {
                 sticks,
                 ..
             } => {
+                let triggers = [left_trigger, right_trigger];
+                let changed =
+                    self.buttons != buttons || self.triggers != triggers || self.sticks != sticks;
                 self.buttons = buttons;
-                self.triggers = [left_trigger, right_trigger];
+                self.triggers = triggers;
                 self.sticks = sticks;
+                changed
             }
-            Input::Motion { kind: 1, xyz, .. } => self.accel = accel_raw(xyz),
-            Input::Motion { kind: 2, xyz, .. } => self.gyro = gyro_raw(xyz),
+            Input::Motion { kind: 1, xyz, .. } => {
+                let next = accel_raw(xyz);
+                let changed = self.accel != next;
+                self.accel = next;
+                changed
+            }
+            Input::Motion { kind: 2, xyz, .. } => {
+                let next = gyro_raw(xyz);
+                let changed = self.gyro != next;
+                self.gyro = next;
+                changed
+            }
             Input::Battery { state, percent, .. } => {
                 // LI_BATTERY_STATE_*: 3 charging, 4 plugged in and not
                 // charging, 5 full; 255 is an unknown percentage.
-                self.charging = state == 3;
-                self.external_power = matches!(state, 3..=5);
-                self.battery = if percent > 100 { 100 } else { percent };
+                let charging = state == 3;
+                let external_power = matches!(state, 3..=5);
+                let battery = if percent > 100 { 100 } else { percent };
+                let changed = self.charging != charging
+                    || self.external_power != external_power
+                    || self.battery != battery;
+                self.charging = charging;
+                self.external_power = external_power;
+                self.battery = battery;
+                changed
             }
-            _ => return false,
+            _ => false,
         }
-        *self != before
     }
-    fn pressed(&self) -> impl Iterator<Item = Button> + '_ {
-        let zl = self.triggers[0] >= TRIGGER_THRESHOLD;
-        let zr = self.triggers[1] >= TRIGGER_THRESHOLD;
-        BUTTONS
-            .into_iter()
-            .filter(move |(flag, b)| {
-                if *flag != 0 {
-                    self.buttons & flag != 0
-                } else {
-                    (zl && b.common == ZL.common) || (zr && b.common == ZR.common)
+    #[inline]
+    fn common_buttons(&self) -> u32 {
+        let mut bits = 0u32;
+        let buttons = self.buttons;
+        if buttons != 0 {
+            for &(flag, b) in &FLAG_BUTTONS {
+                if buttons & flag != 0 {
+                    bits |= b.common;
                 }
-            })
-            .map(|(_, b)| b)
+            }
+        }
+        if self.triggers[0] >= TRIGGER_THRESHOLD {
+            bits |= ZL.common;
+        }
+        if self.triggers[1] >= TRIGGER_THRESHOLD {
+            bits |= ZR.common;
+        }
+        bits
+    }
+    #[inline]
+    fn pro_buttons(&self) -> u32 {
+        let mut bits = 0u32;
+        let buttons = self.buttons;
+        if buttons != 0 {
+            for &(flag, b) in &FLAG_BUTTONS {
+                if buttons & flag != 0 {
+                    bits |= b.pro;
+                }
+            }
+        }
+        if self.triggers[0] >= TRIGGER_THRESHOLD {
+            bits |= ZL.pro;
+        }
+        if self.triggers[1] >= TRIGGER_THRESHOLD {
+            bits |= ZR.pro;
+        }
+        bits
     }
     fn sticks12(&self) -> [u16; 4] {
         self.sticks.map(stick)
@@ -255,9 +303,7 @@ impl State {
         let mut r = [0u8; 64];
         r[0] = REPORT_COMMON;
         r[1..5].copy_from_slice(&counter.to_le_bytes());
-        for b in self.pressed() {
-            r[5 + b.common.0] |= b.common.1;
-        }
+        r[5..9].copy_from_slice(&self.common_buttons().to_le_bytes());
         let [lx, ly, rx, ry] = self.sticks12();
         pack12(&mut r[11..14], lx, ly);
         pack12(&mut r[14..17], rx, ry);
@@ -266,9 +312,12 @@ impl State {
         r[0x2A] = 0x01;
         if let Some(timestamp) = motion {
             r[0x2B..0x2F].copy_from_slice(&timestamp.to_le_bytes());
-            for (i, v) in self.accel.iter().chain(&self.gyro).enumerate() {
-                r[0x31 + 2 * i..0x33 + 2 * i].copy_from_slice(&v.to_le_bytes());
-            }
+            r[0x31..0x33].copy_from_slice(&self.accel[0].to_le_bytes());
+            r[0x33..0x35].copy_from_slice(&self.accel[1].to_le_bytes());
+            r[0x35..0x37].copy_from_slice(&self.accel[2].to_le_bytes());
+            r[0x37..0x39].copy_from_slice(&self.gyro[0].to_le_bytes());
+            r[0x39..0x3B].copy_from_slice(&self.gyro[1].to_le_bytes());
+            r[0x3B..0x3D].copy_from_slice(&self.gyro[2].to_le_bytes());
         }
         r
     }
@@ -278,9 +327,8 @@ impl State {
         r[0] = REPORT_PRO;
         r[1] = counter;
         r[2] = self.power();
-        for b in self.pressed() {
-            r[3 + b.pro.0] |= b.pro.1;
-        }
+        let bytes = self.pro_buttons().to_le_bytes();
+        r[3..6].copy_from_slice(&bytes[..3]);
         let [lx, ly, rx, ry] = self.sticks12();
         pack12(&mut r[6..9], lx, ly);
         pack12(&mut r[9..12], rx, ry);
@@ -715,6 +763,20 @@ const REPORT_DESCRIPTOR: [u8; 97] = [
     0x85, 0x02, 0x09, 0x01, 0x95, 0x3F, 0x91, 0x02, // output report 0x02: 63 bytes
     0xC0,
 ];
+
+#[cfg(test)]
+mod stick_tests {
+    use super::stick;
+
+    #[test]
+    fn stick_integer_matches_float_formula_exhaustively() {
+        for v in i16::MIN..=i16::MAX {
+            let expected =
+                (2048 + (f32::from(v) * 2047.0 / 32767.0).round() as i32).clamp(0, 4095) as u16;
+            assert_eq!(stick(v), expected, "v={v}");
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

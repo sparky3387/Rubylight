@@ -1,14 +1,9 @@
 package com.limelight.nvstream.http;
 
-import android.app.Application;
-
 import com.limelight.nvstream.ConnectionContext;
 import com.limelight.nvstream.PyroWavePace;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.IOException;
 import java.net.DatagramPacket;
@@ -25,8 +20,6 @@ import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
 /** The UDP handshake and receiver over real TLS + nightjar-core JNI against a local stand-in for Vibeshine's /pyrowave-udp-probe. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class NvHTTPUdpProbeTest {
     private static final InetAddress LOOPBACK = InetAddress.getLoopbackAddress();
     private static final int KBPS = 5000, PACKET = 1392, FPS = 60, PACE = 50000;

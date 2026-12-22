@@ -83,6 +83,55 @@ fn a_client_link_below_the_bitrate_does_not_pace_the_stream_under_it() {
 }
 
 #[test]
+fn automatic_client_floor_includes_headers_and_parity_only_when_the_path_fits() {
+    let packetizer = crate::packet::VideoPacketizer {
+        packet_size: 1392,
+        fec_percent: 10,
+        min_fec: 2,
+        key: Some([0; 16]),
+        sequence: 0,
+        iv_counter: 0,
+        frame: 1,
+    };
+    let period = Duration::from_secs_f64(1.0 / 60.0);
+    let needed = video_wire_rate_bps(&packetizer, 75_000, period, false);
+    assert!((82_500_001..100_000_000).contains(&needed));
+    let rate = |manual, demand| {
+        rate_bps_for_client(manual, 75_000, 1_000_000_000, false, demand, 100_000_000)
+    };
+    assert_eq!(rate(0, needed), needed);
+    assert_eq!(rate(0, 105_000_000), 82_500_000);
+    assert_eq!(rate(84_000, needed), 82_500_000);
+    let fast = rate_bps_for_client(0, 75_000, 1_000_000_000, false, needed, 500_000_000);
+    assert_eq!(
+        apply_recv_buf_pace_cap(fast, 0, 256, 75_000, needed),
+        recv_buf_pace_cap_bps(256, 75_000, needed).unwrap()
+    );
+    // At small frame sizes the negotiated minimum can dominate the share.
+    let small = video_wire_rate_bps(&packetizer, 2_000, HIGH_HZ_PERIOD, true);
+    assert_eq!(
+        rate_bps_for_client(0, 2_000, 1_000_000_000, false, small, small + 1),
+        small
+    );
+}
+
+#[test]
+fn recovery_obeys_the_same_wan_and_parity_budget_as_wireless() {
+    let rate = |remote, manual, needed| {
+        let safe = rate_bps(0, 40_000, 1_000_000_000, true, needed);
+        recovery_pace_bps(160_000_000, safe, manual, false, false, remote)
+    };
+    assert_eq!(rate(true, 0, 50_000_000), 120_000_000);
+    assert_eq!(rate(true, 0, 104_000_000), 130_000_000);
+    assert_eq!(rate(false, 0, 50_000_000), 160_000_000);
+    assert_eq!(rate(true, 160_000, 50_000_000), 160_000_000);
+    assert_eq!(
+        recovery_pace_bps(160_000_000, 120_000_000, 0, false, true, false),
+        120_000_000
+    );
+}
+
+#[test]
 fn a_client_that_reports_wifi_gets_wifi_pacing_from_the_first_frame() {
     const M: u64 = 1_000_000;
     const GBPS: u64 = 1_000_000_000;
@@ -99,12 +148,12 @@ fn a_client_that_reports_wifi_gets_wifi_pacing_from_the_first_frame() {
         )
     };
     assert_eq!(start(false, false), 800 * M);
-    assert_eq!(start(false, true), 126 * M);
+    assert_eq!(start(false, true), 189 * M);
     assert_eq!(start(false, true), rate_bps(0, kbps, GBPS, true, needed));
     // A wireless host route still decides alone; the hint adds, never removes.
-    assert_eq!(start(true, false), 126 * M);
-    assert_eq!(start(true, true), 126 * M);
-    // The same clamp as the host's own Wi-Fi route: demand above 2x wins.
+    assert_eq!(start(true, false), 189 * M);
+    assert_eq!(start(true, true), 189 * M);
+    // The same clamp as the host's own Wi-Fi route: demand above 3x wins.
     assert_eq!(
         rate_bps_for_client(0, 63_000, GBPS, route_is_wireless(false, true), 200 * M, 0),
         250 * M
@@ -131,16 +180,25 @@ fn a_client_that_reports_wifi_gets_wifi_pacing_from_the_first_frame() {
     assert_eq!(pyrowave(true), 125 * M);
 
     // Unknown-link Wi-Fi may probe P-frame burst pacing up to 4x, while recovery
-    // keyframes stay bounded to the 2x wireless safe rate unless manually overridden.
+    // keyframes stay bounded to the 3x wireless safe rate unless manually overridden.
     let safe_wifi = rate_bps(0, kbps, GBPS, true, needed);
-    assert_eq!(safe_wifi, 126 * M);
-    assert_eq!(recovery_pace_bps(252 * M, safe_wifi, 0, true), 126 * M);
-    assert_eq!(recovery_pace_bps(90 * M, safe_wifi, 0, true), 90 * M);
+    assert_eq!(safe_wifi, 189 * M);
     assert_eq!(
-        recovery_pace_bps(252 * M, safe_wifi, 200_000, true),
+        recovery_pace_bps(252 * M, safe_wifi, 0, true, false, false),
+        189 * M
+    );
+    assert_eq!(
+        recovery_pace_bps(90 * M, safe_wifi, 0, true, false, false),
+        90 * M
+    );
+    assert_eq!(
+        recovery_pace_bps(252 * M, safe_wifi, 200_000, true, false, false),
         252 * M
     );
-    assert_eq!(recovery_pace_bps(800 * M, safe_wifi, 0, false), 800 * M);
+    assert_eq!(
+        recovery_pace_bps(800 * M, safe_wifi, 0, false, false, false),
+        800 * M
+    );
 }
 
 #[test]
@@ -149,7 +207,7 @@ fn only_wireless_starting_rates_follow_bitrate_without_capping_pyrowave_demand()
         for link in [0, 1_000_000_000, 2_500_000_000] {
             assert_eq!(
                 rate_bps(0, kbps, link, true, u64::from(kbps) * 1300),
-                u64::from(kbps) * 2000
+                u64::from(kbps) * 3000
             );
             assert_eq!(
                 rate_bps(0, kbps, link, false, u64::from(kbps) * 1300),
@@ -514,10 +572,16 @@ fn wired_streams_default_to_following_confirmed_multi_gigabit_client_links() {
 }
 
 #[test]
-fn line_rate_bypass_engages_only_at_or_above_90_percent_of_wired_host_link() {
+fn line_rate_bypass_engages_only_at_or_above_95_percent_of_wired_host_link() {
     const M: u64 = 1_000_000;
     assert!(is_line_rate(2_375 * M, 2_500 * M, false, 0));
     assert!(is_line_rate(9_500 * M, 10_000 * M, false, 0));
+    // Regression: the default 800 Mbps wired ceiling is 80% of 1 GbE, so a
+    // hint-less stock client at the ceiling must stay software-paced; the
+    // bypass engages only once the pace is within 5% of the route.
+    assert!(!is_line_rate(800 * M, 1_000 * M, false, 0));
+    assert!(!is_line_rate(949 * M, 1_000 * M, false, 0));
+    assert!(is_line_rate(950 * M, 1_000 * M, false, 0));
     // Never bypass on slower client link, loopback (route_bps=0), Wi-Fi, or manual cap.
     assert!(!is_line_rate(950 * M, 2_500 * M, false, 0));
     assert!(!is_line_rate(2_375 * M, 0, false, 0));
@@ -581,12 +645,29 @@ fn startup_frames_cap_batch_burst_and_keep_steady_state_unchanged() {
 
 #[test]
 fn enobufs_wait_widens_startup_window_without_changing_steady_state() {
+    let slow = Duration::from_millis(33);
+    let fast = Duration::from_millis(4);
     for frame in 1..=STARTUP_ENOBUFS_FRAMES {
-        assert_eq!(enobufs_frame_wait(frame), STARTUP_ENOBUFS_WAIT);
+        // Startup keeps its wider budget at any refresh rate.
+        assert_eq!(enobufs_frame_wait(frame, slow), STARTUP_ENOBUFS_WAIT);
+        assert_eq!(enobufs_frame_wait(frame, fast), STARTUP_ENOBUFS_WAIT);
     }
-    assert_eq!(enobufs_frame_wait(0), SEND_FRAME_WAIT);
+    // Steady state scales to one frame period, capped at SEND_FRAME_WAIT.
+    assert_eq!(enobufs_frame_wait(0, slow), SEND_FRAME_WAIT);
     assert_eq!(
-        enobufs_frame_wait(STARTUP_ENOBUFS_FRAMES + 1),
+        enobufs_frame_wait(STARTUP_ENOBUFS_FRAMES + 1, slow),
+        SEND_FRAME_WAIT
+    );
+    assert_eq!(enobufs_frame_wait(STARTUP_ENOBUFS_FRAMES + 1, fast), fast);
+    assert_eq!(
+        enobufs_frame_wait(STARTUP_ENOBUFS_FRAMES + 1, SEND_FRAME_WAIT),
+        SEND_FRAME_WAIT
+    );
+    assert_eq!(
+        enobufs_frame_wait(
+            STARTUP_ENOBUFS_FRAMES + 1,
+            SEND_FRAME_WAIT + Duration::from_millis(1)
+        ),
         SEND_FRAME_WAIT
     );
 }
@@ -703,5 +784,61 @@ fn small_recv_buf_shapes_pacing_burst_and_keyframe_cap_while_large_buffers_stay_
     assert!(
         high_stream_cap >= 150_000_000 + 150_000_000 / 8,
         "got {high_stream_cap}"
+    );
+}
+
+#[test]
+fn small_receive_buffer_bounds_the_whole_paced_keyframe_not_just_its_rate() {
+    // #291: at 60 fps the two-period target was already larger than
+    // the entire granted socket, even before the encoder overshot it.
+    let period = Duration::from_nanos(16_666_666);
+    let bitrate = 25_088;
+    let pace = apply_recv_buf_pace_cap(800_000_000, 0, 256, bitrate, 29_715_842);
+    assert_eq!(pace, 98_304_000);
+    let old = recovery_frame_cap(pace, bitrate, period, 10, 1392, false);
+    assert_eq!(old, 340_220);
+    let cap = |kib, bitrate, period| {
+        recovery_frame_cap_for_receiver(pace, bitrate, period, 10, 1392, false, kib)
+    };
+    let target = cap(256, bitrate, period);
+    assert_eq!(target, 163_305);
+    assert!(target > two_frames(bitrate, period));
+    let packetizer = crate::packet::VideoPacketizer {
+        sequence: 0,
+        iv_counter: 0,
+        frame: 30_001,
+        packet_size: 1392,
+        fec_percent: 10,
+        min_fec: 2,
+        key: None,
+    };
+    let demand = |payload| video_frame_wire_rate_bps(&packetizer, payload, period, false, false);
+    assert!(demand(old as usize) > pace);
+    assert!(demand(target as usize) <= pace);
+    // Leave room for the same relative overshoot as the reported HEVC IDR.
+    let overshoot = target * 383_108 / old;
+    assert!(demand(overshoot as usize) < 256 * 1024 * 8 * 60);
+
+    // #291: the first recovery IDR tightens the driver's cap. The next
+    // IDR is 1.7% above the receiver target, within its tolerance even
+    // though it exceeds the lower value written to the driver.
+    let mut scale = crate::encoder_policy::KeyframeCapScale::default();
+    let floor = two_frames(bitrate, period);
+    scale.observe(224_429, target, target);
+    let written = scale.apply(target, floor);
+    assert_eq!(written, 118_828);
+    scale.observe(166_057, target, written);
+    assert_eq!(scale.apply(target, floor), written);
+
+    // The existing quality floor wins on a high-bitrate stream. Manual
+    // pacing, unknown and healthy buffers keep the original two periods.
+    assert_eq!(cap(256, 100_000, period), two_frames(100_000, period));
+    for kib in [0, 1024, 5632] {
+        assert_eq!(cap(kib, bitrate, period), old);
+    }
+    let fast = Duration::from_nanos(6_944_444);
+    assert_eq!(
+        cap(256, bitrate, fast),
+        recovery_frame_cap(pace, bitrate, fast, 10, 1392, false)
     );
 }

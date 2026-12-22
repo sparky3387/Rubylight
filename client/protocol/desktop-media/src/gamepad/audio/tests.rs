@@ -218,19 +218,27 @@ fn bt_audio_open_failure_and_refused_probe_are_recorded_and_not_retried() {
                 Err("no HID device".into())
             });
             assert_eq!(attempts, 1);
-            assert!(pads.bt_audio_failed(id), "open failure must be recorded in bt_audio_failed");
+            assert!(
+                pads.bt_audio_failed(id),
+                "open failure must be recorded in bt_audio_failed"
+            );
             pads.open_bt_audio_with(|_| {
                 attempts += 1;
                 Err("should not retry".into())
             });
-            assert_eq!(attempts, 1, "failed pad must not be retried on subsequent auto_audio calls");
+            assert_eq!(
+                attempts, 1,
+                "failed pad must not be retried on subsequent auto_audio calls"
+            );
             pads.bt_audio_failed.clear();
         }
 
         // Async probe failure on worker thread is reaped and recorded in bt_audio_failed.
         pads.pads[0].bt_audio = Some(BtAudio::start(Refusing(false)).unwrap());
         let deadline = Instant::now() + Duration::from_secs(2);
-        while pads.pads[0].bt_audio.as_ref().is_some_and(BtAudio::alive) && Instant::now() < deadline {
+        while pads.pads[0].bt_audio.as_ref().is_some_and(BtAudio::alive)
+            && Instant::now() < deadline
+        {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(pads.reap_bt_audio(), "refused async probe is reaped");

@@ -118,6 +118,9 @@ pub struct Prepared {
     recovery_profile: Option<String>,
     /// The stream uses a virtual display, as its frame policy was resolved for.
     virtual_mode: bool,
+    /// The virtual display was enabled only because the host had no active display
+    /// (headless fallback despite `virtual_display_mode = disabled` or `hostDisplay = physical`).
+    headless_fallback: bool,
     /// The HDR profile the device had chosen (`hdr_profile`), which a resume compares.
     profile_choice: Option<String>,
     host: std::sync::Weak<crate::state::Host>,
@@ -176,6 +179,7 @@ impl Prepared {
             recovery_dimensions: (mode.0, mode.1),
             recovery_profile: None,
             virtual_mode: false,
+            headless_fallback: false,
             profile_choice: None,
             host: Arc::downgrade(h),
         }

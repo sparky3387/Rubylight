@@ -8,7 +8,7 @@
 //! counts as a failure too.
 
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// How long the countdown names the game before it starts.
 pub const COUNTDOWN_MS: u64 = 3_000;
@@ -168,7 +168,10 @@ pub struct Decision {
 
 pub fn decide(facts: Facts) -> Decision {
     if !facts.entry.is_cold_start() {
-        return Decision { action: Action::Stay, disarm: false };
+        return Decision {
+            action: Action::Stay,
+            disarm: false,
+        };
     }
     let game = match facts.opens {
         Opens::Last if facts.has_last => Some(Game::Last),
@@ -180,7 +183,10 @@ pub fn decide(facts: Facts) -> Decision {
         Some(game) => Action::Countdown(game),
         None => Action::Stay,
     };
-    Decision { action, disarm: facts.armed }
+    Decision {
+        action,
+        disarm: facts.armed,
+    }
 }
 
 /// Whether the stream of an automatic start ended well enough to clear the guard: it lasted, or the
@@ -206,12 +212,21 @@ pub mod json {
             has_chosen: bool,
             armed: bool,
         },
-        StreamEnd { connected_ms: u64, left_by_player: bool },
+        StreamEnd {
+            connected_ms: u64,
+            left_by_player: bool,
+        },
         Timing,
         /// The choice the saved values make ([`StartScreen::from_saved`]).
-        StartScreen { open: String, console_home: bool },
+        StartScreen {
+            open: String,
+            console_home: bool,
+        },
         /// The values to save for a choice ([`StartScreen::to_saved`]).
-        SaveStartScreen { screen: String, console_home: bool },
+        SaveStartScreen {
+            screen: String,
+            console_home: bool,
+        },
     }
 
     fn game_key(game: Game) -> &'static str {
@@ -260,10 +275,21 @@ pub mod json {
 mod tests {
     use super::*;
 
-    const COLD: Entry = Entry { first_screen: true, launcher: true, restored: false, from_recents: false };
+    const COLD: Entry = Entry {
+        first_screen: true,
+        launcher: true,
+        restored: false,
+        from_recents: false,
+    };
 
     fn facts(opens: Opens) -> Facts {
-        Facts { entry: COLD, opens, has_last: true, has_chosen: true, armed: false }
+        Facts {
+            entry: COLD,
+            opens,
+            has_last: true,
+            has_chosen: true,
+            armed: false,
+        }
     }
 
     #[test]
@@ -277,47 +303,129 @@ mod tests {
 
     #[test]
     fn a_cold_start_counts_down_to_the_set_game() {
-        assert_eq!(decide(facts(Opens::Last)).action, Action::Countdown(Game::Last));
-        assert_eq!(decide(facts(Opens::Chosen)).action, Action::Countdown(Game::Chosen));
+        assert_eq!(
+            decide(facts(Opens::Last)).action,
+            Action::Countdown(Game::Last)
+        );
+        assert_eq!(
+            decide(facts(Opens::Chosen)).action,
+            Action::Countdown(Game::Chosen)
+        );
     }
 
     #[test]
     fn only_a_cold_start_from_the_launcher_counts() {
         let not_cold = [
-            ("a stream's return or a later visit", Entry { first_screen: false, ..COLD }),
-            ("a shortcut, a link or a command line", Entry { launcher: false, ..COLD }),
-            ("a recreated screen", Entry { restored: true, ..COLD }),
-            ("Recents", Entry { from_recents: true, ..COLD }),
+            (
+                "a stream's return or a later visit",
+                Entry {
+                    first_screen: false,
+                    ..COLD
+                },
+            ),
+            (
+                "a shortcut, a link or a command line",
+                Entry {
+                    launcher: false,
+                    ..COLD
+                },
+            ),
+            (
+                "a recreated screen",
+                Entry {
+                    restored: true,
+                    ..COLD
+                },
+            ),
+            (
+                "Recents",
+                Entry {
+                    from_recents: true,
+                    ..COLD
+                },
+            ),
         ];
         for (name, entry) in not_cold {
-            let decision = decide(Facts { entry, armed: true, ..facts(Opens::Last) });
-            assert_eq!(decision, Decision { action: Action::Stay, disarm: false }, "{name}: the guard waits too");
+            let decision = decide(Facts {
+                entry,
+                armed: true,
+                ..facts(Opens::Last)
+            });
+            assert_eq!(
+                decision,
+                Decision {
+                    action: Action::Stay,
+                    disarm: false
+                },
+                "{name}: the guard waits too"
+            );
         }
     }
 
     #[test]
     fn nothing_to_start_opens_as_usual() {
-        assert_eq!(decide(Facts { has_last: false, ..facts(Opens::Last) }).action, Action::Stay);
-        assert_eq!(decide(Facts { has_chosen: false, ..facts(Opens::Chosen) }).action, Action::Stay);
+        assert_eq!(
+            decide(Facts {
+                has_last: false,
+                ..facts(Opens::Last)
+            })
+            .action,
+            Action::Stay
+        );
+        assert_eq!(
+            decide(Facts {
+                has_chosen: false,
+                ..facts(Opens::Chosen)
+            })
+            .action,
+            Action::Stay
+        );
     }
 
     #[test]
     fn the_guard_skips_exactly_one_start() {
-        let armed = decide(Facts { armed: true, ..facts(Opens::Last) });
-        assert_eq!(armed, Decision { action: Action::Skip(Game::Last), disarm: true });
+        let armed = decide(Facts {
+            armed: true,
+            ..facts(Opens::Last)
+        });
+        assert_eq!(
+            armed,
+            Decision {
+                action: Action::Skip(Game::Last),
+                disarm: true
+            }
+        );
         // The caller cleared it, so the next one starts again.
-        assert_eq!(decide(facts(Opens::Last)), Decision { action: Action::Countdown(Game::Last), disarm: false });
+        assert_eq!(
+            decide(facts(Opens::Last)),
+            Decision {
+                action: Action::Countdown(Game::Last),
+                disarm: false
+            }
+        );
     }
 
     #[test]
     fn a_setting_changed_after_a_failure_does_not_bring_it_back_later() {
-        assert_eq!(decide(Facts { armed: true, ..facts(Opens::Pcs) }), Decision { action: Action::Stay, disarm: true });
+        assert_eq!(
+            decide(Facts {
+                armed: true,
+                ..facts(Opens::Pcs)
+            }),
+            Decision {
+                action: Action::Stay,
+                disarm: true
+            }
+        );
     }
 
     #[test]
     fn a_stream_clears_the_guard_only_by_lasting_or_when_the_player_leaves() {
         assert!(!stream_end_disarms(0, false));
-        assert!(!stream_end_disarms(SETTLED_MS - 1, false), "died within its first seconds");
+        assert!(
+            !stream_end_disarms(SETTLED_MS - 1, false),
+            "died within its first seconds"
+        );
         assert!(stream_end_disarms(SETTLED_MS, false));
         assert!(stream_end_disarms(1, true), "the player left");
     }
@@ -326,18 +434,38 @@ mod tests {
     fn the_start_screen_reads_both_saved_values_and_saves_them_back() {
         // Existing pairs read as they are.
         for console_home in [true, false] {
-            assert_eq!(StartScreen::from_saved("last", console_home), StartScreen::Last);
-            assert_eq!(StartScreen::from_saved("chosen", console_home), StartScreen::Chosen);
+            assert_eq!(
+                StartScreen::from_saved("last", console_home),
+                StartScreen::Last
+            );
+            assert_eq!(
+                StartScreen::from_saved("chosen", console_home),
+                StartScreen::Chosen
+            );
         }
-        assert_eq!(StartScreen::from_saved("pcs", true), StartScreen::Home, "a new install: Home");
+        assert_eq!(
+            StartScreen::from_saved("pcs", true),
+            StartScreen::Home,
+            "a new install: Home"
+        );
         assert_eq!(StartScreen::from_saved("pcs", false), StartScreen::Pcs);
-        assert_eq!(StartScreen::from_saved("something newer", true), StartScreen::Home);
-        assert_eq!(StartScreen::from_saved("something newer", false), StartScreen::Pcs);
+        assert_eq!(
+            StartScreen::from_saved("something newer", true),
+            StartScreen::Home
+        );
+        assert_eq!(
+            StartScreen::from_saved("something newer", false),
+            StartScreen::Pcs
+        );
         // Each choice writes what reads back as it, and a game keeps the screen behind its countdown.
         for screen in StartScreen::ALL {
             for console_home in [true, false] {
                 let (open, home) = screen.to_saved(console_home);
-                assert_eq!(StartScreen::from_saved(open, home), screen, "{screen:?} {console_home}");
+                assert_eq!(
+                    StartScreen::from_saved(open, home),
+                    screen,
+                    "{screen:?} {console_home}"
+                );
                 assert_eq!(Opens::from_key(open), screen.opens());
                 assert_eq!(StartScreen::from_key(screen.key()), Some(screen));
             }
@@ -352,11 +480,26 @@ mod tests {
     #[test]
     fn json_answers_the_start_screen_both_ways() {
         let ask = |request: &str| -> Value { serde_json::from_str(&json::call(request)).unwrap() };
-        assert_eq!(ask(r#"{"op":"start_screen","open":"pcs","console_home":true}"#), serde_json::json!({"ok": {"screen": "home"}}));
-        assert_eq!(ask(r#"{"op":"start_screen","open":"last","console_home":false}"#), serde_json::json!({"ok": {"screen": "last"}}));
-        assert_eq!(ask(r#"{"op":"save_start_screen","screen":"pcs","console_home":true}"#), serde_json::json!({"ok": {"open": "pcs", "console_home": false}}));
-        assert_eq!(ask(r#"{"op":"save_start_screen","screen":"chosen","console_home":false}"#), serde_json::json!({"ok": {"open": "chosen", "console_home": false}}));
-        assert_eq!(ask(r#"{"op":"save_start_screen","screen":"teleport","console_home":false}"#)["error"], "invalid");
+        assert_eq!(
+            ask(r#"{"op":"start_screen","open":"pcs","console_home":true}"#),
+            serde_json::json!({"ok": {"screen": "home"}})
+        );
+        assert_eq!(
+            ask(r#"{"op":"start_screen","open":"last","console_home":false}"#),
+            serde_json::json!({"ok": {"screen": "last"}})
+        );
+        assert_eq!(
+            ask(r#"{"op":"save_start_screen","screen":"pcs","console_home":true}"#),
+            serde_json::json!({"ok": {"open": "pcs", "console_home": false}})
+        );
+        assert_eq!(
+            ask(r#"{"op":"save_start_screen","screen":"chosen","console_home":false}"#),
+            serde_json::json!({"ok": {"open": "chosen", "console_home": false}})
+        );
+        assert_eq!(
+            ask(r#"{"op":"save_start_screen","screen":"teleport","console_home":false}"#)["error"],
+            "invalid"
+        );
     }
 
     #[test]

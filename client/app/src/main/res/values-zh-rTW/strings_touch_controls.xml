@@ -41,6 +41,5 @@
     <string name="library_import_controls_note">Nightjar 版面配置，或 Artemis 鍵盤版面配置和自訂按鍵檔案</string>
     <string name="library_import_controls_title">%1$s 的控制項</string>
     <string name="library_import_controls_replace">要取代這部電腦上這款遊戲的螢幕控制項嗎？</string>
-    <string name="library_import_controls_saved">已儲存控制項，會在這款遊戲的下次串流中顯示。</string>
     <string name="library_import_controls_error">無法讀取檔案。</string>
 </resources>

@@ -1,14 +1,16 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import Button from '../components/Button.svelte';
   import AuthLayout from '../components/AuthLayout.svelte';
+  import SessionDisplay from '../components/overview/SessionDisplay.svelte';
   import Disclosure from '../components/Disclosure.svelte';
   import Field from '../components/Field.svelte';
+  import PasswordField from '../components/shell/PasswordField.svelte';
   import { api } from '../lib/api';
   import { navigate, query } from '../lib/router.svelte';
   import { checkSession } from '../lib/session.svelte';
 
-  let remember = $state(true);
+  let remember = $state(false);
   let busy = $state(false);
   let error = $state('');
   /** Set on this PC: the program that sets a new sign-in. */
@@ -24,6 +26,7 @@
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
+    if (busy) return;
     // Read the fields themselves: a browser can fill saved values in
     // without the input events a binding relies on.
     const form = new FormData(event.currentTarget as HTMLFormElement);
@@ -36,6 +39,11 @@
       await checkSession();
     } catch (failure) {
       error = failure instanceof Error ? failure.message : String(failure);
+      void tick().then(() => {
+        const password = document.getElementById('password') as HTMLInputElement | null;
+        password?.focus();
+        password?.select();
+      });
     } finally {
       busy = false;
     }
@@ -43,16 +51,15 @@
 </script>
 
 <AuthLayout>
+  {#snippet illustration()}<SessionDisplay idle />{/snippet}
   <form onsubmit={submit}>
     <h1>Sign in</h1>
-    <p class="muted">Rubylight's username and password on this PC. A profile imported from another streaming app keeps its sign-in.</p>
+    <p>Use your Rubylight account for this PC. An imported profile keeps its original sign-in.</p>
     <Field label="Username" id="username">
-      <input id="username" name="username" class="input" autocomplete="username" required />
+      <input id="username" name="username" class="input" autocomplete="username" autocapitalize="none" spellcheck="false" required readonly={busy} />
     </Field>
-    <Field label="Password" id="password">
-      <input id="password" name="password" class="input" type="password" autocomplete="current-password" required />
-    </Field>
-    <label class="remember"><input type="checkbox" bind:checked={remember} /> Keep me signed in on this browser</label>
+    <PasswordField id="password" name="password" label="Password" {busy} />
+    <label class="remember" inert={busy}><input type="checkbox" bind:checked={remember} /> Keep me signed in on this browser</label>
     {#if error}<p class="notice danger" role="alert">{error}</p>{/if}
     <Button type="submit" variant="primary" {busy}>Sign in</Button>
     {#if program}
@@ -70,19 +77,6 @@
 </AuthLayout>
 
 <style>
-  .remember {
-    display: flex;
-    min-height: var(--control-height);
-    gap: var(--space-3);
-    align-items: center;
-    font-size: var(--text-sm);
-    cursor: pointer;
-  }
-  .remember input {
-    width: 18px;
-    height: 18px;
-    margin: 0;
-  }
   .forgot {
     font-size: var(--text-sm);
     color: var(--ink-2);

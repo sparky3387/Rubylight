@@ -174,7 +174,8 @@ impl Layout {
     /// `tolerance` thumbnail pixels (plus a tenth of the move) from where the fit puts them.
     /// `None` with fewer than three cells.
     pub(super) fn fit(&self, motion: &Motion, lens: f64, tolerance: f64) -> Option<Fitted> {
-        let mut used: [bool; CELLS] = core::array::from_fn(|i| motion.cells[i].is_some());
+        let rows: [Option<CellRows>; CELLS] = core::array::from_fn(|i| self.rows(motion, lens, i));
+        let mut used: [bool; CELLS] = core::array::from_fn(|i| rows[i].is_some());
         let tolerance = (tolerance + 0.1 * f64::from(motion.dx.hypot(motion.dy))) * self.scale[0];
         let mut dropped = 0;
         loop {
@@ -184,11 +185,11 @@ impl Layout {
             }
             // With few cells a zoom and a roll would fit anything.
             let terms = if count >= 5 { 4 } else { 2 };
-            let solution = self.solve(motion, lens, &used, terms)?;
+            let solution = solve_rows(&rows, &used, terms)?;
             let (mut worst, mut worst_at, mut rest) = (0.0f64, None, 0.0f64);
             let mut agree = [false; CELLS];
             for (i, _) in used.iter().enumerate().filter(|(_, used)| **used) {
-                let r = self.remainder(motion, lens, i, &solution);
+                let r = remainder_rows(rows[i], &solution);
                 let squared = r[0] * r[0] + r[1] * r[1];
                 rest += squared.min(tolerance * tolerance);
                 agree[i] = squared <= tolerance * tolerance;
@@ -215,7 +216,7 @@ impl Layout {
 
     /// Cell `i`'s rows of the fit: its shift in picture pixels, and what each unknown (turn x,
     /// turn y, zoom, roll) contributes to it.
-    fn rows(&self, motion: &Motion, lens: f64, i: usize) -> Option<([f64; 2], [[f64; 4]; 2])> {
+    fn rows(&self, motion: &Motion, lens: f64, i: usize) -> Option<CellRows> {
         let shift = motion.cells[i]?;
         let c = &self.cells[i];
         // Each shift where its profile measured it ([`super::motion::Place`]).
@@ -254,65 +255,65 @@ impl Layout {
             terms,
         ))
     }
+}
 
-    fn remainder(&self, motion: &Motion, lens: f64, i: usize, solution: &[f64; 4]) -> [f64; 2] {
-        let Some((shift, rows)) = self.rows(motion, lens, i) else {
-            return [0.0; 2];
-        };
-        core::array::from_fn(|axis| {
-            shift[axis]
-                - rows[axis]
-                    .iter()
-                    .zip(solution)
-                    .map(|(a, b)| a * b)
-                    .sum::<f64>()
-        })
+type CellRows = ([f64; 2], [[f64; 4]; 2]);
+
+fn remainder_rows(cell: Option<CellRows>, solution: &[f64; 4]) -> [f64; 2] {
+    let Some((shift, rows)) = cell else {
+        return [0.0; 2];
+    };
+    core::array::from_fn(|axis| {
+        shift[axis]
+            - rows[axis]
+                .iter()
+                .zip(solution)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+    })
+}
+
+/// Least squares over the `used` cells for the first `terms` unknowns; the rest are 0.
+fn solve_rows(
+    all_rows: &[Option<CellRows>; CELLS],
+    used: &[bool; CELLS],
+    terms: usize,
+) -> Option<[f64; 4]> {
+    let mut normal = [[0.0f64; 5]; 4];
+    for (i, _) in used.iter().enumerate().filter(|(_, used)| **used) {
+        let (shift, rows) = all_rows[i]?;
+        for axis in 0..2 {
+            for p in 0..terms {
+                for q in 0..terms {
+                    normal[p][q] += rows[axis][p] * rows[axis][q];
+                }
+                normal[p][4] += rows[axis][p] * shift[axis];
+            }
+        }
     }
-
-    /// Least squares over the `used` cells for the first `terms` unknowns; the rest are 0.
-    fn solve(
-        &self,
-        motion: &Motion,
-        lens: f64,
-        used: &[bool; CELLS],
-        terms: usize,
-    ) -> Option<[f64; 4]> {
-        let mut normal = [[0.0f64; 5]; 4];
-        for (i, _) in used.iter().enumerate().filter(|(_, used)| **used) {
-            let (shift, rows) = self.rows(motion, lens, i)?;
-            for axis in 0..2 {
-                for p in 0..terms {
-                    for q in 0..terms {
-                        normal[p][q] += rows[axis][p] * rows[axis][q];
-                    }
-                    normal[p][4] += rows[axis][p] * shift[axis];
+    // Gaussian elimination with partial pivoting.
+    for p in 0..terms {
+        let pivot =
+            (p..terms).max_by(|a, b| normal[*a][p].abs().total_cmp(&normal[*b][p].abs()))?;
+        if normal[pivot][p].abs() < 1e-9 {
+            return None;
+        }
+        normal.swap(p, pivot);
+        for q in 0..terms {
+            if q != p {
+                let factor = normal[q][p] / normal[p][p];
+                let pivot_row = normal[p];
+                for (value, pivot) in normal[q].iter_mut().zip(pivot_row).skip(p) {
+                    *value -= factor * pivot;
                 }
             }
         }
-        // Gaussian elimination with partial pivoting.
-        for p in 0..terms {
-            let pivot =
-                (p..terms).max_by(|a, b| normal[*a][p].abs().total_cmp(&normal[*b][p].abs()))?;
-            if normal[pivot][p].abs() < 1e-9 {
-                return None;
-            }
-            normal.swap(p, pivot);
-            for q in 0..terms {
-                if q != p {
-                    let factor = normal[q][p] / normal[p][p];
-                    let pivot_row = normal[p];
-                    for (value, pivot) in normal[q].iter_mut().zip(pivot_row).skip(p) {
-                        *value -= factor * pivot;
-                    }
-                }
-            }
-        }
-        let mut solution = [0.0; 4];
-        for p in 0..terms {
-            solution[p] = normal[p][4] / normal[p][p];
-        }
-        Some(solution)
     }
+    let mut solution = [0.0; 4];
+    for p in 0..terms {
+        solution[p] = normal[p][4] / normal[p][p];
+    }
+    Some(solution)
 }
 
 pub(super) struct Fitted {

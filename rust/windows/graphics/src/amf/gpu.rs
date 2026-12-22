@@ -1,7 +1,7 @@
 //! Wrap the Rust D3D11 converter's GPU texture in AMF's native surface ABI.
 
 use crate::{
-    amf::check,
+    amf::{check, validate_surface},
     capture::{Device, GpuImage, Pixel},
 };
 use anyhow::{Context, Result};
@@ -26,7 +26,12 @@ impl Drop for Surface {
         // SAFETY: `self.0` is a non-null surface from a CreateSurfaceFrom* call in this file, and
         // this `Surface` owns the one reference it returned.
         unsafe {
-            ((*(*self.0).pVtbl).Release.unwrap())(self.0);
+            if !self.0.is_null()
+                && !(*self.0).pVtbl.is_null()
+                && let Some(release) = (*(*self.0).pVtbl).Release
+            {
+                release(self.0);
+            }
         }
     }
 }
@@ -161,13 +166,15 @@ pub(crate) fn wrap(
         if surface.is_null() {
             anyhow::bail!("AMF returned no native surface");
         }
+        let owned = Surface(surface);
+        validate_surface(owned.0, "AMF wrap native texture")?;
         ownership.hold(
-            surface,
+            owned.0,
             Held::D3d11 {
                 _texture: texture.clone(),
             },
         );
-        Ok((Surface(surface), texture.clone()))
+        Ok((owned, texture.clone()))
     }
 }
 /// AMF's context interface with D3D12 (`AMFContext2`). Only the D3D12
@@ -291,13 +298,15 @@ impl D3d12Context {
             if surface.is_null() {
                 anyhow::bail!("AMF returned no D3D12 surface");
             }
+            let owned = Surface(surface);
+            validate_surface(owned.0, "AMF wrap D3D12 texture")?;
             ownership.hold(
-                surface,
+                owned.0,
                 Held::D3d12 {
                     _texture: texture.clone(),
                 },
             );
-            Ok(Surface(surface))
+            Ok(owned)
         }
     }
     /// Tell AMF to wait for `fence` to reach `value` before reading `texture`

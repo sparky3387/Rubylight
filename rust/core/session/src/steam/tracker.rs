@@ -116,6 +116,9 @@ impl Tracker {
     pub fn unchecked(&self, now: &[Process]) -> Vec<u32> {
         now.iter()
             .filter(|process| {
+                if process.pid == 0 || process.started == 0 {
+                    return false;
+                }
                 let name = process.name.to_ascii_lowercase();
                 self.tracked.get(&process.pid) != Some(&process.started)
                     && self.baseline.get(&process.pid) != Some(&process.started)
@@ -133,12 +136,19 @@ impl Tracker {
         now: &[Process],
         mut image: impl FnMut(u32) -> Option<String>,
     ) -> Tracked {
-        let alive: HashMap<u32, u64> = now.iter().map(|p| (p.pid, p.started)).collect();
+        let alive: HashMap<u32, u64> = now
+            .iter()
+            .filter(|p| p.pid != 0 && p.started != 0)
+            .map(|p| (p.pid, p.started))
+            .collect();
         self.tracked
             .retain(|pid, started| alive.get(pid) == Some(started));
         loop {
             let mut added = false;
             for process in now {
+                if process.pid == 0 || process.started == 0 {
+                    continue;
+                }
                 let key = (process.pid, process.started);
                 if self.tracked.contains_key(&process.pid)
                     || self.baseline.get(&process.pid) == Some(&process.started)
@@ -147,7 +157,10 @@ impl Tracker {
                 {
                     continue;
                 }
-                let child = self.tracked.contains_key(&process.parent);
+                let child = self
+                    .tracked
+                    .get(&process.parent)
+                    .is_some_and(|&parent_started| process.started >= parent_started);
                 let inside = !child && !self.checked.contains(&key) && {
                     self.checked.insert(key);
                     image(process.pid).is_some_and(|path| {

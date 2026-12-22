@@ -128,7 +128,12 @@ pub fn field_of_view(model: &Model) -> Option<f32> {
 ///
 /// Every renderer's shader draws the same (`frame_warp.hlsl`, `video_warp.frag`, `warp.frag`,
 /// `frame_warp.glsl`).
-pub fn source_homography(p: [f32; 2], shift: [f32; 2], lens: [f32; 4], cross: [f32; 2]) -> [f32; 2] {
+pub fn source_homography(
+    p: [f32; 2],
+    shift: [f32; 2],
+    lens: [f32; 4],
+    cross: [f32; 2],
+) -> [f32; 2] {
     let q = [p[0] - 0.5, p[1] - 0.5];
     let depth = (1.0 + q[0] * lens[0] + q[1] * lens[1]).max(MIN_DEPTH);
     [
@@ -176,9 +181,9 @@ pub struct Warp {
     pub armed: bool,
     /// The HUD mask to keep unshifted, by generation; `None` for none.
     pub mask_generation: Option<u16>,
-    /// The shader row ([`crate::frame_warp_v2::V2::row`]): the edge fill's strength, the HUD
-    /// probe's reach in mask cells, the confidence and the meta's flags; [`DEFAULT_ROW`] without a
-    /// shift.
+    /// The shader row ([`crate::frame_warp_v2::V2::row_with_cross`]): the edge fill's strength,
+    /// the HUD probe's reach in mask cells, and the off-diagonal 3x3 rotational homography cross
+    /// terms `[h01, h10]`; [`DEFAULT_ROW`] without a shift.
     pub v2: [f32; 4],
 }
 
@@ -365,7 +370,7 @@ impl FrameWarp {
             self.gyro_locked.store(false, Ordering::Release);
             tracked = Some(slot);
             let req = pad_request(Some(slot), self.mask_max_width, true);
-            predictor.set_request(req);
+            predictor.rebind_request(req);
             *self
                 .pending_rebind
                 .lock()
@@ -562,6 +567,20 @@ fn after(a: u32, b: u32) -> bool {
     a != b && a.wrapping_sub(b) < u32::MAX / 2
 }
 
+/// Prevents an extrapolated mouse tag from advancing past what the client has actually sent in the
+/// same direction (eliminating backward warp snaps when a player stops after a fast flick, and
+/// stopping stick/gyro camera motion from creating phantom mouse extrapolation when the mouse is
+/// still).
+fn clamp_extrapolated_delta(delta: i64, remaining: i64) -> i32 {
+    let clamped = if (remaining >= 0 && delta > remaining) || (remaining <= 0 && delta < remaining)
+    {
+        remaining
+    } else {
+        delta
+    };
+    clamped.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32
+}
+
 impl Predictor {
     pub fn new(controller: Option<u8>) -> Self {
         Self {
@@ -638,6 +657,15 @@ impl Predictor {
         self.seq_offset = 0;
         self.last_controller_us = None;
         self.stick.clear();
+        // Old buffered tags carry sequence numbers from the previous pad slot.
+        for tag in self.tags.iter_mut().flatten() {
+            tag.controller_seq = 0;
+            tag.controller_held_us = HELD_NONE;
+        }
+    }
+
+    pub fn rebind_request(&mut self, request: RequestV2) {
+        self.v2.rebind_request(request);
     }
 
     pub fn is_locked(&self) -> bool {
@@ -689,7 +717,16 @@ impl Predictor {
     pub fn on_tags(&mut self, tags: &Tags, now_us: u64) {
         let mut newest: Option<Tag> = None;
         for tag in &tags.tags {
-            self.tags[tag.frame as usize % TAG_SLOTS] = Some(*tag);
+            if let Some(current_newest) = self.newest
+                && after(current_newest, tag.frame)
+                && current_newest.wrapping_sub(tag.frame) >= TAG_SLOTS as u32
+            {
+                continue;
+            }
+            let slot = &mut self.tags[tag.frame as usize % TAG_SLOTS];
+            if slot.is_none_or(|old| old.frame == tag.frame || after(tag.frame, old.frame)) {
+                *slot = Some(*tag);
+            }
             if newest.is_none_or(|n| after(tag.frame, n.frame)) {
                 newest = Some(*tag);
             }
@@ -728,8 +765,9 @@ impl Predictor {
     }
 
     /// The tag of `frame`: its own, or extrapolated from the two before it within
-    /// [`MAX_EXTRAPOLATION`] frames (mouse sums continue at their last rate; the stick keeps
-    /// the last tag's packet). The flag says whether it was extrapolated.
+    /// [`MAX_EXTRAPOLATION`] frames (mouse sums continue at their last rate without overshooting
+    /// what the client sent in the same direction; the stick reflection time advances by the
+    /// missing frames' period). The flag says whether it was extrapolated.
     fn tag(&self, frame: u32) -> Option<(Tag, bool)> {
         let slot = |f: u32| self.tags[f as usize % TAG_SLOTS].filter(|t| t.frame == f);
         if let Some(tag) = slot(frame) {
@@ -739,39 +777,70 @@ impl Predictor {
             (1..=within).find_map(|back| slot(before.wrapping_sub(back)))
         };
         let a = previous(frame, MAX_EXTRAPOLATION)?;
+        let ahead_frames = frame.wrapping_sub(a.frame);
+        let period_s = self.frame_period_s();
+        let advance_us = (f64::from(ahead_frames) * f64::from(period_s) * 1e6).round() as u64;
+        let controller_held_us = if a.controller_seq != 0 && a.controller_held_us != HELD_NONE {
+            a.controller_held_us
+                .saturating_add(advance_us.min(u64::from(HELD_NONE - 1)) as u32)
+                .min(HELD_NONE - 1)
+        } else {
+            a.controller_held_us
+        };
+        let remaining_x = i64::from(
+            self.mouse
+                .0
+                .wrapping_sub(self.mouse_offset.0)
+                .wrapping_sub(a.mouse_x),
+        );
+        let remaining_y = i64::from(
+            self.mouse
+                .1
+                .wrapping_sub(self.mouse_offset.1)
+                .wrapping_sub(a.mouse_y),
+        );
         let Some(b) = previous(a.frame, MAX_EXTRAPOLATION) else {
             // Only one prior tag exists: estimate the mouse counts reflected between `a.frame`
             // and `frame` from the host's measured camera angular velocity (`omega_mrad_s`) when
             // available so a single dropped tag doesn't stall or jump.
-            let mut extrapolated = Tag { frame, ..a };
+            let mut extrapolated = Tag {
+                frame,
+                controller_held_us,
+                ..a
+            };
             if let Some(model) = self.model.filter(|m| m.mouse_locked) {
                 let focal = model.lens().unwrap_or(f32::from(model.picture_width) * 0.5);
                 if let Some(rate_px_s) = self.v2.omega_px_per_sec(frame, focal) {
-                    let ahead = frame.wrapping_sub(a.frame) as f32;
-                    let dt = ahead * self.frame_period_s();
+                    let dt = ahead_frames as f32 * period_s;
                     if model.mouse_gain[0].abs() > 1e-3 {
-                        let dx = (rate_px_s[0] * dt / model.mouse_gain[0]).round() as i32;
-                        extrapolated.mouse_x = a.mouse_x.wrapping_add(dx);
+                        let dx = (rate_px_s[0] * dt / model.mouse_gain[0]).round() as i64;
+                        extrapolated.mouse_x = a
+                            .mouse_x
+                            .wrapping_add(clamp_extrapolated_delta(dx, remaining_x));
                     }
                     if model.mouse_gain[1].abs() > 1e-3 {
-                        let dy = (rate_px_s[1] * dt / model.mouse_gain[1]).round() as i32;
-                        extrapolated.mouse_y = a.mouse_y.wrapping_add(dy);
+                        let dy = (rate_px_s[1] * dt / model.mouse_gain[1]).round() as i64;
+                        extrapolated.mouse_y = a
+                            .mouse_y
+                            .wrapping_add(clamp_extrapolated_delta(dy, remaining_y));
                     }
                 }
             }
             return Some((extrapolated, true));
         };
-        let ahead = frame.wrapping_sub(a.frame) as i64;
-        let span = a.frame.wrapping_sub(b.frame) as i64;
-        let step = |a: i32, b: i32| {
+        let ahead = i64::from(ahead_frames);
+        let span = i64::from(a.frame.wrapping_sub(b.frame));
+        let step = |a: i32, b: i32, remaining: i64| {
             let rate = i64::from(a.wrapping_sub(b));
-            a.wrapping_add((rate * ahead / span) as i32)
+            let delta = rate * ahead / span;
+            a.wrapping_add(clamp_extrapolated_delta(delta, remaining))
         };
         Some((
             Tag {
                 frame,
-                mouse_x: step(a.mouse_x, b.mouse_x),
-                mouse_y: step(a.mouse_y, b.mouse_y),
+                mouse_x: step(a.mouse_x, b.mouse_x, remaining_x),
+                mouse_y: step(a.mouse_y, b.mouse_y, remaining_y),
+                controller_held_us,
                 ..a
             },
             true,
@@ -864,6 +933,10 @@ impl Predictor {
     }
 
     fn shift(&mut self, frame: u32, now_us: u64, drawn: bool) -> Warp {
+        // Keep confidence envelopes advancing even while unlocked or untagged so status stays
+        // accurate and locking while gated never flashes a 100%-confidence warp frame.
+        let confidence = self.v2.confidence(now_us);
+        let pitch_confidence = self.v2.pitch_confidence(now_us);
         // The gyro alone locks a stream too: a player who aims by it may not touch the mouse.
         let gyro = self.v2.gyro_locked() && self.model.is_some();
         let locked = gyro || self.model.is_some_and(|m| m.locked());
@@ -912,10 +985,11 @@ impl Predictor {
             shift[0] += model.stick_gain[0] * seconds[0];
             shift[1] += model.stick_gain[1] * seconds[1];
         }
-        let turn = self.v2.gyro_shift_fading(frame, now_us, !locked);
+        let frame_period_us = (f64::from(self.frame_period_s()) * 1e6).round() as u64;
+        let turn = self
+            .v2
+            .gyro_shift_fading(frame, now_us, frame_period_us, !locked);
         shift = [shift[0] + turn[0], shift[1] + turn[1]];
-        let confidence = self.v2.confidence(now_us);
-        let pitch_confidence = self.v2.pitch_confidence(now_us);
         let scale = [
             self.weight * confidence,
             self.weight * confidence * pitch_confidence,
@@ -935,17 +1009,22 @@ impl Predictor {
             None => (shift, FLAT, [0.0, 0.0]),
         };
         let row = self.v2.row_with_cross(frame, cross);
+        let active = shift.iter().any(|s| s.abs() >= 0.01) || cross.iter().any(|c| c.abs() >= 1e-4);
+        let pixels = if active { shift } else { [0.0; 2] };
         if drawn {
             self.warped += 1;
-            self.record(shift, now_us);
+            self.record(pixels, now_us);
         }
-        let active = shift.iter().any(|s| s.abs() >= 0.01) || cross.iter().any(|c| c.abs() >= 1e-4);
         Warp {
-            pixels: shift,
-            uv: [
-                shift[0] / f32::from(model.picture_width),
-                shift[1] / f32::from(model.picture_height),
-            ],
+            pixels,
+            uv: if active {
+                [
+                    pixels[0] / f32::from(model.picture_width.max(1)),
+                    pixels[1] / f32::from(model.picture_height.max(1)),
+                ]
+            } else {
+                [0.0; 2]
+            },
             lens: if active { lens } else { FLAT },
             active,
             armed: true,

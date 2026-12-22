@@ -47,7 +47,7 @@ fn png_bytes(w: u32, h: u32) -> Vec<u8> {
 }
 
 fn add_device(f: &Fixture, uuid: &str, perm: u32, host_control: bool) -> Connection {
-    let identity = Identity::generate().unwrap();
+    let identity = unused_test_identity(&f.host);
     let mut client = Client {
         name: format!("Device {uuid}"),
         cert: identity.certificate.clone(),

@@ -23,9 +23,12 @@ import com.limelight.ui.Motion;
 import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 /**
  * Search on Home's own page: the field takes the top row's place, the covers narrow as you type and Back goes back to where
@@ -34,6 +37,26 @@ import java.util.function.Supplier;
 final class HomeSearch {
     private static final int FADE_MS = 150;
     private static final String SHELF = "search";
+    private static final Pattern COMBINING_MARKS = Pattern.compile("\\p{M}+");
+    private static final int FOLDED_CACHE_MAX = 4096;
+    private static final Map<String, String> FOLDED_CACHE = new LinkedHashMap<String, String>(256, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, String> eldest) {
+            return size() > FOLDED_CACHE_MAX;
+        }
+    };
+
+    private static final class MatchEntry {
+        final HomeModel.GameCard card;
+        final String foldedTitle;
+        final int rank;
+
+        MatchEntry(HomeModel.GameCard card, String foldedTitle, int rank) {
+            this.card = card;
+            this.foldedTitle = foldedTitle;
+            this.rank = rank;
+        }
+    }
 
     private final ComponentActivity activity;
     private final ShelfAdapter.Env env;
@@ -116,6 +139,14 @@ final class HomeSearch {
         results.setAdapter(adapter);
         // Home's content doesn't clip its children, for the focus rings: the results do, at the field's foot.
         results.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> results.setClipBounds(new android.graphics.Rect(0, 0, r - l, b - t)));
+        // When 2.0x font scale expands the wrap_content search bar beyond its minHeight, push results cleanly below it.
+        bar.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            int newH = b - t;
+            int oldH = ob - ot;
+            if (placed && isOpen() && newH > 0 && newH != oldH) {
+                applyPlacement();
+            }
+        });
         field.setOnFocusChangeListener((v, focused) -> ((com.limelight.ui.GlassSurface) bar).setFocusShown(focused && !v.isInTouchMode()));
         activity.getOnBackPressedDispatcher().addCallback(activity, back);
         field.addTextChangedListener(new TextWatcher() {
@@ -166,8 +197,9 @@ final class HomeSearch {
         boolean tv = com.limelight.ui.GlassForm.of(activity) == com.limelight.ui.GlassForm.TELEVISION;
         if (header != null) header.setVisibility(tv ? View.GONE : View.VISIBLE);
         if (padBadge != null) {
-            boolean pad = com.limelight.ui.InputSource.last() == com.limelight.ui.InputSource.PAD
-                    || com.limelight.ui.StreamMenuHint.hasGamepad();
+            com.limelight.ui.InputSource last = com.limelight.ui.InputSource.last();
+            boolean pad = last != null ? last == com.limelight.ui.InputSource.PAD
+                    : com.limelight.ui.StreamMenuHint.hasGamepad();
             padBadge.setVisibility(pad ? View.VISIBLE : View.GONE);
         }
         rebuildQuickFilters();
@@ -240,7 +272,11 @@ final class HomeSearch {
             blp.topMargin = baseTop + headerExtra;
             bar.setLayoutParams(blp);
         }
-        int barFoot = showHeader ? lastFieldFoot + headerExtra + Math.round(6f * density) : lastFieldFoot;
+        ViewGroup.MarginLayoutParams barLp = (ViewGroup.MarginLayoutParams) bar.getLayoutParams();
+        int measuredFoot = bar.getHeight() > 0 ? barLp.topMargin + bar.getHeight() : 0;
+        int barFoot = showHeader
+                ? Math.max(lastFieldFoot + headerExtra, measuredFoot) + Math.round(6f * density)
+                : Math.max(lastFieldFoot, measuredFoot);
         int filtersExtra = 0;
         if (filtersScroll != null) {
             ViewGroup.MarginLayoutParams flp = (ViewGroup.MarginLayoutParams) filtersScroll.getLayoutParams();
@@ -342,7 +378,7 @@ final class HomeSearch {
 
     private void comeIn(View view) {
         view.animate().cancel();
-        if (Motion.reduced(activity)) {
+        if (!Motion.canAnimate(activity)) {
             view.setAlpha(1f);
             return;
         }
@@ -355,30 +391,58 @@ final class HomeSearch {
      * those with a word that starts with it, each alphabetically. An empty search has them all.
      */
     static List<HomeModel.GameCard> matches(List<HomeModel.GameCard> games, String query) {
-        String wanted = folded(query.trim());
+        String wanted = folded(query == null ? "" : query.trim());
         String[] words = wanted.isEmpty() ? new String[0] : wanted.split("\\s+");
-        List<HomeModel.GameCard> found = new ArrayList<>();
+        String wordPrefix = wanted.isEmpty() ? null : " " + wanted;
+        List<MatchEntry> entries = new ArrayList<>(games.size());
         for (HomeModel.GameCard card : games) {
             String title = folded(card.title);
             boolean all = true;
-            for (String word : words) all &= title.contains(word);
-            if (all) found.add(card);
+            for (String word : words) {
+                if (!title.contains(word)) {
+                    all = false;
+                    break;
+                }
+            }
+            if (all) {
+                int rank = wanted.isEmpty() || title.startsWith(wanted) ? 0
+                        : title.contains(wordPrefix) ? 1 : 2;
+                entries.add(new MatchEntry(card, title, rank));
+            }
         }
-        Collections.sort(found, (a, b) -> {
-            int rank = rank(a.title, wanted) - rank(b.title, wanted);
-            return rank != 0 ? rank : folded(a.title).compareTo(folded(b.title));
+        Collections.sort(entries, (a, b) -> {
+            int rank = Integer.compare(a.rank, b.rank);
+            return rank != 0 ? rank : a.foldedTitle.compareTo(b.foldedTitle);
         });
+        List<HomeModel.GameCard> found = new ArrayList<>(entries.size());
+        for (MatchEntry entry : entries) {
+            found.add(entry.card);
+        }
         return found;
-    }
-
-    private static int rank(String title, String wanted) {
-        String folded = folded(title);
-        if (wanted.isEmpty() || folded.startsWith(wanted)) return 0;
-        return folded.contains(" " + wanted) ? 1 : 2;
     }
 
     /** Lower case without accents, so "pokemon" finds "Pokémon". */
     static String folded(String text) {
-        return Normalizer.normalize(text, Normalizer.Form.NFD).replaceAll("\\p{M}+", "").toLowerCase(Locale.ROOT);
+        if (text == null || text.isEmpty()) return "";
+        synchronized (FOLDED_CACHE) {
+            String cached = FOLDED_CACHE.get(text);
+            if (cached != null) return cached;
+        }
+        boolean ascii = true;
+        for (int i = 0; i < text.length(); i++) {
+            if (text.charAt(i) >= 0x80) {
+                ascii = false;
+                break;
+            }
+        }
+        String result = ascii
+                ? text.toLowerCase(Locale.ROOT)
+                : COMBINING_MARKS.matcher(Normalizer.normalize(text, Normalizer.Form.NFD))
+                        .replaceAll("")
+                        .toLowerCase(Locale.ROOT);
+        synchronized (FOLDED_CACHE) {
+            FOLDED_CACHE.put(text, result);
+        }
+        return result;
     }
 }

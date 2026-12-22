@@ -12,8 +12,8 @@ use super::scale::{
 };
 use super::turn::{Follow, PhysicalTurn, adjust_physical, plan_physical_turn};
 use super::virtual_dd::{
-    acquire_and_verify_layout, remembered_resolution, resolve_virtual_identity,
-    select_virtual_mode, should_skip_hotplug_settle,
+    acquire_and_verify_layout, display_output_override, remembered_resolution,
+    resolve_virtual_identity, select_virtual_mode, should_skip_hotplug_settle,
 };
 use super::window_target::{configured_window, configured_window_open};
 use super::{AppliedMode, Prepared};
@@ -168,21 +168,7 @@ impl Prepared {
         butterpollo_win_io::wake::wake_console_if_idle("launch");
         let guest_room = launch.is_guest_room();
         let app = crate::stream::launch_app(h, launch);
-        let output_override = launch
-            .guest_room_output()
-            .or_else(|| {
-                app.as_ref()
-                    .and_then(|a| a.extra.get("display-output"))
-                    .and_then(serde_json::Value::as_str)
-            })
-            .or_else(|| {
-                launch
-                    .client
-                    .extra
-                    .get("output_name_override")
-                    .and_then(serde_json::Value::as_str)
-                    .filter(|s| !s.is_empty())
-            });
+        let output_override = display_output_override(launch, app.as_ref());
         let output = output_override
             .unwrap_or(config.get("output_name", ""))
             .trim();
@@ -619,6 +605,7 @@ impl Prepared {
             recovery_dimensions,
             recovery_profile,
             virtual_mode,
+            headless_fallback: selection.headless_fallback,
             profile_choice: profile_choice(launch),
             host: Arc::downgrade(h),
         };

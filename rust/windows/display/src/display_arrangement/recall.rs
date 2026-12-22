@@ -1,8 +1,8 @@
 //! Windows display database entry persistence and recall repair.
 
 use super::{
-    State, active_ids, arriving_displays, connected, disabled_original_displays, physical_displays,
-    saves_layout, state, wake_watch_settling,
+    State, active_ids, arriving_displays, connected, connected_and_physical,
+    disabled_original_displays, saves_layout, state, wake_watch_settling,
 };
 use crate::display::{Snapshot, Topology};
 use anyhow::Result;
@@ -40,7 +40,7 @@ pub(super) fn forget_saved_layout(before: &Snapshot, target: &str, saves: bool) 
             crate::display::end_trace::phase("entry, displays on");
             Topology::set_active_preferred(ids, &before.sources, &before.rotation, primary)
         },
-        || Ok(Snapshot::capture()?.nodes),
+        || Topology::query()?.nodes(),
         |layout| {
             crate::display::end_trace::phase("entry layout");
             layout.restore()
@@ -75,7 +75,7 @@ pub(super) fn isolated(state: &State) -> bool {
     matches!(
         state.arrangement,
         Some(Arrangement::Isolated | Arrangement::PrimaryIsolated)
-    )
+    ) || !state.isolated_owners.is_empty()
 }
 /// The steps of [`forget_saved_layout`]. `set_active` drops a display with no path
 /// left (a driver reset, a lost device) and switches on the rest at Windows' timing.
@@ -170,15 +170,17 @@ pub fn undo_recall_for_remote_monitor(before: &Snapshot, output: &str) -> Result
         None
     };
     let before = remote_monitor_baseline(state.users, settling, pending.as_ref(), before);
+    let current_topology = Topology::query()?;
+    let current_monitors = current_topology.basic_monitors();
     let Some(saves) = remote_monitor_repair(
         &state,
         &before.nodes,
-        &Snapshot::capture()?.nodes,
+        &current_topology.nodes_of_monitors(&current_monitors)?,
         &connected()?,
     ) else {
         return Ok(());
     };
-    let target = crate::display::monitors()?
+    let target = current_monitors
         .into_iter()
         .find(|m| m.matches(output))
         .ok_or_else(|| anyhow::anyhow!("the remote monitor's display is gone"))?
@@ -284,14 +286,10 @@ pub(super) fn departure_repair(
 /// displays that remain. On a layout that keeps the others on, that entry can have
 /// one of them off or at another mode: put it back, and save it so that it stays.
 pub(super) fn undo_recall_after_departure(state: &State, arrangement: Arrangement) -> Result<()> {
-    let current = Snapshot::capture()?.nodes;
-    let Some(repair) = departure_repair(
-        state,
-        arrangement,
-        &current,
-        &connected()?,
-        &physical_displays()?,
-    ) else {
+    let current = Topology::query()?.nodes()?;
+    let (connected_ids, physical) = connected_and_physical()?;
+    let Some(repair) = departure_repair(state, arrangement, &current, &connected_ids, &physical)
+    else {
         return Ok(());
     };
     tracing::info!(
@@ -301,7 +299,12 @@ pub(super) fn undo_recall_after_departure(state: &State, arrangement: Arrangemen
     );
     after_departure(&state.applied, state.before.as_ref()).restore_excluding(&repair.keep_on)?;
     // Not if anything else changed while it went back.
-    if repair.saves && active_ids(&Snapshot::capture()?.nodes) == repair.on {
+    if repair.saves
+        && crate::display::active_device_ids()?
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            == repair.on
+    {
         Topology::save_current()?;
     }
     Ok(())

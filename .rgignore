@@ -1,0 +1,24 @@
+# Skip append-only historical logs, generated files, large data fixtures, and vendored code
+# during default ripgrep searches. Use `rg --no-ignore` when you specifically need to search them.
+
+# Append-only performance logs and release history
+/rust/PERFORMANCE.md
+/rust/PERFORMANCE_WORK.md
+/rust/RELEASE_NOTES.md
+
+# Generated config & schema sources
+/rust/web/src/lib/schema/*.gen.ts
+/rust/core/config/src/config/*_gen.rs
+
+# Generated SPIR-V shader headers
+/client/app/src/main/jni/**/shaders_spv.h
+
+# Large arrival trace fixtures
+/client/protocol/policy/tests/arrivals/*.txt
+
+# Vendored third-party trees
+/client/protocol/vendor/
+/rust/drivers/*/vendor/
+
+# Large i18n glossary data table
+/tools/i18n_glossary.json

@@ -220,6 +220,10 @@ struct CustomDriverLibrary {
     char openError[512] = {};
 
     const char *errorMessage() const {
+        if (loaded != nullptr) {
+            // Pair acquire load with hook_impl / driver.cpp release store so error text is visible.
+            (void)__atomic_load_n(loaded, __ATOMIC_ACQUIRE);
+        }
         return (error != nullptr && error[0] != '\0') ? error : openError;
     }
 };
@@ -229,6 +233,7 @@ struct VulkanLoader {
     CustomDriverLibrary *custom;
     PFN_vkGetInstanceProcAddr GetInstanceProcAddr = nullptr;
     PFN_vkSetHdrMetadataEXT SetHdrMetadataEXT = nullptr;
+    PFN_vkGetSwapchainStatusKHR GetSwapchainStatusKHR = nullptr;
     PFN_vkGetPastPresentationTimingGOOGLE GetPastPresentationTimingGOOGLE = nullptr;
     PFN_vkGetRefreshCycleDurationGOOGLE GetRefreshCycleDurationGOOGLE = nullptr;
     // Vulkan 1.2; absent on 1.1 drivers, which use fences for decode completion.
@@ -295,6 +300,8 @@ struct VulkanLoader {
 #undef X
         WaitSemaphores = reinterpret_cast<PFN_vkWaitSemaphores>(GetDeviceProcAddr(device, "vkWaitSemaphores"));
         SetHdrMetadataEXT = reinterpret_cast<PFN_vkSetHdrMetadataEXT>(GetDeviceProcAddr(device, "vkSetHdrMetadataEXT"));
+        GetSwapchainStatusKHR = reinterpret_cast<PFN_vkGetSwapchainStatusKHR>(
+            GetDeviceProcAddr(device, "vkGetSwapchainStatusKHR"));
         GetPastPresentationTimingGOOGLE = reinterpret_cast<PFN_vkGetPastPresentationTimingGOOGLE>(
             GetDeviceProcAddr(device, "vkGetPastPresentationTimingGOOGLE"));
         GetRefreshCycleDurationGOOGLE = reinterpret_cast<PFN_vkGetRefreshCycleDurationGOOGLE>(
@@ -331,6 +338,7 @@ inline int64_t nowNs() {
 
 inline const char *presentModeName(VkPresentModeKHR mode) {
     switch (mode) {
+        case VK_PRESENT_MODE_SHARED_CONTINUOUS_REFRESH_KHR: return "FRONT_BUFFER";
         case VK_PRESENT_MODE_IMMEDIATE_KHR: return "IMMEDIATE";
         case VK_PRESENT_MODE_MAILBOX_KHR: return "MAILBOX";
         case VK_PRESENT_MODE_FIFO_KHR: return "FIFO";
@@ -423,8 +431,26 @@ bool apiVersionSupported();
 Readiness probeVulkan(bool tenBit, VulkanLoader &vk, PyroProbeStage &stage);
 Readiness probeReadiness(bool tenBit, CustomDriverLibrary *custom);
 
-// Accessors for warp fragment SPIR-V so shaders_spv.h is compiled into a single TU.
+// Functions only the 3D color LUT pass uses, loaded independently of Frame Warp.
+struct LutFunctions {
+    bool loaded = false;
+    bool available = false;
+    PFN_vkCreateBuffer CreateBuffer = nullptr;
+    PFN_vkDestroyBuffer DestroyBuffer = nullptr;
+    PFN_vkGetBufferMemoryRequirements GetBufferMemoryRequirements = nullptr;
+    PFN_vkBindBufferMemory BindBufferMemory = nullptr;
+    PFN_vkMapMemory MapMemory = nullptr;
+    PFN_vkUnmapMemory UnmapMemory = nullptr;
+    PFN_vkCmdCopyBufferToImage CmdCopyBufferToImage = nullptr;
+    PFN_vkFreeCommandBuffers FreeCommandBuffers = nullptr;
+};
+
+// Accessors for warp and 3D LUT fragment SPIR-V so shaders_spv.h is compiled into a single TU.
 const uint32_t *warpPlanarCscFragSpv(size_t *sizeBytes);
 const uint32_t *warpSgsrFragSpv(size_t *sizeBytes);
+const uint32_t *lutPlanarCscFragSpv(size_t *sizeBytes);
+const uint32_t *lutSgsrFragSpv(size_t *sizeBytes);
+const uint32_t *warpLutPlanarCscFragSpv(size_t *sizeBytes);
+const uint32_t *warpLutSgsrFragSpv(size_t *sizeBytes);
 
 }  // namespace pyrowave_renderer

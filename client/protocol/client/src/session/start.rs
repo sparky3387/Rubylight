@@ -5,7 +5,6 @@
 //! and Nightjar's `android_connection.c`.
 
 use std::net::{IpAddr, SocketAddr, UdpSocket};
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -37,7 +36,10 @@ pub(super) fn decide_location(location: Location, remote: IpAddr, stream: &mut S
         Location::Remote => StreamLocation::Remote,
         Location::Auto => {
             let nat64 = net::is_nat64(remote);
-            if !nat64 && net::is_private(remote) {
+            // Private, or an IPv6 global address on this device's own link
+            // (a dual-stack LAN): both are local, neither gets the remote
+            // packet cap. A NAT64 address is remote whatever shares its /64.
+            if !nat64 && (net::is_private(remote) || net::is_on_link(remote)) {
                 StreamLocation::Local
             } else {
                 stream.packet_size = if remote.is_ipv4() || nat64 {
@@ -107,6 +109,7 @@ pub(super) fn start(
         stage,
         code,
         message,
+        video_abandoned: false,
     };
     let check_interrupt = |stage: Stage| {
         if interrupt.is_interrupted() {
@@ -495,6 +498,9 @@ pub(super) fn start(
             receive_coalescing: config.receive_coalescing,
             next_socket: parts.video_next_socket.clone(),
             fps: stream.fps,
+            uplink_keepawake: (outcome.wifi_keepawake_ms > 0).then_some(Duration::from_millis(
+                u64::from(rubylight_protocol::wifi_keepawake::UPLINK_INTERVAL_MS),
+            )),
         };
         parts.video = Some(
             video::VideoStream::start(
@@ -516,12 +522,24 @@ pub(super) fn start(
             0 => rubylight_protocol::audio_ext::CODEC_OPUS,
             codec => codec,
         };
-        let duration = crate::audio::passthrough::packet_ms(
+        let pcm_format = (codec == rubylight_protocol::audio_ext::CODEC_PCM)
+            .then_some(outcome.audio_pcm_format)
+            .flatten();
+        let packet_us = crate::audio::passthrough::packet_us(
             codec,
             stream.audio.channel_count,
             u32::from(outcome.audio_packet_duration_ms),
+            pcm_format,
         );
-        parts.audio_shared.packet_ms.store(duration, Ordering::Relaxed);
+        let duration = if pcm_format.is_some() {
+            ((packet_us + 500) / 1000).max(1)
+        } else {
+            crate::audio::passthrough::packet_ms(
+                codec,
+                stream.audio.channel_count,
+                u32::from(outcome.audio_packet_duration_ms),
+            )
+        };
         let opus = match (
             outcome.high_quality_surround_enabled,
             outcome.opus.high_quality,
@@ -529,12 +547,17 @@ pub(super) fn start(
             (true, Some(high)) => high,
             _ => outcome.opus.normal,
         };
-        let pcm_format = (codec == rubylight_protocol::audio_ext::CODEC_PCM)
-            .then_some(outcome.audio_pcm_format)
-            .flatten();
-        let samples_per_frame = pcm_format
+        let hires_frames = pcm_format
             .and_then(|fmt| fmt.frames_per_packet(stream.audio.channel_count as u8))
-            .map_or(48 * duration, |n| n as u32);
+            .map(|n| n as u32);
+        parts.audio_shared.set_timing(
+            duration,
+            packet_us,
+            pcm_format
+                .zip(hires_frames)
+                .map(|(fmt, frames)| (fmt.rate_hz, frames)),
+        );
+        let samples_per_frame = hires_frames.unwrap_or(48 * duration);
         let setup = AudioSetup {
             configuration: stream.audio,
             opus,
@@ -564,6 +587,7 @@ pub(super) fn start(
         });
         if pcm_format.is_some() {
             receiver.set_timestamp_step(samples_per_frame);
+            receiver.set_packet_duration_us(packet_us);
         }
         let chunked_dolby = matches!(
             codec,

@@ -6,7 +6,9 @@ import type {
   FlatpakUpdateCheckResponse,
   HostsResponse,
   LaunchResponse,
+  ManagedShortcutSaveResponse,
   PluginStatusResponse,
+  SteamLaunchSpecResponse,
   WakeResponse,
 } from "./types";
 
@@ -33,3 +35,13 @@ export const checkFlatpakUpdate = callable<[], FlatpakUpdateCheckResponse>(
 export const applyFlatpakUpdate = callable<[], FlatpakUpdateApplyResponse>(
   "apply_flatpak_update",
 );
+
+export const getLaunchSpec = callable<
+  [hostId?: string | null, appName?: string | null, resume?: boolean],
+  SteamLaunchSpecResponse
+>("get_launch_spec");
+
+export const setManagedShortcutId = callable<
+  [appId: number | null],
+  ManagedShortcutSaveResponse
+>("set_managed_shortcut_id");

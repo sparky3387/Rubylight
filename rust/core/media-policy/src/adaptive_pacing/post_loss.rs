@@ -122,8 +122,13 @@ impl PostLossConfig {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PostLoss {
     pub(super) config: PostLossConfig,
-    failed_bps: Option<u64>,
+    pub(super) inherited: bool,
+    pub(super) failed_bps: Option<u64>,
     learned_ceiling: Option<u64>,
+    /// Only a small recovery probe that met a single repair gets a retry.
+    /// Startup probes can already lose packets at the port's hard limit.
+    retry_repair: bool,
+    retried: bool,
     fec_percent: usize,
     keyframe_failed: bool,
 }
@@ -132,8 +137,11 @@ impl PostLoss {
     pub(super) fn new(failed_bps: Option<u64>, config: PostLossConfig) -> Self {
         Self {
             config,
+            inherited: false,
             failed_bps: failed_bps.filter(|&bps| bps > 0),
             learned_ceiling: None,
+            retry_repair: false,
+            retried: false,
             fec_percent: 20,
             keyframe_failed: false,
         }
@@ -177,13 +185,25 @@ impl PostLoss {
         std::mem::take(&mut self.keyframe_failed)
     }
 
-    pub(super) fn on_probe_loss(&mut self, stable: u64) {
+    pub(super) fn on_probe_loss(&mut self, stable: u64, single_repair: bool) {
         if self.config.lock_on_probe_loss {
+            self.retry_repair = single_repair && !self.retried && self.learned_ceiling.is_none();
             self.learned_ceiling = Some(self.learned_ceiling.map_or(stable, |c| c.min(stable)));
         }
     }
 
+    /// The sender recomputes the original route and failed-rate bounds on
+    /// its next frame. Releasing this one bound never raises the rate itself.
+    pub(super) fn retry_after_clean(&mut self, current: u64) {
+        if self.retry_repair && self.learned_ceiling == Some(current) {
+            self.learned_ceiling = None;
+            self.retried = true;
+            self.retry_repair = false;
+        }
+    }
+
     pub(super) fn packet_loss_rate(&mut self, old: u64, floor: u64, ceiling: u64) -> u64 {
+        self.retry_repair = false;
         let (num, den) = self.config.packet_loss_cut;
         let next = (old.saturating_mul(num) / den).clamp(floor, ceiling);
         if self.config.lock_on_packet_loss {

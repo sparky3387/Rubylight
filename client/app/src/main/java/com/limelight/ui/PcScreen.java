@@ -7,19 +7,20 @@ import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.Path;
 import android.graphics.RectF;
+import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.view.View;
 import android.view.ViewOutlineProvider;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 
 import androidx.core.content.res.ResourcesCompat;
 
 import com.limelight.R;
 
 /**
- * A PC drawn as a small display on its stand, in one ink: a matte face that catches a little of the stage's light, a thin rim,
- * the neck and the foot. While the PC plays, the game's cover lies on the face; the face is dark while the PC is away. The
- * children lie on the face: the cover, the glyph and the spinner.
+ * A PC drawn as a small display on its stand. A handheld puts the game's cover on the face.
+ * A TV uses the whole space for the cover, falling back to the display until the artwork arrives.
  */
 public class PcScreen extends FrameLayout {
     private static final float FACE = .62f;
@@ -43,7 +44,9 @@ public class PcScreen extends FrameLayout {
     private final RectF rect = new RectF();
     private final Path softClip = new Path();
     private final RectF softRect = new RectF();
-    private View backdrop;
+    private ImageView backdrop;
+    private final boolean television;
+    private final Drawable wallpaper;
     private final float density;
     private final int ink;
     private final int onlineRim;
@@ -64,7 +67,10 @@ public class PcScreen extends FrameLayout {
         super(context, attrs);
         Resources res = context.getResources();
         density = res.getDisplayMetrics().density;
+        television = GlassForm.of(context) == GlassForm.TELEVISION;
         highContrast = AppTheme.isHighContrast(context);
+        wallpaper = television && !highContrast
+                ? androidx.appcompat.content.res.AppCompatResources.getDrawable(context, R.drawable.tv_pc_wallpaper) : null;
         boolean day = AppTheme.look(context) == AppTheme.Look.DAY;
         setWillNotDraw(false);
         setClipChildren(false);
@@ -87,21 +93,20 @@ public class PcScreen extends FrameLayout {
     @Override
     protected void onFinishInflate() {
         super.onFinishInflate();
-        View cover = findViewById(R.id.grid_backdrop);
-        if (cover == null) return;
-        backdrop = cover;
-        cover.setOutlineProvider(new ViewOutlineProvider() {
+        backdrop = findViewById(R.id.grid_backdrop);
+        if (backdrop == null || television) return;
+        backdrop.setOutlineProvider(new ViewOutlineProvider() {
             @Override public void getOutline(View view, Outline outline) {
                 outline.setRoundRect(0, 0, view.getWidth(), view.getHeight(), radius);
             }
         });
-        cover.setClipToOutline(true);
+        backdrop.setClipToOutline(true);
     }
 
     /** The screen clips the cover to its outline; a canvas without a GPU knows none and gets the same round rectangle. */
     @Override
     protected boolean drawChild(Canvas canvas, View child, long drawingTime) {
-        if (child != backdrop || canvas.isHardwareAccelerated()) return super.drawChild(canvas, child, drawingTime);
+        if (television || child != backdrop || canvas.isHardwareAccelerated()) return super.drawChild(canvas, child, drawingTime);
         int saved = canvas.save();
         softClip.rewind();
         softRect.set(child.getLeft(), child.getTop(), child.getRight(), child.getBottom());
@@ -122,13 +127,30 @@ public class PcScreen extends FrameLayout {
     @Override
     protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
         int w = MeasureSpec.getSize(widthMeasureSpec);
+        boolean bounded = television && MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY;
+        if (bounded) w = Math.min(w, Math.round(MeasureSpec.getSize(heightMeasureSpec) / (FACE + NECK_H + BASE_H)));
         faceW = w;
         faceH = Math.round(w * FACE);
-        int stand = Math.round(w * NECK_H) + standBase(w);
-        int total = faceH + stand;
-        radius = Math.max(5 * density, Math.round(w * RADIUS));
+        radius = television ? w * .045f : Math.max(5 * density, Math.round(w * RADIUS));
+        if (bounded) {
+            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+            // Keep the pairing lock and the spinner inside the screen at large interface sizes.
+            int limit = Math.round(faceH * .7f);
+            for (int i = 0; i < getChildCount(); i++) {
+                View child = getChildAt(i);
+                if (child != backdrop && child.getVisibility() != GONE && child.getMeasuredHeight() > limit) {
+                    int spec = MeasureSpec.makeMeasureSpec(limit, MeasureSpec.EXACTLY);
+                    child.measure(spec, spec);
+                }
+            }
+            return;
+        }
         super.onMeasure(MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY), MeasureSpec.makeMeasureSpec(faceH, MeasureSpec.EXACTLY));
-        setMeasuredDimension(w, total);
+        setMeasuredDimension(w, faceH + standHeight());
+    }
+
+    private int standHeight() {
+        return Math.round(faceW * NECK_H) + standBase(faceW);
     }
 
     private int standBase(int w) {
@@ -137,26 +159,37 @@ public class PcScreen extends FrameLayout {
 
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
-        // The children fill the face; the stand under it is this view's own.
-        super.onLayout(changed, left, top, right, top + faceH);
+        // Centre the glyph over the face. Only the TV artwork also gets the space under the stand.
+        super.onLayout(changed, left, top, right, bottom - standHeight());
+        if (television && backdrop != null) backdrop.layout(0, 0, right - left, bottom - top);
     }
 
     @Override
     protected void dispatchDraw(Canvas canvas) {
         int w = faceW;
         int h = faceH;
-        if (w == 0) {
+        if (w == 0 || (television && backdrop != null && backdrop.getDrawable() != null)) {
             super.dispatchDraw(canvas);
             return;
         }
+        if (television) {
+            canvas.save();
+            canvas.translate((getWidth() - w) / 2f, (getHeight() - h - standHeight()) / 2f);
+        }
         drawStand(canvas, w, h);
-        // A drawing casts no shadow. The face lies under a cover too: this view is not told when one arrives.
-        if (!highContrast) drawFace(canvas, w, h);
-        super.dispatchDraw(canvas);
+        if (wallpaper != null && !away) {
+            wallpaper.setBounds(0, 0, w, h);
+            wallpaper.draw(canvas);
+        } else if (!highContrast) drawFace(canvas, w, h);
+        if (!television) super.dispatchDraw(canvas);
         float inset = rim.getStrokeWidth() / 2f;
         rect.set(inset, inset, w - inset, h - inset);
         rim.setColor(away ? offlineRim : onlineRim);
         canvas.drawRoundRect(rect, radius - inset, radius - inset, rim);
+        if (television) {
+            canvas.restore();
+            super.dispatchDraw(canvas);
+        }
     }
 
     private void drawStand(Canvas canvas, int w, int h) {

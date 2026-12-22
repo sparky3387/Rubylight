@@ -49,18 +49,18 @@ pub use covers::*;
 pub use host::{Host, NativeRead};
 pub use native::*;
 pub use pairing::*;
-pub use poll::Event;
 pub(crate) use poll::poll_addresses;
 #[cfg(test)]
 pub(crate) use poll::poll_addresses_for;
 #[cfg(test)]
 use poll::punches_now;
+pub use poll::{Event, WorkstationEvent};
 use poll::{away_address, internet_reply, public_ipv4};
 pub use power::*;
 
 pub use nightjar_desktop_config::hosts_types::{Waker, device_name, merge_native};
 #[cfg(test)]
-pub use nightjar_desktop_ui::hosts_model::ADDRESS_INVALID;
+pub use nightjar_desktop_ui::hosts_model::{ADDRESS_INVALID, PORT_INVALID};
 pub use nightjar_desktop_ui::hosts_model::{
     ANOTHER_PC_ANSWERS, Apps, Art, CLIPBOARD_NO_LINK, Entry, INVITE_INVALID, INVITE_KNOWN_PC,
     LINK_INVALID, Native, PAIR_DECLINED, PAIR_IN_GAME, PAIR_IN_PROGRESS, PAIR_LINK_MISMATCH,
@@ -71,6 +71,9 @@ pub use nightjar_desktop_ui::hosts_model::{
 
 /// A request a PC's own worker runs; what it returns is queued for the UI thread.
 type PcJob = Box<dyn FnOnce() -> Option<Event> + Send>;
+
+/// One serialized outbound `POST /api/native/v1/workstation/agent` mutation job.
+type WorkstationAgentJob = Box<dyn FnOnce() + Send>;
 
 #[cfg(test)]
 pub(crate) type AwayWakeRunner = Arc<
@@ -145,11 +148,21 @@ pub struct Hosts {
     /// STUN for the remote address of PCs found on the LAN; off in tests, which stay offline.
     stun: bool,
     _mdns: Option<mdns_sd::ServiceDaemon>,
+    /// Generation of the active mDNS browse (`MDNS_PROBE_GEN`), recorded even before `identity` lands.
+    #[cfg_attr(any(target_os = "ios", target_os = "tvos"), allow(dead_code))]
+    mdns_discovery_gen: Option<u64>,
+    /// Latest discovery generation for which the unicast fallback probe (`mdns-probe`) was spawned.
+    #[cfg_attr(any(target_os = "ios", target_os = "tvos"), allow(dead_code))]
+    mdns_probe_spawned_gen: Option<u64>,
     /// Whether this network is being searched for PCs: the first run's orbit runs on it.
     pub(crate) discovering: bool,
     /// Each PC's workers, one per [`Lane`]: a thread that lives as long as the PC is listed runs
     /// its lane's requests in turn, instead of a new thread for each. Dropping the sender ends it.
     pc_workers: HashMap<(u64, Lane), Sender<PcJob>>,
+    /// Dedicated serialized FIFO dispatcher for outbound `POST /api/native/v1/workstation/agent`
+    /// mutations so rapid control actions (e.g. Reset/Approve followed by panic TakeOver) cannot
+    /// race or reorder across parallel TLS threads and never block behind slow library lanes.
+    workstation_agent_action_tx: Mutex<Option<Sender<WorkstationAgentJob>>>,
     /// Artwork and facts from SteamGridDB and IGDB with the player's keys; None in tests and the
     /// demo, which stay offline.
     game_info: Option<crate::game_info::Shared>,
@@ -329,8 +342,11 @@ impl Hosts {
             art_landed: false,
             stun: false,
             _mdns: None,
+            mdns_discovery_gen: None,
+            mdns_probe_spawned_gen: None,
             discovering: false,
             pc_workers: HashMap::new(),
+            workstation_agent_action_tx: Mutex::new(None),
             game_info: None,
             facts: Arc::new(HashMap::new()),
             facts_asked: Arc::new(std::collections::HashSet::new()),
@@ -354,6 +370,7 @@ impl Hosts {
 
     pub fn set_identity(&mut self, identity: Arc<ClientIdentity>) {
         self.identity = Some(identity);
+        self.maybe_start_unicast_probe();
     }
 
     /// Updates the global/profile Wake-on-LAN gate enforced by [`Self::start_wake`] and
@@ -396,6 +413,7 @@ impl Hosts {
             classic: None,
             native_epoch: 0,
             native_seq: 0,
+            interrupted_native_seq: 0,
             action_seq: 0,
             session_seq: 0,
             error: None,
@@ -407,6 +425,7 @@ impl Hosts {
             background_poll: None,
             asked_poll: None,
             asked_again: false,
+            announced: Vec::new(),
             recheck_until: None,
             pinned_check: false,
             via_remote: None,
@@ -419,11 +438,14 @@ impl Hosts {
 
     /// Starts polling every due host; returns `true` when at least one host started polling.
     pub fn poll_tracked(&mut self, shown: bool, waking: Option<u64>) -> bool {
+        #[cfg(any(target_os = "ios", target_os = "tvos"))]
+        self.update_discovery_state();
         if self.identity.is_none() {
             return false;
         }
-        let due = self.due(Instant::now(), shown, waking);
-        let mut started = false;
+        let now = Instant::now();
+        let due = self.due(now, shown, waking);
+        let mut started = self.check_waking_lan(now, waking);
         for id in due {
             if self.get(id).is_some() {
                 self.start_poll(id, Lane::Background);
@@ -687,6 +709,7 @@ impl Hosts {
                     record.other_addresses.push(old);
                 }
                 record.set_pinned_endpoint(Some(address), http_port(record.http_port));
+                host.announced.clear();
             }
         }
         true
@@ -808,7 +831,19 @@ impl Hosts {
             facts: self.facts_offered(),
             art: self.art_offered(),
         })));
-        out.list = self.list.iter().map(Host::ui_view).collect();
+        out.list = self
+            .list
+            .iter()
+            .map(|host| {
+                let mut view = host.ui_view();
+                let workspaces = self.offers_workstation_workspaces(host.id);
+                view.native.work_offered = workspaces || self.offers_workstation_control(host.id);
+                if !workspaces {
+                    view.native.workspace = None;
+                }
+                view
+            })
+            .collect();
         out
     }
 
@@ -823,6 +858,7 @@ impl Hosts {
             return;
         }
         host.apps = Apps::Loading;
+        let epoch = host.native_epoch;
         let record = host.connect_record();
         let capabilities = host
             .info
@@ -832,7 +868,7 @@ impl Hosts {
         self.spawn("applist", move || {
             let result = client_for(&identity, &record, &record.address)
                 .and_then(|c| c.app_list(&capabilities).map_err(|e| describe(&e)));
-            Some(Event::Apps { id, result })
+            Some(Event::Apps { id, epoch, result })
         });
     }
 

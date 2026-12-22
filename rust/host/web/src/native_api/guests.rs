@@ -82,12 +82,7 @@ pub async fn list(State(h): State<Shared>, Extension(c): Extension<Connection>) 
     answer(&h, &client)
 }
 
-/// The caller, when it may manage guests, and the body.
-async fn manager<T: DeserializeOwned>(
-    h: &Shared,
-    c: &Connection,
-    request: Request,
-) -> Result<(Client, T), Failure> {
+fn require_manager(h: &Shared, c: &Connection) -> Result<Client, Failure> {
     let client = caller(h, c)?;
     require_view_or_launch(&client)?;
     if !h.device_guests.may_manage(h, &client) {
@@ -96,10 +91,18 @@ async fn manager<T: DeserializeOwned>(
             "Only the device playing, or one with Host control, manages guests.",
         ));
     }
-    let body = serde_json::from_slice(&read_body(request).await?).map_err(|error| {
-        Failure::new(ErrorCode::InvalidRequest, format!("Invalid body: {error}."))
-    })?;
-    Ok((client, body))
+    Ok(client)
+}
+
+/// Fail fast before reading the body when the caller may not manage guests.
+async fn manager<T: DeserializeOwned>(
+    h: &Shared,
+    c: &Connection,
+    request: Request,
+) -> Result<T, Failure> {
+    require_manager(h, c)?;
+    serde_json::from_slice(&read_body(request).await?)
+        .map_err(|error| Failure::new(ErrorCode::InvalidRequest, format!("Invalid body: {error}.")))
 }
 
 fn permission(text: &str) -> Result<Permission, Failure> {
@@ -129,7 +132,7 @@ pub async fn approve(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let (client, body): (_, GuestApprove) = manager(&h, &c, request).await?;
+    let body: GuestApprove = manager(&h, &c, request).await?;
     let permission = match &body.permission {
         Some(text) => permission(text)?,
         None => butterpollo_session::multiclient::default_permission(&h.config_snapshot()),
@@ -149,6 +152,8 @@ pub async fn approve(
         None => None,
     };
     tokio::task::spawn_blocking(move || {
+        // Recheck live pairing, permissions, and ownership right before acting.
+        let client = require_manager(&h, &c)?;
         h.device_guests
             .approve(body.id, permission, lifetime)
             .map_err(failed)?;
@@ -164,8 +169,9 @@ pub async fn deny(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let (client, body): (_, GuestId) = manager(&h, &c, request).await?;
+    let body: GuestId = manager(&h, &c, request).await?;
     tokio::task::spawn_blocking(move || {
+        let client = require_manager(&h, &c)?;
         h.device_guests.deny(body.id).map_err(failed)?;
         answer(&h, &client)
     })
@@ -178,8 +184,9 @@ pub async fn kick(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let (client, body): (_, GuestId) = manager(&h, &c, request).await?;
+    let body: GuestId = manager(&h, &c, request).await?;
     tokio::task::spawn_blocking(move || {
+        let client = require_manager(&h, &c)?;
         h.device_guests.kick(&h, body.id).map_err(failed)?;
         answer(&h, &client)
     })
@@ -192,8 +199,9 @@ pub async fn revoke(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let (client, body): (_, GuestId) = manager(&h, &c, request).await?;
+    let body: GuestId = manager(&h, &c, request).await?;
     tokio::task::spawn_blocking(move || {
+        let client = require_manager(&h, &c)?;
         h.device_guests.revoke(&h, body.id).map_err(failed)?;
         answer(&h, &client)
     })
@@ -206,9 +214,10 @@ pub async fn set_permission(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let (client, body): (_, GuestPermission) = manager(&h, &c, request).await?;
+    let body: GuestPermission = manager(&h, &c, request).await?;
     let permission = permission(&body.permission)?;
     tokio::task::spawn_blocking(move || {
+        let client = require_manager(&h, &c)?;
         h.device_guests
             .set_permission(&h, body.id, permission)
             .map_err(failed)?;
@@ -223,7 +232,8 @@ pub async fn keyboard_mouse(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let (client, body): (_, GuestKeyboardMouse) = manager(&h, &c, request).await?;
+    let body: GuestKeyboardMouse = manager(&h, &c, request).await?;
+    let client = require_manager(&h, &c)?;
     h.device_guests
         .give_keyboard_mouse(body.id)
         .map_err(failed)?;
@@ -262,7 +272,7 @@ pub async fn invite(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let client = inviter(&h, &c)?;
+    inviter(&h, &c)?;
     let body: InviteCreate =
         serde_json::from_slice(&read_body(request).await?).map_err(|error| {
             Failure::new(ErrorCode::InvalidRequest, format!("Invalid body: {error}."))
@@ -282,19 +292,20 @@ pub async fn invite(
         }
         None => None,
     };
-    let created =
-        tokio::task::spawn_blocking(move || invites::create(&h, wanted, lifetime, Some(&client)))
-            .await
-            .map_err(|_| Failure::new(ErrorCode::Internal, "The invite failed."))?
-            .map_err(|failure| {
-                let code = match failure {
-                    CreateFailure::NotAllowed => ErrorCode::PermissionRequired,
-                    CreateFailure::PairingOff => ErrorCode::TemporarilyUnavailable,
-                    CreateFailure::Policy(_) => ErrorCode::InvalidValue,
-                    CreateFailure::Internal(_) => ErrorCode::Internal,
-                };
-                Failure::new(code, failure.message())
-            })?;
+    let created = tokio::task::spawn_blocking(move || {
+        let client = inviter(&h, &c)?;
+        invites::create(&h, wanted, lifetime, Some(&client)).map_err(|failure| {
+            let code = match failure {
+                CreateFailure::NotAllowed => ErrorCode::PermissionRequired,
+                CreateFailure::PairingOff => ErrorCode::TemporarilyUnavailable,
+                CreateFailure::Policy(_) => ErrorCode::InvalidValue,
+                CreateFailure::Internal(_) => ErrorCode::Internal,
+            };
+            Failure::new(code, failure.message())
+        })
+    })
+    .await
+    .map_err(|_| Failure::new(ErrorCode::Internal, "The invite failed."))??;
     Ok(json(
         StatusCode::OK,
         &InviteCreated {
@@ -318,6 +329,7 @@ pub async fn revoke_invite(
             Failure::new(ErrorCode::InvalidRequest, format!("Invalid body: {error}."))
         })?;
     let view = tokio::task::spawn_blocking(move || {
+        inviter(&h, &c)?;
         let found = match (body.id, body.uuid.as_deref()) {
             (Some(id), None) => Ok(invites::revoke(&h, id)),
             (None, Some(uuid)) => invites::remove(&h, uuid)

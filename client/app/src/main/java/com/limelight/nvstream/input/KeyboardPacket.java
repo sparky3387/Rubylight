@@ -1,5 +1,8 @@
 package com.limelight.nvstream.input;
 
+/**
+ * Wire protocol direction and modifier bitmask constants for keyboard input packets.
+ */
 public class KeyboardPacket {
     public static final byte KEY_DOWN = 0x03;
     public static final byte KEY_UP = 0x04;

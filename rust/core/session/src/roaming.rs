@@ -8,7 +8,7 @@
 //! datagram that starts with the magic, sends the answer it returns and carries out a
 //! [`Action::Commit`]. Every answer is one datagram of the request's size, sent only for
 //! an authenticated, fresh, rate-limited request, so the host can't be used to amplify.
-use butterpollo_crypto::crypto::{ecb_block, gcm_open_aad, gcm_seal_aad};
+use butterpollo_crypto::crypto::{PacketSealer, ecb_block};
 use rubylight_protocol::roaming::{
     DecodeError, KEY_BLOCK, Kind, PAYLOAD_BYTES, PROBE_FLAG_MEDIA_REBOUND, SESSION_TAG_BYTES,
     TAG_BLOCK,
@@ -57,9 +57,15 @@ impl RoamKeys {
 
 /// Seals `payload` under `header` (whose kind must match) into wire form.
 pub fn seal(key: &[u8; 16], header: Header, payload: Payload) -> [u8; DATAGRAM_BYTES] {
+    seal_with(&PacketSealer::new(key), header, payload)
+}
+
+fn seal_with(sealer: &PacketSealer, header: Header, payload: Payload) -> [u8; DATAGRAM_BYTES] {
     debug_assert_eq!(header.kind, payload.kind());
     let mut ciphertext = payload.encode();
-    let gcm_tag = gcm_seal_aad(key, &header.nonce(), &header.aad(), &mut ciphertext);
+    let gcm_tag = sealer
+        .seal_aad(&header.nonce(), &header.aad(), &mut ciphertext)
+        .expect("AES-GCM encryption failed");
     Datagram {
         header,
         gcm_tag,
@@ -70,9 +76,12 @@ pub fn seal(key: &[u8; 16], header: Header, payload: Payload) -> [u8; DATAGRAM_B
 
 /// Opens a decoded datagram; `None` when the GCM tag fails or the padding is not zero.
 pub fn open(key: &[u8; 16], datagram: &Datagram) -> Option<Payload> {
+    open_with(&PacketSealer::new(key), datagram)
+}
+
+fn open_with(sealer: &PacketSealer, datagram: &Datagram) -> Option<Payload> {
     let mut plaintext: [u8; PAYLOAD_BYTES] = datagram.ciphertext;
-    if !gcm_open_aad(
-        key,
+    if !sealer.open_aad(
         &datagram.header.nonce(),
         &datagram.header.aad(),
         &datagram.gcm_tag,
@@ -181,6 +190,7 @@ struct Pending {
 struct Entry<K> {
     id: K,
     keys: RoamKeys,
+    sealer: PacketSealer,
     /// The ENet peer's address, from its connect.
     peer: SocketAddr,
     /// The address the client was last validated at.
@@ -211,7 +221,7 @@ impl<K> Entry<K> {
             session_tag: self.keys.session_tag,
             seq,
         };
-        Ok(seal(&self.keys.key, header, payload))
+        Ok(seal_with(&self.sealer, header, payload))
     }
 }
 
@@ -323,6 +333,7 @@ impl<K: Clone + PartialEq> RoamTable<K> {
         let retired = self.retired.take(&keys);
         self.entries.push(Entry {
             id,
+            sealer: PacketSealer::new(&keys.key),
             keys,
             peer: current,
             current,
@@ -393,7 +404,7 @@ impl<K: Clone + PartialEq> RoamTable<K> {
         if entry.stopping {
             return Err(Refusal::Stopping);
         }
-        let payload = open(&entry.keys.key, &datagram).ok_or(Refusal::Authentication)?;
+        let payload = open_with(&entry.sealer, &datagram).ok_or(Refusal::Authentication)?;
         if datagram.header.seq <= entry.client_seq {
             return Err(Refusal::Replay);
         }

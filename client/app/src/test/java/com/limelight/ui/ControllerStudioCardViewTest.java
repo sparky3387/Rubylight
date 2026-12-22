@@ -140,4 +140,169 @@ public class ControllerStudioCardViewTest {
         assertTrue("2.0x font scale should grow Controller Studio height",
                 large.getMeasuredHeight() > normal.getMeasuredHeight());
     }
+
+    @Test
+    public void curveScrubDrivesLiveStickPreviewAndRumblePillTriggersPulse() {
+        try (var activityController = org.robolectric.Robolectric.buildActivity(android.app.Activity.class).setup().visible()) {
+            android.app.Activity activity = activityController.get();
+            activity.setTheme(R.style.AppTheme);
+            ControllerStudioCardView card = new ControllerStudioCardView(activity);
+            activity.setContentView(card);
+            int width = Math.round(720 * activity.getResources().getDisplayMetrics().density);
+            card.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
+                    android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED));
+            card.layout(0, 0, width, card.getMeasuredHeight());
+            android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(
+                    width, card.getHeight(), android.graphics.Bitmap.Config.ARGB_8888);
+            try {
+                card.draw(new android.graphics.Canvas(bmp));
+                android.graphics.RectF plotRect = org.robolectric.util.ReflectionHelpers.getField(card, "plotRect");
+                assertTrue("response curve plot should have measurable bounds", plotRect.width() > 40 && plotRect.height() > 24);
+                ControllerStudioInput input = org.robolectric.util.ReflectionHelpers.getField(card, "input");
+
+                // Scrub halfway across the response curve plot -> drives live stick output.
+                float sx = plotRect.left + plotRect.width() * 0.65f;
+                float sy = plotRect.centerY();
+                android.view.MotionEvent down = android.view.MotionEvent.obtain(1, 2, android.view.MotionEvent.ACTION_DOWN, sx, sy, 0);
+                assertTrue(card.dispatchTouchEvent(down));
+                down.recycle();
+                assertTrue("scrubbing response curve must deflect live stick output", input.output.lx > 15000);
+                assertTrue("stick travel matches curve scrub position", input.stickTravel > 0.60f);
+
+                android.view.MotionEvent up = android.view.MotionEvent.obtain(1, 3, android.view.MotionEvent.ACTION_UP, sx, sy, 0);
+                assertTrue(card.dispatchTouchEvent(up));
+                up.recycle();
+                assertEquals("releasing curve scrub resets live output immediately", 0, input.output.lx);
+
+                // Tapping the accessible Rumble Test button triggers the live rumble pulse.
+                android.graphics.RectF rumbleRect = org.robolectric.util.ReflectionHelpers.getField(card, "rumblePillRect");
+                assertTrue("rumble test button should be laid out", !rumbleRect.isEmpty());
+                assertTrue(!card.isRumblePreviewActive());
+                android.view.MotionEvent rDown = android.view.MotionEvent.obtain(
+                        10, 10, android.view.MotionEvent.ACTION_DOWN, rumbleRect.centerX(), rumbleRect.centerY(), 0);
+                android.view.MotionEvent rUp = android.view.MotionEvent.obtain(
+                        10, 20, android.view.MotionEvent.ACTION_UP, rumbleRect.centerX(), rumbleRect.centerY(), 0);
+                assertTrue(card.dispatchTouchEvent(rDown));
+                assertTrue(card.dispatchTouchEvent(rUp));
+                rDown.recycle();
+                rUp.recycle();
+                org.robolectric.shadows.ShadowLooper.idleMainLooper();
+                assertTrue("tapping Rumble Test button activates live visual rumble pulse", card.isRumblePreviewActive());
+                card.draw(new android.graphics.Canvas(bmp));
+                card.clearInput();
+                assertTrue(!card.isRumblePreviewActive());
+            } finally {
+                bmp.recycle();
+            }
+        }
+    }
+
+    @Test
+    public void heldDriftingStickDoesNotSpinIdleRepaintsAfterTrailExpires() {
+        Context base = RuntimeEnvironment.getApplication();
+        base.setTheme(R.style.AppTheme);
+        ControllerStudioCardView card = new ControllerStudioCardView(base);
+        // Simulate a slightly drifting / held-still left stick outside 0.05 radius.
+        card.showUsb(0, 0.12f, 0f, 0f, 0f, 0f, 0f);
+
+        // First tick pushes one sample and animates while settling & fading trail.
+        boolean first = org.robolectric.util.ReflectionHelpers.callInstanceMethod(
+                card, "stepAnimations",
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(long.class, 1000L),
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(boolean.class, false));
+        assertTrue(first);
+
+        // Settle visual puck by stepping a few frames, then advance past TRAIL_DURATION_MS (280 ms).
+        for (long t = 1016L; t <= 1240L; t += 16L) {
+            org.robolectric.util.ReflectionHelpers.callInstanceMethod(
+                    card, "stepAnimations",
+                    org.robolectric.util.ReflectionHelpers.ClassParameter.from(long.class, t),
+                    org.robolectric.util.ReflectionHelpers.ClassParameter.from(boolean.class, false));
+        }
+        boolean afterExpiry = org.robolectric.util.ReflectionHelpers.callInstanceMethod(
+                card, "stepAnimations",
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(long.class, 1600L),
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(boolean.class, false));
+        boolean stillIdle = org.robolectric.util.ReflectionHelpers.callInstanceMethod(
+                card, "stepAnimations",
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(long.class, 1650L),
+                org.robolectric.util.ReflectionHelpers.ClassParameter.from(boolean.class, false));
+        assertTrue("Stationary drifting stick must stop animating after trail expires", !afterExpiry);
+        assertTrue("Subsequent frames while stick stays still must stay idle", !stillIdle);
+    }
+
+    @Test
+    public void rumbleTestIsAccessible48dpButtonTriggersHardwareRumbleStopsOnBlurAndLabelsUnsupported() {
+        Context base = RuntimeEnvironment.getApplication();
+        base.setTheme(R.style.AppTheme);
+        ControllerStudioCardView card = new ControllerStudioCardView(base);
+        int width = Math.round(720 * base.getResources().getDisplayMetrics().density);
+        card.measure(android.view.View.MeasureSpec.makeMeasureSpec(width, android.view.View.MeasureSpec.EXACTLY),
+                android.view.View.MeasureSpec.makeMeasureSpec(0, android.view.View.MeasureSpec.UNSPECIFIED));
+        card.layout(0, 0, width, card.getMeasuredHeight());
+
+        com.google.android.material.button.MaterialButton btn = card.rumbleButton();
+        assertEquals(R.id.controller_studio_rumble_test, btn.getId());
+        assertTrue("Rumble Test must be focusable for D-pad/keyboard", btn.isFocusable());
+        assertTrue("Rumble Test must be clickable", btn.isClickable());
+        int minTouch = base.getResources().getDimensionPixelSize(R.dimen.nj_size_touch_min);
+        assertTrue("Rumble Test minHeight >= 48dp", btn.getMinimumHeight() >= minTouch);
+        assertTrue("Rumble Test laid-out height >= 48dp", btn.getHeight() >= minTouch);
+
+        // Register a mock physical controller InputDevice via Robolectric.
+        android.view.InputDevice pad = org.robolectric.shadows.ShadowInputDevice.makeInputDeviceNamed("Test gamepad");
+        org.robolectric.util.ReflectionHelpers.setField(pad, "mId", 42);
+        org.robolectric.util.ReflectionHelpers.setField(pad, "mIsExternal", true);
+        org.robolectric.util.ReflectionHelpers.setField(pad, "mSources",
+                android.view.InputDevice.SOURCE_GAMEPAD | android.view.InputDevice.SOURCE_JOYSTICK);
+        card.setRumbleDevice(pad);
+
+        int[] vibrateCalls = {0};
+        long[] lastDuration = {0L};
+        int[] stopCalls = {0};
+        boolean[] supported = {true};
+        card.setRumbleBackendForTest(new ControllerStudioCardView.RumbleBackend() {
+            @Override public boolean supportsRumble(android.view.InputDevice device) {
+                return device != null && supported[0];
+            }
+            @Override public boolean vibrate(android.view.InputDevice device, long durationMs) {
+                if (device == null || !supported[0]) return false;
+                vibrateCalls[0]++;
+                lastDuration[0] = durationMs;
+                return true;
+            }
+            @Override public void stop() {
+                stopCalls[0]++;
+            }
+        });
+
+        assertEquals(base.getString(R.string.controller_studio_rumble_test), btn.getText().toString());
+        btn.performClick();
+        assertEquals(1, vibrateCalls[0]);
+        assertEquals(ControllerStudioCardView.HARDWARE_RUMBLE_MS, lastDuration[0]);
+        assertTrue(card.isHardwareRumbleActive());
+        assertTrue(card.isRumblePreviewActive());
+
+        // Window blur stops hardware rumble immediately.
+        card.onWindowFocusChanged(false);
+        assertTrue(!card.isHardwareRumbleActive());
+        assertEquals(1, stopCalls[0]);
+
+        // Disconnect stops hardware rumble immediately too.
+        btn.performClick();
+        assertTrue(card.isHardwareRumbleActive());
+        card.deviceRemoved(42);
+        assertTrue(!card.isHardwareRumbleActive());
+        assertEquals(2, stopCalls[0]);
+
+        // Unsupported controller gets clear visual-only label and TalkBack copy while visual wave still runs.
+        supported[0] = false;
+        card.setRumbleDevice(pad);
+        assertEquals(base.getString(R.string.controller_studio_rumble_visual_only), btn.getText().toString());
+        assertEquals(base.getString(R.string.controller_studio_rumble_unsupported_a11y),
+                String.valueOf(btn.getContentDescription()));
+        btn.performClick();
+        assertEquals("Unsupported controller must not fire hardware vibration", 2, vibrateCalls[0]);
+        assertTrue("Visual rumble wave still runs for unsupported controller", card.isRumblePreviewActive());
+    }
 }

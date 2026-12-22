@@ -74,14 +74,14 @@ final class PcPowerFlow {
     }
 
     void start() {
-        final boolean isRestart = action == NativePcPower.Action.RESTART;
+        final int actionCode = action.code;
         worker.execute(() -> {
             try {
                 NativeApiClient api = client.open();
                 long monoAsked = clockMs.getAsLong();
                 long wallAsked = wallClockMs.getAsLong();
-                JSONObject res = new JSONObject(NightjarHostsJni.hostFlowPcPowerOffer(api::requestRaw, isRestart));
-                main.execute(() -> deliverOffer(api, isRestart, res, monoAsked, wallAsked));
+                JSONObject res = new JSONObject(NightjarHostsJni.hostFlowPcPowerOffer(api::requestRaw, actionCode));
+                main.execute(() -> deliverOffer(api, actionCode, res, monoAsked, wallAsked));
             } catch (NativeApiException e) {
                 main.execute(() -> fail(e));
             } catch (JSONException e) {
@@ -90,14 +90,14 @@ final class PcPowerFlow {
         });
     }
 
-    private void deliverOffer(NativeApiClient api, boolean isRestart, JSONObject res, long monoAsked, long wallAsked) {
+    private void deliverOffer(NativeApiClient api, int actionCode, JSONObject res, long monoAsked, long wallAsked) {
         if ("token".equals(res.optString("outcome"))) {
             final String token = res.optString("token", "");
             final boolean wakeFromOff = res.optBoolean("wake_from_off", false);
             AtomicBoolean confirmed = new AtomicBoolean();
             ui.confirm(wakeFromOff, () -> {
                 if (confirmed.compareAndSet(false, true)) {
-                    worker.execute(() -> spend(api, isRestart, token, monoAsked, wallAsked));
+                    worker.execute(() -> spend(api, actionCode, token, monoAsked, wallAsked));
                 }
             });
         } else {
@@ -105,10 +105,10 @@ final class PcPowerFlow {
         }
     }
 
-    private void spend(NativeApiClient api, boolean isRestart, String token, long monoAsked, long wallAsked) {
+    private void spend(NativeApiClient api, int actionCode, String token, long monoAsked, long wallAsked) {
         NightjarHostsJni.hostFlowPcPowerSpend(
                 api::requestRaw,
-                isRestart,
+                actionCode,
                 token,
                 monoAsked,
                 wallAsked,

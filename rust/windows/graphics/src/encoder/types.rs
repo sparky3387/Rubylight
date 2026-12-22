@@ -1,5 +1,5 @@
 //! Shared video encoder output types (`Unit`, `Encoded`), error formatting
-//! (`SizeTooLarge`, AMF/NVENC failure guidance), backend selection, and cursor focus helpers.
+//! (`SizeTooLarge`, AMF/NVENC/QSV failure guidance), backend selection, and cursor focus helpers.
 
 use crate::capture::GpuImage;
 use anyhow::Result;
@@ -40,6 +40,11 @@ pub struct Encoded {
     pub frame_cap_target: Option<u64>,
     /// Submission through completed codec output, including asynchronous work.
     pub latency: Option<std::time::Duration>,
+    /// When the hardware first reported the frame complete (the NVENC
+    /// fence/event, AMF's output-thread push, or PyroWave's settle), before
+    /// this thread collected it. `None` for an encoder that does not say:
+    /// the collect stage is then zero and the whole span stays `latency`.
+    pub ready_at: Option<std::time::Instant>,
     pub presentation: Option<std::time::Instant>,
 }
 impl Encoded {
@@ -137,7 +142,17 @@ pub(super) fn nvenc_failed(error: anyhow::Error, adapter: &str) -> anyhow::Error
     ))
 }
 
-/// Rubylight encodes only on an AMD or an NVIDIA GPU. A device on another
+/// What a stream reports when Intel Quick Sync does not start on `adapter`.
+pub(super) fn qsv_failed(error: anyhow::Error, adapter: &str) -> anyhow::Error {
+    if let Some(size) = size_failed(&error, "Intel Quick Sync", adapter) {
+        return size;
+    }
+    error.context(format!(
+        "Intel Quick Sync could not start on {adapter}. If Windows is at the sign-in screen or an RDP session was disconnected, sign in to and unlock the console session, then retry. Otherwise update the Intel graphics driver or select another codec on the device"
+    ))
+}
+
+/// Rubylight encodes only on an AMD, NVIDIA or Intel GPU. A device on another
 /// vendor's GPU is refused in words, naming the GPU to use when the PC has
 /// one, and never handed to an encoder to fail obscurely.
 pub(super) fn require_encoding_gpu(device: &crate::capture::Device) -> Result<()> {
@@ -162,17 +177,20 @@ pub(super) fn require_encoding_among(
     };
     Ok(encoder_gpu::check_adapter(&adapter, &all)?)
 }
-/// AMF or NVENC for this device and the `encoder` setting
+/// AMF, NVENC or QSV for this device and the `encoder` setting
 /// ([`butterpollo_media_policy::encoder_policy::backend`]).
 pub(super) fn backend(
     device: &crate::capture::Device,
     tuning: &butterpollo_config::config::Config,
+    stream: &butterpollo_media_policy::rtsp::Negotiated,
 ) -> Result<&'static str> {
-    butterpollo_media_policy::encoder_policy::backend(
+    let backend = butterpollo_media_policy::encoder_policy::backend(
         tuning.get("encoder", "auto"),
         device.vendor,
         &device.display.adapter,
-    )
+    )?;
+    butterpollo_media_policy::encoder_policy::check_hdr(backend, stream)?;
+    Ok(backend)
 }
 
 /// Preserve startup warnings when the selected encoder adopts the session's

@@ -14,7 +14,6 @@ import android.widget.FrameLayout;
 
 import androidx.core.content.res.ResourcesCompat;
 
-import com.google.android.material.color.MaterialColors;
 import com.limelight.R;
 
 /**
@@ -51,7 +50,8 @@ public class ConnectingRing extends FrameLayout {
         track.setStrokeWidth(Math.max(1f, highContrast ? width : density));
         track.setColor(ResourcesCompat.getColor(getResources(), highContrast ? R.color.nj_hc_color_rim
                 : look == AppTheme.Look.DAY ? R.color.nj_day_sky_ring : R.color.nj_sky_ring, null));
-        int ink = MaterialColors.getColor(this, com.google.android.material.R.attr.colorOnSurface, 0xFFF5F7FA);
+        int ink = ResourcesCompat.getColor(getResources(), highContrast
+                ? R.color.nj_hc_color_moon : R.color.nj_color_moon, null);
         arc = new Arc(context, ink, width, highContrast);
         arc.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         addView(arc, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));

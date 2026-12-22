@@ -1,12 +1,15 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
+  import Badge from '../Badge.svelte';
   import Button from '../Button.svelte';
   import Field from '../Field.svelte';
+  import BackgroundGameHint from '../BackgroundGameHint.svelte';
   import Toggle from '../Toggle.svelte';
   import AccessChoice from './AccessChoice.svelte';
   import CommandList from './CommandList.svelte';
   import DeviceCouchOverrides from './DeviceCouchOverrides.svelte';
   import DeviceDisplayOverrides from './DeviceDisplayOverrides.svelte';
+  import { errorMessage as reason } from '../../lib/errors';
   import OverrideCascadeCards from '../library/OverrideCascadeCards.svelte';
   import { CASCADE_KEYS, setCount } from '../library/override-cascade';
   import DeviceFoldersSection from './DeviceFoldersSection.svelte';
@@ -14,12 +17,13 @@
   import { accessOf, coopJoinAfterAccess, coopJoinAfterSwitch, withAccess, type Access } from './access';
   import { api, PERM, type ArrangeDisplayItem, type Client, type DisplayDevice } from '../../lib/api';
   import { joinsCoop } from '../../lib/coop-view';
-  import { failed, notify } from '../../lib/feedback.svelte';
+  import { confirm, failed } from '../../lib/feedback.svelte';
   import {
     changes,
     COUCH_KEYBOARD_CHORDS,
     COUCH_OPEN_WITH_OPTIONS,
     GAMEPAD_OPTIONS,
+    LTR_FRAME_OPTIONS,
     validCouchHold,
     savingEndsStream,
     toDraft,
@@ -33,6 +37,7 @@
   let {
     client,
     sleepUnavailable = null,
+    hibernateUnavailable = null,
     dirty = $bindable(false),
     saving = $bindable(false),
     disabled = false,
@@ -41,6 +46,8 @@
     client: Client;
     /** Why this PC offers no Sleep PC; null when it does. */
     sleepUnavailable?: string | null;
+    /** Why this PC offers no Hibernate PC; null when it does. */
+    hibernateUnavailable?: string | null;
     dirty?: boolean;
     saving?: boolean;
     disabled?: boolean;
@@ -124,7 +131,6 @@
   // Open while the device holds a grant; choosing No access must not snap it shut.
   let foldersOpen = $state(untrack(() => Object.keys(draft.shared_folders).length > 0));
 
-  const reason = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
   function loadHostConfig() {
     hostConfigError = '';
@@ -153,9 +159,8 @@
       } else {
         displays = await api.displays.devices();
       }
-      notify('Display arrangement applied.', 'ok');
     } catch (error) {
-      failed('Applying the display arrangement failed', error);
+      failed('Applying the display arrangement failed', error, 'danger');
       throw error;
     }
   }
@@ -245,14 +250,22 @@
   $effect(() => {
     if (couchInvalid) couchOpen = true;
   });
+  const ltrUnknown = $derived(draft.ltr_frames !== '' && !LTR_FRAME_OPTIONS.some((option) => option.value === draft.ltr_frames));
+  let encoderOpen = $state(untrack(() => ltrUnknown));
   $effect(() => {
     if (modeInvalid) displayOpen = true;
+  });
+  $effect(() => {
+    if (ltrUnknown) encoderOpen = true;
   });
   $effect(() => {
     if (presetUnknown) presetOpen = true;
   });
   $effect(() => {
     if (gamepadUnknown) controllerOpen = true;
+  });
+  $effect(() => {
+    if (cascadeInvalid) streamOpen = true;
   });
 
   async function save(event: SubmitEvent) {
@@ -265,24 +278,44 @@
       // null clears a per-device setting, which the Client type does not spell out.
       await api.clients.update({ uuid: client.uuid, ...pending } as Partial<Client> & { uuid: string });
       saved = submitted;
-      notify(`Saved ${submitted.name.trim()}.`, 'ok');
       await onsaved?.();
     } catch (error) {
-      failed('Saving the device failed', error);
+      failed('Saving the device failed', error, 'danger');
     } finally {
       saving = false;
     }
   }
 
-  function discard() {
+  async function discard() {
+    const name = saved.name.trim() || client.name || 'this device';
+    const ok = await confirm({
+      title: `Discard changes to ${name}?`,
+      message: `Your unsaved edits to ${name} are lost. Rubylight keeps ${name} as it is saved now.`,
+      confirm: 'Discard',
+      danger: true,
+    });
+    if (!ok) return;
     customPicked = false;
     cascadeInvalid = false;
     cascadeReset += 1;
     draft = $state.snapshot(saved);
   }
+
+  /** Why Save is off, counted where the user can see it instead of a silently disabled button. */
+  const problems = $derived([nameMissing, modeInvalid, couchInvalid, cascadeInvalid].filter(Boolean).length);
+  let editorForm = $state<HTMLFormElement>();
+  async function reviewProblems() {
+    if (modeInvalid) displayOpen = true;
+    if (couchInvalid) couchOpen = true;
+    if (cascadeInvalid) streamOpen = true;
+    await tick();
+    const target = editorForm?.querySelector<HTMLElement>('.error, [aria-invalid="true"]');
+    target?.scrollIntoView({ block: 'center' });
+    editorForm?.querySelector<HTMLElement>('input[aria-invalid="true"], select[aria-invalid="true"]')?.focus({ preventScroll: true });
+  }
 </script>
 
-<form class="editor" onsubmit={save} aria-label="Edit {client.name}">
+<form class="editor" bind:this={editorForm} onsubmit={save} aria-label="Edit {client.name}">
   <section>
     <h3>General</h3>
     <div class="form-grid">
@@ -316,7 +349,7 @@
       Host control, Sleep PC, USB, Approve new devices (for later devices), File transfer and Restart and shut down PC are granted on their own, never with Everything.
     </p>
     <details bind:open={permissionsOpen}><summary>Custom permissions</summary>
-      <DevicePermissions bind:draft {sleepUnavailable} />
+      <DevicePermissions bind:draft {sleepUnavailable} {hibernateUnavailable} />
     </details>
   </section>
 
@@ -326,13 +359,13 @@
   </section>
   </details>
 
-  <details class="override" bind:open={displayOpen}><summary>Display overrides</summary>
+  <details class="override" bind:open={displayOpen}><summary>Display overrides {#if modeInvalid}<Badge tone="danger">Needs fixing</Badge>{/if}</summary>
   <section>
     <DeviceDisplayOverrides {uid} bind:draft {displays} {displaysError} {hostLayout} {modeInvalid} onarrange={applyDisplayArrangement} />
   </section>
   </details>
 
-  <details class="override" bind:open={streamOpen}><summary>Stream settings</summary>
+  <details class="override" bind:open={streamOpen}><summary>Stream settings {#if cascadeInvalid}<Badge tone="danger">Needs fixing</Badge>{/if}</summary>
   <section>
     <p class="note">What this device sets for itself. A game’s own setting wins over these; “Inherit” follows the host.</p>
     {#key cascadeReset}
@@ -422,13 +455,13 @@
   </section>
   </details>
 
-  <details class="override" bind:open={couchOpen}><summary>Couch menu</summary>
+  <details class="override" bind:open={couchOpen}><summary>Couch menu {#if couchInvalid}<Badge tone="danger">Needs fixing</Badge>{/if}</summary>
   <section>
     <DeviceCouchOverrides {uid} bind:draft {openWithUnknown} {chordUnknown} {holdInvalid} {cornerInvalid} />
   </section>
   </details>
 
-  <details class="override" bind:open={controllerOpen}><summary>Controller</summary>
+  <details class="override" bind:open={controllerOpen}><summary>Controller {#if gamepadUnknown}<Badge tone="danger">Needs fixing</Badge>{/if}</summary>
   <section>
     <div class="form-grid">
       <Field
@@ -451,7 +484,30 @@
   </section>
   </details>
 
-  <details class="override" bind:open={presetOpen}><summary>Stream preset</summary>
+  <details class="override" bind:open={encoderOpen}><summary>Encoder overrides {#if ltrUnknown}<Badge tone="danger">Needs fixing</Badge>{/if}</summary>
+  <section>
+    <div class="form-grid">
+      <Field
+        label="Long-term reference frames"
+        id="{uid}-ltr"
+        hint="AMD AMF reference frames kept for fast packet-loss recovery instead of a full keyframe. Choose Off only if this device's decoder freezes."
+        error={ltrUnknown ? `“${draft.ltr_frames}” is not a choice. Choose one.` : undefined}
+      >
+        <select id="{uid}-ltr" class="select" bind:value={draft.ltr_frames}>
+          <option value="">Use the host setting</option>
+          {#if ltrUnknown}
+            <option value={draft.ltr_frames}>{draft.ltr_frames} (not a choice)</option>
+          {/if}
+          {#each LTR_FRAME_OPTIONS as option (option.value)}
+            <option value={option.value}>{option.label}</option>
+          {/each}
+        </select>
+      </Field>
+    </div>
+  </section>
+  </details>
+
+  <details class="override" bind:open={presetOpen}><summary>Stream preset {#if presetUnknown}<Badge tone="danger">Needs fixing</Badge>{/if}</summary>
   <section>
     <div class="form-grid">
       <Field
@@ -481,11 +537,11 @@
   <section>
     <Toggle
       label="Stream in the background"
-      hint="Runs games in the co-op helper window while someone uses the PC, sending game audio and controller input only. Keyboard, mouse, touch, and clipboard stay off."
+      hint="Play a game while someone uses the PC. This permission never grants access to the Work desktop."
       bind:checked={draft.background_stream}
     />
     <p class="note">
-      Anti-cheat games, exclusive fullscreen, and Steam Input are not supported in background mode. Unsupported games are refused instead of streaming your monitors.
+      <BackgroundGameHint />
     </p>
   </section>
   </details>
@@ -546,7 +602,9 @@
     <Button type="submit" variant="primary" busy={saving} disabled={!changed || nameMissing || modeInvalid || couchInvalid || cascadeInvalid || disabled}>Save</Button>
     <Button disabled={!hasEdits || saving} onclick={discard}>Discard</Button>
     <span class="status muted">
-      {#if savingEndsStream(client.connected, saved, draft)}
+      {#if problems > 0}
+        <span class="problem" role="alert">{problems} {problems === 1 ? 'problem' : 'problems'} — <button type="button" class="review" onclick={reviewProblems}>Review</button></span>
+      {:else if savingEndsStream(client.connected, saved, draft)}
         Saving ends this device's current stream.
       {:else if hasEdits}
         Unsaved changes
@@ -559,6 +617,7 @@
   .override > summary { padding: var(--space-4) var(--space-5); font-weight: var(--weight-semibold); border-bottom: 1px solid var(--line); }
   .override[open] > summary { border-bottom: 0; }
   .editor {
+    animation: console-fade var(--duration-base) var(--ease-enter);
     display: grid;
     border-top: 1px solid var(--line);
     background: var(--sunken);
@@ -603,7 +662,25 @@
   }
   .status {
     font-size: var(--text-xs);
-    margin-left: var(--space-2);
+    margin-inline-start: var(--space-2);
+  }
+  .problem {
+    color: var(--danger);
+    font-weight: var(--weight-medium);
+  }
+  .review {
+    border: 0;
+    background: none;
+    padding: 0;
+    color: inherit;
+    font: inherit;
+    font-weight: var(--weight-semibold);
+    text-decoration: underline;
+    cursor: pointer;
+  }
+  .override > summary :global(.badge) {
+    margin-inline-start: var(--space-2);
+    vertical-align: middle;
   }
   @media (max-width: 900px) {
     .command-lists {

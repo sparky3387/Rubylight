@@ -1,14 +1,9 @@
 package com.limelight.nvstream.http;
 
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 import java.io.IOException;
 import static org.junit.Assert.*;
 
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 28, manifest = Config.NONE)
 public class NetworkPathInfoTest {
     @Test public void acceptsOnlyKnownCategoriesAndVersion() throws Exception {
         assertEquals(NetworkPathInfo.Kind.DIRECT, NetworkPathInfo.parse("{\"version\":1,\"kind\":\"direct\"}").kind);

@@ -8,6 +8,10 @@ import android.net.Uri;
 import com.limelight.HelpActivity;
 import com.limelight.HelpTopicsActivity;
 
+/**
+ * Launches offline bundled help topics and external documentation URLs, routing Android TV and
+ * browser-less devices to {@link HelpActivity}.
+ */
 public class HelpLauncher {
     public static void launchUrl(Context context, String url) {
         // Try to launch the default browser

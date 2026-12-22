@@ -12,7 +12,7 @@
 //! whose link keeps working. Console-only: API tokens cannot reach them, and the guest port
 //! serves nothing of the console's.
 
-use super::{auth::cookie, error};
+use super::{auth::access, error};
 use axum::{
     Json,
     http::{HeaderMap, Method, StatusCode},
@@ -298,7 +298,7 @@ fn addresses() -> Vec<String> {
 /// The signed-in console user making a guest-room request: session cookie first, then the
 /// configured credentials' username (for Basic auth console requests).
 fn signed_in_username(h: &Shared, headers: &HeaderMap) -> Option<String> {
-    if let Some(token) = cookie(headers, "__Host-apollo_session") {
+    if let Some(token) = access(headers) {
         let sessions = h.web_sessions.lock().unwrap();
         if let Some(key) = web_sessions::resolve_hash(&sessions, &token)
             && let Some(session) = sessions.get(&key).filter(|s| s.expires > Instant::now())

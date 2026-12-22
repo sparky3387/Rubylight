@@ -6,18 +6,21 @@
 //! Also how shortcuts are drawn (keycaps and controller buttons, [`Piece`]) and the line icons of
 //! the stream controls and the Help page ([`icon`]), all in theme roles.
 
-use egui::{pos2, vec2, Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Ui};
 use crate::pads_view::{PadBrand, PadsView};
+use egui::{Color32, CornerRadius, FontId, Pos2, Rect, Stroke, Ui, pos2, vec2};
 
 use crate::config::{GamepadMenuCombo, GamepadQuitCombo};
 pub use crate::shortcuts::Press;
 use crate::shortcuts::{Action, Button, Chord, PadBinding};
 use crate::strings::tr;
-use crate::theme::{radius, regular, semibold, text, ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, OUTLINE_VARIANT, SURFACE_HIGHEST};
+use crate::theme::{
+    ON_SURFACE, ON_SURFACE_VARIANT, OUTLINE, OUTLINE_VARIANT, SURFACE_HIGHEST, radius, regular,
+    semibold, text,
+};
 
+use nightjar_policy::input_glyphs as shared;
 /// A face button by its position, as SDL names them (shared with Android in nightjar-policy).
 pub use nightjar_policy::input_glyphs::Face;
-use nightjar_policy::input_glyphs as shared;
 
 /// The labels a controller carries. The labels themselves (`face`, `start`, `select`, the
 /// shoulders, `chord`, `mouse_clicks`) are nightjar-policy's `input_glyphs::Style`, which Android
@@ -61,11 +64,13 @@ impl From<Style> for shared::Style {
 impl Style {
     /// The first PlayStation or Switch controller sets the style; anything else reads as Xbox.
     pub fn of_brands(brands: impl IntoIterator<Item = PadBrand>) -> Style {
-        Style(shared::Style::of_styles(brands.into_iter().map(|brand| match brand {
-            PadBrand::PlayStation => shared::Style::PlayStation,
-            PadBrand::Nintendo => shared::Style::Nintendo,
-            PadBrand::Xbox => shared::Style::Xbox,
-        })))
+        Style(shared::Style::of_styles(brands.into_iter().map(
+            |brand| match brand {
+                PadBrand::PlayStation => shared::Style::PlayStation,
+                PadBrand::Nintendo => shared::Style::Nintendo,
+                PadBrand::Xbox => shared::Style::Xbox,
+            },
+        )))
     }
 
     /// The style of the controllers attached now.
@@ -134,7 +139,9 @@ impl Style {
         let together = |buttons: &[Button]| -> Vec<Piece> {
             let mut pieces = Vec::new();
             for (n, button) in buttons.iter().enumerate() {
-                if n > 0 { pieces.push(Piece::Plus); }
+                if n > 0 {
+                    pieces.push(Piece::Plus);
+                }
                 pieces.push(self.piece(*button));
             }
             pieces
@@ -143,7 +150,9 @@ impl Style {
             Press::Any(buttons) => {
                 let mut pieces = Vec::new();
                 for (n, button) in buttons.iter().enumerate() {
-                    if n > 0 { pieces.push(Piece::Or); }
+                    if n > 0 {
+                        pieces.push(Piece::Or);
+                    }
                     pieces.push(self.piece(*button));
                 }
                 pieces
@@ -157,13 +166,24 @@ impl Style {
     /// A stream binding's pieces: its press and, with "Back opens the stream menu" on
     /// (`back_opens`), Select besides for the stream menu. The shortcut sheet and the Help
     /// page both list it so.
-    pub fn stream_press(self, binding: &PadBinding, quit: GamepadQuitCombo, back_opens: bool) -> Vec<Piece> {
+    pub fn stream_press(
+        self,
+        binding: &PadBinding,
+        quit: GamepadQuitCombo,
+        back_opens: bool,
+    ) -> Vec<Piece> {
         self.stream_press_with(binding, quit, back_opens, GamepadMenuCombo::StartSelect)
     }
 
     /// [`Self::stream_press`] with the chosen "Buttons to show/hide the Control Center" (`menu`), which
     /// the Control Center binding shows in place of Start+Select: another combination, or Off.
-    pub fn stream_press_with(self, binding: &PadBinding, quit: GamepadQuitCombo, back_opens: bool, menu: GamepadMenuCombo) -> Vec<Piece> {
+    pub fn stream_press_with(
+        self,
+        binding: &PadBinding,
+        quit: GamepadQuitCombo,
+        back_opens: bool,
+        menu: GamepadMenuCombo,
+    ) -> Vec<Piece> {
         let controls = binding.action == Action::StreamControls;
         // No combo opens it when Unset, or when the exit shortcut took the chosen one (the exit wins).
         let off = controls && (menu == GamepadMenuCombo::Unset || menu.quit() == Some(quit));
@@ -195,10 +215,16 @@ impl Style {
 /// A chord's pieces; `without_nightjar_keys` leaves out Ctrl+Alt+Shift where a heading says them once.
 pub fn chord(chord: Chord, without_nightjar_keys: bool) -> Vec<Piece> {
     let caps = chord.caps();
-    let skip = if without_nightjar_keys && chord.is_nightjar() { caps.len() - 1 } else { 0 };
+    let skip = if without_nightjar_keys && chord.is_nightjar() {
+        caps.len() - 1
+    } else {
+        0
+    };
     let mut pieces = Vec::new();
     for cap in &caps[skip..] {
-        if !pieces.is_empty() { pieces.push(Piece::Plus); }
+        if !pieces.is_empty() {
+            pieces.push(Piece::Plus);
+        }
         pieces.push(Piece::Key(tr(cap.as_ref()).to_owned()));
     }
     pieces
@@ -208,7 +234,9 @@ pub fn chord(chord: Chord, without_nightjar_keys: bool) -> Vec<Piece> {
 pub fn chords(list: &[Chord], without_nightjar_keys: bool) -> Vec<Piece> {
     let mut pieces = Vec::new();
     for c in list {
-        if !pieces.is_empty() { pieces.push(Piece::Or); }
+        if !pieces.is_empty() {
+            pieces.push(Piece::Or);
+        }
         pieces.extend(chord(*c, without_nightjar_keys));
     }
     pieces
@@ -275,6 +303,24 @@ pub fn width(ui: &Ui, pieces: &[Piece]) -> f32 {
     pieces.iter().map(|p| measure(ui, p).0).sum()
 }
 
+/// Where to draw `g` so it sits in the middle of a cap centred on `at`. A text box keeps room for
+/// accents above and descenders below, so ○ × □ △, capitals and digits centred by their box sit
+/// high in a round or square cap: those are centred on their ink instead (across too, for one
+/// glyph). Text with lowercase letters keeps its box, so a descender does not lift the word.
+pub fn centred_on_ink(g: &egui::Galley, at: Pos2) -> Pos2 {
+    let ink = g.mesh_bounds;
+    let box_pos = at - g.size() / 2.0;
+    if !ink.is_finite() || ink.height() <= 0.0 || g.text().chars().any(char::is_lowercase) {
+        return box_pos;
+    }
+    let x = if g.text().chars().count() == 1 {
+        at.x - ink.center().x
+    } else {
+        box_pos.x
+    };
+    pos2(x, at.y - ink.center().y)
+}
+
 /// Draws `pieces` left to right from `left`, centred on its height.
 pub fn paint(ui: &Ui, left: Pos2, pieces: &[Piece]) {
     paint_measured(ui, left, pieces, pieces.iter().map(|p| measure(ui, p)));
@@ -291,43 +337,80 @@ fn paint_measured(
     let mid = left.y;
     for (piece, (w, g)) in pieces.iter().zip(measured) {
         let rect = Rect::from_min_size(pos2(x, mid - HEIGHT / 2.0), vec2(w, HEIGHT));
-        let centred = |g: &std::sync::Arc<egui::Galley>, at: Pos2| at - g.size() / 2.0;
+        let centred = |g: &std::sync::Arc<egui::Galley>, at: Pos2| centred_on_ink(g, at);
         match piece {
             Piece::Key(_) => {
                 // A keycap: a darker edge under a raised top.
                 painter.rect_filled(rect, CornerRadius::same(radius::SMALL), *OUTLINE_VARIANT);
                 let top = Rect::from_min_max(rect.min + vec2(1.0, 1.0), rect.max - vec2(1.0, 3.0));
                 painter.rect_filled(top, CornerRadius::same(radius::SMALL - 1), *SURFACE_HIGHEST);
-                if let Some(g) = g { painter.galley(centred(&g, top.center()), g, *ON_SURFACE); }
+                if let Some(g) = g {
+                    painter.galley(centred(&g, top.center()), g, *ON_SURFACE);
+                }
             }
             Piece::Face(_) => {
                 painter.circle_filled(rect.center(), HEIGHT / 2.0, *SURFACE_HIGHEST);
-                painter.circle_stroke(rect.center(), HEIGHT / 2.0 - 0.5, Stroke::new(1.0, *OUTLINE_VARIANT));
-                if let Some(g) = g { painter.galley(centred(&g, rect.center()), g, *ON_SURFACE); }
+                painter.circle_stroke(
+                    rect.center(),
+                    HEIGHT / 2.0 - 0.5,
+                    Stroke::new(1.0, *OUTLINE_VARIANT),
+                );
+                if let Some(g) = g {
+                    painter.galley(centred(&g, rect.center()), g, *ON_SURFACE);
+                }
             }
             Piece::Pill(_) => {
                 let pill = rect.shrink2(vec2(0.0, 2.0));
-                painter.rect_filled(pill, CornerRadius::same((pill.height() / 2.0) as u8), *SURFACE_HIGHEST);
-                painter.rect_stroke(pill, CornerRadius::same((pill.height() / 2.0) as u8), Stroke::new(1.0, *OUTLINE_VARIANT), egui::StrokeKind::Inside);
-                if let Some(g) = g { painter.galley(centred(&g, pill.center()), g, *ON_SURFACE); }
+                painter.rect_filled(
+                    pill,
+                    CornerRadius::same((pill.height() / 2.0) as u8),
+                    *SURFACE_HIGHEST,
+                );
+                painter.rect_stroke(
+                    pill,
+                    CornerRadius::same((pill.height() / 2.0) as u8),
+                    Stroke::new(1.0, *OUTLINE_VARIANT),
+                    egui::StrokeKind::Inside,
+                );
+                if let Some(g) = g {
+                    painter.galley(centred(&g, pill.center()), g, *ON_SURFACE);
+                }
             }
             Piece::DPad => {
                 // A plus of four arms, the way a D-pad looks from above.
                 let c = rect.center();
                 let (long, short) = (HEIGHT / 2.0 - 1.0, 4.5);
-                for r in [Rect::from_center_size(c, vec2(2.0 * long, 2.0 * short)), Rect::from_center_size(c, vec2(2.0 * short, 2.0 * long))] {
+                for r in [
+                    Rect::from_center_size(c, vec2(2.0 * long, 2.0 * short)),
+                    Rect::from_center_size(c, vec2(2.0 * short, 2.0 * long)),
+                ] {
                     painter.rect_filled(r, CornerRadius::same(2), *SURFACE_HIGHEST);
-                    painter.rect_stroke(r, CornerRadius::same(2), Stroke::new(1.0, *OUTLINE), egui::StrokeKind::Inside);
+                    painter.rect_stroke(
+                        r,
+                        CornerRadius::same(2),
+                        Stroke::new(1.0, *OUTLINE),
+                        egui::StrokeKind::Inside,
+                    );
                 }
-                painter.rect_filled(Rect::from_center_size(c, vec2(2.0 * short - 2.0, 2.0 * short - 2.0)), 0.0, *SURFACE_HIGHEST);
+                painter.rect_filled(
+                    Rect::from_center_size(c, vec2(2.0 * short - 2.0, 2.0 * short - 2.0)),
+                    0.0,
+                    *SURFACE_HIGHEST,
+                );
             }
             Piece::Stick => {
                 painter.circle_filled(rect.center(), HEIGHT / 2.0, *SURFACE_HIGHEST);
-                painter.circle_stroke(rect.center(), HEIGHT / 2.0 - 0.5, Stroke::new(1.0, *OUTLINE_VARIANT));
+                painter.circle_stroke(
+                    rect.center(),
+                    HEIGHT / 2.0 - 0.5,
+                    Stroke::new(1.0, *OUTLINE_VARIANT),
+                );
                 painter.circle_stroke(rect.center(), HEIGHT / 4.0, Stroke::new(1.5, *OUTLINE));
             }
             Piece::Plus | Piece::Or | Piece::Word(_) => {
-                if let Some(g) = g { painter.galley(centred(&g, rect.center()), g, *ON_SURFACE_VARIANT); }
+                if let Some(g) = g {
+                    painter.galley(centred(&g, rect.center()), g, *ON_SURFACE_VARIANT);
+                }
             }
         }
         x += w;
@@ -341,6 +424,15 @@ pub fn show(ui: &mut Ui, pieces: &[Piece]) -> Rect {
     let (rect, _) = ui.allocate_exact_size(vec2(total_w, HEIGHT), egui::Sense::hover());
     paint_measured(ui, rect.left_center(), pieces, measured);
     rect
+}
+
+/// [`show`] in a wrapped row: it may go on to the next line after an "or", so a long shortcut never
+/// makes a narrow page wider.
+pub fn show_wrapped(ui: &mut Ui, pieces: &[Piece]) {
+    ui.spacing_mut().item_spacing.x = 0.0;
+    for way in pieces.split_inclusive(|piece| matches!(piece, Piece::Or)) {
+        show(ui, way);
+    }
 }
 
 /// Line icons for the stream controls and the Help page, drawn with the painter (Figtree has no
@@ -364,6 +456,7 @@ pub enum Icon {
     ClipboardDown,
     Image,
     Keyboard,
+    Shortcut,
     Gauge,
     Pulse,
     Sliders,
@@ -389,19 +482,32 @@ pub fn icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
     let stroke = Stroke::new(1.6 * s.max(1.0), color);
     let line = |points: &[Pos2]| painter.add(egui::Shape::line(points.to_vec(), stroke));
     let r = |x0: f32, y0: f32, x1: f32, y1: f32| Rect::from_min_max(p(x0, y0), p(x1, y1));
-    let round = |rect: Rect, radius: f32| painter.rect_stroke(rect, CornerRadius::same((radius * s) as u8), stroke, egui::StrokeKind::Middle);
+    let round = |rect: Rect, radius: f32| {
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same((radius * s) as u8),
+            stroke,
+            egui::StrokeKind::Middle,
+        )
+    };
     let arc = |center: Pos2, radius: f32, from: f32, to: f32| {
         let n = 20;
-        let points: Vec<Pos2> = (0..=n).map(|i| {
-            let a = from + (to - from) * i as f32 / n as f32;
-            center + vec2(a.cos(), a.sin()) * radius * s
-        }).collect();
+        let points: Vec<Pos2> = (0..=n)
+            .map(|i| {
+                let a = from + (to - from) * i as f32 / n as f32;
+                center + vec2(a.cos(), a.sin()) * radius * s
+            })
+            .collect();
         painter.add(egui::Shape::line(points, stroke));
     };
     use std::f32::consts::{FRAC_PI_2, PI};
     match icon {
         Icon::Play => {
-            painter.add(egui::Shape::convex_polygon(vec![p(-4.0, -6.5), p(6.5, 0.0), p(-4.0, 6.5)], color, Stroke::NONE));
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(-4.0, -6.5), p(6.5, 0.0), p(-4.0, 6.5)],
+                color,
+                Stroke::NONE,
+            ));
         }
         Icon::Pause => {
             painter.rect_filled(r(-5.5, -6.5, -1.5, 6.5), CornerRadius::same(1), color);
@@ -438,7 +544,18 @@ pub fn icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[p(0.0, -7.0), p(0.0, -2.5)]);
         }
         Icon::Speaker => {
-            painter.add(egui::Shape::convex_polygon(vec![p(-7.0, -2.5), p(-4.0, -2.5), p(0.5, -6.5), p(0.5, 6.5), p(-4.0, 2.5), p(-7.0, 2.5)], Color32::TRANSPARENT, stroke));
+            painter.add(egui::Shape::convex_polygon(
+                vec![
+                    p(-7.0, -2.5),
+                    p(-4.0, -2.5),
+                    p(0.5, -6.5),
+                    p(0.5, 6.5),
+                    p(-4.0, 2.5),
+                    p(-7.0, 2.5),
+                ],
+                Color32::TRANSPARENT,
+                stroke,
+            ));
             arc(p(1.0, 0.0), 3.5, -0.9, 0.9);
             arc(p(1.0, 0.0), 6.5, -0.9, 0.9);
         }
@@ -460,7 +577,13 @@ pub fn icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Image => {
             round(r(-7.5, -6.0, 7.5, 6.0), 2.0);
-            line(&[p(-6.5, 4.5), p(-2.0, 0.0), p(1.5, 3.0), p(3.5, 1.0), p(6.5, 4.0)]);
+            line(&[
+                p(-6.5, 4.5),
+                p(-2.0, 0.0),
+                p(1.5, 3.0),
+                p(3.5, 1.0),
+                p(6.5, 4.0),
+            ]);
             painter.circle_filled(p(3.0, -2.5), 1.5 * s, color);
         }
         Icon::Keyboard => {
@@ -470,6 +593,12 @@ pub fn icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             }
             line(&[p(-4.0, 2.0), p(4.0, 2.0)]);
         }
+        Icon::Shortcut => {
+            round(r(-7.8, -3.6, -3.6, 3.6), 1.3);
+            round(r(3.6, -3.6, 7.8, 3.6), 1.3);
+            line(&[p(-1.7, 0.0), p(1.7, 0.0)]);
+            line(&[p(0.0, -1.7), p(0.0, 1.7)]);
+        }
         Icon::Gauge => {
             arc(p(0.0, 3.0), 7.5, PI, 2.0 * PI);
             line(&[p(0.0, 3.0), p(4.0, -2.5)]);
@@ -477,7 +606,14 @@ pub fn icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[p(7.5, 3.0), p(7.5, 5.0)]);
         }
         Icon::Pulse => {
-            line(&[p(-8.0, 0.0), p(-4.0, 0.0), p(-2.0, -5.5), p(1.5, 5.5), p(3.5, 0.0), p(8.0, 0.0)]);
+            line(&[
+                p(-8.0, 0.0),
+                p(-4.0, 0.0),
+                p(-2.0, -5.5),
+                p(1.5, 5.5),
+                p(3.5, 0.0),
+                p(8.0, 0.0),
+            ]);
         }
         Icon::Sliders => {
             for (y, knob) in [(-5.0, 2.5), (0.0, -3.0), (5.0, 1.0)] {
@@ -494,7 +630,11 @@ pub fn icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Reconnect => {
             // A clockwise arrow round a circle, its head at the top: refresh, not power.
             arc(c, 6.5, -FRAC_PI_2 + 0.9, 1.5 * PI - 0.15);
-            painter.add(egui::Shape::convex_polygon(vec![p(3.2, -6.5), p(-1.0, -9.6), p(-1.0, -3.4)], color, Stroke::NONE));
+            painter.add(egui::Shape::convex_polygon(
+                vec![p(3.2, -6.5), p(-1.0, -9.6), p(-1.0, -3.4)],
+                color,
+                Stroke::NONE,
+            ));
         }
         Icon::Power => {
             arc(c, 6.5, -FRAC_PI_2 + 0.75, 1.5 * PI - 0.75);
@@ -520,10 +660,31 @@ pub fn icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.circle_filled(p(5.2, 1.2), 1.1 * s, color);
         }
         Icon::Folder => {
-            painter.add(egui::Shape::line(vec![p(-8.0, 6.5), p(-8.0, -6.0), p(-3.0, -6.0), p(-1.0, -3.5), p(8.0, -3.5), p(8.0, 6.5), p(-8.0, 6.5)], stroke));
+            painter.add(egui::Shape::line(
+                vec![
+                    p(-8.0, 6.5),
+                    p(-8.0, -6.0),
+                    p(-3.0, -6.0),
+                    p(-1.0, -3.5),
+                    p(8.0, -3.5),
+                    p(8.0, 6.5),
+                    p(-8.0, 6.5),
+                ],
+                stroke,
+            ));
         }
         Icon::File => {
-            painter.add(egui::Shape::line(vec![p(-5.5, -7.5), p(1.5, -7.5), p(5.5, -3.5), p(5.5, 7.5), p(-5.5, 7.5), p(-5.5, -7.5)], stroke));
+            painter.add(egui::Shape::line(
+                vec![
+                    p(-5.5, -7.5),
+                    p(1.5, -7.5),
+                    p(5.5, -3.5),
+                    p(5.5, 7.5),
+                    p(-5.5, 7.5),
+                    p(-5.5, -7.5),
+                ],
+                stroke,
+            ));
             line(&[p(1.5, -7.5), p(1.5, -3.5), p(5.5, -3.5)]);
         }
         Icon::Plus => {
@@ -554,10 +715,22 @@ mod tests {
     #[test]
     fn the_first_playstation_or_switch_controller_sets_the_style() {
         assert_eq!(Style::of_brands([]), Style::Xbox);
-        assert_eq!(Style::of_brands([PadBrand::Xbox, PadBrand::Xbox]), Style::Xbox);
-        assert_eq!(Style::of_brands([PadBrand::Xbox, PadBrand::PlayStation]), Style::PlayStation);
-        assert_eq!(Style::of_brands([PadBrand::PlayStation]), Style::PlayStation);
-        assert_eq!(Style::of_brands([PadBrand::Nintendo, PadBrand::PlayStation]), Style::Nintendo);
+        assert_eq!(
+            Style::of_brands([PadBrand::Xbox, PadBrand::Xbox]),
+            Style::Xbox
+        );
+        assert_eq!(
+            Style::of_brands([PadBrand::Xbox, PadBrand::PlayStation]),
+            Style::PlayStation
+        );
+        assert_eq!(
+            Style::of_brands([PadBrand::PlayStation]),
+            Style::PlayStation
+        );
+        assert_eq!(
+            Style::of_brands([PadBrand::Nintendo, PadBrand::PlayStation]),
+            Style::Nintendo
+        );
         assert_eq!(Style::of_brands([PadBrand::Nintendo]), Style::Nintendo);
     }
 
@@ -569,18 +742,43 @@ mod tests {
         assert_eq!(south, ["A", "×", "B"]);
         assert_eq!(Style::PlayStation.face(Face::East), "○");
         assert_eq!(Style::PlayStation.face(Face::North), "△");
-        assert_eq!((Style::Nintendo.start(), Style::Nintendo.select()), ("+", "−"));
+        assert_eq!(
+            (Style::Nintendo.start(), Style::Nintendo.select()),
+            ("+", "−")
+        );
     }
 
     #[test]
     fn quit_combos_and_mouse_clicks_name_the_buttons_where_they_are() {
         let xbox = GamepadQuitCombo::ALL.map(|combo| Style::Xbox.quit_combo(combo));
-        assert_eq!(xbox, ["Start+Select+LB+RB", "Select+LB+RB+Y", "Start+LB+RB+A", "Start+LB+RB+B", "LB+RB+X+Y", "LB+RB+A+B"]);
-        assert_eq!(Style::PlayStation.quit_combo(GamepadQuitCombo::StartSelectLbRb), "Options+Share+L1+R1");
-        assert_eq!(Style::PlayStation.quit_combo(GamepadQuitCombo::LbRbXY), "L1+R1+□+△");
+        assert_eq!(
+            xbox,
+            [
+                "Start+Select+LB+RB",
+                "Select+LB+RB+Y",
+                "Start+LB+RB+A",
+                "Start+LB+RB+B",
+                "LB+RB+X+Y",
+                "LB+RB+A+B"
+            ]
+        );
+        assert_eq!(
+            Style::PlayStation.quit_combo(GamepadQuitCombo::StartSelectLbRb),
+            "Options+Share+L1+R1"
+        );
+        assert_eq!(
+            Style::PlayStation.quit_combo(GamepadQuitCombo::LbRbXY),
+            "L1+R1+□+△"
+        );
         // The south button of a Switch controller is its B.
-        assert_eq!(Style::Nintendo.quit_combo(GamepadQuitCombo::StartLbRbA), "+ + L + R + B");
-        assert_eq!(Style::Nintendo.chord(&[Style::Nintendo.start(), Style::Nintendo.select()]), "+ + −");
+        assert_eq!(
+            Style::Nintendo.quit_combo(GamepadQuitCombo::StartLbRbA),
+            "+ + L + R + B"
+        );
+        assert_eq!(
+            Style::Nintendo.chord(&[Style::Nintendo.start(), Style::Nintendo.select()]),
+            "+ + −"
+        );
         assert_eq!(Style::Xbox.mouse_clicks(false), ("A", "B"));
         assert_eq!(Style::Xbox.mouse_clicks(true), ("B", "A"));
         assert_eq!(Style::PlayStation.mouse_clicks(false), ("×", "○"));
@@ -594,12 +792,20 @@ mod tests {
         let binding = crate::shortcuts::pad_in(crate::shortcuts::Scope::Stream)
             .find(|b| b.action == Action::StreamControls)
             .expect("the Control Center has a controller binding");
-        let say = |menu, quit, back_opens| spoken(&Style::Xbox.stream_press_with(binding, quit, back_opens, menu));
+        let say = |menu, quit, back_opens| {
+            spoken(&Style::Xbox.stream_press_with(binding, quit, back_opens, menu))
+        };
         let quit = GamepadQuitCombo::StartSelectLbRb;
-        assert_eq!(say(GamepadMenuCombo::LbRbAB, quit, false), spoken(&Style::Xbox.press(Press::QuitCombo, GamepadQuitCombo::LbRbAB)));
+        assert_eq!(
+            say(GamepadMenuCombo::LbRbAB, quit, false),
+            spoken(&Style::Xbox.press(Press::QuitCombo, GamepadQuitCombo::LbRbAB))
+        );
         assert_eq!(say(GamepadMenuCombo::Unset, quit, false), tr("Off"));
         // The exit shortcut took the chosen combo, so nothing opens the Control Center with it.
-        assert_eq!(say(GamepadMenuCombo::StartSelectLbRb, quit, false), tr("Off"));
+        assert_eq!(
+            say(GamepadMenuCombo::StartSelectLbRb, quit, false),
+            tr("Off")
+        );
         // Back still opens it: only Back is listed, not "Off or Back".
         let back = spoken(&[Style::Xbox.piece(Button::Back)]);
         assert_eq!(say(GamepadMenuCombo::Unset, quit, true), back);
@@ -611,13 +817,29 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
         // The fonts load with the first frame; its textures are let go like the other tests do.
-        ctx.run_ui(egui::RawInput::default(), |_| {}).textures_delta.clear();
+        ctx.run_ui(egui::RawInput::default(), |_| {})
+            .textures_delta
+            .clear();
         for style in [Style::Xbox, Style::PlayStation, Style::Nintendo] {
-            let labels = [Face::South, Face::East, Face::West, Face::North].map(|f| style.face(f)).join(" ")
-                + &[style.start(), style.select(), style.left_shoulder(), style.right_shoulder()].join(" ");
+            let labels = [Face::South, Face::East, Face::West, Face::North]
+                .map(|f| style.face(f))
+                .join(" ")
+                + &[
+                    style.start(),
+                    style.select(),
+                    style.left_shoulder(),
+                    style.right_shoulder(),
+                ]
+                .join(" ");
             for font in [crate::theme::regular(12.0), crate::theme::semibold(12.0)] {
-                let missing: String = labels.chars().filter(|c| !ctx.fonts_mut(|f| f.has_glyph(&font, *c))).collect();
-                assert!(missing.is_empty(), "{missing:?} of {labels:?} missing in {font:?}");
+                let missing: String = labels
+                    .chars()
+                    .filter(|c| !ctx.fonts_mut(|f| f.has_glyph(&font, *c)))
+                    .collect();
+                assert!(
+                    missing.is_empty(),
+                    "{missing:?} of {labels:?} missing in {font:?}"
+                );
             }
         }
     }

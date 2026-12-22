@@ -1,10 +1,10 @@
 //! Streaming HTTP uploads (`Expect: 100-continue`), downloads, and throttled progress.
 
-use super::super::wire::{read_body, read_final_head, read_head, read_response, Reader};
 use super::super::Error;
+use super::super::wire::{Reader, read_body, read_final_head, read_head, read_response};
 use super::{
-    connection, head_with, io_tls_error, request_head, write_timeout, Cancel, Deadline, Request,
-    Response, Stream,
+    Cancel, Deadline, Request, Response, Stream, connection, head_with, io_tls_error, request_head,
+    write_timeout,
 };
 use std::io::{ErrorKind, Read, Write};
 use std::time::Duration;
@@ -36,7 +36,11 @@ impl Throttle {
     /// Reports 0 of `total`.
     pub(super) fn start(progress: &mut Progress<'_>, total: u64) -> Self {
         progress(0, total);
-        Self { total, reported: 0, at: std::time::Instant::now() }
+        Self {
+            total,
+            reported: 0,
+            at: std::time::Instant::now(),
+        }
     }
 
     pub(super) fn update(&mut self, progress: &mut Progress<'_>, done: u64) {
@@ -46,8 +50,10 @@ impl Throttle {
     }
 
     pub(super) fn due(&mut self, done: u64, now: std::time::Instant) -> bool {
-        let due = done > self.reported && (done == self.total
-            || (done - self.reported >= PROGRESS_BYTES && now.saturating_duration_since(self.at) >= PROGRESS_INTERVAL));
+        let due = done > self.reported
+            && (done == self.total
+                || (done - self.reported >= PROGRESS_BYTES
+                    && now.saturating_duration_since(self.at) >= PROGRESS_INTERVAL));
         if due {
             self.reported = done;
             self.at = now;
@@ -68,18 +74,36 @@ const UPLOAD_CHUNK: usize = 64 * 1024;
 /// (413, 403) answers and closes without reading it, and on Windows the reset of a body sent
 /// anyway discards that answer before it is read. A host (or proxy) that says nothing for
 /// [`CONTINUE_WAIT`] gets the body anyway, as curl sends it.
-pub(crate) fn upload(request: &Request<'_>, cancel: &Cancel, upload: Upload<'_>, progress: &mut Progress<'_>, transfer: &Cancel) -> Result<Response, Error> {
-    let mut head = head_with(upload.method, request, Some((upload.content_type, upload.length)));
+pub(crate) fn upload(
+    request: &Request<'_>,
+    cancel: &Cancel,
+    upload: Upload<'_>,
+    progress: &mut Progress<'_>,
+    transfer: &Cancel,
+) -> Result<Response, Error> {
+    let mut head = head_with(
+        upload.method,
+        request,
+        Some((upload.content_type, upload.length)),
+    );
     head.insert_str(head.len() - 2, "Expect: 100-continue\r\n");
     let continue_by = ContinueBy::default();
-    connection(request, &[cancel, transfer], Deadline::idle(request), request.timeouts.read, &head, Some(&continue_by), |stream, _| {
-        let answer = await_continue(stream, request.body_limit, &continue_by);
-        continue_by.set(None);
-        match answer? {
-            Some(refusal) => Ok(refusal),
-            None => send_upload(stream, upload, request.body_limit, progress, transfer),
-        }
-    })
+    connection(
+        request,
+        &[cancel, transfer],
+        Deadline::idle(request),
+        request.timeouts.read,
+        &head,
+        Some(&continue_by),
+        |stream, _| {
+            let answer = await_continue(stream, request.body_limit, &continue_by);
+            continue_by.set(None);
+            match answer? {
+                Some(refusal) => Ok(refusal),
+                None => send_upload(stream, upload, request.body_limit, progress, transfer),
+            }
+        },
+    )
 }
 
 /// How long an upload waits for `100 Continue` before it sends the body anyway.
@@ -112,8 +136,16 @@ pub(super) fn is_continue_elapsed(error: &Error) -> bool {
 /// Reads the host's answer to an `Expect: 100-continue` head: `None` once it says `100 Continue`,
 /// or says nothing at all by `continue_by`, else its refusal, read whole. It cannot have
 /// accepted a body it did not get.
-fn await_continue(stream: &mut dyn Stream, body_limit: usize, continue_by: &ContinueBy) -> Result<Option<Response>, Error> {
-    let mut reader = Reader { stream, buffer: Vec::new(), eof: false };
+fn await_continue(
+    stream: &mut dyn Stream,
+    body_limit: usize,
+    continue_by: &ContinueBy,
+) -> Result<Option<Response>, Error> {
+    let mut reader = Reader {
+        stream,
+        buffer: Vec::new(),
+        eof: false,
+    };
     loop {
         let head = match read_head(&mut reader) {
             Ok(head) => head,
@@ -130,7 +162,12 @@ fn await_continue(stream: &mut dyn Stream, body_limit: usize, continue_by: &Cont
         match head.status {
             100 => break,
             102..=199 => continue,
-            200..=299 => return Err(Error::Malformed(format!("the host answered {} before the upload was sent", head.status))),
+            200..=299 => {
+                return Err(Error::Malformed(format!(
+                    "the host answered {} before the upload was sent",
+                    head.status
+                )));
+            }
             _ => {
                 let body = read_body(&mut reader, &head, body_limit)?;
                 return Ok(Some(head.into_response(body)));
@@ -138,7 +175,9 @@ fn await_continue(stream: &mut dyn Stream, body_limit: usize, continue_by: &Cont
         }
     }
     if !reader.buffer.is_empty() {
-        return Err(Error::Malformed("the host sent more than 100 Continue before the upload".into()));
+        return Err(Error::Malformed(
+            "the host sent more than 100 Continue before the upload".into(),
+        ));
     }
     Ok(None)
 }
@@ -151,13 +190,23 @@ enum Unsent {
     Write(std::io::Error),
 }
 
-pub(super) fn send_upload(stream: &mut dyn Stream, upload: Upload<'_>, body_limit: usize, progress: &mut Progress<'_>, transfer: &Cancel) -> Result<Response, Error> {
+pub(super) fn send_upload(
+    stream: &mut dyn Stream,
+    upload: Upload<'_>,
+    body_limit: usize,
+    progress: &mut Progress<'_>,
+    transfer: &Cancel,
+) -> Result<Response, Error> {
     match write_upload(stream, upload, progress, transfer) {
         Ok(()) => read_response(stream, body_limit),
         Err(Unsent::Local(error)) => Err(error),
         // A host that stopped reading has no answer either: waiting for one would only double
         // the timeout.
-        Err(Unsent::Write(error)) if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => Err(io_tls_error(error)),
+        Err(Unsent::Write(error))
+            if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+        {
+            Err(io_tls_error(error))
+        }
         // The host may refuse (413, 403) before it reads the body and close: its answer says
         // more than the failed write. It never accepts a body it did not get whole.
         Err(Unsent::Write(error)) => match read_response(stream, body_limit) {
@@ -167,7 +216,12 @@ pub(super) fn send_upload(stream: &mut dyn Stream, upload: Upload<'_>, body_limi
     }
 }
 
-fn write_upload<W: Write + ?Sized>(stream: &mut W, upload: Upload<'_>, progress: &mut Progress<'_>, transfer: &Cancel) -> Result<(), Unsent> {
+fn write_upload<W: Write + ?Sized>(
+    stream: &mut W,
+    upload: Upload<'_>,
+    progress: &mut Progress<'_>,
+    transfer: &Cancel,
+) -> Result<(), Unsent> {
     let Upload { reader, length, .. } = upload;
     let mut chunk = vec![0; UPLOAD_CHUNK];
     let mut sent = 0;
@@ -176,10 +230,14 @@ fn write_upload<W: Write + ?Sized>(stream: &mut W, upload: Upload<'_>, progress:
         if transfer.is_cancelled() {
             return Err(Unsent::Local(Error::Cancelled));
         }
-        let want = usize::try_from(length - sent).map_or(UPLOAD_CHUNK, |left| left.min(UPLOAD_CHUNK));
+        let want =
+            usize::try_from(length - sent).map_or(UPLOAD_CHUNK, |left| left.min(UPLOAD_CHUNK));
         let read = match reader.read(&mut chunk[..want]) {
-            Ok(0) => return Err(Unsent::Local(Error::InvalidArgument(format!(
-                "the upload ended after {sent} of {length} bytes")))),
+            Ok(0) => {
+                return Err(Unsent::Local(Error::InvalidArgument(format!(
+                    "the upload ended after {sent} of {length} bytes"
+                ))));
+            }
             Ok(read) => read,
             Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(Unsent::Local(Error::Io(e))),
@@ -195,11 +253,23 @@ fn write_upload<W: Write + ?Sized>(stream: &mut W, upload: Upload<'_>, progress:
 /// it; its `Response` has an empty body. Any other answer is read whole, up to `body_limit`, for
 /// its error. `transfer` cancels only this download, at once, even while a read blocks. The read
 /// timeout bounds the time without progress.
-pub(crate) fn download(request: &Request<'_>, cancel: &Cancel, sink: &mut dyn Write, progress: &mut Progress<'_>, transfer: &Cancel) -> Result<Response, Error> {
+pub(crate) fn download(
+    request: &Request<'_>,
+    cancel: &Cancel,
+    sink: &mut dyn Write,
+    progress: &mut Progress<'_>,
+    transfer: &Cancel,
+) -> Result<Response, Error> {
     let head = request_head(request, None);
-    connection(request, &[cancel, transfer], Deadline::idle(request), Some(write_timeout(request)), &head, None, |stream, _| {
-        receive(stream, request.body_limit, sink, progress, transfer)
-    })
+    connection(
+        request,
+        &[cancel, transfer],
+        Deadline::idle(request),
+        Some(write_timeout(request)),
+        &head,
+        None,
+        |stream, _| receive(stream, request.body_limit, sink, progress, transfer),
+    )
 }
 
 pub(crate) fn download_optional(
@@ -210,67 +280,110 @@ pub(crate) fn download_optional(
     transfer: &Cancel,
 ) -> Result<Response, Error> {
     let head = request_head(request, None);
-    connection(request, &[cancel, transfer], Deadline::idle(request), Some(write_timeout(request)), &head, None, |stream, _| {
-        let mut reader = Reader { stream, buffer: Vec::new(), eof: false };
-        let head = read_final_head(&mut reader)?;
-        if !(200..=299).contains(&head.status) {
-            let body = read_body(&mut reader, &head, request.body_limit)?;
-            return Ok(head.into_response(body));
-        }
-        if head.header("Transfer-Encoding").is_some_and(|t| t.eq_ignore_ascii_case("chunked")) {
-            let mut done = 0u64;
-            let mut throttle = Throttle::start(&mut |d, _| progress(d, None), u64::MAX);
-            loop {
-                let line = reader.line()?;
-                let size_text = line.split(';').next().unwrap_or_default().trim();
-                let mut left = size_text.bytes().all(|b| b.is_ascii_hexdigit())
-                    .then(|| usize::from_str_radix(size_text, 16).ok()).flatten()
-                    .ok_or_else(|| Error::Malformed("invalid chunk size".into()))?;
-                if left == 0 { break; }
-                while left > 0 {
-                    if transfer.is_cancelled() { return Err(Error::Cancelled); }
-                    if reader.buffer.is_empty() && !reader.fill()? {
-                        return Err(Error::Malformed("the download ended early".into()));
-                    }
-                    let take = left.min(reader.buffer.len());
-                    sink.write_all(&reader.buffer[..take])?;
-                    reader.buffer.drain(..take);
-                    done += take as u64;
-                    left -= take;
-                    throttle.update(&mut |d, _| progress(d, None), done);
-                }
-                if !reader.line()?.is_empty() { return Err(Error::Malformed("invalid chunk terminator".into())); }
+    connection(
+        request,
+        &[cancel, transfer],
+        Deadline::idle(request),
+        Some(write_timeout(request)),
+        &head,
+        None,
+        |stream, _| {
+            let mut reader = Reader {
+                stream,
+                buffer: Vec::new(),
+                eof: false,
+            };
+            let head = read_final_head(&mut reader)?;
+            if !(200..=299).contains(&head.status) {
+                let body = read_body(&mut reader, &head, request.body_limit)?;
+                return Ok(head.into_response(body));
             }
-            if done > throttle.reported {
-                progress(done, None);
+            if head
+                .header("Transfer-Encoding")
+                .is_some_and(|t| t.eq_ignore_ascii_case("chunked"))
+            {
+                let mut done = 0u64;
+                let mut throttle = Throttle::start(&mut |d, _| progress(d, None), u64::MAX);
+                loop {
+                    let line = reader.line()?;
+                    let size_text = line.split(';').next().unwrap_or_default().trim();
+                    let mut left = size_text
+                        .bytes()
+                        .all(|b| b.is_ascii_hexdigit())
+                        .then(|| usize::from_str_radix(size_text, 16).ok())
+                        .flatten()
+                        .ok_or_else(|| Error::Malformed("invalid chunk size".into()))?;
+                    if left == 0 {
+                        break;
+                    }
+                    while left > 0 {
+                        if transfer.is_cancelled() {
+                            return Err(Error::Cancelled);
+                        }
+                        if reader.buffer.is_empty() && !reader.fill()? {
+                            return Err(Error::Malformed("the download ended early".into()));
+                        }
+                        let take = left.min(reader.buffer.len());
+                        sink.write_all(&reader.buffer[..take])?;
+                        reader.buffer.drain(..take);
+                        done += take as u64;
+                        left -= take;
+                        throttle.update(&mut |d, _| progress(d, None), done);
+                    }
+                    if !reader.line()?.is_empty() {
+                        return Err(Error::Malformed("invalid chunk terminator".into()));
+                    }
+                }
+                if done > throttle.reported {
+                    progress(done, None);
+                }
+                sink.flush()?;
+                return Ok(head.into_response(Vec::new()));
+            }
+            let length = head
+                .content_length()?
+                .ok_or_else(|| Error::Malformed("a download without a Content-Length".into()))?;
+            let mut done = 0u64;
+            let mut throttle = Throttle::start(&mut |d, t| progress(d, Some(t)), length);
+            while done < length {
+                if transfer.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if reader.buffer.is_empty() && !reader.fill()? {
+                    return Err(Error::Malformed(format!(
+                        "the download ended after {done} of {length} bytes"
+                    )));
+                }
+                let n = usize::try_from(length - done)
+                    .map_or(reader.buffer.len(), |left| left.min(reader.buffer.len()));
+                sink.write_all(&reader.buffer[..n])?;
+                reader.buffer.drain(..n);
+                done += n as u64;
+                throttle.update(&mut |d, t| progress(d, Some(t)), done);
+            }
+            if !reader.buffer.is_empty() {
+                return Err(Error::Malformed(format!(
+                    "the download is longer than its {length} bytes"
+                )));
             }
             sink.flush()?;
-            return Ok(head.into_response(Vec::new()));
-        }
-        let length = head.content_length()?.ok_or_else(|| Error::Malformed("a download without a Content-Length".into()))?;
-        let mut done = 0u64;
-        let mut throttle = Throttle::start(&mut |d, t| progress(d, Some(t)), length);
-        while done < length {
-            if transfer.is_cancelled() { return Err(Error::Cancelled); }
-            if reader.buffer.is_empty() && !reader.fill()? {
-                return Err(Error::Malformed(format!("the download ended after {done} of {length} bytes")));
-            }
-            let n = usize::try_from(length - done).map_or(reader.buffer.len(), |left| left.min(reader.buffer.len()));
-            sink.write_all(&reader.buffer[..n])?;
-            reader.buffer.drain(..n);
-            done += n as u64;
-            throttle.update(&mut |d, t| progress(d, Some(t)), done);
-        }
-        if !reader.buffer.is_empty() {
-            return Err(Error::Malformed(format!("the download is longer than its {length} bytes")));
-        }
-        sink.flush()?;
-        Ok(head.into_response(Vec::new()))
-    })
+            Ok(head.into_response(Vec::new()))
+        },
+    )
 }
 
-fn receive(stream: &mut dyn Stream, body_limit: usize, sink: &mut dyn Write, progress: &mut Progress<'_>, transfer: &Cancel) -> Result<Response, Error> {
-    let mut reader = Reader { stream, buffer: Vec::new(), eof: false };
+fn receive(
+    stream: &mut dyn Stream,
+    body_limit: usize,
+    sink: &mut dyn Write,
+    progress: &mut Progress<'_>,
+    transfer: &Cancel,
+) -> Result<Response, Error> {
+    let mut reader = Reader {
+        stream,
+        buffer: Vec::new(),
+        eof: false,
+    };
     let head = read_final_head(&mut reader)?;
     if !(200..=299).contains(&head.status) {
         let body = read_body(&mut reader, &head, body_limit)?;
@@ -289,9 +402,12 @@ fn receive(stream: &mut dyn Stream, body_limit: usize, sink: &mut dyn Write, pro
             return Err(Error::Cancelled);
         }
         if reader.buffer.is_empty() && !reader.fill()? {
-            return Err(Error::Malformed(format!("the download ended after {done} of {length} bytes")));
+            return Err(Error::Malformed(format!(
+                "the download ended after {done} of {length} bytes"
+            )));
         }
-        let n = usize::try_from(length - done).map_or(reader.buffer.len(), |left| left.min(reader.buffer.len()));
+        let n = usize::try_from(length - done)
+            .map_or(reader.buffer.len(), |left| left.min(reader.buffer.len()));
         sink.write_all(&reader.buffer[..n])?;
         reader.buffer.drain(..n);
         done += n as u64;
@@ -299,7 +415,9 @@ fn receive(stream: &mut dyn Stream, body_limit: usize, sink: &mut dyn Write, pro
     }
     // Trailing bytes already received past Content-Length mean the host and client disagree.
     if !reader.buffer.is_empty() {
-        return Err(Error::Malformed(format!("the download is longer than its {length} bytes")));
+        return Err(Error::Malformed(format!(
+            "the download is longer than its {length} bytes"
+        )));
     }
     sink.flush()?;
     Ok(head.into_response(Vec::new()))

@@ -35,8 +35,7 @@ import java.util.List;
 import static org.junit.Assert.*;
 
 /**
- * The Dolby Vision decoders of a TCL C6K (MediaTek MT9689): profile 8 for HEVC streams and
- * profile 10 for AV1 streams, each taken only for its own codec.
+ * Dolby Vision profile selection and configuration for MediaTek and Snapdragon decoders.
  */
 @RunWith(RobolectricTestRunner.class)
 @Config(sdk = 29, application = Application.class,
@@ -61,6 +60,14 @@ public class MediaCodecDolbyVisionTest {
             calls.add("create:" + name);
             lastCreatedName = name;
             return MediaCodec.createDecoderByType("video/avc");
+        }
+
+        @Implementation public String getName() {
+            return lastCreatedName;
+        }
+
+        @Implementation(minSdk = 31) public List<String> getSupportedVendorParameters() {
+            return java.util.Collections.emptyList();
         }
 
         @Implementation public void configure(MediaFormat format, android.view.Surface surface,
@@ -169,6 +176,31 @@ public class MediaCodecDolbyVisionTest {
         ReflectionHelpers.setField(renderer, "videoFormat", videoFormat);
         renderer.setAnnouncedHdrFormat(hdrFormat);
         return name(ReflectionHelpers.callInstanceMethod(renderer, "dolbyVisionDecoderForStream"));
+    }
+
+    @Test
+    @Config(sdk = 31)
+    public void snapdragonProfile8ConfiguresTheDolbyDecoderWithQualcommTuning() {
+        ReflectionHelpers.setStaticField(android.os.Build.class, "SOC_MANUFACTURER", "Qualcomm");
+        try (ActivityController<Activity> activity = Robolectric.buildActivity(Activity.class).create()) {
+            MediaCodecDecoderRenderer renderer = renderer(activity.get());
+            String name = "c2.dolby.vision.decoder";
+            ReflectionHelpers.setField(renderer, "dolbyVisionDecoder",
+                    decoder(name, HdrFormatPolicy.MIME_DOLBY_VISION, CodecProfileLevel.DolbyVisionProfileDvheSt));
+            assertEquals(name, decoderFor(renderer, MoonBridge.VIDEO_FORMAT_H265_MAIN10, HdrFormatPolicy.DV_81));
+            ReflectionHelpers.setField(renderer, "initialWidth", 1920);
+            ReflectionHelpers.setField(renderer, "initialHeight", 1080);
+            ReflectionHelpers.setField(renderer, "refreshRate", 60);
+
+            assertEquals(0, renderer.initializeDecoder(false));
+            assertTrue(renderer.dolbyVisionActive);
+            assertEquals(name, FakeCodec.lastCreatedName);
+            MediaFormat format = FakeCodec.lastConfiguredFormat;
+            assertEquals(HdrFormatPolicy.MIME_DOLBY_VISION, format.getString(MediaFormat.KEY_MIME));
+            assertEquals(Short.MAX_VALUE, format.getInteger(MediaFormat.KEY_OPERATING_RATE));
+            assertEquals(1, format.getInteger("vendor.qti-ext-dec-low-latency.enable"));
+            assertEquals(1, format.getInteger("vendor.qti-ext-output-fence.enable"));
+        }
     }
 
     @Test

@@ -55,7 +55,6 @@
     <string name="connection_test_failed">Velocità non misurata: il test non è riuscito</string>
     <string name="pair_connection_fix">Usa la stessa rete e avvia l’app di streaming del PC.\nControlla il firewall, poi riprova.</string>
     <string name="pair_try_again">Riprova</string>
-    <string name="discovery_add">Aggiungi un PC manualmente</string>
     <string name="discovery_help">Aiuto accoppiamento</string>
     <string name="wol_help_title">Configura Wake-on-LAN</string>
     <string name="wol_help_text">Riattiva un PC in sospensione da questo dispositivo. Il PC deve avere Wake-on-LAN attivo e una connessione di rete cablata, e questo dispositivo deve essersi connesso a esso una volta mentre era acceso.</string>

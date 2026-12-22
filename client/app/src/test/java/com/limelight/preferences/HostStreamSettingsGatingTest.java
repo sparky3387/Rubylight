@@ -66,7 +66,7 @@ public class HostStreamSettingsGatingTest {
             assertNull(fragment.findPreference("scale"));
             assertNull(fragment.findPreference("dpi"));
             assertEquals(app.getString(R.string.settings_section_video),
-                    fragment.getPreferenceScreen().getPreference(0).getTitle().toString());
+                    fragment.getPreferenceScreen().getPreference(1).getTitle().toString());
             // "Same as all PCs", Automatic, AV1, HEVC and H.264
             assertEquals(5, offeredCodecs(fragment));
         });
@@ -148,8 +148,8 @@ public class HostStreamSettingsGatingTest {
         withSettings("rubylight-dpi-pc", TestHosts.rubylightWithDisplayScale(), fragment -> {
             Preference dpi = fragment.findPreference("dpi");
             assertTrue(dpi.isEnabled());
-            assertTrue(summary(dpi).startsWith(app.getString(R.string.host_profile_follows,
-                    app.getString(R.string.virtual_display_dpi_pc_own))));
+            assertTrue(summary(dpi).startsWith(app.getString(R.string.layers_value_from,
+                    app.getString(R.string.virtual_display_dpi_pc_own), app.getString(R.string.settings_from_main))));
             ReflectionHelpers.callInstanceMethod(fragment, "showDisplayScale");
             AlertDialog dialog = (AlertDialog) ShadowDialog.getLatestDialog();
             // "Same as all PCs", the PC's own and the twelve Windows scales
@@ -158,7 +158,7 @@ public class HostStreamSettingsGatingTest {
             dialog.getListView().performItemClick(null, 5, 5);
             assertTrue(summary(dpi), summary(dpi).startsWith("175%\n"));
             assertTrue(summary(fragment.findPreference("scale")).startsWith(
-                    app.getString(R.string.host_profile_follows, "100%")));
+                    app.getString(R.string.layers_value_from, "100%", app.getString(R.string.settings_from_main))));
         });
     }
 
@@ -300,9 +300,11 @@ public class HostStreamSettingsGatingTest {
 
             withSettings(uuid, rtx, fragment -> {
                 assertTrue(summary(fragment.findPreference("rtx_hdr")).contains(
-                        app.getString(R.string.host_profile_follows, app.getString(R.string.host_profile_on))));
+                        app.getString(R.string.layers_value_from, app.getString(R.string.host_profile_on),
+                                app.getString(R.string.settings_from_main))));
                 assertTrue(summary(fragment.findPreference("rtx_video")).contains(
-                        app.getString(R.string.host_profile_follows, app.getString(R.string.host_profile_off))));
+                        app.getString(R.string.layers_value_from, app.getString(R.string.host_profile_off),
+                                app.getString(R.string.settings_from_main))));
             });
         } finally {
             main.edit().clear().commit();

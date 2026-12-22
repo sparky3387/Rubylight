@@ -94,7 +94,7 @@ final class StreamMenuCatalog {
             }
             if (o.controllerMouseAvailable) {
                 entries.add(entry(Section.INPUT, Item.CONTROLLER_MOUSE, R.string.stream_controller_mouse,
-                        R.drawable.ic_gamepad, o.controllerMouseOn));
+                        R.drawable.ic_mouse_pointer, o.controllerMouseOn));
             }
             entries.add(entry(Section.INPUT, Item.ONSCREEN_CONTROLS, o.onscreenControls ?
                     R.string.stream_controls_hide : R.string.stream_controls_show, R.drawable.ic_gamepad, o.onscreenControls));
@@ -117,6 +117,9 @@ final class StreamMenuCatalog {
         }
 
         if (o.mediaStream()) {
+            if (o.colorLutAvailable) {
+                entries.add(entry(Section.DISPLAY, Item.COLOR_LUT, R.string.stream_color_lut, R.drawable.ic_tune, o.colorLutEnabled));
+            }
             if (o.scalingAvailable && o.localOutput) {
                 entries.add(action(Section.DISPLAY, Item.VIDEO_SCALING, R.string.video_scaling_title, R.drawable.ic_stretch));
             }
@@ -221,10 +224,16 @@ final class StreamMenuCatalog {
      * Disconnect first, right under Return to stream; the actions that end the PC's game or session close the group in the
      * error colour. Under the grid stand Disconnect and the game's end; Reconnect and End session wait on the More page.
      */
+    private static Entry disconnect(Section section, Options o) {
+        return o.disconnectQuits
+                ? new Entry(section, Item.DISCONNECT, R.string.stream_leave_and_quit, R.drawable.ic_stop, null, true)
+                : action(section, Item.DISCONNECT, R.string.stream_disconnect, R.drawable.ic_close);
+    }
+
     private static void addSession(List<Entry> entries, Options o) {
         ComputerDetails host = o.host;
         HostCapabilities caps = host.caps;
-        entries.add(action(Section.SESSION, Item.DISCONNECT, R.string.stream_disconnect, R.drawable.ic_close));
+        entries.add(disconnect(Section.SESSION, o));
         entries.add(action(Section.SESSION, Item.RECONNECT, R.string.stream_reconnect, R.drawable.ic_refresh));
         if (host.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
             if (o.role == NvApp.Role.STREAM && caps.has(HostCapabilities.Feature.NATIVE_API)) {
@@ -253,7 +262,7 @@ final class StreamMenuCatalog {
     static List<Entry> nativePage(Options o) {
         List<Entry> entries = new ArrayList<>();
         entries.add(action(Section.NATIVE_SESSION, Item.NATIVE_RESUME, R.string.native_resume, R.drawable.ic_play));
-        entries.add(action(Section.NATIVE_SESSION, Item.DISCONNECT, R.string.stream_disconnect, R.drawable.ic_close));
+        entries.add(disconnect(Section.NATIVE_SESSION, o));
         if (o.host.hasPermission(ComputerDetails.PERMISSION_LAUNCH)) {
             entries.add(new Entry(Section.NATIVE_SESSION, Item.END_HOST_SESSION, R.string.stream_end_session, R.drawable.ic_stop, null, true));
             entries.add(o.nativeHostControl
@@ -468,7 +477,7 @@ final class StreamMenuCatalog {
                 editor.putString(name, buttonChoice(saved));
             }
         }
-        if (editor != null) editor.commit();
+        if (editor != null) editor.apply();
     }
 
     /**

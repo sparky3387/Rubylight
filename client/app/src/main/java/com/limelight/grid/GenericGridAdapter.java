@@ -13,6 +13,10 @@ import com.limelight.R;
 
 import java.util.ArrayList;
 
+/**
+ * Base {@link BaseAdapter} handling layout inflation, view recycling resets, and item storage
+ * shared by the PC and app grid adapters.
+ */
 public abstract class GenericGridAdapter<T> extends BaseAdapter {
     protected final Context context;
     private int layoutId;
@@ -56,8 +60,13 @@ public abstract class GenericGridAdapter<T> extends BaseAdapter {
 
     public abstract void populateView(View parentView, ImageView imgView, ProgressBar prgView, TextView txtView, T obj);
 
+    int itemLayout() {
+        return layoutId;
+    }
+
     @Override
     public View getView(int i, View convertView, ViewGroup viewGroup) {
+        int layoutId = itemLayout();
         if (convertView == null) {
             convertView = inflater.inflate(layoutId, viewGroup, false);
             convertView.setOnHoverListener((card, event) -> {
@@ -71,7 +80,7 @@ public abstract class GenericGridAdapter<T> extends BaseAdapter {
         ProgressBar prgView = convertView.findViewById(R.id.grid_spinner);
 
         boolean appTile = layoutId == R.layout.app_grid_item || layoutId == R.layout.app_grid_item_small;
-        resetRecycledState(convertView, imgView, appTile);
+        resetRecycledState(convertView, imgView, appTile || layoutId == R.layout.app_grid_item_row);
 
         if (appTile) {
             View artwork = (View) imgView.getParent();

@@ -15,7 +15,10 @@ fn a_first_or_changed_overlay_runs_egui() {
 
 #[test]
 fn a_live_screen_runs_egui_every_pass() {
-    assert!(overlay_must_run(Some(7), 7, true, false, false), "the stream menu, mic-only and Remote Input");
+    assert!(
+        overlay_must_run(Some(7), 7, true, false, false),
+        "the stream menu, mic-only and Remote Input"
+    );
 }
 
 #[test]

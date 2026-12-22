@@ -3,7 +3,7 @@ permissions: {}
 on:
   push:
     branches: [main]
-    paths: ['site/**', 'docs/**', 'rust/*.md', 'README.md', '.github/workflows/pages.yml']
+    paths: ['site/**', 'docs/**', 'rust/*.md', 'README.md', '.github/workflows/pages.yml', 'rust/web/src/styles/tokens.css']
   workflow_dispatch:
 concurrency:
   # A running deployment finishes; the next push deploys after it.
@@ -19,12 +19,15 @@ jobs:
     outputs:
       deploy: ${{ steps.pages.outputs.deploy }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build the site
         run: |
+          python3 tools/sync_site_tokens.py --check
           python3 -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/bin/pip" install --quiet -r site/requirements.txt
           "$RUNNER_TEMP/venv/bin/python" site/build.py
+          cmp site/robots.txt _site/robots.txt
+          cmp site/llms.txt _site/llms.txt
       # Deploy only once Pages is set to publish from Actions; until then
       # the build still checks the site and the run stays green.
       - name: Check that Pages publishes from Actions
@@ -42,7 +45,7 @@ jobs:
             echo "::notice::Built, not deployed: GitHub Pages does not publish from GitHub Actions ($source). Set Settings > Pages > Source to GitHub Actions."
           fi
       - if: steps.pages.outputs.deploy
-        uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b
+        uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
           path: _site
   deploy:
@@ -59,4 +62,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

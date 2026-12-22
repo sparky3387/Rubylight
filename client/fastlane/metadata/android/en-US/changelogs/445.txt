@@ -1,0 +1,3 @@
+- On Android TV, Nightjar can avoid a hitch shortly after playback starts. It remembers when a display fix helped twice and checks again on each stream.
+- On Android 12 and later, Nightjar requests low latency for the generic Dolby Vision decoder on Snapdragon.
+- Try Decoder CPU warm-up in Advanced on Android 10 or later. It uses extra power, so it’s off by default. It pauses when the device gets hot or Android’s Battery Saver is on.

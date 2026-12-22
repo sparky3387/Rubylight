@@ -1,10 +1,6 @@
 package com.limelight.update;
 
-import android.app.Application;
-
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.annotation.Config;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
@@ -12,9 +8,11 @@ import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
-/** org.json is only real under Robolectric, so the parsing runs there. */
-@RunWith(org.robolectric.RobolectricTestRunner.class)
-@Config(sdk = 28, application = Application.class)
+/**
+ * Pure-JVM tests for {@link ReleaseInfo} parsing and version matching via the test {@code org.json}
+ * implementation; Android-runtime {@code org.json} compatibility is covered in
+ * {@link HostUpdateCheckerTest}.
+ */
 public class ReleaseInfoTest {
     private static String asset(String name, long size) {
         return "{\"name\":\"" + name + "\",\"size\":" + size

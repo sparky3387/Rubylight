@@ -22,7 +22,7 @@ public class MaterialSwitchPreference extends SwitchPreference {
     private static final String ANDROID_SCHEMA_URL = "http://schemas.android.com/apk/res/android";
     // Material's disabled content opacity, as in color/text_on_surface.xml
     private static final float DISABLED_ALPHA = 0.38f;
-    private CharSequence explanation;
+    private final CharSequence explanation;
     // The row on screen, for a tap's touch feedback; held weakly since the list recycles its rows.
     private WeakReference<View> row = new WeakReference<>(null);
 
@@ -45,11 +45,6 @@ public class MaterialSwitchPreference extends SwitchPreference {
 
     public CharSequence getExplanation() {
         return explanation;
-    }
-
-    public void setExplanation(CharSequence explanation) {
-        this.explanation = explanation;
-        notifyChanged();
     }
 
     /** A tap flips the switch; the row answers with the on or off feedback once the change is accepted. */

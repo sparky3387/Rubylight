@@ -49,6 +49,7 @@ const NO_AMD: &str = "setup-or-the-host-says-this-pc-cannot-run-rubylight";
 const CODEC: &str = "the-client-asks-for-a-codec-this-gpu-cannot-encode";
 const BLACK: &str = "black-picture-no-display-or-wgc-fails";
 const FREEZE: &str = "the-picture-freezes-while-audio-and-input-continue";
+const STUTTER: &str = "low-latency-is-reported-but-motion-still-stutters";
 const NETWORK: &str = "the-stream-breaks-up-drops-or-times-out-on-the-network";
 const PORT: &str = "the-console-will-not-open-or-a-port-is-occupied";
 const OUTSIDE: &str = "clients-outside-your-network-cannot-connect";
@@ -274,6 +275,30 @@ pub const RULES: &[Rule] = &[
         setting: Some("capture"),
     },
     Rule {
+        id: "virtual_display_rate",
+        category: Category::Capture,
+        all: &["the virtual display capture is below the stream's frame rate"],
+        any: &[],
+        at_least: None,
+        title: "The virtual display delivered fewer frames than requested",
+        explanation: "The host received too few new pictures from the virtual display to keep up with the stream. Repeating pictures can make the stream rate look normal while motion stutters.",
+        fix: "Compare the game's frame rate with the stream rate during motion. If the game keeps up, check the virtual display's refresh rate and compare the same scene on a physical display.",
+        anchor: STUTTER,
+        setting: None,
+    },
+    Rule {
+        id: "source_rate",
+        category: Category::Capture,
+        all: &["the game or desktop is the frame-rate limit"],
+        any: &[],
+        at_least: None,
+        title: "The game or desktop updated slowly",
+        explanation: "The PC produced fewer new pictures than the stream could show. This can be normal on a still desktop or in a game menu.",
+        fix: "Check during play. If motion stutters, compare the game's frame-rate cap and the display refresh rate with the requested stream rate.",
+        anchor: STUTTER,
+        setting: None,
+    },
+    Rule {
         id: "port_in_use",
         category: Category::Network,
         all: &[],
@@ -369,6 +394,20 @@ pub const RULES: &[Rule] = &[
         setting: None,
     },
     Rule {
+        // A bitrate reduction can follow rising delay before any packets are lost.
+        // Both log messages say "could not carry", so check the specific one first.
+        id: "network_queue",
+        category: Category::Network,
+        all: &["the network was holding video back in a growing queue"],
+        any: &[],
+        at_least: None,
+        title: "Video queued up on the network",
+        explanation: "Video took longer to reach the device, so the host reduced the bitrate. Queuing can add input delay even when every packet arrives.",
+        fix: "Pause other large transfers and compare the same scene. If the delay keeps growing, try a lower stream bitrate.",
+        anchor: NETWORK,
+        setting: None,
+    },
+    Rule {
         id: "network_loss",
         category: Category::Network,
         all: &[],
@@ -381,8 +420,8 @@ pub const RULES: &[Rule] = &[
         ],
         at_least: None,
         title: "Video was lost on the network",
-        explanation: "Video packets did not reach the device, usually on Wi-Fi or a busy link. The host paced or lowered the video to get it through.",
-        fix: "Lower the bitrate, move closer to the access point or use 5 GHz, or connect the device by cable.",
+        explanation: "Video packets did not reach the device in time to complete a picture. This can happen on a wired or wireless connection.",
+        fix: "Try a lower bitrate. On Ethernet, check the link speed and cable at both ends. On Wi-Fi, try a less busy channel or move closer to the access point.",
         anchor: NETWORK,
         setting: None,
     },

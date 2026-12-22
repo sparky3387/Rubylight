@@ -9,17 +9,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nightjar_core::http::{
-    AppRole, Feature, GuestAction, HostClient, InviteCreate, InviteCreated, SessionGuests,
-    GUESTS_POLL_MS,
+    AppRole, Feature, GUESTS_POLL_MS, GuestAction, HostClient, InviteCreate, InviteCreated,
+    SessionGuests,
 };
 
 use crate::strings::trf;
 
-use super::pipeline::{lock, Notice};
 use super::Streaming;
+use super::pipeline::{Notice, lock};
 
 /// How often a device that doesn't manage the guests looks again: it may become the device playing.
 const IDLE_POLL: Duration = Duration::from_secs(10);
+/// Upper bound for exponential backoff after transient errors.
+const MAX_ERROR_POLL: Duration = Duration::from_secs(60);
 
 /// What came back from the PC.
 pub enum GuestsAnswer {
@@ -59,6 +61,7 @@ pub struct Guests {
     /// control).
     may_invite: bool,
     invite: Invite,
+    error_streak: u32,
 }
 
 impl Guests {
@@ -98,6 +101,7 @@ impl Guests {
             }
             GuestsAnswer::Read(Ok(read)) | GuestsAnswer::Changed(Ok(read)) => {
                 self.offered = Some(true);
+                self.error_streak = 0;
                 self.next = Some(now + poll_after(Some(&read)));
                 if let Some(name) = announcements(&read, &mut self.announced).into_iter().next() {
                     self.prompt.get_or_insert(name);
@@ -116,7 +120,9 @@ impl Guests {
             }
             GuestsAnswer::Read(Err(error)) => {
                 eprintln!("nightjar: guests not read: {error}");
-                self.next = Some(now + poll_after(self.read.as_ref()));
+                self.error_streak = self.error_streak.saturating_add(1);
+                self.next =
+                    Some(now + error_backoff(poll_after(self.read.as_ref()), self.error_streak));
                 Vec::new()
             }
             GuestsAnswer::Changed(Err(error)) => {
@@ -128,7 +134,10 @@ impl Guests {
 
     /// Whether a read is due at `now`.
     fn due(&self, now: Instant) -> bool {
-        self.offered != Some(false) && !self.busy && self.pending.is_none() && self.next.is_none_or(|next| now >= next)
+        self.offered != Some(false)
+            && !self.busy
+            && self.pending.is_none()
+            && self.next.is_none_or(|next| now >= next)
     }
 
     /// The name of a join request that came in since the last call: the stream opens its menu on
@@ -161,12 +170,34 @@ impl Guests {
 
 /// How long until the next read.
 fn poll_after(read: Option<&SessionGuests>) -> Duration {
-    if read.is_some_and(|r| r.manage) { Duration::from_millis(GUESTS_POLL_MS) } else { IDLE_POLL }
+    if read.is_some_and(|r| r.manage) {
+        Duration::from_millis(GUESTS_POLL_MS)
+    } else {
+        IDLE_POLL
+    }
+}
+
+/// Exponentially backs off transient read failures (capped at [`MAX_ERROR_POLL`]).
+fn error_backoff(base: Duration, streak: u32) -> Duration {
+    let shift = streak.saturating_sub(1).min(5);
+    base.saturating_mul(1u32 << shift).min(MAX_ERROR_POLL)
+}
+
+/// Whether a guest endpoint error indicates permanent lack of support (e.g. HTTP 404).
+fn is_permanent_guests_error(err: &nightjar_core::http::Error) -> bool {
+    use nightjar_core::http::Error;
+    matches!(
+        err,
+        Error::NotFound(_) | Error::Status { code: 404, .. } | Error::Api { status: 404, .. }
+    )
 }
 
 /// The names of the join requests not announced yet; only the device that answers them sees them.
 fn announcements(read: &SessionGuests, announced: &mut Vec<u32>) -> Vec<String> {
-    let new: Vec<_> = read.new_requests(announced).map(|r| (r.id, r.name.clone())).collect();
+    let new: Vec<_> = read
+        .new_requests(announced)
+        .map(|r| (r.id, r.name.clone()))
+        .collect();
     new.into_iter()
         .map(|(id, name)| {
             announced.push(id);
@@ -184,7 +215,9 @@ impl Guests {
 
 impl Streaming {
     fn guests_client(&self) -> Option<Arc<HostClient>> {
-        if self.facts.role != AppRole::Stream || !self.plan.info.capabilities.has(Feature::NativeApi) {
+        if self.facts.role != AppRole::Stream
+            || !self.plan.info.capabilities.has(Feature::NativeApi)
+        {
             return None;
         }
         lock(&self.shared.host_client).clone()
@@ -196,26 +229,40 @@ impl Streaming {
         if !self.guests.due(now) {
             return;
         }
-        let Some(client) = self.guests_client() else { return };
+        let Some(client) = self.guests_client() else {
+            return;
+        };
         let (shared, offered) = (self.shared.clone(), self.guests.offered);
         self.guests.busy = true;
-        if let Err(error) = std::thread::Builder::new().name("guests-poll".into()).spawn(move || {
-            if offered.is_none() {
-                match client.native_capabilities_with_files() {
-                    Ok(caps) if !caps.offers_session_guests() && !caps.offers_guest_invites() => {
-                        return shared.notify(Notice::Guests(GuestsAnswer::NotOffered));
-                    }
-                    Ok(caps) => {
-                        shared.notify(Notice::Guests(GuestsAnswer::MayInvite(caps.may_invite())))
-                    }
-                    Err(e) => {
-                        return shared
-                            .notify(Notice::Guests(GuestsAnswer::Read(Err(e.to_string()))))
+        if let Err(error) = std::thread::Builder::new()
+            .name("guests-poll".into())
+            .spawn(move || {
+                if offered.is_none() {
+                    match client.native_capabilities_with_files() {
+                        Ok(caps) => {
+                            shared
+                                .notify(Notice::Guests(GuestsAnswer::MayInvite(caps.may_invite())));
+                            if !caps.offers_session_guests() {
+                                return shared.notify(Notice::Guests(GuestsAnswer::NotOffered));
+                            }
+                        }
+                        Err(e) if is_permanent_guests_error(&e) => {
+                            return shared.notify(Notice::Guests(GuestsAnswer::NotOffered));
+                        }
+                        Err(e) => {
+                            return shared
+                                .notify(Notice::Guests(GuestsAnswer::Read(Err(e.to_string()))));
+                        }
                     }
                 }
-            }
-            shared.notify(Notice::Guests(GuestsAnswer::Read(client.session_guests().map_err(|e| e.to_string()))));
-        }) {
+                let answer = match client.session_guests() {
+                    Ok(guests) => GuestsAnswer::Read(Ok(guests)),
+                    Err(e) if is_permanent_guests_error(&e) => GuestsAnswer::NotOffered,
+                    Err(e) => GuestsAnswer::Read(Err(e.to_string())),
+                };
+                shared.notify(Notice::Guests(answer));
+            })
+        {
             self.guests.busy = false;
             eprintln!("nightjar: could not poll guests: {error}");
         }
@@ -224,15 +271,24 @@ impl Streaming {
     /// Sends one action, or keeps it until the read or action out answers; the PC's answer is the
     /// list the menu shows next.
     pub fn guest_action(&mut self, action: GuestAction) {
-        let Some(client) = self.guests_client() else { return };
-        let Some(action) = self.guests.queue(action) else { return };
+        let Some(client) = self.guests_client() else {
+            return;
+        };
+        let Some(action) = self.guests.queue(action) else {
+            return;
+        };
         let shared = self.shared.clone();
-        if let Err(error) = std::thread::Builder::new().name("guest-action".into()).spawn(move || {
-            let answer = client.guest_action(&action).map_err(|e| e.to_string());
-            shared.notify(Notice::Guests(GuestsAnswer::Changed(answer)));
-        }) {
+        if let Err(error) = std::thread::Builder::new()
+            .name("guest-action".into())
+            .spawn(move || {
+                let answer = client.guest_action(&action).map_err(|e| e.to_string());
+                shared.notify(Notice::Guests(GuestsAnswer::Changed(answer)));
+            })
+        {
             self.guests.busy = false;
-            self.shared.notify(Notice::Guests(GuestsAnswer::Changed(Err(error.to_string()))));
+            self.shared.notify(Notice::Guests(GuestsAnswer::Changed(
+                Err(error.to_string()),
+            )));
         }
     }
 
@@ -243,14 +299,18 @@ impl Streaming {
         };
         self.guests.invite = Invite::Making;
         let shared = self.shared.clone();
-        if let Err(error) = std::thread::Builder::new().name("guest-invite".into()).spawn(move || {
-            let answer = client
-                .create_invite(&InviteCreate::default())
-                .map_err(|e| e.to_string());
-            shared.notify(Notice::Guests(GuestsAnswer::Invite(answer)));
-        }) {
+        if let Err(error) = std::thread::Builder::new()
+            .name("guest-invite".into())
+            .spawn(move || {
+                let answer = client
+                    .create_invite(&InviteCreate::default())
+                    .map_err(|e| e.to_string());
+                shared.notify(Notice::Guests(GuestsAnswer::Invite(answer)));
+            })
+        {
             self.guests.invite = Invite::None;
-            self.shared.notify(Notice::Guests(GuestsAnswer::Invite(Err(error.to_string()))));
+            self.shared
+                .notify(Notice::Guests(GuestsAnswer::Invite(Err(error.to_string()))));
         }
     }
 
@@ -270,7 +330,11 @@ mod tests {
             manage,
             waiting: waiting
                 .iter()
-                .map(|(id, name)| GuestRequest { id: *id, name: (*name).into(), seconds_left: 40 })
+                .map(|(id, name)| GuestRequest {
+                    id: *id,
+                    name: (*name).into(),
+                    seconds_left: 40,
+                })
                 .collect(),
             ..Default::default()
         }
@@ -280,7 +344,12 @@ mod tests {
     fn each_request_is_put_on_screen_once_and_only_to_the_manager() {
         let mut guests = Guests::default();
         let now = Instant::now();
-        assert!(guests.answered(GuestsAnswer::Read(Ok(read(true, &[(3, "Tablet")]))), now).is_empty(), "a prompt, not a toast");
+        assert!(
+            guests
+                .answered(GuestsAnswer::Read(Ok(read(true, &[(3, "Tablet")]))), now)
+                .is_empty(),
+            "a prompt, not a toast"
+        );
         assert_eq!(guests.take_prompt().as_deref(), Some("Tablet"));
         guests.answered(GuestsAnswer::Read(Ok(read(true, &[(3, "Tablet")]))), now);
         assert_eq!(guests.take_prompt(), None);
@@ -298,14 +367,29 @@ mod tests {
         guests.answered(GuestsAnswer::Read(Ok(read(true, &[(3, "Tablet")]))), now);
         // A read is out when Let in is pressed: kept, not dropped, and no read starts meanwhile.
         guests.busy = true;
-        assert_eq!(guests.queue(GuestAction::Approve { id: 3, permission: None }), None);
+        assert_eq!(
+            guests.queue(GuestAction::Approve {
+                id: 3,
+                permission: None
+            }),
+            None
+        );
         assert_eq!(guests.take_pending(), None, "still waiting for the read");
         assert!(!guests.due(now + IDLE_POLL * 10));
         guests.answered(GuestsAnswer::Read(Ok(read(true, &[(3, "Tablet")]))), now);
-        assert_eq!(guests.take_pending(), Some(GuestAction::Approve { id: 3, permission: None }));
+        assert_eq!(
+            guests.take_pending(),
+            Some(GuestAction::Approve {
+                id: 3,
+                permission: None
+            })
+        );
         assert_eq!(guests.take_pending(), None);
         // With nothing out, an action goes at once.
-        assert_eq!(guests.queue(GuestAction::Deny(3)), Some(GuestAction::Deny(3)));
+        assert_eq!(
+            guests.queue(GuestAction::Deny(3)),
+            Some(GuestAction::Deny(3))
+        );
         assert!(guests.busy);
     }
 
@@ -314,22 +398,44 @@ mod tests {
     #[test]
     fn an_answer_kept_for_a_request_that_is_gone_is_dropped() {
         let now = Instant::now();
-        for kept in [GuestAction::Approve { id: 3, permission: None }, GuestAction::Deny(3)] {
+        for kept in [
+            GuestAction::Approve {
+                id: 3,
+                permission: None,
+            },
+            GuestAction::Deny(3),
+        ] {
             let mut guests = Guests::default();
             guests.answered(GuestsAnswer::Read(Ok(read(true, &[(3, "Tablet")]))), now);
             guests.busy = true;
             assert_eq!(guests.queue(kept), None);
-            assert!(guests.answered(GuestsAnswer::Read(Ok(read(true, &[(4, "Phone")]))), now).is_empty(), "no error");
+            assert!(
+                guests
+                    .answered(GuestsAnswer::Read(Ok(read(true, &[(4, "Phone")]))), now)
+                    .is_empty(),
+                "no error"
+            );
             assert_eq!(guests.take_pending(), None);
         }
-        let mut guests = Guests { busy: true, ..Default::default() };
+        let mut guests = Guests {
+            busy: true,
+            ..Default::default()
+        };
         assert_eq!(guests.queue(GuestAction::Deny(3)), None);
         guests.answered(GuestsAnswer::Read(Ok(read(true, &[(3, "Tablet")]))), now);
-        assert_eq!(guests.take_pending(), Some(GuestAction::Deny(3)), "still waiting: sent");
+        assert_eq!(
+            guests.take_pending(),
+            Some(GuestAction::Deny(3)),
+            "still waiting: sent"
+        );
         guests.busy = true;
         assert_eq!(guests.queue(GuestAction::Kick(5)), None);
         guests.answered(GuestsAnswer::Read(Ok(read(true, &[]))), now);
-        assert_eq!(guests.take_pending(), Some(GuestAction::Kick(5)), "not an answer to a request");
+        assert_eq!(
+            guests.take_pending(),
+            Some(GuestAction::Kick(5)),
+            "not an answer to a request"
+        );
     }
 
     #[test]
@@ -354,5 +460,47 @@ mod tests {
         let mut guests = Guests::default();
         let toasts = guests.answered(GuestsAnswer::Changed(Err("gone".into())), Instant::now());
         assert_eq!(toasts, ["Could not change the guests: gone"]);
+    }
+
+    #[test]
+    fn invites_without_session_guests_stop_polling_and_transient_errors_back_off() {
+        // Invites-only host: MayInvite arrives, followed by NotOffered, stopping future polls.
+        let now = Instant::now();
+        let mut guests = Guests::default();
+        assert!(guests.due(now));
+        guests.answered(GuestsAnswer::MayInvite(true), now);
+        assert!(guests.may_invite());
+        guests.answered(GuestsAnswer::NotOffered, now);
+        assert!(!guests.due(now + MAX_ERROR_POLL * 10));
+
+        // Transient errors back off exponentially and reset cleanly on recovery.
+        let mut transient = Guests::default();
+        transient.answered(GuestsAnswer::Read(Err("timeout".into())), now);
+        assert!(!transient.due(now + IDLE_POLL - Duration::from_millis(1)));
+        assert!(transient.due(now + IDLE_POLL));
+        transient.answered(GuestsAnswer::Read(Err("timeout".into())), now);
+        assert!(!transient.due(now + IDLE_POLL));
+        assert!(transient.due(now + IDLE_POLL * 2));
+        transient.answered(GuestsAnswer::Read(Err("timeout".into())), now);
+        assert!(transient.due(now + IDLE_POLL * 4));
+        transient.answered(GuestsAnswer::Read(Ok(read(true, &[]))), now);
+        assert!(transient.due(now + Duration::from_millis(GUESTS_POLL_MS)));
+
+        // Permanent 404 classifies as unsupported without repeated HTTP retries.
+        assert!(is_permanent_guests_error(
+            &nightjar_core::http::Error::NotFound("/api/native/v1/session/guests".into())
+        ));
+        assert!(is_permanent_guests_error(
+            &nightjar_core::http::Error::Status {
+                code: 404,
+                message: "Not Found".into()
+            }
+        ));
+        assert!(!is_permanent_guests_error(
+            &nightjar_core::http::Error::Status {
+                code: 503,
+                message: "Busy".into()
+            }
+        ));
     }
 }

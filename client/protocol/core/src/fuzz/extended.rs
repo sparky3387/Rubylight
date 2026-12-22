@@ -160,11 +160,12 @@ round_trip!(
 );
 round_trip!(
     text_input_request,
-    (any::<[bool; 3]>(), 0u16..5000).prop_map(|(flags, max_text)| {
+    (any::<[bool; 4]>(), 0u16..5000).prop_map(|(flags, max_text)| {
         text_input::TextInputRequest {
             notices: flags[0],
             surrounding_text: flags[1],
             element_ids: flags[2],
+            field_rect: flags[3],
             max_text,
         }
         .encode()
@@ -193,8 +194,29 @@ round_trip!(
             text_input::InputType::Multiline,
         ]),
         any::<[bool; 4]>(),
-        // The element id: 0 keeps the notice at version 1.
+        // The element id: 0 keeps the notice at version 1 when rect is None.
         (any::<u32>(), prop_oneof![Just(0u32), any::<u32>()]),
+        prop_oneof![
+            Just(None),
+            (0u16..65535, 0u16..65535, 1u16..=65535, 1u16..=65535).prop_map(|(l, t, r, b)| {
+                let (left, right) = if l < r {
+                    (l, r)
+                } else {
+                    (r.min(l), l.max(r).saturating_add(1))
+                };
+                let (top, bottom) = if t < b {
+                    (t, b)
+                } else {
+                    (b.min(t), t.max(b).saturating_add(1))
+                };
+                (left < right && top < bottom).then_some(text_input::FieldRect {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                })
+            })
+        ],
         (0u16..40, 0u16..40),
         "\\PC{0,24}",
     )
@@ -204,6 +226,7 @@ round_trip!(
                 input_type,
                 flags,
                 (serial, element),
+                rect,
                 (selection_start, selection_end),
                 text,
             )| {
@@ -219,6 +242,7 @@ round_trip!(
                     selection_end,
                     text,
                     element,
+                    rect,
                 }
                 .encode()
                 .unwrap_or_default()

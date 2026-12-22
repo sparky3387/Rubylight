@@ -53,7 +53,7 @@
     place-items: center;
     padding: 5vh 5vw;
     box-sizing: border-box;
-    background: var(--media-glow) no-repeat, var(--media-bg);
+    background: var(--media-bg);
     color: var(--media-ink);
   }
   .card {
@@ -63,9 +63,8 @@
     max-width: min(32em, 92vw);
     padding: 1.8em 2.2em;
     border: 1px solid var(--media-line-strong);
-    border-radius: var(--radius-xl);
+    border-radius: var(--radius-sm);
     background: var(--media-panel);
-    box-shadow: var(--media-edge), var(--media-shadow);
     text-align: center;
   }
   .brand {

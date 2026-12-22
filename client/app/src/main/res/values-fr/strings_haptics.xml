@@ -13,7 +13,7 @@
     <string name="audio_haptics_target_controller">Manette</string>
     <string name="audio_haptics_target_both">Les deux</string>
     <string name="title_seekbar_audio_haptics_intensity">Intensité audio vers haptique</string>
-    <string name="summary_seekbar_audio_haptics_intensity">Règle la force de vibration de 10 % à 200 %.</string>
+    <string name="summary_seekbar_audio_haptics_intensity" formatted="false">Règle la force de vibration de 10 % à 200 %.</string>
     <string name="title_seekbar_audio_haptics_noise_gate">Seuil de bruit audio vers haptique</string>
     <string name="summary_seekbar_audio_haptics_noise_gate">Ignore les sons d\'arrière-plan faibles sous ce seuil pour que les dialogues et l\'ambiance restent calmes.</string>
     <string name="stream_audio_haptics_menu">Audio vers haptique</string>

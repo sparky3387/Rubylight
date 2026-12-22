@@ -74,6 +74,7 @@ fn join_ask<'a>() -> JoinAsk<'a> {
         display_mode: "per_client",
         identity: "b",
         claim_live: false,
+        guest: false,
     }
 }
 fn joined_game(display: Option<&str>) -> Option<JoinedGame<'_>> {
@@ -139,7 +140,7 @@ fn a_second_screen_on_physical_displays_shows_another_monitor() {
 }
 
 #[test]
-fn a_plain_second_stream_keeps_its_own_display_while_explicit_desktop_join_shares() {
+fn a_second_paired_device_on_desktop_gets_its_own_display_while_guest_joins_share() {
     let plain = JoinAsk {
         resumes: false,
         ..join_ask()
@@ -159,14 +160,21 @@ fn a_plain_second_stream_keeps_its_own_display_while_explicit_desktop_join_share
         ..join_ask()
     };
     assert_eq!(joined_display(&returning_plain, desktop()), None);
-    // Explicitly joining Desktop (`/resume`, guest join, or Stream here too) shares its display.
-    assert_eq!(joined_display(&join_ask(), desktop()).as_deref(), Some("a"));
+    // Stream here too / `/resume` of Desktop by another paired device under `per_client`
+    // creates that device's own virtual display instead of mirroring the first (#297).
+    assert_eq!(joined_display(&join_ask(), desktop()), None);
     let returning = JoinAsk {
         client: "a",
         identity: "a",
         ..join_ask()
     };
-    assert_eq!(joined_display(&returning, desktop()).as_deref(), Some("a"));
+    assert_eq!(joined_display(&returning, desktop()), None);
+    // An admitted guest joining Desktop shares the owner's virtual display.
+    let guest = JoinAsk {
+        guest: true,
+        ..join_ask()
+    };
+    assert_eq!(joined_display(&guest, desktop()).as_deref(), Some("a"));
 }
 
 #[test]
@@ -341,6 +349,382 @@ fn a_resume_leaves_its_own_kept_display_for_the_one_the_game_is_on() {
 }
 
 #[test]
+fn a_retained_guest_display_is_not_reused_when_reconnecting_independently_to_desktop() {
+    let fixture = crate::state::test_support::Fixture::new();
+    let host = &fixture.host;
+    let mut config = host.config.read().unwrap().clone();
+    config
+        .values
+        .insert("virtual_display_mode".into(), "per_client".into());
+    let mut desktop = host.apps.read().unwrap()[0].clone();
+    desktop.cmd.clear();
+    let mut running =
+        crate::process::RunningApp::with_environment(&desktop, Default::default()).unwrap();
+    assert!(running.is_desktop());
+    running.owner = "a".into();
+    running.display = Some("a".into());
+    *host.current_app.lock().unwrap() = Some(running);
+
+    let client = fixture.client(u32::MAX);
+    let mut guest_resume = fixture.launch(client.clone(), Role::Stream);
+    guest_resume.options.insert(RESUMES_GAME.into(), "1".into());
+    guest_resume.options.insert(
+        butterpollo_session::multiclient::LAUNCH_OPTION.into(),
+        "1".into(),
+    );
+    let mut non_guest_resume = fixture.launch(client.clone(), Role::Stream);
+    non_guest_resume
+        .options
+        .insert(RESUMES_GAME.into(), "1".into());
+    let non_guest_plain = fixture.launch(client.clone(), Role::Stream);
+
+    let keep = |cfg: &Config, identity: &str, joined: bool| {
+        host.app_display.lock().unwrap().insert(
+            client.uuid.clone(),
+            (retained_on(host, cfg, identity, joined), None),
+        );
+    };
+
+    // Reconnecting as a guest still reuses the retained lease on the owner's Desktop display.
+    keep(&config, "a", true);
+    assert!(
+        take_retained_display(
+            host,
+            &guest_resume,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true
+        )
+        .is_ok()
+    );
+
+    // Reconnecting as a non-guest under per_client (e.g. guest_join turned off) must drop
+    // the retained guest lease on "a" so fresh preparation creates this device's own display.
+    keep(&config, "a", true);
+    assert!(matches!(
+        take_retained_display(
+            host,
+            &non_guest_resume,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        ),
+        Err(Some(_))
+    ));
+    assert!(host.app_display.lock().unwrap().is_empty());
+
+    keep(&config, "a", true);
+    assert!(matches!(
+        take_retained_display(
+            host,
+            &non_guest_plain,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        ),
+        Err(Some(_))
+    ));
+    assert!(host.app_display.lock().unwrap().is_empty());
+
+    // Under shared mode, a retained per-client display is rejected before and after a shared
+    // GUID exists, while a retained lease matching the shared GUID is reused.
+    config
+        .values
+        .insert("virtual_display_mode".into(), "shared".into());
+    keep(&config, &client.uuid, false);
+    assert!(matches!(
+        take_retained_display(
+            host,
+            &non_guest_plain,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        ),
+        Err(Some(_))
+    ));
+    let shared_guid = uuid::Uuid::new_v4().to_string();
+    host.paired.write().unwrap().document["root"]["shared_virtual_display_guid"] =
+        shared_guid.clone().into();
+    keep(&config, &client.uuid, false);
+    assert!(matches!(
+        take_retained_display(
+            host,
+            &non_guest_plain,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        ),
+        Err(Some(_))
+    ));
+    keep(&config, &shared_guid, false);
+    assert!(
+        take_retained_display(
+            host,
+            &non_guest_plain,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        )
+        .is_ok()
+    );
+    host.app_display.lock().unwrap().clear();
+}
+
+#[test]
+fn a_retained_physical_guest_display_is_not_reused_for_independent_desktop_under_per_client() {
+    let fixture = crate::state::test_support::Fixture::new();
+    let host = &fixture.host;
+    let mut config = host.config.read().unwrap().clone();
+    config
+        .values
+        .insert("virtual_display_mode".into(), "per_client".into());
+    let mut desktop = host.apps.read().unwrap()[0].clone();
+    desktop.cmd.clear();
+    let mut running =
+        crate::process::RunningApp::with_environment(&desktop, Default::default()).unwrap();
+    assert!(running.is_desktop());
+    running.owner = "a".into();
+    // Host Desktop runs on the physical display (`display = None`).
+    running.display = None;
+    *host.current_app.lock().unwrap() = Some(running);
+
+    let client = fixture.client(u32::MAX);
+    let mut guest_resume = fixture.launch(client.clone(), Role::Stream);
+    guest_resume.options.insert(RESUMES_GAME.into(), "1".into());
+    guest_resume.options.insert(
+        butterpollo_session::multiclient::LAUNCH_OPTION.into(),
+        "1".into(),
+    );
+    let mut non_guest_resume = fixture.launch(client.clone(), Role::Stream);
+    non_guest_resume
+        .options
+        .insert(RESUMES_GAME.into(), "1".into());
+    let non_guest_plain = fixture.launch(client.clone(), Role::Stream);
+
+    let keep_physical = |cfg: &Config, joined: bool| {
+        host.app_display.lock().unwrap().insert(
+            client.uuid.clone(),
+            (retained_physical(host, cfg, joined), None),
+        );
+    };
+
+    // Reconnecting as a guest to the physical Desktop reuses the retained physical guest lease.
+    keep_physical(&config, true);
+    assert!(
+        take_retained_display(
+            host,
+            &guest_resume,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        )
+        .is_ok()
+    );
+
+    // Reconnecting independently under per_client (e.g. guest_join turned off) must drop the
+    // retained physical guest lease so fresh preparation creates a per-client virtual display.
+    keep_physical(&config, true);
+    assert!(matches!(
+        take_retained_display(
+            host,
+            &non_guest_resume,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        ),
+        Err(Some(_))
+    ));
+    assert!(host.app_display.lock().unwrap().is_empty());
+
+    keep_physical(&config, true);
+    assert!(matches!(
+        take_retained_display(
+            host,
+            &non_guest_plain,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        ),
+        Err(Some(_))
+    ));
+    assert!(host.app_display.lock().unwrap().is_empty());
+
+    // Conversely, a retained virtual display is dropped when joining a physical Desktop as guest.
+    host.app_display.lock().unwrap().insert(
+        client.uuid.clone(),
+        (retained_on(host, &config, &client.uuid, false), None),
+    );
+    assert!(matches!(
+        take_retained_display(
+            host,
+            &guest_resume,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        ),
+        Err(Some(_))
+    ));
+    assert!(host.app_display.lock().unwrap().is_empty());
+
+    // Even when virtual displays are disabled, a retained physical guest lease (`joined = true`)
+    // is dropped for an independent physical launch, while an owned physical lease is reused.
+    config
+        .values
+        .insert("virtual_display_mode".into(), "disabled".into());
+    keep_physical(&config, true);
+    assert!(matches!(
+        take_retained_display(
+            host,
+            &non_guest_plain,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        ),
+        Err(Some(_))
+    ));
+    keep_physical(&config, false);
+    assert!(
+        take_retained_display(
+            host,
+            &non_guest_plain,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        )
+        .is_ok()
+    );
+    host.app_display.lock().unwrap().clear();
+}
+
+#[test]
+fn a_retained_headless_fallback_virtual_display_is_reused_on_reconnect() {
+    let fixture = crate::state::test_support::Fixture::new();
+    let host = &fixture.host;
+    let mut config = host.config.read().unwrap().clone();
+    config
+        .values
+        .insert("virtual_display_mode".into(), "disabled".into());
+    let mut desktop = host.apps.read().unwrap()[0].clone();
+    desktop.cmd.clear();
+
+    let client = fixture.client(u32::MAX);
+    let plain = fixture.launch(client.clone(), Role::Stream);
+    let mut physical_pref = fixture.launch(client.clone(), Role::Stream);
+    physical_pref
+        .options
+        .insert(HostDisplay::PARAMETER.into(), "physical".into());
+
+    // Headless fallback virtual display under `virtual_display_mode = disabled` is reused.
+    host.app_display.lock().unwrap().insert(
+        client.uuid.clone(),
+        (retained_headless(host, &config, &client.uuid, false), None),
+    );
+    assert!(
+        take_retained_display(host, &plain, &config, Some(&desktop), |_| true, |_| true).is_ok()
+    );
+
+    // Non-headless virtual display under `virtual_display_mode = disabled` is still dropped.
+    host.app_display.lock().unwrap().insert(
+        client.uuid.clone(),
+        (retained_on(host, &config, &client.uuid, false), None),
+    );
+    assert!(matches!(
+        take_retained_display(host, &plain, &config, Some(&desktop), |_| true, |_| true),
+        Err(Some(_))
+    ));
+    assert!(host.app_display.lock().unwrap().is_empty());
+
+    // Headless fallback virtual display with `hostDisplay=physical` under `per_client` is reused.
+    config
+        .values
+        .insert("virtual_display_mode".into(), "per_client".into());
+    host.app_display.lock().unwrap().insert(
+        client.uuid.clone(),
+        (retained_headless(host, &config, &client.uuid, false), None),
+    );
+    assert!(
+        take_retained_display(
+            host,
+            &physical_pref,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        )
+        .is_ok()
+    );
+
+    // Headless guest lease on another device's display still cannot bypass per-device Desktop.
+    host.app_display.lock().unwrap().insert(
+        client.uuid.clone(),
+        (retained_headless(host, &config, "a", true), None),
+    );
+    assert!(matches!(
+        take_retained_display(
+            host,
+            &physical_pref,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        ),
+        Err(Some(_))
+    ));
+    assert!(host.app_display.lock().unwrap().is_empty());
+
+    // Under `shared` mode with `hostDisplay=physical`, only the shared GUID headless lease reuses.
+    config
+        .values
+        .insert("virtual_display_mode".into(), "shared".into());
+    let shared_guid = uuid::Uuid::new_v4().to_string();
+    host.paired.write().unwrap().document["root"]["shared_virtual_display_guid"] =
+        shared_guid.clone().into();
+    host.app_display.lock().unwrap().insert(
+        client.uuid.clone(),
+        (retained_headless(host, &config, &client.uuid, false), None),
+    );
+    assert!(matches!(
+        take_retained_display(
+            host,
+            &physical_pref,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        ),
+        Err(Some(_))
+    ));
+    host.app_display.lock().unwrap().insert(
+        client.uuid.clone(),
+        (retained_headless(host, &config, &shared_guid, false), None),
+    );
+    assert!(
+        take_retained_display(
+            host,
+            &physical_pref,
+            &config,
+            Some(&desktop),
+            |_| true,
+            |_| true,
+        )
+        .is_ok()
+    );
+    host.app_display.lock().unwrap().clear();
+}
+
+#[test]
 fn a_layout_windows_refused_after_idle_is_tried_once_more_unless_locked() {
     let run = |failures: usize, refused: bool, secure: bool| {
         let (mut attempts, mut waited) = (0, false);
@@ -403,7 +787,10 @@ fn a_resume_takes_the_frame_limiter_and_hdr_profile_changed_while_paused() {
 fn a_resume_at_another_rate_keeps_the_display_the_game_is_on() {
     let fixture = crate::state::test_support::Fixture::new();
     let host = &fixture.host;
-    let config = host.config.read().unwrap().clone();
+    let mut config = host.config.read().unwrap().clone();
+    config
+        .values
+        .insert("virtual_display_mode".into(), "per_client".into());
     let client = fixture.client(u32::MAX);
     let launch = fixture.launch(client.clone(), Role::Stream);
     let kept = retained_on(host, &config, &client.uuid, false);

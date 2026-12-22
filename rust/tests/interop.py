@@ -15,6 +15,7 @@ host=os.environ.get('BUTTERPOLLO_TEST_HOST','127.0.0.1')
 address=f'[{host}]' if ':' in host else host
 web=f'https://{address}:{port+1}';http=f'http://{address}:{port}';https=f'https://{address}:{port-5}'
 session=requests.Session();session.verify=False
+anon=session.get(web+'/api/csrf-token',timeout=10);anon.raise_for_status();session.headers['X-CSRF-Token']=anon.json()['csrf_token']
 login=session.post(web+'/api/auth/login',json={'username':'test','password':'rust-smoke-only'},timeout=10);login.raise_for_status();csrf=login.json()['csrf_token'];session.headers['X-CSRF-Token']=csrf
 key=rsa.generate_private_key(public_exponent=65537,key_size=2048)
 subject=x509.Name([x509.NameAttribute(NameOID.COMMON_NAME,'Rust interoperability probe')])

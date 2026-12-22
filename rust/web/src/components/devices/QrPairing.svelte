@@ -3,7 +3,7 @@
   // this PC's certificate fingerprint. It is asked for only while it can be seen. The host
   // shows the live code again while it has a minute left, so two tabs show the same code,
   // and it has its own slot: a one-time PIN made for Artemis never replaces it.
-  import { onMount, untrack, type Snippet } from 'svelte';
+  import { onDestroy, onMount, untrack, type Snippet } from 'svelte';
   import Button from '../Button.svelte';
   import CopyButton from '../CopyButton.svelte';
   import { api, type PairingAccess, type PairingCode } from '../../lib/api';
@@ -48,8 +48,14 @@
   });
 
   // A choice made while a request is out is sent once it returns.
+  let alive = true;
   let again = false;
+  onDestroy(() => {
+    alive = false;
+    again = false;
+  });
   async function create() {
+    if (!alive) return;
     if (busy) {
       again = true;
       return;
@@ -58,16 +64,18 @@
     error = '';
     try {
       const result = await api.clients.pairingQr(chosen, access);
+      if (!alive) return;
       now = Date.now();
       codes = result.codes;
       chosen = result.codes[0]?.address ?? '';
       expires = now + result.expires_in_seconds * 1000;
     } catch (failure) {
+      if (!alive) return;
       error = failure instanceof Error ? failure.message : String(failure);
     } finally {
-      busy = false;
+      if (alive) busy = false;
     }
-    if (again) {
+    if (alive && again) {
       again = false;
       await create();
     }
@@ -111,8 +119,6 @@
     {#if expired && !lock}
       <div class="again"><Button variant="primary" size="sm" {busy} onclick={create}>Show a new code</Button></div>
     {/if}
-    <!-- The code's time, as a line that runs out under it. The words beside it say the same. -->
-    {#if code && !expired && !lock}<span class="time" aria-hidden="true"><span style:inline-size="{Math.min(100, (left / LIFETIME) * 100)}%"></span></span>{/if}
   </div>
   <div class="details" aria-live="polite">
     {#if lock}
@@ -125,7 +131,11 @@
     {:else if expired}
       <p><strong>This code expired.</strong> Codes last three minutes and work once.</p>
     {:else}
-      <p class="muted" aria-live="off">Works once, for <span class="num">{countdown}</span>.</p>
+      <!-- The code's time runs out under its countdown; the words say the same. -->
+      <div class="expiry">
+        <p class="muted" aria-live="off">Works once, for <span class="num">{countdown}</span>.</p>
+        <span class="time" aria-hidden="true"><span style:inline-size="{Math.min(100, (left / LIFETIME) * 100)}%"></span></span>
+      </div>
       <div class="actions">
         <CopyButton value={code.uri} label="Copy pairing link" what="the pairing link" showLabel />
         <Button size="sm" href={code.uri}>Open in Nightjar</Button>
@@ -159,19 +169,25 @@
     background: var(--qr-paper);
     box-shadow: var(--shadow-raised);
   }
+  .expiry {
+    display: grid;
+    gap: var(--space-2);
+    inline-size: min(100%, 240px);
+  }
   .time {
-    position: absolute;
-    inset: auto var(--space-4) var(--space-1);
-    height: 3px;
+    display: block;
+    inline-size: 100%;
+    height: 6px;
     overflow: hidden;
+    border: 1px solid var(--line);
     border-radius: var(--radius-pill);
+    background: var(--sunken);
   }
   .time span {
     display: block;
     height: 100%;
     border-radius: var(--radius-pill);
-    background: var(--qr-ink);
-    opacity: 0.55;
+    background: var(--accent);
     transition: inline-size var(--duration-slow) linear;
   }
   /* No code is made while pairing is off: its place is a quiet outline, never white paper in the dark theme. */
@@ -224,7 +240,22 @@
     gap: var(--space-2);
     align-items: center;
   }
+  .actions :global(.copy.labelled) {
+    border-color: var(--line-strong);
+    background: var(--panel);
+    color: var(--ink);
+    font-weight: var(--weight-medium);
+    padding-inline: var(--space-3);
+  }
+  .actions :global(.copy.labelled:hover) {
+    background: var(--sunken);
+    border-color: var(--line-strong);
+  }
   .error {
     color: var(--danger);
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .frame:not(.expired) img { animation: none; }
+    .time span { transition: none; }
   }
 </style>

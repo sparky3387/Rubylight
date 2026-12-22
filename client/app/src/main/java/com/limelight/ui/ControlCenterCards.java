@@ -11,12 +11,10 @@ import android.content.res.ColorStateList;
 import android.content.res.Resources;
 import android.graphics.Canvas;
 import android.graphics.ColorFilter;
-import android.graphics.LinearGradient;
 import android.graphics.Outline;
 import android.graphics.Paint;
 import android.graphics.PixelFormat;
 import android.graphics.RectF;
-import android.graphics.Shader;
 import android.graphics.drawable.Drawable;
 import android.view.Gravity;
 import android.view.View;
@@ -75,29 +73,24 @@ final class ControlCenterCards {
 
     /**
      * The tint under a card, a rail entry or the primary way back: flat over the panel, never a blur of its own. On (a
-     * checked card, the selected module) it takes the amber container and rim; hovered or pressed it lifts; focused, the
+     * checked card, the selected module) it takes the selected fill and rim; hovered or pressed it lifts; focused, the
      * ring stands on its own edge, inside its bounds, so the panel's clip never cuts it and nothing moves.
      */
     static final class Tint extends Drawable {
-        enum Kind { CARD, RAIL, PRIMARY }
+        enum Kind { CARD, RAIL, TAB, PRIMARY }
 
         private final Kind kind;
-        private final boolean highContrast;
         private final float radius, rimWidth, ringWidth;
         private final int fillRest, fillOn, rimRest, rimOn, lift, ringColor;
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        private final Paint cardSheen = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final RectF rect = new RectF();
         private boolean on, focused, active;
-        private int sheenTop = Integer.MIN_VALUE;
-        private int sheenHeight = -1;
-        private boolean sheenForOn;
 
         Tint(Context context, Kind kind, float radius) {
             this.kind = kind;
             this.radius = radius;
             Resources res = context.getResources();
-            this.highContrast = AppTheme.isHighContrast(context);
+            boolean highContrast = AppTheme.isHighContrast(context);
             float density = res.getDisplayMetrics().density;
             rimWidth = highContrast ? 2 * density : Math.max(1f, density);
             ringWidth = res.getDimension(highContrast ? R.dimen.nj_hc_focus_ring_width
@@ -107,8 +100,12 @@ final class ControlCenterCards {
             if (kind == Kind.PRIMARY) {
                 fillRest = fillOn = moon;
                 rimRest = rimOn = 0;
-                // The amber ring would vanish on the amber capsule.
+                // The focus ring needs a contrasting colour on this button.
                 ringColor = MaterialColors.getColor(StreamGlass.themed(context), R.attr.glassRingOnMoon, 0xFFFFFFFF);
+            } else if (kind == Kind.TAB) {
+                fillRest = fillOn = rimRest = 0;
+                rimOn = ContextCompat.getColor(context, R.color.nj_color_on_selected);
+                ringColor = ContextCompat.getColor(context, R.color.nj_focus_ring_color);
             } else if (highContrast) {
                 fillRest = 0;
                 fillOn = (moon & 0x00FFFFFF) | 0x40000000;
@@ -155,38 +152,11 @@ final class ControlCenterCards {
                 else if (state == android.R.attr.state_pressed || state == android.R.attr.state_hovered) nowActive = true;
             }
             if (nowOn == on && nowFocused == focused && nowActive == active) return false;
-            boolean onChanged = nowOn != on;
             on = nowOn;
             focused = nowFocused;
             active = nowActive;
-            if (onChanged) rebuildSheen();
             invalidateSelf();
             return true;
-        }
-
-        @Override
-        protected void onBoundsChange(android.graphics.Rect bounds) {
-            super.onBoundsChange(bounds);
-            rebuildSheen();
-        }
-
-        private void rebuildSheen() {
-            if (highContrast || kind != Kind.CARD) {
-                cardSheen.setShader(null);
-                return;
-            }
-            android.graphics.Rect b = getBounds();
-            int h = b.height();
-            if (h <= 0) {
-                cardSheen.setShader(null);
-                return;
-            }
-            if (b.top == sheenTop && h == sheenHeight && on == sheenForOn && cardSheen.getShader() != null) return;
-            sheenTop = b.top;
-            sheenHeight = h;
-            sheenForOn = on;
-            cardSheen.setShader(new LinearGradient(0f, b.top, 0f, b.top + h * 0.34f,
-                    new int[] {on ? 0x1AFFFFFF : 0x10FFFFFF, 0x00FFFFFF}, new float[] {0f, 1f}, Shader.TileMode.CLAMP));
         }
 
         private float corner(float inset) {
@@ -201,16 +171,20 @@ final class ControlCenterCards {
             if (fill() != 0) {
                 paint.setColor(fill());
                 canvas.drawRoundRect(rect, corner(0), corner(0), paint);
-                if (!highContrast && kind == Kind.CARD && cardSheen.getShader() != null) {
-                    canvas.drawRoundRect(rect, corner(0), corner(0), cardSheen);
-                }
             }
             if (active) {
                 paint.setColor(lift);
                 canvas.drawRoundRect(rect, corner(0), corner(0), paint);
             }
             paint.setStyle(Paint.Style.STROKE);
-            if (rim() != 0) {
+            if (kind == Kind.TAB && on && !focused) {
+                paint.setStyle(Paint.Style.FILL);
+                paint.setColor(rimOn);
+                float inset = rect.width() * 0.18f;
+                canvas.drawRoundRect(rect.left + inset, rect.bottom - 5 * rimWidth,
+                        rect.right - inset, rect.bottom - 2 * rimWidth, rimWidth * 1.5f, rimWidth * 1.5f, paint);
+                paint.setStyle(Paint.Style.STROKE);
+            } else if (rim() != 0) {
                 float inset = rimWidth / 2f;
                 rect.set(getBounds());
                 rect.inset(inset, inset);
@@ -324,7 +298,8 @@ final class ControlCenterCards {
         int iconGap = Math.round((tv ? 8 : 10) * density);
         // Show subtle chevron on non-toggle action/drill-down cards matching ref-menu.png.
         card.setPillCard(icon, iconSize, ink(context, true), on == null, side, vertPad, iconGap);
-        card.setBackground(new Tint(context, Tint.Kind.CARD, Math.round(20 * density)));
+        card.setBackground(new Tint(context, Tint.Kind.CARD, tv ? Math.round(20 * density)
+                : res.getDimension(R.dimen.nj_radius_tile)));
         card.setOn(on);
         if (tv) card.setStateListAnimator(Motion.controlFocus(context));
         write(card, label, state);

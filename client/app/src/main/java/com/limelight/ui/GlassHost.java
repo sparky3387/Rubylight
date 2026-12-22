@@ -266,12 +266,6 @@ public class GlassHost extends FrameLayout {
         return more;
     }
 
-    /** The shared nodes. Null until a live tier first draws; surfaces fall back to their fill until then. */
-    @RequiresApi(Build.VERSION_CODES.S)
-    RenderNode contentNode() {
-        return live == null ? null : live.content;
-    }
-
     /** The blurred, coloured content at quarter scale for this recipe. */
     @RequiresApi(Build.VERSION_CODES.S)
     RenderNode blurNode(GlassSpec spec) {

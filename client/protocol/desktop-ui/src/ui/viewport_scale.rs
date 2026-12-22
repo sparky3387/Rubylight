@@ -4,12 +4,34 @@
 //! Steam Deck docked to one) fits the interface to its height, so it reads as on 1080p; any size
 //! the user chose applies exactly as before.
 
-use nightjar_policy::viewport_scale::{scale, FormFactor, Viewport};
+use nightjar_policy::viewport_scale::{FormFactor, Viewport, scale};
+
+/// The interface size a TV's 1920×1080 plane gets: Nightjar's TV rule (as on Android TV), rounded to
+/// an Interface size step. The webOS app starts at it; on Apple TV it is Auto's size.
+pub fn tv_percent() -> u32 {
+    let viewport = Viewport {
+        width_dp: 1920.0,
+        height_dp: 1080.0,
+        dpi: 0.0,
+        form: FormFactor::Tv,
+        user_scale_pct: 100,
+        tv_compact: false,
+    };
+    let percent = (scale(&viewport).ui * 100.0).round() as u32;
+    crate::config::UI_ZOOM_STEPS
+        .iter()
+        .copied()
+        .min_by_key(|step| step.abs_diff(percent))
+        .unwrap_or(150)
+}
 
 /// Auto's size in percent for a monitor `height_points` tall (the OS scale divided out) at the
 /// OS scale `os_scale`. A system that already scales its screen keeps 100 %, and so does a screen
-/// whose size is not known.
+/// whose size is not known. An Apple TV is a TV at couch distance whatever its scale: the TV size.
 pub fn auto_percent(height_points: Option<f32>, os_scale: f32) -> u32 {
+    if cfg!(target_os = "tvos") {
+        return tv_percent();
+    }
     let Some(height) = height_points.filter(|h| h.is_finite() && *h > 0.0) else {
         return 100;
     };
@@ -25,7 +47,11 @@ pub fn auto_percent(height_points: Option<f32>, os_scale: f32) -> u32 {
         user_scale_pct: 100,
         tv_compact: false,
     };
-    let largest = crate::config::UI_ZOOM_STEPS.iter().copied().max().unwrap_or(250);
+    let largest = crate::config::UI_ZOOM_STEPS
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(250);
     // Never past the largest size the setting offers, as before.
     ((scale(&viewport).ui * 100.0).round() as u32).min(largest)
 }
@@ -64,19 +90,43 @@ mod tests {
     #[test]
     fn the_default_size_is_unchanged_on_ordinary_screens() {
         assert_eq!(zoom_percent(0, Some(1080.0), 1.0), 100, "1080p");
-        assert_eq!(zoom_percent(0, Some(800.0), 1.0), 100, "a Deck's own 1280x800 panel");
-        assert_eq!(zoom_percent(0, Some(1440.0), 1.0), 100, "1440p unscaled keeps today's size");
+        assert_eq!(
+            zoom_percent(0, Some(800.0), 1.0),
+            100,
+            "a Deck's own 1280x800 panel"
+        );
+        assert_eq!(
+            zoom_percent(0, Some(1440.0), 1.0),
+            100,
+            "1440p unscaled keeps today's size"
+        );
         assert_eq!(zoom_percent(0, Some(1600.0), 1.0), 100, "2560x1600");
         assert_eq!(zoom_percent(0, None, 1.0), 100, "an unknown screen");
     }
 
     #[test]
     fn the_default_size_fits_an_unscaled_4k_screen() {
-        assert_eq!(zoom_percent(0, Some(2160.0), 1.0), 200, "4K at 100 %, a docked Deck on a TV");
-        assert_eq!(zoom_percent(0, Some(1440.0), 1.5), 100, "4K at 150 %: the OS already scales");
+        assert_eq!(
+            zoom_percent(0, Some(2160.0), 1.0),
+            200,
+            "4K at 100 %, a docked Deck on a TV"
+        );
+        assert_eq!(
+            zoom_percent(0, Some(1440.0), 1.5),
+            100,
+            "4K at 150 %: the OS already scales"
+        );
         assert_eq!(zoom_percent(0, Some(1080.0), 2.0), 100, "4K at 200 %");
-        assert_eq!(zoom_percent(0, Some(1728.0), 1.25), 100, "4K at 125 %: the OS scales too");
-        assert_eq!(zoom_percent(0, Some(4320.0), 1.0), 250, "8K: the largest size the setting has");
+        assert_eq!(
+            zoom_percent(0, Some(1728.0), 1.25),
+            100,
+            "4K at 125 %: the OS scales too"
+        );
+        assert_eq!(
+            zoom_percent(0, Some(4320.0), 1.0),
+            250,
+            "8K: the largest size the setting has"
+        );
     }
 
     #[test]
@@ -84,20 +134,56 @@ mod tests {
         // The setting's steps are 85, 100, 115, 130, 150, 200 and 250 %; each applies as it is.
         for step in crate::config::UI_ZOOM_STEPS {
             assert_eq!(zoom_percent(step, Some(1080.0), 1.0), step);
-            assert_eq!(zoom_percent(step, Some(2160.0), 1.0), step, "{step} % even on 4K");
+            assert_eq!(
+                zoom_percent(step, Some(2160.0), 1.0),
+                step,
+                "{step} % even on 4K"
+            );
         }
-        assert_eq!(zoom_percent(125, Some(2160.0), 1.0), 130, "a hand-written size snaps to its step, as before");
-        assert_eq!(zoom_percent(100, Some(2160.0), 1.0), 100, "a chosen 100 % is not Auto");
+        assert_eq!(
+            zoom_percent(125, Some(2160.0), 1.0),
+            130,
+            "a hand-written size snaps to its step, as before"
+        );
+        assert_eq!(
+            zoom_percent(100, Some(2160.0), 1.0),
+            100,
+            "a chosen 100 % is not Auto"
+        );
         assert_eq!(zoom_percent(85, Some(800.0), 1.0), 85);
     }
 
     #[test]
     fn control_center_scale_applies_only_while_menu_is_open() {
-        assert_eq!(overlay_zoom_percent(false, 0, 75, Some(1080.0), 1.0), 100, "closed menu follows launcher Auto");
-        assert_eq!(overlay_zoom_percent(false, 130, 75, Some(1080.0), 1.0), 130, "closed menu follows launcher ui_zoom");
-        assert_eq!(overlay_zoom_percent(true, 130, 0, Some(1080.0), 1.0), 130, "Auto Control Center follows ui_zoom");
-        assert_eq!(overlay_zoom_percent(true, 0, 0, Some(2160.0), 1.0), 200, "Auto Control Center follows Auto 4K");
-        assert_eq!(overlay_zoom_percent(true, 130, 75, Some(1080.0), 1.0), 75, "explicit 75 % overrides ui_zoom");
-        assert_eq!(overlay_zoom_percent(true, 0, 145, Some(2160.0), 1.0), 150, "hand-written step snaps to nearest Control Center step");
+        assert_eq!(
+            overlay_zoom_percent(false, 0, 75, Some(1080.0), 1.0),
+            100,
+            "closed menu follows launcher Auto"
+        );
+        assert_eq!(
+            overlay_zoom_percent(false, 130, 75, Some(1080.0), 1.0),
+            130,
+            "closed menu follows launcher ui_zoom"
+        );
+        assert_eq!(
+            overlay_zoom_percent(true, 130, 0, Some(1080.0), 1.0),
+            130,
+            "Auto Control Center follows ui_zoom"
+        );
+        assert_eq!(
+            overlay_zoom_percent(true, 0, 0, Some(2160.0), 1.0),
+            200,
+            "Auto Control Center follows Auto 4K"
+        );
+        assert_eq!(
+            overlay_zoom_percent(true, 130, 75, Some(1080.0), 1.0),
+            75,
+            "explicit 75 % overrides ui_zoom"
+        );
+        assert_eq!(
+            overlay_zoom_percent(true, 0, 145, Some(2160.0), 1.0),
+            150,
+            "hand-written step snaps to nearest Control Center step"
+        );
     }
 }

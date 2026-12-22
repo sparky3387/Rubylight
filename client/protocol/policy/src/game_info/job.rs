@@ -79,8 +79,20 @@ pub struct Keys {
 
 impl std::fmt::Debug for Keys {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let set = |s: &str| if s.trim().is_empty() { "none" } else { super::redact::MASK };
-        write!(f, "Keys {{ steamgriddb: {}, igdb_client_id: {}, igdb_client_secret: {} }}", set(&self.steamgriddb), set(&self.igdb_client_id), set(&self.igdb_client_secret))
+        let set = |s: &str| {
+            if s.trim().is_empty() {
+                "none"
+            } else {
+                super::redact::MASK
+            }
+        };
+        write!(
+            f,
+            "Keys {{ steamgriddb: {}, igdb_client_id: {}, igdb_client_secret: {} }}",
+            set(&self.steamgriddb),
+            set(&self.igdb_client_id),
+            set(&self.igdb_client_secret)
+        )
     }
 }
 
@@ -99,17 +111,28 @@ impl Keys {
     }
 
     pub fn available(&self) -> super::cache::Available {
-        super::cache::Available { art: self.art(), info: self.info() }
+        super::cache::Available {
+            art: self.art(),
+            info: self.info(),
+        }
     }
 
     /// The secrets, for [`redact`].
     pub fn secrets(&self) -> [&str; 3] {
-        [self.steamgriddb.trim(), self.igdb_client_id.trim(), self.igdb_client_secret.trim()]
+        [
+            self.steamgriddb.trim(),
+            self.igdb_client_id.trim(),
+            self.igdb_client_secret.trim(),
+        ]
     }
 
     /// A hash of all three keys, for a session to start over when they change.
     fn fingerprint(&self) -> u64 {
-        fingerprint(&[self.steamgriddb.trim(), self.igdb_client_id.trim(), self.igdb_client_secret.trim()])
+        fingerprint(&[
+            self.steamgriddb.trim(),
+            self.igdb_client_id.trim(),
+            self.igdb_client_secret.trim(),
+        ])
     }
 
     /// A hash of SteamGridDB's key, which a record's art part was asked with.
@@ -151,7 +174,15 @@ pub struct Wants {
 
 impl Wants {
     fn art(&self) -> Vec<Art> {
-        [(self.cover, Art::Cover), (self.hero, Art::Hero), (self.logo, Art::Logo)].into_iter().filter(|(on, _)| *on).map(|(_, art)| art).collect()
+        [
+            (self.cover, Art::Cover),
+            (self.hero, Art::Hero),
+            (self.logo, Art::Logo),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .map(|(_, art)| art)
+        .collect()
     }
 }
 
@@ -191,7 +222,13 @@ pub struct Session {
 
 impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Session {{ token: {}, art_refused: {}, info_refused: {} }}", if self.token.is_some() { "held" } else { "none" }, self.art_refused, self.info_refused)
+        write!(
+            f,
+            "Session {{ token: {}, art_refused: {}, info_refused: {} }}",
+            if self.token.is_some() { "held" } else { "none" },
+            self.art_refused,
+            self.info_refused
+        )
     }
 }
 
@@ -263,14 +300,44 @@ pub struct Job {
 impl Job {
     /// A lookup of `game` with `keys` for what it `wants`, carrying the `session` of the last
     /// job (or a new one). `wall_secs` (seconds since the Unix epoch) dates the record.
-    pub fn new(game: Game, keys: Keys, wants: Wants, session: Option<Session>, wall_secs: u64) -> Self {
+    pub fn new(
+        game: Game,
+        keys: Keys,
+        wants: Wants,
+        session: Option<Session>,
+        wall_secs: u64,
+    ) -> Self {
         let mut session = session.unwrap_or_default();
         let fingerprint = keys.fingerprint();
         if session.keys != fingerprint {
-            session = Session { pace: session.pace, keys: fingerprint, ..Session::default() };
+            session = Session {
+                pace: session.pace,
+                keys: fingerprint,
+                ..Session::default()
+            };
         }
-        let record = Record { key: names::key(&game.name, game.steam), fetched_at: wall_secs, art_keys: Some(keys.art_fingerprint()), info_keys: Some(keys.info_fingerprint()), ..Record::default() };
-        let mut job = Job { game, keys, wants, session, record, stage: Stage::Done, pending: None, sent: false, tries: 0, hold_until_ms: 0, renewed: false, twitch_fetches: 0, log: Vec::new() };
+        let record = Record {
+            key: names::key(&game.name, game.steam),
+            fetched_at: wall_secs,
+            art_keys: Some(keys.art_fingerprint()),
+            info_keys: Some(keys.info_fingerprint()),
+            ..Record::default()
+        };
+        let mut job = Job {
+            game,
+            keys,
+            wants,
+            session,
+            record,
+            stage: Stage::Done,
+            pending: None,
+            sent: false,
+            tries: 0,
+            hold_until_ms: 0,
+            renewed: false,
+            twitch_fetches: 0,
+            log: Vec::new(),
+        };
         job.stage = job.art_start();
         job
     }
@@ -282,16 +349,30 @@ impl Job {
         {
             self.answer(reply, now_ms);
         }
-        if !self.sent && self.session.token.as_ref().is_some_and(|t| t.until_ms <= now_ms) {
+        if !self.sent
+            && self
+                .session
+                .token
+                .as_ref()
+                .is_some_and(|t| t.until_ms <= now_ms)
+        {
             // Out of date: a new one first, and the request made with the old one made again.
             self.session.token = None;
-            if self.pending.as_ref().is_some_and(|r| r.service == Service::Igdb) {
+            if self
+                .pending
+                .as_ref()
+                .is_some_and(|r| r.service == Service::Igdb)
+            {
                 self.pending = None;
             }
         }
         loop {
             if self.stage == Stage::Done {
-                return Step::Done(Box::new(Finished { record: self.record.clone(), session: self.session.clone(), log: std::mem::take(&mut self.log) }));
+                return Step::Done(Box::new(Finished {
+                    record: self.record.clone(),
+                    session: self.session.clone(),
+                    log: std::mem::take(&mut self.log),
+                }));
             }
             if self.pending.is_none() {
                 match self.request() {
@@ -299,8 +380,14 @@ impl Job {
                     None => continue,
                 }
             }
-            let Some(request) = self.pending.clone() else { continue };
-            let wait = self.session.pace.wait_ms(request.service, now_ms).max(self.hold_until_ms.saturating_sub(now_ms));
+            let Some(request) = self.pending.clone() else {
+                continue;
+            };
+            let wait = self
+                .session
+                .pace
+                .wait_ms(request.service, now_ms)
+                .max(self.hold_until_ms.saturating_sub(now_ms));
             if wait > 0 {
                 return Step::Wait(wait);
             }
@@ -356,8 +443,14 @@ impl Job {
             Stage::ArtImage { game, at } => {
                 let kinds = self.wants.art();
                 let Some(kind) = kinds.get(at) else {
-                    let any = self.record.cover.is_some() || self.record.hero.is_some() || self.record.logo.is_some();
-                    self.record.art = if any { Outcome::Found } else { Outcome::NotFound };
+                    let any = self.record.cover.is_some()
+                        || self.record.hero.is_some()
+                        || self.record.logo.is_some();
+                    self.record.art = if any {
+                        Outcome::Found
+                    } else {
+                        Outcome::NotFound
+                    };
                     self.stage = self.info_start();
                     return None;
                 };
@@ -371,7 +464,10 @@ impl Job {
             info => {
                 let id = self.keys.igdb_client_id.trim().to_owned();
                 let Some(token) = self.session.token.clone() else {
-                    return Some(services::twitch_token(&id, self.keys.igdb_client_secret.trim()));
+                    return Some(services::twitch_token(
+                        &id,
+                        self.keys.igdb_client_secret.trim(),
+                    ));
                 };
                 Some(match info {
                     Stage::InfoBySteam(app) => services::igdb_external(&id, &token.value, app),
@@ -417,7 +513,10 @@ impl Job {
     }
 
     fn is_art(&self) -> bool {
-        matches!(self.stage, Stage::ArtBySteam(_) | Stage::ArtSearch | Stage::ArtImage { .. })
+        matches!(
+            self.stage,
+            Stage::ArtBySteam(_) | Stage::ArtSearch | Stage::ArtImage { .. }
+        )
     }
 
     fn moved_on(&mut self, stage: Stage) {
@@ -428,7 +527,9 @@ impl Job {
     }
 
     fn answer(&mut self, reply: Reply, now_ms: u64) {
-        let Some(request) = self.pending.clone() else { return };
+        let Some(request) = self.pending.clone() else {
+            return;
+        };
         let service = request.service;
         let name = match service {
             Service::SteamGridDb => "SteamGridDB",
@@ -439,11 +540,24 @@ impl Job {
         // Too many requests, a server error or no answer: the same request again, later.
         if reply.status == 429 || reply.status == 0 || reply.status >= 500 {
             self.tries += 1;
-            let pause = if reply.status == 429 { self.session.pace.too_many(service, now_ms, reply.retry_after, self.tries) } else { pace::backoff_ms(self.tries) };
+            let pause = if reply.status == 429 {
+                self.session
+                    .pace
+                    .too_many(service, now_ms, reply.retry_after, self.tries)
+            } else {
+                pace::backoff_ms(self.tries)
+            };
             self.hold_until_ms = now_ms.saturating_add(pause);
             if self.tries >= pace::TRIES {
-                let what = if reply.status == 0 { "no answer".to_owned() } else { format!("HTTP {}", reply.status) };
-                self.note(format!("{name}: {what} after {} tries for {:?}", self.tries, self.game.name));
+                let what = if reply.status == 0 {
+                    "no answer".to_owned()
+                } else {
+                    format!("HTTP {}", reply.status)
+                };
+                self.note(format!(
+                    "{name}: {what} after {} tries for {:?}",
+                    self.tries, self.game.name
+                ));
                 self.pending = None;
                 self.tries = 0;
                 self.fail_part();
@@ -486,7 +600,9 @@ impl Job {
                     // 400 and 403 are a wrong client ID or secret.
                     if matches!(status, 400 | 401 | 403) {
                         self.session.info_refused = true;
-                        self.note(format!("{name}: HTTP {status}, the IGDB client ID or secret was not accepted"));
+                        self.note(format!(
+                            "{name}: HTTP {status}, the IGDB client ID or secret was not accepted"
+                        ));
                     } else {
                         self.note(format!("{name}: HTTP {status}"));
                     }
@@ -509,7 +625,10 @@ impl Job {
             } else {
                 self.session.info_refused = true;
             }
-            self.note(format!("{name}: HTTP {}, the key was not accepted", reply.status));
+            self.note(format!(
+                "{name}: HTTP {}, the key was not accepted",
+                reply.status
+            ));
             self.pending = None;
             self.fail_part();
             return;
@@ -517,14 +636,20 @@ impl Job {
         let ok = (200..300).contains(&reply.status);
         let not_found = reply.status == 404;
         if !ok && !not_found {
-            self.note(format!("{name}: HTTP {} for {:?}", reply.status, self.game.name));
+            self.note(format!(
+                "{name}: HTTP {} for {:?}",
+                reply.status, self.game.name
+            ));
             self.pending = None;
             self.fail_part();
             return;
         }
         let body = if ok { reply.body.as_str() } else { "" };
         let unreadable = |job: &mut Job| {
-            job.note(format!("{name}: an answer that could not be read for {:?}", job.game.name));
+            job.note(format!(
+                "{name}: an answer that could not be read for {:?}",
+                job.game.name
+            ));
             job.pending = None;
             job.fail_part();
         };
@@ -534,11 +659,18 @@ impl Job {
                 // Not under that Steam id: by name.
                 None => self.moved_on(Stage::ArtSearch),
             },
-            Stage::ArtSearch => match if not_found { Some(Vec::new()) } else { services::sgdb_games(body) } {
+            Stage::ArtSearch => match if not_found {
+                Some(Vec::new())
+            } else {
+                services::sgdb_games(body)
+            } {
                 Some(games) => {
                     let names: Vec<&str> = games.iter().map(|(_, name)| name.as_str()).collect();
                     match names::best(&self.game.name, &names) {
-                        Some(at) => self.moved_on(Stage::ArtImage { game: games[at].0, at: 0 }),
+                        Some(at) => self.moved_on(Stage::ArtImage {
+                            game: games[at].0,
+                            at: 0,
+                        }),
                         None => {
                             self.record.art = Outcome::NotFound;
                             let next = self.info_start();
@@ -549,7 +681,11 @@ impl Job {
                 None => unreadable(self),
             },
             Stage::ArtImage { game, at } => {
-                let image = if not_found { Some(None) } else { services::sgdb_best_image(body) };
+                let image = if not_found {
+                    Some(None)
+                } else {
+                    services::sgdb_best_image(body)
+                };
                 match image {
                     Some(url) => {
                         match self.wants.art().get(at) {
@@ -563,18 +699,27 @@ impl Job {
                     None => unreadable(self),
                 }
             }
-            Stage::InfoBySteam(_) => match if not_found { Some(None) } else { services::igdb_external_game(body) } {
+            Stage::InfoBySteam(_) => match if not_found {
+                Some(None)
+            } else {
+                services::igdb_external_game(body)
+            } {
                 Some(Some(game)) => self.moved_on(Stage::InfoGame(game)),
                 Some(None) => self.moved_on(Stage::InfoSearch),
                 None => unreadable(self),
             },
-            Stage::InfoSearch | Stage::InfoGame(_) => match if not_found { Some(Vec::new()) } else { services::igdb_games(body) } {
+            Stage::InfoSearch | Stage::InfoGame(_) => match if not_found {
+                Some(Vec::new())
+            } else {
+                services::igdb_games(body)
+            } {
                 Some(games) => {
                     let by_id = matches!(self.stage, Stage::InfoGame(_));
                     let pick = if by_id {
                         (!games.is_empty()).then_some(0)
                     } else {
-                        let names: Vec<&str> = games.iter().map(|(_, facts)| facts.name.as_str()).collect();
+                        let names: Vec<&str> =
+                            games.iter().map(|(_, facts)| facts.name.as_str()).collect();
                         names::best(&self.game.name, &names)
                     };
                     match pick {

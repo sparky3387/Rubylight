@@ -30,7 +30,7 @@
 
 <fieldset class="access">
   <legend>{legend}</legend>
-  <div class="choices">
+  <div class="choices" class:quad={custom}>
     {#each choices as choice (choice.id)}
       <label class="choice" class:on={value === choice.id}>
         <input type="radio" {name} value={choice.id} checked={value === choice.id} onchange={() => onchange(choice.id)} />
@@ -48,7 +48,12 @@
 <style>
   .access { display: grid; gap: var(--space-2); margin: 0; padding: 0; border: 0; min-width: 0; }
   legend { padding: 0; margin-bottom: var(--space-2); font-weight: var(--weight-semibold); font-size: var(--text-sm); }
-  .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: var(--space-3); }
+  .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: var(--space-3); }
+  /* Four tier cards read cleanly as a balanced 2x2 grid on desktop instead of narrow tall columns. */
+  .choices.quad { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  @media (max-width: 680px) {
+    .choices.quad { grid-template-columns: minmax(0, 1fr); }
+  }
   .choice {
     position: relative;
     display: grid;
@@ -61,10 +66,12 @@
     background: var(--panel);
     box-shadow: var(--edge);
     cursor: pointer;
-    transition: border-color var(--duration-fast) var(--ease-standard), background-color var(--duration-fast) var(--ease-standard);
+    transition:
+      border-color var(--duration-fast) var(--ease-standard),
+      background-color var(--duration-fast) var(--ease-standard);
   }
-  .choice:hover { border-color: var(--line-strong); }
-  .choice.on { border-color: var(--accent); background: var(--accent-soft); }
+  .choice:hover { border-color: var(--line-strong); background: var(--sunken); }
+  .choice.on { border-color: var(--accent); background: var(--accent-soft); box-shadow: var(--ring-accent); }
   /* The radio is the whole card: it takes the click and the keys, the tick shows the choice. */
   .choice input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; opacity: 0; cursor: pointer; }
   .choice:has(input:focus-visible) { outline: var(--focus-width) solid var(--focus); outline-offset: var(--focus-offset); }

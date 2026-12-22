@@ -131,7 +131,9 @@ pub fn adopt(saved: &mut Defaults, current: &Defaults, owned: impl Fn(&str) -> b
     for (saved, current) in saved.iter_mut().zip(current) {
         if let Some(id) = current
             && !owned(id)
-            && saved.as_ref() != Some(id)
+            && !saved
+                .as_deref()
+                .is_some_and(|saved| saved.eq_ignore_ascii_case(id))
         {
             *saved = Some(id.clone());
             changed = true;
@@ -142,8 +144,9 @@ pub fn adopt(saved: &mut Defaults, current: &Defaults, owned: impl Fn(&str) -> b
 
 /// The roles to switch back when the stream ends, with the device for each:
 /// those on a host endpoint (`owned` includes the stream's sink) whose target
-/// is another device. A role the user moved to a device of their own during
-/// the stream is left there.
+/// is another device, and those whose current default vanished (the host
+/// endpoint is gone) while a target exists. A role the user moved to a
+/// device of their own during the stream is left there.
 pub fn switches(
     current: &Defaults,
     targets: &Defaults,
@@ -152,8 +155,13 @@ pub fn switches(
     (0..3)
         .filter_map(|index| {
             let target = targets[index].as_ref()?;
-            let now = current[index].as_deref()?;
-            (owned(now) && now != target).then(|| (index, target.clone()))
+            let restore = match current[index].as_deref() {
+                Some(now) => owned(now) && !now.eq_ignore_ascii_case(target),
+                // No current default: try the target, as
+                // [`MicrophoneDefaults::restore`] does.
+                None => true,
+            };
+            restore.then(|| (index, target.clone()))
         })
         .collect()
 }
@@ -360,7 +368,19 @@ mod tests {
     #[test]
     fn roles_on_a_users_device_are_left_alone() {
         let targets = ids([SPEAKERS, SPEAKERS, SPEAKERS]);
-        assert!(switches(&ids([HEADSET, SPEAKERS, ""]), &targets, owned).is_empty());
+        assert!(switches(&ids([HEADSET, SPEAKERS, HEADSET]), &targets, owned).is_empty());
+    }
+
+    #[test]
+    fn a_role_whose_current_default_vanished_is_restored_to_its_target() {
+        // The host endpoint disappeared mid-stream: roles with no current
+        // default but a target are switchable, roles with no target are not.
+        let targets = ids([SPEAKERS, "", SPEAKERS]);
+        assert_eq!(
+            switches(&ids(["", SINK, ""]), &targets, owned),
+            [(0, SPEAKERS.to_string()), (2, SPEAKERS.to_string())]
+        );
+        assert!(switches(&ids(["", "", ""]), &ids(["", "", ""]), owned).is_empty());
     }
 
     #[test]
@@ -378,5 +398,16 @@ mod tests {
             with_pending(current.clone(), Some(&pending), owned),
             current
         );
+    }
+
+    #[test]
+    fn switches_and_adopt_compare_endpoint_ids_case_insensitively() {
+        let upper = SPEAKERS.to_ascii_uppercase();
+        let mut saved = ids([&upper, &upper, &upper]);
+        let current = ids([SPEAKERS, SPEAKERS, SPEAKERS]);
+        assert!(!adopt(&mut saved, &current, owned));
+        let targets = ids([&upper, &upper, &upper]);
+        let own_upper = |id: &str| id.eq_ignore_ascii_case(SPEAKERS);
+        assert!(switches(&current, &targets, own_upper).is_empty());
     }
 }

@@ -160,16 +160,11 @@ fn request_through_relays_picks_most_telling_miss_and_respects_cancel() {
     // Pre-cancelled request stops before dialing any relay.
     cancel.store(true, Ordering::Release);
     let mut dialed = false;
-    let (cancelled, names) = request_through_relays(
-        &bundle,
-        &target,
-        &cancel,
-        &mut |_| {},
-        &mut |_, _, _| {
+    let (cancelled, names) =
+        request_through_relays(&bundle, &target, &cancel, &mut |_| {}, &mut |_, _, _| {
             dialed = true;
             Err(Failure::RelayOffline)
-        },
-    );
+        });
     assert_eq!(cancelled, Outcome::Cancelled);
     assert!(names.is_empty());
     assert!(!dialed);

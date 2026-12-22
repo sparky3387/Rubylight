@@ -13,6 +13,9 @@ import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 
+/**
+ * Scripted performance-overlay and host hardware-metric readings fed into {@link DemoGameActivity}.
+ */
 final class DemoMetrics {
     /** The bundled sample playing ("av1", "hevc" or "h264"); the overlay describes it. */
     static volatile String sample = "av1";

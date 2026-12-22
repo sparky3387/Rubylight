@@ -207,32 +207,36 @@ impl InviteUri {
     /// "Copy invite" copies, or a chat message containing the link), returning the URI slice.
     /// Scans past malformed prefix occurrences until a valid invite link is found.
     pub fn extract(text: &str) -> Option<&str> {
+        const STEM: &str = "rubylight://invite";
         let mut offset = 0;
+        let mut ws_end = 0;
         let mut fallback: Option<&str> = None;
         while offset < text.len() {
-            let slice = &text[offset..];
-            let rel = match (slice.find(PREFIX), slice.find(SHELL_PREFIX)) {
-                (Some(a), Some(b)) => a.min(b),
-                (Some(a), None) => a,
-                (None, Some(b)) => b,
-                (None, None) => break,
+            let Some(rel) = text[offset..].find(STEM) else {
+                break;
             };
             let start = offset + rel;
             let rest = &text[start..];
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            let token = rest[..end].trim_end_matches(|c| {
-                matches!(
-                    c,
-                    '>' | '"' | '\'' | ')' | ']' | '}' | '.' | ',' | ';' | '`' | '*' | '!'
-                )
-            });
-            if Self::parse(token).is_some() {
-                return Some(token);
+            if rest.starts_with(PREFIX) || rest.starts_with(SHELL_PREFIX) {
+                if ws_end <= start {
+                    ws_end = rest
+                        .find(char::is_whitespace)
+                        .map_or(text.len(), |w| start + w);
+                }
+                let token = text[start..ws_end].trim_end_matches(|c| {
+                    matches!(
+                        c,
+                        '>' | '"' | '\'' | ')' | ']' | '}' | '.' | ',' | ';' | '`' | '*' | '!'
+                    )
+                });
+                if Self::parse(token).is_some() {
+                    return Some(token);
+                }
+                if fallback.is_none() && Self::is_link(token) {
+                    fallback = Some(token);
+                }
             }
-            if fallback.is_none() && Self::is_link(token) {
-                fallback = Some(token);
-            }
-            offset = start + 1;
+            offset = start + STEM.len();
         }
         fallback
     }
@@ -482,5 +486,16 @@ mod tests {
         assert_eq!(named.shown_name(), "Livingroom PC");
         assert!(!invite().expired(1_799_999_999));
         assert!(invite().expired(1_800_000_000));
+    }
+
+    #[test]
+    fn extract_runs_linearly_on_many_malformed_prefixes() {
+        let valid = invite().to_uri();
+        let mut hostile = "rubylight://invite#bad ".repeat(5_000);
+        hostile.push_str(&valid);
+        assert_eq!(InviteUri::extract(&hostile), Some(valid.as_str()));
+
+        let no_ws = "rubylight://invite#".repeat(5_000);
+        assert!(InviteUri::extract(&no_ws).is_some());
     }
 }

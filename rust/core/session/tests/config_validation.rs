@@ -19,6 +19,59 @@ fn change(config: &mut Config, key: &str, value: &str) -> Result<()> {
 }
 
 #[test]
+fn encoder_settings_validate_saves_and_overrides_with_the_same_bounds() {
+    let mut config = Config::default();
+    for (key, valid, invalid) in [
+        ("amd_rc", "hqvbr", "vbr"),
+        ("amd_coder", "vlc", "vlc2"),
+        ("amd_peak_bitrate_ratio", "1.25", "0.9"),
+        ("amd_vbv_buffer_frames", "0.75", "NaN"),
+        ("amd_max_frame_size", "3", "8.5"),
+        ("amd_qvbr_quality_level", "51", "52"),
+        ("amd_ltr_frames", "0", "5"),
+        ("amd_preanalysis", "enabled", "sometimes"),
+        ("amd_vbaq", "auto", "default"),
+        ("amd_split_frame", "off", "force"),
+        ("amd_av1_latency_mode", "lowest", "low"),
+        ("nvenc_rate_control", "vbr", "qvbr"),
+        ("nvenc_target_quality", "63", "64"),
+        ("nvenc_peak_bitrate_ratio", "1.25", "1.75"),
+        ("nvenc_twopass", "full_res", "full"),
+        ("nvenc_split_encode", "forced", "force"),
+        ("nvenc_min_qp_av1", "255", "256"),
+        ("nvenc_min_qp_h264", "51", "52"),
+        ("nvenc_min_qp_hevc", "0", "-1"),
+        ("nvenc_vbv_increase", "400", "401"),
+    ] {
+        change(&mut config, key, valid).unwrap();
+        let error = change(&mut config, key, invalid).unwrap_err();
+        assert!(error.to_string().contains(key), "{error}");
+        assert_eq!(config.get(key, ""), valid);
+        for (value, ok) in [(valid, true), (invalid, false)] {
+            let layer = serde_json::json!({(key): value});
+            assert_eq!(
+                device_overrides::check_config_overrides(&layer, true).is_ok(),
+                ok,
+                "{layer}"
+            );
+        }
+    }
+    for (key, valid) in [
+        ("amd_av1_tiles", "4"),
+        ("nvenc_latency_over_power", "false"),
+        ("nvidia_virtual_display_vsync", "true"),
+    ] {
+        change(&mut config, key, valid).unwrap();
+        assert!(
+            device_overrides::check_config_overrides(&serde_json::json!({(key): valid}), true)
+                .is_err()
+        );
+    }
+    assert!(change(&mut config, "amd_av1_tiles", "3").is_err());
+    assert_eq!(Config::parse(&config.text()).unwrap().values, config.values);
+}
+
+#[test]
 fn audio_haptics_settings_are_checked_on_save_and_override_per_device() {
     let mut config = Config::default();
     for (key, value) in [(ENABLED, "true"), (STRENGTH, "0"), (STRENGTH, "200")] {
@@ -148,6 +201,35 @@ fn a_device_couch_menu_override_beats_the_host_and_a_bad_one_is_refused() {
     assert!(layer(&mut config, "couch_menu_corner_hold_ms", 100.into()).is_err());
     assert_eq!(config.get("couch_menu_controller_chord", ""), "select");
     assert!(!config.values.contains_key("couch_menu_corner_hold_ms"));
+}
+
+#[test]
+fn guide_button_chord_is_validated_on_save_and_overridable() {
+    assert!(override_allowed("guide_button_chord"));
+    let mut config = Config::default();
+    for valid in [
+        "back",
+        "select",
+        "lb+rb+start+select",
+        "start+select",
+        "r4",
+        "",
+    ] {
+        change(&mut config, "guide_button_chord", valid).unwrap();
+    }
+    for (bad, needle) in [
+        ("guide", "cannot trigger Guide"),
+        ("lb+guide", "cannot trigger Guide"),
+        ("lb+", "empty button name"),
+        ("lt+rt", "unknown button"),
+        ("nonsense", "unknown button"),
+    ] {
+        let error = change(&mut config, "guide_button_chord", bad)
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("guide_button_chord"), "{bad}: {error}");
+        assert!(error.contains(needle), "{bad}: {error}");
+    }
 }
 
 #[test]
@@ -367,12 +449,24 @@ fn stream_preset_saves_only_a_preset_name_and_clears_with_null() {
 }
 
 #[test]
-fn background_mode_saves_only_nucleus_and_earlier_modes_become_it() {
+fn background_mode_saves_explicit_helper_and_migrates_retired_modes_to_workstation() {
     let mut config = Config::default();
-    // A client or an old console sending an earlier mode saves nucleus.
-    for value in ["auto", "child_session", "virtual_display", "nucleus", ""] {
+    // A retired selection never opts the owner into the helper.
+    for value in [
+        "auto",
+        "child_session",
+        "virtual_display",
+        "workstation",
+        "nucleus",
+        "coop_helper",
+        "",
+    ] {
         change(&mut config, "background_mode", value).unwrap();
-        let saved = if value.is_empty() { "" } else { "nucleus" };
+        let saved = if matches!(value, "" | "coop_helper") {
+            value
+        } else {
+            "workstation"
+        };
         assert_eq!(config.get("background_mode", ""), saved, "{value}");
     }
     let error = format!(
@@ -380,9 +474,7 @@ fn background_mode_saves_only_nucleus_and_earlier_modes_become_it() {
         change(&mut config, "background_mode", "rdp").unwrap_err()
     );
     assert!(
-        error.contains(
-            "background_mode = rdp is not a mode: the co-op helper is the only background mode (nucleus)"
-        ),
+        error.contains("background_mode = rdp is not a mode"),
         "{error}"
     );
     assert_eq!(config.get("background_mode", ""), "");

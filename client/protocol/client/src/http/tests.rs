@@ -44,9 +44,7 @@ fn a_detached_client_still_reaches_the_host_after_a_cancel() {
         let mut request = [0u8; 4096];
         let _ = socket.read(&mut request);
         socket
-            .write_all(
-                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-            )
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             .unwrap();
     });
     let identity = Arc::new(identity::tests::fixture());

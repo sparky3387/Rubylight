@@ -42,6 +42,23 @@ fn the_fec_and_audio_share_of_the_client_bitrate_is_not_a_warning() {
 }
 
 #[test]
+fn fec_percentage_clamps_at_eighty_instead_of_dropping_to_zero() {
+    // A hand-edited file above the host-wide 80% limit (saves refuse it)
+    // streams at 80, the share the budget and the packetizer both read.
+    for (text, expected) in [
+        ("fec_percentage=20", 20u8),
+        ("fec_percentage=80", 80),
+        ("fec_percentage=100", 80),
+        ("fec_percentage=-5", 0),
+    ] {
+        let config = Config::parse(text).unwrap();
+        let mut stream = Negotiated::default();
+        apply(&mut stream, 0, &config);
+        assert_eq!(stream.launch_fec, expected, "{text}");
+    }
+}
+
+#[test]
 fn bitrate_clamps_are_reported_with_requested_and_applied_values() {
     let warnings = crate::TestWarnings::default();
     let config = Config::parse("max_bitrate=25000\n").unwrap();
@@ -389,10 +406,10 @@ fn configured_wire_budget_deducts_fec_and_audio_after_the_ceiling() {
     apply(&mut stream, 59940, &Config::default());
     // The stream keeps its request's rate; see a_stream_runs_at_the_rate_its_request_asks_for.
     assert_eq!(stream.fps_millihz(), 120_000);
-    assert_eq!(stream.bitrate_kbps, 14924);
+    assert_eq!(stream.bitrate_kbps, 15244);
     let config = Config::parse("max_bitrate=15000\n").unwrap();
     apply(&mut stream, 59940, &config);
-    assert_eq!(stream.bitrate_kbps, 10924);
+    assert_eq!(stream.bitrate_kbps, 11244);
     let mut legacy = Negotiated {
         bitrate_kbps: 20000,
         ..Default::default()
@@ -411,8 +428,8 @@ fn configured_wire_budget_deducts_fec_and_audio_after_the_ceiling() {
     };
     apply(&mut pyro, 120000, &Config::default());
     // Audio with its 50% parity and control, without generic 20% FEC, as
-    // Vibeshine takes them off a PyroWave total: 192 * 3 / 2 + 500.
-    assert_eq!(pyro.bitrate_kbps, 799212);
+    // Vibeshine takes them off a PyroWave total: 96 * 3 / 2 + 500.
+    assert_eq!(pyro.bitrate_kbps, 799356);
 }
 
 #[test]
@@ -508,7 +525,7 @@ fn a_stream_runs_at_the_rate_its_request_asks_for() {
         let mut stream = artemis_announce(request);
         apply(&mut stream, 60_000, &limited);
         assert_eq!(stream.fps_millihz(), 60_000, "request {request}");
-        assert_eq!(stream.bitrate_kbps, 31_308);
+        assert_eq!(stream.bitrate_kbps, 31_404);
     }
     let mut stream = artemis_announce(120);
     apply(&mut stream, 0, &limited);
@@ -524,6 +541,27 @@ fn a_stream_runs_at_the_rate_its_request_asks_for() {
     let mut explicit = Negotiated::from_sdp(b"a=x-nv-video[0].maxFPS:59940\n").unwrap();
     apply(&mut explicit, 60_000, &Config::default());
     assert_eq!(explicit.fps_millihz(), 59_940);
+    // Even with `limit_framerate=true`, RTSP fractional refinement of the integer
+    // launch rate (e.g. 60 -> 59.94, 120 -> 119.88) is preserved while genuine
+    // rate jumps (e.g. 60 -> 119.88) are still clamped to the launch rate.
+    for (launch, sdp_x100, expected) in [
+        (60_000, 5994, 59_940),
+        (120_000, 11988, 119_880),
+        (24_000, 2398, 23_980),
+        (60_000, 11988, 60_000),
+    ] {
+        let sdp = format!(
+            "a=x-nv-video[0].maxFPS:{}\na=x-nv-video[0].clientRefreshRateX100:{sdp_x100}\n",
+            (sdp_x100 + 50) / 100
+        );
+        let mut refined = Negotiated::from_sdp(sdp.as_bytes()).unwrap();
+        apply(&mut refined, launch, &limited);
+        assert_eq!(
+            refined.fps_millihz(),
+            expected,
+            "launch {launch}, clientRefreshRateX100 {sdp_x100}"
+        );
+    }
 }
 
 #[test]
@@ -553,7 +591,7 @@ fn a_warp_stream_request_keeps_the_clients_bitrate() {
     let config = Config::default();
     let mut plain = artemis_announce(60);
     apply(&mut plain, 60_000, &config);
-    assert_eq!(plain.bitrate_kbps, 31_308);
+    assert_eq!(plain.bitrate_kbps, 31_404);
     for warp in [2, 4] {
         let mut warped = artemis_announce(60 * warp);
         let uncapped = uncapped_bitrate_kbps(&warped, 60_000, &config);
@@ -568,7 +606,7 @@ fn a_warp_stream_request_keeps_the_clients_bitrate() {
         60_000,
         &Config::parse("max_bitrate=30000\n").unwrap(),
     );
-    assert_eq!(capped.bitrate_kbps, 23_308);
+    assert_eq!(capped.bitrate_kbps, 23_404);
 }
 #[derive(Debug)]
 struct ClientPort {
@@ -1076,5 +1114,896 @@ fn fixed_grid_unsmooth_and_out_of_window_captures_do_not_corrupt_cadence() {
         sim.steady_age_p50_ms < 2.0,
         "59.94 Hz: p50 {:.2} ms",
         sim.steady_age_p50_ms
+    );
+}
+
+#[test]
+fn share_breakdown_uses_negotiated_audio_kbps_for_pcm_dolby_and_hq_opus() {
+    use rubylight_protocol::audio_ext::{CODEC_AC3, CODEC_EAC3, CODEC_OPUS, CODEC_PCM};
+
+    let wire_kbps = 100_000u32;
+    let cases = [
+        (
+            "5.1 24-bit 96 kHz PCM",
+            CODEC_PCM,
+            6u8,
+            false,
+            96_000u32,
+            24u8,
+        ),
+        ("AC-3 5.1", CODEC_AC3, 6, false, 0, 0),
+        ("E-AC-3", CODEC_EAC3, 6, false, 0, 0),
+        ("7.1.4 HQ Opus", CODEC_OPUS, 12, true, 0, 0),
+    ];
+    for (label, codec, channels, quality, pcm_hz, pcm_bits) in cases {
+        let mut stream = artemis_announce(60);
+        stream.configured_bitrate_kbps = wire_kbps;
+        stream.audio_codec = codec;
+        stream.audio_channels = channels;
+        stream.audio_quality = quality;
+        stream.audio_pcm_rate_hz = pcm_hz;
+        stream.audio_pcm_bits = pcm_bits;
+
+        let expected_audio = crate::audio_passthrough::negotiated_audio_kbps(&stream);
+        apply(&mut stream, wire_kbps, &Config::default());
+        let explained = explain_bitrate(&stream, &Config::default(), wire_kbps);
+        assert_eq!(
+            explained.audio_reserved_kbps, expected_audio,
+            "{label}: explain_bitrate audio_reserved_kbps mismatch"
+        );
+
+        let mut pw = artemis_announce(60);
+        pw.configured_bitrate_kbps = wire_kbps;
+        pw.codec = 3;
+        pw.audio_codec = codec;
+        pw.audio_channels = channels;
+        pw.audio_quality = quality;
+        pw.audio_pcm_rate_hz = pcm_hz;
+        pw.audio_pcm_bits = pcm_bits;
+        let pw_explained = explain_bitrate(&pw, &Config::default(), wire_kbps);
+        assert_eq!(
+            pw_explained.audio_reserved_kbps,
+            (expected_audio * 3).div_ceil(2),
+            "{label} (PyroWave 1.5x): audio_reserved_kbps mismatch"
+        );
+    }
+}
+
+#[test]
+fn fixed_grid_repeat_grace_eliminates_59_997_fps_idd_push_slot_stealing() {
+    // Reproduces Issue #144 (7.9.7 regression after commit d845433f8d):
+    // A 59.997 FPS game (`16.6675 ms` nominal) pushed via `idd-push` with render + publish
+    // jitter on a 60.000 Hz Fixed Grid (`limit_static_rate = false`). Without bounded repeat
+    // grace, a frame arriving 0.1–2.0 ms past `cadence.deadline()` loses its slot to an
+    // immediate static repeat and is held ~16 ms or superseded by the next capture.
+    const STREAM_PERIOD_NS: u64 = 16_666_667;
+    const SOURCE_PERIOD_NS: u64 = 16_667_500; // 59.997 FPS
+    const FRAMES: usize = 1_500; // 25 s
+    const WARMUP: usize = 120;
+
+    struct ResultMetrics {
+        repeats: usize,
+        skipped: usize,
+        steady_fps: f64,
+        slot_min_ns: u64,
+        slot_max_ns: u64,
+        interval_p95_err_ns: u64,
+    }
+
+    let make_idd_frames = |seed: u64| -> Vec<(u64, u64)> {
+        let mut out = Vec::with_capacity(FRAMES);
+        let mut prev_pub = 0u64;
+        for i in 0..FRAMES {
+            // Render/RTSS wobble in [-1.1 ms, +1.1 ms] plus IDD-push publish delay 0.2..1.4 ms.
+            let wobble = ((noise(i, seed) - 0.5) * 2_200_000.0).round() as i64;
+            let captured = ((i as i64) * (SOURCE_PERIOD_NS as i64) + wobble).max(0) as u64;
+            let push_delay = (200_000.0 + noise(i, seed + 1) * 1_200_000.0).round() as u64;
+            let published = (captured + push_delay).max(prev_pub + 1_000);
+            prev_pub = published;
+            out.push((captured, published));
+        }
+        out
+    };
+
+    let simulate = |frames: &[(u64, u64)],
+                    start_offset_ns: u64,
+                    phase_lock_period: Option<Duration>,
+                    with_grace: bool|
+     -> ResultMetrics {
+        let origin = Instant::now();
+        let period = Duration::from_nanos(STREAM_PERIOD_NS);
+        let wake_delay = Duration::from_micros(150);
+        let mut cadence =
+            Cadence::new(origin + Duration::from_nanos(start_offset_ns), period, true);
+        let mut freshness = crate::capture_policy::Freshness::default();
+        let mut pub_idx = 0usize;
+        let mut last_claimed: Option<usize> = None;
+        let mut repeats = 0usize;
+        let mut skipped = 0usize;
+        let mut steady_slots = Vec::new();
+        let mut steady_submits = Vec::new();
+
+        for tick in 0..(FRAMES - 20) {
+            let due = cadence.deadline();
+            let mut now = due + wake_delay;
+            let advance_captures =
+                |up_to: Instant,
+                 pub_idx: &mut usize,
+                 freshness: &mut crate::capture_policy::Freshness| {
+                    let up_to_ns = up_to.saturating_duration_since(origin).as_nanos() as u64;
+                    while *pub_idx < frames.len() && frames[*pub_idx].1 <= up_to_ns {
+                        let (cap, pub_at) = frames[*pub_idx];
+                        freshness.observe_capture(cap, pub_at.saturating_sub(cap), None, true);
+                        *pub_idx += 1;
+                    }
+                };
+            advance_captures(now, &mut pub_idx, &mut freshness);
+            if pub_idx == 0 {
+                cadence.submitted(now);
+                continue;
+            }
+            let mut cur_idx = pub_idx - 1;
+            let mut fresh = last_claimed != Some(cur_idx);
+
+            if !fresh && with_grace {
+                let presented = origin + Duration::from_nanos(frames[cur_idx].0);
+                let source_interval = freshness
+                    .picture_interval()
+                    .or_else(|| freshness.median_interval())
+                    .map(Duration::from_nanos);
+                let grace_cap = cadence.repeat_deadline(presented, source_interval);
+                if now < grace_cap {
+                    // Simulate `Latest::wait_if_current_or`: wake the microsecond the next
+                    // capture publishes if it arrives before `grace_cap`, otherwise time out.
+                    let next_pub = frames
+                        .get(pub_idx)
+                        .map(|&(_, p)| origin + Duration::from_nanos(p));
+                    if let Some(arrived) = next_pub.filter(|&t| t <= grace_cap) {
+                        now = arrived;
+                        advance_captures(now, &mut pub_idx, &mut freshness);
+                        cur_idx = pub_idx - 1;
+                        fresh = last_claimed != Some(cur_idx);
+                    } else {
+                        now = grace_cap;
+                    }
+                }
+            }
+
+            if tick >= WARMUP {
+                steady_slots.push(due);
+                steady_submits.push(now);
+                if fresh {
+                    if let Some(prev) = last_claimed {
+                        skipped += cur_idx.saturating_sub(prev + 1);
+                    }
+                } else {
+                    repeats += 1;
+                }
+            }
+            last_claimed = Some(cur_idx);
+
+            match phase_lock_period {
+                Some(client_period) => cadence.submitted_after(now, client_period),
+                None if fresh => {
+                    let ready = origin + Duration::from_nanos(frames[cur_idx].1);
+                    cadence.submitted_captured(now, ready);
+                }
+                None => cadence.submitted(now),
+            }
+        }
+
+        let span = steady_slots
+            .last()
+            .unwrap()
+            .duration_since(*steady_slots.first().unwrap())
+            .as_secs_f64();
+        let steady_fps = (steady_slots.len() - 1) as f64 / span;
+        let slot_min_ns = steady_slots
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]).as_nanos() as u64)
+            .min()
+            .unwrap();
+        let slot_max_ns = steady_slots
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]).as_nanos() as u64)
+            .max()
+            .unwrap();
+        let mut interval_errs: Vec<u64> = steady_submits
+            .windows(2)
+            .map(|w| {
+                let dt = w[1].duration_since(w[0]).as_nanos() as u64;
+                dt.abs_diff(STREAM_PERIOD_NS)
+            })
+            .collect();
+        interval_errs.sort_unstable();
+        let interval_p95_err_ns = interval_errs[interval_errs.len() * 95 / 100];
+
+        ResultMetrics {
+            repeats,
+            skipped,
+            steady_fps,
+            slot_min_ns,
+            slot_max_ns,
+            interval_p95_err_ns,
+        }
+    };
+
+    let frames = make_idd_frames(144);
+    let max_step_ns = STREAM_PERIOD_NS / 16;
+
+    // Phase Lock OFF: starting right on the cliff (`0.9 ms` offset) where jitter lands both
+    // sides of the deadline; grace catches late arrivals so GridPhase aligns cleanly with
+    // dramatically fewer repeats & skipped frames and tight interval regularity.
+    for start_offset_ns in [500_000_u64, 900_000, 8_000_000] {
+        let without = simulate(&frames, start_offset_ns, None, false);
+        let with = simulate(&frames, start_offset_ns, None, true);
+        assert!(
+            with.repeats <= without.repeats && with.repeats <= 2,
+            "PL off offset={start_offset_ns}: with={} repeats vs without={} repeats",
+            with.repeats,
+            without.repeats
+        );
+        assert!(
+            with.skipped <= without.skipped && with.skipped <= 2,
+            "PL off offset={start_offset_ns}: with={} skipped vs without={} skipped",
+            with.skipped,
+            without.skipped
+        );
+        assert!(
+            (with.steady_fps - 60.0).abs() < 0.05,
+            "PL off offset={start_offset_ns}: fps {:.3}",
+            with.steady_fps
+        );
+        assert!(
+            with.slot_min_ns >= STREAM_PERIOD_NS - max_step_ns
+                && with.slot_max_ns <= STREAM_PERIOD_NS + max_step_ns,
+            "PL off offset={start_offset_ns}: slot range {}..{}",
+            with.slot_min_ns,
+            with.slot_max_ns
+        );
+        assert!(
+            with.interval_p95_err_ns < 2_500_000,
+            "PL off offset={start_offset_ns}: p95 interval err {} us",
+            with.interval_p95_err_ns / 1_000
+        );
+    }
+
+    // Phase Lock ON (60.000 Hz fixed client latch): starting right in the cliff zone (`700 us`
+    // offset) where 59.997 FPS + jitter crosses the fixed deadline. Without grace, slot
+    // stealing triggers dozens of repeat+skip pairs; with grace anchored to the original Grid
+    // deadline, repeats and skips drop sharply while the Grid phase stays locked to exact
+    // `STREAM_PERIOD_NS` slots.
+    let pl_period = Duration::from_nanos(STREAM_PERIOD_NS);
+    let without_pl = simulate(&frames, 700_000, Some(pl_period), false);
+    let with_pl = simulate(&frames, 700_000, Some(pl_period), true);
+    assert!(
+        without_pl.repeats > 50 && without_pl.skipped > 50,
+        "expected cliff-zone thrashing without grace: repeats={} skipped={}",
+        without_pl.repeats,
+        without_pl.skipped
+    );
+    assert!(
+        with_pl.repeats <= 2 && with_pl.skipped <= 2,
+        "PL on with grace should eliminate cliff thrashing: with=(repeats={}, skipped={}) vs without=(repeats={}, skipped={})",
+        with_pl.repeats,
+        with_pl.skipped,
+        without_pl.repeats,
+        without_pl.skipped
+    );
+    assert_eq!(with_pl.slot_min_ns, STREAM_PERIOD_NS);
+    assert_eq!(with_pl.slot_max_ns, STREAM_PERIOD_NS);
+    assert!((with_pl.steady_fps - 60.0).abs() < 0.02);
+    assert!(
+        with_pl.interval_p95_err_ns < 2_500_000,
+        "PL on p95 interval err {} us",
+        with_pl.interval_p95_err_ns / 1_000
+    );
+}
+
+#[test]
+fn fixed_grid_phase_lock_stands_aside_for_59_997_fps_capped_source_and_aligns_cleanly() {
+    use crate::capture_policy::Freshness;
+    use crate::phase_sync::PhaseSync;
+    use rubylight_protocol::phase_lock::{PhaseLock, Report, SlackWindow};
+
+    const STREAM_PERIOD_NS: u64 = 16_666_667; // 60.000 Hz Fixed Grid
+    const CLIENT_PERIOD_NS: u64 = 16_661_111; // 60.020 Hz client refresh (drifts ~0.39 ms/s)
+    const SOURCE_PERIOD_NS: u64 = 16_667_500; // 59.997 FPS RTSS cap
+    const FRAMES: usize = 1_500; // 25 s
+    const WARMUP: usize = 150;
+
+    let mut frames = Vec::with_capacity(FRAMES);
+    let mut prev_pub = 0u64;
+    for i in 0..FRAMES {
+        let wobble = ((noise(i, 314) - 0.5) * 2_200_000.0).round() as i64;
+        let captured = ((i as i64) * (SOURCE_PERIOD_NS as i64) + wobble).max(0) as u64;
+        let push_delay = (200_000.0 + noise(i, 315) * 1_200_000.0).round() as u64;
+        let published = (captured + push_delay).max(prev_pub + 1_000);
+        prev_pub = published;
+        frames.push((captured, published));
+    }
+
+    struct SimOut {
+        stood_aside: bool,
+        steady_repeats: usize,
+        steady_skipped: usize,
+        steady_fps: f64,
+        steady_age_p50_ms: f64,
+        steady_age_p95_ms: f64,
+        all_min_slot_ns: u64,
+        all_max_slot_ns: u64,
+    }
+
+    let run = |start_offset_ns: u64, source_aware: bool| -> SimOut {
+        let origin = Instant::now();
+        let period = Duration::from_nanos(STREAM_PERIOD_NS);
+        let wake_delay = Duration::from_micros(150);
+        let encode_net_ns = 4_000_000i64;
+        let client_phase_ns = 3_000_000i64;
+
+        let mut cadence =
+            Cadence::new(origin + Duration::from_nanos(start_offset_ns), period, true);
+        let mut pacer = Pacer::new(origin, period);
+        let mut freshness = Freshness::default();
+        let mut sync = PhaseSync::default();
+        let mut window = SlackWindow::default();
+        let mut phase_locked = true;
+        let mut grid_period = period;
+
+        // Start with Phase Lock already locked (as if arriving from a static desktop).
+        sync.on_payload(
+            origin,
+            &Report {
+                frames: 30,
+                period_ns: CLIENT_PERIOD_NS as u32,
+                lead_ns: PhaseLock::DEFAULT_MARGIN_NS as i32,
+                spread_ns: 200_000,
+            }
+            .encode(),
+        );
+        pacer.observe_grid_slot(cadence.deadline(), grid_period);
+
+        let mut pub_idx = 0usize;
+        let mut last_claimed: Option<usize> = None;
+        let mut last_report_ns = 0u64;
+        let mut all_slots = Vec::with_capacity(FRAMES);
+        let mut steady_slots = Vec::new();
+        let mut steady_ages = Vec::new();
+        let mut steady_repeats = 0usize;
+        let mut steady_skipped = 0usize;
+        let mut stood_aside = false;
+
+        let advance_captures = |up_to: Instant, pub_idx: &mut usize, freshness: &mut Freshness| {
+            let up_to_ns = up_to.saturating_duration_since(origin).as_nanos() as u64;
+            while *pub_idx < frames.len() && frames[*pub_idx].1 <= up_to_ns {
+                let (cap, pub_at) = frames[*pub_idx];
+                freshness.observe_capture(cap, pub_at.saturating_sub(cap), None, true);
+                *pub_idx += 1;
+            }
+        };
+
+        for tick in 0..(FRAMES - 20) {
+            let due = cadence.deadline();
+            all_slots.push(due);
+            let mut now = due + wake_delay;
+            advance_captures(now, &mut pub_idx, &mut freshness);
+            if pub_idx == 0 {
+                cadence.submitted(now);
+                pacer.observe_grid_slot(cadence.deadline(), grid_period);
+                continue;
+            }
+            let mut cur_idx = pub_idx - 1;
+            let mut fresh = last_claimed != Some(cur_idx);
+
+            if !fresh {
+                let presented = origin + Duration::from_nanos(frames[cur_idx].0);
+                let interval = freshness
+                    .picture_interval()
+                    .or_else(|| freshness.median_interval())
+                    .map(Duration::from_nanos);
+                if let Some(grace_cap) = pacer.grid_repeat_deadline(presented, interval)
+                    && now < grace_cap
+                {
+                    let next_pub = frames
+                        .get(pub_idx)
+                        .map(|&(_, p)| origin + Duration::from_nanos(p));
+                    if let Some(arrived) = next_pub.filter(|&t| t <= grace_cap) {
+                        now = arrived;
+                        advance_captures(now, &mut pub_idx, &mut freshness);
+                        cur_idx = pub_idx - 1;
+                        fresh = last_claimed != Some(cur_idx);
+                    } else {
+                        now = grace_cap;
+                    }
+                }
+            }
+
+            if tick >= WARMUP {
+                steady_slots.push(due);
+                if fresh {
+                    if let Some(prev) = last_claimed {
+                        steady_skipped += cur_idx.saturating_sub(prev + 1);
+                    }
+                    let cap_at = origin + Duration::from_nanos(frames[cur_idx].0);
+                    steady_ages.push(now.saturating_duration_since(cap_at).as_secs_f64() * 1000.0);
+                } else {
+                    steady_repeats += 1;
+                }
+            }
+            last_claimed = Some(cur_idx);
+
+            // Simulate client receiving the encoded frame and sending 0x5530 reports every 500 ms.
+            let ready_at_client_ns =
+                now.saturating_duration_since(origin).as_nanos() as i64 + encode_net_ns;
+            let slack = (CLIENT_PERIOD_NS as i64
+                - (ready_at_client_ns - client_phase_ns).rem_euclid(CLIENT_PERIOD_NS as i64))
+            .rem_euclid(CLIENT_PERIOD_NS as i64);
+            window.push(slack, CLIENT_PERIOD_NS as i64);
+            let now_ns = now.saturating_duration_since(origin).as_nanos() as u64;
+            if now_ns.saturating_sub(last_report_ns) >= 500_000_000
+                && let Some(rep) = window.report_over(10, (now_ns - last_report_ns) as i64)
+            {
+                sync.on_payload(now, &rep.encode());
+                last_report_ns = now_ns;
+            }
+
+            // Mirror `admission.rs::advance_pacing` for Fixed Grid.
+            if source_aware {
+                if fresh {
+                    let (pic, mean) = PhaseSync::grid_source_cadence(
+                        freshness.picture_interval().map(Duration::from_nanos),
+                        freshness.picture_mean_interval().map(Duration::from_nanos),
+                        freshness.median_interval().map(Duration::from_nanos),
+                        freshness.mean_interval().map(Duration::from_nanos),
+                    );
+                    sync.set_grid_source(pic, mean, period);
+                }
+            } else {
+                sync.set_source(None, None, period);
+            }
+            stood_aside |= sync.standing_aside();
+
+            match sync.interval(now, period) {
+                Some(interval) => {
+                    cadence.submitted_after(now, interval);
+                    phase_locked = true;
+                    grid_period = interval;
+                }
+                None => {
+                    if fresh {
+                        let ready = origin + Duration::from_nanos(frames[cur_idx].1);
+                        cadence.submitted_captured(now, ready);
+                    } else {
+                        cadence.submitted(now);
+                    }
+                    if std::mem::take(&mut phase_locked) {
+                        grid_period = period;
+                    }
+                }
+            }
+            pacer.observe_grid_slot(cadence.deadline(), grid_period);
+        }
+
+        steady_ages.sort_by(f64::total_cmp);
+        let span = steady_slots
+            .last()
+            .unwrap()
+            .duration_since(*steady_slots.first().unwrap())
+            .as_secs_f64();
+        let steady_fps = (steady_slots.len() - 1) as f64 / span;
+        let all_min_slot_ns = all_slots
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]).as_nanos() as u64)
+            .min()
+            .unwrap();
+        let all_max_slot_ns = all_slots
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]).as_nanos() as u64)
+            .max()
+            .unwrap();
+
+        SimOut {
+            stood_aside,
+            steady_repeats,
+            steady_skipped,
+            steady_fps,
+            steady_age_p50_ms: steady_ages[steady_ages.len() / 2],
+            steady_age_p95_ms: steady_ages[steady_ages.len() * 95 / 100],
+            all_min_slot_ns,
+            all_max_slot_ns,
+        }
+    };
+
+    let max_step_ns = STREAM_PERIOD_NS / 16;
+    for start_offset_ns in [500_000u64, 900_000, 8_000_000, 15_000_000] {
+        let aware = run(start_offset_ns, true);
+        assert!(aware.stood_aside, "offset={start_offset_ns}");
+        assert!(
+            aware.steady_repeats <= 1 && aware.steady_skipped <= 1,
+            "offset={start_offset_ns}: repeats={} skipped={}",
+            aware.steady_repeats,
+            aware.steady_skipped
+        );
+        assert!(
+            (aware.steady_fps - 60.0).abs() < 0.05,
+            "offset={start_offset_ns}: steady_fps={:.3}",
+            aware.steady_fps
+        );
+        assert!(
+            aware.steady_age_p50_ms < 3.5,
+            "offset={start_offset_ns}: p50 age {:.2} ms",
+            aware.steady_age_p50_ms
+        );
+        assert!(
+            aware.all_min_slot_ns >= STREAM_PERIOD_NS - max_step_ns
+                && aware.all_max_slot_ns <= STREAM_PERIOD_NS + max_step_ns,
+            "offset={start_offset_ns}: transition burst/drop slot range {}..{} ns",
+            aware.all_min_slot_ns,
+            aware.all_max_slot_ns
+        );
+    }
+
+    // Negative control: blind Phase Lock (`set_source(None, None, period)`) never stands aside
+    // and steers the Grid slot across the 59.997 FPS game's cadence as the 60.02 Hz client
+    // drifts, inflating host-side capture age well past aligned steady state.
+    let blind = run(8_000_000, false);
+    assert!(!blind.stood_aside);
+    assert!(
+        blind.steady_age_p95_ms > 10.0,
+        "expected blind Phase Lock to drift frame age high, got p95={:.2} ms",
+        blind.steady_age_p95_ms
+    );
+}
+
+#[test]
+fn fixed_grid_phase_lock_stays_locked_and_steers_smoothly_on_120_and_180_fps_sources() {
+    use crate::capture_policy::Freshness;
+    use crate::phase_sync::PhaseSync;
+    use rubylight_protocol::phase_lock::{PhaseLock, SlackWindow};
+
+    const STREAM_PERIOD_NS: u64 = 16_666_667; // 60.000 Hz Fixed Grid
+    const CLIENT_PERIOD_NS: u64 = 16_661_111; // 60.020 Hz client refresh
+    const TICKS: usize = 900; // 15 s
+    const STEADY_FROM: usize = 300; // after 5 s lock-in
+
+    for source_fps in [120.0_f64, 144.0, 180.0] {
+        let frames = regular_grid_frames(source_fps, 16.0, 0.3, 0.15, 77);
+        let origin = Instant::now();
+        let period = Duration::from_nanos(STREAM_PERIOD_NS);
+        let wake_delay = Duration::from_micros(150);
+        let encode_net_ns = 3_500_000i64;
+        let client_phase_ns = 9_000_000i64;
+
+        let mut cadence = Cadence::new(origin + Duration::from_millis(5), period, true);
+        let mut freshness = Freshness::default();
+        let mut sync = PhaseSync::default();
+        let mut window = SlackWindow::default();
+        let mut pub_idx = 0usize;
+        let mut last_claimed: Option<usize> = None;
+        let mut last_report_ns = 0u64;
+        let mut aside_ticks = 0usize;
+        let mut locked_steady_ticks = 0usize;
+        let mut steady_slots = Vec::new();
+        let mut steady_slacks = Vec::new();
+
+        for tick in 0..TICKS {
+            let due = cadence.deadline();
+            let now = due + wake_delay;
+            let now_ns = now.saturating_duration_since(origin).as_nanos() as u64;
+            while pub_idx < frames.len() && frames[pub_idx].1 <= now_ns {
+                let (cap, pub_at) = frames[pub_idx];
+                freshness.observe_capture(cap, pub_at.saturating_sub(cap), None, true);
+                pub_idx += 1;
+            }
+            if pub_idx == 0 {
+                cadence.submitted(now);
+                continue;
+            }
+            let cur_idx = pub_idx - 1;
+            let fresh = last_claimed != Some(cur_idx);
+            last_claimed = Some(cur_idx);
+
+            let ready_at_client_ns = now_ns as i64 + encode_net_ns;
+            let slack = (CLIENT_PERIOD_NS as i64
+                - (ready_at_client_ns - client_phase_ns).rem_euclid(CLIENT_PERIOD_NS as i64))
+            .rem_euclid(CLIENT_PERIOD_NS as i64);
+            window.push(slack, CLIENT_PERIOD_NS as i64);
+            if tick >= STEADY_FROM {
+                steady_slots.push(due);
+                steady_slacks.push(slack);
+            }
+            if now_ns.saturating_sub(last_report_ns) >= 500_000_000
+                && let Some(rep) = window.report_over(10, (now_ns - last_report_ns) as i64)
+            {
+                sync.on_payload(now, &rep.encode());
+                last_report_ns = now_ns;
+            }
+
+            if fresh {
+                let (pic, mean) = PhaseSync::grid_source_cadence(
+                    freshness.picture_interval().map(Duration::from_nanos),
+                    freshness.picture_mean_interval().map(Duration::from_nanos),
+                    freshness.median_interval().map(Duration::from_nanos),
+                    freshness.mean_interval().map(Duration::from_nanos),
+                );
+                sync.set_grid_source(pic, mean, period);
+            }
+            assert_eq!(
+                sync.step_interval(),
+                None,
+                "{source_fps} fps on Fixed Grid must stay in continuous mode"
+            );
+            if sync.standing_aside() {
+                aside_ticks += 1;
+            }
+            match sync.interval(now, period) {
+                Some(interval) => {
+                    if tick >= STEADY_FROM {
+                        locked_steady_ticks += 1;
+                    }
+                    cadence.submitted_after(now, interval);
+                }
+                None => {
+                    if fresh {
+                        let ready = origin + Duration::from_nanos(frames[cur_idx].1);
+                        cadence.submitted_captured(now, ready);
+                    } else {
+                        cadence.submitted(now);
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            aside_ticks, 0,
+            "{source_fps} fps must never trigger stand-aside"
+        );
+        assert_eq!(
+            locked_steady_ticks,
+            TICKS - STEADY_FROM,
+            "{source_fps} fps must stay locked through steady state"
+        );
+        let span = steady_slots
+            .last()
+            .unwrap()
+            .duration_since(*steady_slots.first().unwrap())
+            .as_secs_f64();
+        let steady_fps = (steady_slots.len() - 1) as f64 / span;
+        assert!(
+            (steady_fps - 60.02).abs() < 0.015,
+            "{source_fps} fps must track client 60.02 Hz refresh, got {steady_fps:.4} fps"
+        );
+        let min_slot_ns = steady_slots
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]).as_nanos() as u64)
+            .min()
+            .unwrap();
+        let max_slot_ns = steady_slots
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]).as_nanos() as u64)
+            .max()
+            .unwrap();
+        assert!(
+            min_slot_ns >= CLIENT_PERIOD_NS - 260_000 && max_slot_ns <= CLIENT_PERIOD_NS + 260_000,
+            "{source_fps} fps had non-continuous slot jump: {min_slot_ns}..{max_slot_ns} ns"
+        );
+        steady_slacks.sort_unstable();
+        let p50_slack = steady_slacks[steady_slacks.len() / 2];
+        assert!(
+            (800_000..=3_200_000).contains(&p50_slack),
+            "{source_fps} fps client slack failed to converge near {} ns: p50={p50_slack} ns",
+            PhaseLock::DEFAULT_MARGIN_NS
+        );
+    }
+}
+
+#[test]
+fn fixed_grid_phase_lock_transitions_uncapped_capped_static_uncapped_without_flapping() {
+    use crate::capture_policy::Freshness;
+    use crate::phase_sync::PhaseSync;
+    use rubylight_protocol::phase_lock::SlackWindow;
+
+    const STREAM_PERIOD_NS: u64 = 16_666_667; // 60.000 Hz Fixed Grid
+    const CLIENT_PERIOD_NS: u64 = 16_661_111; // 60.020 Hz client refresh
+    const SOURCE_59_997_NS: u64 = 16_667_500;
+    const SOURCE_180_NS: u64 = 5_555_556;
+
+    // Build a 24-second capture timeline:
+    //   0..4 s:  180 fps uncapped (locked)
+    //   4..10 s: 59.997 fps capped (stands aside after SOURCE_FRAMES)
+    //  10..14 s: static pause menu with 1 Hz blinking cursor (holds stand-aside, zero flapping)
+    //  14..20 s: 180 fps uncapped (exits stand-aside after LEAVE_RATE_FRAMES, relocks cleanly)
+    //  20..24 s: static desktop with 1 Hz blinking cursor (holds locked, zero flapping)
+    let mut frames: Vec<(u64, u64)> = Vec::new();
+    let mut t_ns = 0u64;
+    let push_segment = |frames: &mut Vec<(u64, u64)>, start: u64, end: u64, step: u64| {
+        let mut t = start;
+        while t < end {
+            frames.push((t, t + 300_000));
+            t += step;
+        }
+        t
+    };
+    t_ns = push_segment(&mut frames, t_ns, 4_000_000_000, SOURCE_180_NS);
+    t_ns = push_segment(&mut frames, t_ns, 10_000_000_000, SOURCE_59_997_NS);
+    // 1 Hz blinking cursor during static pause menu (>500 ms gaps clear Freshness to None).
+    t_ns = push_segment(
+        &mut frames,
+        t_ns.max(10_800_000_000),
+        14_000_000_000,
+        1_000_000_000,
+    );
+    t_ns = push_segment(
+        &mut frames,
+        t_ns.max(14_000_000_000),
+        20_000_000_000,
+        SOURCE_180_NS,
+    );
+    let _ = push_segment(
+        &mut frames,
+        t_ns.max(20_800_000_000),
+        24_500_000_000,
+        1_000_000_000,
+    );
+
+    let origin = Instant::now();
+    let period = Duration::from_nanos(STREAM_PERIOD_NS);
+    let wake_delay = Duration::from_micros(150);
+    let encode_net_ns = 3_500_000i64;
+    let client_phase_ns = 6_000_000i64;
+
+    let mut cadence = Cadence::new(origin + Duration::from_millis(2), period, true);
+    let mut pacer = Pacer::new(origin, period);
+    let mut freshness = Freshness::default();
+    let mut sync = PhaseSync::default();
+    let mut window = SlackWindow::default();
+    let mut phase_locked = false;
+    let mut grid_period = period;
+    let mut pub_idx = 0usize;
+    let mut last_claimed: Option<usize> = None;
+    let mut last_report_ns = 0u64;
+    let mut all_slots = Vec::new();
+    let mut transitions: Vec<(u64, bool)> = Vec::new();
+    let mut seg1_locked = 0usize;
+    let mut seg3_aside = 0usize;
+    let mut seg4_relocked = 0usize;
+    let mut seg5_locked = 0usize;
+
+    pacer.observe_grid_slot(cadence.deadline(), grid_period);
+
+    let advance_captures = |up_to: Instant, pub_idx: &mut usize, freshness: &mut Freshness| {
+        let up_to_ns = up_to.saturating_duration_since(origin).as_nanos() as u64;
+        while *pub_idx < frames.len() && frames[*pub_idx].1 <= up_to_ns {
+            let (cap, pub_at) = frames[*pub_idx];
+            freshness.observe_capture(cap, pub_at.saturating_sub(cap), None, true);
+            *pub_idx += 1;
+        }
+    };
+
+    for _ in 0..1_440 {
+        let due = cadence.deadline();
+        all_slots.push(due);
+        let mut now = due + wake_delay;
+        advance_captures(now, &mut pub_idx, &mut freshness);
+        if pub_idx == 0 {
+            cadence.submitted(now);
+            pacer.observe_grid_slot(cadence.deadline(), grid_period);
+            continue;
+        }
+        let mut cur_idx = pub_idx - 1;
+        let mut fresh = last_claimed != Some(cur_idx);
+
+        if !fresh {
+            let presented = origin + Duration::from_nanos(frames[cur_idx].0);
+            let interval = freshness
+                .picture_interval()
+                .or_else(|| freshness.median_interval())
+                .map(Duration::from_nanos);
+            if let Some(grace_cap) = pacer.grid_repeat_deadline(presented, interval)
+                && now < grace_cap
+            {
+                let next_pub = frames
+                    .get(pub_idx)
+                    .map(|&(_, p)| origin + Duration::from_nanos(p));
+                if let Some(arrived) = next_pub.filter(|&t| t <= grace_cap) {
+                    now = arrived;
+                    advance_captures(now, &mut pub_idx, &mut freshness);
+                    cur_idx = pub_idx - 1;
+                    fresh = last_claimed != Some(cur_idx);
+                } else {
+                    now = grace_cap;
+                }
+            }
+        }
+        last_claimed = Some(cur_idx);
+
+        let now_ns = now.saturating_duration_since(origin).as_nanos() as u64;
+        let ready_at_client_ns = now_ns as i64 + encode_net_ns;
+        let slack = (CLIENT_PERIOD_NS as i64
+            - (ready_at_client_ns - client_phase_ns).rem_euclid(CLIENT_PERIOD_NS as i64))
+        .rem_euclid(CLIENT_PERIOD_NS as i64);
+        window.push(slack, CLIENT_PERIOD_NS as i64);
+        if now_ns.saturating_sub(last_report_ns) >= 500_000_000
+            && let Some(rep) = window.report_over(10, (now_ns - last_report_ns) as i64)
+        {
+            sync.on_payload(now, &rep.encode());
+            last_report_ns = now_ns;
+        }
+
+        if fresh {
+            let (pic, mean) = PhaseSync::grid_source_cadence(
+                freshness.picture_interval().map(Duration::from_nanos),
+                freshness.picture_mean_interval().map(Duration::from_nanos),
+                freshness.median_interval().map(Duration::from_nanos),
+                freshness.mean_interval().map(Duration::from_nanos),
+            );
+            sync.set_grid_source(pic, mean, period);
+        }
+        let interval = sync.interval(now, period);
+        if let Some(aside) = sync.aside_changed()
+            && !(transitions.is_empty() && !aside)
+        {
+            transitions.push((now_ns / 1_000_000, aside));
+        }
+
+        match interval {
+            Some(interval) => {
+                cadence.submitted_after(now, interval);
+                phase_locked = true;
+                grid_period = interval;
+            }
+            None => {
+                if fresh {
+                    let ready = origin + Duration::from_nanos(frames[cur_idx].1);
+                    cadence.submitted_captured(now, ready);
+                } else {
+                    cadence.submitted(now);
+                }
+                if std::mem::take(&mut phase_locked) {
+                    grid_period = period;
+                }
+            }
+        }
+        pacer.observe_grid_slot(cadence.deadline(), grid_period);
+
+        let ms = now_ns / 1_000_000;
+        if (1_000..4_000).contains(&ms) && phase_locked {
+            seg1_locked += 1;
+        } else if (10_500..14_000).contains(&ms) && sync.standing_aside() {
+            seg3_aside += 1;
+        } else if (17_000..20_000).contains(&ms) && phase_locked {
+            seg4_relocked += 1;
+        } else if (20_500..24_000).contains(&ms) && phase_locked {
+            seg5_locked += 1;
+        }
+    }
+
+    assert_eq!(
+        transitions.len(),
+        2,
+        "expected exactly one stand-aside entry and one exit across full timeline, got {transitions:?}"
+    );
+    assert!(transitions[0].1 && (4_300..5_500).contains(&transitions[0].0));
+    assert!(!transitions[1].1 && (15_800..17_000).contains(&transitions[1].0));
+    assert!(seg1_locked > 150, "seg1_locked={seg1_locked}");
+    assert!(seg3_aside > 180, "seg3_aside={seg3_aside}");
+    assert!(seg4_relocked > 150, "seg4_relocked={seg4_relocked}");
+    assert!(seg5_locked > 180, "seg5_locked={seg5_locked}");
+
+    let max_step_ns = STREAM_PERIOD_NS / 16;
+    let min_slot_ns = all_slots
+        .windows(2)
+        .map(|w| w[1].duration_since(w[0]).as_nanos() as u64)
+        .min()
+        .unwrap();
+    let max_slot_ns = all_slots
+        .windows(2)
+        .map(|w| w[1].duration_since(w[0]).as_nanos() as u64)
+        .max()
+        .unwrap();
+    assert!(
+        min_slot_ns >= STREAM_PERIOD_NS - max_step_ns
+            && max_slot_ns <= STREAM_PERIOD_NS + max_step_ns,
+        "transition burst/drop detected across timeline: slot range {min_slot_ns}..{max_slot_ns} ns"
     );
 }

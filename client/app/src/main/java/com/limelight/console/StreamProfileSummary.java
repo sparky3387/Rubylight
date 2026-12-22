@@ -23,10 +23,24 @@ public final class StreamProfileSummary {
     }
 
     public static StreamProfileSummary of(Context context, ComputerDetails host, String appUuid, int appId) {
+        return of(context, host, appUuid, null, appId);
+    }
+
+    public static StreamProfileSummary of(Context context, ComputerDetails host, String appUuid, String stableId, int appId) {
         PreferenceConfiguration config = PreferenceConfiguration.readPreferences(context, host.uuid, host.caps,
-                appUuid, appId, null);
-        return new StreamProfileSummary(values(context, config.width, config.height, config.fps, config.bitrate),
-                config.layers == null ? null : StreamLayersText.applied(context, config.layers));
+                appUuid, stableId, appId, null, null);
+        String layers = config.layers == null ? null : StreamLayersText.applied(context, config.layers);
+        if (config.layers != null) {
+            if (config.layers.gameApplied) {
+                String own = context.getString(R.string.game_uses_overrides);
+                // Keep network decisions, PC layers and mobile data limits visible when combined.
+                layers = config.layers.pcApplied || config.layers.profileName != null || config.layers.bitrateLimited
+                        ? context.getString(R.string.settings_joined, own, layers) : own;
+            } else if (config.layers.pcApplied && config.layers.profileName == null && !config.layers.bitrateLimited) {
+                layers = context.getString(R.string.game_uses_pc);
+            }
+        }
+        return new StreamProfileSummary(values(context, config.width, config.height, config.fps, config.bitrate), layers);
     }
 
     static String values(Context context, int width, int height, int fps, int bitrateKbps) {
@@ -37,6 +51,6 @@ public final class StreamProfileSummary {
 
     /** The second line: the layers in force, or a note that the main settings apply. */
     public String layersOrMain(Context context) {
-        return layers != null ? layers : context.getString(R.string.console_profile_main);
+        return layers != null ? layers : context.getString(R.string.game_uses_defaults);
     }
 }

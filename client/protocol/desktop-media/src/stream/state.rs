@@ -17,7 +17,11 @@ use crate::config::Settings;
 /// session: 0 has it ask for normal packets, as every reconnect did before it carried a size.
 pub(super) fn carried_packet_size(negotiated: i32, network_moved: bool) -> u32 {
     let size = negotiated.max(0) as u32;
-    if network_moved && size > u32::from(rubylight_protocol::video_packet::STOCK_MAX_VIDEO_PACKET) { 0 } else { size }
+    if network_moved && size > u32::from(rubylight_protocol::video_packet::STOCK_MAX_VIDEO_PACKET) {
+        0
+    } else {
+        size
+    }
 }
 
 /// The stream's rate, size and settings before a reconfigure was asked. A request the host does
@@ -36,7 +40,11 @@ impl ModeBefore {
     /// The stream as it runs, taken before a request changes any of it. The mode to go back to
     /// is the stream's own size and rate, never the `requested_mode` field: the menu's size
     /// editor writes the asked mode there before it sends it, and so does the request.
-    pub(super) fn of((stream_width, stream_height, fps): (i32, i32, i32), fps_millihz: u32, settings: &Settings) -> Self {
+    pub(super) fn of(
+        (stream_width, stream_height, fps): (i32, i32, i32),
+        fps_millihz: u32,
+        settings: &Settings,
+    ) -> Self {
         let side = |pixels: i32| u16::try_from(pixels).unwrap_or(0);
         Self {
             fps_millihz,
@@ -44,13 +52,23 @@ impl ModeBefore {
             settings_fps: settings.fps,
             width: settings.width,
             height: settings.height,
-            requested: Reconfigure { width: side(stream_width), height: side(stream_height), fps_millihz },
+            requested: Reconfigure {
+                width: side(stream_width),
+                height: side(stream_height),
+                fps_millihz,
+            },
         }
     }
 
     /// Puts the previous rate and size back into the facts, the shared rate, the settings and
     /// the mode the menu and the launch plan read.
-    pub(super) fn restore(&self, fps: &mut i32, shared_millihz: &std::sync::atomic::AtomicU32, settings: &mut Settings, requested: &mut Reconfigure) {
+    pub(super) fn restore(
+        &self,
+        fps: &mut i32,
+        shared_millihz: &std::sync::atomic::AtomicU32,
+        settings: &mut Settings,
+        requested: &mut Reconfigure,
+    ) {
         *fps = self.fps;
         shared_millihz.store(self.fps_millihz, Ordering::Relaxed);
         settings.fps = self.settings_fps;
@@ -85,11 +103,18 @@ pub(super) fn open_timing_csv(append: bool) -> Option<crate::timing_csv::TimingC
     };
     match opened {
         Ok(csv) => {
-            eprintln!("nightjar: {} the timing CSV {}", if append { "appending to" } else { "writing" }, path.display());
+            eprintln!(
+                "nightjar: {} the timing CSV {}",
+                if append { "appending to" } else { "writing" },
+                path.display()
+            );
             Some(csv)
         }
         Err(error) => {
-            eprintln!("nightjar: cannot write the timing CSV {}: {error}", path.display());
+            eprintln!(
+                "nightjar: cannot write the timing CSV {}: {error}",
+                path.display()
+            );
             None
         }
     }
@@ -98,7 +123,12 @@ pub(super) fn open_timing_csv(append: bool) -> Option<crate::timing_csv::TimingC
 #[cfg(windows)]
 #[link(name = "bcrypt")]
 unsafe extern "system" {
-    fn BCryptGenRandom(algorithm: *mut std::ffi::c_void, buffer: *mut u8, count: u32, flags: u32) -> i32;
+    fn BCryptGenRandom(
+        algorithm: *mut std::ffi::c_void,
+        buffer: *mut u8,
+        count: u32,
+        flags: u32,
+    ) -> i32;
 }
 
 pub(super) fn random_bytes<const N: usize>() -> [u8; N] {
@@ -180,7 +210,10 @@ pub(super) struct HostAverage {
 impl HostAverage {
     /// `total` and `frames` are the running counters; returns the two-window sum.
     pub(super) fn update(&mut self, total: u64, frames: u64) -> (u64, u32) {
-        let current = (total.saturating_sub(self.seen.0), frames.saturating_sub(self.seen.1));
+        let current = (
+            total.saturating_sub(self.seen.0),
+            frames.saturating_sub(self.seen.1),
+        );
         self.seen = (total, frames);
         let sum = (self.previous.0 + current.0, self.previous.1 + current.1);
         self.previous = current;
@@ -206,7 +239,9 @@ impl RtpClock {
 }
 
 /// Why the stream ends after SDL's render device event `kind`.
-pub(super) fn render_device_ended(kind: SDL_EventType) -> Option<&'static str> { crate::render_device::ended_reason(kind) }
+pub(super) fn render_device_ended(kind: SDL_EventType) -> Option<&'static str> {
+    crate::render_device::ended_reason(kind)
+}
 
 /// [`Streaming::sends_controllers`] for `settings` in a session of `role`.
 pub(super) fn sends_controllers(settings: &Settings, role: AppRole) -> bool {
@@ -227,7 +262,12 @@ pub(super) struct HdrOutput {
 }
 
 impl HdrOutput {
-    pub(super) fn new(shown: bool) -> Self { Self { shown, other_since: None } }
+    pub(super) fn new(shown: bool) -> Self {
+        Self {
+            shown,
+            other_since: None,
+        }
+    }
 
     /// The output's answer at `now`: the new answer once it has held for `HDR_OUTPUT_SETTLES`.
     pub(super) fn observe(&mut self, shown: bool, now: Instant) -> Option<bool> {
@@ -236,7 +276,9 @@ impl HdrOutput {
             return None;
         }
         let since = *self.other_since.get_or_insert(now);
-        if now.saturating_duration_since(since) < HDR_OUTPUT_SETTLES { return None; }
+        if now.saturating_duration_since(since) < HDR_OUTPUT_SETTLES {
+            return None;
+        }
         self.shown = shown;
         self.other_since = None;
         Some(shown)
@@ -249,7 +291,10 @@ impl HdrOutput {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) fn window_target_line(direct: i64, presents: u64) -> String {
     let direct = u64::try_from(direct).unwrap_or(0).min(presents);
-    format!("window target: {direct} of {presents} presents drawn straight into the swapchain, {} through the back buffer", presents - direct)
+    format!(
+        "window target: {direct} of {presents} presents drawn straight into the swapchain, {} through the back buffer",
+        presents - direct
+    )
 }
 
 /// [`window_target_line`] for the stream's last renderer, `renderer` (SDL's name). Only the GPU
@@ -260,7 +305,9 @@ pub(super) fn window_target_report(renderer: &str, direct: i64, presents: u64) -
     if renderer == "gpu" {
         window_target_line(direct, presents)
     } else {
-        format!("window target: not counted on the {renderer} renderer, which draws through its own back buffer ({presents} presents)")
+        format!(
+            "window target: not counted on the {renderer} renderer, which draws through its own back buffer ({presents} presents)"
+        )
     }
 }
 
@@ -308,15 +355,31 @@ impl WindowTargetCount {
 /// `sent`: what was handed last (`None` before anything). Once HDR stops the swapchain gets
 /// unknown metadata (`Some(None)`) instead of keeping the last stream's.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn swapchain_metadata_change<M: Copy + PartialEq>(stream: Option<Option<M>>, sent: Option<Option<M>>) -> Option<Option<M>> {
-    stream.or(sent.map(|_| None)).filter(|wanted| sent != Some(*wanted))
+pub(super) fn swapchain_metadata_change<M: Copy + PartialEq>(
+    stream: Option<Option<M>>,
+    sent: Option<Option<M>>,
+) -> Option<Option<M>> {
+    stream
+        .or(sent.map(|_| None))
+        .filter(|wanted| sent != Some(*wanted))
 }
 
 /// How long a once-a-second stats update waits to piggyback on the next incoming video frame
 /// before requesting a standalone redraw on a paused or static stream.
 pub(super) const OVERLAY_IDLE_REDRAW: Duration = Duration::from_millis(100);
 
+/// Whether an interactive overlay HUD element managed outside `Streaming` (such as the
+/// built-in on-screen PC virtual keyboard or the MCP AI agent safety/approval/killed banner)
+/// needs the overlay plane / mesh pass on this frame.
+pub(super) fn interactive_hud_visible(
+    virtual_keyboard_visible: bool,
+    agent_banner_visible: bool,
+) -> bool {
+    virtual_keyboard_visible || agent_banner_visible
+}
+
 /// Whether `draw_overlay` in `app/overlay.rs` has egui meshes to draw over the picture this frame.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn draws_overlay_meshes(
     overlay_visible: bool,
     toast: bool,
@@ -324,6 +387,8 @@ pub(super) fn draws_overlay_meshes(
     menu_visible: bool,
     curtain_down: bool,
     mic_only: bool,
+    interactive_hud_visible: bool,
+    audio_muted_badge: bool,
     role: AppRole,
 ) -> bool {
     overlay_visible
@@ -332,7 +397,188 @@ pub(super) fn draws_overlay_meshes(
         || menu_visible
         || curtain_down
         || mic_only
+        || interactive_hud_visible
+        || audio_muted_badge
         || role == AppRole::InputOnly
+}
+
+/// Whether live Steam Controller 2026 HID input should forward to the remote game.
+/// Keeping the input handle attached while this is `false` preserves disconnect and
+/// touch-cancellation cleanup without leaking buttons/trackpads behind local UI.
+pub(super) fn sc26_live_forwarding_allowed(
+    menu_visible: bool,
+    curtain_down: bool,
+    virtual_keyboard_open: bool,
+    focused: bool,
+    background_controllers: bool,
+) -> bool {
+    !menu_visible && !curtain_down && !virtual_keyboard_open && (focused || background_controllers)
+}
+
+/// Whether controller input may trigger local Nightjar actions (Launch Curtain dismiss/exit,
+/// Control Center menu, quit chords, controller-mouse toggle, or held-Guide menu). Local UI
+/// actions always require actual window focus even when `background_controllers` is enabled for
+/// remote gameplay forwarding (`nightjar#429`).
+pub(super) fn local_controller_action_allowed(focused: bool) -> bool {
+    focused
+}
+
+/// Filters a local controller [`Action`] (menu, quit, controller-mouse toggle) against window
+/// focus so unfocused overlays such as Steam Big Picture never open Nightjar's Control Center or
+/// disconnect the stream even when `background_controllers` is enabled (`nightjar#429`).
+pub(super) fn local_controller_action(
+    action: Option<crate::gamepad::Action>,
+    focused: bool,
+) -> Option<crate::gamepad::Action> {
+    local_controller_action_allowed(focused)
+        .then_some(action)
+        .flatten()
+}
+
+/// Whether a held-Guide timer expiration may open Nightjar's Control Center (`nightjar#429`).
+pub(super) fn local_guide_menu_allowed(guide_triggered: bool, focused: bool) -> bool {
+    guide_triggered && local_controller_action_allowed(focused)
+}
+
+/// Tracks temporary pointer/keyboard capture release across nested in-stream overlays
+/// (Control Center menu, built-in PC virtual keyboard, Hold-Start radial wheel / disconnect
+/// countdown, and MCP agent banner cursor release) so closing overlays in any order preserves
+/// the exact pre-overlay capture state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlayCaptureState {
+    menu_open: bool,
+    virtual_keyboard_open: bool,
+    radial_wheel_open: bool,
+    agent_banner_release: bool,
+    /// Capture state (`streaming.is_captured()`) observed immediately before the first overlay
+    /// opened. Kept intact while any other overlay remains open and restored only once all
+    /// overlays close.
+    pre_overlay_capture: Option<bool>,
+}
+
+impl OverlayCaptureState {
+    /// Whether any capture-releasing overlay (Control Center, PC virtual keyboard, radial quick
+    /// wheel / disconnect countdown, or MCP agent banner cursor hold) is currently active.
+    pub fn any_open(&self) -> bool {
+        self.menu_open
+            || self.virtual_keyboard_open
+            || self.radial_wheel_open
+            || self.agent_banner_release
+    }
+
+    /// Saved pre-overlay capture state, if an overlay is currently holding capture released.
+    pub fn pre_overlay_capture(&self) -> Option<bool> {
+        self.pre_overlay_capture
+    }
+
+    /// Records an explicit user capture toggle or click-to-capture while an overlay is open so
+    /// closing the overlay later preserves the user's explicit choice.
+    pub fn note_explicit_capture(&mut self, captured: bool) {
+        if self.any_open() {
+            self.pre_overlay_capture = Some(captured);
+        }
+    }
+
+    /// Records that the launch curtain lifted while an overlay was open so closing the overlay
+    /// hands capture to the stream as the curtain lift intended.
+    pub fn on_curtain_lifted(&mut self) {
+        if self.any_open() {
+            self.pre_overlay_capture = Some(true);
+        }
+    }
+
+    fn finish_transition(
+        &mut self,
+        prev_any: bool,
+        current_captured: bool,
+        curtain_down: bool,
+    ) -> Option<bool> {
+        let now_any = self.any_open();
+        match (prev_any, now_any) {
+            (false, true) => {
+                self.pre_overlay_capture = Some(current_captured);
+                Some(false)
+            }
+            (true, true) => Some(false),
+            (true, false) => {
+                let restore = self.pre_overlay_capture.take().unwrap_or(false);
+                Some(!curtain_down && restore)
+            }
+            (false, false) => None,
+        }
+    }
+
+    /// Transitions Control Center visibility and returns the target capture state, if changed.
+    pub fn set_menu(
+        &mut self,
+        open: bool,
+        current_captured: bool,
+        curtain_down: bool,
+    ) -> Option<bool> {
+        let prev_any = self.any_open();
+        self.menu_open = open;
+        self.finish_transition(prev_any, current_captured, curtain_down)
+    }
+
+    /// Transitions built-in PC virtual keyboard visibility and returns the target capture state,
+    /// if changed. When the virtual keyboard closes while Control Center is still open,
+    /// `pre_overlay_capture` is preserved instead of dropped so closing Control Center later
+    /// restores the original pre-overlay capture state.
+    pub fn set_virtual_keyboard(
+        &mut self,
+        open: bool,
+        current_captured: bool,
+        curtain_down: bool,
+    ) -> Option<bool> {
+        let prev_any = self.any_open();
+        self.virtual_keyboard_open = open;
+        self.finish_transition(prev_any, current_captured, curtain_down)
+    }
+
+    /// Transitions Hold-Start radial quick wheel / disconnect countdown visibility and returns
+    /// the target capture state when the hold state changes.
+    pub fn set_radial_wheel(
+        &mut self,
+        open: bool,
+        current_captured: bool,
+        curtain_down: bool,
+    ) -> Option<bool> {
+        if self.radial_wheel_open == open {
+            return None;
+        }
+        let prev_any = self.any_open();
+        self.radial_wheel_open = open;
+        self.finish_transition(prev_any, current_captured, curtain_down)
+    }
+
+    /// Transitions MCP agent banner cursor release (e.g. `AwaitingApproval` or relative-mouse
+    /// `Active`) and returns the target capture state when the hold state changes.
+    pub fn set_agent_banner(
+        &mut self,
+        release: bool,
+        current_captured: bool,
+        curtain_down: bool,
+    ) -> Option<bool> {
+        if self.agent_banner_release == release {
+            return None;
+        }
+        let prev_any = self.any_open();
+        self.agent_banner_release = release;
+        self.finish_transition(prev_any, current_captured, curtain_down)
+    }
+}
+
+/// Whether closing the Control Center should recapture pointer/keyboard input for the stream.
+/// When the built-in PC virtual keyboard remains visible, the launch curtain is down, or the
+/// user had already released input before opening overlays, capture stays off in both relative
+/// and absolute mouse modes.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn capture_after_menu_close(
+    curtain_down: bool,
+    virtual_keyboard_visible: bool,
+    captured_before_menu: Option<bool>,
+) -> bool {
+    !curtain_down && !virtual_keyboard_visible && captured_before_menu.unwrap_or(true)
 }
 
 /// Schedules a passive once-a-second overlay text update: video streams let the new text ride the

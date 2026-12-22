@@ -322,7 +322,7 @@ public class AudioBufferPolicyTest {
         assertFalse(AudioBufferPolicy.dropLate(29, 960, 480, 48000));
     }
 
-    @Test public void aaudioReserveStaysWithinEightBurstsAndFortyMilliseconds() {
+    @Test public void aaudioReserveUsesWholeBurstsWithinFortyMillisecondsAndTheRing() {
         // TV: 18 ms bursts. Eight (144 ms) would hold its 130 ms stalls but add their latency to every
         // stream; it keeps the two it starts with (36 ms) and a stall is concealed instead.
         AudioBufferPolicy tv = AudioBufferPolicy.forReserve(864, 16384, 1728, 0, 0, 48000);
@@ -330,10 +330,10 @@ public class AudioBufferPolicyTest {
         assertEquals(1728, tv.sample(0, 1000));
         for (int i = 1; i < 30; i++) assertEquals(1728, tv.sample(i, 1000 + i * 1000L));
 
-        // Phones keep the eight bursts they had: a 4 ms burst (Retroid) up to 32 ms, a 2 ms one up to 16 ms.
-        assertEquals(8 * 192, AudioBufferPolicy.forReserve(192, 3072, 384, 0, 0, 48000).limit());
+        // The same jitter budget on 2 and 4 ms callbacks. A clean stream never pays for it.
+        assertEquals(1920, AudioBufferPolicy.forReserve(192, 3072, 384, 0, 0, 48000).limit());
         AudioBufferPolicy phone = AudioBufferPolicy.forReserve(96, 16384, 192, 0, 0, 48000);
-        assertEquals(8 * 96, phone.limit());
+        assertEquals(1920, phone.limit());
         assertEquals(192, phone.sample(0, 1000));
         for (long t = 2000; t < 600000; t += 1000) assertEquals(192, phone.sample(0, t));
         assertEquals(288, phone.sample(1, 601000));
@@ -344,17 +344,20 @@ public class AudioBufferPolicyTest {
         assertEquals(1920, AudioBufferPolicy.maxReserveFrames(48000));
     }
 
-    @Test public void aaudioReserveStartsWithAHostPeriodAndABurst() {
+    @Test public void aaudioReserveStartsWithAHostPeriodAndABurstAndShrinksBackToTwoBursts() {
         // Retroid: 4 ms bursts. Two (8 ms) underran within a second of the first audio, as the host's
-        // 5 ms packets come in pairs every 10 ms; it starts, and stays at least, at 10 ms plus a burst.
+        // 5 ms packets come in pairs every 10 ms; it starts at 10 ms plus a burst and grows after a
+        // starvation, then gives the growth back a burst every 30 s clean down to two bursts.
         int retroid = AudioBufferPolicy.reserveStartFrames(192, 48000);
         assertEquals(480 + 192, retroid);
         AudioBufferPolicy policy = AudioBufferPolicy.forReserve(192, 4096, retroid, 0, 0, 48000);
         assertEquals(672, policy.frames());
-        assertEquals(8 * 192, policy.limit());
+        assertEquals(1920, policy.limit());
         assertEquals(864, policy.sample(1, 1000));
-        for (long t = 2000; t < 120000; t += 1000) policy.sample(1, t);
-        assertEquals(672, policy.frames());
+        assertEquals(672, policy.sample(1, 31000));
+        assertEquals(480, policy.sample(1, 62000));
+        assertEquals(2 * 192, policy.sample(1, 93000));
+        assertEquals(2 * 192, policy.sample(1, 120000));
         // A 2 ms burst gets the same 10 ms plus its burst; a TV's two 18 ms bursts already cover it.
         assertEquals(576, AudioBufferPolicy.reserveStartFrames(96, 48000));
         assertEquals(2 * 864, AudioBufferPolicy.reserveStartFrames(864, 48000));
@@ -369,14 +372,50 @@ public class AudioBufferPolicyTest {
         assertEquals(528, start);
         AudioBufferPolicy policy = AudioBufferPolicy.forReserve(48, 4096, start, 0, 0, 48000);
         assertEquals(528, policy.frames());
-        assertEquals(528 + 2 * 48, policy.limit());
+        assertEquals(1920, policy.limit());
         assertEquals(576, policy.sample(1, 1000));
         assertEquals(624, policy.sample(2, 2000));
-        assertEquals(624, policy.sample(3, 3000));
+        assertEquals(672, policy.sample(3, 3000));
         assertFalse(policy.needsFallback());
         // Still within 40 ms: a 10 ms burst starts at 20 ms and grows to 40 ms, not to 80.
         assertEquals(1920, AudioBufferPolicy.forReserve(480, 16384,
                 AudioBufferPolicy.reserveStartFrames(480, 48000), 0, 0, 48000).limit());
+    }
+
+    @Test public void repeatedJitterUsesTheMeasuredDeficitAndGivesTheReserveBack() {
+        int start = AudioBufferPolicy.reserveStartFrames(96, 48000);
+        AudioBufferPolicy phone = AudioBufferPolicy.forReserve(96, 8192, start, 0, 0, 48000);
+        assertEquals(576, phone.sample(0, 1000, 0));
+        // One isolated 30 ms gap still grows the 12 ms start by only one 2 ms callback.
+        assertEquals(672, phone.sample(1, 2000, 1440));
+        assertEquals(672, phone.sample(1, 3000, 1440));
+        // A second gap needs 31 ms in total. Round to 32 ms, without adding the whole gap twice.
+        assertEquals(1536, phone.sample(2, 4000, 1488));
+        assertEquals(1536, phone.sample(2, 5000, 1488));
+        assertEquals(1440, phone.sample(2, 34000, 1488));
+        assertEquals(1536, phone.sample(3, 35000, 1920));
+        // Counter resets on reopen must forget previous starvation.
+        assertEquals(1536, phone.sample(0, 36000, 0));
+        assertEquals(1632, phone.sample(1, 37000, 1920));
+    }
+
+    @Test public void aShortRefillDoesNotInflateAnAlreadySufficientTarget() {
+        AudioBufferPolicy phone = AudioBufferPolicy.forReserve(96, 8192, 576, 0, 0, 48000);
+        assertEquals(1440, phone.sample(2, 1000, 1440));
+        assertEquals(1440, phone.sample(3, 2000, 1440));
+        assertEquals(1440, phone.sample(4, 3000, 1200));
+        assertEquals(1536, phone.sample(5, 4000, 1536));
+    }
+
+    @Test public void jitterBetweenSamplesCanGrowOnceButNeverBeyondCapacity() {
+        AudioBufferPolicy phone = AudioBufferPolicy.forReserve(96, 1650, 576, 0, 0, 48000);
+        assertEquals(576, phone.sample(2, 900, 1440));
+        assertEquals(1440, phone.sample(2, 1000, 1440));
+        assertEquals(1632, phone.sample(3, 2000, 1920));
+        // A hardware buffer never follows the network target.
+        AudioBufferPolicy device = new AudioBufferPolicy(96, 3072, 192, 0, 0);
+        assertEquals(288, device.sample(3, 1000));
+        assertEquals(384, device.sample(4, 2000));
     }
 
     @Test public void repeatingStallsAreReportedOnce() {

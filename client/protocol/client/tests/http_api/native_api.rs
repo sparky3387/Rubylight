@@ -1,0 +1,616 @@
+//! The Rubylight native API v1 against `rubylight-native-api`'s JSON fixtures and
+//! `HostClient` talking to a mock HTTPS host that checks the pinned certificate, the client
+//! certificate, the paths and the POST content type. Hosts without the field are covered at the
+//! parse layer in `http/serverinfo.rs`.
+use super::{
+    MockHost, Reply, ServerOptions, client_identity, host_identity, other_host_identity,
+    paired_client, serve_tls,
+};
+use nightjar_core::http::native_api::audio::{Audio, AudioWrite};
+use nightjar_core::http::native_api::capabilities::Capabilities;
+use nightjar_core::http::native_api::error::{ApiError, ErrorBody, ErrorCode};
+use nightjar_core::http::native_api::library::Library;
+use nightjar_core::http::native_api::monitor_switch::StreamDisplaysResponse;
+use nightjar_core::http::native_api::party_audio::PartyAudioState;
+use nightjar_core::http::native_api::privacy_curtain::PrivacyCurtainStatus;
+use nightjar_core::http::native_api::radeon::{Radeon, SettingsWrite};
+use nightjar_core::http::native_api::session::{
+    ActionId, CouchMenu, CouchMenuRequest, Owner, Session, SessionApp, State,
+};
+use nightjar_core::http::native_api::wake::{AdapterKind, TargetState, Wake};
+use nightjar_core::http::{ClientIdentity, Error, HostClient, LaunchRequest, ServerInfo};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../native-api/tests/fixtures");
+const NAMES: [&str; 39] = [
+    "capabilities",
+    "library",
+    "session",
+    "session_launcher",
+    "radeon",
+    "settings_write",
+    "error",
+    "error_explained",
+    "wake",
+    "wake_relay",
+    "wake_relay_enrolled",
+    "audio",
+    "audio_write",
+    "files",
+    "folder_entries",
+    "folders",
+    "pairing_requests",
+    "power",
+    "update",
+    "quick_suspend",
+    "quick_suspend_refused",
+    "dvr",
+    "dvr_record",
+    "dvr_clips",
+    "stream_doctor",
+    "hub_snapshot",
+    "party_audio",
+    "privacy_curtain",
+    "monitor_switch",
+    "workstation_agent",
+    "workstation_apps",
+    "workstation_browser",
+    "workstation_displays",
+    "workstation_manage",
+    "workstation_session_refused",
+    "workstation_session_ticket",
+    "workstation_status",
+    "workstation_viewers",
+    "workstation_workspaces",
+];
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(format!("{FIXTURES}/{name}.json")).unwrap()
+}
+
+/// Parses a fixture and writes it back: a field the types drop or rename fails here.
+fn round_trip<T: DeserializeOwned + Serialize + PartialEq + std::fmt::Debug>(name: &str) -> T {
+    let text = fixture(name);
+    let typed: T = serde_json::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
+    assert_eq!(
+        serde_json::to_value(&typed).unwrap(),
+        serde_json::from_str::<Value>(&text).unwrap(),
+        "{name}"
+    );
+    typed
+}
+
+#[test]
+fn the_hosts_fixtures_parse_and_write_back() {
+    let capabilities: Capabilities = round_trip("capabilities");
+    assert_eq!(capabilities.api_version, 1);
+    assert!(capabilities.permissions.launch && !capabilities.permissions.host_control);
+    let library: Library = round_trip("library");
+    assert_eq!(library.games.len(), 2);
+    assert!(library.games[1].running && library.games[1].game_id.is_none());
+    let session: Session = round_trip("session");
+    assert_eq!(
+        (session.state, session.owner),
+        (State::Suspended, Owner::You)
+    );
+    assert_eq!(session.actions.len(), 4);
+    let radeon: Radeon = round_trip("radeon");
+    assert!(radeon.host_control && radeon.writable_now);
+    let write: SettingsWrite = round_trip("settings_write");
+    assert_eq!((write.gpu, write.changes.len()), (11520, 2));
+    let error: ErrorBody = round_trip("error");
+    assert_eq!(error.error.code, ErrorCode::HostControlRequired);
+    let explained: ErrorBody = round_trip("error_explained");
+    assert_eq!(explained.error.code, ErrorCode::DriverRejected);
+    assert!(explained.error.title.is_some() && explained.error.technical_detail.is_some());
+    let wake: Wake = round_trip("wake");
+    assert_eq!(wake.primary.as_deref(), Some("02:7C:16:B4:13:4F"));
+    assert_eq!(
+        (wake.targets[0].kind, wake.targets[0].state),
+        (AdapterKind::Ethernet, TargetState::Ready)
+    );
+    assert_eq!(wake.targets[0].broadcasts, ["192.168.4.255"]);
+    let _: Audio = round_trip("audio");
+    let _: AudioWrite = round_trip("audio_write");
+    let _: PartyAudioState = round_trip("party_audio");
+    let _: PrivacyCurtainStatus = round_trip("privacy_curtain");
+    let _: StreamDisplaysResponse = round_trip("monitor_switch");
+    let _: nightjar_core::http::native_api::workstation_agent::WorkstationAgentStatus =
+        round_trip("workstation_agent");
+    let _: nightjar_core::http::native_api::workstation_workspaces::Response =
+        round_trip("workstation_workspaces");
+    let _: nightjar_core::http::native_api::workstation::Status = round_trip("workstation_status");
+    let _: nightjar_core::http::native_api::workstation::SessionReply =
+        round_trip("workstation_session_ticket");
+    let _: nightjar_core::http::native_api::workstation::SessionReply =
+        round_trip("workstation_session_refused");
+    let _: nightjar_core::http::native_api::workstation::Viewers =
+        round_trip("workstation_viewers");
+    let _: nightjar_core::http::native_api::workstation::Displays =
+        round_trip("workstation_displays");
+    let _: nightjar_core::http::native_api::workstation::Apps = round_trip("workstation_apps");
+    let _: nightjar_core::http::native_api::workstation::Manage = round_trip("workstation_manage");
+    let _: nightjar_core::http::native_api::workstation::Browser =
+        round_trip("workstation_browser");
+}
+
+/// Every JSON fixture in `rubylight-native-api/tests/fixtures` is listed in `NAMES` and readable.
+#[test]
+fn the_fixture_list_matches_the_native_api_fixtures_directory() {
+    let on_disk: BTreeSet<String> = std::fs::read_dir(FIXTURES)
+        .unwrap_or_else(|e| panic!("{FIXTURES}: {e}"))
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .map(|path| path.file_stem().unwrap().to_str().unwrap().to_owned())
+        .collect();
+    let listed: BTreeSet<String> = NAMES.iter().map(|&name| name.to_owned()).collect();
+    assert_eq!(listed.len(), NAMES.len(), "NAMES contains duplicates");
+    assert_eq!(on_disk, listed, "NAMES drifted from {FIXTURES}");
+    for name in NAMES {
+        let text = fixture(name);
+        assert!(!text.is_empty(), "{name}.json must not be empty");
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// A mock HTTPS host.
+
+/// Serves `handler(method, path, body) -> (status, body)` over TLS, asking for a client certificate.
+fn serve(handler: impl Fn(&str, &str, &[u8]) -> (u16, String) + Send + 'static) -> MockHost {
+    serve_as(host_identity(), handler)
+}
+
+/// [`serve`] with the TLS certificate of `identity`.
+fn serve_as(
+    identity: &ClientIdentity,
+    handler: impl Fn(&str, &str, &[u8]) -> (u16, String) + Send + 'static,
+) -> MockHost {
+    serve_tls(
+        identity,
+        ServerOptions {
+            mandatory_client_cert: false,
+            read_body: true,
+            ignore_write_errors: false,
+        },
+        move |method, path, body| {
+            let (status, reply) = handler(method, path, body);
+            Reply {
+                status,
+                content_type: "application/json; charset=utf-8",
+                cache_control: Some("no-store"),
+                body: reply.into_bytes(),
+            }
+        },
+    )
+}
+
+fn error_body(code: ErrorCode, message: &str) -> String {
+    serde_json::to_string(&ErrorBody {
+        error: ApiError::new(code, message),
+    })
+    .unwrap()
+}
+
+#[test]
+fn every_call_reaches_its_path_with_the_certificate_and_the_content_type() {
+    let idle_session = json!({
+        "revision": 43,
+        "state": "idle",
+        "owner": "none",
+        "app": null,
+        "game_running": false,
+        "actions": []
+    })
+    .to_string();
+    let host = serve(move |method, path, _| match (method, path) {
+        ("GET", "/api/native/v1/capabilities") => (200, fixture("capabilities")),
+        ("GET", "/api/native/v1/library") => (200, fixture("library")),
+        ("GET", "/api/native/v1/session") => (200, fixture("session")),
+        (
+            "POST",
+            "/api/native/v1/session/disconnect"
+            | "/api/native/v1/session/end"
+            | "/api/native/v1/session/close-game",
+        ) => (200, idle_session.clone()),
+        ("GET", "/api/native/v1/radeon")
+        | ("POST", "/api/native/v1/radeon/settings" | "/api/native/v1/radeon/restore") => {
+            (200, fixture("radeon"))
+        }
+        other => (404, error_body(ErrorCode::NotFound, &format!("{other:?}"))),
+    });
+    let client = paired_client(&host);
+
+    let capabilities = client.native_capabilities().unwrap();
+    assert_eq!(
+        capabilities.features,
+        [
+            "library",
+            "session",
+            "session.close_game",
+            "radeon.read",
+            "radeon.write",
+            "files.upload",
+            "files.download"
+        ]
+    );
+    assert_eq!(client.library().unwrap().library.games[0].title, "Dota 2");
+    let session = client.session().unwrap();
+    assert_eq!(
+        (session.state, session.owner),
+        (State::Suspended, Owner::You)
+    );
+    assert_eq!(
+        session.app,
+        Some(SessionApp {
+            install_id: "c6f1a9a4-4b51-5f43-9d0b-7a2b1c2d3e4f".into(),
+            app_id: 1093052211,
+            title: "Dota 2".into()
+        })
+    );
+    for action in [ActionId::Disconnect, ActionId::End, ActionId::CloseGame] {
+        assert_eq!(client.session_action(action).unwrap().state, State::Idle);
+    }
+    assert!(client.radeon().unwrap().writable_now);
+    let write: SettingsWrite = serde_json::from_str(&fixture("settings_write")).unwrap();
+    assert!(client.write_radeon(&write).unwrap().host_control);
+    assert_eq!(client.restore_radeon().unwrap().revision, 7);
+
+    let seen = host.seen.lock().unwrap();
+    let requests: Vec<_> = seen
+        .iter()
+        .map(|s| format!("{} {}", s.method, s.path))
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            "GET /api/native/v1/capabilities",
+            "GET /api/native/v1/library",
+            "GET /api/native/v1/session",
+            "POST /api/native/v1/session/disconnect",
+            "POST /api/native/v1/session/end",
+            "POST /api/native/v1/session/close-game",
+            "GET /api/native/v1/radeon",
+            "POST /api/native/v1/radeon/settings",
+            "POST /api/native/v1/radeon/restore",
+        ]
+    );
+    for request in seen.iter() {
+        assert_eq!(
+            request.client_certificate.as_deref(),
+            Some(client_identity().certificate_der()),
+            "{}",
+            request.path
+        );
+        assert!(request.query.contains("uniqueid="), "{}", request.query);
+        if request.method == "POST" {
+            assert_eq!(
+                request.content_type.as_deref(),
+                Some("application/json"),
+                "{}",
+                request.path
+            );
+        } else {
+            assert!(request.content_type.is_none() && request.body.is_empty());
+        }
+    }
+    // Actions and restore post an empty object; a write posts the host's request type as it is.
+    assert_eq!(seen[3].body, b"{}");
+    assert_eq!(seen[8].body, b"{}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&seen[7].body).unwrap(),
+        serde_json::from_str::<Value>(&fixture("settings_write")).unwrap()
+    );
+    // The shared native-api request type accepts exactly what the client sent.
+    assert!(serde_json::from_slice::<SettingsWrite>(&seen[7].body).is_ok());
+}
+
+#[test]
+fn resume_is_not_a_native_post() {
+    let host = serve(|_, _, _| (500, String::new()));
+    let client = paired_client(&host);
+    assert!(matches!(
+        client.session_action(ActionId::Resume),
+        Err(Error::InvalidArgument(_))
+    ));
+    assert!(host.seen.lock().unwrap().is_empty());
+}
+
+#[test]
+fn the_couch_menu_posts_open_and_wake_reads_the_targets() {
+    let host = serve(|method, path, body| match (method, path) {
+        ("POST", "/api/native/v1/session/couch-menu") => {
+            let request: CouchMenuRequest = serde_json::from_slice(body).unwrap();
+            (200, json!({ "open": request.open }).to_string())
+        }
+        ("GET", "/api/native/v1/wake") => (200, fixture("wake")),
+        other => (404, error_body(ErrorCode::NotFound, &format!("{other:?}"))),
+    });
+    let client = paired_client(&host);
+    assert_eq!(client.couch_menu(true).unwrap(), CouchMenu { open: true });
+    let wake = client.wake().unwrap();
+    assert_eq!(
+        wake.targets
+            .iter()
+            .map(|target| target.mac.as_str())
+            .collect::<Vec<_>>(),
+        ["02:7C:16:B4:13:4F", "02:E0:4C:68:00:01"]
+    );
+
+    let seen = host.seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|s| format!("{} {}", s.method, s.path))
+            .collect::<Vec<_>>(),
+        [
+            "POST /api/native/v1/session/couch-menu",
+            "GET /api/native/v1/wake"
+        ]
+    );
+    assert_eq!(seen[0].body, br#"{"open":true}"#);
+    assert_eq!(seen[0].content_type.as_deref(), Some("application/json"));
+}
+
+#[test]
+fn audio_reads_the_switches_and_writes_the_contracts_request() {
+    let host = serve(|method, path, body| match (method, path) {
+        ("GET", "/api/native/v1/audio") => (200, fixture("audio")),
+        ("POST", "/api/native/v1/audio/settings") => {
+            // The contract's request type, which the host parses and which refuses unknown fields,
+            // takes the body.
+            let write: AudioWrite = serde_json::from_slice(body).unwrap();
+            assert_eq!(write.changes.len(), 2);
+            (200, fixture("audio"))
+        }
+        other => (404, error_body(ErrorCode::NotFound, &format!("{other:?}"))),
+    });
+    let client = paired_client(&host);
+    let audio = client.audio().unwrap();
+    assert_eq!(audio.revision, 3);
+    let write: AudioWrite = serde_json::from_str(&fixture("audio_write")).unwrap();
+    assert_eq!(client.write_audio(&write).unwrap(), audio);
+
+    let seen = host.seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|s| format!("{} {}", s.method, s.path))
+            .collect::<Vec<_>>(),
+        [
+            "GET /api/native/v1/audio",
+            "POST /api/native/v1/audio/settings"
+        ]
+    );
+    assert_eq!(seen[1].content_type.as_deref(), Some("application/json"));
+    assert_eq!(
+        serde_json::from_slice::<Value>(&seen[1].body).unwrap(),
+        serde_json::from_str::<Value>(&fixture("audio_write")).unwrap()
+    );
+}
+
+#[test]
+fn quick_suspend_reads_pauses_and_resumes_and_a_refusal_is_an_answer() {
+    use nightjar_core::http::native_api::quick_suspend::{QuickSuspendRequest, SuspendState};
+    let host = serve(|method, path, body| match (method, path) {
+        ("GET", "/api/native/v1/session/suspend") => (200, fixture("quick_suspend")),
+        ("POST", "/api/native/v1/session/suspend") => {
+            // The contract's request, which refuses unknown fields, takes the body.
+            let _: QuickSuspendRequest = serde_json::from_slice(body).unwrap();
+            (200, fixture("quick_suspend_refused"))
+        }
+        ("POST", "/api/native/v1/session/resume") => (200, fixture("quick_suspend")),
+        other => (404, error_body(ErrorCode::NotFound, &format!("{other:?}"))),
+    });
+    let client = paired_client(&host);
+    let paused = client.quick_suspend().unwrap();
+    assert_eq!(paused.state, SuspendState::Suspended);
+    assert_eq!(paused.suspended_by.as_deref(), Some("Living room TV"));
+    let refused = client.suspend_game().unwrap();
+    assert_eq!(
+        (refused.state, refused.reason.as_str()),
+        (SuspendState::Refused, "anti_cheat_detected")
+    );
+    assert!(refused.message.is_some());
+    assert_eq!(client.resume_game().unwrap(), paused);
+    let seen = host.seen.lock().unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|s| format!("{} {}", s.method, s.path))
+            .collect::<Vec<_>>(),
+        [
+            "GET /api/native/v1/session/suspend",
+            "POST /api/native/v1/session/suspend",
+            "POST /api/native/v1/session/resume"
+        ]
+    );
+    assert_eq!(seen[1].content_type.as_deref(), Some("application/json"));
+}
+
+#[test]
+fn a_refused_couch_menu_keeps_its_code() {
+    for code in [
+        ErrorCode::NoSession,
+        ErrorCode::NotSessionOwner,
+        ErrorCode::PermissionRequired,
+        ErrorCode::TemporarilyUnavailable,
+    ] {
+        let host = serve(move |_, _, _| (code.status(), error_body(code, "Not now.")));
+        let error = paired_client(&host).couch_menu(true).unwrap_err();
+        assert_eq!(error.api_error().map(|api| api.code), Some(code));
+        assert_eq!(error.http_status(), Some(code.status()));
+    }
+}
+
+#[test]
+fn error_answers_carry_the_code_and_the_status() {
+    // The host answers each code with the status the crate says it does.
+    let codes = [
+        ErrorCode::NotPaired,
+        ErrorCode::PermissionRequired,
+        ErrorCode::HostControlRequired,
+        ErrorCode::NotFound,
+        ErrorCode::InvalidRequest,
+        ErrorCode::InvalidValue,
+        ErrorCode::NotWritable,
+        ErrorCode::NoSession,
+        ErrorCode::NotSessionOwner,
+        ErrorCode::SessionBusy,
+        ErrorCode::DriverRejected,
+        ErrorCode::TemporarilyUnavailable,
+        ErrorCode::Internal,
+    ];
+    for code in codes {
+        let host = serve(move |_, _, _| (code.status(), error_body(code, "Plain English.")));
+        let error = paired_client(&host).session().unwrap_err();
+        let api = error
+            .api_error()
+            .unwrap_or_else(|| panic!("{code:?}: {error}"));
+        assert_eq!((api.code, api.message.as_str()), (code, "Plain English."));
+        assert_eq!(error.http_status(), Some(code.status()));
+        assert_eq!(error.to_string(), "Plain English.");
+    }
+
+    // A code from a newer host keeps its status.
+    let host = serve(|_, _, _| {
+        (
+            418,
+            r#"{"error":{"code":"teapot","message":"A newer host.","retry_after_ms":250}}"#.into(),
+        )
+    });
+    let error = paired_client(&host).library().unwrap_err();
+    let api = error.api_error().unwrap();
+    assert_eq!(
+        (api.code, api.retry_after_ms),
+        (ErrorCode::Unknown, Some(250))
+    );
+    assert_eq!(error.http_status(), Some(418));
+
+    // A 404 with no error body is a host without the native API (2.6.x, Sunshine, Apollo).
+    let host = serve(|_, _, _| (404, "<html>Not Found</html>".into()));
+    let error = paired_client(&host).native_capabilities().unwrap_err();
+    assert!(
+        matches!(error, Error::NotFound(ref url) if url == "/api/native/v1/capabilities"),
+        "{error:?}"
+    );
+    assert_eq!(error.http_status(), Some(404));
+
+    // A proxy's empty 502 is a plain status error.
+    let host = serve(|_, _, _| (502, String::new()));
+    let error = paired_client(&host).radeon().unwrap_err();
+    assert!(
+        matches!(error, Error::Status { code: 502, .. }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn every_request_is_a_full_handshake_with_the_client_certificate() {
+    // Sunshine and Vibepollo identify the client per handshake and fail a resumed one with
+    // internal_error (#39). The mock host offers resumption, as rustls does by default.
+    let host = serve(|_, _, _| (200, fixture("session")));
+    let client = paired_client(&host);
+    for _ in 0..3 {
+        client.session().unwrap();
+    }
+    let seen = host.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    for request in seen.iter() {
+        assert_eq!(request.handshake, Some(rustls::HandshakeKind::Full));
+        assert!(request.client_certificate.is_some());
+    }
+}
+
+#[test]
+fn a_resume_after_a_settings_change_asks_for_the_new_mode() {
+    // Nightjar issue #85: the game started at 1080p60 keeps running, the settings change to
+    // 1600p144, and the rejoin must ask a Sunshine-family host for the new mode as Moonlight's
+    // /resume does; the host applies it there.
+    let host = serve(|_, path, _| {
+        match path {
+        "/launch" => (200, "<root status_code=\"200\"><gamesession>1</gamesession><sessionUrl0>rtsp://127.0.0.1:48010</sessionUrl0></root>".into()),
+        "/resume" => (200, "<root status_code=\"200\"><resume>1</resume><sessionUrl0>rtsp://127.0.0.1:48010</sessionUrl0></root>".into()),
+        other => (404, other.to_owned()),
+    }
+    });
+    let client = paired_client(&host);
+    let info = ServerInfo::parse(
+        "<root status_code=\"200\"><hostname>PC</hostname><appversion>7.1.431.-1</appversion>\
+         <uniqueid>host</uniqueid><PairStatus>1</PairStatus><state>SUNSHINE_SERVER_BUSY</state>\
+         <currentgame>881448767</currentgame></root>",
+        47989,
+    )
+    .unwrap();
+    let first = LaunchRequest {
+        app_id: 881448767,
+        width: 1920,
+        height: 1080,
+        fps: 60,
+        ..LaunchRequest::default()
+    };
+    assert!(client.launch(&first, &info).unwrap().is_some());
+    let changed = LaunchRequest {
+        width: 2560,
+        height: 1600,
+        fps: 144,
+        ..first
+    };
+    assert!(client.resume(&changed, &info).unwrap().is_some());
+    let seen = host.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].path, "/launch");
+    assert!(
+        seen[0].query.contains("&mode=1920x1080x60&"),
+        "{}",
+        seen[0].query
+    );
+    assert_eq!(seen[1].path, "/resume");
+    assert!(
+        seen[1].query.contains("&mode=2560x1600x144&"),
+        "{}",
+        seen[1].query
+    );
+    assert!(!seen[1].query.contains("1920x1080"), "{}", seen[1].query);
+}
+
+#[test]
+fn an_unpaired_client_does_not_connect() {
+    let client = HostClient::new("127.0.0.1", 1, client_identity())
+        .unwrap()
+        .with_https_port(1);
+    assert!(matches!(client.session(), Err(Error::NotPaired)));
+    assert!(matches!(
+        client.write_radeon(&serde_json::from_str(&fixture("settings_write")).unwrap()),
+        Err(Error::NotPaired)
+    ));
+}
+
+#[test]
+fn another_host_certificate_is_refused_for_every_native_call() {
+    // The client pinned host_identity() at pairing; a host showing another certificate gets
+    // no request through, whatever it would answer.
+    let other = other_host_identity();
+    assert_ne!(other.certificate_pem(), host_identity().certificate_pem());
+    let host = serve_as(other, |_, _, _| (200, fixture("session")));
+    let client = paired_client(&host);
+    assert!(matches!(client.session(), Err(Error::CertificateMismatch)));
+    assert!(matches!(
+        client.session_action(ActionId::End),
+        Err(Error::CertificateMismatch)
+    ));
+    assert!(matches!(
+        client.native_capabilities(),
+        Err(Error::CertificateMismatch)
+    ));
+    assert!(host.seen.lock().unwrap().is_empty());
+}
+
+// Stream DVR's calls.
+#[path = "native_api/dvr.rs"]
+mod dvr;
+#[path = "native_api/session_controls.rs"]
+mod session_controls;
+#[path = "native_api/workstation_workspaces.rs"]
+mod workstation_workspaces;

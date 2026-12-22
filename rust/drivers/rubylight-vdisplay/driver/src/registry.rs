@@ -17,6 +17,9 @@ use crate::monitor::Monitor;
 
 struct Registry {
     monitors: Vec<Arc<Monitor>>,
+    /// Connector ids whose monitors were unlinked but whose teardown / `IddCxMonitorDeparture`
+    /// is still in flight (`(monitor_id, owner)`), preventing immediate connector-index reuse.
+    departing: Vec<(u32, u32)>,
     /// The last list of a departed monitor per id, unioned into the next monitor with that
     /// id: Windows pins the settable modes at arrival, so this is what lets a return to an
     /// earlier size be an in-place mode set instead of a hotplug.
@@ -27,6 +30,7 @@ impl Registry {
     const fn new() -> Self {
         Self {
             monitors: Vec::new(),
+            departing: Vec::new(),
             mode_history: Vec::new(),
         }
     }
@@ -46,6 +50,7 @@ impl Registry {
             .monitors
             .iter()
             .map(|m| (m.id, m.owner == owner))
+            .chain(self.departing.iter().map(|&(id, o)| (id, o == owner)))
             .collect();
         let id = modes::choose_id(&live, preferred_id, exact)?;
         if let Some((_, prev)) = self.mode_history.iter().find(|(i, _)| *i == id) {
@@ -84,14 +89,39 @@ pub fn all() -> Vec<Arc<Monitor>> {
 }
 
 /// Unlink every monitor matching `pred` for the caller to tear down lock-free.
+/// Each removed monitor's connector id stays reserved until [`release_departing`] (or
+/// [`clear_departing`] on device removal).
 pub fn remove(pred: impl Fn(&Monitor) -> bool) -> Vec<Arc<Monitor>> {
     let mut reg = registry();
     let (gone, keep): (Vec<_>, Vec<_>) = reg.monitors.drain(..).partition(|m| pred(m));
     reg.monitors = keep;
     for m in &gone {
         record_modes(&mut reg, m);
+        reg.departing.push((m.id, m.owner));
     }
     gone
+}
+
+/// Reserve `(id, owner)` while an out-of-band `IddCxMonitorDeparture` runs.
+pub fn reserve_departing(id: u32, owner: u32) {
+    registry().departing.push((id, owner));
+}
+
+/// Release one departing connector reservation after `IddCxMonitorDeparture` completes.
+pub fn release_departing(id: u32, owner: u32) {
+    let mut reg = registry();
+    if let Some(pos) = reg
+        .departing
+        .iter()
+        .position(|&(i, o)| i == id && o == owner)
+    {
+        reg.departing.swap_remove(pos);
+    }
+}
+
+/// Clear all departing connector reservations on full device removal.
+pub fn clear_departing() {
+    registry().departing.clear();
 }
 
 fn record_modes(reg: &mut Registry, monitor: &Monitor) {

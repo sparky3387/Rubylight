@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::strings::en;
 
+pub use art::ArtFiles;
 #[cfg(test)]
 use art::art_app;
-pub use art::ArtFiles;
 pub use defaults_gen::{
     CONTROL_CENTER_SCALE_STEPS, DEADZONE, DESKTOP_OVERRIDE_KEYS, DESKTOP_SETTING_KEYS,
     DISPLAY_SCALES, GUIDE_HOLD_MS, MIC_GAIN, MIC_GAIN_STEP, RENDER_SCALE, SHARP_COLOR_KEYS,
@@ -40,6 +40,7 @@ pub use store::*;
 pub struct Settings {
     /// Schema migration marker for `settings.json` (1 = one-time `auto_reconnect` and `ui_zoom`
     /// default migrations applied; 2 = one-time `mouse_mode` Capture -> Automatic default
+    /// migration applied; 3 = one-time `hide_connection_warnings` false -> true default
     /// migration applied).
     pub settings_version: u32,
     /// 0x0 is the display's native resolution.
@@ -74,6 +75,9 @@ pub struct Settings {
     pub prefer_yuv444: bool,
     /// "10-bit color (SDR)" (Experimental): offers Main10 without asking for HDR.
     pub sdr_10bit: bool,
+    /// "Native decoders": decode with the built-in hardware decoders instead of
+    /// FFmpeg where available (the native rungs in `stream::pipeline`).
+    pub native_decoders: bool,
     pub audio: AudioChannels,
     /// Preferred SDL playback device name; empty uses the OS default audio output.
     pub audio_output_device: String,
@@ -92,9 +96,13 @@ pub struct Settings {
     pub windowed_launcher: bool,
     pub video_scaling: VideoScaling,
     pub align_video_top: bool,
-    /// The display has variable refresh (G-Sync, FreeSync, HDMI VRR); enables Real VRR and
-    /// tear-free pacing automatically.
+    /// The display has variable refresh (G-Sync, FreeSync, HDMI VRR).
     pub vrr: bool,
+    /// Tear-free VRR (Windows and Linux, with `vrr`): On (`true`, default) waits out a scan
+    /// under way on Windows, commits synchronized flips on Linux KMS, and keeps `MAILBOX` on
+    /// Wayland; Fastest (`false`) presents immediately (`IMMEDIATE` on Wayland, async flips on
+    /// KMS, no scan-wait on Windows) for lowest latency and may tear.
+    pub vrr_tear_free: bool,
     /// Without VRR: wait for the display's refresh (no tearing).
     pub vsync: bool,
     /// Without VRR: how pictures wait for the display (Android's `frame_pacing`).
@@ -104,6 +112,9 @@ pub struct Settings {
     /// refreshes (`nightjar_policy::vsync::refreshes_per_frame`). The client holds each picture until
     /// the refresh that opens its turn and keeps the swap chain's sync interval at 1.
     pub fractional_vsync: bool,
+    /// Display phase lock (Android's `checkbox_phase_lock`): send display-latch timing reports
+    /// (`0x5530`) to compatible hosts so captures land right before scanout.
+    pub phase_lock: bool,
     /// The performance overlay is on (Android's `checkbox_enable_perf_overlay`), showing
     /// `overlay_mode` in the `overlay_position` corner. The stream menu and its shortcut change
     /// these and keep them.
@@ -157,6 +168,9 @@ pub struct Settings {
     /// What Y, X, LB and RB run while the stream menu is open; a button not here keeps its own.
     pub stream_menu_buttons: nightjar_policy::stream_menu::Buttons,
     pub controller_mouse: bool,
+    /// Hold Start (400 ms) 8-sector radial quick wheel. Off by default so Hold-Start controller
+    /// mouse mode (750 ms) is preserved unless opted in.
+    pub gamepad_radial_wheel: bool,
     pub analog_scrolling: AnalogScrolling,
     pub mouse_fixed_step: bool,
     /// Controller mouse sensitivity in percent (25 to 200; 100 is default).
@@ -207,8 +221,9 @@ pub struct Settings {
     /// "Wait through network dropouts": one of `nightjar_policy::recovery::NETWORK_GRACE_CHOICES_S`
     /// in ms, or Off (anything up to the connection's own timeout; 3 s by default).
     pub network_grace_ms: u32,
-    /// "Hide connection warnings": a stream shows no warnings about a poor connection (Android's
-    /// `checkbox_disable_warnings`). Off by default.
+    /// "Hide connection warnings": suppresses automatic in-stream and post-stream warnings,
+    /// hints, and stutter popups (Android's `checkbox_disable_warnings`). On by default; manual
+    /// Stream Doctor in the Control Center remains available on demand.
     pub hide_connection_warnings: bool,
     /// Client roaming (Experimental): keep the stream when this device changes networks, with a
     /// Rubylight PC that supports it. On by default.
@@ -220,6 +235,10 @@ pub struct Settings {
     /// up to the offer (8192 at most). Fewer, larger packets save CPU and interrupts at high
     /// bitrates; every hop must carry 9000-byte frames. Off by default.
     pub jumbo_frames: bool,
+    /// Keep Wi-Fi awake (Android's `checkbox_wifi_keepawake`): on Wi-Fi with a Rubylight PC that
+    /// offers it, asks the host to send tiny 4-byte keep-awake datagrams during silent video gaps
+    /// so aggressive Wi-Fi power saving does not batch frames into stutters. Off by default.
+    pub wifi_keepawake: bool,
     /// `--packet-size`: a video packet size for this run only, including the encryption header
     /// (0 follows the stream's route and the setting). Never above the PC's per-stream offer.
     #[serde(skip)]
@@ -237,6 +256,9 @@ pub struct Settings {
     /// The USB devices (vendor:product, `usb::auto_key`) attached to the PC whenever they are
     /// plugged in during a stream; ticked per device in the stream controls. Empty by default.
     pub usb_auto: Vec<String>,
+    /// USB devices (vendor:product, `usb::auto_key`) hidden from the stream controls and never
+    /// offered or auto-forwarded (e.g. built-in cameras or network adapters, nightjar#369).
+    pub usb_ignored: Vec<String>,
     /// Clipboard sync: what is copied here goes on the PC's clipboard and the PC's copies come
     /// here, as text, with a Rubylight PC that allows this device its clipboard (0x5508,
     /// stream/clipboard_sync.rs). Off by default.
@@ -306,6 +328,8 @@ pub struct Settings {
     pub home_layout: HomeLayout,
     pub home_group: HomeGroup,
     pub home_card_size: CardSize,
+    /// iPhone Duo open: the launcher's side bar stands at the right edge, not the left.
+    pub duo_rail_right: bool,
     /// What Home's rows and All games sort by, and which way.
     pub home_sort: HomeSort,
     pub home_order: HomeOrder,
@@ -313,6 +337,10 @@ pub struct Settings {
     /// setting, so no row, reset, profile or per-PC or per-game value has it. A search or a link
     /// that opens the fold for a section behind it does not change it.
     pub settings_more_open: bool,
+    /// Per-section "More … settings" folds the user left expanded (English section names), kept
+    /// across restarts as Android's `SettingsScreenState` remembers them (`nightjar#422`). No
+    /// setting, so no row, reset, profile or per-PC or per-game override carries it.
+    pub settings_more_sections: Vec<String>,
     /// The PC Home's "Set up for this device and …" card is about, offered once after the first
     /// pairing and cleared when dismissed. No setting, as `settings_more_open`.
     pub setup_card_host: Option<u64>,
@@ -327,6 +355,9 @@ pub struct Settings {
     pub control_center_scale: u32,
     /// Brighter text, black surfaces and thicker outlines and focus rings.
     pub high_contrast: bool,
+    /// Show the featured game's hero artwork and ambient backdrop behind Home (Android's
+    /// `checkbox_home_artwork`). Does not affect tile covers or game detail pages.
+    pub home_artwork: bool,
     /// "Show debug settings" (Android's `checkbox_show_debug_settings`): the settings list shows the
     /// Debug section. It shows anyway while a Debug setting is not at its default. Not a per-PC or
     /// per-game override.
@@ -404,6 +435,21 @@ pub struct Settings {
     pub gamepad_motion_fallback: bool,
     /// Allow Bluetooth HFP microphone routing on mobile (may lower Bluetooth audio quality).
     pub mic_allow_bluetooth: bool,
+    /// Workstation keyboard shortcut routing (`local`, `remote`, or `smart`).
+    pub work_shortcut_mode: WorkShortcutMode,
+    /// Desktop-only: master switch allowing a local MCP computer-use client to capture frames and
+    /// inject input. Disabled by default; never overridable per PC, game, or profile.
+    pub mcp_computer_use_enabled: bool,
+    /// Desktop-only: require explicit human approval before an MCP agent can send input.
+    pub mcp_require_session_approval: bool,
+    /// Desktop-only: cooldown after human input before an MCP agent may resume (500..=60000 ms).
+    #[serde(deserialize_with = "migrate::mcp_cooldown_ms")]
+    pub mcp_human_takeover_cooldown_ms: u32,
+    /// Desktop-only: sliding 1-second cap on MCP agent input actions (1..=60).
+    #[serde(deserialize_with = "migrate::mcp_max_actions_per_sec")]
+    pub mcp_max_actions_per_sec: u32,
+    /// Desktop-only: prefer an isolated spectator virtual display during MCP agent control.
+    pub mcp_spectator_virtual_display: bool,
 }
 
 impl Default for Settings {
@@ -446,7 +492,28 @@ pub fn step_zoom(percent: u32, direction: i32) -> u32 {
     UI_ZOOM_STEPS[at as usize]
 }
 
+/// iPhone Duo: offered right after Native there, and what it starts with. As wide as the open
+/// screen, and low enough that a maximised window's close sign clears the round corner when Fit draws
+/// it pixel for pixel; under Native the corner hides most of it. Only the picture's outermost corners
+/// are still cut.
+pub const DUO_RESOLUTION: (u32, u32) = (2670, 1808);
+
+/// The bitrate an iPhone Duo starts with.
+pub const DUO_BITRATE_KBPS: u32 = 80_000;
+
 impl Settings {
+    /// What a new install starts with on an iPhone Duo instead of the usual defaults; an install
+    /// that has settings keeps them. Multi-touch, the glass being the size of a small tablet's. The
+    /// keyboard stays down when a text field on the PC takes the focus, as it covers half of the
+    /// picture; the Control Center opens it. The picture has the size made for the open screen
+    /// ([`DUO_RESOLUTION`]) at [`DUO_BITRATE_KBPS`].
+    pub fn start_on_duo(&mut self) {
+        self.touch_mode = nightjar_policy::touch_modes::TouchMode::MultiTouch;
+        self.keyboard_follows_text_fields = false;
+        (self.width, self.height) = DUO_RESOLUTION;
+        self.bitrate_kbps = DUO_BITRATE_KBPS;
+    }
+
     /// Whether these settings draw through the GPU renderer, which Linux picks at start: SDL's
     /// "gpu" renderer runs the shader passes (packed full chroma, HDR, PyroWave, upscaling, and
     /// the plane pass that 4:4:4 and 10-bit pictures need).
@@ -459,7 +526,10 @@ impl Settings {
     pub fn gpu_need(&self) -> Option<&'static str> {
         [
             (self.codec.is_pyrowave(), en("PyroWave")),
-            (self.upscaling.is_shader() || self.upscaling == Upscaling::Ai, "upscaling"),
+            (
+                self.upscaling.is_shader() || self.upscaling == Upscaling::Ai,
+                "upscaling",
+            ),
             (self.prefer_yuv444, "4:4:4"),
             (self.sdr_10bit, "10-bit SDR"),
             (self.hdr, en("HDR")),
@@ -471,6 +541,23 @@ impl Settings {
     pub fn field_differs(&self, other: &Self, key: &str) -> bool {
         override_fields::field_differs(self, other, key).unwrap_or(false)
     }
+
+    /// Builds the fail-closed MCP computer-use guardrail configuration from these settings.
+    pub fn mcp_guard_config(&self) -> rubylight_native_api::mcp_ipc::AgentGuardConfig {
+        rubylight_native_api::mcp_ipc::AgentGuardConfig {
+            enabled: self.mcp_computer_use_enabled,
+            require_session_approval: self.mcp_require_session_approval,
+            human_takeover_cooldown_ms: u64::from(
+                self.mcp_human_takeover_cooldown_ms.clamp(500, 60_000),
+            ),
+            max_actions_per_sec: self.mcp_max_actions_per_sec.clamp(
+                rubylight_native_api::mcp_ipc::MIN_MAX_ACTIONS_PER_SEC,
+                rubylight_native_api::mcp_ipc::MAX_MAX_ACTIONS_PER_SEC,
+            ),
+            prefer_spectator_virtual_display: self.mcp_spectator_virtual_display,
+            ..Default::default()
+        }
+    }
 }
 
 /// The settings page's name for what [`Settings::gpu_need`] found, for a refusal to translate.
@@ -480,6 +567,7 @@ pub fn gpu_need_label(need: &'static str) -> &'static str {
         "upscaling" => en("Upscaling"),
         "4:4:4" => en("4:4:4 full color"),
         "10-bit SDR" => en("10-bit SDR color"),
+        "color LUT" => en("3D LUT color calibration"),
         other => other,
     }
 }
@@ -555,6 +643,9 @@ pub(super) mod labels {
     pub const PROFILE_NAME_TAKEN: &str = en("A profile already uses that name.");
     pub const PROFILE_LIMIT: &str = en("You can save up to 50 profiles.");
     pub const PROFILE_NO_IDS: &str = en("No profile IDs available.");
+    pub const WORK_SHORTCUT_SMART: &str = en("Smart");
+    pub const WORK_SHORTCUT_LOCAL: &str = en("Local");
+    pub const WORK_SHORTCUT_REMOTE: &str = en("Remote");
 }
 
 #[cfg(test)]

@@ -180,4 +180,15 @@
     <string name="pad_zone_indicator_match">跟隨區域不透明度</string>
     <string name="pad_zone_indicator_match_value">跟隨 (%1$d%%)</string>
     <string name="pad_zone_indicator_opacity">搖桿不透明度</string>
+    <string name="pad_preset_overwrite">覆蓋</string>
+    <string name="pad_preset_overwrite_title">覆蓋預設</string>
+    <string name="pad_preset_overwrite_confirm">要以目前的版面取代「%1$s」嗎？先前的版本會保留在歷史紀錄中。</string>
+    <string name="pad_preset_overwrite_exists">名為「%1$s」的預設已存在。要以目前的版面取代嗎？先前的版本會保留在歷史紀錄中。</string>
+    <string name="pad_preset_save_as_new">另存為新預設</string>
+    <string name="pad_preset_history">歷史 (%1$d)</string>
+    <string name="pad_preset_history_title">還原先前的版本</string>
+    <string name="pad_preset_history_item">版本 %1$d · %2$s · %3$s</string>
+    <string name="pad_preset_history_landscape">橫向</string>
+    <string name="pad_preset_history_portrait">直向</string>
+    <string name="pad_preset_undo_delete">復原刪除「%1$s」</string>
 </resources>

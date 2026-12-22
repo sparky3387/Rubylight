@@ -126,6 +126,53 @@ public class HomeShelvesTest {
     }
 
     @Test
+    @Config(qualifiers = "w960dp-h540dp-land-xhdpi")
+    public void handheldDpadVisitsTheQuickPlayStripBetweenPlayAndTheLibrary() {
+        adapter.setTelevision(false);
+        adapter.setHeroes(true);
+        adapter.setFocusListener((shelf, item, card) -> { });
+        adapter.setAboveHero(from -> bar);
+        adapter.submit(model);
+        layout();
+        View play = adapter.heroPlay(list);
+        assertTrue(play.requestFocus());
+        View first = press(play, View.FOCUS_DOWN);
+        assertEquals(new ConsoleHomeAdapter.Cursor(0, 0), adapter.focusedCard(list));
+        View second = press(first, View.FOCUS_RIGHT);
+        assertEquals(new ConsoleHomeAdapter.Cursor(0, 1), adapter.focusedCard(list));
+        assertSame(first, press(second, View.FOCUS_LEFT));
+        assertSame(second, press(first, View.FOCUS_RIGHT));
+        View below = press(second, View.FOCUS_DOWN);
+        assertEquals(1, adapter.focusedCard(list).row);
+        assertSame("return to the last card", second, press(below, View.FOCUS_UP));
+        assertSame(play, press(second, View.FOCUS_UP));
+        assertSame(second, press(play, View.FOCUS_DOWN));
+        assertSame(play, press(second, View.FOCUS_UP));
+        assertSame(bar, press(play, View.FOCUS_UP));
+    }
+
+    @Test
+    @Config(qualifiers = "w1200dp-h750dp-land-xhdpi")
+    public void wideHeroAndRegularShelvesCannotExchangeCoverHolders() {
+        adapter.setTelevision(false);
+        adapter.setHeroes(true);
+        adapter.submit(model);
+        assertEquals(HomeHero.SHELF, adapter.rowKey(0));
+        ConsoleHomeAdapter.ShelfHolder hero = adapter.createViewHolder(list, adapter.getItemViewType(0));
+        ConsoleHomeAdapter.ShelfHolder row = adapter.createViewHolder(list, adapter.getItemViewType(1));
+        adapter.bindViewHolder(hero, 0);
+        adapter.bindViewHolder(row, 1);
+
+        // A regular shelf scrolled out of view. Its cards keep their size and click listener.
+        int type = row.adapter.getItemViewType(0);
+        ShelfAdapter.CardHolder cover = row.adapter.createViewHolder(row.cards, type);
+        row.cards.getRecycledViewPool().putRecycledView(cover);
+        assertEquals(0, hero.cards.getRecycledViewPool().getRecycledViewCount(hero.adapter.getItemViewType(0)));
+        ConsoleHomeAdapter.ShelfHolder next = adapter.createViewHolder(list, adapter.getItemViewType(1));
+        assertSame(cover, next.cards.getRecycledViewPool().getRecycledView(type));
+    }
+
+    @Test
     public void gamesNotAddedYetKeepTheirOwnBackdropKeysByTitle() {
         // The host found both but added neither, so both have app id 0: the title keeps them apart.
         String portal = HomeAmbience.gameKey("tower", 0, "Portal");

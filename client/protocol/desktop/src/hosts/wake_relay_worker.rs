@@ -209,7 +209,6 @@ impl WakeRelayController {
                 st.status.paused_for_stream = false;
                 st.status.conflict = false;
                 st.status.error = None;
-                st.status.has_saved = has_saved_assignments(&self.store_dir);
             }
             (should_run, st.worker_done, changed)
         };
@@ -349,14 +348,23 @@ fn wait_for(wake: &(Mutex<()>, Condvar), duration: Duration) {
     let _ = cvar.wait_timeout(guard, duration);
 }
 
+fn driver_has_saved(driver: &Driver) -> bool {
+    driver
+        .hosts()
+        .iter()
+        .any(|h| h.devices.is_some() || h.refused.is_some() || h.off.is_some())
+}
+
 fn build_active_view(
     driver: &Driver,
     peer_status: &RelayStatus,
     paused_for_stream: bool,
-    dir: &Path,
 ) -> WakeRelayView {
     let views = driver.hosts();
     let refused = views.iter().filter(|h| h.refused.is_some()).count();
+    let has_saved = views
+        .iter()
+        .any(|h| h.devices.is_some() || h.refused.is_some() || h.off.is_some());
     let error = peer_status
         .stun_error
         .as_ref()
@@ -376,8 +384,31 @@ fn build_active_view(
         last_wake,
         symmetric_nat: peer_status.nat == Nat::Symmetric,
         error,
-        has_saved: has_saved_assignments(dir),
+        has_saved,
         busy: false,
+    }
+}
+
+/// Blocks while streaming is active until `sync` clears streaming, disables/shuts down the worker,
+/// or requests Leave. Acquires `wake.0` before checking `shared` so transitions never miss a wake.
+fn wait_streaming_wake(
+    wake: &(Mutex<()>, Condvar),
+    shared: &Mutex<SharedState>,
+    stop_flag: &AtomicBool,
+) {
+    let (lock, cvar) = wake;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if stop_flag.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let st = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.streaming || !st.enabled || st.shutdown || st.leave_seq > st.seen_leave {
+                return;
+            }
+        }
+        guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -428,6 +459,7 @@ fn run_worker_loop(
                 }
             }
             let outcome = perform_leave(dir, read_only, identity.as_ref(), backend);
+            let has_saved = has_saved_assignments(dir);
             {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                 st.seen_leave = leave_seq;
@@ -435,7 +467,7 @@ fn run_worker_loop(
                 st.worker_done = true;
                 st.leave_done = Some(outcome.clone());
                 st.status = WakeRelayView {
-                    has_saved: has_saved_assignments(dir),
+                    has_saved,
                     error: outcome.err(),
                     ..WakeRelayView::default()
                 };
@@ -452,6 +484,7 @@ fn run_worker_loop(
                     let _ = backend.save_saved(dir, &relay.driver.saved());
                 }
             }
+            let has_saved = has_saved_assignments(dir);
             let notify_exit = {
                 let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
                 if !st.shutdown
@@ -463,7 +496,7 @@ fn run_worker_loop(
                 st.worker_done = true;
                 let leave_pending = st.leave_seq > st.seen_leave;
                 let final_view = WakeRelayView {
-                    has_saved: has_saved_assignments(dir),
+                    has_saved,
                     busy: leave_pending,
                     ..WakeRelayView::default()
                 };
@@ -492,6 +525,10 @@ fn run_worker_loop(
             let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
             st.seen_reenroll = reenroll_seq;
         }
+        if active.is_none() && streaming {
+            wait_streaming_wake(wake, shared, stop_flag);
+            continue;
+        }
         if active.is_none()
             && !streaming
             && !start_active(dir, backend, false, &mut active, shared, waker)
@@ -505,9 +542,9 @@ fn run_worker_loop(
                     last_peer_status = peer.status();
                     peer.stop();
                 }
-                let next = build_active_view(&relay.driver, &last_peer_status, true, dir);
+                let next = build_active_view(&relay.driver, &last_peer_status, true);
                 update_view(shared, waker, next);
-                wait_for(wake, POLL_TICK);
+                wait_streaming_wake(wake, shared, stop_flag);
                 continue;
             }
             if relay.peer.is_none() {
@@ -518,7 +555,7 @@ fn run_worker_loop(
                             tr("This computer has no active IPv4 network for magic packets.")
                                 .to_owned(),
                         ),
-                        has_saved: has_saved_assignments(dir),
+                        has_saved: driver_has_saved(&relay.driver),
                         ..WakeRelayView::default()
                     };
                     update_view(shared, waker, next);
@@ -534,7 +571,7 @@ fn run_worker_loop(
                         let next = WakeRelayView {
                             running: false,
                             error: Some(trf("Could not start wake relay socket: {}", &[&e])),
-                            has_saved: has_saved_assignments(dir),
+                            has_saved: driver_has_saved(&relay.driver),
                             ..WakeRelayView::default()
                         };
                         update_view(shared, waker, next);
@@ -588,7 +625,7 @@ fn run_worker_loop(
             if let Some(peer) = relay.peer.as_ref() {
                 last_peer_status = peer.status();
             }
-            let next = build_active_view(&relay.driver, &last_peer_status, false, dir);
+            let next = build_active_view(&relay.driver, &last_peer_status, false);
             update_view(shared, waker, next);
         }
         wait_for(wake, POLL_TICK);
@@ -601,11 +638,12 @@ fn run_worker_loop(
             let _ = backend.save_saved(dir, &relay.driver.saved());
         }
     }
+    let has_saved = has_saved_assignments(dir);
     let notify_exit = {
         let mut st = shared.lock().unwrap_or_else(|e| e.into_inner());
         st.worker_done = true;
         let final_view = WakeRelayView {
-            has_saved: has_saved_assignments(dir),
+            has_saved,
             busy: st.leave_seq > st.seen_leave,
             ..WakeRelayView::default()
         };
@@ -725,3 +763,163 @@ fn perform_leave(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod no_poll_disk_io_tests {
+    use super::*;
+    use nightjar_core::http::native_api::wake_relay::RelayAssignment;
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingPeer;
+    impl RelayPeerHandle for CountingPeer {
+        fn set_enrollments(&self, _: Vec<nightjar_core::wake_relay::driver::Enrollment>) {}
+        fn status(&self) -> RelayStatus {
+            RelayStatus {
+                targets: 1,
+                devices: 1,
+                ..RelayStatus::default()
+            }
+        }
+        fn stop(&self) {}
+    }
+
+    struct CountingBackend {
+        loads: AtomicUsize,
+        starts: AtomicUsize,
+    }
+
+    impl WorkerBackend for CountingBackend {
+        fn try_lock(&self, dir: &Path) -> io::Result<Option<RelayProcessLock>> {
+            try_acquire_process_lock(dir)
+        }
+        fn has_lan(&self) -> bool {
+            true
+        }
+        fn start_peer(&self) -> io::Result<Box<dyn RelayPeerHandle>> {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(CountingPeer))
+        }
+        fn load_saved(&self, dir: &Path) -> io::Result<saved::Saved> {
+            self.loads.fetch_add(1, Ordering::SeqCst);
+            saved::load(dir)
+        }
+        fn save_saved(&self, dir: &Path, saved: &saved::Saved) -> io::Result<()> {
+            saved::save(dir, saved)
+        }
+        fn paired_hosts(&self, _dir: &Path, _read_only: bool) -> Vec<HostRecord> {
+            Vec::new()
+        }
+        fn ask_host(&self, _: &Arc<ClientIdentity>, _: &HostRecord, _: Ask) -> Outcome {
+            Outcome::Unreachable("offline".into())
+        }
+        fn leave_hosts(
+            &self,
+            _: &saved::Saved,
+            _: &Arc<ClientIdentity>,
+            _: &Path,
+            _: bool,
+        ) -> LeaveReport {
+            LeaveReport {
+                steps: Vec::new(),
+                remove_error: None,
+                had_failures: false,
+            }
+        }
+    }
+
+    fn saved_with_assignment() -> saved::Saved {
+        let host_id = "01".repeat(32);
+        saved::Saved {
+            hosts: vec![saved::SavedHost {
+                host: host_id.clone(),
+                name: "Living Room".into(),
+                assignment: Some(RelayAssignment {
+                    target_id: host_id,
+                    target_name: "Living Room".into(),
+                    epoch: 1,
+                    secret: "22".repeat(32),
+                    macs: vec!["AA:BB:CC:DD:EE:FF".into()],
+                    broadcasts: Vec::new(),
+                    address: None,
+                    http_port: 47989,
+                    devices: vec!["33".repeat(32)],
+                    refresh_seconds: 300,
+                }),
+                refused: None,
+            }],
+        }
+    }
+
+    #[test]
+    fn active_and_streaming_views_use_memory_and_park_on_condvar_without_disk_reads() {
+        let dir = std::env::temp_dir().join(format!(
+            "nightjar-wr-nodisk-{}-{}",
+            std::process::id(),
+            Instant::now().elapsed().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let seed = saved_with_assignment();
+        saved::save(&dir, &seed).unwrap();
+
+        // Driver::hosts() sets devices=None when off.is_some(); driver_has_saved must stay true.
+        let host_id = "01".repeat(32);
+        let mut drv = Driver::new(seed, false);
+        let _ = drv.set_hosts(&[(host_id.clone(), "Living Room".into())]);
+        let _ = drv.on_result(&host_id, Outcome::NotOffered("off on PC".into()), 1);
+        assert!(
+            drv.hosts()
+                .iter()
+                .all(|h| h.devices.is_none() && h.off.is_some())
+        );
+        let view = build_active_view(&drv, &RelayStatus::default(), false);
+        assert!(view.has_saved);
+
+        let backend = Arc::new(CountingBackend {
+            loads: AtomicUsize::new(0),
+            starts: AtomicUsize::new(0),
+        });
+        let mut ctrl =
+            WakeRelayController::with_backend(dir.clone(), false, Arc::new(|| {}), backend.clone());
+        ctrl.sync(true, false, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ctrl.status().running && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ctrl.status().running);
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
+
+        // Delete wake-relay.json on disk: active polling and streaming must NEVER re-read it.
+        let _ = std::fs::remove_file(dir.join(saved::FILE_NAME));
+        ctrl.sync(true, true, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ctrl.status().paused_for_stream && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(ctrl.status().paused_for_stream);
+        assert!(
+            ctrl.status().has_saved,
+            "build_active_view must keep has_saved=true in memory without reading wake-relay.json"
+        );
+        assert_eq!(backend.loads.load(Ordering::SeqCst), 1);
+
+        // Ending streaming wakes the parked condvar immediately (< POLL_TICK = 500 ms).
+        let started_resume = Instant::now();
+        ctrl.sync(true, false, None);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while (ctrl.status().paused_for_stream || backend.starts.load(Ordering::SeqCst) < 2)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!ctrl.status().paused_for_stream);
+        assert!(
+            started_resume.elapsed() < POLL_TICK,
+            "streaming condvar wake took {:?}",
+            started_resume.elapsed()
+        );
+
+        ctrl.stop_and_join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

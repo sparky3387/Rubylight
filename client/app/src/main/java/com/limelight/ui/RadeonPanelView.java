@@ -1,5 +1,6 @@
 package com.limelight.ui;
 
+import android.content.Context;
 import android.content.res.Resources;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -36,10 +37,12 @@ final class RadeonPanelView {
     /** A slider that stays still this long after its last key press is written. */
     static final long KEY_COMMIT_DELAY_MS = 600;
 
-    private final ActionSheet sheet;
+    private final Context context;
     private final LinearLayout group;
     private final Writer writer;
     private final Resources resources;
+    private final int spacing;
+    private final boolean television;
     private final Map<String, Object> pendingValues = new HashMap<>();
 
     private NativeMenuController.State shown;
@@ -48,11 +51,13 @@ final class RadeonPanelView {
     private Runnable keyCommit;
     private int rebuilds;
 
-    RadeonPanelView(ActionSheet sheet, LinearLayout group, Writer writer) {
-        this.sheet = sheet;
+    RadeonPanelView(LinearLayout group, Writer writer) {
+        this.context = group.getContext();
         this.group = group;
         this.writer = writer;
         this.resources = group.getResources();
+        this.spacing = ActionSheetRows.spacing(context);
+        this.television = ActionSheetRows.isTelevision(context);
     }
 
     /** How many times the panel was drawn from scratch; a steady panel stays at the same count. */
@@ -104,23 +109,23 @@ final class RadeonPanelView {
         Object focusTag = focused == null ? null : focused.getTag();
         group.removeAllViews();
         group.setVisibility(View.VISIBLE);
-        sheet.addSection(group, R.string.native_section_radeon);
+        ActionSheetRows.addSection(context, group, R.string.native_section_radeon, spacing, false);
         RadeonPanelModel model = state.model;
         if (model == null) {
-            sheet.addNote(group, state.loadFailure != null ? failureText(state.loadFailure)
-                    : resources.getString(R.string.native_loading), state.loadFailure != null);
+            ActionSheetRows.addNote(context, group, state.loadFailure != null ? failureText(state.loadFailure)
+                    : resources.getString(R.string.native_loading), state.loadFailure != null, spacing);
             return;
         }
         int notice = noticeText(model.notice);
         if (notice != 0) {
-            sheet.addNote(group, resources.getString(notice), false);
+            ActionSheetRows.addNote(context, group, resources.getString(notice), false, spacing);
         }
         if (model.message != null && !model.message.isEmpty()) {
-            sheet.addNote(group, model.message, false);
+            ActionSheetRows.addNote(context, group, model.message, false, spacing);
         }
         RadeonPanelModel.Failure failure = state.writeFailure;
         if (failure != null && (failure.settingId == null || model.find(failure.settingId) == null)) {
-            sheet.addNote(group, failureText(failure), true);
+            ActionSheetRows.addNote(context, group, failureText(failure), true, spacing);
         }
         for (RadeonPanelModel.Gpu gpu : model.gpus) {
             String name = gpu.name == null ? "" : gpu.name;
@@ -128,7 +133,7 @@ final class RadeonPanelView {
                 name = name.isEmpty() ? gpu.driver : name + " · " + gpu.driver;
             }
             if (!name.isEmpty()) {
-                sheet.addNote(group, name, false);
+                ActionSheetRows.addNote(context, group, name, false, spacing);
             }
             for (RadeonPanelModel.Row row : gpu.rows) {
                 addRow(row, state);
@@ -157,11 +162,11 @@ final class RadeonPanelView {
                 }
                 break;
             case VALUE:
-                sheet.addInfo(group, title, valueText(row, value));
+                ActionSheetRows.addInfo(context, group, title, valueText(row, value), spacing);
                 break;
             default:
                 String shownValue = row.value == null ? "" : valueText(row, row.value);
-                sheet.addInfo(group, title, shownValue);
+                ActionSheetRows.addInfo(context, group, title, shownValue, spacing);
                 break;
         }
         String note = null;
@@ -179,12 +184,12 @@ final class RadeonPanelView {
                             : R.string.native_row_external);
         }
         if (note != null) {
-            sheet.addNote(group, note, error);
+            ActionSheetRows.addNote(context, group, note, error, spacing);
         }
         if (row.restore != null && !error) {
-            sheet.addNote(group, resources.getString(R.string.native_restore_hint,
+            ActionSheetRows.addNote(context, group, resources.getString(R.string.native_restore_hint,
                     RadeonPanelModel.restoreText(row, row.restore, resources.getString(R.string.native_on),
-                            resources.getString(R.string.native_off))), false);
+                            resources.getString(R.string.native_off))), false, spacing);
         }
     }
 
@@ -206,9 +211,9 @@ final class RadeonPanelView {
     }
 
     private void addToggle(RadeonPanelModel.Row row, String title, boolean on) {
-        MaterialButton button = sheet.addAction(group, R.drawable.ic_check, title);
+        MaterialButton button = ActionSheetRows.addAction(context, group, R.drawable.ic_check, title, spacing, television);
         button.setTag(row.id);
-        sheet.setActionText(button, title, resources.getString(on ? R.string.native_on : R.string.native_off));
+        ActionSheetRows.setActionText(context, button, title, resources.getString(on ? R.string.native_on : R.string.native_off));
         if (!on) {
             button.setIconTint(ColorStateList.valueOf(Color.TRANSPARENT));
         }
@@ -217,9 +222,9 @@ final class RadeonPanelView {
     }
 
     private void addChoice(RadeonPanelModel.Row row, String title, Object value) {
-        MaterialButton button = sheet.addAction(group, R.drawable.ic_tune, title);
+        MaterialButton button = ActionSheetRows.addAction(context, group, R.drawable.ic_tune, title, spacing, television);
         button.setTag(row.id);
-        sheet.setActionText(button, title, valueText(row, value));
+        ActionSheetRows.setActionText(context, button, title, valueText(row, value));
         List<NativeRadeon.Choice> options = row.options;
         button.setOnClickListener(view -> {
             // A tap moves to the next option, so a choice needs neither a list nor a second dialog.
@@ -244,9 +249,9 @@ final class RadeonPanelView {
         }
         long start = value instanceof Number ? ((Number) value).longValue() : from;
         start = (Long) RadeonPanelModel.writableValue(row, start);
-        LinearLayout box = new LinearLayout(group.getContext());
+        LinearLayout box = new LinearLayout(context);
         box.setOrientation(LinearLayout.VERTICAL);
-        int pad = sheet.spacing();
+        int pad = spacing;
         box.setPadding(pad, pad / 2, pad, 0);
         LinearLayout line = new LinearLayout(group.getContext());
         TextView name = new TextView(group.getContext());

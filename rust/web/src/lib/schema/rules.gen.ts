@@ -48,7 +48,8 @@ function encoder(values: Values): string {
   switch (name) {
     case 'amdvce': case 'amdvce_experimental': case 'amdvce_ffmpeg': case 'amdvce_legacy': return 'amf';
     case 'nvenc_experimental': case 'nvenc_legacy': return 'nvenc';
-    case 'amf': case 'nvenc': return name;
+    case 'quicksync': return 'qsv';
+    case 'amf': case 'nvenc': case 'qsv': return name;
     default: return 'auto';
   }
 }
@@ -61,6 +62,7 @@ function automatic(values: Values, backend: string, unknown: boolean): boolean {
 
 export const amf = (values: Values): boolean => encoder(values) === 'amf' || automatic(values, 'amf', true);
 export const nvenc = (values: Values): boolean => encoder(values) === 'nvenc' || automatic(values, 'nvenc', false);
+export const qsv = (values: Values): boolean => encoder(values) === 'qsv' || automatic(values, 'qsv', false);
 export const rtxVideo = (values: Values): boolean => offersEnhancement(values, 'rtx_video');
 export const rtxHdr = (values: Values): boolean => offersEnhancement(values, 'rtx_hdr');
 export const virtualDisplayOs = (values: Values): boolean => values[VIRTUAL_DISPLAY_OS] !== false;
@@ -68,6 +70,19 @@ export const VIRTUAL_DISPLAY_OS_GATE = (): string => 'Needs Windows 11 23H2 or l
 
 export function pyrowaveCustomFec(values: Values): boolean {
   return values.pyrowave_critical_fec_percentage != null && Number(values.pyrowave_critical_fec_percentage) !== Number(values.fec_percentage ?? 20);
+}
+
+export function amfUsageCaution(values: Values): string | undefined {
+  switch (read(values, 'amd_usage', 'ultralowlatency')) {
+    case 'lowlatency_high_quality':
+      return 'Compared with Ultra low latency, adds about 0.4 ms more per HEVC frame and 0.9 ms per AV1 frame at 1440p120 (RX 7900 XT).';
+    case 'auto':
+      return "The driver's default is its transcoding profile, which leaves the low-latency modes off and queues frames at 4K.";
+    case 'transcoding': case 'lowlatency': case 'high_quality':
+      return 'This profile queues frames at 4K. Ultra low latency is the fastest.';
+    default:
+      return undefined;
+  }
 }
 
 export function rtssReflexCaution(values: Values): string | undefined {
@@ -138,6 +153,11 @@ export const gripOptions: Option[] = [
   { value: 'touchpad', label: 'Touchpad click' },
   { value: 'misc', label: 'Share (Xbox) / Mute (DualSense)' },
 ];
+export const tristate: Option[] = [
+  { value: 'auto', label: 'Driver default' },
+  { value: 'enabled', label: 'On' },
+  { value: 'disabled', label: 'Off' },
+];
 export const adjust: Option[] = [
   { value: 'disabled', label: 'Keep current' },
   { value: 'auto', label: 'Match device' },
@@ -166,4 +186,5 @@ export const rotations: Option[] = [
   { value: '270', label: '270°' },
 ];
 
+export const coderWords: Aliases = { spellings: { ac: 'cabac', vlc: 'cavlc' } };
 export const switchWords: Aliases = { match: 'case', spellings: { '0': 'disabled', '1': 'enabled', true: 'enabled', yes: 'enabled', enable: 'enabled', on: 'enabled', false: 'disabled', no: 'disabled', disable: 'disabled', off: 'disabled' } };

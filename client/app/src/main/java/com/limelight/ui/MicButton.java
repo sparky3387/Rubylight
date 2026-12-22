@@ -52,12 +52,12 @@ public final class MicButton extends View {
     private final int accent, mutedFill, mutedIcon, liveIcon;
     private final float density, slop;
     private float downX, downY, startX, startY;
-    private boolean dragging, shownMuted, suppressed;
+    private boolean dragging, shownMuted, suppressed, pollScheduled;
     private final Runnable poll = new Runnable() {
         @Override
         public void run() {
+            pollScheduled = false;
             refresh();
-            postDelayed(this, POLL_MS);
         }
     };
 
@@ -105,13 +105,22 @@ public final class MicButton extends View {
 
     /** Shows the session again: whether the host offers the microphone, and the mute state the menu or a controller changed. */
     public void refresh() {
+        int prevVisibility = getVisibility();
         int visibility = !suppressed && host.offered() ? VISIBLE : GONE;
-        if (visibility != getVisibility()) {
+        if (visibility != prevVisibility) {
             if (visibility == GONE) {
                 setPressed(false);
                 dragging = false;
             }
             setVisibility(visibility);
+            if (visibility == VISIBLE) {
+                place();
+            }
+        }
+        if (visibility == VISIBLE && isAttachedToWindow()) {
+            schedulePoll();
+        } else {
+            pausePoll();
         }
         boolean now = host.muted();
         if (now == shownMuted) return;
@@ -120,6 +129,27 @@ public final class MicButton extends View {
         invalidate();
     }
 
+    private void schedulePoll() {
+        if (!pollScheduled && isAttachedToWindow() && getVisibility() == VISIBLE) {
+            pollScheduled = true;
+            postDelayed(poll, POLL_MS);
+        }
+    }
+
+    private void pausePoll() {
+        pollScheduled = false;
+        removeCallbacks(poll);
+    }
+
+    @Override
+    protected void onVisibilityChanged(View changedView, int visibility) {
+        super.onVisibilityChanged(changedView, visibility);
+        if (visibility != VISIBLE || !isAttachedToWindow()) {
+            pausePoll();
+        } else if (!suppressed && host.offered()) {
+            schedulePoll();
+        }
+    }
 
     @Override
     protected void onAttachedToWindow() {
@@ -127,13 +157,13 @@ public final class MicButton extends View {
         View parent = (View) getParent();
         parent.addOnLayoutChangeListener(relayout);
         parent.post(this::place);
-        removeCallbacks(poll);
-        post(poll);
+        pausePoll();
+        refresh();
     }
 
     @Override
     protected void onDetachedFromWindow() {
-        removeCallbacks(poll);
+        pausePoll();
         ((View) getParent()).removeOnLayoutChangeListener(relayout);
         super.onDetachedFromWindow();
     }

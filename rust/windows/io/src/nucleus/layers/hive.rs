@@ -1,6 +1,7 @@
 //! Windows registry hive access (`HKEY_USERS` and `HKEY_LOCAL_MACHINE`) for compatibility layers.
 
 use super::*;
+use windows::Win32::System::Registry::{KEY_CREATE_SUB_KEY, REG_SAM_FLAGS};
 
 /// The machine's compatibility layers (`HKEY_LOCAL_MACHINE`), which apply
 /// to every user; none without the key.
@@ -50,22 +51,16 @@ impl UserHive {
         Self { sid, path }
     }
 
-    /// Whether the user's hive is loaded, as it is while they are signed in.
-    /// Without it, their layers can't be read: none is not "no values".
-    fn loaded(&self) -> Result<()> {
+    /// Open the user's hive root (`HKEY_USERS\<SID>`) with `access` if it is loaded.
+    /// Without it, their layers can't be read or written: none is not "no values", and
+    /// creating keys directly under `HKEY_USERS` when unloaded must be refused.
+    fn open_loaded_root(&self, access: REG_SAM_FLAGS) -> Result<Key> {
         let root = to_wide(&self.sid);
         let mut key = HKEY::default();
         // SAFETY: the SID is terminated and outlives the call; `key` is an
         // out-pointer, closed by `Key` once opened.
-        let opened = unsafe {
-            RegOpenKeyExW(
-                HKEY_USERS,
-                PCWSTR(root.as_ptr()),
-                Some(0),
-                KEY_QUERY_VALUE,
-                &mut key,
-            )
-        };
+        let opened =
+            unsafe { RegOpenKeyExW(HKEY_USERS, PCWSTR(root.as_ptr()), Some(0), access, &mut key) };
         if opened == ERROR_FILE_NOT_FOUND || opened == ERROR_PATH_NOT_FOUND {
             anyhow::bail!(
                 r"HKEY_USERS\{} is not loaded: the user is not signed in, so their compatibility settings wait until they are",
@@ -75,13 +70,19 @@ impl UserHive {
         opened
             .ok()
             .with_context(|| format!(r"opening HKEY_USERS\{}", self.sid))?;
-        drop(Key(key));
+        Ok(Key(key))
+    }
+
+    /// Whether the user's hive is loaded, as it is while they are signed in.
+    /// Without it, their layers can't be read: none is not "no values".
+    fn loaded(&self) -> Result<()> {
+        drop(self.open_loaded_root(KEY_QUERY_VALUE)?);
         Ok(())
     }
 
     /// The key opened with `access`; None when it is not there in the
     /// user's loaded hive.
-    fn open(&self, access: windows::Win32::System::Registry::REG_SAM_FLAGS) -> Result<Option<Key>> {
+    fn open(&self, access: REG_SAM_FLAGS) -> Result<Option<Key>> {
         let mut key = HKEY::default();
         // SAFETY: the path is terminated and outlives the call; `key` is an
         // out-pointer, closed by `Key` once opened.
@@ -129,13 +130,15 @@ impl Layers for UserHive {
     }
 
     fn set(&mut self, name: &str, value: &Value) -> Result<()> {
+        let root = self.open_loaded_root(KEY_QUERY_VALUE | KEY_CREATE_SUB_KEY)?;
+        let subkey = to_wide(KEY);
         let mut key = HKEY::default();
-        // SAFETY: the path is terminated and outlives the call; `key` is an
-        // out-pointer, closed by `Key` once created.
+        // SAFETY: `root.0` is an open handle to the loaded `HKEY_USERS\<SID>` hive;
+        // `subkey` is NUL-terminated and outlives the call; `key` is closed by `Key`.
         unsafe {
             RegCreateKeyExW(
-                HKEY_USERS,
-                PCWSTR(self.path.as_ptr()),
+                root.0,
+                PCWSTR(subkey.as_ptr()),
                 None,
                 None,
                 REG_OPTION_NON_VOLATILE,

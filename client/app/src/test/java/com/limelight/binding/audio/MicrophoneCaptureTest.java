@@ -75,6 +75,51 @@ public class MicrophoneCaptureTest {
         assertEquals(0, reports.get());
     }
 
+    /** A stop whose join times out (blocked read) must not let start() spawn a twin thread. */
+    @Test public void restartWhileJoinTimedOutDoesNotSpawnATwinCaptureThread() throws Exception {
+        CountDownLatch releaseRead = new CountDownLatch(1);
+        CountDownLatch reading = new CountDownLatch(1);
+        AtomicInteger activeReads = new AtomicInteger();
+        AtomicInteger maxActiveReads = new AtomicInteger();
+        ShadowAudioRecord.setSource(new ShadowAudioRecord.AudioRecordSource() {
+            @Override public int readInShortArray(short[] data, int offset, int size, boolean blocking) {
+                int now = activeReads.incrementAndGet();
+                maxActiveReads.accumulateAndGet(now, Math::max);
+                reading.countDown();
+                try {
+                    releaseRead.await(15, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                } finally {
+                    activeReads.decrementAndGet();
+                }
+                return size;
+            }
+        });
+        AtomicInteger sends = new AtomicInteger();
+        MicrophoneCapture capture = new MicrophoneCapture((pcm, samples) -> {
+            sends.incrementAndGet();
+            return 0;
+        }, false, MicProcessing.DEFAULT, null, null, which -> {});
+        capture.start();
+        assertTrue(reading.await(5, TimeUnit.SECONDS));
+        // The read is blocked far past stop()'s 1 s join: stop() gives up waiting, and
+        // the following start() must reuse the still-running thread, not spawn another.
+        capture.stop();
+        capture.start();
+        Thread.sleep(400);
+        assertEquals("exactly one capture thread may be reading", 1, maxActiveReads.get());
+        releaseRead.countDown();
+        // The revived thread resumes capturing (running was restored by start()).
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (sends.get() == 0 && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertTrue("capture resumes on the revived thread", sends.get() > 0);
+        capture.stop();
+        assertFalse(capture.isCapturing());
+    }
+
     /** Muting stops the recorder from the capture thread and unmuting starts it again. */
     @Test public void mutingStopsTheRecorderAndUnmutingStartsItAgain() throws Exception {
         AtomicInteger frames = new AtomicInteger();
@@ -137,7 +182,12 @@ public class MicrophoneCaptureTest {
             }
         });
         sleeper.start();
-        Thread.sleep(30);
+        // Wait until the capture thread enters wait() before muting.
+        long waitDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(1);
+        while (sleeper.getState() != Thread.State.TIMED_WAITING && sleeper.isAlive() && System.nanoTime() < waitDeadline) {
+            Thread.yield();
+        }
+        assertEquals(Thread.State.TIMED_WAITING, sleeper.getState());
         capture.setMuted(true);
         assertTrue("awaitZeroReadBackoff must wake immediately on mute/stop",
                 waited.await(1, java.util.concurrent.TimeUnit.SECONDS));
@@ -182,5 +232,48 @@ public class MicrophoneCaptureTest {
         assertTrue("Capture loop did not finish sequence", finished.await(5, TimeUnit.SECONDS));
         assertEquals(1, sentFrames.get());
         assertEquals(java.util.Arrays.asList(2, 5, 10, 10, 2), observedBackoffs);
+    }
+
+    @Test
+    public void stopInterruptsBlockedCaptureWaitImmediately() throws Exception {
+        MicrophoneCapture capture = new MicrophoneCapture((pcm, samples) -> 0, false);
+        org.robolectric.util.ReflectionHelpers.setField(capture, "running", true);
+        java.util.concurrent.CountDownLatch entered = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean wasInterrupted = new java.util.concurrent.atomic.AtomicBoolean();
+        Thread captureWorker = new Thread(() -> {
+            entered.countDown();
+            try {
+                Thread.sleep(5000);
+            } catch (InterruptedException e) {
+                wasInterrupted.set(true);
+            }
+        });
+        org.robolectric.util.ReflectionHelpers.setField(capture, "thread", captureWorker);
+        captureWorker.start();
+        assertTrue(entered.await(5, TimeUnit.SECONDS));
+        long startNs = System.nanoTime();
+        capture.stop();
+        long elapsedMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNs);
+        assertTrue("stop() must interrupt blocked capture thread", wasInterrupted.get());
+        assertTrue("stop() must wake and join quickly instead of waiting 500ms+: " + elapsedMs,
+                elapsedMs < 350L);
+    }
+
+    @Test
+    public void captureStartListenerFiresWhenRecordingStarts() throws Exception {
+        CountDownLatch recorded = new CountDownLatch(1);
+        ShadowAudioRecord.setSource(new ShadowAudioRecord.AudioRecordSource() {
+            @Override public int readInShortArray(short[] data, int offset, int size, boolean blocking) {
+                recorded.countDown();
+                return size;
+            }
+        });
+        AtomicInteger starts = new AtomicInteger();
+        MicrophoneCapture capture = new MicrophoneCapture((pcm, samples) -> 0, false);
+        capture.setCaptureStartListener(starts::incrementAndGet);
+        capture.start();
+        assertTrue(recorded.await(5, TimeUnit.SECONDS));
+        assertTrue("captureStartListener fires on start/recording", starts.get() >= 1);
+        capture.stop();
     }
 }

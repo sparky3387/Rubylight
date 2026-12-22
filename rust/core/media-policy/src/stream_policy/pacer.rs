@@ -31,6 +31,8 @@ struct GridPhase {
     /// shifted alongside every `due` slew so entries stay in the active grid's
     /// frame of reference.
     samples: [i64; Self::WINDOW],
+    /// Sorted mirror of the active `0..len` samples for O(1) percentile/IQR reads.
+    sorted: [i64; Self::WINDOW],
     head: usize,
     len: usize,
     last_fresh: Option<Instant>,
@@ -49,6 +51,7 @@ impl GridPhase {
     fn new() -> Self {
         Self {
             samples: [0; Self::WINDOW],
+            sorted: [0; Self::WINDOW],
             head: 0,
             len: 0,
             last_fresh: None,
@@ -108,35 +111,81 @@ impl GridPhase {
     }
 
     fn push(&mut self, slack_ns: i64) {
-        self.samples[self.head] = slack_ns;
-        self.head = (self.head + 1) % Self::WINDOW;
-        if self.len < Self::WINDOW {
+        if self.len == Self::WINDOW {
+            let old = self.samples[self.head];
+            let old_pos = self.sorted.partition_point(|&v| v < old);
+            if slack_ns >= old {
+                let rel = self.sorted[old_pos + 1..].partition_point(|&v| v < slack_ns);
+                let target = old_pos + rel;
+                if target > old_pos {
+                    self.sorted.copy_within(old_pos + 1..target + 1, old_pos);
+                }
+                self.sorted[target] = slack_ns;
+            } else {
+                let target = self.sorted[..old_pos].partition_point(|&v| v < slack_ns);
+                if target < old_pos {
+                    self.sorted.copy_within(target..old_pos, target + 1);
+                }
+                self.sorted[target] = slack_ns;
+            }
+        } else {
+            let target = self.sorted[..self.len].partition_point(|&v| v < slack_ns);
+            if target < self.len {
+                self.sorted.copy_within(target..self.len, target + 1);
+            }
+            self.sorted[target] = slack_ns;
             self.len += 1;
         }
+        self.samples[self.head] = slack_ns;
+        self.head = (self.head + 1) & (Self::WINDOW - 1);
     }
 
     fn shift_samples(&mut self, delta_ns: i64) {
         if delta_ns == 0 {
             return;
         }
-        let start = (self.head + Self::WINDOW - self.len) % Self::WINDOW;
+        let start = (self.head + Self::WINDOW - self.len) & (Self::WINDOW - 1);
         for i in 0..self.len {
-            let idx = (start + i) % Self::WINDOW;
+            let idx = (start + i) & (Self::WINDOW - 1);
             self.samples[idx] = self.samples[idx].saturating_add(delta_ns);
+        }
+        for v in &mut self.sorted[..self.len] {
+            *v = v.saturating_add(delta_ns);
         }
     }
 
     fn last_sample(&self) -> Option<i64> {
-        (self.len > 0).then(|| self.samples[(self.head + Self::WINDOW - 1) % Self::WINDOW])
+        (self.len > 0).then(|| self.samples[(self.head + Self::WINDOW - 1) & (Self::WINDOW - 1)])
     }
 
     fn ordered(&self) -> ([i64; Self::WINDOW], usize) {
         let mut out = [0i64; Self::WINDOW];
-        let start = (self.head + Self::WINDOW - self.len) % Self::WINDOW;
-        for (i, slot) in out.iter_mut().take(self.len).enumerate() {
-            *slot = self.samples[(start + i) % Self::WINDOW];
+        let start = (self.head + Self::WINDOW - self.len) & (Self::WINDOW - 1);
+        let first_len = self.len.min(Self::WINDOW - start);
+        out[..first_len].copy_from_slice(&self.samples[start..start + first_len]);
+        let rest = self.len - first_len;
+        if rest > 0 {
+            out[first_len..self.len].copy_from_slice(&self.samples[..rest]);
         }
         (out, self.len)
+    }
+
+    fn half_drift_ring_ns(&self) -> i64 {
+        let n = self.len;
+        let half = n / 2;
+        if half == 0 {
+            return 0;
+        }
+        let start = (self.head + Self::WINDOW - n) & (Self::WINDOW - 1);
+        let second_start = (start + n - half) & (Self::WINDOW - 1);
+        let mut first_sum = 0i128;
+        let mut second_sum = 0i128;
+        for i in 0..half {
+            first_sum += i128::from(self.samples[(start + i) & (Self::WINDOW - 1)]);
+            second_sum += i128::from(self.samples[(second_start + i) & (Self::WINDOW - 1)]);
+        }
+        let diff = first_sum.abs_diff(second_sum) / half as u128;
+        diff.min(i64::MAX as u128) as i64
     }
 
     fn half_drift_ns(chron: &[i64]) -> i64 {
@@ -157,52 +206,88 @@ impl GridPhase {
     /// source rate rather than a locked/harmonic source (even one straddling
     /// its availability edge).
     fn is_unlocked_sweep(&self, period_ns: i64) -> bool {
-        if self.len < 4 {
+        let n = self.len;
+        if n < 4 {
             return false;
         }
-        let (chron, n) = self.ordered();
-        let slice = &chron[..n];
-        let max_drift = Self::max_half_drift_ns(period_ns);
-        let max_iqr = Self::max_iqr_ns(period_ns);
-        if Self::half_drift_ns(slice) > max_drift {
+        let half_drift_ns = self.half_drift_ring_ns();
+        if half_drift_ns > Self::max_half_drift_ns(period_ns) {
             return true;
         }
-        let mut sorted = chron;
-        sorted[..n].sort_unstable();
-        let iqr = sorted[(n * 3) / 4].saturating_sub(sorted[n / 4]);
-        if iqr <= max_iqr {
+        let iqr_ns = self.sorted[(n * 3) / 4].saturating_sub(self.sorted[n / 4]);
+        self.is_unlocked_sweep_with_ring(iqr_ns, half_drift_ns, period_ns)
+    }
+
+    fn is_unlocked_sweep_with_ring(&self, iqr_ns: i64, half_drift_ns: i64, period_ns: i64) -> bool {
+        let n = self.len;
+        if n < 4 {
             return false;
+        }
+        let max_drift = Self::max_half_drift_ns(period_ns);
+        let max_iqr = Self::max_iqr_ns(period_ns);
+        if iqr_ns <= max_iqr && half_drift_ns <= max_drift {
+            return false;
+        }
+        if half_drift_ns > max_drift {
+            return true;
+        }
+        let (chron, _) = self.ordered();
+        Self::is_unlocked_sweep_with(&chron, n, iqr_ns, half_drift_ns, period_ns)
+    }
+
+    fn is_unlocked_sweep_with(
+        chron: &[i64; Self::WINDOW],
+        n: usize,
+        iqr_ns: i64,
+        half_drift_ns: i64,
+        period_ns: i64,
+    ) -> bool {
+        if n < 4 {
+            return false;
+        }
+        let max_drift = Self::max_half_drift_ns(period_ns);
+        let max_iqr = Self::max_iqr_ns(period_ns);
+        if iqr_ns <= max_iqr && half_drift_ns <= max_drift {
+            return false;
+        }
+        if half_drift_ns > max_drift {
+            return true;
         }
         // Check whether wide spread is merely a regular 1x or 2x source
         // straddling the availability edge (alternating near 0 and period or
         // period/2).
         let half_p = period_ns / 2;
-        let mut folded1 = chron;
+        let q1 = n / 4;
+        let q3 = (n * 3) / 4;
+        let mut folded1 = *chron;
         for sample in &mut folded1[..n] {
             if *sample >= half_p {
                 *sample -= period_ns;
             }
         }
-        let mut s1 = folded1;
-        s1[..n].sort_unstable();
-        let iqr1 = s1[(n * 3) / 4].saturating_sub(s1[n / 4]);
-        if iqr1 <= max_iqr && Self::half_drift_ns(&folded1[..n]) <= max_drift {
-            return false;
+        if Self::half_drift_ns(&folded1[..n]) <= max_drift {
+            let (_, hi, _) = folded1[..n].select_nth_unstable(q3);
+            let q3_val = *hi;
+            let (_, lo, _) = folded1[..q3].select_nth_unstable(q1);
+            if q3_val.saturating_sub(*lo) <= max_iqr {
+                return false;
+            }
         }
         if half_p > 0 {
             let quarter_p = half_p / 2;
-            let mut folded2 = chron;
+            let mut folded2 = *chron;
             for sample in &mut folded2[..n] {
                 if *sample >= quarter_p {
                     *sample -= half_p;
                 }
             }
-            let mut s2 = folded2;
-            s2[..n].sort_unstable();
-            let iqr2 = s2[(n * 3) / 4].saturating_sub(s2[n / 4]);
-            if iqr2 <= max_iqr.min(period_ns / 8) && Self::half_drift_ns(&folded2[..n]) <= max_drift
-            {
-                return false;
+            if Self::half_drift_ns(&folded2[..n]) <= max_drift {
+                let (_, hi, _) = folded2[..n].select_nth_unstable(q3);
+                let q3_val = *hi;
+                let (_, lo, _) = folded2[..q3].select_nth_unstable(q1);
+                if q3_val.saturating_sub(*lo) <= max_iqr.min(period_ns / 8) {
+                    return false;
+                }
             }
         }
         true
@@ -227,6 +312,22 @@ impl Cadence {
     }
     pub fn deadline(&self) -> Instant {
         self.due
+    }
+    /// Bounded repeat-deadline grace for an unchanged, non-recovery Fixed Grid
+    /// picture when a near-stream-rate source (`|source_interval - period| <= period / 8`)
+    /// is expected imminently.
+    ///
+    /// Anchored strictly to `self.due` (never `now` or a previously deferred
+    /// deadline), so repeated polls return the exact same cap and Grid phase
+    /// never drifts. Returns `self.due` immediately for genuinely static screens,
+    /// slow or faster-than-stream sources outside the near-rate band, or stale
+    /// captures whose predicted next frame has already passed.
+    pub fn repeat_deadline(
+        &self,
+        presented: Instant,
+        source_interval: Option<Duration>,
+    ) -> Instant {
+        grid_repeat_deadline(self.due, self.period, presented, source_interval)
     }
     /// Clears learned phase-alignment state so cadence re-settles cleanly after
     /// capture recovery or when leaving client Phase Lock.
@@ -321,17 +422,17 @@ impl Cadence {
             return;
         }
 
-        let (chron, n) = self.phase.ordered();
-        let half_drift_ns = GridPhase::half_drift_ns(&chron[..n]);
-        let mut sorted = chron;
-        sorted[..n].sort_unstable();
-        let min_slack_ns = sorted[0];
-        let max_slack_ns = sorted[n - 1];
-        let p05_slack_ns = sorted[n / 20];
-        let iqr_ns = sorted[(n * 3) / 4].saturating_sub(sorted[n / 4]);
+        let n = self.phase.len;
+        let half_drift_ns = self.phase.half_drift_ring_ns();
+        let min_slack_ns = self.phase.sorted[0];
+        let max_slack_ns = self.phase.sorted[n - 1];
+        let p05_slack_ns = self.phase.sorted[n / 20];
+        let iqr_ns = self.phase.sorted[(n * 3) / 4].saturating_sub(self.phase.sorted[n / 4]);
 
-        if !self.phase.is_unlocked_sweep(period_ns)
-            && p05_slack_ns < target_ns - GridPhase::late_deadband_ns(period_ns)
+        if p05_slack_ns < target_ns - GridPhase::late_deadband_ns(period_ns)
+            && !self
+                .phase
+                .is_unlocked_sweep_with_ring(iqr_ns, half_drift_ns, period_ns)
         {
             self.phase.pulling_early = false;
             let need_ns = target_ns.saturating_sub(p05_slack_ns);
@@ -451,6 +552,8 @@ pub enum Pace {
 /// allowed. A source at or below the stream rate is claimed on arrival.
 pub struct Pacer {
     period: Duration,
+    /// Base stream period from `Pacer::new`, preserved across temporary Phase Lock steps.
+    nominal_period: Duration,
     pub(super) credit: f64,
     pub(super) credit_at: Instant,
     pub(super) last_claim: Option<Instant>,
@@ -460,8 +563,31 @@ pub struct Pacer {
     pub(super) source_phase: Option<SourcePhase>,
     /// The least time between two claims, in periods.
     spacing: f64,
+    /// Configured base spacing (restored when client Phase Lock stops steering).
+    base_spacing: f64,
+    /// Client Phase Lock is actively steering the claim interval: use unity refill and at least
+    /// 0.75-period spacing so the pacer obeys the controller's requested interval and step model.
+    phase_locked: bool,
+    /// Established discrete source-picture step interval from `PhaseSync::step_interval`, when
+    /// Phase Lock is steering in discrete-step mode (`2x` or `3x` pictures per stream frame).
+    phase_step: Option<Duration>,
     /// The source presents faster than the stream rate.
     faster: bool,
+    /// Hybrid pacing: keep fresh frames on arrival, but schedule a surplus
+    /// source's claims on fixed stream slots so capture jitter does not reach
+    /// the wire. Only applies when no learned source phase or phase lock is
+    /// active; `Grid` and VRR keep their dedicated paths.
+    hybrid: bool,
+    /// Next fixed stream slot for a hybrid surplus-source claim.
+    hybrid_slot: Option<Instant>,
+    /// Slot handed out by `decide_capture` as a hybrid `Pace::Claim`, held
+    /// until `claimed_capture` confirms the claim so backpressure, sheds, or
+    /// cursor-only skips never advance the slot or drop a stream period.
+    hybrid_due: Option<Instant>,
+    /// Active Fixed Grid slot deadline and period recorded after the most recent
+    /// grid submission, used to anchor bounded Grid repeat grace to the original
+    /// grid deadline without drifting Grid phase.
+    grid_slot: Option<(Instant, Duration)>,
     /// The source's mean frame interval, when the capture knows it.
     source_rate: Option<Duration>,
     /// When the source's latest picture was first captured.
@@ -485,6 +611,17 @@ pub struct Pacer {
     noticed: Option<Instant>,
     pub(super) notices: [Duration; 32],
     notice_next: usize,
+    /// `presented` timestamp and `desktop_updated` flag of the most recent capture evaluated in
+    /// `decide_capture`, plus the effective picture timestamp most recently claimed
+    /// (`claimed`/`claimed_at`/`claimed_capture`), used to verify whether an in-phase capture
+    /// belongs to the intended stepped source slot or an earlier cycle.
+    last_presented: Option<(Instant, bool)>,
+    claimed_presented: Option<Instant>,
+    /// Most recent observed faster-than-stream source picture interval, preserved across
+    /// `reset_source_phase()` so discrete multi-picture steps (e.g. 3x +2 pictures) keep their
+    /// single-picture tolerance during capture/encoder recovery even when `source_interval` is
+    /// temporarily `None`.
+    last_source_cycle: Option<Duration>,
 }
 impl Pacer {
     /// Credit above one frame absorbs arrival jitter of a source at the stream rate.
@@ -492,6 +629,7 @@ impl Pacer {
     pub fn new(now: Instant, period: Duration) -> Self {
         Self {
             period,
+            nominal_period: period,
             credit: Self::CREDIT_CAP,
             credit_at: now,
             last_claim: None,
@@ -499,11 +637,21 @@ impl Pacer {
             prediction_floor: Duration::ZERO,
             source_phase: None,
             spacing: 0.75,
+            base_spacing: 0.75,
+            phase_locked: false,
+            phase_step: None,
             notice_bound: None,
             noticed: None,
             notices: [Duration::ZERO; 32],
             notice_next: 0,
+            last_presented: None,
+            claimed_presented: None,
+            last_source_cycle: None,
             faster: false,
+            hybrid: false,
+            hybrid_slot: None,
+            hybrid_due: None,
+            grid_slot: None,
             source_rate: None,
             picture: None,
             late_picture: None,
@@ -536,11 +684,52 @@ impl Pacer {
     pub fn set_period(&mut self, now: Instant, period: Duration) {
         self.credit = self.credit(now);
         self.credit_at = now;
+        if self.period != period {
+            self.hybrid_slot = None;
+            self.hybrid_due = None;
+        }
         self.period = period;
     }
     pub fn with_spacing(mut self, periods: f64) -> Self {
         self.spacing = periods;
+        self.base_spacing = periods;
         self
+    }
+    /// Keep fresh frames on arrival while claiming a faster-than-stream
+    /// source on fixed stream slots. This is the default Arrival behavior for
+    /// backends without learned source phase; VRR and Grid streams leave it
+    /// off.
+    pub fn with_hybrid(mut self, hybrid: bool) -> Self {
+        self.hybrid = hybrid;
+        self
+    }
+    /// Engages or releases Phase Lock pacing authority: while locked, credit refills at unity
+    /// (without the 1% startup bonus or grace borrowing) and claim spacing is at least 0.75
+    /// periods (even on streams launched with VRR 0.5 spacing whose client fell back to a fixed
+    /// display latch), matching `PhaseSync`'s discrete-step model.
+    pub fn set_phase_locked(&mut self, now: Instant, locked: bool) {
+        if self.phase_locked == locked {
+            return;
+        }
+        self.credit = self.credit(now);
+        self.credit_at = now;
+        self.phase_locked = locked;
+        self.hybrid_slot = None;
+        self.hybrid_due = None;
+        if !locked {
+            self.phase_step = None;
+        }
+        self.spacing = if locked {
+            self.base_spacing.max(0.75)
+        } else {
+            self.base_spacing
+        };
+    }
+    /// Sets the controller's established discrete source-picture interval (`PhaseSync::step_interval`)
+    /// so stepped-slot tolerance follows the controller's active 2x/3x cadence even if the capture
+    /// median is temporarily stale or absent during recovery.
+    pub fn set_phase_step(&mut self, step: Option<Duration>) {
+        self.phase_step = step.filter(|&d| d > Duration::ZERO);
     }
     /// Diagnostic comparison: keep the same rate and burst limits, but claim
     /// at the earliest allowed slot instead of waiting for a predicted frame.
@@ -578,7 +767,7 @@ impl Pacer {
     /// a change starts it from scratch, the same state keeps what was learned.
     pub fn set_source_phase(&mut self, enabled: bool) {
         if enabled != self.source_phase.is_some() {
-            self.source_phase = enabled.then(|| SourcePhase::new(self.period));
+            self.source_phase = enabled.then(|| SourcePhase::new(self.nominal_period));
         }
     }
     /// The source's mean frame interval over its recent frames. Whether it is
@@ -603,11 +792,26 @@ impl Pacer {
         self.picture = start;
         self.late_picture = late;
     }
+    /// Clears a pending hybrid slot handed out by `decide_capture` when a
+    /// subsequent bypass (IDR, rebuild, or invalidation) skips `decide_capture`
+    /// before the frame is claimed, so `claimed_capture` resets the slot grid
+    /// instead of consuming the stale slot.
+    pub fn cancel_hybrid_claim(&mut self) {
+        self.hybrid_due = None;
+    }
     /// Capture recovery or replacement invalidates the learned source phase.
     pub fn reset_source_phase(&mut self) {
+        self.hybrid_slot = None;
+        self.hybrid_due = None;
+        self.grid_slot = None;
         if self.source_phase.is_some() {
-            self.source_phase = Some(SourcePhase::new(self.period));
+            self.source_phase = Some(SourcePhase::new(self.nominal_period));
         }
+    }
+    /// Records the Fixed Grid's next slot deadline and period so admission can
+    /// anchor bounded near-rate repeat grace to the original Grid deadline.
+    pub fn observe_grid_slot(&mut self, due: Instant, period: Duration) {
+        self.grid_slot = Some((due, period));
     }
     /// Credit refills slightly faster than the stream rate. A source at exactly
     /// the stream rate refills what each claim spends, so a deficit left by a
@@ -618,7 +822,11 @@ impl Pacer {
     /// 120 fps was claimed 121.2 times a second.
     const REFILL: f64 = 1.01;
     fn credit(&self, now: Instant) -> f64 {
-        let refill = if self.faster { 1. } else { Self::REFILL };
+        let refill = if self.faster || self.phase_locked {
+            1.
+        } else {
+            Self::REFILL
+        };
         let earned = now.saturating_duration_since(self.credit_at).as_secs_f64() * refill
             / self.period.as_secs_f64();
         (self.credit + earned).min(Self::CREDIT_CAP)
@@ -665,6 +873,10 @@ impl Pacer {
     /// this long past the budget, plus the late picture interval's lead over
     /// the median (`observe_picture`), at most a quarter period.
     pub(super) const PREDICTED_NOTICE: Duration = Duration::from_millis(1);
+    #[cfg(test)]
+    pub(super) fn grace(&self) -> f64 {
+        self.grace
+    }
     /// The earliest instant the next frame may be claimed: no two claims closer
     /// than three quarters of a period, and no more than the stream rate overall.
     pub fn allowed_at(&self, now: Instant) -> Instant {
@@ -718,15 +930,25 @@ impl Pacer {
         else {
             return due;
         };
-        let next = presented + interval;
-        let detection = self.period / 4;
-        let latest = due + detection + Duration::from_micros(500);
-        let detected = next + detection;
-        if detected > due && next <= latest {
-            detected.min(latest)
-        } else {
-            due
-        }
+        bounded_repeat_deadline(due, self.period, presented, interval)
+    }
+    /// Bounded repeat-deadline grace for an unchanged, non-recovery Fixed Grid
+    /// picture using the most recently observed Grid slot (`observe_grid_slot`).
+    /// Returns `None` before any Grid slot has been recorded (or immediately
+    /// after recovery/rate reset), and returns the original Grid `due` with zero
+    /// added wait whenever no near-stream-rate source is expected imminently.
+    pub fn grid_repeat_deadline(
+        &self,
+        presented: Instant,
+        source_interval: Option<Duration>,
+    ) -> Option<Instant> {
+        let (due, period) = self.grid_slot?;
+        Some(grid_repeat_deadline(
+            due,
+            period,
+            presented,
+            source_interval,
+        ))
     }
     /// The first capture of the picture `presented` belongs to, and when the
     /// next picture is due at the latest, by the late interval at most a
@@ -768,6 +990,71 @@ impl Pacer {
             .max(Self::PREDICTED_NOTICE)
             .min(self.period / 4)
     }
+    /// Effective picture timestamp for stepped-slot classification: when `Freshness` marks the
+    /// capture as extending an earlier focus picture (`self.extends`), carrying no new desktop
+    /// pixels (`!desktop_updated`), or duplicating the same composition within the picture merge
+    /// window (`half_cycle.max(2 ms)`), use the validated picture start instead of the secondary
+    /// composition timestamp.
+    fn effective_presented(
+        &self,
+        presented: Instant,
+        half_cycle: Option<Duration>,
+        desktop_updated: bool,
+    ) -> Instant {
+        let duplicate_window = half_cycle
+            .unwrap_or(Duration::ZERO)
+            .max(Duration::from_millis(2));
+        self.picture
+            .filter(|start| {
+                *start <= presented
+                    && (self.extends
+                        || !desktop_updated
+                        || presented.duration_since(*start) < duplicate_window)
+            })
+            .unwrap_or(presented)
+    }
+    /// When Phase Lock requests a discrete picture step (so `self.period` exceeds the nominal
+    /// stream period by more than half a source cycle), returns the intended target source slot
+    /// (`claimed_presented + self.period`) and half a source cycle, independently of whether
+    /// `SourcePhase` currently has a learned center or multiple > 1.
+    fn stepped_target(&self, source_interval: Option<Duration>) -> Option<(Instant, Duration)> {
+        let prev = self.claimed_presented?;
+        let extra = self.period.saturating_sub(self.nominal_period);
+        let cycle = self
+            .phase_step
+            .or_else(|| {
+                self.source_phase
+                    .as_ref()
+                    .filter(|phase| phase.multiple > 1)
+                    .map(|phase| Duration::from_nanos(phase.cycle_ns()))
+            })
+            .or_else(|| {
+                let inferred = source_interval
+                    .filter(|&i| i > Duration::ZERO && i < self.nominal_period.mul_f64(0.90))
+                    .or(self.last_source_cycle)?;
+                // A discrete step exceeding 0.55 nominal periods cannot be a single 2x picture
+                // (max 0.50); it is a 2-picture step on a 3x source, so cap inferred cycle to
+                // `extra / 2` in case a stale median (e.g. 90 Hz during 180 Hz recovery) inflated it.
+                Some(if extra > self.nominal_period.mul_f64(0.55) {
+                    inferred.min(extra / 2)
+                } else {
+                    inferred
+                })
+            });
+        let (half_cycle, stepped) = match cycle {
+            Some(c) => {
+                let half = c / 2;
+                (half, self.period > self.nominal_period + half)
+            }
+            None => {
+                // Without any observed source cadence yet, keep tolerance at most half of a 3x
+                // picture so a +2 picture step cannot misclassify the preceding picture.
+                let half = (extra / 4).min(self.nominal_period / 6);
+                (half, self.phase_locked && extra > self.nominal_period / 8)
+            }
+        };
+        stepped.then_some((prev + self.period, half_cycle))
+    }
     /// Decide for the newest unclaimed frame, presented at `presented`, given
     /// the source's recent frame interval as seen by the capture worker.
     pub fn decide(
@@ -775,6 +1062,87 @@ impl Pacer {
         now: Instant,
         presented: Instant,
         source_interval: Option<Duration>,
+    ) -> Pace {
+        self.decide_capture(now, presented, source_interval, true)
+    }
+
+    /// A pointer update on an already encoded desktop can take the next
+    /// frame's slot just before a capped game presents. Give that
+    /// picture a chance to replace it, even when another cursor publication
+    /// wakes the stream after credit is available. Anchor the deadline to
+    /// the desktop, so more mouse motion cannot extend it on a still screen.
+    pub fn decide_composited_cursor(
+        &mut self,
+        now: Instant,
+        presented: Instant,
+        source_interval: Option<Duration>,
+        display_hz: Option<u32>,
+    ) -> Pace {
+        let pace = self.decide_capture(now, presented, source_interval, false);
+        if self.prediction
+            && !self.phase_locked
+            && let Some(start) = self.picture
+            && self.claimed_picture == Some(start)
+            && start < presented
+            && let Some(interval) = source_interval
+        {
+            if interval.abs_diff(self.period) <= self.period / 8 {
+                // A capped game can miss one refresh and catch up on the next
+                // (25 ms then 8.33 ms at 60 fps on 120 Hz). Sending the old
+                // desktop with just the pointer at median + 1 ms spends a whole
+                // claim, which a 1:1 source repays at only 1% per picture. When
+                // at least two refreshes fit, cover one extra refresh. A new
+                // desktop interrupts this wait and carries the current pointer.
+                let next = display_hz
+                    .filter(|&hz| hz > 0)
+                    .map(|hz| Duration::from_secs(1) / hz)
+                    .filter(|&refresh| refresh <= self.period / 2)
+                    .map_or(interval, |refresh| interval.max(self.period + refresh));
+                let due = start + next + Self::PREDICTED_NOTICE.min(self.period / 4);
+                if now < due {
+                    self.hybrid_due = None;
+                    return match pace {
+                        Pace::WaitUntil(later) if later > due => pace,
+                        _ => Pace::WaitUntil(due),
+                    };
+                }
+            } else if interval > self.period + self.period / 8 && interval <= self.period * 4 {
+                // Below the stream rate (e.g. a 60–105 fps game on a 120 fps
+                // stream), an early cursor-only claim can still finish its
+                // spacing lock before the next desktop picture arrives. Inside
+                // the final stream period before the predicted picture, claiming
+                // a cursor-only duplicate arms the 0.75 * period spacing lock
+                // and delays the real game frame. Hold only inside that
+                // collision window; a real picture interrupts the wait
+                // immediately, and a stopped game still flushes cleanly at due.
+                let predicted = start + interval;
+                let notice = Self::PREDICTED_NOTICE.min(self.period / 4);
+                let due = predicted + notice;
+                let spacing = self.period.mul_f64(self.spacing);
+                let earliest = match pace {
+                    Pace::WaitUntil(later) if later > now => later,
+                    _ => now,
+                };
+                if earliest + spacing + notice > predicted && now < due {
+                    self.hybrid_due = None;
+                    return match pace {
+                        Pace::WaitUntil(later) if later > due => pace,
+                        _ => Pace::WaitUntil(due),
+                    };
+                }
+            }
+        }
+        pace
+    }
+
+    /// Like [`Self::decide`], with the capture's desktop update flag. A pointer-only
+    /// acquisition can share the previous picture's start and still carry new motion.
+    pub fn decide_capture(
+        &mut self,
+        now: Instant,
+        presented: Instant,
+        source_interval: Option<Duration>,
+        desktop_updated: bool,
     ) -> Pace {
         let threshold = if self.source_phase.is_some() {
             0.90
@@ -790,13 +1158,57 @@ impl Pacer {
                 .as_ref()
                 .filter(|phase| phase.count >= 32)
                 .is_none_or(|phase| phase.has_surplus());
-        if self.faster {
+        let hybrid =
+            self.hybrid && self.faster && !self.phase_locked && self.source_phase.is_none();
+        if !hybrid {
+            self.hybrid_slot = None;
+            self.hybrid_due = None;
+        }
+        if !hybrid && self.faster && !self.phase_locked {
             self.lend_grace(now);
         }
+        self.last_presented = Some((presented, desktop_updated));
+        if hybrid {
+            let slot = self
+                .hybrid_slot
+                .unwrap_or_else(|| self.last_claim.map_or(now, |last| last + self.period));
+            let due = slot.max(self.allowed_at(now));
+            self.hybrid_slot = Some(slot);
+            if now >= due {
+                self.hybrid_due = Some(slot);
+                return Pace::Claim;
+            }
+            self.hybrid_due = None;
+            return Pace::WaitUntil(due);
+        }
+        if let Some(cycle) = self
+            .source_phase
+            .as_ref()
+            .filter(|phase| phase.multiple > 1)
+            .map(|phase| Duration::from_nanos(phase.cycle_ns()))
+            .or_else(|| {
+                source_interval
+                    .filter(|&i| i > Duration::ZERO && i < self.nominal_period.mul_f64(0.90))
+            })
+        {
+            self.last_source_cycle = Some(cycle);
+        }
+        let stepped_target = self.stepped_target(source_interval);
+        let picture_presented = self.effective_presented(
+            presented,
+            stepped_target.map(|(_, half)| half),
+            desktop_updated,
+        );
+        let stepped_earlier =
+            stepped_target.is_some_and(|(target, half)| picture_presented + half <= target);
         if self.noticed.is_none_or(|seen| presented > seen) {
             self.noticed = Some(presented);
-            self.notices[self.notice_next] = now.saturating_duration_since(presented);
-            self.notice_next = (self.notice_next + 1) % self.notices.len();
+            // Ignore sleep-induced ages from an earlier-cycle picture during a discrete Phase
+            // Lock step so they do not inflate the WGC notice allowance on subsequent polls.
+            if !stepped_earlier {
+                self.notices[self.notice_next] = now.saturating_duration_since(presented);
+                self.notice_next = (self.notice_next + 1) % self.notices.len();
+            }
         }
         let allowed = self.allowed_at(now);
         // Another window's update next to a focus picture already claimed
@@ -824,12 +1236,30 @@ impl Pacer {
             });
             phase.limit_to(limit, now);
         }
+        // Once the intended stepped source picture arrives (`stepped_target` satisfied), never let
+        // either source-phase or ordinary arrival prediction extend the wait past `allowed` to the
+        // following picture: claim now if funded, or wait only until `allowed`.
+        if let Some((target, half)) = stepped_target
+            && picture_presented + half > target
+        {
+            return if now >= allowed {
+                Pace::Claim
+            } else {
+                Pace::WaitUntil(allowed)
+            };
+        }
         if let Some(phase) = &self.source_phase
             && let Some(center) = phase.center
             && phase.has_surplus()
+            && (phase.multiple > 1 || stepped_target.is_none())
         {
             let cycle = u128::from(phase.cycle_ns());
-            let offset = phase.offset(presented);
+            let phase_presented = if stepped_target.is_some() {
+                picture_presented
+            } else {
+                presented
+            };
+            let offset = phase.offset(phase_presented);
             let mut advance = (u128::from(center) + cycle - u128::from(offset)) % cycle;
             // A capture near the learned phase belongs to that update, even
             // when jitter puts it just before the center. Its next update is
@@ -837,7 +1267,7 @@ impl Pacer {
             if advance <= u128::from(phase.radius_ns()) {
                 advance += cycle;
             }
-            let mut next = presented + Duration::from_nanos(advance as u64);
+            let mut next = phase_presented + Duration::from_nanos(advance as u64);
             // A compositor update can arrive half a stream period late.
             // Keep the fallback anchored to this capture, not the polling time.
             // With several updates a period, half a cycle late (a missed
@@ -851,6 +1281,20 @@ impl Pacer {
             } else {
                 self.period / 2 + Duration::from_micros(500)
             };
+            // Only let this block apply stepped-slot waiting when `phase.multiple > 1`; if the
+            // learned-phase gate falls through (e.g. during a source-rate transition where the
+            // learned multiple lags `PhaseSync`), the unified stepped-target guard below still
+            // protects the intended stepped slot.
+            let (step_target, step_half) = if phase.multiple > 1 {
+                (
+                    stepped_target.map(|(target, _)| target),
+                    stepped_target.map_or(Duration::from_nanos(phase.cycle_ns() / 2), |(_, h)| h),
+                )
+            } else {
+                (None, Duration::from_nanos(phase.cycle_ns() / 2))
+            };
+            let matches_slot =
+                step_target.is_none_or(|target| picture_presented + step_half > target);
             // The update this capture waits for is the first one due once the
             // claim is allowed; an earlier one, if it comes, is decided on its
             // own. Waiting for one due before then (a 120 Hz game's frame
@@ -858,7 +1302,22 @@ impl Pacer {
             // 60 Hz) took the capture 10-14 ms old at that update's fallback,
             // just before the game's next frame was noticed. One whose late
             // window has passed was missed: the capture is claimed.
-            if phase.multiple > 1 {
+            // During a discrete Phase Lock step, an earlier-cycle capture
+            // (`!matches_slot`) waits for the intended stepped slot (`target`),
+            // never advancing past `target` just because `now` (and thus
+            // `allowed`) crosses `target` while the stepped frame is still
+            // inside its notice window.
+            if let Some(target) = step_target.filter(|_| !matches_slot) {
+                if let Some(floor) = target.checked_sub(step_half)
+                    && next <= floor
+                {
+                    let deficit = floor.duration_since(next).as_nanos();
+                    let steps = deficit / cycle + 1;
+                    next += Duration::from_nanos(
+                        steps.saturating_mul(cycle).min(u64::MAX as u128) as u64
+                    );
+                }
+            } else if phase.multiple > 1 {
                 while next < allowed && now < next + detection {
                     next += Duration::from_nanos(phase.cycle_ns());
                 }
@@ -881,9 +1340,17 @@ impl Pacer {
             // two radii after it, it waited for the next update, noticed as
             // late, and so on to the bound (a 240 Hz game at 120 fps noticed
             // 0.9-1.5 ms late: 88-105 claims a second, p95 age 4.3-5.8 ms).
-            let in_phase =
-                phase.multiple > 1 && phase.distance(offset, center) <= phase.radius_ns();
-            if next + detection > allowed && next <= allowed + slack {
+            let slot_anchor = step_target.map_or(allowed, |target| target.max(allowed));
+            let in_phase = phase.multiple > 1
+                && phase.distance(offset, center) <= phase.radius_ns()
+                && matches_slot;
+            let step_notice = self.notice().max(Self::PREDICTED_NOTICE);
+            let step_deadline = step_target
+                .filter(|_| !matches_slot)
+                .map(|target| target + step_half + step_notice);
+            let wait_until =
+                step_deadline.map_or(next + detection, |step_dl| (next + detection).max(step_dl));
+            if wait_until > allowed && next <= slot_anchor + slack {
                 // A new picture can precede the learned phase. Waiting for
                 // another composition must not stretch delivery to 1.5 periods.
                 // With several updates a period, an update due right at that
@@ -893,7 +1360,9 @@ impl Pacer {
                 // it, 12.5 ms old. At one update a period the notice only
                 // delayed stale claims: a 60 Hz game frame that misses a
                 // 120 Hz refresh comes half a period late.
-                let (notice, max_hold) = if phase.multiple == 2 && !recent_miss {
+                let (notice, max_hold) = if step_deadline.is_some() {
+                    (Duration::ZERO, self.period / 4)
+                } else if phase.multiple == 2 && !recent_miss {
                     let notice = Self::PREDICTED_NOTICE.min(self.period / 5);
                     (notice, self.period / 5 - notice)
                 } else if phase.multiple > 1 {
@@ -903,8 +1372,8 @@ impl Pacer {
                 };
                 let bound = self.last_claim.map(|last| last + self.period + max_hold);
                 let mut deadline = bound
-                    .filter(|bound| *bound + notice < next + detection)
-                    .map_or(next + detection, |bound| bound + notice);
+                    .filter(|bound| *bound + notice < wait_until)
+                    .map_or(wait_until, |bound| bound + notice);
                 // With several updates a period, the wait ends where the
                 // picture interval's would (below), given as long as recent
                 // captures took to be noticed: to the bound, a game's frame
@@ -921,10 +1390,19 @@ impl Pacer {
                     })
                 {
                     let (_, late) = self.picture_due(presented, interval);
-                    deadline = deadline.min(
+                    let notice_cap = if let Some(target) = step_target.filter(|_| !matches_slot) {
+                        // Anchor a stepped earlier-cycle wait to the intended stepped target's
+                        // bounded half-cycle + measured notice window (as well as `next`/`late`)
+                        // so neither a late anchor nor jitter on the intended picture cuts the
+                        // wait short.
+                        (target + step_half + step_notice)
+                            .max(next + self.notice())
+                            .max(late + self.notice())
+                    } else {
                         (allowed + self.period / 4 + Duration::from_micros(500))
-                            .max(late + self.notice()),
-                    );
+                            .max(late + self.notice())
+                    };
+                    deadline = deadline.min(notice_cap);
                 }
                 // A capture just early of the radius (up to half a radius
                 // more) is most likely that update come early: it waits only
@@ -933,7 +1411,7 @@ impl Pacer {
                 // 1.2-1.8 ms early waited for itself to the bound, claimed
                 // 6.6 ms old with 21.8 ms gaps. Widening `in_phase` instead
                 // took other windows' updates just before game frames.
-                if phase.multiple > 1 && now >= allowed {
+                if phase.multiple > 1 && now >= allowed && matches_slot {
                     let early = (u128::from(center) + cycle - u128::from(offset)) % cycle;
                     let radius = u128::from(phase.radius_ns());
                     if early > radius && early <= radius + radius / 2 {
@@ -952,25 +1430,51 @@ impl Pacer {
                 // wait: a fresh frame a missed refresh made late (2 to 5 ms on
                 // a 240 or 360 Hz display) was held to the deadline, then
                 // claimed anyway.
-                if !(in_phase && now >= allowed) && deadline > allowed && next < deadline {
+                if !(in_phase && now >= allowed)
+                    && now < deadline
+                    && deadline > allowed
+                    && next < deadline
+                {
                     return Pace::WaitUntil(deadline);
                 }
+            }
+        }
+        // Carry discrete Phase Lock stepped-slot protection whenever the learned phase block
+        // did not already return a wait (SourcePhase disabled, recovering after
+        // reset_source_phase, partially learned at multiple == 1, or falling through during a
+        // source-rate transition): hold an earlier-cycle picture until the intended stepped
+        // target's bounded notice deadline.
+        if let Some((target, half)) = stepped_target
+            && picture_presented + half <= target
+        {
+            let mut deadline = target + half + self.notice().max(Self::PREDICTED_NOTICE);
+            if let Some(last) = self.last_claim {
+                deadline = deadline.min(last + self.period + self.period / 4);
+            }
+            if now < deadline && deadline > allowed {
+                return Pace::WaitUntil(deadline);
             }
         }
         if now >= allowed {
             return Pace::Claim;
         }
-        // A long pause is a static desktop, not the source cadence. A 1:1 or
-        // slower source has no surplus frames to hold past `allowed` for, even
-        // during credit repayment.
+        // A 1:1 source has no surplus pictures to wait for. But WGC can publish
+        // a second composition of the picture we just claimed. Spending the
+        // next slot on it puts the game a frame behind. Give the next picture
+        // the usual bounded prediction window to replace that composition.
+        let second_composition = desktop_updated
+            && self.source_phase.is_some()
+            && self.picture == self.claimed_picture
+            && self.picture.is_some_and(|start| start < presented);
         if self.prediction
             && let Some(interval) = source_interval.filter(|interval| {
                 *interval >= self.prediction_floor && *interval <= self.period * 4
             })
-            && !(interval >= self.period.mul_f64(0.875)
-                && self
+            && (second_composition
+                || interval < self.period.mul_f64(0.875)
+                || self
                     .source_rate
-                    .is_some_and(|rate| rate >= self.period.mul_f64(0.90)))
+                    .is_none_or(|rate| rate < self.period.mul_f64(0.90)))
         {
             let (since, late) = self.picture_due(presented, interval);
             let next = since + interval;
@@ -993,8 +1497,37 @@ impl Pacer {
         Pace::WaitUntil(allowed)
     }
     pub fn claimed(&mut self, now: Instant) {
+        let (presented, desktop_updated) = self.last_presented.take().unwrap_or((now, true));
+        self.claimed_capture(now, presented, desktop_updated);
+    }
+
+    /// Records a claim at `now` for a desktop-updated capture presented at `presented`.
+    pub fn claimed_at(&mut self, now: Instant, presented: Instant) {
+        self.claimed_capture(now, presented, true);
+    }
+
+    /// Records a claim at `now` for the actual capture presented at `presented` with its
+    /// `desktop_updated` flag, so both pacing bypasses (IDR/rebuild) and pointer-only DDX
+    /// updates anchor the next Phase Lock discrete step to the underlying desktop picture.
+    pub fn claimed_capture(&mut self, now: Instant, presented: Instant, desktop_updated: bool) {
+        if let Some(due) = self.hybrid_due.take() {
+            // Keep the fixed slot grid for timer noise, but a slot missed
+            // by a real late wake must start the next slot from the actual
+            // claim instead of following it with a too-short gap.
+            self.hybrid_slot = Some(if now.saturating_duration_since(due) < self.period / 8 {
+                due + self.period
+            } else {
+                now + self.period
+            });
+        } else {
+            self.hybrid_slot = None;
+        }
         // The picture of the newest capture, which every claim encodes.
+        let half_cycle = self.phase_step.or(self.last_source_cycle).map(|c| c / 2);
         self.claimed_picture = self.picture;
+        self.last_presented = None;
+        self.claimed_presented =
+            Some(self.effective_presented(presented, half_cycle, desktop_updated));
         self.credit = (self.credit(now) - 1.).max(-1.);
         self.credit_at = now;
         // A claim that waited past the phase bound into the notice spaces the
@@ -1013,6 +1546,41 @@ impl Pacer {
         );
     }
 }
+/// Shared bounded repeat grace: gives an imminent fresh capture at `presented + interval`
+/// up to `period / 4` (+ 500 µs cap past `due`) to arrive before repeating an unchanged picture.
+/// Always anchored to the original `due` so repeated checks return the same cap.
+fn bounded_repeat_deadline(
+    due: Instant,
+    period: Duration,
+    presented: Instant,
+    interval: Duration,
+) -> Instant {
+    let next = presented + interval;
+    let detection = period / 4;
+    let latest = due + detection + Duration::from_micros(500);
+    let detected = next + detection;
+    if detected > due && next <= latest {
+        detected.min(latest)
+    } else {
+        due
+    }
+}
+
+/// Bounded repeat grace for Fixed Grid streams when a near-stream-rate source
+/// (`|source_interval - period| <= period / 8`) is expected imminently.
+fn grid_repeat_deadline(
+    due: Instant,
+    period: Duration,
+    presented: Instant,
+    source_interval: Option<Duration>,
+) -> Instant {
+    let Some(interval) = source_interval.filter(|interval| interval.abs_diff(period) <= period / 8)
+    else {
+        return due;
+    };
+    bounded_repeat_deadline(due, period, presented, interval)
+}
+
 /// When arrival pacing encodes an unchanged picture again. A static repeat
 /// is due at `repeat_due`. For a keyframe or reference invalidation the
 /// client asked for (`recovery`), a moving source's next new picture carries
@@ -1219,5 +1787,103 @@ mod grid_phase_tests {
         let interval = Duration::from_millis(18);
         cadence.submitted_after(origin, interval);
         assert_eq!(cadence.deadline(), origin + interval);
+    }
+
+    #[test]
+    fn is_unlocked_sweep_with_fast_returns_and_matches_full_check() {
+        let period_ns = 16_666_667_i64;
+        let max_iqr = GridPhase::max_iqr_ns(period_ns);
+        let max_drift = GridPhase::max_half_drift_ns(period_ns);
+        let eval = |samples: &[i64]| -> (bool, bool) {
+            let mut phase = GridPhase::new();
+            for &s in samples {
+                phase.push(s);
+            }
+            let (chron, n) = phase.ordered();
+            let half_drift_ns = GridPhase::half_drift_ns(&chron[..n]);
+            let mut sorted = chron;
+            sorted[..n].sort_unstable();
+            let iqr_ns = sorted[(n * 3) / 4].saturating_sub(sorted[n / 4]);
+            (
+                phase.is_unlocked_sweep(period_ns),
+                GridPhase::is_unlocked_sweep_with(&chron, n, iqr_ns, half_drift_ns, period_ns),
+            )
+        };
+
+        // Fast-return path: tight IQR and drift.
+        let tight = [1_000_000_i64; 16];
+        let (a, b) = eval(&tight);
+        assert_eq!((a, b), (false, false));
+
+        // Drift ceiling exceeded even with tight IQR.
+        let mut dummy = [0_i64; GridPhase::WINDOW];
+        dummy[..8].fill(1_000_000);
+        assert!(GridPhase::is_unlocked_sweep_with(
+            &dummy,
+            8,
+            max_iqr,
+            max_drift + 1,
+            period_ns
+        ));
+        assert!(!GridPhase::is_unlocked_sweep_with(
+            &dummy, 8, max_iqr, max_drift, period_ns
+        ));
+
+        // 1x source straddling the availability edge (alternating near 0 and period).
+        let edge_1x: [i64; 16] = std::array::from_fn(|i| {
+            if i % 2 == 0 {
+                200_000
+            } else {
+                period_ns - 200_000
+            }
+        });
+        assert_eq!(eval(&edge_1x), (false, false));
+
+        // 2x source straddling period / 2.
+        let half_p = period_ns / 2;
+        let edge_2x: [i64; 16] = std::array::from_fn(|i| {
+            if i % 2 == 0 {
+                150_000
+            } else {
+                half_p - 150_000
+            }
+        });
+        assert_eq!(eval(&edge_2x), (false, false));
+
+        // Wide non-drifting unlocked spread that fails both 1x and 2x folding.
+        let wide_unlocked: [i64; 16] = std::array::from_fn(|i| ((i % 4) as i64) * (period_ns / 4));
+        assert_eq!(eval(&wide_unlocked), (true, true));
+
+        // Genuine drifting sweep across the full period.
+        let sweep: [i64; 16] = std::array::from_fn(|i| (i as i64) * (period_ns / 16));
+        assert_eq!(eval(&sweep), (true, true));
+    }
+
+    #[test]
+    fn composited_cursor_wait_clears_stale_hybrid_due() {
+        let period = Duration::from_millis(16);
+        let start = Instant::now();
+        // Both branches of decide_composited_cursor: 1x interval and slower-than-stream interval.
+        for interval in [period, Duration::from_millis(24)] {
+            let mut pacer = Pacer::new(start, period);
+            pacer.hybrid = true;
+            pacer.prediction = true;
+            pacer.source_rate = Some(Duration::from_millis(12));
+            pacer.picture = Some(start);
+            pacer.claimed_capture(start, start, true);
+            assert_eq!(pacer.claimed_picture, Some(start));
+
+            let now = start + period;
+            let presented = start + Duration::from_millis(1);
+            let pace = pacer.decide_composited_cursor(now, presented, Some(interval), None);
+            assert!(
+                matches!(pace, Pace::WaitUntil(_)),
+                "interval={interval:?}: expected WaitUntil, got {pace:?}"
+            );
+            assert_eq!(
+                pacer.hybrid_due, None,
+                "interval={interval:?}: stale hybrid_due must be cleared when returning WaitUntil"
+            );
+        }
     }
 }

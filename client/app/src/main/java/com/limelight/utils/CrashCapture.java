@@ -22,6 +22,10 @@ import java.io.File;
 import java.io.IOException;
 import java.io.InputStream;
 
+/**
+ * Captures uncaught Java exceptions and Android 11+ native crash exits to redacted local files
+ * and prompts the user to review or share reports on next launch.
+ */
 public final class CrashCapture implements Application.ActivityLifecycleCallbacks {
     private final Context context;
     private final File directory;
@@ -144,9 +148,15 @@ public final class CrashCapture implements Application.ActivityLifecycleCallback
         }
     }
 
+    static boolean isReportHostActivity(Activity activity) {
+        return activity instanceof com.limelight.PcView
+                || activity instanceof com.limelight.console.ConsoleHomeActivity;
+    }
+
     private void showPendingReport() {
         Activity activity = resumedActivity;
-        if (pending == null || activity == null || activity.isFinishing() || activity.isDestroyed()) {
+        if (pending == null || activity == null || activity.isFinishing() || activity.isDestroyed()
+                || !isReportHostActivity(activity)) {
             return;
         }
         CrashRecord record = pending;
@@ -158,12 +168,12 @@ public final class CrashCapture implements Application.ActivityLifecycleCallback
         } catch (IOException e) {
             return;
         }
-        new NavigationDialogBuilder(new ContextThemeWrapper(activity, R.style.AppTheme))
+        UiHelper.showDialog(activity, new NavigationDialogBuilder(new ContextThemeWrapper(activity, R.style.AppTheme))
                 .setTitle(activity.getString(R.string.crash_report_title, activity.getString(R.string.app_name)))
                 .setMessage(R.string.crash_report_details)
                 .setPositiveButton(R.string.crash_report_share, (dialog, which) -> ProblemReport.share(activity))
                 .setNegativeButton(R.string.crash_report_not_now, null)
-                .show();
+                .create());
     }
 
     static String lastReport(Context context) {
@@ -192,5 +202,10 @@ public final class CrashCapture implements Application.ActivityLifecycleCallback
     @Override public void onActivityStarted(Activity activity) {}
     @Override public void onActivityStopped(Activity activity) {}
     @Override public void onActivitySaveInstanceState(Activity activity, Bundle state) {}
-    @Override public void onActivityDestroyed(Activity activity) {}
+    @Override
+    public void onActivityDestroyed(Activity activity) {
+        if (resumedActivity == activity) {
+            resumedActivity = null;
+        }
+    }
 }

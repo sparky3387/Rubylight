@@ -16,6 +16,12 @@ public class PackedFallbackTest {
     }
 
     @Test
+    public void onlyAStartThatLaunchedBesideTheGameReconnectsAfterAFullChromaRefusal() {
+        assertTrue(PackedFallback.restartsAsTheSameStart(false));
+        assertFalse(PackedFallback.restartsAsTheSameStart(true));
+    }
+
+    @Test
     public void theSessionFlagTurnsTheSettingOffWithoutChangingIt() {
         assertTrue(PackedFallback.effective(true, false));
         assertFalse(PackedFallback.effective(true, true));

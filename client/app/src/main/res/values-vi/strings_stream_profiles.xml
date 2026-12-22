@@ -28,7 +28,6 @@
     <string name="profiles_copy_name">Bản sao của %1$s</string>
     <string name="profiles_delete_title">Xóa %1$s?</string>
     <string name="profiles_delete_message">Các stream từng dùng hồ sơ này sẽ dùng cài đặt chính thay thế. Không thể hoàn tác thao tác này.</string>
-    <string name="profiles_deleted">Đã xóa hồ sơ</string>
     <string name="profiles_in_use">Hồ sơ đang dùng</string>
     <string name="profiles_none">Không có (cài đặt chính)</string>
     <string name="profiles_main_settings">cài đặt chính</string>
@@ -83,12 +82,10 @@
     <string name="layers_saved_context">Sau khi lưu, thay đổi sẽ áp dụng cho stream tiếp theo.</string>
     <string name="layers_unsaved_context">Thay đổi chưa lưu</string>
     <string name="layers_unsaved_message">Các thay đổi của bạn đối với cài đặt stream này chưa được lưu.</string>
-    <string name="layers_reset">Xóa mọi giá trị</string>
     <string name="layers_reset_message">Mọi giá trị sẽ trở về Chưa đặt. Hãy lưu để áp dụng.</string>
     <string name="layers_status_empty">Chưa đặt gì ở đây: mọi giá trị đều lấy từ các lớp bên dưới.</string>
     <string name="layers_status_custom">Đưa mọi giá trị về Chưa đặt.</string>
     <string name="layers_footer">Hãy lưu trước khi rời đi. Thay đổi áp dụng cho stream tiếp theo, không bao giờ cho stream đang chạy.</string>
-    <string name="layers_not_set_value">Chưa đặt (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">từ cài đặt chính</string>
     <string name="layers_from_profile">từ hồ sơ %1$s</string>

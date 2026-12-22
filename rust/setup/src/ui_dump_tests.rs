@@ -5,7 +5,7 @@ use super::*;
 use windows::Win32::{
     Foundation::RECT,
     Graphics::{
-        Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+        Dwm::DWMWA_EXTENDED_FRAME_BOUNDS,
         Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC,
             DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC, SelectObject,
@@ -26,12 +26,32 @@ unsafe fn grab(window: HWND) -> Option<(u32, u32, Vec<u8>)> {
         let mut outer = RECT::default();
         GetWindowRect(window, &mut outer).ok()?;
         let mut frame = outer;
-        let _ = DwmGetWindowAttribute(
-            window,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&mut frame as *mut RECT).cast(),
-            size_of::<RECT>() as u32,
-        );
+        // Dynamically load `dwmapi.dll` from System32 so the test binary keeps a clean IAT too.
+        {
+            use windows::{
+                Win32::System::LibraryLoader::{
+                    GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+                },
+                core::{HRESULT, s, w},
+            };
+            type GetWindowAttribute =
+                unsafe extern "system" fn(HWND, u32, *mut std::ffi::c_void, u32) -> HRESULT;
+            if let Ok(dwmapi) = GetModuleHandleW(w!("dwmapi.dll"))
+                .or_else(|_| LoadLibraryExW(w!("dwmapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32))
+                && let Some(proc) = GetProcAddress(dwmapi, s!("DwmGetWindowAttribute"))
+            {
+                let get_attr = std::mem::transmute::<
+                    unsafe extern "system" fn() -> isize,
+                    GetWindowAttribute,
+                >(proc);
+                let _ = get_attr(
+                    window,
+                    DWMWA_EXTENDED_FRAME_BOUNDS.0 as u32,
+                    (&mut frame as *mut RECT).cast(),
+                    size_of::<RECT>() as u32,
+                );
+            }
+        }
         let (width, height) = (outer.right - outer.left, outer.bottom - outer.top);
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(Some(screen));
@@ -68,12 +88,19 @@ unsafe fn grab(window: HWND) -> Option<(u32, u32, Vec<u8>)> {
         if !printed || lines != height {
             return None;
         }
-        // Crop the invisible resize borders around the visible frame.
-        let (left, top) = (frame.left - outer.left, frame.top - outer.top);
-        let (w, h) = (frame.right - frame.left, frame.bottom - frame.top);
+        // Crop the invisible resize borders around the visible frame, clamped
+        // cleanly for 100%/150%/200% DPI extended-frame offsets.
+        let left = (frame.left - outer.left).clamp(0, width);
+        let top = (frame.top - outer.top).clamp(0, height);
+        let right = (frame.right - outer.left).clamp(left, width);
+        let bottom = (frame.bottom - outer.top).clamp(top, height);
+        let (w, h) = (right - left, bottom - top);
+        if w <= 0 || h <= 0 {
+            return None;
+        }
         let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for y in top..top + h {
-            for x in left..left + w {
+        for y in top..bottom {
+            for x in left..right {
                 let p = &pixels[((y * width + x) * 4) as usize..][..4];
                 rgba.extend_from_slice(&[p[2], p[1], p[0], 0xff]);
             }
@@ -117,6 +144,7 @@ fn setup_dialog_dump() {
     std::fs::create_dir_all(&folder).unwrap();
     crate::ui_theme::per_monitor_dpi();
     let summary = "Pair a device and add apps at https://localhost:47990.\nInstalled in C:\\Program Files\\Rubylight.";
+    let heading = format!("Install Rubylight {}", env!("CARGO_PKG_VERSION"));
     for (theme, dark) in [("light", false), ("dark", true)] {
         *DUMP_HOOK.lock().unwrap() = Some((dark, capture as fn(isize)));
         let shot = |name: &str| {
@@ -125,12 +153,17 @@ fn setup_dialog_dump() {
         shot("question");
         ask(
             crate::TITLE,
-            "Install Rubylight 7.0.0",
+            &heading,
             "Rubylight installs in C:\\Program Files\\Rubylight and replaces Vibepollo, keeping its settings and paired devices.",
             "Install Rubylight",
             Some("Change folder…"),
             Some(("Install the virtual gamepad driver for controllers", true)),
         );
+        shot("progress");
+        progress(crate::TITLE, "Installing Rubylight", false, |p| {
+            p.set("Installing Rubylight's virtual gamepad driver…");
+            std::thread::sleep(std::time::Duration::from_millis(1200));
+        });
         shot("finish");
         finished(
             crate::TITLE,

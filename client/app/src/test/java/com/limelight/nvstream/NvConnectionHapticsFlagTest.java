@@ -239,6 +239,13 @@ public class NvConnectionHapticsFlagTest {
         // What startConnection returns (-1 stops before the stream) and the DESCRIBE's packed modes after it.
         static int startResult = -1;
         static int hostPacked444Modes = -1;
+        static int audioCodec;
+
+        @Implementation
+        public static boolean getAudioStreamStats(long[] stats) {
+            stats[MoonBridge.AUDIO_STAT_CODEC] = audioCodec;
+            return audioCodec != 0;
+        }
 
         @Implementation protected static void __staticInitializer__() {}
 

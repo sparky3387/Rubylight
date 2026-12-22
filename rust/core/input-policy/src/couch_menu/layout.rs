@@ -13,7 +13,7 @@ pub const MAX_LINES: u32 = 16;
 /// Target-pixel alignment of the panel's origin and size.
 pub const ALIGN: u32 = 16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FontSize {
     /// Spleen 8×16.
     Small,
@@ -78,12 +78,23 @@ impl Layout {
     /// The font and scale for a `width`×`height` target: the table's choice,
     /// one scale step smaller while the largest page does not fit.
     pub fn for_stream(width: u32, height: u32) -> Result<Self, TooSmall> {
+        Self::for_stream_with_scale(width, height, None)
+    }
+    /// [`Layout::for_stream`] with the caller's scale (a text-size
+    /// setting) instead of the table's, still one step smaller while the
+    /// largest page does not fit. `None` is the table's choice.
+    pub fn for_stream_with_scale(
+        width: u32,
+        height: u32,
+        scale_override: Option<u32>,
+    ) -> Result<Self, TooSmall> {
         let (font, scale) = match width.min(height) {
             ..720 => (FontSize::Small, 1),
             720..1440 => (FontSize::Large, 1),
             1440..2160 => (FontSize::Large, 2),
             _ => (FontSize::Large, 3),
         };
+        let scale = scale_override.map_or(scale, |scale| scale.clamp(1, 4));
         let mut layout = Self {
             target: [width, height],
             font,
@@ -97,6 +108,9 @@ impl Layout {
             (layout.font, layout.scale) = match (layout.font, layout.scale) {
                 (FontSize::Large, 1) => (FontSize::Small, 1),
                 (FontSize::Large, scale) => (FontSize::Large, scale - 1),
+                // A caller's scale can start the small font above 1: step
+                // it down like the large font's before refusing.
+                (FontSize::Small, scale) if scale > 1 => (FontSize::Small, scale - 1),
                 (FontSize::Small, _) => return Err(TooSmall { width, height }),
             };
         }
@@ -178,6 +192,12 @@ mod tests {
             );
         }
         assert!(Layout::for_stream(288, 272).is_ok());
+        // A caller's scale (a text-size setting) replaces the table's, and
+        // still steps down while the largest page does not fit.
+        let small = Layout::for_stream_with_scale(3840, 2160, Some(1)).unwrap();
+        assert_eq!(small.scale, 1);
+        let fitted = Layout::for_stream_with_scale(640, 360, Some(4)).unwrap();
+        assert_eq!(fitted.scale, 1, "stepped down to fit");
     }
 
     #[test]

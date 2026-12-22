@@ -586,16 +586,6 @@ public class MicRoute {
         return false;
     }
 
-    /** Returns true when a classic Bluetooth SCO mic (not LE Audio) is attached. */
-    public boolean hasClassicBluetoothScoMic() {
-        for (InputDeviceSnapshot snap : listConnectedInputs()) {
-            if (isBluetoothScoInput(snap.type)) {
-                return true;
-            }
-        }
-        return false;
-    }
-
     private static boolean matchesCategory(int type, InputMode category) {
         switch (category) {
             case BUILTIN: return isBuiltInInput(type);
@@ -779,7 +769,7 @@ public class MicRoute {
     }
 
     /** Runs {@code changed} when an input or output audio device comes or goes; null stops watching. */
-    public void watch(Runnable changed) {
+    public synchronized void watch(Runnable changed) {
         if (audio == null) return;
         if (callback != null) {
             audio.unregisterAudioDeviceCallback(callback);

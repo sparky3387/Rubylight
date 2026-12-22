@@ -23,10 +23,10 @@ function shown(stored = {}, edits = {}) {
   return { id, described, byKey: new Map(described.map((setting) => [setting.key, setting])) };
 }
 
-test('the selector offers the three presets of the host table, Balanced by default', () => {
+test('the selector offers the four presets of the host table, Balanced by default', () => {
   const setting = settings.get('stream_preset');
-  assert.deepEqual(setting.control.options.map((option) => option.value), ['lowest_latency', 'balanced', 'reference']);
-  assert.deepEqual(setting.control.options.map((option) => option.label), ['Lowest latency', 'Balanced', 'Reference quality']);
+  assert.deepEqual(setting.control.options.map((option) => option.value), ['lowest_latency', 'balanced', 'reference', 'workstation']);
+  assert.deepEqual(setting.control.options.map((option) => option.label), ['Lowest latency', 'Balanced', 'Reference quality', 'Workstation']);
   assert.equal(setting.default, 'balanced');
   assert.equal(setting.advanced, false);
   const html = render(SettingControl, {
@@ -66,31 +66,60 @@ test('under a preset the covered settings show its values as their defaults', ()
   const lowest = shown({ stream_preset: 'lowest_latency' });
   assert.equal(lowest.byKey.get('amd_quality').default, 'speed');
   assert.equal(lowest.byKey.get('nvenc_preset').default, '1');
+  assert.equal(lowest.byKey.get('amd_max_frame_size').default, '1');
+  assert.equal(lowest.byKey.get('amd_rc').default, 'vbr_latency');
   const reference = shown({ stream_preset: 'reference' });
+  // No preset changes the rate control.
+  assert.equal(reference.byKey.get('amd_rc').default, 'vbr_latency');
+  assert.equal(reference.byKey.get('amd_max_frame_size').default, '0');
   assert.equal(reference.byKey.get('amd_quality').default, 'speed');
   const values = currentValues(reference.described, {}, { stream_preset: 'reference' });
   assert.equal(values.amd_quality, 'speed');
+  assert.equal(values.amd_rc, 'vbr_latency');
+  assert.equal(values.amd_max_frame_size, '0');
+  // Choosing the preset in the console changes the defaults before it is saved.
+  const edited = shown({}, { stream_preset: 'reference' });
+  assert.equal(currentValues(edited.described, { stream_preset: 'reference' }, {}).amd_max_frame_size, '0');
   // A name the host cannot read means Balanced, as it does there.
   assert.equal(shown({ stream_preset: 'fastest' }).id, 'balanced');
   assert.equal(shown({ stream_preset: ' "Reference" ' }).id, 'reference');
   assert.equal(shown({ stream_preset: 'lowest-latency' }).id, 'lowest_latency');
 });
 
-test('each preset sets the NVENC counterparts of the AMF settings it sets', () => {
+test('NVENC defaults follow the preset and leave explicit settings alone', () => {
   const lowest = shown({ stream_preset: 'lowest_latency' }).byKey;
+  assert.equal(lowest.get('nvenc_vbv_increase').default, 0);
   assert.equal(lowest.get('nvenc_preset').default, '1');
+  assert.equal(lowest.get('nvenc_temporal_aq').default, false);
   const reference = shown({ stream_preset: 'reference' });
+  assert.equal(reference.byKey.get('nvenc_vbv_increase').default, 400);
+  // Reference leaves the preset and temporal AQ at the defaults, as it does amd_quality and amd_preanalysis.
   assert.equal(reference.byKey.get('nvenc_preset').default, '1');
+  assert.equal(reference.byKey.get('nvenc_temporal_aq').default, false);
+  assert.equal(currentValues(reference.described, {}, { stream_preset: 'reference' }).nvenc_vbv_increase, 400);
   // A hand-set value beats the preset, and saving the preset sends its name only.
-  const stored = { stream_preset: 'lowest_latency', nvenc_preset: '4' };
-  assert.equal(differsFromDefault(lowest.get('nvenc_preset'), {}, stored), true);
+  const stored = { stream_preset: 'reference', nvenc_vbv_increase: 50 };
+  assert.equal(differsFromDefault(reference.byKey.get('nvenc_vbv_increase'), {}, stored), true);
   assert.deepEqual(computeChanges(reference.byKey, { stream_preset: 'reference' }, {}, explicit), { stream_preset: 'reference' });
-  // Every AMF setting a preset fills has an NVENC one beside it.
-  for (const preset of table.presets) {
-    const keys = Object.keys(preset.settings);
-    const nvenc = keys.filter(key => key.startsWith('nvenc_'));
-    assert.equal(nvenc.length, keys.filter(key => key.startsWith('amd_')).length, preset.id);
+  assert.equal(lowest.get('nvenc_twopass').default, 'disabled');
+  assert.equal(lowest.get('nvenc_spatial_aq').default, false);
+  assert.equal(lowest.get('nvenc_split_encode').default, 'enabled');
+  assert.equal(shown({ stream_preset: 'workstation' }).byKey.get('amd_max_frame_size').default, '2');
+});
+
+test('explicit AMD and NVENC budgets stay set when changing presets', () => {
+  const values = { stream_preset: 'reference', amd_max_frame_size: '0', nvenc_vbv_increase: 400 };
+  const { byKey } = shown(values);
+  for (const key of ['amd_max_frame_size', 'nvenc_vbv_increase']) {
+    assert.equal(differsFromDefault(byKey.get(key), {}, values), false);
+    assert.equal(isSet(byKey.get(key), {}, values), true);
   }
+  const edits = { stream_preset: 'lowest_latency' };
+  const switched = shown(values, edits);
+  assert.deepEqual(computeChanges(switched.byKey, edits, values, explicit), edits);
+  const current = currentValues(switched.described, edits, values);
+  assert.equal(current.amd_max_frame_size, '0');
+  assert.equal(current.nvenc_vbv_increase, 400);
 });
 
 test('a value set by hand is kept and shows as differing from the preset', () => {

@@ -93,6 +93,7 @@ fn couch_menu_filter_navigation_and_repeat_timings() {
             Nav::Back,
             Nav::Back,
             Nav::Down,
+            Nav::Hover { x: 0.5, y: 0.25 },
             Nav::Point { x: 0.5, y: 0.25 },
             Nav::Back,
             Nav::Point { x: 0.25, y: 0.75 },
@@ -101,8 +102,13 @@ fn couch_menu_filter_navigation_and_repeat_timings() {
     // Relative mouse movement updates the virtual menu cursor from its prior position and clamps to [0, 1].
     let mut batch = vec![Input::Relative { x: 192, y: 108 }, mouse(MOUSE_LEFT, true)];
     let out = filter.apply(open, &mut batch, || Some((0.1, 0.2)));
-    assert_eq!(out.nav.len(), 1);
-    let Nav::Point { x, y } = out.nav[0] else {
+    assert_eq!(out.nav.len(), 2, "{:?}", out.nav);
+    let Nav::Hover { x, y } = out.nav[0] else {
+        panic!("expected Nav::Hover, got {:?}", out.nav);
+    };
+    assert!((x - 0.6).abs() < 1e-4, "expected x ~ 0.6, got {x}");
+    assert!((y - 0.35).abs() < 1e-4, "expected y ~ 0.35, got {y}");
+    let Nav::Point { x, y } = out.nav[1] else {
         panic!("expected Nav::Point, got {:?}", out.nav);
     };
     assert!((x - 0.6).abs() < 1e-4, "expected x ~ 0.6, got {x}");
@@ -113,8 +119,8 @@ fn couch_menu_filter_navigation_and_repeat_timings() {
     let fresh_open = open_by_pad(&mut fresh, t0);
     let mut batch = vec![Input::Relative { x: 192, y: -540 }, mouse(MOUSE_LEFT, true)];
     let out = fresh.apply(fresh_open, &mut batch, || Some((0.1, 0.2)));
-    assert_eq!(out.nav.len(), 1);
-    let Nav::Point { x, y } = out.nav[0] else {
+    assert_eq!(out.nav.len(), 2, "{:?}", out.nav);
+    let Nav::Point { x, y } = out.nav[1] else {
         panic!("expected Nav::Point, got {:?}", out.nav);
     };
     assert!((x - 0.2).abs() < 1e-4, "expected x ~ 0.2, got {x}");
@@ -387,4 +393,51 @@ fn couch_menu_filter_scroll_accumulates_to_detent() {
     run(&mut filter, reopen, &[pad(0, 0)]);
     let (_, out) = run(&mut filter, reopen, &[scroll(-40)]);
     assert!(out.nav.is_empty());
+}
+
+#[test]
+fn couch_menu_filter_page_keys_l1_r1_and_held_accept() {
+    let t0 = Instant::now();
+    let (_, mut filter) = setup();
+    let open = open_by_pad(&mut filter, t0);
+    run(&mut filter, open, &[pad(0, 0)]);
+    let (_, out) = run(
+        &mut filter,
+        open,
+        &[
+            key(VK_PRIOR, 0, true),
+            key(VK_NEXT, 0, true),
+            key(VK_HOME, 0, true),
+            key(VK_END, 0, true),
+            pad(0, BUTTON_L1),
+            pad(0, BUTTON_R1),
+            pad(0, 0),
+        ],
+    );
+    assert_eq!(
+        out.nav,
+        [
+            Nav::PageUp,
+            Nav::PageDown,
+            Nav::Home,
+            Nav::End,
+            Nav::PageUp,
+            Nav::PageDown
+        ]
+    );
+    // A held Enter auto-repeats: only the first press accepts.
+    let (_, out) = run(
+        &mut filter,
+        open,
+        &[
+            key(VK_RETURN, 0, true),
+            key(VK_RETURN, 0, true),
+            key(VK_RETURN, 0, true),
+        ],
+    );
+    assert_eq!(out.nav, [Nav::Accept]);
+    let (_, out) = run(&mut filter, open, &[key(VK_RETURN, 0, false)]);
+    assert!(out.nav.is_empty());
+    let (_, out) = run(&mut filter, open, &[key(VK_SPACE, 0, true)]);
+    assert_eq!(out.nav, [Nav::Accept]);
 }

@@ -42,7 +42,7 @@
 <style>
   .page {
     display: grid;
-    gap: var(--space-5);
+    gap: var(--space-4);
     min-width: 0;
   }
 </style>

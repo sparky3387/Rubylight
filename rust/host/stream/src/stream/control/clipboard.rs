@@ -38,11 +38,16 @@ pub(super) fn handle_clipboard_and_focus_packet(
                     );
                     // The fixture's tests note the focus themselves.
                     #[cfg(any(test, feature = "test-support"))]
-                    if let Some(fixture) = &h.reconnect_fixture {
+                    if let Some(fixture) = h.reconnect_fixture() {
                         fixture.text_watches.lock().unwrap().push(watch);
                         return true;
                     }
-                    p.watch_focus(s, watch, control_wake);
+                    p.watch_focus(
+                        s,
+                        watch,
+                        config::effective_output_name(&s.launch, &config).to_owned(),
+                        control_wake,
+                    );
                 }
                 None => tracing::debug!(len = payload.len(), "invalid text input request"),
             }

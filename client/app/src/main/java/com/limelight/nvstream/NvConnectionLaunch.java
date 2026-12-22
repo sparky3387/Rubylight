@@ -184,16 +184,31 @@ final class NvConnectionLaunch {
         return NightjarSessionJni.formatsAfterSharpColor(kind, arg, offered, hdr);
     }
 
-    static String launchFailureMessage(Context context, HostHttpResponseException e) {
+    /** Keep the failure kind when the PC supplies a more specific explanation. */
+    static final class LaunchFailure {
+        final int messageId;
+        final String text;
+
+        LaunchFailure(@androidx.annotation.StringRes int messageId, String text) {
+            this.messageId = messageId;
+            this.text = text;
+        }
+    }
+
+    static LaunchFailure launchFailure(Context context, HostHttpResponseException e) {
         if (e instanceof NvConnection.LocalLaunchFailure) {
-            return context.getString(((NvConnection.LocalLaunchFailure) e).messageId);
+            int messageId = ((NvConnection.LocalLaunchFailure) e).messageId;
+            return new LaunchFailure(messageId, context.getString(messageId));
         }
         String reason = e.getErrorMessage() == null ? "" : e.getErrorMessage().trim();
         int kind = NightjarSessionJni.classifyLaunchFailure(false, e.getErrorCode(), reason);
-        if (kind == 1) return context.getString(R.string.startup_permission_denied);
-        if (kind == 2) return context.getString(R.string.startup_permission_denied) + "\n\n" + reason;
-        if (kind == 3) return context.getString(R.string.startup_host_message, reason, e.getErrorCode());
-        return context.getString(R.string.startup_host_error, e.getErrorCode());
+        if (kind == 1 || kind == 2) {
+            String text = context.getString(R.string.startup_permission_denied);
+            return new LaunchFailure(R.string.startup_permission_denied, kind == 2 ? text + "\n\n" + reason : text);
+        }
+        if (kind == 3) return new LaunchFailure(R.string.startup_host_message,
+                context.getString(R.string.startup_host_message, reason, e.getErrorCode()));
+        return new LaunchFailure(R.string.startup_host_error, context.getString(R.string.startup_host_error, e.getErrorCode()));
     }
 
     static boolean probesFirstBitrate(ConnectionContext context) {
@@ -403,22 +418,21 @@ final class NvConnectionLaunch {
                     throw new NvConnection.SessionEndedException();
                 }
                 if (conn != null && !context.launchActionCompleted && appContext != null) {
-                    context.connListener.displayMessage(appContext.getString(
-                            "resume".equals(declinedVerb)
-                                    ? R.string.startup_resume_failed : R.string.startup_launch_failed));
+                    conn.reportStartupFailure("resume".equals(declinedVerb)
+                            ? R.string.startup_resume_failed : R.string.startup_launch_failed);
                 }
                 return false;
             case "quit_failed":
-                if (appContext != null) context.connListener.displayMessage(appContext.getString(R.string.startup_quit_failed));
+                if (appContext != null) conn.reportStartupFailure(R.string.startup_quit_failed);
                 return false;
             case "session_owner_denied":
-                if (appContext != null) context.connListener.displayMessage(appContext.getString(R.string.startup_session_owner));
+                if (appContext != null) conn.reportStartupFailure(R.string.startup_session_owner);
                 return false;
             case "app_minimized":
-                if (appContext != null) context.connListener.displayMessage(appContext.getString(R.string.startup_app_minimized));
+                if (appContext != null) conn.reportStartupFailure(R.string.startup_app_minimized);
                 return false;
             case "input_only_other_game":
-                if (appContext != null) context.connListener.displayMessage(appContext.getString(R.string.input_only_other_game));
+                if (appContext != null) conn.reportStartupFailure(R.string.input_only_other_game);
                 return false;
             case "local_failure": {
                 String localKind = optString(out, "local_kind", "");

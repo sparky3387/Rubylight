@@ -474,3 +474,238 @@ fn disabling_phase_sync_ignores_reports_and_starts_clean_on_reenable() {
         .expect("locks cleanly on fresh report after re-enable");
     assert_eq!(interval, nominal);
 }
+
+#[test]
+fn alternating_source_candidates_never_commit_step_mode_and_stand_aside_keeps_step() {
+    let now = Instant::now();
+    let sixty = Duration::from_nanos(SIXTY);
+    let mut sync = PhaseSync::default();
+    let pic_2x = Some(Duration::from_nanos(SIXTY / 2));
+    let pic_3x = Some(Duration::from_nanos(SIXTY / 3));
+    for i in 0..120 {
+        let p = if i % 2 == 0 { pic_2x } else { pic_3x };
+        sync.set_source(p, p, sixty);
+    }
+    assert_eq!(
+        sync.pictures, None,
+        "alternating 2x/3x candidates must never accumulate votes"
+    );
+
+    // Establish 2x step mode, enter stand-aside, then exit stand-aside: step_ns must stay active
+    // even if a report arrives before the next set_source call.
+    for _ in 0..30 {
+        sync.set_source(pic_2x, pic_2x, sixty);
+    }
+    assert_eq!(sync.pictures, Some(2));
+    sync.on_payload(
+        now,
+        &report(SIXTY as u32, PhaseLock::DEFAULT_MARGIN_NS as i32),
+    );
+    for _ in 0..30 {
+        sync.set_source(Some(sixty), Some(sixty), sixty);
+    }
+    assert!(sync.standing_aside());
+    assert_eq!(sync.interval(now, sixty), None);
+    for _ in 0..120 {
+        sync.set_source(pic_2x, pic_2x, sixty);
+    }
+    assert!(!sync.standing_aside());
+    // Exiting stand-aside resets the filter without wiping step_ns.
+    assert_eq!(sync.interval(now, sixty), None);
+    sync.on_payload(now, &report(SIXTY as u32, 0));
+    let next = sync
+        .interval(now, sixty)
+        .expect("locks on first report after stand-aside");
+    assert!(
+        next > sixty + Duration::from_millis(6),
+        "must remain in discrete step mode (move later by +8.33 ms, not continuous earlier pull): {next:?}"
+    );
+}
+
+#[test]
+fn explicit_fractional_high_hz_caps_are_not_overridden_while_broadcast_rates_still_lock() {
+    let now = Instant::now();
+    let lead = PhaseLock::DEFAULT_MARGIN_NS as i32;
+    // 359 fps cap on 359.64 Hz panel and 479 fps cap on 479.52 Hz panel must NOT lock.
+    for (client_ns, stream_fps) in [
+        (2_780_558u32, 359u64), // 359.64 Hz panel, 359 fps cap
+        (2_085_419u32, 479u64), // 479.52 Hz panel, 479 fps cap
+    ] {
+        let mut sync = PhaseSync::default();
+        sync.on_payload(now, &report(client_ns, lead));
+        let nominal = Duration::from_nanos(1_000_000_000 / stream_fps);
+        assert_eq!(
+            sync.interval(now, nominal),
+            None,
+            "{stream_fps} fps cap on {client_ns} ns panel must not lock"
+        );
+    }
+    // True broadcast rates (359.64 fps on 360 Hz, 479.52 fps on 480 Hz) still lock cleanly.
+    for (client_ns, stream_ns) in [(2_777_778u32, 2_780_558u64), (2_083_333u32, 2_085_419u64)] {
+        let mut sync = PhaseSync::default();
+        sync.on_payload(now, &report(client_ns, lead));
+        assert!(
+            sync.interval(now, Duration::from_nanos(stream_ns))
+                .is_some()
+        );
+    }
+}
+
+#[test]
+fn combined_pacer_and_phase_sync_hold_exact_rate_and_release_promptly_for_vrr() {
+    use crate::stream_policy::{Pace, Pacer};
+    use rubylight_protocol::phase_lock::SlackWindow;
+
+    // 1) In the 90–98.44% source band (125->120, 250->240, 500->480), Pacer's 1% credit refill
+    // bonus + lend_grace previously pushed actual claim rate ~1% above PhaseSync's target.
+    // With set_phase_locked(true), claim rate must match the client refresh rate accurately.
+    for (source_hz, target_hz) in [(125.0f64, 120.0f64), (250.0, 240.0), (500.0, 480.0)] {
+        let origin = Instant::now();
+        let target_ns = (1e9 / target_hz).round() as u64;
+        let source_ns = (1e9 / source_hz).round() as u64;
+        let nominal = Duration::from_nanos(target_ns);
+        let mut sync = PhaseSync::default();
+        let mut pacer = Pacer::new(origin, nominal).with_spacing(0.5);
+        let mut window = SlackWindow::default();
+        let mut claims = 0u64;
+        let mut last_report_t = 0u64;
+        let total_ns = 4_000_000_000u64;
+        let mut next_source = source_ns;
+        let mut latest_pic = 0u64;
+        let mut t = 0u64;
+        while t < total_ns {
+            if latest_pic == 0 || t >= next_source {
+                t = next_source;
+                latest_pic = t;
+                next_source += source_ns;
+            }
+            let now = origin + Duration::from_nanos(t);
+            let presented = origin + Duration::from_nanos(latest_pic);
+            match pacer.decide(now, presented, Some(Duration::from_nanos(source_ns))) {
+                Pace::Claim => {
+                    pacer.claimed(now);
+                    claims += 1;
+                    let slack =
+                        (target_ns as i64 - (t as i64 % target_ns as i64)) % target_ns as i64;
+                    window.push(slack, target_ns as i64);
+                    if t.saturating_sub(last_report_t) >= 500_000_000
+                        && let Some(rep) = window.report_over(10, (t - last_report_t) as i64)
+                    {
+                        sync.on_payload(now, &rep.encode());
+                        last_report_t = t;
+                    }
+                    if let Some(interval) = sync.interval(now, nominal) {
+                        pacer.set_phase_locked(now, true);
+                        pacer.set_period(now, interval);
+                    }
+                    t = next_source;
+                }
+                Pace::WaitUntil(at) => {
+                    let wake = at.saturating_duration_since(origin).as_nanos() as u64;
+                    t = wake.min(next_source);
+                }
+            }
+        }
+        let measured_fps = claims as f64 / (total_ns as f64 / 1e9);
+        assert!(
+            (measured_fps - target_hz).abs() <= 0.6,
+            "{source_hz}->{target_hz}: claimed {measured_fps:.2} fps instead of ~{target_hz} fps"
+        );
+    }
+
+    // 2) VRR-launched Pacer (spacing = 0.5) enforces >= 0.75 spacing while phase-locked, and
+    // explicit Report::RELEASE drops PhaseSync immediately and restores 0.5 spacing without
+    // waiting for the 3 s timeout.
+    let origin = Instant::now();
+    let sixty = Duration::from_nanos(SIXTY);
+    let mut sync = PhaseSync::default();
+    let mut pacer = Pacer::new(origin, sixty).with_spacing(0.5);
+    sync.on_payload(
+        origin,
+        &report(SIXTY as u32, PhaseLock::DEFAULT_MARGIN_NS as i32),
+    );
+    let locked_interval = sync.interval(origin, sixty).expect("locks on report");
+    pacer.set_phase_locked(origin, true);
+    pacer.set_period(origin, locked_interval);
+    pacer.claimed(origin);
+    // At 0.6 * sixty after claim: rejected because phase-locked spacing is 0.75.
+    let early = origin + Duration::from_nanos(SIXTY * 6 / 10);
+    assert!(
+        !matches!(pacer.decide(early, early, None), Pace::Claim),
+        "phase-locked VRR pacer must enforce 0.75 spacing"
+    );
+
+    // Client restores VRR and sends Report::RELEASE: host releases at once (no 3 s wait) and
+    // restores 0.5 spacing.
+    let release_at = origin + Duration::from_millis(20);
+    assert!(PhaseSync::is_release(&Report::RELEASE.encode()));
+    assert_eq!(sync.on_payload(release_at, &Report::RELEASE.encode()), None);
+    assert!(!sync.locked(release_at));
+    assert_eq!(sync.interval(release_at, sixty), None);
+    pacer.set_phase_locked(release_at, false);
+    pacer.set_period(release_at, sixty);
+    pacer.claimed(release_at);
+    // Advance credit and verify 0.6 * sixty is allowed again once VRR spacing 0.5 is restored.
+    let vrr_claim = release_at + Duration::from_nanos(SIXTY * 2);
+    pacer.claimed(vrr_claim);
+    let vrr_early = vrr_claim + Duration::from_nanos(SIXTY * 6 / 10);
+    assert!(
+        matches!(pacer.decide(vrr_early, vrr_early, None), Pace::Claim),
+        "releasing phase lock must restore VRR 0.5 spacing immediately"
+    );
+}
+
+#[test]
+fn phase_sync_480hz_multi_refresh_lost_report_never_applies_wrong_sign_correction() {
+    // Regression: on a 480 Hz physical display (2,083,333 ns) with +1,200 ppm drift and one lost
+    // UDP report (1.0 s = 480 physical refreshes), 60 fps and 120 fps streams span 8 and 4
+    // physical refreshes per stream frame. PhaseSync must rebaseline rather than apply negative
+    // post-drain corrections.
+    let period_480 = 2_083_333i64;
+    for (fps, frames_per_win) in [(480u64, 240u16), (120, 60), (60, 30)] {
+        let nominal_ns = 1_000_000_000 / fps as i64;
+        let nominal = Duration::from_nanos(nominal_ns as u64);
+        let drift_per_frame = nominal_ns * 1_200 / 1_000_000;
+        let mut sync = PhaseSync::default();
+        let mut now = Instant::now();
+        let mut lead = 694_444i64;
+        let initial = Report {
+            frames: frames_per_win,
+            period_ns: period_480 as u32,
+            lead_ns: lead as i32,
+            spread_ns: 50_000,
+        };
+        sync.on_payload(now, &initial.encode());
+        // Two 500 ms windows (1.0 s = 480 physical refreshes) with one lost report in between.
+        for _ in 0..(2 * usize::from(frames_per_win)) {
+            let applied = sync
+                .interval(now, nominal)
+                .expect("phase sync stays locked");
+            let applied_ns = applied.as_nanos() as i64;
+            lead = (lead + drift_per_frame - (applied_ns - nominal_ns)).rem_euclid(period_480);
+            if lead > period_480 / 2 {
+                lead -= period_480;
+            }
+            now += nominal;
+        }
+        let resumed = Report {
+            frames: frames_per_win,
+            period_ns: period_480 as u32,
+            lead_ns: lead as i32,
+            spread_ns: 50_000,
+        };
+        sync.on_payload(now, &resumed.encode());
+        // Drain proportional steering over one window and inspect the steady post-drain rate.
+        let mut steady_ns = nominal_ns;
+        for _ in 0..usize::from(frames_per_win) {
+            steady_ns = sync.interval(now, nominal).unwrap().as_nanos() as i64;
+            now += nominal;
+        }
+        let expected_base = (nominal_ns / period_480) * period_480;
+        assert!(
+            steady_ns >= expected_base,
+            "{fps} fps on 480 Hz lost report produced wrong-sign correction ({} ns/frame)",
+            steady_ns - expected_base
+        );
+    }
+}

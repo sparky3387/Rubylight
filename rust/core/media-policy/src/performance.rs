@@ -51,7 +51,7 @@ struct FecFrame {
     unrecoverable: bool,
 }
 /// The wire frames block reports are kept for: the last sent one and those before it.
-const FEC_WINDOW: u32 = 1024;
+pub(crate) const FEC_WINDOW: u32 = 1024;
 /// The recent wire frames' block reports, one slot per frame index modulo
 /// [`FEC_WINDOW`]: the frames inside the window each have a slot of their own,
 /// so a report finds its frame without a search.
@@ -147,6 +147,9 @@ pub struct Stamps {
     /// WGC's SystemRelativeTime. A stamp in the future or over two seconds
     /// old is the capture's arrival instead, as the pacing clock has it.
     pub presented: Instant,
+    /// The capture backend first observed the picture (the acquire call
+    /// returned). Present can precede it: that gap is delivery.
+    pub detected: Instant,
     /// The host submitted its own copy of the picture, or took a WGC helper
     /// texture to read in place.
     pub acquired: Instant,
@@ -156,8 +159,12 @@ pub struct Stamps {
     /// The stream thread took the picture to encode.
     pub claimed: Instant,
     /// The encoder accepted the converted picture. An encoder that does not
-    /// say when gives the claim, which puts its conversion in `encode`.
+    /// say when gives the claim, which puts its conversion in `encode_hw`.
     pub submitted: Instant,
+    /// The hardware first reported the picture complete (NVENC's fence/event,
+    /// AMF's output-thread push, or PyroWave's settle), before the stream
+    /// thread collected it. Equal to `encoded` when the encoder does not say.
+    pub ready: Instant,
     /// The encoded frame was in the host's hands.
     pub encoded: Instant,
     /// Packetization began.
@@ -182,12 +189,14 @@ pub struct Streamed {
     pub early_blocks: u32,
 }
 /// The stages between consecutive `Stamps`, in their order.
-pub const STAGES: [&str; 9] = [
+pub const STAGES: [&str; 11] = [
+    "delivery",
     "capture",
     "hold",
     "claim",
     "convert",
-    "encode",
+    "encode_hw",
+    "collect",
     "queue",
     "packetize",
     "send_queue",
@@ -197,13 +206,15 @@ impl Stamps {
     /// Microseconds spent in each of `STAGES`. A point earlier than the one
     /// before it (a present stamp clamped to arrival) counts as reached with
     /// it, so no stage is negative and the stages add up to `total`.
-    pub fn stages(&self) -> [u64; 9] {
+    pub fn stages(&self) -> [u64; 11] {
         let points = [
             self.presented,
+            self.detected,
             self.acquired,
             self.published,
             self.claimed,
             self.submitted,
+            self.ready,
             self.encoded,
             self.packetized,
             self.prepared,
@@ -211,10 +222,10 @@ impl Stamps {
             self.last_sent,
         ];
         let mut reached = points[0];
-        let mut stages = [0; 9];
+        let mut stages = [0; 11];
         for (stage, point) in stages.iter_mut().zip(&points[1..]) {
             let next = reached.max(*point);
-            *stage = micros(next.duration_since(reached));
+            *stage = micros(next.saturating_duration_since(reached));
             reached = next;
         }
         stages
@@ -255,10 +266,14 @@ pub struct Claim {
     /// The presentation time the encoder returns with this picture's frame.
     pub key: Instant,
     pub presented: Instant,
+    pub detected: Instant,
     pub acquired: Instant,
     pub published: Instant,
     pub claimed: Instant,
     pub submitted: Instant,
+    /// When the hardware reported the picture complete; `submitted` when the
+    /// encoder does not say, so no time is claimed as external.
+    pub ready: Instant,
 }
 impl Claim {
     pub fn sent(
@@ -270,10 +285,12 @@ impl Claim {
     ) -> Stamps {
         Stamps {
             presented: self.presented,
+            detected: self.detected,
             acquired: self.acquired,
             published: self.published,
             claimed: self.claimed,
             submitted: self.submitted,
+            ready: self.ready,
             encoded,
             packetized,
             // Inline packetization interleaves with sends. Its old packetize
@@ -300,10 +317,14 @@ impl Claims {
     /// The claim of the picture whose frame the encoder returned with
     /// `presentation`. Encoders return frames in order, so the claims before
     /// it got no frame and are dropped. A static repeat has no claim.
-    pub fn take(&mut self, presentation: Option<Instant>) -> Option<Claim> {
+    /// `ready` is when the hardware reported that frame complete; without it
+    /// the encoder does not say, and the whole encode counts as the host's.
+    pub fn take(&mut self, presentation: Option<Instant>, ready: Option<Instant>) -> Option<Claim> {
         let index = self.0.iter().position(|c| Some(c.key) == presentation)?;
         self.0.drain(..index);
-        self.0.pop_front()
+        let mut claim = self.0.pop_front()?;
+        claim.ready = ready.unwrap_or(claim.submitted);
+        Some(claim)
     }
 }
 /// Stage samples are kept as long as the 5 s timing log apart, so each line
@@ -402,7 +423,7 @@ impl Performance {
         let status = rubylight_wire::fec_status::Status::parse(payload)
             .ok()
             .zip(last_sent)
-            .filter(|(s, last)| last.wrapping_sub(s.frame) < 1024);
+            .filter(|(s, last)| last.wrapping_sub(s.frame) < FEC_WINDOW);
         let Some((status, last)) = status else {
             self.fec_invalid_reports = self.fec_invalid_reports.saturating_add(1);
             return None;
@@ -476,21 +497,23 @@ impl Performance {
         } = timing;
         self.send_gaps.note(now, period);
         if let Some(start) = self.bucket
-            && now.duration_since(start) >= Duration::from_secs(1)
+            && now.saturating_duration_since(start) >= Duration::from_secs(1)
         {
-            let elapsed = now.duration_since(start).as_secs_f64();
+            let elapsed = now.saturating_duration_since(start).as_secs_f64();
             let count = self.count.max(1) as f64;
-            self.history.push_back(Second {
-                fps: self.count as f64 / elapsed,
-                bitrate_mbps: self.bytes as f64 * 8. / elapsed / 1_000_000.,
-                encode_mean_ms: self.latency as f64 / count / 1000.,
-                encode_max_ms: self.maximum as f64 / 1000.,
-                host_processing_mean_ms: self.processing as f64 / count / 1000.,
-                host_processing_max_ms: self.processing_maximum as f64 / 1000.,
-                frame_age_mean_ms: self.age as f64 / count / 1000.,
-            });
-            if self.history.len() > 120 {
-                self.history.pop_front();
+            if elapsed > 0. {
+                self.history.push_back(Second {
+                    fps: self.count as f64 / elapsed,
+                    bitrate_mbps: self.bytes as f64 * 8. / elapsed / 1_000_000.,
+                    encode_mean_ms: self.latency as f64 / count / 1000.,
+                    encode_max_ms: self.maximum as f64 / 1000.,
+                    host_processing_mean_ms: self.processing as f64 / count / 1000.,
+                    host_processing_max_ms: self.processing_maximum as f64 / 1000.,
+                    frame_age_mean_ms: self.age as f64 / count / 1000.,
+                });
+                if self.history.len() > 120 {
+                    self.history.pop_front();
+                }
             }
             self.bucket = Some(now);
             self.count = 0;
@@ -530,7 +553,7 @@ impl Performance {
             || self
                 .frames
                 .front()
-                .is_some_and(|f| now.duration_since(f.at) > Duration::from_secs(2))
+                .is_some_and(|f| now.saturating_duration_since(f.at) > Duration::from_secs(2))
         {
             self.frames.pop_front();
         }
@@ -555,19 +578,21 @@ impl Performance {
         // (RUST_LOG=info,stages=trace); off by default.
         tracing::trace!(
             target: "stages",
-            capture_us = micros[0],
-            hold_us = micros[1],
-            claim_us = micros[2],
-            convert_us = micros[3],
-            encode_us = micros[4],
-            queue_us = micros[5],
-            packetize_us = micros[6],
-            send_queue_us = micros[7],
-            send_us = micros[8],
-            present_to_sent_us = micros[9],
-            moonlight_host_us = micros[10],
-            acquire_to_claim_us = micros[11],
-            acquire_to_submit_us = micros[12],
+            delivery_us = micros[0],
+            capture_us = micros[1],
+            hold_us = micros[2],
+            claim_us = micros[3],
+            convert_us = micros[4],
+            encode_hw_us = micros[5],
+            collect_us = micros[6],
+            queue_us = micros[7],
+            packetize_us = micros[8],
+            send_queue_us = micros[9],
+            send_us = micros[10],
+            present_to_sent_us = micros[11],
+            moonlight_host_us = micros[12],
+            acquire_to_claim_us = micros[13],
+            acquire_to_submit_us = micros[14],
             "picture"
         );
         let at = stamps.last_sent;
@@ -635,7 +660,7 @@ impl Performance {
             frames: self
                 .frames
                 .iter()
-                .filter(|f| now.duration_since(f.at) <= Duration::from_secs(2))
+                .filter(|f| now.saturating_duration_since(f.at) <= Duration::from_secs(2))
                 .copied()
                 .collect(),
             stages: self
@@ -735,9 +760,9 @@ impl Window {
     }
     pub fn snapshot(&self) -> Value {
         let frames = &self.frames;
-        let seconds = frames
-            .first()
-            .map_or(0., |f| self.now.duration_since(f.at).as_secs_f64());
+        let seconds = frames.first().map_or(0., |f| {
+            self.now.saturating_duration_since(f.at).as_secs_f64()
+        });
         let sorted = |value: fn(&Frame) -> u64| {
             let mut values: Vec<_> = frames.iter().map(value).collect();
             values.sort_unstable();

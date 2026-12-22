@@ -60,10 +60,15 @@ mod tests {
 
         // Its prompt closed with that read in flight, and another PC's opened.
         watch.open();
-        let second = watch.next().expect("it reads at once, not after the old answer");
+        let second = watch
+            .next()
+            .expect("it reads at once, not after the old answer");
         assert_ne!(first, second);
 
-        assert!(!watch.answered(first), "the old answer is not for this prompt");
+        assert!(
+            !watch.answered(first),
+            "the old answer is not for this prompt"
+        );
         assert_eq!(watch.next(), None, "its own read is still out");
         assert!(watch.answered(second));
         assert_eq!(watch.next(), Some(second), "and the watch goes on");

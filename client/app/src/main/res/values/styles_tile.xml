@@ -1,5 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources xmlns:tools="http://schemas.android.com/tools">
+    <item type="drawable" name="pc_tile_more">@drawable/pc_more_quiet</item>
+    <style name="PcTileScreen">
+        <item name="android:layout_width">@dimen/tile_screen</item>
+        <item name="android:layout_height">wrap_content</item>
+    </style>
+    <style name="PcTileCover">
+        <item name="android:scaleType">centerCrop</item>
+    </style>
     <!-- A TV PC tile's name: one line, a size above the library's titles. -->
     <style name="TextAppearance.Nightjar.TileName" parent="TextAppearance.Nightjar.Title">
         <item name="android:textSize">22sp</item>

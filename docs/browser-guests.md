@@ -30,6 +30,12 @@ The guest port answers only while a link works or a guest is watching. Before yo
 
 Guests see your stream exactly as you do: the same codec, resolution and frame rate, picked on your Picture panel. A guest's browser has to receive that codec over WebRTC: in the project's tests Chromium and Firefox receive AV1 and H.264, and HEVC only where the browser has an H.265 receiver ([Browser support for video](webrtc.md#browser-support-for-video)). A guest whose browser can't play it gets a message saying so.
 
+## Upload speed and data use
+
+Rubylight encodes the picture once and sends a separate copy to each guest. Add up the average video bitrates for guests connecting over the internet. Two friends watching at 20 Mbps each use about **40 Mbps of upload**, or **18 GB of outgoing video per hour** (decimal GB). Leave room for audio, network overhead and other traffic. Guests who connect directly over your local network use local bandwidth.
+
+On a metered connection, check your router's internet upload counter before and after a typical session. The bitrate you set can differ from what the stream actually uses, and the counter includes other internet traffic from your network.
+
 ## What must be reachable
 
 On the local network, Tailscale or a VPN, nothing needs setting up: guests open the link at your PC's address.

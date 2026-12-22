@@ -30,4 +30,7 @@
     <string name="usb_forwarding_code_device">このデバイスで開けませんでした</string>
     <string name="usb_forwarding_code_invalid">名前またはアドレスを送信できません</string>
     <string name="usb_forwarding_code_host">PC に接続できませんでした</string>
+    <string name="usb_forwarding_hidden_button">非表示のデバイス</string>
+    <string name="usb_forwarding_hidden_title">USB転送から非表示にする</string>
+    <string name="usb_forwarding_all_hidden">接続されているUSBデバイスはすべて非表示です。「非表示のデバイス」を開くと再表示できます。</string>
 </resources>

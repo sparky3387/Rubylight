@@ -139,6 +139,28 @@ fn binary_appinfo_gives_names_and_types() {
     assert_eq!(found.len(), 1);
     assert_eq!(found[&70], ("Half-Life".into(), "Game".into()));
     assert!(appinfo(&data[..40], &BTreeSet::from([70])).is_empty());
+
+    // Early break: once every wanted app is decoded, trailing corrupt entries are not read.
+    let mut early = data.clone();
+    let second_entry_size = 16 + 8 + 60 + kv.len() + 4;
+    early[second_entry_size..second_entry_size + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(
+        appinfo(&early, &BTreeSet::from([70])),
+        BTreeMap::from([(70, ("Half-Life".into(), "Game".into()))])
+    );
+
+    // Empty wanted returns immediately without touching malformed string tables.
+    let mut bad_table = 0x0756_4429u32.to_le_bytes().to_vec();
+    bad_table.extend(1u32.to_le_bytes());
+    bad_table.extend(u64::MAX.to_le_bytes());
+    assert!(appinfo(&bad_table, &BTreeSet::new()).is_empty());
+    // Overflowing table offset or huge string-table count must not panic or over-allocate.
+    assert!(appinfo(&bad_table, &BTreeSet::from([70])).is_empty());
+    let mut huge_count = 0x0756_4429u32.to_le_bytes().to_vec();
+    huge_count.extend(1u32.to_le_bytes());
+    huge_count.extend(16u64.to_le_bytes());
+    huge_count.extend(u32::MAX.to_le_bytes());
+    assert!(appinfo(&huge_count, &BTreeSet::from([70])).is_empty());
 }
 #[test]
 fn the_app_cache_is_read_again_only_when_it_changed() {
@@ -254,11 +276,11 @@ fn valve_anti_cheat_is_read_for_a_link_and_for_an_exe_in_a_library() {
     let exe = |steam: &tempfile::TempDir| {
         steam
             .path()
-            .join(r"steamapps\common\Black Flag\bin\AC4BFSP.exe")
+            .join("steamapps/common/Black Flag/bin/AC4BFSP.exe")
     };
     for (steam, listed) in [(&vac, true), (&clean, false)] {
         let roots = [steam.path().to_path_buf()];
-        let plain = steam.path().join(r"Games\Game.exe");
+        let plain = steam.path().join("Games/Game.exe");
         assert_eq!(
             valve_anti_cheat(Some(242050), &plain, "", &roots),
             Ok(listed)
@@ -291,14 +313,12 @@ fn an_exe_started_directly_in_a_steam_library_is_its_apps() {
         })
     );
     let other = steam_with_appinfo(&[launch], &[]);
-    let exe = other
-        .path()
-        .join(r"steamapps\common\Black Flag\AC4BFSP.exe");
+    let exe = other.path().join("steamapps/common/Black Flag/AC4BFSP.exe");
     let others = [other.path().to_path_buf()];
     let found = library_app(&exe, "", &others).unwrap();
     assert!(!found.unwrap().vac);
     // Like a link: a game the app cache does not list is refused.
-    std::fs::remove_file(other.path().join(r"appcache\appinfo.vdf")).unwrap();
+    std::fs::remove_file(other.path().join("appcache/appinfo.vdf")).unwrap();
     assert_eq!(
         library_app(&exe, "", &others).unwrap_err(),
         "Steam's app cache does not list app 242050: start it once in Steam"
@@ -317,7 +337,7 @@ fn an_exe_started_directly_in_a_steam_library_is_its_apps() {
     }
     // A folder in a listed library that no manifest names is refused.
     std::fs::create_dir_all(common.join("Mod")).unwrap();
-    let error = library_app(&common.join(r"Mod\Mod.exe"), "", &roots).unwrap_err();
+    let error = library_app(&common.join("Mod/Mod.exe"), "", &roots).unwrap_err();
     assert!(
         error.ends_with("but no Steam app there installs to Mod: verify the game's files in Steam"),
         "{error}"
@@ -329,7 +349,7 @@ fn a_steam_apps_files_in_a_library_no_steam_lists_are_refused() {
     let steam = steam_with_appinfo(&[launch], &[object("category", &[text("category_8", "1")])]);
     let exe = steam
         .path()
-        .join(r"steamapps\common\Black Flag\bin\AC4BFSP.exe");
+        .join("steamapps/common/Black Flag/bin/AC4BFSP.exe");
     // Its manifest names the folder, but no Steam is found: the Valve
     // Anti-Cheat flag can't be read, so it never streams as a plain .exe.
     let error = library_app(&exe, "", &[]).unwrap_err();
@@ -346,7 +366,7 @@ fn a_steam_apps_files_in_a_library_no_steam_lists_are_refused() {
     // A `steamapps` no installation lists and no manifest names the
     // folder of is a plain folder.
     let plain = tempfile::tempdir().unwrap();
-    let game = plain.path().join(r"steamapps\common\Puzzle");
+    let game = plain.path().join("steamapps/common/Puzzle");
     std::fs::create_dir_all(&game).unwrap();
     assert_eq!(
         library_app(&game.join("Puzzle.exe"), "", &[]).unwrap(),
@@ -367,7 +387,7 @@ fn a_library_spelled_another_way_is_the_one_steam_lists() {
         .output()
         .unwrap();
     assert!(made.status.success(), "{made:?}");
-    let exe = link.join(r"steamapps\common\Black Flag\bin\AC4BFSP.exe");
+    let exe = link.join("steamapps/common/Black Flag/bin/AC4BFSP.exe");
     let found = library_app(&exe, "", &[steam.path().to_path_buf()]).unwrap();
     assert_eq!(found.unwrap().appid, 242050);
     std::fs::remove_dir(&link).unwrap();
@@ -380,7 +400,7 @@ type TestApp<'a> = (u32, &'a str, &'a [(&'a str, &'a str)], bool);
 fn half_life_2(apps: &[TestApp]) -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     let steamapps = root.path().join("steamapps");
-    std::fs::create_dir_all(steamapps.join(r"common\Half-Life 2")).unwrap();
+    std::fs::create_dir_all(steamapps.join("common/Half-Life 2")).unwrap();
     let mut data = 0x0756_4428u32.to_le_bytes().to_vec();
     data.extend(1u32.to_le_bytes());
     for (appid, kind, options, vac) in apps {
@@ -419,7 +439,7 @@ fn half_life_2(apps: &[TestApp]) -> tempfile::TempDir {
     }
     data.extend(0u32.to_le_bytes());
     std::fs::create_dir_all(root.path().join("appcache")).unwrap();
-    std::fs::write(root.path().join(r"appcache\appinfo.vdf"), data).unwrap();
+    std::fs::write(root.path().join("appcache/appinfo.vdf"), data).unwrap();
     root
 }
 #[test]
@@ -432,7 +452,7 @@ fn half_life_2_and_its_episodes_in_one_folder_are_told_apart() {
         (218, "Tool", &[("hl2.exe", "")], false),
     ]);
     let roots = [steam.path().to_path_buf()];
-    let exe = steam.path().join(r"steamapps\common\Half-Life 2\hl2.exe");
+    let exe = steam.path().join("steamapps/common/Half-Life 2/hl2.exe");
     let app = |arguments: &str| library_app(&exe, arguments, &roots).unwrap().unwrap();
     assert_eq!(app("").appid, 220);
     assert_eq!(app("-novid").appid, 220);
@@ -444,13 +464,13 @@ fn half_life_2_and_its_episodes_in_one_folder_are_told_apart() {
         (220, "Game", &[("hl2.exe", "")], false),
         (221, "Game", &[(r".\hl2.exe", "")], true),
     ]);
-    let exe = steam.path().join(r"steamapps\common\Half-Life 2\hl2.exe");
+    let exe = steam.path().join("steamapps/common/Half-Life 2/hl2.exe");
     let found = library_app(&exe, "", &[steam.path().to_path_buf()])
         .unwrap()
         .unwrap();
     assert_eq!((found.appid, found.vac), (220, true));
     // Several apps there and none starts the .exe: refused.
-    let other = steam.path().join(r"steamapps\common\Half-Life 2\other.exe");
+    let other = steam.path().join("steamapps/common/Half-Life 2/other.exe");
     assert_eq!(
         library_app(&other, "", &[steam.path().to_path_buf()]).unwrap_err(),
         "Steam apps 220, 221 install to Half-Life 2, and none of them starts other.exe: start the game from its Steam link"
@@ -466,7 +486,7 @@ fn valve_anti_cheat_of_any_app_starting_the_exe_is_never_narrowed_away() {
         (90, "Game", &[("other.exe", "")], true),
     ]);
     let roots = [steam.path().to_path_buf()];
-    let exe = steam.path().join(r"steamapps\common\Half-Life 2\hl.exe");
+    let exe = steam.path().join("steamapps/common/Half-Life 2/hl.exe");
     let app = |arguments: &str| {
         let found = library_app(&exe, arguments, &roots).unwrap().unwrap();
         (found.appid, found.vac)
@@ -496,10 +516,7 @@ fn valve_anti_cheat_of_any_app_starting_the_exe_is_never_narrowed_away() {
     assert_eq!((found.appid, found.vac), (70, false));
 }
 fn exe_in(steam: &tempfile::TempDir, name: &str) -> PathBuf {
-    steam
-        .path()
-        .join(r"steamapps\common\Half-Life 2")
-        .join(name)
+    steam.path().join("steamapps/common/Half-Life 2").join(name)
 }
 #[test]
 fn a_library_folder_is_read_from_the_exes_path_on_this_pc_only() {

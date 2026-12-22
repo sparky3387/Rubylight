@@ -88,6 +88,11 @@ public final class OverlayFit {
      */
     public static void show(TextView first, TextView second, View scroll, CharSequence text, float textSp, boolean mayBeLong,
                             boolean canScroll) {
+        if (first == null || second == null
+                || (scroll != null && scroll.getVisibility() != View.VISIBLE)
+                || first.getVisibility() != View.VISIBLE) {
+            return;
+        }
         View parent = scroll != null ? (View) scroll.getParent() : null;
         int margin = Math.round(16 * first.getResources().getDisplayMetrics().density);
         int width = parent != null ? parent.getWidth() - margin - scroll.getPaddingLeft() - scroll.getPaddingRight() : 0;

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="title_gamepad_radial_wheel">Vòng tròn nhanh khi giữ Start</string>
-    <string name="summary_gamepad_radial_wheel">Giữ Start để mở vòng tròn nhanh 8 vùng cho Trung tâm điều khiển, chuột, bàn phím, chuyển HUD, phím tắt, mic/clip và ngắt kết nối có thể hủy. Nhấn ngắn Start vẫn gửi tới game, không thêm độ trễ khi tắt.</string>
+    <string name="summary_gamepad_radial_wheel">Giữ Start để mở vòng tròn nhanh 8 vùng cho Trung tâm điều khiển, chuột, bàn phím, chuyển HUD, chụp màn hình, lưu clip, tắt tiếng mic và ngắt kết nối có thể hủy. Nhấn ngắn Start vẫn gửi tới game, không thêm độ trễ khi tắt.</string>
     <string name="radial_wheel_control_center">Trung tâm\nđiều khiển</string>
     <string name="radial_wheel_mouse">Chuột</string>
     <string name="radial_wheel_keyboard">Bàn phím</string>
@@ -48,4 +48,6 @@
     <string name="stick_calibration_reset_done">Đã đặt lại hiệu chuẩn cần</string>
     <string name="stick_calibration_left_stick">Cần trái</string>
     <string name="stick_calibration_right_stick">Cần phải</string>
+    <string name="radial_wheel_screenshot">Chụp\nmàn hình</string>
+    <string name="radial_wheel_unavailable">Không khả dụng</string>
 </resources>

@@ -2,12 +2,11 @@
 //! atomic `0o600` writes, `.bad` backup, unreadable refusal, DER<->PEM, and migration idempotency.
 
 use super::*;
-use crate::http::ClientIdentity;
 use crate::http::identity::tests::fixture;
 use nightjar_policy::http::ServerInfo;
 use std::collections::BTreeMap;
 
-fn temp_dir(tag: &str) -> std::path::PathBuf {
+pub(super) fn temp_dir(tag: &str) -> std::path::PathBuf {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -35,7 +34,12 @@ pub(super) fn read_http_head(sock: &mut std::net::TcpStream) -> Vec<u8> {
 pub(super) fn reply_http_xml(sock: &mut std::net::TcpStream, body: &str) {
     use std::io::{Read, Write};
     let head = read_http_head(sock);
-    assert!(head.ends_with(b"\r\n\r\n"), "incomplete HTTP request head");
+    if !head.ends_with(b"\r\n\r\n") {
+        // The polling client gave up and closed mid-request — a race the parallel-probe
+        // tests allow by design. Nothing to reply to; the caller's own assertions judge
+        // the outcome, so don't panic in this server thread.
+        return;
+    }
     let reply = format!(
         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
@@ -114,6 +118,7 @@ fn host_store_upsert_preserves_all_desktop_shared_fields_and_pinned_endpoint() {
     desktop.shared.other_http_ports = vec![48000];
     desktop.shared.pinned_address = Some("10.0.0.5".into());
     desktop.shared.remote_address = Some("203.0.113.5".into());
+    desktop.shared.mac = Some("aa:bb:cc:dd:ee:01".into());
     desktop.shared.wake_macs = vec!["aa:bb:cc:dd:ee:02".into()];
     desktop.shared.wake_broadcasts = vec!["10.0.0.255".into()];
     desktop.shared.own_wake_macs = vec!["aa:bb:cc:dd:ee:03".into()];
@@ -134,6 +139,7 @@ fn host_store_upsert_preserves_all_desktop_shared_fields_and_pinned_endpoint() {
     let mut android_update = HostEntry::default();
     android_update.shared.unique_id = "pc-desk".into();
     android_update.shared.name = "Rig-Renamed".into();
+    android_update.shared.mac = Some("00:00:00:00:00:00".into());
     android_update.shared.address = "192.168.1.9".into();
     android_update.shared.http_port = 47989;
     android_update.local_endpoint = EndpointSlot::new("192.168.1.9", 47989);
@@ -143,6 +149,7 @@ fn host_store_upsert_preserves_all_desktop_shared_fields_and_pinned_endpoint() {
 
     let loaded = store.get_by_uuid("pc-desk").unwrap();
     assert_eq!(loaded.shared.name, "Rig-Renamed");
+    assert_eq!(loaded.shared.mac.as_deref(), Some("aa:bb:cc:dd:ee:01"));
     assert_eq!(
         loaded.local_endpoint,
         EndpointSlot::new("192.168.1.9", 47989)
@@ -232,7 +239,7 @@ fn identity_store_protects_corrupt_files_and_imports_legacy_credentials() {
     // Fresh store imports valid legacy credentials cleanly and preserves pairing identity.
     let dir2 = temp_dir("identity-import");
     let store2 = IdentityStore::open(&dir2);
-    let legacy = ClientIdentity::generate().unwrap();
+    let legacy = crate::http::identity::tests::fixture_other();
     let loaded = store2
         .load_or_create(
             Some("0123456789abcdef"),
@@ -243,6 +250,7 @@ fn identity_store_protects_corrupt_files_and_imports_legacy_credentials() {
     assert_eq!(loaded.unique_id, "0123456789abcdef");
     assert_eq!(loaded.certificate_der, legacy.certificate_der());
     assert!(loaded.persisted);
+    // POSIX/Unix (Linux, Android, macOS, iOS): verify persisted identity.json has 0o600 mode bits.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -314,7 +322,7 @@ fn poll_host_sets_another_certificate_on_cert_mismatch_and_plain_http_does_not_c
     use std::sync::Arc;
 
     let server_id = fixture();
-    let pinned_id = ClientIdentity::generate().unwrap();
+    let pinned_id = crate::http::identity::tests::fixture_other();
     let server_cfg = Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
@@ -536,6 +544,99 @@ fn spawn_stalled_http_server(
         }
     });
     (port, entered_rx, handle)
+}
+
+#[test]
+fn polling_cadence_only_slows_stable_hosts_and_never_speeds_up_the_default() {
+    use super::manager::HostManager;
+    use nightjar_policy::hosts::SERVERINFO_POLL_PERIOD_MS;
+    use std::sync::Arc;
+
+    let dir = temp_dir("cadence");
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    let mut entry = HostEntry::default();
+    entry.shared.unique_id = "pc-cadence".into();
+    mgr.upsert_tuple(entry);
+    let tuple = mgr.get_tuple("pc-cadence").unwrap();
+    let interval = || mgr.next_poll_interval_ms("pc-cadence");
+    mgr.set_poll_cadence(5_000, 12_000);
+    assert_eq!(interval(), SERVERINFO_POLL_PERIOD_MS);
+    tuple.lock().unwrap().poll_state.record_poll_success(1);
+    assert_eq!(interval(), 5_000);
+    tuple.lock().unwrap().poll_state.record_poll_failure(false);
+    assert_eq!(interval(), SERVERINFO_POLL_PERIOD_MS);
+    for _ in 0..nightjar_policy::hosts::poll::OFFLINE_POLL_TRIES {
+        tuple.lock().unwrap().poll_state.record_poll_failure(false);
+    }
+    assert_eq!(interval(), 12_000);
+    mgr.set_poll_cadence(0, 1);
+    assert_eq!(interval(), SERVERINFO_POLL_PERIOD_MS);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pause_cancels_background_poll_and_resume_forces_a_pass_even_when_not_due() {
+    use super::manager::HostManager;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = temp_dir("pause-resume");
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    mgr.set_poll_cadence(60_000, 60_000);
+    let (port, entered, server) = spawn_stalled_http_server(2);
+    let mut entry = HostEntry::default();
+    entry.shared.unique_id = "pc-pause".into();
+    entry.local_endpoint = EndpointSlot::new("127.0.0.1", port);
+    mgr.upsert_tuple(entry);
+    let tuple = mgr.get_tuple("pc-pause").unwrap();
+    mgr.start_polling();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let active = tuple.lock().unwrap().active_cancel.clone().unwrap();
+    mgr.set_polling_paused(true);
+    assert!(active.is_cancelled());
+    tuple
+        .lock()
+        .unwrap()
+        .poll_state
+        .record_poll_success(mgr.now_ms());
+    mgr.set_polling_paused(false);
+    entered
+        .recv_timeout(Duration::from_secs(2))
+        .expect("resume must bypass the 60s sleep");
+    mgr.set_polling_paused(true);
+    mgr.stop_polling();
+    mgr.wait_for_polling_stopped();
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pause_preserves_an_explicit_poll_and_parked_workers_can_stop() {
+    use super::manager::HostManager;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = temp_dir("manual-poll");
+    let mgr = HostManager::open(&dir, Some(Arc::new(fixture()))).unwrap();
+    let (port, entered, server) = spawn_stalled_http_server(1);
+    let mut entry = HostEntry::default();
+    entry.shared.unique_id = "pc-manual".into();
+    entry.local_endpoint = EndpointSlot::new("127.0.0.1", port);
+    mgr.upsert_tuple(entry);
+    let poller = mgr.clone();
+    let worker = std::thread::spawn(move || poller.poll_host("pc-manual", true));
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let tuple = mgr.get_tuple("pc-manual").unwrap();
+    let active = tuple.lock().unwrap().active_cancel.clone().unwrap();
+    mgr.set_polling_paused(true);
+    mgr.start_polling();
+    assert!(!active.is_cancelled());
+    assert!(tuple.lock().unwrap().poll_signal.interrupted());
+    mgr.stop_polling();
+    mgr.wait_for_polling_stopped();
+    worker.join().unwrap();
+    server.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

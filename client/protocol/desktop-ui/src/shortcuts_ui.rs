@@ -1,6 +1,6 @@
 //! egui key mapping and frame-input matchers for `nightjar-desktop-config::shortcuts`.
 
-use crate::shortcuts::{Action, Chord, Key, Scope, KEYS};
+use crate::shortcuts::{Action, Chord, KEYS, Key, Scope};
 
 /// The keys egui reports for `key` in the launcher.
 pub fn key_egui(key: Key) -> &'static [egui::Key] {
@@ -33,7 +33,9 @@ pub fn chord_pressed(chord: Chord, input: &egui::InputState) -> bool {
     (!chord.ctrl || m.ctrl || m.command)
         && (!chord.alt || m.alt)
         && (!chord.shift || m.shift)
-        && key_egui(chord.key).iter().any(|key| input.key_pressed(*key))
+        && key_egui(chord.key)
+            .iter()
+            .any(|key| input.key_pressed(*key))
 }
 
 /// Whether egui saw any of `action`'s chords for the launcher this frame. While a text field has
@@ -41,5 +43,9 @@ pub fn chord_pressed(chord: Chord, input: &egui::InputState) -> bool {
 pub fn pressed(input: &egui::InputState, action: Action, typing: bool) -> bool {
     KEYS.iter()
         .filter(|b| b.scope.covers(Scope::Launcher) && b.action == action)
-        .any(|b| b.chords.iter().any(|c| !(typing && c.types()) && chord_pressed(*c, input)))
+        .any(|b| {
+            b.chords
+                .iter()
+                .any(|c| !(typing && c.types()) && chord_pressed(*c, input))
+        })
 }

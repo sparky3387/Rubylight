@@ -28,6 +28,7 @@ sha2 = { version = "0.10", features = ["oid"] }
 subtle = "2.6"
 tracing.workspace = true
 uuid = { version = "1.18", features = ["v4", "v5", "serde"] }
+zeroize = "1"
 zip = { version = "4.6", default-features = false }
 
 [dev-dependencies]

@@ -4,7 +4,7 @@
 
 use egui::{Color32, Context, Pos2, Shape, Stroke};
 
-use crate::theme::{high_contrast, obsidian_ruby as ob, shade, MOON};
+use crate::theme::{MOON, high_contrast, obsidian_ruby as ob, shade};
 use crate::ui::spring;
 
 const RINGS: usize = 3;
@@ -51,14 +51,29 @@ fn ink(strength: f32) -> Color32 {
 }
 
 /// The rings around `center` out to `radius`, `shown` of them (1 whole, 0 gone).
-pub(super) fn paint(ctx: &Context, out: &mut Vec<Shape>, center: Pos2, radius: f32, shown: f32, pulse: Pulse) {
+pub(super) fn paint(
+    ctx: &Context,
+    out: &mut Vec<Shape>,
+    center: Pos2,
+    radius: f32,
+    shown: f32,
+    pulse: Pulse,
+) {
     if shown <= 0.0 || radius <= 0.0 {
         return;
     }
     if high_contrast() {
         let rim = ob::HC_RIM.gamma_multiply(shown.min(1.0));
-        out.push(Shape::circle_stroke(center, radius * HC_RING_AT, Stroke::new(HC_RING_WIDTH, rim)));
-        out.push(Shape::circle_filled(center, POINT, ob::HC_RUBY_TEXT.gamma_multiply(shown.min(1.0))));
+        out.push(Shape::circle_stroke(
+            center,
+            radius * HC_RING_AT,
+            Stroke::new(HC_RING_WIDTH, rim),
+        ));
+        out.push(Shape::circle_filled(
+            center,
+            POINT,
+            ob::HC_RUBY_TEXT.gamma_multiply(shown.min(1.0)),
+        ));
         return;
     }
     let moving = pulse != Pulse::Still && spring::motion(ctx);
@@ -66,39 +81,74 @@ pub(super) fn paint(ctx: &Context, out: &mut Vec<Shape>, center: Pos2, radius: f
         let turn = (ctx.input(|i| i.time) / LOOP_SECONDS).fract() as f32;
         for n in 0..RINGS {
             let (reach, strength) = ring_at((turn + n as f32 / RINGS as f32).fract());
-            out.push(Shape::circle_stroke(center, radius * reach, Stroke::new(RING_WIDTH, ink(strength * shown))));
+            out.push(Shape::circle_stroke(
+                center,
+                radius * reach,
+                Stroke::new(RING_WIDTH, ink(strength * shown)),
+            ));
         }
         if pulse == Pulse::Scanning {
             ctx.request_repaint_after(std::time::Duration::from_secs_f32(FRAME_SECONDS));
         }
     } else {
         for (reach, strength) in STILL {
-            out.push(Shape::circle_stroke(center, radius * reach, Stroke::new(RING_WIDTH, ink(strength * shown))));
+            out.push(Shape::circle_stroke(
+                center,
+                radius * reach,
+                Stroke::new(RING_WIDTH, ink(strength * shown)),
+            ));
         }
     }
-    out.push(Shape::circle_filled(center, POINT, MOON.gamma_multiply(shown.clamp(0.0, 1.0))));
+    out.push(Shape::circle_filled(
+        center,
+        POINT,
+        MOON.gamma_multiply(shown.clamp(0.0, 1.0)),
+    ));
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::theme::Look;
-    use egui::{pos2, vec2, Rect};
+    use egui::{Rect, pos2, vec2};
 
     /// One frame of the pulse at `time`: its shapes, and how soon it asked for the next frame.
-    fn frame(ctx: &Context, time: f64, shown: f32, pulse: Pulse) -> (Vec<Shape>, std::time::Duration) {
-        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), time: Some(time), ..Default::default() };
+    fn frame(
+        ctx: &Context,
+        time: f64,
+        shown: f32,
+        pulse: Pulse,
+    ) -> (Vec<Shape>, std::time::Duration) {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+            time: Some(time),
+            ..Default::default()
+        };
         let mut shapes = Vec::new();
-        let mut output = ctx.run_ui(input, |ui| paint(ui.ctx(), &mut shapes, pos2(400.0, 300.0), 160.0, shown, pulse));
+        let mut output = ctx.run_ui(input, |ui| {
+            paint(
+                ui.ctx(),
+                &mut shapes,
+                pos2(400.0, 300.0),
+                160.0,
+                shown,
+                pulse,
+            )
+        });
         output.textures_delta.clear();
-        (shapes, output.viewport_output[&egui::ViewportId::ROOT].repaint_delay)
+        (
+            shapes,
+            output.viewport_output[&egui::ViewportId::ROOT].repaint_delay,
+        )
     }
 
     fn rings(shapes: &[Shape]) -> Vec<(f32, Color32)> {
         shapes
             .iter()
             .filter_map(|shape| match shape {
-                Shape::Circle(c) if c.fill == Color32::TRANSPARENT => Some((c.radius, c.stroke.color)),
+                Shape::Circle(c) if c.fill == Color32::TRANSPARENT => {
+                    Some((c.radius, c.stroke.color))
+                }
                 _ => None,
             })
             .collect()
@@ -122,11 +172,17 @@ mod tests {
     fn a_ring_leaves_the_point_unseen_and_is_gone_at_the_edge() {
         assert_eq!(ring_at(0.0), (0.0, 0.0));
         let (reach, strength) = ring_at(1.0);
-        assert!((reach - 1.0).abs() < 1e-6 && strength == 0.0, "{reach} {strength}");
+        assert!(
+            (reach - 1.0).abs() < 1e-6 && strength == 0.0,
+            "{reach} {strength}"
+        );
         let mut last = 0.0;
         for step in 1..=40 {
             let (reach, strength) = ring_at(step as f32 / 40.0);
-            assert!(reach > last && (0.0..=1.0).contains(&strength), "step {step}: {reach} {strength}");
+            assert!(
+                reach > last && (0.0..=1.0).contains(&strength),
+                "step {step}: {reach} {strength}"
+            );
             last = reach;
         }
     }
@@ -138,7 +194,11 @@ mod tests {
         let (first, delay) = frame(&ctx, 1.0, 1.0, Pulse::Scanning);
         assert_eq!(rings(&first).len(), RINGS);
         // A frame a thirtieth of a second on, never one at once.
-        assert!(delay >= std::time::Duration::from_secs_f32(1.0 / 30.0) && delay < std::time::Duration::from_millis(50), "{delay:?}");
+        assert!(
+            delay >= std::time::Duration::from_secs_f32(1.0 / 30.0)
+                && delay < std::time::Duration::from_millis(50),
+            "{delay:?}"
+        );
         let (later, _) = frame(&ctx, 1.4, 1.0, Pulse::Scanning);
         assert_ne!(rings(&first), rings(&later), "the rings moved");
         // The same place in the loop is the same picture.
@@ -158,7 +218,10 @@ mod tests {
             assert_eq!(delay, std::time::Duration::MAX, "{pulse:?}");
         }
         let (gone, delay) = frame(&ctx, 2.1, 0.0, Pulse::Scanning);
-        assert!(gone.is_empty() && delay == std::time::Duration::MAX, "a pulse that is gone draws and asks nothing");
+        assert!(
+            gone.is_empty() && delay == std::time::Duration::MAX,
+            "a pulse that is gone draws and asks nothing"
+        );
         let still = |time| rings(&frame(&ctx, time, 1.0, Pulse::Still).0);
         assert_eq!(still(3.0), still(3.7), "standing rings stand");
     }
@@ -173,7 +236,10 @@ mod tests {
         assert_eq!(rings(&a), rings(&b), "the same rings whatever the time");
         assert_eq!(delay, std::time::Duration::MAX);
         let radii: Vec<f32> = rings(&a).iter().map(|r| r.0).collect();
-        assert!(radii.windows(2).all(|w| w[1] > w[0] + 20.0), "apart from one another: {radii:?}");
+        assert!(
+            radii.windows(2).all(|w| w[1] > w[0] + 20.0),
+            "apart from one another: {radii:?}"
+        );
     }
 
     #[test]
@@ -191,11 +257,17 @@ mod tests {
             crate::theme::own_look(look);
             let ring = shade::SKY_RING.get();
             let strongest = ink(1.0);
-            assert!(strongest.a() > ring.a() && strongest.a() < 128, "{look:?}: {strongest:?} from {ring:?}");
+            assert!(
+                strongest.a() > ring.a() && strongest.a() < 128,
+                "{look:?}: {strongest:?} from {ring:?}"
+            );
             assert_eq!(ink(0.0), Color32::TRANSPARENT, "{look:?}");
             // The same hue as the token: each channel in the token's share of its alpha.
             for (got, token) in strongest.to_array().iter().zip(ring.to_array()) {
-                assert!((f32::from(*got) - f32::from(token) * GAIN).abs() <= 0.5, "{look:?}: {strongest:?} from {ring:?}");
+                assert!(
+                    (f32::from(*got) - f32::from(token) * GAIN).abs() <= 0.5,
+                    "{look:?}: {strongest:?} from {ring:?}"
+                );
             }
         }
     }

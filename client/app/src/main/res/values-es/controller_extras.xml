@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">Ratón de mando por pasos</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">En el modo ratón del mando, mantén X para mover el cursor en pasos fijos de píxeles en elementos pequeños. Pulsa Y para cambiar el paso (1-128 px).</string>
-    <string name="stream_mouse_step">Paso del ratón: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">Enviar teclas del sistema</string>
     <string name="title_checkbox_back_as_meta">Atrás del teclado envía la tecla Windows</string>
     <string name="summary_checkbox_back_as_meta">Asigna la tecla Atrás de un teclado físico a la tecla Windows en lugar de Esc. El gesto Atrás de Android y el atajo del Centro de control siguen funcionando.</string>

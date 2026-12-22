@@ -156,7 +156,7 @@ const GROUP_ORDER: Record<TabId, readonly string[]> = {
     'Covers', 'Play together', 'Lossless Scaling', 'Commands around every app', 'Commands from devices',
   ],
   network: ['Pairing', 'Discovery and internet', 'Streams', 'WebRTC', 'File transfer', 'Shared folders', 'Clipboard'],
-  advanced: ['Logging'],
+  advanced: ['Logging', 'MCP computer use'],
 };
 
 /** Sort key of a group within its tab (see GROUP_ORDER); ties keep schema order. */

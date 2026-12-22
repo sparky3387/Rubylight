@@ -31,8 +31,8 @@ use worker::{frame_for_slot, helper_ended};
 use worker::{helper_error, startup_failure};
 
 /// A frame the helper announced: its slot, sequence, capture time, WGC
-/// stamp and focus label.
-type Announced = (usize, u64, Instant, Option<Instant>, Option<bool>);
+/// stamp, focus label and when this process observed it.
+type Announced = (usize, u64, Instant, Option<Instant>, Option<bool>, Instant);
 use std::collections::VecDeque;
 
 pub struct Session {
@@ -66,6 +66,7 @@ pub struct Session {
     /// their leases gave back since the last poll.
     returns: Option<Arc<Mutex<crate::compute::Returns>>>,
     freed: Arc<Mutex<Vec<usize>>>,
+    handback_failed: Arc<std::sync::atomic::AtomicBool>,
     future_stamps: super::wgc::FutureStampFilter,
     cursor: bool,
 }
@@ -268,6 +269,7 @@ impl Session {
             frame,
             returns: returns.map(|returns| Arc::new(Mutex::new(returns))),
             freed: Arc::default(),
+            handback_failed: Arc::default(),
             future_stamps: super::wgc::FutureStampFilter::default(),
             cursor,
         })
@@ -296,6 +298,18 @@ impl Session {
             .transpose()
     }
     pub(super) fn next_gpu(&mut self, origin: u64) -> Result<Option<std::sync::Arc<GpuImage>>> {
+        ensure!(
+            !self
+                .handback_failed
+                .load(std::sync::atomic::Ordering::Acquire),
+            "shared WGC texture hand-back failed; reopening capture"
+        );
+        if let Some(returns) = &self.returns {
+            ensure!(
+                !returns.lock().unwrap().is_stuck(),
+                "WGC compute return queue failed; reopening capture"
+            );
+        }
         let now = Instant::now();
         if now >= self.desktop_check {
             self.desktop_check = now + Duration::from_millis(100);
@@ -335,8 +349,14 @@ impl Session {
                     self.last_reply = now;
                     let (sampled_now, captured, stamp) = qpc_timestamps_sampled(qpc);
                     let captured = self.future_stamps.adjust(sampled_now, captured, stamp);
-                    self.pending
-                        .push_back((slot, sequence, captured, stamp, focus));
+                    self.pending.push_back((
+                        slot,
+                        sequence,
+                        captured,
+                        stamp,
+                        focus,
+                        Instant::now(),
+                    ));
                 }
                 Some(Reply::Alive) => self.last_reply = now,
                 Some(Reply::ComputeFallback { message }) => {
@@ -364,7 +384,7 @@ impl Session {
                 // the last update of a desktop that has since become static.
                 break;
             }
-            let (slot, sequence, captured, stamp, focus) = self.pending[index];
+            let (slot, sequence, captured, stamp, focus, detected) = self.pending[index];
             let texture = &self.textures[slot];
             if !acquire(&texture.mutex, 1)? {
                 continue;
@@ -397,6 +417,7 @@ impl Session {
             if let Some(mut image) = copied? {
                 image.captured = captured;
                 image.wgc_stamp = stamp;
+                image.detected = detected;
                 self.published = sequence;
                 newest = Some(image);
             }
@@ -467,6 +488,7 @@ impl Session {
                 0,
             )),
             notify: Some((self.freed.clone(), self.frame.clone())),
+            failed: Some(self.handback_failed.clone()),
         }));
         Ok(image)
     }

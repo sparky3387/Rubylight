@@ -33,7 +33,17 @@ fn follow_focus_inset(ui: &mut egui::Ui, last: &mut Option<egui::Id>, top_inset:
     if let Some(response) = focused.and_then(|id| ui.ctx().read_response(id))
         && holds(ui, &response)
     {
-        ui.scroll_to_rect(response.rect.with_min_y(response.rect.top() - top_inset), None);
+        // Clear of the screen's bottom safe area too (a TV's overscan, a phone's home indicator),
+        // and a little more, so the focus ring is not cut at the edge.
+        let below = crate::ui::safe_area::safe_area(ui.ctx()).bottom;
+        let below = if below > 0.0 { below + 16.0 } else { 0.0 };
+        ui.scroll_to_rect(
+            response
+                .rect
+                .with_min_y(response.rect.top() - top_inset)
+                .with_max_y(response.rect.bottom() + below),
+            None,
+        );
     }
 }
 
@@ -51,7 +61,11 @@ fn holds(ui: &egui::Ui, response: &egui::Response) -> bool {
 /// [`follow_focus`] for a scroll area whose content passes beneath `top_inset` points of chrome,
 /// without a place of its own for the last focus: egui's memory keeps it under `area`, the scroll
 /// area's id salt. Call it first in the scroll area's content.
-pub fn follow_focus_under(ui: &mut egui::Ui, area: impl std::hash::Hash + std::fmt::Debug, top_inset: f32) {
+pub fn follow_focus_under(
+    ui: &mut egui::Ui,
+    area: impl std::hash::Hash + std::fmt::Debug,
+    top_inset: f32,
+) {
     let key = egui::Id::unique(("follow-focus", area));
     let mut last = ui.data(|d| d.get_temp::<Option<egui::Id>>(key)).flatten();
     follow_focus_inset(ui, &mut last, top_inset);
@@ -62,3 +76,260 @@ pub fn follow_focus_under(ui: &mut egui::Ui, area: impl std::hash::Hash + std::f
 /// run without it.
 #[derive(Clone, Copy, Default)]
 pub struct AutoZoom(pub bool);
+
+/// The arrows on a TV, as a TV's focus engine moves them: Left and Right go along the row only;
+/// Up and Down take the column first, the nearest of it, else the nearest anything that way, with
+/// no cone to fall outside of. egui's own move takes the nearest in a 90° cone, so a near item up and to
+/// the side beats one across the row (Back to the page's own controls went to the top bar), and a
+/// top bar outside the cone is not reached at all (Help's chips). Called after the page, with the
+/// focus `before` it: a page or widget that moved focus itself, or uses the arrows itself (a text
+/// field, a slider: they drag), keeps its own way.
+pub fn tv_focus(ctx: &egui::Context, before: Option<egui::Id>) {
+    let Some(current) = before else { return };
+    // What had focus before `current`: going back the way focus came returns to it, as a TV's
+    // focus engine remembers (Up from a wide card under Play and Favourite goes back to Play).
+    let trail_id = egui::Id::unique("tv-focus-trail");
+    let (was, came_from) = ctx
+        .data(|d| d.get_temp::<(egui::Id, Option<egui::Id>)>(trail_id))
+        .unwrap_or((current, None));
+    let came_from = if was == current { came_from } else { Some(was) };
+    ctx.data_mut(|d| d.insert_temp(trail_id, (current, came_from)));
+    if ctx.memory(|m| m.focused()) != Some(current) || ctx.text_edit_focused() {
+        return;
+    }
+    let direction = ctx.input(|i| {
+        i.events.iter().find_map(|event| match event {
+            Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } if modifiers.is_none() => match key {
+                Key::ArrowUp => Some(egui::Vec2::UP),
+                Key::ArrowDown => Some(egui::Vec2::DOWN),
+                Key::ArrowLeft => Some(egui::Vec2::LEFT),
+                Key::ArrowRight => Some(egui::Vec2::RIGHT),
+                _ => None,
+            },
+            _ => None,
+        })
+    });
+    let Some(direction) = direction else { return };
+    let widgets: Vec<egui::WidgetRect> = ctx.viewport(|v| {
+        v.prev_pass
+            .widgets
+            .layers()
+            .flat_map(|(_, layer)| layer.iter().copied())
+            .collect()
+    });
+    let Some(from) = widgets.iter().find(|w| w.id == current).copied() else {
+        return;
+    };
+    if from.sense.senses_drag() {
+        return;
+    }
+    // In a menu or dialog (Foreground and above) focus stays in it; elsewhere the page and the
+    // chrome over it.
+    let own_layer = from.layer_id.order >= egui::Order::Foreground;
+    let candidates: Vec<(egui::Id, egui::Rect)> = ctx.memory(|m| {
+        widgets
+            .iter()
+            .filter(|w| {
+                w.id != current
+                    && w.enabled
+                    && w.visible
+                    && w.sense.is_focusable()
+                    && w.rect.is_positive()
+            })
+            .filter(|w| {
+                if own_layer {
+                    w.layer_id == from.layer_id
+                } else {
+                    w.layer_id.order <= egui::Order::Middle
+                }
+            })
+            .filter(|w| m.allows_interaction(w.layer_id))
+            .map(|w| (w.id, w.rect))
+            .collect()
+    });
+    let back = came_from.and_then(|id| candidates.iter().find(|(c, _)| *c == id).copied());
+    let target = tv_pick(from.rect, direction, &candidates, back);
+    ctx.memory_mut(|m| {
+        if let Some(target) = target {
+            m.request_focus(target);
+        }
+        // egui's own pick (end of the pass) would undo this one, or leave the row where this
+        // one stays.
+        m.move_focus(egui::FocusDirection::None);
+    });
+}
+
+/// The item `direction` of `from` a TV moves to (see [`tv_focus`]).
+fn tv_pick(
+    from: egui::Rect,
+    direction: egui::Vec2,
+    candidates: &[(egui::Id, egui::Rect)],
+    back: Option<(egui::Id, egui::Rect)>,
+) -> Option<egui::Id> {
+    let horizontal = direction.x != 0.0;
+    let best = candidates
+        .iter()
+        .filter_map(|(id, rect)| {
+            let ahead = (rect.center() - from.center()).dot(direction);
+            // Past the middle and the far edge: not an item beside it that merely overlaps.
+            let past = if horizontal {
+                if direction.x > 0.0 {
+                    rect.max.x > from.max.x
+                } else {
+                    rect.min.x < from.min.x
+                }
+            } else if direction.y > 0.0 {
+                rect.max.y > from.max.y
+            } else {
+                rect.min.y < from.min.y
+            };
+            if ahead <= 1.0 || !past {
+                return None;
+            }
+            let (gap, beam, across) = if horizontal {
+                let gap = if direction.x > 0.0 {
+                    rect.min.x - from.max.x
+                } else {
+                    from.min.x - rect.max.x
+                };
+                (
+                    gap.max(0.0),
+                    rect.y_range().intersection(from.y_range()).span() > 0.0,
+                    (rect.center().y - from.center().y).abs(),
+                )
+            } else {
+                let gap = if direction.y > 0.0 {
+                    rect.min.y - from.max.y
+                } else {
+                    from.min.y - rect.max.y
+                };
+                (
+                    gap.max(0.0),
+                    rect.x_range().intersection(from.x_range()).span() > 0.0,
+                    (rect.center().x - from.center().x).abs(),
+                )
+            };
+            // Left and Right keep to the row, as a TV's focus engine does: at the end of a row they
+            // stay, rather than leave for the top bar or a row above.
+            if horizontal && !beam {
+                return None;
+            }
+            let score = if beam { gap } else { gap + 2.0 * across };
+            Some((!beam, score, across, *id))
+        })
+        .min_by(|a, b| {
+            (a.0, a.1, a.2)
+                .partial_cmp(&(b.0, b.1, b.2))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+    // Where focus came from wins over another on the same row or column, as near or nearer.
+    match (best, back) {
+        (Some((false, gap, _, _)), Some((id, rect)))
+            if tv_pick(from, direction, &[(id, rect)], None) == Some(id) =>
+        {
+            let back_gap = if horizontal {
+                (if direction.x > 0.0 {
+                    rect.min.x - from.max.x
+                } else {
+                    from.min.x - rect.max.x
+                })
+                .max(0.0)
+            } else {
+                (if direction.y > 0.0 {
+                    rect.min.y - from.max.y
+                } else {
+                    from.min.y - rect.max.y
+                })
+                .max(0.0)
+            };
+            let in_beam = if horizontal {
+                rect.y_range().intersection(from.y_range()).span() > 0.0
+            } else {
+                rect.x_range().intersection(from.x_range()).span() > 0.0
+            };
+            if in_beam && back_gap <= gap + 1.0 {
+                Some(id)
+            } else {
+                best.map(|b| b.3)
+            }
+        }
+        _ => best.map(|b| b.3),
+    }
+}
+
+#[cfg(test)]
+mod tv_focus_tests {
+    use super::tv_pick;
+    use egui::{Id, Rect, Vec2, pos2, vec2};
+
+    fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect::from_min_size(pos2(x, y), vec2(w, h))
+    }
+
+    #[test]
+    fn right_takes_the_row_before_a_nearer_item_up_and_to_the_side() {
+        // Back at the page's left, the top bar's first tab just above and right, the page's own
+        // filters far right on Back's row.
+        let back = r(48.0, 118.0, 44.0, 44.0);
+        let tab = (Id::unique("home"), r(185.0, 50.0, 110.0, 48.0));
+        let filters = (Id::unique("filters"), r(592.0, 121.0, 150.0, 38.0));
+        assert_eq!(
+            tv_pick(back, Vec2::RIGHT, &[tab, filters], None),
+            Some(Id::unique("filters"))
+        );
+    }
+
+    #[test]
+    fn right_from_the_last_item_of_a_row_stays() {
+        // A PC's only game, the top bar above it and the page's own buttons far right above.
+        let tile = r(37.0, 165.0, 183.0, 265.0);
+        let home = (Id::unique("home"), r(190.0, 50.0, 90.0, 48.0));
+        let refresh = (Id::unique("refresh"), r(865.0, 117.0, 46.0, 46.0));
+        assert_eq!(tv_pick(tile, Vec2::RIGHT, &[home, refresh], None), None);
+    }
+
+    #[test]
+    fn up_reaches_a_bar_outside_a_45_degree_cone() {
+        // Help's first chip, under the brand; the top bar's tabs start right of it.
+        let chip = r(41.0, 118.0, 140.0, 34.0);
+        let home = (Id::unique("home"), r(185.0, 50.0, 110.0, 48.0));
+        assert_eq!(
+            tv_pick(chip, Vec2::UP, &[home], None),
+            Some(Id::unique("home"))
+        );
+    }
+
+    #[test]
+    fn down_takes_the_column_and_nothing_behind() {
+        let play = r(48.0, 264.0, 175.0, 48.0);
+        let below = (Id::unique("pc"), r(48.0, 448.0, 420.0, 80.0));
+        let side = (Id::unique("all"), r(760.0, 335.0, 90.0, 40.0));
+        let above = (Id::unique("tab"), r(185.0, 50.0, 110.0, 48.0));
+        assert_eq!(
+            tv_pick(play, Vec2::DOWN, &[below, side, above], None),
+            Some(Id::unique("pc"))
+        );
+        assert_eq!(tv_pick(play, Vec2::UP, &[below, side], None), None);
+    }
+
+    #[test]
+    fn up_returns_to_where_focus_came_from() {
+        // Home's PC card under Play and Favourite: Up goes to Play when Down came from it.
+        let card = r(48.0, 448.0, 420.0, 80.0);
+        let play = (Id::unique("play"), r(48.0, 264.0, 175.0, 48.0));
+        let star = (Id::unique("star"), r(238.0, 264.0, 48.0, 48.0));
+        assert_eq!(
+            tv_pick(card, Vec2::UP, &[play, star], Some(play)),
+            Some(Id::unique("play"))
+        );
+        assert_eq!(
+            tv_pick(card, Vec2::UP, &[play, star], None),
+            Some(Id::unique("star"))
+        );
+    }
+}

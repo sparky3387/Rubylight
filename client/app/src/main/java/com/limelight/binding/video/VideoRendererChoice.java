@@ -41,6 +41,13 @@ public final class VideoRendererChoice {
         FULL_CHROMA
     }
 
+    /** Why an enabled 3D color LUT is not drawn by the selected renderer. */
+    public enum ColorLutReason {
+        NONE,
+        /** HDR or 10-bit video without Vulkan: GLES calibrates SDR and packed 4:4:4 only. */
+        UNSUPPORTED_HDR
+    }
+
     public static final int MIN_SDK = 29;
 
     public final Renderer renderer;
@@ -53,20 +60,25 @@ public final class VideoRendererChoice {
     /** The renderer draws Frame Warp. */
     public final boolean frameWarp;
     public final FrameWarpReason frameWarpReason;
+    /** The renderer applies the requested client-side 3D color LUT. */
+    public final boolean colorLut;
+    public final ColorLutReason colorLutReason;
 
     private VideoRendererChoice(Renderer renderer, Reason reason, boolean upscalingOverridden, boolean frameWarp,
-                                FrameWarpReason frameWarpReason) {
+                                FrameWarpReason frameWarpReason, boolean colorLut, ColorLutReason colorLutReason) {
         this.renderer = renderer;
         this.reason = reason;
         this.upscalingOverridden = upscalingOverridden;
         this.frameWarp = frameWarp;
         this.frameWarpReason = frameWarpReason;
+        this.colorLut = colorLut;
+        this.colorLutReason = colorLutReason;
     }
 
     public static VideoRendererChoice choose(boolean vulkanPreferred, boolean pyroWave, int sdkInt,
                                              BooleanSupplier vulkanSupported, boolean packed444,
                                              UpscalingPolicy.Mode upscaling) {
-        return choose(vulkanPreferred, pyroWave, sdkInt, vulkanSupported, packed444, upscaling, false, false);
+        return choose(vulkanPreferred, pyroWave, sdkInt, vulkanSupported, packed444, upscaling, false, false, false);
     }
 
     /**
@@ -79,18 +91,32 @@ public final class VideoRendererChoice {
                                              BooleanSupplier vulkanSupported, boolean packed444,
                                              UpscalingPolicy.Mode upscaling, boolean frameWarp,
                                              boolean hdrOrTenBit) {
+        return choose(vulkanPreferred, pyroWave, sdkInt, vulkanSupported, packed444, upscaling, frameWarp,
+                hdrOrTenBit, false);
+    }
+
+    /**
+     * Unified renderer selection accounting for optional client-side 3D color LUT routing.
+     * When {@code colorLut} is false, returns the exact legacy decision with zero extra probes.
+     */
+    public static VideoRendererChoice choose(boolean vulkanPreferred, boolean pyroWave, int sdkInt,
+                                             BooleanSupplier vulkanSupported, boolean packed444,
+                                             UpscalingPolicy.Mode upscaling, boolean frameWarp,
+                                             boolean hdrOrTenBit, boolean colorLut) {
         boolean upscale = upscaling != UpscalingPolicy.Mode.OFF;
-        boolean supported = NightjarPolicyJni.videoRendererNeedsVulkanProbe(
-                vulkanPreferred, pyroWave, sdkInt, packed444, frameWarp)
+        boolean supported = NightjarPolicyJni.videoRendererNeedsVulkanProbeWithLut(
+                vulkanPreferred, pyroWave, sdkInt, packed444, frameWarp, upscale, hdrOrTenBit, colorLut)
                 && vulkanSupported.getAsBoolean();
-        int packed = NightjarPolicyJni.videoRendererChoose(
+        int packed = NightjarPolicyJni.videoRendererChooseWithLut(
                 vulkanPreferred, pyroWave, sdkInt, supported, packed444, upscale, frameWarp,
-                hdrOrTenBit);
+                hdrOrTenBit, colorLut);
         return new VideoRendererChoice(
                 Renderer.values()[packed & 0x3],
                 Reason.values()[(packed >>> 2) & 0x7],
                 ((packed >>> 5) & 1) != 0,
                 ((packed >>> 6) & 1) != 0,
-                FrameWarpReason.values()[(packed >>> 7) & 0x3]);
+                FrameWarpReason.values()[(packed >>> 7) & 0x3],
+                ((packed >>> 9) & 1) != 0,
+                ColorLutReason.values()[(packed >>> 10) & 0x3]);
     }
 }

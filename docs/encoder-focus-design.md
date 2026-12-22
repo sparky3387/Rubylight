@@ -215,7 +215,7 @@ Buffers and both pipelines are created with the converter whenever the encoder c
 
 ## 9. Measurement plan
 
-All runs follow the CLAUDE.md hardware rules:
+All runs follow the hardware rules in `AGENTS.md`.
 
 - The RX 7900 XT is the user's gaming PC. GPU runs (M0 to M3) only start when the user says testing is fine, or is verifiably idle.
 - Before each batch, `(Invoke-WebRequest http://127.0.0.1:47989/serverinfo).Content` must show `RustHostSessionCount` and `RustHostPendingSessionCount` at 0.
@@ -268,7 +268,7 @@ M2 bitrates at 1080p60:
 **Drop** (remove `static` and the shader variant, keep this document):
 
 - no gain beyond noise anywhere; or
-- a timing regression that cannot be fixed. Per CLAUDE.md, revert changes that measure worse.
+- a timing regression that cannot be fixed. Revert changes that measure worse.
 
 **`centre`** stays opt-in only if:
 
@@ -297,18 +297,17 @@ The result goes into `rust/PERFORMANCE.md` as a new dated section. The release n
 
 Order:
 
-1. A1, then A2, with the same implementer, continued through SendMessage.
+1. The same implementer completes A1 and then A2.
 2. M-harness, in parallel with A (its files are disjoint). The M runs follow after A2, by a runner, with the user idle.
 3. B, after M0 passes, because a failed M0 drops the feature.
 4. C, after B is pushed.
 
-Every brief:
+Check these older briefs against the current [code map](code-map.md) and [build guide](building.md#faster-local-builds).
 
-- works in its own worktree under `C:\src`, sharing the target dir only when not in parallel;
-- keeps LF line endings, uses the Edit tool, and never `git stash`;
-- writes commit messages to a file and runs `git commit -F`;
-- commits small and pushes after its checks pass;
-- adds a regression test for every fix.
+- Use the assigned worktree and the shared build pool.
+- Keep LF line endings and never use `git stash`.
+- Make small commits with `git commit -F`. Push only when authorized and after checks pass.
+- Add a regression test for every fix.
 
 The GPU tests in A follow the hardware rules in section 9.
 

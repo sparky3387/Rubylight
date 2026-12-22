@@ -20,10 +20,10 @@ use std::io::{Read, Write};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
-use jni::sys::{jboolean, jint, jlong, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
-use serde_json::{json, Value};
+use jni::objects::{JByteArray, JClass, JObject, JString, JValue};
+use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jint, jlong, jstring};
+use serde_json::{Value, json};
 
 use nightjar_core::http::transfers::{Direction, Problem, Start, State, Transfer, Transfers};
 use nightjar_core::http::{Error, FileError, FileList, HostClient, TransferCancel, Uploaded};
@@ -291,7 +291,13 @@ pub fn run<H: FileHost>(
                 )
                 .map(FinishedAs::Uploaded),
             Direction::Download => host
-                .download(&start.name, start.size, &mut file, &mut report, &start.cancel)
+                .download(
+                    &start.name,
+                    start.size,
+                    &mut file,
+                    &mut report,
+                    &start.cancel,
+                )
                 .and_then(|size| {
                     // What arrived is on disk before the row says done.
                     file.sync_all().map_err(FileError::Local)?;
@@ -354,11 +360,7 @@ fn reply(env: &mut JNIEnv, reply: String) -> jstring {
 }
 
 fn flag(value: bool) -> jboolean {
-    if value {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    if value { JNI_TRUE } else { JNI_FALSE }
 }
 
 fn id(value: jlong) -> u64 {

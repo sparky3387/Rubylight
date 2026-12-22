@@ -64,8 +64,8 @@ fn reclaim_until_lost_stops_on_first_driver_lost() {
     STRANDED.lock().unwrap().insert(g2);
 
     let mut calls = Vec::new();
-    let mut snapshot = *SLOTS.lock().unwrap();
-    let lost = reclaim_until_lost(&mut snapshot, |global| {
+    let test_slots = std::sync::Mutex::new(*SLOTS.lock().unwrap());
+    let lost = reclaim_until_lost(&test_slots, |global| {
         calls.push(global);
         Err(handle_lost())
     });
@@ -204,4 +204,39 @@ fn drop_frees_slots_without_stranding_when_unplug_hits_driver_lost() {
     assert!(!slots[g1 as usize] && !slots[g2 as usize]);
     let stranded = STRANDED.lock().unwrap();
     assert!(!stranded.contains(&g1) && !stranded.contains(&g2));
+}
+
+#[test]
+fn reclaim_until_lost_releases_slots_and_stranded_locks_during_unplug() {
+    let _stranded = super::tests::stranded_slots();
+    let s1 = Slot::reserve().unwrap();
+    let s2 = Slot::reserve().unwrap();
+    let g1 = s1.id();
+    let g2 = s2.id();
+    std::mem::forget(s1);
+    std::mem::forget(s2);
+    STRANDED.lock().unwrap().insert(g1);
+    STRANDED.lock().unwrap().insert(g2);
+
+    let mut saw_unlocked = Vec::new();
+    let lost = reclaim_until_lost(&SLOTS, |global| {
+        let slots_free = SLOTS.try_lock().is_ok();
+        let stranded_free = STRANDED.try_lock().is_ok();
+        saw_unlocked.push((global, slots_free, stranded_free));
+        if global == u32::from(g1) {
+            Ok(())
+        } else {
+            anyhow::bail!("still busy")
+        }
+    });
+    assert!(lost.is_none());
+    assert!(saw_unlocked.contains(&(u32::from(g1), true, true)));
+    assert!(saw_unlocked.contains(&(u32::from(g2), true, true)));
+    assert!(!SLOTS.lock().unwrap()[g1 as usize]);
+    assert!(!STRANDED.lock().unwrap().contains(&g1));
+    assert!(SLOTS.lock().unwrap()[g2 as usize]);
+    assert!(STRANDED.lock().unwrap().contains(&g2));
+
+    STRANDED.lock().unwrap().remove(&g2);
+    SLOTS.lock().unwrap()[g2 as usize] = false;
 }

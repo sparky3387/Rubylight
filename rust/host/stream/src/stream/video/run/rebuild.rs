@@ -122,7 +122,6 @@ fn follow_rate_change(
     stream: &butterpollo_media_policy::rtsp::Negotiated,
 ) {
     use butterpollo_media_policy::framegen::{Policy, Rate};
-    use std::sync::atomic::{AtomicU64, Ordering};
 
     let s = thread.s;
     if s.launch.nucleus.is_some() || prepared.is_game_window() {
@@ -224,50 +223,50 @@ fn follow_rate_change(
         framegen = framegen.for_gpu(nvidia);
     }
 
-    butterpollo_win_io::limiter::retarget_rate(runtime_config, &framegen);
+    *s.launch.limiter_policy.lock().unwrap() = Some(framegen.clone());
+    let h = thread.h.clone();
+    butterpollo_win_io::limiter::retarget_rate(runtime_config, &framegen, move || {
+        crate::runtime::refresh_limiter_warnings(&h);
+    });
 
     if is_virtual && !prepared.has_monitor_override() && prepared.active_streams() <= 1 {
         let (width, height) = stream.display_size();
+        let request = butterpollo_media_policy::display_policy::display_request_rate(
+            runtime_config,
+            width,
+            height,
+            framegen.display_rate,
+            stream.hdr,
+            true,
+        )
+        .ok();
         let target_rate = if device_mode.is_some() {
             framegen.display_rate
         } else {
-            butterpollo_media_policy::display_policy::display_request_rate(
-                runtime_config,
-                width,
-                height,
-                framegen.display_rate,
-                stream.hdr,
-                true,
-            )
-            .ok()
-            .and_then(|request| request.refresh)
-            .map_or(framegen.display_rate, Rate)
+            request
+                .as_ref()
+                .and_then(|request| request.refresh)
+                .map_or(framegen.display_rate, Rate)
         };
-        static RETIME_GEN: AtomicU64 = AtomicU64::new(0);
-        let gen_token = RETIME_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+        let requested_hdr = request.and_then(|request| request.hdr);
+        let gen_token = prepared.next_live_retime_gen();
+        let display = Arc::clone(prepared);
+        let stream_rate = stream.fps_millihz();
         let client_name = s.launch.client.name.clone();
         if let Err(error) = std::thread::Builder::new()
             .name("retime-display".into())
             .spawn(move || {
-                if RETIME_GEN.load(Ordering::Acquire) != gen_token {
+                if display.live_retime_gen() != gen_token {
                     return;
                 }
-                let result = butterpollo_win_io::input::on_input_desktop(|| {
-                    butterpollo_win_display::display::Topology::set_mode_rate(
-                        &output,
-                        width,
-                        height,
-                        target_rate,
-                    )
+                let applied = butterpollo_win_io::input::on_input_desktop(|| {
+                    display.retime_virtual_live(target_rate, stream_rate, requested_hdr)
                 });
-                if let Err(error) = result {
+                if applied.is_none() {
                     tracing::warn!(
                         client = %client_name,
                         output = %output,
-                        width,
-                        height,
                         rate = ?target_rate.rational(),
-                        error = %format!("{error:#}"),
                         "virtual display refresh could not follow live FPS change"
                     );
                 }
@@ -284,6 +283,7 @@ pub(super) enum RebuildOutcome {
     Ready {
         raw_image: Arc<GpuImage>,
         image: Arc<GpuImage>,
+        pacing: capture::PacingSnapshot,
     },
     /// Caller should `continue` to the next loop iteration (retry or wait for frame).
     Continue,
@@ -300,6 +300,17 @@ fn apply_runtime_compute_fallback(
     } else {
         false
     }
+}
+
+/// Pause before retrying a failed encoder recreation in one recovery
+/// episode: 100 ms initially, doubling each second of the episode and
+/// capped at 1 s, so a 20 s [`ENCODER_RECOVERY`] window asks for the
+/// encoder tens of times, not hundreds. Keyed to the episode start
+/// [`EncoderRecovery::record_failure`] returns, so the next episode (after
+/// a produced frame cleared `failing`) starts again at 100 ms.
+fn encoder_retry_delay(elapsed: Duration) -> Duration {
+    let doublings = elapsed.as_secs().min(4) as u32;
+    Duration::from_millis((100u64 << doublings).min(1_000))
 }
 
 /// Rebuilds the encoder with compute-demotion and VPE-fallback tuning, refreshing `image`
@@ -446,30 +457,45 @@ pub(super) fn rebuild_encoder_now(
                 "encoder_recovery",
                 format!("Encoder recreation failed ({error:#}); retrying the same backend while the picture freezes. Check the driver and lower game GPU load; the session will fail if frames do not resume."),
             );
-            timer.until(Instant::now() + Duration::from_millis(100));
+            timer.until(Instant::now() + encoder_retry_delay(since.elapsed()));
             return Ok(RebuildOutcome::Continue);
         }
     }
-    // Encoder creation can outlast several source frames.
-    let Some(raw_image) = latest.current()? else {
+    // Encoder creation can outlast several source frames. Read the newest
+    // capture and its matching cadence snapshot atomically under one lock so
+    // pacer observations, repeat checks, and `advance_pacing` never pair an
+    // older image with a newer capture's metadata.
+    let Some((raw_image, pacing)) = latest.current_with_pacing()? else {
         return Ok(RebuildOutcome::Continue);
     };
-    // As in the loop above: read before the enhancement
-    // replaces the image, and a capture that only extends
-    // the focus window's picture teaches no phase.
-    let extends_capture = latest.extends_capture(&raw_image);
     let (current, enhancement) =
         enhancer.apply(s, runtime_config, runtime_revision, raw_image.clone());
     if enhancement.requires_rebuild || !encoder.as_ref().unwrap().accepts_gpu_device(&current) {
+        // Bound this like a failed creation above: without a failure
+        // record, a backed-off pause and the recovery deadline, an
+        // enhancer that always asks for a rebuild (or an encoder that
+        // never accepts this device) recreated the encoder every source
+        // frame for the rest of the session.
+        let since = recovery.record_failure(Instant::now());
+        if since.elapsed() >= ENCODER_RECOVERY {
+            return Err(EncoderFailure("the encoder kept requiring a rebuild").into());
+        }
+        timer.until(Instant::now() + encoder_retry_delay(since.elapsed()));
         return Ok(RebuildOutcome::Continue);
     }
-    if arrival_pacing && extends_capture == Some(false) {
-        pacer.observe_source(raw_image.captured);
+    if arrival_pacing {
+        if !pacing.extends_picture {
+            pacer.observe_source(raw_image.captured);
+        }
+        pacer.observe_source_rate(pacing.source_rate);
+        pacer.observe_picture(pacing.picture_start, pacing.late_picture_interval);
+        pacer.observe_extension(pacing.extends_picture);
     }
     recovery.recreated(s);
     Ok(RebuildOutcome::Ready {
         raw_image,
         image: current,
+        pacing,
     })
 }
 
@@ -550,29 +576,26 @@ pub(super) fn apply_frame_cap(
         peer,
         encode_route,
     );
-    let safe = butterpollo_media_policy::network_pacing::rate_bps(
-        0,
-        bitrate,
-        encode_route.bps,
-        true,
-        pace.needed,
-    );
     let recovery_bps = butterpollo_media_policy::network_pacing::recovery_pace_bps(
         pace.bps,
-        safe,
+        pace.safe,
         pacing_config.manual_pacing_kbps,
-        butterpollo_media_policy::network_pacing::route_is_wireless(
-            encode_route.wireless,
-            s.config.client_wireless,
-        ),
+        encode_route.wireless,
+        s.client_wireless(),
+        s.remote_unknown_link(),
     );
-    let cap = butterpollo_media_policy::network_pacing::recovery_frame_cap(
+    let cap = butterpollo_media_policy::network_pacing::recovery_frame_cap_for_receiver(
         recovery_bps,
         bitrate,
         period,
         recovery_packetizer.fec_percent,
         recovery_packetizer.packet_size,
         peer.ip().to_canonical().is_ipv6(),
+        if pacing_config.manual_pacing_kbps > 0 {
+            0
+        } else {
+            s.config.client_recv_buf_kib
+        },
     );
     let (cap, cut_limit) = if s.config.fec_gf16 {
         resolve_frame_cap(
@@ -597,9 +620,11 @@ pub(super) fn apply_frame_cap(
             statistical,
         );
         if fec_whole.0 != key || (statistical && now >= *fec_whole_due) {
-            let whole = s
-                .statistical_fec_whole_payload(now)
-                .unwrap_or_else(|| recovery_packetizer.fec_whole_payload_limit());
+            let whole = s.statistical_fec_whole_payload(now).unwrap_or_else(|| {
+                let header =
+                    butterpollo_media_policy::pyrowave::frame_header_bytes(s.config.capture_timing);
+                recovery_packetizer.fec_whole_payload_limit_for_header(header)
+            });
             *fec_whole = (key, whole);
             *fec_whole_due = now + Duration::from_secs(1);
         }
@@ -626,6 +651,38 @@ pub(super) fn apply_frame_cap(
 mod runtime_config_tests {
     use super::*;
     use butterpollo_media_policy::link_rate::State as LinkRateState;
+
+    #[test]
+    fn encoder_retry_delay_doubles_from_100ms_and_caps_at_1s() {
+        assert_eq!(
+            encoder_retry_delay(Duration::ZERO),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            encoder_retry_delay(Duration::from_millis(999)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            encoder_retry_delay(Duration::from_secs(1)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            encoder_retry_delay(Duration::from_secs(2)),
+            Duration::from_millis(400)
+        );
+        assert_eq!(
+            encoder_retry_delay(Duration::from_secs(3)),
+            Duration::from_millis(800)
+        );
+        assert_eq!(
+            encoder_retry_delay(Duration::from_secs(4)),
+            Duration::from_millis(1_000)
+        );
+        assert_eq!(
+            encoder_retry_delay(ENCODER_RECOVERY),
+            Duration::from_millis(1_000)
+        );
+    }
 
     #[test]
     fn roam_restart_applies_per_device_effective_config_overrides() {

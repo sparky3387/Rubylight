@@ -81,9 +81,10 @@ fn file_transfer_is_off_with_4_gib_uploads_paced_at_50_mbps_while_streaming() {
     assert_eq!(config.file_transfer_stream_rate(), None);
     for bad in ["0", "-1", "9223372036854775807"] {
         let saved = serde_json::json!({ "file_transfer_max_mb": bad, "file_transfer_dir": " " });
-        config.update(saved.as_object().unwrap()).unwrap();
-        assert_eq!(config.file_transfer_max_bytes(), 4096 << 20, "{bad}");
-        assert_eq!(config.file_transfer_dir(), None);
+        assert!(config.update(saved.as_object().unwrap()).is_err(), "{bad}");
+        let parsed = super::Config::parse(&format!("file_transfer_max_mb = {bad}\n")).unwrap();
+        assert_eq!(parsed.file_transfer_max_bytes(), 4096 << 20, "{bad}");
+        assert_eq!(parsed.file_transfer_dir(), None);
     }
 }
 
@@ -98,8 +99,9 @@ fn usb_forwarding_is_off_with_4_devices_at_once() {
     assert_eq!(config.usb_max_devices(), 16);
     for bad in ["0", "17", "-1", "lots"] {
         let saved = serde_json::json!({ "usb_max_devices": bad });
-        config.update(saved.as_object().unwrap()).unwrap();
-        assert_eq!(config.usb_max_devices(), 4, "{bad}");
+        assert!(config.update(saved.as_object().unwrap()).is_err(), "{bad}");
+        let parsed = super::Config::parse(&format!("usb_max_devices = {bad}\n")).unwrap();
+        assert_eq!(parsed.usb_max_devices(), 4, "{bad}");
     }
     let saved = serde_json::json!({"usb_max_devices": 1});
     config.update(saved.as_object().unwrap()).unwrap();

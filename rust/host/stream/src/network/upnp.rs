@@ -5,27 +5,86 @@ use igd_next::{
     aio::{Gateway, Provider},
 };
 use reqwest::{Client, Url};
-use std::{collections::HashMap, net::SocketAddr, time::Duration};
-use xml::reader::{EventReader, XmlEvent};
+use std::{collections::HashMap, net::SocketAddr, sync::LazyLock, time::Duration};
+use xml::reader::{EventReader, ParserConfig, XmlEvent};
 use xmltree::Element;
 
 const LIMIT: usize = 256 * 1024;
+const MAX_XML_EVENTS: usize = 16_384;
+
+/// Rejects DTD declarations (`<!DOCTYPE`, `<!ENTITY`, etc.) and NUL bytes (which
+/// could smuggle UTF-16/UTF-32 DTDs past ASCII scanning) before invoking `xml-rs`,
+/// whose DTD parameter-entity parser expands entities without a recursion/size bound.
+fn reject_dtd(bytes: &[u8]) -> Result<()> {
+    if bytes.contains(&0) {
+        bail!("UPnP XML contains NUL bytes");
+    }
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'<' && bytes[i + 1] == b'!' {
+            if bytes[i..].starts_with(b"<!--") {
+                let Some(end) = bytes[i + 4..].windows(3).position(|w| w == b"-->") else {
+                    bail!("UPnP XML has an unterminated comment");
+                };
+                i += 4 + end + 3;
+                continue;
+            }
+            if bytes[i..].starts_with(b"<![CDATA[") {
+                let Some(end) = bytes[i + 9..].windows(3).position(|w| w == b"]]>") else {
+                    bail!("UPnP XML has an unterminated CDATA section");
+                };
+                i += 9 + end + 3;
+                continue;
+            }
+            bail!("UPnP XML may not contain a DTD");
+        }
+        i += 1;
+    }
+    Ok(())
+}
 
 fn check_xml(bytes: &[u8]) -> Result<()> {
     if bytes.len() > LIMIT {
         bail!("UPnP response exceeds its limit");
     }
-    let mut depth = 0;
-    for event in EventReader::new(bytes) {
+    reject_dtd(bytes)?;
+    let config = ParserConfig::new()
+        .max_entity_expansion_depth(0)
+        .max_entity_expansion_length(0)
+        .max_data_length(LIMIT)
+        .max_attribute_length(LIMIT)
+        .max_attributes(256);
+    let mut depth = 0usize;
+    let mut events = 0usize;
+    let mut text_bytes = 0usize;
+    for event in EventReader::new_with_config(bytes, config) {
+        events += 1;
+        if events > MAX_XML_EVENTS {
+            bail!("UPnP XML exceeds its event limit");
+        }
         match event? {
-            XmlEvent::StartElement { .. } => {
+            XmlEvent::StartElement {
+                name, attributes, ..
+            } => {
                 depth += 1;
                 if depth > 64 {
                     bail!("UPnP XML exceeds its nesting limit");
                 }
+                text_bytes = text_bytes.saturating_add(name.local_name.len());
+                for attr in attributes {
+                    text_bytes = text_bytes
+                        .saturating_add(attr.name.local_name.len())
+                        .saturating_add(attr.value.len());
+                }
             }
-            XmlEvent::EndElement { .. } => depth -= 1,
+            XmlEvent::EndElement { .. } => depth = depth.saturating_sub(1),
+            XmlEvent::Characters(s) | XmlEvent::CData(s) | XmlEvent::Whitespace(s) => {
+                text_bytes = text_bytes.saturating_add(s.len());
+            }
             _ => {}
+        }
+        if text_bytes > LIMIT {
+            bail!("UPnP XML exceeds its expanded size limit");
         }
     }
     Ok(())
@@ -44,12 +103,19 @@ pub(super) async fn bytes(mut response: reqwest::Response) -> Result<Vec<u8>> {
     }
     Ok(result)
 }
-fn client() -> Result<Client> {
-    Ok(Client::builder()
+static SHARED_CLIENT: LazyLock<Result<Client, String>> = LazyLock::new(|| {
+    Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(3))
-        .build()?)
+        .build()
+        .map_err(|error| error.to_string())
+});
+
+fn client() -> Result<&'static Client> {
+    SHARED_CLIENT
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("building UPnP HTTP client: {error}"))
 }
 pub(super) struct Bounded;
 impl Provider for Bounded {
@@ -57,6 +123,7 @@ impl Provider for Bounded {
         let request = async {
             let response = client()?
                 .post(url)
+                .timeout(Duration::from_secs(3))
                 .header("SOAPAction", action)
                 .header("Content-Type", "text/xml")
                 .body(body.to_owned())
@@ -207,7 +274,7 @@ pub(super) async fn discover(options: SearchOptions) -> Result<Gateway<Bounded>>
                 })
             });
             if let Some(location) = location
-                && let Ok(gateway) = from_location(&client, location, peer).await {
+                && let Ok(gateway) = from_location(client, location, peer).await {
                 return Ok(gateway);
             }
         }
@@ -230,6 +297,14 @@ mod tests {
         );
         assert!(xml(&vec![b' '; LIMIT + 1]).is_err());
         assert!(xml(b"<root>").is_err());
+        // DTD / Billion-Laughs entity expansion bombs must be rejected immediately.
+        let bomb = br#"<?xml version="1.0"?><!DOCTYPE a [<!ENTITY % b "xxxxxxxxxx"><!ENTITY % c "%b;%b;">]><root/>"#;
+        assert!(
+            xml(bomb).unwrap_err().to_string().contains("DTD"),
+            "DTD entity bomb must be refused"
+        );
+        // Valid XML comments and CDATA sections remain accepted.
+        assert!(xml(b"<!-- comment --><root><![CDATA[<!DOCTYPE ignored>]]></root>").is_ok());
     }
     #[tokio::test]
     async fn descriptor_and_schema_use_the_bounded_path() {
@@ -243,7 +318,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let client = client().unwrap();
         let gateway = from_location(
-            &client,
+            client,
             Url::parse(&format!("http://{addr}/root.xml")).unwrap(),
             addr,
         )
@@ -256,7 +331,7 @@ mod tests {
         );
         assert!(
             from_location(
-                &client,
+                client,
                 Url::parse(&format!("http://{addr}/deep.xml")).unwrap(),
                 addr
             )
@@ -264,5 +339,12 @@ mod tests {
             .is_err()
         );
         server.abort();
+    }
+
+    #[test]
+    fn upnp_client_is_shared_across_calls() {
+        let first = client().unwrap();
+        let second = client().unwrap();
+        assert!(std::ptr::eq(first, second));
     }
 }

@@ -118,10 +118,12 @@ mod tests {
         assert_eq!(refusal("hibernate_failed"), REFUSALS[6]);
         for words in REFUSALS.iter().chain([&PAUSED, &RESUMED]) {
             assert!(words.en.ends_with('.'), "{:?}", words.en);
-            assert!(words
-                .key
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c == '_'));
+            assert!(
+                words
+                    .key
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '_')
+            );
         }
     }
 

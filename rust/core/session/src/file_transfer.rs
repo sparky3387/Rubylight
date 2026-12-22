@@ -3,6 +3,7 @@
 //! the name a file takes when one with its name already exists, and the
 //! pace that keeps an upload from competing with a running stream.
 //! `butterpollo-win-io` opens the files as the signed-in user.
+use rubylight_protocol::filename_safety::{is_format_character, is_reserved_stem};
 use std::time::{Duration, Instant};
 
 /// The longest name the host accepts, counted in UTF-16 units as Windows
@@ -60,34 +61,6 @@ impl std::fmt::Display for NameError {
     }
 }
 impl std::error::Error for NameError {}
-
-const RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
-    "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3",
-    "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
-];
-
-/// Invisible formatting characters (Unicode category Cf) that can make a
-/// name look like another: bidirectional marks, embeddings, overrides and
-/// isolates, zero-width spaces and joiners of words, the byte order mark.
-/// The zero-width joiner and non-joiner stay allowed: emoji sequences and
-/// Persian and Indic words need them.
-fn format_character(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{200b}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-    )
-}
 
 /// Checks a client's file name, which must name a file directly in the
 /// transfer folder. Names are refused, never rewritten, so the client
@@ -151,7 +124,7 @@ fn check(name: &str, max_units: usize) -> Result<(), NameError> {
     if name.chars().any(char::is_control) {
         return Err(NameError::ControlCharacter);
     }
-    if name.chars().any(format_character) {
+    if name.chars().any(is_format_character) {
         return Err(NameError::FormatCharacter);
     }
     if name.contains(':') {
@@ -164,11 +137,7 @@ fn check(name: &str, max_units: usize) -> Result<(), NameError> {
         return Err(NameError::TrailingDotOrSpace);
     }
     // Windows reads `CON.txt` and `CON .txt` as the device too.
-    let stem = name.split('.').next().unwrap_or(name).trim_end_matches(' ');
-    if RESERVED
-        .iter()
-        .any(|device| stem.eq_ignore_ascii_case(device))
-    {
+    if is_reserved_stem(name) {
         return Err(NameError::ReservedDeviceName);
     }
     if has_part_suffix(name) {

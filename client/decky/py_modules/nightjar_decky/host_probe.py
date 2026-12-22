@@ -11,12 +11,13 @@ import os
 import socket
 import ssl
 import tempfile
+import time
 import uuid
-import xml.etree.ElementTree as ET
 from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from urllib.parse import urlencode
 
+from ._compat import ET
 from .config import CachedApp, ClientIdentity, PairedHost
 
 DEFAULT_PROBE_TIMEOUT_SECS = 1.5
@@ -308,6 +309,100 @@ def _resolve_running_app(
     return None, None
 
 
+def _dedupe_addresses(raw_addresses: Sequence[str]) -> list[str]:
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in raw_addresses:
+        addr = raw.strip()
+        if addr and addr not in seen:
+            seen.add(addr)
+            out.append(addr)
+    return out
+
+
+def _probe_candidates(
+    addresses: Sequence[str],
+    probe_one: Callable[[str, float], tuple[str, HostProbeResult | None, str | None, bool]],
+    *,
+    per_addr_timeout: float,
+    deadline: float,
+) -> tuple[HostProbeResult | None, tuple[str, str] | None, str | None, set[str]]:
+    """Probe candidate addresses concurrently with early-win cancellation and shared deadline."""
+    timed_out_addrs: set[str] = set()
+    if len(addresses) == 1:
+        addr = addresses[0]
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return (None, None, "Probe timed out", {addr})
+        status, res, err, timed_out = probe_one(addr, min(per_addr_timeout, remaining))
+        if status == "ok" and res is not None:
+            return (res, None, None, timed_out_addrs)
+        if status == "pin_error":
+            return (None, (addr, err or ""), err, timed_out_addrs)
+        if timed_out:
+            timed_out_addrs.add(addr)
+        return (None, None, err, timed_out_addrs)
+
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return (None, None, "Probe timed out", set(addresses))
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(addresses)))
+    results_by_idx: dict[int, tuple[str, HostProbeResult | None, str | None, bool]] = {}
+    try:
+        future_to_idx: dict[
+            concurrent.futures.Future[tuple[str, HostProbeResult | None, str | None, bool]],
+            int,
+        ] = {}
+        for idx, addr in enumerate(addresses):
+            call_timeout = min(per_addr_timeout, max(0.05, deadline - time.monotonic()))
+            fut = pool.submit(probe_one, addr, call_timeout)
+            future_to_idx[fut] = idx
+
+        pending = set(future_to_idx.keys())
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            done, pending = concurrent.futures.wait(
+                pending,
+                timeout=remaining,
+                return_when=concurrent.futures.FIRST_COMPLETED,
+            )
+            if not done:
+                break
+            # Prefer earlier candidate order if multiple finish within the same wakeup.
+            for idx, fut in sorted(((future_to_idx[f], f) for f in done), key=lambda pair: pair[0]):
+                try:
+                    status, res, err, timed_out = fut.result()
+                except Exception as exc:  # pragma: no cover - defensive guard
+                    status, res, err, timed_out = ("error", None, str(exc), False)
+                results_by_idx[idx] = (status, res, err, timed_out)
+                if status == "ok" and res is not None:
+                    return (res, None, None, timed_out_addrs)
+    finally:
+        # Never block on slow dead-IP sockets once a reachable candidate wins or budget expires.
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    pin_failure: tuple[str, str] | None = None
+    last_error: str | None = None
+    for idx, addr in enumerate(addresses):
+        entry = results_by_idx.get(idx)
+        if entry is None:
+            timed_out_addrs.add(addr)
+            if last_error is None:
+                last_error = "Probe timed out"
+            continue
+        status, _, err, timed_out = entry
+        if err:
+            last_error = err
+        if status == "pin_error" and pin_failure is None:
+            pin_failure = (addr, err or "")
+        if timed_out:
+            timed_out_addrs.add(addr)
+    return (None, pin_failure, last_error, timed_out_addrs)
+
+
 def probe_host(
     host: PairedHost,
     identity: ClientIdentity | None,
@@ -316,7 +411,9 @@ def probe_host(
     ssl_ctx: ssl.SSLContext | None = None,
 ) -> HostProbeResult:
     """Probe a single host over pinned HTTPS (when paired) with HTTP fallback."""
-    addresses = host.candidate_addresses or ((host.address,) if host.address else ())
+    addresses = _dedupe_addresses(
+        host.candidate_addresses or ((host.address,) if host.address else ())
+    )
     if not addresses:
         return HostProbeResult(
             host=host,
@@ -341,33 +438,39 @@ def probe_host(
             client_ctx = None
 
     last_error: str | None = None
+    timed_out_addrs: set[str] = set()
+    deadline = time.monotonic() + max(float(timeout) * 1.5, float(timeout))
 
     # Prefer pinned mutual-TLS HTTPS when paired identity & host cert exist.
     if client_ctx is not None and pinned_sha is not None:
-        pin_failure: tuple[str, str] | None = None
-        for addr in addresses:
+        assert client_ctx is not None
+        assert pinned_sha is not None
+
+        def _probe_https_one(
+            addr: str, call_timeout: float
+        ) -> tuple[str, HostProbeResult | None, str | None, bool]:
             try:
                 body = _fetch_https(
                     addr,
                     host.https_port,
                     _request_path("serverinfo", uid),
-                    timeout=timeout,
+                    timeout=call_timeout,
                     ssl_ctx=client_ctx,
                     expected_sha256=pinned_sha,
                 )
                 info = parse_serverinfo_xml(body)
                 if info is None:
-                    last_error = "Invalid /serverinfo XML"
-                    continue
+                    return ("error", None, "Invalid /serverinfo XML", False)
                 running_id = info["current_game"]
                 live_apps: tuple[CachedApp, ...] = ()
                 if info["paired_live"] is not False:
                     try:
+                        applist_timeout = min(call_timeout, max(0.1, deadline - time.monotonic()))
                         applist_body = _fetch_https(
                             addr,
                             host.https_port,
                             _request_path("applist", uid),
-                            timeout=timeout,
+                            timeout=applist_timeout,
                             ssl_ctx=client_ctx,
                             expected_sha256=pinned_sha,
                         )
@@ -389,29 +492,43 @@ def probe_host(
                 )
                 if not running_uuid and info["current_game_uuid"]:
                     running_uuid = info["current_game_uuid"]
-                return HostProbeResult(
-                    host=host,
-                    online=True,
-                    paired_live=info["paired_live"],
-                    running_app_id=running_id,
-                    running_app_name=running_name,
-                    running_app_uuid=running_uuid,
-                    active_address=addr,
-                    transport="https",
-                    apps=apps,
-                    hostname_live=info["hostname"],
-                    app_version=info["app_version"],
-                    error=None,
+                return (
+                    "ok",
+                    HostProbeResult(
+                        host=host,
+                        online=True,
+                        paired_live=info["paired_live"],
+                        running_app_id=running_id,
+                        running_app_name=running_name,
+                        running_app_uuid=running_uuid,
+                        active_address=addr,
+                        transport="https",
+                        apps=apps,
+                        hostname_live=info["hostname"],
+                        app_version=info["app_version"],
+                        error=None,
+                    ),
+                    None,
+                    False,
                 )
             except ssl.SSLError as exc:
-                last_error = str(exc)
-                # Record any pin error so we never downgrade to unauthenticated HTTP, while
-                # still probing the remaining candidate addresses in case an old IP was reassigned.
-                if _is_pin_error(exc) and pin_failure is None:
-                    pin_failure = (addr, last_error)
-            except (OSError, socket.timeout, http.client.HTTPException) as exc:
-                last_error = str(exc)
+                msg = str(exc)
+                if _is_pin_error(exc):
+                    return ("pin_error", None, msg, False)
+                return ("error", None, msg, False)
+            except (TimeoutError, socket.timeout) as exc:
+                return ("timeout", None, str(exc), True)
+            except (OSError, http.client.HTTPException) as exc:
+                return ("error", None, str(exc), False)
 
+        winner, pin_failure, last_error, timed_out_addrs = _probe_candidates(
+            addresses,
+            _probe_https_one,
+            per_addr_timeout=timeout,
+            deadline=deadline,
+        )
+        if winner is not None:
+            return winner
         if pin_failure is not None:
             return HostProbeResult(
                 host=host,
@@ -426,48 +543,72 @@ def probe_host(
                 error=pin_failure[1],
             )
 
-    # HTTP /serverinfo fallback for hosts where HTTPS is unavailable or identity is absent.
-    for addr in addresses:
-        try:
-            body = _fetch_http(
-                addr,
-                host.http_port,
-                _request_path("serverinfo", uid),
-                timeout=timeout,
-            )
-            info = parse_serverinfo_xml(body)
-            if info is None:
-                last_error = "Invalid /serverinfo XML"
-                continue
-            running_id = info["current_game"]
-            apps = tuple(
-                CachedApp(
-                    id=app.id,
-                    name=app.name,
-                    uuid=app.uuid,
-                    running=(running_id > 0 and app.id == running_id),
+    # HTTP /serverinfo fallback skips addresses whose HTTPS attempt already timed out (dead IP).
+    http_addresses = [addr for addr in addresses if addr not in timed_out_addrs]
+    if http_addresses and deadline - time.monotonic() > 0:
+
+        def _probe_http_one(
+            addr: str, call_timeout: float
+        ) -> tuple[str, HostProbeResult | None, str | None, bool]:
+            try:
+                body = _fetch_http(
+                    addr,
+                    host.http_port,
+                    _request_path("serverinfo", uid),
+                    timeout=call_timeout,
                 )
-                for app in host.cached_apps
-            )
-            running_name, running_uuid = _resolve_running_app(running_id, (), host.cached_apps)
-            if not running_uuid and info["current_game_uuid"]:
-                running_uuid = info["current_game_uuid"]
-            return HostProbeResult(
-                host=host,
-                online=True,
-                paired_live=info["paired_live"],
-                running_app_id=running_id,
-                running_app_name=running_name,
-                running_app_uuid=running_uuid,
-                active_address=addr,
-                transport="http",
-                apps=apps,
-                hostname_live=info["hostname"],
-                app_version=info["app_version"],
-                error=None,
-            )
-        except (OSError, socket.timeout, http.client.HTTPException) as exc:
-            last_error = str(exc)
+                info = parse_serverinfo_xml(body)
+                if info is None:
+                    return ("error", None, "Invalid /serverinfo XML", False)
+                running_id = info["current_game"]
+                apps = tuple(
+                    CachedApp(
+                        id=app.id,
+                        name=app.name,
+                        uuid=app.uuid,
+                        running=(running_id > 0 and app.id == running_id),
+                    )
+                    for app in host.cached_apps
+                )
+                running_name, running_uuid = _resolve_running_app(
+                    running_id, (), host.cached_apps
+                )
+                if not running_uuid and info["current_game_uuid"]:
+                    running_uuid = info["current_game_uuid"]
+                return (
+                    "ok",
+                    HostProbeResult(
+                        host=host,
+                        online=True,
+                        paired_live=info["paired_live"],
+                        running_app_id=running_id,
+                        running_app_name=running_name,
+                        running_app_uuid=running_uuid,
+                        active_address=addr,
+                        transport="http",
+                        apps=apps,
+                        hostname_live=info["hostname"],
+                        app_version=info["app_version"],
+                        error=None,
+                    ),
+                    None,
+                    False,
+                )
+            except (TimeoutError, socket.timeout) as exc:
+                return ("timeout", None, str(exc), True)
+            except (OSError, http.client.HTTPException) as exc:
+                return ("error", None, str(exc), False)
+
+        winner, _, http_error, _ = _probe_candidates(
+            http_addresses,
+            _probe_http_one,
+            per_addr_timeout=timeout,
+            deadline=deadline,
+        )
+        if winner is not None:
+            return winner
+        if http_error:
+            last_error = http_error
 
     return HostProbeResult(
         host=host,

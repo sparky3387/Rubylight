@@ -2,6 +2,7 @@ package com.limelight.computers;
 
 import android.app.Activity;
 import android.content.Context;
+import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.SystemClock;
@@ -32,6 +33,7 @@ import com.limelight.nvstream.wol.WakeRelayKeys;
 import com.limelight.nvstream.wol.WakeTargets;
 import com.limelight.preferences.LinkGate;
 import com.limelight.ui.NavigationDialogBuilder;
+import com.limelight.ui.PairingCinemaSheet;
 import com.limelight.utils.UiHelper;
 
 import java.io.IOException;
@@ -89,6 +91,8 @@ public final class HostActions {
     Activity activity() { return activity; }
     boolean gone() { return activity.isFinishing() || activity.isDestroyed(); }
     public boolean isPairing() { return pairingThread != null; }
+    /** Keep an open one-time PIN form through a rotation, before the network request starts. */
+    public boolean hasPairingPanel() { return isPairing() || (pairingDialog != null && pairingDialog.isShowing()); }
 
     public boolean deliverPendingResult() {
         Runnable result = pendingPairingResult;
@@ -110,7 +114,10 @@ public final class HostActions {
         updateFlow = null;
         dismissUpdateDialog();
         closeCoop();
-        if (errorDialog != null) { errorDialog.dismiss(); errorDialog = null; }
+        if (errorDialog != null) {
+            if (errorDialog.isShowing()) errorDialog.dismiss();
+            errorDialog = null;
+        }
         for (AlertDialog dialog : new java.util.ArrayList<>(trackedDialogs)) {
             if (dialog.isShowing()) {
                 dialog.dismiss();
@@ -153,8 +160,9 @@ public final class HostActions {
     public void pairWithLink(ComputerDetails computer, PairingLink link) { pair(computer, link.otp, link.passphrase, link); }
 
     public void pairWithOneTimePin(final ComputerDetails computer) {
-        trackDialog(HostFlowRoutes.showPairOneTimePinDialog(activity, computer,
-                (pinValue, passphraseValue) -> pair(computer, pinValue, passphraseValue, null)));
+        if (gone() || hasPairingPanel()) return;
+        pairingDialog = HostFlowRoutes.showPairOneTimePinDialog(activity, computer,
+                (pinValue, passphraseValue) -> pair(computer, pinValue, passphraseValue, null));
     }
 
     public synchronized void cancelPairing() {
@@ -172,31 +180,43 @@ public final class HostActions {
 
     private void pair(final ComputerDetails computer, final String oneTimePin, final String passphrase,
                       final PairingLink link) {
+        if (gone() || hasPairingPanel()) return;
         if (computer.state == ComputerDetails.State.OFFLINE || computer.activeAddress == null) {
             showPairingFailure(activity.getString(R.string.pair_pc_offline), null);
             return;
         }
         final ComputerManagerService.ComputerManagerBinder binder = requireBinder(R.string.pair_pairing_title);
         if (binder == null) return;
-        cancelPairing();
         LinkGate.hold(this);
-        final int generation = pairingGeneration;
+        final int generation = ++pairingGeneration;
         final String pin = oneTimePin == null ? NightjarHostsJni.randomPairingPin() : oneTimePin;
-        pairingDialog = com.limelight.ui.PairingCinemaSheet.show(activity, computer.name, oneTimePin, pin, () -> {
-            cancelPairing();
-            callbacks.resumePolling();
-        });
+        pairingDialog = PairingCinemaSheet.show(activity, computer.displayName(), oneTimePin == null ? pin : null,
+                HostFlowRoutes.pairingGuide(computer), HostFlowRoutes.pairingModel(Build.MODEL), () -> {
+                    if (!currentPairing(generation)) return;
+                    cancelPairing();
+                    callbacks.resumePolling();
+                });
         callbacks.pausePolling();
         LimeLog.info("Pairing started");
         pairingThread = new Thread(() -> HostFlowRoutes.runPairWorker(
-                activity, this, binder, computer, link, pin, oneTimePin, passphrase, generation), "Pairing");
+                activity, this, binder, computer, link, pin, oneTimePin != null, passphrase, generation), "Pairing");
         pairingThread.start();
+    }
+
+    boolean currentPairing(int generation) {
+        return generation == pairingGeneration;
     }
 
     synchronized boolean acceptPairingRequest(int generation, Object request) {
         if (generation != pairingGeneration) return false;
         pairingRequest = request;
         return true;
+    }
+
+    synchronized void clearPairingRequest(int generation, long handle) {
+        if (generation == pairingGeneration && pairingRequest instanceof Long active && active == handle) {
+            pairingRequest = null;
+        }
     }
 
     @VisibleForTesting static boolean refused(int status) { return HostFlowRoutes.refused(status); }
@@ -210,29 +230,35 @@ public final class HostActions {
         return HostFlowRoutes.alreadyPaired(state, link, pinned);
     }
 
-    @VisibleForTesting
     void showPairingResult(int generation, boolean paired, String failure,
-                           ComputerDetails computer, String oneTimePin) {
-        showPairingResult(generation, paired, failure, computer, oneTimePin, false);
-    }
-
-    void showPairingResult(int generation, boolean paired, String failure,
-                           ComputerDetails computer, String oneTimePin, boolean fromLink) {
-        if (generation != pairingGeneration || gone()) return;
+                           ComputerDetails computer, boolean oneTimePin, boolean fromLink) {
+        // Back dismisses the window before Android dispatches its cancel listener. A queued answer
+        // must never navigate from that closed window, nor replace an answer saved during a pause.
+        if (!currentPairing(generation) || gone() || pendingPairingResult != null
+                || (pairingDialog != null && !pairingDialog.isShowing())) return;
         if (!callbacks.isForeground()) {
             pendingPairingResult = () -> showPairingResult(generation, paired, failure, computer, oneTimePin, fromLink);
             return;
         }
+        // Retire this attempt before opening another screen or allowing a retry.
+        pairingGeneration++;
         pairingRequest = null;
         pairingThread = null;
-        if (pairingDialog != null) { pairingDialog.dismiss(); pairingDialog = null; }
+        if (pairingDialog != null) pairingDialog.dismiss();
+        pairingDialog = null;
         LimeLog.info(paired ? "Pairing succeeded" : "Pairing failed");
         if (paired) {
+            String name = computer.displayName();
+            String confirmation = name != null && !name.isEmpty() ? activity.getString(R.string.pair_success_named, name)
+                    : activity.getString(fromLink ? R.string.addpc_qr_paired : R.string.host_details_paired);
+            Toast.makeText(activity, confirmation, Toast.LENGTH_SHORT).show();
             callbacks.onPaired(computer);
         } else {
             callbacks.resumePolling();
+            int failedAttempt = pairingGeneration;
             showPairingFailure(failure, fromLink ? null : () -> {
-                if (oneTimePin == null) pair(computer); else pairWithOneTimePin(computer);
+                if (!currentPairing(failedAttempt) || !callbacks.isForeground()) return;
+                if (oneTimePin) pairWithOneTimePin(computer); else pair(computer);
             });
         }
         LinkGate.release(this, activity);
@@ -333,7 +359,7 @@ public final class HostActions {
     private void startWake(final ComputerDetails computer, HostWaker.Sender sender, Executor io, LongSupplier clock,
                            Runnable askRelay, String noRelay) {
         if (computer.state == ComputerDetails.State.ONLINE) {
-            Toast.makeText(activity, R.string.wol_pc_online, Toast.LENGTH_SHORT).show();
+            // Already online: the PC's card says so; no toast needed.
             return;
         }
         if (!WakeTargets.hasMac(activity, computer)) {
@@ -357,7 +383,7 @@ public final class HostActions {
             @Override public void onOnline() {
                 LimeLog.info("Wake: " + uuid + " answers");
                 callbacks.onWakeEnded(computer);
-                if (!gone()) Toast.makeText(activity, R.string.wol_pc_online, Toast.LENGTH_SHORT).show();
+                // The PC's card goes online by itself; no toast needed.
             }
             @Override public void onTimedOut() {
                 LimeLog.warning("Wake: " + uuid + " did not answer in time");
@@ -387,7 +413,8 @@ public final class HostActions {
         });
         callbacks.onWakeSent(computer);
         waker.start();
-        if (waker.isWaiting()) Toast.makeText(activity, R.string.wol_waking_msg, Toast.LENGTH_LONG).show();
+        // Waking progress is silent: onWakeSent already shows it on the PC's card, and a retry or
+        // relay re-entering here must not toast per cycle. Only the final failure below speaks.
     }
 
     private static String withHint(String message, String hint) {
@@ -480,10 +507,12 @@ public final class HostActions {
     private void showSleepProgress() {
         dismissSleepProgress();
         if (gone()) return;
-        sleepProgress = new NavigationDialogBuilder(activity).setTitle(R.string.host_menu_sleep)
+        AlertDialog dialog = new NavigationDialogBuilder(activity).setTitle(R.string.host_menu_sleep)
                 .setMessage(R.string.host_sleep_asking)
-                .setNegativeButton(android.R.string.cancel, (dialog, which) -> endSleep())
-                .setOnCancelListener(dialog -> endSleep()).show();
+                .setNegativeButton(android.R.string.cancel, (d, which) -> endSleep())
+                .setOnCancelListener(d -> endSleep()).create();
+        sleepProgress = dialog;
+        UiHelper.showDialog(activity, dialog);
     }
 
     void dismissSleepProgress() {
@@ -492,15 +521,17 @@ public final class HostActions {
 
     void showSleepConfirm(final ComputerDetails computer, final Runnable sleep) {
         if (gone()) return;
-        trackDialog(new NavigationDialogBuilder(activity).startOnCancel()
+        AlertDialog dialog = new NavigationDialogBuilder(activity).startOnCancel()
                 .setTitle(activity.getString(R.string.host_sleep_title, computer.displayName()))
                 .setMessage(R.string.host_sleep_message)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.host_menu_sleep, (dialog, which) -> {
+                .setPositiveButton(R.string.host_menu_sleep, (d, which) -> {
                     showSleepProgress();
                     sleep.run();
                 })
-                .show());
+                .create();
+        UiHelper.showDialog(activity, dialog);
+        trackDialog(dialog);
     }
 
     @VisibleForTesting
@@ -540,9 +571,11 @@ public final class HostActions {
         dismissPowerProgress();
         if (gone()) return;
         MaterialAlertDialogBuilder b = new NavigationDialogBuilder(activity).setTitle(title).setMessage(R.string.host_sleep_asking);
-        powerProgress = (spent ? b.setPositiveButton(android.R.string.ok, null)
+        AlertDialog dialog = (spent ? b.setPositiveButton(android.R.string.ok, null)
                 : b.setNegativeButton(android.R.string.cancel, (d, w) -> endPcPower()).setOnCancelListener(d -> endPcPower()))
-                .show();
+                .create();
+        powerProgress = dialog;
+        UiHelper.showDialog(activity, dialog);
     }
 
     void dismissPowerProgress() {
@@ -558,7 +591,7 @@ public final class HostActions {
                 .setPositiveButton(confirm, (shown, which) -> go.run())
                 .create();
         dialog.setOnShowListener(shown -> dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus());
-        dialog.show();
+        UiHelper.showDialog(activity, dialog);
         trackDialog(dialog);
     }
 
@@ -605,8 +638,10 @@ public final class HostActions {
     void showUpdateDialog(String title, String message) {
         dismissUpdateDialog();
         if (gone()) return;
-        updateDialog = new NavigationDialogBuilder(activity).setTitle(title).setMessage(message)
-                .setPositiveButton(android.R.string.ok, null).show();
+        AlertDialog dialog = new NavigationDialogBuilder(activity).setTitle(title).setMessage(message)
+                .setPositiveButton(android.R.string.ok, null).create();
+        updateDialog = dialog;
+        UiHelper.showDialog(activity, dialog);
     }
 
     void dismissUpdateDialog() {
@@ -662,19 +697,21 @@ public final class HostActions {
 
     public void confirmUnpair(final ComputerDetails computer) {
         if (gone()) return;
-        trackDialog(new NavigationDialogBuilder(activity).startOnCancel()
+        AlertDialog dialog = new NavigationDialogBuilder(activity).startOnCancel()
                 .setTitle(activity.getString(R.string.host_unpair_title, computer.displayName()))
                 .setMessage(R.string.host_unpair_message)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.pcview_menu_unpair_pc, (dialog, which) -> unpair(computer))
-                .show());
+                .setPositiveButton(R.string.pcview_menu_unpair_pc, (d, which) -> unpair(computer))
+                .create();
+        UiHelper.showDialog(activity, dialog);
+        trackDialog(dialog);
     }
 
     @VisibleForTesting
     void unpair(final ComputerDetails computer) {
         ComputerManagerService.ComputerManagerBinder binder = binderForOnline(computer, R.string.pcview_menu_unpair_pc, true);
         if (binder == null) return;
-        Toast.makeText(activity, R.string.unpairing, Toast.LENGTH_SHORT).show();
+        // The unpair result (the PC leaving the list, or the failure dialog) is the feedback.
         new Thread(() -> HostFlowRoutes.runUnpairWorker(activity, this, callbacks, binder, computer), "Unpair").start();
     }
 
@@ -692,9 +729,17 @@ public final class HostActions {
     void pinAddress(ComputerDetails computer, ComputerDetails.AddressTuple address) {
         ComputerManagerService.ComputerManagerBinder binder = requireBinder(R.string.host_menu_connection_address);
         if (binder == null) return;
-        binder.pinAddress(computer.uuid, address);
+        if (!binder.pinAddress(computer.uuid, address)) {
+            showError(R.string.host_menu_connection_address,
+                    activity.getString(R.string.host_address_unavailable), null);
+            return;
+        }
         computer.pinnedAddress = address;
-        if (address != null) computer.activeAddress = address;
+        if (address != null && !address.equals(computer.activeAddress)) {
+            computer.activeAddress = address;
+            computer.httpsPort = 0;
+            computer.state = ComputerDetails.State.UNKNOWN;
+        }
     }
 
     @VisibleForTesting
@@ -733,19 +778,26 @@ public final class HostActions {
             builder.setNegativeButton(android.R.string.cancel, null)
                     .setPositiveButton(R.string.pair_try_again, (dialog, which) -> retry.run());
         }
-        keepError(builder.show());
+        AlertDialog shown = builder.create();
+        keepError(shown, false);
+        UiHelper.showDialog(activity, shown, ignored -> { if (errorDialog == shown) errorDialog = null; });
     }
 
     /** A pairing that failed says so where its PIN stood, on the pairing panel. */
     private void showPairingFailure(CharSequence message, Runnable retry) {
         if (gone()) return;
-        keepError(com.limelight.ui.PairingCinemaSheet.showFailure(
-                activity, activity.getString(R.string.pair_pairing_title), message, retry));
+        keepError(PairingCinemaSheet.showFailure(
+                activity, activity.getString(R.string.pair_pairing_title), message, retry), true);
     }
 
-    private void keepError(AlertDialog shown) {
+    private void keepError(AlertDialog shown, boolean attachDismissListener) {
+        if (errorDialog != null && errorDialog != shown && errorDialog.isShowing()) {
+            errorDialog.dismiss();
+        }
         errorDialog = shown;
-        shown.setOnDismissListener(ignored -> { if (errorDialog == shown) errorDialog = null; });
+        if (attachDismissListener && shown != null) {
+            shown.setOnDismissListener(ignored -> { if (errorDialog == shown) errorDialog = null; });
+        }
     }
 
     public boolean isShowingError() { return errorDialog != null && errorDialog.isShowing(); }

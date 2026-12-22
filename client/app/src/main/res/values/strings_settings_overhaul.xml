@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="settings_main_title">Main settings</string>
+    <string name="settings_using_main">Using main settings</string>
+    <string name="settings_scope_game">Changes here apply only to this game.</string>
+    <string name="settings_scope_pc">Changes here apply only to this PC.</string>
+    <string name="settings_from_main">From main settings</string>
+    <string name="settings_show_details">Show details</string>
+    <string name="settings_hide_details">Hide details</string>
+    <string name="settings_essentials">Essentials</string>
+    <string name="settings_blanket_defaults">Blanket defaults</string>
+    <string name="settings_defaults_scope">Applies to every PC and game unless overridden</string>
+    <string name="settings_customize">Customize for one PC or game</string>
+    <string name="settings_only_changes">Only settings you change here override your defaults.</string>
+    <string name="settings_overrides">Overrides &amp; profiles</string>
+    <string name="settings_reset_overrides">Reset overrides</string>
+    <string name="settings_categories">Browse by category</string>
+    <string name="game_uses_defaults">Uses blanket defaults</string>
+    <string name="game_uses_overrides">Custom overrides for this game</string>
+    <string name="game_uses_pc">Uses settings for this PC</string>
+</resources>

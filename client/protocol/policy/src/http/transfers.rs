@@ -8,8 +8,8 @@
 //! move 64 KiB (upload) and 16 KiB (download) pieces and report at 0, at most every 256 KiB and
 //! 100 ms, and at the end.
 
-use super::files_types::{FileError, FileRefusal, TransferCancel, Uploaded};
 use super::Error;
+use super::files_types::{FileError, FileRefusal, TransferCancel, Uploaded};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -471,30 +471,7 @@ impl Transfers {
     }
 }
 
-const RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
-    "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3",
-    "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
-];
-
-/// The host's invisible formatting characters, which it refuses in a name (the zero-width joiner
-/// and non-joiner stay).
-fn format_character(c: char) -> bool {
-    matches!(
-        c,
-        '\u{ad}'
-            | '\u{61c}'
-            | '\u{180e}'
-            | '\u{200b}'
-            | '\u{200e}'
-            | '\u{200f}'
-            | '\u{202a}'..='\u{202e}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{206f}'
-            | '\u{feff}'
-            | '\u{fff9}'..='\u{fffb}'
-    )
-}
+use rubylight_protocol::filename_safety::{is_format_character, is_reserved_stem};
 
 /// The name a local file is sent as: the host refuses a name rather than rewriting it, so the
 /// client makes it one the host takes and shows both when they differ. Characters Windows
@@ -506,7 +483,7 @@ pub fn upload_name(local: &str) -> String {
     let base = local.rsplit(['/', '\\']).next().unwrap_or(local);
     let mut name: String = base
         .chars()
-        .filter(|c| !format_character(*c))
+        .filter(|c| !is_format_character(*c))
         .map(|c| {
             if c.is_control() || matches!(c, ':' | '<' | '>' | '"' | '|' | '?' | '*') {
                 '_'
@@ -520,11 +497,7 @@ pub fn upload_name(local: &str) -> String {
         name = "file".into();
     }
     let prefix_reserved = |n: &mut String| {
-        let stem = n.split('.').next().unwrap_or(n).trim_end_matches(' ');
-        if RESERVED
-            .iter()
-            .any(|device| stem.eq_ignore_ascii_case(device))
-        {
+        if is_reserved_stem(n) {
             n.insert(0, '_');
         }
     };
@@ -582,7 +555,6 @@ pub fn partial_path(dest: &Path) -> PathBuf {
     name.push(".part");
     dest.with_file_name(name)
 }
-
 
 #[cfg(test)]
 mod tests;

@@ -18,6 +18,25 @@ pub(super) enum EncodeStep {
         presented_captured: Instant,
         last_submitted: Option<Instant>,
     },
+    /// The encoder shed this picture without accepting it (AMF queue full):
+    /// `output` holds earlier frames drained during the wait, but this
+    /// picture was not submitted, so it earns no claim or pacing credit.
+    /// The same picture is offered again next period.
+    Shed {
+        output: Vec<butterpollo_win_graphics::encoder::Encoded>,
+        begin: Instant,
+    },
+    /// The encoder deliberately dropped this picture without encoding it
+    /// (PyroWave's frame-budget guard): consumed, never to be offered
+    /// again, so it earns no claim or submitted count but does advance
+    /// pacing like an encoded frame. `output` holds frames drained during
+    /// the call.
+    Dropped {
+        output: Vec<butterpollo_win_graphics::encoder::Encoded>,
+        begin: Instant,
+        fresh: bool,
+        recovering: bool,
+    },
     /// Cursor-only update on a static desktop whose pointer is drawn client-side: out-of-band
     /// cursor state was already noted, so GPU encode and packet transmission were skipped (#195).
     Skipped,
@@ -25,51 +44,124 @@ pub(super) enum EncodeStep {
     Continue,
 }
 
-/// Keeps `s.output` and `timings`'s display name aligned with the live capture source,
-/// including guest streams following an owner monitor switch.
+/// Keeps `s.output`, `s.client_cursor`, and `timings`'s display name aligned with
+/// the live capture source, including followers tracking a shared monitor override.
 pub(super) fn sync_stream_output(
     s: &Session,
     prepared: &crate::display_session::Ready,
     latest: &Source,
     output: &mut String,
 ) {
+    let mut output_changed = false;
     let live = if s.launch.guest().is_some() {
         let live = latest.output();
         if *output != live {
             *output = live.clone();
+            output_changed = true;
         }
         live
     } else {
         let display_target = prepared.display_target().0;
         if *output != display_target {
             *output = display_target;
+            output_changed = true;
         }
         prepared.output()
     };
+    if output_changed {
+        s.client_cursor.follow_output(output);
+    }
     if s.output.read().unwrap().as_str() != live {
         *s.output.write().unwrap() = live;
     }
 }
 
-/// Computes this stream's desired capture cursor policy (`idd_hardware_cursor` separation
-/// and `wgc_cursor_capture` compositing) from its live client-cursor (`0x5540`), Frame Warp
-/// (`0x5543`), and config state (`#262` / `#216`).
-pub(super) fn desired_cursor_policy(s: &Session, config: &Config) -> CursorPolicy {
-    let client_cursor_active = s.client_cursor.active();
-    let frame_warp_active = s.frame_warp.enabled();
-    let idd_hardware_cursor =
-        butterpollo_media_policy::capture_policy::idd_hardware_cursor_for_stream(
-            config::idd_hardware_cursor(config),
-            client_cursor_active,
-            frame_warp_active,
-        );
-    // Trackpad mode (`client_cursor == false`) must keep the OS cursor composited in WGC
-    // even if `wgc_cursor_capture = false`, unless Nucleus explicitly owns cursor hiding.
-    let wgc_cursor_capture =
-        (!client_cursor_active && s.launch.nucleus.is_none()) || config::wgc_cursor_capture(config);
-    CursorPolicy {
-        idd_hardware_cursor,
-        wgc_cursor_capture,
+/// Last evaluated cursor-policy inputs and policy for [`sync_cursor_policy`].
+///
+/// Every input the desired policy reads is keyed: the runtime configuration
+/// revision and the effective `idd_hardware_cursor` / `wgc_cursor_capture`
+/// flags it selects, live client-cursor (`0x5540`) and Frame Warp (`0x5543`)
+/// state, and whether a Nucleus launch owns cursor hiding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CursorPolicyCache {
+    config_revision: u64,
+    config_idd_hardware_cursor: bool,
+    config_wgc_cursor_capture: bool,
+    client_cursor_active: bool,
+    frame_warp_enabled: bool,
+    nucleus_is_none: bool,
+    policy: CursorPolicy,
+}
+
+impl CursorPolicyCache {
+    fn new(s: &Session, config: &Config, config_revision: u64) -> Self {
+        let mut cache = Self {
+            config_revision,
+            config_idd_hardware_cursor: config::idd_hardware_cursor(config),
+            config_wgc_cursor_capture: config::wgc_cursor_capture(config),
+            client_cursor_active: s.client_cursor.active(),
+            frame_warp_enabled: s.frame_warp.enabled(),
+            nucleus_is_none: s.launch.nucleus.is_none(),
+            policy: CursorPolicy {
+                idd_hardware_cursor: false,
+                wgc_cursor_capture: false,
+            },
+        };
+        let policy = cache.desired();
+        cache.policy = policy;
+        cache
+    }
+
+    fn desired(&self) -> CursorPolicy {
+        let idd_hardware_cursor =
+            butterpollo_media_policy::capture_policy::idd_hardware_cursor_for_stream(
+                self.config_idd_hardware_cursor,
+                self.client_cursor_active,
+                self.frame_warp_enabled,
+            );
+        // Trackpad mode (`client_cursor == false`) must keep the OS cursor composited in WGC
+        // even if `wgc_cursor_capture = false`, unless Nucleus explicitly owns cursor hiding.
+        let wgc_cursor_capture =
+            (!self.client_cursor_active && self.nucleus_is_none) || self.config_wgc_cursor_capture;
+        CursorPolicy {
+            idd_hardware_cursor,
+            wgc_cursor_capture,
+        }
+    }
+
+    /// Refreshes the cached inputs and returns the desired policy only when it
+    /// changed, preserving the exact transition pushes `sync_cursor_policy` made.
+    fn refresh(
+        &mut self,
+        s: &Session,
+        config: &Config,
+        config_revision: u64,
+    ) -> Option<CursorPolicy> {
+        let config_changed = self.config_revision != config_revision;
+        if config_changed {
+            self.config_revision = config_revision;
+            self.config_idd_hardware_cursor = config::idd_hardware_cursor(config);
+            self.config_wgc_cursor_capture = config::wgc_cursor_capture(config);
+        }
+        let client_cursor_active = s.client_cursor.active();
+        let frame_warp_enabled = s.frame_warp.enabled();
+        let nucleus_is_none = s.launch.nucleus.is_none();
+        if !config_changed
+            && self.client_cursor_active == client_cursor_active
+            && self.frame_warp_enabled == frame_warp_enabled
+            && self.nucleus_is_none == nucleus_is_none
+        {
+            return None;
+        }
+        self.client_cursor_active = client_cursor_active;
+        self.frame_warp_enabled = frame_warp_enabled;
+        self.nucleus_is_none = nucleus_is_none;
+        let desired = self.desired();
+        if desired == self.policy {
+            return None;
+        }
+        self.policy = desired;
+        Some(desired)
     }
 }
 
@@ -79,13 +171,48 @@ pub(super) fn sync_cursor_policy(
     consumer: &Arc<Consumer>,
     s: &Session,
     config: &Config,
-    last_policy: &mut Option<CursorPolicy>,
+    config_revision: u64,
+    last_policy: &mut Option<CursorPolicyCache>,
 ) {
-    let desired = desired_cursor_policy(s, config);
-    if *last_policy != Some(desired) {
-        latest.update_cursor_policy(consumer, desired);
-        *last_policy = Some(desired);
+    match last_policy {
+        Some(cache) => {
+            if let Some(desired) = cache.refresh(s, config, config_revision) {
+                latest.update_cursor_policy(consumer, desired);
+            }
+        }
+        None => {
+            let cache = CursorPolicyCache::new(s, config, config_revision);
+            latest.update_cursor_policy(consumer, cache.policy);
+            *last_policy = Some(cache);
+        }
     }
+}
+
+/// Lock-free key for caching `apply_frame_cap` across static `fast_repeat` frames.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FrameCapKey {
+    session_ptr: usize,
+    peer: SocketAddr,
+    period: Duration,
+    bitrate: u32,
+    fec_percent: usize,
+    fec_ceiling: usize,
+    packet_size: usize,
+    statistical_fec: bool,
+    fec_gf16: bool,
+    capture_timing: bool,
+    client_wireless: bool,
+    remote_unknown_link: bool,
+    manual_pacing_kbps: i64,
+    client_recv_buf_kib: u32,
+    adaptive_pacing_bps: u64,
+}
+
+const FRAME_CAP_REFRESH: Duration = Duration::from_millis(250);
+
+thread_local! {
+    static FRAME_CAP_CACHE: std::cell::Cell<Option<(FrameCapKey, Instant)>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Configures per-frame encoder state and encodes `image`.
@@ -94,11 +221,12 @@ pub(super) fn encode_frame(
     thread: &SessionThread<'_>,
     c: &Config,
     runtime_config: &Config,
+    runtime_revision: u64,
     prepared: &Arc<crate::display_session::Ready>,
     progress: &crate::stall_watch::Progress,
     latest: &Source,
     capture_wake: &Arc<Consumer>,
-    last_cursor_policy: &mut Option<CursorPolicy>,
+    last_cursor_policy: &mut Option<CursorPolicyCache>,
     active: &mut Encoder,
     stream: &mut butterpollo_media_policy::rtsp::Negotiated,
     resolution_cap: Option<(u32, u32)>,
@@ -130,6 +258,7 @@ pub(super) fn encode_frame(
     first_seen: Option<(usize, Instant, Option<Duration>, Option<Instant>)>,
     raw_image: &Arc<GpuImage>,
     image: &Arc<GpuImage>,
+    desktop_updated: bool,
     last_image: &Option<std::sync::Weak<GpuImage>>,
     pacing: &capture::PacingSnapshot,
     admission_recovering: bool,
@@ -147,7 +276,14 @@ pub(super) fn encode_frame(
     let fresh = last_image
         .as_ref()
         .is_none_or(|previous| !std::ptr::eq(previous.as_ptr(), Arc::as_ptr(raw_image)));
-    let invalidation = s.invalidation.lock().unwrap().take();
+    let invalidation = if s.invalidation_pending.load(Ordering::Acquire) {
+        let mut pending = s.invalidation.lock().unwrap();
+        let taken = pending.take();
+        s.invalidation_pending.store(false, Ordering::Release);
+        taken
+    } else {
+        None
+    };
     if let Some((first, last)) = invalidation {
         // The client's 0x0350 confirmations since the last repair: after recent loss AMF
         // anchors the repair on a reference the client confirmed decoding.
@@ -251,13 +387,18 @@ pub(super) fn encode_frame(
             separated
         };
     let pointer_toggled = leave_pointer_out != *pointer_left_out;
-    *pointer_left_out = leave_pointer_out;
-    s.client_cursor.observe_frame(cursor_gen);
-    sync_cursor_policy(latest, capture_wake, s, runtime_config, last_cursor_policy);
+    sync_cursor_policy(
+        latest,
+        capture_wake,
+        s,
+        runtime_config,
+        runtime_revision,
+        last_cursor_policy,
+    );
     if should_skip_cursor_only_encode(
         fresh,
         has_previous_frame,
-        raw_image.desktop_updated,
+        desktop_updated,
         leave_pointer_out,
         pointer_toggled,
         menu.dirty,
@@ -266,25 +407,9 @@ pub(super) fn encode_frame(
         rebuilt,
         repeat_due,
     ) {
+        // The cursor update went out of band and no video pixels changed.
+        s.client_cursor.observe_frame(cursor_gen);
         return Ok(EncodeStep::Skipped);
-    }
-    // RTX HDR uses its own SDR white and scale; otherwise follow Windows' SDR brightness for HDR
-    // and an HDR desktop (FP16, or PQ that an SDR stream tone-maps). Keep whole-frame
-    // `sdrWhiteScale` steady on `image.gpu.sdr_white_nits()` rather than overriding it from a
-    // transient pointer snapshot, since `sdrWhiteScale` also scales SDR-of-FP16 desktops and
-    // the Couch Menu overlay and would flash when the cursor hides or shows.
-    let wanted_luminance = enhancer.luminance().or_else(|| {
-        (stream.hdr || image.pixel != butterpollo_win_graphics::capture::Pixel::Bgra8)
-            .then(|| (image.gpu.sdr_white_nits(), 1.0))
-    });
-    if let Some((white, scale)) = wanted_luminance
-        && (rebuilt || *applied_luminance != Some((white, scale)))
-    {
-        active.set_luminance(white, scale);
-        *applied_luminance = Some((white, scale));
-    }
-    if menu.dirty || (rebuilt && menu.has_overlay()) {
-        active.set_overlay(menu.for_encoder([stream.width, stream.height]));
     }
     // Frames of a stream that left slice delivery return whole.
     inline_sender.delivery.sync(&s.stats);
@@ -318,51 +443,113 @@ pub(super) fn encode_frame(
             rebuilt,
         );
     }
-    timings.record_claim_age(fresh, image, begin);
-    if rebuilt || Instant::now() >= *metadata_due {
-        let checks_started = Instant::now();
-        let mut display_metadata = image.gpu.hdr_metadata();
-        if let Some(peak) = enhancer.hdr_peak(runtime_config) {
-            // RTX HDR generated this picture at its own peak; the
-            // SDR monitor's peak does not describe it.
-            display_metadata = display_metadata.generated(peak);
-        }
-        frame_checks += checks_started.elapsed();
-        let metadata = m.set_display_hdr_metadata(s, display_metadata);
-        active.set_hdr_metadata(metadata);
-        // A receiver's report (0x5531) arrives after the stream starts.
-        active.set_hdr_target(s.hdr_target_nits());
-        *metadata_due = Instant::now() + Duration::from_secs(1);
-    }
+    timings.record_claim_age(fresh, desktop_updated, image, begin);
+    // A repeat with a new panel, or with the pointer put in or left out, is a new picture;
+    // conversely, a cursor-only static-desktop capture (`!desktop_updated`) whose pointer is
+    // left out of the video is identical to the previous encoded picture.
+    let repeat_picture = is_repeat_picture(
+        fresh,
+        desktop_updated,
+        leave_pointer_out,
+        pointer_toggled,
+        menu.dirty,
+    );
+    // With static resends now running at the client's stream rate, an
+    // unchanged picture reaches this function every period. When nothing that
+    // configures the encoder changed, leave its luminance, overlay and HDR
+    // metadata alone and take the encoder's repeat cache directly. Anything
+    // that may change those state fields (a rebuild, keyframe/recovery,
+    // metadata tick, overlay or pointer transition) takes the full path.
+    // Frame caps and encoder focus still run every frame so FEC/link budget
+    // and `encoder_focus` changes take effect immediately.
+    let now = Instant::now();
+    let fast_repeat = repeat_fast_path(
+        repeat_picture,
+        rebuilt,
+        keyframe,
+        recovering,
+        menu.dirty,
+        pointer_toggled,
+    ) && now < *metadata_due;
     // A client-chosen FEC share moves the encoder's part of the
     // budget at a fence (an IDR or a new encoder) or after a
     // statistical FEC report; a new rate needs no keyframe.
     let bitrate = s.encoder_bitrate(idr || rebuilt);
-    apply_frame_cap(
-        s,
-        inline_sender.pacing_config,
-        active,
+    if !fast_repeat {
+        // RTX HDR uses its own SDR white and scale; otherwise follow Windows' SDR brightness for HDR
+        // and an HDR desktop (FP16, or PQ that an SDR stream tone-maps). Keep whole-frame
+        // `sdrWhiteScale` steady on `image.gpu.sdr_white_nits()` rather than overriding it from a
+        // transient pointer snapshot, since `sdrWhiteScale` also scales SDR-of-FP16 desktops and
+        // the Couch Menu overlay and would flash when the cursor hides or shows.
+        let wanted_luminance = enhancer.luminance().or_else(|| {
+            (stream.hdr || image.pixel != butterpollo_win_graphics::capture::Pixel::Bgra8)
+                .then(|| (image.gpu.sdr_white_nits(), 1.0))
+        });
+        if let Some((white, scale)) = wanted_luminance
+            && (rebuilt || *applied_luminance != Some((white, scale)))
+        {
+            active.set_luminance(white, scale);
+            *applied_luminance = Some((white, scale));
+        }
+        if menu.dirty || (rebuilt && menu.has_overlay()) {
+            active.set_overlay(menu.for_encoder([stream.width, stream.height]));
+        }
+        if rebuilt || now >= *metadata_due {
+            let checks_started = Instant::now();
+            let mut display_metadata = image.gpu.hdr_metadata();
+            if let Some(peak) = enhancer.hdr_peak(runtime_config) {
+                // RTX HDR generated this picture at its own peak; the
+                // SDR monitor's peak does not describe it.
+                display_metadata = display_metadata.generated(peak);
+            }
+            frame_checks += checks_started.elapsed();
+            let metadata = m.set_display_hdr_metadata(s, display_metadata);
+            active.set_hdr_metadata(metadata);
+            // A receiver's report (0x5531) arrives after the stream starts.
+            active.set_hdr_target(s.hdr_target_nits());
+            *metadata_due = now + Duration::from_secs(1);
+        }
+    }
+    let cap_key = FrameCapKey {
+        session_ptr: Arc::as_ptr(s) as usize,
         peer,
         period,
         bitrate,
-        &inline_sender.link_watch,
-        recovery_packetizer,
-        fec_whole,
-        fec_whole_due,
-        &mut frame_checks,
-    );
-    checks.record(frame_checks);
-    // A repeat with a new panel, or with the pointer put in or left out, is a new picture;
-    // conversely, a cursor-only static-desktop capture (`!desktop_updated`) whose pointer is
-    // left out of the video is identical to the previous encoded picture.
-    active.set_repeat(is_repeat_picture(
-        fresh,
-        raw_image.desktop_updated,
-        leave_pointer_out,
-        pointer_toggled,
-        menu.dirty,
-    ));
-    menu.dirty = false;
+        fec_percent: s.fec_percent(),
+        fec_ceiling: s.fec_ceiling(),
+        packet_size: recovery_packetizer.packet_size,
+        statistical_fec: s.statistical_fec(),
+        fec_gf16: s.config.fec_gf16,
+        capture_timing: s.config.capture_timing,
+        client_wireless: s.client_wireless(),
+        remote_unknown_link: s.remote_unknown_link(),
+        manual_pacing_kbps: inline_sender.pacing_config.manual_pacing_kbps,
+        client_recv_buf_kib: s.config.client_recv_buf_kib,
+        adaptive_pacing_bps: s.adaptive_pacing_bps(u64::MAX),
+    };
+    let reuse_frame_cap = fast_repeat
+        && FRAME_CAP_CACHE.with(|cache| {
+            cache.get().is_some_and(|(cached_key, checked_at)| {
+                cached_key == cap_key
+                    && now.saturating_duration_since(checked_at) < FRAME_CAP_REFRESH
+            })
+        });
+    if !reuse_frame_cap {
+        apply_frame_cap(
+            s,
+            inline_sender.pacing_config,
+            active,
+            peer,
+            period,
+            bitrate,
+            &inline_sender.link_watch,
+            recovery_packetizer,
+            fec_whole,
+            fec_whole_due,
+            &mut frame_checks,
+        );
+        FRAME_CAP_CACHE.with(|cache| cache.set(Some((cap_key, now))));
+    }
     // A map that failed on a frame turned focus off in
     // the encoder; keep it off for the stream, loudly.
     if let Some(error) = active.take_focus_failure() {
@@ -379,15 +566,23 @@ pub(super) fn encode_frame(
         focus.failed(&error, &s.encoder_focus_state, &s.launch.warnings);
         active.set_focus(None)?;
     }
+    checks.record(frame_checks);
+    active.set_repeat(repeat_picture);
     let mut modified_image = None;
     let presented_image = if !fresh || leave_pointer_out {
         let copy = modified_image
-            .insert(image.clone_for_encode((!fresh).then(Instant::now), !leave_pointer_out));
+            .insert(image.clone_for_encode((!fresh).then_some(now), !leave_pointer_out));
         &*copy
     } else {
         image.as_ref()
     };
     progress.mark(crate::stall_watch::Phase::Encode);
+    // The stamp advances iff the encoder consumed this picture (encoded,
+    // cache-served, or deliberately dropped: `take_dropped` tells a drop
+    // from an encode). An AMF queue-full shed returns earlier frames'
+    // drained output with the stamp unchanged: refused, retried next
+    // period. See `encode_outcome`.
+    let submitted_before = active.last_submitted();
     let encode_trace_started = trace_send.then(Instant::now);
     let encoded = (|| -> Result<Vec<butterpollo_win_graphics::encoder::Encoded>> {
         #[cfg(debug_assertions)]
@@ -416,14 +611,36 @@ pub(super) fn encode_frame(
         );
     }
     match encoded {
-        Ok(output) => Ok(EncodeStep::Encoded {
-            output: recovery.output(output, Instant::now)?,
-            begin,
-            fresh,
-            recovering,
-            presented_captured: presented_image.captured,
-            last_submitted: active.last_submitted(),
-        }),
+        Ok(output) => {
+            let output = recovery.output(output, Instant::now)?;
+            let last_submitted = active.last_submitted();
+            let dropped = active.take_dropped();
+            let outcome = encode_outcome(submitted_before, last_submitted, dropped);
+            outcome.observe_ui(
+                menu,
+                &s.client_cursor,
+                cursor_gen,
+                pointer_left_out,
+                leave_pointer_out,
+            );
+            match outcome {
+                EncodeOutcome::Dropped => Ok(EncodeStep::Dropped {
+                    output,
+                    begin,
+                    fresh,
+                    recovering,
+                }),
+                EncodeOutcome::Shed => Ok(EncodeStep::Shed { output, begin }),
+                EncodeOutcome::Accepted => Ok(EncodeStep::Encoded {
+                    output,
+                    begin,
+                    fresh,
+                    recovering,
+                    presented_captured: presented_image.captured,
+                    last_submitted,
+                }),
+            }
+        }
         Err(error) => {
             if let Some(loss) = active
                 .device_removed()
@@ -464,6 +681,58 @@ pub(super) fn encode_frame(
             *rebuild_encoder = true;
             Ok(EncodeStep::Continue)
         }
+    }
+}
+
+/// Whether an `encode_gpu` that returned `Ok` consumed this frame (encoded
+/// it or served its repeat cache), from its submission stamp before and
+/// after the call: consumption stamps a new time, a refusal returns the
+/// drained output of earlier frames with the stamp of the last consumed
+/// frame unchanged. A deliberate drop also stamps (consumed, never offered
+/// again) and is told apart by `Encoder::take_dropped`, see `encode_outcome`.
+fn submit_accepted(before: Option<Instant>, after: Option<Instant>) -> bool {
+    after.is_some() && after != before
+}
+
+/// What an `Ok` `encode_gpu` did with this picture. The invariant, shared
+/// with the graphics backends: the submission stamp advances iff the
+/// encoder consumed the picture -- encoded it, served it from its repeat
+/// cache, or deliberately dropped it on a guard (PyroWave's frame budget,
+/// flagged by `take_dropped`). A refusal (AMF's queue-full shed) advances
+/// neither and is retried; a drop is consumed and never re-offered, which
+/// also keeps PyroWave's interval (and so its next budget) advancing at
+/// pacing cadence instead of collapsing on an instant retry.
+enum EncodeOutcome {
+    Accepted,
+    Shed,
+    Dropped,
+}
+impl EncodeOutcome {
+    /// Keep a refused picture's changes pending. On a static desktop these
+    /// flags wake admission before the next idle repeat and force conversion
+    /// of the changed pixels. A deliberate budget drop still consumes its tick.
+    fn observe_ui(
+        &self,
+        menu: &mut crate::couch_menu::VideoOverlay,
+        cursor: &butterpollo_input_policy::client_cursor::ClientCursor,
+        cursor_gen: u64,
+        pointer_left_out: &mut bool,
+        leave_pointer_out: bool,
+    ) {
+        if !matches!(self, Self::Shed) {
+            menu.dirty = false;
+            *pointer_left_out = leave_pointer_out;
+            cursor.observe_frame(cursor_gen);
+        }
+    }
+}
+fn encode_outcome(before: Option<Instant>, after: Option<Instant>, dropped: bool) -> EncodeOutcome {
+    if dropped {
+        EncodeOutcome::Dropped
+    } else if submit_accepted(before, after) {
+        EncodeOutcome::Accepted
+    } else {
+        EncodeOutcome::Shed
     }
 }
 
@@ -537,13 +806,120 @@ const fn is_repeat_picture(
     (!fresh || unchanged_cursor_only) && !menu_dirty && !pointer_toggled
 }
 
+/// Whether an unchanged repeat can skip per-frame encoder configuration
+/// (luminance, overlay and HDR metadata) and use the encoder's repeat cache
+/// directly. Frame caps and encoder focus are still checked on every frame;
+/// any state-changing event takes the full path, and the periodic metadata
+/// refresh is checked separately by the caller.
+const fn repeat_fast_path(
+    repeat_picture: bool,
+    rebuilt: bool,
+    keyframe: bool,
+    recovering: bool,
+    menu_dirty: bool,
+    pointer_toggled: bool,
+) -> bool {
+    repeat_picture && !rebuilt && !keyframe && !recovering && !menu_dirty && !pointer_toggled
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        RFI_CONFIRM_KEYFRAME, arm_confirm_keyframe, can_leave_pointer_out, is_repeat_picture,
-        should_skip_cursor_only_encode,
+        CursorPolicy, CursorPolicyCache, EncodeOutcome, RFI_CONFIRM_KEYFRAME, arm_confirm_keyframe,
+        can_leave_pointer_out, encode_outcome, is_repeat_picture, repeat_fast_path,
+        should_skip_cursor_only_encode, submit_accepted,
     };
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_shed_frame_leaves_the_submission_stamp_unchanged() {
+        let taken = Instant::now();
+        // Accepted: the stamp advanced (or was stamped for the first frame).
+        assert!(submit_accepted(None, Some(taken)));
+        assert!(submit_accepted(
+            Some(taken),
+            Some(taken + Duration::from_millis(16))
+        ));
+        // Shed: `encode_gpu` returned the drained output of earlier frames
+        // as `Ok`, but the stamp still names the last frame actually taken,
+        // so the caller must not count this picture as submitted.
+        assert!(!submit_accepted(Some(taken), Some(taken)));
+        assert!(!submit_accepted(None, None));
+        assert!(!submit_accepted(Some(taken), None));
+    }
+
+    #[test]
+    fn a_shed_picture_preserves_menu_and_cursor_changes_for_the_retry() {
+        use butterpollo_input_policy::client_cursor::{ClientCursor, CursorShapeRequest};
+
+        let mut menu = crate::couch_menu::VideoOverlay::default();
+        menu.dirty = true;
+        let cursor = ClientCursor::default();
+        let enable = CursorShapeRequest {
+            enabled: true,
+            max_edge: 96,
+            want_position: false,
+            want_state: false,
+        };
+        assert_eq!(cursor.on_request(&enable.encode(), true, 1), Some(true));
+        let generation = cursor.toggle_gen();
+        let mut pointer_left_out = false;
+        let stamp = Instant::now();
+        let shed = encode_outcome(Some(stamp), Some(stamp), false);
+        shed.observe_ui(&mut menu, &cursor, generation, &mut pointer_left_out, true);
+        assert!(menu.dirty);
+        assert!(cursor.needs_frame());
+        assert!(!pointer_left_out);
+
+        let retry = encode_outcome(Some(stamp), Some(stamp + Duration::from_millis(8)), false);
+        retry.observe_ui(&mut menu, &cursor, generation, &mut pointer_left_out, true);
+        assert!(!menu.dirty);
+        assert!(!cursor.needs_frame());
+        assert!(pointer_left_out);
+
+        // A toggle during submission still needs a picture of its own.
+        cursor.end(1);
+        retry.observe_ui(&mut menu, &cursor, generation, &mut pointer_left_out, true);
+        assert!(cursor.needs_frame());
+    }
+
+    #[test]
+    fn a_budget_drop_is_dropped_not_shed_and_a_refusal_still_sheds() {
+        let consumed = Instant::now();
+        let later = consumed + Duration::from_millis(16);
+        // PyroWave's budget guard: drained output returned `Ok`, the stamp
+        // advanced (consumed) and the drop flag was taken. It must classify
+        // Dropped -- consumed once, pacing advances -- never Shed, whose
+        // instant retry would reset PyroWave's interval and starve every
+        // following budget.
+        assert!(matches!(
+            encode_outcome(Some(consumed), Some(later), true),
+            EncodeOutcome::Dropped
+        ));
+        assert!(matches!(
+            encode_outcome(None, Some(later), true),
+            EncodeOutcome::Dropped
+        ));
+        // AMF-style refusal: drained output, stamp unchanged, no drop flag.
+        // Still Shed, so the same picture is retried (next period).
+        assert!(matches!(
+            encode_outcome(Some(consumed), Some(consumed), false),
+            EncodeOutcome::Shed
+        ));
+        assert!(matches!(
+            encode_outcome(None, None, false),
+            EncodeOutcome::Shed
+        ));
+        // Encoded / cache-served: stamp advanced, no drop flag.
+        assert!(matches!(
+            encode_outcome(Some(consumed), Some(later), false),
+            EncodeOutcome::Accepted
+        ));
+        assert!(matches!(
+            encode_outcome(None, Some(later), false),
+            EncodeOutcome::Accepted
+        ));
+    }
 
     #[test]
     fn confirm_keyframe_keeps_original_deadline_under_repeated_rfis() {
@@ -587,6 +963,23 @@ mod tests {
         // Toggling client cursor or updating Couch Menu always forces a fresh picture.
         assert!(!is_repeat_picture(true, false, true, true, false));
         assert!(!is_repeat_picture(true, false, true, false, true));
+    }
+
+    #[test]
+    fn repeat_fast_path_only_skips_configuration_for_plain_repeats() {
+        assert!(repeat_fast_path(true, false, false, false, false, false));
+        assert!(!repeat_fast_path(false, false, false, false, false, false));
+        for state in [
+            (true, false, false, false, false),
+            (false, true, false, false, false),
+            (false, false, true, false, false),
+            (false, false, false, true, false),
+            (false, false, false, false, true),
+        ] {
+            assert!(!repeat_fast_path(
+                true, state.0, state.1, state.2, state.3, state.4
+            ));
+        }
     }
 
     #[test]
@@ -637,5 +1030,71 @@ mod tests {
         assert!(!should_skip_cursor_only_encode(
             true, true, false, true, false, false, false, false, true, false
         ));
+    }
+
+    #[test]
+    fn cursor_policy_cache_recomputes_only_when_a_keyed_input_changes() {
+        use crate::state::test_support::Fixture;
+        use butterpollo_config::config::Config;
+        use butterpollo_input_policy::client_cursor::CursorShapeRequest;
+        use butterpollo_media_policy::frame_warp::{FrameWarpRequest, RequestV2};
+        use butterpollo_session::session::Role;
+
+        let fixture = Fixture::new();
+        let session = fixture.session(fixture.client(u32::MAX), Role::Stream);
+        let config = Config::parse("wgc_cursor_capture = false\n").unwrap();
+        let mut cache = CursorPolicyCache::new(&session, &config, 0);
+        assert_eq!(
+            cache.policy,
+            CursorPolicy {
+                idd_hardware_cursor: true,
+                wgc_cursor_capture: true,
+            }
+        );
+        assert_eq!(cache.refresh(&session, &config, 0), None);
+
+        // Live client-cursor state changes the desired WGC compositing policy.
+        let enable = CursorShapeRequest {
+            enabled: true,
+            max_edge: 96,
+            want_position: false,
+            want_state: false,
+        };
+        assert_eq!(
+            session.client_cursor.on_request(&enable.encode(), true, 1),
+            Some(true)
+        );
+        assert_eq!(
+            cache.refresh(&session, &config, 0),
+            Some(CursorPolicy {
+                idd_hardware_cursor: true,
+                wgc_cursor_capture: false,
+            })
+        );
+        assert_eq!(cache.refresh(&session, &config, 0), None);
+
+        // Frame Warp state is keyed even when the policy result stays the same.
+        let request = RequestV2::new(FrameWarpRequest {
+            enabled: true,
+            controller: None,
+            mask_max_width: 0,
+            lens: true,
+        })
+        .encode();
+        assert_eq!(session.frame_warp.on_request(&request), Some(true));
+        assert_eq!(cache.refresh(&session, &config, 0), None);
+        assert!(cache.frame_warp_enabled);
+        assert_eq!(cache.refresh(&session, &config, 0), None);
+
+        // A changed config revision with changed effective flags pushes the transition.
+        let config = Config::parse("wgc_cursor_capture = true\n").unwrap();
+        assert_eq!(
+            cache.refresh(&session, &config, 1),
+            Some(CursorPolicy {
+                idd_hardware_cursor: true,
+                wgc_cursor_capture: true,
+            })
+        );
+        assert_eq!(cache.refresh(&session, &config, 1), None);
     }
 }

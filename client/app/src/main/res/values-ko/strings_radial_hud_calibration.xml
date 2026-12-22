@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="title_gamepad_radial_wheel">Start 길게 눌러 방사형 휠 열기</string>
-    <string name="summary_gamepad_radial_wheel">Start를 길게 눌러 제어 센터, 마우스 모드, 키보드, HUD 전환, 단축키, 마이크/클립 및 취소 가능한 연결 끊기용 8방향 휠을 엽니다. 짧게 누르면 게임에 그대로 전달되며 끄면 지연이 없습니다.</string>
+    <string name="summary_gamepad_radial_wheel">Start를 길게 눌러 제어 센터, 마우스 모드, 키보드, HUD 전환, 스크린샷, 클립 저장, 마이크 음소거 및 취소 가능한 연결 끊기용 8방향 휠을 엽니다. 짧게 누르면 게임에 그대로 전달되며 끄면 지연이 없습니다.</string>
     <string name="radial_wheel_control_center">제어\n센터</string>
     <string name="radial_wheel_mouse">마우스</string>
     <string name="radial_wheel_keyboard">키보드</string>
@@ -48,4 +48,6 @@
     <string name="stick_calibration_reset_done">스틱 보정이 재설정되었습니다</string>
     <string name="stick_calibration_left_stick">왼쪽 스틱</string>
     <string name="stick_calibration_right_stick">오른쪽 스틱</string>
+    <string name="radial_wheel_screenshot">스크린샷</string>
+    <string name="radial_wheel_unavailable">사용 불가</string>
 </resources>

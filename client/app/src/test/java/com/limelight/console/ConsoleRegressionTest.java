@@ -207,4 +207,50 @@ public class ConsoleRegressionTest {
         assertEquals(Collections.singletonList("host-a"), invalidated);
         assertFalse("subsequent call does not re-invalidate once drained", HostFeed.invalidateRecentStreams(recorder));
     }
+
+    @Test
+    public void coverLoadersReleaseDropsHeroCallbacksAndSuppressesPendingDelivery() {
+        CoverLoaders covers = new CoverLoaders(context, "uid", 140);
+        java.util.List<Runnable> queued = new java.util.ArrayList<>();
+        java.util.concurrent.atomic.AtomicInteger delivered = new java.util.concurrent.atomic.AtomicInteger();
+        android.graphics.Bitmap bmp = android.graphics.Bitmap.createBitmap(8, 4, android.graphics.Bitmap.Config.ARGB_8888);
+        java.io.ByteArrayOutputStream png = new java.io.ByteArrayOutputStream();
+        bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, png);
+        covers.heroArt().setTestHooks(queued::add, (host, app) -> png.toByteArray());
+
+        ComputerDetails host = nativeHost("pc", "PC", true);
+        com.limelight.nativeapi.ConsoleSnapshot.Source src = ReflectionHelpers.callConstructor(
+                com.limelight.nativeapi.ConsoleSnapshot.Source.class,
+                ReflectionHelpers.ClassParameter.from(String.class, "pc"),
+                ReflectionHelpers.ClassParameter.from(String.class, "PC"),
+                ReflectionHelpers.ClassParameter.from(int.class, 1),
+                ReflectionHelpers.ClassParameter.from(String.class, "inst"),
+                ReflectionHelpers.ClassParameter.from(String.class, "Game"),
+                ReflectionHelpers.ClassParameter.from(String.class, "g1"),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false),
+                ReflectionHelpers.ClassParameter.from(String.class, "/c"),
+                ReflectionHelpers.ClassParameter.from(String.class, "1"),
+                ReflectionHelpers.ClassParameter.from(Boolean.class, Boolean.TRUE),
+                ReflectionHelpers.ClassParameter.from(String.class, "u1"),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false),
+                ReflectionHelpers.ClassParameter.from(String.class, null),
+                ReflectionHelpers.ClassParameter.from(String.class, null),
+                ReflectionHelpers.ClassParameter.from(String.class, null),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false),
+                ReflectionHelpers.ClassParameter.from(Long.class, null),
+                ReflectionHelpers.ClassParameter.from(Integer.class, null),
+                ReflectionHelpers.ClassParameter.from(Boolean.class, null),
+                ReflectionHelpers.ClassParameter.from(java.util.List.class, Collections.emptyList()),
+                ReflectionHelpers.ClassParameter.from(boolean.class, false),
+                ReflectionHelpers.ClassParameter.from(String.class, "/hero/1"),
+                ReflectionHelpers.ClassParameter.from(String.class, null),
+                ReflectionHelpers.ClassParameter.from(String.class, null));
+        covers.heroArt().load(host, new NvApp("Game", 1, false), src, b -> delivered.incrementAndGet());
+        assertEquals(1, queued.size());
+
+        covers.release();
+        queued.get(0).run();
+        Shadows.shadowOf(android.os.Looper.getMainLooper()).idle();
+        assertEquals("released CoverLoaders must suppress pending hero callbacks", 0, delivered.get());
+    }
 }

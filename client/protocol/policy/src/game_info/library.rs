@@ -1,6 +1,7 @@
 //! The library's filters by genre and by length, from the facts of its games.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use super::cache::Facts;
 
@@ -22,7 +23,12 @@ pub enum Length {
 }
 
 impl Length {
-    pub const ALL: [Length; 4] = [Length::Short, Length::Medium, Length::Long, Length::VeryLong];
+    pub const ALL: [Length; 4] = [
+        Length::Short,
+        Length::Medium,
+        Length::Long,
+        Length::VeryLong,
+    ];
 
     /// The bucket of a time to beat in seconds.
     pub fn of_seconds(seconds: u64) -> Length {
@@ -36,7 +42,11 @@ impl Length {
 
     /// The bucket of a game, None when IGDB has no time for it.
     pub fn of(facts: &Facts) -> Option<Length> {
-        facts.normally.or(facts.hastily).or(facts.completely).map(Length::of_seconds)
+        facts
+            .normally
+            .or(facts.hastily)
+            .or(facts.completely)
+            .map(Length::of_seconds)
     }
 
     /// The stable name both apps store and send: `short`, `medium`, `long`, `very_long`.
@@ -63,7 +73,11 @@ pub fn hours(seconds: Option<u64>) -> Option<String> {
         return Some("0.5".into());
     }
     if halves < 20 {
-        return Some(if halves.is_multiple_of(2) { format!("{}", halves / 2) } else { format!("{}.5", halves / 2) });
+        return Some(if halves.is_multiple_of(2) {
+            format!("{}", halves / 2)
+        } else {
+            format!("{}.5", halves / 2)
+        });
     }
     Some(format!("{}", (seconds + HOUR / 2) / HOUR))
 }
@@ -78,22 +92,28 @@ pub struct Choice<T> {
 /// The genres of `games` (None for a game without facts), most games first, then by name.
 /// Two names that differ only in case are one genre, under the first spelling seen.
 pub fn genres(games: &[Option<&Facts>]) -> Vec<Choice<String>> {
-    let mut found: Vec<Choice<String>> = Vec::new();
-    for facts in games.iter().flatten() {
-        let mut seen: Vec<String> = Vec::new();
+    // The map orders equal counts by folded name. Remember the last game counted
+    // for a genre so repeated tags on one game need no per-game set.
+    let mut counts = BTreeMap::new();
+    for (index, facts) in games.iter().flatten().enumerate() {
         for genre in &facts.genres {
-            let lower = genre.to_lowercase();
-            if seen.contains(&lower) {
-                continue;
-            }
-            seen.push(lower.clone());
-            match found.iter_mut().find(|c| c.value.to_lowercase() == lower) {
-                Some(choice) => choice.count += 1,
-                None => found.push(Choice { value: genre.clone(), count: 1 }),
+            let (choice, last) = counts.entry(genre.to_lowercase()).or_insert_with(|| {
+                (
+                    Choice {
+                        value: genre.clone(),
+                        count: 0,
+                    },
+                    None,
+                )
+            });
+            if *last != Some(index) {
+                choice.count += 1;
+                *last = Some(index);
             }
         }
     }
-    found.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.value.to_lowercase().cmp(&b.value.to_lowercase())));
+    let mut found: Vec<_> = counts.into_values().map(|(choice, _)| choice).collect();
+    found.sort_by_key(|choice| std::cmp::Reverse(choice.count));
     found
 }
 
@@ -102,8 +122,15 @@ pub fn lengths(games: &[Option<&Facts>]) -> Vec<Choice<Length>> {
     Length::ALL
         .into_iter()
         .filter_map(|length| {
-            let count = games.iter().flatten().filter(|f| Length::of(f) == Some(length)).count();
-            (count > 0).then_some(Choice { value: length, count })
+            let count = games
+                .iter()
+                .flatten()
+                .filter(|f| Length::of(f) == Some(length))
+                .count();
+            (count > 0).then_some(Choice {
+                value: length,
+                count,
+            })
         })
         .collect()
 }
@@ -115,7 +142,12 @@ pub fn shows(facts: Option<&Facts>, genre: Option<&str>, length: Option<Length>)
         return true;
     }
     let Some(facts) = facts else { return false };
-    let genre_ok = genre.is_none_or(|g| facts.genres.iter().any(|have| have.to_lowercase() == g.to_lowercase()));
+    let genre_ok = genre.is_none_or(|g| {
+        facts
+            .genres
+            .iter()
+            .any(|have| have.to_lowercase() == g.to_lowercase())
+    });
     let length_ok = length.is_none_or(|l| Length::of(facts) == Some(l));
     genre_ok && length_ok
 }

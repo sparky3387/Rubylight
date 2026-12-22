@@ -691,4 +691,20 @@ impl Input {
             _ => Batch::Stop,
         }
     }
+
+    /// Whether `prior` must remain ordered before `incoming` for the same controller,
+    /// preventing a newer `Controller` update from coalescing across a `ControllerTouch`
+    /// event (such as overtaking a trackpad `MOVE` or `UP`, nightjar#395) or vice versa.
+    pub fn blocks_controller_reorder(prior: &Self, incoming: &Self) -> bool {
+        matches!(
+            (prior, incoming),
+            (
+                Self::ControllerTouch { id: tid, .. },
+                Self::Controller { id: cid, .. }
+            ) | (
+                Self::Controller { id: cid, .. },
+                Self::ControllerTouch { id: tid, .. }
+            ) if u16::from(*tid) == *cid
+        )
+    }
 }

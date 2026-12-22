@@ -1,15 +1,13 @@
 //! Which PyroWave decoder a stream gets and whether PyroWave is offered at all (brief G2).
 //!
-//! `cpu` is the Rust decoder with GPU wavelets in the presenter; `gpu` is the SDK's Vulkan decoder
+//! `cpu` is the Rust decoder with GPU wavelets in the presenter; `gpu` is the SDK's decoder
 //! writing planes the presenter draws. Each mode checks only its own requirements: `cpu` never
 //! loads the SDK's library, and on Windows and Linux `gpu` never falls back to `cpu`, so a missing
 //! piece is reported with its reason instead of being papered over.
 //!
-//! On macOS `gpu` decodes through the Vulkan loader and Mesa's KosmicKrisp driver bundled in
-//! Nightjar.app, which run on Apple silicon with macOS 26 or later only; elsewhere, or when the
-//! driver or the decoder does not start, the stream decodes on the processor and says why
-//! (`mac_choice`). The Mac's default is the processor (`config::PyroWaveDecoder`); `gpu` is a
-//! choice until a Mac measures it.
+//! On macOS the default is CPU. Choosing GPU on Apple silicon uses the SDK's native Metal
+//! decoder in release builds. A Vulkan build uses KosmicKrisp and requires macOS 26 or later.
+//! If the probe fails or the decoder cannot start, the stream uses the CPU and says why.
 
 use crate::config::PyroWaveDecoder;
 
@@ -34,7 +32,10 @@ pub const ICD_NAME: &str = "kosmickrisp_icd.json";
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn bundle_paths(exe: &std::path::Path) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
     let contents = exe.parent()?.parent()?;
-    Some((contents.join("Frameworks").join(LOADER_NAME), contents.join("Resources/vulkan/icd.d").join(ICD_NAME)))
+    Some((
+        contents.join("Frameworks").join(LOADER_NAME),
+        contents.join("Resources/vulkan/icd.d").join(ICD_NAME),
+    ))
 }
 
 /// The first macOS whose Metal 4 KosmicKrisp needs.
@@ -44,7 +45,7 @@ pub const KOSMICKRISP_MACOS: u32 = 26;
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub enum MacChoice {
-    /// The SDK's decoder on the bundled Vulkan driver.
+    /// The SDK's GPU decoder.
     Gpu,
     /// The Rust decoder; with the reason when the setting asked for the GPU.
     Cpu(Option<String>),
@@ -54,12 +55,21 @@ pub enum MacChoice {
 /// setting asks for it and `probe` (the bundled driver and the decoder starting) passes, else the
 /// processor, with the reason the GPU decoder does not run.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-pub fn mac_choice(setting: PyroWaveDecoder, arm64: bool, major: u32, probe: impl FnOnce() -> Result<(), String>) -> MacChoice {
+pub fn mac_choice(
+    setting: PyroWaveDecoder,
+    arm64: bool,
+    major: u32,
+    probe: impl FnOnce() -> Result<(), String>,
+) -> MacChoice {
     match setting {
         PyroWaveDecoder::Cpu => MacChoice::Cpu(None),
-        PyroWaveDecoder::Gpu if !arm64 => MacChoice::Cpu(Some("GPU decoding needs a Mac with Apple silicon".to_owned())),
-        PyroWaveDecoder::Gpu if major < KOSMICKRISP_MACOS => {
-            MacChoice::Cpu(Some(format!("GPU decoding needs macOS {KOSMICKRISP_MACOS} or later, this Mac runs macOS {major}")))
+        PyroWaveDecoder::Gpu if !arm64 => MacChoice::Cpu(Some(
+            "GPU decoding needs a Mac with Apple silicon".to_owned(),
+        )),
+        PyroWaveDecoder::Gpu if !cfg!(pyrowave_metal) && major < KOSMICKRISP_MACOS => {
+            MacChoice::Cpu(Some(format!(
+                "GPU decoding needs macOS {KOSMICKRISP_MACOS} or later, this Mac runs macOS {major}"
+            )))
         }
         PyroWaveDecoder::Gpu => match probe() {
             Ok(()) => MacChoice::Gpu,
@@ -74,20 +84,92 @@ pub fn macos_major() -> u32 {
     let mut buffer = [0u8; 32];
     let mut size = buffer.len();
     // SAFETY: sysctlbyname writes at most `size` bytes into `buffer` and the length into `size`.
-    let result = unsafe { libc::sysctlbyname(c"kern.osproductversion".as_ptr(), buffer.as_mut_ptr().cast(), &mut size, std::ptr::null_mut(), 0) };
+    let result = unsafe {
+        libc::sysctlbyname(
+            c"kern.osproductversion".as_ptr(),
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
     if result != 0 {
         return 0;
     }
-    let text = std::str::from_utf8(&buffer[..size.min(buffer.len())]).unwrap_or("").trim_end_matches('\0');
-    text.split('.').next().and_then(|major| major.parse().ok()).unwrap_or(0)
+    let text = std::str::from_utf8(&buffer[..size.min(buffer.len())])
+        .unwrap_or("")
+        .trim_end_matches('\0');
+    text.split('.')
+        .next()
+        .and_then(|major| major.parse().ok())
+        .unwrap_or(0)
+}
+
+/// Whether the effective CPU is Apple silicon: under Rosetta (`sysctl.proc_translated == 1`)
+/// the compiled arch says x86_64 while the machine is arm64 (`hw.machine`), so the translated
+/// case takes the machine arch; a native x86_64 binary keeps its arch (`translated == false`).
+/// Only called from the macOS-gated `this_mac_arm64`; kept for tests on other platforms.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn effective_arm64(translated: bool, machine_arm64: bool, compiled_arm64: bool) -> bool {
+    if translated {
+        machine_arm64
+    } else {
+        compiled_arm64
+    }
+}
+
+/// This process's effective arm64-ness (see [`effective_arm64`]): Rosetta's translation flag
+/// from `sysctl.proc_translated`, the machine arch from `hw.machine`.
+#[cfg(target_os = "macos")]
+pub fn this_mac_arm64() -> bool {
+    let mut translated = 0i32;
+    let mut size = std::mem::size_of_val(&translated);
+    // SAFETY: sysctlbyname writes one i32 into `translated` and its length into `size`.
+    let t = unsafe {
+        libc::sysctlbyname(
+            c"sysctl.proc_translated".as_ptr(),
+            (&mut translated as *mut i32).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let mut machine = [0u8; 32];
+    let mut msize = machine.len();
+    // SAFETY: sysctlbyname writes at most `msize` bytes into `machine` and the length into `msize`.
+    let m = unsafe {
+        libc::sysctlbyname(
+            c"hw.machine".as_ptr(),
+            machine.as_mut_ptr().cast(),
+            &mut msize,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    let machine_arm64 = m == 0
+        && std::str::from_utf8(&machine[..msize.min(machine.len())])
+            .unwrap_or("")
+            .trim_end_matches('\0')
+            .contains("arm64");
+    effective_arm64(
+        t == 0 && translated == 1,
+        machine_arm64,
+        cfg!(target_arch = "aarch64"),
+    )
 }
 
 /// `mac_choice` for this Mac and `setting`, the probe being `gpu_probe` on the renderer's `device`:
 /// a plane shader that does not build is then the processor's reason, shown as the stream's start
 /// notice, where a probe without the device found out only once the stream asked for a picture.
 #[cfg(target_os = "macos")]
-pub fn this_mac(setting: PyroWaveDecoder, ten_bit: bool, device: *mut std::ffi::c_void) -> MacChoice {
-    mac_choice(setting, cfg!(target_arch = "aarch64"), macos_major(), || gpu_probe(device, ten_bit))
+pub fn this_mac(
+    setting: PyroWaveDecoder,
+    ten_bit: bool,
+    device: *mut std::ffi::c_void,
+) -> MacChoice {
+    mac_choice(setting, this_mac_arm64(), macos_major(), || {
+        gpu_probe(device, ten_bit)
+    })
 }
 
 /// `nightjar --check-pyrowave <report file>`: what a package check needs to know without a window
@@ -96,20 +178,38 @@ pub fn this_mac(setting: PyroWaveDecoder, ten_bit: bool, device: *mut std::ffi::
 /// lines to `report` and returns the exit code: 0 when both pass, 2 when only the probe failed
 /// (no usable GPU, as on a CI runner), 1 when the library did not load.
 pub fn package_check(report: &std::path::Path) -> i32 {
-    let dir = super::pyrowave_sdk::dll_path().and_then(|dll| dll.parent().map(std::path::Path::to_path_buf)).unwrap_or_default();
+    #[cfg(not(pyrowave_metal))]
+    let dir = super::pyrowave_sdk::dll_path()
+        .and_then(|dll| dll.parent().map(std::path::Path::to_path_buf))
+        .unwrap_or_default();
     #[cfg(target_os = "macos")]
     {
-        let arm64 = cfg!(target_arch = "aarch64");
+        let arm64 = this_mac_arm64();
         let major = macos_major();
-        eprintln!("nightjar: macOS {major}, {}", if arm64 { "Apple silicon" } else { "Intel" });
+        eprintln!(
+            "nightjar: macOS {major}, {}",
+            if arm64 { "Apple silicon" } else { "Intel" }
+        );
     }
+    #[cfg(pyrowave_metal)]
+    {
+        eprintln!("nightjar: PyroWave Metal decoder linked into the app");
+        package_result(Ok(()), report)
+    }
+    #[cfg(not(pyrowave_metal))]
     package_check_at(&dir, report)
 }
 
 /// `package_check` looking for the library in `dir` (the executable's folder in the real check;
 /// the probe, which only runs once the library loaded, always uses the executable's folder).
+#[cfg(any(not(pyrowave_metal), test))]
 fn package_check_at(dir: &std::path::Path, report: &std::path::Path) -> i32 {
-    let load = super::pyrowave_sdk::Api::load_from(&dir.join(super::pyrowave_sdk::DLL_NAME)).map(drop);
+    let load =
+        super::pyrowave_sdk::Api::load_from(&dir.join(super::pyrowave_sdk::DLL_NAME)).map(drop);
+    package_result(load, report)
+}
+
+fn package_result(load: Result<(), String>, report: &std::path::Path) -> i32 {
     let probe = match &load {
         Ok(()) => {
             #[cfg(windows)]
@@ -117,17 +217,32 @@ fn package_check_at(dir: &std::path::Path, report: &std::path::Path) -> i32 {
             #[cfg(target_os = "linux")]
             let result = super::pyrowave_sdk::probe(false);
             #[cfg(target_os = "macos")]
-            let result = match mac_choice(PyroWaveDecoder::Gpu, cfg!(target_arch = "aarch64"), macos_major(), || super::pyrowave_sdk::probe(false)) {
+            let result = match mac_choice(
+                PyroWaveDecoder::Gpu,
+                this_mac_arm64(),
+                macos_major(),
+                || mac_decoder_probe(false),
+            ) {
                 MacChoice::Gpu => Ok(()),
-                MacChoice::Cpu(reason) => Err(format!("the processor decodes: {}", reason.unwrap_or_default())),
+                MacChoice::Cpu(reason) => Err(format!(
+                    "the processor decodes: {}",
+                    reason.unwrap_or_default()
+                )),
             };
-            #[cfg(target_os = "ios")]
+            #[cfg(any(target_os = "ios", target_os = "tvos"))]
             let result: Result<(), String> = Err("PyroWave GPU SDK is unavailable on iOS".into());
             result
         }
         Err(_) => Err("skipped: the library did not load".to_owned()),
     };
-    let line = |name: &str, result: &Result<(), String>| format!("{name}: {}\n", result.as_ref().map_or_else(|e| e.replace('\n', " "), |()| "ok".to_owned()));
+    let line = |name: &str, result: &Result<(), String>| {
+        format!(
+            "{name}: {}\n",
+            result
+                .as_ref()
+                .map_or_else(|e| e.replace('\n', " "), |()| "ok".to_owned())
+        )
+    };
     let text = format!("{}{}", line("load", &load), line("probe", &probe));
     if let Err(e) = std::fs::write(report, &text) {
         eprintln!("nightjar: cannot write {}: {e}", report.display());
@@ -146,8 +261,9 @@ fn package_check_at(dir: &std::path::Path, report: &std::path::Path) -> i32 {
 pub fn gpu_probe(device: *mut std::ffi::c_void, ten_bit: bool) -> Result<(), String> {
     use windows::core::Interface;
     // SAFETY: A live device pointer from the renderer, only borrowed for the probe.
-    let device = unsafe { windows::Win32::Graphics::Direct3D11::ID3D11Device::from_raw_borrowed(&device) }
-        .ok_or("PyroWave GPU decoding needs the Direct3D 11 renderer")?;
+    let device =
+        unsafe { windows::Win32::Graphics::Direct3D11::ID3D11Device::from_raw_borrowed(&device) }
+            .ok_or("PyroWave GPU decoding needs the Direct3D 11 renderer")?;
     super::pyrowave_sdk::probe(Some(device), ten_bit)?;
     super::d3d11::PlanesPass::compiles()
 }
@@ -164,26 +280,39 @@ pub fn gpu_probe(device: *mut std::ffi::c_void, ten_bit: bool) -> Result<(), Str
     unsafe { super::planes_gpu::PlanesPass::compiles(device.cast(), ten_bit) }
 }
 
-/// Settings probe on Linux when `Renderer::Auto` is active on an OpenGL launcher: probes
-/// `pyrowave_sdk::probe` directly so PyroWave stays visible in Settings → Video codec, deferring
-/// `PlanesPass::compiles` until `switch_for_stream` creates the SDL GPU renderer.
-#[cfg(target_os = "linux")]
+/// With Auto, the launcher can check the decoder before `switch_for_stream` creates
+/// the GPU renderer. The stream checks its plane shader on the actual device.
+#[cfg(any(target_os = "linux", pyrowave_metal))]
 fn gpu_probe_deferred(device: *mut std::ffi::c_void, ten_bit: bool) -> Result<(), String> {
     if device.is_null() {
+        #[cfg(target_os = "linux")]
         return super::pyrowave_sdk::probe(ten_bit);
+        #[cfg(pyrowave_metal)]
+        return mac_decoder_probe(ten_bit);
     }
     gpu_probe(device, ten_bit)
 }
 
-/// The `gpu` mode's requirements on a Mac: the bundled Vulkan driver, a device of the decoder's own
-/// on it and the SDK decoder there (`pyrowave_sdk::probe`); the planes the decoder reads back are
-/// drawn with the Metal plane shader the processor's software pictures use already, which is built
-/// here whenever the caller has the renderer's device.
+/// The package check runs before a renderer exists.
+#[cfg(target_os = "macos")]
+fn mac_decoder_probe(ten_bit: bool) -> Result<(), String> {
+    #[cfg(pyrowave_metal)]
+    {
+        let _ = ten_bit;
+        super::pyrowave_sdk::metal::probe()
+    }
+    #[cfg(not(pyrowave_metal))]
+    super::pyrowave_sdk::probe(ten_bit)
+}
+
+/// Check the decoder and the Metal plane shader that draws its pictures.
 #[cfg(target_os = "macos")]
 pub fn gpu_probe(device: *mut std::ffi::c_void, ten_bit: bool) -> Result<(), String> {
-    super::pyrowave_sdk::probe(ten_bit)?;
+    if cfg!(pyrowave_metal) && device.is_null() {
+        return Err("PyroWave GPU decoding needs the Metal GPU renderer".to_owned());
+    }
+    mac_decoder_probe(ten_bit)?;
     if device.is_null() {
-        // `this_mac` checks before a renderer exists; the launch's own probe passes the device.
         return Ok(());
     }
     // SAFETY: A live device pointer from the renderer; shader creation is thread-safe in SDL.
@@ -191,9 +320,12 @@ pub fn gpu_probe(device: *mut std::ffi::c_void, ten_bit: bool) -> Result<(), Str
 }
 
 /// On iOS, PyroWave runs on the Rust CPU decoder + Metal GPU wavelet pass (no Vulkan SDK).
-#[cfg(target_os = "ios")]
+#[cfg(any(target_os = "ios", target_os = "tvos"))]
 pub fn gpu_probe(_device: *mut std::ffi::c_void, _ten_bit: bool) -> Result<(), String> {
-    Err("PyroWave GPU decoding is unavailable on iOS; CPU decode with Metal GPU wavelets is used.".into())
+    Err(
+        "PyroWave GPU decoding is unavailable on iOS; CPU decode with Metal GPU wavelets is used."
+            .into(),
+    )
 }
 
 type ProbeEntry = ((bool, bool), Option<Result<(), String>>);
@@ -209,14 +341,17 @@ struct Probes {
 type ProbeState = std::sync::Mutex<Probes>;
 
 fn settings_probe_state() -> &'static ProbeState {
-    static STATE: ProbeState = std::sync::Mutex::new(Probes { results: Vec::new(), running: Vec::new() });
+    static STATE: ProbeState = std::sync::Mutex::new(Probes {
+        results: Vec::new(),
+        running: Vec::new(),
+    });
     &STATE
 }
 
 /// Whether a settings probe on a null device should defer `PlanesPass::compiles` until
-/// `switch_for_stream` switches Linux's OpenGL launcher to the SDL GPU renderer.
+/// `switch_for_stream` switches the OpenGL or Metal launcher to the SDL GPU renderer.
 pub fn defer_gpu_probe(device: *mut std::ffi::c_void, auto_renderer: bool) -> bool {
-    cfg!(target_os = "linux") && auto_renderer && device.is_null()
+    cfg!(any(target_os = "linux", pyrowave_metal)) && auto_renderer && device.is_null()
 }
 
 /// `gpu_probe` for settings screens, on the renderer's device (so its adapter's LUID) and the plane
@@ -228,30 +363,46 @@ pub fn settings_probe(device: *mut std::ffi::c_void, ten_bit: bool) -> Option<Re
     settings_probe_with_auto(device, ten_bit, false)
 }
 
-/// [`settings_probe`] with `auto_renderer`: when `true` on Linux and `device` is null (OpenGL
-/// launcher with `Renderer::Auto`), probes `pyrowave_sdk::probe(ten_bit)` directly and defers the
-/// plane-shader compile check until `switch_for_stream` creates the GPU renderer.
+/// [`settings_probe`] with the launcher's renderer choice. Keep a deferred result
+/// separate from the check that requires a live GPU device.
 pub fn settings_probe_with_auto(
     device: *mut std::ffi::c_void,
     ten_bit: bool,
     auto_renderer: bool,
 ) -> Option<Result<(), String>> {
     let deferred = defer_gpu_probe(device, auto_renderer);
-    #[cfg(target_os = "linux")]
-    let probe: fn(*mut std::ffi::c_void, bool) -> Result<(), String> =
-        if deferred { gpu_probe_deferred } else { gpu_probe };
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(any(target_os = "linux", pyrowave_metal))]
+    let probe: fn(*mut std::ffi::c_void, bool) -> Result<(), String> = if deferred {
+        gpu_probe_deferred
+    } else {
+        gpu_probe
+    };
+    #[cfg(not(any(target_os = "linux", pyrowave_metal)))]
     let probe: fn(*mut std::ffi::c_void, bool) -> Result<(), String> = gpu_probe;
     // Hold a reference on the D3D11 device for the probe thread's lifetime on Windows so a
     // driver reset or renderer remake cannot free it underneath the probe.
     let hold = crate::media::DeviceRef::of_device(device);
-    probe_in(settings_probe_state(), device, hold, (ten_bit, deferred), probe)
+    probe_in(
+        settings_probe_state(),
+        device,
+        hold,
+        (ten_bit, deferred),
+        probe,
+    )
 }
 
 /// Before the renderer goes (Linux's switch to the GPU renderer or back): waits for a probe still
 /// on its device, and forgets what the probes found on it, so the new device is probed again.
 pub fn settings_probe_reset() {
     reset_in(settings_probe_state());
+}
+
+/// Bounded variant of [`settings_probe_reset`] for app shutdown: waits until `deadline` for any
+/// running PyroWave settings probe to finish borrowing the renderer's GPU device. Returns `true`
+/// once every running probe has been joined (and clears cached results), or `false` if a probe is
+/// still running past `deadline`, re-parking its handle so shutdown preserves the renderer/device.
+pub fn settings_probe_finish_until(deadline: std::time::Instant) -> bool {
+    finish_until_in(settings_probe_state(), deadline)
 }
 
 fn probe_in(
@@ -267,14 +418,15 @@ fn probe_in(
     // SAFETY: D3D11 devices are free-threaded and `hold` (`DeviceRef`) keeps the COM reference
     // alive for the probe thread's entire run.
     unsafe impl Send for Raw {}
+    // Linux (Vulkan) and macOS/iOS (Metal) share SDL_GPUDevice for the off-thread shader probe.
     #[cfg(unix)]
     // SAFETY: The pointer is the renderer's SDL_GPUDevice, which outlives the probe thread (a new
     // renderer joins it first, `settings_probe_reset`), and the probe thread only borrows it to
     // create (and release) a shader module through `SDL_CreateGPUShader`. That relies on SDL's rule
     // that GPU device-level calls other than the ones on a command buffer may be made from any
-    // thread, and on the Vulkan backend guarding its own bookkeeping for them (shader creation
-    // touches no state the render thread's command buffers use). Nothing else of the device is
-    // used from the probe thread.
+    // thread: Vulkan guards its own device bookkeeping, and Metal's `MTLDevice` shader/library
+    // creation is thread-safe (shader creation touches no state the render thread's command
+    // buffers use). Nothing else of the device is used from the probe thread.
     unsafe impl Send for Raw {}
     let mut probes = state.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, done)) = probes.results.iter().find(|(k, _)| *k == key) {
@@ -282,13 +434,17 @@ fn probe_in(
     }
     probes.results.push((key, None));
     let device = Raw(device);
-    match std::thread::Builder::new().name("pyrowave-probe".into()).spawn(move || {
-        let _hold = hold;
-        let device = device;
-        let result = probe(device.0, ten_bit);
-        let mut probes = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = probes.results.iter_mut().find(|(k, _)| *k == key) { entry.1 = Some(result); }
-    }) {
+    match std::thread::Builder::new()
+        .name("pyrowave-probe".into())
+        .spawn(move || {
+            let _hold = hold;
+            let device = device;
+            let result = probe(device.0, ten_bit);
+            let mut probes = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = probes.results.iter_mut().find(|(k, _)| *k == key) {
+                entry.1 = Some(result);
+            }
+        }) {
         Ok(thread) => {
             probes.running.retain(|running| !running.is_finished());
             probes.running.push(thread);
@@ -312,14 +468,51 @@ fn reset_in(state: &'static ProbeState) {
             eprintln!("nightjar: the PyroWave settings probe panicked");
         }
     }
-    state.lock().unwrap_or_else(|e| e.into_inner()).results.clear();
+    state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .results
+        .clear();
+}
+
+fn finish_until_in(state: &'static ProbeState, deadline: std::time::Instant) -> bool {
+    // Wait unlocked: a probe that ends takes the lock to leave its result.
+    let running = std::mem::take(&mut state.lock().unwrap_or_else(|e| e.into_inner()).running);
+    let mut still_running = Vec::new();
+    for thread in running {
+        while !thread.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        if thread.is_finished() {
+            if thread.join().is_err() {
+                eprintln!("nightjar: the PyroWave settings probe panicked");
+            }
+        } else {
+            still_running.push(thread);
+        }
+    }
+    let mut probes = state.lock().unwrap_or_else(|e| e.into_inner());
+    let all_stopped = still_running.is_empty() && probes.running.is_empty();
+    probes.running.extend(still_running);
+    if all_stopped {
+        probes.results.clear();
+    }
+    all_stopped
 }
 
 /// Whether `settings_probe` has been asked for `ten_bit` yet (tests: settings views that do not
 /// need the probe must not start it).
 #[cfg(test)]
 pub fn settings_probe_started(ten_bit: bool) -> bool {
-    settings_probe_state().lock().unwrap_or_else(|e| e.into_inner()).results.iter().any(|((k, _), _)| *k == ten_bit)
+    settings_probe_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .results
+        .iter()
+        .any(|((k, _), _)| *k == ten_bit)
 }
 
 #[cfg(test)]
@@ -331,60 +524,195 @@ mod tests {
     /// kept for the new one.
     #[test]
     fn a_new_renderer_waits_for_the_probe_and_probes_its_device_again() {
-        static STATE: ProbeState = std::sync::Mutex::new(Probes { results: Vec::new(), running: Vec::new() });
+        static STATE: ProbeState = std::sync::Mutex::new(Probes {
+            results: Vec::new(),
+            running: Vec::new(),
+        });
         static DEVICES: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
         fn slow(device: *mut std::ffi::c_void, _: bool) -> Result<(), String> {
             std::thread::sleep(std::time::Duration::from_millis(50));
             DEVICES.lock().unwrap().push(device as usize);
-            if device.is_null() { Err("needs the SDL GPU renderer".into()) } else { Ok(()) }
+            if device.is_null() {
+                Err("needs the SDL GPU renderer".into())
+            } else {
+                Ok(())
+            }
         }
         let opengl = std::ptr::null_mut();
-        assert_eq!(probe_in(&STATE, opengl, crate::media::DeviceRef::default(), (false, false), slow), None, "it runs on its own thread");
+        assert_eq!(
+            probe_in(
+                &STATE,
+                opengl,
+                crate::media::DeviceRef::default(),
+                (false, false),
+                slow
+            ),
+            None,
+            "it runs on its own thread"
+        );
         reset_in(&STATE);
         assert_eq!(*DEVICES.lock().unwrap(), [0], "the reset waited for it");
-        assert!(STATE.lock().unwrap().results.is_empty(), "and forgot what it found");
+        assert!(
+            STATE.lock().unwrap().results.is_empty(),
+            "and forgot what it found"
+        );
         let gpu = 0x60 as *mut std::ffi::c_void;
-        assert_eq!(probe_in(&STATE, gpu, crate::media::DeviceRef::default(), (false, false), slow), None, "probed again, on the new device");
+        assert_eq!(
+            probe_in(
+                &STATE,
+                gpu,
+                crate::media::DeviceRef::default(),
+                (false, false),
+                slow
+            ),
+            None,
+            "probed again, on the new device"
+        );
         reset_in(&STATE);
         assert_eq!(*DEVICES.lock().unwrap(), [0, 0x60]);
-        assert_eq!(probe_in(&STATE, gpu, crate::media::DeviceRef::default(), (false, false), slow), None);
+        assert_eq!(
+            probe_in(
+                &STATE,
+                gpu,
+                crate::media::DeviceRef::default(),
+                (false, false),
+                slow
+            ),
+            None
+        );
         while STATE.lock().unwrap().results[0].1.is_none() {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert_eq!(probe_in(&STATE, gpu, crate::media::DeviceRef::default(), (false, false), slow), Some(Ok(())), "kept until the renderer changes");
+        assert_eq!(
+            probe_in(
+                &STATE,
+                gpu,
+                crate::media::DeviceRef::default(),
+                (false, false),
+                slow
+            ),
+            Some(Ok(())),
+            "kept until the renderer changes"
+        );
         reset_in(&STATE);
     }
 
     #[test]
+    fn finish_until_preserves_running_probe_past_deadline_and_joins_when_done() {
+        static STATE: ProbeState = std::sync::Mutex::new(Probes {
+            results: Vec::new(),
+            running: Vec::new(),
+        });
+        static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        fn gated(_device: *mut std::ffi::c_void, _: bool) -> Result<(), String> {
+            while !RELEASE.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Ok(())
+        }
+        assert_eq!(
+            probe_in(
+                &STATE,
+                std::ptr::null_mut(),
+                crate::media::DeviceRef::default(),
+                (false, false),
+                gated
+            ),
+            None
+        );
+        // Immediate deadline expires while the probe is still running and keeps the handle parked.
+        assert!(!finish_until_in(&STATE, std::time::Instant::now()));
+        assert_eq!(STATE.lock().unwrap().running.len(), 1);
+        RELEASE.store(true, std::sync::atomic::Ordering::Release);
+        assert!(finish_until_in(
+            &STATE,
+            std::time::Instant::now() + std::time::Duration::from_secs(2)
+        ));
+        assert!(STATE.lock().unwrap().running.is_empty());
+        assert!(STATE.lock().unwrap().results.is_empty());
+    }
+
+    #[test]
     fn deferred_and_strict_null_device_probes_do_not_poison_each_other() {
-        static STATE: ProbeState = std::sync::Mutex::new(Probes { results: Vec::new(), running: Vec::new() });
+        static STATE: ProbeState = std::sync::Mutex::new(Probes {
+            results: Vec::new(),
+            running: Vec::new(),
+        });
         fn strict_null(device: *mut std::ffi::c_void, _: bool) -> Result<(), String> {
-            if device.is_null() { Err("PyroWave GPU decoding needs the SDL GPU renderer".into()) } else { Ok(()) }
+            if device.is_null() {
+                Err("PyroWave GPU decoding needs the SDL GPU renderer".into())
+            } else {
+                Ok(())
+            }
         }
         fn deferred_null(_: *mut std::ffi::c_void, _: bool) -> Result<(), String> {
             Ok(())
         }
         assert_eq!(
             defer_gpu_probe(std::ptr::null_mut(), true),
-            cfg!(target_os = "linux"),
-            "only Linux OpenGL launcher with Renderer::Auto defers shader compilation"
+            cfg!(any(target_os = "linux", pyrowave_metal)),
+            "Auto defers the plane shader until the GPU renderer exists"
         );
         assert!(!defer_gpu_probe(std::ptr::null_mut(), false));
         assert!(!defer_gpu_probe(0x60 as *mut std::ffi::c_void, true));
 
         // Strict OpenGL failure under (false, false) must not cache-hit when Auto probes under (false, true).
-        let _ = probe_in(&STATE, std::ptr::null_mut(), crate::media::DeviceRef::default(), (false, false), strict_null);
-        while STATE.lock().unwrap().results.iter().find(|(k, _)| *k == (false, false)).and_then(|e| e.1.as_ref()).is_none() {
+        let _ = probe_in(
+            &STATE,
+            std::ptr::null_mut(),
+            crate::media::DeviceRef::default(),
+            (false, false),
+            strict_null,
+        );
+        while STATE
+            .lock()
+            .unwrap()
+            .results
+            .iter()
+            .find(|(k, _)| *k == (false, false))
+            .and_then(|e| e.1.as_ref())
+            .is_none()
+        {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        assert!(probe_in(&STATE, std::ptr::null_mut(), crate::media::DeviceRef::default(), (false, false), strict_null).unwrap().is_err());
+        assert!(
+            probe_in(
+                &STATE,
+                std::ptr::null_mut(),
+                crate::media::DeviceRef::default(),
+                (false, false),
+                strict_null
+            )
+            .unwrap()
+            .is_err()
+        );
 
-        let _ = probe_in(&STATE, std::ptr::null_mut(), crate::media::DeviceRef::default(), (false, true), deferred_null);
-        while STATE.lock().unwrap().results.iter().find(|(k, _)| *k == (false, true)).and_then(|e| e.1.as_ref()).is_none() {
+        let _ = probe_in(
+            &STATE,
+            std::ptr::null_mut(),
+            crate::media::DeviceRef::default(),
+            (false, true),
+            deferred_null,
+        );
+        while STATE
+            .lock()
+            .unwrap()
+            .results
+            .iter()
+            .find(|(k, _)| *k == (false, true))
+            .and_then(|e| e.1.as_ref())
+            .is_none()
+        {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(
-            probe_in(&STATE, std::ptr::null_mut(), crate::media::DeviceRef::default(), (false, true), deferred_null),
+            probe_in(
+                &STATE,
+                std::ptr::null_mut(),
+                crate::media::DeviceRef::default(),
+                (false, true),
+                deferred_null
+            ),
             Some(Ok(()))
         );
         reset_in(&STATE);
@@ -393,12 +721,17 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_probe_holds_d3d11_device_alive_past_callers_release() {
-        use windows::core::Interface;
         use windows::Win32::Foundation::HMODULE;
         use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0};
-        use windows::Win32::Graphics::Direct3D11::{D3D11CreateDevice, ID3D11Device, D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CREATE_DEVICE_FLAG, D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+        };
+        use windows::core::Interface;
 
-        static STATE: ProbeState = std::sync::Mutex::new(Probes { results: Vec::new(), running: Vec::new() });
+        static STATE: ProbeState = std::sync::Mutex::new(Probes {
+            results: Vec::new(),
+            running: Vec::new(),
+        });
         static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -419,14 +752,25 @@ mod tests {
         let mut device = None;
         unsafe {
             D3D11CreateDevice(
-                None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_FLAG(0),
-                Some(&[D3D_FEATURE_LEVEL_11_0]), D3D11_SDK_VERSION, Some(&mut device), None, None,
-            ).unwrap();
+                None,
+                D3D_DRIVER_TYPE_WARP,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_FLAG(0),
+                Some(&[D3D_FEATURE_LEVEL_11_0]),
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .unwrap();
         }
         let device = device.unwrap();
         let raw = device.as_raw();
         let hold = crate::media::DeviceRef::of_device(raw);
-        assert_eq!(probe_in(&STATE, raw, hold, (false, false), hold_and_check), None);
+        assert_eq!(
+            probe_in(&STATE, raw, hold, (false, false), hold_and_check),
+            None
+        );
         while !STARTED.load(std::sync::atomic::Ordering::Acquire) {
             std::thread::sleep(std::time::Duration::from_millis(2));
         }
@@ -438,17 +782,36 @@ mod tests {
 
     #[test]
     fn cpu_mode_checks_only_the_cpu_decoder() {
-        let ok = availability(PyroWaveDecoder::Cpu, || Ok(()), || panic!("the GPU probe must not run in cpu mode"));
+        let ok = availability(
+            PyroWaveDecoder::Cpu,
+            || Ok(()),
+            || panic!("the GPU probe must not run in cpu mode"),
+        );
         assert_eq!(ok, Ok(()));
-        let failed = availability(PyroWaveDecoder::Cpu, || Err("no wavelet shaders".into()), || panic!("not in cpu mode"));
+        let failed = availability(
+            PyroWaveDecoder::Cpu,
+            || Err("no wavelet shaders".into()),
+            || panic!("not in cpu mode"),
+        );
         assert_eq!(failed, Err("no wavelet shaders".to_owned()));
     }
 
     #[test]
     fn gpu_mode_with_a_failing_probe_offers_no_pyrowave_and_does_not_fall_back() {
-        let result = availability(PyroWaveDecoder::Gpu, || panic!("gpu mode never falls back to the CPU decoder"), || Err("no Vulkan device for this adapter".into()));
+        let result = availability(
+            PyroWaveDecoder::Gpu,
+            || panic!("gpu mode never falls back to the CPU decoder"),
+            || Err("no Vulkan device for this adapter".into()),
+        );
         assert_eq!(result, Err("no Vulkan device for this adapter".to_owned()));
-        assert_eq!(availability(PyroWaveDecoder::Gpu, || panic!("not in gpu mode"), || Ok(())), Ok(()));
+        assert_eq!(
+            availability(
+                PyroWaveDecoder::Gpu,
+                || panic!("not in gpu mode"),
+                || Ok(())
+            ),
+            Ok(())
+        );
     }
 
     #[test]
@@ -465,18 +828,28 @@ mod tests {
         assert!(done.clone().is_err());
         if cfg!(windows) {
             assert!(done.clone().unwrap_err().contains("Direct3D 11 renderer"));
+        } else if cfg!(pyrowave_metal) {
+            assert!(done.clone().unwrap_err().contains("Metal GPU renderer"));
         } else if cfg!(target_os = "linux") {
             assert!(done.clone().unwrap_err().contains("SDL GPU renderer"));
         }
         assert!(settings_probe_started(false));
-        assert_eq!(settings_probe(std::ptr::null_mut(), false), Some(done), "remembered");
+        assert_eq!(
+            settings_probe(std::ptr::null_mut(), false),
+            Some(done),
+            "remembered"
+        );
     }
 
     #[cfg(windows)]
     #[test]
     fn cpu_mode_never_loads_the_sdk_dll() {
         let loads = super::super::pyrowave_sdk::Api::shared_loads();
-        let _ = availability(PyroWaveDecoder::Cpu, || Ok(()), || super::super::pyrowave_sdk::probe(None, false));
+        let _ = availability(
+            PyroWaveDecoder::Cpu,
+            || Ok(()),
+            || super::super::pyrowave_sdk::probe(None, false),
+        );
         assert_eq!(super::super::pyrowave_sdk::Api::shared_loads(), loads);
     }
 
@@ -484,7 +857,11 @@ mod tests {
     #[test]
     fn cpu_mode_never_loads_the_sdk_library() {
         let loads = super::super::pyrowave_sdk::Api::shared_loads();
-        let _ = availability(PyroWaveDecoder::Cpu, || Ok(()), || super::super::pyrowave_sdk::probe(false));
+        let _ = availability(
+            PyroWaveDecoder::Cpu,
+            || Ok(()),
+            || super::super::pyrowave_sdk::probe(false),
+        );
         assert_eq!(super::super::pyrowave_sdk::Api::shared_loads(), loads);
     }
 
@@ -498,18 +875,61 @@ mod tests {
     }
 
     #[test]
-    fn a_mac_decodes_on_the_gpu_only_with_apple_silicon_macos_26_and_a_passing_probe() {
+    fn a_mac_decodes_on_the_gpu_only_with_apple_silicon_and_a_passing_probe() {
         use PyroWaveDecoder::{Cpu, Gpu};
-        let never = || -> Result<(), String> { panic!("the probe runs only where the GPU decoder can") };
-        assert_eq!(mac_choice(Cpu, true, 26, never), MacChoice::Cpu(None), "a CPU choice is kept and probes nothing");
+        let never =
+            || -> Result<(), String> { panic!("the probe runs only where the GPU decoder can") };
+        assert_eq!(
+            mac_choice(Cpu, true, 26, never),
+            MacChoice::Cpu(None),
+            "a CPU choice is kept and probes nothing"
+        );
         assert_eq!(mac_choice(Gpu, true, 26, || Ok(())), MacChoice::Gpu);
         assert_eq!(mac_choice(Gpu, true, 27, || Ok(())), MacChoice::Gpu);
-        let MacChoice::Cpu(Some(intel)) = mac_choice(Gpu, false, 26, never) else { panic!("Intel decodes on the CPU") };
+        let MacChoice::Cpu(Some(intel)) = mac_choice(Gpu, false, 26, never) else {
+            panic!("Intel decodes on the CPU")
+        };
         assert!(intel.contains("Apple silicon"), "{intel}");
-        let MacChoice::Cpu(Some(old)) = mac_choice(Gpu, true, 15, never) else { panic!("macOS 15 decodes on the CPU") };
-        assert!(old.contains("macOS 26") && old.contains("macOS 15"), "{old}");
-        assert_eq!(mac_choice(Gpu, true, 26, || Err("the bundled Vulkan driver finds no GPU it supports".into())),
-            MacChoice::Cpu(Some("the bundled Vulkan driver finds no GPU it supports".into())), "the probe's reason is kept");
+        if cfg!(pyrowave_metal) {
+            assert_eq!(mac_choice(Gpu, true, 15, || Ok(())), MacChoice::Gpu);
+        } else {
+            let MacChoice::Cpu(Some(old)) = mac_choice(Gpu, true, 15, never) else {
+                panic!("KosmicKrisp needs macOS 26")
+            };
+            assert!(
+                old.contains("macOS 26") && old.contains("macOS 15"),
+                "{old}"
+            );
+        }
+        assert_eq!(
+            mac_choice(Gpu, true, 26, || Err(
+                "the bundled Vulkan driver finds no GPU it supports".into()
+            )),
+            MacChoice::Cpu(Some(
+                "the bundled Vulkan driver finds no GPU it supports".into()
+            )),
+            "the probe's reason is kept"
+        );
+    }
+
+    #[test]
+    fn rosetta_takes_the_machines_arch_and_native_keeps_the_compiled_one() {
+        assert!(
+            effective_arm64(true, true, false),
+            "x86_64 binary translated on Apple silicon is arm64"
+        );
+        assert!(
+            !effective_arm64(true, false, true),
+            "translated on an Intel machine stays non-arm64"
+        );
+        assert!(
+            !effective_arm64(false, true, false),
+            "native x86_64 keeps x86_64 even on an arm64 machine"
+        );
+        assert!(
+            effective_arm64(false, false, true),
+            "native arm64 keeps arm64"
+        );
     }
 
     #[test]
@@ -518,29 +938,46 @@ mod tests {
         // device; that is the processor fallback the launch shows as its start notice, not the
         // refused stream a probe without the device allowed.
         let reason = "the plane shader cannot be created: its Metal pass does not compile";
-        assert_eq!(mac_choice(PyroWaveDecoder::Gpu, true, 26, || Err(reason.to_owned())),
-            MacChoice::Cpu(Some(reason.to_owned())), "a shader error is the processor's reason");
+        assert_eq!(
+            mac_choice(PyroWaveDecoder::Gpu, true, 26, || Err(reason.to_owned())),
+            MacChoice::Cpu(Some(reason.to_owned())),
+            "a shader error is the processor's reason"
+        );
     }
 
     #[test]
     fn the_bundle_keeps_the_loader_in_frameworks_and_the_manifest_in_resources() {
         let exe = std::path::Path::new("/Applications/Nightjar.app/Contents/MacOS/nightjar");
         let (loader, icd) = bundle_paths(exe).unwrap();
-        assert_eq!(loader, std::path::Path::new("/Applications/Nightjar.app/Contents/Frameworks/libvulkan.1.dylib"));
-        assert_eq!(icd, std::path::Path::new("/Applications/Nightjar.app/Contents/Resources/vulkan/icd.d/kosmickrisp_icd.json"));
+        assert_eq!(
+            loader,
+            std::path::Path::new(
+                "/Applications/Nightjar.app/Contents/Frameworks/libvulkan.1.dylib"
+            )
+        );
+        assert_eq!(
+            icd,
+            std::path::Path::new(
+                "/Applications/Nightjar.app/Contents/Resources/vulkan/icd.d/kosmickrisp_icd.json"
+            )
+        );
     }
 
     #[test]
     fn the_package_check_reports_a_folder_without_the_library() {
         // An empty folder, not the test executable's: ignored GPU tests may leave an SDK copy there.
-        let dir = std::env::temp_dir().join(format!("nightjar-package-check-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("nightjar-package-check-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let report = dir.join("report.txt");
         let code = package_check_at(&dir, &report);
         let text = std::fs::read_to_string(&report).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(code, 1, "{text}");
-        assert!(text.starts_with("load: ") && text.contains("not found next to the executable"), "{text}");
+        assert!(
+            text.starts_with("load: ") && text.contains("not found next to the executable"),
+            "{text}"
+        );
         assert!(text.contains("probe: skipped"), "{text}");
     }
 }

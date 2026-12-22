@@ -27,7 +27,11 @@ fn pin_of(link: &str) -> (String, InviteUri) {
 /// Pairs a new device from `link` as Nightjar would; the device and its pairing's result.
 async fn redeem(f: &Fixture, link: &str, name: &str) -> (crypto::Identity, Result<()>) {
     let (pin, _) = pin_of(link);
-    let identity = crypto::Identity::generate().unwrap();
+    let identity = match name {
+        "Friend" | "Late" => test_client_identity(),
+        "Stranger" | "Forger" => test_other_identity(),
+        _ => unused_test_identity(&f.host),
+    };
     let peer = "127.0.0.1".parse().unwrap();
     let request = device_request(&identity, name, Some((&pin, "invite")));
     if let Err(error) = do_pair(f.host.clone(), &request, peer).await {
@@ -340,7 +344,7 @@ async fn a_device_paired_on_its_own_keeps_its_rights_when_it_opens_an_invite() {
     let created = console_invite(&f, Some(Permission::View));
     let (pin, _) = pin_of(&created.link);
     // The device pairs from the link while it already is a device of this PC with everything.
-    let identity = crypto::Identity::generate().unwrap();
+    let identity = test_client_identity();
     f.host
         .paired
         .write()

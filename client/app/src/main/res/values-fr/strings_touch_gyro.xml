@@ -1,0 +1,12 @@
+<resources>
+    <string name="touch_gyro">Visée gyroscopique</string>
+    <string name="touch_gyro_off">Désactivée</string>
+    <string name="touch_gyro_always">Toujours en jeu</string>
+    <string name="touch_gyro_hold">En maintenant un des boutons choisis</string>
+    <string name="touch_gyro_move">Déplacer la visée gyroscopique vers cette zone ?</string>
+    <string name="touch_gyro_add">Ajoutez d’abord un bouton personnalisé.</string>
+    <string name="touch_gyro_sensitivity">Sensibilité du gyroscope</string>
+    <string name="touch_gyro_accel">Accélération du gyroscope</string>
+    <string name="touch_gyro_forwarded">Visée en pause. Le gyroscope de l’appareil sert déjà à détecter les mouvements de la manette.</string>
+    <string name="touch_gyro_unavailable">Visée indisponible. Aucun gyroscope fonctionnel détecté.</string>
+</resources>

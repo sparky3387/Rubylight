@@ -115,6 +115,8 @@ fn run(rfi: bool, ahead: bool, steps: &[Step]) -> (Vec<VideoEvent>, VideoStats) 
             Step::IdrOnly => rx.recover_with_idr_only(),
         }
     }
+    // All datagrams above share a socket timestamp. Service the idle timer too.
+    rx.expire_reorder(1009, &mut events);
     (events, rx.stats())
 }
 
@@ -274,6 +276,191 @@ fn a_lost_key_frame_after_its_first_block_recovers_as_before() {
 }
 
 #[test]
+fn a_three_packet_reorder_within_a_large_two_block_frame_is_lossless() {
+    let key = idr(358_400 - 21);
+    for gf16 in [false, true] {
+        let mut packets;
+        let boundary;
+        if gf16 {
+            boundary = 180;
+            packets = gf16_test_frame(&mut 100, 1, &key, 2, 1000, boundary, 0);
+        } else {
+            let mut host = Blocks::new();
+            host.fec_percent = 0;
+            let blocks = host.frame(&key, 2, 2);
+            boundary = blocks[0].len();
+            packets = blocks.into_iter().flatten().collect();
+        }
+        packets[boundary - 1..boundary + 3].rotate_left(1);
+        for separate_reads in [false, true] {
+            let mut events = Vec::new();
+            let mut stream = VideoReceiver::new(config(0x1));
+            if gf16 {
+                stream.enable_gf16();
+            }
+            for (i, packet) in packets.iter().enumerate() {
+                let last = separate_reads || i + 1 == packets.len();
+                stream.receive_in_batch(packet, i as u64 * 40, last, &mut events);
+            }
+            assert_eq!(stream.stats().frame_drops, 0);
+            assert_eq!(stream.stats().packets_received, packets.len() as u64);
+            assert_eq!(frames(&events).len(), 1);
+            assert_eq!(&frames(&events)[0].data()[..key.len()], key);
+            assert!(signals(&events).is_empty());
+            assert!(stream.lookahead.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_three_packet_reorder_between_frames_delivers_both_in_order() {
+    let key = idr(3700);
+    let p = h264_p(2600);
+    for gf16 in [false, true] {
+        let mut rx = VideoReceiver::new(config(0x1));
+        let (first, second) = if gf16 {
+            rx.enable_gf16();
+            let mut seq = 65532;
+            (
+                gf16_test_frame(&mut seq, 1, &key, 2, 1000, 100, 0),
+                gf16_test_frame(&mut seq, 2, &p, 1, 1000, 100, 0),
+            )
+        } else {
+            let mut host = Host::new();
+            host.fec_percent = 0;
+            host.seq = 65532;
+            (host.frame(&key, 2), host.frame(&p, 1))
+        };
+        let mut events = Vec::new();
+        for packet in &first[..3] {
+            rx.receive_in_batch(packet, 100, false, &mut events);
+        }
+        for packet in &second {
+            rx.receive_in_batch(packet, 150, false, &mut events);
+        }
+        assert!(frames(&events).is_empty());
+        rx.receive_in_batch(&first[3], 200, true, &mut events);
+        let got = frames(&events);
+        assert_eq!(got.len(), 2);
+        assert_eq!(&got[0].data()[..key.len()], key);
+        assert_eq!(&got[1].data()[..p.len()], p);
+        assert_eq!(got[1].receive_time_us, 150);
+        assert_eq!(got[1].enqueue_time_us, 200);
+        assert_eq!(rx.stats().frame_drops, 0);
+        assert!(signals(&events).is_empty());
+        assert_eq!(rx.reorder_deadline_us(), None);
+    }
+}
+
+#[test]
+fn chained_reordering_across_three_frames_drains_every_ready_shard() {
+    let payloads = [idr(1500), h264_p(1450), h264_p(1600)];
+    for gf16 in [false, true] {
+        let mut host = Host::new();
+        host.fec_percent = 0;
+        let mut seq = 65533;
+        let mut packets = Vec::new();
+        for (i, payload) in payloads.iter().enumerate() {
+            let kind = if i == 0 { 2 } else { 1 };
+            packets.extend(if gf16 {
+                gf16_test_frame(&mut seq, i as u32 + 1, payload, kind, 1000, 100, 0)
+            } else {
+                host.frame(payload, kind)
+            });
+        }
+        assert_eq!(packets.len(), 6);
+        for order in [[0, 2, 4, 3, 1, 5], [0, 4, 2, 3, 1, 5]] {
+            let mut rx = VideoReceiver::new(config(0x1));
+            if gf16 {
+                rx.enable_gf16();
+            }
+            let mut events = Vec::new();
+            for (i, index) in order.into_iter().enumerate() {
+                rx.receive(&packets[index], i as u64 * 40, &mut events);
+            }
+            let got = frames(&events);
+            assert_eq!(got.len(), 3, "GF16 {gf16}, order {order:?}");
+            for (i, frame) in got.iter().enumerate() {
+                assert_eq!(frame.number, i as u32 + 1);
+                assert_eq!(&frame.data()[..payloads[i].len()], payloads[i]);
+                assert_eq!(frame.enqueue_time_us, [160, 160, 200][i]);
+            }
+            assert_eq!(rx.stats().packets_received, 6);
+            assert_eq!(rx.stats().frame_drops, 0);
+            assert!(signals(&events).is_empty());
+            assert_eq!(rx.reorder_deadline_us(), None);
+        }
+    }
+}
+
+#[test]
+fn chained_reordering_across_three_blocks_delivers_the_whole_frame() {
+    let mut host = Blocks::new();
+    host.fec_percent = 0;
+    let key = idr(5500);
+    let packets: Vec<_> = host.frame(&key, 2, 3).into_iter().flatten().collect();
+    assert_eq!(packets.len(), 6);
+    let mut rx = VideoReceiver::new(config(0x1));
+    let mut events = Vec::new();
+    for (i, index) in [0, 4, 2, 3, 5, 1].into_iter().enumerate() {
+        rx.receive(&packets[index], i as u64 * 40, &mut events);
+    }
+    let got = frames(&events);
+    assert_eq!(got.len(), 1);
+    assert_eq!(&got[0].data()[..key.len()], key);
+    assert_eq!(got[0].enqueue_time_us, 200);
+    assert_eq!(rx.stats().frame_drops, 0);
+    assert!(signals(&events).is_empty());
+    assert_eq!(rx.reorder_deadline_us(), None);
+}
+
+#[test]
+fn a_held_key_frame_is_released_on_idle_or_at_the_packet_limit() {
+    for gf16 in [false, true] {
+        let key = idr(3700);
+        let (first, next) = if gf16 {
+            let mut seq = 100;
+            (
+                gf16_test_frame(&mut seq, 1, &key, 2, 1000, 100, 0),
+                gf16_test_frame(&mut seq, 2, &key, 2, 1000, 100, 0),
+            )
+        } else {
+            let mut host = Host::new();
+            host.fec_percent = 0;
+            (host.frame(&key, 2), host.frame(&key, 2))
+        };
+        for idle in [false, true] {
+            let mut rx = VideoReceiver::new(config(0x1));
+            if gf16 {
+                rx.enable_gf16();
+            }
+            let mut events = Vec::new();
+            rx.receive(&first[0], 10, &mut events);
+            for packet in &next {
+                rx.receive(packet, 20, &mut events);
+            }
+            assert!(frames(&events).is_empty());
+            assert_eq!(rx.reorder_deadline_us(), Some(1020));
+            if idle {
+                rx.expire_reorder(1020, &mut events);
+            } else {
+                // A stream of duplicate packets cannot extend the wait or grow the queue.
+                for _ in next.len()..LOOKAHEAD_PACKETS {
+                    rx.receive(&next[0], 21, &mut events);
+                }
+            }
+            let got = frames(&events);
+            assert_eq!(got.len(), 1);
+            assert_eq!(got[0].number, 2);
+            assert_eq!(got[0].receive_time_us, 20);
+            assert_eq!(got[0].enqueue_time_us, if idle { 1020 } else { 21 });
+            assert_eq!(rx.stats().frame_drops, 1);
+            assert_eq!(rx.reorder_deadline_us(), None);
+        }
+    }
+}
+
+#[test]
 fn reordering_across_a_block_boundary_matches() {
     let mut host = Blocks::new();
     let mut steps: Vec<Step> = packets(host.frame(&idr(6000), 2, 2)).collect();
@@ -289,7 +476,7 @@ fn reordering_across_a_block_boundary_matches() {
     recovered[0].remove(1);
     recovered[0].reverse();
     steps.extend(packets(recovered));
-    // Block 0's last data packet and its parity after block 1 began: the frame is lost.
+    // Block 0's last data packet and its parity after block 1 began.
     let mut late_data = host.frame(&h264_p(9000), 1, 2);
     let n = late_data[0].len() - 2;
     let tail: Vec<_> = late_data[0].drain(n..).collect();
@@ -300,10 +487,8 @@ fn reordering_across_a_block_boundary_matches() {
 
     let events = same_both_ways(true, &steps);
     let numbers: Vec<_> = frames(&events).iter().map(|f| f.number).collect();
-    assert_eq!(numbers[..3], [1, 2, 3]);
-    assert!(signals(&events)
-        .iter()
-        .any(|s| matches!(s, VideoSignal::InvalidateFrames { .. })));
+    assert_eq!(numbers, [1, 2, 3, 4, 5]);
+    assert!(signals(&events).is_empty());
 }
 
 struct Rng(u64);

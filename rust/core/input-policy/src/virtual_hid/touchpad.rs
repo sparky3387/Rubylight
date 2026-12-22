@@ -31,7 +31,7 @@ pub struct PrecisionTouchpad {
     surface: bool,
     buttons: bool,
     epoch: Instant,
-    last_scan: Option<u16>,
+    last_tick: Option<u64>,
     serial: String,
     /// Fingers the packet being applied lifts, reused across packets: the report
     /// lists each once.
@@ -55,7 +55,7 @@ impl PrecisionTouchpad {
             surface: true,
             buttons: true,
             epoch,
-            last_scan: None,
+            last_tick: None,
             serial: serial.chars().take(32).collect(),
             lifted: Vec::new(),
             early_contacts: 0,
@@ -177,15 +177,16 @@ impl PrecisionTouchpad {
         };
         self.apply(&[cancel], 0, now)
     }
-    /// Scan time in 100 us units from `epoch`, wrapping, and never the same twice in a row.
+    /// Scan time in 100 us units from `epoch`, strictly advancing and wrapping modulo 65536.
     fn scan_time(&mut self, now: Instant) -> u16 {
-        let ticks = (now.saturating_duration_since(self.epoch).as_micros() / 100) as u64;
-        let mut scan = (ticks % 65536) as u16;
-        if self.last_scan == Some(scan) {
-            scan = scan.wrapping_add(1);
-        }
-        self.last_scan = Some(scan);
-        scan
+        let ticks = u64::try_from(now.saturating_duration_since(self.epoch).as_micros() / 100)
+            .unwrap_or(u64::MAX);
+        let monotonic = match self.last_tick {
+            Some(last) if ticks <= last => last.wrapping_add(1),
+            _ => ticks,
+        };
+        self.last_tick = Some(monotonic);
+        (monotonic % 65536) as u16
     }
     pub fn discard(&mut self) {
         self.queue.clear();

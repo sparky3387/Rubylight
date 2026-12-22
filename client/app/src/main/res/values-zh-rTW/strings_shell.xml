@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">手持</string>
     <string name="title_control_center_scale">控制中心大小</string>
     <string name="summary_control_center_scale">在不縮放遊戲畫面的情況下調整串流內控制中心的大小。自動會跟隨介面縮放。</string>
+    <string name="host_menu_hibernate">休眠電腦</string>
+    <string name="host_hibernate_title">要讓 %1$s 進入休眠嗎？</string>
+    <string name="host_hibernate_message">電腦會將目前工作階段儲存到磁碟並關機。</string>
+    <string name="host_hibernate_action">休眠</string>
+    <string name="host_hibernate_accepted">%1$s 正在進入休眠</string>
+    <string name="host_hibernate_refused_title">無法讓 %1$s 進入休眠</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s 仍可能會進入休眠</string>
+    <string name="title_home_artwork">首頁背景圖</string>
+    <string name="summary_home_artwork">在首頁背景顯示精選遊戲的美術圖。關閉後改為素色背景，磚塊封面與遊戲頁面維持不變。</string>
+    <string name="host_menu_manage">管理電腦</string>
 </resources>

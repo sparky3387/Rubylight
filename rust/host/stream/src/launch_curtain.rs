@@ -130,6 +130,37 @@ impl Tracker {
             .is_some_and(|active| active.curtain.active())
     }
 
+    /// Ends any active curtain when the running app stops so a host entering
+    /// idle (`resting`) does not leave a launch curtain stuck active forever.
+    pub fn end_app(&self) {
+        let mut inner = self.locked();
+        let Some(active) = inner.as_mut() else {
+            return;
+        };
+        if !active.curtain.active() {
+            active.display = None;
+            return;
+        }
+        let look = Look {
+            elapsed: active.started.elapsed(),
+            app_running: false,
+            now_unix_ms: now_unix_ms(),
+            ..Default::default()
+        };
+        let changed = active.curtain.look(&look);
+        active.display = None;
+        if changed {
+            tracing::info!(
+                launch = %active.launch_id,
+                phase = ?active.curtain.state().phase,
+                reason = %active.curtain.state().reason,
+                "launch curtain ended with application"
+            );
+            drop(inner);
+            self.bump();
+        }
+    }
+
     /// The state for `launch_id`'s stream: its curtain's, or a lifted one for a launch without
     /// a curtain (a resume, a curtain replaced by a newer launch).
     pub fn state_for(&self, launch_id: &str) -> CurtainState {
@@ -259,7 +290,7 @@ pub fn begin_for(h: &Shared, launch: &crate::state::Launch, resume: bool) {
         return;
     }
     #[cfg(any(test, feature = "test-support"))]
-    let native = h.reconnect_fixture.is_none();
+    let native = h.reconnect_fixture().is_none();
     #[cfg(not(any(test, feature = "test-support")))]
     let native = true;
     let display = native
@@ -288,17 +319,28 @@ pub fn next_look(h: &Shared, every: Duration) -> Instant {
 
 /// One look, from the housekeeping loop, after `launch_focus`'s.
 pub fn tick(h: &Shared) {
-    look(
+    let mut desktop: crate::launch_focus::DesktopSnapshot = Default::default();
+    tick_with(h, &mut desktop);
+}
+
+/// One look using a shared per-tick desktop snapshot.
+pub(crate) fn tick_with<R: crate::launch_focus::DesktopReader>(
+    h: &Shared,
+    desktop: &mut crate::launch_focus::DesktopSnapshot<R>,
+) {
+    look_with(
         h,
-        |snapshot| snapshot.candidate_pids().unwrap_or_default(),
-        crate::launch_focus::curtain_windows,
-        crate::launch_focus::is_store_client,
+        desktop,
+        |desktop, snapshot| desktop.candidate_pids(snapshot),
+        |desktop, pids| desktop.curtain_windows(pids),
+        |desktop, pid| desktop.is_store_client(pid),
         crate::launch_focus::foreground_size,
-        butterpollo_win_io::input::secure_desktop_shown,
+        |desktop| desktop.secure_desktop_shown(),
     );
 }
 
 /// One look, with the OS reads passed in; `current_app` is released across every one of them.
+#[cfg(test)]
 fn look(
     h: &Shared,
     pids_fn: impl FnOnce(&crate::process::FocusSnapshot) -> BTreeSet<u32>,
@@ -306,6 +348,27 @@ fn look(
     store_client: impl Fn(u32) -> bool,
     foreground_size: impl FnOnce(&str, Option<ForegroundWindow>, u32) -> ForegroundSize,
     secure_desktop: impl FnOnce() -> bool,
+) {
+    let mut ctx = ();
+    look_with(
+        h,
+        &mut ctx,
+        |(), snapshot| pids_fn(snapshot),
+        |(), pids| read(pids),
+        |(), pid| store_client(pid),
+        foreground_size,
+        |()| secure_desktop(),
+    );
+}
+
+fn look_with<Ctx>(
+    h: &Shared,
+    ctx: &mut Ctx,
+    pids_fn: impl FnOnce(&mut Ctx, &crate::process::FocusSnapshot) -> BTreeSet<u32>,
+    read: impl FnOnce(&mut Ctx, &BTreeSet<u32>) -> (Vec<(u32, bool)>, Option<ForegroundWindow>),
+    store_client: impl Fn(&mut Ctx, u32) -> bool,
+    foreground_size: impl FnOnce(&str, Option<ForegroundWindow>, u32) -> ForegroundSize,
+    secure_desktop: impl FnOnce(&mut Ctx) -> bool,
 ) {
     let Some((generation, started, display)) = h.curtain.waiting() else {
         return;
@@ -328,14 +391,15 @@ fn look(
     };
     if let Some((Some((snapshot, game_up)), _)) = &seen {
         look.game_up = *game_up;
-        let pids = pids_fn(snapshot);
+        let pids = pids_fn(ctx, snapshot);
         let (windows, foreground) = if pids.is_empty() {
             (Vec::new(), None)
         } else {
-            read(&pids)
+            read(ctx, &pids)
         };
         let fg_pid = foreground.map(|fg| fg.pid);
-        look.window = curtain_window(&windows, fg_pid, &store_client);
+        let fg_is_store = fg_pid.is_some_and(|pid| store_client(ctx, pid));
+        look.window = curtain_window(&windows, fg_pid, |_| fg_is_store);
         if look.window == GameWindow::Front
             && let Some(fg_pid) = fg_pid
         {
@@ -349,7 +413,7 @@ fn look(
             }
         }
     }
-    look.secure_desktop = look.app_running && secure_desktop();
+    look.secure_desktop = look.app_running && secure_desktop(ctx);
     look.launcher = seen
         .as_ref()
         .and_then(|(_, owner)| h.notes.launcher_notice(owner));

@@ -2,6 +2,9 @@ package com.limelight.grid.assets;
 
 import android.graphics.Bitmap;
 
+/**
+ * Decoded box-art {@link Bitmap} paired with the source image's original pixel dimensions.
+ */
 public class ScaledBitmap {
     public int originalWidth;
     public int originalHeight;

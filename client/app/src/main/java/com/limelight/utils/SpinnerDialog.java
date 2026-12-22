@@ -11,6 +11,10 @@ import android.widget.LinearLayout;
 import android.content.DialogInterface;
 import android.content.DialogInterface.OnCancelListener;
 
+/**
+ * Activity-tracked modal progress spinner dialog supporting live message updates, optional
+ * cancellation callbacks, and bulk dismissal on teardown.
+ */
 public class SpinnerDialog implements Runnable,OnCancelListener {
     private final String title;
     private final String message;
@@ -62,8 +66,14 @@ public class SpinnerDialog implements Runnable,OnCancelListener {
                 if (dialog.activity == activity) {
                     i.remove();
                     dialog.dismissed = true;
-                    if (dialog.progress != null && dialog.progress.isShowing()) {
-                        dialog.progress.dismiss();
+                    AlertDialog p = dialog.progress;
+                    dialog.progress = null;
+                    if (p != null && p.isShowing() && !activity.isDestroyed()) {
+                        try {
+                            p.dismiss();
+                        } catch (IllegalArgumentException ignored) {
+                            // Window already detached during teardown.
+                        }
                     }
                 }
             }
@@ -77,8 +87,14 @@ public class SpinnerDialog implements Runnable,OnCancelListener {
             synchronized (rundownDialogs) {
                 rundownDialogs.remove(this);
             }
-            if (progress != null) {
-                progress.dismiss();
+            AlertDialog p = progress;
+            progress = null;
+            if (p != null && p.isShowing() && !activity.isDestroyed()) {
+                try {
+                    p.dismiss();
+                } catch (IllegalArgumentException ignored) {
+                    // Window already detached concurrently with Activity teardown.
+                }
             }
         });
     }
@@ -138,8 +154,14 @@ public class SpinnerDialog implements Runnable,OnCancelListener {
         else
         {
             synchronized (rundownDialogs) {
-                if (rundownDialogs.remove(this) && progress.isShowing()) {
-                    progress.dismiss();
+                AlertDialog p = progress;
+                progress = null;
+                if (rundownDialogs.remove(this) && p.isShowing() && !activity.isDestroyed()) {
+                    try {
+                        p.dismiss();
+                    } catch (IllegalArgumentException ignored) {
+                        // Window already detached concurrently.
+                    }
                 }
             }
         }
@@ -148,6 +170,7 @@ public class SpinnerDialog implements Runnable,OnCancelListener {
     @Override
     public void onCancel(DialogInterface dialog) {
         dismissed = true;
+        progress = null;
         synchronized (rundownDialogs) {
             rundownDialogs.remove(this);
         }

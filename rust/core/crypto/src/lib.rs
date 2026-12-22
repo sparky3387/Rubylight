@@ -9,4 +9,5 @@ pub mod aead_media;
 pub mod auth;
 pub mod crypto;
 pub mod pairing;
+pub mod pairing_seal;
 pub mod spake2;

@@ -1,4 +1,4 @@
-//! Raw C ABI bindings (AMF, NVENC, CUDA, PyroWave) and precompiled HLSL shaders.
+//! Raw C ABI bindings (AMF, NVENC, Intel VPL, CUDA, PyroWave) and precompiled HLSL shaders.
 #![cfg(windows)]
 
 #[allow(
@@ -45,18 +45,30 @@ pub mod cuda {
     non_snake_case,
     non_upper_case_globals,
     dead_code,
+    unused_imports,
+    clippy::all,
+    clippy::undocumented_unsafe_blocks
+)]
+pub mod qsv {
+    include!(concat!(env!("OUT_DIR"), "/qsv.rs"));
+}
+
+#[allow(
+    non_camel_case_types,
+    non_snake_case,
+    non_upper_case_globals,
+    dead_code,
     unused_imports
 )]
 pub mod pyrowave {
     include!(concat!(env!("OUT_DIR"), "/pyrowave.rs"));
 }
 
-/// Precompiled DXBC shaders and HLSL source fallback for colour conversion and RTX Video.
+/// Precompiled DXBC shaders for colour conversion and RTX Video, plus the colour source fallback.
 pub mod shaders {
     include!(concat!(env!("OUT_DIR"), "/shader_bytecode.rs"));
 
     pub const COLOR_HLSL: &str = include_str!("shaders/color.hlsl");
-    pub const RTX_VIDEO_HLSL: &str = include_str!("shaders/rtx_video.hlsl");
 }
 
 #[cfg(test)]
@@ -66,6 +78,24 @@ mod build_shaders;
 #[cfg(test)]
 mod tests {
     use super::shaders;
+
+    #[test]
+    fn qsv_onevpl_bindings_expose_documented_abi_constants() {
+        use super::qsv::*;
+        assert_eq!(mfxStatus_MFX_ERR_NONE, 0);
+        assert_eq!(mfxStatus_MFX_ERR_MORE_DATA, -10);
+        assert_eq!(mfxStatus_MFX_ERR_DEVICE_LOST, -13);
+        assert_eq!(MFX_FOURCC_NV12.to_le_bytes(), *b"NV12");
+        assert_eq!(MFX_FOURCC_P010.to_le_bytes(), *b"P010");
+        assert!(std::mem::size_of::<mfxFrameInfo>() > 0);
+        let _ = (
+            MFX_CODEC_AVC,
+            MFX_CODEC_HEVC,
+            MFX_CODEC_AV1,
+            mfxHandleType_MFX_HANDLE_D3D11_DEVICE,
+            MFX_IOPATTERN_IN_SYSTEM_MEMORY,
+        );
+    }
 
     #[test]
     fn precompiled_shaders_embed_valid_dxbc() {

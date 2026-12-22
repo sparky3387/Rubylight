@@ -63,7 +63,6 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
     public static final int VK_PAUSE = 19;
 
     static class KeyboardMapping {
-        private final InputDevice device;
         private final int[] deviceKeyCodeToQwertyKeyCode;
 
         @TargetApi(33)
@@ -72,7 +71,6 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
         }
 
         KeyboardMapping(InputDevice device, int maxKeyCode, IntUnaryOperator keyCodeForLocation) {
-            this.device = device;
             this.deviceKeyCodeToQwertyKeyCode = new int[Math.max(0, maxKeyCode) + 1];
 
             // Any unmatched keycodes are treated as unknown
@@ -85,11 +83,6 @@ public class KeyboardTranslator implements InputManager.InputDeviceListener {
                     deviceKeyCodeToQwertyKeyCode[deviceKeyCode] = i;
                 }
             }
-        }
-
-        @TargetApi(33)
-        public int getDeviceKeyCodeForQwertyKeyCode(int qwertyKeyCode) {
-            return device.getKeyCodeForKeyLocation(qwertyKeyCode);
         }
 
         public int getQwertyKeyCodeForDeviceKeyCode(int deviceKeyCode) {

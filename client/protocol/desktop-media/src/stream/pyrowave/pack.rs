@@ -18,7 +18,12 @@ pub(super) fn pack_row(row: &mut [[u16; 4]], planes: [&[f32]; 3], fast_x86: bool
     }
     #[allow(unreachable_code)]
     for (x, pixel) in row.iter_mut().enumerate() {
-        *pixel = [half(planes[0][x]), half(planes[1][x]), half(planes[2][x]), 0x3c00];
+        *pixel = [
+            half(planes[0][x]),
+            half(planes[1][x]),
+            half(planes[2][x]),
+            0x3c00,
+        ];
     }
 }
 
@@ -52,7 +57,11 @@ pub(super) fn pack_luma_row(row: &mut [[u16; 4]], luma: &[f32], fast_x86: bool) 
 #[target_feature(enable = "f16c")]
 pub(super) unsafe fn pack_half_row(row: &mut [[u16; 4]], planes: [&[f32]; 3]) {
     use std::arch::x86_64::*;
-    let len = row.len().min(planes[0].len()).min(planes[1].len()).min(planes[2].len());
+    let len = row
+        .len()
+        .min(planes[0].len())
+        .min(planes[1].len())
+        .min(planes[2].len());
     let mut x = 0;
     let alpha = _mm_set1_ps(1.0);
     // SAFETY: Caller guarantees F16C/AVX; `x + 4 <= len` keeps every load and store in bounds.
@@ -65,10 +74,19 @@ pub(super) unsafe fn pack_half_row(row: &mut [[u16; 4]], planes: [&[f32]; 3]) {
             let t1 = _mm_unpackhi_ps(vy, vcb);
             let t2 = _mm_unpacklo_ps(vcr, alpha);
             let t3 = _mm_unpackhi_ps(vcr, alpha);
-            let p01 = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(_mm_movelh_ps(t0, t2)), _mm_movehl_ps(t2, t0));
-            let p23 = _mm256_insertf128_ps::<1>(_mm256_castps128_ps256(_mm_movelh_ps(t1, t3)), _mm_movehl_ps(t3, t1));
+            let p01 = _mm256_insertf128_ps::<1>(
+                _mm256_castps128_ps256(_mm_movelh_ps(t0, t2)),
+                _mm_movehl_ps(t2, t0),
+            );
+            let p23 = _mm256_insertf128_ps::<1>(
+                _mm256_castps128_ps256(_mm_movelh_ps(t1, t3)),
+                _mm_movehl_ps(t3, t1),
+            );
             _mm_storeu_si128(row.as_mut_ptr().add(x).cast(), _mm256_cvtps_ph::<0>(p01));
-            _mm_storeu_si128(row.as_mut_ptr().add(x + 2).cast(), _mm256_cvtps_ph::<0>(p23));
+            _mm_storeu_si128(
+                row.as_mut_ptr().add(x + 2).cast(),
+                _mm256_cvtps_ph::<0>(p23),
+            );
             x += 4;
         }
         while x < len {
@@ -97,7 +115,10 @@ unsafe fn pack_half_luma_row(row: &mut [[u16; 4]], luma: &[f32]) {
             let hy = _mm_cvtps_ph::<0>(_mm_loadu_ps(luma.as_ptr().add(x)));
             let yz = _mm_unpacklo_epi16(hy, zero);
             _mm_storeu_si128(row.as_mut_ptr().add(x).cast(), _mm_unpacklo_epi32(yz, za));
-            _mm_storeu_si128(row.as_mut_ptr().add(x + 2).cast(), _mm_unpackhi_epi32(yz, za));
+            _mm_storeu_si128(
+                row.as_mut_ptr().add(x + 2).cast(),
+                _mm_unpackhi_epi32(yz, za),
+            );
             x += 4;
         }
         while x < len {
@@ -112,7 +133,11 @@ unsafe fn pack_half_luma_row(row: &mut [[u16; 4]], luma: &[f32]) {
 #[cfg(target_arch = "aarch64")]
 fn pack_half_row_neon(row: &mut [[u16; 4]], planes: [&[f32]; 3]) {
     use std::arch::aarch64::*;
-    let len = row.len().min(planes[0].len()).min(planes[1].len()).min(planes[2].len());
+    let len = row
+        .len()
+        .min(planes[0].len())
+        .min(planes[1].len())
+        .min(planes[2].len());
     let mut x = 0;
     // SAFETY: NEON is mandatory on aarch64; `x + 4 <= len` keeps every load and store in bounds.
     unsafe {
@@ -121,12 +146,20 @@ fn pack_half_row_neon(row: &mut [[u16; 4]], planes: [&[f32]; 3]) {
             let y = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(planes[0].as_ptr().add(x))));
             let cb = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(planes[1].as_ptr().add(x))));
             let cr = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(planes[2].as_ptr().add(x))));
-            vst4_u16(row.as_mut_ptr().add(x).cast(), uint16x4x4_t(y, cb, cr, alpha));
+            vst4_u16(
+                row.as_mut_ptr().add(x).cast(),
+                uint16x4x4_t(y, cb, cr, alpha),
+            );
             x += 4;
         }
     }
     while x < len {
-        row[x] = [half(planes[0][x]), half(planes[1][x]), half(planes[2][x]), 0x3c00];
+        row[x] = [
+            half(planes[0][x]),
+            half(planes[1][x]),
+            half(planes[2][x]),
+            0x3c00,
+        ];
         x += 1;
     }
 }
@@ -143,7 +176,10 @@ fn pack_half_luma_row_neon(row: &mut [[u16; 4]], luma: &[f32]) {
         let alpha = vdup_n_u16(0x3c00);
         while x + 4 <= len {
             let y = vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(luma.as_ptr().add(x))));
-            vst4_u16(row.as_mut_ptr().add(x).cast(), uint16x4x4_t(y, zero, zero, alpha));
+            vst4_u16(
+                row.as_mut_ptr().add(x).cast(),
+                uint16x4x4_t(y, zero, zero, alpha),
+            );
             x += 4;
         }
     }
@@ -160,10 +196,13 @@ pub(super) fn half(value: f32) -> u16 {
     let exponent = ((bits >> 23) & 255) as i32 - 112;
     let mantissa = bits & 0x7f_ffff;
     if exponent <= 0 {
-        if exponent < -10 { return sign; }
+        if exponent < -10 {
+            return sign;
+        }
         let mantissa = mantissa | 0x80_0000;
         let shift = 14 - exponent;
-        return sign | ((mantissa + (1 << (shift - 1)) - 1 + ((mantissa >> shift) & 1)) >> shift) as u16;
+        return sign
+            | ((mantissa + (1 << (shift - 1)) - 1 + ((mantissa >> shift) & 1)) >> shift) as u16;
     }
     let rounded = mantissa + 0xfff + ((mantissa >> 13) & 1);
     sign | (((exponent as u32) << 10) + (rounded >> 13)) as u16
@@ -186,7 +225,11 @@ mod tests {
         let mut full = vec![[0u16; 4]; len];
         pack_row(&mut full, [&y, &cb, &cr], fast);
         for i in 0..len {
-            assert_eq!(full[i], [half(y[i]), half(cb[i]), half(cr[i]), 0x3c00], "full pixel {i}");
+            assert_eq!(
+                full[i],
+                [half(y[i]), half(cb[i]), half(cr[i]), 0x3c00],
+                "full pixel {i}"
+            );
         }
         let mut luma = vec![[0u16; 4]; len];
         pack_luma_row(&mut luma, &y, fast);

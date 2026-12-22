@@ -161,8 +161,14 @@ pub(super) unsafe fn prepare_window_scanout(window: *mut SDL_Window, gpu: bool) 
 ///
 /// # Safety
 /// `window` is live, `props` the renderer's create properties.
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
-pub(super) unsafe fn pq_renderer(window: *mut SDL_Window, props: SDL_PropertiesID) -> *mut SDL_Renderer {
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    test
+))]
+pub(super) unsafe fn pq_renderer(
+    window: *mut SDL_Window,
+    props: SDL_PropertiesID,
+) -> *mut SDL_Renderer {
     #[cfg(target_os = "linux")]
     // SAFETY: caller guarantees `window` is live and `props` is a live property set.
     unsafe {
@@ -191,7 +197,7 @@ pub(super) unsafe fn pq_renderer(window: *mut SDL_Window, props: SDL_PropertiesI
                 }
                 let why = if renderer.is_null() { super::error() } else { "the swapchain is not HDR10".to_owned() };
                 if !renderer.is_null() {
-                    crate::sdl::destroy_renderer(renderer);
+                    let _ = crate::sdl::destroy_renderer(renderer);
                 }
                 SDL_ClearProperty(window_props, PASS_THROUGH_PROPERTY.as_ptr());
                 why
@@ -240,6 +246,16 @@ pub fn window_target_frames(renderer: *mut SDL_Renderer) -> i64 {
     unsafe { SDL_GetNumberProperty(SDL_GetRendererProperties(renderer), WINDOW_TARGET_FRAMES_PROPERTY.as_ptr(), 0) }
 }
 
+/// Whether SDL's current video driver is `name`, without [`video_driver`]'s String allocation.
+#[cfg(target_os = "linux")]
+pub fn video_driver_is(name: &str) -> bool {
+    // SAFETY: SDL returns a static string or null.
+    unsafe {
+        let driver = SDL_GetCurrentVideoDriver();
+        !driver.is_null() && CStr::from_ptr(driver).to_bytes() == name.as_bytes()
+    }
+}
+
 /// SDL's video driver ("wayland", "x11", ...), empty before SDL_Init.
 #[cfg(target_os = "linux")]
 pub fn video_driver() -> String {
@@ -263,16 +279,25 @@ pub fn present_mode_name(mode: Option<i64>) -> &'static str {
 }
 
 /// The PQ present pass's shaders (`pq_present.hlsl`), handed to the patched SDL.
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    test
+))]
 pub(super) const PQ_VERTEX_SPIRV: &[u8] = include_bytes!("../pq_present_vertex.spv");
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    test
+))]
 pub(super) const PQ_FRAGMENT_SPIRV: &[u8] = include_bytes!("../pq_present_fragment.spv");
 
 /// Sets (or with `on` false clears) the PQ present's create properties of the patched SDL.
 ///
 /// # Safety
 /// `props` is a live property set.
-#[cfg(any(not(any(target_os = "macos", target_os = "ios")), test))]
+#[cfg(any(
+    not(any(target_os = "macos", target_os = "ios", target_os = "tvos")),
+    test
+))]
 pub(super) unsafe fn set_pq_present(props: SDL_PropertiesID, on: bool) {
     let shaders = [(c"SDL.renderer.create.gpu.pq_vertex_spirv", c"SDL.renderer.create.gpu.pq_vertex_spirv_size", PQ_VERTEX_SPIRV),
         (c"SDL.renderer.create.gpu.pq_fragment_spirv", c"SDL.renderer.create.gpu.pq_fragment_spirv_size", PQ_FRAGMENT_SPIRV)];

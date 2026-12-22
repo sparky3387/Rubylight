@@ -28,7 +28,6 @@ pub struct PopoverPalette {
     pub selected_count_ink: Color32,
     pub hover_fill: Color32,
     pub separator: Color32,
-    pub shadow: Color32,
 }
 
 impl PopoverPalette {
@@ -43,7 +42,6 @@ impl PopoverPalette {
                 selected_count_ink: t::HC_POPOVER_SELECTED_INK,
                 hover_fill: Color32::from_gray(232),
                 separator: Color32::BLACK,
-                shadow: Color32::TRANSPARENT,
             },
             Look::Day => Self {
                 fill: Color32::from_rgb(0x14, 0x17, 0x20),
@@ -54,7 +52,6 @@ impl PopoverPalette {
                 selected_count_ink: Color32::from_rgb(0x4B, 0x55, 0x63),
                 hover_fill: Color32::from_rgb(0x1F, 0x24, 0x33),
                 separator: Color32::from_rgba_unmultiplied(255, 255, 255, 28),
-                shadow: Color32::from_black_alpha(110),
             },
             Look::Night | Look::Oled => Self {
                 fill: Color32::WHITE,
@@ -65,7 +62,6 @@ impl PopoverPalette {
                 selected_count_ink: Color32::from_rgb(0xD5, 0xD9, 0xE2),
                 hover_fill: Color32::from_rgb(0xF1, 0xF3, 0xF7),
                 separator: Color32::from_rgba_unmultiplied(0, 0, 0, 22),
-                shadow: Color32::from_black_alpha(132),
             },
         }
     }
@@ -137,20 +133,10 @@ pub fn trigger(
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     let feel = glass::feel(ui.ctx(), &response, t::FOCUS_SCALE_CONTROL, 1.0);
     let rect = glass::scaled_rect(slot, feel.scale);
-    let r = rect.height() / 2.0;
+    let r = t::RADIUS_CONTROL;
 
     let mut shapes = Vec::new();
     if use_inverted {
-        if !high_contrast() {
-            glass::soft(
-                &mut shapes,
-                ui.ctx(),
-                rect.translate(vec2(0.0, 5.0)),
-                r,
-                18.0,
-                palette.shadow.gamma_multiply(0.55),
-            );
-        }
         glass::solid(&mut shapes, ui.ctx(), rect, r, palette.fill);
         if high_contrast() {
             glass::rim(&mut shapes, ui.ctx(), rect, r, 2.0, &|_| Color32::BLACK);
@@ -176,18 +162,14 @@ pub fn trigger(
     match leading {
         PopoverLeading::None => {}
         PopoverLeading::Icon(ic) => {
-            let icon_r = Rect::from_center_size(
-                pos2(cursor_x + 7.5, rect.center().y),
-                vec2(15.0, 15.0),
-            );
+            let icon_r =
+                Rect::from_center_size(pos2(cursor_x + 7.5, rect.center().y), vec2(15.0, 15.0));
             shapes.extend(icons::shapes(ic, icon_r, ink));
             cursor_x += 22.0;
         }
         PopoverLeading::Store(kind) => {
-            let icon_r = Rect::from_center_size(
-                pos2(cursor_x + 7.5, rect.center().y),
-                vec2(15.0, 15.0),
-            );
+            let icon_r =
+                Rect::from_center_size(pos2(cursor_x + 7.5, rect.center().y), vec2(15.0, 15.0));
             shapes.extend(store_badges::glyph_shapes(icon_r, kind, ink));
             cursor_x += 22.0;
         }
@@ -243,18 +225,28 @@ pub fn menu(
         items.len() as f32 * row_h + (items.len().saturating_sub(1) as f32) * row_gap + pad_y * 2.0;
     let height = content_h.min(max_h);
 
-    let x = anchor
-        .left()
-        .clamp(12.0, (screen.right() - width - 12.0).max(12.0));
+    // Inside the screen's safe area (a TV's overscan) as the pages are.
+    let safe = super::safe_area::safe_area(ctx);
+    let (left, right) = (
+        super::chrome::side_clear(safe.left),
+        super::chrome::side_clear(safe.right),
+    );
+    let (left, right) = (
+        screen.left() + left.max(12.0),
+        screen.right() - right.max(12.0),
+    );
+    let bottom = screen.bottom() - safe.bottom.max(12.0);
+    let x = anchor.left().clamp(left, (right - width).max(left));
     let below_y = anchor.bottom() + 8.0;
-    let y = if below_y + height <= screen.bottom() - 12.0 {
+    let y = if below_y + height <= bottom {
         below_y
     } else {
-        (anchor.top() - height - 8.0).max(12.0)
+        (anchor.top() - height - 8.0).max(screen.top() + safe.top + 12.0)
     };
     let popup_rect = Rect::from_min_size(pos2(x, y), vec2(width, height));
 
     let init_id = id.with("init-focus");
+    let last_focus_id = id.with("last-focus");
     let needs_init = ctx.data(|d| !d.get_temp::<bool>(init_id).unwrap_or(false));
     let item_ids: Vec<Id> = items
         .iter()
@@ -265,13 +257,19 @@ pub fn menu(
     if needs_init {
         let focus_idx = items.iter().position(|it| it.selected).unwrap_or(0);
         ctx.memory_mut(|m| m.request_focus(item_ids[focus_idx]));
-        ctx.data_mut(|d| d.insert_temp(init_id, true));
+        ctx.data_mut(|d| {
+            d.insert_temp(init_id, true);
+            d.remove::<Id>(last_focus_id);
+        });
     }
 
     // Escape dismisses cleanly and returns focus to trigger.
     if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         *open = false;
-        ctx.data_mut(|d| d.remove::<bool>(init_id));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(init_id);
+            d.remove::<Id>(last_focus_id);
+        });
         ctx.memory_mut(|m| m.request_focus(id));
         feedback_hook::report(ctx, nightjar_policy::ui_feedback_contract::Event::Back);
         return None;
@@ -291,7 +289,8 @@ pub fn menu(
     let focused_idx = ctx
         .memory(|m| m.focused())
         .and_then(|f| item_ids.iter().position(|candidate| *candidate == f));
-    let cur_idx = focused_idx.unwrap_or_else(|| items.iter().position(|it| it.selected).unwrap_or(0));
+    let cur_idx =
+        focused_idx.unwrap_or_else(|| items.iter().position(|it| it.selected).unwrap_or(0));
     if focused_idx.is_none() || trapped_nav {
         ctx.memory_mut(|m| {
             m.request_focus(item_ids[cur_idx]);
@@ -341,27 +340,47 @@ pub fn menu(
         .show(ctx, |ui| {
             ui.set_min_size(popup_rect.size());
             ui.set_max_size(popup_rect.size());
-            let r = 20.0;
+            let r = t::RADIUS_PANEL;
             let mut bg = Vec::new();
-            if !high_contrast() {
-                glass::soft(
+            if high_contrast() {
+                glass::solid(&mut bg, ui.ctx(), popup_rect, r, palette.fill);
+                glass::rim(&mut bg, ui.ctx(), popup_rect, r, 2.0, &|_| {
+                    palette.separator
+                });
+            } else if look() == Look::Day {
+                glass::solid(&mut bg, ui.ctx(), popup_rect, r, palette.fill);
+                let rim_grad = glass::gradient(
+                    popup_rect,
+                    180.0,
+                    &[
+                        (0.0, crate::theme::obsidian_ruby::DRAWER_PANEL_RIM_TOP),
+                        (0.3, palette.separator),
+                        (1.0, palette.separator),
+                    ],
+                );
+                glass::rim(&mut bg, ui.ctx(), popup_rect, r, 1.0, &rim_grad);
+            } else {
+                // Zero-blur crisp dark outer separation ring so the white popover reads clearly
+                // even over bright covers (Frost line, Bright water).
+                glass::rim(
                     &mut bg,
                     ui.ctx(),
-                    popup_rect.translate(vec2(0.0, 14.0)),
-                    r,
-                    38.0,
-                    palette.shadow,
+                    popup_rect.expand(1.0),
+                    r + 1.0,
+                    1.0,
+                    &|_| Color32::from_rgba_unmultiplied(5, 6, 8, 190),
                 );
+                glass::solid(&mut bg, ui.ctx(), popup_rect, r, palette.fill);
+                glass::rim(&mut bg, ui.ctx(), popup_rect, r, 1.0, &|_| {
+                    palette.separator
+                });
             }
-            glass::solid(&mut bg, ui.ctx(), popup_rect, r, palette.fill);
-            let border_w = if high_contrast() { 2.0 } else { 1.0 };
-            glass::rim(&mut bg, ui.ctx(), popup_rect, r, border_w, &|_| {
-                palette.separator
-            });
             ui.painter().extend(bg);
 
             let inner = popup_rect.shrink2(vec2(pad_x, pad_y));
             ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                let prev_focus = ui.ctx().data(|d| d.get_temp::<Id>(last_focus_id));
+                let mut focused_now = None;
                 egui::ScrollArea::vertical()
                     .id_salt(id.with("scroll"))
                     .auto_shrink([false, true])
@@ -383,7 +402,10 @@ pub fn menu(
                             });
                             let focused = resp.has_focus();
                             if focused {
-                                resp.scroll_to_me(None);
+                                focused_now = Some(row_id);
+                                if prev_focus != Some(row_id) {
+                                    resp.scroll_to_me(None);
+                                }
                             }
                             let hovered = resp.hovered();
 
@@ -398,7 +420,16 @@ pub fn menu(
                                 ui.painter()
                                     .rect_filled(row_rect, CornerRadius::same(12), bg_fill);
                             }
-                            if focused && !item.selected {
+                            // On a TV focus has to read from across the room, the chosen row too:
+                            // a ring outside the row in the popover's ink.
+                            if focused && cfg!(target_os = "tvos") {
+                                ui.painter().rect_stroke(
+                                    row_rect.expand(3.0),
+                                    CornerRadius::same(15),
+                                    Stroke::new(3.0, palette.ink),
+                                    StrokeKind::Outside,
+                                );
+                            } else if focused && !item.selected {
                                 ui.painter().rect_stroke(
                                     row_rect.shrink(1.0),
                                     CornerRadius::same(12),
@@ -501,6 +532,13 @@ pub fn menu(
                             }
                         }
                     });
+                ui.ctx().data_mut(|d| {
+                    if let Some(fid) = focused_now {
+                        d.insert_temp(last_focus_id, fid);
+                    } else {
+                        d.remove::<Id>(last_focus_id);
+                    }
+                });
             });
         });
 
@@ -509,7 +547,10 @@ pub fn menu(
 
     if chosen.is_some() {
         *open = false;
-        ctx.data_mut(|d| d.remove::<bool>(init_id));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(init_id);
+            d.remove::<Id>(last_focus_id);
+        });
         ctx.memory_mut(|m| m.request_focus(id));
         feedback_hook::report(ctx, nightjar_policy::ui_feedback_contract::Event::Confirm);
         return chosen;
@@ -518,7 +559,10 @@ pub fn menu(
     // Outside click caught by the foreground backdrop dismisses without passing through.
     if backdrop_resp.clicked() || backdrop_resp.secondary_clicked() {
         *open = false;
-        ctx.data_mut(|d| d.remove::<bool>(init_id));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(init_id);
+            d.remove::<Id>(last_focus_id);
+        });
         ctx.memory_mut(|m| m.request_focus(id));
     }
 
@@ -527,5 +571,81 @@ pub fn menu(
 
 /// Resets cached popover focus initialization when closing programmatically.
 pub fn reset_focus_state(ctx: &Context, id: Id) {
-    ctx.data_mut(|d| d.remove::<bool>(id.with("init-focus")));
+    ctx.data_mut(|d| {
+        d.remove::<bool>(id.with("init-focus"));
+        d.remove::<Id>(id.with("last-focus"));
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_scroll_is_not_snapped_back_while_focus_remains_unchanged() {
+        let ctx = Context::default();
+        crate::theme::own_palette();
+        crate::theme::apply(&ctx);
+        let id = Id::unique("test-scroll-popover");
+        let items: Vec<PopoverItem> = (0..30)
+            .map(|i| PopoverItem {
+                id: format!("item-{i}"),
+                label: format!("Item {i}"),
+                count: None,
+                selected: i == 0,
+                leading: PopoverLeading::None,
+            })
+            .collect();
+        let anchor = Rect::from_min_size(pos2(20.0, 20.0), vec2(180.0, 32.0));
+        let mut open = true;
+        let run = |raw: egui::RawInput, open: &mut bool| {
+            let mut out = ctx.run_ui(raw, |ui| {
+                let _ = menu(ui.ctx(), id, anchor, &items, open);
+            });
+            out.textures_delta.clear();
+        };
+        let base_input = || egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+            ..Default::default()
+        };
+
+        // Initial frames establish focus on item 0.
+        run(base_input(), &mut open);
+        run(base_input(), &mut open);
+        let row0_id = id.with(("row", 0usize, &"item-0".to_owned()));
+        let row25_id = id.with(("row", 25usize, &"item-25".to_owned()));
+        let row_top = |rid: Id| ctx.read_response(rid).map(|r| r.rect.top());
+        let top_initial = row_top(row0_id).expect("row 0 laid out");
+
+        // Scroll downward over the open popup with mouse wheel while focus stays on row 0.
+        let mut wheel = base_input();
+        wheel
+            .events
+            .push(egui::Event::PointerMoved(pos2(100.0, 150.0)));
+        wheel.events.push(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -120.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: Modifiers::NONE,
+        });
+        run(wheel, &mut open);
+        run(base_input(), &mut open);
+        run(base_input(), &mut open);
+        let top_after_wheel = row_top(row0_id).expect("row 0 top after wheel");
+        assert!(
+            top_after_wheel < top_initial - 20.0,
+            "expected wheel scroll to keep list scrolled up ({top_after_wheel} vs {top_initial})"
+        );
+
+        // Moving keyboard focus to another row still scrolls to keep the focused row visible.
+        ctx.memory_mut(|m| m.request_focus(row25_id));
+        run(base_input(), &mut open);
+        run(base_input(), &mut open);
+        let top_after_jump = row_top(row0_id).expect("row 0 top after focus jump");
+        assert!(
+            top_after_jump < top_after_wheel - 20.0,
+            "moving focus to row 25 should scroll further ({top_after_jump} vs {top_after_wheel})"
+        );
+    }
 }

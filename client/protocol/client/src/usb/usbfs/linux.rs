@@ -2,15 +2,17 @@
 //! or a `/dev/bus/usb` node opened on Linux.
 
 use std::os::fd::RawFd;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::RwLock;
 use std::time::Duration;
 
 use super::abi::*;
-use super::{Errno, Kernel, Ready, Urb, EINTR};
+use super::{EINTR, Errno, Kernel, Ready, Urb};
 
 /// A usbfs device, on a descriptor of its own.
 pub struct Usbfs {
-    fd: AtomicI32,
+    /// Read-locked during non-blocking/bounded syscalls (`ioctl`, `pread`, `fstat`) and
+    /// write-locked by `close()` so `libc::close(fd)` can never race an active fd syscall.
+    fd: RwLock<RawFd>,
 }
 
 fn errno() -> Errno {
@@ -29,18 +31,22 @@ impl Usbfs {
             return Err(errno());
         }
         Ok(Self {
-            fd: AtomicI32::new(own),
+            fd: RwLock::new(own),
         })
     }
 
     fn fd(&self) -> RawFd {
-        self.fd.load(Ordering::SeqCst)
+        *self.fd.read().unwrap_or_else(|e| e.into_inner())
     }
 
     /// The ioctl's result, retried on EINTR.
     fn ioctl(&self, request: u32, arg: *mut libc::c_void) -> Result<i32, Errno> {
+        let fd = self.fd.read().unwrap_or_else(|e| e.into_inner());
+        if *fd < 0 {
+            return Err(Errno(libc::ENODEV));
+        }
         loop {
-            let result = unsafe { libc::ioctl(self.fd(), request as _, arg) };
+            let result = unsafe { libc::ioctl(*fd, request as _, arg) };
             if result >= 0 {
                 return Ok(result);
             }
@@ -51,18 +57,32 @@ impl Usbfs {
         }
     }
 
-    /// The speed sysfs has for this descriptor's device node, where it is readable.
-    fn sysfs_speed(&self) -> Option<u32> {
+    /// Reads a sysfs attribute for this descriptor's device node, where it is readable.
+    fn sysfs_attr(&self, attr: &str) -> Option<String> {
+        let fd = self.fd.read().unwrap_or_else(|e| e.into_inner());
+        if *fd < 0 {
+            return None;
+        }
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(self.fd(), &mut stat) } != 0 {
+        if unsafe { libc::fstat(*fd, &mut stat) } != 0 {
             return None;
         }
         let dev = stat.st_rdev as u64;
         let major = ((dev >> 8) & 0xfff) | ((dev >> 32) & !0xfff);
         let minor = (dev & 0xff) | ((dev >> 12) & !0xff);
-        let megabits =
-            std::fs::read_to_string(format!("/sys/dev/char/{major}:{minor}/speed")).ok()?;
+        std::fs::read_to_string(format!("/sys/dev/char/{major}:{minor}/{attr}")).ok()
+    }
+
+    /// The speed sysfs has for this descriptor's device node, where it is readable.
+    fn sysfs_speed(&self) -> Option<u32> {
+        let megabits = self.sysfs_attr("speed")?;
         super::speed_of_megabits(megabits.trim())
+    }
+
+    /// The active configuration sysfs has for this device node, where it is readable.
+    fn sysfs_configuration(&self) -> Option<u8> {
+        let text = self.sysfs_attr("bConfigurationValue")?;
+        super::parse_sysfs_configuration(&text)
     }
 
     fn with_uint(&self, request: u32, value: u32) -> Result<(), Errno> {
@@ -84,12 +104,16 @@ impl Usbfs {
 
 impl Kernel for Usbfs {
     fn descriptors(&self) -> Result<Vec<u8>, Errno> {
+        let fd = self.fd.read().unwrap_or_else(|e| e.into_inner());
+        if *fd < 0 {
+            return Err(Errno(libc::ENODEV));
+        }
         let mut raw = Vec::new();
         let mut chunk = [0u8; 4096];
         loop {
             let n = unsafe {
                 libc::pread(
-                    self.fd(),
+                    *fd,
                     chunk.as_mut_ptr().cast(),
                     chunk.len(),
                     raw.len() as libc::off_t,
@@ -105,6 +129,9 @@ impl Kernel for Usbfs {
     }
 
     fn configuration(&self) -> Result<u8, Errno> {
+        if let Some(configuration) = self.sysfs_configuration() {
+            return Ok(configuration);
+        }
         let mut value = [0u8];
         match self.control_in(0x80, 8, 0, 0, &mut value)? {
             1 => Ok(value[0]),
@@ -224,7 +251,8 @@ impl Kernel for Usbfs {
     }
 
     fn close(&self) {
-        let fd = self.fd.swap(-1, Ordering::SeqCst);
+        let mut guard = self.fd.write().unwrap_or_else(|e| e.into_inner());
+        let fd = std::mem::replace(&mut *guard, -1);
         if fd >= 0 {
             unsafe { libc::close(fd) };
         }

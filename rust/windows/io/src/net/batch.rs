@@ -7,6 +7,7 @@ use super::{
     reply::ReplySocket,
 };
 use anyhow::Result;
+use butterpollo_media_policy::network_pacing::FrameRetryBudget;
 use std::{
     net::{IpAddr, SocketAddr, UdpSocket},
     os::windows::io::AsRawSocket,
@@ -61,10 +62,8 @@ pub struct Batch {
     pub dont_fragment: bool,
     /// Enabled by the sender only for pacing traces.
     pub waits: Option<WritableWaits>,
-    /// The frame in flight (see [`Batch::begin_frame`]): its own deadline,
-    /// and the deadline its batches share once one met a full socket. `None`
-    /// outside a frame, where one batch waits [`super::WRITABLE_WAIT`] on its own.
-    pub(super) frame: Option<FrameWait>,
+    /// Socket wait shared by all sends of this frame, including successful retries.
+    pub(super) frame: Option<FrameRetryBudget>,
     pub(super) unreported: u64,
     pub(super) reported: Option<std::time::Instant>,
     pub(super) unreported_route: u64,
@@ -75,7 +74,7 @@ pub struct Batch {
     /// The control data and address of the last segmented send, rebuilt only
     /// when the peer, the first packet's size or the source changes.
     pub(super) segmented: Option<Segmented>,
-    /// Reusable high-resolution backoff timer borrowed into each congested batch's
+    /// Reusable high-resolution backoff timer moved into each batch's
     /// [`WaitBudget`] instead of creating and closing a kernel timer per batch.
     pub(super) backoff_timer: Option<crate::os_helpers::Timer>,
 }
@@ -106,62 +105,53 @@ impl Default for Batch {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct FrameWait {
-    until: std::time::Instant,
-    pub(super) deadline: Option<std::time::Instant>,
-    enobufs_until: Option<std::time::Instant>,
-    enobufs_deadline: Option<std::time::Instant>,
-}
-
 pub(super) fn segmented_retries_in_place(error: WSA_ERROR) -> bool {
     error != WSAENOBUFS
 }
 
 impl Batch {
-    /// Start one video frame: its batches share one wait for room in a full
-    /// socket, up to `wait` from now or [`super::WRITABLE_WAIT`] from the frame's
-    /// first refusal, whichever is later (see [`Batch::frame_wait_spent`]).
+    /// All batches of one video frame share a cumulative wait for socket space.
     pub fn begin_frame(&mut self, wait: std::time::Duration) {
-        let now = std::time::Instant::now();
-        self.frame = Some(FrameWait {
-            until: now + wait,
-            deadline: None,
-            enobufs_until: None,
-            enobufs_deadline: None,
-        });
+        self.begin_frame_with_enobufs(wait, wait);
     }
-    /// Start one video frame with a separate shared retry ceiling for
-    /// transient `WSAENOBUFS` driver pressure, keeping `WSAEWOULDBLOCK` at
-    /// `wait` and adding zero delay when the socket accepts datagrams.
+
+    /// During startup only driver pressure may use the wider ENOBUFS window.
     pub fn begin_frame_with_enobufs(
         &mut self,
         wait: std::time::Duration,
         enobufs_wait: std::time::Duration,
     ) {
-        let now = std::time::Instant::now();
-        self.frame = Some(FrameWait {
-            until: now + wait,
-            deadline: None,
-            enobufs_until: Some(now + enobufs_wait),
-            enobufs_deadline: None,
-        });
+        // A transient segmentation failure disables offload only for this frame.
+        self.offload = true;
+        self.frame = Some(FrameRetryBudget::new(wait, enobufs_wait));
     }
+
     /// The frame is over: a later batch outside a frame gets its own wait.
     pub fn end_frame(&mut self) {
         self.frame = None;
     }
-    /// The frame in flight met a full socket and its shared wait is over:
-    /// its sender gives up the rest of it.
+
     pub fn frame_wait_spent(&self) -> bool {
-        let now = std::time::Instant::now();
-        self.frame.is_some_and(|frame| {
-            [frame.deadline, frame.enobufs_deadline]
-                .into_iter()
-                .flatten()
-                .any(|deadline| now >= deadline)
-        })
+        self.frame.as_ref().is_some_and(FrameRetryBudget::spent)
     }
+
+    /// Both packet layouts carry the same accumulated socket wait and timer
+    /// into the next batch, even when the last retry succeeded.
+    fn with_budget(
+        &mut self,
+        send: impl FnOnce(&mut Self, &mut WaitBudget<'_>) -> Result<usize>,
+    ) -> Result<usize> {
+        let mut budget = WaitBudget {
+            frame: self.frame.take(),
+            owned_timer: self.backoff_timer.take(),
+            ..Default::default()
+        };
+        let result = send(self, &mut budget);
+        self.frame = budget.frame.take();
+        self.backoff_timer = budget.owned_timer.take();
+        result
+    }
+
     /// How many of the leading `packets` one segmented send carries: equal
     /// sizes, then at most one shorter, at most 64 and 65507 bytes in all.
     /// The shorter tail rides along, as it would otherwise take a paced
@@ -224,26 +214,9 @@ impl Batch {
         }
         debug_assert_eq!(slab.len(), count * stride);
         let mut source = socket.source(peer);
-        let mut backoff_timer = self.backoff_timer.take();
-        let mut budget = WaitBudget::for_frame_with_enobufs(
-            self.frame.map(|frame| frame.until),
-            self.frame.and_then(|frame| frame.deadline),
-            self.frame.and_then(|frame| frame.enobufs_until),
-            self.frame.and_then(|frame| frame.enobufs_deadline),
-            Some(&mut backoff_timer),
-        );
-        let dropped = self.dropped;
-        let result =
-            self.send_slab_within(socket, slab, stride, count, peer, &mut source, &mut budget);
-        let budget_deadline = budget.deadline;
-        let budget_enobufs_deadline = budget.enobufs_deadline;
-        drop(budget);
-        self.backoff_timer = backoff_timer;
-        if let Some(frame) = self.frame.as_mut() {
-            frame.deadline = budget_deadline.filter(|_| self.dropped > dropped);
-            frame.enobufs_deadline = budget_enobufs_deadline.filter(|_| self.dropped > dropped);
-        }
-        result
+        self.with_budget(|batch, budget| {
+            batch.send_slab_within(socket, slab, stride, count, peer, &mut source, budget)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -491,28 +464,9 @@ impl Batch {
             return Ok(0);
         }
         let mut source = socket.source(peer);
-        let mut backoff_timer = self.backoff_timer.take();
-        let mut budget = WaitBudget::for_frame_with_enobufs(
-            self.frame.map(|frame| frame.until),
-            self.frame.and_then(|frame| frame.deadline),
-            self.frame.and_then(|frame| frame.enobufs_until),
-            self.frame.and_then(|frame| frame.enobufs_deadline),
-            Some(&mut backoff_timer),
-        );
-        let dropped = self.dropped;
-        let result = self.send_within(socket, packets, peer, &mut source, &mut budget);
-        let budget_deadline = budget.deadline;
-        let budget_enobufs_deadline = budget.enobufs_deadline;
-        drop(budget);
-        self.backoff_timer = backoff_timer;
-        if let Some(frame) = self.frame.as_mut() {
-            // The shared deadline lasts only while the socket stays full: a
-            // batch that dropped nothing ends that spell, and a later refusal
-            // starts a new one with at least WRITABLE_WAIT.
-            frame.deadline = budget_deadline.filter(|_| self.dropped > dropped);
-            frame.enobufs_deadline = budget_enobufs_deadline.filter(|_| self.dropped > dropped);
-        }
-        result
+        self.with_budget(|batch, budget| {
+            batch.send_within(socket, packets, peer, &mut source, budget)
+        })
     }
     fn send_within(
         &mut self,

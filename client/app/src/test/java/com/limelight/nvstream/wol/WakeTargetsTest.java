@@ -123,6 +123,21 @@ public class WakeTargetsTest {
     }
 
     @Test
+    public void aWakeReplyWithoutUsableAdaptersKeepsTheLastGoodTargets() throws Exception {
+        transport.reply("pc", "wake", ok(WAKE));
+        targets.store("pc", client().wake());
+        WakeTargets.Targets working = targets.load("pc");
+        assertEquals(2, working.macs.size());
+        assertEquals(2, working.broadcasts.size());
+
+        transport.reply("pc", "wake", ok("{\"revision\":2,\"primary\":\"00:00:00:00:00:00\",\"targets\":[]}"));
+        targets.store("pc", client().wake());
+        WakeTargets.Targets saved = targets.load("pc");
+        assertEquals(working.macs, saved.macs);
+        assertEquals(working.broadcasts, saved.broadcasts);
+    }
+
+    @Test
     public void aFailedReadKeepsTheStoredTargets() throws Exception {
         transport.reply("pc", "wake", ok(WAKE));
         targets.store("pc", client().wake());

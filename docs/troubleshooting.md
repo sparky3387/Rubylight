@@ -16,17 +16,17 @@ Start with the stream card on **Home**, **Help → Log analysis** and the host l
 
 ## Setup or the host says this PC cannot run Rubylight
 
-Rubylight encodes on an AMD Radeon GPU through the AMF video encoder in AMD's driver, or on an NVIDIA GPU through NVENC in NVIDIA's driver, on Windows 10 or 11. Setup checks before it installs or updates anything, and the host checks at startup and for every stream.
+Rubylight uses AMD AMF, NVIDIA NVENC or Intel Quick Sync on Windows 10 and 11. Setup checks before it installs or updates anything, and the host checks at startup and for every stream.
 
 | Message | What it means and what to do |
 | --- | --- |
-| "...this PC has only Intel ..." | There is no AMD or NVIDIA GPU. Use [Rubylight 2.6.x](https://github.com/RamazanKara/Rubylight/releases/tag/v2.6.0), which supports Intel graphics. |
-| "...Windows lists no graphics card with a working driver..." | Windows shows no graphics driver, only the basic display adapter. If the PC has a Radeon or an NVIDIA GPU, install its graphics driver from amd.com/support or nvidia.com/drivers, then run setup again. On Intel graphics, use 2.6.x. |
+| Quick Sync cannot start or a codec is unavailable | Check that the selected adapter is the Intel GPU, install the current Intel graphics driver, then try H.264 in SDR. Look in the host log for the result of the codec probe. A GPU can decode a format without supporting hardware encoding for it. |
+| "...Windows lists no graphics card with a working driver..." | Windows shows no graphics driver, only the basic display adapter. Install the graphics driver from AMD, NVIDIA or Intel, then run setup again. |
 | "...its driver has no AMF video encoder (amfrt64.dll is missing...)" | The AMD GPU is there, but its driver lacks the encoder. Install the latest AMD Radeon graphics driver (the full Adrenalin package, not only Windows Update's basic driver), restart Windows if it asks, then run setup again. |
 | "...its driver has no NVENC video encoder (nvEncodeAPI64.dll is missing...)" | The NVIDIA GPU is there, but its driver lacks the encoder. Install the latest NVIDIA graphics driver from nvidia.com/drivers, restart Windows if it asks, then run setup again. |
 | "AMF could not start on ..." in the console | The AMD driver is present but AMF did not start. Update the Radeon driver. At the sign-in screen, or after a disconnected Remote Desktop session, sign in at the PC first. |
 | "NVENC could not start on ..." in the console | The NVIDIA driver is present but NVENC did not start. Update the NVIDIA driver. At the sign-in screen, or after a disconnected Remote Desktop session, sign in at the PC first. |
-| "... is neither an AMD nor an NVIDIA graphics card ... This PC also has ..." | A monitor or the **Graphics card** setting points at the Intel GPU of a PC that also has an AMD or NVIDIA GPU. Connect the monitor to that GPU, choose it under **All settings → Picture → Encoder → Graphics card**, or switch to WGC capture (Desktop Duplication captures on the GPU that drives the monitor), and reconnect. |
+| "... is not an AMD, NVIDIA or Intel graphics card ..." | Choose a supported GPU under **All settings → Picture → Encoder → Graphics card**. Desktop Duplication captures on the GPU driving the monitor. Try Windows Graphics Capture if the monitor is on another GPU. |
 
 A Moonlight client that cannot start a stream on such a PC shows "No video encoder is ready" with the same advice. The console's warnings and `butterpollo.log` hold the specific reason.
 
@@ -217,7 +217,11 @@ If it happens on your PC:
 
 ## Monitors stay on, or the display layout does not return
 
-Check **All settings → Picture → Streamed display** and app or device overrides first. The **Extend** layouts intentionally keep physical displays alongside the virtual display; exclusive and isolated layouts behave differently. A client may also request its own virtual-display arrangement.
+Check **All settings → Picture → Streamed display → Monitor layout while streaming** and any app or device overrides. The **Extend** layouts keep physical displays on. A client can also request its own layout.
+
+If the picture keeps going black for a few seconds with **Exclusive (monitors off)**, try **Extend (make stream primary)** for one stream. If that stops the blackouts, note the time of the affected stream and include the host log with your report. A monitor can return from standby or Windows can deactivate the virtual display, forcing another layout change.
+
+In Exclusive, Rubylight leaves a monitor on for the rest of the stream after its third qualifying return within five minutes. This limit applies during virtual display recovery too. Each monitor has its own count. Returns around the lock screen, a UAC prompt or a session switch have a grace period.
 
 Check **When a device disconnects**, **Restore delay** and **Keep a disconnected display for** against how long you want displays kept. An app or a retained remote-monitor session may still own a display after video disconnects.
 
@@ -261,6 +265,10 @@ Check the stream card in the console first.
 - **"…its device permissions do not allow it"**: the device lacks that input permission. Devices paired after the first get the permissions chosen at pairing (**Watch only** has no input), or view-only permissions when no choice was made. Turn on **Controllers** (or Touch, Pen, Mouse, Keyboard) for it under **Devices**, then reconnect.
 - **"Virtual gamepad driver unavailable"**: the virtual gamepad driver could not be opened. Run the installer again with the gamepad driver selected.
 - **"Xbox 360 (ViGEmBus) controller unavailable"** or **"DualShock 4 (ViGEmBus) controller unavailable"**: that controller type is chosen and ViGEmBus could not be opened. The installer doesn't bring it: install [ViGEmBus](https://github.com/nefarius/ViGEmBus/releases), or choose another controller type.
+
+## Only LT and RT work in a game or menu
+
+If the virtual Xbox controller works elsewhere but only its triggers work in a menu such as RetroBat, fully quit the menu and start it from Rubylight with the controller connected. [Xbox compatibility in SDL games](configuration.md#controllers) applies automatically for one to four virtual Xbox One or Xbox Series pads. If you connect after launch, choose **On** for that game and relaunch it. The game may recognize the pad as a new controller and ask you to map it again.
 
 ## reWASD or another tool doesn't see the virtual controller
 
@@ -313,9 +321,13 @@ Set **Log level** to **Debug** before reproducing so the log includes `Playnite 
 
 Open **All settings → Picture → Integrations → Frame limiter** during the affected stream. Record **Configured**, **Active now**, the RTSS detection and running state, and **RTSS folder**. A missing tray icon alone does not show whether the limiter is active.
 
-In **All settings → Picture**, check **Limiter**, **Frame limit** and **Virtual display refresh** in the **Frame limiter** group, and **RTSS folder** in the collapsed **RTSS** group. **None** turns limiting off. Physical-monitor streams need **Limit every stream** for a cap on every stream; virtual-display policy can apply its own cap. A frame limit of `0` follows the stream rate, including fractional values such as 59.94.
+In **All settings → Picture → Frame limiter**, check **Frame limiter**, **Custom FPS cap** and **Virtual display refresh rate**. Choose **Always (physical and virtual)** for a cap on every stream, or **Off (never use RTSS)** to disable it. A custom cap of `0` follows the stream rate, including fractional values such as 59.94.
 
-The folder must contain the RTSS executable and its hook library, not just a shortcut. If the log says RTSS requires administrator privileges, start RTSS as administrator before streaming or use Rubylight's installed service. If it is found and running but one game ignores the limit, check that game's RTSS profile and include the game and graphics API in the report. If RTSS's window keeps your own limit during a stream, Rubylight could not reach the elevated RTSS: use the installed service, or run a portable copy as administrator. RTSS 7.3.7 ignores edits of its settings file and takes a new limit only through its own interface, which Rubylight uses; the log line `RTSS frame limit applied and verified` names the RTSS version.
+If RTSS shows the requested limit but the game still runs faster, compare the game's FPS with the cap. A verified profile write tells you which settings RTSS accepted. Only the game’s frame rate shows whether the cap took effect. If Automatic selected NVIDIA Reflex, try **All settings → Picture → RTSS → RTSS sync mode → Asynchronous**, save and reconnect to the same game. Setting it in Rubylight keeps your choice across streams. Check for game and device overrides if the mode changes again. Select **Automatic** to undo the test.
+
+If detection fails, check **All settings → Picture → RTSS → RTSS install folder**. The folder must contain the RTSS executable and its hook library. If the log says RTSS requires administrator privileges, start RTSS as administrator before streaming or use Rubylight's installed service. If only one game ignores the limit, check that game's RTSS profile and include the game, graphics API, driver and sync mode in the report. The log line `RTSS frame limit applied and verified` names the RTSS version.
+
+If RTSS keeps showing your previous limit during a stream, check whether Rubylight can reach an elevated RTSS instance. Use the installed service or run the portable host as administrator. RTSS 7.3.7 ignores edits to its settings file while running. Rubylight uses the RTSS interface to change the limit.
 
 Rubylight restores limiter values after the last stream owning the limit disconnects, and a game keeping its display does not keep the cap active. If a cap remains, check for another pending or connected stream and keep the before, during and after values with the log.
 

@@ -6,7 +6,6 @@
     <string name="open_play_menu_stop">Не открывать при запуске Nightjar</string>
     <string name="open_play_countdown">Запуск на %1$s через %2$d</string>
     <string name="open_play_skipped">%1$s не запустилась в прошлый раз, поэтому Nightjar открылся как обычно.</string>
-    <string name="open_play_chosen">%1$s откроется при запуске Nightjar</string>
     <string name="open_play_continue">Продолжить %1$s</string>
     <string name="open_play_not_listed">На %1$s больше нет этой игры</string>
     <string name="open_play_no_list">%1$s не передал список игр</string>

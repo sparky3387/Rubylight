@@ -81,7 +81,7 @@ pub(super) fn wait_for_monitor(
             next_recovery = Instant::now() + Duration::from_secs(1);
         }
         std::thread::sleep(
-            Duration::from_millis(50).min(deadline.saturating_duration_since(Instant::now())),
+            Duration::from_millis(10).min(deadline.saturating_duration_since(Instant::now())),
         );
     }
 }

@@ -262,16 +262,19 @@ fn a_bitrate_is_in_the_unit_of_the_launch() {
         decide(&request(9, 20_000, 0), &halves, &config(0)).bitrate_kbps,
         Some(8_988)
     );
-    // Above 80 % the launch takes no share off, and neither does a request.
-    let whole = launched_under(20_000, 0, &fec(90));
-    assert_eq!(whole.bitrate_kbps, 18_988);
-    let wholes = Stream {
-        launched: &whole,
+    // Above 80 % the launch's share stops at 80 % (`fec_percentage` clamps
+    // there instead of dropping error correction to zero), and a request
+    // keeps that share whatever the setting says by now: 20 Mbps less 80 %,
+    // 512 Kbps of audio and the overhead the remainder leaves room for.
+    let clamped = launched_under(20_000, 0, &fec(90));
+    assert_eq!(clamped.bitrate_kbps, 3_140);
+    let clampeds = Stream {
+        launched: &clamped,
         ..stream
     };
     assert_eq!(
-        decide(&request(10, 20_000, 0), &wholes, &fec(20)).bitrate_kbps,
-        Some(18_988)
+        decide(&request(10, 20_000, 0), &clampeds, &fec(20)).bitrate_kbps,
+        Some(3_140)
     );
 }
 

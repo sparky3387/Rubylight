@@ -203,17 +203,22 @@ impl Sealer {
 
 /// How many sequence numbers behind the newest the replay window still takes. All channels
 /// share one sequence, and a 4K frame with its FEC runs to hundreds of datagrams, so a window of
-/// 64 would drop video datagrams that audio or control overtook.
-const WINDOW_BITS: u64 = 512;
+/// 64 would drop video datagrams that audio or control overtook; reordering across a
+/// tunneled path can grow far past that, so the window covers 8192 behind the newest.
+const WINDOW_BITS: u64 = 8192;
 const WINDOW_WORDS: usize = (WINDOW_BITS / 64) as usize;
+/// An 8192-bit window can straddle `WINDOW_WORDS + 1 = 129` distinct 64-bit words simultaneously
+/// (e.g. `seq = 1` in word 0 and `seq = 8192` in word 128); round up to the next power of two so
+/// modular ring indexing never aliases live words and compiles to a bitmask.
+const RING_WORDS: usize = (WINDOW_WORDS + 1).next_power_of_two();
 
 /// One direction's receiving side, with a replay window.
 pub struct Opener {
     key: Aead,
     tag: [u8; 8],
     highest: u64,
-    /// Bit `n` (word `n / 64`, bit `n % 64`) is set when `highest - n` was taken.
-    window: [u64; WINDOW_WORDS],
+    /// Modular ring buffer indexed by `(seq >> 6) & (RING_WORDS - 1)`, bit `seq & 63`.
+    window: [u64; RING_WORDS],
 }
 
 /// What an opened datagram holds.
@@ -230,7 +235,7 @@ impl Opener {
             key: Aead::new(key),
             tag,
             highest: 0,
-            window: [0; WINDOW_WORDS],
+            window: [0; RING_WORDS],
         }
     }
 
@@ -285,40 +290,47 @@ impl Opener {
             return true;
         }
         let behind = self.highest - seq;
-        behind < WINDOW_BITS && !self.taken(behind)
+        behind < WINDOW_BITS && !self.taken(seq)
     }
 
-    fn taken(&self, behind: u64) -> bool {
-        self.window[(behind / 64) as usize] & (1 << (behind % 64)) != 0
+    fn slot(seq: u64) -> (usize, u64) {
+        let word = ((seq >> 6) as usize) & (RING_WORDS - 1);
+        let bit = 1u64 << (seq & 63);
+        (word, bit)
     }
 
-    fn mark(&mut self, behind: u64) {
-        self.window[(behind / 64) as usize] |= 1 << (behind % 64);
+    fn taken(&self, seq: u64) -> bool {
+        let (word, bit) = Self::slot(seq);
+        self.window[word] & bit != 0
+    }
+
+    fn mark(&mut self, seq: u64) {
+        let (word, bit) = Self::slot(seq);
+        self.window[word] |= bit;
     }
 
     fn accept(&mut self, seq: u64) {
         if seq > self.highest {
-            self.shift(seq - self.highest);
+            self.advance_to(seq);
             self.highest = seq;
         }
-        self.mark(self.highest - seq);
+        self.mark(seq);
     }
 
-    /// Moves the window `shift` sequence numbers on: every bit `n` becomes bit `n + shift`.
-    fn shift(&mut self, shift: u64) {
-        if shift >= WINDOW_BITS {
-            self.window = [0; WINDOW_WORDS];
+    /// Clears only the ring-buffer words newly entered between `self.highest` and `seq`.
+    fn advance_to(&mut self, seq: u64) {
+        let prev_word = self.highest >> 6;
+        let new_word = seq >> 6;
+        let words = new_word - prev_word;
+        if words == 0 {
             return;
         }
-        let words = (shift / 64) as usize;
-        let bits = (shift % 64) as u32;
-        for i in (0..WINDOW_WORDS).rev() {
-            let low = i.checked_sub(words).map_or(0, |j| self.window[j]);
-            let carry = match i.checked_sub(words + 1) {
-                Some(j) if bits != 0 => self.window[j] >> (64 - bits),
-                _ => 0,
-            };
-            self.window[i] = (low << bits) | carry;
+        if words >= RING_WORDS as u64 {
+            self.window.fill(0);
+            return;
+        }
+        for word in (prev_word + 1)..=new_word {
+            self.window[(word as usize) & (RING_WORDS - 1)] = 0;
         }
     }
 }
@@ -520,13 +532,70 @@ mod tests {
         assert!(opener.open(&datagrams[370]).is_none());
         assert!(opener.open(&datagrams[50]).is_some());
         assert!(opener.open(&datagrams[50]).is_none());
-        // 512 or more behind is too old to tell from a replay.
+        // 512 behind is well inside the widened window now.
         assert!(opener.open(&datagrams[1100]).is_some());
-        assert!(opener.open(&datagrams[1100 - 512]).is_none());
+        assert!(opener.open(&datagrams[1100 - 512]).is_some());
+        assert!(opener.open(&datagrams[1100 - 512]).is_none(), "a replay");
         assert!(opener.open(&datagrams[1100 - 511]).is_some());
         // Moving on by 99 keeps what was taken.
         assert!(opener.open(&datagrams[1199]).is_some());
         assert!(opener.open(&datagrams[1100]).is_none());
         assert!(opener.open(&datagrams[1150]).is_some());
+    }
+
+    #[test]
+    fn datagrams_within_the_widened_window_still_open() {
+        let sealer = Sealer::new(&[1; 32], [2; 8], [0; 16]);
+        let datagrams: Vec<Vec<u8>> = (0..9000)
+            .map(|n| sealer.seal(Kind::Media, (n % 4) as u8, &[n as u8; 3]))
+            .collect();
+        let mut opener = Opener::new(&[1; 32], [2; 8]);
+        // Newest (sequence 9000) first, then the edges of the 8192 window:
+        // 8191 behind still opens, 8192 behind is too old to tell from a replay.
+        assert!(opener.open(&datagrams[8999]).is_some());
+        assert!(opener.open(&datagrams[8999 - 8191]).is_some());
+        assert!(opener.open(&datagrams[8999 - 8191]).is_none(), "a replay");
+        assert!(opener.open(&datagrams[8999 - 8192]).is_none());
+        // Far inside the window, across many word boundaries.
+        assert!(opener.open(&datagrams[8999 - 4000]).is_some());
+        assert!(opener.open(&datagrams[8999 - 512]).is_some());
+    }
+
+    #[test]
+    fn ring_window_handles_exact_8192_boundary_and_wraparound() {
+        let sealer = Sealer::new(&[1; 32], [2; 8], [0; 16]);
+        let mut opener = Opener::new(&[1; 32], [2; 8]);
+        let seq1 = sealer.seal(Kind::Media, 0, b"a");
+        assert!(opener.open(&seq1).is_some());
+        // Advance straight to seq 8192 (exact 8191 behind seq 1): seq 1 must remain recorded
+        // (not overwritten by word 128) so replaying seq 1 is rejected.
+        for _ in 2..8192 {
+            let _ = sealer.seal(Kind::Media, 0, b"skip");
+        }
+        let seq8192 = sealer.seal(Kind::Media, 0, b"b");
+        assert!(opener.open(&seq8192).is_some());
+        assert!(
+            opener.open(&seq1).is_none(),
+            "seq 1 replay must be rejected at highest=8192"
+        );
+
+        // Advance across a full 256-word ring cycle (> 16,384 packets) and verify stale bits from
+        // the earlier epoch are cleared cleanly so new sequences at the same slot open once.
+        for _ in 8193..16_385 {
+            let _ = sealer.seal(Kind::Media, 0, b"skip");
+        }
+        let seq16385 = sealer.seal(Kind::Media, 0, b"c");
+        assert!(opener.open(&seq16385).is_some());
+        assert!(opener.open(&seq16385).is_none());
+
+        // Advancing by more than RING_WORDS words in a single jump clears the entire ring.
+        for _ in 16_386..40_000 {
+            let _ = sealer.seal(Kind::Media, 0, b"skip");
+        }
+        let seq40000 = sealer.seal(Kind::Media, 0, b"d");
+        let seq40001 = sealer.seal(Kind::Media, 0, b"e");
+        assert!(opener.open(&seq40001).is_some());
+        assert!(opener.open(&seq40000).is_some());
+        assert!(opener.open(&seq40000).is_none());
     }
 }

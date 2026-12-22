@@ -541,3 +541,142 @@ fn running_guard_releases_flag_even_after_panic_and_watch_defers_while_streaming
     watch(&f.host);
     assert_eq!(f.host.apps.read().unwrap().len(), before);
 }
+
+#[test]
+fn artwork_conversion_waits_when_the_pass_budget_is_spent() {
+    let f = crate::state::test_support::Fixture::new();
+    // A 1x1 PNG: enough for the converter to prove a conversion happened.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let source = std::env::temp_dir().join(format!(
+        "rubylight-playnite-png-{}.png",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&source, PNG_1X1).unwrap();
+    std::fs::create_dir_all(f.host.directory.join("covers")).unwrap();
+    let spent = crate::steam::CoverBudget::new(0, Duration::from_secs(60));
+    assert!(
+        png(
+            &f.host,
+            source.to_str().unwrap(),
+            "playnite_budget_test",
+            &spent
+        )
+        .is_none(),
+        "a spent budget defers the conversion"
+    );
+    assert!(
+        !f.host
+            .directory
+            .join("covers/playnite_budget_test.png")
+            .exists(),
+        "nothing was converted on the spent pass"
+    );
+    let budget = crate::steam::CoverBudget::new(1, Duration::from_secs(60));
+    let converted = png(
+        &f.host,
+        source.to_str().unwrap(),
+        "playnite_budget_test",
+        &budget,
+    );
+    assert!(
+        converted.is_some_and(|path| path.is_file()),
+        "the next pass converts"
+    );
+    let _ = std::fs::remove_file(&source);
+}
+
+mod artwork_tests {
+    use super::super::*;
+
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB0, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn playnite_png_rejects_reparse_junction_and_oversized_files_and_caches_valid_cover() {
+        let f = crate::state::test_support::Fixture::new();
+        let temp =
+            std::env::temp_dir().join(format!("rubylight-playnite-hsc07-{}", uuid::Uuid::new_v4()));
+        let real_dir = temp.join("RealArt");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let real_art = real_dir.join("cover.png");
+        std::fs::write(&real_art, PNG_1X1).unwrap();
+
+        let junction = temp.join("JunctionArt");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &real_dir.to_string_lossy(),
+            ])
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let budget = crate::steam::CoverBudget::new(4, Duration::from_secs(60));
+        assert!(
+            png(
+                &f.host,
+                junction.join("cover.png").to_str().unwrap(),
+                "playnite_junction",
+                &budget,
+            )
+            .is_none(),
+            "reparse-point junction source must be rejected"
+        );
+        assert!(
+            !f.host
+                .directory
+                .join("covers/playnite_junction.png")
+                .exists()
+        );
+
+        let oversized = temp.join("oversized.png");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(butterpollo_win_graphics::image::MAX_SOURCE_BYTES + 1)
+            .unwrap();
+        drop(file);
+        assert!(
+            png(
+                &f.host,
+                oversized.to_str().unwrap(),
+                "playnite_oversized",
+                &budget,
+            )
+            .is_none(),
+            "oversized artwork file must be rejected before reading"
+        );
+
+        let converted = png(
+            &f.host,
+            real_art.to_str().unwrap(),
+            "playnite_valid",
+            &budget,
+        )
+        .expect("valid local artwork converts");
+        assert!(converted.is_file());
+        let spent = crate::steam::CoverBudget::new(0, Duration::from_secs(60));
+        assert_eq!(
+            png(
+                &f.host,
+                real_art.to_str().unwrap(),
+                "playnite_valid",
+                &spent
+            ),
+            Some(converted)
+        );
+        let _ = std::fs::remove_dir_all(&temp);
+    }
+}

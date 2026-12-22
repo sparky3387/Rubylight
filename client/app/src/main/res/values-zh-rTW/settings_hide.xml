@@ -7,6 +7,5 @@
     <string name="tag_unused_no_mouse">未使用：未連接滑鼠</string>
     <string name="tag_unused_no_mouse_or_touchpad">未使用：未連接滑鼠或觸控板</string>
     <string name="tag_unused_no_keyboard">未使用：未連接鍵盤</string>
-    <string name="tag_unused_no_fold">未使用：此裝置無法折疊，且螢幕方向不是「隨裝置旋轉」</string>
     <string name="tag_unused_no_touchscreen">未使用：此裝置沒有觸控螢幕</string>
 </resources>

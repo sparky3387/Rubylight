@@ -79,4 +79,14 @@
     <string name="ui_mode_handheld">El cihazı</string>
     <string name="title_control_center_scale">Kontrol Merkezi boyutu</string>
     <string name="summary_control_center_scale">Oyun videosunu ölçeklemeden akış içi Kontrol Merkezinin boyutunu ayarlar. Otomatik, Arayüz ölçeğini izler.</string>
+    <string name="host_menu_hibernate">PC’yi hazırda beklet</string>
+    <string name="host_hibernate_title">%1$s hazırda bekletilsin mi?</string>
+    <string name="host_hibernate_message">PC oturumu diske kaydeder ve kapanır.</string>
+    <string name="host_hibernate_action">Hazırda beklet</string>
+    <string name="host_hibernate_accepted">%1$s hazırda bekletiliyor</string>
+    <string name="host_hibernate_refused_title">%1$s hazırda bekletilemedi</string>
+    <string name="host_hibernate_unconfirmed_title">%1$s yine de hazırda bekletilebilir</string>
+    <string name="title_home_artwork">Ana sayfa görseli</string>
+    <string name="summary_home_artwork">Ana sayfa arkasında öne çıkan oyunun görselini gösterir. Sade bir arka plan için kapatın; karo kapakları ve oyun sayfaları değişmez.</string>
+    <string name="host_menu_manage">Bilgisayarı yönet</string>
 </resources>

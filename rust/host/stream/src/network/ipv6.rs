@@ -48,8 +48,10 @@ fn control_url(bytes: &[u8], location: &Url) -> Result<Url> {
             .context("IPv6 firewall controlURL missing")?
             .trim(),
     )?;
-    if !matches!(url.scheme(), "http" | "https")
+    if url.scheme() != location.scheme()
+        || !matches!(url.scheme(), "http" | "https")
         || url.host_str() != location.host_str()
+        || url.port_or_known_default() != location.port_or_known_default()
         || !url.username().is_empty()
         || url.password().is_some()
     {
@@ -240,13 +242,37 @@ impl Firewall {
         }
     }
 }
+/// Whether an IPv6 address is a normal global unicast address suitable for LAN/IGD
+/// firewall pinholes (excludes Teredo `2001:0::/32`, 6to4 `2002::/16`, and RFC 3849
+/// documentation `2001:db8::/32`).
+pub(super) fn routable_global_ipv6(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[0] & 0xe000 == 0x2000
+        && !(s[0] == 0x2001 && s[1] == 0)
+        && s[0] != 0x2002
+        && !(s[0] == 0x2001 && s[1] == 0x0db8)
+}
+
 pub(super) async fn discover(bind: IpAddr) -> Result<Firewall> {
     let search_deadline = Instant::now() + Duration::from_secs(10);
+    let gateways: Vec<Ipv6Addr> = super::default_gateways()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|ip| match ip {
+            IpAddr::V6(v6) => Some(v6),
+            IpAddr::V4(_) => None,
+        })
+        .collect();
     for interface in if_addrs::get_if_addrs()?
         .into_iter()
         .filter(|i| {
             i.oper_status == if_addrs::IfOperStatus::Up
-                && matches!(i.ip(), IpAddr::V6(ip) if ip.segments()[0] & 0xe000 == 0x2000)
+                && matches!(
+                    i.ip(),
+                    IpAddr::V6(ip)
+                        if routable_global_ipv6(ip)
+                            && (bind.is_unspecified() || bind == IpAddr::V6(ip))
+                )
         })
         .take(8)
     {
@@ -256,21 +282,27 @@ pub(super) async fn discover(bind: IpAddr) -> Result<Firewall> {
         let IpAddr::V6(local) = interface.ip() else {
             continue;
         };
-        if local.segments()[0] & 0xe000 != 0x2000
-            || (!bind.is_unspecified() && bind != IpAddr::V6(local))
-        {
-            continue;
-        }
         let Some(index) = interface.index else {
             continue;
         };
-        let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?;
-        socket.set_only_v6(true)?;
-        socket.set_multicast_if_v6(index)?;
-        socket.set_multicast_hops_v6(2)?;
-        socket.bind(&SocketAddrV6::new(local, 0, 0, index).into())?;
-        socket.set_nonblocking(true)?;
-        let socket = tokio::net::UdpSocket::from_std(socket.into())?;
+        let Ok(socket) = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)
+        else {
+            continue;
+        };
+        if socket.set_only_v6(true).is_err()
+            || socket.set_multicast_if_v6(index).is_err()
+            || socket.set_multicast_hops_v6(2).is_err()
+            || socket
+                .bind(&SocketAddrV6::new(local, 0, 0, index).into())
+                .is_err()
+            || socket.set_nonblocking(true).is_err()
+        {
+            tracing::debug!(%local, index, "skipping IPv6 interface for SSDP discovery");
+            continue;
+        }
+        let Ok(socket) = tokio::net::UdpSocket::from_std(socket.into()) else {
+            continue;
+        };
         let query = format!(
             "M-SEARCH * HTTP/1.1\r\nHOST: [FF02::C]:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {SERVICE}\r\n\r\n"
         );
@@ -286,12 +318,15 @@ pub(super) async fn discover(bind: IpAddr) -> Result<Firewall> {
         }
         let deadline = (Instant::now() + Duration::from_secs(2)).min(search_deadline);
         let mut response = [0; 4096];
-        let client = Client::builder()
+        let Ok(client) = Client::builder()
             .local_address(IpAddr::V6(local))
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(3))
-            .build()?;
+            .build()
+        else {
+            continue;
+        };
         for _ in 0..16 {
             let Ok(Ok((count, peer))) = tokio::time::timeout(
                 deadline.saturating_duration_since(Instant::now()),
@@ -312,7 +347,7 @@ pub(super) async fn discover(bind: IpAddr) -> Result<Firewall> {
                     })
                 });
             if let Some(location) = location
-                && discovered_location(&location, peer.ip(), local)
+                && discovered_location_for_gateways(&location, peer.ip(), local, &gateways)
                 && let Ok(Ok(firewall)) = tokio::time::timeout(
                     search_deadline.saturating_duration_since(Instant::now()),
                     Firewall::from_location(client.clone(), location, local),
@@ -325,7 +360,16 @@ pub(super) async fn discover(bind: IpAddr) -> Result<Firewall> {
     }
     bail!("no IPv6 firewall gateway discovered")
 }
+#[cfg(test)]
 fn discovered_location(location: &Url, peer: IpAddr, local: Ipv6Addr) -> bool {
+    discovered_location_for_gateways(location, peer, local, &[])
+}
+fn discovered_location_for_gateways(
+    location: &Url,
+    peer: IpAddr,
+    local: Ipv6Addr,
+    gateways: &[Ipv6Addr],
+) -> bool {
     if !matches!(location.scheme(), "http" | "https")
         || !location.username().is_empty()
         || location.password().is_some()
@@ -340,8 +384,15 @@ fn discovered_location(location: &Url, peer: IpAddr, local: Ipv6Addr) -> bool {
     }) else {
         return false;
     };
-    IpAddr::V6(host) == peer
-        || matches!(peer, IpAddr::V6(source) if source.is_unicast_link_local() && host.segments()[..4] == local.segments()[..4])
+    if host == local || host.is_loopback() || host.is_unspecified() || host.is_multicast() {
+        return false;
+    }
+    if IpAddr::V6(host) == peer {
+        return true;
+    }
+    matches!(peer, IpAddr::V6(source) if source.is_unicast_link_local()
+        && host.segments()[..4] == local.segments()[..4]
+        && (gateways.is_empty() || gateways.contains(&source) || gateways.contains(&host)))
 }
 #[cfg(test)]
 mod tests {
@@ -362,6 +413,8 @@ mod tests {
         ));
         for url in [
             "http://[2001:db8:2::1]/root.xml",
+            "http://[2001:db8:1::10]/root.xml",
+            "http://[::1]/root.xml",
             "http://example.invalid/root.xml",
             "file:///root.xml",
             "http://user:pass@[2001:db8:1::1]/root.xml",
@@ -372,6 +425,21 @@ mod tests {
                 local
             ));
         }
+        // When default gateways are known, a non-gateway link-local peer cannot pivot
+        // to another host on the /64.
+        let gw: Ipv6Addr = "fe80::1".parse().unwrap();
+        assert!(discovered_location_for_gateways(
+            &Url::parse("http://[2001:db8:1::1]/root.xml").unwrap(),
+            IpAddr::V6(gw),
+            local,
+            &[gw],
+        ));
+        assert!(!discovered_location_for_gateways(
+            &Url::parse("http://[2001:db8:1::2]/root.xml").unwrap(),
+            "fe80::dead".parse().unwrap(),
+            local,
+            &[gw],
+        ));
     }
     #[tokio::test]
     async fn ipv6_soap_round_trip_renews_and_deletes_only_returned_ids() {
@@ -518,5 +586,14 @@ mod tests {
             "<root><service><serviceType>{SERVICE}</serviceType><controlURL>http://example.invalid/control</controlURL></service></root>"
         );
         assert!(control_url(foreign.as_bytes(), &url).is_err());
+        let other_port = format!(
+            "<root><service><serviceType>{SERVICE}</serviceType><controlURL>http://[::1]:1/control</controlURL></service></root>"
+        );
+        assert!(control_url(other_port.as_bytes(), &url).is_err());
+        let other_scheme = format!(
+            "<root><service><serviceType>{SERVICE}</serviceType><controlURL>https://[::1]:{}/control</controlURL></service></root>",
+            url.port().unwrap()
+        );
+        assert!(control_url(other_scheme.as_bytes(), &url).is_err());
     }
 }

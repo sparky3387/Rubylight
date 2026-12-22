@@ -33,7 +33,13 @@ fn private_pipe_checks_peers_bounds_messages_and_reports_disconnect() -> Result<
     // server, just as failed pipe startup does.
     drop(server);
     let (server, name) = Pipe::server(PIPE_PREFIX)?;
+    assert_eq!(server.accept_checked(|_| panic!("no peer yet"))?, None);
     let client = Pipe::client(&name, pid, PIPE_PREFIX)?;
+    assert!(server.accept_checked(|_| Ok(false)).is_err());
+    assert_eq!(
+        server.accept_checked(|actual| Ok(actual == pid))?,
+        Some(pid)
+    );
     assert!(server.connected(pid)?);
     assert!(server.connected(pid.wrapping_add(1)).is_err());
     assert!(server.receive::<Request>()?.is_none());

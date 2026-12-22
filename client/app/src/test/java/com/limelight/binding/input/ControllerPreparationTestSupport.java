@@ -217,6 +217,7 @@ final class ControllerPreparationTestSupport {
         @Override public void bindAudio(NvConnection connection, int number) { audioBindings++; }
         @Override public void controllerAudio(int kind, byte[] payload) { audioPackets++; }
         @Override public void controllerHaptics(int sequence, byte[] pcm) { waveforms++; }
+        @Override public boolean isHeadphoneAudioActive() { return true; }
         @Override public boolean headphoneAudio(short[] samples, int length, float volume) { headphonePackets++; return true; }
         @Override public boolean start() { return true; }
         @Override public void stop() { }

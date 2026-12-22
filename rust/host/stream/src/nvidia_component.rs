@@ -109,6 +109,34 @@ fn data_root(root: &Path) -> Result<&Path> {
         .context("the NVIDIA components' folder has no parent")
 }
 
+/// Whether administrators own `path` and alone may change it, or for a folder
+/// above the component root (not `whole`) move or delete it or what it holds.
+fn administrators_hold(path: &Path, whole: bool) -> Result<(), String> {
+    use butterpollo_session::acl::{Security, security_verdict};
+    use butterpollo_win_io::process::{
+        account_name, open_file_movers, open_file_owner, open_file_writers, open_unfollowed,
+    };
+    use std::os::windows::fs::MetadataExt;
+
+    const LINK: u32 = 0x400;
+    let security = (|| -> anyhow::Result<Security> {
+        let file = open_unfollowed(path, true)?;
+        Ok(Security {
+            link: file.metadata()?.file_attributes() & LINK != 0,
+            owner: open_file_owner(&file)?,
+            writers: if whole {
+                open_file_writers(&file)
+            } else {
+                open_file_movers(&file)
+            }?,
+        })
+    })()
+    .map_err(|e| format!("cannot check who may change {}: {e:#}", path.display()))?;
+    security_verdict(&path.display().to_string(), &security, |sid| {
+        account_name(sid).unwrap_or_else(|| "another account".into())
+    })
+}
+
 /// Refuse a folder that is not this host's own: a link on the way to it, or
 /// for an elevated host ([`elevated`]), a folder from it up to the host's
 /// data root that anyone but administrators may change, or one they don't
@@ -119,16 +147,10 @@ fn data_root(root: &Path) -> Result<&Path> {
 /// folder down to the components open, which is what keeps the paths it
 /// checked naming the files it loads.
 fn trusted(folder: &Path, data_root: &Path, elevated: bool) -> Result<()> {
-    trusted_with(
-        folder,
-        data_root,
-        elevated,
-        crate::neural::folder::administrators_hold,
-    )
+    trusted_with(folder, data_root, elevated, administrators_hold)
 }
 
-/// [`trusted`], with `hold` in place of
-/// [`crate::neural::folder::administrators_hold`].
+/// [`trusted`], with `hold` in place of [`administrators_hold`].
 fn trusted_with(
     folder: &Path,
     data_root: &Path,
@@ -200,12 +222,20 @@ pub fn component_for(profile: &Path) -> Result<Component> {
         &butterpollo_session::paths::data_root(),
     );
     let data_root = data_root(&root)?;
+    let root_hold = Hold::new([root.as_path(), data_root]).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            anyhow!("the NVIDIA components are not installed")
+        } else {
+            anyhow::Error::new(error).context("cannot open the NVIDIA components' folders")
+        }
+    })?;
+    let elevated = elevated();
+    trusted(&root, data_root, elevated)?;
     let record = Record::read(&root)?.context("the NVIDIA components are not installed")?;
     let folder = record.files(&root);
     let hold = Hold::new([folder.as_path(), root.as_path(), data_root])
         .context("cannot open the NVIDIA components' folders")?;
-    let elevated = elevated();
-    trusted(&root, data_root, elevated)?;
+    drop(root_hold);
     trusted(&folder, data_root, elevated)?;
     Ok(Component {
         folder,
@@ -278,6 +308,39 @@ fn end(h: &Shared, error: Option<String>) {
     };
 }
 
+/// Ensures an in-progress NVIDIA component job cannot remain wedged if its
+/// task panics or is cancelled before calling [`JobGuard::finish`].
+struct JobGuard {
+    h: Shared,
+    finished: bool,
+}
+
+impl JobGuard {
+    fn begin(h: &Shared, phase: &'static str) -> Result<Self, String> {
+        begin(h, phase)?;
+        Ok(Self {
+            h: h.clone(),
+            finished: false,
+        })
+    }
+
+    fn finish(mut self, error: Option<String>) {
+        self.finished = true;
+        end(&self.h, error);
+    }
+}
+
+impl Drop for JobGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            end(
+                &self.h,
+                Some("The NVIDIA components operation stopped unexpectedly.".into()),
+            );
+        }
+    }
+}
+
 /// The user's download: refused during a stream, whose bandwidth it would
 /// take, and on a PC without an NVIDIA GPU.
 pub fn install(h: &Shared) -> Result<(), String> {
@@ -287,12 +350,12 @@ pub fn install(h: &Shared) -> Result<(), String> {
     if crate::updater::streaming(h) {
         return Err("End the stream first: the download would take bandwidth from it.".into());
     }
-    begin(h, "download")?;
+    let guard = JobGuard::begin(h, "download")?;
     let h = h.clone();
     tokio::spawn(async move {
         let result = fetch(&h).await;
         let outcome = finish(&h, result).await;
-        end(&h, outcome.err());
+        guard.finish(outcome.err());
     });
     Ok(())
 }
@@ -303,17 +366,20 @@ pub fn remove(h: &Shared) -> Result<(), String> {
     if crate::updater::streaming(h) {
         return Err("End the stream first: it may be using the NVIDIA components.".into());
     }
-    begin(h, "remove")?;
+    let guard = JobGuard::begin(h, "remove")?;
     loader::set_component(None);
     h.nvidia_enhancements.store(0, Ordering::Release);
-    h.nvidia_enhancement_errors.lock().unwrap().clear();
+    h.nvidia_enhancement_errors
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clear();
     let root = root(h);
     let result = forget(&root).map_err(|error| format!("{error:#}"));
     match &result {
         Ok(()) => tracing::info!("NVIDIA components removed"),
         Err(error) => tracing::error!(%error, "the NVIDIA components were not removed"),
     }
-    end(h, result.clone().err());
+    guard.finish(result.clone().err());
     result
 }
 
@@ -323,7 +389,10 @@ fn forget(root: &Path) -> Result<()> {
     if !exists(root)? {
         return Ok(());
     }
-    trusted(root, data_root(root)?, elevated())?;
+    let data_root = data_root(root)?;
+    let _hold =
+        Hold::new([root, data_root]).with_context(|| format!("cannot open {}", root.display()))?;
+    trusted(root, data_root, elevated())?;
     match std::fs::remove_file(root.join(RECORD)) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -332,7 +401,7 @@ fn forget(root: &Path) -> Result<()> {
                 .with_context(|| format!("cannot delete {}", root.join(RECORD).display()));
         }
     }
-    clean(root, None)
+    clean_trusted(root, None)
 }
 
 /// Whether `path` exists, without following a link at it.
@@ -352,24 +421,27 @@ pub fn start(h: &Shared) {
     tokio::spawn(async move {
         // Held from the first step: a download the user starts meanwhile
         // waits, and nothing here clears up under it.
-        if begin(&h, "check").is_err() {
+        let Ok(guard) = JobGuard::begin(&h, "check") else {
             return;
-        }
+        };
         let root = root(&h);
         let found = tokio::task::spawn_blocking(move || -> Result<Option<Record>> {
             if !exists(&root)? {
                 return Ok(None);
             }
-            trusted(&root, data_root(&root)?, elevated())?;
+            let data_root = data_root(&root)?;
+            let _hold = Hold::new([root.as_path(), data_root])
+                .with_context(|| format!("cannot open {}", root.display()))?;
+            trusted(&root, data_root, elevated())?;
             let record = Record::read(&root)?;
-            clean(&root, record.as_ref().map(|record| record.folder.as_str()))?;
+            clean_trusted(&root, record.as_ref().map(|record| record.folder.as_str()))?;
             Ok(record)
         })
         .await;
         let record = match found {
             Ok(Ok(Some(record))) => record,
             Ok(Ok(None)) | Err(_) => {
-                end(&h, None);
+                guard.finish(None);
                 return;
             }
             Ok(Err(error)) => {
@@ -377,16 +449,16 @@ pub fn start(h: &Shared) {
                     error = format!("{error:#}"),
                     "the NVIDIA components cannot be used; download them again"
                 );
-                end(&h, Some(format!("{error:#}")));
+                guard.finish(Some(format!("{error:#}")));
                 return;
             }
         };
         let activated = activate(&h).await;
         if record.version == VERSION || activated.is_err() {
-            end(&h, activated.err());
+            guard.finish(activated.err());
             return;
         }
-        end(&h, None);
+        guard.finish(None);
         update(&h, &record.version).await;
     });
 }
@@ -407,19 +479,19 @@ async fn update(h: &Shared, installed: &str) {
         if !matches!(current, Ok(Ok(Some(ref record))) if record.version != VERSION) {
             return;
         }
-        if begin(h, "download").is_ok() {
+        if let Ok(guard) = JobGuard::begin(h, "download") {
             tracing::info!(%installed, "fetching this version's NVIDIA components");
             let fetched = fetch(h).await;
             if let Err(error) = &fetched
                 && error.is::<StreamStarted>()
             {
                 tracing::info!("pausing NVIDIA component download because a stream started");
-                end(h, None);
+                guard.finish(None);
                 continue;
             }
             let done = fetched.is_ok();
             let outcome = finish(h, fetched).await;
-            end(h, outcome.err());
+            guard.finish(outcome.err());
             if done {
                 return;
             }
@@ -506,11 +578,18 @@ async fn finish(h: &Shared, result: Result<Record>) -> Result<(), String> {
 /// ([`trusted`]) and never follows a link in it; a file still loaded stays
 /// until the next start.
 fn clean(root: &Path, keep: Option<&str>) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
     if !exists(root)? {
         return Ok(());
     }
-    trusted(root, data_root(root)?, elevated())?;
+    let data_root = data_root(root)?;
+    let _hold =
+        Hold::new([root, data_root]).with_context(|| format!("cannot open {}", root.display()))?;
+    trusted(root, data_root, elevated())?;
+    clean_trusted(root, keep)
+}
+
+fn clean_trusted(root: &Path, keep: Option<&str>) -> Result<()> {
+    use std::os::windows::fs::MetadataExt;
     for entry in std::fs::read_dir(root)?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         if Some(name.as_str()) == keep || name == NGX_DATA || name == RECORD {
@@ -633,7 +712,7 @@ async fn release(h: &Shared) -> Result<Value> {
 
 /// Downloads `asset` to `path`, checking its size and SHA-256 as it comes.
 async fn download(h: &Shared, asset: &Asset, path: &Path, before: u64, total: u64) -> Result<()> {
-    let _ = std::fs::remove_file(path);
+    let _ = tokio::fs::remove_file(path).await;
     let mut response = http(h, Duration::from_secs(1800))?
         .get(&asset.url)
         .send()
@@ -650,7 +729,7 @@ async fn download(h: &Shared, asset: &Asset, path: &Path, before: u64, total: u6
     while let Some(chunk) = response.chunk().await? {
         if crate::updater::streaming(h) {
             drop(file);
-            let _ = std::fs::remove_file(path);
+            let _ = tokio::fs::remove_file(path).await;
             return Err(StreamStarted.into());
         }
         size += chunk.len() as u64;
@@ -692,58 +771,61 @@ use archive::{extract, place};
 async fn fetch(h: &Shared) -> Result<Record> {
     let root = root(h);
     let runtime = runtime_pins(h);
-    {
+    let hold = {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || {
+        tokio::task::spawn_blocking(move || -> Result<Hold> {
             ensure_root(&root)?;
-            trusted(&root, data_root(&root)?, elevated())
+            let data_root = data_root(&root)?;
+            let hold = Hold::new([root.as_path(), data_root])
+                .with_context(|| format!("cannot open {}", root.display()))?;
+            trusted(&root, data_root, elevated())?;
+            Ok(hold)
         })
-        .await??;
-    }
+        .await??
+    };
     let (_, downloads) = origins(h);
     let release = release(h).await?;
     let asset = asset(&release, &pins::asset(VERSION), &downloads)?;
     let staging = root.join(format!("staging-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
-    std::fs::create_dir(&staging)
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    tokio::fs::create_dir(&staging)
+        .await
         .with_context(|| format!("cannot create {}", staging.display()))?;
     let archive = root.join(format!("{}.part", asset.name));
     if let Err(error) = download(h, &asset, &archive, 0, asset.size).await {
-        let _ = std::fs::remove_file(&archive);
-        let _ = std::fs::remove_dir_all(&staging);
+        let _ = tokio::fs::remove_file(&archive).await;
+        let _ = tokio::fs::remove_dir_all(&staging).await;
         return Err(error);
     }
-    let (staged, sha256) = {
-        let (root, staging) = (root.clone(), staging.clone());
-        tokio::task::spawn_blocking(move || -> Result<(PathBuf, String)> {
-            let taken = extract(&archive, &asset.name, &staging);
-            let _ = std::fs::remove_file(&archive);
-            let taken = taken?;
-            ensure!(
-                taken.iter().any(|name| name == ADAPTER),
-                "{} holds no {ADAPTER}",
-                asset.name
-            );
-            for file in &runtime {
-                pins::check_pinned(&staging.join(file.name), file)?;
-            }
-            let (sha256, _) = pins::hash_file(&staging.join(ADAPTER))?;
-            pins::verify_with(&staging, &sha256, &runtime)?;
-            let target = place(&root, &staging, &sha256, &runtime)?;
-            Ok((target, sha256))
-        })
-        .await??
-    };
-    let record = Record {
-        version: VERSION.into(),
-        folder: staged
-            .file_name()
-            .context("the component folder has no name")?
-            .to_string_lossy()
-            .into_owned(),
-        adapter_sha256: sha256,
-    };
-    record.write(&root)?;
+    let record = tokio::task::spawn_blocking(move || -> Result<Record> {
+        let _hold = hold;
+        let taken = extract(&archive, &asset.name, &staging);
+        let _ = std::fs::remove_file(&archive);
+        let taken = taken?;
+        ensure!(
+            taken.iter().any(|name| name == ADAPTER),
+            "{} holds no {ADAPTER}",
+            asset.name
+        );
+        for file in &runtime {
+            pins::check_pinned(&staging.join(file.name), file)?;
+        }
+        let (sha256, _) = pins::hash_file(&staging.join(ADAPTER))?;
+        pins::verify_with(&staging, &sha256, &runtime)?;
+        let target = place(&root, &staging, &sha256, &runtime)?;
+        let record = Record {
+            version: VERSION.into(),
+            folder: target
+                .file_name()
+                .context("the component folder has no name")?
+                .to_string_lossy()
+                .into_owned(),
+            adapter_sha256: sha256,
+        };
+        record.write(&root)?;
+        Ok(record)
+    })
+    .await??;
     Ok(record)
 }
 

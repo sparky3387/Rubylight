@@ -70,15 +70,16 @@
     <form onsubmit={submit}>
       <h1 id="guest-title">Join the stream</h1>
       <p class="muted">You’re invited to a game on someone’s PC. The host sees the name you pick.</p>
-      <Field label="Your name" id="guest-name">
-        <Input id="guest-name" bind:value={name} maxlength={32} autocomplete="nickname" placeholder="Guest" />
+      <Field label="Your name" id="guest-name" hint="Required — the host sees this name.">
+        <Input id="guest-name" bind:value={name} maxlength={32} autocomplete="nickname" placeholder="Guest" required />
       </Field>
-      <Button variant="primary" type="submit" icon="play">Join</Button>
+      <Button variant="primary" type="submit" icon="play" disabled={!String(name ?? '').trim()}>Join</Button>
     </form>
   {:else if phase === 'joining'}
     <div class="wait">
       <span class="rings" aria-hidden="true"></span>
       <h1 id="guest-title" role="status">Joining…</h1>
+      <Button variant="secondary" onclick={onleave}>Cancel</Button>
     </div>
   {:else if phase === 'waiting'}
     <div class="wait">
@@ -104,13 +105,17 @@
   .card {
     display: grid;
     gap: var(--space-4);
-    width: min(26rem, 100%);
+    width: min(27rem, 100%);
     box-sizing: border-box;
     padding: var(--space-6);
-    border: 1px solid var(--media-line);
+    border: 1px solid var(--media-line-strong);
     border-radius: var(--radius-xl);
     background-color: var(--media-panel);
-    background-image: var(--media-glow);
+    background-image: radial-gradient(
+      110% 90% at 0% 0%,
+      color-mix(in srgb, var(--media-accent) 14%, transparent),
+      transparent 60%
+    );
     box-shadow: var(--media-edge), var(--media-shadow);
   }
   .brand {
@@ -119,7 +124,8 @@
     align-items: center;
     justify-content: space-between;
     gap: var(--space-2);
-    margin: 0 0 var(--space-2);
+    padding-bottom: var(--space-3);
+    border-bottom: 1px solid var(--media-line);
     color: var(--media-ink-2);
     font-weight: var(--weight-semibold);
   }
@@ -164,35 +170,40 @@
     font-size: var(--text-sm);
     overflow-wrap: anywhere;
   }
-  /* A calm beacon while the page waits: one dot, one slow ring. Still under reduced motion. */
+  /* A calm beacon while the page waits: one dot, two staggered rings. Still under reduced motion. */
   .rings {
     position: relative;
     width: 12px;
     height: 12px;
-    margin: var(--space-4);
+    margin: var(--space-5) var(--space-4) var(--space-4);
     border-radius: var(--radius-pill);
     background: var(--media-accent-text);
   }
+  .rings::before,
   .rings::after {
     content: '';
     position: absolute;
-    inset: -14px;
-    border: 1px solid var(--media-accent-text);
+    inset: -16px;
+    border: 1.5px solid var(--media-accent-text);
     border-radius: var(--radius-pill);
     opacity: 0.5;
     animation: ring calc(var(--pulse-duration) * 2) var(--ease-standard) infinite;
   }
+  .rings::before {
+    animation-delay: var(--pulse-duration);
+  }
   @keyframes ring {
     from {
-      opacity: 0.6;
-      transform: scale(0.4);
+      opacity: 0.65;
+      transform: scale(0.35);
     }
     to {
       opacity: 0;
-      transform: scale(1.3);
+      transform: scale(1.35);
     }
   }
   @media (prefers-reduced-motion: reduce) {
+    .rings::before,
     .rings::after {
       animation: none;
     }

@@ -67,22 +67,31 @@ async function startWebClient(port) {
 // What a run that was killed outright left behind: its test host, its tone player and the browser
 // client's server. Found by executable path and by the harness's own port, so nothing else
 // is touched. Returns what it stopped.
-function killLeftovers({hostDir, toneExe, webPort}) {
+function killLeftoversScript({hostDir, toneExe, webPort}) {
   const quote = text => `'${text.replace(/'/g, "''")}'`;
-  const script = `
+  const cleanHostDir = hostDir.replace(/[\\/]+$/, '') || hostDir;
+  const port = Number(webPort);
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) {
+    throw new RangeError(`invalid webPort: ${webPort}`);
+  }
+  return `
 $ErrorActionPreference = 'SilentlyContinue'
-$hostDir = ${quote(hostDir)}; $toneExe = ${quote(toneExe)}; $killed = @()
+$hostDir = ${quote(cleanHostDir)}; $toneExe = ${quote(toneExe)}; $killed = @()
 foreach ($p in Get-CimInstance Win32_Process) {
   $exe = $p.ExecutablePath
   if (-not $exe) { continue }
-  if ($exe.StartsWith($hostDir + '\', [StringComparison]::OrdinalIgnoreCase) -or $exe -ieq $toneExe) {
+  if ($exe.StartsWith($hostDir + '\\', [StringComparison]::OrdinalIgnoreCase) -or $exe -ieq $toneExe) {
     Stop-Process -Id $p.ProcessId -Force; $killed += $p.Name
   }
 }
-foreach ($c in Get-NetTCPConnection -LocalPort ${Number(webPort)} -State Listen) {
-  taskkill /PID $c.OwningProcess /T /F | Out-Null; $killed += "port ${Number(webPort)}"
+foreach ($c in Get-NetTCPConnection -LocalPort ${port} -State Listen) {
+  taskkill /PID $c.OwningProcess /T /F | Out-Null; $killed += "port ${port}"
 }
 $killed -join ','`;
+}
+
+function killLeftovers({hostDir, toneExe, webPort}) {
+  const script = killLeftoversScript({hostDir, toneExe, webPort});
   const out = execFileSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', script], {encoding: 'utf8'}).trim();
   return out ? out.split(',') : [];
 }
@@ -116,7 +125,7 @@ const pct = (a, q) => { if (!a.length) return null; const s = [...a].sort((x, y)
 
 // The 5 s "stream timings" lines and the "WebRTC input summary" lines after `offset`.
 function hostLog(logPath, offset = 0) {
-  const text = fs.readFileSync(logPath, 'utf8').slice(offset);
+  const text = fs.readFileSync(logPath).subarray(Math.max(0, offset || 0)).toString('utf8');
   const lines = text.split(/\r?\n/);
   const timings = lines.filter(l => l.includes('stream timings')).map(fields);
   const inputs = lines.filter(l => l.includes('WebRTC input summary')).map(fields);
@@ -157,4 +166,4 @@ function compareG2g(consoleG2g, browserG2g, {slackMs}) {
   return out;
 }
 
-module.exports = {edgePath, chromePath, clientArgs, startWebClient, killLeftovers, isInside, startStatic, hostLog, fields, mean, pct, waitForPort, compareG2g, CLIENT_PIN};
+module.exports = {edgePath, chromePath, clientArgs, startWebClient, killLeftovers, killLeftoversScript, isInside, startStatic, hostLog, fields, mean, pct, waitForPort, compareG2g, CLIENT_PIN};

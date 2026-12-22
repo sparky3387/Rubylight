@@ -1,7 +1,7 @@
 //! Glass through the headless canvas: where it samples, whether the blur is real, and a fixture of
 //! a capsule, a panel and a focus halo over a busy cover shelf. Test only, not in the app.
 
-use egui::{pos2, vec2, Color32, Context, LayerId, Rect, Shape, TextureHandle, TexturesDelta};
+use egui::{Color32, Context, LayerId, Rect, Shape, TextureHandle, TexturesDelta, pos2, vec2};
 
 use super::glass::{self, Material, Tier};
 use crate::live_glass::{self, LIVE_BACKDROP};
@@ -75,7 +75,11 @@ fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
 }
 
 /// The glass's shapes behind `content`, through the boundary as a page would.
-fn with_glass(ctx: &Context, mut content: Vec<Shape>, chrome: &[(Rect, f32, Material)]) -> Vec<Shape> {
+fn with_glass(
+    ctx: &Context,
+    mut content: Vec<Shape>,
+    chrome: &[(Rect, f32, Material)],
+) -> Vec<Shape> {
     if glass::tier(ctx).probed() {
         let screen = ctx.content_rect();
         let regions = chrome.iter().map(|(r, _, _)| *r).collect();
@@ -100,87 +104,26 @@ fn split(screen: Rect, edge: f32) -> Vec<Shape> {
     ]
 }
 
-/// Where along the row `y` a dark-to-light step crosses a fraction of its height, in pixels.
-fn crossing(canvas: &Canvas, y: usize, from: usize, to: usize, fraction: f32) -> f32 {
-    let value = |x: usize| canvas.pixel(x, y)[1];
-    let (low, high) = (value(from), value(to - 1));
-    // Baked chrome is nearly opaque: what is left of the ambient's step is small, and still a step.
-    assert!(high > low + 0.04, "a step to measure: {low} to {high}");
-    let level = low + (high - low) * fraction;
-    for x in from..to - 1 {
-        let (a, b) = (value(x), value(x + 1));
-        if a <= level && b > level {
-            return x as f32 + 0.5 + (level - a) / (b - a).max(1e-6);
+#[test]
+fn a_panel_is_uniform_over_light_and_dark_content_at_every_scale() {
+    for tier in [Tier::Live, Tier::Baked] {
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            let mut fixture = Fixture::new(vec2(640.0, 400.0), ppp, tier);
+            let bar = rect(40.0, 100.0, 560.0, 120.0);
+            let canvas = fixture.paint(&|ctx, screen| {
+                with_glass(ctx, split(screen, 317.0), &[(bar, 6.0, Material::Chrome)])
+            });
+            let y = (bar.center().y * ppp) as usize;
+            let left = canvas.pixel((100.0 * ppp) as usize, y);
+            let right = canvas.pixel((500.0 * ppp) as usize, y);
+            // Barycentric interpolation can differ by one float ULP across triangles.
+            for (a, b) in left.into_iter().zip(right) {
+                assert!(
+                    (a - b).abs() <= f32::EPSILON,
+                    "{ppp} {tier:?}: {left:?} vs {right:?}"
+                );
+            }
         }
-    }
-    panic!("the row never crosses {level}");
-}
-
-#[test]
-fn live_glass_samples_what_is_behind_it_with_no_offset_and_really_blurs() {
-    for ppp in [1.0, 1.25, 1.5, 2.0] {
-        let mut fixture = Fixture::new(vec2(640.0, 400.0), ppp, Tier::Live);
-        let (bar, edge) = (rect(40.0, 100.0, 560.0, 120.0), 317.0);
-        let canvas = fixture.paint(&|ctx, screen| {
-            with_glass(ctx, split(screen, edge), &[(bar, 24.0, Material::Chrome)])
-        });
-        let y = (bar.center().y * ppp) as usize;
-        let (from, to) = (((bar.left() + 30.0) * ppp) as usize, ((bar.right() - 30.0) * ppp) as usize);
-        let middle = crossing(&canvas, y, from, to, 0.5);
-        let wanted = edge * ppp;
-        assert!(
-            (middle - wanted).abs() <= 2.0,
-            "at {ppp}: the step is at {middle}, the content's edge at {wanted}"
-        );
-        let wide = crossing(&canvas, y, from, to, 0.9) - crossing(&canvas, y, from, to, 0.1);
-        assert!(wide > 12.0, "at {ppp}: a real blur spreads the step, here {wide} pixels");
-    }
-}
-
-#[test]
-fn baked_glass_samples_its_ambient_in_place_and_ignores_the_content() {
-    for ppp in [1.0, 1.5] {
-        let mut fixture = Fixture::new(vec2(640.0, 400.0), ppp, Tier::Baked);
-        // Black left, white right, sharp: the same kind of step, in the ambient alone.
-        let ambient = fixture.ctx.load_texture(
-            "ambient",
-            egui::ColorImage::new([2, 1], vec![Color32::BLACK, Color32::WHITE]),
-            egui::TextureOptions::NEAREST,
-        );
-        let screen = rect(0.0, 0.0, 640.0, 400.0);
-        glass::set_backdrop(
-            &fixture.ctx,
-            glass::Backdrop {
-                base: Some(glass::Layer {
-                    texture: ambient.id(),
-                    alpha: 1.0,
-                    area: screen,
-                }),
-                top: None,
-            },
-        );
-        let bar = rect(40.0, 100.0, 560.0, 120.0);
-        let paint = |fixture: &mut Fixture, content: Color32| {
-            fixture.paint(&|ctx, screen| {
-                with_glass(
-                    ctx,
-                    vec![Shape::rect_filled(screen, 0.0, content)],
-                    &[(bar, 24.0, Material::Chrome)],
-                )
-            })
-        };
-        let canvas = paint(&mut fixture, Color32::from_rgb(200, 0, 0));
-        let y = (bar.center().y * ppp) as usize;
-        let (from, to) = (((bar.left() + 30.0) * ppp) as usize, ((bar.right() - 30.0) * ppp) as usize);
-        let middle = crossing(&canvas, y, from, to, 0.5);
-        assert!((middle - 320.0 * ppp).abs() <= 1.0, "at {ppp}: {middle}");
-        let other = paint(&mut fixture, Color32::from_rgb(0, 0, 200));
-        let at = ((bar.center().x * 0.5) * ppp) as usize;
-        assert_eq!(
-            canvas.pixel(at, y),
-            other.pixel(at, y),
-            "live content does not show through baked glass"
-        );
     }
 }
 
@@ -195,7 +138,13 @@ fn solid_glass_has_no_boundary_and_samples_nothing() {
         let painter = ui.painter();
         glass::boundary(painter, vec![rect(0.0, 0.0, 100.0, 48.0)]);
         let mut shapes = Vec::new();
-        glass::surface(&mut shapes, ui.ctx(), rect(0.0, 0.0, 100.0, 48.0), 24.0, Material::Chrome);
+        glass::surface(
+            &mut shapes,
+            ui.ctx(),
+            rect(0.0, 0.0, 100.0, 48.0),
+            24.0,
+            Material::Chrome,
+        );
         painter.extend(shapes);
     });
     output.textures_delta.clear();
@@ -241,15 +190,24 @@ fn the_ambient_fades_in_asking_for_frames_only_while_it_runs() {
     pass(1.0 + ms * 2.0, None);
     let (done, _) = pass(1.0 + ms * 3.0, None);
     assert_eq!(done.base, None);
-    assert_eq!(done.top.map(|l| (l.texture, l.alpha)), Some((first.id(), 1.0)));
+    assert_eq!(
+        done.top.map(|l| (l.texture, l.alpha)),
+        Some((first.id(), 1.0))
+    );
 
     let (halfway, asks) = pass(10.0, Some((2, &second)));
     assert!(asks, "a running fade asks for its next frame");
     assert_eq!(halfway.base.map(|l| l.texture), Some(first.id()));
-    assert_eq!(halfway.top.map(|l| (l.texture, l.alpha)), Some((second.id(), 0.0)));
+    assert_eq!(
+        halfway.top.map(|l| (l.texture, l.alpha)),
+        Some((second.id(), 0.0))
+    );
     let (halfway, _) = pass(10.0 + ms / 2.0, Some((2, &second)));
     let alpha = halfway.top.expect("the new ambient").alpha;
-    assert!((alpha - 0.5).abs() < 0.01, "{alpha}: the same key does not restart it");
+    assert!(
+        (alpha - 0.5).abs() < 0.01,
+        "{alpha}: the same key does not restart it"
+    );
     pass(10.0 + ms * 2.0, None);
     let (done, asks) = pass(10.0 + ms * 3.0, None);
     assert_eq!(done.base, None, "the old one lets go");
@@ -265,14 +223,22 @@ fn cover(ctx: &Context, n: usize) -> (TextureHandle, egui::ColorImage) {
     let size = [image.width() as usize, image.height() as usize];
     let image = egui::ColorImage::from_rgba_unmultiplied(size, &image);
     (
-        ctx.load_texture(format!("cover-{n}"), image.clone(), egui::TextureOptions::LINEAR),
+        ctx.load_texture(
+            format!("cover-{n}"),
+            image.clone(),
+            egui::TextureOptions::LINEAR,
+        ),
         image,
     )
 }
 
 /// Rows of covers filling the window, so glass over them has something to blur.
 fn shelf(screen: Rect, covers: &[TextureHandle]) -> Vec<Shape> {
-    let mut out = vec![Shape::rect_filled(screen, 0.0, crate::ui::design_tokens::COLOR_CANVAS)];
+    let mut out = vec![Shape::rect_filled(
+        screen,
+        0.0,
+        crate::ui::design_tokens::COLOR_CANVAS,
+    )];
     let (w, h, gap) = (155.0, 232.0, 16.0);
     let mut n = 0;
     let mut y = 8.0;

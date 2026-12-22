@@ -299,11 +299,32 @@ fn mouse_mode_toggles_ticks_and_tells_the_client() {
     assert!(r.core.pads.mouse_mode(2));
     // The stick drives the pointer, once per 50 ms and not before.
     r.state(2, 3, 0, 1., 910);
+    let started = r.core.session.started;
+    assert_eq!(
+        r.core
+            .session
+            .stats
+            .last_input
+            .ms_ago(started, r.at(910))
+            .mouse,
+        Some(0),
+        "deflecting the stick in mouse mode records client mouse activity"
+    );
     let before = r.events().len();
     assert!(r.core.pads.next_tick().is_some());
     assert!(r.core.poll(r.at(920)));
     assert_eq!(r.events().len(), before, "the tick is not due yet");
     assert!(r.core.poll(r.at(960)));
+    assert_eq!(
+        r.core
+            .session
+            .stats
+            .last_input
+            .ms_ago(started, r.at(960))
+            .mouse,
+        Some(50),
+        "synthetic 50 ms pointer ticks must not advance last_input_ms_ago"
+    );
     let moved: Vec<_> = r
         .events()
         .into_iter()
@@ -320,6 +341,36 @@ fn mouse_mode_toggles_ticks_and_tells_the_client() {
     assert_eq!(modes.len(), 2);
     assert_eq!(modes[1]["active"], false);
     assert_eq!(r.core.pads.next_tick(), None);
+
+    // Disconnecting a pad while holding a button and reconnecting an idle pad in the same slot
+    // must not advance `last_input_ms_ago.controller` on disconnect or the new pad's neutral report.
+    // (`toggle_mouse_mode(2, 4, 1000)` finishes its release at t = 1800 ms.)
+    r.state(2, 6, A, 0., 2000);
+    assert_eq!(
+        r.core
+            .session
+            .stats
+            .last_input
+            .ms_ago(started, r.at(2000))
+            .controller,
+        Some(0)
+    );
+    r.core.gamepad(
+        r#"{"v":2,"type":"gamepad-disconnected","controllerId":2}"#,
+        r.at(2200),
+    );
+    r.pad(3, 2300);
+    r.state(3, 1, 0, 0., 2400);
+    assert_eq!(
+        r.core
+            .session
+            .stats
+            .last_input
+            .ms_ago(started, r.at(2500))
+            .controller,
+        Some(500),
+        "disconnect and idle reconnect into reused slot must not advance controller timestamp"
+    );
 }
 
 #[test]

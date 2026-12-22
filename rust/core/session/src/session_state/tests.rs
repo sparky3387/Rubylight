@@ -102,6 +102,19 @@ fn a_running_session_beats_once_a_minute_so_a_crash_does_not_count_its_downtime(
 }
 
 #[test]
+fn a_huge_grace_period_saturates_the_suspended_deadline_instead_of_wrapping() {
+    let suspended = suspended_machine();
+    let shown = suspended.snapshot(&facts(&[], &["me"]), Some(u64::MAX));
+    assert_eq!(
+        shown.suspended_until_unix_ms,
+        Some(20u64.saturating_add(MAX_GRACE_MS))
+    );
+    // An ordinary grace is unchanged.
+    let shown = suspended.snapshot(&facts(&[], &["me"]), Some(1_000));
+    assert_eq!(shown.suspended_until_unix_ms, Some(1_020));
+}
+
+#[test]
 fn a_failed_launch_falls_back_to_what_still_runs() {
     // Nothing before: idle.
     let mut m = Machine::default();
@@ -436,7 +449,11 @@ fn a_second_teardown_keeps_stopping_until_the_last_one_ends() {
     m.begin("me", Some(game(5)), 31);
     m.app_starting(32);
     m.launched(true, &pending(facts(&[], &[])), 33);
-    // /cancel while the launch waits for its client.
+    // An unrelated teardown while the launch waits for its client is refused.
+    assert!(!m.stopping(None, None, 34));
+    assert_eq!(m.state(), State::Launching);
+    // /cancel cancels the pending launch before tearing down.
+    assert!(m.observe(&nothing(), 34));
     assert!(m.stopping(None, None, 34));
     assert_eq!(m.state(), State::Stopping);
     // The first teardown ends: the second is still running.
@@ -444,6 +461,30 @@ fn a_second_teardown_keeps_stopping_until_the_last_one_ends() {
     assert_eq!(m.state(), State::Stopping);
     m.stopped(&nothing(), 36);
     assert_eq!(m.state(), State::Idle);
+}
+
+#[test]
+fn pending_rtsp_launch_is_not_collapsed_by_automatic_teardown() {
+    let mut m = Machine::default();
+    m.begin("me", Some(game(5)), 10);
+    m.app_starting(11);
+    let waiting = pending(Facts::default());
+    m.launched(true, &waiting, 12);
+    assert_eq!(m.state(), State::Launching);
+    assert_eq!(m.owner(), Some("me"));
+    // Observe keeps Launching while the client connects; an automatic teardown
+    // (such as prior game exit) must not transition into Stopping and collapse to Idle.
+    assert!(!m.observe(&waiting, 13));
+    assert!(!m.stopping(None, None, 13));
+    assert_eq!(m.state(), State::Launching);
+    assert_eq!(m.owner(), Some("me"));
+    // Even if a prior teardown finishes while the pending launch still waits, it stays Launching.
+    m.stopped(&waiting, 14);
+    assert_eq!(m.state(), State::Launching);
+    assert_eq!(m.owner(), Some("me"));
+    // Once the client connects, it settles cleanly to Streaming.
+    assert!(m.observe(&facts(&["me"], &["me"]), 15));
+    assert_eq!(m.state(), State::Streaming);
 }
 
 #[test]

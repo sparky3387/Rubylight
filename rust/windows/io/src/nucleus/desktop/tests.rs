@@ -428,3 +428,22 @@ fn the_desktop_lists_this_pc_s_windows_and_monitors() {
         .collect();
     assert_eq!(closed, [nested.0 as usize as u64]);
 }
+
+mod automation_cache_tests {
+    use super::super::*;
+
+    #[test]
+    fn win32_is_send_and_reuses_automation_worker_across_queries() {
+        fn assert_send<T: Send>() {}
+        assert_send::<Win32>();
+
+        let mut desktop = Win32::default();
+        assert!(desktop.button(&BTreeSet::new(), "Play").unwrap().is_none());
+        assert!(desktop.automation.is_none());
+
+        let client = AutomationClient::start().unwrap();
+        assert_eq!(client.find_button(Vec::new(), "Play").unwrap(), None);
+        assert_eq!(client.find_button(Vec::new(), "Play").unwrap(), None);
+        drop(client);
+    }
+}

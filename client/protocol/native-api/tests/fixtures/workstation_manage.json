@@ -1,0 +1,38 @@
+{
+  "revision": 6,
+  "generation": 2,
+  "request_id": 3,
+  "processes": [
+    {
+      "pid": 4298,
+      "created_unix_ms": 1792303200100,
+      "kind": "app"
+    },
+    {
+      "pid": 1884,
+      "created_unix_ms": 1792303190000,
+      "kind": "worker"
+    }
+  ],
+  "peripherals": [
+    {
+      "id": 11,
+      "class": "playback",
+      "attached": true
+    },
+    {
+      "id": 12,
+      "class": "microphone",
+      "attached": true
+    },
+    {
+      "id": 13,
+      "class": "webcam",
+      "attached": false
+    }
+  ],
+  "terminal": {
+    "app_id": 404,
+    "since_unix_ms": 1792303220000
+  }
+}

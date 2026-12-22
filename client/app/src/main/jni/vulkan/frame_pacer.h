@@ -278,14 +278,28 @@ public:
 
     PacingMode mode() const { return mode_; }
 
-    void setVsyncPeriod(int64_t periodNs);
+    bool setVsyncPeriod(int64_t periodNs, bool authoritative = false);
+    void setStreamFrameRateMilliHz(int fpsMilliHz);
     int64_t vsyncPeriodNs() const { return periodNs_; }
+    // The last accepted display mode period (authoritative OS callback or corroborated transition).
+    int64_t modePeriodNs() const { return authoritativePeriodNs_ > 0 ? authoritativePeriodNs_ : periodNs_; }
+
+    // Detects a corroborated display refresh-rate change (> 2% from modeBaseNs) across a full
+    // settled 60-interval vsync window, normalizing clean integer-multiple missed callbacks
+    // (k in 1..4) without letting alternating/asymmetric jitter or mixed transition windows
+    // bias the estimate. Returns the corroborated period in ns, or 0 if not corroborated.
+    static int64_t detectCorroboratedPeriod(const std::deque<int64_t>& deltas, int64_t modeBaseNs);
 
     // Most frames that may wait to be shown. The caller drops the oldest beyond this.
     size_t maxQueued() const;
 
     // Called for each decoded frame as it arrives. Fills in frame.targetNs.
     void onFrameArrived(FrameTiming& frame);
+
+    // The renderer updates the scheduler between these two steps. A true return is exactly
+    // one inferred mode change, independent of subsequent clock refinements.
+    bool trackVsync(int64_t vsyncNs);
+    int chooseFrame(const FrameTiming* frames, size_t count);
 
     // Called at each vsync with the waiting frames, oldest first. Returns the index of the
     // frame to show (the caller drops the ones before it), or -1 to keep the current one.
@@ -406,7 +420,9 @@ private:
     // plannedVsyncNs(), or with committable false, the vsync even if it's too far off to
     // commit the frame to yet
     int64_t frameVsyncNs(const FrameTiming& frame, bool committable) const;
-    void trackVsync(int64_t vsyncNs);
+    void advanceVsyncIndex(int64_t vsyncNs);
+    void resolvePauses(int64_t periodNs, int64_t errorNs, bool settled);
+    void verifyResumedClock(int64_t intervalNs, int64_t step);
     size_t vsyncsSinceFit_ = 0;  // vsyncs tracked since the period was last fitted
     void updateSlot(const FrameTiming& frame);
     struct PhaseFit {
@@ -431,6 +447,13 @@ private:
     // EARLY_FOR_NS and EARLY_SPARE_NS (Java) move MediaCodec's
     static constexpr int64_t kEarlyForNs = 2'000'000'000;
     static constexpr int64_t kEarlySpareNs = 3'000'000;
+    // Balanced on integer multiples (e.g. 60 fps on 120 Hz) drains sustained post-stall latency
+    // via bounded hysteresis once frames wait >= period + 2 ms across kBalancedEarlyTrigger
+    // frames without missing the previous refresh, staying clear of +/-1 ms jitter and
+    // tolerating occasional sub-threshold arrivals that still wait > period.
+    static constexpr int64_t kBalancedEarlySpareNs = 2'000'000;
+    static constexpr int64_t kBalancedEarlyHoldNs = 1'000'000;
+    static constexpr int kBalancedEarlyTrigger = 12;
     // The most delay the current preset's buffer may hold (kLowestLatencyCapSlots)
     int64_t bufferCapNs() const;
 
@@ -441,15 +464,47 @@ private:
     // The vsync period, measured from vsync times once there are enough of them. The phase
     // lock needs it exact: Android may report 144 Hz for a panel that runs at 143.64 Hz.
     int64_t periodNs_;
+    // Fixed display-mode baseline (set on startup, authoritative OS callbacks, and accepted
+    // inferred >2% transitions), kept separate from the continuously fitted `periodNs_` so a
+    // delayed OS callback still triggers a refresh-mode reset after estimator convergence.
+    int64_t authoritativePeriodNs_ = 0;
     struct VsyncSample {
         int64_t index;
         int64_t timeNs;
     };
     std::deque<VsyncSample> vsyncs_;
+    std::deque<int64_t> recentVsyncDeltas_;
+    // Confirmation uses the first mode, independent of the live clock fit.
+    // Zero tolerance means the OS has already supplied the mode.
+    int64_t inferredToleranceNs_ = 0;
+    // Settled transition samples relative to the inference tick. Retain at
+    // most two windows to compare complete cycles of timestamp jitter.
+    std::vector<VsyncSample> inferredSamples_;
+    VsyncSample inferredOrigin_{};
+    int64_t previousCycle_ = 0;
+    bool inferVsyncPeriod(int64_t periodNs);
+    bool refineRepeatedPeriod(int64_t reportedPeriodNs);
+    void refineInferredPeriod(int64_t periodNs, int64_t errorNs);
+    void updateInferredPeriod(int64_t reportedPeriodNs = 0);
 
     int64_t lastVsyncNs_ = 0;
-    int64_t vsyncIndex_ = 0;  // Vsyncs seen, counting ones whose callbacks we missed
+    int64_t vsyncIndex_ = 0;     // Vsyncs seen, counting ones whose callbacks we missed
+    int64_t vsyncGridNs_ = 0;    // Phase-locked expected vsync time for stutter-proof index steps
+    int64_t lastGapIndex_ = 0;   // First callback after a possible missed refresh
+    // A resume timestamp stays fixed when an earlier pause is corrected.
+    // Keep each projection until the resumed clock or the OS resolves it.
+    struct Pause {
+        int64_t resumeNs;
+        int64_t durationNs;
+        int64_t steps;  // Already counted, including any provisional correction
+        bool onGrid;  // The pause spans whole ticks of the preceding clock
+        int64_t adjustment = 0;
+    };
+    std::vector<Pause> pauses_;
+    size_t resumedSamples_ = 0;
     int64_t lastPresentVsyncNs_ = 0;
+    int64_t nextBalancedDueNs_ = 0;
+    int balancedEarlyScore_ = 0;
     uint64_t framesSkipped_ = 0;
     // The vsync since which frames held for their turn came early for it (kEarlyForNs), 0 when not
     int64_t earlySinceNs_ = 0;
@@ -503,6 +558,8 @@ private:
     mutable std::vector<int64_t> costScratch_;
 
 public:
+    size_t pendingPausesForTest() const { return pauses_.size(); }
+
     // Capacity of the scratch vectors, for the test that they stop growing after warm-up
     size_t scratchCapacityForTest() const {
         return deltaScratch_.capacity() + spacingScratch_.capacity() + costScratch_.capacity();

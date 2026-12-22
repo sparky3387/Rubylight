@@ -231,13 +231,10 @@ public class HubSyncControllerTest {
     }
 
     private static X509Certificate selfSignedCert(long serial) throws Exception {
-        KeyPairGenerator generator = KeyPairGenerator.getInstance("RSA");
-        generator.initialize(2048);
-        KeyPair keys = generator.generateKeyPair();
-        X500Name name = new X500Name("CN=Hub PC " + serial);
-        return new JcaX509CertificateConverter().getCertificate(new JcaX509v3CertificateBuilder(
-                name, BigInteger.valueOf(serial), new Date(0), new Date(4102444800000L), name, keys.getPublic())
-                .build(new JcaContentSignerBuilder("SHA256withRSA").build(keys.getPrivate())));
+        com.limelight.nvstream.http.TestHttpServer.ensureIdentities();
+        if (serial == 1L) return com.limelight.nvstream.http.TestHttpServer.hostCert();
+        if (serial == 2L) return com.limelight.nvstream.http.TestHttpServer.otherCert();
+        return NativeApiFixtures.certificate();
     }
 
     @Test
@@ -453,5 +450,134 @@ public class HubSyncControllerTest {
         HubSyncController.onPumpSnapshot(app, pc, factory);
         assertFalse(HubSyncController.hasHubSync(pc));
         assertTrue(HubSyncController.stateFor(app, HOST_UUID).snapshot == null);
+    }
+
+    @Test
+    public void blockedAndDegradedSyncStatesSuppressPollingStormsUntilTriggerChanges() throws Exception {
+        Application app = RuntimeEnvironment.getApplication();
+        String xml = "<root status_code=\"200\"><appversion>7.1.431.-1</appversion><PairStatus>1</PairStatus>"
+                + "<RustHostVersion>7.0.0</RustHostVersion><Permission>4294967295</Permission>"
+                + "<NativeApiVersion>1</NativeApiVersion></root>";
+        String capsJson = Json.parseObject(NightjarJni.capabilitiesCall(
+                Json.obj().put("op", "from_xml").put("xml", xml).toString()))
+                .getObject("ok").getString("json");
+        KnownCapabilities.record(HOST_UUID,
+                "{\"api_version\":1,\"host\":{\"name\":\"Test\",\"version\":\"7.0.0\",\"unique_id\":\"" + HOST_UUID + "\"},"
+                        + "\"features\":[\"hub.sync\"],"
+                        + "\"permissions\":{\"list\":true,\"view\":true,\"launch\":true,\"host_control\":false,\"file_upload\":false,\"file_download\":false}}");
+
+        ComputerDetails pc = new ComputerDetails();
+        pc.uuid = HOST_UUID;
+        pc.state = ComputerDetails.State.ONLINE;
+        pc.pairState = PairingManager.PairState.PAIRED;
+        pc.permission = 0x1L;
+        pc.caps = HostCapabilities.fromJson(capsJson);
+        pc.serverCert = selfSignedCert(7L);
+
+        // 1. CONFLICT_PENDING with non-empty outbox backs off for 300s across repeated online polls until resolved.
+        HubSyncController.queueProfilePut(app, HOST_UUID, "conf-prof", 1L,
+                Json.obj().put("name", "Base"), Json.obj().put("name", "Local"), null);
+        HubSyncController.HubBackend conflictBackend = new HubSyncController.HubBackend() {
+            @Override public Json.Obj fetchSnapshot(String ifNoneMatch, boolean allDevices) {
+                return Json.obj().put("status", "ok").put("etag", "\"rev:2\"")
+                        .put("snapshot", Json.obj().put("snapshot_revision", 2L)
+                                .put("profiles", Json.arr()).put("covers", Json.arr()));
+            }
+            @Override public Json.Obj putProfile(String id, String ifMatch, Json.Obj w) {
+                return Json.obj().put("status", "conflict")
+                        .put("profile", Json.obj().put("id", id).put("revision", 2L).put("name", "Remote"));
+            }
+            @Override public Json.Obj deleteProfile(String id, String ifMatch) { return Json.obj(); }
+            @Override public Json.Obj fetchCoverToFile(int appId, String ifNoneMatch, File destFile) { return Json.obj(); }
+            @Override public Json.Obj mergeThreeWay(Json.Obj b, Json.Obj l, Json.Obj r) {
+                return Json.obj().put("kind", "conflict");
+            }
+            @Override public Json.Arr coversToFetch(Json.Arr rc, Json.Obj le) { return Json.arr(); }
+        };
+        HubSyncController.HostState conflicted = HubSyncController.syncOnce(
+                app, HOST_UUID, conflictBackend, Collections.emptyMap());
+        assertEquals(HubSyncController.SyncStatus.CONFLICT_PENDING, conflicted.status);
+        assertFalse(conflicted.outbox.isEmpty());
+
+        AtomicInteger calls = new AtomicInteger();
+        CountDownLatch postResolveLatch = new CountDownLatch(1);
+        HubSyncController.ClientFactory spyFactory = d -> {
+            calls.incrementAndGet();
+            postResolveLatch.countDown();
+            return null;
+        };
+        for (int i = 0; i < 5; i++) {
+            HubSyncController.onPumpSnapshot(app, pc, spyFactory);
+        }
+        Thread.sleep(50);
+        assertEquals("CONFLICT_PENDING must suppress repeated 1.5s sync polls", 0, calls.get());
+
+        // Resolving the conflict clears the backoff and allows the next poll to run.
+        HubSyncController.resolveConflict(app, HOST_UUID, "use_host", null);
+        HubSyncController.onPumpSnapshot(app, pc, spyFactory);
+        assertTrue(postResolveLatch.await(5, TimeUnit.SECONDS));
+        assertEquals(1, calls.get());
+
+        // 2. PERMISSION_DENIED suppresses polls until permission mask changes.
+        HubSyncController.HubBackend forbiddenBackend = new HubSyncController.HubBackend() {
+            @Override public Json.Obj fetchSnapshot(String ifNoneMatch, boolean allDevices) throws NativeApiException {
+                throw new NativeApiException(NativeApiException.Kind.API, "Forbidden", 403, "permission_required", null, 0L);
+            }
+            @Override public Json.Obj putProfile(String id, String ifMatch, Json.Obj w) { return Json.obj(); }
+            @Override public Json.Obj deleteProfile(String id, String ifMatch) { return Json.obj(); }
+            @Override public Json.Obj fetchCoverToFile(int appId, String ifNoneMatch, File destFile) { return Json.obj(); }
+            @Override public Json.Obj mergeThreeWay(Json.Obj b, Json.Obj l, Json.Obj r) { return Json.obj(); }
+            @Override public Json.Arr coversToFetch(Json.Arr rc, Json.Obj le) { return Json.arr(); }
+        };
+        assertEquals(HubSyncController.SyncStatus.PERMISSION_DENIED,
+                HubSyncController.syncOnce(app, HOST_UUID, forbiddenBackend, Collections.emptyMap()).status);
+        calls.set(0);
+        for (int i = 0; i < 5; i++) {
+            HubSyncController.onPumpSnapshot(app, pc, spyFactory);
+        }
+        Thread.sleep(50);
+        assertEquals("PERMISSION_DENIED with unchanged mask must not storm polls", 0, calls.get());
+
+        CountDownLatch permGrantedLatch = new CountDownLatch(1);
+        pc.permission = 0xFFL;
+        HubSyncController.onPumpSnapshot(app, pc, d -> {
+            calls.incrementAndGet();
+            permGrantedLatch.countDown();
+            return null;
+        });
+        assertTrue(permGrantedLatch.await(5, TimeUnit.SECONDS));
+        assertEquals(1, calls.get());
+
+        // 3. OFFLINE_DEGRADED with queued outbox obeys online cooldown, then replays immediately after OFFLINE -> ONLINE.
+        HubSyncController.queueProfilePut(app, HOST_UUID, "retry-prof", 0L, null, Json.obj().put("name", "Draft"), null);
+        HubSyncController.HubBackend serverErrorBackend = new HubSyncController.HubBackend() {
+            @Override public Json.Obj fetchSnapshot(String ifNoneMatch, boolean allDevices) throws NativeApiException {
+                throw new NativeApiException(NativeApiException.Kind.API, "Internal error", 500, "internal", null, 0L);
+            }
+            @Override public Json.Obj putProfile(String id, String ifMatch, Json.Obj w) { return Json.obj(); }
+            @Override public Json.Obj deleteProfile(String id, String ifMatch) { return Json.obj(); }
+            @Override public Json.Obj fetchCoverToFile(int appId, String ifNoneMatch, File destFile) { return Json.obj(); }
+            @Override public Json.Obj mergeThreeWay(Json.Obj b, Json.Obj l, Json.Obj r) { return Json.obj(); }
+            @Override public Json.Arr coversToFetch(Json.Arr rc, Json.Obj le) { return Json.arr(); }
+        };
+        assertEquals(HubSyncController.SyncStatus.OFFLINE_DEGRADED,
+                HubSyncController.syncOnce(app, HOST_UUID, serverErrorBackend, Collections.emptyMap()).status);
+        calls.set(0);
+        HubSyncController.onPumpSnapshot(app, pc, spyFactory);
+        HubSyncController.onPumpSnapshot(app, pc, spyFactory);
+        Thread.sleep(50);
+        assertEquals("online 500 error obeys cooldown instead of tight retry storm", 0, calls.get());
+
+        pc.state = ComputerDetails.State.OFFLINE;
+        HubSyncController.onPumpSnapshot(app, pc, spyFactory);
+        pc.state = ComputerDetails.State.ONLINE;
+        CountDownLatch reconnectLatch = new CountDownLatch(1);
+        HubSyncController.onPumpSnapshot(app, pc, d -> {
+            calls.incrementAndGet();
+            reconnectLatch.countDown();
+            return null;
+        });
+        assertTrue("reconnect after offline clears degraded cooldown", reconnectLatch.await(5, TimeUnit.SECONDS));
+        assertEquals(1, calls.get());
     }
 }

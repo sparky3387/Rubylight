@@ -72,7 +72,6 @@
     background: var(--panel);
     border: 1px solid var(--line);
     border-radius: var(--radius-lg);
-    box-shadow: var(--edge), var(--shadow);
   }
   .card > summary {
     display: grid;
@@ -80,7 +79,7 @@
     align-items: center;
     column-gap: var(--space-4);
     row-gap: 3px;
-    padding: var(--space-4) var(--space-5);
+    padding: var(--space-3) var(--space-4);
     border-radius: var(--radius-lg);
     transition: background var(--duration-fast);
   }
@@ -108,7 +107,7 @@
   /* The same heading as a panel's title, whatever the level. */
   .title {
     font-family: var(--font-display);
-    font-size: var(--text-md);
+    font-size: var(--text);
     font-weight: var(--weight-bold);
     letter-spacing: var(--tracking-tight);
     line-height: var(--leading-tight);
@@ -125,7 +124,7 @@
     color: var(--muted);
   }
   .padded {
-    padding: var(--space-5);
+    padding: var(--space-4);
   }
   /* A short fold in running content: its label and chevron, a 44 px target
      that takes no more room than its line. */
@@ -149,11 +148,5 @@
   }
   .inline > .content {
     margin-top: var(--space-2);
-  }
-  @media (max-width: 520px) {
-    .card > summary,
-    .padded {
-      padding: var(--space-4);
-    }
   }
 </style>

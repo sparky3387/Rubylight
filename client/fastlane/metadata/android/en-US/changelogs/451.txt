@@ -1,0 +1,3 @@
+• Android 16+ ARR pacing: Fixed-refresh host phase lock and Fractional V-Sync now run on ARR displays when VRR is off, keeping adaptive timing when VRR is on.
+• 3D LUT (.cube) color calibration: Import per-display SDR/HDR10 LUTs under Settings → Video → More with an A/B toggle in Control Center (DV/HLG bypass).
+• Lowest latency & Vulkan front buffer: Skips stale decoded frames on Android, with an opt-in Vulkan front buffer for MediaCodec and PyroWave (may tear).

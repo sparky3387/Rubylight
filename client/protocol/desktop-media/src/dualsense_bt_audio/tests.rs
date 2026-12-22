@@ -2,11 +2,15 @@
 //! decimation, the Opus packet size, and the worker on a recording HID device.
 
 use super::*;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 #[test]
 fn the_checksum_is_crc32_over_the_0xa2_seed() {
-    assert_eq!(crc32(0, b"123456789"), 0xCBF4_3926, "the standard check value");
+    assert_eq!(
+        crc32(0, b"123456789"),
+        0xCBF4_3926,
+        "the standard check value"
+    );
     // The register after the seed byte, as moonlight-qt starts from it.
     assert_eq!(crc32(0, &[0xA2]), 0xEADA_2D49);
 }
@@ -18,14 +22,22 @@ fn golden(haptics: Option<&[u8; 64]>) -> [u8; REPORT_BYTES] {
 #[test]
 fn a_report_with_haptics_matches_the_golden_vector() {
     let out = golden(Some(&[0x22; 64]));
-    assert_eq!(out[..15], [0x36, 0x30, 0x91, 7, 0xFE, 0x30, 0x30, 0x30, 0x30, 0x30, 7, 0x90, 63, 0xA0, 0x80]);
+    assert_eq!(
+        out[..15],
+        [
+            0x36, 0x30, 0x91, 7, 0xFE, 0x30, 0x30, 0x30, 0x30, 0x30, 7, 0x90, 63, 0xA0, 0x80
+        ]
+    );
     assert_eq!((out[18], out[20], out[50]), (0x64, 0x30, 0x02));
     assert_eq!(out[76..78], [0x92, 64]);
     assert!(out[78..142].iter().all(|b| *b == 0x22));
     assert_eq!(out[142..144], [0x93, 200]);
     assert!(out[144..344].iter().all(|b| *b == 0x11));
     assert!(out[344..394].iter().all(|b| *b == 0));
-    assert_eq!(u32::from_le_bytes(out[394..].try_into().unwrap()), 0x8720_8C8D);
+    assert_eq!(
+        u32::from_le_bytes(out[394..].try_into().unwrap()),
+        0x8720_8C8D
+    );
 }
 
 #[test]
@@ -34,7 +46,10 @@ fn a_speaker_only_report_moves_the_opus_packet_up() {
     assert_eq!(out[76..78], [0x93, 200]);
     assert!(out[78..278].iter().all(|b| *b == 0x11));
     assert!(out[278..394].iter().all(|b| *b == 0));
-    assert_eq!(u32::from_le_bytes(out[394..].try_into().unwrap()), 0x77E4_4BFD);
+    assert_eq!(
+        u32::from_le_bytes(out[394..].try_into().unwrap()),
+        0x77E4_4BFD
+    );
 }
 
 #[test]
@@ -49,7 +64,12 @@ fn resampling_uses_exact_16_15_phase_and_stays_continuous_across_blocks() {
     assert_eq!(out[480], 2048);
     // Output frame 479 sits at input 479 * 16 / 15 = 510 + 14/15 -> round(4087.47) = 4087.
     assert_eq!(out[958..], [4087, -4087]);
-    assert!(out.as_chunks::<2>().0.iter().all(|frame| frame[0] == -frame[1]));
+    assert!(
+        out.as_chunks::<2>()
+            .0
+            .iter()
+            .all(|frame| frame[0] == -frame[1])
+    );
 
     // Continuous 4 kHz sine wave spanning two 512-frame blocks must advance by exact 16/15
     // input frames across the block boundary with no endpoint-pinned phase reset.
@@ -94,7 +114,13 @@ fn resampling_uses_exact_16_15_phase_and_stays_continuous_across_blocks() {
 fn haptics_go_as_32_signed_bytes_per_channel_at_3_khz() {
     let mut frames = [[0i16; 2]; REPORT_FRAMES];
     for (i, frame) in frames.iter_mut().enumerate() {
-        *frame = if i < 16 { [0x4000, -0x4000] } else if i >= 496 { [i16::MAX, i16::MIN] } else { [0, 0] };
+        *frame = if i < 16 {
+            [0x4000, -0x4000]
+        } else if i >= 496 {
+            [i16::MAX, i16::MIN]
+        } else {
+            [0, 0]
+        };
     }
     let out = decimate(&frames);
     assert_eq!(out[..2], [0x40, 0xC0]);
@@ -118,7 +144,16 @@ fn every_packet_is_exactly_200_bytes() {
 }
 
 fn pcm(sequence: u32, value: i16) -> Pcm {
-    Pcm { controller: 0, sequence, samples: [value, value].iter().flat_map(|v| v.to_le_bytes()).cycle().take(960).collect() }
+    Pcm {
+        controller: 0,
+        sequence,
+        samples: [value, value]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .cycle()
+            .take(960)
+            .collect(),
+    }
 }
 
 #[test]
@@ -131,10 +166,18 @@ fn reports_go_only_while_there_is_sound_and_haptics_only_while_they_play() {
         lock(&mix).speaker.offer(&pcm(sequence, 1000), now);
     }
     let first = player.tick(now).unwrap();
-    assert_eq!((first[1], first[10], first[76]), (0, 0, 0x93), "speaker alone");
+    assert_eq!(
+        (first[1], first[10], first[76]),
+        (0, 0, 0x93),
+        "speaker alone"
+    );
     lock(&mix).haptics.offer(&pcm(9, 300), now);
     let second = player.tick(now).unwrap();
-    assert_eq!((second[1], second[10], second[76]), (0x10, 1, 0x92), "with haptics");
+    assert_eq!(
+        (second[1], second[10], second[76]),
+        (0x10, 1, 0x92),
+        "with haptics"
+    );
     assert!(player.tick(now + IDLE).is_none(), "quiet again");
 }
 
@@ -173,7 +216,11 @@ fn silent_packets_while_inactive_are_not_queued_and_short_tails_flush_with_fade(
     // A short 240-frame (< 512 and < 768) sound waits briefly, then flushes with a smooth fade-out.
     fifo.offer(&pcm(4, 16_000), t0);
     assert_eq!(fifo.frames.len(), 240);
-    assert_eq!(fifo.take(t0)[0], [0, 0], "not yet idle long enough to flush");
+    assert_eq!(
+        fifo.take(t0)[0],
+        [0, 0],
+        "not yet idle long enough to flush"
+    );
     let flushed = fifo.take(t0 + TAIL_FLUSH);
     assert_eq!(flushed[0], [16_000, 16_000]);
     assert_eq!(flushed[239], [16_000, 16_000]);
@@ -181,11 +228,18 @@ fn silent_packets_while_inactive_are_not_queued_and_short_tails_flush_with_fade(
     for i in 240..(240 + TAIL_FADE_FRAMES) {
         let prev = i32::from(flushed[i - 1][0]);
         let cur = i32::from(flushed[i][0]);
-        assert!((prev - cur).abs() <= max_step, "tail click at {i}: {prev} -> {cur}");
+        assert!(
+            (prev - cur).abs() <= max_step,
+            "tail click at {i}: {prev} -> {cur}"
+        );
         assert!(cur <= prev);
     }
     assert_eq!(flushed[240 + TAIL_FADE_FRAMES - 1], [0, 0]);
-    assert!(flushed[240 + TAIL_FADE_FRAMES..].iter().all(|&f| f == [0, 0]));
+    assert!(
+        flushed[240 + TAIL_FADE_FRAMES..]
+            .iter()
+            .all(|&f| f == [0, 0])
+    );
     assert!(fifo.frames.is_empty());
 }
 
@@ -200,7 +254,12 @@ struct Recorder {
 
 impl Recorder {
     fn new(sent: Sender<Vec<u8>>, refuse: fn(usize) -> bool) -> Self {
-        Self { sent, refuse, writes: 0, delay: Duration::ZERO }
+        Self {
+            sent,
+            refuse,
+            writes: 0,
+            delay: Duration::ZERO,
+        }
     }
 }
 
@@ -244,7 +303,10 @@ fn the_worker_probes_plays_and_stops_after_a_second_of_refused_writes() {
     assert!(!refused.alive(), "refused probe stops the worker");
     let audio = BtAudio::start(Recorder::new(sent, |n| n >= 3)).unwrap();
     let probe = reports.recv().unwrap();
-    assert_eq!((probe.len(), probe[0], probe[76]), (REPORT_BYTES, 0x36, 0x93));
+    assert_eq!(
+        (probe.len(), probe[0], probe[76]),
+        (REPORT_BYTES, 0x36, 0x93)
+    );
     let started = Instant::now();
     let played = play(&audio, &reports, Duration::from_secs(10));
     assert_eq!(played.len(), 2, "two accepted reports");
@@ -264,9 +326,18 @@ fn start_runs_probe_on_worker_thread_without_blocking_caller() {
     slow.delay = Duration::from_millis(250);
     let at = Instant::now();
     let audio = BtAudio::start(slow).unwrap();
-    assert!(at.elapsed() < Duration::from_millis(100), "start blocked caller for {:?}", at.elapsed());
-    let probe = reports.recv_timeout(Duration::from_secs(2)).expect("worker sent probe");
-    assert_eq!((probe.len(), probe[0], probe[76]), (REPORT_BYTES, 0x36, 0x93));
+    assert!(
+        at.elapsed() < Duration::from_millis(100),
+        "start blocked caller for {:?}",
+        at.elapsed()
+    );
+    let probe = reports
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker sent probe");
+    assert_eq!(
+        (probe.len(), probe[0], probe[76]),
+        (REPORT_BYTES, 0x36, 0x93)
+    );
     drop(audio);
     settle(Duration::from_secs(2));
 }
@@ -277,8 +348,15 @@ fn a_moment_of_refused_writes_leaves_it_playing() {
     let audio = BtAudio::start(Recorder::new(sent, |n| (2..=6).contains(&n))).unwrap();
     reports.recv().unwrap();
     let played = play(&audio, &reports, Duration::from_millis(400));
-    assert!(audio.alive(), "five refused writes in a row are a busy link");
-    assert!(played.len() >= 3, "it plays on after them: {} reports", played.len());
+    assert!(
+        audio.alive(),
+        "five refused writes in a row are a busy link"
+    );
+    assert!(
+        played.len() >= 3,
+        "it plays on after them: {} reports",
+        played.len()
+    );
 }
 
 #[test]
@@ -293,7 +371,11 @@ fn dropping_it_never_waits_for_a_write_in_progress() {
     std::thread::sleep(Duration::from_millis(60));
     let at = Instant::now();
     drop(audio);
-    assert!(at.elapsed() < Duration::from_millis(100), "dropped in {:?}", at.elapsed());
+    assert!(
+        at.elapsed() < Duration::from_millis(100),
+        "dropped in {:?}",
+        at.elapsed()
+    );
     settle(Duration::from_secs(2));
 }
 
@@ -307,21 +389,65 @@ fn desktop_platforms_including_macos_enable_bluetooth_dualsense_audio() {
 
     // Windows and Linux require WIRELESS regardless of HID path.
     for os in ["windows", "linux"] {
-        assert!(supports_bt_audio_connection(os, SDL_JOYSTICK_CONNECTION_WIRELESS, true));
-        assert!(supports_bt_audio_connection(os, SDL_JOYSTICK_CONNECTION_WIRELESS, false));
-        assert!(!supports_bt_audio_connection(os, SDL_JOYSTICK_CONNECTION_WIRED, true));
-        assert!(!supports_bt_audio_connection(os, SDL_JOYSTICK_CONNECTION_UNKNOWN, false));
-        assert!(!supports_bt_audio_connection(os, SDL_JOYSTICK_CONNECTION_UNKNOWN, true));
+        assert!(supports_bt_audio_connection(
+            os,
+            SDL_JOYSTICK_CONNECTION_WIRELESS,
+            true
+        ));
+        assert!(supports_bt_audio_connection(
+            os,
+            SDL_JOYSTICK_CONNECTION_WIRELESS,
+            false
+        ));
+        assert!(!supports_bt_audio_connection(
+            os,
+            SDL_JOYSTICK_CONNECTION_WIRED,
+            true
+        ));
+        assert!(!supports_bt_audio_connection(
+            os,
+            SDL_JOYSTICK_CONNECTION_UNKNOWN,
+            false
+        ));
+        assert!(!supports_bt_audio_connection(
+            os,
+            SDL_JOYSTICK_CONNECTION_UNKNOWN,
+            true
+        ));
     }
 
     // macOS also admits UNKNOWN when SDL exposes no HID path (MFI/GameController or IOKit);
     // wired HIDAPI pads (WIRED) and unknown HIDAPI pads (has_hid_path=true) stay excluded.
-    assert!(supports_bt_audio_connection("macos", SDL_JOYSTICK_CONNECTION_WIRELESS, true));
-    assert!(supports_bt_audio_connection("macos", SDL_JOYSTICK_CONNECTION_UNKNOWN, false));
-    assert!(!supports_bt_audio_connection("macos", SDL_JOYSTICK_CONNECTION_UNKNOWN, true));
-    assert!(!supports_bt_audio_connection("macos", SDL_JOYSTICK_CONNECTION_WIRED, true));
-    assert!(!supports_bt_audio_connection("macos", SDL_JOYSTICK_CONNECTION_WIRED, false));
-    assert!(!supports_bt_audio_connection("android", SDL_JOYSTICK_CONNECTION_WIRELESS, false));
+    assert!(supports_bt_audio_connection(
+        "macos",
+        SDL_JOYSTICK_CONNECTION_WIRELESS,
+        true
+    ));
+    assert!(supports_bt_audio_connection(
+        "macos",
+        SDL_JOYSTICK_CONNECTION_UNKNOWN,
+        false
+    ));
+    assert!(!supports_bt_audio_connection(
+        "macos",
+        SDL_JOYSTICK_CONNECTION_UNKNOWN,
+        true
+    ));
+    assert!(!supports_bt_audio_connection(
+        "macos",
+        SDL_JOYSTICK_CONNECTION_WIRED,
+        true
+    ));
+    assert!(!supports_bt_audio_connection(
+        "macos",
+        SDL_JOYSTICK_CONNECTION_WIRED,
+        false
+    ));
+    assert!(!supports_bt_audio_connection(
+        "android",
+        SDL_JOYSTICK_CONNECTION_WIRELESS,
+        false
+    ));
 }
 
 #[test]
@@ -514,10 +640,17 @@ fn prepare_runs_before_probe_on_worker_and_failure_aborts_without_probing() {
     .unwrap();
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "prepare");
     assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), "write");
-    std::thread::sleep(Duration::from_millis(60));
+    // The worker drains after the probe and once per PERIOD while idle; wait on
+    // its own counter with a deadline instead of a fixed sleep, which a loaded
+    // machine can starve past (the same polling the `alive()` waits above use).
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while drains.load(Ordering::Relaxed) < 3 && ok.alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(
         drains.load(Ordering::Relaxed) >= 3,
-        "worker drains input queue while idle too"
+        "worker drains input queue while idle too: {} drains",
+        drains.load(Ordering::Relaxed)
     );
     drop(ok);
     settle(Duration::from_secs(2));

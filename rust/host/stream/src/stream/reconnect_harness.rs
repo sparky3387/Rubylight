@@ -10,7 +10,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU16, Ordering},
+        atomic::{AtomicBool, AtomicU16, Ordering},
     },
     thread,
     time::{Duration, Instant},
@@ -23,6 +23,12 @@ pub use client::{Client, FrameWarpMessages, LossySocket, Notices};
 pub use fixture::{Fixture, Slot, access_unit, audio_payload};
 
 pub const HOST_VERSION: &str = env!("CARGO_PKG_VERSION");
+const TEST_HOST_CERT_PEM: &str = include_str!("../../../../core/crypto/testdata/test-host.pem");
+const TEST_HOST_KEY_PEM: &str = include_str!("../../../../core/crypto/testdata/test-host.key");
+const TEST_CLIENT_CERT_PEM: &str = include_str!("../../../../core/crypto/testdata/test-client.pem");
+const TEST_CLIENT_KEY_PEM: &str = include_str!("../../../../core/crypto/testdata/test-client.key");
+const TEST_OTHER_CERT_PEM: &str = include_str!("../../../../core/crypto/testdata/test-other.pem");
+const TEST_OTHER_KEY_PEM: &str = include_str!("../../../../core/crypto/testdata/test-other.key");
 pub const CLOSED: u32 = 0x8003_0023;
 pub const FAILED: u32 = 0x8000_4005;
 pub const WAIT: Duration = Duration::from_secs(5);
@@ -30,7 +36,11 @@ pub const WAIT: Duration = Duration::from_secs(5);
 /// slowly.
 pub const REQUEST_WAIT: Duration = Duration::from_secs(30);
 
-pub async fn until(message: &str, timeout: Duration, mut condition: impl FnMut() -> bool) {
+pub async fn until(
+    message: impl std::fmt::Display,
+    timeout: Duration,
+    mut condition: impl FnMut() -> bool,
+) {
     let deadline = Instant::now() + timeout;
     while !condition() {
         assert!(Instant::now() < deadline, "timed out: {message}");
@@ -172,6 +182,9 @@ impl Harness {
         let directory =
             std::env::temp_dir().join(format!("butterpollo-reconnect-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&directory)?;
+        std::fs::create_dir_all(directory.join("credentials"))?;
+        std::fs::write(directory.join("credentials/cacert.pem"), TEST_HOST_CERT_PEM)?;
+        std::fs::write(directory.join("credentials/cakey.pem"), TEST_HOST_KEY_PEM)?;
         let (ports, claim) = free_ports();
         std::fs::write(
             directory.join("sunshine.conf"),
@@ -180,9 +193,16 @@ impl Harness {
                 ports.http
             ),
         )?;
-        let mut h = crate::state::Host::load(directory.clone(), directory.clone(), None)?;
-        let fixture = Arc::new(Fixture::default());
-        Arc::get_mut(&mut h).unwrap().reconnect_fixture = Some(fixture.clone());
+        let h = crate::state::Host::load(directory.clone(), directory.clone(), None)?;
+        // Even a Nightjar handshake sends mouse moves to wake the display. Record input
+        // before any peer connects so a packet cannot start a real Windows injector or
+        // leave a USB/IP helper running after the loopback host shuts down.
+        let fixture = Arc::new(Fixture {
+            record_inputs: AtomicBool::new(true),
+            ..Fixture::default()
+        });
+        h.set_reconnect_fixture(fixture.clone());
+        *h.probed_encoder.lock().unwrap() = "amf";
         h.codecs.store(1 | 0x200, Ordering::Release);
         h.startup_codecs.send_replace(true);
         // No startup pass runs here: `/serverinfo` would otherwise wait its whole deadline
@@ -197,11 +217,24 @@ impl Harness {
         let mut http_clients = vec![];
         for index in 0..clients {
             let extra_identity;
-            let identity = if index == 0 {
-                &h.identity
-            } else {
-                extra_identity = Identity::generate()?;
-                &extra_identity
+            let identity = match index {
+                0 => &h.identity,
+                1 => {
+                    extra_identity = Identity::from_pem(
+                        TEST_CLIENT_CERT_PEM.into(),
+                        TEST_CLIENT_KEY_PEM.into(),
+                    )?;
+                    &extra_identity
+                }
+                2 => {
+                    extra_identity =
+                        Identity::from_pem(TEST_OTHER_CERT_PEM.into(), TEST_OTHER_KEY_PEM.into())?;
+                    &extra_identity
+                }
+                _ => {
+                    extra_identity = Identity::generate()?;
+                    &extra_identity
+                }
             };
             h.paired.write().unwrap().clients.push(PairedClient {
                 name: format!("reconnect-{index}"),

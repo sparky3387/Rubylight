@@ -3,7 +3,7 @@ package com.limelight.binding.audio;
 import com.limelight.R;
 import com.limelight.nvstream.jni.MoonBridge;
 
-// What the microphone is doing this session, for the performance overlay and the stream menu.
+/** What the microphone is doing this session, for the performance overlay and the stream menu. */
 public enum MicrophoneStatus {
     OFF(0),
     NO_PERMISSION(R.string.mic_status_no_permission),

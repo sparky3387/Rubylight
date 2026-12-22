@@ -877,7 +877,7 @@ def capture_debug_checks():
         text = node.get("text", "")
         assert "Rendered: 119.9 FPS" in text and "Video payload: 14.2 Mbps" in text, node.attrib
         assert "Host processing: 2.1 ms" in text and "Display wait: 1.20 ms" in text, node.attrib
-        assert "PC CPU: 41.6%" in text and "PC GPU 11520: 42.0%" in text, node.attrib
+        assert "PC CPU: 41.6%" in text and "AMD Radeon (preview): 42.0%" in text, node.attrib
         width, height = screenshot("overlay-statistics" + suffix)
         if not TV:
             assert (width < height) == (rotation == 0), "Overlay did not rotate"
@@ -922,7 +922,7 @@ def stream_health_checks():
         set_rotation(rotation)
         time.sleep(1)
         find("Why did my stream stutter?")
-        node = find_text(r"Repeating stalls: 5 network stalls in the last 20 minutes started about every 2 min")
+        node = find_text(r"Repeating stalls: 5 network stalls in the last 35 minutes started about every 2 min")
         text = node.get("text", "")
         assert "Wi-Fi scan throttling" in text and "low-latency Wi-Fi lock" in text, node.attrib
         assert re.search(r"Connection\n(Wi-Fi band|Connection|Wi-Fi details): ", text), node.attrib

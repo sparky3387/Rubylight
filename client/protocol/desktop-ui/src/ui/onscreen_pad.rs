@@ -76,7 +76,10 @@ fn control_label(id: ControlId) -> &'static str {
     }
 }
 
-fn face_labels(style: FaceGlyphStyle, swap_face: bool) -> (&'static str, &'static str, &'static str, &'static str) {
+fn face_labels(
+    style: FaceGlyphStyle,
+    swap_face: bool,
+) -> (&'static str, &'static str, &'static str, &'static str) {
     let eff = if swap_face && style == FaceGlyphStyle::Xbox {
         FaceGlyphStyle::Nintendo
     } else {
@@ -159,8 +162,18 @@ fn paint_control(
             let cr = CornerRadius::same(8);
             painter.rect_filled(h_rect, cr, fill_for(pressed));
             painter.rect_filled(v_rect, cr, fill_for(pressed));
-            painter.rect_stroke(h_rect, cr, Stroke::new(rim_width, rim_color), StrokeKind::Inside);
-            painter.rect_stroke(v_rect, cr, Stroke::new(rim_width, rim_color), StrokeKind::Inside);
+            painter.rect_stroke(
+                h_rect,
+                cr,
+                Stroke::new(rim_width, rim_color),
+                StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                v_rect,
+                cr,
+                Stroke::new(rim_width, rim_color),
+                StrokeKind::Inside,
+            );
             let arrow_font = FontId::proportional((radius * 0.30).clamp(10.0, 16.0));
             let d = radius * 0.60;
             for (offset, glyph, flag) in [
@@ -169,8 +182,18 @@ fn paint_control(
                 (vec2(-d, 0.0), "◀", btn::LEFT),
                 (vec2(d, 0.0), "▶", btn::RIGHT),
             ] {
-                let col = if buttons_mask & flag != 0 { ob::RUBY_TEXT } else { ink };
-                painter.text(center + offset, Align2::CENTER_CENTER, glyph, arrow_font.clone(), col);
+                let col = if buttons_mask & flag != 0 {
+                    ob::RUBY_TEXT
+                } else {
+                    ink
+                };
+                painter.text(
+                    center + offset,
+                    Align2::CENTER_CENTER,
+                    glyph,
+                    arrow_font.clone(),
+                    col,
+                );
             }
         }
         ControlId::FaceCluster => {
@@ -193,7 +216,10 @@ fn paint_control(
                 painter.circle_stroke(
                     c,
                     btn_r,
-                    Stroke::new(if down { 1.8 } else { 1.3 }, if down { ob::RUBY_TEXT } else { rim_color }),
+                    Stroke::new(
+                        if down { 1.8 } else { 1.3 },
+                        if down { ob::RUBY_TEXT } else { rim_color },
+                    ),
                 );
                 painter.text(c, Align2::CENTER_CENTER, label, font.clone(), ink);
             }
@@ -201,7 +227,12 @@ fn paint_control(
         other if other.is_pill() => {
             let cr = CornerRadius::same((rect.height() * 0.45).round().clamp(6.0, 18.0) as u8);
             painter.rect_filled(rect, cr, fill_for(pressed));
-            painter.rect_stroke(rect, cr, Stroke::new(rim_width, rim_color), StrokeKind::Inside);
+            painter.rect_stroke(
+                rect,
+                cr,
+                Stroke::new(rim_width, rim_color),
+                StrokeKind::Inside,
+            );
             painter.text(
                 center,
                 Align2::CENTER_CENTER,
@@ -224,9 +255,24 @@ fn paint_control(
     }
 }
 
-fn rect_of(bounds: PadBounds, id: ControlId, placement: ControlPlacement, global_scale: f32) -> Rect {
+fn rect_of(
+    bounds: PadBounds,
+    id: ControlId,
+    placement: ControlPlacement,
+    global_scale: f32,
+) -> Rect {
     let (cx, cy, w, h) = bounds.control_rect(id, placement, global_scale);
     Rect::from_center_size(pos2(cx, cy), vec2(w, h))
+}
+
+/// What the controls stand on in the pane below iPhone Duo's fold, lighter than they are: on the bare
+/// black there their dark faces could not be told from it.
+pub fn draw_deck(ctx: &Context, pane: Rect) {
+    ctx.layer_painter(egui::LayerId::background()).rect_filled(
+        pane,
+        0.0,
+        Color32::from_rgb(38, 40, 52),
+    );
 }
 
 /// Paints the live non-interactive virtual on-screen gamepad over the stream video.
@@ -316,8 +362,14 @@ pub fn draw_editor(
                     let t = step as f32 * 0.05;
                     let gx = bounds.x + t * bounds.w;
                     let gy = bounds.y + t * bounds.h;
-                    painter.line_segment([pos2(gx, bounds.y), pos2(gx, bounds.y + bounds.h)], grid_stroke);
-                    painter.line_segment([pos2(bounds.x, gy), pos2(bounds.x + bounds.w, gy)], grid_stroke);
+                    painter.line_segment(
+                        [pos2(gx, bounds.y), pos2(gx, bounds.y + bounds.h)],
+                        grid_stroke,
+                    );
+                    painter.line_segment(
+                        [pos2(bounds.x, gy), pos2(bounds.x + bounds.w, gy)],
+                        grid_stroke,
+                    );
                 }
             }
 
@@ -329,7 +381,11 @@ pub fn draw_editor(
                     continue;
                 }
                 let rect = rect_of(bounds, id, placement, global_scale);
-                let resp = ui.interact(rect, Id::unique(("osc-edit", id as u8)), Sense::click_and_drag());
+                let resp = ui.interact(
+                    rect,
+                    Id::unique(("osc-edit", id as u8)),
+                    Sense::click_and_drag(),
+                );
                 if resp.clicked() || resp.drag_started() {
                     editor.selected = Some(id);
                 }
@@ -392,7 +448,8 @@ pub fn draw_editor(
                         if ui
                             .selectable_label(
                                 editor.snap_to_grid,
-                                egui::RichText::new(tr("Snap to grid")).font(regular(text::CAPTION)),
+                                egui::RichText::new(tr("Snap to grid"))
+                                    .font(regular(text::CAPTION)),
                             )
                             .clicked()
                         {
@@ -401,7 +458,8 @@ pub fn draw_editor(
                         if ui
                             .selectable_label(
                                 editor.mirror,
-                                egui::RichText::new(tr("Mirror pairs")).font(regular(text::CAPTION)),
+                                egui::RichText::new(tr("Mirror pairs"))
+                                    .font(regular(text::CAPTION)),
                             )
                             .clicked()
                         {

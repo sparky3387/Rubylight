@@ -5,7 +5,10 @@
     <string name="pc_status_waking">Uyandırılıyor…</string>
     <string name="discovery_connect_help">Nasıl bağlanılır</string>
     <string name="pc_list_searching">Bu ağdaki diğer bilgisayarlar aranıyor</string>
-    <string name="pc_menu_settings">Bilgisayar ayarları…</string>
+    <string name="pc_menu_settings">Bu bilgisayar için özelleştir</string>
     <string name="pc_menu_resume_game">%1$s oyununu sürdür</string>
     <string name="pc_menu_quit_game">%1$s oyunundan çık</string>
+    <string name="discovery_still_looking">Bilgisayarlar hâlâ aranıyor. Bilgisayarın açık, aynı ağda olduğunu ve yayın uygulamasının çalıştığını kontrol edin.</string>
+    <string name="pc_settings_wake_needs_mac">Bilgisayar açıkken bağlanın, ardından bilgisayarda Wake-on-LAN ayarlarını kontrol edin.</string>
+    <string name="host_wake_needs_mac">Nightjar’ın uyandırma adresini alabilmesi için bilgisayar açıkken bağlanın.</string>
 </resources>

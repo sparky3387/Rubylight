@@ -210,15 +210,14 @@ pub fn port_forward(h: Shared, bind: IpAddr) -> Option<PortForward> {
             let description = description.clone();
             let secret = nonce_secret.clone();
             tokio::spawn(async move {
-                if cleaning.load(Ordering::Acquire) {
+                finish_startup_cleanup(&cleaning, &done, async {
                     tokio::select! {
                         biased;
                         () = wait_stop(&stop_flag, &stopped) => {}
                         () = cleanup_guests(&record, bind, &description, secret.as_bytes()) => {}
                     }
-                }
-                cleaning.store(false, Ordering::Release);
-                done.notify_one();
+                })
+                .await;
             })
         };
         let mut next_search = Instant::now();
@@ -315,6 +314,18 @@ pub fn port_forward(h: Shared, bind: IpAddr) -> Option<PortForward> {
     })
 }
 
+async fn finish_startup_cleanup(
+    cleaning: &std::sync::atomic::AtomicBool,
+    done: &tokio::sync::Notify,
+    cleanup_future: impl std::future::Future<Output = ()>,
+) {
+    if cleaning.load(Ordering::Acquire) {
+        cleanup_future.await;
+        cleaning.store(false, Ordering::Release);
+        done.notify_one();
+    }
+}
+
 /// One round of mapping `wanted` (the streaming ports `stream` and the guests' `guest`): UPnP
 /// IGD, else PCP or NAT-PMP, for IPv4, and IPv6 pinholes on a host that listens on IPv6.
 #[allow(clippy::too_many_arguments)]
@@ -332,177 +343,239 @@ pub(super) async fn renew(
     // The rounds' times count from their start: a round waits on the routers for a while.
     let started = Instant::now();
     let mut upnp_error = None;
-    // This PC no longer has the address the mappings were made for (another network, another
-    // address from the router): look for the router again. Only the interfaces are read, not the
-    // routes, so a VPN that takes the default route leaves a router that answers alone.
-    if let Some((gateway, local, _)) = held.upnp.take_if(|(_, local, _)| !has_address(*local)) {
-        tracing::info!(address = %local, "this PC no longer has the address its UPnP port mappings were made for; looking for the router again");
-        held.upnp_stale = Some((gateway.addr, local));
-        held.upnp_misses = 0;
-        held.upnp_silent_since = None;
-        held.upnp_silent = None;
-        crate::internet_play::update_mapping(searching);
-    }
-    let mut searched = false;
-    let mut on_trial = false;
-    loop {
-        if held.upnp.is_none() {
-            searched = true;
-            match upnp_gateway(bind).await {
-                Ok((gateway, local)) => {
-                    let given_up = held.upnp_silent.as_ref().is_some_and(|(addr, control)| {
-                        *addr == gateway.addr && *control == gateway.control_url
-                    });
-                    if given_up && !answers(&gateway).await {
-                        // A busy router may miss that one request: it gets the round's port
-                        // requests too, and is taken back only if it answers one of them.
-                        on_trial = true;
-                        held.upnp = Some((gateway, local, Vec::new()));
-                    } else {
-                        if given_up {
-                            tracing::info!("the UPnP router answers again");
+    let ipv4 = listens_ipv4(bind);
+    if ipv4 {
+        // This PC no longer has the address the mappings were made for (another network, another
+        // address from the router): look for the router again. Only the interfaces are read, not the
+        // routes, so a VPN that takes the default route leaves a router that answers alone.
+        if let Some((gateway, local, _)) = held.upnp.take_if(|(_, local, _)| !has_address(*local)) {
+            tracing::info!(address = %local, "this PC no longer has the address its UPnP port mappings were made for; looking for the router again");
+            held.upnp_stale = Some((gateway.addr, local));
+            held.upnp_misses = 0;
+            held.upnp_silent_since = None;
+            held.upnp_silent = None;
+            crate::internet_play::update_mapping(searching);
+        }
+        let mut searched = false;
+        let mut on_trial = false;
+        loop {
+            if held.upnp.is_none() {
+                searched = true;
+                match upnp_gateway(bind).await {
+                    Ok((gateway, local)) => {
+                        let given_up = held.upnp_silent.as_ref().is_some_and(|(addr, control)| {
+                            *addr == gateway.addr && *control == gateway.control_url
+                        });
+                        if given_up && !answers(&gateway).await {
+                            // A busy router may miss that one request: it gets the round's port
+                            // requests too, and is taken back only if it answers one of them.
+                            on_trial = true;
+                            held.upnp = Some((gateway, local, Vec::new()));
                         } else {
-                            tracing::info!(router = %gateway.addr, address = %local, "UPnP router found");
+                            if given_up {
+                                tracing::info!("the UPnP router answers again");
+                            } else {
+                                tracing::info!(router = %gateway.addr, address = %local, "UPnP router found");
+                            }
+                            held.upnp_silent = None;
+                            // Close any fallback PCP/NAT-PMP mappings before adding UPnP rules so
+                            // routers sharing one NAT table do not collide (718) or leak guest leases.
+                            if let Some(mut mapper) = held.mapper.take() {
+                                let confirmed = mapper.close().await;
+                                record.lock().unwrap().remove_confirmed(
+                                    |method| {
+                                        matches!(method, LeaseMethod::Pcp | LeaseMethod::NatPmp)
+                                    },
+                                    &confirmed,
+                                );
+                            }
+                            // The same router still forwards ports to the address this PC had: it
+                            // would refuse them to the new one, so those go first. Nothing made for
+                            // another address or router is made again as it was.
+                            if let Some((router, old)) = held.upnp_stale.take()
+                                && router == gateway.addr
+                                && old != local
+                            {
+                                remove_stale(&gateway, old, description, record).await;
+                            }
+                            held.upnp = Some((gateway, local, Vec::new()));
                         }
-                        held.upnp_silent = None;
-                        // The same router still forwards ports to the address this PC had: it
-                        // would refuse them to the new one, so those go first. Nothing made for
-                        // another address or router is made again as it was.
-                        if let Some((router, old)) = held.upnp_stale.take()
-                            && router == gateway.addr
-                            && old != local
-                        {
-                            remove_stale(&gateway, old, description, record).await;
-                        }
-                        held.upnp = Some((gateway, local, Vec::new()));
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "UPnP gateway unavailable; retrying");
+                        upnp_error = Some(format!("{error:#}"));
                     }
                 }
-                Err(error) => {
-                    tracing::debug!(%error, "UPnP gateway unavailable; retrying");
-                    upnp_error = Some(format!("{error:#}"));
+            }
+            let Some((gateway, local, applied)) = held.upnp.as_mut() else {
+                break;
+            };
+            let outcome = apply_round(
+                gateway,
+                *local,
+                wanted,
+                description,
+                reported,
+                applied,
+                record,
+                guest,
+                on_trial,
+            )
+            .await;
+            if std::mem::take(&mut on_trial) {
+                if outcome.answered {
+                    tracing::info!("the UPnP router answers again");
+                    held.upnp_silent = None;
+                } else {
+                    // It answers the search and nothing else: PCP and NAT-PMP get the round, and it
+                    // is tried again next round.
+                    tracing::debug!("the UPnP router found answers no requests");
+                    upnp_error = Some("the UPnP router found answers no requests".to_owned());
+                    held.upnp = None;
+                    break;
                 }
             }
-        }
-        let Some((gateway, local, applied)) = held.upnp.as_mut() else {
-            break;
-        };
-        let outcome = apply_round(
-            gateway,
-            *local,
-            wanted,
-            description,
-            reported,
-            applied,
-            record,
-            guest,
-            on_trial,
-        )
-        .await;
-        if std::mem::take(&mut on_trial) {
             if outcome.answered {
-                tracing::info!("the UPnP router answers again");
-                held.upnp_silent = None;
+                if held.upnp_misses > 0 {
+                    tracing::info!("the UPnP router answers again");
+                }
+                held.upnp_misses = 0;
+                held.upnp_silent_since = None;
             } else {
-                // It answers the search and nothing else: PCP and NAT-PMP get the round, and it
-                // is tried again next round.
-                tracing::debug!("the UPnP router found answers no requests");
-                upnp_error = Some("the UPnP router found answers no requests".to_owned());
-                held.upnp = None;
+                held.upnp_misses += 1;
+                held.upnp_silent_since.get_or_insert(started);
+                if held.upnp_misses == 1 {
+                    tracing::warn!(
+                        "the UPnP router did not answer the port mapping renewal; its mappings stay as they are while it may still hold them"
+                    );
+                }
+            }
+            let forwarded = outcome.forwarded;
+            // A router that answered nothing is not asked for its address: the one it gave stands.
+            let external = if outcome.answered {
+                tokio::time::timeout(Duration::from_secs(3), gateway.get_external_ip())
+                    .await
+                    .ok()
+                    .and_then(|result| result.ok())
+            } else {
+                None
+            };
+            let mapped = mapped_ports(applied, &forwarded);
+            // If UPnP recovered via `on_trial`, close any leftover fallback PCP/NAT-PMP mapper now.
+            if outcome.answered
+                && let Some(mut mapper) = held.mapper.take()
+            {
+                let confirmed = mapper.close().await;
+                record.lock().unwrap().remove_confirmed(
+                    |method| matches!(method, LeaseMethod::Pcp | LeaseMethod::NatPmp),
+                    &confirmed,
+                );
+            }
+            let refused: Vec<(Mapping, String)> = reported
+                .iter()
+                .map(|mapping| {
+                    (
+                        *mapping,
+                        "another mapping on the router already uses this port".to_owned(),
+                    )
+                })
+                .chain(
+                    outcome
+                        .unanswered
+                        .iter()
+                        .map(|mapping| (*mapping, "the router did not answer".to_owned())),
+                )
+                .collect();
+            crate::internet_play::update_mapping(|status| {
+                status.method = Some("UPnP".into());
+                if outcome.answered {
+                    status.external_ipv4 = external;
+                }
+                report(status, stream, guest, &mapped, &refused);
+                status.error = (!outcome.answered && mapped.is_empty())
+                    .then(|| "the UPnP router found on this network does not answer".to_owned());
+            });
+            // Missed renewals count only as far apart as renewals are: a round a guest link asked
+            // for in between adds none of the lease's time.
+            let lease_out = held.upnp_misses >= UPNP_SILENT_RENEWALS
+                && held.upnp_silent_since.is_some_and(|since| {
+                    // A second's slack: a round due a renewal later may start a hair early.
+                    started.duration_since(since) + Duration::from_secs(1)
+                        >= RENEWAL * (UPNP_SILENT_RENEWALS - 1)
+                });
+            if !lease_out {
                 break;
             }
-        }
-        if outcome.answered {
-            if held.upnp_misses > 0 {
-                tracing::info!("the UPnP router answers again");
+            // Its mappings' lease has run out unrenewed: look for the router again now, and without
+            // one, PCP and NAT-PMP get this round.
+            tracing::warn!(
+                renewals = held.upnp_misses,
+                "the UPnP router answered none of the last renewals; looking for the router again"
+            );
+            if let Some((gateway, _, _)) = held.upnp.take() {
+                held.upnp_silent = Some((gateway.addr, gateway.control_url));
             }
             held.upnp_misses = 0;
             held.upnp_silent_since = None;
-        } else {
-            held.upnp_misses += 1;
-            held.upnp_silent_since.get_or_insert(started);
-            if held.upnp_misses == 1 {
-                tracing::warn!(
-                    "the UPnP router did not answer the port mapping renewal; its mappings stay as they are while it may still hold them"
-                );
+            crate::internet_play::update_mapping(searching);
+            if searched {
+                break;
             }
         }
-        let forwarded = outcome.forwarded;
-        // A router that answered nothing is not asked for its address: the one it gave stands.
-        let external = if outcome.answered {
-            tokio::time::timeout(Duration::from_secs(3), gateway.get_external_ip())
-                .await
-                .ok()
-                .and_then(|result| result.ok())
-        } else {
-            None
-        };
-        let mapped = mapped_ports(applied, &forwarded);
-        let refused: Vec<(Mapping, String)> = reported
-            .iter()
-            .map(|mapping| {
-                (
-                    *mapping,
-                    "another mapping on the router already uses this port".to_owned(),
-                )
-            })
-            .chain(
-                outcome
-                    .unanswered
-                    .iter()
-                    .map(|mapping| (*mapping, "the router did not answer".to_owned())),
+        if held.upnp.is_none() {
+            renew_pcp_v4(
+                held,
+                bind,
+                stream,
+                guest,
+                wanted,
+                nonce_secret,
+                reported,
+                record,
+                upnp_error.as_deref(),
             )
-            .collect();
-        crate::internet_play::update_mapping(|status| {
-            status.method = Some("UPnP".into());
-            if outcome.answered {
-                status.external_ipv4 = external;
-            }
-            report(status, stream, guest, &mapped, &refused);
-            status.error = (!outcome.answered && mapped.is_empty())
-                .then(|| "the UPnP router found on this network does not answer".to_owned());
-        });
-        // Missed renewals count only as far apart as renewals are: a round a guest link asked
-        // for in between adds none of the lease's time.
-        let lease_out = held.upnp_misses >= UPNP_SILENT_RENEWALS
-            && held.upnp_silent_since.is_some_and(|since| {
-                // A second's slack: a round due a renewal later may start a hair early.
-                started.duration_since(since) + Duration::from_secs(1)
-                    >= RENEWAL * (UPNP_SILENT_RENEWALS - 1)
-            });
-        if !lease_out {
-            break;
+            .await;
         }
-        // Its mappings' lease has run out unrenewed: look for the router again now, and without
-        // one, PCP and NAT-PMP get this round.
-        tracing::warn!(
-            renewals = held.upnp_misses,
-            "the UPnP router answered none of the last renewals; looking for the router again"
-        );
-        if let Some((gateway, _, _)) = held.upnp.take() {
-            held.upnp_silent = Some((gateway.addr, gateway.control_url));
-        }
-        held.upnp_misses = 0;
-        held.upnp_silent_since = None;
-        crate::internet_play::update_mapping(searching);
-        if searched {
-            break;
-        }
-    }
-    if held.upnp.is_none() {
-        renew_pcp_v4(
-            held,
-            bind,
-            stream,
-            guest,
-            wanted,
-            nonce_secret,
-            reported,
-            record,
-            upnp_error.as_deref(),
-        )
-        .await;
     }
     if bind.is_ipv6() {
         renew_pinholes(held, bind, guest, wanted, nonce_secret, record).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[tokio::test]
+    async fn clean_boot_without_leases_does_not_trigger_extra_cleanup_round() {
+        let cleaning = AtomicBool::new(false);
+        let done = tokio::sync::Notify::new();
+        let mut ran = false;
+        finish_startup_cleanup(&cleaning, &done, async {
+            ran = true;
+        })
+        .await;
+        assert!(!ran);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), done.notified())
+                .await
+                .is_err(),
+            "clean boot must not pre-store a cleanup_done permit"
+        );
+
+        let cleaning = AtomicBool::new(true);
+        finish_startup_cleanup(&cleaning, &done, async {
+            ran = true;
+        })
+        .await;
+        assert!(ran);
+        assert!(!cleaning.load(Ordering::Acquire));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), done.notified())
+                .await
+                .is_ok(),
+            "unclean boot cleanup must notify loop once finished"
+        );
     }
 }

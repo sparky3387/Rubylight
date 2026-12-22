@@ -10,6 +10,7 @@ import android.app.Application;
 import android.os.Looper;
 import android.preference.PreferenceManager;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
 import android.widget.TextView;
 
@@ -119,10 +120,31 @@ public class PairingCinemaSheetTest {
     }
 
     @Test
+    public void aPinFitsWhenTextAndInterfaceAreBothEnlargedAndRecoversAfterResizing() {
+        try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup()) {
+            PinSlots cells = new PinSlots(controller.get());
+            int[] cell = PairingCinemaSheet.cell(GlassForm.PHONE, 2f, 4f);
+            cells.setCells(cell[0], cell[1], cell[2]);
+            cells.show("0842");
+            for (int room : new int[] {360, 960}) {
+                cells.measure(View.MeasureSpec.makeMeasureSpec(room, View.MeasureSpec.EXACTLY),
+                        View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED));
+                cells.layout(0, 0, room, cells.getMeasuredHeight());
+                for (int i = 0; i < cells.getChildCount(); i++) {
+                    TextView digit = (TextView) cells.getChildAt(i);
+                    assertTrue(digit.getPaint().measureText("8") < digit.getWidth());
+                    assertTrue(digit.getTextSize() * 1.5f <= digit.getHeight());
+                    if (room == 960) assertEquals(cell[2], digit.getTextSize(), .5f);
+                }
+            }
+        }
+    }
+
+    @Test
     public void onAnUprightPhoneThePanelStandsAtTheFootWithThePcItsPinAndWhereToTypeIt() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
             int[] cancelled = {0};
-            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", null, "0417", () -> cancelled[0]++);
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", "0417", R.string.pair_guide_generic, null, () -> cancelled[0]++);
             idle();
             assertTrue(dialog.isShowing());
             assertEquals(Gravity.BOTTOM, dialog.getWindow().getAttributes().gravity & Gravity.VERTICAL_GRAVITY_MASK);
@@ -132,7 +154,8 @@ public class PairingCinemaSheetTest {
             assertEquals(4, cells.getChildCount());
             assertEquals("0 4 1 7", cells.getContentDescription().toString());
             assertEquals(80f, ((TextView) cells.getChildAt(0)).getTextSize(), .5f);
-            assertEquals(controller.get().getString(R.string.pair_pairing_help), text(dialog, R.id.pairing_cinema_where));
+            assertEquals(controller.get().getString(R.string.pair_guide_generic), text(dialog, R.id.pairing_cinema_where));
+            assertEquals(controller.get().getString(R.string.pair_guide_enter), text(dialog, R.id.pairing_cinema_enter));
             assertEquals(controller.get().getString(R.string.pairing), text(dialog, R.id.pairing_cinema_state));
             assertEquals(View.VISIBLE, dialog.findViewById(R.id.pairing_cinema_spinner).getVisibility());
             assertEquals(View.VISIBLE, dialog.getButton(AlertDialog.BUTTON_NEGATIVE).getVisibility());
@@ -149,7 +172,7 @@ public class PairingCinemaSheetTest {
     public void backCancelsThePairing() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
             int[] cancelled = {0};
-            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", null, "0417", () -> cancelled[0]++);
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", "0417", R.string.pair_guide_generic, null, () -> cancelled[0]++);
             idle();
             dialog.onBackPressed();
             idle();
@@ -159,12 +182,79 @@ public class PairingCinemaSheetTest {
     }
 
     @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-night-xhdpi")
+    public void remoteAndControllerCanCancelWithoutAHiddenFocusStop() {
+        try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
+            int[] cancellations = {0};
+            for (int key : new int[] {KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_ESCAPE}) {
+                AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Den", "0147",
+                        R.string.pair_guide_devices, "Handheld", () -> cancellations[0]++);
+                idle();
+                assertEquals(java.util.Collections.emptyList(), TvAudit.findings(dialog));
+                View cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+                assertTrue(cancel.isFocusedByDefault());
+                assertTrue(cancel.getHeight() >= controller.get().getResources().getDimensionPixelSize(R.dimen.home_destination_height));
+                dialog.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, key));
+                dialog.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, key));
+                idle();
+                assertFalse(dialog.isShowing());
+            }
+            assertEquals(2, cancellations[0]);
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "w640dp-h360dp-land-night-xhdpi")
+    public void aLandscapePhoneCanReadThePcPinAndBothStepsAtOnce() {
+        try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Living room PC", "0147",
+                    R.string.pair_guide_devices, "Nightjar Handheld", () -> { });
+            idle();
+            View body = dialog.findViewById(R.id.pairing_cinema_body);
+            assertTrue(body.getHeight() > 0);
+            assertFalse(body.canScrollVertically(1));
+            assertTrue(dialog.findViewById(R.id.pairing_cinema_enter).isShown());
+            assertTrue(dialog.getButton(AlertDialog.BUTTON_NEGATIVE).isShown());
+            dialog.dismiss();
+        }
+    }
+
+    @Test
+    @Config(qualifiers = "de-w640dp-h360dp-land-night-xhdpi")
+    public void dpadScrollsLongDirectionsAndLeavesCancelReachable() {
+        PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication())
+                .edit().putString(Motion.REDUCE_MOTION, Motion.REDUCE).commit();
+        RuntimeEnvironment.setFontScale(2f);
+        try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Wohnzimmer", "0147",
+                    R.string.pair_guide_devices, "Handheld", () -> { });
+            idle();
+            View body = dialog.findViewById(R.id.pairing_cinema_body);
+            View cancel = dialog.getButton(AlertDialog.BUTTON_NEGATIVE);
+            assertTrue(cancel.requestFocusFromTouch());
+            assertTrue(body.canScrollVertically(1));
+            dialog.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_DOWN));
+            dialog.dispatchKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_DOWN));
+            assertTrue(body.getScrollY() > 0);
+            assertTrue(cancel.hasFocus());
+            assertTrue(cancel.performClick());
+            idle();
+            assertFalse(dialog.isShowing());
+        } finally {
+            RuntimeEnvironment.setFontScale(1f);
+        }
+    }
+
+    @Test
     public void aPairingThatNeedsNothingTypedOnlyWaits() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
-            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", "9041", "9041", () -> { });
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", null, R.string.pair_guide_devices, "Handheld", () -> { });
             idle();
             assertEquals(View.GONE, dialog.findViewById(R.id.pairing_cinema_pin).getVisibility());
-            assertEquals(View.GONE, dialog.findViewById(R.id.pairing_cinema_where).getVisibility());
+            assertEquals(View.GONE, dialog.findViewById(R.id.pairing_cinema_steps).getVisibility());
+            assertEquals("", text(dialog, R.id.pairing_cinema_where));
+            assertEquals("", text(dialog, R.id.pairing_cinema_enter));
+            assertEquals(0, ((PinSlots) dialog.findViewById(R.id.pairing_cinema_pin)).getChildCount());
             assertEquals(controller.get().getString(R.string.pairing), text(dialog, R.id.pairing_cinema_state));
             assertEquals(View.VISIBLE, dialog.findViewById(R.id.pairing_cinema_wait).getVisibility());
             dialog.dismiss();
@@ -176,7 +266,7 @@ public class PairingCinemaSheetTest {
     public void heldSidewaysThePanelStandsInTheMiddleWithLargerCells() {
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
             assertEquals(GlassForm.HANDHELD, GlassForm.of(controller.get()));
-            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), null, null, "0417", () -> { });
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), null, "0417", R.string.pair_guide_generic, null, () -> { });
             idle();
             assertNotEquals(Gravity.BOTTOM, dialog.getWindow().getAttributes().gravity & Gravity.VERTICAL_GRAVITY_MASK);
             PinSlots cells = dialog.findViewById(R.id.pairing_cinema_pin);
@@ -191,7 +281,7 @@ public class PairingCinemaSheetTest {
         PreferenceManager.getDefaultSharedPreferences(RuntimeEnvironment.getApplication())
                 .edit().putString(Motion.REDUCE_MOTION, Motion.REDUCE).commit();
         try (var controller = Robolectric.buildActivity(MotionTest.Screen.class).setup().visible()) {
-            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", null, "0417", () -> { });
+            AlertDialog dialog = PairingCinemaSheet.show(controller.get(), "Tower", "0417", R.string.pair_guide_generic, null, () -> { });
             idle();
             assertEquals(View.GONE, dialog.findViewById(R.id.pairing_cinema_spinner).getVisibility());
             assertEquals(View.VISIBLE, dialog.findViewById(R.id.pairing_cinema_state).getVisibility());

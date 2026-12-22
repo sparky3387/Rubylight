@@ -5,7 +5,10 @@
     <string name="pc_status_waking">Đang đánh thức…</string>
     <string name="discovery_connect_help">Cách kết nối</string>
     <string name="pc_list_searching">Đang tìm các PC khác trong mạng này</string>
-    <string name="pc_menu_settings">Cài đặt PC…</string>
+    <string name="pc_menu_settings">Tùy chỉnh cho PC này</string>
     <string name="pc_menu_resume_game">Tiếp tục %1$s</string>
     <string name="pc_menu_quit_game">Thoát %1$s</string>
+    <string name="discovery_still_looking">Vẫn đang tìm PC. Hãy kiểm tra PC đang bật, ở cùng mạng và ứng dụng phát trực tuyến của nó đang chạy.</string>
+    <string name="pc_settings_wake_needs_mac">Kết nối khi PC đang bật, sau đó kiểm tra Wake-on-LAN trên PC.</string>
+    <string name="host_wake_needs_mac">Kết nối khi PC đang bật để Nightjar có thể lấy địa chỉ đánh thức máy.</string>
 </resources>

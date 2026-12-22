@@ -1,22 +1,17 @@
 <script lang="ts">
-  /**
-   * The live command stage: what streams now, how it is doing and what to do about it, on one
-   * cover-lit media plane. Home and Sessions show it whenever a device streams. It leads with the
-   * first stream's health, traces and pipeline; every stream has its row below, with its own
-   * Disconnect and its full figures.
-   */
-  import type { Snippet } from 'svelte';
+  // The host poll supplies both the compact health summary and the charts.
+  // A single stream opens in place. With several, open the relevant device row.
   import Button from '../Button.svelte';
   import Icon from '../Icon.svelte';
-  import AppCover from '../library/AppCover.svelte';
-  import { coverPath, coverVersion, placeholder } from '../library/app';
-  import PipelineTimeline from './PipelineTimeline.svelte';
+  import PrivacyCurtainControl from './PrivacyCurtainControl.svelte';
+  import SessionDisplay from './SessionDisplay.svelte';
   import StreamCard from './StreamCard.svelte';
   import SuspendButton from '../session/SuspendButton.svelte';
   import TelemetrySparklines from './TelemetrySparklines.svelte';
-  import { diagnosticsText, leadStream, pipelinePhases, specPills, stageTitle, traces, worstHealth } from './studio-telemetry';
-  import { api, type App, type QuickSuspendStatus, type SessionStatus, type StreamSession, type StutterStageId } from '../../lib/api';
-  import { confirm, failed, notify } from '../../lib/feedback.svelte';
+  import { diagnosticsText, leadStream, networkSummary, pipelinePhases, specPills, stageTitle, traces, worstHealth } from './studio-telemetry';
+  import { api, type App, type PrivacyCurtainStatus, type QuickSuspendStatus, type SessionStatus, type StreamSession, type StutterStageId } from '../../lib/api';
+  import { copyText } from '../../lib/clipboard';
+  import { confirm, failed } from '../../lib/feedback.svelte';
   import { duration, ms } from '../../lib/format';
   import { link } from '../../lib/router.svelte';
 
@@ -29,6 +24,8 @@
     status?: SessionStatus | null;
     /** Quick Suspend's state: Suspend game shows when the host can pause the game now. */
     quick?: QuickSuspendStatus | null;
+    /** Live physical monitor privacy curtain snapshot when the host supports it. */
+    curtain?: PrivacyCurtainStatus | null;
     /** The last poll went unanswered: the figures stay, marked as old. */
     stale?: boolean;
     /** The region's name. */
@@ -38,29 +35,25 @@
     ondisconnect: (stream: StreamSession) => void;
     /** After the game was quit. */
     onchange?: () => void;
-    /** The stage's last row: what the page adds under the streams. */
-    children?: Snippet;
   }
-  let { streams, game = null, status = null, quick = null, stale = false, label = 'Live stream', disconnecting = null, ondisconnect, onchange, children }: Props = $props();
+  let { streams, game = null, status = null, quick = null, curtain = null, stale = false, label = 'Live stream', disconnecting = null, ondisconnect, onchange }: Props = $props();
 
   const lead = $derived(leadStream(streams) as StreamSession);
   const health = $derived(worstHealth(streams));
   const measured = $derived(lead.performance.sample_frames > 0);
-  const phases = $derived(pipelinePhases(lead.performance.stages, measured));
-  const pills = $derived(specPills(lead));
-  const title = $derived(stageTitle(streams, game?.name ?? null));
-  const cover = $derived.by(() => {
-    if (!game) return null;
-    const path = game.app ? coverPath(game.app) : '';
-    const uuid = game.app?.uuid;
-    return { image: uuid && path ? api.apps.coverUrl(uuid, coverVersion(path)) : '', hue: placeholder(game.name).hue, path, uuid };
-  });
-  const appName = $derived(status?.app?.name || status?.appName || game?.name || 'the game');
   const single = $derived(streams.length === 1 ? lead : null);
-  const presentToSent = $derived(measured && lead.performance.stages && lead.performance.stages.frames > 0 ? lead.performance.stages.present_to_sent : null);
-  const stutter = $derived(lead.stutter_recent ?? lead.stutter ?? null);
+  let rows = $state<HTMLElement>();
+  const detailsId = $props.id();
+  let detailsOpen = $state(false);
+  let actionsOpen = $state(false);
+  const readings = $derived(single && detailsOpen ? traces(lead) : []);
+  const pills = $derived(single && detailsOpen ? specPills(lead) : []);
+  const title = $derived(single && detailsOpen ? stageTitle(streams, game?.name ?? null) : '');
+  const appName = $derived(status?.app?.name || status?.appName || game?.name || 'the game');
+  const presentToSent = $derived(single && detailsOpen && measured && lead.performance.stages && lead.performance.stages.frames > 0 ? lead.performance.stages.present_to_sent : null);
+  const stutter = $derived(single && detailsOpen ? (lead.stutter_recent ?? lead.stutter ?? null) : null);
   const lostStage = $derived(stutter?.stages.find((stage) => stage.id === stutter?.dominant) ?? null);
-  const pipeline = $derived(lead.pipeline_rates ?? null);
+  const pipeline = $derived(single && detailsOpen ? (lead.pipeline_rates ?? null) : null);
   const timing = (value: number) => (measured ? ms(value) : '–');
   const hz = (mhz: number | null) => (mhz == null ? '–' : (mhz / 1000).toFixed(mhz < 100_000 ? 1 : 0));
   const stageWords: Record<StutterStageId, string> = {
@@ -71,28 +64,35 @@
     send: 'sending',
   };
 
-  let rows = $state<HTMLElement>();
-  let detailsOpen = $state(false);
+  const network = $derived(networkSummary(lead));
+  const otherCount = $derived(streams.filter((item) => item.state === 'RUNNING' && item !== lead).length);
+  const device = $derived(lead.device_name || 'a device');
+  const name = $derived(game?.name || status?.app?.name || status?.appName || 'Live stream');
   let quitting = $state(false);
+  let copied = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => () => clearTimeout(copyTimer));
 
-  /** Toggles the inline breakdown for a single stream, or opens the first device row's figures. */
+  /** Show the device named in the header, even while an earlier stream is stopping. */
   function showDetails() {
     if (single) {
       detailsOpen = !detailsOpen;
       return;
     }
-    const details = rows?.querySelector('details');
+    const details = rows?.children.item(streams.indexOf(lead))?.querySelector('details');
     if (!details) return;
     details.open = true;
-    details.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+    details.scrollIntoView({ block: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'instant' : 'smooth' });
     details.querySelector('summary')?.focus({ preventScroll: true });
   }
 
   async function copyDiagnostics() {
     const text = streams.map((stream) => diagnosticsText(stream, game?.name ?? null)).join('\n\n');
     try {
-      await navigator.clipboard.writeText(text);
-      notify('Copied the stream’s figures.', 'ok');
+      await copyText(text);
+      copied = true;
+      clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => (copied = false), 1500);
     } catch (failure) {
       failed('Copying the figures failed', failure);
     }
@@ -110,7 +110,6 @@
     quitting = true;
     try {
       await api.apps.close();
-      notify(`Quit ${app}.`, 'ok');
       onchange?.();
     } catch (failure) {
       failed('Quitting the game failed', failure);
@@ -121,58 +120,92 @@
 </script>
 
 <section class="stage" aria-label={label}>
-  <div class="backdrop" class:tint={cover && !cover.image} style:--hue={cover?.hue ?? 350}
-    style:background-image={cover?.image ? `url("${cover.image}")` : undefined} aria-hidden="true"></div>
-  <div class="main" class:bare={!(game && cover)}>
-    <div class="top">
-      {#if health}
-        <p class="health {health.level}" role="status">
-          <span class="dot" aria-hidden="true"></span>
-          <strong>{health.label}</strong>
-          <span class="cause">{health.cause}</span>
-          {#if health.level !== 'healthy'}<a class="troubleshoot" href="/troubleshoot" use:link>Troubleshoot</a>{/if}
+  <div class="main">
+    <div class="art">
+      {#if game?.app?.uuid}
+        <a href={`/library/${encodeURIComponent(game.app.uuid)}`} use:link aria-label="{game.name}: game page">
+          <SessionDisplay {game} />
+        </a>
+      {:else}
+        <SessionDisplay {game} />
+      {/if}
+    </div>
+    <div class="info">
+      <div class="heading">
+        <h2>{name}</h2>
+        <button type="button" class="more" aria-label="Session actions" title="Session actions"
+          aria-expanded={actionsOpen} aria-controls="{detailsId}-actions" onclick={() => (actionsOpen = !actionsOpen)}>
+          <svg width="26" height="22" viewBox="0 0 26 22" fill="currentColor" aria-hidden="true">
+            <circle cx="4" cy="11" r="2" /><circle cx="13" cy="11" r="2" /><circle cx="22" cy="11" r="2" />
+          </svg>
+        </button>
+      </div>
+      <p class="device">
+        {lead.state === 'STOPPING' ? 'Disconnecting from' : status?.paused ? 'Paused on' : game ? 'Playing on' : 'Streaming to'}
+        {device}{#if otherCount} and {otherCount} more{/if}
+      </p>
+      <button type="button" class="quality {health?.level ?? ''}" aria-label="Stream details" title="Stream details"
+        aria-describedby="{detailsId}-summary" aria-expanded={single ? detailsOpen : undefined}
+        aria-controls={single && detailsOpen ? detailsId : undefined} onclick={showDetails}>
+        <svg class="signal" viewBox="0 0 30 20" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"
+          width="28" height="20" aria-hidden="true">
+          <path d="M3 16V7M11 16V6M19 16V4M27 16V3" />
+        </svg>
+        <span class="values" id="{detailsId}-summary">
+          <strong>{stale ? 'Waiting for PC' : health?.label}</strong>
+          {#if measured}
+            {#if network}
+              <span title={network.label}><span class="visually-hidden">{network.label} </span>{network.now} {network.unit}</span>
+            {:else}
+              <span title="Host frame time"><span class="visually-hidden">Host frame time </span>{ms(lead.performance.host_processing_mean_ms)}</span>
+            {/if}
+            <span>{Math.round(lead.performance.fps)} fps</span>
+          {:else}
+            <span>Still picture</span>
+          {/if}
+        </span>
+        <span class="detail-label">{single && detailsOpen ? 'Hide details' : 'Stream details'}</span>
+        <span class="arrow" class:expanded={single && detailsOpen}><Icon name="chevron" size={19} /></span>
+      </button>
+      {#if stale}
+        <p class="old" role="status">Waiting for this PC. These figures are a few seconds old.</p>
+      {:else if health?.level === 'action'}
+        <p class="notice danger" role="status">
+          {health.cause} <a href="/troubleshoot" use:link>Troubleshoot</a>
         </p>
       {/if}
-      {#if stale}<p class="old" role="status"><Icon name="alert" size={16} />Waiting for this PC: these figures are a few seconds old.</p>{/if}
-    </div>
-    <div class="what">
-      <p class="eyebrow">Live now{#if single?.uptime_seconds}{' · '}<span class="num">{duration(single.uptime_seconds)}</span>{/if}</p>
-      <h2>{title}</h2>
-      <ul class="pills" aria-label="Stream format">
-        {#each pills as pill (pill)}<li class="num">{pill}</li>{/each}
-      </ul>
-    </div>
-    {#if game && cover}
-      <a class="cover" href={cover.uuid ? `/library/${encodeURIComponent(cover.uuid)}` : '/library'} use:link aria-label="{game.name}: game page">
-        <AppCover name={game.name} uuid={cover.uuid} path={cover.path} />
-      </a>
-    {/if}
-  </div>
-
-  <div class="figures">
-    <TelemetrySparklines traces={traces(lead)} {stale} />
-    <PipelineTimeline {phases} />
-  </div>
-
-  <div class="deck">
-    <Button icon="info" onclick={showDetails}>Stream details</Button>
-    <Button icon="copy" onclick={copyDiagnostics}>Copy diagnostics</Button>
-    {#if single || status?.appRunning}
-      <span class="end">
+      <PrivacyCurtainControl {curtain} {onchange} />
+      <div class="deck" id="{detailsId}-actions" hidden={!actionsOpen}>
+        <Button size="sm" icon={copied ? 'check' : 'copy'} onclick={copyDiagnostics}>
+          <span role="status">{#key copied}<span class="copy-label">{copied ? 'Copied' : 'Copy diagnostics'}</span>{/key}</span>
+        </Button>
         {#if single}
-          <Button busy={disconnecting === single.uuid} disabled={single.state === 'STOPPING'} onclick={() => ondisconnect(single)}>
+          <Button size="sm" busy={disconnecting === single.uuid} disabled={single.state === 'STOPPING'} onclick={() => ondisconnect(single)}>
             Disconnect<span class="visually-hidden"> {single.device_name}</span>
           </Button>
         {/if}
         {#if status?.appRunning}
           <SuspendButton {quick} {onchange} /><Button variant="danger" icon="power" busy={quitting} onclick={quit}>Quit game</Button>
         {/if}
-      </span>
-    {/if}
+      </div>
+    </div>
   </div>
 
   {#if single && detailsOpen}
-    <div class="drawer" role="region" aria-label="Stream details">
+    <div class="drawer" id={detailsId} role="region" aria-label="Stream details">
+      <div class="spec">
+        <strong>{title}</strong>
+        <ul class="format" aria-label="Stream format">
+          {#each pills as pill (pill)}<li>{pill}</li>{/each}
+          {#if lead.uptime_seconds}<li>{duration(lead.uptime_seconds)}</li>{/if}
+        </ul>
+        {#if !stale && health && health.level !== 'action'}
+          <p>
+            {health.cause}{#if health.level === 'attention'} <a href="/troubleshoot" use:link>Troubleshoot</a>{/if}
+          </p>
+        {/if}
+      </div>
+      <TelemetrySparklines traces={readings} phases={pipelinePhases(lead.performance.stages, measured)} {stale} />
       <dl class="metrics">
         <div>
           <dt>Frame rate</dt>
@@ -196,12 +229,14 @@
         </div>
         <div>
           <dt>Present to sent</dt>
-          <dd class="value num">{presentToSent ? ms(presentToSent.mean_ms) : timing(single.performance.frame_age_mean_ms)}</dd>
+          <dd class="value num">{presentToSent ? ms(presentToSent.mean_ms) : '–'}</dd>
           <dd class="sub">
             {#if presentToSent}
               99% below <span class="num">{ms(presentToSent.p99_ms)}</span>
+            {:else if single.performance.stages?.frames === 0}
+              No new pictures in the last <span class="num">{single.performance.stages.window_seconds}</span> seconds.
             {:else}
-              Average frame age
+              No timing available
             {/if}
           </dd>
         </div>
@@ -231,247 +266,142 @@
 
   {#if streams.length > 1}
     <div class="rows" bind:this={rows}>
-      {#each streams as stream (stream.uuid)}
-        <StreamCard {stream} busy={disconnecting === stream.uuid} {ondisconnect} />
+      <!-- A reconnect may overlap a stopping stream with the same device UUID. -->
+      {#each streams as stream, index (`${stream.uuid}:${stream.state}:${index}`)}
+        <StreamCard {stream} {stale} busy={disconnecting === stream.uuid} {ondisconnect} />
       {/each}
     </div>
   {/if}
-  {@render children?.()}
 </section>
 
 <style>
-  /* A media plane: dark in both themes. The theme's own tokens are pointed at the media palette
-     here, so buttons, badges and the stream rows inside draw for this plane without a variant. */
   .stage {
-    --panel: var(--media-panel-raised);
-    --sunken: var(--media-panel);
-    --field: var(--media-panel);
-    --ink: var(--media-ink);
-    --ink-2: var(--media-ink-2);
-    --muted: var(--media-idle);
-    --line: var(--media-line);
-    --line-strong: var(--media-line-strong);
-    --focus: var(--media-focus);
-    --edge: var(--media-edge);
-    --ok: var(--media-ok);
-    --ok-soft: color-mix(in srgb, var(--media-ok) 14%, var(--media-panel));
-    --ok-line: color-mix(in srgb, var(--media-ok) 36%, var(--media-panel));
-    --warn: var(--media-warn);
-    --warn-soft: color-mix(in srgb, var(--media-warn) 14%, var(--media-panel));
-    --warn-line: color-mix(in srgb, var(--media-warn) 36%, var(--media-panel));
-    --danger: var(--media-danger);
-    --danger-soft: color-mix(in srgb, var(--media-danger) 14%, var(--media-panel));
-    --danger-line: color-mix(in srgb, var(--media-danger) 40%, var(--media-panel));
-    --accent-text: var(--media-accent-text);
-    position: relative;
-    isolation: isolate;
-    display: grid;
-    overflow: hidden;
-    border: 1px solid var(--media-line);
-    border-radius: var(--radius-xl);
-    background: var(--media-bg);
-    box-shadow: var(--media-edge), var(--shadow);
-    color: var(--media-ink);
-  }
-  /* The game's cover as light: blurred to its colours, held under the wash so text keeps its contrast. */
-  .backdrop {
-    position: absolute;
-    inset: -48px;
-    z-index: var(--z-below);
-    background-color: var(--media-bg);
-    background-image: var(--media-glow);
-    background-size: cover;
-    background-position: center;
-    filter: blur(36px) saturate(1.25);
-    opacity: 0.85;
-  }
-  .backdrop.tint {
-    background-image:
-      radial-gradient(130% 90% at 85% 10%, oklch(from var(--media-bg) calc(l + 0.26) 0.09 var(--hue) / 0.85), transparent 70%),
-      linear-gradient(165deg, oklch(from var(--media-bg) calc(l + 0.14) 0.06 var(--hue)), oklch(from var(--media-bg) calc(l + 0.02) 0.03 var(--hue)));
-  }
-  .stage::before {
-    content: '';
-    position: absolute;
-    inset: 0;
-    z-index: var(--z-below);
-    background: var(--media-wash);
-  }
-  .main,
-  .figures,
-  .deck {
-    padding-inline: var(--space-6);
-  }
-  /* Health sits level with the cover's top, the title with its foot: no empty band between them. */
-  .top {
-    grid-area: top;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    align-self: start;
-    gap: var(--space-2) var(--space-4);
-  }
-  /* Stream health: a word in its colour and one sentence. */
-  .health {
-    display: inline-flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-1) var(--space-2);
+    padding: var(--space-5);
+    background: var(--panel);
+    background-image: var(--wash-accent);
+    border: 1px solid var(--line);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--edge), var(--shadow);
+    container-type: inline-size;
     min-width: 0;
-    padding: var(--space-2) var(--space-4) var(--space-2) var(--space-3);
-    border: 1px solid var(--media-line);
-    border-radius: var(--radius-pill);
-    background: var(--media-scrim);
-    font-size: var(--text-sm);
-    line-height: var(--leading-snug);
-  }
-  .health .dot {
-    width: 10px;
-    height: 10px;
-    flex: none;
-    border-radius: 50%;
-    background: var(--tone);
-    box-shadow: var(--halo);
-  }
-  .health strong {
-    color: var(--tone);
-    font-weight: var(--weight-semibold);
-  }
-  .health .cause {
-    color: var(--media-ink-2);
-  }
-  .health .troubleshoot {
-    margin-inline-start: var(--space-1);
-    color: var(--media-ink);
-    font-weight: var(--weight-semibold);
-    text-decoration: underline;
-    text-underline-offset: 3px;
-  }
-  .health .troubleshoot:hover {
-    color: var(--tone);
-  }
-  .healthy {
-    --tone: var(--media-ok);
-    --halo: var(--media-halo-ok);
-  }
-  .attention {
-    --tone: var(--media-warn);
-    --halo: var(--media-halo-warn);
-  }
-  .action {
-    --tone: var(--media-danger);
-    --halo: var(--media-halo-danger);
-    border-color: var(--danger-line);
-  }
-  .healthy .dot {
-    animation: beat var(--pulse-duration) ease-in-out infinite;
-  }
-  .old {
-    display: inline-flex;
-    align-items: center;
-    gap: var(--space-2);
-    color: var(--media-warn);
-    font-size: var(--text-sm);
   }
   .main {
     display: grid;
-    grid-template: 'top cover' auto 'what cover' 1fr / minmax(0, 1fr) auto;
-    gap: var(--space-5) var(--space-6);
-    padding-block: var(--space-5);
+    grid-template-columns: minmax(0, 1.16fr) minmax(0, 1fr);
+    gap: var(--space-7);
+    align-items: center;
   }
-  .main.bare {
-    grid-template: 'top' auto 'what' auto / minmax(0, 1fr);
+  .art { width: 100%; max-width: 560px; margin-inline: auto; }
+  .art a { display: block; border-radius: var(--radius-lg); }
+  .heading, .quality, .values, .deck:not([hidden]), .format {
+    display: flex;
+    align-items: center;
+    gap: var(--space-3);
   }
-  .what {
-    grid-area: what;
-    display: grid;
-    align-self: end;
-    gap: var(--space-2);
-    min-width: 0;
-  }
-  .eyebrow {
-    color: var(--media-ink-2);
-  }
+  .heading { justify-content: space-between; }
   h2 {
-    max-width: 22ch;
-    font-size: clamp(var(--text-xl), 3.2vw, var(--text-2xl));
-    letter-spacing: var(--tracking-display);
+    font-size: clamp(var(--text-xl), 5.2cqw, var(--text-hero));
+    font-weight: var(--weight-bold);
+    letter-spacing: -0.045em;
+    line-height: 1.08;
+    overflow-wrap: anywhere;
     text-wrap: balance;
   }
-  .pills {
-    display: flex;
+  .device {
+    font-size: clamp(var(--text), 2.4cqw, var(--text-lg));
+    color: var(--ink-2);
+    letter-spacing: var(--tracking-tight);
+    margin-block: var(--space-1) var(--space-2);
+  }
+  .more, .quality {
+    transition:
+      background-color var(--duration-fast) var(--ease-standard),
+      border-color var(--duration-fast) var(--ease-standard),
+      translate var(--duration-fast) var(--ease-standard);
+    min-height: var(--control-height);
+    padding: 0;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    background: var(--sunken);
+    cursor: pointer;
+    color: var(--ink);
+  }
+  .more {
+    flex: none;
+    width: var(--control-height);
+    display: grid;
+    place-items: center;
+  }
+  .more:hover, .more[aria-expanded='true'], .quality:hover {
+    border-color: var(--line-strong);
+    background: var(--panel-raised);
+  }
+  .more[aria-expanded='true'] {
+    border-color: var(--accent-line);
+    color: var(--accent-text);
+  }
+  .quality {
+    width: 100%;
+    margin-top: var(--space-4);
+    padding: var(--space-2) var(--space-4);
     flex-wrap: wrap;
-    gap: var(--space-2);
-    margin: var(--space-2) 0 0;
+    row-gap: var(--space-1);
+    font-size: var(--text-sm);
+    color: var(--ink-2);
+    text-align: start;
+  }
+  .signal { color: var(--ok); flex: none; }
+  .attention .signal { color: var(--warn); }
+  .action .signal { color: var(--danger); }
+  .values { flex-wrap: wrap; row-gap: 0; font-variant-numeric: tabular-nums; }
+  .values strong { font-weight: var(--weight-semibold); color: var(--ink); }
+  .values > span { white-space: nowrap; }
+  .values > span::before { content: '·'; margin-inline-end: var(--space-3); }
+  .detail-label { color: var(--accent-text); margin-inline-start: auto; font-weight: var(--weight-semibold); }
+  .arrow { color: var(--accent-text); transform: rotate(90deg); transition: transform var(--duration-base) var(--ease-standard); }
+  .drawer, .deck:not([hidden]) { animation: console-enter var(--duration-base) var(--ease-enter); }
+  .arrow.expanded { transform: rotate(-90deg); }
+  .copy-label { animation: console-fade var(--duration-fast) var(--ease-enter); }
+  .deck { flex-wrap: wrap; gap: var(--space-2); padding-block-start: var(--space-3); }
+  .old { color: var(--warn); }
+  .spec { display: grid; gap: var(--space-2); }
+  .spec p { color: var(--muted); font-size: var(--text-sm); }
+  .format {
+    flex-wrap: wrap;
+    gap: var(--space-1-5);
+    margin: 0;
     padding: 0;
     list-style: none;
   }
-  .pills li {
-    padding: 3px var(--space-3);
-    border: 1px solid var(--media-line-strong);
+  .format li {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px var(--space-2);
+    border: 1px solid var(--line);
     border-radius: var(--radius-pill);
-    background: var(--media-scrim);
-    color: var(--media-ink);
+    background: var(--sunken);
+    color: var(--ink-2);
     font-size: var(--text-xs);
     font-weight: var(--weight-medium);
-    line-height: var(--leading);
-    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
   }
-  .cover {
-    grid-area: cover;
-    display: block;
-    align-self: end;
-    width: 132px;
-    border-radius: var(--radius);
-    box-shadow: var(--media-shadow);
-    transition: transform var(--duration-fast) var(--ease-standard);
-  }
-  .cover:hover {
-    transform: translateY(-2px);
-  }
-  .figures {
+  .rows > :global(*) { border-top: 1px solid var(--line); }
+  .drawer {
     display: grid;
     gap: var(--space-4);
-    padding-block: 0 var(--space-5);
-  }
-  /* The action deck: calm, each button says what it does. Quit, the one that ends the game, stands apart. */
-  .deck {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: var(--space-2);
-    padding-block: var(--space-3);
-    border-top: 1px solid var(--media-line);
-    background: var(--media-scrim);
-  }
-  .end {
-    display: inline-flex;
-    gap: var(--space-2);
-    flex-wrap: wrap;
-    margin-inline-start: auto;
-  }
-  .rows {
-    display: grid;
-    border-top: 1px solid var(--media-line);
-    background: var(--media-panel);
-  }
-  .rows > :global(* + *) {
-    border-top: 1px solid var(--media-line);
-  }
-  .drawer {
-    padding: var(--space-4) var(--space-6);
-    border-top: 1px solid var(--media-line);
-    background: var(--media-panel);
+    padding-block-start: var(--space-4);
+    margin-block-start: var(--space-4);
+    border-top: 1px solid var(--line);
     container-type: inline-size;
   }
   .metrics {
     display: grid;
     grid-template-columns: repeat(4, minmax(0, 1fr));
     margin: 0;
-    border: 1px solid var(--media-line);
+    border: 1px solid var(--line);
     border-radius: var(--radius);
     overflow: hidden;
-    background: var(--media-panel-raised);
+    background: var(--panel);
   }
   .metrics .whole {
     grid-column: 1 / -1;
@@ -482,60 +412,43 @@
   }
   .metrics dt {
     font-size: var(--text-xs);
-    color: var(--media-idle);
+    color: var(--muted);
   }
   .metrics dd {
     margin: 0;
   }
   .metrics .value {
-    font-size: var(--text-lg);
+    font-size: var(--text-md);
     line-height: var(--leading-snug);
   }
   .metrics .sub {
     font-size: var(--text-xs);
-    color: var(--media-ink-2);
+    color: var(--ink-2);
+  }
+  @media (max-width: 600px) {
+    .stage { padding: var(--space-4); }
+  }
+  @container (max-width: 435px) {
+    .detail-label { display: none; }
+    .arrow { margin-inline-start: auto; }
+    .quality { margin-top: var(--space-2); padding-inline: var(--space-3); }
   }
   @container (max-width: 520px) {
     .metrics {
       grid-template-columns: repeat(2, minmax(0, 1fr));
     }
   }
-  @keyframes beat {
-    50% {
-      opacity: 0.45;
-    }
+  @container (max-width: 760px) {
+    .main { grid-template-columns: minmax(0, 1fr); gap: var(--space-5); }
+    h2 { font-size: clamp(var(--text-xl), 9.8cqw, var(--text-2xl)); }
+    .art { max-width: 460px; }
+    .quality { padding-inline-end: var(--space-2); }
+    .device { font-size: var(--text-md); }
   }
-  @media (max-width: 700px) {
-    .main,
-    .figures,
-    .deck,
-    .drawer {
-      padding-inline: var(--space-4);
-    }
-    .health {
-      border-radius: var(--radius);
-    }
-    .main {
-      grid-template: 'top top' auto 'what cover' auto / minmax(0, 1fr) 72px;
-      gap: var(--space-4);
-      padding-block: var(--space-4);
-    }
-    .what {
-      align-self: start;
-    }
-    .cover {
-      align-self: start;
-      width: 72px;
-    }
-    .deck :global(.button) {
-      flex: 1 1 auto;
-    }
-    .end {
-      flex: 1 1 100%;
-      margin-inline-start: 0;
-    }
-    .end :global(.button) {
-      width: 100%;
-    }
+  @container (max-width: 360px) {
+    .main { gap: var(--space-4); }
+    .quality { font-size: var(--text-sm); }
+    .quality, .values { column-gap: var(--space-2); }
+    .values > span::before { margin-inline-end: var(--space-2); }
   }
 </style>

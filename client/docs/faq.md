@@ -65,3 +65,7 @@ Yes, for an update signed with the same key. Uninstalling, clearing app storage 
 ## Does Nightjar upload diagnostics automatically?
 
 No. On Android, a problem report stays on the device until you choose an app in the share sheet or send it to one of your PCs with **Send to PC**. The desktop client writes a redacted local log that you attach yourself. See [exporting a problem report](TROUBLESHOOTING.md#export-a-problem-report), and [privacy](PRIVACY.md) for network checks, storage and backups.
+
+---
+
+Nightjar is free and open source (GPL-3.0). Optional support for development: [Buy Me a Coffee](https://buymeacoffee.com/RamazanKara).

@@ -6,7 +6,6 @@
     <string name="open_play_menu_stop">Nightjar 시작 시 열지 않기</string>
     <string name="open_play_countdown">%1$s에서 %2$d초 후 시작</string>
     <string name="open_play_skipped">%1$s이(가) 지난번에 시작되지 않아 Nightjar를 평소대로 열었습니다.</string>
-    <string name="open_play_chosen">Nightjar 시작 시 %1$s을(를) 엽니다</string>
     <string name="open_play_continue">%1$s 계속하기</string>
     <string name="open_play_not_listed">%1$s에 이 게임이 더 이상 없습니다</string>
     <string name="open_play_no_list">%1$s에서 게임 목록을 받지 못했습니다</string>

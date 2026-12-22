@@ -3,7 +3,6 @@
     <!-- Controller and keyboard options -->
     <string name="title_checkbox_mouse_emulation_fixed_step">Chuột tay cầm theo bước</string>
     <string name="summary_checkbox_mouse_emulation_fixed_step">Ở chế độ chuột bằng tay cầm, giữ X để nhích con trỏ theo từng bước pixel cố định cho mục tiêu nhỏ. Nhấn Y để đổi cỡ bước (1-128 px).</string>
-    <string name="stream_mouse_step">Bước chuột: %1$d px</string>
     <string name="title_checkbox_capture_system_keys">Gửi phím hệ thống</string>
     <string name="title_checkbox_back_as_meta">Phím Quay lại trên bàn phím gửi phím Windows</string>
     <string name="summary_checkbox_back_as_meta">Ánh xạ phím Back của bàn phím thật thành phím Windows thay vì Esc. Cử chỉ Quay lại của Android và phím tắt Trung tâm điều khiển vẫn hoạt động.</string>

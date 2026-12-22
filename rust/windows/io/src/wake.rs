@@ -12,7 +12,7 @@ use std::{
 /// report need.
 pub fn adapters() -> Result<Vec<Adapter>> {
     use windows::Win32::{
-        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS},
+        Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_NO_DATA, ERROR_SUCCESS},
         NetworkManagement::{IpHelper::*, Ndis::IfOperStatusUp},
         Networking::WinSock::AF_UNSPEC,
     };
@@ -42,6 +42,9 @@ pub fn adapters() -> Result<Vec<Adapter>> {
         if status == ERROR_BUFFER_OVERFLOW.0 {
             continue;
         }
+        if status == ERROR_NO_DATA.0 {
+            return Ok(Vec::new());
+        }
         if status != ERROR_SUCCESS.0 {
             return Err(std::io::Error::from_raw_os_error(status as i32).into());
         }
@@ -55,7 +58,9 @@ pub fn adapters() -> Result<Vec<Adapter>> {
                     InterfaceLuid: row.Luid,
                     ..Default::default()
                 };
-                let entry = GetIfEntry2(&mut interface).0 == 0;
+                // Without statistics: avoid per-adapter driver counter queries when only the
+                // interface metadata and flags are read.
+                let entry = GetIfEntry2Ex(MibIfEntryNormalWithoutStatistics, &mut interface).0 == 0;
                 let flags = if entry {
                     interface.InterfaceAndOperStatusFlags._bitfield
                 } else {
@@ -131,19 +136,26 @@ unsafe fn socket_address(
     address: &windows::Win32::Networking::WinSock::SOCKET_ADDRESS,
 ) -> Option<IpAddr> {
     use windows::Win32::Networking::WinSock::*;
-    // SAFETY: The caller's pointer is null or readable.
-    let family = unsafe { address.lpSockaddr.as_ref() }?.sa_family;
-    let length = address.iSockaddrLength.max(0) as usize;
+    if address.lpSockaddr.is_null() || address.iSockaddrLength < size_of::<ADDRESS_FAMILY>() as i32
+    {
+        return None;
+    }
+    let length = address.iSockaddrLength as usize;
+    // SAFETY: `lpSockaddr` is non-null and readable for `length >= size_of::<ADDRESS_FAMILY>()`
+    // bytes; `SOCKADDR` begins with `sa_family: ADDRESS_FAMILY`.
+    let family = unsafe { address.lpSockaddr.cast::<ADDRESS_FAMILY>().read_unaligned() };
     match family {
         AF_INET if length >= size_of::<SOCKADDR_IN>() => {
-            // SAFETY: The caller's length covers a SOCKADDR_IN.
-            let value = unsafe { &*address.lpSockaddr.cast::<SOCKADDR_IN>() };
+            // SAFETY: The caller's length covers a SOCKADDR_IN; `read_unaligned` handles 2-byte
+            // `SOCKADDR` alignment without UB.
+            let value = unsafe { address.lpSockaddr.cast::<SOCKADDR_IN>().read_unaligned() };
             // SAFETY: Every view of the IN_ADDR union is the same four bytes.
             Some(Ipv4Addr::from(unsafe { value.sin_addr.S_un.S_addr }.to_ne_bytes()).into())
         }
         AF_INET6 if length >= size_of::<SOCKADDR_IN6>() => {
-            // SAFETY: The caller's length covers a SOCKADDR_IN6.
-            let value = unsafe { &*address.lpSockaddr.cast::<SOCKADDR_IN6>() };
+            // SAFETY: The caller's length covers a SOCKADDR_IN6; `read_unaligned` handles 2-byte
+            // `SOCKADDR` alignment without UB.
+            let value = unsafe { address.lpSockaddr.cast::<SOCKADDR_IN6>().read_unaligned() };
             // SAFETY: Every view of the IN6_ADDR union is the same sixteen bytes.
             Some(IpAddr::from(unsafe { value.sin6_addr.u.Byte }).to_canonical())
         }
@@ -329,15 +341,20 @@ pub fn output_within(
     let wait_left = Duration::from_secs(1);
     let stdout = stdout.recv_timeout(wait_left).unwrap_or_default();
     let stderr = stderr.recv_timeout(wait_left).unwrap_or_default();
-    write_rx
-        .recv_timeout(wait_left)
-        .unwrap_or_else(|_| {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "timed out writing stdin",
-            ))
-        })
-        .context("writing the child's input")?;
+    let write_result = write_rx.recv_timeout(wait_left).unwrap_or_else(|_| {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "timed out writing stdin",
+        ))
+    });
+    match write_result {
+        Ok(()) => {}
+        // If the child exited non-zero before draining stdin (e.g. PowerShell syntax or
+        // invocation error), preserve its exit status and stderr rather than masking them
+        // behind a stdin BrokenPipe error.
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe && !status.success() => {}
+        Err(error) => return Err(error).context("writing the child's input"),
+    }
     Ok((status, stdout, stderr))
 }
 

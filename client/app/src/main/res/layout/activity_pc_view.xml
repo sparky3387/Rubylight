@@ -38,8 +38,7 @@
                         android:layout_marginStart="@dimen/space_xxl"
                         android:text="@string/discovery_connect_help" />
                 </LinearLayout>
-                <!-- First run: the scan pulse in the middle of the stage while the network is searched, one word under it, and the
-                     quiet way to add a PC by hand. PcViewChrome sizes the pulse to the room the rest leaves and runs it. -->
+                <!-- First run. The mark yields space to the directions and actions on shorter screens. -->
                 <ScrollView android:id="@+id/no_pc_found_layout" android:layout_width="match_parent"
                     android:layout_height="match_parent" android:fillViewport="true" android:clipToPadding="false" android:clipChildren="false"
                     android:paddingStart="@dimen/screen_gutter" android:paddingEnd="@dimen/screen_gutter" android:scrollbars="none">
@@ -47,19 +46,24 @@
                         android:orientation="vertical" android:gravity="center" android:clipChildren="false" android:clipToPadding="false">
                         <com.limelight.ui.ScanPulseView android:id="@+id/first_run_pulse" android:layout_width="0dp" android:layout_height="0dp"
                             android:layout_marginBottom="@dimen/space_l" />
-                        <TextView android:id="@+id/discovery_message" android:layout_width="match_parent" android:layout_height="wrap_content"
-                            android:gravity="center" android:text="@string/searching_pc" android:accessibilityLiveRegion="polite"
-                            android:textAppearance="@style/TextAppearance.Nightjar.Glass.Size17" android:textColor="?attr/colorOnSurface" />
+                        <TextView android:id="@+id/discovery_message" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                            android:gravity="center" android:text="@string/guide_title" android:accessibilityLiveRegion="polite"
+                            android:textAppearance="@style/TextAppearance.Nightjar.Glass.SheetTitle" android:textColor="?attr/colorOnSurface" />
+                        <TextView android:id="@+id/discovery_hint" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                            android:layout_marginTop="@dimen/space_s" android:maxWidth="456dp"
+                            android:gravity="center" android:text="@string/discovery_start" android:accessibilityLiveRegion="polite"
+                            android:textAppearance="@style/TextAppearance.Nightjar.Body" android:textColor="?attr/colorOnSurfaceVariant" />
                         <com.limelight.ui.GlassButton android:id="@+id/discovery_add"
-                            style="@style/Widget.Nightjar.Glass.Control" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                            style="@style/Widget.Nightjar.Glass.Play" android:layout_width="wrap_content" android:layout_height="wrap_content"
                             android:nextFocusDown="@+id/discovery_help" android:nextFocusForward="@id/discovery_help"
-                            android:layout_marginTop="@dimen/space_l" android:minWidth="147dp" android:minHeight="48dp"
+                            android:layout_marginTop="@dimen/space_l" android:minWidth="204dp" android:minHeight="@dimen/home_destination_height"
                             android:paddingStart="24dp" android:paddingEnd="24dp" app:iconSize="20dp" app:iconPadding="8dp"
                             android:text="@string/title_add_pc" app:icon="@drawable/ic_glass_plus" />
                         <com.limelight.ui.GlassButton android:id="@+id/discovery_help"
                             style="@style/Widget.Nightjar.Glass.Link" android:layout_width="wrap_content" android:layout_height="wrap_content"
                             android:nextFocusUp="@id/discovery_add" android:accessibilityTraversalAfter="@id/discovery_add"
-                            android:layout_marginTop="@dimen/space_s" android:text="@string/discovery_connect_help" />
+                            android:layout_marginTop="@dimen/space_s" android:minHeight="@dimen/home_destination_height"
+                            android:text="@string/discovery_connect_help" />
                     </LinearLayout>
                 </ScrollView>
             </FrameLayout>
@@ -80,11 +84,16 @@
                 android:text="@string/library_computers" android:maxLines="1" android:ellipsize="end"
                 android:textAppearance="@style/TextAppearance.Nightjar.Glass.PcsTitle" android:lineHeight="42sp" android:fontFamily="?attr/nightjarFaceStrong" android:letterSpacing="-0.02"
                 android:textColor="?attr/colorOnSurface" />
-            <com.limelight.ui.GlassSurface android:id="@+id/manuallyAddPc" android:layout_width="@dimen/glass_capsule" android:layout_height="@dimen/glass_capsule"
+            <com.limelight.ui.GlassSurface android:id="@+id/manuallyAddPc" android:layout_width="wrap_content" android:layout_height="@dimen/glass_capsule"
+                android:minWidth="@dimen/glass_capsule"
                 android:focusable="true" android:clickable="true" android:defaultFocusHighlightEnabled="false"
                 android:contentDescription="@string/title_add_pc" android:nextFocusDown="@id/fragmentView">
-                <ImageView android:layout_width="24dp" android:layout_height="24dp" android:layout_gravity="center"
-                    android:src="@drawable/ic_glass_plus" app:tint="?attr/colorOnSurface" android:importantForAccessibility="no" />
+                <TextView android:id="@+id/pc_add_label" android:layout_width="wrap_content" android:layout_height="match_parent"
+                    android:layout_gravity="center" android:gravity="center" android:maxLines="1"
+                    android:paddingStart="14dp" android:paddingEnd="14dp" android:drawablePadding="@dimen/space_s"
+                    android:textAppearance="@style/TextAppearance.Nightjar.Glass.Size15" android:textColor="?attr/colorOnSurface"
+                    android:text="@string/title_add_pc" android:drawableStart="@drawable/ic_glass_plus"
+                    android:drawableTint="?attr/colorOnSurface" android:importantForAccessibility="no" />
             </com.limelight.ui.GlassSurface>
         </LinearLayout>
         <!-- A handheld and a TV: the PC with the selection, and what the keys do on it. -->

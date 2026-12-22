@@ -270,3 +270,26 @@ fn this_pcs_devices_packages_and_layers_are_read() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unreadable_oem_inf_is_skipped_without_aborting_remaining_infs() -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = tempfile::tempdir()?;
+    let locked_path = dir.path().join("oem1.inf");
+    let readable_path = dir.path().join("oem2.inf");
+    std::fs::write(&locked_path, b"[Version]\r\nCatalogFile=other.cat\r\n")?;
+    std::fs::write(&readable_path, OURS.as_bytes())?;
+
+    // Hold an exclusive handle (share_mode = 0) so reading oem1.inf fails with sharing violation.
+    let _locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&locked_path)?;
+
+    let infs = read_oem_infs_in(dir.path())?;
+    assert_eq!(infs.len(), 1, "{infs:?}");
+    assert_eq!(infs[0].0, "oem2.inf");
+    assert!(names_catalog(&infs[0].1));
+    Ok(())
+}

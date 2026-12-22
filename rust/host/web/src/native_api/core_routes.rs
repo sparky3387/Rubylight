@@ -178,7 +178,7 @@ pub(super) async fn couch_menu(
     Extension(c): Extension<Connection>,
     request: Request,
 ) -> Reply {
-    let client = caller(&h, &c)?;
+    require_view_or_launch(&caller(&h, &c)?)?;
     let body = read_body(request).await?;
     let request: native_api::session::CouchMenuRequest =
         serde_json::from_slice(&body).map_err(|error| {
@@ -187,11 +187,14 @@ pub(super) async fn couch_menu(
                 format!("The body is not a valid couch menu request: {error}."),
             )
         })?;
-    require_view_or_launch(&client)?;
-    let open =
-        tokio::task::spawn_blocking(move || stream_couch_menu::request(&h, &client, request.open))
-            .await
-            .map_err(|error| Failure::internal("open the couch menu", error))??;
+    let open = tokio::task::spawn_blocking(move || {
+        // Recheck live pairing and permissions right before acting.
+        let client = caller(&h, &c)?;
+        require_view_or_launch(&client)?;
+        stream_couch_menu::request(&h, &client, request.open)
+    })
+    .await
+    .map_err(|error| Failure::internal("open the couch menu", error))??;
     Ok(json(
         StatusCode::OK,
         &native_api::session::CouchMenu { open },

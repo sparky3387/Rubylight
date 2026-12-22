@@ -21,12 +21,22 @@ a surviving child.
 """
 import argparse, collections, ctypes, datetime, math, os, pathlib, re, shutil, subprocess, sys, threading, time, uuid
 
-DEFAULT_DIRECTORY = pathlib.Path(r'C:\src\butterpollo-release') if os.name == 'nt' else pathlib.Path('/tmp/rubylight-build')
+def _user_cache_dir():
+    xdg = os.environ.get('XDG_CACHE_HOME', '').strip()
+    return pathlib.Path(xdg) if xdg else (pathlib.Path.home() / '.cache')
+
+
+_IMPORT_DEFAULT_DIRECTORY = (
+    pathlib.Path(r'C:\src\butterpollo-release')
+    if sys.platform == 'win32'
+    else (_user_cache_dir() / 'rubylight-build')
+)
+DEFAULT_DIRECTORY = _IMPORT_DEFAULT_DIRECTORY
 
 
 def _default_fallback_directory():
-    if os.name != 'nt':
-        return pathlib.Path('/tmp/rubylight-build')
+    if sys.platform != 'win32':
+        return _user_cache_dir() / 'rubylight-build'
     local = os.environ.get('LOCALAPPDATA')
     base = pathlib.Path(local) if local else (pathlib.Path.home() / 'AppData' / 'Local')
     return base / 'ButterpolloRust' / 'locks'
@@ -42,7 +52,12 @@ LANES_ENV = 'RUBYLIGHT_LANES_HELD'
 # The warm Cargo target folders, shared with C:\src\rl-quick.ps1's Enter-RlSlot
 # (C:\src\rl-env.ps1): host slots <pool>\<n> with <n>.lock and <n>.owner.
 POOL_ENV = 'RUBYLIGHT_TARGET_POOL'
-DEFAULT_POOL = pathlib.Path(r'C:\src\rl-target-pool')
+_IMPORT_DEFAULT_POOL = (
+    pathlib.Path(r'C:\src\rl-target-pool')
+    if sys.platform == 'win32'
+    else (_user_cache_dir() / 'rubylight-target-pool')
+)
+DEFAULT_POOL = _IMPORT_DEFAULT_POOL
 HOST_SLOTS = 8
 CLIENT_SLOTS = 6
 MIN_FREE_GB_ENV = 'RUBYLIGHT_POOL_MIN_FREE_GB'
@@ -65,13 +80,23 @@ MEMORY_RESERVE_GB = 16
 
 
 def default_directory():
-    if os.name != 'nt':
-        return DEFAULT_DIRECTORY
+    if sys.platform != 'win32':
+        if DEFAULT_DIRECTORY != _IMPORT_DEFAULT_DIRECTORY:
+            return DEFAULT_DIRECTORY
+        return _user_cache_dir() / 'rubylight-build'
     if DEFAULT_DIRECTORY.is_dir():
         return DEFAULT_DIRECTORY
     if FALLBACK_DIRECTORY != _IMPORT_FALLBACK:
         return FALLBACK_DIRECTORY
     return _default_fallback_directory()
+
+
+def default_pool():
+    if sys.platform != 'win32':
+        if DEFAULT_POOL != _IMPORT_DEFAULT_POOL:
+            return DEFAULT_POOL
+        return _user_cache_dir() / 'rubylight-target-pool'
+    return DEFAULT_POOL
 
 
 def lock_directory(directory=None):
@@ -85,7 +110,10 @@ def lock_directory(directory=None):
 
 def machine_wide(directory):
     """Whether directory is the machine's own lock folder rather than a private (test) one."""
-    return lock_directory(directory) == DEFAULT_DIRECTORY.resolve()
+    target = lock_directory(directory)
+    if sys.platform != 'win32':
+        return target == default_directory().resolve()
+    return target == DEFAULT_DIRECTORY.resolve()
 
 
 def _private_lock_requested(directory):
@@ -98,6 +126,10 @@ def pool_directory(directory=None):
         return lock_directory(directory) / 'target-pool'
     if os.environ.get(POOL_ENV):
         return pathlib.Path(os.environ[POOL_ENV]).resolve()
+    if sys.platform != 'win32':
+        if machine_wide(directory):
+            return default_pool()
+        return lock_directory(directory) / 'target-pool'
     if machine_wide(directory) and (directory is not None or DEFAULT_POOL.is_dir()):
         return DEFAULT_POOL
     return lock_directory(directory) / 'target-pool'
@@ -108,7 +140,7 @@ def gradle_lane(directory=None):
         return lock_directory(directory) / 'gradle-lane'
     if os.environ.get(GRADLE_ENV):
         return pathlib.Path(os.environ[GRADLE_ENV]).resolve()
-    if machine_wide(directory) and DEFAULT_GRADLE_LANE.parent.is_dir():
+    if sys.platform == 'win32' and machine_wide(directory) and DEFAULT_GRADLE_LANE.parent.is_dir():
         return DEFAULT_GRADLE_LANE
     return lock_directory(directory) / 'gradle-lane'
 
@@ -185,6 +217,34 @@ def cargo_jobs(directory=None, cpus=None, active=None):
     return max(floor, min(cap, per_stage))
 
 
+def _linux_process_start_timestamp(pid):
+    """Process start time as Unix epoch seconds via /proc on Linux, or None."""
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        stat_text = pathlib.Path(f'/proc/{pid}/stat').read_text(encoding='utf-8', errors='replace')
+        rparen = stat_text.rfind(')')
+        if rparen < 0:
+            return None
+        fields = stat_text[rparen + 2:].split()
+        if len(fields) <= 19:
+            return None
+        start_ticks = int(fields[19])
+        clk_tck = os.sysconf('SC_CLK_TCK')
+        if clk_tck <= 0:
+            return None
+        btime = None
+        for line in pathlib.Path('/proc/stat').read_text(encoding='utf-8', errors='replace').splitlines():
+            if line.startswith('btime '):
+                btime = int(line.split()[1])
+                break
+        if btime is None:
+            return None
+        return btime + (start_ticks / clk_tck)
+    except (OSError, ValueError):
+        return None
+
+
 def priority_alive(text, written=None):
     """Unknown ownership fails closed; PID reuse cannot prolong a known ticket.
     written: when the lock file was last written. Without start= in the text, a process
@@ -196,11 +256,21 @@ def priority_alive(text, written=None):
     if os.name != 'nt':
         try:
             os.kill(pid, 0)
-            return True
         except ProcessLookupError:
             return False
         except PermissionError:
             return True
+        actual = _linux_process_start_timestamp(pid)
+        if actual is None:
+            return True
+        start = re.search(r'\bstart=(\S+)', text)
+        if not start:
+            return written is None or actual <= written + 1
+        try:
+            expected = datetime.datetime.fromisoformat(start[1].replace('Z', '+00:00')).timestamp()
+        except ValueError:
+            return True
+        return abs(actual - expected) < 2.0
     from ctypes import wintypes
     kernel = ctypes.WinDLL('kernel32', use_last_error=True)
     kernel.OpenProcess.restype, kernel.OpenProcess.argtypes = wintypes.HANDLE, [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]

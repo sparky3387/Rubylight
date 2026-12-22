@@ -7,18 +7,24 @@
 
 use anyhow::{Context, Result, bail};
 use std::{
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc::RecvTimeoutError,
     },
     thread::{self, JoinHandle},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use windows::{
     Win32::{
+        Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0},
         Media::Audio::{Endpoints::IAudioEndpointVolume, *},
-        System::Com::CLSCTX_ALL,
+        System::{
+            Com::CLSCTX_ALL,
+            Threading::{CreateEventW, SetEvent, WaitForMultipleObjects},
+        },
     },
     core::PCWSTR,
 };
@@ -59,6 +65,9 @@ fn unix_ms_now() -> u64 {
 /// mirror render thread. Overruns drop oldest audio rather than ever blocking the audio thread.
 pub struct CouchMirrorRing {
     samples: Box<[AtomicU32; RING_SAMPLES]>,
+    /// Advanced with a release fence BEFORE writing `samples` so the consumer
+    /// can detect a concurrent producer lap mid-copy even before `write_pos` advances.
+    write_started: AtomicU64,
     write_pos: AtomicU64,
     read_pos: AtomicU64,
 }
@@ -79,6 +88,7 @@ impl CouchMirrorRing {
             .unwrap_or_else(|_| unreachable!("ring size is fixed"));
         Self {
             samples,
+            write_started: AtomicU64::new(0),
             write_pos: AtomicU64::new(0),
             read_pos: AtomicU64::new(0),
         }
@@ -97,6 +107,9 @@ impl CouchMirrorRing {
         // Single-writer ring (matching `PartyVoiceSlot`): producer owns `write_pos` exclusively
         // and never touches `read_pos`; the consumer snaps `read_pos` forward on overflow.
         let mut w = self.write_pos.load(Ordering::Relaxed);
+        let next_w = w.wrapping_add((frames * 2) as u64);
+        self.write_started.store(next_w, Ordering::Relaxed);
+        std::sync::atomic::fence(Ordering::Release);
         match channels {
             2 => {
                 for &sample in &pcm[..frames * 2] {
@@ -185,11 +198,14 @@ impl CouchMirrorRing {
             *slot = f32::from_bits(bits);
             r = r.wrapping_add(1);
         }
-        // Re-check `write_pos` after copying: if the producer lapped `start_r` mid-copy,
-        // discard the potentially torn L/R frames and snap forward with half-ring headroom.
+        // Re-check `write_started` after copying with an Acquire fence matching
+        // the producer's Release fence before writing `samples`: if the producer
+        // started overwriting `start_r` mid-copy, discard the potentially torn
+        // L/R frames and snap forward with half-ring headroom.
         std::sync::atomic::fence(Ordering::Acquire);
-        let w_after = self.write_pos.load(Ordering::Acquire);
-        if w_after.wrapping_sub(start_r) > RING_SAMPLES as u64 {
+        let w_started = self.write_started.load(Ordering::Relaxed);
+        if w_started.wrapping_sub(start_r) > RING_SAMPLES as u64 {
+            let w_after = self.write_pos.load(Ordering::Acquire);
             let snapped = w_after.wrapping_sub((RING_SAMPLES / 2) as u64) & !1;
             self.read_pos.store(snapped, Ordering::Release);
             return 0;
@@ -247,6 +263,9 @@ pub fn mirror_endpoint(directory: &Path) -> MirrorEndpoint {
 /// Restore mute and scalar volume from `party-audio-recovery.json` if a previous couch-mirror
 /// session ended uncleanly or during normal teardown. Never mutates a host-owned virtual endpoint.
 pub fn recover(directory: &Path) -> Result<()> {
+    if !journal_path(directory).exists() {
+        return Ok(());
+    }
     let all = endpoints().unwrap_or_default();
     let _ = recover_with(
         directory,
@@ -340,17 +359,58 @@ fn restore_windows_endpoint_volume(endpoint_id: &str, muted: bool, scalar: f32) 
     Ok(())
 }
 
+/// Monotonic generation counter assigning each `CouchMirror` start a unique identity so a
+/// timed-out detached worker thread can never overwrite a newer mirror's recovery journal
+/// or re-mute live speakers on exit.
+static MIRROR_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// Live couch-mirror handle running a dedicated shared-mode WASAPI render thread on the host's
 /// physical speakers. Dropping it stops the render thread and restores mute/volume cleanly.
 pub struct CouchMirror {
     ring: Arc<CouchMirrorRing>,
     stop: Arc<AtomicBool>,
+    stop_event: Arc<OwnedHandle>,
     faulted: Arc<AtomicBool>,
     fault_reason: Arc<Mutex<Option<String>>>,
     endpoint_id: String,
     endpoint_name: String,
     directory: PathBuf,
+    generation: u64,
+    mirror_gen: &'static AtomicU64,
     thread: Option<JoinHandle<()>>,
+}
+
+struct MirrorWorkerArgs {
+    directory: PathBuf,
+    endpoint_id: String,
+    generation: u64,
+    mirror_gen: &'static AtomicU64,
+    ring: Arc<CouchMirrorRing>,
+    stop: Arc<AtomicBool>,
+    stop_event: Arc<OwnedHandle>,
+    faulted: Arc<AtomicBool>,
+    fault_reason: Arc<Mutex<Option<String>>>,
+    on_fault: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<()>>,
+}
+
+fn create_stop_event() -> Result<OwnedHandle> {
+    // SAFETY: CreateEventW returns a fresh manual-reset event handle owned only by this OwnedHandle.
+    Ok(unsafe {
+        OwnedHandle::from_raw_handle(
+            CreateEventW(None, true, false, None)
+                .context("creating couch mirror stop event")?
+                .0,
+        )
+    })
+}
+
+fn signal_stop(stop: &AtomicBool, stop_event: &OwnedHandle) {
+    stop.store(true, Ordering::Release);
+    // SAFETY: `stop_event` is an owned Win32 event handle kept alive via `Arc` until exit.
+    unsafe {
+        let _ = SetEvent(HANDLE(stop_event.as_raw_handle()));
+    }
 }
 
 impl CouchMirror {
@@ -372,53 +432,88 @@ impl CouchMirror {
                 bail!("No physical speaker endpoint available for couch mirroring");
             }
         };
+        Self::start_with_runner(
+            directory,
+            endpoint,
+            on_fault,
+            Duration::from_secs(3),
+            |args| {
+                thread::Builder::new()
+                    .name("party-audio-mirror".into())
+                    .spawn(move || mirror_thread(args))
+                    .context("spawning party-audio mirror thread")
+            },
+        )
+    }
+
+    fn start_with_runner(
+        directory: &Path,
+        endpoint: Endpoint,
+        on_fault: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        timeout: Duration,
+        spawn: impl FnOnce(MirrorWorkerArgs) -> Result<JoinHandle<()>>,
+    ) -> Result<Self> {
+        Self::start_with_runner_gen(directory, endpoint, on_fault, timeout, &MIRROR_GEN, spawn)
+    }
+
+    fn start_with_runner_gen(
+        directory: &Path,
+        endpoint: Endpoint,
+        on_fault: Option<Arc<dyn Fn(String) + Send + Sync>>,
+        timeout: Duration,
+        mirror_gen: &'static AtomicU64,
+        spawn: impl FnOnce(MirrorWorkerArgs) -> Result<JoinHandle<()>>,
+    ) -> Result<Self> {
+        let generation = mirror_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let ring = Arc::new(CouchMirrorRing::new());
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(create_stop_event()?);
         let faulted = Arc::new(AtomicBool::new(false));
         let fault_reason = Arc::new(Mutex::new(None));
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-        let thread_ring = ring.clone();
-        let thread_stop = stop.clone();
-        let thread_faulted = faulted.clone();
-        let thread_fault_reason = fault_reason.clone();
-        let endpoint_id = endpoint.id.clone();
-        let endpoint_name = endpoint.name.clone();
-        let dir = directory.to_path_buf();
-        let thread = thread::Builder::new()
-            .name("party-audio-mirror".into())
-            .spawn(move || {
-                mirror_thread(
-                    dir,
-                    endpoint_id,
-                    thread_ring,
-                    thread_stop,
-                    thread_faulted,
-                    thread_fault_reason,
-                    on_fault,
-                    ready_tx,
-                );
-            })
-            .context("spawning party-audio mirror thread")?;
-        match ready_rx.recv_timeout(Duration::from_secs(3)) {
+        let thread = spawn(MirrorWorkerArgs {
+            directory: directory.to_path_buf(),
+            endpoint_id: endpoint.id.clone(),
+            generation,
+            mirror_gen,
+            ring: ring.clone(),
+            stop: stop.clone(),
+            stop_event: stop_event.clone(),
+            faulted: faulted.clone(),
+            fault_reason: fault_reason.clone(),
+            on_fault,
+            ready_tx,
+        })?;
+        match ready_rx.recv_timeout(timeout) {
             Ok(Ok(())) => Ok(Self {
                 ring,
                 stop,
+                stop_event,
                 faulted,
                 fault_reason,
                 endpoint_id: endpoint.id,
-                endpoint_name,
+                endpoint_name: endpoint.name,
                 directory: directory.to_path_buf(),
+                generation,
+                mirror_gen,
                 thread: Some(thread),
             }),
             Ok(Err(error)) => {
-                stop.store(true, Ordering::Release);
+                signal_stop(&stop, &stop_event);
                 let _ = thread.join();
                 Err(error)
             }
-            Err(_) => {
-                stop.store(true, Ordering::Release);
-                let _ = thread.join();
+            Err(RecvTimeoutError::Timeout) => {
+                // Detach without joining: a hung COM/WASAPI activation can block indefinitely
+                // inside the driver, so joining here would defeat the open timeout.
+                signal_stop(&stop, &stop_event);
+                drop(thread);
                 bail!("Timed out opening physical speaker endpoint for couch mirroring")
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                signal_stop(&stop, &stop_event);
+                let _ = thread.join();
+                bail!("Host speaker mirror thread exited before opening endpoint")
             }
         }
     }
@@ -449,7 +544,7 @@ impl CouchMirror {
 
 impl Drop for CouchMirror {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        signal_stop(&self.stop, &self.stop_event);
         let on_mirror_thread = self
             .thread
             .as_ref()
@@ -459,23 +554,98 @@ impl Drop for CouchMirror {
         {
             let _ = handle.join();
         }
-        if !on_mirror_thread && let Err(error) = recover(&self.directory) {
-            tracing::warn!(%error, "party-audio recovery will retry on startup");
+        if !on_mirror_thread {
+            recover_if_current_with(&self.directory, self.generation, self.mirror_gen, recover);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mirror_thread(
-    directory: PathBuf,
-    endpoint_id: String,
-    ring: Arc<CouchMirrorRing>,
-    stop: Arc<AtomicBool>,
-    faulted: Arc<AtomicBool>,
-    fault_reason: Arc<Mutex<Option<String>>>,
-    on_fault: Option<Arc<dyn Fn(String) + Send + Sync>>,
-    ready_tx: std::sync::mpsc::SyncSender<Result<()>>,
+fn recover_if_current_with(
+    directory: &Path,
+    generation: u64,
+    mirror_gen: &AtomicU64,
+    recover_fn: impl FnOnce(&Path) -> Result<()>,
 ) {
+    if mirror_gen.load(Ordering::Acquire) == generation
+        && let Err(error) = recover_fn(directory)
+    {
+        tracing::warn!(%error, "party-audio recovery will retry on startup");
+    }
+}
+
+fn claim_mirror_journal(
+    directory: &Path,
+    journal: &PartyRecoveryJournal,
+    stop: &AtomicBool,
+    generation: u64,
+    mirror_gen: &AtomicU64,
+    mark_audio: impl FnOnce(bool) -> Result<()>,
+    unmute: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    if stop.load(Ordering::Acquire) || mirror_gen.load(Ordering::Acquire) != generation {
+        bail!("couch mirror was superseded or stopped before opening endpoint");
+    }
+    // Persist journal and arm crash recovery BEFORE any endpoint mutation.
+    butterpollo_session::state::write_json(&journal_path(directory), journal)?;
+    mark_audio(true)?;
+    if journal.was_muted_before {
+        unmute()?;
+    }
+    Ok(())
+}
+
+/// Target minimum buffered frames kept ahead of the WASAPI render cursor (~1.5 device periods,
+/// capped at half the endpoint buffer) so transient ring drains inject proactive silence before
+/// hardware buffer underflow (`padding == 0`) causes audible clicks.
+pub(crate) fn low_water_frames(buffer_frames: usize, period_frames: usize) -> usize {
+    if buffer_frames == 0 {
+        return 0;
+    }
+    let period = period_frames.max(240);
+    let desired = period.saturating_add(period / 2);
+    desired.min((buffer_frames / 2).max(1))
+}
+
+/// Computes `(audio_frames, silence_frames)` to submit in one WASAPI render step, padding
+/// proactively with silence whenever `padding + audio_frames` stays below `low_water`.
+pub(crate) fn plan_render_frames(
+    buffer_frames: usize,
+    padding: usize,
+    low_water: usize,
+    ring_popped: usize,
+) -> (usize, usize) {
+    let free_frames = buffer_frames.saturating_sub(padding);
+    let audio = ring_popped.min(free_frames);
+    let after_audio = padding.saturating_add(audio);
+    let silence = low_water
+        .min(buffer_frames)
+        .saturating_sub(after_audio)
+        .min(free_frames - audio);
+    (audio, silence)
+}
+
+struct OpenedMirrorClient {
+    render: IAudioRenderClient,
+    client: IAudioClient,
+    audio_event: OwnedHandle,
+    buffer_frames: u32,
+    period_frames: usize,
+}
+
+fn mirror_thread(args: MirrorWorkerArgs) {
+    let MirrorWorkerArgs {
+        directory,
+        endpoint_id,
+        generation,
+        mirror_gen,
+        ring,
+        stop,
+        stop_event,
+        faulted,
+        fault_reason,
+        on_fault,
+        ready_tx,
+    } = args;
     let mut fault_to_notify: Option<String> = None;
     {
         // Hold COM initialized for the entire lifetime of `IAudioClient` / `IAudioRenderClient`,
@@ -487,33 +657,73 @@ fn mirror_thread(
                 return;
             }
         };
-        let open_result = open_mirror_client(&directory, &endpoint_id);
-        let (client, render, buffer_frames) = match open_result {
-            Ok(opened) => {
-                let _ = ready_tx.send(Ok(()));
-                opened
-            }
-            Err(error) => {
-                let _ = recover(&directory);
-                let _ = ready_tx.send(Err(error));
-                return;
-            }
-        };
+        let opened =
+            match open_mirror_client(&directory, &endpoint_id, &stop, generation, mirror_gen) {
+                Ok(opened) => {
+                    if ready_tx.send(Ok(())).is_err() {
+                        stop.store(true, Ordering::Release);
+                    }
+                    opened
+                }
+                Err(error) => {
+                    recover_if_current_with(&directory, generation, mirror_gen, recover);
+                    let _ = ready_tx.send(Err(error));
+                    return;
+                }
+            };
+        let OpenedMirrorClient {
+            client,
+            render,
+            audio_event,
+            buffer_frames,
+            period_frames,
+        } = opened;
+        let low_water = low_water_frames(buffer_frames as usize, period_frames);
         let mut scratch = vec![0.0f32; (buffer_frames as usize).saturating_mul(2).max(960)];
-        while !stop.load(Ordering::Acquire) {
-            // SAFETY: `client` and `render` are live COM interfaces opened on this thread under `_com`.
-            let step = unsafe { render_step(&client, &render, buffer_frames, &ring, &mut scratch) };
-            if let Err(error) = step {
-                let reason = format!(
-                    "Host speaker mirror stopped ({error:#}); remote streams continue unaffected."
-                );
-                tracing::warn!(endpoint = %endpoint_id, "{reason}");
-                *fault_reason.lock().unwrap() = Some(reason.clone());
-                faulted.store(true, Ordering::Release);
-                fault_to_notify = Some(reason);
-                break;
+        if !stop.load(Ordering::Acquire) {
+            let wait_handles = [
+                HANDLE(stop_event.as_raw_handle()),
+                HANDLE(audio_event.as_raw_handle()),
+            ];
+            while !stop.load(Ordering::Acquire) {
+                // SAFETY: `wait_handles` are live Win32 event handles owned until after this loop.
+                let waited = unsafe { WaitForMultipleObjects(&wait_handles, false, 100) };
+                if waited == WAIT_OBJECT_0 || stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if waited == WAIT_FAILED {
+                    let error = windows::core::Error::from_thread();
+                    let reason = format!(
+                        "Host speaker mirror stopped (event wait failed: {error}); remote streams continue unaffected."
+                    );
+                    tracing::warn!(endpoint = %endpoint_id, "{reason}");
+                    *fault_reason.lock().unwrap() = Some(reason.clone());
+                    faulted.store(true, Ordering::Release);
+                    fault_to_notify = Some(reason);
+                    break;
+                }
+                // SAFETY: `client` and `render` are live COM interfaces opened on this thread under `_com`.
+                let step = unsafe {
+                    render_step(
+                        &client,
+                        &render,
+                        buffer_frames,
+                        low_water,
+                        &ring,
+                        &mut scratch,
+                    )
+                };
+                if let Err(error) = step {
+                    let reason = format!(
+                        "Host speaker mirror stopped ({error:#}); remote streams continue unaffected."
+                    );
+                    tracing::warn!(endpoint = %endpoint_id, "{reason}");
+                    *fault_reason.lock().unwrap() = Some(reason.clone());
+                    faulted.store(true, Ordering::Release);
+                    fault_to_notify = Some(reason);
+                    break;
+                }
             }
-            thread::sleep(Duration::from_millis(5));
         }
         // SAFETY: `client` is live and started on this thread under `_com`.
         unsafe {
@@ -521,9 +731,10 @@ fn mirror_thread(
         }
         drop(render);
         drop(client);
+        drop(audio_event);
     }
     // Restore physical speaker mute/volume BEFORE notifying `on_fault` (which may drop `CouchMirror`).
-    let _ = recover(&directory);
+    recover_if_current_with(&directory, generation, mirror_gen, recover);
     if let Some(reason) = fault_to_notify
         && let Some(cb) = &on_fault
     {
@@ -536,10 +747,13 @@ fn mirror_thread(
 fn open_mirror_client(
     directory: &Path,
     endpoint_id: &str,
-) -> Result<(IAudioClient, IAudioRenderClient, u32)> {
+    stop: &AtomicBool,
+    generation: u64,
+    mirror_gen: &AtomicU64,
+) -> Result<OpenedMirrorClient> {
     let wide = crate::text::to_wide(endpoint_id);
     // SAFETY: COM is initialized on this thread; `wide` outlives `GetDevice`; format lives across
-    // `Initialize`.
+    // `Initialize`, and `audio_event` outlives `client`.
     unsafe {
         let enumerator: IMMDeviceEnumerator =
             windows::Win32::System::Com::CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -549,8 +763,23 @@ fn open_mirror_client(
         let volume: IAudioEndpointVolume = device
             .Activate(CLSCTX_ALL, None)
             .context("activating endpoint volume on physical speakers")?;
-        let was_muted_before = volume.GetMute()?.as_bool();
-        let previous_scalar_volume = volume.GetMasterVolumeLevelScalar().unwrap_or(1.0);
+        // Preserve original pre-mirror mute/volume if an active recovery journal
+        // for this endpoint already exists (e.g. after a timed-out open or failed
+        // recovery retry), so re-opening never overwrites `was_muted_before: true`.
+        let prior = std::fs::read(journal_path(directory))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<PartyRecoveryJournal>(&bytes).ok())
+            .filter(|prev| {
+                prev.mirror_active && prev.physical_endpoint_id.eq_ignore_ascii_case(endpoint_id)
+            });
+        let (was_muted_before, previous_scalar_volume) = if let Some(prev) = prior {
+            (prev.was_muted_before, prev.previous_scalar_volume)
+        } else {
+            (
+                volume.GetMute()?.as_bool(),
+                volume.GetMasterVolumeLevelScalar().unwrap_or(1.0),
+            )
+        };
         let journal = PartyRecoveryJournal {
             version: JOURNAL_VERSION,
             physical_endpoint_id: endpoint_id.to_owned(),
@@ -559,15 +788,35 @@ fn open_mirror_client(
             mirror_active: true,
             written_unix_ms: unix_ms_now(),
         };
-        // Persist journal and arm crash recovery BEFORE any endpoint mutation.
-        butterpollo_session::state::write_json(&journal_path(directory), &journal)?;
-        hooks::mark_audio(true)?;
-        if was_muted_before {
-            volume.SetMute(false, std::ptr::null())?;
-        }
+        claim_mirror_journal(
+            directory,
+            &journal,
+            stop,
+            generation,
+            mirror_gen,
+            hooks::mark_audio,
+            || {
+                volume.SetMute(false, std::ptr::null())?;
+                Ok(())
+            },
+        )?;
+        // Create `audio_event` before `client` so reverse local drop order on any error
+        // after `SetEventHandle` always releases `IAudioClient` before closing the event.
+        let audio_event = OwnedHandle::from_raw_handle(
+            CreateEventW(None, false, false, None)
+                .context("creating WASAPI render callback event")?
+                .0,
+        );
         let client: IAudioClient = device
             .Activate(CLSCTX_ALL, None)
             .context("activating WASAPI render client on physical speakers")?;
+        let mut default_period = 0i64;
+        let period_hns = match client.GetDevicePeriod(Some(&mut default_period), None) {
+            Ok(()) if default_period > 0 => default_period,
+            _ => 100_000,
+        };
+        let buffer_hns = period_hns.max(100_000).saturating_mul(3);
+        let period_frames = ((period_hns.max(10_000) as u64 * 48_000 / 10_000_000) as usize).max(1);
         let format = WAVEFORMATEX {
             wFormatTag: 3, // IEEE float
             nChannels: 2,
@@ -579,16 +828,33 @@ fn open_mirror_client(
         };
         client.Initialize(
             AUDCLNT_SHAREMODE_SHARED,
-            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-            300_000, // 30 ms shared-mode buffer
+            AUDCLNT_STREAMFLAGS_EVENTCALLBACK
+                | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            buffer_hns,
             0,
             &format,
             None,
         )?;
+        client.SetEventHandle(HANDLE(audio_event.as_raw_handle()))?;
         let buffer_frames = client.GetBufferSize()?;
+        if buffer_frames == 0 {
+            bail!("WASAPI render client reported an empty buffer");
+        }
         let render: IAudioRenderClient = client.GetService()?;
+        let prefill = low_water_frames(buffer_frames as usize, period_frames);
+        if prefill > 0 {
+            let _ = render.GetBuffer(prefill as u32)?;
+            render.ReleaseBuffer(prefill as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+        }
         client.Start()?;
-        Ok((client, render, buffer_frames))
+        Ok(OpenedMirrorClient {
+            render,
+            client,
+            audio_event,
+            buffer_frames,
+            period_frames,
+        })
     }
 }
 
@@ -599,34 +865,44 @@ unsafe fn render_step(
     client: &IAudioClient,
     render: &IAudioRenderClient,
     buffer_frames: u32,
+    low_water: usize,
     ring: &CouchMirrorRing,
     scratch: &mut [f32],
 ) -> Result<()> {
     // SAFETY: Caller guarantees live WASAPI interfaces and 2-ch float format.
     unsafe {
-        let padding = client.GetCurrentPadding()?;
-        let free_frames = buffer_frames.saturating_sub(padding) as usize;
-        if free_frames == 0 {
-            return Ok(());
-        }
+        let padding = client.GetCurrentPadding()? as usize;
+        let free_frames = (buffer_frames as usize).saturating_sub(padding);
         let max_frames = free_frames.min(scratch.len() / 2);
-        let popped = ring.pop_stereo_frames(&mut scratch[..max_frames * 2]);
-        if popped == 0 {
-            // Keep render clock clean with silence if ring temporarily drained.
-            if padding == 0 {
-                let quiet_frames = max_frames.min(240) as u32;
-                let _ = render.GetBuffer(quiet_frames)?;
-                render.ReleaseBuffer(quiet_frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
-            }
+        if max_frames == 0 {
             return Ok(());
         }
-        let dst = render.GetBuffer(popped as u32)?;
-        std::ptr::copy_nonoverlapping(
-            scratch.as_ptr().cast::<u8>(),
-            dst,
-            popped * 2 * std::mem::size_of::<f32>(),
-        );
-        render.ReleaseBuffer(popped as u32, 0)?;
+        let popped = ring.pop_stereo_frames(&mut scratch[..max_frames * 2]);
+        let (audio_frames, silence_frames) =
+            plan_render_frames(buffer_frames as usize, padding, low_water, popped);
+        let silence_frames = silence_frames.min(max_frames - audio_frames);
+        let total_frames = audio_frames + silence_frames;
+        if total_frames == 0 {
+            return Ok(());
+        }
+        let dst = render.GetBuffer(total_frames as u32)?;
+        if audio_frames > 0 {
+            std::ptr::copy_nonoverlapping(
+                scratch.as_ptr().cast::<u8>(),
+                dst,
+                audio_frames * 2 * std::mem::size_of::<f32>(),
+            );
+            if silence_frames > 0 {
+                std::ptr::write_bytes(
+                    dst.add(audio_frames * 2 * std::mem::size_of::<f32>()),
+                    0,
+                    silence_frames * 2 * std::mem::size_of::<f32>(),
+                );
+            }
+            render.ReleaseBuffer(total_frames as u32, 0)?;
+        } else {
+            render.ReleaseBuffer(total_frames as u32, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
+        }
         Ok(())
     }
 }
@@ -779,14 +1055,18 @@ mod tests {
             // Dropping `CouchMirror` on its own thread must skip `handle.join()` rather than deadlock.
             drop(mirror);
         });
+        static TEST_GEN: AtomicU64 = AtomicU64::new(0);
         *holder.lock().unwrap() = Some(CouchMirror {
             endpoint_id: "{test}".into(),
             endpoint_name: "Test Speakers".into(),
             ring: Arc::new(CouchMirrorRing::new()),
             stop: Arc::new(AtomicBool::new(false)),
+            stop_event: Arc::new(create_stop_event()?),
             faulted: Arc::new(AtomicBool::new(false)),
             fault_reason: Arc::new(Mutex::new(None)),
             directory: dir.path().to_path_buf(),
+            generation: 1,
+            mirror_gen: &TEST_GEN,
             thread: Some(handle),
         });
         tx.send(()).unwrap();
@@ -850,6 +1130,243 @@ mod tests {
             !journal_path(dir.path()).exists(),
             "refused start must not write a recovery journal (err={err:#})"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn plan_render_frames_pads_proactively_below_low_water_before_underrun() {
+        let buffer = 1440; // 30 ms @ 48 kHz
+        let period = 480; // 10 ms @ 48 kHz
+        let low_water = low_water_frames(buffer, period);
+        assert_eq!(low_water, 720);
+
+        // Ring drained while hardware still has 480 frames (> 0, < low_water):
+        // must top up 240 silence frames proactively instead of waiting for padding == 0.
+        assert_eq!(plan_render_frames(buffer, 480, low_water, 0), (0, 240));
+        // Startup pre-fill with empty ring writes `low_water` frames of silence.
+        assert_eq!(plan_render_frames(buffer, 0, low_water, 0), (0, 720));
+        // Ring has partial audio (100 frames) leaving padding + audio < low_water:
+        // appends silence to keep headroom above `low_water`.
+        assert_eq!(plan_render_frames(buffer, 300, low_water, 100), (100, 320));
+        // Ring supplies >= low_water - padding: zero silence added.
+        assert_eq!(plan_render_frames(buffer, 300, low_water, 500), (500, 0));
+        // Hardware already above low_water and ring empty: no redundant silence.
+        assert_eq!(plan_render_frames(buffer, 960, low_water, 0), (0, 0));
+    }
+
+    #[test]
+    fn open_timeout_detaches_hung_worker_without_blocking_on_join() -> Result<()> {
+        use std::sync::Condvar;
+
+        let dir = tempfile::tempdir()?;
+        let endpoint = Endpoint {
+            id: "{realtek}".into(),
+            name: "Speakers (Realtek)".into(),
+            description: "Speakers".into(),
+            adapter: "Realtek".into(),
+            default: false,
+            virtual_sink: false,
+        };
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker_gate = gate.clone();
+        let stop_observed = Arc::new(Mutex::new(None));
+        let stop_slot = stop_observed.clone();
+
+        let began = std::time::Instant::now();
+        let err = CouchMirror::start_with_runner(
+            dir.path(),
+            endpoint,
+            None,
+            Duration::from_millis(40),
+            move |args| {
+                *stop_slot.lock().unwrap() = Some((args.stop.clone(), args.stop_event.clone()));
+                Ok(thread::spawn(move || {
+                    let (lock, cvar) = &*worker_gate;
+                    let mut release = lock.lock().unwrap();
+                    while !*release {
+                        release = cvar.wait(release).unwrap();
+                    }
+                    drop(args);
+                }))
+            },
+        )
+        .err()
+        .expect("timed-out open must return an error");
+        let elapsed = began.elapsed();
+        assert!(format!("{err:#}").contains("Timed out"), "{err:#}");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "timeout must detach instead of blocking on thread.join() (elapsed={elapsed:?})"
+        );
+        let (stop, stop_event) = stop_observed.lock().unwrap().clone().unwrap();
+        assert!(stop.load(Ordering::Acquire));
+        // SAFETY: `stop_event` is a valid owned manual-reset event handle.
+        let signaled =
+            unsafe { WaitForMultipleObjects(&[HANDLE(stop_event.as_raw_handle())], false, 0) };
+        assert_eq!(signaled, WAIT_OBJECT_0);
+
+        // Unblock the simulated hung driver thread so test process exits cleanly.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn timed_out_detached_worker_cannot_clobber_newer_mirror_journal_or_speakers() -> Result<()> {
+        use std::sync::Condvar;
+
+        static TEST_GEN: AtomicU64 = AtomicU64::new(0);
+
+        let dir = tempfile::tempdir()?;
+        let endpoint = Endpoint {
+            id: "{live-speakers}".into(),
+            name: "Speakers (Realtek)".into(),
+            description: "Speakers".into(),
+            adapter: "Realtek".into(),
+            default: false,
+            virtual_sink: false,
+        };
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let worker1_gate = gate.clone();
+        let stale_claim_rejected = Arc::new(AtomicBool::new(false));
+        let stale_marked_or_unmuted = Arc::new(AtomicBool::new(false));
+        let stale_recovered = Arc::new(AtomicBool::new(false));
+        let stale_claim_rejected_w = stale_claim_rejected.clone();
+        let stale_marked_or_unmuted_w = stale_marked_or_unmuted.clone();
+        let stale_recovered_w = stale_recovered.clone();
+
+        // 1. Start Mirror 1 whose worker hangs in WASAPI activation and detaches on timeout.
+        let (worker1_done_tx, worker1_done_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let err = CouchMirror::start_with_runner_gen(
+            dir.path(),
+            endpoint.clone(),
+            None,
+            Duration::from_millis(30),
+            &TEST_GEN,
+            move |args| {
+                Ok(thread::spawn(move || {
+                    // Keep `ready_tx` alive inside the worker closure (Edition 2024 disjoint
+                    // capture would otherwise drop it before `recv_timeout`, triggering
+                    // `Disconnected -> thread.join()` instead of `Timeout`).
+                    let _keep_ready_tx = args.ready_tx;
+                    let (lock, cvar) = &*worker1_gate;
+                    let mut release = lock.lock().unwrap();
+                    while !*release {
+                        release = cvar.wait(release).unwrap();
+                    }
+                    let stale_journal = PartyRecoveryJournal {
+                        version: JOURNAL_VERSION,
+                        physical_endpoint_id: args.endpoint_id.clone(),
+                        was_muted_before: false,
+                        previous_scalar_volume: 0.25,
+                        mirror_active: true,
+                        written_unix_ms: 1,
+                    };
+                    let claim_res = claim_mirror_journal(
+                        &args.directory,
+                        &stale_journal,
+                        &args.stop,
+                        args.generation,
+                        args.mirror_gen,
+                        |_| {
+                            stale_marked_or_unmuted_w.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                        || {
+                            stale_marked_or_unmuted_w.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    );
+                    stale_claim_rejected_w.store(claim_res.is_err(), Ordering::SeqCst);
+                    recover_if_current_with(
+                        &args.directory,
+                        args.generation,
+                        args.mirror_gen,
+                        |_| {
+                            stale_recovered_w.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    );
+                    let _ = worker1_done_tx.send(());
+                }))
+            },
+        )
+        .err()
+        .expect("hung mirror open must time out and detach");
+        assert!(format!("{err:#}").contains("Timed out"), "{err:#}");
+
+        // 2. Start Mirror 2 (higher generation) which persists the active journal and unmutes.
+        let live_journal = PartyRecoveryJournal {
+            version: JOURNAL_VERSION,
+            physical_endpoint_id: "{live-speakers}".into(),
+            was_muted_before: true,
+            previous_scalar_volume: 0.85,
+            mirror_active: true,
+            written_unix_ms: 2,
+        };
+        let live_journal_worker = live_journal.clone();
+        let mirror2_unmuted = Arc::new(AtomicBool::new(false));
+        let mirror2_unmuted_w = mirror2_unmuted.clone();
+        let mirror2 = CouchMirror::start_with_runner_gen(
+            dir.path(),
+            endpoint,
+            None,
+            Duration::from_secs(1),
+            &TEST_GEN,
+            move |args| {
+                Ok(thread::spawn(move || {
+                    claim_mirror_journal(
+                        &args.directory,
+                        &live_journal_worker,
+                        &args.stop,
+                        args.generation,
+                        args.mirror_gen,
+                        |_| Ok(()),
+                        || {
+                            mirror2_unmuted_w.store(true, Ordering::SeqCst);
+                            Ok(())
+                        },
+                    )
+                    .unwrap();
+                    let _ = args.ready_tx.send(Ok(()));
+                    while !args.stop.load(Ordering::Acquire) {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                }))
+            },
+        )?;
+        assert!(mirror2_unmuted.load(Ordering::SeqCst));
+
+        // 3. Unblock the stale detached Worker 1 and verify it neither clobbers Mirror 2's
+        // journal nor triggers `recover(&directory)`.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        worker1_done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(stale_claim_rejected.load(Ordering::SeqCst));
+        assert!(!stale_marked_or_unmuted.load(Ordering::SeqCst));
+        assert!(!stale_recovered.load(Ordering::SeqCst));
+        let persisted: PartyRecoveryJournal =
+            serde_json::from_slice(&std::fs::read(journal_path(dir.path()))?)?;
+        assert_eq!(persisted, live_journal);
+
+        // 4. Current Mirror 2 generation DOES allow recovery.
+        let live_recovered = AtomicBool::new(false);
+        recover_if_current_with(dir.path(), mirror2.generation, mirror2.mirror_gen, |_| {
+            live_recovered.store(true, Ordering::SeqCst);
+            Ok(())
+        });
+        assert!(live_recovered.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_file(journal_path(dir.path()));
+        drop(mirror2);
         Ok(())
     }
 }

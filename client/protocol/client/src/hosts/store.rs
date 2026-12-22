@@ -123,6 +123,17 @@ fn merge_preserving_desktop(existing: &HostEntry, mut incoming: HostEntry) -> Ho
     if incoming.shared.https_port == 0 {
         incoming.shared.https_port = existing.shared.https_port;
     }
+    if !incoming
+        .shared
+        .mac
+        .as_deref()
+        .is_some_and(nightjar_policy::wol::usable_mac)
+    {
+        nightjar_policy::wol::remember_mac(
+            &mut incoming.shared.mac,
+            existing.shared.mac.as_deref(),
+        );
+    }
     let mut merged_addrs = Vec::new();
     for addr in existing
         .shared

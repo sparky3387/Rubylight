@@ -117,29 +117,28 @@ port = 47989
 }
 
 #[test]
-fn a_saved_child_session_mode_becomes_nucleus_with_one_report() {
+fn earlier_background_modes_become_workstation_with_one_report() {
     for old in [
         "auto",
         "child_session",
         "virtual_display",
         " Child_Session ",
+        "nucleus",
+        " NUCLEUS ",
     ] {
         let text = format!("background_mode = {old}\nport = 48123\n");
         let (config, retired) = Config::parse_retiring(&text).unwrap();
-        assert_eq!(config.get("background_mode", ""), "nucleus", "{old}");
+        assert_eq!(config.get("background_mode", ""), "workstation", "{old}");
         assert_eq!(retired.len(), 1, "{old}");
         let warning = retired_warning(&retired).unwrap();
-        assert!(warning.contains("is now nucleus"), "{warning}");
-        assert!(
-            warning.contains("Windows child sessions were removed"),
-            "{warning}"
-        );
-        // The saved text holds nucleus, and reads without a report.
-        assert!(config.text().contains("background_mode = nucleus"));
+        assert!(warning.contains("is now workstation"), "{warning}");
+        assert!(warning.contains("isolated Windows session"), "{warning}");
+        // The saved text holds workstation, and reads without a report.
+        assert!(config.text().contains("background_mode = workstation"));
         let (_, again) = Config::parse_retiring(&config.text()).unwrap();
         assert!(again.is_empty(), "{old}");
     }
-    for kept in ["nucleus", ""] {
+    for kept in ["coop_helper", "workstation", ""] {
         let (config, retired) =
             Config::parse_retiring(&format!("background_mode = {kept}\n")).unwrap();
         assert!(retired.is_empty(), "{kept}");
@@ -150,20 +149,36 @@ fn a_saved_child_session_mode_becomes_nucleus_with_one_report() {
     assert!(super::replace_retired(
         settings.as_object_mut().unwrap().iter_mut()
     ));
-    assert_eq!(settings["background_mode"], "nucleus");
-    let mut nucleus = serde_json::json!({"background_mode": "nucleus"});
+    assert_eq!(settings["background_mode"], "workstation");
+    let mut helper = serde_json::json!({"background_mode": "coop_helper"});
     assert!(!super::replace_retired(
-        nucleus.as_object_mut().unwrap().iter_mut()
+        helper.as_object_mut().unwrap().iter_mut()
     ));
 }
 
 #[test]
-fn the_child_session_settings_go_without_a_report() {
+fn the_child_session_settings_are_reported_as_removed() {
     let (config, retired) = Config::parse_retiring(
             "child_session_resolution = 2560x1440\nchild_session_scale = 150\nchild_session_port = 48289\nchild_session_host = true\nport = 48123\n",
         )
         .unwrap();
-    assert!(retired.is_empty());
+    assert_eq!(
+        retired
+            .iter()
+            .map(|r| (r.key.as_str(), r.current))
+            .collect::<Vec<_>>(),
+        [
+            ("child_session_resolution", ""),
+            ("child_session_scale", ""),
+            ("child_session_port", ""),
+            ("child_session_host", ""),
+        ]
+    );
+    let warning = retired_warning(&retired).unwrap();
+    assert!(
+        warning.contains("child_session_resolution 2560x1440 was removed"),
+        "{warning}"
+    );
     for key in [
         "child_session_resolution",
         "child_session_scale",
@@ -177,7 +192,7 @@ fn the_child_session_settings_go_without_a_report() {
 }
 
 #[test]
-fn the_permanent_virtual_display_settings_go_without_a_report() {
+fn the_permanent_virtual_display_settings_are_reported_as_removed() {
     // Both names the removed permanent virtual displays were saved under.
     let names = [
         "dd_vdd_static_monitor_count",
@@ -187,7 +202,13 @@ fn the_permanent_virtual_display_settings_go_without_a_report() {
         "dd_vdd_static_monitor_count = \"2\"\ndd_virtual_display_permanent_count = 1\nport = 48123\n",
     )
     .unwrap();
-    assert!(retired.is_empty());
+    assert_eq!(
+        retired.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(),
+        [
+            "dd_vdd_static_monitor_count",
+            "dd_virtual_display_permanent_count"
+        ]
+    );
     for key in names {
         assert!(super::removed(key), "{key}");
         assert!(!super::override_allowed(key), "{key}");
@@ -207,32 +228,39 @@ fn the_permanent_virtual_display_settings_go_without_a_report() {
     assert_eq!(config.port().unwrap(), 48123);
 }
 
-/// A profile from a host that streamed with Intel or software encoding, or
-/// limited frames in the NVIDIA driver.
+/// A profile from a host that tuned the retired FFmpeg-only Quick Sync and
+/// software encoder knobs, or limited frames in the NVIDIA driver.
 const REMOVED_FEATURES: &str = "encoder = quicksync\nframe_limiter_provider = nvidia-control-panel\nrtss_frame_limit_type = nvidia-reflex\nqsv_preset = slow\nsw_preset = fast\nmin_threads = 4\nframe_limiter_disable_vsync = true\nrtss_disable_vsync_ullm = true\ndd_wa_dummy_plug_hdr10 = true\nport = 48123\n";
 
 #[test]
-fn removed_encoders_migrate_with_one_report_and_removed_limiter_provider_drops() {
+fn removed_encoder_knobs_migrate_with_one_report_and_removed_limiter_provider_drops() {
     let (config, retired) = Config::parse_retiring(REMOVED_FEATURES).unwrap();
-    assert_eq!(config.get("encoder", ""), "auto");
+    // Quick Sync is a native encoder again; the FFmpeg-only knobs stay retired.
+    assert_eq!(config.get("encoder", ""), "quicksync");
     assert!(!config.values.contains_key("frame_limiter_provider"));
     // RTSS's Reflex mode came back with NVENC, so it stays.
     assert_eq!(config.get("rtss_frame_limit_type", ""), "nvidia-reflex");
     assert_eq!(config.port().unwrap(), 48123);
-    // The removed encoders' and retired provider settings go quietly.
+    // The removed limiter and encoder settings are reported as removed (no
+    // current value).
     assert_eq!(config.values.len(), 3, "{:?}", config.values);
     assert_eq!(
         retired
             .iter()
             .map(|r| (r.key.as_str(), r.value.as_str(), r.current))
             .collect::<Vec<_>>(),
-        [("encoder", "quicksync", "auto"),]
+        [
+            ("frame_limiter_provider", "nvidia-control-panel", ""),
+            ("qsv_preset", "slow", ""),
+            ("sw_preset", "fast", ""),
+            ("min_threads", "4", ""),
+            ("frame_limiter_disable_vsync", "true", ""),
+            ("rtss_disable_vsync_ullm", "true", ""),
+            ("dd_wa_dummy_plug_hdr10", "true", ""),
+        ]
     );
     let warning = retired_warning(&retired).unwrap();
-    assert!(
-        warning.contains("encoder quicksync is now auto"),
-        "{warning}"
-    );
+    assert!(!warning.contains("encoder"), "{warning}");
     // What the host writes back reads without a report.
     let (again, retired) = Config::parse_retiring(&config.text()).unwrap();
     assert_eq!(again.values, config.values);
@@ -241,15 +269,32 @@ fn removed_encoders_migrate_with_one_report_and_removed_limiter_provider_drops()
 }
 
 #[test]
+fn quick_sync_encoder_names_are_kept_and_never_become_auto_or_software() {
+    for name in ["qsv", "quicksync"] {
+        let (config, retired) = Config::parse_retiring(&format!("encoder = {name}\n")).unwrap();
+        assert_eq!(config.get("encoder", ""), name);
+        assert!(retired.is_empty(), "{name}");
+        // A save sending the alias keeps it, as the host reads it.
+        let mut config = Config::default();
+        change(&mut config, "encoder", name).unwrap();
+        assert_eq!(config.get("encoder", ""), name);
+        // An app's or a device's own overrides stay as saved.
+        let mut app = serde_json::json!({
+            "name": "Game",
+            "config-overrides": {"encoder": name}
+        });
+        assert!(!migrate_app(app.as_object_mut().unwrap()));
+        assert_eq!(app["config-overrides"]["encoder"], name);
+    }
+    // A quoted spelling is still Quick Sync, not automatic selection.
+    let (config, retired) = Config::parse_retiring("encoder = \"qsv\"\n").unwrap();
+    assert_eq!(unquote(config.get("encoder", "")), "qsv");
+    assert!(retired.is_empty());
+}
+
+#[test]
 fn every_encoder_the_host_no_longer_has_selects_automatically() {
-    for name in [
-        "quicksync",
-        "qsv",
-        "software",
-        "mediafoundation",
-        "\"qsv\"",
-        "something_else",
-    ] {
+    for name in ["software", "mediafoundation", "something_else"] {
         let (config, retired) = Config::parse_retiring(&format!("encoder = {name}\n")).unwrap();
         assert_eq!(config.get("encoder", ""), "auto", "{name}");
         assert_eq!(retired.len(), 1, "{name}");
@@ -258,6 +303,8 @@ fn every_encoder_the_host_no_longer_has_selects_automatically() {
         "auto",
         "amf",
         "nvenc",
+        "qsv",
+        "quicksync",
         "pyrowave",
         "amdvce",
         "amdvce_legacy",
@@ -277,7 +324,7 @@ fn every_encoder_the_host_no_longer_has_selects_automatically() {
     }
     // A save sending a removed encoder stores automatic selection.
     let mut config = Config::default();
-    change(&mut config, "encoder", "qsv").unwrap();
+    change(&mut config, "encoder", "software").unwrap();
     assert_eq!(config.get("encoder", ""), "auto");
     change(&mut config, "encoder", "nvenc").unwrap();
     assert_eq!(config.get("encoder", ""), "nvenc");
@@ -351,7 +398,7 @@ fn settings_under_an_earlier_name_are_read_under_the_current_one() {
     // What the host used before through its fallbacks, now under the
     // names the console shows.
     assert_eq!(c.get("rtss_install_path", ""), "D:\\Tools\\RTSS");
-    assert!(!c.values.contains_key("nvenc_split_encode"));
+    assert_eq!(c.get("nvenc_split_encode", ""), "driver_decides");
     assert!(!c.values.contains_key("nvenc_force_split_encode"));
     assert_eq!(c.integer("hdr_peak_brightness", 0), 1400);
     assert_eq!(c.get("virtual_display_refresh", ""), "vrr");
@@ -364,12 +411,13 @@ fn settings_under_an_earlier_name_are_read_under_the_current_one() {
     assert_eq!(c.port().unwrap(), 48123);
     // With both names set the host read the current one; it stays.
     let both = Config::parse(
-            "rtss_install_path = C:\\RTSS\nrtss_path = D:\\RTSS\nhdr_peak_brightness = 1000\nrtx_hdr_peak_brightness = 1400\n",
+            "rtss_install_path = C:\\RTSS\nrtss_path = D:\\RTSS\nhdr_peak_brightness = 1000\nrtx_hdr_peak_brightness = 1400\nnvenc_force_split_encode = true\nnvenc_split_encode = disabled\n",
         )
         .unwrap();
     assert_eq!(both.get("rtss_install_path", ""), "C:\\RTSS");
     assert_eq!(both.integer("hdr_peak_brightness", 0), 1000);
-    assert_eq!(both.values.len(), 2);
+    assert_eq!(both.get("nvenc_split_encode", ""), "disabled");
+    assert_eq!(both.values.len(), 3);
     assert_eq!(current_name("rtss_path"), "rtss_install_path");
     assert_eq!(current_name("rtss_install_path"), "rtss_install_path");
     assert_eq!(current_name("port"), "port");
@@ -567,7 +615,14 @@ host_adaptive_pacing = true
 "
         );
         let (c, retired) = Config::parse_retiring(&text).unwrap();
-        assert!(retired.is_empty(), "{value}");
+        assert_eq!(
+            retired
+                .iter()
+                .map(|r| (r.key.as_str(), r.value.as_str(), r.current))
+                .collect::<Vec<_>>(),
+            [("host_adaptive_bitrate", value, "")],
+            "{value}"
+        );
         assert!(!c.values.contains_key("host_adaptive_bitrate"), "{value}");
         assert!(!c.text().contains("host_adaptive_bitrate"), "{value}");
         assert!(!c.link_rate_adaptation(), "{value}");
@@ -621,6 +676,8 @@ fn an_app_record_is_brought_to_the_current_names() {
     let mut app = serde_json::json!({
         "name": "Game",
         "frame-gen-limiter-fix": true,
+        "neural-anr": {"exe": "C:\\Games\\Game\\Game.exe", "release": "FG-V.B16"},
+        "neural-rendering": {"exe": "C:\\Games\\Game\\Game.exe", "release": "0.3.5.8R2"},
         "virtual-screen": "true",
         "gen1-framegen-fix": true,
         "config-overrides": {

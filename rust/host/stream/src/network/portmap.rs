@@ -308,7 +308,7 @@ impl PortMapper {
             // even when every cached lease is not due yet.
             let _ = self.natpmp_address().await;
         }
-        loop {
+        for attempt in 0..2 {
             let mut rebooted = false;
             for &mapping in wanted {
                 if outcome.renewed.contains(&mapping) {
@@ -324,13 +324,25 @@ impl PortMapper {
                 }
                 match self.map(mapping).await {
                     Ok((external, lifetime, epoch_reset)) => {
-                        rebooted |= epoch_reset;
                         self.leases.retain(|lease| lease.mapping != mapping);
                         self.leases.push(Lease {
                             mapping,
                             external,
                             renew_at: now + Duration::from_secs(u64::from(lifetime.max(120)) / 2),
                         });
+                        if epoch_reset && attempt == 0 {
+                            // Router rebooted mid-round: earlier leases (including any mapped
+                            // earlier in this pass) were cleared by `observe_epoch`, so keep
+                            // only this freshly mapped entry and restart the pass once.
+                            outcome.mapped.clear();
+                            outcome.renewed.clear();
+                            outcome.failed.clear();
+                            outcome.refused.clear();
+                            outcome.mapped.push((mapping, external));
+                            outcome.renewed.push(mapping);
+                            rebooted = true;
+                            break;
+                        }
                         outcome.mapped.push((mapping, external));
                         outcome.renewed.push(mapping);
                     }
@@ -353,11 +365,6 @@ impl PortMapper {
             if !rebooted {
                 break;
             }
-            // Drop any previously cached-valid entries from this round and remap them now
-            // that `self.leases` was cleared by the router reboot.
-            outcome
-                .mapped
-                .retain(|(mapping, _)| outcome.renewed.contains(mapping));
         }
         if !was_natpmp && self.method == Some(Method::NatPmp) {
             let _ = self.natpmp_address().await;
@@ -409,12 +416,18 @@ impl PortMapper {
         }
     }
 
-    /// Asks the router to delete `mapping`, and says whether it answered: one that did not
-    /// keeps the mapping until its lease runs out.
+    /// Asks the router to delete `mapping`, and says whether the router confirmed it gone:
+    /// transient errors or silence keep the mapping listed until its lease runs out.
     async fn unmap(&mut self, mapping: Mapping) -> bool {
         let removed = match self.method {
-            Some(Method::Pcp) => self.pcp(mapping, 0).await.is_ok(),
-            Some(Method::NatPmp) => self.natpmp(mapping, 0).await.is_ok(),
+            Some(Method::Pcp) => self
+                .pcp(mapping, 0)
+                .await
+                .is_ok_and(|response| pcp_delete_confirmed(&response)),
+            Some(Method::NatPmp) => self
+                .natpmp(mapping, 0)
+                .await
+                .is_ok_and(|response| natpmp_delete_confirmed(&response)),
             None => true,
         };
         if !removed {
@@ -431,7 +444,7 @@ impl PortMapper {
     /// a mapping request with lifetime 0 for each, which PCP checks against this host's nonce.
     /// The first request also tells which protocol the router speaks; one that answers neither
     /// ends the round, as asking for every port would only wait as long. Returns the mappings
-    /// the router answered for: those deletes are confirmed, the rest may still be held.
+    /// whose delete the router confirmed: transient router errors leave the lease listed for retry.
     pub(super) async fn delete(&mut self, mappings: &[Mapping]) -> Vec<Mapping> {
         let mut answered = Vec::new();
         for &mapping in mappings {
@@ -442,22 +455,34 @@ impl PortMapper {
                             self.method = Some(Method::NatPmp);
                         } else {
                             self.method = Some(Method::Pcp);
-                            answered.push(mapping);
+                            if pcp_delete_confirmed(&response) {
+                                answered.push(mapping);
+                            }
                             continue;
                         }
                     }
                     Err(_) => return answered,
                 }
             }
-            let deleted = match self.method {
-                Some(Method::Pcp) => self.pcp(mapping, 0).await.is_ok(),
-                Some(Method::NatPmp) => self.natpmp(mapping, 0).await.is_ok(),
+            match self.method {
+                Some(Method::Pcp) => match self.pcp(mapping, 0).await {
+                    Ok(response) => {
+                        if pcp_delete_confirmed(&response) {
+                            answered.push(mapping);
+                        }
+                    }
+                    Err(_) => return answered,
+                },
+                Some(Method::NatPmp) => match self.natpmp(mapping, 0).await {
+                    Ok(response) => {
+                        if natpmp_delete_confirmed(&response) {
+                            answered.push(mapping);
+                        }
+                    }
+                    Err(_) => return answered,
+                },
                 None => return answered,
-            };
-            if !deleted {
-                return answered;
             }
-            answered.push(mapping);
         }
         answered
     }
@@ -514,6 +539,24 @@ pub(super) fn ipv4_route(gateways: &[IpAddr], bind: IpAddr) -> Option<(Ipv4Addr,
     Some((gateway, local))
 }
 
+/// Whether a PCP delete response confirms the mapping is gone (success, not-ours, or
+/// unsupported opcode/protocol). Transient errors (e.g. NETWORK_FAILURE=7, NO_RESOURCES=8)
+/// or unreadable replies do not confirm removal.
+fn pcp_delete_confirmed(response: &std::result::Result<pcp::MapResponse, pcp::Error>) -> bool {
+    matches!(response, Ok(r) if matches!(r.result, 0 | 2 | 4 | 9))
+}
+
+/// Whether a NAT-PMP delete response confirms the mapping is gone. Transient failures
+/// (3=NetworkFailure, 4=OutOfResources) leave the lease listed for retry.
+fn natpmp_delete_confirmed(
+    response: &std::result::Result<natpmp::Response, natpmp::Error>,
+) -> bool {
+    matches!(
+        response,
+        Ok(natpmp::Response::Mapping { .. }) | Err(natpmp::Error::Refused(2 | 5))
+    )
+}
+
 /// This PC's global IPv6 addresses with their interface index, for pinholes.
 pub(super) fn ipv6_locals(bind: IpAddr) -> Vec<(Ipv6Addr, u32)> {
     let Ok(interfaces) = if_addrs::get_if_addrs() else {
@@ -523,7 +566,7 @@ pub(super) fn ipv6_locals(bind: IpAddr) -> Vec<(Ipv6Addr, u32)> {
         .into_iter()
         .filter(|interface| interface.oper_status == if_addrs::IfOperStatus::Up)
         .filter_map(|interface| match (interface.ip(), interface.index) {
-            (IpAddr::V6(ip), Some(index)) if ip.segments()[0] & 0xe000 == 0x2000 => {
+            (IpAddr::V6(ip), Some(index)) if super::ipv6::routable_global_ipv6(ip) => {
                 Some((ip, index))
             }
             _ => None,

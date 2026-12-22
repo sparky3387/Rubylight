@@ -23,7 +23,7 @@
     <string name="console_host_no_library">Oyunlar henüz yüklenmedi</string>
     <string name="console_empty_title">Henüz bilgisayar yok</string>
     <string name="console_empty_body">Oyunlarını burada görmek için Nightjar’ı bir bilgisayarla eşleştir.</string>
-    <string name="console_empty_open_hosts">Bilgisayarları aç</string>
+    <string name="console_empty_open_hosts">Bilgisayarlar’a git</string>
     <string name="console_detail_profile">Yayın ayarları</string>
     <string name="console_detail_replaces">%1$s çalışıyor. Bu oyunu başlatmak onu kapatır.</string>
     <string name="console_profile_values">%1$d × %2$d, %3$d FPS, %4$s Mbps</string>
@@ -57,15 +57,17 @@
     </plurals>
     <!-- tv-redesign-5 -->
     <string name="console_detail_installed">Yüklü</string>
-    <string name="console_card_asleep">%1$s, bilgisayar uykuda</string>
     <string name="console_wake_and_play">Bilgisayarı uyandır ve oyna</string>
     <string name="console_wake_waiting">%1$s uyanana kadar bekleniyor…</string>
     <string name="console_wake_timeout">%1$s zamanında uyanmadı. Wake-on-LAN’ın kurulu olduğunu denetleyip yeniden deneyin.</string>
     <string name="console_choose_pc">Hangi bilgisayarda oynansın?</string>
-    <string name="console_badge_asleep">Bilgisayar uykuda</string>
     <string name="pc_status_online">Çevrimiçi</string>
     <string name="pc_status_not_paired">Eşlenmedi</string>
     <string name="pc_action_wake">Uyandır</string>
-    <string name="console_filter_only_pc">Yalnızca bu bilgisayarın oyunlarını göster</string>
-    <string name="console_filter_all_pcs">Tüm bilgisayarların oyunlarını göster</string>
+    <string name="console_filter_only_pc">Ana sayfada yalnızca bu bilgisayarı göster</string>
+    <string name="console_filter_all_pcs">Ana sayfada tüm bilgisayarları göster</string>
+    <string name="console_empty_wake_pc">Uyandır</string>
+    <string name="console_pc_off_body">Bilgisayarın uyku modunda olmadığını, ağa bağlı olduğunu ve yayın uygulamasının çalıştığını kontrol edin.</string>
+    <string name="console_pc_off_title">Bilgisayara ulaşılamıyor</string>
+    <string name="console_host_cached_games">Kayıtlı oyunlar: %1$d</string>
 </resources>

@@ -14,14 +14,29 @@ uniform highp samplerExternalOES source;
 uniform mat4 textureTransform;
 // xy: the shift of the picture's centre as fractions of its width and height; z: 1 to keep the mask's cells unshifted.
 uniform vec3 warp;
-// The lens terms the rest of the picture is turned through: xy = k, zw = n (0, 0, 1, 1 for a flat picture).
+// The lens terms the rest of the picture is turned through: xy = k, zw = [h00, h11] (0, 0, 1, 1 for a flat picture).
 uniform vec4 lens;
-// GlesFrameWarpV2: x = the edge fill's strength, y = how many mask cells the HUD probe looks back; z, w for information only.
+// GlesFrameWarpV2: x = the edge fill's strength, y = how many mask cells the HUD probe looks back, zw = off-diagonal homography [h01, h10].
 uniform vec4 uWarpV2;
 // One byte per cell, rows from the top: set where the HUD stays put. Nearest, clamped, as large as the PC's mask.
 uniform lowp sampler2D hudMask;
+#ifdef LUT3D
+uniform highp sampler3D colorLut;
+uniform int lutEnabled;
+uniform vec3 lutDomainMin;
+uniform vec3 lutDomainInvSpan;
+uniform float lutSize;
+#endif
 in vec2 uv;
 out vec4 color;
+
+#ifdef LUT3D
+vec3 applyLut3D(vec3 c) {
+    vec3 norm = clamp((c - lutDomainMin) * lutDomainInvSpan, 0.0, 1.0);
+    vec3 uvw = norm * ((lutSize - 1.0) / lutSize) + (0.5 / lutSize);
+    return clamp(texture(colorLut, uvw).rgb, 0.0, 1.0);
+}
+#endif
 
 // The edge fill (frame_warp_v2::edge_v2): a turned position `p` past an edge taken back inside by a
 // quarter of how far past it is, held inside the picture; `fade` darkens it by up to `strength`
@@ -95,5 +110,10 @@ void main() {
         vec3 s1 = texture(source, (textureTransform * vec4(a1, 0.0, 1.0)).xy).rgb;
         rgb = rgb * 0.5 + (s0 + s1) * 0.25;
     }
+#ifdef LUT3D
+    if (lutEnabled != 0) color = vec4(applyLut3D(rgb * fade), 1.0);
+    else color = vec4(rgb * fade, 1.0);
+#else
     color = vec4(rgb * fade, 1.0);
+#endif
 }

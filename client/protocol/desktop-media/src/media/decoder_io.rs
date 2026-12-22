@@ -121,6 +121,11 @@ impl VideoDecoder {
         if !self.refused() || std::mem::replace(&mut self.told, true) {
             return None;
         }
+        if self.is_prime() {
+            // PRIME requires hardware. It never switched to software under M2M's name.
+            eprintln!("nightjar: HEVC DRM PRIME refused the stream, trying V4L2 M2M");
+            return Some(&self.name);
+        }
         self.name = refused_name(&self.name, self.hardware);
         eprintln!("nightjar: FFmpeg cannot decode this stream with {} after all: {}", self.hardware.label(), self.name);
         Some(&self.name)
@@ -140,10 +145,19 @@ impl VideoDecoder {
         copy_or_drop_map(&mut map, &mut self.cuda_fallback, |_| Err(why.to_owned()));
     }
 
+    /// The Pi request hwaccel shares the V4L2 preference, but runs synchronously
+    /// inside FFmpeg's HEVC decoder, before the separate M2M decoder.
+    pub(crate) fn is_prime(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        return self._format.hardware == AV_PIX_FMT_DRM_PRIME;
+        #[cfg(not(target_os = "linux"))]
+        false
+    }
+
     /// Whether pictures come out of it on their own time, not the frame they were sent with: the
     /// V4L2 M2M decoders answer "no picture yet" while the driver still takes input.
     pub fn asynchronous(&self) -> bool {
-        self.hardware == Hardware::V4l2m2m
+        self.hardware == Hardware::V4l2m2m && !self.is_prime()
     }
 
     /// Whether its pictures hold a surface of the decoder's fixed pool until they are dropped
@@ -151,6 +165,8 @@ impl VideoDecoder {
     /// itself needs. NVDEC's are copied out, and a refused decoder's are in memory.
     pub fn pooled(&self) -> bool {
         match self.hardware {
+            #[cfg(target_os = "linux")]
+            Hardware::V4l2m2m if self.is_prime() => !self.refused(),
             Hardware::D3d11(_) | Hardware::Vaapi | Hardware::Vulkan(_) => !self.refused(),
             _ => false,
         }
@@ -234,6 +250,7 @@ impl VideoDecoder {
     pub fn route(&self) -> &'static str {
         match self.hardware {
             Hardware::Vaapi if self.vulkan_map.is_some() => "mapped into the renderer's Vulkan images",
+            Hardware::V4l2m2m if self.dmabuf.is_some() => "DRM PRIME for KMS",
             Hardware::Vaapi if self.dmabuf.is_some() => "imported as DMA-BUFs",
             Hardware::Vulkan(_) => "Vulkan images on the renderer's device",
             Hardware::D3d11(_) => "D3D11 textures on the renderer's device",
@@ -289,9 +306,13 @@ impl VideoDecoder {
         false
     }
 
-    /// Hands VAAPI pictures to the presenter as DMA-BUFs instead of CPU mappings, and says whether
-    /// it does: only a VAAPI decoder on Linux.
+    /// Hands supported hardware pictures to the presenter as DMA-BUFs.
     pub fn export_dmabuf(&mut self) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.is_prime() {
+            self.dmabuf = Some(Default::default());
+            return true;
+        }
         // Linux and macOS (unix): enables DMA-BUF export on VAAPI decoders.
         #[cfg(unix)]
         if self.hardware == Hardware::Vaapi {
@@ -330,6 +351,10 @@ impl VideoDecoder {
     }
 
     fn send_packet(&mut self, data: &[u8], pts: i64) -> i32 {
+        // The rav1d floor (AV1 software rung, no FFmpeg decoder): the same seam, its own send.
+        if let Some(sw) = &mut self.sw {
+            return sw.send(data, pts);
+        }
         let data = if self.trims_padding { access_unit(data) } else { data };
         let Ok(length) = i32::try_from(data.len()) else {
             return -1;
@@ -385,23 +410,93 @@ impl VideoDecoder {
     /// Says the input has ended (an empty packet), so the decoder hands out what it still holds:
     /// a V4L2 M2M decoder keeps a lone frame until more input or this comes.
     pub fn drain(&mut self) -> i32 {
+        // The software floors' end of input: libde265 flushes its held pictures out of
+        // `receive`'s drain; rav1d has no end-of-input packet and already drains so.
+        if let Some(sw) = &mut self.sw {
+            sw.finish();
+            return 0;
+        }
         unsafe { avcodec_send_packet(self.context, ptr::null()) }
+    }
+
+    /// Whether a VA-API -> Vulkan GPU mapping is currently active on this decoder (becomes false
+    /// if a picture failed mapping and fell back to CPU memory).
+    pub fn has_vulkan_map(&self) -> bool {
+        // Linux and macOS (unix) own the optional `vulkan_map` field; Windows has no VA-API map.
+        #[cfg(unix)]
+        {
+            self.vulkan_map.is_some()
+        }
+        // Non-Linux/macOS (Windows) has no VA-API -> Vulkan mapping.
+        #[cfg(not(unix))]
+        {
+            false
+        }
     }
 
     pub fn receive(&mut self) -> Received {
         #[cfg(target_os = "linux")]
         let started = std::time::Instant::now();
         let mut decoded = None;
-        let received = self.receive_picture(&mut decoded);
+        let mut synced = None;
+        let received = self.receive_picture(&mut decoded, &mut synced);
         #[cfg(target_os = "linux")]
         if let Some(stages) = self.stages.as_mut() {
-            time_receive(stages, &received, started, decoded);
+            time_receive(stages, &received, started, decoded, synced);
         }
         received
     }
 
-    /// `receive`, setting `decoded` once FFmpeg has handed over a picture.
-    fn receive_picture(&mut self, decoded: &mut Option<std::time::Instant>) -> Received {
+    #[cfg(target_os = "linux")]
+    pub(super) fn receive_prime(
+        &mut self,
+        mut frame: Frame,
+        synced: &mut Option<std::time::Instant>,
+    ) -> Received {
+        // A failed request can still return a descriptor. Never export or transfer
+        // its contents, including during the probe. Request a clean key frame.
+        if frame.corrupt() {
+            return Received::Error;
+        }
+        let raw = frame.raw.expect("FFmpeg returned a picture");
+        let decline = self.dmabuf.as_ref()
+            .filter(|d| !d.load(std::sync::atomic::Ordering::Relaxed));
+        // SAFETY: FFmpeg has finished the request and the export drops before the frame.
+        let why = match unsafe { crate::dmabuf::prime_export(raw.as_ref(), decline) } {
+            Ok(Some(export)) => {
+                *synced = Some(std::time::Instant::now());
+                frame.dmabuf = Some(Box::new(export));
+                return Received::Frame(frame);
+            }
+            Ok(None) => match frame.map_to_memory() {
+                Some(memory) => return Received::Frame(memory),
+                None => "NV12 transfer failed",
+            },
+            Err(why) => why,
+        };
+        eprintln!("nightjar: HEVC DRM PRIME {why}, changing decoder");
+        self.refused = true;
+        Received::Error
+    }
+
+    /// `receive`, setting `decoded` once FFmpeg has handed over a picture and `synced` once a
+    /// synchronous GPU-decode barrier (`vaSyncSurface`) completes.
+    fn receive_picture(
+        &mut self,
+        decoded: &mut Option<std::time::Instant>,
+        synced: &mut Option<std::time::Instant>,
+    ) -> Received {
+        // Windows (non-Linux/macOS) has no VA-API export sync barrier; consume `synced` explicitly.
+        #[cfg(not(unix))]
+        let _ = synced;
+        // The rav1d floor (AV1 software rung, no FFmpeg decoder): the same seam, its receive.
+        if let Some(sw) = &mut self.sw {
+            let received = sw.receive();
+            if matches!(received, Received::Frame(_)) {
+                *decoded = Some(std::time::Instant::now());
+            }
+            return received;
+        }
         unsafe {
             #[allow(unused_mut)]
             let mut frame = match self.spare.take() {
@@ -431,16 +526,33 @@ impl VideoDecoder {
             *decoded = Some(std::time::Instant::now());
             let format = (*raw.as_ptr()).format;
             self.refused |= refused_by(self._format.hardware, format);
+            #[cfg(target_os = "linux")]
+            if self.is_prime() {
+                return self.receive_prime(frame, synced);
+            }
             if format == AV_PIX_FMT_VAAPI {
                 // Linux and macOS (unix): export VAAPI surface as DMA-BUF when OpenGL import is active.
                 #[cfg(unix)]
                 if let Some(decline) = self.dmabuf.as_ref().filter(|d| !d.load(std::sync::atomic::Ordering::Relaxed)) {
-                    match crate::dmabuf::export(raw.as_ptr(), decline) {
-                        Ok(export) => {
+                    #[cfg(target_os = "linux")]
+                    let exported = crate::dmabuf::export_timed_typed(raw.as_ptr(), decline);
+                    #[cfg(not(target_os = "linux"))]
+                    let exported = crate::dmabuf::export(raw.as_ptr(), decline)
+                        .map(|e| (e, std::time::Instant::now()))
+                        .map_err(crate::dmabuf::ExportError::Export);
+                    match exported {
+                        Ok((export, synced_at)) => {
+                            *synced = Some(synced_at);
                             frame.dmabuf = Some(Box::new(export));
                             return Received::Frame(frame);
                         }
-                        Err(error) => {
+                        Err(crate::dmabuf::ExportError::DecodeError(error)) => {
+                            eprintln!("nightjar: VAAPI surface decode error ({error}); requesting recovery");
+                            av_frame_unref(raw.as_ptr());
+                            self.spare = Some(frame);
+                            return Received::Error;
+                        }
+                        Err(crate::dmabuf::ExportError::Export(error)) => {
                             eprintln!("nightjar: VAAPI pictures cannot be exported as DMA-BUFs ({error}); mapping them to memory instead");
                             decline.store(true, std::sync::atomic::Ordering::Relaxed);
                         }
@@ -455,15 +567,22 @@ impl VideoDecoder {
                     let Some(mapped_raw) = mapped.raw else {
                         return Received::Error;
                     };
-                    match map.map(raw.as_ptr(), mapped_raw.as_ptr()) {
-                        Ok(()) => {
+                    match map.map_typed(raw.as_ptr(), mapped_raw.as_ptr()) {
+                        Ok(synced_at) => {
+                            *synced = synced_at;
                             // The mapped picture holds the surface; the decoded frame is empty
                             // again for the next `receive`.
                             av_frame_unref(raw.as_ptr());
                             self.spare = Some(frame);
                             return Received::Frame(mapped);
                         }
-                        Err(why) => {
+                        Err(crate::vulkan_video::VaapiMapError::DecodeError(why)) => {
+                            eprintln!("nightjar: VAAPI surface decode error ({why}); requesting recovery");
+                            av_frame_unref(raw.as_ptr());
+                            self.spare = Some(frame);
+                            return Received::Error;
+                        }
+                        Err(crate::vulkan_video::VaapiMapError::Fallback(why)) => {
                             eprintln!("nightjar: VAAPI pictures go through memory to the GPU renderer from now on: {why}");
                             self.vulkan_map = None;
                         }
@@ -563,14 +682,26 @@ pub(super) fn copy_or_drop_map<M>(map: &mut Option<M>, fallback: &mut Option<Str
 }
 
 /// Times a `receive` that `started` and got `received`, FFmpeg handing over its picture at
-/// `decoded`: a picture adds FFmpeg's receive and the hand-off, a poll that finds none (EAGAIN)
-/// adds nothing to the next picture, and a failed receive or hand-off drops the picture's stages.
+/// `decoded` and any synchronous GPU-decode wait (`vaSyncSurface`) finishing at `synced`:
+/// a picture adds FFmpeg's receive, GPU sync wait, and the remaining hand-off; a poll that finds
+/// none (EAGAIN) adds nothing to the next picture, and a failed receive or hand-off drops it.
 #[cfg(target_os = "linux")]
-pub(super) fn time_receive(stages: &mut Stages<3>, received: &Received, started: std::time::Instant, decoded: Option<std::time::Instant>) {
+pub(super) fn time_receive(
+    stages: &mut Stages<4>,
+    received: &Received,
+    started: std::time::Instant,
+    decoded: Option<std::time::Instant>,
+    synced: Option<std::time::Instant>,
+) {
     match (received, decoded) {
         (Received::Frame(_), Some(at)) => {
             stages.add_between(1, started, at);
-            stages.add(2, at);
+            if let Some(sync_at) = synced {
+                stages.add_between(2, at, sync_at);
+                stages.add(3, sync_at);
+            } else {
+                stages.add(3, at);
+            }
             stages.commit();
         }
         (Received::None, _) => {}
@@ -580,6 +711,6 @@ pub(super) fn time_receive(stages: &mut Stages<3>, received: &Received, started:
 
 /// The decode stages' summary once they cover a stream's worth of pictures, not a probe's.
 #[cfg(target_os = "linux")]
-pub(super) fn stage_summary(stages: &Stages<3>) -> Option<String> {
+pub(super) fn stage_summary(stages: &Stages<4>) -> Option<String> {
     (stages.frames() >= crate::stream::stage_times::SUMMARY_FRAMES).then(|| stages.summary()).flatten()
 }

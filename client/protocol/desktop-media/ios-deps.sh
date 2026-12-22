@@ -1,35 +1,44 @@
 #!/usr/bin/env bash
-# Build static native media libraries (SDL3, Opus, dav1d, decode-only FFmpeg) for iOS/iPadOS
-# (device `iphoneos` or simulator `iphonesimulator`). Prints `NIGHTJAR_IOS_PREFIX=<prefix>` on stdout.
+# Build static native media libraries (SDL3, Opus, libde265, dav1d, decode-only FFmpeg) for iOS/iPadOS
+# (device `iphoneos` or simulator `iphonesimulator`) or tvOS (`appletvos` or `appletvsimulator`).
+# Prints `NIGHTJAR_IOS_PREFIX=<prefix>` on stdout.
 set -euo pipefail
-cache=${1:?usage: ios-deps.sh <absolute build cache> [iphoneos|iphonesimulator] [arm64|x86_64]}
+cache=${1:?usage: ios-deps.sh <absolute build cache> [iphoneos|iphonesimulator|appletvos|appletvsimulator] [arm64|x86_64]}
 sdk=${2:-iphoneos}
 arch=${3:-arm64}
-export IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-16.0}
 
 case "$sdk" in
-  iphoneos)
+  iphoneos | iphonesimulator)
+    export IPHONEOS_DEPLOYMENT_TARGET=${IPHONEOS_DEPLOYMENT_TARGET:-16.0}
+    deploy=$IPHONEOS_DEPLOYMENT_TARGET
     cmake_sys=iOS
-    min_flag="-miphoneos-version-min=$IPHONEOS_DEPLOYMENT_TARGET"
     ;;
-  iphonesimulator)
-    cmake_sys=iOS
-    min_flag="-mios-simulator-version-min=$IPHONEOS_DEPLOYMENT_TARGET"
+  appletvos | appletvsimulator)
+    export TVOS_DEPLOYMENT_TARGET=${TVOS_DEPLOYMENT_TARGET:-17.0}
+    deploy=$TVOS_DEPLOYMENT_TARGET
+    cmake_sys=tvOS
     ;;
   *)
-    echo "Unsupported iOS SDK: $sdk (expected iphoneos or iphonesimulator)" >&2
+    echo "Unsupported Apple SDK: $sdk (expected iphoneos, iphonesimulator, appletvos or appletvsimulator)" >&2
     exit 1
     ;;
+esac
+case "$sdk" in
+  iphoneos) min_flag="-miphoneos-version-min=$deploy" ;;
+  iphonesimulator) min_flag="-mios-simulator-version-min=$deploy" ;;
+  appletvos) min_flag="-mtvos-version-min=$deploy" ;;
+  appletvsimulator) min_flag="-mtvos-simulator-version-min=$deploy" ;;
 esac
 
 case "$arch" in
   arm64) cpu=aarch64 ;;
   x86_64) cpu=x86_64 ;;
-  *) echo "Unsupported iOS architecture: $arch" >&2; exit 1 ;;
+  *) echo "Unsupported Apple architecture: $arch" >&2; exit 1 ;;
 esac
 
 sysroot=$(xcrun --sdk "$sdk" --show-sdk-path)
 clang_bin=$(xcrun --sdk "$sdk" --find clang)
+clangxx_bin=$(xcrun --sdk "$sdk" --find clang++)
 ar_bin=$(xcrun --sdk "$sdk" --find ar)
 ranlib_bin=$(xcrun --sdk "$sdk" --find ranlib)
 strip_bin=$(xcrun --sdk "$sdk" --find strip)
@@ -37,8 +46,14 @@ strip_bin=$(xcrun --sdk "$sdk" --find strip)
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ffmpeg_patches=("$here"/ffmpeg-patches/macos/*.patch)
 sdl_patches=("$here"/../vendor/sdl3-src/patches/metal-command-queue.patch)
+if [[ "$cmake_sys" == iOS ]]; then
+  sdl_patches+=(
+    "$here"/../vendor/sdl3-src/patches/metal-highlight-shoulder.patch
+    "$here"/../vendor/sdl3-src/patches/metal-sharp-downscale.patch
+  )
+fi
 stamp=$(cat "$0" "${ffmpeg_patches[@]}" "${sdl_patches[@]}" | shasum -a 256 | cut -c1-12)
-work="$cache/$sdk-$arch-$IPHONEOS_DEPLOYMENT_TARGET-$stamp"
+work="$cache/$sdk-$arch-$deploy-$stamp"
 prefix="$work/prefix"
 if [[ -f "$prefix/.complete" ]]; then
   echo "NIGHTJAR_IOS_PREFIX=$prefix"
@@ -46,8 +61,12 @@ if [[ -f "$prefix/.complete" ]]; then
 fi
 
 jobs=${JOBS:-$(getconf _NPROCESSORS_ONLN)}
-for tool in cmake meson ninja pkg-config xcrun; do
-  command -v "$tool" >/dev/null || { echo "$tool is required to build Nightjar for iOS" >&2; exit 1; }
+build_tools=(cmake meson ninja pkg-config xcrun)
+if [[ "$cmake_sys" == iOS ]]; then
+  build_tools+=(xxd)
+fi
+for tool in "${build_tools[@]}"; do
+  command -v "$tool" >/dev/null || { echo "$tool is required to build Nightjar for $sdk" >&2; exit 1; }
 done
 mkdir -p "$cache/downloads" "$work" "$prefix"
 
@@ -69,6 +88,11 @@ for change in "${sdl_patches[@]}"; do
   patch -d "$work/SDL" -p1 -f <"$change" >&2
   echo "ios-deps: SDL patch applied: ${change##*/}" >&2
 done
+if [[ "$cmake_sys" == iOS ]]; then
+  # metal-highlight-shoulder.patch, metal-sharp-downscale.patch: the patched shaders as text, for the renderer to compile on iPhone Duo.
+  (cd "$work/SDL/src/render/metal" && cp SDL_shaders_metal.metal sdl_shaders_source && xxd -i sdl_shaders_source |
+    sed 's/^unsigned /static const unsigned /' > SDL_shaders_metal_source.h && rm sdl_shaders_source)
+fi
 fetch ffmpeg https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz 8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e
 for change in "${ffmpeg_patches[@]}"; do
   patch -d "$work/ffmpeg" -p1 -f <"$change" >&2
@@ -76,6 +100,8 @@ for change in "${ffmpeg_patches[@]}"; do
 done
 fetch opus https://ftp.osuosl.org/pub/xiph/releases/opus/opus-1.6.1.tar.gz 6ffcb593207be92584df15b32466ed64bbec99109f007c82205f0194572411a1
 fetch dav1d https://code.videolan.org/videolan/dav1d/-/archive/1.5.4/dav1d-1.5.4.tar.bz2 2abfb0c89212e6e4733a54e0ae509ec00a5b845a6360946f918806e14aedb011
+# libde265: the HEVC software floor (media/sw_hevc.rs), built static into the prefix as dav1d is.
+fetch de265 https://github.com/strukturag/libde265/releases/download/v1.1.3/libde265-1.1.3.tar.gz 554228bd17788c99a7e63b37ab5634722190e6e2bf60c1dcb01cef328e133905
 
 common_cflags="-arch $arch -isysroot $sysroot $min_flag -ffile-prefix-map=$work=/nightjar-media"
 
@@ -88,7 +114,7 @@ cmake_library() {
     -DCMAKE_SYSTEM_NAME="$cmake_sys" \
     -DCMAKE_OSX_SYSROOT="$sysroot" \
     -DCMAKE_OSX_ARCHITECTURES="$arch" \
-    -DCMAKE_OSX_DEPLOYMENT_TARGET="$IPHONEOS_DEPLOYMENT_TARGET" \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$deploy" \
     -DCMAKE_C_COMPILER="$clang_bin" \
     -DCMAKE_C_FLAGS="$common_cflags" \
     -DCMAKE_OBJC_FLAGS="$common_cflags" \
@@ -107,6 +133,12 @@ cmake_library SDL \
 
 cmake_library opus \
   -DBUILD_SHARED_LIBS=OFF -DOPUS_BUILD_PROGRAMS=OFF -DOPUS_BUILD_TESTING=OFF
+
+# Use the SDK's C++ driver so CMake links libc++ for C++ targets. In libde265 1.1.3
+# ENABLE_DECODER controls the dec265 command alone. The de265 library is always built.
+cmake_library de265 \
+  -DCMAKE_CXX_COMPILER="$clangxx_bin" -DCMAKE_CXX_FLAGS="$common_cflags" \
+  -DBUILD_SHARED_LIBS=OFF -DENABLE_SDL=OFF -DENABLE_DECODER=OFF -DENABLE_ENCODER=OFF -DENABLE_SHERLOCK265=OFF
 
 cat > "$work/ios.ini" <<EOF
 [binaries]
@@ -167,11 +199,12 @@ mkdir -p "$work/ffmpeg-build"
   make install
 )
 
-mkdir -p "$prefix/licenses"/{SDL,FFmpeg,Opus,dav1d}
+mkdir -p "$prefix/licenses"/{SDL,FFmpeg,Opus,dav1d,libde265}
 cp "$work/SDL/LICENSE.txt" "$prefix/licenses/SDL/"
 cp "$work/ffmpeg/COPYING.LGPLv2.1" "$work/ffmpeg/LICENSE.md" "$prefix/licenses/FFmpeg/"
 cp "${ffmpeg_patches[@]}" "$prefix/licenses/FFmpeg/"
 cp "$work/opus/COPYING" "$prefix/licenses/Opus/"
 cp "$work/dav1d/COPYING" "$prefix/licenses/dav1d/"
+cp "$work/de265/COPYING" "$prefix/licenses/libde265/"
 touch "$prefix/.complete"
 echo "NIGHTJAR_IOS_PREFIX=$prefix"

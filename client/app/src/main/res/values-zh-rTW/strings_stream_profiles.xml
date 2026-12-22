@@ -28,7 +28,6 @@
     <string name="profiles_copy_name">%1$s 副本</string>
     <string name="profiles_delete_title">要刪除 %1$s 嗎？</string>
     <string name="profiles_delete_message">使用這個設定檔的串流會改用主要設定。這項操作無法復原。</string>
-    <string name="profiles_deleted">已刪除設定檔</string>
     <string name="profiles_in_use">使用中的設定檔</string>
     <string name="profiles_none">無 (主要設定)</string>
     <string name="profiles_main_settings">主要設定</string>
@@ -83,12 +82,10 @@
     <string name="layers_saved_context">儲存後，變更會套用到下一次串流。</string>
     <string name="layers_unsaved_context">尚未儲存的變更</string>
     <string name="layers_unsaved_message">你對這些串流設定所做的變更尚未儲存。</string>
-    <string name="layers_reset">清除所有值</string>
     <string name="layers_reset_message">所有值都會改回「未設定」。儲存後才會套用。</string>
     <string name="layers_status_empty">這裡沒有設定任何值：所有值都取自下層設定。</string>
     <string name="layers_status_custom">將所有值改回「未設定」。</string>
     <string name="layers_footer">離開前請儲存。變更會套用到下一次串流，絕不會套用到已在進行的串流。</string>
-    <string name="layers_not_set_value">未設定 (%1$s)</string>
     <string name="layers_value_from">%1$s · %2$s</string>
     <string name="layers_from_main">來自主要設定</string>
     <string name="layers_from_profile">來自設定檔 %1$s</string>

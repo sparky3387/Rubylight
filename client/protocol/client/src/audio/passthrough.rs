@@ -39,6 +39,26 @@ pub fn packet_ms(codec: u8, channels: u8, opus_ms: u32) -> u32 {
     }
 }
 
+/// The microseconds of audio in each packet the renderer gets: exact rounded duration from
+/// `pcm_format` (`frames_per_packet * 1_000_000 / rate_hz`) for Hi-Res PCM, or [`packet_ms`]
+/// converted to microseconds otherwise.
+pub fn packet_us(
+    codec: u8,
+    channels: u8,
+    opus_ms: u32,
+    pcm_format: Option<audio_ext::PcmFormat>,
+) -> u32 {
+    if codec == CODEC_PCM
+        && let Some(fmt) = pcm_format
+        && let Some(frames) = fmt.frames_per_packet(channels)
+    {
+        let rate = u64::from(fmt.rate_hz.max(1));
+        let us = (u64::from(frames as u32) * 1_000_000 + rate / 2) / rate;
+        return us.max(1) as u32;
+    }
+    packet_ms(codec, channels, opus_ms).saturating_mul(1000)
+}
+
 /// The codec's name for logs and the overlay.
 pub fn codec_name(codec: u8) -> &'static str {
     match codec {
@@ -427,5 +447,34 @@ mod tests {
         items.push(Some(vec![0, 3, 1, 0, 0x0B]));
         assert_eq!(feed(&mut assembler, &items), [Got::Lost]);
         assert_eq!(assembler.invalid, 2);
+    }
+
+    #[test]
+    fn packet_us_uses_true_hires_pcm_frame_duration() {
+        use rubylight_protocol::audio_ext::PcmFormat;
+        let fmt_176_24 = PcmFormat {
+            rate_hz: 176_400,
+            bits: 24,
+        };
+        assert_eq!(packet_us(CODEC_PCM, 2, 5, Some(fmt_176_24)), 1134);
+        assert_eq!(packet_us(CODEC_PCM, 6, 5, Some(fmt_176_24)), 374);
+
+        let fmt_44_16 = PcmFormat {
+            rate_hz: 44_100,
+            bits: 16,
+        };
+        assert_eq!(packet_us(CODEC_PCM, 2, 5, Some(fmt_44_16)), 6803);
+
+        let fmt_96_24 = PcmFormat {
+            rate_hz: 96_000,
+            bits: 24,
+        };
+        assert_eq!(packet_us(CODEC_PCM, 12, 5, Some(fmt_96_24)), 344);
+
+        // Legacy 48 kHz PCM and other codecs match `packet_ms * 1000`.
+        assert_eq!(packet_us(CODEC_PCM, 2, 5, None), 5000);
+        assert_eq!(packet_us(CODEC_PCM, 6, 5, None), 2000);
+        assert_eq!(packet_us(CODEC_OPUS, 2, 10, None), 10_000);
+        assert_eq!(packet_us(CODEC_AC3, 6, 5, None), 32_000);
     }
 }

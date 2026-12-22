@@ -16,13 +16,13 @@
     <string name="startup_app_minimized">The app is minimized. Restore it on the PC, or quit the session and start it again.</string>
     <string name="startup_quit_failed">Could not quit the previous session. End it on the PC and try again.</string>
     <string name="startup_launch_failed">Could not start the app. Check that it opens on the PC, then try again.</string>
-    <string name="applist_permission_required">This device cannot list apps. Allow application listing for this device in the PC’s web UI. The library refreshes automatically.</string>
-    <string name="applist_load_failed">Could not load the PC’s apps. Check its streaming app and this device’s application-list permission in the PC’s settings or web UI. Retrying automatically.</string>
+    <string name="applist_permission_required">In the PC’s streaming app, allow this device to list apps, then refresh here.</string>
+    <string name="applist_load_failed">Couldn’t load the library. Check the PC’s streaming app and connection, then try again.</string>
     <string name="host_profile_unsaved_title">Save stream settings?</string>
     <string name="host_profile_unsaved_message">Your changes to this PC’s stream settings have not been saved. A display mode confirmed in its own dialog is saved separately.</string>
     <string name="host_profile_discard">Discard changes</string>
     <string name="preset_replace_settings">This replaces resolution, frame rate, bitrate, frame pacing, upscaling, VRR and performance settings with this preset’s values. Codec and HDR choices stay as they are.</string>
-    <string name="pair_otp_incorrect_pin">PIN rejected. Generate a new one-time PIN in the PC’s web UI and check the passphrase.</string>
+    <string name="pair_otp_incorrect_pin">PIN rejected. Get a new one-time PIN from this PC, then enter it with the matching passphrase.</string>
     <string name="pc_accessibility_actions">PC actions</string>
     <string name="app_details">Name: %1$s\nHDR supported: %2$s\nApp ID: %3$d</string>
     <string name="app_hdr_unknown">Unknown</string>

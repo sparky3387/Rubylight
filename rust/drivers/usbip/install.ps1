@@ -19,7 +19,14 @@ try {
     if (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
         throw 'Administrator privileges are required to install USB audio and haptics.'
     }
-    $code = Install-UsbIpTransport $installer (Join-Path $env:TEMP 'Rubylight-usbip-install.log') -Repair:$Repair
+    $logDir = if ($env:ProgramData) {
+        Join-Path $env:ProgramData 'Butterpollo\config\logs'
+    } else {
+        $env:TEMP
+    }
+    [void][IO.Directory]::CreateDirectory($logDir)
+    $logFile = Join-Path $logDir ("Rubylight-usbip-install-$PID-$([guid]::NewGuid().ToString('N')).log")
+    $code = Install-UsbIpTransport $installer $logFile -Repair:$Repair
     exit $code
 } catch {
     Write-Output "USBIP_DRIVER_WARNING: $($_.Exception.Message)"

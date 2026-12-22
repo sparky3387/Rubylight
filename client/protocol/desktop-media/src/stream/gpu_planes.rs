@@ -15,21 +15,31 @@
 //! releases it as soon as the copy is queued with its reuse signal, as before. Or else the sets
 //! are CPU buffers the decoder reads the planes back into, which the presenter uploads while it
 //! holds the `Lease`, and dropping the lease frees the set.
+//!
+//! The optional Metal decoder writes SDL textures on the renderer's queue. The presenter
+//! holds the current lease for redraws and flushes before handing the set back to SDL for reuse.
 
-#![cfg_attr(target_os = "macos", allow(dead_code, reason = "the Vulkan PyroWave SDK uses these leases on Linux"))]
+#![cfg_attr(
+    target_os = "macos",
+    allow(
+        dead_code,
+        reason = "the Vulkan PyroWave SDK uses these leases on Linux"
+    )
+)]
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(windows)]
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 #[cfg(windows)]
 use windows::Win32::Graphics::Direct3D11::{ID3D11Fence, ID3D11Texture2D};
 
 use super::pyrowave_sdk::GpuDecoder;
+// Linux and macOS share the Unix PyroWave SDK types for decoded planes.
 #[cfg(unix)]
-use super::pyrowave_sdk::{zero_copy::SharedImages, GpuConfig};
+use super::pyrowave_sdk::{GpuConfig, zero_copy::SharedImages};
 
 /// Which sets are free, and the reuse-fence value a decode into each must wait for (0: none).
 /// Sets come back in the order they were freed, so the one waited for longest is reused first.
@@ -40,7 +50,10 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(sets: usize) -> Self {
-        Self { free: (0..sets).collect(), after: vec![0; sets] }
+        Self {
+            free: (0..sets).collect(),
+            after: vec![0; sets],
+        }
     }
 
     pub fn acquire(&mut self) -> Option<(usize, u64)> {
@@ -51,7 +64,9 @@ impl Pool {
     /// Frees `set`; `after` is the value signalled once the last draw that read it has run.
     pub fn release(&mut self, set: usize, after: Option<u64>) {
         debug_assert!(!self.free.contains(&set), "plane set {set} freed twice");
-        if let Some(value) = after { self.after[set] = self.after[set].max(value); }
+        if let Some(value) = after {
+            self.after[set] = self.after[set].max(value);
+        }
         self.free.push_back(set);
     }
 
@@ -76,7 +91,9 @@ pub struct Planes {
 impl Planes {
     pub fn new(gpu: &GpuDecoder) -> Arc<Self> {
         Arc::new(Self {
-            sets: (0..gpu.slot_count()).map(|set| gpu.planes(set).clone()).collect(),
+            sets: (0..gpu.slot_count())
+                .map(|set| gpu.planes(set).clone())
+                .collect(),
             decode_fence: gpu.fence().clone(),
             reuse_fence: gpu.reuse_fence().clone(),
             pool: Mutex::new(Pool::new(gpu.slot_count())),
@@ -102,7 +119,14 @@ impl Planes {
     /// is held by a picture.
     pub fn acquire(self: &Arc<Self>) -> Option<(Lease, u64)> {
         let (set, after) = self.pool().acquire()?;
-        Some((Lease { planes: self.clone(), set, freed: AtomicBool::new(false) }, after))
+        Some((
+            Lease {
+                planes: self.clone(),
+                set,
+                freed: AtomicBool::new(false),
+            },
+            after,
+        ))
     }
 
     /// The next value for the presenter to signal on the reuse fence (only grows).
@@ -154,26 +178,35 @@ impl Lease {
     /// Gives the set back after the presenter queued a `Signal` of `value` on the reuse fence
     /// behind its last draw from it: the next decode into the set waits for that value.
     pub fn release_after(&self, value: u64) {
-        if !self.freed.swap(true, Ordering::AcqRel) { self.planes.pool().release(self.set, Some(value)); }
+        if !self.freed.swap(true, Ordering::AcqRel) {
+            self.planes.pool().release(self.set, Some(value));
+        }
     }
 
     /// Moves the set into a lease of the caller's, for a presenter that draws it at present time
     /// and for as long as the picture stays on screen: this lease no longer frees it. None if it
     /// was given back already.
     pub fn hand_over(&self) -> Option<Lease> {
-        (!self.freed.swap(true, Ordering::AcqRel)).then(|| Lease { planes: self.planes.clone(), set: self.set, freed: AtomicBool::new(false) })
+        (!self.freed.swap(true, Ordering::AcqRel)).then(|| Lease {
+            planes: self.planes.clone(),
+            set: self.set,
+            freed: AtomicBool::new(false),
+        })
     }
 }
 
 #[cfg(windows)]
 impl Drop for Lease {
     fn drop(&mut self) {
-        if !self.freed.swap(true, Ordering::AcqRel) { self.planes.pool().release(self.set, None); }
+        if !self.freed.swap(true, Ordering::AcqRel) {
+            self.planes.pool().release(self.set, None);
+        }
     }
 }
 
 /// The decoder's output sets, shared by the decoder thread (which fills a set it holds a `Lease`
 /// on) and the presenter (which reads it while it holds the picture).
+// Linux and macOS (unix): native GPU textures or CPU readback plane buffers.
 #[cfg(unix)]
 pub struct Planes {
     config: GpuConfig,
@@ -181,23 +214,56 @@ pub struct Planes {
     pool: Mutex<Pool>,
 }
 
+// Linux and macOS (unix): backing storage for Unix PyroWave decoded plane sets.
 #[cfg(unix)]
 enum Store {
+    #[cfg(pyrowave_metal)]
+    Metal(Arc<super::pyrowave_sdk::metal::Textures>),
     /// One CPU buffer per plane, which the decoder reads the planes back into.
     Buffers(Vec<Mutex<[Vec<u8>; 3]>>),
     /// The decoder's images on the renderer's device.
     Images(Arc<SharedImages>),
 }
 
+// Linux and macOS (unix): plane pool constructor and accessors for the Unix PyroWave SDK.
 #[cfg(unix)]
 impl Planes {
     pub fn new(gpu: &GpuDecoder) -> Arc<Self> {
         let config = gpu.config();
         let store = match gpu.images() {
             Some(images) => Store::Images(images.clone()),
-            None => Store::Buffers((0..gpu.slot_count()).map(|_| Mutex::new([0, 1, 2].map(|plane| vec![0; config.plane_bytes(plane)]))).collect()),
+            None => Store::Buffers(
+                (0..gpu.slot_count())
+                    .map(|_| Mutex::new([0, 1, 2].map(|plane| vec![0; config.plane_bytes(plane)])))
+                    .collect(),
+            ),
         };
-        Arc::new(Self { config, store, pool: Mutex::new(Pool::new(gpu.slot_count())) })
+        Arc::new(Self {
+            config,
+            store,
+            pool: Mutex::new(Pool::new(gpu.slot_count())),
+        })
+    }
+
+    #[cfg(pyrowave_metal)]
+    pub fn metal(
+        config: GpuConfig,
+        textures: Arc<super::pyrowave_sdk::metal::Textures>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            config,
+            store: Store::Metal(textures),
+            pool: Mutex::new(Pool::new(config.slots)),
+        })
+    }
+
+    #[cfg(pyrowave_metal)]
+    pub fn metal_textures(&self) -> Option<&super::pyrowave_sdk::metal::Textures> {
+        if let Store::Metal(textures) = &self.store {
+            Some(textures)
+        } else {
+            None
+        }
     }
 
     pub fn config(&self) -> GpuConfig {
@@ -208,7 +274,7 @@ impl Planes {
     pub fn images(&self) -> Option<&Arc<SharedImages>> {
         match &self.store {
             Store::Images(images) => Some(images),
-            Store::Buffers(_) => None,
+            _ => None,
         }
     }
 
@@ -225,11 +291,19 @@ impl Planes {
     /// buffers), or None when every set is held by a picture.
     pub fn acquire(self: &Arc<Self>) -> Option<(Lease, u64)> {
         let (set, after) = self.pool().acquire()?;
-        Some((Lease { planes: self.clone(), set, freed: AtomicBool::new(false) }, after))
+        Some((
+            Lease {
+                planes: self.clone(),
+                set,
+                freed: AtomicBool::new(false),
+            },
+            after,
+        ))
     }
 }
 
 /// One plane set held by a picture.
+// Linux and macOS (unix): lease guarding one decoded PyroWave plane set until released or dropped.
 #[cfg(unix)]
 pub struct Lease {
     planes: Arc<Planes>,
@@ -237,6 +311,7 @@ pub struct Lease {
     freed: AtomicBool,
 }
 
+// Linux and macOS (unix): plane buffer access and release/handover helpers for Unix PyroWave leases.
 #[cfg(unix)]
 impl Lease {
     pub fn set(&self) -> usize {
@@ -251,31 +326,42 @@ impl Lease {
     /// or returns None if the set is images on the GPU.
     pub fn with_buffers<R>(&self, f: impl FnOnce(&mut [Vec<u8>; 3]) -> R) -> Option<R> {
         match &self.planes.store {
-            Store::Buffers(sets) => Some(f(&mut sets[self.set].lock().unwrap_or_else(|e| e.into_inner()))),
-            Store::Images(_) => None,
+            Store::Buffers(sets) => Some(f(&mut sets[self.set]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()))),
+            _ => None,
         }
     }
 
     /// Gives the set back (dropping the lease does the same).
     pub fn release(&self) {
-        if !self.freed.swap(true, Ordering::AcqRel) { self.planes.pool().release(self.set, None); }
+        if !self.freed.swap(true, Ordering::AcqRel) {
+            self.planes.pool().release(self.set, None);
+        }
     }
 
     /// Gives the set back after the presenter signalled `value` on the reuse timeline behind its
     /// last read of it (its copy, or the last draw that sampled it): the next decode into the set
     /// waits for that value.
     pub fn release_after(&self, value: u64) {
-        if !self.freed.swap(true, Ordering::AcqRel) { self.planes.pool().release(self.set, Some(value)); }
+        if !self.freed.swap(true, Ordering::AcqRel) {
+            self.planes.pool().release(self.set, Some(value));
+        }
     }
 
     /// Moves the set into a lease of the caller's, for a presenter that reads it in place after
     /// the picture is gone (`Handover`): this lease no longer frees it. None if it was given back
     /// already.
     pub fn hand_over(&self) -> Option<Lease> {
-        (!self.freed.swap(true, Ordering::AcqRel)).then(|| Lease { planes: self.planes.clone(), set: self.set, freed: AtomicBool::new(false) })
+        (!self.freed.swap(true, Ordering::AcqRel)).then(|| Lease {
+            planes: self.planes.clone(),
+            set: self.set,
+            freed: AtomicBool::new(false),
+        })
     }
 }
 
+// Linux and macOS (unix): dropping an unreleased lease returns its plane set to the pool.
 #[cfg(unix)]
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -283,6 +369,7 @@ impl Drop for Lease {
     }
 }
 
+// Linux and macOS (unix): HeldSet implementation used by Linux zero-copy handover.
 #[cfg(unix)]
 impl HeldSet for Lease {
     fn set(&self) -> usize {
@@ -301,6 +388,7 @@ impl HeldSet for Lease {
 
 /// A plane set the presenter holds while it samples it in place (Linux): it goes back to the
 /// decoder only with a reuse value signalled behind the draws that read it.
+// Non-Unix platforms (Windows) use D3D11 fences directly; keep Handover types compiled for tests.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub trait HeldSet {
     fn set(&self) -> usize;
@@ -311,6 +399,7 @@ pub trait HeldSet {
 }
 
 /// The GPU work around a set the presenter samples in place (`zero_copy::SharedImages`).
+// Non-Unix platforms (Windows) use D3D11 fences directly; keep SetGpu compiled for tests.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub trait SetGpu {
     /// Submits what the renderer has queued, so every draw recorded so far is ahead of what
@@ -325,6 +414,7 @@ pub trait SetGpu {
 
 /// The set the shown picture's planes are in, held from the picture that brought it until the
 /// next one replaces it or the presenter stops; then given back behind the last draw of it.
+// Non-Unix platforms (Windows) use D3D11 fences directly; keep Handover compiled for tests.
 #[cfg_attr(not(unix), allow(dead_code))]
 pub struct Handover<L: HeldSet> {
     held: Option<L>,
@@ -334,10 +424,14 @@ pub struct Handover<L: HeldSet> {
 
 impl<L: HeldSet> Default for Handover<L> {
     fn default() -> Self {
-        Self { held: None, said: false }
+        Self {
+            held: None,
+            said: false,
+        }
     }
 }
 
+// Non-Unix platforms (Windows) use D3D11 fences directly; keep Handover methods compiled for tests.
 #[cfg_attr(not(unix), allow(dead_code))]
 impl<L: HeldSet> Handover<L> {
     /// The set held, if any.
@@ -369,7 +463,9 @@ impl<L: HeldSet> Handover<L> {
             Ok(after) => old.give_back(after),
             Err(error) => {
                 if !std::mem::replace(&mut self.said, true) {
-                    eprintln!("nightjar: PyroWave plane set {set} cannot go back to the decoder ({error}); it stays out of use");
+                    eprintln!(
+                        "nightjar: PyroWave plane set {set} cannot go back to the decoder ({error}); it stays out of use"
+                    );
                 }
                 old.abandon();
             }

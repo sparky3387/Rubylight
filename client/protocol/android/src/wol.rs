@@ -8,9 +8,9 @@ use jni::JNIEnv;
 use jni::objects::{JClass, JString};
 use jni::sys::{JNI_FALSE, JNI_TRUE, jboolean, jbyteArray, jint, jintArray, jlong, jstring};
 use nightjar_core::wol::{
-    Links, Plan, WakeHost, WakeLaunch, WakeStep, WakeTargetEntry, WakeTargetsPollState,
-    WakeTargetsStore, build_plan_sockets, magic_packet, parse_ipv4_literal, parse_macs, plan,
-    ports, resolve_endpoint_literal, send_udp,
+    Links, PreparedWake, WakeHost, WakeLaunch, WakeStep, WakeTargetEntry, WakeTargetsPollState,
+    WakeTargetsStore, build_plan_sockets, magic_packet, parse_ipv4_literal, parse_macs, ports,
+    prepare, resolve_endpoint_literal,
 };
 use serde::{Deserialize, Serialize};
 
@@ -102,7 +102,7 @@ fn dest_to_json(addr: &SocketAddr) -> SocketDestJson {
     }
 }
 
-fn build_plan_from_request(req: &WolPlanRequest) -> Result<Plan, String> {
+fn prepare_request(req: &WolPlanRequest) -> Result<PreparedWake, String> {
     let mut links = Links::default();
     for b in &req.local_broadcasts {
         if let Ok(ip) = b.parse::<Ipv4Addr>() {
@@ -120,12 +120,17 @@ fn build_plan_from_request(req: &WolPlanRequest) -> Result<Plan, String> {
             .filter_map(|ep| resolve_endpoint_literal(&ep.addr, ep.port))
             .collect();
         let ports: Vec<u16> = if req.endpoints.is_empty() {
-            vec![if req.fallback_port == 0 { 47989 } else { req.fallback_port }]
+            vec![if req.fallback_port == 0 {
+                47989
+            } else {
+                req.fallback_port
+            }]
         } else {
             req.endpoints.iter().map(|e| e.port).collect()
         };
         let bcast_refs: Vec<&str> = req.wake_broadcasts.iter().map(String::as_str).collect();
         build_plan_sockets(&mac_refs, &resolved, &ports, &bcast_refs, &links)
+            .map(PreparedWake::from)
     } else {
         let endpoints: Vec<(String, u16)> = req
             .endpoints
@@ -150,7 +155,7 @@ fn build_plan_from_request(req: &WolPlanRequest) -> Result<Plan, String> {
                 req.fallback_port
             },
         };
-        plan(&host, &links)
+        prepare(&host, &links)
     }
 }
 
@@ -178,13 +183,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_wolP
 ) -> jintArray {
     let list = ports(http_port.clamp(0, u16::MAX as i32) as u16);
     let ints: Vec<jint> = list.into_iter().map(i32::from).collect();
-    let Ok(arr) = env.new_int_array(ints.len() as i32) else {
-        return std::ptr::null_mut();
-    };
-    if env.set_int_array_region(&arr, 0, &ints).is_err() {
-        return std::ptr::null_mut();
-    }
-    arr.into_raw()
+    crate::bridge::new_int_array(&env, &ints)
 }
 
 #[unsafe(no_mangle)]
@@ -227,7 +226,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_wolP
 ) -> jstring {
     let raw = jstr(&mut env, &request_json).unwrap_or_default();
     let reply = match serde_json::from_str::<WolPlanRequest>(&raw) {
-        Ok(req) => match build_plan_from_request(&req) {
+        Ok(req) => match prepare_request(&req).map(PreparedWake::resolve) {
             Ok(built) => {
                 let ok = PlanOkJson {
                     payloads_hex: built.payloads.iter().map(|p| hex_encode(p)).collect(),
@@ -251,13 +250,10 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_wolS
 ) -> jstring {
     let raw = jstr(&mut env, &request_json).unwrap_or_default();
     let err_msg = match serde_json::from_str::<WolPlanRequest>(&raw) {
-        Ok(req) => match build_plan_from_request(&req) {
-            Ok(built) => match send_udp(&built) {
-                Ok(()) => String::new(),
-                Err(err) => err,
-            },
-            Err(err) => err,
-        },
+        Ok(req) => prepare_request(&req)
+            .and_then(PreparedWake::send)
+            .err()
+            .unwrap_or_default(),
         Err(err) => err.to_string(),
     };
     new_jstring(&env, &err_msg)
@@ -510,9 +506,7 @@ pub extern "system" fn Java_com_limelight_nvstream_jni_NightjarDiscoveryJni_wake
         return JNI_FALSE;
     };
     let active = POLL_STATES
-        .with(handle, |state| {
-            state.is_active(&uuid, token.max(0) as u64)
-        })
+        .with(handle, |state| state.is_active(&uuid, token.max(0) as u64))
         .unwrap_or(false);
     if active { JNI_TRUE } else { JNI_FALSE }
 }
@@ -622,7 +616,7 @@ mod tests {
             use_pre_resolved: true,
             ..Default::default()
         };
-        let built = build_plan_from_request(&req).unwrap();
+        let built = prepare_request(&req).unwrap().resolve();
         let v6_1: Ipv6Addr = "fe80::1".parse().unwrap();
         let v6_2: Ipv6Addr = "fe80::2".parse().unwrap();
         assert!(built.destinations.iter().any(|d| matches!(

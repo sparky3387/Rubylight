@@ -20,13 +20,13 @@
     <string name="pin_pcs_empty">PC がまだ追加されていません。</string>
     <string name="pin_grace_title">再度確認するまでの時間</string>
     <string name="pin_grace_always">Nightjar を離れるたび</string>
-    <string name="pin_grace_minutes">%d 分</string>
+    <plurals name="pin_grace_minutes">
+        <item quantity="other">%d 分</item>
+    </plurals>
     <string name="pin_grace_hour">1 時間</string>
     <string name="pin_remove_title">PIN を削除しますか？</string>
     <string name="pin_remove_message">Nightjar は PIN を求めなくなります。</string>
     <string name="pin_footer">PIN を忘れた場合、リセットするには Android の設定で Nightjar のアプリデータを消去するしかありません。その場合、ペアリング済みの PC も削除されるため、再度ペアリングが必要です。</string>
-    <string name="pin_saved">PIN を保存しました</string>
-    <string name="pin_removed">PIN を削除しました</string>
     <string name="pin_title_app">Nightjar はロックされています</string>
     <string name="pin_title_enter">PIN を入力</string>
     <string name="pin_title_choose">PIN を選択</string>
@@ -50,4 +50,9 @@
     <string name="pin_dots_description">%2$d 桁中 %1$d 桁入力済み</string>
     <string name="pin_pcs_none_off">PC が選択されていないため、ロックをオフにしました。</string>
     <string name="pin_save_failed">PIN を保存できませんでした。もう一度お試しください。</string>
+    <string name="pin_hint">上と下で行を選び、左、決定、右でその行のキーを押します。</string>
+    <string name="pin_row_1">1 行目: 1, 2, 3</string>
+    <string name="pin_row_2">2 行目: 4, 5, 6</string>
+    <string name="pin_row_3">3 行目: 7, 8, 9</string>
+    <string name="pin_row_4">4 行目: 削除, 0, 確定</string>
 </resources>

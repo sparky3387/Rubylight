@@ -366,7 +366,7 @@ fn the_wireless_hint_sets_the_route_pace_only_when_no_controller_owns_the_stream
     };
     let needed = network_pacing::video_wire_rate_bps(&packetizer, 40_000, period, false);
     let wifi = network_pacing::rate_bps(0, 40_000, route.bps, true, needed);
-    assert_eq!(wifi, 80_000_000);
+    assert_eq!(wifi, 120_000_000);
     // No controller: the hint paces like a Wi-Fi host, without it 800 Mbps.
     for (settings, codec) in [
         ("wireless_adaptive_pacing=false", 1),
@@ -455,10 +455,11 @@ fn the_wireless_hint_sets_the_route_pace_only_when_no_controller_owns_the_stream
         800_000
     );
     known.roamed(peer.ip(), std::time::Instant::now());
+    assert!(!known.client_wireless());
     pace(&known, &owned_config, &packetizer, period, peer, route);
     assert_eq!(
         known.automatic_pacing.lock().unwrap().snapshot()["ceiling_kbps"],
-        160_000
+        800_000
     );
     // PyroWave is not owned by the controller unless it is opted in.
     let (pyrowave, _, _) = wireless_hint_stream(&fixture, "", 3, true);
@@ -505,7 +506,7 @@ fn the_first_picture_and_live_loss_use_the_same_pace_as_sending() {
     session.request_recovery_keyframe();
     // Queries while waiting for capture must not consume the decoder's
     // finite keyframe history or count a picture as sent.
-    session.keyframe_loss_bps(fast.bps, 108_000_000, 2, true);
+    session.keyframe_loss_bps(fast.bps, 162_000_000, 2, true);
     for _ in 0..100 {
         assert_eq!(
             preview_pace(&session, &config, &packetizer, period, peer, route).bps,
@@ -514,7 +515,7 @@ fn the_first_picture_and_live_loss_use_the_same_pace_as_sending() {
     }
     session.request_recovery_keyframe();
     let slow = preview_pace(&session, &config, &packetizer, period, peer, route);
-    assert_eq!(slow.bps, 108_000_000);
+    assert_eq!(slow.bps, 162_000_000);
     let cap = |bps| network_pacing::recovery_frame_cap(bps, 54_000, period, 20, 1392, false);
     assert!(cap(slow.bps) < cap(fast.bps));
     session.configure_remembered_keyframe_loss(true, true);
@@ -552,6 +553,25 @@ fn per_frame_packetizer_fec_swings_do_not_churn_adaptive_pacing_floor() {
         let next = pace(&session, &config, &packetizer, period, peer, route);
         assert_eq!(next.needed, baseline.needed, "fec={per_frame_fec}");
         assert_eq!(next.bps, baseline.bps, "fec={per_frame_fec}");
+        let recovery = recovery_pace_with(
+            &session,
+            PacingConfig::from_config(&config, false),
+            &packetizer,
+            period,
+            peer,
+            route,
+        );
+        assert_eq!(
+            recovery.needed,
+            network_pacing::video_wire_rate_bps_for(
+                &packetizer,
+                40_000,
+                period,
+                false,
+                session.config.fec_gf16,
+            ),
+            "recovery must use actual parity, fec={per_frame_fec}"
+        );
     }
 }
 
@@ -638,7 +658,7 @@ fn wired_auto_configures_loss_handoff_and_reports_adaptive_loss_reason() {
     );
     assert_eq!(
         pace(&session, &config, &packetizer, period, peer, route).bps,
-        80_000_000
+        120_000_000
     );
 
     // Sustained client-reported loss activates adaptive pacing and its recovery reason.
@@ -810,6 +830,331 @@ fn small_client_recv_buf_caps_wired_and_adaptive_pacing_while_large_buf_is_untou
                 800_000
             );
         }
+    }
+}
+
+/// A 40 Mbps conventional stream whose services see an internet play tunnel's inner
+/// loopback: `configure` must classify it from the tunnel, not from the loopback address.
+fn tunnelled_stream(
+    fixture: &crate::state::test_support::Fixture,
+    link_hint_mbps: u32,
+) -> std::sync::Arc<Session> {
+    tunnelled_stream_with_fec(fixture, link_hint_mbps, false)
+}
+
+fn tunnelled_stream_with_fec(
+    fixture: &crate::state::test_support::Fixture,
+    link_hint_mbps: u32,
+    fec_gf16: bool,
+) -> std::sync::Arc<Session> {
+    let mut launch = fixture.launch(fixture.client(0), Role::Stream);
+    launch.peer = "127.77.10.20".parse().unwrap();
+    let session = Session::new(
+        launch,
+        butterpollo_media_policy::rtsp::Negotiated {
+            codec: 1,
+            bitrate_kbps: 40_000,
+            pyrowave_client_link_mbps: link_hint_mbps,
+            fec_gf16,
+            ..Default::default()
+        },
+    );
+    session
+        .bitrate
+        .store(40_000, std::sync::atomic::Ordering::Release);
+    session
+}
+
+fn pacing_packetizer() -> VideoPacketizer {
+    VideoPacketizer {
+        sequence: 0,
+        iv_counter: 0,
+        frame: 1,
+        packet_size: 1392,
+        fec_percent: 20,
+        min_fec: 2,
+        key: Some([0; 16]),
+    }
+}
+
+/// Astra: a tunnelled conventional stream rides this PC's WAN whatever local NIC the
+/// client advertises. A 1 GbE or 2.5 GbE client link, followed by default, must not lift it
+/// to the wired 800 Mbps ceiling (or 2 Gbps), and the loss controller must not compete with
+/// adaptive pacing for the same stream.
+#[test]
+fn a_tunnelled_stream_keeps_the_wan_pace_over_a_fast_client_link() {
+    let fixture = crate::state::test_support::Fixture::new();
+    let packetizer = pacing_packetizer();
+    let period = Duration::from_secs_f64(1. / 60.);
+    let peer: SocketAddr = "127.77.10.20:47998".parse().unwrap();
+    let route = Link {
+        bps: 10_000_000_000,
+        wireless: false,
+        ..Default::default()
+    };
+    for hint in [0, 1000, 2500] {
+        let session = tunnelled_stream(&fixture, hint);
+        let config = Config::default();
+        let keyframe_loss = configure(&session, &config);
+        session.configure_keyframe_loss(keyframe_loss);
+        // Adaptive pacing owns the tunnelled stream; the loss latch does not compete.
+        assert!(session.automatic_pacing_enabled(), "hint {hint}");
+        assert!(!keyframe_loss, "hint {hint}");
+        let pace = pace(&session, &config, &packetizer, period, peer, route);
+        // Seeded at twice the encoder bitrate, held under the unmeasured-link Wi-Fi rate
+        // (3x the bitrate), never the wired 800 Mbps to 2 Gbps ceiling.
+        assert_eq!(pace.bps, 80_000_000, "hint {hint}");
+        assert_eq!(
+            pace.needed,
+            network_pacing::video_wire_rate_bps_with_extra(
+                &packetizer,
+                40_000,
+                period,
+                false,
+                session.config.fec_gf16,
+                crate::video_send::TUNNEL_OVERHEAD,
+            )
+        );
+        assert_eq!(pace.safe, 120_000_000, "hint {hint}");
+        assert_eq!(
+            preview_pace(&session, &config, &packetizer, period, peer, route).bps,
+            pace.bps,
+            "hint {hint}"
+        );
+        assert_eq!(
+            session.automatic_pacing.lock().unwrap().snapshot()["ceiling_kbps"],
+            120_000,
+            "hint {hint}"
+        );
+        // An IDR or repair frame stays under the same WAN ceiling.
+        assert_eq!(
+            recovery_pace_with(
+                &session,
+                PacingConfig::from_config(&config, false),
+                &packetizer,
+                period,
+                peer,
+                route
+            )
+            .bps,
+            80_000_000,
+            "hint {hint}"
+        );
+    }
+}
+
+/// The same fast client link on a LAN stream keeps following it (2 Gbps on a 10 GbE host,
+/// 800 Mbps on a 1 GbE host): only the tunnelled WAN classification changes pacing.
+#[test]
+fn a_lan_stream_still_follows_a_fast_client_link() {
+    let fixture = crate::state::test_support::Fixture::new();
+    let packetizer = pacing_packetizer();
+    let period = Duration::from_secs_f64(1. / 60.);
+    let config = Config::default();
+    for (hint, host, expected) in [
+        (2500, 10_000_000_000, 2_000_000_000),
+        (2500, 1_000_000_000, 800_000_000),
+        (0, 1_000_000_000, 800_000_000),
+    ] {
+        let session = Session::new(
+            fixture.launch(fixture.client(0), Role::Stream),
+            butterpollo_media_policy::rtsp::Negotiated {
+                codec: 1,
+                bitrate_kbps: 40_000,
+                pyrowave_client_link_mbps: hint,
+                ..Default::default()
+            },
+        );
+        session
+            .bitrate
+            .store(40_000, std::sync::atomic::Ordering::Release);
+        let keyframe_loss = configure(&session, &config);
+        session.configure_keyframe_loss(keyframe_loss);
+        let route = Link {
+            bps: host,
+            wireless: false,
+            ..Default::default()
+        };
+        let peer: SocketAddr = "198.51.100.20:47998".parse().unwrap();
+        assert_eq!(
+            pace(&session, &config, &packetizer, period, peer, route).bps,
+            expected,
+            "hint {hint} host {host}"
+        );
+    }
+}
+
+/// Fixed `packet_pacing` keeps its manual cap, and `off` keeps software pacing disabled.
+#[test]
+fn tunnelled_pacing_preserves_manual_caps_and_disabled_software_pacing() {
+    let fixture = crate::state::test_support::Fixture::new();
+    let packetizer = pacing_packetizer();
+    let period = Duration::from_secs_f64(1. / 60.);
+    let peer: SocketAddr = "127.77.10.20:47998".parse().unwrap();
+    let route = Link {
+        bps: 1_000_000_000,
+        wireless: false,
+        ..Default::default()
+    };
+    for (settings, expected) in [
+        ("packet_pacing=300000", 300_000_000),
+        ("packet_pacing=off", 800_000_000),
+    ] {
+        let session = tunnelled_stream(&fixture, 2500);
+        let config = Config::parse(settings).unwrap();
+        let keyframe_loss = configure(&session, &config);
+        session.configure_keyframe_loss(keyframe_loss);
+        assert_eq!(
+            pace(&session, &config, &packetizer, period, peer, route).bps,
+            expected,
+            "{settings}"
+        );
+        assert_eq!(
+            preview_pace(&session, &config, &packetizer, period, peer, route).bps,
+            expected,
+            "{settings}"
+        );
+    }
+}
+
+/// An IPv4 tunnel loopback can ride an IPv6 punched outer path: recovery's wire budget must
+/// count the outer family (IPv6's 86-byte headers) and tunnel sealing (40 bytes) rather than
+/// the loopback's IPv4 or plain Ethernet headers.
+#[test]
+fn a_tunnelled_stream_budgets_for_its_outer_ipv6_path() {
+    let fixture = crate::state::test_support::Fixture::new();
+    let packetizer = pacing_packetizer();
+    let period = Duration::from_secs_f64(1. / 60.);
+    let peer: SocketAddr = "127.77.10.20:47998".parse().unwrap();
+    assert_eq!(
+        RouteScope::of(peer.ip()),
+        RouteScope::Tunnelled,
+        "an inner IPv4 loopback"
+    );
+    let route = Link {
+        bps: 1_000_000_000,
+        wireless: false,
+        ..Default::default()
+    };
+    for fec_gf16 in [false, true] {
+        let session = tunnelled_stream_with_fec(&fixture, 0, fec_gf16);
+        assert_eq!(session.config.fec_gf16, fec_gf16);
+        let config = Config::default();
+        configure(&session, &config);
+        let pacing = PacingConfig::from_config(&config, false);
+        let budget = |outer_ipv6: bool| {
+            select_with_outer(
+                &session,
+                pacing,
+                &packetizer,
+                period,
+                peer,
+                route,
+                outer_ipv6,
+                |base, _| base,
+            )
+            .needed
+        };
+        let ipv4 = budget(false);
+        let ipv6 = budget(true);
+        assert_eq!(
+            ipv4,
+            network_pacing::video_wire_rate_bps_with_extra(
+                &packetizer,
+                40_000,
+                period,
+                false,
+                fec_gf16,
+                crate::video_send::TUNNEL_OVERHEAD,
+            ),
+            "fec_gf16={fec_gf16}"
+        );
+        assert_eq!(
+            ipv6,
+            network_pacing::video_wire_rate_bps_with_extra(
+                &packetizer,
+                40_000,
+                period,
+                true,
+                fec_gf16,
+                crate::video_send::TUNNEL_OVERHEAD,
+            ),
+            "fec_gf16={fec_gf16}"
+        );
+        assert!(
+            ipv6 > ipv4,
+            "fec_gf16={fec_gf16}: IPv4 {ipv4} must not carry IPv6's outer headers"
+        );
+    }
+}
+
+/// Tunnel sealing adds exactly 40 bytes per wire packet to both conventional
+/// and GF(2^16) demands. A one-second period keeps the bps arithmetic exact.
+#[test]
+fn tunnelled_wire_demand_adds_exactly_40_bytes_per_packet_for_both_fec_layouts() {
+    let period = Duration::from_secs(1);
+    let stream_kbps: u32 = 1_000;
+    let packetizer = pacing_packetizer();
+    let payload = (f64::from(stream_kbps) * 125. * period.as_secs_f64()).ceil() as usize;
+    let conventional_packets: usize = packetizer
+        .conventional_plan(payload)
+        .layout
+        .iter()
+        .map(|(data, parity)| data + parity)
+        .sum();
+    let slice = butterpollo_media_policy::fec_gf16::slice_bytes(packetizer.packet_size).unwrap();
+    let total_shards =
+        (payload + butterpollo_media_policy::pyrowave::BASE_FRAME_HEADER_BYTES).div_ceil(slice);
+    let gf16_packets: usize = butterpollo_media_policy::fec_gf16::plan(
+        total_shards,
+        butterpollo_media_policy::fec_gf16::Gf16Fec::of(&packetizer),
+    )
+    .unwrap()
+    .iter()
+    .map(|block| block.data + block.parity)
+    .sum();
+    for (fec_gf16, packets) in [(false, conventional_packets), (true, gf16_packets)] {
+        let per_packet_extra = (packets * crate::video_send::TUNNEL_OVERHEAD * 8) as u64;
+        let base = network_pacing::video_wire_rate_bps_for(
+            &packetizer,
+            stream_kbps,
+            period,
+            false,
+            fec_gf16,
+        );
+        let tunnelled = network_pacing::video_wire_rate_bps_with_extra(
+            &packetizer,
+            stream_kbps,
+            period,
+            false,
+            fec_gf16,
+            crate::video_send::TUNNEL_OVERHEAD,
+        );
+        assert_eq!(
+            tunnelled - base,
+            per_packet_extra,
+            "fec_gf16={fec_gf16}, packets={packets}: exactly 40 B/packet"
+        );
+        let frame_base = network_pacing::video_frame_wire_rate_bps(
+            &packetizer,
+            payload,
+            period,
+            false,
+            fec_gf16,
+        );
+        let frame_tunnelled = network_pacing::video_frame_wire_rate_bps_with_extra(
+            &packetizer,
+            payload,
+            period,
+            false,
+            fec_gf16,
+            crate::video_send::TUNNEL_OVERHEAD,
+        );
+        assert_eq!(
+            frame_tunnelled - frame_base,
+            per_packet_extra,
+            "frame fec_gf16={fec_gf16}: exactly 40 B/packet"
+        );
     }
 }
 

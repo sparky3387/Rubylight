@@ -4,6 +4,7 @@ import android.animation.ValueAnimator;
 import android.content.Context;
 import android.graphics.Canvas;
 import android.graphics.Paint;
+import android.graphics.drawable.Drawable;
 import android.util.AttributeSet;
 import android.view.View;
 import android.view.animation.LinearInterpolator;
@@ -13,10 +14,8 @@ import androidx.core.content.res.ResourcesCompat;
 import com.limelight.R;
 
 /**
- * The scan pulse of first run: three thin rings leaving one point in the middle of the stage, each growing and fading, one
- * after the other, while the network is searched for PCs. It moves only while it is asked to, shown and in a visible window;
- * otherwise, and with reduced motion, the three rings stand still, and in high contrast it is one plain ring. A frame is three
- * circles: no layer, no allocation.
+ * The Nightjar mark stays still while discovery sends rings out around it. The rings move only while
+ * the view is visible and searching. Reduced motion keeps the rings still and high contrast uses one ring.
  */
 public class ScanPulseView extends View {
     static final int RINGS = 3;
@@ -26,9 +25,10 @@ public class ScanPulseView extends View {
     static final float PEAK = .34f;
     /** Where a ring is strongest on its way, and where the still rings stand: each fainter than the one inside it. */
     private static final float PEAK_AT = .3f;
-    private static final float[] STILL = {.25f, .5f, .8f};
+    private static final float[] STILL = {.08f, .35f, .7f};
 
     private final Paint ring = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Drawable mark;
     private final boolean highContrast;
     private final int ink;
     private ValueAnimator loop;
@@ -45,6 +45,8 @@ public class ScanPulseView extends View {
         float density = getResources().getDisplayMetrics().density;
         AppTheme.Look look = AppTheme.look(context);
         highContrast = look == AppTheme.Look.HIGH_CONTRAST;
+        mark = context.getDrawable(R.drawable.ic_home_nightjar).mutate();
+        if (highContrast) mark.setTint(context.getColor(R.color.nj_hc_color_moon));
         ink = ResourcesCompat.getColor(getResources(), highContrast ? R.color.nj_hc_color_rim
                 : look == AppTheme.Look.DAY ? R.color.nj_day_color_moon_ink : R.color.nj_color_on_selected, null) | 0xFF000000;
         ring.setStyle(Paint.Style.STROKE);
@@ -157,14 +159,22 @@ public class ScanPulseView extends View {
     }
 
     @Override
+    protected void onSizeChanged(int width, int height, int oldWidth, int oldHeight) {
+        super.onSizeChanged(width, height, oldWidth, oldHeight);
+        int half = Math.round(Math.min(width, height) * .2f);
+        mark.setBounds(width / 2 - half, height / 2 - half, width / 2 + half, height / 2 + half);
+    }
+
+    @Override
     protected void onDraw(Canvas canvas) {
         float cx = getWidth() / 2f;
         float cy = getHeight() / 2f;
         float rim = rim(getWidth(), getHeight(), ring.getStrokeWidth());
         if (rim <= 0f) return;
+        mark.draw(canvas);
         if (highContrast) {
             ring.setAlpha(255);
-            canvas.drawCircle(cx, cy, radius(STILL[1], rim), ring);
+            canvas.drawCircle(cx, cy, .8f * rim, ring);
             return;
         }
         boolean moving = loop != null;
@@ -173,7 +183,8 @@ public class ScanPulseView extends View {
             int alpha = Math.round(255 * (moving ? strength(phase) : PEAK * (1f - i / (float) RINGS)));
             if (alpha == 0) continue;
             ring.setAlpha(alpha);
-            canvas.drawCircle(cx, cy, radius(phase, rim), ring);
+            // The ring clears both wingtips even at the beginning of a sweep.
+            canvas.drawCircle(cx, cy, .58f * rim + radius(phase, .42f * rim), ring);
         }
     }
 }

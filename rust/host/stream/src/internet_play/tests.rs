@@ -240,3 +240,207 @@ fn device_ids_ignore_surrounding_whitespace() {
     assert_eq!(parse_secret(&Value::String("00".repeat(32))), Some([0; 32]));
     assert_eq!(parse_secret(&Value::String("00".repeat(31))), None);
 }
+
+mod lan_priority_tests {
+    use super::super::*;
+
+    #[test]
+    fn lan_ipv4_prioritizes_rfc1918_lan_before_virtual_cgnat_and_public() {
+        let chosen = prioritize_lan_ipv4([
+            ("Tailscale".into(), Ipv4Addr::new(100, 100, 1, 5)),
+            ("vEthernet (WSL)".into(), Ipv4Addr::new(172, 24, 0, 1)),
+            ("DockerNAT".into(), Ipv4Addr::new(10, 0, 75, 1)),
+            ("WAN".into(), Ipv4Addr::new(203, 0, 113, 10)),
+            ("Loopback".into(), Ipv4Addr::LOCALHOST),
+            ("LinkLocal".into(), Ipv4Addr::new(169, 254, 10, 2)),
+            ("Ethernet".into(), Ipv4Addr::new(192, 168, 1, 42)),
+            ("Wi-Fi".into(), Ipv4Addr::new(192, 168, 1, 43)),
+        ]);
+        assert_eq!(
+            chosen,
+            vec![
+                Ipv4Addr::new(192, 168, 1, 42),
+                Ipv4Addr::new(192, 168, 1, 43),
+                Ipv4Addr::new(172, 24, 0, 1),
+                Ipv4Addr::new(10, 0, 75, 1),
+            ]
+        );
+    }
+
+    #[test]
+    fn invite_ipv6_skips_teredo_6to4_tunnels_and_documentation_addresses() {
+        let chosen = prioritize_ipv6([
+            (
+                "Teredo Tunneling Pseudo-Interface".into(),
+                "2001:0:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap(),
+            ),
+            ("6to4 Adapter".into(), "2002:cb00:7105::1".parse().unwrap()),
+            (
+                "Wintun Tunnel".into(),
+                "2606:4700:4700::1111".parse().unwrap(),
+            ),
+            ("Ethernet".into(), "2001:db8::1".parse().unwrap()),
+            ("Ethernet".into(), "2606:4700:4700::2222".parse().unwrap()),
+            ("Wi-Fi".into(), "2606:4700:4700::3333".parse().unwrap()),
+            ("Ethernet".into(), "2606:4700:4700::2222".parse().unwrap()),
+        ]);
+        assert_eq!(chosen, vec!["2606:4700:4700::2222", "2606:4700:4700::3333"]);
+        // The tunnel names the IPv4 ranking used to miss are virtual/VPN now.
+        for name in [
+            "TAP-Windows Adapter V9",
+            "Wintun Userspace Tunnel",
+            "CloudflareWARP Interface",
+            "OpenVPN Data Channel Offload",
+        ] {
+            assert!(is_virtual_or_vpn_interface(name), "{name}");
+        }
+        assert!(!is_virtual_or_vpn_interface("Ethernet"));
+        assert!(!is_virtual_or_vpn_interface("Wi-Fi"));
+    }
+
+    #[test]
+    fn outer_routes_follow_connect_roam_and_disconnect_without_status() {
+        use std::sync::atomic::AtomicU64;
+
+        /// A stand-in rendezvous whose tunnel snapshot the test moves through connect,
+        /// roam and disconnect; it has no `status()` to fall back on.
+        #[derive(Default)]
+        struct FakeOuter {
+            inner: Mutex<Option<IpAddr>>,
+            outer: Mutex<Option<SocketAddr>>,
+            revision: AtomicU64,
+        }
+
+        impl FakeOuter {
+            fn connect(&self, inner: IpAddr, outer: &str) {
+                *self.inner.lock().unwrap() = Some(inner.to_canonical());
+                *self.outer.lock().unwrap() = Some(outer.parse().unwrap());
+                self.revision.fetch_add(1, Ordering::AcqRel);
+            }
+
+            fn disconnect(&self) {
+                *self.outer.lock().unwrap() = None;
+                self.revision.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+
+        impl OuterRoutes for FakeOuter {
+            fn outer_peer(&self, inner: IpAddr) -> Option<SocketAddr> {
+                if *self.inner.lock().unwrap() != Some(inner.to_canonical()) {
+                    return None;
+                }
+                *self.outer.lock().unwrap()
+            }
+
+            fn outer_family(&self, inner: IpAddr) -> Option<bool> {
+                self.outer_peer(inner)
+                    .map(|outer| outer.ip().to_canonical().is_ipv6())
+            }
+
+            fn revision(&self) -> u64 {
+                self.revision.load(Ordering::Acquire)
+            }
+        }
+
+        let routes = FakeOuter::default();
+        let tunnel: IpAddr = "127.77.10.20".parse().unwrap();
+        let client_loopback: IpAddr = "127.78.10.20".parse().unwrap();
+        let lan: IpAddr = "192.168.1.50".parse().unwrap();
+
+        // Nothing connected yet: no outer endpoint. A tunnel-range peer reserves IPv6
+        // headers only when the rendezvous socket can carry them; a LAN peer never does.
+        assert_eq!(outer_endpoint_of(&routes, tunnel), None);
+        assert!(!outer_ipv6_of(&routes, tunnel, false));
+        assert!(outer_ipv6_of(&routes, tunnel, true));
+        assert_eq!(outer_endpoint_of(&routes, lan), None);
+        assert!(!outer_ipv6_of(&routes, lan, true));
+
+        // Connect to an IPv4 outer path: IPv4 headers, whichever loopback the services see.
+        routes.connect(tunnel, "198.51.100.2:50000");
+        assert_eq!(
+            outer_endpoint_of(&routes, tunnel),
+            Some("198.51.100.2:50000".parse().unwrap())
+        );
+        assert!(!outer_ipv6_of(&routes, tunnel, false));
+        assert!(!outer_ipv6_of(&routes, tunnel, true));
+        assert_eq!(routes.revision(), 1);
+        // Another device's inner address is not answered by this tunnel.
+        assert_eq!(outer_endpoint_of(&routes, client_loopback), None);
+
+        // Roam to an IPv6 outer path behind the same inner IPv4 address.
+        routes.connect(tunnel, "[2001:db8::1]:50000");
+        assert_eq!(
+            outer_endpoint_of(&routes, tunnel),
+            Some("[2001:db8::1]:50000".parse().unwrap())
+        );
+        assert!(outer_ipv6_of(&routes, tunnel, false));
+        assert_eq!(routes.revision(), 2);
+
+        // Disconnect behind the unchanged inner address: no outer endpoint, and only the
+        // socket's own capability may reserve IPv6 headers again.
+        routes.disconnect();
+        assert_eq!(outer_endpoint_of(&routes, tunnel), None);
+        assert!(!outer_ipv6_of(&routes, tunnel, false));
+        assert!(outer_ipv6_of(&routes, tunnel, true));
+        assert_eq!(routes.revision(), 3);
+    }
+
+    #[test]
+    fn lan_and_direct_peers_answer_without_the_rendezvous_service_lock() {
+        let lan: IpAddr = "192.168.1.50".parse().unwrap();
+        let mapped: IpAddr = "::ffff:192.168.1.50".parse().unwrap();
+        let direct_v6: IpAddr = "2001:db8::9".parse().unwrap();
+        let _held = SERVICE.write().unwrap();
+        assert_eq!(peer_outer_endpoint(lan), None);
+        assert_eq!(peer_outer_endpoint(mapped), None);
+        assert_eq!(peer_outer_endpoint(direct_v6), None);
+        assert!(!peer_outer_is_ipv6(lan));
+        assert!(!peer_outer_is_ipv6(mapped));
+        assert!(peer_outer_is_ipv6(direct_v6));
+        let _ = has_ipv6_socket();
+    }
+
+    #[test]
+    fn outer_routes_cover_registered_shared_address_tunnels() {
+        // Shared-address (bind_address) mode: the tunnel reaches the services from
+        // this PC's own address with an ephemeral port, so the lookup is by IP.
+        struct Tunnel(IpAddr);
+
+        impl OuterRoutes for Tunnel {
+            fn outer_peer(&self, inner: IpAddr) -> Option<SocketAddr> {
+                (inner.to_canonical() == self.0).then(|| "[2001:db8::7]:50000".parse().unwrap())
+            }
+
+            fn outer_family(&self, inner: IpAddr) -> Option<bool> {
+                self.outer_peer(inner).map(|_| true)
+            }
+
+            fn revision(&self) -> u64 {
+                1
+            }
+        }
+
+        let shared: IpAddr = "203.0.113.77".parse().unwrap();
+        let routes = Tunnel(shared);
+        let mark = traverse::peers::register(SocketAddr::new(shared, 50_011), "phone");
+        assert_eq!(
+            outer_endpoint_of(&routes, shared),
+            Some("[2001:db8::7]:50000".parse().unwrap())
+        );
+        assert!(outer_ipv6_of(&routes, shared, false));
+        assert_eq!(
+            peer_outer_endpoint(shared),
+            None,
+            "no rendezvous runs in a unit test"
+        );
+        assert_eq!(
+            outer_route_revision(),
+            0,
+            "no rendezvous runs in a unit test"
+        );
+        drop(mark);
+        // Unregistered, the same address is an ordinary LAN peer again.
+        assert_eq!(outer_endpoint_of(&routes, shared), None);
+        assert!(!outer_ipv6_of(&routes, shared, true));
+    }
+}

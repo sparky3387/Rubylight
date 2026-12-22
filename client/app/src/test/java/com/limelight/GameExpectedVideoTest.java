@@ -152,4 +152,64 @@ public class GameExpectedVideoTest {
         ReflectionHelpers.callInstanceMethod(game.videoOutput, "stopRefreshSwitchPolling");
         assertTrue(messages.notes().isEmpty());
     }
+
+    /** AAU-27: setHdrMode tolerates a null renderer and linkNotice ignores finishing activities. */
+    @Test public void setHdrModeAndLinkNoticeGuardMissingRendererAndFinishingActivity() {
+        Game game = game();
+        ReflectionHelpers.setField(game, "decoderRenderer", null);
+        game.setHdrMode(true, null);
+
+        game.finish();
+        game.linkNotice(1, 50_000, 20_000);
+        org.robolectric.shadows.ShadowLooper.idleMainLooper();
+        assertNull("linkNotice must not mutate state on finishing activity",
+                ReflectionHelpers.getField(game, "linkNotice"));
+    }
+
+    /** AAU-28: isTelevision caches PackageManager lookup and checkHdrStatus caches HDR types until onDisplayChanged. */
+    @Test public void televisionFlagAndDisplayHdrTypesAreCachedUntilDisplayChanged() {
+        Game game = game();
+        org.robolectric.Shadows.shadowOf(game.getPackageManager())
+                .setSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK, true);
+        assertTrue((boolean) ReflectionHelpers.callInstanceMethod(game.videoOutput, "isTelevision"));
+        // Mutating system features afterwards keeps the per-Game cached value without new IPCs.
+        org.robolectric.Shadows.shadowOf(game.getPackageManager())
+                .setSystemFeature(android.content.pm.PackageManager.FEATURE_LEANBACK, false);
+        assertTrue((boolean) ReflectionHelpers.callInstanceMethod(game.videoOutput, "isTelevision"));
+
+        android.view.Display display = ReflectionHelpers.callInstanceMethod(game.videoOutput, "getVideoDisplay");
+        int displayId = display.getDisplayId();
+        org.robolectric.Shadows.shadowOf(display).setDisplayHdrCapabilities(displayId, 1000, 500, 0.001f,
+                android.view.Display.HdrCapabilities.HDR_TYPE_HDR10);
+        ReflectionHelpers.setField(game, "streamHdr", true);
+        PreferenceConfiguration hdrConfig = new PreferenceConfiguration();
+        hdrConfig.width = 1920; hdrConfig.height = 1080; hdrConfig.fps = 60;
+        ReflectionHelpers.setStaticField(com.limelight.binding.video.MediaCodecHelper.class, "initialized", true);
+        com.limelight.binding.video.MediaCodecDecoderRenderer fakeRenderer =
+                new com.limelight.binding.video.MediaCodecDecoderRenderer(game, hdrConfig, null, 0, false, false, "", null) {
+                    @Override public int getActiveVideoFormat() { return com.limelight.nvstream.jni.MoonBridge.VIDEO_FORMAT_H265_MAIN10; }
+                    @Override public Boolean getHostHdrReport() { return Boolean.TRUE; }
+                    @Override public HdrPolicy.Metadata getHdrMetadataState() { return HdrPolicy.Metadata.USABLE; }
+                    @Override public Integer getDecodedTransfer() { return android.media.MediaFormat.COLOR_TRANSFER_ST2084; }
+                    @Override public int getStreamTransfer() { return android.media.MediaFormat.COLOR_TRANSFER_ST2084; }
+                };
+        ReflectionHelpers.setField(game, "decoderRenderer", fakeRenderer);
+
+        ReflectionHelpers.callInstanceMethod(game.videoOutput, "checkHdrStatus");
+        assertEquals(HdrPolicy.Status.QUIET, ReflectionHelpers.getField(game.videoOutput.refresh, "lastHdrStatus"));
+
+        // Changing display HDR caps without onDisplayChanged uses cached capabilities.
+        org.robolectric.Shadows.shadowOf(display).setDisplayHdrCapabilities(displayId, 1000, 500, 0.001f,
+                android.view.Display.HdrCapabilities.HDR_TYPE_HLG);
+        ReflectionHelpers.callInstanceMethod(game.videoOutput, "checkHdrStatus");
+        assertEquals("cached caps remain until onDisplayChanged",
+                HdrPolicy.Status.QUIET, ReflectionHelpers.getField(game.videoOutput.refresh, "lastHdrStatus"));
+
+        android.hardware.display.DisplayManager.DisplayListener listener =
+                ReflectionHelpers.getField(game, "inputDisplayListener");
+        listener.onDisplayChanged(displayId);
+        ReflectionHelpers.callInstanceMethod(game.videoOutput, "checkHdrStatus");
+        assertEquals(HdrPolicy.Status.PQ_ON_HLG_SCREEN,
+                ReflectionHelpers.getField(game.videoOutput.refresh, "lastHdrStatus"));
+    }
 }

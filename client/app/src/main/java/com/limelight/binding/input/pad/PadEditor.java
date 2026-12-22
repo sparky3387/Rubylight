@@ -76,6 +76,8 @@ final class PadEditor extends FrameLayout {
     private final float density;
     /** The mirror lock: a control's left or right twin moves and sizes with it. Off whenever the editor opens. */
     private boolean mirror;
+    /** Instant Live Test / Play Mode: lets players test-press the draft layout locally without leaving Studio. */
+    private boolean testMode;
     /**
      * The twin the change in progress carries, or null: where its centre stands beside the mirror of the changed
      * control's, in pixels, and its size as a multiple of that control's.
@@ -83,8 +85,26 @@ final class PadEditor extends FrameLayout {
     private PadLayout.Control carried;
     private float carriedX, carriedY, carriedWide, carriedHigh;
     private final float[] carryBox = new float[4];
+    private static final class HistoryEntry {
+        final PadLayout layout;
+        String serialized;
+
+        HistoryEntry(PadLayout layout) {
+            this.layout = layout;
+        }
+
+        String serialized() {
+            if (serialized == null) {
+                serialized = layout.serialize();
+            }
+            return serialized;
+        }
+    }
+
     /** The layout before each change, the latest last, for {@link #undo}. */
-    private final ArrayDeque<PadLayout> history = new ArrayDeque<>();
+    private final ArrayDeque<HistoryEntry> history = new ArrayDeque<>();
+    /** Layouts taken back by {@link #undo}, the latest last, for {@link #redo}. */
+    private final ArrayDeque<HistoryEntry> redoHistory = new ArrayDeque<>();
     /** What the latest step in {@link #history} was a run of, or null ({@link #checkpoint}). */
     private Object run;
 
@@ -229,6 +249,9 @@ final class PadEditor extends FrameLayout {
     void applyNamedPreset(String presetId) {
         PadLayout loaded = PadNamedPresets.readLayout(controller.store(), presetId, controller.isLandscape());
         if (loaded == null) return;
+        if (!controller.store().contains(PadNamedPresets.layoutKey(presetId, controller.isLandscape()))) {
+            PadGyroConfig.select(loaded, null, null);
+        }
         checkpoint(null);
         draft.copyFrom(loaded);
         painter.setGlyph(draft.glyph());
@@ -237,10 +260,50 @@ final class PadEditor extends FrameLayout {
         changed();
     }
 
+    /**
+     * Keeps a game's active preset binding synchronized when the user edits that bound preset and
+     * overwrites it with the current draft (#401).
+     */
+    void onPresetOverwritten(String presetId) {
+        if (pendingGamePresetId == null || presetId == null) return;
+        if (pendingGamePresetId.equals(PadNamedPresets.sanitizeId(presetId))) {
+            boundPresetSnapshot = draft.serialize();
+            changed();
+        }
+    }
+
+    /**
+     * Synchronizes the open editor's draft and pending game-preset binding when Undo Delete
+     * restores a preset whose binding for this game was reinstated (#402).
+     */
+    void onPresetRestored(String presetId) {
+        if (!gameAvailable || presetId == null || forController()) return;
+        String cleanId = PadNamedPresets.sanitizeId(presetId);
+        if (!cleanId.equals(controller.boundPresetForCurrentGame())) return;
+        if (pendingGamePresetId != null && !cleanId.equals(pendingGamePresetId)) return;
+        String baseline = cleanId.equals(pendingGamePresetId) && boundPresetSnapshot != null
+                ? boundPresetSnapshot : initialDraftSnapshot;
+        if (!baseline.equals(draft.serialize())) return;
+        perGame = true;
+        forController = false;
+        applyNamedPreset(cleanId);
+        pendingGamePresetId = cleanId;
+        boundPresetSnapshot = draft.serialize();
+        changed();
+    }
+
     void setSelectedControlHaptic(PadHapticStyle style) {
         if (selected == null) return;
         checkpoint(null);
         draft.setHaptic(selected, style);
+        changed();
+    }
+
+    void setSelectedControlDragAim(boolean dragAim) {
+        if (selected == null || !selected.supportsDragAim()) return;
+        if (draft.spec(selected).dragAim == dragAim) return;
+        checkpoint(null);
+        draft.setDragAim(selected, dragAim);
         changed();
     }
 
@@ -279,6 +342,10 @@ final class PadEditor extends FrameLayout {
     }
 
     void finishEditing(boolean save) {
+        if (testMode) {
+            testMode = false;
+            surface.resetTestPlay();
+        }
         controller.finishEditing(save);
     }
 
@@ -307,6 +374,38 @@ final class PadEditor extends FrameLayout {
         panel.update();
     }
 
+    /** Whether the Studio surface is currently in instant Live Test / Play Mode. */
+    boolean isTestMode() {
+        return testMode;
+    }
+
+    /** Toggles instant Live Test / Play Mode right inside Studio without exiting or sending host inputs. */
+    void setTestMode(boolean on) {
+        if (on == testMode) return;
+        testMode = on;
+        carried = null;
+        run = null;
+        surface.resetTestPlay();
+        if (on) {
+            selected = null;
+            selectedZoneId = null;
+            selectedButtonId = null;
+        }
+        panel.transition();
+        panel.update();
+        surface.invalidate();
+    }
+
+    /** Whether {@code control} is currently pressed in Live Test Mode, for tests. */
+    boolean isTestPressed(PadLayout.Control control) {
+        return surface.isTestPressed(control);
+    }
+
+    /** Current stick test deflection {@code (x, y)} in Live Test Mode, for tests. */
+    float[] testStickDeflection(PadLayout.Control control) {
+        return surface.testStickDeflection(control);
+    }
+
     /**
      * Keeps the layout as it is now, before a change, for {@link #undo}. Changes that follow each other with the same
      * {@code run} (a slider's values as it is dragged) are one step; null is a step of its own.
@@ -314,15 +413,40 @@ final class PadEditor extends FrameLayout {
     void checkpoint(Object run) {
         if (run != null && run == this.run) return;
         this.run = run;
+        redoHistory.clear();
         if (history.size() == UNDO_STEPS) history.removeFirst();
-        history.addLast(draft.copy());
+        history.addLast(new HistoryEntry(draft.copy()));
+    }
+
+    private boolean hasDistinctTop(ArrayDeque<HistoryEntry> stack) {
+        String now = null;
+        while (!stack.isEmpty()) {
+            HistoryEntry top = stack.peekLast();
+            PadLayoutCodec.WireMatch match = PadLayoutCodec.compareWire(draft, top.layout);
+            if (match == PadLayoutCodec.WireMatch.SAME) {
+                stack.removeLast();
+                continue;
+            }
+            if (match == PadLayoutCodec.WireMatch.MAYBE) {
+                if (now == null) now = draft.serialize();
+                if (top.serialized().equals(now)) {
+                    stack.removeLast();
+                    continue;
+                }
+            }
+            return true;
+        }
+        return false;
     }
 
     /** Whether {@link #undo} has a change to take back; a step that changed nothing in the end does not count. */
     boolean canUndo() {
-        String now = draft.serialize();
-        while (!history.isEmpty() && history.peekLast().serialize().equals(now)) history.removeLast();
-        return !history.isEmpty();
+        return hasDistinctTop(history);
+    }
+
+    /** Whether {@link #redo} has an undone change to re-apply. */
+    boolean canRedo() {
+        return hasDistinctTop(redoHistory);
     }
 
     /** Whether closing with Cancel would discard either layout edits or a staged game-preset binding change. */
@@ -330,10 +454,8 @@ final class PadEditor extends FrameLayout {
         return canUndo() || !java.util.Objects.equals(initialGamePresetId, pendingGamePresetId());
     }
 
-    /** Takes the latest change back, a control and the twin it carried together. */
-    void undo() {
-        if (!canUndo()) return;
-        draft.copyFrom(history.removeLast());
+    private void applySnapshot(PadLayout snapshot) {
+        draft.copyFrom(snapshot);
         run = null;
         carried = null;
         painter.setGlyph(draft.glyph());
@@ -349,6 +471,22 @@ final class PadEditor extends FrameLayout {
             selectedButtonId = null;
         }
         changed();
+    }
+
+    /** Takes the latest change back, a control and the twin it carried together. */
+    void undo() {
+        if (!canUndo()) return;
+        if (redoHistory.size() == UNDO_STEPS) redoHistory.removeFirst();
+        redoHistory.addLast(new HistoryEntry(draft.copy()));
+        applySnapshot(history.removeLast().layout);
+    }
+
+    /** Re-applies the most recently undone change. */
+    void redo() {
+        if (!canRedo()) return;
+        if (history.size() == UNDO_STEPS) history.removeFirst();
+        history.addLast(new HistoryEntry(draft.copy()));
+        applySnapshot(redoHistory.removeLast().layout);
     }
 
     /**
@@ -393,6 +531,10 @@ final class PadEditor extends FrameLayout {
     }
 
     void select(PadLayout.Control control) {
+        if (control != null && testMode) {
+            testMode = false;
+            surface.resetTestPlay();
+        }
         if (control != selected || selectedZoneId != null || selectedButtonId != null) {
             panel.transition();
             // The next slider drag is a change of its own.
@@ -467,10 +609,6 @@ final class PadEditor extends FrameLayout {
 
     void notifyEdited() {
         changed();
-    }
-
-    void invalidateSurface() {
-        surface.invalidate();
     }
 
     void addTouchZone() {

@@ -194,7 +194,7 @@ pub(super) fn check_head(
             return Err(Error::Status {
                 code: i32::from(code),
                 message: format!("the host refused /{path}"),
-            })
+            });
         }
     }
     let content_type = headers

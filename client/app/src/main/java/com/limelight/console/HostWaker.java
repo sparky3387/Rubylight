@@ -75,8 +75,15 @@ public final class HostWaker {
     }
 
     public void cancel() {
-        plan = null;
+        clearPlan();
         run++;
+    }
+
+    private void clearPlan() {
+        if (plan != null) {
+            plan.close();
+            plan = null;
+        }
     }
 
     private void tick(int mine) {
@@ -87,11 +94,11 @@ public final class HostWaker {
         boolean online = current != null && current.state == ComputerDetails.State.ONLINE;
         switch (plan.next(online, clock.getAsLong())) {
             case ONLINE:
-                plan = null;
+                clearPlan();
                 listener.onOnline();
                 return;
             case TIMED_OUT:
-                plan = null;
+                clearPlan();
                 listener.onTimedOut();
                 return;
             case SEND:
@@ -112,7 +119,7 @@ public final class HostWaker {
             } catch (IOException e) {
                 handler.post(() -> {
                     if (mine == run && plan != null) {
-                        plan = null;
+                        clearPlan();
                         listener.onSendFailed(e);
                     }
                 });

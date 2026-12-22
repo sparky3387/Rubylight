@@ -1,15 +1,10 @@
 package com.limelight.binding.video;
 
-import android.app.Application;
-
 import com.limelight.nvstream.jni.NightjarJni;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.File;
 import java.nio.charset.StandardCharsets;
@@ -22,8 +17,6 @@ import static org.junit.Assert.*;
  * protocol/client/src/sharp_color_contract.json, running directly against {@link NightjarJni#sharpColorCall}:
  * each answer read by Java matches the shared Rust policy end-to-end.
  */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class SharpColorTest {
     private static JSONArray contract() throws Exception {
         for (String path : new String[] {"../protocol/client/src/sharp_color_contract.json", "protocol/client/src/sharp_color_contract.json"}) {

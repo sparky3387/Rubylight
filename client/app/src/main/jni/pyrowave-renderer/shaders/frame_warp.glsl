@@ -15,11 +15,11 @@ layout(set = 1, binding = 1) uniform FrameWarpShift {
     // xy: the shift of the picture's centre as fractions of the picture, x right and y down; z: 1
     // to keep the HUD in place
     vec4 shift;
-    // The lens terms the rest of the picture is turned through: xy = k, zw = n (0, 0, 1, 1 for a
+    // The lens terms the rest of the picture is turned through: xy = k, zw = [h00, h11] (0, 0, 1, 1 for a
     // flat picture)
     vec4 lens;
-    // x: the edge fill's strength, y: how many mask cells the HUD probe looks back; z, w for
-    // information only
+    // x: the edge fill's strength, y: how many mask cells the HUD probe looks back, zw: off-diagonal
+    // 3x3 rotational homography cross terms [h01, h10]
     vec4 v2;
 } frameWarp;
 

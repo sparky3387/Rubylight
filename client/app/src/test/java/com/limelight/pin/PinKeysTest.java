@@ -12,18 +12,21 @@ public class PinKeysTest {
     }
 
     @Test
-    public void theDpadAndSelectAreFocusesBusinessSoTheyMoveOverAndPressTheKeys() {
-        for (int code : new int[] {KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT,
-                KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_BUTTON_A}) {
-            assertEquals(PinKeys.Kind.NONE, act(code).kind);
-        }
+    public void dpadAndGamepadNavigateRowsAndPressTheirThreeKeys() {
+        assertEquals(PinKeys.Kind.ROW_UP, act(KeyEvent.KEYCODE_DPAD_UP).kind);
+        assertEquals(PinKeys.Kind.ROW_DOWN, act(KeyEvent.KEYCODE_DPAD_DOWN).kind);
+        assertEquals(new PinKeys.Action(PinKeys.Kind.CELL, 0), act(KeyEvent.KEYCODE_DPAD_LEFT));
+        assertEquals(new PinKeys.Action(PinKeys.Kind.CELL, 1), act(KeyEvent.KEYCODE_DPAD_CENTER));
+        assertEquals(new PinKeys.Action(PinKeys.Kind.CELL, 1), act(KeyEvent.KEYCODE_BUTTON_A));
+        assertEquals(new PinKeys.Action(PinKeys.Kind.CELL, 2), act(KeyEvent.KEYCODE_DPAD_RIGHT));
     }
 
     @Test
     public void enterIsSubmitOnAKeyboardAndSelectOnARemote() {
-        assertEquals(PinKeys.Kind.NONE, PinKeys.of(KeyEvent.KEYCODE_ENTER, false).kind);
+        assertEquals(new PinKeys.Action(PinKeys.Kind.CELL, 1), PinKeys.of(KeyEvent.KEYCODE_ENTER, false));
         assertEquals(PinKeys.Kind.SUBMIT, PinKeys.of(KeyEvent.KEYCODE_ENTER, true).kind);
         assertEquals(PinKeys.Kind.SUBMIT, act(KeyEvent.KEYCODE_NUMPAD_ENTER).kind);
+        assertEquals(PinKeys.Kind.SUBMIT, act(KeyEvent.KEYCODE_BUTTON_START).kind);
     }
 
     @Test
@@ -37,6 +40,7 @@ public class PinKeysTest {
     @Test
     public void deleteAndLeave() {
         assertEquals(PinKeys.Kind.DELETE, act(KeyEvent.KEYCODE_DEL).kind);
+        assertEquals(PinKeys.Kind.DELETE, act(KeyEvent.KEYCODE_FORWARD_DEL).kind);
         assertEquals(PinKeys.Kind.DELETE, act(KeyEvent.KEYCODE_BUTTON_X).kind);
         assertEquals(PinKeys.Kind.BACK, act(KeyEvent.KEYCODE_BUTTON_B).kind);
         assertEquals(PinKeys.Kind.BACK, act(KeyEvent.KEYCODE_ESCAPE).kind);
@@ -47,5 +51,23 @@ public class PinKeysTest {
         assertEquals(PinKeys.Kind.NONE, act(KeyEvent.KEYCODE_BACK).kind);
         assertEquals(PinKeys.Kind.NONE, act(KeyEvent.KEYCODE_A).kind);
         assertEquals(PinKeys.Kind.NONE, act(KeyEvent.KEYCODE_VOLUME_UP).kind);
+    }
+
+    @Test
+    public void rowsWrapAtTheEnds() {
+        assertEquals(3, PinKeys.moveRow(0, false));
+        assertEquals(0, PinKeys.moveRow(3, true));
+        assertEquals(2, PinKeys.moveRow(1, true));
+        assertEquals(0, PinKeys.moveRow(1, false));
+    }
+
+    @Test
+    public void everyKeyOfThePadIsReachableFromTheRowScheme() {
+        int[] expected = {1, 2, 3, 4, 5, 6, 7, 8, 9, PinKeys.DELETE, 0, PinKeys.CONFIRM};
+        for (int row = 0; row < 4; row++) {
+            for (int column = 0; column < 3; column++) {
+                assertEquals(expected[row * 3 + column], PinKeys.cell(row, column));
+            }
+        }
     }
 }

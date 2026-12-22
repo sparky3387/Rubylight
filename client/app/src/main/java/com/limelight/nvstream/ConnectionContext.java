@@ -10,6 +10,10 @@ import java.security.cert.X509Certificate;
 
 import javax.crypto.SecretKey;
 
+/**
+ * Per-session negotiated connection state holding host endpoints, capabilities, launch warnings,
+ * stream configuration, and negotiated video parameters.
+ */
 public class ConnectionContext {
     public ComputerDetails.AddressTuple serverAddress;
     public int httpsPort;

@@ -9,7 +9,6 @@
     <string name="gyro_choice_flydigi">Flydigi Apex 4 und Vader 4 Pro (Switch-Modus)</string>
     <string name="gyro_choice_custom">%1$s (eigenes)</string>
     <string name="gyro_choice_new">Neues eigenes Profil…</string>
-    <string name="gyro_mapping_saved">Gespeichert. Gilt ab dem nächsten Stream.</string>
     <string name="gyro_profiles_title">Eigene Profile</string>
     <string name="gyro_profile_new">Neues Profil…</string>
     <string name="gyro_profile_edit">Bearbeiten</string>
@@ -18,7 +17,6 @@
     <string name="gyro_profile_copy_name">%1$s (Kopie)</string>
     <string name="gyro_profile_delete_title">Dieses Profil löschen?</string>
     <string name="gyro_profile_delete_message">Controller, die %1$s nutzen, kehren zu „Standard“ zurück.</string>
-    <string name="gyro_profile_deleted">Profil gelöscht</string>
     <string name="gyro_profile_create_title">Neues Gyroskop-Profil</string>
     <string name="gyro_profile_edit_title">Gyroskop-Profil bearbeiten</string>
     <string name="gyro_profile_help">Wähle für jede Richtung, die ein Spiel liest, die Controller-Achse, die sie steuert, und kehre sie um, wenn sie in die falsche Richtung geht. Nutze jede Achse einmal. Die Empfindlichkeiten beschleunigen das Zielen per Bewegung oder bremsen es.</string>
@@ -32,7 +30,6 @@
     <string name="gyro_profile_invert">Umkehren</string>
     <string name="gyro_profile_horizontal">Empfindlichkeit für links und rechts</string>
     <string name="gyro_profile_vertical">Empfindlichkeit für hoch und runter</string>
-    <string name="gyro_profile_saved">Profil gespeichert. Gilt ab dem nächsten Stream.</string>
 
     <!-- Einstellungen › Erweitert › Diagnose › Bewegungswerte anzeigen (GyroDiagnosticOverlay) -->
     <string name="title_show_gyro_diagnostics">Bewegungswerte anzeigen</string>

@@ -44,7 +44,7 @@ test('host readiness shows the probe error even while a retry is running', () =>
     const result = html({ encoder_status: { ...metadata.encoder_status, state } });
     assert.match(result, /No video encoder available: AMF error 1\. Retrying\./);
     assert.match(result, /Check the selected encoder and graphics adapter/);
-    assert.match(result, /href="\/settings\/picture"/);
+    assert.match(result, /href="\/settings\/picture\?setting=encoder"/);
     assert.doesNotMatch(result, /restart the host|Testing which codecs/);
   }
 });
@@ -142,17 +142,29 @@ test('the checks list only problems, each with its fix, and fold what is fine in
   } }).body;
   assert.match(result, /Needs attention/);
   assert.doesNotMatch(result, /items? needs? attention\./, 'the title says it once');
-  assert.match(result, />Turn on<span class="visually-hidden[^"]*">: Wake from a device</);
+  assert.match(result, />Turn on wake</);
   assert.match(result, /No audio output was found on this PC\./);
   // Speakers to connect is no instruction a button could follow: Audio settings is the way.
   assert.doesNotMatch(result, /Connect speakers or headphones/);
-  assert.match(result, /href="\/settings\/sound"/);
+  assert.match(result, /href="\/settings\/sound\?setting=audio_sink"/);
   assert.match(result, /<details[^>]*>\s*<summary[^>]*><span class="ok-dot[^"]*" aria-hidden="true"><\/span>3 checks ready<\/summary>/);
   const fine = render(HostReadiness, { props: { metadata: ready, power: wake('ready'), error: null, checking: false, onrecheck: () => {} } }).body;
   assert.match(fine, />Checks</);
-  assert.match(fine, /Ready to stream\./);
+  assert.match(fine, /This PC passed its streaming checks\./);
   assert.doesNotMatch(fine, /Needs attention|checks ready|>Turn on</);
   assert.match(fine, /Devices can wake this PC from sleep\./);
+});
+
+test('inline limitations keep their actions and stale metadata never offers a fix', () => {
+  const props = { metadata: { ...ready, audio_sinks: [] }, power: wake('needs_setup'), error: null, checking: false, onrecheck() {} };
+  const compact = render(HostReadiness, { props: { ...props, compact: true } }).body;
+  assert.match(compact, /Streaming limits/);
+  assert.match(compact, /Audio settings/);
+  assert.match(compact, /Turn on wake/);
+  assert.doesNotMatch(compact, /checks ready/);
+  const stale = render(HostReadiness, { props: { ...props, error: 'Offline' } }).body;
+  assert.match(stale, /Offline/);
+  assert.doesNotMatch(stale, /passed its streaming checks|Turn on wake/);
 });
 
 test('what stops every stream comes first, then what one click fixes, then the rest, host warnings last', () => {

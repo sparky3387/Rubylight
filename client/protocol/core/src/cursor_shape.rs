@@ -145,7 +145,8 @@ impl CursorShapeRequest {
         }
         let enabled = data[1] == 1;
         let max_edge = u16::from_le_bytes([data[2], data[3]]);
-        let flags = if data[0] >= REQUEST_VERSION_V2 && data.len() >= CURSOR_SHAPE_REQUEST_V2_BYTES {
+        let flags = if data[0] >= REQUEST_VERSION_V2 && data.len() >= CURSOR_SHAPE_REQUEST_V2_BYTES
+        {
             data[4]
         } else {
             0
@@ -244,9 +245,19 @@ impl CursorState {
     pub fn encode(&self) -> [u8; CURSOR_STATE_BYTES] {
         let mut out = [0u8; CURSOR_STATE_BYTES];
         out[0] = STATE_VERSION;
-        out[1] = (if self.visible { CURSOR_STATE_FLAG_VISIBLE } else { 0 })
-            | (if self.clip.is_some() { CURSOR_STATE_FLAG_CLIPPED } else { 0 })
-            | (if self.composited { CURSOR_STATE_FLAG_COMPOSITED } else { 0 });
+        out[1] = (if self.visible {
+            CURSOR_STATE_FLAG_VISIBLE
+        } else {
+            0
+        }) | (if self.clip.is_some() {
+            CURSOR_STATE_FLAG_CLIPPED
+        } else {
+            0
+        }) | (if self.composited {
+            CURSOR_STATE_FLAG_COMPOSITED
+        } else {
+            0
+        });
         out[2..4].copy_from_slice(&self.x_norm.to_le_bytes());
         out[4..6].copy_from_slice(&self.y_norm.to_le_bytes());
         out[8..12].copy_from_slice(&self.seq.to_le_bytes());
@@ -321,20 +332,23 @@ impl CursorImage {
             .then_some((self.original_width, self.original_height))
     }
 
-    fn valid(&self) -> bool {
-        let original = self.original();
+    fn valid_for_pixel_len(&self, pixel_bytes: usize) -> bool {
         (1..=MAX_EDGE).contains(&self.width)
             && (1..=MAX_EDGE).contains(&self.height)
             && self.hotspot_x < self.width
             && self.hotspot_y < self.height
             && (MIN_SCALE..=MAX_SCALE).contains(&self.scale)
-            && original.is_none_or(|(width, height)| {
-                width >= self.width
-                    && height >= self.height
-                    && width <= MAX_ORIGINAL_EDGE
-                    && height <= MAX_ORIGINAL_EDGE
+            && self.original().is_none_or(|(ow, oh)| {
+                ow >= self.width
+                    && oh >= self.height
+                    && ow <= MAX_ORIGINAL_EDGE
+                    && oh <= MAX_ORIGINAL_EDGE
             })
-            && self.pixels.len() == usize::from(self.width) * usize::from(self.height) * 4
+            && pixel_bytes == usize::from(self.width) * usize::from(self.height) * 4
+    }
+
+    fn valid(&self) -> bool {
+        self.valid_for_pixel_len(self.pixels.len())
     }
 }
 
@@ -363,7 +377,6 @@ impl CursorShape {
         if matches!(kind, SHOW | IMAGE) && id == 0 {
             return None;
         }
-        let mut out = Vec::with_capacity(CURSOR_SHAPE_HEADER_BYTES);
         if let Self::Image { image, .. } = self
             && !image.valid()
         {
@@ -373,6 +386,18 @@ impl CursorShape {
             Self::Image { image, .. } => image.original(),
             _ => None,
         };
+        let capacity = match self {
+            Self::Image { image, .. } => {
+                let image_header = if original.is_some() {
+                    CURSOR_SHAPE_IMAGE_HEADER_BYTES_V2
+                } else {
+                    CURSOR_SHAPE_IMAGE_HEADER_BYTES
+                };
+                CURSOR_SHAPE_HEADER_BYTES + image_header + image.pixels.len()
+            }
+            _ => CURSOR_SHAPE_HEADER_BYTES,
+        };
+        let mut out = Vec::with_capacity(capacity);
         let version = if original.is_some() {
             VERSION_WITH_ORIGINAL
         } else {
@@ -401,6 +426,7 @@ impl CursorShape {
     /// extent the host shrank from; older messages are version 1.
     pub fn decode(data: &[u8]) -> Option<Self> {
         if data.len() < CURSOR_SHAPE_HEADER_BYTES
+            || data.len() > MAX_PAYLOAD
             || !matches!(data[0], VERSION | VERSION_WITH_ORIGINAL)
             || data[2] != 0
             || data[3] != 0
@@ -429,23 +455,26 @@ impl CursorShape {
                 if data.len() < header || data[16] != FORMAT_RGBA || data[17] != 0 {
                     return None;
                 }
-                let scale = u16_at(18);
                 let (original_width, original_height) = if original {
                     (u16_at(20), u16_at(22))
                 } else {
                     (0, 0)
                 };
-                let image = CursorImage {
+                let mut image = CursorImage {
                     width: u16_at(8),
                     height: u16_at(10),
                     hotspot_x: u16_at(12),
                     hotspot_y: u16_at(14),
-                    scale,
+                    scale: u16_at(18),
                     original_width,
                     original_height,
-                    pixels: data[header..].to_vec(),
+                    pixels: Vec::new(),
                 };
-                image.valid().then_some(Self::Image { id, image })
+                if !image.valid_for_pixel_len(data.len() - header) {
+                    return None;
+                }
+                image.pixels = data[header..].to_vec();
+                Some(Self::Image { id, image })
             }
             _ => None,
         }
@@ -488,7 +517,11 @@ mod tests {
         assert_eq!(STATE_VERSION, 2);
         assert_eq!(CURSOR_REQUEST_FLAG_WANT_STATE, 2);
         assert_eq!(
-            (CURSOR_STATE_FLAG_VISIBLE, CURSOR_STATE_FLAG_CLIPPED, CURSOR_STATE_FLAG_COMPOSITED),
+            (
+                CURSOR_STATE_FLAG_VISIBLE,
+                CURSOR_STATE_FLAG_CLIPPED,
+                CURSOR_STATE_FLAG_COMPOSITED
+            ),
             (1, 2, 4)
         );
         assert_eq!(MAX_EDGE, 127);
@@ -532,7 +565,10 @@ mod tests {
             Some(with_state)
         );
         // State counts only with positions, and only in an enable.
-        assert_eq!(CursorShapeRequest::decode(&[2, 1, 64, 0, 2]), Some(request_at(64)));
+        assert_eq!(
+            CursorShapeRequest::decode(&[2, 1, 64, 0, 2]),
+            Some(request_at(64))
+        );
         let state_only = CursorShapeRequest {
             want_position: false,
             ..with_state
@@ -656,7 +692,10 @@ mod tests {
         unclipped[12..14].copy_from_slice(&u16::MAX.to_le_bytes());
         assert_eq!(
             CursorState::decode(&unclipped),
-            Some(CursorState { clip: None, ..state })
+            Some(CursorState {
+                clip: None,
+                ..state
+            })
         );
         // A later version: these fields are read, unknown flags and bytes after them ignored.
         let mut later = wire.to_vec();
@@ -685,14 +724,29 @@ mod tests {
         };
         assert!(!state.changes_more_than_position(&moved));
         for other in [
-            CursorState { visible: false, ..moved },
-            CursorState { composited: true, ..moved },
-            CursorState { clip: Some([0, 0, 9, 9]), ..moved },
+            CursorState {
+                visible: false,
+                ..moved
+            },
+            CursorState {
+                composited: true,
+                ..moved
+            },
+            CursorState {
+                clip: Some([0, 0, 9, 9]),
+                ..moved
+            },
         ] {
             assert!(state.changes_more_than_position(&other), "{other:?}");
         }
-        let clipped = CursorState { clip: Some([0, 0, 9, 9]), ..state };
-        assert!(clipped.changes_more_than_position(&CursorState { clip: Some([0, 0, 9, 8]), ..clipped }));
+        let clipped = CursorState {
+            clip: Some([0, 0, 9, 9]),
+            ..state
+        };
+        assert!(clipped.changes_more_than_position(&CursorState {
+            clip: Some([0, 0, 9, 8]),
+            ..clipped
+        }));
     }
 
     #[test]
@@ -921,5 +975,11 @@ mod tests {
         let mut unknown = wire.clone();
         unknown[0] = 3;
         assert_eq!(CursorShape::decode(&unknown), None, "unknown version");
+
+        // Oversized payload past MAX_PAYLOAD is rejected cleanly without allocating pixels.
+        let mut oversized = alloc::vec![1, 3, 0, 0, 1, 0, 0, 0];
+        oversized.resize(MAX_PAYLOAD + 1, 0);
+        oversized[16] = FORMAT_RGBA;
+        assert_eq!(CursorShape::decode(&oversized), None);
     }
 }

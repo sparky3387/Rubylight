@@ -8,8 +8,8 @@ use crate::overlay::Overlay;
 pub(super) struct Menu {
     overlay: Option<Overlay>,
     compute: Vec<(&'static [u8], ID3D11ComputeShader)>,
-    /// `cbuffer Menu` and the values it holds.
-    constants: Option<(ID3D11Buffer, [u32; 12])>,
+    /// `cbuffer Menu` and the values confirmed uploaded into it.
+    constants: Option<(ID3D11Buffer, Option<[u32; 12]>)>,
     /// The panel image, its size and revision.
     image: Option<(ID3D11Texture2D, ID3D11ShaderResourceView, [u32; 2], u64)>,
     /// Images uploaded and passes run, for the tests.
@@ -70,7 +70,7 @@ impl Menu {
             };
             let values = overlay.constants(block);
             let write_constants =
-                (self.constants.as_ref().map(|(_, v)| *v) != Some(values)).then_some(values);
+                (self.constants.as_ref().and_then(|(_, v)| *v) != Some(values)).then_some(values);
             if self.constants.is_none() {
                 let mut buffer = None;
                 gpu.device.CreateBuffer(
@@ -83,7 +83,7 @@ impl Menu {
                     None,
                     Some(&mut buffer),
                 )?;
-                self.constants = Some((buffer.context("no couch menu constants")?, values));
+                self.constants = Some((buffer.context("no couch menu constants")?, None));
             }
             let size = overlay.image_size();
             if self.image.as_ref().is_none_or(|image| image.2 != size) {
@@ -115,7 +115,7 @@ impl Menu {
                 self.image = Some((texture, view, size, u64::MAX));
             }
             let (buffer, written) = self.constants.as_mut().expect("made above");
-            *written = values;
+            *written = Some(values);
             let (texture, view, _, revision) = self.image.as_mut().expect("made above");
             let write_image = (*revision != overlay.revision).then(|| {
                 *revision = overlay.revision;

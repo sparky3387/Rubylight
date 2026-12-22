@@ -1,5 +1,8 @@
 package com.limelight.nvstream.input;
 
+/**
+ * Bitmask constants for standard and extended gamepad buttons sent in controller input packets.
+ */
 public class ControllerPacket {
     public static final int A_FLAG = 0x1000;
     public static final int B_FLAG = 0x2000;

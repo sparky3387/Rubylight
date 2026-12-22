@@ -6,15 +6,10 @@ import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
-import android.app.Application;
-
 import com.limelight.nativeapi.NativeApiFixtures;
 
 import org.junit.After;
 import org.junit.Test;
-import org.junit.runner.RunWith;
-import org.robolectric.RobolectricTestRunner;
-import org.robolectric.annotation.Config;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -24,8 +19,6 @@ import java.util.ArrayList;
 import java.util.List;
 
 /** Shared folders over real TLS loopback and nightjar-core folders.rs JNI. */
-@RunWith(RobolectricTestRunner.class)
-@Config(sdk = 29, application = Application.class)
 public class SharedFoldersTest {
     private final List<TestHttpServer> servers = new ArrayList<>();
     private final List<TestHttpServer.RecordedRequest> requests = new ArrayList<>();

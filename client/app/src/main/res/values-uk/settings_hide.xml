@@ -7,6 +7,5 @@
     <string name="tag_unused_no_mouse">Не використовується: мишу не під’єднано</string>
     <string name="tag_unused_no_mouse_or_touchpad">Не використовується: мишу й тачпад не під’єднано</string>
     <string name="tag_unused_no_keyboard">Не використовується: клавіатуру не під’єднано</string>
-    <string name="tag_unused_no_fold">Не використовується: цей пристрій не складається, а «Орієнтація» не «Повертати з пристроєм»</string>
     <string name="tag_unused_no_touchscreen">Не використовується: цей пристрій не має сенсорного екрана</string>
 </resources>

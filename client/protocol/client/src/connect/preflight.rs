@@ -87,7 +87,9 @@ pub fn jumbo_preflight(
     let local = match location {
         RouteLocation::Local => true,
         RouteLocation::Remote => false,
-        RouteLocation::Auto => address.is_some_and(session::is_private),
+        RouteLocation::Auto => {
+            address.is_some_and(|a| session::is_private(a) || session::is_on_link(a))
+        }
     };
     if !local {
         return JumboPreflight::Skip(JumboSkip::Remote);
@@ -176,12 +178,13 @@ pub fn run_jumbo_probe(
     );
     match jumbo {
         Ok(measurement) => {
-            let control = if probe_size == 1392 {
-                None
-            } else {
+            let control = if probe_size != 1392 && measurement.measured() && measurement.loss >= 0.5
+            {
                 probe_fn(JUMBO_PROBE_KBPS, 1392, JUMBO_PROBE_FPS, JUMBO_PROBE_KBPS)
                     .ok()
                     .filter(|m| m.measured())
+            } else {
+                None
             };
             if jumbo_probe_passes(&measurement, control.as_ref()) {
                 eprintln!(
@@ -496,5 +499,99 @@ mod tests {
                 fallback_notice: false
             }
         );
+    }
+
+    fn measurement(
+        received: u32,
+        expected: u32,
+        sender_ms: f64,
+        loss: f64,
+    ) -> http::pace::Measurement {
+        http::pace::Measurement {
+            expected,
+            sent: expected,
+            received,
+            sender_ms,
+            loss,
+            worst_window_loss: loss,
+            frames: 120,
+            worst_frame_loss: loss,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn clean_or_unmeasured_jumbo_probe_skips_redundant_1392_control_probe() {
+        for loss in [0.0, 0.49] {
+            let mut sizes = Vec::new();
+            let out = run_jumbo_probe(8192, 1392, 0, true, |_, pkt_size, _, _| {
+                sizes.push(pkt_size);
+                Ok(measurement(1000, 1000, 2000.0, loss))
+            });
+            assert_eq!(
+                out,
+                JumboProbeOutcome {
+                    packet_size: 8192,
+                    passed: true,
+                    fallback_notice: false,
+                },
+                "loss {loss}"
+            );
+            assert_eq!(sizes, vec![jumbo_probe_size(8192)], "loss {loss}");
+        }
+
+        // Unmeasured jumbo probes (e.g. 0 packets arrived or truncated duration) always fail
+        // regardless of control loss, so the 1392-byte control probe must be skipped.
+        for unmeasured in [
+            measurement(0, 1000, 2000.0, 100.0),
+            measurement(1000, 1000, 1000.0, 0.0),
+        ] {
+            let mut sizes = Vec::new();
+            let out = run_jumbo_probe(8192, 1392, 0, true, |_, pkt_size, _, _| {
+                sizes.push(pkt_size);
+                Ok(unmeasured.clone())
+            });
+            assert_eq!(
+                out,
+                JumboProbeOutcome {
+                    packet_size: 1392,
+                    passed: false,
+                    fallback_notice: true,
+                }
+            );
+            assert_eq!(sizes, vec![jumbo_probe_size(8192)]);
+        }
+    }
+
+    #[test]
+    fn lossy_measured_jumbo_probe_runs_1392_control_probe_when_decisive() {
+        // Exactly at 0.5% boundary (or above): baseline link loss can still pass jumbo, so the
+        // 1392-byte control probe must run when probe_size != 1392.
+        for (jumbo_loss, ctrl_loss, expected_pass) in
+            [(0.5, 0.0, true), (1.0, 0.8, true), (1.0, 0.1, false)]
+        {
+            let mut sizes = Vec::new();
+            let out = run_jumbo_probe(8192, 1392, 0, true, |_, pkt_size, _, _| {
+                sizes.push(pkt_size);
+                if pkt_size == jumbo_probe_size(8192) {
+                    Ok(measurement(990, 1000, 2000.0, jumbo_loss))
+                } else {
+                    Ok(measurement(995, 1000, 2000.0, ctrl_loss))
+                }
+            });
+            assert_eq!(sizes, vec![jumbo_probe_size(8192), 1392]);
+            assert_eq!(out.passed, expected_pass);
+            assert_eq!(out.packet_size, if expected_pass { 8192 } else { 1392 });
+            assert_eq!(out.fallback_notice, !expected_pass);
+        }
+
+        // Candidate 1424 probes at 1392 directly and must never run a duplicate 1392 probe.
+        let mut sizes = Vec::new();
+        let out = run_jumbo_probe(1424, 1392, 0, true, |_, pkt_size, _, _| {
+            sizes.push(pkt_size);
+            Ok(measurement(990, 1000, 2000.0, 1.0))
+        });
+        assert_eq!(sizes, vec![1392]);
+        assert!(!out.passed);
     }
 }
